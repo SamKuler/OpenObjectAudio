@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import struct
 import subprocess
 import sys
@@ -126,14 +127,33 @@ class WrapperTests(unittest.TestCase):
         return config, frames
 
     def test_function_table_and_capabilities(self):
-        self.assertEqual(self.library.abi[0], 1)
-        self.assertGreaterEqual(self.library.abi[1], 1)
+        # The installed header states the ABI and the order of the capability features.
+        header = (python_dir.parents[2] / "include" / "ooa" / "ooa.h").read_text()
+        abi = tuple(int(re.search(rf"#define OOA_ABI_{part} (\d+)u", header).group(1)) for part in ("MAJOR", "MINOR"))
+        self.assertEqual(self.library.abi, abi)
+        names = re.search(r"enum \{ (OOA_CAP_DECODE[^}]*)\}", header).group(1)
+        self.assertEqual(ooa.FEATURES, [n.strip()[len("OOA_CAP_"):].lower() for n in names.split(",")])
+        with self.assertRaises(ooa.Error) as raised:
+            self.library._query(len(ooa.FEATURES))  # No feature follows the last one the wrapper reports.
+        self.assertEqual(raised.exception.status_name, "unsupported")
         self.assertEqual(self.library.version, "0.2.0")
         features = self.library.capabilities()
+        self.assertEqual(list(features), ooa.FEATURES)
         self.assertFalse(features["realtime"])
+        self.assertEqual(features["iamf_decode"], features["oar_render"])
+        if expected_features is not None:
+            self.assertEqual({name for name, supported in features.items() if supported}, expected_features)
+        report = self.library.capability_report()
+        self.assertEqual(report["features"], features)
+        self.assertEqual((report["abi_major"], report["abi_minor"]), abi)
+        native = features["oamd_render"]
+        self.assertEqual(report["native_render_profile"], 1 if native else None)
+        self.assertEqual(report["native_render_profiles"],
+                         {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3} if native else {})
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
-            self.assertEqual(features, reported["features"])
+            self.assertEqual({key: reported[key] for key in report}, report)
+            self.assertEqual(reported["iamf"] is not None, features["iamf_decode"])
         if not features["decode"]:
             with self.assertRaises(ooa.CapabilityError) as raised:
                 self.library.decoder()
@@ -326,9 +346,13 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path, required=True, help="installed libooa")
     parser.add_argument("--python-dir", type=Path, required=True, help="installed Python package directory")
     parser.add_argument("--fixture", type=Path, help="build-tree ooa_cli_fixture for generated inputs")
+    parser.add_argument("--expect-features", help="comma-separated capabilities the library must report, or none")
     args, rest = parser.parse_known_args()
     preload_sanitizer(str(args.library))
     library_path, python_dir, fixture = args.library, args.python_dir, args.fixture
+    expected_features = None
+    if args.expect_features is not None:
+        expected_features = set() if args.expect_features == "none" else set(args.expect_features.split(","))
     sys.path.insert(0, str(python_dir))
     import ooa  # noqa: E402  (the installed copy)
     installed_cli = python_dir.parents[2] / "bin" / ("ooa.exe" if os.name == "nt" else "ooa")

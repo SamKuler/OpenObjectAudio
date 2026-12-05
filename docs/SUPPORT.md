@@ -27,7 +27,7 @@ IAMF v2.0.0 与 OAR v1.0.0 已完成[格式范围与依赖评估](formats/iamf-o
 
 `adm_direct_polar_v1` 提供 BW64/RF64/RIFF 的 16/24/32 位整数 PCM、AXML/CHNA、programme 选择、实际轨道关联、唯一 pack 分配、分数时间线及随机 seek。输出为带来源谱系的拥有型场景帧，支持单位距离 polar 点对象与块内固定的 ADM DirectSpeakers。完整字段、版本、增益和错误边界见 [ADM/BW64 合同](formats/adm-bw64.md)。
 
-C ABI 1.4 通过 `OOA_CAP_ADM_READ` 提供可选读取器。C11 宿主使用同步 `read_at` 输入，取得独立持有的帧与元数据，检查原始 AXML、节目、源身份和分数时序。渲染使用单独查询的 `OOA_CAP_SCENE_RENDER` 能力。见[宿主调用约定](HOST_API.md#admbw64-的-c-接口)和[独立 C 工程](../tests/installed_adm_c/README.md)。
+C ABI 1.4 通过 `OOA_CAP_ADM_READ` 提供可选读取器。C11 宿主使用同步 `read_at` 输入，取得独立持有的帧与元数据，检查原始 AXML、节目、源身份和分数时序。渲染使用单独查询的 `OOA_CAP_SCENE_RENDER` 能力。见[宿主调用约定](HOST_API.md#admbw64-的-c-接口)和[独立 C 工程](../tests/installed_adm_c/README.md)。CLI 经同一接口列出 ADM 文件的节目与物理轨（TrackUID、CHNA 行、对象路径），检查源长度、绑定与场景，并把所选节目渲染为 WAVE；普通 WAVE 不进入该路径。见[文件工具](HOST_API.md#admbw64-文件)。
 
 C++ 宿主也可链接实验性 `OpenObjectAudioAdm::adm`，使用匹配的编译器/标准库 ABI 并随套件重新编译。[C++ 安装与独立消费](../tests/installed_adm/README.md)包含迁移后的读取、seek、渲染和与原版 libadm、旧 C SDK 同进程使用的验证。
 
@@ -54,12 +54,13 @@ ADM DirectSpeakers 连续增益自动化、Cartesian、活动 extent/diffuse/div
 | 构建或接口 | 当前合同 |
 | --- | --- |
 | 默认无后端构建 | 合成帧创建、持有及查询可用；未编入的解码与渲染入口返回 `OOA_UNSUPPORTED` |
+| 仅读取构建 | `tools/build_sdk.py build --config read`：E-AC-3/JOC 解码与 ADM/BW64 读取，不含任何渲染器；场景与原生渲染、IAMF/OAR 入口返回 `OOA_UNSUPPORTED`，能力查询只报告 `decode`、`joc`、`adm_read` |
 | 完整构建 | 使用固定的解码、渲染、ADM、IAMF/OAR 和 CLI 依赖，具体组件见 [SDK 构建入口](SDK_BUILD.md) |
 | C ABI | C11 头文件、版本化函数表、旧结构前缀及不可变帧。ABI 1.2 新增 `access_unit_probe`，ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM 读取及视图。按 ABI 1.1、1.2、1.3 头文件编译的宿主沿用原表前缀；当前为预发布兼容验证阶段 |
-| Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供基础声道解码会话与 Python 自有 PCM；场景、渲染与播放不在首期范围，见 [PYTHON.md](PYTHON.md) |
-| 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
+| Python 封装 | 安装在 `share/OpenObjectAudio/python` 的 ctypes 封装，提供基础声道解码会话与 Python 自有 PCM，并报告所加载库的 ABI、版本、全部能力（含 ADM、IAMF、OAR）与原生渲染算法；场景、渲染与播放不在首期范围，见 [PYTHON.md](PYTHON.md) |
+| 构建与校验工具 | [`tools/build_sdk.py`](SDK_BUILD.md) 从本地固定材料构建默认核心、仅读取或完整 SDK 并验证安装；[`tools/verify_audio.py`](VERIFY_AUDIO.md) 按清单比较 CLI 输出与参考 |
 | 线程 | 解码会话、读取器与 renderer 在宿主工作线程串行调用；`OOA_CAP_REALTIME` 为 false。音频设备回调消费宿主准备的 PCM |
-| 平台证据 | ABI 1.3 已通过 Linux、macOS、Windows 的完整 Release 工作流，以及 Linux ASan/UBSan 工作流。各完整任务均通过迁移安装后的通用、ADM C++、IAMF C++ 与 IAMF C11 消费测试。默认核心另覆盖 Linux arm64 与 Python 3.9。见[三平台验证](VALIDATION.md#abi-13-三平台验证)。MSVC 的默认 Debug 调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）仍超出支持范围，见[历史验证](VALIDATION.md#windows-默认核心) |
+| 平台证据 | ABI 1.4 的完整 SDK（E-AC-3/JOC、ADM/BW64、libear、IAMF/OAR 与 CLI 同时启用）已通过 Linux、macOS、Windows 的 Release 工作流，以及 Linux ASan/UBSan 工作流。各完整任务均通过迁移安装后的通用 C/Python、ADM C++、ADM C11、IAMF C++ 与 IAMF C11 消费测试；Windows 另通过只含 IAMF/OAR 的配置。默认核心另覆盖 Linux arm64 与 Python 3.9。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)；ABI 1.3 的记录见[三平台验证](VALIDATION.md#abi-13-三平台验证)。MSVC 的默认 Debug 调试迭代器（`_ITERATOR_DEBUG_LEVEL=2`）仍超出支持范围，见[历史验证](VALIDATION.md#windows-默认核心) |
 
 库独立于 JUCE、播放器界面和系统输出设备。Moonwake 是集成客户端，其设备协商、效果链和物理扬声器验收归宿主管理。C 接口的调用步骤与示例见[宿主接口](HOST_API.md)；只用 `ooa/ooa.h` 的[最小播放宿主](../tests/player_host.c)完成打开、选节目、读取、seek、切换目标与排空，见[验证记录](VALIDATION.md#播放宿主)。
 

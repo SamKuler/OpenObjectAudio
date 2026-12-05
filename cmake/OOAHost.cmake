@@ -190,7 +190,7 @@ if(OOA_CLI_BOOST_PREFIX)
         message(FATAL_ERROR "The CLI requires KISS FFT and a FFmpeg prefix built with --with-file-io")
     endif()
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
-    add_executable(ooa_cli src/cli/main.cpp src/cli/media.cpp src/cli/metadata.cpp)
+    add_executable(ooa_cli src/cli/main.cpp src/cli/adm.cpp src/cli/media.cpp src/cli/metadata.cpp)
     target_compile_features(ooa_cli PRIVATE cxx_std_20)
     target_link_libraries(ooa_cli PRIVATE ooa_shared ooa_ffmpeg_file_io ooa_cli_boost ooa ooa_iamf_obu)
     target_include_directories(ooa_cli BEFORE PRIVATE "${OOA_CLI_BOOST_PREFIX}/include")
@@ -224,8 +224,12 @@ if(OOA_CLI_BOOST_PREFIX)
             # The ISF scene builder checks its JOC rows with the pinned Huffman tables.
             target_compile_definitions(ooa_cli_fixture PRIVATE OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
         endif()
+        set(ooa_cli_test_args --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
+        if(TARGET ooa_adm_c_api_fixture)
+            list(APPEND ooa_cli_test_args --adm-fixture "$<TARGET_FILE:ooa_adm_c_api_fixture>")
+        endif()
         add_test(NAME ooa.cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/cli_tests.py"
-            --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")
+            ${ooa_cli_test_args})
         add_test(NAME ooa.verify_audio_cli
             COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/verify_audio_tests.py"
                 --cli "$<TARGET_FILE:ooa_cli>" --fixture "$<TARGET_FILE:ooa_cli_fixture>")

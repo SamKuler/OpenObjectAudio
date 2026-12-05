@@ -137,7 +137,7 @@ ooa render input.mkv --stream 2 --programme 1 --target 5.1.4 --native-profile oo
 ooa render input.ec3 --target 7.1.4 --native-profile ooa-isf-reference-v1 --output isf.wav
 ```
 
-CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`（16 路，顺序同 `OOA_9_1_6`，`wave_mask` 为 0），其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器；`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前，WAVE 声道掩码无法表达这一顺序，故 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）和 `ooa-isf-reference-v1`（ID 3）；`capabilities` 的 `native_render_profiles` 逐个查询这三个 ID，只列出 C 接口报告支持的项。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
+CLI 的原生渲染目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`9.1.6`（16 路，顺序同 `OOA_9_1_6`，`wave_mask` 为 0），其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器；`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前，WAVE 声道掩码无法表达这一顺序，故 `wave_mask` 为 0，实际顺序以 sidecar 的 `speakers` 为准。`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）和 `ooa-isf-reference-v1`（ID 3）；`capabilities` 的 `native_render_profiles` 逐个查询这三个 ID，只列出 C 接口报告支持的项。`capabilities` 输出一行 JSON：所加载库的 `abi_major`、`abi_minor` 与 `library_version`，`features` 按 `ooa_capability_query` 的顺序给出 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read` 是否可用，`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`）。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。文件输入覆盖已启用的 AC-3/E-AC-3 裸流及 MOV/MP4、Matroska、WAVE 解复用范围。
 
 `ooa tracks INPUT` 按容器头中发现的流输出 JSONL 目录。每行的 `stream` 是容器中从零开始的实际流索引，其他字段包括 `media_type`、`codec`、`codec_supported`、`sample_rate`、`channels`、`title`、`language` 和 `default`。`codec_supported` 与 `default` 始终为布尔值，未设置 default 标记时为 `false`。其余可选属性缺失或文本不是有效 UTF-8 时为 `null`；采样率和声道数只用于音频流。目录仅描述文件头信息，`codec_supported` 表示 AC-3/E-AC-3 编码种类受支持，完整 JOC 场景和目标渲染能力由后续处理判断。
 
@@ -180,5 +180,24 @@ ooa render input.iamf --presentation 43 --target binaural --output ears.wav
 - `inspect` 先输出 `input`、`sequence`（profile 与描述符字节数）、`codec_config`、`audio_element`（类型、编码、子流、声道数、可伸缩层数与布局代码）、`presentation` 各行，再解码所选 presentation，输出 `configuration`（各元素的 IamfElementInfo）与每个时间单元一行 `unit`：字节偏移、起始样本、有效范围、各元素的信号 ID、mix gain 与位置子块（样本区间、块内刻度、动画与数值）、输出 mix gain 以及场景绑定结果。
 - `render` 的目标为 `2.0`、`5.1`、`7.1`、`5.1.4`、`7.1.4`、`9.1.6`（16 路，顺序与身份见[格式说明](formats/iamf-oar.md#oar-渲染器)，`wave_mask` 为 0）与 `binaural`，经 [OAR 渲染器](formats/iamf-oar.md#oar-渲染器)输出 float32 WAVE。sidecar 的 `segment` 记录扬声器身份（耳机为 `left_ear`／`right_ear`）、`delay_samples`、`tail_samples` 与位置更新粒度，`unit` 行另含 `render` 与实际写出的切片。导出每帧的有效样本；有效范围之外的输入样本先置零再渲染，不留痕迹；最后一个有效样本之后继续写出 `tail_samples` 个样本的渲染尾部（扬声器目标为 0，双耳为滤波器长度减一）。
 - 所选 presentation 不存在时 stderr 输出 `{"type":"diagnostic","status":"not_found",…}` 并列出码流中的 ID，编码、采样率、层数或 sub-mix 数超出范围时给出对应阶段与原因，退出码为 1；输出文件不发布。
+
+### ADM/BW64 文件
+
+带 ADM 元数据的 WAVE、RF64 与 BW64 文件（含 `axml`、`bxml`、`sxml` 或 `chna` 区块，识别只沿区块头走一遍，按 `ds64` 取 64 位长度）经 `libooa` 的 [ADM C 接口](#admbw64-的-c-接口)读取，不经 FFmpeg；没有这些区块的普通 WAVE 仍走容器路径（`tracks` 列出其 PCM 流，`programmes` 等按 E-AC-3 处理并报告没有可解码的音频）。库没有 `OOA_CAP_ADM_READ` 时，ADM 输入报错退出；`render` 另需 `OOA_CAP_SCENE_RENDER`。
+
+```sh
+ooa programmes input.wav
+ooa tracks input.wav
+ooa inspect input.wav --programme APR_1001 --output report.jsonl
+ooa render input.wav --programme APR_1001 --target 5.1 --output rendered.wav
+```
+
+`--programme` 对 ADM 输入是 `audioProgrammeID`，缺省时读取器选择数值最小的节目，没有节目时读取根对象。`--stream`、`--presentation`、`decode`、`--base`、`--native-profile` 与 `binaural` 只适用于其他格式，对 ADM 输入报参数错误。
+
+- `programmes` 每个 `audioProgramme` 一行：`id`、`name`、原始 `start`／`end`、`default`（不指定 `--programme` 时选中），以及按 `render` 与 `inspect` 的方式打开该节目的结果：`readable`、元素数、可读帧数、声明帧数，不可读时 `diagnostic` 给出阶段、状态与位置。没有节目的文件输出一行 `id` 为 `null` 的根对象呈现。
+- `tracks` 每条物理 PCM 轨一行（`track` 与 CHNA 相同，从 1 开始；位深、采样率、源帧数），`bindings` 列出各可读节目绑定到该轨的元素：节目、元素与信号 ID、TrackUID、channel、content、CHNA 行（从 0 开始）、pack 实例与槽、对象路径（含同一引用的出现序号）与 pack 路径。打不开的节目各有一行 `programme_unreadable`。静音槽不占物理轨，不出现在轨的绑定中。
+- `inspect` 输出 `input`（profile、所选节目、采样率、声道数、位深、AXML 版本、源帧数、节目声明帧数、实际可读帧数、AXML 字节数）、各 `programme` 行（`selected` 标出所选节目）、所选节目每个元素的 `binding` 行（字段同上，静音槽的 TrackUID、物理轨与 CHNA 行为 `null`），再逐块输出 `frame`：信号、元素与其扬声器、`OOA_ADM_POLAR` 更新的端点与精确分数时刻（`begin_fraction`／`end_fraction` 为 `[分子, 分母]`，整数样本时刻减去该分数即原端点）、DirectSpeakers 的位置、范围、增益、频率、common pack 与原序标签。`end` 行汇总帧数与样本数。
+- `render` 以 `OOA_SCENE_PROFILE` 的场景渲染器输出 float32 WAVE，样本数恰为实际可读帧数（节目声明长度短于源 PCM 时按声明长度）。sidecar 的 `segment` 记录渲染器给出的扬声器顺序与身份、`render_profile`（`scene`）、`input_profile`（`adm_direct_polar_v1`）与所选节目，`frame` 行另含 `render` 与实际写出的切片。目标名同 E-AC-3；场景渲染器不接受的布局（如 ADM 点对象与 DirectSpeakers 的 7.1.4、9.1.6）以渲染器诊断退出。
+- 打开、读取或渲染失败时，stderr 输出 `{"type":"diagnostic","format":"adm",…}`：`stage`（`container`、`xml`、`binding`、`timeline`、`reader`）、`status_name`、字节偏移、XML 行列、CHNA 行与消息，退出码为 1，输出文件不发布。
 
 [独立 C11 示例](../examples/README.md)通过安装后的 `OOA::ooa` 目标构建。流式解码示例读取裸流，演示部分输入接受、背压、配置确认和 EOF 排空，打印实际 PCM 统计；渲染示例创建合成场景并输出两个样本。测试中的 C11 与独立 ctypes 消费者验证函数表、实际 PCM、容量、所有权和状态转换；自动测试保持无声、无原生窗口。

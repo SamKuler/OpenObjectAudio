@@ -734,8 +734,11 @@ int main(int argc, char** argv) {
     ooa_capability_info info = INIT(ooa_capability_info);
     query.feature = OOA_CAP_JOC;
     CHECK(api.query_capability(&query, &info) == OOA_OK);
-    if (!info.supported) {
-        printf("this library does not decode JOC; nothing to play\n");
+    const uint32_t joc = info.supported;
+    query.feature = OOA_CAP_OAMD_RENDER;
+    CHECK(api.query_capability(&query, &info) == OOA_OK);
+    if (!joc || !info.supported) {
+        printf("this library does not decode JOC or render OAMD; nothing to play\n");
         return 77;
     }
     uint32_t seek_exact = UINT32_MAX, switch_exact = UINT32_MAX, restarts[MAX_RESTARTS], restart_count = 0;
