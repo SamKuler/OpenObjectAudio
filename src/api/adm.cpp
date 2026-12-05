@@ -360,8 +360,12 @@ ooa_status OOA_CALL adm_binding_path(const ooa_adm_metadata* metadata, uint64_t 
 #endif
 }
 
+// Reads scene data only, so frames that a host created carry the view in every build.
 ooa_status OOA_CALL adm_direct_speaker(const ooa_frame* frame, uint32_t index, ooa_adm_direct_speaker_view* out) noexcept {
-#ifdef OOA_HAVE_ADM
+    const auto text = [](const std::optional<std::string>& value) { return value ? value->c_str() : nullptr; };
+    const auto optional_value = [](std::optional<double> value) {
+        return ooa_adm_optional_double{value.has_value(), value.value_or(0)};
+    };
     if (!frame || index >= frame->elements.size() || frame->elements[index].view.kind != OOA_ADM_DIRECT_SPEAKER)
         return OOA_INVALID_ARGUMENT;
     const auto& direct = std::get<ooa::AdmDirectSpeaker>(frame->scene->data().elements[index].content);
@@ -384,8 +388,5 @@ ooa_status OOA_CALL adm_direct_speaker(const ooa_frame* frame, uint32_t index, o
     v.speaker_labels = labels.data();
     v.speaker_label_count = labels.size();
     return output(out, v);
-#else
-    return OOA_UNSUPPORTED;
-#endif
 }
 } // namespace host

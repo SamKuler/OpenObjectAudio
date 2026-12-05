@@ -52,6 +52,6 @@ jobs:
           cmake --install "$RUNNER_TEMP/ooa-build" --config Release --prefix "$RUNNER_TEMP/ooa-sdk"
           mv "$RUNNER_TEMP/ooa-sdk" "$RUNNER_TEMP/ooa SDK"
           cmake -S tests/installed -B "$RUNNER_TEMP/ooa-consumer" \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK"
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ooa SDK" -DOOA_EXPECTED_FEATURES=none
           cmake --build "$RUNNER_TEMP/ooa-consumer" --config Release --parallel 2
           ctest --test-dir "$RUNNER_TEMP/ooa-consumer" -C Release --output-on-failure

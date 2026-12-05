@@ -51,6 +51,10 @@ DirectSpeakers 采用 BS.2127 的块内固定增益合同，相邻块在边界�
 
 帧内的 `OOA_ADM_POLAR` 更新保留分数采样端点，`OOA_ADM_DIRECT_SPEAKER` 元素保留原生 polar 位置、范围、扬声器标签、common pack ID、增益和频率字段。具备 `OOA_CAP_SCENE_RENDER` 的构建可用通用 `OOA_SCENE_PROFILE` 生成目标 PCM。调用步骤和错误语义见[宿主接口](../HOST_API.md#admbw64-的-c-接口)，独立 C 工程见[安装消费](../../tests/installed_adm_c/README.md)。
 
+## 命令行
+
+`ooa` CLI 通过同一 C 接口读取带 ADM 元数据的 WAVE、RF64 与 BW64 文件：`programmes` 列出节目并逐个检查能否打开，`tracks` 按物理轨列出各节目的 TrackUID、CHNA 行与对象路径，`inspect` 报告源长度、声明长度、实际可读长度、绑定与逐块场景，`render` 经场景渲染器写出恰为可读长度的 WAVE，sidecar 记录扬声器身份与渲染 profile。没有 ADM 区块的普通 WAVE 不进入 ADM 路径。见[文件工具](../HOST_API.md#admbw64-文件)。
+
 ## C++ 消费与所有权
 
 使用[独立安装说明](../../tests/installed_adm/README.md)配置 `OpenObjectAudioAdm::adm`。一个 worker 串行使用一个 reader：

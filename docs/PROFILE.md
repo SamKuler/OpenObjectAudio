@@ -38,11 +38,11 @@
 | 精确时间 | 源样本时钟、PTS／DTS、577 样本 JOC 延迟与 1152 样本滤波尾部由持续流测试逐周期核对；seek 后的样本位置由播放宿主核对 | 满足 | — |
 | 状态转换 | 配置确认、EOF 与重复 `finish`、reset；两次 JOC 序列重启（三个配置，后两个以新 epoch 确认）；seek（0–4 单元预滚动）与目标切换（0–4 个保留帧，配置边界后只用新配置的帧）逐样本对照连续播放，差异与斜坡规则的预测相符；200 次 seek 与 reset 循环逐样本相同；沿用属性在 reset 后缺少前驱、重新编码后恢复（OAMD 解析测试） | 满足（自写与 DEE 素材） | 斜坡规则只在 DEE 一种编码链的素材上测量；其他编码器的更新间隔与斜坡长度，以及跨 seek 点沿用属性的素材（恢复点更远）需要相应素材 |
 | 所有权 | 帧引用计数、reset 与会话销毁后仍可读的帧（持续流测试）；ASan/UBSan | 满足 | — |
-| 旧宿主 | 以 ABI 1.1 头文件编译的 C API 测试在 1.2 库上运行（构建树与安装目录）；1.0 结构前缀测试 | 满足 | — |
-| 长流内存 | Linux、macOS、Windows Release 各完成 8,192 AU × 4 周期、两次 reset 与 30 个进程内存检查点，运行内场景与 PCM 摘要一致。见[三平台验证](VALIDATION.md#abi-13-三平台验证) | 部分 | 更多输入和状态序列下的资源上限 |
+| 旧宿主 | 以 ABI 1.1、1.2、1.3、1.4 头文件编译的 C API 测试在当前 ABI 1.5 库上运行（构建树），安装目录覆盖 1.1、1.3 与 1.4；1.0 结构前缀测试。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) | 满足 | — |
+| 长流内存 | ABI 1.4 联合 CI 的 Linux、macOS、Windows Release 任务各完成 8,192 AU × 4 周期、两次 reset 与 30 个进程内存检查点，运行内场景与 PCM 摘要一致。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)，ABI 1.3 的记录见[三平台验证](VALIDATION.md#abi-13-三平台验证) | 部分 | 更多输入和状态序列下的资源上限 |
 | 独立数值对照 | 五份真实素材的跨平台输出一致；DEE 床的声道身份由编码器输入次序独立给出 | 部分 | 与商业参考渲染（如 Dolby Reference Player）在同一信号上的逐声道对照及误差预算 |
 | 错误诊断 | 截断、损坏、不支持组合的阶段与原因测试；解析路径的 sanitizer 运行 | 部分 | 覆盖引导的解析 fuzz |
-| 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费。见[三平台验证](VALIDATION.md#abi-13-三平台验证) | 满足 | — |
+| 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费，重跑时复用全部依赖。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) | 满足 | — |
 
 ## 仍需的证据
 

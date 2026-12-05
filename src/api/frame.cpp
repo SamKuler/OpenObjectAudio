@@ -29,6 +29,44 @@ ooa_status speakers(ooa_array a, SpeakerLayout& result) {
 }
 
 namespace {
+std::optional<double> bound(ooa_adm_optional_double v) {
+    return v.present ? std::optional<double>(v.value) : std::nullopt;
+}
+// ADM DirectSpeakers fields as a host describes them; SceneFrame::create checks their ranges.
+ooa_status make_adm_direct_speaker(const ooa_element_desc& input, AdmDirectSpeaker& out) {
+    if (input.signal_count != 1 || input.speakers.count || input.motions.count || input.surround_side_pair)
+        return OOA_INVALID_ARGUMENT;
+    if (input.struct_size < OOA_END_FIELD(ooa_element_desc, adm_direct_speaker))
+        return OOA_ABI_MISMATCH;
+    ooa_adm_direct_speaker_desc d{};
+    auto status = host::input(input.adm_direct_speaker, d, OOA_END_FIELD(ooa_adm_direct_speaker_desc, gain));
+    if (status != OOA_OK)
+        return status;
+    if (d.reserved || (d.speaker_label_count && !d.speaker_labels) || d.speaker_label_count > 1024)
+        return OOA_INVALID_ARGUMENT;
+    out.signal = SignalId(*input.signal_ids);
+    out.position = {d.azimuth, d.elevation, d.distance};
+    out.gain = d.gain;
+    out.azimuth_min = bound(d.azimuth_min);
+    out.azimuth_max = bound(d.azimuth_max);
+    out.elevation_min = bound(d.elevation_min);
+    out.elevation_max = bound(d.elevation_max);
+    out.distance_min = bound(d.distance_min);
+    out.distance_max = bound(d.distance_max);
+    out.low_pass = bound(d.low_pass);
+    out.high_pass = bound(d.high_pass);
+    if (d.common_pack_id)
+        out.common_pack_id = d.common_pack_id;
+    for (uint64_t i = 0; i < d.speaker_label_count; ++i) {
+        if (!d.speaker_labels[i])
+            return OOA_INVALID_ARGUMENT;
+        out.speaker_labels.emplace_back(d.speaker_labels[i]);
+    }
+    return OOA_OK;
+}
+SampleFraction sample_fraction(ooa_sample_fraction f) {
+    return {f.numerator, f.denominator ? f.denominator : 1};
+}
 ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
     if (!input.signal_count || !input.signal_ids)
         return OOA_INVALID_ARGUMENT;
@@ -49,11 +87,16 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
             return OOA_INVALID_ARGUMENT;
         MonoObject object{SignalId(*input.signal_ids)};
         bool initial = true;
-        auto status = each<ooa_motion>(input.motions, sizeof(ooa_motion), [&](const auto& m) -> ooa_status {
+        // Hosts built before ABI 1.5 pass motions without the trailing fractions.
+        auto status = each<ooa_motion>(input.motions, OOA_END_FIELD(ooa_motion, last), [&](const auto& m) -> ooa_status {
+            const bool fractional = m.begin_fraction.numerator || m.begin_fraction.denominator ||
+                                    m.end_fraction.numerator || m.end_fraction.denominator;
             const auto& a = m.first;
             const auto& b = m.last;
             ObjectMotion motion;
             if (m.kind == OOA_PHYSICAL_LINEAR) {
+                if (fractional)
+                    return OOA_INVALID_ARGUMENT;
                 motion = PhysicalRamp{m.begin_sample,
                                       m.end_sample,
                                       {{a.position.x, a.position.y, a.position.z}, a.gain},
@@ -62,7 +105,9 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
                 motion = AdmPolarRamp{m.begin_sample,
                                       m.end_sample,
                                       {a.position.x, a.position.y, a.position.z, a.gain},
-                                      {b.position.x, b.position.y, b.position.z, b.gain}};
+                                      {b.position.x, b.position.y, b.position.z, b.gain},
+                                      sample_fraction(m.begin_fraction),
+                                      sample_fraction(m.end_fraction)};
             } else
                 return OOA_UNSUPPORTED;
             if (initial)
@@ -75,6 +120,12 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data) {
         if (status != OOA_OK)
             return status;
         el.content = std::move(object);
+    } else if (input.kind == OOA_ADM_DIRECT_SPEAKER) {
+        AdmDirectSpeaker speaker;
+        auto status = make_adm_direct_speaker(input, speaker);
+        if (status != OOA_OK)
+            return status;
+        el.content = std::move(speaker);
     } else
         return OOA_UNSUPPORTED;
     data.elements.push_back(std::move(el));

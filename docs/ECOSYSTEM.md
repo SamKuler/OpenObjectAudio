@@ -43,14 +43,14 @@ ADM/S-ADM 的范围由 [BS.2076](https://www.itu.int/rec/R-REC-BS.2076/en) 和 [
 | --- | --- | --- |
 | P0 | ADM/BW64 点对象与 DirectSpeakers 子集 | programme 选择、TrackUID 到实际 PCM 的绑定、精确 block 时间、分块与 seek 一致、独立渲染对照、可迁移 C11 与 C++ SDK |
 | P0 | 既有 JOC 与公共接口稳定性 | 新格式构建保留旧 C ABI、旧算法与布局行为；独立宿主和安装消费通过 |
-| P1.1 | IAMF v2 与 OAR 的宿主消费 | C ABI 1.3 可读取原始码流、选择 mix presentation 并渲染，按各平台验证独立安装消费。C++ SDK 与 CLI 另支持 MP4 轨道提取 |
+| P1.1 | IAMF v2 与 OAR 的宿主消费 | C ABI 1.3 可读取原始码流、选择 mix presentation 并渲染，Linux、macOS 与 Windows 已验证独立安装消费。ABI 1.5 加入描述符目录与 MP4 轨道的样本表，C++ SDK 与 CLI 同样支持 MP4 |
 | P1.2 | 耳机输出 profile | 已有 OAR 双耳输出；后续 profile 分别验证两耳脉冲响应、坐标、运动、延迟与尾部 |
 | P1.3 | 通用 HOA 场景绑定 | 从一阶 ACN/SN3D 开始，验证系数身份、极性、归一化、旋转及扬声器和耳机输出 |
 | P2 | S-ADM 帧序列 | 元数据帧和 PCM 同步、状态保持、重同步；运输方式逐个验收 |
 | P2 | TrueHD 对象适配 | 第四 presentation 的源信号、对象绑定、OAMD/ISF、时钟与随机访问 |
 | P2 | MPEG-H 与 DTS:X 具体工具集 | 足够的渲染前接口、明确使用条件的素材、独立信号/元数据/目标 PCM 证据 |
 
-ADM/BW64 读取提供可选的 [C ABI 1.4 接口](HOST_API.md#admbw64-的-c-接口)和独立的实验性 C++ SDK。IAMF/OAR 同时提供 C++ SDK 与 `libooa` 的可选 [C ABI 1.3 接口](HOST_API.md#iamfoar-的-c-接口)，其输入为原始 IAMF 描述符和时间单元。
+ADM/BW64 读取提供可选的 [C ABI 1.4 接口](HOST_API.md#admbw64-的-c-接口)和独立的实验性 C++ SDK。IAMF/OAR 同时提供 C++ SDK 与 `libooa` 的可选 [C ABI 1.3 接口](HOST_API.md#iamfoar-的-c-接口)，其输入为原始 IAMF 描述符和时间单元；ABI 1.5 加入描述符目录和 MP4 中 IAMF 轨的样本表。
 
 ## 各方向的实现接点
 

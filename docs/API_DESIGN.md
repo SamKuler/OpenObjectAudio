@@ -110,7 +110,7 @@ ooa_status ooa_get_api(uint32_t required_major, uint32_t minimum_minor,
 
 bootstrap 检查主版本、最低次版本和表容量，返回实际 major/minor；table_size 是容量真源，返回的 struct_size 保持该值。兼容的旧表前缀可以成功返回。新增函数须同时满足其整个字段落在 table_size 与 written_size 内、指针非空、能力支持。首个 ABI 冻结前，为 Windows 导出和调用约定提供统一宏，并在 macOS、Linux、Windows 的目标架构上验证布局与调用。
 
-`frame_create` 接收合成信号和宿主已有的 PCM，在工作线程验证并深拷贝描述和 PCM。ABI 1.4 的 ADM 读取器直接交付 `ooa_frame` 与独立持有的绑定元数据。两种帧均可送入通用场景 renderer。[ADM/BW64 宿主接口](HOST_API.md#admbw64-的-c-接口)
+`frame_create` 接收合成信号和宿主已有的 PCM，在工作线程验证并深拷贝描述和 PCM。ABI 1.4 的 ADM 读取器直接交付 `ooa_frame` 与独立持有的绑定元数据；ABI 1.5 起 `frame_create` 也能描述其中的 ADM DirectSpeakers 元素与分数运动端点，宿主可由读取器帧的视图重建同一场景。两种帧均可送入通用场景 renderer。[ADM/BW64 宿主接口](HOST_API.md#admbw64-的-c-接口)
 
 `ooa_rational` 与 `ooa_time` 是尺寸固定的值类型，新增语义通过外层可扩展结构或新值类型表达。所有句柄、帧与借用视图归属创建它们的库实例/API 表；配对操作使用同一实例，卸载动态库前释放其全部对象。
 

@@ -12,4 +12,6 @@ cmake --build /tmp/ooa-iamf-c-consumer --config Release
 ctest --test-dir /tmp/ooa-iamf-c-consumer -C Release --output-on-failure
 ```
 
+给出 `-DOOA_IAMF_HOST_FIXTURE_DIR`（由 `ooa_iamf_host_c_api_fixture DIR` 写入）时另运行 [ABI 1.5 测试](../iamf_host_c_api_tests.c)：描述符目录、能否解码的结论，以及普通与分片 MP4 中 IAMF 轨的样本表、按预滚动 seek 和与原始序列逐样本相同的解码。
+
 SDK 需启用 IAMF/OAR。Windows 上 CTest 将 SDK 的 DLL 目录加入 `PATH`，需要 CMake 3.22 或更高版本。

@@ -72,6 +72,18 @@ class BuildError(RuntimeError):
     pass
 
 
+# Each configuration's components, and the capabilities its libooa must report.
+# The read configuration has the readers without any renderer: E-AC-3/JOC
+# decoding and ADM/BW64 reading. libear is built only for the Boost headers the
+# ADM recipe takes from its prefix; the SDK is configured without it.
+READ_COMPONENTS = ("kissfft", "ffmpeg-file-io", "cli-boost", "adm", "bw64", "etsi-joc-tables")
+CONFIG_FEATURES = {
+    "core": (),
+    "read": ("decode", "joc", "adm_read"),
+    "full": ("decode", "joc", "scene_render", "oamd_render", "isf", "iamf_decode", "oar_render", "adm_read"),
+}
+
+
 def digest_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as data:
@@ -531,7 +543,15 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     name = f"{args.config}-{args.variant}"
     install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
-    selected = components() if args.config == "full" else []
+    every = components()
+    if args.config == "full":
+        selected = every
+    elif args.config == "read":
+        wanted = set(READ_COMPONENTS)
+        wanted |= {d for c in every if c.name in wanted for d in c.depends}
+        selected = [c for c in every if c.name in wanted]
+    else:
+        selected = []
     needed = sorted({material for component in selected for material in component.materials})
     archives = scan_materials([d.resolve() for d in args.materials], pins) if needed else {}
     missing = [pins[material] for material in needed if material not in archives]
@@ -554,7 +574,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         result = cache.ensure(component, args.variant, archives, pins, args.jobs, built)
         built[component.name] = result
         report["components"].append(result)
-        prefixes[component.cmake] = result["prefix"]
+        if args.config != "read" or component.name in READ_COMPONENTS:
+            prefixes[component.cmake] = result["prefix"]
     report["blocked_components"] = blocked
     if blocked:
         report["status"] = "missing_materials"
@@ -624,7 +645,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
         package_dirs = {config.stem.removesuffix("Config"): config.parent
                         for config in relocated.rglob("OpenObjectAudio*Config.cmake") if config.is_file()}
         fixture = built_program(build_dir, "ooa_cli_fixture", build_type)
-        consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}")
+        consume("tests/installed", scratch[0], "OpenObjectAudio", f"-DOOA_TEST_FIXTURE={fixture or ''}",
+                f"-DOOA_EXPECTED_FEATURES={';'.join(CONFIG_FEATURES[args.config]) or 'none'}")
         adm_writer = built_program(build_dir, "ooa_adm_reader_tests", build_type)
         if adm_writer and "OpenObjectAudioAdm" in package_dirs:
             run([str(adm_writer), "--write-fixtures", str(scratch[2])], log, env=env)
@@ -643,8 +665,14 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
             iamf_c_scratch.mkdir()
             full, seek, masked = (iamf_c_scratch / f"{kind}.iamf" for kind in ("full", "seek", "masked"))
             run([str(iamf_writer), str(full), str(seek), str(masked)], log, env=env)
+            host_files = []
+            host_writer = built_program(build_dir, "ooa_iamf_host_c_api_fixture", build_type)
+            if host_writer:
+                run([str(host_writer), str(iamf_c_scratch / "host")], log, env=env)
+                host_files = [f"-DOOA_IAMF_HOST_FIXTURE_DIR={iamf_c_scratch / 'host'}"]
             consume("tests/installed_iamf_c", iamf_c_scratch / "build", "OpenObjectAudio",
-                    f"-DOOA_IAMF_FIXTURE={full}", f"-DOOA_IAMF_SEEK_FIXTURE={seek}", f"-DOOA_IAMF_MASKED_FIXTURE={masked}")
+                    f"-DOOA_IAMF_FIXTURE={full}", f"-DOOA_IAMF_SEEK_FIXTURE={seek}", f"-DOOA_IAMF_MASKED_FIXTURE={masked}",
+                    *host_files)
         previous = install_root / f".{name}.previous-{token}"
         if final.exists():
             final.rename(previous)
@@ -746,10 +774,12 @@ def main(argv: list[str] | None = None) -> int:
     listing = commands.add_parser("materials", help="list the pinned archives the full SDK needs")
     listing.add_argument("--check", type=Path, action="append", help="report which archives a directory holds")
     sdk = commands.add_parser("build", help="build dependencies, then build, test, install and consume the SDK")
-    sdk.add_argument("--config", choices=("core", "full"), default="core")
+    sdk.add_argument("--config", choices=tuple(CONFIG_FEATURES), default="core",
+                     help="core: no backends; read: E-AC-3/JOC decoding and ADM reading without renderers; "
+                          "full: every backend")
     sdk.add_argument("--variant", choices=("release", "sanitize"), default="release")
     sdk.add_argument("--materials", type=Path, action="append", default=[],
-                     help="directory of local archives (repeatable); required for --config full")
+                     help="directory of local archives (repeatable); required for --config read and full")
     sdk.add_argument("--cache", type=Path, required=True, help="reusable dependency prefixes")
     sdk.add_argument("--build", type=Path, required=True, help="OOA build trees, one per configuration")
     sdk.add_argument("--install", type=Path, required=True, help="installed SDKs, one per configuration")
@@ -769,11 +799,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if args.config == "full" and not args.materials:
-        parser.error("--config full needs --materials")
-    if args.config == "full" and args.variant == "sanitize" and os.name == "nt":
+    if args.config != "core" and not args.materials:
+        parser.error(f"--config {args.config} needs --materials")
+    if args.config != "core" and args.variant == "sanitize" and os.name == "nt":
         # The sanitizer flags of the dependency recipes are GCC/Clang options.
-        parser.error("on Windows the full configuration is built as --variant release")
+        parser.error(f"on Windows the {args.config} configuration is built as --variant release")
     # Publishing an SDK replaces its directory and a changed build tree is deleted, so the
     # build tree, the installed SDK and the cache must not be the same directory or contain
     # one another. Checked before anything is written.
