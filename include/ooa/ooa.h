@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 4u
+#define OOA_ABI_MINOR 5u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -706,6 +706,129 @@ typedef struct {
     uint64_t speaker_label_count;
 } ooa_adm_direct_speaker_view;
 
+/* ABI 1.5. The descriptor OBUs at the start of an IA sequence, whatever their
+   codecs, and what the reader makes of each mix presentation, before anything
+   is decoded. The probe bytes begin the stream; at_end says that no bytes
+   follow. NEED_INPUT asks for more bytes. The catalogue copies what it
+   reports; view pointers stay valid until iamf_catalogue_release. */
+typedef struct ooa_iamf_catalogue ooa_iamf_catalogue;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t primary_profile, additional_profile, codec_count, element_count, presentation_count, reserved;
+    uint64_t descriptor_bytes; /* Where the first data OBU begins. */
+} ooa_iamf_catalogue_view;
+/* codec is the IAMF codec_id four-character code (ipcm, Opus, mp4a, fLaC);
+   decoded says whether this library decodes it. LPCM carries its own rate and
+   sample size. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t id, samples_per_frame;
+    const char* codec;
+    int32_t roll_distance;
+    uint32_t decoded, sample_rate_known, sample_rate, sample_size_known, sample_size;
+} ooa_iamf_codec_view;
+/* type is OOA_IAMF_CHANNEL, OOA_IAMF_SCENE or OOA_IAMF_OBJECT. channels count
+   the highest layer, the objects or the ambisonics output; a channel element
+   gives its layers and the highest layer's IAMF loudspeaker_layout. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t id, type, codec_config_id, channels, layers, loudspeaker_layout_known, loudspeaker_layout;
+    uint32_t substream_count;
+    const uint32_t* substreams;
+} ooa_iamf_audio_element_view;
+typedef struct {
+    const char *language, *text;
+} ooa_iamf_label;
+/* support is OOA_OK when an ooa_iamf_reader created for this presentation
+   configures it from these descriptors; otherwise it is the status the reader
+   reports, with its stage (OOA_STAGE_IAMF_*), element and message. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t id, label_count, sub_mix_count;
+    const ooa_iamf_label* labels;
+    ooa_status support;
+    uint32_t support_stage, support_element_known, support_element;
+    const char* support_message;
+} ooa_iamf_presentation_view;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t element_count, layout_count, output_mix_gain_parameter_id;
+    double default_output_mix_gain_db;
+} ooa_iamf_sub_mix_view;
+/* annotations hold one string per presentation label, in label order. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t element_id, headphones_rendering_mode, binaural_filter_profile, mix_gain_parameter_id;
+    double default_mix_gain_db;
+    const char* const* annotations;
+    uint32_t annotation_count;
+} ooa_iamf_mix_element_view;
+/* layout_type 2 names the IAMF sound_system of a loudspeaker layout, 3 is binaural. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t layout_type, sound_system_known, sound_system;
+} ooa_iamf_layout_view;
+
+/* ABI 1.5. IAMF tracks of an ISO base media file (IAMF section 6), read through
+   the read_at contract of ooa_adm_input. Zero limits select the defaults. Box
+   structure and sample tables are read, payloads are not: a host feeds a
+   track's descriptors, then the bytes of consecutive samples, to an
+   ooa_iamf_reader. The handle lists every track; an IAMF track that cannot be
+   read says why in its view. It keeps copies and needs no callback after open. */
+typedef struct ooa_iamf_mp4 ooa_iamf_mp4;
+typedef struct {
+    uint32_t struct_size, required_flags;
+    void* context;
+    ooa_adm_read_at read_at;
+    uint64_t byte_count;
+    uint64_t max_box_bytes, max_samples; /* 'moov' and each 'moof' in memory; samples per track. */
+    uint32_t max_depth, reserved;
+} ooa_iamf_mp4_input;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t movie_timescale, track_count, iamf_track_count, reserved;
+} ooa_iamf_mp4_view;
+/* index is the track's position in 'moov'. readable marks an IAMF track whose
+   samples can be read; the fields from timescale on describe it. status, error
+   offset and message say why another IAMF track cannot be read. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t index, track_id, iamf, readable;
+    ooa_status status;
+    uint32_t sample_entry_count;
+    uint64_t error_offset;
+    const char* message;
+    const char* handler;
+    const char* const* sample_entries;
+    uint32_t timescale, fragmented;
+    uint64_t sample_count;
+    uint32_t edit_count, roll_known;
+    int32_t roll_distance;
+    uint32_t roll_implied;
+    uint64_t roll_samples;
+    const uint8_t* descriptors;
+    uint64_t descriptor_bytes, descriptors_offset;
+} ooa_iamf_mp4_track_view;
+/* Offset in the file; duration and decode time in the track timescale, the
+   duration without samples trimmed at the end (IAMF section 6.2.2). */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t size, duration;
+    uint64_t offset, decode_time;
+} ooa_iamf_mp4_sample_view;
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t segment_duration; /* Movie timescale. */
+    int64_t media_time;        /* Track timescale; -1 marks an empty edit. */
+} ooa_iamf_mp4_edit_view;
+/* sample holds decode_time (the last one starting at or before it); decoding
+   from preroll_sample, |roll_distance| samples earlier (IAMF section 3.5),
+   makes the frames from sample on exact. */
+typedef struct {
+    OOA_OUT_HEADER;
+    uint64_t sample, preroll_sample, preroll_decode_time;
+} ooa_iamf_mp4_locate_view;
+
 /* create/receive clear the output handle before validation. Frame getters,
    retain and release may run concurrently while the caller owns a reference.
    pending_config views survive repeated reads and finish until their pending
@@ -793,6 +916,31 @@ typedef struct {
     ooa_status(OOA_CALL* adm_binding)(const ooa_adm_metadata*, uint64_t index, ooa_adm_binding_view*);
     ooa_status(OOA_CALL* adm_binding_path)(const ooa_adm_metadata*, uint64_t binding_index, uint32_t kind, uint64_t index, ooa_adm_path_view*);
     ooa_status(OOA_CALL* adm_direct_speaker)(const ooa_frame*, uint32_t element_index, ooa_adm_direct_speaker_view*);
+    /* ABI 1.5. Create and open clear the output handle. Their optional
+       diagnostic reports a failure; its message stays valid until the next
+       catalogue create or MP4 open on the same thread. Indices start at 0. */
+    ooa_status(OOA_CALL* iamf_catalogue_create)(const ooa_probe_input*, ooa_iamf_catalogue**, ooa_diagnostic*);
+    void(OOA_CALL* iamf_catalogue_release)(ooa_iamf_catalogue*);
+    ooa_status(OOA_CALL* iamf_catalogue_info)(const ooa_iamf_catalogue*, ooa_iamf_catalogue_view*);
+    ooa_status(OOA_CALL* iamf_codec)(const ooa_iamf_catalogue*, uint32_t index, ooa_iamf_codec_view*);
+    ooa_status(OOA_CALL* iamf_audio_element)(const ooa_iamf_catalogue*, uint32_t index, ooa_iamf_audio_element_view*);
+    ooa_status(OOA_CALL* iamf_presentation)(const ooa_iamf_catalogue*, uint32_t index, ooa_iamf_presentation_view*);
+    ooa_status(OOA_CALL* iamf_sub_mix)(const ooa_iamf_catalogue*, uint32_t presentation, uint32_t index,
+                                       ooa_iamf_sub_mix_view*);
+    ooa_status(OOA_CALL* iamf_mix_element)(const ooa_iamf_catalogue*, uint32_t presentation, uint32_t sub_mix,
+                                           uint32_t index, ooa_iamf_mix_element_view*);
+    ooa_status(OOA_CALL* iamf_mix_layout)(const ooa_iamf_catalogue*, uint32_t presentation, uint32_t sub_mix,
+                                          uint32_t index, ooa_iamf_layout_view*);
+    ooa_status(OOA_CALL* iamf_mp4_open)(const ooa_iamf_mp4_input*, ooa_iamf_mp4**, ooa_diagnostic*);
+    void(OOA_CALL* iamf_mp4_release)(ooa_iamf_mp4*);
+    ooa_status(OOA_CALL* iamf_mp4_info)(const ooa_iamf_mp4*, ooa_iamf_mp4_view*);
+    ooa_status(OOA_CALL* iamf_mp4_track)(const ooa_iamf_mp4*, uint32_t index, ooa_iamf_mp4_track_view*);
+    /* track is the 'moov' position of a readable IAMF track. */
+    ooa_status(OOA_CALL* iamf_mp4_sample)(const ooa_iamf_mp4*, uint32_t track, uint64_t index, ooa_iamf_mp4_sample_view*);
+    ooa_status(OOA_CALL* iamf_mp4_edit)(const ooa_iamf_mp4*, uint32_t track, uint32_t index, ooa_iamf_mp4_edit_view*);
+    /* NOT_FOUND when decode_time lies at or after the end of the last sample. */
+    ooa_status(OOA_CALL* iamf_mp4_locate)(const ooa_iamf_mp4*, uint32_t track, uint64_t decode_time,
+                                          ooa_iamf_mp4_locate_view*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

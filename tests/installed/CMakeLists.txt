@@ -22,7 +22,7 @@ add_test(NAME ooa.installed_c_api
         "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3"
 )
 # Rebuild the same host with each frozen ABI header and run it on the installed library.
-foreach(minor IN ITEMS 1 3)
+foreach(minor IN ITEMS 1 3 4)
     set(target ooa_installed_c_api_abi_1_${minor}_tests)
     add_executable(${target} ../c_api_tests.c)
     set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -52,9 +52,16 @@ add_test(NAME ooa.installed_c_api_ffi
 
 # The installed Python package with the installed library and, when present, CLI.
 set(OOA_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_cli_fixture that generates multi-programme inputs")
+# The capabilities the SDK must report: a list of ooa_capability_query feature
+# names, or "none" for an SDK without backends. Empty skips the comparison.
+set(OOA_EXPECTED_FEATURES "" CACHE STRING "Capabilities the installed libooa must report")
 set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
 if(OOA_TEST_FIXTURE)
     list(APPEND ooa_python_args --fixture "${OOA_TEST_FIXTURE}")
+endif()
+if(OOA_EXPECTED_FEATURES)
+    string(REPLACE ";" "," ooa_expected_features "${OOA_EXPECTED_FEATURES}")
+    list(APPEND ooa_python_args --expect-features "${ooa_expected_features}")
 endif()
 add_test(NAME ooa.installed_python
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../python_wrapper_tests.py" ${ooa_python_args}
@@ -67,6 +74,7 @@ if(WIN32)
         message(FATAL_ERROR "the Windows consumer tests need CMake 3.22 or newer")
     endif()
     set_tests_properties(ooa.installed_c_api ooa.installed_c_api_abi_1_1 ooa.installed_c_api_abi_1_3
+        ooa.installed_c_api_abi_1_4
         ooa.installed_c_api_ffi ooa.installed_python ooa.installed_player PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<SHELL_PATH:$<TARGET_FILE_DIR:OOA::ooa>>")
 endif()

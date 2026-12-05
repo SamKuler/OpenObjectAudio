@@ -22,16 +22,19 @@ concurrency:
 
 jobs:
   full:
-    name: ${{ matrix.variant }} (${{ matrix.generator }})
+    name: ${{ matrix.config == 'read' && 'read-only ' || '' }}${{ matrix.variant }} (${{ matrix.generator }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {variant: release, generator: Unix Makefiles, slug: make}
-          - {variant: sanitize, generator: Unix Makefiles, slug: make}
-          - {variant: release, generator: Ninja Multi-Config, slug: ninja-multi}
+          - {config: full, variant: release, generator: Unix Makefiles, slug: make}
+          - {config: full, variant: sanitize, generator: Unix Makefiles, slug: make}
+          - {config: full, variant: release, generator: Ninja Multi-Config, slug: ninja-multi}
+          # The readers without any renderer: E-AC-3/JOC decoding and ADM
+          # reading. Its prefixes are those of the release Makefiles job.
+          - {config: read, variant: release, generator: Unix Makefiles, slug: read}
     env:
       CMAKE_GENERATOR: ${{ matrix.generator }}
     steps:
@@ -81,10 +84,19 @@ jobs:
           printf 'identity=%s-%s\n' "$image_os" "$image_version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.config == 'full'
         with:
           path: ~/ooa-cache
           key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
           restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ matrix.slug }}-
+
+      # The read-only job reuses the release Makefiles job's prefixes and saves none.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.config == 'read'
+        with:
+          path: ~/ooa-cache
+          key: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-${{ steps.cache-image.outputs.identity }}-${{ hashFiles('tools/build_*.py', 'tools/extract_*.py', 'third_party/**') }}
+          restore-keys: ooa-deps-${{ runner.os }}-${{ runner.arch }}-release-make-
 
       - name: Toolchain
         run: |
@@ -95,14 +107,14 @@ jobs:
           gcc --version | head -n 1; cmake --version | head -n 1; python3 --version
           echo "generator: $CMAKE_GENERATOR"; if command -v ninja > /dev/null; then ninja --version; fi
 
-      - name: Build, test, install and consume the full SDK
+      - name: Build, test, install and consume the SDK
         run: |
-          python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \
+          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
 
       - name: Observe long-stream process memory
-        if: matrix.variant == 'release' && matrix.slug == 'make'
+        if: matrix.config == 'full' && matrix.variant == 'release' && matrix.slug == 'make'
         timeout-minutes: 10
         run: |
           "$RUNNER_TEMP/build/full-release/ooa_stream_lifetime_tests" tests/c_api_room.ec3 8192
@@ -110,7 +122,7 @@ jobs:
       # The comparison table of the IAMF/OAR pipeline test (OAR against the
       # library's libear renderer for the same IAMF scenes), for the record.
       - name: OAR and libear energy shares
-        if: matrix.variant == 'release'
+        if: matrix.config == 'full' && matrix.variant == 'release'
         run: |
           set -euo pipefail
           program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_iamf_oar_pipeline_tests -type f | head -n 1)
@@ -119,7 +131,7 @@ jobs:
       # The tables of the Opus tests, for the record: decoding against FFmpeg's
       # own Opus decoder, and seeking against decoding from the start.
       - name: Opus comparison tables
-        if: matrix.variant == 'release'
+        if: matrix.config == 'full' && matrix.variant == 'release'
         run: |
           set -euo pipefail
           for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests; do
@@ -132,7 +144,7 @@ jobs:
       # pre-roll and target switches, against continuous playback, then the
       # same with the JOC sequence restarting at copies 16 and 32.
       - name: Player host tables
-        if: matrix.variant == 'release'
+        if: matrix.config == 'full' && matrix.variant == 'release'
         run: |
           set -euo pipefail
           host=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_player_host -type f | head -n 1)
@@ -146,6 +158,7 @@ jobs:
       # MP4 encapsulations must render to the same files as the raw sequences.
       # The Opus vectors are held to libiamf's rule for lossy codecs.
       - name: IAMF conformance vectors through the installed CLI
+        if: matrix.config == 'full'
         run: |
           set -euo pipefail
           corpus="$RUNNER_TEMP/iamf-corpus"
@@ -211,6 +224,7 @@ jobs:
       # slice; rendered by the installed CLI to 9.1.6 under every native
       # profile, each slice must land on the speaker of the channel that played.
       - name: E-AC-3/JOC 9.1.6 bed identity through the installed CLI
+        if: matrix.config == 'full'
         run: |
           set -euo pipefail
           corpus="$RUNNER_TEMP/joc-corpus"
@@ -243,10 +257,10 @@ jobs:
 
       - name: Rerun reuses every dependency
         run: |
-          python3 tools/build_sdk.py build --config full --variant ${{ matrix.variant }} \
+          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
             --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
-          python3 - "$RUNNER_TEMP/build/full-${{ matrix.variant }}/ooa-sdk-build.json" <<'EOF'
+          python3 - "$RUNNER_TEMP/build/${{ matrix.config }}-${{ matrix.variant }}/ooa-sdk-build.json" <<'EOF'
           import json, sys
           components = json.load(open(sys.argv[1]))["components"]
           print({c["component"]: c["reused"] for c in components})
@@ -261,7 +275,7 @@ jobs:
       # Only this run's prefixes are saved. Tables derived from the ETSI
       # attachments are regenerated on every run rather than cached.
       - name: Prune the dependency cache
-        if: always()
+        if: always() && matrix.config == 'full'
         run: |
           report="$RUNNER_TEMP/build/full-${{ matrix.variant }}/ooa-sdk-build.json"
           if [ -f "$report" ]; then python3 tools/build_sdk.py prune --cache ~/ooa-cache --keep "$report"; fi

@@ -88,7 +88,7 @@ libiamf 解 LPCM 与 Opus，不获取 FLAC 与 fdk-aac。fdk-aac 的许可另附
 
 ## 适配器
 
-实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。同一配置启用 `libooa` 的 [IAMF/OAR C ABI 1.3 接口](../HOST_API.md#iamfoar-的-c-接口)，接收原始描述符和时间单元。默认核心可独立构建，旧 ABI 1.1 与 1.2 的函数表前缀和既有 E-AC-3/JOC、ADM/BW64 行为保持兼容。
+实验性 C++ 组件 `ooa_iamf_adapter`（[`iamf_reader.hpp`](../../include/ooa/iamf_reader.hpp)）在配置 `OOA_IAMF_PREFIX` 与 `OOA_OAR_PREFIX` 时构建。CMake 核对两个前缀的固定记录、产物散列，以及 libiamf 前缀所用的 liboar 收据。同一配置启用 `libooa` 的 [IAMF/OAR C ABI 1.3 接口](../HOST_API.md#iamfoar-的-c-接口)，接收原始描述符和时间单元；ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表（[说明](../HOST_API.md#描述符目录与-mp4-中的-iamf-轨abi-15)）。默认核心可独立构建，旧 ABI 1.1 与 1.2 的函数表前缀和既有 E-AC-3/JOC、ADM/BW64 行为保持兼容。
 
 `describe_iamf()` 不解码，只读开头的描述符 OBU：IA 序列头的 profile、编码配置（四字符编码、帧长、LPCM 的采样率与位深、Opus 的 48 kHz、FLAC STREAMINFO 的采样率与位深）、音频元素（类型、编码配置、子流、声道数、可伸缩层数与最高层布局代码）与 mix presentation（按语言的标注、各 sub-mix 的元素及其标注、渲染配置、mix gain 定义与布局）。本库不解码的编码与布局同样列出。`iamf_presentation_support(bytes, config)` 给出按 `config` 构造的 `IamfReader` 对码流描述符 OBU 的结果：能配置所选 presentation 时为空，否则为该读取器报告的诊断（阶段、状态、消息与元素相同）；它只读描述符 OBU，之后的数据 OBU 仍可能无效。读取器先按描述符判断所选 presentation 能否解码与渲染（未知 ID 为 `not_found`；本构建不解码的编码（解码 LPCM 与 Opus）、非 48 kHz、多层声道元素、超过两个 sub-mix、引用缺失，以及 libiamf 按 IA profile（IAMF 6.2 节，Base-Advanced 及以上）舍弃的编码配置与 presentation：至多两个编码配置，第二个须与 LPCM 配置并存，帧长与采样率相同；有两个编码配置时只有一个 sub-mix 的 presentation，以及首个 sub-mix 用到两个编码配置的 presentation），只判断所选 presentation：其他 presentation 使用的编码、采样率或多层元素不妨碍所选 presentation 解码。随后由 libiamf 配置所选 presentation，它因其他检查仍不配置时（例如 Base-Advanced 中排在其他 presentation 之后的对象 presentation），按不支持报告，不改用其他 presentation；元素数与声道数上限同样按 `config` 判断。冗余副本按 `obu_redundant_copy` 跳过，同一 ID 的非冗余重复报无效数据。
 

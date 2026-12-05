@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: Apache-2.0
+// ABI 1.5 through ooa.h alone: the IAMF descriptor catalogue, and the IAMF tracks
+// of a plain and a fragmented MP4 file fed to the IAMF reader as a host would.
+#include <ooa/ooa.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(condition)                                                                 \
+    do {                                                                                 \
+        if (!(condition)) {                                                              \
+            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #condition); \
+            exit(1);                                                                     \
+        }                                                                                \
+    } while (0)
+#define INIT(type) {.struct_size = sizeof(type)}
+
+enum { frame = 480, units = 4, trimmed = 80, max_frames = 8 };
+
+static ooa_api_v1 api;
+static char directory[1024];
+
+typedef struct {
+    uint8_t* data;
+    uint64_t size;
+} bytes;
+
+static bytes load(const char* name) {
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    FILE* file = fopen(path, "rb");
+    CHECK(file);
+    CHECK(fseek(file, 0, SEEK_END) == 0);
+    const long size = ftell(file);
+    CHECK(size > 0 && fseek(file, 0, SEEK_SET) == 0);
+    bytes b = {malloc((size_t)size), (uint64_t)size};
+    CHECK(b.data && fread(b.data, 1, (size_t)size, file) == (size_t)size);
+    fclose(file);
+    return b;
+}
+
+static ooa_status OOA_CALL read_at(void* context, uint64_t offset, uint8_t* dst, uint64_t size) {
+    const bytes* b = context;
+    if (offset > b->size || size > b->size - offset) return OOA_IO_ERROR;
+    memcpy(dst, b->data + offset, (size_t)size);
+    return OOA_OK;
+}
+
+static int same(const char* a, const char* b) { return a && b && strcmp(a, b) == 0; }
+
+/* PCM of the frames an IAMF reader delivers for one presentation. */
+typedef struct {
+    uint32_t count;
+    int64_t start[max_frames];
+    uint32_t valid[max_frames];
+    float* pcm[max_frames]; /* Signals in order, valid samples each. */
+    uint32_t signals;
+} decoded;
+
+static void take(ooa_iamf_reader* reader, decoded* out) {
+    for (;;) {
+        ooa_frame* frame = NULL;
+        const ooa_status s = api.iamf_reader_receive(reader, &frame);
+        if (s == OOA_NEED_INPUT || s == OOA_END) return;
+        CHECK(s == OOA_OK && frame && out->count < max_frames);
+        ooa_frame_info info = INIT(ooa_frame_info);
+        CHECK(api.frame_info(frame, &info) == OOA_OK);
+        const uint32_t begin = info.codec_valid.begin_known ? info.codec_valid.begin : 0;
+        const uint32_t end = info.codec_valid.end_known ? info.codec_valid.end : info.sample_count;
+        float* pcm = malloc(sizeof(float) * info.signal_count * (end - begin) + 1);
+        CHECK(pcm);
+        for (uint32_t i = 0; i < info.signal_count; ++i) {
+            ooa_signal_view signal = INIT(ooa_signal_view);
+            CHECK(api.frame_signal(frame, i, &signal) == OOA_OK);
+            for (uint32_t n = begin; n < end; ++n)
+                pcm[i * (end - begin) + n - begin] = signal.samples[n * signal.sample_stride];
+        }
+        out->signals = info.signal_count;
+        out->start[out->count] = info.start_sample + begin;
+        out->valid[out->count] = end - begin;
+        out->pcm[out->count++] = pcm;
+        api.frame_release(frame);
+    }
+}
+
+static void push(ooa_iamf_reader* reader, const uint8_t* data, uint64_t size, decoded* out) {
+    while (size) {
+        uint32_t consumed = 0;
+        const uint32_t piece = size > 4096 ? 4096 : (uint32_t)size;
+        const ooa_status s = api.iamf_reader_push(reader, data, piece, &consumed);
+        CHECK(s == OOA_OK || s == OOA_NEED_INPUT || s == OOA_NEED_OUTPUT);
+        data += consumed;
+        size -= consumed;
+        take(reader, out);
+    }
+}
+
+static void finish(ooa_iamf_reader* reader, decoded* out) {
+    const ooa_status s = api.iamf_reader_finish(reader);
+    CHECK(s == OOA_OK || s == OOA_END);
+    take(reader, out);
+}
+
+static void free_decoded(decoded* d) {
+    for (uint32_t i = 0; i < d->count; ++i) free(d->pcm[i]);
+}
+
+/* Frame f of a and frame g of b carry the same valid samples. */
+static void same_frame(const decoded* a, uint32_t f, const decoded* b, uint32_t g) {
+    CHECK(a->signals == b->signals && a->start[f] == b->start[g] && a->valid[f] == b->valid[g]);
+    CHECK(memcmp(a->pcm[f], b->pcm[g], sizeof(float) * a->signals * a->valid[f]) == 0);
+}
+
+static ooa_iamf_reader* reader_at(int64_t start_sample) {
+    ooa_iamf_config config = INIT(ooa_iamf_config);
+    config.epoch = 1;
+    config.start_sample = start_sample;
+    ooa_iamf_reader* reader = NULL;
+    CHECK(api.iamf_reader_create(&config, &reader) == OOA_OK && reader);
+    return reader;
+}
+
+static ooa_iamf_catalogue* catalogue(const bytes* input, uint64_t size, uint32_t at_end, ooa_status expected) {
+    const ooa_probe_input probe = {sizeof(probe), 0, input->data, size, at_end, 0};
+    ooa_iamf_catalogue* out = (ooa_iamf_catalogue*)1;
+    ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+    CHECK(api.iamf_catalogue_create(&probe, &out, &diagnostic) == expected);
+    CHECK((expected == OOA_OK) == (out != NULL));
+    if (expected != OOA_OK && expected != OOA_NEED_INPUT)
+        CHECK(diagnostic.status == expected && diagnostic.stage == OOA_STAGE_IAMF_OBU && diagnostic.byte_known &&
+              diagnostic.message && diagnostic.message[0]);
+    return out;
+}
+
+static void test_catalogue(const bytes* raw, const bytes* mixed) {
+    catalogue(raw, 9, 0, OOA_NEED_INPUT);
+    catalogue(raw, 9, 1, OOA_CORRUPT); /* The bytes end inside an OBU. */
+    ooa_iamf_catalogue* c = catalogue(raw, raw->size, 1, OOA_OK);
+    ooa_iamf_catalogue_view info = INIT(ooa_iamf_catalogue_view);
+    CHECK(api.iamf_catalogue_info(c, &info) == OOA_OK);
+    CHECK(info.codec_count == 1 && info.element_count == 2 && info.presentation_count == 2);
+    /* The first data OBU, a temporal delimiter, follows the descriptors. */
+    CHECK(info.descriptor_bytes < raw->size && raw->data[info.descriptor_bytes] >> 3 == 4);
+
+    ooa_iamf_codec_view codec = INIT(ooa_iamf_codec_view);
+    CHECK(api.iamf_codec(c, 0, &codec) == OOA_OK);
+    CHECK(codec.id == 1 && same(codec.codec, "ipcm") && codec.samples_per_frame == frame && codec.decoded);
+    CHECK(codec.sample_rate_known && codec.sample_rate == 48000 && codec.sample_size_known && codec.sample_size == 16);
+    CHECK(api.iamf_codec(c, 1, &codec) == OOA_INVALID_ARGUMENT);
+
+    ooa_iamf_audio_element_view element = INIT(ooa_iamf_audio_element_view);
+    CHECK(api.iamf_audio_element(c, 0, &element) == OOA_OK);
+    CHECK(element.id == 10 && element.type == OOA_IAMF_OBJECT && element.channels == 1);
+    CHECK(element.substream_count == 1 && element.substreams[0] == 0 && !element.loudspeaker_layout_known);
+    CHECK(api.iamf_audio_element(c, 1, &element) == OOA_OK);
+    CHECK(element.id == 20 && element.type == OOA_IAMF_CHANNEL && element.channels == 2 && element.layers == 1);
+    CHECK(element.loudspeaker_layout_known && element.loudspeaker_layout == 1 && element.substreams[0] == 1);
+
+    const char* names[2] = {"object and bed", "object alone"};
+    const uint32_t element_counts[2] = {2, 1}, gains[2] = {30, 33}, outputs[2] = {32, 34};
+    for (uint32_t p = 0; p < 2; ++p) {
+        ooa_iamf_presentation_view presentation = INIT(ooa_iamf_presentation_view);
+        CHECK(api.iamf_presentation(c, p, &presentation) == OOA_OK);
+        CHECK(presentation.id == p + 1 && presentation.label_count == 1 && presentation.sub_mix_count == 1);
+        CHECK(same(presentation.labels[0].language, "en-us") && same(presentation.labels[0].text, names[p]));
+        CHECK(presentation.support == OOA_OK && !presentation.support_message);
+        ooa_iamf_sub_mix_view mix = INIT(ooa_iamf_sub_mix_view);
+        CHECK(api.iamf_sub_mix(c, p, 0, &mix) == OOA_OK);
+        CHECK(mix.element_count == element_counts[p] && mix.layout_count == 1 &&
+              mix.output_mix_gain_parameter_id == outputs[p] && mix.default_output_mix_gain_db == 0);
+        ooa_iamf_mix_element_view entry = INIT(ooa_iamf_mix_element_view);
+        CHECK(api.iamf_mix_element(c, p, 0, 0, &entry) == OOA_OK);
+        CHECK(entry.element_id == 10 && entry.mix_gain_parameter_id == gains[p] && entry.annotation_count == 1);
+        CHECK(same(entry.annotations[0], "element 10"));
+        CHECK(api.iamf_mix_element(c, p, 0, element_counts[p], &entry) == OOA_INVALID_ARGUMENT);
+        ooa_iamf_layout_view layout = INIT(ooa_iamf_layout_view);
+        CHECK(api.iamf_mix_layout(c, p, 0, 0, &layout) == OOA_OK);
+        CHECK(layout.layout_type == 2 && layout.sound_system_known && layout.sound_system == 0);
+        CHECK(api.iamf_sub_mix(c, p, 1, &mix) == OOA_INVALID_ARGUMENT);
+    }
+    ooa_iamf_presentation_view kept = INIT(ooa_iamf_presentation_view);
+    CHECK(api.iamf_presentation(c, 0, &kept) == OOA_OK);
+
+    /* A view's strings live with the catalogue, not with the input bytes. */
+    ooa_iamf_catalogue* second = catalogue(mixed, mixed->size, 1, OOA_OK);
+    CHECK(api.iamf_catalogue_info(second, &info) == OOA_OK);
+    CHECK(info.codec_count == 4 && info.presentation_count == 5);
+    const char* codecs[4] = {"ipcm", "fLaC", "ipcm", "ipcm"};
+    for (uint32_t i = 0; i < 4; ++i) {
+        CHECK(api.iamf_codec(second, i, &codec) == OOA_OK);
+        CHECK(same(codec.codec, codecs[i]) && codec.decoded == (i != 1));
+    }
+    CHECK(api.iamf_codec(second, 2, &codec) == OOA_OK && codec.sample_rate == 44100);
+    CHECK(api.iamf_audio_element(second, 3, &element) == OOA_OK);
+    CHECK(element.id == 40 && element.layers == 2 && element.substream_count == 4);
+    /* Only presentation 1 decodes: FLAC, 44.1 kHz, two layers and a second LPCM frame size are refused. */
+    for (uint32_t p = 0; p < 5; ++p) {
+        ooa_iamf_presentation_view presentation = INIT(ooa_iamf_presentation_view);
+        CHECK(api.iamf_presentation(second, p, &presentation) == OOA_OK && presentation.id == p + 1);
+        if (p == 0) {
+            CHECK(presentation.support == OOA_OK);
+        } else {
+            CHECK(presentation.support < 0 && presentation.support_message && presentation.support_message[0]);
+            CHECK(presentation.support_stage >= OOA_STAGE_IAMF_OBU && presentation.support_stage <= OOA_STAGE_IAMF_BINDING);
+        }
+    }
+    api.iamf_catalogue_release(second);
+    CHECK(same(kept.labels[0].text, "object and bed"));
+    api.iamf_catalogue_release(c);
+}
+
+/* Reads one IAMF track as a host does: descriptors, then sample bytes. */
+static void read_track(const ooa_iamf_mp4* file, uint32_t track, const bytes* source, uint64_t first,
+                       int64_t start_sample, decoded* out) {
+    ooa_iamf_mp4_track_view view = INIT(ooa_iamf_mp4_track_view);
+    CHECK(api.iamf_mp4_track(file, track, &view) == OOA_OK && view.readable);
+    ooa_iamf_reader* reader = reader_at(start_sample);
+    push(reader, view.descriptors, view.descriptor_bytes, out);
+    for (uint64_t i = first; i < view.sample_count; ++i) {
+        ooa_iamf_mp4_sample_view sample = INIT(ooa_iamf_mp4_sample_view);
+        CHECK(api.iamf_mp4_sample(file, track, i, &sample) == OOA_OK);
+        CHECK(sample.offset + sample.size <= source->size);
+        push(reader, source->data + sample.offset, sample.size, out);
+    }
+    finish(reader, out);
+    api.iamf_reader_destroy(reader);
+}
+
+static ooa_iamf_mp4* open_mp4(const bytes* source) {
+    ooa_iamf_mp4_input input = INIT(ooa_iamf_mp4_input);
+    input.context = (void*)source;
+    input.read_at = read_at;
+    input.byte_count = source->size;
+    ooa_iamf_mp4* file = NULL;
+    ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+    CHECK(api.iamf_mp4_open(&input, &file, &diagnostic) == OOA_OK && file);
+    return file;
+}
+
+static void test_mp4(const char* name, uint32_t track, uint32_t tracks, const bytes* raw, const decoded* whole) {
+    bytes source = load(name);
+    ooa_iamf_mp4* file = open_mp4(&source);
+    ooa_iamf_mp4_view info = INIT(ooa_iamf_mp4_view);
+    CHECK(api.iamf_mp4_info(file, &info) == OOA_OK && info.track_count == tracks && info.iamf_track_count == 1);
+    ooa_iamf_mp4_track_view view = INIT(ooa_iamf_mp4_track_view);
+    CHECK(api.iamf_mp4_track(file, track, &view) == OOA_OK);
+    CHECK(view.index == track && view.iamf && view.readable && view.status == OOA_OK && view.timescale == 48000);
+    CHECK(same(view.handler, "soun") && view.sample_entry_count == 1 && same(view.sample_entries[0], "iamf"));
+    CHECK(view.sample_count == units && view.roll_known && view.roll_distance == -1 && view.roll_samples == units);
+    /* The iacb holds the descriptor OBUs of the raw sequence, byte for byte. */
+    CHECK(view.descriptor_bytes < raw->size && memcmp(view.descriptors, raw->data, (size_t)view.descriptor_bytes) == 0);
+    CHECK(memcmp(source.data + view.descriptors_offset, raw->data, (size_t)view.descriptor_bytes) == 0);
+    for (uint64_t i = 0; i < units; ++i) {
+        ooa_iamf_mp4_sample_view sample = INIT(ooa_iamf_mp4_sample_view);
+        CHECK(api.iamf_mp4_sample(file, track, i, &sample) == OOA_OK);
+        CHECK(sample.decode_time == i * frame && sample.duration == (i + 1 == units ? frame - trimmed : frame));
+    }
+    ooa_iamf_mp4_sample_view sample = INIT(ooa_iamf_mp4_sample_view);
+    CHECK(api.iamf_mp4_sample(file, track, units, &sample) == OOA_INVALID_ARGUMENT);
+
+    /* The samples after the descriptors decode to the raw sequence's frames. */
+    decoded mp4 = {0};
+    read_track(file, track, &source, 0, 0, &mp4);
+    CHECK(mp4.count == whole->count);
+    for (uint32_t u = 0; u < mp4.count; ++u) same_frame(&mp4, u, whole, u);
+    free_decoded(&mp4);
+
+    /* Seek to media sample 1000: sample 2 holds it, decoding starts one sample earlier. */
+    ooa_iamf_mp4_locate_view locate = INIT(ooa_iamf_mp4_locate_view);
+    CHECK(api.iamf_mp4_locate(file, track, 1000, &locate) == OOA_OK);
+    CHECK(locate.sample == 2 && locate.preroll_sample == 1 && locate.preroll_decode_time == frame);
+    ooa_iamf_mp4_locate_view edge = INIT(ooa_iamf_mp4_locate_view);
+    CHECK(api.iamf_mp4_locate(file, track, 0, &edge) == OOA_OK && edge.sample == 0 && edge.preroll_sample == 0);
+    CHECK(api.iamf_mp4_locate(file, track, units * frame - trimmed - 1, &edge) == OOA_OK && edge.sample == units - 1);
+    CHECK(api.iamf_mp4_locate(file, track, units * frame - trimmed, &edge) == OOA_NOT_FOUND);
+    decoded seek = {0};
+    read_track(file, track, &source, locate.preroll_sample, (int64_t)locate.preroll_decode_time, &seek);
+    CHECK(seek.count == units - 1);
+    for (uint32_t u = 0; u < seek.count; ++u) same_frame(&seek, u, whole, u + 1);
+    free_decoded(&seek);
+    free(source.data);
+
+    /* The handle needs neither the callback's bytes nor the file after open. */
+    CHECK(api.iamf_mp4_track(file, track, &view) == OOA_OK && view.descriptors[0] == raw->data[0]);
+    api.iamf_mp4_release(file);
+}
+
+static void test_plain_tracks(void) {
+    bytes source = load("plain.mp4");
+    ooa_iamf_mp4* file = open_mp4(&source);
+    free(source.data);
+    ooa_iamf_mp4_track_view view = INIT(ooa_iamf_mp4_track_view);
+    CHECK(api.iamf_mp4_track(file, 0, &view) == OOA_OK);
+    CHECK(!view.iamf && !view.readable && same(view.handler, "vide") && view.sample_entry_count == 1);
+    ooa_iamf_mp4_sample_view sample = INIT(ooa_iamf_mp4_sample_view);
+    CHECK(api.iamf_mp4_sample(file, 0, 0, &sample) == OOA_INVALID_ARGUMENT);
+    CHECK(api.iamf_mp4_track(file, 1, &view) == OOA_OK && view.edit_count == 1 && !view.fragmented);
+    ooa_iamf_mp4_edit_view edit = INIT(ooa_iamf_mp4_edit_view);
+    CHECK(api.iamf_mp4_edit(file, 1, 0, &edit) == OOA_OK && edit.segment_duration == 1840 && edit.media_time == 0);
+    CHECK(api.iamf_mp4_edit(file, 1, 1, &edit) == OOA_INVALID_ARGUMENT);
+    /* The third track is IAMF too, with an iacb version the reader refuses. */
+    CHECK(api.iamf_mp4_track(file, 2, &view) == OOA_OK);
+    CHECK(view.iamf && !view.readable && view.status == OOA_UNSUPPORTED && view.message && view.message[0]);
+    CHECK(api.iamf_mp4_track(file, 3, &view) == OOA_INVALID_ARGUMENT);
+    api.iamf_mp4_release(file);
+}
+
+static void test_not_mp4(const bytes* raw) {
+    ooa_iamf_mp4_input input = INIT(ooa_iamf_mp4_input);
+    input.context = (void*)raw;
+    input.read_at = read_at;
+    input.byte_count = raw->size;
+    ooa_iamf_mp4* file = (ooa_iamf_mp4*)1;
+    ooa_diagnostic diagnostic = INIT(ooa_diagnostic);
+    const ooa_status s = api.iamf_mp4_open(&input, &file, &diagnostic);
+    CHECK(s < 0 && !file && diagnostic.status == s && diagnostic.message && diagnostic.message[0]);
+    input.read_at = NULL;
+    CHECK(api.iamf_mp4_open(&input, &file, NULL) == OOA_INVALID_ARGUMENT && !file);
+}
+
+int main(int argc, char** argv) {
+    CHECK(argc == 2 && strlen(argv[1]) < sizeof(directory));
+    strcpy(directory, argv[1]);
+    CHECK(ooa_get_api(OOA_ABI_MAJOR, 5, sizeof(api), &api) == OOA_OK);
+    const ooa_capability_query query = {sizeof(query), OOA_CAP_IAMF_DECODE, 0};
+    ooa_capability_info capability = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&query, &capability) == OOA_OK);
+    if (!capability.supported) {
+        /* Without the IAMF adapter every ABI 1.5 entry refuses. */
+        const ooa_probe_input probe = {sizeof(probe), 0, NULL, 0, 1, 0};
+        ooa_iamf_catalogue* c = NULL;
+        CHECK(api.iamf_catalogue_create(&probe, &c, NULL) == OOA_UNSUPPORTED && !c);
+        ooa_iamf_mp4* m = NULL;
+        CHECK(api.iamf_mp4_open(NULL, &m, NULL) == OOA_UNSUPPORTED && !m);
+        return 0;
+    }
+    bytes raw = load("presentations.iamf"), mixed = load("mixed.iamf");
+    test_catalogue(&raw, &mixed);
+
+    decoded whole = {0};
+    ooa_iamf_reader* reader = reader_at(0);
+    push(reader, raw.data, raw.size, &whole);
+    finish(reader, &whole);
+    api.iamf_reader_destroy(reader);
+    CHECK(whole.count == units && whole.valid[units - 1] == frame - trimmed);
+
+    test_mp4("plain.mp4", 1, 3, &raw, &whole);
+    test_mp4("fragmented.mp4", 0, 1, &raw, &whole);
+    test_plain_tracks();
+    test_not_mp4(&raw);
+    free_decoded(&whole);
+    free(raw.data);
+    free(mixed.data);
+    return 0;
+}

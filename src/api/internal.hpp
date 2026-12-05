@@ -134,4 +134,22 @@ ooa_status OOA_CALL adm_programme(const ooa_adm_metadata*, uint64_t index, ooa_a
 ooa_status OOA_CALL adm_binding(const ooa_adm_metadata*, uint64_t index, ooa_adm_binding_view*) noexcept;
 ooa_status OOA_CALL adm_binding_path(const ooa_adm_metadata*, uint64_t binding_index, uint32_t kind, uint64_t index, ooa_adm_path_view*) noexcept;
 ooa_status OOA_CALL adm_direct_speaker(const ooa_frame*, uint32_t element_index, ooa_adm_direct_speaker_view*) noexcept;
+ooa_status OOA_CALL iamf_catalogue_create(const ooa_probe_input*, ooa_iamf_catalogue**, ooa_diagnostic*) noexcept;
+void OOA_CALL iamf_catalogue_release(ooa_iamf_catalogue*) noexcept;
+ooa_status OOA_CALL iamf_catalogue_info(const ooa_iamf_catalogue*, ooa_iamf_catalogue_view*) noexcept;
+ooa_status OOA_CALL iamf_codec(const ooa_iamf_catalogue*, uint32_t, ooa_iamf_codec_view*) noexcept;
+ooa_status OOA_CALL iamf_audio_element(const ooa_iamf_catalogue*, uint32_t, ooa_iamf_audio_element_view*) noexcept;
+ooa_status OOA_CALL iamf_presentation(const ooa_iamf_catalogue*, uint32_t, ooa_iamf_presentation_view*) noexcept;
+ooa_status OOA_CALL iamf_sub_mix(const ooa_iamf_catalogue*, uint32_t, uint32_t, ooa_iamf_sub_mix_view*) noexcept;
+ooa_status OOA_CALL iamf_mix_element(const ooa_iamf_catalogue*, uint32_t, uint32_t, uint32_t,
+                                     ooa_iamf_mix_element_view*) noexcept;
+ooa_status OOA_CALL iamf_mix_layout(const ooa_iamf_catalogue*, uint32_t, uint32_t, uint32_t,
+                                    ooa_iamf_layout_view*) noexcept;
+ooa_status OOA_CALL iamf_mp4_open(const ooa_iamf_mp4_input*, ooa_iamf_mp4**, ooa_diagnostic*) noexcept;
+void OOA_CALL iamf_mp4_release(ooa_iamf_mp4*) noexcept;
+ooa_status OOA_CALL iamf_mp4_info(const ooa_iamf_mp4*, ooa_iamf_mp4_view*) noexcept;
+ooa_status OOA_CALL iamf_mp4_track(const ooa_iamf_mp4*, uint32_t, ooa_iamf_mp4_track_view*) noexcept;
+ooa_status OOA_CALL iamf_mp4_sample(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa_iamf_mp4_sample_view*) noexcept;
+ooa_status OOA_CALL iamf_mp4_edit(const ooa_iamf_mp4*, uint32_t, uint32_t, ooa_iamf_mp4_edit_view*) noexcept;
+ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa_iamf_mp4_locate_view*) noexcept;
 } // namespace host

@@ -140,7 +140,23 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          adm_programme,
                          adm_binding,
                          adm_binding_path,
-                         adm_direct_speaker};
+                         adm_direct_speaker,
+                         iamf_catalogue_create,
+                         iamf_catalogue_release,
+                         iamf_catalogue_info,
+                         iamf_codec,
+                         iamf_audio_element,
+                         iamf_presentation,
+                         iamf_sub_mix,
+                         iamf_mix_element,
+                         iamf_mix_layout,
+                         iamf_mp4_open,
+                         iamf_mp4_release,
+                         iamf_mp4_info,
+                         iamf_mp4_track,
+                         iamf_mp4_sample,
+                         iamf_mp4_edit,
+                         iamf_mp4_locate};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

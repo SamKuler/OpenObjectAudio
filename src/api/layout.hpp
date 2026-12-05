@@ -285,6 +285,63 @@ OOA_LAYOUT(ooa_adm_direct_speaker_view,
     OOA_FIELD_END(elevation_min), OOA_FIELD_END(elevation_max), OOA_FIELD_END(distance_min),
     OOA_FIELD_END(distance_max), OOA_FIELD_END(low_pass), OOA_FIELD_END(high_pass),
     OOA_FIELD_END(common_pack_id), OOA_FIELD_END(speaker_labels), OOA_FIELD_END(speaker_label_count))
+OOA_LAYOUT(ooa_iamf_catalogue_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(primary_profile), OOA_FIELD_END(additional_profile), OOA_FIELD_END(codec_count),
+    OOA_FIELD_END(element_count), OOA_FIELD_END(presentation_count), OOA_FIELD_END(reserved),
+    OOA_FIELD_END(descriptor_bytes))
+OOA_LAYOUT(ooa_iamf_codec_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(id), OOA_FIELD_END(samples_per_frame), OOA_FIELD_END(codec), OOA_FIELD_END(roll_distance),
+    OOA_FIELD_END(decoded), OOA_FIELD_END(sample_rate_known), OOA_FIELD_END(sample_rate),
+    OOA_FIELD_END(sample_size_known), OOA_FIELD_END(sample_size))
+OOA_LAYOUT(ooa_iamf_audio_element_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(id), OOA_FIELD_END(type), OOA_FIELD_END(codec_config_id), OOA_FIELD_END(channels),
+    OOA_FIELD_END(layers), OOA_FIELD_END(loudspeaker_layout_known), OOA_FIELD_END(loudspeaker_layout),
+    OOA_FIELD_END(substream_count), OOA_FIELD_END(substreams))
+OOA_LAYOUT(ooa_iamf_presentation_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(id), OOA_FIELD_END(label_count), OOA_FIELD_END(sub_mix_count), OOA_FIELD_END(labels),
+    OOA_FIELD_END(support), OOA_FIELD_END(support_stage), OOA_FIELD_END(support_element_known),
+    OOA_FIELD_END(support_element), OOA_FIELD_END(support_message))
+OOA_LAYOUT(ooa_iamf_sub_mix_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(element_count), OOA_FIELD_END(layout_count), OOA_FIELD_END(output_mix_gain_parameter_id),
+    OOA_FIELD_END(default_output_mix_gain_db))
+OOA_LAYOUT(ooa_iamf_mix_element_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(element_id), OOA_FIELD_END(headphones_rendering_mode), OOA_FIELD_END(binaural_filter_profile),
+    OOA_FIELD_END(mix_gain_parameter_id), OOA_FIELD_END(default_mix_gain_db), OOA_FIELD_END(annotations),
+    OOA_FIELD_END(annotation_count))
+OOA_LAYOUT(ooa_iamf_layout_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(layout_type), OOA_FIELD_END(sound_system_known), OOA_FIELD_END(sound_system))
+OOA_LAYOUT(ooa_iamf_mp4_input,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(context),
+    OOA_FIELD_END(read_at), OOA_FIELD_END(byte_count), OOA_FIELD_END(max_box_bytes),
+    OOA_FIELD_END(max_samples), OOA_FIELD_END(max_depth), OOA_FIELD_END(reserved))
+OOA_LAYOUT(ooa_iamf_mp4_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(movie_timescale), OOA_FIELD_END(track_count), OOA_FIELD_END(iamf_track_count),
+    OOA_FIELD_END(reserved))
+OOA_LAYOUT(ooa_iamf_mp4_track_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(index), OOA_FIELD_END(track_id), OOA_FIELD_END(iamf), OOA_FIELD_END(readable),
+    OOA_FIELD_END(status), OOA_FIELD_END(sample_entry_count), OOA_FIELD_END(error_offset),
+    OOA_FIELD_END(message), OOA_FIELD_END(handler), OOA_FIELD_END(sample_entries), OOA_FIELD_END(timescale),
+    OOA_FIELD_END(fragmented), OOA_FIELD_END(sample_count), OOA_FIELD_END(edit_count), OOA_FIELD_END(roll_known),
+    OOA_FIELD_END(roll_distance), OOA_FIELD_END(roll_implied), OOA_FIELD_END(roll_samples),
+    OOA_FIELD_END(descriptors), OOA_FIELD_END(descriptor_bytes), OOA_FIELD_END(descriptors_offset))
+OOA_LAYOUT(ooa_iamf_mp4_sample_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(size), OOA_FIELD_END(duration), OOA_FIELD_END(offset), OOA_FIELD_END(decode_time))
+OOA_LAYOUT(ooa_iamf_mp4_edit_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(segment_duration), OOA_FIELD_END(media_time))
+OOA_LAYOUT(ooa_iamf_mp4_locate_view,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(sample), OOA_FIELD_END(preroll_sample), OOA_FIELD_END(preroll_decode_time))
 #undef OOA_LAYOUT
 #undef OOA_FIELD_END
 template<class T> ooa_status input(const T* src, T& value, uint32_t minimum) {

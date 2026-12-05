@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "adm.hpp"
 #include "iamf.hpp"
 #include "metadata.hpp"
 #include "../decoder_session_input.hpp"
@@ -9,6 +10,7 @@ extern "C" {
 #include <libavutil/intreadwrite.h>
 }
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <fstream>
 #include <iostream>
@@ -27,6 +29,7 @@ struct Options {
     std::string command, input, output, target;
     std::optional<unsigned> stream;
     std::optional<uint32_t> programme;    // E-AC-3 independent programme.
+    std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{};
@@ -50,6 +53,8 @@ void usage() {
                  "ooa programmes INPUT [--stream N]\n"
                  "ooa inspect INPUT [--stream N] [--programme N | --presentation ID] [--output REPORT.jsonl] [--overwrite]\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
+                 "ooa inspect ADM.wav [--programme APR_ID] [--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa render ADM.wav [--programme APR_ID] --target LAYOUT --output FILE.wav [--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
                  "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,9.1.6,binaural} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1}] "
@@ -61,7 +66,10 @@ void usage() {
                  "programmes lists the independent programmes observed in the stream's first complete access unit,\n"
                  "or the mix presentations of a raw IAMF file.\n"
                  "A raw IAMF file (OBUs starting with an IA sequence header) renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4,\n"
-                 "9.1.6 or binaural; decode, --base and --native-profile apply to E-AC-3 input.\n";
+                 "9.1.6 or binaural; decode, --base and --native-profile apply to E-AC-3 input.\n"
+                 "A WAVE, RF64 or BW64 file with ADM metadata (an axml, bxml, sxml or chna chunk) is read by the\n"
+                 "ADM reader: programmes lists its audioProgrammes, tracks its PCM tracks with their CHNA rows and\n"
+                 "TrackUIDs, and --programme APR_ID selects an audioProgramme (default: the lowest numeric ID).\n";
 }
 Options parse(int argc, char **argv) {
     Options o;
@@ -79,7 +87,8 @@ Options parse(int argc, char **argv) {
     if (o.command == "inspect" || o.command == "render")
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id");
     if (consume) {
-        flags.add_options()("programme", po::value<int>(), "independent E-AC-3 programme ID (0-7, default 0)")(
+        flags.add_options()("programme", po::value<std::string>(),
+                            "independent E-AC-3 programme ID (0-7, default 0) or ADM audioProgrammeID")(
             "output,o", po::value(&o.output), "output path")(
             "overwrite", po::bool_switch(&o.overwrite), "replace existing output");
     }
@@ -103,15 +112,11 @@ Options parse(int argc, char **argv) {
         if (index < 0) throw po::error("--stream must be a non-negative stream index");
         o.stream = static_cast<unsigned>(index);
     }
-    if (vars.count("programme")) {
-        const int id = vars["programme"].as<int>();
-        if (id < 0 || id > 7) throw po::error("--programme must be an integer from 0 to 7");
-        o.programme = static_cast<uint32_t>(id);
-    }
+    if (vars.count("programme")) o.programme_text = vars["programme"].as<std::string>();
     if (vars.count("presentation")) {
         const auto id = vars["presentation"].as<int64_t>();
         if (id < 0 || id > int64_t{UINT32_MAX}) throw po::error("--presentation must be an integer from 0 to 4294967295");
-        if (o.programme) throw po::error("--programme selects an E-AC-3 programme and --presentation an IAMF one");
+        if (o.programme_text) throw po::error("--programme selects an E-AC-3 programme and --presentation an IAMF one");
         o.presentation = static_cast<uint32_t>(id);
     }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
@@ -124,6 +129,16 @@ Options parse(int argc, char **argv) {
         o.native_profile = it->second;
     }
     return o;
+}
+// E-AC-3 input takes --programme as an independent programme ID.
+void eac3_programme(Options &o) {
+    if (!o.programme_text) return;
+    const auto &text = *o.programme_text;
+    int id = -1;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
+    if (error != std::errc{} || end != text.data() + text.size() || id < 0 || id > 7)
+        throw po::error("--programme must be an integer from 0 to 7");
+    o.programme = static_cast<uint32_t>(id);
 }
 void tracks(const fs::path &path) {
     const auto input = open_input(path);
@@ -241,7 +256,10 @@ void programmes(const Options &options) {
     }
 }
 void capabilities(const ooa_api_v1 &api) {
-    static const char *names[] = {"decode", "joc", "scene_render", "oamd_render", "isf", "realtime"};
+    // ooa_capability_query features in enum order.
+    static const char *names[] = {"decode", "joc",         "scene_render", "oamd_render", "isf",
+                                  "realtime", "iamf_decode", "oar_render",  "adm_read"};
+    static_assert(std::size(names) == OOA_CAP_ADM_READ + 1);
     object features;
     value native_profile;
     std::string version;
@@ -644,7 +662,7 @@ bool is_iamf_mp4(const fs::path &path) {
 #endif
 }
 int run_iamf(const Options &options) {
-    if (options.programme) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
+    if (options.programme_text) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an IAMF file");
     if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
 #ifdef OOA_CLI_IAMF
@@ -663,6 +681,35 @@ int run_iamf(const Options &options) {
     throw std::runtime_error("this ooa build has no IAMF support (configure with OOA_OAR_PREFIX and OOA_IAMF_PREFIX)");
 #endif
 }
+bool supports(const ooa_api_v1 &api, uint32_t feature) {
+    auto query = sized<ooa_capability_query>();
+    query.feature = feature;
+    auto info = sized<ooa_capability_info>();
+    require(api.query_capability(&query, &info), "query_capability");
+    return info.supported;
+}
+int run_adm(const Options &options) {
+    if (options.presentation) throw po::error("--presentation selects an IAMF mix presentation; use --programme for ADM");
+    if (options.stream) throw po::error("an ADM file has no container streams to select; use --programme for ADM");
+    if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an ADM file");
+    if (options.base || options.native_profile) throw po::error("--base and --native-profile apply to E-AC-3 input");
+    if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
+    ooa_api_v1 api{};
+    require(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
+    if (!supports(api, OOA_CAP_ADM_READ))
+        throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
+    if (options.command == "render" && !supports(api, OOA_CAP_SCENE_RENDER))
+        throw std::runtime_error("this libooa has no scene renderer for ADM content (configure with OOA_LIBEAR_PREFIX)");
+    const AdmRequest request{options.command, options.input, options.output, options.target, options.programme_text,
+                             options.overwrite};
+    if (options.command == "tracks")
+        adm_tracks(api, request);
+    else if (options.command == "programmes")
+        adm_programmes(api, request);
+    else
+        adm_consume(api, request);
+    return 0;
+}
 } // namespace cli
 int main(int argc, char **argv) {
     using namespace cli;
@@ -674,6 +721,8 @@ int main(int argc, char **argv) {
     try {
         auto options = parse(argc, argv);
         if (!options.input.empty() && (is_iamf(options.input) || is_iamf_mp4(options.input))) return run_iamf(options);
+        if (!options.input.empty() && adm_wave(options.input)) return run_adm(options);
+        eac3_programme(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
         if (options.target == "binaural") throw po::error("binaural rendering applies to IAMF input");
         if (options.command == "tracks") {
