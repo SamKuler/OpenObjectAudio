@@ -25,10 +25,18 @@ OK, NEED_INPUT, NEED_OUTPUT, END, CONFIG_CHANGED = 0, 1, 2, 3, 4
 STATUS_NAMES = {0: "ok", 1: "need_input", 2: "need_output", 3: "end", 4: "config_changed",
                 -1: "buffer_too_small", -2: "invalid_argument", -3: "invalid_state", -4: "unsupported",
                 -5: "binding_unresolved", -6: "corrupt", -7: "truncated", -8: "limit_exceeded",
-                -9: "dependency_error", -10: "abi_mismatch", -11: "out_of_memory"}
+                -9: "dependency_error", -10: "abi_mismatch", -11: "out_of_memory", -12: "not_found",
+                -13: "io_error"}
 STAGES = ["input", "framing", "base", "carrier", "joc", "oamd", "reconstruction", "binding", "timeline",
-          "scene_render", "oamd_render", "host_delivery"]
-FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime"]
+          "scene_render", "oamd_render", "host_delivery", "iamf_obu", "iamf_codec", "iamf_element",
+          "iamf_binding", "oar_render"]
+# ooa_capability_query features in enum order, with the ABI minor that added each.
+FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "iamf_decode", "oar_render",
+            "adm_read"]
+FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4}
+OAMD_RENDER = FEATURES.index("oamd_render")
+# Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
+NATIVE_RENDER_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3}
 ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surround_right", "side_left",
          "side_right", "rear_left", "rear_right", "top_front_left", "top_front_right", "top_side_left",
          "top_side_right", "top_middle_left", "top_middle_right", "top_rear_left", "top_rear_right",
@@ -254,7 +262,8 @@ def speaker(entry: SpeakerStruct) -> Speaker:
 
 
 class Library:
-    """An explicitly loaded libooa and its ABI 1.1 function table."""
+    """An explicitly loaded libooa. The wrapper needs the ABI 1.1 function table;
+    abi holds the (major, minor) ABI that the loaded library implements."""
 
     def __init__(self, path: str | os.PathLike):
         self.path = Path(path)
@@ -282,7 +291,7 @@ class Library:
                 raise Error("ooa_get_api", -10)
             restype, *argtypes = signature
             self._calls[name] = C.CFUNCTYPE(restype, *argtypes)(pointer)
-        self.version = self._capability(0)[1]
+        self.version = (self._query(0).library_version or b"").decode()
 
     @classmethod
     def from_prefix(cls, prefix: str | os.PathLike) -> "Library":
@@ -298,17 +307,39 @@ class Library:
     def call(self, name: str, *args):
         return self._calls[name](*args)
 
-    def _capability(self, feature: int) -> tuple[bool, str]:
+    def _query(self, feature: int, profile: int | None = None) -> CapabilityInfo:
         query, info = sized(CapabilityQuery), sized(CapabilityInfo)
         query.feature = feature
+        if profile is not None:
+            query.native_profile_known, query.native_profile = 1, profile
         status = self.call("query_capability", C.addressof(query), C.addressof(info))
         if status != OK:
             raise Error("query_capability", status)
+        return info
+
+    def _capability(self, feature: int) -> tuple[bool, str]:
+        minor = FEATURE_MINOR.get(FEATURES[feature], 0)
+        if self.abi[1] < minor:
+            return False, self.version  # A library older than the feature cannot have it.
+        info = self._query(feature)
         return bool(info.supported), (info.library_version or b"").decode()
 
     def capabilities(self) -> dict[str, bool]:
-        """Modules compiled into this binary."""
+        """Modules compiled into this binary, one entry per feature of its query."""
         return {name: self._capability(index)[0] for index, name in enumerate(FEATURES)}
+
+    def capability_report(self) -> dict:
+        """The library's ABI, version, modules and native rendering algorithms:
+        the same fields as `ooa capabilities` prints for this library."""
+        default = self._query(OAMD_RENDER)
+        profiles = {}
+        for name, profile in NATIVE_RENDER_PROFILES.items():
+            info = self._query(OAMD_RENDER, profile)
+            if info.supported:
+                profiles[name] = info.native_render_profile
+        return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
+                "native_render_profile": default.native_render_profile if default.native_render_profile_known
+                else None, "native_render_profiles": profiles, "features": self.capabilities()}
 
     def require(self, feature: str) -> None:
         if not self._capability(FEATURES.index(feature))[0]:

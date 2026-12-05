@@ -458,6 +458,34 @@ class BuildCommandTests(unittest.TestCase):
                 self.assertEqual((self.sdks / "full-release" / "lib" / "ooa.txt").read_text(), "sdk")
         self.assertEqual(sorted(p.name for p in self.sdks.iterdir()), ["full-release"])
 
+    def test_each_configuration_builds_its_components_and_declares_its_capabilities(self):
+        # The read configuration builds libear only as a dependency of adm and
+        # configures libooa without it; no renderer is passed on.
+        def component(name, cmake, depends=()):
+            return build_sdk.Component(name, ["alpha"], ["step.py", "recipe.txt"],
+                                       [["{python}", "step.py", "{prefix}", "{alpha}", str(self.base / "runs")]],
+                                       cmake=cmake, depends=depends)
+        every = [component("kissfft", "OOA_KISSFFT_PREFIX"), component("libear", "OOA_LIBEAR_PREFIX"),
+                 component("adm", "OOA_ADM_PREFIX", ["libear"]), component("oar", "OOA_OAR_PREFIX")]
+        expected = {"core": ([], "none"), "read": (["kissfft", "libear", "adm"], "decode;joc;adm_read"),
+                    "full": (["kissfft", "libear", "adm", "oar"],
+                             "decode;joc;scene_render;oamd_render;isf;iamf_decode;oar_render;adm_read")}
+        passed = {"core": set(), "read": {"OOA_KISSFFT_PREFIX", "OOA_ADM_PREFIX"},
+                  "full": {"OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX", "OOA_OAR_PREFIX"}}
+        with mock.patch.object(build_sdk, "components", lambda: every):
+            for config, (names, features) in expected.items():
+                with self.subTest(config=config):
+                    self.commands.clear()
+                    self.assertEqual(self.build(config), 0)
+                    self.assertEqual([c["component"] for c in self.report(config)["components"]], names)
+                    configure = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo)])
+                    values = dict(arg[2:].split("=", 1) for arg in configure if arg.startswith("-DOOA_"))
+                    self.assertEqual({k for k in ("OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ADM_PREFIX",
+                                                  "OOA_OAR_PREFIX") if values[k]}, passed[config])
+                    consumer = next(c for c in self.commands
+                                    if c[:3] == ["cmake", "-S", str(self.repo / "tests/installed")])
+                    self.assertIn(f"-DOOA_EXPECTED_FEATURES={features}", consumer)
+
     def assert_c_scratch_cleaned(self):
         self.assertEqual(self.c_ctest_runs, 1)
         self.assertFalse(self.c_consumer.parent.exists())

@@ -27,7 +27,7 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## 加载与能力
 
-`Library(path)` 只加载调用方指定的共享库，以 ABI 1.1 请求函数表，并核对主版本、次版本、写入长度和所用函数指针。不满足时抛出 `ooa.Error`（状态 `abi_mismatch`）。`library.version` 为库版本，`library.capabilities()` 返回当前二进制实际编入的 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`。创建解码会话前检查 `decode`，缺失时抛出 `CapabilityError`，其 `feature` 字段给出模块名。
+`Library(path)` 只加载调用方指定的共享库，以 ABI 1.1 请求函数表（封装只用到其中的入口），并核对主版本、次版本、写入长度和所用函数指针。不满足时抛出 `ooa.Error`（状态 `abi_mismatch`）。`library.abi` 为所加载库实现的 ABI（主、次版本），`library.version` 为库版本。`library.capabilities()` 按 `ooa_capability_query` 的顺序返回当前二进制是否编入 `decode`、`joc`、`scene_render`、`oamd_render`、`isf`、`realtime`、`iamf_decode`、`oar_render`、`adm_read`；早于某项所属 ABI 的库（IAMF/OAR 为 1.3，ADM 为 1.4）对该项报告不可用。`library.capability_report()` 另给出 ABI、缺省原生渲染算法和支持的原生算法（逐个查询 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1`），字段与 `ooa capabilities` 的同名字段相同。创建解码会话前检查 `decode`，缺失时抛出 `CapabilityError`，其 `feature` 字段给出模块名。
 
 ## 会话与状态
 

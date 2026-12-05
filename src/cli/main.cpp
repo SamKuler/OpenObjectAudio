@@ -241,7 +241,10 @@ void programmes(const Options &options) {
     }
 }
 void capabilities(const ooa_api_v1 &api) {
-    static const char *names[] = {"decode", "joc", "scene_render", "oamd_render", "isf", "realtime"};
+    // ooa_capability_query features in enum order.
+    static const char *names[] = {"decode", "joc",         "scene_render", "oamd_render", "isf",
+                                  "realtime", "iamf_decode", "oar_render",  "adm_read"};
+    static_assert(std::size(names) == OOA_CAP_ADM_READ + 1);
     object features;
     value native_profile;
     std::string version;

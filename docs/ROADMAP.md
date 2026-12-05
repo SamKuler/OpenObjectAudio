@@ -192,7 +192,7 @@ CLI 子命令按实际实现逐项提供：
 | --- | --- | --- |
 | P0 | ADM/BW64 | `adm_direct_polar_v1` 提供点对象和 ADM DirectSpeakers 的实际 TrackUID/PCM 绑定、programme、精确块时序、分块与 seek。通过 [C11 宿主接口](HOST_API.md#admbw64-的-c-接口)和实验性 C++ SDK 消费；以独立数值对照、安装迁移和各平台构建结果验收 |
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
-| P1.1 | IAMF 与 OAR | 已实现原始 IAMF 与 OAR 的 [C 宿主入口](HOST_API.md#iamfoar-的-c-接口)，Linux 已完成[独立 C11 安装消费](../tests/installed_iamf_c/README.md)。按各平台继续验证 presentation 选择、源 PCM 与参数、trim、seek 和排空 |
+| P1.1 | IAMF 与 OAR | 已实现原始 IAMF 与 OAR 的 [C 宿主入口](HOST_API.md#iamfoar-的-c-接口)，Linux、macOS 与 Windows 的完整 SDK 均通过迁移后的[独立 C11 安装消费](../tests/installed_iamf_c/README.md)，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。MP4 中的 IAMF 轨目前只由 C++ SDK 与 CLI 读取 |
 | P1.2 | 耳机渲染 | OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。嵌入滤波器的测量来源数据集尚未公开。其他双耳 profile 分别验收滤波数据、坐标、两耳响应、延迟和尾部 |
 | P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径。通用场景接口从一阶 ACN/SN3D 开始，验收系数身份、极性、归一化、旋转和输出 |
 | P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
@@ -224,6 +224,6 @@ P0 先闭合一个完整消费链路。后续方向以可验证的接口和素�
 3. 公共流式场景交换格式：CLI 实际导出消费者形成后，选择成熟容器与最小 metadata schema；保留有损转换报告。
 4. 完整 renderer 的共同语义范围：先核实 libear 实际能力，再决定补齐组件或引入其他实现。
 5. 实时准备与执行的最终接口：以真实 renderer 的状态、分配和性能测试决定，初期使用工作线程。
-6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；Ubuntu 24.04 x64 与 Windows x64 的完整 SDK 已有云端运行记录。Windows 完整后端和其他构建组合继续独立完成。
+6. 平台与 ABI 发布矩阵：macOS arm64 与 Ubuntu 24.04 arm64 的完整 Release SDK 已验证；ABI 1.4 的完整 SDK 在 Linux x64、macOS arm64 与 Windows x64 的 CI 中通过（Linux 另含 ASan/UBSan），默认核心另覆盖 Linux arm64 与 Python 3.9，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。Linux CI 另构建只含读取器的配置。稳定版的平台清单与其余最小依赖组合继续确定。
 
 这些问题各自具有完成阶段和证据门槛。阶段推进以实际交付和测试结果更新，代码量与单个演示输出只作为进度信息。

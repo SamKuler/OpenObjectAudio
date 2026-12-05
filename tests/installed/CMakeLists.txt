@@ -52,9 +52,16 @@ add_test(NAME ooa.installed_c_api_ffi
 
 # The installed Python package with the installed library and, when present, CLI.
 set(OOA_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_cli_fixture that generates multi-programme inputs")
+# The capabilities the SDK must report: a list of ooa_capability_query feature
+# names, or "none" for an SDK without backends. Empty skips the comparison.
+set(OOA_EXPECTED_FEATURES "" CACHE STRING "Capabilities the installed libooa must report")
 set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
 if(OOA_TEST_FIXTURE)
     list(APPEND ooa_python_args --fixture "${OOA_TEST_FIXTURE}")
+endif()
+if(OOA_EXPECTED_FEATURES)
+    string(REPLACE ";" "," ooa_expected_features "${OOA_EXPECTED_FEATURES}")
+    list(APPEND ooa_python_args --expect-features "${ooa_expected_features}")
 endif()
 add_test(NAME ooa.installed_python
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../python_wrapper_tests.py" ${ooa_python_args}
