@@ -181,7 +181,10 @@ enum {
     OOA_TOP_SURROUND_RIGHT,
     OOA_LFE2
 };
-enum { OOA_DIRECT_SPEAKERS, OOA_OBJECT, OOA_OAMD_BED, OOA_OAMD_ISF, OOA_OAMD_DYNAMIC, OOA_ADM_DIRECT_SPEAKER };
+/* ABI 1.5 adds OOA_HOA: higher-order Ambisonics components. */
+enum { OOA_DIRECT_SPEAKERS, OOA_OBJECT, OOA_OAMD_BED, OOA_OAMD_ISF, OOA_OAMD_DYNAMIC, OOA_ADM_DIRECT_SPEAKER, OOA_HOA };
+/* HOA normalisations (ITU-R BS.2076-2 section 9.2); FuMa up to order 3. */
+enum { OOA_HOA_N3D, OOA_HOA_SN3D, OOA_HOA_FUMA };
 /* ABI 1.5 adds OOA_ADM_CARTESIAN and OOA_IAMF_MOTION. */
 enum { OOA_PHYSICAL_LINEAR, OOA_ADM_POLAR, OOA_OAMD_NATIVE, OOA_ADM_CARTESIAN, OOA_IAMF_MOTION };
 enum { OOA_PREVIOUS, OOA_INITIAL, OOA_UPDATE, OOA_UNBOUND_UPDATE };
@@ -363,6 +366,12 @@ typedef struct {
        An element with gains reports ABI_MISMATCH to a view that ends before
        this array. */
     ooa_array iamf_gains;
+    /* ABI 1.5: an OOA_HOA element's ooa_hoa_component for each of its
+       signals, in signal_ids order, and their OOA_HOA_* normalisation; other
+       kinds have none. An HOA element reports ABI_MISMATCH to a view that
+       ends before them. */
+    ooa_array hoa_components;
+    uint32_t hoa_normalization, reserved_hoa;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -462,6 +471,12 @@ typedef struct {
     uint32_t struct_size, reserved;
     ooa_array subblocks;
 } ooa_iamf_gain_track;
+/* ABI 1.5. The real spherical harmonic of one HOA signal: order n and degree
+   m with |m| <= n (ACN = n * n + n + m). */
+typedef struct {
+    uint32_t struct_size, order;
+    int32_t degree, reserved;
+} ooa_hoa_component;
 /* ABI 1.5 appends the fractions: an ADM_POLAR or ADM_CARTESIAN endpoint lies
    its fraction (numerator below denominator) before begin_sample or
    end_sample, as in ooa_update_view. Zero fractions and shorter structures
@@ -622,9 +637,14 @@ typedef struct {
     ooa_array speakers, motions;
     uint32_t surround_side_pair;
     const ooa_adm_direct_speaker_desc* adm_direct_speaker;
-    /* ABI 1.5: the IAMF gains of an OBJECT or a DIRECT_SPEAKERS bed as in
-       ooa_element_view, borrowed during frame_create. */
+    /* ABI 1.5: the IAMF gains of an OBJECT, a DIRECT_SPEAKERS bed or an HOA
+       element as in ooa_element_view, borrowed during frame_create. */
     ooa_array iamf_gains;
+    /* ABI 1.5: an OOA_HOA element names its signals with one
+       ooa_hoa_component each, in signal_ids order, and their normalisation,
+       without speakers or motions. */
+    ooa_array hoa_components;
+    uint32_t hoa_normalization, reserved_hoa;
 } ooa_element_desc;
 typedef struct {
     uint32_t struct_size, required_flags;
@@ -952,8 +972,9 @@ typedef struct {
     uint64_t descriptor_bytes; /* Where the first data OBU begins. */
 } ooa_iamf_catalogue_view;
 /* codec is the IAMF codec_id four-character code (ipcm, Opus, mp4a, fLaC);
-   decoded says whether this library decodes it. LPCM carries its own rate and
-   sample size. */
+   decoded says whether this library decodes it. LPCM and FLAC carry their own
+   rate and sample size, AAC-LC its rate when its decoder config is one IAMF
+   allows; Opus is timed at 48 kHz. */
 typedef struct {
     OOA_OUT_HEADER;
     uint32_t id, samples_per_frame;

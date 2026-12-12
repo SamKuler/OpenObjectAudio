@@ -4,7 +4,7 @@
 
 `speaker_layout.hpp` 提供扬声器身份、物理坐标、布局验证与声道重排。`scene_frame.hpp` 提供拥有型 PCM、元素/信号身份及原始 ramp。`renderer.hpp` 的可选 `EarRenderer` 在工作线程将已绑定场景渲染为目标布局的真实 PCM。接口属于内部 C++20 原型。
 
-直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零；开启去相关以渲染 ADM diffuse 时，延迟为 255、尾部为 511 个样本，见[下文](#adm-diffuse)。完整 HOA 渲染另行准入。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
+直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零；开启去相关以渲染 ADM diffuse 时，延迟为 255、尾部为 511 个样本，见[下文](#adm-diffuse)。场景帧中的 HOA 元素（`HoaScene`）按 BS.2127 的 AllRAD 设计解码到扬声器，见[下文](#hoa)。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
 
 ## 坐标与身份
 
@@ -74,6 +74,12 @@ ADM 对象的增益按 diffuse 拆成直达部分 √(1 − d) 与扩散部分 �
 
 IAMF 对象的位置（`IamfPositionRamp`）与增益（`IamfGainTrack`）保留 IAMF 7.5 节的语义：每段对应一个参数子块，带原始起止样本，STEP 保持，线性按样本比例移动，贝塞尔的采样时刻本身是经过起点、控制点与终点的二次贝塞尔，按样本解出参数再取值；极坐标的线性子块沿最短大圆弧移动方向、距离线性。`iamf_curve_value`、`iamf_position_at` 与 `iamf_gain_db_at` 给出任一样本的值。渲染器在运动中的子块内逐样本求位置并计算点源增益，与物理轨迹相同；保持的位置只计算一次。极坐标按 ADM polar 点源处理（距离同 ADM 距离），笛卡尔位置经 BS.2127 第 10 节换算（与 OAR 的换算相同）。各条增益轨在每个样本求 dB 值、相加后换成线性幅度，先作用于对象信号再摇移；声道床的增益轨作用于每个声道，声道按角色路由。OAR 以自己的摇移器渲染同一 IAMF 帧，两者只在扬声器方向上一致。
 
+### HOA
+
+HOA 元素按 BS.2127（Python EAR 的 HOA 解码器设计）解码：球面上一组求积点 p 处的点源增益 G(p)（与对象使用同一点源摇移器，取 libear 对 p 处点对象给出的增益）乘以各分量 N3D 实球谐函数 Y(p)（BS.2076-2 第 9.1 节，不含 Condon–Shortley 相位）并按求积权重求和，得到解码矩阵 D = Σ w_p G(p) Y(p)ᵀ（F. Zotter 与 M. Frank 的 AllRAD）；再整体缩放，使球面上的平均输出功率 Σ w_p |D Y(p)|² 为 1；最后每列从 N3D 换算到元素的归一化（SN3D 乘 √(2n+1)，FuMa 按 BS.2076-2 第 9.2 节，只到 3 阶）。各分量信号先乘以元素的 IAMF 增益轨（与对象相同），再按矩阵混入扬声器，LFE 不接收 HOA。矩阵按元素的分量集合与归一化缓存，点源增益在首次遇到 HOA 元素时计算一次。只有能摇移对象的目标（`supports_objects()`）解码 HOA，其余返回 `unsupported_hoa`；`nfcRefDist` 与 screenRef 不在 HoaScene 中，不影响解码。
+
+求积点与 EAR 不同。EAR 用 Gräf 与 Potts 计算的 5200 点近似球面 100-设计（libear 与 Python EAR 都附带该数据文件，只注明取自作者主页，原页面没有写明使用条款，本库的 libear 构建因此不含它与 libear 的 HOA 组件）。这里的求积点由代码算出：sin(仰角) 上 51 个 Gauss–Legendre 节点乘以 102 个等间隔方位，共 5202 点、各带权重，对 101 次以内的球谐函数精确，与 100-设计的精度相当；不引入数据文件。对照参考为 Python EAR 5bb17b4：用 EAR 自己的点源摇移器、球谐函数与 AllRAD 公式在同一组求积点上计算 2.0、5.1、5.1.4、7.1.4、9.1.6 的三阶 SN3D 解码矩阵，渲染器与之相差不超过 2.5×10⁻⁸；与 EAR 用 5200 点设计得到的矩阵相差不超过 3.5×10⁻⁴（2.0 为 1.2×10⁻⁴，5.1 为 3.5×10⁻⁴，其余约 2.5×10⁻⁴–2.9×10⁻⁴），即两种求积点之差。
+
 ## 布局预设
 
 列表顺序就是对应 PCM 声道顺序。以下预设方向的距离均为 1，LFE 无默认方向。实际扬声器距离、延迟校准与 bass management 由后续宿主配置负责。
@@ -142,6 +148,7 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 | zoneExclusion | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的区域排除，对照见[上文](#adm-zoneexclusion) |
 | objectDivergence | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的发散，对照见[上文](#adm-objectdivergence) |
 | channelLock | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的锁定，对照见[上文](#adm-channellock) |
+| HOA | `GainCalculatorHOA` 用 5200 点球面设计；本库的 libear 构建不含该组件与数据 | 渲染器自行实现同一 AllRAD 设计，点源增益取自对象增益器，求积点由代码计算，对照见[上文](#hoa) |
 | 标准扬声器与 custom geometry | 支持 BS.2051 及受限的相似分层布局 | 记录 nominal 与 actual position；OOA top-side 组合与任意 custom 布局需要独立资格测试 |
 | PCM 时序 | 提供 GainInterpolator、DelayBuffer、BlockConvolver 等组件 | 宿主组装完整 DSP 路径，明确延迟、尾部、分段与 reset |
 

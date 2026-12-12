@@ -17,7 +17,7 @@ python3 tools/build_libear.py \
 
 私有构建标识为 `ooa-without-hoa-adm-v1`。
 
-- `omit-hoa.patch` 从源文件清单、包装实现和安装头文件中裁去 HOA 解码器及球面积分点的生成步骤，保留 Objects、DirectSpeakers 和布局等接口。
+- `omit-hoa.patch` 从源文件清单、包装实现和安装头文件中裁去 HOA 解码器及球面积分点的生成步骤，保留 Objects、DirectSpeakers 和布局等接口。该点集（`resources/Design_5200_100_random.dat`）只注明取自作者主页，没有写明使用条款。场景渲染器的 HOA 解码不用这一组件，而以对象增益器的点源增益与代码计算的求积点实现同一 AllRAD 设计，见[渲染](../../docs/rendering.md#hoa)。
 - `polar-extent-coverage.patch` 在初始化预计算及对象增益计算时检查 panner 返回值，并以 `ear::invalid_argument` 报告缺少覆盖的方向。
 - `adm-direct-speakers.patch` 依据 [ITU-R BS.2127-1 第 8 节](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I/en) 使用标称扬声器位置选择极坐标范围内的最近候选，对 URN 提取后的扬声器名称应用现有别名，并为最终点声源回退报告无方向或无有效增益解。
 

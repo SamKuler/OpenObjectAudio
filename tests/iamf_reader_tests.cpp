@@ -371,6 +371,66 @@ void test_named_beds() {
     }
 }
 
+// Scene-based elements (IAMF section 3.6.3) bind as HOA scenes: plane k is
+// ACN k with its order and degree, SN3D, the mix gain as an IAMF gain.
+// First order with every channel from its own substream, and third order
+// with sixteen channels from nine substreams in another order, five of them
+// silent (channel_mapping 255).
+void test_ambisonics() {
+    struct Case {
+        std::vector<std::uint8_t> mapping;
+        unsigned substreams;
+    };
+    const std::vector<Case> cases{
+        {{0, 1, 2, 3}, 4},
+        {{8, 255, 7, 6, 5, 255, 4, 3, 2, 255, 1, 0, 255, 255, 3, 8}, 9},
+    };
+    for (const auto& c : cases) {
+        std::vector<unsigned> ids(c.substreams);
+        for (unsigned i = 0; i < c.substreams; ++i) ids[i] = 40 + i;
+        Bytes bytes;
+        append(bytes, ia_sequence_header());
+        append(bytes, lpcm_codec_config(1, frame));
+        append(bytes, ambisonics_element(30, 1, ids, c.mapping));
+        append(bytes, mix_presentation_obu(100, 48000, {{30, 31, -6 * 256, {}, {}}}, 32));
+        for (unsigned u = 0; u < 2; ++u) {
+            append(bytes, obu(temporal_delimiter, {}));
+            for (unsigned i = 0; i < c.substreams; ++i) {
+                std::vector<std::int16_t> pcm(frame);
+                for (unsigned n = 0; n < frame; ++n) pcm[n] = tone(i, std::int64_t(u) * frame + n);
+                append(bytes, lpcm_frame(40 + i, pcm));
+            }
+        }
+        const auto result = decode(bytes);
+        CHECK(result.size() == 2);
+        for (const auto& f : result) {
+            const auto& planes = element(f, 30).planes;
+            CHECK(planes.size() == c.mapping.size());
+            for (std::size_t k = 0; k < planes.size(); ++k) {
+                CHECK(planes[k].id == iamf_signal_id(30, unsigned(k)));
+                for (unsigned n = 0; n < frame; ++n) {
+                    const float expected =
+                        c.mapping[k] == 255 ? 0.0f : tone(c.mapping[k], std::int64_t(f.unit) * frame + n) / 32768.0f;
+                    CHECK(planes[k].samples[n] == expected);
+                }
+            }
+            CHECK(f.scene && !f.binding_error && f.scene->data().elements.size() == 1);
+            const auto& element = f.scene->data().elements[0];
+            CHECK(element.id == iamf_element_id(30, 0));
+            const auto& hoa = std::get<HoaScene>(element.content);
+            CHECK(hoa.normalization == HoaNormalization::sn3d && hoa.components.size() == c.mapping.size());
+            for (std::uint32_t k = 0; k < hoa.components.size(); ++k) {
+                const auto& component = hoa.components[k];
+                const auto n = static_cast<std::uint32_t>(std::sqrt(double(k)));
+                CHECK(component.signal == iamf_signal_id(30, k) && component.order == n &&
+                      component.degree == std::int32_t(k) - std::int32_t(n * n + n));
+            }
+            CHECK(hoa.iamf_gains.size() == 1 && hoa.iamf_gains[0].size() == 1 &&
+                  hoa.iamf_gains[0][0].gain_db.shape == IamfCurveShape::step && hoa.iamf_gains[0][0].gain_db.start == -6);
+        }
+    }
+}
+
 // Positions on a 32 kHz clock against 48 kHz audio: a subblock boundary at
 // tick t applies from sample floor(t * 48000 / 32000) of its parameter block.
 void test_parameter_clock_conversion() {
@@ -771,7 +831,7 @@ void test_rejected_input() {
 }
 
 // The stream of mixed_presentations(): presentation 1 plain LPCM, 2 to 5 an
-// AAC element, a layered element and two codec configs the profile's limits
+// element in a codec IAMF does not define, a layered element and two codec configs the profile's limits
 // rule out beside the first, one at 44.1 kHz and one with 960-sample frames
 // (libiamf drops them). The catalogue (iamf_presentation_support) and
 // the reader give the same answer for each: presentations 1 and 4 decode, 1
@@ -789,7 +849,7 @@ void test_presentations_are_judged_alone() {
           described.descriptor_bytes == descriptors_end);
     CHECK(!iamf_presentation_support(s) && !iamf_presentation_support(s, {.mix_presentation_id = 1}));
     const std::tuple<unsigned, IamfStage, const char*> refused[]{
-        {2, IamfStage::codec, "codec mp4a"}, {3, IamfStage::codec, "codec config 3 breaks the profile's limits"},
+        {2, IamfStage::codec, "codec zzzz"}, {3, IamfStage::codec, "codec config 3 breaks the profile's limits"},
         {5, IamfStage::codec, "codec config 5 breaks the profile's limits"}};
     for (const auto& [id, stage, text] : refused) {
         const auto reason = iamf_presentation_support(s, {.mix_presentation_id = id});
@@ -1038,6 +1098,7 @@ int main() {
         test_parameter_times_and_scene_binding();
         test_parameter_clock_conversion();
         test_named_beds();
+        test_ambisonics();
         test_sample_rates();
         test_chunking_reset_and_replay();
         test_negative_media_origin();

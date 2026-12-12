@@ -55,8 +55,8 @@ def mean_psnr(output, reference, lag):
     return total / len(reference)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, cases=CASES, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
@@ -64,7 +64,7 @@ def main(argv=None):
     args.work.mkdir(parents=True, exist_ok=True)
     failures = []
     print("input | reference | channels x samples | mean channel PSNR (dB) | shifted -1 / +1")
-    for source, reference, presentation, target in CASES:
+    for source, reference, presentation, target in cases:
         output = args.work / f"{source}-{presentation}-{target}.wav"
         subprocess.run([str(args.cli), "render", str(args.corpus / source), "--presentation", str(presentation),
                         "--target", target, "--output", str(output), "--overwrite"], check=True,

@@ -34,7 +34,7 @@ M1 和 M2 可以独立推进。M3 的信号正确性需要 M1，M4 同时需要�
 | 原生房间 renderer | 默认 S420/S448 v2 与显式 OOA room v1、OOA ISF reference v1 | 共享空间端点和增益过渡。room v1 提供床、动态点的 warp、balance、封顶 trim 与 ISF 整环恒定 trim。ISF reference v1 以固定 5.1.4 参考矩阵实现 ISF 角向控制的工程近似。标准兼容、商业参考和自定义扬声器阵列各有独立验收范围。见[支持矩阵](SUPPORT.md#原生渲染算法) |
 | semantic binding | 原生适配器已实现并验证 | 载体关联、slot/信号、时间和覆盖区间；时间前驱下的有效端点已实现；通用场景转换继续推进 |
 | ADM/BW64 | 可选 C ABI 1.4 与实验性 C++ SDK | polar 与 Cartesian 点对象、块内固定或按 jumpPosition 渐变增益的 ADM DirectSpeakers、programme、互补对象选择、alternativeValueSet、CHNA/pack 关联、精确时间及 seek。C 读取器从宿主 `read_at` 回调取数据，可持有帧与来源元数据。点对象与 DirectSpeakers 可渲染到 2 至 16 路目标，7.1.4 与 9.1.6 的增益与 Python EAR 一致 |
-| IAMF/OAR | 可选 C ABI 1.3/1.5、实验性 C++ SDK 与完整配置 CLI | C 接口接收原始描述符与时间单元，ABI 1.5 另提供描述符目录与普通和分片 MP4 中 IAMF 轨的样本表，C++ SDK 与 CLI 同样读取 MP4。支持 IAMF 允许采样率下的 LPCM、Opus 与 FLAC、mix presentation 选择、渲染前元素 PCM、子块位置和增益（OAR 渲染 STEP、线性与贝塞尔动画）。OAR 提供六种扬声器布局（含 9.1.6）与双耳输出。对象元素的位置（极坐标大圆弧、笛卡尔与贝塞尔路径）与 dB 增益曲线按 IAMF 原语义绑定到通用场景，布局代码 0–8 的声道元素绑定为具名声道床，可伸缩声道元素按回放布局选层。场景元素可经 OAR 渲染，通用 HOA 场景绑定待实现 |
+| IAMF/OAR | 可选 C ABI 1.3/1.5、实验性 C++ SDK 与完整配置 CLI | C 接口接收原始描述符与时间单元，ABI 1.5 另提供描述符目录与普通和分片 MP4 中 IAMF 轨的样本表，C++ SDK 与 CLI 同样读取 MP4。支持 IAMF 允许采样率下的 LPCM、Opus、FLAC 与 AAC-LC（FFmpeg 的 AAC 解码器）、mix presentation 选择、渲染前元素 PCM、子块位置和增益（OAR 渲染 STEP、线性与贝塞尔动画）。OAR 提供六种扬声器布局（含 9.1.6）与双耳输出。对象元素的位置（极坐标大圆弧、笛卡尔与贝塞尔路径）与 dB 增益曲线按 IAMF 原语义绑定到通用场景，布局代码 0–8 的声道元素绑定为具名声道床，可伸缩声道元素按回放布局选层。场景元素可经 OAR 渲染，并绑定为通用场景的 HOA 元素（ACN/SN3D 分量） |
 | C ABI / `ooa` CLI | 0.2.0 / ABI 1.5 开发预览 | 函数表、会话、原生视图及 CLI 的文件解复用与导出已实现。ABI 1.3 追加 IAMF/OAR，ABI 1.4 追加 ADM，ABI 1.5 追加 IAMF 描述符目录与 MP4，保留 ABI 1.1 至 1.4 的函数表前缀 |
 
 当前载体、节目、算法与布局边界集中记录在[支持矩阵](SUPPORT.md)。所有构建/测试结果以对应版本的命令输出为准；稳定发布按 M6 的各项门槛验收。
@@ -194,7 +194,7 @@ CLI 子命令按实际实现逐项提供：
 | P0 | 既有格式和接口 | 新依赖组合下保留 JOC 原生 profile、旧 C ABI 和独立宿主行为 |
 | P1.1 | IAMF 与 OAR | 已实现原始 IAMF 与 OAR 的 [C 宿主入口](HOST_API.md#iamfoar-的-c-接口)，Linux、macOS 与 Windows 的完整 SDK 均通过迁移后的[独立 C11 安装消费](../tests/installed_iamf_c/README.md)，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表 |
 | P1.2 | 耳机渲染 | OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。嵌入滤波器的测量来源数据集尚未公开。其他双耳 profile 分别验收滤波数据、坐标、两耳响应、延迟和尾部 |
-| P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径。通用场景接口从一阶 ACN/SN3D 开始，验收系数身份、极性、归一化、旋转和输出 |
+| P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径，并绑定为通用场景的 HOA 元素（ACN/SN3D，C 与 Python 接口可读出与创建），通用场景渲染器按 BS.2127 的 AllRAD 设计解码到扬声器。剩余为耳机输出 |
 | P2 | S-ADM | 元数据帧与独立 PCM 同步、状态保持和重同步，逐项增加运输范围 |
 | P2 | TrueHD 对象音频 | presentation 与真实对象信号、OAMD/ISF、随机访问、时钟和语义绑定 |
 | P2 | MPEG-H、DTS:X | 具体 transport/profile 的渲染前接口、可用参考、交互/重构工具和分发资格 |

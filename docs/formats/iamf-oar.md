@@ -70,9 +70,10 @@ OAR 的双耳渲染器（OBR）把通道和对象元素编码为三阶 Ambisonic
 | libiamf | 2.0.1 | [third_party/iamf](../../third_party/iamf/README.md)（`code/` 目录的 `git archive`） | BSD-3-Clause-Clear、AOM 专利许可 1.0；Speex 重采样器与 wav 写出器的随附许可 |
 | libopus | 1.5.2 | 同上（官方发布包，关闭 SIMD 内建函数） | BSD-3-Clause |
 | libFLAC | 1.5.0 | 同上（官方发布包，C 静态库，不带 Ogg，不用汇编例程） | BSD-3-Clause |
-| FFmpeg 的 Opus 解码器 | 9.0.2 | [third_party/ffmpeg](../../third_party/ffmpeg/README.md#opus-参考解码器)，只作测试的独立参考，不进入产物 | LGPL-2.1-or-later |
+| FFmpeg 的 AAC 解码器 | 9.0.2 | [third_party/ffmpeg](../../third_party/ffmpeg/README.md)：完整配置中 E-AC-3 后端所在的同一前缀，libiamf 经固定补丁调用 | LGPL-2.1-or-later |
+| FFmpeg 的 Opus 解码器与 AAC 编解码器 | 9.0.2 | [third_party/ffmpeg](../../third_party/ffmpeg/README.md#参考编解码器)，只作测试的参考，不进入产物 | LGPL-2.1-or-later |
 
-libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附专利与使用条件，接入 AAC 前需要单独的许可审查。
+libiamf 解 LPCM、Opus、FLAC 与 AAC-LC。libiamf 上游以 fdk-aac 解 AAC，fdk-aac 的许可另附专利与使用条件，本库不获取它，改用 SDK 已固定的 FFmpeg 中 FFmpeg 自己的 AAC 解码器（见 [AAC](#aac)）：不新增依赖，许可仍为 LGPL-2.1-or-later，按 [FFmpeg 的许可说明](https://ffmpeg.org/legal.html)随 SDK 提供对应源码、补丁与许可文本。该说明同时提示部分编解码实现可能涉及专利，正式发布时与 FFmpeg 的其他解码器一并评估分发地区与用途的条件。不含 FFmpeg 的配置（例如 IAMF/OAR 独立配置）不解 AAC-LC。
 
 ## 首个交付子集
 
@@ -80,8 +81,8 @@ libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附�
 | --- | --- | --- |
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，多个样本项，`stsz` 或 `stz2` 样本大小，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中 `iamf` 以外的样本项、速率不为 1 的 edit、其他容器（Matroska 等） |
-| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）与 FLAC（见 [FLAC](#flac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | AAC-LC；IAMF 不允许该编码的采样率 |
-| 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM | 场景元素到场景模型的绑定 |
+| 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）、FLAC（见 [FLAC](#flac)）与含 FFmpeg 的配置中的 AAC-LC（见 [AAC](#aac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | IAMF 未定义的编码；IAMF 不允许该编码的采样率或 AAC-LC 解码器配置；不含 FFmpeg 的配置中的 AAC-LC |
+| 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM，并绑定为场景模型的 HOA 元素 | 双耳与扩展布局声道元素到场景模型的绑定 |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画；可伸缩声道元素的 demixing、output gain 与 recon gain 由 libiamf 在重建中应用 | demixing 与 recon gain 参数不随帧导出 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
 
@@ -101,7 +102,7 @@ libiamf 解 LPCM、Opus 与 FLAC，不获取 fdk-aac。fdk-aac 的许可另附�
 - presentation 的输出 mix gain；
 - 场景帧绑定，或说明不能绑定的原因。
 
-绑定规则：对象元素的位置参数每个子块成为 `MonoObject` 的一段 `IamfPositionRamp`，保留子块自身的起止样本（可以在本帧之外，分帧不改变轨迹），在其起始样本生效：极坐标的 STEP 保持，线性子块沿最短大圆弧匀速移动、距离线性（7.5.2 节）；笛卡尔的 x、y、z 各按自己的曲线（STEP、线性或 7.5.3 节的贝塞尔），控制点相对时间为 0 的贝塞尔按 3.9.1 节记为线性。元素 mix gain、element gain offset 与元素所在 sub-mix 的输出 mix gain 各成为对象的一条 `IamfGainTrack`（dB，子块原样保留，同样可为贝塞尔），各应用一次，按 IAMF 7.4 节与 A6.1 节，输出 mix gain 作用于混合后的信号，渲染是线性的，因此等于作用于每个元素；全程 0 dB 的增益省略。参数窗口短于帧时（裁剪的帧），窗口之外保持最近的值。布局代码 0–8 的单层声道元素成为具名 `DirectSpeakers`，增益轨与对象相同；声道按 libiamf 交付的顺序（即 liboar 的输入声道顺序：L、R、C、LFE、环绕，再是顶层）取 IAMF 3.6.1 节扬声器的角色：5.1 的 Ls/Rs 为 `surround_left`／`surround_right`（BS.2051 系统 B 的 ±110°），7.1 的 Lss/Rss 与 Lrs/Rrs 为侧对与后对，Ltf/Rtf 为 `top_front_left`／`top_front_right`，5.1.4 的 Ltr/Rtr 与 7.1.4 的 Ltb/Rtb 为 `top_rear_left`／`top_rear_right`。床按角色路由，同一角色在不同布局中的标称方位（例如 5.1.2 的 U±030 与 7.1.2 的 U±045）不区分，与其他格式的具名床相同。场景模型只表达这些量，摇移由渲染器决定：通用场景渲染器按 BS.2127 摇移每个样本的位置（极坐标距离与 ADM 距离同义，笛卡尔位置经 BS.2127 第 10 节换算，与 OAR 的换算相同），见[渲染](../rendering.md#iamf-位置与增益)。以下情况交付完整的元素 PCM 与参数，但不生成场景帧，并给出原因：双耳（代码 9）与扩展布局（代码 15）的声道元素、场景元素。
+绑定规则：对象元素的位置参数每个子块成为 `MonoObject` 的一段 `IamfPositionRamp`，保留子块自身的起止样本（可以在本帧之外，分帧不改变轨迹），在其起始样本生效：极坐标的 STEP 保持，线性子块沿最短大圆弧匀速移动、距离线性（7.5.2 节）；笛卡尔的 x、y、z 各按自己的曲线（STEP、线性或 7.5.3 节的贝塞尔），控制点相对时间为 0 的贝塞尔按 3.9.1 节记为线性。元素 mix gain、element gain offset 与元素所在 sub-mix 的输出 mix gain 各成为对象的一条 `IamfGainTrack`（dB，子块原样保留，同样可为贝塞尔），各应用一次，按 IAMF 7.4 节与 A6.1 节，输出 mix gain 作用于混合后的信号，渲染是线性的，因此等于作用于每个元素；全程 0 dB 的增益省略。参数窗口短于帧时（裁剪的帧），窗口之外保持最近的值。布局代码 0–8 的单层声道元素成为具名 `DirectSpeakers`，增益轨与对象相同；声道按 libiamf 交付的顺序（即 liboar 的输入声道顺序：L、R、C、LFE、环绕，再是顶层）取 IAMF 3.6.1 节扬声器的角色：5.1 的 Ls/Rs 为 `surround_left`／`surround_right`（BS.2051 系统 B 的 ±110°），7.1 的 Lss/Rss 与 Lrs/Rrs 为侧对与后对，Ltf/Rtf 为 `top_front_left`／`top_front_right`，5.1.4 的 Ltr/Rtr 与 7.1.4 的 Ltb/Rtb 为 `top_rear_left`／`top_rear_right`。床按角色路由，同一角色在不同布局中的标称方位（例如 5.1.2 的 U±030 与 7.1.2 的 U±045）不区分，与其他格式的具名床相同。场景模型只表达这些量，摇移由渲染器决定：通用场景渲染器按 BS.2127 摇移每个样本的位置（极坐标距离与 ADM 距离同义，笛卡尔位置经 BS.2127 第 10 节换算，与 OAR 的换算相同），见[渲染](../rendering.md#iamf-位置与增益)。场景元素（Ambisonics，3.6.3 节）成为一个 `HoaScene`：libiamf 按 `channel_mapping`（mono 模式）或 `demixing_matrix`（projection 模式）重建的第 k 路即 ACN k，记下其阶 n 与度 m（k = n² + n + m），归一化为 IAMF 规定的 SN3D，增益轨与对象相同；`channel_mapping` 为 255 的路是静音信号，照样作为该分量保留。以下情况交付完整的元素 PCM 与参数，但不生成场景帧，并给出原因：双耳（代码 9）与扩展布局（代码 15）的声道元素。
 
 OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。可伸缩声道元素交付 libiamf 重建的那一层，见[可伸缩声道元素](#可伸缩声道元素)。
 
@@ -125,7 +126,7 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 ## 采样率
 
-IAMF 按编码规定采样率（3.13 节）：LPCM 为 16、32、44.1、48、96 kHz；FLAC 的 STREAMINFO 取 RFC 9639 第 9.1.2 节的常用采样率（8、16、22.05、24、32、44.1、48、88.2、96、176.4、192 kHz）；Opus 以 48 kHz 计时。读取器解码这些采样率，其他采样率在描述符阶段以 `codec` 阶段的 `unsupported` 拒绝，消息写明采样率与编码；`iamf_decoded_sample_rates(codec)` 列出各编码可解码的采样率。按 IA profile 的限制，同一 presentation 的元素共用一个采样率（两个编码配置须帧长与采样率相同）。
+IAMF 按编码规定采样率（3.13 节）：LPCM 为 16、32、44.1、48、96 kHz；FLAC 的 STREAMINFO 取 RFC 9639 第 9.1.2 节的常用采样率（8、16、22.05、24、32、44.1、48、88.2、96、176.4、192 kHz）；AAC-LC 取 AudioSpecificConfig 中 samplingFrequencyIndex 0–12 的采样率（7.35、8、11.025、12、16、22.05、24、32、44.1、48、64、88.2、96 kHz）；Opus 以 48 kHz 计时。读取器解码这些采样率，其他采样率在描述符阶段以 `codec` 阶段的 `unsupported` 拒绝，消息写明采样率与编码；`iamf_decoded_sample_rates(codec)` 列出各编码可解码的采样率。按 IA profile 的限制，同一 presentation 的元素共用一个采样率（两个编码配置须帧长与采样率相同）。
 
 时间全部以元素采样率计：帧的起始样本与样本数、裁剪、参数子块的样本区间（参数块起点加 `floor(tick × 采样率 ÷ parameter_rate)`，参数时钟可与采样率不同）与贝塞尔控制点。libiamf 自身的渲染输出设为同一采样率，因此不经其重采样器；读取器交付的是重采样之前的元素 PCM。OAR 扬声器目标与通用场景渲染器按帧的采样率创建，双耳目标仍只接受 48 kHz。MP4 中 IAMF 轨的样本时长以 `mdhd` 时间刻度计，CLI 按帧的采样率换算后核对。
 
@@ -189,9 +190,21 @@ libiamf 以固定的 libopus 解码 Opus 子流（IAMF 3.13.1 节）：每个子
 
 libiamf 以固定的 libFLAC 解码 FLAC 子流（IAMF 3.11.4 节）：编码配置的 `decoder_config` 是 FLAC 的 METADATA_BLOCK（首个为 STREAMINFO），每个子流是一路单声道或耦合立体声 FLAC 流，音频帧 OBU 携带一个 FLAC 帧。libiamf 为每个子流建一个 libFLAC 解码器，耦合子流使用 STREAMINFO 原样、单声道子流把其中的声道数改为 1；样本按 STREAMINFO 的位深除以 2^(位深 − 1) 换成浮点。FLAC 帧各自独立、没有预滚动，因此从任一时间单元开始解码与从头解码的样本相同。裁剪与其他编码一样由音频帧 OBU 的裁剪字段表达。
 
-libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的读取缓冲（8192 字节），不顾其大小，也不核对帧的声道数与样本数，超过 8 KB 的帧（例如 24 位立体声噪声）即写出堆缓冲区。固定补丁 [`flac-bounds.patch`](../../third_party/iamf/flac-bounds.patch) 让读取回调每次至多复制 libFLAC 请求的字节数，其余在后续读取中交付；声道数与所属子流的 STREAMINFO 不同或块长超过其缓冲的帧被拒绝，样本数多于编码配置帧长或与同一单元其他子流不同的帧被拒绝，耦合子流的 STREAMINFO 须为立体声、其余为单声道。libiamf 解码一个单元失败时只记日志并丢弃该单元、继续解析，后续单元会因此提前；读取器在一个单元的所需子流全部交给 libiamf 而未得到帧时，以 `element` 阶段的无效数据报告，字节偏移为该单元的起点。
+libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的读取缓冲（8192 字节），不顾其大小，也不核对帧的声道数与样本数，超过 8 KB 的帧（例如 24 位立体声噪声）即写出堆缓冲区。固定补丁 [`flac-bounds.patch`](../../third_party/iamf/flac-bounds.patch) 让读取回调每次至多复制 libFLAC 请求的字节数，其余在后续读取中交付；声道数与所属子流的 STREAMINFO 不同或块长超过其缓冲的帧被拒绝，样本数多于编码配置帧长或与同一单元其他子流不同的帧被拒绝，耦合子流的 STREAMINFO 须为立体声、其余为单声道。libiamf 解码一个单元失败时只记日志并丢弃该单元、继续解析，后续单元会因此提前；读取器在一个单元的所需子流全部交给 libiamf 而未得到帧时，以 `element` 阶段的无效数据报告，字节偏移为该单元的起点。libiamf 交付一个单元后即返回，因此一次调用的字节中若在完整的单元之后还有下一个单元，前一个单元就是被丢弃的，即使 libiamf 在同一次调用中接着交付了下一个单元；这时下一个单元的帧不交付，诊断给出被丢弃单元的序号。
 
 `ooa.iamf_flac` 用固定的 libFLAC 自写码流验证：每个子流单独编码，耦合对编为立体声 FLAC、其余编为单声道，共用首个子流的 STREAMINFO。FLAC 无损，独立的参考就是源信号本身：mono（16 位，960 样本帧）、立体声（16 位，480 样本帧，开头裁 100、末尾裁 77 个样本）、5.1（24 位，1024 样本帧）与 7.1.4（24 位，480 样本帧）的每个样本都等于源样本除以 2^(位深 − 1)，每个声道在 liboar 顺序中的平面上，源信号含音调、噪声段与正负满幅值；逐字节与随机分块输入、`reset()` 后重放、从第三个时间单元开始解码的结果与整块解码逐样本相同；描述符目录从 STREAMINFO 读出采样率与位深，presentation 可解码，绑定为具名声道床，其他采样率见[采样率](#采样率)。24 位立体声白噪声的 4096 样本帧（每帧约 24 KB）同样逐样本无损；960 样本的帧配 480 样本的编码配置、立体声 STREAMINFO 下的单声道帧都在完成首个单元的那次输入时以“libiamf 未从时间单元 0 解码出帧”报告，偏移为该单元起点；耦合子流的 STREAMINFO 声明 8 声道时 libiamf 不配置该 presentation。
+
+## AAC
+
+libiamf 解 AAC-LC 子流（IAMF 3.13.2 节）所用的是 SDK 链接的 FFmpeg 9.0.2 中 FFmpeg 自己的 AAC 解码器：固定补丁 [`aac-ffmpeg.patch`](../../third_party/iamf/aac-ffmpeg.patch) 把 libiamf 依赖 fdk-aac 的 AAC 封装改为调用 libavcodec，[libiamf 配方](../../third_party/iamf/README.md)在给出 FFmpeg 前缀时以 `CONFIG_AAC_CODEC` 编译它，收据的编码列表加入 `mp4a` 并记录该前缀，库在 libiamf 之后链接同一份 libavcodec 与 libavutil。每个子流一个解码器：耦合子流按立体声、其余按单声道（把 AudioSpecificConfig 的声道配置改为 1）解码，样本直接以浮点交付（上游把 fdk-aac 的 16 位输出再换成浮点）。每个音频帧必须恰好解出一帧，且样本数为 1024、声道数与采样率符合配置；SBR、PS 等会改变帧长或声道的输出、解码失败或多出的帧都使该单元不交付，读取器以 `element` 阶段的无效数据报告该单元。
+
+编码配置按 3.13.2 与 3.5 节核对：`decoder_config` 是 objectTypeIndication 0x40、streamType 5、upstream 0 的 DecoderConfigDescriptor，其中 DecoderSpecificInfo 的 AudioSpecificConfig 为 audioObjectType 2、samplingFrequencyIndex 不大于 12、声道配置 2，GASpecificConfig 的 frameLengthFlag、dependsOnCoreCoder 与 extensionFlag 都为 0，描述符的长度不越出各自的范围；`num_samples_per_frame` 为 1024，`audio_roll_distance` 为 −1。不符时描述符目录照常列出该编码，但不给采样率，选择用到它的 presentation 时以 `codec` 阶段的 `unsupported` 拒绝并写明原因。
+
+延迟与裁剪：FFmpeg 的 AAC 解码器没有自身的输出延迟，每个包的输出就是该帧与前一帧 IMDCT 重叠相加的结果，封装向 libiamf 报告的解码延迟为 0，libiamf 不再追加裁剪。编码器的起始延迟（priming，FFmpeg 的 AAC 编码器为 1024 个样本，libiamf 一致性素材所用的 fdk-aac 为 2048 个）由首个音频帧的起始裁剪表达，可以整帧裁去；末尾的填充由最后一帧的末尾裁剪去掉。两者都按 3.2 节由 `IamfReader` 执行，帧的 `codec_valid` 给出有效样本区间。
+
+随机访问按 3.5 节：`audio_roll_distance` 为 −1，从目标帧的前一帧开始送入，`start_sample` 设为该帧的解码时间，丢弃前一帧的输出。这一帧补齐目标帧所需的 IMDCT 重叠，目标帧起与从头解码逐样本相同；解码器的另一项帧间状态是感知噪声替代（PNS）的随机数，用了 PNS 的码流在这些频带的噪声会与从头解码不同。
+
+`ooa.iamf_aac` 用参考前缀中 FFmpeg 的 AAC 编码器自写码流（每个子流单独编码，耦合对为立体声，每声道 96 kbit/s，不用 PNS），参考有两个：同一批包经参考前缀的 AAC 解码器（同一解码器的另一份构建）的输出，读取器的每个平面（含被裁剪的样本）都与之相同，说明封装不延迟、不丢弃、不重排样本；源信号本身，与任何 AAC 解码器无关：每个声道是自己的线性扫频（不像单音那样隔一个周期就重复），裁剪后的输出在 ±1200 个样本内与它最吻合的偏移为 0、该处信噪比不低于 10 dB（其余为编码噪声），说明起始裁剪把输出与源信号对齐。覆盖立体声与 5.1（两个耦合、两个单声道子流，各声道在 liboar 顺序的平面上）的 48 kHz 流与 44.1 kHz 的单声道流，首帧整帧裁去、末帧裁去填充；从第三个单元与最后一个单元开始、预滚动一帧的解码与从头解码相同，预滚动的那一帧则不同；截短的包使该单元以“libiamf 未从时间单元 2 解码出帧”报告；上述各项配置约束逐一违反时被拒绝。
 
 ## 命令行
 
@@ -201,7 +214,7 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 
 ## 一致性素材
 
-libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录所用 28 个文件的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
+libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textproto` 编码，并附 iamf-tools 对各 presentation 与布局的参考渲染，许可为 BSD 3-Clause Clear 与 AOM 专利许可。[语料清单](../../tests/corpus/iamf-conformance.json)记录所用 44 个文件的来源、提交、许可、大小与 SHA-256，[校验清单](../../tests/corpus/iamf-conformance-verify.json)用 `tools/verify_audio.py` 把安装后的 CLI 输出与参考渲染比较：
 
 - `test_000409`：两个立体声 LPCM 元素，mix presentation 42 与 43 的元素 mix gain 不同；分别渲染到立体声，与各自参考比较，交换参考时两例都超出容差，说明选择确实改变输出；
 - `test_000818`：Base-Advanced profile 的单极坐标与双极坐标对象，presentation 42 渲染到立体声与 5.1.4（sound system D，顺序与 OAR 的 5.1.4 相同）；
@@ -211,9 +224,11 @@ libiamf v2.0.1（提交 `63cafdd`）的一致性素材由 iamf-tools 按 `.textp
 
 Opus 素材 `test_000020`、`test_000023`、`test_000024`、`test_000035`、`test_000212` 与 `test_000216`（20、5、60 ms 帧，受限低延迟应用，单声道元素与五个子流的 5.1.2 元素，后两者两端都有裁剪）的参考渲染来自编码器的输入信号，不是同一批包的解码结果。[`tests/iamf_opus_conformance.py`](../../tests/iamf_opus_conformance.py) 因此采用 libiamf 自己对有损编码的规则（其 `run_decode_and_psnr_test.py`）：输出写成 16 位后，各声道对参考的 PSNR（峰值 65535）平均高于 30 dB；输出的声道数与长度与参考相同，偏移一个样本时 PSNR 下降。解码本身由 [Opus](#opus) 一节的独立参考对照验证。`test_000020`、`test_000023`（分片）与 `test_000212` 的 MP4 与各自的原始序列渲染出相同的文件。
 
+AAC-LC 素材由 iamf-tools 以 fdk-aac 编码（起始裁剪 2048 个样本），参考渲染同样来自编码器的输入。[`tests/iamf_aac_conformance.py`](../../tests/iamf_aac_conformance.py) 按同一规则比较：立体声元素 `test_000076`（原始序列、普通与分片 MP4）与末尾另裁 576 个样本的 `test_000090`，立体声层下加 5.1 层的可伸缩元素 `test_000092`（分别渲染到 2.0 与 5.1），一阶与三阶 Ambisonics 场景元素 `test_000093`、`test_000094`（mono 模式，渲染到 2.0），以及 Base-Advanced profile 下 AAC-LC 立体声元素与 LPCM 5.1.2 元素各占一个 sub-mix 的 `test_000848`。libiamf 标为无效的 `test_000091`（`audio_roll_distance` 为 0）以该原因被拒绝，不写出文件。这些素材的编码器与 `ooa.iamf_aac` 所用的不同，因此也核对了另一种编码器延迟下的裁剪。
+
 ## 场景模型的缺口与消费者
 
-对象元素映射到拥有型帧中的对象，位置与增益保留子块时间；单层 mono/stereo 声道元素映射到具名扬声器床。本库的场景模型尚无 HOA 元素类型，场景元素的 PCM 由适配器交付并可经 OAR 渲染，但不进入场景帧的空间绑定。OAR 渲染器直接消费适配器的帧；场景帧绑定可交给本库既有的 libear 渲染器，两条路径的对照见验证记录。
+对象元素映射到拥有型帧中的对象，位置与增益保留子块时间；布局代码 0–8 的声道元素映射到具名扬声器床；场景元素映射到 HOA 元素（ACN 分量与 SN3D 归一化）。OAR 渲染器直接消费适配器的帧；场景帧绑定可交给本库既有的 libear 渲染器，HOA 元素在其中按 BS.2127 的 AllRAD 设计解码（见[渲染](../rendering.md#hoa)），两条路径的对照见验证记录。
 
 ## 语料与可观测真值
 

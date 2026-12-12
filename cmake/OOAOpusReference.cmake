@@ -1,13 +1,17 @@
-# FFmpeg's own Opus decoder, built from the pinned FFmpeg release by
-# tools/build_ffmpeg_backend.py --opus-reference: the independent decoder of
-# ooa.iamf_opus_reference. Only that test links it.
+# The reference codecs of the IAMF tests, built from the pinned FFmpeg release by
+# tools/build_ffmpeg_backend.py --opus-reference: FFmpeg's own Opus decoder, the
+# independent decoder of ooa.iamf_opus_reference, and its AAC encoder and
+# decoder, which ooa.iamf_aac encodes its streams with and decodes the same
+# packets with. Only these tests link it.
 set(ooa_opus_reference_receipt "${OOA_OPUS_REFERENCE_PREFIX}/ooa-backend.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ooa_opus_reference_receipt}")
 file(READ "${ooa_opus_reference_receipt}" ooa_opus_reference_manifest)
 string(JSON ooa_opus_reference_release GET "${ooa_opus_reference_manifest}" release)
 string(JSON ooa_opus_reference_built ERROR_VARIABLE ooa_opus_reference_error
     GET "${ooa_opus_reference_manifest}" opus_reference)
-if(NOT ooa_opus_reference_release STREQUAL "ffmpeg-9.0.2" OR ooa_opus_reference_error OR NOT ooa_opus_reference_built)
+string(JSON ooa_opus_reference_configure GET "${ooa_opus_reference_manifest}" configure)
+if(NOT ooa_opus_reference_release STREQUAL "ffmpeg-9.0.2" OR ooa_opus_reference_error OR NOT ooa_opus_reference_built
+        OR NOT ooa_opus_reference_configure MATCHES "\"--enable-encoder=aac\"")
     message(FATAL_ERROR "OOA_OPUS_REFERENCE_PREFIX needs FFmpeg 9.0.2 built with tools/build_ffmpeg_backend.py --opus-reference")
 endif()
 

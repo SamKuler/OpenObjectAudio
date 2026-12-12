@@ -109,6 +109,7 @@ struct IamfReader::State {
     std::set<std::uint64_t> unit_substreams;
     bool unit_open{};
     std::optional<std::uint64_t> undecoded; // Start of a complete unit libiamf gave no frame for.
+    std::uint64_t call_units{};             // Units delivered before the current decode call.
 
     explicit State(IamfReaderConfig c) : config(c), next_sample(c.start_sample) { open(); }
     ~State() { close(); }
@@ -411,8 +412,16 @@ struct IamfReader::State {
             if (info.gain_offset_db && *info.gain_offset_db != 0)
                 gains.push_back({{first, last, held(*info.gain_offset_db)}});
             for (const auto& plane : e.planes) data.planes.push_back(plane);
-            if (info.type == IamfElementType::scene_based)
-                return refuse("scene-based elements have no scene-model type", info.id);
+            if (info.type == IamfElementType::scene_based) {
+                // Ambisonics in ACN order with SN3D normalisation (IAMF
+                // section 3.6.3): plane k is ACN k, full order up to 14.
+                HoaScene hoa;
+                for (std::uint32_t k = 0; k < e.planes.size(); ++k)
+                    hoa.components.push_back(hoa_acn_component(e.planes[k].id, k));
+                hoa.iamf_gains = std::move(gains);
+                data.elements.push_back({iamf_element_id(info.id, 0), std::move(hoa)});
+                continue;
+            }
             if (info.type == IamfElementType::channel_based) {
                 const auto roles = info.loudspeaker_layout ? bed_roles(*info.loudspeaker_layout) : std::nullopt;
                 if (!roles)
@@ -587,7 +596,7 @@ struct IamfReader::State {
     // is that failure, reported at the unit's start.
     IamfStatus undecoded_unit() {
         return fail(IamfStage::element, IamfStatus::invalid_data, undecoded.value_or(unit_offset),
-                    "libiamf decoded no frame from temporal unit " + std::to_string(units));
+                    "libiamf decoded no frame from temporal unit " + std::to_string(undecoded ? call_units : units));
     }
 
     // Records the audio frames libiamf took in [begin, end) of the buffer that
@@ -602,8 +611,11 @@ struct IamfReader::State {
             // clock and frame count. A physical TU ends after its last audio
             // frame, including audio for presentations the decoder skipped.
             // Redundant descriptors can appear between units (section 5.1).
+            // libiamf returns as soon as it delivers a unit, so a complete
+            // unit followed by another within one call's bytes was dropped,
+            // also when libiamf went on to deliver the next one in that call.
             if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && !descriptor(obu.type))) {
-                if (unit_open && !unit_delivered && unit_complete()) {
+                if (unit_open && unit_complete()) {
                     undecoded = unit_offset;
                     return;
                 }
@@ -686,13 +698,18 @@ struct IamfReader::State {
         }
         while (configured && used < length) {
             std::uint32_t taken = 0;
+            call_units = units;
             const int result = IAMF_decoder_decode(decoder, buffer.data() + used,
                                                    static_cast<std::uint32_t>(length - used), &taken, scratch.data());
             // The synchronous observers run before decode returns the byte range
             // ending at their unit's audio OBU. Resolve its start for errors and frames alike.
             note_taken(used, used + taken);
             if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
-            if (undecoded) return undecoded_unit();
+            if (undecoded) {
+                // The frame libiamf delivered in this call is of a later unit.
+                if (unit_delivered) ready.pop_back();
+                return undecoded_unit();
+            }
             if (!taken) break;
             if (unit_delivered) {
                 auto& frame = ready.back();

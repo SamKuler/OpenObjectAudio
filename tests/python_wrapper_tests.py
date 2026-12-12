@@ -738,6 +738,27 @@ class SceneTests(unittest.TestCase):
         params.screen_ref = 0
         self.assertIsNone(scene._endpoint(endpoint, params=borrowed).screen_ref)
 
+    def test_hoa_elements_survive_frame_create(self):
+        # An HOA element of a Python frame goes through frame_create and reads back with its
+        # components, normalisation and IAMF gain.
+        S = ooa.scene
+        gain = (S.IamfGainSubblock(0, 4, S.IamfCurve("step", -6.0, -6.0, 0.0, 0)),)
+        element = S.Element(7, "hoa", (11, 12, 13), (), iamf_gains=(gain,),
+                            hoa_components=(S.HoaComponent(0, 0), S.HoaComponent(1, -1), S.HoaComponent(1, 1)),
+                            hoa_normalization="n3d")
+        frame = S.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12, 13),
+                             tuple(array.array("f", [v] * 4) for v in (0.5, -0.25, 0.125)), (element,))
+        with ooa.render.create_native(self.library, frame) as native:
+            copy = native.copy()
+        got, = copy.elements
+        self.assertEqual((got.kind, got.signal_ids, got.hoa_normalization), ("hoa", (11, 12, 13), "n3d"))
+        self.assertEqual([(c.order, c.degree, c.acn) for c in got.hoa_components], [(0, 0, 0), (1, -1, 1), (1, 1, 3)])
+        self.assertEqual(got.iamf_gains, (gain,))
+        # A degree beyond its order is refused by frame_create.
+        bad = replace(element, hoa_components=(S.HoaComponent(0, 0), S.HoaComponent(1, -2), S.HoaComponent(1, 1)))
+        with self.assertRaises(ooa.Error):
+            ooa.render.create_native(self.library, replace(frame, elements=(bad,)))
+
     def test_python_pcm_rejects_invalid_planes_before_frame_create(self):
         frame = ooa.scene.SceneFrame(5, 48000, 0, 4, (None, None), (11, 12),
                                      (array.array("f", [0.5] * 4), array.array("f", [-0.25] * 4)))

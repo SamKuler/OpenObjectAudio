@@ -15,9 +15,11 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <tuple>
 #include <string_view>
+#include <utility>
 
 namespace ooa {
 namespace {
@@ -707,6 +709,176 @@ struct EarRenderer::ObjectPanner {
 // all other sound through a delay of (512 - 1) / 2 samples to stay aligned.
 // The history carries both across frames; a frame commits it only once its
 // output is accepted.
+// Higher-order Ambisonics as ITU-R BS.2127 decodes it (EAR's AllRAD design,
+// F. Zotter and M. Frank, JAES 60(10), 2012): the point source panner's gains
+// G(p) at the nodes p of a quadrature on the sphere give the decode matrix
+// D = sum_p w_p G(p) Y(p)^T for the N3D real spherical harmonics Y of the
+// element's components (BS.2076-2 section 9.1), scaled so that the mean output
+// power sum_p w_p |D Y(p)|^2 is one, then each column converted from N3D to
+// the element's normalisation. The point source gains are libear's object
+// gains of a point at p, which BS.2127 defines by the same panner. EAR's
+// quadrature is a 5200-point spherical 100-design whose source does not state
+// terms of use; this one is computed: 51 Gauss-Legendre nodes in
+// sin(elevation) by 102 equally spaced azimuths, exact for spherical
+// harmonics up to degree 101. LFE outputs take nothing.
+struct EarRenderer::HoaDecoder {
+    struct Node {
+        double azimuth, elevation, weight; // Degrees; the weights sum to one.
+    };
+
+    HoaDecoder(const ear::Layout& layout, std::vector<std::size_t> target_indices)
+        : calculator(layout), targets(std::move(target_indices)), channels(layout.channels().size()) {
+        constexpr int nodes = 51, azimuths = 2 * nodes;
+        for (int i = 1; i <= nodes; ++i) {
+            // Newton's method on the Legendre polynomial P_51 from the usual estimate.
+            double x = std::cos(std::numbers::pi * (i - 0.25) / (nodes + 0.5)), derivative = 0;
+            for (int step = 0; step < 100; ++step) {
+                double p0 = 1, p1 = x;
+                for (int l = 2; l <= nodes; ++l) {
+                    const double p2 = ((2.0 * l - 1) * x * p1 - (l - 1.0) * p0) / l;
+                    p0 = p1;
+                    p1 = p2;
+                }
+                derivative = nodes * (x * p1 - p0) / (x * x - 1);
+                const double dx = p1 / derivative;
+                x -= dx;
+                if (std::abs(dx) < 1e-16) break;
+            }
+            const double weight = 2 / ((1 - x * x) * derivative * derivative);
+            for (int j = 0; j < azimuths; ++j)
+                quadrature.push_back({360.0 * j / azimuths, std::asin(x) * 180 / std::numbers::pi,
+                                      weight / 2 / azimuths});
+        }
+    }
+
+    ear::GainCalculatorObjects calculator;
+    std::vector<std::size_t> targets; // Target index of each panner channel.
+    std::size_t channels;
+    std::vector<Node> quadrature;
+    std::vector<double> virtual_gains; // [node][channel], computed on first use.
+    using Key = std::pair<HoaNormalization, std::vector<std::pair<std::uint32_t, std::int32_t>>>;
+    std::map<Key, std::vector<double>> designs; // [channel][component] per component set.
+    std::vector<float> gain;
+
+    static double factorial_ratio(std::uint32_t n, std::uint32_t m) { // (n - m)! / (n + m)!
+        double ratio = 1;
+        for (std::uint32_t k = n - m + 1; k <= n + m; ++k) ratio /= k;
+        return ratio;
+    }
+    static double norm(HoaNormalization normalization, std::uint32_t n, std::uint32_t m) {
+        const double sn3d = std::sqrt(factorial_ratio(n, m));
+        if (normalization == HoaNormalization::n3d) return std::sqrt(2.0 * n + 1) * sn3d;
+        if (normalization == HoaNormalization::sn3d) return sn3d;
+        // FuMa (BS.2076-2 section 9.2), relative to SN3D, orders up to 3.
+        static constexpr double fuma[4][4]{{0.70710678118654752, 0, 0, 0},
+                                           {1, 1, 0, 0},
+                                           {1, 1.15470053837925153, 1.15470053837925153, 0},
+                                           {1, 1.18585412256843390, 1.34164078649987382, 1.26491106406735174}};
+        return fuma[n][m] * sn3d;
+    }
+
+    const std::vector<double>& design(const HoaScene& hoa) {
+        Key key{hoa.normalization, {}};
+        std::uint32_t top = 0;
+        for (const auto& c : hoa.components) {
+            key.second.push_back({c.order, c.degree});
+            top = std::max(top, c.order);
+        }
+        if (auto found = designs.find(key); found != designs.end()) return found->second;
+        if (virtual_gains.empty()) {
+            virtual_gains.reserve(quadrature.size() * channels);
+            std::vector<double> direct(channels), diffuse(channels);
+            for (const auto& node : quadrature) {
+                ear::ObjectsTypeMetadata metadata;
+                metadata.position = ear::PolarPosition{node.azimuth, node.elevation, 1};
+                calculator.calculate(metadata, direct, diffuse);
+                virtual_gains.insert(virtual_gains.end(), direct.begin(), direct.end());
+            }
+        }
+        const std::size_t count = hoa.components.size();
+        std::vector<double> d(channels * count), y(count), legendre((top + 1) * (top + 1));
+        // The N3D harmonics of the components at node p, into y.
+        const auto harmonics = [&](const Node& node) {
+            // P_n^m(sin elevation) without the Condon-Shortley phase, by the
+            // usual recurrences in n for each m.
+            const double x = std::sin(node.elevation * std::numbers::pi / 180), s = std::sqrt((1 - x) * (1 + x));
+            double diagonal = 1;
+            for (std::uint32_t m = 0; m <= top; ++m) {
+                if (m > 0) diagonal *= (2.0 * m - 1) * s;
+                legendre[m * (top + 1) + m] = diagonal;
+                if (m + 1 <= top) legendre[(m + 1) * (top + 1) + m] = x * (2.0 * m + 1) * diagonal;
+                for (std::uint32_t n = m + 2; n <= top; ++n)
+                    legendre[n * (top + 1) + m] = ((2.0 * n - 1) * x * legendre[(n - 1) * (top + 1) + m] -
+                                                   (n + m - 1.0) * legendre[(n - 2) * (top + 1) + m]) / (n - m);
+            }
+            const double azimuth = node.azimuth * std::numbers::pi / 180;
+            for (std::size_t k = 0; k < count; ++k) {
+                const auto& c = hoa.components[k];
+                const auto m = static_cast<std::uint32_t>(std::abs(c.degree));
+                const double angle = c.degree > 0   ? std::numbers::sqrt2 * std::cos(m * azimuth)
+                                     : c.degree < 0 ? std::numbers::sqrt2 * std::sin(m * azimuth)
+                                                    : 1.0;
+                y[k] = norm(HoaNormalization::n3d, c.order, m) * legendre[c.order * (top + 1) + m] * angle;
+            }
+        };
+        for (std::size_t p = 0; p < quadrature.size(); ++p) {
+            harmonics(quadrature[p]);
+            const double* g = &virtual_gains[p * channels];
+            for (std::size_t ch = 0; ch < channels; ++ch)
+                for (std::size_t k = 0; k < count; ++k) d[ch * count + k] += quadrature[p].weight * g[ch] * y[k];
+        }
+        double power = 0;
+        for (const auto& node : quadrature) {
+            harmonics(node);
+            double sum = 0;
+            for (std::size_t ch = 0; ch < channels; ++ch) {
+                double out = 0;
+                for (std::size_t k = 0; k < count; ++k) out += d[ch * count + k] * y[k];
+                sum += out * out;
+            }
+            power += node.weight * sum;
+        }
+        const double scale = 1 / std::sqrt(power);
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto& c = hoa.components[k];
+            const auto m = static_cast<std::uint32_t>(std::abs(c.degree));
+            const double conversion = norm(HoaNormalization::n3d, c.order, m) / norm(hoa.normalization, c.order, m);
+            for (std::size_t ch = 0; ch < channels; ++ch) d[ch * count + k] *= scale * conversion;
+        }
+        return designs.emplace(std::move(key), std::move(d)).first->second;
+    }
+
+    // Each component's signal, scaled by the element's IAMF gains, through its
+    // column of the decode matrix.
+    void render(const HoaScene& hoa, const SceneFrame& frame, RenderedAudio& out) {
+        const auto& d = design(hoa);
+        const auto& info = out.info;
+        gain.clear();
+        if (!hoa.iamf_gains.empty()) {
+            gain.resize(info.sample_count);
+            for (std::uint32_t n = 0; n < info.sample_count; ++n) {
+                double db = 0.0;
+                for (const auto& track : hoa.iamf_gains) db += iamf_gain_db_at(track, info.start_sample + n);
+                gain[n] = static_cast<float>(std::pow(10.0, db / 20.0));
+            }
+        }
+        const std::size_t count = hoa.components.size();
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto& signal = frame.plane(hoa.components[k].signal)->samples;
+            for (std::size_t ch = 0; ch < channels; ++ch) {
+                const auto coefficient = static_cast<float>(d[ch * count + k]);
+                if (coefficient == 0) continue;
+                auto& plane = out.planes[targets[ch]];
+                if (gain.empty()) {
+                    for (std::size_t n = 0; n < signal.size(); ++n) plane[n] += coefficient * signal[n];
+                } else {
+                    for (std::size_t n = 0; n < signal.size(); ++n) plane[n] += coefficient * (gain[n] * signal[n]);
+                }
+            }
+        }
+    }
+};
+
 struct EarRenderer::Decorrelator {
     struct History {
         std::vector<std::vector<float>> direct, diffuse; // Last delay and length - 1 inputs.
@@ -856,7 +1028,10 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
     if (auto layout = panner_layout(target_)) {
         try {
             auto panner = std::make_unique<ObjectPanner>(layout->layout, layout->target_indices, screen);
-            if (panner->reproduces_speaker_directions(layout->layout)) objects_ = std::move(panner);
+            if (panner->reproduces_speaker_directions(layout->layout)) {
+                objects_ = std::move(panner);
+                hoa_ = std::make_unique<HoaDecoder>(layout->layout, layout->target_indices);
+            }
         } catch (const ear::invalid_argument&) {
             // The backend found an uncovered direction during setup. Native
             // bed routing remains available on this validated target.
@@ -888,6 +1063,7 @@ RendererSetup EarRenderer::create(SpeakerLayout target, std::uint32_t sample_rat
 }
 
 bool EarRenderer::supports_objects() const noexcept { return objects_ != nullptr; }
+bool EarRenderer::supports_hoa() const noexcept { return hoa_ != nullptr; }
 bool EarRenderer::supports_adm_direct_speakers() const noexcept { return adm_direct_ != nullptr; }
 
 RenderResult EarRenderer::process(const SceneFrame& frame) {
@@ -909,6 +1085,9 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
                 objects_->render(*object, frame, *buffer, out, diffuse ? &*diffuse : nullptr);
             } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
                 render_bed(*bed, frame, out);
+            } else if (const auto* hoa = std::get_if<HoaScene>(&element.content)) {
+                if (!hoa_) return {RenderError::unsupported_hoa, {}, element.id};
+                hoa_->render(*hoa, frame, out);
             } else {
                 if (!adm_direct_) return {RenderError::unsupported_adm_direct_speaker, {}, element.id};
                 adm_direct_->render(std::get<AdmDirectSpeaker>(element.content), frame, out);

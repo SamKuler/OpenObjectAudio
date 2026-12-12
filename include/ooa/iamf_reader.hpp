@@ -113,10 +113,12 @@ struct IamfFrame {
     FrameInfo info;                // start_sample counts all decoded samples.
     std::vector<IamfElementFrame> elements;
     std::vector<IamfParameter> output_mix_gains;
-    // Object and channel elements bound to the scene model when every element
-    // of the presentation is representable; otherwise null with binding_error
-    // set, and the parameters above stay as delivered. Moving polar positions
-    // use IamfPositionRamp, following the great-circle path of IAMF section 7.5.2.
+    // Object, channel and scene-based elements bound to the scene model when
+    // every element of the presentation is representable; otherwise null with
+    // binding_error set, and the parameters above stay as delivered. Moving
+    // polar positions use IamfPositionRamp, following the great-circle path of
+    // IAMF section 7.5.2; scene-based elements become an HoaScene of ACN/SN3D
+    // components.
     std::shared_ptr<const SceneFrame> scene;
     std::optional<IamfDiagnostic> binding_error;
 };
@@ -147,7 +149,9 @@ struct IamfCodecDescriptor {
     std::string codec; // Four-character code: ipcm, Opus, mp4a, fLaC.
     std::uint32_t samples_per_frame{};
     std::int16_t roll_distance{};
-    std::optional<std::uint32_t> sample_rate; // LPCM only; other codecs carry it in their own configuration.
+    // LPCM and FLAC: from the decoder config; Opus: 48 kHz; AAC-LC: from a
+    // decoder config IAMF allows (section 3.13.2), else none.
+    std::optional<std::uint32_t> sample_rate;
     std::optional<std::uint32_t> sample_size; // LPCM bits per sample.
 };
 
@@ -212,8 +216,9 @@ struct IamfDescriptors {
 // The codecs IamfReader decodes, as IAMF codec_id four-character codes.
 [[nodiscard]] OOA_CPP_PUBLIC std::vector<std::string> iamf_decoded_codecs();
 // The sample rates IamfReader decodes a codec at, the ones IAMF allows it:
-// 48 kHz for Opus, 16, 32, 44.1, 48 and 96 kHz for LPCM, and the common FLAC
-// rates from 8 to 192 kHz. Empty for a codec it does not decode.
+// 48 kHz for Opus, 16, 32, 44.1, 48 and 96 kHz for LPCM, the common FLAC
+// rates from 8 to 192 kHz, and the AAC-LC rates from 7.35 to 96 kHz. Empty for
+// a codec it does not decode.
 [[nodiscard]] OOA_CPP_PUBLIC std::vector<std::uint32_t> iamf_decoded_sample_rates(std::string_view codec);
 
 // What IamfReader(config) makes of a stream's descriptor OBUs: nothing when

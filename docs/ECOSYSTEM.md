@@ -62,7 +62,7 @@ ADM/BW64 读取提供可选的 [C ABI 1.4 接口](HOST_API.md#admbw64-的-c-接�
 
 ### IAMF 与 OAR
 
-OOA 复用固定版本 libiamf 2.0.1 的编解码依赖与元素重构，在 presentation 接点提取独立 PCM、原生元素身份和参数子块。原始 OBU 序列与普通或分片 MP4 中的 IAMF 轨按 IAMF 允许的采样率解码 LPCM、Opus 与 FLAC，并按 ID 选择 mix presentation。已登记的 LPCM 与 Opus 一致性素材均有参考 PCM 对照。见 [IAMF 与 OAR 格式合同](formats/iamf-oar.md)和[验证记录](VALIDATION.md#iamf-适配器与-oar-渲染)。
+OOA 复用固定版本 libiamf 2.0.1 的编解码依赖与元素重构，在 presentation 接点提取独立 PCM、原生元素身份和参数子块。原始 OBU 序列与普通或分片 MP4 中的 IAMF 轨按 IAMF 允许的采样率解码 LPCM、Opus、FLAC 与 AAC-LC，并按 ID 选择 mix presentation。已登记的 LPCM、Opus 与 AAC-LC 一致性素材均有参考 PCM 对照。见 [IAMF 与 OAR 格式合同](formats/iamf-oar.md)和[验证记录](VALIDATION.md#iamf-适配器与-oar-渲染)。
 
 libiamf 与 OOA 渲染模块共用按 libiamf 子模块提交固定的 liboar。OAR 直接消费元素 PCM、位置和增益，生成立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳 PCM。ROAR v1.1.0 仍为候选，其元数据粒度、尾部和限幅器行为按独立合同评估。[OAR C API](https://github.com/AOMediaCodec/oar/blob/v1.0.0/include/oar.h) · [ROAR API](https://github.com/AOMediaCodec/roar/blob/v1.1.0/include/roar.h)
 
@@ -70,7 +70,7 @@ libiamf 与 OOA 渲染模块共用按 libiamf 子模块提交固定的 liboar。
 
 OAR 双耳目标使用 liboar 内置的 48 kHz 滤波器，接收 32–16384 样本的块，每块更新一次位置，并按元素滤波配置声明尾部。内置响应的测量来源数据集尚未公开。BEAR 是 ADM 双耳路径的候选，需按具体资产核对 HRTF/BRIR 数据、使用条件与渲染行为。[OAR 双耳数据](formats/iamf-oar.md#双耳数据) · [BEAR](https://github.com/ebu/bear/tree/6127e897b941211051c2ad135ee09b00be2e6ae0) · [EBU Tech 3396](https://tech.ebu.ch/publications/tech3396)
 
-IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染。通用 `SceneFrame` 的 HOA 绑定待实现，需要保留各路阶、度、顺序、归一化与源 PCM。验收从逐路激励四个一阶系数开始，验证已知方向和旋转。OOA 的 libear 构建裁去了 HOA 组件，后续通用声场路径需单独审查其依赖与数据。[IAMF 场景模型](formats/iamf-oar.md#场景模型的缺口与消费者)
+IAMF 场景元素的系数 PCM 带有 ACN 身份，可直接交由 OAR 渲染，也绑定为通用 `SceneFrame` 的 HOA 元素：每路保留阶、度与源 PCM，记下归一化（IAMF 为 SN3D），C 与 Python 接口按同样的字段读出与创建。通用场景渲染器按 BS.2127 的 AllRAD 设计解码 HOA；OOA 的 libear 构建裁去了 libear 的 HOA 组件及其来源条款未写明的球面设计数据，解码所需的求积点由代码计算。[IAMF 场景模型](formats/iamf-oar.md#场景模型的缺口与消费者)
 
 ### 其他载体
 

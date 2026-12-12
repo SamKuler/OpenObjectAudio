@@ -8,7 +8,7 @@ OpenObjectAudio（OOA）面向播放器、音频工具和研究应用，目标�
 
 可选 ADM/BW64 组件通过 C ABI 1.4 和实验性 C++ SDK 读取极坐标与 Cartesian 点对象及 ADM DirectSpeakers（增益块内固定或按 jumpPosition 渐变）。C11 宿主提供可定位的字节流，可选择节目、读取逐源 PCM 与轨道身份、精确 seek，并由通用 renderer 生成 2、6、8 或 10 路目标 PCM。具体输入和读取约定见 [ADM/BW64](docs/formats/adm-bw64.md)。
 
-从 ABI 1.3 起，启用 IAMF/OAR 的 `libooa` 可接收原始 IAMF v2 描述符和时间单元，按 IAMF 允许的采样率解码 LPCM、Opus 与 FLAC。宿主可选择 mix presentation，读取渲染前元素 PCM、信号身份及子块位置和增益，并经 OAR 生成立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳 PCM。ABI 1.5 另提供解码前的描述符目录与普通或分片 MP4 中 IAMF 轨的样本表；C++ SDK 与完整配置的 `ooa` CLI 同样读取 MP4。输入边界和依赖见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
+从 ABI 1.3 起，启用 IAMF/OAR 的 `libooa` 可接收原始 IAMF v2 描述符和时间单元，按 IAMF 允许的采样率解码 LPCM、Opus、FLAC 与 AAC-LC。宿主可选择 mix presentation，读取渲染前元素 PCM、信号身份及子块位置和增益，并经 OAR 生成立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳 PCM。ABI 1.5 另提供解码前的描述符目录与普通或分片 MP4 中 IAMF 轨的样本表；C++ SDK 与完整配置的 `ooa` CLI 同样读取 MP4。输入边界和依赖见 [IAMF 与 OAR](docs/formats/iamf-oar.md)。
 
 ## 研发范围
 

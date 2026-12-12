@@ -16,6 +16,7 @@ struct HostElement {
     // IAMF gain tracks; each points at its own subblocks.
     std::vector<ooa_iamf_gain_track> gain_tracks;
     std::vector<std::vector<ooa_iamf_gain_subblock>> gain_subblocks;
+    std::vector<ooa_hoa_component> hoa_components; // An HOA element's, one per signal.
 };
 struct HostUpdate {
     ooa_update_view view{};

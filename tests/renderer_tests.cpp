@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/renderer.hpp"
+#include "fixtures/ear_hoa_reference.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,7 +41,8 @@ auto frame(const SceneFrameData& data) {
 }
 RenderedAudio render(EarRenderer& renderer, const SceneFrameData& data) {
     auto result = renderer.process(*frame(data));
-    check(result.error == RenderError::none && result.audio.has_value(), "worker render");
+    if (result.error != RenderError::none || !result.audio)
+        throw std::runtime_error("worker render failed with RenderError " + std::to_string(int(result.error)));
     return std::move(*result.audio);
 }
 void rejects(EarRenderer& renderer, const SceneFrameData& data, RenderError expected) {
@@ -1747,8 +1749,180 @@ void admission() {
 }
 } // namespace
 
+// AmbiX real spherical harmonics in SN3D, ACN 0..15, in closed form (azimuth
+// left, elevation up, no Condon-Shortley phase), independent of the renderer.
+std::array<double, 16> ambix(double azimuth, double elevation) {
+    const double a = azimuth * std::numbers::pi / 180, e = elevation * std::numbers::pi / 180;
+    const double c = std::cos(e), s = std::sin(e);
+    return {1,
+            std::sin(a) * c,
+            s,
+            std::cos(a) * c,
+            std::sqrt(3.0) / 2 * std::sin(2 * a) * c * c,
+            std::sqrt(3.0) / 2 * std::sin(a) * std::sin(2 * e),
+            (3 * s * s - 1) / 2,
+            std::sqrt(3.0) / 2 * std::cos(a) * std::sin(2 * e),
+            std::sqrt(3.0) / 2 * std::cos(2 * a) * c * c,
+            std::sqrt(5.0 / 8) * std::sin(3 * a) * c * c * c,
+            std::sqrt(15.0) / 2 * std::sin(2 * a) * s * c * c,
+            std::sqrt(3.0 / 8) * std::sin(a) * c * (5 * s * s - 1),
+            s * (5 * s * s - 3) / 2,
+            std::sqrt(3.0 / 8) * std::cos(a) * c * (5 * s * s - 1),
+            std::sqrt(15.0) / 2 * std::cos(2 * a) * s * c * c,
+            std::sqrt(5.0 / 8) * std::cos(3 * a) * c * c * c};
+}
+
+// An HOA element of ACN components 0..count-1, each on its own signal from
+// 1001 on, with the given samples.
+SceneFrameData hoa_scene(const std::vector<std::vector<float>>& signals,
+                         HoaNormalization normalization = HoaNormalization::sn3d, std::vector<IamfGainTrack> gains = {}) {
+    const auto samples = static_cast<std::uint32_t>(signals[0].size());
+    SceneFrameData data{{7, 48000, 0, samples, {}}, {}, {}, {}};
+    HoaScene hoa{{}, normalization, std::move(gains)};
+    for (std::uint32_t k = 0; k < signals.size(); ++k) {
+        data.planes.push_back({SignalId{1001 + k}, signals[k]});
+        hoa.components.push_back(hoa_acn_component(SignalId{1001 + k}, k));
+    }
+    data.elements.push_back({ElementId{900}, std::move(hoa)});
+    return data;
+}
+
+struct HoaTarget {
+    const char* name;
+    SpeakerLayout layout;
+    const double (*weighted)[ear_hoa::components];
+    const double (*ear)[ear_hoa::components];
+};
+
+std::vector<HoaTarget> hoa_targets() {
+    return {{"2.0", make_layout(LayoutPreset::stereo), ear_hoa::stereo_weighted, ear_hoa::stereo_ear},
+            {"5.1", make_layout(LayoutPreset::surround_5_1), ear_hoa::five_one_weighted, ear_hoa::five_one_ear},
+            {"5.1.4", five_one_four_target(), ear_hoa::five_one_four_weighted, ear_hoa::five_one_four_ear},
+            {"7.1.4", seven_one_four_target(), ear_hoa::seven_one_four_weighted, ear_hoa::seven_one_four_ear},
+            {"9.1.6", nine_one_six_target(), ear_hoa::nine_one_six_weighted, ear_hoa::nine_one_six_ear}};
+}
+
+// Third-order SN3D components excited one at a time, an impulse each at its
+// own sample, give the decode matrix column by column: equal to Python EAR's
+// AllRAD design over the same quadrature, and within 4e-4 of EAR's own design
+// over its 5200-point spherical design. LFE outputs stay silent.
+void hoa_ear_reference() {
+    std::cout << "target | max |D - EAR over this quadrature| | max |D - EAR's own design|\n";
+    for (const auto& target : hoa_targets()) {
+        auto session = renderer(target.layout);
+        check(session->supports_hoa(), "HOA decodes on the object targets");
+        std::vector<std::vector<float>> impulses(ear_hoa::components, std::vector<float>(ear_hoa::components));
+        for (std::size_t k = 0; k < ear_hoa::components; ++k) impulses[k][k] = 1;
+        const auto out = render(*session, hoa_scene(impulses));
+        double same = 0, own = 0;
+        for (std::size_t c = 0; c < target.layout.size(); ++c)
+            for (std::size_t k = 0; k < ear_hoa::components; ++k) {
+                same = std::max(same, std::abs(out.planes[c][k] - target.weighted[c][k]));
+                own = std::max(own, std::abs(out.planes[c][k] - target.ear[c][k]));
+                if (target.layout[c].role == SpeakerRole::lfe) check(out.planes[c][k] == 0, "HOA leaves the LFE silent");
+            }
+        std::cout << target.name << " | " << same << " | " << own << '\n';
+        check(same <= 1e-6, "HOA decode matrix equals Python EAR's design over the same quadrature");
+        check(own <= 4e-4, "HOA decode matrix close to Python EAR's own design");
+    }
+}
+
+// The decoded first-order components point where their spherical harmonics
+// do: W plays in phase on every loudspeaker, Y positive on the left and
+// negative on the right, X positive at the front and negative at the back,
+// Z positive at the top layer and negative at ear height. A third-order plane
+// wave from each loudspeaker's direction (AmbiX closed forms) plays loudest
+// on that loudspeaker, a mirrored one on the mirrored loudspeaker with the
+// same gains, and the same scene in N3D or FuMa signals plays the same. An
+// IAMF gain of -6 dB scales the output, and the component order of the
+// element does not matter. Targets without object panning refuse HOA.
+// Each scene of a test from sample 0 again.
+RenderedAudio render_again(EarRenderer& renderer, const SceneFrameData& data) {
+    renderer.reset(7);
+    return render(renderer, data);
+}
+
+void hoa_directions_and_polarity() {
+    for (const auto& target : hoa_targets()) {
+        auto session = renderer(target.layout);
+        std::vector<std::vector<float>> first(4, std::vector<float>(4));
+        for (std::size_t k = 0; k < 4; ++k) first[k][k] = 1;
+        const auto out = render_again(*session, hoa_scene(first));
+        for (std::size_t c = 0; c < target.layout.size(); ++c) {
+            const auto& speaker = target.layout[c];
+            if (speaker.role == SpeakerRole::lfe) continue;
+            const auto p = *speaker.position;
+            check(out.planes[c][0] > 0, "W plays in phase");
+            if (p.azimuth > 1 && p.azimuth < 179) check(out.planes[c][1] > 0, "Y positive on the left");
+            if (p.azimuth < -1 && p.azimuth > -179) check(out.planes[c][1] < 0, "Y negative on the right");
+            if (std::abs(p.azimuth) < 89) check(out.planes[c][3] > 0, "X positive at the front");
+            if (std::abs(p.azimuth) > 91) check(out.planes[c][3] < 0, "X negative at the back");
+            if (target.layout.size() > 6)
+                check(p.elevation > 0 ? out.planes[c][2] > 0 : out.planes[c][2] < 0, "Z up at the top layer");
+        }
+        for (std::size_t s = 0; s < target.layout.size(); ++s) {
+            if (target.layout[s].role == SpeakerRole::lfe) continue;
+            const auto p = *target.layout[s].position;
+            const auto wave = [&](double azimuth) {
+                const auto y = ambix(azimuth, p.elevation);
+                std::vector<std::vector<float>> signals(16, std::vector<float>(1));
+                for (std::size_t k = 0; k < 16; ++k) signals[k][0] = static_cast<float>(y[k]);
+                return render_again(*session, hoa_scene(signals));
+            };
+            const auto here = wave(p.azimuth), mirrored = wave(-p.azimuth);
+            std::size_t loudest = 0;
+            for (std::size_t c = 1; c < target.layout.size(); ++c)
+                if (std::abs(here.planes[c][0]) > std::abs(here.planes[loudest][0])) loudest = c;
+            check(loudest == s, "a plane wave plays loudest on the loudspeaker in its direction");
+            for (std::size_t c = 0; c < target.layout.size(); ++c) {
+                const auto q = target.layout[c].position;
+                if (!q) continue;
+                for (std::size_t m = 0; m < target.layout.size(); ++m) {
+                    const auto r = target.layout[m].position;
+                    if (r && target.layout[m].role != SpeakerRole::lfe && std::abs(r->azimuth + q->azimuth) < 1e-9 &&
+                        std::abs(r->elevation - q->elevation) < 1e-9)
+                        close(mirrored.planes[m][0], here.planes[c][0], 1e-6, "mirrored plane wave on mirrored loudspeakers");
+                }
+            }
+        }
+        // N3D and FuMa signals of the same sound field, an IAMF gain and a shuffled order.
+        const auto y = ambix(70, 20);
+        std::vector<std::vector<float>> sn3d(16, std::vector<float>(1)), n3d = sn3d, fuma(4, std::vector<float>(1));
+        constexpr double fuma_scale[4]{0.70710678118654752, 1, 1, 1};
+        for (std::uint32_t k = 0; k < 16; ++k) {
+            const auto n = static_cast<std::uint32_t>(std::sqrt(double(k)));
+            sn3d[k][0] = static_cast<float>(y[k]);
+            n3d[k][0] = static_cast<float>(y[k] * std::sqrt(2.0 * n + 1));
+            if (k < 4) fuma[k][0] = static_cast<float>(y[k] * fuma_scale[k]);
+        }
+        const auto reference = render_again(*session, hoa_scene(sn3d));
+        const auto as_n3d = render_again(*session, hoa_scene(n3d, HoaNormalization::n3d));
+        std::vector<std::vector<float>> first_order(sn3d.begin(), sn3d.begin() + 4);
+        const auto first_sn3d = render_again(*session, hoa_scene(first_order));
+        const auto as_fuma = render_again(*session, hoa_scene(fuma, HoaNormalization::fuma));
+        const auto quieter = render_again(*session, hoa_scene(sn3d, HoaNormalization::sn3d,
+                                                        {{{0, 1, {IamfCurveShape::step, -6, -6, 0, 0}}}}));
+        auto shuffled = hoa_scene(sn3d);
+        auto& components = std::get<HoaScene>(shuffled.elements[0].content).components;
+        std::reverse(components.begin(), components.end());
+        const auto reordered = render_again(*session, shuffled);
+        for (std::size_t c = 0; c < target.layout.size(); ++c) {
+            close(as_n3d.planes[c][0], reference.planes[c][0], 1e-6, "N3D signals decode alike");
+            close(as_fuma.planes[c][0], first_sn3d.planes[c][0], 1e-6, "FuMa signals decode alike");
+            close(quieter.planes[c][0], reference.planes[c][0] * std::pow(10.0, -6 / 20.0), 1e-6, "IAMF gain");
+            close(reordered.planes[c][0], reference.planes[c][0], 1e-6, "component order");
+        }
+    }
+    // A custom target has no object panner, so no HOA decoder either.
+    auto custom = renderer({{SpeakerRole::custom, PolarPosition{45, 0, 1}, 7}});
+    check(!custom->supports_objects() && !custom->supports_hoa(), "no HOA without object panning");
+    rejects(*custom, hoa_scene({std::vector<float>(2, 1.0f)}), RenderError::unsupported_hoa);
+}
+
 int main() {
     try {
+        hoa_ear_reference();
+        hoa_directions_and_polarity();
         identities();
         bed_surround_reference();
         adm_direct_ear_reference();

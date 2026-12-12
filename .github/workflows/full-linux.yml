@@ -128,13 +128,14 @@ jobs:
           program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_iamf_oar_pipeline_tests -type f | head -n 1)
           "$program" 2> /dev/null
 
-      # The tables of the Opus tests, for the record: decoding against FFmpeg's
-      # own Opus decoder, and seeking against decoding from the start.
-      - name: Opus comparison tables
+      # The tables of the Opus and AAC tests, for the record: Opus decoding
+      # against FFmpeg's own Opus decoder, seeking against decoding from the
+      # start, and AAC decoding against the source and the reference decoder.
+      - name: Opus and AAC comparison tables
         if: matrix.config == 'full' && matrix.variant == 'release'
         run: |
           set -euo pipefail
-          for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests; do
+          for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests ooa_iamf_aac_tests; do
             program=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name "$name" -type f | head -n 1)
             "$program"
           done
@@ -156,7 +157,7 @@ jobs:
       # The two mix presentations of test_000409 must each fail against the
       # other's reference, so the selection is seen to change the output. Their
       # MP4 encapsulations must render to the same files as the raw sequences.
-      # The Opus vectors are held to libiamf's rule for lossy codecs.
+      # The Opus and AAC vectors are held to libiamf's rule for lossy codecs.
       - name: IAMF conformance vectors through the installed CLI
         if: matrix.config == 'full'
         run: |
@@ -195,6 +196,7 @@ jobs:
           EOF
           python3 tests/iamf_mp4_equivalence.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-mp4"
           python3 tests/iamf_opus_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-opus"
+          python3 tests/iamf_aac_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-aac"
           python3 - "$cli" "$corpus" "$RUNNER_TEMP" <<'EOF'
           import json, subprocess, sys
           from pathlib import Path

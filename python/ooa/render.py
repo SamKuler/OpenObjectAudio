@@ -15,10 +15,11 @@ from typing import Optional, Tuple, Union
 
 from . import (END, F64, I32, I64, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64, Array, ClosedError,
                DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, sized, speaker, unsigned)
-from .scene import (ADM_DIRECT_SPEAKER, EDGES, ELEMENT_KINDS, IAMF_SHAPES, UPDATE_KINDS, CartesianScreen,
-                    EndpointStruct, ExtentStruct, FractionStruct, IamfCurve, IamfCurveStruct, IamfGainSubblockStruct,
-                    IamfGainTrackStruct, IamfPositionStruct, NativeFrame, ObjectParamsStruct, OptionalDouble,
-                    PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3, ZoneStruct, screen_struct)
+from .scene import (ADM_DIRECT_SPEAKER, EDGES, ELEMENT_KINDS, HOA_NORMALIZATIONS, IAMF_SHAPES, UPDATE_KINDS,
+                    CartesianScreen, EndpointStruct, ExtentStruct, FractionStruct, HoaComponentStruct, IamfCurve,
+                    IamfCurveStruct, IamfGainSubblockStruct, IamfGainTrackStruct, IamfPositionStruct, NativeFrame,
+                    ObjectParamsStruct, OptionalDouble, PolarScreen, PolarZone, SceneFrame, ScreenStruct, Vec3,
+                    ZoneStruct, screen_struct)
 
 BUFFER_TOO_SMALL = -1
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
@@ -80,7 +81,8 @@ class DirectSpeakerDesc(C.Structure):
 class ElementDesc(C.Structure):
     _fields_ = [("struct_size", U32), ("kind", U32), ("element_id", U64), ("signal_ids", C.POINTER(U64)),
                 ("signal_count", U32), ("speakers", Array), ("motions", Array), ("surround_side_pair", U32),
-                ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array)]
+                ("adm_direct_speaker", C.POINTER(DirectSpeakerDesc)), ("iamf_gains", Array),
+                ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32)]
 
 
 class FrameDesc(C.Structure):
@@ -178,7 +180,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
         planes[i] = PlaneDesc(C.sizeof(PlaneDesc), signal_id, C.cast(storage, C.POINTER(C.c_float)), 1)
     elements = (ElementDesc * len(frame.elements))()
     for i, element in enumerate(frame.elements):
-        if element.kind not in ("direct_speakers", "object", "adm_direct_speaker"):
+        if element.kind not in ("direct_speakers", "object", "adm_direct_speaker", "hoa"):
             raise ValueError(f"frame_create cannot describe {element.kind} elements; render the native frame")
         ids = (U64 * len(element.signal_ids))(*element.signal_ids)
         desc = ElementDesc(C.sizeof(ElementDesc), ELEMENT_KINDS.index(element.kind), element.id,
@@ -225,6 +227,14 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                     m.iamf_position = C.pointer(position)
             keep.append(motions)
             desc.motions = Array(C.cast(motions, P), len(updates), C.sizeof(Motion))
+        elif element.kind == "hoa":
+            components = (HoaComponentStruct * len(element.hoa_components))()
+            for n, c in enumerate(element.hoa_components):
+                components[n] = HoaComponentStruct(C.sizeof(HoaComponentStruct), c.order, c.degree, 0)
+            keep.append(components)
+            desc.hoa_components = Array(C.cast(components, P), len(element.hoa_components),
+                                        C.sizeof(HoaComponentStruct))
+            desc.hoa_normalization = HOA_NORMALIZATIONS.index(element.hoa_normalization)
         else:
             d = element.adm_direct_speaker
             labels = (C.c_char_p * max(len(d.labels), 1))(*[label.encode() for label in d.labels])
@@ -249,7 +259,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
             spec.screen_edge_horizontal, spec.screen_edge_vertical = (EDGES.index(e) for e in d.screen_edge_lock)
             keep.extend((labels, spec))
             desc.adm_direct_speaker = C.pointer(spec)
-        if element.iamf_gains:  # Objects and beds.
+        if element.iamf_gains:  # Objects, beds and HOA elements.
             tracks = (IamfGainTrackStruct * len(element.iamf_gains))()
             for t, gain in enumerate(element.iamf_gains):
                 subblocks = (IamfGainSubblockStruct * len(gain))()

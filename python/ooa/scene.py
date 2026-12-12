@@ -15,7 +15,8 @@ from typing import Optional, Tuple, Union
 from . import (F64, I32, I64, OUT_HEADER, P, U32, U64, Array, Error, FrameInfoStruct, Range, SignalView, Speaker,
                SpeakerStruct, sized, speaker)
 
-ELEMENT_KINDS = ["direct_speakers", "object", "oamd_bed", "oamd_isf", "oamd_dynamic", "adm_direct_speaker"]
+ELEMENT_KINDS = ["direct_speakers", "object", "oamd_bed", "oamd_isf", "oamd_dynamic", "adm_direct_speaker", "hoa"]
+HOA_NORMALIZATIONS = ("n3d", "sn3d", "fuma")
 UPDATE_KINDS = ["physical_linear", "adm_polar", "oamd_native", "adm_cartesian", "iamf_motion"]
 ACTIVATIONS = ["previous", "initial", "update", "unbound_update"]
 OBJECT, ADM_DIRECT_SPEAKER = 1, 5
@@ -87,12 +88,16 @@ class IamfGainTrackStruct(C.Structure):
     _fields_ = [("struct_size", U32), ("reserved", U32), ("subblocks", Array)]
 
 
+class HoaComponentStruct(C.Structure):
+    _fields_ = [("struct_size", U32), ("order", U32), ("degree", I32), ("reserved", I32)]
+
+
 class ElementView(C.Structure):
     _fields_ = OUT_HEADER + [
         ("element_id", U64), ("kind", U32), ("surround_side_pair", U32), ("signal_ids", C.POINTER(U64)),
         ("signal_count", U32), ("speakers", Array), ("bed_instance", U32), ("bed_role", U32), ("isf_format", U32),
         ("isf_ring", U32), ("isf_number", U32), ("dynamic_ordinal", U32), ("lfe_bypass", U32), ("joc_row", U32),
-        ("iamf_gains", Array)]
+        ("iamf_gains", Array), ("hoa_components", Array), ("hoa_normalization", U32), ("reserved_hoa", U32)]
 
 
 class UpdateView(C.Structure):
@@ -226,6 +231,17 @@ class IamfGainSubblock:
 
 
 @dataclass(frozen=True)
+class HoaComponent:
+    """The real spherical harmonic of one HOA signal: order n and degree m, |m| <= n."""
+    order: int
+    degree: int
+
+    @property
+    def acn(self) -> int:
+        return self.order * self.order + self.order + self.degree
+
+
+@dataclass(frozen=True)
 class Element:
     id: int
     kind: str  # One of ELEMENT_KINDS.
@@ -236,6 +252,9 @@ class Element:
     native_slot: Optional[NativeSlot] = None  # OAMD beds, ISF and dynamic objects.
     # IAMF gains in dB, one tuple of contiguous subblocks per gain; their sum scales the signal.
     iamf_gains: Tuple[Tuple[IamfGainSubblock, ...], ...] = ()
+    # HOA elements: one component per signal, and their normalisation (one of HOA_NORMALIZATIONS).
+    hoa_components: Tuple[HoaComponent, ...] = ()
+    hoa_normalization: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -484,8 +503,15 @@ def copy_frame(library, frame) -> SceneFrame:
         if kind.startswith("oamd_"):
             slot = NativeSlot(e.bed_instance, e.bed_role, e.isf_format, e.isf_ring, e.isf_number, e.dynamic_ordinal,
                               bool(e.lfe_bypass), e.joc_row)
+        components, normalization = (), None
+        if kind == "hoa":
+            components = tuple(HoaComponent(c.order, c.degree) for c in (
+                HoaComponentStruct.from_address(e.hoa_components.data + n * e.hoa_components.stride)
+                for n in range(e.hoa_components.count)))
+            normalization = HOA_NORMALIZATIONS[e.hoa_normalization]
         elements.append(Element(e.element_id, kind, tuple(e.signal_ids[n] for n in range(e.signal_count)),
-                                speakers, direct, bool(e.surround_side_pair), slot, _iamf_gains(e.iamf_gains)))
+                                speakers, direct, bool(e.surround_side_pair), slot, _iamf_gains(e.iamf_gains),
+                                components, normalization))
     updates = []
     for i in range(info.update_count):
         u = sized(UpdateView)
