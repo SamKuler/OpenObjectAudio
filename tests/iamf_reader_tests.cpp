@@ -771,7 +771,7 @@ void test_rejected_input() {
 }
 
 // The stream of mixed_presentations(): presentation 1 plain LPCM, 2 to 5 an
-// AAC element, a layered element and two codec configs the profile's limits
+// element in a codec IAMF does not define, a layered element and two codec configs the profile's limits
 // rule out beside the first, one at 44.1 kHz and one with 960-sample frames
 // (libiamf drops them). The catalogue (iamf_presentation_support) and
 // the reader give the same answer for each: presentations 1 and 4 decode, 1
@@ -789,7 +789,7 @@ void test_presentations_are_judged_alone() {
           described.descriptor_bytes == descriptors_end);
     CHECK(!iamf_presentation_support(s) && !iamf_presentation_support(s, {.mix_presentation_id = 1}));
     const std::tuple<unsigned, IamfStage, const char*> refused[]{
-        {2, IamfStage::codec, "codec mp4a"}, {3, IamfStage::codec, "codec config 3 breaks the profile's limits"},
+        {2, IamfStage::codec, "codec zzzz"}, {3, IamfStage::codec, "codec config 3 breaks the profile's limits"},
         {5, IamfStage::codec, "codec config 5 breaks the profile's limits"}};
     for (const auto& [id, stage, text] : refused) {
         const auto reason = iamf_presentation_support(s, {.mix_presentation_id = id});

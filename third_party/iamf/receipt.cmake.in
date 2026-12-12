@@ -13,5 +13,12 @@ endforeach()
 string(JSON receipt SET "${receipt}" link "[\"${library}\", \"${opus}\", \"${flac}\"]")
 # libiamf links against liboar's common containers and limiter: record which prefix.
 string(JSON receipt SET "${receipt}" oar_receipt_sha256 "\"@oar_receipt_sha@\"")
+# With an FFmpeg prefix libiamf also decodes AAC-LC (mp4a) with its AAC decoder:
+# record which prefix, whose libavcodec and libavutil the consumer links.
+if(NOT "@ffmpeg_receipt_sha@" STREQUAL "")
+    string(JSON count LENGTH "${receipt}" codecs)
+    string(JSON receipt SET "${receipt}" codecs ${count} "\"mp4a\"")
+    string(JSON receipt SET "${receipt}" ffmpeg_receipt_sha256 "\"@ffmpeg_receipt_sha@\"")
+endif()
 string(JSON receipt SET "${receipt}" artifacts_sha256 "${artifacts}")
 file(WRITE "${prefix}/ooa-iamf.json" "${receipt}\n")

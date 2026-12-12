@@ -177,7 +177,7 @@ MOV/MP4 以完整六块 AU 交付。Matroska、WAVE 适配器复用核心同步�
 
 ### IAMF 原始文件
 
-同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 构建的 CLI 读取原始 IAMF 文件（以 IA 序列头 OBU 开头的 OBU 序列，不经 FFmpeg；识别与 `IamfReader` 共用有界的 OBU 分帧，只读到首个 OBU 的结尾、至多 2 MB，文件在一致的序列头内部结束时按 IAMF 报告截断）与 ISO 基础媒体文件（MP4）中的 IAMF 轨（`iamf` 样本项及其 `iacb` 盒，IAMF 第 6 节；含 `iamf` 样本项的 MP4 走 IAMF 路径，其余 MP4 仍经 FFmpeg），`capabilities` 的 `iamf` 字段列出解码的编码（`ipcm`、`Opus` 与 `fLaC`，即 IAMF 的 `codec_id`）、各编码解码的采样率（`sample_rates`，以编码为键）与目标；未启用时该字段为 `null`，IAMF 输入报错退出。其他编码（`mp4a`）的 presentation 照样列出，`programmes` 给出不可解码的原因，`render` 以不支持退出。
+同时给出 `OOA_OAR_PREFIX` 与 `OOA_IAMF_PREFIX` 构建的 CLI 读取原始 IAMF 文件（以 IA 序列头 OBU 开头的 OBU 序列，不经 FFmpeg；识别与 `IamfReader` 共用有界的 OBU 分帧，只读到首个 OBU 的结尾、至多 2 MB，文件在一致的序列头内部结束时按 IAMF 报告截断）与 ISO 基础媒体文件（MP4）中的 IAMF 轨（`iamf` 样本项及其 `iacb` 盒，IAMF 第 6 节；含 `iamf` 样本项的 MP4 走 IAMF 路径，其余 MP4 仍经 FFmpeg），`capabilities` 的 `iamf` 字段列出解码的编码（`ipcm`、`Opus`、`fLaC` 与 `mp4a`，即 IAMF 的 `codec_id`）、各编码解码的采样率（`sample_rates`，以编码为键）与目标；未启用时该字段为 `null`，IAMF 输入报错退出。其他编码与 IAMF 不允许的配置（例如 AAC-LC 的 `audio_roll_distance` 不为 −1）的 presentation 照样列出，`programmes` 给出不可解码的原因，`render` 以不支持退出。
 
 ```sh
 ooa programmes input.iamf

@@ -62,7 +62,7 @@ ADM/BW64 读取提供可选的 [C ABI 1.4 接口](HOST_API.md#admbw64-的-c-接�
 
 ### IAMF 与 OAR
 
-OOA 复用固定版本 libiamf 2.0.1 的编解码依赖与元素重构，在 presentation 接点提取独立 PCM、原生元素身份和参数子块。原始 OBU 序列与普通或分片 MP4 中的 IAMF 轨按 IAMF 允许的采样率解码 LPCM、Opus 与 FLAC，并按 ID 选择 mix presentation。已登记的 LPCM 与 Opus 一致性素材均有参考 PCM 对照。见 [IAMF 与 OAR 格式合同](formats/iamf-oar.md)和[验证记录](VALIDATION.md#iamf-适配器与-oar-渲染)。
+OOA 复用固定版本 libiamf 2.0.1 的编解码依赖与元素重构，在 presentation 接点提取独立 PCM、原生元素身份和参数子块。原始 OBU 序列与普通或分片 MP4 中的 IAMF 轨按 IAMF 允许的采样率解码 LPCM、Opus、FLAC 与 AAC-LC，并按 ID 选择 mix presentation。已登记的 LPCM、Opus 与 AAC-LC 一致性素材均有参考 PCM 对照。见 [IAMF 与 OAR 格式合同](formats/iamf-oar.md)和[验证记录](VALIDATION.md#iamf-适配器与-oar-渲染)。
 
 libiamf 与 OOA 渲染模块共用按 libiamf 子模块提交固定的 liboar。OAR 直接消费元素 PCM、位置和增益，生成立体声、5.1、7.1、5.1.4、7.1.4、9.1.6 或双耳 PCM。ROAR v1.1.0 仍为候选，其元数据粒度、尾部和限幅器行为按独立合同评估。[OAR C API](https://github.com/AOMediaCodec/oar/blob/v1.0.0/include/oar.h) · [ROAR API](https://github.com/AOMediaCodec/roar/blob/v1.1.0/include/roar.h)
 

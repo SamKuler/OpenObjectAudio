@@ -1434,10 +1434,12 @@ class IamfFileTests(unittest.TestCase):
         return output, self.rows(output)
 
     def test_capabilities_report_iamf_rendering(self):
-        self.assertEqual(self.capabilities["codecs"], ["ipcm", "Opus", "fLaC"])
+        self.assertEqual(self.capabilities["codecs"], ["ipcm", "Opus", "fLaC", "mp4a"])
         self.assertEqual(self.capabilities["sample_rates"],
                          {"ipcm": [16000, 32000, 44100, 48000, 96000], "Opus": [48000],
-                          "fLaC": [8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000]})
+                          "fLaC": [8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000],
+                          "mp4a": [7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200,
+                                   96000]})
         self.assertEqual(sorted(self.capabilities["targets"]),
                          ["2.0", "5.1", "5.1.4", "7.1", "7.1.4", "9.1.6", "binaural"])
 
@@ -1564,7 +1566,7 @@ class IamfFileTests(unittest.TestCase):
                 self.assertAlmostEqual(right[n], iamf_tone(2, n) * gain, delta=2e-6)
 
     def test_catalogue_and_reading_agree_presentation_by_presentation(self):
-        """In one file, presentation 1 is 48 kHz LPCM; 2 to 5 use AAC, a 44.1 kHz codec config beside the
+        """In one file, presentation 1 is 48 kHz LPCM; 2 to 5 use a codec IAMF does not define, a 44.1 kHz codec config beside the
         48 kHz one, a stereo layer under a 5.1 layer and a codec config with another frame size, both
         beyond the profile's limits. The catalogue lists 1 and 4 as renderable and each other one with the
         reason rendering gives; rendering 1 (also by default) works, the refused ones fail with that
@@ -1576,7 +1578,7 @@ class IamfFileTests(unittest.TestCase):
         self.assertEqual(sorted(rows), [1, 2, 3, 4, 5])
         self.assertEqual([rows[p]["renderable"] for p in sorted(rows)], [True, False, False, True, False])
         self.assertIsNone(rows[1]["reason"])
-        for text, p in (("codec mp4a", 2), ("codec config 3", 3), ("codec config 5", 5)):
+        for text, p in (("codec zzzz", 2), ("codec config 3", 3), ("codec config 5", 5)):
             self.assertIn(text, rows[p]["reason"])
         for args in ((), ("--presentation", 1)):
             output = self.work / f"mixed{len(args)}.wav"

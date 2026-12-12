@@ -19,7 +19,8 @@ if(TARGET ooa_joc_scene_binding)
     ooa_record_archive(qmf-kissfft "${ooa_kissfft_pin}" "${ooa_kissfft_archive}")
     install(DIRECTORY "${OOA_KISSFFT_PREFIX}/share/licenses/kissfft/" DESTINATION "${ooa_notice_dir}/qmf-kissfft")
 endif()
-if(TARGET ooa_decoder_session)
+if(TARGET ooa_decoder_session OR (TARGET ooa_iamf_adapter AND "mp4a" IN_LIST ooa_iamf_codecs))
+    # E-AC-3 decoding, and libiamf's AAC-LC decoding, link FFmpeg.
     # Keep build paths out of installed receipts. avformat is linked by file consumers.
     set(entry "{}")
     foreach(key IN ITEMS release source archive_sha256 FFMPEG_LICENSE)

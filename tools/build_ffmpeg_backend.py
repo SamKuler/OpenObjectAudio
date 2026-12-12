@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Build the pinned scalar E-AC-3 backend from a local release archive.
+"""Build the pinned scalar E-AC-3 backend from a local release archive. The
+backend also holds FFmpeg's AAC decoder, which libiamf decodes IAMF's AAC-LC
+substreams with when its recipe is given this prefix (third_party/iamf).
 
-With --opus-reference, the same release builds FFmpeg's own Opus decoder
-instead: an implementation independent of libopus that the IAMF Opus tests
-decode the same packets with. It is a test input only, never linked into the
-library or the CLI."""
+With --opus-reference, the same release builds the reference codecs of the
+IAMF tests instead: FFmpeg's own Opus decoder, an implementation independent
+of libopus that the Opus tests decode the same packets with, and FFmpeg's AAC
+encoder and decoder, which the AAC tests encode their streams with and decode
+the same packets with. It is a test input only, never linked into the library
+or the CLI."""
 
 import argparse
 import hashlib
@@ -22,14 +26,14 @@ OPTIONS = [
     "--disable-everything", "--disable-autodetect", "--disable-programs",
     "--disable-doc", "--disable-network", "--disable-avdevice",
     "--disable-avfilter", "--disable-swresample", "--disable-swscale", "--disable-asm",
-    "--enable-decoder=eac3", "--enable-parser=ac3",
+    "--enable-decoder=eac3", "--enable-parser=ac3", "--enable-decoder=aac",
 ]
 # FFmpeg's Opus decoder resamples SILK output with libswresample.
 OPUS_REFERENCE_OPTIONS = [
     "--disable-everything", "--disable-autodetect", "--disable-programs",
     "--disable-doc", "--disable-network", "--disable-avdevice", "--disable-avformat",
     "--disable-avfilter", "--disable-swscale", "--disable-asm",
-    "--enable-decoder=opus",
+    "--enable-decoder=opus", "--enable-encoder=aac", "--enable-decoder=aac",
 ]
 FILE_IO_OPTIONS = [
     "--enable-avformat", "--enable-protocol=file",
@@ -84,7 +88,8 @@ def main():
     profile.add_argument("--with-file-io", action="store_true",
                          help="include local media demuxing and float WAVE export")
     profile.add_argument("--opus-reference", action="store_true",
-                         help="build only FFmpeg's Opus decoder, the independent reference of the Opus tests")
+                         help="build only the reference codecs of the IAMF tests: FFmpeg's Opus decoder "
+                              "and AAC encoder and decoder")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")

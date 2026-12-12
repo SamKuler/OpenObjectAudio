@@ -952,8 +952,9 @@ typedef struct {
     uint64_t descriptor_bytes; /* Where the first data OBU begins. */
 } ooa_iamf_catalogue_view;
 /* codec is the IAMF codec_id four-character code (ipcm, Opus, mp4a, fLaC);
-   decoded says whether this library decodes it. LPCM carries its own rate and
-   sample size. */
+   decoded says whether this library decodes it. LPCM and FLAC carry their own
+   rate and sample size, AAC-LC its rate when its decoder config is one IAMF
+   allows; Opus is timed at 48 kHz. */
 typedef struct {
     OOA_OUT_HEADER;
     uint32_t id, samples_per_frame;

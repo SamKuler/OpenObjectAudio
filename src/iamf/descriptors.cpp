@@ -90,6 +90,44 @@ bool mix_gain_definition(Cursor& c, std::uint32_t& id, double& default_db) {
     return true;
 }
 
+// The sample rate of an AAC-LC decoder config as IAMF section 3.13.2 allows
+// it: a DecoderConfigDescriptor (ISO/IEC 14496-1 section 7.2.6.6, tag 4) of
+// objectTypeIndication 0x40, streamType 5 and upstream 0 whose
+// DecoderSpecificInfo (tag 5) is an AudioSpecificConfig (ISO/IEC 14496-3
+// section 1.6.2.1) of audioObjectType 2, samplingFrequencyIndex 0 to 12 and
+// channelConfiguration 2, then a GASpecificConfig of 1024-sample frames
+// without core coder or extension. Nothing when any of it differs or a
+// descriptor runs past its bytes.
+std::optional<std::uint32_t> aac_lc_sample_rate(std::span<const std::uint8_t> bytes) {
+    static constexpr std::uint32_t rates[]{96000, 88200, 64000, 48000, 44100, 32000, 24000,
+                                           22050, 16000, 12000, 11025, 8000,  7350};
+    std::size_t at = 0;
+    // A descriptor's tag and size (7.2.2.3: one to four bytes of seven bits),
+    // which must fit before `limit`; gives where it ends.
+    auto descriptor = [&](std::uint8_t tag, std::size_t limit) -> std::optional<std::size_t> {
+        if (at >= limit || bytes[at++] != tag) return std::nullopt;
+        std::size_t size = 0;
+        for (int k = 0;; ++k) {
+            if (k == 4 || at >= limit) return std::nullopt;
+            const auto b = bytes[at++];
+            size = size << 7 | (b & 0x7fu);
+            if (!(b & 0x80)) break;
+        }
+        if (size > limit - at) return std::nullopt;
+        return at + size;
+    };
+    const auto end = descriptor(0x04, bytes.size());
+    // objectTypeIndication, streamType and upstream, bufferSizeDB, maxBitrate, avgBitrate.
+    if (!end || *end - at < 13 || bytes[at] != 0x40 || bytes[at + 1] >> 2 != 5 || (bytes[at + 1] & 0x02)) return std::nullopt;
+    at += 13;
+    const auto info_end = descriptor(0x05, *end);
+    if (!info_end || *info_end - at < 2) return std::nullopt;
+    const unsigned bits = unsigned(bytes[at]) << 8 | bytes[at + 1];
+    const unsigned object = bits >> 11, index = bits >> 7 & 0xf, channels = bits >> 3 & 0xf, ga = bits & 0x7;
+    if (object != 2 || index > 12 || channels != 2 || ga != 0) return std::nullopt;
+    return rates[index];
+}
+
 } // namespace
 
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload) {
@@ -114,6 +152,8 @@ std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8
         if (info.size() < 14) return std::nullopt;
         codec.sample_rate = std::uint32_t(info[10]) << 12 | std::uint32_t(info[11]) << 4 | info[12] >> 4;
         codec.sample_size = ((info[12] & 1u) << 4 | info[13] >> 4) + 1;
+    } else if (codec.codec == "mp4a") {
+        codec.sample_rate = aac_lc_sample_rate(c.rest());
     }
     return codec;
 }
@@ -370,7 +410,7 @@ std::optional<IamfDiagnostic> iamf_detail::presentation_precheck(const IamfDescr
             if (c == descriptors.codecs.end())
                 return refuse(IamfStage::obu, IamfStatus::invalid_data, "audio element references an unknown codec config",
                               e->id);
-            if (const auto refusal = codec_refusal(c->codec, c->sample_rate))
+            if (const auto refusal = codec_refusal(*c))
                 return refuse(IamfStage::codec, IamfStatus::unsupported, *refusal, e->id);
             if (std::ranges::find(kept, c->id) == kept.end())
                 return refuse(IamfStage::codec, IamfStatus::unsupported,

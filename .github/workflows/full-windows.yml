@@ -117,18 +117,18 @@ jobs:
           "$host" --seek-exact 1 --switch-exact 0 --repeat 48 tests/c_api_room.ec3
           "$host" --seek-exact 1 --switch-exact 0 --restart-at 16 --restart-at 32 --repeat 48 tests/c_api_room.ec3
 
-      # The tables of the Opus tests, as in the Linux workflow.
-      - name: Opus comparison tables
+      # The tables of the Opus and AAC tests, as in the Linux workflow.
+      - name: Opus and AAC comparison tables
         run: |
           set -euo pipefail
-          for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests; do
+          for name in ooa_iamf_opus_reference_tests ooa_iamf_opus_tests ooa_iamf_aac_tests; do
             program=$(find "$RUNNER_TEMP/build/full-release" -name "$name.exe" -type f | head -n 1)
             "$program"
           done
 
       # The installed CLI renders real multichannel files: libiamf's conformance
-      # vectors against their iamf-tools references (the Opus ones by libiamf's
-      # rule for lossy codecs), and the Dolby-encoded 9.1.6 bed slice by slice,
+      # vectors against their iamf-tools references (the Opus and AAC ones by
+      # libiamf's rule for lossy codecs), and the Dolby-encoded 9.1.6 bed slice by slice,
       # as in the Linux workflow.
       - name: Installed CLI on real material
         run: |
@@ -167,6 +167,7 @@ jobs:
           EOF
           python tests/iamf_mp4_equivalence.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-mp4"
           python tests/iamf_opus_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-opus"
+          python tests/iamf_aac_conformance.py --cli "$cli" --corpus "$corpus" --work "$RUNNER_TEMP/iamf-aac"
           python tests/eac3_916_identity.py --cli "$cli" --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
           host=$(find "$RUNNER_TEMP/build/full-release" -name ooa_player_host.exe -type f | head -n 1)
           "$host" --seek-exact 3 --switch-exact 3 "$corpus/dee_joc_916.ec3"

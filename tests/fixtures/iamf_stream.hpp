@@ -500,7 +500,8 @@ inline std::int16_t tone(unsigned signal, std::int64_t sample) {
 
 // One stream, five mix presentations of one element each, 480-sample units:
 // presentation 1 holds stereo 48 kHz LPCM element 10 (substream 0, tones 0
-// and 1); presentations 2 to 5 hold element 20 in AAC-LC, element 30 in 44.1 kHz
+// and 1); presentations 2 to 5 hold element 20 in a codec IAMF does not
+// define (codec_id zzzz), element 30 in 44.1 kHz
 // LPCM, element 40 with a stereo base layer and a 5.1 layer, and element 50 in
 // 48 kHz LPCM whose codec config has 960-sample frames. The profile's codec
 // config limits rule out the 44.1 kHz and the 960-sample configs beside the
@@ -518,13 +519,9 @@ inline MixedPresentations mixed_presentations() {
     auto& s = m.bytes;
     append(s, ia_sequence_header());
     append(s, lpcm_codec_config(1, frame));
-    // AAC-LC (IAMF section 3.11.2): a DecoderConfigDescriptor (tag 4; MPEG-4
-    // audio, audio stream, buffer size and bitrates) holding the
-    // DecSpecificInfo (tag 5) AudioSpecificConfig: object type 2, 48 kHz
-    // (index 3), stereo, 1024-sample frames.
-    const Bytes aac{0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01, 0xf4, 0x00, 0x00, 0x01, 0xf4, 0x00,
-                    0x05, 0x02, 0x11, 0x90};
-    append(s, codec_config_obu(2, "mp4a", 1024, aac, -1));
+    // A codec_id outside the four IAMF defines, which parsers ignore (section
+    // 3.5), with 1024-sample frames and an opaque decoder_config.
+    append(s, codec_config_obu(2, "zzzz", 1024, {0x01, 0x02, 0x03}));
     append(s, lpcm_codec_config(3, frame, 16, 44100));
     append(s, lpcm_codec_config(5, 2 * frame));
     append(s, channel_element(10, 1, {0}, 1, 1));
