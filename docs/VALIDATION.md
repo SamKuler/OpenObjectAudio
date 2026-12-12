@@ -413,9 +413,13 @@ python3 tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli SD
 | `test_000409.iamf` | `test_000409_f.mp4`（分片） | 43 → 2.0 | 235 | 是 | 是 | 0 |
 | `test_000818.iamf` | `test_000818_s.mp4` | 42 → 5.1.4 | 235 | 是 | 是 | 0 |
 
+### IAMF 场景元素与 HOA 元素
+
+`ooa.iamf_reader` 写出 mono 模式的场景元素（16 位 LPCM）：一阶的四路各取自己的子流，三阶的十六路取自九个子流且顺序打乱、五路为静音（`channel_mapping` 255）。每一路的 PCM 逐样本等于其映射子流的源信号或零，绑定为一个 HOA 元素，分量 k 的阶与度等于 ACN k 的 n 与 m、信号为该路、归一化为 SN3D，−6 dB 的元素 mix gain 成为增益轨。`ooa.scene_frame` 核对 ACN 换算（0、1、3、15、224）与校验：空元素、|m| 大于 n、阶大于 31、同一阶与度重复、FuMa 的 4 阶、未知归一化、未知信号与不覆盖整帧的增益轨被拒绝，31 阶与 3 阶的分量可以共存。`ooa.scene_c_api` 经 `frame_create` 建立 W、Y、X 三路 SN3D 分量与 −6 dB 增益的元素，`frame_element` 读回相同的信号、分量、归一化与增益，由视图重建的帧相同；较短的视图与描述返回 `OOA_ABI_MISMATCH`，分量数与信号数不符、保留字段非零、未知归一化、非法的度、重复的分量、FuMa 的 4 阶与对象带 HOA 字段时返回 `OOA_INVALID_ARGUMENT`。安装后的 Python 测试让同一类元素经 `frame_create` 往返，分量、ACN、归一化与增益不变，非法的度被拒绝。
+
 ### IAMF 中的 FLAC
 
-`ooa.iamf_flac` 用固定的 libFLAC 1.5.0 自写码流（每个子流单独编码，耦合对为立体声 FLAC），FLAC 无损，以源信号为参考：mono 16 位 960 样本帧、立体声 16 位 480 样本帧（开头裁 100、末尾裁 77 个样本）、5.1 24 位 1024 样本帧、7.1.4 24 位 480 样本帧，每个样本都等于源样本除以 2^(位深 − 1)，各声道在 liboar 顺序的平面上；逐字节与随机分块、`reset()` 后重放、从第三个时间单元开始解码与整块解码逐样本相同；描述符目录读出采样率与位深。另以 mono 8 kHz、立体声 44.1 kHz（开头裁 41、末尾裁 100 个样本）、5.1 96 kHz 与立体声 192 kHz 的码流逐样本无损解码；STREAMINFO 为 12 kHz（不属 RFC 9639 的常用采样率）时被拒绝。24 位立体声白噪声的 4096 样本帧（每帧约 24 KB，超过 libFLAC 每次读取的 8 KB）逐样本无损；未打 `flac-bounds.patch` 时，本机 MSVC 构建运行这一用例以堆损坏终止，Linux ASan 对 9239 字节的 FLAC 帧报告 `flac_stream_read` 中的堆缓冲区溢出。960 样本的帧配 480 样本的编码配置、立体声 STREAMINFO 下的单声道帧在完成首个单元的那次输入时报告未解码的单元及其起点偏移，耦合子流声明 8 声道的 STREAMINFO 使 libiamf 不配置该 presentation。
+`ooa.iamf_flac` 用固定的 libFLAC 1.5.0 自写码流（每个子流单独编码，耦合对为立体声 FLAC），FLAC 无损，以源信号为参考：mono 16 位 960 样本帧、立体声 16 位 480 样本帧（开头裁 100、末尾裁 77 个样本）、5.1 24 位 1024 样本帧、7.1.4 24 位 480 样本帧，每个样本都等于源样本除以 2^(位深 − 1)，各声道在 liboar 顺序的平面上；逐字节与随机分块、`reset()` 后重放、从第三个时间单元开始解码与整块解码逐样本相同；描述符目录读出采样率与位深。另以 mono 8 kHz、立体声 44.1 kHz（开头裁 41、末尾裁 100 个样本）、5.1 96 kHz 与立体声 192 kHz 的码流逐样本无损解码；STREAMINFO 为 12 kHz（不属 RFC 9639 的常用采样率）时被拒绝。24 位立体声白噪声的 4096 样本帧（每帧约 24 KB，超过 libFLAC 每次读取的 8 KB）逐样本无损；未打 `flac-bounds.patch` 时，本机 MSVC 构建运行这一用例以堆损坏终止，Linux ASan 对 9239 字节的 FLAC 帧报告 `flac_stream_read` 中的堆缓冲区溢出。960 样本的帧配 480 样本的编码配置、立体声 STREAMINFO 下的单声道帧在完成首个单元的那次输入时报告未解码的单元及其起点偏移，三个单元中截短第二个时报告该单元及其起点、只交付第一个单元，耦合子流声明 8 声道的 STREAMINFO 使 libiamf 不配置该 presentation。
 
 ### IAMF 可伸缩声道元素
 

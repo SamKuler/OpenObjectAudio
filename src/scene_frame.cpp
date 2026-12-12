@@ -8,6 +8,7 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <unordered_set>
 #include <utility>
 
@@ -260,6 +261,20 @@ FrameError validate_frame(const SceneFrameData& data) {
                     return FrameError::invalid_bed;
             for (auto id : bed->signals)
                 if (!signals.contains(id)) return FrameError::unknown_signal;
+        } else if (const auto* hoa = std::get_if<HoaScene>(&element.content)) {
+            if (hoa->components.empty() || hoa->normalization > HoaNormalization::fuma) return FrameError::invalid_hoa;
+            std::set<std::pair<std::uint32_t, std::int32_t>> harmonics;
+            for (const auto& c : hoa->components) {
+                const auto magnitude = static_cast<std::uint32_t>(c.degree < 0 ? -std::int64_t{c.degree} : c.degree);
+                if (c.order > 31 || magnitude > c.order || !harmonics.insert({c.order, c.degree}).second ||
+                    (hoa->normalization == HoaNormalization::fuma && c.order > 3))
+                    return FrameError::invalid_hoa;
+            }
+            for (const auto& track : hoa->iamf_gains)
+                if (!valid(track, info.start_sample, info.start_sample + info.sample_count))
+                    return FrameError::invalid_hoa;
+            for (const auto& c : hoa->components)
+                if (!signals.contains(c.signal)) return FrameError::unknown_signal;
         } else {
             const auto& speaker = std::get<AdmDirectSpeaker>(element.content);
             if (!signals.contains(speaker.signal)) return FrameError::unknown_signal;

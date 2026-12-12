@@ -1349,6 +1349,120 @@ static void test_rebuilt_adm(const char* directory, const char* name, uint32_t l
     printf("%s: %u frames rebuilt through frame_create render alike\n", name, frames);
 }
 
+typedef struct {
+    ooa_plane_desc planes[3];
+    ooa_hoa_component components[3];
+    ooa_iamf_gain_subblock subblock;
+    ooa_iamf_gain_track track;
+    ooa_element_desc element;
+    ooa_frame_desc frame;
+} hoa_scene;
+
+/* First-order components W, Y and X of three signals, SN3D, under a -6 dB
+   IAMF gain, in a frame of samples 2 to 5. */
+static void build_hoa(hoa_scene* s) {
+    memset(s, 0, sizeof(*s));
+    const uint32_t orders[3] = {0, 1, 1};
+    const int32_t degrees[3] = {0, -1, 1};
+    for (int i = 0; i < 3; ++i) {
+        s->planes[i] = (ooa_plane_desc){sizeof(ooa_plane_desc), ids[i], pcm[i], 1};
+        s->components[i] = (ooa_hoa_component){sizeof(ooa_hoa_component), orders[i], degrees[i], 0};
+    }
+    s->subblock = (ooa_iamf_gain_subblock){sizeof(ooa_iamf_gain_subblock), 0, 0, 9, {OOA_IAMF_STEP, 0, -6, -6, 0, 0}};
+    s->track = (ooa_iamf_gain_track){sizeof(ooa_iamf_gain_track), 0, {&s->subblock, 1, sizeof(ooa_iamf_gain_subblock)}};
+    s->element = (ooa_element_desc)INIT(ooa_element_desc);
+    s->element.kind = OOA_HOA;
+    s->element.element_id = 200;
+    s->element.signal_ids = ids;
+    s->element.signal_count = 3;
+    s->element.hoa_components = (ooa_array)ARRAY(s->components);
+    s->element.hoa_normalization = OOA_HOA_SN3D;
+    s->element.iamf_gains = (ooa_array){&s->track, 1, sizeof(ooa_iamf_gain_track)};
+    s->frame = (ooa_frame_desc)INIT(ooa_frame_desc);
+    s->frame.epoch = 3;
+    s->frame.sample_rate = 48000;
+    s->frame.sample_count = samples;
+    s->frame.start_sample = 2;
+    s->frame.planes = (ooa_array)ARRAY(s->planes);
+    s->frame.elements = (ooa_array){&s->element, 1, sizeof(ooa_element_desc)};
+}
+
+/* An HOA element made with frame_create reads back with its signals,
+   components, normalisation and gain; a copy made from the view alone is the
+   same; shorter views and invalid descriptions are refused. */
+static void test_hoa(void) {
+    hoa_scene s;
+    build_hoa(&s);
+    ooa_frame* frame = NULL;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK && frame);
+    ooa_element_view view = INIT(ooa_element_view);
+    CHECK(api.frame_element(frame, 0, &view) == OOA_OK);
+    CHECK(view.kind == OOA_HOA && view.element_id == 200 && view.signal_count == 3 && view.speakers.count == 0 &&
+          view.hoa_normalization == OOA_HOA_SN3D && view.hoa_components.count == 3 && view.iamf_gains.count == 1);
+    for (uint32_t i = 0; i < 3; ++i) {
+        const ooa_hoa_component* c =
+            (const ooa_hoa_component*)((const unsigned char*)view.hoa_components.data + i * view.hoa_components.stride);
+        CHECK(view.signal_ids[i] == ids[i] && c->struct_size == sizeof(ooa_hoa_component) &&
+              c->order == s.components[i].order && c->degree == s.components[i].degree);
+    }
+    /* A copy made from the view. */
+    hoa_scene copy;
+    build_hoa(&copy);
+    copy.element.signal_ids = view.signal_ids;
+    copy.element.hoa_components = view.hoa_components;
+    copy.element.hoa_normalization = view.hoa_normalization;
+    copy.element.iamf_gains = view.iamf_gains;
+    ooa_frame* again = NULL;
+    CHECK(api.frame_create(&copy.frame, &again) == OOA_OK && again);
+    ooa_element_view copied = INIT(ooa_element_view);
+    CHECK(api.frame_element(again, 0, &copied) == OOA_OK && copied.kind == OOA_HOA && copied.hoa_components.count == 3);
+    api.frame_release(again);
+    /* A view that ends before the components cannot describe the element. */
+    ooa_element_view old = INIT(ooa_element_view);
+    old.struct_size = (uint32_t)offsetof(ooa_element_view, hoa_components);
+    CHECK(api.frame_element(frame, 0, &old) == OOA_ABI_MISMATCH);
+    api.frame_release(frame);
+
+    /* Refusals: a description without the HOA fields, components that do not
+       match the signals, reserved fields, an unknown normalisation, |m| > n,
+       a repeated harmonic, FuMa above order 3, and HOA fields on an object. */
+    ooa_frame* refused = NULL;
+    build_hoa(&s);
+    s.element.struct_size = (uint32_t)offsetof(ooa_element_desc, hoa_components);
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_ABI_MISMATCH && !refused);
+    build_hoa(&s);
+    s.element.hoa_components.count = 2;
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_hoa(&s);
+    s.components[1].reserved = 1;
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_hoa(&s);
+    s.element.reserved_hoa = 1;
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_hoa(&s);
+    s.element.hoa_normalization = OOA_HOA_FUMA + 1;
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_hoa(&s);
+    s.components[1].degree = -2;
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_hoa(&s);
+    s.components[2].degree = -1;
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_hoa(&s);
+    s.element.hoa_normalization = OOA_HOA_FUMA;
+    s.components[2].order = 4;
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+    build_hoa(&s);
+    s.element.hoa_normalization = OOA_HOA_FUMA;
+    CHECK(api.frame_create(&s.frame, &refused) == OOA_OK && refused);
+    api.frame_release(refused);
+    refused = NULL;
+    iamf_scene object;
+    build_iamf(&object);
+    object.element.hoa_normalization = OOA_HOA_SN3D;
+    CHECK(api.frame_create(&object.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc <= 2);
     CHECK(ooa_get_api(OOA_ABI_MAJOR, 5, sizeof(api), &api) == OOA_OK);
@@ -1364,6 +1478,7 @@ int main(int argc, char** argv) {
     test_diffuse();
     test_iamf_motion();
     test_iamf_motion_on_sample_clock_limits();
+    test_hoa();
     test_decorrelation_overflow();
     test_decorrelation_tail_diagnostic();
     if (argc == 2 && supported(OOA_CAP_ADM_READ) && supported(OOA_CAP_SCENE_RENDER)) {

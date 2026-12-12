@@ -1,0 +1,432 @@
+diff --git a/code/src/iamf_dec/codec/aac/aac_multistream_decoder.c b/code/src/iamf_dec/codec/aac/aac_multistream_decoder.c
+index 53ac29c..3428a6d 100644
+--- a/code/src/iamf_dec/codec/aac/aac_multistream_decoder.c
++++ b/code/src/iamf_dec/codec/aac/aac_multistream_decoder.c
+@@ -20,12 +20,16 @@
+ #ifdef CONFIG_AAC_CODEC
+ #include "aac_multistream_decoder.h"
+ 
++#include <libavcodec/avcodec.h>
++#include <libavutil/channel_layout.h>
++#include <libavutil/frame.h>
++#include <libavutil/mem.h>
++#include <libavutil/samplefmt.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+ #include "IAMF_defines.h"
+ #include "clog.h"
+-#include "fdk-aac/aacdecoder_lib.h"
+ #include "iamf_private_definitions.h"
+ #include "iamf_types.h"
+ #include "iamf_utils.h"
+@@ -36,181 +40,91 @@
+ 
+ #define def_log_tag "AACMS"
+ 
+-#define def_max_aac_buffer_size def_max_aac_frame_size * 2
+-
++/*
++ * Each substream has its own decoder: FFmpeg's AAC decoder (libavcodec), which
++ * outputs float samples and adds no delay of its own, so the trims of the
++ * audio frames alone align the output. Coupled substreams decode as stereo,
++ * the others as mono (IAMF section 3.13.2: the real channel count comes from
++ * the Audio Element OBU). Every packet must give exactly one frame of the
++ * configured length, channel count and sample rate: AAC-LC, without SBR.
++ */
+ struct AacMsDecoder {
+   uint32_t flags;
+   int streams;
+   int coupled_streams;
+-  int delay;
++  int sample_rate;
+ 
+-  HANDLE_AACDECODER *handles;
+-  INT_PCM buffer[def_max_aac_buffer_size];
++  AVCodecContext **contexts;
++  AVPacket *packet;
++  AVFrame *frame;
+ };
+ 
+-typedef void (*func_aac_copy_channel_out_t)(void *dst, const void *src,
+-                                            int frame_size, int channels);
+-
+-void aac_copy_channel_out_short_plane(void *dst, const void *src,
+-                                      int frame_size, int channels) {
+-  if (channels == 1) {
+-    memcpy(dst, src, sizeof(INT_PCM) * frame_size);
+-  } else if (channels == 2) {
+-    INT_PCM *in, *out;
+-    in = (INT_PCM *)src;
+-    out = (INT_PCM *)dst;
+-    for (int s = 0; s < frame_size; ++s) {
+-      out[s] = in[channels * s];
+-      out[s + frame_size] = in[channels * s + 1];
+-    }
+-  }
+-}
+-
+-static int aac_config_set_channels(uint8_t *conf, uint32_t size, int channels) {
+-  int nbytes = 0;
+-  uint8_t byte = 0;
+-
+-  // audioObjectType = 2 (5bits)
+-  // samplingFrequencyIndex (4 or 28 bits)
+-  // channelConfiguration (4 bits)
+-  byte = conf[nbytes] & 0x7;
+-  byte = byte << 1 | conf[++nbytes] >> 7;
+-  if (byte == 0xf) nbytes += 3;
+-  byte = ~(0xf << 3) & conf[nbytes];
+-  byte = (channels & 0xf) << 3 | byte;
+-  debug("%d byte 1 bit: 0x%x->0x%x", nbytes, conf[nbytes], byte);
+-  if (nbytes < size)
+-    conf[nbytes] = byte;
+-  else
+-    return IAMF_ERR_BAD_ARG;
+-
+-  return IAMF_OK;
+-}
+-
+-static int aac_multistream_decode_native(
+-    aac_ms_decoder_t *st, uint8_t *buffer[], uint32_t size[], void *pcm,
+-    int frame_size, func_aac_copy_channel_out_t copy_channel_out) {
+-  UINT valid;
+-  AAC_DECODER_ERROR err;
+-  INT_PCM *out = (INT_PCM *)pcm;
+-  int fs = 0;
+-  UINT flags = 0;
+-  CStreamInfo *info = 0;
+-
+-  for (int i = 0; i < st->streams; ++i) {
+-    trace("stream %d", i);
+-    valid = size[i];
+-    flags = buffer[i] ? 0 : AACDEC_FLUSH;
+-    if (!flags) {
+-      err = aacDecoder_Fill(st->handles[i], &buffer[i], &size[i], &valid);
+-      if (err != AAC_DEC_OK) {
+-        return IAMF_ERR_INVALID_PACKET;
+-      }
+-    }
+-    err = aacDecoder_DecodeFrame(st->handles[i], st->buffer,
+-                                 def_max_aac_buffer_size, flags);
+-    if (err == AAC_DEC_NOT_ENOUGH_BITS) {
+-      return IAMF_ERR_BUFFER_TOO_SMALL;
+-    }
+-    if (err != AAC_DEC_OK) {
+-      error("stream %d : fail to decode", i);
+-      return IAMF_ERR_INTERNAL;
+-    }
+-
+-    info = aacDecoder_GetStreamInfo(st->handles[i]);
+-    if (info) {
+-      fs = info->frameSize;
+-      if (fs > def_max_aac_frame_size) {
+-        warn("frame size %d , is larger than %u", fs, def_max_aac_frame_size);
+-        fs = def_max_aac_frame_size;
+-      }
+-
+-      trace("aac decoder %d:", i);
+-      trace(" > sampleRate : %d.", info->sampleRate);
+-      trace(" > frameSize  : %d.", info->frameSize);
+-      trace(" > numChannels: %d.", info->numChannels);
+-      trace(" > outputDelay: %u.", info->outputDelay);
+-
+-    } else {
+-      fs = frame_size;
+-    }
+-
+-    if (info) {
+-      (*copy_channel_out)(out, st->buffer, fs, info->numChannels);
+-      out += (fs * info->numChannels);
+-    } else {
+-      warn("Can not get stream info.");
+-    }
+-  }
+-
+-  if (info && st->delay < 0) st->delay = info->outputDelay;
+-
+-  return fs;
+-}
++static const int aac_sample_rates[] = {96000, 88200, 64000, 48000, 44100,
++                                       32000, 24000, 22050, 16000, 12000,
++                                       11025, 8000,  7350};
+ 
+ aac_ms_decoder_t *aac_multistream_decoder_open(uint8_t *config, uint32_t size,
+                                                int streams, int coupled_streams,
+                                                uint32_t flags, int *error) {
+   aac_ms_decoder_t *st = 0;
+-  HANDLE_AACDECODER *handles = 0;
+-  HANDLE_AACDECODER handle;
+-
+-  UCHAR *conf[2] = {0, 0};
+-  UINT clen;
+-
+-  int i, ret = 0;
++  const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
++  int index, ret = IAMF_OK;
+ 
+-  if (!config || !size || streams < 1) {
++  /* AudioSpecificConfig: audioObjectType (5 bits), samplingFrequencyIndex (4
++   * bits, at most 0xc in IAMF), channelConfiguration (4 bits). */
++  if (!config || size < 2 || streams < 1 || coupled_streams < 0 ||
++      coupled_streams > streams) {
+     ret = IAMF_ERR_BAD_ARG;
+     goto end;
+   }
+-
+-  conf[0] = config;
+-  clen = size;
+-  conf[1] = def_malloc(UCHAR, clen);
+-  if (!conf[1]) {
+-    ret = IAMF_ERR_ALLOC_FAIL;
++  index = (config[0] & 0x7) << 1 | config[1] >> 7;
++  if (config[0] >> 3 != 2 || index > 0xc) {
++    ret = IAMF_ERR_BAD_ARG;
++    goto end;
++  }
++  if (!codec) {
++    ret = IAMF_ERR_UNIMPLEMENTED;
+     goto end;
+   }
+ 
+   st = def_mallocz(aac_ms_decoder_t, 1);
+-  handles = def_mallocz(HANDLE_AACDECODER, streams);
+-
+-  if (!st || !handles) {
++  if (!st) {
+     ret = IAMF_ERR_ALLOC_FAIL;
+-    def_free(handles);
+     goto end;
+   }
+-
+   st->flags = flags;
+   st->streams = streams;
+   st->coupled_streams = coupled_streams;
+-  st->delay = -1;
+-  st->handles = handles;
+-  memcpy(conf[1], conf[0], clen);
+-  aac_config_set_channels(conf[1], clen, 1);
++  st->sample_rate = aac_sample_rates[index];
++  st->contexts = def_mallocz(AVCodecContext *, streams);
++  st->packet = av_packet_alloc();
++  st->frame = av_frame_alloc();
++  if (!st->contexts || !st->packet || !st->frame) {
++    ret = IAMF_ERR_ALLOC_FAIL;
++    goto end;
++  }
+ 
+-  for (i = 0; i < st->streams; ++i) {
+-    handle = aacDecoder_Open(TT_MP4_RAW, 1);
+-    if (!handle) {
+-      ret = IAMF_ERR_INVALID_STATE;
++  for (int i = 0; i < streams; ++i) {
++    AVCodecContext *context = avcodec_alloc_context3(codec);
++    if (!context) {
++      ret = IAMF_ERR_ALLOC_FAIL;
+       break;
+     }
+-
+-    st->handles[i] = handle;
+-
+-    if (i < coupled_streams)
+-      ret = aacDecoder_ConfigRaw(handle, conf, &clen);
+-    else
+-      ret = aacDecoder_ConfigRaw(handle, &conf[1], &clen);
+-    if (ret != AAC_DEC_OK) {
+-      error("aac config raw error code %d", ret);
+-      ret = IAMF_ERR_INTERNAL;
++    st->contexts[i] = context;
++    context->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
++    if (!context->extradata) {
++      ret = IAMF_ERR_ALLOC_FAIL;
+       break;
+     }
+-    ret = aacDecoder_SetParam(handle, AAC_CONCEAL_METHOD, 1);
+-    if (ret != AAC_DEC_OK) {
+-      error("aac set parameter error code %d", ret);
++    memcpy(context->extradata, config, size);
++    context->extradata_size = size;
++    context->extradata[1] = (context->extradata[1] & ~(0xf << 3)) |
++                            (i < coupled_streams ? 2 : 1) << 3;
++    context->thread_count = 1;
++    /* Never drop samples on the decoder's own account. */
++    context->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
++    if (avcodec_open2(context, codec, 0) < 0) {
++      error("stream %d: libavcodec does not open the AAC decoder", i);
+       ret = IAMF_ERR_INTERNAL;
+       break;
+     }
+@@ -219,39 +133,93 @@ aac_ms_decoder_t *aac_multistream_decoder_open(uint8_t *config, uint32_t size,
+ end:
+   if (ret < 0) {
+     if (error) *error = ret;
+-    if (st) aac_multistream_decoder_close(st);
++    aac_multistream_decoder_close(st);
+     st = 0;
+   }
+-
+-  def_free(conf[1]);
+-
+   return st;
+ }
+ 
++static int aac_stream_decode(aac_ms_decoder_t *st, int i, uint8_t *buffer,
++                             uint32_t size, float *out, uint32_t frame_size) {
++  AVCodecContext *context = st->contexts[i];
++  int channels = i < st->coupled_streams ? 2 : 1;
++  int ret;
++
++  if (!buffer || !size || size > INT32_MAX) return IAMF_ERR_INVALID_PACKET;
++  /* A packet without its own buffer: libavcodec copies it into a padded one. */
++  st->packet->data = buffer;
++  st->packet->size = (int)size;
++  ret = avcodec_send_packet(context, st->packet);
++  st->packet->data = 0;
++  st->packet->size = 0;
++  if (ret < 0) {
++    error("stream %d: the AAC decoder refuses the packet", i);
++    return IAMF_ERR_INVALID_PACKET;
++  }
++  ret = avcodec_receive_frame(context, st->frame);
++  if (ret < 0) {
++    error("stream %d: the AAC decoder gives no frame", i);
++    return IAMF_ERR_INVALID_PACKET;
++  }
++  if (st->frame->format != AV_SAMPLE_FMT_FLTP ||
++      st->frame->ch_layout.nb_channels != channels ||
++      st->frame->nb_samples != (int)frame_size ||
++      st->frame->sample_rate != st->sample_rate) {
++    error("stream %d: decoded %d samples of %d channels at %d Hz, expected "
++          "%u of %d at %d Hz",
++          i, st->frame->nb_samples, st->frame->ch_layout.nb_channels,
++          st->frame->sample_rate, frame_size, channels, st->sample_rate);
++    av_frame_unref(st->frame);
++    return IAMF_ERR_INVALID_PACKET;
++  }
++  for (int c = 0; c < channels; ++c)
++    memcpy(out + (size_t)c * frame_size, st->frame->extended_data[c],
++           sizeof(float) * frame_size);
++  av_frame_unref(st->frame);
++  /* One packet, one frame. */
++  ret = avcodec_receive_frame(context, st->frame);
++  if (ret != AVERROR(EAGAIN)) {
++    av_frame_unref(st->frame);
++    error("stream %d: the AAC decoder gives more than one frame", i);
++    return IAMF_ERR_INVALID_PACKET;
++  }
++  return channels;
++}
++
+ int aac_multistream_decode(aac_ms_decoder_t *st, uint8_t *buffer[],
+-                           uint32_t size[], void *pcm, uint32_t frame_size) {
+-  if (st->flags & ck_audio_frame_planar)
+-    return aac_multistream_decode_native(st, buffer, size, pcm, frame_size,
+-                                         aac_copy_channel_out_short_plane);
+-  error("flags is 0x%x, is not implmeneted.", st->flags);
+-  return IAMF_ERR_UNIMPLEMENTED;
++                           uint32_t len[], void *pcm, uint32_t frame_size) {
++  float *out = (float *)pcm;
++  int ret;
++
++  if (!(st->flags & ck_audio_frame_planar)) {
++    error("flags is 0x%x, is not implmeneted.", st->flags);
++    return IAMF_ERR_UNIMPLEMENTED;
++  }
++  /* Nothing is held back to flush. */
++  if (!buffer[0]) return 0;
++  for (int i = 0; i < st->streams; ++i) {
++    ret = aac_stream_decode(st, i, buffer[i], len[i], out, frame_size);
++    if (ret < 0) return ret;
++    out += (size_t)ret * frame_size;
++  }
++  return (int)frame_size;
+ }
+ 
+ void aac_multistream_decoder_close(aac_ms_decoder_t *st) {
+   if (st) {
+-    if (st->handles) {
+-      for (int i = 0; i < st->streams; ++i) {
+-        if (st->handles[i]) {
+-          aacDecoder_Close(st->handles[i]);
+-        }
+-      }
+-      free(st->handles);
++    if (st->contexts) {
++      for (int i = 0; i < st->streams; ++i)
++        avcodec_free_context(&st->contexts[i]);
++      free(st->contexts);
+     }
++    av_frame_free(&st->frame);
++    av_packet_free(&st->packet);
+     free(st);
+   }
+ }
+ 
+ int aac_multistream_decoder_get_delay(aac_ms_decoder_t *st) {
+-  return st->delay < 0 ? 0 : st->delay;
++  (void)st;
++  return 0;
+ }
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/code/src/iamf_dec/codec/aac/iamf_aac_decoder.c b/code/src/iamf_dec/codec/aac/iamf_aac_decoder.c
+index 77a9355..d40ad2e 100644
+--- a/code/src/iamf_dec/codec/aac/iamf_aac_decoder.c
++++ b/code/src/iamf_dec/codec/aac/iamf_aac_decoder.c
+@@ -37,7 +37,6 @@ static int iamf_aac_close(iamf_codec_context_t *ths);
+ 
+ typedef struct IamfAacContext {
+   aac_ms_decoder_t *dec;
+-  short *out;
+ } iamf_aac_context_t;
+ 
+ /**
+@@ -88,13 +87,6 @@ static int iamf_aac_init(iamf_codec_context_t *ths) {
+                                           ck_audio_frame_planar, &ret);
+   if (!ctx->dec) return IAMF_ERR_INVALID_STATE;
+ 
+-  ctx->out = def_malloc(
+-      short, (def_max_aac_frame_size) * (ths->streams + ths->coupled_streams));
+-  if (!ctx->out) {
+-    iamf_aac_close(ths);
+-    return IAMF_ERR_ALLOC_FAIL;
+-  }
+-
+   return IAMF_OK;
+ }
+ 
+@@ -103,22 +95,13 @@ static int iamf_aac_decode(iamf_codec_context_t *ths, uint8_t *buffer[],
+                            uint32_t frame_size) {
+   iamf_aac_context_t *ctx = (iamf_aac_context_t *)ths->priv;
+   aac_ms_decoder_t *dec = (aac_ms_decoder_t *)ctx->dec;
+-  int ret = IAMF_OK;
+ 
+   if (count != ths->streams) {
+     return IAMF_ERR_BAD_ARG;
+   }
+ 
+-  ret = aac_multistream_decode(dec, buffer, size, ctx->out, frame_size);
+-  if (ret > 0) {
+-    float *out = (float *)pcm;
+-    uint32_t samples = ret * (ths->streams + ths->coupled_streams);
+-    for (int i = 0; i < samples; ++i) {
+-      out[i] = ctx->out[i] / 32768.f;
+-    }
+-  }
+-
+-  return ret;
++  /* Float samples, written straight into pcm. */
++  return aac_multistream_decode(dec, buffer, size, pcm, frame_size);
+ }
+ 
+ static int iamf_aac_info(iamf_codec_context_t *ths) {
+@@ -136,8 +119,6 @@ int iamf_aac_close(iamf_codec_context_t *ths) {
+     aac_multistream_decoder_close(dec);
+     ctx->dec = 0;
+   }
+-  def_free(ctx->out);
+-  ctx->out = 0;
+ 
+   return IAMF_OK;
+ }

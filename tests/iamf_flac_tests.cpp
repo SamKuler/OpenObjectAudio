@@ -244,8 +244,9 @@ void refused_rate() {
 // What would overrun libiamf's FLAC buffers is refused with a diagnostic
 // (flac-bounds.patch): frames longer than the codec config's frame and frames
 // of another channel count than their STREAMINFO leave the first unit
-// undecoded, and a coupled substream whose STREAMINFO is not stereo leaves
-// the presentation unconfigured.
+// undecoded, a unit cut short between good ones is undecoded although libiamf
+// goes on to the next, and a coupled substream whose STREAMINFO is not stereo
+// leaves the presentation unconfigured.
 void refused_streams() {
     const Case c{"stereo", 1, {0, 1}, 1, 16, 960, 2, 0, 0};
     const auto planes = source(c);
@@ -276,6 +277,31 @@ void refused_streams() {
     const auto channels = failure(stream(c, mixed));
     CHECK(channels.stage == IamfStage::element && channels.status == IamfStatus::invalid_data &&
           channels.message == longer.message);
+    // A unit cut short between good ones: libiamf drops it and, in the same
+    // call, decodes and delivers the next unit; the reader reports the
+    // dropped unit at its start and keeps no frame of the next one.
+    const Case three{"stereo", 1, {0, 1}, 1, 16, 960, 3, 0, 0};
+    const auto later = encode(three, source(three));
+    Bytes cut = descriptors(three, later);
+    std::size_t second = 0;
+    for (unsigned u = 0; u < three.units; ++u) {
+        if (u == 1) {
+            second = cut.size();
+            auto shortened = later;
+            shortened.frames[0][1].resize(shortened.frames[0][1].size() / 3);
+            append(cut, unit(three, shortened, u));
+        } else {
+            append(cut, unit(three, later, u));
+        }
+    }
+    IamfReader reader;
+    auto status = reader.push(cut);
+    if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
+    CHECK(status == IamfStatus::invalid_data && reader.diagnostic().stage == IamfStage::element &&
+          reader.diagnostic().message == "libiamf decoded no frame from temporal unit 1" &&
+          reader.diagnostic().byte_offset == second);
+    const auto first = reader.pop();
+    CHECK(first && first->unit == 0 && !reader.pop());
     // A STREAMINFO of eight channels for the coupled substream: bits 1 to 3 of
     // its byte 12 hold channels - 1 (RFC 9639 section 8.2), after the 4-byte
     // block header. libiamf does not configure the presentation.

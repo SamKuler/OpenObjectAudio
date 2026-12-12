@@ -76,3 +76,22 @@ foreach(component IN ITEMS oar iamf)
     install(FILES "${OOA_${upper}_PREFIX}/ooa-${component}.json"
         DESTINATION "${ooa_iamf_notice_dir}/${component}" COMPONENT OpenObjectAudioIamf)
 endforeach()
+# libiamf decodes AAC-LC with the SDK's FFmpeg, which this library links too.
+if("mp4a" IN_LIST ooa_iamf_codecs)
+    set(entry "{}")
+    foreach(key IN ITEMS release source archive_sha256 FFMPEG_LICENSE)
+        string(JSON value GET "${ooa_backend_manifest}" ${key})
+        string(JSON entry SET "${entry}" ${key} "\"${value}\"")
+    endforeach()
+    set(hashes "{}")
+    foreach(name IN ITEMS "${ooa_ffmpeg_prefix}avcodec${ooa_ffmpeg_suffix}" "${ooa_ffmpeg_prefix}avutil${ooa_ffmpeg_suffix}")
+        string(JSON value GET "${ooa_backend_manifest}" sha256 "${name}")
+        string(JSON hashes SET "${hashes}" "${name}" "\"${value}\"")
+    endforeach()
+    string(JSON entry SET "${entry}" sha256 "${hashes}")
+    file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/ooa-iamf-ffmpeg.json" CONTENT "${entry}\n")
+    install(FILES "${PROJECT_BINARY_DIR}/ooa-iamf-ffmpeg.json"
+        DESTINATION "${ooa_iamf_notice_dir}/ffmpeg" RENAME ffmpeg.json COMPONENT OpenObjectAudioIamf)
+    install(FILES "${OOA_FFMPEG_PREFIX}/COPYING.LGPLv2.1"
+        DESTINATION "${ooa_iamf_notice_dir}/ffmpeg" COMPONENT OpenObjectAudioIamf)
+endif()

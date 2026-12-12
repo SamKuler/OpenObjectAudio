@@ -26,7 +26,7 @@ cmake --build /tmp/ooa-with-ffmpeg --parallel
 ctest --test-dir /tmp/ooa-with-ffmpeg --output-on-failure
 ```
 
-默认配置启用 E-AC-3 decoder 和 AC-3 parser，采用 scalar 实现进行数值验证。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
+默认配置启用 E-AC-3 decoder、AC-3 parser 和 AAC decoder，采用 scalar 实现进行数值验证。AAC decoder 供 libiamf 解 IAMF 的 AAC-LC 子流：[libiamf 配方](../iamf/README.md)得到本前缀时经固定补丁调用它，与 E-AC-3 后端共用同一份 libavcodec。可通过 `CFLAGS`、`LDFLAGS` 启用 sanitizer；主库和测试需使用相应构建配置。CMake 核对构建记录中的补丁与私有头版本。
 
 ## 耦合 AC-3 测试素材
 
@@ -57,9 +57,9 @@ python3 tools/build_cli_boost.py \
 
 在主库构建参数中指定 `OOA_FFMPEG_PREFIX` 和 `OOA_CLI_BOOST_PREFIX` 指向上述目录，目标 `ooa_cli` 生成可执行文件 `ooa`。AddressSanitizer/UndefinedBehaviorSanitizer 使用独立前缀，FFmpeg 通过 `CFLAGS` 和 `LDFLAGS` 配置，Boost 通过 `--sanitizers` 配置。
 
-## Opus 参考解码器
+## 参考编解码器
 
-`--opus-reference` 以同一 FFmpeg 9.0.2 官方源码包构建另一个独立前缀：不打补丁，只启用 FFmpeg 自己的 Opus decoder（不依赖 libopus，SILK 输出经 libswresample 重采样），关闭 libavformat、程序和汇编优化。它是 IAMF Opus 测试 `ooa.iamf_opus_reference` 的独立参考，用于和 libiamf 内的 libopus 解码同一批压缩数据；库、CLI 与安装的 SDK 都不链接它。主库构建参数 `OOA_OPUS_REFERENCE_PREFIX` 指向该前缀时（同时需要启用 Opus 的 `OOA_IAMF_PREFIX`）才生成这一测试；`ooa-backend.json` 的 `opus_reference` 为 `true`。
+`--opus-reference` 以同一 FFmpeg 9.0.2 官方源码包构建另一个独立前缀：不打补丁，只启用 FFmpeg 自己的 Opus decoder（不依赖 libopus，SILK 输出经 libswresample 重采样）以及 AAC encoder 与 AAC decoder，关闭 libavformat、程序和汇编优化。Opus decoder 是 IAMF Opus 测试 `ooa.iamf_opus_reference` 的独立参考，用于和 libiamf 内的 libopus 解码同一批压缩数据；AAC encoder 为 IAMF AAC 测试 `ooa.iamf_aac` 编出码流，AAC decoder 解码同一批包，与读取器的输出对照。库、CLI 与安装的 SDK 都不链接这一前缀；两项测试从共享的 IAMF C++ SDK 取读取器，库自身的 FFmpeg 留在该共享库内部。主库构建参数 `OOA_OPUS_REFERENCE_PREFIX` 指向该前缀时（同时需要相应编码的 `OOA_IAMF_PREFIX`）才生成这些测试；`ooa-backend.json` 的 `opus_reference` 为 `true`。
 
 ```sh
 python3 tools/build_ffmpeg_backend.py --opus-reference   --archive /path/to/ffmpeg-9.0.2.tar.xz --output /tmp/ooa-opus-reference

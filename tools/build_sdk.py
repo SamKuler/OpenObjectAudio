@@ -191,8 +191,8 @@ def components() -> list[Component]:
                    "third_party/ffmpeg/matroska-padding.patch", "third_party/ffmpeg/ooa_eac3.h"],
                   [[py, "tools/build_ffmpeg_backend.py", "--with-file-io", "--archive", "{ffmpeg}",
                     "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_FFMPEG_PREFIX"),
-        # FFmpeg's own Opus decoder from the same release, the independent reference of
-        # the IAMF Opus tests; nothing links it into the installed SDK.
+        # The reference codecs of the IAMF tests from the same release: FFmpeg's own Opus
+        # decoder and AAC encoder and decoder; nothing links them into the installed SDK.
         Component("opus-reference", ["ffmpeg"], ["tools/build_ffmpeg_backend.py"],
                   [[py, "tools/build_ffmpeg_backend.py", "--opus-reference", "--archive", "{ffmpeg}",
                     "--output", "{prefix}", "--jobs", "{jobs}"]], cmake="OOA_OPUS_REFERENCE_PREFIX"),
@@ -231,14 +231,16 @@ def components() -> list[Component]:
                                "-DGOOGLETEST_ARCHIVE={googletest}", "-DPFFFT_ARCHIVE={pffft}",
                                "-DEIGEN_ARCHIVE={eigen}"),
                   cmake="OOA_OAR_PREFIX"),
-        # libiamf compiled against the OAR prefix above.
+        # libiamf compiled against the OAR prefix above, decoding AAC-LC with the AAC
+        # decoder of the FFmpeg prefix the SDK links.
         Component("iamf", ["libiamf", "opus", "flac"],
                   ["third_party/iamf/CMakeLists.txt", "third_party/iamf/pinned.json", "third_party/iamf/observer.patch",
                    "third_party/iamf/flac-bounds.patch", "third_party/iamf/scalable-layers.patch",
-                   "third_party/iamf/receipt.cmake.in"],
+                   "third_party/iamf/aac-ffmpeg.patch", "third_party/iamf/receipt.cmake.in"],
                   cmake_recipe("third_party/iamf", "-DIAMF_ARCHIVE={libiamf}", "-DOPUS_ARCHIVE={opus}",
-                               "-DFLAC_ARCHIVE={flac}", "-DOAR_PREFIX={oar_prefix}"),
-                  cmake="OOA_IAMF_PREFIX", depends=["oar"]),
+                               "-DFLAC_ARCHIVE={flac}", "-DOAR_PREFIX={oar_prefix}",
+                               "-DFFMPEG_PREFIX={ffmpeg-file-io_prefix}"),
+                  cmake="OOA_IAMF_PREFIX", depends=["oar", "ffmpeg-file-io"]),
         Component("etsi-isf-tables", ["etsi-isf"],
                   ["tools/extract_etsi_isf_tables.py", "third_party/etsi/isf-pinned.json"],
                   [[py, "-B", "tools/extract_etsi_isf_tables.py", "{etsi-isf}", "{prefix}"]],

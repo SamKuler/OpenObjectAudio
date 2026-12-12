@@ -909,6 +909,8 @@ RenderResult EarRenderer::process(const SceneFrame& frame) {
                 objects_->render(*object, frame, *buffer, out, diffuse ? &*diffuse : nullptr);
             } else if (const auto* bed = std::get_if<DirectSpeakers>(&element.content)) {
                 render_bed(*bed, frame, out);
+            } else if (std::holds_alternative<HoaScene>(element.content)) {
+                return {RenderError::unsupported_hoa, {}, element.id};
             } else {
                 if (!adm_direct_) return {RenderError::unsupported_adm_direct_speaker, {}, element.id};
                 adm_direct_->render(std::get<AdmDirectSpeaker>(element.content), frame, out);

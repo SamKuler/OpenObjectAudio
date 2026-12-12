@@ -32,7 +32,8 @@ constexpr std::uint32_t profile_advanced_2 = 5; // IAMF section 4: Simple 0 ... 
 inline bool audio_frame(unsigned type) { return type >= obu_audio_frame && type <= obu_audio_frame_id17; }
 
 // The codecs this build's libiamf decodes: LPCM always, Opus and FLAC with
-// the pinned libopus and libFLAC.
+// the pinned libopus and libFLAC, AAC-LC with the AAC decoder of the FFmpeg
+// the library links.
 inline const std::vector<std::string>& decoded_codecs() {
     static const std::vector<std::string> codecs{
         "ipcm",
@@ -42,29 +43,47 @@ inline const std::vector<std::string>& decoded_codecs() {
 #ifdef OOA_IAMF_FLAC
         "fLaC",
 #endif
+#ifdef OOA_IAMF_AAC
+        "mp4a",
+#endif
     };
     return codecs;
 }
 // The sample rates IAMF allows a codec (sections 3.13.1 to 3.13.4): Opus is
 // timed at 48 kHz, LPCM takes five rates, FLAC the common rates of RFC 9639
-// section 9.1.2 (STREAMINFO sample rate codes 1 to 11, 8 to 192 kHz).
+// section 9.1.2 (STREAMINFO sample rate codes 1 to 11, 8 to 192 kHz), AAC-LC
+// the rates of samplingFrequencyIndex 0 to 12 (7.35 to 96 kHz).
 inline std::span<const std::uint32_t> codec_sample_rates(std::string_view codec) {
     static constexpr std::uint32_t opus[]{48000};
     static constexpr std::uint32_t lpcm[]{16000, 32000, 44100, 48000, 96000};
     static constexpr std::uint32_t flac[]{8000, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000};
+    static constexpr std::uint32_t aac[]{7350, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000,
+                                         88200, 96000};
     if (codec == "Opus") return opus;
     if (codec == "ipcm") return lpcm;
     if (codec == "fLaC") return flac;
+    if (codec == "mp4a") return aac;
     return {};
 }
 // Why a codec configuration is not decoded, or nothing when it is: a decoded
-// codec at a rate IAMF allows it.
-inline std::optional<std::string> codec_refusal(const std::string& codec, std::optional<std::uint32_t> rate) {
+// codec at a rate IAMF allows it. An AAC-LC config also needs the decoder
+// config, frame length and roll distance of section 3.13.2 and 3.5: the
+// catalogue knows its sample rate only from a decoder config IAMF allows.
+inline std::optional<std::string> codec_refusal(const IamfCodecDescriptor& c) {
     const auto& codecs = decoded_codecs();
-    if (std::ranges::find(codecs, codec) == codecs.end()) return "codec " + codec + " is not decoded by this build";
-    if (!rate || std::ranges::find(codec_sample_rates(codec), *rate) == codec_sample_rates(codec).end())
+    if (std::ranges::find(codecs, c.codec) == codecs.end()) return "codec " + c.codec + " is not decoded by this build";
+    if (c.codec == "mp4a") {
+        if (!c.sample_rate)
+            return std::string("the mp4a decoder config is not the AAC-LC configuration IAMF allows (section 3.13.2)");
+        if (c.samples_per_frame != 1024)
+            return "mp4a frames are 1024 samples, the codec config gives " + std::to_string(c.samples_per_frame);
+        if (c.roll_distance != -1)
+            return "mp4a needs audio_roll_distance -1, the codec config gives " + std::to_string(c.roll_distance);
+    }
+    const auto rate = c.sample_rate;
+    if (!rate || std::ranges::find(codec_sample_rates(c.codec), *rate) == codec_sample_rates(c.codec).end())
         return "sample rate " + (rate ? std::to_string(*rate) + " Hz" : std::string("unknown")) +
-               " is not one IAMF allows for " + codec;
+               " is not one IAMF allows for " + c.codec;
     return {};
 }
 inline bool descriptor(unsigned type) {

@@ -258,9 +258,38 @@ struct AdmDirectSpeaker {
     AdmScreenEdgeLock screen_edge_lock{};
 };
 
+// Normalisation of a higher-order Ambisonics signal's spherical harmonics
+// (ITU-R BS.2076-2 section 9.2): N3D, SN3D (Schmidt semi-normalised, as in
+// AmbiX and IAMF) or FuMa (up to order 3).
+enum class HoaNormalization : std::uint8_t { n3d, sn3d, fuma };
+
+// One Ambisonics component: its signal and the order n and degree m of its
+// real spherical harmonic, |m| <= n (ACN = n * n + n + m).
+struct HoaComponent {
+    SignalId signal{};
+    std::uint32_t order{};
+    std::int32_t degree{};
+};
+
+// A scene-based element: higher-order Ambisonics components, each its own
+// signal, in any order and up to order 31; no order and degree twice.
+struct HoaScene {
+    std::vector<HoaComponent> components;
+    HoaNormalization normalization{HoaNormalization::sn3d};
+    // IAMF gains, as for MonoObject: their sum in dB scales every component.
+    std::vector<IamfGainTrack> iamf_gains;
+};
+
+// The order and degree of an Ambisonics Channel Number.
+[[nodiscard]] constexpr HoaComponent hoa_acn_component(SignalId signal, std::uint32_t acn) noexcept {
+    std::uint32_t n = 0;
+    while ((n + 1) * (n + 1) <= acn) ++n;
+    return {signal, n, static_cast<std::int32_t>(acn) - static_cast<std::int32_t>(n * n + n)};
+}
+
 struct SceneElement {
     ElementId id{};
-    std::variant<MonoObject, DirectSpeakers, AdmDirectSpeaker> content;
+    std::variant<MonoObject, DirectSpeakers, AdmDirectSpeaker, HoaScene> content;
 };
 
 struct NativeBlob {
@@ -288,7 +317,7 @@ enum class FrameError {
     none, invalid_sample_rate, invalid_interval, invalid_codec_range,
     invalid_signal_id, duplicate_signal_id, invalid_pcm_length, nonfinite_pcm,
     invalid_element_id, duplicate_element_id, unknown_signal, invalid_bed,
-    invalid_motion, conflicting_update, invalid_blob, invalid_adm_direct_speaker
+    invalid_motion, conflicting_update, invalid_blob, invalid_adm_direct_speaker, invalid_hoa
 };
 
 class SceneFrame;

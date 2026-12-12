@@ -9,7 +9,7 @@ enum class RenderError {
     none, invalid_layout, invalid_sample_rate, epoch_mismatch, sample_rate_mismatch,
     discontinuity, drained, missing_speaker, unsupported_object_layout,
     unsupported_adm_distance, undefined_physical_direction, numeric_overflow, backend_failure,
-    unsupported_adm_direct_speaker, invalid_screen, diffuse_without_decorrelation
+    unsupported_adm_direct_speaker, invalid_screen, diffuse_without_decorrelation, unsupported_hoa
 };
 
 struct RenderedAudio {

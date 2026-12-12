@@ -343,6 +343,39 @@ void invalid_inputs() {
     reject([&](auto& d){ d.elements[0].content = DirectSpeakers{
         stereo, {vocal, strings}, static_cast<SurroundReference>(2)}; }, FrameError::invalid_bed);
 }
+
+// HOA components keep their signals, orders, degrees and normalisation; the
+// ACN helper gives the order and degree of a channel number.
+void hoa() {
+    check(hoa_acn_component(vocal, 0).order == 0 && hoa_acn_component(vocal, 0).degree == 0, "ACN 0 is W");
+    check(hoa_acn_component(vocal, 1).order == 1 && hoa_acn_component(vocal, 1).degree == -1, "ACN 1 is Y");
+    check(hoa_acn_component(vocal, 3).order == 1 && hoa_acn_component(vocal, 3).degree == 1, "ACN 3 is X");
+    check(hoa_acn_component(vocal, 15).order == 3 && hoa_acn_component(vocal, 15).degree == 3, "ACN 15");
+    check(hoa_acn_component(vocal, 224).order == 14 && hoa_acn_component(vocal, 224).degree == 14, "ACN 224");
+    auto data = example();
+    data.elements[0].content = HoaScene{{{vocal, 0, 0}, {strings, 1, -1}}, HoaNormalization::n3d, {}};
+    auto made = SceneFrame::create(data);
+    check(static_cast<bool>(made), "HOA element accepted");
+    const auto& kept = std::get<HoaScene>(made.frame->data().elements[0].content);
+    check(kept.components.size() == 2 && kept.components[1].signal == strings && kept.components[1].order == 1 &&
+              kept.components[1].degree == -1 && kept.normalization == HoaNormalization::n3d,
+          "HOA components kept");
+    auto reject = [&](HoaScene scene, FrameError expected = FrameError::invalid_hoa) {
+        auto d = example();
+        d.elements[0].content = std::move(scene);
+        check(SceneFrame::create(d).error == expected, "invalid HOA element rejected");
+    };
+    reject({});
+    reject({{{vocal, 1, 2}}});
+    reject({{{vocal, 1, -2}}});
+    reject({{{vocal, 32, 0}}});
+    reject({{{vocal, 1, 0}, {strings, 1, 0}}});
+    reject({{{vocal, 4, 0}}, HoaNormalization::fuma});
+    reject({{{vocal, 0, 0}}, static_cast<HoaNormalization>(3)});
+    reject({{{SignalId{42}, 0, 0}}}, FrameError::unknown_signal);
+    reject({{{vocal, 0, 0}}, HoaNormalization::sn3d, {{{0, 1, {IamfCurveShape::step, 0, 0, 0, 0}}}}});
+    reject({{{vocal, 31, -31}, {strings, 3, 3}}, HoaNormalization::sn3d}, FrameError::none);
+}
 } // namespace
 
 int main() {
@@ -356,6 +389,7 @@ int main() {
         timing();
         fractional_timing();
         invalid_inputs();
+        hoa();
         std::cout << "Scene frame tests passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
