@@ -42,6 +42,9 @@ class TimedAudioInput {
     unsigned sample_rate() const;
     unsigned container_sample_rate() const;
     unsigned frames_per_au() const;
+    // Silent output frames that a leading MP4 empty edit places before the
+    // first media sample. Only TrueHD tracks accept such an edit.
+    std::int64_t leading_silence() const;
     bool matroska() const;
     std::pair<int, int> time_base() const;
 

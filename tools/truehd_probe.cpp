@@ -235,7 +235,9 @@ int main(int argc, char** argv) try {
             const auto& map = probe.presentations();
             // Retire the container runs for this nominal AU. Header inspection
             // has no decoded tail and reports the original coded clock.
-            if (stream) source.select(map.samples_per_unit, [](unsigned, unsigned) { return true; });
+            // A leading empty edit adds output silence, not coded samples.
+            if (stream) source.select(map.samples_per_unit, [](unsigned, unsigned) { return true; },
+                                      [](unsigned) { return true; });
             if (result.unit.major) {
                 if (majors && units != 2 && units - last_major < 8)
                     return fail("short_major_interval", result.byte_offset);

@@ -156,7 +156,8 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
             emit(*report, {{"type","segment"},{"channels",block.channels},{"channel_order",std::move(order)},
                            {"wave_mask",block.channels > 2 || block.sample_rate > 48000 ? mask : 0},
                            {"rate",block.sample_rate},{"target",request.target},
-                           {"delay_samples",block.delay_samples}});
+                           {"delay_samples",block.delay_samples},
+                           {"leading_silence",input.leading_silence()}});
         }
         if (!block.filter_tail) {
             ++units;
@@ -177,6 +178,14 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
                 std::array<Plane, 16> planes;
                 for (uint32_t i = 0; i < block.channels; ++i) planes[i] = {block.planes[i], 1};
                 wave->append(std::span(planes).first(block.channels), offset + skip, n);
+            }
+            return true;
+        }, [&](unsigned n) {
+            if (wave) {
+                static constexpr float zero = 0;
+                std::array<Plane, 16> planes;
+                planes.fill({&zero, 0});
+                wave->append(std::span(planes).first(block.channels), 0, n);
             }
             return true;
         });

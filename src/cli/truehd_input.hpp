@@ -42,8 +42,10 @@ public:
     TruehdInput(std::ifstream& input, const char* path, const TruehdRange& range)
         : input_(input), skip_(range.start.value_or(0)), limit_(range.frames) {
 #ifdef OOA_TRUEHD_CONTAINERS
-        if (range.stream || range.segment || TruehdContainer::recognizes(input))
+        if (range.stream || range.segment || TruehdContainer::recognizes(input)) {
             container_.emplace(path, range.stream, range.segment);
+            leading_ = silence_ = static_cast<std::uint64_t>(container_->leading_silence());
+        }
 #else
         (void)path;
 #endif
@@ -52,6 +54,9 @@ public:
 #ifdef OOA_TRUEHD_CONTAINERS
     const TruehdContainer& container() const { return container_.value(); }
 #endif
+
+    // Silent output frames before the first decoded frame, ahead of the user range.
+    std::uint64_t leading_silence() const { return leading_; }
 
     std::optional<unsigned> stream_index() const {
 #ifdef OOA_TRUEHD_CONTAINERS
@@ -69,8 +74,16 @@ public:
         return std::span(chunk_).first(static_cast<std::size_t>(input_.gcount()));
     }
 
-    template<class Write>
-    bool select(unsigned frames, Write write) {
+    // write(first, count) exports decoded frames. fill(count) exports
+    // silence: a leading MP4 empty edit plays before the first decoded
+    // frame, on the same file-relative range.
+    template<class Write, class Fill>
+    bool select(unsigned frames, Write write, Fill fill) {
+        while (silence_) {
+            const auto count = static_cast<unsigned>(std::min<std::uint64_t>(silence_, 1u << 16));
+            silence_ -= count;
+            if (!emit(count, [&](unsigned, unsigned n) { return fill(n); })) return false;
+        }
         for (unsigned offset = 0; offset < frames;) {
             unsigned count = frames - offset;
 #ifdef OOA_TRUEHD_CONTAINERS
@@ -83,12 +96,7 @@ public:
                 }
             }
 #endif
-            const auto skip = static_cast<unsigned>(std::min<std::uint64_t>(skip_, count));
-            skip_ -= skip;
-            auto emit = count - skip;
-            if (limit_) emit = static_cast<unsigned>(std::min<std::uint64_t>(*limit_ - written_, emit));
-            if (emit && !write(offset + skip, emit)) return false;
-            written_ += emit;
+            if (!emit(count, [&](unsigned skip, unsigned n) { return write(offset + skip, n); })) return false;
             offset += count;
         }
         return true;
@@ -100,8 +108,20 @@ public:
     }
 
 private:
+    // Apply the user range to count consecutive output frames.
+    template<class Out>
+    bool emit(unsigned count, Out out) {
+        const auto skip = static_cast<unsigned>(std::min<std::uint64_t>(skip_, count));
+        skip_ -= skip;
+        auto n = count - skip;
+        if (limit_) n = static_cast<unsigned>(std::min<std::uint64_t>(*limit_ - written_, n));
+        if (n && !out(skip, n)) return false;
+        written_ += n;
+        return true;
+    }
+
     std::ifstream& input_;
-    std::uint64_t skip_{}, written_{};
+    std::uint64_t skip_{}, written_{}, silence_{}, leading_{};
     std::optional<std::uint64_t> limit_;
     std::array<std::uint8_t, 16384> chunk_;
 #ifdef OOA_TRUEHD_CONTAINERS

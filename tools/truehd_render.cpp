@@ -135,6 +135,13 @@ bool render(TruehdInput& input, std::FILE* output, TruehdRenderer& renderer, con
                 return false;
             }
             return true;
+        }, [&](unsigned count) {
+            packed.assign(static_cast<std::size_t>(count) * channels * 4, 0);
+            if (std::fwrite(packed.data(), 1, packed.size(), output) != packed.size()) {
+                std::cerr << "PCM write error\n";
+                return false;
+            }
+            return true;
         });
     };
     const auto consume = [&](const TruehdRenderResult& block) {

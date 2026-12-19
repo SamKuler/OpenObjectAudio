@@ -75,6 +75,17 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
                 return false;
             }
             return true;
+        }, [&](unsigned count) {
+            packed.fill(0);
+            for (std::size_t left = std::size_t{count} * result.channels * 3; left;) {
+                const auto size = std::min(left, packed.size());
+                if (std::fwrite(packed.data(), 1, size, output) != size) {
+                    std::cerr << "PCM write error\n";
+                    return false;
+                }
+                left -= size;
+            }
+            return true;
         });
     };
     if (!truehd_blocks(input, decoder, consume, failed)) return false;

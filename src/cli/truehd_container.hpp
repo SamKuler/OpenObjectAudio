@@ -17,6 +17,7 @@ class TruehdContainer : private cli::TimedAudioInput {
     using TimedAudioInput::stream_index;
     using TimedAudioInput::matroska;
     using TimedAudioInput::time_base;
+    using TimedAudioInput::leading_silence;
     using TimedAudioInput::packet_position;
     using TimedAudioInput::next;
     using TimedAudioInput::take;

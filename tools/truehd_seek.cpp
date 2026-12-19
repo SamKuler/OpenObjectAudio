@@ -100,7 +100,7 @@ class Track {
     struct Run { u64 first, coded; };
     std::vector<Run> runs_;
     std::vector<std::uint8_t> bytes_;
-    u64 frames_{};
+    u64 frames_{}, silence_{};
     unsigned au_frames_{}, delay_{};
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
@@ -109,6 +109,8 @@ class Track {
 
     void map_packets(TruehdContainer& demux) {
         packets_.emplace(input_, demux.matroska());
+        // A leading empty edit plays as silence. Media frames follow it.
+        silence_ = frames_ = static_cast<u64>(demux.leading_silence());
         for (;;) {
             const auto packet = demux.next();
             if (packet.empty()) break;
@@ -180,6 +182,18 @@ public:
     Index::Cost write(u64 start, u64 count, u64 epoch, std::FILE* out) {
         if (!count || start >= frames_ || count > frames_ - start)
             throw std::out_of_range("range_out_of_bounds");
+        if (start < silence_) {
+            const auto n = std::min(count, silence_ - start);
+            bytes_.assign(static_cast<std::size_t>(std::min<u64>(n, 1u << 16)) * index_.channels() * 4, 0);
+            for (auto left = n * index_.channels() * 4; left;) {
+                const auto size = static_cast<std::size_t>(std::min<u64>(left, bytes_.size()));
+                if (std::fwrite(bytes_.data(), 1, size, out) != size) throw std::runtime_error("PCM write failed");
+                left -= size;
+            }
+            start += n;
+            count -= n;
+            if (!count) return {};
+        }
         const auto locate = [&](u64 at) {
             return std::prev(std::upper_bound(runs_.begin(), runs_.end(), at,
                 [](u64 frame, const Run& r) { return frame < r.first; }));

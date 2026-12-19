@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from cli_tests import ebml, matroska_tracks, mkv_audio
-from truehd_containers import access_units, edit_list, matroska, mp4, segmented_track
+from truehd_containers import access_units, audible, edit_list, matroska, mp4, segmented_track
 from truehd_eight import surround
 from truehd_fourth import evolution
 from truehd_fragmented import fragment, initialization
@@ -29,10 +29,8 @@ class ContainerSeekTests(SeekCase):
     def check(self, data, spans, ranges, *selection):
         for pcm, channels, mode, value in self.references:
             with self.subTest(mode=mode, value=value):
-                stride = 4 * channels
-                audible = b''.join(pcm[a*stride:b*stride] for a, b in spans)
-                self.check_ranges(data, audible, channels, ranges, mode, value, *selection,
-                                  '--interval', '80', '--max-checkpoints', '12')
+                self.check_ranges(data, audible(pcm, spans, 4 * channels), channels, ranges, mode, value,
+                                  *selection, '--interval', '80', '--max-checkpoints', '12')
 
     def test_laced_blocks(self):
         # Opposite cuts on adjacent Blocks remove [72, 216). A repeated
@@ -148,6 +146,29 @@ class ContainerSeekTests(SeekCase):
             with self.subTest(fragmented=fragmented):
                 self.check(data, spans, [(92, 1), (40, 7), (45, 15), (0, 93), (40, 7), (86, 7)])
                 self.invoke(data, '0 1\n92 2', '--target', '5.1', reject=True)
+
+    def test_leading_empty_edit(self):
+        # 100 ticks at 44.1 kHz place media sample 72 at output frame 109.
+        # The movie sum ends the output at 381, one frame before the sum of
+        # separately rounded durations.
+        u = self.units
+        plain = mp4((u, 48000, None, 350), movie_clock=44100, elst=edit_list((-1, 100), (72, 250)))
+        parts = [fragment(i + 1, (1, 120 * i, u[3*i:3*i+3])) for i in range(3)]
+        cases = [(False, plain, [109, (72, 344)])]
+        for edits, spans in ((((-1, 100), (72, 250)), [109, (72, 344)]), (((-1, 100), (72, 0)), [109, (72, 353)])):
+            init = initialization(mp4((u, 48000, None, 350), movie_clock=44100, elst=edit_list(*edits)))
+            cases.append((True, init + b''.join(parts), spans))
+        for fragmented, data, spans in cases:
+            with self.subTest(fragmented=fragmented, spans=spans):
+                end = spans[0] + spans[1][1] - spans[1][0]
+                # Silence alone, a range across the boundary, the fragment
+                # boundaries at frames 157 and 277, then the tail.
+                ranges = [(end - 1, 1), (100, 20), (3, 50), (109, 1), (140, 160), (0, end), (100, 20)]
+                self.check(data, spans, ranges)
+                self.invoke(data, f'0 1\n{end - 1} 2', '--target', '5.1', reject=True)
+                # A read wholly inside the empty edit touches no media bytes.
+                pcm, stats = self.invoke(data, '20 89', '--target', '5.1')
+                self.assertEqual((pcm, stats['frames'], stats['bytes_read']), (bytes(89 * 24), end, 0))
 
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg 192 kHz compatibility track')
     def test_192khz_edits(self):

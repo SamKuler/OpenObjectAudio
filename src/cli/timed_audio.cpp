@@ -142,6 +142,8 @@ using cli::edit_window;
 struct Timeline {
     std::deque<Window> windows{{0, INT64_MAX}};
     std::int64_t minimum_frames{};
+    // Output frames of a leading empty edit, before the first media sample.
+    std::int64_t silence{};
     std::optional<std::deque<FragmentRun>> fragment_runs{};
 };
 
@@ -431,7 +433,9 @@ void check_dts_clock(Box track, const TrackClock& clock) {
 }
 
 // media_time uses the track timescale, segment_duration the movie timescale.
-Timeline movie_timeline(const std::filesystem::path& path, const AVStream& stream, const TrackClock& audio_clock) {
+// empty_edits admits one leading media_time -1 edit, played as silence.
+Timeline movie_timeline(const std::filesystem::path& path, const AVStream& stream, const TrackClock& audio_clock,
+                        bool empty_edits) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     Box data{file, 0, file.tellg()};
     auto movie = data.next("moov");
@@ -471,14 +475,30 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
 
     list->begin += 8;
     const auto media = stream.time_base;
+    const auto empty = ~std::uint64_t{} >> (64 - 8 * width); // media_time -1
     std::uint64_t earliest_start = 0;
+    // Movie ticks before the next edit, once a leading empty edit has
+    // anchored the output to the movie clock.
+    std::optional<std::uint64_t> elapsed;
     for (std::uint64_t i = 0; i < count; ++i, list->begin += stride) {
         const auto duration = list->field(0, width);
         const auto start = list->field(width, width);
         const auto speed = list->field(2 * width, 4);
         // delay_moov writes a zero-length placeholder before the first moof.
         if (extensions && count == 1 && !duration && !start && speed == 65536) return timeline;
-        if (!duration || duration > INT64_MAX || (start >> (width * 8 - 1)) || speed != 65536)
+        if (empty_edits && i == 0 && count > 1 && start == empty && duration && duration <= INT64_MAX &&
+            speed == 65536) {
+            timeline.silence = av_rescale_rnd(static_cast<std::int64_t>(duration), audio_clock.pcm.den,
+                                              static_cast<std::int64_t>(clock), AV_ROUND_UP);
+            if (timeline.silence < 0) throw std::runtime_error("MP4 empty edit exceeds PCM sample clock");
+            timeline.windows.clear();
+            elapsed = duration;
+            continue;
+        }
+        // A fragmented movie cannot state the length of media that follows
+        // in later fragments. Its last edit may then run to the track end.
+        const bool open = elapsed && extensions && i + 1 == count && !duration;
+        if ((!duration && !open) || duration > INT64_MAX || (start >> (width * 8 - 1)) || speed != 65536)
             throw std::runtime_error("expected a positive-duration, unit-rate MP4 media edit");
         if (start < earliest_start) throw std::runtime_error("overlapping or out-of-order MP4 media edits");
         if (i + 1 < count) {
@@ -489,9 +509,28 @@ Timeline movie_timeline(const std::filesystem::path& path, const AVStream& strea
             if (ticks < 0) throw std::runtime_error("MP4 edit exceeds media clock");
             earliest_start = start + static_cast<std::uint64_t>(ticks);
         }
-        const auto window = edit_window(start, duration, media, clock, audio_clock.pcm, &timeline.minimum_frames);
+        Window window;
+        if (open) {
+            const auto first = av_rescale_q_rnd(static_cast<std::int64_t>(start), media, audio_clock.pcm, AV_ROUND_UP);
+            if (first < 0 || first == INT64_MAX) throw std::runtime_error("MP4 edit exceeds PCM sample clock");
+            window = {first, INT64_MAX};
+            timeline.minimum_frames = first + 1;
+        } else if (elapsed) {
+            const auto placed = cli::movie_window(start, *elapsed, duration, media, clock, audio_clock.pcm);
+            *elapsed += duration;
+            window = placed.media;
+            timeline.minimum_frames = placed.minimum_frames;
+        } else {
+            window = edit_window(start, duration, media, clock, audio_clock.pcm, &timeline.minimum_frames);
+        }
         if (i == 0) timeline.windows.clear();
-        if (window.begin < window.end) timeline.windows.push_back(window);
+        if (window.begin < window.end) {
+            // Movie rounding can give an edit one more frame than its media
+            // span. Playing a sample twice needs a repeated decode, not a cut.
+            if (!timeline.windows.empty() && window.begin < timeline.windows.back().end)
+                throw std::runtime_error("MP4 edits repeat a PCM sample on the movie clock");
+            timeline.windows.push_back(window);
+        }
     }
     if (timeline.windows.empty()) throw std::runtime_error("MP4 edits select no PCM samples");
     return timeline;
@@ -595,7 +634,7 @@ struct cli::TimedAudioInput::State {
         const auto& stream = input.stream();
         const auto clock = resolve({first->data, size_t(first->size)}, stream.codecpar->sample_rate);
         audio_clock = packet_clock(stream, clock, codec.name);
-        open_timeline(path);
+        open_timeline(path, false);
     }
 
     State(const char* path, std::optional<unsigned> stream_index, std::optional<unsigned> selection)
@@ -606,14 +645,14 @@ struct cli::TimedAudioInput::State {
         if (!input.matroska() && (!input.mov() || input.stream().codecpar->codec_tag != MKTAG('m', 'l', 'p', 'a')))
             throw std::runtime_error("expected Matroska A_TRUEHD or MP4 mlpa");
         if (selection) segment.emplace(*selection);
-        open_timeline(path);
+        open_timeline(path, true);
     }
 
-    void open_timeline(const std::filesystem::path& path) {
+    void open_timeline(const std::filesystem::path& path, bool empty_edits) {
         const auto& stream = input.stream();
         const auto& codec = *stream.codecpar;
         if (input.mov()) {
-            timeline = movie_timeline(path, stream, audio_clock);
+            timeline = movie_timeline(path, stream, audio_clock, empty_edits);
         } else {
             // CodecDelay is track-wide. Block DiscardPadding is independent.
             if (codec.initial_padding < 0) throw std::runtime_error("invalid Matroska CodecDelay");
@@ -770,6 +809,10 @@ unsigned TimedAudioInput::sample_rate() const {
 
 unsigned TimedAudioInput::container_sample_rate() const {
     return static_cast<unsigned>(state_->input.stream().codecpar->sample_rate);
+}
+
+std::int64_t TimedAudioInput::leading_silence() const {
+    return state_->timeline.silence;
 }
 
 unsigned TimedAudioInput::frames_per_au() const {
