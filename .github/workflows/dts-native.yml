@@ -1,0 +1,76 @@
+name: Native DTS configurations
+
+# The optional native DTS builds of the core SDK: Core tables, Core with the
+# VQ measurement, and ACE alone, each built, tested, installed and consumed by
+# tools/dts_native_check.py. The materials come from etsi.org and GitHub, so
+# the workflow runs only when started by hand. Each profile builds the core
+# configuration once; on a four-core runner the default core build takes about
+# a minute, and the three profiles with table extraction take a few minutes
+# together.
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Core, Core + VQ and ACE (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # pdftotext reads the ETSI tables; FFmpeg is the external reference that
+      # measures the VQ responses once, before any build.
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y poppler-utils ffmpeg
+          pdftotext -v 2>&1 | head -n 1; ffmpeg -version | head -n 1
+          gcc --version | head -n 1; cmake --version | head -n 1; python3 --version
+
+      # The materials area lies outside the checkout and the build trees. The
+      # measurement writes core-vq.bin only when it matches its pin; every
+      # download is checked against its pin before use.
+      - name: Prepare materials
+        run: |
+          set -euo pipefail
+          materials="$RUNNER_TEMP/materials"
+          status=0
+          python3 -B tools/dts_native_check.py prepare --materials "$materials" --ffmpeg ffmpeg \
+            > "$RUNNER_TEMP/materials.json" || status=$?
+          [ "$status" -eq 0 ] || [ "$status" -eq 3 ]
+          python3 -c '
+          import json, sys
+          for row in json.load(open(sys.argv[1])):
+              if row["status"] == "missing":
+                  if "url" not in row:
+                      sys.exit("no download for " + row["name"])
+                  print(row["sha256"], row["file"], row["url"])
+          ' "$RUNNER_TEMP/materials.json" | while read -r sha file url; do
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$materials/$file" "$url"
+            echo "$sha  $materials/$file" | sha256sum -c -
+          done
+          python3 -B tools/dts_native_check.py prepare --materials "$materials" > /dev/null
+
+      # Ubuntu 24.04 runners refuse unprivileged user namespaces through
+      # AppArmor; the check needs one to build and test without network.
+      - name: Allow a network namespace for the check
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build, test, install and consume each profile offline
+        run: |
+          python3 -B tools/dts_native_check.py run --profile all --offline require \
+            --materials "$RUNNER_TEMP/materials" --cache "$RUNNER_TEMP/cache" \
+            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4
+
+      - name: Check summary
+        if: always()
+        run: cat "$RUNNER_TEMP/build/dts-native-check.json" || true

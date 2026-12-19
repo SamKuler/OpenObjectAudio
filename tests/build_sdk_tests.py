@@ -494,6 +494,18 @@ directory.mkdir()
         pdf.write_bytes(b"changed")
         self.assertEqual(self.build(ace=True), 3)
         self.assertEqual([m["name"] for m in self.report()["missing_materials"]], ["etsi-dts-ace"])
+        # A file under the pinned download's name with other content is a wrong material, not a missing one.
+        pin.write_text(json.dumps(dict(standard="ACE", source_url="https://example.invalid/ts_ace.pdf",
+                                       notice="test", pdf_sha256="0" * 64)))
+        pdf.rename(self.materials / "ts_ace.pdf")
+        self.assertEqual(self.build(ace=True), 4)
+        report = self.report()
+        self.assertEqual(report["status"], "digest_mismatch")
+        self.assertEqual(report["mismatched_materials"][0]["sha256"], build_sdk.digest_file(self.materials / "ts_ace.pdf"))
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(build_sdk.main(["materials", "--with-dts-ace", "--check", str(self.materials)]), 4)
+        row = next(row for row in json.loads(output.getvalue()) if row["name"] == "etsi-dts-ace")
+        self.assertEqual(Path(row["mismatch"]["path"]), (self.materials / "ts_ace.pdf").resolve())
 
     def test_empty_build_tree_suite_cannot_publish_a_tested_sdk(self):
         # Let CTest inspect the empty build tree produced by the scripted compiler.

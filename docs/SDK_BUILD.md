@@ -67,6 +67,41 @@ cmake --install /tmp/ooa-sdk/build/core-release --config Release \
 
 SDK 的 `share/OpenObjectAudio/licenses/manifest.json` 在 `dts-ace` 项下记录表号、来源、权利声明和摘要。KISS FFT 的归档摘要与 BSD-3-Clause 许可只安装一份。与 JOC 共用时沿用 `qmf-kissfft`，单独用于 ACE 时为 `kissfft`。`verify-package` 会核对材料、许可文件及 Python 和可用 CLI 报告的 `dts_native_ace`。上例第二条命令单独安装码流工具，其表来源记录位于 `share/OOAStreams/dts-ace/ooa-dts-ace.json`。
 
+### 原生 DTS 可选配置的回归
+
+常规 CI 只构建默认配置，`ooa.dts_exss_chain` 等测试只在启用对应表时注册。[`tools/dts_native_check.py`](../tools/dts_native_check.py) 在本机或手动启动的 CI 中复用 `build_sdk.py`，对三套配置分别构建、测试、安装和消费：
+
+| 配置 | 参数 | 验证内容 |
+| --- | --- | --- |
+| `dts-core` | `--with-dts-core` | Core、XCh、XLL 与 Express 测试通过；VQ、X96、XBR、XXCH、ExSS 与 ACE 测试未注册；宿主与安装测试按无 VQ 的参数运行，验证依赖码本的 ADPCM 帧被拒绝 |
+| `dts-vq` | `--with-dts-vq` | 另外运行跨 AU 的 Core 对齐、ExSS 链（含 Python 宿主）、XLL 替换组和逐资产混音；宿主带 `--hra` |
+| `dts-ace` | `--with-dts-ace` | ACE 测试和 `--enabled` 的安装测试运行，原生 Core 系列测试未注册 |
+
+三套配置都在 `core` 配置上构建，安装后的 Python 测试核对 `capability_report()` 的 `dts_native_*` 与配置一致。
+
+```sh
+python3 -B tools/dts_native_check.py prepare --materials /path/to/materials --ffmpeg ffmpeg
+python3 -B tools/dts_native_check.py run --materials /path/to/materials \
+  --cache /tmp/ooa-dts/cache --build /tmp/ooa-dts/build --install /tmp/ooa-dts/install
+```
+
+`prepare` 只写材料目录：缺少 `core-vq.bin` 且给出 `--ffmpeg` 时运行测量脚本，再按摘要列出每份材料的状态、文件名和来源。PDF 与 KISS FFT 源码包需自行下载到该目录。`run` 不下载任何内容，材料目录不得位于源码、构建、安装或缓存目录内。`--profile` 可重复指定，默认三套全跑。
+
+Linux 上 `run` 默认在新的网络命名空间中运行整个构建（`--offline auto`，需要 `unshare` 和非特权用户命名空间）。`--offline require` 在无法隔离时报错，`off` 不隔离。macOS 和 Windows 不隔离，摘要中记录这一点。
+
+结果写入 `BUILD/dts-native-check.json`，每套配置列出参数、网络隔离方式、关注测试的结果和 unittest 跳过数，以及注册问题。退出码区分以下情况：
+
+| 退出码 | 状态 | 含义 |
+| --- | --- | --- |
+| 0 | `ok` | 全部通过 |
+| 3 | `missing_materials` | 材料目录中没有符合摘要的文件 |
+| 4 | `digest_mismatch` | 有文件使用了固定的下载名，但摘要不符 |
+| 5 | `unregistered` | 必需测试未注册、不应出现的测试被注册，或宿主测试的参数属于其他配置 |
+| 1 | `failed` | 构建或测试失败 |
+| 2 | — | 参数错误、材料目录位置错误或无法离线 |
+
+[`dts-native.yml`](../.github/workflows/dts-native.yml) 只能手动启动。它在 `ubuntu-24.04` 上安装 Poppler 和 FFmpeg，从固定来源下载并核对材料，允许非特权用户命名空间后以 `--offline require` 运行三套配置。
+
 ### macOS 完整配置
 
 [macOS 完整 SDK 工作流](../.github/workflows/full-macos.yml)使用 `macos-26` arm64 runner、Apple Clang 与 Unix Makefiles 构建 Release。它从固定来源取得归档并核对 SHA-256，运行 CTest 与迁移后的独立 SDK 消费测试，另记录长流资源观测和重跑时的依赖缓存复用。
@@ -179,7 +214,7 @@ CMake 只在首次配置时从环境读取编译器与编译参数。入口因�
 
 ## 报告
 
-`ooa-sdk-build.json` 记录配置、变体、源码提交及工作树是否有未提交改动、缓存/构建/安装/材料目录、实际使用的材料路径与摘要、目标平台与 CMake 选中的编译器（不含路径）、每个组件的身份键、前缀路径和是否复用、构建树状态（`fresh`、`reused` 或 `reconfigured`）、CMake 配置参数、测试结论、已运行的消费工程、安装位置，以及发布后 SDK 中每个文件的 SHA-256、可执行文件列表与每个符号链接的目标。缺少材料时记录 `missing_materials` 与 `blocked_components`。
+`ooa-sdk-build.json` 记录配置、变体、源码提交及工作树是否有未提交改动、缓存/构建/安装/材料目录、实际使用的材料路径与摘要、目标平台与 CMake 选中的编译器（不含路径）、每个组件的身份键、前缀路径和是否复用、构建树状态（`fresh`、`reused` 或 `reconfigured`）、CMake 配置参数、测试结论、已运行的消费工程、安装位置，以及发布后 SDK 中每个文件的 SHA-256、可执行文件列表与每个符号链接的目标。缺少材料时记录 `missing_materials` 与 `blocked_components`，状态为 `missing_materials`。若材料目录中有使用固定下载名但摘要不符的文件，另记录 `mismatched_materials`，状态为 `digest_mismatch`，退出码为 4。构建后 `build_tests` 记录构建树注册的测试及其命令，`consumer_tests` 按消费工程记录同样内容。构建失败时报告仍会写出，状态为 `failed`，并附 `error`。
 
 ## 候选包
 

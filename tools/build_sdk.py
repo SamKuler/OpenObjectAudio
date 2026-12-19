@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlparse
 
 import build_ffmpeg_backend
 from build_libear import cmake_cache
@@ -71,6 +72,11 @@ PREFIX_VARIABLES = ("OOA_FFMPEG_PREFIX", "OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFI
 
 class BuildError(RuntimeError):
     pass
+
+
+# Materials generated locally rather than downloaded, by the file name their documentation
+# gives. Downloads are expected under the last path segment of their URL.
+MATERIAL_FILES = {"dts-vq": "core-vq.bin"}
 
 
 # Each configuration's components (None: all), and the capabilities its libooa
@@ -278,6 +284,41 @@ def scan_materials(directories: list[Path], pins: dict[str, dict]) -> dict[str, 
 
 
 ARCHIVE_MAGIC = ((b"\x1f\x8b", ".tar.gz"), (b"BZh", ".tar.bz2"), (b"\xfd7zXZ\x00", ".tar.xz"), (b"PK\x03\x04", ".zip"))
+
+
+def material_file(name: str, pin: dict) -> str | None:
+    if name in MATERIAL_FILES:
+        return MATERIAL_FILES[name]
+    url = urlparse(pin.get("url") or "")
+    segment = Path(url.path).name if url.scheme in ("http", "https") else ""
+    return segment or None
+
+
+def mismatched_materials(directories: list[Path], pins: dict[str, dict], names) -> list[dict]:
+    """Files that carry a missing material's expected name but other content. Content alone
+    still identifies a material; the name only tells a wrong or damaged file from an absent one."""
+    found = []
+    for name in names:
+        expected = material_file(name, pins[name])
+        candidates = [directory / expected for directory in directories if expected]
+        path = next((path for path in candidates if path.is_file()), None)
+        if path:
+            found.append({"name": name, "path": str(path.resolve()), "sha256": digest_file(path),
+                          "expected_sha256": pins[name]["sha256"]})
+    return found
+
+
+def test_listing(tree: Path, build_type: str, env: dict | None = None) -> list[dict] | None:
+    """The tests CTest registered in a tree with their commands, or None when it cannot list them."""
+    call = subprocess.run(["ctest", "--test-dir", str(tree), "-C", build_type, "-N", "--show-only=json-v1"],
+                          capture_output=True, text=True, env=env)
+    if call.returncode:
+        return None
+    try:
+        tests = json.loads(call.stdout)["tests"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return [{"name": test["name"], "command": [str(part) for part in test.get("command", [])]} for test in tests]
 
 
 def stage_material(path: Path, name: str, directory: Path) -> Path:
@@ -641,12 +682,40 @@ def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False):
     return pins, parts
 
 
+def select_components(config: str, with_dts_core: bool, with_dts_ace: bool, every: list[Component]):
+    """The components whose prefixes a configuration passes to CMake (None: all), and
+    those it builds, dependencies included."""
+    passed = CONFIG_COMPONENTS[config]
+    if with_dts_core and passed is not None:
+        passed = (*passed, "etsi-dts-tables")
+    if with_dts_ace and passed is not None:
+        passed = (*passed, "kissfft", "etsi-dts-ace-tables")
+    if passed is None:
+        return None, every
+    wanted = set(passed)
+    wanted |= {d for c in every if c.name in wanted for d in c.depends}
+    return passed, [c for c in every if c.name in wanted]
+
+
 def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
+    report: dict = {}
+    try:
+        return build_steps(args, build_dir, final, cache_root, report)
+    except BuildError as error:
+        # Keep what was recorded before the failure, such as the registered tests.
+        if report:
+            report["status"] = "failed"
+            report["error"] = str(error)
+            write_report(build_dir, report, lambda message: print(f"[build_sdk] {message}", flush=True))
+        raise
+
+
+def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: dict) -> int:
     pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace)
-    report: dict = {"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
+    report.update({"tool": "build_sdk", "schema": SCHEMA, "config": args.config, "variant": args.variant,
                     "source": str(ROOT), "revision": source_revision(),
                     "paths": {"cache": str(cache_root), "build": str(build_dir), "install": str(final),
-                              "materials": [str(d.resolve()) for d in args.materials]}}
+                              "materials": [str(d.resolve()) for d in args.materials]}})
     logs: list[str] = []
 
     def log(message: str) -> None:
@@ -656,24 +725,17 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     name = f"{args.config}-{args.variant}"
     install_root = final.parent
     build_type = "Debug" if args.variant == "sanitize" else "Release"
-    passed = CONFIG_COMPONENTS[args.config]
     joc_signal = "joc" in CONFIG_FEATURES[args.config]
-    if args.with_dts_core and passed is not None:
-        passed = (*passed, "etsi-dts-tables")
-    if args.with_dts_ace and passed is not None:
-        passed = (*passed, "kissfft", "etsi-dts-ace-tables")
-    if passed is None:
-        selected = every
-    else:
-        wanted = set(passed)
-        wanted |= {d for c in every if c.name in wanted for d in c.depends}
-        selected = [c for c in every if c.name in wanted]
+    passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every)
     needed = sorted({material for component in selected for material in component.materials})
     archives = scan_materials([d.resolve() for d in args.materials], pins) if needed else {}
     missing = [pins[material] for material in needed if material not in archives]
     report["materials"] = {material: {"path": str(archives[material]), "sha256": pins[material]["sha256"]}
                            for material in needed if material in archives}
     report["missing_materials"] = missing
+    mismatched = mismatched_materials([d.resolve() for d in args.materials], pins,
+                                      [pin["name"] for pin in missing])
+    report["mismatched_materials"] = mismatched
     machine = toolchain()
     report["platform"] = platform_summary(machine)
     cache = Cache(cache_root, log, machine)
@@ -695,12 +757,19 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
             prefixes[component.cmake] = result["prefix"]
     report["blocked_components"] = blocked
     if blocked:
-        report["status"] = "missing_materials"
+        # A file with the expected name but other content is reported apart from an absent one.
+        report["status"] = "digest_mismatch" if mismatched else "missing_materials"
         write_report(build_dir, report, log)
+        wrong = {row["name"]: row for row in mismatched}
         for pin in missing:
+            if pin["name"] in wrong:
+                row = wrong[pin["name"]]
+                print(f"material {pin['name']} digest mismatch: {row['path']} sha256 {row['sha256']}, "
+                      f"expected {pin['sha256']}", file=sys.stderr)
+                continue
             source = pin.get("url") or f"generate with {pin['generator']}"
             print(f"missing material {pin['name']}: {source} sha256 {pin['sha256']}", file=sys.stderr)
-        return 3
+        return 4 if mismatched else 3
 
     env = variant_environment(args.variant)
     if args.variant == "sanitize":
@@ -719,6 +788,8 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
     run(configure, log, env=env)
     (build_dir / TREE_RECORD).write_text(json.dumps(tree_identity, indent=2) + "\n")
     run(["cmake", "--build", str(build_dir), "--config", build_type, "--parallel", str(args.jobs)], log, env=env)
+    # What the tree registered, so an optional configuration can be checked for the tests it must run.
+    report["build_tests"] = test_listing(build_dir, build_type, env)
     if not args.skip_tests:
         run(["ctest", "--test-dir", str(build_dir), "-C", build_type, "--no-tests=error",
              "--output-on-failure", "-j", str(args.jobs)],
@@ -757,6 +828,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
             libdir = str(directory.parent.parent)
             inherited = env.get(variable)
             test_env[variable] = libdir + os.pathsep + inherited if inherited else libdir
+        report.setdefault("consumer_tests", {})[source] = test_listing(tree, build_type, test_env)
         run(["ctest", "--test-dir", str(tree), "-C", build_type, "--no-tests=error", "--output-on-failure"],
             log, env=test_env)
         consumers.append(source)
@@ -836,16 +908,23 @@ def write_report(build_dir: Path, report: dict, log) -> None:
 
 def materials(args) -> int:
     pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace)
-    present = scan_materials([d.resolve() for d in args.check], pins) if args.check else {}
+    directories = [d.resolve() for d in args.check] if args.check else []
+    present = scan_materials(directories, pins) if args.check else {}
+    absent = [name for name in pins if name not in present]
+    wrong = {row["name"]: row for row in mismatched_materials(directories, pins, absent)} if args.check else {}
     rows = []
     for pin in pins.values():
         users = [c.name for c in every if pin["name"] in c.materials]
         row = {**pin, "needed_by": users}
         if args.check:
             row["present"] = str(present[pin["name"]]) if pin["name"] in present else None
+            if pin["name"] in wrong:
+                row["mismatch"] = {"path": wrong[pin["name"]]["path"], "sha256": wrong[pin["name"]]["sha256"]}
         rows.append(row)
     print(json.dumps(rows, indent=2))
-    return 0 if not args.check or len(present) == len(pins) else 3
+    if not args.check or len(present) == len(pins):
+        return 0
+    return 4 if wrong else 3
 
 
 def made_here(home: Path, entry: Path) -> bool:

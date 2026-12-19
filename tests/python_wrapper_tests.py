@@ -37,6 +37,8 @@ from fixtures.dts_lbr_downmix import stereo_pairs
 from fixtures.dts_mix import Direct, Matrix, delayed_mix, drc_mix, mix_au, stereo_mix, xll_parts
 
 TESTS = Path(__file__).resolve().parent
+# The optional native DTS decoders an SDK was configured with, by capability report key.
+NATIVE_DTS_OPTIONS = ("core", "vq", "x96", "xch", "hra", "express", "ace")
 NATIVE_DTS = ("native_core_v1", "native_xll_core_v1", "native_hd_objects_v1", "native_fixed_heights_v1",
               "native_96_24_v1", "native_es_v1", "native_hra_v1", "native_express_v1")
 
@@ -246,6 +248,13 @@ class WrapperTests(unittest.TestCase):
         for options in ({"input_mode": "packet"}, {"presentation": "objects"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.library.dts_reader(**options)
+
+    def test_dts_native_options_match_the_build(self):
+        if expected_dts_native is None:
+            self.skipTest("the SDK build did not state its native DTS options")
+        report = self.library.capability_report()
+        enabled = {name for name in NATIVE_DTS_OPTIONS if report[f"dts_native_{name}"]}
+        self.assertEqual(enabled, expected_dts_native)
 
     def test_dts_native_core_capability(self):
         supported = self.library.can_decode_dts_native_core()
@@ -5338,6 +5347,9 @@ if __name__ == "__main__":
     parser.add_argument("--dts-fixture", type=Path, help="build-tree ooa_dts_host_fixture for DTS inputs")
     parser.add_argument("--expect-features", help="comma-separated capabilities the library must report, or none")
     parser.add_argument("--adm-fixtures", type=Path, help="directory written by ooa_adm_c_api_fixture")
+    parser.add_argument("--expect-dts-native",
+                        help=f"comma-separated native DTS options the library must report ({','.join(NATIVE_DTS_OPTIONS)}), "
+                             "or none")
     args, rest = parser.parse_known_args()
     preload_sanitizer(str(args.library))
     library_path, python_dir, fixture, adm_fixtures = args.library, args.python_dir, args.fixture, args.adm_fixtures
@@ -5346,6 +5358,12 @@ if __name__ == "__main__":
     expected_features = None
     if args.expect_features is not None:
         expected_features = set() if args.expect_features == "none" else set(args.expect_features.split(","))
+    expected_dts_native = None
+    if args.expect_dts_native is not None:
+        expected_dts_native = set() if args.expect_dts_native == "none" else set(args.expect_dts_native.split(","))
+        unknown = expected_dts_native - set(NATIVE_DTS_OPTIONS)
+        if unknown:
+            parser.error(f"unknown native DTS options: {', '.join(sorted(unknown))}")
     sys.path.insert(0, str(python_dir))
     import ooa  # noqa: E402  (the installed copy)
     import ooa.render  # noqa: E402

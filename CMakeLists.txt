@@ -155,6 +155,9 @@ if(BUILD_TESTING)
     add_test(NAME ooa.build_sdk
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/build_sdk_tests.py"
     )
+    add_test(NAME ooa.dts_native_check
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/dts_native_check_tests.py"
+    )
 endif()
 
 if(OOA_ETSI_TABLES_DIR)

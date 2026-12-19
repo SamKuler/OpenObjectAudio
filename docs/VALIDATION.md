@@ -351,6 +351,22 @@ C 接口测试核对 `OOA_9_1_6 == 9`、`OOA_7_1_4 == 8`，四个 profile 下 16
 
 完整 SDK 工作流在推送到 `main`、改动文档以外内容的 PR 以及手动触发时运行；同一 PR 或分支的新推送会取消尚未完成的旧运行，`main` 上的运行逐个保留。默认核心由[基础工作流](../.github/workflows/core.yml)在 Ubuntu x64、Ubuntu arm64 与 macOS 上构建，安装消费测试包括 `ooa.installed_python`，并在缺少解码后端时验证能力错误。不同 runner 之间恢复的依赖缓存按内容身份校验后复用。由 ETSI 附件生成的表不写入 Actions 缓存，每次运行重新提取。上述结果为同一实现在 Linux x64 上的构建与行为证据；跨实现误差预算与商业 renderer 等价性仍按独立参考验收。
 
+### 原生 DTS 可选配置
+
+[`tools/dts_native_check.py`](SDK_BUILD.md#原生-dts-可选配置的回归) 的分类逻辑由 `ooa.dts_native_check` 以脚本化的测试清单、CTest 日志和 `build_sdk` 报告验证：三套配置各自的完整清单无问题，缺测试、多测试、宿主参数属于其他配置、清单缺失、缺材料、摘要不符和测试失败分别得到不同状态；材料目录位于源码树内时拒绝。`ooa.build_sdk` 另验证使用固定下载名但内容不同的 PDF 使构建以退出码 4 停止，`materials --check` 给出该文件的路径和摘要。
+
+2026-12-18 在 Ubuntu 24.04.5 LTS 容器（x86_64、4 核、GCC 13.3.0、CMake 3.28.3、Python 3.13）上的本机结果：
+
+| 检查 | 结果 |
+| --- | --- |
+| 默认 `core` 构建，整个过程在新的网络命名空间中运行 | 61.6 秒；构建树 92 项 CTest 通过，迁移后的 `tests/installed` 23 项和 ABI 1.4 客户端 3 项通过，`ooa.installed_python` 以 `--expect-dts-native none` 通过 |
+| 用上述构建的真实测试清单核对 | 默认配置无问题；按 `dts-core`、`dts-vq`、`dts-ace` 核对分别报告 22、33、14 个未注册或参数不符的测试 |
+| `run --profile dts-core`，材料目录为空 | 退出码 3，`missing_materials`，指出 `etsi-dts` |
+| 同上，目录中放入同名但内容随机的 `ts_102114v010601p.pdf` | 退出码 4，`digest_mismatch`，给出该文件的实际摘要 |
+| `prepare --ffmpeg ffmpeg`（FFmpeg 6.1.1） | 约 10 秒生成 `core-vq.bin`，摘要与固定值一致；两份 ETSI PDF 和 KISS FFT 源码包列为缺少 |
+
+这一环境无法访问 etsi.org，三套原生配置尚未在本机实际构建，[`dts-native.yml`](../.github/workflows/dts-native.yml) 也未运行。
+
 ## SDK 候选包
 
 [`build_sdk.py package` 与 `verify-package`](SDK_BUILD.md#候选包) 在完整 SDK 工作流的每个 Release 任务中运行：`build` 发布 SDK 后打包两次并核对两个归档的 SHA-256 相同，再把包解到新目录，以去掉查找变量、`PATH` 中不含源码树/缓存/构建/安装/材料目录的环境构建包内示例，确认 CMake 只找到包内的 `OpenObjectAudio`，并由 C 示例、Python 封装与 CLI 核对 ABI 1.5、库版本 0.2.0 与配置的可用模块。消费在同一 runner 的新目录中进行。基础工作流的 Ubuntu x64 任务另行构建、打包并验证 `core`，其中只有 C 示例和 Python 封装。归档留在 runner 本机。
