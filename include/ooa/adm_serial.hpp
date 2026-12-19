@@ -14,6 +14,9 @@ namespace ooa {
 
 // ITU-R BS.2125 frame types. divided is recognised and rejected as unsupported.
 enum class AdmSerialFrameType { header, full, intermediate, divided, all };
+// frameFormat timeReference. With local, audioBlockFormat times are lstart
+// and lduration from the frame start (BS.2125-1 Table 9, A1.4.9).
+enum class AdmSerialTimeReference { total, local };
 // changedIDs status; added is the Recommendation's "new".
 enum class AdmSerialChangeStatus { added, changed, extended, expired };
 
@@ -28,6 +31,7 @@ struct AdmSerialFrameHeader {
     AdmSerialFrameType type{};
     std::optional<std::string> flow_id;
     std::optional<std::uint64_t> count_to_full;
+    AdmSerialTimeReference time_reference{}; // total when omitted.
     std::string start, duration; // Original time strings.
     // The frame's PCM on the programme sample clock: sample 0 is the selected
     // audioProgramme's start (time 0 without one).
@@ -76,8 +80,12 @@ struct AdmSerialOptions {
 // read() then takes exactly that frame's PCM, in one or more calls, before
 // the next push(). Frames must be contiguous and numbered by one; anything
 // else, and any failed push(), drops the continuous state until the next
-// header, full or all frame. Supports timeReference total, frame types
-// header, full, intermediate and all, and a single transport. Errors use
+// header, full or all frame. Supports timeReference total and local (fixed
+// for a flow), frame types header, full, intermediate and all, and a single
+// transport. A local block keeps its frame start plus lstart, and its rtime
+// is that time less the programme start and its object's start, recomputed
+// from the kept time at each update so the offset applies once; metadata()
+// holds rtime and duration, never lstart or lduration. Errors use
 // AdmReaderError; misuse of the call order is invalid_argument and keeps
 // the state. Serialize calls on one worker.
 class AdmSerialReader final {

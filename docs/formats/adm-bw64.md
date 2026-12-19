@@ -151,8 +151,15 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 | 选轨 | 同一帧的 `transportID` 须唯一。携带 transport 的帧按 `transport_id` 选择后，按所选映射检查 PCM 格式和轨号。等待帧执行相同的选择规则。所选映射以外的轨数可超过宿主输入宽度 |
 | 连续 | 同一 `flowID`、`frameFormatID` 的计数加 1，且 `start` 等于上一帧的终点 |
 | 节目末尾 | 超出 programme `end` 的 PCM 仍须读完，得到不含元素的场景帧 |
+| 局部时间 | `frameFormat` 的 `timeReference` 缺省为 `total`，块使用 `rtime` 与 `duration`；为 `local` 时块改用 `lstart` 与 `lduration`，从帧 `start` 起计（BS.2125-1 表 9、A1.4.9），四种类型的帧均可使用。`timeReference` 在一个 flow 内固定，新 flow 或 `reset()` 之后可以改变 |
 
-帧头字段按原样交付：ID、计数、类型、flowID、countToFull、时间字符串、changedIDs 以及该帧是否携带所选 transport。每帧的元数据（`metadata()`）是累积状态写回的 AXML 与 CHNA 行，经与文件读取相同的解析、绑定和时间线编译；元数据随帧更新，宿主以当前帧的 `metadata()` 对照场景元素的来源。
+帧头字段按原样交付：ID、计数、类型、flowID、countToFull、`timeReference`、时间字符串、changedIDs 以及该帧是否携带所选 transport。每帧的元数据（`metadata()`）是累积状态写回的 AXML 与 CHNA 行，经与文件读取相同的解析、绑定和时间线编译；元数据随帧更新，宿主以当前帧的 `metadata()` 对照场景元素的来源。
+
+### 局部时间的换算
+
+局部帧中的块记录帧 `start + lstart`，即节目时钟上的绝对时间。每次编译时，读取器从该时间减去节目起点和绑定到该通道的对象 `start`，得到写回的 `rtime`；`lduration` 写回为 `duration`。块的绝对时间在随后的 `intermediate` 帧、继承前驱和裁剪历史中保持不变，`rtime` 每次从它重算，因此偏移只施加一次。`metadata()` 的 AXML 中只出现 `rtime` 与 `duration`，与同一场景的 `total` 流逐字相同，属性顺序沿用帧中书写的顺序。
+
+`lstart` 与 `lduration` 接受 `hh:mm:ss.zzzzz`、`ss.zzzzz`、`zzzzzSfffff` 和 `hh:mm:ss.zzzzzSfffff`。BS.2125-1 允许 `lstart` 为负（块早于帧开始），但未规定负号写法；读取器接受前导 `-`。块可延伸到帧终点之后。`initializeBlock="1"` 的块不得带 `lduration`，其 `lstart` 被忽略。局部帧中出现 `rtime` 或 `duration`、`total` 帧中出现 `lstart` 或 `lduration` 均返回 `invalid`。换算后早于对象 `start` 的块返回 `invalid`（timeline）。对象的 `start` 仍以节目时钟计。
 
 ### 状态保持与增量更新
 
@@ -174,11 +181,13 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 ### 未支持
 
-`divided` 帧、`timeReference="local"`、非 PCM 的 `audioTrack`、同一帧中多个 `transportTrackFormat` 且未以 `transport_id` 选择、帧头元素上未定义的属性均返回 `unsupported`，带帧内行列位置。`profileList` 不参与处理。帧文档与累积 AXML 分别受 `AdmReaderLimits` 的 XML 预算约束，单帧或累积 AXML 超出字节预算时返回 `resource_limit`。
+`divided` 帧、非 PCM 的 `audioTrack`、同一帧中多个 `transportTrackFormat` 且未以 `transport_id` 选择、帧头元素上未定义的属性均返回 `unsupported`，带帧内行列位置。局部帧的块所在通道若被起点不同的多个对象使用，`rtime` 无法唯一确定，返回 `unsupported`（timeline）。`profileList` 不参与处理。帧文档与累积 AXML 分别受 `AdmReaderLimits` 的 XML 预算约束，单帧或累积 AXML 超出字节预算时返回 `resource_limit`。
 
 ### 验证范围
 
 `ooa.adm_serial` 构造两个单声道对象、6 个 20 ms 帧的流，对象 PCM 在 transport 中交换轨号，块在帧间交替 jump 与渐变。完整帧流、完整帧加 `intermediate` 帧流、带命名空间并经 `coreMetadata` 承载的混合流，以 397 与 1000 样本的不规则分块读出，渲染为 5.1 后与同一内容的整文件 BW64 经 `AdmReader` 渲染的结果逐样本比较（差小于 10⁻⁵）。另外覆盖中途加入时的 `waiting` 与首个完整帧的重同步、丢帧、计数跳跃、新 flow 的 epoch、初始化块、`changedIDs` 的增删与过期、各类非法和未支持帧、调用顺序误用、单帧与累积 AXML 预算、两个 transport 的选择及 `reset()`。测试还核对完整帧撤回预告、40 ms 渐变跨帧、错时共享通道的有效 PCM 平面、四块预算下的历史裁剪与异宽 transport 的选轨。安装消费测试经共享库推入一个等待帧和一个完整帧并渲染立体声输出。
+
+局部时间以同一场景的 `total` 流和 `local` 流并行推入两个读取器，以 397 与 1000 样本分块读出，逐帧比较状态、epoch、帧头起点与样本数、累积 AXML（不含 `lstart`、`lduration`）、epoch 变化时的渲染器重置及 5.1 PCM 平面。`lstart` 轮换三种写法并含负值，`lduration` 交替使用两种写法。覆盖首帧起点为 10:00:00 的完整帧流、完整帧加 `intermediate` 帧、空帧与提前声明、负 `lstart` 重复前一块、中途从 `intermediate` 加入后由完整帧重同步、丢帧后的重同步、`coreMetadata` 承载的初始化块，以及对象 `start` 为 40 ms 时跨帧渐变的方位角与写回的 `rtime`（核对未重复减去偏移）。另覆盖新 flow 改为 `total`、`reset()` 后改回 `local`、同一 flow 内改变 `timeReference`、非法取值、两类属性混用、错误的时间格式、初始化块的 `lduration`、早于对象起点的块及起点不同的共享通道，每次失败后由完整帧恢复。
 
 读取器在工作线程解析并绑定元数据。继承前驱或裁剪历史改变文档时，读取器会再次解析并绑定最终快照。每帧耗时取决于对象数量、共享通道和更新方式，宿主应在目标硬件上测量。
 

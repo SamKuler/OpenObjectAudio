@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -669,6 +670,189 @@ void validate_ids() {
             [&] { reader()->push(edit(full(0), "<frameHeader>", "<frameHeader unknown=\"1\">")); });
 }
 
+// The same frame with timeReference local: each block's rtime and duration
+// become lstart and lduration from the frame start (BS.2125-1 A1.4.9). Block
+// n of channel c starts n + delay frames after the programme start, where
+// delay is that of channel 2's object. Table 18's three spellings alternate.
+FrameText local(FrameText f, unsigned delay2 = 0) {
+    static const std::regex timed(
+        R"re(audioBlockFormatID="AB_0003100([12])_([0-9A-F]{8})" rtime="[^"]*" duration="[^"]*")re");
+    std::string out;
+    auto at = f.afe.cbegin();
+    std::smatch m;
+    unsigned n = 0;
+    while (std::regex_search(at, f.afe.cend(), m, timed)) {
+        out.append(at, m[0].first);
+        const long long index = std::stoll(m[2].str(), nullptr, 16) - 1 + (m[1] == "2" ? delay2 : 0);
+        const long long offset = (index - f.k) * static_cast<long long>(frame_samples);
+        const auto magnitude = static_cast<unsigned long long>(offset < 0 ? -offset : offset);
+        char lstart[48];
+        if (n % 3 == 0)
+            std::snprintf(lstart, sizeof lstart, "%s%lluS48000", offset < 0 ? "-" : "", magnitude);
+        else
+            std::snprintf(lstart, sizeof lstart, n % 3 == 1 ? "%s%02llu.%05llu" : "%s00:00:%02llu.%05llu",
+                          offset < 0 ? "-" : "", magnitude / rate, magnitude % rate * 100000 / rate);
+        out += "audioBlockFormatID=\"AB_0003100" + m[1].str() + "_" + m[2].str() + "\" lstart=\"" + lstart +
+               "\" lduration=\"" + (n % 2 ? "960S48000" : "00.02000") + "\"";
+        ++n;
+        at = m[0].second;
+    }
+    out.append(at, f.afe.cend());
+    f.afe = std::move(out);
+    f.attributes += " timeReference=\"local\"";
+    return f;
+}
+
+// Plays a flow and its local twin side by side. Frame headers apart from
+// timeReference, the accumulated metadata (with rtime on the programme
+// clock) and the rendered output must be the same.
+Output twin(const std::vector<FrameText>& flow, unsigned delay2 = 0) {
+    auto total = reader(), relative = reader();
+    Render a(7), b(7);
+    std::uint64_t epoch = 7;
+    for (const auto& f : flow) {
+        const auto x = total->push(frame(f));
+        const auto y = relative->push(frame(local(f, delay2)));
+        CHECK(x.header.time_reference == AdmSerialTimeReference::total);
+        CHECK(y.header.time_reference == AdmSerialTimeReference::local);
+        CHECK(x.status == y.status && x.epoch == y.epoch && x.header.start == y.header.start);
+        CHECK(x.header.start_sample == y.header.start_sample && x.header.sample_count == y.header.sample_count);
+        CHECK(!total->metadata() == !relative->metadata());
+        if (total->metadata()) {
+            const auto& axml = *relative->metadata()->axml;
+            CHECK(*total->metadata()->axml == axml);
+            CHECK(axml.find("lstart") == std::string::npos && axml.find("lduration") == std::string::npos);
+        }
+        if (x.epoch != epoch) {
+            a.reset(epoch = x.epoch);
+            b.reset(epoch);
+        }
+        play(*total, f.k, a);
+        play(*relative, f.k, b);
+    }
+    CHECK(a.out.written == b.out.written);
+    for (std::size_t c = 0; c < a.out.planes.size(); ++c) CHECK(a.out.planes[c] == b.out.planes[c]);
+    CHECK(a.out.elements == b.out.elements);
+    return std::move(b.out);
+}
+
+void local_time_reference() {
+    // Frame 0 starts at the programme start, 10:00:00, and later frames 20 ms
+    // apart. A frame offset applied twice would move every block by hours.
+    std::vector<FrameText> flow;
+    for (unsigned k = 0; k < frames; ++k) flow.push_back(full(k));
+    same(reference(), twin(flow));
+    flow = {full(0)};
+    for (unsigned k = 1; k < frames; ++k) flow.push_back(intermediate(k));
+    same(reference(), twin(flow));
+
+    // Lookahead: lstart after the frame end, then empty frames.
+    flow = {{0, "full", static_elements() + channel(1, {0, 1, 2}) + channel(2, {0, 1, 2})}};
+    for (unsigned k = 1; k < 3; ++k) flow.push_back({k, "intermediate", "", false});
+    for (unsigned k = 3; k < frames; ++k) flow.push_back(intermediate(k));
+    same(reference(), twin(flow));
+
+    // Each frame repeats the previous block with a negative lstart; the
+    // repeat lands on the same programme time and replaces it in place.
+    flow = {full(0)};
+    for (unsigned k = 1; k < frames; ++k)
+        flow.push_back({k, "intermediate", channel(1, {k - 1, k}) + channel(2, {k - 1, k}), false});
+    same(reference(), twin(flow));
+
+    // Joining late, losing a frame and resynchronising, and joining mid-ramp
+    // with initialization blocks, under coreMetadata.
+    flow = {intermediate(1), full(2)};
+    for (unsigned k = 3; k < frames; ++k) flow.push_back(intermediate(k));
+    same(reference(2 * frame_samples), twin(flow), 2 * frame_samples);
+    flow = {full(0), intermediate(1), intermediate(3), full(4), intermediate(5)};
+    same(reference(4 * frame_samples), twin(flow), 4 * frame_samples);
+    auto start = full(3);
+    start.afe = static_elements() + channel(1, {3}, initial_block(1, 2)) + channel(2, {3}, initial_block(2, 2));
+    flow = {start, intermediate(4), intermediate(5)};
+    for (auto& f : flow) f.namespaced = true;
+    same(reference(3 * frame_samples), twin(flow), 3 * frame_samples);
+
+    // An object starting 40 ms in: rtime counts from the object, lstart from
+    // the frame. Its 40 ms ramp across frames 2 and 3 follows the object.
+    auto first = full(0);
+    first.afe.insert(first.afe.find("audioObjectName=\"o2\""), "start=\"00:00:00.04000\" ");
+    flow = {first};
+    for (unsigned k = 1; k < frames; ++k) flow.push_back(intermediate(k));
+    const auto delayed = twin(flow, 2);
+    CHECK(delayed.elements == 2);
+
+    auto serial = reader();
+    for (const auto& f : flow) {
+        serial->push(frame(local(f, 2)));
+        const auto scene = serial->read(pcm().data(), frame_samples);
+        CHECK(scene && scene->data().elements.size() == (f.k < 2 ? 1u : 2u));
+        if (f.k == 3) {
+            const auto& object = std::get<MonoObject>(scene->data().elements[1].content);
+            const auto& motion = std::get<AdmRamp<AdmPolarState>>(object.initial);
+            CHECK(motion.first.azimuth == 40 && motion.last.azimuth == 30);
+        }
+    }
+    // Blocks are kept on the programme clock, once.
+    const auto& axml = *serial->metadata()->axml;
+    CHECK(axml.find("rtime=\"00:00:00.10000\"") != std::string::npos);
+    CHECK(axml.find("rtime=\"10:") == std::string::npos);
+
+    // A new flow may change timeReference; reset() forgets the old one.
+    serial = reader();
+    play(*serial, 0, serial->push(frame(local(full(0)))));
+    auto other = frame(full(1));
+    other.replace(other.find("0f3c2a7e"), 8, "1f3c2a7e");
+    CHECK(serial->push(other).status == AdmSerialStatus::resynchronised);
+    consume(*serial);
+    serial->reset();
+    CHECK(serial->push(frame(local(full(2)))).status == AdmSerialStatus::resynchronised);
+    consume(*serial);
+
+    // Failures drop the state; a local flow then waits and resynchronises.
+    serial = reader();
+    play(*serial, 0, serial->push(frame(local(full(0)))));
+    const auto failing = [&](AdmErrorKind kind, AdmStage stage, const std::string& text, int line) {
+        rejects(kind, stage, [&] { serial->push(text); }, line);
+        CHECK(!serial->metadata() && serial->remaining() == 0);
+        auto header = serial->push(frame(local(intermediate(2))));
+        CHECK(header.status == AdmSerialStatus::waiting);
+        play(*serial, 2, header);
+        header = serial->push(frame(local(full(3))));
+        CHECK(header.status == AdmSerialStatus::resynchronised);
+        play(*serial, 3, header);
+    };
+    const auto local_text = [](const FrameText& f, std::string_view from, std::string_view to) {
+        auto text = frame(local(f));
+        const auto at = text.find(from);
+        CHECK(at != std::string::npos);
+        return text.replace(at, from.size(), to);
+    };
+    const auto x = AdmErrorKind::invalid_data;
+    failing(x, AdmStage::xml, local_text(full(1), "timeReference=\"local\"", "timeReference=\"relative\""),
+            __LINE__);
+    failing(x, AdmStage::xml, local_text(full(1), " lstart=", " rtime=\"00:00:00.02000\" lstart="), __LINE__);
+    failing(x, AdmStage::xml, local_text(full(1), " lduration=\"", " duration=\"00:00:00.02000\" lduration=\""),
+            __LINE__);
+    auto stray = edit(full(1), " rtime=", " lstart=\"0S48000\" rtime=");
+    stray.replace(stray.find("0f3c2a7e"), 8, "1f3c2a7e");
+    failing(x, AdmStage::xml, stray, __LINE__);
+    failing(x, AdmStage::xml, local_text(full(1), "lstart=\"0S48000\"", "lstart=\"0.02\""), __LINE__);
+    auto initialised = full(1);
+    initialised.afe = static_elements() + channel(1, {1}, initial_block(1, 0)) + channel(2, {1});
+    failing(x, AdmStage::xml, local_text(initialised, "initializeBlock=\"1\"", "initializeBlock=\"1\" lduration=\"00.00000\""),
+            __LINE__);
+    // An lstart before the object's start, and a channel whose users start
+    // at different times, which would need one rtime for each object.
+    failing(x, AdmStage::timeline, frame(local(first, 0)), __LINE__);
+    auto elements = static_elements();
+    elements.insert(elements.find("audioObjectName=\"o2\""), "start=\"00:00:00.02000\" ");
+    for (auto at = elements.find("AC_00031002"); at != std::string::npos; at = elements.find("AC_00031002"))
+        elements.replace(at, 11, "AC_00031001");
+    failing(AdmErrorKind::unsupported, AdmStage::timeline, frame(local({1, "full", elements + channel(1, {1})})),
+            __LINE__);
+    CHECK(reader()->push(frame({1, "full", elements + channel(1, {1})})).status == AdmSerialStatus::presented);
+}
+
 void rejects_frames() {
     auto serial = reader();
     Render render(7);
@@ -693,9 +877,10 @@ void rejects_frames() {
         CHECK(header.status == AdmSerialStatus::resynchronised);
         play(*serial, 3, header);
     };
+    // timeReference is fixed for a flow.
     auto local = full(2);
     local.attributes = " timeReference=\"local\"";
-    failing(AdmErrorKind::unsupported, frame(local), __LINE__);
+    failing(AdmErrorKind::invalid_data, frame(local), __LINE__);
     failing(AdmErrorKind::unsupported, edit(full(2), "type=\"full\"", "type=\"divided\""), __LINE__);
     failing(AdmErrorKind::invalid_data, edit(full(2), "type=\"full\"", "type=\"partial\""), __LINE__);
     failing(AdmErrorKind::invalid_data, edit(full(2), "start=\"10:00:00.04000\"", "start=\"10:00:00.04001\""),
@@ -788,6 +973,7 @@ int main() {
         transport_selection();
         validate_ids();
         rejects_frames();
+        local_time_reference();
         options_and_limits();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -112,6 +112,7 @@ struct Track {
 struct Frame {
     AdmSerialFrameHeader header;
     ExactSeconds start, duration;
+    bool local{}; // timeReference local
     std::optional<std::vector<Track>> transport;
     const XmlTreeNode* afe{};
 };
@@ -285,10 +286,11 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSeri
     if (const auto* reference = format->attribute("timeReference")) {
         const auto value = trim(*reference);
         if (value == "local")
-            unsupported(*format, "timeReference local is unsupported");
-        if (value != "total")
+            h.time_reference = AdmSerialTimeReference::local;
+        else if (value != "total")
             invalid(*format, "invalid timeReference");
     }
+    frame.local = h.time_reference == AdmSerialTimeReference::local;
     if (const auto* flow = format->attribute("flowID"))
         h.flow_id = std::string(trim(*flow));
     if (const auto* count = format->attribute("countToFull")) {
@@ -355,7 +357,15 @@ struct Block {
     std::string key;
     std::optional<ExactSeconds> rtime;
     XmlTreeNode node;
+    // Under timeReference local: the block start on the frame time base,
+    // frame start plus lstart. rtime and the rtime attribute follow from it
+    // for the programme and object clocks the block is bound to.
+    std::optional<ExactSeconds> frame_time;
 };
+
+bool earlier(const Block& a, const Block& b) {
+    return a.frame_time && b.frame_time ? *a.frame_time < *b.frame_time : a.rtime < b.rtime;
+}
 
 struct Channel {
     XmlTreeNode shell; // The channel without its blocks.
@@ -388,7 +398,73 @@ std::optional<ExactSeconds> node_time(const XmlTreeNode& node, std::string_view 
     return parse_source_time(trim(*text), false, version, limits, node.where).seconds;
 }
 
-Channel split_channel(XmlTreeNode node, const std::string& owner, const State& state, const XmlLimits& limits) {
+void set_attribute(XmlTreeNode& node, std::string_view name, std::string value) {
+    for (auto& [key, old] : node.attributes)
+        if (key == name) {
+            old = std::move(value);
+            return;
+        }
+    node.attributes.emplace_back(name, std::move(value));
+}
+
+// An ADM time in the long form a document carries. Fractions that are not
+// decimal use the S form, which needs BS.2076-2.
+std::string adm_time(const ExactSeconds& seconds, unsigned version, const XmlTreeNode& node) {
+    const auto whole = Integer(seconds.numerator() / seconds.denominator());
+    const auto hours = whole / 3600;
+    if (seconds < ExactSeconds{} || hours > 99)
+        unsupported(node, "block time outside the hh:mm:ss range");
+    const auto rest = seconds - ExactSeconds(whole);
+    Integer power = 100000;
+    unsigned digits = 5;
+    while (power % rest.denominator() != 0 && digits < 24) {
+        power *= 10;
+        ++digits;
+    }
+    const auto pad = [](const Integer& value, std::size_t width) {
+        auto text = value.str();
+        return std::string(width > text.size() ? width - text.size() : 0, '0') + text;
+    };
+    auto text = pad(hours, 2) + ":" + pad(whole / 60 % 60, 2) + ":" + pad(whole % 60, 2) + ".";
+    if (power % rest.denominator() == 0)
+        return text + pad(rest.numerator() * (power / rest.denominator()), digits);
+    if (version < 2)
+        unsupported(node, "a non-decimal block time needs BS.2076-2 or later");
+    const auto denominator = rest.denominator().str();
+    return text + pad(rest.numerator(), denominator.size()) + "S" + denominator;
+}
+
+// lstart and lduration accept the short forms of BS.2125-1 Table 18, and
+// lstart may be negative: a block that began before the frame.
+ExactSeconds frame_offset(std::string_view text, bool signed_value, const XmlLimits& limits,
+                          const XmlTreeNode& node) {
+    text = trim(text);
+    const bool negative = signed_value && text.starts_with('-');
+    if (negative)
+        text.remove_prefix(1);
+    const auto value = parse_source_time(text, text.find(':') == std::string_view::npos, frame_time_version,
+                                         limits, node.where)
+                           .seconds;
+    return negative ? -value : value;
+}
+
+// Renames an attribute in place, keeping the authored order, and returns the
+// old value. An empty name removes it.
+std::optional<std::string> take_attribute(XmlTreeNode& node, std::string_view name, std::string_view as = {}) {
+    const auto found = std::find_if(node.attributes.begin(), node.attributes.end(),
+                                    [&](const auto& a) { return a.first == name; });
+    if (found == node.attributes.end())
+        return std::nullopt;
+    auto value = std::move(found->second);
+    if (as.empty())
+        node.attributes.erase(found);
+    else
+        found->first = std::string(as);
+    return value;
+}
+
+Channel split_channel(XmlTreeNode node, const std::string& owner, const State& state, const Frame& frame,
+                      const XmlLimits& limits) {
     Channel channel;
     std::set<std::string> ids;
     auto children = std::move(node.children);
@@ -410,6 +486,13 @@ Channel split_channel(XmlTreeNode node, const std::string& owner, const State& s
                 invalid(child, "initializeBlock requires 0 or 1");
             const bool initial = value == "1";
             child.attributes.erase(flag);
+            if (initial && frame.local) {
+                // The initialiser has no duration (BS.2125-1 A1.4.9). Its
+                // time is that of the first block, as under total.
+                if (child.attribute("lduration"))
+                    invalid(child, "an initialization block cannot have lduration");
+                take_attribute(child, "lstart");
+            }
             if (initial) {
                 if (channel.initial)
                     invalid(child, "duplicate initialization block");
@@ -419,8 +502,24 @@ Channel split_channel(XmlTreeNode node, const std::string& owner, const State& s
         }
         if (id.ends_with("_00000000"))
             invalid(child, "zero block counter outside an initialization block");
-        auto start = node_time(child, "rtime", state.version(), limits);
-        channel.blocks.push_back({std::move(id), std::move(start), std::move(child)});
+        if (!frame.local) {
+            if (child.attribute("lstart") || child.attribute("lduration"))
+                invalid(child, "lstart and lduration require timeReference local");
+            auto start = node_time(child, "rtime", state.version(), limits);
+            channel.blocks.push_back({std::move(id), std::move(start), std::move(child), std::nullopt});
+            continue;
+        }
+        if (child.attribute("rtime") || child.attribute("duration"))
+            invalid(child, "timeReference local uses lstart and lduration in place of rtime and duration");
+        std::optional<ExactSeconds> start;
+        // rtime takes lstart's place; its value depends on the binding.
+        if (const auto lstart = take_attribute(child, "lstart", "rtime"))
+            start = frame.start + frame_offset(*lstart, true, limits, child);
+        if (const auto lduration = take_attribute(child, "lduration", "duration")) {
+            const auto length = frame_offset(*lduration, false, limits, child);
+            set_attribute(child, "duration", adm_time(length, state.version(), child));
+        }
+        channel.blocks.push_back({std::move(id), start, std::move(child), start});
     }
     channel.shell = std::move(node);
     return channel;
@@ -471,13 +570,12 @@ void apply(State& state, Frame& frame, const XmlLimits& limits) {
             if (!defined.insert(id).second)
                 invalid(child, "duplicate ADM ID " + id);
             if (child.local == "audioChannelFormat") {
-                auto incoming = split_channel(std::move(child), id, state, limits);
+                auto incoming = split_channel(std::move(child), id, state, frame, limits);
                 auto [it, inserted] = state.channels.try_emplace(id, std::move(incoming));
                 if (!inserted)
                     extend(it->second, std::move(incoming));
                 auto& blocks = it->second.blocks;
-                std::stable_sort(blocks.begin(), blocks.end(),
-                                 [](const Block& a, const Block& b) { return a.rtime < b.rtime; });
+                std::stable_sort(blocks.begin(), blocks.end(), earlier);
             } else {
                 state.elements.insert_or_assign(std::move(id), std::move(child));
             }
@@ -586,15 +684,6 @@ std::string block_id(std::string_view channel, std::size_t index) {
     return "AB_" + std::string(channel.substr(3, 8)) + "_" + counter;
 }
 
-void set_attribute(XmlTreeNode& node, std::string_view name, std::string value) {
-    for (auto& [key, old] : node.attributes)
-        if (key == name) {
-            old = std::move(value);
-            return;
-        }
-    node.attributes.emplace_back(name, std::move(value));
-}
-
 // The accumulated state as a standalone audioFormatExtended document. Blocks
 // are ordered by rtime and renumbered from one; an initialization block
 // becomes a zero-length predecessor of a channel's first block when nothing
@@ -691,6 +780,43 @@ Clocks channel_clocks(const BoundPresentation& presentation) {
     for (const auto& item : presentation.items)
         result[key(presentation.channels[item.channel_index].id)].insert(item.start);
     return result;
+}
+
+// Places blocks timed from their frame (timeReference local) on the clock of
+// the object that uses their channel: rtime = frame time - programme start -
+// object start. Each block keeps its frame time, so recomputing after a later
+// frame or a rebinding never applies an offset twice. A channel with frame
+// times on objects with different starts would need one rtime per object.
+bool localise(State& state, const ExactSeconds& programme_start, const Clocks& clocks) {
+    bool changed = false;
+    for (auto& [id, channel] : state.channels) {
+        const auto usage = clocks.find(id);
+        ExactSeconds object_start;
+        if (usage != clocks.end()) {
+            if (usage->second.size() > 1)
+                for (const auto& block : channel.blocks)
+                    if (block.frame_time)
+                        fail(AdmErrorKind::unsupported, AdmStage::timeline,
+                             "frame-relative blocks of " + id + " are used by objects with different starts",
+                             block.node.where);
+            object_start = *usage->second.begin();
+        }
+        for (auto& block : channel.blocks) {
+            if (!block.frame_time)
+                continue;
+            const auto rtime = *block.frame_time - programme_start - object_start;
+            if (rtime < ExactSeconds{})
+                fail(AdmErrorKind::invalid_data, AdmStage::timeline, "block starts before its object",
+                     block.node.where);
+            auto text = adm_time(rtime, state.version(), block.node);
+            if (const auto* old = block.node.attribute("rtime"); !old || *old != text) {
+                set_attribute(block.node, "rtime", std::move(text));
+                changed = true;
+            }
+            block.rtime = rtime;
+        }
+    }
+    return changed;
 }
 
 // Drop finished blocks, keeping the last one as a possible ramp predecessor.
@@ -817,6 +943,7 @@ struct AdmSerialReader::Impl {
     // The previous frame, for continuity.
     std::optional<std::uint64_t> counter;
     std::optional<std::string> flow;
+    AdmSerialTimeReference reference{};
     ExactSeconds end;
     ExactSeconds origin; // The previous frame's programme start.
     bool pushed{}; // A frame has been attempted, or the host requested a reset.
@@ -842,8 +969,8 @@ struct AdmSerialReader::Impl {
         tracks.clear();
     }
 
-    void compile(bool rebuild, const State* previous, std::uint64_t start, std::uint32_t count,
-                 const XmlTreeNode& root) {
+    void compile(bool rebuild, const State* previous, const ExactSeconds& programme_start, std::uint64_t start,
+                 std::uint32_t count, const XmlTreeNode& root) {
         const auto& limits = options.limits;
         const PcmFormat pcm{options.sample_rate, options.channels, 32, start + count, true, 0};
         const auto bind = [&](bool parse) {
@@ -864,8 +991,16 @@ struct AdmSerialReader::Impl {
                 fail(public_kind(error.kind), AdmStage::binding, error.what());
             }
         };
+        // Local block times need the object clocks of a binding. Start from
+        // the previous ones and bind again if the actual users differ.
+        if (rebuild)
+            localise(*state, programme_start, timeline ? channel_clocks(timeline->presentation()) : Clocks{});
         auto presentation = bind(rebuild);
-        const auto clocks = channel_clocks(presentation);
+        auto clocks = channel_clocks(presentation);
+        if (rebuild && localise(*state, programme_start, clocks)) {
+            presentation = bind(true);
+            clocks = channel_clocks(presentation);
+        }
         if (rebuild) {
             const ExactSeconds position(start, options.sample_rate);
             // Resolve actual channel users with the same binding as file ADM.
@@ -905,6 +1040,9 @@ struct AdmSerialReader::Impl {
         auto frame = read_frame(root, xml_limits, options);
         const auto& header = frame.header;
         const bool same_flow = counter && flow == header.flow_id;
+        // BS.2125-1 Table 9: timeReference is fixed for an entire flow.
+        if (same_flow && reference != header.time_reference)
+            invalid(root, "timeReference changes within a flow");
         const bool contiguous = same_flow && *counter + 1 == header.counter && end == frame.start;
         const bool continuous = state && contiguous;
         const bool complete = header.type != AdmSerialFrameType::intermediate;
@@ -942,7 +1080,7 @@ struct AdmSerialReader::Impl {
         result.header.sample_count = count;
         if (state) {
             const auto* history = previous && programme_start == origin ? &*previous : nullptr;
-            compile(rebuild, history, static_cast<std::uint64_t>(start), count, root);
+            compile(rebuild, history, programme_start, static_cast<std::uint64_t>(start), count, root);
             result.status = continuous || !pushed ? AdmSerialStatus::presented : AdmSerialStatus::resynchronised;
             waiting = false;
         } else {
@@ -958,6 +1096,7 @@ struct AdmSerialReader::Impl {
         pushed = true;
         counter = header.counter;
         flow = header.flow_id;
+        reference = header.time_reference;
         end = frame.start + frame.duration;
         start_sample = start;
         sample_count = count;
