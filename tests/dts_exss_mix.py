@@ -18,6 +18,7 @@ from dts_mp4_fixture import Track, pcm_track
 from fixtures.dts_embedded import asset, bits, multiplex, split
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
                               mix_au, stereo_mix, xll_parts)
+from fixtures.mix_resample import resample
 
 
 IDENTITY = ((61, 0), (0, 61))
@@ -89,22 +90,27 @@ class MixedAudio(unittest.TestCase):
         report, data = self.decode(units, mode='core')
         return frames(data, report['channels'])
 
-    def compare(self, units, expected, *, index=0, mask=3, ticks=512, rate=48000, percent=None, preroll=0):
+    def compare(self, units, expected, *, index=0, mask=3, ticks=512, rate=48000, percent=None, preroll=0,
+                resampled=False, relative=None):
         opts = ('--presentation', str(index))
         if percent is not None:
             opts += ('--mix-drc', str(percent))
         warmup = ('--preroll', str(preroll)) if preroll else ()
         report, data = self.decode(units, *opts, *warmup)
         self.assertEqual(report['backend_profile'], 'native_exss_mix')
+        # Voices on one clock keep the immediate, unconverted mix.
+        self.assertEqual(report.get('exss_resampled', False), resampled)
         self.assertEqual((report['presentation'], report['asset_index'], report['asset_mask']),
                          (index, (mask & -mask).bit_length() - 1, mask))
         self.assertEqual((report['sample_rate'], report['frames'], report['channels']),
                          (rate, ticks * (len(units) - preroll), len(expected[0])))
         decoded = frames(data, report['channels'])
         self.assertEqual(len(decoded), len(expected))
+        # A relative bound scales with the programme peak, for quiet fixtures.
+        delta = 2e-7 if relative is None else relative * max(abs(v) for f in expected for v in f)
         for i, (actual, reference) in enumerate(zip(decoded, expected)):
             for ch, (value, want) in enumerate(zip(actual, reference)):
-                self.assertAlmostEqual(value, want, delta=2e-7, msg=f'frame {i}, channel {ch}')
+                self.assertAlmostEqual(value, want, delta=delta, msg=f'frame {i}, channel {ch}')
         if len(units) > preroll + 1:
             _, primed = self.decode(units, *opts, '--preroll', str(preroll + 1))
             self.assertEqual(primed, data[ticks * report['channels'] * 4:])
@@ -638,6 +644,68 @@ class MixedAudio(unittest.TestCase):
                     report = self.compare(units, expected, rate=rate, ticks=ticks, preroll=1, percent=percent)
                     self.check_xll(report, 3)
                     self.check_drc(report, 3, percent=percent)
+
+    def test_resampled_voices(self):
+        # Same reference clock and duration, 48 and 96 kHz voices. The
+        # primary sets the output rate. The reference converts the whole
+        # programme offline with silence on both sides, so the decoder's
+        # one-AU hold, its drain and its seek history must all disappear.
+        data = (self.root / 'xll-96.dts').read_bytes()
+        size = len(data) // 3
+        high = [data[i:i + size] for i in range(0, len(data), size)]
+        parts = xll_parts(high, kind=17, buffered=False)
+        lossless = frames(self.decode([b''.join(high)], mode='xll')[1])
+        core = self.source(self.cores)
+        self.assertEqual((len(lossless), len(core)), (3072, 1536))
+        # Below -120 dB of the programme peak. Each case also checks the
+        # PCM after one more preroll AU, bit for bit.
+        bound = 1e-6
+        down, up = resample(lossless, 96000, 48000), resample(core, 48000, 96000)
+        for scaled in (False, True):
+            # A main scale ramp from unity to zero in AU 1 runs on the output clock.
+            control = [Direct(61 if not scaled or i == 0 else 0) for i in range(3)]
+            def main(n, ticks):
+                return max(0, min(1, 2 - n / ticks)) if scaled else 1
+            with self.subTest(primary=48000, scaled=scaled):
+                units = [mix_au(pair, (None, control[i]), rates=(48000, 96000))
+                         for i, pair in enumerate(zip(self.cores, parts))]
+                expected = [tuple(x * main(n, 512) + y for x, y in zip(a, b))
+                            for n, (a, b) in enumerate(zip(core, down))]
+                self.compare(units, expected, resampled=True, relative=bound)
+                self.compare(units, expected[512:], preroll=1, resampled=True, relative=bound)
+                self.compare(units, expected[1024:], preroll=2, resampled=True, relative=bound)
+            with self.subTest(primary=96000, scaled=scaled):
+                units = [mix_au(pair, (None, control[i]), rates=(96000, 48000))
+                         for i, pair in enumerate(zip(parts, self.cores))]
+                expected = [tuple(x * main(n, 1024) + y for x, y in zip(a, b))
+                            for n, (a, b) in enumerate(zip(lossless, up))]
+                self.compare(units, expected, rate=96000, ticks=1024, resampled=True, relative=bound)
+                self.compare(units, expected[1024:], rate=96000, ticks=1024, preroll=1, resampled=True,
+                             relative=bound)
+        # One AU is a complete programme. The drain alone delivers it.
+        units = [mix_au((self.cores[0], parts[0]), (None, Direct(61)), rates=(48000, 96000))]
+        expected = [tuple(x + y for x, y in zip(a, b))
+                    for a, b in zip(core[:512], resample(lossless[:1024], 96000, 48000))]
+        self.compare(units, expected, resampled=True, relative=bound)
+
+        # Other ratios and changing rates stay unsupported.
+        ma = hd(self.root / 'ma-192000.dts').samples[:3]
+        units = [mix_au(pair, (None, Direct(61)), rates=(48000, 192000))
+                 for pair in zip(self.cores, xll_parts(ma, buffered=False))]
+        self.decode(units, '--presentation', '0', reject=True)
+        # The same voice cannot change rate between AUs.
+        stereo = xll_parts([(self.root / 'xll-stereo.dts').read_bytes()], kind=17, buffered=False)
+        changed = [mix_au((self.cores[0], parts[0]), (None, Direct(61)), rates=(48000, 96000)),
+                   mix_au((self.cores[1], stereo[0]), (None, Direct(61)))]
+        self.decode(changed, '--presentation', '0', reject=True)
+        if args.cli:
+            # The C API reports no output delay, so it keeps rejecting the clock.
+            src, dst = self.root / 'resampled.dts', self.root / 'resampled.wav'
+            src.write_bytes(b''.join(mix_au((x, y), (None, Direct(61)), rates=(48000, 96000))
+                                     for x, y in zip(self.cores, parts)))
+            cmd = [args.cli, 'render', src, '--dts-native-mix', '--presentation', '0', '--target', '2.0',
+                   '--overwrite', '-o', dst]
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
 
     def test_express(self):
         path = self.root / 'express.dts'

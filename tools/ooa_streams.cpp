@@ -1184,6 +1184,41 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     unsigned max_core_aus{};
     unsigned drc_assets{}, drc_rev2{}, drc_custom{};
     unsigned xll_assets{}, core_mask{}, muted_mask{}, fade_in_mask{};
+    const auto consume = [&](DtsPcmResult& block) {
+        if constexpr (requires { decoder.drc_report(); }) {
+            const auto& report = decoder.drc_report();
+            drc_assets |= report.asset_mask;
+            drc_rev2 |= report.rev2_mask;
+            drc_custom |= report.custom_mask;
+            const auto& xll = decoder.xll_report();
+            xll_assets |= xll.asset_mask;
+            core_mask |= xll.core_mask;
+            muted_mask |= xll.muted_mask;
+            fade_in_mask |= xll.fade_in_mask;
+        }
+        if (!units) {
+            rate = block.sample_rate;
+            roles = block.speakers;
+            profile = block.profile;
+        } else if (rate != block.sample_rate || roles != block.speakers) {
+            fail(input.offset, "PCM format changed");
+        } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
+        if (block.standard_heights) {
+            if constexpr (requires { decoder.exss_core_aus(); }) heights += std::max(1u, decoder.exss_core_aus());
+            else ++heights;
+        }
+        if constexpr (requires { decoder.grouped_fallback_aus(); }) {
+            fallbacks += decoder.exss_core_aus() > 1 ? decoder.grouped_fallback_aus() : block.compatibility_fallback;
+        } else if (block.compatibility_fallback) ++fallbacks;
+        if constexpr (requires { decoder.muted(); decoder.fade_in(); }) {
+            if (decoder.muted()) ++xll_muted;
+            if (decoder.fade_in()) ++xll_faded;
+        }
+        write_pcm(output, block.pcm);
+        frames += block.frames;
+        if constexpr (requires { decoder.exss_core_aus(); }) units += std::max(1u, decoder.exss_core_aus());
+        else ++units;
+    };
     while (input.next()) {
         auto inspect = dts::inspect_programmes;
         if constexpr (requires { decoder.selection(); })
@@ -1218,41 +1253,23 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
             max_core_aus = std::max(max_core_aus, decoder.exss_core_aus());
             ++core_frames;
         }
+        // A resampled mix delivers each AU when the next one arrives.
+        if constexpr (requires { decoder.holding(); }) {
+            if (block.error.empty() && !block && decoder.holding()) {
+                input.advance(size);
+                continue;
+            }
+        }
         if (!block) fail(error_origin(), block.error);
-        if constexpr (requires { decoder.drc_report(); }) {
-            const auto& report = decoder.drc_report();
-            drc_assets |= report.asset_mask;
-            drc_rev2 |= report.rev2_mask;
-            drc_custom |= report.custom_mask;
-            const auto& xll = decoder.xll_report();
-            xll_assets |= xll.asset_mask;
-            core_mask |= xll.core_mask;
-            muted_mask |= xll.muted_mask;
-            fade_in_mask |= xll.fade_in_mask;
-        }
-        if (!units) {
-            rate = block.sample_rate;
-            roles = block.speakers;
-            profile = block.profile;
-        } else if (rate != block.sample_rate || roles != block.speakers) {
-            fail(input.offset, "PCM format changed");
-        } else if (profile != block.profile) profile = DtsPcmProfile::unknown;
-        if (block.standard_heights) {
-            if constexpr (requires { decoder.exss_core_aus(); }) heights += std::max(1u, decoder.exss_core_aus());
-            else ++heights;
-        }
-        if constexpr (requires { decoder.grouped_fallback_aus(); }) {
-            fallbacks += decoder.exss_core_aus() > 1 ? decoder.grouped_fallback_aus() : block.compatibility_fallback;
-        } else if (block.compatibility_fallback) ++fallbacks;
-        if constexpr (requires { decoder.muted(); decoder.fade_in(); }) {
-            if (decoder.muted()) ++xll_muted;
-            if (decoder.fade_in()) ++xll_faded;
-        }
-        write_pcm(output, block.pcm);
-        frames += block.frames;
-        if constexpr (requires { decoder.exss_core_aus(); }) units += std::max(1u, decoder.exss_core_aus());
-        else ++units;
+        consume(block);
         input.advance(size);
+    }
+    if constexpr (requires { decoder.finish(); }) {
+        if (decoder.holding()) {
+            auto block = decoder.finish();
+            if (!block.error.empty()) fail(input.offset, block.error);
+            if (block) consume(block);
+        }
     }
     if constexpr (requires { decoder.pending_core_aus(); })
         if (decoder.pending_core_aus()) fail(input.offset, "truncated_dts_exss_core");
@@ -1281,6 +1298,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
                 << R"(,"exss_xll":{"asset_mask":)" << xll_assets
                 << R"(,"core_mask":)" << core_mask << R"(,"muted_mask":)" << muted_mask
                 << R"(,"fade_in_mask":)" << fade_in_mask << '}';
+        if (decoder.resampling()) summary << R"(,"exss_resampled":true)";
     }
     if (preroll) summary << R"(,"preroll_units":)" << warmed;
     if constexpr (requires { decoder.muted(); decoder.fade_in(); })
@@ -1591,7 +1609,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_DTS_CORE
             else if (format == "dts-mix")
-                decode(input, output, dts::ExssMixDecoder{*presentation, mix_drc.value_or(100)}, preroll, summary,
+                decode(input, output, dts::ExssMixDecoder{*presentation, mix_drc.value_or(100), true}, preroll, summary,
                        "native_exss_mix");
             else if (native_core)
                 decode(input, output, dts::CoreDecoder{native->mode, coding, presentation}, preroll, summary, native->profile, joint);
