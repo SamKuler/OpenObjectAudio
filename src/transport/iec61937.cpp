@@ -202,17 +202,21 @@ Iec61937Result pack_iec61937_dts_core(std::span<const std::uint8_t> input) {
 }
 
 Iec61937Result iec::CompatibleCore::push(std::span<const std::uint8_t> input) {
-    auto unit = dts::inspect_programmes(input, true);
+    // The decoders' presentation path reads the same chain, so a programme
+    // number names the same compatible Core in every entry point.
+    auto unit = dts::inspect_exss_chain(input, true);
     if (!unit.error.empty()) return {unit.error, unit.byte_offset};
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != input.size())
         return {"expected one DTS access unit", unit.consumed_bytes};
     if (unit.has_hd()) {
         // TS 102 114 §7.5.2. Even a mixed programme designates one
         // backward-compatible asset. Its physical slot may change per AU.
+        // The highest directory defines the programmes. Its Core link and
+        // active mask already use logical IDs, 8 * substream + asset.
         const auto& hd = unit.hd;
         if (presentation >= hd.presentation_count) return {"DTS presentation unavailable", unit.exss_offset};
         const auto& p = hd.presentations[presentation];
-        if (!p.core_present || p.core_substream || (hd.static_fields && !(p.asset_masks[0] & (1u << p.core_asset))))
+        if (!p.core_present || (hd.static_fields && !(p.asset_masks[0] & (1u << p.core_asset))))
             return {"DTS presentation has no available compatible Core", unit.exss_offset};
         if (auto error = dts::ExssSelection::select_asset(unit, input, p.core_asset); !error.empty()) {
             const auto assets = std::span(hd.assets).first(hd.asset_count);

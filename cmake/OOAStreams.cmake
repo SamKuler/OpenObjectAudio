@@ -340,7 +340,7 @@ if(BUILD_TESTING)
     add_test(NAME ooa.transport_delivery COMMAND ooa_transport_delivery_tests)
     add_test(NAME ooa.transport_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/transport_cli.py" $<TARGET_FILE:ooa_streams>
-        $<TARGET_FILE:ooa_hdmi> $<TARGET_FILE:ooa_dts_host_fixture>)
+        $<TARGET_FILE:ooa_hdmi> $<TARGET_FILE:ooa_dts_host_fixture> $<TARGET_FILE:ooa_transport_host_tests>)
     add_test(NAME ooa.streams_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/streams_cli.py" $<TARGET_FILE:ooa_streams>
         $<TARGET_FILE:ooa_dts_host_fixture> StreamFiles)

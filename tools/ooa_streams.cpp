@@ -963,7 +963,9 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
         } else if (uhd) {
             size = static_cast<std::uint32_t>(input.uhd_size(framer));
         } else {
-            const auto inspect = presentation ? dts::inspect_programmes : inspect_dts_access_unit;
+            // Compatible Core extraction selects a programme across the
+            // whole ExSS chain. Type IV still carries a single ExSS 0.
+            const auto inspect = presentation ? dts::inspect_exss_chain : inspect_dts_access_unit;
             size = static_cast<std::uint32_t>(input.parse(inspect).consumed_bytes);
         }
         if (uhd) emit([&] { return api.push_sequence(handle, input.view().data(), size, &sequence); }, sequence);
