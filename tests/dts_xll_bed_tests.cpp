@@ -2,6 +2,7 @@
 #include "../src/dts/xll_bed.hpp"
 #include "fixtures/dts_audio.hpp"
 #include "fixtures/dts_mode1.hpp"
+#include "fixtures/dts_xll_standalone.hpp"
 
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
@@ -394,6 +395,129 @@ void replacement_sets() {
     CHECK(!dts::XllBedDecoder{}.decode(packet({a, b}, 2)));
 }
 
+// Replacement versions carrying parallel matrices. Only the selected
+// version's coefficients and scale enter the inverse downmix, including
+// the gain of the following surround set and any Core reference.
+void replacement_matrices() {
+    namespace alt = standalone::alternate;
+    const auto expect = [](const DtsPcmResult& bed, bool version, unsigned au, std::span<const int> reference = {}) {
+        CHECK(bed && bed.channels == 6 && bed.frames == 512 && bed.sample_rate == 48000);
+        const std::array roles{front_left, front_right, centre, lfe, surround_left, surround_right};
+        constexpr unsigned coded[]{0, 1, 2, 5, 3, 4};
+        CHECK(std::ranges::equal(bed.speakers, roles));
+        for (unsigned i = 0; i < 512; ++i) {
+            const unsigned t = i + 1000 * au;
+            for (unsigned c = 0; c < 6; ++c) {
+                int expected = alt::original(coded[c], version, t);
+                if (c == 0 && !reference.empty()) expected += reference[i];
+                CHECK(bed.pcm[6 * i + c] * (c < 3 ? 0x1p23 : 0x1p15) == expected);
+            }
+        }
+    };
+    const auto packet = [](bool version, unsigned au) { return wrap_xll(alt::frame(version, au), 6, 24); };
+
+    // A, B, B, A through one reader, then a cold start on B.
+    dts::XllBedDecoder reader;
+    for (unsigned au = 0; au < 4; ++au) {
+        const bool version = au == 1 || au == 2;
+        const auto data = packet(version, au);
+        const auto unit = inspect_dts_access_unit(data, true);
+        CHECK(unit.status == DtsProbeStatus::frame_ready);
+        CHECK(unit.asset().xll.direct_speaker_mask == 0x3f && unit.asset().xll.inactive_sets == (version ? 2 : 4));
+        expect(reader.decode(data), version, au);
+    }
+    expect(dts::XllBedDecoder{}.decode(packet(true, 2)), true, 2);
+
+    // NAVI keeps a segment for the inactive version. Its audio is never
+    // decoded, so damaging its first segment leaves the output unchanged.
+    for (bool version : {false, true}) {
+        auto data = packet(version, 5);
+        const auto unit = inspect_dts_access_unit(data, true);
+        const auto& frame = unit.asset().xll;
+        std::size_t offset = frame.navi_offset + frame.navi_bytes;
+        for (unsigned wire = 0; wire < (version ? 1u : 2u); ++wire)
+            offset += 1u + (unsigned{data.at(frame.navi_offset + 2 * wire)} << 8 | data.at(frame.navi_offset + 2 * wire + 1));
+        data.at(offset) ^= 0xff;
+        expect(dts::XllBedDecoder{}.decode(data), version, 5);
+    }
+
+    // A Core difference on L is scaled by the inverse of the selected
+    // version's scale: 2 for the -3 dB version A, 92682/65536 for B.
+    for (bool version : {false, true}) {
+        // The Core prefix only routes the asset. Its decoded planes are
+        // replaced by a synthetic reference.
+        auto data = core(192, true, 3);
+        const auto exss_part = wrap_xll(alt::frame(version, 6, true), 6, 24, true);
+        data.insert(data.end(), exss_part.begin(), exss_part.end());
+        auto unit = inspect_dts_access_unit(data, true);
+        CHECK(unit.status == DtsProbeStatus::frame_ready && unit.asset().xll.has_core_residual);
+        std::vector<dts::CorePlane> core{{front_left, std::vector<std::int32_t>(512)}};
+        std::vector<int> reference(512);
+        for (unsigned i = 0; i < 512; ++i) {
+            const int input = (i % 3 ? 1 : -1) * static_cast<int>(1000 + 37 * i);
+            core[0].samples[i] = input;
+            reference[i] = version ? alt::fold(92682, input, 16) : 2 * input;
+        }
+        dts::XllBedDecoder bed;
+        std::span<const std::uint8_t> exss(data);
+        exss = exss.subspan(unit.exss_offset);
+        CHECK(bed.select(unit, exss).empty());
+        expect(bed.decode_selected(unit, exss, core), version, 6, reference);
+    }
+
+    const auto custom = [](std::initializer_list<Set> sets, unsigned channels = 6, unsigned groups = 0) {
+        Bytes body;
+        append_sets(body, sets, 24);
+        while ((14 + body.size()) % 4) body.push_back(0);
+        return wrap_xll(xll_frame(body, static_cast<unsigned>(sets.size())), channels, 24, false, true, 512, true, groups);
+    };
+    const auto rejected = [](const Bytes& data) {
+        const auto unit = inspect_dts_access_unit(data, true);
+        CHECK(unit.status != DtsProbeStatus::frame_ready || !unit.asset().xll.direct_speaker_mask);
+        const auto result = dts::XllBedDecoder{}.decode(data);
+        CHECK(!result && result.pcm.empty() && result.speakers.empty());
+    };
+    static constexpr unsigned centre_a[]{473, 473, 473, 473};
+    static constexpr unsigned centre_b[]{497, 241, 497, 0};
+    static constexpr unsigned surround[]{473, 497, 0, 0, 473, 0, 241, 0};
+    const Set front{2, 0, 6};
+    const Set rear{.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = surround, .storage = 16, .parallel = true};
+    const auto version = [](std::span<const unsigned> matrix, unsigned first, bool active, bool parallel = true) {
+        return Set{.channels = 1, .first_channel = first, .mask = 1, .matrix = matrix,
+                   .parallel = parallel, .replacement = 1, .active = active};
+    };
+    // The custom builder codes plain ramps, so the folds are not undone
+    // exactly. The selection itself must still be accepted.
+    CHECK(dts::XllBedDecoder{}.decode(custom({front, version(centre_a, 2, true), version(centre_b, 6, false), rear})));
+    // Conflicting or missing selections and a version with another position.
+    rejected(custom({front, version(centre_a, 2, true), version(centre_b, 6, true), rear}));
+    rejected(custom({front, version(centre_a, 2, false), version(centre_b, 6, false), rear}));
+    auto moved = version(centre_b, 6, false);
+    moved.mask = 0x20;
+    rejected(custom({front, version(centre_a, 2, true), moved, rear}));
+    // A reserved magnitude or a short matrix in the unselected version.
+    // With three codes, its enable bit and mask are read from the wrong place.
+    static constexpr unsigned reserved[]{497, 241, 497, 255};
+    rejected(custom({front, version(centre_a, 2, true), version(reserved, 6, false), rear}));
+    static constexpr unsigned short_matrix[]{497, 241, 497};
+    rejected(custom({front, version(centre_a, 2, true), version(short_matrix, 6, false), rear}));
+    // Hierarchical rows also cover earlier supplementary channels, so the
+    // surround row count would depend on which version is counted.
+    static constexpr unsigned rows[]{473, 497, 0, 0, 473, 0, 241, 0, 473, 0, 0, 0};
+    const Set nested{.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = rows, .storage = 16};
+    rejected(custom({front, version(centre_a, 2, false, false), version(centre_b, 6, true, false), nested}));
+    // Versions of a primary set change the number of parallel targets.
+    const auto pair = [](unsigned first, bool active) {
+        return Set{.channels = 2, .first_channel = first, .mask = 6, .primary = true, .replacement = 1, .active = active};
+    };
+    const Set fold{.channels = 1, .first_channel = 2, .mask = 1, .matrix = centre_a, .parallel = true};
+    const auto primary_versions = custom({pair(0, true), pair(7, false), fold}, 3, 3);
+    rejected(primary_versions);
+    // Without the matrix, the same primary versions remain direct.
+    const Set plain{.channels = 1, .first_channel = 2, .mask = 1};
+    CHECK(dts::XllBedDecoder{}.decode(custom({pair(0, true), pair(7, false), plain}, 3, 3)));
+}
+
 void core_residuals() {
     for (bool small : {true, false}) {
         const auto tail = small ? mode1::tail(1, 0, 58, mode1::Mapping::five_one)
@@ -418,5 +542,6 @@ int main() {
     d4_bed();
     hierarchical_mix();
     replacement_sets();
+    replacement_matrices();
     core_residuals();
 }

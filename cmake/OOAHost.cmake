@@ -515,6 +515,13 @@ if(BUILD_TESTING AND ooa_dts_hra_enabled)
     add_test(NAME ooa.dts_exss_mix COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/dts_exss_mix.py" ${ooa_exss_args})
 endif()
+if(BUILD_TESTING AND TARGET ooa_streams)
+    # Replacement versions with downmix matrices in standalone XLL. Unlike
+    # ooa.dts_mix_sets, this case needs no HRA tables.
+    add_test(NAME ooa.dts_mix_sets_standalone COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/dts_mix_sets.py" $<TARGET_FILE:ooa_streams>
+        $<TARGET_FILE:ooa_dts_host_fixture> StandaloneMatrices)
+endif()
 
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS

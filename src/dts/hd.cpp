@@ -76,7 +76,7 @@ struct XllSpeakerMap {
     unsigned mask{}, groups{}, selected{};
     std::array<unsigned, 4> speakers{};
     dts::xll::MappingPrefix previous{};
-    bool complete{true}, coefficients{};
+    bool complete{true}, coefficients{}, primary_versions{}, hierarchical_matrix{};
 
     void add(BitReader& bits, unsigned channels, const DtsXllFrame& frame, Bytes following,
              unsigned group, bool active) {
@@ -96,6 +96,8 @@ struct XllSpeakerMap {
             return;
         }
         coefficients |= mapping->coefficients;
+        primary_versions |= group && mapping->primary;
+        hierarchical_matrix |= !mapping->primary && mapping->hierarchical && mapping->coefficients;
         if (group) {
             auto& roles = speakers[group];
             if (roles && roles != mapping->speakers) complete = false;
@@ -161,9 +163,13 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         }
         offset += size;
     }
-    // The direct replacement profile has one selected version per
-    // group and no matrix whose dimensions depend on alternatives.
-    if (mapping.complete && mapping.groups == mapping.selected && !(mapping.groups && mapping.coefficients)) {
+    // The direct replacement profile has one selected version per group.
+    // Every matrix must have the same dimensions whichever versions are
+    // selected: a Lo/Ro or parallel matrix counts only primary channels,
+    // so versions may replace supplementary sets only. A hierarchical
+    // matrix also counts earlier supplementary channels.
+    if (mapping.complete && mapping.groups == mapping.selected &&
+        !(mapping.groups && mapping.coefficients && (mapping.primary_versions || mapping.hierarchical_matrix))) {
         xll.direct_speaker_mask = mapping.mask;
         xll.has_core_residual = selected_residual;
     }
