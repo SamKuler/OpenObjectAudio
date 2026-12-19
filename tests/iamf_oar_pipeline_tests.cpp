@@ -358,6 +358,84 @@ void test_stream_to_loudspeakers_and_ears() {
     }
 }
 
+
+// A 9.1.6 element (expanded_layout_stream() of fixtures/iamf_stream.hpp)
+// rendered to OAR's 9.1.6 target: each coded channel's impulse reaches the
+// output of its loudspeaker alone, at its own time and sign, scaled by the
+// element's -6 dB mix gain: OAR takes the element as its 9.1.6 input, whose
+// channel order is the order libiamf delivers. Rendered to 7.1.4, liboar's
+// own conversion keeps the channels 7.1.4 has and folds FL/FR (+-60 degrees)
+// into the front and side pairs and TpSiL/TpSiR into the top front and top
+// rear pairs, each at -3 dB; every output is that sum, sample by sample.
+// The binaural target takes the element too; a Stereo-S element (expanded
+// code 1) has no OAR input.
+void test_expanded_916_renders_to_its_loudspeakers() {
+    using R = SpeakerRole;
+    std::vector<IamfElementInfo> elements;
+    const auto frames = decode(expanded_layout_stream(8, 9, 7), elements);
+    CHECK(frames.size() == 2 && elements.size() == 1 && elements[0].loudspeaker_layout == 15u &&
+          elements[0].expanded_loudspeaker_layout == 8u);
+    struct Feed {
+        unsigned coded;
+        double weight;
+    };
+    const double half = std::sqrt(0.5);
+    // Coded channels feeding each output role.
+    const std::vector<std::pair<R, std::vector<Feed>>> full{
+        {R::front_left, {{0, 1}}},       {R::front_right, {{1, 1}}},      {R::wide_left, {{2, 1}}},
+        {R::wide_right, {{3, 1}}},       {R::side_left, {{4, 1}}},        {R::side_right, {{5, 1}}},
+        {R::rear_left, {{6, 1}}},        {R::rear_right, {{7, 1}}},       {R::top_front_left, {{8, 1}}},
+        {R::top_front_right, {{9, 1}}},  {R::top_side_left, {{10, 1}}},   {R::top_side_right, {{11, 1}}},
+        {R::top_rear_left, {{12, 1}}},   {R::top_rear_right, {{13, 1}}},  {R::centre, {{14, 1}}},
+        {R::lfe, {{15, 1}}}};
+    const std::vector<std::pair<R, std::vector<Feed>>> folded{
+        {R::front_left, {{0, 1}, {2, half}}},       {R::front_right, {{1, 1}, {3, half}}},
+        {R::centre, {{14, 1}}},                      {R::lfe, {{15, 1}}},
+        {R::side_left, {{4, 1}, {2, half}}},        {R::side_right, {{5, 1}, {3, half}}},
+        {R::rear_left, {{6, 1}}},                    {R::rear_right, {{7, 1}}},
+        {R::top_front_left, {{8, 1}, {10, half}}},  {R::top_front_right, {{9, 1}, {11, half}}},
+        {R::top_rear_left, {{12, 1}, {10, half}}},  {R::top_rear_right, {{13, 1}, {11, half}}}};
+    const double gain = std::pow(10.0, -6.0 / 20);
+    for (const auto& [target, feeds] :
+         {std::pair{OarTarget::surround_9_1_6, full}, std::pair{OarTarget::surround_7_1_4, folded}}) {
+        OarDiagnostic d;
+        auto r = OarRenderer::create({target, 48000, frame}, elements, d);
+        CHECK(r && r->delay_samples() == 0 && r->channels().size() == feeds.size());
+        const auto all = render_all(*r, frames);
+        for (std::size_t k = 0; k < feeds.size(); ++k) {
+            const auto& channel = r->channels()[k];
+            CHECK(channel.speaker && all[k].size() == 2 * frame);
+            const auto feed = std::ranges::find(feeds, channel.speaker->role, [](const auto& f) { return f.first; });
+            CHECK(feed != feeds.end());
+            const auto& inputs = feed->second;
+            for (unsigned u = 0; u < 2; ++u)
+                for (unsigned n = 0; n < frame; ++n) {
+                    double expected = 0;
+                    for (const auto& f : inputs)
+                        if (n == expanded_impulse_at(f.coded, u)) expected += f.weight * expanded_impulse(f.coded) * gain;
+                    CHECK(std::abs(all[k][u * frame + n] - expected) < 1e-6);
+                }
+        }
+    }
+    // liboar's binaural renderer takes the same 9.1.6 input.
+    OarDiagnostic d;
+    auto ears = OarRenderer::create({OarTarget::binaural, 48000, frame}, elements, d);
+    CHECK(ears);
+    for (const auto& ear : render_all(*ears, frames)) {
+        double energy = 0;
+        for (float v : ear) {
+            CHECK(std::isfinite(v));
+            energy += double(v) * v;
+        }
+        CHECK(energy > 1e-4);
+    }
+    // Other expanded layouts have no OAR input here: Stereo-S (expanded code 1).
+    const auto subset = expanded_layout_stream(1, 1, 1);
+    CHECK(decode(subset, elements).size() == 2 && elements[0].expanded_loudspeaker_layout == 1u);
+    CHECK(!OarRenderer::create({OarTarget::surround_7_1_4, 48000, frame}, elements, d) &&
+          d.status == OarStatus::unsupported && d.element_id == 20u);
+}
+
 #ifdef OOA_TEST_EAR_RENDERER
 // The same IAMF scenes, bound to scene frames and rendered by libear, against
 // OAR. Speaker energies per direction are printed for the validation record;
@@ -619,6 +697,7 @@ int main() {
         test_position_clock_steps_at_the_converted_sample();
         test_bezier_gain_and_cartesian_path();
         test_rates_render();
+        test_expanded_916_renders_to_its_loudspeakers();
 #ifdef OOA_TEST_EAR_RENDERER
         test_oar_against_libear();
         test_scene_paths_render_like_stepped_positions();

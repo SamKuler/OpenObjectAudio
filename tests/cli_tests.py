@@ -1746,6 +1746,48 @@ class IamfFileTests(unittest.TestCase):
             for c in (0, 1, 2, 3, 5, 9, 10, 11, 12, 13, 14, 15):
                 self.assertEqual(planes[c][n], 0)
 
+    def test_expanded_9_1_6_element_is_named_and_reaches_its_loudspeakers(self):
+        """IAMF's expanded loudspeaker layout 8 (9.1.6): each coded channel c an impulse at sample
+        3 + 7c + u of unit u, (4096 + 1024c) / 32768 in size and negative for odd c, at -6 dB."""
+        source = self.work / "expanded916.iamf"
+        subprocess.run([fixture, "iamf-expanded", source, "8", "9", "7"], check=True)
+        rows = self.lines(self.run_cli("inspect", source))
+        element, = [r for r in rows if r["type"] == "audio_element"]
+        self.assertEqual((element["channels"], element["layers"], element["layer_layouts"], element["loudspeaker_layout"],
+                          element["expanded_loudspeaker_layout"]), (16, 1, [15], 15, 8))
+        configuration, = [r for r in rows if r["type"] == "configuration"]
+        self.assertEqual((configuration["elements"][0]["loudspeaker_layout"],
+                          configuration["elements"][0]["expanded_loudspeaker_layout"]), (15, 8))
+        self.assertEqual([u["binding"] for u in rows if u["type"] == "unit"], ["bound", "bound"])
+        output = self.work / "expanded916.wav"
+        self.run_cli("render", source, "--target", "9.1.6", "-o", output)
+        # The 9.1.6 outputs are the element's planes one to one, in liboar's order of the coded channels.
+        coded = (2, 3, 14, 15, 6, 7, 0, 1, 4, 5, 8, 9, 12, 13, 10, 11)
+        gain = 10 ** (-6 / 20)
+        planes = self.planes(output, 16)
+        self.assertEqual(len(planes[0]), 2 * 480)
+        for o, c in enumerate(coded):
+            impulse = (-1 if c % 2 else 1) * (4096 + 1024 * c) / 32768
+            for u in range(2):
+                for n in range(480):
+                    expected = impulse * gain if n == 3 + 7 * c + u else 0
+                    self.assertAlmostEqual(planes[o][u * 480 + n], expected, delta=1e-6)
+        # Stereo-S (expanded code 1) decodes but names no loudspeakers, so neither binds nor renders.
+        stereo_s = self.work / "stereo-s.iamf"
+        subprocess.run([fixture, "iamf-expanded", stereo_s, "1", "1", "1"], check=True)
+        rows = self.lines(self.run_cli("inspect", stereo_s))
+        element, = [r for r in rows if r["type"] == "audio_element"]
+        self.assertEqual((element["loudspeaker_layout"], element["expanded_loudspeaker_layout"]), (15, 1))
+        units = [u for u in rows if u["type"] == "unit"]
+        self.assertEqual(len(units), 2)
+        for unit in units:
+            self.assertEqual(unit["binding"], "expanded loudspeaker layout 1 has no named loudspeakers in the scene model")
+        refused = self.work / "stereo-s.wav"
+        call = self.run_cli("render", stereo_s, "--target", "7.1.4", "-o", refused, code=1)
+        diagnostic = [json.loads(l) for l in call.stderr.splitlines() if l.startswith(b"{")][-1]
+        self.assertEqual((diagnostic["operation"], diagnostic["element_id"]), ("renderer_create", 20))
+        self.assertFalse(refused.exists())
+
     def test_binaural_output_runs_the_tail_past_the_trimmed_end(self):
         output, rows = self.render(2, "binaural")
         segment = next(r for r in rows if r["type"] == "segment")

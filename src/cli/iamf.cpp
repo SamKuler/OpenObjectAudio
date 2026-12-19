@@ -218,6 +218,7 @@ bool same_elements(const std::vector<IamfElementInfo> &a, const std::vector<Iamf
     return std::ranges::equal(a, b, [](const IamfElementInfo &x, const IamfElementInfo &y) {
         return x.id == y.id && x.type == y.type && x.channels == y.channels && x.sample_rate == y.sample_rate &&
                x.samples_per_frame == y.samples_per_frame && x.loudspeaker_layout == y.loudspeaker_layout &&
+               x.expanded_loudspeaker_layout == y.expanded_loudspeaker_layout &&
                x.sub_mix == y.sub_mix && x.headphones_rendering_mode == y.headphones_rendering_mode &&
                x.binaural_filter_profile == y.binaural_filter_profile &&
                x.mix_gain_parameter_id == y.mix_gain_parameter_id &&
@@ -313,7 +314,8 @@ object element_row(const IamfElementDescriptor &e, const IamfDescriptors &all) {
             {"channels", e.channels},
             {"layers", e.type == IamfElementType::channel_based ? value(e.layers) : value(nullptr)},
             {"layer_layouts", e.type == IamfElementType::channel_based ? value(std::move(layer_layouts)) : value(nullptr)},
-            {"loudspeaker_layout", optional(e.loudspeaker_layout)}};
+            {"loudspeaker_layout", optional(e.loudspeaker_layout)},
+            {"expanded_loudspeaker_layout", optional(e.expanded_loudspeaker_layout)}};
 }
 object presentation_row(const IamfPresentationDescriptor &p, const Catalogue &catalogue) {
     array sub_mixes;
@@ -735,6 +737,7 @@ void iamf_consume(const IamfRequest &request) {
                                               {"samples_per_frame", e.samples_per_frame},
                                               {"sub_mix", e.sub_mix},
                                               {"loudspeaker_layout", optional(e.loudspeaker_layout)},
+                                              {"expanded_loudspeaker_layout", optional(e.expanded_loudspeaker_layout)},
                                               {"headphones_rendering_mode", e.headphones_rendering_mode},
                                               {"binaural_filter_profile", e.binaural_filter_profile},
                                               {"mix_gain_parameter_id", e.mix_gain_parameter_id},

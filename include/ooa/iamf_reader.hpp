@@ -50,6 +50,7 @@ struct IamfElementInfo {
     std::uint32_t sample_rate{};
     std::uint32_t samples_per_frame{};
     std::optional<std::uint32_t> loudspeaker_layout; // IAMF code, channel elements.
+    std::optional<std::uint32_t> expanded_loudspeaker_layout; // With loudspeaker_layout 15.
     std::uint32_t sub_mix{};
     std::uint32_t headphones_rendering_mode{};
     std::uint32_t binaural_filter_profile{};
@@ -164,6 +165,7 @@ struct IamfElementDescriptor {
     std::uint32_t layers{};                          // Channel elements: scalable layers.
     std::optional<std::uint32_t> loudspeaker_layout; // Channel elements: the highest layer's IAMF code.
     std::vector<std::uint32_t> layer_layouts;        // Channel elements: each layer's IAMF code, the first first.
+    std::optional<std::uint32_t> expanded_loudspeaker_layout; // A first layer of layout 15: its expanded code.
 };
 
 struct IamfLabel {

@@ -135,6 +135,14 @@ std::optional<std::uint32_t> aac_lc_sample_rate(std::span<const std::uint8_t> by
 
 } // namespace
 
+// Channels of the expanded_loudspeaker_layout codes 0 to 19 (IAMF v2.0.0
+// section 3.6.2); 20 to 255 are reserved.
+std::optional<std::uint32_t> iamf_expanded_layout_channels(std::uint32_t code) {
+    constexpr std::uint8_t channels[]{1, 2, 2, 2, 2, 2, 4, 3, 16, 2, 2, 2, 6, 24, 2, 3, 17, 4, 1, 5};
+    if (code < std::size(channels)) return channels[code];
+    return std::nullopt;
+}
+
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload) {
     Cursor c(payload);
     IamfCodecDescriptor codec;
@@ -203,13 +211,25 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
         if (!c.u8(layers)) return std::nullopt;
         e.layers = layers >> 5;
         for (std::uint32_t k = 0; k < e.layers; ++k) {
-            std::uint32_t head{}, substreams{}, coupled{}, ignored{};
+            std::uint32_t head{}, substreams{}, coupled{}, ignored{}, expanded{};
             if (!c.u8(head) || !c.u8(substreams) || !c.u8(coupled)) return std::nullopt;
             e.loudspeaker_layout = head >> 4;
             e.layer_layouts.push_back(head >> 4);
             e.channels += substreams + coupled;
             if (head & 0x08 && (!c.u8(ignored) || !c.skip(2))) return std::nullopt; // output_gain_flags, output_gain
-            if (head >> 4 == 15 && !c.u8(ignored)) return std::nullopt;            // expanded_loudspeaker_layout
+            // expanded_loudspeaker_layout follows layout 15 in the first layer only.
+            if (k > 0 || head >> 4 != 15) continue;
+            if (!c.u8(expanded)) return std::nullopt;
+            e.expanded_loudspeaker_layout = expanded;
+            // libiamf sizes its buffers by the layout and does not compare
+            // the coded channels with it: refused here, before libiamf sees
+            // the element. A reserved code is left to presentation_precheck().
+            const auto known = iamf_expanded_layout_channels(expanded);
+            if (e.layers == 1 && known && (substreams != count || substreams + coupled != *known))
+                return invalid("expanded loudspeaker layout " + std::to_string(expanded) + " has " +
+                               std::to_string(*known) + " channels, the element codes " +
+                               std::to_string(substreams + coupled) + " in " + std::to_string(substreams) +
+                               " of its " + std::to_string(count) + " substreams");
         }
     } else if (type == 1) { // ambisonics_config: mono or projection, output_channel_count first
         std::uint64_t mode{};
@@ -452,6 +472,17 @@ std::optional<IamfDiagnostic> iamf_detail::presentation_precheck(const IamfDescr
                               e->id);
             if (e->type == IamfElementType::channel_based && e->layers == 0)
                 return refuse(IamfStage::obu, IamfStatus::invalid_data, "channel element without layers", e->id);
+            if (e->type == IamfElementType::channel_based && e->layers > 1 &&
+                std::ranges::find(e->layer_layouts, 15u) != e->layer_layouts.end())
+                return refuse(IamfStage::element, IamfStatus::unsupported,
+                              "an expanded loudspeaker layout in a scalable channel element: IAMF allows it only "
+                              "as the single layer",
+                              e->id);
+            if (e->expanded_loudspeaker_layout && !iamf_expanded_layout_channels(*e->expanded_loudspeaker_layout))
+                return refuse(IamfStage::element, IamfStatus::unsupported,
+                              "expanded loudspeaker layout " + std::to_string(*e->expanded_loudspeaker_layout) +
+                                  " is reserved in IAMF v2.0.0",
+                              e->id);
         }
     }
     // The profile's rules for the presentation itself: with two codec configs

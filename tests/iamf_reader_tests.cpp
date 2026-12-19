@@ -965,6 +965,116 @@ void test_rejected_input() {
     CHECK(playback.stage == IamfStage::obu && playback.status == IamfStatus::unsupported);
 }
 
+
+// Plane `plane` of a decoded unit holds coded channel c's impulse alone.
+// The impulses of expanded_layout_stream() (fixtures/iamf_stream.hpp).
+void check_impulse_plane(const SignalPlane& plane, unsigned c, unsigned u) {
+    CHECK(plane.samples.size() == frame);
+    for (unsigned n = 0; n < frame; ++n)
+        CHECK(plane.samples[n] == (n == expanded_impulse_at(c, u) ? expanded_impulse(c) : 0.0f));
+}
+
+// 9.1.6 (expanded code 8) codes its channels as IAMF orders substreams
+// (section 3.6.2.3): FLc/FRc, FL/FR, SiL/SiR, BL/BR, TpFL/TpFR, TpSiL/TpSiR,
+// TpBL/TpBR, then FC and LFE1, nine substreams seven of them pairs. libiamf
+// delivers them in liboar's 9.1.6 order (FL, FR, FC, LFE1, BL, BR, FLc, FRc,
+// SiL, SiR, TpFL, TpFR, TpBL, TpBR, TpSiL, TpSiR), and the element binds as a
+// bed of those loudspeakers with its mix gain. The descriptors record the
+// expanded code; the element carries code 15, not libiamf's own number.
+// Other expanded codes deliver their PCM without a scene; a reserved code
+// and coded channels that differ from the layout are refused before
+// decoding (iamf_scalable_tests: an expanded layer in a scalable element).
+void test_expanded_layouts() {
+    using enum SpeakerRole;
+    // Coded channel of each delivered plane.
+    const std::vector<unsigned> coded{2, 3, 14, 15, 6, 7, 0, 1, 4, 5, 8, 9, 12, 13, 10, 11};
+    const std::vector<SpeakerRole> roles{wide_left,      wide_right,      centre,         lfe,
+                                         rear_left,      rear_right,      front_left,     front_right,
+                                         side_left,      side_right,      top_front_left, top_front_right,
+                                         top_rear_left,  top_rear_right,  top_side_left,  top_side_right};
+    const auto bytes = expanded_layout_stream(8, 9, 7);
+    {
+        IamfDescriptors descriptors;
+        IamfDiagnostic d;
+        CHECK(describe_iamf(bytes, true, descriptors, d) == IamfStatus::ok && descriptors.elements.size() == 1);
+        const auto& e = descriptors.elements[0];
+        CHECK(e.channels == 16 && e.layers == 1 && e.loudspeaker_layout == 15u && e.layer_layouts == std::vector{15u} &&
+              e.expanded_loudspeaker_layout == 8u);
+    }
+    for (const std::size_t chunk : {std::size_t(0), std::size_t(1000000)}) {
+        IamfReader reader;
+        const auto result = decode(reader, bytes, chunk);
+        CHECK(result.size() == 2 && reader.elements().size() == 1);
+        const auto& info = reader.elements()[0];
+        CHECK(info.channels == 16 && info.loudspeaker_layout == 15u && info.expanded_loudspeaker_layout == 8u);
+        for (const auto& f : result) {
+            const auto& planes = element(f, 20).planes;
+            CHECK(planes.size() == 16);
+            for (unsigned k = 0; k < 16; ++k) {
+                CHECK(planes[k].id == iamf_signal_id(20, k));
+                check_impulse_plane(planes[k], coded[k], f.unit);
+            }
+            CHECK(f.scene && !f.binding_error);
+            const auto& data = f.scene->data();
+            CHECK(data.elements.size() == 1 && data.elements[0].id == iamf_element_id(20, 0) && data.planes.size() == 16);
+            const auto& bed = std::get<DirectSpeakers>(data.elements[0].content);
+            CHECK(bed.layout.size() == 16 && bed.signals.size() == 16);
+            for (unsigned k = 0; k < 16; ++k)
+                CHECK(bed.layout[k].role == roles[k] && !bed.layout[k].position && bed.signals[k] == iamf_signal_id(20, k));
+            CHECK(bed.iamf_gains.size() == 1 && bed.iamf_gains[0].size() == 1 &&
+                  bed.iamf_gains[0][0].gain_db.start == -6);
+        }
+    }
+    // Subset layouts: the PCM in libiamf's order, no named bed.
+    struct Subset {
+        unsigned expanded, substreams, coupled;
+        std::vector<unsigned> coded;
+    };
+    for (const auto& s : std::vector<Subset>{{0, 1, 0, {0}},           // LFE
+                                             {1, 1, 1, {0, 1}},        // Stereo-S
+                                             {7, 2, 1, {0, 1, 2}},     // 3.0ch
+                                             {12, 3, 3, {0, 1, 4, 5, 2, 3}}}) { // Top-6ch
+        const auto result = decode(expanded_layout_stream(s.expanded, s.substreams, s.coupled));
+        CHECK(result.size() == 2);
+        for (const auto& f : result) {
+            const auto& planes = element(f, 20).planes;
+            CHECK(planes.size() == s.coded.size());
+            for (unsigned k = 0; k < planes.size(); ++k) check_impulse_plane(planes[k], s.coded[k], f.unit);
+            CHECK(!f.scene && f.binding_error && f.binding_error->status == IamfStatus::unsupported &&
+                  f.binding_error->message ==
+                      "expanded loudspeaker layout " + std::to_string(s.expanded) +
+                          " has no named loudspeakers in the scene model");
+        }
+    }
+    // Coded channels that differ from 9.1.6: one substream fewer (LFE1
+    // missing), one more, and a layer that codes fewer substreams than the
+    // element lists. libiamf would fill the missing channel with silence or
+    // overrun its buffers.
+    for (const auto& [substreams, coupled, listed, message] :
+         std::vector<std::tuple<unsigned, unsigned, unsigned, std::string>>{
+             {8, 7, 8, "expanded loudspeaker layout 8 has 16 channels, the element codes 15 in 8 of its 8 substreams"},
+             {10, 7, 10, "expanded loudspeaker layout 8 has 16 channels, the element codes 17 in 10 of its 10 substreams"},
+             {9, 7, 10, "expanded loudspeaker layout 8 has 16 channels, the element codes 16 in 9 of its 10 substreams"}}) {
+        const auto bad = expanded_layout_stream(8, substreams, coupled, listed);
+        const auto d = rejection(bad);
+        CHECK(d.stage == IamfStage::obu && d.status == IamfStatus::invalid_data && d.element_id == 20u &&
+              d.message == message);
+        IamfDescriptors descriptors;
+        IamfDiagnostic described;
+        CHECK(describe_iamf(bad, true, descriptors, described) == IamfStatus::invalid_data &&
+              described.message == message);
+    }
+    // Reserved expanded codes.
+    for (const unsigned code : {20u, 255u}) {
+        const auto bad = expanded_layout_stream(code, 9, 7);
+        const auto d = rejection(bad);
+        CHECK(d.stage == IamfStage::element && d.status == IamfStatus::unsupported && d.element_id == 20u &&
+              d.message == "expanded loudspeaker layout " + std::to_string(code) + " is reserved in IAMF v2.0.0");
+        const auto support = iamf_presentation_support(bad);
+        CHECK(support && support->message == d.message);
+    }
+}
+
 // The stream of mixed_presentations(): presentation 1 plain LPCM, 2 to 5 an
 // element in a codec IAMF does not define, a layered element and two codec configs the profile's limits
 // rule out beside the first, one at 44.1 kHz and one with 960-sample frames
@@ -1233,6 +1343,7 @@ int main() {
         test_parameter_times_and_scene_binding();
         test_parameter_clock_conversion();
         test_named_beds();
+        test_expanded_layouts();
         test_substream_trims();
         test_ambisonics();
         test_sample_rates();

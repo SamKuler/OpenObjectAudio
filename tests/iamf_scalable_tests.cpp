@@ -290,6 +290,40 @@ void mono_base_layer() {
     }
 }
 
+// Layout 15 is valid only as the single layer of a channel element (IAMF
+// section 3.6.2; its expanded_loudspeaker_layout byte follows the first
+// layer alone). As the first or the second of two layers it is refused for
+// the presentation before decoding, while the descriptors still read both
+// layers.
+void expanded_layer_is_refused() {
+    using namespace iamf_fixture;
+    for (const auto& layers : std::vector<std::vector<ChannelLayer>>{
+             {{.layout = 15, .substreams = 1, .coupled = 1, .expanded = 1}, {.layout = 2, .substreams = 3, .coupled = 1}},
+             {{.layout = 1, .substreams = 1, .coupled = 1}, {.layout = 15, .substreams = 3, .coupled = 1}}}) {
+        Bytes bytes;
+        append(bytes, ia_sequence_header());
+        append(bytes, lpcm_codec_config(1, sc::frame));
+        append(bytes, layered_channel_element(20, 1, {0, 1, 2, 3}, layers));
+        append(bytes, mix_presentation_obu(100, 48000, {{20, 31, 0, {}, {}}}, 32));
+        append(bytes, obu(temporal_delimiter, {}));
+        const std::string message =
+            "an expanded loudspeaker layout in a scalable channel element: IAMF allows it only as the single layer";
+        IamfReader reader;
+        auto status = reader.push(bytes);
+        if (status == IamfStatus::ok || status == IamfStatus::need_input) status = reader.finish();
+        CHECK(status == IamfStatus::unsupported && reader.diagnostic().stage == IamfStage::element &&
+              reader.diagnostic().element_id == 20u && reader.diagnostic().message == message);
+        const auto support = iamf_presentation_support(bytes);
+        CHECK(support && support->message == message);
+        IamfDescriptors descriptors;
+        IamfDiagnostic described;
+        CHECK(describe_iamf(bytes, true, descriptors, described) == IamfStatus::ok);
+        const auto& e = descriptors.elements.at(0);
+        CHECK(e.layers == 2 && e.layer_layouts == (std::vector{layers[0].layout, layers[1].layout}) &&
+              e.channels == 6 && e.expanded_loudspeaker_layout.has_value() == (layers[0].layout == 15));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -298,6 +332,7 @@ int main() {
         layer_selection_uses_layout_components();
         recon_gain_smooths_the_demixed_channels();
         mono_base_layer();
+        expanded_layer_is_refused();
     } catch (const std::exception& error) {
         std::cerr << "iamf scalable test failed: " << error.what() << '\n';
         return 1;

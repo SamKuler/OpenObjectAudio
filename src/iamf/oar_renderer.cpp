@@ -82,12 +82,15 @@ Layout layout(OarTarget target) {
     return {ck_oar_layout_none, {}};
 }
 
-// IAMF loudspeaker_layout codes 0..8 (IAMF v2.0.0 section 3.6.2) and their OAR inputs.
-std::optional<oar_layout_t> input_layout(std::uint32_t code) {
+// IAMF loudspeaker_layout codes 0..8 (IAMF v2.0.0 section 3.6.2), and code
+// 15 with expanded code 8 (9.1.6), and their OAR inputs. libiamf delivers
+// 9.1.6 in liboar's 9.1.6 channel order.
+std::optional<oar_layout_t> input_layout(std::uint32_t code, std::optional<std::uint32_t> expanded) {
     constexpr oar_layout_t layouts[]{ck_oar_layout_mono, ck_oar_layout_stereo, ck_oar_layout_51,
                                      ck_oar_layout_512,  ck_oar_layout_514,    ck_oar_layout_71,
                                      ck_oar_layout_712,  ck_oar_layout_714,    ck_oar_layout_312};
     if (code < std::size(layouts)) return layouts[code];
+    if (code == 15 && expanded == 8u) return ck_oar_layout_916;
     return std::nullopt;
 }
 
@@ -198,7 +201,9 @@ struct OarRenderer::State {
                     return fail(OarStatus::unsupported, "scene element channel count", 0, e.id);
                 ec.sbc.order = static_cast<oar_hoa_t>(order);
             } else {
-                const auto in = e.loudspeaker_layout ? input_layout(*e.loudspeaker_layout) : std::nullopt;
+                const auto in = e.loudspeaker_layout
+                                    ? input_layout(*e.loudspeaker_layout, e.expanded_loudspeaker_layout)
+                                    : std::nullopt;
                 if (!in) return fail(OarStatus::unsupported, "channel element layout", 0, e.id);
                 ec.type = ck_channel_based;
                 ec.cbc.layout = *in;

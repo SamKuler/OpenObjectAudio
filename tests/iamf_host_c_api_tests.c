@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // ABI 1.5 through ooa.h alone: the IAMF descriptor catalogue, and the IAMF tracks
-// of a plain and a fragmented MP4 file fed to the IAMF reader as a host would.
+// of a plain and a fragmented MP4 file fed to the IAMF reader as a host would;
+// a 9.1.6 element of IAMF's expanded loudspeaker layouts read and rendered.
 #include <ooa/ooa.h>
 
 #include <stdio.h>
@@ -454,6 +455,102 @@ static void test_not_mp4(const bytes* raw) {
     CHECK(api.iamf_mp4_open(&input, &file, NULL) == OOA_INVALID_ARGUMENT && !file);
 }
 
+/* A 9.1.6 element (IAMF loudspeaker_layout 15, expanded_loudspeaker_layout 8)
+   of nine substreams, its sixteen coded channels each one impulse per frame at
+   its own sample (3 + 7c + u), of its own size and of alternating sign
+   (iamf_host_c_api_fixture). A host sees code 15 in the catalogue and the
+   frame, the signals in the order of the 9.1.6 loudspeakers liboar takes
+   (FL, FR, FC, LFE1, BL, BR, FLc, FRc, SiL, SiR, TpFL, TpFR, TpBL, TpBR, TpSiL,
+   TpSiR), a bound bed of those roles, and OAR's 9.1.6 target puts each
+   impulse on the output of its role at the element's -6 dB. */
+static float impulse(uint32_t c) { return (float)((c % 2 ? -1 : 1) * (4096 + 1024 * (int)c)) / 32768.0f; }
+
+static void test_expanded_916(void) {
+    static const uint32_t coded[16] = {2, 3, 14, 15, 6, 7, 0, 1, 4, 5, 8, 9, 12, 13, 10, 11};
+    static const uint32_t roles[16] = {
+        OOA_WIDE_LEFT,      OOA_WIDE_RIGHT,      OOA_CENTRE,        OOA_LFE,
+        OOA_REAR_LEFT,      OOA_REAR_RIGHT,      OOA_FRONT_LEFT,    OOA_FRONT_RIGHT,
+        OOA_SIDE_LEFT,      OOA_SIDE_RIGHT,      OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
+        OOA_TOP_REAR_LEFT,  OOA_TOP_REAR_RIGHT,  OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT};
+    bytes source = load("expanded916.iamf");
+    ooa_iamf_catalogue* c = catalogue(&source, source.size, 1, OOA_OK);
+    ooa_iamf_audio_element_view element = INIT(ooa_iamf_audio_element_view);
+    CHECK(api.iamf_audio_element(c, 0, &element) == OOA_OK);
+    CHECK(element.id == 20 && element.type == OOA_IAMF_CHANNEL && element.channels == 16 && element.layers == 1);
+    CHECK(element.loudspeaker_layout_known && element.loudspeaker_layout == 15 && element.substream_count == 9);
+    ooa_iamf_presentation_view presentation = INIT(ooa_iamf_presentation_view);
+    CHECK(api.iamf_presentation(c, 0, &presentation) == OOA_OK && presentation.support == OOA_OK);
+    api.iamf_catalogue_release(c);
+
+    ooa_iamf_reader* reader = reader_at(0);
+    const uint8_t* data = source.data;
+    uint64_t size = source.size;
+    ooa_frame* frames[2] = {NULL, NULL};
+    uint32_t count = 0;
+    while (count < 2) {
+        if (size) {
+            uint32_t consumed = 0;
+            const ooa_status s = api.iamf_reader_push(reader, data, size > 4096 ? 4096 : (uint32_t)size, &consumed);
+            CHECK(s == OOA_OK || s == OOA_NEED_INPUT || s == OOA_NEED_OUTPUT);
+            data += consumed;
+            size -= consumed;
+        } else {
+            const ooa_status s = api.iamf_reader_finish(reader);
+            CHECK(s == OOA_OK || s == OOA_END);
+        }
+        while (count < 2 && api.iamf_reader_receive(reader, &frames[count]) == OOA_OK) ++count;
+    }
+    for (uint32_t u = 0; u < 2; ++u) {
+        ooa_iamf_frame_view native = INIT(ooa_iamf_frame_view);
+        CHECK(api.iamf_frame(frames[u], &native) == OOA_OK && native.element_count == 1 && native.binding_status == OOA_OK);
+        ooa_iamf_element_view view = INIT(ooa_iamf_element_view);
+        CHECK(api.iamf_element(frames[u], 0, &view) == OOA_OK);
+        CHECK(view.element_id == 20 && view.type == OOA_IAMF_CHANNEL && view.signal_count == 16);
+        CHECK(view.loudspeaker_layout_known && view.loudspeaker_layout == 15);
+        ooa_element_view bed = INIT(ooa_element_view);
+        CHECK(api.frame_element(frames[u], 0, &bed) == OOA_OK);
+        CHECK(bed.kind == OOA_DIRECT_SPEAKERS && bed.signal_count == 16 && bed.speakers.count == 16);
+        for (uint32_t k = 0; k < 16; ++k) {
+            const ooa_speaker* speaker = (const ooa_speaker*)((const uint8_t*)bed.speakers.data + k * bed.speakers.stride);
+            CHECK(speaker->role == roles[k] && !speaker->position_known);
+            ooa_signal_view signal = INIT(ooa_signal_view);
+            CHECK(api.frame_signal(frames[u], view.first_signal + k, &signal) == OOA_OK);
+            CHECK(signal.signal_id == bed.signal_ids[k] && signal.sample_count == frame);
+            for (uint32_t n = 0; n < frame; ++n)
+                CHECK(signal.samples[n * signal.sample_stride] == (n == 3 + 7 * coded[k] + u ? impulse(coded[k]) : 0.0f));
+        }
+    }
+
+    const ooa_oar_config config = {.struct_size = sizeof(config), .target = OOA_9_1_6};
+    ooa_renderer* renderer = NULL;
+    CHECK(api.oar_create(&config, frames[0], &renderer, NULL) == OOA_OK && renderer);
+    ooa_oar_info info = INIT(ooa_oar_info);
+    CHECK(api.oar_info(renderer, &info) == OOA_OK && info.channel_count == 16 && !info.delay_samples);
+    float pcm[16][frame], *planes[16];
+    for (uint32_t k = 0; k < 16; ++k) planes[k] = pcm[k];
+    const ooa_audio_buffer buffer = {sizeof(buffer), 16, frame, planes, NULL};
+    const float gain = 0.501187234f; /* -6 dB */
+    for (uint32_t u = 0; u < 2; ++u) {
+        ooa_render_result result = INIT(ooa_render_result);
+        CHECK(api.renderer_process(renderer, frames[u], &buffer, &result) == OOA_OK && result.output_frames == frame);
+        for (uint32_t o = 0; o < 16; ++o) {
+            ooa_oar_channel_view channel = INIT(ooa_oar_channel_view);
+            CHECK(api.oar_channel(renderer, o, &channel) == OOA_OK && channel.speaker_known);
+            uint32_t k = 0;
+            while (k < 16 && roles[k] != channel.speaker.role) ++k;
+            CHECK(k < 16);
+            for (uint32_t n = 0; n < frame; ++n) {
+                const float expected = n == 3 + 7 * coded[k] + u ? impulse(coded[k]) * gain : 0.0f;
+                CHECK(pcm[o][n] - expected < 1e-6f && expected - pcm[o][n] < 1e-6f);
+            }
+        }
+    }
+    api.renderer_destroy(renderer);
+    for (uint32_t u = 0; u < 2; ++u) api.frame_release(frames[u]);
+    api.iamf_reader_destroy(reader);
+    free(source.data);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && strlen(argv[1]) < sizeof(directory));
     strcpy(directory, argv[1]);
@@ -484,6 +581,7 @@ int main(int argc, char** argv) {
     test_mp4("fragmented.mp4", 0, 1, &raw, &whole);
     test_sample_entries(&whole);
     test_scalable_layers();
+    test_expanded_916();
     test_plain_tracks();
     test_corrupt_mp4();
     test_unreadable_tracks();

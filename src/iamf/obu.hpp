@@ -154,6 +154,10 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
 // drop the presentation; iamf_presentation_support() gives both answers.
 std::optional<IamfDiagnostic> presentation_precheck(const IamfDescriptors& descriptors, std::uint32_t id);
 
+// The channel count of an expanded_loudspeaker_layout code (IAMF v2.0.0
+// section 3.6.2), or nothing for a reserved code.
+std::optional<std::uint32_t> iamf_expanded_layout_channels(std::uint32_t code);
+
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload);
 std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload,
                                                         DescriptorStep* detail = nullptr);

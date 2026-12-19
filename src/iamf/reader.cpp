@@ -36,9 +36,13 @@ IamfAnimation animation(std::uint32_t value) {
 // order (L, R, C, LFE, surrounds, then the top layer). 5.1's Ls/Rs are the
 // surround pair of BS.2051 system B; 7.1's Lss/Rss and Lrs/Rrs the side and
 // rear pairs of system I; Ltr/Rtr (5.1.4) and Ltb/Rtb (7.1.4) the top rear
-// pairs of systems D and J. Binaural (9) and the expanded layouts (15) are
-// not named beds here.
-std::optional<std::vector<SpeakerRole>> bed_roles(std::uint32_t code) {
+// pairs of systems D and J. Of the expanded layouts (15), 9.1.6 (expanded
+// code 8, IAMF section 3.6.2) is named too, again in libiamf's order, which
+// is liboar's 9.1.6 input order: FL/FR at +-60 degrees are the wide pair,
+// FLc/FRc at +-30 the front pair, BL/BR the rear pair, the top layer front,
+// back, then side (ITU-R BS.2051 system H). Binaural (9) and the other
+// expanded layouts are not named beds here.
+std::optional<std::vector<SpeakerRole>> bed_roles(std::uint32_t code, std::optional<std::uint32_t> expanded) {
     using enum SpeakerRole;
     const std::vector<SpeakerRole> five{front_left, front_right, centre, lfe, surround_left, surround_right};
     const std::vector<SpeakerRole> seven{front_left, front_right, centre, lfe, side_left, side_right, rear_left, rear_right};
@@ -56,6 +60,11 @@ std::optional<std::vector<SpeakerRole>> bed_roles(std::uint32_t code) {
     case 6: return with(seven, {top_front_left, top_front_right});
     case 7: return with(seven, {top_front_left, top_front_right, top_rear_left, top_rear_right});
     case 8: return std::vector{front_left, front_right, centre, lfe, top_front_left, top_front_right};
+    case 15:
+        if (expanded != 8u) return std::nullopt;
+        return std::vector{wide_left,      wide_right,      centre,        lfe,           rear_left,     rear_right,
+                           front_left,     front_right,     side_left,     side_right,    top_front_left,
+                           top_front_right, top_rear_left,  top_rear_right, top_side_left, top_side_right};
     default: return std::nullopt;
     }
 }
@@ -164,7 +173,13 @@ struct IamfReader::State {
             info.channels = e.channels;
             info.sample_rate = e.sampling_rate;
             info.samples_per_frame = e.samples_per_frame;
-            if (e.loudspeaker_layout >= 0) info.loudspeaker_layout = static_cast<std::uint32_t>(e.loudspeaker_layout);
+            // libiamf numbers an expanded layout 16 plus its expanded code.
+            if (e.loudspeaker_layout >= 16) {
+                info.loudspeaker_layout = 15;
+                info.expanded_loudspeaker_layout = static_cast<std::uint32_t>(e.loudspeaker_layout - 16);
+            } else if (e.loudspeaker_layout >= 0) {
+                info.loudspeaker_layout = static_cast<std::uint32_t>(e.loudspeaker_layout);
+            }
             info.sub_mix = e.sub_mix_index;
             info.headphones_rendering_mode = e.headphones_rendering_mode;
             info.binaural_filter_profile = e.binaural_filter_profile;
@@ -426,10 +441,15 @@ struct IamfReader::State {
                 continue;
             }
             if (info.type == IamfElementType::channel_based) {
-                const auto roles = info.loudspeaker_layout ? bed_roles(*info.loudspeaker_layout) : std::nullopt;
+                const auto roles = info.loudspeaker_layout
+                                       ? bed_roles(*info.loudspeaker_layout, info.expanded_loudspeaker_layout)
+                                       : std::nullopt;
                 if (!roles)
-                    return refuse("channel layout " +
-                                      (info.loudspeaker_layout ? std::to_string(*info.loudspeaker_layout) : "unknown") +
+                    return refuse((info.expanded_loudspeaker_layout
+                                       ? "expanded loudspeaker layout " + std::to_string(*info.expanded_loudspeaker_layout)
+                                       : "channel layout " + (info.loudspeaker_layout
+                                                                  ? std::to_string(*info.loudspeaker_layout)
+                                                                  : std::string("unknown"))) +
                                       " has no named loudspeakers in the scene model",
                                   info.id);
                 if (roles->size() != e.planes.size()) return refuse("channel count differs from the layout", info.id);

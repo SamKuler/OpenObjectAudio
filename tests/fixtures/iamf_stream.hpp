@@ -114,7 +114,8 @@ inline Bytes lpcm_codec_config(unsigned id, unsigned samples_per_frame, unsigned
 // loudspeaker_layout code, the substreams this layer adds and how many of
 // them are coupled pairs; output_gain_flags (b5 L, b4 R, b3 Ls, b2 Rs, b1 Ltf,
 // b0 Rtf) with output_gain in Q7.8 dB when any flag is set; and
-// recon_gain_is_present_flag.
+// recon_gain_is_present_flag. Layout 15 (expanded) in the first layer is
+// followed by the expanded_loudspeaker_layout byte, after any output gain.
 struct ChannelLayer {
     unsigned layout{};
     unsigned substreams{};
@@ -122,6 +123,7 @@ struct ChannelLayer {
     unsigned output_gain_flags{};
     std::int16_t output_gain_q78{};
     bool recon_gain{};
+    unsigned expanded{};
 };
 
 // The DEMIXING parameter definition of a scalable channel element, and the
@@ -165,6 +167,7 @@ inline Bytes layered_channel_element(unsigned id, unsigned codec, const std::vec
     }
     p.push_back(static_cast<std::uint8_t>(layers.size() << 5));
     for (const auto& layer : layers) {
+        const bool first = &layer == &layers.front();
         p.push_back(static_cast<std::uint8_t>(layer.layout << 4 | (layer.output_gain_flags ? 0x08 : 0) |
                                               (layer.recon_gain ? 0x04 : 0)));
         p.push_back(static_cast<std::uint8_t>(layer.substreams));
@@ -173,6 +176,7 @@ inline Bytes layered_channel_element(unsigned id, unsigned codec, const std::vec
             p.push_back(static_cast<std::uint8_t>(layer.output_gain_flags << 2));
             be16(p, static_cast<std::uint16_t>(layer.output_gain_q78));
         }
+        if (first && layer.layout == 15) p.push_back(static_cast<std::uint8_t>(layer.expanded));
     }
     return obu(audio_element, p);
 }
@@ -625,6 +629,53 @@ inline RateStream rate_stream(std::uint32_t rate, unsigned units, unsigned sampl
         append(s, audio_frame_obu(1, frame({1, 2})));
     }
     return r;
+}
+
+// A channel element of loudspeaker_layout 15 with expanded_loudspeaker_layout
+// `expanded` (IAMF section 3.6.2), ID 20, in mix presentation 100 at -6 dB
+// (mix gain parameter 31, output mix gain 32), two units of `frame` samples:
+// `substreams` LPCM substreams, the first `coupled` of them pairs, listed
+// `listed` times in the element (the layer's count by default). Coded channel
+// c carries one impulse per unit u, at sample expanded_impulse_at(c, u), of
+// expanded_impulse(c): every channel at its own time, with its own magnitude
+// and the opposite polarity of its neighbours. 9.1.6 (expanded code 8) codes
+// its sixteen channels in nine substreams, seven of them pairs (FLc/FRc,
+// FL/FR, SiL/SiR, BL/BR, TpFL/TpFR, TpSiL/TpSiR, TpBL/TpBR, FC, LFE1).
+inline unsigned expanded_impulse_at(unsigned c, unsigned u) { return 3 + 7 * c + u; }
+inline std::int16_t expanded_impulse_lpcm(unsigned c) {
+    const int magnitude = 4096 + 1024 * int(c);
+    return static_cast<std::int16_t>(c % 2 ? -magnitude : magnitude);
+}
+inline float expanded_impulse(unsigned c) { return float(expanded_impulse_lpcm(c)) / 32768.0f; }
+
+inline Bytes expanded_layout_stream(unsigned expanded, unsigned substreams, unsigned coupled,
+                                    std::optional<unsigned> listed = {}, unsigned frame = 480) {
+    std::vector<unsigned> ids(listed.value_or(substreams));
+    for (unsigned i = 0; i < ids.size(); ++i) ids[i] = i;
+    Bytes bytes;
+    append(bytes, ia_sequence_header());
+    append(bytes, lpcm_codec_config(1, frame));
+    ChannelLayer layer;
+    layer.layout = 15;
+    layer.substreams = substreams;
+    layer.coupled = coupled;
+    layer.expanded = expanded;
+    append(bytes, layered_channel_element(20, 1, ids, {layer}));
+    append(bytes, mix_presentation_obu(100, 48000, {{20, 31, -6 * 256, {}, {}}}, 32));
+    for (unsigned u = 0; u < 2; ++u) {
+        append(bytes, obu(temporal_delimiter, {}));
+        unsigned channel = 0;
+        for (unsigned i = 0; i < ids.size(); ++i) {
+            const unsigned width = i < coupled ? 2 : 1;
+            std::vector<std::int16_t> pcm(width * frame);
+            for (unsigned w = 0; w < width; ++w)
+                if (expanded_impulse_at(channel + w, u) < frame)
+                    pcm[width * expanded_impulse_at(channel + w, u) + w] = expanded_impulse_lpcm(channel + w);
+            append(bytes, lpcm_frame(i, pcm));
+            channel += width;
+        }
+    }
+    return bytes;
 }
 
 } // namespace iamf_fixture

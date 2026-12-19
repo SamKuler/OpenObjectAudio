@@ -361,6 +361,17 @@ int main(int argc, char **argv) {
                                                         static_cast<std::streamsize>(bytes.size()));
         return 0;
     }
+    if (mode == "iamf-expanded") {
+        // iamf-expanded OUT CODE SUBSTREAMS COUPLED: one element of IAMF's expanded loudspeaker layout
+        // CODE, each coded channel an impulse of its own time, size and sign (expanded_layout_stream).
+        if (argc != 6) return 2;
+        const auto bytes = iamf_fixture::expanded_layout_stream(static_cast<unsigned>(std::stoul(argv[3])),
+                                                                static_cast<unsigned>(std::stoul(argv[4])),
+                                                                static_cast<unsigned>(std::stoul(argv[5])));
+        std::ofstream(argv[2], std::ios::binary).write(reinterpret_cast<const char *>(bytes.data()),
+                                                        static_cast<std::streamsize>(bytes.size()));
+        return 0;
+    }
     if (mode == "iamf-presentations") {
         // iamf-presentations OUT [mp4 | fragmented | leading | tracks | stz2 | entries | entries-bed]:
         // the raw IA sequence, or the same descriptors and units as an IAMF track; leading puts a
