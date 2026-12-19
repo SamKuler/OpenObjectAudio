@@ -16,7 +16,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corpus_manifest  # noqa: E402  (shared provenance checks)
 
-TOOL_VERSION = "1"
+TOOL_VERSION = "2"
 SCHEMA_VERSION = 1
 CHUNK_FRAMES = 1 << 15
 PCM = 1
@@ -24,7 +24,10 @@ IEEE_FLOAT = 3
 EXTENSIBLE = 0xFFFE
 FLOAT_SUBFORMAT = bytes.fromhex("0300000000001000800000aa00389b71")
 PCM_SUBFORMAT = bytes.fromhex("0100000000001000800000aa00389b71")
-REFERENCE_KINDS = ("regression", "independent")
+# regression: an earlier output of this implementation; independent: a separately
+# encoded source or an independent computation; final_mix: another product's final
+# output for one named target, whose conclusions hold only for that target.
+REFERENCE_KINDS = ("regression", "independent", "final_mix")
 # WAVE_FORMAT_EXTENSIBLE channel-mask bits and the speaker names the ooa CLI reports for
 # those positions. Channels take the set bits in increasing order.
 MASK_SPEAKERS = {0x1: "front_left", 0x2: "front_right", 0x4: "centre", 0x8: "lfe", 0x10: "rear_left",
@@ -126,6 +129,15 @@ class FloatWave:
             raise WaveError("data chunk ends inside a sample frame")
         self.frames = self.data_bytes // block_align
         self.remaining = self.data_bytes
+
+    def skip(self, frames: int) -> None:
+        """Drops the first frames frames, so later reads and frames start after them."""
+        while frames > 0:
+            data = self.read(min(frames, CHUNK_FRAMES))
+            if not data:
+                break
+            frames -= len(data) // (4 * self.channels)
+        self.frames = self.remaining // (self.sample_bytes * self.channels)
 
     def read(self, frames: int) -> bytes:
         """Up to frames frames as little-endian float32 bytes."""
@@ -392,6 +404,14 @@ def validate(document: object) -> list[dict]:
                     f"{name}: segment reference must name exactly one of wav (a path) or asset (a corpus id)")
             require(reference.get("kind") in REFERENCE_KINDS,
                     f"{name}: reference kind must be one of {', '.join(REFERENCE_KINDS)}")
+            target = reference.get("target")
+            if reference["kind"] == "final_mix":
+                require(isinstance(target, str) and target.strip(),
+                        f"{name}: a final_mix reference must name its target output")
+            else:
+                require(target is None, f"{name}: only a final_mix reference names a target output")
+            require(type(reference.get("offset_frames", 0)) is int and reference.get("offset_frames", 0) >= 0,
+                    f"{name}: reference offset_frames must be a nonnegative integer")
             pcm = segment.get("pcm")
             require(isinstance(pcm, dict) and pcm.get("mode") in ("exact", "tolerance"),
                     f"{name}: pcm mode must be exact or tolerance")
@@ -418,30 +438,38 @@ def local_file(base: Path, relative: str) -> Path:
     return path if path.is_absolute() else base / path
 
 
-def pin_reference(segment: dict, base: Path, work: Path, assets: dict) -> dict:
+def pin_reference(segment: dict, base: Path, work: Path, assets: dict, captures: dict | None = None) -> dict:
     """Fixes a reference's identity before the CLI runs. It must already exist and
     must lie outside the work directory, where this run writes its outputs. A
     reference named by corpus asset was checked against the corpus manifest."""
     reference = segment["reference"]
+    captures = captures or {}
+    capture = None
     if "asset" in reference:
         if reference["asset"] not in assets:
             raise ManifestError(f"unknown corpus asset {reference['asset']}")
         path = assets[reference["asset"]].resolve()
+        capture = captures.get(reference["asset"])
     else:
         path = local_file(base, reference["wav"]).resolve()
     if path.is_relative_to(work.resolve()):
         return {"path": path, "failure": "reference_inside_work"}
     if not path.is_file():
         return {"path": path, "failure": "missing_reference"}
-    return {"path": path, "sha256": sha256(path)}
+    return {"path": path, "sha256": sha256(path), "capture": capture}
 
 
 def check_segment(expected: dict, produced: dict | None, directory: Path, pinned: dict) -> dict:
     result = {"file": produced.get("file") if produced else None,
               "reference": {"kind": expected["reference"]["kind"], "wav": expected["reference"].get("wav"),
-                            "asset": expected["reference"].get("asset"), "pinned_sha256": pinned["sha256"]},
+                            "asset": expected["reference"].get("asset"), "pinned_sha256": pinned["sha256"],
+                            "offset_frames": expected["reference"].get("offset_frames", 0)},
               "failures": []}
     failures = result["failures"]
+    if "target" in expected["reference"]:
+        result["reference"]["target"] = expected["reference"]["target"]
+    if pinned.get("capture") is not None:
+        result["reference"]["capture"] = pinned["capture"]
     if produced is None:
         failures.append("missing_segment")
         return result
@@ -472,6 +500,9 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
             failures.append("reference_changed")
             return result
         with FloatWave(output) as actual, FloatWave(reference_path) as reference:
+            # A declared offset drops the reference's leading frames, e.g. a decoder's
+            # start delay recorded with the asset; it is reported, never inferred.
+            reference.skip(expected["reference"].get("offset_frames", 0))
             declared = len(expected.get("speakers") or expected.get("signal_ids"))
             result["sample_rate"] = {"expected": expected["sample_rate"], "actual": actual.sample_rate,
                                      "reference": reference.sample_rate, "sidecar": produced.get("rate")}
@@ -532,7 +563,8 @@ def check_segment(expected: dict, produced: dict | None, directory: Path, pinned
     return result
 
 
-def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, assets: dict) -> dict:
+def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, assets: dict,
+             captures: dict | None = None) -> dict:
     directory = work / case["id"]
     directory.mkdir(parents=True)
     output = directory / "output.wav"
@@ -551,7 +583,7 @@ def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, asse
     else:
         result["failures"].append("missing_input")
     # References are pinned before the run, so this run's outputs can never serve as one.
-    pinned = [pin_reference(segment, base, work, assets) for segment in case["segments"]]
+    pinned = [pin_reference(segment, base, work, assets, captures) for segment in case["segments"]]
     problems = [{"segment": index, "reference": str(p["path"]), "failure": p["failure"]}
                 for index, p in enumerate(pinned) if "failure" in p]
     if problems:
@@ -602,10 +634,10 @@ def run_case(case: dict, command_prefix: list[str], base: Path, work: Path, asse
     return result
 
 
-def corpus_assets(document: dict, base: Path, root_override: Path | None = None) -> tuple[dict, dict | None]:
+def corpus_assets(document: dict, base: Path, root_override: Path | None = None) -> tuple[dict, dict, dict | None]:
     corpus = document.get("corpus")
     if corpus is None:
-        return {}, None
+        return {}, {}, None
     require(isinstance(corpus, dict) and isinstance(corpus.get("manifest"), str) and isinstance(corpus.get("root"), str),
             "corpus must name manifest and root paths")
     manifest_path = local_file(base, corpus["manifest"])
@@ -616,7 +648,8 @@ def corpus_assets(document: dict, base: Path, root_override: Path | None = None)
     except corpus_manifest.ManifestError as error:
         raise ManifestError(f"corpus manifest: {error}") from error
     assets = {asset["id"]: corpus_manifest.local_path(root, asset["path"]) for asset in provenance["assets"]}
-    return assets, {"manifest": str(manifest_path), "sha256": sha256(manifest_path), **report}
+    captures = {asset["id"]: asset["capture"] for asset in provenance["assets"] if "capture" in asset}
+    return assets, captures, {"manifest": str(manifest_path), "sha256": sha256(manifest_path), **report}
 
 
 def build_identity(command_prefix: list[str]) -> dict:
@@ -649,12 +682,12 @@ def run(manifest_path: Path, command_prefix: list[str], work: Path, cases: list[
     if work.exists() and any(work.iterdir()):
         raise ManifestError(f"work directory must be empty or absent: {work}")
     work.mkdir(parents=True, exist_ok=True)
-    assets, corpus = corpus_assets(document, base, corpus_root)
+    assets, captures, corpus = corpus_assets(document, base, corpus_root)
     report = {"tool": "verify_audio", "tool_version": TOOL_VERSION, "schema_version": SCHEMA_VERSION,
               "manifest": {"path": str(manifest_path), "sha256": sha256(manifest_path)},
               "build": build_identity(command_prefix), "corpus": corpus,
               "configuration": {"chunk_frames": CHUNK_FRAMES, "work": str(work), "cases": [c["id"] for c in selected]}}
-    results = [run_case(case, command_prefix, base, work, assets) for case in selected]
+    results = [run_case(case, command_prefix, base, work, assets, captures) for case in selected]
     report["cases"] = results
     corpus_ok = corpus is None or corpus["ok"]
     report["ok"] = corpus_ok and all(result["status"] == "pass" for result in results)
@@ -663,6 +696,12 @@ def run(manifest_path: Path, command_prefix: list[str], work: Path, cases: list[
         "failed": sum(r["status"] != "pass" for r in results),
         "by_reference_kind": {kind: sum(1 for r in results for s in r.get("segments", [])
                                         if s["reference"]["kind"] == kind) for kind in REFERENCE_KINDS},
+        "passed_by_reference_kind": {kind: sum(1 for r in results for s in r.get("segments", [])
+                                               if s["reference"]["kind"] == kind and not s["failures"]
+                                               and r["status"] == "pass") for kind in REFERENCE_KINDS},
+        # Agreement with a final mix says nothing beyond the outputs listed here.
+        "final_mix_targets": sorted({s["reference"]["target"] for r in results for s in r.get("segments", [])
+                                     if s["reference"]["kind"] == "final_mix"}),
     }
     return report
 

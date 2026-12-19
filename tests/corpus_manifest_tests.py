@@ -79,6 +79,29 @@ class CorpusManifestTests(unittest.TestCase):
         with self.assertRaises(manifest.ManifestError):
             manifest.verify(self.document, self.root)
 
+    def test_capture_records_tool_track_layout_delay_and_gain(self):
+        result = self.cli('record', str(self.file), '--root', str(self.root), '--id', 'captured',
+                          '--source', 'urn:openobjectaudio:test:synthetic-bytes', '--license', 'CC0-1.0',
+                          '--terms', 'https://creativecommons.org/publicdomain/zero/1.0/',
+                          '--redistribution', 'permitted', '--purpose', 'reference',
+                          '--tool', 'synthetic 1.0', '--track', '1', '--layout', '7.1.4',
+                          '--delay-frames', '512', '--gain-db', '-3.5')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        asset, = json.loads(result.stdout)['assets']
+        self.assertEqual(asset['capture'], {'tool': 'synthetic 1.0', 'track': 1, 'layout': '7.1.4',
+                                            'delay_frames': 512, 'gain_db': -3.5})
+        self.assertTrue(manifest.verify({'schema_version': 1, 'assets': [asset]}, self.root)['ok'])
+        # Without capture flags no capture object is written.
+        self.assertNotIn('capture', self.document['assets'][0])
+        bad = [{}, [], {'tool': ''}, {'track': -1}, {'track': 1.0}, {'track': True}, {'delay_frames': '0'},
+               {'gain_db': float('nan')}, {'gain_db': False}, {'layout': 3}, {'encoder': 'x'}]
+        for capture in bad:
+            self.document['assets'][0]['capture'] = capture
+            with self.subTest(capture=capture), self.assertRaises(manifest.ManifestError):
+                manifest.verify(self.document, self.root)
+        self.document['assets'][0]['capture'] = {'delay_frames': -64, 'gain_db': 0}
+        self.assertTrue(manifest.verify(self.document, self.root)['ok'])
+
     def test_root_escape_is_rejected_before_reading(self):
         self.document['assets'][0]['path'] = '../outside.bin'
         with self.assertRaises(manifest.ManifestError):

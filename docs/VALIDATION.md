@@ -701,6 +701,6 @@ python3 tools/corpus_manifest.py verify /tmp/ooa-corpus/manifest.json \
 PYTHONDONTWRITEBYTECODE=1 python3 tests/corpus_manifest_tests.py -v
 ```
 
-格式版本为1。每项包含`id`、相对`path`、`source`、`license`、`terms`、`redistribution`、`size_bytes`、`sha256`和`purposes`；派生素材附`derivation`。外部授权不明时填写`license=unknown`、具体条款/来源入口及`redistribution=unknown`。资产条目还可保留取得日期、署名文本、条款快照哈希、编码profile和参考结果标识。绝对路径、目录越界及重复ID会被拒绝。
+格式版本为1。每项包含`id`、相对`path`、`source`、`license`、`terms`、`redistribution`、`size_bytes`、`sha256`和`purposes`；派生素材附`derivation`。外部授权不明时填写`license=unknown`、具体条款/来源入口及`redistribution=unknown`。可选的`capture`对象记录素材如何产生或采集：`tool`（编码器、解码器或播放器及其版本，非空字符串）、`track`（取自的轨道或流序号，非负整数）、`layout`（文件所含布局或目标输出，非空字符串）、`delay_frames`（声明的起始偏移，整数样本帧）和`gain_db`（产生链路声明的增益，有限数）；`record`对应`--tool`、`--track`、`--layout`、`--delay-frames`、`--gain-db`，未知字段被拒绝。这些字段是登记者的陈述，工具只核对字节；`tools/verify_audio.py`把按语料id引用的资产的`capture`写入段报告。资产条目还可保留取得日期、署名文本、条款快照哈希、编码profile和参考结果标识。绝对路径、目录越界及重复ID会被拒绝。
 
 工具退出码：0为登记成功或全部匹配，1为文件缺失/读取失败/内容不符，2为输入manifest或命令错误。输出逐文件状态，内容不符同时给出预期和实测字段。manifest工具只验证追溯与文件身份，格式能力由前述测试决定。

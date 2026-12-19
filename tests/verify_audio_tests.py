@@ -252,7 +252,10 @@ class VerifierTests(unittest.TestCase):
                 {"type": "segment", "path": "speakers.2.name", "equals": "centre"}]
         report = self.verify(self.case(scenario, metadata=good, extra_segments=[extra]))
         self.assertTrue(report["ok"], report)
-        self.assertEqual(report["summary"]["by_reference_kind"], {"regression": 1, "independent": 1})
+        self.assertEqual(report["summary"]["by_reference_kind"], {"regression": 1, "independent": 1, "final_mix": 0})
+        self.assertEqual(report["summary"]["passed_by_reference_kind"],
+                         {"regression": 1, "independent": 1, "final_mix": 0})
+        self.assertEqual(report["summary"]["final_mix_targets"], [])
         bad = [{"type": "configuration", "index": 1, "path": "sample_rate", "equals": 48000},
                {"type": "configuration", "index": 2, "path": "sample_rate", "equals": 48000}]
         report = self.verify(self.case(scenario, metadata=bad, extra_segments=[extra]))
@@ -345,6 +348,52 @@ class VerifierTests(unittest.TestCase):
         case, by_file = run(sidecar_rate=8000)
         self.assertEqual(by_file, {"output.wav": {"sidecar_sample_rate"}, "output.config-2.wav": set()})
         self.assertEqual(case["segments"][0]["sample_rate"]["sidecar"], 8000)
+
+    def test_final_mix_references_name_a_target_and_count_apart(self):
+        scenario = self.scenario()
+        mix = self.case(scenario, kind="final_mix")
+        mix["segments"][0]["reference"]["target"] = "vendor 7.1.4 render"
+        report = self.verify(mix)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["cases"][0]["segments"][0]["reference"]["target"], "vendor 7.1.4 render")
+        self.assertEqual(report["summary"]["by_reference_kind"], {"regression": 0, "independent": 0, "final_mix": 1})
+        self.assertEqual(report["summary"]["passed_by_reference_kind"],
+                         {"regression": 0, "independent": 0, "final_mix": 1})
+        self.assertEqual(report["summary"]["final_mix_targets"], ["vendor 7.1.4 render"])
+        # A failing final-mix segment is counted but not passed.
+        louder = [float32([v * 1.001 for v in p]) for p in self.planes]
+        failing = self.case(self.scenario(louder), kind="final_mix")
+        failing["segments"][0]["reference"]["target"] = "vendor 7.1.4 render"
+        report = self.verify(failing)
+        self.assertEqual(report["summary"]["by_reference_kind"]["final_mix"], 1)
+        self.assertEqual(report["summary"]["passed_by_reference_kind"]["final_mix"], 0)
+        untargeted = self.case(scenario, kind="final_mix")
+        blank = self.case(scenario, kind="final_mix")
+        blank["segments"][0]["reference"]["target"] = "  "
+        stray = self.case(scenario, kind="independent")
+        stray["segments"][0]["reference"]["target"] = "vendor 7.1.4 render"
+        for case in (untargeted, blank, stray):
+            with self.subTest(reference=case["segments"][0]["reference"]), \
+                    self.assertRaises(verify_audio.ManifestError):
+                self.verify(case)
+
+    def test_reference_offset_drops_declared_leading_frames(self):
+        delayed = self.root / "delayed.wav"
+        write_wave(delayed, 48000, [[0.25] * 7 + p for p in self.planes])
+        case = self.case(self.scenario(), reference=delayed)
+        self.assertIn("sample_count", self.failures(self.verify(case)))
+        case["segments"][0]["reference"]["offset_frames"] = 7
+        report = self.verify(case)
+        self.assertTrue(report["ok"], report)
+        segment, = report["cases"][0]["segments"]
+        self.assertEqual(segment["reference"]["offset_frames"], 7)
+        self.assertEqual(segment["pcm"]["compared_frames"], self.frames)
+        case["segments"][0]["reference"]["offset_frames"] = 6
+        self.assertFalse(self.verify(case)["ok"])
+        for offset in (-1, 1.5, True, "7"):
+            case["segments"][0]["reference"]["offset_frames"] = offset
+            with self.subTest(offset=offset), self.assertRaises(verify_audio.ManifestError):
+                self.verify(case)
 
     def test_manifest_requires_explicit_limits_and_reference_kind(self):
         scenario = self.scenario()
@@ -443,7 +492,8 @@ class VerifierTests(unittest.TestCase):
         size, digest = verify_audio.corpus_manifest.fingerprint(reference)
         (self.root / "corpus.json").write_text(json.dumps({"schema_version": 1, "assets": [{
             "id": "tones", "path": "tones.wav", "source": "authored", "license": "CC0-1.0", "terms": "test",
-            "redistribution": "permitted", "size_bytes": size, "sha256": digest, "purposes": ["reference"]}]}))
+            "redistribution": "permitted", "size_bytes": size, "sha256": digest, "purposes": ["reference"],
+            "capture": {"tool": "authored", "track": 0, "layout": "5.1", "delay_frames": 0, "gain_db": 0.0}}]}))
         case = self.case(self.scenario())
         case["segments"][0]["reference"] = {"kind": "independent", "asset": "tones"}
 
@@ -458,6 +508,7 @@ class VerifierTests(unittest.TestCase):
         report = verify(corpus, case)
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["cases"][0]["segments"][0]["reference"]["asset"], "tones")
+        self.assertEqual(report["cases"][0]["segments"][0]["reference"]["capture"]["layout"], "5.1")
         with self.assertRaises(verify_audio.ManifestError):
             verify(corpus, {**case, "segments": [{**case["segments"][0], "reference": {"kind": "independent",
                                                                                          "asset": "other"}}]})
