@@ -10,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -205,6 +206,37 @@ void check_serial() {
     check(result.error == ooa::RenderError::none && result.audio &&
           std::abs(result.audio->planes[0][0] - 0.25f) < 1e-6f && std::abs(result.audio->planes[1][0]) < 1e-6f,
           "incorrect S-ADM rendering");
+    // The next frame as two divided chunks: the static elements with the
+    // transport, then the channel format with its next block.
+    const auto replaced = [](std::string text, std::string_view from, std::string_view to) {
+        return text.replace(text.find(from), from.size(), to);
+    };
+    const auto channel_at = afe.find("<audioChannelFormat ");
+    const auto channel_end = afe.find("</audioChannelFormat>") + 21;
+    const auto channel = replaced(
+        replaced(afe.substr(channel_at, channel_end - channel_at), "_00000001\"", "_00000002\""),
+        "rtime=\"00:00:00.00000S48000\"", "rtime=\"00:00:00.00002S48000\"");
+    const auto chunk = [&](const std::string& elements, unsigned index) {
+        auto text = replaced(serial_frame(3, "00:00:01.00002S48000", "divided", elements.c_str()), "FF_00000003",
+                         "FF_00000003_0" + std::to_string(index));
+        text = replaced(text, "type=\"divided\"", "type=\"divided\" numMetadataChunks=\"2\"");
+        if (index == 2) {
+            const auto at = text.find("<transportTrackFormat");
+            text.erase(at, text.find("</frameHeader>") - at);
+        }
+        return text;
+    };
+    const auto statics = afe.substr(0, channel_at) + afe.substr(channel_end);
+    const auto part = serial->push(chunk(statics, 1));
+    check(part.status == ooa::AdmSerialStatus::partial && serial->remaining() == 0 && part.header.chunk == 1u,
+          "incorrect divided S-ADM chunk");
+    const auto last = serial->push(chunk(channel, 2));
+    check(last.status == ooa::AdmSerialStatus::presented && last.header.start_sample == 2 &&
+          last.header.sample_count == 2 && last.epoch == 4, "incorrect divided S-ADM frame");
+    const auto next = serial->read(interleaved, 2);
+    check(next && next->data().info.start_sample == 2 && serial->metadata()->elements.size() == 1 &&
+          next->plane(serial->metadata()->elements[0].signal)->samples == std::vector<float>{0.25f, -0.25f},
+          "incorrect divided S-ADM PCM");
     try {
         (void)serial->push("<frame");
     } catch (const ooa::AdmReaderError& error) {

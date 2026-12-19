@@ -112,8 +112,11 @@ struct Track {
 struct Frame {
     AdmSerialFrameHeader header;
     ExactSeconds start, duration;
+    bool local{}; // timeReference local
     std::optional<std::vector<Track>> transport;
     const XmlTreeNode* afe{};
+    // A divided frame's combined chunks, consumed by apply() in place of afe.
+    std::optional<XmlTreeNode> combined;
 };
 
 std::vector<Track> read_transport(const XmlTreeNode& node, const std::string& uri, std::uint32_t channels) {
@@ -161,20 +164,32 @@ std::vector<Track> read_transport(const XmlTreeNode& node, const std::string& ur
     return transport;
 }
 
-std::uint64_t frame_counter(const XmlTreeNode& node, std::string_view id) {
+// FF_ and eight hexadecimal digits (eleven in BS.2125-0), plus _zz, the
+// two-digit hexadecimal chunk index from one, on a divided frame's chunk
+// (BS.2125-1 A1.5.1).
+std::uint64_t frame_counter(const XmlTreeNode& node, std::string_view id, std::optional<std::uint32_t>& chunk) {
     id = trim(id);
-    // FF_ and eight hexadecimal digits (eleven in BS.2125-0), plus _zz on a
-    // divided frame's chunk.
     if (!id.starts_with("FF_"))
         invalid(node, "invalid frameFormatID");
     id.remove_prefix(3);
-    if (id.size() > 3 && id[id.size() - 3] == '_' && hex_digits(id.substr(id.size() - 2)))
+    if (id.size() > 3 && id[id.size() - 3] == '_' && hex_digits(id.substr(id.size() - 2))) {
+        unsigned index{};
+        std::from_chars(id.data() + id.size() - 2, id.data() + id.size(), index, 16);
+        if (index == 0)
+            invalid(node, "chunk index 00 in frameFormatID");
+        chunk = index;
         id.remove_suffix(3);
+    }
     std::uint64_t counter{};
     if ((id.size() != 8 && id.size() != 11) || !hex_digits(id) ||
         std::from_chars(id.data(), id.data() + id.size(), counter, 16).ec != std::errc{} || counter == 0)
         invalid(node, "invalid frameFormatID");
     return counter;
+}
+
+// The element types chunkAdmElement may name (BS.2125-1 Table 12).
+bool adm_element_name(std::string_view name) {
+    return id_attribute(name) || name == "audioBlockFormat";
 }
 
 Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSerialOptions& options) {
@@ -266,7 +281,7 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSeri
                                "countToFull", "numMetadataChunks", "countToSameChunk"});
     auto& h = frame.header;
     h.frame_format_id = trim(required(*format, "frameFormatID"));
-    h.counter = frame_counter(*format, h.frame_format_id);
+    h.counter = frame_counter(*format, h.frame_format_id, h.chunk);
     const auto type = trim(required(*format, "type"));
     if (type == "header")
         h.type = AdmSerialFrameType::header;
@@ -280,25 +295,46 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSeri
         h.type = AdmSerialFrameType::all;
     else
         invalid(*format, "invalid frame type");
-    if (h.type == AdmSerialFrameType::divided)
-        unsupported(*format, "divided S-ADM frames are unsupported");
+    const bool divided = h.type == AdmSerialFrameType::divided;
+    if (divided != h.chunk.has_value())
+        invalid(*format, divided ? "a divided frame's frameFormatID lacks its chunk index"
+                                 : "a chunk index on a frame that is not divided");
     if (const auto* reference = format->attribute("timeReference")) {
         const auto value = trim(*reference);
         if (value == "local")
-            unsupported(*format, "timeReference local is unsupported");
-        if (value != "total")
+            h.time_reference = AdmSerialTimeReference::local;
+        else if (value != "total")
             invalid(*format, "invalid timeReference");
     }
+    frame.local = h.time_reference == AdmSerialTimeReference::local;
     if (const auto* flow = format->attribute("flowID"))
         h.flow_id = std::string(trim(*flow));
     if (const auto* count = format->attribute("countToFull")) {
+        // BS.2125-1 Table 10 covers the other four types.
+        if (divided)
+            invalid(*format, "countToFull on a divided frame");
         h.count_to_full = integer(*count);
         if (!h.count_to_full)
             invalid(*format, "invalid countToFull");
     }
+    // Table 11: numMetadataChunks (required) and countToSameChunk belong to
+    // divided frames. A frame has at least two chunks, at most 255 by zz.
     for (const char* name : {"numMetadataChunks", "countToSameChunk"})
-        if (const auto* count = format->attribute(name); count && !integer(*count))
-            invalid(*format, std::string("invalid ") + name);
+        if (const auto* count = format->attribute(name); count && !divided)
+            invalid(*format, std::string(name) + " on a frame that is not divided");
+    if (divided) {
+        const auto chunks = integer(required(*format, "numMetadataChunks"));
+        if (!chunks || *chunks < 2 || *chunks > 255)
+            invalid(*format, "invalid numMetadataChunks");
+        h.chunk_count = static_cast<std::uint32_t>(*chunks);
+        if (*h.chunk > h.chunk_count)
+            invalid(*format, "chunk index beyond numMetadataChunks");
+        if (const auto* count = format->attribute("countToSameChunk")) {
+            h.count_to_same_chunk = integer(*count);
+            if (!h.count_to_same_chunk || *h.count_to_same_chunk == 0)
+                invalid(*format, "invalid countToSameChunk");
+        }
+    }
     h.start = required(*format, "start");
     h.duration = required(*format, "duration");
     frame.start = parse_source_time(trim(h.start), false, frame_time_version, limits, format->where).seconds;
@@ -313,6 +349,14 @@ Frame read_frame(const XmlTreeNode& root, const XmlLimits& limits, const AdmSeri
     for (const auto& child : format->children) {
         if (child.uri != uri)
             continue;
+        if (child.local == "chunkAdmElement" && divided) {
+            check_attributes(child, {});
+            const auto name = trim(child.text);
+            if (!child.children.empty() || !adm_element_name(name))
+                invalid(child, "chunkAdmElement must name an ADM element type");
+            h.chunk_elements.emplace_back(name);
+            continue;
+        }
         if (child.local != "changedIDs")
             unsupported(child, "unsupported " + child.local + " in frameFormat");
         check_attributes(child, {});
@@ -355,7 +399,15 @@ struct Block {
     std::string key;
     std::optional<ExactSeconds> rtime;
     XmlTreeNode node;
+    // Under timeReference local: the block start on the frame time base,
+    // frame start plus lstart. rtime and the rtime attribute follow from it
+    // for the programme and object clocks the block is bound to.
+    std::optional<ExactSeconds> frame_time;
 };
+
+bool earlier(const Block& a, const Block& b) {
+    return a.frame_time && b.frame_time ? *a.frame_time < *b.frame_time : a.rtime < b.rtime;
+}
 
 struct Channel {
     XmlTreeNode shell; // The channel without its blocks.
@@ -388,7 +440,73 @@ std::optional<ExactSeconds> node_time(const XmlTreeNode& node, std::string_view 
     return parse_source_time(trim(*text), false, version, limits, node.where).seconds;
 }
 
-Channel split_channel(XmlTreeNode node, const std::string& owner, const State& state, const XmlLimits& limits) {
+void set_attribute(XmlTreeNode& node, std::string_view name, std::string value) {
+    for (auto& [key, old] : node.attributes)
+        if (key == name) {
+            old = std::move(value);
+            return;
+        }
+    node.attributes.emplace_back(name, std::move(value));
+}
+
+// An ADM time in the long form a document carries. Fractions that are not
+// decimal use the S form, which needs BS.2076-2.
+std::string adm_time(const ExactSeconds& seconds, unsigned version, const XmlTreeNode& node) {
+    const auto whole = Integer(seconds.numerator() / seconds.denominator());
+    const auto hours = whole / 3600;
+    if (seconds < ExactSeconds{} || hours > 99)
+        unsupported(node, "block time outside the hh:mm:ss range");
+    const auto rest = seconds - ExactSeconds(whole);
+    Integer power = 100000;
+    unsigned digits = 5;
+    while (power % rest.denominator() != 0 && digits < 24) {
+        power *= 10;
+        ++digits;
+    }
+    const auto pad = [](const Integer& value, std::size_t width) {
+        auto text = value.str();
+        return std::string(width > text.size() ? width - text.size() : 0, '0') + text;
+    };
+    auto text = pad(hours, 2) + ":" + pad(whole / 60 % 60, 2) + ":" + pad(whole % 60, 2) + ".";
+    if (power % rest.denominator() == 0)
+        return text + pad(rest.numerator() * (power / rest.denominator()), digits);
+    if (version < 2)
+        unsupported(node, "a non-decimal block time needs BS.2076-2 or later");
+    const auto denominator = rest.denominator().str();
+    return text + pad(rest.numerator(), denominator.size()) + "S" + denominator;
+}
+
+// lstart and lduration accept the short forms of BS.2125-1 Table 18, and
+// lstart may be negative: a block that began before the frame.
+ExactSeconds frame_offset(std::string_view text, bool signed_value, const XmlLimits& limits,
+                          const XmlTreeNode& node) {
+    text = trim(text);
+    const bool negative = signed_value && text.starts_with('-');
+    if (negative)
+        text.remove_prefix(1);
+    const auto value = parse_source_time(text, text.find(':') == std::string_view::npos, frame_time_version,
+                                         limits, node.where)
+                           .seconds;
+    return negative ? -value : value;
+}
+
+// Renames an attribute in place, keeping the authored order, and returns the
+// old value. An empty name removes it.
+std::optional<std::string> take_attribute(XmlTreeNode& node, std::string_view name, std::string_view as = {}) {
+    const auto found = std::find_if(node.attributes.begin(), node.attributes.end(),
+                                    [&](const auto& a) { return a.first == name; });
+    if (found == node.attributes.end())
+        return std::nullopt;
+    auto value = std::move(found->second);
+    if (as.empty())
+        node.attributes.erase(found);
+    else
+        found->first = std::string(as);
+    return value;
+}
+
+Channel split_channel(XmlTreeNode node, const std::string& owner, const State& state, const Frame& frame,
+                      const XmlLimits& limits) {
     Channel channel;
     std::set<std::string> ids;
     auto children = std::move(node.children);
@@ -410,6 +528,13 @@ Channel split_channel(XmlTreeNode node, const std::string& owner, const State& s
                 invalid(child, "initializeBlock requires 0 or 1");
             const bool initial = value == "1";
             child.attributes.erase(flag);
+            if (initial && frame.local) {
+                // The initialiser has no duration (BS.2125-1 A1.4.9). Its
+                // time is that of the first block, as under total.
+                if (child.attribute("lduration"))
+                    invalid(child, "an initialization block cannot have lduration");
+                take_attribute(child, "lstart");
+            }
             if (initial) {
                 if (channel.initial)
                     invalid(child, "duplicate initialization block");
@@ -419,8 +544,24 @@ Channel split_channel(XmlTreeNode node, const std::string& owner, const State& s
         }
         if (id.ends_with("_00000000"))
             invalid(child, "zero block counter outside an initialization block");
-        auto start = node_time(child, "rtime", state.version(), limits);
-        channel.blocks.push_back({std::move(id), std::move(start), std::move(child)});
+        if (!frame.local) {
+            if (child.attribute("lstart") || child.attribute("lduration"))
+                invalid(child, "lstart and lduration require timeReference local");
+            auto start = node_time(child, "rtime", state.version(), limits);
+            channel.blocks.push_back({std::move(id), std::move(start), std::move(child), std::nullopt});
+            continue;
+        }
+        if (child.attribute("rtime") || child.attribute("duration"))
+            invalid(child, "timeReference local uses lstart and lduration in place of rtime and duration");
+        std::optional<ExactSeconds> start;
+        // rtime takes lstart's place; its value depends on the binding.
+        if (const auto lstart = take_attribute(child, "lstart", "rtime"))
+            start = frame.start + frame_offset(*lstart, true, limits, child);
+        if (const auto lduration = take_attribute(child, "lduration", "duration")) {
+            const auto length = frame_offset(*lduration, false, limits, child);
+            set_attribute(child, "duration", adm_time(length, state.version(), child));
+        }
+        channel.blocks.push_back({std::move(id), start, std::move(child), start});
     }
     channel.shell = std::move(node);
     return channel;
@@ -448,7 +589,8 @@ void extend(Channel& channel, Channel incoming) {
 
 void apply(State& state, Frame& frame, const XmlLimits& limits) {
     if (frame.afe) {
-        XmlTreeNode afe = *frame.afe;
+        XmlTreeNode afe = frame.combined ? std::move(*frame.combined) : *frame.afe;
+        frame.combined.reset();
         if (!trim(afe.text).empty())
             invalid(afe, "unexpected text in audioFormatExtended");
         canonical_namespace(afe, frame.afe->uri);
@@ -471,13 +613,12 @@ void apply(State& state, Frame& frame, const XmlLimits& limits) {
             if (!defined.insert(id).second)
                 invalid(child, "duplicate ADM ID " + id);
             if (child.local == "audioChannelFormat") {
-                auto incoming = split_channel(std::move(child), id, state, limits);
+                auto incoming = split_channel(std::move(child), id, state, frame, limits);
                 auto [it, inserted] = state.channels.try_emplace(id, std::move(incoming));
                 if (!inserted)
                     extend(it->second, std::move(incoming));
                 auto& blocks = it->second.blocks;
-                std::stable_sort(blocks.begin(), blocks.end(),
-                                 [](const Block& a, const Block& b) { return a.rtime < b.rtime; });
+                std::stable_sort(blocks.begin(), blocks.end(), earlier);
             } else {
                 state.elements.insert_or_assign(std::move(id), std::move(child));
             }
@@ -586,15 +727,6 @@ std::string block_id(std::string_view channel, std::size_t index) {
     return "AB_" + std::string(channel.substr(3, 8)) + "_" + counter;
 }
 
-void set_attribute(XmlTreeNode& node, std::string_view name, std::string value) {
-    for (auto& [key, old] : node.attributes)
-        if (key == name) {
-            old = std::move(value);
-            return;
-        }
-    node.attributes.emplace_back(name, std::move(value));
-}
-
 // The accumulated state as a standalone audioFormatExtended document. Blocks
 // are ordered by rtime and renumbered from one; an initialization block
 // becomes a zero-length predecessor of a channel's first block when nothing
@@ -691,6 +823,43 @@ Clocks channel_clocks(const BoundPresentation& presentation) {
     for (const auto& item : presentation.items)
         result[key(presentation.channels[item.channel_index].id)].insert(item.start);
     return result;
+}
+
+// Places blocks timed from their frame (timeReference local) on the clock of
+// the object that uses their channel: rtime = frame time - programme start -
+// object start. Each block keeps its frame time, so recomputing after a later
+// frame or a rebinding never applies an offset twice. A channel with frame
+// times on objects with different starts would need one rtime per object.
+bool localise(State& state, const ExactSeconds& programme_start, const Clocks& clocks) {
+    bool changed = false;
+    for (auto& [id, channel] : state.channels) {
+        const auto usage = clocks.find(id);
+        ExactSeconds object_start;
+        if (usage != clocks.end()) {
+            if (usage->second.size() > 1)
+                for (const auto& block : channel.blocks)
+                    if (block.frame_time)
+                        fail(AdmErrorKind::unsupported, AdmStage::timeline,
+                             "frame-relative blocks of " + id + " are used by objects with different starts",
+                             block.node.where);
+            object_start = *usage->second.begin();
+        }
+        for (auto& block : channel.blocks) {
+            if (!block.frame_time)
+                continue;
+            const auto rtime = *block.frame_time - programme_start - object_start;
+            if (rtime < ExactSeconds{})
+                fail(AdmErrorKind::invalid_data, AdmStage::timeline, "block starts before its object",
+                     block.node.where);
+            auto text = adm_time(rtime, state.version(), block.node);
+            if (const auto* old = block.node.attribute("rtime"); !old || *old != text) {
+                set_attribute(block.node, "rtime", std::move(text));
+                changed = true;
+            }
+            block.rtime = rtime;
+        }
+    }
+    return changed;
 }
 
 // Drop finished blocks, keeping the last one as a possible ramp predecessor.
@@ -817,6 +986,7 @@ struct AdmSerialReader::Impl {
     // The previous frame, for continuity.
     std::optional<std::uint64_t> counter;
     std::optional<std::string> flow;
+    AdmSerialTimeReference reference{};
     ExactSeconds end;
     ExactSeconds origin; // The previous frame's programme start.
     bool pushed{}; // A frame has been attempted, or the host requested a reset.
@@ -826,6 +996,37 @@ struct AdmSerialReader::Impl {
     std::int64_t start_sample{};
     std::uint32_t sample_count{}, consumed{};
     bool waiting{};
+
+    // Divided frames (BS.2125-1 A1.2.4, A1.3.3). Each static chunk index
+    // keeps its latest content across the frames of a flow; a frame's last
+    // chunk joins them with its own dynamic elements into one snapshot.
+    struct Part {
+        std::vector<std::pair<std::string, std::string>> attributes; // Of audioFormatExtended.
+        std::vector<XmlTreeNode> elements; // In the ADM namespace.
+        std::size_t bytes{};               // Of the chunk document.
+    };
+    std::map<std::uint32_t, Part> parts;
+    std::size_t part_bytes{};
+    std::optional<std::vector<Track>> part_transport; // The latest selected transport.
+    std::uint32_t chunk_count{};                      // numMetadataChunks of the flow.
+    // The divided frame being received.
+    struct Pending {
+        std::uint64_t counter;
+        std::optional<std::string> flow;
+        ExactSeconds start, duration;
+        AdmSerialTimeReference reference;
+        std::uint32_t last;
+        bool contiguous; // With the previous frame.
+    };
+    std::optional<Pending> pending;
+
+    void forget_chunks() noexcept {
+        parts.clear();
+        part_bytes = 0;
+        part_transport.reset();
+        chunk_count = 0;
+        pending.reset();
+    }
 
     explicit Impl(AdmSerialOptions o)
         : options(std::move(o)),
@@ -842,8 +1043,8 @@ struct AdmSerialReader::Impl {
         tracks.clear();
     }
 
-    void compile(bool rebuild, const State* previous, std::uint64_t start, std::uint32_t count,
-                 const XmlTreeNode& root) {
+    void compile(bool rebuild, const State* previous, const ExactSeconds& programme_start, std::uint64_t start,
+                 std::uint32_t count, const XmlTreeNode& root) {
         const auto& limits = options.limits;
         const PcmFormat pcm{options.sample_rate, options.channels, 32, start + count, true, 0};
         const auto bind = [&](bool parse) {
@@ -864,8 +1065,16 @@ struct AdmSerialReader::Impl {
                 fail(public_kind(error.kind), AdmStage::binding, error.what());
             }
         };
+        // Local block times need the object clocks of a binding. Start from
+        // the previous ones and bind again if the actual users differ.
+        if (rebuild)
+            localise(*state, programme_start, timeline ? channel_clocks(timeline->presentation()) : Clocks{});
         auto presentation = bind(rebuild);
-        const auto clocks = channel_clocks(presentation);
+        auto clocks = channel_clocks(presentation);
+        if (rebuild && localise(*state, programme_start, clocks)) {
+            presentation = bind(true);
+            clocks = channel_clocks(presentation);
+        }
         if (rebuild) {
             const ExactSeconds position(start, options.sample_rate);
             // Resolve actual channel users with the same binding as file ADM.
@@ -903,11 +1112,150 @@ struct AdmSerialReader::Impl {
     AdmSerialFrame apply_frame(std::string_view text) {
         const auto root = read_xml_tree(text, xml_limits);
         auto frame = read_frame(root, xml_limits, options);
+        if (frame.header.type == AdmSerialFrameType::divided)
+            return apply_chunk(root, frame, text.size());
+        // Another frame type ends the flow's chunk sequence.
+        forget_chunks();
+        return present(root, frame, frame.header.type != AdmSerialFrameType::intermediate);
+    }
+
+    // A chunk of a divided frame. Chunks of one frame share its counter,
+    // flow, times and numMetadataChunks and arrive in index order; the last
+    // index holds the dynamic metadata and ends the frame.
+    AdmSerialFrame apply_chunk(const XmlTreeNode& root, Frame& frame, std::size_t bytes) {
         const auto& header = frame.header;
         const bool same_flow = counter && flow == header.flow_id;
+        if (same_flow && reference != header.time_reference)
+            invalid(root, "timeReference changes within a flow");
+        if (pending && pending->counter == header.counter && pending->flow == header.flow_id) {
+            if (pending->start != frame.start || pending->duration != frame.duration ||
+                pending->reference != header.time_reference || chunk_count != header.chunk_count)
+                invalid(root, "chunks of one divided frame disagree on its times or numMetadataChunks");
+            if (*header.chunk <= pending->last)
+                invalid(root, "divided frame chunk repeated or out of order");
+        } else {
+            if (same_flow && *counter == header.counter)
+                invalid(root, "divided frame chunk after the frame's last chunk");
+            const bool contiguous = same_flow && *counter + 1 == header.counter && end == frame.start;
+            // The flow's numMetadataChunks should stay the same (Table 11);
+            // a frame that does not continue the previous one starts over.
+            if (contiguous && chunk_count && chunk_count != header.chunk_count)
+                invalid(root, "numMetadataChunks changes within a flow");
+            if (!contiguous || !chunk_count) {
+                forget_chunks();
+                chunk_count = header.chunk_count;
+            }
+            pending = Pending{header.counter, header.flow_id, frame.start, frame.duration,
+                              header.time_reference, 0, contiguous};
+        }
+        pending->last = *header.chunk;
+
+        Part part;
+        if (frame.afe) {
+            XmlTreeNode afe = *frame.afe;
+            canonical_namespace(afe, frame.afe->uri);
+            part.attributes = std::move(afe.attributes);
+            part.elements = std::move(afe.children);
+        }
+        if (frame.transport)
+            part_transport = frame.transport;
+        // Identifiers, blocks and transport are checked in isolation, as for
+        // a waiting frame.
+        State isolated;
+        apply(isolated, frame, xml_limits);
+
+        if (*header.chunk != chunk_count) {
+            // A local block time counts from its own frame, so it cannot be
+            // kept for later frames.
+            if (frame.local)
+                for (const auto& element : part.elements)
+                    for (const auto& block : element.children)
+                        if (block.local == "audioBlockFormat" &&
+                            (block.attribute("lstart") || block.attribute("lduration")))
+                            unsupported(block, "a static chunk of a local flow carries frame-relative blocks");
+            part.bytes = bytes;
+            const auto old = parts.find(*header.chunk);
+            const auto kept = part_bytes - (old == parts.end() ? 0 : old->second.bytes);
+            if (bytes > options.limits.max_axml_bytes - kept)
+                throw XmlError(XmlErrorKind::resource_limit, root.where,
+                               "kept S-ADM chunks exceed the AXML byte budget");
+            part_bytes = kept + bytes;
+            parts.insert_or_assign(*header.chunk, std::move(part));
+            AdmSerialFrame result{header, AdmSerialStatus::partial, epoch};
+            sample_count = consumed = 0;
+            return result;
+        }
+
+        // The last chunk. Every static chunk received since the flow became
+        // contiguous makes a complete frame; before that, continuous metadata
+        // stands in for chunks not yet received.
+        const bool contiguous = pending->contiguous;
+        pending.reset();
+        bool all = true;
+        for (std::uint32_t i = 1; i < chunk_count; ++i)
+            all = all && parts.contains(i);
+        const bool continuous = state && contiguous;
+        if (!all && !continuous) {
+            frame.transport.reset();
+            frame.afe = nullptr;
+            return present(root, frame, false);
+        }
+        XmlTreeNode shell;
+        shell.uri = adm_uri;
+        shell.local = "audioFormatExtended";
+        shell.where = frame.afe ? frame.afe->where : root.where;
+        XmlTreeNode combined = shell;
+        std::set<std::string> ids;
+        std::set<std::pair<std::string, std::string>> unkeyed;
+        const auto add = [&](const std::vector<XmlTreeNode>& elements) {
+            for (const auto& element : elements) {
+                const auto* attribute = element.uri == adm_uri ? id_attribute(element.local) : nullptr;
+                if (attribute) {
+                    if (const auto* id = element.attribute(attribute))
+                        ids.insert(key(canonical_adm_id(element.local, *id, element.where)));
+                } else {
+                    unkeyed.emplace(element.uri, element.local);
+                }
+                combined.children.push_back(element);
+            }
+        };
+        for (const auto& [index, kept] : parts) {
+            if (!kept.attributes.empty())
+                combined.attributes = kept.attributes;
+            add(kept.elements);
+        }
+        if (!part.attributes.empty())
+            combined.attributes = part.attributes;
+        add(part.elements);
+        if (!all) {
+            // Channel formats are dynamic: they come from the chunks alone.
+            if (combined.attributes.empty())
+                combined.attributes = state->afe_attributes;
+            for (const auto& [id, element] : state->elements)
+                if (!ids.contains(id))
+                    combined.children.push_back(element);
+            for (const auto& element : state->others)
+                if (!unkeyed.contains({element.uri, element.local}))
+                    combined.children.push_back(element);
+            if (!part_transport)
+                part_transport = state->transport;
+        }
+        if (!part_transport)
+            invalid(root, "divided frames lack a transportTrackFormat");
+        frame.transport = part_transport;
+        frame.afe = &shell;
+        frame.combined = std::move(combined);
+        return present(root, frame, true);
+    }
+
+    AdmSerialFrame present(const XmlTreeNode& root, Frame& frame, bool complete) {
+        const auto& header = frame.header;
+        const bool same_flow = counter && flow == header.flow_id;
+        // BS.2125-1 Table 9: timeReference is fixed for an entire flow.
+        if (same_flow && reference != header.time_reference)
+            invalid(root, "timeReference changes within a flow");
         const bool contiguous = same_flow && *counter + 1 == header.counter && end == frame.start;
         const bool continuous = state && contiguous;
-        const bool complete = header.type != AdmSerialFrameType::intermediate;
         if (complete && !frame.transport)
             invalid(root, "a complete frame lacks a transportTrackFormat");
         const bool rebuild = complete || frame.afe || frame.transport || !header.changes.empty();
@@ -942,7 +1290,7 @@ struct AdmSerialReader::Impl {
         result.header.sample_count = count;
         if (state) {
             const auto* history = previous && programme_start == origin ? &*previous : nullptr;
-            compile(rebuild, history, static_cast<std::uint64_t>(start), count, root);
+            compile(rebuild, history, programme_start, static_cast<std::uint64_t>(start), count, root);
             result.status = continuous || !pushed ? AdmSerialStatus::presented : AdmSerialStatus::resynchronised;
             waiting = false;
         } else {
@@ -958,6 +1306,7 @@ struct AdmSerialReader::Impl {
         pushed = true;
         counter = header.counter;
         flow = header.flow_id;
+        reference = header.time_reference;
         end = frame.start + frame.duration;
         start_sample = start;
         sample_count = count;
@@ -1050,6 +1399,7 @@ std::uint32_t AdmSerialReader::remaining() const noexcept { return impl_->sample
 void AdmSerialReader::reset() noexcept {
     auto& state = *impl_;
     state.unlock();
+    state.forget_chunks();
     state.counter.reset();
     state.pushed = true;
     state.sample_count = state.consumed = 0;

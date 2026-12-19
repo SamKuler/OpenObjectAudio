@@ -201,7 +201,7 @@ CLI 子命令按实际实现逐项提供：
 | P1.1 | IAMF 与 OAR | 已实现原始 IAMF 与 OAR 的 [C 宿主入口](HOST_API.md#iamfoar-的-c-接口)，Linux、macOS 与 Windows 的完整 SDK 均通过迁移后的[独立 C11 安装消费](../tests/installed_iamf_c/README.md)，见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci)。ABI 1.5 加入描述符目录与 MP4 中 IAMF 轨的样本表 |
 | P1.2 | 耳机渲染 | JOC 可经 7.1.4 虚拟声道床输出双耳。OAR 已提供 48 kHz 双耳输出，块长为 32–16384 样本，位置每块更新一次。通用场景（ADM、HOA、声道床等）经 libear 的虚拟扬声器接到同一双耳渲染器，帧长不限，C、Python 与 ADM 命令行可用，见[双耳输出](rendering.md#双耳输出)。三套嵌入滤波器按名称选择，记录来源、映射与摘要，场景渲染可在播放中切换；其测量来源数据集尚未公开。两条双耳路径接受宿主给出的头部姿态，相邻姿态间插值，每块更新。外部 HRTF/BRIR 数据另行验收 |
 | P1.3 | 通用 HOA 场景绑定 | IAMF 场景元素已有原生 OAR 路径，并绑定为通用场景的 HOA 元素（ACN/SN3D，C 与 Python 接口可读出与创建），通用场景渲染器按 BS.2127 的 AllRAD 设计解码到扬声器，双耳输出经虚拟扬声器得到 |
-| P1 | S-ADM | 实验性 C++ SDK 已有进程内的帧读取原型，含独立 PCM 的同步合同、状态保持、增量更新和重同步，见 [S-ADM 帧序列](formats/adm-bw64.md#s-adm-帧序列)；分块帧与各运输方式逐项增加 |
+| P1 | S-ADM | 实验性 C++ SDK 已有进程内的帧读取原型，含独立 PCM 的同步合同、状态保持、增量更新和重同步，含局部时间基准与分段帧，见 [S-ADM 帧序列](formats/adm-bw64.md#s-adm-帧序列)；各运输方式逐项增加 |
 | P1 | [TrueHD 对象音频](formats/truehd.md) | 六档兼容呈现采样率、48 kHz 第四呈现、八种扬声器目标、双耳与快照、MKV 显式分段、MP4 多段编辑和交错分片已验证。两首发行曲共三轨的源列 PCM 与独立参考一致。后续重点是活动 ISF 与混合床发行样本、独立商业渲染参考、空编辑与重排、在线分片 |
 | P1 | [DTS-UHD ACE](formats/dts-uhd.md) | 实验性解码覆盖单流集、44.1/48 kHz、长短窗、全频与低频合成。已核对自写信号和 AndroidX 的帧边界、预卷、十路输出以及普通和分片 MP4 的编码顺序。C 和 Python 已支持预卷、快照、声道绑定及渲染。后续核对掩蔽函数、位分配切换、多对立体声的源顺序和独立参考 PCM |
 | P1 | [MPEG-H](formats/mpegh.md)、[AC-4](formats/ac4.md) | 已有帧或包头诊断。接续验证音频载荷、呈现选择、关联元数据和交互 |

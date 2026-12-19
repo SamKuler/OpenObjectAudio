@@ -151,8 +151,15 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 | 选轨 | 同一帧的 `transportID` 须唯一。携带 transport 的帧按 `transport_id` 选择后，按所选映射检查 PCM 格式和轨号。等待帧执行相同的选择规则。所选映射以外的轨数可超过宿主输入宽度 |
 | 连续 | 同一 `flowID`、`frameFormatID` 的计数加 1，且 `start` 等于上一帧的终点 |
 | 节目末尾 | 超出 programme `end` 的 PCM 仍须读完，得到不含元素的场景帧 |
+| 局部时间 | `frameFormat` 的 `timeReference` 缺省为 `total`，块使用 `rtime` 与 `duration`；为 `local` 时块改用 `lstart` 与 `lduration`，从帧 `start` 起计（BS.2125-1 表 9、A1.4.9），四种类型的帧均可使用。`timeReference` 在一个 flow 内固定，新 flow 或 `reset()` 之后可以改变 |
 
-帧头字段按原样交付：ID、计数、类型、flowID、countToFull、时间字符串、changedIDs 以及该帧是否携带所选 transport。每帧的元数据（`metadata()`）是累积状态写回的 AXML 与 CHNA 行，经与文件读取相同的解析、绑定和时间线编译；元数据随帧更新，宿主以当前帧的 `metadata()` 对照场景元素的来源。
+帧头字段按原样交付：ID、计数、类型、flowID、countToFull、`timeReference`、时间字符串、changedIDs、该帧是否携带所选 transport，以及分段帧的段号、`numMetadataChunks`、`countToSameChunk` 与 `chunkAdmElement`。每帧的元数据（`metadata()`）是累积状态写回的 AXML 与 CHNA 行，经与文件读取相同的解析、绑定和时间线编译；元数据随帧更新，宿主以当前帧的 `metadata()` 对照场景元素的来源。
+
+### 局部时间的换算
+
+局部帧中的块记录帧 `start + lstart`，即节目时钟上的绝对时间。每次编译时，读取器从该时间减去节目起点和绑定到该通道的对象 `start`，得到写回的 `rtime`；`lduration` 写回为 `duration`。块的绝对时间在随后的 `intermediate` 帧、继承前驱和裁剪历史中保持不变，`rtime` 每次从它重算，因此偏移只施加一次。`metadata()` 的 AXML 中只出现 `rtime` 与 `duration`，与同一场景的 `total` 流逐字相同，属性顺序沿用帧中书写的顺序。
+
+`lstart` 与 `lduration` 接受 `hh:mm:ss.zzzzz`、`ss.zzzzz`、`zzzzzSfffff` 和 `hh:mm:ss.zzzzzSfffff`。BS.2125-1 允许 `lstart` 为负（块早于帧开始），但未规定负号写法；读取器接受前导 `-`。块可延伸到帧终点之后。`initializeBlock="1"` 的块不得带 `lduration`，其 `lstart` 被忽略。局部帧中出现 `rtime` 或 `duration`、`total` 帧中出现 `lstart` 或 `lduration` 均返回 `invalid`。换算后早于对象 `start` 的块返回 `invalid`（timeline）。对象的 `start` 仍以节目时钟计。
 
 ### 状态保持与增量更新
 
@@ -162,23 +169,53 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 读取器依据所选节目实际绑定到每个通道的对象起点分别裁剪历史，保留仍可使用的块、渐变前驱及未来块。块按 `rtime` 排序并在写回时重新编号。连续且省略元数据、transport 和 changedIDs 的 `intermediate` 帧复用已解析的文档。
 
+### 分段帧
+
+`divided` 帧把一帧的元数据分成若干段（BS.2125-1 A1.2.4、A1.3.3）。每段是一个独立的帧文档，`frameFormatID` 写作 `FF_xxxxxxxx_zz`，`zz` 为两位十六进制段号，从 1 起（A1.5.1）。段号等于 `numMetadataChunks` 的段为末段，携带随帧变化的动态元数据，其余为静态段。静态段在帧间轮换，可以在若干帧中省略。宿主按到达顺序逐段调用 `push()`：
+
+| 段 | 返回 | PCM |
+| --- | --- | --- |
+| 静态段 | `partial`，`sample_count` 与 `remaining()` 为 0，`start_sample` 为 0，epoch 与 `metadata()` 不变 | 无，紧接着推入下一段 |
+| 末段 | 与 `full` 帧相同的 `presented`、`resynchronised`，或 `waiting` | 读完该帧的样本 |
+
+读取器为每个静态段号保留最近收到的内容，新到的同号段整体替换旧段，所以段中删去的元素随之消失；`transportTrackFormat` 可以出现在任一段中，保留最近一次。末段到达时，读取器把各静态段与末段的元素合成一份完整快照，按 `full` 帧处理：同步合同、连续性、块的继承与裁剪、局部时间和 epoch 规则都与内容相同的 `full` 帧一致，帧头仍报告 `divided` 与末段的段号。静态段的更新从携带它的那一帧起生效（A1.2.5）。
+
+随机接入时，读取器从中途加入、间隙、新 flow、`reset()` 或失败之后开始收集，直到 1 至 `numMetadataChunks − 1` 号段各收到一次。此前的末段返回 `waiting`，与等待中的 `intermediate` 帧相同。紧接在连续的 `full`、`header`、`all` 或 `intermediate` 帧之后，尚未收到的静态段由上一帧的连续元数据补足；全部静态段到齐后只用分段内容。补足时不沿用上一帧的 `audioChannelFormat`，通道格式只来自分段。
+
+| 条件 | 结果 |
+| --- | --- |
+| 同一帧的各段 | 计数、flowID、`start`、`duration`、`timeReference` 与 `numMetadataChunks` 须相同，段号严格递增；重复、乱序、在末段之后再出现同帧的段返回 `invalid` |
+| `frameFormatID` | `divided` 帧缺少段号、段号为 00 或大于 `numMetadataChunks`、其他类型的帧带段号均返回 `invalid` |
+| `numMetadataChunks` | `divided` 帧必需，取值 2–255；连续的两帧之间改变返回 `invalid`（规范写作 should），不连续时重新收集 |
+| 帧属性 | `countToFull` 出现在 `divided` 帧上、`numMetadataChunks` 或 `countToSameChunk` 出现在其他类型的帧上、`countToSameChunk="0"` 均返回 `invalid`；`chunkAdmElement` 须为 ADM 元素类型名，只在 `divided` 帧上接受 |
+| 合成 | 同一 ID 出现在两段中返回 `invalid`；全部静态段到齐仍未收到 transport 返回 `invalid` |
+| 局部时间 | 静态段中带 `lstart` 或 `lduration` 的块返回 `unsupported`，这类时间只对所在帧有效，不能留给后续帧 |
+| 资源 | 保留的静态段文档总字节计入 `max_axml_bytes`，超出返回 `resource_limit` |
+
+丢失末段与丢失整帧一样，下一帧不连续，保留的静态段被丢弃。单个静态段丢失无法逐帧察觉：同号段到达前沿用旧内容，随机接入期间则一直等待到该段再次出现。`countToSameChunk` 只随帧头报告，不参与判断。静态段上的 `changedIDs` 只随帧头报告；合成帧是完整快照，过期元素由所在段的替换体现。
+
 ### 重同步与 epoch
 
 | `AdmSerialStatus` | 条件 | PCM |
 | --- | --- | --- |
 | `presented` | 帧延续上一帧，或是第一帧 | 按累积元数据呈现 |
-| `resynchronised` | 等待、间隙、计数跳跃、新 flow、`reset()` 或失败的 `push()` 之后，由 `header`、`full` 或 `all` 帧重建 | 按新元数据呈现 |
-| `waiting` | 没有可延续状态的 `intermediate` 帧，例如中途加入或丢帧之后 | 读完 PCM，场景帧不含元素 |
+| `resynchronised` | 等待、间隙、计数跳跃、新 flow、`reset()` 或失败的 `push()` 之后，由 `header`、`full`、`all` 帧或静态段已齐的分段帧末段重建 | 按新元数据呈现 |
+| `waiting` | 没有可延续状态的 `intermediate` 帧，或静态段尚未收齐的分段帧末段，例如中途加入或丢帧之后 | 读完 PCM，场景帧不含元素 |
+| `partial` | 分段帧的静态段 | 无 PCM，继续推入同帧的下一段 |
 
-同一 flow 丢帧后，等待帧沿用已知节目起点。首次加入、新 flow、`reset()` 或帧处理失败后，等待帧从时间 0 计时。帧间中断或节目起点改变时，`epoch` 加 1，宿主据此重置渲染器。帧处理失败会丢弃连续状态，随后收到的 `intermediate` 帧进入 `waiting`，直到下一个完整帧。提前调用 `push()` 属于调用顺序错误，原帧继续可读。
+同一 flow 丢帧后，等待帧沿用已知节目起点。首次加入、新 flow、`reset()` 或帧处理失败后，等待帧从时间 0 计时。帧间中断或节目起点改变时，`epoch` 加 1，宿主据此重置渲染器。帧处理失败会丢弃连续状态和保留的静态段，随后收到的 `intermediate` 帧或分段帧末段进入 `waiting`，直到下一个完整帧或静态段收齐的分段帧。提前调用 `push()` 属于调用顺序错误，原帧继续可读。
 
 ### 未支持
 
-`divided` 帧、`timeReference="local"`、非 PCM 的 `audioTrack`、同一帧中多个 `transportTrackFormat` 且未以 `transport_id` 选择、帧头元素上未定义的属性均返回 `unsupported`，带帧内行列位置。`profileList` 不参与处理。帧文档与累积 AXML 分别受 `AdmReaderLimits` 的 XML 预算约束，单帧或累积 AXML 超出字节预算时返回 `resource_limit`。
+非 PCM 的 `audioTrack`、同一帧中多个 `transportTrackFormat` 且未以 `transport_id` 选择、帧头元素上未定义的属性均返回 `unsupported`，带帧内行列位置。局部帧的块所在通道若被起点不同的多个对象使用，`rtime` 无法唯一确定，返回 `unsupported`（timeline）。`profileList` 不参与处理。帧文档与累积 AXML 分别受 `AdmReaderLimits` 的 XML 预算约束，单帧或累积 AXML 超出字节预算时返回 `resource_limit`。
 
 ### 验证范围
 
 `ooa.adm_serial` 构造两个单声道对象、6 个 20 ms 帧的流，对象 PCM 在 transport 中交换轨号，块在帧间交替 jump 与渐变。完整帧流、完整帧加 `intermediate` 帧流、带命名空间并经 `coreMetadata` 承载的混合流，以 397 与 1000 样本的不规则分块读出，渲染为 5.1 后与同一内容的整文件 BW64 经 `AdmReader` 渲染的结果逐样本比较（差小于 10⁻⁵）。另外覆盖中途加入时的 `waiting` 与首个完整帧的重同步、丢帧、计数跳跃、新 flow 的 epoch、初始化块、`changedIDs` 的增删与过期、各类非法和未支持帧、调用顺序误用、单帧与累积 AXML 预算、两个 transport 的选择及 `reset()`。测试还核对完整帧撤回预告、40 ms 渐变跨帧、错时共享通道的有效 PCM 平面、四块预算下的历史裁剪与异宽 transport 的选轨。安装消费测试经共享库推入一个等待帧和一个完整帧并渲染立体声输出。
+
+分段帧以同一内容的整帧流和分段流并行推入两个读取器，按 A2.3 的分法把每帧拆为四段（节目、内容与对象；pack 与 stream 格式；track 格式与 UID；通道格式与块），首帧携带全部段，此后每帧轮换一个静态段，逐帧比较状态、epoch、帧头起点与样本数、累积 AXML 及 5.1 PCM 平面，并与整文件参考比较。另覆盖只有两段且静态段只发一次的流、`full` 或 `intermediate` 帧之后接分段帧、中途加入后第三帧收齐静态段的重同步、丢失整帧或只丢末段后由带初始化块的分段帧恢复、加入期间丢失静态段时持续等待、`timeReference="local"` 的分段流，以及在第 4 帧随静态段删除对象 o2 的生效时刻。错误路径覆盖段重复、乱序、末段之后的同帧段、段号越界或为 00、缺少段号、整帧带段号、`numMetadataChunks` 缺失或取 1 或出现在整帧上或在同帧与连续帧间改变、`countToFull`、`countToSameChunk="0"`、同帧段的起点或时间基准不一致、跨段重复 ID、错误的 `chunkAdmElement`、缺少 transport、静态段带局部时间块和静态段超出字节预算，每次失败后下一帧分段末段进入 `waiting`，收齐全部段的帧恢复为 `resynchronised`。安装消费测试在完整帧之后推入两段的分段帧并读出其 PCM。
+
+局部时间以同一场景的 `total` 流和 `local` 流并行推入两个读取器，以 397 与 1000 样本分块读出，逐帧比较状态、epoch、帧头起点与样本数、累积 AXML（不含 `lstart`、`lduration`）、epoch 变化时的渲染器重置及 5.1 PCM 平面。`lstart` 轮换三种写法并含负值，`lduration` 交替使用两种写法。覆盖首帧起点为 10:00:00 的完整帧流、完整帧加 `intermediate` 帧、空帧与提前声明、负 `lstart` 重复前一块、中途从 `intermediate` 加入后由完整帧重同步、丢帧后的重同步、`coreMetadata` 承载的初始化块，以及对象 `start` 为 40 ms 时跨帧渐变的方位角与写回的 `rtime`（核对未重复减去偏移）。另覆盖新 flow 改为 `total`、`reset()` 后改回 `local`、同一 flow 内改变 `timeReference`、非法取值、两类属性混用、错误的时间格式、初始化块的 `lduration`、早于对象起点的块及起点不同的共享通道，每次失败后由完整帧恢复。
 
 读取器在工作线程解析并绑定元数据。继承前驱或裁剪历史改变文档时，读取器会再次解析并绑定最终快照。每帧耗时取决于对象数量、共享通道和更新方式，宿主应在目标硬件上测量。
 
@@ -188,4 +225,4 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 
 自动验证使用原创多轨信号、真实 BW64 区块和独立参考。测试分别核对源 PCM、身份、精确时间和目标输出，并覆盖分块、seek、失败恢复及持有对象的寿命。参考分为完整 Python EAR 文件渲染、自定义顶侧布局的 polar 组件和闭式数值向量；各自的证明范围独立记录。具体平台、次数和差值见[验证记录](../VALIDATION.md)。
 
-allocentric 面板器、Matrix、HOA、S-ADM 的分块帧与各运输方式、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
+allocentric 面板器、Matrix、HOA、S-ADM 的各运输方式、压缩 XML 及更广制作 profile 均按后续范围推进。ADM 点对象与 DirectSpeakers 使用通用直接声渲染的 2、6、8、10、12、16 路目标；7.1.4 与 9.1.6 的几何、标签与参考对照见[渲染合同](../rendering.md#714-与-916-目标)。同时构建 liboar 时，同样的帧可渲染为[双耳输出](../rendering.md#双耳输出)。
