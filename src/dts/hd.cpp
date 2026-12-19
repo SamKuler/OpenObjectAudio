@@ -398,7 +398,49 @@ void read_mix_tail(Fields& descriptor, const DtsHdFrame& frame, DtsHdAsset& asse
     asset.mix.tail_error = failure.reason;
 }
 
-void inspect(const DtsFrame& source, DtsHdFrame& frame) {
+// Table 7-2. Only a record with one presentation and one asset matches
+// the implied counts. A later declaration of several assets replaces the
+// record, so an older single-asset layout is never revived.
+void restore_static(const dts::ExssStatics::Layer& layer, DtsHdFrame& frame) {
+    if (!layer.inheritable) throw Failure{"unsupported_dts_exss_inherited_layout"};
+    frame.static_fields = frame.inherited_static = true;
+    frame.reference_clock = layer.reference_clock;
+    frame.duration_samples = layer.duration_samples;
+    frame.presentation_count = frame.asset_count = 1;
+    frame.presentations[0].substream_mask = layer.substream_mask;
+    frame.presentations[0].asset_masks = layer.asset_masks;
+    frame.mix_count = layer.mix_count;
+    frame.mix_groups = layer.mix_groups;
+}
+
+// Static per-asset values are keyed by the asset ID of the same substream.
+void restore_mapping(const dts::ExssStatics::Layer& layer, DtsHdAsset& asset, bool& stereo, bool& six) {
+    if (asset.index != layer.asset_index) throw Failure{"dts_exss_inherited_asset_mismatch"};
+    asset.sample_rate = layer.sample_rate;
+    asset.channels = layer.channels;
+    asset.pcm_bits = layer.pcm_bits;
+    asset.one_to_one = layer.one_to_one;
+    asset.channel_mask = layer.channel_mask;
+    asset.representation_type = layer.representation_type;
+    stereo = layer.embedded_stereo;
+    six = layer.embedded_six;
+}
+
+void record_static(const DtsHdFrame& frame, bool stereo, bool six, dts::ExssStatics::Layer& layer) {
+    const auto& p = frame.presentations[0];
+    const auto& asset = frame.assets[0];
+    layer = {.declared = true, .inheritable = frame.presentation_count == 1 && frame.asset_count == 1,
+             .reference_clock = frame.reference_clock, .duration_samples = frame.duration_samples,
+             .substream_mask = p.substream_mask, .asset_masks = p.asset_masks,
+             .mix_count = frame.mix_count, .mix_groups = frame.mix_groups,
+             .asset_index = asset.index, .sample_rate = asset.sample_rate, .channels = asset.channels,
+             .pcm_bits = asset.pcm_bits, .channel_mask = asset.channel_mask,
+             .representation_type = asset.representation_type, .one_to_one = asset.one_to_one,
+             .embedded_stereo = stereo, .embedded_six = six};
+}
+
+void inspect(const DtsFrame& source, DtsHdFrame& frame, const dts::ExssStatics::Layer* inherited,
+             dts::ExssStatics::Layer* declared) {
     frame.byte_count = source.frame_bytes;
     frame.header_bytes = source.header_bytes;
     frame.index = source.exss_index;
@@ -409,6 +451,7 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
     fields.skip(32 + 8 + 2 + 1 + (source.large_header ? 12 : 8) + size_bits);
     frame.static_fields = fields.read(1);
     if (frame.static_fields) read_static(fields, frame);
+    else if (inherited) restore_static(*inherited, frame);
     else frame.presentation_count = frame.asset_count = 1;
 
     auto assets = std::span(frame.assets).first(frame.asset_count);
@@ -420,13 +463,18 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
         if (offset > frame.byte_count) throw Failure{"exss_asset_size"};
     }
     unsigned used{};
+    bool first_stereo{}, first_six{};
     for (auto& asset : assets) {
         auto descriptor = fields.descriptor();
         asset.index = descriptor.read(3);
         if (used & (1U << asset.index)) throw Failure{"exss_duplicate_asset"};
         used |= 1U << asset.index;
         bool stereo{}, six{};
-        if (frame.static_fields) read_mapping(descriptor, asset, stereo, six);
+        if (frame.inherited_static) restore_mapping(*inherited, asset, stereo, six);
+        else if (frame.static_fields) read_mapping(descriptor, asset, stereo, six);
+        if (&asset == &assets.front()) first_stereo = stereo, first_six = six;
+        // §7.5.3.2. The embedded downmix flags and the mixing layout select
+        // the dynamic fields that follow, also when they were inherited.
         read_dynamic(descriptor, frame, asset, stereo, six);
         read_navigation(descriptor, size_bits, asset);
         if (frame.mix_count) read_mix_tail(descriptor, frame, asset);
@@ -450,6 +498,8 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame) {
         if (p.core_substream == frame.index && !(available & (1U << p.core_asset)))
             throw Failure{"exss_missing_core_asset"};
     }
+    if (declared && frame.static_fields && !frame.inherited_static)
+        record_static(frame, first_stereo, first_six, *declared);
 }
 } // namespace
 
@@ -468,7 +518,8 @@ std::string_view dts::inspect_components(DtsHdAsset& asset, Bytes exss) noexcept
     return failure.reason;
 }
 
-DtsHdResult dts::parse_exss_directory(Bytes bytes) noexcept {
+DtsHdResult dts::parse_exss_directory(Bytes bytes, const ExssStatics::Layer* inherited,
+                                      ExssStatics::Layer* declared) noexcept {
     const auto probe = probe_dts_frame(bytes);
     if (probe.status == DtsProbeStatus::need_more)
         return {DtsHdStatus::need_input, probe.required_bytes};
@@ -478,7 +529,7 @@ DtsHdResult dts::parse_exss_directory(Bytes bytes) noexcept {
         return {DtsHdStatus::error, 0, "expected_exss"};
     DtsHdResult result;
     try {
-        inspect(probe.frame, result.frame);
+        inspect(probe.frame, result.frame, inherited, declared);
         result.status = DtsHdStatus::frame_ready;
         return result;
     } catch (const Failure& failure) {

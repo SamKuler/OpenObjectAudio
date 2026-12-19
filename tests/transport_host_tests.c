@@ -362,7 +362,78 @@ static void uhd(void) {
     api.destroy(handle);
 }
 
+static uint8_t* load(const char* path, uint32_t* size) {
+    FILE* file = fopen(path, "rb");
+    CHECK(file && fseek(file, 0, SEEK_END) == 0);
+    const long length = ftell(file);
+    CHECK(length >= 0 && length < (1l << 24) && fseek(file, 0, SEEK_SET) == 0);
+    uint8_t* bytes = malloc((size_t)length + 1);
+    CHECK(bytes && fread(bytes, 1, (size_t)length, file) == (size_t)length);
+    fclose(file);
+    *size = (uint32_t)length;
+    return bytes;
+}
+
+/* dts-compatible P SEGMENT [-- SEGMENT ...]. A segment is the expected
+ * carrier file, the rejected call and its offset, then one file per AU.
+ * The call is - for none, or the zero-based AU index, where the AU count
+ * names finish. Bursts before a rejection must match the carrier file.
+ * One handle serves every segment, with reset in between, so each later
+ * segment also checks recovery. */
+static int dts_compatible_files(int argc, char** argv) {
+    CHECK(argc >= 4);
+    ooa_transport* handle;
+    CHECK(api.create_dts_compatible((uint32_t)strtoul(argv[2], NULL, 10), &handle) == OOA_TRANSPORT_OK);
+    for (int i = 3; i < argc; ++i) {
+        CHECK(i + 2 < argc);
+        uint32_t reference_size, cursor = 0;
+        uint8_t* reference = load(argv[i++], &reference_size);
+        const int fails = strcmp(argv[i], "-") != 0;
+        const unsigned long index = fails ? strtoul(argv[i], NULL, 10) : (unsigned long)-1;
+        const unsigned long long offset = strtoull(argv[++i], NULL, 10);
+        ++i;
+        ooa_transport_result r;
+        unsigned long count = 0;
+        int rejected = 0;
+        for (; i < argc && strcmp(argv[i], "--"); ++i, ++count) {
+            if (rejected) continue;
+            uint32_t size;
+            uint8_t* au = load(argv[i], &size);
+            const ooa_transport_status status = api.push(handle, au, size, &r);
+            free(au);
+            if (count == index) {
+                CHECK(status == OOA_TRANSPORT_REJECTED && !r.burst_count && r.error && *r.error);
+                CHECK(r.error_offset == offset);
+                rejected = 1;
+                continue;
+            }
+            CHECK(status == OOA_TRANSPORT_OK && r.burst_count <= 1);
+            for (uint32_t j = 0; j < r.burst_count; ++j) {
+                const ooa_transport_burst* b = &r.bursts[j];
+                CHECK(b->carrier_channels == 2 && b->byte_count <= reference_size - cursor);
+                CHECK(memcmp(b->bytes, reference + cursor, b->byte_count) == 0);
+                cursor += b->byte_count;
+            }
+        }
+        if (!rejected) {
+            const ooa_transport_status status = api.finish(handle, &r);
+            CHECK(!r.burst_count);
+            if (count == index) CHECK(status == OOA_TRANSPORT_REJECTED && r.error && r.error_offset == offset);
+            else CHECK(status == OOA_TRANSPORT_OK && !fails);
+        }
+        CHECK(cursor == reference_size);
+        free(reference);
+        CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+    }
+    api.destroy(handle);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && !strcmp(argv[1], "dts-compatible")) {
+        CHECK(ooa_transport_get_api(OOA_TRANSPORT_ABI_MAJOR, 4, sizeof(api), &api) == OOA_TRANSPORT_OK);
+        return dts_compatible_files(argc, argv);
+    }
     CHECK(argc == 3);
     negotiate();
     ooa_transport* invalid;

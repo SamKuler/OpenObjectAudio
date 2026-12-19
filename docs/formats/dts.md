@@ -45,9 +45,25 @@ ooa_streams decode dts-core film.mkv core.f32le --coded-stream 1 --presentation 
 
 ### 跨子流节目
 
-ABI 1.48 的原生读取器按最高编号子流的节目目录选择音频。使用 `--presentation` 指定节目，单个活动资产沿用对应的原生解码选项，多个活动资产使用 `--dts-native-mix`。同一 AU 内，子流按 ExSS 0 至 3 连续排列，合计最多八份资产描述符。各层须携带静态目录，参考时钟、帧长、显式时间码和已声明的混音输出布局须一致。传输层可以在附加子流同步字前添加 1 至 3 个零字节以对齐到 32 位边界。
+ABI 1.48 的原生读取器按最高编号子流的节目目录选择音频。使用 `--presentation` 指定节目，单个活动资产沿用对应的原生解码选项，多个活动资产使用 `--dts-native-mix`。同一 AU 内，子流按 ExSS 0 至 3 连续排列，合计最多八份资产描述符。各层的参考时钟、帧长、显式时间码和已声明的混音输出布局须一致，省略静态字段的层见下文。传输层可以在附加子流同步字前添加 1 至 3 个零字节以对齐到 32 位边界。
 
 [节目表](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)为每个子流单独编码资产掩码。读取器把子流编号乘以 8 再加上本地 ID，按所得编号从低到高混合。例如两个子流各自的资产 0 分别对应位 0 和位 8，合并掩码为 `0x101`。各层目录和长度都会校验，解码时只检查所选的组件载荷。`ooa_streams inspect dts` 检查全部载荷。[跨子流对照](../../tests/dts_exss_chain.py)覆盖资产换序、分片与显式时间码、增益继承、未选载荷损坏、MKV 和 MP4 的编辑与跳转。
+
+#### 省略静态字段
+
+[表 7-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=98) 允许某层把 `bStaticFieldsPresent` 置 0。这样的层只有一个节目和一个资产。头部的参考时钟、帧长、节目掩码和混音输出布局，以及描述符中的位深、采样率、声道数、扬声器映射和嵌入下混标志都不再出现。读取器按子流编号分别保存本次读取中最近一次的声明，后续 AU 重新声明时整体替换。继承的嵌入下混标志、声道数和混音布局仍决定动态字段的长度，DRC、混音系数和组件导航每个 AU 都重新解析。资产长度、偏移和兼容 Core 链接始终在线路上，不继承。显式时间码也不继承。
+
+继承只在有可靠前序的连续读取中启用：
+
+- 该层尚无声明时报 `dts_exss_chain_missing_static_fields`，字节偏移指向省略的那一层。reset 或跳转后，须从各层都带静态目录的 AU 开始。
+- 被继承的声明须只有一个节目和一个资产，否则报 `unsupported_dts_exss_inherited_layout`。多资产换序的层因此每个 AU 都须声明。
+- 省略层的资产 ID 须与声明相同，否则报 `dts_exss_inherited_asset_mismatch`。
+- 声明只在整个 AU 通过检查后生效。读取器快照和副本保留已读的声明，reset 清除。
+- 只含 ExSS 0 的 AU 维持原有处理。不读前序的单 AU 检查，包括无状态的 `inspect_exss_chain` 和 `ooa` 命令行对 DTS-HD 容器的逐包探测，仍要求多子流 AU 的各层携带静态目录。
+
+`ooa_streams inspect dts` 对使用了继承值的 AU 输出 `"exss_inherited_static":true`，C++ 的 `DtsHdFrame::inherited_static` 含义相同。原生解码、`pack dts-compatible`、IEC 61937 的 `create_dts_compatible` 和 C 读取器都按上述规则读取。
+
+开发环境无法访问 ETSI 网站，以上条件依据表 7-2 的字段结构和 FFmpeg `libavcodec/dca_exss.c` 的同类处理整理，没有逐条对照规范原文。[继承对照](../../tests/dts_exss_inheritance.py)把上层目录写成每个 AU 完整声明和合法省略两种形式，用原生 XLL 比较 PCM、节目掩码和源偏移，并覆盖首次缺失、分层更新、预卷、跳转、快照、reset、多资产布局和资产 ID 不符。[兼容 Core 提取](../../tests/transport_cli.py)和[跨子流混音](../../tests/dts_exss_chain.py)也对照两种形式。商业发行流互通仍待验证。
 
 ## ExSS 0 多资产混音
 

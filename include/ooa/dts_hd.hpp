@@ -107,7 +107,10 @@ struct DtsHdPresentation {
 struct DtsHdFrame {
     std::size_t byte_count{}, header_bytes{};
     unsigned index{};
-    bool static_fields{};
+    // Directory values are known. In an ExSS chain read with a reader's
+    // inheritance state, inherited_static marks values that a substream
+    // omitted and took from its last declaration in the same read.
+    bool static_fields{}, inherited_static{};
     unsigned reference_clock{}, duration_samples{}; // Hz and cycles at that clock, if static.
     unsigned presentation_count{}, asset_count{};
     std::array<DtsHdPresentation, 8> presentations{};

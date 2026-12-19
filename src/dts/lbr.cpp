@@ -122,20 +122,21 @@ struct LbrDecoder::State {
 LbrDecoder::LbrDecoder(std::optional<unsigned> presentation, lbr::Mix mix) : selection_{presentation}, mix_(mix) {}
 LbrDecoder::~LbrDecoder() = default;
 LbrDecoder::LbrDecoder(const LbrDecoder& other)
-    : selection_(other.selection_), mix_(other.mix_),
+    : selection_(other.selection_), statics_(other.statics_), mix_(other.mix_),
       state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr),
       failed_(other.failed_) {}
 
 void LbrDecoder::reset() noexcept {
     state_.reset();
     selection_.asset_id.reset();
+    statics_.clear();
     failed_ = false;
 }
 
 DtsPcmResult LbrDecoder::decode(Bytes bytes) {
     if (failed_) return {.error = "DTS Express decoder requires reset", .failure = Failure::backend};
     failed_ = true;
-    auto unit = selection_.presentation ? inspect_exss_chain(bytes, true) : inspect_programmes(bytes, true);
+    auto unit = selection_.presentation ? inspect_exss_chain(bytes, true, statics_) : inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};

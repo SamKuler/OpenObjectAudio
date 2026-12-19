@@ -173,3 +173,69 @@ def aligned_units(units, distance, *, channels=8, buffered=False):
     parts = alignment_parts(units, distance, channels=channels, buffered=buffered)
     return tuple(multiplex((part,), order=(0,), masks=(1,), links=(0,), static=i == 0)
                  for i, part in enumerate(parts))
+
+
+def omit_static(layer, *, asset_index=None):
+    """Rewrite one short-header ExSS with bStaticFieldsPresent = 0, Table 7-2.
+
+    The header's static block and each descriptor's static block (Table 7-5)
+    are removed. Dynamic fields, payload sizes and Core links stay on the wire.
+    A decoder takes the removed values from the last declaration of the same
+    ExSS index. asset_index rewrites the descriptor IDs, for mismatch tests.
+    """
+    size = ((int.from_bytes(layer[5:7], 'big') >> 5) & 255) + 1
+    text = bits((8 * (size - 2), int.from_bytes(layer[:size - 2], 'big')))
+    assert text[42] == '0' and text[67] == '1', 'short header with static fields'
+    index = int(text[40:42], 2)
+    pos = 68
+
+    def take(width):
+        nonlocal pos
+        pos += width
+        return int(text[pos - width:pos] or "0", 2)
+    take(2), take(3)
+    assert not take(1), 'timecode'
+    presentations, assets = take(3) + 1, take(3) + 1
+    active = [take(index + 1) for _ in range(presentations)]
+    for mask in active:
+        for _ in range(bin(mask).count('1')):
+            take(8)
+    if take(1):  # Mixing metadata: adjustment level, output masks.
+        take(2)
+        width = 4 + 4 * take(2)
+        for _ in range(take(2) + 1):
+            take(width)
+    sizes = text[pos:pos + 16 * assets]
+    pos += 16 * assets
+    body = bits((1, 0)) + sizes
+    for _ in range(assets):
+        start = pos
+        length = 8 * (take(9) + 1)
+        number = take(3)
+        if take(1):
+            take(4)
+        if take(1):
+            take(24)
+        if take(1):
+            take(8 * (take(10) + 1))
+        take(5), take(4)
+        channels = take(8) + 1
+        if take(1):  # One-to-one mapping.
+            take(int(channels > 2) + int(channels > 6))
+            if take(1):
+                take(4 + 4 * take(2))
+            assert not take(3), 'speaker remapping sets'
+        else:
+            take(3)
+        dynamic = text[pos:start + length]
+        number = number if asset_index is None else asset_index
+        field = bits((3, number)) + dynamic
+        count = (9 + len(field) + 7) // 8
+        body += (bits((9, count - 1)) + field).ljust(8 * count, '0')
+        pos = start + length
+    body += text[pos:]  # Core links and the original padding.
+    payload = layer[size:]
+    size = 4 * ((67 + len(body) + 16 + 31) // 32)
+    head = text[:43] + bits((8, size - 1), (16, size + len(payload) - 1)) + body
+    header = int(head.ljust((size - 2) * 8, '0'), 2).to_bytes(size - 2, 'big')
+    return header + pack('>H', crc_hqx(header[5:], 0xffff)) + payload

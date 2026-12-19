@@ -37,6 +37,7 @@ public:
 private:
     Output output_;
     ExssSelection selection_;
+    ExssStatics statics_;
     CoreSpan span_;
     CoreGroup group_;
     unsigned core_aus_{};

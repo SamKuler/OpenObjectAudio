@@ -516,6 +516,18 @@ if(BUILD_TESTING AND ooa_dts_hra_enabled)
         "${PROJECT_SOURCE_DIR}/tests/dts_exss_mix.py" ${ooa_exss_args})
 endif()
 
+# Omitted ExSS static fields decode through the native XLL bed, which every
+# build with the streams tool provides. No ETSI tables are needed.
+if(BUILD_TESTING AND TARGET ooa_streams AND TARGET ooa_dts_host_fixture)
+    set(ooa_inheritance_args $<TARGET_FILE:ooa_streams> $<TARGET_FILE:ooa_dts_host_fixture>)
+    if(TARGET ooa_shared)
+        list(APPEND ooa_inheritance_args --library $<TARGET_FILE:ooa_shared>
+             --python-dir "${PROJECT_SOURCE_DIR}/python")
+    endif()
+    add_test(NAME ooa.dts_exss_inheritance COMMAND "${Python3_EXECUTABLE}" -B
+        "${PROJECT_SOURCE_DIR}/tests/dts_exss_inheritance.py" ${ooa_inheritance_args})
+endif()
+
 if(OOA_ENABLE_SANITIZERS)
     foreach(ooa_consumer IN ITEMS
             ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests

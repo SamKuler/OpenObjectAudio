@@ -60,7 +60,7 @@
 | [DTS-UHD 随机访问](formats/dts-uhd-objects.md#按区间导出) | ABI 1.10 工作线程副本、C++20 宿主索引和 CLI 范围导出。裸流、普通和分片 MP4，与顺序输出逐样本对照 | 已建索引的 XLL 声道床、点对象与声场，双耳限 48 kHz 固定头位。动态头姿待验证。原生 Core/HD 快照见上行 |
 | [DTS-UHD 声道混合](formats/dts-uhd.md) | 默认检查 FTOC。可选 ABI 1.23、Python 和 `ooa_streams` 实验性 ACE 解码，单流集、44.1/48 kHz、自写 1/2/6/8/10 路波形和 234 AU 外部测试 | 宿主接收裸流或完整 AU，码流工具也支持 48 kHz 普通及分片 MP4。默认保留编码顺序。声道绑定完整时可渲染。掩蔽估算和多对立体声的自动绑定待独立参考 |
 | [AC-4](formats/ac4.md)、[MPEG-H](formats/mpegh.md) | 分别检查公共 TOC 前缀、MHAS 包头与载荷边界 | 音频解码与对象重构待实现 |
-| [IEC 61937](TRANSPORT_API.md) | 独立 C ABI 1.4，AC-3、E-AC-3/JOC、[DTS 兼容 Core](TRANSPORT_API.md#提取兼容-core)、[DTS-HD 八通道与双通道](TRANSPORT_API.md#dts-hd-type-iv)、TrueHD MAT 封装、排空、按帧交付与离线检查 | 原始编码内容随载波保留。独立 XLL/LBR 及 [DTS-UHD 多突发](TRANSPORT_API.md#dts-uhd-多突发)限实验性封装。实时 MAT 2.0 编码待实现，HDMI 直通待实测 |
+| [IEC 61937](TRANSPORT_API.md) | 独立 C ABI 1.4，AC-3、E-AC-3/JOC、[DTS 兼容 Core](TRANSPORT_API.md#提取兼容-core)、[DTS-HD 八通道与双通道](TRANSPORT_API.md#dts-hd-type-iv)、TrueHD MAT 封装、排空、按帧交付与离线检查 | 原始编码内容随载波保留。兼容 Core 按节目跨 ExSS 0 至 3 选择，连续读取时各层可沿用本层上次声明的静态目录。独立 XLL/LBR 及 [DTS-UHD 多突发](TRANSPORT_API.md#dts-uhd-多突发)限实验性封装。实时 MAT 2.0 编码待实现，HDMI 直通待实测 |
 | macOS HDMI / DisplayPort | [`ooa_hdmi --check`](formats/hdmi.md) 核对载波、物理和虚拟格式，区分当前及可用路线 | 候选描述符用于诊断，接收端解码另验 |
 | Windows WASAPI | [跨平台生成 IEC 描述符](formats/hdmi.md)，Windows 端查询独占格式支持 | 已验证描述符字节与 Windows x64 交叉链接。实际驱动、时钟和接收端待验 |
 

@@ -60,7 +60,9 @@ Framer::Result Framer::finish() noexcept {
 }
 
 Framer::Result Framer::read_exss_chain(std::span<const std::uint8_t> bytes) {
-    return advance(bytes, bytes.empty(), inspect_exss_chain);
+    return advance(bytes, bytes.empty(), [this](std::span<const std::uint8_t> prefix, bool end) {
+        return inspect_exss_chain(prefix, end, statics_);
+    });
 }
 
 void Framer::reset() noexcept {
@@ -68,6 +70,7 @@ void Framer::reset() noexcept {
     delivered_ = required_ = 0;
     offset_ = 0;
     failure_ = {};
+    statics_.clear();
     closed_ = false;
 }
 

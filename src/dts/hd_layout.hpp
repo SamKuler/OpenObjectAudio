@@ -3,17 +3,48 @@
 
 #include <ooa/dts_access_unit.hpp>
 
+#include <array>
 #include <optional>
 
 namespace ooa::dts {
 
+// TS 102 114 Table 7-2. Without bStaticFieldsPresent a directory has one
+// presentation and one asset, and its descriptor omits the per-stream
+// static block of Table 7-5. The values, including the mixing layout and
+// the embedded downmix flags that the dynamic fields depend on, remain those
+// of the last declaration with the same ExSS index. Readers keep one record
+// per index for a continuous read and clear it on reset.
+struct ExssStatics {
+    struct Layer {
+        bool declared{}, inheritable{}; // Inheritable: one presentation and one asset.
+        unsigned reference_clock{}, duration_samples{};
+        unsigned substream_mask{};
+        std::array<unsigned, 4> asset_masks{};
+        unsigned mix_count{};
+        std::array<unsigned, 4> mix_groups{};
+        unsigned asset_index{}, sample_rate{}, channels{}, pcm_bits{}, channel_mask{}, representation_type{};
+        bool one_to_one{}, embedded_stereo{}, embedded_six{};
+    };
+    std::array<Layer, 4> layers{};
+    void clear() noexcept { layers = {}; }
+};
+
 // A shared directory bounds offsets for every asset. For a
 // multi-asset AU validate the chosen payload after resolving the mask.
-DtsHdResult parse_exss_directory(std::span<const std::uint8_t> bytes) noexcept;
+// With inherited, an omitted static block is restored from that record.
+// With declared, a present static block is copied for later AUs.
+DtsHdResult parse_exss_directory(std::span<const std::uint8_t> bytes, const ExssStatics::Layer* inherited = nullptr,
+                                 ExssStatics::Layer* declared = nullptr) noexcept;
 DtsAccessUnitResult inspect_programmes(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
 // The highest ExSS directory defines the available presentations. In the
 // combined directory, bit 8 * substream + asset identifies one voice.
+// Without state every layer of a chain must carry its static fields.
 DtsAccessUnitResult inspect_exss_chain(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
+// A continuous read. Layers of a chain may omit static fields after an
+// earlier AU of the same read declared them. Declarations are recorded
+// only when the AU is complete and valid.
+DtsAccessUnitResult inspect_exss_chain(std::span<const std::uint8_t> bytes, bool at_end,
+                                       ExssStatics& statics) noexcept;
 std::string_view inspect_components(DtsHdAsset& asset, std::span<const std::uint8_t> exss) noexcept;
 
 // The ExSS directory and component inspection already verified sync and extent.

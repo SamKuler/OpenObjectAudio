@@ -270,7 +270,7 @@ ooa_transport_status OOA_TRANSPORT_CALL reset(ooa_transport* handle) noexcept {
     if (!handle) return OOA_TRANSPORT_INVALID_ARGUMENT;
     if (handle->mat) handle->mat->reset();
     if (handle->hd) handle->hd->reset();
-    if (handle->compatible) handle->compatible->span.reset();
+    if (handle->compatible) handle->compatible->reset();
     if (handle->uhd) handle->uhd->framer = {};
     if (handle->output) handle->output->reset();
     handle->state = State::open;

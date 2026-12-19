@@ -11,16 +11,35 @@ from uuid import UUID
 
 from dts_ace import frame, spectral
 from dts_ace_mp4 import pair, track as ace_track
+from dts_exss_chain import substream
 from dts_express_container import express
 from dts_hd_mp4_cli import hd as core_track
 from dts_mp4_fixture import mp4, pcm_track, track
-from fixtures.dts_embedded import core_parts, embedded, multiplex, packet, split, split_core
+from fixtures.dts_embedded import asset, core_parts, embedded, multiplex, omit_static, packet, split, split_core
+from fixtures.dts_mix import Direct, Matrix, mix_au
 from truehd_eight import surround
 from truehd_probe import stereo
 from truehd_render_clock import stream
 
 
 HERE = Path(__file__).parent
+SYNC = bytes.fromhex('02b09261')  # Embedded Core sync, TS 102 114 §7.5.3.4.
+
+
+def lower(core, *, channels=2, pad=False):
+    """ExSS 0 with one Core asset. Programme 1 of the upper directory selects it."""
+    data = mix_au((core,), (None,), channels=[channels], masks=(1,), links=(0,))
+    return data + bytes(-len(data) % 4 if pad else 0)
+
+
+def upper(parts, programmes, links, **kwargs):
+    """ExSS 1. Every substream numbers its assets from 0, links use 8 * substream + asset."""
+    return substream(parts, (Direct(61),) * len(parts), *programmes, links=links, **kwargs)
+
+
+def chain(low, high, links=(0, 0, 8), **kwargs):
+    # Programme 0 mixes both voices. 1 and 2 each select one substream.
+    return lower(low) + upper((high,), ((1, 1), (1, 0), (0, 1)), links, **kwargs)
 
 
 class Delivery(unittest.TestCase):
@@ -373,6 +392,223 @@ class Delivery(unittest.TestCase):
         self.assertEqual((actual['carrier_rate_hz'], actual['carrier_frames']), (24000, 2048))
         self.assertEqual(path.read_bytes(), expected)
 
+    def chain_reject(self, data, presentation):
+        """The packer's byte offset for a rejected stream."""
+        source, dst = self.root / 'bad.dts', self.root / 'bad.iec'
+        source.write_bytes(data)
+        result = subprocess.run([streams, 'pack', 'dts-compatible', source, dst, '--presentation', str(presentation)],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse(result.stdout or dst.exists())
+        head, _, _ = result.stderr.partition(':')
+        self.assertTrue(head.startswith('byte '), result.stderr)
+        return int(head[5:])
+
+    def host(self, presentation, *segments):
+        """Run the C table on one handle, with reset between segments.
+
+        A segment is (carrier, AUs) or (carrier, AUs, rejected call, offset).
+        """
+        args = [host, 'dts-compatible', str(presentation)]
+        for n, (expected, units, *failure) in enumerate(segments):
+            path = self.root / f'host-{n}.iec'
+            path.write_bytes(expected)
+            call, offset = failure or ('-', 0)
+            args += ['--'] * bool(n) + [path, str(call), str(offset)]
+            for i, unit in enumerate(units):
+                path = self.root / f'host-{n}-{i}.dts'
+                path.write_bytes(unit)
+                args.append(path)
+        result = subprocess.run(args, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def core_carrier(self, cores):
+        path, _ = self.carrier('dts', b''.join(cores))
+        return path.read_bytes()
+
+    def test_compatible_exss_chain(self):
+        a, b, c = core_track(self.root / 'core-varying.dts').samples
+        count = 160
+        low = [(a, b, c)[i % 3] for i in range(count)]
+        high = [(b, c, a)[i % 3] for i in range(count)]
+        third = [(c, a, b)[i % 3] for i in range(count)]
+        units = [chain(x, y) for x, y in zip(low, high)]
+        data = b''.join(units)
+        # The file reader refills 32 KiB at a time, so AUs straddle reads.
+        self.assertGreater(len(data), 2 * 32768)
+        catalog = self.root / 'chain.dts'
+        catalog.write_bytes(units[0])
+        info = json.loads(subprocess.check_output([streams, 'inspect', 'dts', catalog]))
+        self.assertEqual([(p['asset_mask'], p['compatible_core']) for p in info['presentations']],
+                         [(0x101, {'substream': 0, 'asset': 0}), (1, {'substream': 0, 'asset': 0}),
+                          (0x100, {'substream': 1, 'asset': 8})])
+        expected = {name: self.core_carrier(v) for name, v in (('low', low), ('high', high), ('third', third))}
+        for presentation, name in ((0, 'low'), (1, 'low'), (2, 'high')):
+            path, _ = self.carrier('dts-compatible', data, '--presentation', str(presentation))
+            self.assertTrue(path.read_bytes() == expected[name])
+        self.host(2, (expected['high'], units))
+
+        # The mixed programme names the upper voice as its compatible Core.
+        linked = [chain(x, y, (8, 0, 8)) for x, y in zip(low, high)]
+        path, _ = self.carrier('dts-compatible', b''.join(linked), '--presentation', '0')
+        self.assertTrue(path.read_bytes() == expected['high'])
+        self.host(0, (expected['high'], linked))
+
+        # Two assets in ExSS 1 exchange their wire order on every AU. Both
+        # keep local IDs 0 and 1, i.e. logical IDs 8 and 9.
+        def pair(i, links=(9, 8, 9)):
+            return lower(low[i]) + upper((high[i], third[i]), ((1, 3), (0, 1), (0, 2)), links,
+                                         order=(i % 2, 1 - i % 2))
+        swapped = b''.join(pair(i) for i in range(count))
+        for i in range(2):
+            unit = pair(i)
+            self.assertEqual(unit.index(third[i][4:]) < unit.index(high[i][4:]), i == 1)
+        for presentation, name in ((0, 'third'), (1, 'high'), (2, 'third')):
+            path, _ = self.carrier('dts-compatible', swapped, '--presentation', str(presentation))
+            self.assertTrue(path.read_bytes() == expected[name])
+
+        # DWORD alignment bytes may follow an ExSS 0 of odd length, §7.5.1.
+        # Packed files can also store the substreams back to back.
+        # A 5.1 Core of 274 bytes leaves ExSS 0 two bytes short of a DWORD.
+        odd = core_track(self.root / 'xxch-3.dts').samples
+        self.assertTrue(all(len(core) % 4 for core in odd))
+        for pad in (True, False):
+            with self.subTest(pad=pad):
+                aligned = [lower(x, channels=6, pad=pad) + upper((y,), ((1, 1), (1, 0), (0, 1)), (0, 0, 8))
+                           for x, y in zip(odd, high)]
+                self.assertEqual(any(unit[len(lower(x, channels=6))] == 0 for unit, x in zip(aligned, odd)), pad)
+                for presentation, voices in ((1, odd), (2, high[:len(odd)])):
+                    path, _ = self.carrier('dts-compatible', b''.join(aligned), '--presentation', str(presentation))
+                    self.assertTrue(path.read_bytes() == self.core_carrier(voices))
+                self.host(1, (self.core_carrier(odd), aligned))
+
+    def test_compatible_exss_chain_faults(self):
+        a, b, c = core_track(self.root / 'core-varying.dts').samples
+        units = [chain(a, b), chain(b, c), chain(c, a)]
+        data = b''.join(units)
+        start = len(units[0])
+        damaged = bytearray(units[1])
+        low_at = damaged.index(SYNC)
+        high_at = damaged.index(SYNC, low_at + 4)
+        upper_at = len(lower(b))
+        self.assertTrue(low_at < upper_at < high_at)
+
+        # Selected payloads fail at their own component. Damage to the other
+        # programme's private payload leaves this programme bit-exact.
+        for at, chosen, other, voices in ((high_at, 2, 1, (a, b, c)), (low_at, 1, 2, (b, c, a))):
+            bad = bytearray(damaged)
+            bad[at:at + 4] = bytes(4)
+            stream = units[0] + bytes(bad) + units[2]
+            self.assertEqual(self.chain_reject(stream, chosen), start + at)
+            path, _ = self.carrier('dts-compatible', stream, '--presentation', str(other))
+            self.assertTrue(path.read_bytes() == self.core_carrier(voices))
+            voices = (a, b, c) if chosen == 1 else (b, c, a)
+            self.host(chosen, (self.core_carrier(voices[:1]), [units[0], bytes(bad), units[2]], 1, start + at),
+                      (self.core_carrier(voices), units))
+
+        # The shared upper directory, including its CRC, affects every programme.
+        size = ((int.from_bytes(damaged[upper_at + 5:upper_at + 7], 'big') >> 5) & 255) + 1
+        bad = bytearray(damaged)
+        bad[upper_at + size - 1] ^= 1
+        for presentation in range(3):
+            self.assertEqual(self.chain_reject(units[0] + bytes(bad), presentation), start + upper_at)
+        # A compatible link to an absent asset of ExSS 1.
+        missing = chain(b, c, (0, 0, 9))
+        for presentation in range(3):
+            self.assertEqual(self.chain_reject(units[0] + missing, presentation), start + upper_at)
+        self.reject_pack('dts-compatible', data, '--presentation', '3')
+
+    def test_compatible_exss_chain_spans(self):
+        a, b, c = core_track(self.root / 'core-varying.dts').samples
+        x, y, z = core_track(self.root / 'core-span-1024.dts').samples
+
+        def pieces(core):
+            # Cut inside the coded bands, so the two frames differ in both halves.
+            return asset(core[:64], static=False, distance=2), asset(core[64:], static=False, sync=False)
+
+        # ExSS 1 carries two split Cores of 1024 samples. Their wire order
+        # alternates. ExSS 0 keeps one complete 512-sample Core per AU.
+        def unit(i, links=(0, 0, 8, 9), masks=(1, 2), spans=((x, y), (z, x))):
+            first, second = spans[i // 2]
+            return lower((a, b, c)[i % 3]) + upper((pieces(first)[i % 2], pieces(second)[i % 2]),
+                                                   ((1, 1), (1, 0), (0, masks[0]), (0, masks[1])), links,
+                                                   order=(i % 2, 1 - i % 2))
+
+        def payload(data):
+            """Start of the first asset in ExSS 1. Odd AUs store logical ID 9 first."""
+            at = len(lower(a))
+            return at + ((int.from_bytes(data[at + 5:at + 7], 'big') >> 5) & 255) + 1
+        units = [unit(i) for i in range(4)]
+        data = b''.join(units)
+        for presentation, cores in ((1, (a, b, c, a)), (2, (x, z)), (3, (y, x))):
+            path, actual = self.carrier('dts-compatible', data, '--presentation', str(presentation),
+                                        physical_aus=4)
+            self.assertEqual(actual['access_units'], len(cores))
+            expected = self.core_carrier(cores)
+            self.assertTrue(path.read_bytes() == expected)
+        self.host(2, (self.core_carrier((x, z)), units))
+
+        # Programme 2 moves to the other asset before its frame is complete.
+        moved = unit(1, (0, 0, 9, 8), masks=(2, 1))
+        at = len(units[0]) + payload(moved)
+        self.assertEqual(self.chain_reject(units[0] + moved, 2), at)
+        # A link outside the programme's active mask is no compatible Core.
+        # The offset names the AU, as for a single ExSS 0.
+        self.assertEqual(self.chain_reject(units[0] + unit(1, (0, 0, 9, 8)), 2), len(units[0]))
+        # A missing tail fragment ends at the input size. After reset, a lone
+        # tail is no continuation, and a complete stream decodes again.
+        self.assertEqual(self.chain_reject(units[0], 2), len(units[0]))
+        self.host(2, (b'', [units[0], moved], 1, at),
+                  (b'', [units[0]], 1, len(units[0])),
+                  (b'', [units[1]], 0, payload(units[1]) + len(pieces(y)[1][1])),
+                  (self.core_carrier((x, z)), units))
+
+    def test_compatible_exss_chain_inheritance(self):
+        a, b, c = core_track(self.root / 'core-varying.dts').samples
+        count = 12
+        low = [(a, b, c)[i % 3] for i in range(count)]
+        high = [(b, c, a)[i % 3] for i in range(count)]
+
+        def layers(i):
+            # One programme over both layers. Its compatible Core is logical ID 8.
+            return lower(low[i]), upper((high[i],), ((1, 1),), (8,))
+
+        def unit(i, omit=()):
+            return b''.join(omit_static(layer) if n in omit else layer for n, layer in enumerate(layers(i)))
+        full = [unit(i) for i in range(count)]
+        # ExSS 1 inherits from AU 1 on. ExSS 0 inherits on odd AUs and
+        # declares again on even ones, Table 7-2.
+        omitted = [unit(i, () if i == 0 else (1,) if i % 2 == 0 else (0, 1)) for i in range(count)]
+        self.assertLess(len(omitted[1]), len(full[1]))
+        expected = self.core_carrier(high)
+        for data in (full, omitted):
+            path, _ = self.carrier('dts-compatible', b''.join(data), '--presentation', '0')
+            self.assertTrue(path.read_bytes() == expected)
+        # A read starting at AU 2 has a declared ExSS 0 but no ExSS 1 directory.
+        self.assertEqual(self.chain_reject(b''.join(omitted[2:]), 0), len(lower(low[2])))
+        self.assertEqual(self.chain_reject(b''.join(omitted[1:]), 0), 0)
+        # A reset forgets every layer's directory. Complete AUs start again.
+        self.host(0, (expected, omitted),
+                  (b'', omitted[1:2], 0, 0),
+                  (b'', omitted[2:3], 0, len(lower(low[2]))),
+                  (self.core_carrier(high[2:4]), [full[2], omitted[3]]))
+        # A matrix-mixed ExSS 0 only parses with its inherited mixing layout.
+        # Alone, an omitted ExSS 0 keeps the single-substream reading.
+        matrix = Matrix(61, ((0, 61), (49, 0)))
+
+        def mixed(i, omit=()):
+            parts = (mix_au((low[i],), (matrix,), masks=(1,), links=(0,)), upper((high[i],), ((1, 1),), (8,)))
+            return b''.join(omit_static(part) if n in omit else part for n, part in enumerate(parts))
+        data = [mixed(i, (0, 1) if i else ()) for i in range(count)]
+        path, _ = self.carrier('dts-compatible', b''.join(data), '--presentation', '0')
+        self.assertTrue(path.read_bytes() == expected)
+        alone = omit_static(mix_au((low[1],), (matrix,), masks=(1,), links=(0,)))
+        self.assertEqual(self.chain_reject(data[0] + alone, 0), len(data[0]))
+        # Two assets exchanging their order need the static directory.
+        pair = lower(low[0]) + upper((high[0], low[0]), ((1, 1),), (8,), order=(1, 0))
+        moved = lower(low[1]) + omit_static(upper((high[1], low[1]), ((1, 1),), (8,), order=(0, 1)))
+        self.assertEqual(self.chain_reject(pair + moved, 0), len(pair) + len(lower(low[1])))
+
     def test_type_iv_sequence(self):
         # Pc = 0x411 can mean 512 ticks over eight lanes or 2048
         # ticks over two. A single output stream keeps one lane count.
@@ -410,6 +646,6 @@ class Delivery(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    streams, hdmi, fixture = sys.argv[1:4]
-    del sys.argv[1:4]
+    streams, hdmi, fixture, host = sys.argv[1:5]
+    del sys.argv[1:5]
     unittest.main()

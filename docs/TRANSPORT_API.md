@@ -45,7 +45,7 @@ target_link_libraries(player PRIVATE OOA::transport_host)
 
 ## 提取兼容 Core
 
-宿主以最低次版本 4 协商函数表，调用 `create_dts_compatible(presentation, &handle)`。节目编号从零开始，范围为 0 至 7，创建后固定。每次 `push` 提交一个完整 DTS AU。独立 Core 使用节目 0。DTS-HD 按 [TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=101) 读取节目的兼容 Core 声明，按资产 ID 解析 ExSS 0。资产在相邻 AU 中交换物理顺序时，选择跟随节目。提取时校验共用目录与所选资产的组件头，其他资产的 XLL 头校验独立。
+宿主以最低次版本 4 协商函数表，调用 `create_dts_compatible(presentation, &handle)`。节目编号从零开始，范围为 0 至 7，创建后固定。每次 `push` 提交一个完整 DTS AU。独立 Core 使用节目 0。DTS-HD 按 [TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=101) 读取节目的兼容 Core 声明。节目表取自 AU 内编号最高的子流目录，与解码入口的[跨子流节目](formats/dts.md#跨子流节目)规则一致。兼容 Core 链接和活动掩码使用逻辑资产 ID，即子流编号乘 8 加本地 ID，Core 因此可以位于 ExSS 0 至 3 中的任一子流。子流之间允许 1 至 3 个对齐零字节。资产在相邻 AU 中交换物理顺序时，选择跟随节目。提取时校验各层目录与所选资产的组件头，其他资产的载荷损坏不影响提取。某层省略静态字段时，沿用同一句柄上该子流最近一次的声明，规则见[省略静态字段](formats/dts.md#省略静态字段)。reset 清除这些声明，之后须从各层都带静态目录的 AU 开始。
 
 ```sh
 ooa_streams pack dts-compatible movie.mkv core.iec --coded-stream 1 --presentation 0
@@ -60,7 +60,7 @@ ooa_hdmi --inspect core.iec
 
 节目缺少兼容 Core、分片中断、长度或时钟冲突、周期超出支持范围时，返回 `OOA_TRANSPORT_REJECTED`。例如，4,096 样本 Core 超出类型 I 至 III 的周期范围。接收分片期间遇到流末尾时，`finish` 以输入总字节数报告截断位置。`reset` 丢弃已保存的分片，保留选择的节目编号。
 
-[载波测试](../tests/transport_cli.py)把跨 AU 的 Core 与直接封装同一完整帧的结果逐字节对照，覆盖同步距离 2、4、8 和资产换序。[外部对照程序](../tests/dts_core_reference.py)将 1,024 和 2,048 样本的自写 Core 各三帧拆为 6 和 12 个 AU，提取的 36,864 个载波字节与 FFmpeg 9.1 `spdif` 直接封装完整帧的结果一致。
+[载波测试](../tests/transport_cli.py)把跨 AU 的 Core 与直接封装同一完整帧的结果逐字节对照，覆盖同步距离 2、4、8 和资产换序。跨子流用例由 ExSS 0 和 ExSS 1 组成，节目分别链接两层的 Core，也覆盖混合节目、同层资产换序、对齐填充、跨 AU 分片和 64 KiB 以上的分块读取。这些用例对照 `pack dts` 直接封装同一 Core 的结果。[C 宿主测试](../tests/transport_host_tests.c)按相同输入核对载波、拒绝位置和 `reset` 后的恢复。故障用例覆盖所选资产损坏、链接缺失或超出掩码、分片中途改换资产和缺少尾片。其中所选资产损坏只拒绝该节目，上层目录损坏使全部节目被拒。逐字节一致只说明封装正确，不说明 Core 能被解码。[外部对照程序](../tests/dts_core_reference.py)将 1,024 和 2,048 样本的自写 Core 各三帧拆为 6 和 12 个 AU，提取的 36,864 个载波字节与 FFmpeg 9.1 `spdif` 直接封装完整帧的结果一致。
 
 [外部测试](../tests/dts_core_reference.py)将 30 条 FFmpeg 编码的 Core 流嵌入 ExSS，20 条在 512 样本周期内可容纳，提取后的 655,360 个 IEC 字节与 FFmpeg 9.1 直接封装原 Core 的结果相同。其余 10 条超出每周期 2,032 字节的载荷上限。
 

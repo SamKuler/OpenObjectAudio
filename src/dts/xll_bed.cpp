@@ -264,7 +264,7 @@ DtsPcmResult XllBedDecoder::standalone(xll::Bytes bytes, bool preroll) {
 }
 
 DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standalone_only) {
-    auto unit = selection_.presentation ? inspect_exss_chain(bytes, true) : inspect_programmes(bytes, true);
+    auto unit = selection_.presentation ? inspect_exss_chain(bytes, true, statics_) : inspect_programmes(bytes, true);
     if (unit.status != DtsProbeStatus::frame_ready || unit.consumed_bytes != bytes.size())
         return {.error = unit.error.empty() ? "expected one DTS access unit" : unit.error,
                 .failure = Failure::framing, .error_offset = unit.byte_offset};

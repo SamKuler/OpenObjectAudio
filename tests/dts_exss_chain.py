@@ -14,7 +14,7 @@ from dts_express_container import mkv_entry, movie
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track
-from fixtures.dts_embedded import alignment_parts, asset, bits, multiplex
+from fixtures.dts_embedded import alignment_parts, asset, bits, multiplex, omit_static
 from fixtures.dts_mix import Direct, Matrix, mix_au
 
 
@@ -131,6 +131,25 @@ class Substreams(unittest.TestCase):
         meta, pcm = self.decode(chain)
         self.assertEqual(meta['asset_mask'], 0x10001)
         self.assertTrue(reference == pcm)
+
+    def test_inherited_static_fields(self):
+        # Table 7-2. Both layers declare their directories in AU 0 only.
+        # The omitted form mixes like the complete one, after preroll too.
+        full, omitted = [], []
+        for i, (a, b) in enumerate(zip(self.cores, self.cores[1:])):
+            layers = (mix_au((a,), (None,), masks=(1,)), substream((b,), (Direct(49),), (1, 1)))
+            full.append(b''.join(layers))
+            omitted.append(b''.join(layer if i == 0 else omit_static(layer) for layer in layers))
+        keys = ('presentation', 'asset_index', 'asset_mask', 'access_units', 'frames')
+        for skip in (0, 1):
+            with self.subTest(preroll=skip):
+                report, reference = self.decode(full, skip=skip)
+                actual, pcm = self.decode(omitted, skip=skip)
+                self.assertEqual([actual[k] for k in keys], [report[k] for k in keys])
+                self.assertEqual(report['asset_mask'], 0x101)
+                self.assertTrue(pcm == reference and any(pcm))
+        # Without AU 0 the omitted directories have no reliable predecessor.
+        self.decode(omitted[1:], reject=True)
 
     def test_independent_programmes(self):
         # Both substreams use local asset 0. The upper directory offers

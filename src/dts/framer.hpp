@@ -4,6 +4,8 @@
 #include <ooa/dts_uhd_directory.hpp>
 #include <ooa/dts_uhd_probe.hpp>
 
+#include "hd_layout.hpp"
+
 #include <cstddef>
 #include <vector>
 
@@ -25,6 +27,7 @@ public:
     [[nodiscard]] Result push(std::span<const std::uint8_t> bytes);
     [[nodiscard]] Result finish() noexcept;
     // Read a programme from an ordered chain of ExSS 0..3. Empty input drains.
+    // Layers may omit static fields that an earlier AU since reset declared.
     [[nodiscard]] Result read_exss_chain(std::span<const std::uint8_t> bytes);
     // The UHD directory owns the index history. On success its chunk spans
     // borrow this framer's buffer just like Result::unit. Empty input drains.
@@ -36,6 +39,7 @@ public:
         if (!delivered_) return *this;
         Framer next;
         next.offset_ = offset_ + delivered_;
+        next.statics_ = statics_;
         next.buffer_.assign(buffer_.begin() + static_cast<std::ptrdiff_t>(delivered_), buffer_.end());
         return next;
     }
@@ -49,6 +53,7 @@ private:
     std::size_t delivered_{}, required_{};
     std::uint64_t offset_{};
     std::string_view failure_{};
+    ExssStatics statics_{};
     bool closed_{};
 };
 
