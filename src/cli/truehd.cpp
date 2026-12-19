@@ -4,6 +4,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <vector>
 
 namespace cli {
 namespace fs = std::filesystem;
@@ -64,7 +65,30 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     if (source == TruehdSource::container) range.stream = request.stream;
     else if (request.stream.value_or(0)) throw std::runtime_error("raw TrueHD has only stream 0");
     TruehdInput input(file, request.input.c_str(), range);
-    auto bytes = input.next();
+    // inspect reports the coded track once and exports no samples.
+    if (request.command == "inspect" || request.command == "tracks" || request.command == "programmes")
+        input.skip_replays();
+    // MP4 edits that replay media restore copies of the reader. A copy
+    // taken before the reader exists is a fresh reader.
+    using Reader = std::unique_ptr<ooa_truehd_reader, decltype(api.truehd_destroy)>;
+    Reader reader(nullptr, api.truehd_destroy);
+    std::vector<Reader> saved;
+    ooa_truehd_config config{};
+    const auto save = [&](unsigned id) {
+        while (saved.size() <= id) saved.emplace_back(nullptr, api.truehd_destroy);
+        ooa_truehd_reader* copy{};
+        if (reader) require(api.truehd_clone(reader.get(), 0, &copy), "truehd_clone");
+        saved[id].reset(copy);
+    };
+    // Slot 0 parks the reader that reached the furthest packet. It resumes once.
+    const auto restore = [&](unsigned id) {
+        ooa_truehd_reader* copy{};
+        if (!id) copy = saved.at(0).release();
+        else if (saved.at(id)) require(api.truehd_clone(saved[id].get(), 0, &copy), "truehd_clone");
+        else require(api.truehd_create(&config, &copy), "truehd_create");
+        reader.reset(copy);
+    };
+    auto bytes = input.next(save, restore);
     ooa::TruehdProbe probe;
     const auto header = probe.push(bytes);
     if (header.status != ooa::TruehdStatus::unit_ready)
@@ -83,14 +107,16 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         return;
     }
     const bool inspect = request.command == "inspect";
-    auto config = request.config;
+    config = request.config;
     if (inspect) config.presentation = map.masks[3] && map.sample_rate == 48000
                                           ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
     if (map.sample_rate != 48000 && config.presentation < OOA_TRUEHD_FOURTH)
         config.required_flags = OOA_TRUEHD_NATIVE_RATES;
+    // Binaural readers keep the pending filter response only on request.
+    if (input.replays() && config.layout == OOA_BINAURAL) config.required_flags |= OOA_TRUEHD_CLONEABLE;
     ooa_truehd_reader* handle{};
     require(api.truehd_create(&config, &handle), "truehd_create");
-    std::unique_ptr<ooa_truehd_reader, decltype(api.truehd_destroy)> reader(handle, api.truehd_destroy);
+    reader.reset(handle);
     std::unique_ptr<Outputs> outputs;
     std::ofstream sidecar;
     std::ostream* report = &std::cout;
@@ -132,19 +158,31 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     std::unique_ptr<WaveFile> wave;
     uint64_t units = 0;
     uint32_t skip_delay = 0;
-    for (;;) {
+    // An empty chunk finishes the reader, unless a replay has already
+    // produced every exported sample.
+    bool finishing = bytes.empty(), done = false;
+    const auto refill = [&] {
+        bytes = input.next(save, restore);
+        finishing = bytes.empty() && input.at_end();
+        done = bytes.empty() && !finishing;
+    };
+    while (!done) {
         auto block = sized<ooa_truehd_block>();
         uint32_t used{};
-        const auto status = bytes.empty() ? api.truehd_finish(handle, &block)
-            : api.truehd_push(handle, bytes.data(), static_cast<uint32_t>(bytes.size()), &used, &block);
-        if (status == OOA_END) break;
+        const auto status = finishing ? api.truehd_finish(reader.get(), &block)
+            : api.truehd_push(reader.get(), bytes.data(), static_cast<uint32_t>(bytes.size()), &used, &block);
+        if (status == OOA_END) {
+            if (!input.more()) break;
+            refill();
+            continue;
+        }
         if (status == OOA_NEED_INPUT) {
-            bytes = input.next();
+            refill();
             continue;
         }
         if (status != OOA_OK) {
             auto d = sized<ooa_diagnostic>();
-            if (api.truehd_diagnostic(handle, &d) == OOA_OK) emit(std::cerr, diagnostic(d));
+            if (api.truehd_diagnostic(reader.get(), &d) == OOA_OK) emit(std::cerr, diagnostic(d));
             require(status, "TrueHD");
         }
         if (!units) {
@@ -152,11 +190,13 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
             auto order = channels(block, roles);
             const auto mask = ordered_mask(roles);
             skip_delay = block.delay_samples;
+            input.delay(block.delay_samples);
             if (!inspect) wave = std::make_unique<WaveFile>(stage(request.output), block.sample_rate, block.channels, mask);
             emit(*report, {{"type","segment"},{"channels",block.channels},{"channel_order",std::move(order)},
                            {"wave_mask",block.channels > 2 || block.sample_rate > 48000 ? mask : 0},
                            {"rate",block.sample_rate},{"target",request.target},
-                           {"delay_samples",block.delay_samples}});
+                           {"delay_samples",block.delay_samples},
+                           {"leading_silence",input.leading_silence()}});
         }
         if (!block.filter_tail) {
             ++units;
@@ -179,14 +219,29 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
                 wave->append(std::span(planes).first(block.channels), offset + skip, n);
             }
             return true;
+        }, [&](unsigned n) {
+            if (wave) {
+                static constexpr float zero = 0;
+                std::array<Plane, 16> planes;
+                planes.fill({&zero, 0});
+                wave->append(std::span(planes).first(block.channels), 0, n);
+            }
+            return true;
         });
-        if (!bytes.empty()) {
+        if (!finishing) {
             bytes = bytes.subspan(used);
-            if (bytes.empty()) bytes = input.next();
+            if (bytes.empty()) refill();
         }
     }
     if (wave) wave->close();
-    emit(*report, {{"type","end"},{"frames",units},{"exported_samples",inspect ? 0 : input.written()}});
+    json::object end{{"type","end"},{"frames",units},{"exported_samples",inspect ? 0 : input.written()}};
+    if (input.replays()) {
+        // frames counts replayed AUs again.
+        end["replay_states"] = input.replay_points();
+        end["replay_distance"] = input.replay_distance();
+        end["replay_preroll"] = input.replay_preroll();
+    }
+    emit(*report, std::move(end));
     if (outputs) {
         sidecar.close();
         outputs->publish();

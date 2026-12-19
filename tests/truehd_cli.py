@@ -97,6 +97,25 @@ class TruehdCliTests(RenderCase):
         self.check_wave(rows, 6, pcm[48*stride:304*stride] + pcm[400*stride:])
         self.invoke('decode', mkv, '--segment', '2', '--scene', '--overwrite', error=True)
 
+    def test_leading_empty_edit(self):
+        # Media sample 72 follows 109 frames of silence on the 44.1 kHz movie clock.
+        movie = self.source('delayed.mp4', mp4((self.units, 90000, None, 350), movie_clock=44100,
+                                               elst=edit_list((-1, 100), (135, 250))))
+        pcm = self.render(self.raw)
+        stride = FRAME_BYTES_51
+        rows = self.invoke('render', movie, '--target', '5.1')
+        self.check_wave(rows, 6, bytes(109 * stride) + pcm[72*stride:344*stride])
+        segment, = [row for row in rows if row['type'] == 'segment']
+        self.assertEqual(segment['leading_silence'], 109)
+        signals = b''.join(struct.pack('<3f', 64/512, -96/512, (32 + i//40)/512) for i in range(72, 344))
+        rows = self.invoke('decode', movie, '--scene', '--overwrite')
+        self.check_wave(rows, 3, bytes(109 * 12) + signals)
+        plain = self.source('plain.mp4', mp4((self.units, 48000, None, 360)))
+        rows = self.invoke('render', plain, '--target', '5.1', '--overwrite')
+        self.check_wave(rows, 6, pcm)
+        segment, = [row for row in rows if row['type'] == 'segment']
+        self.assertEqual(segment['leading_silence'], 0)
+
     def test_inspect_timeline(self):
         eac3 = Path(__file__).with_name('c_api_room.ec3').read_bytes()
         tracks = [mkv_audio(), mkv_audio(b'A_TRUEHD', channels=8)]

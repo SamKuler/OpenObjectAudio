@@ -13,6 +13,8 @@
 #include <bit>
 #include <cstdio>
 #include <iostream>
+#include <memory>
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -91,23 +93,50 @@ bool parse(int argc, char** argv, Options& options) {
     return false;
 }
 
-bool render(TruehdInput& input, std::FILE* output, TruehdRenderer& renderer, const Options& options) {
-    std::vector<std::uint8_t> packed;
-    unsigned delay_remaining = 0;
+// The renderer and its headphone filters, copied together for MP4 edits
+// that replay earlier media.
+struct Worker {
+    std::unique_ptr<TruehdRenderer> renderer;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::unique_ptr<SceneBinauralRenderer> ears;
+#endif
+    TruehdRenderResult push(std::span<const std::uint8_t> bytes) { return renderer->push(bytes); }
+    TruehdRenderResult finish() { return renderer->finish(); }
+};
+
+std::unique_ptr<Worker> copy_worker(const Worker& from) {
+    auto to = std::make_unique<Worker>();
+    to->renderer = from.renderer->clone(0);
+#ifdef OOA_HAVE_SCENE_BINAURAL
+    if (from.ears) {
+        to->ears = from.ears->clone(0);
+        if (!to->ears) throw std::runtime_error("binaural state cannot be copied for an MP4 edit replay");
+    }
+#endif
+    return to;
+}
+
+bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRenderer> renderer, const Options& options) {
+    std::vector<std::uint8_t> packed;
+    unsigned delay_remaining = 0;
+    auto worker = std::make_unique<Worker>();
+    worker->renderer = std::move(renderer);
+#ifdef OOA_HAVE_SCENE_BINAURAL
     if (options.filters) {
         SceneBinauralConfig config;
         config.rendered_bed = true;
         config.filters = *options.filters;
+        // Replayed edits restore saved filter states.
+        config.retain_bed_history = input.replays();
         auto setup = SceneBinauralRenderer::create(config);
         if (!setup.renderer) {
             std::cerr << (setup.error == RenderError::unknown_binaural_filters ?
                           "unknown_binaural_filters" : "binaural_setup_failed") << '\n';
             return false;
         }
-        ears = std::move(setup.renderer);
-        delay_remaining = ears->delay_samples();
+        worker->ears = std::move(setup.renderer);
+        delay_remaining = worker->ears->delay_samples();
+        input.delay(delay_remaining);
     }
 #endif
     const auto failed = [](const TruehdRenderResult& result) {
@@ -135,11 +164,18 @@ bool render(TruehdInput& input, std::FILE* output, TruehdRenderer& renderer, con
                 return false;
             }
             return true;
+        }, [&](unsigned count) {
+            packed.assign(static_cast<std::size_t>(count) * channels * 4, 0);
+            if (std::fwrite(packed.data(), 1, packed.size(), output) != packed.size()) {
+                std::cerr << "PCM write error\n";
+                return false;
+            }
+            return true;
         });
     };
     const auto consume = [&](const TruehdRenderResult& block) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if (ears) {
+        if (auto& ears = worker->ears) {
             auto bed = ooa::detail::truehd_bed(block, options.config.target);
             const auto result = ears->process_bed(std::move(bed));
             if (!result.audio) {
@@ -151,24 +187,30 @@ bool render(TruehdInput& input, std::FILE* output, TruehdRenderer& renderer, con
 #endif
         return write(block.planes, block.channels, block.frames);
     };
-    if (!truehd_blocks(input, renderer, consume, failed)) return false;
+    // Headphone filters trail their input. Each pass of an MP4 edit replay
+    // ends with that tail.
+    const auto drain = [&]([[maybe_unused]] Worker& done) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    if (ears) {
-        const auto tail = ears->flush();
-        const auto delay = ears->delay_samples();
-        if (!tail.audio || tail.audio->info.sample_count < delay) {
-            std::cerr << "Binaural flush failed\n";
-            return false;
+        if (done.ears) {
+            const auto tail = done.ears->flush();
+            const auto delay = done.ears->delay_samples();
+            if (!tail.audio || tail.audio->info.sample_count < delay) {
+                std::cerr << "Binaural flush failed\n";
+                return false;
+            }
+            return write(tail.audio->planes, 2, delay);
         }
-        if (!write(tail.audio->planes, 2, delay)) return false;
-    }
 #endif
+        return true;
+    };
+    if (!truehd_blocks(input, worker, copy_worker, consume, failed, drain)) return false;
     const auto written = input.written();
     std::cout << "48000 Hz, " << options.target << ", " << written << " frames, " << options.profile;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if (options.filters) std::cout << ", " << *options.filters;
 #endif
     std::cout << '\n';
+    report_replays(input);
     return true;
 }
 } // namespace
@@ -189,6 +231,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     return truehd_file(argv[argc - 2], argv[argc - 1], options.range, [&](TruehdInput& input, std::FILE* output) {
-        return render(input, output, *setup.renderer, options);
+        return render(input, output, std::move(setup.renderer), options);
     });
 }

@@ -15,7 +15,7 @@
 | [TrueHD 第四呈现](formats/truehd.md) | 实验性 `--presentation 3` 在 48 kHz 下还原 0x31EC 源信号，最多 16 列，支持四种子流组合、稀疏矩阵、限定插值与列重排 | 支持 AU 内第二块更新、基准与增量独立继承、矩阵噪声及净精度至 18 位的插值。两份 DEE 合成场景及两首发行曲的三条音轨已与独立解码器核对完整源列 PCM |
 | [TrueHD 声明与时间](formats/truehd.md) | `--embedded-oamd` 读取标记的 Evolution v0 载荷，按床、ISF 和动态对象核对列身份。显式偏移和唯一默认对象元素可得到更新起点、渐变终点及活动列。保留独立外部载荷对照 | 单一稳定节目，每 AU 最多一个 OAMD。保护字段未经认证。默认渲染要求显式偏移，可对已知编码器选择缺省取零。分组与重复载荷的完整语义仍待验证 |
 | [TrueHD 对象渲染](formats/truehd.md#第四呈现渲染) | C ABI 1.7、实验性 C++ 工作线程与文件工具，48 kHz、单一默认对象元素。八种扬声器布局，支持床、动态对象、独立低频列、ISF、跨 AU 渐变、流尾裁剪和状态复制。离线工具可经 7.1.4 输出双耳 PCM | 需 libear，ISF 另需固定表，双耳选项需 OAR 和 IAMF 后端。9.1.6 的 ISF 限显式 ID 4 近似。两份 DEE 合成场景按缺省外偏取零核对声像与脉冲。显式外层持续时间与商业渲染参考待补充 |
-| [TrueHD 文件](formats/truehd.md#文件工具与容器) | `ooa` 和独立工具可读取裸流、MKV 的 A_TRUEHD、MP4 的 mlpa 和本地多轨连续分片。支持选轨、lacing、CodecDelay、DiscardPadding、MKV 显式分段、MP4 顺序多段编辑、交错 trun 和可选 sidx、mfra | 容器需要带文件 I/O 的 FFmpeg。选中轨的导航索引须与相应片段一致。空编辑、重复和逆序区间、跨包拆分 AU 和在线分片超出范围 |
+| [TrueHD 文件](formats/truehd.md#文件工具与容器) | `ooa` 和独立工具可读取裸流、MKV 的 A_TRUEHD、MP4 的 mlpa 和本地多轨连续分片。支持选轨、lacing、CodecDelay、DiscardPadding、MKV 显式分段、MP4 多段编辑（含重复区间和倒序排列的段，按保存的工作线程状态重放）与开头空编辑、交错 trun 和可选 sidx、mfra | 容器需要带文件 I/O 的 FFmpeg。选中轨的导航索引须与相应片段一致。重放需要容器字节可直接寻址，耗时随重放跨度增长。中间或连续空编辑、反向播放或变速段、跨包拆分 AU 和在线分片超出范围 |
 | [TrueHD 随机读取](formats/truehd.md#乱序读取) | C++20 宿主可在顺序输出时保存有上限的快照，回读已解出的 PCM。构建工具 `ooa_truehd_seek` 可对裸流、MKV 与 MP4 批量截取 | 单一配置的源列、扬声器或固定头位双耳。容器字节需能从文件直接寻址。C 宿主通过 `OOA_TRUEHD_CLONEABLE` 启用双耳快照 |
 | 文件工具 | AC-3/E-AC-3 裸流及已启用的 MOV/MP4、Matroska、WAVE 解复用；`tracks` 列出容器流，`programmes` 列出所选音轨首个完整 AU 中的独立节目及其 dependent 数，`--stream` 选择实际索引，`--programme 0…7` 选择轨内节目 | 文件 CLI 依赖带文件 I/O 的构建；单候选自动选择，多候选需显式选择。Matroska 支持三种 lacing 的块级首尾裁剪及 CodecDelay 交集，见[验证记录](VALIDATION.md#matroska-block-级裁剪)。编码类型与完整对象渲染资格分别检查 |
 

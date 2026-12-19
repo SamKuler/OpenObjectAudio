@@ -100,7 +100,7 @@ class Track {
     struct Run { u64 first, coded; };
     std::vector<Run> runs_;
     std::vector<std::uint8_t> bytes_;
-    u64 frames_{};
+    u64 frames_{}, silence_{};
     unsigned au_frames_{}, delay_{};
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
@@ -109,6 +109,9 @@ class Track {
 
     void map_packets(TruehdContainer& demux) {
         packets_.emplace(input_, demux.matroska());
+        // A leading empty edit plays as silence. Media frames follow it.
+        silence_ = frames_ = static_cast<u64>(demux.leading_silence());
+        const auto starts = demux.replay_starts();
         for (;;) {
             const auto packet = demux.next();
             if (packet.empty()) break;
@@ -120,16 +123,28 @@ class Track {
             });
             // Container cuts change the audible clock only. The decoder
             // and any pending motion continue through the discarded AUs.
-            while (coded < index_.decoded_frames()) {
-                const auto n = std::min<u64>(UINT32_MAX, index_.decoded_frames() - coded);
-                const auto run = demux.take(static_cast<unsigned>(n));
-                if (run.keep) {
-                    if (runs_.empty() || coded - frames_ != runs_.back().coded - runs_.back().first)
-                        runs_.push_back({frames_, coded});
-                    frames_ += run.frames;
-                }
-                coded += run.frames;
+            take(demux, coded, index_.decoded_frames());
+        }
+        // MP4 edits that repeat media or go back to it map later output
+        // frames to earlier coded frames. Reads restore the nearest index
+        // checkpoint as for any other start.
+        const auto end = index_.decoded_frames();
+        for (const auto start : starts) {
+            demux.replay(start, static_cast<std::int64_t>(end), 0);
+            take(demux, static_cast<u64>(start), end);
+        }
+    }
+
+    void take(TruehdContainer& demux, u64 coded, u64 end) {
+        while (coded < end) {
+            const auto n = std::min<u64>(UINT32_MAX, end - coded);
+            const auto run = demux.take(static_cast<unsigned>(n));
+            if (run.keep) {
+                if (runs_.empty() || coded - frames_ != runs_.back().coded - runs_.back().first)
+                    runs_.push_back({frames_, coded});
+                frames_ += run.frames;
             }
+            coded += run.frames;
         }
     }
 #endif
@@ -180,6 +195,18 @@ public:
     Index::Cost write(u64 start, u64 count, u64 epoch, std::FILE* out) {
         if (!count || start >= frames_ || count > frames_ - start)
             throw std::out_of_range("range_out_of_bounds");
+        if (start < silence_) {
+            const auto n = std::min(count, silence_ - start);
+            bytes_.assign(static_cast<std::size_t>(std::min<u64>(n, 1u << 16)) * index_.channels() * 4, 0);
+            for (auto left = n * index_.channels() * 4; left;) {
+                const auto size = static_cast<std::size_t>(std::min<u64>(left, bytes_.size()));
+                if (std::fwrite(bytes_.data(), 1, size, out) != size) throw std::runtime_error("PCM write failed");
+                left -= size;
+            }
+            start += n;
+            count -= n;
+            if (!count) return {};
+        }
         const auto locate = [&](u64 at) {
             return std::prev(std::upper_bound(runs_.begin(), runs_.end(), at,
                 [](u64 frame, const Run& r) { return frame < r.first; }));
@@ -195,7 +222,8 @@ public:
             while (last != final) {
                 const auto next = std::next(last);
                 const auto past = last->coded + (next->first - last->first);
-                if (index_.checkpoint_frame(next->coded) >= past + delay_ + au_frames_) break;
+                // A replayed MP4 edit goes back to earlier coded frames.
+                if (next->coded < past || index_.checkpoint_frame(next->coded) >= past + delay_ + au_frames_) break;
                 last = next;
             }
             const auto until = last == final ? start + count : std::next(last)->first;

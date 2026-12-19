@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from cli_tests import box, full, words
-from truehd_containers import access_units, edit_list, mp4
+from truehd_containers import access_units, audible, edit_list, mp4
 from truehd_eight import pcm, surround
 from truehd_pcm import AU_FRAMES, FFMPEG, encode
 from truehd_render import FRAME_BYTES_51, timeline
@@ -151,8 +151,52 @@ class FragmentedTruehd(unittest.TestCase):
                     excerpt = self.run_tool(command, data, '--start-sample', '40', '--frames', '8')
                     self.assertEqual(excerpt, audible[40*stride:48*stride])
         # A 0/0 delay_moov placeholder is meaningful only as a single row.
-        for bad in (edit_list((0, 0), (120, 40)), edit_list((115, 20), (134, 20), version=1)):
-            invalid = initialization(mp4((self.units, 48000, None, 40), elst=bad))
+        invalid = initialization(mp4((self.units, 48000, None, 40), elst=edit_list((0, 0), (120, 40))))
+        self.run_tool(self.decode, invalid + payload, '--frames', '1', valid=False)
+
+    def test_replayed_edits_across_fragments(self):
+        # A starts in the first fragment and ends in the second, B crosses
+        # the last moof boundary. The second A replays from a state saved
+        # in the first fragment. The overlap repeats sample 134 in AU 3.
+        payload = sidx(self.parts) + b''.join(self.parts)
+        # Each excerpt crosses the first pass boundary.
+        cases = (([(100, 40), (230, 60), (100, 40)], [(100, 140), (230, 290), (100, 140)], (30, 50)),
+                 ([(230, 60), (100, 40)], [(230, 290), (100, 140)], (50, 20)),
+                 ([(115, 20), (134, 20)], [(115, 135), (134, 154)], (15, 10)))
+        for (edits, spans, (start, count)), version in product(cases, (0, 1)):
+            extent = sum(duration for _, duration in edits)
+            data = initialization(mp4((self.units, 48000, None, extent),
+                                      elst=edit_list(*edits, version=version))) + payload
+            for command, stride in ((self.decode, 9), (self.render, FRAME_BYTES_51)):
+                with self.subTest(edits=edits, version=version, tool=command[0]):
+                    raw = self.slots if command == self.decode else self.run_tool(command, self.raw)
+                    expected = audible(raw, spans, stride)
+                    self.assertEqual(self.run_tool(command, data), expected)
+                    excerpt = self.run_tool(command, data, '--start-sample', str(start), '--frames', str(count))
+                    self.assertEqual(excerpt, expected[start*stride:(start+count)*stride])
+
+    def test_leading_empty_edit(self):
+        # 1001 ticks at 90 kHz are 533 13/15 frames, so media sample 73
+        # plays at output frame 534. FFmpeg's fragmented muxer leaves the
+        # media edit open-ended. A positive duration ends on the movie clock.
+        payload = sidx(self.parts) + b''.join(self.parts)
+        cases = (((-1, 1001), (73, 0)), [534, (73, 353)]), (((-1, 1001), (73, 451)), [534, (73, 314)])
+        for (edits, spans), version in product(cases, (0, 1)):
+            init = initialization(mp4((self.units, 48000, None, 1452), movie_clock=90000,
+                                      elst=edit_list(*edits, version=version)))
+            for command, stride in ((self.decode, 9), (self.render, FRAME_BYTES_51)):
+                with self.subTest(edits=edits, version=version, tool=command[0]):
+                    raw = self.slots if command == self.decode else self.run_tool(command, self.raw)
+                    expected = audible(raw, spans, stride)
+                    self.assertEqual(self.run_tool(command, init + payload), expected)
+                    # Both fragment boundaries follow the first media sample.
+                    excerpt = self.run_tool(command, init + payload, '--start-sample', '520', '--frames', '200')
+                    self.assertEqual(excerpt, audible(raw, [14, (73, 259)], stride))
+                    self.assertEqual(self.run_tool(command, init + payload, '--frames', '534'), bytes(534 * stride))
+        # Only the last edit after a leading empty edit can be open-ended.
+        for bad in (edit_list((73, 0)), edit_list((-1, 1001), (73, 0), (200, 40)),
+                    edit_list((-1, 1001), (-1, 0))):
+            invalid = initialization(mp4((self.units, 48000, None, 1001), movie_clock=90000, elst=bad))
             self.run_tool(self.decode, invalid + payload, '--frames', '1', valid=False)
 
     def test_variable_index_numbers(self):

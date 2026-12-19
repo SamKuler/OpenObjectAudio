@@ -45,4 +45,34 @@ inline Window edit_window(std::uint64_t start, std::uint64_t duration, AVRationa
     return {first, end};
 }
 
+// After a leading empty edit the movie clock places every later edit.
+// The edit [movie_start, movie_start + duration) covers output frames
+// [ceil(movie_start * rate / clock), ceil((movie_start + duration) * rate / clock)).
+// Rounding the accumulated boundaries, not each duration, keeps the
+// output within one frame of the movie. The frames come from consecutive
+// media samples, starting at the first sample instant at or after start.
+struct MovieWindow {
+    Window media;
+    std::int64_t output_begin, output_end, minimum_frames;
+};
+
+inline MovieWindow movie_window(std::uint64_t start, std::uint64_t movie_start, std::uint64_t duration,
+                                AVRational media, std::uint64_t clock, AVRational pcm) {
+    if (!duration || movie_start > INT64_MAX || duration > INT64_MAX - movie_start || clock > INT64_MAX ||
+        start > INT64_MAX)
+        throw std::runtime_error("MP4 edit exceeds movie clock");
+    const auto rate = static_cast<std::int64_t>(pcm.den);
+    const auto ticks = static_cast<std::int64_t>(clock);
+    const auto end_ticks = static_cast<std::int64_t>(movie_start + duration);
+    const auto begin = av_rescale_rnd(static_cast<std::int64_t>(movie_start), rate, ticks, AV_ROUND_UP);
+    const auto end = av_rescale_rnd(end_ticks, rate, ticks, AV_ROUND_UP);
+    const auto first = av_rescale_q_rnd(static_cast<std::int64_t>(start), media, pcm, AV_ROUND_UP);
+    if (begin < 0 || end < begin || first < 0 || end - begin > INT64_MAX - first)
+        throw std::runtime_error("MP4 edit exceeds PCM sample clock");
+    // A muxer can round the duration up to a whole movie tick. The media
+    // must still reach past the instant one tick before the movie end.
+    const auto late = std::min(end, av_rescale_rnd(end_ticks - 1, rate, ticks, AV_ROUND_DOWN) + 1);
+    return {{first, first + (end - begin)}, begin, end, first + std::max<std::int64_t>(begin < end, late - begin)};
+}
+
 } // namespace cli

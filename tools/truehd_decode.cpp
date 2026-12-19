@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <string_view>
 
@@ -40,7 +41,7 @@ const char* name(ooa::SpeakerRole role) {
 }
 
 bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation presentation) {
-    ooa::TruehdDecoder decoder(presentation);
+    auto decoder = std::make_unique<ooa::TruehdDecoder>(presentation);
     std::array<std::uint8_t, ooa::TruehdPcmResult::max_frames * ooa::TruehdPcmResult::max_channels * 3> packed;
     std::array<unsigned, ooa::TruehdPcmResult::max_channels> order{};
     std::iota(order.begin(), order.end(), 0U);
@@ -75,9 +76,21 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
                 return false;
             }
             return true;
+        }, [&](unsigned count) {
+            packed.fill(0);
+            for (std::size_t left = std::size_t{count} * result.channels * 3; left;) {
+                const auto size = std::min(left, packed.size());
+                if (std::fwrite(packed.data(), 1, size, output) != size) {
+                    std::cerr << "PCM write error\n";
+                    return false;
+                }
+                left -= size;
+            }
+            return true;
         });
     };
-    if (!truehd_blocks(input, decoder, consume, failed)) return false;
+    const auto copy = [](const ooa::TruehdDecoder& from) { return std::make_unique<ooa::TruehdDecoder>(from); };
+    if (!truehd_blocks(input, decoder, copy, consume, failed, [](auto&) { return true; })) return false;
     const auto frames = input.written();
     std::cout << rate << " Hz, " << (slots.empty() ? speakers.size() : slots.size()) << " channels, " << frames
               << " frames, presentation " << index << ',';
@@ -87,6 +100,7 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
         write_truehd_slot(slot);
     }
     std::cout << '\n';
+    report_replays(input);
     return true;
 }
 } // namespace

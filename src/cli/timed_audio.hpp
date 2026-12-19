@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace cli {
 struct PacketCodec;
@@ -42,6 +43,9 @@ class TimedAudioInput {
     unsigned sample_rate() const;
     unsigned container_sample_rate() const;
     unsigned frames_per_au() const;
+    // Silent output frames that a leading MP4 empty edit places before the
+    // first media sample. Only TrueHD tracks accept such an edit.
+    std::int64_t leading_silence() const;
     bool matroska() const;
     std::pair<int, int> time_base() const;
 
@@ -50,6 +54,19 @@ class TimedAudioInput {
     std::int64_t packet_position() const;
     std::int64_t packet_pts() const;
     std::int64_t packet_samples() const;
+
+    // Media frames demuxed so far, through the latest packet.
+    std::int64_t media_position() const;
+
+    // MP4 edits that repeat or go back to earlier media, in output order.
+    // replay_starts() gives the first media frame of each later pass. Once
+    // pass_done(), a worker restored at media frame from, whose original
+    // has decoded through frontier, starts the next pass with replay().
+    // After the last pass, replay(frontier, frontier, delay) resumes the
+    // original worker for the hidden remainder of the track.
+    std::vector<std::int64_t> replay_starts() const;
+    bool pass_done() const;
+    void replay(std::int64_t from, std::int64_t frontier, unsigned delay);
 
     // The bytes belong to the demuxer until the next read. An empty span is EOF.
     std::span<const std::uint8_t> next();

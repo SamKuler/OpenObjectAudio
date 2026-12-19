@@ -240,6 +240,18 @@ class DtsHdMp4Tests(unittest.TestCase):
         t = hd(self.small, channels=6)
         self.source.write_bytes(movie(replace(t, edits=((0, 960), (511, 960))))[0])
         self.invoke("inspect", self.source, OBJECTS, reject=True)
+        # Repeated and reordered edits replay TrueHD only. DTS-HD keeps rejecting them.
+        for edits in (((0, 128), (256, 128), (0, 128)), ((256, 256), (0, 256))):
+            with self.subTest(edits=edits):
+                self.source.write_bytes(movie(replace(t, edits=edits))[0])
+                error = self.invoke("inspect", self.source, OBJECTS, reject=True)
+                self.assertIn("overlapping or out-of-order MP4 media edits", error)
+        # Leading empty edits are a TrueHD timeline feature. DTS-HD keeps rejecting them.
+        for edits in (((-1, 960), (0, 960)), ((-1, 960), (0, 0))):
+            for fragmented in (False, True):
+                with self.subTest(edits=edits, fragmented=fragmented):
+                    self.source.write_bytes(movie(replace(t, edits=edits), fragmented=fragmented)[0])
+                    self.invoke("inspect", self.source, OBJECTS, reject=True)
         data, _ = movie(t, fragmented=True, fragment_size=1)
         pack_into(">Q", data, data.rindex(b"tfdt") + 8, 513)
         self.source.write_bytes(data)

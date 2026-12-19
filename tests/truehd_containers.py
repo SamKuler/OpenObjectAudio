@@ -69,6 +69,12 @@ def mp4(*tracks, movie_clock=48000, elst=None, rate=48000, channels=8):
     return ftyp + box('mdat', payload) + box('moov', movie)
 
 
+def audible(raw, spans, stride):
+    """Join source ranges (begin, end). An integer span is that many silent frames."""
+    return b''.join(bytes(span * stride) if isinstance(span, int) else raw[span[0]*stride:span[1]*stride]
+                    for span in spans)
+
+
 def matroska(*blocks, delay=None):
     track = mkv_audio(b'A_TRUEHD', channels=8, codec_delay_ns=delay)
     return matroska_tracks([track], ((1, *block) for block in blocks))
@@ -113,10 +119,11 @@ class ContainerTests(RenderCase):
                 self.assertEqual(output.read_bytes(), expected)
 
     def check(self, data, spans, *options):
-        """Spans are half-open ranges on the original timeline. None means rejection."""
+        """Spans are half-open ranges on the original timeline, or counts of
+        silent frames. None means rejection."""
         for command, raw, stride in self.references:
             with self.subTest(tool=command[0], options=options, spans=spans):
-                expected = None if spans is None else b''.join(raw[a*stride:b*stride] for a, b in spans)
+                expected = None if spans is None else audible(raw, spans, stride)
                 self.check_tool(data, [*command, *options], expected)
 
     def test_probe_stream_coordinates(self):
@@ -355,14 +362,19 @@ class ContainerTests(RenderCase):
 
     def test_mp4_unsupported_edits(self):
         cases = {
-            'empty edit': edit_list((0, 40), (-1, 40), version=1),
+            'later empty edit': edit_list((0, 40), (-1, 40), version=1),
+            'second empty edit': edit_list((-1, 40), (-1, 40), (0, 40)),
+            'empty edit alone': edit_list((-1, 40)),
+            'zero empty edit': edit_list((-1, 0), (0, 40), version=1),
+            # Only a fragmented movie can leave its last edit open-ended.
+            'open edit': edit_list((-1, 40), (0, 0)),
+            'non-unit empty edit': full('elst', words(2, 40, 0xffffffff, 65537, 40, 0, 65536)),
             'negative start': edit_list((0, 40), (-2, 40)),
             'zero duration': edit_list((0, 80), (150, 0)),
-            'reverse': edit_list((150, 40), (0, 40)),
-            'overlap': edit_list((0, 40), (50, 40)),
-            # The edits overlap by one track tick. Both boundaries ceil to 42.
-            'fractional overlap': edit_list((3, 40), (77, 40), version=1),
             'non-unit rate': full('elst', words(2, 40, 0, 65536, 40, 150, 65537)),
+            # A negative rate plays an edit backwards. A zero rate dwells.
+            'reverse playback': full('elst', words(2, 40, 0, 65536, 40, 150, 0xffff0000)),
+            'dwell': full('elst', words(2, 40, 0, 65536, 40, 150, 0)),
             'truncated row': full('elst', words(2, 40, 0, 65536, 40, 150)),
             'trailing row': full('elst', words(1, 40, 0, 65536, 40, 150, 65536)),
             'duration overflow': edit_list((0, 40), (150, 1 << 63), version=1),
@@ -370,6 +382,117 @@ class ContainerTests(RenderCase):
         for name, edit in cases.items():
             with self.subTest(case=name):
                 self.check(mp4((self.aus, 90000, None, 80), elst=edit), None, '--frames', '1')
+
+    def test_mp4_replayed_edits(self):
+        # Edit A spans the ramp change at 87, B the ramp from 336 or a
+        # middle span. A later edit that starts before the previous one
+        # ends decodes its AUs again. The reference is one continuous
+        # decode of the elementary stream, sliced and joined.
+        a, b, c = (40, 60), (200, 50), (300, 53)
+        cases = [
+            ([a, b, a], [(40, 100), (200, 250), (40, 100)], 48000),
+            # B reaches the last sample, so the replay follows the drained worker.
+            ([c, a], [(300, 353), (40, 100)], 48000),
+            # The replay starts 5 frames into AU 2.
+            ([(85, 30), (85, 30)], [(85, 115), (85, 115)], 48000),
+            # Reversed order: each edit precedes the previous one.
+            ([(280, 40), (160, 40), (40, 40)], [(280, 320), (160, 200), (40, 80)], 48000),
+            # At 90 kHz: [80, 120) then [0, 40), and [0, 40) then [27, 67).
+            ([(150, 40), (0, 40)], [(80, 120), (0, 40)], 90000),
+            ([(0, 40), (50, 40)], [(0, 40), (27, 67)], 90000),
+        ]
+        for edits, spans, clock in cases:
+            extent = sum(duration for _, duration in edits)
+            for version in (0, 1):
+                with self.subTest(edits=edits, version=version):
+                    data = mp4((self.aus, clock, None, extent), elst=edit_list(*edits, version=version))
+                    self.check(data, spans)
+        # The edits share track tick 77 but no sample instant. Both
+        # boundaries round up to 42, so nothing plays twice.
+        self.check(mp4((self.aus, 90000, None, 80), elst=edit_list((3, 40), (77, 40), version=1)), [(2, 82)])
+        # Ranges inside each pass and across both pass boundaries.
+        data = mp4((self.aus, 48000, None, 170), elst=edit_list(a, b, a))
+        self.check(data, [(90, 100), (200, 230)], '--start-sample', '50', '--frames', '40')
+        self.check(data, [(240, 250), (40, 60)], '--start-sample', '100', '--frames', '30')
+        self.check(data, [(95, 100)], '--start-sample', '165')
+        self.check(data, None, '--start-sample', '165', '--frames', '6')
+        # One saved state for the second A. It replays from AU 1 after
+        # B ends in AU 6 at frame 280.
+        for edits, stats in (([a, b, a], (1, 240, 0)), ([(85, 30), (85, 30)], (1, 40, 5))):
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / 'input'
+                extent = sum(duration for _, duration in edits)
+                source.write_bytes(mp4((self.aus, 48000, None, extent), elst=edit_list(*edits)))
+                result = subprocess.run([self.decoder, '--presentation', '3', source, Path(tmp) / 'out'],
+                                        capture_output=True, text=True, check=True)
+                self.assertIn('replay: %d saved states, %d frames back, %d frames preroll' % stats,
+                              result.stdout)
+        # Without repeated edits the tools print no replay line.
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'input'
+            source.write_bytes(mp4((self.aus, 48000, 40, 60)))
+            result = subprocess.run([self.decoder, '--presentation', '3', source, Path(tmp) / 'out'],
+                                    capture_output=True, text=True, check=True)
+            self.assertNotIn('replay', result.stdout)
+
+    def test_mp4_leading_empty_edit(self):
+        # 100 ticks at 44.1 kHz are 108 124/147 frames, so the media starts
+        # at output frame 109. The media edit ends 7 frames into the final
+        # AU's codec padding. Output stops at the last valid sample.
+        for version in (0, 1):
+            with self.subTest(version=version):
+                edits = edit_list((-1, 100), (0, 330), version=version)
+                data = mp4((self.aus, 90000, None, 430), movie_clock=44100, elst=edits)
+                self.check(data, [109, (0, 353)])
+                # Silence alone, the boundary, and a range that crosses it.
+                self.check(data, [109], '--frames', '109')
+                self.check(data, [20], '--start-sample', '50', '--frames', '20')
+                self.check(data, [(0, 1)], '--start-sample', '109', '--frames', '1')
+                self.check(data, [9, (0, 21)], '--start-sample', '100', '--frames', '30')
+                self.check(data, [(350, 353)], '--start-sample', '459')
+                self.check(data, None, '--start-sample', '459', '--frames', '4')
+        # The movie lasts 469 frames. The output is 462: the final AU's
+        # seven padding frames are the only shortfall.
+
+        # Without the empty edit the media edit keeps its media-clock
+        # output. So does a track with no edit list.
+        self.check(mp4((self.aus, 90000, None, 330), movie_clock=44100, elst=edit_list((0, 330))), [(0, 353)])
+        self.check(mp4((self.aus, 48000, None, 360)), [(0, 353)])
+
+    def test_mp4_leading_empty_edit_rounding(self):
+        # Separately, 108 124/147 and 272 16/147 frames round up to 382.
+        # Their movie sum, 380 140/147, ends the output at frame 381.
+        data = mp4((self.aus, 90000, None, 350), movie_clock=44100, elst=edit_list((-1, 100), (135, 250)))
+        self.check(data, [109, (72, 344)])
+        self.check(data, [(343, 344)], '--start-sample', '380')
+        self.check(data, None, '--start-sample', '380', '--frames', '2')
+        # The first media sample is the last one of AU 0. Its level differs
+        # from AU 1, so a one-frame shift of either boundary is visible.
+        data = mp4((self.aus, 90000, None, 140), movie_clock=44100, elst=edit_list((-1, 100), (73, 40)))
+        self.check(data, [109, (39, 83)])
+        self.check(data, [1, (39, 41)], '--start-sample', '108', '--frames', '3')
+
+    def test_mp4_edits_after_leading_empty_edit(self):
+        # At 72 kHz the movie boundaries 37, 98, 127 and 136 fall on output
+        # frames 25, 66, 85 and 91. Each later edit takes that many frames
+        # from its own first media sample: 0, 128 and 344.
+        edits = [(-1, 37), (0, 61), (240, 29), (645, 9)]
+        extent = sum(duration for _, duration in edits)
+        for version in (0, 1):
+            with self.subTest(version=version):
+                data = mp4((self.aus, 90000, None, extent), movie_clock=72000,
+                           elst=edit_list(*edits, version=version))
+                self.check(data, [25, (0, 41), (128, 147), (344, 350)])
+                self.check(data, [(35, 41), (128, 132)], '--start-sample', '60', '--frames', '10')
+        # At 44.1 kHz the first media edit's 6 ticks span 7 output frames
+        # from sample 2, but the next edit starts at sample 8. Sample 8
+        # plays twice, from a second decode of AU 0.
+        repeat = mp4((self.aus, 90000, None, 52), movie_clock=44100, elst=edit_list((-1, 6), (2, 6), (15, 40)))
+        self.check(repeat, [7, (2, 9), (8, 51)])
+        self.check(repeat, [(8, 9), (8, 10)], '--start-sample', '13', '--frames', '3')
+        # The movie needs 361 media frames. The track has 360.
+        late = edit_list((-1, 100), (0, 332))
+        self.check(mp4((self.aus, 90000, None, 432), movie_clock=44100, elst=late), None, '--frames', '1')
 
     @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
     def test_binaural_delay_and_drain(self):
@@ -386,6 +509,13 @@ class ContainerTests(RenderCase):
         self.check_tool(movie, command, ears[61*8:66*8] + ears[122*8:136*8] + ears[347*8:])
         gap = matroska((0, self.aus[:6], 2_000_000, 'ebml', 5), (5, b''.join(self.aus[6:]), 0))
         self.check_tool(gap, command, ears[:144*8] + ears[240*8:])
+        # Replays restore saved filter states and drain each pass.
+        replay = mp4((self.aus, 48000, None, 170), elst=edit_list((40, 60), (200, 50), (40, 60)))
+        self.check_tool(replay, command, ears[40*8:100*8] + ears[200*8:250*8] + ears[40*8:100*8])
+        self.check_tool(replay, [*command, '--start-sample', '50', '--frames', '80'],
+                        ears[90*8:100*8] + ears[200*8:250*8] + ears[40*8:60*8])
+        back = mp4((self.aus, 48000, None, 113), elst=edit_list((300, 53), (40, 60)))
+        self.check_tool(back, command, ears[300*8:] + ears[40*8:100*8])
 
     def test_invalid_tail_does_not_publish_a_prefix(self):
         units = self.aus
