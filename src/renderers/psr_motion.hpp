@@ -60,18 +60,18 @@ class Motion {
             const PointSpread spread{0, 0, key.width, key.height};
             const PointRadius radial{0, 0, key.radius, key.radius_aux};
 #ifdef OOA_PSR_PAIRED
-            if (layout && *layout != PsrLayout::surround_7_1 &&
-                key.height > 0 && key.height < 360 && std::abs(key.elevation) < 90) {
-                for (unsigned i = 1; i <= scratch.histories.size(); ++i) {
+            if (key.height > 0 && key.height < 360 && std::abs(key.elevation) < 90) {
+                // Try a neighbour on a continuous path or skip one interleaved sample.
+                for (unsigned i = 1; i <= 2; ++i) {
                     const auto other = lookahead(i);
                     if (!other) break;
                     if (std::abs(other->elevation) == 90 || *other == key) continue;
                     const auto turn = std::remainder(other->azimuth - key.azimuth, 360.);
                     if (std::abs(turn) + std::abs(key.elevation - other->elevation) > cell_degrees / 8. ||
                         find(*other)) continue;
-                    const auto pair = psr_extent_pair(*layout, Pair{key.azimuth, other->azimuth},
-                                                      Pair{key.elevation, other->elevation}, key.arc,
-                                                      spread, radial, scratch);
+                    const auto pair = psr_extent_pair(layout, Pair{key.azimuth, other->azimuth},
+                                                     Pair{key.elevation, other->elevation}, key.arc,
+                                                     spread, radial, scratch);
                     remember(*other, pair[1]);
                     return remember(key, pair[0]);
                 }
@@ -98,7 +98,8 @@ class Motion {
         }
     };
     struct Batch {
-        static constexpr unsigned slice_size = 32;
+        // Amortize one worker hand-off over at least four sample pairs.
+        static constexpr unsigned slice_size = 8;
         std::array<Window, 2> paths;
         unsigned next{};
         std::array<Cache, 6> workers;

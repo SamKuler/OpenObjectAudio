@@ -17,6 +17,12 @@ namespace psr {
 inline constexpr unsigned cell_degrees = 15;
 inline constexpr unsigned ring_degrees = 60;
 
+template<class T>
+inline T broadcast(double value) noexcept {
+    if constexpr (std::is_same_v<T, double>) return value;
+    else return T{value, value};
+}
+
 template<class T, class Visit>
 inline void spread_axis(T centre_deg, double width, bool reflect_full, Visit sample) noexcept {
     const double half = .5 * width;
@@ -98,9 +104,6 @@ struct CapGrid {
 #ifdef OOA_PSR_PAIRED
     static Basis<Pair> basis(Pair az, Pair el) noexcept {
         const auto a = basis(az[0], el[0]), b = basis(az[1], el[1]);
-        const auto pack = [](Vector x, Vector y) -> Ray<Pair> {
-            return {{x.x, y.x}, {x.y, y.y}, {x.z, y.z}};
-        };
         return {pack(a.p, b.p), pack(a.east, b.east), pack(a.north, b.north),
                 pack(a.rotated, b.rotated), pack(a.tangent, b.tangent)};
     }
@@ -116,7 +119,11 @@ struct CapGrid {
 
 #ifdef OOA_PSR_PAIRED
     static Pair coordinate(double x, double y, double z, Pair axis, Pair tangent, Pair normal) noexcept {
+#ifdef FP_FAST_FMA
         return __builtin_elementwise_fma(Pair(y), normal, __builtin_elementwise_fma(Pair(z), axis, x * tangent));
+#else
+        return z * axis + x * tangent + y * normal;
+#endif
     }
 #endif
 
@@ -161,7 +168,7 @@ struct CapGrid {
         // At the equator neither centre needs the polar orientation.
         // For a crossing, retain both lanes and their shared hint order.
         if constexpr (std::is_same_v<T, Pair>)
-            if (__builtin_reduce_max(polar) == 0.) return hint;
+            if (greatest(polar) == 0.) return hint;
 #endif
         return grid(rotated, tangent, polar, hint);
     }
@@ -191,16 +198,31 @@ struct PowerSum {
         total += weight;
     }
 
-    // Visit only the contributing speakers on a strict interior hit.
     // Preserve the ascending channel order of the dense normalization.
-    template<bool Retry = true>
+    template<bool Fold51, std::size_t N>
+    OOA_PSR_INLINE void integrate_face(const auto& hull, unsigned index, const std::array<T, N>& values,
+                                       T weight) noexcept {
+        if constexpr (Fold51) {
+            // Both virtual rear speakers can contribute to one surround
+            // channel. Fold amplitudes before squaring or normalizing.
+            std::array<T, N + 1> local{};
+            std::copy(values.begin(), values.end(), local.begin());
+            std::array<T, 9> gains;
+            for (unsigned i = 0; i < gains.size(); ++i) gains[i] = local[slots51[index][i]];
+            integrate(fold51(gains), weight, pcm_plane);
+        } else {
+            integrate(values, weight, [&](unsigned i) { return pcm_plane(hull.triangles[index].speakers[i]); });
+        }
+    }
+
+    template<bool Fold51 = false, bool Retry = true>
     OOA_PSR_INLINE bool add_face(const auto& hull, Ray<T> p, T weight, RayHint* hint) noexcept {
         if (!hint || hint->first >= hull.triangles.size()) return false;
         const auto& a = hull.triangles[hint->first];
         const auto g = a.solve(p);
         if (a.sole_triangle) {
             if (inside(g)) {
-                integrate(std::array{g[2], g[1], g[0]}, weight, [&](unsigned i) { return a.planes[i]; });
+                integrate_face<Fold51>(hull, hint->first, std::array{g[2], g[1], g[0]}, weight);
                 return true;
             }
         } else if (hint->second < hull.triangles.size() && hint->first != hint->second) {
@@ -212,7 +234,7 @@ struct PowerSum {
                 auto gains = a.expand(g);
                 const auto other = b.expand(f);
                 for (unsigned i = 0; i < gains.size(); ++i) gains[i] += other[i];
-                integrate(gains, weight, [&](unsigned i) { return a.planes[i]; });
+                integrate_face<Fold51>(hull, hint->first, gains, weight);
                 return true;
             }
         }
@@ -221,7 +243,7 @@ struct PowerSum {
             // An adjacent face can cover both rays. Accept only a strict
             // interior hit in both lanes, leaving scalar retries in order.
             auto next = hull.adjacent(*hint, p, g);
-            if (add_face<false>(hull, p, weight, &next)) {
+            if (add_face<Fold51, false>(hull, p, weight, &next)) {
                 *hint = next;
                 return true;
             }
@@ -248,34 +270,60 @@ struct Accumulator : PowerSum<double> {
 };
 
 #ifdef OOA_PSR_PAIRED
-template<PsrLayout Layout>
-struct PairedSum : PowerSum<Pair> {
+struct PairedAccumulator : PowerSum<Pair> {
     // Accumulate each ray in order so the second inherits the first's
     // hint and can use the scalar interior path on the newly reached face.
-    [[gnu::noinline]] void separate(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
+    [[gnu::noinline]] void separate(std::optional<PsrLayout> layout, Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
         auto first = lane(0), second = lane(1);
-        first.add(Layout, {p.x[0], p.y[0], p.z[0]}, weight[0], hint);
-        second.add(Layout, {p.x[1], p.y[1], p.z[1]}, weight[1], hint);
-        for (unsigned k = 0; k < power.size(); ++k) power[k] = {first.power[k], second.power[k]};
-        total = {first.total, second.total};
+        first.add(layout, {p.x[0], p.y[0], p.z[0]}, weight[0], hint);
+        second.add(layout, {p.x[1], p.y[1], p.z[1]}, weight[1], hint);
+        for (unsigned k = 0; k < power.size(); ++k) power[k] = Pair{first.power[k], second.power[k]};
+        total = Pair{first.total, second.total};
     }
 
+    Accumulator lane(int i) const noexcept {
+        Accumulator result;
+        for (unsigned k = 0; k < power.size(); ++k) result.power[k] = power[k][i];
+        result.total = total[i];
+        return result;
+    }
+};
+
+struct Folded51Sum : PairedAccumulator {
+    static constexpr std::optional<PsrLayout> layout = std::nullopt;
+
+    OOA_PSR_INLINE void add(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
+        p.z = magnitude(p.z);
+        if (!add_face<true>(hull51, p, weight, hint)) separate(layout, p, weight, hint);
+    }
+};
+
+template<PsrLayout Layout>
+struct PairedSum : PairedAccumulator {
+    static constexpr auto layout = Layout;
+
     template<std::size_t N>
-    OOA_PSR_INLINE bool lower(const VirtualHull<N>& hull, const auto& folds, Ray<Pair> p, Pair weight,
-                              RayHint* hint) noexcept {
+    OOA_PSR_INLINE bool virtual_ring(const VirtualHull<N>& hull, const auto& folds, Ray<Pair> p, Pair weight,
+                                     RayHint* hint) noexcept {
         if (hint->first >= hull.arcs.size()) return false;
         const auto& arc = hull.arcs[hint->first];
-        const auto project = [&](Vector r) { return __builtin_elementwise_fma(Pair(r.x), p.x, r.y * p.y); };
+        const auto project = [&](Vector r) {
+#ifdef FP_FAST_FMA
+            return __builtin_elementwise_fma(Pair(r.x), p.x, r.y * p.y);
+#else
+            return r.x * p.x + r.y * p.y;
+#endif
+        };
         Pair l = project(arc.left), r = project(arc.right);
-        if (__builtin_reduce_min(minimum(l, r)) <= interior) {
+        if (least(minimum(l, r)) <= interior) {
             // A negative left coefficient places the ray past the right edge.
             const auto next = static_cast<std::uint8_t>((hint->first + (l[1] < 0 ? 1 : N - 1)) % N);
             l = project(hull.arcs[next].left);
             r = project(hull.arcs[next].right);
-            if (__builtin_reduce_min(minimum(l, r)) <= interior) return false;
+            if (least(minimum(l, r)) <= interior) return false;
             hint->first = next;
         }
-        p.z = -p.z;
+        p.z = magnitude(p.z);
         const auto side = p.z <= l + r + epsilon;
         if (side[0] != side[1]) return false;
         hint->second = hint->first;
@@ -298,23 +346,19 @@ struct PairedSum : PowerSum<Pair> {
 
     OOA_PSR_INLINE void add(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
         constexpr bool seven = Layout == PsrLayout::surround_7_1_4;
-        if (__builtin_reduce_min(p.z) > 0.) {
+        if constexpr (Layout == PsrLayout::surround_7_1) {
+            // The equatorial layout uses the virtual ring in both hemispheres.
+            if (virtual_ring(virtual7, folds7, p, weight, hint)) return;
+        } else if (least(p.z) > 0.) {
             if constexpr (seven) {
                 if (add_face(upper74, p, weight, hint)) return;
             } else if (add_face(upper54, p, weight, hint)) return;
-        } else if (__builtin_reduce_max(p.z) <= 0.) {
+        } else if (greatest(p.z) <= 0.) {
             if constexpr (seven) {
-                if (lower(virtual7, folds7, p, weight, hint)) return;
-            } else if (lower(virtual5, folds5, p, weight, hint)) return;
+                if (virtual_ring(virtual7, folds7, p, weight, hint)) return;
+            } else if (virtual_ring(virtual5, folds5, p, weight, hint)) return;
         }
-        separate(p, weight, hint);
-    }
-
-    Accumulator lane(int i) const noexcept {
-        Accumulator result;
-        for (unsigned k = 0; k < power.size(); ++k) result.power[k] = power[k][i];
-        result.total = total[i];
-        return result;
+        separate(layout, p, weight, hint);
     }
 };
 #endif
@@ -351,8 +395,8 @@ struct Sphere {
         for (const auto& node : nodes) {
             const double scale = weight / node.norm;
             for (unsigned k = 0; k < node.squared.size(); ++k)
-                sum.power[pcm_plane(k)] += T(scale) * T(node.squared[k]);
-            sum.total += T(weight);
+                sum.power[pcm_plane(k)] += broadcast<T>(scale) * broadcast<T>(node.squared[k]);
+            sum.total += broadcast<T>(weight);
         }
     }
 };
@@ -377,17 +421,17 @@ struct ExtentScratch {
     static constexpr auto cap = 2 * (360 / ring_degrees) * bearings.size();
     static constexpr auto rectangle = 2 * (360 / cell_degrees);
 
-    // Two sets of face indices let interleaved trajectories resume their
-    // previous grids. Each hit still validates the current ray.
+    // Keep the previous grids for up to four independent trajectories.
+    // Each hit still validates the current ray.
     struct History {
         Vector centre{};
         std::array<RayHint, longitudes * std::max<std::size_t>(cap, rectangle)> hints{};
     };
-    std::array<History, 2> histories{};
+    std::array<History, 4> histories{};
 
     RayHint* resume(double az, double el) noexcept {
         const auto centre = direction(az, el);
-        auto& [a, b] = histories;
+
         // Seed the unused history when a new direction lies more than
         // one grid cell away. A zero score would force tracks less than
         // 90 degrees apart to overwrite the same hints indefinitely.
@@ -397,7 +441,7 @@ struct ExtentScratch {
                 return std::cos(cell_degrees * std::numbers::pi / 180);
             return dot(centre, old);
         };
-        auto& closest = score(a) >= score(b) ? a : b;
+        auto& closest = *std::ranges::max_element(histories, {}, score);
         closest.centre = centre;
         return closest.hints.data();
     }
@@ -432,7 +476,7 @@ struct MeridianGrid {
     static Trig trig(T degrees) noexcept {
         const T a = degrees * std::numbers::pi / 180;
         if constexpr (std::is_same_v<T, double>) return {std::sin(a), std::cos(a)};
-        else return {{std::sin(a[0]), std::sin(a[1])}, {std::cos(a[0]), std::cos(a[1])}};
+        else return {T{std::sin(a[0]), std::sin(a[1])}, T{std::cos(a[0]), std::cos(a[1])}};
     }
 
     MeridianGrid(T el, double height) noexcept {
@@ -446,7 +490,7 @@ struct MeridianGrid {
         const auto [s, c] = trig(az);
         for (unsigned i = 0; i < count; ++i) {
             const auto [z, radius] = rows[i].angle;
-            OOA_PSR_INLINE_CALL visit(Ray<T>{radius * c, radius * s, z}, weight * rows[i].weight,
+            OOA_PSR_INLINE_CALL visit(Ray<T>{radius * c, radius * s, z}, broadcast<T>(weight * rows[i].weight),
                                  hint ? hint++ : nullptr);
         }
         return hint;
@@ -473,28 +517,28 @@ inline void sweep_grid(T az, T el, PointSpread spread, double aperture, double f
 }
 
 #ifdef OOA_PSR_PAIRED
-template<PsrLayout Layout>
+template<class Sum>
 inline auto paired_power(Pair az, Pair el, bool arc_cap, PointSpread spread, ExtentScratch& scratch) noexcept {
-    PairedSum<Layout> sum, half;
+    Sum sum, half;
     const double aperture = arc_cap ? spread.second : 0.;
     const double full = std::max(0., (aperture - 300) / 60);
     // Both lanes see the same fixed longitudes at constant latitude.
     // Share that half-grid with the scalar path, including at block ends.
     const bool shared = spread.first > 330 && el[0] == el[1];
-    const ExtentScratch::Key key{Layout, el[0], spread.first, spread.second, arc_cap};
+    const ExtentScratch::Key key{Sum::layout, el[0], spread.first, spread.second, arc_cap};
     const bool reuse = shared && scratch.key == key;
     sweep_grid(az, el, spread, aperture, full, scratch.resume(az[0], el[0]), reuse, sum, half,
                [](auto& dest) {
                    return [&dest](Ray<Pair> p, Pair w, RayHint* cursor) { dest.add(p, w, cursor); };
                });
     if (reuse) {
-        for (unsigned k = 0; k < half.power.size(); ++k) half.power[k] = Pair(scratch.half.power[k]);
-        half.total = Pair(scratch.half.total);
+        for (unsigned k = 0; k < half.power.size(); ++k) half.power[k] = broadcast<Pair>(scratch.half.power[k]);
+        half.total = broadcast<Pair>(scratch.half.total);
     } else if (shared) {
         scratch.key = key;
         scratch.half = half.lane(0);
     }
-    finish(Layout, sum, half, full, &scratch);
+    finish(Sum::layout, sum, half, full, &scratch);
     return std::array{sum.lane(0), sum.lane(1)};
 }
 #endif
@@ -596,11 +640,17 @@ inline PsrExtentPower radial_power(std::optional<PsrLayout> layout, PointRadius 
 }
 
 #ifdef OOA_PSR_PAIRED
-inline auto psr_extent_pair(PsrLayout layout, psr::Pair az, psr::Pair el, bool arc_cap, PointSpread spread,
+inline auto psr_extent_pair(std::optional<PsrLayout> layout, psr::Pair az, psr::Pair el, bool arc_cap, PointSpread spread,
                             PointRadius radial, psr::ExtentScratch& scratch) noexcept {
     using enum PsrLayout;
-    const auto sums = layout == surround_7_1_4 ? psr::paired_power<surround_7_1_4>(az, el, arc_cap, spread, scratch)
-                                               : psr::paired_power<surround_5_1_4>(az, el, arc_cap, spread, scratch);
+    const auto sums = [&] {
+        if (!layout) return psr::paired_power<psr::Folded51Sum>(az, el, arc_cap, spread, scratch);
+        if (*layout == surround_7_1)
+            return psr::paired_power<psr::PairedSum<surround_7_1>>(az, el, arc_cap, spread, scratch);
+        if (*layout == surround_7_1_4)
+            return psr::paired_power<psr::PairedSum<surround_7_1_4>>(az, el, arc_cap, spread, scratch);
+        return psr::paired_power<psr::PairedSum<surround_5_1_4>>(az, el, arc_cap, spread, scratch);
+    }();
     const auto lane = [&](unsigned i) {
         return radial_power(layout, radial, [&](auto& out, double directional) { out.integrate(sums[i], directional); });
     };

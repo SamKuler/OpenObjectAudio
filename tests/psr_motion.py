@@ -152,9 +152,11 @@ def verify(lib):
             compare(layout, case, 512, 256, ((64, 0), (32, 224)))
     # One-sample frames force scalar integration. Odd blocks change which
     # consecutive centres can share a face lookup, including after a seek.
-    for layout in ("5.1.4", "7.1.4"):
+    for layout in psr.CHANNELS:
         for case in ("wide-rectangle", "wide-arc-cap", "horizontal", "paired-high", "meridian", *psr.MULTI):
-            compare(layout, case, 255, 255, ((1, 0), (15, 45)))
+            # Seek across the small-block dispatch boundary on independent paths.
+            size = 17 if case in psr.MULTI else 15
+            compare(layout, case, 255, 255, ((1, 0), (size, 3 * size)))
     # Cross two full power windows and a short tail in one frame. A
     # seven-sample reference forces serial integration on the same path.
     for case in ("alternating", "four-interleaved", "four-different"):

@@ -1016,7 +1016,7 @@ struct ObjectCalculator {
         });
     }
 
-    // Interleaving unrelated paths evicts the two sets of ray hints. Only
+    // Interleaving unrelated paths can evict ray hints. Only
     // schedule a slice when a path recurs, using metadata as a hint. Each
     // power hit still compares the actual projected direction and controls.
     unsigned shared_tracks(std::span<const SceneElement> elements, std::int64_t start) const {

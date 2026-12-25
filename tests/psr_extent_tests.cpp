@@ -258,7 +258,7 @@ void paired_folds(const auto& equator, const auto& hull) {
     Accumulator first, second;
     RayHint hint{};
     const auto compare = [&](Vector a, Vector b) {
-        paired.add({{a.x, b.x}, {a.y, b.y}, {a.z, b.z}}, Pair{.23, .19}, &hint);
+        paired.add(pack(a, b), Pair{.23, .19}, &hint);
         first.add(layout, a, .23);
         second.add(layout, b, .19);
         if (first.power != paired.lane(0).power || second.power != paired.lane(1).power)
@@ -283,10 +283,15 @@ void paired_folds(const auto& equator, const auto& hull) {
                 compare(ray(z, t), ray(z, 1 - t));
         }
         compare(ray(-.001), ray(.001));
+        if constexpr (layout == PsrLayout::surround_7_1) {
+            compare(ray(.25), ray(.24));
+            compare(ray(1.02), ray(-1.04));
+            compare(ray(2.5), ray(2.51));
+        }
     }
 }
 
-void paired_motion(PsrLayout layout) {
+void paired_motion(Layout layout) {
     using namespace ooa::detail::psr;
     ExtentScratch scratch;
     // Two nearby centres can send individual bearings to opposite
@@ -317,7 +322,7 @@ void paired_motion(PsrLayout layout) {
                         throw std::runtime_error("scalar tail after paired longitude grid");
                     continue;
                 }
-                const auto pair = ooa::detail::psr_extent_pair(layout, az, Pair(elevation), cap, spread, {}, scratch);
+                const auto pair = ooa::detail::psr_extent_pair(layout, az, broadcast<Pair>(elevation), cap, spread, {}, scratch);
                 for (unsigned i = 0; i < 2; ++i)
                     if (pair[i].power != ooa::detail::psr_extent_power(layout, az[i], elevation, cap, spread, {}).power)
                         throw std::runtime_error("paired longitude grid changed scalar powers");
@@ -374,13 +379,16 @@ void virtual_sides(PsrLayout layout, const auto& equator, const auto& hull, cons
 // the other split can still cover the ray.
 // Keep the accumulated channel powers between rays so a change in either
 // channel order or multiply-add rounding is observable.
-template<PsrLayout layout>
+template<auto layout>
 void upper_motion(const auto& hull, const auto& speakers) {
     using namespace ooa::detail::psr;
     RayHint hint{};
     Accumulator full, moving;
 #ifdef OOA_PSR_PAIRED
-    PairedSum<layout> paired;
+    auto paired = [] {
+        if constexpr (std::is_same_v<decltype(layout), PsrLayout>) return PairedSum<layout>{};
+        else return Folded51Sum{};
+    }();
     Accumulator second;
     RayHint paired_hint{};
 #endif
@@ -398,7 +406,7 @@ void upper_motion(const auto& hull, const auto& speakers) {
             // use its previous hint. Accumulate through the crossing.
             const Vector q{p.x - 1e-6 * c.x, p.y - 1e-6 * c.y, p.z - 1e-6 * c.z};
             second.add(layout, q, .023);
-            paired.add({{p.x, q.x}, {p.y, q.y}, {p.z, q.z}}, Pair{weight, .023}, &paired_hint);
+            paired.add(pack(p, q), Pair{weight, .023}, &paired_hint);
             if (paired.lane(0).power != full.power || paired.lane(1).power != second.power ||
                 paired.total[0] != full.total || paired.total[1] != second.total)
                 throw std::runtime_error("paired upper edge transition changed integrated power");
@@ -422,12 +430,16 @@ int main() {
         longitude_motion();
 #ifdef OOA_PSR_PAIRED
         paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5);
+        paired_folds<PsrLayout::surround_7_1>(equator7, virtual7);
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7);
+        paired_motion(std::nullopt);
         paired_motion(PsrLayout::surround_5_1_4);
+        paired_motion(PsrLayout::surround_7_1);
         paired_motion(PsrLayout::surround_7_1_4);
 #endif
         virtual_sides(PsrLayout::surround_5_1_4, equator5, virtual5, folds5);
         virtual_sides(PsrLayout::surround_7_1_4, equator7, virtual7, folds7);
+        upper_motion<std::nullopt>(hull51, hemisphere(equator5, heights51));
         upper_motion<PsrLayout::surround_5_1_4>(upper54, hemisphere(equator5, heights));
         upper_motion<PsrLayout::surround_7_1_4>(upper74, hemisphere(equator7, heights));
         struct Target { Layout layout; unsigned full_band; };

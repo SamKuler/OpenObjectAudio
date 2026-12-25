@@ -20,6 +20,12 @@ namespace ooa::detail::psr {
 // then gets the same forced inlining and indexed accumulation as Clang.
 // GCC has no statement-level form, so OOA_PSR_INLINE_CALL is empty there.
 // MSVC is opt-in until its output is compared with the dense loop.
+#if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && defined(__GNUC__) && \
+    defined(__x86_64__) && defined(__SSE2_MATH__) && !defined(__FMA__) && !defined(__FMA4__) && \
+    !defined(__FP_FAST_FMA) && !defined(FP_FAST_FMA)
+#define OOA_PSR_PAIRED
+#endif
+
 #if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && __has_cpp_attribute(clang::always_inline)
 #define OOA_PSR_INLINE [[clang::always_inline]]
 #define OOA_PSR_INLINE_CALL [[clang::always_inline]]
@@ -30,9 +36,7 @@ inline constexpr bool sparse_triangles = true;
      (__has_builtin(__builtin_elementwise_min) && __has_builtin(__builtin_elementwise_max)))
 #define OOA_PSR_PAIRED
 #endif
-#elif defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && defined(__GNUC__) && \
-    defined(__x86_64__) && defined(__SSE2_MATH__) && !defined(__FMA__) && !defined(__FMA4__) && \
-    !defined(__FP_FAST_FMA) && __has_cpp_attribute(gnu::always_inline)
+#elif defined(OOA_PSR_PAIRED) && __has_cpp_attribute(gnu::always_inline)
 #define OOA_PSR_INLINE [[gnu::always_inline]]
 #define OOA_PSR_INLINE_CALL
 inline constexpr bool sparse_triangles = true;
@@ -66,7 +70,10 @@ inline double minimum(double a, double b) noexcept { return std::min(a, b); }
 // Two nearby centres can share a face lookup when both rays stay in
 // its strict interior. Each lane keeps its own power sum.
 #ifdef OOA_PSR_PAIRED
+#ifdef FP_FAST_FMA
 using Pair = double __attribute__((ext_vector_type(2)));
+inline double least(Pair v) noexcept { return __builtin_reduce_min(v); }
+inline double greatest(Pair v) noexcept { return __builtin_reduce_max(v); }
 #if __has_builtin(__builtin_elementwise_minnum) && __has_builtin(__builtin_elementwise_maxnum)
 inline Pair positive(Pair value) noexcept { return __builtin_elementwise_maxnum(Pair{}, value); }
 inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_minnum(a, b); }
@@ -74,6 +81,20 @@ inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_minn
 inline Pair positive(Pair value) noexcept { return __builtin_elementwise_max(Pair{}, value); }
 inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_min(a, b); }
 #endif
+#else
+// GCC and Clang share these two-double operators on SSE2. As in the
+// scalar solver, no multiplication is contracted into its following add.
+using Pair = double __attribute__((vector_size(16)));
+inline Pair positive(Pair v) noexcept { return v > 0. ? v : Pair{}; }
+inline Pair minimum(Pair a, Pair b) noexcept { return a < b ? a : b; }
+inline double least(Pair v) noexcept { return std::min(v[0], v[1]); }
+inline double greatest(Pair v) noexcept { return std::max(v[0], v[1]); }
+#endif
+inline Pair magnitude(Pair v) noexcept { return Pair{std::abs(v[0]), std::abs(v[1])}; }
+
+inline Ray<Pair> pack(Vector a, Vector b) noexcept {
+    return {Pair{a.x, b.x}, Pair{a.y, b.y}, Pair{a.z, b.z}};
+}
 #endif
 
 inline constexpr double h = std::numbers::sqrt2 / 2;
@@ -115,9 +136,9 @@ struct Triangle {
     std::array<unsigned, 3> vertices;
     bool sole_triangle; // Exactly three speakers on this supporting plane.
     std::array<Vector, 3> inverse;
-    // PCM destinations in ascending speaker order. Each diagonal split
+    // Full-band indices in ascending speaker order. Each diagonal split
     // of a quadrilateral omits one slot.
-    std::array<std::uint8_t, 4> planes{};
+    std::array<std::uint8_t, 4> speakers{};
     std::uint8_t missing{};
 
     template<class T>
@@ -155,7 +176,7 @@ inline bool inside(const std::array<double, 3>& g) noexcept {
 
 #ifdef OOA_PSR_PAIRED
 inline bool inside(const std::array<Pair, 3>& g) noexcept {
-    return __builtin_reduce_min(minimum(minimum(g[0], g[1]), g[2])) > interior;
+    return least(minimum(minimum(g[0], g[1]), g[2])) > interior;
 }
 #endif
 
@@ -278,7 +299,7 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
                 triangle = {{i, j, k}, coplanar == 3, rows};
                 if (coplanar != 3 && coplanar != 4) throw "unexpected PSR supporting plane";
                 for (std::uint8_t slot = 0; slot < coplanar; ++slot) {
-                    triangle.planes[slot] = static_cast<std::uint8_t>(pcm_plane(plane[slot]));
+                    triangle.speakers[slot] = plane[slot];
                     if (plane[slot] != i && plane[slot] != j && plane[slot] != k) triangle.missing = slot;
                 }
             }
