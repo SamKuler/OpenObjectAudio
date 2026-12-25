@@ -302,18 +302,12 @@ jobs:
           host=$(find "$RUNNER_TEMP/build/full-${{ matrix.variant }}" -name ooa_player_host -type f | head -n 1)
           "$host" --seek-exact 3 --switch-exact 3 "$corpus/dee_joc_916.ec3"
 
-      - name: Rerun reuses every dependency
+      - name: Verify dependency cache reuse
         if: matrix.config != 'extended'
         run: |
-          python3 tools/build_sdk.py build --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
+          python3 tools/build_sdk.py prepare --require-reuse --config ${{ matrix.config }} --variant ${{ matrix.variant }} \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
-            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
-          python3 - "$RUNNER_TEMP/build/${{ matrix.config }}-${{ matrix.variant }}/ooa-sdk-build.json" <<'EOF'
-          import json, sys
-          components = json.load(open(sys.argv[1]))["components"]
-          print({c["component"]: c["reused"] for c in components})
-          sys.exit(0 if components and all(c["reused"] for c in components) else 1)
-          EOF
+            --output "$RUNNER_TEMP/reused.cmake"
 
       - name: Build logs
         if: failure()

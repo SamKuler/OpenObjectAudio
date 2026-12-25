@@ -176,19 +176,13 @@ jobs:
           host=$(find "$RUNNER_TEMP/build/full-release" -name ooa_player_host.exe -type f | head -n 1)
           "$host" --seek-exact 3 --switch-exact 3 "$corpus/dee_joc_916.ec3"
 
-      - name: Rerun reuses every dependency
+      - name: Verify dependency cache reuse
         run: |
           set -euo pipefail
           export PATH="/c/msys64/ucrt64/bin:$PATH:/c/msys64/usr/bin"
-          python tools/build_sdk.py build --config full --variant release \
+          python tools/build_sdk.py prepare --require-reuse --config full --variant release \
             --materials "$RUNNER_TEMP/materials" --cache ~/ooa-cache \
-            --build "$RUNNER_TEMP/build" --install "$RUNNER_TEMP/install" --jobs 4 --skip-tests
-          python - "$RUNNER_TEMP/build/full-release/ooa-sdk-build.json" <<'EOF'
-          import json, sys
-          components = json.load(open(sys.argv[1]))["components"]
-          print({c["component"]: c["reused"] for c in components})
-          sys.exit(0 if components and all(c["reused"] for c in components) else 1)
-          EOF
+            --output "$RUNNER_TEMP/reused.cmake"
 
       - name: Build logs
         if: failure()

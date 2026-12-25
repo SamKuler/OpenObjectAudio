@@ -759,6 +759,47 @@ directory.mkdir()
                         consumer = next(c for c in self.commands if c[:3] == ["cmake", "-S", str(self.repo / source)])
                         self.assertIn(f"-DOOA_EXPECTED_FEATURES={features}", consumer)
 
+    def test_required_cache_reuse_never_rebuilds_or_replaces_an_sdk(self):
+        output = self.base / "check.cmake"
+        check = ["prepare", "--require-reuse", "--materials", str(self.materials),
+                 "--cache", str(self.cache), "--output", str(output)]
+        with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(build_sdk.main(check), 1)
+            self.assertFalse(self.cache.exists())
+            self.assertFalse(output.exists())
+            self.assertEqual(self.build(), 0)
+            report = self.report()
+            self.commands.clear()
+            self.assertEqual(build_sdk.main(check), 0)
+            self.assertTrue(output.is_file())
+            output.unlink()
+            archive = Path(report["components"][0]["prefix"]) / "lib.a"
+            archive.write_bytes(b"corrupt")
+            self.assertEqual(build_sdk.main(check), 1)
+            self.assertFalse(output.exists())
+            self.assertEqual(archive.read_bytes(), b"corrupt")
+            self.assertEqual(self.commands, [])
+            self.assertEqual(self.report(), report)
+
+    @unittest.skipIf(os.name == "nt", "sanitizer recipes use GCC or Clang flags")
+    def test_prepare_reuses_only_the_requested_sanitizer_variant(self):
+        output = self.base / "release.cmake"
+        check = ["prepare", "--materials", str(self.materials), "--cache", str(self.cache),
+                 "--output", str(output)]
+        with self.with_fft(), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(build_sdk.main(check), 0)
+            check += ["--variant", "sanitize"]
+            self.assertEqual(build_sdk.main([*check, "--require-reuse"]), 1)
+            self.assertEqual(build_sdk.main(check), 0)
+            self.assertEqual(build_sdk.main([*check, "--require-reuse"]), 0)
+        (self.repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\nproject(sanitize NONE)\n")
+        project = self.base / "check"
+        subprocess.run(["cmake", "-C", output, "-S", self.repo, "-B", project], check=True, capture_output=True)
+        cache = build_sdk.cmake_cache(project)
+        self.assertEqual(cache["OOA_ENABLE_SANITIZERS"], "ON")
+        self.assertIn(build_sdk.SANITIZER_FLAGS.encode(), (Path(cache["OOA_KISSFFT_PREFIX"]) / "lib.a").read_bytes())
+
+
     def test_release_cache_matches_default_sdk(self):
         # Consume the generated cache in CMake, including a path with literal CMake syntax.
         case = self.base / "name with spaces ]=] ${value}"

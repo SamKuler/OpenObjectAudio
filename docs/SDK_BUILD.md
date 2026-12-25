@@ -398,6 +398,8 @@ cmake --install /tmp/ooa-sdk/cmake-build --config Release --prefix /tmp/ooa-sdk/
 
 `prepare --config core` 同样适用，基础配置可省略材料目录。CMake 的构建、测试和安装由调用方控制。如需使用 `package`，通过上节的 `build` 生成 `ooa-sdk-build.json` 和安装消费记录。
 
+用 `prepare --require-reuse` 验证已有依赖。默认检查 Release，加 `--variant sanitize` 检查插桩构建。所选配置需要至少一个依赖前缀。所有前缀的构建身份和文件摘要匹配后才写入 `--output`。缺失或损坏时保留缓存原状。CI 用此方式复查依赖，保留首次构建的安装目录、测试结果和消费记录。
+
 ## 缓存身份
 
 每个依赖组件的身份是以下内容的 SHA-256：
