@@ -87,6 +87,40 @@ class Host(unittest.TestCase):
         with self.assertRaises(ooa.ClosedError):
             feed.next_request()
 
+    def test_schedule_keys_follow_the_pending_suffix(self):
+        key = (1 << 64) - 1
+        with library.truehd_feed(self.init, window=2) as feed:
+            for number in (key, 8, 0, 5):
+                feed.schedule(number)
+            # Key 0 is already reserved beyond the request window.
+            with self.assertRaises(ooa.Error) as duplicate:
+                feed.schedule(0)
+            self.assertEqual(duplicate.exception.status_name, "invalid_state")
+            first, removed = feed.next_request(), feed.next_request()
+            feed.drop_from(8)
+            self.assertEqual(feed.deliver(removed.ticket, self.whole), "stale")
+            feed.schedule(5)
+            feed.schedule(0)
+            feed.deliver(first.ticket, self.first)
+            self.assertIsNone(feed.next_unit())
+            # The prefix left the window but still owns the incomplete AU.
+            with self.assertRaises(ooa.Error):
+                feed.schedule(key)
+            feed.drop_from(key)
+            for number in (0, 5, key):
+                feed.schedule(number, discontinuity=True)
+                request = feed.next_request()
+                self.assertEqual(request.segment, number)
+                feed.deliver(request.ticket, self.whole)
+                self.assertEqual(b"".join(u.data for u in iter(feed.next_unit, None)), self.raw)
+            # A fully drained number is available to the next stretch.
+            feed.schedule(0, discontinuity=True)
+            feed.finish()
+            feed.deliver(feed.next_request().ticket, self.whole)
+            self.assertEqual([u.stretch for u in iter(feed.next_unit, None)], [3] * len(self.units))
+            self.assertTrue(feed.finished)
+
+
     def test_pcm_native_rates_and_partial_input(self):
         for code in (0, 1, 2, 8, 9, 10):
             size = 40 << (code & 7)

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <set>
 #include <utility>
@@ -406,9 +407,18 @@ Parsed read_segment(std::span<const std::uint8_t> bytes, const Track& track) {
 
 struct TruehdSegmentFeed::State {
     enum class Phase { needed, requested, received, current };
+    using Numbers = std::set<std::uint64_t>;
     struct Segment {
-        std::uint64_t serial{}, number{};
-        bool discontinuity{};
+        Segment(std::uint64_t position, Numbers::iterator id, bool restart)
+            : serial(position), key(id), discontinuity(restart) {}
+
+        // Set iterators survive other insertions and erasures. A segment
+        // can release its number directly on consumption or withdrawal.
+        std::uint64_t number() const noexcept { return *key; }
+
+        std::uint64_t serial;
+        Numbers::iterator key;
+        bool discontinuity;
         Phase phase{Phase::needed};
         std::uint64_t ticket{};
         unsigned failures{};
@@ -439,6 +449,9 @@ struct TruehdSegmentFeed::State {
     Limits limits;
     std::optional<Track> track;
     std::optional<TruehdTrackFormat> format;
+    // Segment numbers are host keys, independent of playback order. Index
+    // the full schedule even when only a small request window is active.
+    Numbers scheduled;
     std::deque<Segment> queue;
     struct Done {
         std::uint64_t ticket, number, size, hash, serial;
@@ -458,6 +471,20 @@ struct TruehdSegmentFeed::State {
     std::optional<Prefix> unreturned;
     bool ended{};
 
+    bool enqueue(std::uint64_t number, bool discontinuity) {
+        if (timeline.partial && timeline.partial->unit.segment == number) return false;
+        const auto [key, inserted] = scheduled.insert(number);
+        if (!inserted) return false;
+        try {
+            queue.emplace_back(next_serial, key, discontinuity);
+            ++next_serial;
+        } catch (...) {
+            scheduled.erase(key);
+            throw;
+        }
+        return true;
+    }
+
     // Only the active window can own tickets. Cancelling, retrying or
     // dropping a segment retires its ticket with no per-attempt history.
     Segment* by_ticket(std::uint64_t ticket) {
@@ -469,7 +496,7 @@ struct TruehdSegmentFeed::State {
     }
 
     void remember(const Segment& segment) {
-        history.push_back({segment.ticket, segment.number, segment.bytes.size(), segment.hash, segment.serial});
+        history.push_back({segment.ticket, segment.number(), segment.bytes.size(), segment.hash, segment.serial});
         if (history.size() > 4ULL * limits.window + 16) history.pop_front();
     }
 
@@ -478,7 +505,7 @@ struct TruehdSegmentFeed::State {
         segment.bytes.clear();
         segment.phase = Phase::needed;
         segment.ticket = 0;
-        result.segment = segment.number;
+        result.segment = segment.number();
         result.attempts_left = segment.failures >= limits.max_attempts ? 0 : limits.max_attempts - segment.failures;
         if (!result.attempts_left) {
             result.status = TruehdFeedStatus::fetch_failed;
@@ -496,7 +523,7 @@ struct TruehdSegmentFeed::State {
         if (bytes.size() > limits.max_segment_bytes - segment.bytes.size())
             return attempt_failed(segment, {TruehdFeedStatus::unsupported, 0, 0, 0, "segment larger than the limit"});
         segment.bytes.insert(segment.bytes.end(), bytes.begin(), bytes.end());
-        if (!final) return accepted(segment.number);
+        if (!final) return accepted(segment.number());
         try {
             segment.parsed = read_segment(segment.bytes, *track);
         } catch (const Problem& problem) {
@@ -504,7 +531,7 @@ struct TruehdSegmentFeed::State {
         }
         segment.hash = fnv(segment.bytes);
         segment.phase = Phase::received;
-        return accepted(segment.number);
+        return accepted(segment.number());
     }
 
     // The MP4 sample clock counts AU starts, including a final partial
@@ -575,7 +602,7 @@ struct TruehdSegmentFeed::State {
         const auto first = units.size();
         while (!bytes.empty()) {
             auto& unit = units.emplace_back();
-            unit.segment = segment.number;
+            unit.segment = segment.number();
             unit.segment_offset = sample.offset + sample.size - bytes.size();
             unit.stretch = next.stretch;
             unit.stretch_start = stretch_start && units.size() == 1;
@@ -602,7 +629,7 @@ struct TruehdSegmentFeed::State {
         const bool stretch_start = !next.started || segment.discontinuity;
         std::uint64_t skipped = 0;
         const auto fault = [&](std::uint64_t offset, std::string message) {
-            return TruehdFeedResult{TruehdFeedStatus::invalid_data, segment.number, offset, 0, std::move(message)};
+            return TruehdFeedResult{TruehdFeedStatus::invalid_data, segment.number(), offset, 0, std::move(message)};
         };
         for (std::size_t f = 0; f < segment.parsed.fragments.size(); ++f) {
             const auto& fragment = segment.parsed.fragments[f];
@@ -643,7 +670,7 @@ struct TruehdSegmentFeed::State {
         }
         if (!segment.units.empty())
             unreturned.reset();
-        else if (next.partial && next.partial->unit.segment == segment.number)
+        else if (next.partial && next.partial->unit.segment == segment.number())
             unreturned = Prefix{std::move(timeline), duplicates, segment.serial};
         timeline = std::move(next);
         duplicates += skipped;
@@ -686,13 +713,8 @@ TruehdFeedResult TruehdSegmentFeed::schedule(std::uint64_t segment, bool discont
     auto& s = *state_;
     if (!s.format) return {TruehdFeedStatus::invalid_call, segment, 0, 0, "initialize first"};
     if (s.ended) return {TruehdFeedStatus::invalid_call, segment, 0, 0, "the stream has ended"};
-    if ((s.timeline.partial && s.timeline.partial->unit.segment == segment) ||
-        std::ranges::find(s.queue, segment, &State::Segment::number) != s.queue.end())
+    if (!s.enqueue(segment, discontinuity))
         return {TruehdFeedStatus::invalid_call, segment, 0, 0, "segment number already scheduled"};
-    auto& added = s.queue.emplace_back();
-    added.serial = s.next_serial++;
-    added.number = segment;
-    added.discontinuity = discontinuity;
     return accepted(segment);
 }
 
@@ -707,7 +729,7 @@ std::optional<TruehdSegmentRequest> TruehdSegmentFeed::next_request() {
         if (segment.phase != State::Phase::needed) continue;
         segment.phase = State::Phase::requested;
         segment.ticket = s.next_ticket++;
-        return TruehdSegmentRequest{segment.ticket, segment.number, segment.failures + 1};
+        return TruehdSegmentRequest{segment.ticket, segment.number(), segment.failures + 1};
     }
     return {};
 }
@@ -725,9 +747,9 @@ TruehdFeedResult TruehdSegmentFeed::deliver(std::uint64_t ticket, std::span<cons
         return comparison(old->number, old->size == bytes.size() && old->hash == fnv(bytes));
     }
     if (segment->phase != State::Phase::requested)
-        return comparison(segment->number, std::ranges::equal(bytes, segment->bytes));
+        return comparison(segment->number(), std::ranges::equal(bytes, segment->bytes));
     if (!segment->bytes.empty())
-        return {TruehdFeedStatus::invalid_call, segment->number, 0, 0, "a chunked delivery is in progress"};
+        return {TruehdFeedStatus::invalid_call, segment->number(), 0, 0, "a chunked delivery is in progress"};
     return s.append(*segment, bytes, true);
 }
 
@@ -736,7 +758,7 @@ TruehdFeedResult TruehdSegmentFeed::deliver_chunk(std::uint64_t ticket, std::spa
     auto& s = *state_;
     auto* segment = s.by_ticket(ticket);
     if (!segment || segment->phase != State::Phase::requested)
-        return {TruehdFeedStatus::stale, segment ? segment->number : 0, 0, 0, "no fetch for this ticket"};
+        return {TruehdFeedStatus::stale, segment ? segment->number() : 0, 0, 0, "no fetch for this ticket"};
     return s.append(*segment, bytes, final);
 }
 
@@ -744,7 +766,7 @@ TruehdFeedResult TruehdSegmentFeed::fail(std::uint64_t ticket) {
     auto& s = *state_;
     auto* segment = s.by_ticket(ticket);
     if (!segment || segment->phase != State::Phase::requested)
-        return {TruehdFeedStatus::stale, segment ? segment->number : 0, 0, 0, "no fetch for this ticket"};
+        return {TruehdFeedStatus::stale, segment ? segment->number() : 0, 0, 0, "no fetch for this ticket"};
     return s.attempt_failed(*segment, {TruehdFeedStatus::ok, 0, 0, 0, "fetch failed"});
 }
 
@@ -752,11 +774,11 @@ TruehdFeedResult TruehdSegmentFeed::cancel(std::uint64_t ticket) {
     auto& s = *state_;
     auto* segment = s.by_ticket(ticket);
     if (!segment || segment->phase != State::Phase::requested)
-        return {TruehdFeedStatus::stale, segment ? segment->number : 0, 0, 0, "no fetch for this ticket"};
+        return {TruehdFeedStatus::stale, segment ? segment->number() : 0, 0, 0, "no fetch for this ticket"};
     segment->phase = State::Phase::needed;
     segment->bytes.clear();
     segment->ticket = 0;
-    return accepted(segment->number);
+    return accepted(segment->number());
 }
 
 TruehdFeedResult TruehdSegmentFeed::drop_from(std::uint64_t number) {
@@ -767,18 +789,22 @@ TruehdFeedResult TruehdSegmentFeed::drop_from(std::uint64_t number) {
         while (!s.history.empty() && s.history.back().serial >= s.unreturned->serial) s.history.pop_back();
         s.unreturned.reset();
         s.queue.clear();
+        s.scheduled.clear();
         s.error.reset();
         s.error_serial.reset();
     } else {
-        const auto it = std::ranges::find(s.queue, number, &State::Segment::number);
-        if (it == s.queue.end()) return {TruehdFeedStatus::invalid_call, number, 0, 0, "segment not scheduled"};
+        // Walk only the suffix being discarded, even on a long schedule.
+        const auto it = std::ranges::find(s.queue.rbegin(), s.queue.rend(), number, &State::Segment::number);
+        if (it == s.queue.rend()) return {TruehdFeedStatus::invalid_call, number, 0, 0, "segment not scheduled"};
         if (it->phase == State::Phase::current && it->next)
             return {TruehdFeedStatus::invalid_call, number, 0, 0, "the segment is already being returned"};
         if (s.error_serial && *s.error_serial >= it->serial) {
             s.error.reset();
             s.error_serial.reset();
         }
-        s.queue.erase(it, s.queue.end());
+        const auto first = std::prev(it.base());
+        for (auto i = first; i != s.queue.end(); ++i) s.scheduled.erase(i->key);
+        s.queue.erase(first, s.queue.end());
     }
     s.ended = false;
     return accepted(number);
@@ -799,6 +825,7 @@ std::optional<TruehdFeedUnit> TruehdSegmentFeed::next_unit() {
         if (segment.phase != State::Phase::current) return {};
         if (segment.next == segment.units.size()) {
             s.remember(segment);
+            s.scheduled.erase(segment.key);
             s.queue.pop_front();
             continue;
         }

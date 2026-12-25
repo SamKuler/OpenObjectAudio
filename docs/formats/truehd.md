@@ -140,7 +140,7 @@ python3 -B tests/truehd_seek.py build/ooa_truehd_seek build/ooa_truehd_render --
 所有 SDK 配置均提供 [C ABI 1.104](../HOST_API.md#truehd-宿主分段供给) 和 [Python](../PYTHON.md#truehd-分段供给) 入口。构建树内的 C++20 接口为 [`ooa::TruehdSegmentFeed`](../../include/ooa/truehd_segments.hpp)，它属于核心库，不依赖 FFmpeg。宿主负责解析播放清单、联网取数和切换码率，把初始化段和各媒体段分别交给读取器。读取器决定下一段取哪段，核对每段内容，再按播放顺序交出完整 AU，供 `truehd_push` 或 `TruehdDecoder` 使用。Python 可通过 [`decode_feed`](../PYTHON.md#直接输出-pcm) 将就绪的 AU 连续解码为 PCM。以下步骤采用 C++ 方法名。
 
 1. `initialize` 读取初始化段，要求含 `ftyp` 和带 `mvex` 的 `moov`。读取器选取唯一的 `mlpa` 轨，也可由宿主按轨道 ID 指定。采样率按 `mlpa` 的 32 位整数解释，并与 `dmlp` 的 format_info 核对。初始化段不能含样本。编辑列表只接受零起点、零时长、1× 的占位项，其他编辑返回 unsupported，由宿主在时间轴上处理。每次初始化都会清空队列并作废旧票据。初始化段和每个媒体段分别受 `max_segment_bytes` 限制，默认 16 MiB。
-2. `schedule` 按播放顺序登记段号。段号由宿主定义，在尚未交完的段中保持唯一。登记完全部段后调用 `end_of_stream`，已登记的请求仍可完成或重试。
+2. `schedule` 按播放顺序登记段号。段号由宿主定义，在尚未交完的段中保持唯一。段号索引覆盖整个待处理队列，单次登记的查重成本为 O(log N)，N 为队列长度。跨段 AU 的首段退出请求窗口后，其段号保留到该 AU 拼接完成或撤回。登记完全部段后调用 `end_of_stream`，已登记的请求仍可完成或重试。
 3. `next_request` 在窗口内给出最早待取的段，并附一张票据，窗口默认 4 段。窗口只计在途、暂存和正在交付的段，宿主自行控制提前登记的段数。
 4. `deliver(ticket, bytes)` 一次交付整段，或用 `deliver_chunk(ticket, bytes, final)` 按字节顺序追加。同一票据的块可切在任意字节处，不同票据可交错送入。末块标记 `final=true`，允许用空末块收尾。读取器在末块到达时校验整段，所有块合计受单段字节上限约束。
 5. `next_unit` 按序返回完整 AU，附带首字节所在段号、段内偏移、解码时间、时长、连续区编号以及是否需要先重启解码器。视图在下一次修改读取器的调用前有效。读至空结果时检查 `error()` 和 `finished()`，两者均为空或假时等候后续数据。
