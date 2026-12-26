@@ -12,6 +12,7 @@
 #include <cstring>
 #include <new>
 #include <tuple>
+#include <utility>
 
 namespace ooa::wasapi {
 
@@ -32,7 +33,7 @@ class Session {
     std::uint32_t stride_{}, bytes_{}, period_bytes_left_{};
     std::uint32_t content_rate_{}, content_channels_{};
     std::uint64_t origin_{}, total_{};
-    bool retry_{};
+    bool retry_packet_{};
     typename Clock::time_point last_progress_{};
 
     // ABI 1.5 reports a period's full length even partway through it.
@@ -50,7 +51,18 @@ class Session {
         }
     } boundary_;
 
+    // Before Start succeeds the endpoint has played nothing. The first
+    // packet can span several IEC periods already consumed from the queue.
+    struct Prefill {
+        Boundary origin;
+        Output::Settings settings;
+        Subformat format{};
+        std::unique_ptr<std::uint8_t[]> data;
+        std::uint32_t size{}, period_left{}, offset{};
+    } prefill_;
+
     Status close(State result, std::int32_t error = 0) noexcept {
+        if (status_.state == State::running) prefill_ = {};
         const auto cleanup = device_.close(status_.state == State::running);
         if (cleanup && !error) {
             error = cleanup;
@@ -71,16 +83,28 @@ class Session {
     }
 
     State prepare(bool late = false, Boundary* change = nullptr) noexcept {
-        if (retry_) return late ? State::discontinuity : State::running;
+        if (retry_packet_) return late ? State::discontinuity : State::running;
         const auto sent = status_.submitted_frames;
         std::uint32_t filled{};
+        // A replacement endpoint can split the unplayed packet or request
+        // additional data. Only the suffix advances the transport cursor.
+        if (prefill_.data) {
+            if (late) return State::discontinuity;
+            filled = std::min(bytes_, prefill_.size - prefill_.offset);
+            std::memcpy(packet_.get(), prefill_.data.get() + prefill_.offset, filled);
+            prefill_.offset += filled;
+            if (prefill_.offset == prefill_.size) prefill_ = {};
+        }
         while (filled < bytes_) {
             // Device packets can straddle IEC periods. Inspect each new
             // period before consuming any of it under the active descriptor.
             if (!period_bytes_left_) {
                 ooa_transport_period period{};
                 const auto rc = peek_(queue_, &period);
-                if (rc == OOA_TRANSPORT_NEED_INPUT) return State::underrun;
+                if (rc == OOA_TRANSPORT_NEED_INPUT) {
+                    status_.trailing_frames = filled / stride_;
+                    return State::underrun;
+                }
                 if (rc != OOA_TRANSPORT_OK && rc != OOA_TRANSPORT_END) return State::invalid_source;
                 // The declared length belongs to this programme, including
                 // any prefix read into a packet that cannot be submitted.
@@ -122,11 +146,11 @@ class Session {
         if (auto hr = device_.get_buffer(status_.buffer_frames, buffer)) {
             // An exclusive client can receive a notification with no
             // writable packet. Retain this packet for the next event.
-            if (hr != Endpoint::buffer_error || retry_) return hr;
-            retry_ = true;
+            if (hr != Endpoint::buffer_error || retry_packet_) return hr;
+            retry_packet_ = true;
             return 0;
         }
-        retry_ = false;
+        retry_packet_ = false;
         return release_packet(buffer);
     }
 
@@ -161,7 +185,7 @@ class Session {
         return static_cast<double>(status_.clock_position) / static_cast<double>(status_.clock_frequency);
     }
 
-    enum class Request { probe, start, resume };
+    enum class Request { probe, start, resume, retry };
 
     // Query and playback share the queue snapshot, content checks and
     // endpoint selection. Only playback keeps the client for Initialize.
@@ -169,12 +193,24 @@ class Session {
                     ooa_transport_api_v1& api, ooa_transport_period& first, Request request) {
         using enum Probe::Result;
         if (!id || !*id) return {unavailable};
-        if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
-            api.peek_output(queue, &first) != OOA_TRANSPORT_OK) return {invalid_source};
-        // A probe may inspect either valid playback origin without claiming it.
-        if (first.first_carrier_frame) {
-            if (request == Request::start || !boundary_.matches(queue, first)) return {invalid_source};
-        } else if (request == Request::resume) return {invalid_source};
+        if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK) return {invalid_source};
+        const auto rc = api.peek_output(queue, &first);
+        if (request == Request::retry) {
+            // The next period may already describe a different programme.
+            // Empty queues are valid when the prefill held all available data.
+            const auto& original = prefill_.origin.period;
+            if (rc == OOA_TRANSPORT_OK) {
+                const auto consumed = prefill_.size / (2u * original.carrier_channels);
+                if (first.first_carrier_frame != original.first_carrier_frame + consumed) return {invalid_source};
+            } else if (rc != OOA_TRANSPORT_NEED_INPUT && rc != OOA_TRANSPORT_END) return {invalid_source};
+            first = original;
+        } else {
+            if (rc != OOA_TRANSPORT_OK) return {invalid_source};
+            // A probe may inspect either valid playback origin without claiming it.
+            if (first.first_carrier_frame) {
+                if (request == Request::start || !boundary_.matches(queue, first)) return {invalid_source};
+            } else if (request == Request::resume) return {invalid_source};
+        }
         const auto stream = iec::identify(first);
         if (!stream.periods) return {invalid_request};
         Content content{settings.content_rate_hz, settings.speaker_mask, settings.average_bytes_per_sec};
@@ -224,18 +260,30 @@ public:
         return begin(id, queue, settings, Subformat::standard, Request::resume);
     }
 
+    bool can_retry_start() const noexcept { return status_.state != State::running && prefill_.data; }
+
+    Status retry_start(const wchar_t* id, ooa_transport* queue) {
+        return begin(id, queue, prefill_.settings, prefill_.format, Request::retry);
+    }
+
 private:
     Status begin(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
                  Subformat format, Request request) {
         if (status_.state == State::running) return {State::busy};
+        if (request == Request::retry &&
+            (!prefill_.data || prefill_.origin.source != reinterpret_cast<std::uintptr_t>(queue)))
+            return {State::invalid_source};
         status_ = {};
-        retry_ = false;
+        retry_packet_ = false;
         ooa_transport_api_v1 api{};
         ooa_transport_period first{};
         // The transport identifies TrueHD, but its E-AC-3 snapshot cannot establish JOC.
         if (format == Subformat::ddplus_atmos) return close(State::unsupported_format);
         const auto check = negotiate(id, queue, settings, format, api, first, request);
-        if (check.result == Probe::Result::invalid_source) return close(State::invalid_source);
+        if (check.result == Probe::Result::invalid_source) {
+            if (request == Request::retry) prefill_ = {};
+            return close(State::invalid_source);
+        }
         if (check.result == Probe::Result::invalid_request) return close(State::unsupported_format);
         status_.carrier_rate_hz = first.carrier_rate_hz;
         if (check.hresult) return failed(check.hresult);
@@ -263,7 +311,7 @@ private:
         const bool resume = request == Request::resume;
         if (resume && bytes_ < 8) return close(State::unavailable);
         origin_ = first.first_carrier_frame;
-        period_bytes_left_ = stride_ * first.carrier_frames;
+        period_bytes_left_ = request == Request::retry ? prefill_.period_left : stride_ * first.carrier_frames;
         content_rate_ = settings.content_rate_hz;
         content_channels_ = static_cast<unsigned>(std::popcount(settings.speaker_mask));
         packet_.reset(new (std::nothrow) std::uint8_t[bytes_]);
@@ -278,17 +326,33 @@ private:
         std::uint8_t* first_buffer{};
         if (auto error = device_.get_buffer(status_.buffer_frames, first_buffer)) return failed(error);
         boundary_ = {};
+        if (request != Request::retry) prefill_ = {};
         auto state = prepare();
-        if (state == State::running && resume) {
+        if (resume && (state == State::running || status_.trailing_frames)) {
             // Confirm the retained head before submitting any bytes to the new endpoint.
             const std::span<const std::uint8_t> packet(packet_.get(), bytes_);
             if (iec::word(packet, 0) != 0xf872 || iec::word(packet, 2) != 0x4e1f ||
                 iec::word(packet, 4) != first.pc || iec::word(packet, 6) != first.pd)
                 state = State::invalid_source;
         }
-        if (state != State::running) return close(state, device_.cancel_prefill(status_.buffer_frames));
-        if (auto error = release_packet(first_buffer)) return failed(error);
-        if (auto error = device_.start()) return failed(error);
+        // A smaller retry may have copied only part of the saved packet.
+        // A larger one may have consumed additional bytes before failing.
+        const auto retain = [&](std::uint32_t size) {
+            if (prefill_.data) prefill_.offset = 0;
+            else prefill_ = {{reinterpret_cast<std::uintptr_t>(queue), first}, settings, format,
+                             std::move(packet_), size, period_bytes_left_};
+        };
+        if (state != State::running) {
+            if (state != State::invalid_source && status_.trailing_frames)
+                retain(status_.trailing_frames * stride_);
+            return close(state, device_.cancel_prefill(status_.buffer_frames));
+        }
+        auto error = release_packet(first_buffer);
+        if (!error) error = device_.start();
+        if (error) {
+            retain(bytes_);
+            return failed(error);
+        }
         status_.state = State::running;
         last_progress_ = Clock::now();
         return status_;
@@ -328,7 +392,9 @@ public:
 
     Status stop() noexcept {
         boundary_ = {};
-        return status_.state == State::running ? close(State::stopped) : status_;
+        if (status_.state == State::running) return close(State::stopped);
+        prefill_ = {};
+        return status_;
     }
 };
 

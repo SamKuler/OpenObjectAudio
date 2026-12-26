@@ -486,6 +486,122 @@ void first_buffer_loss() {
     }
 }
 
+void prefill_retry() {
+    struct Route : Endpoint {
+        int start_error{};
+        int start() { return start_error ? start_error : Endpoint::start(); }
+    };
+    // Two stereo DD+ periods between mono programmes. Retain the first
+    // unplayed packet across device changes, including a second failure
+    // with a smaller packet or one reaching into the next IEC period.
+    for (const auto second : {1536u, 12288u}) {
+        Source source, other;
+        std::array<std::optional<std::uint8_t>, 5> blocks{};
+        for (unsigned mode : {1u, 2u, 2u, 1u}) {
+            blocks[1] = static_cast<std::uint8_t>(source.wire.size() / 24576);
+            source.push(eac3_fixture::channel_frame(mode, false, 2048, false, {}, {}, {.later_dynrng = blocks}));
+        }
+        source.finish();
+        Route device;
+        device.frames = 6144;
+        Session session(device);
+        CHECK(session.start(L"mono", source.queue, mono).state == State::running);
+        CHECK(session.pump(1000).state == State::discontinuity);
+        Bytes joined = device.received;
+
+        device.frames = 4096;
+        device.release_error = Endpoint::disconnected;
+        auto status = session.resume_programme(L"first", source.queue, {48000, 3, 0, 4096, 12288});
+        CHECK(status.state == State::interrupted && !status.submitted_frames);
+        CHECK(device.received.empty() && device.starts == 1 && session.can_retry_start());
+        CHECK(session.retry_start(L"wrong", other.queue).state == State::invalid_source);
+        device.release_error = 0;
+        device.frames = second;
+        device.start_error = Endpoint::disconnected;
+        status = session.retry_start(L"second", source.queue);
+        CHECK(status.state == State::interrupted && status.submitted_frames == second);
+        CHECK(device.starts == 1 && device.received.size() == second * 4);
+        CHECK(std::equal(device.received.begin(), device.received.end(), source.wire.begin() + 24576));
+        device.start_error = 0;
+
+        device.get_error = Endpoint::buffer_error;
+        device.frames = 3072;
+        CHECK(session.retry_start(L"lost", source.queue).hresult == Endpoint::buffer_error);
+        ooa_transport_period head{};
+        CHECK(source.api.peek_output(source.queue, &head) == OOA_TRANSPORT_OK);
+        CHECK(head.first_carrier_frame == 6144 + std::max(second, 4096u));
+        device.get_error = 0;
+        CHECK(session.retry_start(L"ready", source.queue).state == State::running);
+        CHECK(!session.can_retry_start());
+        CHECK(session.retry_start(L"busy", source.queue).state == State::busy);
+        do status = session.pump(1000); while (status.state == State::running);
+        CHECK(status.state == State::discontinuity && status.submitted_frames == 12288);
+        CHECK(!status.trailing_frames && status.clock_position == 3 * 12288);
+        joined.insert(joined.end(), device.received.begin(), device.received.end());
+        CHECK(session.retry_start(L"played", source.queue).state == State::invalid_source);
+        CHECK(session.resume_programme(L"mono", source.queue, mono).state == State::running);
+        CHECK(session.pump(1000).state == State::running);
+        CHECK(session.pump(1000).state == State::drained);
+        joined.insert(joined.end(), device.received.begin(), device.received.end());
+        CHECK(joined == source.wire && device.starts == 3 && device.stops == 3);
+    }
+}
+
+void short_prefill_retry() {
+    // The failed packet ends inside a MAT period. A larger endpoint
+    // consumes the suffix but needs more data than the queue can supply.
+    for (bool complete : {false, true}) {
+        Source source(OOA_TRANSPORT_TRUEHD_MAT);
+        for (const auto& unit : hdmi_fixture::mat_units()) source.push(unit);
+        if (complete) source.finish();
+        const auto published = static_cast<unsigned>(source.wire.size() / 16);
+        Endpoint device;
+        device.frames = 2304;
+        device.release_error = Endpoint::disconnected;
+        Session session(device);
+        const auto lost = session.start(L"mat", source.queue, stereo, Output::Subformat::mat_2_1);
+        CHECK(lost.state == State::interrupted && session.can_retry_start());
+        const auto descriptor = device.descriptor;
+        device.release_error = 0;
+        device.frames = published + 384;
+        const auto short_run = session.retry_start(L"large", source.queue);
+        CHECK(short_run.state == (complete ? State::incomplete_packet : State::underrun));
+        CHECK(short_run.trailing_frames == published && !short_run.submitted_frames);
+        CHECK(session.can_retry_start() && !device.starts && device.received.empty());
+        // A full retained prefix also works with an empty transport queue.
+        device.frames = 3840;
+        auto status = session.retry_start(L"aligned", source.queue);
+        CHECK(status.state == State::running && device.descriptor == descriptor);
+        if (!complete) source.finish();
+        while (status.state == State::running) status = session.pump(1000);
+        CHECK(status.state == State::drained && device.received == source.wire);
+        CHECK(!session.can_retry_start() && device.starts == 1 && device.stops == 1);
+    }
+
+    // Explicit cancellation releases the borrowed queue and its prefix.
+    Source source;
+    source.push(eac3_fixture::ac3_mono());
+    Endpoint device;
+    device.frames = 2048;
+    Session session(device);
+    CHECK(session.start(L"large", source.queue, mono).state == State::underrun);
+    CHECK(session.can_retry_start());
+    CHECK(session.stop().state == State::underrun && !session.can_retry_start());
+    CHECK(session.retry_start(L"cancelled", source.queue).state == State::invalid_source);
+    CHECK(device.opens == 1 && !device.starts);
+
+    // Once Start succeeds, even an unconsumed suffix of a larger packet
+    // must not survive a playback interruption as a fresh programme.
+    CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+    source.push(eac3_fixture::ac3_mono());
+    CHECK(session.start(L"large", source.queue, mono).state == State::underrun);
+    device.frames = 512;
+    CHECK(session.retry_start(L"smaller", source.queue).state == State::running);
+    device.wait_error = Endpoint::disconnected;
+    CHECK(session.pump(1000).state == State::interrupted && !session.can_retry_start());
+    CHECK(session.retry_start(L"played", source.queue).state == State::invalid_source);
+}
+
 void programme_switch() {
     // The first two stereo periods change type (I to II). A 5.1 period
     // starts at frame 1536 on the same two-word 48 kHz carrier.
@@ -512,6 +628,15 @@ void programme_switch() {
         CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
         CHECK(next.first_carrier_frame == 1536 && next.source_channels == 6);
 
+        CHECK(session.can_retry_start() == (frames > 1536));
+        if (session.can_retry_start()) {
+            device.frames = 768;
+            status = session.retry_start(L"smaller", source.queue);
+            while (status.state == State::running) status = session.pump(1000);
+            CHECK(status.state == State::discontinuity && !status.trailing_frames);
+            CHECK(device.received.size() == 1536 * 4);
+            CHECK(std::equal(device.received.begin(), device.received.end(), source.wire.begin()));
+        }
         const auto prefix = device.received;
         device.frames = 512;
         constexpr Output::Settings replacement{48000, 0x60f, 0, 0, 512};
@@ -538,7 +663,7 @@ void programme_switch() {
         CHECK(!status.clock_position && status.submitted_frames == 512);
         CHECK(session.pump(1000).state == State::drained);
         CHECK(std::equal(device.received.begin(), device.received.end(),
-                         source.wire.begin() + (frames == 768 ? prefix.size() : 0), source.wire.end()));
+                         source.wire.begin() + (frames == 1024 ? 0 : prefix.size()), source.wire.end()));
     }
 }
 
@@ -1175,6 +1300,8 @@ int main() {
     truehd_subformats();
     negotiation_and_restart();
     first_buffer_loss();
+    prefill_retry();
+    short_prefill_retry();
     programme_switch();
     programme_chain();
     programme_length();

@@ -142,6 +142,12 @@ Output::Status Output::resume_programme(const wchar_t* endpoint_id, ooa_transpor
     return run_->session.resume_programme(endpoint_id, queue, settings);
 }
 
+bool Output::can_retry_start() const noexcept { return run_->session.can_retry_start(); }
+
+Output::Status Output::retry_start(const wchar_t* endpoint_id, ooa_transport* queue) {
+    return run_->session.retry_start(endpoint_id, queue);
+}
+
 Output::Status Output::pump(std::uint32_t timeout_ms) noexcept { return run_->session.pump(timeout_ms); }
 Output::Status Output::stop() noexcept { return run_->session.stop(); }
 

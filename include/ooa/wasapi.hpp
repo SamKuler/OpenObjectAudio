@@ -75,6 +75,14 @@ public:
     // start at zero. Returns invalid_source without a matching boundary.
     [[nodiscard]] Status resume_programme(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings);
 
+    // A short prefill or failure of the first ReleaseBuffer or Start can
+    // leave an unplayed prefix. Retry with the original settings and subtype
+    // on a selected endpoint, whose actual buffer size may differ.
+    // Keep the same queue under exclusive consumption without resetting it.
+    // Returns invalid_source if no prefill is retained. stop() discards it.
+    [[nodiscard]] bool can_retry_start() const noexcept;
+    [[nodiscard]] Status retry_start(const wchar_t* endpoint_id, ooa_transport* queue);
+
     // Service one event, or drain the last packet. A temporary GetBuffer
     // failure can defer submission to the next event. Supply a positive,
     // finite timeout shared by event wait and drain. Reopen from a fresh

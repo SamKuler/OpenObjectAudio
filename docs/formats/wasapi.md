@@ -93,10 +93,27 @@ const auto status = output.start_with_subformat(
 ## 启动和逐包交付
 
 1. 使用适配器链接的同一份传输库创建队列。生产线程调用 `prepare_output`，预装至少一个实际设备缓冲所需的完整 IEC 周期，随后持续 `push`，在末尾调用 `finish`。遇到 `OUTPUT_FULL` 时保留当前输入并重试。消费端只用 `read_output` 接收数据。
-2. 在同一个已初始化 COM 的工作线程上创建、调用和销毁适配器。`start` 和 `start_with_subformat` 通过 `peek_output` 读取首周期描述，要求下一帧位置为零。格式协商、连接或首次 `GetBuffer` 失败时，宿主可复用原队列换端点重试。取得首个完整缓冲后才开始读取载波。读取后若 `ReleaseBuffer` 或 `Start` 失败，宿主须按媒体时间线重新预装队列。适配器只获取指定的播放端点，要求 [IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported) 精确接受独占格式。选定端点失效时由宿主决定新的输出路线。
+2. 在同一个已初始化 COM 的工作线程上创建、调用和销毁适配器。`start` 和 `start_with_subformat` 通过 `peek_output` 读取首周期描述，要求下一帧位置为零。格式协商、连接或首次 `GetBuffer` 失败时，宿主可复用原队列换端点重试。取得首个完整缓冲后才开始读取载波。读取后的失败可检查[首包重试](#首包重试)条件。适配器只获取指定的播放端点，要求 [IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported) 精确接受独占格式。选定端点失效时由宿主决定新的输出路线。
 3. `requested_frames` 按载波帧计，零表示首个 IEC 周期。请求时长取该值折算的时间与设备最短周期中的较大值。按 [Initialize 的独占事件约定](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)，缓冲时长和调度周期相等。驱动要求对齐时读取建议帧数，释放原音频客户端，重新激活、核对格式，按四舍五入的 100 纳秒数重试一次。最终的 `buffer_frames` 来自成功初始化后的 `GetBufferSize`。
 4. 适配器注册[自动复位事件](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-seteventhandle)，在 `Start` 前写入第一个完整缓冲。返回 `running` 后持续调用 `pump()`。每次等待一个事件，再从队列备齐整包，随后才调用 `GetBuffer`、复制和 [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer)。一个缓冲可以跨 IEC 周期，逐字节保留载波内容。若 [GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer) 返回 `AUDCLNT_E_BUFFER_ERROR`，保留当前包到下一次事件重试一次，连续失败则结束交付。宿主负责工作线程调度，避免在相邻两次 `pump` 之间执行耗时任务。
 5. `stop()` 取消活动流。终态已释放端点、音频客户端、服务接口和事件，重复停止保留终态。再次启动活动对象会返回 `busy`，原交付继续。宿主在生产和消费都停止后才重置或销毁队列。
+
+### 首包重试
+
+[IAudioClient::Start](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-start) 启动端点的数据传输和时钟。首次 `ReleaseBuffer` 或 `Start` 失败时，队列读指针已前进，适配器保留已取出的载波。若预装时遇到队尾、暂时缺数据或下一节目，适配器保留本节目已读出的部分，`trailing_frames` 给出帧数。
+
+启动或续播失败后，用同一个 `Output` 查询 `can_retry_start()`。返回真时，宿主可选择兼容端点或等待生产端补齐数据，再显式重试。
+
+```cpp
+auto status = output.start(endpoint_id, queue, settings);
+if (output.can_retry_start()) {
+    status = output.retry_start(replacement_endpoint_id, queue);
+}
+```
+
+`retry_start` 复用原节目的全部 `Settings` 和子类型，重新协商端点、设备缓冲和时钟。缓冲较小时按顺序拆分保留的载波，较大时从当前队首补齐。每次重试单独计数。首次释放缓冲成功后若 `Start` 失败，原状态的 `submitted_frames` 含这个整包，重试仍从首帧开始。再次失败可重新查询 `can_retry_start()`。
+
+重试期间须维持同一队列的独占读取权。传入其他队列或缺少保留数据时返回 `invalid_source`，活动流返回 `busy`。放弃重试时调用 `stop()` 释放保留数据，再停止生产、重置或销毁队列。进入 `running` 后的中断按播放时钟恢复。
 
 ## 末包、时钟和恢复
 
@@ -110,9 +127,9 @@ const auto status = output.start_with_subformat(
 
 当 `pump()` 因节目采样率或声道数变化返回 `discontinuity`，`trailing_frames` 和 `hresult` 均为零，且唤醒时设备播放位置仍在已提交区间内或恰好到达末端时，适配器保留下一个 IEC 周期的起点。
 
-宿主保持同一队列的独占读取权和当前读指针，可在同一 `Output` 上用新节目参数查询候选端点，再调用 `resume_programme(endpoint_id, queue, settings)`。续播会重新协商选定端点的 `Subformat::standard` 描述符。队列的载波位置保持连续，设备时钟、`submitted_frames` 和可选的 `total_frames` 从新节目起算。截至首次 `GetBuffer` 返回成功之前，失败均保留原队列的节目起点。若已取得设备缓冲但载波供给不足，适配器释放整个缓冲并关闭客户端，宿主按已读位置重新预装。`stop()` 会清除保留的边界。
+宿主保持同一队列的独占读取权和当前读指针，可在同一 `Output` 上用新节目参数查询候选端点，再调用 `resume_programme(endpoint_id, queue, settings)`。续播会重新协商选定端点的 `Subformat::standard` 描述符。队列的载波位置保持连续，设备时钟、`submitted_frames` 和可选的 `total_frames` 从新节目起算。截至首次 `GetBuffer` 返回成功之前，失败均保留原队列的节目起点。取得缓冲后若启动失败，可检查[首包重试](#首包重试)条件。`stop()` 会清除保留的边界。
 
-宿主需保留重新定位所需的 AU。预装期间切换、旧节目留有余帧、设备故障或时钟跳变时，应停下生产线程，重置队列并按目标节目重新预装和协商。计划内的切换可预先分段，分别选择整除各段长度的设备缓冲。
+宿主需保留重新定位所需的 AU。已经开始播放后，若旧节目留有余帧、设备故障或时钟跳变，应停下生产线程，重置队列并按目标节目重新预装和协商。计划内的切换可预先分段，分别选择整除各段长度的设备缓冲。
 
 `submitted_frames` 仅计成功释放的完整缓冲，包含启动前预装，可能领先于硬件进度。`clock_position / (double)clock_frequency` 是 [IAudioClock 报告的流内秒数](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)，`qpc_100ns` 是该次测量对应的性能计数器时间。设备位置可暂时保持不变。`GetPosition` 返回 `S_FALSE` 时，位置和计数器时间仍有效，精度有所降低。适配器重试一次，若仍为 `S_FALSE`，使用第二次读数并照常检查时钟和超时。重试失败时保留上次已确认的读数并报告失败码。位置或性能计数器倒退、继续提交时播放时钟已超过已提交区间、队列首帧跳变均报告 `discontinuity`。整包交付至 `END` 后，最后一次 `pump` 等待设备时钟追上已提交时长才返回 `drained`。该时刻只描述 Windows 端点，接收端缓存、解码延迟和扬声器实际发声时刻仍需独立测量。
 
@@ -120,7 +137,7 @@ const auto status = output.start_with_subformat(
 
 `pump(timeout_ms)` 接受 1 至 4,294,967,294 毫秒，默认 2,000 毫秒。一次调用的事件等待与末包排空共用同一截止时间。设备时钟的停滞时间从启动或上次观测到位置前进时算起，包含两次调用之间的间隔。适配器按本次 `timeout_ms` 扣除已停滞时间，余量用尽时立即返回 `timeout`。[WaitForSingleObject](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) 接收向上取整的剩余毫秒数。事件唤醒和排空轮询均在取得位置后按原始精度核对两个期限。仅在两者到期前观测到位置前进，才重新计算停滞期限。线程调度和驱动调用可能延迟实际返回。
 
-主线程可通过工作线程的取消标志在两次调用之间停止交付。系统错误保留在 `hresult`。设备或资源失效、音频服务停止返回 `interrupted`，事件停止到达可能先触发 `timeout`。按[微软指定端点的恢复流程](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)，宿主停下生产线程，重置队列，从可独立起播的 AU 重新预装，再用相同或新选定的端点调用 `start` 或 `start_with_subformat`。恢复时重新协商格式和设备时钟。跨设备续播需要宿主重新定位。
+主线程可通过工作线程的取消标志在两次调用之间停止交付。系统错误保留在 `hresult`。设备或资源失效、音频服务停止返回 `interrupted`，事件停止到达可能先触发 `timeout`。按[微软指定端点的恢复流程](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)，宿主停下生产线程，重置队列，从可独立起播的 AU 重新预装，再用相同或新选定的端点调用 `start` 或 `start_with_subformat`。恢复时重新协商格式和设备时钟。已开始播放的节目跨设备续播时，宿主需重新定位。
 
 ## 验证范围
 
@@ -149,4 +166,6 @@ MAT 1.0 使用五个 2,304 帧的设备缓冲交付三个周期。首次唤醒�
 
 同一段 6,144 帧的单声道 E-AC-3 分别在队尾结束和切换到立体声。长度未知或声明为 6,144 帧时正常排空。声明为 12,288 帧时，1,536、4,096 和 12,288 帧三种设备缓冲均返回 `invalid_source`，旧节目未提交的余量分别为 0、2,048 和 6,144 帧。
 
-原有入口使用 [LLVM-MinGW 20260826](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260826)（Clang 23.1.0）交叉构建了 Windows x64 适配器、示例、HDMI 工具和测试程序。`transport` 与 `wasapi` 组件分别采用同一前缀和独立前缀安装。两种配置均用 `find_package(OOAWASAPI CONFIG REQUIRED)` 链接三类宿主，覆盖旧头文件的三参数调用、`auto fn = &Output::start` 成员函数指针，以及 `start_with_subformat` 和随包示例。`resume_programme` 已通过内存端点验证，Windows 构建、实际驱动协商、设备时钟、硬件切换与接收端解码待验证。
+首包重试用例在两段单声道 E-AC-3 之间插入两个立体声周期。模拟 4,096 帧首包释放失败、1,536 或 12,288 帧缓冲启动失败及再次取缓冲失败，最终以 3,072 帧缓冲恢复。三段节目拼接的 98,304 字节与原载波一致。TrueHD 模拟 2,304 帧首包释放失败后，替换端点请求的缓冲超过已发布总量。分别在等待生产和队列已结束两种状态下改用 3,840 帧缓冲，验证 MAT 2.1 描述符保留与 184,320 字节载波完整交付。
+
+原有入口使用 [LLVM-MinGW 20260826](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260826)（Clang 23.1.0）交叉构建了 Windows x64 适配器、示例、HDMI 工具和测试程序。`transport` 与 `wasapi` 组件分别采用同一前缀和独立前缀安装。两种配置均用 `find_package(OOAWASAPI CONFIG REQUIRED)` 链接三类宿主，覆盖旧头文件的三参数调用、`auto fn = &Output::start` 成员函数指针，以及 `start_with_subformat` 和随包示例。`resume_programme`、`can_retry_start` 和 `retry_start` 已通过内存端点验证，Windows 构建、实际驱动协商、设备时钟、硬件切换与接收端解码待验证。
