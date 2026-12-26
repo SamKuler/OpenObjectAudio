@@ -93,6 +93,7 @@ ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surroun
 ACCESS_UNIT, BYTE_STREAM = 0, 1
 SCENE_CLONEABLE = 2
 RENDER_CLONE_HEAD_POSES = 256
+TRUEHD_CLONE_HEAD_POSES = 4
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -1067,6 +1068,8 @@ class Library:
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
+                "truehd_binaural_head_poses": "truehd_add_head_pose" in self._calls and bool(self._capability(
+                    FEATURES.index("truehd_binaural"), required_flags=TRUEHD_CLONE_HEAD_POSES).supported),
                 "truehd_render_profile": truehd, "truehd_render_profiles": truehd_profiles, "features": features}
 
     def require(self, feature: str) -> None:

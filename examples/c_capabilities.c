@@ -69,6 +69,8 @@ int main(void) {
         return 1;
     }
     _Bool supported[FEATURE_COUNT];
+    const char* unrecognized[FEATURE_COUNT];
+    int unrecognized_count = 0;
     const char* version = NULL;
     for (uint32_t feature = 0; feature < FEATURE_COUNT; ++feature) {
         const ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature};
@@ -76,6 +78,7 @@ int main(void) {
         status = api.query_capability(&query, &info);
         if (status == OOA_UNSUPPORTED) { /* Feature added after the loaded library. */
             supported[feature] = 0;
+            unrecognized[unrecognized_count++] = feature_names[feature];
             continue;
         }
         if (status != OOA_OK) {
@@ -113,7 +116,10 @@ int main(void) {
     fputs(",\"ac4_direct_object_substreams\":", stdout);
     print_string(!supported[OOA_CAP_AC4_DIRECT_OBJECTS] ? "unavailable"
                  : supported[OOA_CAP_AC4_DIRECT_SUBSTREAMS] ? "multiple" : "single");
-    fputs(",\"features\":{", stdout);
+    fputs(",\"unrecognized_features\":[", stdout);
+    for (int i = 0; i < unrecognized_count; ++i)
+        printf("%s\"%s\"", i ? "," : "", unrecognized[i]);
+    fputs("],\"features\":{", stdout);
     for (int feature = 0; feature < FEATURE_COUNT; ++feature) {
         printf("%s\"%s\":%s", feature ? "," : "", feature_names[feature], supported[feature] ? "true" : "false");
     }

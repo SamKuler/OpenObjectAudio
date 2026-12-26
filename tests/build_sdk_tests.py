@@ -2436,6 +2436,8 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         sdk = library.resolve().parent
         local, other = load(sdk), load(outside)
         self.assertEqual(local["library_abi"], [1, 7])
+        names = list(local["features"])
+        self.assertEqual(local["unrecognized_features"], names[names.index("dts_decode"):])
         self.assertTrue(local["features"]["truehd_decode"])
         self.assertFalse(local["features"]["dts_decode"])
         self.assertFalse(local["features"]["dts_fixed_heights"])

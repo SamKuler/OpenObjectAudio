@@ -213,6 +213,11 @@ class WrapperTests(unittest.TestCase):
                           "dts_native_auto", "dts_native_auto_clone")
                 if abi >= (1, 103):
                     fields += ("ac4_direct_object_substreams",)
+                if abi >= (1, 109):
+                    fields += ("truehd_binaural_head_poses", "unrecognized_features")
+                elif abi >= (1, 106):
+                    # The stream CLI reported the flag before the Python wrapper did.
+                    self.assertIs(reported.pop("truehd_binaural_head_poses"), features["truehd_binaural"])
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 self.assertEqual({key: reported[key] for key in report}, report)
