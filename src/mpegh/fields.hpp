@@ -10,6 +10,12 @@
 
 namespace ooa::mpegh {
 
+// ISO/IEC 23008-3 Table 226. Application payloads are skipped by type,
+// regardless of their label. escapedValue(3, 8, 8) ends at 517.
+constexpr bool application_packet(std::uint16_t type) noexcept {
+    return (type >= 128 && type <= 261) || type >= 390;
+}
+
 // ISO/IEC 23003-3, escapedValue. Each all-ones digit contributes its
 // full value and extends the field, up to and including the third digit.
 inline bool escaped_value(BitReader& bits, std::array<unsigned, 3> widths, std::uint64_t& value) noexcept {

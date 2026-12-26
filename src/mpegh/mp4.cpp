@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mp4.hpp"
+#include "fields.hpp"
 
 namespace ooa::mpegh {
 namespace {
@@ -96,7 +97,7 @@ Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read,
             return {Status::invalid_data, where, std::string(result.error)};
         const auto& packet = result.packet;
         const bool earcon = MpeghEarcons::handles(packet);
-        if (packet.label > 16 && !earcon)
+        if (packet.label > 16 && !earcon && !application_packet(packet.type))
             return {Status::unsupported, where, "unsupported auxiliary MHAS packet in mhm1"};
         // ISO/IEC 23008-3, 20.6.1. Each sample closes exactly one frame.
         switch (packet.type) {

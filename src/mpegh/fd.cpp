@@ -348,9 +348,7 @@ FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
     if (!event.error.empty()) return {event.error};
     // Checked in packet order by push() for raw MHAS or SampleReader for mhm1.
     if (MpeghEarcons::handles(packet)) return {};
-    // ISO/IEC 23008-3 Table 226: application packet types have their own
-    // label space and cannot change the decoder's programme state.
-    if ((packet.type >= 128 && packet.type <= 261) || packet.type >= 390) return {};
+    if (application_packet(packet.type)) return {};
     if (packet.label > 16) return {"unsupported MPEG-H auxiliary stream"};
     switch (packet.type) {
     case 0: case 6: case 7: case 14: case 17: // Fill, sync, sync gap, buffer info and truncation.

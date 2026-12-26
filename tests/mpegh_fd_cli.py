@@ -160,12 +160,15 @@ class StereoFD(unittest.TestCase):
                 self.run_file(packet(1, align(data)) + audio, error=1)
 
     def test_private_packets_preserve_timing(self):
-        prefix = CFG + packet(17, bytes.fromhex('a020'))
+        trim = packet(17, bytes.fromhex('a020'))
         frame_packet = packet(2, frame(GAINS[0]))
         private = b''.join(packet(kind, CFG, label=17) for kind in (128, 261, 390, 517))
-        self.check(prefix + private + frame_packet, reference([tones(GAINS[0])])[32:], 1)
+        expected = reference([tones(GAINS[0])])[32:]
+        self.check(CFG + trim + private + frame_packet, expected, 1)
+        sample = CFG + private + trim + frame_packet + private
+        self.check(wrap(sample, ticks=[N-32])[0], expected, 1, *MOVIE)
         for kind in (127, 262, 389):
-            self.run_file(prefix + packet(kind, CFG) + frame_packet, error=1)
+            self.run_file(CFG + trim + packet(kind, CFG) + frame_packet, error=1)
 
     def test_earcons_preserve_main_tracks(self):
         # Nonzero stereo earcons flank a dependent CPE. Neither the

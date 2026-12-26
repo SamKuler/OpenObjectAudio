@@ -103,8 +103,10 @@ class MhmMovies(MovieTest):
 
     def test_earcon_sequence_and_packet_offsets(self):
         head = EARCON_INFO + EARCON_CONFIG
-        first = CFG + TRIM + IFRAME + head + earcon_pcm(928)
-        second = CFG + IFRAME + head + EARCON_LAST + earcon_pcm(4, 44, '1234abcd')
+        # An escaped application label and a reused earcon label accompany
+        # opaque payloads resembling a second frame and an end marker.
+        first = CFG + packet(128, IFRAME, 2**32+3) + TRIM + IFRAME + head + earcon_pcm(928)
+        second = CFG + IFRAME + packet(517, EARCON_LAST, 2049) + head + EARCON_LAST + earcon_pcm(4, 44, '1234abcd')
         raw = self.inspect(first + second, stream=None, fmt='mpegh-earcon')
         self.assertEqual([(r['frames'], r['last'], r['attenuation_code']) for r in raw],
                          [(928, False, 96), (4, True, 44)])
@@ -125,6 +127,8 @@ class MhmMovies(MovieTest):
             self.assertEqual(info, dict(format='s16le', sample_rate=48000, channels=2, frames=932, sequences=1))
             self.assertEqual(pcm, bytes.fromhex('0080ff7f') * 928 + bytes.fromhex('3412cdab') * 4)
             detail = self.inspect(data)
+            self.assertEqual([(r['type'], r['label']) for r in detail if r['type'] >= 128],
+                             [(128, 2**32+3), (517, 2049)])
             self.assertEqual([r['clock_delta_ticks'] for r in detail if r['type'] == 2], [0, 0])
             self.assertEqual([r['truncation']['samples'] for r in detail if 'truncation' in r], [96, 96, 0])
             for fmt in ('mhas', 'mpegh'):
@@ -137,7 +141,7 @@ class MhmMovies(MovieTest):
         changed = second.replace(EARCON_CONFIG, packet(20, bytes.fromhex('0218c94296c0'), 2049))
         invalid, pos = append_fragment(part, changed)
         error = self.inspect(invalid, fmt='mpegh-earcon', reject=True)
-        self.assertIn(f'byte {pos + len(CFG + IFRAME + EARCON_INFO)}:', error)
+        self.assertIn(f'byte {pos + second.index(EARCON_CONFIG)}:', error)
         self.extract_earcons(invalid, reject=True)
 
     def test_earcon_track_selection(self):
@@ -322,7 +326,8 @@ class MhmMovies(MovieTest):
             error = self.inspect(data, reject=True)
             self.assertIn(f'byte {pos + len(CFG)}:', error)
         for sample in [CFG, good + NEXT, good + TRIM, CFG + packet(9, b'\0\0') + IFRAME,
-                       CFG + BUFFER + SCENE + IFRAME, CFG + packet(2, b'\x80', 2)]:
+                       CFG + BUFFER + SCENE + IFRAME, CFG + packet(128, b'', 17) + SCENE + IFRAME,
+                       CFG + packet(2, b'\x80', 2)]:
             self.inspect(wrap(sample)[0], reject=True)
 
     def test_sync_semantics(self):
