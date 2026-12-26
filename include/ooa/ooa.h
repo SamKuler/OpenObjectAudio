@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 106u
+#define OOA_ABI_MINOR 107u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1690,11 +1690,12 @@ typedef struct {
 /* ABI 1.7. Serial worker, aligned FBA starting with a major sync.
    Explicitly select presentation 0..3 on four-substream inputs. Layout
    OOA_TRUEHD_SIGNALS returns the selected presentation's PCM. Only the
-   fourth presentation accepts a named native speaker layout or OOA_BINAURAL.
+   fourth presentation accepts a named native speaker layout, OOA_TRUEHD_CUSTOM
+   or OOA_BINAURAL.
    A null binaural_filters selects the default. create copies the name. */
 typedef struct ooa_truehd_reader ooa_truehd_reader;
 enum { OOA_TRUEHD_TWO, OOA_TRUEHD_SIX, OOA_TRUEHD_EIGHT, OOA_TRUEHD_FOURTH, OOA_TRUEHD_AUTO };
-enum { OOA_TRUEHD_SIGNALS = 0 };
+enum { OOA_TRUEHD_SIGNALS = 0, OOA_TRUEHD_CUSTOM = 16 };
 /* Set required_flags on OOA_CAP_TRUEHD_DECODE and truehd_create to
    opt in to 44.1/48 kHz and their 2x/4x rates for presentations 0..2.
    The default remains 48 kHz with a maximum of 40 frames per AU.
@@ -1715,6 +1716,10 @@ typedef struct {
     /* With 1, an omitted outer offset denotes zero unless frame_aligned
        is explicitly false. Only for known encoder conventions. */
     uint32_t assume_au_offset;
+    /* ABI 1.107. OOA_TRUEHD_CUSTOM requires native_profile_known = 1 and
+       OOA_NATIVE_RENDER_OOA_POLAR_V1. Supply 1..64 ooa_speaker entries in
+       output plane order. create copies them. Leave empty for other layouts. */
+    ooa_array speakers;
 } ooa_truehd_config;
 /* All pointers borrow from the reader until its next push, finish, reset
    or destroy. Each plane contains frames contiguous floats. Unrendered
