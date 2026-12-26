@@ -405,20 +405,21 @@ struct LaneSum : LaneAccumulator<T> {
             }
         } else if (greatest(gap) >= -interior) return false;
         hint->second = hint->first;
-        // Each arc fixes both the contributing speakers on its side
-        // and the ordered list of diagonals on its polar sector.
-        const auto add = [&, this](const auto& side_arc, const auto& sector) {
-            if (side[0])
+        // Only the side fold has arc-specific speaker slots. All polar
+        // sectors use the same loop over their ordered coefficients.
+        if (side[0]) {
+            const auto add = [&, this](const auto& side_arc) {
                 this->integrate(hull.side(folds, side_arc, p.z, l, r), weight, pcm_plane,
                                 [&](unsigned k) { return hull.contributes(side_arc, k); });
-            else
-                this->integrate(hull.pole(p, folds, sector), weight, pcm_plane);
-        };
-        const auto per_arc = [&]<std::size_t... I>(std::index_sequence<I...>) {
-            const auto index = hint->first;
-            OOA_PSR_INLINE_CALL ((index == I ? add(hull.arcs[I], hull.sectors[I]) : void()), ...);
-        };
-        OOA_PSR_INLINE_CALL per_arc(std::make_index_sequence<N>{});
+            };
+            const auto per_arc = [&]<std::size_t... I>(std::index_sequence<I...>) {
+                const auto index = hint->first;
+                OOA_PSR_INLINE_CALL ((index == I ? add(hull.arcs[I]) : void()), ...);
+            };
+            OOA_PSR_INLINE_CALL per_arc(std::make_index_sequence<N>{});
+        } else {
+            this->integrate(hull.pole(p, folds, hull.sectors[hint->first]), weight, pcm_plane);
+        }
         return true;
     }
 

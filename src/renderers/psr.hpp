@@ -58,13 +58,19 @@ struct VirtualHull {
     static constexpr auto diagonal_count = N * (N - 3) / 2;
     std::array<Diagonal, diagonal_count> diagonals{};
 
+    // Some paired loads start at odd double offsets. Align the scalar
+    // coefficients and each sector independently to keep them in-page.
+    static constexpr auto alignment = std::bit_ceil(sizeof(arcs) + sizeof(base) + sizeof(diagonals));
+
 #ifdef OOA_PSR_PAIRED
-    struct Sector {
-        std::array<std::uint8_t, diagonal_count> indices{};
+    // Store the subset in traversal order so the polar loop can read
+    // consecutive coefficients without an index lookup per diagonal.
+    struct alignas(std::bit_ceil(sizeof(diagonals))) Sector {
+        std::array<Diagonal, diagonal_count> edges{};
         unsigned count{};
     };
-    std::array<Sector, N> sectors{};
     std::array<std::array<bool, N>, N> active{};
+    std::array<Sector, N> sectors{};
 
     // Count the equatorial spokes crossed from the centre to the
     // reflected azimuth in [0, pi]. Both layouts are symmetric, ordered
@@ -139,7 +145,7 @@ struct VirtualHull {
                 for (unsigned s = 0; s < N; ++s) {
                     if (n.z > 0 || (a <= s && s < b)) {
                         auto& sector = sectors[s];
-                        sector.indices[sector.count++] = static_cast<std::uint8_t>(d);
+                        sector.edges[sector.count++] = edge;
                     }
                 }
 #endif
@@ -237,7 +243,7 @@ struct VirtualHull {
     }
 
     template<class T>
-    OOA_PSR_INLINE auto pole(Ray<T> p, const Folds& folds, const auto& edges) const noexcept {
+    OOA_PSR_INLINE auto pole(Ray<T> p, const Folds& folds, const auto& selection) const noexcept {
         std::array<T, N> gains{}, cap{};
         for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
         const auto apply = [&](const auto& edge) {
@@ -246,11 +252,11 @@ struct VirtualHull {
         };
 #ifdef OOA_PSR_PAIRED
         if constexpr (!std::is_same_v<T, double>) {
-            for (unsigned k = 0; k < edges.count; ++k) apply(diagonals[edges.indices[k]]);
+            for (unsigned k = 0; k < selection.count; ++k) apply(selection.edges[k]);
         } else
 #endif
         {
-            for (const auto& edge : edges) apply(edge);
+            for (const auto& edge : selection) apply(edge);
         }
         for (unsigned i = 0; i < N; ++i) {
             const T contribution = cap[i] > epsilon ? cap[i] : T{};
@@ -267,10 +273,8 @@ struct VirtualHull {
     }
 };
 
-// Polar solves load adjacent coefficients at odd double offsets. Align
-// each complete table so a 16-byte load cannot straddle a page boundary.
-alignas(std::bit_ceil(sizeof(VirtualHull<5>))) inline constexpr VirtualHull<5> virtual5(equator5, {4, 1, 2, 0, 3});
-alignas(std::bit_ceil(sizeof(VirtualHull<7>))) inline constexpr VirtualHull<7> virtual7(equator7, {6, 4, 1, 2, 0, 3, 5});
+alignas(VirtualHull<5>::alignment) inline constexpr VirtualHull<5> virtual5(equator5, {4, 1, 2, 0, 3});
+alignas(VirtualHull<7>::alignment) inline constexpr VirtualHull<7> virtual7(equator7, {6, 4, 1, 2, 0, 3, 5});
 
 // §6.3.3.6. Project each virtual speaker to three equatorial rays at
 // azimuth offsets -45, 0, +45. The centre hits the same-index speaker.
