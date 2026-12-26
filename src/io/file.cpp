@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "truehd_playback.hpp"
 #include "io_render.hpp"
+#include "../api/layout.hpp"
 #include "../container/reader.hpp"
 
 #include <algorithm>
@@ -98,14 +99,58 @@ fs::path local_path(const char* path) {
 ooa_io_config validate(const ooa_io_config* config, ooa_io_info* info) {
     if (!config || config->struct_size < offsetof(ooa_io_config, index_path) || config->programme > 7 || !info)
         fail(OOA_INVALID_ARGUMENT, "configure", "expected a file configuration and programme 0..7");
-    if (info->struct_size < sizeof(*info)) fail(OOA_BUFFER_TOO_SMALL, "configure", "short file info");
-    return {sizeof(ooa_io_config), config->stream, config->programme, config->layout,
-            config->struct_size >= sizeof(*config) ? config->index_path : nullptr};
+    auto options = sized<ooa_io_config>();
+    options.stream = config->stream;
+    options.programme = config->programme;
+    options.layout = config->layout;
+    if (config->struct_size >= OOA_END_FIELD(ooa_io_config, index_path)) options.index_path = config->index_path;
+    if (config->struct_size >= OOA_END_FIELD(ooa_io_config, speakers) && config->speakers.count)
+        options.speakers = config->speakers;
+    const auto count = options.speakers.count;
+    if ((options.layout == OOA_LAYOUT_CUSTOM) != (count != 0) || count > std::size(ooa_io_info{}.speakers))
+        fail(OOA_INVALID_ARGUMENT, "layout", "custom layouts require 1..64 speakers, named layouts take none");
+    if (info->struct_size < offsetof(ooa_io_info, speakers) + std::max<uint32_t>(16, count) * sizeof(ooa_speaker))
+        fail(OOA_BUFFER_TOO_SMALL, "configure", "short file info");
+    return options;
 }
 
-void require_feature(const ooa_api_v1& api, uint32_t feature, const char* name) {
+void write_info(ooa_io_info* out, ooa_io_info info) {
+    info.struct_size = out->struct_size;
+    const auto capacity = (info.struct_size - offsetof(ooa_io_info, speakers)) / sizeof(ooa_speaker);
+    const auto count = std::min(capacity, std::size(info.speakers));
+    info.written_size = static_cast<uint32_t>(offsetof(ooa_io_info, speakers) + count * sizeof(ooa_speaker));
+    info.required_size = sizeof(info);
+    std::memcpy(out, &info, info.written_size);
+}
+
+// The cursor may rebuild renderers after the caller releases a strided array.
+// Keep only complete fields known to this ABI and let the core check geometry.
+std::vector<ooa_speaker> copy_speakers(ooa_array source) {
+    if (!source.count) return {};
+    if (!source.data || source.stride < OOA_END_FIELD(ooa_speaker, role) ||
+        source.count > std::numeric_limits<ptrdiff_t>::max() / source.stride)
+        fail(OOA_INVALID_ARGUMENT, "layout", "invalid speaker array");
+    std::vector<ooa_speaker> speakers(source.count);
+    for (size_t i = 0; i < speakers.size(); ++i) {
+        const auto* entry = static_cast<const uint8_t*>(source.data) + i * source.stride;
+        uint32_t size{};
+        std::memcpy(&size, entry, sizeof(size));
+        if (size > source.stride) fail(OOA_INVALID_ARGUMENT, "layout", "speaker exceeds array stride");
+        const auto bytes = host::prefix<ooa_speaker>(size);
+        if (bytes < OOA_END_FIELD(ooa_speaker, role)) fail(OOA_ABI_MISMATCH, "layout", "short speaker record");
+        std::memcpy(&speakers[i], entry, bytes);
+        speakers[i].struct_size = bytes;
+    }
+    return speakers;
+}
+
+void require_feature(const ooa_api_v1& api, uint32_t feature, const char* name, bool polar = false) {
     auto query = sized<ooa_capability_query>();
     query.feature = feature;
+    if (polar) {
+        query.native_profile_known = 1;
+        query.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+    }
     auto info = sized<ooa_capability_info>();
     const auto status = api.query_capability(&query, &info);
     if (status != OOA_OK || !info.supported)
@@ -120,6 +165,7 @@ struct ooa_pcm_cursor {
     fs::path path;
     ooa::io::FileIdentity source_id = ooa::io::FileIdentity::read(path);
     ooa_io_config config;
+    std::vector<ooa_speaker> speakers;
     std::unique_ptr<ooa::io::Playback> playback;
     std::unique_ptr<ooa::io::TruehdPlayback> truehd;
 
@@ -132,11 +178,15 @@ struct ooa_pcm_cursor {
     }
 
     ooa_pcm_cursor(ooa_io_core core, const char* source, ooa_io_config options, cli::Outputs* batch = nullptr)
-        : api(ooa::io::bind_core(core)), path(ooa::io::local_path(source)), config(options) {
+        : api(ooa::io::bind_core(core)), path(ooa::io::local_path(source)), config(options),
+          speakers(ooa::io::copy_speakers(options.speakers)) {
         using namespace ooa::io;
+        if (!speakers.empty()) config.speakers = {speakers.data(), options.speakers.count, sizeof(ooa_speaker)};
         auto input = open_directory(path);
         config.stream = select_audio(input, config.stream);
         if (is_truehd(input, config.stream)) {
+            if (!speakers.empty() && api.abi_minor < 107)
+                fail(OOA_ABI_MISMATCH, "layout", "custom TrueHD rendering requires core ABI 1.107");
             const auto movie = config.index_path ? cache::movie_index(input, config.stream) : std::nullopt;
             input.reset();
             fs::path index;
@@ -154,7 +204,7 @@ struct ooa_pcm_cursor {
         if (config.layout == OOA_BINAURAL)
             require_feature(api, OOA_CAP_OAMD_BINAURAL, "OAMD headphone renderer unavailable");
         else
-            require_feature(api, OOA_CAP_OAMD_RENDER, "OAMD renderer unavailable");
+            require_feature(api, OOA_CAP_OAMD_RENDER, "OAMD renderer unavailable", !speakers.empty());
         playback = std::make_unique<Playback>(api, eac3_audio(std::move(input), config.stream), config);
         source_id.verify(path);
     }
@@ -182,7 +232,7 @@ ooa_status OOA_CALL open_cursor(ooa_io_core core, const char* path, const ooa_io
     *out = nullptr;
     return call(error, "open", [&] {
         auto cursor = std::make_unique<ooa_pcm_cursor>(core, path, validate(config, info));
-        *info = cursor->info();
+        write_info(info, cursor->info());
         *out = cursor.release();
         return OOA_OK;
     });
@@ -292,7 +342,7 @@ ooa_status OOA_CALL render_file(ooa_io_core core, const char* path, const char* 
         }
         wave.close();
         outputs.publish();
-        *info = format;
+        write_info(info, format);
         info->frame_count_known = 1;
         info->frame_count = player.position() - start;
         return OOA_OK;
@@ -382,7 +432,7 @@ extern "C" OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint
     // An older caller can request its own minor with a larger buffer.
     // Write only complete ABI revisions, even for intermediate capacities.
     constexpr uint32_t sizes[]{offsetof(ooa_io_api_v1, stats), offsetof(ooa_io_api_v1, ac4_mix),
-                               sizeof(ooa_io_api_v1)};
+                               sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1)};
     static_assert(std::size(sizes) == OOA_IO_ABI_MINOR + 1);
     if (capacity < sizes[minor]) return OOA_BUFFER_TOO_SMALL;
     const auto size = *std::prev(std::ranges::upper_bound(sizes, capacity));

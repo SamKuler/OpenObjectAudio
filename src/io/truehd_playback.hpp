@@ -33,10 +33,15 @@ class TruehdPlayback {
     static ooa_truehd_config settings(const ooa_io_config& options) {
         if (options.programme && options.programme != OOA_TRUEHD_FOURTH)
             fail(OOA_UNSUPPORTED, "select_programme", "file rendering requires the fourth TrueHD presentation");
-        if (!options.layout) fail(OOA_INVALID_ARGUMENT, "layout", "expected a render target");
         auto config = sized<ooa_truehd_config>();
         config.presentation = OOA_TRUEHD_FOURTH;
         config.layout = options.layout;
+        if (options.layout == OOA_LAYOUT_CUSTOM) {
+            config.layout = OOA_TRUEHD_CUSTOM;
+            config.speakers = options.speakers;
+            config.native_profile_known = 1;
+            config.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+        }
         config.epoch = 1;
         return config;
     }
@@ -117,7 +122,6 @@ public:
         const auto& first = active_.cursor.block();
         if (!first.channels || first.channels > std::size(info_.speakers) || first.sample_rate != map_.rate)
             fail(OOA_CORRUPT, "truehd_open", "inconsistent TrueHD render format");
-        info_.written_size = info_.required_size = sizeof(info_);
         info_.stream = map_.stream;
         info_.programme = OOA_TRUEHD_FOURTH;
         info_.layout = options.layout;
@@ -125,6 +129,12 @@ public:
         info_.frame_count_known = 1;
         info_.frame_count = map_.frames;
         info_.channels = first.channels;
+        if (options.layout == OOA_LAYOUT_CUSTOM) {
+            if (first.channels != options.speakers.count)
+                fail(OOA_CORRUPT, "truehd_open", "TrueHD output differs from the requested layout");
+            std::copy_n(static_cast<const ooa_speaker*>(options.speakers.data), first.channels, info_.speakers);
+            return;
+        }
         for (uint32_t i = 0; i < first.channels; ++i) {
             auto& speaker = info_.speakers[i];
             speaker.struct_size = sizeof(speaker);

@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define OOA_IO_ABI_MAJOR 1u
-#define OOA_IO_ABI_MINOR 2u
+#define OOA_IO_ABI_MINOR 3u
 #define OOA_IO_AUTO_STREAM UINT32_MAX
 #define OOA_IO_ALL_FRAMES UINT64_MAX
 #define OOA_IO_CANCELLED (-1000)
@@ -69,13 +69,21 @@ typedef struct {
     /* ABI 1.1. Optional caller-selected local TrueHD index, borrowed for
        the duration of open or render_file. NULL keeps it in memory. */
     const char* index_path;
+    /* ABI 1.3. OOA_LAYOUT_CUSTOM selects OOA_NATIVE_RENDER_OOA_POLAR_V1
+       for JOC and TrueHD. Supply 1..64 ooa_speaker entries in PCM order.
+       open copies the array. Leave it empty for named layouts and ears. */
+    ooa_array speakers;
 } ooa_io_config;
 
 typedef struct {
     uint32_t struct_size, written_size, required_size;
     uint32_t stream, programme, layout, sample_rate, channels, frame_count_known;
     uint64_t frame_count;
-    ooa_speaker speakers[16]; /* OOA_BINAURAL: left and right ear, roles OOA_FRONT_LEFT/RIGHT */
+    /* ABI 1.3 extends the original 16 entries to 64. Provide room for
+       at least max(16, channels) complete speakers. written_size respects
+       struct_size. required_size is the full current structure size.
+       OOA_BINAURAL: left and right ear, roles OOA_FRONT_LEFT/RIGHT. */
+    ooa_speaker speakers[64];
 } ooa_io_info;
 
 typedef struct {
