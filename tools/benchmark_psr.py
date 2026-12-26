@@ -35,7 +35,10 @@ PATHS = {"A": SWEEP, "B": SWEEP[::-1],
          "C": ((.13, -.73, .69), (.66, -.82, -.39)),
          "D": ((-.61, -.33, -.17), (-.89, .39, .78)),
          "E": ((.65, .14, -.07), (.57, .58, .73))}
-MULTI = {"two-shared": "AA", "two-crossing": "AB", "four-interleaved": "ABAB", "four-different": "ACDE"}
+# Each letter selects a direction path. The first and last objects in
+# four-return share a path but carry distinct signals and gain ramps.
+MULTI = {"two-shared": "AA", "two-crossing": "AB", "three-different": "ACD",
+         "four-interleaved": "ABAB", "four-return": "ACDA", "four-different": "ACDE"}
 # Arc/cap mode, horizontal width, vertical height or aperture (degrees).
 CASES = {
     "point": (False, 0, 0),

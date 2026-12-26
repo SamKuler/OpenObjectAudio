@@ -507,7 +507,7 @@ macOS arm64 上每个积分工作区为 48,680 字节，其中四组射线索引
 
 连续的扩散对象可共享方向积分。[计算器](../../src/renderers/ear_renderer.cpp)每次最多处理四个对象、两条位置轨迹。位置端点和时间线、扩散参数、屏幕和半径条件匹配时，以四个采样为一段轮流计算。八项缓存仍按投影后的实际参数匹配。各路单独应用增益、平滑和排除，混合保持元素顺序，错误也按元素顺序报告。静止点、吸附和显式混音矩阵保留逐对象处理。
 
-基准选项 `--case two-shared two-crossing four-interleaved four-different` 分别覆盖同轨两路、交叉两路、两条轨迹各两路、四条独立轨迹。详见[测时和分轨对照](../VALIDATION.md#psr-共享轨迹与独立轨迹)。
+用 `--case` 选择并行运动场景。每个字母代表一条方向轨迹，每个对象保留自己的信号和增益。两对象场景分别为 `two-shared`（AA）和 `two-crossing`（AB），三对象为 `three-different`（ACD）。四对象可测交替两轨 `four-interleaved`（ABAB）、首尾共享 `four-return`（ACDA）和独立四轨 `four-different`（ACDE）。详见[测时和分轨对照](../VALIDATION.md#psr-共享轨迹与独立轨迹)。
 
 ### 宽角运动的并行计算
 
