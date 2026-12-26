@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "truehd_container.hpp"
 #include "truehd_timing.hpp"
+#include "../truehd_sample_clock.hpp"
 #include "matroska_timing.hpp"
 #include "../container/matroska_audio.hpp"
 #include "../container/mp4_index.hpp"
@@ -38,6 +39,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
     struct Lace { std::int64_t frames; std::size_t pending; };
     std::array<Lace, 256> laces{}; // Matroska stores count - 1 in one byte.
     timing::TruehdFramer framer;
+    ooa::TruehdSampleClock truehd_clock;
     // Reassembly storage ends with the bytes of the next incomplete AU.
     std::vector<std::uint8_t> units;
     std::size_t carried{};
@@ -122,21 +124,22 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         // The native index validates fragment extents and continuity.
         // Check actual AU counts and fractional endpoints on the PCM grid.
         const auto pcm = audio_clock.pcm;
-        // A positive duration can fit between the floor and ceiling of
-        // the same PCM endpoint. Count actual AU starts before rounding.
-        if (!frames && !count_dts)
-            throw ReadError(Status::invalid_data, "MP4 sample without a TrueHD AU start", packet.offset);
+        if (!count_dts) {
+            const auto frames_per_au = audio_clock.frames_per_au;
+            const auto scale = std::int64_t{clock.den} * frames_per_au;
+            if (const auto* error = truehd_clock.advance(frames / frames_per_au,
+                    static_cast<std::int64_t>(packet.duration), framer.pending_bytes() != 0,
+                    pcm.den, scale, track.fragmented, next_packet + 1 == track.packets.size()))
+                throw ReadError(Status::invalid_data, error, packet.offset);
+            if (!track.fragmented) set_media_duration(media_ticks, clock, end);
+            return;
+        }
         if (track.fragmented) {
-            if (count_dts) {
-                if (frames != audio_clock.frames_per_au)
-                    throw ReadError(Status::invalid_data, "expected one full DTS-HD AU per fragmented MP4 sample",
-                                    packet.offset);
-                // The index already checks the fixed clock declared in ddts.
-                if (!track.decoder_config.empty() && track.sample_entry != "mp4a") return;
-            }
-            // mlpa samples own every AU starting in them, even across moof
-            // boundaries. Both the sample duration and the cumulative end
-            // must be within one tick, with at least one tick per coded AU.
+            if (frames != audio_clock.frames_per_au)
+                throw ReadError(Status::invalid_data, "expected one full DTS-HD AU per fragmented MP4 sample",
+                                packet.offset);
+            // The index already checks the fixed clock declared in ddts.
+            if (!track.decoder_config.empty() && track.sample_entry != "mp4a") return;
             const auto duration = static_cast<std::int64_t>(packet.duration);
             if (!rescale(audio_clock.frames_per_au, pcm, clock, Round::down) ||
                 duration < rescale(frames, pcm, clock, Round::down) ||

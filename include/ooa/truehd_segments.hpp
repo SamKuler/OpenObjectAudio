@@ -99,8 +99,8 @@ class TruehdSegmentFeed {
     [[nodiscard]] TruehdFeedResult drop_from(std::uint64_t segment);
 
     // The next AU, or nothing while waiting, after an error or at the end.
-    // Framing and clock checks run in playback order. Each sample must
-    // start at least one AU and owns its starts even across segments.
+    // Framing and clock checks run in playback order. A short prefix
+    // may share its duration with samples carrying only its continuation.
     [[nodiscard]] std::optional<TruehdFeedUnit> next_unit();
     [[nodiscard]] const std::optional<TruehdFeedResult>& error() const noexcept;
     [[nodiscard]] bool finished() const noexcept;

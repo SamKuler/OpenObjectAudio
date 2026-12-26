@@ -165,6 +165,17 @@ class FragmentedTruehd(unittest.TestCase):
             excerpt = self.run_tool(command, replay, '--start-sample', '35', '--frames', '12')
             self.assertEqual(excerpt, expected[35*stride:47*stride])
 
+    def test_timed_continuations(self):
+        # A's rate nibble and B's first byte are in the same sample.
+        # The final restart crosses a moof, ending with a pure continuation.
+        a, b, *rest = self.units
+        pieces = [a[:1], a[1:5], a[5:8], a[8:] + b, b''.join(rest[:-1]) + rest[-1][:1], rest[-1][1:]]
+        for scale in (48000, 90000, 10000):
+            with self.subTest(scale=scale):
+                movie = retimed(pieces, scale, frames=[10, 10, 20, 40, 250, 30])
+                self.assertEqual(self.run_tool(self.decode, movie), self.slots)
+                self.assertEqual(self.run_tool(self.render, movie), self.run_tool(self.render, self.raw))
+
     def test_split_sample_clocks(self):
         # At 10 kHz the first two packets each own two AU starts. The
         # cumulative endpoints round to 16 or 17, then 33 or 34 ticks.

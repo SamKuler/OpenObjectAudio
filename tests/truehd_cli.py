@@ -396,7 +396,8 @@ class TruehdCliTests(RenderCase):
         # names the demuxed packet with its AU's first byte and its clock.
         starts = [sum(map(len, self.units[:i])) for i in range(len(self.units))]
         splits = {'split.mkv': (starts[1] + 1, starts[1] + 300, starts[3], starts[4] + 20, starts[8] + 5),
-                  'split.mp4': (starts[1] + 1, starts[3], starts[4] + 20, starts[7] + 400)}
+                  'split.mp4': (starts[1] + 1, starts[3], starts[4] + 20, starts[7] + 400),
+                  'timed.mp4': (1, 4, 8, starts[1], starts[7] + 1, starts[7] + 400)}
         for name, offsets in splits.items():
             pieces, frames = cut(self.raw, *offsets)
             edges = [0, *offsets]
@@ -404,6 +405,8 @@ class TruehdCliTests(RenderCase):
             mp4_file = name.endswith('.mp4')
             if mp4_file:
                 # Sample times on the 48 kHz media clock.
+                if name == 'timed.mp4':
+                    frames = [10, 10, 10, 10, 255, 25, 40]
                 times = [sum(frames[:k]) for k in range(len(frames))]
                 source = self.source(name, mp4((pieces, 48000, None, 360, frames)))
             else:

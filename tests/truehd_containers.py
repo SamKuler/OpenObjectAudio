@@ -769,8 +769,8 @@ class ContainerTests(SeekCase):
             pieces, frames = cut(self.raw, *offsets)
             with self.subTest(case=name):
                 self.check(matroska(*[(ms, piece, 0) for ms, piece in zip(clock(frames), pieces)]), [(0, 353)])
-                # An MP4 sample needs a positive duration, so one holding
-                # only the middle of an AU is rejected.
+                # AU-start counting alone gives continuations zero duration.
+                # Explicitly timed continuations are exercised below.
                 whole = all(frames)
                 self.check(mp4((pieces, 48000, None, 360, frames)), [(0, 353)] if whole else None)
                 self.check(mp4((pieces, 90000, 72, 264, frames)), [(72, 336)] if whole else None)
@@ -786,7 +786,49 @@ class ContainerTests(SeekCase):
                 self.check(data, [(0, 353)])
                 self.check(data, [(45, 75)], '--start-sample', '45', '--frames', '30')
 
-    def test_split_mp4_requires_au_start(self):
+    def test_split_mp4_timed_continuations(self):
+        # Two complete AUs precede the split header. The first AU of the
+        # following packet starts after the last seven bytes of AU 2.
+        o = self.starts()
+        pieces, _ = cut(self.raw, o[2]+1, o[2]+8, o[3]-7, o[8]+1, o[8]+5)
+        for scale in (48000, 90000, 10000):
+            with self.subTest(scale=scale):
+                timed = [90, 10, 20, 210, 10, 20]
+                self.check(mp4((pieces, scale, None, 360, timed)), [(0, 353)])
+                self.check(mp4((pieces, scale, 72, 264, timed)), [(72, 336)])
+        # A short final sample with no new AU cannot claim a track crop.
+        self.check(mp4((pieces, 48000, None, 360, [90, 10, 20, 210, 10, 19])), None)
+
+    def test_split_mp4_rounded_prefix(self):
+        from truehd_fragmented import fragment, initialization
+
+        a, b, c, *rest = self.aus
+        init = initialization(mp4((self.aus, 10000, None, 0)))
+
+        def plain(pieces, ticks):
+            data = bytearray(mp4((pieces, 10000, None, 360)))
+            struct.pack_into('>I', data, data.index(b'mdhd') + 20, sum(ticks))
+            for i, value in enumerate(ticks):
+                struct.pack_into('>I', data, data.index(b'stts') + 16 + 8*i, value)
+            return data
+
+        # The first 9 ticks allow both 16 and 17 as cumulative endpoints
+        # of B. Only 17 gives B its own 8 ticks when it has a pure suffix.
+        pieces = [a, b[:1], b[1:], c, *rest]
+        for prefix in ([9, 7, 1, 8], [9, 6, 2, 8], [8, 7, 2, 8]):
+            with self.subTest(prefix=prefix):
+                ticks = prefix + [8, 8, 9] * 2
+                self.check(plain(pieces, ticks), [(0, 353)])
+                self.check(init + fragment(1, (1, 0, pieces), durations=ticks), [(0, 353)])
+
+        # An ordinary movie can use the original cumulative-only rule
+        # when a mixed sample at 16 starts C immediately after B's tail.
+        mixed = [a, b[:1], b[1:]+c, *rest]
+        ticks = [9, 7, 9] + [8, 8, 9] * 2
+        self.check(plain(mixed, ticks), [(0, 353)])
+        self.check(init + fragment(1, (1, 0, mixed), durations=ticks), None)
+
+    def test_split_mp4_rejects_ambiguous_rounding(self):
         # At 10 kHz, 80 frames end at tick 16 2/3. Both 16 and 17 are
         # individually plausible endpoints, even though the one-tick sample
         # between them has no AU start.

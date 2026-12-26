@@ -191,6 +191,124 @@ class SegmentFeed(unittest.TestCase):
                         offset += len(au)
                 self.assertEqual([x[1] for x in units], pos)
 
+    def test_timed_continuations(self):
+        a, b, c, d = self.units[:4]
+        for scale in (48000, 90000, 10000):
+            with self.subTest(scale=scale):
+                init, _ = self.build(scale)
+                t = ticks(scale)
+                # Three fragments of the first AU. The fourth sample
+                # finishes its header and starts two more AUs. C ends in
+                # a pure continuation. The first two segments arrive late.
+                head = fragment(1, (1, 0, [a[:1]]), default_duration=1)
+                middle = fragment(2, (1, 1, [a[1:5]]), (1, None, [a[5:8]]), durations=[1, t[1]-2])
+                tail = fragment(3, (1, t[1], [a[8:] + b + c[:1]]), default_duration=t[2]-t[1]+1)
+                end = fragment(4, (1, t[2]+1, [c[1:], d]), durations=[t[3]-t[2]-1, t[4]-t[3]])
+                script = Script(init)
+                for key in (31, 32, 33, 34):
+                    script('schedule', key)
+                script('end')('request')('request')('request')('request')
+                script.deliver(4, end).deliver(3, tail).deliver(1, head)('drain')
+                script.deliver(2, middle)('drain')
+                rows, stretches = script.run()
+                self.assertTrue(rows[-1]['finished'], rows)
+                units = self.drained(rows)
+                self.assertEqual([x[0] for x in units], [31, 33, 33, 34])
+                self.assertEqual([x[1] for x in units], [len(head)-1, len(tail)-len(b)-1,
+                                                        len(tail)-1, len(end)-len(d)])
+                self.assertEqual([x[2] for x in units], t[:4])
+                self.assertEqual([x[3] for x in units], [y-x for x, y in zip(t, t[1:5])])
+                self.assertEqual([x[5:7] for x in units], [[1, 1]] + [[0, 0]] * 3)
+                self.assertEqual(stretches, {0: a + b + c + d})
+                self.assertEqual(decode(stretches[0]), decode(a + b + c + d))
+
+    def test_continuation_rollback(self):
+        init, _ = self.build()
+        a, b = self.units[:2]
+        head = fragment(1, (1, 0, [a[:1]]), default_duration=7)
+        mid = fragment(2, (1, 7, [a[1:8]]), default_duration=14)
+        bad = fragment(3, (1, 21, [a[8:], b]), durations=[20, 40])
+        script = Script(init)('schedule', 1)('schedule', 2)('schedule', 3)('end')
+        self.in_order(script, [head, mid, bad])
+        # Rewind to the middle of an unreturned AU. Both the bytes and
+        # the time of the replacement cut differ from the old prefix.
+        mid2 = fragment(2, (1, 7, [a[1:9]]), default_duration=18)
+        last = fragment(3, (1, 25, [a[9:], b]), durations=[15, 40])
+        script('drop', 2).deliver(2, mid)('schedule', 2)('schedule', 3)('end')
+        script('request').deliver(4, mid2)('drain')('request')('fail', 5)('request').deliver(6, last)('drain')
+        rows, stretches = script.run()
+        failed = [r for r in rows if r['command'] == 'drain'][2]
+        self.assertEqual(failed['error']['segment'], 3)
+        self.assertEqual(self.results(rows, 'drop')[0]['status'], 'ok')
+        self.assertEqual(self.results(rows, 'deliver')[3]['status'], 'stale')
+        self.assertTrue(rows[-1]['finished'], rows)
+        self.assertEqual([(x[0], x[2], x[3]) for x in self.drained(rows)], [(1, 0, 40), (3, 40, 40)])
+        self.assertEqual(stretches, {0: a + b})
+
+    def test_continuation_duplicate_window_rollback(self):
+        init, _ = self.build(90000)
+        a = self.units[0]
+        head = fragment(1, (1, 0, [a[:1]]), default_duration=1)
+        # The following 64 fragments evict the head from duplicate
+        # detection. Dropping their segment brings it back into range.
+        middle = b''.join(fragment(i+1, (1, i, [a[i:i+1]]), default_duration=1) for i in range(1, 65))
+        replacement = fragment(2, (1, 1, [a[1:]]), default_duration=74)
+        script = Script(init)('schedule', 5)('schedule', 6)('schedule', 7)('end')
+        self.in_order(script, [head, middle, head])
+        script('drop', 6)('schedule', 6)('end')('request').deliver(4, head + replacement)('drain')
+        rows, stretches = script.run()
+        failed, repaired = [r for r in rows if r['command'] == 'drain'][-2:]
+        self.assertEqual(failed['error']['segment'], 7)
+        self.assertTrue(repaired['finished'], rows)
+        self.assertEqual(repaired['duplicate_fragments'], 1)
+        self.assertEqual(stretches, {0: a})
+
+    def test_continuation_after_rounded_up_au(self):
+        # Each AU takes 8.5 ticks. The opening AU rounds up. The two
+        # inner boundaries can then round down to ticks 17 and 25.
+        init, _ = self.build(10200)
+        a, b, c, d = self.units[:4]
+        first = fragment(1, (1, 0, [a, b+c+d[:1]]), durations=[9, 17])
+        last = fragment(2, (1, 26, [d[1:]]), default_duration=8)
+        script = Script(init)('schedule', 1)('schedule', 2)('end')
+        rows, stretches = self.in_order(script, [first, last]).run()
+        self.assertTrue(rows[-1]['finished'], rows)
+        self.assertEqual([u[2:4] for u in self.drained(rows)], [[0, 9], [9, 8], [17, 8], [25, 9]])
+        self.assertEqual(stretches, {0: a+b+c+d})
+
+    def test_constant_size_continuations(self):
+        init, _ = self.build()
+        a, b = self.units[:2]
+        # Eight one-byte samples share the first 40 ticks. Use the tfhd
+        # size and duration defaults, keeping the data offset intact.
+        data = fragment(1, (1, 0, [a[i:i+1] for i in range(8)]), default_duration=5)
+        start = data.index(b'trun') - 4
+        end = data.index(b'mdat') - 4
+        run = box('trun', words(1, 8, end+8))
+        head = data[:start] + run + box('free', bytes(end-start-len(run)-8)) + data[end:]
+        last = fragment(2, (1, 40, [a[8:] + b]))
+        script = Script(init)('schedule', 1)('schedule', 2)('end')
+        rows, stretches = self.in_order(script, [head, last]).run()
+        self.assertTrue(rows[-1]['finished'], rows)
+        self.assertEqual(stretches, {0: a+b})
+
+    def test_continuation_clock(self):
+        init, _ = self.build(10000)
+        a, b, c, d = self.units[:4]
+        # Three 8 1/3-tick AUs end at exactly tick 25. Each cut must
+        # leave a unique clock for the next AU and its preceding group.
+        for label, pieces, durations in (
+                ('ambiguous extra tick', [a[:1], a[1:], b], [8, 1, 8]),
+                ('mixed sample before its first start', [a[:1], a[1:8], a[8:] + b], [3, 4, 10]),
+                ('group too long', [a+b, c+d[:1], d[1:]], [16, 10, 8]),
+                ('cumulative drift', [a+b, c[:1], c[1:], d], [16, 3, 5, 9]),
+                ('starts earlier than prior AU', [a+b[:1], b[1:]], [8, 9])):
+            with self.subTest(error=label):
+                data = fragment(1, (1, 0, pieces), durations=durations)
+                rows, stretches = Script(init)('schedule', 42)('end')('request').deliver(1, data)('drain').run()
+                self.assertEqual(rows[-1]['error']['status'], 'invalid_data')
+                self.assertEqual(stretches, {})
+
     def test_chunked_attempts(self):
         init, segments = self.build()
         data = segments[0]
@@ -591,8 +709,7 @@ class SegmentFeed(unittest.TestCase):
         index = bytearray(first)
         at = index.index(b'sidx') + 4 + 32  # First referenced_size.
         index[at:at + 4] = words(struct.unpack_from('>I', index, at)[0] + 1)
-        halves = fragment(1, (1, 0, [self.units[0][:100], self.units[0][100:]] + self.units[1:PER]),
-                          durations=[20, 20] + [40] * (PER - 1))
+        zero = fragment(1, (1, 0, [self.units[0][:100], self.units[0][100:]]), durations=[40, 0])
         bare = first[first.index(b'moof') - 4:]
         # The first four bytes of a v1 timestamp are zero. Reading an unknown
         # version as v0 would silently turn an arbitrary timestamp into zero.
@@ -600,7 +717,7 @@ class SegmentFeed(unittest.TestCase):
         bad_time = bare[:tfdt] + words(2 << 24, 0, 10) + bare[tfdt + 12:]
         cases = [(bad_time, 'invalid_data', 'tfdt'), (explicit, 'unsupported', 'explicit base'),
                  (bytes(index), 'invalid_data', 'sidx'),
-                 (halves, 'invalid_data', 'too short for one AU'),
+                 (zero, 'invalid_data', 'zero duration'),
                  (first + box('mdat', b''), 'invalid_data', 'mdat without'),
                  (first[:-10], 'invalid_data', 'box size'),
                  (first + box('uuid', bytes(16)), 'unsupported', 'box uuid'),

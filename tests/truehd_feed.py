@@ -55,6 +55,28 @@ class Host(unittest.TestCase):
                 self.assertEqual(b"".join(u.data for u in result), raw)
                 self.assertTrue(feed.finished)
 
+    def test_one_slot_window_through_continuations(self):
+        a, b, c, d = self.units
+        chunks = [fragment(1, (1, 0, [a[:1]]), default_duration=2),
+                  fragment(2, (1, 2, [a[1:8]]), default_duration=3),
+                  fragment(3, (1, 5, [a[8:], b, c, d]), durations=[3, 8, 9, 8])]
+        with library.truehd_feed(self.init, window=1) as feed:
+            for number, part in enumerate(chunks):
+                feed.schedule(number)
+                request = feed.next_request()
+                self.assertEqual(request.segment, number)
+                feed.deliver(request.ticket, part)
+                if number < 2:
+                    self.assertIsNone(feed.next_unit())
+                    with self.assertRaises(ooa.Error):
+                        feed.schedule(number)
+            feed.finish()
+            result = list(iter(feed.next_unit, None))
+            self.assertTrue(feed.finished)
+            self.assertEqual([u.data for u in result], self.units)
+            self.assertEqual([u.decode_time for u in result], [0, 8, 16, 25])
+            self.assertEqual([u.segment for u in result], [0, 2, 2, 2])
+
     def test_reorder_and_stretch(self):
         with library.truehd_feed(self.init, window=2) as feed:
             self.assertEqual((feed.format.track_id, feed.format.timescale, feed.format.sample_rate), (1, 10000, 48000))

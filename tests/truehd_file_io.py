@@ -159,8 +159,10 @@ class TruehdFileTests(unittest.TestCase):
         pieces, frames = cut(self.data, starts[1] + 1, starts[4] + 300, starts[7] + 400)
         mkv = self.source("split.mkv", matroska(*[(t, p, 0) for t, p in zip(clock(frames), pieces)]))
         movie = self.source("split.mp4", mp4((pieces, 48000, None, 360, frames)))
+        parts, _ = cut(self.data, starts[1] + 1, starts[1] + 8, starts[7] + 10, starts[7] + 40)
+        split = self.source("timed.mp4", mp4((parts, 10000, None, 360, [50, 30, 215, 25, 40])))
         _, ref = self.reference()
-        for path in (mkv, movie):
+        for path in (mkv, movie, split):
             with self.subTest(source=path.name), lib.open(path, layout="5.1") as audio:
                 self.consume(audio, ref, size=29)
                 self.assertEqual(audio.seek(sample=170), 170)

@@ -2,6 +2,7 @@
 #include <ooa/truehd_segments.hpp>
 
 #include "byte_order.hpp"
+#include "truehd_sample_clock.hpp"
 #include "container/mp4_index.hpp"
 
 #include <algorithm>
@@ -58,7 +59,7 @@ std::uint64_t fnv(std::span<const std::uint8_t> bytes) {
 
 struct Sample {
     std::uint64_t offset;
-    std::uint32_t size, duration;
+    std::uint32_t size, duration, repeat;
 };
 
 struct Fragment {
@@ -234,8 +235,6 @@ void check_index(Index& index, const Fragment& fragment, std::uint64_t duration)
 Parsed read_segment(std::span<const std::uint8_t> bytes, const Track& track) {
     return guarded([&] {
         Parsed out;
-        const auto& clock = track.format;
-        const auto min_ticks = std::uint64_t{clock.timescale} * clock.frames_per_au / clock.sample_rate;
         const auto top = mp4::children(bytes, 0);
         std::optional<Index> index;
         for (std::size_t i = 0; i < top.size(); ++i) {
@@ -350,17 +349,15 @@ Parsed read_segment(std::span<const std::uint8_t> bytes, const Track& track) {
                     if (!(fields & 0x200)) {
                         const auto extent = std::uint64_t{count} * d.size;
                         if (!d.size || extent > end - begin) invalid(run.offset, "fragment run outside its mdat");
-                        // All but the final AU start need at least eight
-                        // bytes each, even when the last header is split.
-                        if (selected && count - 1 > (extent - 1) / 8)
-                            invalid(run.offset, "too many TrueHD samples for the media data");
                         if (!selected) {
                             position += extent;
                             runs.push_back({begin, position});
                             continue;
                         }
                     }
-                    for (std::uint32_t s = 0; s < count; ++s) {
+                    // Keep a constant run compact even for one-byte continuations.
+                    const auto repeat = per_sample ? 1u : count;
+                    for (std::uint32_t s = 0; s < count; s += repeat) {
                         const auto duration = fields & 0x100 ? r.u32() : d.duration;
                         const auto size = fields & 0x200 ? r.u32() : d.size;
                         if (fields & 0x400) r.u32();
@@ -368,19 +365,19 @@ Parsed read_segment(std::span<const std::uint8_t> bytes, const Track& track) {
                         if (!size || size > end - position) invalid(run.offset, "sample outside its mdat");
                         if (selected) {
                             if (composition) invalid(run.offset, "composition offset on a TrueHD sample");
-                            if (duration < min_ticks)
-                                invalid(run.offset, "TrueHD sample too short for one AU");
+                            if (!duration) invalid(run.offset, "zero duration on a TrueHD sample");
                             if (s == 0 && out.samples.size() > fragment.first) {
                                 const auto& last = out.samples.back();
-                                if (position < last.offset + last.size)
+                                if (position < last.offset + std::uint64_t{last.size} * last.repeat)
                                     invalid(run.offset, "TrueHD samples overlap or run backwards");
                             }
-                            if (duration > UINT64_MAX - (fragment.tfdt + duration_sum))
+                            const auto span = std::uint64_t{duration} * repeat;
+                            if (span > UINT64_MAX - (fragment.tfdt + duration_sum))
                                 invalid(run.offset, "decode time overflow");
-                            out.samples.push_back({position, size, duration});
-                            duration_sum += duration;
+                            out.samples.push_back({position, size, duration, repeat});
+                            duration_sum += span;
                         }
-                        position += size;
+                        position += std::uint64_t{size} * repeat;
                     }
                     runs.push_back({begin, position});
                 }
@@ -441,8 +438,8 @@ struct TruehdSegmentFeed::State {
     struct Timeline {
         bool started{};
         std::uint64_t stretch{}, expected{}, sequence{};
-        std::int64_t phase{};
-        std::deque<Seen> recent;
+        TruehdSampleClock clock;
+        std::size_t recent_begin{};
         std::optional<Partial> partial;
     };
 
@@ -461,14 +458,19 @@ struct TruehdSegmentFeed::State {
     std::optional<TruehdFeedResult> error;
     std::optional<std::uint64_t> error_serial;
     Timeline timeline;
-    // A segment holding only an AU prefix leaves the request window so
-    // even window=1 can fetch its suffix. Until any of its bytes have
-    // been returned, drop_from can still undo that segment.
+    // Free request slots while retaining the keys of all unreturned
+    // pieces of one AU. Each contributes at least one byte. Rollback
+    // truncates the current prefix rather than saving nested copies.
     struct Prefix {
-        Timeline before;
+        Numbers::iterator key;
         std::uint64_t duplicates, serial;
+        std::size_t bytes, observations;
+        Timeline before;
     };
-    std::optional<Prefix> unreturned;
+    std::deque<Prefix> unreturned;
+    // Only the latest 64 fragments of a stretch participate in duplicate
+    // detection. Retain older entries once while a rollback can expose them.
+    std::vector<Seen> observations;
     bool ended{};
 
     bool enqueue(std::uint64_t number, bool discontinuity) {
@@ -534,29 +536,26 @@ struct TruehdSegmentFeed::State {
         return accepted(segment.number());
     }
 
-    // The MP4 sample clock counts AU starts, including a final partial
-    // header. A carried AU has already advanced the clock in its own sample.
     void stamp(std::span<TruehdFeedUnit> units, Timeline& next, const Sample& sample) const {
         const std::int64_t rate = format->sample_rate;
         const auto scale = std::int64_t{format->timescale} * format->frames_per_au;
+        auto count = static_cast<std::int64_t>(units.size());
+        auto phase = next.clock.phase;
+        if (const auto* error = next.clock.advance(count, sample.duration, next.partial.has_value(), rate, scale, true))
+            invalid(sample.offset, error);
+
+        // Round inner boundaries down unless the phase or endpoint
+        // requires rounding up. For a shared duration, plan for the upper
+        // endpoint and leave only the final AU's duration open.
         const auto ticks = scale / rate;
         const auto fraction = scale % rate;
-        auto count = static_cast<std::int64_t>(units.size());
-        auto extra = sample.duration - count * ticks;
-        if (extra < 0 || extra > count)
-            invalid(sample.offset, "TrueHD sample duration disagrees with the AU count");
-        const auto drift = extra * rate - count * fraction;
-        if (drift <= -rate || drift >= rate || next.phase + drift <= -rate || next.phase + drift >= rate)
-            invalid(sample.offset, "TrueHD sample durations disagree with the AU clock");
-
-        // Prefer the lower tick at inner boundaries, rounding up when
-        // required by the carried phase or the declared sample endpoint.
+        auto extra = sample.duration + next.clock.maximum - count * ticks;
         for (auto& unit : units) {
-            const bool up = next.phase - fraction <= -rate || extra == count;
+            const bool up = phase - fraction <= -rate || extra == count;
             unit.decode_time = next.expected;
-            unit.duration = static_cast<std::uint32_t>(ticks + up);
+            unit.duration = static_cast<std::uint32_t>(ticks + up - (count == 1 ? next.clock.maximum : 0));
             next.expected += unit.duration;
-            next.phase += (up ? rate : 0) - fraction;
+            phase += (up ? rate : 0) - fraction;
             extra -= up;
             --count;
         }
@@ -585,7 +584,18 @@ struct TruehdSegmentFeed::State {
             const auto& prefix = next.partial->bytes;
             const auto size = length(prefix[0], prefix.size() == 1 ? bytes.front() : prefix[1], sample.offset);
             const auto tail = size - prefix.size();
-            if (tail >= bytes.size()) invalid(sample.offset, "MP4 sample without a TrueHD AU start");
+            if (tail >= bytes.size()) {
+                if (const auto* error = next.clock.continue_au(sample.duration, tail > bytes.size(), format->sample_rate))
+                    invalid(sample.offset, error);
+                next.partial->unit.duration += sample.duration;
+                next.expected += sample.duration;
+                if (tail > bytes.size()) {
+                    auto& partial = *next.partial;
+                    partial.bytes.insert(partial.bytes.end(), bytes.begin(), bytes.end());
+                    check_header(partial.unit, partial.bytes, sample.offset, false);
+                    return;
+                }
+            }
             // Runs are disjoint. All joined AUs fit in the segment plus
             // the incoming prefix, keeping previously issued spans stable.
             auto& joined = segment.joined;
@@ -598,6 +608,7 @@ struct TruehdSegmentFeed::State {
             check_header(unit, unit.bytes, sample.offset, true);
             bytes = bytes.subspan(tail);
             next.partial.reset();
+            if (bytes.empty()) return;
         }
         const auto first = units.size();
         while (!bytes.empty()) {
@@ -626,6 +637,7 @@ struct TruehdSegmentFeed::State {
     // Check one received segment against the stream so far. Commit only on success.
     std::optional<TruehdFeedResult> admit(Segment& segment) {
         auto next = timeline;
+        std::deque<Seen> recent(observations.begin() + timeline.recent_begin, observations.end());
         const bool stretch_start = !next.started || segment.discontinuity;
         std::uint64_t skipped = 0;
         const auto fault = [&](std::uint64_t offset, std::string message) {
@@ -638,15 +650,15 @@ struct TruehdSegmentFeed::State {
                 if (next.started) ++next.stretch;
                 next.started = true;
                 next.expected = fragment.tfdt;
-                next.phase = 0;
-                next.recent.clear();
+                next.clock = {};
+                recent.clear();
             } else {
                 if (fragment.sequence <= next.sequence) {
-                    const auto same = std::ranges::find_if(next.recent, [&](const Seen& seen) {
+                    const auto same = std::ranges::find_if(recent, [&](const Seen& seen) {
                         return seen.sequence == fragment.sequence && seen.tfdt == fragment.tfdt &&
                                seen.size == fragment.size && seen.hash == fragment.hash;
                     });
-                    if (same == next.recent.end())
+                    if (same == recent.end())
                         return fault(fragment.offset, "mfhd sequence number " + std::to_string(fragment.sequence) +
                                                           " does not follow " + std::to_string(next.sequence));
                     ++skipped;
@@ -660,18 +672,33 @@ struct TruehdSegmentFeed::State {
             }
             next.sequence = fragment.sequence;
             try {
-                for (const auto& sample : std::span(segment.parsed.samples).subspan(fragment.first, fragment.count))
-                    frame(segment, next, sample, stretch_start);
+                for (auto sample : std::span(segment.parsed.samples).subspan(fragment.first, fragment.count)) {
+                    for (std::uint32_t i = 0; i < sample.repeat; ++i) {
+                        frame(segment, next, sample, stretch_start);
+                        sample.offset += sample.size;
+                    }
+                }
             } catch (const Problem& problem) {
                 return fault(problem.offset, problem.message);
             }
-            next.recent.push_back({fragment.sequence, fragment.tfdt, fragment.size, fragment.hash});
-            if (next.recent.size() > 64) next.recent.pop_front();
+            recent.push_back({fragment.sequence, fragment.tfdt, fragment.size, fragment.hash});
+            if (recent.size() > 64) recent.pop_front();
         }
-        if (!segment.units.empty())
-            unreturned.reset();
-        else if (next.partial && next.partial->unit.segment == segment.number())
-            unreturned = Prefix{std::move(timeline), duplicates, segment.serial};
+        if (!segment.units.empty()) {
+            observations.assign(recent.begin(), recent.end());
+            next.recent_begin = 0;
+            for (const auto& prefix : unreturned) scheduled.erase(prefix.key);
+            unreturned.clear();
+        } else if (skipped != segment.parsed.fragments.size()) {
+            const auto added = std::min<std::size_t>(recent.size(), segment.parsed.fragments.size() - skipped);
+            const auto saved = observations.size();
+            observations.insert(observations.end(), recent.end() - added, recent.end());
+            next.recent_begin = observations.size() - recent.size();
+            const auto bytes = timeline.partial ? timeline.partial->bytes.size() : 0;
+            auto& prefix = unreturned.emplace_back(segment.key, duplicates, segment.serial, bytes, saved,
+                                                   std::move(timeline));
+            if (prefix.before.partial) prefix.before.partial->bytes = std::vector<std::uint8_t>{};
+        }
         timeline = std::move(next);
         duplicates += skipped;
         segment.parsed = {};
@@ -783,13 +810,21 @@ TruehdFeedResult TruehdSegmentFeed::cancel(std::uint64_t ticket) {
 
 TruehdFeedResult TruehdSegmentFeed::drop_from(std::uint64_t number) {
     auto& s = *state_;
-    if (s.unreturned && s.timeline.partial->unit.segment == number) {
-        s.timeline = std::move(s.unreturned->before);
-        s.duplicates = s.unreturned->duplicates;
-        while (!s.history.empty() && s.history.back().serial >= s.unreturned->serial) s.history.pop_back();
-        s.unreturned.reset();
+    const auto prefix = std::ranges::find_if(s.unreturned, [&](const auto& part) { return *part.key == number; });
+    if (prefix != s.unreturned.end()) {
+        if (prefix->before.partial) {
+            auto& bytes = prefix->before.partial->bytes;
+            bytes = std::move(s.timeline.partial->bytes);
+            bytes.resize(prefix->bytes);
+        }
+        s.timeline = std::move(prefix->before);
+        s.observations.resize(prefix->observations);
+        s.duplicates = prefix->duplicates;
+        while (!s.history.empty() && s.history.back().serial >= prefix->serial) s.history.pop_back();
+        for (auto i = prefix; i != s.unreturned.end(); ++i) s.scheduled.erase(i->key);
+        s.unreturned.erase(prefix, s.unreturned.end());
+        for (const auto& segment : s.queue) s.scheduled.erase(segment.key);
         s.queue.clear();
-        s.scheduled.clear();
         s.error.reset();
         s.error_serial.reset();
     } else {
@@ -825,7 +860,8 @@ std::optional<TruehdFeedUnit> TruehdSegmentFeed::next_unit() {
         if (segment.phase != State::Phase::current) return {};
         if (segment.next == segment.units.size()) {
             s.remember(segment);
-            s.scheduled.erase(segment.key);
+            if (s.unreturned.empty() || s.unreturned.back().serial != segment.serial)
+                s.scheduled.erase(segment.key);
             s.queue.pop_front();
             continue;
         }
