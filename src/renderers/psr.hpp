@@ -228,6 +228,12 @@ struct VirtualHull {
             const double a = project(arc.left), b = project(arc.right);
             if (a > interior && b > interior) {
                 hint->second = hint->first;
+#ifdef OOA_PSR_PAIRED
+                // Both arc coordinates and the distance above the rim
+                // are strictly positive. The same sector as for grouped
+                // rays contains every diagonal with a positive projection.
+                if (p.z - (a + b) > interior) return pole(p, folds, sectors[hint->first]);
+#endif
                 if (p.z > a + b + epsilon) return pole(p, folds, diagonals);
                 return side(folds, arc, p.z, a, b);
             }
@@ -252,26 +258,25 @@ struct VirtualHull {
             for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
         };
 #ifdef OOA_PSR_PAIRED
-        if constexpr (!std::is_same_v<T, double>) {
-            for (unsigned k = 0; k < selection.count; ++k) apply(selection.edges[k]);
-        } else
+        constexpr bool strict = std::is_same_v<std::remove_cvref_t<decltype(selection)>, Sector>;
+#else
+        constexpr bool strict = false;
 #endif
-        {
+        if constexpr (strict) {
+            for (unsigned k = 0; k < selection.count; ++k) apply(selection.edges[k]);
+        } else {
             for (const auto& edge : selection) apply(edge);
         }
-        // The vector caller requires z-l-r > interior on the polar face.
+        // Sector selection requires z-l-r > interior on the polar face.
         // A fan from each ring vertex gives that vertex a positive weight
         // in at least one triangulation. Even the smallest summed weight
-        // exceeds 45*epsilon here. Scalar rays can still touch the rim.
+        // exceeds 45*epsilon here. The complete search can touch the rim.
         for (unsigned i = 0; i < N; ++i) {
             T contribution = cap[i];
-            if constexpr (std::is_same_v<T, double>)
-                contribution = contribution > epsilon ? contribution : 0.;
+            if constexpr (!strict) contribution = contribution > epsilon ? contribution : 0.;
             for (unsigned k = 0; k < N; ++k) {
 #ifdef OOA_PSR_PAIRED
-                if constexpr (!std::is_same_v<T, double>) {
-                    if (!active[i][k]) continue;
-                }
+                if (!active[i][k]) continue;
 #endif
                 gains[k] += contribution * folds[i][k];
             }

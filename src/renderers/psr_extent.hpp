@@ -84,6 +84,23 @@ inline Trig<T> trig(T degrees) noexcept {
 }
 #endif
 
+#ifdef OOA_PSR_PAIRED
+inline RayHint seed_ray(std::optional<PsrLayout> layout, Vector p) noexcept {
+    if (!layout) return hull51.seed(Vector{p.x, p.y, std::abs(p.z)});
+    if (*layout == PsrLayout::surround_5_1_4) {
+        if (p.z > 0.) return upper54.seed(p);
+        return {virtual5.sector_for(p.x, p.y), 0};
+    }
+    if (*layout == PsrLayout::surround_7_1_4 && p.z > 0.) return upper74.seed(p);
+    return {virtual7.sector_for(p.x, p.y), 0};
+}
+
+template<class T>
+inline RayHint seed_ray(std::optional<PsrLayout> layout, Ray<T> p) noexcept {
+    return seed_ray(layout, Vector{p.x[0], p.y[0], p.z[0]});
+}
+#endif
+
 // Crossing the equator only reverses the polar orientation.
 struct GridStart {
     RayHint* hints{};
@@ -154,10 +171,14 @@ struct CapGrid {
 #endif
     }
 
-    template<class Sum = void>
-    RayHint* samples(T az, double weight, GridStart initial, auto visit) const noexcept {
+    template<class Layout = std::nullopt_t>
+    RayHint* samples(T az, double weight, GridStart initial, auto visit,
+                     [[maybe_unused]] Layout layout = std::nullopt) const noexcept {
         const auto [p, east, north, rotated, tangent] = basis(az);
-        const auto grid = [=, this](Ray<T> u, Ray<T> v, T fraction, RayHint* cursor, [[maybe_unused]] bool restart) {
+        // Align the closure for arm64's paired load of the captured x and y.
+        // A load straddling a page repeats in the scalar bearing loop.
+        alignas(16) const auto grid = [=, this](Ray<T> u, Ray<T> v, T fraction, RayHint* cursor,
+                                               [[maybe_unused]] bool restart) {
             if constexpr (std::is_same_v<T, double>) {
                 if (fraction == 0) return cursor;
             }
@@ -172,19 +193,22 @@ struct CapGrid {
                                   coordinate(x, y, z, p.y, u.y, v.y),
                                   coordinate(x, y, z, p.z, u.z, v.z)};
                 };
-                if constexpr (std::is_same_v<T, double>) {
-                    for (const auto offset : ring.offsets)
-                        OOA_PSR_INLINE_CALL visit(make_ray(offset), share, cursor ? cursor++ : nullptr);
-                } else {
-                    // Rotate the ring together, then visit in bearing order.
+#ifdef OOA_PSR_PAIRED
+                if (!std::is_same_v<T, double> || restart) {
+                    // A jump or a change of polar orientation can invalidate
+                    // a whole ring of face hints. Locate the first lane of
+                    // each ray together, then validate in bearing order.
                     std::array<Ray<T>, bearings.size()> rays;
                     std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(), make_ray);
-                    // Locate all first-lane candidates together. Each solve
-                    // still checks all lanes and searches boundaries in order.
                     if (restart) [[unlikely]]
-                        std::transform(rays.begin(), rays.end(), cursor, Sum::seed);
+                        std::transform(rays.begin(), rays.end(), cursor,
+                                       [layout](Ray<T> ray) { return seed_ray(layout, ray); });
                     for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
+                    continue;
                 }
+#endif
+                for (const auto offset : ring.offsets)
+                    OOA_PSR_INLINE_CALL visit(make_ray(offset), share, cursor ? cursor++ : nullptr);
             }
             return cursor;
         };
@@ -394,10 +418,6 @@ template<class T = Pair>
 struct Folded51Sum : LaneAccumulator<T> {
     static constexpr auto layout = std::nullopt;
 
-    static RayHint seed(Ray<T> p) noexcept {
-        return hull51.seed(Vector{p.x[0], p.y[0], std::abs(p.z[0])});
-    }
-
     OOA_PSR_INLINE void add(Ray<T> p, T weight, RayHint* hint) noexcept {
         p.z = magnitude(p.z);
         if (!this->template add_face<hull51, true>(p, weight, hint)) this->separate(layout, p, weight, hint);
@@ -407,18 +427,9 @@ struct Folded51Sum : LaneAccumulator<T> {
 template<PsrLayout Layout, class T = Pair>
 struct LaneSum : LaneAccumulator<T> {
     using PowerSum<T>::integrate;
-    static constexpr auto layout = Layout;
-
-    static RayHint seed(Ray<T> p) noexcept {
-        if constexpr (Layout == PsrLayout::surround_5_1_4) {
-            if (p.z[0] > 0.) return upper54.seed(p);
-            return {virtual5.sector_for(p.x[0], p.y[0]), 0};
-        }
-        if constexpr (Layout == PsrLayout::surround_7_1_4) {
-            if (p.z[0] > 0.) return upper74.seed(p);
-        }
-        return {virtual7.sector_for(p.x[0], p.y[0]), 0};
-    }
+    // Keep the layout in the type through sweep_grid so each seed
+    // lookup uses only this layout's hull and virtual ring.
+    static constexpr auto layout = std::integral_constant<PsrLayout, Layout>{};
 
     template<std::size_t N>
     OOA_PSR_INLINE bool virtual_ring(const VirtualHull<N>& hull, const auto& folds, Ray<T> p, T weight,
@@ -679,15 +690,15 @@ inline const auto& fixed_meridians() {
 // The fixed grid needs only one half turn. Reflection exchanges each
 // left/right pair and preserves the cap bearings, including at the poles.
 template<class T, class Sum>
-inline void sweep_grid(T az, T el, PointSpread spread, double aperture, double full, GridStart start,
-                       bool reuse, Sum& sum, Sum& half, auto accumulate) noexcept {
+inline void sweep_grid(auto layout, T az, T el, PointSpread spread, double aperture, double full,
+                       GridStart start, bool reuse, Sum& sum, Sum& half, auto accumulate) noexcept {
     const auto sweep = [&]<class Grid>(const Grid& grid) {
         [[maybe_unused]] unsigned column = 0;
         spread_axis(az, spread.first, true, [&](T longitude, double weight, bool reflect) {
             if (reflect && reuse) return;
             const auto visit = accumulate(reflect ? half : sum);
             if constexpr (std::is_same_v<Grid, CapGrid<T>>)
-                start.hints = grid.template samples<Sum>(longitude, (1 - full) * weight, start, visit);
+                start.hints = grid.samples(longitude, (1 - full) * weight, start, visit, layout);
             else {
 #ifdef OOA_PSR_PAIRED
                 if constexpr (!std::is_same_v<T, double>) {
@@ -721,7 +732,7 @@ inline auto lane_power(T az, T el, bool arc_cap, PointSpread spread, ExtentScrat
     const ExtentScratch::Key key{Sum::layout, el[0], spread.first, spread.second, arc_cap};
     const bool reuse = shared && scratch.key == key;
     auto hints = scratch.resume(az[0], el[0]);
-    sweep_grid(az, el, spread, aperture, full, hints, reuse, sum, half,
+    sweep_grid(Sum::layout, az, el, spread, aperture, full, hints, reuse, sum, half,
                [](auto& dest) {
                    return [&dest](Ray<T> p, T w, RayHint* cursor) { dest.add(p, w, cursor); };
                });
@@ -757,7 +768,7 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         // A specialized sweep only selects the hemisphere inside the ray loop.
         // Keep dense dispatch on targets where contraction changes rounding.
         const auto sweep = [&](auto target) {
-            sweep_grid(az, el, spread, aperture, full, hint, reuse, sum, half,
+            sweep_grid(target, az, el, spread, aperture, full, hint, reuse, sum, half,
                        [target](auto& dest) {
                            return [&dest, target](Vector p, double w, RayHint* cursor) { dest.add(target, p, w, cursor); };
                        });
