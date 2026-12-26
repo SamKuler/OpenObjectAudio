@@ -123,7 +123,7 @@ class Playback {
             data_.prepare(input_, packet_, samples, cuts_, elementary_);
             elementary_ += packet_.bytes.size();
         }
-        const auto in = data_.chunk(epoch_);
+        const auto in = data_.chunk(epoch_, input_.frame_origin_ticks());
         uint64_t consumed{};
         const auto status = api_.decoder_push(decoder_.get(), &in, &consumed);
         if (status != OOA_NEED_INPUT && status != OOA_NEED_OUTPUT) check(status, "decoder_push");

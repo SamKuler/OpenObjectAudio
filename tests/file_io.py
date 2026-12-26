@@ -2,6 +2,7 @@
 """File cursors against independent CLI rendering of the authored JOC room signal."""
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -197,7 +198,7 @@ class FileTests(unittest.TestCase):
         size = sum(n for n, _ in edits)
         layouts = ["7.1.4", "binaural"] if self.binaural else ["7.1.4"]
         references = {layout: self.reference(layout)[1] for layout in layouts}
-        for origin in (None, 0, (1 << 33) + 73):
+        for origin in (None, 0, (1 << 33) + 73, (1 << 63) - 1 - 2880 * len(self.units)):
             absolute = [(n, ticks + (origin or 0) if ticks >= 0 else ticks) for n, ticks in edits]
             data, _ = movie(self.units, [2880] * len(self.units), b"ec-3", ec3_specific_box(self.units),
                             scale=90000, channels=5, movie_scale=48000, edits=absolute,
@@ -224,6 +225,27 @@ class FileTests(unittest.TestCase):
                     out = self.work / f"excerpt-{layout}-{origin}.wav"
                     lib.render_file(src, out, stream=1, layout=layout, start_sample=2331, frame_count=1071)
                     self.assertEqual(wav_planes(out), interval(expected, 2331, 3402))
+
+    def test_fragmented_movie_cli_clock(self):
+        # A 577-sample filter offset cannot be expressed in whole 90 kHz
+        # ticks. Absolute time at this origin exceeds int64 on a shared clock.
+        origin = (1 << 63) - 1 - 2880 * len(self.units)
+        data, _ = movie(self.units, [2880] * len(self.units), b"ec-3", ec3_specific_box(self.units),
+                        scale=90000, channels=5, movie_scale=48000, edits=[], start=origin)
+        src = self.work / "late.mp4"
+        src.write_bytes(data)
+        out = self.work / "late.wav"
+        subprocess.run([cli, "render", src, "--target", "5.1", "-o", out], check=True, stdout=subprocess.DEVNULL)
+        _, ref = self.reference("5.1")
+        self.assertEqual(wav_planes(out), interval(ref, LEAD, -TAIL))
+        rows = [json.loads(r) for r in (self.work / "late.wav.jsonl").read_text().splitlines()]
+        packets = [r for r in rows if r["type"] == "packet"]
+        self.assertEqual([r["pts"]["ticks"] for r in packets], [origin + i * 2880 for i in range(len(self.units))])
+        zero = Fraction(rows[0]["frame_origin_ticks"], 90000)
+        for frame in (r for r in rows if r["type"] == "frame"):
+            t = frame["pts"]
+            self.assertEqual(zero + Fraction(t["ticks"] * t["num"], t["den"]),
+                             Fraction(origin, 90000) + Fraction(frame["start_sample"], 48000))
 
     def test_mp4_stream_and_programme_are_independent(self):
         pairs = [patch_frame(unit, (self.bed_mask, 10, 1 << 3)) + patch_frame(unit, (18, 3, 1))

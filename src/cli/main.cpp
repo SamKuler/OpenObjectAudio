@@ -1336,6 +1336,7 @@ class Consumer {
               {"byte_coordinates",
                input.raw() || input.mov() ? "file_or_elementary_if_unavailable" : "elementary"},
               {"time_base", json::array{clock.num, clock.den}},
+              {"frame_origin_ticks", input.frame_origin_ticks()},
               {"start", input.raw() ? value(nullptr) : timestamp(input.start())},
               {"duration", input.raw() ? value(nullptr) : timestamp(input.duration())},
               {"initial_padding", input.initial_padding()},
@@ -1554,7 +1555,7 @@ class Consumer {
                         {"skip_samples", packet.leading},
                         {"discard_padding", packet.trailing}});
         while (!packet.done()) {
-            const auto in = packet.chunk(epoch_);
+            const auto in = packet.chunk(epoch_, input.frame_origin_ticks());
             uint64_t consumed = 0;
             auto status = api_.decoder_push(decoder_.get(), &in, &consumed);
             if (status != OOA_NEED_OUTPUT && status != OOA_NEED_INPUT) fail(status, false, "decoder_push");

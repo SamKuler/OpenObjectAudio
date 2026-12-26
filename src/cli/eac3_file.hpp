@@ -114,7 +114,7 @@ class Eac3Packet {
 
     bool done() const { return offset_ == bytes_.size(); }
 
-    ooa_input chunk(uint64_t epoch) const {
+    ooa_input chunk(uint64_t epoch, int64_t origin) const {
         ooa_input in{};
         in.struct_size = sizeof(in);
         in.epoch = epoch;
@@ -128,6 +128,10 @@ class Eac3Packet {
         if (first_primary_ == offset_) {
             in.pts = pts;
             in.dts = dts;
+            // Adding decoder delay can require a finer time base. Keep the
+            // long-running media origin out of that exact conversion.
+            in.pts.ticks -= origin;
+            in.dts.ticks -= origin;
         }
         return in;
     }

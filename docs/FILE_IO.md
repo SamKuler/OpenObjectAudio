@@ -43,6 +43,8 @@ print(result.path, result.frame_count)
 
 MOV 和 MP4 的每个音频样本承载一个完整的六块访问单元。打开后，`frame_count` 给出编辑后的长度。普通与分片 MP4 使用同一套媒体时钟和电影时钟换算。分片轨允许非零起始时间，后续片必须连续。可按 `stream` 选音轨，再按 `programme` 选轨内节目。
 
+CLI 的 `packet` 行保留容器时钟，单段编辑沿用剪辑起点偏移。`input.frame_origin_ticks` 给出解码帧时钟相对包时钟的起点，单位为 `input.time_base`。把该起点与 `configuration` 和 `frame` 中的时间相加即可还原包时间轴上的位置。这样即使首个 `tfdt` 接近 64 位上限，也能精确表示不足一个媒体刻度的滤波延迟。
+
 多段编辑按电影顺序交付，空编辑输出等长静音。向后重复播放时，游标先尝试复用当前 PCM 块，超出范围则从首个访问单元重建 JOC 和双耳滤波历史。内存只保留当前渲染块及索引，靠近片尾的重复区间可能需要较长预卷。编辑过程中须保持同一音频配置。读到文件结束时还会校验未被编辑选中的尾段。
 
 ## TrueHD 时间线与索引
@@ -71,7 +73,7 @@ lib.render_file("film.mkv", "excerpt.wav", stream=2, layout="5.1",
 
 | 函数 | 配置与时钟 |
 | --- | --- |
-| [`ac4_mix`](formats/ac4.md#主节目与解说混合) | 启用 ASF。裸流用 `OOA_IO_AUTO_STREAM`，MP4 指定轨道索引。按呈现序号或 ID 选择，`switches` 以严格递增的 AU 序号切换主节目、解说或混合。解说增益上限 0 dB。电影时间轴要求零预卷、前向无重叠编辑，可含静音段。 |
+| [`ac4_mix`](formats/ac4.md#主节目与解说混合) | 启用 ASF。裸流用 `OOA_IO_AUTO_STREAM`，MP4 指定轨道索引。按呈现序号或 ID 选择，`switches` 按传输 AU 序号切换主节目、解说或混合。每 2 或 4 个传输 AU 组成一帧时，预卷按完整帧计，切换仍在指定传输 AU 起点生效。解说增益上限 0 dB。电影时间轴要求零预卷、前向无重叠编辑，可含静音段。 |
 | [`dts_mix`](formats/dts.md#附加独立节目) | 主输入为裸流、`.dtshd` 或指定流号的容器编码序列。可用 `external_path` 附加一路裸流或 `.dtshd`。两路分别选择节目号，`drc_percent` 为 0–100。输出跟随主节目采样率、长度和声道顺序，支持同速及 44.1 ↔ 48 kHz。 |
 | [`dts_branch`](formats/dts.md#分支播放) | 传入核心 `ooa_get_api`、`.dtshd` 文件和目标布局。配置的 `profile=0` 选用 `OOA_DTS_NATIVE_AUTO_V1`。区间端点是 `BRANCHPT` 表项序号或 `OOA_IO_BRANCH_START`、`OOA_IO_BRANCH_END`，左闭右开。按数组顺序拼接，允许重复与回跳。首块回调前会校验整条路径并建立全文件索引。 |
 

@@ -88,6 +88,11 @@ class InputFile {
     ooa::time::Base time_base() const;
     ooa_time start() const;
     ooa_time duration() const;
+    // Single edits already shift the input clock. For other movies leave
+    // packet timestamps intact and offset the decoder by the first tfdt.
+    int64_t frame_origin_ticks() const {
+        return mov() && !media_start_ ? *track_.packets.front().pts : 0;
+    }
     uint64_t initial_padding() const;
     // Simple source intersections work across decoder configuration changes.
     // Replays and gaps require explicit destinations in the output WAVE.
