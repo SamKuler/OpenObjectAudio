@@ -85,6 +85,10 @@ class Motion {
                 // skip a single interleaved sample to form a pair.
                 const auto eligible = [&](const Key& other) {
                     if (std::abs(other.elevation) == 90 || other == key) return false;
+                    // The rotated cap grid turns in opposite directions across
+                    // the equator. Keep full rings on one side per SIMD group.
+                    if (key.arc && key.height >= ring_degrees && (key.elevation < 0) != (other.elevation < 0))
+                        return false;
                     const auto turn = std::remainder(other.azimuth - key.azimuth, 360.);
                     return std::abs(turn) + std::abs(key.elevation - other.elevation) <= cell_degrees / 8. &&
                            !find(other);
