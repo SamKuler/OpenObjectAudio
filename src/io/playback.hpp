@@ -266,7 +266,7 @@ public:
     bool seek_buffered(uint64_t target) {
         const auto* timeline = input_.placements();
         if (!timeline) return seek_media_buffered(target);
-        if (failure_ || target > info_.frame_count) return false;
+        if (failure_) return false;
         const auto span = locate(*timeline, target);
         if (span.media && !seek_media_buffered(*span.media)) return false;
         movie_position_ = target;
@@ -276,7 +276,6 @@ public:
     void skip_to(uint64_t target, ooa_io_cancel cancel = nullptr, void* user = nullptr) {
         const auto* timeline = input_.placements();
         if (!timeline) return skip_media(target, cancel, user);
-        if (target > info_.frame_count) fail(OOA_INVALID_ARGUMENT, "seek", "sample beyond end of file");
         const auto span = locate(*timeline, target);
         if (span.media) skip_media(*span.media, cancel, user);
         movie_position_ = target;

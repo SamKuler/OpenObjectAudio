@@ -226,6 +226,8 @@ ooa_status OOA_CALL seek(ooa_pcm_cursor* cursor, uint64_t sample, ooa_io_cancel 
             cursor->truehd->seek(sample, cancel, user, [&] { cursor->source_id.verify(cursor->path); });
             return OOA_OK;
         }
+        if (cursor->info().frame_count_known && sample > cursor->info().frame_count)
+            fail(OOA_INVALID_ARGUMENT, "seek", "sample beyond end of file");
         if (cursor->playback->seek_buffered(sample)) return OOA_OK;
         // JOC has no public decoder snapshot. Replay from the first AU to
         // reconstruct both predictor and filter history before swapping.
@@ -264,10 +266,13 @@ ooa_status OOA_CALL render_file(ooa_io_core core, const char* path, const char* 
             fs::equivalent(dst.parent_path(), absolute_path(options.index_path).parent_path());
         const auto stage = outputs.stage(dst);
         ooa_pcm_cursor player(core, path, options, adjacent ? &outputs : nullptr);
+        const auto& format = player.info();
+        if (format.frame_count_known &&
+            (start > format.frame_count || (count != OOA_IO_ALL_FRAMES && count > format.frame_count - start)))
+            fail(OOA_INVALID_ARGUMENT, "render_file", "range beyond EOF");
         if (player.truehd) {
             if (start) player.truehd->seek(start, nullptr, nullptr, [&] { player.source_id.verify(player.path); });
         } else player.playback->skip_to(start);
-        const auto& format = player.info();
         std::vector<uint32_t> roles;
         if (format.layout != OOA_BINAURAL)
             for (uint32_t i = 0; i < format.channels; ++i) roles.push_back(format.speakers[i].role);

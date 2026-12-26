@@ -87,7 +87,7 @@ lib.render_file("film.mkv", "excerpt.wav", stream=2, layout="5.1",
 
 `seek(sample=N, cancel=callback)` 在预卷过程中同步调用无参数回调。返回真会以 `OOA_IO_CANCELLED` 结束，Python 回调异常原样传回。阻塞的文件读取可能推迟下一次检查。每个游标在工作线程串行使用，多个游标可并行。输入文件在游标存续期间应保持不变，跳转时会复核文件身份。
 
-`ooa.Error.diagnostic` 给出操作阶段、消息和可用的字节位置。解复用位置指向容器读取处，解码和渲染位置按所选基本流计算。核心给出诊断时还提供 `core_stage`、`detail` 和已知的 `bit`。消费过程中遇到错误，后续读取保留这次错误，成功跳转可重新读取。
+`ooa.Error.diagnostic` 给出操作阶段、消息和可用的字节位置。解复用位置指向容器读取处。MP4 中的 JOC 探测与解码报告文件字节位置。Matroska 中的 JOC 按所选音轨重组后的基本流计算。核心给出诊断时还提供 `core_stage`、`detail` 和已知的 `bit`。消费过程中遇到错误，后续读取保留这次错误，成功跳转可重新读取。
 
 `render_file` 独立打开输入。`start_sample` 默认为 0，`frame_count` 省略时导出到末尾。指定长度时必须完整读到该区间。目标为新建的浮点 WAVE，临时文件写完后在目标目录通过硬链接发布。目标已存在、文件系统缺少硬链接能力或输出范围越界时，调用失败并清理临时文件。
 

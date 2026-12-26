@@ -96,7 +96,9 @@ inline void probe(const std::filesystem::path &path, const ooa_io_probe_config &
     }
     auto audio = eac3_audio(std::move(input), stream);
     const auto info = cli::first_programmes(audio.mov(), [&](cli::Packet &packet) { return audio.read_demuxed(packet); },
-                                            [](ooa_status code, const char *error, std::optional<uint64_t> offset) {
+                                            [&](ooa_status code, const char *error, std::optional<uint64_t> offset) {
+                                                if (audio.mov() && offset)
+                                                    *offset += audio.stream().packets.front().offset;
                                                 fail(code, "first_access_unit", error, offset);
                                             });
     if (config.programme_known && config.programme >= info.independent_substreams)

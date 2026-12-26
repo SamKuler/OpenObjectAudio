@@ -240,6 +240,41 @@ class FileTests(unittest.TestCase):
             self.assertEqual((audio.stream, audio.programme, audio.frame_count), (1, 1, 3017))
             self.drain(audio, interval(ref, LEAD + 127, LEAD + 3144))
 
+    def test_mp4_first_access_unit_error_uses_file_offset(self):
+        path = self.work / "bad-first.m4a"
+        for start in (None, 0):
+            data, offset = movie(self.units, [1536] * len(self.units), b"ec-3", ec3_specific_box(self.units),
+                                 scale=48000, channels=5, movie_scale=48000, edits=[], start=start)
+            damaged = bytearray(data)
+            damaged[offset] ^= 1
+            path.write_bytes(damaged)
+            with self.assertRaises(ooa.Error) as probe:
+                lib.probe(path, stream=1)
+            with self.assertRaises(ooa.Error) as opening:
+                lib.open(path, stream=1, layout="5.1")
+            for error in (probe.exception, opening.exception):
+                self.assertEqual(error.diagnostic["byte"], offset)
+
+    def test_known_movie_bounds_precede_decoder_preroll(self):
+        # A bad final AU must only matter if the requested range is valid.
+        for edits in ([], [(768, 1536)], [(73, -1), (768, 1536)]):
+            data, pos = movie(self.units, [AU] * len(self.units), b"ec-3", ec3_specific_box(self.units),
+                              scale=48000, channels=5, movie_scale=48000, edits=edits)
+            damaged = bytearray(data)
+            damaged[pos + sum(map(len, self.units[:-1]))] ^= 1
+            path = self.work / "tail.mp4"
+            path.write_bytes(damaged)
+            with lib.open(path, layout="2.0") as audio:
+                end = audio.frame_count
+                with self.assertRaises(ooa.Error) as seek:
+                    audio.seek(sample=end + 1)
+                self.assertEqual(seek.exception.status_name, "invalid_argument")
+                self.assertEqual(audio.read(1).start_sample, 0)
+            with self.assertRaises(ooa.Error) as export:
+                lib.render_file(path, self.work / "too-long.wav", layout="2.0", start_sample=end - 1, frame_count=2)
+            self.assertEqual(export.exception.status_name, "invalid_argument")
+            self.assertFalse((self.work / "too-long.wav").exists())
+
     def test_mp4_edits_cannot_hide_broken_input(self):
         path = self.work / "bad.mp4"
         data, pos = movie(self.units, [1536] * len(self.units), b"ec-3", ec3_specific_box(self.units),
