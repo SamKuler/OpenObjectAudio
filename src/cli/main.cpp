@@ -1101,8 +1101,9 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "mpegh_fd_hoa_vectors", "ac4_grouped_channels", "ac4_embedded",
                                   "mpegh_fd_hoa_huffman", "ac4_oamd_width", "mpegh_fd_hoa_codebook",
                                   "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction", "dts_uhd_sync",
-                                  "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments"};
-    static_assert(std::size(names) == OOA_CAP_TRUEHD_SEGMENTS + 1);
+                                  "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments",
+                                  "mpegh_fd_fdp"};
+    static_assert(std::size(names) == OOA_CAP_MPEGH_FD_FDP + 1);
     object features;
     json::array unrecognized;
     value native_profile, truehd_profile;
@@ -1262,6 +1263,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_seek", dts_seek_supported(api, false)},
                      {"dts_uhd_binaural_seek", dts_seek_supported(api, true)},
                      {"truehd_binaural_seek", supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONEABLE)},
+                     {"truehd_binaural_head_poses", api.abi_minor >= 106 && api.truehd_add_head_pose &&
+                          supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONE_HEAD_POSES)},
                      {"abi_major", api.abi_major},
                      {"abi_minor", api.abi_minor},
                      {"library_version", version},

@@ -123,7 +123,8 @@ if(OOA_BUILD_MPEGH_FD)
         message(FATAL_ERROR "MPEG-H FD requires OOA_KISSFFT_PREFIX")
     endif()
     include(cmake/OOAAacTables.cmake)
-    ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp src/mpegh/oam.cpp src/mpegh/interaction.cpp)
+    ooa_stream_module(mpegh_fd src/mpegh/fd.cpp src/mpegh/cpe.cpp src/mpegh/oam.cpp src/mpegh/interaction.cpp
+        src/mpegh/downmix.cpp)
     target_link_libraries(ooa_mpegh_fd PUBLIC ooa_mhas PRIVATE kissfft::kissfft-double)
     target_link_libraries(ooa_streams_command PRIVATE ooa_mpegh_fd)
     target_compile_definitions(ooa_streams_command PRIVATE OOA_HAVE_MPEGH_FD)
@@ -470,6 +471,8 @@ if(BUILD_TESTING)
             "${PROJECT_SOURCE_DIR}/tests/mpegh_windows.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_bed COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_bed.py" $<TARGET_FILE:ooa_streams>)
+        add_test(NAME ooa.mpegh_downmix COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_downmix.py" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_spread_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_spread.py" cli $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_oam COMMAND "${Python3_EXECUTABLE}" -B

@@ -24,7 +24,11 @@ class FdDecoder {
 public:
     enum class Mode { stereo, bed, objects, spread, hoa, hoa_first_order, hoa_directions,
                       hoa_vectors, hoa_directions_vectors };
-    explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {}) : mode_(mode), mae_(mae) {}
+    // downmix_layout selects a coded bed downmix matrix by its CICP target
+    // layout. Only the passive 5.1 to stereo matrix is executed.
+    explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
+                       std::optional<unsigned> downmix_layout = {})
+        : mode_(mode), mae_(mae), downmix_layout_(downmix_layout) {}
     [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
@@ -39,6 +43,10 @@ public:
         return oam_ ? oam_->ramps() : std::span<const ObjectRamp>{};
     }
     [[nodiscard]] unsigned cicp_layout() const noexcept { return layout_; }
+    // Applied downmix: its ID, the source layout and the input-major gains.
+    [[nodiscard]] std::optional<unsigned> downmix_id() const noexcept { return downmix_id_; }
+    [[nodiscard]] std::span<const std::uint32_t> downmix_sources() const noexcept { return sources_; }
+    [[nodiscard]] std::span<const float> downmix_gains() const noexcept { return gains_; }
     [[nodiscard]] std::span<const std::uint32_t> cicp_speakers() const noexcept { return indices_; }
     [[nodiscard]] std::span<const SpeakerRole> speakers() const noexcept { return speakers_; }
     [[nodiscard]] unsigned channels() const noexcept {
@@ -55,10 +63,15 @@ public:
 
 private:
     std::string_view set_config(Bytes bytes, const MpeghEvent&);
+    std::string_view set_downmix(Bytes bytes, const MpeghConfig&, std::vector<std::uint32_t>& indices,
+                                 std::vector<SpeakerRole>& roles);
     FdResult frame(Bytes bytes, const MpeghEvent&);
     MpeghStream stream_;
     Mode mode_;
     std::optional<InteractionOptions> mae_;
+    std::optional<unsigned> downmix_layout_, downmix_id_;
+    std::vector<std::uint32_t> sources_;
+    std::vector<float> gains_, mixed_;
     bool awaiting_scene_{};
     unsigned profile_level_{};
     std::optional<Interaction> interaction_;

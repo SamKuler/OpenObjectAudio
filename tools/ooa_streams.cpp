@@ -1767,8 +1767,9 @@ const char* mpegh_speaker(SpeakerRole role) {
 
 void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
                   mpegh::FdDecoder::Mode mode, std::optional<mpegh::InteractionOptions> mae,
-                  std::uint64_t preroll, bool movie_time, std::ostream& summary) {
-    mpegh::FdDecoder decoder(mode, mae);
+                  std::optional<unsigned> downmix_layout, std::uint64_t preroll, bool movie_time,
+                  std::ostream& summary) {
+    mpegh::FdDecoder decoder(mode, mae, downmix_layout);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     const auto consume = [&](mpegh::FdResult result, std::uint64_t offset) {
@@ -1840,7 +1841,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     }
     const auto profile = decoder.accepts_hoa() ? "mpegh_hoa_fd"
                        : decoder.object_count() ? "mpegh_oam_fd"
-                       : decoder.cicp_layout() == 2 ? "mpegh_stereo_fd" : "mpegh_bed_fd";
+                       : decoder.cicp_layout() == 2 && !decoder.downmix_id() ? "mpegh_stereo_fd" : "mpegh_bed_fd";
     summary << R"({"profile":")" << profile << R"(","sample_rate":48000,"channels":)" << decoder.channels();
     if (decoder.object_count())
         summary << R"(,"bed_channels":)" << decoder.speakers().size()
@@ -1850,6 +1851,24 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
         const auto preset = decoder.interaction()->preset_id();
         if (mae->downmix_id) summary << R"(,"mae_downmix_id":)" << *mae->downmix_id;
         summary << R"(,"mae_preset_id":)" << (preset ? std::to_string(*preset) : "null");
+    }
+    if (const auto id = decoder.downmix_id()) {
+        // Input-major rows: the gains of each source speaker into L and R.
+        const auto sources = decoder.downmix_sources();
+        const auto gains = decoder.downmix_gains();
+        const auto outputs = gains.size() / sources.size();
+        summary << R"(,"downmix_id":)" << *id << R"(,"downmix_source_speakers":[)";
+        for (std::size_t i = 0; i < sources.size(); ++i) summary << (i ? "," : "") << sources[i];
+        summary << R"(],"downmix_matrix":[)";
+        const auto precision = summary.precision(9);
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            summary << (i ? ",[" : "[");
+            for (std::size_t o = 0; o < outputs; ++o)
+                summary << (o ? "," : "") << gains[i * outputs + o];
+            summary << ']';
+        }
+        summary.precision(precision);
+        summary << ']';
     }
     if (decoder.accepts_hoa())
         summary << R"(,"hoa_order":)" << decoder.hoa_order() << R"(,"hoa_normalization":"n3d")";
@@ -2305,9 +2324,12 @@ constexpr const char* usage =
     "    channel groups in the main layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout 2] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
+#ifdef OOA_HAVE_MPEGH_FDP
+    "    Frequency-domain prediction enabled (local tables).\n"
+#endif
 #ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
     "    HOA vector codebooks enabled (NbitsQ=4).\n"
 #endif
@@ -2321,6 +2343,7 @@ constexpr const char* usage =
 #endif
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
     "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
+    "    mpegh-fd --downmix-layout 2 executes the coded passive 5.1 to stereo bed downmix matrix.\n"
 #endif
     "ooa streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
@@ -2488,7 +2511,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool xll = format == "dts-xll" || loro;
     const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || xll));
     std::optional<std::uint64_t> preroll;
-    std::optional<unsigned> downmix_id;
+    std::optional<unsigned> downmix_id, downmix_layout;
     std::optional<bool> movie_time;
     const bool pack_uhd = packing && format == "dts-uhd";
     const bool pack_core = packing && format == "dts-compatible";
@@ -2508,7 +2531,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool resync = unpacking && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
     if (resync) --argc; // All remaining options take a value.
     const auto is_option = [](std::string_view arg) {
-        return arg == "--timeline" || arg == "--downmix-id" || arg == "--preroll" || arg == "--coded-stream" ||
+        return arg == "--timeline" || arg == "--downmix-id" || arg == "--downmix-layout" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--external" || arg == "--external-presentation" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
@@ -2745,6 +2768,11 @@ int ooa_streams_main(int argc, char** argv) {
             std::cerr << "expected an MPEG-H downmix ID in 0..127\n";
             return 2;
         }
+        if (fd && format == "mpegh-fd" && !downmix_layout && std::string_view(argv[i]) == "--downmix-layout") {
+            if (parse_count(argv[i + 1], downmix_layout) && *downmix_layout == 2) continue;
+            std::cerr << "expected the MPEG-H downmix target layout 2\n";
+            return 2;
+        }
         if (decoding && !preroll && std::string_view(argv[i]) == "--preroll") {
             if (parse_count(argv[i + 1], preroll)) continue;
             std::cerr << "expected a non-negative preroll access unit count\n";
@@ -2801,7 +2829,8 @@ int ooa_streams_main(int argc, char** argv) {
             const auto mode = format == "mpegh-hoa" ? hoa
                             : format == "mpegh-oam-spread" ? Mode::spread
                             : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
-            decode_mpegh(argv[3], stream, output, mode, mae, preroll.value_or(0), movie_time.value_or(false), summary);
+            decode_mpegh(argv[3], stream, output, mode, mae, downmix_layout, preroll.value_or(0),
+                         movie_time.value_or(false), summary);
 #endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf && format == "ac4-mix") {

@@ -27,6 +27,7 @@ constexpr auto usage =
     "  [--profile NAME] [--assume-au-offset]\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
     "  --target binaural accepts --filters oar-ambient|oar-direct|oar-reverberant\n"
+    "  and --head-poses FILE: lines of 'frame w x y z', frames before container edits\n"
 #endif
 #endif
     "  [--interval FRAMES] [--max-checkpoints N]\n"
@@ -50,6 +51,7 @@ struct Options {
     std::size_t limit{128};
     std::optional<unsigned> stream, segment;
     const char* ranges{};
+    const char* poses{};
 };
 
 Options parse(int argc, char** argv) {
@@ -86,11 +88,16 @@ Options parse(int argc, char** argv) {
         } else if (key == "--interval") opt.interval = number<u64>(value);
         else if (key == "--max-checkpoints") opt.limit = number<std::size_t>(value);
         else if (key == "--ranges" && !opt.ranges) opt.ranges = argv[i];
+        else if (key == "--head-poses" && !opt.poses) {
+            opt.poses = argv[i];
+            config.required_flags |= OOA_TRUEHD_CLONE_HEAD_POSES;
+        }
         else if (key == "--segment" && !opt.segment) opt.segment = number<unsigned>(value);
         else if (key == "--stream" && !opt.stream) opt.stream = number<unsigned>(value);
         else throw std::invalid_argument(usage);
     }
     if (!selected || !opt.ranges) throw std::invalid_argument(usage);
+    if (opt.poses && config.layout != OOA_BINAURAL) throw std::invalid_argument("--head-poses requires --target binaural");
     if (config.presentation < OOA_TRUEHD_FOURTH) config.required_flags = OOA_TRUEHD_NATIVE_RATES;
     return opt;
 }
@@ -168,10 +175,28 @@ class Track {
             throw std::runtime_error("FBA random read failed");
     }
 
+    // The whole trajectory precedes the first AU, on the decoded frame clock.
+    void queue_poses(const char* path) {
+        std::ifstream lines(path);
+        if (!lines) throw std::runtime_error("cannot open head poses");
+        for (std::string line; std::getline(lines, line);) {
+            std::istringstream row(line);
+            ooa_head_pose pose{sizeof(pose)};
+            std::string frame, extra;
+            if (!(row >> frame)) continue;
+            pose.sample = number<std::int64_t>(frame);
+            if (!(row >> pose.w >> pose.x >> pose.y >> pose.z) || row >> extra)
+                throw std::invalid_argument("expected frame w x y z");
+            index_.add_head_pose(pose);
+        }
+        if (lines.bad()) throw std::runtime_error("head pose read failed");
+    }
+
 public:
     Track(const char* path, const Options& options)
         : input_(path, std::ios::binary), index_(options.config, options.interval, options.limit) {
         if (!input_) throw std::runtime_error("cannot open input");
+        if (options.poses) queue_poses(options.poses);
         if (options.stream || options.segment || TruehdContainer::recognizes(input_)) {
             TruehdContainer demux(path, options.stream, options.segment);
             map_packets(demux);

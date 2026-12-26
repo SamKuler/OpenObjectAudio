@@ -1811,6 +1811,9 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(metadata["features"], features)
         with self.assertRaises(build_sdk.BuildError):
             package(enabled=[])
+        # Local FDP coefficient tables are refused like the local HOA tables.
+        with self.assertRaisesRegex(build_sdk.BuildError, "mpegh_fd_fdp uses local-only tables"):
+            package(enabled=[*features, "mpegh_fd_fdp"])
         for key in ("MPEGH_AAC", "kissfft"):
             with self.subTest(missing=key), self.assertRaises(build_sdk.BuildError):
                 package({k: v for k, v in dependencies.items() if k != key})
@@ -1907,6 +1910,7 @@ class PackageTests(unittest.TestCase):
                         {"abi": {"major": 1, "minor": 89}, "features": [*vector, "mpegh_fd_hoa_huffman"]},
                         {"abi": {"major": 1, "minor": 90}, "features": [*vector, "mpegh_fd_hoa_codebook"]},
                         {"abi": {"major": 1, "minor": 91}, "features": [*vector, "mpegh_fd_hoa_spatial_prediction"]},
+                        {"abi": abi87, "features": [*vector, "mpegh_fd_fdp"]},
                         {"abi": abi78, "features": higher}, {"abi": abi82, "features": spatial},
                         {"abi": abi77, "features": spatial}, {"abi": abi78, "features": spatial[:-1]},
                         {"abi": abi78, "features": [*interactive, "mpegh_fd_mae_downmix"]},
@@ -2409,6 +2413,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["mpegh_fd_hoa_spatial_prediction"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_huffman"])
         self.assertFalse(local["features"]["mpegh_fd_hoa_codebook"])
+        self.assertFalse(local["features"]["mpegh_fd_fdp"])
         self.assertEqual(local["features"], other["features"])
         self.assertEqual(local["library_abi"], other["library_abi"])
         self.assertEqual(local["library_version"], other["library_version"])

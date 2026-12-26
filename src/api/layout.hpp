@@ -320,7 +320,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(truehd_feed_create), OOA_FIELD_END(truehd_feed_destroy), OOA_FIELD_END(truehd_feed_initialize),
     OOA_FIELD_END(truehd_feed_schedule), OOA_FIELD_END(truehd_feed_finish), OOA_FIELD_END(truehd_feed_next_request),
     OOA_FIELD_END(truehd_feed_deliver), OOA_FIELD_END(truehd_feed_fail), OOA_FIELD_END(truehd_feed_cancel),
-    OOA_FIELD_END(truehd_feed_drop_from), OOA_FIELD_END(truehd_feed_next_unit), OOA_FIELD_END(truehd_feed_info))
+    OOA_FIELD_END(truehd_feed_drop_from), OOA_FIELD_END(truehd_feed_next_unit), OOA_FIELD_END(truehd_feed_info),
+    OOA_FIELD_END(truehd_add_head_pose))
 OOA_LAYOUT(ooa_truehd_feed_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(window), OOA_FIELD_END(max_attempts),
     OOA_FIELD_END(max_segment_bytes))

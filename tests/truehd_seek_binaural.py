@@ -1,16 +1,128 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare restored TrueHD headphone ranges with a continuous 7.1.4-to-ear render."""
+"""Compare restored TrueHD headphone ranges with a continuous 7.1.4-to-ear render.
+--library adds scene API references for pre-scheduled head motion."""
+import argparse
+import math
+from pathlib import Path
+import struct
 import sys
+import tempfile
 import unittest
 
-from truehd_fourth import THREE, evolution, fourth, minor
+from truehd_eight import pack
+from truehd_fourth import THREE, evolution, fourth, minor, plain_block
+from truehd_probe import unit
 from truehd_render import points, timeline
 from truehd_render_binaural import EARS, FILTERS, speaker_sweep
 from truehd_render_clock import FRAMES, WRAP, stream
 from truehd_seek import SeekCase
 
 
+def turn(yaw, pitch=0.0):
+    """Turn left by yaw, then raise the gaze by pitch (radians)."""
+    cy, sy, cp, sp = math.cos(yaw / 2), math.sin(yaw / 2), math.cos(pitch / 2), math.sin(pitch / 2)
+    return (cy * cp, cy * sp, sy * sp, sy * cp)
+
+
+def pulses(role, units):
+    """A unit impulse at the first sample of every AU after the first, on one snapped object."""
+    silence = (0, 0, 0)
+    data = fourth(THREE, 0, values=silence, steps=(14,) * 3, extra=evolution(points(role, snap=True), 0))
+    raw = ''.join(f'{x+128:08b}' for i in range(40) for x in (0, 96 if i == 0 else 0, 0))
+    parts = [plain_block([0] * n) for n in (2, 6, 8)] + [pack('0' + raw + '1')]
+    for i in range(1, units):
+        data += unit(b'', parts, input_timing=40 * (i - 1))
+    return data
+
+
+def level(pcm, begin, end):
+    """Left over right ear energy in dB for frames [begin, end)."""
+    rows = list(EARS.iter_unpack(pcm[begin * EARS.size:end * EARS.size]))
+    left, right = (sum(row[ear] ** 2 for row in rows) for ear in (0, 1))
+    return 10 * math.log10(left / right)
+
+
 class BinauralSeekTests(SeekCase):
+    library = None
+
+    def poses_file(self, tmp, poses):
+        path = Path(tmp) / 'poses.txt'
+        path.write_text(''.join(f'{f} {w!r} {x!r} {y!r} {z!r}\n' for f, (w, x, y, z) in poses), encoding='ascii')
+        return str(path)
+
+    def test_head_motion_between_keyframes(self):
+        # Impulses every 40 frames on L at +30 degrees. The head holds still
+        # until frame 1200, then turns left by 60 degrees until frame 6000,
+        # so the source passes the front at frame 3600. Reads restore from
+        # snapshots before and inside the turn.
+        data = pulses('L', 150)
+        poses = [(0, turn(0)), (1200, turn(0)), (6000, turn(math.pi / 3))]
+        with tempfile.TemporaryDirectory() as tmp:
+            options = ('--target', 'binaural', '--filters', 'oar-direct', '--head-poses', self.poses_file(tmp, poses))
+            pcm, stats = self.invoke(data, '0 6000', *options)
+            self.assertEqual(stats['frames'], 6000)
+            fixed, _ = self.invoke(data, '0 6000', '--target', 'binaural', '--filters', 'oar-direct')
+            # liboar defers turns of one degree and less. At frame 1280 the
+            # head is exactly one degree around, so the first 256-sample
+            # block to turn ends at frame 1536.
+            split = 1280 * EARS.size
+            self.assertTrue(pcm[:split] == fixed[:split])
+            self.assertFalse(pcm[split:split + 256 * EARS.size] == fixed[split:split + 256 * EARS.size])
+            start, middle, end = level(pcm, 256, 768), level(pcm, 3344, 3856), level(pcm, 5544, 6000)
+            self.assertGreater(start, 3)
+            self.assertLess(end, -3)
+            self.assertLess(abs(middle), min(start, -end) / 4)
+            self.assertAlmostEqual(level(fixed, 3344, 3856), start, delta=0.5)
+            cuts = [(5999, 1), (3400, 400), (1000, 300), (0, 6000), (4999, 642), (3400, 400)]
+            stats = self.check_ranges(data, pcm, 2, cuts, *options, '--interval', '800', '--max-checkpoints', '5')
+            self.assertLessEqual(stats['checkpoints'], 5)
+
+    def test_head_motion_scene_reference(self):
+        # The library's scene renderer with the same keyframes on the bed
+        # clock from frame 0, in a single call per filter set.
+        if self.library is None:
+            self.skipTest('scene API reference needs --library')
+        sweep, planes = speaker_sweep()
+        count = len(planes[0])
+        poses = [(f, turn(1.2 * math.sin(f / 97), 0.5 * math.sin(f / 151))) for f in range(0, count + 400, 96)]
+        with self.library.renderer('7.1.4', sample_rate=48000) as bed:
+            speakers = bed.speakers
+        ids = tuple(range(1, len(speakers) + 1))
+        element = ooa.scene.Element(1, 'direct_speakers', ids, speakers)
+        scene = ooa.scene.SceneFrame(0, 48000, 0, count, (None, None), ids, planes, (element,))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.poses_file(tmp, poses)
+            for name in FILTERS:
+                with self.subTest(filters=name):
+                    with self.library.renderer('binaural', sample_rate=48000, binaural_filters=name) as renderer:
+                        for f, pose in poses:
+                            renderer.add_head_pose(f, pose)
+                        block = renderer.process(scene)
+                        tail = renderer.drain()
+                        expected = b''.join(EARS.pack(*row) for row in zip(
+                            *((a + b)[255:255 + count] for a, b in zip(block.planes, tail.planes))))
+                    options = ('--target', 'binaural', '--filters', name, '--head-poses', path)
+                    self.check_ranges(sweep, expected, 2, [(0, count), (517, 300), (40, 1), (839, 1)],
+                                      *options, '--interval', '200')
+
+    def test_head_pose_options(self):
+        data = timeline()
+        with tempfile.TemporaryDirectory() as tmp:
+            good = self.poses_file(tmp, [(0, turn(0)), (300, turn(1))])
+            for options in [('--target', '5.1', '--head-poses', good),
+                            ('--presentation', '3', '--head-poses', good)]:
+                with self.subTest(options=options):
+                    self.invoke(data, '0 1', *options, reject=True)
+            for poses in ([(10, turn(0)), (9, turn(1))], [(0, (0.5, 0, 0, 0))]):
+                with self.subTest(poses=poses):
+                    self.invoke(data, '0 1', '--target', 'binaural', '--head-poses', self.poses_file(tmp, poses),
+                                reject=True)
+            broken = Path(tmp) / 'broken.txt'
+            for row in ('0 1 0 0', 'invalid 1 0 0 0', '9223372036854775808 1 0 0 0'):
+                with self.subTest(row=row):
+                    broken.write_text(f'0 1 0 0 0\n{row}\n', encoding='ascii')
+                    self.invoke(data, '0 1', '--target', 'binaural', '--head-poses', str(broken), reject=True)
+
     def test_delayed_output_and_short_final_au(self):
         data = timeline()
         pcm = self.render(data, 'binaural', '--filters', 'oar-ambient')
@@ -81,6 +193,17 @@ class BinauralSeekTests(SeekCase):
 
 
 if __name__ == '__main__':
-    BinauralSeekTests.seek = sys.argv.pop(1)
-    BinauralSeekTests.exe = sys.argv.pop(1)
-    unittest.main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('seek')
+    parser.add_argument('renderer')
+    parser.add_argument('--library', type=Path)
+    args, remaining = parser.parse_known_args()
+    BinauralSeekTests.seek = args.seek
+    BinauralSeekTests.exe = args.renderer
+    if args.library:
+        from python_wrapper_tests import preload_sanitizer
+        preload_sanitizer(str(args.library))
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
+        import ooa.scene
+        BinauralSeekTests.library = ooa.Library(args.library)
+    unittest.main(argv=[sys.argv[0], *remaining])

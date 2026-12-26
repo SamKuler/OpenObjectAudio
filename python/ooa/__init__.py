@@ -54,7 +54,8 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_presentation", "ac4_playback", "mpegh_fd_hoa_variable", "mpegh_fd_hoa_vectors",
             "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
             "ac4_oamd_width", "mpegh_fd_hoa_codebook", "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction",
-            "dts_uhd_sync", "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments"]
+            "dts_uhd_sync", "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments",
+            "mpegh_fd_fdp"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -75,7 +76,8 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_hoa_vectors": 87, "ac4_grouped_channels": 88, "ac4_embedded": 89,
                  "mpegh_fd_hoa_huffman": 89, "ac4_oamd_width": 90, "mpegh_fd_hoa_codebook": 90,
                  "ac4_oamd_anchors": 91, "mpegh_fd_hoa_spatial_prediction": 91, "dts_uhd_sync": 99,
-                 "ac4_direct_lfe": 102, "ac4_direct_substreams": 103, "truehd_segments": 104}
+                 "ac4_direct_lfe": 102, "ac4_direct_substreams": 103, "truehd_segments": 104,
+                 "mpegh_fd_fdp": 105}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -315,7 +317,8 @@ TABLE = [
     ("truehd_feed_cancel", (I32, P, U64), 104),
     ("truehd_feed_drop_from", (I32, P, U64), 104),
     ("truehd_feed_next_unit", (I32, P, P), 104),
-    ("truehd_feed_info", (I32, P, P), 104)]
+    ("truehd_feed_info", (I32, P, P), 104),
+    ("truehd_add_head_pose", (I32, P, P), 106)]
 
 
 class Table(C.Structure):
@@ -1143,7 +1146,8 @@ class Library:
         With mpegh_fd_hoa_huffman (ABI 1.89) it also accepts NbitsQ=6..15.
         With mpegh_fd_hoa_codebook (ABI 1.90) it accepts supported NbitsQ=4 codebooks.
         Directional signals support full-band spatial prediction with
-        mpegh_fd_hoa_spatial_prediction (ABI 1.91).
+        mpegh_fd_hoa_spatial_prediction (ABI 1.91). Frequency-domain prediction
+        requires local tables, reported by mpegh_fd_fdp since ABI 1.105.
         Add mae=True to bed or objects mode for interactive groups, switches
         and presets (ABI 1.77). With MAE,
         positions=True enables object offsets and downmix_id selects the preset

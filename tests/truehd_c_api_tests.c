@@ -2,6 +2,7 @@
 // C11 host. truehd_c_api.py supplies the fixtures in a private working directory.
 #include <ooa/ooa.h>
 
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -387,6 +388,167 @@ static void headphone_preroll(void) {
     api.truehd_destroy(reader);
 }
 
+#if OOA_ABI_MINOR >= 106
+typedef struct {
+    float* pcm; /* Interleaved ears, including the delay and the filter tail. */
+    size_t frames;
+    int64_t first;
+} ears;
+
+static uint8_t* load_all(const char* name, size_t* size) {
+    FILE* file = fopen(name, "rb");
+    CHECK(file && fseek(file, 0, SEEK_END) == 0);
+    const long length = ftell(file);
+    CHECK(length > 0 && fseek(file, 0, SEEK_SET) == 0);
+    uint8_t* data = malloc((size_t)length);
+    CHECK(data && fread(data, 1, (size_t)length, file) == (size_t)length && fclose(file) == 0);
+    *size = (size_t)length;
+    return data;
+}
+
+static void append_ears(ears* out, const ooa_truehd_block* b) {
+    CHECK(b->channels == 2 && b->delay_samples == delay);
+    if (!out->frames) out->first = b->output_sample;
+    CHECK(b->output_sample == out->first + (int64_t)out->frames);
+    out->pcm = realloc(out->pcm, (out->frames + b->frames) * 2 * sizeof(float));
+    CHECK(out->pcm);
+    for (uint32_t i = 0; i < b->frames; ++i)
+        for (unsigned ch = 0; ch < 2; ++ch) out->pcm[2 * (out->frames + i) + ch] = b->planes[ch][i];
+    out->frames += b->frames;
+}
+
+/* Push the remaining input and drain. Clone once the output reaches fork. */
+static ears drive(ooa_truehd_reader* reader, const uint8_t* data, size_t size, size_t fork, ooa_truehd_reader** copy,
+                  size_t* resume) {
+    ears out = {0};
+    ooa_truehd_block b = INIT(ooa_truehd_block);
+    for (size_t pos = 0; pos < size;) {
+        uint32_t used;
+        const uint32_t n = (uint32_t)(size - pos < 4096 ? size - pos : 4096);
+        const ooa_status status = api.truehd_push(reader, data + pos, n, &used, &b);
+        CHECK(status == OOA_OK || status == OOA_NEED_INPUT);
+        pos += used;
+        if (status == OOA_OK) {
+            append_ears(&out, &b);
+            if (copy && !*copy && out.frames >= fork) {
+                CHECK(api.truehd_clone(reader, 31, copy) == OOA_OK && *copy);
+                *resume = pos;
+            }
+        }
+    }
+    for (ooa_status status; (status = api.truehd_finish(reader, &b)) != OOA_END;) {
+        CHECK(status == OOA_OK && b.filter_tail);
+        append_ears(&out, &b);
+    }
+    return out;
+}
+
+static ooa_head_pose yaw(int64_t sample, double angle) {
+    ooa_head_pose p = INIT(ooa_head_pose);
+    p.sample = sample;
+    p.w = cos(angle / 2);
+    p.z = sin(angle / 2);
+    return p;
+}
+
+static void headphone_motion(void) {
+    size_t size;
+    uint8_t* data = load_all("history.thd", &size);
+    ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_BINAURAL);
+    c.binaural_filters = "oar-direct";
+    /* The restart clock of the first AU, from a separate fixed-head reader. */
+    ooa_truehd_reader* fixed = create(c, OOA_OK);
+    const ears reference = drive(fixed, data, size, 0, NULL, NULL);
+    api.truehd_destroy(fixed);
+    const int64_t origin = reference.first;
+
+    /* Keyframes every 1001 samples on the bed clock, turning up to 80 degrees. */
+    c.required_flags = OOA_TRUEHD_CLONE_HEAD_POSES;
+    ooa_truehd_reader* moving = create(c, OOA_OK);
+    ooa_head_pose bad = yaw(origin, 0.3);
+    bad.reserved = 1;
+    CHECK(api.truehd_add_head_pose(moving, &bad) == OOA_INVALID_ARGUMENT);
+    bad = yaw(origin, 0.3);
+    bad.w = 2;
+    CHECK(api.truehd_add_head_pose(moving, &bad) == OOA_INVALID_ARGUMENT);
+    CHECK(api.truehd_add_head_pose(moving, NULL) == OOA_INVALID_ARGUMENT);
+    CHECK(api.truehd_add_head_pose(NULL, &bad) == OOA_INVALID_ARGUMENT);
+    for (int i = 0; i <= 9; ++i) {
+        const ooa_head_pose p = yaw(origin + 1001 * i, 1.4 * sin(i * 0.8));
+        CHECK(api.truehd_add_head_pose(moving, &p) == OOA_OK);
+    }
+    const ooa_head_pose early = yaw(origin + 1000, 0);
+    CHECK(api.truehd_add_head_pose(moving, &early) == OOA_INVALID_ARGUMENT);
+    ooa_truehd_reader* branch = NULL;
+    size_t resume = 0;
+    const ears turned = drive(moving, data, size, 3000, &branch, &resume);
+    CHECK(turned.first == origin && turned.frames == reference.frames);
+    CHECK(memcmp(turned.pcm, reference.pcm, 2 * delay * sizeof(float)) == 0);
+    double moved = 0;
+    for (size_t i = 0; i < 2 * turned.frames; ++i) {
+        const double d = turned.pcm[i] - reference.pcm[i];
+        moved = d * d > moved ? d * d : moved;
+    }
+    CHECK(moved > 1e-8);
+    /* A snapshot after several keyframes continues the same rotations. */
+    CHECK(branch && resume < size);
+    const ears tail = drive(branch, data + resume, size - resume, 0, NULL, NULL);
+    CHECK(tail.first >= origin && tail.first + (int64_t)tail.frames == origin + (int64_t)turned.frames);
+    const size_t skip = (size_t)(tail.first - origin);
+    CHECK(memcmp(tail.pcm, turned.pcm + 2 * skip, tail.frames * 2 * sizeof(float)) == 0);
+    ooa_head_pose late = yaw(origin + 99999, 0);
+    CHECK(api.truehd_add_head_pose(branch, &late) == OOA_INVALID_STATE);
+    api.truehd_destroy(branch);
+
+    /* Reset discards the poses: the stream renders as with a fixed head. */
+    CHECK(api.truehd_reset(moving, 32) == OOA_OK);
+    const ears again = drive(moving, data, size, 0, NULL, NULL);
+    CHECK(again.frames == reference.frames && memcmp(again.pcm, reference.pcm, again.frames * 2 * sizeof(float)) == 0);
+    api.truehd_destroy(moving);
+
+    /* Identity keyframes leave the fixed-head output unchanged. */
+    ooa_truehd_reader* still = create(c, OOA_OK);
+    for (int i = 0; i < 3; ++i) {
+        const ooa_head_pose p = yaw(origin + 4000 * i, 0);
+        CHECK(api.truehd_add_head_pose(still, &p) == OOA_OK);
+    }
+    const ears level = drive(still, data, size, 0, NULL, NULL);
+    CHECK(level.frames == reference.frames && memcmp(level.pcm, reference.pcm, level.frames * 2 * sizeof(float)) == 0);
+    api.truehd_destroy(still);
+
+    /* Without the new flag a reader with poses keeps the old clone refusal. */
+    c.required_flags = OOA_TRUEHD_CLONEABLE;
+    ooa_truehd_reader* plain = create(c, OOA_OK);
+    ooa_truehd_reader* refused = (ooa_truehd_reader*)1;
+    CHECK(api.truehd_clone(plain, 33, &refused) == OOA_OK && refused);
+    api.truehd_destroy(refused);
+    const ooa_head_pose p = yaw(origin, 0.5);
+    CHECK(api.truehd_add_head_pose(plain, &p) == OOA_OK);
+    refused = (ooa_truehd_reader*)1;
+    CHECK(api.truehd_clone(plain, 34, &refused) == OOA_UNSUPPORTED && !refused);
+    api.truehd_destroy(plain);
+
+    /* Only binaural readers turn with the head. */
+    c.required_flags = OOA_TRUEHD_CLONE_HEAD_POSES;
+    c.layout = OOA_7_1_4;
+    c.binaural_filters = NULL;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.required_flags = 0;
+    ooa_truehd_reader* speakers = create(c, OOA_OK);
+    CHECK(api.truehd_add_head_pose(speakers, &p) == OOA_UNSUPPORTED);
+    api.truehd_destroy(speakers);
+    ooa_truehd_reader* signals = create(config(OOA_TRUEHD_FOURTH, OOA_TRUEHD_SIGNALS), OOA_OK);
+    CHECK(api.truehd_add_head_pose(signals, &p) == OOA_UNSUPPORTED);
+    api.truehd_destroy(signals);
+    free(reference.pcm);
+    free(turned.pcm);
+    free(tail.pcm);
+    free(again.pcm);
+    free(level.pcm);
+    free(data);
+}
+#endif
+
 int main(void) {
     CHECK(ooa_get_api(1, 7, sizeof(api), &api) == OOA_OK && api.written_size >= sizeof(api));
     CHECK(api.truehd_create && api.truehd_destroy && api.truehd_push && api.truehd_finish &&
@@ -427,5 +589,13 @@ int main(void) {
         headphone_preroll();
         headphone_history();
     } else create(config(OOA_TRUEHD_FOURTH, OOA_BINAURAL), OOA_UNSUPPORTED);
+#if OOA_ABI_MINOR >= 106
+    /* ABI 1.106 hosts on older libraries see neither the entry nor the flag. */
+    const unsigned motion = api.abi_minor >= 106 &&
+        api.written_size >= offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose) &&
+        api.truehd_add_head_pose;
+    if (motion) CHECK(supported(OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONE_HEAD_POSES) == ears);
+    if (motion && ears) headphone_motion();
+#endif
     return 0;
 }

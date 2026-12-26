@@ -289,4 +289,5 @@ ooa_status OOA_CALL truehd_finish(ooa_truehd_reader*, ooa_truehd_block*) noexcep
 ooa_status OOA_CALL truehd_reset(ooa_truehd_reader*, uint64_t) noexcept;
 ooa_status OOA_CALL truehd_clone(const ooa_truehd_reader*, uint64_t, ooa_truehd_reader**) noexcept;
 ooa_status OOA_CALL truehd_diagnostic(const ooa_truehd_reader*, ooa_diagnostic*) noexcept;
+ooa_status OOA_CALL truehd_add_head_pose(ooa_truehd_reader*, const ooa_head_pose*) noexcept;
 } // namespace host

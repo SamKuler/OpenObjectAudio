@@ -927,6 +927,52 @@ static void prediction(unsigned enabled) {
     api.mpegh_destroy(reader);
 }
 
+#if OOA_ABI_MINOR >= 105
+/* The FDP capability matches the decoder: a supported build decodes a
+   flagged dependent long window, another stops at fdp_data_present. */
+static void fdp(unsigned enabled) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_FDP};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 105) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported <= enabled);
+    const unsigned supported = info.supported;
+    q.required_flags = 1;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) return;
+
+    /* LIMITS[0..1] from fixtures/mpegh_fdp_vectors.py on the stereo
+       configuration of stream[]. AU 1 sets fdp_data_present on both channels. */
+    static const uint8_t first[] = {
+        0x88, 0x56, 0x1b, 0x81, 0xff, 0xfc, 0xf3, 0xfd, 0x00, 0x00, 0x76, 0x2c, 0x67, 0x96, 0x0f, 0xfa, 0x0f, 0xc5,
+        0x7b, 0xfd, 0x02, 0x25, 0x5a, 0x30, 0x3f, 0xfe, 0xd0, 0x00, 0x01, 0x70, 0x98, 0x01, 0xce, 0xb2, 0x3d, 0x49,
+        0xa2, 0x10, 0xf4, 0x6e, 0xc8,
+    };
+    static const uint8_t second[] = {
+        0x08, 0x56, 0x2b, 0x1c, 0x80, 0x7f, 0xa0, 0x00, 0x0f, 0xc4, 0x76, 0x9d, 0x8f, 0x8d, 0x6c, 0xfe, 0xc8, 0x38,
+        0xf4, 0x25, 0x18, 0xbc, 0x1f, 0xff, 0x68, 0x00, 0x00, 0xe6, 0x6e, 0x60, 0xe7, 0xbf, 0xa0,
+    };
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT,
+                          .raw_config = stream + 3, .raw_config_bytes = 7};
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    push(reader, first, sizeof(first), &b, OOA_OK, sizeof(first));
+    CHECK(b.access_unit == 0 && b.frames == 1024);
+    if (supported) {
+        push(reader, second, sizeof(second), &b, OOA_OK, sizeof(second));
+        CHECK(b.access_unit == 1 && b.frames == 1024);
+    } else {
+        push(reader, second, sizeof(second), &b, OOA_UNSUPPORTED, 0);
+        ooa_diagnostic d = {.struct_size = sizeof(d)};
+        CHECK(api.mpegh_diagnostic(reader, &d) == OOA_OK && d.status == OOA_UNSUPPORTED);
+        CHECK(d.au_known && d.access_unit == 1 && d.message && !strcmp(d.message, "unsupported MPEG-H FDP"));
+    }
+    api.mpegh_destroy(reader);
+}
+#endif
+
 static void hoa_directions(unsigned enabled) {
     ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_HOA_DIRECTIONS};
     ooa_capability_info info = {.struct_size = sizeof(info)};
@@ -1314,6 +1360,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 87
     hoa_vectors(enabled);
+#endif
+#if OOA_ABI_MINOR >= 105
+    fdp(enabled);
 #endif
 #if OOA_ABI_MINOR >= 77
     mae(enabled);

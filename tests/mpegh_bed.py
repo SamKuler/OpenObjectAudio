@@ -20,18 +20,18 @@ def mhas(cfg, *aus):
     return SYNC + packet(1, cfg) + b''.join(packet(2, au) for au in aus)
 
 
-def track(cicp, bare):
+def track(cicp, bare, *, extensions=''):
     if bare:
         # The hidden AU supplies a full overlap on each channel. mhaC
         # supplies the configuration, so the embedded copy can be omitted.
-        cfg = config(cicp, preroll=True)
+        cfg = config(cicp, preroll=True, extensions=extensions)
         mhac = box(b'mhaC', bytes([1, cfg[0], cicp, 0, len(cfg)]) + cfg)
         first = audio_bits(cicp, 0)
         roll = roll_extension(prior=align('10' + first))
         samples = [align('1' + roll + first), align('00' + audio_bits(cicp, 1))]
         return samples, [N, N], mhac, reference(cicp, preroll=True)
     first, second = frames(cicp)
-    samples = [SYNC + packet(1, config(cicp)) + TRIM + packet(2, first),
+    samples = [SYNC + packet(1, config(cicp, extensions=extensions)) + TRIM + packet(2, first),
                packet(17, b'\x80\x4f') + packet(2, second)]
     return samples, [N - 96, N - 79], b'', reference(cicp)[96:-79]
 

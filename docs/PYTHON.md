@@ -192,6 +192,7 @@ def play_segments(library, init, segments, write_pcm):
 | 1.102 | `ac4_direct_lfe` |
 | 1.103 | `ac4_direct_substreams` |
 | 1.104 | [`truehd_segments`](#truehd-分段供给) |
+| 1.105 | `mpegh_fd_fdp` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。[TrueHD 读取器](#truehd-解码与渲染)可直接交付源信号或渲染后的 PCM。本地文件的跳转与索引见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 

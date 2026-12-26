@@ -39,7 +39,7 @@ def flexible(*entries, precise=False):
     return data
 
 
-def config(indices, *, preset=None, level=13, layout=None, group=None):
+def config(indices, *, preset=None, level=13, layout=None, group=None, extensions=''):
     count = len(indices) - 1
     if layout is None:
         layout = ('01' + f'{count:05b}' + ''.join(f'{s:07b}' for s in indices)
@@ -49,7 +49,7 @@ def config(indices, *, preset=None, level=13, layout=None, group=None):
     elements = f'{count:04b}' if count < 15 else '1111' + f'{count-15:08b}'
     ids = ''.join('10' if s == 3 else '000000' for s in indices)
     return align(f'{level:08b}' '00011' '001' '00' + layout + '00000' '000' +
-                 f'{count:05b}' + override + elements + '0' + ids + '0')
+                 f'{count:05b}' + override + elements + '0' + ids + ('1' + extensions if extensions else '0'))
 
 
 def au(indices, dependent):

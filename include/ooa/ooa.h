@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 104u
+#define OOA_ABI_MINOR 106u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -283,7 +283,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
           OOA_UNSUPPORTED (before 1.103): rely on one substream per group.
           No new flag; an LFE still needs OOA_CAP_AC4_DIRECT_LFE. */
        OOA_CAP_AC4_DIRECT_SUBSTREAMS,
-       OOA_CAP_TRUEHD_SEGMENTS }; /* ABI 1.104, zero flags, independent of rendering. */
+       OOA_CAP_TRUEHD_SEGMENTS, /* ABI 1.104, zero flags, independent of rendering. */
+       /* ABI 1.105. Optional local tables for frequency-domain prediction. */
+       OOA_CAP_MPEGH_FD_FDP };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1698,8 +1700,10 @@ enum { OOA_TRUEHD_SIGNALS = 0 };
    The default remains 48 kHz with a maximum of 40 frames per AU.
    Set OOA_TRUEHD_CLONEABLE on OOA_CAP_TRUEHD_BINAURAL and truehd_create
    to retain filter history for state recovery. Older libraries return
-   OOA_UNSUPPORTED for these flags. */
-enum { OOA_TRUEHD_NATIVE_RATES = 1u, OOA_TRUEHD_CLONEABLE = 2u };
+   OOA_UNSUPPORTED for these flags. ABI 1.106: OOA_TRUEHD_CLONE_HEAD_POSES
+   on the same query and on truehd_create also retains head turns and
+   pending poses (truehd_add_head_pose); it implies OOA_TRUEHD_CLONEABLE. */
+enum { OOA_TRUEHD_NATIVE_RATES = 1u, OOA_TRUEHD_CLONEABLE = 2u, OOA_TRUEHD_CLONE_HEAD_POSES = 4u };
 enum { OOA_TRUEHD_MAX_AU_FRAMES = 160 };
 typedef struct {
     uint32_t struct_size, required_flags, presentation, layout;
@@ -2015,6 +2019,10 @@ typedef struct {
    transitions back to common windows with distinct previous slopes.
    OOA_CAP_MPEGH_FD_PREDICTION (1.83) covers bitstream-selected stereo
    prediction in channel pairs. Query with zero flags.
+   OOA_CAP_MPEGH_FD_FDP (1.105) reports a build with the local FDP
+   tables. Dependent long windows with fdp_data_present then decode in
+   every mode. Without it they fail with OOA_UNSUPPORTED. Query with zero
+   flags. Libraries before 1.105 do not report this.
    ABI 1.70. Query OOA_CAP_MPEGH_FD_BED with zero flags. Set
    OOA_MPEGH_FD_BED on creation for one CICP loudspeaker group with
    SCE, CPE and LFE elements. The default remains a single stereo pair.
@@ -3012,6 +3020,18 @@ typedef struct {
     ooa_status(OOA_CALL* truehd_feed_drop_from)(ooa_truehd_feed*, uint64_t segment);
     ooa_status(OOA_CALL* truehd_feed_next_unit)(ooa_truehd_feed*, ooa_truehd_feed_unit*);
     ooa_status(OOA_CALL* truehd_feed_info)(const ooa_truehd_feed*, ooa_truehd_feed_info*);
+    /* ABI 1.106. Worker-serial. Adds a head pose to a TrueHD reader for
+       OOA_BINAURAL, with the semantics of renderer_add_head_pose. sample is
+       on the rendered 7.1.4 bed's clock: a block's output_sample minus its
+       delay_samples, the unwrapped restart clock. The 255-sample filter
+       delay is already accounted for. truehd_reset discards the poses and
+       truehd_clone copies them. A reader with poses since creation or reset
+       clones only with OOA_TRUEHD_CLONE_HEAD_POSES, else OOA_UNSUPPORTED.
+       A bad quaternion, an earlier sample than the last one's or a nonzero
+       reserved field returns OOA_INVALID_ARGUMENT and keeps the trajectory;
+       other layouts return OOA_UNSUPPORTED. After finish OOA_INVALID_STATE,
+       after a stream error that error until reset. */
+    ooa_status(OOA_CALL* truehd_add_head_pose)(ooa_truehd_reader*, const ooa_head_pose*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

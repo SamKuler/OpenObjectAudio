@@ -114,6 +114,7 @@ CMake 按[固定摘要](../third_party/mpegh-aac/pinned.json)核对来自 libxaa
 | 1.89 | `mpegh_fd_hoa_huffman` | `OOA_CAP_MPEGH_FD_HOA_HUFFMAN` | [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，沿用向量模式，需本地码表 |
 | 1.90 | `mpegh_fd_hoa_codebook` | `OOA_CAP_MPEGH_FD_HOA_CODEBOOK` | [码本量化向量](formats/mpegh-main.md#码本量化向量)，沿用向量模式，需本地 ROM，码本 0 另需方向表 |
 | 1.91 | `mpegh_fd_hoa_spatial_prediction` | `OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION` | [全带空间预测](formats/mpegh-main.md#全带空间预测)，随本地方向表启用 |
+| 1.105 | `mpegh_fd_fdp` | `OOA_CAP_MPEGH_FD_FDP` | [频域预测](formats/mpegh-main.md#频域预测)，随本地系数表启用，各模式的相依长窗均按码流使用 |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 
@@ -123,7 +124,7 @@ CMake 按[固定摘要](../third_party/mpegh-aac/pinned.json)核对来自 libxaa
 
 对象模式下，`ooa_mpegh_block` 的容量须覆盖 ABI 1.71 的 `object_updates`。交错 PCM 的前 `channels - object_count` 路为声床，随后是各对象的干声。OAM 更新中的 `signal_index` 从零开始索引这组 PCM。要得到目标扬声器的混音，需另行渲染。详见 [MPEG-H 的 C 接口](HOST_API.md#mpeg-h-的-c-接口)。
 
-需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。验证 Huffman 标量向量时按[码表说明](../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)指定 `-DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c`。验证[向量码本](../third_party/mpegh-hoa/README.md#向量码本)时指定 `-DOOA_MPEGH_HOA_CODEBOOK=/path/to/impeghd_hoa_rom.c`。[频域预测](formats/mpegh-main.md#频域预测)按[系数表说明](../third_party/mpegh-fdp/README.md)指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。四项独立配置，构建时校验来源摘要和表内容，运行时读取编译进库的表。常规 `build_sdk.py` 清空四个选项。打包工具只接受该流程生成且与构建报告一致的 SDK，并按能力名检查本地 HOA 表。FDP 暂无能力编号，启用它的独立 CMake 构建用于本地和 [CI 联合回归](#可选编解码表联合回归)。
+需要验证方向型 HOA 时，按[节点表说明](../third_party/mpegh-hoa/README.md)将原始文件放在源码树外，直接配置 CMake 并指定 `-DOOA_MPEGH_HOA_NODES=/path/to/900.txt`。验证 Huffman 标量向量时按[码表说明](../third_party/mpegh-hoa/README.md#标量向量-huffman-码表)指定 `-DOOA_MPEGH_HOA_HUFFMAN=/path/to/impeghd_hoa_rom.c`。验证[向量码本](../third_party/mpegh-hoa/README.md#向量码本)时指定 `-DOOA_MPEGH_HOA_CODEBOOK=/path/to/impeghd_hoa_rom.c`。[频域预测](formats/mpegh-main.md#频域预测)按[系数表说明](../third_party/mpegh-fdp/README.md)指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。四项独立配置，构建时校验来源摘要和表内容，运行时读取编译进库的表。常规 `build_sdk.py` 清空四个选项。打包工具只接受该流程生成且与构建报告一致的 SDK，并按能力名拒绝本地 HOA 表和 FDP 系数表。启用这些表的独立 CMake 构建用于本地和 [CI 联合回归](#可选编解码表联合回归)。在同一构建目录中以 `-DOOA_MPEGH_FDP=` 关闭系数表并重新编译后，C、Python 与 `ooa capabilities` 都报告 `mpegh_fd_fdp` 不可用。
 
 ### AC-4 ASF
 

@@ -164,6 +164,9 @@ static void test_prefix(void) {
                            offsetof(ooa_api_v1, truehd_feed_next_unit) + sizeof(api.truehd_feed_next_unit),
                            offsetof(ooa_api_v1, truehd_feed_info) + sizeof(api.truehd_feed_info),
 #endif
+#if OOA_ABI_MINOR >= 106
+                           offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -218,6 +221,10 @@ static void test_prefix(void) {
             if (ends[i] >= offsetof(ooa_api_v1, dts_uhd_recover_sync))
                 CHECK(copied.dts_uhd_find_sync == api.dts_uhd_find_sync);
 #endif
+#if OOA_ABI_MINOR >= 106
+            if (ends[i] >= offsetof(ooa_api_v1, truehd_add_head_pose))
+                CHECK(copied.truehd_feed_info == api.truehd_feed_info);
+#endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }
     }
@@ -258,7 +265,9 @@ static void test_prefix(void) {
     query.struct_size = offsetof(ooa_capability_query, required_flags);
     memset(&info, 0xbf, sizeof(info));
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
-#if OOA_ABI_MINOR >= 104
+#if OOA_ABI_MINOR >= 105
+    const uint32_t last_feature = OOA_CAP_MPEGH_FD_FDP;
+#elif OOA_ABI_MINOR >= 104
     const uint32_t last_feature = OOA_CAP_TRUEHD_SEGMENTS;
 #elif OOA_ABI_MINOR >= 103
     const uint32_t last_feature = OOA_CAP_AC4_DIRECT_SUBSTREAMS;
