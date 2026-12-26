@@ -438,6 +438,110 @@ class Ac4Scene(unittest.TestCase):
                         for plane, value in zip(rendered.planes, row):
                             self.assertAlmostEqual(plane[i], phase*value, delta=2e-8)
 
+                self.check_bed_arrays(blocks, layout)
+
+    def check_bed_arrays(self, blocks, layout):
+        # Register in reverse order. Each role's members must remain in
+        # preset order across flag changes and the decoder's final drain.
+        stereo = layout == '2.0'
+        names = (('front_left', 'front_right') if stereo else
+                 ('front_left', 'front_right', 'centre', 'lfe', 'surround_left', 'surround_right',
+                  'top_front_left', 'top_front_right', 'top_rear_left', 'top_rear_right'))
+        a, b = ('front_left', 'front_right') if stereo else ('centre', 'top_front_left')
+        calibration = {b: (.8, .6), a: (2/3, 1/3, 2/3)}
+        members = tuple((name, 0) for name in names) + ((a, 1), (a, 2), (b, 1))
+        options = dict(layout=layout, oamd_advance_samples=17)
+        baseline = list(render_objects(library, blocks, **options))
+        outputs = list(render_objects(library, blocks, bed_arrays=calibration, **options))
+        self.assertEqual(len(outputs), len(blocks))
+        for source, plain, out in zip(blocks, baseline, outputs):
+            self.assertEqual((out.start_sample, out.sample_count, out.members, len(out.planes)),
+                             (source.start_sample, source.frames, members, len(members)))
+            if not source.distribute_bed_channels:
+                self.assertEqual(out.planes[:len(names)], plain.planes)
+                self.assertFalse(any(any(p) for p in out.planes[len(names):]))
+                continue
+            # Stereo R also carries a dynamic point. In 5.1.4 only the
+            # front of Tsl's two equal-power destinations has an array.
+            for ch, name in enumerate(names):
+                if name not in calibration:
+                    self.assertEqual(out.planes[ch], plain.planes[ch])
+            for i, (lfe, centre, top, right) in enumerate(zip(*(source.pcm[ch::4] for ch in range(4)))):
+                phase = min(1, (source.start_sample + i + 17 - 8) / 513)
+                c = centre * 10**(-6/20)
+                if stereo:
+                    left, folded = c*math.sqrt(.5) + .5*top, c*math.sqrt(.5)
+                    row = (left*2/3, .8*folded + right, left/3, left*2/3, .6*folded)
+                else:
+                    upper = math.sqrt(.5)*top
+                    row = (0, right, c*2/3, lfe, 0, 0, .8*upper, 0, upper, 0, c/3, c*2/3, .6*upper)
+                for plane, value in zip(out.planes, row):
+                    self.assertAlmostEqual(plane[i], phase*value, delta=2e-8)
+
+    def test_bed_arrays_keep_signed_isf_on_primary(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_distributed_beds') and caps['oamd_render'] and caps['isf']):
+            self.skipTest('requires distributed beds and ISF')
+        from dataclasses import replace
+        from fixtures.ac4_direct import ISF_CONTINUE, assigned, bed_code, isf_config, updates
+
+        # Two bed channels, then an SR3100 assignment split across two lanes.
+        counts, roles = (2, 2, 2), (bed_code(0), isf_config(0), ISF_CONTINUE)
+        unit = assigned(0, counts, roles, oamd=updates(counts, roles, True, distribute=True))
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True,
+                                allow_distributed_beds=True) as reader:
+            block, = reader.decode([unit])
+        isolated = block.pcm[:]
+        for i in range(block.frames):
+            isolated[6*i] = isolated[6*i+1] = 0
+        isf, = render_objects(library, [replace(block, pcm=isolated)], layout='2.0')
+        arrays = {'front_left': (0, 1), 'front_right': (0, 1)}
+        out, = render_objects(library, [block], layout='2.0', bed_arrays=arrays)
+        self.assertEqual(out.planes[:2], isf.planes)
+        self.assertTrue(all(any(plane) for plane in out.planes))
+        for ch, level in enumerate((10**(-6/20), 1)):
+            for t, x in enumerate(block.pcm[ch::6]):
+                phase = min(1, max(0, (t-6)/513))
+                self.assertAlmostEqual(out.planes[2+ch][t], x*level*phase, delta=2e-8)
+
+    def test_bed_array_configuration(self):
+        block, = decode(frame(1, 0, oamd=metadata((0, 0, [LEFT]))))
+        for name, weights in (('lfe', (.8, .6)), ('rear_left', (.8, .6)), ('front_left', (1,)),
+                              ('front_left', (1, 1)), ('front_left', (-.8, .6)), ('front_left', (math.nan, 1))):
+            with self.subTest(name=name, weights=weights), self.assertRaises(ValueError):
+                next(render_objects(library, [block], layout='5.1', bed_arrays={name: weights}))
+
+    def test_bed_array_float32_limits(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_distributed_beds') and caps.get('ac4_direct_slots') and caps['oamd_render']):
+            self.skipTest('requires distributed direct beds and native routing')
+        from ac4_precision import point
+        from fixtures.ac4_adaptive import timing
+        from fixtures.ac4_direct import DYNAMIC, assigned, bed_code
+
+        # Distributed L/R at unity and a point on R. Edit the owned PCM
+        # after the ramp so each native bus is finite before array mixing.
+        md = [(0b1110, 4)] + timing(7, (0, 1)) + [(2, 3)]*2 + point(62, 0, 0)
+        unit = assigned(0, (2, 1), (bed_code(0), DYNAMIC), oamd=bits(md))
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True,
+                                allow_distributed_beds=True) as reader:
+            block, = reader.decode([unit])
+
+        def mix(bed, dynamic, weights):
+            block.pcm[-2], block.pcm[-1] = bed, dynamic
+            out, = render_objects(library, [block], layout='2.0', bed_arrays={'front_right': weights})
+            return out
+
+        # Opposite signs cancel without clipping either input.
+        result = mix(2e38, -2e38, (.8, .6))
+        self.assertAlmostEqual(result.planes[1][-1] / 2e38, -.2)
+        self.assertAlmostEqual(result.planes[2][-1] / 2e38, .6)
+        with self.assertRaises(OverflowError):
+            mix(2e38, 2e38, (.8, .6))
+        # The calibration tolerance admits a gain just above one.
+        with self.assertRaises(OverflowError):
+            mix(float.fromhex('0x1.fffffep127'), 0, (0, 1.0000005))
+
     def test_direct_fold_uses_same_bed_only(self):
         caps = library.capabilities()
         if not (caps.get('ac4_direct_slots') and caps['oamd_render']):
@@ -513,6 +617,60 @@ class Ac4Scene(unittest.TestCase):
             self.assertNotEqual(decoded[0][1].planes, decoded[7][1].planes)
             wanted = [decoded[program][i] for i, program in enumerate(selections)]
             self.assertEqual(list(render_playback(library, intervals, layout=layout)), wanted)
+
+    def test_bed_arrays_across_fragmented_program_switches(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_distributed_beds') and caps['oamd_render'] and caps.get('ac4_playback')
+                and caps.get('ac4_ajoc_slots') and caps.get('ac4_hfr')):
+            self.skipTest('requires fragmented A-JOC playback with bed assignments')
+        from ac4_group_timing import DMX_GROUP, UMX_DMX, UP, properties
+        from fixtures.ac4_adaptive import bed_code, timing
+        from fixtures.ac4_group_timing import packet
+        from fixtures.ac4_hfr import _source
+        from fixtures.ac4_presentations import multiplex
+        from ooa.ac4_scene import render_playback
+
+        # Shared Core audio. ID 0 starts a 1536-sample fade while ID 7
+        # plays at full level. Reverse directory order between the two
+        # slices of each AU, splitting both OAMD and the audio size field.
+        def slices(seq, marked):
+            schedule = timing(17, (1, 2)) if marked else timing(13, (0, 0))
+            md = bits([(0, 1)] + (schedule if not seq else timing(0)))
+            dmx = DMX_GROUP + ([(2, 3)]*2 if not seq else [])
+            up = UMX_DMX + (properties(UP) if not seq else [])
+            unit = packet(seq, up, dmx=dmx, dmx_assignment=bed_code(0), oamd=md, index=9, toc_distribute=marked)
+            sync, compat, pres, meta, desc, audio, (p, m, a) = _source(unit, 9, dmx_assignment_bits=6)
+            yield sync, compat, pres, meta, desc, audio, (p, m[:1], a[:1])
+            yield 0, compat, 0, 0, desc, 0, (b'', m[1:], a[1:])
+
+        chosen = (7, 0, 7, 0, 7)
+        units = []
+        for n in range(len(chosen)):
+            for i, parts in enumerate(zip(slices(n, True), slices(n, False))):
+                units.append(multiplex(2*n+i, 12, parts, fractions=(2, 2), order=(i, 1-i), shared_audio=True))
+        raw = b''.join(units)
+        mode = dict(ajoc='adaptive_core', hfr=True, bind_slots=True, allow_distributed_beds=True)
+        with library.ac4_reader(presentation_id=0, **mode) as reader:
+            sources = list(reader.decode([raw]))
+        self.assertEqual(len(sources), len(chosen))
+        weights = {'front_left': [.8, .6]}
+        with library.ac4_playback({0: mode, 7: mode}) as playback:
+            intervals = playback.decode(raw[i:i+7] for i in range(0, len(raw), 7))
+            streamed = render_playback(library, intervals, layout='2.0', bed_arrays=weights)
+            for program, source in zip(chosen, sources):
+                playback.select(program)
+                out = next(streamed)
+                weights['front_left'][0] = 0  # The playing layout retains its initial calibration.
+                self.assertEqual(out.members, (('front_left', 0), ('front_right', 0), ('front_left', 1)))
+                self.assertEqual((out.start_sample, out.sample_count), (source.start_sample, 800))
+                self.assertEqual(any(out.planes[2]), program == 0)
+                for i, (left, right) in enumerate(zip(source.pcm[::2], source.pcm[1::2])):
+                    t = source.start_sample + i
+                    phase = min(1, max(0, (t-48)/1537)) if program == 0 else float(t >= 13)
+                    row = (.8*left, right, .6*left) if program == 0 else (left, right, 0)
+                    for plane, value in zip(out.planes, row):
+                        self.assertAlmostEqual(plane[i], phase*value, delta=2e-8)
+            self.assertIsNone(next(streamed, None))
 
     def test_live_mixed_clocks(self):
         caps = library.capabilities()

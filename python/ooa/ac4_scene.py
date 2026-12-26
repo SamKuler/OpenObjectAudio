@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from array import array
 from collections import deque
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing
 import ctypes as C
 from dataclasses import astuple, dataclass, replace
 from itertools import chain, groupby
-from typing import Iterable, Iterator
+from math import hypot, isclose, isfinite
+from typing import Iterable, Iterator, Mapping, Sequence
 
 from . import CapabilityError, Error, FEATURES, OK, unsigned
 from .ac4 import Ac4Block, Ac4Interval, Anchor, ObjectUpdate, Width, Zone
 from .render import LAYOUTS, RenderedBlock, Renderer
 from .scene import ELEMENT_KINDS, AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, SlotStruct, Update
 
+_BED = ELEMENT_KINDS.index("oamd_bed")
 _DYNAMIC = ELEMENT_KINDS.index("oamd_dynamic")
 
 
@@ -127,13 +129,13 @@ _UPPER_LABELS = {
 }
 
 
-def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: int) -> SceneFrame:
+def _scene(block: Ac4Block, sends, ramps: dict[int, _Ramp], begin: int, end: int) -> SceneFrame:
     at = block.start_sample + begin
     planes, elements = {}, []
     n = block.channels
     for index, ramp in ramps.items():
         # Use the native DirectSpeakers gain interpolator for every route.
-        for ch, speaker in enumerate(speakers):
+        for ch, speaker in sends[index]:
             last = ramp.target[ch]
             first = ramp.start[ch] if at < ramp.end else last
             if not first and not last:
@@ -160,6 +162,60 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
             elements.append(Element(index + 1 + ch*n, "adm_direct_speaker", (signal,), (), route))
     return SceneFrame(block.epoch, block.sample_rate, at, end - begin, (0, end - begin),
                       tuple(planes), tuple(planes.values()), tuple(elements))
+
+
+@dataclass(frozen=True)
+class Ac4ArrayBlock(RenderedBlock):
+    """One (logical speaker name, zero-based member number) per physical output."""
+
+    members: tuple[tuple[str, int], ...] = ()
+
+
+class _BedArrays:
+    def __init__(self, speakers, arrays: Mapping[str, Sequence[float]]):
+        if set(arrays) - {s.name for _, s in speakers if s.name != "lfe"}:
+            raise ValueError("AC-4 bed arrays require full-range roles in the output layout")
+        self.gains = {}
+        members = [(speaker.name, 0) for _, speaker in speakers]
+        for ch, speaker in speakers:
+            if speaker.name not in arrays:
+                continue
+            weights = tuple(arrays[speaker.name])
+            if len(weights) < 2 or min(weights) < 0 or not isclose(hypot(*weights), 1, rel_tol=1e-6):
+                raise ValueError("each AC-4 bed array requires at least two nonnegative unit-power gains")
+            self.gains[ch] = weights
+            members.extend((speaker.name, i) for i in range(1, len(weights)))
+        self.members = tuple(members)
+        self.single = tuple((ch, s) for ch, s in speakers if ch not in self.gains)
+        self.multiple = tuple((ch, s) for ch, s in speakers if ch in self.gains)
+
+    def sends(self, slots, speakers):
+        # Separate the sends before mixing. A point or ISF on the same
+        # logical output must reach only its primary speaker.
+        primary = tuple(self.single if s.kind == _BED else speakers for s in slots)
+        distributed = tuple(self.multiple if s.kind == _BED else () for s in slots)
+        return primary, distributed
+
+    @staticmethod
+    def _plane(samples):
+        # Each native bus is finite. Narrowing the calibrated mix to
+        # float32 can still overflow even when the Python sum is finite.
+        plane = array("f", samples)
+        if not all(map(isfinite, plane)):
+            raise OverflowError("AC-4 bed array output exceeds the float32 range")
+        return plane
+
+    def output(self, block, planes, beds):
+        outputs = list(planes)
+        for ch, gains in self.gains.items():
+            if not beds:
+                outputs.extend(array("f", [0]) * block.frames for _ in gains[1:])
+                continue
+            signal = beds[ch]
+            outputs[ch] = self._plane(x + gains[0] * y for x, y in zip(planes[ch], signal))
+            for gain in gains[1:]:
+                outputs.append(self._plane(gain * y for y in signal))
+        return Ac4ArrayBlock(block.start_sample, (0, block.frames), tuple(outputs), members=self.members)
 
 
 def _object_windows(blocks: Iterable[Ac4Block], advance: int) -> Iterator[Ac4Block]:
@@ -198,15 +254,18 @@ def _object_windows(blocks: Iterable[Ac4Block], advance: int) -> Iterator[Ac4Blo
 
 
 def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
-                   screen: Ac4Screen | None = None, oamd_advance_samples: int = 0) -> Iterator[RenderedBlock]:
+                   screen: Ac4Screen | None = None, oamd_advance_samples: int = 0,
+                   bed_arrays: Mapping[str, Sequence[float]] | None = None) -> Iterator[RenderedBlock]:
     """Render consecutive AC-4 AUs with bound OAMD.
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
     object mode with ajoc="objects", "wet", "adaptive" or "adaptive_core".
     In either case, bind_slots=True selects native bed and ISF routing
     for the chosen output signals. ISF requires the corresponding matrix.
-    With allow_distributed_beds=True, each logical speaker in a named
-    preset has one member, so the bed uses the same per-slot gains.
+    With allow_distributed_beds=True, use bed_arrays to assign nonnegative
+    unit-power amplitude vectors to full-range output names. Only marked
+    beds use these arrays. Ac4ArrayBlock.members identifies each output,
+    with primary speakers first and extra members in layout order.
     Enable bind_divergence on the reader for horizontal divergence and
     speaker zones, or bind_width for extent as well. With bind_anchors,
     screen placement precedes panning and disables snap for screen-anchored
@@ -236,9 +295,14 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     anchors = library._capability(FEATURES.index("ac4_oamd_anchors")).supported
     playback_screen = (_Screen(screen.origin_x, screen.origin_z, screen.width_ratio, screen.height_ratio)
                        if screen is not None else None)
-    legacy = nullcontext() if zones else library.renderer(
-        layout, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric")
-    with legacy as panner, library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch) as renderer:
+    with ExitStack() as stack:
+        panner = None if zones else stack.enter_context(library.renderer(
+            layout, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric"))
+        renderer = stack.enter_context(library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch))
+        speakers = tuple(enumerate(renderer.speakers))
+        standard = (speakers,) * first.channels
+        arrays = _BedArrays(speakers, bed_arrays) if bed_arrays else None
+        auxiliary = None
         for block in chain((first,), stream):
             if not anchors and any(u.screen_factor for u in block.object_updates):
                 raise CapabilityError("ac4_oamd_anchors")
@@ -249,6 +313,19 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
             if block is first or block.sequence_counter == 0:
                 ramps.clear()
                 routes = _static_routes(library, layout, block, renderer.speakers)
+            sends = standard
+            beds = None
+            if arrays and block.distribute_bed_channels:
+                if auxiliary is None:
+                    auxiliary = stack.enter_context(library.renderer(
+                        layout, sample_rate=block.sample_rate, epoch=block.epoch))
+                elif block.start_sample != auxiliary_end:
+                    # Only the auxiliary renderer has a clock gap. Both
+                    # paths keep using the same logical gain envelopes.
+                    auxiliary.reset(block.epoch)
+                auxiliary_end = block.start_sample + block.frames
+                sends, distributed = arrays.sends(block.slots, speakers)
+                beds = {ch: array("f") for ch in arrays.gains}
             planes = tuple(array("f") for _ in renderer.speakers)
             dynamic = (u for u in block.object_updates if u.signal_index not in routes)
             if panner is None:
@@ -259,9 +336,13 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
                 points = iter(targets)
 
             def append(begin, end):
-                part = renderer.process(_scene(block, renderer.speakers, ramps, begin, end))
+                part = renderer.process(_scene(block, sends, ramps, begin, end))
                 for dest, src in zip(planes, part.planes):
                     dest.extend(src)
+                if beds:
+                    part = auxiliary.process(_scene(block, distributed, ramps, begin, end))
+                    for ch, dest in beds.items():
+                        dest.extend(part.planes[ch])
 
             begin = 0
             for offset, group in groupby(block.object_updates, key=lambda update: update.sample_offset):
@@ -282,27 +363,37 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
                     ramps[u.signal_index] = _Ramp(t - 1, t + u.ramp_samples, start, target)
                 begin = max(0, at)
             append(begin, block.frames)
-            yield RenderedBlock(block.start_sample, (0, block.frames), planes)
+            if arrays:
+                yield arrays.output(block, planes, beds)
+            else:
+                yield RenderedBlock(block.start_sample, (0, block.frames), planes)
         renderer.drain()
+        if auxiliary is not None:
+            auxiliary.drain()
 
 
 def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
-                    screen: Ac4Screen | None = None) -> Iterator[RenderedBlock]:
+                    screen: Ac4Screen | None = None,
+                    bed_arrays: Mapping[str, Sequence[float]] | None = None) -> Iterator[RenderedBlock]:
     """Render every bound object program and yield the selected loudspeaker blocks.
 
     Pass consecutive intervals from one Ac4Playback epoch. Each presentation
     keeps its own ramps through switches. Output follows the selected program's
-    audio frame boundaries. Start a fresh iterator after reset.
+    audio frame boundaries. All programs use the same optional bed_arrays
+    and Ac4ArrayBlock.members as render_objects. Start a fresh iterator after reset.
     """
     stream = iter(intervals)
     first = next(stream, None)
     if first is None:
         return
+    if bed_arrays:
+        bed_arrays = {name: tuple(gains) for name, gains in bed_arrays.items()}
     with ExitStack() as stack:
         buses = {}
         for identifier in first.programs:
             queue = deque()
-            renderer = render_objects(library, iter(queue.popleft, None), layout=layout, screen=screen)
+            renderer = render_objects(library, iter(queue.popleft, None), layout=layout, screen=screen,
+                                      bed_arrays=bed_arrays)
             buses[identifier] = queue, stack.enter_context(closing(renderer))
 
         for interval in chain((first,), stream):

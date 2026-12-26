@@ -53,11 +53,38 @@ def peaks(library, path):
 
 `render_objects` 和 `render_playback` 按 `block.slots` 区分静态信号和动态点。渲染静态槽位（含槽位表中的独立 LFE）需要 `oamd_render`。原生入口 [`ac4_slot_gains`](../../src/api/native.cpp) 接收完整槽位表，返回指定静态信号在各扬声器上的单位增益向量。声床折叠只考虑同一 `bed_instance` 的角色。例如折叠到 5.1 时，同一声床的环绕与后环绕各乘 1/√2。若两对信号分属不同声床，则环绕保持单位增益，后环绕乘 1/√2。
 
-具名预设中，每个输出角色只有一只扬声器。`block.distribute_bed_channels` 为真时，声床沿用以 [TS 103 448 §5.2.5 表 6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=30) 为基础的路由矩阵。例如立体声的左、右声道各接收 1/√2 的中置信号。5.1.4 的左前上、左后上声道各接收 1/√2 的 Tsl 信号（表中的 Tl）。同一角色接入多只物理扬声器时，由宿主决定阵列内的增益分配。
+具名预设为每个输出角色提供一路逻辑声道。`block.distribute_bed_channels` 为真时，声床沿用以 [TS 103 448 §5.2.5 表 6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=30) 为基础的路由矩阵。例如立体声的左、右声道各接收 1/√2 的中置信号。5.1.4 的左前上、左后上声道各接收 1/√2 的 Tsl 信号（表中的 Tl）。同一角色接入多只物理扬声器时，可在[分布床阵列](#分布床阵列)中指定各成员增益。
 
 ISF 另需 `isf` 能力，按格式、环和环内序号取 [TS 103 190-2 附录 A.2.1 矩阵](../../src/renderers/oamd_isf.cpp)的一行。与输出标签精确匹配的布局有 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2` 和 `7.1.4`。其中 `5.1.2` 和 `7.1.2` 的高度扬声器位于侧上方。矩阵的 LFE 输出为零。缺少匹配矩阵时（如 `5.1.2-top-front`、`9.1.6`），渲染器在输出该段首块前抛出 `ooa.Error`（`unsupported`），即使同块还含动态点。
 
 静态信号的目标向量为 `T = gain × 单位增益向量`，停用时为零。`sample_offset`、`ramp_samples` 与动态点共用[逐样本过渡](#样本时钟与打断)。负系数使用反相的源 PCM 和正幅度包络，同一路的负系数共用一份反相样本，保留大于 1 的系数和相消关系。以下坐标、锚定、分区、吸附、发散和宽度只作用于动态点。
+
+### 分布床阵列
+
+[TS 103 190-2 §6.3.9.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184) 用分布标志允许声床对象分配到多个声道。阵列成员和校准系数由宿主提供。Python 的 `render_objects` 与 `render_playback` 采用以下 OOA 分配规则，C 入口 `ac4_slot_gains` 仍返回预设的逻辑路由矩阵。
+
+```python
+from ooa.ac4_scene import render_objects
+
+arrays = {"surround_right": (0.6, 0.8), "surround_left": (0.8, 0.6)}
+with library.ac4_reader(ajoc="adaptive", bind_slots=True, allow_distributed_beds=True) as reader:
+    for audio in render_objects(library, reader.decode(chunks), layout="5.1", bed_arrays=arrays):
+        for (role, member), plane in zip(audio.members, audio.planes):
+            consume(role, member, plane)
+```
+
+`bed_arrays` 的键使用预设中全频扬声器的 `Speaker.name`。每个值按成员编号给出至少两个非负线性幅度，向量的二范数须在 1 的相对误差 `1e-6` 内。零系数允许单独静音该成员的分布床信号。校准在迭代开始时确定，所有节目共用。省略该参数或传空映射时，渲染器沿用原有输出和单次混音。
+
+提供非空映射时，返回的 `Ac4ArrayBlock` 继承 `RenderedBlock`。`members[i]` 是平面 `planes[i]` 的 `(角色名, 成员编号)`。先按预设顺序列出各角色的 0 号主扬声器，再按同一角色顺序附加各阵列的 1、2、… 号成员。上例的前六路沿用 5.1 的顺序，随后是 `("surround_left", 1)` 和 `("surround_right", 1)`。映射插入顺序、分布标志和节目切换均保持这份通道表。
+
+对已配置的逻辑角色，令 `B` 为按原有折叠矩阵和逐样本增益求和后的声床贡献，`P` 为同一路上的动态对象和 ISF 贡献。当该块的 `distribute_bed_channels` 为真时，先分开混合两类信号，再用宿主增益 `gₖ` 分配声床。
+
+```text
+Y₀ = P + g₀ × B
+Yₖ = gₖ × B      (k ≥ 1)
+```
+
+该约定保持单独声床信号的各路数字功率之和。听音位置的声压还取决于物理布置、相位和房间响应。未配置的角色、LFE 与 LFE2 沿用原路由。分布标志关闭时，主扬声器接收原混音，附加平面静音。标志与解码 PCM 块同步，`oamd_advance_samples` 只移动带时刻的对象更新。跨块斜坡继续按原时间线插值，分布许可的切换在块边界直接生效。
 
 ## 坐标与增益
 
@@ -186,7 +213,7 @@ with library.ac4_reader(ajoc="adaptive") as reader:
 
 [发散测试](../../tests/ac4_divergence.py)覆盖居中、近墙限幅、吸附解除、分区、时间复用和上下混状态独立性。[分区测试](../../tests/ac4_zones.py)覆盖十四种布局、屏幕与环绕分配、等距吸附、单路静音边界和跨 AU 打断。另以同一组自适应 A-JOC 输入区分下混和上混的区域码，核对直接 LFE 通路。
 
-[混合场景测试](../../tests/ac4_scene.py)在 5.1 核对同床与跨床折叠，在 5.1.4 核对直接编码的点、床、LFE 交错排列和空更新帧，以及 A-JOC Full 的 17 路全频信号与独立 LFE。自适应 Core 另测等宽拼接时的路由重建和 QMF 预读。分布床向量在直接编码和自适应 Full 下交替切换标志，核对 2.0 与 5.1.4 的逐样本增益、跨帧渐变以及与标志清零时的 PCM 一致性。
+[混合场景测试](../../tests/ac4_scene.py)在 5.1 核对同床与跨床折叠，在 5.1.4 核对直接编码的点、床、LFE 交错排列和空更新帧，以及 A-JOC Full 的 17 路全频信号与独立 LFE。自适应 Core 另测等宽拼接时的路由重建和 QMF 预读。分布床向量在直接编码和自适应 Full 下交替切换标志，核对 2.0 与 5.1.4 的逐样本增益、跨帧渐变以及与标志清零时的 PCM 一致性。启用阵列后，另核对两成员与三成员的混音、ISF 反相系数的隔离，以及共用音频的两个 A-JOC Core 节目。两个节目在每帧的两片中交换目录顺序，切回时按 1,536 点过渡的当前进度输出。
 
 ISF 的逐样本对照使用 SR3100 到立体声，覆盖跨子流直接编码和 A-JOC 的 `adaptive_core`、`wet`、`adaptive`。测试在自写码流的解码块中插入单位脉冲，核对左声道 M2 系数大于 1、M3 系数为负、`−2M1 + M2 + M3` 相消和 512 点过渡，绝对误差限为 `2e-7`。[C 宿主测试](../../tests/ac4_host.c)另查 SR3100 到 5.1 的指定矩阵系数和 LFE 零列。
 

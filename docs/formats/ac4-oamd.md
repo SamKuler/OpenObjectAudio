@@ -50,7 +50,7 @@ ABI 1.109 的 C 宿主先查询 `OOA_CAP_AC4_DIRECT_SLOTS`。Python 查询 `ac4_
 
 ## 分布床
 
-[Part 2 §6.3.9.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184) 的 `b_bed_object_chan_distribute=1` 允许将一个床对象分配到多个声道。libooa 沿用原有信号数、输出次序和逐路身份，渲染范围为[每个角色一只扬声器的预设布局](ac4-scene.md#声床与-isf-路由)。
+[Part 2 §6.3.9.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184) 的 `b_bed_object_chan_distribute=1` 允许将一个床对象分配到多个声道。读取器保留原有信号数、输出次序和逐路身份。具名布局先做[逻辑角色路由](ac4-scene.md#声床与-isf-路由)，Python 宿主还可给同一角色配置[多只扬声器的校准增益](ac4-scene.md#分布床阵列)。
 
 ABI 1.112 起，C 宿主用零标志查询 `OOA_CAP_AC4_DISTRIBUTED_BEDS`，并确认所选入口的槽位能力。在 `OOA_AC4_DIRECT_BIND_SLOTS` 或 `OOA_AC4_AJOC_BIND_SLOTS` 上追加 `OOA_AC4_ALLOW_DISTRIBUTED_BEDS`。Python 查询 `ac4_distributed_beds`，在 `bind_slots=True` 上追加 `allow_distributed_beds=True`。仅请求槽位时，选中的分布床仍返回 `OOA_UNSUPPORTED`。
 
