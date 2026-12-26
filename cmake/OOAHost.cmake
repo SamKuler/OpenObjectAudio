@@ -286,7 +286,11 @@ if(BUILD_TESTING)
         add_test(NAME ooa.mpegh_vectors_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_vectors.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python"
             $<TARGET_FILE:ooa_streams> ${vector_options})
+        # Keep the CLI driver separate from the in-process HOA renderer.
+        # Its subprocesses would otherwise fork a fully exercised ASan host.
         add_test(NAME ooa.mpegh_hoa_python COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/mpegh_hoa.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")
+        add_test(NAME ooa.mpegh_hoa_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_hoa.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python" $<TARGET_FILE:ooa_streams>)
         add_test(NAME ooa.mpegh_lengths_python COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/mpegh_lengths.py" $<TARGET_FILE:ooa_shared> "${PROJECT_SOURCE_DIR}/python")

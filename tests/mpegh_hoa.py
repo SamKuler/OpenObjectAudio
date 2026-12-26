@@ -597,8 +597,6 @@ if __name__ == '__main__':
     sys.path.insert(0, sys.argv[2])
     import ooa
     library = ooa.Library(sys.argv[1])
-    suites = ['HoaHost']
     if len(sys.argv) == 4:
         ObjectFile.tool = sys.argv[3]
-        suites.append('HoaCli')
-    unittest.main(argv=sys.argv[:1], defaultTest=suites)
+    unittest.main(argv=sys.argv[:1], defaultTest='HoaCli' if len(sys.argv) == 4 else 'HoaHost')
