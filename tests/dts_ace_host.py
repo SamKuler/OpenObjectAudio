@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check C, C++ and Python hosts against known AU boundaries, coded PCM and binaural ranges."""
 import argparse
+from itertools import accumulate
 import json
 from pathlib import Path
 import struct
@@ -264,8 +265,8 @@ def recover_ace_tail(reader, library, data, offsets, target, lost, origin):
                 base = frame.info().source_byte_offset + frame.dts_info().access_unit_bytes
     except ooa.Error as error:
         diag = error.diagnostic
-        # One missing padding byte reaches the next probe. Three missing
-        # bytes break the ACE payload before the pending block is delivered.
+        # Losing one byte leaves a decodable payload and breaks the next
+        # probe. Losing three in the padded sample breaks the payload itself.
         stage, failed = ("framing", target) if lost == 1 else ("carrier", target - 1)
         if (error.status_name != "corrupt" or diag["stage"] != stage or
                 (diag["access_unit"], diag["sample"], diag["byte"]) !=
@@ -281,6 +282,34 @@ def recover_ace_tail(reader, library, data, offsets, target, lost, origin):
     if found.status != ooa.OK or base + found.offset != origin + pos:
         raise AssertionError((target, lost, found))
     return window[found.offset:], base + found.offset
+
+
+def check_lfe_recovery(library, tool):
+    # Lose one byte immediately before the second sync. The failed reader
+    # still has an AU waiting for lookahead when the sync search starts.
+    units = ace.lfe_only(0x1000)
+    data = b''.join(units)
+    offsets = list(accumulate(map(len, units), initial=0))
+    _, pcm = ace.decode(tool, data)
+    with library.dts_reader(presentation='native_ace_v1') as reader:
+        tail, base = recover_ace_tail(reader, library, data, offsets, 2, 1, (1 << 35) + 19)
+        reader.reset(epoch=2, start_sample=2 * ace.N, source_byte_offset=base)
+        first = len(units[2])
+        if reader.push(tail[:first]) != (first, None):
+            raise AssertionError('stale LFE output after reset')
+        count = 0
+        for frame in reader.decode([tail[first:]]):
+            with frame:
+                start = (2 + count) * ace.N
+                offset = base + offsets[2 + count] - offsets[2]
+                info, meta, scene = frame.info(), frame.ace_info(), frame.copy()
+                if ((info.epoch, info.start_sample, info.source_byte_offset) != (2, start, offset)
+                        or meta.declared[0].name != 'lfe2' or meta.sync_frame != (count == 0)
+                        or scene.planes != (pcm[start:start + ace.N],)):
+                    raise AssertionError((count, meta))
+                count += 1
+        if count != 2:
+            raise AssertionError('missing LFE tail after recovery')
 
 
 def check_ace_recovery(library, tool, data, offsets, pcm, prediction, profile):
@@ -352,6 +381,8 @@ def main():
             sys.path.insert(0, str(args.python_dir))
         import ooa
         library = ooa.Library(args.library)
+        if library.abi >= (1, 100):
+            check_lfe_recovery(library, args.tool)
 
     # A host compiled with the old view or linked against the old library
     # continues to consume default-profile frames only.

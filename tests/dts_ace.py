@@ -143,6 +143,23 @@ def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0'
     return wrap(audio, b'' if predicted else metadata)
 
 
+def lfe_only(mask=8, *, rate=48000, rem=False):
+    """Two sync/prediction pairs, with low-rate quantizer indices +1 then -2."""
+    # Table 9-17 code 10: one LFE stream with one channel, no mono/stereo.
+    header = '1101' + str(int(rate == 48000)) + '000' + '11111110' + '10' + '000'
+    # Table 7-36: no sharing bit or input rows. One unsigned stereo
+    # destination, extend to supersets, explicit smoothing code 22.
+    metadata = '10' + '0000' + f'{2:012b}' + '1' + f'11{22:05b}' if rem else '00'
+    units = []
+    for index, width, bandwidth, code in ((14, 16, '1', 2), (15, 32, '00111', 3)):
+        layout = b'\x01' + pack('00000' + f'{index:04b}{mask:0{width}b}' + metadata)
+        payload = pack('0' * 9 + '111' + f'{code:08b}' * 16)
+        length = f'{len(payload):05b}'
+        units.append(wrap(pack(header + bandwidth + length) + payload, layout, rate))
+        units.append(wrap(pack('0000' + length) + payload))
+    return tuple(units)
+
+
 def rem_metadata(smoothing, *, compat=False, loudness=False, second=False):
     # Ordinary 5.1, object gain 54. The five full-band rows feed
     # L/R with a negative centre send on the right. No LFE row.
@@ -804,6 +821,36 @@ def check_surround(tool):
                   'LFE,FL,FC,FR,Ls,Rs', 'LFE,FC,FL,FR,FL,FR', 'LFE,FC,FL,FR',
                   'LFE,FC,FL,FR,Lss,Rss', 'LFE,FC,FL,FR,Ls,Rs,', ''):
         decode(tool, surround(2, False), source_order=roles, reject=True)
+
+
+def check_lfe_only(tool):
+    for mask, role in ((8, 'LFE'), (0x1000, 'LFE2')):
+        for rate in (44100, 48000):
+            units = lfe_only(mask, rate=rate)
+            data = b''.join(units)
+            rows = inspect(tool, data)
+            if [(r['sync'], r['lfe_bytes'], r['streams']) for r in rows] != [
+                    (True, 18, []), (False, 18, [])] * 2:
+                raise AssertionError(rows)
+            info, pcm = decode(tool, data)
+            if (info['binding'] != 'unique' or info['speakers'] != [role] or info['coded_speakers'] != [role]
+                    or info['declared_positions'] != [None] or info['sample_rate'] != rate
+                    or info['frames'] != len(pcm) or len(pcm) != 4 * N):
+                raise AssertionError(info)
+            for start, code in ((0, 1), (2 * N, -2)):
+                if abs(sum(pcm[start:start + N]) / N - code * 4.48 / 128) > 1e-7:
+                    raise AssertionError(f'incorrect {role} level at sample {start}')
+            check_preroll(tool, data, pcm, 1, [1, 3])
+            if decode(tool, b''.join(units[2:]))[1] != pcm[2 * N:]:
+                raise AssertionError('absolute LFE samples depend on data before sync')
+
+    data = b''.join(lfe_only(rem=True))
+    if any((r['rem_matrix_count'], r['smoothing_code']) != (1, 22) for r in inspect(tool, data)):
+        raise AssertionError('incorrect zero-row LFE matrix')
+    for mask in (0, 1, 0x1008):
+        decode(tool, lfe_only(mask)[0], reject=True)
+    decode(tool, lfe_only()[0], source_order='LFE2', reject=True)
+    decode(tool, lfe_only()[0] + lfe_only(0x1000)[0], reject=True)
 
 
 def check_rem(tool):
@@ -1540,6 +1587,7 @@ if __name__ == '__main__':
     check_masking(args.tool)
     check_envelope(args.tool)
     check_surround(args.tool)
+    check_lfe_only(args.tool)
     check_rem(args.tool)
     check_split_pair(args.tool)
     check_mixed_groups(args.tool)

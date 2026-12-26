@@ -158,6 +158,32 @@ class AceFileTests(unittest.TestCase):
                     cuts.append((ace.N - 1, 2))
                 self.check_ranges(self.raw, pcm, cuts, *options, rate=rate)
 
+    def test_lfe_only(self):
+        # A standard 5.1 target has LFE1. LFE2 needs explicit bed adaptation.
+        second = ace.lfe_only(0x1000)
+        self.raw.write_bytes(b"".join(second))
+        self.reject_render(self.raw, target="5.1")
+        self.movie.write_bytes(mp4(track(second, 0x20))[0])
+        self.invoke("inspect", self.movie, reject=True)
+        reference = self.raw.with_suffix(".f32le")
+        subprocess.check_output([cli, "streams", "decode", "dts-ace", self.raw, reference])
+        expected = list(struct.unpack("<4096f", reference.read_bytes()))
+        cuts = [(4095, 1), (2046, 5), (1023, 2), (0, 1)]
+        for activity, mask, name in ((8, 0x20, "lfe"), (0x1000, 0x10000, "lfe2")):
+            with self.subTest(role=name):
+                units = ace.lfe_only(activity, rem=True)
+                movie, positions = mp4(track(units, mask), fragmented=True, fragment_size=2)
+                self.movie.write_bytes(movie)
+                # A matrix with zero input rows needs no row-order declaration.
+                self.inspect(self.movie, units, positions[0], roles=[name])
+                opts = ("--adapt-bed",) if name == "lfe2" else ()
+                pcm, _ = self.render(self.movie, *opts, target="5.1")
+                planes = wave_planes(self.wav)
+                self.assertEqual(planes.pop(3), expected)
+                self.assertFalse(any(map(any, planes)))
+                requests = self.check_ranges(self.movie, pcm, cuts, *opts, target="5.1")
+                self.check_snapshot_reads(units, requests)
+
     def test_prediction_bit_budget(self):
         # The uniform11 delta in this pair consumes three bits. Reading it
         # as unary21 leaves insufficient space for the spectral pulses.

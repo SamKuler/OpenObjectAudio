@@ -27,9 +27,11 @@ void composition(Bits& bits, Format& fmt) {
         fmt.mono = count();
         fmt.stereo = count();
     } else throw "invalid_ace_composition"sv;
-    if (!fmt.streams() || fmt.mono + fmt.stereo * 2 > 9) throw "unsupported_ace_channel_count"sv;
+    if (!fmt.channels() || fmt.full_band_channels() > 9) throw "unsupported_ace_channel_count"sv;
     constexpr unsigned band_count[]{17, 19, 21, 22};
-    if (fmt.streams() > 1 && !bits.flag()) {
+    // Table 9-21 omits the selector for exactly one full-band stream.
+    // An LFE on its own still signals per-type or per-stream bandwidth.
+    if (fmt.streams() != 1 && !bits.flag()) {
         const auto mono = band_count[bits.read(2)];
         const auto stereo = band_count[bits.read(2)];
         for (unsigned i = 0; i < fmt.streams(); ++i) fmt.bands[i] = i < fmt.mono ? mono : stereo;
@@ -118,7 +120,8 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync, const Observe
     stats_ = {};
     failure_.reset();
     const auto& fmt = p.format;
-    const bool ready = !lanes_.empty();
+    // LFE interpolation needs the same one-AU lookahead as spectral lanes.
+    const bool ready = !layout_.empty();
     if (!ready) {
         if (!sync) throw "ace_sync_required"sv;
         lanes_.resize(fmt.streams());
@@ -176,7 +179,7 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync, const Observe
 }
 
 std::span<const Plane> Decoder::finish() {
-    if (lanes_.empty()) return {};
+    if (layout_.empty()) return {};
     if (format_.lfe) flush_lfe(bass_, output_[0]);
     auto dest = std::span(output_).subspan(format_.lfe);
     for (auto& lane : lanes_) {
@@ -188,6 +191,7 @@ std::span<const Plane> Decoder::finish() {
         dest = dest.subspan(tail.channels);
     }
     lanes_.clear();
+    layout_.clear();
     return pcm();
 }
 

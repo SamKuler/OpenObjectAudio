@@ -24,8 +24,9 @@ struct Format {
     double object_gain{1.0}; // Linear playback gain for the complete mix, including LFE.
     std::shared_ptr<const DtsUhdRem> rem;
     unsigned smoothing_code{}; // Explicit five-bit value when rem is present.
-    unsigned streams() const { return mono + stereo; }
-    unsigned channels() const { return lfe + mono + 2 * stereo; }
+    unsigned streams() const { return mono + stereo; } // Spectral payloads only.
+    unsigned full_band_channels() const { return mono + 2 * stereo; }
+    unsigned channels() const { return lfe + full_band_channels(); }
 };
 
 struct Packet {

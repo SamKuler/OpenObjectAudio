@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../src/dts/ace_lfe.hpp"
+#include "../src/dts/ace.hpp"
 #include "fixtures/dts_audio.hpp"
 
 #include <ooa_dts_ace.hpp>
@@ -96,16 +96,26 @@ void levels() {
 }
 
 void prediction() {
+    // One LFE waveform, no spectral streams. Its history alone supplies
+    // the previous AU on a prediction, a new sync, or the final drain.
+    Decoder decoder;
+    const auto feed = [&](const dts_fixture::Bytes& bytes, bool sync) {
+        Packet p;
+        p.format.rate = 48000;
+        p.format.lfe = 1;
+        if (sync) p.layout = {{ooa::SpeakerRole::lfe}};
+        p.lfe = bytes;
+        return decoder.decode(p, sync);
+    };
     // Start with two distinct signed samples. Exercise long and short
     // ReadUniform(255) codes, including both signs and index 254.
-    LfeState state;
     Codes tail{};
     tail[14] = -3;
     tail[15] = 7;
     Low previous{};
     previous[14] = -3 * .035;
     previous[15] = 7 * .035;
-    decode(state, packet(8, 0, tail));
+    CHECK(feed(packet(8, 0, tail), true).empty());
     constexpr struct { unsigned savings, i, j; double x, y; } cases[]{
         {2, 1, 16, -3070, 17010}, {3, 2, 0, 3070, 0}, {4, 131, 254, -63514, 65491}};
     for (auto test : cases) {
@@ -120,12 +130,19 @@ void prediction() {
             recent = next[i];
         }
         const auto data = packet(8, 6, residuals, test.savings, test.i, test.j);
-        convolution(decode(state, data, true), previous, next);
+        const auto block = feed(data, false);
+        CHECK(block.size() == 1);
+        convolution(block.front(), previous, next);
         previous = next;
     }
-    Pcm last;
-    flush_lfe(state, last);
-    convolution(last, previous, {});
+    const auto block = feed(packet(8, 0, {2, -1, 5}), true);
+    const Low restart{.070, -.035, .175};
+    CHECK(block.size() == 1);
+    convolution(block.front(), previous, restart);
+    const auto last = decoder.finish();
+    CHECK(last.size() == 1);
+    convolution(last.front(), restart, {});
+    CHECK(decoder.finish().empty());
 }
 
 void noise_and_failures() {

@@ -617,7 +617,7 @@ ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32
             // header must also agree with the track, before the AU is queued.
             if (header.sync_frame && ace.channel_mask && ooa::dts::uhd_channel_mask(packet.layout) != ace.channel_mask)
                 return fail(r, OOA_CORRUPT, OOA_STAGE_CARRIER, "invalid_ace_channel_mask_mismatch", offset, ahead);
-            if (packet.format.rem && !(ace.flags & OOA_DTS_UHD_BED_MASK_ORDER))
+            if (packet.format.rem && packet.format.full_band_channels() && !(ace.flags & OOA_DTS_UHD_BED_MASK_ORDER))
                 return fail(r, OOA_UNSUPPORTED, OOA_STAGE_BINDING, "unsupported_ace_rem_row_order", offset, ahead);
             if (!ace.info.channel_count) {
                 stage = OOA_STAGE_BINDING;

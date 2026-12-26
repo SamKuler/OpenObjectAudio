@@ -70,7 +70,9 @@ Header mask_layout(Bits bits, unsigned index, const Format& fmt) {
     // as long as an alternative header with inline loudness.
     if (rem) {
         auto matrix = std::make_shared<DtsUhdRem>();
-        read_rem(bits.cursor(), fmt.channels() - fmt.lfe, true, *matrix, true);
+        // Table 7-36 carries the sharing flag only for a nonempty full-band mask.
+        const auto rows = fmt.full_band_channels();
+        read_rem(bits.cursor(), rows, rows != 0, *matrix, true);
         header.rem = std::move(matrix);
         if (bits.flag() && bits.flag()) header.smoothing_code = bits.read(5);
     }
