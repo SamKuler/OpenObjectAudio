@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from cli_tests import get_bits
 from streams_oracle import compare_core_pcm, encode, worker
 from fixtures.dts_embedded import embedded, split_core
 
@@ -102,16 +103,19 @@ def compare_spans(tool, ffmpeg, fixture):
           f'{lfe} LFE samples with peak difference {peak:g} Q23 units, {transmitted} IEC bytes exact')
 
 
+LAYOUTS = {'mono': ['FC'], 'stereo': ['FL', 'FR'], 'quad(side)': ['FL', 'FR', 'Ls', 'Rs'],
+           '5.0(side)': ['FL', 'FR', 'FC', 'Ls', 'Rs'], '5.1(side)': ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs']}
+
+
 def compare(tool, ffmpeg):
     ff = [ffmpeg, '-nostdin', '-v', 'error']
-    layouts = {1: ['FC'], 2: ['FL', 'FR'], 4: ['FL', 'FR', 'Ls', 'Rs'],
-               5: ['FL', 'FR', 'FC', 'Ls', 'Rs'], 6: ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs']}
     frames = 512 * 16
     signal_samples, sub_samples, mono_samples, peak = 0, 0, 0, 0
     bursts, transmitted = 0, 0
     for rate in (32000, 44100, 48000):
         for kbps in (768, 1509):
-            for count, roles in layouts.items():
+            for roles in LAYOUTS.values():
+                count = len(roles)
                 label = f'{rate} Hz {kbps} kbit/s {roles}'
                 data = encode(ff, 'dts', rate, count, frames, kbps)
                 if count == 2:
@@ -130,6 +134,68 @@ def compare(tool, ffmpeg):
           f'{sub_samples} LFE samples with peak difference {peak:g} Q23 units')
     print(f'6 dual-mono streams, {mono_samples} selected A+B samples exact')
     print(f'30 in-asset Core streams matched separate PCM, {bursts} IEC streams, {transmitted} bytes exact')
+
+
+def predictors(unit):
+    """Read PMODE/PVQ in the single subframe emitted by the DCA encoder."""
+    crc = 16 if unit[4] & 2 else 0
+    pos = 104 + crc
+
+    def take(n):
+        nonlocal pos
+        pos += n
+        return get_bits(unit, pos - n, n)
+
+    if take(4):
+        raise AssertionError("prediction coverage requires single-subframe AUs")
+    channels = take(3) + 1
+    bands = [take(5) + 2 for _ in range(channels)]
+    pos += channels * (5 + 3 + 2 + 3 + 3)  # VQ start, joint, transient, scale, allocation
+    widths = (1, 2, 2, 2, 2, 3, 3, 3, 3, 3)
+    adjustments = sum(take(w) != (1 << w) - 1 for w in widths for _ in bands)
+    pos += 2 * adjustments + crc + 5  # scales, optional CRC, subsubframes and partial count
+    count = sum(bin(take(n)).count('1') for n in bands)
+    return [take(12) for _ in range(count)]
+
+
+def compare_clocks(tool, ffmpeg):
+    """Keep encoded frame size constant while varying rate, layout and prediction."""
+    ff = [ffmpeg, '-nostdin', '-v', 'error', '-xerror']
+    frames = 10 * 512
+    main = sub = active = uses = peak = 0
+    indices = set()
+    for rate in (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000):
+        for layout, roles in LAYOUTS.items():
+            # Channel-specific tones and sparse impulses. Keep the 51 Hz probe continuous.
+            signal = bytearray()
+            for t in range(frames):
+                for ch, hz in enumerate((319, 509, 223, 51, 701, 877)[:len(roles)]):
+                    x = (.23*math.sin(2*math.pi*t*hz/rate + .21*ch)
+                         + .07*math.cos(2*math.pi*t*(hz*1.37)/rate)) * (.86 + .12*math.sin(t/604))
+                    if ch != 3 and t % 1536 == 1031 + ch*41:
+                        x += .19
+                    signal.extend(struct.pack('<i', int(x * 2**31)))
+            for enabled in (0, 1):
+                label = f'{rate} Hz {layout} ADPCM={enabled}'
+                data = subprocess.check_output([*ff, '-f', 's32le', '-ar', str(rate), '-ch_layout', layout,
+                                                '-i', 'pipe:0', '-c:a', 'dca', '-strict', '-2', '-dca_adpcm',
+                                                str(enabled), '-b:a', str(24*rate), '-f', 'dts', 'pipe:1'], input=signal)
+                words = [predictors(unit) for unit in core_frames(data)]
+                if len(words) != 10 or any(words) != bool(enabled):
+                    raise AssertionError(f'{label}: missing expected predictor coverage')
+                for row in words:
+                    active += bool(row)
+                    uses += len(row)
+                    indices.update(row)
+                pcm, info = worker(tool, 'dts-core', data, 'decode')
+                if (info['sample_rate'], info['frames'], info['speakers']) != (rate, frames, roles):
+                    raise AssertionError(f'{label}: {info}')
+                a, b, err = compare_core_pcm(ff, data, pcm, frames, roles, label)
+                main += a
+                sub += b
+                peak = max(peak, err)
+    print(f'Core clocks: {active} predictive AUs, {uses} predictor uses, {len(indices)} distinct indices, '
+          f'{main} primary samples exact, {sub} LFE samples with peak difference {peak:g} Q23 units')
 
 
 def stereo_noise(frames, seed):
@@ -230,8 +296,11 @@ if __name__ == '__main__':
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--fixture', type=Path, help='ooa_dts_host_fixture for split Core checks')
     parser.add_argument('--libdcaenc', type=Path, help='optional libdcaenc v3 shared library')
+    parser.add_argument('--all-clocks', action='store_true', help='also compare all Core rates with ADPCM off and on')
     args = parser.parse_args()
     compare(args.tool, args.ffmpeg)
+    if args.all_clocks:
+        compare_clocks(args.tool, args.ffmpeg)
     if args.fixture:
         compare_spans(args.tool, args.ffmpeg, args.fixture)
     if args.libdcaenc:

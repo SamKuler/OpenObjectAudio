@@ -20,6 +20,18 @@
 
 [FFmpeg 9.0.2 的 MOV 解复用器](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavformat/mov.c#L1207-L1218)对大于 `0xff` 的 `ddts` 声道掩码发出警告。分片样例中 7.1 兼容床的掩码为 `0x084b`。原生解码按码流中的声道身份输出，测试另核对扬声器顺序、WAVE 声道数及采样率。此对照限于上述编码器和呈现。商业发行流、动态对象和设备输出须分别验证。
 
+## Core 九档时钟与预测
+
+[Core 独立对照](../../tests/dts_core_reference.py)的 `--all-clocks` 使用 FFmpeg 9.1 原版 DCA 编码器。输入为各路频率与相位不同的双音和间隔脉冲，连续 10 个 512 帧 AU。编码码率为采样率的 24 倍，单位 bit/s，每 AU 1,536 字节。取 8、11.025、12、16、22.05、24、32、44.1、48 kHz，分别编码单声道、立体声、四路侧环绕、5.0 和 5.1，逐一开关 `-dca_adpcm`。
+
+| 测量 | 结果 |
+| --- | --- |
+| 90 条独立编码的 Core | 900 个 AU，原始 SUMF 和 SUMS 均为零 |
+| 读取每个 AU 的 PMODE 和 PVQ | 开启组 45 条均命中，419 个 AU 共使用 14,251 次预测，913 个不同索引。关闭组无预测 |
+| 逐声道 PCM | 1,566,720 个全频样值与 `-flags +bitexact` 输出相同。92,160 个 LFE 样值对 `-cpuflags 0` 浮点参考最大绝对差 1.125 Q23 |
+
+另以预测开启的立体声和 5.1 直接生成 Matroska、MOV、MP4 及分片 MP4。72 份文件的完整渲染和 360 个乱序区间按同一口径通过。11.025 kHz 裸流先按 90 kHz 时钟取整再复制到 MP4 时，第七个 AU 的时长可能变为 511 帧。该文件与直接封装的 512 帧版本时序不同。
+
 ## QuickTime 选轨与剪辑
 
 [QuickTime 验证](../../tests/dts_reference_mov.py)将 4 条常规和预取码流封装为 12 份普通 MOV 与 12 份分片 MOV。每份在 PCM 轨后交错写入两条 DTS 音轨，交换轨道顺序。两轨的 [QuickTime v1 或 v2 压缩包表](dts.md#quicktime-的-dts-压缩包)均声明 8 路。固定高度轨分别输出 7.1.4 和折叠后的 7.1，另一条 MA 轨输出 7.1。三种呈现按扬声器身份与各自的编码前整数母带逐位比较。
@@ -194,11 +206,24 @@ python3 -B tests/dts_hra_reference.py "$OOA_BUILD/ooa_streams" "$OOA_BUILD/ooa_d
 
 以 $A(T)$ 合成参考 PCM，按扬声器重排后，10 组完整输出的 368,640 个 Q23 声道值逐位一致，其中改标志的 8 组占 294,912 个。反例先变换 Core 再加修正，即 $A(B)+(T-B)$，共 72,239 个值不同，差异只在启用和差的声道对上。此实验验证运算次序，独立编码器原生置位且同帧带非零修正的样本仍待验证。
 
+### 逐帧和差与滤波历史
+
+在 44.1 和 48 kHz 上使用 5.1 声床，总码率分别为采样率的 16、24 和 30 倍，单位 bit/s，分别开关 ADPCM。保留原 Core，另行添加自制 XBR，或调整帧长和扩展头后添加 XCh。12 组 XBR 的 368,640 个值与 FFmpeg 定点输出相同。24 组 XCh 后再添加 XBR 的 860,160 个值也相同。独立编码的范围限于 Core。
+
+在上述信号的副本上逐 AU 设置 SUMF 和 SUMS。合成器跨帧保留历史，直接对输出 PCM 分帧做和差会同时改变前一帧延续的响应。独立估算使用 FFmpeg 解码前 $k$ 帧并补无预测、零修正的同配置静音至第十帧，得到全长响应 $F_k$。令 $A_k$ 为第 $k$ 帧的声道变换，以
+
+$$
+\sum_{k=1}^{10} A_k(F_k - F_{k-1})
+$$
+
+估计先变换、后合成的 PCM。含后中置折叠时另加 PCMR 开关的控制差。定点舍入限制此估算的精度。72 组的前置和环绕四路共 1,474,560 个样值，峰值绝对差 84 Q23，逐声道信噪比最低 109.25 dB。对 12 组含 XBR 的信号，$A(T)$ 各路峰差为 36–84 Q23，$A(B)+(T-B)$ 为 646–1,551 Q23。人工标记可区分修正和变换次序，原生和差与非零修正的组合仍待独立编码器验证。
+
 ## 复验
 
 按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。`dts_reference.py` 使用当前构建的通用 DTS 接口，`--library` 指向对应平台的共享库，`--cli` 启用 QuickTime 对照。以下命令从仓库根目录运行，以 macOS 为例。
 
 ```sh
+python3 -B tests/dts_core_reference.py build-core/ooa_streams --all-clocks
 python3 -B tools/verify_dts_pcm.py build-core/ooa_streams "$work/vectors"
 python3 -B tools/verify_dts_pcm.py build-full/ooa_streams "$work/vectors" --cli build-full/ooa
 python3 -B tests/dts_reference.py build-full/ooa_streams "$work/vectors" --library build-full/libooa.dylib --cli build-full/ooa
