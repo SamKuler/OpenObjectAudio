@@ -4,7 +4,7 @@
 
 python3 -B tools/benchmark_psr.py --library build/libooa.so --reference old-sdk
 python3 -B tools/benchmark_psr.py --library sdk --native --case alternating paired
-python3 -B tools/benchmark_psr.py --library sdk --native --case two-shared two-crossing four-interleaved four-different
+python3 -B tools/benchmark_psr.py --library sdk --native --case four-different four-equator --frames 64 --blocks 32
 
 Each case runs in a fresh process. A separate renderer warms up the first block.
 Timings exclude setup, warm-up, frame creation and DTS decoding. Peak RSS includes
@@ -39,7 +39,8 @@ PATHS = {"A": SWEEP, "B": SWEEP[::-1],
 # Each letter selects a direction path. The first and last objects in
 # four-return share a path but carry distinct signals and gain ramps.
 MULTI = {"two-shared": "AA", "two-crossing": "AB", "three-different": "ACD",
-         "four-interleaved": "ABAB", "four-return": "ACDA", "four-different": "ACDE"}
+         "four-interleaved": "ABAB", "four-return": "ACDA", "four-different": "ACDE",
+         "four-equator": "ACDE"}
 # Arc/cap mode, horizontal width, vertical height or aperture (degrees).
 CASES = {
     "point": (False, 0, 0),
@@ -75,6 +76,24 @@ def frames(lib, case, args):
     for cycle in range(args.cycles):
         for scene in synthetic_cycle(case, args, cycle * args.frames * args.blocks):
             yield create_native(lib, scene)
+
+
+def equator_updates(paths, origin, start, count):
+    """Stagger four moving sources across the horizon every 32 samples."""
+    from ooa import scene as s
+
+    # Use cycle-relative knots even when a seek or block splits a ramp.
+    step = 16
+    first = start - start % step
+    for i, path in enumerate(paths):
+        def endpoint(t):
+            angle = i * math.pi / 2 + .31 + t * .0008
+            height = .033 * math.sin(math.pi * (t - 5.25 - i * 6.5) / 32)
+            return s.Endpoint((math.cos(angle), math.sin(angle), height), path.first.gain)
+
+        for t in range(first, start + count, step):
+            yield s.Update(path.element_id, "physical_linear", "initial" if t == first else "update",
+                           origin + t, origin + t + step, endpoint(t), endpoint(t + step))
 
 
 def synthetic_cycle(case, args, origin):
@@ -122,10 +141,13 @@ def synthetic_cycle(case, args, origin):
         # Local indices repeat the input waveform and path at the same
         # speed. The renderer's frame and update times keep advancing.
         clock = origin + start
-        if case == "steps":
+        frame_motions = motions
+        if case == "four-equator":
+            frame_motions = tuple(equator_updates(motions, origin, start, n))
+        elif case == "steps":
             t = math.tau * (start // n) / args.blocks
             point = s.Endpoint((math.cos(t), math.sin(t), math.sin(3 * t)), 1.)
-            motions = (s.Update(7, "physical_linear", "initial", clock, clock, point, point),)
+            frame_motions = (s.Update(7, "physical_linear", "initial", clock, clock, point, point),)
         if case in ("alternating", "paired", "paired-high"):
             # Two moving paths separated by 120 degrees. Advance both
             # continuously to avoid hitting the cache of held positions.
@@ -141,10 +163,10 @@ def synthetic_cycle(case, args, origin):
                 point = s.Endpoint(position, 1.)
                 updates.append(s.Update(7, "physical_linear", "initial" if i == start else "update",
                                         origin + i, origin + i, point, point))
-            motions = tuple(updates)
+            frame_motions = tuple(updates)
         signals = tuple(array("f", ((i % period - period / 2) / divisor for i in range(start, start + n)))
                         for period, divisor in ((251, 256), (61, 128), (109, 256), (43, 128))[:len(ids)])
-        yield s.SceneFrame(0, RATE, clock, n, (0, n), ids, signals, elements, motions)
+        yield s.SceneFrame(0, RATE, clock, n, (0, n), ids, signals, elements, frame_motions)
 
 
 def peak_mib():
