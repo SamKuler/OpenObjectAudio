@@ -12,8 +12,10 @@ from cli_tests import wav_payload
 from dts_hd_file import wrap
 from dts_hd_markers import branch_points
 from dts_hd_mp4_cli import hd
+from dts_standalone_xll_cli import standalone
+from fixtures.dts_embedded import alignment_parts
 from fixtures.dts_hd_file import aupr, programmes
-from fixtures.dts_mix import mix_au, xll_parts
+from fixtures.dts_mix import Direct, mix_au, xll_parts
 
 # Both paths play the opening segment, part ways at entry 0 and meet again at
 # entry 2: A plays [0, 1), B plays [1, 2). Path A names the presentation's
@@ -56,8 +58,8 @@ class DtsHdBranch(unittest.TestCase):
         self.assertEqual(p.returncode, code, (cmd, p.stderr))
         return p
 
-    def render(self, src, *options):
-        self.run_cli('render', src, '--target', '2.0', *options, '--overwrite', '-o', self.wav)
+    def render(self, src, *options, target='2.0'):
+        self.run_cli('render', src, '--target', target, *options, '--overwrite', '-o', self.wav)
         report = [json.loads(line) for line in self.wav.with_suffix('.wav.jsonl').read_text().splitlines()]
         return wav_payload(self.wav), report
 
@@ -182,6 +184,73 @@ class DtsHdBranch(unittest.TestCase):
                     self.assertEqual((row['start'], row['source_sample'], row['preroll_frames']),
                                      (start, first + start, first + start))
                 self.assertEqual((end['checkpoints'], end['branch_jumps']), (1, 1))
+
+    def test_mix_encoder_delay(self):
+        # The primary Core plays throughout AU 0. Rendering that AU before
+        # trimming leaves audible history in the binaural filters.
+        caps = json.loads(self.run_cli('capabilities').stdout)
+        target = 'binaural' if caps['dts_native_exss_mix_binaural_seek'] else '2.0'
+        primary = hd(self.root / 'core-varying.dts').samples
+        ma = xll_parts(hd(self.root / 'ma-stereo.dts').samples[:3])
+        xll = xll_parts(standalone(self.root / 'xll-96.dts', 2, 96000).samples, kind=17)
+        raw, src = self.root / 'mix.dts', self.root / 'mix.dtshd'
+        options = ('--dts-native-mix', '--presentation', '0')
+        branch = self.path('0 end\nstart 0\n')
+        for rate, voice in ((48000, ma), (96000, xll)):
+            factor = rate // 48000
+            data = b''.join(mix_au(pair, (None, Direct(61)), masks=(3,), rates=(48000, rate))
+                            for pair in zip(primary, voice))
+            raw.write_bytes(data)
+            full, _ = self.render(raw, *options, target=target)
+            primed, _ = self.render(raw, *options, '--dts-start-at-xll', target=target)
+            # The first retained sample is 511 or 512 on the 48 kHz clock.
+            # At 96 kHz the latter lands on an odd encoder-delay boundary.
+            for delay, skip, reference in ((511 * factor, 0, full), (511 * factor + 1, 512, primed)):
+                with self.subTest(rate=rate, delay=delay):
+                    timing = aupr(0, 3, rate, 512 * factor, delay, 950 * factor)
+                    src.write_bytes(programmes(data, [timing], metadata=branch_points([2]))[0])
+                    first = ceil_div(delay, factor)
+                    expected = reference[8 * (first - skip):8 * (first - skip + 950)]
+                    split = 8 * (1024 - first)
+                    pcm, report = self.render(src, '--branch-path', branch, target=target)
+                    self.assertTrue(any(expected) and pcm == expected[split:] + expected[:split])
+                    self.assertEqual(report[0].get('xll_preroll_samples', 0), skip)
+                    self.assertEqual([r['source_sample'] for r in report if r['type'] == 'range'],
+                                     [1024 - skip, first - skip])
+
+    def test_mix_without_simultaneous_xll(self):
+        # Each standalone asset delivers frames on alternate AUs. Switching
+        # stream IDs mutes only that asset, so there is no common XLL start.
+        stereo = (self.root / 'xll-stereo.dts').read_bytes()
+
+        def voice(stream, count=1):
+            return xll_parts([stereo] * count, kind=17, buffered=False, stream_id=stream)
+
+        first = voice(0) + voice(1, 2) + voice(2)
+        second = xll_parts([stereo] * 2, kind=17) + voice(1, 2)
+        missing = second[:1] + voice(1) + voice(2) + voice(3)
+        # A split Core groups the two alternating intervals into a single
+        # output frame whose mute mask covers both XLL assets.
+        core = alignment_parts(hd(self.root / 'core-varying.dts', repeat=2).samples[:4], 2, kind=19, mix=True)
+        raw, src = self.root / 'switch.dts', self.root / 'switch.dtshd'
+        for grouped in (False, True):
+            controls = (None, Direct(61, secondary=False), Direct(61)) if grouped else (None, Direct(61))
+            for complete, extra in ((True, second), (False, missing)):
+                with self.subTest(grouped=grouped, complete=complete):
+                    parts = zip(core, first, extra) if grouped else zip(first, extra)
+                    data = b''.join(mix_au(row, controls, masks=(7 if grouped else 3,)) for row in parts)
+                    src.write_bytes(programmes(data, [aupr(0, 4, 48000, 512, 512, 1500)])[0])
+                    programme = json.loads(self.run_cli('programmes', src).stdout)
+                    self.assertEqual(programme['codec_supported'], complete, programme)
+                    render = ('render', src, '--target', '2.0', '--overwrite', '-o', self.wav)
+                    if not complete:
+                        self.run_cli(*render, code=1)
+                        continue
+                    raw.write_bytes(data)
+                    full, _ = self.render(raw, '--dts-native-mix', '--presentation', '0')
+                    pcm, _ = self.render(src)
+                    self.assertTrue(any(pcm) and pcm == full[512 * 8:2012 * 8])
+                    self.run_cli(*render, '--dts-start-at-xll', code=1)
 
     def test_first_invalid_line_preserves_existing_outputs(self):
         src = self.root / 'invalid.dtshd'

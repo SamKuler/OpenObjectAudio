@@ -422,7 +422,8 @@ bool DtsHdUnit::needs_xll_preroll(DtsHdKind selected, const DtsXllStart *start) 
 }
 
 DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream,
-                                   std::optional<unsigned> presentation, DtsHdKind kind) {
+                                   std::optional<unsigned> presentation, DtsHdKind kind,
+                                   DtsXllGoal goal, std::optional<int64_t> max_preroll) {
 #ifdef OOA_CLI_DTS
     std::optional<DtsHdInput> probe;
     std::ifstream file;
@@ -435,6 +436,7 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
     struct Timing {
         ooa::dts::XllBuffer buffer;
         ooa::dts::HdLayout layout;
+        bool acquired{};
     };
     std::array<Timing, 32> timings; // Four ExSS layers, eight logical asset IDs each.
     ooa::dts::ExssSelection selection{presentation};
@@ -442,14 +444,18 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
     try {
         for (;;) {
             const auto bytes = probe ? probe->next() : raw.next().unit;
-            if (bytes.empty()) throw std::runtime_error("DTS track ended before the first lossless XLL frame");
+            if (bytes.empty()) {
+                if (kind == DtsHdKind::mix && goal == DtsXllGoal::common_start)
+                    throw std::runtime_error("DTS track ended before all active XLL assets were ready on the same AU");
+                throw std::runtime_error("DTS track ended before each active XLL asset delivered a frame");
+            }
             auto unit = ooa::dts::inspect_exss_chain(bytes, true, selection.statics);
             if (unit.status != ooa::DtsProbeStatus::frame_ready) throw std::runtime_error(std::string(unit.error));
             bool waiting{};
             std::optional<unsigned> frames;
             const auto acquire = [&](ooa::DtsAccessUnitResult &part) {
                 auto &asset = part.asset();
-                auto &[buffer, layout] = timings[asset.index];
+                auto &[buffer, layout, acquired] = timings[asset.index];
                 if (const auto error = layout.configure(part.hd, asset, kind == DtsHdKind::mix); !error.empty())
                     throw std::runtime_error(std::string(error));
                 const auto due = buffer.select(asset, bytes.subspan(part.exss_offset));
@@ -460,7 +466,8 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
                 if (!count || !layout.matches(part, *count, rate) || (frames && *frames != *count))
                     throw std::runtime_error("DTS-HD preroll duration mismatch");
                 frames = count;
-                waiting |= due.frame.empty();
+                acquired |= !due.frame.empty();
+                waiting |= goal == DtsXllGoal::per_asset ? !acquired : due.frame.empty();
             };
             if (kind == DtsHdKind::mix) {
                 // Advance every buffer, including assets that are already
@@ -496,6 +503,7 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
             start.samples += *frames;
             start.bytes += bytes.size();
             ++start.units;
+            if (max_preroll && start.samples > *max_preroll) return {};
         }
     } catch (std::string_view error) {
         throw std::runtime_error(std::string(error));
@@ -566,8 +574,14 @@ void DtsHdPlayback::prepare_hd_file(const std::filesystem::path &path, DtsHdUnit
     const bool pending = unit.kind == DtsHdKind::pending_xll &&
                          (kind == DtsHdKind::objects || kind == DtsHdKind::fixed_heights ||
                           kind == DtsHdKind::ma || kind == DtsHdKind::native_auto);
-    if (start_at_xll || pending || unit.needs_xll_preroll(kind)) {
-        if (!start.units) start = first_xll_presentation(path, {}, exss_presentation, kind);
+    const bool probe_full = start_at_xll || pending || unit.needs_xll_preroll(kind);
+    // A compatible mix can play even if its XLL assets never become ready
+    // together. Only seek a common start within the encoder delay.
+    const bool trimmed_mix = kind == DtsHdKind::mix && unit.buffered_xll && window.begin > 0;
+    if (probe_full || trimmed_mix) {
+        if (!start.units)
+            start = first_xll_presentation(path, {}, exss_presentation, kind, DtsXllGoal::common_start,
+                                           probe_full ? std::nullopt : std::optional{window.begin});
         start.audible = start.samples > window.begin;
         // Preserve audible compatible audio unless an explicit start is
         // required. A fully trimmed Core must not configure the scene renderer.

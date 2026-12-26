@@ -670,6 +670,7 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
     uint64_t elementary = options.hd_file ? options.hd_file->offset : 0, source_end = 0;
     uint64_t primed = 0;
     std::optional<uint64_t> first_lossless;
+    uint32_t decoded_xll{};
     std::span<const uint8_t> remaining;
     for (;;) {
         // Probing ACE drains just the first AU, so a malformed second
@@ -779,18 +780,24 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
             info.source_byte_offset = first.source;
         }
         if (!consume) {
-            const bool fallback = (config.presentation == OOA_DTS_NATIVE_XLL_CORE_V1 && dts.compatibility_fallback) ||
-                                  (has_mix_xll(api, dts) && (dts.exss_xll.core_mask || dts.exss_xll.muted_mask));
+            bool fallback = config.presentation == OOA_DTS_NATIVE_XLL_CORE_V1 && dts.compatibility_fallback;
+            if (has_mix_xll(api, dts)) {
+                // Stream switches can mute one voice after it has already
+                // delivered its first frame. Track each logical asset.
+                const auto &xll = dts.exss_xll;
+                decoded_xll |= xll.asset_mask & ~(xll.core_mask | xll.muted_mask);
+                fallback = decoded_xll != xll.asset_mask;
+            }
             if (fallback) {
-                // A group reports fallback if any interval needed it.
-                // Count a real XLL decoded later in that same group.
-                if (aus <= 1) continue;
+                // A group ORs the fallback masks of all its intervals.
+                // Resolve the first delivery of each asset on physical AUs.
                 if (!first_lossless) {
+                    if (aus <= 1) continue;
                     const auto stream = hd ? std::optional(hd->container().stream_index()) : std::nullopt;
                     first_lossless = first_xll_presentation(path, stream, options.exss_presentation,
-                                                            options.hd->kind).units;
+                                                            options.hd->kind, DtsXllGoal::per_asset).units;
                 }
-                if (*first_lossless >= info.access_unit + aus) continue;
+                if (*first_lossless >= info.access_unit + std::max(1u, aus)) continue;
             }
             if ((config.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1 && info.intent == OOA_BASE_AUDIO) ||
                 (standalone_xll && !info.base_decoded) || (has_uhd_pbr(dts) && dts.uhd_pbr.muted))

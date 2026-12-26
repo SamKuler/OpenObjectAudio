@@ -101,8 +101,16 @@ struct DtsXllStart {
     int64_t samples{};
     bool audible{}, inside_core{};
 };
+// An XLL start needs all active assets on the same AU. A catalogue
+// probe can confirm the first delivery of each asset on different AUs.
+enum class DtsXllGoal { common_start, per_asset };
+
+// For optional preroll, return an empty prefix if the next waiting AU
+// would consume more than max_preroll samples on the output clock.
 DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optional<unsigned> stream,
-                                   std::optional<unsigned> presentation, DtsHdKind kind);
+                                   std::optional<unsigned> presentation, DtsHdKind kind,
+                                   DtsXllGoal goal = DtsXllGoal::common_start,
+                                   std::optional<int64_t> max_preroll = {});
 
 unsigned dts_group_aus(const ooa_api_v1 &api, const ooa_dts_info &dts);
 std::optional<unsigned> dts_mix_lookahead(const ooa_api_v1 &api, const ooa_dts_info &dts);
