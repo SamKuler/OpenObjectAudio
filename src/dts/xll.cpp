@@ -232,30 +232,57 @@ Bytes verify(Bytes part, std::string_view error) {
 // Table 8-4. The length and primary flag precede the variable matrix.
 // Follow those lengths to count the remaining primary inputs. The normal
 // pass verifies every CRC, including the sets visited here.
-std::optional<unsigned> following_primary(Bytes data, unsigned sets) {
-    unsigned total{};
+bool following_primary(Bytes data, unsigned sets, MatrixColumns& columns) {
     for (unsigned i = 0; i < sets; ++i) {
         BitReader prefix(data);
-        std::uint64_t size, count, replacement, primary;
-        if (!prefix.read(10, size)) return {};
+        std::uint64_t size, count, replacement, active{1}, primary;
+        if (!prefix.read(10, size)) return false;
         ++size;
-        if (size < 7 || size > data.size() || !prefix.limit((size - 2) * 8 - 10)) return {};
-        if (!prefix.read(4, count)) return {};
+        if (size < 7 || size > data.size() || !prefix.limit((size - 2) * 8 - 10)) return false;
+        if (!prefix.read(4, count)) return false;
         ++count;
         if (!prefix.skip(count + 5 + 5 + 4 + 2) || !prefix.read(2, replacement) ||
-            (replacement && !prefix.skip(1)) || !prefix.read(1, primary)) return {};
-        // An inactive supplementary version may lie between primary
-        // sets. Count every declared primary, independent of grouping.
-        if (primary) total += static_cast<unsigned>(count);
+            (replacement && !prefix.read(1, active)) || !prefix.read(1, primary)) return false;
+        if (primary) columns.add(static_cast<unsigned>(count), active != 0);
         data = data.subspan(size);
     }
-    return total;
+    return true;
+}
+
+// §8.3.2 counts the channels of the physical target sets. Accept that
+// width only when no shorter matrix, down to the selected count, can
+// lead to a one-to-one map. A polar layout remains ambiguous. Neither
+// the reserved tail nor the amount of header padding decides the width.
+bool read_matrix(BitReader& bits, const MatrixColumns& columns, unsigned channels,
+                 unsigned outputs, unsigned mask_bits) {
+    const auto stride = outputs ? outputs : channels + 1;
+    const auto selected = columns.count - columns.inactive.count();
+    for (unsigned i = 0; i < columns.count * stride; ++i) {
+        if (i >= selected * stride && i % stride == 0) {
+            auto shorter = bits;
+            std::uint64_t enabled, mask;
+            if (!shorter.read(1, enabled) || !enabled || !shorter.read(mask_bits, mask) ||
+                static_cast<unsigned>(std::popcount(mask)) == channels) return false;
+        }
+        // Primary coefficients run across inputs per output. A
+        // supplementary column starts with its own scale (C.9).
+        const auto column = outputs ? i % columns.count : i / stride;
+        const bool scale = !outputs && i % stride == 0;
+        std::uint64_t code;
+        if (!bits.read(9, code)) return false;
+        const auto level = code & 255;
+        if (level > 241 || (scale && level < 41)) return false;
+        // The inactive version must have no effect: +unity scale
+        // and zero source contributions, including both signs of zero.
+        if (columns.inactive[column] && (scale ? code != 497 : level != 0)) return false;
+    }
+    return true;
 }
 } // namespace
 
 // TS 102 114 Tables 8-4 and 8-8. Primary coefficients describe an optional
 // reduced output. Supplementary rows include one scale per target channel.
-std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingPrefix previous,
+std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, const MappingPrefix& previous,
                                     const DtsXllFrame& frame, Bytes following) {
     constexpr unsigned outputs[]{1, 2, 2, 3, 3, 4, 4};
     std::uint64_t primary, coefficients, embedded{}, type{}, hierarchy, enabled, mask;
@@ -275,30 +302,21 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
     Mapping result{.primary = primary != 0, .hierarchical = hierarchy != 0, .embedded = embedded != 0,
                    .loro = type == 1, .first = previous.total, .matrix = {}};
     if (coefficients) {
-        unsigned count;
+        auto columns = hierarchy && !primary ? previous.hierarchy_columns : previous.primary_columns;
         if (primary) {
             // §8.3.2, p. 130. N covers the whole primary group regardless
             // of which set carries the reduction matrix.
-            const auto remaining = following_primary(following, frame.channel_sets - previous.wire_sets - 1);
-            if (!remaining) return {};
-            count = (previous.primary + channels + *remaining) * outputs[type];
+            columns.add(channels, !(frame.inactive_sets & (1u << previous.wire_sets)));
+            if (!following_primary(following, frame.channel_sets - previous.wire_sets - 1, columns)) return {};
         } else {
             // §8.6.2.3–4. Parallel rows reach all primaries. A hierarchy
             // reaches its earlier members and must lead to a primary set.
             const auto primaries = (std::uint64_t{1} << previous.primary) - 1;
             result.target_mask = hierarchy ? previous.hierarchy_mask : primaries;
             if (!(result.target_mask & primaries)) return {};
-            count = (channels + 1) * std::popcount(result.target_mask);
         }
-        result.matrix = Fields{bits};
-        // C.9 reserves magnitudes above 241. Each supplementary row
-        // starts with a scale in the narrower range from -40 dB to 0 dB.
-        for (unsigned i = 0; i < count; ++i) {
-            std::uint64_t code;
-            if (!bits.read(9, code)) return {};
-            const auto level = code & 255;
-            if (level > 241 || (!primary && i % (channels + 1) == 0 && level < 41)) return {};
-        }
+        result.matrix = Matrix{Fields{bits}, columns};
+        if (!read_matrix(bits, columns, channels, primary ? outputs[type] : 0, frame.mask_bits)) return {};
     }
     if (!bits.read(1, enabled) || !enabled || !bits.read(frame.mask_bits, mask) ||
         static_cast<unsigned>(std::popcount(mask)) != channels) return {};
@@ -343,7 +361,7 @@ static Fields read_set_header(Bytes& data) {
 }
 
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
-                    MappingPrefix previous) {
+                    const MappingPrefix& previous) {
     auto fields = read_set_header(data);
     ChannelSet set;
     set.channels = fields.read(4) + 1;

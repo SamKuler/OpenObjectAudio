@@ -3,6 +3,7 @@
 
 #include <ooa/bit_reader.hpp>
 #include <ooa/dts_hd.hpp>
+#include <bitset>
 #include <optional>
 
 namespace ooa::dts::xll {
@@ -30,6 +31,24 @@ struct Fields {
     }
 };
 
+// Tables 8-1 and 8-4 allow 16 physical sets of 16 channels. An
+// inactive version can occupy matrix slots but has no PCM planes.
+struct MatrixColumns {
+    unsigned count{};
+    std::bitset<16 * 16> inactive;
+
+    void add(unsigned channels, bool active) {
+        if (!active)
+            for (unsigned i = 0; i < channels; ++i) inactive[count + i] = true;
+        count += channels;
+    }
+};
+
+struct Matrix {
+    Fields fields;
+    MatrixColumns columns;
+};
+
 // The direct mapping is inspected before ExSS inheritance is available.
 // A decoder can revisit the matrix while the AU is alive. Its presence
 // is distinct from the encoder having already folded a channel set.
@@ -37,13 +56,14 @@ struct Mapping {
     bool primary{}, hierarchical{}, embedded{}, loro{};
     unsigned speakers{}, first{};
     std::uint64_t target_mask{}; // One bit per destination plane, in active set order.
-    std::optional<Fields> matrix;
+    std::optional<Matrix> matrix;
 };
 
 // §8.3.2. Only bHierChSet members contribute columns to a hierarchical
 // matrix. Other selected sets still occupy their own decoded planes.
 struct MappingPrefix {
     unsigned total{}, primary{}, primary_sets{}, wire_sets{};
+    MatrixColumns primary_columns{}, hierarchy_columns{};
     std::uint64_t hierarchy_mask{};
     bool primary_matrix{}, parallel_matrix{};
     // Only supplementary sets folded by the encoder establish the
@@ -54,6 +74,8 @@ struct MappingPrefix {
         // Matrix widths depend on the transmitted headers. Only
         // selected versions occupy decoded planes.
         ++wire_sets;
+        if (map.primary) primary_columns.add(channels, active);
+        if (map.hierarchical) hierarchy_columns.add(channels, active);
         if (map.matrix) {
             if (map.primary) primary_matrix = true;
             else if (!map.hierarchical) parallel_matrix = true;
@@ -68,7 +90,7 @@ struct MappingPrefix {
         } else if (map.embedded) embedded_hierarchy = map.hierarchical;
     }
 };
-std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingPrefix previous,
+std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, const MappingPrefix& previous,
                                     const DtsXllFrame& frame, Bytes following);
 
 // Table 8-4. The extra frequency band bit follows the channel mapping.
@@ -143,7 +165,7 @@ struct ChannelSet : Band {
 // Main beds use direct speaker masks. Other carriers have their own bindings.
 enum class Carrier { height, uhd, hd_objects, bed, matrix };
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
-                    MappingPrefix previous = {});
+                    const MappingPrefix& previous = {});
 
 // One set per HD extension layer, up to max_sets per bed and two per UHD audio chunk.
 // The return value is any remaining payload after the final coded segment.

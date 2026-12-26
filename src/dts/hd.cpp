@@ -76,7 +76,7 @@ struct XllSpeakerMap {
     unsigned mask{}, groups{}, selected{};
     std::array<unsigned, 4> speakers{};
     dts::xll::MappingPrefix previous{};
-    bool complete{true}, inactive_primary{}, inactive_hierarchy_member{};
+    bool complete{true};
 
     void add(BitReader& bits, unsigned channels, const DtsXllFrame& frame, Bytes following,
              unsigned group, bool active) {
@@ -95,10 +95,11 @@ struct XllSpeakerMap {
             complete = false;
             return;
         }
-        // A fixed hierarchical matrix counts only earlier members.
-        if (mapping->matrix && !mapping->primary && mapping->hierarchical &&
-            (group || inactive_hierarchy_member)) complete = false;
         if (group) {
+            // §§8.6.2.3–4. Only a fixed owner may address inactive
+            // targets. Version-owned folds stay parallel and compact.
+            if (mapping->matrix && ((!mapping->primary && mapping->hierarchical) ||
+                                    mapping->matrix->columns.inactive.any())) complete = false;
             auto& roles = speakers[group];
             if (roles && roles != mapping->speakers) complete = false;
             roles = mapping->speakers;
@@ -106,14 +107,8 @@ struct XllSpeakerMap {
         if (active) {
             if (mask & mapping->speakers) complete = false;
             mask |= mapping->speakers;
-        } else {
-            inactive_primary |= mapping->primary;
-            inactive_hierarchy_member |= mapping->hierarchical;
         }
         previous.add(*mapping, channels, active);
-        // §§8.3.2 and 8.6.2.3. Lo/Ro and parallel matrices cover all
-        // primaries. Physical and selected primary feeds must agree.
-        if (inactive_primary && (previous.primary_matrix || previous.parallel_matrix)) complete = false;
     }
 };
 

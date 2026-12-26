@@ -56,9 +56,15 @@ struct Downmix {
             const auto& map = set.map;
             std::fill_n(precision.begin() + map.first, set.channels, set.bits);
             if (map.primary || !map.embedded || (upper && !set.upper_downmix)) continue;
-            auto fields = *map.matrix;
-            for (auto targets = map.target_mask; targets; targets &= targets - 1) {
+            auto [fields, columns] = *map.matrix;
+            auto targets = map.target_mask;
+            for (unsigned column = 0; column < columns.count; ++column) {
+                if (columns.inactive[column]) {
+                    if (!fields.bits.skip(9 * (set.channels + 1))) throw std::string_view("truncated_dts_xll_data");
+                    continue;
+                }
                 const auto dest = std::countr_zero(targets);
+                targets &= targets - 1;
                 const auto code = fields.read(9);
                 const auto gain = magnitude(code);
                 const Wide inv = std::lround(65536 / gain);
@@ -108,15 +114,18 @@ void stereo_layout(DtsPcmResult& result) {
 
 // TS 102 114 §8.3.2, Table 8-8 and C.9. One row per output, with
 // inputs in channel-set order. The primary matrix has no scale column.
-void reduce_loro(DtsPcmResult& result, xll::Fields fields, unsigned precision) {
+void reduce_loro(DtsPcmResult& result, xll::Matrix matrix, unsigned precision) {
     std::array<std::array<Wide, 2>, Downmix::max_channels> gains;
     auto inputs = std::span(gains).first(result.channels);
-    for (unsigned side = 0; side < 2; ++side)
-        for (auto& pair : inputs) {
-            const auto code = fields.read(9);
+    for (unsigned side = 0; side < 2; ++side) {
+        unsigned input{};
+        for (unsigned column = 0; column < matrix.columns.count; ++column) {
+            const auto code = matrix.fields.read(9);
+            if (matrix.columns.inactive[column]) continue;
             const auto weight = std::lround(32768 * magnitude(code));
-            pair[side] = code & 256 ? weight : -weight;
+            inputs[input++][side] = code & 256 ? weight : -weight;
         }
+    }
 
     // Normalized PCM up to 24 bits is exact in float. Align every
     // input to the widest primary grid before rounding each product.
@@ -301,7 +310,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     if (previous.primary_sets > xll::max_primary || used.size() - previous.primary_sets > xll::max_supplementary)
         throw std::string_view("unsupported_dts_xll_groups");
 
-    std::optional<xll::Fields> loro;
+    std::optional<xll::Matrix> loro;
     if (output == XllBedDecoder::Output::loro) {
         // Only a complete primary group can be reduced directly.
         // Supplementary sets require a separate intermediate mix.

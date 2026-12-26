@@ -591,13 +591,14 @@ void replacement_matrices() {
         CHECK(unit.status == DtsProbeStatus::frame_ready && unit.asset().xll.direct_speaker_mask == 0x3f);
         expect(reader.decode(data), au == 1 || au == 2, au);
     }
-    // A primary C and an inactive supplementary C. The fixed parallel
-    // fold now reaches the selected centre. A primary reduction leaves
-    // the independent six-channel PCM unchanged.
+    // Both versions can occupy the matrix. Only selected C receives
+    // the LFE contribution, even after skipping an earlier C column.
+    // A primary reduction leaves the six-channel PCM unchanged.
     for (unsigned au = 0; au < 4; ++au) {
         const bool second = au == 1 || au == 2;
-        for (bool loro : {false, true}) {
-            const auto data = alt::primary(au, loro);
+        using enum alt::MatrixCase;
+        for (const auto mode : {parallel, loro, physical_hierarchy, physical_parallel, physical_loro}) {
+            const auto data = alt::primary(au, mode);
             const auto unit = inspect_dts_access_unit(data, true);
             CHECK(unit.status == DtsProbeStatus::frame_ready && unit.asset().xll.direct_speaker_mask == 0x3f);
             CHECK(unit.asset().xll.inactive_sets == (second ? 2 : 4));
@@ -631,10 +632,30 @@ void replacement_matrices() {
     static constexpr unsigned rows[]{473, 497, 0, 0, 473, 0, 241, 0, 473, 0, 0, 0};
     const Set nested{.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = rows, .storage = 16};
     rejected(custom({front, version(centre_a, 2, false, false), version(centre_b, 6, true, false), nested}));
-    // Inactive hierarchy members make the number of columns ambiguous.
-    // With both versions outside it, the extra C column is invalid.
+    // The three-column form has a valid mask at the shorter width.
+    // With both versions outside the hierarchy, the extra C column is invalid.
     rejected(custom({front, version({}, 2, false, false), version({}, 6, true, false), nested}));
     rejected(custom({front, version({}, 2, false), version({}, 6, true), nested}));
+    // A complete L, R, inactive A, selected B matrix. The +unity
+    // fourth scale starts with 1 and five mask bits, excluding a
+    // shorter three-channel direct map. It must stay unambiguous.
+    auto physical = nested;
+    unsigned slots[]{497, 497, 0, 0, 497, 0, 241, 0, 497, 0, 0, 0, 497, 0, 0, 473};
+    physical.matrix = slots;
+    const auto with_slots = [&] {
+        return custom({front, version({}, 2, false, false), version({}, 6, true, false), physical});
+    };
+    CHECK(dts::XllBedDecoder{}.decode(with_slots()));
+    slots[12] = 297; // +41 and zero prefix: three set bits in the alternate mask.
+    rejected(with_slots());
+    slots[12] = 241; // A polar interpretation also remains possible.
+    rejected(with_slots());
+    slots[12] = 497;
+    slots[8] = 241; // Inactive target with a negative scale.
+    rejected(with_slots());
+    slots[8] = 497;
+    slots[11] = 473; // Nonzero contribution to the inactive target.
+    rejected(with_slots());
     // A participating active C and an inactive version outside the
     // hierarchy give three targets by either physical or active count.
     static constexpr unsigned routes[]{497, 497, 0, 0, 497, 0, 241, 0, 497, 0, 0, 497};
@@ -657,6 +678,26 @@ void replacement_matrices() {
     const Set fold{.channels = 1, .first_channel = 2, .mask = 1, .matrix = centre_a, .parallel = true};
     const auto primary_versions = custom({pair(0, true), pair(7, false), fold}, 3, 3);
     rejected(primary_versions);
+    // Skip two primary inputs at once. Both shorter boundaries must
+    // be impossible. The last scale can masquerade as a one-bit mask
+    // even though the first candidate cannot.
+    unsigned pair_slots[]{497, 0, 497, 256, 497, 497, 497, 0};
+    auto pair_fold = fold;
+    pair_fold.matrix = pair_slots;
+    const auto with_pair = [&] { return custom({pair(7, false), pair(0, true), pair_fold}, 3, 3); };
+    auto restored = reader.decode(with_pair());
+    CHECK(restored && restored.channels == 3 && restored.frames == 512);
+    for (unsigned i = 0; i < restored.frames; ++i) {
+        CHECK(restored.pcm[3 * i] * 0x1p23 == sample(0, i) - sample(2, i));
+        CHECK(restored.pcm[3 * i + 1] * 0x1p23 == sample(1, i));
+        CHECK(restored.pcm[3 * i + 2] * 0x1p23 == sample(2, i));
+    }
+    pair_slots[6] = 320; // +64 then zero: one set bit at the intermediate boundary.
+    rejected(with_pair());
+    pair_slots[6] = 497;
+    pair_fold.replacement = 2;
+    pair_fold.active = true;
+    rejected(with_pair()); // Compatibility folds retain selected targets only.
     // The inactive C before the selected primary cannot terminate the
     // primary group. A two-input Lo/Ro matrix for L R C is too short.
     auto skipped = version({}, 2, false), chosen = version({}, 6, true);
@@ -665,13 +706,29 @@ void replacement_matrices() {
     // An inactive compatibility matrix addressing just L R also lacks
     // the selected primary C that follows it.
     rejected(custom({front, version(centre_a, 2, false), chosen}, 3, 3));
-    // With both C versions marked primary, even a matrix matching the
+    // With both C versions marked primary, a matrix matching just the
     // three selected inputs leaves the physical input count ambiguous.
     static constexpr unsigned trio[]{497, 0, 473, 0, 497, 217};
     chosen.matrix = trio;
     chosen.embedded = false;
     skipped.primary = true;
     rejected(custom({front, skipped, chosen}, 3, 3));
+    // Lo/Ro stores all inputs of each output consecutively. A nonzero
+    // coefficient for the inactive C is unsafe on either output.
+    unsigned stereo_ab[]{497, 0, 473, 0, 0, 497, 473, 256};
+    auto fixed = reduced;
+    fixed.matrix = stereo_ab;
+    chosen.matrix = {};
+    const auto with_stereo = [&] { return custom({fixed, chosen, skipped}, 3, 3); };
+    CHECK(dts::XllBedDecoder{}.decode(with_stereo()));
+    stereo_ab[3] = 473;
+    rejected(with_stereo());
+    stereo_ab[3] = 0;
+    stereo_ab[7] = 217;
+    rejected(with_stereo());
+    stereo_ab[7] = 0;
+    stereo_ab[6] = 259; // Two set bits at the shorter mask boundary.
+    rejected(with_stereo());
     // Without the matrix, the same primary versions remain direct.
     const Set plain{.channels = 1, .first_channel = 2, .mask = 1};
     CHECK(dts::XllBedDecoder{}.decode(custom({pair(0, true), pair(7, false), plain}, 3, 3)));
@@ -683,7 +740,8 @@ void replacement_bands() {
     const std::array roles{front_left, front_right, centre, lfe, surround_left, surround_right};
     for (const auto& [rate, clock] : {std::pair{4u, 0u}, std::pair{8u, 1u}, std::pair{14u, 2u}}) {
         dts::XllBedDecoder decoder;
-        for (const auto mode : {low, both, version_rows, hierarchical, detached_primary}) {
+        for (const auto mode : {low, both, version_rows, hierarchical, detached_primary,
+                                physical_hierarchy, physical_parallel}) {
             for (bool version : {false, true}) {
                 // Exercise both legal orders around the parallel fold.
                 const bool rear_first = version && (mode == low || mode == both);

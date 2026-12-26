@@ -17,7 +17,10 @@ inline Bytes band_frame(unsigned rate_code, std::span<const Set> sets,
     for (const auto& set : sets) {
         const auto count = set.channels, bits = width(set);
         Bits h;
-        const unsigned size = set.mask ? 26 : set.replacement ? 12 : 10;
+        // The original 26-byte speaker header fits eight coefficients.
+        const auto codes = static_cast<unsigned>(set.matrix.size());
+        const unsigned extra = codes > 8 ? ((codes - 8) * 9 + 7) / 8 : 0;
+        const unsigned size = set.mask ? 26 + extra : set.replacement ? 12 : 10;
         h.put(10, size - 1); h.put(4, count - 1); h.put(count, (1u << count) - 1);
         h.put(5, bits - 1); h.put(5, bits - 1); h.put(4, rate_code);
         h.put(2, 0); h.put(2, set.replacement);
@@ -196,26 +199,37 @@ inline Bytes hierarchy(unsigned au) {
     return wrap_xll(xll_frame(body, static_cast<unsigned>(sets.size()), true), 6, 24);
 }
 
-// §8.3.2. One C is primary, its alternate is an inactive supplementary
-// set. All physical primary feeds take part. Lo/Ro uses L R C Ls Rs LFE,
-// while the fixed parallel fold reaches L R C on their own sample grids.
-inline Bytes primary(unsigned au, bool loro) {
-    constexpr unsigned stereo[]{497, 0, 473, 217, 0, 449, 0, 497, 217, 0, 473, 241};
-    constexpr unsigned parallel[]{497, 497, 0, 0, 497, 0, 241, 0, 497, 0, 0, 473};
-    const auto version = [](unsigned ch, bool active) {
-        return Set{.channels = 1, .first_channel = ch, .mask = 1, .precision = 20,
-                   .primary = active, .parallel = true, .replacement = 1, .active = active};
-    };
+// §8.3.2. The compact forms mark only the selected C as primary.
+// The physical forms carry both versions in wire order. Inactive C
+// has zero weight in both stereo rows or a neutral surround column.
+enum class MatrixCase { parallel, loro, physical_parallel, physical_loro, physical_hierarchy };
+
+inline Bytes primary(unsigned au, MatrixCase mode) {
+    const bool loro = mode == MatrixCase::loro || mode == MatrixCase::physical_loro;
+    const bool physical = mode != MatrixCase::parallel && mode != MatrixCase::loro;
+    const bool hierarchy = mode == MatrixCase::physical_hierarchy;
     const bool second = au == 1 || au == 2;
+    constexpr unsigned stereo[]{497, 0, 473, 217, 0, 449, 0, 497, 217, 0, 473, 241};
+    const unsigned stereo_ab[]{497, 0, second ? 0u : 473u, second ? 473u : 0u, 217, 0, 449,
+                               0, 497, second ? 0u : 217u, second ? 217u : 0u, 0, 473, 241};
+    constexpr unsigned parallel[]{497, 497, 0, 0, 497, 0, 241, 0, 497, 0, 0, 473};
+    const unsigned fold_ab[]{497, 497, 0, 0, 497, 0, 241, 0,
+                             497, 0, 0, second ? 0u : 473u, 497, 0, 0, second ? 473u : 0u};
+    const auto version = [=](unsigned ch, bool active) {
+        return Set{.channels = 1, .first_channel = ch, .mask = 1, .precision = 20,
+                   .primary = !hierarchy && (active || physical), .parallel = !hierarchy,
+                   .replacement = 1, .active = active};
+    };
     Set sets[]{{2, 0, 6}, version(2, !second), version(6, second),
-               {.channels = 3, .first_channel = 3, .mask = 0x38, .storage = 16, .primary = loro, .parallel = true}};
+               {.channels = 3, .first_channel = 3, .mask = 0x38, .storage = 16, .primary = loro, .parallel = !hierarchy}};
     if (loro) {
-        // Exercise lookahead from before, between and after the two C headers.
+        // Full matrices alternate between a fixed owner before and
+        // after both C headers, exercising lookahead and accumulated slots.
         constexpr unsigned order[]{1, 0, 2, 3};
-        auto& owner = sets[order[au]];
-        owner.matrix = stereo;
+        auto& owner = sets[physical ? (au % 2) * 3 : order[au]];
+        owner.matrix = physical ? std::span<const unsigned>(stereo_ab) : std::span<const unsigned>(stereo);
         owner.embedded = false;
-    } else sets[3].matrix = parallel;
+    } else sets[3].matrix = physical ? std::span<const unsigned>(fold_ab) : std::span<const unsigned>(parallel);
 
     Bytes body;
     append_sets(body, {sets[0], sets[1], sets[2], sets[3]}, 24, true, {0, 4}, [=](unsigned ch, unsigned i) {
@@ -248,7 +262,7 @@ inline std::vector<Bytes> stream() {
 // independent centre signals. Only the fixed surrounds fold into L/R.
 // The separate version_rows case exercises OOA's compatibility convention
 // for embedded matrices on replacement sets.
-enum class Fold { low, both, hierarchical, detached_primary, version_rows };
+enum class Fold { low, both, hierarchical, detached_primary, version_rows, physical_parallel, physical_hierarchy };
 
 inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear_first = false) {
     using namespace dts_uhd_fixture::bands;
@@ -258,6 +272,13 @@ inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear
         {.channels = 1, .first_channel = 6, .mask = 1, .replacement = 1, .active = version},
         {.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = surround, .storage = 16, .parallel = true}
     }};
+    const unsigned physical_rows[]{473, 497, 0, 0, 473, 0, 241, 0,
+                                   497, 0, 0, version ? 0u : 473u, 497, 0, 0, version ? 473u : 0u};
+    const bool physical = mode == Fold::physical_hierarchy || mode == Fold::physical_parallel;
+    if (physical) {
+        sets[1].primary = sets[2].primary = sets[3].parallel = mode == Fold::physical_parallel;
+        sets[3].matrix = physical_rows;
+    }
     if (mode == Fold::version_rows) {
         sets[1].matrix = centre_a;
         sets[2].matrix = centre_b;
@@ -293,25 +314,25 @@ inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear
     // Fold on the native grid of each band, including the initial
     // decimator state. D.11 gives +/-round(32768 * sqrt(2)) = +/-46341.
     // A 16-bit surround into 24-bit L/R shifts by 15 + 16 - 24 = 7.
-    for (unsigned side = 0; side < 2; ++side) {
-        auto& dest = channels[side];
-        const auto mix = [&](const Channel& src, int gain, unsigned shift) {
-            const auto decode = [](unsigned code) { return static_cast<int>(code >> 1) ^ -int(code & 1); };
-            for (unsigned b = 0; b < (upper ? 2u : 1u); ++b) {
-                auto& row = dest.codes[b];
-                for (unsigned i = 0; i < row.size(); ++i) {
-                    const int value = decode(row[i]) + fold(gain, decode(src.codes[b][i]), shift);
-                    row[i] = static_cast<unsigned>(value < 0 ? -2 * value - 1 : 2 * value);
-                }
+    const auto mix = [&](Channel& dest, const Channel& src, int gain, unsigned shift) {
+        const auto decode = [](unsigned code) { return static_cast<int>(code >> 1) ^ -int(code & 1); };
+        for (unsigned b = 0; b < (upper ? 2u : 1u); ++b) {
+            auto& row = dest.codes[b];
+            for (unsigned i = 0; i < row.size(); ++i) {
+                const int value = decode(row[i]) + fold(gain, decode(src.codes[b][i]), shift);
+                row[i] = static_cast<unsigned>(value < 0 ? -2 * value - 1 : 2 * value);
             }
-            if (upper)
-                for (unsigned i = 0; i < dest.history.size(); ++i)
-                    dest.history[i] += fold(gain, static_cast<int>(src.history[i]), shift);
-        };
+        }
+        if (upper)
+            for (unsigned i = 0; i < dest.history.size(); ++i)
+                dest.history[i] += fold(gain, static_cast<int>(src.history[i]), shift);
+    };
+    if (physical) mix(channels[version ? 3 : 2], channels[6], 23170, 7);
+    for (unsigned side = 0; side < 2; ++side) {
         if (mode == Fold::version_rows)
-            mix(channels[version ? 3 : 2], side ? gains.centre_right : gains.centre_left, 15);
+            mix(channels[side], channels[version ? 3 : 2], side ? gains.centre_right : gains.centre_left, 15);
         const int gain = mode == Fold::version_rows ? gains.surround : 46341;
-        mix(channels[(rear_first ? 2 : 4) + side], side ? -gain : gain, 7);
+        mix(channels[side], channels[(rear_first ? 2 : 4) + side], side ? -gain : gain, 7);
     }
     if (mode == Fold::detached_primary) {
         // Move the two independent versions in front of the L/R pair.

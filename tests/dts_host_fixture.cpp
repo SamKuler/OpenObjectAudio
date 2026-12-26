@@ -435,10 +435,15 @@ int main(int argc, char** argv) {
     Bytes xll_hierarchy;
     for (unsigned au = 0; au < 4; ++au) mode1::append(xll_hierarchy, standalone::alternate::hierarchy(au));
     write("xll-hierarchy-versions.dts", xll_hierarchy, 1);
-    for (bool reduce : {false, true}) {
+    using MatrixCase = standalone::alternate::MatrixCase;
+    for (const auto& [name, mode] : {std::pair{"xll-primary-parallel.dts", MatrixCase::parallel},
+                                     std::pair{"xll-primary-loro.dts", MatrixCase::loro},
+                                     std::pair{"xll-physical-hierarchy.dts", MatrixCase::physical_hierarchy},
+                                     std::pair{"xll-physical-parallel.dts", MatrixCase::physical_parallel},
+                                     std::pair{"xll-physical-loro.dts", MatrixCase::physical_loro}}) {
         Bytes stream;
-        for (unsigned au = 0; au < 4; ++au) mode1::append(stream, standalone::alternate::primary(au, reduce));
-        write(reduce ? "xll-primary-loro.dts" : "xll-primary-parallel.dts", stream, 1);
+        for (unsigned au = 0; au < 4; ++au) mode1::append(stream, standalone::alternate::primary(au, mode));
+        write(name, stream, 1);
     }
     Bytes xll_dual;
     for (const auto& au : standalone::alternate::dual_stream()) mode1::append(xll_dual, au);
