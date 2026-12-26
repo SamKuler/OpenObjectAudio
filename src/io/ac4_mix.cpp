@@ -178,26 +178,29 @@ Ac4MixReport decode_ac4_mix_file(const std::filesystem::path& path, const Ac4Mix
         if (!choice.error.empty()) decode_error(offset, choice.error);
         if (report.switches < options.switches.size() && options.switches[report.switches].first == transmissions)
             mixer.set_mode(options.switches[report.switches++].second);
-        ++transmissions;
         const ac4::AsfDecoder::Input input{info, data, choice.index, options.index || options.id};
-        // Mixing itself can overflow without lookahead. Queue even the
-        // current AU before decoding so the output always has an owner.
-        pending.push_back(offset);
+        if (transmissions++ == 0) {
+            report.first_index = choice.index;
+            report.first_count = info.frame.presentations;
+            report.first_id = input.program().id;
+        }
+        // Queue one source position per codec frame, including the current
+        // frame because the mixer can overflow without any lookahead.
+        if (!mixer.assembling()) pending.push_back(offset);
         Mix::Result result;
         try {
             result = mixer.decode(input);
         } catch (const ac4::PcmOverflow& error) {
-            decode_error(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding] : offset, error.message);
+            decode_error(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding] : pending.back(),
+                         error.message);
         }
-        if (!result.error.empty()) decode_error(offset, result.error);
-        if (transmissions == 1) {
+        if (!result.error.empty()) decode_error(pending.back(), result.error);
+        if (mixer.assembling()) return;
+        if (report.speakers.empty()) {
             report.main_group = result.main_group;
             report.associated_group = result.associated_group;
             report.associated_channels = mixer.associated_channels();
             report.classifier = mixer.associated_classifier();
-            report.first_index = choice.index;
-            report.first_count = info.frame.presentations;
-            report.first_id = input.program().id;
             report.speakers = Mix::labels(mixer.channel_mode());
             report.frame_rate_index = mixer.transmission_index();
             report.sample_rate = mixer.sample_rate();
@@ -213,6 +216,8 @@ Ac4MixReport decode_ac4_mix_file(const std::filesystem::path& path, const Ac4Mix
     };
     if (options.stream) read_movie(file, options, sink, consume);
     else read_raw(file, consume);
+    if (mixer.assembling())
+        fail(OOA_TRUNCATED, "ac4_mix", "truncated AC-4 audio fragment sequence", pending.back());
     try {
         for (auto tail = mixer.finish(); !tail.empty(); tail = mixer.finish()) emit(tail);
     } catch (const ac4::PcmOverflow& error) {

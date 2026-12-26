@@ -391,10 +391,16 @@ ooa streams decode ac4-mix input.ac4 mix.f32le --mix main --mix-switch 120:combi
 
 `ac4-mix` 解码一个版本 1 呈现中的主节目组和附属音频组，例如导演解说。按 [Part 2 表 53–54](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=156)，`presentation_config=2` 的第一组为主节目、第二组为附属音频。`presentation_config=5` 限两个组，按 `content_classifier` 区分：0、1、6、7 为主节目，2、3、5 为附属音频。缺少分类、两组同类或含对白组（4）时拒绝。
 
-- 每组一个本地声道子流，`rate_factor=1`，整帧传输。两组均使用基础采样率。目录与音频的其余限制同 [Part 2 声道组](#part-2-声道组)。
+- 每组一个本地声道子流，`rate_factor=1`。两组共用基础采样率和呈现时钟，支持整帧及[两片、四片传输](#高帧率音频分片)。目录与音频的其余限制同 [Part 2 声道组](#part-2-声道组)。
 - [表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157) 的 `md_compat` 按两组全频轨道之和计算，单独编码的 LFE 除外。0、1、2、3 级上限分别为 2、6、9、11，7 级允许更多轨道。即使仅导出主节目，两组也共同计入上限。
 - 输出采用主节目的声道布局和顺序，即 [§6.3.3.1.27](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=170) 的 `pres_ch_mode`。多声道附属音频按扬声器身份并入主布局，主布局缺少的附属声道返回 `unsupported AC-4 associated channels outside the main layout`。单声道附属音频按 `pan_associated` 声像，缺省为 0°。
-- 两组在每帧都解码，各自保留重叠窗、重采样和工具历史。`--mix main|associated|combined` 选择纯主声、纯解说或组合，`--mix-switch AU:MODE,...` 从指定传输帧起切换，帧号从 0 计。每个输出块使用其所属编码帧解码时的模式和增益，切换和增益变化落在块边界，不做交叉淡化。`finish` 排空两组的重采样尾部，并沿用最后一帧的模式。
+- 两组逐帧解码，各自保留重叠窗、重采样和工具历史。`--mix main|associated|combined` 选择纯主声、纯解说或组合。`--mix-switch AU:MODE,...` 与文件接口的 `switches` 从指定传输帧的首个采样点起直接切换，帧号从 0 计。
+
+按 [Part 2 §5.1.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=56)，分片输入的呈现子流随首片完整给出。主辅角色与组增益的对应关系取自首片目录。两个音频子流分别组装，允许切分位置不同和空片。每收齐一个编码帧，两组各解码一次，呈现元数据也只统计一次。
+
+[混音器](../../src/ac4/associated_mix.cpp)按传输帧的五相时钟记录切换点。编码帧经过重采样预读和末尾排空，仍保留各段的模式和增益。例如传输索引 11、四片一组、序号从 0 开始时，前四片依次覆盖 400、400、401、400 个采样点。`--mix main --mix-switch 2:associated` 让首块的前 800 点播放主声，后 801 点播放解说。
+
+`frame_rate_index` 为传输索引。`--preroll`、文件接口的 `preroll` 与摘要的 `access_units` 按完整编码帧计。预卷保留传输帧的原始切换序号。[电影时间轴](ac4-mp4.md#按电影时间轴导出)在混音后裁剪。文件结束时缺少续片，文件接口返回 `OOA_TRUNCATED` 并指向首片。组装错误、解码错误和混音溢出同样定位到所属编码帧的首片。
 
 增益按以下顺序相乘：
 
@@ -411,7 +417,7 @@ ooa streams decode ac4-mix input.ac4 mix.f32le --mix main --mix-switch 120:combi
 
 摘要中的 `main_group`、`associated_group`（呈现内位置）、`associated_channels` 和 `associated_classifier` 描述首帧。`mix` 记录初始模式，`mix_switches` 统计流内已执行的切换指令，`associated_metadata_frames` 统计携带 `b_associated` 的帧数。`associated_gain_db` 以数字报告用户增益，`--associated-gain -inf` 将附属音频静音并报告字符串 `"-inf"`。C 与 Python 读取器继续拒绝含两个组的呈现。
 
-[测试](../../tests/ac4_associated_mix.py)以自写码流核对单声道、立体声、5.1 和 7.1 主节目的解说混合，含 5.1 解说的 LFE 定位。参考为同一编码元素单独构成单组呈现时的解码结果。纯主声与参考逐值相同，纯解说和组合与按上述规则独立计算的结果相差小于 1×10⁻⁸。逐帧改变组增益、`b_keep`、缩放、静音和声像，覆盖按分类确定角色、物理槽位交换、带预卷的多次切换、29.97 fps 重采样下末块排空、跨切换点的电影时间轴裁剪、拼接增益隔离和浮点溢出定位。尚无商业编码器或解码器的对照。
+[测试](../../tests/ac4_associated_mix.py)以自写码流核对单声道、立体声、5.1 和 7.1 主节目的解说混合，含 5.1 解说的 LFE 定位。参考为同一编码元素单独构成单组呈现时的解码结果。纯主声与参考逐值相同，纯解说和组合与按上述规则独立计算的结果相差小于 1×10⁻⁸。整帧测试覆盖组增益、`b_keep`、缩放、静音、声像和拼接增益隔离。分片测试在表 18 的 11 种时钟组合上逐样本核对编码帧内切换、角色顺序与物理槽位变化。另测预卷后的 5.1 回调、拼接跳相、末块排空、跨切换点的电影剪辑、缺片和浮点溢出定位。商业编码器和解码器对照待验证。
 
 ### 输入元数据
 

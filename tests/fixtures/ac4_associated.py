@@ -11,6 +11,7 @@ from ac4_objects_cli import audio_data
 import ac4_rate_cli as rates
 from ac4_surround_cli import SPEAKERS, coded_audio
 from fixtures.ac4_grouped_channels import _group, audio_metadata
+from fixtures.ac4_hfr import RATES
 from fixtures.ac4_presentations import _identifier, _packet
 
 
@@ -50,12 +51,14 @@ def presentation_data(mode, *, dialnorm=96, groups=2, gains=None, keep=False, as
     return bits(fields)
 
 
-def _program(compat, refs, *, config, index, identifier, independent, slot):
+def _program(compat, refs, *, config, index, identifier, independent, slot, fraction):
     fields = [(0, 1), (config, 3), (2, 2), (compat, 3)] + _identifier(identifier)
     if index <= 4 or 7 <= index <= 9:
         fields += [(0, 1)]  # Rate factor 1.
     if 5 <= index <= 12:
-        fields += [(0, 1)]  # Rate fraction 1.
+        fields += [(fraction > 1, 1)]
+        if index >= 10 and fraction > 1:
+            fields += [(fraction == 4, 1)]
     fields += [(0, 11), (0, 1)]  # EMDF info and filter, b_multi_pid.
     if config == 5:
         fields += [(len(refs) - 2, 2)]
@@ -76,7 +79,8 @@ def _audio(mode, index):
 
 def frame(seq, main_mode=1, associated_mode=0, *, index=13, rate=48000, independent=True, config=2,
           refs=(0, 1), classifiers=(None, None), presentation=None, compat=None, main_audio=None,
-          associated_audio=None, multipliers=(False, False), swap_slots=False, identifier=None, global_sync=None):
+          associated_audio=None, multipliers=(False, False), swap_slots=False, identifier=None, global_sync=None,
+          fraction=1, neighbor=None):
     """One transmission frame. TOC group 0 is the main group, group 1 the associated group.
 
     refs lists the TOC groups in presentation order. With swap_slots the
@@ -87,31 +91,47 @@ def frame(seq, main_mode=1, associated_mode=0, *, index=13, rate=48000, independ
         tracks = sum(mode + 1 if mode <= 2 else len(set(SPEAKERS[mode]) - {'LFE'})
                      for mode in (main_mode, associated_mode))
         compat = 0 if tracks <= 2 else 1 if tracks <= 6 else 2 if tracks <= 9 else 3 if tracks <= 11 else 7
+    clock = RATES.get((index, fraction), index)
     if main_audio is None:
-        main_audio = _audio(main_mode, index)
+        main_audio = _audio(main_mode, clock)
     if associated_audio is None:
-        associated_audio = mono_audio(index) if associated_mode == 0 else _audio(associated_mode, index)
+        associated_audio = mono_audio(clock) if associated_mode == 0 else _audio(associated_mode, clock)
     if presentation is None:
         presentation = presentation_data(main_mode)
     payloads = [pack('>H', len(a) << 1) + a + audio_metadata(m)
                 for a, m in ((main_audio, main_mode), (associated_audio, associated_mode))]
+    if fraction > 1:
+        phase = seq % fraction
+        if phase:
+            presentation, independent = b'', False
+        # Split audio_size on the main side. Commentary starts with an empty slice.
+        for i, payload in enumerate(payloads):
+            cuts = [0] + [k-i for k in range(1, fraction)] + [len(payload)]
+            payloads[i] = payload[cuts[phase]:cuts[phase+1]]
     slots = (2, 1) if swap_slots else (1, 2)
     parts = [presentation] + (payloads[::-1] if swap_slots else payloads)
     groups = []
     for k, mode in enumerate((main_mode, associated_mode)):
         groups += _descriptor(mode, independent, rate, multipliers[k], slots[k], classifiers[k])
     primary = _program(compat, refs, config=config, index=index, identifier=identifier,
-                       independent=independent, slot=0)
+                       independent=independent, slot=0, fraction=fraction)
     if global_sync is None:
         global_sync = independent
     toc = [(2, 2), (seq, 10), (0, 1), (rate == 48000, 1), (index, 4), (global_sync, 1)]
-    return _packet(toc + [(1, 1), (0, 2)] + primary + groups, parts)
+    directory = [(1, 1), (0, 2)] + primary
+    if neighbor is not None:
+        # A second presentation shares the same physical substreams.
+        other = _program(compat, refs, config=config, index=index, identifier=neighbor,
+                         independent=independent, slot=0, fraction=fraction)
+        directory = [(1, 2), (0, 5)] + other + primary
+    return _packet(toc + directory + groups, parts)
 
 
-def mix_dsi(index, *, mode=1, mask=1, groups=((1, 0), (2, 0)), classifiers=None):
+def mix_dsi(index, *, mode=1, mask=1, groups=((1, 0), (2, 0)), classifiers=None, fraction=1):
     """Part 2 E.10–11. Stereo programme and mono commentary, presentation ID 7."""
     config = 5 if classifiers else 2
-    fields = [(config, 5), (1, 3), (1, 1), (7, 5), (0, 19), (1, 1), (mode, 5), (mask, 24), (0, 3)]
+    fields = [(config, 5), (1, 3), (1, 1), (7, 5), (0, 2), (fraction // 2, 2), (0, 15),
+              (1, 1), (mode, 5), (mask, 24), (0, 3)]
     if config == 5:
         fields += [(len(groups) - 2, 3)]
     for i, (channels, multiplier) in enumerate(groups):

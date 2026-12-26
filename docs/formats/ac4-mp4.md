@@ -37,7 +37,9 @@ ooa streams decode ac4-ajoc-adaptive movie.mp4 audio.f32le --coded-stream 1 --pr
 
 [解码路径](../../src/ac4/mp4.cpp)依据 [Part 2 附录 E.6.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=226) 先在 DSI v1 中选择，再按有效 ID 逐帧匹配 TOC。9 位扩展 ID 覆盖 5 位短 ID。匿名项要求两边都只有一个匿名呈现。省略选择参数时仍检查非空的 DSI v1，空 DSI 目录沿用单呈现 TOC。单组解码检查兼容级别、时钟、音频子流数、声道或对象编码，以及 A-JOC 模式与全频上下混数量。位置重排不影响按 ID 跟踪。
 
-[`ac4-mix`](ac4.md#主节目与解说混合) 按[附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=230) 将 DSI v1 两组描述与 TOC 中呈现引用的组逐项匹配。校验组数、每组的子流数、编码类型、采样率倍数、声道掩码及呈现总布局。`presentation_config=5` 另核对决定主辅角色的 `content_classifier`。立体声主节目与单声道解说的呈现模式为立体声。[混音回归](../../tests/ac4_associated_mix.py)覆盖普通 MP4、分片 MP4 及跨切换点的电影时间轴剪辑。
+[`ac4-mix`](ac4.md#主节目与解说混合) 按[附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=230) 将 DSI v1 两组描述与 TOC 中呈现引用的组逐项匹配。校验呈现时钟、组数、每组的子流数、编码类型、采样率倍数、声道掩码及呈现总布局。`presentation_config=5` 另核对决定主辅角色的 `content_classifier`。立体声主节目与单声道解说的呈现模式为立体声。
+
+高帧率主辅混音中，一个 MP4 样本对应一个传输 AU。两组共用一个分片数，按每 2 或 4 个样本组装一个编码帧。切换按传输 AU 定位，电影编辑从混音后的 PCM 取样。[混音回归](../../tests/ac4_associated_mix.py)在普通 MP4 和非零 `tfdt` 的分片 MP4 上核对四片输入的末帧剪辑，取出切换点前后各 10 个采样点，并检查 DSI 与 TOC 的分片数冲突。
 
 版本 1 单组单子流的解码还会校验 [DSI 采样率倍频与声道组](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236)。声道呈现的 `dsi_presentation_ch_mode` 须与 TOC 的声道模式一致。同为七个主声道的布局还要区分后方、前宽和顶部扬声器。模式 0–10 按表 A.27 和附录 E.10.3 对照呈现、子流的全频组掩码。E.10.3 的计算省略 LFE 组，含 LFE 的模式以声道模式确定低频通道。组内有多条子流时，`ac4_substream_group_dsi` 的每一项按声明次序与 TOC 中的同位子流对照采样率倍频、`b_ajoc` 及下混和上混数量。按[§6.3.3.1.27 伪代码 25](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=171)和[附录 E.10.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=232)，含对象的呈现要求 `b_presentation_channel_coded=0`，与子流数无关。直接对象子流还须标为仅含动态对象，床或 ISF 标志置位即视为不一致。详见[目录回归](../../tests/ac4_mp4.py)、[时钟与裁剪回归](../../tests/ac4_hfr_movie.py)和[多子流直接对象回归](../../tests/ac4_direct_substreams_mp4.py)。
 

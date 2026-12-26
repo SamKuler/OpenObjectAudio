@@ -6,8 +6,14 @@
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
+#include <utility>
 
 namespace ooa::ac4 {
+
+AssociatedMix::AssociatedMix() {
+    main_.set_allow_hfr(true);
+    associated_.set_allow_hfr(true);
+}
 
 std::vector<AssociatedMix::Label> AssociatedMix::labels(unsigned mode) {
     using enum Label;
@@ -122,7 +128,6 @@ AssociatedMix::Result AssociatedMix::decode(const AsfDecoder::Input& input, bool
     const auto role = roles(input);
     if (!role.error.empty()) return {role.error};
     const auto& program = input.program();
-    if (program.rate_fraction != 1) return {"unsupported fragmented AC-4 main and associated mix"};
     const auto& main = input.info.groups[program.groups[role.main]];
     const auto& associated = input.info.groups[program.groups[role.associated]];
     for (const auto* group : {&main, &associated}) {
@@ -135,26 +140,33 @@ AssociatedMix::Result AssociatedMix::decode(const AsfDecoder::Input& input, bool
     const auto& a = associated.audio.front();
     if (m.sample_rate != a.sample_rate)
         return {"unsupported AC-4 sampling frequency difference between main and associated audio"};
-    const auto main_mode = *m.channel_mode, associated_mode = *a.channel_mode;
-    // §§5.10.2.1–3: a mono associated signal is panned. Otherwise every
-    // associated channel embeds into the main layout, which therefore
-    // equals pres_ch_mode.
-    const auto out = labels(main_mode), in = labels(associated_mode);
-    // Table 55 counts every contributing track except mono_data(1) LFE.
-    constexpr int track_limits[]{2, 6, 9, 11};
-    const auto fullband = [](const auto& order) {
-        return std::ranges::count_if(order, [](Label label) { return label != Label::LFE; });
-    };
-    if (const auto level = *program.md_compat; level < std::size(track_limits) &&
-        fullband(out) + fullband(in) > track_limits[level])
-        return {"AC-4 main and associated tracks exceed md_compat level"};
-    std::vector<unsigned> map;
-    if (associated_mode != 0) {
-        for (const auto label : in) {
-            const auto it = std::find(out.begin(), out.end(), label);
-            if (it == out.end()) return {"unsupported AC-4 associated channels outside the main layout"};
-            map.push_back(static_cast<unsigned>(it - out.begin()));
+    // Both groups share the presentation clock. Its gain list belongs to
+    // the first TOC (§5.1.3), even if later directories reorder groups.
+    if (!assembling()) {
+        main_group_ = role.main;
+        associated_group_ = role.associated;
+        classifier_ = associated.content_classifier;
+        main_mode_ = *m.channel_mode;
+        const auto out = labels(main_mode_), in = labels(*a.channel_mode);
+        // Table 55 counts every contributing track except mono_data(1) LFE.
+        constexpr int track_limits[]{2, 6, 9, 11};
+        const auto fullband = [](const auto& order) {
+            return std::ranges::count_if(order, [](Label label) { return label != Label::LFE; });
+        };
+        if (const auto level = *program.md_compat; level < std::size(track_limits) &&
+            fullband(out) + fullband(in) > track_limits[level])
+            return {"AC-4 main and associated tracks exceed md_compat level"};
+        // §§5.10.2.1–3: pan mono, embed other channels in the main layout.
+        map_.clear();
+        if (*a.channel_mode != 0) {
+            for (const auto label : in) {
+                const auto it = std::find(out.begin(), out.end(), label);
+                if (it == out.end()) return {"unsupported AC-4 associated channels outside the main layout"};
+                map_.push_back(static_cast<unsigned>(it - out.begin()));
+            }
         }
+        pending_.emplace_back();
+        frame_samples_ = 0;
     }
     main_.select_group(role.main, role.main);
     associated_.select_group(role.associated, role.main);
@@ -162,20 +174,22 @@ AssociatedMix::Result AssociatedMix::decode(const AsfDecoder::Input& input, bool
     if (!first.error.empty()) return {first.error};
     auto second = associated_.decode(input, multichannel, seven_channel);
     if (!second.error.empty()) return {second.error};
-    // Both decoders fixed their layouts on the first frame and refuse changes.
-    main_mode_ = main_mode;
-    map_ = std::move(map);
-    classifier_ = associated.content_classifier;
+    // A switch uses the transmission boundary, not the arrival of its PCM.
+    auto& envelope = pending_.back();
+    if (envelope.empty() || envelope.back().mode != mode_ || envelope.back().user_gain != associated_gain_)
+        envelope.push_back({frame_samples_, mode_, associated_gain_});
+    frame_samples_ += clock_.advance(input.info.frame).samples;
+    if (assembling()) return {};
     // b_associate_is_mono describes the associated substream.
-    if (first.input.associated && first.input.associated->pan_degrees.has_value() != (associated_mode == 0))
+    if (first.input.associated && first.input.associated->pan_degrees.has_value() != (*a.channel_mode == 0))
         return {"conflicting AC-4 associated mono flag"};
 
-    Result result{.input = first.input, .main_group = role.main, .associated_group = role.associated};
-    result.input.dialogue = first.input.dialogue || second.input.dialogue;
+    Result result{.input = std::move(first.input), .main_group = main_group_, .associated_group = associated_group_};
+    result.input.dialogue = result.input.dialogue || second.input.dialogue;
     result.input.emdf_payloads += second.input.emdf_payloads;
-    pending_.push_back(gains(first.input, role.main, role.associated));
-    const auto frames = main_.channels() ? first.pcm.size() / main_.channels() : 0;
-    const auto other = associated_.channels() ? second.pcm.size() / associated_.channels() : 0;
+    for (auto& segment : envelope) apply_metadata(segment, result.input);
+    const auto frames = first.pcm.size() / main_.channels();
+    const auto other = second.pcm.size() / associated_.channels();
     if (frames != other) return {"AC-4 main and associated outputs out of step"};
     if (frames) {
         result.pcm = mix(pending_.front(), first.pcm, second.pcm);
@@ -195,20 +209,20 @@ std::vector<float> AssociatedMix::finish() {
     return pcm;
 }
 
-AssociatedMix::Gains AssociatedMix::gains(const InputMetadata& input, unsigned main_position,
-                                          unsigned associated_position) const {
+void AssociatedMix::apply_metadata(Gains& g, const InputMetadata& input) const {
     const auto out = labels(main_mode_);
     const auto channels = out.size();
     const auto inputs = map_.empty() ? std::size_t{1} : map_.size();
-    Gains g{std::vector<double>(channels), std::vector<double>(channels * inputs)};
+    g.main.resize(channels);
+    g.associated.resize(channels * inputs);
     // §4.8.4 substream group gains, 0 dB unless signalled.
     double main_group = 1, associated_group = 1;
-    if (input.group_gains_db.size() > std::max(main_position, associated_position)) {
-        main_group = linear(input.group_gains_db[main_position]);
-        associated_group = linear(input.group_gains_db[associated_position]);
+    if (input.group_gains_db.size() > std::max(main_group_, associated_group_)) {
+        main_group = linear(input.group_gains_db[main_group_]);
+        associated_group = linear(input.group_gains_db[associated_group_]);
     }
-    if (mode_ != Mode::associated) {
-        const auto scaling = mode_ == Mode::combined ? input.associated : std::nullopt;
+    if (g.mode != Mode::associated) {
+        const auto scaling = g.mode == Mode::combined ? input.associated : std::nullopt;
         for (std::size_t ch = 0; ch < channels; ++ch) {
             double db = 0;
             if (scaling) {
@@ -219,8 +233,8 @@ AssociatedMix::Gains AssociatedMix::gains(const InputMetadata& input, unsigned m
             g.main[ch] = main_group * linear(db);
         }
     }
-    if (mode_ != Mode::main) {
-        const auto factor = associated_group * associated_gain_;
+    if (g.mode != Mode::main) {
+        const auto factor = associated_group * g.user_gain;
         if (map_.empty()) {
             const auto& a = input.associated;
             const auto degrees = a && a->pan_degrees ? *a->pan_degrees : 0.0;
@@ -230,21 +244,24 @@ AssociatedMix::Gains AssociatedMix::gains(const InputMetadata& input, unsigned m
             for (std::size_t k = 0; k < map_.size(); ++k) g.associated[map_[k] * inputs + k] = factor;
         }
     }
-    return g;
 }
 
-std::vector<float> AssociatedMix::mix(const Gains& gains, const std::vector<float>& main,
+std::vector<float> AssociatedMix::mix(const Envelope& envelope, const std::vector<float>& main,
                                       const std::vector<float>& associated) const {
-    const auto channels = gains.main.size();
-    const auto inputs = gains.associated.size() / channels;
+    const auto channels = main_.channels();
+    const auto inputs = associated_.channels();
     const auto frames = main.size() / channels;
     std::vector<float> out(main.size());
-    for (std::size_t i = 0; i < frames; ++i) {
-        for (std::size_t ch = 0; ch < channels; ++ch) {
-            double sum = gains.main[ch] * main[i * channels + ch];
-            for (std::size_t k = 0; k < inputs; ++k)
-                sum += gains.associated[ch * inputs + k] * associated[i * inputs + k];
-            out[i * channels + ch] = pcm_sample(sum, PcmOverflow::filter);
+    for (std::size_t s = 0; s < envelope.size(); ++s) {
+        const auto& gains = envelope[s];
+        const auto end = s + 1 < envelope.size() ? envelope[s + 1].start : frames;
+        for (std::size_t i = gains.start; i < end; ++i) {
+            for (std::size_t ch = 0; ch < channels; ++ch) {
+                double sum = gains.main[ch] * main[i * channels + ch];
+                for (std::size_t k = 0; k < inputs; ++k)
+                    sum += gains.associated[ch * inputs + k] * associated[i * inputs + k];
+                out[i * channels + ch] = pcm_sample(sum, PcmOverflow::filter);
+            }
         }
     }
     return out;

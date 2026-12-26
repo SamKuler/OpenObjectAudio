@@ -15,8 +15,10 @@ import unittest
 
 from ac4_grouped_channels import SPEAKERS, options
 from ac4_mp4 import bits, movie
+from ac4_rate_cli import TICKS
 from fixtures.ac4_associated import frame, mix_dsi, mono_audio, presentation_data, _audio
 from fixtures.ac4_grouped_channels import frame as single
+from fixtures.ac4_hfr import RATES
 
 # Clockwise pan angles of the 5.X horizontal plane, with L/R as in the stereo mapping.
 ANGLES = {'C': 0, 'R': 30, 'Rs': 110, 'Ls': 250, 'L': 330}
@@ -229,6 +231,110 @@ class AssociatedMix(unittest.TestCase):
         self.assertGreater(tail, 0)
         self.assertClose(pcm[-tail:], [g * x for x in associated[-1] for g in pan(('L', 'R'), 0)])
 
+    def test_fragmented_groups_switch_on_transmission_boundaries(self):
+        # Compare each programme to its unfragmented, separately decoded elements.
+        # Config 5 puts commentary first in the gain list, independently of slots.
+        metas = [Metadata([12, 4], associated=dict(pan=20)), Metadata(keep=True, associated=dict(pan=10)),
+                 Metadata([4, 8], associated=dict(main=12, pan=210)), Metadata(keep=True)]
+        for (index, fraction), clock in RATES.items():
+            with self.subTest(index=index, fraction=fraction):
+                units = [frame(i*fraction+j, index=index, fraction=fraction, independent=i % 2 == 0,
+                               config=5, refs=(0, 1) if j else (1, 0), classifiers=(0, 5), swap_slots=i >= 2,
+                               presentation=meta.data(1))
+                         for i, meta in enumerate(metas) for j in range(fraction)]
+                main, associated = self.references(len(metas), 1, 0, index=clock)
+                switches = [(1, 'associated'), (fraction, 'combined'), (2*fraction+1, 'main'),
+                            (3*fraction+1, 'associated')]
+                options = ('--mix', 'main', '--associated-gain', -6, '--mix-switch',
+                           ','.join(f'{au}:{mode}' for au, mode in switches))
+                summary, pcm = self.run_tool(b''.join(units), *options)
+                self.assertEqual((summary['frame_rate_index'], summary['access_units'], summary['mix_switches'],
+                                  summary['associated_metadata_frames'], summary['main_group'],
+                                  summary['associated_classifier']), (index, 4, 4, 3, 1, 5))
+                self.assertEqual(summary['input_dialnorm_dbfs'], dict(min=-24, max=-24))
+                reference = {}
+                for mode in ('main', 'associated', 'combined'):
+                    gains = model(metas, 1, 0, [mode]*len(metas), -6, positions=(1, 0))
+                    reference[mode] = combine(main, associated, gains)
+                expected = []
+                for au, mode in [(0, 'main'), *switches]:
+                    start = 2 * (au*TICKS[index] // 5)
+                    expected[start:] = reference[mode][start:]
+                self.assertClose(pcm, expected)
+                if (index, fraction) == (11, 4):
+                    _, later = self.run_tool(b''.join(units), *options, '--preroll', 1)
+                    self.assertEqual(later, pcm[len(main[0]):])
+
+    def test_fragmented_mix_splice_clock(self):
+        # Phase 4 at the splice comes from the preceding AU. Counter 9
+        # resumes at phase 4 again. Both intervals have 401 samples.
+        units = [frame(seq, main_mode=4, index=11, fraction=4, identifier=7, neighbor=None if seq else 3)
+                 for seq in (0, 1, 2, 3, 0, 9, 10, 11)]
+        data = b''.join(units)
+        _, main = self.run_tool(data, '--presentation-id', 7, '--mix', 'main')
+        _, commentary = self.run_tool(data, '--presentation-id', 7, '--mix', 'associated')
+        summary, mixed = self.run_tool(data, '--presentation-id', 7, '--mix', 'main',
+                                       '--mix-switch', '5:associated,6:main')
+        begin, end = (1601+401)*6, (1601+802)*6
+        self.assertEqual(summary['frames'], 1601+1602)
+        self.assertEqual((summary['presentation_id'], summary['presentation_index'], summary['presentation_count']),
+                         (7, 1, 2))
+        self.assertNotEqual(main[begin:end], commentary[begin:end])
+        self.assertEqual(mixed, main[:begin] + commentary[begin:end] + main[end:])
+
+    def test_fragmented_mix_movie(self):
+        units = [frame(i, index=11, fraction=4, identifier=7) for i in range(8)]
+        opts = ('--mix-switch', '5:associated', '--presentation-id', 7)
+        _, pcm = self.run_tool(b''.join(units), *opts)
+        # 100 ticks around the sixth AU, inside the final codec frame.
+        def track(start, fraction):
+            return movie([u[4:] for u in units], [2002]*8, dsi=mix_dsi(11, fraction=fraction),
+                         sync=[i % 4 == 0 for i in range(8)], start=start, edit_version=int(start is not None),
+                         edits=[(100, (start or 0)+9960)])[0]
+        for start in (None, 2**35):
+            summary, cut = self.run_tool(track(start, 4), *opts, '--coded-stream', 1, '--timeline', 'movie')
+            self.assertEqual((summary['decoded_access_units'], summary['frames']), (2, 20))
+            self.assertEqual(cut, pcm[1992*2:2012*2])
+        self.run_tool(track(None, 2), '--coded-stream', 1, reject='presentation clock disagrees')
+
+    def test_partial_mix_frames_report_their_first_fragment(self):
+        units = [frame(i, index=11, fraction=4) for i in range(8)]
+        prefix = b''.join(units[:4])
+        expected = f'byte {len(prefix)}: '
+        self.run_tool(units[0], reject='byte 0: truncated AC-4 audio fragment sequence')
+        self.run_tool(b''.join(units[:-1]), reject=expected + 'truncated AC-4 audio fragment sequence')
+        self.run_tool(prefix + units[4] + units[6], reject=expected + 'discontinuous AC-4 fragment sequence')
+        # Only the commentary changes its coding during assembly.
+        bad = frame(6, index=11, fraction=4, associated_mode=1)
+        self.run_tool(b''.join(units[:6]) + bad, reject=expected + 'AC-4 audio coding changed during assembly')
+
+    def test_fragmented_file_callbacks(self):
+        try:
+            _ = library.io_abi
+        except FileNotFoundError:
+            self.skipTest('optional libooa_io unavailable')
+        units = [frame(i, index=11, fraction=4, main_mode=4, identifier=7) for i in range(16)]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'mix.ac4'
+            source.write_bytes(b''.join(units))
+            blocks = []
+            library.ac4_mix(source, presentation_id=7, mode='main', preroll=1, switches=[(5, 'associated')],
+                            on_block=blocks.append)
+            self.assertEqual([(b.start_sample, b.frames) for b in blocks], [(0, 1602), (1602, 1601), (3203, 1602)])
+            # AU 4 has 401 samples of main. Mono commentary then occupies only centre.
+            self.assertEqual(blocks[0].roles, (0, 1, 2, 4, 5, 3))
+            samples = blocks[0].pcm
+            self.assertTrue(any(samples[:401*6:6]))
+            self.assertEqual([ch for ch in range(6) if any(samples[401*6+ch::6])], [2])
+            source.write_bytes(b''.join(units[:-1]))
+            prefix = []
+            with self.assertRaises(ooa.Error) as caught:
+                library.ac4_mix(source, on_block=prefix.append)
+            self.assertEqual((caught.exception.status, caught.exception.diagnostic['byte']),
+                             (-7, sum(map(len, units[:12]))))
+            # Three complete input frames, one still waiting for resampler lookahead.
+            self.assertEqual([b.frames for b in prefix], [1601, 1602])
+
     def test_track_limits_and_speaker_embedding(self):
         # Table 55 excludes the LFE in each channel element. An associated
         # 5.1 LFE belongs at the end of 7.1, after the extra pair.
@@ -262,19 +368,22 @@ class AssociatedMix(unittest.TestCase):
         # fits in float32, but summing both exceeds the sample range.
         info = [(0, 2), (0, 1), (0, 2), (0, 2), (9, 4), (0, 15)]
         sections = [(1, 4), (0, 3), (0, 4), (7, 3), (0, 3)] + [(0, 4), (7, 3), (1, 3)] * 15
-        rising = bits(info + sections + [(0b01100, 5), (114, 8), (1, 1)] +
-                      [(0b000111, 6)] * 65 + [(0b0011, 4)] * 78)
-        for index in (13, 3):
+        # The first transmission counter seeds SNF. With seed 4, increase
+        # the gain by two steps to keep a single element above half scale.
+        for index, fraction, level in ((13, 1, 114), (3, 1, 114), (11, 4, 116)):
             with self.subTest(index=index):
-                first = frame(0, 0, 0, index=index)
-                data = first + frame(1, 0, 0, index=index, main_audio=rising, associated_audio=rising)
+                rising = bits(info + sections + [(0b01100, 5), (level, 8), (1, 1)] +
+                              [(0b000111, 6)] * 65 + [(0b0011, 4)] * 78)
+                first = b''.join(frame(i, 0, 0, index=index, fraction=fraction) for i in range(fraction))
+                data = first + b''.join(frame(i, 0, 0, index=index, fraction=fraction, main_audio=rising,
+                                              associated_audio=rising) for i in range(fraction, 2*fraction))
                 _, solo = self.run_tool(data, '--mix', 'main')
                 self.assertTrue(all(map(math.isfinite, solo)))
                 self.assertGreater(max(map(abs, solo)), 2 ** 127)
                 error = f'byte {len(first)}: AC-4 PCM exceeds float32 range'
                 self.run_tool(data, reject=error)
-                if index == 3:  # Filter lookahead delivers the same interval on push or finish.
-                    self.run_tool(data + frame(0, 0, 0, index=index), reject=error)
+                if index != 13:  # Filter lookahead delivers the same interval on push or finish.
+                    self.run_tool(data + first, reject=error)
 
     def test_mute_and_switch_summary(self):
         data = frame(0, identifier=7) + frame(1, identifier=7)

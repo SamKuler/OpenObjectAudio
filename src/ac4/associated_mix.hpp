@@ -2,6 +2,7 @@
 #pragma once
 
 #include "asf_decoder.hpp"
+#include "frame_clock.hpp"
 
 #include <deque>
 #include <optional>
@@ -20,6 +21,7 @@ namespace ooa::ac4 {
 // and user gain of §4.8.3.17 and the mono panning of §5.10.2.3.
 class AssociatedMix {
 public:
+    AssociatedMix();
     enum class Mode : unsigned char { main, associated, combined };
 
     // Part 2 table 56, in the channel order shared by mixing and export.
@@ -29,19 +31,20 @@ public:
     struct Result {
         std::string_view error{};
         std::vector<float> pcm{}; // Interleaved in the main layout. Empty during priming.
-        // Presentation dialnorm, DRC flag, sg_gain and associated mixing data
-        // of the input AU. Dialogue and EMDF cover both groups.
+        // Metadata of the completed input codec frame, valid when !assembling().
+        // Dialogue and EMDF cover both groups.
         InputMetadata input{};
         unsigned main_group{}, associated_group{}; // Positions in the presentation.
     };
 
-    // Each frame keeps the mode and user gain current when it is decoded.
-    // Its PCM may leave later, after the codec lookahead.
+    // Each transmission AU keeps its own mode and user gain, including
+    // changes inside a codec frame. PCM leaves in whole codec frames.
     void set_mode(Mode mode) noexcept { mode_ = mode; }
     // g_assoc in [-inf, 0] dB. Larger values and NaN select 0 dB.
     void set_associated_gain_db(double db) noexcept;
 
     [[nodiscard]] Result decode(const AsfDecoder::Input& input, bool multichannel = true, bool seven_channel = true);
+    [[nodiscard]] bool assembling() const noexcept { return main_.assembling(); }
     // Each call drains one resampler tail of both groups.
     [[nodiscard]] std::vector<float> finish();
 
@@ -66,15 +69,21 @@ public:
 
 private:
     struct Gains {
-        std::vector<double> main;       // One per output channel.
-        std::vector<double> associated; // Output channel by associated channel.
+        unsigned start; // Sample offset in the codec frame.
+        Mode mode;
+        double user_gain;
+        std::vector<double> main{};       // One per output channel.
+        std::vector<double> associated{}; // Output channel by associated channel.
     };
-    Gains gains(const InputMetadata& input, unsigned main_position, unsigned associated_position) const;
-    std::vector<float> mix(const Gains& gains, const std::vector<float>& main,
+    using Envelope = std::vector<Gains>;
+    void apply_metadata(Gains& gains, const InputMetadata& input) const;
+    std::vector<float> mix(const Envelope& envelope, const std::vector<float>& main,
                            const std::vector<float>& associated) const;
 
     AsfDecoder main_, associated_;
-    std::deque<Gains> pending_; // Decoded frames whose PCM has not left yet.
+    FrameClock clock_;
+    unsigned frame_samples_{}, main_group_{}, associated_group_{};
+    std::deque<Envelope> pending_; // One per codec frame through assembly and lookahead.
     // Associated channel k feeds output channel map_[k]. Empty for mono.
     std::vector<unsigned> map_;
     unsigned main_mode_{};
