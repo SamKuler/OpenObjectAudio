@@ -30,7 +30,26 @@ class Motion {
         double azimuth, elevation, width, height, radius, radius_aux;
         bool arc;
         bool operator==(const Key&) const = default;
+
+        bool wide() const noexcept {
+            const double rows = arc ? height * bearings.size() / ring_degrees : height / cell_degrees;
+            return width * rows >= 512 * cell_degrees;
+        }
     };
+
+    static Key project_key(double a, double e, bool arc, const PointSpread& spread,
+                           const PointRadius& radial) noexcept {
+        // At full aperture the grid is independent of that axis. At the
+        // listener, or for a full sphere, it is independent of both.
+        const bool uniform = radial.radius == 0 && radial.radius_aux == 0;
+        const bool sphere = arc && spread.second == 360;
+
+        return Key{uniform || sphere || spread.first == 360 ? 0 : a,
+                   uniform || spread.second == 360 ? 0 : e,
+                   uniform || sphere ? 0 : spread.first, uniform ? 0 : spread.second,
+                   radial.radius, radial.radius_aux, arc};
+    }
+
     struct Entry {
         Key key;
         PsrExtentPower power;
@@ -103,16 +122,20 @@ class Motion {
     const std::optional<PsrLayout> layout;
     Cache recent;
 #ifdef OOA_PSR_DISPATCH
-    // A shared-track slice can alternate two independent paths. Match exact
-    // keys even after a seek, retry or a change of object order.
+    // A window holds one long path or several short paths side by side.
+    // Match exact keys even after a seek, retry or a change of object order.
     struct Window {
         std::int64_t begin{};
-        unsigned count{};
-        std::array<Entry, 256> entries{};
+        unsigned frames{}, count{};
+        static constexpr unsigned capacity = 256;
+        std::array<Entry, capacity> entries{};
 
         const PsrExtentPower* find(const Key& key, std::int64_t sample) const noexcept {
             const auto index = static_cast<std::uint64_t>(sample) - static_cast<std::uint64_t>(begin);
-            return index < count && entries[index].key == key ? &entries[index].power : nullptr;
+            if (index >= frames) return nullptr;
+            for (auto i = index; i < count; i += frames)
+                if (entries[i].key == key) return &entries[i].power;
+            return nullptr;
         }
     };
     struct Batch {
@@ -120,7 +143,13 @@ class Motion {
         static constexpr unsigned slice_size = 8;
         std::array<Window, 2> paths;
         unsigned next{};
-        std::array<Cache, 6> workers;
+        static constexpr std::size_t single_path_workers = 6;
+#if defined(__APPLE__) && defined(OOA_PSR_QUAD) && !defined(OOA_PSR_MOTION_GRID)
+        // Two equal slices per path for a full group of four short tracks.
+        std::array<Cache, 8> workers;
+#else
+        std::array<Cache, single_path_workers> workers;
+#endif
 #ifndef __APPLE__
         // At most one helper per remaining cache, and none beyond the
         // reported hardware threads. Each sample's power depends only on
@@ -149,10 +178,15 @@ class Motion {
 #endif
         }
 
-        void integrate(std::optional<PsrLayout> layout, Window& path) noexcept {
+        void integrate(std::optional<PsrLayout> layout, std::int64_t begin, unsigned frames, unsigned tracks) noexcept {
+            auto& path = paths[next];
+            path.begin = begin;
+            path.frames = frames;
+            path.count = tracks * frames;
             // Only the worker-thread renderer enters this synchronous loop.
             // Contiguous slices keep ray hints local and write disjoint powers.
-            const std::size_t slices = std::min({workers.size(), lanes(), std::size_t(path.count / slice_size)});
+            const auto limit = tracks > 1 ? workers.size() : single_path_workers;
+            const auto slices = std::min({limit, lanes(), std::size_t(path.count / slice_size)});
             unsigned step = 2;
 #ifdef OOA_PSR_QUAD
             // Align the slice boundaries to groups of four when doing so
@@ -175,35 +209,40 @@ class Motion {
                 }
             };
             spread(slices, run);
+            next = (next + 1) % paths.size();
         }
     };
     std::unique_ptr<Batch> batch;
+
+    unsigned collect(unsigned offset, unsigned limit, const Key& key, const auto& ahead) {
+        const auto second = ahead(1);
+        if (!second || *second == key) return 0;
+        if (!batch) batch = std::make_unique<Batch>();
+        auto& path = batch->paths[batch->next];
+        // Invalidate the window before overwriting any keys. An invalid
+        // direction may cut short this path or a later one in the group.
+        path.count = 0;
+        auto* entries = path.entries.data() + offset;
+        entries[0].key = key;
+        entries[1].key = *second;
+        unsigned count = 2;
+        while (count < limit) {
+            const auto next = ahead(count);
+            if (!next) break;
+            entries[count++].key = *next;
+        }
+        return count;
+    }
 
     const PsrExtentPower* sweep(const Key& key, std::int64_t sample, std::int64_t remaining, const auto& ahead) {
         if (batch)
             for (const auto& path : batch->paths)
                 if (const auto* hit = path.find(key, sample)) return hit;
         if (remaining < 2 * Batch::slice_size) return nullptr;
-        const auto second = ahead(1);
-        if (!second || *second == key) return nullptr;
-        if (!batch) batch = std::make_unique<Batch>();
+        const auto count = collect(0, Window::capacity, key, ahead);
+        if (count < 2 * Batch::slice_size) return nullptr;
         auto& path = batch->paths[batch->next];
-        path.entries[0].key = key;
-        path.entries[1].key = *second;
-        unsigned count = 2;
-        while (count < path.entries.size()) {
-            const auto next = ahead(count);
-            if (!next) break;
-            path.entries[count++].key = *next;
-        }
-        if (count < 2 * Batch::slice_size) {
-            path.count = 0;
-            return nullptr;
-        }
-        path.begin = sample;
-        path.count = count;
-        batch->integrate(layout, path);
-        batch->next = (batch->next + 1) % batch->paths.size();
+        batch->integrate(layout, sample, count, 1);
         return &path.entries[0].power;
     }
 #endif
@@ -349,18 +388,30 @@ class Motion {
 public:
     explicit Motion(std::optional<PsrLayout> target) : layout(target) {}
 
+#if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
+    // Fill a single window with independent trajectories under the same
+    // controls. Mixing still requests each power by its actual projected key.
+    bool prefetch(unsigned tracks, std::int64_t begin, unsigned frames, bool arc, PointSpread spread,
+                  PointRadius radial, const auto& angles_at) {
+        if (frames < 2 * Batch::slice_size || frames > Window::capacity / tracks ||
+            !project_key(0, 0, arc, spread, radial).wide()) return false;
+        for (unsigned t = 0; t < tracks; ++t) {
+            const auto key_at = [&](unsigned offset) -> std::optional<Key> {
+                const auto angles = angles_at(t, begin + offset);
+                if (!angles) return {};
+                return project_key(angles->first, angles->second, arc, spread, radial);
+            };
+            const auto first = key_at(0);
+            if (!first || collect(t * frames, frames, *first, key_at) != frames) return false;
+        }
+        batch->integrate(layout, begin, frames, tracks);
+        return true;
+    }
+#endif
+
     const PsrExtentPower& get(double az, double el, bool arc, PointSpread spread,
                               PointRadius radial, std::int64_t sample, std::int64_t end, const auto& angles_at) {
-        // At full aperture the grid is independent of that axis. At the
-        // listener, or for a full sphere, it is independent of both.
-        const bool uniform = radial.radius == 0 && radial.radius_aux == 0;
-        const bool sphere = arc && spread.second == 360;
-        const auto key_for = [&](double a, double e) {
-            return Key{uniform || sphere || spread.first == 360 ? 0 : a,
-                       uniform || spread.second == 360 ? 0 : e,
-                       uniform || sphere ? 0 : spread.first, uniform ? 0 : spread.second,
-                       radial.radius, radial.radius_aux, arc};
-        };
+        const auto key_for = [&](double a, double e) { return project_key(a, e, arc, spread, radial); };
         const Key key = key_for(az, el);
         if (const auto* hit = recent.find(key)) return *hit;
         const auto ahead = [&](unsigned distance) -> std::optional<Key> {
@@ -372,8 +423,7 @@ public:
 #if defined(OOA_PSR_DISPATCH) || defined(OOA_PSR_MOTION_GRID)
         // Reserve batching and grid interpolation for wide spreads.
         // An uncontrolled point may be followed by a non-physical update.
-        const double rows = arc ? key.height * bearings.size() / ring_degrees : key.height / cell_degrees;
-        if (key.width * rows >= 512 * cell_degrees) {
+        if (key.wide()) {
 #ifdef OOA_PSR_MOTION_GRID
             const auto project = [&](double a, double e) {
                 return corners(a, e, key.width == 360, key.height == 360, key_for);

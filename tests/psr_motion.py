@@ -90,15 +90,15 @@ def check_mix(lib, layout, case):
     return peak_error
 
 
-def check_retry(lib):
+def check_retry(lib, case, frames):
     import ctypes as C
     import ooa
     from ooa import scene as s
 
-    cfg = SimpleNamespace(frames=257, blocks=3)
+    cfg = SimpleNamespace(frames=frames, blocks=3)
     options = dict(sample_rate=psr.RATE, point_panner="psr-auto")
     with lib.renderer("7.1.4", **options) as renderer, lib.renderer("7.1.4", **options) as clean:
-        for scene in psr.synthetic_cycle("four-interleaved", cfg, 0):
+        for scene in psr.synthetic_cycle(case, cfg, 0):
             scene = replace(scene, elements=tuple(replace(e, gain_smoothing=.95) for e in scene.elements))
             n = scene.sample_count
             if scene.start_sample == n:
@@ -179,7 +179,10 @@ def verify(lib):
     print(f"{checks} PSR motion comparisons, {samples} identical channel samples")
     errors = [check_mix(lib, layout, case) for layout in psr.CHANNELS for case in (*psr.MULTI, "controlled")]
     print(f"{len(errors)} independent stem comparisons, maximum absolute mix error {max(errors):.9g}")
-    check_retry(lib)
+    check_retry(lib, "four-interleaved", 257)
+    # A partially collected short window must leave no stale powers
+    # when the same frame is retried with four distinct trajectories.
+    check_retry(lib, "four-different", 63)
 
 
 if __name__ == "__main__":

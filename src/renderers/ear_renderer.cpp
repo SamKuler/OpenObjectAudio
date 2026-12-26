@@ -667,6 +667,12 @@ struct ObjectCalculator {
         return std::pair{az, el};
     }
 
+    auto point_angles(const MonoObject& object, const PointPanning& controls, std::int64_t sample) const {
+        // Point controls require physical motion throughout the frame.
+        const auto& ramp = std::get<PhysicalRamp>(motion_at(object, sample));
+        return point_angles(sample_physical(ramp, sample), controls, ramp);
+    }
+
     struct PhysicalSpan {
         const MonoObject& object;
         std::int64_t end; // Next angular, radial or matrix boundary, or frame end.
@@ -688,11 +694,7 @@ struct ObjectCalculator {
         const bool interval = radial.radius != radial.radius_aux;
         if (psr_motion) {
             const auto& result = psr_motion->get(az, el, controls.arc_cap, spread, radial, sample, span.end,
-                [&](std::int64_t at) {
-                    // Point controls require physical motion throughout the frame.
-                    const auto& next = std::get<PhysicalRamp>(motion_at(span.object, at));
-                    return point_angles(sample_physical(next, at), controls, next);
-                });
+                [&](std::int64_t at) { return point_angles(span.object, controls, at); });
             power.resize(targets.size());
             for (std::size_t c = 0; c < targets.size(); ++c) power[c] = result.power[targets[c]];
             if (!controls.excluded.empty()) redistribute(controls.excluded);
@@ -862,6 +864,16 @@ struct ObjectCalculator {
         std::span<const ObjectMotion> updates;
     };
 
+    std::optional<detail::AdmScreenEdges> point_reference(const PointGeometry& geometry) const {
+        if (!geometry.screen || !screen) return {};
+        const auto& ref = *geometry.screen;
+        const double w = ref.width_azimuth / 2;
+        const double a = w * std::numbers::pi / 180;
+        const double h = w == 90 ? 90 : std::atan2(std::sin(a), ref.aspect_ratio * std::cos(a))
+                                           * 180 / std::numbers::pi;
+        return detail::AdmScreenEdges{w, -w, -h, h};
+    }
+
     void prepare(Cursor& cursor, const SceneElement& element, const MonoObject& object,
                  const SceneFrame& frame, ObjectBuffer& buffer, const RenderedAudio& out, const History& prior) {
         const auto id = element.id;
@@ -880,14 +892,7 @@ struct ObjectCalculator {
         const auto& geometry = element.point_geometry;
         if (geometry) {
             radii = geometry->radii;
-            if (geometry->screen && screen) {
-                const auto& ref = *geometry->screen;
-                const double w = ref.width_azimuth / 2;
-                const double a = w * std::numbers::pi / 180;
-                const double h = w == 90 ? 90 : std::atan2(std::sin(a), ref.aspect_ratio * std::cos(a))
-                                                   * 180 / std::numbers::pi;
-                panning.reference = detail::AdmScreenEdges{w, -w, -h, h};
-            }
+            panning.reference = point_reference(*geometry);
         }
         if (controls) {
             // The cap's angular radius is half its aperture. Compare unit
@@ -1019,10 +1024,29 @@ struct ObjectCalculator {
         });
     }
 
-    // Interleaving unrelated paths can evict ray hints. Only
-    // schedule a slice when a path recurs, using metadata as a hint. Each
-    // power hit still compares the actual projected direction and controls.
-    unsigned shared_tracks(std::span<const SceneElement> elements, std::int64_t start) const {
+#if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
+    // Co-schedule short paths only for a single common control interval.
+    // Exclusions and smoothing are applied separately in render_tracks.
+    bool prefetch_tracks(const SceneElement& first, std::span<const MonoObject* const> paths, const FrameInfo& info) {
+        PointPanning controls;
+        controls.arc_cap = first.point_controls->arc_cap;
+        controls.spread = first.point_controls->spreads.front();
+        if (controls.spread.begin || controls.spread.end != info.sample_count) return false;
+        if (const auto& geometry = first.point_geometry) {
+            controls.reference = point_reference(*geometry);
+            if (!geometry->radii.empty()) {
+                controls.radius = geometry->radii.front();
+                if (controls.radius.begin || controls.radius.end != info.sample_count) return false;
+            }
+        }
+        return psr_motion->prefetch(static_cast<unsigned>(paths.size()), info.start_sample, info.sample_count,
+            controls.arc_cap, controls.spread, controls.radius, [&](unsigned t, std::int64_t at) {
+                return point_angles(*paths[t], controls, at);
+            });
+    }
+#endif
+
+    unsigned motion_tracks(std::span<const SceneElement> elements, const FrameInfo& info) {
         if (!psr_motion || elements.size() < 2) return 0;
         const auto same_path = [](const ObjectMotion& a, const ObjectMotion& b) {
             const auto& x = std::get<PhysicalRamp>(a);
@@ -1030,9 +1054,9 @@ struct ObjectCalculator {
             return x.begin_sample == y.begin_sample && x.end_sample == y.end_sample &&
                    same_position(x.first.position, y.first.position) && same_position(x.last.position, y.last.position);
         };
-        std::array<const MonoObject*, 2> paths{};
-        unsigned distinct = 0, count = 0;
-        for (unsigned i = 0; i < elements.size() && i < tracks; ++i) {
+        std::array<const MonoObject*, tracks> paths{};
+        unsigned distinct = 0, shared = 0, i = 0;
+        for (; i < elements.size() && i < tracks; ++i) {
             const auto& element = elements[i];
             // Held positions and snapped sources already reuse the short
             // direction ring without breaking up their constant-gain spans.
@@ -1040,17 +1064,22 @@ struct ObjectCalculator {
                 element.point_controls->snap_angle || !element.layout_mixes.empty()) break;
             const auto& object = std::get<MonoObject>(element.content);
             const auto& ramp = std::get<PhysicalRamp>(object.initial);
-            if (object.updates.empty() && (ramp.end_sample <= start ||
+            if (object.updates.empty() && (ramp.end_sample <= info.start_sample ||
                 same_position(ramp.first.position, ramp.last.position))) break;
             if (i && !same_grid(elements.front(), element)) break;
             if (std::ranges::any_of(std::span(paths).first(distinct), [&](const MonoObject* other) {
                 return same_path(object.initial, other->initial) &&
                        std::ranges::equal(object.updates, other->updates, same_path);
-            })) count = i + 1;
-            else if (distinct < paths.size()) paths[distinct++] = &object;
-            else break;
+            })) {
+                if (distinct <= 2) shared = i + 1;
+            } else paths[distinct++] = &object;
         }
-        return count;
+#if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
+        if (distinct > 1 && prefetch_tracks(elements.front(), std::span(paths).first(distinct), info)) return i;
+#endif
+        // Interleaving unrelated paths can evict ray hints. The direction
+        // ring accommodates two recurring paths at a time.
+        return shared;
     }
 
     // Visit neighbouring spread objects in short time slices. Their powers
@@ -1663,7 +1692,7 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
                 if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
                 auto& calculator = objects_->get();
-                if (const auto count = calculator.shared_tracks(pending, info.start_sample)) {
+                if (const auto count = calculator.motion_tracks(pending, info)) {
                     auto result = calculator.render_tracks(pending.first(count), frame, *buffer, out,
                                                            previous.objects_->history, next_gains);
                     if (result.error != RenderError::none) return result;
