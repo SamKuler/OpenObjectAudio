@@ -978,6 +978,90 @@ def check_pair_switches(tool):
         decode(tool, data, source_order=invalid, reject=True)
 
 
+def check_reference_order(tool):
+    """Only a unique legal assignment can be used to reorder the decoded planes."""
+    from verify_audio_tests import write_wave
+
+    script = Path(__file__).resolve().parents[1] / 'tools/dts_ace_order.py'
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / 'source.dtsx'
+        wave = Path(folder) / 'reference.wav'
+
+        def run(expected_status, *options):
+            result = subprocess.run([sys.executable, '-B', script, tool, source, wave, '--atol', '1e-6', *options],
+                                    capture_output=True)
+            if expected_status == 'invalid':
+                if result.returncode != 2 or result.stdout:
+                    raise AssertionError(result)
+                return
+            if result.returncode != int(expected_status != 'verified'):
+                raise AssertionError(result)
+            report = json.loads(result.stdout)
+            if report['status'] != expected_status or ('ace_source_order' in report) != (expected_status == 'verified'):
+                raise AssertionError(report)
+            return report
+
+        # Three independently computed IMDCT planes fix four pairs. WAVE
+        # orders FL, TFR, TBL by mask, unlike either ACE ordering.
+        source.write_bytes(surround(4, False) + surround(4, True))
+        pairs = [expected(True, 2, i) for i in range(4)]
+        planes = [pairs[3][0], pairs[1][1], pairs[0][0]]
+        write_wave(wave, 48000, planes, extensible=True, mask=0xc001)
+        report = run('verified')
+        order = 'LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR'
+        if (report['ace_source_order'] != order or report['reference_order'] != ['FL', 'TFR', 'TBL']
+                or max(report['max_abs'].values()) > 1e-6 or report['frames'] != 2 * N):
+            raise AssertionError(report)
+        run('invalid', '--reference-order', 'FL,TBL,TFR')
+
+        # With only two anchors two pairs can still swap. Matches
+        # also fail if the reference assigns FL and FR to different streams.
+        write_wave(wave, 48000, planes[:2])
+        run('ambiguous', '--reference-order', 'FL,TFR')
+        run('unmatched', '--reference-order', 'FL,FR')
+        run('invalid')
+        write_wave(wave, 48000, [p[N:] for p in planes])
+        run('invalid', '--reference-order', 'FL,TFR,TBL')
+        tail = run('verified', '--reference-order', 'FL,TFR,TBL', '--preroll', '1')
+        if tail['ace_source_order'] != order or tail['frames'] != N:
+            raise AssertionError(tail)
+
+        # One pair is split into two mono streams in reverse order, with
+        # the centre in between. The unreferenced left is fixed by exclusion.
+        source.write_bytes(split_pair(3, False) + split_pair(3, True))
+        right = reference([(7, -2 ** (8.85546875 + 9)), (2, 2 ** (8.85546875 + 614 * 9 / 1024))])
+        planes = [right, *expected(False, 2), pairs[0][0], pairs[1][1]]
+        write_wave(wave, 48000, planes)
+        hints = ('--reference-order', 'TBR,FC,Ls,TFR')
+        report = run('verified', *hints)
+        if report['ace_source_order'] != 'LFE,TBR,FC,TBL,Ls,Rs,TFL,TFR,FL,FR':
+            raise AssertionError(report)
+        right[-1] += .01
+        write_wave(wave, 48000, planes)
+        run('unmatched', *hints)
+
+        # Two copies of the same left channel are resolved by a distinct
+        # right. Only the final six bits (right pulse and refinements) differ.
+        pair = spectral(True, False)
+        other = spectral(True, False, 1)
+        shared_left = pair[:-1] + bytes([(pair[-1] & 0xc0) | (other[-1] & 0x3f)])
+        source.write_bytes(surround_frame([spectral(False, False), pair, shared_left], False))
+        left = expected(True, 1)[0]
+        write_wave(wave, 48000, [left])
+        run('ambiguous', '--reference-order', 'FL')
+        write_wave(wave, 48000, [left, expected(True, 1, 1)[1]])
+        report = run('verified', '--reference-order', 'FL,FR')
+        if report['ace_source_order'] != 'LFE,FC,Ls,Rs,FL,FR':
+            raise AssertionError(report)
+
+        # Two identical stereo streams remain interchangeable even with
+        # all four reference planes present.
+        for payload, signals in ((pair, expected(True, 1)), (b'\x40', [[0.] * N] * 2)):
+            source.write_bytes(surround_frame([spectral(False, False), payload, payload], False))
+            write_wave(wave, 48000, signals * 2)
+            run('ambiguous', '--reference-order', 'Ls,Rs,FL,FR')
+
+
 def check_streamset_ids(tool):
     first, next_au = spectral(True, False), spectral(True, True)
 
@@ -1406,6 +1490,7 @@ if __name__ == '__main__':
     check_split_pair(args.tool)
     check_mixed_groups(args.tool)
     check_pair_switches(args.tool)
+    check_reference_order(args.tool)
     check_streamset_ids(args.tool)
     check_boundaries(args.tool)
     check_trace(args.tool)
