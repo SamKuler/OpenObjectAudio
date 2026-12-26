@@ -289,7 +289,7 @@ ABI 1.70 的 `OOA_CAP_MPEGH_FD_BED` 对应单个声道组。C 宿主以 `OOA_MPE
 - 源为单个声道组，扬声器是 CICP 0–5（L、R、C、LFE、Ls、Rs），可以按 CICP 6 编码，也可以是任意顺序的显式列表。目标只能是 CICP 2（L、R）。
 - `downmixConfigType` 须为 2，`passiveDownmixFlag=1`，`immersiveDownmixFlag=0`。类型 1 不带被动标志，Fraunhofer 解码器按主动下混处理，自适应均衡无法用固定增益重现，OOA 返回不支持。
 - 不支持均衡器（`equalizerPresent=1`）和紧凑模板（`useCompactTemplate=1`）。
-- 矩阵按逐样本固定增益执行，不经 STFT 格式转换器，输出与核心解码同一时钟，不增加延迟。这是 OOA 的定义：被动、无均衡、无相位对齐时，频率平坦的矩阵与滤波器组中的执行只差滤波器组延迟。
+- OOA 在时域逐样本应用固定增益，输出沿用核心解码时钟，矩阵处理增加的延迟为零。当前对照覆盖增益与逐样本输出，外部 STFT 格式转换器的端到端输出仍待核对。
 - 增益按码流原值换算为 10^(dB/20)，不做行列归一化，也不限幅。
 
 语法字段次序与两份开源解码器一致，参见 [libmpegh 的扩展解析](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_init_config.c#L717-L832)、[矩阵解码](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L583-L1038)，以及 Fraunhofer 的 [downmixConfig()](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asc.cpp#L301-L326)、[DecodeDownmixMatrix()](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L479-L757)。两者有两处不同，OOA 取舍如下：
@@ -297,15 +297,15 @@ ABI 1.70 的 `OOA_CAP_MPEGH_FD_BED` 对应单个声道组。C 宿主以 `OOA_MPE
 - 稀疏矩阵的零游程码：Fraunhofer 以 0 计头部、以 1 结束（[DecodeFlatCompactMatrix](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L351-L376)），与两者的增益码一致。libmpegh 在[此处](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L292-L323)以 1 计头部。OOA 采用 Fraunhofer 的读法。
 - 直接编码的增益：libmpegh 取 `maxGain − index / 2^precisionLevel` dB（[解码增益](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L113-L147)）。Fraunhofer 的[对应分支](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L378-L404)舍去小数部分，也没有换到其定点 dB 格式。OOA 采用 libmpegh 的值。
 
-匹配顺序：没有扩展、目标布局不在列表中、同一目标出现两次、目标为规则下混（`downmixType=0`）、矩阵未分配给该声道组或同一组有两个矩阵，各自返回不支持。分配到不存在的信号组、矩阵位数与 `DownmixMatrixLenBits` 不符或截断时返回损坏，后者在任何模式下都会拒绝。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
+目标布局须匹配唯一的编码矩阵。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、同一组有多个矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
 
 摘要增加 `downmix_id`、按 PCM 顺序的 `downmix_source_speakers`，以及逐行给出每个源扬声器送往 L、R 的线性增益的 `downmix_matrix`。`profile` 仍为 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。C 和 Python 读取器尚未提供此选项。
 
 [测试](../../tests/mpegh_downmix.py)由[自写的配置写入器](../../tests/fixtures/mpegh_downmix.py)生成矩阵，每个源声道使用不同频点的余弦：
 
 - 标准折叠（C、Ls、Rs −3 dB，LFE 不进入立体声）分别用稀疏游程与 Rice 增益、逐项比特与直接增益编码。12 个增益全部单独编码的不对称矩阵含交叉馈送、+2 dB、四分之一 dB 步长，以及由中置型 LFE 送往两侧的 −10 dB。另有可分离但不对称的声道对，以及反序的显式扬声器列表。
-- 每组都逐样本对照直接混合的参考，并以最小二乘从 PCM 反求 6×2 增益，各项误差小于 10⁻⁴，可以区分矩阵方向、声道对的左右和 LFE 去向。
-- 未选择目标时，带扩展的码流与无扩展码流输出逐字节相同。上面每种不支持和损坏的情形各有一条拒绝测试，7.1 声床请求立体声时报告布局组合不支持。
+- 各组逐样本对照直接混合的参考。标准折叠与全矩阵两组还以最小二乘从 PCM 反求 6×2 增益，各项误差小于 10⁻⁴，可以区分矩阵方向、声道对的左右和 LFE 去向。
+- 普通及分片 MP4 的 `mhm1` 和 `mha1` 测试覆盖截断、AudioPreRoll、跨帧剪辑、空编辑和片段重复。未选择目标时，带扩展的码流与无扩展码流输出逐字节相同。7.1 声床请求立体声时报告布局组合不支持。
 
 用 libmpegh f7ff0ac 的原函数解码逐项比特编码的 6 组矩阵（含反序显式列表和 Rice 增益），结果与 OOA 逐项相同，且恰好用完声明的位数。稀疏游程码只能与 Fraunhofer 的读法对照。
 

@@ -14,7 +14,9 @@ import unittest
 from fixtures import mpegh_explicit as explicit
 from fixtures import mpegh_downmix as dmx
 from fixtures.mpegh_bed import config, frames, reference
-from mpegh_mp4 import SYNC, packet
+from mpegh_bed import track
+from mpegh_fd_cli import MOVIE, TRACK
+from mpegh_mp4 import SYNC, packet, wrap
 
 FIVE_ONE = (0, 1, 2, 3, 4, 5)  # L, R, C, LFE, Ls, Rs
 L, R, C, LFE, LS, RS = range(6)
@@ -90,8 +92,8 @@ class Downmix(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout)
         self.assertIn(message, result.stderr.decode())
 
-    def check(self, data, matrix, sources, rows, downmix_id=9):
-        info, pcm = self.decode(data, '--downmix-layout', '2')
+    def check(self, data, matrix, sources, rows, *options, downmix_id=9):
+        info, pcm = self.decode(data, '--downmix-layout', '2', *options)
         fields = dict(profile='mpegh_bed_fd', channels=2, cicp_layout=2, cicp_speakers=[0, 1],
                       speakers=['L', 'R'], downmix_id=downmix_id, downmix_source_speakers=list(sources),
                       frames=len(rows))
@@ -154,6 +156,28 @@ class Downmix(unittest.TestCase):
         rows = explicit.reference(speakers)
         self.check(downmix_stream(bits, speakers=speakers), dmx.linear(gains, speakers), speakers, rows)
 
+    def test_track_trim_preroll_and_edits(self):
+        # The first target uses rules. Only the second has a stereo matrix.
+        bits = dmx.matrix(FIVE_ONE, ASYMMETRIC, **ASYMMETRIC_CODING)
+        matrix = dmx.linear(ASYMMETRIC, FIVE_ONE)
+        targets = [(4, 0, 1, []), (12, 1, 2, [([0], bits)])]
+        extension = dmx.extensions((1, dmx.downmix_config(targets)))
+        for codec in (b'mhm1', b'mha1'):
+            samples, ticks, boxes, rows = track(6, codec == b'mha1', extensions=extension)
+            # mhm1 trims the AUs, mha1 supplies overlap via AudioPreRoll.
+            # Revisit the second AU after a cut across the AU boundary.
+            edge = ticks[0]
+            repeat = rows[edge+13:edge+60]
+            edited = repeat + [(0.,) * 6] * 7 + rows[edge-23:edge+8] + repeat
+            for start in (None, 2**40 + 3):
+                with self.subTest(codec=codec, start=start):
+                    t = (start or 0) + edge
+                    edits = [(47, t + 13), (7, -1), (31, t - 23), (47, t + 13)]
+                    data, _ = wrap(*samples, codec=codec, boxes=boxes, ticks=ticks, start=start,
+                                   sync=[True, False], edits=edits, edit_version=int(start is not None))
+                    self.check(data, matrix, FIVE_ONE, rows, *TRACK, downmix_id=12)
+                    self.check(data, matrix, FIVE_ONE, edited, *MOVIE, downmix_id=12)
+
     def test_without_selection(self):
         # The instructions do not change the decoded bed unless a target is chosen.
         data = downmix_stream(dmx.matrix(FIVE_ONE, FOLD))
@@ -170,6 +194,8 @@ class Downmix(unittest.TestCase):
             (downmix_stream(bits, targets=[(9, 0, 2, [])]), 'rule-based downmix', {}),
             (downmix_stream(bits, targets=[(9, 1, 2, [([0], bits)]), (10, 1, 2, [([0], bits)])]),
              'ambiguous MPEG-H downmix target layout', {}),
+            (downmix_stream(bits, targets=[(9, 1, 2, [([0], bits), ([0], bits)])]),
+             'ambiguous MPEG-H downmix matrix', {}),
             (downmix_stream(bits, passive=False), 'active downmix', {}),
             (downmix_stream(bits, kind=1), 'active downmix', {}),
             (downmix_stream(bits, immersive=True), 'immersive downmix', {}),

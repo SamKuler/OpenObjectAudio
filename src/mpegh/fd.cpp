@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <numeric>
 
 namespace ooa::mpegh {
@@ -208,12 +209,11 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 // gains, so the PCM keeps the core clock and gains no filterbank delay.
 std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::vector<std::uint32_t>& indices,
                                         std::vector<SpeakerRole>& roles) {
-    if (mode_ != Mode::bed || c.groups.size() != 1 || c.groups.front().type != 0)
+    if (mode_ != Mode::bed)
         return "unsupported MPEG-H downmix for this programme";
     if (mae_) return "unsupported MPEG-H downmix with interaction";
-    auto order = indices;
-    std::ranges::sort(order);
-    if (*downmix_layout_ != 2 || order != std::vector<std::uint32_t>{0, 1, 2, 3, 4, 5})
+    constexpr std::array<unsigned, 6> five_one{0, 1, 2, 3, 4, 5};
+    if (*downmix_layout_ != 2 || !std::ranges::is_permutation(indices, five_one))
         return "unsupported MPEG-H downmix layout pair";
     if (!c.downmix) return "unsupported MPEG-H downmix without downmix configuration";
     const auto& config = *c.downmix;
@@ -231,18 +231,14 @@ std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::
     }
     if (!target) return "unsupported MPEG-H downmix target layout";
     if (target->type == 0) return "unsupported MPEG-H rule-based downmix";
-    const MpeghDownmixMatrix* matrix = nullptr;
-    for (const auto& m : target->matrices) {
-        if (std::ranges::find(m.groups, 0u) == m.groups.end()) continue;
-        if (matrix) return "unsupported ambiguous MPEG-H downmix matrix";
-        matrix = &m;
-    }
-    if (!matrix) return "unsupported MPEG-H channel group without downmix matrix";
-
-    std::vector<DownmixSpeaker> inputs, outputs;
-    for (auto index : indices) inputs.push_back(*downmix_speaker(index));
-    for (auto index : {0u, 1u}) outputs.push_back(*downmix_speaker(index));
-    const auto range = BitReader::from_range({bytes, matrix->bit_offset, matrix->bits});
+    // Bed mode has a single channel group. The parser has already checked
+    // each matrix's nonempty group list against that group.
+    if (target->matrices.size() != 1) return "unsupported ambiguous MPEG-H downmix matrix";
+    const auto& matrix = target->matrices.front();
+    std::array<DownmixSpeaker, five_one.size()> inputs;
+    std::ranges::transform(indices, inputs.begin(), [](auto index) { return *downmix_speaker(index); });
+    const std::array outputs{*downmix_speaker(0), *downmix_speaker(1)};
+    const auto range = BitReader::from_range({bytes, matrix.bit_offset, matrix.bits});
     if (!range) return "truncated MPEG-H downmix matrix";
     if (auto error = decode_downmix_matrix(*range, inputs, outputs, gains_); !error.empty()) return error;
     downmix_id_ = target->id;
