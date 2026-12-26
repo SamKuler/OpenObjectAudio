@@ -102,7 +102,7 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
     }
     const bool hra = unit.has_core() && !has(xll) && (embedded || has(xxch) || has(x96) || has(xbr));
     if (!hra) throw ooa::dts::FileError({}, "unsupported DTS-HD presentation", ooa::dts::FileError::Kind::unsupported);
-    const unsigned factor = has(x96) ? 2 : 1;
+    const unsigned factor = ooa::dts::hra_uses_x96(asset) ? 2 : 1;
     return {.bytes = unit.consumed_bytes, .rate = factor * base.sample_rate,
             .frames = factor * base.samples, .channels = asset.channels, .kind = DtsHdKind::hra,
             .channel_mask = asset.channel_mask, .core_rate = base.sample_rate, .core_frames = base.samples,

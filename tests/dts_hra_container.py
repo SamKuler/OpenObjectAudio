@@ -14,6 +14,7 @@ from cli_tests import ebml, matroska_tracks, mkv_audio, wav_payload
 from dts_hd_container_cli import dts_track
 from dts_hd_mp4_cli import hd, movie
 from dts_mp4_cli import clip, rows
+from dts_xxch_reference_extensions import unit
 
 
 OPTION = "--dts-native-hra"
@@ -33,10 +34,10 @@ def block_frames(hz):
     return 1024 if hz in (88200, 96000) else 512
 
 
-def hra_movie(paths, fragmented, base=48000, movie_clock=48000):
-    # The shared dtsh writer supplies 7.1 and 24 bits. Set the actual
-    # Core size, StreamConstruction and decoded AU clock (TS 102 114 E.2).
-    tracks = [replace(hd(path, edits=EDITS), clock=base, rate=rate(code, base)) for code, path in paths.items()]
+def hra_movie(paths, fragmented, base=48000, movie_clock=48000, *, channels=8, decoded_rate=None):
+    # Set the Core size, StreamConstruction and decoded AU clock (TS 102 114 E.2).
+    tracks = [replace(hd(path, channels=channels, edits=EDITS), clock=base, rate=decoded_rate or rate(code, base))
+              for code, path in paths.items()]
     data, _ = movie(*tracks, movie_clock=movie_clock, fragmented=fragmented, fragment_size=2)
     cursor = data.index(b"moov")
     for code, track in zip(paths, tracks):
@@ -49,6 +50,8 @@ def hra_movie(paths, fragmented, base=48000, movie_clock=48000):
         pack_into(">I", data, cursor - 12, base << 16)
         pack_into(">III", data, cursor, track.rate, max(bitrates), sum(bitrates) // len(bitrates))
         pack_into(">I", data, cursor + 13, flags)
+        if channels == 7:
+            pack_into(">H", data, cursor + 17, 0x1f)  # 5.1 plus rear centre.
     return data
 
 
@@ -93,11 +96,13 @@ class HraContainers(unittest.TestCase):
             self.assertFalse(frame["compatibility_fallback"])
         return [(f["dts_profile"], f["access_unit_bytes"], f["elements"]) for f in frames]
 
-    def render(self, path, hz, *options):
+    def render(self, path, hz, *options, channels=8):
         wav = path.with_suffix(".wav")
-        self.invoke(cli, "render", path, OPTION, "--target", "7.1", *options, "--overwrite", "-o", wav)
+        target = "5.1" if channels == 6 else "7.1"
+        adapt = ("--adapt-bed",) if channels == 7 else ()
+        self.invoke(cli, "render", path, OPTION, "--target", target, *adapt, *options, "--overwrite", "-o", wav)
         content = wav.read_bytes()
-        self.assertEqual(unpack_from("<HI", content, content.index(b"fmt ") + 10), (8, hz))
+        self.assertEqual(unpack_from("<HI", content, content.index(b"fmt ") + 10), (6 if channels == 6 else 8, hz))
         return wav_payload(wav)
 
     def check_ranges(self, src, hz, select, expected, boundary):
@@ -163,6 +168,42 @@ class HraContainers(unittest.TestCase):
 
     def test_carriers_44100(self):
         self.check_carriers(44100, "44100-", 90000)
+
+    def test_combined_corrections(self):
+        # Table E-2 has no construction number for XBR with X96. The
+        # component mask determines the clock even with X96 in the Core.
+        for base in (44100, 48000):
+            hz = 2 * base
+            for count, external in ((5, False), (5, True), (6, False), (7, False), (7, True)):
+                channels = count + 1
+                raw = self.work / "combined.dts"
+                raw.write_bytes(b"".join(unit(i, count, "xbr+x96", base, external=external, es=True)
+                                         for i in range(3)))
+                info, reference = self.decode("dts-hra", raw)
+                self.assertEqual((info["channels"], info["sample_rate"], info["frames"]), (channels, hz, 3072))
+                full = self.render(raw, hz, channels=channels)
+                output = 6 if channels == 6 else 8
+                for fmt in ("ordinary", "fragmented", "laced"):
+                    with self.subTest(base=base, channels=channels, external=external, container=fmt):
+                        if fmt == "laced":
+                            source = self.work / "combined.mkv"
+                            track = mkv_audio(b"A_DTS", channels=channels).replace(pack(">d", 48000), pack(">d", hz))
+                            source.write_bytes(matroska_tracks([track], [(1, 0, hd(raw).samples, PADDING_NS,
+                                                                           "ebml", round(1536000 / base))]))
+                            expected = clip(full, 0, 3072 - round(hz * PADDING_NS / 1e9), output)
+                        else:
+                            source = self.work / "combined.mp4"
+                            source.write_bytes(hra_movie({0: raw}, fmt == "fragmented", base, 90000,
+                                                         channels=channels, decoded_rate=hz))
+                            expected = b"".join(clip(full, a * 2, a * 2 + (n * hz + 89999) // 90000, output)
+                                                for a, n in EDITS)
+                        track, = rows(self.invoke(cli, "tracks", source))
+                        self.assertTrue(track["codec_supported"], track)
+                        self.assertEqual((track["sample_rate"], track["channels"]), (hz, channels))
+                        packed, actual = self.decode("dts-hra", source, "--coded-stream", "0")
+                        self.assertEqual(packed, info)
+                        self.assertTrue(actual == reference)
+                        self.assertTrue(self.render(source, hz, "--stream", "0", channels=channels) == expected)
 
     def test_stereo_xbr_track_clocks(self):
         # Equal AU sizes, different clocks. The third header mislabels

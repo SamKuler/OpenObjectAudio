@@ -94,6 +94,12 @@ struct ExssSelection {
                                          unsigned id) noexcept;
 };
 
+// Table 7-15 assigns separate X96 bits to Core and ExSS. Both double
+// the presentation rate and the number of PCM samples per access unit.
+inline bool hra_uses_x96(const DtsHdAsset& asset) noexcept {
+    return (asset.component_mask & (0x004u | static_cast<unsigned>(DtsHdComponentKind::x96))) != 0;
+}
+
 // Table 7-15. The low four bits belong to the separate Core substream.
 // An independent XLL asset can also be selected without that substream.
 inline bool matches_components(const DtsAccessUnitResult& unit, unsigned components) noexcept {

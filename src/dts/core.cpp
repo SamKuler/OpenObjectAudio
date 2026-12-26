@@ -237,7 +237,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
         if (!frame.termination) hra_blocks_ = frame.blocks;
     }
     CoreExtension extension = CoreExtension::none;
-    if (output_ == Output::x96 || !external.x96.empty() || (hra && (asset.component_mask & 0x004)))
+    if (output_ == Output::x96 || (hra && hra_uses_x96(asset)))
         extension = CoreExtension::x96;
     else if (embedded_xxch) extension = CoreExtension::xxch;
     else if (output_ == Output::es || ((bed || hra) && (asset.component_mask & 0x008)))
