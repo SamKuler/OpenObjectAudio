@@ -136,6 +136,71 @@ void speaker_masks() {
     CHECK(!decode(extension(group(0x40))));
 }
 
+void compare_primary(const XxchPrimary& bed, const std::vector<SpeakerRole>& speakers, bool sub,
+                     bool embedded, XxchLayer layer) {
+    // Each Core encodes the same first N signals. Recover them from the
+    // existing 7.1 presentation by adding back the two unit rear feeds.
+    constexpr XxchPrimary full{9, 5, 0x607, 0x803};
+    CoreDecoder reference{CoreDecoder::Output::hra}, stream{CoreDecoder::Output::hra};
+    for (auto coding : {RearCoding::pair, RearCoding::reversed, RearCoding::split}) {
+        const auto seven = reference.decode(full.packet(embedded, true, layer));
+        const auto got = stream.decode(bed.packet(embedded, sub, layer, coding));
+        CHECK(seven && got && got.speakers == speakers && got.channels == speakers.size());
+        CHECK(!got.compatibility_fallback && got.profile == DtsPcmProfile::hd_hra);
+        CHECK(got.frames == seven.frames && got.sample_rate == seven.sample_rate);
+        for (unsigned i = 0; i < got.frames; ++i) {
+            const auto raw = [&](unsigned c) { return q23(seven, i, c); };
+            const int rl = raw(6), rr = raw(7);
+            int input[]{raw(2), raw(0) + rl, raw(1) + rr, raw(4)};
+            if (bed.mode == 3) {
+                input[0] += input[1];
+                input[1] = raw(2) - input[1];
+            }
+            const unsigned front = bed.mask & 1;
+            if (bed.mode == 0) input[0] -= rl + rr;
+            else {
+                input[front] -= rl;
+                input[front + 1] -= rr;
+                if (front) std::rotate(input, input + 1, input + 3);
+            }
+            unsigned next{};
+            for (unsigned ch = 0; ch < speakers.size(); ++ch) {
+                const auto role = speakers[ch];
+                const int expected = role == lfe ? raw(3) : role == rear_left ? rl :
+                                     role == rear_right ? rr : input[next++];
+                CHECK(q23(got, i, ch) == expected);
+            }
+        }
+    }
+}
+
+void primary_layouts() {
+    const struct {
+        XxchPrimary bed;
+        std::vector<SpeakerRole> order;
+    } layouts[]{
+        {{0, 1, 0x001, 0x001}, {centre, lfe}},
+        {{2, 2, 0x006, 0x002}, {front_left, front_right, lfe}},
+        {{3, 2, 0x006, 0x002}, {front_left, front_right, lfe}},
+        {{4, 2, 0x006, 0x002}, {front_left, front_right, lfe}},
+        {{5, 3, 0x007, 0x003}, {front_left, front_right, centre, lfe}},
+        {{6, 3, 0x046, 0x012}, {front_left, front_right, lfe, back_centre}},
+        {{7, 4, 0x047, 0x013}, {front_left, front_right, centre, lfe, back_centre}},
+        {{8, 4, 0x01e, 0x006}, {front_left, front_right, lfe, surround_left, surround_right}},
+        {{8, 4, 0x606, 0x802}, {front_left, front_right, lfe, side_left, side_right}},
+    };
+    for (const auto& [bed, order] : layouts) {
+        for (bool sub : {false, true}) {
+            auto speakers = order;
+            if (!sub) std::erase(speakers, lfe);
+            speakers.insert(speakers.end(), {rear_left, rear_right});
+            for (bool embedded : {false, true})
+                for (auto layer : {XxchLayer::none, XxchLayer::xbr, XxchLayer::x96})
+                    compare_primary(bed, speakers, sub, embedded, layer);
+        }
+    }
+}
+
 void sample_clocks() {
     const auto compare = [](const Bytes& unit, unsigned factor) {
         const auto expected = CoreDecoder{CoreDecoder::Output::hra}.decode(unit);
@@ -227,6 +292,27 @@ void joint_x96() {
 }
 
 void boundaries() {
+    // The first two layouts have the right count but different speakers.
+    // An extra primary and a partial side pair must also fail before audio.
+    for (const auto& bed : {XxchPrimary{5, 3, 0x046, 0x012}, XxchPrimary{6, 3, 0x007, 0x003},
+                            XxchPrimary{2, 2, 0x007, 0x003}, XxchPrimary{8, 4, 0x216, 0x802}}) {
+        const auto bad = CoreDecoder{CoreDecoder::Output::hra}.decode(bed.packet(true, false, XxchLayer::none));
+        CHECK(!bad && bad.failure == DtsDecodeFailure::unsupported && bad.pcm.empty());
+    }
+    // A 4+1 low band cannot use a 3+2 high band even though the total
+    // channel count matches. The first high set belongs to Core alone.
+    const auto quad = core_layout(8, 4, false, 192, 2);
+    const auto frame = probe_dts_frame(quad, true).frame;
+    const auto low = extension(group(0x40), {}, true, false, 0, 0x606);
+    const auto direct = dts::CoreSubbands{}.decode(frame, dts::CoreExtension::none, {.xxch = low});
+    CHECK(direct.channels.size() == 5 && direct.roles().back() == back_centre);
+    const auto high = xxch_x96(false, {}, {1}, {-1}, false, 3);
+    try {
+        (void)dts::CoreSubbands{}.decode(frame, dts::CoreExtension::x96, {.x96 = high, .xxch = low});
+        throw std::runtime_error("accepted high-band set crossing the Core boundary");
+    } catch (std::string_view error) {
+        CHECK(error == "unsupported_dts_x96_rear_partition");
+    }
     const auto a = group(left), b = group(right);
     const auto valid = extension(a, b);
     const auto missing = decode(extension(a));
@@ -265,6 +351,7 @@ void boundaries() {
 int main() {
     packing();
     speaker_masks();
+    primary_layouts();
     sample_clocks();
     joint_x96();
     hierarchy(left, right);

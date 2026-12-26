@@ -86,13 +86,13 @@ inline Bytes group(unsigned mask, Fold fold = {}, bool crc = true) {
 // Table 6-21. Vary the internal boundary independently of the total
 // byte count to test that neither set borrows bytes from its neighbour.
 inline Bytes extension(const Bytes& first, const Bytes& second = {}, bool crc = true,
-                       bool lfe_present = true, int shift = 0) {
+                       bool lfe_present = true, int shift = 0, unsigned primary = 0x607) {
     Bits frame;
     frame.put(32, 0x47004a03); frame.put(6, second.empty() ? 10 : 12);
     frame.put(1, crc); frame.put(5, 10); frame.put(2, !second.empty());
     frame.put(14, static_cast<unsigned>(static_cast<int>(first.size()) - 1 + shift));
     if (!second.empty()) frame.put(14, static_cast<unsigned>(static_cast<int>(second.size()) - 1 - shift));
-    frame.put(11, lfe_present ? 0x627 : 0x607); frame.crc(4);
+    frame.put(11, primary | (lfe_present ? 0x20 : 0)); frame.crc(4);
     frame.data.insert(frame.data.end(), first.begin(), first.end());
     frame.data.insert(frame.data.end(), second.begin(), second.end());
     return frame.data;
@@ -109,23 +109,25 @@ struct X96Band {
     unsigned join{};
 };
 
-inline Bytes xxch_x96(bool split, X96Band rss, X96Band first, X96Band second, bool prediction = false) {
+inline Bytes xxch_x96(bool split, X96Band rss, X96Band first, X96Band second, bool prediction = false,
+                      unsigned primary = 5) {
     const X96Band inputs[]{{}, {}, {}, {}, rss, first, second};
     const auto count = split ? 3u : 2u;
     Bits sets[3];
-    unsigned offset{};
+    unsigned offset = 5 - primary;
     for (unsigned s = 0; s < count; ++s) {
         auto& set = sets[s];
-        const unsigned channels = !s ? 5 : split ? 1 : 2;
+        const unsigned channels = !s ? primary : split ? 1 : 2;
         const auto group = std::span(inputs).subspan(offset, channels);
         offset += channels;
         const auto active = static_cast<unsigned>(std::ranges::count_if(group, &X96Band::pulse));
-        set.put(7, !s ? 19 : split ? 6 : 9); set.put(1, 0);
+        set.put(7, 0); set.put(1, 0);
         for (auto ch : group) set.put(6, ch.pulse ? 32 : 31);
         for (auto ch : group) set.put(3, ch.join);
         for (unsigned i = 0; i < channels; ++i) set.put(3, 5);
         for (unsigned i = 0; i < channels; ++i) set.put(3, 7);
         for (unsigned i = 0; i < channels; ++i) set.put(12, 0xfff);
+        set.data[0] = static_cast<std::uint8_t>((set.data.size() + 1) << 1);
         set.crc();
         Bits audio;
         for (unsigned sf = 0; sf < 2; ++sf) {
@@ -151,7 +153,7 @@ inline Bytes xxch_x96(bool split, X96Band rss, X96Band first, X96Band second, bo
     header.put(32, 0x1d95f262); header.put(6, split ? 13 : 11); header.put(4, 8);
     header.put(1, 1); header.put(2, count - 1);
     for (unsigned s = 0; s < count; ++s) header.put(12, static_cast<unsigned>(sets[s].data.size()) - 1);
-    header.put(3, 4);
+    header.put(3, primary - 1);
     if (split) header.put(6, 0);
     else header.put(3, 1);
     header.crc(4);
@@ -166,16 +168,16 @@ inline Bytes xxch_x96(RearCoding coding = RearCoding::joint) {
     return xxch_x96(coding != RearCoding::pair, {}, {first}, {-first}, true);
 }
 
-// Tables 6-12..6-16. The first set adds a centre correction. Rear
+// Tables 6-12..6-16. The first set corrects the first Core channel. Rear
 // sets cover Lsr/Rsr only when XXCH is in the Core substream. The first
 // base-five digit of block 313 is +1, and that of 311 is -1.
-inline Bytes xxch_xbr(bool in_core, bool correct_rears, RearCoding coding) {
+inline Bytes xxch_xbr(bool in_core, bool correct_rears, RearCoding coding, unsigned primary = 5) {
     Bits sets[3];
     const bool split = coding == RearCoding::split || coding == RearCoding::reversed;
     const auto count = !in_core ? 1u : split ? 3u : 2u;
     for (unsigned s = 0; s < count; ++s) {
         auto& set = sets[s];
-        const unsigned channels = !s ? 5 : split ? 1 : 2;
+        const unsigned channels = !s ? primary : split ? 1 : 2;
         const unsigned active = !s ? 1 : correct_rears ? channels : 0;
         for (unsigned sf = 0; sf < 2; ++sf) {
             set.put(2 * channels, 0);
@@ -195,7 +197,7 @@ inline Bytes xxch_xbr(bool in_core, bool correct_rears, RearCoding coding) {
     for (unsigned s = 0; s < count; ++s) header.put(14, static_cast<unsigned>(sets[s].data.size()) - 1);
     header.put(1, 1); // Inherit transition modes.
     for (unsigned s = 0; s < count; ++s) {
-        const unsigned channels = !s ? 5 : split ? 1 : 2;
+        const unsigned channels = !s ? primary : split ? 1 : 2;
         header.put(3, channels - 1); header.put(2, 0); header.put(5 * channels, 0);
     }
     header.data.resize(split ? 18 : 16);
@@ -207,9 +209,10 @@ inline Bytes xxch_xbr(bool in_core, bool correct_rears, RearCoding coding) {
 
 enum class XxchLayer { none, xbr, x96 };
 
-// Table 7-15. ExSS 0 carries a single 7.1 asset. Bit 1 refers to XXCH
+// Table 7-15. ExSS 0 carries a single asset. Bit 1 refers to XXCH
 // inside Core, bit 6 to a separate component in the current substream.
-inline Bytes xxch_components(bool in_core, Bytes rear, Bytes residual, Bytes high, bool with_lfe) {
+inline Bytes xxch_components(bool in_core, Bytes rear, Bytes residual, Bytes high, bool with_lfe,
+                             unsigned primary = 5, unsigned groups = 0x803) {
     while (residual.size() % 4) residual.push_back(0);
     while (!high.empty() && rear.size() % 4) rear.push_back(0);
     const auto size = static_cast<unsigned>(residual.size() + rear.size() + high.size());
@@ -221,7 +224,10 @@ inline Bytes xxch_components(bool in_core, Bytes rear, Bytes residual, Bytes hig
     h.put(16, size - 1);
     const auto end = h.count + 16 * 8;
     h.put(9, 15); h.put(6, 0); h.put(5, 23); h.put(4, high.empty() ? 12 : 13);
-    h.put(8, with_lfe ? 7 : 6); h.put(4, 9); h.put(2, 2); h.put(12, with_lfe ? 0x84b : 0x843); h.put(3, 0);
+    const auto channels = primary + 2 + with_lfe;
+    h.put(8, channels - 1); h.put(1, 1); h.put(1, 0);
+    if (channels > 6) h.put(1, 0);
+    h.put(1, 1); h.put(2, 2); h.put(12, groups | 0x40 | (with_lfe ? 8 : 0)); h.put(3, 0);
     h.put(4, 0); h.put(12, mask);
     if (!residual.empty()) h.put(14, static_cast<unsigned>(residual.size()) - 1);
     if (!rear.empty()) h.put(14, static_cast<unsigned>(rear.size()) - 1);
@@ -241,6 +247,38 @@ inline Bytes xxch_exss(bool in_core, Bytes rear, XxchLayer layer, bool correct_r
                            layer == XxchLayer::xbr ? xxch_xbr(in_core, correct_rears, coding) : Bytes{},
                            layer == XxchLayer::x96 ? xxch_x96(coding) : Bytes{}, with_lfe);
 }
+
+// Table 5-4 and Tables 6-22, 7-10. Keep the Core, XXCH and ExSS
+// declarations independent so mismatched assignments can be exercised.
+struct XxchPrimary {
+    unsigned mode, count, mask, groups;
+
+    Bytes packet(bool in_core, bool sub, XxchLayer layer, RearCoding coding = RearCoding::pair) const {
+        using namespace xxch_sets;
+        const bool pair = coding == RearCoding::pair;
+        const bool reverse = coding == RearCoding::reversed;
+        const unsigned l = mode ? 2 : 1, r = mode ? 4 : 1;
+        const auto a = group(left, {61, l, {125}});
+        const auto b = group(right, {61, r, {125}});
+        auto rear = pair ? xxch({true, 61, 125, l, r}, mask | (sub ? 0x20 : 0))
+                         : extension(reverse ? b : a, reverse ? a : b, true, sub, 0, mask);
+        auto data = core_layout(mode, count, sub, 196 + (in_core ? static_cast<unsigned>(rear.size()) : 0), 2);
+        if (in_core) {
+            data[10] |= 0xd0;
+            std::ranges::copy(rear, data.begin() + 196);
+            if (layer == XxchLayer::none) return data;
+            rear.clear();
+            while (data.size() % 4) data.push_back(0);
+        }
+        const int pulse = reverse ? -1 : 1;
+        auto extra = xxch_components(in_core, std::move(rear),
+            layer == XxchLayer::xbr ? xxch_xbr(in_core, true, coding, count) : Bytes{},
+            layer == XxchLayer::x96 ? xxch_x96(!pair, {}, {pulse}, {-pulse}, false, count) : Bytes{},
+            sub, count, groups);
+        data.insert(data.end(), extra.begin(), extra.end());
+        return data;
+    }
+};
 
 // 196 bytes align the syncword on both 32-bit and 28-bit boundaries.
 inline Bytes xxch_core(const Bytes& payload, unsigned offset = 196, CoreWindow window = {}) {

@@ -54,7 +54,7 @@ void read_mix(Fields& bits, unsigned width, unsigned preceding, XxchMix& mix) {
 // TS 102 114 Tables 6-21 and 6-23. A channel set's declared length
 // includes its header. Subsequent sets start at the declared end even
 // when a preceding audio payload contains reserved bytes.
-XxchFrame read_xxch(std::span<const std::uint8_t> data, bool has_lfe) {
+XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerRole> core, bool has_lfe) {
     Fields header{BitReader(data)};
     if (header.read(32) != 0x47004a03) throw "invalid_dts_xxch_sync"sv;
     const auto size = header.read(6) + 1;
@@ -67,9 +67,13 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, bool has_lfe) {
     unsigned sizes[2]{};
     for (unsigned i = 0; i < sets; ++i) sizes[i] = header.read(14) + 1;
     const auto primary = header.read(width);
-    const auto main = primary & ~lfe1;
-    if ((primary & lfe1) != (has_lfe ? lfe1 : 0u) || (main != 0x1f && main != 0x607))
-        throw "unsupported_dts_xxch_core_layout"sv;
+    // §6.5.2. The compatible Ls/Rs pair can carry Lss/Rss. All
+    // other positions must agree with the transmitted Core channels.
+    unsigned main{};
+    for (const auto role : core) main |= hd_speaker(role).bit;
+    constexpr unsigned surrounds = 0x018, sides = 0x600;
+    if ((main & surrounds) && (primary & sides)) main = (main & ~surrounds) | sides;
+    if (primary != (main | (has_lfe ? lfe1 : 0u))) throw "unsupported_dts_xxch_core_layout"sv;
     data = data.subspan(size);
 
     XxchFrame result;
@@ -98,8 +102,7 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, bool has_lfe) {
     }
     if ((extra & hd_speaker(SpeakerRole::lfe2).bit) || !xll_speaker_groups(extra))
         throw "unsupported_dts_xxch_layout"sv;
-    // §6.5.2. The Core mask identifies the original five full-band
-    // speakers. The extra planes follow in ascending mask order, so
+    // The extra planes follow the Core in ascending mask order, so
     // reversing two sets leaves each predictor with its own speaker.
     result.mask = main | extra;
     auto out = result.order.begin();
@@ -110,7 +113,7 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, bool has_lfe) {
         }
     }
     for (unsigned i = 0; i < sets; ++i)
-        result.sets[i].mix.first = 5 + first_index(extra, masks[i]);
+        result.sets[i].mix.first = static_cast<unsigned>(core.size()) + first_index(extra, masks[i]);
     return result;
 }
 

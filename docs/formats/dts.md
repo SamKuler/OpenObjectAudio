@@ -606,18 +606,22 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 | XXCH 位置 | 无附加修正 | 加 XBR，44.1 或 48 kHz | 加 X96，88.2 或 96 kHz |
 | --- | --- | --- | --- |
 | 内嵌于 Core | 3 | 8，修正全部全频声道 | 12 |
-| 外置于 ExSS | 5 | 9，修正主组五路全频 | 13 |
+| 外置于 ExSS | 5 | 9，只修正 Core 全频声道 | 13 |
 
-- [XXCH](../../src/dts/core_xxch.cpp) 在 AMODE 9 的五路全频声道和可选 LFE 上增加一至两路具名声道。两个声道可以合组或拆分，预测与滤波历史跟随扬声器身份。联合编码的编号约定见[后环绕联合编码](#后环绕联合编码)。
+- [XXCH](../../src/dts/core_xxch.cpp) 在 [AMODE 0、2 至 9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的一至五路全频声道和可选 LFE 上增加一至两路具名声道。两个声道可以合组或拆分，预测与滤波历史跟随扬声器身份。联合编码的编号约定见[后环绕联合编码](#后环绕联合编码)。
 - [XBR](../../src/dts/core_xbr.cpp) 沿用主层的尺度表和瞬态位置，按 D.2.2 量化步长解出残差。保存预测历史后，按编码顺序叠加修正。内嵌 XCh 的后中置可另带一组修正。
-- [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH 的 5+1、5+2 和 5+1+1 分组。低带合组时，高带可按同一顺序分为两个单声道组。低带拆分时，高带保留分组边界及传输顺序。X96 与 XBR 同时使用待验证。
+- [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH。XXCH 的首个高频组覆盖 Core 的全部全频声道，LFE 独立插值。低带扩展合组时，高带可按同一顺序分为两个单声道组。低带拆分时，高带保留分组边界及传输顺序。X96 与 XBR 同时使用待验证。
 
 ### XXCH 扬声器位置
 
-按 [TS 102 114 §6.5.2 和表 6-22](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=81)，`dts-core` 保留 AMODE 9 的兼容环绕声道 Ls、Rs。`dts-hra` 读取 `nuCoreSpkrActivityMask`，区分 Ls、Rs（`0x01f`）与 Lss、Rss（`0x607`），含 LFE 时再置位 `0x020`。各组的 `nuXXChSpkrLayoutMask` 指定新增位置。下表列出部分组合，输出顺序见[声道映射](../../src/dts/speaker_masks.hpp)。
+按 [TS 102 114 §6.5.2 和表 6-22](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=81)，`dts-core` 保留 AMODE 的兼容布局。`dts-hra` 将 `nuCoreSpkrActivityMask` 与主声道逐一核对。AMODE 8、9 的 Ls、Rs 可在完整布局中对应 Lss、Rss，其余位置须一致。含 LFE 时再置位 `0x020`。各组的 `nuXXChSpkrLayoutMask` 指定新增位置。下表列出部分组合，输出顺序见[声道映射](../../src/dts/speaker_masks.hpp)。
 
 | Core 掩码 | 扩展掩码 | 输出顺序 |
 | --- | --- | --- |
+| `0x006` | `0x180` | FL、FR、Lsr、Rsr |
+| `0x027` | `0x180` | FL、FR、FC、LFE、Lsr、Rsr |
+| `0x047` | `0x180` | FL、FR、FC、BC、Lsr、Rsr |
+| `0x626` | `0x180` | FL、FR、LFE、Lss、Rss、Lsr、Rsr |
 | `0x03f` | `0x040` | FL、FR、FC、LFE、Ls、Rs、BC |
 | `0x627` | `0x180` | FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr |
 | `0x03f` | `0xa000` | FL、FR、FC、LFE、Ls、Rs、TFL、TFR |
@@ -625,6 +629,8 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 | `0x03f` | `0x4040` | FL、FR、FC、LFE、Ls、Rs、BC、TFC |
 
 扩展位置须能组成表 7-10 的完整扬声器组。左右声道可分两组按相反顺序传输。掩码重叠、单边缺失或与 ExSS 声明冲突时停止解码。LFE2 和下层扬声器仍待验证。高度位置随声道床交付，`height_units` 只统计独立四高度扩展。
+
+渲染目标按扬声器位置匹配。例如 `0x027` 加 `0x180` 的六路包含后环绕 Lsr、Rsr。导出标准 5.1 的 Ls、Rs 时需启用 [`--adapt-bed`](#适配扬声器布局)。`0x626` 加 `0x180` 可直接输出到 7.1，此时中置保持静音。[索引测试](../../tests/dts_hra_seek_tests.cpp)在 48 和 96 kHz 逐帧切换后环绕合组与反序拆组，核对七条信号及八路渲染的区间读取。
 
 启用 XXCH 下混时，按[表 6-23](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=83)的目标掩码从低位到高位读取系数，先还原第一组折入 Core 的信号，再还原第二组折入 Core 和第一组的信号。每一级用 Q16 逆增益缩放此前各组，含已声明的 LFE，再扣除当前组贡献并限制到 Q23。每项带符号的 Q15 系数先乘 Q16 逆增益再舍入。XXCH 后中置使用本组矩阵，XCh 后中置沿用 ES 的等功率规则。
 
@@ -1039,6 +1045,10 @@ python3 -B tests/dts_xxch_reference_extensions.py build-core/ooa_streams --ffmpe
 [X96](../../tests/dts_x96_tests.cpp) 和 [XXCH](../../tests/dts_xxch_sets_tests.cpp) 的 44.1 与 48 kHz 系列测试使用相同的非静音码字，覆盖时钟继承和重置。12 对自写码流通过 15 条解码路径对照 FFmpeg 9.1 定点输出，604,160 个 Q23 比对点相同。[LFF=1](../../tests/dts_core_lfe_tests.cpp) 单独对照浮点输出，26 份码流的 92,160 个低频样本最大绝对差为 2.53 个 Q23 单位。零分配子带按随机分布验证，归一化 RMS 实测 0.2900，外部输出 0.2884，均匀分布理论值约 0.2887。
 
 [自写 XXCH 码流](../../tests/fixtures/dts_xxch.hpp)覆盖表 E-2 的六种组合。各取三个连续 AU，合组后环绕的 98,304 个 Q23 声道样本按扬声器身份重排后与 FFmpeg 9.1 定点输出逐样本一致。[分组测试](../../tests/dts_xxch_sets_tests.cpp)用等价合组信号与独立逆混公式验收两组的顺序、交换和级联。[联合编码测试](../../tests/dts_xxch_joint_tests.cpp)单独核对低带引用。[容器测试](../../tests/dts_hra_container.py)比较裸流、普通和分片 MP4、Matroska 的采样率、各声道 PCM、编辑与重复区间导出。
+
+[一至四路主声道测试](../../tests/dts_xxch_sets_tests.cpp)在上述六种组合中分别启用和省略 LFE。以 `XxchPrimary::packet` 生成合组后环绕，每条重复三个 AU。AMODE 0、2、4 至 8 共 96 条，其中 AMODE 8 分别使用 Ls、Rs 和 Lss、Rss。按扬声器重排后，1,056,768 个 Q23 声道样本与 FFmpeg 9.1 的 `-flags +bitexact` 输出逐位一致。
+
+AMODE 3 另有 12 条。FFmpeg 对这些输入交付与 AMODE 2 相同的左右声道。[C.3.5](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208) 要求 AMODE 3 还原和差。OOA 沿用 Core 的合成后 Q23 运算。测试信号将左右后环绕各以单位增益折入同侧前方。以 AMODE 2 的参考输出为起点，令 $M=L+L_{sr}$、$S=R+R_{sr}$，则前方两路为 $M+S-L_{sr}$、$M-S-R_{sr}$。按此公式复算的 110,592 个声道样本与 OOA 一致，含原样保留的 LFE 和两路后环绕。
 
 六条 HRA 原始流（XBR、XBR 与 XCh、XXCH、XBR 与 XXCH、X96 与 XCh、X96 与 XXCH）共 181,248 个声道样本，按扬声器身份重排后与 FFmpeg 9.1 定点输出逐样本一致。三条原始 XXCH 样本的前置、环绕和差标志均为零。另在每条流上分别启用 SUMF、SUMS 或两者，FFmpeg 9.1 的输出保持原值。libooa 按 TS 102 114 C.3.5 还原和差，再撤销后环绕下混。这九组变体采用独立整数公式验收。对照独立 WAV，全频声道 24 位 RMS 误差约为 10 至 48 LSB，低频约为 734,073 至 739,664 LSB。
 

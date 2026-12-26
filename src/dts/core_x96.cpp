@@ -192,7 +192,8 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
         if (!output.xxch.empty()) {
             // The high band can split the rear pair into two single
             // channels. Preserve any boundary already present in XXCH.
-            if (counts[0] != 5 || sets < 1 + output.xxch.size())
+            const auto first = std::ranges::min_element(output.xxch, {}, &XxchMix::first);
+            if (counts[0] != first->first || sets < 1 + output.xxch.size())
                 throw "unsupported_dts_x96_rear_partition"sv;
         }
 #endif

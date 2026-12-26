@@ -412,13 +412,13 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
 #ifdef OOA_HAVE_DTS_HRA
     const bool xxch = embedded_xxch || !external.xxch.empty() || !xxch_parts.empty();
     if (xxch) {
-        if (mode != 9 ||
+        if (mode == 1 ||
             (embedded_xxch ? !frame.extension_present || frame.extension_id != 6 || !external.xxch.empty()
                            : frame.extension_present))
             throw "unsupported_dts_xxch_carrier"sv;
         // The XXCH header follows the primary data. Keep the predictor
         // slots for both possible extra feeds until it is available.
-        planes = static_cast<unsigned>(output.order.size());
+        planes = count + 2;
     }
     // XBR follows the full-band channels inside the Core substream.
     std::array<XbrLink, 7> links{};
@@ -533,7 +533,7 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             while (blocks < width) blocks += group_counts[sf++] * 8;
             if (blocks != width) throw "unsupported_dts_xxch_partition"sv;
             const auto partition = group_counts.subspan(first_sf, sf - first_sf);
-            const auto layout = read_xxch(xxch_parts[i], frame.lfe != 0);
+            const auto layout = read_xxch(xxch_parts[i], roles, frame.lfe != 0);
             if (xxch_mask_ && xxch_mask_ != layout.mask) throw "unsupported_dts_xxch_layout_change"sv;
             xxch_mask_ = layout.mask;
             output.order = layout.order;
@@ -559,15 +559,15 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
     if (covered) {
         // Only the residual follows transmitted set order. QMF and
         // prediction history are indexed by speaker across frames.
-        const bool reversed = embedded_xxch && output.xxch.front().first == 6;
+        const bool reversed = embedded_xxch && output.xxch.front().first != count;
         if (reversed) {
-            std::swap(output.channels[5], output.channels[6]);
-            std::swap(links[5], links[6]);
+            std::swap(output.channels[count], output.channels[count + 1]);
+            std::swap(links[count], links[count + 1]);
         }
         const auto active = embedded_xxch ? output.channels.size() : covered;
         apply_xbr(external.xbr, std::span(output.channels).first(active), std::span(links).first(active),
                   group_counts, sync_each);
-        if (reversed) std::swap(output.channels[5], output.channels[6]);
+        if (reversed) std::swap(output.channels[count], output.channels[count + 1]);
     }
 #endif
     if (ext == CoreExtension::x96) {

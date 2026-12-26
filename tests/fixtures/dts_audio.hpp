@@ -42,16 +42,14 @@ struct CoreWindow {
 
 // TS 102 114 §5. One group per subframe, one active subband per
 // primary channel. Signed 8-bit samples, no predictors or Huffman coding.
-inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude = 16,
-                  unsigned frequency_code = 13, bool with_lfe = true, CoreWindow window = {}) {
-    const unsigned channels = surround ? 5 : 2;
-    const bool subwoofer = surround && with_lfe;
+inline Bytes core_layout(unsigned mode, unsigned channels, bool subwoofer, unsigned size, unsigned amplitude,
+                         unsigned frequency_code = 13, CoreWindow window = {}) {
     const unsigned groups = (window.blocks + 7) / 8;
     Bits b;
     b.put(32, 0x7ffe8001);
     b.put(7, window.padding ? (window.padding - 1) << 1 : 0x7e);
     b.put(7, window.blocks - 1); b.put(14, size - 1);
-    b.put(6, surround ? 9 : 2); b.put(4, frequency_code); b.put(5, 29);
+    b.put(6, mode); b.put(4, frequency_code); b.put(5, 29);
     b.put(10, 0); b.put(2, subwoofer ? 2 : 0); b.put(2, 0);
     b.put(4, 7); b.put(11, 0);
     b.put(4, groups - 1); b.put(3, channels - 1);
@@ -80,10 +78,14 @@ inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude
     return b.data;
 }
 
+inline Bytes core(unsigned size = 192, bool surround = false, unsigned amplitude = 16,
+                  unsigned frequency_code = 13, bool with_lfe = true, CoreWindow window = {}) {
+    return core_layout(surround ? 9 : 2, surround ? 5 : 2, surround && with_lfe, size, amplitude,
+                       frequency_code, window);
+}
+
 inline Bytes dual_mono(unsigned amplitude, CoreWindow window = {}) {
-    auto bytes = core(192, false, amplitude, 13, false, window);
-    bytes[8] = (bytes[8] & 0x3f) | 0x40; // Table 5-4, A+B
-    return bytes;
+    return core_layout(1, 2, false, 192, amplitude, 13, window);
 }
 
 // Retag a single big-endian Core AU with the 36-byte, single-asset

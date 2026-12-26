@@ -29,9 +29,9 @@ struct XxchFrame {
     std::vector<XxchSet> sets;
 };
 
-XxchFrame read_xxch(std::span<const std::uint8_t> data, bool has_lfe);
+XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerRole> core, bool has_lfe);
 
-// Synthesis keeps the five primary channels first and LFE last.
+// Synthesis keeps the primary channels first and LFE last.
 void restore_xxch(std::span<CorePlane> planes, const XxchMix& mix);
 
 } // namespace ooa::dts
