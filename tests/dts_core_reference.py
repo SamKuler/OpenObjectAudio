@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare native Core synthesis with independent FFmpeg encodes and decodes."""
+"""Compare native Core with FFmpeg and optional unmodified libdcaenc v3 streams."""
 import argparse
+import ctypes as ct
+import math
+import random
+import struct
 from pathlib import Path
 import subprocess
 import tempfile
@@ -128,12 +132,102 @@ def compare(tool, ffmpeg):
     print(f'30 in-asset Core streams matched separate PCM, {bursts} IEC streams, {transmitted} bytes exact')
 
 
+def compare_dcaenc(tool, library):
+    """libdcaenc v3 accepts precomputed M/S in mode 3 and can emit a full flush AU."""
+    lib = ct.CDLL(str(library.resolve()))
+    ctx, octets = ct.c_void_p, ct.POINTER(ct.c_uint8)
+    lib.dcaenc_create.argtypes = [ct.c_int] * 4
+    lib.dcaenc_create.restype = ctx
+    lib.dcaenc_input_size.argtypes = lib.dcaenc_output_size.argtypes = [ctx]
+    lib.dcaenc_convert_s32.argtypes = [ctx, ct.POINTER(ct.c_int32), octets]
+    lib.dcaenc_destroy.argtypes = [ctx, octets]
+
+    # Independent, band-limited stereo with nonzero samples in the final
+    # window. Both transformations are exact on these signed integers.
+    rng = random.Random(2026)
+    noise = [rng.randrange(-65536, 65536) for _ in range(2 * (8 * 512 + 2))]
+    lr = [(a + 2*b + c) * 1024 for a, b, c in zip(noise, noise[2:], noise[4:])]
+    ms = [v for left, right in zip(lr[::2], lr[1::2]) for v in ((left + right) // 2, (left - right) // 2)]
+
+    def encode_pair(rate, flags, mode, flush):
+        handle = lib.dcaenc_create(rate, mode, 1411200, flags)
+        if not handle:
+            raise ValueError(f'libdcaenc rejected rate={rate}, mode={mode}, flags={flags}')
+        packets = []
+        try:
+            if lib.dcaenc_input_size(handle) != 512:
+                raise ValueError('expected a 512-frame encoder')
+            output = (ct.c_uint8 * lib.dcaenc_output_size(handle))()
+            block = ct.c_int32 * 1024
+            samples = ms if flush else ms + [0] * 1024
+            for pos in range(0, len(samples), 1024):
+                written = lib.dcaenc_convert_s32(handle, block(*samples[pos:pos+1024]), output)
+                if written != len(output):
+                    raise ValueError('libdcaenc returned a short frame')
+                packets.append(bytes(output))
+        finally:
+            written = lib.dcaenc_destroy(handle, output if flush and packets else None)
+        if flush:
+            if written != len(output):
+                raise ValueError('missing libdcaenc flush frame')
+            packets.append(bytes(output))
+        if any((p[7] & 15) * 4 + (p[8] >> 6) != mode or p[12] & 0x30 for p in packets):
+            raise AssertionError('expected the selected AMODE and clear SUMF/SUMS')
+        return packets
+
+    def read(packets, rate, mode='dts-core'):
+        raw, info = worker(tool, mode, b''.join(packets), 'decode')
+        if info['frames'] != 512 * len(packets) or info['sample_rate'] != rate or info['speakers'] != ['FL', 'FR']:
+            raise AssertionError(info)
+        return raw
+
+    for rate in (32000, 44100, 48000):
+        for flags in (2, 10):  # BE16 with each reconstruction filter.
+            stereo = encode_pair(rate, flags, 2, True)
+            matrix = encode_pair(rate, flags, 3, True)
+            direct = read(stereo, rate)
+            restored = read(matrix, rate)
+            for mode, expected in ((2, direct), (3, restored)):
+                if expected != read(encode_pair(rate, flags, mode, False), rate):
+                    raise AssertionError('flush AU differs from a final zero-input window')
+            # The analysis/synthesis pair delays the waveform by exactly one AU.
+            snr = []
+            for raw, source in ((direct, ms), (restored, lr)):
+                decoded = struct.unpack(f'<{len(lr)}f', raw[512*2*4:])
+                for ch in (0, 1):
+                    want = source[ch::2]
+                    energy = sum(x*x for x in want)
+                    error = sum((x - y * 2**31)**2 for x, y in zip(want, decoded[ch::2]))
+                    if not error < energy / 1000:
+                        raise AssertionError(f'{rate} Hz: wrong gain, channel or delay on channel {ch}')
+                    snr.append(10 * math.log10(energy / error) if error else math.inf)
+
+            # Preserve every encoder AU. The control stream signals the
+            # same transitions through SUMF on a fixed AMODE 2 carrier.
+            splice, control = [], []
+            for i, (a, b) in enumerate(zip(stereo, matrix)):
+                if a[:8] != b[:8] or a[8] ^ b[8] != 0x40 or a[9:] != b[9:]:
+                    raise AssertionError('the two encoder passes differ outside AMODE')
+                paired = i % 4 >= 2
+                splice.append(b if paired else a)
+                control.append(a[:12] + bytes([a[12] | 0x20]) + a[13:] if paired else a)
+            reference = read(control, rate)
+            for profile in ('dts-core', 'dts-native-auto'):
+                if read(splice, rate, profile) != reference:
+                    raise AssertionError(f'{profile}: AMODE change disagrees with SUMF')
+            print(f'libdcaenc: {rate} Hz, FILTS={flags >> 3}, minimum SNR {min(snr):.2f} dB, '
+                  f'{len(splice)} AUs, flush and stereo switching exact')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool', type=Path)
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--fixture', type=Path, help='ooa_dts_host_fixture for split Core checks')
+    parser.add_argument('--libdcaenc', type=Path, help='optional libdcaenc v3 shared library')
     args = parser.parse_args()
     compare(args.tool, args.ffmpeg)
     if args.fixture:
         compare_spans(args.tool, args.ffmpeg, args.fixture)
+    if args.libdcaenc:
+        compare_dcaenc(args.tool, args.libdcaenc)

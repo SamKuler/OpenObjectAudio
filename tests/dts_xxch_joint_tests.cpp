@@ -49,7 +49,7 @@ struct Rear {
     bool copy_rear{}; // Unity gain, pulse of the other rear channel instead of Rss.
 };
 
-Bytes rear_set(Rear rear, unsigned first, unsigned count) {
+Bytes rear_set(Rear rear, unsigned first, unsigned count, unsigned subframes = 2) {
     const auto end = first + count;
     const auto high = [&](unsigned c) { return c == rear.target ? !rear.join : rear.extra_band; };
     Bits set;
@@ -64,7 +64,7 @@ Bytes rear_set(Rear rear, unsigned first, unsigned count) {
     set.data.front() |= static_cast<std::uint8_t>((set.data.size() + 1) << 1);
     set.crc();
     Bits audio;
-    for (unsigned sf = 0; sf < 2; ++sf) {
+    for (unsigned sf = 0; sf < subframes; ++sf) {
         for (unsigned c = first; c < end; ++c) audio.put(2 + high(c), 0);
         for (unsigned c = first; c < end; ++c) {
             if (c == rear.target) {
@@ -221,6 +221,28 @@ void split_joint() {
     }
 }
 
+// One long Core, two ExSS windows. The second window transmits Rsr
+// first, so the earlier source moves to a higher numbered output plane.
+void split_windows() {
+    using dts_fixture::xxch_sets::extension;
+    const auto bytes = primary();
+    const auto frame = probe_dts_frame(bytes, true);
+    CHECK(frame.status == DtsProbeStatus::frame_ready);
+    const auto split = [](unsigned target) {
+        const Rear r{1, target, true, true};
+        return extension(rear_set(r, 1 - target, 1, 1), rear_set(r, target, 1, 1));
+    };
+    const auto a = split(1), b = split(0);
+    const std::span<const std::uint8_t> sets[]{a, b};
+    const auto output = dts::CoreSubbands{JointCoding::dca}.decode_windows(frame.frame, 2, sets);
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto& channels = output.at(i).channels;
+        CHECK(channels.size() == 7 && channels[6].size() == 8);
+        CHECK(channels[6 - i][1][0] == 543828 && channels[5 + i][1][0] == 0);
+        CHECK(channels[5][5][2] == -1730363 && channels[6][5][2] == -1730363);
+    }
+}
+
 void reject(const Bytes& rear) {
     const auto frame = decode(rear);
     CHECK(!frame && frame.failure == DtsDecodeFailure::corrupt && frame.pcm.empty());
@@ -232,6 +254,7 @@ int main() {
     joint();
     set_local();
     split_joint();
+    split_windows();
     dca_order();
     reject(rear_pair({3}));           // Self-reference
     reject(rear_pair({3, 0}));        // Later source
