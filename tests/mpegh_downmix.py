@@ -156,6 +156,20 @@ class Downmix(unittest.TestCase):
         rows = explicit.reference(speakers)
         self.check(downmix_stream(bits, speakers=speakers), dmx.linear(gains, speakers), speakers, rows)
 
+    def test_flexible_speaker_order(self):
+        # Mirrored pairs expand right first. Place LFE before centre to
+        # make a mistaken canonical order visible on both output planes.
+        speakers = (R, L, LFE, C, RS, LS)
+        gains = {(speakers.index(s), o): g for (s, o), g in ASYMMETRIC.items()}
+        bits = dmx.matrix(speakers, gains, **ASYMMETRIC_CODING)
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 2, [([0], bits)])])))
+        aus = [explicit.au(speakers, i) for i in range(2)]
+        layout = explicit.flexible(((-30, 0), True), (3, False), (2, False), ((-110, 0), True))
+        for placement in ("layout", "group"):
+            with self.subTest(placement=placement):
+                cfg = explicit.config(speakers, level=12, extensions=ext, **{placement: layout})
+                self.check(mhas(cfg, aus), dmx.linear(gains, speakers), speakers, explicit.reference(speakers))
+
     def test_track_trim_preroll_and_edits(self):
         # The first target uses rules. Only the second has a stereo matrix.
         bits = dmx.matrix(FIVE_ONE, ASYMMETRIC, **ASYMMETRIC_CODING)
