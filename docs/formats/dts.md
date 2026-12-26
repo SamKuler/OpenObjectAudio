@@ -837,7 +837,9 @@ build/ooa pack dts-hd movie.mkv track.iec --coded-stream 1
 
 ## DTS-HD 选轨和区间导出
 
-完整 CLI 的 `--dts-native-objects`、`--dts-hd-objects` 和 `--dts-hd-mode1` 可读取 48 kHz 裸流，以及本地 MKV、MOV、普通 MP4 和分片 MP4 中符合对应呈现的音轨。`--dts-native-hra` 从同类文件读取 44.1、48、88.2 或 96 kHz 声道床。`--dts-native-express` 支持裸流、Matroska 和普通或分片 MP4。MP4 的 `dtse` 轨限单一采样描述。存在 `ddts` 时核对构造类型 18、时长和延长标志，缺省时从 ExSS 与轨道时钟确认。用 `ooa tracks` 查看从 0 开始的绝对流编号。多条 DTS 音轨需要 `--stream N`。在多节目音轨中读取对象时，用 `--dts-native-objects --presentation N` 指定节目。
+完整 CLI 的 `--dts-native-objects`、`--dts-hd-objects` 和 `--dts-hd-mode1` 可读取 48 kHz 裸流，以及本地 MKV、MOV、普通 MP4 和分片 MP4 中符合对应呈现的音轨。`--dts-native-hra` 从同类文件读取 44.1、48、88.2 或 96 kHz 声道床。`--dts-native-express` 支持裸流、Matroska 和普通或分片 MP4。用 `ooa tracks` 查看从 0 开始的绝对流编号。多条 DTS 音轨需要 `--stream N`。在多节目音轨中读取对象时，用 `--dts-native-objects --presentation N` 指定节目。
+
+MP4 的 `dtse` 轨限单一采样描述。存在 `ddts` 时核对构造类型 18、采样率、时长和延长标志。兼容缺省 `ddts` 的旧式单资产轨道时，采样条目可写实际采样率，也可按 [ETSI TS 102 114 E.2.2.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=281) 将 16、22.05、24 kHz 分别写为 32、44.1、48 kHz。[剪辑和区间导出](../../tests/dts_express_container.py)均按 ExSS 资产的实际采样率定位，多个节目共用同一资产时也适用。
 
 ```sh
 ooa tracks movie.mkv

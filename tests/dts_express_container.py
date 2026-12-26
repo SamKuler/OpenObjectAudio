@@ -53,15 +53,15 @@ def express(rate=48000, *, channels=2, flags=0x14, edits=()):
     return Track(samples, count, rate, ddts, rate, edits, fourcc=b"dtse", waveforms=channels)
 
 
-def movie(*tracks, **kwargs):
+def movie(*tracks, legacy=False, **kwargs):
     # Reuse the sample tables and replace the descriptor slot in place.
     data, offsets = mp4(*tracks, sync=False, **kwargs)
     for track in tracks:
         if not track.udts:
             continue
         base = 44100 if track.rate in (22050, 44100) else 32000 if track.rate in (16000, 32000) else 48000
-        entry = box(track.fourcc.decode("ascii"),
-                    pack(">6xH8xHH4xI", 1, track.waveforms, 16, base << 16) + box("ddts", track.udts))
+        config = box("free" if legacy else "ddts", track.udts)
+        entry = box(track.fourcc.decode("ascii"), pack(">6xH8xHH4xI", 1, track.waveforms, 16, base << 16) + config)
         start = data.index(box("udts", track.udts)) - 36
         data[start:start+len(entry)] = entry
     return data, offsets
@@ -164,6 +164,59 @@ class ExpressContainers(unittest.TestCase):
                         self.compare(path, track, i, windows)
                     if fragmented and i == 2 and self.caps["dts_native_express_binaural_seek"]:
                         self.compare(path, track, i, windows, binaural=True)
+
+    def test_legacy_dtse_base_clock(self):
+        # Without ddts the sample entry can still carry the E.2.2.2 base
+        # rate. Both edit starts fall halfway between decoded PCM samples.
+        path = self.work / "legacy.mp4"
+        edits = ((361, 7201), (9217, 9803))
+        for reference, ends in ((express(16000), (2581, 7877)),
+                                (express(22050, flags=0x08), (3489, 9112)),
+                                (express(24000, flags=0x0c), (3781, 9510))):
+            base = 2 * reference.rate
+            track = replace(reference, clock=base, ticks=2 * reference.ticks, edits=edits)
+            for fragmented in (False, True):
+                with self.subTest(rate=reference.rate, fragmented=fragmented):
+                    data, positions = movie(track, legacy=True, movie_clock=48000, fragmented=fragmented,
+                                            fragment_size=2)
+                    path.write_bytes(data)
+                    row, = self.invoke(cli, "tracks", path)
+                    self.assertTrue(row["codec_supported"], row)
+                    self.assertEqual(row["sample_rate"], reference.rate)
+                    head = self.inspect(path, reference, 0, positions[0])
+                    self.assertEqual(head["time_base"], [1, base])
+                    if self.caps["features"]["scene_render"]:
+                        self.compare(path, reference, 0, [(181, ends[0]), (4609, ends[1])])
+
+    def test_legacy_dtse_shared_asset(self):
+        # Two presentations select one 24 kHz asset. Its 32 kHz ExSS
+        # reference, 48 kHz sample entry and 96 kHz media clock differ.
+        reference = express(24000, flags=0x0c)
+        unit = multiplex((reference.samples[0],), masks=(1, 1), order=(0,), clock=0)
+        track = replace(reference, samples=(unit,) * 6, clock=96000, ticks=12288,
+                        edits=((361, 7201), (18433, 9803)))
+        data, positions = movie(track, legacy=True, movie_clock=48000, fragmented=True, fragment_size=2)
+        path = self.work / "shared.mp4"
+        path.write_bytes(data)
+        cuts = [(91, 3691), (4609, 9510)]
+        self.check_programmes(path, (reference, reference), positions[0], (cuts, cuts), clock=96000)
+
+    def test_legacy_dtse_clock_conflicts(self):
+        # 3072 frames at 24 kHz span 4096 ExSS ticks at 32 kHz. The
+        # sample entry uses 48 kHz, the ddts box would specify 24 kHz.
+        path = self.work / "conflict.mp4"
+        track = replace(express(24000, flags=0x0c), clock=48000, ticks=6144)
+        for bad, legacy in ((replace(track, rate=32000), True),
+                            (replace(track, ticks=3072), True),
+                            (replace(track, udts=express(48000, flags=0x0c).udts), False)):
+            with self.subTest(rate=bad.rate, ticks=bad.ticks, legacy=legacy):
+                data, _ = movie(bad, legacy=legacy, fragmented=True, fragment_size=2)
+                path.write_bytes(data)
+                self.reject_selection(path, 0, None)
+
+        mkv = self.work / "conflict.mkv"
+        mkv.write_bytes(matroska_tracks([mkv_entry(2, 48000)], [(1, 0, track.samples, 0, "fixed", 768)]))
+        self.reject_selection(mkv, 0, None)
 
     def test_type_iv_coded_tracks(self):
         # LBRDurationMod: 6144 samples at 48 kHz span 4096 ExSS ticks

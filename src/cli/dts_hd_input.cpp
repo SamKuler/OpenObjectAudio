@@ -139,8 +139,17 @@ void mixed_xll(const ooa::DtsAccessUnitResult &unit, std::span<const uint8_t> by
 }
 #endif
 
+bool matches_track_rate(const ooa::container::AudioTrack &track, unsigned rate) {
+    const auto hz = track.sample_rate;
+    if (hz == rate) return true;
+    // TS 102 114 E.2.2.2. Without ddts, dtse exposes the AudioSampleEntry
+    // base rate. ExSS supplies the PCM clock even for a shared asset.
+    return track.sample_entry == "dtse" && track.decoder_config.empty() && hz == 2 * rate &&
+           (hz == 32000 || hz == 44100 || hz == 48000);
+}
+
 DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offset,
-                  std::optional<unsigned> presentation = {}, unsigned container_rate = 0,
+                  std::optional<unsigned> presentation = {}, const ooa::container::AudioTrack *track = nullptr,
                   ooa::dts::ExssStatics *history = nullptr) {
 #ifdef OOA_CLI_DTS
     auto unit = history ? ooa::dts::inspect_exss_chain(bytes, true, *history)
@@ -166,8 +175,8 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
             const auto &first = assets.front();
             entry = DtsSampleEntry{first.sample_rate, construction_for(first), first.channel_mask, hd.multiple_assets()};
         }
-        const auto rate = container_rate;
-        if (rate && rate != entry->rate && std::ranges::find(assets, rate, &ooa::DtsHdAsset::sample_rate) == assets.end())
+        if (track && track->sample_rate && !matches_track_rate(*track, entry->rate) &&
+            std::ranges::find(assets, track->sample_rate, &ooa::DtsHdAsset::sample_rate) == assets.end())
             throw std::runtime_error("DTS-HD track rate does not match any asset");
     }
 
@@ -275,7 +284,7 @@ struct DtsHdInput::PacketCounter {
         const auto size = bytes.size();
         int64_t count = 0;
         while (!bytes.empty()) {
-            const auto unit = inspect(bytes, position, size - bytes.size(), {}, 0, &history);
+            const auto unit = inspect(bytes, position, size - bytes.size(), {}, nullptr, &history);
             // Two short Core AUs can sum to the nominal duration.
             if (fragmented && unit.bytes != size)
                 throw std::runtime_error("expected one DTS-HD AU per fragmented MP4 sample");
@@ -622,14 +631,13 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
     : input_(path, stream,
              [this, &path, stream, presentation, selected](std::span<const uint8_t> first,
                                                            const ooa::container::AudioTrack &track, bool movie) {
-                 const auto track_rate = track.sample_rate;
-                 const auto unit = inspect(first, 0, 0, presentation, track_rate);
+                 const auto unit = inspect(first, 0, 0, presentation, &track);
                  if (!unit.rate) throw std::runtime_error("missing initial DTS-HD static fields");
                  // A standalone Core can advertise its base clock with
                  // embedded X96. ExSS tracks declare the asset clock even
                  // when this reader explicitly selects compatible Core.
-                 if (!unit.requires_presentation() && unit.rate != track_rate &&
-                     !(unit.core_clock && unit.core_rate == track_rate))
+                 if (!unit.requires_presentation() && !matches_track_rate(track, unit.rate) &&
+                     !(unit.core_clock && unit.core_rate == track.sample_rate))
                      throw std::runtime_error("DTS-HD access unit disagrees with the track sample rate");
                  const auto kind = selected.value_or(unit.kind);
                  initial_ = unit;
