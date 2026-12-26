@@ -94,6 +94,8 @@ container::Codec track_codec(std::string_view name) {
 }
 
 class Input : public dts::CodedInput {
+    std::uint32_t movie_clock_{};
+
     bool open_uhd_track(const char* path, unsigned stream, dts::UhdTrackType type) {
         file_.open(path, std::ios::binary | std::ios::ate);
         const auto size = file_.tellg();
@@ -114,6 +116,7 @@ class Input : public dts::CodedInput {
             throw std::runtime_error(type == dts::UhdTrackType::ace ? "expected a DTS-UHD full-channel ACE track"
                                                                      : "expected a DTS-UHD track");
         }
+        movie_clock_ = movie.movie_timescale;
         uhd_track_ = std::move(*track);
         return true;
     }
@@ -170,6 +173,15 @@ public:
     }
 
 #ifdef OOA_HAVE_DTS_ACE
+    mp4::PcmEdits ace_movie_edits() const {
+        if (!uhd_track_) throw std::runtime_error("ACE movie edits require a DTS-UHD MP4 track");
+        const auto& track = *uhd_track_;
+        // Each validated ACE sample carries one AU, including the one
+        // delivered by decoder drain. Media ticks may run faster than PCM.
+        const auto frames = static_cast<std::int64_t>(track.samples.size()) * 1024;
+        return {track, movie_clock_, track.entries.front().sample_rate, frames};
+    }
+
     auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format, std::span<const SpeakerRole> source = {}) {
         // One complete AU per sample. A short sample cannot borrow bytes
         // from its neighbour, even when the file stores them back to back.
@@ -1428,7 +1440,7 @@ void write_pcm(std::FILE* output, std::span<float> samples) {
     write_little_endian(output, samples);
 }
 
-#if defined(OOA_HAVE_AC4_ASF) || defined(OOA_HAVE_MPEGH_FD)
+#if defined(OOA_HAVE_AC4_ASF) || defined(OOA_HAVE_MPEGH_FD) || defined(OOA_HAVE_DTS_ACE)
 // Apply edits to complete output intervals only. Filter lookahead may
 // deliver a block one AU late, and one source block may be used repeatedly.
 struct PcmExport {
@@ -1469,7 +1481,7 @@ struct PcmExport {
         media_units += used;
     }
 
-    void finish(unsigned channels, bool movie_time, std::ostream& summary) {
+    void finish_movie(unsigned channels, std::ostream& summary) {
         if (edits) {
             frames = edits->finish();
             if (edits->trailing()) {
@@ -1479,10 +1491,13 @@ struct PcmExport {
                 write_bytes(output, silence.data(), channels * sizeof(float));
             }
         }
+        summary << R"(,"timeline":"movie","decoded_access_units":)" << units
+                << R"(,"empty_edit_frames":)" << (edits ? edits->silence() : 0);
+    }
+
+    void finish(unsigned channels, bool movie_time, std::ostream& summary) {
+        if (movie_time) finish_movie(channels, summary);
         if (!frames) throw std::runtime_error("no audio after preroll or trimming");
-        if (movie_time)
-            summary << R"(,"timeline":"movie","decoded_access_units":)" << units
-                    << R"(,"empty_edit_frames":)" << (edits ? edits->silence() : 0);
         summary << R"(,"preroll":)" << preroll << R"(,"access_units":)" << media_units
                 << R"(,"frames":)" << frames << "}\n";
     }
@@ -1996,11 +2011,13 @@ void print_ace_allocation(std::ostream& row, const dts::ace::Stream& s, const dt
         list(c ? "lognorm_1" : "lognorm_0", trace.initial_lognorm[c], s.coded_bands);
 }
 
-void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll,
+void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll, bool movie_time,
                 dts::ace::DecodeOptions options, std::optional<std::string_view> source,
                 const char* trace_path, std::ostream& summary) try {
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(options);
+    PcmExport sink{output, preroll.value_or(0)};
+    if (movie_time) sink.edits = input.ace_movie_edits();
     const auto roles = source ? cli::ace_source_order(*source) : std::vector<SpeakerRole>{};
     std::unique_ptr<std::FILE, decltype(&std::fclose)> trace(nullptr, std::fclose);
     dts::ace::Decoder::Observer observe;
@@ -2029,19 +2046,16 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     dts::ace::Format format;
     SpeakerLayout layout;
     dts::ace::ChannelOrder order;
-    std::uint64_t units = 0, warmed = 0;
     std::vector<float> interleaved;
     const auto emit = [&](std::span<const dts::ace::Plane> block) {
         if (block.empty()) return;
-        if (warmed < preroll.value_or(0)) { ++warmed; return; }
         interleaved.resize(1024 * block.size());
         for (std::size_t c = 0; c < block.size(); ++c) {
             const auto& plane = block[order.source_for_output.empty() ? c : order.source_for_output[c]];
             for (std::size_t i = 0; i < 1024; ++i)
                 interleaved[i * block.size() + c] = plane[i];
         }
-        write_pcm(output, interleaved);
-        ++units;
+        sink.emit(interleaved, format.channels());
     };
     while (input.next()) {
         const auto [frame, packet] = input.parse_ace(probe, format, roles);
@@ -2071,12 +2085,14 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     }
     emit(decoder.finish());
     if (trace && std::fclose(trace.release())) throw std::runtime_error("cannot close ACE trace file");
-    if (!units) fail(input.offset, "preroll leaves no audio to decode");
+    if (!sink.media_units) fail(input.offset, "preroll leaves no audio to decode");
 
-    summary << R"({"format":"f32le","backend_profile":"native_ace_experimental","access_units":)" << units
+    summary << R"({"format":"f32le","backend_profile":"native_ace_experimental")";
+    if (movie_time) sink.finish_movie(format.channels(), summary);
+    summary << R"(,"access_units":)" << sink.media_units
             << R"(,"lookahead_samples":1024,"sample_rate":)" << format.rate
-            << R"(,"channels":)" << format.channels() << R"(,"frames":)" << units * 1024;
-    if (preroll) summary << R"(,"preroll_units":)" << warmed;
+            << R"(,"channels":)" << format.channels() << R"(,"frames":)" << sink.frames;
+    if (preroll) summary << R"(,"preroll_units":)" << *preroll;
     const auto& models = stats.models;
     summary << R"(,"allocation_prediction":")"
             << (options.prediction == dts::ace::Prediction::unary21 ? "unary21" : "uniform11")
@@ -2356,7 +2372,7 @@ constexpr const char* usage =
     "dts-express-stereo requires an embedded stereo mix in the selected LBR asset.\n"
 #endif
 #ifdef OOA_HAVE_DTS_ACE
-    "For dts-ace, append --coded-stream N to select MP4 track N in coded order.\n"
+    "For dts-ace, --coded-stream N selects MP4 track N. Decode with --timeline coded (default) or movie.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
     "Use --ace-masking peak (default) or envelope (experimental) for allocation models 0, 2 and 3.\n"
@@ -2695,7 +2711,7 @@ int ooa_streams_main(int argc, char** argv) {
             std::cerr << "expected an unsigned AC-4 presentation index or ID\n";
             return 2;
         }
-        if ((asf || fd) && !movie_time && std::string_view(argv[i]) == "--timeline") {
+        if ((asf || fd || (decoding && ace)) && !movie_time && std::string_view(argv[i]) == "--timeline") {
             const std::string_view value(argv[i + 1]);
             if (value != "coded" && value != "movie") {
                 std::cerr << "expected --timeline coded or movie\n";
@@ -2814,7 +2830,7 @@ int ooa_streams_main(int argc, char** argv) {
                 if (refinement) options.refinement = *refinement;
                 if (partition) options.partition = *partition;
                 if (masking) options.masking = *masking;
-                decode_ace(input, output, preroll, options, ace_source, ace_trace, summary);
+                decode_ace(input, output, preroll, movie_time.value_or(false), options, ace_source, ace_trace, summary);
             }
 #endif
 #ifdef OOA_HAVE_DTS_CORE

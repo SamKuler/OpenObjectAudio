@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Recover an ACE source order from a time-aligned, pre-gain reference WAVE.
 
-The WAVE can contain a subset of the declared speakers. Compare every sample,
-including the drained AU, and replay a unique assignment through the decoder.
+The WAVE can contain a subset of the declared speakers. For edited MP4
+references, select --coded-stream N --timeline movie. Compare all selected
+samples and replay a unique assignment through the decoder.
 Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input errors.
 """
 import argparse
@@ -94,7 +95,7 @@ def assignments(info, peaks):
     return visit(())
 
 
-DECODE_OPTIONS = ('coded-stream', 'preroll', 'ace-prediction', 'ace-masking', 'ace-partition',
+DECODE_OPTIONS = ('coded-stream', 'timeline', 'preroll', 'ace-prediction', 'ace-masking', 'ace-partition',
                   'ace-refinement', 'ace-lts-flag')
 
 

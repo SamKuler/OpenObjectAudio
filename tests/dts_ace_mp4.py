@@ -165,6 +165,42 @@ class AceMovies(unittest.TestCase):
             reference.byteswap()
         self.assertTrue(self.audio.read_bytes() == reference.tobytes())
 
+    def test_movie_timeline_repeats_and_empty_edits(self):
+        # The media clock runs at twice the PCM clock. Edits begin halfway
+        # between samples, replay the drained AU, and leave gaps at both ends.
+        units = (ace.surround(4, False), ace.surround(4, True)) * 2
+        entry = replace(track(units, 0x0180a03f, 96000),
+                        edits=((-1, 7), (6143, 1024), (111, 31), (6143, 1024), (-1, 4)))
+        for fragmented, order in ((False, ()), (True, ('--ace-source-order', '_,_,TBL,_,_,TFR,Ls,_,_,_'))):
+            with self.subTest(fragmented=fragmented):
+                self.movie.write_bytes(mp4(entry, movie_clock=48000, fragmented=fragmented, fragment_size=2)[0])
+                coded, = self.invoke('decode', 0, *order, '--timeline', 'coded')
+                raw = self.audio.read_bytes()
+                self.audio.unlink()
+                self.assertEqual(coded['frames'], 4096)
+                frame = 10 * 4
+                last = raw[3072*frame:]
+                expected = bytes(7*frame) + last + raw[56*frame:87*frame] + last + bytes(4*frame)
+                movie, = self.invoke('decode', 0, *order, '--timeline', 'movie')
+                self.assertEqual((movie['timeline'], movie['decoded_access_units'], movie['access_units'],
+                                  movie['empty_edit_frames'], movie['frames']), ('movie', 4, 2, 11, 2090))
+                self.assertEqual(movie['binding'], 'external' if order else 'partial')
+                self.assertEqual(self.audio.read_bytes(), expected)
+                self.audio.unlink()
+
+        # Manual preroll changes the sample origin used by the edit list.
+        result = subprocess.run([tool, 'decode', 'dts-ace', self.movie, self.audio, '--coded-stream', '0',
+                                 '--timeline', 'movie', '--preroll', '1'], capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.audio.exists())
+
+        # An edit beyond the last media tick only invalidates movie output.
+        outside = replace(entry, edits=((8192, 1),))
+        self.movie.write_bytes(mp4(outside, movie_clock=48000)[0])
+        self.invoke('decode', 0, '--timeline', 'movie', reject=True)
+        coded, = self.invoke('decode', 0)
+        self.assertEqual(coded['frames'], 4096)
+
     def test_ambiguous_metadata(self):
         for fragmented in (False, True):
             with self.subTest(fragmented=fragmented):

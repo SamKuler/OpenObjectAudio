@@ -300,19 +300,37 @@ class AceFileTests(unittest.TestCase):
         self.inspect(self.raw, units, offsets, *hint, binding="external", roles=SURROUND)
         self.check_ranges(self.raw, pcm, [(2047, 1), (1023, 2), (0, 1)], *hint, target="5.1")
 
-    def calibrate(self, planes, mask, *options):
+    def calibrate(self, planes, mask, *options, ambiguous=False):
         from verify_audio_tests import write_wave
         reference = self.raw.with_name("reference.wav")
         write_wave(reference, 48000, planes, extensible=True, mask=mask)
         script = Path(__file__).resolve().parents[1] / "tools" / "dts_ace_order.py"
-        report = json.loads(subprocess.check_output(
-            [sys.executable, "-B", script, cli, self.movie, reference, "--atol", "1e-6", *options]))
+        result = subprocess.run([sys.executable, "-B", script, cli, self.movie, reference,
+                                 "--atol", "1e-6", *options], capture_output=True)
+        self.assertEqual(result.returncode, int(ambiguous), result.stderr)
+        report = json.loads(result.stdout)
+        if ambiguous:
+            self.assertEqual(report["status"], "ambiguous")
+            self.assertNotIn("ace_source_order", report)
+            return
         self.assertEqual(report["status"], "verified")
         return "--dts-ace-order", report["ace_source_order"]
 
+    def test_calibration_uses_only_selected_samples(self):
+        # The only distinct pulses and their overlap are outside the edit.
+        # The final AU alone cannot distinguish the two silent stereo pairs.
+        silent = ace.surround_frame([b"\x40"] * 3, False)
+        units = ace.surround(2, False), silent, silent
+        entry = replace(track(units, 0x3f), edits=((2 * ace.N, ace.N),))
+        self.movie.write_bytes(mp4(entry, movie_clock=48000)[0])
+        left = ace.reference([(2, 2 ** (8.85546875 + 2.75)), (0, 0), (0, 0)])
+        order = self.calibrate([left], 0x1, "--coded-stream", "0")
+        self.assertEqual(order[1], "LFE,FC,Ls,Rs,FL,FR")
+        self.calibrate([left[-ace.N:]], 0x1, "--coded-stream", "0", "--timeline", "movie", ambiguous=True)
+
     def test_calibrated_order_across_cli_and_edits(self):
-        # Calibration uses the coded timeline. Rendering follows the edit list,
-        # including the last drained sample, then seeks across the splice.
+        # Calibrate both timelines. Rendering follows the edit list, including
+        # the last drained sample, then seeks across the splice.
         units = (ace.surround(4, False), ace.surround(4, True)) * 2
         self.raw.write_bytes(b"".join(units))
         edits = ((1007, 102), (3691, 405))
@@ -320,7 +338,10 @@ class AceFileTests(unittest.TestCase):
         movie, offsets = mp4(pcm_track(), entry, movie_clock=48000, fragmented=True, fragment_size=2)
         self.movie.write_bytes(movie)
         pairs = [ace.expected(True, 2, i, repeat=2) for i in range(4)]
-        order = self.calibrate([pairs[3][0], pairs[1][1], pairs[0][0]], 0xc001, "--coded-stream", "1")
+        reference = [pairs[3][0], pairs[1][1], pairs[0][0]]
+        order = self.calibrate(reference, 0xc001, "--coded-stream", "1")
+        edited = [plane[1007:1109] + plane[3691:] for plane in reference]
+        self.assertEqual(self.calibrate(edited, 0xc001, "--coded-stream", "1", "--timeline", "movie"), order)
         opts = "--stream", "1", *order
         _, frames = self.inspect(self.movie, units, offsets[1], *opts, binding="external", roles=TEST_ORDER_514)
 
