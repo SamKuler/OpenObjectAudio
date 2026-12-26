@@ -6,6 +6,14 @@
 
 namespace ooa::mpegh {
 
+// ATSC A/342-3:2026-04 Table A.6.1. Only the last PCM packet
+// in a sequence can be shorter than the retained main frame.
+inline std::string_view earcon_length_error(const MpeghEarconPcm* pcm, std::size_t frames) {
+    if (pcm && (pcm->frames > frames || (!pcm->last && pcm->frames != frames)))
+        return "MPEG-H earcon length disagrees with main frame";
+    return {};
+}
+
 // One resolved main frame, before movie edits. An optional cue occupies
 // the first pcm.frames retained samples. Hidden AudioPreRoll AUs have
 // no independent interval on this clock.
@@ -25,10 +33,7 @@ public:
         if (main.preroll && (!main.independent || main.preroll->apply_crossfade))
             return "unsupported MPEG-H earcon pre-roll";
         const auto& t = *main.timing;
-        // ATSC A/342-3:2026-04 Table A.6.1. Only the last PCM packet
-        // in a sequence can be shorter than the retained main frame.
-        if (pcm && (pcm->frames > t.samples || (!pcm->last && pcm->frames != t.samples)))
-            return "MPEG-H earcon length disagrees with main frame";
+        if (auto error = earcon_length_error(pcm, t.samples); !error.empty()) return error;
         if (t.samples > UINT64_MAX - samples_) return "MPEG-H programme clock overflow";
         interval = {units_++, samples_, offset, sequence_, t.samples, t.first_sample,
                     t.frame_samples - t.first_sample - t.samples,

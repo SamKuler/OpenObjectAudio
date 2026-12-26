@@ -2,6 +2,7 @@
 """Check native MPEG-H FD PCM against direct cosine synthesis and authored sample cuts."""
 import json
 from pathlib import Path
+from struct import iter_unpack, pack
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from verify_mpegh_signal import BINS, align, bits, frame
 
 
+MIX = ('--earcon-mix', 'ooa-v1')
 TRACK = ('--coded-stream', '1')
 MOVIE = (*TRACK, '--timeline', 'movie')
 GAINS = [(188, 184), (-184, 180), (184, -184)]
@@ -54,11 +56,11 @@ def history_with_extension(index, extension='0'):
 
 
 class StereoFD(unittest.TestCase):
-    def run_file(self, data, *flags, error=0):
+    def run_file(self, data, *flags, error=0, mode='mpegh-fd'):
         with tempfile.TemporaryDirectory() as tmp:
             source, target = Path(tmp) / 'input', Path(tmp) / 'out.f32le'
             source.write_bytes(data)
-            result = subprocess.run([TOOL, 'decode', 'mpegh-fd', source, target, *flags],
+            result = subprocess.run([TOOL, 'decode', mode, source, target, *flags],
                                     capture_output=True)
             self.assertEqual(result.returncode, error, result.stderr)
             if error:
@@ -197,6 +199,88 @@ class StereoFD(unittest.TestCase):
                                     sync=[True, False], edits=[(15, (start or 0) + 20)],
                                     edit_version=int(start is not None))
                     self.check(data, expected[960:1680], 1, *MOVIE)
+
+    def test_earcon_mix_clock_and_recovery(self):
+        # A pre-roll hidden in the first AU supplies spectral history.
+        # The fully trimmed third AU consumes no gain transition.
+        main = [packet(2, history_with_extension(i, '0' if i else roll_extension(ROLL_CONFIG))) for i in range(6)]
+        first = [(-32768+n, 32767-n) for n in range(928)]
+        ramp = bits(b''.join(pack('>hh', *v) for v in first))
+        data = packet(21, align(f'{1:07b}{37:07b}{5:07b}{24:08b}{928:016b}' + ramp), 2049)
+        head = EARCON_INFO + EARCON_CONFIG
+        samples = [packet(1, ROLL_CONFIG) + TRIM + head + data + main[0],
+                   packet(17, b'\x80\x4f') + head + earcon_pcm(945, 255, '0400f800') + main[1],
+                   packet(17, b'\xa4\0') + main[2],
+                   head + EARCON_LAST + earcon_pcm(7, 255, '1234abcd') + main[3], main[4], main[5]]
+        reference_pcm = reference([VARIABLE[0][1], *(pair for _, pair in HISTORY[:6])])[N:]
+        dry = reference_pcm[96:2*N-79] + reference_pcm[3*N:]
+        expected = []
+        middle = 10 ** (-6/20)
+        for block, start, target, cue in (
+                (dry[:928], 1, middle, first),
+                (dry[928:1873], middle, 0, [(1024, -2048)] * 945),
+                (dry[1873:2897], 0, 0, [(4660, -21555)] * 7),
+                (dry[2897:3921], 0, 1, []), (dry[3921:], 1, 1, [])):
+            for n, row in enumerate(block):
+                g = ((len(block) - n) * start + n * target) / len(block)
+                side = cue[n] if n < len(cue) else (0, 0)
+                expected.append(tuple(x * g + y / 32768 for x, y in zip(row, side)))
+        raw = b''.join(samples)
+        self.check(raw, dry, 5)
+        info, mixed = self.run_file(raw, *MIX)
+        compare(mixed, expected)
+        self.assertEqual((info['earcon_mix'], info['earcon_sequences'], info['earcon_packets'],
+                          info['earcon_source_frames'], info['embedded_preroll_units']),
+                         ('ooa-v1', 1, 3, 1880, 1))
+        self.assertFalse(any(x for x, in iter_unpack('<f', mixed[1880*8:2897*8])))
+        self.assertEqual(self.run_file(raw, *MIX, '--preroll', '3')[1], mixed[1873*8:])
+
+        # The edits repeat a cut spanning an attenuation change, include
+        # the short last packet and seek into the release ramp.
+        edits = [(43, 19), (7, -1), (1100, 38), (40, 72), (43, 19), (16, -1)]
+        edited = b''.join(mixed[t*48*8:(t*48+n)*8] if t != -1 else bytes(n*8) for n, t in edits)
+        for start in (None, 2**36+7):
+            cuts = [(n, t+(start or 0) if t >= 0 else t) for n, t in edits]
+            track, _ = movie(samples, [19, 20, 0, 21, 22, 21], b'mhm1', b'', scale=1000,
+                             start=start, sync=[True]+[False]*5, edits=cuts, movie_scale=48000, edit_version=1)
+            self.assertEqual(self.run_file(track, *MIX, *TRACK), (info, mixed))
+            summary, output = self.run_file(track, *MIX, *MOVIE)
+            self.assertEqual(output, edited)
+            self.assertEqual((summary['earcon_source_frames'], summary['frames']), (1880, len(edited)//8))
+
+    def test_earcon_mix_across_fragments(self):
+        head = EARCON_INFO + EARCON_CONFIG
+        first = CFG + head + earcon_pcm(N, 80) + packet(2, frame(GAINS[0]))
+        last = CFG + head + EARCON_LAST + earcon_pcm(3, 0) + packet(2, frame(GAINS[1]))
+        raw = first + last
+        file, _ = wrap(first, start=123, edits=[])
+        track, _ = append_fragment(file, last)
+        mixed = self.run_file(raw, *MIX)[1]
+        self.assertEqual(self.run_file(track, *MIX, *MOVIE)[1], mixed)
+        # The second config does not reset the first AU's -20 dB target.
+        dry = reference(list(map(tones, GAINS[:2])))
+        expected = [(a*(0.1+0.9*n/N) - (n < 3), b*(0.1+0.9*n/N) + (n < 3)*32767/32768)
+                    for n, (a, b) in enumerate(dry[N:])]
+        compare(mixed[N*8:], expected)
+
+    def test_earcon_mix_association_and_options(self):
+        audio = packet(2, frame(GAINS[0]))
+        head = EARCON_INFO + EARCON_CONFIG
+        last = head + EARCON_LAST + earcon_pcm(7)
+        plain = CFG + audio
+        for data, flags in ((plain, ()), (wrap(plain)[0], MOVIE)):
+            self.assertEqual(self.run_file(data, *flags, *MIX)[1], self.run_file(data, *flags)[1])
+        for bad in (audio + last, TRIM + head + EARCON_LAST + earcon_pcm(N) + audio,
+                    head + earcon_pcm(17) + audio + last + audio, packet(17, b'\xa4\0') + last + audio):
+            self.run_file(plain + CFG + bad, *MIX, error=1)
+        # A post-frame cue in mhm1 cannot attach to a different sample.
+        track = wrap(plain + last, plain)[0]
+        self.run_file(track, *TRACK, *MIX, error=1)
+        self.run_file(wrap(initial(), codec=b'mha1', boxes=ROLL_MHAC)[0], *TRACK, *MIX, error=1)
+        self.run_file(plain, '--earcon-mix', 'other', error=2)
+        self.run_file(plain, *MIX, *MIX, error=2)
+        for mode in ('mpegh-oam', 'mpegh-oam-mae', 'mpegh-hoa'):
+            self.run_file(plain, *MIX, mode=mode, error=2)
 
     def test_earcon_errors_after_audio(self):
         audio = packet(2, frame(GAINS[0]))

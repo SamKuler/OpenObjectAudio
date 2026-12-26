@@ -8,12 +8,21 @@ import tempfile
 import unittest
 
 from coded_mp4_fixture import box
-from fixtures import mpegh_explicit as explicit
+from fixtures import mpegh_downmix as dmx, mpegh_explicit as explicit
 from fixtures import mpegh_mae, mpegh_separate
 from fixtures.mpegh_bed import LAYOUTS, audio_bits, compare, config, frames, reference
 from fixtures.mpegh_fd import N, align, bits
-from mpegh_fd_cli import MOVIE, TRACK, roll_extension
-from mpegh_mp4 import SYNC, TRIM, packet, wrap
+from mpegh_fd_cli import MIX, MOVIE, TRACK, roll_extension
+from mpegh_mp4 import EARCON_CONFIG, EARCON_INFO, EARCON_LAST, SYNC, TRIM, earcon_pcm, packet, wrap
+
+
+def mono_cue(samples, code=None):
+    # One centre PCM signal, ID 0, 48 kHz, Q15, loudness code 93.
+    info = packet(19, bytes.fromhex('0100b010'), 2049)
+    gain = '00' if code is None else f'01{code:08b}'
+    cfg = packet(20, align('00000000' '00011' '000' '110' '0000000' '01011101' + gain), 2049)
+    data = f'{0:014b}{len(samples):016b}' + ''.join(f'{s & 65535:016b}' for s in samples)
+    return info + cfg + EARCON_LAST + packet(21, align(data), 2049)
 
 
 def mhas(cfg, *aus):
@@ -73,6 +82,64 @@ class ChannelBeds(unittest.TestCase):
         for cicp in LAYOUTS:
             with self.subTest(cicp=cicp):
                 self.check(cicp, mhas(config(cicp), *frames(cicp)), reference(cicp))
+
+    def test_earcon_mix_uses_output_speakers(self):
+        # A single C cue with constant programme attenuation, then an
+        # unrelated L/R sequence. The bed keeps its own overlap throughout.
+        mono = mono_cue((16384, -32768, 32767), 80)
+        stereo = EARCON_INFO + EARCON_CONFIG + EARCON_LAST + earcon_pcm(11, 0, '1000c000')
+        for ids in ((2,), (1, 2), (1, 0), (4, 3, 2, 1, 5, 0), explicit.CICP_13):
+            with self.subTest(speakers=ids):
+                units = (packet(1, explicit.config(ids, level=14)) + mono + packet(2, explicit.au(ids, 0)),
+                         stereo + packet(2, explicit.au(ids, 1)))
+                info, mixed = self.decode(b''.join(units), *MIX)
+                self.assertEqual((info['earcon_packets'], info['earcon_sequences']), (2, 2))
+                expected = []
+                for n, row in enumerate(explicit.reference(ids)):
+                    gain = 0.1 + 0.9 * abs(N - n) / N
+                    result = [v * gain for v in row]
+                    if n < 3:
+                        x = (0.5, -1, 32767/32768)[n]
+                        if 2 in ids:
+                            result[ids.index(2)] += x
+                        else:
+                            for i in (0, 1):
+                                result[ids.index(i)] += x / 2**0.5
+                    if N <= n < N + 11:
+                        if 0 not in ids:
+                            result[ids.index(2)] += (0.125 - 0.5) / 2
+                        else:
+                            result[ids.index(0)] += 0.125
+                            result[ids.index(1)] -= 0.5
+                    expected.append(result)
+                compare(0, mixed, expected, speakers=ids)
+                file = wrap(*units, sync=[True, False], start=307, edits=[])[0]
+                self.assertEqual(self.decode(file, *MOVIE, *MIX)[1], mixed)
+
+        # A pair of surround channels has no supported cue destination.
+        ids = (4, 5)
+        audio = packet(2, explicit.au(ids, 0))
+        config_packet = packet(1, explicit.config(ids))
+        dry = self.decode(config_packet + audio)[1]
+        self.assertEqual(self.decode(config_packet + audio, *MIX)[1], dry)
+        self.decode(config_packet + mono + audio, *MIX, reject=True)
+
+    def test_earcon_mix_after_mae_and_passive_downmix(self):
+        # The unattenuated cue bypasses both a +6 dB scene preset and
+        # a 5.1 to stereo matrix which entirely drops its centre input.
+        cue = mono_cue((12000, -6000))
+        matrix = dmx.matrix(tuple(range(6)), {(0, 0): 0, (1, 1): 0})
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 2, [([0], matrix)])])))
+        for mode, options, cfg, audio, bed, gain in (
+                ('mpegh-mae', (), mpegh_mae.embedded(), frames(2, sequence='P')[0], 2, 10**0.3),
+                ('mpegh-fd', ('--downmix-layout', '2'), config(6, extensions=ext), frames(6)[0], 6, 1)):
+            data = packet(1, cfg) + cue + packet(2, audio)
+            _, mixed = self.decode(data, *options, *MIX, mode=mode)
+            expected = [[x * gain for x in row[:2]] for row in reference(bed)[:N]]
+            for i, x in enumerate((12000, -6000)):
+                for channel in range(2):
+                    expected[i][channel] += x / (32768 * 2**0.5)
+            compare(2, mixed, expected)
 
     def test_direct_22_2(self):
         source = explicit.CICP_13

@@ -1,6 +1,6 @@
-# MPEG-H MHAS 提示音 PCM 提取
+# MPEG-H MHAS 提示音提取与声床混音
 
-[MHAS](mpegh.md) 可以在主节目之外携带提示音（earcon），例如电视的界面音效。以下命令从裸 MHAS、普通或分片 MP4 的 `mhm1` 轨道提取标签 2049 的 48 kHz、16 位 PCM，保留混音前的样本。MPEG-H 主节目压缩音频解码、对象重构和最终混音属于其他处理阶段。
+[MHAS](mpegh.md) 可以在主节目之外携带提示音（earcon），例如电视的界面音效。以下命令从裸 MHAS、普通或分片 MP4 的 `mhm1` 轨道提取标签 2049 的 48 kHz、16 位 PCM，保留混音前的样本。需要与主节目一起导出时，可选择[声床混音](#声床混音)。
 
 ```sh
 ooa streams inspect mpegh-earcon INPUT.mhas
@@ -37,7 +37,7 @@ ooa streams extract mpegh-earcon movie.mp4 cues.s16le --coded-stream 1 --timelin
 
 [ATSC A/342-3:2026-04 表 A.6.1](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=21)要求提示音包长度等于伴随主帧重采样且裁剪后的长度，最后一个包可以更短。OOA 的定时模式采用**提示音包组在主帧前**的顺序。裸 MHAS 在下一主帧处结算该组，`mhm1` 还要求二者属于同一 MP4 样本。主帧后的独立提示音组和单独的提示音流可用默认模式提取。
 
-该关联依据 [Fraunhofer 的 MHAS 帧边界](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_lib.cpp#L1020-L1073)和 [Ittiam 的读取顺序](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_mhas_parse.c#L1317-L1379)。提示音从主帧裁剪后的首点开始，左裁剪只应用一次。[短尾之后补静音](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder_lib.cpp#L575-L592)，直至当前主帧结束。[内嵌预卷与外层主帧](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder_lib.cpp#L1893-L1915)只消费一次提示音。设备端的流水线延迟、响度处理和衰减曲线由播放端决定。
+该关联依据 [Fraunhofer 的 MHAS 帧边界](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_lib.cpp#L1020-L1073)和 [Ittiam 的读取顺序](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_mhas_parse.c#L1317-L1379)。提示音从主帧裁剪后的首点开始，左裁剪只应用一次。[短尾之后补静音](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder_lib.cpp#L575-L592)，直至当前主帧结束。[内嵌预卷与外层主帧](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder_lib.cpp#L1893-L1915)只消费一次提示音。旁轨导出保留原始样本和衰减码。
 
 两种定时模式的 `extract` 汇总另含 `timeline` 和 `earcon_frames`。后者只计写入的提示音样本，重放重复计数，间隙和短尾补齐部分除外。`inspect` 增加以下字段。
 
@@ -52,6 +52,43 @@ ooa streams extract mpegh-earcon movie.mp4 cues.s16le --coded-stream 1 --timelin
 ## 电影时间线
 
 `--timeline movie` 与 `--coded-stream N` 合用。`mhm1` 按[主节目电影时间轴](mpegh-mp4.md#主节目电影时间轴)校验累计时长，并对旁轨应用相同的重排、重复与空编辑。`inspect` 按源包处理次序列出每个可见交集，按 `start_sample` 排序可得到播放次序。`last` 和 `attenuation_code` 始终描述源包。电影仅选中提示音间隙时，旁轨为等长静音。
+
+## 声床混音
+
+启用 MPEG-H FD 后，`ooa streams decode` 可显式选择 `--earcon-mix ooa-v1`。默认解码和 C ABI 继续交付主节目干声。下列命令依次生成普通声床混音、应用电影编辑的混音、采用 MAE 初始选择的混音。
+
+```sh
+ooa streams decode mpegh-fd INPUT.mhas mixed.f32le --earcon-mix ooa-v1
+ooa streams decode mpegh-fd movie.mp4 movie.f32le --coded-stream 1 --timeline movie --earcon-mix ooa-v1
+ooa streams decode mpegh-mae INPUT.mhas scene.f32le --earcon-mix ooa-v1
+```
+
+`ooa-v1` 为 OOA 的离线混音策略，适用于[主节目解码器](mpegh-main.md)支持的 48 kHz 声床，限一个声道组。输入为裸 MHAS 或 `mhm1`，提示音组与主帧的关系沿用[节目时间线](#节目时间线)。`mpegh-fd` 可同时指定 `--downmix-layout`，`mpegh-mae` 可选择 `--downmix-id`。原始对象、HOA 和 `mha1` 位于该策略的范围之外。
+
+[混音器](../../src/mpegh/earcon_mix.hpp)使用已解码、裁剪并应用 MAE 或被动下混后的声床。提示音按有符号 16 位样本除以 $2^{15}$ 换算，保留原始幅度。以**输出**声床的 CICP 扬声器编号确定位置，因此显式排列或 22.2 布局中的前方左右声道可在交错帧的任意位置。不同序列可切换单声道和立体声。
+
+| 提示音 | 首选位置 | 缺少首选位置时 |
+| --- | --- | --- |
+| 单声道 $m$ | 向中置 2 加入 $m$ | 向 0、1 各加入 $m/\sqrt{2}$ |
+| 立体声 $l,r$ | 向左 0 和右 1 分别加入 $l,r$ | 左右对缺少任一侧时，向中置 2 加入 $(l+r)/2$ |
+
+出现提示音时，输出布局须有中置或完整的前方左右对。其他声道保留衰减后的主节目。布局缺少上述位置且输入全程只有主节目时，输出与默认干声一致。
+
+**衰减。** [ATSC A/342-3 表 A.6.1](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=21)给出提示音位置和帧长约束。主节目增益换算参考 Fraunhofer 的[衰减码和幅度插值](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L3201-L3264)，扬声器查找参考[前方声道选择](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/FDK_cicp2geometry.cpp#L1502-L1563)。以下插值区间、恢复规则和替代位置系数由 OOA 定义。
+
+设当前主帧保留 $N>0$ 个样本，$a$ 为配置或数据包携带的衰减码。省略该码或本帧没有提示音时取 $a=0$。初始增益 $g_0=1$，其后每帧的 $g_0$ 取前一非空主帧的目标增益。对保留区间中的每一点 $0\le n<N$ 和每个声道 $c$，输出为
+
+$$
+g_1 = \begin{cases}10^{-a/80},&a<255,\\0,&a=255,\end{cases}
+\qquad
+y_c[n] = \left(g_0 + (g_1-g_0)\frac{n}{N}\right)x_c[n] + p_c[n].
+$$
+
+$x$ 为主节目，$p$ 为按上表放置的提示音。每码衰减 0.25 dB，255 指向静音。主节目全部声道（含低频）共用同一增益。短尾包结束后 $p$ 为零，主帧内的增益渐变继续至帧界。后续无提示音的首个非空主帧将增益恢复到 1。整帧裁去的 AU 与内嵌预卷保持先前的增益状态。手动 `--preroll` 跳过输出的外层主帧仍推进状态。
+
+**输出。** 主节目与提示音先按源顺序混合一次，再执行电影编辑。重放同一源区间时，两路信号及其衰减轨迹一起重放。空编辑保持静音。输出为交错小端 float32，直接相加，数值可超过 ±1。响度归一化、DRC 和限幅留给后续处理，`loudness_code` 可由单独的 `inspect mpegh-earcon` 读取。设备端的定点结果和响度处理仍待独立验证。
+
+JSON 汇总保留主节目的布局、声道顺序和输出长度，另含 `earcon_mix="ooa-v1"`、`earcon_packets`、`earcon_sequences` 和 `earcon_source_frames`。后三项分别计源 PCM 包数、结束的序列数和提示音的每声道样本总数，统计范围为手动预卷与电影剪辑前的全部源包，短尾补零除外。
 
 ## 输入子集
 
@@ -75,3 +112,5 @@ ooa streams extract mpegh-earcon movie.mp4 cues.s16le --coded-stream 1 --timelin
 `inspect` 和 `extract` 共用内部的 [EarconClock](../../src/mpegh/earcon_clock.hpp)。每次推进传入一个外层主帧及可选的完整提示音组，返回该主帧的节目区间。电影编辑在这一步之后映射。
 
 [离线测试](../../tests/mpegh_earcon_tests.cpp)使用自写单声道和立体声向量，逐个核对正负极值、左右顺序、衰减码、包偏移和错误恢复。[时间线测试](../../tests/mpegh_mp4.py)用逐点变化的立体声样本检查 1 kHz 媒体时钟下的重复取段、静音间隔、全帧裁剪、跨片段序列与短尾。
+
+[混音时序测试](../../tests/mpegh_fd_cli.py)以独立余弦合成的主节目逐点核对衰减、静音恢复、首尾裁剪、内嵌与手动预卷、跨 `moof` 配置重发、重复编辑和空编辑。[声道测试](../../tests/mpegh_bed.py)覆盖中置、左右反序、显式 5.1、22.2、MAE 主节目增益和移除中置的被动下混。
