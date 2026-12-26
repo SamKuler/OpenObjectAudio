@@ -151,9 +151,13 @@ if(BUILD_TESTING)
     endif()
     if(TARGET ooa_truehd_render)
         set(ooa_truehd_reference $<TARGET_FILE:ooa_truehd_render>)
+        if(OOA_CLI_BOOST_PREFIX)
+            set(ooa_truehd_seek_layout_test --layout-file)
+        endif()
     endif()
     add_test(NAME ooa.truehd_seek COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/truehd_seek.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference})
+        "${PROJECT_SOURCE_DIR}/tests/truehd_seek.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference}
+        ${ooa_truehd_seek_layout_test})
     set_tests_properties(ooa.truehd_eight ooa.truehd_fourth ooa.truehd_seek PROPERTIES
         ENVIRONMENT "OOA_TEST_EXPERIMENTAL_TRUEHD_FIR_STATE=$<BOOL:${OOA_EXPERIMENTAL_TRUEHD_FIR_STATE}>")
     if(TARGET ooa_truehd_render)
@@ -687,8 +691,10 @@ if(OOA_CLI_BOOST_PREFIX)
     endif()
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
     if(TARGET ooa_truehd_render_command)
-        target_link_libraries(ooa_truehd_render_command PRIVATE ooa_cli_boost)
-        target_compile_definitions(ooa_truehd_render_command PRIVATE OOA_HAVE_LAYOUT_FILE)
+        foreach(command IN ITEMS ooa_truehd_render_command ooa_truehd_seek_command)
+            target_link_libraries(${command} PRIVATE ooa_cli_boost)
+            target_compile_definitions(${command} PRIVATE OOA_HAVE_LAYOUT_FILE)
+        endforeach()
     endif()
     # Several commands share static codec libraries. Let CMake avoid repeat
     # archives on linkers that can resolve backward references.
