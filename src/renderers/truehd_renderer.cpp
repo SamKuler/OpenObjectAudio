@@ -72,10 +72,9 @@ struct TruehdRenderer::State {
         if (!au.oamd) return {};
         const auto& frame = au.oamd->frame;
         const auto& config = au.oamd->config;
-        // The outer Evolution fields have a separate timing contract.
-        if (au.sample_rate == 96000 && clock == TruehdEvolutionClock::unambiguous &&
-            (config.sample_offset.value_or(0) || config.duration))
-            return "unsupported_oamd_clock";
+        const detail::TruehdOamdClock timing{au.sample_rate};
+        const auto outer = timing.evolution(config, clock);
+        if (!outer) return "unsupported_oamd_clock";
         if (!config.sample_offset && (!assume_au_offset || config.frame_aligned == false))
             return "missing_oamd_offset";
         if ((config.duration || coverage) && !config.sample_offset) return "unsupported_oamd_duration";
@@ -84,14 +83,8 @@ struct TruehdRenderer::State {
         if (render_error != Error::none) return truehd_render_error(render_error);
         const auto [objects, error] = detail::truehd_objects(frame);
         if (!objects) return error;
-        // OAMD offsets and ramps use a 48 kHz clock. Convert the bounded
-        // relative values (at most 2047 and 2048), never the PCM AU clock.
-        const unsigned scale = au.sample_rate / 48000;
-        const unsigned outer_scale = clock == TruehdEvolutionClock::metadata_48k ? scale : 1;
-        const auto anchor = au.output_sample + outer_scale * config.sample_offset.value_or(0);
-        // Evolution duration has at most two 11-bit variable-length groups.
-        const auto coverage_samples = outer_scale * config.duration.value_or(0);
-        if (coverage && anchor + scale * objects->updates.front().start_sample != coverage->end)
+        const auto anchor = au.output_sample + outer->offset;
+        if (coverage && anchor + timing.pcm_samples(objects->updates.front().start_sample) != coverage->end)
             return "unsupported_oamd_duration";
 
         // The OAMD decoder resolved block and divergence references in coded
@@ -99,9 +92,9 @@ struct TruehdRenderer::State {
         // activations precede this AU since both offsets are nonnegative.
         for (const auto& update : objects->updates) {
             // A ramp of D samples reaches its target on the sample at start + D.
-            const auto offset = scale * update.start_sample;
-            const auto duration = scale * update.ramp_samples;
-            if (config.duration && offset + duration >= coverage_samples)
+            const auto offset = timing.pcm_samples(update.start_sample);
+            const auto duration = timing.pcm_samples(update.ramp_samples);
+            if (config.duration && offset + duration >= outer->duration)
                 return "unsupported_oamd_duration";
             const auto start = anchor + offset;
             if (!pending.empty() && start <= pending.back().start) return "conflicting_oamd_time";
@@ -110,7 +103,7 @@ struct TruehdRenderer::State {
             if (render_error != Error::none) return truehd_render_error(render_error);
             pending.push_back({start, au.byte_offset, duration, std::move(gains)});
         }
-        if (config.duration) coverage = Coverage{anchor + coverage_samples, au.byte_offset};
+        if (config.duration) coverage = Coverage{anchor + outer->duration, au.byte_offset};
         else coverage.reset();
         return {};
     }

@@ -209,12 +209,100 @@ class TruehdTests(unittest.TestCase):
                           object_payload([update], offset='11'), object_payload([update, update])):
             self.probe(data, *args, oamd=malformed, error=True, code=2)
         self.probe(stereo(), *args, oamd=payload, error='missing_fourth_presentation')
-        self.probe(four('1f9e2c00', rate=1), *args, oamd=payload, error='unsupported_oamd_rate')
+        self.probe(four('1f9e2c00', rate=2), *args, oamd=payload, error='unsupported_oamd_rate')
         self.probe(data + four('1f9e2800', time=40), *args, oamd=payload,
                    error='oamd_slot_mismatch', offset=len(data))
         # Only the second update falls outside the stream. Report neither one.
         two = object_payload([update, (1, '00', [])])
         self.probe(data, *args, oamd=two, error='oamd_update_out_of_range', offset=len(data))
+
+    def test_96khz_external_oamd_anchor_uses_pcm_samples(self):
+        data = four('1f9e2c00', rate=1, time=65520) + unit(b'', [bytes(2)] * 4) * 2
+        payload = object_payload([(1, '1110001', [0, 2])])
+        args = ['--anchor-au', '0', '--sample-offset']
+        # Inner 16 + 32 ticks take 96 samples. The caller's offset is already in PCM.
+        for shift, target in [(63, 1), (64, 2), (143, 2)]:
+            _, event, _ = self.probe(data, *args, str(shift), oamd=payload)
+            self.assertEqual((event['sample_rate'], event['oamd_rate']), (96000, 48000))
+            self.assertEqual((event['sample_offset'], event['sample_offset_pcm']), (shift, shift))
+            self.assertEqual((event['oamd_sample_offset'], event['block_offset_factor']), (16, 1))
+            self.assertEqual((event['oamd_ramp_samples'], event['ramp_samples']), (64, 128))
+            self.assertEqual((event['target_au'], event['begin_sample'], event['end_sample']),
+                             (target, 65520 + shift + 96, 65520 + shift + 224))
+        for shift, error in [(144, 'oamd_update_out_of_range'), (2**64 - 65520 - 200, 'oamd_time_overflow')]:
+            self.probe(data, *args, str(shift), oamd=payload, error=error, offset=len(data))
+
+    def test_96khz_embedded_oamd_timing(self):
+        from truehd_native_rate import motion96
+
+        # Restart time wraps in the second AU. The first onset uses OAMD
+        # offset 16, the next uses block factor 1. Both ramps span 64 ticks.
+        args = ['--embedded-oamd', '--require-dynamic']
+        _, first, left, second, right, summary = self.probe(motion96(), *args)
+        self.assertEqual(summary['unresolved_evolution_payloads'], 0)
+        self.assertEqual((first['evolution_clock'], second['evolution_clock']), ('unambiguous',) * 2)
+        self.assertEqual((left['begin_sample'], left['end_sample'], left['active_columns']),
+                         (65552, 65680, [0, 1]))
+        self.assertEqual((right['begin_sample'], right['end_sample'], right['active_columns']),
+                         (65664, 65792, [2]))
+        for clock, durations, offsets in [('pcm', (148, 149), (7, 11)), ('metadata-48k', (76, 69), (14, 22))]:
+            data = motion96((7, 11), durations=durations, ramp_ticks=8)
+            _, first, left, second, right, summary = self.probe(data, *args, '--evolution-clock', clock)
+            self.assertEqual(summary['unresolved_evolution_payloads'], 0)
+            self.assertEqual((first['duration'], second['duration']), durations)
+            self.assertEqual((first['sample_offset'], second['sample_offset']), (7, 11))
+            self.assertEqual((left['sample_offset'], right['sample_offset']), (7, 11))
+            self.assertEqual((left['sample_offset_pcm'], right['sample_offset_pcm']), offsets)
+            self.assertEqual((first['evolution_clock'], second['evolution_clock']), (clock, clock))
+            self.assertEqual((first['duration_pcm'], second['duration_pcm']),
+                             (144 + offsets[1] - offsets[0], 160 - offsets[1]))
+            self.assertEqual((left['begin_sample'], right['begin_sample']),
+                             (65552 + offsets[0], 65664 + offsets[1]))
+            self.assertEqual((left['end_sample'], right['end_sample']),
+                             (65568 + offsets[0], 65680 + offsets[1]))
+            self.assertEqual((first['coverage_end_sample'], second['coverage_end_sample']),
+                             (right['begin_sample'], 65760))
+            self.assertEqual(right['target_au'], 1 if clock == 'pcm' else 2)
+        late = motion96((0, 48))
+        self.probe(late, *args, '--evolution-clock', 'pcm')
+        self.probe(late, *args, '--evolution-clock', 'metadata-48k', error='oamd_update_out_of_range',
+                   offset=len(late))
+
+    def test_96khz_unresolved_evolution_clock(self):
+        from truehd_native_rate import motion96
+
+        for offset, duration in [(7, None), (0, 80), (0, 0)]:
+            data = motion96((0, offset), durations=(None, duration))
+            _, _, event, raw, summary = self.probe(data, '--embedded-oamd', '--require-fourth')
+            self.assertEqual(event['begin_sample'], 65552)
+            self.assertEqual((summary['embedded_oamd_payloads'], summary['unresolved_evolution_payloads']), (2, 1))
+            self.assertEqual((raw['sample_offset'], raw['duration']), (offset, duration))
+            self.assertEqual(raw['evolution_clock'], 'unresolved')
+            self.assertIsNone(raw['sample_offset_pcm'])
+            self.assertIsNone(raw['duration_pcm'])
+            self.assertIsNone(raw['coverage_end_sample'])
+
+    def test_evolution_clock_scope(self):
+        from truehd_fourth import THREE, evolution, fourth
+
+        payload = object_payload([(0, '00', [2])], offset='00')
+        data = fourth(THREE, 0, extra=evolution(bytes.fromhex(payload), 7, duration=33))
+        original = self.probe(data, '--embedded-oamd')
+        for value in ('pcm', 'metadata-48k'):
+            option = ['--evolution-clock', value]
+            self.assertEqual(self.probe(data, '--embedded-oamd', *option), original)
+            self.probe(data, *option, error=True, code=2)
+            self.probe(data, *option, '--anchor-au', '0', '--sample-offset', '0',
+                       oamd=payload, error=True, code=2)
+            self.probe(data, '--embedded-oamd', *option, *option, error=True, code=2)
+        self.probe(data, '--embedded-oamd', '--evolution-clock', 'auto', error=True, code=2)
+        # The convention alone cannot supply a missing offset.
+        extra = evolution(bytes.fromhex(payload), None, duration=40, frame_aligned=True)
+        _, raw, _ = self.probe(fourth(THREE, 0, rate=1, extra=extra), '--embedded-oamd',
+                               '--evolution-clock', 'metadata-48k')
+        self.assertEqual(raw['duration_pcm'], 80)
+        self.assertIsNone(raw['sample_offset_pcm'])
+        self.assertIsNone(raw['coverage_end_sample'])
 
     def test_rings_and_lfe(self):
         for meaning, names in [

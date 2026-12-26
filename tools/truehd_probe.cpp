@@ -73,26 +73,30 @@ std::optional<std::uint64_t> number(std::string_view arg) {
 }
 
 struct Anchor {
-    std::uint64_t au, sample, offset;
+    std::uint64_t au, sample, offset, offset_pcm;
 };
 
-std::string_view report_updates(const OamdObjects& objects, Anchor anchor, unsigned samples_per_unit,
+std::string_view report_updates(const OamdObjects& objects, Anchor anchor, const TruehdPresentations& map,
                                 std::optional<std::uint64_t> units, std::uint64_t& last_target) {
     // An external anchor is checked after EOF. In-band updates stream in AU
     // order; retain only the latest target for the same range check at EOF.
+    const detail::TruehdOamdClock timing{map.sample_rate};
     const auto available = std::numeric_limits<std::uint64_t>::max() - anchor.sample;
-    if (anchor.offset > available) return "oamd_time_overflow";
+    if (anchor.offset_pcm > available) return "oamd_time_overflow";
     for (const auto& update : objects.updates) {
-        if (update.start_sample + update.ramp_samples > available - anchor.offset)
+        const auto start = timing.pcm_samples(update.start_sample);
+        if (start + timing.pcm_samples(update.ramp_samples) > available - anchor.offset_pcm)
             return "oamd_time_overflow";
-        if (units && (anchor.offset + update.start_sample) / samples_per_unit >= *units - anchor.au)
+        if (units && (anchor.offset_pcm + start) / map.samples_per_unit >= *units - anchor.au)
             return "oamd_update_out_of_range";
     }
     for (unsigned i = 0; i < objects.updates.size(); ++i) {
         const auto& update = objects.updates[i];
-        const auto delay = anchor.offset + update.start_sample;
+        const auto delay = anchor.offset_pcm + timing.pcm_samples(update.start_sample);
+        const auto ramp = timing.pcm_samples(update.ramp_samples);
         const auto begin = anchor.sample + delay;
-        last_target = std::max(last_target, anchor.au + delay / samples_per_unit);
+        const auto target = anchor.au + delay / map.samples_per_unit;
+        last_target = std::max(last_target, target);
         std::cout << R"({"type":")" << (units ? "external_oamd_update" : "embedded_oamd_update")
                   << R"(","anchor_au":)" << anchor.au
                   << R"(,"anchor_sample":)" << anchor.sample
@@ -101,10 +105,15 @@ std::string_view report_updates(const OamdObjects& objects, Anchor anchor, unsig
                   << R"(,"block_offset_factor":)" << update.block_offset_factor
                   << R"(,"update_index":)" << i
                   << R"(,"begin_sample":)" << begin
-                  << R"(,"end_sample":)" << begin + update.ramp_samples
-                  << R"(,"ramp_samples":)" << update.ramp_samples
-                  << R"(,"target_au":)" << anchor.au + delay / samples_per_unit
-                  << R"(,"active_columns":[)";
+                  << R"(,"end_sample":)" << begin + ramp
+                  << R"(,"ramp_samples":)" << ramp
+                  << R"(,"target_au":)" << target;
+        if (map.sample_rate == 96000) {
+            std::cout << R"(,"sample_rate":)" << map.sample_rate << R"(,"oamd_rate":48000)"
+                      << R"(,"sample_offset_pcm":)" << anchor.offset_pcm
+                      << R"(,"oamd_ramp_samples":)" << update.ramp_samples;
+        }
+        std::cout << R"(,"active_columns":[)";
         bool first = true;
         for (unsigned column = 0; column < update.objects.size(); ++column) {
             if (!update.objects[column].active) continue;
@@ -116,7 +125,9 @@ std::string_view report_updates(const OamdObjects& objects, Anchor anchor, unsig
     return {};
 }
 
-void report_metadata(const TruehdOamd& data, std::uint64_t au, std::uint64_t sample) {
+void report_metadata(const TruehdOamd& data, std::uint64_t au, std::uint64_t sample,
+                     unsigned sample_rate, TruehdEvolutionClock mode,
+                     const std::optional<detail::TruehdOamdClock::Evolution>& outer) {
     std::cout << R"({"type":"embedded_oamd","au":)" << au
               << R"(,"output_sample":)" << sample
               << R"(,"payload_bytes":)" << data.frame.payload.size()
@@ -124,8 +135,7 @@ void report_metadata(const TruehdOamd& data, std::uint64_t au, std::uint64_t sam
               << R"(,"key_id":)" << data.key_id
               << R"(,"protection_codes":[)" << unsigned(data.primary_code) << ',' << unsigned(data.secondary_code)
               << R"(],"protection_verified":false)";
-    // Outer EMDF payload configuration, as coded. TS 103 190-1 §4.3.15.2 gives
-    // the generic meaning; none of these fields changes the update times below.
+    // Preserve the coded Evolution fields separately from the PCM timeline.
     const auto& c = data.config;
     const auto optional = [](const auto& value) {
         if (value) std::cout << +*value;
@@ -135,10 +145,22 @@ void report_metadata(const TruehdOamd& data, std::uint64_t au, std::uint64_t sam
     optional(c.sample_offset);
     std::cout << R"(,"duration":)";
     optional(c.duration);
+    if (sample_rate == 96000) {
+        const char* clock = "unambiguous";
+        if (!outer) clock = "unresolved";
+        else if (mode == TruehdEvolutionClock::pcm) clock = "pcm";
+        else if (mode == TruehdEvolutionClock::metadata_48k) clock = "metadata-48k";
+        std::cout << R"(,"evolution_clock":")" << clock << R"(","sample_offset_pcm":)";
+        if (outer && c.sample_offset) std::cout << outer->offset;
+        else std::cout << "null";
+        std::cout << R"(,"duration_pcm":)";
+        if (outer && c.duration) std::cout << outer->duration;
+        else std::cout << "null";
+    }
     // Explicit offset plus explicit duration: the first sample after the
     // period the payload declares. Either one absent leaves it unknown.
     std::cout << R"(,"coverage_end_sample":)";
-    if (c.sample_offset && c.duration) std::cout << sample + *c.sample_offset + *c.duration;
+    if (outer && c.sample_offset && c.duration) std::cout << sample + outer->offset + outer->duration;
     else std::cout << "null";
     std::cout << R"(,"group_id":)";
     optional(c.group_id);
@@ -163,18 +185,22 @@ void report_metadata(const TruehdOamd& data, std::uint64_t au, std::uint64_t sam
 
 constexpr auto usage =
     "ooa probe [--units] [--require-fourth | --require-dynamic]\n"
-    "          [--embedded-oamd | --oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
+    "          [--embedded-oamd [--evolution-clock pcm|metadata-48k] |\n"
+    "           --oamd payload.bin [--anchor-au N --sample-offset S]] input.thd\n"
     "Inspect TrueHD FBA file headers as JSON Lines. No PCM decoding.\n"
     "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
     "--units includes minor syncs. --oamd compares declared slots against one raw OAMD payload.\n"
     "--embedded-oamd requires a matching in-band Evolution v0 payload and reports its configuration.\n"
-    "At 48 kHz, time external updates relative to AU N (zero-based, including minor syncs)\n"
-    "plus S samples (nonnegative). The caller supplies both the payload and its timing.\n";
+    "At 96 kHz, specify a known Evolution clock for nonzero offsets or explicit durations.\n"
+    "Otherwise such payloads are reported without mapping their updates. OAMD uses 48 kHz ticks.\n"
+    "At 48 or 96 kHz, time external updates relative to AU N (zero-based, including minor syncs)\n"
+    "plus S nonnegative source PCM samples. Update start, end and ramp length use source PCM.\n";
 } // namespace
 
 int ooa_truehd_probe_main(int argc, char** argv) try {
     TruehdRange selection;
     bool all_units = false, require_fourth = false, require_dynamic = false, embedded = false;
+    auto clock = TruehdEvolutionClock::unambiguous;
     const char* path = nullptr;
     const char* oamd = nullptr;
     std::optional<std::uint64_t> anchor_au, sample_offset;
@@ -191,7 +217,15 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
             }
         } else if (arg == "--units") all_units = true;
         else if (arg == "--embedded-oamd") embedded = true;
-        else if (arg == "--require-fourth") require_fourth = true;
+        else if (arg == "--evolution-clock" && clock == TruehdEvolutionClock::unambiguous && i + 1 < argc) {
+            const std::string_view value(argv[++i]);
+            if (value == "pcm") clock = TruehdEvolutionClock::pcm;
+            else if (value == "metadata-48k") clock = TruehdEvolutionClock::metadata_48k;
+            else {
+                std::cerr << usage;
+                return 2;
+            }
+        } else if (arg == "--require-fourth") require_fourth = true;
         else if (arg == "--require-dynamic") require_dynamic = true;
         else if (arg == "--oamd" && !oamd && i + 1 < argc) oamd = argv[++i];
         else if ((arg == "--anchor-au" || arg == "--sample-offset") && i + 1 < argc) {
@@ -209,7 +243,7 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
         }
     }
     if (!path || (oamd && embedded) || anchor_au.has_value() != sample_offset.has_value() ||
-        (anchor_au && !oamd)) {
+        (anchor_au && !oamd) || (!embedded && clock != TruehdEvolutionClock::unambiguous)) {
         std::cerr << usage;
         return 2;
     }
@@ -232,7 +266,7 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
     TruehdProbe probe;
     OamdDecoder embedded_decoder;
     std::vector<OamdSlot> embedded_slots;
-    std::uint64_t payloads{}, last_target{};
+    std::uint64_t payloads{}, unresolved{}, last_target{};
     std::uint64_t units{}, majors{}, last_major{};
     std::optional<Anchor> anchor;
     selection.frames = 0; // Report coded AUs without walking empty edits.
@@ -255,7 +289,8 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
             if (result.status == TruehdStatus::error) return fail(result.error, result.byte_offset);
             bytes = bytes.subspan(result.consumed_bytes);
             if (result.status == TruehdStatus::need_input) break;
-            if (anchor_au == units) anchor = Anchor{units, result.unit.output_sample, *sample_offset};
+            if (anchor_au == units)
+                anchor = Anchor{units, result.unit.output_sample, *sample_offset, *sample_offset};
             ++units;
             const auto& map = probe.presentations();
             // Retire the container runs for this nominal AU. Header inspection
@@ -275,7 +310,7 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
                 if (require_dynamic && !dynamic) return fail("no_dynamic_objects", result.byte_offset);
                 if (oamd && reference.program.slots != map.fourth)
                     return fail("oamd_slot_mismatch", result.byte_offset);
-                if ((objects || embedded) && map.sample_rate != 48000)
+                if ((objects || embedded) && map.sample_rate != 48000 && map.sample_rate != 96000)
                     return fail("unsupported_oamd_rate", result.byte_offset);
                 if (embedded) {
                     if (embedded_slots.empty()) embedded_slots = map.fourth;
@@ -293,12 +328,14 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
                 if (!parsed.oamd) continue;
                 const auto& data = *parsed.oamd;
                 ++payloads;
-                report_metadata(data, units - 1, result.unit.output_sample);
-                if (!data.config.sample_offset) continue;
+                const auto outer = detail::TruehdOamdClock{map.sample_rate}.evolution(data.config, clock);
+                report_metadata(data, units - 1, result.unit.output_sample, map.sample_rate, clock, outer);
+                if (!outer) ++unresolved;
+                if (!outer || !data.config.sample_offset) continue;
                 const auto* element = detail::truehd_objects(data.frame).objects;
                 if (!element) continue;
-                const Anchor at{units - 1, result.unit.output_sample, *data.config.sample_offset};
-                const auto error = report_updates(*element, at, map.samples_per_unit, std::nullopt, last_target);
+                const Anchor at{units - 1, result.unit.output_sample, *data.config.sample_offset, outer->offset};
+                const auto error = report_updates(*element, at, map, std::nullopt, last_target);
                 if (!error.empty()) return fail(error, result.byte_offset);
             }
         }
@@ -310,7 +347,7 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
     if (embedded && last_target >= units) return fail("oamd_update_out_of_range", prefix + end.byte_offset);
     if (objects) {
         if (!anchor) return fail("missing_anchor_au", prefix + end.byte_offset);
-        const auto error = report_updates(*objects, *anchor, map.samples_per_unit, units, last_target);
+        const auto error = report_updates(*objects, *anchor, map, units, last_target);
         if (!error.empty()) return fail(error, prefix + end.byte_offset);
     }
     std::cout << R"({"type":"summary","scope":"headers","sample_rate":)" << map.sample_rate
@@ -325,7 +362,10 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
                   << R"(,"segment_pts":)" << container.segment_pts().value()
                   << R"(,"time_base":[)" << num << ',' << den << ']';
     }
-    if (embedded) std::cout << R"(,"embedded_oamd_payloads":)" << payloads;
+    if (embedded) {
+        std::cout << R"(,"embedded_oamd_payloads":)" << payloads;
+        if (map.sample_rate == 96000) std::cout << R"(,"unresolved_evolution_payloads":)" << unresolved;
+    }
     std::cout << R"(,"oamd_slots_checked":)" << (oamd || embedded ? "true" : "false") << "}\n";
     return std::cout.flush() ? 0 : 2;
 } catch (const std::exception& error) {
