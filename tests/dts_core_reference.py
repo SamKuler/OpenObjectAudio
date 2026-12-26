@@ -132,6 +132,13 @@ def compare(tool, ffmpeg):
     print(f'30 in-asset Core streams matched separate PCM, {bursts} IEC streams, {transmitted} bytes exact')
 
 
+def stereo_noise(frames, seed):
+    """Three-tap filtered noise in interleaved signed 32-bit stereo."""
+    rng = random.Random(seed)
+    noise = [rng.randrange(-65536, 65536) for _ in range(2 * (frames + 2))]
+    return [(a + 2*b + c) * 1024 for a, b, c in zip(noise, noise[2:], noise[4:])]
+
+
 def compare_dcaenc(tool, library):
     """libdcaenc v3 accepts precomputed M/S in mode 3 and can emit a full flush AU."""
     lib = ct.CDLL(str(library.resolve()))
@@ -144,9 +151,7 @@ def compare_dcaenc(tool, library):
 
     # Independent, band-limited stereo with nonzero samples in the final
     # window. Both transformations are exact on these signed integers.
-    rng = random.Random(2026)
-    noise = [rng.randrange(-65536, 65536) for _ in range(2 * (8 * 512 + 2))]
-    lr = [(a + 2*b + c) * 1024 for a, b, c in zip(noise, noise[2:], noise[4:])]
+    lr = stereo_noise(8 * 512, 2026)
     ms = [v for left, right in zip(lr[::2], lr[1::2]) for v in ((left + right) // 2, (left - right) // 2)]
 
     def encode_pair(rate, flags, mode, flush):

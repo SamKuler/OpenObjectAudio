@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+r"""Prepare test signals and compare a local DTS-HD HRA encode with named mono WAVs.
+
+  python3 -B tools/verify_dts_hra.py prepare /tmp/test --rate 96000 --layout 7.1
+  # Encode test_L.wav, test_R.wav, ... with a licensed encoder, retaining the settings.
+  python3 -B tools/verify_dts_hra.py check build/ooa_streams /tmp/test.dtshd /tmp/test \
+      --source "encoder and version" --reference-kind master --require xxch x96 sumf --min-snr-db 20
+
+Build ooa_streams and ooa_dts_hra_activity together with DTS VQ and BUILD_TESTING.
+The source label and reference kind describe the supplied files. Activity is measured
+using OOA's subband decoder. Independent evidence comes from the paired waveforms.
+"""
+import argparse
+from collections import Counter
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import wave
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+from dts_core_reference import stereo_noise
+from dts_corpus import ALIASES, WAV_ORDER
+from verify_audio import FloatWave, floats, sha256
+
+
+LAYOUTS = {'2.0': ('L', 'R'), '4.0': ('L', 'R', 'Lsr', 'Rsr'),
+           '5.1': WAV_ORDER[6], '6.1': WAV_ORDER[7], '7.1': WAV_ORDER[8]}
+LAYERS = ('xxch', 'xbr', 'x96')
+
+
+def wave_path(prefix, role):
+    return prefix.with_name(f'{prefix.name}_{ALIASES.get(role, role)}.wav')
+
+
+def reference_names(prefix):
+    return {path.name for path in prefix.parent.iterdir()
+            if path.name.startswith(prefix.name + '_') and path.suffix == '.wav'}
+
+
+def prepare(prefix, rate, layout):
+    """Distinct noise per channel, including same/opposite polarity for each L/R pair."""
+    roles = LAYOUTS[layout]
+    frames = rate
+    planes = {}
+    for i in range(0, len(roles), 2):
+        pair = stereo_noise(frames, 2026 + i)
+        for j, role in enumerate(roles[i:i+2]):
+            planes[role] = pair[j::2]
+    for left, right in (('L', 'R'), ('Ls', 'Rs'), ('Lss', 'Rss')):
+        if left in planes:
+            n = rate // 4
+            planes[right][:n] = planes[left][:n]
+            planes[right][n:2*n] = [-x for x in planes[left][n:2*n]]
+    if 'LFE' in planes:
+        planes['LFE'] = [round((1 << 27) * math.sin(2 * math.pi * 53 * i / rate)) for i in range(frames)]
+    paths = {role: wave_path(prefix, role) for role in roles}
+    if reference_names(prefix):
+        raise ValueError('one or more master WAVs already exist')
+    for role, path in paths.items():
+        with path.open('xb') as f, wave.open(f, 'wb') as wav:
+            wav.setparams((1, 3, rate, frames, 'NONE', 'not compressed'))
+            wav.writeframes(b''.join((x >> 8).to_bytes(3, 'little', signed=True) for x in planes[role]))
+    return {k: {'path': str(p), 'sha256': sha256(p)} for k, p in paths.items()}
+
+
+def coverage(rows, activity, required, rate, delay, length):
+    """Count simultaneous raw flags and nonzero corrections on the requested coded pair."""
+    pairs = []
+    if required & {'sumf', 'amode3'}:
+        pairs.append(0x006)  # Table 6-22, front L/R
+    if 'sums' in required:
+        pairs.append(0x618)  # Ls/Rs or Lss/Rss
+    flag_counts = Counter()
+    layers = Counter()
+    matches = []
+    units = []
+    position = 0
+    if len(rows) != len(activity):
+        raise ValueError('activity and inspect disagree on the number of access units')
+    for i, (row, masks) in enumerate(zip(rows, activity)):
+        if row['offset'] != masks['offset']:
+            raise ValueError(f'AU {i}: activity and inspect disagree on byte offset')
+        flags = {key for key in ('sumf', 'sums') if row[key]}
+        if row['audio_mode'] == 3:
+            flags.add('amode3')
+        flag_counts.update(flags)
+        # Table 7-15 combines Core-substream and ExSS component flags.
+        mask = row['assets'][0]['component_mask'] if row.get('assets') else 0
+        declared = set()
+        if mask & 0x042 or row.get('core_extension_id') == 6:
+            declared.add('xxch')
+        if mask & 0x020:
+            declared.add('xbr')
+        if mask & 0x084 or row.get('core_extension_id') == 2:
+            declared.add('x96')
+        layers.update(declared)
+        factor = 2 if 'x96' in declared else 1
+        if row['core_rate_hz'] * factor != rate:
+            raise ValueError(f'AU {i}: decoded rate disagrees with Core and X96')
+        end = position + factor * row.get('core_output_samples', row['core_samples'])
+        # Keep trimmed preroll out of the coverage count even when it excites a layer.
+        included = position >= delay and end <= delay + length
+        units.append(dict(audio_mode=row['audio_mode'], sumf=row['sumf'], sums=row['sums'],
+                          core_extension_id=row.get('core_extension_id'), component_mask=mask,
+                          compared_in_full=included, **masks))
+        if included and required <= flags | declared:
+            if all(masks[k] for k in required.intersection(LAYERS)) and all(
+                    masks[k] & masks['primary'] & pair for k in required & {'xbr', 'x96'} for pair in pairs):
+                matches.append(i)
+        position = end
+    return dict(required=sorted(required), flag_counts=flag_counts, declared=layers, matching_aus=matches,
+                coded_frames=position, activity_masks=units)
+
+
+def compare(path, values, rate, threshold):
+    with FloatWave(path) as wav:
+        if (wav.sample_rate, wav.channels, wav.frames) != (rate, 1, len(values)):
+            raise ValueError(f'{path}: expected {len(values)} mono samples at {rate} Hz')
+        ref = floats(wav.read(wav.frames))
+    power = sum(x*x for x in ref)
+    error = sum((x-y)**2 for x, y in zip(ref, values))
+    if not math.isfinite(error) or not power or not any(values):
+        raise ValueError(f'{path}: silent or non-finite channel')
+    snr = 10 * math.log10(power / error) if error else None
+    return dict(reference_sha256=sha256(path), snr_db=snr, exact=error == 0,
+                peak_q23=max(abs(x-y) for x, y in zip(ref, values)) * 2**23,
+                minimum_db=threshold, passed=snr is None or snr >= threshold)
+
+
+def check(args):
+    tool = args.streams.resolve()
+    probe = tool.with_name('ooa_dts_hra_activity' + tool.suffix)
+    with tempfile.TemporaryDirectory() as work:
+        out = Path(work) / 'bed.f32le'
+        meta = json.loads(subprocess.check_output([tool, 'decode', 'dts-hra', args.input, out]))
+        if meta['backend_profile'] != 'native_hra' or meta['fallback_units']:
+            raise ValueError('expected complete HRA decoding')
+        pcm = floats(out.read_bytes())
+    rate, channels, frames = meta['sample_rate'], meta['channels'], meta['frames']
+    if len(pcm) != channels * frames:
+        raise ValueError('decoded length differs from HRA summary')
+    expected = {wave_path(args.prefix, role).name for role in meta['speakers']}
+    supplied = reference_names(args.prefix)
+    if expected != supplied:
+        raise ValueError(f'WAV channel mismatch: missing {sorted(expected - supplied)}, '
+                         f'unmapped {sorted(supplied - expected)}')
+    rows = [json.loads(row) for row in subprocess.check_output([tool, 'inspect', 'dts', args.input]).splitlines()]
+    timing, *activity = map(json.loads, subprocess.check_output([probe, args.input]).splitlines())
+    if timing:
+        delay, length = timing['delay'], timing['samples']
+        if rate != timing['sample_rate'] or args.delay not in (None, delay):
+            raise ValueError('sample rate or delay differs from AUPR-HDR')
+    else:
+        if args.delay is None:
+            raise ValueError('raw DTS requires --delay in decoded samples')
+        delay = args.delay
+        with FloatWave(wave_path(args.prefix, meta['speakers'][0])) as wav:
+            length = wav.frames
+    if delay < 0 or length <= 0 or delay + length > frames:
+        raise ValueError('reference interval lies outside the decoded audio')
+    evidence = coverage(rows, activity, set(args.require), rate, delay, length)
+    if len(rows) != meta['access_units'] or evidence['coded_frames'] != frames:
+        raise ValueError('inspected units or output clock differ from decoded audio')
+    results = {}
+    for i, role in enumerate(meta['speakers']):
+        values = pcm[delay*channels+i:(delay+length)*channels:channels]
+        results[role] = compare(wave_path(args.prefix, role), values, rate, args.min_snr_db)
+    return dict(source=args.source, reference_kind=args.reference_kind, input_sha256=sha256(args.input),
+                streams_sha256=sha256(tool), activity_probe_sha256=sha256(probe),
+                sample_rate=rate, delay=delay, delay_source='AUPR-HDR' if timing else 'supplied',
+                samples=length, access_units=len(rows), coverage=evidence, channels=results,
+                passed=bool(evidence['matching_aus']) and all(row['passed'] for row in results.values()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    subs = parser.add_subparsers(dest='action', required=True)
+    make = subs.add_parser('prepare', help='write one second of 24-bit test signals as PREFIX_L.wav, ...')
+    make.add_argument('prefix', type=Path)
+    make.add_argument('--rate', type=int, required=True, choices=(44100, 48000, 88200, 96000))
+    make.add_argument('--layout', choices=LAYOUTS, required=True)
+    run = subs.add_parser('check', help='measure one raw or single-programme .dtshd HRA encode')
+    run.add_argument('streams', type=Path, help='ooa_streams in the DTS VQ test build')
+    run.add_argument('input', type=Path)
+    run.add_argument('prefix', type=Path, help='mono reference stem, e.g. refs/probe for refs/probe_L.wav')
+    run.add_argument('--source', required=True, help='reported encoder/version or corpus revision')
+    run.add_argument('--reference-kind', choices=('master', 'decoder', 'self-test'), required=True)
+    run.add_argument('--delay', type=int, help='raw input delay at output rate, read from AUPR-HDR for .dtshd')
+    run.add_argument('--require', nargs='+', choices=(*LAYERS, 'amode3', 'sumf', 'sums'), required=True,
+                     help='one complete compared AU must exercise all named features together')
+    run.add_argument('--min-snr-db', type=float, required=True, help='minimum on every channel, including LFE')
+    args = parser.parse_args()
+    if args.action == 'prepare':
+        result = prepare(args.prefix, args.rate, args.layout)
+    else:
+        if not set(args.require).intersection(LAYERS):
+            parser.error('require at least one of xxch, xbr, x96')
+        result = check(args)
+    print(json.dumps(result, allow_nan=False, indent=2))
+    return 0 if result.get('passed', True) else 1
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

@@ -80,7 +80,7 @@ GROUPS = {
     # cross-AU Core alignment, the substream chain with its Python host, XLL
     # replacement sets and per-asset mixing.
     "vq": tests("dts_x96", "dts_xbr", "dts_xxch", "dts_xxch_sets", "dts_xxch_joint", "dts_xxch_reference",
-                "dts_xxch_reference_extensions",
+                "dts_xxch_reference_extensions", "dts_hra_reference",
                 "dts_hd_file", "dts_hd_programmes", "dts_hd_programme_edges",
                 "dts_exss_presentations", "dts_core_alignment", "dts_exss_chain", "dts_mix_sets", "dts_exss_mix"),
     "ace": tests(*(f"dts_ace_{suite}" for suite in ("tables", "bits", "layout", "lfe", "stream", "allocation",

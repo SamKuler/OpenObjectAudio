@@ -107,7 +107,7 @@ def xxch(sets, au):
     return protected(frame + bits((11, 0x627)), 4) + b''.join(data)
 
 
-def xbr(sets, au, bands=(1,)):
+def xbr(sets, au, bands=(1,), active=None):
     # Tables 6-12..16. ABITSH=2 uses half the step of Core ABITS=2.
     # Double the pulse index, reversing polarity in the second subframe.
     width = max(5, bands[-1].bit_length())
@@ -119,8 +119,9 @@ def xbr(sets, au, bands=(1,)):
         for g in (2 * au, 2 * au + 1):
             text += '00' * n + allocation * n + '110' * n + '101110' * (n * len(bands))
             for ch in channels:
+                gain = (-2 if g % 2 else 2) if active is None or ch in active else 0
                 for band in bands:
-                    text += block([(-2 if g % 2 else 2) * x for x in pulse(ch, g, band)])
+                    text += block([gain * x for x in pulse(ch, g, band)])
             text += '1' * 16
         data.append(byte_pack(text))
     frame = bits((32, 0x655e315e), (6, 19), (2, len(sets) - 1))
@@ -162,7 +163,8 @@ def x96(sets, au, embedded, prediction=False):
     return protected(frame, 4) + b''.join(data)
 
 
-def unit(au, count, layer, rate, *, external, es, split=False, wide=True, high_sets=None, prediction=False):
+def unit(au, count, layer, rate, *, external, es, split=False, wide=True,
+         high_sets=None, prediction=False, xbr_channels=None):
     # Sections 6.3.1 and 6.3.8. XBR covers the channels in the Core substream.
     sets = (tuple(range(5, count)),) if count > 5 else ()
     if split:
@@ -170,7 +172,7 @@ def unit(au, count, layer, rate, *, external, es, split=False, wide=True, high_s
     rear = xxch(sets, au) if count == 7 else b''
     high = x96(high_sets or (PRIMARY, *sets), au, count == 5 and not external, prediction) if 'x96' in layer else b''
     bands = (1, 32, 63) if high and wide else (1,)
-    residual = xbr((PRIMARY,) if external else (PRIMARY, *sets), au, bands) if 'xbr' in layer else b''
+    residual = xbr((PRIMARY,) if external else (PRIMARY, *sets), au, bands, xbr_channels) if 'xbr' in layer else b''
     tail, ext_id, mask = b'', 0, 1
     if count == 6:
         tail, mask = xch(au), 9
