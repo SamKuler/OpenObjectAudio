@@ -172,8 +172,16 @@ ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0
 [读取器](../../src/dts/exss_mix.cpp)按[第 7.5.2 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=99)从最低活动 ID 开始逐路混合。每份资产保留自己的预测和滤波历史。主音频可来自前置 Core，包括省略主资产描述符的形式。播放器按主床扬声器组选择一套输出配置。
 
 - 直接相加时，补充音频只送往同名声道。`bDecodeAssetInSecondaryDecoder` 为真时缩放之前的混合结果，为假时缩放当前资产。每个节目至多使用一个次解码器。
-- 矩阵模式读取完整声道床对应的映射。输入和输出按表 7-10 的组位从低到高排列，每对声道左先右后。例如 5.1 按 C、L、R、Ls、Rs、LFE 读取系数，再按声道身份关联 PCM。表 7-11 类型 000 的单声道或立体声 Core 补充信号按编码顺序送入矩阵。
+- 矩阵模式读取完整声道床对应的映射。扬声器输入和输出按表 7-10 的组位从低到高排列，每对声道左先右后。例如 5.1 按 C、L、R、Ls、Rs、LFE 读取系数，再按声道身份关联 PCM。
 - 每一级先对之前的混合结果施加主声道缩放，再累加各路矩阵输出。最终只应用最高活动 ID 的后级增益。按[附录 C.5 至 C.7](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=210)使用 Q15 混音系数与 Q20 后级增益，浮点求和保留峰值。新系数从当前 AU 的首个样本开始线性过渡，下一 AU 的起点到达新值。省略更新时沿用同一资产的上次设置。
+
+### 由矩阵分配的补充信号
+
+[表 7-11 和表 8-3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=109) 的类型 `000` 配合 `bOne2OneMapChannels2Speakers=0`，允许 ExSS 混音矩阵为编码信号分配输出声道。此类资产仅供附加输入使用，首个 AU 须给出矩阵。单声道或立体声 Core 按编码顺序进入矩阵。
+
+独立 XLL 采用[表 8-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=125) 的 `bMappingCoeffsPresent=0`。读取器先恢复每个集合的原始信号顺序，再按集合编号连接各路，对应矩阵的输入行。支持 1 至 4 个同采样率、单频带主集合，合计最多 8 路，采样率上限 96 kHz，限独立编码且无替换组。等待期间按资产声明的输入路数静音，保留矩阵更新。解码出的路数须与声明一致，连续读取期间保持固定。
+
+[逐样本对照](../../tests/dts_exss_mix.py)使用两个集合的三路信号，覆盖 8、12、22.05、24、48 和 96 kHz。另验[小块输入与快照](../../tests/dts_mix_host_cli.py)以及[区间读取](../../tests/dts_mix_seek.py)，包括 MA 和 XLL 分别延迟一帧和两帧、资产换序、切流及淡入。
 
 ### 混音前动态范围压缩
 
@@ -221,7 +229,7 @@ ooa render film.mkv --stream 1 --dts-native-mix --presentation 0 --dts-start-at-
 ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 --preroll 2
 ```
 
-兼容声道与完整资产的时钟或布局不同时，起播需要预卷。例如 48 kHz Core 配 192 kHz 主床，或 5.1 Core 配 7.1 主床。容器剪辑已完整裁去等待段时，文件工具自动预卷。其他情况下，`ooa tracks` 在该节目下给出 `dts_start_option`。按完整床建立预卷矩阵或安排独立 XLL 静音，需要 ExSS 声明完整的扬声器组。中途切流仍需保持可交付的时钟与布局。
+兼容声道与完整资产的时钟或布局不同时，起播需要预卷。例如 48 kHz Core 配 192 kHz 主床，或 5.1 Core 配 7.1 主床。容器剪辑已完整裁去等待段时，文件工具自动预卷。其他情况下，`ooa tracks` 在该节目下给出 `dts_start_option`。按扬声器声道床建立预卷矩阵或安排独立 XLL 声道床静音，需要 ExSS 声明完整的扬声器组。中途切流仍需保持可交付的时钟与布局。
 
 `ooa inspect` 按交付帧列出 [`exss_xll` 的四个掩码](../HOST_API.md#exss-0-多资产混音)。`ooa streams decode` 输出各掩码在正式交付期间的按位或。`fallback_units` 统计至少一条资产使用兼容信号的 AU，`xll_muted_units` 与 `xll_fade_in_units` 只统计整组静音与整组淡入。任一活动 XLL 资产从未交付完整帧时，结束读取报告截断。
 

@@ -16,7 +16,7 @@ from dts_mix_host_cli import THREE_CLOCK_ORDERS, mix_timing, quarter_rate_mix, t
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from fixtures.dts_embedded import CLOCKS, alignment_parts, core_parts, joined_core, low_rate_core, split
-from fixtures.dts_mix import Direct, mix_au, xll_parts
+from fixtures.dts_mix import Direct, matrix_programme, mix_au, xll_parts
 
 
 # The first physical asset is a stereo Core in ExSS (construction 19).
@@ -115,6 +115,20 @@ class MixSeek(unittest.TestCase):
                 mkv.write_bytes(matroska_tracks([entry], [(1, 0, units, 0, 'ebml', None)]))
                 first = 1 if rate == 88200 else 0
                 self.compare(mkv, rate, count, ticks * 4 - first, expected=clip(full, first, count, 2))
+
+    def test_matrix_input_recovery(self):
+        ma = hd(self.root / 'ma-stereo.dts').samples
+        units = matrix_programme(ma, (self.root / 'matrix-12000.xll').read_bytes(), 12000)
+        self.raw.write_bytes(b''.join(units))
+        full, _ = self.compare(self.raw, 48000, 4096, 3072, lowest=12000)
+        # Both XLL assets are ready at AU 2. The second stream change
+        # and its fade remain audible inside this laced Block.
+        mkv = self.root / 'matrix.mkv'
+        mkv.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, units, 1_000_000, 'ebml', None)]))
+        row, = rows(subprocess.check_output([cli, 'tracks', mkv], text=True))
+        self.assertEqual([p['codec_supported'] for p in row['dts_presentations']], [True, True, False])
+        self.compare(mkv, 48000, 3072, 2048, lowest=12000, options=('--dts-start-at-xll',),
+                     expected=clip(full, 1024, 4096 - 48, 2))
 
     def test_three_clock_checkpoints(self):
         # The 4x XLL voice primes for one AU within a four-AU Core group.

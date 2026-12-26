@@ -15,7 +15,7 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from fixtures.dts_embedded import CLOCKS, alignment_parts, low_rate_core, omit_static, reference_clock, split
-from fixtures.dts_mix import Direct, mix_au, stereo_mix, xll_parts
+from fixtures.dts_mix import Direct, matrix_programme, mix_au, stereo_mix, xll_parts
 
 
 MIX = ('--dts-native-mix', '--presentation', '0')
@@ -238,6 +238,36 @@ class HostMix(unittest.TestCase):
             self.assertEqual((meta.exss_asset_mask, meta.exss_core_aus, meta.access_unit_bytes,
                               meta.exss_mix_lookahead_samples), (7, 2, sum(map(len, units[i:i + 2])), ahead))
             return b''.join(pack('<ff', *pair) for pair in zip(*frame.copy().planes))
+
+    def test_matrix_input_snapshot(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        library = ooa.Library(args.library)
+        ma = hd(self.root / 'ma-stereo.dts').samples
+        units = matrix_programme(ma, (self.root / 'matrix-12000.xll').read_bytes(), 12000)
+        expected = self.reference(units)
+        # Fork while the XLL sync and the resampling lookahead are held.
+        # Offer the remaining bytes in pieces shorter than an ExSS header.
+        with library.dts_reader(presentation='native_exss_mix_v1', exss_presentation=0,
+                                exss_mix_resample=True, source_byte_offset=123, start_sample=-57) as reader:
+            prefix = units[0] + units[1][:7]
+            self.assertEqual(reader.push(prefix), (len(prefix), None))
+            with reader.clone(37) as branch:
+                reader.reset()
+                tail = b''.join(units[1:])[7:]
+                chunks = (tail[i:i+7] for i in range(0, len(tail), 7))
+                pcm = bytearray()
+                for i, frame in enumerate(branch.decode(chunks)):
+                    with frame:
+                        info, meta = frame.info(), frame.dts_info()
+                        self.assertEqual((info.epoch, info.access_unit, info.source_byte_offset, info.start_sample),
+                                         (37, i, 123 + sum(map(len, units[:i])), 512 * i - 57))
+                        self.assertEqual((meta.access_unit_bytes, meta.exss_mix_lookahead_samples),
+                                         (len(units[i]), 160))
+                        self.assertEqual(meta.exss_xll, ooa.dts.DtsExssXll(
+                            3, int(i % 4 == 0), 2 if i % 4 < 2 else 0, 2 if i == 6 else 0))
+                        pcm.extend(b''.join(pack('<ff', *pair) for pair in zip(*frame.copy().planes)))
+                self.assertTrue(pcm == expected, 'snapshot differs from complete access units')
 
     def test_three_clock_snapshot(self):
         if not args.library:

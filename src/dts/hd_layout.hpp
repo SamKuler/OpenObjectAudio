@@ -67,7 +67,7 @@ struct HdLayout {
     unsigned clock{}, duration{}, channels{}, groups{}, rate{}, bits{};
     bool operator==(const HdLayout&) const = default;
 
-    std::string_view configure(const DtsHdFrame& frame, const DtsHdAsset& asset) noexcept;
+    std::string_view configure(const DtsHdFrame& frame, const DtsHdAsset& asset, bool mixing = false) noexcept;
 
     bool matches(const DtsAccessUnitResult& unit, unsigned frames, unsigned sample_rate) const noexcept {
         return (!unit.has_core() || std::uint64_t{frames} * unit.core.sample_rate ==
@@ -76,7 +76,13 @@ struct HdLayout {
     }
 };
 
-std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noexcept;
+// Tables 7-11 and 8-3. The ExSS mixer owns the output assignment.
+inline bool xll_matrix_input(const DtsHdAsset& asset) noexcept {
+    return !asset.one_to_one && !asset.representation_type &&
+           asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::xll);
+}
+
+std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd, bool mixing = false) noexcept;
 
 // On an XLL wait, the compatible Core must fit the full bed's clock
 // and speaker map. Otherwise the AU can only prime the reader.

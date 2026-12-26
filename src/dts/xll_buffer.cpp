@@ -60,7 +60,7 @@ XllBuffer::Selection XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
         const auto rest = bytes.subspan(partial_);
         if (rest.size() < 4) break;
         DtsHdComponent probe;
-        const auto frame = xll::inspect_buffered(rest, probe);
+        const auto frame = xll::inspect_buffered(rest, probe, asset.one_to_one);
         if (!frame.byte_count || frame.byte_count > rest.size()) break;
         partial_ += static_cast<std::size_t>(frame.byte_count);
     }
@@ -69,7 +69,7 @@ XllBuffer::Selection XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
         --delay_;
     } else {
         if (!partial_) throw "truncated_dts_xll_frame"sv;
-        asset.xll = xll::inspect_buffered(bytes, component);
+        asset.xll = xll::inspect_buffered(bytes, component, asset.one_to_one);
         consumed_ = component.byte_count = static_cast<std::size_t>(asset.xll.byte_count);
         asset.xll_delay_frames = 0;
     }

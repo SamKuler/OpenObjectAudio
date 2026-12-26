@@ -174,21 +174,23 @@ void order_compatibility_bed(DtsPcmResult& result) {
 }
 
 // TS 102 114 §7.5. A waiting AU still occupies one ExSS interval.
-// Only an explicit speaker map can bind it.
-DtsPcmResult xll_interval(const HdLayout& layout) {
+// A matrix input has a channel count but no loudspeaker assignment.
+DtsPcmResult xll_interval(const HdLayout& layout, bool matrix) {
     const auto frames = exss_samples(layout.duration, layout.clock, layout.rate);
     if (!frames) return {.error = "fractional XLL sample count", .failure = Failure::corrupt};
-    if (*frames > 8192 || layout.rate > 192000 || layout.channels > Downmix::max_channels)
-        return {.error = "unsupported XLL mute interval", .failure = Failure::unsupported};
+    if (*frames > 8192 || layout.rate > (matrix ? 96000u : 192000u) || layout.channels > Downmix::max_channels)
+        return {.error = "unsupported XLL interval", .failure = Failure::unsupported};
     DtsPcmResult result;
-    unsigned groups{};
-    for (const auto& channel : hd_speakers) {
-        if (!(channel.group & layout.groups)) continue;
-        groups |= channel.group;
-        result.speakers.push_back(channel.role);
+    if (!matrix) {
+        unsigned groups{};
+        for (const auto& channel : hd_speakers) {
+            if (!(channel.group & layout.groups)) continue;
+            groups |= channel.group;
+            result.speakers.push_back(channel.role);
+        }
+        if (groups != layout.groups || result.speakers.size() != layout.channels)
+            return {.error = "XLL mute requires a complete ExSS speaker map", .failure = Failure::unsupported};
     }
-    if (groups != layout.groups || result.speakers.size() != layout.channels)
-        return {.error = "XLL mute requires a complete ExSS speaker map", .failure = Failure::unsupported};
     result.profile = DtsPcmProfile::hd_ma;
     result.sample_rate = layout.rate;
     result.channels = layout.channels;
@@ -197,11 +199,43 @@ DtsPcmResult xll_interval(const HdLayout& layout) {
 }
 
 namespace {
+// TS 102 114 Tables 8-3 and 8-4. With no internal speaker coefficients,
+// the ExSS matrix receives the original channels in channel-set order.
+DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, const HdLayout& layout) {
+    if (!frame.navi_bytes || frame.bands != 1 || frame.channel_sets > xll::max_primary)
+        throw std::string_view("unsupported_dts_xll_matrix_sets");
+    auto result = xll_interval(layout, true);
+    if (!result) return result;
+    if (frame.segments * frame.samples_per_segment != result.frames)
+        throw std::string_view("invalid_dts_xll_matrix_duration");
+    std::array<xll::ChannelSet, xll::max_primary> sets;
+    auto used = std::span(sets).first(frame.channel_sets);
+    std::vector<std::int32_t> signals(result.frames * result.channels);
+    auto planes = std::span(signals);
+    std::span<std::int32_t> upper;
+    for (auto& set : used) {
+        set = xll::read_set(data, frame, layout.rate, xll::Carrier::matrix);
+        if (set.bits > layout.bits || set.channels * result.frames > planes.size())
+            throw std::string_view("invalid_dts_xll_matrix_layout");
+        set.bind_planes(planes, upper, result.frames);
+    }
+    if (!planes.empty()) throw std::string_view("invalid_dts_xll_matrix_layout");
+    xll::decode_segments(data, frame, used, xll::Carrier::matrix);
+    result.pcm.resize(signals.size());
+    unsigned input{};
+    for (const auto& set : used)
+        for (unsigned ch = 0; ch < set.channels; ++ch)
+            set.write_pcm(ch, {}, std::span(result.pcm).subspan(input++), result.channels);
+    return result;
+}
+
 DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout,
                         std::span<const CorePlane> core, XllBedDecoder::Output output) try {
     const auto& asset = unit.asset();
     const auto& component = asset.components[asset.first_extension_index()];
     const auto& frame = asset.xll;
+    auto data = exss.subspan(component.byte_offset, component.byte_count).subspan(component.header_bytes);
+    if (output == XllBedDecoder::Output::matrix) return decode_matrix_input(data, frame, layout);
     const auto active_sets = frame.channel_sets - std::popcount(frame.inactive_sets);
     if (!frame.navi_bytes ||
         active_sets > xll::max_sets || !frame.direct_speaker_mask || !frame.bands || frame.bands > 2)
@@ -224,7 +258,6 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     if (!groups || (layout.groups && groups != layout.groups))
         return {.error = "unsupported or inconsistent XLL speaker assignment", .failure = Failure::unsupported};
 
-    auto data = exss.subspan(component.byte_offset, component.byte_count).subspan(component.header_bytes);
     std::array<xll::ChannelSet, xll::max_sets> sets;
     auto used = std::span(sets).first(active_sets);
     std::vector<std::int32_t> pcm(layout.channels * frames);
@@ -345,7 +378,7 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
     if (waiting_) {
         if (preroll) return {};
         if (!unit.has_core()) {
-            auto interval = xll_interval(layout_);
+            auto interval = xll_interval(layout_, output_ == Output::matrix);
             if (!interval) return interval;
             if (output_ == Output::loro) stereo_layout(interval);
             interval.pcm.resize(interval.frames * interval.channels);
@@ -376,7 +409,7 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
 
 std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& exss) {
     if (!unit.has_hd()) return "expected an XLL extension substream";
-    if (const auto error = configure_hd(unit, layout_); !error.empty()) return error;
+    if (const auto error = configure_hd(unit, layout_, output_ == Output::matrix); !error.empty()) return error;
     auto& asset = unit.asset();
     const auto selection = buffer_.select(asset, exss);
     exss = selection.frame;

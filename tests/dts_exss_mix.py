@@ -19,7 +19,7 @@ from dts_mp4_fixture import Track, pcm_track
 from fixtures.dts_embedded import (RATE_FIELDS, alignment_parts, asset, bits, core_parts, joined_core, low_rate_core,
                                    multiplex, omit_static, split)
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
-                              mix_au, stereo_mix, xll_parts)
+                              matrix_programme, mix_au, stereo_mix, xll_parts)
 from fixtures.mix_resample import resample
 
 
@@ -192,6 +192,81 @@ class MixedAudio(unittest.TestCase):
         units = [mix_au((x, y), controls, unmapped=(1,)) for x, y in zip(self.cores, self.alt)]
         self.compare(units, [(r * gain(-6) / 32768, l) for l, r in self.source(self.alt)])
         self.decode(units, '--presentation', '2', mode='core', reject=True)
+
+    @staticmethod
+    def matrix_samples(count):
+        # Same signed ramps as dts_fixture::sample, in XLL set order.
+        return [tuple((1301 * ch + i) * (-1 if i % 2 else 1) / 2**23 for ch in (1, 2, 3))
+                for i in range(count)]
+
+    def test_xll_matrix_input(self):
+        # Two sets, three signals. Send channel 2 to FL, channel 1 to
+        # FR and channel 3 to FL at -6 dB. Mute the primary completely.
+        matrix = Matrix(0, ((0, 61), (61, 0), (49, 0)))
+        for clock, rate in ((32000, 8000), (44100, 22050), (48000, 48000)):
+            with self.subTest(clock=clock):
+                primary = bytearray(self.cores[0])
+                primary[8] = (primary[8] & 0xc3) | {32000: 3, 44100: 8, 48000: 13}[clock] << 2
+                payload = (self.root / f'matrix-{rate}.xll').read_bytes()
+                extra = asset(b'', kind=17, static=False, extra=payload)
+                unit = mix_au((primary, extra), (None, matrix), channels=(2, 3), unmapped=(1,),
+                              clock=clock, rates=(clock, rate))
+                signals = self.matrix_samples(512 * rate // clock)
+                if rate != clock:
+                    signals = resample(signals, rate, clock)
+                expected = [(b + c * gain(-6) / 32768, a) for a, b, c in signals]
+                lead = (72 if clock == 44100 else 40) * (clock // rate) if rate != clock else 0
+                self.check_xll(self.compare([unit], expected, rate=clock, lookahead=lead, relative=1e-6), 2)
+                self.decode([unit], '--presentation', '2', mode='native-auto', reject=True)
+                self.decode([unit], '--presentation', '2', mode='xll', reject=True)
+
+    def test_xll_matrix_recovery(self):
+        ma = hd(self.root / 'ma-stereo.dts').samples
+        compatible = self.source(tuple(split(au)[0] for au in ma * 2))
+        full = frames(self.decode(ma * 2, mode='xll-core')[1])
+        for rate in (12000, 24000, 48000, 96000):
+            with self.subTest(rate=rate):
+                units = matrix_programme(ma, (self.root / f'matrix-{rate}.xll').read_bytes(), rate)
+                count = 512 * rate // 48000
+                active = self.matrix_samples(count)
+                mute = [(0., 0., 0.)] * (2 * count)
+                fade = [tuple(x * i / (count - 1) for x in row) for i, row in enumerate(active)]
+                signals = mute + active * 2 + mute + fade + active
+                if rate != 48000:
+                    signals = resample(signals, rate, 48000)
+                expected = []
+                for i, (a, b, c) in enumerate(signals):
+                    au, t = divmod(i, 512)
+                    left, right = (compatible if au % 4 == 0 else full)[i]
+                    # A muted asset stays silent even inside the FIR lead.
+                    # On recovery, interpolate its matrix on the main clock.
+                    if au % 4 >= 2:
+                        u = t / 512 if au % 4 == 2 else 1
+                        left += b * (1 - u) + a * u
+                        right += a * (1 - u) + (b + c) * u
+                    expected.append((left, right))
+                lead = 40 * max(1, 48000 // rate) if rate != 48000 else 0
+                report = self.compare(units, expected, lookahead=lead, relative=1e-6)
+                self.check_xll(report, 3, core=1, muted=2, faded=2, counts=(2, 0, 0))
+                self.decode(units[:2], '--presentation', '0', reject=True)
+
+    def test_xll_matrix_boundaries(self):
+        frame = (self.root / 'matrix-48000.xll').read_bytes()
+        matrix = Matrix(0, ((0, 61), (61, 0), (49, 0)))
+
+        def unit(payload, control, n=3):
+            extra = asset(b'', kind=17, static=False, extra=payload)
+            return mix_au((self.cores[0], extra), (None, control), channels=(2, n), unmapped=(1,))
+
+        good = unit(frame, matrix)
+        pair = (self.root / 'matrix-pair.xll').read_bytes()
+        self.compare([unit(pair, Matrix(0, IDENTITY), 2)], [x[:2] for x in self.matrix_samples(512)])
+        # A one-to-one XLL set carries an incompatible internal map.
+        mapped = split((self.root / 'xll-stereo.dts').read_bytes())[1]
+        for bad in ([unit(frame, None)], [unit(frame, Matrix(0, IDENTITY), 2)],
+                    [unit(frame, Matrix(0, IDENTITY * 2), 4)], [unit(mapped, Matrix(0, IDENTITY), 2)],
+                    [good, unit(pair, None, 2)], [unit(frame[:-4], matrix)]):
+            self.decode(bad, '--presentation', '0', reject=True)
 
     def test_matrix_update_and_inheritance(self):
         # A full gain row, asymmetric cross-feed, then a different sparse

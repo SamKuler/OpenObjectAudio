@@ -18,7 +18,7 @@ void order_compatibility_bed(DtsPcmResult& result);
 
 // Clock and routing only. A waiting mix can use these to update
 // coefficient history during preroll without synthesizing audio.
-[[nodiscard]] DtsPcmResult xll_interval(const HdLayout& layout);
+[[nodiscard]] DtsPcmResult xll_interval(const HdLayout& layout, bool matrix);
 
 // The ExSS packet can be complete even when the lossless contribution
 // due on its clock is short. Both Core and standalone readers report it
@@ -34,7 +34,7 @@ inline DtsPcmResult packet_failure(std::string_view error) {
 // the reference filter bank or decoding any height or object extension.
 class XllBedDecoder {
 public:
-    enum class Output { bed, loro };
+    enum class Output { bed, loro, matrix };
     XllBedDecoder() = default;
     explicit XllBedDecoder(std::optional<unsigned> presentation, Output output = Output::bed)
         : selection_{presentation}, output_(output) {}

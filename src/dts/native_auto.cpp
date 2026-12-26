@@ -13,6 +13,7 @@ Source source(const DtsAccessUnitResult& unit) {
     const auto mask = unit.asset().component_mask;
     if (unit.has_hd() && !unit.asset().one_to_one) {
         if (!unit.asset().representation_type && mask == static_cast<unsigned>(core)) return Source::matrix_input;
+        if (xll_matrix_input(unit.asset())) return Source::matrix_xll;
         throw "unsupported_dts_channel_representation"sv;
     }
     const bool has_core = unit.has_hd() ? (mask & (0x001u | static_cast<unsigned>(core))) != 0
@@ -37,6 +38,7 @@ Decoder make_decoder(Source kind, [[maybe_unused]] core::JointCoding coding) {
     switch (kind) {
     case Source::core: return CoreDecoder{Output::core};
     case Source::matrix_input: return CoreDecoder{Output::matrix_input};
+    case Source::matrix_xll: return XllBedDecoder{{}, XllBedDecoder::Output::matrix};
     case Source::es: return CoreDecoder{Output::es};
     case Source::ma: return CoreDecoder{Output::xll};
     case Source::xll: return XllBedDecoder{};
@@ -66,7 +68,7 @@ DtsPcmResult NativeAutoDecoder::decode(std::span<const std::uint8_t> packet, boo
     // A Core-only decoder also accepts richer AUs when explicitly requested.
     // Re-evaluate every directory before advancing its prediction state.
     const auto kind = channel::source(unit);
-    if (kind == channel::Source::matrix_input) return packet_failure("unsupported_dts_matrix_requires_mix");
+    if (channel::requires_matrix(kind)) return packet_failure("unsupported_dts_matrix_requires_mix");
     if (decoder_ && kind != source_) return packet_failure("unsupported_dts_channel_codec_change");
     if (!decoder_) {
         using enum DtsPresentation;

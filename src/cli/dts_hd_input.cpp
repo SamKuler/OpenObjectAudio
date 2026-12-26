@@ -423,7 +423,7 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
             const auto acquire = [&](ooa::DtsAccessUnitResult &part) {
                 auto &asset = part.asset();
                 auto &[buffer, layout] = timings[asset.index];
-                if (const auto error = layout.configure(part.hd, asset); !error.empty())
+                if (const auto error = layout.configure(part.hd, asset, kind == DtsHdKind::mix); !error.empty())
                     throw std::runtime_error(std::string(error));
                 const auto due = buffer.select(asset, bytes.subspan(part.exss_offset));
                 // Every XLL contributes the same duration, measured on

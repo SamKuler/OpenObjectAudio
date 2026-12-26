@@ -28,13 +28,15 @@ struct Channels {
     unsigned groups{};
     std::vector<unsigned> order;
 
-    explicit Channels(const std::vector<SpeakerRole>& roles) : order(roles.size()) {
+    explicit Channels(const DtsPcmResult& pcm) : order(pcm.channels) {
+        std::iota(order.begin(), order.end(), 0u);
+        const auto& roles = pcm.speakers;
+        if (roles.empty()) return; // Table 7-11 type 000 retains signal order.
         unsigned mask{};
         for (const auto role : roles) mask |= hd_speaker(role).bit;
         groups = xll_speaker_groups(mask);
         if (!groups || std::popcount(mask) != static_cast<int>(roles.size()))
             throw "unsupported_dts_mix_speakers"sv;
-        std::iota(order.begin(), order.end(), 0u);
         std::ranges::stable_sort(order, {}, [&](unsigned ch) { return hd_speaker(roles[ch]).group; });
     }
 };
@@ -82,14 +84,14 @@ std::vector<int> scales(const DtsHdMix& mix, Bytes header, unsigned index, const
 // Every row and column is kept in PCM order, including zero sends, so
 // changing a sparse map ramps a disappearing route down to zero.
 Gains read_gains(const DtsHdMix& mix, Bytes header, unsigned index, const Channels& out,
-                 const std::vector<SpeakerRole>& dest, const std::vector<SpeakerRole>& src) {
+                 const std::vector<SpeakerRole>& dest, const DtsPcmResult& src) {
     if (mix.external) throw "unsupported_dts_mix_external"sv;
     Gains gains;
     gains.main = scales(mix, header, index, out);
-    gains.send.resize(dest.size() * src.size());
+    gains.send.resize(dest.size() * src.channels);
     if (mix.direct) {
-        for (unsigned i = 0; i < src.size(); ++i) {
-            const auto it = std::ranges::find(dest, src[i]);
+        for (unsigned i = 0; i < src.speakers.size(); ++i) {
+            const auto it = std::ranges::find(dest, src.speakers[i]);
             if (it == dest.end()) throw "unsupported_dts_mix_direct_speaker"sv;
             const auto ch = it - dest.begin();
             gains.send[i * dest.size() + ch] = mix.secondary ? unity : gains.main[ch];
@@ -243,7 +245,7 @@ struct Voice {
     Decoder decoder;
     std::vector<SpeakerRole> roles;
     Gains gains;
-    unsigned rate{};
+    unsigned rate{}, channels{};
     std::optional<MixResampler> resampler;
     explicit Voice(Source k) : kind(k), decoder(make_decoder(k)) {}
 };
@@ -310,7 +312,6 @@ struct ExssMixDecoder::State {
             voice.resampler.emplace(voice.rate, rate, pcm.channels);
             lookahead = std::max(lookahead, voice.resampler->output_lookahead());
         }
-        if (voice.resampler->channels() != pcm.channels) throw "unsupported_dts_mix_layout_change"sv;
     }
 
     // Decode every active asset of one AU and resolve its controls. The
@@ -347,7 +348,7 @@ struct ExssMixDecoder::State {
             // Each XLL asset has its own receive buffer and due time. A
             // preloaded AU still defines the next matrix and scale ramp.
             const auto bit = 1u << id;
-            if (kind == Source::ma || kind == Source::xll) xll.asset_mask |= bit;
+            if (kind == Source::ma || kind == Source::xll || kind == Source::matrix_xll) xll.asset_mask |= bit;
             const auto* core = std::get_if<CoreDecoder>(&voice.decoder);
             const HdLayout* waiting_layout{};
             if (const auto* bed = std::get_if<XllBedDecoder>(&voice.decoder)) {
@@ -363,10 +364,14 @@ struct ExssMixDecoder::State {
                     waiting_layout = &core->xll_layout();
                 }
             }
-            if (waiting_layout) pcm = xll_interval(*waiting_layout);
+            if (waiting_layout) pcm = xll_interval(*waiting_layout, kind == Source::matrix_xll);
             if (!pcm) return pcm;
-            if (voice.roles.empty()) voice.roles = pcm.speakers;
-            if (pcm.speakers != voice.roles) throw "unsupported_dts_mix_layout_change"sv;
+            if (!voice.channels) {
+                voice.channels = pcm.channels;
+                voice.roles = pcm.speakers;
+            }
+            if (pcm.channels != voice.channels || pcm.speakers != voice.roles)
+                throw "unsupported_dts_mix_layout_change"sv;
             if (!stage) {
                 if (!rate) rate = pcm.sample_rate;
                 if (pcm.sample_rate != rate) throw "unsupported_dts_mix_clock"sv;
@@ -386,11 +391,11 @@ struct ExssMixDecoder::State {
             const DrcCurve curve{codes, codes.count ? bit : 0, codes.revision == 1 ? bit : 0};
             if (!stage) {
                 drc.shared = curve;
-                if (mix.secondary || mix.matrix || kind == Source::matrix_input)
+                if (mix.secondary || mix.matrix || channel::requires_matrix(kind))
                     throw "unsupported_dts_mix_primary_control"sv;
                 output = std::move(pcm);
                 const bool first = !outputs;
-                if (first) outputs.emplace(output.speakers);
+                if (first) outputs.emplace(output);
                 config = configuration(hd, outputs->groups);
                 auto& prev = voice.gains.main;
                 if (mix.direct || !prev.empty()) {
@@ -408,7 +413,7 @@ struct ExssMixDecoder::State {
             // The previous matrix follows the logical asset. DRC uses
             // the current descriptor's explicit or default controls.
             const bool update = mix.direct || mix.matrix;
-            auto next = update ? read_gains(mix, header, config, *outputs, output.speakers, pcm.speakers) : Gains{};
+            auto next = update ? read_gains(mix, header, config, *outputs, output.speakers, pcm) : Gains{};
             const auto& current = update ? next : voice.gains;
             if (current.main.empty()) throw "unsupported_dts_mix_missing_controls"sv;
             auto& step = result.stages.emplace_back();

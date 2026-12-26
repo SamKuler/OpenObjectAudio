@@ -13,7 +13,7 @@ inline constexpr unsigned max_sets = max_primary + max_supplementary;
 
 // The contribution starts at SYNCXLL. A partial common header has
 // byte_count zero until its size and CRC are available.
-DtsXllFrame inspect_buffered(Bytes data, DtsHdComponent& component);
+DtsXllFrame inspect_buffered(Bytes data, DtsHdComponent& component, bool speaker_feeds);
 
 struct Fields {
     BitReader bits;
@@ -126,7 +126,7 @@ struct ChannelSet : Band {
 };
 
 // Main beds use direct speaker masks. Other carriers have their own bindings.
-enum class Carrier { height, uhd, hd_objects, bed };
+enum class Carrier { height, uhd, hd_objects, bed, matrix };
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
                     MappingPrefix previous = {});
 

@@ -318,9 +318,10 @@ bool xll_requires_preroll(const DtsAccessUnitResult& part) noexcept {
 }
 
 // DTS-HD static fields can be omitted on subsequent packets of the same stream.
-std::string_view HdLayout::configure(const DtsHdFrame& frame, const DtsHdAsset& asset) noexcept {
+std::string_view HdLayout::configure(const DtsHdFrame& frame, const DtsHdAsset& asset, bool mixing) noexcept {
     if (frame.static_fields) {
-        if (!asset.one_to_one) return "DTS-HD asset does not declare speaker feeds";
+        if (!asset.one_to_one && !(mixing && xll_matrix_input(asset)))
+            return "DTS-HD asset does not declare speaker feeds";
         *this = {frame.reference_clock, frame.duration_samples, asset.channels, asset.channel_mask,
                  asset.sample_rate, asset.pcm_bits};
     } else if (!clock) {
@@ -329,7 +330,7 @@ std::string_view HdLayout::configure(const DtsHdFrame& frame, const DtsHdAsset& 
     return {};
 }
 
-std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noexcept {
+std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd, bool mixing) noexcept {
     if (unit.core.termination) return "unsupported DTS termination frame";
     if (unit.core.encoder_version > 7) return "unsupported DTS encoder revision";
     if (unit.core.audio_mode == 1) return "DTS dual mono needs programme selection";
@@ -345,7 +346,7 @@ std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd) noe
         if (asset.index != 0 || (frame.static_fields && frame.presentations[0].asset_masks[0] != 1))
             return "expected active DTS-HD asset 0";
     }
-    if (const auto error = hd.configure(frame, asset); !error.empty()) return error;
+    if (const auto error = hd.configure(frame, asset, mixing); !error.empty()) return error;
     if (((asset.component_mask & 0x010) && !unit.core.in_exss) || asset.coding_mode == 3)
         return "unsupported DTS-HD embedded Core or auxiliary asset";
     if ((asset.component_mask & 0x001) && !unit.has_core())

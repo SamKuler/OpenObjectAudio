@@ -335,6 +335,20 @@ int main(int argc, char** argv) {
         append_sets(body, {{2, 0, 6, true}}, 24, false, {}, sample, code, 64);
         write("ma-" + std::to_string(hz) + ".xll", xll_frame(body, 1, false, 6), 1);
     }
+    // Table 8-4. No speaker coefficients: the ExSS matrix consumes
+    // the two channels of the first set, then the mono second set.
+    for (const auto [hz, code, shift] : {std::array{8000u, 0u, 6u}, {12000u, 10u, 6u},
+                                         {22050u, 5u, 7u}, {24000u, 11u, 7u},
+                                         {48000u, 12u, 8u}, {96000u, 13u, 9u}}) {
+        Bytes body;
+        append_sets(body, {{2, 0, 0}, {1, 2, 0}}, 24, false, {}, sample, code, 1u << shift);
+        while ((14 + body.size()) % 4) body.push_back(0);
+        write("matrix-" + std::to_string(hz) + ".xll", xll_frame(body, 2, false, shift), 1);
+    }
+    Bytes pair_inputs;
+    append_sets(pair_inputs, {{2, 0, 0}}, 24);
+    while ((14 + pair_inputs.size()) % 4) pair_inputs.push_back(0);
+    write("matrix-pair.xll", xll_frame(pair_inputs, 1), 1);
     Bytes es_bed, x96_bed, x96_upper;
     const auto upper_pair = ma::high_rate_bed(13, 14, 2, true, false);
     for (unsigned i = 0; i < 3; ++i) {

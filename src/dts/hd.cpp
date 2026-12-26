@@ -112,7 +112,8 @@ struct XllSpeakerMap {
 
 // Tables 8-1, 8-4 and Figure 8-4. Only the first indicated sync is inspected.
 // The ExSS size bounds our view even when a later frame completes this XLL frame.
-void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXllFrame& xll) {
+void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXllFrame& xll,
+              bool speaker_feeds) {
     dts::xll::read_common(header, xll);
     if (xll.version != 1) return;
     if (xll.byte_count <= component.header_bytes) throw Failure{"exss_xll_frame_size"};
@@ -121,7 +122,9 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
 
     data = data.first(static_cast<std::size_t>(xll.byte_count));
     auto offset = component.header_bytes;
-    XllSpeakerMap mapping;
+    // Table 8-4. For non-speaker assets the bit after replacement
+    // signalling selects internal coefficients, not a primary set.
+    XllSpeakerMap mapping{.complete = speaker_feeds};
     unsigned band_sets{};
     bool known = true, selected_residual = false;
     for (unsigned i = 0; i < xll.channel_sets; ++i) {
@@ -206,7 +209,8 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
     if (xll.aligned_tail_bytes >= 4) xll.aligned_tail_word = tail.read(32);
 }
 
-void check_sync(DtsHdComponent& component, Bytes data, unsigned expected, DtsXllFrame& frame) {
+void check_sync(DtsHdComponent& component, Bytes data, unsigned expected, DtsXllFrame& frame,
+                bool speaker_feeds) {
     if (component.sync_offset > data.size()) throw Failure{"exss_sync_offset"};
     data = data.subspan(component.sync_offset);
     Fields fields{BitReader(data)};
@@ -232,7 +236,7 @@ void check_sync(DtsHdComponent& component, Bytes data, unsigned expected, DtsXll
     if (!dts::valid_crc(data.subspan(4, size - 4))) throw Failure{"exss_component_crc"};
     Fields header{BitReader(data.subspan(4, size - 6))};
     component.header_bytes = size;
-    if (xll) read_xll(header, component, data, frame);
+    if (xll) read_xll(header, component, data, frame, speaker_feeds);
     else check_channel_sets(header, component.kind, data.size() - size);
 }
 
@@ -517,7 +521,8 @@ std::string_view dts::inspect_components(DtsHdAsset& asset, Bytes exss) noexcept
         if (!(asset.component_mask & static_cast<unsigned>(nav.kind))) continue;
         auto& component = asset.components[index++];
         if (component.sync_present)
-            check_sync(component, exss.subspan(component.byte_offset, component.byte_count), nav.sync, asset.xll);
+            check_sync(component, exss.subspan(component.byte_offset, component.byte_count), nav.sync, asset.xll,
+                       !asset.channels || asset.one_to_one);
     }
     return {};
 } catch (const Failure& failure) {
@@ -554,10 +559,10 @@ DtsHdResult parse_dts_hd(Bytes bytes) noexcept {
 
 // Reuse the ExSS parser after a split common header, set or NAVI has
 // become contiguous. The saved offsets now start at the XLL sync word.
-DtsXllFrame dts::xll::inspect_buffered(Bytes data, DtsHdComponent& component) try {
+DtsXllFrame dts::xll::inspect_buffered(Bytes data, DtsHdComponent& component, bool speaker_feeds) try {
     component = {.kind = DtsHdComponentKind::xll, .byte_count = data.size(), .sync_present = true};
     DtsXllFrame frame;
-    check_sync(component, data, 0x41a29547, frame);
+    check_sync(component, data, 0x41a29547, frame, speaker_feeds);
     if (frame.version > 1) throw std::string_view("unsupported_dts_xll_version");
     return frame;
 } catch (const Failure& error) {

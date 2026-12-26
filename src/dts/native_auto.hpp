@@ -12,7 +12,10 @@ namespace ooa::dts {
 // The single-programme reader and each voice in a mix resolve the same
 // component declarations after the ExSS directory has selected an asset.
 namespace channel {
-enum class Source { core, matrix_input, es, x96, hra, ma, xll, express };
+enum class Source { core, matrix_input, matrix_xll, es, x96, hra, ma, xll, express };
+constexpr bool requires_matrix(Source source) {
+    return source == Source::matrix_input || source == Source::matrix_xll;
+}
 using Decoder = std::variant<CoreDecoder, XllBedDecoder
 #ifdef OOA_HAVE_DTS_LBR
                              , LbrDecoder

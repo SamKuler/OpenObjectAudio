@@ -35,10 +35,10 @@ def scales(control, outputs):
 
 def descriptor(index, channels, navigation, control, outputs, mapped, rate, drc, rev2, version):
     # 24-bit with no embedded downmix.
-    groups = {1: 1, 2: 2, 6: 15, 8: 0x84b}[channels]
     code, _ = RATE_FIELDS[rate]
     body = bits((3, index), (3, 0), (5, 23), (4, code), (8, channels - 1), (1, mapped))
     if mapped:
+        groups = {1: 1, 2: 2, 6: 15, 8: 0x84b}[channels]
         body += '0' * ((channels > 2) + (channels > 6))
         body += bits((1, 1), (2, 2), (12, groups), (3, 0))
     else:
@@ -142,6 +142,25 @@ def delayed_mix(units, rate=48000, *, external=False):
     return tuple((split(units[i])[0] if external else b'') +
                  mix_au(pair, (None, Direct(61)), clock=clock, rates=(rate, rate), order=(i % 2, 1 - i % 2))
                  for i, pair in enumerate(zip(first, second)))
+
+
+def matrix_programme(ma, payload, rate):
+    """Two 4-AU runs. On each, MA is due after one AU and the matrix input after two."""
+    result = []
+    for stream in (0, 3):
+        primary = xll_parts(ma, stream_id=stream)
+        # First sync at a nonzero offset, a short continuation and then
+        # the rest of the frame. AU 3 is a complete frame.
+        chunks = ((payload[-4:] + payload[:4], 4), (payload[4:12], None),
+                  (payload[12:], None), (payload, 0))
+        for i, (main, (data, offset)) in enumerate(zip(primary, chunks)):
+            extra = asset(b'', kind=17, static=False, extra=data, offset=offset,
+                          delay=2 if i == 0 else 0, stream_id=stream)
+            controls = (Matrix(61, ((0, 61), (61, 0), (0, 0))), None,
+                        Matrix(61, ((61, 0), (0, 61), (0, 61))), None)
+            result.append(mix_au((main, extra), (None, controls[i]), channels=(2, 3), rates=(48000, rate),
+                                 unmapped=(1,), order=(i % 2, 1 - i % 2)))
+    return tuple(result)
 
 
 def core_aux(core, codes, es_index=None):
