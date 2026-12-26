@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // ABI 1.5 through ooa.h alone: the IAMF descriptor catalogue, and the IAMF tracks
 // of a plain and a fragmented MP4 file fed to the IAMF reader as a host would;
-// IAMF's 9.1.6 and Top-4 expanded loudspeaker layouts read and rendered.
+// IAMF expanded loudspeaker layouts with and without a scene binding.
 #include <ooa/ooa.h>
 
 #include <stdio.h>
@@ -457,11 +457,12 @@ static void test_not_mp4(const bytes* raw) {
 
 /* Each coded channel carries one impulse at its own time (3 + 7c + u),
    size and polarity. The C views expose loudspeaker_layout 15 and the
-   actual source roles. Only their outputs receive the -6 dB impulses. */
+   actual source roles when a scene is available. The native renderer
+   can also process Bottom-4 without a scene. */
 static float impulse(uint32_t c) { return (float)((c % 2 ? -1 : 1) * (4096 + 1024 * (int)c)) / 32768.0f; }
 
 static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t substreams, const uint32_t* coded,
-                               const uint32_t* roles, uint32_t target, uint32_t outputs) {
+                               const uint32_t* output_roles, uint32_t target, uint32_t outputs, uint32_t bound) {
     bytes source = load(name);
     ooa_iamf_catalogue* c = catalogue(&source, source.size, 1, OOA_OK);
     ooa_iamf_audio_element_view element = INIT(ooa_iamf_audio_element_view);
@@ -492,20 +493,27 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
     }
     for (uint32_t u = 0; u < 2; ++u) {
         ooa_iamf_frame_view native = INIT(ooa_iamf_frame_view);
-        CHECK(api.iamf_frame(frames[u], &native) == OOA_OK && native.element_count == 1 && native.binding_status == OOA_OK);
+        CHECK(api.iamf_frame(frames[u], &native) == OOA_OK && native.element_count == 1);
+        CHECK(native.binding_status == (bound ? OOA_OK : OOA_UNSUPPORTED));
+        ooa_frame_info info = INIT(ooa_frame_info);
+        CHECK(api.frame_info(frames[u], &info) == OOA_OK && info.scene_bound == bound && info.signal_count == inputs);
         ooa_iamf_element_view view = INIT(ooa_iamf_element_view);
         CHECK(api.iamf_element(frames[u], 0, &view) == OOA_OK);
         CHECK(view.element_id == 20 && view.type == OOA_IAMF_CHANNEL && view.signal_count == inputs);
         CHECK(view.loudspeaker_layout_known && view.loudspeaker_layout == 15);
         ooa_element_view bed = INIT(ooa_element_view);
-        CHECK(api.frame_element(frames[u], 0, &bed) == OOA_OK);
-        CHECK(bed.kind == OOA_DIRECT_SPEAKERS && bed.signal_count == inputs && bed.speakers.count == inputs);
+        if (bound) {
+            CHECK(api.frame_element(frames[u], 0, &bed) == OOA_OK);
+            CHECK(bed.kind == OOA_DIRECT_SPEAKERS && bed.signal_count == inputs && bed.speakers.count == inputs);
+        }
         for (uint32_t k = 0; k < inputs; ++k) {
-            const ooa_speaker* speaker = (const ooa_speaker*)((const uint8_t*)bed.speakers.data + k * bed.speakers.stride);
-            CHECK(speaker->role == roles[k] && !speaker->position_known);
             ooa_signal_view signal = INIT(ooa_signal_view);
             CHECK(api.frame_signal(frames[u], view.first_signal + k, &signal) == OOA_OK);
-            CHECK(signal.signal_id == bed.signal_ids[k] && signal.sample_count == frame);
+            CHECK(signal.signal_id == ((UINT64_C(1) << 40) | (20u << 8) | k) && signal.sample_count == frame);
+            if (bound) {
+                const ooa_speaker* speaker = (const ooa_speaker*)((const uint8_t*)bed.speakers.data + k * bed.speakers.stride);
+                CHECK(speaker->role == output_roles[k] && !speaker->position_known && signal.signal_id == bed.signal_ids[k]);
+            }
             for (uint32_t n = 0; n < frame; ++n)
                 CHECK(signal.samples[n * signal.sample_stride] == (n == 3 + 7 * coded[k] + u ? impulse(coded[k]) : 0.0f));
         }
@@ -528,7 +536,7 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
             ooa_oar_channel_view channel = INIT(ooa_oar_channel_view);
             CHECK(api.oar_channel(renderer, o, &channel) == OOA_OK && channel.speaker_known);
             uint32_t k = 0;
-            while (k < inputs && roles[k] != channel.speaker.role) ++k;
+            while (k < inputs && output_roles[k] != channel.speaker.role) ++k;
             if (k < inputs) routed |= 1u << k;
             for (uint32_t n = 0; n < frame; ++n) {
                 const float expected = k < inputs && n == 3 + 7 * coded[k] + u ? impulse(coded[k]) * gain : 0.0f;
@@ -550,12 +558,20 @@ static void test_expanded_layouts(void) {
         OOA_REAR_LEFT,      OOA_REAR_RIGHT,      OOA_FRONT_LEFT,    OOA_FRONT_RIGHT,
         OOA_SIDE_LEFT,      OOA_SIDE_RIGHT,      OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
         OOA_TOP_REAR_LEFT,  OOA_TOP_REAR_RIGHT,  OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT};
-    check_expanded_bed("expanded916.iamf", 16, 9, coded, roles, OOA_9_1_6, 16);
+    check_expanded_bed("expanded916.iamf", 16, 9, coded, roles, OOA_9_1_6, 16, 1);
 
-    static const uint32_t top_coded[] = {0, 1, 2, 3};
+    static const uint32_t four_coded[] = {0, 1, 2, 3};
     static const uint32_t top_roles[] = {
         OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT};
-    check_expanded_bed("expanded-top4.iamf", 4, 2, top_coded, top_roles, OOA_7_1_4, 12);
+    check_expanded_bed("expanded-top4.iamf", 4, 2, four_coded, top_roles, OOA_7_1_4, 12, 1);
+
+    static const uint32_t six_coded[] = {0, 1, 4, 5, 2, 3};
+    static const uint32_t six_roles[] = {
+        OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT, OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT};
+    check_expanded_bed("expanded-top6.iamf", 6, 3, six_coded, six_roles, OOA_9_1_6, 16, 1);
+
+    static const uint32_t bottom_outputs[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT};
+    check_expanded_bed("expanded-bottom4.iamf", 4, 2, four_coded, bottom_outputs, OOA_7_1_4, 12, 0);
 }
 
 int main(int argc, char** argv) {

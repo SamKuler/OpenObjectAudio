@@ -405,13 +405,13 @@ struct IamfReader::State {
             }
             if (info.type == IamfElementType::channel_based) {
                 const auto* layout = channel_layout(info.loudspeaker_layout, info.expanded_loudspeaker_layout);
-                if (!layout)
-                    return refuse((info.expanded_loudspeaker_layout
-                                       ? "expanded loudspeaker layout " + std::to_string(*info.expanded_loudspeaker_layout)
-                                       : "channel layout " + (info.loudspeaker_layout
-                                                                  ? std::to_string(*info.loudspeaker_layout)
-                                                                  : std::string("unknown"))) +
-                                      " has no named loudspeakers in the scene model",
+                if (!layout) {
+                    const auto code = info.loudspeaker_layout ? std::to_string(*info.loudspeaker_layout) : "unknown";
+                    return refuse("channel layout " + code + " has no named loudspeakers in the scene model", info.id);
+                }
+                if (layout->roles.empty())
+                    return refuse("expanded loudspeaker layout " + std::to_string(*info.expanded_loudspeaker_layout) +
+                                      " requires bottom back roles (BtBL/BtBR) absent from the scene model",
                                   info.id);
                 if (layout->roles.size() != e.planes.size()) return refuse("channel count differs from the layout", info.id);
                 DirectSpeakers bed;

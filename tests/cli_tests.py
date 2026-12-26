@@ -2125,47 +2125,52 @@ class IamfFileTests(unittest.TestCase):
                 for n in range(480):
                     expected = impulse * gain if n == 3 + 7 * c + u else 0
                     self.assertAlmostEqual(planes[o][u * 480 + n], expected, delta=1e-6)
-        # Stereo-S supplies the surround pair of 5.1.4.
-        stereo_s = self.work / "stereo-s.iamf"
-        subprocess.run([fixture, "iamf-expanded", stereo_s, "1", "1", "1"], check=True)
-        presentation, = self.lines(self.run_cli("programmes", stereo_s))
-        self.assertTrue(presentation["renderable"])
-        track, = self.lines(self.run_cli("tracks", stereo_s))
-        self.assertTrue(track["codec_supported"])
-        rows = self.lines(self.run_cli("inspect", stereo_s))
-        element, = [r for r in rows if r["type"] == "audio_element"]
-        self.assertEqual((element["loudspeaker_layout"], element["expanded_loudspeaker_layout"]), (15, 1))
-        self.assertEqual([u["binding"] for u in rows if u["type"] == "unit"], ["bound", "bound"])
-        output = self.work / "stereo-s.wav"
-        self.run_cli("render", stereo_s, "--target", "5.1.4", "-o", output)
-        planes = self.planes(output, 10)
-        self.assertEqual(len(planes[0]), 2 * 480)
-        impulses = {(4, 3): 4096, (5, 10): -5120}
-        for c, plane in enumerate(planes):
-            for i, sample in enumerate(plane):
-                u, n = divmod(i, 480)
-                expected = impulses.get((c, n - u), 0)
-                self.assertAlmostEqual(sample, expected * gain / 32768, delta=1e-6)
+        # Bottom-4 has a native OAR input even though its bottom rear pair
+        # has no scene roles. Indices are the destinations of coded impulses.
+        for code, streams, target, count, outputs in (
+            (1, 1, "5.1.4", 10, (4, 5)),           # Stereo-S
+            (9, 1, "9.1.6", 16, (0, 1)),           # Stereo-F at +/-60
+            (12, 3, "9.1.6", 16, (10, 11, 14, 15, 12, 13)),  # Top-6
+            (17, 2, "7.1.4", 12, (0, 1, 6, 7)),    # Bottom-4
+        ):
+            source = self.work / f"expanded-{code}.iamf"
+            subprocess.run([fixture, "iamf-expanded", source, str(code), str(streams), str(streams)], check=True)
+            presentation, = self.lines(self.run_cli("programmes", source))
+            self.assertTrue(presentation["renderable"])
+            track, = self.lines(self.run_cli("tracks", source))
+            self.assertTrue(track["codec_supported"])
+            rows = self.lines(self.run_cli("inspect", source))
+            element, = [r for r in rows if r["type"] == "audio_element"]
+            self.assertEqual((element["loudspeaker_layout"], element["expanded_loudspeaker_layout"]), (15, code))
+            units = [u for u in rows if u["type"] == "unit"]
+            self.assertEqual(len(units), 2)
+            for unit in units:
+                self.assertEqual(unit["binding"] == "bound", code != 17)
+                self.assertEqual(unit["elements"][0]["signal_ids"], [(1 << 40) | (20 << 8) | k for k in range(len(outputs))])
+            output = self.work / f"expanded-{code}.wav"
+            self.run_cli("render", source, "--target", target, "-o", output)
+            planes = self.planes(output, count)
+            self.assertEqual(len(planes[0]), 2 * 480)
+            impulses = {(o, 3 + 7 * c): (-1) ** c * (4096 + 1024 * c) for c, o in enumerate(outputs)}
+            for c, plane in enumerate(planes):
+                for i, sample in enumerate(plane):
+                    u, n = divmod(i, 480)
+                    expected = impulses.get((c, n - u), 0)
+                    self.assertAlmostEqual(sample, expected * gain / 32768, delta=1e-6)
 
-        # Stereo-F (expanded code 9) delivers its planes without a renderer.
-        stereo_f = self.work / "stereo-f.iamf"
-        subprocess.run([fixture, "iamf-expanded", stereo_f, "9", "1", "1"], check=True)
-        presentation, = self.lines(self.run_cli("programmes", stereo_f))
+        reserved = self.work / "reserved.iamf"
+        subprocess.run([fixture, "iamf-expanded", reserved, "20", "1", "1"], check=True)
+        presentation, = self.lines(self.run_cli("programmes", reserved))
         self.assertFalse(presentation["renderable"])
-        track, = self.lines(self.run_cli("tracks", stereo_f))
+        track, = self.lines(self.run_cli("tracks", reserved))
         self.assertFalse(track["codec_supported"])
-        self.assertEqual((track["diagnostic"]["stage"], track["diagnostic"]["element_id"]), ("binding", 20))
+        self.assertEqual((track["diagnostic"]["stage"], track["diagnostic"]["element_id"]), ("element", 20))
         self.assertEqual(track["diagnostic"]["message"], presentation["reason"])
-        rows = self.lines(self.run_cli("inspect", stereo_f))
-        units = [u for u in rows if u["type"] == "unit"]
-        self.assertEqual(len(units), 2)
-        for unit in units:
-            self.assertEqual(unit["binding"], "expanded loudspeaker layout 9 has no named loudspeakers in the scene model")
-        refused = self.work / "stereo-f.wav"
-        call = self.run_cli("render", stereo_f, "--target", "7.1.4", "-o", refused, code=1)
+        refused = self.work / "reserved.wav"
+        call = self.run_cli("render", reserved, "--target", "7.1.4", "-o", refused, code=1)
         diagnostic = [json.loads(l) for l in call.stderr.splitlines() if l.startswith(b"{")][-1]
         self.assertEqual((diagnostic["operation"], diagnostic["stage"], diagnostic["element_id"]),
-                         ("render", "binding", 20))
+                         ("render", "element", 20))
         self.assertEqual(diagnostic["message"], presentation["reason"])
         self.assertFalse(refused.exists())
 

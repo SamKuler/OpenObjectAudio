@@ -1002,10 +1002,28 @@ void test_expanded_layouts() {
         {8, 9, 7,
          {wide_left, wide_right, centre, lfe, rear_left, rear_right, front_left, front_right, side_left, side_right,
           top_front_left, top_front_right, top_rear_left, top_rear_right, top_side_left, top_side_right},
-         {2, 3, 14, 15, 6, 7, 0, 1, 4, 5, 8, 9, 12, 13, 10, 11}}};
+         {2, 3, 14, 15, 6, 7, 0, 1, 4, 5, 8, 9, 12, 13, 10, 11}},
+        {9, 1, 1, {wide_left, wide_right}, {0, 1}},
+        {10, 1, 1, {side_left, side_right}, {0, 1}},
+        {11, 1, 1, {top_side_left, top_side_right}, {0, 1}},
+        {12, 3, 3, {top_front_left, top_front_right, top_rear_left, top_rear_right, top_side_left, top_side_right},
+         {0, 1, 4, 5, 2, 3}},
+        {13, 16, 8,
+         {wide_left, wide_right, centre, lfe, rear_left, rear_right, front_left, front_right, back_centre, lfe2,
+          side_left, side_right, top_front_left, top_front_right, top_front_centre, top_centre, top_rear_left,
+          top_rear_right, top_side_left, top_side_right, top_rear_centre, bottom_front_centre, bottom_front_left,
+          bottom_front_right},
+         {2, 3, 16, 22, 6, 7, 0, 1, 17, 23, 4, 5, 8, 9, 18, 19, 12, 13, 10, 11, 20, 21, 14, 15}},
+        {14, 2, 0, {lfe, lfe2}, {0, 1}},
+        {15, 2, 1, {bottom_front_centre, bottom_front_left, bottom_front_right}, {2, 0, 1}},
+        // BtBL and BtBR have no named roles. All planes must still reach the native renderer.
+        {16, 10, 7, {}, {0, 1, 14, 16, 2, 3, 4, 5, 6, 7, 15, 8, 9, 10, 11, 12, 13}},
+        {17, 2, 2, {}, {0, 1, 2, 3}},
+        {18, 1, 0, {top_centre}, {0}},
+        {19, 3, 2, {top_front_left, top_front_right, top_centre, top_rear_left, top_rear_right}, {0, 1, 4, 2, 3}}};
     for (const auto& layout : layouts) {
         const auto bytes = expanded_layout_stream(layout.expanded, layout.substreams, layout.coupled);
-        const auto count = layout.roles.size();
+        const auto count = layout.coded.size();
         IamfDescriptors descriptors;
         IamfDiagnostic d;
         CHECK(describe_iamf(bytes, true, descriptors, d) == IamfStatus::ok && descriptors.elements.size() == 1);
@@ -1021,15 +1039,24 @@ void test_expanded_layouts() {
                   info.expanded_loudspeaker_layout == layout.expanded);
             for (const auto& f : result) {
                 const auto& planes = element(f, 20).planes;
-                CHECK(planes.size() == count && f.scene && !f.binding_error);
+                CHECK(planes.size() == count);
+                for (unsigned k = 0; k < count; ++k) {
+                    CHECK(planes[k].id == iamf_signal_id(20, k));
+                    check_impulse_plane(planes[k], layout.coded[k], f.unit);
+                }
+                if (layout.roles.empty()) {
+                    CHECK(!f.scene && f.binding_error && f.binding_error->stage == IamfStage::binding &&
+                          f.binding_error->status == IamfStatus::unsupported && f.binding_error->element_id == 20);
+                    continue;
+                }
+                CHECK(f.scene && !f.binding_error);
                 const auto& data = f.scene->data();
                 CHECK(data.elements.size() == 1 && data.elements[0].id == iamf_element_id(20, 0) && data.planes.size() == count);
                 const auto& bed = std::get<DirectSpeakers>(data.elements[0].content);
                 CHECK(bed.layout.size() == count && bed.signals.size() == count);
                 for (unsigned k = 0; k < count; ++k) {
-                    CHECK(planes[k].id == iamf_signal_id(20, k) && bed.signals[k] == planes[k].id);
+                    CHECK(bed.signals[k] == planes[k].id);
                     CHECK(bed.layout[k].role == layout.roles[k] && !bed.layout[k].position);
-                    check_impulse_plane(planes[k], layout.coded[k], f.unit);
                     const auto* signal = f.scene->plane(bed.signals[k]);
                     CHECK(signal && signal->samples == planes[k].samples);
                 }
@@ -1037,17 +1064,6 @@ void test_expanded_layouts() {
                       bed.iamf_gains[0][0].gain_db.start == -6);
             }
         }
-    }
-    // Top-6ch still delivers PCM in libiamf's order without a scene.
-    const auto top_six = decode(expanded_layout_stream(12, 3, 3));
-    CHECK(top_six.size() == 2);
-    for (const auto& f : top_six) {
-        const auto& planes = element(f, 20).planes;
-        constexpr unsigned coded[]{0, 1, 4, 5, 2, 3};
-        CHECK(planes.size() == std::size(coded));
-        for (unsigned k = 0; k < planes.size(); ++k) check_impulse_plane(planes[k], coded[k], f.unit);
-        CHECK(!f.scene && f.binding_error && f.binding_error->status == IamfStatus::unsupported &&
-              f.binding_error->element_id == 20);
     }
     // Nine streams, seven coupled: the other splits adding up to 16 either
     // pair FC with LFE1, split a required pair or claim more pairs than streams.

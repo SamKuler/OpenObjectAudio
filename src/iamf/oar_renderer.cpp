@@ -194,8 +194,6 @@ struct OarRenderer::State {
             } else {
                 const auto* in = iamf_detail::channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout);
                 if (!in) return fail(OarStatus::unsupported, "channel element layout", 0, e.id);
-                if (e.channels != in->roles.size())
-                    return fail(OarStatus::invalid_argument, "channel count differs from the layout", 0, e.id);
                 ec.type = ck_channel_based;
                 ec.cbc.layout = in->oar;
             }
@@ -206,6 +204,8 @@ struct OarRenderer::State {
                 static_cast<oar_binaural_filter_profile_t>(e.binaural_filter_profile);
             const int r = oar_add_audio_element(oar, static_cast<std::uint32_t>(groups[e.sub_mix]), e.id, &ec);
             if (r != ck_oar_ok) return fail(OarStatus::unsupported, "oar_add_audio_element", r, e.id);
+            if (e.type == IamfElementType::channel_based && e.channels != oar_get_number_of_audio_element_channels(oar, e.id))
+                return fail(OarStatus::invalid_argument, "channel count differs from the layout", 0, e.id);
         }
         if (oar_get_number_of_output_channels(oar) != channels.size())
             return fail(OarStatus::renderer_failure, "unexpected OAR output channel count");

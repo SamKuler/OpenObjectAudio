@@ -428,71 +428,105 @@ void test_expanded_916_renders_to_its_loudspeakers() {
         }
         CHECK(energy > 1e-4);
     }
-    // Stereo-F (expanded code 9) is outside the supported set.
-    CHECK(decode(expanded_layout_stream(9, 1, 1), elements).size() == 2);
+    // Ordinary layout 9 is binaural, distinct from expanded code 9 (Stereo-F).
+    elements[0].channels = 2;
+    elements[0].loudspeaker_layout = 9;
+    elements[0].expanded_loudspeaker_layout.reset();
     CHECK(!OarRenderer::create({OarTarget::surround_7_1_4, 48000, frame}, elements, d) &&
           d.status == OarStatus::unsupported && d.element_id == 20u);
 }
 
-// An auxiliary bed occupies the corresponding positions of its reference
-// layout (IAMF section 7.2). Check each impulse directly on that layout,
-// then compare mixes and binaural responses to the full reference input.
+// OAR section 3.1.1.2. Each subset must render like its complete parent
+// layout with impulses at the signalled positions. The indices here map
+// encoded channels, independent of libiamf's permutation of delivered PCM.
 void test_expanded_auxiliary_beds() {
+    struct Parent {
+        unsigned code, channels;
+        std::optional<unsigned> expanded;
+        std::optional<OarTarget> target;
+    };
+    const Parent five{4, 10, {}, OarTarget::surround_5_1_4};
+    const Parent seven{7, 12, {}, OarTarget::surround_7_1_4};
+    const Parent nine{15, 16, 8, OarTarget::surround_9_1_6};
+    const Parent system_h{15, 24, 13, {}};
+    const Parent with_bottom{15, 17, 16, {}};
     struct Subset {
         unsigned code, substreams, coupled;
-        std::vector<unsigned> outputs; // Output index of each coded channel.
+        const Parent& parent;
+        std::vector<unsigned> positions;
     };
     const Subset subsets[]{
-        {0, 1, 0, {3}},      {1, 1, 1, {4, 5}},   {2, 1, 1, {4, 5}},          {3, 1, 1, {6, 7}},
-        {4, 1, 1, {8, 9}},   {5, 1, 1, {10, 11}}, {6, 2, 2, {8, 9, 10, 11}}, {7, 2, 1, {0, 1, 2}}};
+        {0, 1, 0, seven, {3}},                  {1, 1, 1, five, {4, 5}},
+        {2, 1, 1, seven, {4, 5}},               {3, 1, 1, seven, {6, 7}},
+        {4, 1, 1, seven, {8, 9}},               {5, 1, 1, seven, {10, 11}},
+        {6, 2, 2, seven, {8, 9, 10, 11}},       {7, 2, 1, seven, {0, 1, 2}},
+        {9, 1, 1, nine, {0, 1}},               {10, 1, 1, nine, {8, 9}},
+        {11, 1, 1, nine, {14, 15}},            {12, 3, 3, nine, {10, 11, 14, 15, 12, 13}},
+        {14, 2, 0, system_h, {3, 9}},          {15, 2, 1, system_h, {22, 23, 21}},
+        {17, 2, 2, with_bottom, {13, 14, 15, 16}},
+        {18, 1, 0, with_bottom, {10}},         {19, 3, 2, with_bottom, {8, 9, 11, 12, 10}}};
     // A short block places the Direct filter's main arrival in the tail.
     constexpr unsigned block = 64;
     const auto gain = std::pow(10.0, -6.0 / 20);
     for (const auto& s : subsets) {
         std::vector<IamfElementInfo> elements;
         const auto frames = decode(expanded_layout_stream(s.code, s.substreams, s.coupled, {}, block), elements);
-        CHECK(frames.size() == 2 && elements.size() == 1 && elements[0].channels == s.outputs.size());
-        const auto target = s.code == 1 ? OarTarget::surround_5_1_4 : OarTarget::surround_7_1_4;
-        const unsigned channels = s.code == 1 ? 10 : 12;
-        OarDiagnostic d;
-        auto native = OarRenderer::create({target, 48000, block}, elements, d);
-        CHECK(native && native->delay_samples() == 0 && native->tail_samples() == 0);
-        const auto direct = render_all(*native, frames);
-        CHECK(direct.size() == channels);
-#ifdef OOA_TEST_EAR_RENDERER
-        SpeakerLayout speakers;
-        for (const auto& channel : native->channels()) speakers.push_back(channel.speaker.value());
-        auto ear = EarRenderer::create(speakers, 48000, 0);
-        CHECK(ear.renderer);
-        for (unsigned u = 0; u < frames.size(); ++u) {
-            CHECK(frames[u].scene);
-            const auto rendered = ear.renderer->process(*frames[u].scene);
-            CHECK(rendered.audio && rendered.audio->planes.size() == channels);
-            for (unsigned c = 0; c < channels; ++c)
-                for (unsigned n = 0; n < block; ++n)
-                    CHECK(std::abs(direct[c][u * block + n] - rendered.audio->planes[c][n]) < 1e-6);
-        }
-#endif
+        CHECK(frames.size() == 2 && elements.size() == 1 && elements[0].channels == s.positions.size());
+        const auto channels = s.parent.channels;
         auto reference = frames;
         auto full = elements;
-        full[0].loudspeaker_layout = s.code == 1 ? 4 : 7;
-        full[0].expanded_loudspeaker_layout.reset();
+        full[0].loudspeaker_layout = s.parent.code;
+        full[0].expanded_loudspeaker_layout = s.parent.expanded;
         full[0].channels = channels;
         for (unsigned u = 0; u < frames.size(); ++u) {
             auto& planes = reference[u].elements[0].planes;
             planes.clear();
             for (unsigned c = 0; c < channels; ++c)
                 planes.push_back({iamf_signal_id(20, c), std::vector<float>(block)});
-            for (unsigned i = 0; i < s.outputs.size(); ++i)
-                planes[s.outputs[i]].samples[expanded_impulse_at(i, u)] = expanded_impulse(i);
-            for (unsigned c = 0; c < channels; ++c)
-                for (unsigned n = 0; n < block; ++n)
-                    CHECK(std::abs(direct[c][u * block + n] - gain * planes[c].samples[n]) < 1e-6);
+            for (unsigned i = 0; i < s.positions.size(); ++i)
+                planes[s.positions[i]].samples[expanded_impulse_at(i, u)] = expanded_impulse(i);
+        }
+        OarDiagnostic d;
+        if (s.parent.target) {
+            auto native = OarRenderer::create({*s.parent.target, 48000, block}, elements, d);
+            CHECK(native && native->delay_samples() == 0 && native->tail_samples() == 0);
+            const auto direct = render_all(*native, frames);
+            CHECK(direct.size() == channels);
+            for (unsigned u = 0; u < frames.size(); ++u)
+                for (unsigned c = 0; c < channels; ++c) {
+                    const auto& samples = reference[u].elements[0].planes[c].samples;
+                    for (unsigned n = 0; n < block; ++n)
+                        CHECK(std::abs(direct[c][u * block + n] - gain * samples[n]) < 1e-6);
+                }
+#ifdef OOA_TEST_EAR_RENDERER
+            SpeakerLayout speakers;
+            for (const auto& channel : native->channels()) speakers.push_back(channel.speaker.value());
+            auto ear = EarRenderer::create(speakers, 48000, 0);
+            CHECK(ear.renderer);
+            for (unsigned u = 0; u < frames.size(); ++u) {
+                CHECK(frames[u].scene);
+                const auto rendered = ear.renderer->process(*frames[u].scene);
+                CHECK(rendered.audio && rendered.audio->planes.size() == channels);
+                for (unsigned c = 0; c < channels; ++c)
+                    for (unsigned n = 0; n < block; ++n)
+                        CHECK(std::abs(direct[c][u * block + n] - rendered.audio->planes[c][n]) < 1e-6);
+            }
+#endif
+        }
+        // Neither stereo nor headphones mode 0 carries an LFE feed. Mode 1
+        // below checks the filtered response of the same input separately.
+        if (s.code == 0 || s.code == 14) {
+            for (const auto output : {OarTarget::stereo, OarTarget::binaural}) {
+                auto stereo = OarRenderer::create({output, 48000, block}, elements, d);
+                CHECK(stereo && stereo->tail_samples() == 0);
+                for (const auto& pcm : render_all(*stereo, frames))
+                    CHECK(pcm == std::vector<float>(2 * block));
+            }
         }
         for (const auto output : {OarTarget::stereo, OarTarget::surround_5_1, OarTarget::surround_7_1,
                                   OarTarget::surround_5_1_4, OarTarget::surround_7_1_4, OarTarget::surround_9_1_6,
                                   OarTarget::binaural}) {
-            if (output == target) continue;
+            if (output == s.parent.target) continue;
             const bool binaural = output == OarTarget::binaural;
             elements[0].headphones_rendering_mode = full[0].headphones_rendering_mode = binaural ? 1 : 0;
             auto render = [&](const auto& info, const auto& input) {
@@ -513,13 +547,84 @@ void test_expanded_auxiliary_beds() {
                 CHECK(actual[c].size() == expected[c].size());
                 if (binaural) {
                     CHECK(actual[c].size() == 2 * block + 255);
-                    if (s.code != 0)
-                        CHECK(std::any_of(actual[c].begin() + 2 * block, actual[c].end(),
-                                          [](float x) { return std::abs(x) > 1e-4; }));
+                    CHECK(std::any_of(actual[c].begin() + 2 * block, actual[c].end(),
+                                      [](float x) { return std::abs(x) > 1e-4; }));
                 }
                 for (std::size_t n = 0; n < actual[c].size(); ++n)
                     CHECK(std::abs(actual[c][n] - expected[c][n]) < 1e-6);
             }
+        }
+    }
+}
+
+// The two large inputs have no matching OOA target. Exercise every coded
+// channel against the pinned OAR's downmix, including its distinct LFE
+// coefficients and the bottom rear pair of 7.1.5.4.
+void test_large_expanded_beds() {
+    struct Route {
+        std::vector<unsigned> outputs;
+        double weight = 1.0;
+    };
+    struct Layout {
+        unsigned code, substreams, coupled;
+        OarTarget target;
+        std::vector<Route> routes;
+    };
+    const double p = std::sqrt(0.5);
+    const Layout cases[]{
+        {13, 16, 8, OarTarget::surround_9_1_6,
+         {{{6}}, {{7}}, {{0}}, {{1}}, {{8}}, {{9}}, {{4}}, {{5}},             // FLc/FRc, FL/FR, SiL/SiR, BL/BR
+          {{10}}, {{11}}, {{14}}, {{15}}, {{12}}, {{13}}, {{6}}, {{7}},      // upper pairs, bottom front
+          {{2}}, {{4, 5}, p}, {{10, 11}, p}, {{10, 11, 12, 13}, 0.5},       // FC, BC, TpFC, TpC
+          {{12, 13}, p}, {{2}}, {{3}}, {{3}, p}}},                          // TpBC, BtFC, LFE1, LFE2
+        {16, 10, 7, OarTarget::surround_7_1_4,
+         {{{0}}, {{1}}, {{4}}, {{5}}, {{6}}, {{7}}, {{8}}, {{9}}, {{10}}, {{11}},
+          {{0}}, {{1}}, {{6}}, {{7}}, {{2}}, {{8, 9, 10, 11}, 0.5}, {{3}}}}};
+    const double gain = std::pow(10.0, -6.0 / 20);
+    for (const auto& l : cases) {
+        std::vector<IamfElementInfo> elements;
+        const auto frames = decode(expanded_layout_stream(l.code, l.substreams, l.coupled), elements);
+        CHECK(elements.size() == 1 && elements[0].channels == l.routes.size() && frames.size() == 2);
+        OarDiagnostic d;
+        for (const auto target : {OarTarget::stereo, OarTarget::surround_5_1, OarTarget::surround_7_1,
+                                  OarTarget::surround_5_1_4, OarTarget::surround_7_1_4, OarTarget::surround_9_1_6}) {
+            auto renderer = OarRenderer::create({target, 48000, frame}, elements, d);
+            CHECK(renderer && renderer->delay_samples() == 0 && renderer->tail_samples() == 0);
+            const auto pcm = render_all(*renderer, frames);
+            std::vector<std::vector<float>> expected(pcm.size(), std::vector<float>(2 * frame));
+            for (unsigned k = 0; k < l.routes.size(); ++k) {
+                // LFEs are the final mono substreams in each fixture.
+                const bool low = k >= l.routes.size() - (l.code == 13 ? 2 : 1);
+                for (unsigned u = 0; u < frames.size(); ++u) {
+                    const unsigned n = u * frame + expanded_impulse_at(k, u);
+                    const bool heard = std::ranges::any_of(pcm, [n](const auto& x) { return std::abs(x[n]) > 1e-6; });
+                    CHECK(heard == (target != OarTarget::stereo || !low));
+                    if (target == l.target)
+                        for (auto c : l.routes[k].outputs)
+                            expected[c][n] = static_cast<float>(expanded_impulse(k) * gain * l.routes[k].weight);
+                }
+            }
+            if (target == l.target)
+                for (unsigned c = 0; c < pcm.size(); ++c)
+                    for (unsigned n = 0; n < 2 * frame; ++n) CHECK(std::abs(pcm[c][n] - expected[c][n]) < 1e-6);
+        }
+
+        // Isolate each source so a neighbouring impulse cannot mask a
+        // missing binaural response, including one of a pair of LFEs.
+        elements[0].headphones_rendering_mode = 1;
+        auto ears = OarRenderer::create({OarTarget::binaural, 48000, frame}, elements, d, "oar-direct");
+        CHECK(ears && ears->tail_samples() == 255);
+        auto single = frames.front();
+        auto& planes = single.elements[0].planes;
+        for (auto& plane : planes) std::ranges::fill(plane.samples, 0.0f);
+        for (unsigned i = 0; i < planes.size(); ++i) {
+            planes[i].samples = frames.front().elements[0].planes[i].samples;
+            std::vector<std::vector<float>> pcm;
+            CHECK(ears->render(single, pcm) == OarStatus::ok);
+            for (const auto& ear : pcm)
+                CHECK(std::ranges::any_of(ear, [](float x) { return std::abs(x) > 1e-4; }));
+            std::ranges::fill(planes[i].samples, 0.0f);
+            CHECK(ears->reset() == OarStatus::ok);
         }
     }
 }
@@ -830,6 +935,7 @@ int main() {
         test_rates_render();
         test_expanded_916_renders_to_its_loudspeakers();
         test_expanded_auxiliary_beds();
+        test_large_expanded_beds();
         test_expanded_auxiliary_mix();
 #ifdef OOA_TEST_EAR_RENDERER
         test_oar_against_libear();

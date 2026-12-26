@@ -653,7 +653,8 @@ inline Bytes expanded_layout_stream(unsigned expanded, unsigned substreams, unsi
     std::vector<unsigned> ids(listed.value_or(substreams));
     for (unsigned i = 0; i < ids.size(); ++i) ids[i] = i;
     Bytes bytes;
-    append(bytes, ia_sequence_header());
+    const unsigned profile = substreams + coupled > 18 ? 5 : 4; // Advanced-2 for the 24-channel system H.
+    append(bytes, ia_sequence_header(profile, profile));
     append(bytes, lpcm_codec_config(1, frame));
     ChannelLayer layer;
     layer.layout = 15;
