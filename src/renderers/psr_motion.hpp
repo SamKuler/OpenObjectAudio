@@ -14,6 +14,7 @@
 #endif
 
 #ifdef OOA_PSR_DISPATCH
+#include <atomic>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #else
@@ -186,7 +187,6 @@ class Motion {
             path.frames = frames;
             path.count = tracks * frames;
             // Only the worker-thread renderer enters this synchronous loop.
-            // Contiguous slices keep ray hints local and write disjoint powers.
             const auto limit = tracks > 1 ? workers.size() : single_path_workers;
             const auto slices = std::min({limit, lanes(), std::size_t(path.count / slice_size)});
             unsigned step = 2;
@@ -196,18 +196,36 @@ class Motion {
             const auto longest_pairs = (path.count / 2 + slices - 1) / slices;
             if (path.count % 4 == 0 && longest_pairs % 2 == 0) step = 4;
 #endif
-            auto run = [&](std::size_t i) noexcept {
-                auto& cache = workers[i];
-                // Split between sample pairs. Only the final slice can have a scalar tail.
-                const auto boundary = [&](std::size_t k) { return step * ((path.count / step) * k / slices); };
-                const auto first = boundary(i);
-                const auto end = (i + 1 == slices) ? path.count : boundary(i + 1);
+            const auto boundary = [&](std::size_t i) {
+                return i == slices ? path.count : step * ((path.count / step) * i / slices);
+            };
+            const auto solve = [&](Cache& cache, std::size_t first, std::size_t end) {
                 for (auto j = first; j < end; ++j) {
                     auto& entry = path.entries[j];
                     const auto* hit = cache.find(entry.key);
                     entry.power = hit ? *hit : cache.compute(layout, entry.key, [&](unsigned distance) -> const Key* {
                         return j + distance < end ? &path.entries[j + distance].key : nullptr;
                     });
+                }
+            };
+            std::array<std::atomic<unsigned>, std::tuple_size_v<decltype(workers)>> cursors{};
+            auto run = [&](std::size_t worker) noexcept {
+                auto& cache = workers[worker];
+                if (tracks == 1) return solve(cache, boundary(worker), boundary(worker + 1));
+
+                // Start on the same slice across windows to reuse ray hints.
+                // Early finishers can take unclaimed groups from slower slices.
+                // The counters assign disjoint ranges. spread joins all writes.
+                constexpr unsigned group = 4; // One quad or two pairs.
+                for (std::size_t n = 0; n < slices; ++n) {
+                    const auto i = (worker + n) % slices;
+                    const auto first = boundary(i), end = boundary(i + 1);
+                    auto& cursor = cursors[i];
+                    while (cursor.load(std::memory_order_relaxed) < end - first) {
+                        const auto j = first + cursor.fetch_add(group, std::memory_order_relaxed);
+                        if (j >= end) break;
+                        solve(cache, j, std::min(j + group, end));
+                    }
                 }
             };
             spread(slices, run);
