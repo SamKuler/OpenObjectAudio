@@ -340,7 +340,7 @@ void ajoc_controls() {
         state->set_bind_width(true);
         state->set_bind_anchors(true);
     }
-    const auto d = downmix.decode_downmix(bits, 2, true, 2048, true, true, schedule);
+    const auto d = downmix.decode_downmix(bits, 2, true, 2048, true, 1, schedule);
     const auto u = upmix.decode_upmix(bits, 2, true, 2048, true, true, &schedule);
     std::uint64_t tail;
     CHECK(bits.read(5, tail) && tail == 0b10101);
@@ -359,11 +359,27 @@ void ajoc_controls() {
 
     const auto reused = pack("1 0 001 000000 00 0 1 0 0 1 1 0 0 0 1 0 1 0 0 1 1 0");
     ooa::BitReader next(reused);
-    const auto dd = downmix.decode_downmix(next, 2, false, 2048, false, true, schedule);
+    const auto dd = downmix.decode_downmix(next, 2, false, 2048, false, 1, schedule);
     const auto uu = upmix.decode_upmix(next, 2, false, 2048, false, true, &schedule);
     CHECK(dd.size() == 2 && dd[1].width == d[1].width);
     CHECK(uu.size() == 2 && uu[1].width == u[1].width);
     CHECK(anchors(dd[1], .125, .5, 3.2) && anchors(uu[1], 1, 1, infinity));
+}
+
+void ajoc_static_prefix() {
+    // The second bed input and the dynamic point inherit -6 dB from
+    // the first bed input. Only the point carries position and zone data.
+    const auto packet = pack("1 0 001 000001 01 "
+                             "0 0 0 0 010100 0  0 0 0 11 0  0 0 0 11 111110 000000 1 0000 1 1 0  0 10101");
+    ooa::BitReader bits(packet);
+    OamdState downmix;
+    ooa::ac4::OamdSchedule schedule;
+    const auto d = downmix.decode_downmix(bits, 3, true, 2048, true, 2, schedule);
+    CHECK(d.size() == 3 && std::abs(d[0].gain - std::pow(10.0, -6.0 / 20)) < 1e-14);
+    CHECK(d[1].gain == d[0].gain && d[2].gain == d[0].gain);
+    CHECK(!d[0].elevation && !d[1].elevation && d[2].elevation && d[2].x == 1);
+    std::uint64_t next;
+    CHECK(bits.read(5, next) && next == 0b10101);
 }
 
 void levels_and_clock() {
@@ -470,6 +486,7 @@ int main() try {
     width_controls();
     anchor_controls();
     ajoc_controls();
+    ajoc_static_prefix();
     levels_and_clock();
     boundaries();
 } catch (std::string_view error) {

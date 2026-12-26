@@ -12,7 +12,7 @@ RATES = {
 }
 
 
-def _source(unit, index):
+def _source(unit, index, dmx_assignment_bits=1):
     # ac4_objects_cli.frame, ac4_ajoc_cli.frame and ac4_group_timing.packet
     # use one presentation, dynamic objects and short, explicit sizes.
     data = unit[4:]
@@ -28,8 +28,8 @@ def _source(unit, index):
     pos += 5 + 3*external
     start = pos
     if stream[pos] == '1':
-        # b_ajoc, b_lfe, b_static_dmx, optional dynamic downmix assignment.
-        pos += 3 + 5*(stream[pos+2] == '0')
+        # b_ajoc, b_lfe, b_static_dmx, optional downmix count and assignment.
+        pos += 3 + (4+dmx_assignment_bits)*(stream[pos+2] == '0')
         pos += 1 + 3*int(stream[pos])  # Common OAMD in the audio descriptor.
         pos += 4 + 4*(stream[pos:pos+4] == '1111') + 1
     else:
@@ -52,14 +52,14 @@ def _source(unit, index):
     return int(stream[18]), int(stream[25:28], 2), pres, oamd, descriptor, audio, payloads
 
 
-def fragment(unit, index, fraction, seq, *, order=None, cuts=None, next_seq=None):
+def fragment(unit, index, fraction, seq, *, order=None, cuts=None, next_seq=None, dmx_assignment_bits=1):
     """Return F AC40 packets for an ordinary object sync frame at RATES[index, fraction].
 
     order lists original substream indices in transmission order. cuts maps
     original indices to F-1 byte positions, repeated positions give empty slices.
     At a splice, next_seq selects the first nonzero counter after zero.
     """
-    sync, compat, pres, oamd, descriptor, audio, payloads = _source(unit, RATES[index, fraction])
+    sync, compat, pres, oamd, descriptor, audio, payloads = _source(unit, RATES[index, fraction], dmx_assignment_bits)
     count = len(payloads)
     if order is None:
         order = tuple(range(count))

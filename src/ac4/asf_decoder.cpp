@@ -232,7 +232,10 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     if (adaptive) {
         if (!audio.ajoc || audio.ajoc_static_downmix)
             return {"unsupported AC-4 coding (requires adaptive A-JOC downmix)"};
-        if (!audio.ajoc_downmix_dynamic_only)
+        // Full uses the Core signals as matrix inputs. Only a Core
+        // export needs every full-band input bound to a dynamic point.
+        if (!audio.ajoc_downmix_dynamic_only &&
+            (output == Output::ajoc_core || !audio.ajoc_downmix_static_count))
             return {"unsupported AC-4 A-JOC downmix assignment"};
         // Part 2 §5.7.2.1 explicitly rotates only the matrix inputs.
         // Above three signals the two possible metadata orders diverge.
@@ -290,7 +293,8 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
         return {"unsupported AC-4 presentation identity change"};
     std::vector<Lane> lanes;
     lanes.reserve(group.audio.size());
-    for (const auto& a : group.audio) lanes.push_back({a.substream_index, a.substream_version});
+    for (const auto& a : group.audio)
+        lanes.push_back({a.substream_index, a.substream_version, a.ajoc_downmix_static_count});
     const bool all_independent =
         std::all_of(group.audio.begin(), group.audio.end(), [](const auto& a) { return a.independent_mask != 0; });
     if (!fragments_) {
@@ -475,8 +479,11 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
         if ((adaptive || reconstructs(output)) && group.oamd_substream)
             group_timing = read_ajoc_group_timing(data.oamd, interval.samples, frame.iframe_global);
         if (adaptive) {
+            // §§6.2.3.4, 6.3.2.8.1. An explicit LFE and the leading
+            // bed/ISF objects carry basic properties only.
+            const unsigned first_dynamic = audio.lfe + audio.ajoc_downmix_static_count;
             auto updates = downmix_oamd_.decode_downmix(tail, count, independent, interval.samples,
-                                                        frame.iframe_global, audio.lfe, downmix, group_timing);
+                                                        frame.iframe_global, first_dynamic, downmix, group_timing);
             if (output == Output::ajoc_core) result.updates = std::move(updates);
         }
     } catch (std::string_view error) {

@@ -51,11 +51,11 @@ public:
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global,
                                                    std::optional<unsigned> lfe = std::nullopt);
-    // Consume the core portion, preserving its own predictors. Only the
-    // timing of this AU can be shared with the full reconstruction.
+    // The optional LFE and any bed/ISF inputs precede first_dynamic.
+    // Only the timing of this AU can be shared with the full reconstruction.
     [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,
-                                                          unsigned frame_samples, bool iframe_global, bool lfe_first,
-                                                          OamdSchedule& schedule,
+                                                          unsigned frame_samples, bool iframe_global,
+                                                          unsigned first_dynamic, OamdSchedule& schedule,
                                                           const std::optional<OamdSchedule>& group = std::nullopt);
     // Start at b_umx_timing in the full decode portion of audio_data_ajoc().
     [[nodiscard]] std::vector<ObjectUpdate> decode_upmix(BitReader& bits, unsigned objects,
@@ -68,7 +68,7 @@ private:
     enum class Source { separate, downmix, upmix };
     std::vector<ObjectUpdate> decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                            const OamdSchedule& schedule, Source source,
-                                           std::optional<unsigned> lfe);
+                                           std::optional<unsigned> lfe, unsigned first_dynamic = 0);
     std::vector<ObjectUpdate> previous_;
     bool bind_zones_{};
     bool bind_divergence_{};

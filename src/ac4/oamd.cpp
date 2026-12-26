@@ -243,7 +243,7 @@ struct Metadata {
             u.active = true;
         }
         if (!u.active || !dynamic) {
-            // §6.2.8.5 and table 99 DEFAULT also apply to LFE.
+            // §6.2.8.5 and table 99 DEFAULT also apply to LFE, beds and ISF.
             u.zone_mask = 0;
             u.elevation = u.snap = false;
             u.divergence = 0;
@@ -287,13 +287,12 @@ std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, 
 }
 
 std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,
-                                                    unsigned frame_samples, bool iframe_global, bool lfe_first,
+                                                    unsigned frame_samples, bool iframe_global, unsigned first_dynamic,
                                                     OamdSchedule& schedule,
                                                     const std::optional<OamdSchedule>& group) {
     Metadata md{bits};
     schedule = md.read() ? md.timing(frame_samples, iframe_global) : require_timing(group);
-    return decode_blocks(bits, objects, independent, schedule, Source::downmix,
-                         lfe_first ? std::optional{0u} : std::nullopt);
+    return decode_blocks(bits, objects, independent, schedule, Source::downmix, std::nullopt, first_dynamic);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned objects, bool independent,
@@ -315,7 +314,7 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
 
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, Source source,
-                                                   std::optional<unsigned> lfe) {
+                                                   std::optional<unsigned> lfe, unsigned first_dynamic) {
     Metadata md{bits, bind_zones_, bind_divergence_, bind_width_, bind_anchors_};
     const auto& times = schedule.times;
     const auto blocks = schedule.count;
@@ -330,9 +329,9 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
         state.signal_index = i;
         for (unsigned b = 0; b < blocks; ++b) {
             const auto index = b * objects + i;
-            // Part 2 §§6.2.8.3, 6.2.8.5. LFE carries basic properties
-            // and may supply a gain predictor, but has no render fields.
-            md.update(state, independent && !b, i ? &result[index - 1] : nullptr, i != lfe);
+            // Part 2 §§6.2.8.3–5. A non-dynamic signal can still provide
+            // the gain predictor for a following dynamic object.
+            md.update(state, independent && !b, i ? &result[index - 1] : nullptr, i >= first_dynamic && i != lfe);
             state.sample_offset = times[b].sample;
             state.ramp_samples = times[b].ramp;
             result[index] = state;

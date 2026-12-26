@@ -113,13 +113,14 @@ def program(mode, index=13, rate=48000, *, objects=6, compat=1, offsets=None, co
             for i, config in enumerate((0, 0, 1, 2, 3))]
 
 
-def mp4(packets, mode=3, start=None, *, objects=6, compat=1, edits=None, index=13, adaptive_inputs=None):
+def mp4(packets, mode=3, start=None, *, objects=6, compat=1, edits=None, index=13, adaptive_inputs=None,
+        object_flags=4):
     # Annex E.10–11. The core and A-JOC group independently describe
     # the downmix. Both object counts exclude a separately coded LFE.
     core = [(3, 2), (mode-3, 2)] if adaptive_inputs is None else [(2, 2)]
     group = [(3, 2)] if adaptive_inputs is None else [(2, 2), (adaptive_inputs-1, 4)]
     body = bits([(31, 5), (compat, 3), (0, 21)] + core + [(0, 1), (4, 3), (1, 8), (0, 3)]
-                + group + [(objects-1, 6), (4, 4), (0, 5)])
+                + group + [(objects-1, 6), (object_flags, 4), (0, 5)])
     dsi = dsi_v1(index, presentations=[bytes([1, len(body)]) + body])
     # Part 1 Table E.1. The media clock represents each AU exactly.
     # Movie edit durations use 48 kHz, media offsets use the track clock.

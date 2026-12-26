@@ -146,6 +146,7 @@ private:
     struct Lane {
         std::optional<unsigned> substream;
         unsigned version{};
+        std::uint8_t downmix_static_count{}; // Selects the Core OAMD prediction syntax.
         bool operator==(const Lane&) const = default;
     };
     struct Source {

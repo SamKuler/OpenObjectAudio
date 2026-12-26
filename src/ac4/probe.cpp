@@ -248,7 +248,7 @@ class Directory {
 
     // Part 2 tables 63–66. Count only fullband static objects. The two LFE
     // flags in a bed assignment are ignored for A-JOC per §6.3.2.10.8.2.
-    void ajoc_assignment(unsigned signals) {
+    unsigned ajoc_assignment(unsigned signals) {
         unsigned assigned{};
         if (read()) {
             assigned = isf();
@@ -267,9 +267,10 @@ class Directory {
             if (assigned > signals) throw "invalid AC-4 bed assignment count"sv;
             for (unsigned i = 0; i < assigned; ++i)
                 if (read(4) == 3) throw "reserved AC-4 bed assignment"sv;
-            return;
+            return assigned;
         }
         if (assigned > signals) throw "AC-4 static objects exceed A-JOC signals"sv;
+        return assigned;
     }
 
     void objects(Ac4Audio& a) {
@@ -281,7 +282,8 @@ class Directory {
             if (!a.ajoc_static_downmix) {
                 downmix = read(4) + 1;
                 a.ajoc_downmix_dynamic_only = read();
-                if (!a.ajoc_downmix_dynamic_only) ajoc_assignment(downmix);
+                if (!a.ajoc_downmix_dynamic_only)
+                    a.ajoc_downmix_static_count = static_cast<std::uint8_t>(ajoc_assignment(downmix));
             }
             if (read()) { // Bounded OAMD common data (§6.2.8.1).
                 if (!read()) (void)read(5);
@@ -539,7 +541,7 @@ class Directory {
         const auto syntax = [](const Ac4Audio& a) {
             return std::tie(a.sample_rate, a.substream_version, a.channel_mode, a.object_count, a.lfe,
                             a.dynamic_objects, a.ajoc, a.ajoc_downmix_count, a.ajoc_static_downmix,
-                            a.ajoc_dynamic_only, a.ajoc_downmix_dynamic_only);
+                            a.ajoc_dynamic_only, a.ajoc_downmix_dynamic_only, a.ajoc_downmix_static_count);
         };
         std::vector<Reference> refs(out.substreams.size());
         const auto bind = [&](std::optional<unsigned> i, Reference ref) {

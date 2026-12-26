@@ -10,6 +10,22 @@ from ac4_ajoc_cli import AjocFile, frame, mp4, transform_length
 import ac4_ajoc_wet_cli as qmf
 from ac4_rate_cli import TICKS
 from fixtures.ac4_adaptive import matrix, packet, position, program, timing
+from fixtures.ac4_hfr import fragment
+
+
+BED_50 = [(0, 2), (1, 1), (2, 3)]  # Table 63, L R C Ls Rs.
+ISF_4 = [(0, 1), (1, 1), (0, 3)]  # Table 61, M1 M2 M3 U1.
+
+
+def assigned_packet(m, lfe, seq, assignment, fixed, **options):
+    # §6.2.8.3. Only the dynamic suffix carries rendering fields. Mute
+    # the first bed/ISF object in Core metadata, then reuse its gain.
+    # Full must still feed its unscaled signal to the upmix matrix.
+    dmx = timing(7, (seq, 1)) + [(2, 3)] * lfe
+    dmx += [(2, 3)] * fixed if seq else [(4, 6)] + [(2, 3)] * (fixed-1)
+    for i in range(fixed, m):
+        dmx += [(6, 4)] if seq else position(i+2, 12)
+    return packet(m, lfe, seq, dmx_assignment=assignment, dmx=dmx, **options)
 
 
 @lru_cache(None)
@@ -49,8 +65,8 @@ def reference(m, lfe, index, wet):
 class AdaptiveCli(AjocFile):
     kind = 'ac4-ajoc-adaptive'
 
-    def check(self, m, lfe, *, wet=False, index=13, triple=False):
-        data = b''.join(program(m, lfe, wet=wet, index=index, triple=triple))
+    def check(self, m, lfe, *, wet=False, index=13, triple=False, units=None):
+        data = b''.join(units or program(m, lfe, wet=wet, index=index, triple=triple))
         report, pcm = self.run_file(data)
         width = m + 1 + lfe
         frames = 6144 if index == 13 else 3*TICKS[index]//5
@@ -66,6 +82,31 @@ class AdaptiveCli(AjocFile):
             self.assertEqual(len(row), frames)
             error, sample = max((abs(x-y), i) for i, (x, y) in enumerate(zip(actual[ch::width], row)))
             self.assertLess(error, max(4e-9, max(map(abs, row))*2**-23), f'signal {ch}, sample {sample}')
+
+    def test_assigned_core_inputs(self):
+        # The LFE and LFE2 bits in tables 64–65 do not add full-band signals.
+        standard = [(0, 3), (2, 2), (0b1000001111, 10)]
+        nonstandard = [(0, 3), (3, 2), (0x1003f, 17)]
+        explicit = [(0, 4), (2, 3), (0, 4), (1, 4), (2, 4)]
+        for m, fixed, assignment, lfe, wet, index in (
+                (5, 5, BED_50, False, False, 13), (6, 5, BED_50, True, True, 3),
+                (4, 4, ISF_4, True, True, 11), (5, 4, ISF_4, False, False, 13),
+                (6, 5, standard, True, False, 13), (5, 5, nonstandard, False, True, 13),
+                (5, 3, explicit, True, False, 13)):
+            with self.subTest(m=m, assignment=assignment, lfe=lfe):
+                units = [assigned_packet(m, lfe, seq, assignment, fixed, wet=wet, index=index)
+                         for seq in range(3)]
+                self.check(m, lfe, wet=wet, index=index, units=units)
+
+    def test_movie_signals_describe_the_upmix(self):
+        units = [assigned_packet(5, True, seq, ISF_4, 4) for seq in range(3)]
+        reference = self.run_file(b''.join(units))
+        for start in (None, 2**35):
+            data = mp4(units, mode=4, start=start, adaptive_inputs=5)
+            self.assertEqual(self.run_file(data, '--coded-stream', '1'), reference)
+        for flags in (0, 8, 6):
+            data = mp4(units, mode=4, adaptive_inputs=5, object_flags=flags)
+            self.run_file(data, '--coded-stream', '1', reject=True)
 
     def test_input_order_and_lfe(self):
         for m in range(1, 17):
@@ -136,6 +177,63 @@ class AdaptiveCli(AjocFile):
 
 
 class AdaptiveHost(unittest.TestCase):
+    def test_core_assignment_and_dynamic_history(self):
+        # The group supplies five full-band inputs in both cases. Moving
+        # the static boundary changes only the Core OAMD syntax.
+        plain = program(5, True, index=3, wet=True)
+        with library.ac4_reader(ajoc='adaptive') as reader:
+            reference = list(reader.decode(plain))
+        for assignment, fixed in ((BED_50, 5), (ISF_4, 4)):
+            units = [assigned_packet(5, True, seq, assignment, fixed, index=3, wet=True)
+                     for seq in range(3)]
+            with self.subTest(fixed=fixed), library.ac4_reader(ajoc='adaptive', hfr=True) as reader:
+                blocks = list(reader.decode(units))
+                self.assertEqual([b.object_updates for b in blocks], [b.object_updates for b in reference])
+                self.assertEqual([b.pcm.tobytes() for b in blocks], [b.pcm.tobytes() for b in reference])
+                self.assertEqual([(u.signal_index, u.sample_offset, u.ramp_samples)
+                                  for u in blocks[1].object_updates], [(i, 39, 512) for i in range(7)])
+                self.assertEqual([u.x for u in blocks[1].object_updates[1:]], [(62-i)/62 for i in range(6)])
+                self.assertTrue(all(any(blocks[0].pcm[i::7]) for i in range(7)))
+                # HFR uses the clock of the first transmission in each unit.
+                parts = [part for seq, unit in enumerate(units)
+                         for part in fragment(unit, 11, 4, 4*seq,
+                                              dmx_assignment_bits=sum(width for _, width in assignment))]
+                reader.reset()
+                split = list(reader.decode(parts))
+                self.assertEqual([b.object_updates for b in split], [b.object_updates for b in blocks])
+                self.assertEqual([b.pcm.tobytes() for b in split], [b.pcm.tobytes() for b in blocks])
+            with library.ac4_reader(ajoc='adaptive_core', qin_order=True) as reader:
+                with self.assertRaises(ooa.Error) as failure:
+                    reader.push(units[0])
+                self.assertEqual(failure.exception.status_name, 'unsupported')
+
+    def test_core_assignment_change_requires_independent_audio(self):
+        start = assigned_packet(5, False, 0, BED_50, 5)
+        changed = assigned_packet(5, False, 1, ISF_4, 4)
+        with library.ac4_reader(ajoc='adaptive') as reader:
+            self.assertEqual(reader.push(start), (len(start), None))
+            with self.assertRaises(ooa.Error) as failure:
+                reader.push(changed)
+            self.assertEqual(failure.exception.status_name, 'unsupported')
+            self.assertEqual(failure.exception.diagnostic['byte'], len(start))
+            reader.reset()
+            block, = reader.decode([assigned_packet(5, False, 0, ISF_4, 4)])
+            self.assertEqual((block.channels, block.frames), (6, 2048))
+
+        # Even the unfragmented width and the physical slot agree here.
+        # A different number of static inputs changes the audio syntax.
+        def parts(assignment, fixed):
+            unit = assigned_packet(5, False, 0, assignment, fixed, index=3)
+            return fragment(unit, 11, 4, 0, dmx_assignment_bits=sum(n for _, n in assignment))
+        first = parts(BED_50, 5)[0]
+        second = parts(ISF_4, 4)[1]
+        with library.ac4_reader(ajoc='adaptive', hfr=True) as reader:
+            self.assertEqual(reader.push(first), (len(first), None))
+            with self.assertRaises(ooa.Error) as failure:
+                reader.push(second)
+            self.assertEqual(failure.exception.status_name, 'corrupt')
+            self.assertEqual(failure.exception.diagnostic['byte'], 0)
+
     def test_bound_outputs_and_clock(self):
         for index in range(14):
             with self.subTest(index=index), library.ac4_reader(ajoc='adaptive') as reader:

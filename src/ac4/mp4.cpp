@@ -354,14 +354,15 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
             const auto& s = g.substreams[k];
             if ((config.sample_rate << s.rate_shift) != audio.sample_rate)
                 return {.error = "AC-4 substream sampling rate disagrees with dac4"};
-            // ac4_substream_info_obj with b_dynamic_objects=1 carries only
-            // dynamic objects, so E.11.1 must not add beds or ISF.
+            // Table E.15 describes the A-JOC upmix, independently of
+            // any bed or ISF assignment in the adaptive downmix.
             const bool direct = !audio.channel_mode && !audio.ajoc;
             if (g.present != audio.substream_index.has_value() || g.hsf != audio.hsf_substream.has_value() ||
                 g.channels != audio.channel_mode.has_value() || s.ajoc != audio.ajoc ||
                 (s.ajoc && (s.static_downmix != audio.ajoc_static_downmix ||
                             s.upmix != audio.object_count - audio.lfe ||
-                            (!s.static_downmix && s.downmix != audio.ajoc_downmix_count - audio.lfe))) ||
+                            (!s.static_downmix && s.downmix != audio.ajoc_downmix_count - audio.lfe) ||
+                            (audio.ajoc_dynamic_only && (!s.dynamic || s.bed || s.isf)))) ||
                 (direct && (s.dynamic != audio.dynamic_objects || (s.dynamic && (s.bed || s.isf)))))
                 return {.error = "AC-4 substream coding disagrees with dac4"};
         }
