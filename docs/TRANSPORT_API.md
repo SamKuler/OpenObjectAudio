@@ -422,7 +422,7 @@ python3 tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_host_f
 - 将相同 AU 按每包 960 刻度写入 90 kHz 分片 MP4，FFprobe 读取的包摘要、PTS 和时长均与载波吻合。FFmpeg 解出的 12 个 AU 的 PCM 摘要与起止时间也吻合。
 - 从第二组 Pa 之前 7 个字节重新启动软件接收器，按新起点计时。两次均重新找到前导，FFmpeg 从恢复的裸流解出共 6 个 AU、6,144 个 PCM 帧，时间与样本一致。
 
-OOA 另用[自写波形](../tests/fixtures/dts_xll_standalone.hpp)核对全部 111,616 个 XLL 声道样本，包括起播等待、切换流 ID 的静音与淡入、并行矩阵。这三类输入的 17 个 AU 仍缺外部解码对照。
+OOA 另用[自写波形](../tests/fixtures/dts_xll_standalone.hpp)核对全部 111,616 个 XLL 声道样本，包括起播等待、切换流 ID 的静音与淡入、并行矩阵。这三类输入的 17 个 AU 另有 [Karbon 逐帧对照](formats/dts-transport-reference.md#独立-exss-的-karbon-解码对照)，完整流的外部解码验证仍待补齐。
 
 **LBR 的续帧与延长帧。** 常规时长覆盖八种采样率的立体声和逐帧改变增益的 48 kHz 5.1。FFmpeg 直接解码逐帧带同步字的一组，54 个 AU 的 PCM 起止时间均吻合。另一组交替使用仅带同步字和省略同步字的续帧。OOA 对两组的输出逐字节一致。与 FFmpeg 逐 AU、逐声道比较，132 组信噪比为 30.07 至 57.55 dB。
 

@@ -50,6 +50,26 @@
 
 复现时按[软件接收测试](../TRANSPORT_API.md#复现软件接收)准备三个接收器源文件、Media3 1.11.1、Guava 和 Android SDK Platform 36，运行带 `--android-jar` 与 `--ffprobe` 的命令。报告中 `dtse` 下的 `media3_inherited_intervals`、`media3_resumed_aus` 和 `media3_cold_unconfigured_aus` 分别对应续帧间隔、跳转恢复和冷启动时缺少格式的 AU。
 
+## 独立 ExSS 的 Karbon 解码对照
+
+复用[软件接收测试](../../tests/transport_receiver.py)的自写信号与 `transmit`、`receive`，先核对 Type IV profile 0 的 Pa 时间和恢复的 AU 字节。将每条流的 AU 顺序拼接，由 [Karbon Audio 0.3.9 的 ExssParser](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_exss.rs#L79-L159) 重新分帧，按资产偏移调用 [LBR](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_lbr.rs#L319-L340) 或 [XLL](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_xll.rs#L94-L131) 的 `parse` 和 `filter`。每条流保留解码历史，按扬声器编号对齐原始 PCM。拒绝和等待均单列，跳过播放器的错误掩蔽。范围限于软件解码组件，DTS-UHD 多突发控制字和设备时序另测。
+
+**LBR。** 24 条流共 144 个 AU，双通道载波合计 9,437,184 字节。9 条逐帧带 LBR 同步字的常规流全部解出，覆盖八种采样率的立体声和逐帧改变幅度的 48 kHz 5.1。另 9 条常规流各有两个续帧省略 LBR 同步字，这 18 个 AU 均被拒绝，其余 36 个返回 PCM。6 条延长流的首帧均因[带宽码](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_lbr.rs#L488-L493) `0x04` 或 `0x0c` 被拒绝，36 个 AU 均无输出。
+
+信噪比只统计连续解出的 9 条流，共 54 个 AU、393,216 个声道样本。从样本 0 起按原增益和时间逐 AU、逐声道计算，OOA 相对 Karbon 的 132 组结果为 30.07 至 57.51 dB。全频声道使用[直接余弦逆变换与重叠相加](../../tests/fixtures/dts_lbr_tonal_reference.py)，输入为[各声道独有的音调](../../tests/dts_express.py#L60-L75)。下表给出全频声道相对 Karbon 的最低值，单位为 dB。后三列在直接计算中分别代入 Karbon 的参数。
+
+| 每帧样本数 | AU × 声道 | OOA 对 Karbon | 只换幅度表 | 只换合成窗 | 两者都换 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 24 | 30.07 | 30.27 | 59.40 | 106.64 |
+| 2,048 | 36 | 36.40 | 36.81 | 59.40 | 106.08 |
+| 4,096 | 66 | 42.82 | 43.61 | 56.86 | 106.69 |
+
+主要差异来自合成窗。OOA 采用 [TS 102 114 V1.6.1 表 9-41、9-51](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=191) 的幅度和长窗，短窗按库的半样本约定计算，直接复算最低约 145 dB。设 `N` 为每帧样本数除以 32，`L` 为表 9-41 的级别（[测试幅度码](../../tests/transport_receiver.py#L217-L231)加 2）。对这些全带宽音调，换用 [Karbon 的窗和尺度](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_lbr.rs#L537-L544)时取 `LONG_WINDOW[128*j/N]`，换算到同一逆变换的[幅度](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_lbr_tonal.rs#L68-L76)为 `256*sqrt(128/N)*QUANT_AMP[L+log2(N/32)-2]`。Karbon 与 FFmpeg 9.1 的全频声道最低 135.65 dB。Karbon 的[幅度表和窗表来自 FFmpeg](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/crates/karbon-audio-lgpl/src/dts/lbr_tables.rs#L468-L540)，这项吻合只能交叉核对实现。
+
+**低频。** 上面 393,216 个样本中，24,576 个来自 48 kHz 5.1 的 LFE。按相同 ADPCM 码字做 64 倍插值，用 SciPy [复算 OOA 的椭圆滤波器](../../src/dts/lbr_lfe.cpp#L8-L12)，逐 AU 最低 152.62 dB。相对 Karbon，六帧总信噪比为 57.34 dB。在双精度模型中，只换[增益](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_lbr.rs#L563)为 59.18 dB，只换[五节滤波系数](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/crates/karbon-audio-lgpl/src/dts/lbr_tables.rs#L936-L943)为 63.71 dB，两者都换为 72.58 dB。再按 [Karbon 的单精度运算顺序](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_lbr_lfe.rs#L47-L96)递推，逐点相同。
+
+**XLL。** [起播等待、流 ID 切换和并行矩阵](../../tests/transport_receiver.py#L137-L156)按载波配置累计 17 个 AU。按 `filter(None, false, …)` 读取[源声道](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_xll_filter.rs#L77-L104)，其中 4 个 AU 与 OOA 和母带逐点相同，共 15,360 个声道样本。切换流的 AU 1、2（从零计）另有 8,192 个样本与静音、淡入前的原始斜坡相同。其余 11 个中，6 个[非分层矩阵](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_xll_chset.rs#L212-L218)和长度分别为 8、4 字节的两个 XLL 片段被拒绝，3 个报告等待。完整的起播、切换和并行矩阵输出仍需外部对照。
+
 ## 预取流的物理边界
 
 48 和 192 kHz 两条合成流各含 8 个 AU，每条分别跑四种载波配置。停送恢复后，MediaInfoLib 26.12 的同步步骤累计识别出 **64 个物理 AU**，含 32 个预测帧。同一库的完整裸流解析器报告 24 个块。两项结果来自同一批压缩字节，分别记为 `sync_aus` 和 `mediainfo_blocks`。
