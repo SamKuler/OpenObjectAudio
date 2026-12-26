@@ -127,7 +127,8 @@ inline Vector direction(double azimuth_deg, double elevation_deg) noexcept {
     return {std::cos(e) * std::cos(a), std::cos(e) * std::sin(a), std::sin(e)};
 }
 
-constexpr Vector cross(Vector a, Vector b) noexcept {
+template<class T>
+constexpr Ray<T> cross(Ray<T> a, Ray<T> b) noexcept {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
 

@@ -57,9 +57,31 @@ inline const auto bearings = [] {
     return points;
 }();
 
+template<class T>
+struct Trig { T sine, cosine; };
+
+template<class T>
+inline Trig<T> trig(T degrees) noexcept {
+    const T a = degrees * std::numbers::pi / 180;
+    if constexpr (std::is_same_v<T, double>) return {std::sin(a), std::cos(a)};
+    else {
+        Trig<T> out{};
+        for (unsigned i = 0; i < lanes<T>; ++i) {
+            out.sine[i] = std::sin(a[i]);
+            out.cosine[i] = std::cos(a[i]);
+        }
+        return out;
+    }
+}
+
 // Each longitude and both polar orientations share the same local
 // cap coordinates. Rotate these offsets into each tangent frame.
+template<class T>
 struct CapGrid {
+    // Elevation stays fixed while the grid sweeps all longitudes.
+    Trig<T> latitude;
+    T turn_sign;
+    bool pole{};
     struct Ring {
         double z, share;
         std::array<std::array<double, 2>, bearings.size()> offsets;
@@ -67,7 +89,9 @@ struct CapGrid {
     std::array<Ring, 360 / ring_degrees> rings;
     unsigned count{};
 
-    explicit CapGrid(double aperture) noexcept {
+    CapGrid(T elevation, double aperture) noexcept
+        : latitude(trig(elevation)), turn_sign(elevation < T{} ? broadcast<T>(1.) : broadcast<T>(-1.)) {
+        if constexpr (std::is_same_v<T, double>) pole = std::abs(elevation) == 90.;
         const double sine = std::sin(aperture * std::numbers::pi / 720);
         const double depth = 2 * sine * sine;
         // A partial final ring uses its own equal-area midpoint.
@@ -86,57 +110,36 @@ struct CapGrid {
 
     // The local grid turns with longitude at the poles. The second
     // grid rotates by -sign(el)*az towards a fixed orientation there.
-    template<class T>
     struct Basis {
         Ray<T> p, east, north, rotated, tangent;
     };
 
-    static Basis<double> basis(double az, double el) noexcept {
-        const Vector p = direction(az, el);
-        const double angle = az * std::numbers::pi / 180;
-        const double c = std::cos(angle), s = std::sin(angle);
-        const Vector east{-s, c, 0};
-        const Vector north = cross(p, east);
-        const double turn = el < 0 ? s : -s;
-        const Vector rotated{c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z};
+    Basis basis(T az) const noexcept {
+        const auto [s, c] = trig(az);
+        const auto [z, radius] = latitude;
+        const Ray<T> p{radius * c, radius * s, z};
+        const Ray<T> east{-s, c, T{}};
+        const auto north = cross(p, east);
+        const T turn = turn_sign * s;
+        const Ray<T> rotated{c * east.x + turn * north.x, c * east.y + turn * north.y, turn * north.z};
         return {p, east, north, rotated, cross(p, rotated)};
     }
 
-#ifdef OOA_PSR_PAIRED
-    template<class T>
-    static Basis<T> basis(T az, T el) noexcept {
-        const auto zip = [](auto... b) {
-            return Basis<T>{pack<T>(b.p...), pack<T>(b.east...), pack<T>(b.north...),
-                            pack<T>(b.rotated...), pack<T>(b.tangent...)};
-        };
-        return [&]<std::size_t... I>(std::index_sequence<I...>) {
-            return zip(basis(az[I], el[I])...);
-        }(std::make_index_sequence<lanes<T>>{});
-    }
-#endif
-
-    static double coordinate(double x, double y, double z, double axis, double tangent, double normal) noexcept {
-#ifdef FP_FAST_FMA
-        return std::fma(y, normal, std::fma(z, axis, x * tangent));
-#else
-        return z * axis + x * tangent + y * normal;
-#endif
-    }
-
-#ifdef OOA_PSR_PAIRED
-    template<class T>
     static T coordinate(double x, double y, double z, T axis, T tangent, T normal) noexcept {
 #ifdef FP_FAST_FMA
-        return __builtin_elementwise_fma(T(y), normal, __builtin_elementwise_fma(T(z), axis, x * tangent));
+        if constexpr (std::is_same_v<T, double>)
+            return std::fma(y, normal, std::fma(z, axis, x * tangent));
+#ifdef OOA_PSR_PAIRED
+        else
+            return __builtin_elementwise_fma(T(y), normal, __builtin_elementwise_fma(T(z), axis, x * tangent));
+#endif
 #else
         return z * axis + x * tangent + y * normal;
 #endif
     }
-#endif
 
-    template<class T>
-    RayHint* samples(T az, T el, double weight, RayHint* hint, auto visit) const noexcept {
-        const auto [p, east, north, rotated, tangent] = basis(az, el);
+    RayHint* samples(T az, double weight, RayHint* hint, auto visit) const noexcept {
+        const auto [p, east, north, rotated, tangent] = basis(az);
         const auto grid = [this, p, weight, visit](Ray<T> u, Ray<T> v, T fraction, RayHint* cursor) {
             if constexpr (std::is_same_v<T, double>) {
                 if (fraction == 0) return cursor;
@@ -167,7 +170,7 @@ struct CapGrid {
         // At the pole only one orientation contributes. This also
         // fixes the size of the full-sphere grid independently of libm.
         if constexpr (std::is_same_v<T, double>) {
-            if (std::abs(el) == 90.) return grid(rotated, tangent, 1., hint);
+            if (pole) return grid(rotated, tangent, 1., hint);
         }
         const T polar = p.z * p.z;
         hint = grid(east, north, 1 - polar, hint);
@@ -405,7 +408,7 @@ struct Sphere {
 
     explicit Sphere(std::optional<PsrLayout> target) noexcept : layout(target) {
         unsigned i = 0;
-        CapGrid(360).samples(0., 90., 1., nullptr, [&](Vector p, double, RayHint*) {
+        CapGrid(90., 360).samples(0., 1., nullptr, [&](Vector p, double, RayHint*) {
             auto& node = nodes[i++];
             const auto store = [&](auto gains) {
                 for (unsigned k = 0; k < gains.size(); ++k) {
@@ -484,7 +487,7 @@ inline void finish(std::optional<PsrLayout> layout, Sum& sum, const Sum& half, d
         scratch->sphere->add(sum, full);
     } else if constexpr (std::is_same_v<Sum, Accumulator>) {
         if (full > 0)
-            CapGrid(360).samples(0., 90., full, nullptr, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
+            CapGrid(90., 360).samples(0., full, nullptr, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
     }
     for (unsigned i = 0; i < sum.power.size(); ++i) {
         const unsigned partner = i == 2 || i == 3 ? i : (i ^ 1); // Keep centre and LFE.
@@ -497,23 +500,9 @@ inline void finish(std::optional<PsrLayout> layout, Sum& sum, const Sum& half, d
 // and fixed grids each span at most one complete turn.
 template<class T>
 struct MeridianGrid {
-    struct Trig { T sine, cosine; };
-    struct Latitude { Trig angle; double weight; };
+    struct Latitude { Trig<T> angle; double weight; };
     std::array<Latitude, ExtentScratch::rectangle> rows;
     unsigned count{};
-
-    static Trig trig(T degrees) noexcept {
-        const T a = degrees * std::numbers::pi / 180;
-        if constexpr (std::is_same_v<T, double>) return {std::sin(a), std::cos(a)};
-        else {
-            Trig out{};
-            for (unsigned i = 0; i < lanes<T>; ++i) {
-                out.sine[i] = std::sin(a[i]);
-                out.cosine[i] = std::cos(a[i]);
-            }
-            return out;
-        }
-    }
 
     MeridianGrid(T el, double height) noexcept {
         spread_axis(el, height, false, [&](T e, double weight, bool) {
@@ -542,13 +531,13 @@ inline void sweep_grid(T az, T el, PointSpread spread, double aperture, double f
         spread_axis(az, spread.first, true, [&](T longitude, double weight, bool reflect) {
             if (reflect && reuse) return;
             const auto visit = accumulate(reflect ? half : sum);
-            if constexpr (std::is_same_v<Grid, CapGrid>)
-                hint = grid.samples(longitude, el, (1 - full) * weight, hint, visit);
+            if constexpr (std::is_same_v<Grid, CapGrid<T>>)
+                hint = grid.samples(longitude, (1 - full) * weight, hint, visit);
             else
                 hint = grid.samples(longitude, weight, hint, visit);
         });
     };
-    if (aperture > 0) sweep(CapGrid(aperture));
+    if (aperture > 0) sweep(CapGrid(el, aperture));
     else sweep(MeridianGrid(el, spread.second));
 }
 
