@@ -65,7 +65,7 @@ void AceStream::remember(const DtsUhdFrame& header) {
     pending_bytes = static_cast<uint32_t>(header.frame_bytes);
     pending_gain = decoder.format().object_gain;
     pending_rem = decoder.format().rem;
-    pending_smoothing = decoder.format().smoothing_code;
+    pending_smoothing = decoder.format().smoothing_code.value_or(0);
     pending_static = decoder.format().static_metadata;
     info.sync_frame = header.sync_frame;
     const auto& stats = decoder.allocation_stats();

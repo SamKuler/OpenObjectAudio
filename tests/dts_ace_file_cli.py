@@ -169,9 +169,9 @@ class AceFileTests(unittest.TestCase):
         subprocess.check_output([cli, "streams", "decode", "dts-ace", self.raw, reference])
         expected = list(struct.unpack("<4096f", reference.read_bytes()))
         cuts = [(4095, 1), (2046, 5), (1023, 2), (0, 1)]
-        for activity, mask, name in ((8, 0x20, "lfe"), (0x1000, 0x10000, "lfe2")):
+        for activity, mask, name, default in ((8, 0x20, "lfe", "0"), (0x1000, 0x10000, "lfe2", "10")):
             with self.subTest(role=name):
-                units = ace.lfe_only(activity, rem=True)
+                units = ace.lfe_only(activity, rem_smoothing=(f"11{22:05b}", default))
                 movie, positions = mp4(track(units, mask), fragmented=True, fragment_size=2)
                 self.movie.write_bytes(movie)
                 # A matrix with zero input rows needs no row-order declaration.

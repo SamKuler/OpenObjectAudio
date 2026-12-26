@@ -143,15 +143,17 @@ def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0'
     return wrap(audio, b'' if predicted else metadata)
 
 
-def lfe_only(mask=8, *, rate=48000, rem=False):
+def lfe_only(mask=8, *, rate=48000, rem_smoothing=(None, None)):
     """Two sync/prediction pairs, with low-rate quantizer indices +1 then -2."""
     # Table 9-17 code 10: one LFE stream with one channel, no mono/stereo.
     header = '1101' + str(int(rate == 48000)) + '000' + '11111110' + '10' + '000'
-    # Table 7-36: no sharing bit or input rows. One unsigned stereo
-    # destination, extend to supersets, explicit smoothing code 22.
-    metadata = '10' + '0000' + f'{2:012b}' + '1' + f'11{22:05b}' if rem else '00'
     units = []
-    for index, width, bandwidth, code in ((14, 16, '1', 2), (15, 32, '00111', 3)):
+    headers = ((14, 16, '1', 2), (15, 32, '00111', 3))
+    for i, (index, width, bandwidth, code) in enumerate(headers):
+        # Table 7-36: no sharing bit or input rows. One unsigned stereo
+        # destination, extend to supersets, then the Table 5-3 update bits.
+        smoothing = rem_smoothing[i]
+        metadata = '00' if smoothing is None else '10' + '0000' + f'{2:012b}' + '1' + smoothing
         layout = b'\x01' + pack('00000' + f'{index:04b}{mask:0{width}b}' + metadata)
         payload = pack('0' * 9 + '111' + f'{code:08b}' * 16)
         length = f'{len(payload):05b}'
@@ -844,9 +846,15 @@ def check_lfe_only(tool):
             if decode(tool, b''.join(units[2:]))[1] != pcm[2 * N:]:
                 raise AssertionError('absolute LFE samples depend on data before sync')
 
-    data = b''.join(lfe_only(rem=True))
-    if any((r['rem_matrix_count'], r['smoothing_code']) != (1, 22) for r in inspect(tool, data)):
-        raise AssertionError('incorrect zero-row LFE matrix')
+    # Prediction inherits the last sync header. An absent parameter and
+    # a predefined lambda both lack a code, distinct from explicit zero.
+    for declared, default in ((22, '0'), (0, '10')):
+        units = lfe_only(rem_smoothing=(f'11{declared:05b}', default))
+        rows = inspect(tool, b''.join(units))
+        if [(r['rem_matrix_count'], r['smoothing_code']) for r in rows] != [(1, declared)] * 2 + [(1, None)] * 2:
+            raise AssertionError(rows)
+    # An explicit update still needs five bits. Only two remain in this byte.
+    inspect(tool, lfe_only(rem_smoothing=('11', None))[0], reject=True)
     for mask in (0, 1, 0x1008):
         decode(tool, lfe_only(mask)[0], reject=True)
     decode(tool, lfe_only()[0], source_order='LFE2', reject=True)

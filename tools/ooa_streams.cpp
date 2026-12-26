@@ -2221,9 +2221,12 @@ void inspect_ace(Input& input, std::optional<std::string_view> source) try {
         std::cout << R"(],"uhd_static_metadata":[)";
         if (previous.static_metadata) print_uhd_static_metadata(*previous.static_metadata);
         std::cout << ']';
-        if (previous.rem)
+        if (previous.rem) {
             std::cout << R"(,"rem_matrix_count":)" << previous.rem->matrices.size()
-                      << R"(,"smoothing_code":)" << previous.smoothing_code;
+                      << R"(,"smoothing_code":)";
+            if (previous.smoothing_code) std::cout << *previous.smoothing_code;
+            else std::cout << "null";
+        }
         if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout, order);
         std::cout << "}\n";
         input.advance(frame.frame_bytes);

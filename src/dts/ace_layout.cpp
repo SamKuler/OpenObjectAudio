@@ -33,15 +33,16 @@ struct Header {
         if (!validate_layout(layout, LayoutPurpose::source_description))
             throw "unsupported_ace_speaker"sv;
         if (rem) {
-            // §7.8.11.23 names a default lambda without specifying a value.
-            if (!smoothing_code) throw "unsupported_ace_rendering_exception"sv;
+            // §7.8.11.23 leaves the default lambda unspecified. Table 7-36
+            // excludes LFE, so a zero-row matrix has no coefficients to smooth.
+            if (fmt.full_band_channels() && !smoothing_code) throw "unsupported_ace_rendering_exception"sv;
             for (const auto& matrix : rem->matrices)
                 if (!validate_layout(matrix.layout, LayoutPurpose::source_description))
                     throw "unsupported_ace_speaker"sv;
         }
         fmt.object_gain = uhd_gain(gain, "invalid_ace_object_gain"sv);
         fmt.rem = std::move(rem);
-        fmt.smoothing_code = smoothing_code.value_or(0);
+        fmt.smoothing_code = smoothing_code;
         fmt.static_metadata = std::move(parameters);
         return std::move(layout);
     }
