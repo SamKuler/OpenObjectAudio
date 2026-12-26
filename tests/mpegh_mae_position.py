@@ -126,6 +126,28 @@ class PositionHost(unittest.TestCase):
                         history[slot] = target
                     self.assertEqual(block.object_updates, tuple(expected))
 
+    def test_groups_keep_global_signal_offsets_through_trim(self):
+        cfg, first, second = oam.grouped(bed=True)
+        # The MAE directory lists the singleton first. Its signal ID
+        # follows the two bed channels and the two other objects.
+        scene = mae.scene([mae.group(24, (4,), position=True), mae.BED,
+                           mae.group(77, (2, 3), position=True)], maximum=4)
+        with position_reader() as reader:
+            reader.push(packet(1, cfg))
+            reader.push(packet(3, scene))
+            reader.select(controls=[Control(24, position=USER), Control(77, position=AUTHORED)])
+            reader.push(packet(17, b'\xa4\0'))
+            hidden = reader.push(packet(2, first))[1]
+            self.assertEqual(hidden.frames, 0)
+            reader.select(controls=[Control(77, on=False)])
+            kept = reader.push(packet(2, second))[1]
+        self.assertEqual((kept.start_sample, kept.frames), (0, N))
+        self.assertEqual([i for i in range(5) if any(kept.pcm[i::5])], [0, 1, 4])
+        self.assertEqual([coords(u.first) for u in kept.object_updates[:3]],
+                         [(-15, -6, 2), (45, -6, 2), (-45, 6, .5)])
+        self.assertEqual([coords(u.last) for u in kept.object_updates[:3]],
+                         [(30, 0, 1), (-30, 0, 1), (30, 0, 1)])
+
     def test_pole_reflection_and_wrap(self):
         # ±168° ±15° crosses the azimuth seam. ±84° ±15° crosses each pole.
         groups = [mae.group(77, (0,), position=True), mae.group(24, (1,), position=True)]

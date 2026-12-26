@@ -136,6 +136,8 @@ int main(void) {
     printf(",\"mpegh_fd_oam_reuse\":%s", reuse_oam ? "true" : "false");
     printf(",\"adm_object_controls\":%s", api.abi_minor >= 117 &&
         supports(&api, OOA_CAP_ADM_READ, OOA_ADM_OBJECT_CONTROLS) ? "true" : "false");
+    printf(",\"mpegh_fd_oam_groups\":%s", api.abi_minor >= 117 &&
+        supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_GROUPS) ? "true" : "false");
     const _Bool priority_oam = api.abi_minor >= 115 &&
         supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PRIORITY);
     printf(",\"mpegh_fd_oam_priority\":%s", priority_oam ? "true" : "false");

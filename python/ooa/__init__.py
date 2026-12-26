@@ -105,6 +105,7 @@ MPEGH_FD_OAM_REUSE = 8192
 MPEGH_FD_BED_22_2_INDEXED = 16384
 MPEGH_FD_EARCON = 32768
 MPEGH_FD_OAM_PRIORITY = 65536
+MPEGH_FD_OAM_GROUPS = 131072
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
@@ -646,6 +647,11 @@ class Library:
         return self.abi >= (1, 112) and bool(self._capability(
             FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_REUSE).supported)
 
+    def can_decode_mpegh_oam_groups(self) -> bool:
+        """Whether multiple object groups can have independent OAM update periods."""
+        return self.abi >= (1, 117) and bool(self._capability(
+            FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_GROUPS).supported)
+
     def can_decode_mpegh_oam_priority(self) -> bool:
         """Whether the MPEG-H FD object reader accepts dynamic priority while retaining all objects."""
         return self.abi >= (1, 115) and bool(self._capability(
@@ -1163,6 +1169,7 @@ class Library:
                 "mpegh_fd_bed_22_2": self.can_decode_mpegh_bed_22_2(),
                 "mpegh_fd_oam_reuse": self.can_reuse_mpegh_oam(),
                 "mpegh_fd_oam_priority": self.can_decode_mpegh_oam_priority(),
+                "mpegh_fd_oam_groups": self.can_decode_mpegh_oam_groups(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),

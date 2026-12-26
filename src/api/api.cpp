@@ -32,7 +32,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
           (q.required_flags == OOA_ADM_XML_GZIP || q.required_flags == OOA_ADM_OBJECT_CONTROLS)) &&
         !(q.feature == OOA_CAP_AC4_DIRECT_LFE && q.required_flags == OOA_AC4_DIRECT_DUAL_LFE) &&
         !(q.feature == OOA_CAP_MPEGH_FD_OBJECTS &&
-          (q.required_flags == OOA_MPEGH_FD_OAM_REUSE || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY)) &&
+          (q.required_flags == OOA_MPEGH_FD_OAM_REUSE || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY ||
+           q.required_flags == OOA_MPEGH_FD_OAM_GROUPS)) &&
         !(q.feature == OOA_CAP_MPEGH_FD && q.required_flags == OOA_MPEGH_FD_EARCON) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED && (q.required_flags == OOA_MPEGH_FD_BED_22_2 ||
                                                q.required_flags == OOA_MPEGH_FD_BED_22_2_INDEXED)) &&

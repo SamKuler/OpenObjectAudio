@@ -9,6 +9,7 @@ import unittest
 from fixtures import mpegh_bed as bed, mpegh_oam as oam
 from fixtures.mpegh_explicit import flexible
 from fixtures.mpegh_fd import N, align
+from mpegh_mp4 import SYNC, packet
 
 
 # CICP 19 carries the rear pair before the side pair. The renderer puts sides first.
@@ -56,6 +57,62 @@ class MixedObjects(unittest.TestCase):
                 self.assertLess(error, 5e-8, f'sample {block.start_sample+n}, channel {ch}')
                 peak = max(peak, error)
         return peak
+
+    def test_group_clocks_and_rendered_samples(self):
+        # The pair reaches one endpoint at sample 255 and trades sides
+        # by 767. Z holds on R, then traverses the full second AU to L.
+        for direct, preroll in ((False, False), (True, True)):
+            cfg, a, b = oam.grouped(bed=direct, preroll=preroll, lengths=direct)
+            dry = oam.grouped_reference(direct, preroll)
+            lead, tail = 319, 281
+            stream = (SYNC + packet(1, cfg) + packet(17, (0xa000 + lead).to_bytes(2, 'big')) + packet(2, a)
+                      + packet(17, (0x8000 + tail).to_bytes(2, 'big')) + packet(2, b))
+            with library.mpegh_reader(objects=True) as reader:
+                blocks = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
+            self.assertEqual([block.frames for block in blocks], [N-lead, N-tail])
+            first = 2 if direct else 0
+            schedule = [(0, 0, 256), (1, 0, 256), (2, 0, N),
+                        (0, 256, 768), (1, 256, 768), (0, 768, N), (1, 768, N)]
+            with library.renderer('2.0', sample_rate=48000) as renderer:
+                for i, block in enumerate(blocks):
+                    self.assertEqual([(u.signal_index-first, u.begin_sample, u.end_sample)
+                                      for u in block.object_updates], schedule)
+                    rendered = renderer.process(block.scene())
+                    self.assertEqual(rendered.start_sample, 0 if not i else N-lead)
+                    for j, (left, right) in enumerate(zip(*rendered.planes)):
+                        n = block.trim_start + j
+                        source = dry[i*N + n]
+                        x, y, z = source[-3:]
+                        y *= 10**(-6/20)
+                        t = min(1., max(0., (n+1-256)/512))
+                        if n < 256 and (i or preroll):
+                            t = 1 - (n+1)/256
+                        u = (n+1)/N if i else 0
+                        l, r = source[:2] if direct else (0., 0.)
+                        self.assertAlmostEqual(left, l + x*(1-t) + y*t + z*u, delta=1e-7)
+                        self.assertAlmostEqual(right, r + y*(1-t) + x*t + z*(1-u), delta=1e-7)
+
+    def test_elevated_group_and_stereo_fold(self):
+        # Z alone is 30 degrees above the horizontal pair. In 5.1.4 it
+        # travels between the two upper fronts. The stereo scene renderer
+        # folds those endpoints to the horizontal speakers at equal azimuth.
+        cfg, a, b = oam.grouped(z_elevation_code=10)
+        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg) as reader:
+            blocks = list(reader.decode((a, b)))
+        dry = oam.grouped_reference()
+        with library.renderer('5.1.4', sample_rate=48000) as height, \
+                library.renderer('2.0', sample_rate=48000) as stereo:
+            for i, block in enumerate(blocks):
+                scene = block.scene()
+                speakers = height.process(scene).planes
+                fold = stereo.process(scene).planes
+                for n in range(N):
+                    z = dry[i*N+n][-1]
+                    left = (n+1)/N if i else 0.
+                    for ch, gain in enumerate((left, 1-left)):
+                        upper = z * gain
+                        self.assertAlmostEqual(speakers[6+ch][n], upper, delta=1e-7)
+                        self.assertAlmostEqual(fold[ch][n], speakers[ch][n] + upper, delta=1e-7)
 
     def test_flexible_bed_and_objects(self):
         # The programme reference layout is stereo. The 12 bed signals have

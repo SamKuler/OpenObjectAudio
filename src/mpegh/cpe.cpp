@@ -704,7 +704,9 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     auto& spectra = state_->spectra;
     const auto channels = spectra.signals.size();
     if (interleaved.size() != n * (hoa ? hoa->channels() : channels)) return "invalid MPEG-H PCM extent";
-    std::optional<BitReader> metadata;
+    // Each OAM describes at least one signal. HOA uses a single payload.
+    std::array<std::optional<BitReader>, ObjectMetadata::max_objects> metadata;
+    std::size_t groups{};
     auto ext = state_->extensions.begin();
     for (std::size_t i = 0;; ++i) {
         while (ext != state_->extensions.end() && ext->preceding_elements == i) {
@@ -714,9 +716,10 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
                 return error;
             if (e.fill) continue;
             if (!block.start || !block.end) return "unsupported MPEG-H metadata spanning access units";
-            if (block.bytes()) metadata = block.payload;
+            if (block.bytes()) metadata[groups] = block.payload;
             else if (!oam || independent)
                 return block.payload ? "invalid MPEG-H metadata length" : "unsupported missing MPEG-H metadata element";
+            ++groups;
         }
         if (i == spectra.elements.size()) break;
         // mpegh3daFrame: only SCE, CPE and LFE carry a 16-bit bit count.
@@ -734,11 +737,8 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     }
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         return "invalid MPEG-H frame padding";
-    if (hoa) hoa->decode(*metadata, independent);
-    else if (oam) {
-        if (metadata) oam->decode(*metadata, independent);
-        else oam->repeat();
-    }
+    if (hoa) hoa->decode(*metadata.front(), independent);
+    else if (oam) oam->decode(std::span(metadata).first(groups), independent);
     for (std::size_t ch = 0; ch < channels; ++ch)
         state_->synthesize(ch, interleaved);
     spectra.commit();

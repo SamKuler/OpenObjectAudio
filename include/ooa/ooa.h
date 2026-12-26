@@ -2151,7 +2151,7 @@ typedef struct {
    SCE, CPE and LFE elements. The default remains a single stereo pair.
    Bed mode requires output capacity through speaker_roles.
    ABI 1.71. Query OOA_CAP_MPEGH_FD_OBJECTS with zero flags. Create
-   with OOA_MPEGH_FD_OBJECTS alone to receive one group of point objects
+   with OOA_MPEGH_FD_OBJECTS alone to receive point object groups
    with low-delay metadata, optionally preceded by a loudspeaker bed.
    This mode requires output capacity through object_updates. */
 /* ABI 1.74. Query OOA_CAP_MPEGH_FD_SPREAD with zero flags. Combine
@@ -2216,7 +2216,12 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        /* ABI 1.115. Query OOA_CAP_MPEGH_FD_OBJECTS with this flag alone
           for OAM carrying dynamic object priorities. The decoder keeps all
           objects and applies their signalled gains. Query only. */
-       OOA_MPEGH_FD_OAM_PRIORITY = 65536u };
+       OOA_MPEGH_FD_OAM_PRIORITY = 65536u,
+       /* ABI 1.117. Query OOA_CAP_MPEGH_FD_OBJECTS with this flag alone
+          for consecutive object groups with independent update clocks.
+          Updates use the global signal index. The spread encoding mode
+          must agree across groups. Query only. */
+       OOA_MPEGH_FD_OAM_GROUPS = 131072u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;

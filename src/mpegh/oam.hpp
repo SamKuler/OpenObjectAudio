@@ -5,6 +5,7 @@
 #include <ooa/mpegh_stream.hpp>
 
 #include <array>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -25,21 +26,21 @@ struct ObjectRamp {
     ObjectPoint first, last;
 };
 
-// A low-delay OAM element binds one object group. Intervals remain on
+// Each low-delay OAM element binds one object group. Intervals remain on
 // the original AU clock so a trim can start halfway through a fade.
 class ObjectMetadata {
 public:
     static constexpr unsigned max_objects = 28; // LC Level 4 active core signals
-    [[nodiscard]] std::string_view configure(std::span<const std::uint8_t> bytes,
-        const MpeghObjectMetadata&, unsigned bed_channels, unsigned object_count, bool allow_spread = false);
+    ObjectMetadata(unsigned bed_channels, bool allow_spread) : first_signal_(bed_channels), allow_spread_(allow_spread) {}
+    [[nodiscard]] std::string_view add_group(std::span<const std::uint8_t> bytes,
+        const MpeghObjectMetadata&, unsigned object_count);
     [[nodiscard]] unsigned count() const noexcept { return count_; }
     [[nodiscard]] bool uniform_spread() const noexcept { return uniform_spread_; }
     [[nodiscard]] std::span<const ObjectRamp> ramps() const noexcept { return ramps_; }
 
     // Called within the FD parser's bit-error boundary. Defer history
     // updates until all audio elements and AU padding have been read.
-    void decode(BitReader, bool independent);
-    void repeat();
+    void decode(std::span<const std::optional<BitReader>> payloads, bool independent);
     // Apply offsets after decoding. Predictors remain in the authored
     // coordinate system and interpolation begins at the last adjusted target.
     void position(std::span<const PositionOffset> offsets);
@@ -47,14 +48,24 @@ public:
 
 private:
     using Codes = std::array<int, 7>;
-    struct Predictor {
-        std::array<Codes, max_objects> values{};
+    struct Group {
+        unsigned first{}, count{}, step{};
+        bool priority{};
+    };
+    struct Flags {
         std::array<bool, 5> fixed{};
         bool priority_fixed{};
+    };
+    struct Predictor {
+        std::array<Codes, max_objects> values{};
+        std::array<Flags, max_objects> flags{}; // At most one group per signal.
         bool initialized{};
     };
-    unsigned first_signal_{}, count_{}, step_{};
-    bool has_priority_{}, uniform_spread_{}, allow_spread_{};
+    void decode_group(BitReader, bool independent, const Group&, Flags&, std::span<Codes>);
+    void repeat(const Group&);
+    unsigned first_signal_{}, count_{}, max_updates_{};
+    bool uniform_spread_{}, allow_spread_{};
+    std::vector<Group> groups_;
     Predictor history_;
     std::vector<ObjectRamp> ramps_, authored_;
     std::vector<ObjectPoint> targets_;

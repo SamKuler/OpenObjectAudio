@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dry MPEG-H object and bed signals, metadata histories and media edits."""
+from itertools import product
 import json
 from pathlib import Path
 import subprocess
@@ -125,6 +126,26 @@ class ObjectAudio(ObjectFile):
             # A terminal extension cannot introduce an object signal group.
             self.decode(mhas(oam.config(bed, last=True), *oam.frames(bed, last=True)), reject=True)
 
+    def test_group_assignment(self):
+        cfg, a, b = oam.grouped()
+        self.check(mhas(cfg, a, b), oam.grouped_reference())
+        # Same three signals but the CPE would span a 1 + 2 partition.
+        raw = bits(cfg)
+        crossed = align(raw[:31] + '00100000' '00100001' + raw[47:])
+        # Move both extensions before the first CPE. Each OAM has
+        # to be at the start of its own group.
+        base = 47 + 5  # group directory, element count, element lengths flag
+        pair = base + 28
+        second = pair + len(oam.ELEMENT['P'])
+        misplaced = align(raw[:pair] + raw[second:second+28] + raw[pair:second] + raw[second+28:])
+        missing = align(raw[:47] + '0010' + raw[51:second] + raw[second+28:])
+        for config in (crossed, misplaced, missing):
+            self.decode(mhas(config, a, b), reject=True)
+        # uniform_spread is a single block-wide field in the host ABI.
+        nonuniform = bits(oam.grouped(nonuniform=True)[0])
+        mixed = align(raw[:second] + nonuniform[second:])
+        self.decode(mhas(mixed, a, b), profile='mpegh-oam-spread', reject=True)
+
     def test_single_object(self):
         # One object omits all fixed/common bits and keeps spread mutable.
         cfg = oam.config(sequence='S', step=N)
@@ -208,11 +229,15 @@ class ObjectAudio(ObjectFile):
                          oam.au(1, payload[4:], segment='01')), reject=True)
 
     def test_track_and_movie_edits(self):
-        for codec in (b'mhm1', b'mha1'):
+        for codec, grouped in product((b'mhm1', b'mha1'), (False, True)):
             bare = codec == b'mha1'
-            cfg = oam.config(True, preroll=bare)
-            first, second = oam.frames(True, preroll=bare)
-            expected = oam.reference(True, preroll=bare)
+            if grouped:
+                cfg, first, second = oam.grouped(bed=True, preroll=bare, lengths=True)
+                expected = oam.grouped_reference(True, bare)
+            else:
+                cfg = oam.config(True, preroll=bare)
+                first, second = oam.frames(True, preroll=bare)
+                expected = oam.reference(True, preroll=bare)
             if bare:
                 boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg)
                 ticks = [N, N]
@@ -225,9 +250,9 @@ class ObjectAudio(ObjectFile):
             edge = ticks[0]
             # Revisit the same dependent media after a cut crossing the AU boundary.
             repeat = expected[edge + 10:edge + 110]
-            edited = repeat + [(0.,) * 4] * 7 + expected[edge - 32:edge + 33] + repeat
+            edited = repeat + [(0.,) * len(expected[0])] * 7 + expected[edge - 32:edge + 33] + repeat
             for start in (None, 2**45 + 7):
-                with self.subTest(codec=codec, start=start):
+                with self.subTest(codec=codec, grouped=grouped, start=start):
                     t = (start or 0) + edge
                     cuts = [(100, t + 10), (7, -1), (65, t - 32), (100, t + 10)]
                     data, _ = wrap(first, second, codec=codec, boxes=boxes, ticks=ticks,

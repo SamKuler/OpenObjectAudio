@@ -282,6 +282,8 @@ static void capabilities(const ooa_api_v1* api) {
                                   115, supported[OOA_CAP_AC4_DIRECT_LFE]);
 #endif
 #if OOA_ABI_MINOR >= 117
+    const char* groups = flag_query(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_GROUPS,
+                                    117, supported[OOA_CAP_MPEGH_FD_OBJECTS]);
     const char* adm_controls = flag_query(api, OOA_CAP_ADM_READ, OOA_ADM_OBJECT_CONTROLS,
                                            117, supported[OOA_CAP_ADM_READ]);
 #endif
@@ -302,7 +304,7 @@ static void capabilities(const ooa_api_v1* api) {
     printf(",\"joc_phase_rates\":%s", phase);
 #endif
 #if OOA_ABI_MINOR >= 117
-    printf(",\"adm_object_controls\":%s", adm_controls);
+    printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
 #endif
     putchar('}');
 #endif

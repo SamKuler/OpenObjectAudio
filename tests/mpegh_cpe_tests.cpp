@@ -357,8 +357,8 @@ void repeated_object_targets() {
         0x40, 0x5c, 0x00, 0x01, 0x68, 0x04, 0x03, 0xd7, 0x16, 0x80, 0x40, 0x3b, 0x7f, 0x80};
     constexpr std::uint8_t absent[]{0x0b, 0x40, 0x20, 0x1e, 0xb8, 0xb4, 0x02, 0x01, 0xdb, 0xfc};
     constexpr std::uint8_t empty[]{0x40, 0x05, 0xa0, 0x10, 0x0f, 0x5c, 0x5a, 0x01, 0x00, 0xed, 0xfe, 0x00};
-    ooa::mpegh::ObjectMetadata objects;
-    CHECK(objects.configure(config, {0, 2}, 0, 2, true).empty());
+    ooa::mpegh::ObjectMetadata objects(0, true);
+    CHECK(objects.add_group(config, {0, 2}, 2).empty());
     FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, true}});
     Pcm pcm;
     CHECK(decoder.decode(payload(first), pcm, true, &objects).empty());
@@ -387,6 +387,35 @@ void repeated_object_targets() {
     }
     objects.reset();
     CHECK(!decoder.decode(payload(absent), pcm, false, &objects).empty());
+}
+
+void object_group_retry() {
+    // Two one-signal groups with their own 1024-sample OAM. A +1
+    // azimuth delta on signal 0 precedes a truncated signal-1 payload.
+    constexpr std::uint8_t config[]{0xc8};
+    constexpr std::uint8_t first[]{
+        0xc0, 0xb1, 0x40, 0x0d, 0x00, 0x00, 0x05, 0xa0, 0x10, 0x0e, 0xba, 0x05,
+        0xf6, 0x00, 0x68, 0x00, 0x00, 0x2d, 0x00, 0x80, 0x6d, 0xfe, 0x00};
+    constexpr std::uint8_t bad[]{
+        0x40, 0x44, 0x50, 0x05, 0xc0, 0x10, 0x05, 0xe4, 0x03, 0x00, 0x5c, 0x01, 0x00, 0x6d, 0x80};
+    constexpr std::uint8_t good[]{
+        0x40, 0x44, 0x50, 0x05, 0xc0, 0x10, 0x05, 0xe0, 0xb8, 0x02, 0x00, 0xdb, 0x00};
+    ooa::mpegh::ObjectMetadata objects(0, false);
+    CHECK(objects.add_group(config, {0, 1}, 1).empty());
+    CHECK(objects.add_group(config, {0, 1}, 1).empty());
+    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, false}, {1, 0, false, false}});
+    Pcm pcm;
+    CHECK(decoder.decode(payload(first), pcm, true, &objects).empty());
+    const auto saved = pcm;
+    CHECK(!decoder.decode(payload(bad), pcm, false, &objects).empty());
+    CHECK(pcm == saved);
+    CHECK(decoder.decode(payload(good), pcm, false, &objects).empty());
+    const auto updates = objects.ramps();
+    CHECK(updates.size() == 2);
+    CHECK(updates[0].first.azimuth == 30 && updates[0].last.azimuth == 31.5);
+    CHECK(updates[1].first.azimuth == -30 && updates[1].last.azimuth == -30);
+    compare(pcm, 0, wave({{7, -1, 184}}), wave({{6, 1, 180}}));
+    compare(pcm, 1, wave({{6, 1, 184}}), wave({{7, -2, 180}}));
 }
 
 void metadata_prefix_retry() {
@@ -536,6 +565,7 @@ int main() {
     separate_history();
     late_element_failure();
     repeated_object_targets();
+    object_group_retry();
     metadata_prefix_retry();
     arithmetic_bounds();
 }

@@ -160,14 +160,15 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     const auto level = c.profile_level - 11;
     constexpr unsigned reference_limit[]{5, 9, 16, 24};
     const bool has_bed = c.groups.front().type == 0;
-    if (c.reference_layout.speaker_count > reference_limit[level] ||
-        c.groups.size() != unsigned(has_bed) + unsigned(objects) + unsigned(hoa) ||
-        (objects && c.groups.back().type != 1) ||
-        (hoa && c.groups.front().type != 3))
+    const auto object_groups = objects ? std::span(c.groups).subspan(has_bed) : std::span<const MpeghSignalGroup>{};
+    const bool valid_groups = objects
+        ? !object_groups.empty() && std::ranges::all_of(object_groups, [](const auto& g) { return g.type == 1; })
+        : c.groups.size() == 1 && c.groups.front().type == (hoa ? 3u : 0u);
+    if (c.reference_layout.speaker_count > reference_limit[level] || !valid_groups)
         return "unsupported MPEG-H signal groups";
     const auto bed_count = has_bed ? c.groups.front().signals : 0u;
-    const auto object_count = objects ? c.groups.back().signals : 0u;
-    const auto signal_count = hoa ? c.groups.front().signals : bed_count + object_count;
+    unsigned signal_count{};
+    for (const auto& group : c.groups) signal_count += group.signals;
     if (signal_count > signal_limit) return "unsupported MPEG-H signal count";
 
     const auto& group_layout = c.groups.front().layout;
@@ -192,17 +193,18 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     };
     if ((mode_ == Mode::stereo && (c.reference_layout.cicp != 2 || !c.plain_channel_pair)) ||
         !std::ranges::all_of(c.config_extensions, known_extension) ||
-        c.object_metadata.size() != unsigned(objects) ||
+        c.object_metadata.size() != object_groups.size() ||
         c.hoa_metadata.size() != unsigned(hoa))
         return "unsupported MPEG-H elements or coding tools";
     // The frame repeats the configuration order. AudioPreRoll is always
     // first and the frame inspector consumes it before the core decoder.
     std::vector<FdExtension> extensions;
     auto fill = c.fill_elements.begin();
+    auto object = c.object_metadata.begin();
     for (const auto id : c.element_extensions) {
         if (id == 3) continue;
         if (id != 0 && id != 5 && id != 7) return "unsupported MPEG-H elements or coding tools";
-        const auto& e = id == 0 ? *fill++ : id == 5 ? c.object_metadata.front() : c.hoa_metadata.front();
+        const auto& e = id == 0 ? *fill++ : id == 5 ? *object++ : c.hoa_metadata.front();
         extensions.push_back({e.preceding_elements, e.default_bytes, id == 0, e.fragmented});
     }
     const auto pad = bytes.size() * 8 - c.syntax_bits;
@@ -214,12 +216,10 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     std::vector<unsigned> free(signal_count);
     std::iota(free.begin(), free.end(), 0u);
     std::vector<FdElement> plan;
-    std::size_t bed_elements = 0;
     for (const auto& e : c.channel_elements) {
         if (!e.plain) return "unsupported MPEG-H core tools";
         FdElement binding{e.type, free.front()};
         const bool in_bed = binding.first < bed_count;
-        if (in_bed) ++bed_elements;
         free.erase(free.begin());
         if (e.type == Kind::pair) {
             binding.second = free[e.shift];
@@ -233,10 +233,17 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         plan.push_back(binding);
     }
     if (objects) {
-        const auto& metadata = c.object_metadata.front();
-        if (metadata.preceding_elements != bed_elements) return "unsupported MPEG-H object metadata position";
-        if (auto error = oam_.emplace().configure(bytes, metadata, bed_count, object_count, spread); !error.empty())
-            return error;
+        auto& oam = oam_.emplace(bed_count, spread);
+        for (std::size_t i = 0; i < object_groups.size(); ++i) {
+            const auto& metadata = c.object_metadata[i];
+            // A group's OAM precedes its first audio element. A CPE straddling
+            // two groups would consume the next first slot without such an element.
+            const auto at = metadata.preceding_elements;
+            if (at >= plan.size() || plan[at].first != bed_count + oam.count())
+                return "unsupported MPEG-H object metadata position";
+            if (auto error = oam.add_group(bytes, metadata, object_groups[i].signals); !error.empty())
+                return error;
+        }
     }
     if (hoa) {
         const auto& metadata = c.hoa_metadata.front();

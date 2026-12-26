@@ -200,7 +200,7 @@ class WrapperTests(unittest.TestCase):
         phase_rates = ([32000, 44100, 48000] if abi >= (1, 116) else [48000]) if features["joc"] else []
         if "joc_phase_rates" in report:
             self.assertEqual(report["joc_phase_rates"], phase_rates)
-        controls = {"adm_object_controls": features["adm_read"]}
+        controls = {"adm_object_controls": features["adm_read"], "mpegh_fd_oam_groups": features["mpegh_fd_objects"]}
         if abi >= (1, 117):
             for key, enabled in controls.items():
                 self.assertIs(report[key], enabled)

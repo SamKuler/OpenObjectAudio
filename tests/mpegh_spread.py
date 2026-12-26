@@ -128,6 +128,24 @@ class SpreadHost(unittest.TestCase):
                     self.assertEqual(point.spread[:2], target[:2])
                     self.assertAlmostEqual(point.spread[2], target[2], places=12)
 
+    def test_distinct_group_histories(self):
+        cfg, a, b = oam.grouped(nonuniform=True, repeat_pair=False)
+        with library.mpegh_reader(objects=True, spread=True, input_mode='access_unit', raw_config=cfg) as reader:
+            first, second = reader.decode((a, b))
+            reader.reset()
+            fresh, = reader.decode([a])
+        self.assertEqual(first.object_updates, fresh.object_updates)
+        self.assertEqual(first.pcm, fresh.pcm)
+        self.assertFalse(second.uniform_spread)
+        # X and Y share a fixed spread. X changes position and gain while
+        # the single object silently repeats its own nonuniform extent.
+        x, y, z = second.object_updates
+        self.assertEqual((x.signal_index, y.signal_index, z.signal_index), (0, 1, 2))
+        self.assertEqual((x.first.azimuth, x.last.azimuth, x.last.elevation), (-30, -37.5, 9))
+        self.assertAlmostEqual(x.last.gain, 10**(-2/20))
+        self.assertEqual((x.last.spread, y.last.spread), (PARTIAL, PARTIAL))
+        self.assertEqual((z.first.spread, z.last.spread), ((0., 60., 1.5),) * 2)
+
     def test_common_and_fixed(self):
         cfg = oam.config(oam=b'\xc0')
         common = oam.au(0, align(spread.PAIR + '01' + spread.MAX))
