@@ -68,13 +68,12 @@ inline const char *stream_speaker_name(ooa::SpeakerRole role) {
     return speaker_names[i].stream;
 }
 
-// Both ACE commands accept the role list from either inspector. Grouping
-// and pair confirmation depend on the actual AU and belong to the decoder.
-inline std::vector<ooa::SpeakerRole> ace_source_order(std::string_view names) {
+// Grouping and pair confirmation depend on the AU and belong to the decoder.
+inline std::vector<ooa::SpeakerRole> source_order(std::string_view names, std::size_t limit) {
     std::vector<ooa::SpeakerRole> source;
     for (;;) {
-        if (source.size() == OOA_DTS_ACE_MAX_CHANNELS)
-            throw std::invalid_argument("accepts at most ten roles");
+        if (source.size() == limit)
+            throw std::invalid_argument("too many source roles");
         const auto end = names.find(',');
         const auto name = names.substr(0, end);
         auto role = ooa::SpeakerRole::custom;
@@ -90,6 +89,10 @@ inline std::vector<ooa::SpeakerRole> ace_source_order(std::string_view names) {
         if (end == names.npos) return source;
         names.remove_prefix(end + 1);
     }
+}
+
+inline std::vector<ooa::SpeakerRole> ace_source_order(std::string_view names) {
+    return source_order(names, OOA_DTS_ACE_MAX_CHANNELS);
 }
 
 } // namespace cli

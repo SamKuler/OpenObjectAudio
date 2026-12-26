@@ -2448,6 +2448,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
         native = decoder.backend_profile();
         report_xll = decoder.standalone() != nullptr;
     }
+    if constexpr (requires { decoder.embedded_six(); })
+        if (decoder.embedded_six()) native = "native_express_embedded_51";
     const char* backend = native ? native : names[static_cast<unsigned>(profile)];
     summary << R"({"format":"f32le","backend_profile":")" << backend
               << R"(","access_units":)" << pcm.units;
@@ -2480,13 +2482,37 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     if (preroll) summary << R"(,"preroll_units":)" << *preroll;
     if (report_xll)
         summary << R"(,"xll_muted_units":)" << xll_muted << R"(,"xll_fade_in_units":)" << xll_faded;
+    const auto roles = [&](std::span<const SpeakerRole> list) {
+        summary << '[';
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (i) summary << ',';
+            if constexpr (requires { decoder.lbr_order(); }) {
+                if (list[i] == SpeakerRole::custom) {
+                    summary << "null";
+                    continue;
+                }
+            }
+            summary << '"' << cli::stream_speaker_name(list[i]) << '"';
+        }
+        summary << ']';
+    };
+    if constexpr (requires { decoder.lbr_order(); }) {
+        const auto& order = decoder.lbr_order();
+        if (!order.source.empty()) {
+            summary << R"(,"lbr_source_order":)";
+            roles(order.source);
+        }
+        if (!order.contributors.empty()) {
+            summary << R"(,"lbr_contributors":)";
+            roles(order.contributors);
+        }
+    }
     summary << R"(,"fallback_units":)" << fallbacks
               << R"(,"height_units":)" << heights
               << R"(,"sample_rate":)" << pcm.rate << R"(,"frames":)" << pcm.frames
-              << R"(,"channels":)" << pcm.roles.size() << R"(,"speakers":[)";
-    for (std::size_t i = 0; i < pcm.roles.size(); ++i)
-        summary << (i ? ",\"" : "\"") << cli::stream_speaker_name(pcm.roles[i]) << '"';
-    summary << "]}\n";
+              << R"(,"channels":)" << pcm.roles.size() << R"(,"speakers":)";
+    roles(pcm.roles);
+    summary << "}\n";
 }
 
 template<class T>
@@ -2601,7 +2627,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_DTS_CORE
     "dts-native-auto|dts-core|dts-mix|dts-mono-a|dts-mono-b|dts-es|dts-xll-core|dts-xll-core-loro|dts-fixed-heights|"
 #ifdef OOA_HAVE_DTS_LBR
-    "dts-express|dts-express-stereo|"
+    "dts-express|dts-express-stereo|dts-express-coded|dts-express-ecs-v1|"
 #endif
 #ifdef OOA_HAVE_DTS_HRA
     "dts-hra|"
@@ -2633,6 +2659,11 @@ constexpr const char* usage =
 #endif
 #ifdef OOA_HAVE_DTS_LBR
     "dts-express-stereo requires an embedded stereo mix in the selected LBR asset.\n"
+    "dts-express-coded exports full-band slots in coding order, then LFE if present.\n"
+    "dts-express --lbr-source-order NAME,... binds full-band slots. For a multichannel ECS,\n"
+    "    mark the slots outside the embedded 5.1 mix with _.\n"
+    "dts-express-ecs-v1 requires --lbr-source-order NAME,... and --lbr-contributors NAME,...\n"
+    "    for the experimental OOA 7.1 inverse matrix. Contributor indices start at zero.\n"
 #endif
 #ifdef OOA_HAVE_DTS_ACE
     "For dts-ace, --coded-stream N selects MP4 track N. Decode with --timeline coded (default) or movie.\n"
@@ -2699,8 +2730,18 @@ int ooa_streams_main(int argc, char** argv) {
     constexpr bool native_core = false;
 #endif
 #ifdef OOA_HAVE_DTS_LBR
-    const bool express_stereo = format == "dts-express-stereo";
-    const bool express = format == "dts-express" || express_stereo;
+    using LbrMix = dts::lbr::Mix;
+    struct ExpressMode { std::string_view name; LbrMix mode; const char* profile; };
+    constexpr ExpressMode express_modes[]{
+        {"dts-express", LbrMix::original, "native_express"},
+        {"dts-express-stereo", LbrMix::embedded_stereo, "native_express_stereo"},
+        {"dts-express-coded", LbrMix::coded, "native_express_coded"},
+        {"dts-express-ecs-v1", LbrMix::ecs_v1, "ooa_express_ecs_v1"},
+    };
+    const auto lbr = std::ranges::find(express_modes, format, &ExpressMode::name);
+    const bool express = lbr != std::end(express_modes);
+    const bool express_ecs = express && lbr->mode == LbrMix::ecs_v1;
+    std::optional<std::string_view> lbr_source, lbr_contributors;
 #else
     constexpr bool express = false;
 #endif
@@ -2763,6 +2804,7 @@ int ooa_streams_main(int argc, char** argv) {
                arg == "--downmix-layout" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--external" || arg == "--external-presentation" ||
+               arg == "--lbr-source-order" || arg == "--lbr-contributors" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
                arg == "--ace-lts-flag" || arg == "--ace-masking" || arg == "--ace-source-order" ||
                arg == "--ace-trace" || arg == "--chunk-frames" ||
@@ -2892,6 +2934,17 @@ int ooa_streams_main(int argc, char** argv) {
             std::cerr << "expected a zero-based DTS presentation index\n";
             return 2;
         }
+#ifdef OOA_HAVE_DTS_LBR
+        if (decoding && (format == "dts-express" || express_ecs) && !lbr_source &&
+            std::string_view(argv[i]) == "--lbr-source-order") {
+            lbr_source = argv[i + 1];
+            continue;
+        }
+        if (decoding && express_ecs && !lbr_contributors && std::string_view(argv[i]) == "--lbr-contributors") {
+            lbr_contributors = argv[i + 1];
+            continue;
+        }
+#endif
 #ifdef OOA_HAVE_DTS_ACE
         if ((decoding || inspecting) && ace && !ace_source && std::string_view(argv[i]) == "--ace-source-order") {
             ace_source = argv[i + 1];
@@ -3045,6 +3098,12 @@ int ooa_streams_main(int argc, char** argv) {
         std::cerr << "earcon movie timeline requires --coded-stream\n";
         return 2;
     }
+#ifdef OOA_HAVE_DTS_LBR
+    if (express_ecs && (!lbr_source || !lbr_contributors)) {
+        std::cerr << "dts-express-ecs-v1 requires --lbr-source-order and --lbr-contributors\n";
+        return 2;
+    }
+#endif
     if (movie_time && (!stream || (*movie_time && preroll.value_or(0)))) {
         std::cerr << "--timeline requires --coded-stream, movie edits replace manual preroll\n";
         return 2;
@@ -3156,9 +3215,11 @@ int ooa_streams_main(int argc, char** argv) {
 #endif
 #ifdef OOA_HAVE_DTS_LBR
             else if (express) {
-                using enum dts::lbr::Mix;
-                decode(input, output, dts::LbrDecoder{presentation, express_stereo ? embedded_stereo : original},
-                       preroll, summary, express_stereo ? "native_express_stereo" : "native_express");
+                dts::LbrOrder order;
+                if (lbr_source) order.source = cli::source_order(*lbr_source, 10);
+                if (lbr_contributors) order.contributors = cli::source_order(*lbr_contributors, 8);
+                const auto name = lbr_source && !express_ecs ? "native_express_ordered" : lbr->profile;
+                decode(input, output, dts::LbrDecoder{presentation, lbr->mode, std::move(order)}, preroll, summary, name);
             }
 #endif
             else {

@@ -303,7 +303,7 @@ ooa streams decode dts-mix main.dts mix.f32le --presentation 0 --external second
 
 带 `LBR_FLAG_STEREO_DOWNMIX` 的资产在前两个编码声道存放独立混音。按 [ETSI TS 102 114 §9.6.6.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=188) 选择这对声道可直接取得 FL 和 FR。解码器按完整编码声道数读取共享音调与量化参数，只合成混音声道的音调、残差和滤波历史。两种呈现均核对帧边界、校验和与 ECS 选择信息。独立混音可在原声道床的环绕残差层缺失时使用。
 
-6.1、7.0、7.1、8.1 原件可选择标志 `0x20` 的独立混音。音调索引覆盖全部编码全频信号，包括两路混音在内最多十路。位于后部的原声道也可作为主音调，通过幅度差和相位差影响左右两路。此路径仅交付混音，原声道顺序和第二路 LFE 的路由仍待验证。
+6.1、7.0、7.1、8.1 原件可选择标志 `0x20` 的独立混音。音调索引覆盖全部编码全频信号，包括两路混音在内最多十路。位于后部的原声道也可作为主音调，通过幅度差和相位差影响左右两路。宽声床可按[外部指定的顺序](#express-编码槽与多声道混音)导出。自动判定原声道顺序和第二路 LFE 的路由仍待验证。
 
 ```sh
 ooa streams decode dts-express-stereo input.dts stereo.f32le
@@ -311,7 +311,7 @@ ooa tracks film.mkv
 ooa render film.mkv --stream 1 --dts-native-express-stereo --presentation 0 --target 2.0 --output stereo.wav
 ```
 
-`ooa streams` 报告 `backend_profile=native_express_stereo`。完整 CLI 的 `tracks` 在试解成功的轨道或节目上列出 `dts_embedded_stereo_option`。多节目按索引选择，每个节目限一个独立资产。普通双声道流用 `dts-express`，显式请求缺失的内嵌混音会返回 `unsupported_dts_lbr_missing_stereo_downmix`。[多声道下混系数](#express-多声道下混系数)只报告编码值。
+`ooa streams` 报告 `backend_profile=native_express_stereo`。完整 CLI 的 `tracks` 在试解成功的轨道或节目上列出 `dts_embedded_stereo_option`。多节目按索引选择，每个节目限一个独立资产。普通双声道流用 `dts-express`，显式请求缺失的内嵌混音会返回 `unsupported_dts_lbr_missing_stereo_downmix`。
 
 [合成码流](../../tests/dts_express.py)给混音和原声道床分配不同频率，再与独立编码的立体声逐样本比较。八帧混音音调与 FFmpeg 9.1 独立进程的左右声道对照得到 42.82 至 43.36 dB 信噪比。[容器测试](../../tests/dts_express_container.py)覆盖 MKV 内的资产换序、普通及分片 MP4 的编辑与跳转。商业发行流待验证。
 
@@ -412,7 +412,36 @@ ooa render film.mkv --stream 1 --dts-native-express --presentation 1 --target 2.
 
 V1.6.1 表 9-6 缺少 `LBR_FLAG_CS_IS_LAST_DOWNMIX` 的定义，这里采用四个贡献项。旧版缩放项数写作 `nInputChannels - 2`，新版按单独编码 LFE 的方式计算 `nChannels`。两版的计数关系及 `ContChOrderForDecode` 的下标仍待独立码流验证。
 
-[合成 ECS 向量](../../tests/dts_lbr_downmix_tests.cpp)和[逐帧检查](../../tests/streams_cli.py)覆盖上述读法。原生解码器对多声道下混返回 `unsupported_dts_lbr_multichannel_downmix`。将系数用于 PCM 前，还需独立编码器或发行流核对扬声器映射、极性、逆下混顺序、跨帧切换和 LFE 路由。
+[合成 ECS 向量](../../tests/dts_lbr_downmix_tests.cpp)和[逐帧检查](../../tests/streams_cli.py)覆盖上述读法。默认解码器对 `0x40` 返回 `unsupported_dts_lbr_multichannel_downmix`。独立编码器或发行流仍需核对扬声器映射、极性、逆下混顺序、跨帧切换和 LFE 路由。
+
+### Express 编码槽与多声道混音
+
+`ooa streams decode` 提供下列离线导出方式。扬声器掩码给出声道集合，编码顺序由调用方依据输入来源指定。以下示例使用掩码为 `0x84b` 的原件，七个全频编码槽的已知顺序为 FL、FR、Lss、Rss、Lsr、Rsr、FC，LFE 使用独立块。
+
+```sh
+ooa streams decode dts-express-coded input.dts slots.f32le
+ooa streams decode dts-express bed.dts bed.f32le --lbr-source-order FL,FR,Lss,Rss,Lsr,Rsr,FC
+ooa streams decode dts-express multichannel.dts embedded.f32le --lbr-source-order FL,FR,Lss,Rss,_,_,FC
+ooa streams decode dts-express-ecs-v1 multichannel.dts inverse.f32le \
+  --lbr-source-order FL,FR,Lss,Rss,Lsr,Rsr,FC --lbr-contributors FC,_,Rss,_,_,Lss
+```
+
+| `backend_profile` | 信号与顺序 |
+| --- | --- |
+| `native_express_coded` | 按全频编码槽顺序导出，`speakers` 中对应位置为 `null`，存在 LFE 时置于末尾。`0x20` 先恢复被替换的片段，再导出原始槽并跳过两路混音。`0x40` 保留码流中的混音与附加信号。 |
+| `native_express_ordered` | 普通或 `0x20` 资产。全频槽须与扬声器掩码一一对应，输出按 OOA 扬声器顺序排列。 |
+| `native_express_embedded_51` | `0x40` 资产。用 `_` 跳过附加槽，保留未做逆混音的六路信号。[表 7-10 前的六声道布局说明](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=107)将 `0x84b` 的混音指定为 FL、FR、FC、LFE、Lss、Rss，其他原件需具备完整的 FL、FR、FC、LFE、Ls、Rs。 |
+| `ooa_express_ecs_v1` | 显式选择 OOA 实验性 7.1 逆矩阵。仅接受 `0x84b`、`0x4f` 两种 7.1 布局、单独置位的 `0x40` 和共享缩放。 |
+
+`--lbr-source-order` 只列全频槽。`--lbr-contributors` 单独按从零起的编码编号列出贡献目标，最多八项。上述示例将 0、2、5 分别绑定至 FC、Rss、Lss。有效编号必须在对应位置给出六路混音中的全频声道。输出摘要用 `lbr_source_order` 和 `lbr_contributors` 保留所选映射。`_` 在摘要中写作 `null`。两种 ECS 标志同时置位、LFE2、超过十路编码全频信号的输入均返回不支持。
+
+[OOA ECS v1](../../src/dts/lbr_downmix.cpp) 采用独立数学约定。设 $D$ 为内嵌六路混音，$R$ 为 Lsr、Rsr 两路附加信号，$P$ 为恢复后的六路。每个 AU 在滤波后的 PCM 上计算
+
+$$D=s(P+CR),\qquad P=D/s-CR.$$
+
+共享缩放 $s$ 作用于全部六路，索引 0 和 1 取 1，其余取 $10^{\mathrm{dB}/20}$。矩阵 $C$ 的 A、B 两行分别使用左右两项贡献，索引 0 取 0，其余取 $10^{\mathrm{dB}/20}$。同一目标的贡献累加，缺省的 B 跳过。其余各行（含 LFE）均取零。系数在 AU 边界更新，附加两路保持原值。
+
+[逐路测试](../../tests/dts_express.py)覆盖两种编码顺序、仅同步和无同步续帧、贡献目标切换、B 缺省和预卷。每组 6 个 AU 共 24,576 帧，编码槽和内嵌六路与相同信号的 5.1、立体声直传编码逐样本一致。重新混入附加两路后，六路与 $D$ 的最大绝对偏差低于 $3\times10^{-8}$。FFmpeg 9.1 拒绝 `0x40` 原流，对两份直传信号的逐路信噪比为 43.16 至 57.22 dB。[容器对照](../../tests/dts_express_container.py)覆盖 Matroska 内的资产换序。矩阵验证范围限于自写信号和上述数学约定。
 
 ### Express 的数值规则
 

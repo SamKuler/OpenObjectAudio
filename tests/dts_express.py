@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from fixtures.dts_lbr_downmix import stereo_pairs
+from fixtures.dts_lbr_downmix import coefficients, stereo_pairs
 from fixtures.dts_lbr_residual import chunk, le, residual_chunks
 
 
@@ -59,11 +59,13 @@ def wrap(payload, *, groups=15, sample_code=12, depth=24, bitrate=384000,
     return extension_header(groups, sample_code, depth, static, bool(init), flags) + config + header + data
 
 
-def tonal(channels):
+def tonal(channels, *, leaders=None, first_step=None):
     # §9.6.2.3. Successive frequency steps of 64, each routed to one channel.
     width = (channels - 1).bit_length()
-    tones = ''.join('010001' + le(5, 4) + (le(i, width) if width else '') + '0' * (5 + channels)
-                    for i in range(channels))
+    step = '010001' + le(5, 4)
+    tones = ''.join((first_step if first_step and not n else step) +
+                    (le(i, width) if width else '') + '0' * (5 + channels)
+                    for n, i in enumerate(range(channels) if leaders is None else leaders))
     return chunk(14, le(37, 6) * 6) + chunk(21, tones + '011010')
 
 
@@ -131,14 +133,15 @@ def write_header(path):
     path.write_text(f'constexpr unsigned char express_frame[{len(frame)}]{{{values}}};\n', encoding='ascii')
 
 
-def run(tool, stream, mode='dts-express', *, preroll=0, reject=False):
+def run(tool, stream, mode='dts-express', *, preroll=0, reject=False, options=()):
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / 'test.dts'
         target = Path(directory) / 'test.f32le'
         source.write_bytes(stream)
-        result = subprocess.run([tool, 'decode', mode, source, target, '--preroll', str(preroll)], capture_output=True)
+        result = subprocess.run([tool, 'decode', mode, source, target, '--preroll', str(preroll), *options],
+                                capture_output=True)
         if reject:
-            if result.returncode != 1 or target.exists():
+            if result.returncode != int(reject) or target.exists():
                 raise AssertionError(f'unexpected output for invalid LBR stream: {result}')
             return
         if result.returncode:
@@ -163,6 +166,7 @@ def check(tool, native):
         residual(tool)
         clocks(tool)
         embedded(tool)
+        multichannel(tool)
 
 
 def amplitude(samples, k):
@@ -349,12 +353,104 @@ def embedded(tool):
     run(tool, damaged, mode, reject=True)
 
 
+def ecs_signals(leaders=(0, 1, 2, 3, 6, 4, 5)):
+    # The mix carries tonal(5) and a pair of separated impulses. The
+    # remaining two signals begin at frequency 384 (distance symbol 26).
+    pulses = residual_chunks({(0, 127): 1, (10, 85): -1}, {(1, 24): 1, (4, 84): 1})
+    first = '010000010100101' + '001' + le(26, 5) + le(5, 6)
+    return (tonal(7, leaders=leaders) + subwoofer() + pulses,
+            wrap(content() + pulses), wrap(tonal(2, first_step=first), groups=2))
+
+
+def multichannel(tool):
+    # Re-encode the two rear signals at different slots. Contributor IDs
+    # 0,2,5 mean centre, right surround, left surround for both orders.
+    codes = (coefficients(5, 2, (7, 13, 41, 55), (8,)),
+             coefficients(2, 8, (1, 0, 13, 42), (0,)),
+             coefficients(0, 5, (0, 1, 31, 61), (1,)))
+    # Independent forward equations, expressed in dB by output channel.
+    gains = ((-3.5, {4: (-3, -6), 5: (-20, -34)}),
+             (0, {5: (0, None)}),
+             (0, {2: (None, 0), 4: (-15, -40)}))
+
+    def linear(db):
+        return 0 if db is None else 10 ** (db / 20)
+
+    for mask, pair, leaders in ((0x84b, ('Lss', 'Rss'), (0, 1, 2, 3, 6, 4, 5)),
+                                (0x4f, ('Ls', 'Rs'), (0, 1, 4, 5, 6, 2, 3))):
+        data, direct, extension = ecs_signals(leaders)
+        outputs = ['FL', 'FR', 'FC', 'LFE', *pair, 'Lsr', 'Rsr']
+        order = [0, 1, 4, 5, 2, 6, 7]
+        slots = [order[leaders.index(i)] for i in range(7)] + [3]
+        source = [outputs[j] for j in slots[:-1]]
+        embedded = ['_' if j >= 6 else outputs[j] for j in slots[:-1]]
+        bound = ('--lbr-source-order', ','.join(source))
+        selected = ('--lbr-source-order', ','.join(embedded))
+        matrix = (*bound, '--lbr-contributors', f'FC,_,{pair[1]},_,_,{pair[0]}')
+        units = [wrap(code + data, flags=0x54, groups=mask, bitrate=512000, init=init, static=init == 2)
+                 for code, init in zip(codes * 2, (2, 1, 0, 1, 0, 1))]
+        stream = b''.join(units)
+        bed = run(tool, direct * 6)[1]
+        rear = run(tool, extension * 6)[1]
+        direct_planes = [*zip(*struct.iter_unpack('<6f', bed)), *zip(*struct.iter_unpack('<2f', rear))]
+        assert all(any(ch) for ch in direct_planes)
+
+        info, raw = run(tool, stream, 'dts-express-coded')
+        assert info['speakers'] == [None] * 7 + ['LFE']
+        assert list(zip(*struct.iter_unpack('<8f', raw))) == [direct_planes[j] for j in slots]
+        info, pcm = run(tool, stream, options=selected)
+        assert info['backend_profile'] == 'native_express_embedded_51' and info['speakers'] == outputs[:6]
+        assert info['lbr_source_order'] == [None if name == '_' else name for name in embedded]
+        assert pcm == bed
+        plain = wrap(data, groups=mask, bitrate=512000)
+        info, pcm = run(tool, plain * 6, options=bound)
+        assert info['speakers'] == outputs and list(zip(*struct.iter_unpack('<8f', pcm))) == direct_planes
+        # An independent stereo pair shifts all seven original slots.
+        # Its two voices stay outside both the slot export and the bed.
+        stereo = chunk(11, '0' * 14) + subwoofer() + tonal(9, leaders=[i + 2 for i in leaders])
+        original = wrap(subwoofer() + tonal(7, leaders=leaders), groups=mask)
+        mixed = wrap(stereo, groups=mask, flags=0x34)
+        for selector, options in (('dts-express', bound), ('dts-express-coded', ())):
+            assert run(tool, mixed * 3, selector, options=options) == run(tool, original * 3, selector, options=options)
+
+        mode = 'dts-express-ecs-v1'
+        info, pcm = run(tool, stream, mode, options=matrix)
+        assert info['backend_profile'] == 'ooa_express_ecs_v1' and info['speakers'] == outputs
+        assert info['lbr_source_order'] == source and info['lbr_contributors'] == ['FC', None, pair[1], None, None, pair[0]]
+        actual = list(zip(*struct.iter_unpack('<8f', pcm)))
+        assert actual[6:] == direct_planes[6:]
+        # Fold every reconstructed sample back into the authored mix.
+        for au, (scale, rows) in enumerate(gains * 2):
+            interval = range(4096 * au, 4096 * (au + 1))
+            for channel in range(6):
+                a, b = map(linear, rows.get(channel, (None, None)))
+                error = max(abs(linear(scale) * (actual[channel][i] + a * actual[6][i] + b * actual[7][i])
+                                - direct_planes[channel][i]) for i in interval)
+                assert error < 3e-8, (mask, au, channel, error)
+        assert run(tool, stream, mode, options=matrix, preroll=3)[1] == pcm[3 * 4096 * 32:]
+
+        run(tool, stream, reject=True)
+        run(tool, stream, 'dts-native-auto', reject=True)
+        run(tool, stream, options=bound, reject=True)
+        run(tool, stream, mode, options=bound, reject=2)
+        run(tool, stream, mode, options=selected + matrix[2:], reject=True)
+        run(tool, stream, mode, options=(*bound, '--lbr-contributors', 'FC'), reject=True)
+        run(tool, stream, mode, options=(*bound, '--lbr-contributors', 'FC,_,Lsr,_,_,FL'), reject=True)
+        run(tool, plain, mode, options=matrix, reject=True)
+        run(tool, plain, options=(bound[0], 'FL,FL,' + ','.join(source[2:])), reject=True)
+        run(tool, wrap(codes[0] + data, groups=mask, flags=0x74), 'dts-express-coded', reject=True)
+        for ecs in (coefficients(5, 2, (7, 13, 41, 55), (8, 9, 10)),
+                    coefficients(5, 2, (7, 13, 62, 55), (8,)), b''):
+            bad = wrap(ecs + data, groups=mask, flags=0x54, bitrate=512000)
+            run(tool, units[0] + bad, mode, options=matrix, reject=True)
+
+
 def reference(tool, ffmpeg):
     # Compare independent input processes. Neither executable shares the
     # other one's interpolation filter or IMDCT implementation.
-    def compare(label, unit, repeats, minimum, mode='dts-express', *, reference_stream=None):
+    def compare(label, unit, repeats, minimum, mode='dts-express', *, reference_stream=None, options=()):
         stream = unit * repeats
-        info, raw = run(tool, stream, mode)
+        info, raw = run(tool, stream, mode, options=options)
         ref = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin', '-f', 'dts',
                                        '-i', '-', '-f', 'f32le', '-'], input=reference_stream or stream)
         assert len(raw) == len(ref)
@@ -376,6 +472,13 @@ def reference(tool, ffmpeg):
     compare('5.1 residual profile changes', b''.join(bitrate_units(repeat_headers=True)), 1, 42)
     compare('embedded stereo tones', embedded_unit(), 8, 42, 'dts-express-stereo')
     compare('7.1 embedded stereo', wide_mix(0x84b, 7), 8, 42, 'dts-express-stereo')
+    # FFmpeg rejects 0x40. Cross-check its independent direct 5.1 and
+    # stereo inputs against the mix and extra signals, respectively.
+    data, bed, rear = ecs_signals()
+    ecs = wrap(coefficients(5, 2, (7, 13, 41, 55), (8,)) + data, groups=0x84b, flags=0x54, bitrate=512000)
+    compare('0x40 mix vs direct 5.1', ecs, 6, 42, reference_stream=bed * 6,
+            options=('--lbr-source-order', 'FL,FR,Lss,Rss,_,_,FC'))
+    compare('0x40 direct rear signals', rear, 6, 42)
     for flags in (8, 16):
         compare(f'5.1 bandwidth 1/{flags // 4}', wrap(content(), flags=flags), 4, 40)
     for mask in range(1, 8):

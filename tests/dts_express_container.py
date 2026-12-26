@@ -11,10 +11,10 @@ import tempfile
 import unittest
 
 from cli_tests import box, ebml, matroska_tracks, mkv_audio, wav_payload
-from dts_express import bitrate_units, content, embedded_unit, run, subwoofer, tonal, wide_mix, wrap
+from dts_express import bitrate_units, content, ecs_signals, embedded_unit, run, subwoofer, tonal, wide_mix, wrap
 from dts_express_presentations import multiplex, programme_units, reordered
 from dts_lbr_short_grid import envelope
-from fixtures.dts_lbr_downmix import stereo_pairs
+from fixtures.dts_lbr_downmix import coefficients, stereo_pairs
 from fixtures.dts_lbr_residual import chunk, le
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, mp4, pcm_track
@@ -367,6 +367,20 @@ class ExpressContainers(unittest.TestCase):
             self.compare(path, express(), 0, windows, profile=STEREO)
         if self.caps["dts_native_express_stereo_binaural_seek"]:
             self.compare(path, express(), 0, windows, binaural=True, profile=STEREO)
+
+    def test_multichannel_ecs_presentation(self):
+        data, bed, _ = ecs_signals()
+        ecs = coefficients(5, 2, (7, 13, 41, 55), (8,))
+        wide = wrap(ecs + data, groups=0x84b, flags=0x54, bitrate=512000)
+        # Keep asset 1 across a descriptor reorder and a skipped AU.
+        samples = reordered((wrap(content()), wide))
+        path = self.work / "ecs.mkv"
+        path.write_bytes(matroska_tracks([mkv_entry(8)], [(1, 0, samples, 0, "fixed", 256)]))
+        dest = self.work / "ecs.f32"
+        report, = self.invoke(streams, "decode", "dts-express", path, dest, "--presentation", "0",
+                              "--coded-stream", "0", "--preroll", "1", "--lbr-source-order", "FL,FR,Lss,Rss,_,_,FC")
+        self.assertEqual(report["asset_index"], 1)
+        self.assertTrue(dest.read_bytes() == run(streams, bed * 3, preroll=1)[1])
 
     def test_laced_matroska(self):
         # 24 kHz / 3072 PCM samples per AU. The first lace holds two AUs.

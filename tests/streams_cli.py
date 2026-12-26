@@ -634,12 +634,7 @@ class StreamFiles(unittest.TestCase):
 
         # Coefficients change per frame. Continuations keep the flags of
         # the last initialization header. B=6 is the first absent index.
-        def coded(a, b, contributions, scales):
-            bits = f'{a:04b}{b:04b}' + ''.join(f'{c:06b}' for c in contributions)
-            bits += str(int(len(scales) > 1)) + ''.join(f'{v:05b}' for v in scales)
-            bits += '0' * (-len(bits) % 8)
-            size = len(bits) // 8
-            return bytes((11, size)) + int(bits, 2).to_bytes(size, 'big')
+        from fixtures.dts_lbr_downmix import coefficients as coded
 
         first = wrap(coded(3, 5, (1, 7, 13, 41), (8,)) + content(), flags=0x54)
         second = wrap(coded(4, 6, (42, 61, 0, 2), (31,)) + content(), flags=0x54, init=0, static=False)

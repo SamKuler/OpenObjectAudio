@@ -6,6 +6,15 @@ from .dts_lbr_residual import LONG_ZERO_STEP, chunk, le
 _BASES = {0xc0: (2, 2), 0xd8: (5, 3), 0xe0: (5, 5, 5, 5, 5, 3, 3, 3)}
 
 
+def coefficients(a, b, contributions, scales):
+    # Table 9-38 coefficient branch, MSB first (V1.3.1 §9.4.10).
+    bits = f'{a:04b}{b:04b}' + ''.join(f'{c:06b}' for c in contributions)
+    bits += str(int(len(scales) > 1)) + ''.join(f'{v:05b}' for v in scales)
+    bits += '0' * (-len(bits) % 8)
+    size = len(bits) // 8
+    return bytes((11, size)) + int(bits, 2).to_bytes(size, 'big')
+
+
 def _samples(quarters, sources, base):
     local = [q for q, source in zip(quarters, sources) if not source]
     if base == 2:

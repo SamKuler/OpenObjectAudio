@@ -10,7 +10,7 @@ namespace ooa::dts::lbr {
 
 using Bytes = std::span<const std::uint8_t>;
 using Chunks = std::array<Bytes, 128>;
-enum class Mix { original, embedded_stereo };
+enum class Mix { original, embedded_stereo, coded, ecs_v1 };
 
 struct Initialization {
     unsigned rate{}, groups{}, version{}, flags{}, original_bitrate{}, scaled_bitrate{};
