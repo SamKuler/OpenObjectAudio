@@ -157,15 +157,20 @@ class Session {
         return static_cast<double>(status_.clock_position) / static_cast<double>(status_.clock_frequency);
     }
 
+    enum class Request { probe, start, resume };
+
     // Query and playback share the queue snapshot, content checks and
     // endpoint selection. Only playback keeps the client for Initialize.
     Probe negotiate(const wchar_t* id, ooa_transport* queue, Output::Settings settings, Subformat format,
-                    ooa_transport_api_v1& api, ooa_transport_period& first, const Boundary* resume = nullptr) {
+                    ooa_transport_api_v1& api, ooa_transport_period& first, Request request) {
         using enum Probe::Result;
         if (!id || !*id) return {unavailable};
         if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
-            api.peek_output(queue, &first) != OOA_TRANSPORT_OK ||
-            (resume ? !resume->matches(queue, first) : first.first_carrier_frame != 0)) return {invalid_source};
+            api.peek_output(queue, &first) != OOA_TRANSPORT_OK) return {invalid_source};
+        // A probe may inspect either valid playback origin without claiming it.
+        if (first.first_carrier_frame) {
+            if (request == Request::start || !boundary_.matches(queue, first)) return {invalid_source};
+        } else if (request == Request::resume) return {invalid_source};
         const auto stream = iec::identify(first);
         if (!stream.periods) return {invalid_request};
         Content content{settings.content_rate_hz, settings.speaker_mask, settings.average_bytes_per_sec};
@@ -201,23 +206,23 @@ public:
         if (status_.state == State::running) return {Probe::Result::busy};
         ooa_transport_api_v1 api{};
         ooa_transport_period first{};
-        const auto result = negotiate(id, queue, settings, format, api, first);
+        const auto result = negotiate(id, queue, settings, format, api, first, Request::probe);
         device_.close(false);
         return result;
     }
 
     Status start(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
                  Subformat format = Subformat::standard) {
-        return begin(id, queue, settings, format, nullptr);
+        return begin(id, queue, settings, format, Request::start);
     }
 
     Status resume_programme(const wchar_t* id, ooa_transport* queue, Output::Settings settings) {
-        return begin(id, queue, settings, Subformat::standard, &boundary_);
+        return begin(id, queue, settings, Subformat::standard, Request::resume);
     }
 
 private:
     Status begin(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
-                 Subformat format, const Boundary* resume) {
+                 Subformat format, Request request) {
         if (status_.state == State::running) return {State::busy};
         status_ = {};
         retry_ = false;
@@ -225,7 +230,7 @@ private:
         ooa_transport_period first{};
         // The transport identifies TrueHD, but its E-AC-3 snapshot cannot establish JOC.
         if (format == Subformat::ddplus_atmos) return close(State::unsupported_format);
-        const auto check = negotiate(id, queue, settings, format, api, first, resume);
+        const auto check = negotiate(id, queue, settings, format, api, first, request);
         if (check.result == Probe::Result::invalid_source) return close(State::invalid_source);
         if (check.result == Probe::Result::invalid_request) return close(State::unsupported_format);
         status_.carrier_rate_hz = first.carrier_rate_hz;
@@ -251,6 +256,7 @@ private:
 
         stride_ = 2u * first.carrier_channels;
         bytes_ = stride_ * status_.buffer_frames;
+        const bool resume = request == Request::resume;
         if (resume && bytes_ < 8) return close(State::unavailable);
         origin_ = first.first_carrier_frame;
         period_bytes_left_ = stride_ * first.carrier_frames;

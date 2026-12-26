@@ -49,9 +49,10 @@ public:
     Output(const Output&) = delete;
     Output& operator=(const Output&) = delete;
 
-    // Query a selected endpoint from a fresh, preloaded queue. Neither
-    // initializes an audio stream nor consumes data. Buffer sizing and
-    // total_frames apply at start only. A running Output returns busy.
+    // Query a selected endpoint from a fresh, preloaded queue or a boundary
+    // retained for resume_programme(). Skip stream initialization and keep
+    // the queue and boundary intact. Buffer sizing and total_frames apply
+    // to playback only. A running Output returns busy.
     [[nodiscard]] Probe probe(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings,
                               Subformat format = Subformat::standard);
 

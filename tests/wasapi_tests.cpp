@@ -479,6 +479,7 @@ void programme_switch() {
             CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 1536);
             status = session.resume_programme(L"surround", source.queue, replacement);
         } else {
+            CHECK(session.probe(L"surround", source.queue, replacement).result == Output::Probe::Result::invalid_source);
             CHECK(session.resume_programme(L"surround", source.queue, replacement).state == State::invalid_source);
             CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
             source.wire.clear();
@@ -502,19 +503,53 @@ void programme_chain() {
     for (unsigned mode : {1u, 2u, 1u})
         source.push(eac3_fixture::channel_frame(mode, false, 2048, false, {}, {}, {.later_dynrng = blocks}));
     source.finish();
-    Endpoint device;
+    struct SwitchingEndpoint : Endpoint {
+        std::uint64_t frequency{};
+        int connect(std::uint64_t& value) {
+            const auto hr = Endpoint::connect(value);
+            value = frequency;
+            return hr;
+        }
+        int wait(unsigned timeout) {
+            const auto hr = Endpoint::wait(timeout);
+            // The event precedes the last submitted frame's end by one tick.
+            ticks = (received.size() / stride) * frequency / 192000 - 1;
+            return hr;
+        }
+        void wait_for_clock() { ++polls; ++ticks; }
+    } device;
     Session session(device);
     Bytes joined;
+    constexpr std::uint64_t clocks[]{192000, 10000000, 768000}; // Frames, 100 ns, bytes.
+    constexpr auto endpoints = std::array{L"A", L"B", L"C"};
     for (unsigned i = 0; i < 3; ++i) {
         device.frames = 1536u << i;
-        auto status = i ? session.resume_programme(L"B", source.queue, i == 1 ? stereo : mono)
-                        : session.start(L"A", source.queue, mono);
-        CHECK(status.state == State::running && status.carrier_rate_hz == 192000 && !status.clock_position);
-        CHECK(ooa::iec::word(device.descriptor, 44) == (i == 1 ? 2 : 1));
+        device.frequency = clocks[i];
+        auto settings = i == 1 ? stereo : mono;
+        settings.requested_frames = device.frames;
+        settings.total_frames = 6144;
+        if (i) {
+            device.open_error = Endpoint::unsupported;
+            CHECK(session.probe(L"rejected", source.queue, settings).result == Output::Probe::Result::unsupported);
+            device.open_error = 0;
+        }
+        const auto probe = session.probe(endpoints[i], source.queue, settings);
+        CHECK(probe.result == Output::Probe::Result::supported && probe.minimum_period_100ns == 40000);
+        CHECK(device.periods.size() == i && device.starts == i && device.stops == i);
+        const auto descriptor = device.descriptor;
+        CHECK(ooa::iec::word(descriptor, 44) == (i == 1 ? 2 : 1));
+        ooa_transport_period head{};
+        CHECK(source.api.peek_output(source.queue, &head) == OOA_TRANSPORT_OK && head.first_carrier_frame == 6144 * i);
+        auto status = i ? session.resume_programme(endpoints[i], source.queue, settings)
+                        : session.start(endpoints[i], source.queue, settings);
+        CHECK(device.descriptor == descriptor && device.id == endpoints[i]);
+        CHECK(status.state == State::running && status.carrier_rate_hz == 192000);
+        CHECK(status.clock_frequency == clocks[i] && !status.clock_position && !status.qpc_100ns);
         CHECK(session.resume_programme(L"other", source.queue, mono).state == State::busy);
         while (status.state == State::running) status = session.pump(1000);
         CHECK(status.state == (i == 2 ? State::drained : State::discontinuity));
-        CHECK(status.submitted_frames == 6144 && status.clock_position == 6144 * 3 && !status.trailing_frames);
+        CHECK(status.submitted_frames == 6144 && !status.trailing_frames);
+        CHECK(device.polls == i + 1 && status.clock_position == 32 * clocks[i] / 1000);
         joined.insert(joined.end(), device.received.begin(), device.received.end());
     }
     CHECK(joined == source.wire && device.starts == 3 && device.stops == 3);
@@ -545,6 +580,7 @@ void programme_boundary_ownership() {
     std::array<std::uint8_t, 512 * 4> skip{};
     ooa_transport_delivery read{};
     CHECK(other.api.read_output(other.queue, skip.data(), skip.size(), &read) == OOA_TRANSPORT_OK);
+    CHECK(session.probe(L"B", other.queue, surround).result == Output::Probe::Result::invalid_source);
     CHECK(session.resume_programme(L"B", other.queue, surround).state == State::invalid_source);
     CHECK(device.opens == 1);
 
@@ -565,6 +601,7 @@ void programme_boundary_ownership() {
     CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
     CHECK(run().state == State::discontinuity);
     session.stop();
+    CHECK(session.probe(L"B", source.queue, surround).result == Output::Probe::Result::invalid_source);
     CHECK(session.resume_programme(L"B", source.queue, surround).state == State::invalid_source);
 }
 

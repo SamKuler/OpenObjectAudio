@@ -60,14 +60,17 @@ const auto playback = output.probe(endpoint_id, queue, settings);
 const auto mat21 = output.probe(endpoint_id, queue, settings, Output::Subformat::mat_2_1);
 ```
 
-`probe`、`start` 和 `start_with_subformat` 都从第 0 帧的 `peek_output` 快照构造描述符。默认的 `Subformat::standard` 与 `start` 一致。对 E-AC-3 可额外查询 `ddplus_atmos`，对 TrueHD 可显式查询 `mat_1_0`、`mat_2_0`、`mat_2_1`。查询在 [IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported) 和 [GetDevicePeriod](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 后释放客户端，队列读取位置和当前播放状态保持原样。`requested_frames` 和 `total_frames` 仅在启动时使用。
+`probe` 从 `peek_output` 快照构造描述符。它可查询新队列的第 0 帧，也可查询同一 `Output` 在[节目切换时保留的队首](#末包时钟和恢复)。宿主可逐个查询候选端点，再选定一个端点启动或续播。
+
+默认的 `Subformat::standard` 与 `start` 一致。对 E-AC-3 可额外查询 `ddplus_atmos`，对 TrueHD 可显式查询 `mat_1_0`、`mat_2_0`、`mat_2_1`。查询在 [IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported) 和 [GetDevicePeriod](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 后释放客户端，队列读取位置、节目边界和当前播放状态保持原样。`requested_frames` 和 `total_frames` 仅在启动或续播时使用。
 
 | `Output::Probe::Result` | 含义 |
 | --- | --- |
 | `supported` | 驱动接受描述符。`hresult == 0` 时，`minimum_period_100ns` 给出独占模式最短周期。读取周期失败时保留格式答复，`hresult` 给出该次错误，周期字段为零。 |
 | `unsupported` | 驱动明确拒绝该描述符，`hresult` 为 `AUDCLNT_E_UNSUPPORTED_FORMAT`。 |
 | `unavailable` | 端点 ID 为空、端点失效或系统查询失败，`hresult` 保留系统错误码。 |
-| `invalid_source`、`invalid_request` | 队首缺少可用的第 0 帧快照，或所选节目、子类型及载波无法构成有效描述符。两种情况均跳过端点查询。 |
+| `invalid_source` | 队首缺少可用的第 0 帧或保留的节目边界，跳过端点查询。 |
+| `invalid_request` | 所选节目、子类型及载波无法构成有效描述符，跳过端点查询。 |
 | `busy` | 同一 `Output` 正在交付。 |
 
 ### 选择 TrueHD 播放描述符
@@ -103,7 +106,9 @@ const auto status = output.start_with_subformat(
 
 若首周期的节目参数与请求冲突，启动入口返回 `unsupported_format`。若后续周期与已协商的节目参数冲突，适配器将该周期留在队首，等待已提交的整包排空后返回 `discontinuity`。此时 `trailing_frames` 表示从旧节目读出、因不足整包而未提交的帧数。预装首包期间遇到这种切换时，端点尚未启动，`submitted_frames` 为零。
 
-当 `pump()` 检出节目采样率或声道数变化，且旧节目整包排空、`trailing_frames` 和 `hresult` 均为零时，可在同一 `Output` 上调用 `resume_programme(endpoint_id, queue, settings)`。保留原队列和读指针，直接为下一段选择端点和 `Subformat::standard` 描述符。队列的载波位置保持连续，设备时钟、`submitted_frames` 和可选的 `total_frames` 从新节目起算。描述符或缓冲协商失败时可以重试，进入首包预装后会消耗队列数据。`stop()` 会清除保留的边界。
+当 `pump()` 检出节目采样率或声道数变化，且唤醒时设备播放位置仍在已提交区间内或恰好到达末端时，适配器等待旧节目整包排空。`trailing_frames` 和 `hresult` 均为零时，适配器保留下一个 IEC 周期的起点。
+
+宿主保持同一队列的独占读取权和当前读指针，可在同一 `Output` 上用新节目参数查询候选端点，再调用 `resume_programme(endpoint_id, queue, settings)`。续播会重新协商选定端点的 `Subformat::standard` 描述符。队列的载波位置保持连续，设备时钟、`submitted_frames` 和可选的 `total_frames` 从新节目起算。描述符或缓冲协商失败时可以重试，进入首包预装后会消耗队列数据。`stop()` 会清除保留的边界。
 
 宿主需保留重新定位所需的 AU。预装期间切换、旧节目留有余帧、设备故障或时钟跳变时，应停下生产线程，重置队列并按目标节目重新预装和协商。计划内的切换可预先分段，分别选择整除各段长度的设备缓冲。
 
@@ -138,6 +143,6 @@ MAT 1.0 使用五个 2,304 帧的设备缓冲交付三个周期。首次唤醒�
 
 掉线恢复用例把六个可区分的 AC-3 帧交给 512 和 1,152 帧的设备缓冲，在启动后第 0 次、第 1 次、中途和倒数第二次 `pump` 让等待、取时钟、`GetBuffer` 或 `ReleaseBuffer` 报告设备失效，或让事件停止到达。最后一次 `pump` 只等待排空，另测其中的等待失效、取时钟失效和事件停止。设备失效返回 `interrupted`，事件停止返回 `timeout`。等待或取时钟失败时，状态保留上次确认的播放时钟。`submitted_frames` 不计未释放的包。宿主停止后重置队列，按最后确认的播放位置取所在 AU 重新预装，在替换端点上启动。失败前收到的、该 AU 之前的载波，加上重开后收到的全部载波，与不中断的交付逐字节相同。从 AU 边界续播会改变流末尾相对设备缓冲的位置：1,152 帧缓冲能整除完整的六帧，从第三或第五帧续播时却余 384 或 768 帧，按[末包规则](#末包时钟和恢复)返回 `incomplete_packet`。用例随后以 512 帧缓冲重开，得到完整结果。
 
-内存端点另用同一队列连续交付单声道、立体声、单声道三段 E-AC-3。三次分别请求 1,536、3,072 和 6,144 帧的设备缓冲，拼接后的字节与原载波一致。DTS 用例覆盖声道数与采样率变化、换端点、协商失败后重试、队列归属和停止后重新预装。
+同一队列连续交付单声道、立体声、单声道三段 E-AC-3。在第 6,144 和 12,288 帧各模拟一次候选端点拒绝格式，随后查询并切换到接受该节目的端点。三次分别请求 1,536、3,072 和 6,144 帧缓冲，模拟设备时钟依次按载波帧、100 纳秒和字节计数。每段末次唤醒都比末帧结束早一个设备刻度，下一次时钟读取确认排空。每段计时 32 ms，拼接后的 73,728 字节与原载波一致。DTS 用例覆盖声道数与采样率变化、换端点、协商失败后重试、队列归属和停止后重新预装。
 
 原有入口使用 [LLVM-MinGW 20260826](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260826)（Clang 23.1.0）交叉构建了 Windows x64 适配器、示例、HDMI 工具和测试程序。`transport` 与 `wasapi` 组件分别采用同一前缀和独立前缀安装。两种配置均用 `find_package(OOAWASAPI CONFIG REQUIRED)` 链接三类宿主，覆盖旧头文件的三参数调用、`auto fn = &Output::start` 成员函数指针，以及 `start_with_subformat` 和随包示例。`resume_programme` 已通过内存端点验证，Windows 构建、实际驱动协商、设备时钟、硬件切换与接收端解码待验证。
