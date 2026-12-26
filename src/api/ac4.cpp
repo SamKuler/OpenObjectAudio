@@ -54,6 +54,7 @@ struct ooa_ac4_reader {
         decoder.set_bind_anchors((c.required_flags & OOA_AC4_BIND_ANCHORS) != 0);
         decoder.set_allow_distributed_beds((c.required_flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS) != 0);
         decoder.set_allow_direct_lfe((c.required_flags & OOA_AC4_DIRECT_LFE) != 0);
+        decoder.set_allow_direct_dual_lfe((c.required_flags & OOA_AC4_DIRECT_DUAL_LFE) != 0);
 #endif
     }
 };
@@ -90,7 +91,7 @@ constexpr uint32_t selector_flags = OOA_AC4_PRESENTATION_INDEX | OOA_AC4_PRESENT
 constexpr uint32_t width_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CHANNELS;
 constexpr uint32_t channel_flags = width_flags | OOA_AC4_GROUPED_CHANNELS;
 constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF |
-                                    OOA_AC4_DIRECT_LFE | OOA_AC4_DIRECT_BIND_SLOTS;
+                                    OOA_AC4_DIRECT_LFE | OOA_AC4_DIRECT_BIND_SLOTS | OOA_AC4_DIRECT_DUAL_LFE;
 constexpr uint32_t slot_options = OOA_AC4_AJOC_BIND_SLOTS | OOA_AC4_DIRECT_BIND_SLOTS;
 constexpr uint32_t spatial_options = OOA_AC4_ALLOW_DISTRIBUTED_BEDS |
                                      OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE |
@@ -539,6 +540,8 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
         return OOA_INVALID_ARGUMENT;
     if ((flags & direct_options) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_BIND_SLOTS) && !(flags & OOA_AC4_BIND_OAMD)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_DIRECT_DUAL_LFE) && (!(flags & OOA_AC4_DIRECT_LFE) || !(flags & OOA_AC4_DIRECT_BIND_SLOTS)))
+        return OOA_INVALID_ARGUMENT;
     if (c.input_mode > OOA_BYTE_STREAM) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF
 #ifndef OOA_HAVE_AC4_AJOC

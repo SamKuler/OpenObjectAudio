@@ -1632,10 +1632,6 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
                 std::optional<unsigned> id, Ac4Assignment assignment, std::ostream& summary) {
     const bool bind_slots = assignment != Ac4Assignment::dynamic;
     const bool distributed = assignment == Ac4Assignment::distributed;
-    ac4::AsfDecoder decoder;
-    decoder.set_allow_hfr(true);
-    decoder.set_allow_direct_lfe(true);
-    decoder.set_allow_distributed_beds(distributed);
     std::uint64_t group_offset{}, transmissions{};
     const bool core = format == "ac4-ajoc-core", adaptive = format == "ac4-ajoc-adaptive";
     const bool qin = format == "ac4-ajoc-adaptive-core-qin";
@@ -1644,6 +1640,11 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     const bool reconstruct = wet || format == "ac4-ajoc-objects";
     const bool direct_qmf = format == "ac4-objects-qmf";
     const bool direct = direct_qmf || format == "ac4-objects";
+    ac4::AsfDecoder decoder;
+    decoder.set_allow_hfr(true);
+    decoder.set_allow_direct_lfe(true);
+    decoder.set_allow_direct_dual_lfe(direct && bind_slots);
+    decoder.set_allow_distributed_beds(distributed);
     unsigned downmix_count{}, max_decorrelators{};
     PcmExport sink{output, preroll};
     std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
@@ -1761,8 +1762,10 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     if (bind_slots) assignments.report(summary, distributed);
     if (wet) summary << R"(,"max_decorrelators":)" << max_decorrelators;
     if (adaptive_core) summary << R"(,"downmix_order":"qin")";
-    if (decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
+    const bool dual_lfe = decoder.channel_mode() == ac4::AsfDecoder::object_dual_lfe_first;
+    if (dual_lfe || decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
         summary << R"(,"lfe_signal_index":0)";
+    if (dual_lfe) summary << R"(,"lfe2_signal_index":1)";
     const auto stage = direct_qmf ? "direct_qmf" : adaptive_core ? "ajoc_core_qmf"
                      : wet ? "ajoc_wet_qmf" : reconstruct ? "ajoc_dry_qmf" : "imdct";
     if (requested)
@@ -2452,6 +2455,7 @@ constexpr const char* usage =
 #endif
     "    [--assignment dynamic|declared|distributed] Use declared for signal ranges in AC-4 object modes.\n"
     "    distributed also accepts distributed beds and reports distribute_bed_channels per range.\n"
+    "    For direct beds with LFE and LFE2, declared and distributed put them at signal indices 0 and 1.\n"
     "ooa streams decode ac4-mix INPUT NEW.f32le [--mix main|associated|combined] [--associated-gain DB]\n"
     "    [--mix-switch AU:MODE[,AU:MODE...]] with the ac4-asf options. Part 2 main and associated\n"
     "    channel groups in the presentation layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"

@@ -197,6 +197,10 @@ class WrapperTests(unittest.TestCase):
         fd_queries = ("mpegh_fd_bed_22_2_indexed", "mpegh_fd_earcon") if abi >= (1, 113) else ()
         for key in fd_queries:
             self.assertIs(report[key], features["mpegh_fd"])
+        extensions = ("ac4_direct_dual_lfe", "mpegh_fd_oam_priority")
+        if abi >= (1, 115):
+            self.assertIs(report["ac4_direct_dual_lfe"], features["ac4_direct_lfe"])
+            self.assertIs(report["mpegh_fd_oam_priority"], features["mpegh_fd_objects"])
         if features["oamd_render"]:
             self.assertEqual(features["truehd_isf"], features["isf"])
         profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4}
@@ -211,6 +215,12 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 115):
+                # A newer client can load an older library. Legacy clients
+                # omit these keys and newer clients must report them disabled.
+                for key in extensions:
+                    self.assertIs(reported.pop(key, False), False)
+                    self.assertIs(report.pop(key, False), False)
             if stream_cli:
                 fields = ("abi_major", "abi_minor", "library_version", "features", "dts_clone",
                           "dts_native_auto", "dts_native_auto_clone")
@@ -230,6 +240,8 @@ class WrapperTests(unittest.TestCase):
                 fields += fd_queries
                 if abi >= (1, 114):
                     fields += ("truehd_binaural_input_rates",)
+                if abi >= (1, 115):
+                    fields += extensions
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):
@@ -248,6 +260,29 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError) as raised:
                 self.library.decoder()
             self.assertEqual(raised.exception.feature, "decode")
+
+    def test_dual_lfe_and_priority_negotiation(self):
+        lib = self.library
+        if not hasattr(lib, "can_decode_ac4_direct_dual_lfe"):
+            self.skipTest("Python package predates the AC-4 dual LFE query")
+        options = dict(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True, direct_dual_lfe=True)
+        for key in ("direct_lfe", "bind_slots"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                lib.ac4_reader(**{**options, key: False})
+        with self.assertRaises(TypeError):
+            lib.ac4_reader(**{**options, "direct_dual_lfe": 1})
+        with patch.object(lib, "abi", min(lib.abi, (1, 114))):
+            self.assertFalse(lib.can_decode_ac4_direct_dual_lfe())
+            self.assertFalse(lib.can_decode_mpegh_oam_priority())
+            with self.assertRaises(ooa.CapabilityError) as old:
+                lib.ac4_reader(**options)
+            self.assertEqual(old.exception.feature, "ac4_direct_dual_lfe")
+            self.assertFalse(old.exception.recognized)
+        if lib.abi >= (1, 115) and not lib.feature_support("ac4_direct_lfe"):
+            with self.assertRaises(ooa.CapabilityError) as disabled:
+                lib.ac4_reader(**options)
+            self.assertEqual(disabled.exception.feature, "ac4_direct_dual_lfe")
+            self.assertTrue(disabled.exception.recognized)
 
     def test_unrecognized_feature(self):
         # Model a newer binding querying the next feature ID in the loaded C table.

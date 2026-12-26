@@ -23,7 +23,7 @@ def isf_config(code):
     return [(0b0011, 4), (code, 3)]
 
 
-def audio(first, count, index, lfe):
+def audio(first, count, index, lfe, *, lfe2=False):
     # The same spectral lines as adaptive A-JOC, but direct coding
     # selects one Part 1 element per substream. No matrix or Qin rotation.
     from fixtures.ac4_adaptive import pulse
@@ -31,7 +31,12 @@ def audio(first, count, index, lfe):
     n = 2048 if index == 13 else LENGTHS[index]
     transform = (1, 1) if n >= 1536 else (3 if n >= 768 else 2, 2)
     info = [transform, (2, 6)]
-    fields = [(1, 3 if n >= 1536 else 2)] + pulse(0, n) if lfe else []
+    fields = []
+    if lfe:
+        # One band, one book 1 quad. X[0] = 32 for LFE, X[2] = -16 for LFE2.
+        fields = [(1, 3 if n >= 1536 else 2)]
+        fields += ([(1, 4), (0, 3 if n <= 512 else 5), (0b01010, 5), (116, 8), (0, 1)]
+                   if lfe2 else pulse(0, n))
     if not count:
         return bits(fields)
     # 1, 2 and 3 use mono_data / stereo_data with frontend bits.
@@ -57,10 +62,11 @@ def updates(counts, assignments, independent, *, offset=7, distribute=False, bed
     # -6 dB on the first static signal and the dedicated dynamic LFE.
     quiet = [(0, 4), (20, 6), (0, 1)] if independent else [(2, 3)]
     fixed = dynamic = 0
+    low = bed_lfe_lane if isinstance(bed_lfe_lane, tuple) else (bed_lfe_lane,)
     for lane, (count, assignment) in enumerate(zip(counts, assignments)):
         if assignment == DYNAMIC_LFE:
             fields += quiet
-        for _ in range(count + (lane == bed_lfe_lane)):
+        for _ in range(count + (lane in low)):
             if assignment in (DYNAMIC, DYNAMIC_LFE):
                 fields += position(45-dynamic, 31) if independent else [(6, 4)]
                 dynamic += 1
@@ -105,6 +111,37 @@ def assigned(seq, counts, assignments, *, slots=None, index=13, fraction=1, inde
     parts = transmissions(seq*fraction, lanes, index, fraction, independent=independent, oamd=oamd,
                           oamd_independent=oamd_independent, slots=slots, compat=compat,
                           assignments=assignments, **options)
+    return parts[0] if fraction == 1 else parts
+
+
+def dual_bed(seq, *, index=13, fraction=1, standard=True, slots=None, distribute=False,
+             only_lfe=None, oamd=None, independent=None, extra=()):
+    """L R C LFE | Ls Rs LFE2, optionally followed by full-band dynamic lanes.
+    Select only_lfe=0 or 1 for the corresponding single-LFE dynamic reference.
+    """
+    from ac4_direct_substreams_mp4 import transmissions
+
+    counts = (3, 2, *extra)
+    low = (0, 1) if only_lfe is None else (only_lfe,)
+    if independent is None:
+        independent = seq == 0
+    if only_lfe is None:
+        mask = bed_mask(0x20f if standard else 0x1003f, standard=standard)
+        roles = (mask, BED_CONTINUE) + (DYNAMIC,) * len(extra)
+    else:
+        roles = tuple(DYNAMIC_LFE if i in low else DYNAMIC for i in range(len(counts)))
+    if oamd is None:
+        oamd = updates(counts, roles, independent, distribute=distribute,
+                       bed_lfe_lane=low if only_lfe is None else None)
+    clock = index if fraction == 1 else RATES[index, fraction]
+    lanes = []
+    first = 1
+    for i, count in enumerate(counts):
+        payload = audio(first, count, clock, i in low, lfe2=i == 1)
+        lanes.append((payload, count, independent))
+        first += count
+    parts = transmissions(seq*fraction, lanes, index, fraction, independent=independent, oamd=oamd,
+                          oamd_independent=independent, slots=slots, compat=7 if extra else 1, assignments=roles)
     return parts[0] if fraction == 1 else parts
 
 

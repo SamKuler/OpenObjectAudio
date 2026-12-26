@@ -136,17 +136,21 @@ def two_programs(seq, words, *, independent=True, ids=(1, 2)):
     Substreams: presentations 0 and 1, the first group's OAMD 2 and audio
     3 and 4, the second group's OAMD 5 and audio 6. All at index 13, 48 kHz.
     """
+    lanes = [(mono(w), 1, independent) for w in words]
+    return group_and_pair(seq, independent, ids, lanes, oamd_data(positions(seq, 2), independent))
+
+
+def group_and_pair(seq, independent, ids, lanes, metadata, assignments=None):
     sync = int(independent)
     toc = [(2, 2), (seq, 10), (0, 1), (1, 1), (13, 4), (sync, 1), (0, 1), (1, 1), (0, 3), (0, 1), (0, 1)]
     for p, (identifier, group) in enumerate(zip(ids, (0, 1))):
         toc += [(1, 1), (2, 2), (1, 3), (1, 1), (identifier, 2), (0, 1), (0, 10), (0, 1), (group, 3), (0, 2),
                 (0, 1), (sync, 1), (p, 2)]
-    lanes = [(mono(w), 1, independent) for w in words]
-    toc += group_bits(lanes, [3, 4], 2, independent, 1)
+    toc += group_bits(lanes, [3, 4], 2, independent, 1, assignments=assignments)
     toc += group_bits([(audio_data(2, 13), 2, independent)], [6], 5, independent, 1)
     pres = bits([(0, 1), (96, 7), (0, 1), (1, 5), (0, 4)])
     md = bits([(0, 4), (1, 7), (0, 3)])
-    payloads = [pres, pres, oamd_data(positions(seq, 2), independent)]
+    payloads = [pres, pres, metadata]
     payloads += [struct.pack('>H', len(a) << 1) + a + md for a, _, _ in lanes]
     pair = audio_data(2, 13)
     payloads += [oamd_data([(62 - x, y) for x, y in positions(seq, 2)], independent),
@@ -438,6 +442,33 @@ class DirectSubstreamsHost(unittest.TestCase):
         self.assertEqual(self.decode([plain], direct_lfe=True), [objects])
         if library.feature_support('ac4_direct_substreams'):
             self.assertEqual(self.decode([second], direct_lfe=True), [block])
+
+    def test_switch_between_dual_bed_and_dynamic_pair(self):
+        if not hasattr(library, "can_decode_ac4_direct_dual_lfe") or not library.can_decode_ac4_direct_dual_lfe():
+            self.skipTest("requires direct AC-4 dual LFE")
+        from fixtures import ac4_direct as d
+        units = []
+        roles = (d.bed_mask(0x20f), d.BED_CONTINUE)
+        for i in range(6):
+            sync = i in (0, 3)
+            lanes = [(d.audio(1, 3, 13, True), 3, sync), (d.audio(4, 2, 13, True, lfe2=True), 2, sync)]
+            updates = d.updates((3, 2), roles, sync, bed_lfe_lane=(0, 1))
+            units.append(group_and_pair(i, sync, (1, 2), lanes, updates, roles))
+        plain = dict(direct_objects=True, bind_oamd=True)
+        dual = dict(plain, bind_slots=True, direct_lfe=True, direct_dual_lfe=True)
+        wanted = (1, 2, 2, 1, 2, 1)
+        for modes in ({1: dual, 2: plain}, {2: plain, 1: dual}):
+            with library.ac4_playback(modes) as playback:
+                playback.select(wanted[0])
+                intervals = switched(playback, units, wanted)
+            Playback.compare(self, intervals, wanted, modes, units)
+            for interval in intervals:
+                selected = interval.selected[0]
+                if interval.selected_id == 1:
+                    self.assertEqual([s.bed_role for s in selected.slots], [3, 16, 0, 1, 2, 4, 5])
+                    self.assertNotEqual(selected.pcm[::7].tobytes(), selected.pcm[1::7].tobytes())
+                else:
+                    self.assertEqual((selected.lfe_count, selected.channels), (0, 2))
 
     def test_program_switch(self):
         self.require_multi_substream_group()

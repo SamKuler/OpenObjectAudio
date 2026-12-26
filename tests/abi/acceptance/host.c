@@ -275,12 +275,21 @@ static void capabilities(const ooa_api_v1* api) {
     const char* headphones = flag_query(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_BINAURAL_96K,
                                         114, supported[OOA_CAP_TRUEHD_BINAURAL]);
 #endif
+#if OOA_ABI_MINOR >= 115
+    const char* priority = flag_query(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PRIORITY,
+                                      115, supported[OOA_CAP_MPEGH_FD_OBJECTS]);
+    const char* dual = flag_query(api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE,
+                                  115, supported[OOA_CAP_AC4_DIRECT_LFE]);
+#endif
     printf("{\"fact\":\"capabilities\",\"version\":");
     json_string(version);
 #if OOA_ABI_MINOR >= 113
     printf(",\"flag_queries\":{\"mpegh_fd_bed_22_2_indexed\":%s,\"mpegh_fd_earcon\":%s", indexed, earcon);
 #if OOA_ABI_MINOR >= 114
     printf(",\"truehd_binaural_96k\":%s", headphones);
+#endif
+#if OOA_ABI_MINOR >= 115
+    printf(",\"mpegh_fd_oam_priority\":%s,\"ac4_direct_dual_lfe\":%s", priority, dual);
 #endif
     putchar('}');
 #endif

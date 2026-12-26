@@ -49,6 +49,8 @@ public:
     // order. Off by default, so existing direct-object hosts keep their
     // full-band layout.
     void set_allow_direct_lfe(bool enabled) noexcept { allow_direct_lfe_ = enabled; }
+    // §6.3.2.10.6 permits a second named LFE in the same direct bed.
+    void set_allow_direct_dual_lfe(bool enabled) noexcept { allow_direct_dual_lfe_ = enabled; }
     // With bind_slots, preserve the distribution flag for hosts using
     // one speaker per logical role (TS 103 448 §5.2.5, Table 6).
     void set_allow_distributed_beds(bool enabled) noexcept { allow_distributed_beds_ = enabled; }
@@ -89,15 +91,15 @@ public:
         shape_ = Ac4Audio{.channel_mode = mode, .channel_count = channels};
     }
     // Direct objects in substream declaration order. With bound OAMD,
-    // bind_slots also accepts explicit beds and ISF. The group's single
-    // LFE, dynamic or declared in a bed, moves to output 0 (object_lfe_first).
+    // bind_slots also accepts explicit beds and ISF. Dedicated LFEs
+    // precede the full-band signals in LFE, LFE2 order.
     // Select the IMDCT or shared object QMF clock for the whole stream.
     [[nodiscard]] Result decode_objects(const Input& input, bool bind_oamd = false, bool direct_qmf = false,
                                         bool bind_slots = false);
     // Part 2 static downmix only. The 5.X output is channel-based.
     [[nodiscard]] Result decode_ajoc_core(const Input& input);
-    static constexpr unsigned max_fullband_objects = 17; // Direct or reconstructed, plus optional LFE.
     static constexpr unsigned object_lfe_first = UINT32_MAX - 1;
+    static constexpr unsigned object_dual_lfe_first = UINT32_MAX - 2;
 #ifdef OOA_HAVE_AC4_AJOC
     // Core binds the first OAMD portion. More than three full-band
     // signals require the caller to select the matrix input order (Qin).
@@ -172,6 +174,7 @@ private:
     unsigned fraction_{1}, transmission_index_{};
     bool allow_hfr_{};
     bool allow_direct_lfe_{};
+    bool allow_direct_dual_lfe_{};
     bool allow_distributed_beds_{};
     std::vector<Synthesis> transforms_;
     FrameClock clock_;

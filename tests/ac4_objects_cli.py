@@ -110,6 +110,16 @@ def check_pcm(test, count, index, pcm, units=1):
                 test.assertAlmostEqual(pcm[i*count+ch], expected, delta=5e-8)
 
 
+def dual_bed_reference(decode, count, index):
+    from fixtures.ac4_direct import dual_bed
+
+    # Each single-LFE stream yields its low-frequency signal followed by
+    # the same five full-band signals. Insert the second LFE after the first.
+    first, second = (decode(b''.join(dual_bed(i, index=index, only_lfe=lane) for i in range(count)))[1]
+                     for lane in (0, 1))
+    return b''.join(first[p:p+4] + second[p:p+4] + first[p+4:p+24] for p in range(0, len(first), 24))
+
+
 class DirectObjects(unittest.TestCase):
     def run_file(self, coded, *args, reject=False, kind='ac4-objects'):
         with tempfile.TemporaryDirectory() as tmp:
@@ -264,6 +274,7 @@ class DirectObjects(unittest.TestCase):
         slots = [dict(kind='bed', speaker=r) for r in ('LFE', 'L', 'R', 'C', 'Ls', 'Rs')]
         self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=4804, slots=slots)])
         self.assertEqual(report['lfe_signal_index'], 0)
+        self.assertNotIn('lfe2_signal_index', report)
         # Table E.15 identifies a bed. A static LFE does not add a dynamic object.
         for flags in (8, 12, 4):
             dsi = group_dsi(3, 1, [(0, None, flags)])
@@ -274,6 +285,35 @@ class DirectObjects(unittest.TestCase):
                 self.assertEqual(self.run_file(data, *args)[1], expected)
             else:
                 self.run_file(data, *args, reject=True)
+
+    def test_declared_dual_lfe_and_movie(self):
+        from ac4_direct_substreams_mp4 import group_dsi
+        from fixtures.ac4_direct import DYNAMIC_LFE, assigned, dual_bed
+
+        # The second substream comes first on the wire. Equivalent group
+        # and speaker masks alternate across the same continuous bed.
+        packets = [dual_bed(i, index=3, standard=i != 1, slots=(3, 2)) for i in range(3)]
+        raw = b''.join(packets)
+        self.run_file(raw, reject=True)
+        # A pair of dynamic b_lfe flags provides no LFE2 identity.
+        ambiguous = assigned(0, (1, 1), (DYNAMIC_LFE, DYNAMIC_LFE))
+        self.run_file(ambiguous, '--assignment', 'declared', reject=True)
+        report, pcm = self.run_file(raw, '--assignment', 'declared')
+        self.assertEqual((report['channels'], report['lfe_signal_index'], report['lfe2_signal_index']), (7, 0, 1))
+        slots = [dict(kind='bed', speaker=r) for r in ('LFE', 'LFE2', 'L', 'R', 'C', 'Ls', 'Rs')]
+        self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=4804, slots=slots)])
+        expected = dual_bed_reference(self.run_file, len(packets), 3)
+        self.assertEqual(pcm, expected)
+
+        # Each movie run crosses an AU boundary, with a gap between runs.
+        origin = 2**35
+        data, _ = movie([p[4:] for p in packets], [8008]*3, start=origin, scale=240000, movie_scale=48000,
+                        edits=[(13, origin+3197*5), (7, -1), (33, origin+1597*5)], edit_version=1,
+                        dsi=group_dsi(3, 1, [(0, None, 8)]*2), sync=[True, False, False])
+        edited, output = self.run_file(data, '--assignment', 'declared', '--coded-stream', '1', '--timeline', 'movie')
+        self.assertEqual(output, expected[3197*28:3210*28] + bytes(7*28) + expected[1597*28:1630*28])
+        self.assertEqual(edited['slot_ranges'], [dict(first_frame=0, frames=13, slots=slots),
+                                                dict(first_frame=20, frames=33, slots=slots)])
 
     def test_bed_instance_splice(self):
         from fixtures.ac4_direct import BED_CONTINUE, assigned, bed_mask

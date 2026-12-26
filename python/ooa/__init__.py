@@ -104,9 +104,11 @@ MPEGH_FD_BED_22_2 = 4096
 MPEGH_FD_OAM_REUSE = 8192
 MPEGH_FD_BED_22_2_INDEXED = 16384
 MPEGH_FD_EARCON = 32768
+MPEGH_FD_OAM_PRIORITY = 65536
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 TRUEHD_BINAURAL_96K = 128
+AC4_DIRECT_DUAL_LFE = 33554432
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -641,6 +643,11 @@ class Library:
         return self.abi >= (1, 112) and bool(self._capability(
             FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_REUSE).supported)
 
+    def can_decode_mpegh_oam_priority(self) -> bool:
+        """Whether the MPEG-H FD object reader accepts dynamic priority while retaining all objects."""
+        return self.abi >= (1, 115) and bool(self._capability(
+            FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_PRIORITY).supported)
+
     def can_decode_mpegh_bed_22_2(self) -> bool:
         """Return whether a plain MPEG-H bed reader can deliver CICP 13 in 24-channel order."""
         return self.abi >= (1, 111) and bool(self._capability(
@@ -900,6 +907,11 @@ class Library:
             return "unavailable"
         return "multiple" if self.feature_support("ac4_direct_substreams") else "single"
 
+    def can_decode_ac4_direct_dual_lfe(self) -> bool:
+        """Whether direct AC-4 beds can deliver LFE and LFE2 with separate signal identities."""
+        return self.abi >= (1, 115) and bool(self._capability(
+            FEATURES.index("ac4_direct_lfe"), required_flags=AC4_DIRECT_DUAL_LFE).supported)
+
     def can_render_psr_extent(self) -> bool:
         """Whether PSR panning handles near-field points and spread."""
         return self._scene_capability("scene_render", 56, 0)
@@ -1078,6 +1090,7 @@ class Library:
                 "psr_auto": self.can_render_psr_auto(),
                 "psr_extent": self.can_render_psr_extent(),
                 "ac4_direct_object_substreams": self.ac4_direct_object_substreams(),
+                "ac4_direct_dual_lfe": self.can_decode_ac4_direct_dual_lfe(),
                 "dts_clone": self.can_clone("dts_decode"),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
@@ -1134,6 +1147,7 @@ class Library:
                 "native_render_profile": native, "native_render_profiles": native_profiles,
                 "mpegh_fd_bed_22_2": self.can_decode_mpegh_bed_22_2(),
                 "mpegh_fd_oam_reuse": self.can_reuse_mpegh_oam(),
+                "mpegh_fd_oam_priority": self.can_decode_mpegh_oam_priority(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
@@ -1185,8 +1199,8 @@ class Library:
                    direct_objects: bool = False, bind_oamd: bool = False,
                    ajoc: str | None = None, qin_order: bool = False, bind_slots: bool = False,
                    allow_distributed_beds: bool = False, direct_qmf: bool = False, direct_lfe: bool = False,
-                   bind_zones: bool = False, bind_divergence: bool = False, bind_width: bool = False,
-                   bind_anchors: bool = False, hfr: bool = False,
+                   direct_dual_lfe: bool = False, bind_zones: bool = False, bind_divergence: bool = False,
+                   bind_width: bool = False, bind_anchors: bool = False, hfr: bool = False,
                    presentation_index: int | None = None, presentation_id: int | None = None) -> Ac4Reader:
         """Read AC-4 channels or objects. A-JOC modes include static or adaptive Core and Full outputs.
         With bind_slots=True (ABI 1.109), ajoc="adaptive_core" identifies downmix
@@ -1208,16 +1222,18 @@ class Library:
         supply a zero-based presentation_index or a unique presentation_id (ABI 1.85).
         direct_lfe=True (ABI 1.102) accepts an LFE in the first direct object
         substream. With ac4_direct_substreams (ABI 1.103), any one substream
-        may carry it. The LFE is always delivered as signal 0."""
+        may carry it. The LFE is always delivered as signal 0.
+        Add direct_dual_lfe=True to direct_lfe=True and bind_slots=True for
+        a bed carrying both LFE and LFE2 as signals 0 and 1 (ABI 1.115)."""
         from .ac4 import Ac4Reader
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
                          seven_channels=seven_channels, grouped_channels=grouped_channels,
                          direct_objects=direct_objects, bind_oamd=bind_oamd,
                          ajoc=ajoc, qin_order=qin_order, bind_slots=bind_slots,
                          allow_distributed_beds=allow_distributed_beds,
-                         direct_qmf=direct_qmf, direct_lfe=direct_lfe, bind_zones=bind_zones,
-                         bind_divergence=bind_divergence, bind_width=bind_width, bind_anchors=bind_anchors,
-                         hfr=hfr, presentation_index=presentation_index,
+                         direct_qmf=direct_qmf, direct_lfe=direct_lfe, direct_dual_lfe=direct_dual_lfe,
+                         bind_zones=bind_zones, bind_divergence=bind_divergence, bind_width=bind_width,
+                         bind_anchors=bind_anchors, hfr=hfr, presentation_index=presentation_index,
                          presentation_id=presentation_id)
 
     def ac4_playback(self, configs: Mapping[int, Mapping[str, object]], *,

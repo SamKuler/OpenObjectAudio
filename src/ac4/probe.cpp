@@ -353,8 +353,8 @@ class Directory {
             else if (read()) a.direct_assignment = {Kind::standard_bed, bed_code()};
             else if (read()) a.direct_assignment = {Kind::individual_bed, read(17)};
             else a.direct_assignment = {Kind::standard_bed, read(10)};
-            // §6.3.2.10.4–6: a bed's single LFE belongs to the start
-            // substream, where its assignment replaces the dynamic flag.
+            // §6.3.2.10.4–6: the bed assignment signals the first LFE.
+            // The group resolves LFE2 on the following continuation.
             a.lfe = a.direct_assignment.lfe_index().has_value();
         } else if (read()) {
             if (read()) a.direct_assignment = {Kind::isf, isf()};
@@ -393,7 +393,21 @@ class Directory {
             g.oamd_independent = read();
             if (present) g.oamd_substream = index();
         }
-        for (unsigned i = 0; i < n; ++i) audio(g, factor, true, channel, present, hsf);
+        for (unsigned i = 0; i < n; ++i) {
+            audio(g, factor, true, channel, present, hsf);
+            auto& lane = g.audio.back();
+            using Kind = Ac4DirectAssignment::Kind;
+            if (!i || lane.direct_assignment.kind != Kind::bed_continuation) continue;
+            // §6.3.2.10.6, Tables 64–65. A dual-LFE mask supplies the
+            // second substream's mono_data(1) even though it has no mask.
+            const auto& first = g.audio[i - 1];
+            const auto& bed = first.direct_assignment;
+            const auto second = bed.kind == Kind::standard_bed ? 0x200u : 0x10000u;
+            if (first.lfe && (bed.value & second)) {
+                lane.lfe = true;
+                ++lane.object_count;
+            }
+        }
         content(g);
     }
 

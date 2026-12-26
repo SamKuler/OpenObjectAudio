@@ -34,6 +34,10 @@ class Availability(unittest.TestCase):
             enabled = not args.disabled and library.abi >= (1, 112)
             self.assertEqual(library.can_reuse_mpegh_oam(), enabled)
             self.assertEqual(report['mpegh_fd_oam_reuse'], enabled)
+        if hasattr(library, 'can_decode_mpegh_oam_priority'):
+            enabled = not args.disabled and library.abi >= (1, 115)
+            self.assertEqual(library.can_decode_mpegh_oam_priority(), enabled)
+            self.assertEqual(report['mpegh_fd_oam_priority'], enabled)
         if hasattr(ooa, 'MPEGH_FD_BED_22_2'):
             enabled = not args.disabled and library.abi >= (1, 111)
             self.assertEqual(library.can_decode_mpegh_bed_22_2(), enabled)
@@ -939,6 +943,67 @@ class MpeghHost(unittest.TestCase):
                             self.check_object_updates(block, 0, (last, *targets), ends)
                         self.check_object_updates(blocks[4], 0, (last, after), (N,))
                         self.check_object_updates(blocks[5], 0, (after, after), (N,))
+
+    def require_priority(self):
+        self.require_objects()
+        if library.abi < (1, 115):
+            self.skipTest('dynamic object priority requires ABI 1.115')
+
+    def test_priority_motion_and_reuse(self):
+        self.require_priority()
+        from mpegh_oam import LEFT, RIGHT, TRIMS, priority_program, priority_reference
+        cfg, raw = priority_program(True)
+        _, units = priority_program(False)
+        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg) as reader:
+            full = list(reader.decode(raw))
+        with library.mpegh_reader(objects=True) as reader:
+            stream = b''.join(units)
+            blocks = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode(units, preroll=2)), blocks[2:])
+        # AU 1 is completely trimmed but its two new targets return
+        # on the subsequent missing and zero-length OAM elements.
+        half = ((RIGHT, LEFT, RIGHT), (512, N))
+        moves = (((RIGHT, LEFT, RIGHT, RIGHT), (256, 768, N)), half, half, half,
+                 ((RIGHT, LEFT, LEFT, LEFT), (256, 768, N)),
+                 ((LEFT, RIGHT), (N,)), ((RIGHT, LEFT), (N,)))
+        dry, clock = priority_reference(), 0
+        self.assertEqual((len(full), len(blocks)), (len(moves), len(moves)))
+        for i, ((states, ends), trim, whole, block) in enumerate(zip(moves, TRIMS, full, blocks)):
+            self.check_reference(whole, dry[i*N:(i+1)*N], (), objects=2)
+            self.check_object_updates(whole, 0, states, ends)
+            self.assertEqual(block.object_updates, whole.object_updates)
+            head, tail = max(trim, 0), max(-trim, 0)
+            self.assertEqual((block.access_unit, block.start_sample, block.trim_start, block.trim_end,
+                              block.frames), (i, clock, head, tail, N-head-tail))
+            self.assertEqual(block.pcm, whole.pcm[2*head:2*(N-tail)])
+            clock += block.frames
+
+    def test_priority_spread_and_truncation(self):
+        self.require_priority()
+        from fixtures import mpegh_spread as spread
+        cfg = oam.config(sequence='S', oam=align('11010'))
+        seed = oam.au(0, align('1' + spread.POSITION + spread.MAX + '010'), sequence='S')
+        # The two-bit priority change follows three independently coded
+        # spread differences.
+        move = oam.au(1, align('00' '1' '000' '0000' '111' '111' '111' '101'), sequence='S')
+        with library.mpegh_reader(objects=True, spread=True, input_mode='access_unit', raw_config=cfg) as reader:
+            first, second = (reader.push(au)[1] for au in (seed, move))
+            self.assertEqual(first.object_updates[0].last.spread, (180, 90, 15.5))
+            self.assertEqual(second.object_updates[0].first, first.object_updates[0].last)
+            w, h, d = second.object_updates[0].last.spread
+            self.assertEqual((w, h), (178.5, 87))
+            self.assertAlmostEqual(d, (2**(14/3)-1)/2)
+            ambiguous = oam.au(1, align('01' '1' + spread.POSITION + spread.ZERO + '011'), sequence='S')
+            with self.assertRaises(ooa.Error) as failed:
+                reader.push(ambiguous)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+        cfg = oam.config(step=N, oam=align('11011'))
+        payload = align(oam.intra(oam.START) + '00000111')
+        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg) as reader:
+            with self.assertRaises(ooa.Error) as failed:
+                reader.push(oam.au(0, payload[:-1]))
+            self.assertEqual(failed.exception.status_name, 'corrupt')
 
     def test_render_repeated_object_ramps(self):
         self.require_objects()

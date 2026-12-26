@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
+#include "../ac4/pcm.hpp"
 #include "../renderers/oamd_gains.hpp"
 #ifdef OOA_ISF_HEADER
 #include OOA_ISF_HEADER
@@ -27,7 +28,7 @@ ooa_slot slot_identity(const OamdSlot& slot) {
 
 ooa_status OOA_CALL ac4_slot_gains(uint32_t layout, const ooa_slot* slots, uint32_t signal_count,
                                    uint32_t signal_index, double* gains, uint32_t channels) noexcept {
-    std::array<OamdSlot, 18> native; // Up to 17 full-band outputs plus a separate LFE.
+    std::array<OamdSlot, ac4::max_object_signals> native;
     if (!slots || !gains || signal_count > native.size() || signal_index >= signal_count || !channels)
         return OOA_INVALID_ARGUMENT;
     for (uint32_t i = 0; i < signal_count; ++i) {

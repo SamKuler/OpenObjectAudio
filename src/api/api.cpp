@@ -28,7 +28,9 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     const auto ear_rates = q.required_flags & ~(OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES);
     if (q.required_flags &&
         !(q.feature == OOA_CAP_ADM_READ && q.required_flags == OOA_ADM_XML_GZIP) &&
-        !(q.feature == OOA_CAP_MPEGH_FD_OBJECTS && q.required_flags == OOA_MPEGH_FD_OAM_REUSE) &&
+        !(q.feature == OOA_CAP_AC4_DIRECT_LFE && q.required_flags == OOA_AC4_DIRECT_DUAL_LFE) &&
+        !(q.feature == OOA_CAP_MPEGH_FD_OBJECTS &&
+          (q.required_flags == OOA_MPEGH_FD_OAM_REUSE || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY)) &&
         !(q.feature == OOA_CAP_MPEGH_FD && q.required_flags == OOA_MPEGH_FD_EARCON) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED && (q.required_flags == OOA_MPEGH_FD_BED_22_2 ||
                                                q.required_flags == OOA_MPEGH_FD_BED_22_2_INDEXED)) &&

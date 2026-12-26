@@ -19,8 +19,8 @@ void padding(BitReader& bits) {
         throw "invalid MPEG-H object metadata padding"sv;
 }
 
-// Low-delay fields are transmitted in this order. Only the radius and
-// spread have unsigned absolute values. All changes are signed.
+// Low-delay position, gain and spread precede optional priority.
+// Radius and spread have unsigned absolute values. All changes are signed.
 enum Field : unsigned { azimuth, elevation, radius, gain, spread, height, depth };
 constexpr unsigned widths[]{8, 6, 4, 7, 7, 5, 4};
 
@@ -56,7 +56,7 @@ std::string_view ObjectMetadata::configure(std::span<const std::uint8_t> bytes,
     step_ = read(bits, 1) ? 1024 : 64 * (read(bits, 6) + 1);
     if (step_ != 256 && step_ != 512 && step_ != 1024) return "invalid MPEG-H object frame length";
     if (read(bits, 1) && read(bits, object_count)) return "unsupported MPEG-H screen-relative objects";
-    if (read(bits, 1)) return "unsupported MPEG-H dynamic object priority";
+    has_priority_ = read(bits, 1);
     uniform_spread_ = read(bits, 1);
     if (!uniform_spread_ && !allow_spread) return "unsupported MPEG-H nonuniform spread";
     padding(bits);
@@ -75,11 +75,14 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
     // values by field. Dynamic frames update selected objects one by one.
     auto next = history_;
     const unsigned fields = uniform_spread_ ? spread + 1 : depth + 1;
+    const auto shared = [&](bool& fixed) {
+        fixed = count_ > 1 && read(bits, 1);
+        return fixed || (count_ > 1 && read(bits, 1));
+    };
     const auto update = [&] {
         if (read(bits, 1)) {
             for (unsigned f = 0; f < next.fixed.size(); ++f) {
-                next.fixed[f] = count_ > 1 && read(bits, 1);
-                const bool common = next.fixed[f] || (count_ > 1 && read(bits, 1));
+                const bool common = shared(next.fixed[f]);
                 // All spread components share one fixed/common decision.
                 // Each object's entire tuple precedes the next object's width.
                 const auto end = f == spread ? fields : f + 1;
@@ -87,12 +90,22 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
                     for (unsigned j = f; j < end; ++j)
                         next.values[i][j] = common && i ? next.values[0][j] : absolute_value(bits, j);
             }
+            // ISO/IEC 23008-9 §§5.14.8–10. All objects are delivered.
+            // Only the fixed flag affects later payload boundaries.
+            if (has_priority_) {
+                const auto priorities = shared(next.priority_fixed) ? 1u : count_;
+                if (!bits.skip(3 * priorities)) throw "truncated MPEG-H object priority"sv;
+            }
             return;
         }
         if (independent || !next.initialized) throw "invalid differential MPEG-H object entry"sv;
         const bool absolute = read(bits, 1);
         for (unsigned i = 0; i < count_; ++i) {
             if (!read(bits, 1)) continue;
+            // Fraunhofer and the Ittiam writer disagree on the order
+            // and widths of absolute nonuniform spread with priority.
+            if (absolute && has_priority_ && !uniform_spread_ && !next.fixed[spread])
+                throw "unsupported MPEG-H absolute nonuniform spread with priority"sv;
             auto& q = next.values[i];
             const auto width = absolute ? 0 : read(bits, 3) + 2;
             for (unsigned f = 0; f < fields; ++f) {
@@ -108,6 +121,10 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
                 } else if (read(bits, 1)) {
                     q[f] += signed_code(bits, std::min(width, widths[f] + 1));
                 }
+            }
+            if (has_priority_ && !next.priority_fixed) {
+                if (absolute) (void)read(bits, 3);
+                else if (read(bits, 1)) (void)read(bits, std::min(width, 4u));
             }
         }
     };

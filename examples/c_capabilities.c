@@ -129,6 +129,9 @@ int main(void) {
     const _Bool reuse_oam = api.abi_minor >= 112 &&
         supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE);
     printf(",\"mpegh_fd_oam_reuse\":%s", reuse_oam ? "true" : "false");
+    const _Bool priority_oam = api.abi_minor >= 115 &&
+        supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PRIORITY);
+    printf(",\"mpegh_fd_oam_priority\":%s", priority_oam ? "true" : "false");
     const _Bool bed_22_2 = api.abi_minor >= 111 &&
         supports(&api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2);
     printf(",\"mpegh_fd_bed_22_2\":%s", bed_22_2 ? "true" : "false");
@@ -142,6 +145,9 @@ int main(void) {
         api.written_size >= offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose) &&
         api.truehd_add_head_pose && supports(&api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONE_HEAD_POSES);
     printf(",\"truehd_binaural_head_poses\":%s", motion ? "true" : "false");
+    const _Bool dual_lfe = api.abi_minor >= 115 &&
+        supports(&api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE);
+    printf(",\"ac4_direct_dual_lfe\":%s", dual_lfe ? "true" : "false");
     fputs(",\"ac4_direct_object_substreams\":", stdout);
     print_string(!supported[OOA_CAP_AC4_DIRECT_OBJECTS] ? "unavailable"
                  : supported[OOA_CAP_AC4_DIRECT_SUBSTREAMS] ? "multiple" : "single");

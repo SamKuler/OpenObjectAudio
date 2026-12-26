@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 114u
+#define OOA_ABI_MINOR 115u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1912,8 +1912,8 @@ enum {
        can signal it. For a bed LFE also set DIRECT_BIND_SLOTS (ABI 1.109).
        OOA_AC4_OBJECT_SIGNALS_LFE_FIRST puts the LFE at signal 0 and
        preserves the order of the full-band signals.
-       Several LFEs in one group return OOA_UNSUPPORTED. Groups without an
-       LFE keep OBJECT_SIGNALS. Without this flag a direct LFE returns
+       A second LFE needs DIRECT_DUAL_LFE. Groups without an LFE keep
+       OBJECT_SIGNALS. Without this flag a direct LFE returns
        OOA_UNSUPPORTED. */
     OOA_AC4_DIRECT_LFE = 2097152u,
     /* ABI 1.109. Bind the signalled bed or ISF prefix and dynamic suffix.
@@ -1926,18 +1926,24 @@ enum {
        A bed with one LFE also requires DIRECT_LFE. Its first substream
        must carry the LFE and cover its position in the bed assignment
        (TS 103 190-2 clauses 6.3.2.10.4 to 6.3.2.10.6). The LFE keeps
-       its bed instance at signal 0 in slots, updates and PCM. LFE2 is
-       unsupported. */
+       its bed instance at signal 0 in slots, updates and PCM. */
     OOA_AC4_DIRECT_BIND_SLOTS = 8388608u,
     /* ABI 1.112. Allow a bed with channel distribution enabled. Requires
        DIRECT_BIND_SLOTS or AJOC_BIND_SLOTS and an output block through
        distribute_bed_channels. Each role in the named layouts has one
        speaker, so ac4_slot_gains applies the usual bed matrix. The host
        owns any distribution across multiple speakers for one role. */
-    OOA_AC4_ALLOW_DISTRIBUTED_BEDS = 16777216u
+    OOA_AC4_ALLOW_DISTRIBUTED_BEDS = 16777216u,
+    /* ABI 1.115. Query OOA_CAP_AC4_DIRECT_LFE with this flag alone.
+       For ac4_create, add it to DIRECT_LFE and DIRECT_BIND_SLOTS.
+       Accept a single bed declaring LFE and LFE2 in its first and
+       second direct substreams (TS 103 190-2 clause 6.3.2.10.6).
+       Ordinary single-LFE and full-band groups keep their layouts. */
+    OOA_AC4_DIRECT_DUAL_LFE = 33554432u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
+#define OOA_AC4_OBJECT_SIGNALS_DUAL_LFE_FIRST (UINT32_MAX - 2u)
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
     uint64_t epoch;
@@ -2011,7 +2017,10 @@ typedef struct {
        direct or reconstructed object signals, without a speaker map.
        OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (1.66): channels includes
        one LFE signal followed by 1 to 17 full-band object signals.
-       ABI 1.102: also direct objects with OOA_AC4_DIRECT_LFE. */
+       ABI 1.102: also direct objects with OOA_AC4_DIRECT_LFE.
+       OOA_AC4_OBJECT_SIGNALS_DUAL_LFE_FIRST (1.115): signals 0 and 1
+       are LFE and LFE2 of the same bed, followed by 1 to 17 full-band
+       signals. PCM, slots and updates share this order. */
     uint32_t reserved_after_emdf, channel_mode;
     /* ABI 1.64. Preserve 1.63 tail padding. Updates are in time order
        then signal order. With bound or reconstructed objects, retain values until
@@ -2157,7 +2166,11 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           MHAS main programme decoding alongside label 2049 earcons.
           The reader validates the earcons and delivers main audio only.
           Query only. Creation uses the ordinary FD options. */
-       OOA_MPEGH_FD_EARCON = 32768u };
+       OOA_MPEGH_FD_EARCON = 32768u,
+       /* ABI 1.115. Query OOA_CAP_MPEGH_FD_OBJECTS with this flag alone
+          for OAM carrying dynamic object priorities. The decoder keeps all
+          objects and applies their signalled gains. Query only. */
+       OOA_MPEGH_FD_OAM_PRIORITY = 65536u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -3133,7 +3146,10 @@ typedef struct {
        the block's complete slot array. Returns channels signed amplitude
        gains in layout order, before timed activity and gain. Requires
        native OAMD rendering and, for ISF, a matching standard matrix.
-       Use ac4_point_gains and its extensions for dynamic slots. */
+       Use ac4_point_gains and its extensions for dynamic slots.
+       On single-LFE layouts both LFE and LFE2 rows address that output
+       at unity. The host chooses how to combine them or route each
+       low-frequency signal separately using its bed_role. */
     ooa_status(OOA_CALL* ac4_slot_gains)(uint32_t layout, const ooa_slot* slots,
                                         uint32_t signal_count, uint32_t signal_index,
                                         double* gains, uint32_t channels);

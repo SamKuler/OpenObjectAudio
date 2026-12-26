@@ -50,10 +50,11 @@ private:
     struct Predictor {
         std::array<Codes, max_objects> values{};
         std::array<bool, 5> fixed{};
+        bool priority_fixed{};
         bool initialized{};
     };
     unsigned first_signal_{}, count_{}, step_{};
-    bool uniform_spread_{}, allow_spread_{};
+    bool has_priority_{}, uniform_spread_{}, allow_spread_{};
     Predictor history_;
     std::vector<ObjectRamp> ramps_, authored_;
     std::vector<ObjectPoint> targets_;

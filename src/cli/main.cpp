@@ -1169,6 +1169,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_binaural_input_rates", std::move(binaural_input_rates)},
                      {"mpegh_fd_oam_reuse", api.abi_minor >= 112 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE)},
+                     {"mpegh_fd_oam_priority", api.abi_minor >= 115 &&
+                         supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PRIORITY)},
                      {"mpegh_fd_bed_22_2", api.abi_minor >= 111 &&
                          supports(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2)},
                      {"mpegh_fd_bed_22_2_indexed", api.abi_minor >= 113 &&
@@ -1179,6 +1181,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"psr_5_1", api.abi_minor >= psr_5_1.abi_minor && scene},
                      {"psr_auto", api.abi_minor >= psr_auto.abi_minor && scene},
                      {"psr_extent", api.abi_minor >= 56 && scene},
+                     {"ac4_direct_dual_lfe", api.abi_minor >= 115 &&
+                         supports(api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE)},
                      {"ac4_direct_object_substreams",
                       !features.at("ac4_direct_objects").as_bool()    ? "unavailable"
                       : features.at("ac4_direct_substreams").as_bool() ? "multiple"

@@ -8,7 +8,7 @@ from ac4_adaptive_core import check_pcm, plane
 from ac4_ajoc_cli import AjocFile, transform_length
 import ac4_ajoc_wet_cli as qmf
 from ac4_mp4 import bits, dsi_v1, movie
-from ac4_objects_cli import frame
+from ac4_objects_cli import dual_bed_reference, frame
 from ac4_rate_cli import TICKS
 from fixtures.ac4_adaptive import metadata, packet, position, timing
 
@@ -48,6 +48,20 @@ def direct(count, seq, index, rate=48000, properties=None):
 
 class DirectQmfCli(AjocFile):
     kind = 'ac4-objects-qmf'
+
+    def test_distributed_dual_lfe_drain(self):
+        from fixtures.ac4_direct import dual_bed
+
+        flags = (False, True, False, True)
+        raw = b''.join(dual_bed(i, index=12, distribute=flag) for i, flag in enumerate(flags))
+        self.run_file(raw, '--assignment', 'declared', reject=True)
+        report, pcm = self.run_file(raw, '--assignment', 'distributed', '--preroll', '1')
+        self.assertEqual((report['lfe_signal_index'], report['lfe2_signal_index']), (0, 1))
+        slots = [dict(kind='bed', speaker=r) for r in ('LFE', 'LFE2', 'L', 'R', 'C', 'Ls', 'Rs')]
+        self.assertEqual(report['slot_ranges'], [
+            dict(first_frame=400*i, frames=400, slots=slots, distribute_bed_channels=flag)
+            for i, flag in enumerate(flags[1:])])
+        self.assertEqual(pcm, dual_bed_reference(self.run_file, len(flags), 12)[400*28:])
 
     def test_declared_slots_across_delayed_splice(self):
         from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC, ISF_CONTINUE, assigned, bed_mask, isf_config

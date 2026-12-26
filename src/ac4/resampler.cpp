@@ -39,7 +39,7 @@ struct Resampler::Bank {
 
 Resampler::Resampler(unsigned index, unsigned channels)
     : block_(internal_samples(index)), channels_(channels) {
-    if (!channels || channels > 18) // Up to 17 full-band A-JOC signals plus LFE.
+    if (!channels || channels > max_object_signals)
         throw std::invalid_argument("unsupported AC-4 channel count");
     // Table 83. The worker constructs one shared bank per reduced ratio.
     switch (index) {

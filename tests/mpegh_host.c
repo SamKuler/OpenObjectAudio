@@ -1454,10 +1454,10 @@ static void mae_offsets(unsigned enabled) {
 #endif
 
 #if OOA_ABI_MINOR >= 113
-static void query_only(unsigned enabled, uint32_t feature, uint32_t flag) {
+static void query_only(unsigned enabled, uint32_t feature, uint32_t flag, unsigned first_minor) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature, .required_flags = flag};
     ooa_capability_info info = {.struct_size = sizeof(info)};
-    if (api.abi_minor >= 113) {
+    if (api.abi_minor >= first_minor) {
         CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
     } else {
         CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
@@ -1500,8 +1500,11 @@ int main(int argc, char** argv) {
     if (api.abi_minor >= 70) bed(enabled);
 #endif
 #if OOA_ABI_MINOR >= 113
-    query_only(enabled, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2_INDEXED);
-    query_only(enabled, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_EARCON);
+    query_only(enabled, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2_INDEXED, 113);
+    query_only(enabled, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_EARCON, 113);
+#endif
+#if OOA_ABI_MINOR >= 115
+    query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PRIORITY, 115);
 #endif
 #if OOA_ABI_MINOR >= 111
     bed_22_2(enabled);

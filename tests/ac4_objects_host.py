@@ -118,6 +118,65 @@ class DirectObjectsHost(unittest.TestCase):
                                 self.assertEqual((s.kind, s.bed_instance, s.bed_role), (2, instance, role))
                                 self.assertAlmostEqual(u.gain, 10**(-db/20), delta=1e-14)
 
+    def test_dual_lfe_bed(self):
+        if not hasattr(library, 'can_decode_ac4_direct_dual_lfe') or not library.can_decode_ac4_direct_dual_lfe():
+            self.skipTest('requires direct bed LFE and LFE2')
+        from fixtures.ac4_direct import dual_bed
+
+        options = dict(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True)
+        with library.ac4_reader(**options) as reader:
+            with self.assertRaises(ooa.Error) as legacy:
+                reader.push(dual_bed(0))
+            self.assertEqual(legacy.exception.status_name, 'unsupported')
+        # Reverse the physical payloads. The second case also splits each
+        # lane into four transmissions and fills all 17 full-band positions.
+        for index, fraction, audio, extra in ((13, 1, 13, ()), (11, 4, 3, (5, 5, 2))):
+            slots = tuple(range(3 + len(extra), 1, -1))
+            packets = [dual_bed(i, index=index, fraction=fraction, standard=not extra, slots=slots, extra=extra)
+                       for i in range(3)]
+            groups = [b''.join(p) for p in packets] if fraction > 1 else packets
+            raw = b''.join(groups)
+            for qmf in ((False, True) if library.capabilities()['ac4_direct_qmf'] else (False,)):
+                with self.subTest(fraction=fraction, qmf=qmf):
+                    # Two conventional single-LFE groups encode the same
+                    # full-band columns and distinct low-frequency spectra.
+                    refs = []
+                    for low in (0, 1):
+                        with library.ac4_reader(**options, direct_qmf=qmf) as reader:
+                            refs.append(list(reader.decode(dual_bed(i, index=audio, only_lfe=low, extra=extra)
+                                                           for i in range(3))))
+                    with library.ac4_reader(**options, direct_dual_lfe=True, direct_qmf=qmf,
+                                            hfr=fraction > 1) as reader:
+                        with self.assertRaises(ooa.Error) as damaged:
+                            list(reader.decode([raw[:-1]]))
+                        self.assertEqual(damaged.exception.status_name, 'truncated')
+                        reader.reset(epoch=9)
+                        blocks = list(reader.decode(raw[i:i+7] for i in range(0, len(raw), 7)))
+                    self.assertEqual([len(x) for x in (blocks, *refs)], [3, 3, 3])
+                    width = 7 + sum(extra)
+                    for i, (b, first, second) in enumerate(zip(blocks, *refs)):
+                        self.assertEqual((b.epoch, b.access_unit, b.rate_fraction, b.start_sample, b.frames),
+                                         (9, i*fraction, fraction, first.start_sample, first.frames))
+                        self.assertEqual((b.source_byte_offset, b.source_bytes),
+                                         (sum(map(len, groups[:i])), len(groups[i])))
+                        self.assertEqual((b.channel_mode, b.channels, b.object_count, b.speakers),
+                                         (0xfffffffd, width, width, ()))
+                        self.assertEqual((b.lfe_first, b.lfe_count, first.lfe_count), (True, 2, 1))
+                        left = first.pcm[::first.channels]
+                        right = second.pcm[::second.channels]
+                        self.assertNotEqual(left, right)
+                        self.assertEqual((b.pcm[::width], b.pcm[1::width]), (left, right))
+                        for col in range(2, width):
+                            self.assertEqual(b.pcm[col::width], first.pcm[col-1::first.channels])
+                        self.assertEqual([(s.kind, s.bed_instance, s.bed_role) for s in b.slots[:7]],
+                                         [(2, 0, role) for role in (3, 16, 0, 1, 2, 4, 5)])
+                        self.assertEqual([(s.kind, s.dynamic_ordinal) for s in b.slots[7:]],
+                                         [(4, n) for n in range(sum(extra))])
+                        self.assertEqual([(u.signal_index, u.sample_offset, u.ramp_samples) for u in b.object_updates],
+                                         [(n, 7, 512) for n in range(width)])
+                        for u, db in zip(b.object_updates, (4, 7, 1, 2, 3, 5, 6)):
+                            self.assertAlmostEqual(u.gain, 10**(-db/20), delta=1e-14)
+
     def test_shared_oamd_with_separate_audio(self):
         if not library.capabilities().get('ac4_direct_slots'):
             self.skipTest('requires direct assignments')

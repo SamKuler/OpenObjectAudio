@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Iterable, Iterator, Mapping
 
-from . import Array, F64, FEATURES, I64, OK, OUT_HEADER, P, U32, unsigned
+from . import AC4_DIRECT_DUAL_LFE, Array, CapabilityError, F64, FEATURES, I64, OK, OUT_HEADER, P, U32, unsigned
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 from .scene import SignalSlot, SlotStruct, copy_slots
 
@@ -34,11 +34,10 @@ _AC4_AJOC_BIND_SLOTS = 4194304
 _AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
                "wet": (128, "ac4_ajoc_wet"), "adaptive": (512, "ac4_ajoc_adaptive"),
                "adaptive_core": (1024, "ac4_ajoc_adaptive_core")}
-_OBJECT_MODE = 0xffffffff
-_OBJECT_MODE_LFE_FIRST = 0xfffffffe
+_OBJECT_LFE_COUNT = {0xffffffff: 0, 0xfffffffe: 1, 0xfffffffd: 2}
 _LEGACY_MODES = {1: 0, 2: 1, 5: 3, 6: 4}
 _SURROUND = ("L", "R", "C", "Ls", "Rs")
-_SPEAKERS = {_OBJECT_MODE: (), _OBJECT_MODE_LFE_FIRST: (), 0: ("C",), 1: ("L", "R"),
+_SPEAKERS = {0: ("C",), 1: ("L", "R"),
              3: _SURROUND, 4: _SURROUND + ("LFE",),
              5: _SURROUND + ("Lb", "Rb"), 6: _SURROUND + ("Lb", "Rb", "LFE"),
              7: _SURROUND + ("Lw", "Rw"), 8: _SURROUND + ("Lw", "Rw", "LFE"),
@@ -118,7 +117,7 @@ class Ac4Block:
     can deliver earlier. presentation_index and presentation_count refer
     to the first AU's TOC. presentation_id is None for an anonymous entry
     or a library older than ABI 1.85. With bind_slots=True, slots[i]
-    identifies PCM channel i, including a leading LFE when present.
+    identifies PCM channel i, including any leading LFE and LFE2 signals.
     distribute_bed_channels is the distribution flag of the selected
     bed, False for other signals and for libraries before ABI 1.112.
     """
@@ -159,17 +158,22 @@ class Ac4Block:
     @property
     def speakers(self) -> tuple[str, ...]:
         """Speaker identities in PCM order, or an empty tuple for object signals."""
-        return _SPEAKERS[self.channel_mode]
+        return () if self.channel_mode in _OBJECT_LFE_COUNT else _SPEAKERS[self.channel_mode]
 
     @property
     def object_count(self) -> int:
         """Number of object signals, including any leading LFE. Zero for speaker channels."""
-        return self.channels if self.channel_mode in (_OBJECT_MODE, _OBJECT_MODE_LFE_FIRST) else 0
+        return self.channels if self.channel_mode in _OBJECT_LFE_COUNT else 0
+
+    @property
+    def lfe_count(self) -> int:
+        """Leading low-frequency object signals (0, 1 or 2). Zero for speaker channels."""
+        return _OBJECT_LFE_COUNT.get(self.channel_mode, 0)
 
     @property
     def lfe_first(self) -> bool:
         """True for an object block whose signal 0 carries a dedicated LFE."""
-        return self.channel_mode == _OBJECT_MODE_LFE_FIRST
+        return self.lfe_count > 0
 
 
 @dataclass(frozen=True)
@@ -256,8 +260,9 @@ class Config(C.Structure):
              multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,
              direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
              qin_order: bool = False, bind_slots: bool = False, allow_distributed_beds: bool = False,
-             direct_qmf: bool = False, direct_lfe: bool = False, bind_zones: bool = False,
-             bind_divergence: bool = False, bind_width: bool = False, bind_anchors: bool = False, hfr: bool = False,
+             direct_qmf: bool = False, direct_lfe: bool = False, direct_dual_lfe: bool = False,
+             bind_zones: bool = False, bind_divergence: bool = False, bind_width: bool = False,
+             bind_anchors: bool = False, hfr: bool = False,
              presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
@@ -265,7 +270,7 @@ class Config(C.Structure):
                             ("qin_order", qin_order), ("bind_slots", bind_slots),
                             ("allow_distributed_beds", allow_distributed_beds),
                             ("direct_qmf", direct_qmf), ("direct_lfe", direct_lfe),
-                            ("bind_zones", bind_zones),
+                            ("direct_dual_lfe", direct_dual_lfe), ("bind_zones", bind_zones),
                             ("bind_divergence", bind_divergence), ("bind_width", bind_width),
                             ("bind_anchors", bind_anchors), ("hfr", hfr)):
             if not isinstance(value, bool):
@@ -274,6 +279,8 @@ class Config(C.Structure):
             raise ValueError("direct_qmf requires direct_objects")
         if direct_lfe and not direct_objects:
             raise ValueError("direct_lfe requires direct_objects")
+        if direct_dual_lfe and not (direct_lfe and bind_slots):
+            raise ValueError("direct_dual_lfe requires direct_lfe=True and bind_slots=True")
         if qin_order and ajoc != "adaptive_core":
             raise ValueError("qin_order requires ajoc='adaptive_core'")
         bound = bind_oamd or ajoc not in (None, "core")
@@ -316,6 +323,10 @@ class Config(C.Structure):
         elif multichannel:
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
+        if direct_dual_lfe:
+            if not library.can_decode_ac4_direct_dual_lfe():
+                raise CapabilityError("ac4_direct_dual_lfe", recognized=library.abi >= (1, 115))
+            config.required_flags |= AC4_DIRECT_DUAL_LFE
         if allow_distributed_beds:
             library.require("ac4_distributed_beds")
             config.required_flags |= _AC4_ALLOW_DISTRIBUTED_BEDS
@@ -390,8 +401,10 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     group. A bed must include its LFE in the first substream of that bed.
     ABI 1.102 accepts b_lfe in the first direct substream. With
     ac4_direct_substreams (ABI 1.103), any dynamic substream may signal it.
-    Blocks with an LFE report lfe_first=True. PCM, slots and updates
-    use signal 0 for it, even when its bed metadata follows L, R and C.
+    Add direct_dual_lfe=True to direct_lfe=True and bind_slots=True to
+    accept LFE and LFE2 in the first two substreams of one bed (ABI 1.115).
+    lfe_count gives the number of leading low-frequency signals. PCM,
+    slots and updates use signal 0 for LFE and signal 1 for LFE2.
     With ac4_oamd_precision (ABI 1.79), fine positions are applied
     automatically to bound OAMD coordinates, in the same room units.
     With bound objects, set bind_zones=True (ABI 1.80) to receive

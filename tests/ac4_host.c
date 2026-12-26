@@ -2790,6 +2790,145 @@ static void ajoc_slots(ooa_ac4_config config) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 115
+/* Direct cosine sums for the long-window SIMPLE spectra from
+   fixtures.ac4_direct.dual_bed. Integrate the Table 186 Kaiser
+   kernel at angular midpoints, then overlap two equal-length AUs. */
+static void check_dual_bed(const ooa_ac4_block* b, unsigned au) {
+    enum { n = 2048, width = 19 };
+    CHECK(b->channels == width && b->frames == n && b->channel_mode == OOA_AC4_OBJECT_SIGNALS_DUAL_LFE_FIRST);
+    CHECK(b->pcm && b->slots && b->object_updates && b->object_update_count == width);
+    CHECK(b->access_unit == au && b->start_sample == n * au && b->independent == !au);
+    const unsigned roles[] = {OOA_BED_LFE, OOA_BED_LFE2, OOA_BED_LEFT, OOA_BED_RIGHT, OOA_BED_CENTRE,
+                              OOA_BED_LEFT_SURROUND, OOA_BED_RIGHT_SURROUND};
+    const unsigned attenuation[] = {4, 7, 1, 2, 3, 5, 6};
+    for (unsigned i = 0; i < width; ++i) {
+        const ooa_slot* slot = b->slots + i;
+        const ooa_ac4_object_update* u = b->object_updates + i;
+        CHECK(u->signal_index == i && u->sample_offset == (au ? 23u : 7u) && u->active && u->ramp_samples == 512);
+        if (i < 7) {
+            CHECK(slot->kind == OOA_OAMD_BED && !slot->bed_instance && slot->bed_role == roles[i]);
+            CHECK(fabs(u->gain - pow(10., -(double)attenuation[i]/20)) < 1e-14);
+        } else {
+            CHECK(slot->kind == OOA_OAMD_DYNAMIC && slot->dynamic_ordinal == i-7 && u->gain == 1);
+        }
+    }
+    const double pi = acos(-1.);
+    double window[n], sum = 0;
+    for (unsigned i = 0; i <= n; ++i) {
+        const double x = 2. * i / n - 1, alpha = 3 * pi * sqrt(1 - x*x);
+        for (unsigned j = 0; j < 32; ++j) sum += exp(alpha * cos(pi * (j + .5) / 32));
+        if (i < n) window[i] = sum;
+    }
+    for (unsigned i = 0; i < n; ++i) window[i] = sqrt(window[i] / sum);
+    const double full[] = {8, -4, 16, -2, 1, -.25, .125};
+    for (unsigned i = 0; i < width; ++i) {
+        const unsigned bin = i == 0 ? 0 : i == 1 ? 2 : 1 + (i-2) % 7;
+        const double level = i == 0 ? 32 : i == 1 ? -16 : ldexp(full[bin-1], -(int)((i-2)/7));
+        for (unsigned t = 0; t < n; ++t) {
+            const double phase = pi / n * (t + .5 + n/2);
+            double value = window[t] * cos(phase * (bin + .5));
+            if (au) value += window[n-1-t] * cos((phase + pi) * (bin + .5));
+            CHECK(fabs(b->pcm[t * width + i] - value * level / n) < 2e-9);
+        }
+    }
+    if (capability(OOA_CAP_OAMD_RENDER)) {
+        // Only one subwoofer in this target. Each row reaches it at
+        // unity, independently of the two original signals and gains.
+        for (unsigned i = 0; i < 2; ++i) {
+            double gains[6];
+            CHECK(api.ac4_slot_gains(OOA_5_1, b->slots, width, i, gains, 6) == OOA_OK);
+            for (unsigned k = 0; k < 6; ++k) CHECK(gains[k] == (k == 3));
+        }
+    }
+}
+
+static void direct_dual_lfe(ooa_ac4_config config, unsigned enabled) {
+    const uint32_t direct = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    const uint32_t base = direct | OOA_AC4_DIRECT_LFE | OOA_AC4_DIRECT_BIND_SLOTS;
+    const uint32_t dual = OOA_AC4_DIRECT_DUAL_LFE;
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_DIRECT_LFE, .required_flags = dual};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    config.required_flags = base | dual;
+    if (api.abi_minor < 115) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags |= OOA_AC4_DIRECT_LFE;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    config.required_flags = direct | dual | OOA_AC4_DIRECT_LFE;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags = direct | dual | OOA_AC4_DIRECT_BIND_SLOTS;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    /* dual_bed(0/1, extra=(5,5,2), slots=(6,4,2,5,3)). A group
+       mask, then the equivalent individual mask. The dependent AU
+       retains all gains and moves the update to sample 23. */
+    static const uint8_t start[] = {
+        0xac, 0x40, 0x00, 0xb1, 0x80, 0x07, 0x73, 0x70, 0x00, 0x02, 0x4c, 0x34,
+        0xd9, 0x07, 0x9f, 0x12, 0x3a, 0x48, 0xc9, 0x1e, 0x14, 0x70, 0x30, 0x03,
+        0x05, 0xc0, 0x64, 0x06, 0x81, 0x00, 0x32, 0x05, 0x00, 0x60, 0x04, 0x00,
+        0xce, 0x72, 0x02, 0x07, 0x81, 0x00, 0x22, 0x04, 0x80, 0x98, 0x14, 0x02,
+        0xa6, 0xd7, 0xe7, 0x9b, 0x1f, 0x9e, 0x6b, 0x7e, 0x79, 0xa9, 0xf9, 0xe6,
+        0x97, 0xe7, 0x9a, 0x1f, 0x9e, 0x67, 0x7e, 0x79, 0x99, 0xf9, 0xe6, 0x57,
+        0xe7, 0x99, 0x1f, 0x9e, 0x63, 0x7e, 0x79, 0x89, 0xf9, 0xe0, 0x00, 0x2a,
+        0x01, 0x0a, 0x10, 0x86, 0xa5, 0xc0, 0x86, 0xc5, 0x82, 0x14, 0x21, 0x0a,
+        0xad, 0x01, 0x0b, 0x2e, 0x04, 0x21, 0x0b, 0xad, 0x80, 0x00, 0x20, 0x00,
+        0x12, 0x08, 0x48, 0x42, 0x15, 0x59, 0x02, 0x16, 0x5b, 0x00, 0x00, 0x20,
+        0x00, 0x18, 0x22, 0x05, 0x3a, 0x02, 0x12, 0x10, 0x86, 0x86, 0x80, 0x86,
+        0xe6, 0x40, 0x00, 0x20, 0x00, 0x2a, 0x01, 0x0a, 0x10, 0x86, 0x86, 0x40,
+        0x86, 0xe6, 0x02, 0x14, 0x21, 0x0d, 0x8a, 0x81, 0x0b, 0xad, 0x04, 0x21,
+        0x0d, 0x4b, 0x00, 0x00, 0x20, 0x00, 0x20, 0x22, 0x07, 0xbc, 0x02, 0x12,
+        0x10, 0x85, 0xd7, 0x00, 0x85, 0x56, 0xc2, 0x10, 0x85, 0x97, 0x40, 0x00,
+        0x20
+    };
+    static const uint8_t next[] = {
+        0xac, 0x40, 0x00, 0x90, 0x80, 0x17, 0x53, 0x70, 0x00, 0x00, 0x4c, 0x24,
+        0xdb, 0x00, 0x3f, 0x1e, 0x24, 0x34, 0x90, 0x92, 0x1c, 0x28, 0x60, 0x60,
+        0x06, 0x03, 0x00, 0xc8, 0x0d, 0x02, 0x00, 0x64, 0x0a, 0x00, 0x60, 0x04,
+        0x00, 0xcf, 0x72, 0x02, 0x92, 0x49, 0x26, 0x66, 0x66, 0x66, 0x66, 0x66,
+        0x60, 0x00, 0x2a, 0x01, 0x0a, 0x10, 0x86, 0xa5, 0xc0, 0x86, 0xc5, 0x82,
+        0x14, 0x21, 0x0a, 0xad, 0x01, 0x0b, 0x2e, 0x04, 0x21, 0x0b, 0xad, 0x80,
+        0x00, 0x20, 0x00, 0x12, 0x08, 0x48, 0x42, 0x15, 0x59, 0x02, 0x16, 0x5b,
+        0x00, 0x00, 0x20, 0x00, 0x18, 0x22, 0x05, 0x3a, 0x02, 0x12, 0x10, 0x86,
+        0x86, 0x80, 0x86, 0xe6, 0x40, 0x00, 0x20, 0x00, 0x2a, 0x01, 0x0a, 0x10,
+        0x86, 0x86, 0x40, 0x86, 0xe6, 0x02, 0x14, 0x21, 0x0d, 0x8a, 0x81, 0x0b,
+        0xad, 0x04, 0x21, 0x0d, 0x4b, 0x00, 0x00, 0x20, 0x00, 0x20, 0x22, 0x07,
+        0xbc, 0x02, 0x12, 0x10, 0x85, 0xd7, 0x00, 0x85, 0x56, 0xc2, 0x10, 0x85,
+        0x97, 0x40, 0x00, 0x20
+    };
+    static const uint8_t unassigned[] = {
+        0xac, 0x40, 0x00, 0x38, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x41, 0xa3,
+        0x98, 0x73, 0x80, 0x00, 0x18, 0x0c, 0x01, 0x80, 0x30, 0x60, 0x04, 0x00,
+        0xce, 0x72, 0x02, 0x0a, 0x1b, 0x5f, 0x9e, 0x05, 0x0d, 0x8f, 0xcf, 0x00,
+        0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x42, 0x17, 0x5c, 0x00, 0x00, 0x20,
+        0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x42, 0x15, 0x5b, 0x00, 0x00, 0x20
+    };
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    config.required_flags = base;
+    ooa_ac4_reader* r = create(config, OOA_OK);
+    push(r, start, sizeof(start), &b, OOA_UNSUPPORTED, 0);
+    api.ac4_destroy(r);
+    config.required_flags |= dual;
+    r = create(config, OOA_OK);
+    // Two independent b_lfe flags provide no LFE2 identity.
+    push(r, unassigned, sizeof(unassigned), &b, OOA_UNSUPPORTED, 0);
+    CHECK(api.ac4_reset(r, epoch) == OOA_OK);
+    push(r, start, sizeof(start), &b, OOA_OK, sizeof(start));
+    check_dual_bed(&b, 0);
+    push(r, next, sizeof(next), &b, OOA_OK, sizeof(next));
+    check_dual_bed(&b, 1);
+    CHECK(api.ac4_finish(r, &b) == OOA_END);
+    api.ac4_destroy(r);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -2848,6 +2987,9 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 109
     direct_slots(config, enabled);
     ajoc_slots(config);
+#endif
+#if OOA_ABI_MINOR >= 115
+    direct_dual_lfe(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;

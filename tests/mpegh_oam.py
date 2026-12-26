@@ -7,13 +7,55 @@ import sys
 import tempfile
 import unittest
 
-from coded_mp4_fixture import box, streams_command
+from coded_mp4_fixture import box, movie, streams_command
 from fixtures import mpegh_oam as oam
 from fixtures.mpegh_bed import compare
-from fixtures.mpegh_fd import N, align, bits
+from fixtures.mpegh_fd import N, align, bits, reference
+from fixtures.mpegh_history import HISTORY
 from mpegh_bed import mhas
-from mpegh_fd_cli import MOVIE, TRACK
+from mpegh_fd_cli import MOVIE, TRACK, history_with_extension, roll_extension
 from mpegh_mp4 import SYNC, TRIM, packet, wrap
+
+
+LEFT = ((20, 0, 3, 32), (-20, 0, 3, 20))
+RIGHT = ((-20, 0, 3, 8), (20, 0, 3, 32))
+TRIMS = (255, N, 511, -513, 0, -N, -1)
+
+
+def priority_program(bare):
+    # A moving CPE with sparse 256-sample OAM. L/R swaps use 7-bit
+    # coordinate differences but priority changes saturate at 4 bits.
+    w = oam.word
+    left, right = oam.intra(LEFT), oam.intra(RIGHT)
+    x = '1' '101' '1' + w(40, 7) + '001' + w(24, 7)
+    y = '1' '101' '1' + w(-40, 7) + '001' + w(-12, 7)
+    delta = '00' + x + '1' + w(7, 4) + y + '1' + w(-7, 4)
+    absolute = '01' + ''.join('1' + ''.join(w(v, b) for v, b in zip(row, oam.WIDTHS)) + w(priority, 3)
+                              for row, priority in zip(RIGHT, (6, 1)))
+    priority_only = '00' '1' '000' '0000' '1' '01' '0'
+    payloads = (align('1' + left + '1101' + '01' + right + '00000111' + '0'),
+                align('01' + delta + '01' + absolute), None, b'',
+                align('1' + left + '01100' + '01' + priority_only + '0'),
+                align('0001' + right + '1000'), align('0001' '00' + x + y))
+    cfg = oam.config(sequence='P', preroll=True, fragmented=True, oam=align('10' '000011' '011'))
+    prior = history_with_extension(0, '0' + oam.extension(align('0001' + right + '1011'), segment='11'))
+    start = roll_extension(cfg if bare else b'', prior=prior)
+    units = []
+    for i, (payload, trim) in enumerate(zip(payloads, TRIMS)):
+        metadata = oam.extension(payload, segment='11' if payload else '')
+        au = history_with_extension(i, (start if not i else '0') + metadata)
+        if bare:
+            units.append(au)
+        else:
+            code = (0xa000 if trim > 0 else 0x8000) + abs(trim)
+            prefix = packet(1, cfg) if not i else b''
+            units.append(prefix + (packet(17, code.to_bytes(2, 'big')) if trim else b'') + packet(2, au))
+    return cfg, units
+
+
+def priority_reference():
+    # The hidden AU contributes overlap but no delivered interval.
+    return reference([HISTORY[0][1], *(row for _, row in HISTORY[:len(TRIMS)])])[N:]
 
 
 class ObjectFile(unittest.TestCase):
@@ -32,6 +74,34 @@ class ObjectFile(unittest.TestCase):
 
 
 class ObjectAudio(ObjectFile):
+    def test_priority_track_edits(self):
+        dry = priority_reference()
+        for bare in (True, False):
+            cfg, units = priority_program(bare)
+            boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg) if bare else b''
+            trims = (0,)*len(units) if bare else TRIMS
+            expected, ticks = [], []
+            for i, trim in enumerate(trims):
+                expected += dry[i*N+max(trim, 0):(i+1)*N+min(trim, 0)]
+                ticks.append((len(expected)+24)//48 - sum(ticks))
+            # At 1 kHz the first cut straddles an AU boundary. Replay
+            # after a silent edit and a backwards jump to the first sample.
+            start = ticks[0]-1
+            excerpt = expected[48*start:48*start+170]
+            edited = excerpt + [(0., 0.)]*15 + expected[:293] + excerpt
+            for origin in (None, 2**35):
+                with self.subTest(bare=bare, origin=origin):
+                    t = origin or 0
+                    data, _ = movie(units, ticks, b'mha1' if bare else b'mhm1', boxes,
+                                    scale=1000, movie_scale=48000, start=origin, edit_version=1,
+                                    sync=[True]+[False]*(len(units)-1),
+                                    edits=[(170, t+start), (15, -1), (293, t), (170, t+start)])
+                    for options, samples in ((TRACK, expected), (MOVIE, edited)):
+                        info, pcm = self.decode(data, *options)
+                        self.assertEqual((info['object_count'], info['embedded_preroll_units'],
+                                          info['frames']), (2, 1, len(samples)))
+                        compare('OAM', pcm, samples, speakers=['X', 'Y'])
+
     def check(self, data, expected, *options, bed=False, embedded=0, units=2):
         report, pcm = self.decode(data, *options)
         speakers = ['L', 'R'] if bed else []

@@ -323,6 +323,24 @@ class Ac4Scene(unittest.TestCase):
             block, = reader.decode([unit])
         self.check_signed_rows(block, caps['isf'])
 
+    def test_direct_dual_lfe_projection(self):
+        if not (hasattr(library, 'can_decode_ac4_direct_dual_lfe') and library.can_decode_ac4_direct_dual_lfe()
+                and library.feature_support('oamd_render')):
+            self.skipTest('requires dual-LFE direct beds and native routing')
+        from fixtures.ac4_direct import dual_bed
+
+        # The single low-frequency bus receives the two bed signals with
+        # their own gains. The other 17 signals contribute only to speakers.
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True,
+                                direct_lfe=True, direct_dual_lfe=True) as reader:
+            block, = reader.decode([dual_bed(0, extra=(5, 5, 2))])
+        output, = render_objects(library, [block], layout='5.1')
+        low = output.planes[3]
+        self.assertTrue(any(low))
+        for i, (a, b) in enumerate(zip(block.pcm[::19], block.pcm[1::19])):
+            phase = min(1, max(0, (i-6)/513))
+            self.assertAlmostEqual(low[i], phase * (a * 10**(-4/20) + b * 10**(-7/20)), delta=2e-8)
+
     def test_direct_points_around_bed(self):
         caps = library.capabilities()
         if not (caps.get('ac4_direct_slots') and caps['oamd_render']):
