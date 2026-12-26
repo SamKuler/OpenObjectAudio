@@ -160,6 +160,7 @@ build/ooa unpack dts-iv - restored.dts < album.iec
 ```
 
 - `hd` 对应 profile 0。每个周期交付一个 AU，读取器核对包装头、长度、ExSS 目录和时钟。独立 LBR 续帧沿用初始化时声明的时长。
+- 独立 XLL 资产须在首帧建立同步。接收器按逻辑资产编号保存预取队列，交付时核对当前帧的残差绑定。独立 XLL 只能使用独立波形，其他节目的 Core 不能作为其参考。发送器逐 AU 校验可见的声道组头，跨包后才可见的依赖由接收器在帧到期时核对。严格接收允许带匹配 Core 的资产先按 Core 时钟传输，搜索模式要求从完整初始化信息重新锁定。
 - `raw` 与 `fefe` 对应实验性 profile 1。按 [MBControl](#块头与周期容量) 的序号拼接非空分片，按 FTOC 核对物理 AU 长度及持续时间。同一 AU 内的周期、突发数和延迟因子须一致。下一个 AU 可改变突发数或延迟因子。分片可以不等长。`ooa hdmi --inspect` 另核对单个 OOA 封装器的固定配置及均分规则。
 - 首个 AU 需有完整同步信息。一次连续接收使用固定的映射、载波频率及通道数。默认严格接收从已知边界开始，传输错误会终止读取。
 
@@ -178,7 +179,7 @@ build/ooa unpack dts-iv capture.iec recovered.dts --resync > segments.jsonl
 - `unit.byte_offset` 始终相对输入起点。`discarded_bytes` 记录本次恢复前跳过的字节，包括首段之前的残片。连续有效的暂停计入载波时钟。暂停后发生失锁时，尚未交付的暂停与坏数据一起计入丢弃长度。
 - 命令行将各段的压缩 AU 依次写入同一文件。宿主按逐条 `byte_count` 划分输出，在段号变化时重置解码器。原始文件偏移、分段时钟与压缩文件偏移各自独立。若一个完整序列消失且剩余结构仍然连续，判断缺失时长需要外部时间戳。
 
-对于已交付有效 AU 的输入，首个 `END` 在 `discarded_bytes` 报告尾部无法恢复的字节，命令行单列 `trailing_discard`。整个输入缺少同步 AU 或 DTS-UHD 最后仍在等待初始 XLL 数据时返回 `REJECTED`。
+对于已交付有效 AU 的输入，首个 `END` 在 `discarded_bytes` 报告尾部无法恢复的字节，命令行单列 `trailing_discard`。整个输入缺少同步 AU、独立 XLL 仍在首次预取或 DTS-UHD 仍在等待初始 XLL 数据时返回 `REJECTED`。
 
 ### 用采集时钟检测整帧丢失
 
@@ -394,6 +395,14 @@ DTS-UHD 另用 FFmpeg 9.1 的 [Type IV 周期编码](https://github.com/FFmpeg/F
 适配器提供传输 profile 1 标志、原始帧均分、MBControl 和 Pd 的字节计数。[跨发送端周期切换](formats/dts-transport-reference.md#切换发送端的突发周期)覆盖 120 个切换点。探针按实收 Pc 划分计时区间，分别核对 Pa 定位、完整载荷字与停送帧数。上述规则仍待原生支持 DTS-UHD 的独立多突发封装器验证。所有路径的接收机解码与硬件时序另行验收。
 
 #### 独立 ExSS 软件接收
+
+[接收时钟对照](../tools/verify_transport_interop.py)可以单独使用外部封装器。以下命令的 `ffmpeg` 路径指向按下文配方构建的 ExSS 提案版。
+
+```sh
+python3 tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_host_fixture --receiver-clocks --exss-ffmpeg /path/to/ffmpeg
+```
+
+对照覆盖 25 个 XLL 和 60 个 LBR 访问单元，使用 MP4 的包时间、长度与摘要核对载波恢复结果。DTS-UHD 的变突发数测试使用[独立编写的控制字和时钟向量](../tests/transport_timed.py)，第三方多突发封装器和实际接收设备仍待核对。
 
 [接收测试](../tests/transport_receiver.py)把 Type IV profile 0 载波交给[独立进程](../tests/transport_receiver.rs)，首块 3 字节，后续每块最多 1,021 字节。[Omniphony spdif 0.1.1](https://github.com/mgth/Omniphony/blob/55af2c57d6092f72478c4a8f36350bb71703185e/omniphony-renderer/spdif/src/parser.rs) 搜索前导、报告 Pa 的绝对字节位置并按 Pd 提取载荷，[harletty-bridge 0.9.0](https://github.com/harletty/harletty-bridge/blob/v0.9.0/bridge-family-dts/src/dts_spdif.rs) 恢复字序并按包装头长度取出 AU。测试用 Pa 偏移和文件末尾位置除以预期载波字节率，核对各 AU 的起止时间。35 组配置的 184 个 AU 均与自写输入逐字节相同，起止时间吻合。下表按载波配置累计，解码列分别统计接收后的裸流。
 

@@ -172,6 +172,18 @@ ooa render surround.dtsx --target 5.1 --output surround.wav \
 
 5.1.4 若由一路低频、一条单声道和四条立体声流组成，只需确认三条立体声流各自的一侧。例如 `_,_,TBL,_,_,TFR,Ls,_,_,_` 可以确定 `LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR`。如果只确认前两对，另外两对仍可互换，结果为 `partial`。所有 PCM 平面保留编码顺序，已确定的位置照常写入 `coded_speakers`，剩余位置为 `null`。相互冲突的提示会报错。
 
+### 用参考波形校准声道顺序
+
+已有相同时间轴、增益处理前的具名参考 WAVE 时，[离线工具](../../tools/dts_ace_order.py)可以核对未知的编码顺序。参考可只含部分声道，采样率、起点和帧数须与解码结果一致。以下命令使用三条已知信号校准 5.1.4 测试流。
+
+```sh
+python3 tools/dts_ace_order.py ooa input.dtsx reference.wav --reference-order FL,TFR,TBL --atol 1e-6
+```
+
+程序逐样本比较整段信号，保留与流分组和已知角色相符的顺序。只有唯一解会用 `--ace-source-order` 再次解码并核对所有输出平面。结果 `verified`（退出码 0）中的 `ace_source_order` 可用于同一段码流。多解为 `ambiguous`，无解为 `unmatched`（均为退出码 1），输入有误时退出码为 2。相同信号、静音和过宽的容差都可能产生多解。
+
+工具读取 RIFF/RF64 的浮点 32 位或整数 16/24/32 位 PCM。WAVE 的侧、后声道分别对应 Lss/Rss、Lsr/Rsr。含 ±110° Ls/Rs 的参考可使用无掩码 WAVE 并显式指定顺序。传入编码参数、`--coded-stream` 或 `--preroll` 时，两次解码使用相同的设置。
+
 ## 长时预测标志
 
 `ooa streams decode dts-ace` 的 `--ace-lts-flag` 单独选择长时预测系数的标志读法。它作用于当前帧和前一帧均启用了长时预测的预测流。绝对延迟、差分延迟、位分配参数和解码器的预卷行为均沿用原有规则。
