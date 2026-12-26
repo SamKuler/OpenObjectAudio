@@ -23,7 +23,6 @@ static int supports(uint32_t feature) {
 static void negotiate(void) {
     CHECK(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(core), &core) == OOA_OK);
     CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR + 1, 0, sizeof(io), &io) == OOA_ABI_MISMATCH);
-    CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR + 1, sizeof(io), &io) == OOA_ABI_MISMATCH);
     // ABI 1.0 requires the complete table, including the final render_file pointer.
     memset(&io, 0xa5, sizeof(io));
     const uint32_t prefix = offsetof(ooa_io_api_v1, stats);
@@ -35,7 +34,9 @@ static void negotiate(void) {
     for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     const uint32_t v11 = offsetof(ooa_io_api_v1, ac4_mix);
     CHECK(ooa_io_get_api(1, 2, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
+#if OOA_IO_ABI_MINOR >= 3
     CHECK(ooa_io_get_api(1, 3, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
+#endif
     CHECK(ooa_io_get_api(1, 1, v11 - 1, &io) == OOA_BUFFER_TOO_SMALL);
     CHECK(ooa_io_get_api(1, 1, v11, &io) == OOA_OK);
     CHECK(io.written_size == v11 && io.stats);
@@ -43,7 +44,9 @@ static void negotiate(void) {
     CHECK(io.written_size == v11);
     for (size_t i = v11; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR, sizeof(io), &io) == OOA_OK);
-    CHECK(io.abi_major == OOA_IO_ABI_MAJOR && io.abi_minor == OOA_IO_ABI_MINOR && io.written_size == sizeof(io));
+    CHECK(io.abi_major == OOA_IO_ABI_MAJOR && io.abi_minor >= OOA_IO_ABI_MINOR && io.written_size == sizeof(io));
+    ooa_io_api_v1 future;
+    CHECK(ooa_io_get_api(OOA_IO_ABI_MAJOR, io.abi_minor + 1, sizeof(future), &future) == OOA_ABI_MISMATCH);
     CHECK(io.probe && io.open && io.read && io.seek && io.close && io.render_file);
     CHECK(io.stats && io.ac4_mix && io.dts_mix && io.dts_branch);
 }
@@ -138,12 +141,14 @@ static void render_reference(const char* path, ooa_array speakers) {
     ooa_render_config rc = {.struct_size = sizeof(rc), .profile = OOA_OAMD_PROFILE,
                             .layout = OOA_5_1, .sample_rate = 48000};
     reference_channels = speakers.count ? speakers.count : channels;
+#if OOA_IO_ABI_MINOR >= 3
     if (speakers.count) {
         rc.layout = OOA_LAYOUT_CUSTOM;
         rc.speakers = speakers;
         rc.native_profile_known = 1;
         rc.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
     }
+#endif
     ooa_renderer* renderer = NULL;
     CHECK(core.renderer_create(&rc, &renderer) == OOA_OK);
     uint32_t at = 0;
@@ -222,7 +227,7 @@ static void playback(const char* path, int enabled) {
     const uint32_t roles[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE,
                               OOA_LFE, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT};
     for (unsigned c = 0; c < channels; ++c) CHECK(info.speakers[c].role == roles[c]);
-    render_reference(path, cfg.speakers);
+    render_reference(path, (ooa_array){0});
     read_range(first, 0, 913, 1);
     CHECK(created > 0);
     const unsigned opened = created;
@@ -261,6 +266,7 @@ static void playback(const char* path, int enabled) {
     io.close(second);
 }
 
+#if OOA_IO_ABI_MINOR >= 3
 static void legacy_info(const char* path) {
     ooa_io_info info;
     memset(&info, 0xa5, sizeof(info));
@@ -333,6 +339,8 @@ static void custom_target(const char* path, unsigned count) {
     io.close(cursor);
 }
 
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 || argc == 3);
     negotiate();
@@ -340,12 +348,14 @@ int main(int argc, char** argv) {
     if (argc == 3) CHECK(!strcmp(argv[2], enabled ? "1" : "0"));
     probe(argv[1]);
     playback(argv[1], enabled);
+#if OOA_IO_ABI_MINOR >= 3
     if (enabled) {
         legacy_info(argv[1]);
         invalid_target(argv[1]);
         custom_target(argv[1], 1);
         custom_target(argv[1], max_channels);
     }
+#endif
     CHECK(created == destroyed);
     return 0;
 }

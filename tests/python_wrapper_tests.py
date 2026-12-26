@@ -7018,15 +7018,17 @@ class SceneTests(unittest.TestCase):
             self.library.renderer([channel], sample_rate=48000)
         with self.assertRaises(ValueError):
             self.library.renderer([channel], native_profile="ooa-room-v1", **options)
-        with self.assertRaises(ValueError):
-            self.library.truehd_reader(layout=(channel,), native_profile="ooa-room-v1")
-        with self.assertRaises(ValueError):
-            self.library.truehd_reader(layout=[channel] * 65)
-        # Profile 6 was already available for named targets before the
-        # TrueHD config could carry an array of speakers.
-        with patch.object(self.library, "abi", (1, 106)), self.assertRaises(ooa.CapabilityError) as old:
-            self.library.truehd_reader(layout=(channel,), native_profile=polar)
-        self.assertEqual(old.exception.feature, "truehd_custom_layout")
+        from ooa import render
+        if hasattr(render, "POLAR_PROFILE"):
+            with self.assertRaises(ValueError):
+                self.library.truehd_reader(layout=(channel,), native_profile="ooa-room-v1")
+            with self.assertRaises(ValueError):
+                self.library.truehd_reader(layout=[channel] * 65)
+            # Profile 6 was already available for named targets before the
+            # TrueHD config could carry an array of speakers.
+            with patch.object(self.library, "abi", (1, 106)), self.assertRaises(ooa.CapabilityError) as old:
+                self.library.truehd_reader(layout=(channel,), native_profile=polar)
+            self.assertEqual(old.exception.feature, "truehd_custom_layout")
 
         # A library can predate this algorithm while implementing the same ABI.
         query = self.library._query

@@ -110,6 +110,9 @@ class TruehdFileTests(unittest.TestCase):
                     self.consume(audio, [array("f", [value]) * 40 for value in row])
 
     def test_custom_layout_index_and_range(self):
+        from ooa import render
+        if not hasattr(render, "POLAR_PROFILE"):
+            self.skipTest("installed Python package predates physical file and TrueHD targets")
         speakers = polar_outputs(ooa.Speaker)
         if lib.io_abi < (1, 3) or lib.abi < (1, 107):
             with self.assertRaises(ooa.Error) as unavailable:

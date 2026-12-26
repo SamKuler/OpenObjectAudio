@@ -186,6 +186,9 @@ class Host(unittest.TestCase):
             reader.push(raw)
 
     def test_custom_output_clone_and_feed(self):
+        from ooa import render
+        if not hasattr(render, "POLAR_PROFILE"):
+            self.skipTest("installed Python package predates physical file and TrueHD targets")
         if not library.capabilities()["truehd_render"]:
             self.skipTest("requires TrueHD object rendering")
         speakers = polar_outputs(ooa.Speaker)

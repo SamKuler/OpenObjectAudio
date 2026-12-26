@@ -124,6 +124,9 @@ class FileTests(unittest.TestCase):
                     audio.read(1)
 
     def test_custom_speaker_seek_and_export(self):
+        from ooa import render
+        if not hasattr(render, "POLAR_PROFILE"):
+            self.skipTest("installed Python package predates physical file and TrueHD targets")
         speakers = polar_outputs(ooa.Speaker)
         out = self.work / "custom.wav"
         if lib.io_abi < (1, 3):
