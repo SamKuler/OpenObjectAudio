@@ -76,7 +76,7 @@ struct XllSpeakerMap {
     unsigned mask{}, groups{}, selected{};
     std::array<unsigned, 4> speakers{};
     dts::xll::MappingPrefix previous{};
-    bool complete{true}, coefficients{}, primary_versions{}, hierarchical_matrix{};
+    bool complete{true}, coefficients{}, primary_versions{}, versioned_targets{};
 
     void add(BitReader& bits, unsigned channels, const DtsXllFrame& frame, Bytes following,
              unsigned group, bool active) {
@@ -97,7 +97,9 @@ struct XllSpeakerMap {
         }
         coefficients |= mapping->matrix.has_value();
         primary_versions |= group && mapping->primary;
-        hierarchical_matrix |= !mapping->primary && mapping->hierarchical && mapping->matrix;
+        // §8.3.2 counts earlier channels. A fixed hierarchical matrix
+        // before all replacements has the same targets for every choice.
+        versioned_targets |= groups && !mapping->primary && mapping->hierarchical && mapping->matrix;
         if (group) {
             auto& roles = speakers[group];
             if (roles && roles != mapping->speakers) complete = false;
@@ -168,12 +170,10 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         offset += size;
     }
     // The direct replacement profile has one selected version per group.
-    // Every matrix must have the same dimensions whichever versions are
-    // selected: a Lo/Ro or parallel matrix counts only primary channels,
-    // so versions may replace supplementary sets only. A hierarchical
-    // matrix also counts earlier supplementary channels.
+    // A Lo/Ro or parallel matrix counts primary channels only. Exclude
+    // versioned primary inputs and ambiguous hierarchical matrix sizes.
     if (mapping.complete && mapping.groups == mapping.selected &&
-        !(mapping.groups && mapping.coefficients && (mapping.primary_versions || mapping.hierarchical_matrix))) {
+        !(mapping.primary_versions && mapping.coefficients) && !mapping.versioned_targets) {
         xll.direct_speaker_mask = mapping.mask;
         xll.has_core_residual = selected_residual;
     }

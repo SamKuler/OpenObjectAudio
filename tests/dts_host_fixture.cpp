@@ -371,7 +371,21 @@ int main(int argc, char** argv) {
     matrix_sets("missing", {version(1, 0, false), version(1, 1, false), {2, 2, 0}});
     matrix_sets("conflict", {version(1, 0, true), version(1, 1, true)});
     matrix_sets("width", {version(1, 0, true, 2), version(1, 2, false)});
+    matrix_sets("narrow", {version(1, 0, false, 2), version(1, 2, true)});
+    matrix_sets("before", {version(1, 0, true), {1, 1, 0}, version(1, 2, false)});
     matrix_sets("interleaved", {version(1, 0, false), {1, 1, 0}, version(1, 2, true)});
+    // Groups 3 and 1 each carry stereo and mono alternatives. Their
+    // selected widths trade places while the ExSS matrix keeps three rows.
+    const auto widths = [&](std::string name, std::initializer_list<Set> sets) {
+        matrix_sets(name + "-48000", sets);
+        write("matrix-" + name + "-192000.xll", standalone::matrix_bands(14, sets), 1);
+    };
+    for (bool change : {false, true}) {
+        const auto a = version(3, 0, !change, 2), b = version(3, 2, change);
+        const auto c = version(1, 3, change, 2), d = version(1, 5, !change);
+        widths(change ? "one-two" : "two-one", {a, b, c, d});
+        if (change) widths("crossed", {a, c, b, d});
+    }
     Bytes pair_inputs;
     append_sets(pair_inputs, {{2, 0, 0}}, 24);
     while ((14 + pair_inputs.size()) % 4) pair_inputs.push_back(0);
@@ -406,6 +420,9 @@ int main(int argc, char** argv) {
     Bytes xll_matrices;
     for (const auto& au : standalone::alternate::stream()) mode1::append(xll_matrices, au);
     write("xll-alternate-matrices.dts", xll_matrices, 1);
+    Bytes xll_dual;
+    for (const auto& au : standalone::alternate::dual_stream()) mode1::append(xll_dual, au);
+    write("xll-alternate-192.dts", xll_dual, 1);
     for (unsigned bits : {16u, 24u}) {
         Bytes stereo;
         for (unsigned i = 0; i < 4; ++i) mode1::append(stereo, loro(bits, i, false));

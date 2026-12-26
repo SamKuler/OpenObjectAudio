@@ -6,35 +6,41 @@
 
 namespace dts_fixture::standalone {
 
-// Table 8-4. Leave the channels unassigned for an external matrix.
-// A 16-bit pair uses four-bit ABIT. Adding a 24-bit mono set widens ABIT
-// for both sets. Each band carries two segments and its own CRCs.
-inline Bytes matrix_bands(unsigned rate_code, std::initializer_list<Set> sets) {
-    using namespace dts_uhd_fixture::bands;
-    std::vector<Channel> channels;
+// Table 8-4. Each band carries two segments and its own CRCs. The
+// direct beds use a primary L/R pair and supplementary folds.
+inline Bytes band_frame(unsigned rate_code, std::span<const Set> sets,
+                        std::span<const dts_uhd_fixture::bands::Channel> channels, bool upper_mix) {
     const auto width = [](const Set& set) { return set.storage ? set.storage : 24u; };
     const unsigned allocation = sets.size() == 1 && width(*sets.begin()) == 16 ? 4 : 5;
     Bytes body, payload;
     Bits navi;
     for (const auto& set : sets) {
         const auto count = set.channels, bits = width(set);
-        for (unsigned ch = 0; ch < count; ++ch)
-            channels.push_back(analyse(2048, [&](unsigned i) { return sample(set.first_channel + ch, i); }));
         Bits h;
-        const unsigned size = set.replacement ? 12 : 10;
+        const unsigned size = set.mask ? 26 : set.replacement ? 12 : 10;
         h.put(10, size - 1); h.put(4, count - 1); h.put(count, (1u << count) - 1);
         h.put(5, bits - 1); h.put(5, bits - 1); h.put(4, rate_code);
         h.put(2, 0); h.put(2, set.replacement);
         if (set.replacement) h.put(1, set.active);
-        h.put(1, 0); h.put(1, 0); // No mapping coefficients, two bands.
-        h.put(1 + 6 * count, 0); h.put(3 + 6 * count, 0);
+        if (set.mask) {
+            h.put(1, !set.first_channel);
+            h.put(1, !set.matrix.empty());
+            if (!set.matrix.empty()) h.put(1, 1); // Embedded.
+            h.put(1, !set.parallel);
+            for (auto code : set.matrix) h.put(9, code);
+            h.put(1, 1); h.put(11, set.mask);
+        } else h.put(1, 0); // External matrix input.
+        h.put(1, 0); // Two bands.
+        for (unsigned band = 0; band < 2; ++band) h.put(1 + 6 * count, 0);
+        if (!set.matrix.empty()) h.put(1, upper_mix);
+        h.put(2, 0);
         h.data.resize(size - 2);
         h.crc();
         body.insert(body.end(), h.data.begin(), h.data.end());
     }
     for (unsigned band : {0u, 1u}) {
         for (unsigned start : {0u, 512u}) {
-            auto remaining = std::span(channels);
+            auto remaining = channels;
             for (const auto& set : sets) {
                 const auto bits = width(set);
                 const auto group = remaining.first(set.channels);
@@ -62,6 +68,17 @@ inline Bytes matrix_bands(unsigned rate_code, std::initializer_list<Set> sets) {
     body.insert(body.end(), payload.begin(), payload.end());
     while ((14 + body.size()) % 4) body.push_back(0);
     return xll_frame(body, static_cast<unsigned>(sets.size()), false, 9, 3);
+}
+
+// Leave channels unassigned for an external matrix. A single 16-bit
+// set uses four-bit ABIT. Additional sets widen the field to five.
+inline Bytes matrix_bands(unsigned rate_code, std::initializer_list<Set> sets) {
+    using namespace dts_uhd_fixture::bands;
+    std::vector<Channel> channels;
+    for (const auto& set : sets)
+        for (unsigned ch = 0; ch < set.channels; ++ch)
+            channels.push_back(analyse(2048, [&](unsigned i) { return sample(set.first_channel + ch, i); }));
+    return band_frame(rate_code, sets, channels, false);
 }
 
 // §8.6.2.3. Both parallel matrices address L/R. The first folds in
@@ -102,7 +119,7 @@ inline Bytes alternates() {
     return stream;
 }
 
-// §8.6.2.1 with the parallel matrices of §8.6.2.3. Two versions of C
+// OOA compatibility case with parallel matrices. Two versions of C
 // replace each other ahead of a 16-bit surround set. The versions differ
 // in signal, scale and coefficients. Following the documented magnitude
 // chain from C.9, version A folds C into L and R at 32767 and the
@@ -126,10 +143,11 @@ inline int original(unsigned channel, bool version, unsigned t) {
     return channel == 2 ? centre(version, t) : sample(channel, t);
 }
 
+inline constexpr unsigned centre_a[]{473, 473, 473, 473};
+inline constexpr unsigned centre_b[]{497, 241, 497, 0};
+inline constexpr unsigned surround[]{473, 497, 0, 0, 473, 0, 241, 0};
+
 inline Bytes frame(bool version, unsigned au, bool residual = false) {
-    static constexpr unsigned centre_a[]{473, 473, 473, 473};
-    static constexpr unsigned centre_b[]{497, 241, 497, 0};
-    static constexpr unsigned surround[]{473, 497, 0, 0, 473, 0, 241, 0};
     const auto& g = version ? second : first;
     Bytes body;
     append_sets(body, {{.channels = 2, .first_channel = 0, .mask = 6, .residual = residual},
@@ -161,6 +179,85 @@ inline std::vector<Bytes> stream() {
         pbr::packet({}, frame(true, 2), {.static_fields = false}),
         pbr::packet({}, frame(true, 3), {.static_fields = false}),
         pbr::packet({}, frame(false, 4), {.static_fields = false})
+    };
+}
+
+// §§8.6.2.3–4 require nReplacementSet=0 for the fold. A and B carry
+// independent centre signals. Only the fixed surrounds fold into L/R.
+// The separate version_rows case exercises OOA's compatibility convention
+// for embedded matrices on replacement sets.
+enum class Fold { low, both, hierarchical, version_rows };
+
+inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear_first = false) {
+    using namespace dts_uhd_fixture::bands;
+    std::array<Set, 4> sets{{
+        {2, 0, 6},
+        {.channels = 1, .first_channel = 2, .mask = 1, .replacement = 1, .active = !version},
+        {.channels = 1, .first_channel = 6, .mask = 1, .replacement = 1, .active = version},
+        {.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = surround, .storage = 16, .parallel = true}
+    }};
+    if (mode == Fold::version_rows) {
+        sets[1].matrix = centre_a;
+        sets[2].matrix = centre_b;
+        sets[1].parallel = sets[2].parallel = true;
+    }
+    // A fixed hierarchical fold precedes every replacement. Its 2
+    // targets and all 8 coefficients are fixed before either C version.
+    if (mode == Fold::hierarchical) {
+        sets[3].parallel = false;
+        rear_first = true;
+    }
+    if (rear_first) std::rotate(sets.begin() + 1, sets.end() - 1, sets.end());
+    std::vector<Channel> channels;
+    for (const auto& set : sets) {
+        for (unsigned c = 0; c < set.channels; ++c) {
+            // Two positive, two negative. Both bands and the seven
+            // history entries are nonzero after the inverse lifts.
+            const auto ch = set.first_channel + c;
+            channels.push_back(analyse(2048, [=](unsigned i) {
+                const int x = static_cast<int>((ch + 1) * 1301 + 1000 * au + i);
+                return (i & 2 ? -x : x) * (ch == 2 || ch == 6 ? 16 : 1);
+            }));
+        }
+    }
+    const bool upper = mode != Fold::low;
+    const auto& gains = version ? second : first;
+    // Fold on the native grid of each band, including the initial
+    // decimator state. D.11 gives +/-round(32768 * sqrt(2)) = +/-46341.
+    // A 16-bit surround into 24-bit L/R shifts by 15 + 16 - 24 = 7.
+    for (unsigned side = 0; side < 2; ++side) {
+        auto& dest = channels[side];
+        const auto mix = [&](const Channel& src, int gain, unsigned shift) {
+            const auto decode = [](unsigned code) { return static_cast<int>(code >> 1) ^ -int(code & 1); };
+            for (unsigned b = 0; b < (upper ? 2u : 1u); ++b) {
+                auto& row = dest.codes[b];
+                for (unsigned i = 0; i < row.size(); ++i) {
+                    const int value = decode(row[i]) + fold(gain, decode(src.codes[b][i]), shift);
+                    row[i] = static_cast<unsigned>(value < 0 ? -2 * value - 1 : 2 * value);
+                }
+            }
+            if (upper)
+                for (unsigned i = 0; i < dest.history.size(); ++i)
+                    dest.history[i] += fold(gain, static_cast<int>(src.history[i]), shift);
+        };
+        if (mode == Fold::version_rows)
+            mix(channels[version ? 3 : 2], side ? gains.centre_right : gains.centre_left, 15);
+        const int gain = mode == Fold::version_rows ? gains.surround : 46341;
+        mix(channels[(rear_first ? 2 : 4) + side], side ? -gain : gain, 7);
+    }
+    return band_frame(rate, sets, channels, upper);
+}
+
+inline std::vector<Bytes> dual_stream() {
+    const auto first = dual(14, 1, false, Fold::both);
+    const pbr::View data(first);
+    const auto cut = first.size() * 3 / 4 & ~std::size_t{3}; // Inside the upper band.
+    return {
+        pbr::packet({}, data.first(cut), {.channels = 6, .delay = 1, .rate_code = 14}),
+        pbr::packet({}, data.subspan(cut), {.static_fields = false, .sync = false}),
+        pbr::packet({}, dual(14, 2, true, Fold::low), {.static_fields = false}),
+        pbr::packet({}, dual(14, 3, true, Fold::hierarchical), {.static_fields = false}),
+        pbr::packet({}, dual(14, 4, false, Fold::hierarchical), {.static_fields = false})
     };
 }
 } // namespace alternate

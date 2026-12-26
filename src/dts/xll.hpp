@@ -43,7 +43,10 @@ struct Mapping {
 // planes still follow every preceding set in the coded frame.
 struct MappingPrefix {
     unsigned total{}, primary{}, primary_sets{};
-    bool primary_matrix{}, hierarchical{};
+    bool primary_matrix{};
+    // Only supplementary sets folded by the encoder establish the
+    // reversal order. An independent replacement has no such fold.
+    std::optional<bool> embedded_hierarchy;
 
     void add(const Mapping& map, unsigned channels) {
         total += channels;
@@ -51,8 +54,7 @@ struct MappingPrefix {
             ++primary_sets;
             primary += channels;
             primary_matrix |= map.matrix.has_value();
-        }
-        hierarchical = map.hierarchical;
+        } else if (map.embedded) embedded_hierarchy = map.hierarchical;
     }
 };
 std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingPrefix previous,

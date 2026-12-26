@@ -390,14 +390,60 @@ class MixedAudio(unittest.TestCase):
         first[14 + 2 * 12 - 1] ^= 1
         self.decode([unit(first)], '--presentation', '0', reject=True)
 
-    def test_xll_matrix_version_boundaries(self):
-        # The declared number of rows matches the actual active channels
-        # even in these malformed or ambiguous two-channel selections.
-        for name in ('missing', 'conflict', 'width', 'interleaved'):
-            with self.subTest(name=name):
-                extra = asset(b'', kind=17, static=False, extra=(self.root / f'matrix-{name}.xll').read_bytes())
-                unit = mix_au((self.cores[0], extra), (None, Matrix(0, IDENTITY)), unmapped=(1,))
-                self.decode([unit], '--presentation', '0', reject=True)
+    def test_xll_matrix_version_rows(self):
+        def unit(name, channels=2, control=None):
+            payload = (self.root / f'matrix-{name}.xll').read_bytes()
+            extra = asset(b'', kind=17, static=False, extra=payload)
+            return mix_au((self.cores[0], extra), (None, control), channels=(2, channels), unmapped=(1,))
+
+        # The active version moves across a fixed mono set. With the same
+        # inherited matrix the fixed signal moves from the right to the left.
+        stereo = Matrix(0, IDENTITY)
+        wide = unit('width', 2, stereo)
+        units = [wide, unit('before'), unit('interleaved')]
+        expected = [row for pair in ((0, 1), (0, 1), (1, 2)) for row in self.matrix_samples(512, channels=pair)]
+        self.compare(units, expected, relative=0)
+
+        # The same group also has a one-channel selection. It needs one
+        # matrix row, and changing the total during playback requires reset.
+        mono = Matrix(0, ((61, 0),))
+        narrow = unit('narrow', 1, mono)
+        self.compare([narrow], [(x, 0.) for (x,) in self.matrix_samples(512, channels=(2,))], relative=0)
+        for bad in ([unit('missing', 2, stereo)], [unit('conflict', 2, stereo)], [unit('width', 1, mono)],
+                    [unit('narrow', 2, stereo)], [wide, narrow]):
+            self.decode(bad, '--presentation', '0', reject=True)
+
+    def test_xll_matrix_width_changes(self):
+        # Three rows receive 2+1, then 1+2, then the same active versions
+        # in reversed set order. Group numbers stay fixed at 3 and 1.
+        source = {48000: (self.root / 'xll-stereo.dts').read_bytes(),
+                  192000: hd(self.root / 'ma-192000.dts').samples[0]}
+        controls = (Matrix(0, IDENTITY + ((61, 61),)), None, None, Matrix(0, IDENTITY[::-1] + ((61, 61),)))
+        for rate, out in product(source, repeat=2):
+            with self.subTest(input_rate=rate, output_rate=out):
+                main = asset(b'', kind=17, static=False, extra=split(source[out])[1])
+                a, b, c = [(self.root / f'matrix-{name}-{rate}.xll').read_bytes()
+                           for name in ('two-one', 'one-two', 'crossed')]
+                # The XLL selection is due one AU after its sync. The last
+                # permutation coincides with a new cross-feed matrix.
+                units = []
+                for i, payload in enumerate((a, b, c[:4], c[4:])):
+                    extra = asset(b'', kind=17, static=False, extra=payload, delay=1, offset=None if i == 3 else 0)
+                    units.append(mix_au((main, extra), (None, controls[i]), channels=(2, 3), unmapped=(1,),
+                                        rates=(out, rate), order=(i % 2, 1 - i % 2)))
+                samples, ticks = 512 * rate // 48000, 512 * out // 48000
+                active = ((0, 1, 5), (2, 3, 4), (3, 4, 2))
+                rows = [row for group in active for row in self.matrix_samples(samples, channels=group)]
+                if rate != out:
+                    rows = resample(rows, rate, out)
+                pcm = bytearray(ticks * 8)
+                for n, (x, y, z) in enumerate(rows):
+                    fraction = max(0, n - 2 * ticks) / ticks
+                    pcm.extend(pack('<2f', x + (y - x) * fraction + z, y + (x - y) * fraction + z))
+                lead = 0 if rate == out else 40 * max(1, out // rate)
+                report = self.compare(units, frames(pcm), rate=out, ticks=ticks, lookahead=lead,
+                                      relative=0 if rate == out else 1e-6)
+                self.check_xll(report, 3, muted=2)
 
     def test_xll_matrix_boundaries(self):
         frame = (self.root / 'matrix-48000.xll').read_bytes()

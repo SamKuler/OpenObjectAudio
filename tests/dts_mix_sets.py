@@ -84,40 +84,48 @@ class StandaloneMatrices(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertFalse(dst.exists())
 
-    # Two versions of C (A codes it as channel 2, B as channel 6) replace
-    # each other ahead of a parallel surround fold. Each frame folds the
-    # selected C into L and R with that version's coefficients. Lossless
-    # output is the original signal, whichever version a frame selects.
+    # A codes C as channel 2, B as channel 6. The 48 kHz compatibility
+    # stream embeds rows in both versions. In the 192 kHz stream only
+    # the fixed surround set is folded into the primary L/R pair.
     def test_selected_matrix(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             subprocess.run([args.fixture, root], check=True, stdout=subprocess.DEVNULL)
-            path = root / 'xll-alternate-matrices.dts'
-            directory = rows(subprocess.check_output([args.streams, 'inspect', 'dts', path], text=True))
-            sets = [(a.get('xll_channel_sets'), a.get('xll_inactive_sets'))
-                    for row in directory for a in row['assets']]
-            # AU 0 announces one AU of delay. AU 1 completes frame A.
-            self.assertEqual(sets, [(None, None), (None, None), (4, 2), (4, 2), (4, 4)])
-            # FL FR FC LFE Ls Rs. Coded L R are 24-bit, the surround set is
-            # 16-bit, so it gains 8 bits on the 24-bit output scale.
-            expected = bytearray(512 * 6 * 4)
-            for au, version in ((1, 0), (2, 1), (3, 1), (4, 0)):
-                for i in range(512):
-                    t = i + 1000 * au
-                    centre = 16 * ramp(6 if version else 2, t)
-                    frame = (ramp(0, t), ramp(1, t), centre,
-                             ramp(5, t) << 8, ramp(3, t) << 8, ramp(4, t) << 8)
-                    expected.extend(pack('<6f', *(x / (1 << 23) for x in frame)))
-            dst = root / 'out.f32'
-            command = [args.streams, 'decode', 'dts-xll', path, dst]
-            report, = rows(subprocess.check_output(command, text=True))
-            self.assertEqual((report['access_units'], report['xll_muted_units'], report['frames'],
-                              report['channels'], report['speakers']),
-                             (5, 1, 2560, 6, ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs']))
-            self.assertTrue(dst.read_bytes() == expected)
-            dst.unlink()
-            subprocess.run([*command, '--preroll', '2'], check=True, capture_output=True)
-            self.assertTrue(dst.read_bytes() == expected[2 * 512 * 24:])
+            self.check_versions(root / 'xll-alternate-matrices.dts', 512, [2, 2, 4])
+            # The fixed surround fold precedes the two C versions on the
+            # last two AUs. Physical inactive masks move with the sets.
+            self.check_versions(root / 'xll-alternate-192.dts', 2048, [2, 4, 8])
+
+    def check_versions(self, path, samples, inactive):
+        directory = rows(subprocess.check_output([args.streams, 'inspect', 'dts', path], text=True))
+        sets = [(a.get('xll_channel_sets'), a.get('xll_inactive_sets'))
+                for row in directory for a in row['assets']]
+        # AU 0 announces one AU of delay. AU 1 completes frame A.
+        self.assertEqual(sets, [(None, None)] * 2 + [(4, mask) for mask in inactive])
+        if samples == 2048:
+            for row in directory[2:]:
+                xll = row['assets'][0]
+                self.assertEqual((xll['xll_bands'], xll['xll_band_rate'], xll['xll_speaker_mask']),
+                                 (2, 96000, 0x3f))
+        # FL FR FC LFE Ls Rs. Coded L R are 24-bit, the surround set is
+        # 16-bit, so it gains 8 bits on the 24-bit output scale.
+        expected = bytearray(samples * 6 * 4)
+        for au, centre in enumerate((2, 6, 6, 2), 1):
+            for i in range(samples):
+                sign = -1 if i & (2 if samples == 2048 else 1) else 1
+                frame = ((channel + 1) * 1301 + 1000 * au + i for channel in (0, 1, centre, 5, 3, 4))
+                expected.extend(pack('<6f', *(sign * x * scale / (1 << 23)
+                                               for x, scale in zip(frame, (1, 1, 16, 256, 256, 256)))))
+        dst = path.with_suffix('.f32')
+        command = [args.streams, 'decode', 'dts-xll', path, dst]
+        report, = rows(subprocess.check_output(command, text=True))
+        self.assertEqual((report['access_units'], report['xll_muted_units'], report['frames'],
+                          report['sample_rate'], report['channels'], report['speakers']),
+                         (5, 1, samples * 5, 48000 * samples // 512, 6, ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs']))
+        self.assertTrue(dst.read_bytes() == expected)
+        dst.unlink()
+        subprocess.run([*command, '--preroll', '2'], check=True, capture_output=True)
+        self.assertTrue(dst.read_bytes() == expected[2 * samples * 24:])
 
 
 class MixSets(unittest.TestCase):

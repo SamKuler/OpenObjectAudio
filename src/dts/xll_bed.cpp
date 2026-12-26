@@ -44,8 +44,8 @@ struct Downmix {
     Wide removal[max_channels][max_channels]{};
     bool parallel;
 
-    explicit Downmix(std::span<const xll::ChannelSet> sets, bool upper = false)
-        : parallel(!sets.back().map.hierarchical) {
+    Downmix(std::span<const xll::ChannelSet> sets, const xll::MappingPrefix& mapping, bool upper = false)
+        : parallel(!mapping.embedded_hierarchy.value_or(false)) {
         inverse.fill(65536);
         std::array<Wide, max_channels> forward;
         forward.fill(32768);
@@ -216,32 +216,24 @@ DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, cons
     const auto plane_size = result.channels * samples;
     auto planes = std::span(signals).first(plane_size);
     auto upper = std::span(signals).subspan(plane_size);
-    // Table 8-4 and §8.6.2.1. For unlabelled matrix inputs OOA accepts
-    // adjacent, equally wide versions so each occupies the same rows.
-    std::array<unsigned, 4> widths{};
-    unsigned previous{}, missing{};
+    // Table 8-4 selects versions within this XLL frame. OOA assigns ExSS
+    // rows in active wire order, advancing by each selected set's width.
+    unsigned groups{}, selected{};
     for (unsigned wire = 0, index = 0; wire < frame.channel_sets; ++wire) {
         auto set = xll::read_set(data, frame, layout.rate, xll::Carrier::matrix);
         if (set.bits > layout.bits) throw std::string_view("invalid_dts_xll_matrix_layout");
-        const auto group = set.replacement;
-        if (group) {
-            if (!widths[group]) {
-                widths[group] = set.channels;
-                missing |= 1u << group;
-            } else if (group != previous || widths[group] != set.channels) {
-                throw std::string_view("unsupported_dts_xll_matrix_replacement");
-            }
-        }
-        previous = group;
+        const auto group = 1u << set.replacement;
+        groups |= group;
         if (frame.inactive_sets & (1u << wire)) continue;
-        // Header inspection has already excluded two active versions.
-        missing &= ~(1u << group);
+        // Header inspection excludes duplicate selections. Fixed sets
+        // (bit zero) are always active and contribute to both masks.
+        selected |= group;
         if (set.channels * samples > planes.size())
             throw std::string_view("invalid_dts_xll_matrix_layout");
         set.bind_planes(planes, upper, samples);
         used[index++] = std::move(set);
     }
-    if (missing || !planes.empty()) throw std::string_view("invalid_dts_xll_matrix_layout");
+    if (groups != selected || !planes.empty()) throw std::string_view("invalid_dts_xll_matrix_layout");
     xll::decode_segments(data, frame, used, xll::Carrier::matrix);
     std::vector<std::int32_t> joined(frame.bands == 2 ? result.frames : 0);
     result.pcm.resize(signals.size());
@@ -318,7 +310,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     // The following height/object extension, if any, is outside the coded bed.
     xll::decode_segments(data, frame, used, xll::Carrier::bed);
 
-    const Downmix mix(used);
+    const Downmix mix(used, previous);
     DtsPcmResult result;
     result.profile = DtsPcmProfile::hd_ma;
     result.frames = frames;
@@ -335,7 +327,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     mix.restore(std::span(pcm).first(plane_size), samples);
     std::vector<std::int32_t> joined;
     if (frame.bands == 2) {
-        const Downmix upper_mix(used, true);
+        const Downmix upper_mix(used, previous, true);
         upper_mix.restore(std::span(pcm).subspan(plane_size), samples);
         // Decimator states use the original channel order and the upper
         // band's embedded mix. Reverse that mix before the first rotation.

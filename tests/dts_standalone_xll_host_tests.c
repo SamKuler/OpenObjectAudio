@@ -22,12 +22,14 @@ typedef struct {
 static const Sequence stereo = {"xll-stereo.dts", 1, 2, 512, {0}};
 static const Sequence high = {"xll-96.dts", 3, 2, 1024, {0}};
 static const Sequence parallel = {"xll-parallel.dts", 3, 6, 512, {0}};
+static const Sequence versions = {"xll-alternate-matrices.dts", 5, 6, 512, {OOA_DTS_HD_XLL_MUTED}};
+static const Sequence dual = {"xll-alternate-192.dts", 5, 6, 2048, {OOA_DTS_HD_XLL_MUTED}};
 static const Sequence delayed = {"xll-delay.dts", 3, 6, 512, {OOA_DTS_HD_XLL_MUTED}};
 static const Sequence switched = {"xll-switch.dts", 8, 8, 512,
     {0, OOA_DTS_HD_XLL_MUTED, OOA_DTS_HD_XLL_FADE_IN, 0,
      OOA_DTS_HD_XLL_MUTED, OOA_DTS_HD_XLL_MUTED, OOA_DTS_HD_XLL_FADE_IN, 0}};
 
-static uint8_t data[128 * 1024];
+static uint8_t data[192 * 1024];
 static uint32_t offsets[9];
 
 static uint32_t load(const char* dir, const char* name) {
@@ -88,6 +90,9 @@ static void verify(ooa_frame* frame, const Sequence* stream, unsigned i, unsigne
                              OOA_SIDE_LEFT, OOA_SIDE_RIGHT, OOA_REAR_LEFT, OOA_REAR_RIGHT};
     const uint32_t* roles = channels == 8 ? wide : channels == 6 ? surround : pair;
     const unsigned coded51[] = {1, 2, 0, 5, 3, 4}, coded71[] = {1, 2, 0, 3, 6, 7, 4, 5};
+    const unsigned replacement51[] = {0, 1, i == 2 || i == 3 ? 6u : 2u, 5, 3, 4};
+    const int alternate = stream == &versions || stream == &dual;
+    const int folded = alternate || stream == &parallel;
     const int muted = stream->flags[i] == OOA_DTS_HD_XLL_MUTED;
     const int fade = stream->flags[i] == OOA_DTS_HD_XLL_FADE_IN;
     ooa_frame_info info = INIT(ooa_frame_info);
@@ -109,12 +114,13 @@ static void verify(ooa_frame* frame, const Sequence* stream, unsigned i, unsigne
         ooa_signal_view plane = INIT(ooa_signal_view);
         CHECK(api.frame_signal(frame, ch, &plane) == OOA_OK && plane.samples && plane.sample_count == samples);
         CHECK(speaker->role == roles[ch] && bed.signal_ids[ch] == plane.signal_id);
-        const unsigned coded = channels == 8 ? coded71[ch] : channels == 6 ? coded51[ch] : ch;
+        const unsigned coded = alternate ? replacement51[ch] :
+                               channels == 8 ? coded71[ch] : channels == 6 ? coded51[ch] : ch;
         for (unsigned n = 0; n < samples; ++n) {
             const double actual = plane.samples[n * plane.sample_stride] * 8388608.0;
-            int magnitude = (int)((coded + 1) * 1301 + n + (stream == &parallel ? 1000 : 10000) * i);
-            if (stream == &parallel) magnitude *= coded >= 3 ? 256 : coded == 0 ? 16 : 1;
-            const int sample = n % 2 ? -magnitude : magnitude;
+            int magnitude = (int)((coded + 1) * 1301 + n + (folded ? 1000 : 10000) * i);
+            if (folded) magnitude *= ch >= 3 ? 256 : ch == 2 ? 16 : 1;
+            const int sample = n & (stream == &dual ? 2u : 1u) ? -magnitude : magnitude;
             if (fade && n && n + 1 < samples) {
                 // Multiply in either float or double, allowing two float roundings.
                 const double delta = actual - sample * (double)n / (samples - 1);
@@ -228,6 +234,13 @@ int main(int argc, char** argv) {
     index_packets(argv[1], &parallel);
     packets(&parallel);
     byte_stream(&parallel, 1);
+    index_packets(argv[1], &versions);
+    packets(&versions);
+    byte_stream(&versions, 1);
+    index_packets(argv[1], &dual);
+    packets(&dual);
+    byte_stream(&dual, 1); // Snapshot includes part of the upper band.
+    byte_stream(&dual, 2); // The first delivered frame selects centre B.
     index_packets(argv[1], &delayed);
     packets(&delayed);
     byte_stream(&delayed, 1);

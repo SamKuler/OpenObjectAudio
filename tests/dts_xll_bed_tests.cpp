@@ -570,6 +570,19 @@ void replacement_matrices() {
         verify(dts::XllBedDecoder{}.decode(data),
                {{front_left, 0}, {front_right, 1}, {centre, second ? 6u : 2u}}, 24);
     }
+    // A replacement with no embedded downmix does not select the mode
+    // of a separate parallel fold. Both wire orders address the same L/R.
+    for (bool second : {false, true}) {
+        const auto a = version({}, 2, !second, false), b = version({}, 6, second, false);
+        const auto before = dts::XllBedDecoder{}.decode(custom({front, a, b, rear}));
+        const auto after = dts::XllBedDecoder{}.decode(custom({front, rear, a, b}));
+        CHECK(before && after && before.pcm == after.pcm);
+        for (unsigned i = 0; i < 512; ++i) {
+            CHECK(before.pcm[6 * i] * 0x1p23 == sample(0, i) - alt::fold(46341, sample(3, i), 7));
+            CHECK(before.pcm[6 * i + 1] * 0x1p23 == sample(1, i) - alt::fold(-46341, sample(4, i), 7));
+            CHECK(before.pcm[6 * i + 2] * 0x1p23 == sample(second ? 6 : 2, i));
+        }
+    }
     // Conflicting or missing selections and a version with another position.
     rejected(custom({front, version(centre_a, 2, true), version(centre_b, 6, true), rear}));
     rejected(custom({front, version(centre_a, 2, false), version(centre_b, 6, false), rear}));
@@ -597,6 +610,9 @@ void replacement_matrices() {
     static constexpr unsigned rows[]{473, 497, 0, 0, 473, 0, 241, 0, 473, 0, 0, 0};
     const Set nested{.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = rows, .storage = 16};
     rejected(custom({front, version(centre_a, 2, false, false), version(centre_b, 6, true, false), nested}));
+    // Even when the versions themselves are independent, a subsequent
+    // hierarchical matrix would need to count replacement channels.
+    rejected(custom({front, version({}, 2, false, false), version({}, 6, true, false), nested}));
     // Versions of a primary set change the number of parallel targets.
     const auto pair = [](unsigned first, bool active) {
         return Set{.channels = 2, .first_channel = first, .mask = 6, .primary = true, .replacement = 1, .active = active};
@@ -607,6 +623,59 @@ void replacement_matrices() {
     // Without the matrix, the same primary versions remain direct.
     const Set plain{.channels = 1, .first_channel = 2, .mask = 1};
     CHECK(dts::XllBedDecoder{}.decode(custom({pair(0, true), pair(7, false), plain}, 3, 3)));
+}
+
+void replacement_bands() {
+    namespace alt = standalone::alternate;
+    using enum alt::Fold;
+    const std::array roles{front_left, front_right, centre, lfe, surround_left, surround_right};
+    for (const auto& [rate, clock] : {std::pair{4u, 0u}, std::pair{8u, 1u}, std::pair{14u, 2u}}) {
+        dts::XllBedDecoder decoder;
+        for (const auto mode : {low, both, version_rows, hierarchical}) {
+            for (bool version : {false, true}) {
+                // Exercise both legal orders around the parallel fold.
+                const bool rear_first = version && (mode == low || mode == both);
+                const unsigned au = version ? 2 : 1;
+                const auto body = alt::dual(rate, au, version, mode, rear_first);
+                auto packet = pbr::packet({}, body, {.channels = 6, .rate_code = rate, .reference_clock = clock});
+                const auto bed = decoder.decode(packet);
+                CHECK(bed && bed.frames == 2048 && bed.channels == 6 && bed.sample_rate == dts_hd_sample_rates[rate]);
+                CHECK(std::ranges::equal(bed.speakers, roles));
+                // The authored full-rate ramp precedes band analysis and
+                // any folding. Every synthesized sample must equal it.
+                const unsigned source[]{0, 1, version ? 6u : 2u, 5, 3, 4};
+                for (unsigned i = 0; i < 2048; ++i) {
+                    for (unsigned c = 0; c < 6; ++c) {
+                        const int value = static_cast<int>(1301 * (source[c] + 1) + 1000 * au + i);
+                        const int signed_value = i & 2 ? -value : value;
+                        CHECK(bed.pcm[6 * i + c] * (c < 3 ? 0x1p23 : 0x1p15) == signed_value * (c == 2 ? 16 : 1));
+                    }
+                }
+                if (mode != both) continue;
+                // The upper-band history is inside the first segment's
+                // CRC. Only corruption in the selected version must fail.
+                const auto unit = inspect_dts_access_unit(packet, true);
+                CHECK(unit.status == DtsProbeStatus::frame_ready);
+                const auto& frame = unit.asset().xll;
+                const unsigned first_version = rear_first ? 2 : 1;
+                CHECK(frame.bands == 2 && frame.inactive_sets == (1u << (first_version + !version)));
+                const unsigned upper = frame.segments * frame.channel_sets + first_version;
+                std::size_t end = frame.navi_offset + frame.navi_bytes;
+                for (unsigned j = 0; j < upper + 2; ++j) {
+                    const auto pos = frame.navi_offset + 2 * j;
+                    end += 1u + ((unsigned{packet.at(pos)} << 8) | packet.at(pos + 1));
+                    if (j < upper) continue;
+                    auto damaged = packet;
+                    damaged.at(end - 4) ^= 0x20;
+                    const auto result = dts::XllBedDecoder{}.decode(damaged);
+                    if (j == upper + version)
+                        CHECK(!result && result.failure == DtsDecodeFailure::corrupt && result.pcm.empty());
+                    else
+                        CHECK(result && result.pcm == bed.pcm);
+                }
+            }
+        }
+    }
 }
 
 void core_residuals() {
@@ -635,5 +704,6 @@ int main() {
     hierarchical_mix();
     replacement_sets();
     replacement_matrices();
+    replacement_bands();
     core_residuals();
 }

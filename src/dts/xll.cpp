@@ -266,7 +266,8 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
     const bool supplementary = previous.total != previous.primary;
     if (primary) {
         if (supplementary || (coefficients && previous.primary_matrix)) return {};
-    } else if (!previous.primary || (supplementary && previous.hierarchical != (hierarchy != 0))) {
+    } else if (!previous.primary || (embedded && previous.embedded_hierarchy &&
+                                     *previous.embedded_hierarchy != (hierarchy != 0))) {
         return {};
     }
     Mapping result{.primary = primary != 0, .hierarchical = hierarchy != 0, .embedded = embedded != 0,
