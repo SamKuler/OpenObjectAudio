@@ -265,6 +265,46 @@ std::array<double, 2> great_circle(double az0, double el0, double az1, double el
     return {-std::atan2(x, y) / r, std::asin(z) / r};
 }
 
+void test_switch_speaker_target() {
+    // The first sample in a new position unit still depends on the last
+    // source direction. A cold renderer would pan the first unit differently.
+    for (auto step : {1u, 37u, block}) {
+        const auto info = object_info();
+        OarDiagnostic d;
+        const auto create = [&](OarTarget target) {
+            auto r = OarRenderer::create({target, rate, block, step}, std::span(&info, 1), d);
+            CHECK(r);
+            return r;
+        };
+        auto changing = create(OarTarget::stereo);
+        auto fixed = create(OarTarget::surround_7_1_5_4);
+        Planes actual, expected;
+        const auto source = [&](unsigned u, double az, double el) {
+            return frame(u, {std::vector<float>(block, .5f),
+                             {subblock(u * block, block, IamfAnimation::step, {az, el, 1})}});
+        };
+        auto a = source(0, 135, -30), b = source(1, 30, 0), c = source(2, -45, 30);
+        CHECK(changing->set_speaker_target(OarTarget::mono, a) == OarStatus::invalid_state);
+        CHECK(changing->render(a, actual) == OarStatus::ok);
+        CHECK(changing->set_speaker_target(OarTarget::binaural, a) == OarStatus::unsupported);
+        CHECK(changing->render(b, actual) == OarStatus::ok);
+        CHECK(changing->set_speaker_target(OarTarget::mono, a) == OarStatus::invalid_argument);
+        auto bad = b;
+        bad.elements[0].position.reset();
+        CHECK(changing->set_speaker_target(OarTarget::mono, bad) == OarStatus::invalid_argument);
+        CHECK(changing->channels().size() == 2);
+        CHECK(changing->set_speaker_target(OarTarget::surround_7_1_5_4, b) == OarStatus::ok);
+        CHECK(changing->channels().size() == 17 && changing->position_update_samples() == step);
+        CHECK(changing->render(c, actual) == OarStatus::ok);
+        for (const auto* f : {&a, &b, &c}) CHECK(fixed->render(*f, expected) == OarStatus::ok);
+        CHECK(actual == expected);
+        CHECK(create(OarTarget::surround_7_1_5_4)->render(c, expected) == OarStatus::ok);
+        CHECK(actual != expected);
+        CHECK(changing->reset() == OarStatus::ok);
+        CHECK(changing->set_speaker_target(OarTarget::stereo, c) == OarStatus::invalid_state);
+    }
+}
+
 void test_moving_source_follows_its_position() {
     // A DC source moves linearly from +30 to -30 degrees over four frames.
     auto r = renderer(OarTarget::stereo);
@@ -788,6 +828,7 @@ void test_rejected_configurations() {
 int main() {
     try {
         test_speaker_identity_and_routing();
+        test_switch_speaker_target();
         test_moving_source_follows_its_position();
         test_moving_source_takes_the_great_circle();
         test_9_1_6_identity_symmetry_and_height();

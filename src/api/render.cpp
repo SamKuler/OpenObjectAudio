@@ -405,6 +405,33 @@ ooa_status OOA_CALL oar_create(const ooa_oar_config* config, const ooa_frame* fr
     if (diagnostic) output(diagnostic, d);
     return s;
 }
+ooa_status OOA_CALL oar_set_speaker_target(ooa_renderer* r, uint32_t target, const ooa_frame* previous) noexcept {
+    if (!r || !previous) return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_IAMF
+    if (!r->oar) return OOA_UNSUPPORTED;
+    r->diagnostic = {};
+    auto& d = r->diagnostic;
+    d.stage = OOA_STAGE_OAR_RENDER;
+    d.epoch = r->epoch;
+    const auto result = guarded([&]() -> ooa_status {
+        if (r->failed || r->drained) return OOA_INVALID_STATE;
+        if (!previous->iamf || previous->iamf_elements != r->iamf_elements) return OOA_INVALID_ARGUMENT;
+        const auto output_target = oar_target(target);
+        if (!output_target) return OOA_UNSUPPORTED;
+        const auto status = r->oar->set_speaker_target(*output_target, *previous->iamf);
+        if (status != OarStatus::ok) {
+            const auto& diag = r->oar->diagnostic();
+            d = oar_diagnostic(diag, r->epoch, diag.message.c_str());
+        }
+        return oar_status(status);
+    });
+    d.status = result;
+    return result;
+#else
+    (void)target;
+    return OOA_UNSUPPORTED;
+#endif
+}
 ooa_status OOA_CALL oar_info(const ooa_renderer* r, ooa_oar_info* out) noexcept {
 #ifdef OOA_HAVE_IAMF
     if (!r) return OOA_INVALID_ARGUMENT;

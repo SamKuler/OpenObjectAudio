@@ -189,6 +189,7 @@ ooa_status OOA_CALL iamf_parameter(const ooa_frame*, uint32_t scope, uint32_t ow
 ooa_status OOA_CALL iamf_subblock(const ooa_frame*, uint32_t scope, uint32_t owner_index, uint32_t index, ooa_iamf_subblock_view*) noexcept;
 ooa_status OOA_CALL oar_create(const ooa_oar_config*, const ooa_frame*, ooa_renderer**, ooa_diagnostic*) noexcept;
 ooa_status OOA_CALL oar_info(const ooa_renderer*, ooa_oar_info*) noexcept;
+ooa_status OOA_CALL oar_set_speaker_target(ooa_renderer*, uint32_t, const ooa_frame*) noexcept;
 ooa_status OOA_CALL oar_channel(const ooa_renderer*, uint32_t index, ooa_oar_channel_view*) noexcept;
 ooa_status OOA_CALL renderer_drain_audio(ooa_renderer*, const ooa_audio_buffer*, ooa_render_result*) noexcept;
 ooa_status OOA_CALL adm_reader_open(const ooa_adm_input*, const ooa_adm_config*, ooa_adm_reader**, ooa_adm_diagnostic*) noexcept;

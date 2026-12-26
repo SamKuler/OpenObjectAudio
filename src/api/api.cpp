@@ -427,7 +427,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          truehd_feed_info,
                          truehd_add_head_pose,
                          ac4_slot_gains,
-                         adm_serial_set_object_controls};
+                         adm_serial_set_object_controls,
+                         oar_set_speaker_target};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

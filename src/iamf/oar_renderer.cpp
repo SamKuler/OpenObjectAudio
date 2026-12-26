@@ -163,6 +163,7 @@ struct OarRenderer::State {
     std::map<std::uint32_t, std::uint32_t> offset_ids; // Element -> gain ID of its gain offset.
     std::uint32_t tail{}, position_unit{};
     bool drained{}, broken{};
+    std::optional<std::uint64_t> rendered_epoch;
     OarDiagnostic diagnostic;
     std::vector<float> input, output;
     detail::HeadTrajectory head;
@@ -190,6 +191,7 @@ struct OarRenderer::State {
         groups.clear();
         tail = 0;
         drained = broken = false;
+        rendered_epoch.reset();
         oar_config_t c{target, config.block_samples, config.sample_rate};
         oar = oar_create(&c);
         if (!oar) return fail(OarStatus::renderer_failure, "oar_create failed");
@@ -594,7 +596,34 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
             if (r != ck_oar_ok) return s.fail_backend("output mix gain", r);
         }
     s.next_sample = first;
-    return s.render_block(output);
+    const auto status = s.render_block(output);
+    if (status == OarStatus::ok) s.rendered_epoch = frame.info.epoch;
+    return status;
+}
+
+OarStatus OarRenderer::set_speaker_target(OarTarget target, const IamfFrame& previous) {
+    auto& s = *state_;
+    if (const auto status = s.usable(); status != OarStatus::ok) return status;
+    if (s.config.target == OarTarget::binaural || target == OarTarget::binaural)
+        return s.fail(OarStatus::unsupported, "speaker switching cannot transfer binaural filter history");
+    if (!s.rendered_epoch)
+        return s.fail(OarStatus::invalid_state, "render a frame before changing the speaker target");
+    if (*s.rendered_epoch != previous.info.epoch || previous.info.start_sample != s.next_sample - s.config.block_samples)
+        return s.fail(OarStatus::invalid_argument, "the previous IAMF frame is required");
+
+    // The first position unit starts with the previous unit's panning
+    // gains. Prime in the destination layout before changing the handle.
+    auto config = s.config;
+    config.target = target;
+    auto destination = create(config, s.elements, s.diagnostic);
+    if (!destination) return s.diagnostic.status;
+    std::vector<std::vector<float>> discarded;
+    if (const auto status = destination->render(previous, discarded); status != OarStatus::ok) {
+        s.diagnostic = destination->diagnostic();
+        return status;
+    }
+    state_.swap(destination->state_);
+    return OarStatus::ok;
 }
 
 OarStatus OarRenderer::drain(std::vector<std::vector<float>>& output) {

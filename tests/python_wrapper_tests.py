@@ -174,7 +174,9 @@ class WrapperTests(unittest.TestCase):
         header = (python_dir.parents[2] / "include" / "ooa" / "ooa.h").read_text()
         abi = tuple(int(re.search(rf"#define OOA_ABI_{part} (\d+)u", header).group(1)) for part in ("MAJOR", "MINOR"))
         self.assertEqual(self.library.abi, abi)
-        self.assertEqual(self.library._table.required_size, ctypes.sizeof(ooa.Table))
+        # A newer Python package can load a library whose table ends at an earlier ABI.
+        last = next(getattr(ooa.Table, name) for name, _, minor in reversed(ooa.TABLE) if minor <= abi[1])
+        self.assertEqual(self.library._table.required_size, last.offset + last.size)
         declarations = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.S)
         names = re.search(r"enum\s*\{\s*(OOA_CAP_DECODE[^}]*)\}", declarations).group(1)
         self.assertEqual(ooa.FEATURES, [n.lower() for n in re.findall(r"\bOOA_CAP_(\w+)", names)])

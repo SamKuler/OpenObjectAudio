@@ -102,6 +102,11 @@ public:
     // if liboar fails after taking part of a frame, the renderer refuses
     // further calls until reset().
     [[nodiscard]] OOA_CPP_PUBLIC OarStatus render(const IamfFrame& frame, std::vector<std::vector<float>>& output);
+    // Switch between speaker layouts on a worker. Supply the last accepted
+    // frame to prime the new target's position interpolator. No extra samples
+    // are delivered. A successful change invalidates references to channels();
+    // failure leaves the original renderer ready for the next frame.
+    [[nodiscard]] OOA_CPP_PUBLIC OarStatus set_speaker_target(OarTarget target, const IamfFrame& previous);
     // After the last frame: the remaining tail_samples of every channel.
     [[nodiscard]] OOA_CPP_PUBLIC OarStatus drain(std::vector<std::vector<float>>& output);
     // Binaural only: the head's pose at a sample of the frames' clock

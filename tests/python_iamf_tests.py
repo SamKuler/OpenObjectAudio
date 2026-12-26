@@ -216,6 +216,77 @@ class IamfTests(unittest.TestCase):
                             self.assertFalse(any(plane), channel.name)
                 self.assertIsNone(renderer.drain())
 
+    def test_speaker_switch_needs_version_and_complete_table_entry(self):
+        frames = self.decode(full.read_bytes())
+        slot = ooa.Table.oar_set_speaker_target
+        short = ooa.Table.from_buffer_copy(self.library._table)
+        short.written_size = min(short.written_size, slot.offset + slot.size - 1)
+        with ooa.iamf.OarRenderer(self.library, frames[0], "5.1") as renderer:
+            renderer.process(frames[0])
+            # Even a callable pointer is outside the negotiated API in either case.
+            for field, value in (("abi", min(self.library.abi, (1, 118))), ("_table", short)):
+                with self.subTest(field=field), patch.object(self.library, field, value):
+                    with self.assertRaises(ooa.Error) as refused:
+                        renderer.set_speaker_target("7.1", frames[0])
+                    self.assertEqual(refused.exception.status_name, "abi_mismatch")
+            self.assertEqual((renderer.target, renderer.process(frames[1]).start_sample), ("5.1", block))
+
+    def require_speaker_switch(self):
+        slot = ooa.Table.oar_set_speaker_target
+        if self.library.abi < (1, 119) or self.library._table.written_size < slot.offset + slot.size:
+            self.skipTest("requires the OAR speaker switch entry")
+
+    def test_speaker_switch_preserves_position_and_clock(self):
+        self.require_speaker_switch()
+        frames = self.decode(full.read_bytes(), epoch=4, start_sample=-123)
+        targets = ("5.1", "3.1.2", "1.0", "10.2.9.3")
+        # Each reference has been running on the destination layout since the first frame.
+        expected = []
+        for i, target in enumerate(targets):
+            with ooa.iamf.OarRenderer(self.library, frames[0], target, position_unit_samples=37) as reference:
+                for frame in frames[:i + 1]:
+                    output = reference.process(frame)
+                expected.append((reference.channels, output))
+        # Starting cold after the moving frame misses the position transition.
+        with ooa.iamf.OarRenderer(self.library, frames[-1], targets[-1], position_unit_samples=37) as cold:
+            self.assertNotEqual(cold.process(frames[-1]).planes, expected[-1][1].planes)
+        with ooa.iamf.OarRenderer(self.library, frames[0], targets[0], position_unit_samples=37) as renderer:
+            for i, target in enumerate(targets):
+                if i:
+                    renderer.set_speaker_target(target, frames[i - 1])
+                    frames[i - 1].release()
+                self.assertEqual((renderer.target, renderer.position_update_samples), (target, 37))
+                self.assertEqual((renderer.channels, renderer.process(frames[i])), expected[i])
+            self.assertIsNone(renderer.drain())
+
+    def test_refused_speaker_switch_preserves_output(self):
+        self.require_speaker_switch()
+        frames = self.decode(full.read_bytes())
+        other = self.decode(full.read_bytes())  # Same epoch and timestamps from another reader.
+        with ooa.iamf.OarRenderer(self.library, frames[0], "5.1") as reference:
+            expected = [reference.process(frame) for frame in frames]
+        with ooa.iamf.OarRenderer(self.library, frames[0], "5.1") as renderer:
+            def reject(target, previous, status):
+                with self.assertRaises(ooa.Error) as raised:
+                    renderer.set_speaker_target(target, previous)
+                self.assertEqual((raised.exception.status_name, raised.exception.diagnostic["stage"]),
+                                 (status, "oar_render"))
+                self.assertEqual((renderer.target, renderer.channels), ("5.1", reference.channels))
+
+            reject("7.1", frames[0], "invalid_state")
+            renderer.process(frames[0])
+            renderer.process(frames[1])
+            reject("7.1", frames[0], "invalid_argument")
+            reject("7.1", other[1], "invalid_argument")
+            reject("binaural", frames[1], "unsupported")
+            self.assertEqual(renderer.process(frames[2]), expected[2])
+            frames[2].release()
+            with self.assertRaises(ooa.ClosedError):
+                renderer.set_speaker_target("7.1", frames[2])
+            self.assertEqual(renderer.process(frames[3]), expected[3])
+            self.assertIsNone(renderer.drain())
+            reject("7.1", frames[3], "invalid_state")
+
     def test_binaural_filters_and_head_pose(self):
         frames = self.decode(full.read_bytes())
         energies = {}

@@ -130,6 +130,7 @@ SIGNATURES = {
     "iamf_element": (I32, P, U32, P), "iamf_parameter": (I32, P, U32, U32, P),
     "iamf_subblock": (I32, P, U32, U32, U32, P), "oar_create": (I32, P, P, P, P), "oar_info": (I32, P, P),
     "oar_channel": (I32, P, U32, P), "renderer_process": (I32, P, P, P, P), "renderer_drain_audio": (I32, P, P, P),
+    "oar_set_speaker_target": (I32, P, U32, P),
     "renderer_reset": (I32, P, U64), "renderer_destroy": (None, P), "renderer_diagnostic": (I32, P, P),
     "iamf_catalogue_create": (I32, P, P, P), "iamf_catalogue_release": (None, P),
     "iamf_catalogue_info": (I32, P, P), "iamf_codec": (I32, P, U32, P), "iamf_audio_element": (I32, P, U32, P),
@@ -398,6 +399,14 @@ class OarChannel:
     speaker: Optional[Speaker]
 
 
+def _target_id(library, target: str) -> int:
+    if target not in TARGETS:
+        raise ValueError(f"target must be one of {', '.join(TARGETS)}")
+    if target in EXTENDED_TARGETS and not library.can_render_oar_extended_targets():
+        raise CapabilityError("oar_extended_targets", recognized=library.abi >= (1, 119))
+    return TARGETS[target]
+
+
 class OarRenderer:
     """Renders the frames of one reader generation through OAR.
 
@@ -407,23 +416,17 @@ class OarRenderer:
     process() returns the whole block and its codec_valid range. drain()
     returns the pending filter tail once, then None. With target binaural,
     binaural_filters names the filter set (Library.binaural_filters())
-    for every element that passes the filters,
-    in place of each element's own.
+    to use in place of each element's own.
     """
 
     def __init__(self, library, frame: IamfFrame, target: str, *, position_unit_samples: int = 0,
                  binaural_filters: Optional[str] = None):
         handle = frame.handle(library)
         library.require("oar_render")
-        if target not in TARGETS:
-            raise ValueError(f"target must be one of {', '.join(TARGETS)}")
-        if target in EXTENDED_TARGETS and not library.can_render_oar_extended_targets():
-            raise CapabilityError("oar_extended_targets", recognized=library.abi >= (1, 119))
         self.library = library
-        self.target = target
         self._handle = P()
         config = sized(OarConfig)
-        config.target = TARGETS[target]
+        config.target = _target_id(library, target)
         config.position_unit_samples = unsigned("position_unit_samples", position_unit_samples, 32)
         if binaural_filters is not None:
             from .render import filter_set
@@ -435,16 +438,20 @@ class OarRenderer:
                        C.addressof(d))
         if status != OK:
             raise Error("oar_create", status, diagnostic_dict(d))
+        self._refresh_output(target)
+
+    def _refresh_output(self, target: str) -> None:
+        library = self.library
         info = sized(OarInfo)
         _check(library, "oar_info", _call(library, "oar_info", self._handle, C.addressof(info)))
-        self.delay_samples, self.tail_samples = info.delay_samples, info.tail_samples
-        self.position_update_samples = info.position_update_samples
         channels = []
         for c in range(info.channel_count):
             v = sized(OarChannelView)
             _check(library, "oar_channel", _call(library, "oar_channel", self._handle, c, C.addressof(v)))
             channels.append(OarChannel(_text(v.name), speaker(v.speaker) if v.speaker_known else None))
-        self.channels = tuple(channels)
+        self.target, self.channels = target, tuple(channels)
+        self.delay_samples, self.tail_samples = info.delay_samples, info.tail_samples
+        self.position_update_samples = info.position_update_samples
 
     def __enter__(self):
         return self
@@ -480,6 +487,21 @@ class OarRenderer:
         binaural, as ooa.render.Renderer.add_head_pose. Head-locked elements and those
         rendered as stereo turn with the head."""
         add_head_pose(self, sample, pose)
+
+    def set_speaker_target(self, target: str, previous: IamfFrame) -> None:
+        """Switch loudspeaker layouts on a worker before the next frame (ABI 1.119).
+
+        Pass the last frame successfully processed by this renderer, still
+        held by the caller. The renderer borrows it to restore the position
+        transition and keeps the next sample clock. Both layouts must be
+        loudspeaker targets. Read channels again after a successful switch.
+        """
+        layout = _target_id(self.library, target)
+        frame = previous.handle(self.library)
+        status = _call(self.library, "oar_set_speaker_target", self._live(), layout, frame)
+        if status != OK:
+            self._fail("oar_set_speaker_target", status)
+        self._refresh_output(target)
 
     def process(self, frame: IamfFrame) -> RenderedBlock:
         handle = frame.handle(self.library)

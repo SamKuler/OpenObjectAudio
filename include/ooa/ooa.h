@@ -3228,6 +3228,12 @@ typedef struct {
        set remains active. The array and IDs are borrowed for this call. */
     ooa_status(OOA_CALL* adm_serial_set_object_controls)(ooa_adm_serial_reader*, const ooa_adm_object_control*,
                                                         uint32_t count, ooa_adm_diagnostic*);
+    /* ABI 1.119. Worker-only speaker-to-speaker change. Borrow the last
+       successfully rendered IAMF frame from the same reader generation.
+       Its output is discarded during priming. On success re-query oar_info
+       and oar_channel (old channel names expire) before the next block.
+       The frame clock is unchanged. Failure keeps the old target. */
+    ooa_status(OOA_CALL* oar_set_speaker_target)(ooa_renderer*, uint32_t target, const ooa_frame* previous);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

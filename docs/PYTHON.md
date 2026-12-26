@@ -1748,6 +1748,24 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:
 - `7.1.5.4` 的 `B+135`、`B-135` 为 `custom`，`custom_id` 分别为 `0x4274424C`（BtBL）、`0x42744252`（BtBR）。
 - `U+180` 在 `system-f` 中仰角为 45°，在 `10.2.9.3` 中为 30°。这两个布局的 `LFE1`、`LFE2` 分别对应 `lfe`、`lfe2`，`position` 均为 `None`。
 
+### 逐帧切换 OAR 扬声器布局
+
+ABI 1.119 的 `renderer.set_speaker_target(target, previous)` 在工作线程上切换扬声器布局。`previous` 是同一代读取器交付、该渲染器最近一次成功处理的原生帧。保留它到切换完成，渲染器会借用它在新布局中重建位置过渡。下一次 `process()` 继续接收原时间轴上的下一帧。
+
+例如 `first` 和 `second` 是连续两帧，可以在它们之间切换布局。
+
+```python
+with first, second, ooa.iamf.OarRenderer(library, first, "5.1") as renderer:
+    before = renderer.process(first)
+    renderer.set_speaker_target("7.1.4", first)
+    channels = renderer.channels
+    after = renderer.process(second)
+```
+
+成功后 `target`、`channels`、延迟、尾长和位置更新步长随新布局刷新。即使声道数相同，也应重新读取 `channels`。先前取得的 Python 声道信息和 PCM 副本仍然有效。
+
+切换仅适用于两端均为扬声器的布局。切换被拒绝时保留原目标，原生错误通过 `ooa.Error.diagnostic` 返回。调用发生在首帧之前或排空之后时返回 `invalid_state`，上一帧来自另一代读取器或时间不匹配时返回 `invalid_argument`。旧库或短函数表缺少切换入口时，已支持布局间的切换抛出 `ooa.Error`（`abi_mismatch`），原布局仍可继续使用。
+
 ## 场景与渲染
 
 `library.can_render_psr_5_1()` 查询 5.1 物理点声像能力，能力报告对应 `psr_5_1`。`library.renderer("5.1", sample_rate=48000, point_panner="psr-5.1")` 使用[PSR 方向增益](formats/dts-uhd-objects.md#选择-psr-51)。ABI 1.55 的 `library.can_render_psr_auto()` 对应 `psr_auto`。例如 `library.renderer("7.1.4", sample_rate=48000, point_panner="psr-auto")` 可按实际布局构造[虚拟扬声器](formats/dts-uhd-objects.md#选择-psr-auto)，另支持 7.1 和 5.1.4。缺省 `point_panner="ear"`。`library.can_render_psr_extent()` 表示上述两种 PSR 模式能处理近场、区间半径和角向扩散。

@@ -341,7 +341,8 @@ TABLE = [
     ("truehd_feed_info", (I32, P, P), 104),
     ("truehd_add_head_pose", (I32, P, P), 106),
     ("ac4_slot_gains", (I32, U32, P, U32, U32, P, U32), 109),
-    ("adm_serial_set_object_controls", (I32, P, P, U32, P), 117)]
+    ("adm_serial_set_object_controls", (I32, P, P, U32, P), 117),
+    ("oar_set_speaker_target", None, 119)]
 
 
 class Table(C.Structure):

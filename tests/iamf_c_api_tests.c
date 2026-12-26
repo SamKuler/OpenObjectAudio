@@ -308,7 +308,7 @@ static void test_speakers(frame_list list, int bed, const ooa_frame* other_gener
 #if OOA_ABI_MINOR >= 119
 /* Keep all output layouts alive on the same decoded presentation. A host may
    switch between them while their clocks, plane counts and routing stay local. */
-static void test_extended_targets(frame_list list, int bed) {
+static void test_extended_targets(frame_list list, int bed, const ooa_frame* other_generation) {
     static const struct {
         uint32_t id, channels, left, centre;
         uint32_t probe, role;
@@ -353,8 +353,26 @@ static void test_extended_targets(frame_list list, int bed) {
               channel.speaker.distance == 1);
     }
     float pcm[max_speakers][block], *planes[max_speakers];
-    for (unsigned c = 0; c < max_speakers; ++c) planes[c] = pcm[c];
+    float live[max_speakers][block], *live_planes[max_speakers];
+    for (unsigned c = 0; c < max_speakers; ++c) {
+        planes[c] = pcm[c];
+        live_planes[c] = live[c];
+    }
+    const unsigned active[] = {0, 5, 7, 4};
+    ooa_oar_info info = INIT(ooa_oar_info);
+    ooa_renderer* changing = create_renderer(layouts[active[0]].id, list.frames[0], &info);
+    CHECK(list.count == sizeof(active) / sizeof(active[0]));
+    CHECK(api.oar_set_speaker_target(changing, OOA_5_1, list.frames[0]) == OOA_INVALID_STATE);
     for (unsigned u = 0; u < list.count; ++u) {
+        if (u) {
+            const uint32_t target = layouts[active[u]].id;
+            const ooa_frame* last = list.frames[u - 1];
+            CHECK(api.oar_set_speaker_target(changing, target, other_generation) == OOA_INVALID_ARGUMENT);
+            CHECK(api.oar_set_speaker_target(changing, target, list.frames[u]) == OOA_INVALID_ARGUMENT);
+            CHECK(api.oar_set_speaker_target(changing, OOA_BINAURAL, last) == OOA_UNSUPPORTED);
+            CHECK(api.oar_set_speaker_target(changing, target, last) == OOA_OK);
+            CHECK(api.oar_info(changing, &info) == OOA_OK && info.channel_count == layouts[active[u]].channels);
+        }
         for (unsigned i = 0; i < count; ++i) {
             const ooa_audio_buffer buffer = {sizeof(buffer), layouts[i].channels, block, planes, NULL};
             if (u == 1 && i && layouts[i - 1].channels != buffer.channel_count) {
@@ -366,12 +384,19 @@ static void test_extended_targets(frame_list list, int bed) {
                 CHECK(!result.committed_frames);
             }
             render_block(renderers[i], list.frames[u], &buffer);
+            if (i == active[u]) {
+                ooa_audio_buffer current = buffer;
+                current.planes = live_planes;
+                render_block(changing, list.frames[u], &current);
+                CHECK(memcmp(live, pcm, layouts[i].channels * sizeof(pcm[0])) == 0);
+            }
             if (!bed && u == 2)
                 check_dominant(pcm, layouts[i].channels, 222, layouts[i].centre);
             else
                 check_speaker_pcm(pcm, u, bed, layouts[i].channels, layouts[i].left);
         }
     }
+    api.renderer_destroy(changing);
     for (unsigned i = 0; i < count; ++i) api.renderer_destroy(renderers[i]);
 }
 #endif
@@ -673,8 +698,8 @@ int main(int argc, char** argv) {
     test_speakers(whole, 0, masked.frames[1]);
     test_speakers(bed, 1, NULL);
 #if OOA_ABI_MINOR >= 119
-    test_extended_targets(whole, 0);
-    test_extended_targets(bed, 1);
+    test_extended_targets(whole, 0, masked.frames[0]);
+    test_extended_targets(bed, 1, whole.frames[0]);
 #endif
     test_binaural(whole, masked);
     test_seek(seek);
