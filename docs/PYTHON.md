@@ -193,6 +193,7 @@ def play_segments(library, init, segments, write_pcm):
 | 1.103 | `ac4_direct_substreams` |
 | 1.104 | [`truehd_segments`](#truehd-分段供给) |
 | 1.105 | `mpegh_fd_fdp` |
+| 1.108 | `mpegh_fd_bed_downmix` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。[TrueHD 读取器](#truehd-解码与渲染)可直接交付源信号或渲染后的 PCM。本地文件的跳转与索引见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -412,12 +413,13 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 ## MPEG-H LC 主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。按模式输出主节目的声床、对象或一至三阶环境声场。提示音混合另行处理。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None, downmix_layout=None)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。按模式输出主节目的声床、对象或一至三阶环境声场。提示音混合另行处理。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |
 | `bed=False, objects=False`（默认） | `mpegh_fd`，ABI 1.63 | CICP 2 的单个立体声对（CPE），输出顺序为 `("L", "R")` |
 | `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个 CICP 声道组，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
+| `bed=True, downmix_layout=2` | `mpegh_fd_bed_downmix`，ABI 1.108 | 按码流中的[被动下混矩阵](formats/mpegh-main.md#声床下混矩阵)输出目标声床，例中为立体声 |
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
@@ -443,6 +445,10 @@ with library.mpegh_reader(bed=True) as reader:
             lfe = block.pcm[block.speakers.index("LFE")::block.channels]
             print("LFE peak", max(map(abs, lfe), default=0.0))
 ```
+
+`downmix_layout` 在两种输入模式下都可用，要求 `bed=True, mae=False`。省略时保留原声床。传入 1–63 的整数时，读取器按目标 CICP 布局选择矩阵。当前支持 CICP 1–7、9–12、14 和 16–19，目标声道数须少于源声道数，均计入 LFE。输出 PCM 和扬声器顺序对应目标布局，采样时钟沿用源声床。
+
+目标超出支持范围、矩阵缺失或匹配到多个矩阵时，读取器在处理配置时抛出 `ooa.Error`（`unsupported`）。[MAE 的 `downmix_id`](#mpeg-h-场景交互) 只选择预设条件。
 
 `mha1` 采用 `input_mode="access_unit"`。将 `mhaC` 记录内的 MPEG-H 配置载荷传给 `raw_config`，去掉盒头及配置记录的版本、级别、布局和长度字段。每次输入一个完整裸帧。读取器在创建时复制配置。
 
@@ -497,7 +503,7 @@ with library.mpegh_reader(objects=True, spread=True) as reader, library.renderer
 | `label` | MHAS 主流标签。裸帧为 0 |
 | `bed_channels`、`object_count` | 两者之和等于 `channels`。对象从第 `bed_channels` 路开始，索引从零起算 |
 | `object_updates` | 按起点和 `signal_index` 排序的元组。`[begin_sample, end_sample)` 位于裁剪前的 AU 内。`first` 和 `last` 各有角度 `azimuth`、`elevation`，线性 `radius` 和 `gain` |
-| `cicp_layout` | CICP 布局索引。显式列表、灵活声床或纯对象取 0 |
+| `cicp_layout` | 输出的 CICP 布局索引。执行下混时取目标布局。原样输出显式列表、灵活声床或纯对象时取 0 |
 | `cicp_speakers`、`speakers` | 按 PCM 顺序排列的 CICP 扬声器索引元组和名称元组。三类声床都提供这两个字段，整帧裁去时仍保留全部声道身份 |
 | `sample_rate`、`channels`、`start_sample`、`frames` | 采样率、声道数、裁剪后连续时间线的起始采样点和每声道保留点数 |
 | `trim_start`、`trim_end` | 本帧头尾各已裁去的每声道采样点数。整帧裁去时仍交付空数组，下一帧沿用当前 `start_sample` |
@@ -507,7 +513,7 @@ with library.mpegh_reader(objects=True, spread=True) as reader, library.renderer
 
 手动调用 `push(data)` 返回 `(consumed, block)`。一次最多消费一个 MHAS 包或裸帧。配置包、控制包和未收齐的包会返回 `block=None`，仍需按 `consumed` 前移并重投后缀。从暂停的 `decode()` 切换到手动输入时，读取器会先交付当前分块中的剩余块，此时 `consumed` 为 0。输入结束后调用 `finish()`，取完剩余块，直到返回 `ooa.END`。
 
-遇到码流错误时，异常的 `diagnostic` 属性与 `reader.diagnostic()` 给出阶段、epoch、字节偏移、外层 AU 序号和采样点。出错或跳转后调用 `reset(epoch=…)`，清空缓冲、算术上下文和重叠历史，字节、AU 和采样时钟归零。省略 epoch 时按 uint64 递增。重置保留 `bed` 选项。MHAS 需重新输入配置包，裸帧模式沿用创建时的 `raw_config`。
+遇到码流错误时，异常的 `diagnostic` 属性与 `reader.diagnostic()` 给出阶段、epoch、字节偏移、外层 AU 序号和采样点。出错或跳转后调用 `reset(epoch=…)`，清空缓冲、算术上下文和重叠历史，字节、AU 和采样时钟归零。省略 epoch 时按 uint64 递增。重置保留 `bed` 和 `downmix_layout` 选项。MHAS 需重新输入配置包，裸帧模式沿用创建时的 `raw_config`。
 
 ### MPEG-H 场景交互
 
@@ -1792,7 +1798,7 @@ with library.decoder(intent="scene", native=True) as decoder:
 
 [AC-4 对象测试](../tests/ac4_objects_host.py)核对直接对象信号的排列、PCM、读取器选项与 OAMD 更新。[A-JOC 宿主测试](../tests/ac4_ajoc_host.py)核对静态下混。有对象重构能力的构建在两个宿主测试 `ac4_host.py` 和 `ac4_ajoc_host.py` 中使用 `--objects`，另核对干声兼容、湿声起点、独立 LFE 和绑定更新。有场景渲染能力时，测试还逐样本核对 17 路对象到 5.1.4 的路由、纯湿声对象在空更新帧的增益，以及立体声和多声道布局中 LFE 的去向与跨帧过渡。
 
-[MPEG-H 宿主测试](../tests/mpegh_host.py)用自写双频信号、[相依帧频谱](../tests/fixtures/mpegh_history.py)、[长短窗切换序列](../tests/fixtures/mpegh_windows.py)和 [KBD 与 TNS 序列](../tests/fixtures/mpegh_tns.py)逐点对照格型滤波、IMDCT 和重叠相加结果，覆盖逐字节 MHAS、整帧裁剪后的历史、裸帧、内嵌预卷、从独立长短窗跳转和异常恢复。[多声道向量](../tests/fixtures/mpegh_bed.py)为每路分配不同频率，逐样本核对交错顺序、相依帧与跳转后的 PCM。使用 `--disabled` 检查缺少 MPEG-H FD 的构建。
+[MPEG-H 宿主测试](../tests/mpegh_host.py)用自写双频信号、[相依帧频谱](../tests/fixtures/mpegh_history.py)、[长短窗切换序列](../tests/fixtures/mpegh_windows.py)和 [KBD 与 TNS 序列](../tests/fixtures/mpegh_tns.py)逐点对照格型滤波、IMDCT 和重叠相加结果，覆盖逐字节 MHAS、整帧裁剪后的历史、裸帧、内嵌预卷、从独立长短窗跳转和异常恢复。[多声道向量](../tests/fixtures/mpegh_bed.py)为每路分配不同频率，逐样本核对交错顺序、相依帧与跳转后的 PCM。下混测试在同一份 5.1 输入中[编码两组矩阵](../tests/fixtures/mpegh_downmix.py)，核对原声床、去掉 LFE 的 5.0 和六路信号按不同增益混合的立体声。使用 `--disabled` 检查缺少 MPEG-H FD 的构建。
 
 [安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。完整场景用 `c_api_room.ec3` 检验：`inspect` 意图的元素、更新与来源和 CLI `inspect` 逐帧相同，原生 OAMD 渲染（缺省与 `ooa-room-v1`）的 5.1.4 输出与 CLI `render` 写出的 WAVE 逐位相同。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断；同一 ADM 帧的 Python 副本（经 `frame_create` 重建）与原生帧渲染结果逐位相同，高度床各扬声器只在自己的输出声道出现，渲染器 epoch 不符时拒绝、reset 后恢复。
 

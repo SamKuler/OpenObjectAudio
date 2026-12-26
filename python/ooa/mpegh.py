@@ -22,6 +22,7 @@ _MPEGH_FD_MAE_DOWNMIX = 128
 _MPEGH_FD_HOA_HIGHER = 256
 _MPEGH_FD_HOA_DIRECTIONS = 512
 _MPEGH_FD_HOA_VECTORS = 1024
+_MPEGH_FD_BED_DOWNMIX = 2048
 _NONE = 0xffffffff
 _SET_ON, _SET_MEMBER, _SET_GAIN, _SET_POSITION = 1, 2, 4, 8
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
@@ -47,7 +48,8 @@ _ANGLES = {
 
 class Config(C.Structure):
     _fields_ = CONFIG_FIELDS + [("raw_config", C.POINTER(C.c_ubyte)), ("raw_config_bytes", U32),
-                               ("reserved_after_config", U32), ("downmix_id", U32)]
+                               ("reserved_after_config", U32), ("downmix_id", U32),
+                               ("reserved_after_downmix_id", U32), ("downmix_layout", U32)]
 
 
 class Offset(C.Structure):
@@ -197,7 +199,8 @@ class MpeghBlock:
     """One outer AU with trimmed PCM and effective object updates, even after a full trim.
 
     cicp_speakers and speakers identify the leading bed channels by CICP index and name.
-    cicp_layout is zero for an explicit list, a flexible bed or an object-only AU. Object
+    cicp_layout describes the output, including any selected bed downmix.
+    It is zero for an unmixed explicit list, flexible bed or object-only AU. Object
     signals follow the bed in the interleaved PCM. In MAE mode, PCM already
     includes group gains and mutes. HOA mode has no bed or objects.
     Its (hoa_order + 1)**2 interleaved coefficients follow ACN order, starting with W, Y, Z, X.
@@ -403,12 +406,16 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     mode and clears the scene in MHAS mode. Add positions=True for MAE offsets
     on objects. A downmix_id selects matching preset conditions or falls back
     to the base conditions. The decoded signals keep their original layout.
+    With bed=True and mae=False, downmix_layout selects a coded passive
+    matrix by target CICP layout (1..63, ABI 1.108). The target must have
+    fewer channels than the source. Reset retains the target.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  raw_config: bytes | bytearray | memoryview | None = None,
                  bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
-                 mae: bool = False, positions: bool = False, downmix_id: int | None = None):
+                 mae: bool = False, positions: bool = False, downmix_id: int | None = None,
+                 downmix_layout: int | None = None):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa),
                             ("mae", mae), ("positions", positions)):
@@ -426,7 +433,15 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             if not mae:
                 raise ValueError("downmix_id requires mae=True")
         feature = "mpegh_fd"
-        if hoa:
+        if downmix_layout is not None:
+            if not bed or mae:
+                raise ValueError("downmix_layout requires bed=True and mae=False")
+            config.downmix_layout = unsigned("downmix_layout", downmix_layout, 6)
+            if not config.downmix_layout:
+                raise ValueError("downmix_layout must be positive")
+            config.required_flags = _MPEGH_FD_BED | _MPEGH_FD_BED_DOWNMIX
+            feature = "mpegh_fd_bed_downmix"
+        elif hoa:
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
             if library._capability(FEATURES.index("mpegh_fd_hoa_higher")).supported:
                 config.required_flags |= _MPEGH_FD_HOA_HIGHER

@@ -55,7 +55,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
             "ac4_oamd_width", "mpegh_fd_hoa_codebook", "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction",
             "dts_uhd_sync", "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments",
-            "mpegh_fd_fdp"]
+            "mpegh_fd_fdp", "mpegh_fd_bed_downmix"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -77,7 +77,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_hoa_huffman": 89, "ac4_oamd_width": 90, "mpegh_fd_hoa_codebook": 90,
                  "ac4_oamd_anchors": 91, "mpegh_fd_hoa_spatial_prediction": 91, "dts_uhd_sync": 99,
                  "ac4_direct_lfe": 102, "ac4_direct_substreams": 103, "truehd_segments": 104,
-                 "mpegh_fd_fdp": 105}
+                 "mpegh_fd_fdp": 105, "mpegh_fd_bed_downmix": 108}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -1137,7 +1137,8 @@ class Library:
     def mpegh_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                      raw_config: bytes | bytearray | memoryview | None = None,
                      bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
-                     mae: bool = False, positions: bool = False, downmix_id: int | None = None) -> MpeghReader:
+                     mae: bool = False, positions: bool = False, downmix_id: int | None = None,
+                     downmix_layout: int | None = None) -> MpeghReader:
         """Read MPEG-H LC FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
         with an optional preceding bed (objects=True, ABI 1.71). For object spread,
         use objects=True, spread=True (ABI 1.74). Use hoa=True alone for an ACN/N3D
@@ -1153,11 +1154,13 @@ class Library:
         Add mae=True to bed or objects mode for interactive groups, switches
         and presets (ABI 1.77). With MAE,
         positions=True enables object offsets and downmix_id selects the preset
-        conditions for an ID in 0..127 (ABI 1.78). PCM retains its signal order."""
+        conditions for an ID in 0..127 (ABI 1.78). MAE retains the signal order.
+        With bed=True and mae=False, downmix_layout selects a coded passive
+        matrix by target CICP layout, e.g. 2 for stereo (ABI 1.108)."""
         from .mpegh import MpeghReader
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config,
                            bed=bed, objects=objects, spread=spread, hoa=hoa, mae=mae,
-                           positions=positions, downmix_id=downmix_id)
+                           positions=positions, downmix_id=downmix_id, downmix_layout=downmix_layout)
 
     def renderer(self, layout: str | Sequence[Speaker], *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",

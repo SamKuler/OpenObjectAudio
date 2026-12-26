@@ -6,10 +6,11 @@ from pathlib import Path
 import sys
 import unittest
 
-from fixtures import mpegh_bed, mpegh_explicit, mpegh_separate, mpegh_tns, mpegh_windows
+from fixtures import mpegh_bed, mpegh_downmix as dmx, mpegh_explicit, mpegh_separate, mpegh_tns, mpegh_windows
 from fixtures import mpegh_oam as oam
 from fixtures.mpegh_fd import align, reference
 from fixtures.mpegh_history import HISTORY
+from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, mix
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -28,7 +29,8 @@ class Availability(unittest.TestCase):
                                ('mpegh_fd_spread', 74), ('mpegh_fd_hoa', 76), ('mpegh_fd_element_lengths', 76),
                                ('mpegh_fd_mae', 77), ('mpegh_fd_mae_position', 78), ('mpegh_fd_mae_downmix', 78),
                                ('mpegh_fd_hoa_higher', 82), ('mpegh_fd_prediction', 83),
-                               ('mpegh_fd_hoa_variable', 86), ('mpegh_fd_hoa_vectors', 87)):
+                               ('mpegh_fd_hoa_variable', 86), ('mpegh_fd_hoa_vectors', 87),
+                               ('mpegh_fd_bed_downmix', 108)):
             if minor >= 71 and feature not in ooa.FEATURES:  # Older installed Python package.
                 continue
             enabled = not args.disabled and library.abi >= (1, minor)
@@ -51,6 +53,22 @@ class Availability(unittest.TestCase):
                         options['bed'] = True
                     library.mpegh_reader(**options)
                 self.assertEqual(missing.exception.feature, feature)
+
+    def test_bed_downmix_options(self):
+        feature = 'mpegh_fd_bed_downmix'
+        if feature not in ooa.FEATURES:
+            self.skipTest('older installed Python package')
+        for mode in ({}, dict(objects=True), dict(hoa=True), dict(bed=True, mae=True)):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                library.mpegh_reader(downmix_layout=2, **mode)
+        for target, error in ((False, TypeError), (0, ValueError), (64, ValueError)):
+            with self.subTest(target=target), self.assertRaises(error):
+                library.mpegh_reader(bed=True, downmix_layout=target)
+        if args.disabled or library.abi < (1, 108):
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                library.mpegh_reader(bed=True, downmix_layout=2)
+            self.assertEqual((missing.exception.feature, missing.exception.recognized),
+                             (feature, library.abi >= (1, 108)))
 
 
 class MpeghHost(unittest.TestCase):
@@ -305,6 +323,51 @@ class MpeghHost(unittest.TestCase):
                 for i, block in enumerate(blocks[:2]):
                     self.assertEqual((block.cicp_layout, block.independent, block.start_sample), (layout, i == 0, i*N))
                     self.check_reference(block, expected[i*N:(i+1)*N], speakers)
+
+    def test_bed_downmix(self):
+        if library.abi < (1, 108) or 'mpegh_fd_bed_downmix' not in ooa.FEATURES:
+            self.skipTest('coded bed downmix requires ABI 1.108 and matching Python bindings')
+        # Select by CICP layout, independent of the matrix ID. The 5.0
+        # matrix drops LFE, the stereo matrix mixes all six cosines.
+        five = (0, 1, 2, 4, 5)
+        direct = dmx.matrix(FIVE_ONE, {(i, o): 0 for o, i in enumerate(five)}, outputs=five)
+        bits = dmx.matrix(FIVE_ONE, ASYMMETRIC, **ASYMMETRIC_CODING)
+        targets = [(4, 1, 5, [([0], direct)]), (9, 1, 2, [([0], bits)])]
+        config = mpegh_bed.config(6, extensions=dmx.extensions((1, dmx.downmix_config(targets))))
+        raw = mpegh_bed.frames(6)
+        source = mpegh_bed.reference(6)
+        expected = mix(source, dmx.linear(ASYMMETRIC, FIVE_ONE))
+        options = dict(bed=True, input_mode='access_unit', raw_config=config)
+        with library.mpegh_reader(**options) as reader:
+            original, _ = reader.decode(raw)
+        self.check_reference(original, source[:N], mpegh_bed.LAYOUTS[6])
+        with library.mpegh_reader(downmix_layout=5, **options) as reader:
+            surround, _ = reader.decode(raw)
+        self.assertEqual((surround.cicp_layout, surround.cicp_speakers), (5, five))
+        self.check_reference(surround, [row[:3] + row[4:] for row in source[:N]], mpegh_bed.LAYOUTS[5])
+        with library.mpegh_reader(downmix_layout=2, **options) as reader:
+            first, second = reader.decode(raw)
+            reader.reset()
+            resumed, = reader.decode(raw, preroll=1)
+        self.assertEqual(resumed.pcm, second.pcm)
+        for i, block in enumerate((first, second)):
+            self.assertEqual((block.cicp_layout, block.cicp_speakers, block.bed_channels), (2, (0, 1), 2))
+            self.assertEqual((block.access_unit, block.start_sample), (i, i*N))
+            self.check_reference(block, expected[i*N:(i+1)*N])
+
+        with self.assertRaises(ooa.Error) as failed:
+            library.mpegh_reader(downmix_layout=63, **options)
+        self.assertEqual(failed.exception.status_name, 'unsupported')
+        with library.mpegh_reader(bed=True, downmix_layout=2) as reader:
+            with self.assertRaises(ooa.Error) as failed:
+                reader.push(packet(1, mpegh_bed.config(6)))
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+            reader.reset()
+            stream = packet(1, config) + TRIM + packet(2, raw[0]) + packet(2, raw[1])
+            trimmed, tail = reader.decode(stream[i:i+1] for i in range(len(stream)))
+        self.assertEqual((trimmed.epoch, trimmed.trim_start, tail.start_sample), (1, 96, N - 96))
+        self.assertEqual(trimmed.pcm, first.pcm[96*2:])
+        self.assertEqual(tail.pcm, second.pcm)
 
     def test_bed_trim_and_layout_reset(self):
         if library.abi < (1, 70):
