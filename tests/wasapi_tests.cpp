@@ -5,15 +5,25 @@
 #include "fixtures/ffmpeg/mono_frame.hpp"
 #include "fixtures/hdmi_mat.hpp"
 
+#include <ooa/truehd_decoder.hpp>
+
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <type_traits>
 
 namespace {
 using namespace ooa::wasapi;
 using State = Output::State;
 using Bytes = std::vector<std::uint8_t>;
+// Hosts can take &Output::start without spelling a pointer type.
+using Start = Output::Status (Output::*)(const wchar_t*, ooa_transport*, Output::Settings);
+using StartWithSubformat = Output::Status (Output::*)(const wchar_t*, ooa_transport*,
+                                                     Output::Settings, Output::Subformat);
+static_assert(std::is_same_v<decltype(&Output::start), Start>);
+static_assert(std::is_same_v<decltype(&Output::start_with_subformat), StartWithSubformat>);
+
 constexpr Output::Settings mono{48000, 4};
 constexpr Output::Settings stereo{48000, 3};
 
@@ -201,14 +211,17 @@ void carriers() {
     unit.insert(unit.end(), exss.begin(), exss.end());
     Source hd(OOA_TRANSPORT_DTS_HD);
     hd.push(unit);
+    Endpoint device;
+    Session session(device);
+    // DTS-HD HBR and TrueHD can have identical carrier clocks and channel counts.
+    CHECK(session.start(L"id", hd.queue, stereo, Output::Subformat::mat_2_1).state == State::unsupported_format);
+    CHECK(!device.opens);
     deliver(hd, stereo, 1024);
 
     Source mat(OOA_TRANSPORT_TRUEHD_MAT);
     mat.push(hdmi_fixture::major_sync());
     deliver(mat, stereo, 1280);
 
-    Endpoint device;
-    Session session(device);
     Source two(OOA_TRANSPORT_DTS_HD_2CH);
     two.push(unit);
     CHECK(session.start(L"id", two.queue, stereo).state == State::unsupported_format);
@@ -309,6 +322,94 @@ void probe_formats() {
     CHECK(session.probe(L"id", ddp.queue, mono, ddplus_atmos).result == supported);
     CHECK(!device.opened && ooa::iec::word(device.descriptor, 24) == 0x10a);
     CHECK(session.stop().state == State::drained);
+}
+
+void truehd_subformats() {
+    using enum Output::Subformat;
+    // A single exact descriptor is available. Change the accepted GUID
+    // when the route changes, independently of the last probe.
+    struct MatEndpoint : Endpoint {
+        std::uint16_t subtype{0x30c};
+        int open(const wchar_t* name, const std::array<std::uint8_t, 52>& format) {
+            Endpoint::open(name, format);
+            return ooa::iec::word(format, 24) == subtype ? 0 : unsupported;
+        }
+    } device;
+    Session session(device);
+    constexpr Output::Settings settings{96000, 0x63f};
+    const auto units = hdmi_fixture::surround96();
+    ooa::TruehdDecoder decoder;
+    for (const auto& unit : units) {
+        const auto frame = decoder.push(unit);
+        CHECK(frame.status == ooa::TruehdStatus::unit_ready && frame.sample_rate == 96000);
+        CHECK(frame.frames == 80 && frame.channels == 8);
+        for (unsigned i = 0; i < frame.frames * frame.channels; ++i)
+            CHECK(frame.pcm[i] == static_cast<int>(i % 8) + 1);
+    }
+    CHECK(decoder.finish().status == ooa::TruehdStatus::end);
+
+    Source source(OOA_TRANSPORT_TRUEHD_MAT);
+    const auto refill = [&] {
+        CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+        source.wire.clear();
+        for (const auto& unit : units) source.push(unit);
+        source.finish();
+        CHECK(source.wire.size() == 3 * 61440);
+    };
+    refill();
+    CHECK(session.start(L"id", source.queue, {48000, 0x63f}, mat_2_1).state == State::unsupported_format);
+    CHECK(!device.opens);
+    CHECK(session.probe(L"id", source.queue, settings, mat_2_1).result == Output::Probe::Result::supported);
+    const auto expected = device.descriptor;
+    auto status = session.start(L"id", source.queue, settings);
+    CHECK(status.state == State::unsupported_format && status.hresult == Endpoint::unsupported);
+    CHECK(ooa::iec::word(device.descriptor, 24) == 0x0c && device.opens == 2);
+    CHECK(device.periods.empty() && !device.gets);
+
+    // Realignment, packets straddling IEC periods and a hot switch attempt.
+    device.frames = device.aligned = 2304;
+    status = session.start(L"id", source.queue, settings, mat_2_1);
+    CHECK(status.state == State::running && device.reactivations == 1);
+    CHECK(device.descriptor == expected && status.carrier_rate_hz == 192000);
+    CHECK(session.start(L"other", source.queue, settings, mat_1_0).state == State::busy);
+    CHECK(session.pump(1000).state == State::running);
+    device.wait_error = Endpoint::disconnected;
+    status = session.pump(1000);
+    CHECK(status.state == State::interrupted && status.submitted_frames == 4608);
+    CHECK(device.received.size() == 4608 * 16);
+    CHECK(std::equal(device.received.begin(), device.received.end(), source.wire.begin()));
+
+    // A replacement route accepts only 2.0. A stale 2.1 request cannot
+    // silently pick another version or consume the new queue's first frame.
+    refill();
+    device.wait_error = 0;
+    device.subtype = 0x10c;
+    CHECK(session.start(L"new", source.queue, settings, mat_2_1).state == State::unsupported_format);
+    const auto drain = [&](Output::Status run) {
+        CHECK(run.state == State::running && !run.hresult && !run.clock_position);
+        while (run.state == State::running) run = session.pump(1000);
+        CHECK(run.state == State::drained && run.submitted_frames == 11520);
+        CHECK(run.clock_position == run.submitted_frames * 3 && device.received == source.wire);
+    };
+    drain(session.start(L"new", source.queue, settings, mat_2_0));
+    refill();
+    device.subtype = 0x30c;
+    drain(session.start(L"id", source.queue, settings, mat_2_1));
+    refill();
+    device.subtype = 0x0c;
+    drain(session.start(L"legacy", source.queue, settings));
+    refill();
+    drain(session.start(L"legacy", source.queue, settings, mat_1_0));
+
+    Source ddp;
+    ddp.push(eac3_fixture::mono_frame(6, false, false).bytes);
+    ddp.finish();
+    const auto opens = device.opens;
+    CHECK(session.start(L"id", ddp.queue, mono, mat_2_0).state == State::unsupported_format);
+    CHECK(session.start(L"id", ddp.queue, mono, ddplus_atmos).state == State::unsupported_format);
+    CHECK(device.opens == opens);
+    ooa_transport_period first{};
+    CHECK(ddp.api.peek_output(ddp.queue, &first) == OOA_TRANSPORT_OK && !first.first_carrier_frame);
 }
 
 void negotiation_and_restart() {
@@ -848,6 +949,7 @@ void dropout_recovery() {
 int main() {
     carriers();
     probe_formats();
+    truehd_subformats();
     negotiation_and_restart();
     programme_switch();
     extension_rate();

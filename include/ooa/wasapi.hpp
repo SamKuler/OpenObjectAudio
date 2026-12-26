@@ -32,8 +32,9 @@ public:
         std::uint64_t clock_frequency{}, clock_position{}, qpc_100ns{};
     };
 
-    // standard uses the exact descriptor that start() requests. The other
-    // choices query driver capabilities only and never select a wire format.
+    // standard selects the default descriptor for the queued IEC stream.
+    // MAT versions are independent WASAPI requests for the same TrueHD
+    // payload. ddplus_atmos is a driver query only (no JOC flag in the queue).
     enum class Subformat { standard, ddplus_atmos, mat_1_0, mat_2_0, mat_2_1 };
 
     struct Probe {
@@ -59,6 +60,12 @@ public:
     // Only this adapter may read until stop or a terminal return. busy
     // leaves an active run intact.
     [[nodiscard]] Status start(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings);
+
+    // Request one descriptor without conversion or fallback. MAT requires
+    // preloaded TrueHD and a TrueHD-capable sink. The host checks the sink
+    // independently. start() uses standard (MAT 1.0 for TrueHD).
+    [[nodiscard]] Status start_with_subformat(const wchar_t* endpoint_id, ooa_transport* queue,
+                                              Settings settings, Subformat format);
 
     // Service one event, or drain the last packet. A temporary GetBuffer
     // failure can defer submission to the next event. Supply a positive,

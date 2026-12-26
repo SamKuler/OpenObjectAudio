@@ -14,7 +14,8 @@ struct TruehdFormats {
 };
 
 // In a COM-initialized settings worker, display each driver's answer
-// independently. Only the MAT 1.0 result applies to send_iec61937.
+// independently. Confirm TrueHD support in the sink EDID before sending
+// a TrueHD stream with any of the three driver descriptors.
 TruehdFormats query_truehd_versions(const wchar_t* endpoint_id, ooa_transport* queue,
                                      Output::Settings settings) {
     Output output;
@@ -25,7 +26,8 @@ TruehdFormats query_truehd_versions(const wchar_t* endpoint_id, ooa_transport* q
 }
 
 Output::Status send_iec61937(const wchar_t* endpoint_id, ooa_transport* queue,
-                             Output::Settings settings, const std::atomic_bool& cancel) {
+                             Output::Settings settings, const std::atomic_bool& cancel,
+                             Output::Subformat format = Output::Subformat::standard) {
     if (cancel.load()) return {};
     const auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(hr)) return {Output::State::unavailable, hr};
@@ -34,7 +36,7 @@ Output::Status send_iec61937(const wchar_t* endpoint_id, ooa_transport* queue,
     } apartment;
 
     Output output;
-    auto status = output.start(endpoint_id, queue, settings);
+    auto status = output.start_with_subformat(endpoint_id, queue, settings, format);
     while (status.state == Output::State::running) {
         if (cancel.load()) return output.stop();
         status = output.pump();

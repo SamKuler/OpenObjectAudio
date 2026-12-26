@@ -188,13 +188,16 @@ public:
         return result;
     }
 
-    Status start(const wchar_t* id, ooa_transport* queue, Output::Settings settings) {
+    Status start(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
+                 Subformat format = Subformat::standard) {
         if (status_.state == State::running) return {State::busy};
         status_ = {};
         retry_ = false;
         ooa_transport_api_v1 api{};
         ooa_transport_period first{};
-        const auto check = negotiate(id, queue, settings, Subformat::standard, api, first);
+        // The transport identifies TrueHD, but its E-AC-3 snapshot cannot establish JOC.
+        if (format == Subformat::ddplus_atmos) return close(State::unsupported_format);
+        const auto check = negotiate(id, queue, settings, format, api, first);
         if (check.result == Probe::Result::invalid_source) return close(State::invalid_source);
         if (check.result == Probe::Result::invalid_request) return close(State::unsupported_format);
         status_.carrier_rate_hz = first.carrier_rate_hz;

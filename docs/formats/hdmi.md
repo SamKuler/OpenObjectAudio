@@ -73,7 +73,7 @@ Windows 的 `ooa hdmi --check room.iec 48000 0x37` 使用同一描述符，逐�
 
 宿主使用[独占事件模式](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)时，给 `Initialize` 的缓冲时长和调度周期须相等且大于零。实际帧数取初始化后的 `GetBufferSize`，乘以描述符中的 `nBlockAlign` 得到每次提交的完整字节数。先在宿主缓冲中备齐数据，再调用 `GetBuffer` 和 [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer)。文件播放前可用载波总帧数核对末次提交能否填满，余帧需另选缓冲长度或交付方式。
 
-[Windows WASAPI 输出适配器](wasapi.md)提供上述独占事件交付流程。Windows 宿主另装 `transport` 与 `wasapi` 组件，链接 `OOA::wasapi`。适配器用[传输 ABI 1.5 的 `peek_output`](../TRANSPORT_API.md#按帧读取载波)读取队首周期的快照，在指定端点协商格式，按整包提交载波。可交付 AC-3、E-AC-3、DTS Core、八通道 DTS-HD 和 TrueHD MAT 1.0。MAT 2.0、2.1 仅提供描述符查询。设备时钟、切换恢复和接收端解码需在实际链路上验证。
+[Windows WASAPI 输出适配器](wasapi.md)提供上述独占事件交付流程。Windows 宿主另装 `transport` 与 `wasapi` 组件，链接 `OOA::wasapi`。适配器用[传输 ABI 1.5 的 `peek_output`](../TRANSPORT_API.md#按帧读取载波)读取队首周期的快照，在指定端点协商格式，按整包提交载波。可交付 AC-3、E-AC-3、DTS Core、八通道 DTS-HD 和 TrueHD。对已封装的 TrueHD 载波，`Output::start` 默认申请 MAT 1.0。宿主可用 [`Output::start_with_subformat`](wasapi.md#选择-truehd-播放描述符) 指定 Windows 的 MAT 1.0、2.0 或 2.1 描述符。宿主选路时需排除[接收端 EDID](#接收端-edid) 仅声明 MAT PCM 的情况（`sad_match=mat_pcm_only`）。设备时钟、切换恢复和接收端解码需在实际链路上验证。
 
 ## MAT 2.0 实时编码
 
@@ -87,7 +87,7 @@ Windows 宿主可通过 [Microsoft Spatial Sound](https://learn.microsoft.com/en
 
 [Spatial Audio Lab 的虚拟端点记录](https://github.com/barralutz/spatial-audio-lab/blob/5c689815680f3ea5b09fb35ea4dbe63a3dc5bfb7/docs/TECHNICAL_NOTES.md#L352-L390)将一组 Windows 输出标为 MAT 2.1 Profile 3。该记录报告每个 20 ms 周期分成两个 10 ms 块，每块有 31 路 48 kHz PCM16 和一路 12 kHz LFE。按此计算，每周期音频占 `2 × (31 × 480 + 120) × 2 = 60,000` 字节。动态对象使用槽位 11 至 30，每块有 20 条 36 位记录。三项位置字段的顺序为 X、Z、Y，其余三项含义待确认。
 
-这些观测仅适用于该虚拟端点配置。独立编码仍需核准帧头与块边界、槽位分配、位置量化、元数据更新时间和完整性字段。EDID 允许省略 PCM 哈希时，其他校验规则仍需逐项确认。验证需要同时提供已知对象输入和对应的原始载波，再由独立接收端核对声源身份、轨迹、延迟和连续播放时钟。OOA 当前的 MAT 2.x 离线验证范围限于描述符。
+这些观测仅适用于该虚拟端点配置。独立编码仍需核准帧头与块边界、槽位分配、位置量化、元数据更新时间和完整性字段。EDID 允许省略 PCM 哈希时，其他校验规则仍需逐项确认。验证需要同时提供已知对象输入和对应的原始载波，再由独立接收端核对声源身份、轨迹、延迟和连续播放时钟。OOA 对 MAT 2.x 的离线验证覆盖 WASAPI 描述符及模拟端点的 TrueHD 载波交付。
 
 ## macOS 输出流
 
