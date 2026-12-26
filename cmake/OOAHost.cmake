@@ -948,6 +948,10 @@ install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAud
 install(FILES examples/CMakeLists.txt examples/README.md examples/c_capabilities.c examples/loaded_library.h examples/c_decode.c
     examples/c_render.c examples/c_iamf_player.c examples/c_truehd.c examples/c_dts.c examples/python_decode.py
     DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/examples")
+if(OOA_CLI_BOOST_PREFIX AND TARGET ooa_oamd_renderer)
+    install(FILES examples/layouts/22.2.json
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/examples/layouts")
+endif()
 install(EXPORT OpenObjectAudioTargets NAMESPACE OOA:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OpenObjectAudio")
 include(CMakePackageConfigHelpers)
 configure_package_config_file("${PROJECT_SOURCE_DIR}/cmake/OpenObjectAudioConfig.cmake.in"

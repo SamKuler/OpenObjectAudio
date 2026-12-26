@@ -103,7 +103,7 @@ Full 的 `ooa render` 对 JOC 输出 WAV 与 JSONL，`ooa truehd render` 对第�
 - `LFE` 与 `LFE2` 各允许一个，只接收相同身份的低频源。JOC 仍受自身低频绑定条件限制。源轨没有对应低频信息时，该路静音。
 - 布局文件最大 64 KiB。WAV 的声道掩码为零，实际角色、方向和 ID 见同名 JSONL 的 `segment.speakers`。原始 float32 的每帧字节数为输出路数乘 4。
 
-[22.2 示例](../examples/layouts/22.2.json)按 [ITU-R BS.2051-3 表 10](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2051-3-202205-I%21%21PDF-E.pdf#page=15) 的 System H 顺序列出 24 个输出，方向取 libear 0.9.0 的 `9+10+3` 标称值。第 4 和第 10 路为两个低频通道。
+[22.2 示例](../examples/layouts/22.2.json)按 [ITU-R BS.2051-3 表 10](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2051-3-202205-I%21%21PDF-E.pdf#page=15) 的 System H 顺序列出 24 个输出，方向取 libear 0.9.0 的 `9+10+3` 标称值。第 4 和第 10 路为两个低频通道。Full SDK 将示例安装到 `share/OpenObjectAudio/examples/layouts/22.2.json`。
 
 ### 声像与控制
 
