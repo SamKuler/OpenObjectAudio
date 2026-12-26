@@ -12,6 +12,7 @@
 #include <map>
 #endif
 #include "../src/mpegh/mp4.hpp"
+#include "../src/mpegh/earcon_clock.hpp"
 #include "../src/container/pcm_edits.hpp"
 #ifdef OOA_HAVE_MPEGH_FD
 #include "../src/mpegh/fd.hpp"
@@ -1491,6 +1492,19 @@ void write_pcm(std::FILE* output, std::span<float> samples) {
     write_little_endian(output, samples);
 }
 
+template<class Sample>
+void seek_pcm(std::FILE* output, std::uint64_t frame, unsigned channels) {
+    const auto stride = channels * sizeof(Sample);
+    if (frame > INT64_MAX / stride) throw std::runtime_error("PCM timeline exceeds output file limits");
+    const auto pos = static_cast<std::int64_t>(frame * stride);
+#ifdef _WIN32
+    const auto error = _fseeki64(output, pos, SEEK_SET);
+#else
+    const auto error = fseeko(output, pos, SEEK_SET);
+#endif
+    if (error) throw std::runtime_error("cannot seek in PCM output");
+}
+
 #if defined(OOA_HAVE_AC4_ASF) || defined(OOA_HAVE_MPEGH_FD) || defined(OOA_HAVE_DTS_ACE)
 // Apply edits to complete output intervals only. Filter lookahead may
 // deliver a block one AU late, and one source block may be used repeatedly.
@@ -1499,18 +1513,6 @@ struct PcmExport {
     std::uint64_t preroll;
     std::optional<mp4::PcmEdits> edits{};
     std::uint64_t units{}, frames{}, media_units{};
-
-    void seek(std::uint64_t frame, unsigned channels) const {
-        const auto stride = channels * sizeof(float);
-        if (frame > INT64_MAX / stride) throw std::runtime_error("MP4 movie exceeds output file limits");
-        const auto pos = static_cast<std::int64_t>(frame * stride);
-#ifdef _WIN32
-        const auto error = _fseeki64(output, pos, SEEK_SET);
-#else
-        const auto error = fseeko(output, pos, SEEK_SET);
-#endif
-        if (error) throw std::runtime_error("cannot seek in MP4 movie output");
-    }
 
     void emit(std::span<float> pcm, unsigned channels) {
         emit(pcm, channels, [](auto, auto) {});
@@ -1529,7 +1531,7 @@ struct PcmExport {
         to_little_endian(pcm);
         bool used = false;
         edits->write(count, [&](std::uint64_t destination, std::size_t first, std::size_t n) {
-            if (destination != frames) seek(destination, channels);
+            if (destination != frames) seek_pcm<float>(output, destination, channels);
             write_bytes(output, pcm.data() + first * channels, n * channels * sizeof(float));
             wrote(destination, n);
             frames = destination + n;
@@ -1543,7 +1545,7 @@ struct PcmExport {
             frames = edits->finish();
             if (edits->trailing()) {
                 // A seek over a gap extends the file on the next write.
-                seek(frames - 1, channels);
+                seek_pcm<float>(output, frames - 1, channels);
                 const std::vector<float> silence(channels);
                 write_bytes(output, silence.data(), channels * sizeof(float));
             }
@@ -1828,16 +1830,16 @@ void decode_ac4_mix(const char* path, std::FILE* output, std::uint64_t preroll,
 }
 #endif
 
-#ifdef OOA_HAVE_MPEGH_FD
 // Repeated edits need the exact extent before any PCM is written. A media
 // clock at least as fast as the output clock identifies each endpoint
 // uniquely. With a coarser clock only mhm1 can hide a variable trim.
-std::int64_t mpegh_movie_samples(const mpegh::Mp4Track& track, const mpegh::ReadAt& read, unsigned rate) {
+std::int64_t mpegh_movie_samples(const mpegh::Mp4Track& track, const mpegh::ReadAt& read, unsigned rate,
+                                 unsigned max_frame = 1024) {
     if (track.entries.front().raw_config_bytes)
         return static_cast<std::int64_t>(track.samples.size()) * 1024;
     if (track.timescale >= rate) {
         std::uint64_t ticks = 0;
-        const auto limit = (std::uint64_t{1024} * track.timescale + rate - 1) / rate;
+        const auto limit = (std::uint64_t{max_frame} * track.timescale + rate - 1) / rate;
         for (const auto& sample : track.samples) {
             if (sample.duration > limit) fail(sample.offset, "invalid MPEG-H sample duration");
             ticks += sample.duration;
@@ -1856,6 +1858,7 @@ std::int64_t mpegh_movie_samples(const mpegh::Mp4Track& track, const mpegh::Read
     return total;
 }
 
+#ifdef OOA_HAVE_MPEGH_FD
 const char* mpegh_speaker(SpeakerRole role, std::uint32_t index) {
     // In explicit 22.2 layouts either low-frequency signal may come first.
     if (index == 26) return "LFE2";
@@ -2014,59 +2017,138 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
 }
 #endif
 
-// A raw file has one channel layout. Inspection can describe successive
-// mono and stereo sequences even when a single s16le file cannot hold both.
-void earcons(const char* path, std::optional<unsigned> stream, std::FILE* output, std::ostream& summary) {
+void print_earcon(const MpeghEarconPcm& pcm, std::string_view timeline, const mpegh::EarconInterval& main,
+                  std::uint64_t start, std::size_t first, std::size_t count) {
+    std::cout << R"({"info_offset":)" << pcm.info_offset << R"(,"config_offset":)" << pcm.config_offset
+              << R"(,"data_offset":)" << pcm.data_offset << R"(,"last":)" << pcm.last
+              << R"(,"sample_rate":)" << pcm.sample_rate << R"(,"frames":)" << count
+              << R"(,"channels":)" << pcm.channels << R"(,"loudness_code":)" << pcm.loudness_code;
+    streams::field("attenuation_code", pcm.attenuation_code);
+    if (!timeline.empty()) {
+        std::cout << R"(,"timeline":")" << timeline << R"(","start_sample":)" << start
+                  << R"(,"packet_sample_offset":)" << first << R"(,"packet_frames":)" << pcm.frames
+                  << R"(,"sequence":)" << main.sequence << R"(,"access_unit":)" << main.access_unit
+                  << R"(,"main_offset":)" << main.main_offset << R"(,"main_start_sample":)" << main.start_sample
+                  << R"(,"main_frames":)" << main.frames << R"(,"trim_start":)" << main.trim_start
+                  << R"(,"trim_end":)" << main.trim_end << R"(,"preroll_count":)" << main.preroll_count;
+    }
+    std::cout << R"(,"signal_ids":)";
+    streams::numbers(std::span(pcm.signal_ids).first(pcm.channels));
+    std::cout << R"(,"speakers":)";
+    streams::numbers(std::span(pcm.speakers).first(pcm.channels));
+    std::cout << "}\n";
+}
+
+// The compact export accepts standalone cues. The two timed exports
+// associate each complete cue with the following outer programme frame.
+void earcons(const char* path, std::optional<unsigned> stream, std::FILE* output,
+             std::ostream& summary, std::string_view timeline) {
+    const bool timed = !timeline.empty();
+    const bool movie = timeline == "movie";
     unsigned channels{};
-    std::uint64_t frames{}, sequences{}, end{};
-    const auto consume = [&](MpeghEarconPcm& pcm) {
-        if (output) {
-            if (channels && channels != pcm.channels) fail(pcm.data_offset, "earcon channel layout changed");
-            write_little_endian(output, std::span(pcm.samples));
-        } else {
-            std::cout << R"({"info_offset":)" << pcm.info_offset << R"(,"config_offset":)" << pcm.config_offset
-                      << R"(,"data_offset":)" << pcm.data_offset << R"(,"last":)" << pcm.last
-                      << R"(,"sample_rate":)" << pcm.sample_rate << R"(,"frames":)" << pcm.frames
-                      << R"(,"channels":)" << pcm.channels << R"(,"loudness_code":)" << pcm.loudness_code;
-            streams::field("attenuation_code", pcm.attenuation_code);
-            std::cout << R"(,"signal_ids":)";
-            streams::numbers(std::span(pcm.signal_ids).first(pcm.channels));
-            std::cout << R"(,"speakers":)";
-            streams::numbers(std::span(pcm.speakers).first(pcm.channels));
-            std::cout << "}\n";
+    std::uint64_t frames{}, sequences{}, end{}, written_end{};
+    mpegh::EarconClock clock;
+    std::optional<mp4::PcmEdits> edits;
+    const auto consume = [&](MpeghEarconPcm* pcm, const MpeghEvent* event = nullptr, std::uint64_t pos = 0) {
+        mpegh::EarconInterval main;
+        if (event) {
+            if (const auto error = clock.advance(*event, pos, pcm, main); !error.empty())
+                fail(pcm ? pcm->data_offset : pos, error);
         }
-        channels = pcm.channels;
-        frames += pcm.frames;
-        sequences += pcm.last;
+        if (pcm) {
+            if (output) {
+                if (channels && channels != pcm->channels) fail(pcm->data_offset, "earcon channel layout changed");
+                // One packet may contribute to several movie edits.
+                to_little_endian(std::span(pcm->samples));
+            }
+            channels = pcm->channels;
+            sequences += pcm->last;
+        }
+        const auto place = [&](std::uint64_t dest, std::size_t first, std::size_t length) {
+            if (!pcm || first >= pcm->frames || !length) return;
+            const auto count = std::min(length, pcm->frames - first);
+            if (output) {
+                if (timed) seek_pcm<std::int16_t>(output, dest, channels);
+                write_bytes(output, pcm->samples.data() + first * channels, count * channels * sizeof(std::int16_t));
+                written_end = std::max(written_end, dest + count);
+            } else {
+                print_earcon(*pcm, timeline, main, dest, first, count);
+            }
+            frames += count;
+        };
+        if (edits) edits->write(main.frames, place);
+        else if (pcm) place(main.start_sample, 0, pcm->frames);
     };
     if (stream) {
         visit_movie(path, *stream, false, mpegh::read_mp4, &mpegh::Mp4Summary::mpegh,
-                    [&](const mpegh::Mp4Track& track, const mpegh::ReadAt& read, bool, unsigned) {
+                    [&](const mpegh::Mp4Track& track, const mpegh::ReadAt& read, bool, unsigned movie_clock) {
             if (track.entries.front().raw_config_bytes)
                 throw std::runtime_error("mha1 contains bare frames, expected mhm1 for earcons");
-            visit_mhm1_samples(track, read, output != nullptr, [&](const auto& sample, auto& reader, std::uint64_t) {
-                for (auto& pcm : reader.earcon_frames)
-                    if (pcm) consume(*pcm);
+            if (movie && !track.edits.empty())
+                edits.emplace(track, movie_clock, 48000, mpegh_movie_samples(track, read, 48000, 3072));
+            mp4::AudioClock media;
+            auto next_time = track.samples.front().decode_time;
+            visit_mhm1_samples(track, read, output != nullptr, [&](const auto& sample, auto& reader, std::uint64_t off) {
                 end = sample.offset + sample.size;
+                if (!timed) {
+                    for (auto& pcm : reader.earcon_frames)
+                        if (pcm) consume(&*pcm);
+                    return;
+                }
+                if (const auto& late = reader.earcon_frames[1])
+                    fail(late->info_offset, "timed earcon must precede the main frame in its mhm1 sample");
+                if (sample.decode_time != next_time) fail(sample.offset, "discontinuous MPEG-H decode time");
+                next_time += sample.duration;
+                auto& cue = reader.earcon_frames[0];
+                for (const auto& item : reader.packets) {
+                    if (item.packet.type != 2) continue;
+                    const auto pos = sample.offset + (item.offset - off);
+                    if (movie && item.event.timing &&
+                        media.advance(sample, track.timescale, 48000, item.event.timing->samples))
+                        fail(pos, "MPEG-H sample duration disagrees with programme clock");
+                    consume(cue ? &*cue : nullptr, &item.event, pos);
+                }
             });
         });
     } else {
         Input input(path, "mhas", {});
         MpeghEarcons reader;
+        MpeghStream programme;
+        std::optional<MpeghEarconPcm> pending;
         while (input.next()) {
-            const auto packet = input.parse(probe_mhas_packet);
-            auto event = reader.push(packet.packet, input.offset, output != nullptr);
-            if (!event.error.empty()) fail(input.offset, event.error);
-            if (event.pcm) consume(*event.pcm);
-            input.advance(packet.consumed_bytes);
+            const auto result = input.parse(probe_mhas_packet);
+            const auto& packet = result.packet;
+            auto side = reader.push(packet, input.offset, output != nullptr);
+            if (!side.error.empty()) fail(input.offset, side.error);
+            if (timed) {
+                const auto event = programme.push(packet, input.offset);
+                if (!event.error.empty()) fail(input.offset, event.error);
+                if (side.pcm) pending = std::move(side.pcm);
+                if (packet.type == 2 && packet.label <= 16) {
+                    consume(pending ? &*pending : nullptr, &event, input.offset);
+                    pending.reset();
+                }
+            } else if (side.pcm) consume(&*side.pcm);
+            input.advance(result.consumed_bytes);
         }
         end = input.offset;
         if (const auto error = reader.finish(); !error.empty()) fail(end, error);
+        if (pending) fail(pending->info_offset, "missing main frame after MPEG-H earcon");
+        if (const auto error = programme.finish(); !error.empty()) fail(end, error);
     }
+    const auto duration = edits ? static_cast<std::uint64_t>(edits->finish()) : clock.samples();
     if (!output) return;
-    if (!frames) fail(end, "no MPEG-H earcon PCM");
+    if (!channels) fail(end, "no MPEG-H earcon PCM");
+    if (timed && written_end < duration) {
+        // Holes read as silence. Extend through a short tail or a final gap.
+        seek_pcm<std::int16_t>(output, duration - 1, channels);
+        constexpr std::int16_t silence[2]{};
+        write_bytes(output, silence, channels * sizeof(std::int16_t));
+    }
     summary << R"({"format":"s16le","sample_rate":48000,"channels":)" << channels
-            << R"(,"frames":)" << frames << R"(,"sequences":)" << sequences << "}\n";
+            << R"(,"frames":)" << (timed ? duration : frames) << R"(,"sequences":)" << sequences;
+    if (timed) summary << R"(,"timeline":")" << timeline << R"(","earcon_frames":)" << frames;
+    summary << "}\n";
 }
 
 #ifdef OOA_HAVE_DTS_ACE
@@ -2484,9 +2566,10 @@ constexpr const char* usage =
     "    LFE2 (26) and LFE3 (36) keep their identities in either order.\n"
     "    mpegh-fd --downmix-layout CICP applies a coded passive bed matrix to a smaller speaker layout.\n"
 #endif
-    "ooa streams inspect mpegh-earcon INPUT [--coded-stream MP4_TRACK]\n"
-    "ooa streams extract mpegh-earcon INPUT NEW.s16le [--coded-stream MP4_TRACK]\n"
-    "    Raw MHAS or a single-stream mhm1 track. Earcon PCM follows coded order, before mixing.\n"
+    "ooa streams inspect mpegh-earcon INPUT [--coded-stream MP4_TRACK] [--timeline programme|movie]\n"
+    "ooa streams extract mpegh-earcon INPUT NEW.s16le [--coded-stream MP4_TRACK] [--timeline programme|movie]\n"
+    "    Raw MHAS or a single-stream mhm1 track. Default concatenates unmixed cues.\n"
+    "    Timed cues precede their main frame. Programme uses its retained 48 kHz clock. Movie adds MP4 edits.\n"
     "ooa streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
     "    [--dts-new-points strict|object-defaults|point-start] [--dts-bed-order strict|mask]\n"
 #ifdef OOA_HAVE_DTS_ACE
@@ -2578,6 +2661,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool inspecting = action == "inspect";
     const bool earcon = format == "mpegh-earcon";
     const bool extracting = action == "extract" && earcon;
+    std::string_view earcon_time;
     const bool packing = action == "pack";
     const bool unpacking = action == "unpack" && format == "dts-iv";
 #ifdef OOA_HAVE_DTS_CORE
@@ -2913,6 +2997,14 @@ int ooa_streams_main(int argc, char** argv) {
             std::cerr << "expected an unsigned AC-4 presentation index or ID\n";
             return 2;
         }
+        if (earcon && earcon_time.empty() && std::string_view(argv[i]) == "--timeline") {
+            earcon_time = argv[i + 1];
+            if (earcon_time != "programme" && earcon_time != "movie") {
+                std::cerr << "expected --timeline programme or movie for MPEG-H earcons\n";
+                return 2;
+            }
+            continue;
+        }
         if ((asf || fd || (decoding && ace)) && !movie_time && std::string_view(argv[i]) == "--timeline") {
             const std::string_view value(argv[i + 1]);
             if (value != "coded" && value != "movie") {
@@ -2944,6 +3036,10 @@ int ooa_streams_main(int argc, char** argv) {
             return 2;
         }
         std::cerr << usage;
+        return 2;
+    }
+    if (earcon_time == "movie" && !stream) {
+        std::cerr << "earcon movie timeline requires --coded-stream\n";
         return 2;
     }
     if (movie_time && (!stream || (*movie_time && preroll.value_or(0)))) {
@@ -2979,7 +3075,7 @@ int ooa_streams_main(int argc, char** argv) {
         if (unpacking) {
             unpack_dts_iv(argv[3], output, resync, clock_path);
         } else if (extracting || (inspecting && earcon)) {
-            earcons(argv[3], stream, output, summary);
+            earcons(argv[3], stream, output, summary, earcon_time);
         } else if (ac4_movie && stream) {
             visit_movie(argv[3], *stream, format == "ac4-toc", ac4::read_mp4, &ac4::Mp4Summary::ac4, inspect_ac4_track);
         } else if (mpegh_movie && stream) {

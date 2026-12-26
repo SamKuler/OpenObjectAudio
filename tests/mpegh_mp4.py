@@ -2,6 +2,7 @@
 """Single-stream MPEG-H samples in ordinary and fragmented MP4."""
 import json
 from pathlib import Path
+from struct import pack
 import subprocess
 import sys
 import tempfile
@@ -87,19 +88,111 @@ class MhmMovies(MovieTest):
                     self.assertNotIn('truncation', rows[-1])
                     self.assertEqual(rows[-1]['scene_offset'], len(SYNC + CFG))
 
-    def extract_earcons(self, data, *, stream=1, reject=False):
+    def extract_earcons(self, data, *, stream=1, reject=False, timeline=None, inspect=False):
         with tempfile.TemporaryDirectory() as tmp:
             source, target = Path(tmp) / 'input', Path(tmp) / 'output.s16le'
             source.write_bytes(data)
-            args = [*streams_command(self.tool), 'extract', 'mpegh-earcon', source, target,
-                    '--coded-stream', str(stream)]
+            args = [*streams_command(self.tool), 'inspect' if inspect else 'extract', 'mpegh-earcon', source]
+            if not inspect:
+                args.append(target)
+            if stream is not None:
+                args += ['--coded-stream', str(stream)]
+            if timeline:
+                args += ['--timeline', timeline]
             result = subprocess.run(args, capture_output=True)
             self.assertEqual(result.returncode, int(reject), result.stderr)
             if reject:
                 self.assertFalse(target.exists())
                 self.assertFalse(result.stdout)
                 return
+            if inspect:
+                return list(map(json.loads, result.stdout.splitlines()))
             return json.loads(result.stdout), target.read_bytes()
+
+    def test_earcon_programme_and_movie(self):
+        from mpegh_fd_cli import GAINS, initial, frame
+        # A hidden AudioPreRoll, a whole discarded AU, then two cues.
+        # The first sequence spans head and tail trims and changes gain.
+        head = EARCON_INFO + EARCON_CONFIG
+        # Unique pairs identify the exact retained source range even
+        # when a movie edit retrieves the same packet twice.
+        pairs = [(n+1, -32768+n) for n in range(928)]
+        header = f'{1:07b}{37:07b}{5:07b}{96:08b}{len(pairs):016b}'
+        ramp = packet(21, align(header + bits(b''.join(pack('>hh', *v) for v in pairs))), 2049)
+        tones = [packet(2, frame(g, '0')) for g in GAINS]
+        units = [packet(1, ROLL_CONFIG) + packet(2, initial()),
+                 packet(17, b'\xa4\0') + tones[1],
+                 TRIM + head + ramp + tones[2],
+                 packet(17, b'\x80\x4f') + head + EARCON_LAST + earcon_pcm(7, 44, '1234abcd') + tones[0],
+                 tones[1], head + EARCON_LAST + earcon_pcm(3, 9, '0001ffff') + tones[2]]
+        a = b''.join(pack('<hh', *v) for v in pairs)
+        b, c = bytes.fromhex('3412cdab')*7, bytes.fromhex('0100ffff')*3
+        dry = bytes(1024*4) + a + b + bytes((945-7+1024)*4) + c + bytes(1021*4)
+        # A coarse media clock and a 48 kHz edit clock, with overlapping
+        # and repeated source cuts, and a completely silent last interval.
+        edits = [(51, 40), (19, -1), (60, 21), (51, 40), (80, 60)]
+        edited = b''.join(dry[t*48*4:(t*48+n)*4] if t != -1 else bytes(n*4) for n, t in edits)
+        track = b''.join(units)
+        self.assertEqual(self.extract_earcons(track, stream=None)[1], a+b+c)
+        cases = [(None, track, 0)]
+        for start in (None, 2**35+100):
+            cuts = [(n, t+(start or 0) if t >= 0 else t) for n, t in edits]
+            data, pos = movie(units, [21, 0, 20, 19, 22, 21], b'mhm1', b'', scale=1000, start=start,
+                              sync=[True]+[False]*5, edits=cuts, movie_scale=48000, edit_version=1)
+            cases.append((1, data, pos))
+            info, pcm = self.extract_earcons(data, timeline='movie')
+            self.assertEqual((info['frames'], pcm), (len(edited)//4, edited))
+            rows = self.extract_earcons(data, timeline='movie', inspect=True)
+            pieces = sorted((r['start_sample'], r['frames'], r['packet_sample_offset'], r['attenuation_code'])
+                            for r in rows)
+            self.assertEqual(pieces, [(0, 32, 896, 96), (32, 7, 0, 44), (86, 44, 0, 96),
+                                      (130, 32, 896, 96), (162, 7, 0, 44)])
+        for stream, data, pos in cases:
+            info, pcm = self.extract_earcons(data, stream=stream, timeline='programme')
+            self.assertEqual((info['frames'], info['earcon_frames'], info['sequences'], pcm),
+                             (len(dry)//4, 938, 2, dry))
+            rows = self.extract_earcons(data, stream=stream, timeline='programme', inspect=True)
+            self.assertEqual([(r['access_unit'], r['start_sample'], r['main_frames'], r['sequence'],
+                               r['trim_start'], r['trim_end'], r['attenuation_code']) for r in rows],
+                             [(2, 1024, 928, 0, 96, 0, 96), (3, 1952, 945, 0, 0, 79, 44),
+                              (5, 3921, 1024, 1, 0, 0, 9)])
+            self.assertEqual([r['main_offset'] for r in rows],
+                             [pos + sum(map(len, units[:i+1])) - len(tones[i%3]) for i in (2, 3, 5)])
+
+    def test_earcon_timing_boundaries(self):
+        head = EARCON_INFO + EARCON_CONFIG
+        end = head + EARCON_LAST + earcon_pcm(4)
+        for units in ((CFG + TRIM + head + earcon_pcm(927) + IFRAME, end + NEXT),
+                      (CFG + TRIM + head + EARCON_LAST + earcon_pcm(929) + IFRAME,),
+                      (CFG + IFRAME + end,), (CFG + packet(17, b'\xa4\0') + end + IFRAME,)):
+            wrapped, _ = wrap(*units, sync=[True]+[False]*(len(units)-1))
+            for data, stream in ((b''.join(units), None), (wrapped, 1)):
+                self.extract_earcons(data, stream=stream, timeline='programme', reject=True)
+        # A short final packet is legal even if its main frame is longer.
+        # The next moof repeats the config without resetting the programme clock.
+        first, _ = wrap(CFG + TRIM + head + earcon_pcm(928) + IFRAME, start=17, ticks=[928])
+        movie_data, pos = append_fragment(first, CFG + end + IFRAME)
+        _, last = self.extract_earcons(movie_data, timeline='programme', inspect=True)
+        self.assertEqual((last['start_sample'], last['main_offset']), (928, pos+len(CFG+end)))
+        self.extract_earcons(wrap(CFG + IFRAME + end, CFG + IFRAME)[0], timeline='programme', reject=True)
+        # Compact mode keeps its packet-level semantics. A movie may
+        # replay only a silent interval or disagree with the coded clock.
+        unit = CFG + end + IFRAME
+        info, data = self.extract_earcons(wrap(unit, edits=[(29, 5)])[0], timeline='movie')
+        self.assertEqual((info['earcon_frames'], data), (0, bytes(29*4)))
+        drift = wrap(unit, ticks=[1023])[0]
+        self.extract_earcons(drift, timeline='movie', reject=True)
+        self.assertEqual(self.extract_earcons(drift, timeline='programme')[0]['frames'], 1024)
+        for cfg in (bytes([11, 0x21]) + STEREO[2:], bytes([15]) + STEREO[1:]):
+            data = packet(1, cfg) + end + IFRAME
+            self.assertEqual(self.extract_earcons(data, stream=None)[0]['frames'], 4)
+            self.extract_earcons(data, stream=None, timeline='programme', reject=True)
+        for index, count in ((5, 1536), (6, 2048), (8, 3072)):
+            cfg = packet(1, bytes([11, (index << 3) | 1]) + STEREO[2:])
+            sample = cfg + head + earcon_pcm(count) + IFRAME
+            data, _ = wrap(sample, end + NEXT, sync=[True, False], ticks=[count]*2, edits=[(count*2, 0)])
+            _, pcm = self.extract_earcons(data, timeline='movie')
+            self.assertEqual(pcm, bytes.fromhex('0080ff7f')*(count+4)+bytes(4*(count-4)))
 
     def test_earcon_sequence_and_packet_offsets(self):
         head = EARCON_INFO + EARCON_CONFIG
