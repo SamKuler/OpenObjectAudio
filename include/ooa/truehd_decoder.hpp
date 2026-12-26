@@ -29,7 +29,7 @@ struct TruehdPcmResult {
     // Presentation 3 has signals in declared slot order instead of a speaker layout.
     std::vector<OamdSlot> fourth_slots{};
     // New metadata on this AU only. Coded offsets are preserved as read.
-    // Object rendering and its mapping to the PCM timeline require 48 kHz.
+    // TruehdRenderer::push_native specifies the supported timing at 96 kHz.
     std::optional<TruehdOamd> oamd{};
     // Signed 24-bit interleaved PCM at sample_rate Hz. Read frames * channels on unit_ready.
     std::array<std::int32_t, max_frames * max_channels> pcm{};

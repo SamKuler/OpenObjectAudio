@@ -9,9 +9,9 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Generator, Iterator
 
-from . import (END, NEED_INPUT, OK, OUT_HEADER, TRUEHD_CLONEABLE, TRUEHD_FOURTH_96K, TRUEHD_NATIVE_RATES,
-               TRUEHD_RENDER, Array, CapabilityError, ClosedError, Error, F64, I32, I64, P, Speaker,
-               U32, U64, sized, unsigned)
+from . import (END, NEED_INPUT, OK, OUT_HEADER, TRUEHD_CLONEABLE, TRUEHD_EVOLUTION_48K, TRUEHD_EVOLUTION_PCM,
+               TRUEHD_FOURTH_96K, TRUEHD_NATIVE_RATES, TRUEHD_RENDER, TRUEHD_RENDER_96K,
+               Array, CapabilityError, ClosedError, Error, F64, I32, I64, P, Speaker, U32, U64, sized, unsigned)
 from ._pcm import _PcmReader, buffer_for
 from .render import LAYOUTS, NATIVE_PROFILES, POLAR_PROFILE, _set_custom_layout, filter_set
 from .scene import SignalSlot, SlotStruct, Vec3, copy_slots
@@ -275,7 +275,7 @@ class TruehdReader(_PcmReader[TruehdBlock]):
     _decoded = _played = 0
 
     def __init__(self, library, presentation, layout, epoch, native_rates, cloneable, native_profile,
-                 binaural_filters, cold_start_first_target, assume_au_offset):
+                 binaural_filters, cold_start_first_target, assume_au_offset, evolution_clock=None):
         if presentation is None:
             presentation = "fourth" if layout is not None else "auto"
         if presentation not in _PRESENTATIONS:
@@ -295,24 +295,32 @@ class TruehdReader(_PcmReader[TruehdBlock]):
             copy_block = partial(_copy_block, custom=layout)
         if layout is not None and presentation != "fourth":
             raise ValueError("TrueHD rendering requires the fourth presentation")
-        if native_rates and layout is not None:
-            raise ValueError("native_rates requires TrueHD signal output without a rendering layout")
+        if native_rates and layout == "binaural":
+            raise ValueError("TrueHD binaural output requires 48 kHz and native_rates=False")
+        if evolution_clock is not None:
+            if layout is None or not native_rates:
+                raise ValueError("evolution_clock requires a TrueHD speaker layout and native_rates=True")
+            if evolution_clock not in ("pcm", "metadata-48k"):
+                raise ValueError("evolution_clock must be 'pcm', 'metadata-48k' or None")
+            cfg.required_flags = TRUEHD_EVOLUTION_PCM if evolution_clock == "pcm" else TRUEHD_EVOLUTION_48K
         if layout != "binaural" and (cloneable or binaural_filters is not None):
             raise ValueError("TrueHD filter and cloneable options require binaural output")
         if layout is None and (native_profile is not None or cold_start_first_target or assume_au_offset):
             raise ValueError("TrueHD rendering options require a target layout")
-        library.require("truehd_decode" if layout is None else
-                        "truehd_binaural" if layout == "binaural" else "truehd_render")
+        feature = ("truehd_decode" if layout is None else
+                   "truehd_binaural" if layout == "binaural" else "truehd_render")
+        library.require(feature)
         if library.abi < (1, 107):
             cfg.struct_size = _ReaderConfig.speakers.offset
         cfg.presentation = _PRESENTATIONS.index(presentation)
         self.layout = layout
         cfg.epoch = unsigned("epoch", epoch, 64)
         if native_rates and presentation == "fourth":
-            supported = library._truehd_fourth_96k()
+            cfg.required_flags |= TRUEHD_FOURTH_96K if layout is None else TRUEHD_RENDER_96K
+            supported = library._truehd_96k(feature, cfg.required_flags)
             if not supported:
-                raise CapabilityError("truehd_fourth_96k", recognized=supported is not None)
-            cfg.required_flags = TRUEHD_FOURTH_96K
+                name = "truehd_fourth_96k" if layout is None else "truehd_render_96k"
+                raise CapabilityError(name, recognized=supported is not None)
         elif native_rates:
             cfg.required_flags = TRUEHD_NATIVE_RATES
         elif cloneable:

@@ -38,6 +38,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS && dts_uhd_flags(q.required_flags & ~(scene_flags | OOA_DTS_UHD_HOA | OOA_DTS_UHD_REM))) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE &&
           (q.required_flags == OOA_TRUEHD_NATIVE_RATES || q.required_flags == OOA_TRUEHD_FOURTH_96K)) &&
+        !(q.feature == OOA_CAP_TRUEHD_RENDER && truehd_speaker_rates(q.required_flags)) &&
         !(q.feature == OOA_CAP_TRUEHD_BINAURAL &&
           (q.required_flags & ~(OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES)) == 0))
         return OOA_UNSUPPORTED;

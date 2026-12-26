@@ -97,6 +97,9 @@ TRUEHD_NATIVE_RATES = 1
 TRUEHD_CLONEABLE = 2
 TRUEHD_CLONE_HEAD_POSES = 4
 TRUEHD_FOURTH_96K = 8
+TRUEHD_RENDER_96K = 16
+TRUEHD_EVOLUTION_PCM = 32
+TRUEHD_EVOLUTION_48K = 64
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -970,10 +973,11 @@ class Library:
         return "renderer_clone" in self._calls and self._scene_capability(
             "scene_binaural", 97, RENDER_CLONE_HEAD_POSES)
 
-    def _truehd_fourth_96k(self) -> bool | None:
-        if self.abi < (1, 110):
+    def _truehd_96k(self, feature: str, flags: int) -> bool | None:
+        minor = 111 if feature == "truehd_render" else 110
+        if self.abi < (1, minor):
             return None
-        info = self._probe(FEATURES.index("truehd_decode"), required_flags=TRUEHD_FOURTH_96K)
+        info = self._probe(FEATURES.index(feature), required_flags=flags)
         return bool(info.supported) if info is not None else None
 
     def capability_report(self) -> dict:
@@ -994,11 +998,13 @@ class Library:
                     supported[name] = info.native_render_profile
             return (default.native_render_profile if default.native_render_profile_known else None), supported
 
+        def truehd_rates(feature: str, flag: int):
+            if not features[feature]:
+                return []
+            return [48000, 96000] if self._truehd_96k(feature, flag) else [48000]
+
         native, native_profiles = profiles(OAMD_RENDER)
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
-        fourth_rates = [48000] if features["truehd_decode"] else []
-        if fourth_rates and self._truehd_fourth_96k():
-            fourth_rates.append(96000)
         uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
                 "unrecognized_features": unrecognized,
@@ -1080,7 +1086,8 @@ class Library:
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
-                "truehd_fourth_rates": fourth_rates,
+                "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
+                "truehd_speaker_rates": truehd_rates("truehd_render", TRUEHD_RENDER_96K),
                 "truehd_binaural_head_poses": "truehd_add_head_pose" in self._calls and bool(self._capability(
                     FEATURES.index("truehd_binaural"), required_flags=TRUEHD_CLONE_HEAD_POSES).supported),
                 "truehd_render_profile": truehd, "truehd_render_profiles": truehd_profiles, "features": features}
@@ -1097,16 +1104,23 @@ class Library:
     def truehd_reader(self, *, presentation: str | None = None, layout: str | Sequence[Speaker] | None = None,
                       epoch: int = 0, native_rates: bool = False, cloneable: bool = False,
                       native_profile: str | None = None, binaural_filters: str | None = None,
-                      cold_start_first_target: bool = False, assume_au_offset: bool = False) -> "TruehdReader":
+                      cold_start_first_target: bool = False, assume_au_offset: bool = False,
+                      evolution_clock: str | None = None) -> "TruehdReader":
         """Read raw TrueHD chunks or a media-segment feed into owned planar PCM blocks.
         Select two, six, eight, fourth or auto. A target layout selects fourth by default.
         A speaker sequence selects ooa-polar-v1 and requires ABI 1.107.
         Without a layout, select a presentation explicitly on four-substream inputs.
-        native_rates=True enables the compatibility rates or, with fourth, 96 kHz
-        source signals (ABI 1.110). Rendering requires 48 kHz."""
+        With native_rates=True, compatibility presentations accept their native rates.
+        Fourth-presentation 96 kHz requires ABI 1.110 for source signals or ABI 1.111
+        for speakers. At 96 kHz, speakers use the 48 kHz OAMD clock for updates and
+        ramps. The default accepts a zero Evolution offset and no explicit duration.
+        For a known source, set evolution_clock to "pcm" or "metadata-48k" to
+        interpret the outer offset and duration in that time base.
+        Binaural output requires 48 kHz."""
         from .truehd import TruehdReader
         return TruehdReader(self, presentation, layout, epoch, native_rates, cloneable,
-                            native_profile, binaural_filters, cold_start_first_target, assume_au_offset)
+                            native_profile, binaural_filters, cold_start_first_target, assume_au_offset,
+                            evolution_clock)
 
     def truehd_feed(self, init, *, track_id: int = 0, window: int = 4, max_attempts: int = 3,
                     max_segment_bytes: int = 16 << 20) -> "SegmentFeed":

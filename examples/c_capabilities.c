@@ -114,6 +114,11 @@ int main(void) {
         fputs("48000", stdout);
         if (supports(&api, OOA_CAP_TRUEHD_DECODE, OOA_TRUEHD_FOURTH_96K)) fputs(",96000", stdout);
     }
+    fputs("],\"truehd_speaker_rates\":[", stdout);
+    if (supported[OOA_CAP_TRUEHD_RENDER]) {
+        fputs("48000", stdout);
+        if (supports(&api, OOA_CAP_TRUEHD_RENDER, OOA_TRUEHD_RENDER_96K)) fputs(",96000", stdout);
+    }
     fputc(']', stdout);
     const _Bool motion = api.abi_minor >= 106 &&
         api.written_size >= offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose) &&

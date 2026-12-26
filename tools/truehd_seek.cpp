@@ -28,14 +28,16 @@ constexpr auto usage =
     "ooa truehd seek --presentation 0|1|2|3 --ranges FILE\n"
     "  Presentation 3 exports 48 or 96 kHz signals in declared slot order.\n"
 #ifdef OOA_TRUEHD_RENDER_COMMAND
-    "  Use --target LAYOUT instead of --presentation for 48 kHz rendering.\n"
+    "  --target LAYOUT renders to speakers at 48 or 96 kHz.\n"
+    "  [--evolution-clock pcm|metadata-48k] Select the encoder's clock for outer offsets and durations.\n"
+    "  At 96 kHz the default accepts zero outer offset and no duration.\n"
 #ifdef OOA_HAVE_LAYOUT_FILE
     "  Use --layout-file FILE.json instead of --target for 1-64 outputs with ooa-polar-v1.\n"
     "  The JSON report lists these speakers in PCM order under channel_order.\n"
 #endif
     "  [--profile NAME] [--assume-au-offset]\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    "  --target binaural accepts --filters oar-ambient|oar-direct|oar-reverberant\n"
+    "  --target binaural (48 kHz) accepts --filters oar-ambient|oar-direct|oar-reverberant\n"
     "  and --head-poses FILE: lines of 'frame w x y z', frames before container edits\n"
 #endif
 #endif
@@ -59,6 +61,7 @@ struct Options {
     u64 interval{24000};
     std::size_t limit{128};
     std::optional<unsigned> stream, segment;
+    std::uint32_t evolution_clock{};
     const char* ranges{};
     const char* poses{};
 #ifdef OOA_HAVE_LAYOUT_FILE
@@ -97,6 +100,10 @@ Options parse(int argc, char** argv) {
             config.presentation = OOA_TRUEHD_FOURTH;
             selected = true;
 #endif
+        } else if (key == "--evolution-clock" && !opt.evolution_clock) {
+            if (value == "pcm") opt.evolution_clock = OOA_TRUEHD_EVOLUTION_PCM;
+            else if (value == "metadata-48k") opt.evolution_clock = OOA_TRUEHD_EVOLUTION_48K;
+            else throw std::invalid_argument("--evolution-clock expects pcm or metadata-48k");
         } else if (key == "--filters" && !config.binaural_filters) {
             config.binaural_filters = argv[i];
         } else if (key == "--profile" && !config.native_profile_known) {
@@ -116,6 +123,8 @@ Options parse(int argc, char** argv) {
         else throw std::invalid_argument(usage);
     }
     if (!selected || !opt.ranges) throw std::invalid_argument(usage);
+    if (opt.evolution_clock && (config.layout == OOA_TRUEHD_SIGNALS || config.layout == OOA_BINAURAL))
+        throw std::invalid_argument("--evolution-clock requires a speaker target");
     if (opt.poses && config.layout != OOA_BINAURAL) throw std::invalid_argument("--head-poses requires --target binaural");
     if (config.binaural_filters && config.layout != OOA_BINAURAL)
         throw std::invalid_argument("--filters requires --target binaural");
@@ -135,19 +144,27 @@ Index open_index(const Options& options) {
     if (const auto status = ooa_get_api(1, 7, sizeof(api), &api); status != OOA_OK)
         throw Index::Error(status);
     auto config = options.config;
-    if (config.layout == OOA_TRUEHD_SIGNALS) {
-        // The two rate extensions are independent. Older workers still
-        // accept 48 kHz signals without either flag.
+    if (config.layout != OOA_BINAURAL) {
+        // Each output mode negotiates its own rates. A worker without
+        // the requested extension can still process a 48 kHz input.
         ooa_capability_query query{};
         query.struct_size = sizeof(query);
-        query.feature = OOA_CAP_TRUEHD_DECODE;
-        query.required_flags = config.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K
-                                                                         : OOA_TRUEHD_NATIVE_RATES;
+        if (config.layout == OOA_TRUEHD_SIGNALS) {
+            query.feature = OOA_CAP_TRUEHD_DECODE;
+            query.required_flags = config.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K
+                                                                             : OOA_TRUEHD_NATIVE_RATES;
+        } else {
+            query.feature = OOA_CAP_TRUEHD_RENDER;
+            query.required_flags = OOA_TRUEHD_RENDER_96K | options.evolution_clock;
+            query.native_profile_known = config.native_profile_known;
+            query.native_profile = config.native_profile;
+        }
         ooa_capability_info info{};
         info.struct_size = sizeof(info);
         const auto status = api.query_capability(&query, &info);
         if (status != OOA_OK && status != OOA_UNSUPPORTED) throw Index::Error(status);
         if (status == OOA_OK && info.supported) config.required_flags = query.required_flags;
+        else if (options.evolution_clock) throw std::runtime_error("loaded libooa cannot apply --evolution-clock");
     }
     return Index(api, config, options.interval, options.limit);
 }

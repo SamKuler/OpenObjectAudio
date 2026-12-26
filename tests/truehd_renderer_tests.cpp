@@ -2,6 +2,7 @@
 #include <ooa/truehd_renderer.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -111,11 +112,58 @@ void check(Bytes input, Bytes divergence, Bytes reuse) {
     config.sample_rate = 44100;
     CHECK(TruehdRenderer::create(config).error == OamdRenderError::invalid_sample_rate);
 }
+
+void check_clock(Bytes input, TruehdEvolutionClock clock, int outer) {
+    OamdRenderConfig config{make_oamd_layout(OamdLayout::surround_5_1), 48000, 18};
+    auto setup = TruehdRenderer::create_native(config, false, clock);
+    CHECK(setup.renderer);
+    auto& worker = *setup.renderer;
+    const auto first = worker.push_native(input);
+    CHECK(first.status == TruehdStatus::unit_ready && first.sample_rate == 96000 && first.frames == 80);
+    CHECK(first.channels == 6 && first.output_sample == 0 && first.epoch == 18);
+    const auto tail = input.subspan(first.consumed_bytes);
+    auto saved = worker.clone(19);
+    // Coverage ends in the following AU. Its successor must begin there
+    // and may extend to the nominal AU end even with only 17 valid frames.
+    CHECK(worker.finish_native().error == "unsupported_oamd_duration");
+    const auto last = saved->push_native(tail);
+    CHECK(last.status == TruehdStatus::unit_ready && last.frames == 17 && last.output_sample == 80);
+    CHECK(last.sample_rate == 96000 && last.epoch == 19 && saved->finish().status == TruehdStatus::end);
+    for (int i = 0; i < 97; ++i) {
+        const auto& block = i < 80 ? first : last;
+        const double gain = std::clamp((i - outer - 16 + 1) / 15.0, 0.0, 1.0);
+        const bool switched = i >= 80 + outer;
+        CHECK(std::abs(block.planes[0][i % 80] - (switched ? 0.0 : gain * 96 / 512)) < 3e-8);
+        CHECK(block.planes[1][i % 80] == (switched ? -64.0f / 512 : 0.0f));
+    }
+    worker.reset(20);
+    CHECK(worker.push_native(input).planes == first.planes);
+    CHECK(worker.push_native(tail).planes == last.planes);
+    CHECK(worker.finish_native().status == TruehdStatus::end);
+
+    worker.reset(21);
+    CHECK(worker.push(input).error == "requires_48khz");
+    const auto other = clock == TruehdEvolutionClock::pcm ? TruehdEvolutionClock::metadata_48k
+                                                           : TruehdEvolutionClock::pcm;
+    auto wrong = TruehdRenderer::create_native(config, false, other).renderer;
+    CHECK(wrong);
+    // Reading 40 as PCM ends coverage inside AU 0. Doubling 80 puts
+    // the end beyond the start of the next update in AU 1.
+    const auto start = wrong->push_native(input);
+    if (other == TruehdEvolutionClock::pcm) {
+        CHECK(start.error == "unsupported_oamd_duration");
+    } else {
+        CHECK(start.status == TruehdStatus::unit_ready);
+        CHECK(wrong->push_native(tail).error == "unsupported_oamd_duration");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) try {
-    CHECK(argc == 4);
+    CHECK(argc == 6);
     check(read(argv[1]), read(argv[2]), read(argv[3]));
+    check_clock(read(argv[4]), TruehdEvolutionClock::pcm, 7);
+    check_clock(read(argv[5]), TruehdEvolutionClock::metadata_48k, 14);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -53,6 +53,14 @@ def speaker_sweep():
 class BinauralTests(RenderCase):
     library = None
 
+    def test_native_rate_rejected_before_clock_selection(self):
+        from truehd_native_rate import motion96
+        # Neither a known nor an ambiguous outer clock makes a 96 kHz
+        # speaker signal suitable for the 48 kHz headphone filter bank.
+        for offsets in ((0, 0), (7, 11)):
+            with self.subTest(offsets=offsets):
+                self.render(motion96(offsets), 'binaural', error='requires_48khz')
+
     def test_sides_and_filter_length(self):
         for near, role in enumerate(('Ls', 'Rs')):
             data = impulse(role)

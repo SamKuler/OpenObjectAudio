@@ -145,12 +145,15 @@ class RenderCase(unittest.TestCase):
 
 
 class RenderTests(RenderCase):
-    def test_96khz_requires_a_render_clock(self):
-        # Even a short final AU still has a 96 kHz source clock.
-        extra = evolution(points('L', 'R', snap=True), 7)
+    def test_96khz_default_clock(self):
+        payload = points('L', 'R', snap=True)
+        row = (2 / 2**23, 3 / 2**23, 0, 0, 0, 0)
         for pad in (0, 63):
             with self.subTest(pad=pad):
-                self.render(fourth(THREE, 0, rate=1, extra=extra, pad=pad), error='requires_48khz')
+                data = fourth(THREE, 0, rate=1, extra=evolution(payload, 0), pad=pad)
+                self.compare(self.render(data), [row] * (80 - pad), delta=0)
+                for extra in (evolution(payload, 7), evolution(payload, 0, duration=40)):
+                    self.render(fourth(THREE, 0, rate=1, extra=extra, pad=pad), error='unsupported_oamd_clock')
 
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional encoded-block comparison')
     def test_relocated_encoded_audio(self):
@@ -396,12 +399,23 @@ class RenderTests(RenderCase):
 
 def worker_test(executable):
     values = (32, 96, -64)
+    steps = (14,) * 3
     update = evolution(centre('101'), 0)
-    initial = fourth(THREE, 0, values=values, steps=(14,) * 3, extra=evolution(centre('10011'), 0))
+    initial = fourth(THREE, 0, values=values, steps=steps, extra=evolution(centre('10011'), 0))
+    # The inner offset is 8, the ramp duration 7. Both count 48 kHz
+    # samples. The outer offset of 7 and coverage use the chosen clock.
+    left = points('L', snap=True, timing='0100' + ramp(7)[2:])
+    right = points(None, 'R', snap=True)
+
+    def covered(length):
+        first = fourth(THREE, 0, rate=1, values=values, steps=steps, extra=evolution(left, 7, duration=length))
+        last = minor(1, values, size=80, pad=63, extra=evolution(right, 7, duration=length - 7))
+        return first + last
+
     signals = (timeline(), initial + minor(1, values, extra=update),
-               fourth(THREE, 0, values=values, steps=(14,) * 3, extra=update))
+               fourth(THREE, 0, values=values, steps=steps, extra=update), covered(80), covered(40))
     with tempfile.TemporaryDirectory() as tmp:
-        files = [Path(tmp) / name for name in ('timeline.thd', 'divergence.thd', 'reuse.thd')]
+        files = [Path(tmp) / name for name in ('timeline.thd', 'divergence.thd', 'reuse.thd', 'pcm.thd', 'metadata.thd')]
         for path, data in zip(files, signals):
             path.write_bytes(data)
         subprocess.run([executable, *files], check=True)

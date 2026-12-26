@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 110u
+#define OOA_ABI_MINOR 111u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1707,15 +1707,24 @@ enum { OOA_TRUEHD_SIGNALS = 0, OOA_TRUEHD_CUSTOM = 16 };
    ABI 1.110: OOA_TRUEHD_FOURTH_96K on that same query and on truehd_create
    enables 48/96 kHz fourth-presentation source signals (up to 80 frames).
    Use it alone with OOA_TRUEHD_FOURTH and OOA_TRUEHD_SIGNALS. OAMD timing
-   fields stay in bitstream units. Loudspeaker and binaural rendering, and
-   all readers without a rate flag, remain at 48 kHz (40 frames per AU).
+   fields stay in bitstream units.
+   ABI 1.111: OOA_TRUEHD_RENDER_96K on OOA_CAP_TRUEHD_RENDER and truehd_create
+   enables 48/96 kHz speaker rendering for the fourth presentation, including
+   custom arrays (up to 80 frames). Inner OAMD updates and ramps use a
+   48 kHz time base. Without an explicit Evolution clock, 96 kHz requires
+   zero outer offset and no explicit duration. When the authoring clock is
+   known, add one of EVOLUTION_PCM (outer offsets and durations in source
+   samples) or EVOLUTION_48K (in 48 kHz ticks) to the render rate flag on
+   both calls. Binaural output and readers without an explicit rate flag
+   remain at 48 kHz (up to 40 frames per AU).
    Set OOA_TRUEHD_CLONEABLE on OOA_CAP_TRUEHD_BINAURAL and truehd_create
    to retain filter history for state recovery. Older libraries return
    OOA_UNSUPPORTED for these flags. ABI 1.106: OOA_TRUEHD_CLONE_HEAD_POSES
    on the same query and on truehd_create also retains head turns and
    pending poses (truehd_add_head_pose); it implies OOA_TRUEHD_CLONEABLE. */
 enum { OOA_TRUEHD_NATIVE_RATES = 1u, OOA_TRUEHD_CLONEABLE = 2u, OOA_TRUEHD_CLONE_HEAD_POSES = 4u,
-       OOA_TRUEHD_FOURTH_96K = 8u };
+       OOA_TRUEHD_FOURTH_96K = 8u, OOA_TRUEHD_RENDER_96K = 16u,
+       OOA_TRUEHD_EVOLUTION_PCM = 32u, OOA_TRUEHD_EVOLUTION_48K = 64u };
 enum { OOA_TRUEHD_MAX_AU_FRAMES = 160 };
 typedef struct {
     uint32_t struct_size, required_flags, presentation, layout;

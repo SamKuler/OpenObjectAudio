@@ -34,7 +34,8 @@ constexpr std::pair<std::string_view, OamdLayout> layouts[]{
 
 void usage(std::ostream& out) {
     out << "ooa truehd render --target LAYOUT [--profile NAME] [--start-sample N] [--frames N] input output.f32le\n"
-           "Render the fourth presentation of aligned 48 kHz FBA to interleaved float32 in OOA speaker order.\n"
+           "Render aligned fourth-presentation FBA to interleaved float32 (48/96 kHz speakers, 48 kHz binaural).\n"
+           "At 96 kHz use --evolution-clock pcm|metadata-48k for a known outer offset and duration clock.\n"
            "Use --assume-au-offset only for encoders omitting a zero outer offset.\n"
            "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
 #ifdef OOA_HAVE_LAYOUT_FILE
@@ -62,6 +63,7 @@ struct Options {
     std::string_view target, profile;
     TruehdRange range;
     bool assume_au_offset{};
+    TruehdEvolutionClock clock{TruehdEvolutionClock::unambiguous};
     OamdRenderConfig config;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::optional<std::string_view> filters;
@@ -84,6 +86,11 @@ bool parse(int argc, char** argv, Options& options) {
         if (value.empty()) return false;
         if (key == "--target" && options.target.empty()) options.target = value;
         else if (key == "--profile" && options.profile.empty()) options.profile = value;
+        else if (key == "--evolution-clock" && options.clock == TruehdEvolutionClock::unambiguous) {
+            if (value == "pcm") options.clock = TruehdEvolutionClock::pcm;
+            else if (value == "metadata-48k") options.clock = TruehdEvolutionClock::metadata_48k;
+            else return false;
+        }
 #ifdef OOA_HAVE_LAYOUT_FILE
         else if (key == "--layout-file" && !layout_file) layout_file = argv[i];
 #endif
@@ -111,6 +118,7 @@ bool parse(int argc, char** argv, Options& options) {
         if (name == options.target) options.config.target = make_oamd_layout(id);
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if (options.target == "binaural") {
+        if (options.clock != TruehdEvolutionClock::unambiguous) return false;
         options.config.target = make_oamd_layout(OamdLayout::surround_7_1_4);
         if (!options.filters) options.filters = default_binaural_filter_set;
     } else if (options.filters) return false;
@@ -130,20 +138,26 @@ bool parse(int argc, char** argv, Options& options) {
 
 // The renderer and its headphone filters, copied together for MP4 edits
 // that replay earlier media.
+template<bool Headphones>
 struct Worker {
     std::unique_ptr<TruehdRenderer> renderer;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::unique_ptr<SceneBinauralRenderer> ears;
 #endif
-    TruehdRenderResult push(std::span<const std::uint8_t> bytes) { return renderer->push(bytes); }
+    auto push(std::span<const std::uint8_t> bytes) {
+        // Enforce the filter bank's input rate before interpreting OAMD.
+        if constexpr (Headphones) return renderer->push(bytes);
+        else return renderer->push_native(bytes);
+    }
     TruehdRenderResult finish() { return renderer->finish(); }
 };
 
-std::unique_ptr<Worker> copy_worker(const Worker& from) {
-    auto to = std::make_unique<Worker>();
+template<bool Headphones>
+std::unique_ptr<Worker<Headphones>> copy_worker(const Worker<Headphones>& from) {
+    auto to = std::make_unique<Worker<Headphones>>();
     to->renderer = from.renderer->clone(0);
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    if (from.ears) {
+    if constexpr (Headphones) {
         to->ears = from.ears->clone(0);
         if (!to->ears) throw std::runtime_error("binaural state cannot be copied for an MP4 edit replay");
     }
@@ -151,14 +165,15 @@ std::unique_ptr<Worker> copy_worker(const Worker& from) {
     return to;
 }
 
+template<bool Headphones>
 bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRenderer> renderer, const Options& options) {
     std::vector<std::uint8_t> packed;
-    unsigned delay_remaining = 0;
+    unsigned delay_remaining = 0, sample_rate = 0;
     auto channels = static_cast<unsigned>(options.config.target.size());
-    auto worker = std::make_unique<Worker>();
+    auto worker = std::make_unique<Worker<Headphones>>();
     worker->renderer = std::move(renderer);
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    if (options.filters) {
+    if constexpr (Headphones) {
         SceneBinauralConfig config;
         config.rendered_bed = true;
         config.filters = *options.filters;
@@ -176,7 +191,7 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     }
 #endif
     input.output_format(channels * 4, delay_remaining);
-    const auto failed = [&](const TruehdRenderResult& result) {
+    const auto failed = [&](const auto& result) {
         std::cerr << "TrueHD AU at byte " << input.timestamp().size() + result.byte_offset
                   << ": " << result.error << '\n';
         return false;
@@ -211,25 +226,29 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
             return true;
         }, fill);
     };
-    const auto consume = [&](const TruehdRenderResult& block) {
+    const auto consume = [&](const auto& block) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if (auto& ears = worker->ears) {
+        if constexpr (Headphones) {
+            sample_rate = 48000;
             auto bed = ooa::detail::truehd_bed(block, options.config.target);
-            const auto result = ears->process_bed(std::move(bed));
+            const auto result = worker->ears->process_bed(std::move(bed));
             if (!result.audio) {
                 std::cerr << "Binaural rendering failed at byte " << input.timestamp().size() + block.byte_offset << '\n';
                 return false;
             }
             return write(result.audio->planes, block.frames);
-        }
+        } else
 #endif
-        return write(block.planes, block.frames);
+        {
+            sample_rate = block.sample_rate;
+            return write(block.planes, block.frames);
+        }
     };
     // Headphone filters trail their input. Each pass of an MP4 edit replay
     // ends with that tail.
-    const auto drain = [&]([[maybe_unused]] Worker& done) {
+    const auto drain = [&]([[maybe_unused]] Worker<Headphones>& done) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if (done.ears) {
+        if constexpr (Headphones) {
             const auto tail = done.ears->flush();
             const auto delay = done.ears->delay_samples();
             if (!tail.audio || tail.audio->info.sample_count < delay) {
@@ -241,10 +260,10 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
 #endif
         return true;
     };
-    if (!truehd_blocks(input, worker, copy_worker, consume, failed, drain)) return false;
+    if (!truehd_blocks(input, worker, copy_worker<Headphones>, consume, failed, drain)) return false;
     if (!input.finish_silence(fill)) return false;
     const auto written = input.written();
-    std::cout << "48000 Hz, " << options.target;
+    std::cout << sample_rate << " Hz, " << options.target;
     if (options.target == "custom") std::cout << " (" << channels << " channels)";
     std::cout << ", " << written << " frames, " << options.profile;
 #ifdef OOA_HAVE_SCENE_BINAURAL
@@ -266,13 +285,16 @@ int ooa_truehd_render_main(int argc, char** argv) try {
         usage(std::cerr);
         return 2;
     }
-    auto setup = ooa::TruehdRenderer::create(options.config, options.assume_au_offset);
+    auto setup = ooa::TruehdRenderer::create_native(options.config, options.assume_au_offset, options.clock);
     if (!setup.renderer) {
         std::cerr << truehd_render_error(setup.error) << '\n';
         return 1;
     }
     return truehd_file(argv[argc - 2], argv[argc - 1], options.range, [&](TruehdInput& input, std::FILE* output) {
-        return render(input, output, std::move(setup.renderer), options);
+#ifdef OOA_HAVE_SCENE_BINAURAL
+        if (options.filters) return render<true>(input, output, std::move(setup.renderer), options);
+#endif
+        return render<false>(input, output, std::move(setup.renderer), options);
     });
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

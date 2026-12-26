@@ -350,6 +350,8 @@ class FileConsumerTests(unittest.TestCase):
         self.assertEqual(caps["truehd_fourth_rates"],
                          [48000, 96000] if caps["abi_minor"] >= 110 else [48000] if available else [])
         self.assertEqual(features["truehd_render"], available and features["scene_render"])
+        speaker_rates = [48000, 96000] if caps["abi_minor"] >= 111 else [48000]
+        self.assertEqual(caps["truehd_speaker_rates"], speaker_rates if features["truehd_render"] else [])
         self.assertEqual(features["truehd_binaural"], available and features["scene_binaural"])
         self.assertIs(caps["truehd_binaural_head_poses"], caps["abi_minor"] >= 106 and features["truehd_binaural"])
         if features["oamd_render"]:
@@ -1025,6 +1027,23 @@ class FileConsumerTests(unittest.TestCase):
         for args in (("--native-profile", "unknown"), ("--base", "--native-profile", "ooa-room-v1")):
             self.run_cli("render", source, "--target", "5.1", *args, "-o", refused, ok=False)
             self.assertFalse(refused.exists())
+
+    def test_truehd_evolution_clock_scope(self):
+        from truehd_render import timeline
+        source = self.work / "timed.thd"
+        source.write_bytes(timeline())
+        output = self.work / "result.wav"
+        for command, path, options in (
+            ("render", source, ("--target", "5.1", "--evolution-clock", "auto")),
+            ("render", source, ("--target", "binaural", "--evolution-clock", "pcm")),
+            ("render", self.raw, ("--target", "5.1", "--evolution-clock", "pcm")),
+            ("decode", source, ("--scene", "--evolution-clock", "metadata-48k")),
+        ):
+            with self.subTest(command=command, source=path.name, options=options):
+                call = self.run_cli(command, path, *options, "-o", output, ok=False)
+                self.assertEqual(call.returncode, 2, call.stderr)
+                self.assertFalse(output.exists())
+                self.assertFalse(output.with_suffix(".wav.jsonl").exists())
 
     def test_truehd_polar_output_order(self):
         caps = json.loads(self.run_cli("capabilities").stdout)

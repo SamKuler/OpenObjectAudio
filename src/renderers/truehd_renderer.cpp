@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <type_traits>
 
 namespace ooa {
 using Error = OamdRenderError;
@@ -32,11 +33,11 @@ std::string_view truehd_render_error(OamdRenderError code) noexcept {
 }
 
 struct TruehdRenderer::State {
-    static constexpr unsigned frames_per_au = 40; // Fourth presentation at 48 kHz.
     std::shared_ptr<const oamd_render::Target> target;
     std::optional<OamdTargetScreen> screen;
     OamdColdStart cold_start;
     bool assume_au_offset;
+    TruehdEvolutionClock clock;
     std::uint64_t epoch;
     TruehdDecoder decoder{TruehdPresentation::fourth};
     struct Event {
@@ -59,7 +60,8 @@ struct TruehdRenderer::State {
     std::uint64_t error_offset{};
     Error render_error{};
 
-    TruehdRenderResult fail(std::size_t consumed, std::uint64_t offset, std::string_view reason) noexcept {
+    template <class Result>
+    Result fail(std::size_t consumed, std::uint64_t offset, std::string_view reason) noexcept {
         failure = reason;
         error_offset = offset;
         return {TruehdStatus::error, consumed, offset, reason, render_error};
@@ -70,6 +72,10 @@ struct TruehdRenderer::State {
         if (!au.oamd) return {};
         const auto& frame = au.oamd->frame;
         const auto& config = au.oamd->config;
+        // The outer Evolution fields have a separate timing contract.
+        if (au.sample_rate == 96000 && clock == TruehdEvolutionClock::unambiguous &&
+            (config.sample_offset.value_or(0) || config.duration))
+            return "unsupported_oamd_clock";
         if (!config.sample_offset && (!assume_au_offset || config.frame_aligned == false))
             return "missing_oamd_offset";
         if ((config.duration || coverage) && !config.sample_offset) return "unsupported_oamd_duration";
@@ -78,8 +84,14 @@ struct TruehdRenderer::State {
         if (render_error != Error::none) return truehd_render_error(render_error);
         const auto [objects, error] = detail::truehd_objects(frame);
         if (!objects) return error;
-        const auto anchor = au.output_sample + config.sample_offset.value_or(0);
-        if (coverage && anchor + objects->updates.front().start_sample != coverage->end)
+        // OAMD offsets and ramps use a 48 kHz clock. Convert the bounded
+        // relative values (at most 2047 and 2048), never the PCM AU clock.
+        const unsigned scale = au.sample_rate / 48000;
+        const unsigned outer_scale = clock == TruehdEvolutionClock::metadata_48k ? scale : 1;
+        const auto anchor = au.output_sample + outer_scale * config.sample_offset.value_or(0);
+        // Evolution duration has at most two 11-bit variable-length groups.
+        const auto coverage_samples = outer_scale * config.duration.value_or(0);
+        if (coverage && anchor + scale * objects->updates.front().start_sample != coverage->end)
             return "unsupported_oamd_duration";
 
         // The OAMD decoder resolved block and divergence references in coded
@@ -87,21 +99,23 @@ struct TruehdRenderer::State {
         // activations precede this AU since both offsets are nonnegative.
         for (const auto& update : objects->updates) {
             // A ramp of D samples reaches its target on the sample at start + D.
-            if (config.duration && update.start_sample + update.ramp_samples >= *config.duration)
+            const auto offset = scale * update.start_sample;
+            const auto duration = scale * update.ramp_samples;
+            if (config.duration && offset + duration >= coverage_samples)
                 return "unsupported_oamd_duration";
-            const auto start = anchor + update.start_sample;
+            const auto start = anchor + offset;
             if (!pending.empty() && start <= pending.back().start) return "conflicting_oamd_time";
             oamd_render::Matrix gains;
             render_error = oamd_render::calculate(*target, screen, frame, update, frame, gains, diagnostic);
             if (render_error != Error::none) return truehd_render_error(render_error);
-            pending.push_back({start, au.byte_offset, update.ramp_samples, std::move(gains)});
+            pending.push_back({start, au.byte_offset, duration, std::move(gains)});
         }
-        if (config.duration) coverage = Coverage{anchor + *config.duration, au.byte_offset};
+        if (config.duration) coverage = Coverage{anchor + coverage_samples, au.byte_offset};
         else coverage.reset();
         return {};
     }
 
-    void render(const TruehdPcmResult& au, TruehdRenderResult& result) {
+    void render(const TruehdPcmResult& au, auto& result) {
         result.epoch = epoch;
         result.output_sample = au.output_sample;
         result.frames = au.frames;
@@ -109,7 +123,8 @@ struct TruehdRenderer::State {
         result.channels = static_cast<unsigned>(target->layout.size());
         if (ramp.target.empty()) ramp.target.assign(au.channels, std::vector<float>(result.channels));
 
-        std::array<std::array<float, frames_per_au>, TruehdPcmResult::max_channels> samples;
+        using Plane = typename decltype(result.planes)::value_type;
+        std::array<Plane, TruehdPcmResult::max_channels> samples;
         std::array<const float*, TruehdPcmResult::max_channels> inputs;
         std::array<float*, OamdRenderer::max_outputs> outputs;
         // ch_assign is already applied. The decoder verified each OAMD slot
@@ -137,12 +152,60 @@ struct TruehdRenderer::State {
         }
         mix_until(au.frames);
     }
+
+    template <class Result>
+    Result push(std::span<const std::uint8_t> bytes) {
+        if (!failure.empty()) return {TruehdStatus::error, 0, error_offset, failure, render_error};
+        const auto au = decoder.push(bytes);
+        Result result{au.status, au.consumed_bytes, au.byte_offset, au.error};
+        if (au.status != TruehdStatus::unit_ready) return result;
+        if constexpr (std::is_same_v<Result, TruehdNativeRenderResult>) {
+            result.sample_rate = au.sample_rate;
+        } else if (au.sample_rate != 48000) {
+            return fail<Result>(au.consumed_bytes, au.byte_offset, "requires_48khz");
+        }
+        if (const auto reason = schedule(au); !reason.empty())
+            return fail<Result>(au.consumed_bytes, au.byte_offset, reason);
+        if (coverage) {
+            // Future AUs can only schedule at or after their own first sample.
+            // At EOF the interval may include unused encoder padding.
+            if (coverage->end < au.output_sample + au.frames)
+                return fail<Result>(au.consumed_bytes, coverage->byte_offset, "unsupported_oamd_duration");
+            coverage->ends_in_au = coverage->end <= au.output_sample + au.sample_rate / 1200;
+        }
+        render(au, result);
+        for (unsigned ch = 0; ch < result.channels; ++ch) {
+            const auto* first = result.planes[ch].data();
+            if (!std::all_of(first, first + result.frames, [](float v) { return std::isfinite(v); })) {
+                render_error = Error::numeric_overflow;
+                return fail<Result>(au.consumed_bytes, au.byte_offset, "numeric_overflow");
+            }
+        }
+        return result;
+    }
+
+    template <class Result>
+    Result finish() noexcept {
+        if (!failure.empty()) return {TruehdStatus::error, 0, error_offset, failure, render_error};
+        const auto end = decoder.finish();
+        if (end.status == TruehdStatus::error) return {end.status, 0, end.byte_offset, end.error};
+        if (!pending.empty()) return fail<Result>(0, pending.front().byte_offset, "oamd_update_out_of_range");
+        if (coverage && !coverage->ends_in_au)
+            return fail<Result>(0, coverage->byte_offset, "unsupported_oamd_duration");
+        if (!ramp.has_event) return fail<Result>(0, end.byte_offset, "missing_embedded_oamd");
+        return {end.status, 0, end.byte_offset};
+    }
 };
 
 TruehdRenderer::TruehdRenderer(std::unique_ptr<State> state) : state_(std::move(state)) {}
 TruehdRenderer::~TruehdRenderer() = default;
 
 TruehdRendererSetup TruehdRenderer::create(OamdRenderConfig config, bool assume_au_offset) {
+    return create_native(std::move(config), assume_au_offset, TruehdEvolutionClock::unambiguous);
+}
+
+TruehdRendererSetup TruehdRenderer::create_native(OamdRenderConfig config, bool assume_au_offset,
+                                                  TruehdEvolutionClock clock) {
     if (config.sample_rate != 48000) return {Error::invalid_sample_rate, {}};
     auto [error, target] = oamd_render::setup(config);
     if (error != Error::none) return {error, {}};
@@ -152,46 +215,24 @@ TruehdRendererSetup TruehdRenderer::create(OamdRenderConfig config, bool assume_
     state->cold_start = config.cold_start;
     state->epoch = config.epoch;
     state->assume_au_offset = assume_au_offset;
+    state->clock = clock;
     return {Error::none, std::unique_ptr<TruehdRenderer>(new TruehdRenderer(std::move(state)))};
 }
 
 TruehdRenderResult TruehdRenderer::push(std::span<const std::uint8_t> bytes) {
-    auto& st = *state_;
-    if (!st.failure.empty()) return {TruehdStatus::error, 0, st.error_offset, st.failure, st.render_error};
-    const auto au = st.decoder.push(bytes);
-    TruehdRenderResult result{au.status, au.consumed_bytes, au.byte_offset, au.error};
-    if (au.status != TruehdStatus::unit_ready) return result;
-    if (au.sample_rate != 48000) return st.fail(au.consumed_bytes, au.byte_offset, "requires_48khz");
-    if (const auto reason = st.schedule(au); !reason.empty())
-        return st.fail(au.consumed_bytes, au.byte_offset, reason);
-    if (auto& coverage = st.coverage) {
-        // Future AUs can only schedule at or after their own first sample.
-        // At EOF the interval may include unused encoder padding.
-        if (coverage->end < au.output_sample + au.frames)
-            return st.fail(au.consumed_bytes, coverage->byte_offset, "unsupported_oamd_duration");
-        coverage->ends_in_au = coverage->end <= au.output_sample + State::frames_per_au;
-    }
-    st.render(au, result);
-    for (unsigned ch = 0; ch < result.channels; ++ch) {
-        const auto* first = result.planes[ch].data();
-        if (!std::all_of(first, first + result.frames, [](float v) { return std::isfinite(v); })) {
-            st.render_error = Error::numeric_overflow;
-            return st.fail(au.consumed_bytes, au.byte_offset, "numeric_overflow");
-        }
-    }
-    return result;
+    return state_->push<TruehdRenderResult>(bytes);
+}
+
+TruehdNativeRenderResult TruehdRenderer::push_native(std::span<const std::uint8_t> bytes) {
+    return state_->push<TruehdNativeRenderResult>(bytes);
 }
 
 TruehdRenderResult TruehdRenderer::finish() noexcept {
-    auto& st = *state_;
-    if (!st.failure.empty()) return {TruehdStatus::error, 0, st.error_offset, st.failure, st.render_error};
-    const auto end = st.decoder.finish();
-    if (end.status == TruehdStatus::error) return {end.status, 0, end.byte_offset, end.error};
-    if (!st.pending.empty()) return st.fail(0, st.pending.front().byte_offset, "oamd_update_out_of_range");
-    if (st.coverage && !st.coverage->ends_in_au)
-        return st.fail(0, st.coverage->byte_offset, "unsupported_oamd_duration");
-    if (!st.ramp.has_event) return st.fail(0, end.byte_offset, "missing_embedded_oamd");
-    return {end.status, 0, end.byte_offset};
+    return state_->finish<TruehdRenderResult>();
+}
+
+TruehdNativeRenderResult TruehdRenderer::finish_native() noexcept {
+    return state_->finish<TruehdNativeRenderResult>();
 }
 
 void TruehdRenderer::reset(std::uint64_t epoch) noexcept {

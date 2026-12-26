@@ -110,13 +110,14 @@ def matroska(*blocks, delay=None):
     return matroska_tracks([track], ((1, *block) for block in blocks))
 
 
-def fourth_96k_cases():
-    """Three 80-frame AUs with an outer OAMD offset and 17 samples of encoder padding."""
+def fourth_96k_cases(*, extra=None):
+    """Three 80-frame AUs with first-AU metadata and 17 samples of encoder padding."""
     from truehd_fragmented import fragment, initialization
 
     levels = ((64, -96, 32), (50, -65, 35), (-21, 32, -69))
-    units = [fourth(THREE, 0, rate=1, values=levels[0], steps=(14,) * 3,
-                    extra=evolution(points('L', lfe=True), 63)),
+    if extra is None:
+        extra = evolution(points('L', lfe=True), 63)
+    units = [fourth(THREE, 0, rate=1, values=levels[0], steps=(14,) * 3, extra=extra),
              minor(1, levels[1], size=80), minor(2, levels[2], size=80, pad=17)]
     signals = [tuple(x << 14 for x in levels[i // 80]) for i in range(223)]
     yield 'fourth.thd', b''.join(units), signals, None

@@ -220,6 +220,8 @@ class WrapperTests(unittest.TestCase):
                     self.assertIs(reported.pop("truehd_binaural_head_poses"), features["truehd_binaural"])
                 if abi >= (1, 110):
                     fields += ("truehd_fourth_rates",)
+                if abi >= (1, 111):
+                    fields += ("truehd_speaker_rates",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 self.assertEqual({key: reported[key] for key in report}, report)
@@ -638,9 +640,8 @@ class WrapperTests(unittest.TestCase):
                 lib.truehd_reader(presentation="fourth", native_rates=True)
             self.assertEqual(old.exception.feature, "truehd_fourth_96k")
             self.assertFalse(old.exception.recognized)
-        for layout in ("5.1", "binaural"):
-            with self.assertRaises(ValueError):
-                lib.truehd_reader(layout=layout, native_rates=True)
+        with self.assertRaises(ValueError):
+            lib.truehd_reader(layout="binaural", native_rates=True)
         if lib.abi < (1, 110):
             return
 
@@ -667,6 +668,84 @@ class WrapperTests(unittest.TestCase):
                                               for i in range(0, len(expected), 3)])
             normal, = reader.decode([fourth()])
             self.assertEqual((normal.sample_rate, normal.frames), (48000, 40))
+
+    def test_truehd_fourth_speaker_rates(self):
+        lib = self.library
+        if lib.abi < (1, 111) and not hasattr(ooa, "TRUEHD_RENDER_96K"):
+            self.skipTest("Python package predates the fourth-presentation speaker rate query")
+        if not lib.feature_support("truehd_render"):
+            self.assertEqual(lib.capability_report()["truehd_speaker_rates"], [])
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                lib.truehd_reader(layout="5.1", native_rates=True)
+            self.assertEqual(missing.exception.feature, "truehd_render")
+            return
+        with patch.object(lib, "abi", min(lib.abi, (1, 110))):
+            report = lib.capability_report()
+            self.assertEqual(report["truehd_speaker_rates"], [48000])
+            if lib.abi == (1, 110):
+                self.assertEqual(report["truehd_fourth_rates"], [48000, 96000])
+            with self.assertRaises(ooa.CapabilityError) as old:
+                lib.truehd_reader(layout="5.1", native_rates=True)
+            self.assertEqual(old.exception.feature, "truehd_render_96k")
+            self.assertFalse(old.exception.recognized)
+        if lib.abi < (1, 111):
+            return
+
+        from truehd_native_rate import speaker96, speaker96_rows
+        from truehd_render import timeline
+        self.assertEqual(lib.capability_report()["truehd_speaker_rates"], [48000, 96000])
+        raw, rows = speaker96(), speaker96_rows()
+        with lib.truehd_reader(layout="5.1") as reader:
+            original = concatenate(reader.decode([timeline()]))
+            reader.reset()
+            with self.assertRaises(ooa.Error) as rejected:
+                list(reader.decode([raw]))
+            self.assertEqual(rejected.exception.status_name, "unsupported")
+
+        # The custom array puts the LFE ahead of the two front axes.
+        custom = polar_outputs(ooa.Speaker)[-3:]
+        for layout, order in (("5.1", range(6)), (custom, (3, 0, 1))):
+            with self.subTest(layout=layout), lib.truehd_reader(layout=layout, native_rates=True) as reader:
+                blocks = list(reader.decode(raw[i:i+17] for i in range(0, len(raw), 17)))
+                self.assertEqual([(b.sample_rate, b.frames, b.layout) for b in blocks],
+                                 [(96000, count, layout) for count in (80, 80, 17)])
+                self.assertEqual(list(zip(*concatenate(blocks))), [tuple(r[c] for c in order) for r in rows])
+                if layout == "5.1":
+                    reader.reset()
+                    self.assertEqual(concatenate(reader.decode([timeline()])), original)
+
+    def test_truehd_speaker_evolution_clock(self):
+        lib = self.library
+        if lib.abi < (1, 111) and not hasattr(ooa, "TRUEHD_EVOLUTION_PCM"):
+            self.skipTest("Python package predates the Evolution clock option")
+        for layout, native, clock in ((None, True, "pcm"), ("5.1", False, "pcm"),
+                                      ("binaural", True, "pcm"), ("5.1", True, "auto")):
+            with self.subTest(layout=layout, native=native, clock=clock), self.assertRaises(ValueError):
+                lib.truehd_reader(layout=layout, native_rates=native, evolution_clock=clock)
+        if not lib.feature_support("truehd_render") or lib.abi < (1, 111):
+            with self.assertRaises(ooa.CapabilityError):
+                lib.truehd_reader(layout="5.1", native_rates=True, evolution_clock="pcm")
+            return
+
+        from truehd_fourth import THREE, evolution, fourth
+        from truehd_render import points, ramp
+        # The outer interval lasts exactly to the AU boundary. Inside it,
+        # the OAMD offset (16) and ramp (4) always use the 48 kHz clock.
+        payload = points("L", snap=True, timing="0101" + ramp(4)[2:])
+        for rate, clock, outer in ((1, "pcm", 1), (1, "metadata-48k", 2),
+                                   (0, "pcm", 1), (0, "metadata-48k", 1)):
+            inner = 1 << rate
+            frames = 40 * inner
+            extra = evolution(payload, 8, duration=frames // outer - 8)
+            raw = fourth(THREE, 0, rate=rate, extra=extra, values=(0, 64, 0), steps=(14,) * 3)
+            with self.subTest(clock=clock, rate=rate), lib.truehd_reader(
+                    layout="5.1", native_rates=True, evolution_clock=clock) as reader:
+                block, = reader.decode([raw])
+                self.assertEqual((block.frames, block.sample_rate), (frames, 48000 * inner))
+                start, duration = 8 * outer + 16 * inner, 4 * inner
+                for i, value in enumerate(block.planes[0]):
+                    fraction = min(1, max(0, (i - start + 1) / (duration + 1)))
+                    self.assertAlmostEqual(value, fraction / 8, delta=1e-7)
 
     def test_truehd_fourth_96k_segment_clock(self):
         if self.library.abi < (1, 110):

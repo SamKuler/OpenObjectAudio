@@ -19,6 +19,12 @@ bool truehd_fourth_rate_supported(const ooa_api_v1& api, int rate) {
            supports(api, OOA_CAP_TRUEHD_DECODE, rate == 48000 ? 0 : OOA_TRUEHD_FOURTH_96K);
 }
 
+bool truehd_speaker_rate_supported(const ooa_api_v1& api, int rate, uint32_t clock) {
+    const auto flags = rate == 48000 && !clock ? 0u : OOA_TRUEHD_RENDER_96K | clock;
+    return std::ranges::find(truehd_fourth_rates, rate) != std::end(truehd_fourth_rates) &&
+           supports(api, OOA_CAP_TRUEHD_RENDER, flags);
+}
+
 TruehdSource truehd_source(const fs::path& path, std::optional<unsigned> stream, bool listing, bool available) {
     if (!fs::is_regular_file(path)) return TruehdSource::other;
     std::ifstream input(path, std::ios::binary);
@@ -118,8 +124,15 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     const bool inspect = request.command == "inspect";
     config = request.config;
     if (inspect) config.presentation = map.masks[3] ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
-    if (map.sample_rate != 48000) {
-        if (config.layout != OOA_TRUEHD_SIGNALS) throw std::runtime_error("TrueHD rendering requires 48 kHz");
+    const auto clock = config.required_flags;
+    if (config.layout != OOA_TRUEHD_SIGNALS && (map.sample_rate != 48000 || clock)) {
+        if (config.layout == OOA_BINAURAL) throw std::runtime_error("TrueHD binaural rendering requires 48 kHz");
+        if (!truehd_speaker_rate_supported(api, map.sample_rate, clock))
+            throw std::runtime_error("TrueHD speaker rendering unavailable at " +
+                                     std::to_string(map.sample_rate) + " Hz" +
+                                     (clock ? " with the requested Evolution clock" : ""));
+        config.required_flags |= OOA_TRUEHD_RENDER_96K;
+    } else if (map.sample_rate != 48000) {
         // Inspection may use the compatibility bed with an older library.
         // An explicit signal export must keep the requested presentation.
         if (config.presentation == OOA_TRUEHD_FOURTH && !truehd_fourth_rate_supported(api, map.sample_rate)) {
@@ -165,11 +178,13 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     if (config.layout) {
         auto q = sized<ooa_capability_query>();
         q.feature = OOA_CAP_TRUEHD_RENDER;
+        if (config.layout != OOA_BINAURAL) q.required_flags = config.required_flags;
         q.native_profile_known = config.native_profile_known;
         q.native_profile = config.native_profile;
         auto profile = sized<ooa_capability_info>();
         require(api.query_capability(&q, &profile), "truehd_render_profile");
         origin["native_profile"] = profile.native_render_profile;
+        if (clock) origin["evolution_clock"] = clock == OOA_TRUEHD_EVOLUTION_PCM ? "pcm" : "metadata-48k";
     }
     if (config.layout == OOA_BINAURAL) {
         origin["virtual_layout"] = "7.1.4";

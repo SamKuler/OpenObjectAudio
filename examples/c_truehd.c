@@ -83,10 +83,16 @@ int main(int argc, char** argv) {
         fprintf(stderr, "This example requires libooa ABI 1.7\n");
         return 1;
     }
-    if (config.layout == OOA_TRUEHD_SIGNALS) {
-        ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_TRUEHD_DECODE};
-        query.required_flags = config.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K
-                                                                         : OOA_TRUEHD_NATIVE_RATES;
+    if (config.layout != OOA_BINAURAL) {
+        ooa_capability_query query = {.struct_size = sizeof(query)};
+        if (config.layout == OOA_TRUEHD_SIGNALS) {
+            query.feature = OOA_CAP_TRUEHD_DECODE;
+            query.required_flags = config.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K
+                                                                             : OOA_TRUEHD_NATIVE_RATES;
+        } else {
+            query.feature = OOA_CAP_TRUEHD_RENDER;
+            query.required_flags = OOA_TRUEHD_RENDER_96K;
+        }
         ooa_capability_info info = {.struct_size = sizeof(info)};
         const ooa_status probe = api.query_capability(&query, &info);
         if (probe != OOA_OK && probe != OOA_UNSUPPORTED) {

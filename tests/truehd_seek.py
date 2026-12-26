@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from truehd_fourth import THREE, evolution, fourth, high_rate_vectors, matrix, minor
-from truehd_render import LAYOUTS, RAMP_64, RenderCase, points, timeline
+from truehd_render import INSTANT, LAYOUTS, RAMP_64, RenderCase, points, timeline
 from truehd_matrix import EXPECT_FIR_STATE, predictor, rate_vector, six_channel, segment
 from truehd_probe import SMPTE_TIMESTAMP, major, unit, word
 from truehd_render_clock import FRAMES, WRAP, levels, stream
@@ -84,6 +84,20 @@ class SeekTests(SeekCase):
                 self.assertEqual((order[0]['name'], order[-1]['name']), ('lfe2', 'lfe'))
                 self.assertEqual((order[0]['polar'], order[1]['polar'], order[-1]['polar']),
                                  (None, [-155, 10, 1.25], [0, -15, 1]))
+            # The last of 64 outputs must retain the LFE through sample 79
+            # and after a checkpoint with no new metadata in the short tail.
+            high = fourth(THREE, 0, rate=1, values=(64, 0, 0), steps=(14,) * 3,
+                          extra=evolution(points(lfe=True), 0))
+            high += minor(1, (-32, 0, 0), size=80, pad=63)
+            ref = b''.join((bytes(63 * 4) + struct.pack('<f', level / 512)) * n for level, n in ((64, 80), (-32, 17)))
+            stats = self.check_ranges(high, ref, 64, [(96, 1), (79, 3), (0, 97)], *args, '--interval', '80')
+            self.assertEqual(stats['sample_rate'], 96000)
+            # A metadata-clock offset of 8 in the second AU addresses
+            # the very last valid sample of this custom output.
+            delayed = fourth(THREE, 0, rate=1, values=(64, 0, 0), steps=(14,) * 3)
+            delayed += minor(1, (-32, 0, 0), size=80, pad=63, extra=evolution(points(lfe=True), 8))
+            self.check_ranges(delayed, bytes(96 * 64 * 4) + ref[-64*4:], 64, [(96, 1), (79, 18)],
+                              *args, '--evolution-clock', 'metadata-48k', '--interval', '80')
             for incompatible in (('--target', '5.1'), ('--presentation', '3'), ('--profile', 'ooa-room-v1'),
                                  ('--filters', 'oar-direct'), ('--head-poses', layout), args):
                 self.invoke(data, '0 1', *args, *incompatible, reject=True)
@@ -170,6 +184,74 @@ class SeekTests(SeekCase):
         movie = mp4((access_units(data), 96000, None, 47), movie_clock=96000, rate=96000, elst=edits)
         expected = audible(pcm, [(152, 177), 3, (71, 90)], 12)
         self.check_ranges(movie, expected, 3, [(22, 19), (0, 47), (45, 2)], *mode)
+
+    def test_render_96k(self):
+        if not self.exe:
+            self.skipTest('speaker rendering disabled')
+        from truehd_native_rate import speaker96, speaker96_rows
+
+        # AU 1 inherits the first route. AU 2 swaps the two objects for
+        # the last 17 samples. Restore both routes across the clock wrap.
+        data = speaker96()
+        pcm = b''.join(struct.pack('<6f', *row) for row in speaker96_rows())
+        cuts = [(176, 1), (95, 66), (79, 3), (160, 17), (0, 177), (95, 66)]
+        mode = ('--target', '5.1', '--interval', '79')
+        for limit in (1, 3):
+            stats = self.check_ranges(data, pcm, 6, cuts, *mode, '--max-checkpoints', str(limit))
+            self.assertEqual((stats['sample_rate'], stats['checkpoints']), (96000, limit))
+            self.assertEqual(stats['preroll_frames'], sum(i if limit == 1 else i % 80 for i, _ in cuts))
+        self.invoke(data, '176 2', *mode, reject=True)
+        self.invoke(data, '0 1', '--target', 'binaural', reject=True)
+
+    def test_pending_render_96k(self):
+        if not self.exe:
+            self.skipTest('speaker rendering disabled')
+        # Signal the event in AU 0. At the next checkpoint it is pending,
+        # at the following one the ramp is in flight and the AU ends early.
+        timing = '0101' + '000' + '000001' + '1110001' + '1'
+        payload = points('L', snap=True, timing=timing)
+        values = (0, 64, 0)
+        data = fourth(THREE, 0, rate=1, values=values, steps=(14,) * 3, extra=evolution(payload, 0))
+        data += minor(1, values, size=80) + minor(2, values, size=80, pad=63)
+        # Check the uninterrupted ramp from the origin before comparing
+        # checkpoint reads against its exact float32 samples.
+        pcm, _ = self.invoke(data, '0 177', '--target', '5.1', '--max-checkpoints', '1')
+        # (16 + 32) and 64 OAMD ticks become 96 and 128 PCM frames.
+        self.compare(pcm, [(max(0, i - 95) / 129 / 8, 0, 0, 0, 0, 0) for i in range(177)])
+        cuts = [(160, 17), (80, 17), (95, 66), (176, 1)]
+        stats = self.check_ranges(data, pcm, 6, cuts, '--target', '5.1', '--interval', '80')
+        self.assertEqual(stats['preroll_frames'], sum(start % 80 for start, _ in cuts))
+
+    def test_evolution_clock(self):
+        if not self.exe:
+            self.skipTest('speaker rendering disabled')
+        # First event has an inner 16-tick delay. The next event takes
+        # over the first payload's coverage at AU 2 plus the outer offset.
+        left = points('L', snap=True, timing='0101' + INSTANT[2:])
+        right = points(None, 'R', snap=True)
+        values = (0, -64, 32)
+        mode = ('--target', '5.1')
+        for rate, size in ((0, 40), (1, 80)):
+            for clock, scale in (('pcm', 1), ('metadata-48k', size // 40)):
+                with self.subTest(rate=rate, clock=clock):
+                    start, swap = 16 * scale + 16 * (size // 40), 2 * size + 16 * scale
+                    data = fourth(THREE, 0, rate=rate, values=values, steps=(14,) * 3,
+                                  extra=evolution(left, 16, duration=2 * size // scale))
+                    data += minor(1, values, size=size)
+                    data += minor(2, values, size=size, pad=7, extra=evolution(right, 16))
+                    end = 3 * size - 7
+                    pcm = bytes(24 * start) + struct.pack('<6f', -1/8, 0, 0, 0, 0, 0) * (swap - start)
+                    pcm += struct.pack('<6f', 0, 1/16, 0, 0, 0, 0) * (end - swap)
+                    cuts = [(swap-1, 2), (size, 1), (start-1, 2), (0, end)]
+                    self.check_ranges(data, pcm, 6, cuts, *mode, '--evolution-clock', clock, '--interval', str(size))
+                    if rate:
+                        # A different clock breaks duration continuity even
+                        # for a read that ends before the second payload.
+                        other = 'pcm' if clock == 'metadata-48k' else 'metadata-48k'
+                        self.invoke(data, '0 1', *mode, reject=True)
+                        self.invoke(data, '0 1', *mode, '--evolution-clock', other, reject=True)
+        for target in (('--presentation', '3'), ('--target', 'binaural')):
+            self.invoke(timeline(), '0 1', *target, '--evolution-clock', 'metadata-48k', reject=True)
 
     def test_explicit_fir_state(self):
         # Column 0 runs x[n] = 2x[n-1] - x[n-2] + 1. A seed (newest, older)
@@ -314,10 +396,12 @@ class SeekTests(SeekCase):
     def test_omitted_outer_offset(self):
         if not self.exe:
             self.skipTest('speaker rendering disabled')
-        data = fourth(THREE, 0, extra=evolution(points('L', snap=True), None))
-        self.invoke(data, '0 1', '--target', '5.1', reject=True)
         row = struct.pack('<6f', 2 / 2**23, 0, 0, 0, 0, 0)
-        self.check_ranges(data, row * 40, 6, [(17, 2)], '--target', '5.1', '--assume-au-offset')
+        for code, frames in ((0, 40), (1, 80)):
+            data = fourth(THREE, 0, rate=code, extra=evolution(points('L', snap=True), None))
+            self.invoke(data, '0 1', '--target', '5.1', reject=True)
+            self.check_ranges(data, row * frames, 6, [(frames - 1, 1), (17, 2)],
+                              '--target', '5.1', '--assume-au-offset')
 
 
 if __name__ == '__main__':

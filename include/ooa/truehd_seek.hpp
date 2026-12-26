@@ -23,6 +23,11 @@ namespace ooa {
 // ABI 1.107 copies a custom target during construction. Use append/finish to build
 // an index during playback, or read_next to decode an immutable FBA stream
 // on demand. The caller owns byte storage and applies container edits.
+// Seek positions and checkpoint intervals are PCM frames at sample_rate().
+// Pass OOA_TRUEHD_RENDER_96K for 96 kHz speaker output (ABI 1.111) or
+// OOA_TRUEHD_FOURTH_96K for fourth-presentation signals (ABI 1.110).
+// Include the selected Evolution clock in both the speaker capability
+// query and config.required_flags when the encoder's convention is known.
 class TruehdSeekIndex {
     using Reader = std::unique_ptr<ooa_truehd_reader, decltype(ooa_api_v1::truehd_destroy)>;
     struct Checkpoint {

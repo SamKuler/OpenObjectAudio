@@ -67,7 +67,10 @@ ABI 1.43 起，`ooa_c_dts input.dts mix 0` 按第一个节目的[多资产混音
 
 - `signals`（默认）读取第四呈现的原始信号。示例通过 `OOA_CAP_TRUEHD_DECODE` 查询 ABI 1.110 引入的 `OOA_TRUEHD_FOURTH_96K`。支持时可读取 48 和 96 kHz，旧库沿用 48 kHz。
 - `base` 读取兼容呈现 2，允许复制低阶音频。示例独立查询 `OOA_TRUEHD_NATIVE_RATES`，支持时可读取 44.1 和 48 kHz 及各自的两倍、四倍采样率。
-- `7.1.4` 和 `binaural` 仅渲染 48 kHz 第四呈现，需要对应的扬声器或双耳后端。双耳统计补偿滤波延迟并截去节目结束后的余响。对于已确认将零外层偏移省略的编码器，可在渲染选项后传入 `--assume-au-offset`。
+- `7.1.4` 将第四呈现渲染到 12 路扬声器。示例单独向 `OOA_CAP_TRUEHD_RENDER` 查询 `OOA_TRUEHD_RENDER_96K`（ABI 1.111）。支持时启用 48 和 96 kHz，旧库沿用 48 kHz。96 kHz 下，OAMD 内部偏移、块偏移和渐变按 48 kHz 时基换算。示例采用默认时序，要求 Evolution 外层偏移为零且省略覆盖时长。
+- `binaural` 仅渲染 48 kHz 第四呈现。双耳统计补偿滤波延迟并截去节目结束后的余响。
+
+对于已确认将零外层偏移省略的编码器，可在渲染选项后传入 `--assume-au-offset`。
 
 MKV、MP4 选轨示例见 [TrueHD 文件工具](../docs/formats/truehd.md#文件工具与容器)。
 

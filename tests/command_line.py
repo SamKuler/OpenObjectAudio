@@ -99,6 +99,8 @@ class CommandLine(unittest.TestCase):
         self.assertTrue(Path(caps["library_path"]).is_file())
         self.assertTrue(caps["features"]["truehd_decode"])
         self.assertEqual(caps["truehd_fourth_rates"], [48000, 96000] if caps["abi_minor"] >= 110 else [48000])
+        speaker_rates = [48000, 96000] if caps["abi_minor"] >= 111 else [48000]
+        self.assertEqual(caps["truehd_speaker_rates"], speaker_rates if caps["features"]["truehd_render"] else [])
         self.assertIs(caps["truehd_binaural_head_poses"],
                       caps["abi_minor"] >= 106 and caps["features"]["truehd_binaural"])
         direct = caps["features"]["ac4_direct_objects"]

@@ -95,6 +95,7 @@ struct Options {
     int64_t from_sample{std::numeric_limits<int64_t>::min()}, to_sample{std::numeric_limits<int64_t>::max()};
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
+    uint32_t evolution_clock{};
     ooa::dts::UhdTrackType uhd_type{ooa::dts::UhdTrackType::automatic};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     uint32_t adm_xml{};
@@ -107,9 +108,12 @@ struct Options {
 void usage() {
     std::cout << "ooa capabilities [--library-path]\n"
                  "ooa render TrueHD.thd|INPUT.mkv|INPUT.mp4 [--stream N] (--target LAYOUT | --layout-file FILE.json) "
-                 "[--assume-au-offset] --output FILE.wav [--overwrite]\n"
+                 "[--assume-au-offset] [--evolution-clock pcm|metadata-48k] --output FILE.wav [--overwrite]\n"
                  "TrueHD decode --base selects presentation 2, --scene exports presentation 3 signals.\n"
                  "--assume-au-offset treats omitted TrueHD outer offsets as zero for known encoders.\n"
+                 "For a known TrueHD speaker-rendering source, --evolution-clock interprets outer offsets and\n"
+                 "durations in PCM samples or 48 kHz ticks. At 96 kHz the default accepts only zero offsets\n"
+                 "and no explicit duration. OAMD updates and ramps always use 48 kHz ticks.\n"
                  "ooa tracks INPUT\n"
                  "ooa programmes INPUT [--stream N]\n"
 #ifdef OOA_CLI_DTS
@@ -389,7 +393,9 @@ Options parse(int argc, char **argv) {
     if (decode) flags.add_options()("scene", po::bool_switch(&o.scene), "reconstruct complete scene");
     if (render)
         flags.add_options()("assume-au-offset", po::bool_switch(&o.assume_au_offset),
-                            "allow omitted zero outer offset in TrueHD")("target", po::value(&o.target), "target layout")(
+                            "allow omitted zero outer offset in TrueHD")(
+            "evolution-clock", po::value<std::string>(), "TrueHD outer timing for known encoders")(
+            "target", po::value(&o.target), "target layout")(
             "layout-file", po::value(&o.layout_file), "custom JOC or TrueHD speaker layout in JSON")(
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
             "adm-cartesian", po::value<std::string>(), "routing for ADM Cartesian Objects and DirectSpeakers")(
@@ -659,6 +665,14 @@ Options parse(int argc, char **argv) {
     if (render && vars.count("target") == vars.count("layout-file"))
         throw po::error("render requires exactly one of --target or --layout-file");
     if (vars.count("target") && !targets.contains(o.target)) throw po::error("unknown target layout");
+    if (vars.count("evolution-clock")) {
+        if (o.target == "binaural" || o.base)
+            throw po::error("--evolution-clock requires TrueHD speaker rendering");
+        const auto &clock = vars["evolution-clock"].as<std::string>();
+        if (clock == "pcm") o.evolution_clock = OOA_TRUEHD_EVOLUTION_PCM;
+        else if (clock == "metadata-48k") o.evolution_clock = OOA_TRUEHD_EVOLUTION_48K;
+        else throw po::error("--evolution-clock expects pcm or metadata-48k");
+    }
     if (o.dts.adapt_bed && o.target == "binaural")
         throw po::error("--adapt-bed requires a speaker target");
     if (vars.count("binaural-filters") && (o.target != "binaural" || o.binaural_filters.empty()))
@@ -1131,9 +1145,11 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
             supported_truehd = render_profiles(api, i);
         }
     }
-    json::array rates, fourth_rates;
-    for (const int rate : truehd_fourth_rates)
+    json::array rates, fourth_rates, speaker_rates;
+    for (const int rate : truehd_fourth_rates) {
         if (truehd_fourth_rate_supported(api, rate)) fourth_rates.emplace_back(rate);
+        if (truehd_speaker_rate_supported(api, rate)) speaker_rates.emplace_back(rate);
+    }
     for (const int rate : truehd_rates)
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     const bool uhd = features.at("dts_uhd_objects").as_bool();
@@ -1144,6 +1160,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"truehd_fourth_rates", std::move(fourth_rates)},
+                     {"truehd_speaker_rates", std::move(speaker_rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
                      {"psr_5_1", api.abi_minor >= psr_5_1.abi_minor && scene},
                      {"psr_auto", api.abi_minor >= psr_auto.abi_minor && scene},
@@ -1694,10 +1711,14 @@ void reject_dts_options(const DtsOptions &options) {
     if (!options.branch_path.empty()) throw po::error("--branch-path requires a .dtshd file");
     if (options.adapt_bed) throw po::error("--adapt-bed requires a DTS track");
 }
+void reject_truehd_timing(const Options &options) {
+    if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
+    if (options.evolution_clock) throw po::error("--evolution-clock requires TrueHD speaker rendering");
+}
 int run_iamf(const Options &options) {
     reject_dts_options(options.dts);
     if (options.segment) throw po::error("--segment applies to Matroska TrueHD tracks");
-    if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
+    reject_truehd_timing(options);
     if (options.programme_text) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an IAMF file");
     if (options.base || options.native_profile)
@@ -1753,7 +1774,8 @@ int run_dts_scene(const ooa_api_v1 &api, Options &options, const DtsMovie *movie
     if ((!movie && !container && options.stream.value_or(0)) || options.programme_text || options.presentation || options.segment ||
         !options.complementary.empty())
         throw po::error("use --stream for DTS tracks (0 for raw input) and DTS-specific options for presentations");
-    if (options.base || options.native_profile || options.assume_au_offset)
+    reject_truehd_timing(options);
+    if (options.base || options.native_profile)
         throw po::error("DTS scenes use the scene renderer without native OAMD options");
     const auto *track = movie ? &dts_track(*movie, options.stream) : nullptr;
     if (track && track->full_channel && !options.dts.ace) options.dts.ace.emplace();
@@ -2096,6 +2118,7 @@ int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource sourc
         config.native_profile = options.native_profile.value_or(0);
         config.binaural_filters = options.binaural_filters.empty() ? nullptr : options.binaural_filters.c_str();
         config.assume_au_offset = options.assume_au_offset;
+        config.required_flags = options.evolution_clock;
     }
     truehd_consume(api, {options.command, options.input, options.output, options.target, options.layout_file,
                          options.stream, options.segment, options.overwrite, config}, source);
@@ -2199,7 +2222,7 @@ int ooa_files_main(int argc, char **argv) {
             if (options.segment && source != TruehdSource::container)
                 throw po::error("--segment applies to Matroska TrueHD tracks");
             if (source != TruehdSource::other) return run_truehd(api, options, source);
-            if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
+            reject_truehd_timing(options);
         }
         if (adm_requested || (!options.input.empty() && adm_wave(options.input))) return run_adm(api, options);
         if (!options.complementary.empty()) throw po::error("--complementary applies to ADM input");

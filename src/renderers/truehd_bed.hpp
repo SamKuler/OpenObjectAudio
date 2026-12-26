@@ -5,7 +5,7 @@
 
 namespace ooa::detail {
 // Preserve the 7.1.4 roles when handing a decoded AU to the headphone filters.
-inline RenderedAudio truehd_bed(const TruehdRenderResult& block, const SpeakerLayout& layout) {
+inline RenderedAudio truehd_bed(const auto& block, const SpeakerLayout& layout) {
     RenderedAudio bed{{block.epoch, 48000, static_cast<std::int64_t>(block.output_sample), block.frames, {}},
                       layout, {}};
     bed.planes.reserve(block.channels);

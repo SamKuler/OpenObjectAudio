@@ -7,7 +7,8 @@ import tempfile
 import unittest
 
 from cli_tests import ebml, matroska_tracks, mkv_audio
-from truehd_containers import access_units, audible, clock, cut, edit_list, matroska, mp4, segmented_track
+from truehd_containers import (access_units, audible, clock, cut, edit_list, fourth_96k_cases,
+                               matroska, mp4, segmented_track)
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_fragmented import fragment, initialization, retimed, split_fragments
@@ -32,6 +33,20 @@ class ContainerSeekTests(SeekCase):
             with self.subTest(mode=mode, value=value):
                 self.check_ranges(data, audible(pcm, spans, 4 * channels), channels, ranges, mode, value,
                                   *selection, '--interval', '80', '--max-checkpoints', '12')
+
+    def test_render_96k_edits(self):
+        # The only OAMD update precedes the edited timeline. Recover the
+        # assignment for the final partial AU and the repeated MP4 range.
+        extra = evolution(points('L', 'R', lfe=True, snap=True), 0)
+        for name, data, signals, scale in fourth_96k_cases(extra=extra):
+            if scale is None:
+                continue
+            with self.subTest(container=name):
+                pcm = b''.join(struct.pack('<6f', a / 2**23, b / 2**23, 0, low / 2**23, 0, 0)
+                               for low, a, b in signals)
+                cuts = [(len(signals) - 1, 1), (61, 48), (0, len(signals)), (61, 48)]
+                stats = self.check_ranges(data, pcm, 6, cuts, '--target', '5.1', '--interval', '80')
+                self.assertEqual(stats['sample_rate'], 96000)
 
     def test_laced_blocks(self):
         # Opposite cuts on adjacent Blocks remove [72, 216). A repeated

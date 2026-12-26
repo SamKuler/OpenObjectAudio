@@ -17,7 +17,7 @@ from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
 from truehd_fourth import THREE, evolution, fourth
 from truehd_probe import MIXED, SMPTE_TIMESTAMP
-from truehd_render import FRAME_BYTES_51, RenderCase, points, timeline
+from truehd_render import FRAME_BYTES_51, RAMP_64, RenderCase, points, timeline
 from truehd_render_clock import levels, stream
 from truehd_render_isf import EXPANDED, mixed_stimulus
 
@@ -227,6 +227,79 @@ class TruehdCliTests(RenderCase):
                 self.check_wave(rows, 3, pcm, 96000)
                 self.assertEqual(rows[-1]['exported_edit_silence'], 6 if clock_rate == 90000 else 0)
                 self.invoke('render', src, '--target', '5.1', '--overwrite', error=True)
+
+    def test_speakers_96k(self):
+        # Unit-gain snaps put the two objects at +45 and -45 degrees.
+        # The custom target swaps them and puts LFE between them.
+        extra = evolution(points('L', 'R', lfe=True, snap=True), 0)
+        speakers = [{'id': 19, 'azimuth': -45, 'elevation': 0}, {'role': 'LFE'},
+                    {'id': 7, 'azimuth': 45, 'elevation': 0}]
+        layout = self.source('room.json', json.dumps({'speakers': speakers}).encode())
+        for name, data, samples, clock_rate in fourth_96k_cases(extra=extra):
+            with self.subTest(container=name):
+                src = self.source(name, data)
+                rows = self.invoke('render', src, '--target', '5.1', '--overwrite')
+                self.assertEqual((rows[0]['sample_rate'], rows[0]['presentation'], rows[1]['delay_samples']),
+                                 (96000, 3, 0))
+                self.assertEqual(rows[-1]['exported_edit_silence'], 6 if clock_rate == 90000 else 0)
+                pcm = b''.join(struct.pack('<6f', left/2**23, right/2**23, 0, lfe/2**23, 0, 0)
+                               for lfe, left, right in samples)
+                self.check_wave(rows, 6, pcm, 96000)
+                rows = self.invoke('render', src, '--layout-file', layout, '--overwrite')
+                self.assertEqual(rows[0]['native_profile'], 6)
+                self.assertEqual([s['custom_id'] for s in rows[1]['channel_order']], [19, 0, 7])
+                pcm = b''.join(struct.pack('<3f', right/2**23, lfe/2**23, left/2**23)
+                               for lfe, left, right in samples)
+                self.check_wave(rows, 3, pcm, 96000)
+
+    def test_speaker_ramp_96k(self):
+        # Inner OAMD offset 16 and ramp 64 always use 48 kHz ticks.
+        # The outer offset adds 7 or 14 PCM samples to that onset.
+        payload = points('L', snap=True, timing='0101' + RAMP_64[2:])
+        for clock, offset, onset in ((None, 0, 32), ('pcm', 7, 39), ('metadata-48k', 7, 46)):
+            with self.subTest(clock=clock):
+                cases = fourth_96k_cases(extra=evolution(payload, offset))
+                options = ('--target', '5.1', '--overwrite')
+                if clock:
+                    options += ('--evolution-clock', clock)
+                name, data, samples, _ = next(cases)
+                rows = self.invoke('render', self.source(name, data), *options)
+                self.assertEqual(rows[0].get('evolution_clock'), clock)
+                raw = wav_payload(self.wav)
+                self.compare(raw, [(left / 2**23 * min(1, max(0, i - onset + 1) / 129), 0, 0, 0, 0, 0)
+                                   for i, (_, left, _) in enumerate(samples)])
+                # Both MP4 variants return to the middle of the ramp after
+                # playing the final AU. The MKV starts inside the initial silence.
+                for name, data, _, clock_rate in cases:
+                    rows = self.invoke('render', self.source(name, data), *options)
+                    spans = [(16, 104), 6, (176, 223), (64, 92)] if clock_rate == 90000 else [(12, 144)]
+                    self.check_wave(rows, 6, audible(raw, spans, FRAME_BYTES_51), 96000)
+
+    def test_evolution_duration(self):
+        # The duration ends exactly at the AU boundary. The other clock
+        # leaves a gap or extends beyond the final AU at 96 kHz.
+        layout = self.source('left.json', b'{"speakers":[{"id":7,"azimuth":45,"elevation":0}]}')
+        for clock, factor in (('pcm', 1), ('metadata-48k', 2)):
+            for code, rate, samples in ((0, 48000, 40), (1, 96000, 80)):
+                with self.subTest(rate=rate, clock=clock):
+                    scale = factor if code else 1
+                    extra = evolution(points('L', snap=True), 7, duration=samples // scale - 7)
+                    unit = fourth(THREE, 0, rate=code, values=(64, -96, 32), steps=(14,) * 3, extra=extra)
+                    src = self.source('duration.thd', unit)
+                    opts = ('--layout-file', layout, '--overwrite', '--evolution-clock')
+                    rows = self.invoke('render', src, *opts, clock)
+                    first = 7 * scale
+                    expected = bytes(4 * first) + struct.pack('<f', -96/512) * (samples - first)
+                    self.check_wave(rows, 1, expected, rate)
+                    if code:
+                        other = 'pcm' if factor == 2 else 'metadata-48k'
+                        self.invoke('render', src, *opts, other, error=True)
+
+    @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
+    def test_binaural_requires_48k(self):
+        extra = evolution(points('L', snap=True), 0)
+        src = self.source('high.thd', fourth(THREE, 0, rate=1, extra=extra))
+        self.invoke('render', src, '--target', 'binaural', error=True)
 
     def test_edit_list_and_explicit_segment(self):
         movie = self.source('cuts.mp4', mp4((self.units, 48000, None, 84),
@@ -538,12 +611,14 @@ class TruehdCliTests(RenderCase):
 
     def test_assume_au_offset(self):
         extra = evolution(points('L', snap=True), None)
-        unit = fourth(THREE, 0, values=(64, -96, 32), steps=(14,) * 3, extra=extra)
-        raw = self.source('untimed.thd', unit)
-        self.invoke('render', raw, '--target', '5.1', error=True)
-        rows = self.invoke('render', raw, '--target', '5.1', '--assume-au-offset')
-        self.assertTrue(rows[0]['assume_au_offset'])
-        self.check_wave(rows, 6, struct.pack('<6f', -96/512, 0, 0, 0, 0, 0) * 40)
+        for code, rate, size in ((0, 48000, 40), (1, 96000, 80)):
+            with self.subTest(rate=rate):
+                unit = fourth(THREE, 0, rate=code, values=(64, -96, 32), steps=(14,) * 3, extra=extra)
+                raw = self.source('untimed.thd', unit)
+                self.invoke('render', raw, '--target', '5.1', '--overwrite', error=True)
+                rows = self.invoke('render', raw, '--target', '5.1', '--assume-au-offset', '--overwrite')
+                self.assertTrue(rows[0]['assume_au_offset'])
+                self.check_wave(rows, 6, struct.pack('<6f', -96/512, 0, 0, 0, 0, 0) * size, rate)
 
     @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
     def test_binaural_replays(self):

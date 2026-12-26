@@ -2440,6 +2440,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertEqual(local["unrecognized_features"], names[names.index("dts_decode"):])
         self.assertTrue(local["features"]["truehd_decode"])
         self.assertEqual(local["truehd_fourth_rates"], [48000])
+        self.assertEqual(local["truehd_speaker_rates"], [])
         self.assertFalse(local["features"]["dts_decode"])
         self.assertFalse(local["features"]["dts_fixed_heights"])
         self.assertFalse(local["features"]["dts_uhd_objects"])

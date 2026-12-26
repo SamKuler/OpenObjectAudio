@@ -77,21 +77,33 @@ library.dts_branch("collection.dtshd", layout="5.1", profile="native_core_v1",
 | 参数 | 用法 |
 | --- | --- |
 | `presentation` | 兼容呈现用 `"two"`、`"six"`、`"eight"`。省略布局时默认 `"auto"`。四子流输入须明确选择呈现，原始第四呈现用 `"fourth"`。 |
-| `native_rates` | 默认 `False`，只接收 48 kHz。输出源信号时设为 `True`，兼容呈现接收 44.1、48、88.2、96、176.4、192 kHz，第四呈现接收 48、96 kHz（ABI 1.110）。 |
-| `layout` | 留空输出源信号。传入 `"5.1"`、`"7.1.4"`、`"9.1.6"` 等[原生布局](formats/truehd.md#第四呈现渲染)或 `"binaural"` 时默认选择第四呈现，需要渲染后端。 |
+| `native_rates` | 默认 `False`，只接收 48 kHz。设为 `True` 时，兼容呈现接收 44.1、48、88.2、96、176.4、192 kHz。第四呈现接收 48、96 kHz，源信号要求 ABI 1.110，扬声器渲染要求 ABI 1.111。 |
+| `evolution_clock` | 默认 `None`。仅在扬声器输出并启用 `native_rates=True` 时，可按已知来源选择 `"pcm"` 或 `"metadata-48k"` 解释外层偏移和覆盖时长。 |
+| `layout` | 留空输出源信号。传入 `"5.1"`、`"7.1.4"` 等[原生布局](formats/truehd.md#第四呈现渲染)、自定义扬声器序列或 `"binaural"` 时默认选择第四呈现，需要对应的渲染后端。双耳限 48 kHz，与 `native_rates=True` 同用会抛出 `ValueError`。 |
 | `native_profile` | 选择原生算法，例如 `"ooa-room-v1"`。省略时使用库默认值。`cold_start_first_target` 与 `assume_au_offset` 沿用 [C 读取器](HOST_API.md#truehd-的-c-接口)的约定。 |
 | `binaural_filters`、`cloneable` | 双耳滤波器名称见 `library.binaural_filters()`。需要快照时启用 `cloneable=True`。 |
 | `epoch` | 初始时间线编号，默认 0。重置或进入下一个连续区间时递增。 |
 
 ```python
-def read_fba(library, path, write_pcm, *, native_rates=False):
+def read_fba(library, path, write_pcm, *, layout=None, native_rates=False):
     with open(path, "rb") as source, library.truehd_reader(
-            presentation="fourth", native_rates=native_rates) as reader:
+            presentation="fourth", layout=layout, native_rates=native_rates) as reader:
         for block in reader.decode(iter(lambda: source.read(65536), b"")):
             write_pcm(block.planes, block.sample_rate)
 ```
 
-读取 96 kHz 第四呈现时，先确认 `96000 in library.capability_report()["truehd_fourth_rates"]`，再调用 `read_fba(library, path, write_pcm, native_rates=True)`。输出保持源采样率，每个 AU 在 48 kHz 下最多 40 帧，在 96 kHz 下最多 80 帧。旧库上显式请求第四呈现的扩展采样率时，创建读取器会抛出 `ooa.CapabilityError`。扬声器和双耳渲染仍限 48 kHz，`native_rates=True` 与 `layout` 同用会抛出 `ValueError`。
+读取 96 kHz 第四呈现时，按输出方式检查 `report = library.capability_report()`。
+
+- 源信号要求 `96000 in report["truehd_fourth_rates"]`，调用 `read_fba(library, path, write_pcm, native_rates=True)`。
+- 扬声器输出要求 `96000 in report["truehd_speaker_rates"]`，调用 `read_fba(library, path, write_pcm, layout="7.1.4", native_rates=True)`。也可传入自定义扬声器序列。
+
+两种输出均保持源采样率，每个 AU 在 48 kHz 下最多 40 帧，在 96 kHz 下最多 80 帧。显式请求库未提供的扩展采样率时，创建读取器会抛出 `ooa.CapabilityError`。
+
+96 kHz 扬声器渲染按 48 kHz 时基解释 OAMD 内部偏移、块偏移因子和渐变长度。设 AU 首个输出采样为 $U$，换算后的外层偏移为 $E$，内层偏移为 $s$，块偏移因子为 $b$，渐变长度为 $r$。更新在 $U + E + 2(s + 32b)$ 生效，渐变长度为 $D = 2r$ 个输出采样。从起点算起，第 $j$ 个采样的插值比例为 $(j+1)/(D+1)$，其中 $0 \le j \le D$。例如外层偏移为零、内层偏移 16、块因子 1、渐变长度 64 时，更新从 $U+96$ 开始，至 $U+224$ 到达目标。
+
+96 kHz 默认要求 Evolution 外层偏移为零且省略覆盖时长。已知编码器采用的时基时，可用 `library.truehd_reader(layout="5.1", native_rates=True, evolution_clock="pcm")` 将外层偏移和覆盖时长直接按 PCM 采样数解释。指定 `"metadata-48k"` 会把这两个值乘以 2。比如外层偏移原码为 8，两种模式分别给出 $E=8$ 和 $E=16$。封装按所选组合查询能力。48 kHz 下两种时基相同。
+
+对于已确认省略零外层偏移的编码器，可另行指定 `assume_au_offset=True`。显式覆盖区间的衔接和流尾检查见[第四呈现渲染](formats/truehd.md#显式覆盖区间)。
 
 `decode(chunks)` 在输入迭代结束后排空。手动模式用 `push(data)` 取得已消费字节数与一个块或 `None`，按消费量继续提交余下字节。文件结束后反复调用 `finish()` 直到 `ooa.END`。`clone(epoch)` 复制当前解码历史和迭代器正在消费的块的余下输入，后续数据由宿主另行提供。`reset()` 清除旧时间线与错误。
 
@@ -199,7 +211,12 @@ def play_segments(library, init, segments, write_pcm):
 | 1.108 | `mpegh_fd_bed_downmix` |
 | 1.109 | [`ac4_ajoc_slots`、`ac4_direct_slots`](#ac-4-信号槽位) |
 
-`library.capability_report()["truehd_fourth_rates"]` 列出[第四呈现源信号](#truehd-解码与渲染)的采样率，单位为 Hz。缺少 TrueHD 解码器时为 `[]`，支持基础解码时为 `[48000]`。ABI 1.110 起，封装在 `truehd_decode` 查询上单独指定 `OOA_TRUEHD_FOURTH_96K`，支持时返回 `[48000, 96000]`。能力编号保持不变。
+`library.capability_report()` 分别列出[第四呈现](#truehd-解码与渲染)源信号和扬声器的采样率，单位为 Hz。缺少对应后端时为 `[]`，仅提供基础能力时为 `[48000]`，扩展查询成功且可用时为 `[48000, 96000]`。
+
+| 字段 | 输出 | 独立扩展查询 |
+| --- | --- | --- |
+| `truehd_fourth_rates` | 源信号 | ABI 1.110 起，`truehd_decode` 配合 `OOA_TRUEHD_FOURTH_96K` |
+| `truehd_speaker_rates` | 扬声器 | ABI 1.111 起，`truehd_render` 配合 `OOA_TRUEHD_RENDER_96K` |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。本地文件的跳转与索引见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
