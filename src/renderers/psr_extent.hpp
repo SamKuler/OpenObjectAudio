@@ -305,11 +305,15 @@ struct LaneAccumulator : PowerSum<T> {
 
     // Preserve the scalar search and hint order when the rays straddle an edge.
     [[gnu::noinline]] void separate(std::optional<PsrLayout> layout, Ray<T> p, T weight, RayHint* hint) noexcept {
+        // Transpose once on each side of the scalar loop. Updating a
+        // variable lane in place can spill every channel on each ray.
+        std::array<Accumulator, lanes<T>> sums;
+        for (unsigned i = 0; i < lanes<T>; ++i) sums[i] = lane(i);
+        for (unsigned i = 0; i < lanes<T>; ++i)
+            sums[i].add(layout, {p.x[i], p.y[i], p.z[i]}, weight[i], hint);
         for (unsigned i = 0; i < lanes<T>; ++i) {
-            auto sum = lane(i);
-            sum.add(layout, {p.x[i], p.y[i], p.z[i]}, weight[i], hint);
-            for (unsigned k = 0; k < power.size(); ++k) power[k][i] = sum.power[k];
-            total[i] = sum.total;
+            for (unsigned k = 0; k < power.size(); ++k) power[k][i] = sums[i].power[k];
+            total[i] = sums[i].total;
         }
     }
 
