@@ -654,11 +654,19 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 
 ## 原生 DTS-HD HRA
 
-选择 `ooa streams decode dts-hra`、C 接口 `OOA_DTS_NATIVE_HRA_V1` 或 Python `native_hra_v1` 可从 44.1 或 48 kHz Core 恢复具名声道床。单独内嵌 XXCH 时，声道映射由 Core 和 XXCH 头给出。使用 ExSS 时限子流 0 的单个活动资产，首帧提供静态映射，后续 AU 可继承。组件掩码、采样率、帧长及扬声器组须与实际解码相符。切换组件、扬声器位置或 AU 时长时须重置读取器。
+选择 `ooa streams decode dts-hra`、C 接口 `OOA_DTS_NATIVE_HRA_V1` 或 Python `native_hra_v1` 可恢复具名声道床。单独内嵌 XXCH 时，声道映射由 Core 和 XXCH 头给出。使用 ExSS 时限子流 0 的单个活动资产，首帧提供静态映射，后续 AU 可继承。组件掩码、采样率、帧长及扬声器组须与实际解码相符。切换组件、扬声器位置或 AU 时长时须重置读取器。
+
+| 编码组件 | Core 采样率（kHz） | PCM 时钟 |
+| --- | --- | --- |
+| 内嵌 XXCH，无 ExSS | 8、11.025、12、16、22.05、24、32、44.1、48 | 同 Core |
+| 带 ExSS 的 XBR、XXCH，省略 X96 | 8、12、16、22.05、24、32、44.1、48 | 同 Core |
+| 含 X96 的组合 | 44.1、48 | 88.2、96 kHz |
+
+表中列出 OOA 解码器对编码组件的支持范围。商用设备和发行规格可另有限制。[XBR 的低带修正](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=68)与 XXCH 沿用 Core 的 32 带合成。按[表 7-3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=98)及[表 7-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)，ExSS 参考时钟为 32、44.1 或 48 kHz，资产采样率由单独的索引给出。8 kHz 的 512 个样本占 32 kHz 时钟的 2,048 个刻度。11.025 kHz 只有 Core 采样率编码。扬声器区间导出按实际 PCM 时钟定位，双耳限 48 kHz。
 
 [ETSI TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282) 的六种 XXCH 组合对应以下解码路径。编号为 MP4 `ddts` 的 `StreamConstruction`，裸流直接按组件识别。
 
-| XXCH 位置 | 无附加修正 | 加 XBR，44.1 或 48 kHz | 加 X96，88.2 或 96 kHz |
+| XXCH 位置 | 无附加修正 | 加 XBR，Core 时钟 | 加 X96，88.2 或 96 kHz |
 | --- | --- | --- | --- |
 | 内嵌于 Core | 3 | 8，修正全部全频声道 | 12 |
 | 外置于 ExSS | 5 | 9，只修正 Core 全频声道 | 13 |
@@ -1113,13 +1121,13 @@ python3 -B tests/streams_tracks.py build/ooa_streams "$work/vectors" --ffmpeg /p
 
 ### ES、96/24 和 HRA 逐声道对照
 
-[扩展层测试](../../tests/dts_xxch_reference_extensions.py)按 [TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282)生成构造 2 至 13 的裸流。44.1 和 48 kHz 两种 Core 时钟各验 15 条流，其中三种带 XCh 的构造分别开启和关闭 ES 矩阵。每条流包含四个连续 AU。各全频声道的脉冲到达时间不同，低频使用独立的正负脉冲。测试逐路核对 5.1、6.1、7.1 的扬声器身份、采样率、帧数和 PCM。
+[扩展层测试](../../tests/dts_xxch_reference_extensions.py)按 [TS 102 114 表 E-2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282)生成构造 2 至 13 的裸流。44.1 和 48 kHz 各验 15 条，8、12、16、22.05、24、32 kHz 各验 9 条，11.025 kHz 验 3 条。共 87 条，每条含四个连续 AU，带 XCh 的构造分别开启和关闭 ES 矩阵。各全频声道的脉冲到达时间不同，低频使用独立的正负脉冲。测试逐路核对 5.1、6.1、7.1 的扬声器身份、采样率、帧数和 PCM。
 
 | 对照 | 实测范围与结果 |
 | --- | --- |
-| FFmpeg 9.1 独立进程 | 核对 WAVE 掩码 `0x60f`、`0x70f`、`0x63f` 后按声道重排。606,208 个定点样本逐样本一致。构造 2 的 8,192 个 LFE 样本单独对照浮点路径，最大绝对差 0.999 个 Q23 单位 |
-| 逐路重编码 | 每个全频声道的目标子带值另编码为单声道 Core 或内嵌 X96，由原生合成器解出后独立计算逆混。528,384 个声道样本逐样本一致 |
-| XXCH 后环绕拆组 | 构造 3、5、8、9、12、13 将 Lsr、Rsr 分组并逐 AU 交换传输顺序，262,144 个样本与合组输出逐样本一致。FFmpeg 9.1 对这些拆组输入只交付六路，八路外部对照限合组输入 |
+| FFmpeg 9.1 独立进程 | 核对 WAVE 掩码 `0x60f`、`0x70f`、`0x63f` 后按声道重排。1,433,600 个定点样本逐样本一致。构造 2 的 36,864 个 LFE 样本单独对照浮点路径，最大绝对差 0.999 个 Q23 单位 |
+| 逐路重编码 | 每个全频声道的目标子带值另编码为单声道 Core 或内嵌 X96，由原生合成器解出后独立计算逆混。1,267,712 个声道样本逐样本一致 |
+| XXCH 后环绕拆组 | 构造 3、5、8、9、12、13 将 Lsr、Rsr 分组并逐 AU 交换传输顺序，671,744 个样本与合组输出逐样本一致。FFmpeg 9.1 对这些拆组输入只交付六路，八路外部对照限合组输入 |
 
 按附录 D.1.1、D.2.1 和 D.2.2，尺度索引 46 对应 144544。量化分配为 2 时，Core 的步长为 1，XBR 为 1/2。在子带 1 上用两倍码值的 XBR 脉冲交替叠加和抵消 Core 脉冲。构造 8 的 XBR 覆盖两路内嵌后环绕，构造 9 的 XBR 只修正 Core 的五路全频声道。X96 在各路子带 32 单独激励。ES 按等功率系数扣除后中置，XXCH 的两个交叉下混系数分别为 +1 和 −1。表中各项覆盖同一批信号，单声道对照与多声道路径共用合成滤波器。
 
@@ -1145,7 +1153,7 @@ python3 -B tests/dts_xxch_reference_extensions.py build-core/ooa_streams --ffmpe
 
 [X96](../../tests/dts_x96_tests.cpp) 和 [XXCH](../../tests/dts_xxch_sets_tests.cpp) 的 44.1 与 48 kHz 系列测试使用相同的非静音码字，覆盖时钟继承和重置。12 对自写码流通过 15 条解码路径对照 FFmpeg 9.1 定点输出，604,160 个 Q23 比对点相同。[LFF=1](../../tests/dts_core_lfe_tests.cpp) 单独对照浮点输出，26 份码流的 92,160 个低频样本最大绝对差为 2.53 个 Q23 单位。零分配子带按随机分布验证，归一化 RMS 实测 0.2900，外部输出 0.2884，均匀分布理论值约 0.2887。
 
-[libdcaenc 对照](../../tests/dts_core_reference.py)预先计算 M、S，并分别以 AMODE 2、3 编码。32、44.1、48 kHz 各选两种合成滤波器，按 512 点延迟对齐原始信号，逐路信噪比均超过 40 dB。结束调用交付的尾音与显式补送一个静音窗口逐样本一致。按测试时序拼接两种模式的原始 AU，输出与固定 AMODE 2、切换 SUMF 的对照相同。以上验证覆盖 Core。带非零 XBR、X96 修正的和差编码仍需独立的 HRA 编码样本。
+[libdcaenc 对照](../../tests/dts_core_reference.py)预先计算 M、S，并分别以 AMODE 2、3 编码。32、44.1、48 kHz 各选两种合成滤波器，按 512 点延迟对齐原始信号，逐路信噪比均超过 40 dB。结束调用交付的尾音与显式补送一个静音窗口逐样本一致。按测试时序拼接两种模式的原始 AU，输出与固定 AMODE 2、切换 SUMF 的对照相同。[原始 AMODE 3 与自写 XBR](dts-independent.md#原生和差-core-与自写-xbr)另验八种 ExSS 资产时钟。含和差及非零修正的完整独立编码样本仍待验证。
 
 [自写 XXCH 码流](../../tests/fixtures/dts_xxch.hpp)覆盖表 E-2 的六种组合。各取三个连续 AU，合组后环绕的 98,304 个 Q23 声道样本按扬声器身份重排后与 FFmpeg 9.1 定点输出逐样本一致。[分组测试](../../tests/dts_xxch_sets_tests.cpp)用等价合组信号与独立逆混公式验收两组的顺序、交换和级联。[联合编码测试](../../tests/dts_xxch_joint_tests.cpp)单独核对低带引用。[容器测试](../../tests/dts_hra_container.py)比较裸流、普通和分片 MP4、Matroska 的采样率、各声道 PCM、编辑与重复区间导出。
 

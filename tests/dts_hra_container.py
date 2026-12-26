@@ -170,6 +170,26 @@ class HraContainers(unittest.TestCase):
     def test_carriers_44100(self):
         self.check_carriers(44100, "44100-", 90000)
 
+    def test_baseband_clocks(self):
+        # A 512-sample AU spans 2,048 ExSS ticks at 8 kHz. At 11.025 kHz
+        # the only source of the XXCH clock is the enclosing Core.
+        for hz, layer in ((8000, "xbr"), (11025, "none"), (32000, "xbr")):
+            with self.subTest(rate=hz):
+                raw = self.work / "baseband.dts"
+                raw.write_bytes(b"".join(unit(i, 7, layer, hz, external=False, es=False) for i in range(3)))
+                self.inspect(raw, hz)
+                _, reference = self.decode("dts-hra", raw)
+                self.check_ranges(raw, hz, (), reference, 512)
+
+    def test_unsupported_x96_clock_preserves_compatible_core(self):
+        raw = self.work / "x96-64000.dts"
+        raw.write_bytes(unit(0, 7, "x96", 32000, external=True, es=False))
+        info, _ = self.decode("dts-core", raw)
+        self.assertEqual((info["sample_rate"], info["frames"]), (32000, 512))
+        result = subprocess.run([cli, "inspect", raw, OPTION], capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr.splitlines()[0])["status"], -4)  # OOA_UNSUPPORTED
+
     def test_combined_corrections(self):
         # Table E-2 has no construction number for XBR with X96. The
         # component mask determines the clock even with X96 in the Core.

@@ -11,13 +11,14 @@ import tempfile
 from dts_core_filter_reference import frame as mono32
 from dts_core_96_filter_reference import frame as mono64
 from dts_corpus import ALIASES, WAV_ORDER, protected
-from fixtures.dts_embedded import bits, multiplex
+from fixtures.dts_embedded import CLOCKS, RATE_FIELDS, bits, multiplex
 from streams_oracle import worker
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from verify_audio import FloatWave  # noqa: E402
 
 UNITS = 4
+SFREQ = {8000: 1, 16000: 2, 32000: 3, 11025: 6, 22050: 7, 44100: 8, 12000: 11, 24000: 12, 48000: 13}
 PRIMARY = (0, 1, 2, 3, 4)  # C, L, R, left and right surround, in coded order
 LAYOUTS = {
     5: ('FC', 'FL', 'FR', 'Ls', 'Rs'),
@@ -181,7 +182,7 @@ def unit(au, count, layer, rate, *, external, es, split=False, wide=True,
     elif count == 5 and not external and high:
         tail, ext_id, mask, high = high, 2, 5, b''
     main = bits((32, 0x7ffe8001), (7, 126), (7, 15), (14, 191 + len(tail)),
-                (6, 9), (4, 13 if rate == 48000 else 8), (5, 29), (5, 0),
+                (6, 9), (4, SFREQ[rate]), (5, 29), (5, 0),
                 (3, ext_id), (1, bool(tail)), (1, 0), (2, 2), (1, prediction), (1, 0), (4, 7),
                 (2, 0), (3, 5 if count == 6 and es else 6), (6, 0), (4, 1), (3, 4))
     core = byte_pack(main + coding(5) + low(PRIMARY, au), 192) + tail
@@ -195,12 +196,12 @@ def unit(au, count, layer, rate, *, external, es, split=False, wide=True,
             part = component + bytes(-len(component) % 4)
             sizes += bits((12 if flag == 128 else 14, len(part) - 1))
             payload += part
-    code = (12 if rate == 48000 else 6) + ('x96' in layer)
+    code, clock = RATE_FIELDS[rate * (2 if 'x96' in layer else 1)]
     groups = {5: 0x0f, 6: 0x1f, 7: 0x84b}[count]
     descriptor = bits((3, 0), (5, 23), (4, code), (8, count), (1, 1), (1, 0))
     descriptor += '0' * (count > 5) + bits((1, 1), (2, 2), (12, groups), (7, 0), (12, mask)) + sizes
     return core + bytes(-len(core) % 4) + multiplex([(descriptor, payload)], order=[0], masks=[1],
-                                                   links=[0], clock=2 if rate == 48000 else 1)
+                                                   links=[0], clock=clock, ticks=512 * CLOCKS[clock] // rate)
 
 
 def planes(raw, roles, frames):
@@ -390,12 +391,15 @@ def high_joins(tool, ffmpeg):
 
 
 def verify(tool, ffmpeg):
-    # Independently exercise each extension with both base clocks. The
-    # quantized symbols and synthesis filters are unchanged at 44.1 kHz.
+    # The symbols and the Core filter bank are independent of the clock.
     monos = {(ch, layer): mono(tool, ch, layer) for ch in range(7) for layer in ('none', 'xbr', 'x96')}
     full, fixed, filtered, peak, split_samples = 0, 0, 0, 0, 0
-    for rate in (44100, 48000):
+    for rate in SFREQ:
         for construction, (count, layer, external, mode) in CONSTRUCTIONS.items():
+            if layer == 'x96' and rate not in (44100, 48000):
+                continue
+            if rate == 11025 and (external or layer != 'none'):  # No Table 7-9 asset rate code.
+                continue
             factor = 2 if layer == 'x96' else 1
             frames = 512 * factor * UNITS
             coded = LAYOUTS[count]

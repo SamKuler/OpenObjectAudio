@@ -185,11 +185,12 @@ protected:
         const bool native_objects = Hd && input.presentation == OOA_DTS_NATIVE_HD_OBJECTS_V1;
         if constexpr (Hd) {
             if (channel_bed) {
-                if (core || es) {
-                    minor = dual ? 41 : es ? 19 : 18;
+                if (core || es || hra) {
+                    minor = dual ? 41 : hra ? 20 : es ? 19 : 18;
                     constexpr std::array rates{8000u, 11025u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u};
-                    if (std::ranges::find(rates, rate_) == rates.end())
-                        throw std::invalid_argument("invalid DTS Core sample rate");
+                    const bool doubled = hra && (rate_ == 88200 || rate_ == 96000);
+                    if (!doubled && std::ranges::find(rates, rate_) == rates.end())
+                        throw std::invalid_argument(hra ? "invalid DTS-HD HRA sample rate" : "invalid DTS Core sample rate");
                 } else if (x96) {
                     minor = 19;
                     if (rate_ != 88200 && rate_ != 96000)
@@ -211,10 +212,6 @@ protected:
                         throw std::invalid_argument(express ? "invalid DTS Express sample rate" :
                                                     automatic ? "invalid native DTS sample rate" :
                                                     mix ? "invalid DTS-HD mix sample rate" : "invalid DTS XLL sample rate");
-                } else {
-                    minor = 20;
-                    if (rate_ != 44100 && rate_ != 48000 && rate_ != 88200 && rate_ != 96000)
-                        throw std::invalid_argument("expected 44.1, 48, 88.2 or 96 kHz DTS-HD HRA output");
                 }
                 if (config.layout == OOA_BINAURAL && rate_ != 48000)
                     throw std::invalid_argument("binaural rendering takes 48 kHz");
@@ -659,8 +656,8 @@ public:
 // sample and byte origins of the first AU. ABI 1.18 native readers with clone
 // support resume alongside the renderer with zero decoder_preroll_frames,
 // including Core-backed XLL beds and fixed 7.1.4.
-// ABI 1.20 native HRA requires clones and uses the output clock (44.1 or
-// 48 kHz Core, doubled by X96). ABI 1.21 native Express snapshots include
+// ABI 1.20 native HRA requires clones and uses the output clock (Core
+// rate, or 88.2/96 kHz with X96). ABI 1.21 native Express snapshots include
 // tonal and residual tails. ABI 1.24 also retains explicit Express
 // presentation selection at every checkpoint. ABI 1.25 standalone XLL
 // snapshots include pending contributions. ABI 1.43 mix snapshots retain

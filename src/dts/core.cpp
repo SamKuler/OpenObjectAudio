@@ -202,8 +202,6 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     const bool core_asset = (frame.in_exss && asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::core)) ||
                             (asset.component_mask == 1 && !frame.extension_present);
     CoreExtensions external;
-    if ((hra || output_ == Output::x96) && frame.sample_rate != 44100 && frame.sample_rate != 48000)
-        throw std::string_view("unsupported_dts_extension_clock");
     if (use_external) {
         if (const auto error = configure_hd(unit, extension_layout_); !error.empty())
             return {.error = error, .failure = Failure::unsupported};
@@ -237,9 +235,13 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
         if (!frame.termination) hra_blocks_ = frame.blocks;
     }
     CoreExtension extension = CoreExtension::none;
-    if (output_ == Output::x96 || (hra && hra_uses_x96(asset)))
+    // XBR and XXCH share the Core filter bank (§§6.3, 6.5). Only
+    // X96 needs a supported doubled output clock, in either carrier.
+    if (output_ == Output::x96 || (hra && hra_uses_x96(asset))) {
+        if (frame.sample_rate != 44100 && frame.sample_rate != 48000)
+            throw std::string_view("unsupported_dts_extension_clock");
         extension = CoreExtension::x96;
-    else if (embedded_xxch) extension = CoreExtension::xxch;
+    } else if (embedded_xxch) extension = CoreExtension::xxch;
     else if (output_ == Output::es || ((bed || hra) && (asset.component_mask & 0x008)))
         extension = CoreExtension::xch;
     // The XLL difference uses the interpolated Core before the lossy

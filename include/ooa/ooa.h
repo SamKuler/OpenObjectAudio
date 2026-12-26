@@ -2397,9 +2397,10 @@ enum {
     OOA_DTS_NATIVE_96_24_V1 = 9,
     /* ABI 1.19. Requires XCh and reports OOA_DTS_ES. */
     OOA_DTS_NATIVE_ES_V1 = 10,
-    /* ABI 1.20. 44.1 or 48 kHz Core with embedded XXCH or supported ExSS
-       extensions. Returns a named bed at the Core rate or twice that
-       rate with X96 (OOA_DTS_HD_HRA). */
+    /* ABI 1.20. Named bed (OOA_DTS_HD_HRA) from supported extension
+       components. XXCH and XBR retain the Core rate. An ExSS asset
+       must signal that rate (no 11.025 kHz code). X96 requires a
+       44.1 or 48 kHz Core and doubles the output rate. */
     OOA_DTS_NATIVE_HRA_V1 = 11,
     /* ABI 1.21. Standalone ExSS 0 with a single LBR asset by default.
        Begin with decoder initialization. Reports OOA_DTS_EXPRESS and
