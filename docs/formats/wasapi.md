@@ -93,7 +93,7 @@ const auto status = output.start_with_subformat(
 ## 启动和逐包交付
 
 1. 使用适配器链接的同一份传输库创建队列。生产线程调用 `prepare_output`，预装至少一个实际设备缓冲所需的完整 IEC 周期，随后持续 `push`，在末尾调用 `finish`。遇到 `OUTPUT_FULL` 时保留当前输入并重试。消费端只用 `read_output` 接收数据。
-2. 在同一个已初始化 COM 的工作线程上创建、调用和销毁适配器。`start` 和 `start_with_subformat` 通过 `peek_output` 读取首周期描述，要求下一帧位置为零。格式或缓冲长度协商失败时，宿主可直接复用原队列重试。预装设备缓冲后，即使 `Start` 失败也已消耗队列数据。适配器只获取指定的播放端点，要求 [IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported) 精确接受独占格式。选定端点失效时由宿主决定新的输出路线。
+2. 在同一个已初始化 COM 的工作线程上创建、调用和销毁适配器。`start` 和 `start_with_subformat` 通过 `peek_output` 读取首周期描述，要求下一帧位置为零。格式协商、连接或首次 `GetBuffer` 失败时，宿主可复用原队列换端点重试。取得首个完整缓冲后才开始读取载波。读取后若 `ReleaseBuffer` 或 `Start` 失败，宿主须按媒体时间线重新预装队列。适配器只获取指定的播放端点，要求 [IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported) 精确接受独占格式。选定端点失效时由宿主决定新的输出路线。
 3. `requested_frames` 按载波帧计，零表示首个 IEC 周期。请求时长取该值折算的时间与设备最短周期中的较大值。按 [Initialize 的独占事件约定](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)，缓冲时长和调度周期相等。驱动要求对齐时读取建议帧数，释放原音频客户端，重新激活、核对格式，按四舍五入的 100 纳秒数重试一次。最终的 `buffer_frames` 来自成功初始化后的 `GetBufferSize`。
 4. 适配器注册[自动复位事件](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-seteventhandle)，在 `Start` 前写入第一个完整缓冲。返回 `running` 后持续调用 `pump()`。每次等待一个事件，再从队列备齐整包，随后才调用 `GetBuffer`、复制和 [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer)。一个缓冲可以跨 IEC 周期，逐字节保留载波内容。若 [GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer) 返回 `AUDCLNT_E_BUFFER_ERROR`，保留当前包到下一次事件重试一次，连续失败则结束交付。宿主负责工作线程调度，避免在相邻两次 `pump` 之间执行耗时任务。
 5. `stop()` 取消活动流。终态已释放端点、音频客户端、服务接口和事件，重复停止保留终态。再次启动活动对象会返回 `busy`，原交付继续。宿主在生产和消费都停止后才重置或销毁队列。
@@ -110,7 +110,7 @@ const auto status = output.start_with_subformat(
 
 当 `pump()` 因节目采样率或声道数变化返回 `discontinuity`，`trailing_frames` 和 `hresult` 均为零，且唤醒时设备播放位置仍在已提交区间内或恰好到达末端时，适配器保留下一个 IEC 周期的起点。
 
-宿主保持同一队列的独占读取权和当前读指针，可在同一 `Output` 上用新节目参数查询候选端点，再调用 `resume_programme(endpoint_id, queue, settings)`。续播会重新协商选定端点的 `Subformat::standard` 描述符。队列的载波位置保持连续，设备时钟、`submitted_frames` 和可选的 `total_frames` 从新节目起算。描述符或缓冲协商失败时可以重试，进入首包预装后会消耗队列数据。`stop()` 会清除保留的边界。
+宿主保持同一队列的独占读取权和当前读指针，可在同一 `Output` 上用新节目参数查询候选端点，再调用 `resume_programme(endpoint_id, queue, settings)`。续播会重新协商选定端点的 `Subformat::standard` 描述符。队列的载波位置保持连续，设备时钟、`submitted_frames` 和可选的 `total_frames` 从新节目起算。截至首次 `GetBuffer` 返回成功之前，失败均保留原队列的节目起点。若已取得设备缓冲但载波供给不足，适配器释放整个缓冲并关闭客户端，宿主按已读位置重新预装。`stop()` 会清除保留的边界。
 
 宿主需保留重新定位所需的 AU。预装期间切换、旧节目留有余帧、设备故障或时钟跳变时，应停下生产线程，重置队列并按目标节目重新预装和协商。计划内的切换可预先分段，分别选择整除各段长度的设备缓冲。
 

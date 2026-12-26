@@ -106,6 +106,8 @@
 
 Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl 查表、AU 核对与名义延迟计算由项目探针完成。第三方原生多突发封装、接收端直接解释 MBControl、设备锁定与实际播放时延仍待验证。
 
+[分块接收](../../tests/transport_unpack.py)与[采集时钟](../../tests/transport_timed.py)另覆盖为精确填补间隙而调整暂停间距的情况。八通道的一条暂停可以跨越载波帧。第二条及以后的暂停前导按立体声对齐，后续音频 AU 仍须对齐到载波帧。连续暂停只取首条的 `gap-length` 提示，累计时间按实收帧计算。间距组合由测试程序构造，详见[接收规则](../TRANSPORT_API.md)。
+
 ### 暂停声明与实收间隔
 
 [IEC 61937-5 §5.3.4 注](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=5)将 `gap-length` 定义为缺失的解码 PCM 样本数提示。[Kodi 21.3](https://github.com/xbmc/xbmc/blob/a3a448d26b8d560a65655dab2cd122994dc4e146/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp#L211-L234)按请求毫秒数与节目采样率算出整数样本数，写入第一个暂停突发的首个载荷字。实际发送的暂停周期数受缓冲容量和整周期取整影响。探针按首个暂停 Pa 到后续首个数据 Pa 的载波帧数换算节目样本数，保留分数。报告的 `gap_samples` 按载波通道数、载波频率和节目采样率分组。

@@ -117,8 +117,9 @@ enum {
    The carrier clock starts at zero. carrier_frames covers all bursts of
    this AU. Only profile 1 reports delay_factor and nominal_delay_frames
    (AU duration plus decoder latency). These are zero for profile 0.
-   pause_carrier_frames measures consecutive three-frame pause periods
-   before this AU. first_gap_samples is the first pause's PCM hint.
+   pause_carrier_frames counts actual interleaved carrier frames in
+   the pause before this AU, including any frame-aligned remainder.
+   first_gap_samples is the first pause's PCM hint.
    The first END also reports any trailing pause in these fields. */
 typedef struct {
     const uint8_t* bytes;

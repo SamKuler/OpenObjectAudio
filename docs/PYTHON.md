@@ -284,6 +284,7 @@ def play_segments(library, init, segments, write_pcm):
 | 沿用声道组或对象选项 | 1.89 | `ac4_embedded` | 接收码流版本 1 的[内嵌呈现](formats/ac4.md#内嵌呈现)，声道输入仍需 `grouped_channels=True` |
 | `direct_objects=True` | 1.64 | `ac4_direct_objects` | 同组[直接动态对象](formats/ac4.md#多子流直接对象)，每条子流 1、2、3 或 5 路。1.103 起 `ac4_direct_substreams` 表示一组可含多条子流 |
 | `direct_objects=True, direct_lfe=True` | 1.102 | `ac4_direct_lfe` | 组内一条子流的[独立 LFE](formats/ac4.md#直接对象的独立-lfe)，可叠加 `bind_oamd=True`、`direct_qmf=True` |
+| `direct_dual_lfe=True` | 1.115 | `ac4_direct_dual_lfe` | 追加到直接对象、`direct_lfe=True`、`bind_oamd=True` 和 `bind_slots=True`。读取同床两路低频 |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
@@ -344,12 +345,13 @@ def decode_samples(library, samples):
 
 三种 A-JOC Full 模式在索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
 
-直接对象、自适应 Core 和 A-JOC Full 均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。`block.lfe_first` 表示第 0 路是否为 LFE。
+直接对象、自适应 Core 和 A-JOC Full 均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。`block.lfe_count` 是对象块开头的低频信号数。`block.lfe_first` 在该数为 1 或 2 时为真。扬声器输出的 `lfe_count` 为 0。
 
 | 对象块的 `channel_mode` | `lfe_first` | 信号顺序 |
 | --- | --- | --- |
 | `0xffffffff` | `False` | 从 0 开始依次为全频信号 |
 | `0xfffffffe` | `True` | 0 为 LFE，1 起为全频信号。`object_count` 包含 LFE，最多 18 路 |
+| `0xfffffffd` | `True` | 0 为 LFE，1 为 LFE2，2 起为全频信号。最多 19 路 |
 
 ### AC-4 信号槽位
 
@@ -363,7 +365,19 @@ def decode_samples(library, samples):
 
 A-JOC 的下混与上混分别声明身份。各自的全频信号先列声床或 ISF，再列动态点。静态下混 `ajoc="core"` 只交付声道 PCM。给它或未绑定 OAMD 的直接对象指定 `bind_slots=True` 会抛出 `ValueError`。
 
-读取[直接声床中的单个 LFE](formats/ac4.md#直接声床中的单个-lfe)时，使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True)`。例如 5.1 床中排在 C 之后的 LFE 更新对应 `signal_index=0`，样本取 `block.pcm[0::block.channels]`。直接编码遇到 LFE2 或多路低频时返回 `unsupported`。
+读取[直接声床中的单个 LFE](formats/ac4.md#直接声床中的单个-lfe)时，使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True)`。例如 5.1 床中排在 C 之后的 LFE 更新对应 `signal_index=0`，样本取 `block.pcm[0::block.channels]`。
+
+[同床两路低频](formats/ac4.md#直接声床中的双低频)使用同一组创建选项，再设 `direct_dual_lfe=True`。两个信号分别应用自己的活动状态和时变增益。
+
+```python
+if library.can_decode_ac4_direct_dual_lfe():
+    with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True,
+                            direct_lfe=True, direct_dual_lfe=True) as reader:
+        for block in reader.decode(chunks):
+            if block.lfe_count == 2:
+                lfe = block.pcm[0::block.channels]
+                lfe2 = block.pcm[1::block.channels]
+```
 
 A-JOC 忽略声床掩码中的两个低频位，只按 `b_lfe` 绑定独立 LFE。A-JOC 声床列表的角色序号须严格递增。
 
@@ -508,6 +522,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽。`mpegh_fd_hoa_vectors` 允许[直传标量向量](formats/mpegh-main.md#标量量化向量)及无固定槽输入。`mpegh_fd_hoa_huffman` 另允许 [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，`mpegh_fd_hoa_codebook` 支持[码本量化向量](formats/mpegh-main.md#码本量化向量)。两项均需本地码表 |
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
+
+ABI 1.115 的 `library.can_decode_mpegh_oam_priority()` 对应 `capability_report()["mpegh_fd_oam_priority"]`。`objects=True` 读取带[动态优先级](formats/mpegh-main.md#低延迟对象元数据)的信号，保留全部对象、轨迹和增益。
 
 ABI 1.113 起可分别查询两种输入。`library.can_decode_mpegh_bed_22_2_indexed()` 对应 `capability_report()` 中的 `mpegh_fd_bed_22_2_indexed`。使用 `bed=True` 时，完整的 22.2 索引列表按信号顺序输出，索引 26、36 始终对应 `lfe`、`lfe2`，即使 36 排在前面。
 

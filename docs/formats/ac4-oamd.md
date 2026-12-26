@@ -7,6 +7,7 @@
 | [直接编码动态对象](ac4.md#直接编码的动态对象) | 1.64 | `OOA_CAP_AC4_OAMD` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_BIND_OAMD` |
 | [直接对象 QMF](ac4.md#直接对象的-qmf-时钟) | 1.75 | `OOA_CAP_AC4_DIRECT_QMF` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_DIRECT_QMF \| OOA_AC4_BIND_OAMD` |
 | [直接编码的床、ISF 与动态对象](ac4.md#直接编码的床与-isf) | 1.109 | `OOA_CAP_AC4_DIRECT_SLOTS` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_BIND_OAMD \| OOA_AC4_DIRECT_BIND_SLOTS` |
+| [直接声床的双低频](ac4.md#直接声床中的双低频) | 1.115 | `OOA_CAP_AC4_DIRECT_LFE` 加 `OOA_AC4_DIRECT_DUAL_LFE` | 在直接声床的标志上追加 `OOA_AC4_DIRECT_LFE \| OOA_AC4_DIRECT_DUAL_LFE` |
 | [静态 5.0 下混的 A-JOC 干声重构](ac4-ajoc.md) | 1.65 | `OOA_CAP_AC4_AJOC_OBJECTS` | `OOA_AC4_AJOC_OBJECTS` |
 | [静态 5.0 或 5.1 的 A-JOC 干湿声重构](ac4-ajoc.md) | 1.66 | `OOA_CAP_AC4_AJOC_WET` | `OOA_AC4_AJOC_WET` |
 | [自适应下混重构](ac4-ajoc.md#自适应下混) | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` |
@@ -43,7 +44,7 @@ ABI 1.109 的 C 宿主先查询 `OOA_CAP_AC4_DIRECT_SLOTS`。Python 查询 `ac4_
 | `OOA_OAMD_ISF` | `isf_format`、`isf_ring`、`isf_number` | 环内编号从 1 开始。例如配置 0 的两条双路子流依次为 M1、M2 和 M3、U1 |
 | `OOA_OAMD_DYNAMIC` | `dynamic_ordinal` | 只给动态点连续编号，从 0 开始 |
 
-[组 OAMD 解析器](../../src/ac4/oamd.cpp)在各信号的声明位置读取活动状态、增益、优先级和时序，仅为动态点读取空间属性。增益码 `11` 引用同一时刻声明次序中的前一路。例如 5.1 床的 LFE 可以引用 C 的增益。解析完成后，解码器将 LFE 移至第 0 路，同步调整 PCM、身份和更新索引。即使本块更新次数为零，身份仍随对应的 PCM 交付，预读和排空时也保持对应关系。
+[组 OAMD 解析器](../../src/ac4/oamd.cpp)在各信号的声明位置读取活动状态、增益、优先级和时序，仅为动态点读取空间属性。增益码 `11` 引用同一时刻声明次序中的前一路。例如 5.1 床的 LFE 可以引用 C 的增益。解析完成后，解码器将 LFE 移至第 0 路，[同床的 LFE2](ac4.md#直接声床中的双低频) 移至第 1 路，同步调整 PCM、身份和更新索引。即使本块更新次数为零，身份仍随对应的 PCM 交付，预读和排空时也保持对应关系。
 
 [解码器](../../src/ac4/asf_decoder.cpp)在移动 LFE 前比较所选组的完整身份序列。即使路数相同，组装一个编码帧期间更换身份也会返回 `OOA_CORRUPT`，连续编码帧间更换身份返回 `OOA_UNSUPPORTED`。序号 0 的独立拼接帧可以重新声明身份并重建 OAMD 历史，仍须保持各子流宽度及承载 LFE 的音频子流。例见[分片与拼接测试](../../tests/ac4_objects_host.py)。
 

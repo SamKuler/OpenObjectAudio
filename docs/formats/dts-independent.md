@@ -44,6 +44,22 @@ python3 -B tests/dts_reference_mix.py build/ooa_streams vectors --cli build/ooa
 
 四个节目掩码分别选择全部资产或其中两项。测试覆盖六种物理排列、4 和 6 AU 的独立预取、冷启动及区间重读。完整命令核对 2,157,536 个声道样本值，另有 17 个预卷不足的输入在对应字节位置报错。外部编码器提供各资产及母带，跨资产的封装、节目选择与矩阵来自测试夹具。
 
+## 全残差与多采样率混音
+
+[独立制样器](../../tests/fixtures/dts_reference_clock.rs)使用 [harlettizer 14894ce](https://github.com/harletty/harlettizer/tree/14894ce38e7c2229b3f88ec92ef608c82f1ab942/crates/hz-dca/src)。12 和 24 kHz 立体声 Core 的参考为编码器定点重建。48 kHz 的 5.1 MA 和固定 7.1.4 逐路使用编码前整数母带。5.1 的 24 个 AU 和固定高度的后 23 个 AU 中，六个兼容声道均使用 Core 残差。7.1 折叠床的参考按 Q15 系数 23170 将高度信号加入相应角点。
+
+[验证程序](../../tests/dts_reference_clock.py)对这五份外部编码器产物检查顺序输出和 20 次定位。普通和 11 Mb/s 限峰的 7.1.4 码流交付同一份 12 路 PCM。另用其中三种采样率的编码载荷在本地构造 ExSS 目录和矩阵，轮换物理资产顺序，检查预卷、跳转以及中途复位后更换采样率。该组验证以读取器重置为时钟分界。
+
+在仓库根目录设置 `encoder` 为上述提交的源码路径、`work` 为独立构建目录。以下命令使用 Rust 2024，在启用 DTS Core、VQ、扬声器渲染和文件工具的构建上复算。
+
+```sh
+rustc --edition=2024 -O --crate-name hz_core --crate-type rlib "$encoder/crates/hz-core/src/lib.rs" --out-dir "$work"
+rustc --edition=2024 -O --crate-name hz_dca --crate-type rlib "$encoder/crates/hz-dca/src/lib.rs" --extern hz_core="$work/libhz_core.rlib" --out-dir "$work"
+rustc --edition=2024 -O tests/fixtures/dts_reference_clock.rs --extern hz_dca="$work/libhz_dca.rlib" -L dependency="$work" -o "$work/generate"
+"$work/generate" "$work/clock"
+python3 -B tests/dts_reference_clock.py build-full/ooa "$work/clock" --library build-full/libooa.dylib
+```
+
 ## 固定 7.1.4 的冷启动
 
 [制样程序](../../tests/fixtures/dts_reference.rs)为无预取的 `x_714_24.dts` 另存 `x_714_24_delta.q23le`。该流每 AU 有 512 个采样帧。[编码器](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/master.rs#L10-L21)先用第一个输入块建立分析历史，AU $n$ 的 Core 来自输入块 $n+1$，最后用静音排空。Core 合成延迟已由此抵消，按相同的 AU 编号对齐 XLL 和母带。
