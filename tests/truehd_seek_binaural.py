@@ -118,8 +118,10 @@ class BinauralSeekTests(SeekCase):
                     self.invoke(data, '0 1', '--target', 'binaural', '--head-poses', self.poses_file(tmp, poses),
                                 reject=True)
             broken = Path(tmp) / 'broken.txt'
-            broken.write_text('0 1 0 0\n', encoding='ascii')
-            self.invoke(data, '0 1', '--target', 'binaural', '--head-poses', str(broken), reject=True)
+            for row in ('0 1 0 0', 'invalid 1 0 0 0', '9223372036854775808 1 0 0 0'):
+                with self.subTest(row=row):
+                    broken.write_text(f'0 1 0 0 0\n{row}\n', encoding='ascii')
+                    self.invoke(data, '0 1', '--target', 'binaural', '--head-poses', str(broken), reject=True)
 
     def test_delayed_output_and_short_final_au(self):
         data = timeline()

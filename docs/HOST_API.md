@@ -992,7 +992,7 @@ ABI 1.106 在函数表尾追加 `truehd_add_head_pose(reader, &pose)`。宿主�
 - 快照：`OOA_TRUEHD_CLONE_HEAD_POSES` 包含 `OOA_TRUEHD_CLONEABLE`。只用旧标志时，从首次提交姿态到下一次重置，`truehd_clone` 返回 `OOA_UNSUPPORTED`。副本保留当前插值区间、待生效姿态和滤波历史，可独立追加姿态。
 - 不提交姿态时，双耳输出与固定头位逐样本相同。全部为单位四元数的轨迹也得到相同输出。
 
-`ooa::TruehdSeekIndex` 在构造配置中接受同一标志，并要求 ABI 1.106。在首次 `append` 或 `read_next` 前调用 `index.add_head_pose(pose)` 提交完整轨迹。索引的 `pose.sample` 按索引帧计，与 `read(start, ...)` 的 `start` 同一坐标，起点为首个 AU 的第一帧，不含容器编辑。原因是重启时钟由编码器决定，在首个 AU 解码之前未知。索引先用独立的工作线程解出首个块取得时钟，再把整条轨迹换算到重启时钟，写入正在建表的读取器和原点检查点。`append` 在此之前暂存首个 AU 的字节，`read_next` 直接从源读取首个 AU。之后的检查点复制同一轨迹，跳转回读与顺序输出逐样本相同。非法姿态在提交时抛出 `std::invalid_argument`，开始建表后再提交或未设置标志时抛出 `std::logic_error`。这一索引时钟是 OOA 的约定。
+`ooa::TruehdSeekIndex` 在构造配置中接受同一标志，并要求 ABI 1.106。在首次 `append` 或 `read_next` 前调用 `index.add_head_pose(pose)` 提交完整轨迹。索引的 `pose.sample` 按索引帧计，与 `read(start, ...)` 的 `start` 同一坐标，起点为首个 AU 的第一帧，不含容器编辑。原因是重启时钟由编码器决定，在首个 AU 解码之前未知。索引先解出首个块取得时钟，再把整条轨迹换算到重启时钟。全部姿态换算成功后才更新原点检查点。`append` 仅暂存跨输入块的首个 AU 前缀，顺序读取器与检查点共享轨迹。`read_next` 从源读取首个 AU，取消后可用新游标重试同一轨迹。之后的检查点复制同一轨迹，跳转回读与顺序输出逐样本相同。非法姿态在提交时抛出 `std::invalid_argument`，开始建表后再提交或未设置标志时抛出 `std::logic_error`。这一索引时钟是 OOA 的约定。
 
 ```cpp
 cfg.layout = OOA_BINAURAL;

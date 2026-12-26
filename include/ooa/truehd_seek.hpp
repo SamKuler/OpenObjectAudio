@@ -92,25 +92,23 @@ public:
         check(api_.truehd_create(&config, &worker));
         building_ = Reader(worker, api_.truehd_destroy);
         points_.push_back({0, 0, clone(worker, config.epoch)});
-        if (track_head_) probe_ = clone(worker, 0);
     }
 
     // ABI 1.106. Set OOA_TRUEHD_CLONE_HEAD_POSES on a binaural index and
     // queue the whole trajectory before the first append or read_next.
     // Unlike the C reader, sample counts index frames: pose.sample == f
     // applies to the sound that read(f, ...) returns. The restart clock
-    // origin is known only once the first AU has decoded, so a separate
-    // worker decodes it first; append holds that AU's bytes meanwhile.
+    // origin is known only once the first AU has decoded. Append holds
+    // only an incomplete first AU until its restart clock is available.
     // Every checkpoint then sees the same trajectory. Invalid poses throw
     // std::invalid_argument.
     void add_head_pose(const ooa_head_pose& pose) {
         if (!track_head_) throw std::logic_error("TrueHD head poses require OOA_TRUEHD_CLONE_HEAD_POSES");
-        if (!probe_ || !held_.empty()) throw std::logic_error("TrueHD head poses must precede input");
-        // The probe validates on the index clock and is discarded once it
-        // has decoded the first AU.
-        const auto status = api_.truehd_add_head_pose(probe_.get(), &pose);
+        if (!building_ || size_ || !held_.empty()) throw std::logic_error("TrueHD head poses must precede input");
+        // Validate with the initial worker. Its clock probe never delivers audio.
+        const auto status = api_.truehd_add_head_pose(building_.get(), &pose);
         if (status == OOA_INVALID_ARGUMENT) throw std::invalid_argument("invalid TrueHD head pose");
-        check(status, probe_.get());
+        check(status, building_.get());
         poses_.push_back(pose);
     }
 
@@ -126,12 +124,18 @@ public:
     template<class Visit>
     void append(std::span<const std::uint8_t> bytes, Visit&& visit) {
         if (!building_) throw std::logic_error("TrueHD index closed");
-        if (probe_ && poses_.empty() && !bytes.empty()) probe_.reset(); // Fixed head: no clock needed.
-        if (probe_) {
-            held_.insert(held_.end(), bytes.begin(), bytes.end());
-            if (!held_origin(false)) return;
-            feed(std::exchange(held_, {}), visit);
-            return;
+        if (!poses_.empty() && !bytes.empty()) {
+            auto rest = bytes;
+            ooa_truehd_block block{};
+            while (push(building_.get(), rest, block) == OOA_NEED_INPUT) {
+                if (rest.empty()) {
+                    held_.insert(held_.end(), bytes.begin(), bytes.end());
+                    return;
+                }
+            }
+            resolve(block);
+            // Replay the earlier partial AU, then borrow the current span.
+            if (!held_.empty()) feed(std::exchange(held_, {}), visit);
         }
         feed(bytes, visit);
     }
@@ -146,11 +150,6 @@ public:
     template<class Visit>
     void finish(Visit&& visit) {
         if (!building_) throw std::logic_error("TrueHD index closed");
-        if (probe_ && !poses_.empty()) {
-            held_origin(true);
-            feed(std::exchange(held_, {}), visit);
-        }
-        probe_.reset();
         for (;;) {
             ooa_truehd_block block{};
             block.struct_size = sizeof(block);
@@ -223,8 +222,15 @@ public:
         }
         if (*total_bytes_ != total_bytes) throw std::invalid_argument("TrueHD source size changed");
         poll();
-        if (probe_ && !poses_.empty()) read_origin(total_bytes, read_at, poll);
-        probe_.reset();
+        if (!poses_.empty()) {
+            // A cancelled read or failed clock conversion leaves the origin
+            // checkpoint and the entire trajectory intact for the next cursor.
+            Cursor probe;
+            probe.reader_ = clone(points_.front().reader.get(), epoch);
+            probe.buffer_ = std::make_unique_for_overwrite<Cursor::Buffer>();
+            advance(probe, total_bytes, read_at, poll);
+            if (!probe.ended_) resolve(probe.block_);
+        }
         const auto next = [&] {
             advance(cursor, total_bytes, read_at, poll);
             if (cursor.ended_ || cursor.block_.filter_tail) {
@@ -250,11 +256,9 @@ private:
     std::uint32_t channels_{}, rate_{}, delay_{};
     std::optional<std::uint64_t> total_bytes_;
     bool complete_{};
-    // Pending head poses on index frames and the worker that finds their origin.
+    // Pending head poses on the index clock and any incomplete first AU.
     bool track_head_{};
-    Reader probe_{nullptr, nullptr};
     std::vector<std::uint8_t> held_;
-    std::size_t probed_{};
     std::vector<ooa_head_pose> poses_;
 
     template<class Visit>
@@ -271,58 +275,20 @@ private:
         }
     }
 
-    // Decode the held prefix on the probe. False while more input is needed.
-    bool held_origin(bool at_end) {
-        ooa_truehd_block block{};
-        auto rest = std::span<const std::uint8_t>(held_).subspan(probed_);
-        ooa_status status = OOA_NEED_INPUT;
-        while (!rest.empty() && status == OOA_NEED_INPUT) {
-            const auto before = rest.size();
-            status = push(probe_.get(), rest, block);
-            probed_ += before - rest.size();
-        }
-        if (status == OOA_NEED_INPUT && !at_end) return false;
-        resolve(status, block);
-        return true;
-    }
-
-    // read_next takes the first AU straight from the immutable source.
-    template<class ReadAt, class Poll>
-    void read_origin(std::uint64_t total_bytes, ReadAt& read_at, Poll& poll) {
-        std::array<std::uint8_t, 16384> buffer;
-        ooa_truehd_block block{};
-        ooa_status status = OOA_NEED_INPUT;
-        for (std::uint64_t at = 0; status == OOA_NEED_INPUT && at < total_bytes;) {
-            poll();
-            const auto n = std::min<std::uint64_t>(buffer.size(), total_bytes - at);
-            auto window = std::span(buffer).first(static_cast<std::size_t>(n));
-            read_at(at, window);
-            at += n;
-            std::span<const std::uint8_t> rest(window);
-            while (!rest.empty() && status == OOA_NEED_INPUT) status = push(probe_.get(), rest, block);
-        }
-        resolve(status, block);
-    }
-
-    // The first block gives the clock of index frame 0: a binaural block's
-    // output_sample is the bed clock of its first delayed sample. Queue the
-    // poses on that clock in the worker and the origin checkpoint.
-    void resolve(ooa_status status, ooa_truehd_block& block) {
-        if (status == OOA_NEED_INPUT) {
-            block.struct_size = sizeof(block);
-            status = api_.truehd_finish(probe_.get(), &block);
-            if (status != OOA_END) check(status, probe_.get());
-        }
-        probe_.reset();
-        if (status != OOA_OK) return; // No audio: no clock to apply.
-        const auto origin = block.output_sample;
-        for (auto pose : std::exchange(poses_, {})) {
+    // Publish a checkpoint only once all poses fit the restart clock.
+    // Its clone shares the frozen trajectory with the sequential reader.
+    void resolve(const ooa_truehd_block& first) {
+        auto worker = clone(points_.front().reader.get(), first.epoch);
+        const auto origin = first.output_sample;
+        for (auto pose : poses_) {
             if (pose.sample > 0 ? origin > INT64_MAX - pose.sample : origin < INT64_MIN - pose.sample)
                 throw std::out_of_range("TrueHD head pose beyond the sample clock");
             pose.sample += origin;
-            for (auto* worker : {building_.get(), points_.front().reader.get()})
-                if (worker) check(api_.truehd_add_head_pose(worker, &pose), worker);
+            check(api_.truehd_add_head_pose(worker.get(), &pose), worker.get());
         }
+        if (building_) building_ = clone(worker.get(), first.epoch);
+        points_.front().reader = std::move(worker);
+        poses_ = std::vector<ooa_head_pose>{};
     }
 
     static ooa_api_v1 linked_api() {

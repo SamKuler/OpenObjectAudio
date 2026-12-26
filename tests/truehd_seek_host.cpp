@@ -128,6 +128,19 @@ int head_motion() {
     {
         ooa::TruehdSeekIndex lazy(config, 1000, 6);
         keyframes([&](const ooa_head_pose& p) { lazy.add_head_pose(p); }, 0);
+        // Cancellation closes scheduling, but leaves the trajectory available
+        // for the next attempt on the same source.
+        struct Cancelled {};
+        ooa::TruehdSeekIndex::Cursor cancelled;
+        try {
+            lazy.read_next(cancelled, 0, 1, 1, data.size(), load,
+                           [](const auto&, unsigned, unsigned) { require(false); }, [] { throw Cancelled{}; });
+            return 1;
+        } catch (const Cancelled&) {}
+        try {
+            lazy.add_head_pose(turn(10000, 0, 0));
+            return 1;
+        } catch (const std::logic_error&) {}
         std::uint64_t epoch = 70;
         for (const auto& [start, count] : std::initializer_list<std::pair<std::uint64_t, std::uint64_t>>{
                  {0, 2000}, {4999, 700}, {1000, 1}, {7999, 841}, {319, 642}}) {
@@ -149,6 +162,22 @@ int head_motion() {
             lazy.add_head_pose(turn(0, 0, 0));
             return 1;
         } catch (const std::logic_error&) {}
+    }
+
+    // A failed clock conversion must not publish a prefix of the trajectory.
+    // Retrying the same immutable source with a fresh cursor must fail again.
+    {
+        ooa::TruehdSeekIndex lazy(config);
+        lazy.add_head_pose(turn(0, 0.4, 0));
+        lazy.add_head_pose(turn(INT64_MAX, 0.7, 0));
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            ooa::TruehdSeekIndex::Cursor cursor;
+            try {
+                lazy.read_next(cursor, 0, 1, 1, data.size(), load,
+                               [](const auto&, unsigned, unsigned) { require(false); }, [] {});
+                return 1;
+            } catch (const std::out_of_range&) {}
+        }
     }
 
     // Without poses the opt-in leaves the fixed-head output unchanged.

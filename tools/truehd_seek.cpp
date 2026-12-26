@@ -182,8 +182,9 @@ class Track {
         for (std::string line; std::getline(lines, line);) {
             std::istringstream row(line);
             ooa_head_pose pose{sizeof(pose)};
-            std::string extra;
-            if (!(row >> pose.sample)) continue;
+            std::string frame, extra;
+            if (!(row >> frame)) continue;
+            pose.sample = number<std::int64_t>(frame);
             if (!(row >> pose.w >> pose.x >> pose.y >> pose.z) || row >> extra)
                 throw std::invalid_argument("expected frame w x y z");
             index_.add_head_pose(pose);
