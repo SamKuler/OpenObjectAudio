@@ -52,7 +52,7 @@
 | --- | --- |
 | 0 | `cicp` 为布局编号，当前识别 1–7、9–20 |
 | 1 | `speakers` 按码流顺序列出 CICP 扬声器编号，当前识别 0–10、13–42 |
-| 2 | `positions` 每项含 CICP 扬声器编号，或以度为单位的 `azimuth`、`elevation` 和低频标志 `lfe`。正角朝左、朝上。`symmetric` 为真时另含方位角相反的镜像扬声器 |
+| 2 | `positions` 每项含 CICP 扬声器编号，或以度为单位的 `azimuth`、`elevation` 和低频标志 `lfe`。正角朝左、朝上。`symmetric` 为真时另含方位角相反的镜像扬声器。[主节目解码](mpegh-main.md#灵活声床)接收可精确映射至受支持 CICP 扬声器的布局 |
 | 3 | 供稿模式，仅有数量。用作参考布局时限单个继承此布局的声道组 |
 
 布局字段依据 [ISO/IEC 23008-9 §5.2](https://cdn.standards.iteh.ai/samples/81584/e2422559713e4808b1cfd32c478a612c/ISO-IEC-23008-9-2022.pdf#page=15) 和 [ISO/IEC 23091-3](https://cdn.standards.iteh.ai/samples/73413/31689288a99444fd9faff17a2d49bb6f/ISO-IEC-23091-3-2018.pdf#page=8) 的编号体系。字段边界可对照 [MediaInfoLib 的 MPEG-H 解析器](https://github.com/MediaArea/MediaInfoLib/blob/master/Source/MediaInfo/Audio/File_Mpegh3da.cpp)。

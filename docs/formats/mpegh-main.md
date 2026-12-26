@@ -275,12 +275,21 @@ ABI 1.70 的 `OOA_CAP_MPEGH_FD_BED` 对应单个声道组。C 宿主以 `OOA_MPE
 | CICP 17、18 | 在 6 后附加 Tfl Tfr Tfc Tbl Tbr TC。18 在 Ls Rs 后插入 Lb Rb |
 | CICP 19 | L R C LFE Lb Rb Lss Rss Tfl Tfr Tbl Tbr |
 | 显式列表（类型 1） | 逐路保留扬声器索引，`cicp_layout=0`。例如[自写 9.1.6](../../tests/fixtures/mpegh_explicit.py)的索引依次为 0、1、2、3、8、9、13、14、15、16、17、18、20、21、23、24 |
+| [灵活布局（类型 2）](#灵活声床) | 逐项展开扬声器和镜像对，按展开顺序交付精确匹配的 CICP 扬声器索引 |
 
 布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。显式列表支持索引 0–5、8–10、13–25、30、31、41、42，要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
 
 [配置解析](../../src/mpegh/stream.cpp)保留每个元素的类型和移位。按编码顺序从未占用位置中分配信号。声道对的第二路可跳过 `shiftChannel1 + 1` 个空位。每路独立维护频谱和重叠历史，直至最后一个元素和末尾填充通过检查再一起合成。专用 LFE 仅用长窗，直接从全局增益开始，省略核心类型和 TNS 存在位。低频扬声器还可由 SCE 提供，见 [ISO/IEC 23008-9:2023](https://www.iso.org/standard/86274.html) 表 16、17 的 C6、C100 和[参考语法](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/FDK_tools_rom.cpp#L1118-L1137)。当前要求专用 LFE 落在低频位置、CPE 的两路均为全频。其他编码工具和额外配置扩展需关闭。
 
 文件工具保留 CICP 2 的 `mpegh_stereo_fd` 名称，其余声道组报告 `mpegh_bed_fd`。`speakers` 与 `cicp_speakers` 的顺序均与 PCM 一致。[Python 场景接口](../PYTHON.md#mpeg-h-lc-主节目)可按扬声器角色重排到输出布局。
+
+### 灵活声床
+
+[类型 2 布局](mpegh.md#配置与信号组)可混用 CICP 扬声器索引和角度描述，见 [ISO/IEC 23008-9:2023 §5.2.4–6](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=16)。[FD 解码器](../../src/mpegh/fd.cpp)按下列规则展开声床。
+
+- 索引沿用类型 1 的支持范围。全频角度按 1° 或 5° 精度解码，方位与仰角须同时等于[扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts#loudspeaker-geometry-table)中的标称值。普通角度匹配固定扬声器，屏幕专用索引保留在检查器。LFE1 使用显式索引 3，角度描述的 LFE 返回 `OOA_UNSUPPORTED`。
+- 镜像标志在当前声道之后添加方位相反、仰角相同的一路。例如 (−110°, 35°) 加镜像按 31、30 交付。各路 OOA 角色须互异。角度偏离标称值或角色重复时返回 `OOA_UNSUPPORTED`。
+- 仅含一个声道组的节目按参考布局报告 `cicp_layout`。声道组有独立布局时，两者展开后的索引及顺序须相同。含对象的节目按声床自身布局报告，前 B 路为展开后的声床，对象从槽 B 开始。类型 2 的布局编号为 0，`cicp_speakers` 提供逐路索引。布局在配置时确定，[MAE 位置偏移](#对象位置和下混条件)仍限动态对象。
 
 ## 低延迟对象元数据
 
@@ -454,10 +463,13 @@ python3 -B tests/mpegh_windows.py build/ooa_streams
 
 ```sh
 python3 -B tests/mpegh_bed.py build/ooa_streams
+python3 -B tests/mpegh_oam_render.py build/libooa.dylib python
 python3 -B tools/verify_mpegh_bed.py --streams build/ooa_streams
 ```
 
 [多声道测试](../../tests/mpegh_bed.py)用不同谱线和增益区分声道，核对 5.1 的两种低频编码、两对交错移位、末路错误，以及 5.1 和 7.1.4 的普通与分片 MP4 编辑、预卷和首尾裁剪。[频谱对照](../../tools/verify_mpegh_bed.py)另用 16 种预设和显式 9.1.6 的连续两帧核对 251,904 个浮点值。与直接余弦求和的最大绝对差小于 3.73×10⁻⁹。
+
+[灵活声床](#灵活声床)的自写向量包含 14 路，首帧独立、次帧相依。两种角度精度分别用于参考布局和组内布局，4 个配置共 114,688 个浮点值，与直接余弦合成的最大绝对差小于 1.87×10⁻⁹。[混合节目测试](../../tests/mpegh_oam_render.py)在立体声参考布局下指定 12 路声床和两个交换左右方向的对象。按目标扬声器次序重排声床，再叠加按逐样本增益计算的对象信号后，7.1.4 输出的 24,576 个值与公式结果最大绝对差小于 9.00×10⁻⁹。以上为 macOS arm64 Release 实测，其他平台可将示例中的动态库路径替换为对应产物。
 
 FFmpeg 9.1 接收重新封装的 USAC 元素，使用 `-channel_order coded` 保持次序。投影保留频谱和符号，移除 MPEG-H 专用位，并为 USAC 的单声道低频路径显式补入频域及关闭 TNS 的标志。CICP 18 的 41、42 超出 USAC 五位扬声器字段，故仅做直接公式对照。其余 16 种布局共 223,232 个值，原生与 USAC 最大绝对差小于 2.24×10⁻⁸。该对照限于共享的频域编码，完整 MPEG-H 码流的互通仍待实测。
 

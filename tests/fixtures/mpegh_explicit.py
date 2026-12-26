@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""48 kHz 9.1.6 with an explicit loudspeaker list and distinct levels."""
+"""48 kHz speaker beds with explicit indices, angular positions and distinct levels."""
 from .mpegh_bed import CODES
 from .mpegh_fd import align, reference as cosine
 
@@ -10,15 +10,46 @@ SPEAKERS = ('L', 'R', 'C', 'LFE', 'Lb', 'Rb', 'Lss', 'Rss', 'Lw', 'Rw',
             'Tfl', 'Tfr', 'Tbl', 'Tbr', 'Tsl', 'Tsr')
 
 
-def config(indices, *, preset=None, level=13):
+def flexible(*entries, precise=False):
+    """Type 2. Each entry is a CICP index or (azimuth, elevation[, LFE]), then the mirror flag."""
+    def angle(degrees, width):
+        unit = 1 if precise else 5
+        assert degrees % unit == 0
+        sign = '' if degrees in (0, 180) else str(int(degrees < 0))
+        return f'{abs(degrees) // unit:0{width}b}' + sign
+
+    count = len(entries) + sum(mirror for _, mirror in entries)
+    data = f'10{count-1:05b}{precise:01b}'
+    for speaker, mirror in entries:
+        if isinstance(speaker, int):
+            data += f'1{speaker:07b}'
+            median = speaker in (2, 3, 10, 19, 22, 25, 29)
+        else:
+            azimuth, elevation, *lfe = speaker
+            if elevation == 0:
+                data += '0' '00'
+            elif elevation == 35 and not precise:
+                data += '0' '01'
+            else:
+                data += '0' '11' + angle(elevation, 7 if precise else 5)
+            data += angle(azimuth, 8 if precise else 6) + ('1' if any(lfe) else '0')
+            median = azimuth in (0, 180)
+        if not median:
+            data += str(int(mirror))
+    return data
+
+
+def config(indices, *, preset=None, level=13, layout=None, group=None):
     count = len(indices) - 1
-    layout = ('01' + f'{count:05b}' + ''.join(f'{s:07b}' for s in indices)
-              if preset is None else f'00{preset:06b}')
+    if layout is None:
+        layout = ('01' + f'{count:05b}' + ''.join(f'{s:07b}' for s in indices)
+                  if preset is None else f'00{preset:06b}')
+    override = '1' + group if group else '0'
     # One signal per element. At 16 elements the count overflows the first digit.
     elements = f'{count:04b}' if count < 15 else '1111' + f'{count-15:08b}'
     ids = ''.join('10' if s == 3 else '000000' for s in indices)
     return align(f'{level:08b}' '00011' '001' '00' + layout + '00000' '000' +
-                 f'{count:05b}0' + elements + '0' + ids + '0')
+                 f'{count:05b}' + override + elements + '0' + ids + '0')
 
 
 def au(indices, dependent):

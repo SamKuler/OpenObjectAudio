@@ -56,7 +56,7 @@ def bed_elements(cicp):
 
 
 def config(bed=False, *, preroll=False, step=512, last=False, oam=None, sequence='SS',
-           default=0, reference=None, delay=False, bed_cicp=0):
+           default=0, reference=None, delay=False, bed_cicp=0, bed_layout=None):
     # LC Level 2 or 3, 48 kHz, 1024 samples. A bed may have its own
     # CICP layout independently of the programme reference layout.
     cicp = bed_cicp or (2 if bed else 0)
@@ -69,7 +69,10 @@ def config(bed=False, *, preroll=False, step=512, last=False, oam=None, sequence
     bed_ids = ''
     if cicp:
         groups = '00001' '000' + word(channels - 1, 5)
-        groups += '0' if cicp == reference else '1' '00' + word(cicp, 6)
+        if bed_layout is not None:
+            groups += '1' + bed_layout
+        else:
+            groups += '0' if cicp == reference else '1' '00' + word(cicp, 6)
         bed_ids = bed_elements(cicp)
     groups += '001' + word(count - 1, 5)
     if oam is None:

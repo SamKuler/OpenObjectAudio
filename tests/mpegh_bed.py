@@ -88,6 +88,42 @@ class ChannelBeds(unittest.TestCase):
             with self.subTest(ids=ids):
                 self.decode(mhas(explicit.config(ids), explicit.au(ids, 0)), reject=True)
 
+    def test_flexible_speaker_order(self):
+        # Right-first mirror pairs and median positions mix CICP and angular
+        # descriptions. The 1° version uses explicit elevations for the heights.
+        indices = (1, 0, 2, 3, 42, 41, 10, 19, 22, 25, 31, 30, 23, 24)
+        labels = ('R', 'L', 'C', 'LFE', 'Rb', 'Lb', 'BC', 'Tfc', 'Tbc', 'TC', 'Tbr', 'Tbl', 'Tsl', 'Tsr')
+        aus = [explicit.au(indices, i) for i in range(2)]
+        expected = explicit.reference(indices)
+        peak = samples = 0
+        for precise in (False, True):
+            layout = explicit.flexible((1, True), ((0, 0), False), (3, False), ((-150, 0), True),
+                                       ((180, 0), False), (19, False), ((180, 35), False), ((0, 90), False),
+                                       ((-110, 35), True), (23, True), precise=precise)
+            for cfg in (explicit.config(indices, layout=layout), explicit.config(indices, group=layout)):
+                report, pcm = self.decode(mhas(cfg, *aus))
+                self.assertEqual((report['cicp_layout'], report['cicp_speakers'], report['speakers']),
+                                 (0, list(indices), list(labels)))
+                peak = max(peak, *compare(0, pcm, expected, speakers=labels))
+                samples += len(pcm) // 4
+        print(f'Flexible bed: {samples} samples, max absolute error {peak:.9g}')
+
+    def test_flexible_layout_requires_exact_identity(self):
+        # Off-grid coordinates, an unrepresentable LFE and screen-relative
+        # identities cannot be relabelled as ordinary front channels.
+        for speaker in ((31, 0), (30, 34), (30, 0, True), 39):
+            with self.subTest(speaker=speaker):
+                layout = explicit.flexible((speaker, True), precise=True)
+                self.decode(mhas(explicit.config((0, 1), layout=layout), explicit.au((0, 1), 0)), reject=True)
+        # Two different rear-height pairs have the same role names. An
+        # override of the reference bed still has to match the exact IDs.
+        group = explicit.flexible(((135, 35), True))
+        wrong = explicit.config((30, 31), group=group)
+        self.decode(mhas(wrong, explicit.au((30, 31), 0)), reject=True)
+        repeated = explicit.flexible((20, True), ((110, 35), True))
+        ids = (20, 21, 30, 31)
+        self.decode(mhas(explicit.config(ids, layout=repeated), explicit.au(ids, 0)), reject=True)
+
     def test_lfe_and_shifted_pairs(self):
         # ISO/IEC 23008-9 Table 16 includes both C6 and C100 (six SCEs).
         expected = reference(6)

@@ -6,15 +6,60 @@
 #endif
 
 #include <algorithm>
+#include <iterator>
 #include <numeric>
 
 namespace ooa::mpegh {
 namespace {
-// ISO/IEC 23008-3 Tables 183 and 184. A type 1 layout already
-// supplies loudspeaker indices in PCM order. A layout number is a
-// different namespace and must first be expanded into that same order.
+// ISO/IEC 23008-3 Table 183. Distinct CICP angles can share a role.
+// Only indexed descriptions identify LFE1, which has no nominal elevation.
+struct BedSpeaker {
+    unsigned index;
+    int azimuth, elevation;
+    SpeakerRole role;
+};
+
+using enum SpeakerRole;
+constexpr BedSpeaker bed_speakers[]{
+    {0, 30, 0, front_left},        {1, -30, 0, front_right},
+    {2, 0, 0, centre},             {3, 0, 0, lfe},
+    {4, 110, 0, surround_left},    {5, -110, 0, surround_right},
+    {8, 135, 0, rear_left},        {9, -135, 0, rear_right},
+    {10, 180, 0, back_centre},
+    {13, 90, 0, side_left},        {14, -90, 0, side_right},
+    {15, 60, 0, wide_left},        {16, -60, 0, wide_right},
+    {17, 30, 35, top_front_left},  {18, -30, 35, top_front_right},
+    {19, 0, 35, top_front_centre},
+    {20, 135, 35, top_rear_left},  {21, -135, 35, top_rear_right},
+    {22, 180, 35, top_rear_centre},
+    {23, 90, 35, top_side_left},   {24, -90, 35, top_side_right},
+    {25, 0, 90, top_centre},
+    {30, 110, 35, top_rear_left},  {31, -110, 35, top_rear_right},
+    {41, 150, 0, rear_left},       {42, -150, 0, rear_right},
+};
+
+std::vector<std::uint32_t> flexible_indices(const MpeghLayout& layout) {
+    std::vector<std::uint32_t> indices;
+    indices.reserve(layout.speaker_count);
+    for (const auto& p : layout.positions) {
+        const auto speaker = std::ranges::find_if(bed_speakers, [&](const BedSpeaker& s) {
+            if (p.cicp) return s.index == *p.cicp;
+            return !p.lfe && s.role != lfe && s.azimuth == p.azimuth && s.elevation == p.elevation;
+        });
+        if (speaker == std::end(bed_speakers)) return {};
+        indices.push_back(speaker->index);
+        // Each supported lateral pair has consecutive CICP indices, left
+        // then right. The bitstream places the described side first.
+        if (p.symmetric)
+            indices.push_back(speaker->azimuth > 0 ? speaker->index + 1 : speaker->index - 1);
+    }
+    return indices;
+}
+
+// Table 184 expands a layout number into the same PCM order as a speaker list.
 std::vector<std::uint32_t> speaker_indices(const MpeghLayout& layout) {
     if (layout.type == 1) return {layout.speakers.begin(), layout.speakers.end()};
+    if (layout.type == 2) return flexible_indices(layout);
     switch (layout.cicp.value_or(0)) {
     case 1: return {2};
     case 2: return {0, 1};
@@ -33,35 +78,6 @@ std::vector<std::uint32_t> speaker_indices(const MpeghLayout& layout) {
     case 18: return {0, 1, 2, 3, 4, 5, 41, 42, 17, 18, 19, 30, 31, 25};
     case 19: return {0, 1, 2, 3, 8, 9, 13, 14, 17, 18, 20, 21};
     default: return {};
-    }
-}
-
-SpeakerRole speaker_role(unsigned index) {
-    using enum SpeakerRole;
-    switch (index) {
-    case 0: return front_left;
-    case 1: return front_right;
-    case 2: return centre;
-    case 3: return lfe;
-    case 4: return surround_left;
-    case 5: return surround_right;
-    case 8: case 41: return rear_left;
-    case 9: case 42: return rear_right;
-    case 10: return back_centre;
-    case 13: return side_left;
-    case 14: return side_right;
-    case 15: return wide_left;
-    case 16: return wide_right;
-    case 17: return top_front_left;
-    case 18: return top_front_right;
-    case 19: return top_front_centre;
-    case 20: case 30: return top_rear_left;
-    case 21: case 31: return top_rear_right;
-    case 22: return top_rear_centre;
-    case 23: return top_side_left;
-    case 24: return top_side_right;
-    case 25: return top_centre;
-    default: return custom;
     }
 }
 } // namespace
@@ -100,10 +116,10 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         return "unsupported MPEG-H speaker layout";
     std::vector<SpeakerRole> roles;
     for (auto id : indices) {
-        const auto role = speaker_role(id);
-        if (role == SpeakerRole::custom || std::ranges::find(roles, role) != roles.end())
+        const auto speaker = std::ranges::find(bed_speakers, id, &BedSpeaker::index);
+        if (speaker == std::end(bed_speakers) || std::ranges::find(roles, speaker->role) != roles.end())
             return "unsupported MPEG-H loudspeaker assignment";
-        roles.push_back(role);
+        roles.push_back(speaker->role);
     }
     const bool preroll = !c.element_extensions.empty() && c.element_extensions.front() == 3;
     if ((mode_ == Mode::stereo && (c.reference_layout.cicp != 2 || !c.plain_channel_pair)) ||
