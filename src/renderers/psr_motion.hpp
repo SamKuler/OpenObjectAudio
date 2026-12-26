@@ -81,22 +81,29 @@ class Motion {
             const PointRadius radial{0, 0, key.radius, key.radius_aux};
 #ifdef OOA_PSR_PAIRED
             if (key.height > 0 && key.height < 360 && std::abs(key.elevation) < 90) {
+                // The rotated cap grid turns in opposite directions across
+                // the equator. Keep full rings on one side per SIMD group.
+                const auto crosses = [&](const Key& other) {
+                    return key.arc && key.height >= ring_degrees && (key.elevation < 0) != (other.elevation < 0);
+                };
                 // Take consecutive neighbours on a continuous path, or
                 // skip a single interleaved sample to form a pair.
                 const auto eligible = [&](const Key& other) {
-                    if (std::abs(other.elevation) == 90 || other == key) return false;
-                    // The rotated cap grid turns in opposite directions across
-                    // the equator. Keep full rings on one side per SIMD group.
-                    if (key.arc && key.height >= ring_degrees && (key.elevation < 0) != (other.elevation < 0))
-                        return false;
+                    if (std::abs(other.elevation) == 90 || other == key || crosses(other)) return false;
                     const auto turn = std::remainder(other.azimuth - key.azimuth, 360.);
                     return std::abs(turn) + std::abs(key.elevation - other.elevation) <= cell_degrees / 8. &&
                            !find(other);
                 };
                 const auto solve = [&]<class T>(T, const auto&... neighbours) -> const PsrExtentPower& {
-                    const auto group = psr_extent_lanes(layout, T{key.azimuth, neighbours.azimuth...},
-                                                        T{key.elevation, neighbours.elevation...}, key.arc,
-                                                        spread, radial, scratch);
+                    T az{key.azimuth, neighbours.azimuth...};
+                    T el{key.elevation, neighbours.elevation...};
+                    // At a three-centre tail duplicate the first ray in the
+                    // unused lane. Only real neighbours enter the cache.
+                    if constexpr (1 + sizeof...(neighbours) < lanes<T>) {
+                        az[3] = az[0];
+                        el[3] = el[0];
+                    }
+                    const auto group = psr_extent_lanes(layout, az, el, key.arc, spread, radial, scratch);
                     unsigned i = 1;
                     (remember(neighbours, group[i++]), ...);
                     return remember(key, group[0]);
@@ -110,7 +117,8 @@ class Motion {
                         const auto third = lookahead(2);
                         if (third && eligible(*third) && *third != *other) {
                             const auto fourth = lookahead(3);
-                            if (fourth && eligible(*fourth) && *fourth != *third && *fourth != *other)
+                            if (!fourth || crosses(*fourth)) return solve(Quad{}, *other, *third);
+                            if (eligible(*fourth) && *fourth != *third && *fourth != *other)
                                 return solve(Quad{}, *other, *third, *fourth);
                         }
                     }

@@ -327,26 +327,35 @@ void paired_folds(const auto& equator, const auto& hull) {
 
 void grouped_motion(Layout layout) {
     using namespace ooa::detail::psr;
-    // Two interleaved paths straddle the equator. Each path should
-    // precompute its next direction, including negative zero on the upper side.
-    Motion motion(layout);
-    // A fifth point makes a cache miss on either path observable.
-    constexpr std::array elevations{-.25, -0., -.125, .125, -.0625};
-    constexpr ooa::PointSpread ring{0, elevations.size(), 150, ring_degrees};
-    const auto at = [&](std::int64_t i) { return std::pair{30. + .125 * i, elevations[i]}; };
-    std::array<bool, elevations.size()> looked_ahead{};
-    for (unsigned i = 0; i < elevations.size(); ++i) {
-        const auto [az, el] = at(i);
-        const auto& actual = motion.get(az, el, true, ring, {}, i, elevations.size(), [&](std::int64_t j) {
-            looked_ahead[i] = true;
-            return std::optional{at(j)};
-        });
-        const auto scalar = ooa::detail::psr_extent_power(layout, az, el, true, ring, {});
-        if (actual.power != scalar.power || actual.scale_radius != scalar.scale_radius)
-            throw std::runtime_error("interleaved cap changed individual powers");
-    }
-    if (!looked_ahead[1] || looked_ahead[2] || looked_ahead[3])
+    // A fifth point makes cache misses on either path observable.
+    constexpr auto count = 5u;
+    const auto lookaheads = [&](const std::array<double, count>& elevations) {
+        Motion motion(layout);
+        constexpr ooa::PointSpread ring{0, count, 150, ring_degrees};
+        const auto at = [&](std::int64_t i) { return std::pair{30. + .125 * i, elevations[i]}; };
+        std::array<bool, count> looked_ahead{};
+        for (unsigned i = 0; i < elevations.size(); ++i) {
+            const auto [az, el] = at(i);
+            const auto& actual = motion.get(az, el, true, ring, {}, i, elevations.size(), [&](std::int64_t j) {
+                looked_ahead[i] = true;
+                return std::optional{at(j)};
+            });
+            const auto scalar = ooa::detail::psr_extent_power(layout, az, el, true, ring, {});
+            if (actual.power != scalar.power || actual.scale_radius != scalar.scale_radius)
+                throw std::runtime_error("cap prefetch changed individual powers");
+        }
+        return looked_ahead;
+    };
+    // Each side of an interleaved path should precompute the following
+    // direction on that side. Negative zero belongs to the upper side.
+    const auto alternating = lookaheads({-.25, -0., -.125, .125, -.0625});
+    if (!alternating[1] || alternating[2] || alternating[3])
         throw std::runtime_error("cap prefetch paired opposite hemispheres");
+#ifdef OOA_PSR_QUAD
+    const auto crossing = lookaheads({-.25, -.125, -.0625, 0., .125});
+    if (crossing[1] || crossing[2] || !crossing[3])
+        throw std::runtime_error("cap prefetch lost the three directions before a crossing");
+#endif
 
     ExtentScratch scratch;
     // Nearby centres can send individual bearings to opposite
