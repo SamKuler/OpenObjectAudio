@@ -4,10 +4,10 @@
 
 | 输入 | 文件 | 渲染选择 |
 | --- | --- | --- |
-| E-AC-3/JOC | 裸流、MKV、MKA | 可重建、绑定和渲染的节目，ID 0–7，默认 0 |
+| E-AC-3/JOC | 裸流、MKV、MKA、MOV、普通及分片 MP4 | 可重建、绑定和渲染的节目，ID 0–7，默认 0 |
 | TrueHD | FBA 裸流（可带 16 字节时间戳）、MKV、MKA、普通及分片 MP4 | 48 kHz 第四呈现，布局见[支持矩阵](SUPPORT.md)。其他呈现的信号解码见[底层接口](formats/truehd.md) |
 
-CLI 和 `libooa_io` 共用原生 Matroska 与 MP4 索引。上表列出文件游标的输入范围。CLI 还可按 MP4 编辑列表解码 E-AC-3。目录保留全局流号，未识别的编码名称留空。
+CLI 和 `libooa_io` 共用原生 Matroska 与 MP4 索引。目录保留全局流号，未识别的编码名称留空。
 
 Matroska 的 `DiscardPadding` 按整个 Block 结算一次。带裁剪的 E-AC-3 Block 和 TrueHD Block 在还原帧头后最多 64 MiB。TrueHD 文件游标按原文件的字节区间跳转，使用帧头剥离压缩的音轨可通过 CLI 顺序解码。
 
@@ -38,6 +38,12 @@ print(result.path, result.frame_count)
 - `probe(path)` 读取目录，未知值为 `None`。E-AC-3 指定 `stream` 或 `programme` 才探测首个完整访问单元。TrueHD 指定 `stream` 时 `programmes` 为空。目录采样率是容器声明值，输出以 `audio.sample_rate` 为准。后续帧仍需逐帧验证。
 - `layout` 使用[原生 JOC 布局](SUPPORT.md#扬声器布局)或 `binaural`。双耳需要 48 kHz 和对应的 `oamd_binaural` 或 `truehd_binaural` 能力。文件接口采用核心默认渲染规则，遇到缺失的对象绑定或无法处理的控制会报告错误。
 - `read(n)` 返回 1 到 n 帧，允许短读。每个声道是一份 Python 持有的 `array('f')`，关闭后仍可使用。正常排空时返回 `None`，此时 `audio.frame_count` 为最终长度。此前长度可为 `None`。
+
+## JOC 电影时间线
+
+MOV 和 MP4 的每个音频样本承载一个完整的六块访问单元。打开后，`frame_count` 给出编辑后的长度。普通与分片 MP4 使用同一套媒体时钟和电影时钟换算。可按 `stream` 选音轨，再按 `programme` 选轨内节目。
+
+多段编辑按电影顺序交付，空编辑输出等长静音。向后重复播放时，游标先尝试复用当前 PCM 块，超出范围则从首个访问单元重建 JOC 和双耳滤波历史。内存只保留当前渲染块及索引，靠近片尾的重复区间可能需要较长预卷。编辑过程中须保持同一音频配置。读到文件结束时还会校验未被编辑选中的尾段。
 
 ## TrueHD 时间线与索引
 

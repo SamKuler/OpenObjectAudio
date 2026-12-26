@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """File cursors against independent CLI rendering of the authored JOC room signal."""
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -11,7 +12,8 @@ import tempfile
 from threading import Barrier
 import unittest
 
-from cli_tests import (ROOM_44100, eac3_crc, ebml, matroska, matroska_tracks, mkv_audio, mkv_block,
+from coded_mp4_fixture import movie
+from cli_tests import (ROOM_44100, eac3_crc, ec3_specific_box, ebml, matroska, matroska_tracks, mkv_audio, mkv_block,
                        mkv_headers, mp4_tracks, put_bits)
 from python_wrapper_tests import preload_sanitizer, wav_planes
 from truehd_containers import access_units
@@ -175,16 +177,90 @@ class FileTests(unittest.TestCase):
         self.assertEqual((track.codec, track.channels, track.sample_rate), ("eac3", 5, 48000))
         row = json.loads(subprocess.check_output([cli, "tracks", path]))
         self.assertEqual((row["codec"], row["channels"], row["sample_rate"]), ("eac3", 5, 48000))
-        for stream in (None, 0):
-            with self.assertRaises(ooa.Error) as failure:
-                lib.open(path, stream=stream, layout="5.1")
-            self.assertEqual(failure.exception.status_name, "unsupported")
+        self.assertEqual([p.programme for p in lib.probe(path, stream=0).programmes], [0])
         # The edit ends at AU 2. Flushing the JOC filters there would change
         # the final 512 samples compared with rendering the complete stream.
         _, ref = self.reference("5.1")
         out = self.work / "edit.wav"
         subprocess.run([cli, "render", path, "--target", "5.1", "-o", out], check=True, stdout=subprocess.DEVNULL)
         self.assertEqual(wav_planes(out), interval(ref, LEAD + 192, LEAD + 3072))
+
+        for stream in (None, 0):
+            with lib.open(path, stream=stream, layout="5.1") as audio:
+                self.assertEqual(audio.frame_count, 2880)
+                self.drain(audio, wav_planes(out), size=317)
+
+    def test_movie_replays_gaps_and_seeks(self):
+        # Both movie and media clock endpoints matter. Read backwards after
+        # crossing several access units, then revisit the same source span.
+        edits = [(13, -1), (2345, 8640), (11, -1), (888, 1), (2345, 8640), (17, -1)]
+        size = sum(n for n, _ in edits)
+        layouts = ["7.1.4", "binaural"] if self.binaural else ["7.1.4"]
+        references = {layout: self.reference(layout)[1] for layout in layouts}
+        for fragmented in (False, True):
+            data, _ = movie(self.units, [2880] * len(self.units), b"ec-3", ec3_specific_box(self.units),
+                            scale=90000, channels=5, movie_scale=48000, edits=edits,
+                            start=0 if fragmented else None)
+            src = self.work / f"replay-{fragmented}.mp4"
+            src.write_bytes(data)
+            for layout, planes in references.items():
+                with self.subTest(layout=layout, fragmented=fragmented):
+                    expected = []
+                    for plane in planes:
+                        late = plane[LEAD + 4608:LEAD + 4608 + 2345]
+                        zero = array("f", [0.]) * 17
+                        expected.append(zero[:13] + late + zero[:11] + plane[LEAD + 1:LEAD + 889] + late + zero)
+                    with lib.open(src, layout=layout) as audio:
+                        self.assertEqual((audio.stream, audio.frame_count), (1, size))
+                        self.drain(audio, expected, size=203)
+                        for pos in (size - 3, 12, 2358, 2369, 3257, 120, 0):
+                            audio.seek(sample=pos)
+                            self.read_block(audio, expected, pos, 57)
+                        audio.seek(sample=2367)
+                        with self.assertRaises(ooa.Error):
+                            audio.seek(sample=size + 1)
+                        self.drain(audio, expected, 2367)
+                    out = self.work / f"excerpt-{layout}-{fragmented}.wav"
+                    lib.render_file(src, out, stream=1, layout=layout, start_sample=2331, frame_count=1071)
+                    self.assertEqual(wav_planes(out), interval(expected, 2331, 3402))
+
+    def test_mp4_stream_and_programme_are_independent(self):
+        pairs = [patch_frame(unit, (self.bed_mask, 10, 1 << 3)) + patch_frame(unit, (18, 3, 1))
+                 for unit in self.units]
+        path = self.work / "two-tracks.m4a"
+        path.write_bytes(mp4_tracks([(self.units, 0, 2880, 48000), (pairs, 127, 3017, 96000)]))
+        with self.assertRaises(ooa.Error) as ambiguous:
+            lib.open(path, layout="7.1.4")
+        self.assertEqual(ambiguous.exception.status_name, "invalid_argument")
+        programmes = lib.probe(path, stream=1).programmes
+        self.assertEqual([(p.stream, p.programme) for p in programmes], [(1, 0), (1, 1)])
+        self.raw.write_bytes(b"".join(pairs))
+        _, ref = self.reference("7.1.4", programme=1)
+        with lib.open(path, stream=1, programme=1, layout="7.1.4") as audio:
+            self.assertEqual((audio.stream, audio.programme, audio.frame_count), (1, 1, 3017))
+            self.drain(audio, interval(ref, LEAD + 127, LEAD + 3144))
+
+    def test_mp4_edits_cannot_hide_broken_input(self):
+        path = self.work / "bad.mp4"
+        data, pos = movie(self.units, [1536] * len(self.units), b"ec-3", ec3_specific_box(self.units),
+                          scale=48000, channels=5, movie_scale=48000, edits=[(24, 0), (80, -1), (49, 1560)])
+        bad = bytearray(data)
+        bad[pos + sum(map(len, self.units[:-1]))] ^= 1
+        path.write_bytes(bad)
+        with lib.open(path, layout="5.1") as audio:
+            delivered = 0
+            while delivered < 153:
+                block = audio.read(509)
+                self.assertIsNotNone(block)
+                delivered += block.sample_count
+            self.assertEqual(delivered, 153)
+            with self.assertRaises(ooa.Error) as failed:
+                audio.read(1)
+            self.check_failed_reads(audio, failed.exception)
+        for count in (None, 153):
+            with self.assertRaises(ooa.Error):
+                lib.render_file(path, self.work / "partial.wav", layout="5.1", frame_count=count)
+            self.assertFalse((self.work / "partial.wav").exists())
 
     def test_mixed_matroska_directory_and_independent_cursors(self):
         if not lib.capabilities()["truehd_render"]:

@@ -26,10 +26,9 @@ inline uint32_t select_audio(const cli::InputContext& input, uint32_t stream) {
             fail(OOA_NOT_FOUND, "select_stream", "raw TrueHD has only stream 0");
         return 0;
     }
-    const bool allow_eac3 = !input.mov();
-    const auto usable = [allow_eac3](const container::AudioTrack &track) {
+    const auto usable = [](const container::AudioTrack &track) {
         return !track.encrypted && (track.codec == container::Codec::truehd ||
-                                    (allow_eac3 && track.codec == container::Codec::eac3));
+                                    track.codec == container::Codec::eac3);
     };
     if (stream == OOA_IO_AUTO_STREAM) {
         std::string candidates;
@@ -96,7 +95,7 @@ inline void probe(const std::filesystem::path &path, const ooa_io_probe_config &
         return;
     }
     auto audio = eac3_audio(std::move(input), stream);
-    const auto info = cli::first_programmes(false, [&](cli::Packet &packet) { return audio.read_demuxed(packet); },
+    const auto info = cli::first_programmes(audio.mov(), [&](cli::Packet &packet) { return audio.read_demuxed(packet); },
                                             [](ooa_status code, const char *error, std::optional<uint64_t> offset) {
                                                 fail(code, "first_access_unit", error, offset);
                                             });

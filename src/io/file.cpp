@@ -281,8 +281,10 @@ ooa_status OOA_CALL render_file(ooa_io_core core, const char* path, const char* 
             }
             if (count != OOA_IO_ALL_FRAMES) count -= n;
         }
-        if (player.truehd && !count && player.position() == format.frame_count)
-            player.truehd->finish();
+        if (!count && format.frame_count_known && player.position() == format.frame_count) {
+            if (player.truehd) player.truehd->finish();
+            else player.playback->finish();
+        }
         wave.close();
         outputs.publish();
         *info = format;

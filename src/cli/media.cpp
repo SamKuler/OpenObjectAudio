@@ -107,7 +107,11 @@ InputFile::InputFile(InputContext input, std::optional<unsigned> index)
     : context_(std::move(input)),
       track_(std::move(context_.reader_->select(index, {Codec::ac3, Codec::eac3}, context_.matroska()))) {
     if (mov()) {
-        movie_.emplace(eac3_timeline(track_, context_.file().movie_timescale));
+        try {
+            movie_.emplace(eac3_timeline(track_, context_.file().movie_timescale));
+        } catch (const std::runtime_error &e) {
+            throw InputError(OOA_CORRUPT, "edits", {}, e.what());
+        }
         // A single edit shifts the media clock. Replays retain the coded
         // packet time and expose each destination at PCM delivery.
         if (track_.edits.size() == 1) media_start_ = track_.edits.front().media_time;

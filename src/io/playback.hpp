@@ -5,6 +5,7 @@
 #include "../cli/eac3_file.hpp"
 #include "../cli/native_options.hpp"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -41,7 +42,7 @@ class Playback {
     std::exception_ptr failure_;
     std::unique_ptr<ooa_decoder, decltype(ooa_api_v1::decoder_destroy)> decoder_;
     std::unique_ptr<ooa_renderer, decltype(ooa_api_v1::renderer_destroy)> renderer_;
-    uint64_t epoch_{1}, elementary_{}, position_{};
+    uint64_t epoch_{1}, elementary_{}, position_{}, movie_position_{};
     bool finishing_{}, ended_{};
     ooa_io_info info_ = sized<ooa_io_info>();
 
@@ -76,6 +77,11 @@ class Playback {
     void configure() {
         auto format = sized<ooa_stream_config>();
         check(api_.decoder_pending_config(decoder_.get(), &format), "decoder_pending_config");
+        if (input_.mov() && format.sample_rate != input_.stream().sample_rate)
+            fail(OOA_CORRUPT, "configure", "audio sample rate differs from MP4 sample entry", format.source_byte_offset);
+        if (renderer_ && input_.placements())
+            fail(OOA_UNSUPPORTED, "configure", "audio configuration changed during MP4 edit playback",
+                 format.source_byte_offset);
         if (info_.sample_rate && info_.sample_rate != format.sample_rate)
             fail(OOA_UNSUPPORTED, "configure", "sample rate changed", format.source_byte_offset);
         if (renderer_) {
@@ -153,6 +159,10 @@ public:
         info_.written_size = info_.required_size = sizeof(info_);
         info_.stream = input_.stream().index;
         info_.programme = config.programme;
+        if (input_.mov()) {
+            info_.frame_count_known = 1;
+            info_.frame_count = input_.movie_frames();
+        }
         info_.layout = config.layout;
         for (const auto& [name, target] : cli::targets)
             if (target.first == config.layout) info_.channels = target.second;
@@ -169,11 +179,12 @@ public:
     }
 
     const ooa_io_info& info() const { return info_; }
-    uint64_t position() const { return position_; }
+    uint64_t position() const { return input_.placements() ? movie_position_ : position_; }
 
+private:
     // The current PCM block already contains these audible intervals. Their
     // index excludes trimmed gaps, so revisiting them needs no codec reset.
-    bool seek_buffered(uint64_t target) {
+    bool seek_media_buffered(uint64_t target) {
         if (failure_) return false;
         if (target == position_) return true;
         if (ready_.empty() || target < ready_.front().start ||
@@ -186,7 +197,7 @@ public:
 
     // The consumer commits only after a successful copy or WAVE write.
     template<class Accept>
-    uint32_t take(uint64_t limit, Accept accept, ooa_io_cancel cancel = nullptr, void* user = nullptr) {
+    uint32_t take_media(uint64_t limit, Accept accept, ooa_io_cancel cancel, void* user) {
         if (failure_) std::rethrow_exception(failure_);
         while (next_ == ready_.size()) {
             if (ended_) return 0;
@@ -210,11 +221,98 @@ public:
         return count;
     }
 
-    void skip_to(uint64_t target, ooa_io_cancel cancel = nullptr, void* user = nullptr) {
+    void skip_media(uint64_t target, ooa_io_cancel cancel, void* user) {
+        if (seek_media_buffered(target)) return;
+        if (target < position_) {
+            // JOC predictors and binaural history depend on all prior AUs.
+            // Replay the same indexed input without retaining the whole track.
+            renderer_.reset();
+            check(api_.decoder_reset(decoder_.get(), ++epoch_), "decoder_reset");
+            input_.rewind_movie();
+            data_ = {};
+            cuts_ = {};
+            selected_ = {};
+            ready_.clear();
+            next_ = 0;
+            elementary_ = position_ = 0;
+            finishing_ = ended_ = false;
+        }
         while (position_ < target) {
-            if (!take(target - position_, [](auto, auto, auto) {}, cancel, user))
+            if (!take_media(target - position_, [](auto, auto, auto) {}, cancel, user))
                 fail(OOA_INVALID_ARGUMENT, "seek", "sample beyond end of file");
         }
+    }
+    // Destination cuts are ordered even if their source intervals repeat.
+    // A missing source offset represents an empty edit or rounding gap.
+    struct Span {
+        std::optional<uint64_t> media;
+        uint64_t count;
+    };
+
+    static Span locate(const mp4::PcmTimeline& timeline, uint64_t sample) {
+        const auto at = static_cast<int64_t>(sample);
+        const auto it = std::ranges::upper_bound(timeline.cuts, at, {}, [](const auto& cut) {
+            return cut.destination + (cut.media.end - cut.media.begin);
+        });
+        if (it == timeline.cuts.end() || at < it->destination) {
+            const auto next = it == timeline.cuts.end() ? timeline.frames : it->destination;
+            return {std::nullopt, static_cast<uint64_t>(next - at)};
+        }
+        const auto from = it->media.begin + (at - it->destination);
+        return {from, static_cast<uint64_t>(it->media.end - from)};
+    }
+
+public:
+    bool seek_buffered(uint64_t target) {
+        const auto* timeline = input_.placements();
+        if (!timeline) return seek_media_buffered(target);
+        if (failure_ || target > info_.frame_count) return false;
+        const auto span = locate(*timeline, target);
+        if (span.media && !seek_media_buffered(*span.media)) return false;
+        movie_position_ = target;
+        return true;
+    }
+
+    void skip_to(uint64_t target, ooa_io_cancel cancel = nullptr, void* user = nullptr) {
+        const auto* timeline = input_.placements();
+        if (!timeline) return skip_media(target, cancel, user);
+        if (target > info_.frame_count) fail(OOA_INVALID_ARGUMENT, "seek", "sample beyond end of file");
+        const auto span = locate(*timeline, target);
+        if (span.media) skip_media(*span.media, cancel, user);
+        movie_position_ = target;
+    }
+
+    template<class Accept>
+    uint32_t take(uint64_t limit, Accept accept) {
+        const auto* timeline = input_.placements();
+        if (!timeline) return take_media(limit, accept, nullptr, nullptr);
+        if (failure_) std::rethrow_exception(failure_);
+        const auto span = locate(*timeline, movie_position_);
+        if (!span.count) {
+            finish();
+            return 0;
+        }
+        limit = std::min(limit, span.count);
+        uint32_t count;
+        if (span.media) {
+            skip_media(*span.media, nullptr, nullptr);
+            count = take_media(limit, accept, nullptr, nullptr);
+            if (!count) fail(OOA_CORRUPT, "edits", "MP4 edit exceeds decoded audio");
+        } else {
+            static constexpr std::array<float, 2048> silence{};
+            std::array<cli::Plane, std::size(ooa_io_info{}.speakers)> planes;
+            std::fill_n(planes.begin(), info_.channels, cli::Plane{silence.data(), 1});
+            count = static_cast<uint32_t>(std::min<uint64_t>(limit, silence.size()));
+            accept(std::span(planes).first(info_.channels), 0, count);
+        }
+        movie_position_ += count;
+        return count;
+    }
+
+    // A movie can end with silence or a replay of earlier media. Validate
+    // the rest of the coded track before reporting EOF or publishing a file.
+    void finish() {
+        while (take_media(UINT64_MAX, [](auto, auto, auto) {}, nullptr, nullptr)) {}
     }
 };
 

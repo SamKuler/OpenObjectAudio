@@ -92,6 +92,10 @@ class InputFile {
     // Simple source intersections work across decoder configuration changes.
     // Replays and gaps require explicit destinations in the output WAVE.
     const ooa::mp4::PcmTimeline *placements() const;
+    int64_t movie_frames() const { return movie_->frames; }
+    // A movie packet owns a complete AU. No pending lace or partial
+    // syncframe can survive a rewind of this packet index.
+    void rewind_movie() { packet_index_ = 0; }
     ooa::mp4::Window movie_window() const { return movie_->cuts.front().media; }
 
   private:
