@@ -35,6 +35,7 @@ static void negotiate(void) {
     for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     const uint32_t v11 = offsetof(ooa_io_api_v1, ac4_mix);
     CHECK(ooa_io_get_api(1, 2, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
+    CHECK(ooa_io_get_api(1, 3, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
     CHECK(ooa_io_get_api(1, 1, v11 - 1, &io) == OOA_BUFFER_TOO_SMALL);
     CHECK(ooa_io_get_api(1, 1, v11, &io) == OOA_OK);
     CHECK(io.written_size == v11 && io.stats);
@@ -113,9 +114,11 @@ static void probe(const char* path) {
 
 // c_api_room.ec3 is one authored AU. Raw output retains the full JOC filter response.
 enum { channels = 6, frames = 577 + 1536 + 575 };
-static float reference[channels][frames];
+enum { max_channels = 64, old_info = offsetof(ooa_io_info, speakers) + 16 * sizeof(ooa_speaker) };
+static float reference[max_channels][frames];
+static unsigned reference_channels;
 
-static void render_reference(const char* path) {
+static void render_reference(const char* path, ooa_array speakers) {
     uint8_t bytes[432];
     FILE* file = fopen(path, "rb");
     CHECK(file && fread(bytes, 1, sizeof(bytes), file) == sizeof(bytes) && fclose(file) == 0);
@@ -134,15 +137,22 @@ static void render_reference(const char* path) {
 
     ooa_render_config rc = {.struct_size = sizeof(rc), .profile = OOA_OAMD_PROFILE,
                             .layout = OOA_5_1, .sample_rate = 48000};
+    reference_channels = speakers.count ? speakers.count : channels;
+    if (speakers.count) {
+        rc.layout = OOA_LAYOUT_CUSTOM;
+        rc.speakers = speakers;
+        rc.native_profile_known = 1;
+        rc.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+    }
     ooa_renderer* renderer = NULL;
     CHECK(core.renderer_create(&rc, &renderer) == OOA_OK);
     uint32_t at = 0;
     ooa_status status;
     while ((status = core.decoder_receive(decoder, &frame)) == OOA_OK) {
         CHECK(at < frames);
-        float* planes[channels];
-        for (unsigned c = 0; c < channels; ++c) planes[c] = reference[c] + at;
-        ooa_audio_buffer out = {sizeof(out), channels, frames - at, planes, NULL};
+        float* planes[max_channels];
+        for (unsigned c = 0; c < reference_channels; ++c) planes[c] = reference[c] + at;
+        ooa_audio_buffer out = {sizeof(out), reference_channels, frames - at, planes, NULL};
         ooa_render_result result = INIT(ooa_render_result);
         CHECK(core.renderer_process(renderer, frame, &out, &result) == OOA_OK);
         CHECK(result.output_frames > 0 && result.output_frames <= frames - at);
@@ -152,7 +162,7 @@ static void render_reference(const char* path) {
     CHECK(status == OOA_END && at == frames);
     core.renderer_destroy(renderer);
     core.decoder_destroy(decoder);
-    for (unsigned c = 4; c < channels; ++c) {
+    for (unsigned c = reference_channels > 1 ? reference_channels - 2 : 0; c < reference_channels; ++c) {
         int signal = 0;
         for (unsigned i = 0; i < frames; ++i) signal |= reference[c][i] > 0.01f;
         CHECK(signal);
@@ -161,25 +171,26 @@ static void render_reference(const char* path) {
 
 static void read_range(ooa_pcm_cursor* cursor, uint32_t at, uint32_t end, int interleaved) {
     // Padding separates neighbouring interleaved frames in the host's ring buffer.
-    enum { capacity = 257, stride = channels + 1 };
-    float samples[capacity * stride], *planes[channels];
-    uint32_t strides[channels];
-    for (unsigned c = 0; c < channels; ++c) {
+    enum { capacity = 257 };
+    const unsigned stride = reference_channels + 1;
+    float samples[capacity * (max_channels + 1)], *planes[max_channels];
+    uint32_t strides[max_channels];
+    for (unsigned c = 0; c < reference_channels; ++c) {
         planes[c] = samples + (interleaved ? c : c * capacity);
         strides[c] = interleaved ? stride : 1;
     }
     while (at < end) {
         for (unsigned i = 0; i < capacity * stride; ++i) samples[i] = 123;
         const uint32_t request = end - at < capacity ? end - at : capacity;
-        ooa_audio_buffer out = {sizeof(out), channels, request, planes, interleaved ? strides : NULL};
+        ooa_audio_buffer out = {sizeof(out), reference_channels, request, planes, interleaved ? strides : NULL};
         ooa_io_block block = INIT(ooa_io_block);
         CHECK(io.read(cursor, &out, &block, NULL) == OOA_OK);
         CHECK(block.written_size == sizeof(block) && block.start_sample == at);
         CHECK(block.frames && block.frames <= request);
         for (unsigned i = 0; i < capacity; ++i) {
-            for (unsigned c = 0; c < channels; ++c)
+            for (unsigned c = 0; c < reference_channels; ++c)
                 CHECK(planes[c][i * strides[c]] == (i < block.frames ? reference[c][at + i] : 123));
-            if (interleaved) CHECK(samples[i * stride + channels] == 123);
+            if (interleaved) CHECK(samples[i * stride + reference_channels] == 123);
         }
         at += block.frames;
     }
@@ -211,7 +222,7 @@ static void playback(const char* path, int enabled) {
     const uint32_t roles[] = {OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE,
                               OOA_LFE, OOA_SURROUND_LEFT, OOA_SURROUND_RIGHT};
     for (unsigned c = 0; c < channels; ++c) CHECK(info.speakers[c].role == roles[c]);
-    render_reference(path);
+    render_reference(path, cfg.speakers);
     read_range(first, 0, 913, 1);
     CHECK(created > 0);
     const unsigned opened = created;
@@ -250,6 +261,78 @@ static void playback(const char* path, int enabled) {
     io.close(second);
 }
 
+static void legacy_info(const char* path) {
+    ooa_io_info info;
+    memset(&info, 0xa5, sizeof(info));
+    info.struct_size = old_info;
+    ooa_io_config cfg = {.struct_size = offsetof(ooa_io_config, speakers), .layout = OOA_5_1,
+                         .index_path = "unused.idx", .speakers = {NULL, 64, 0}};
+    ooa_pcm_cursor* cursor = NULL;
+    // A 1.1 caller passes index_path but has no speaker array. JOC rejects a TrueHD index.
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_UNSUPPORTED && !cursor);
+    cfg.index_path = NULL;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_OK);
+    CHECK(info.struct_size == old_info && info.written_size == old_info && info.channels == channels);
+    CHECK(info.required_size == sizeof(info) && info.speakers[5].role == OOA_SURROUND_RIGHT);
+    for (size_t i = old_info; i < sizeof(info); ++i) CHECK(((unsigned char*)&info)[i] == 0xa5);
+    io.close(cursor);
+}
+
+static void invalid_target(const char* path) {
+    ooa_speaker speaker = {sizeof(speaker), OOA_CUSTOM, 7, 1, 26, 0, 1};
+    ooa_io_config cfg = {.struct_size = sizeof(cfg), .layout = OOA_STEREO,
+                         .speakers = {&speaker, 1, sizeof(speaker)}};
+    ooa_io_info info = INIT(ooa_io_info);
+    ooa_pcm_cursor* cursor = NULL;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+    cfg.layout = OOA_LAYOUT_CUSTOM;
+    cfg.speakers.count = 0;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+    cfg.speakers.count = max_channels + 1;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+    cfg.speakers.count = 1;
+    cfg.speakers.stride = sizeof(speaker) - 1;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+}
+
+static void custom_target(const char* path, unsigned count) {
+    // Extended records exercise byte strides. Place both active bed labels
+    // on the final pair to verify routing beyond the legacy 16 planes.
+    struct entry { ooa_speaker speaker; uint64_t extra; } entries[max_channels] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        ooa_speaker* s = &entries[i].speaker;
+        *s = (ooa_speaker){sizeof(struct entry), OOA_CUSTOM, i + 1, 1, 170.0 - i * 5.0, 5.0, 1.5};
+        if (count > 1 && i + 2 >= count) {
+            s->role = i + 1 == count ? OOA_TOP_REAR_RIGHT : OOA_TOP_REAR_LEFT;
+            s->custom_id = 0;
+        }
+    }
+    ooa_io_config cfg = {.struct_size = sizeof(cfg), .layout = OOA_LAYOUT_CUSTOM,
+                         .speakers = {entries, count, sizeof(struct entry)}};
+    ooa_pcm_cursor* cursor = NULL;
+    ooa_io_info info = INIT(ooa_io_info);
+    if (count > 16) {
+        info.struct_size = old_info;
+        CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_BUFFER_TOO_SMALL && !cursor);
+        info.struct_size = sizeof(info);
+    }
+    render_reference(path, cfg.speakers);
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_OK);
+    CHECK(info.layout == OOA_LAYOUT_CUSTOM && info.channels == count);
+    for (unsigned i = 0; i < count; ++i) {
+        const ooa_speaker* s = &info.speakers[i];
+        const ooa_speaker* in = &entries[i].speaker;
+        CHECK(s->struct_size == sizeof(*s) && s->role == in->role && s->custom_id == in->custom_id);
+        CHECK(s->position_known && s->azimuth == in->azimuth && s->elevation == in->elevation &&
+              s->distance == in->distance);
+    }
+    memset(entries, 0, sizeof(entries));
+    read_range(cursor, 0, frames, 1);
+    CHECK(io.seek(cursor, 313, NULL, NULL, NULL) == OOA_OK);
+    read_range(cursor, 313, frames, 0);
+    io.close(cursor);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 || argc == 3);
     negotiate();
@@ -257,6 +340,12 @@ int main(int argc, char** argv) {
     if (argc == 3) CHECK(!strcmp(argv[2], enabled ? "1" : "0"));
     probe(argv[1]);
     playback(argv[1], enabled);
+    if (enabled) {
+        legacy_info(argv[1]);
+        invalid_target(argv[1]);
+        custom_target(argv[1], 1);
+        custom_target(argv[1], max_channels);
+    }
     CHECK(created == destroyed);
     return 0;
 }
