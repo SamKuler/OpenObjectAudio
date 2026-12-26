@@ -298,7 +298,20 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
                 continue;
             }
         }
-        if (!header.period_bytes || !fill(input, header.period_bytes)) {
+        const bool complete = header.period_bytes && fill(input, header.period_bytes);
+        auto period = candidate().subspan(checked);
+        if (complete) period = period.first(header.period_bytes);
+        if (header.period_bytes && !header.pause) {
+            // A false long period can already contain the next complete
+            // AU. Check the available prefix before waiting for more data.
+            const auto result = reader.push(header, period, sync != nullptr);
+            if (!result.error.empty()) {
+                if (!sync) return reject(result.error, result.sequence_error ? offset : offset + checked);
+                restart();
+                continue;
+            }
+        }
+        if (!complete) {
             if (!draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
             if (!sync) {
                 if (candidate().size() == checked) return reject("truncated DTS-UHD sequence", offset);
@@ -307,7 +320,6 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             restart();
             continue;
         }
-        const auto period = candidate().subspan(checked, header.period_bytes);
         if (header.pause) {
             if (std::ranges::any_of(period.subspan(10), [](auto b) { return b != 0; })) {
                 if (!sync) return reject("nonzero DTS pause stuffing", offset);
@@ -318,12 +330,6 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             pause_frames += 3;
             advance(period.size());
             header = {};
-            continue;
-        }
-        const auto result = reader.push(header, period, sync != nullptr);
-        if (!result.error.empty()) {
-            if (!sync) return reject(result.error, result.sequence_error ? offset : offset + checked);
-            restart();
             continue;
         }
         checked += period.size();

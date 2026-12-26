@@ -8,6 +8,13 @@ namespace ooa::detail {
 // IEC 61937-1 §6.3 reserves four zero subframes after the payload.
 inline constexpr std::size_t iec61937_overhead = 8 + 8; // Preamble and gap in bytes.
 
+// Type IV profile 0 aligns the preamble, wrapper and AU together.
+// Pd counts the wrapper, AU and alignment padding on both carriers.
+inline constexpr std::size_t dts_hd_pd(std::size_t wrapped_bytes) {
+    constexpr std::size_t alignment = 16;
+    return ((8 + wrapped_bytes + alignment - 1) / alignment) * alignment - 8;
+}
+
 // IEC 61937-9. MAT marker words and offsets measured on synthetic FBA
 // streams with FFmpeg 9.1 spdif. Payload offsets exclude the IEC preamble.
 namespace mat {

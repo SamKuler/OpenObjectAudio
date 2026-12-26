@@ -2,7 +2,9 @@
 """Offline DTS Type IV capture entry, loss of lock and reacquisition."""
 import argparse
 import json
+import os
 from pathlib import Path
+import select
 from struct import pack
 import subprocess
 import tempfile
@@ -101,12 +103,47 @@ class Resync(unittest.TestCase):
         # The false Pa straddles a 32 KiB file read. Its declared 65536-byte
         # period never completes, but two valid AUs remain at EOF.
         decoy = reference([sync], 65536, 1, 4, False)[0][:43]
+        decoy = decoy[:6] + pack('<H', 65520) + decoy[8:]
         prefix = bytes(32765) + decoy + b'x'
         wire = reference([sync, predicted], 4096, 4, 2, True)[0]
         tail = wire[:4099]
         self.receive(prefix + tail, reject=True)
         self.check(prefix + wire + tail, unit(sync, 'fefe', 0, len(prefix)), unit(predicted, 'fefe'),
                    tail=dict(type='trailing_discard', discarded_bytes=len(tail)))
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_before_eof(self):
+        sync, prediction = pair()
+        a, b = (uneven(au, False) for au in (sync, prediction))
+        # The second burst changes period mid-AU. Even a cold retry must
+        # reject its nonzero index. The next prediction has lost its sync.
+        bad = b[4096:4100] + pack('<HH', 0x0d11, 65520) + b[4104:4108]
+        lost = b[:4096] + bad + b
+        recovered = reference([sync], 2048, 8, 4, True)[0]
+        offset = len(a + lost)
+        clock = self.root / 'live.clock'
+        clock.write_text(f'71 192000 2 {(offset + len(recovered)) // 4}\n', encoding='ascii')
+        for options in (('--resync',), ('--clock', clock)):
+            with self.subTest(mode=options[0]):
+                dst = self.root / 'live.dts'
+                cmd = [args.streams, 'unpack', 'dts-iv', '-', dst, *options]
+                with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                    for i, data in enumerate((a, lost + recovered)):
+                        proc.stdin.write(data)
+                        proc.stdin.flush()
+                        self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'AU blocked on further input')
+                        row = json.loads(proc.stdout.readline())
+                        self.assertEqual((row['segment_index'], row['first_carrier_frame']), (i, 0))
+                        self.assertEqual(dst.read_bytes(), sync * (i + 1))
+                    self.assertEqual((row['byte_offset'], row['discarded_bytes']), (offset, len(lost)))
+                    self.assertEqual((row['mapping'], row['bursts_per_au'], row['nominal_delay_frames']),
+                                     ('fefe', 8, 5120))
+                    if options[0] == '--clock':
+                        self.assertEqual(row['capture_first_carrier_frame'], 71 + offset // 4)
+                        self.assertEqual(row['missing_carrier_frames'], 0)
+                    self.assertEqual(proc.communicate(timeout=5)[0], b'')
+                    self.assertEqual(proc.returncode, 0)
+                dst.unlink()
 
     def test_pause_and_clean_switches(self):
         sync, predicted = pair()

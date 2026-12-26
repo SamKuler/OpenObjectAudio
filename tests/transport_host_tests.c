@@ -494,9 +494,54 @@ static void timed_gaps(const uint8_t* wire) {
     api.destroy_receiver(h);
 }
 
+static void live_recovery(const uint8_t* wire, uint32_t period) {
+    /* Each 65536-byte candidate is already impossible when a complete
+       shorter AU arrives. No further data, clock jump or EOF is available. */
+    const uint8_t decoys[][20] = {
+        /* Raw, fragment 1 without fragment 0. */
+        {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x0d, 0xf0, 0xff, 0x40, 0x24},
+        /* FEFE chunk size disagrees with Pd. */
+        {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x0d, 0xf0, 0xff, 1, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe, 7},
+        /* HD: the 40000-byte AU fits, but its aligned length disagrees with Pd. */
+        {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x05, 0xe8, 0xff, 0, 1, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe, 0x40, 0x9c},
+        /* The next Pa lands inside the padding of an interrupted period. */
+        {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x0d, 3, 0, 0x40, 0x20, 0, 0x41},
+    };
+    ooa_transport_receiver* h;
+    CHECK(api.create_dts_receiver(&h) == OOA_TRANSPORT_OK);
+    for (unsigned i = 0; i < sizeof(decoys) / sizeof(*decoys); ++i) {
+        ooa_transport_sync_unit out;
+        CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+        for (unsigned j = 0; j < sizeof(decoys[i]); ++j)
+            CHECK(api.receive_dts_sync(h, decoys[i] + j, 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts_sync(h, wire, period - 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts_sync(h, wire + period - 1, 1, &out) == OOA_TRANSPORT_OK);
+        CHECK(out.unit.consumed_bytes == 1 && out.unit.byte_offset == sizeof(decoys[i]));
+        CHECK(out.discarded_bytes == sizeof(decoys[i]) && !out.unit.first_carrier_frame);
+        CHECK(out.unit.byte_count == sizeof(uhd_sync) && !memcmp(out.unit.bytes, uhd_sync, sizeof(uhd_sync)));
+
+        const ooa_transport_delivery prefix = {71, 192000, 2, 5, 20};
+        const ooa_transport_delivery block = {76, 192000, 2, period / 4, period};
+        ooa_transport_timed_unit timed;
+        CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+        CHECK(api.receive_dts_timed(h, decoys[i], &prefix, &timed) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts_timed(h, wire, &block, &timed) == OOA_TRANSPORT_OK);
+        CHECK(timed.capture_first_carrier_frame == 76 && !timed.missing_carrier_frames);
+        CHECK(timed.sync.discarded_bytes == 20 && timed.sync.unit.consumed_bytes == period);
+
+        /* Strict input stops at the bad period. Its padding first
+           becomes invalid when the next Pa starts. */
+        CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+        ooa_transport_status status = api.receive_dts(h, decoys[i], sizeof(decoys[i]), &out.unit);
+        if (status == OOA_TRANSPORT_NEED_INPUT) status = api.receive_dts(h, wire, 1, &out.unit);
+        CHECK(status == OOA_TRANSPORT_REJECTED && !out.unit.byte_offset && out.unit.error);
+    }
+    api.destroy_receiver(h);
+}
+
 static void sync_replay(void) {
-    /* Interrupt a real eight-lane period with two unaligned two-lane periods.
-       Recover once after the outer period fills and once by draining at EOF. */
+    /* Place two unaligned two-lane periods inside a declared payload.
+       A plausible outer candidate must survive until it fills or EOF. */
     enum { period = 16384, prefix = period / 2 + 1, end = prefix + 2 * period };
     static uint8_t capture[4 * period];
     ooa_transport* sender;
@@ -505,11 +550,14 @@ static void sync_replay(void) {
     CHECK(api.push_sequence(sender, uhd_sync, sizeof(uhd_sync), &seq) == OOA_TRANSPORT_OK);
     CHECK(seq.bursts[0].byte_count == sizeof(capture));
     memcpy(capture, seq.bursts[0].bytes, sizeof(capture));
+    capture[6] = 0xf0;
+    capture[7] = 0xff;
     api.destroy(sender);
     CHECK(api.create_dts_uhd(2, 1, 4, &sender) == OOA_TRANSPORT_OK);
     CHECK(api.push_sequence(sender, uhd_sync, sizeof(uhd_sync), &seq) == OOA_TRANSPORT_OK);
     CHECK(seq.bursts[0].byte_count == period);
     const uint8_t* wire = seq.bursts[0].bytes;
+    live_recovery(wire, period);
     memcpy(capture + prefix, wire, period);
     memcpy(capture + prefix + period, wire, period);
     ooa_transport_receiver* h;

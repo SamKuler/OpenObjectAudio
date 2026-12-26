@@ -7,6 +7,10 @@
 
 namespace ooa::iec {
 
+static bool chunk_marker(Bytes wire) {
+    return !word(wire, 10) && !word(wire, 12) && !word(wire, 14) && word(wire, 16) == 0xfefe;
+}
+
 std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noexcept {
     if (word(preamble, 0) != 0xf872 || word(preamble, 2) != 0x4e1f) return "invalid IEC sync";
     const auto pc = word(preamble, 4);
@@ -26,6 +30,17 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noe
     period_bytes = 2048u << code;
     if (!pd || pd > period_bytes - detail::iec61937_overhead) return "invalid IEC length";
     return {};
+}
+
+bool DtsIvHeader::nonzero_padding(Bytes wire, unsigned used) {
+    // The low byte of an odd final word precedes its last payload byte.
+    // Scan each new suffix once, even on byte-at-a-time pipe reads.
+    const std::size_t end = 8 + used + (used & 1);
+    if (wire.size() < end) return false;
+    if (!checked_ && (used & 1) && wire[end - 2]) return true;
+    const auto padding = wire.subspan(checked_ ? checked_ : end);
+    checked_ = wire.size();
+    return std::ranges::any_of(padding, [](auto byte) { return byte != 0; });
 }
 
 std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed) try {
@@ -48,10 +63,14 @@ std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed) try {
     return error;
 }
 
-DtsIvReader::Result DtsIvReader::read_hd(const DtsIvHeader& header, Bytes wire, bool resync) {
+DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool resync) {
     if (header.pd < 12) return {"short DTS-HD wrapper"};
+    if (wire.size() < 20) return {};
+    if (word(wire, 8) != 0x0100 || !chunk_marker(wire)) return {"invalid DTS-HD wrapper"};
     const auto size = word(wire, 18);
-    if (!size || size > header.pd - 12) return {"invalid DTS-HD wrapper length"};
+    if (!size || detail::dts_hd_pd(12 + size) != header.pd) return {"invalid DTS-HD wrapper length"};
+    if (header.nonzero_padding(wire, 12 + size)) return {"nonzero DTS-HD padding"};
+    if (wire.size() < header.period_bytes) return {};
     au_.resize(size);
     for (unsigned i = 0; i < size; ++i) au_[i] = wire[20 + (i ^ 1u)];
     if (!carrier_rate) {
@@ -69,7 +88,7 @@ DtsIvReader::Result DtsIvReader::read_hd(const DtsIvHeader& header, Bytes wire, 
     const auto packed = hd_.push_inspected(au_, parsed);
     if (!packed.error.empty()) return {packed.error};
     const auto& burst = packed.burst;
-    if (!std::ranges::equal(wire, burst.bytes)) return {"IEC payload or padding mismatch"};
+    if (word(wire, 4) != burst.pc) return {"DTS-HD period disagrees with payload"};
     if (carrier_rate && carrier_rate != burst.carrier_rate_hz) return {"carrier rate changed"};
     if (resync) {
         if (const auto error = check_xll(parsed); !error.empty()) return {error};
@@ -81,7 +100,7 @@ DtsIvReader::Result DtsIvReader::read_hd(const DtsIvHeader& header, Bytes wire, 
     return {};
 }
 
-DtsIvReader::Result DtsIvReader::push(const DtsIvHeader& header, Bytes wire, bool resync) {
+DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resync) {
     if ((carrier_rate || pending()) && header.uhd != (delay_factor != 0)) return {"IEC format changed"};
     if (!header.uhd) return read_hd(header, wire, resync);
 
@@ -89,34 +108,40 @@ DtsIvReader::Result DtsIvReader::push(const DtsIvHeader& header, Bytes wire, boo
     // compressed bytes in every fragment, including a one-burst AU.
     const auto pd = header.pd;
     if (pd < 2) return {"empty DTS-UHD fragment"};
+    if (wire.size() < 10) return {};
     const unsigned control = wire[9];
     const unsigned count = 1u << ((control >> 5) & 3);
     const unsigned factor = 8u >> (control & 3);
     if ((control & 0x80) || ((control >> 2) & 7) != next_) return {"invalid DTS-UHD burst index"};
+    // Only the first fragment identifies the mapping. The same 01 byte
+    // in a subsequent raw fragment can belong to the compressed audio.
+    const bool chunked = pending() ? fefe : wire[8] == 1;
     if (!pending()) {
         if (mode_ == Mode::verify_sender && carrier_rate && (count != bursts || factor != delay_factor))
             return {"DTS-UHD multi-burst configuration changed"};
-        // Raw AUs start with a sync or prediction marker. FEFE has 01
-        // immediately after MBControl. Only the first fragment identifies it.
-        if (carrier_rate && fefe != (wire[8] == 1)) return {"DTS-UHD payload mapping changed"};
-        fefe = wire[8] == 1;
+        if (carrier_rate && fefe != chunked) return {"DTS-UHD payload mapping changed"};
+    } else if (count != bursts || factor != delay_factor || header.period_bytes != period_bytes_) {
+        return {"inconsistent DTS-UHD sequence"};
+    } else if (mode_ == Mode::verify_sender && (pd > previous_size_ || pd + 1 < first_size_)) {
+        return {"inconsistent DTS-UHD fragments"};
+    }
+    if (chunked) {
+        if (pd <= 12 || wire[8] != 1) return {"invalid DTS-UHD FEFE chunk"};
+        if (wire.size() < 20) return {};
+        if (!chunk_marker(wire) || word(wire, 18) != pd - 12) return {"invalid DTS-UHD FEFE chunk"};
+    }
+    if (header.nonzero_padding(wire, pd)) return {"nonzero DTS-UHD padding"};
+    if (wire.size() < header.period_bytes) return {};
+    if (!pending()) {
+        fefe = chunked;
         bursts = count;
         delay_factor = factor;
         period_bytes_ = header.period_bytes;
-        first_size_ = previous_size_ = pd;
+        first_size_ = pd;
         au_.clear();
-    } else if (count != bursts || factor != delay_factor || header.period_bytes != period_bytes_) {
-        return {"inconsistent DTS-UHD sequence"};
     }
-    if (mode_ == Mode::verify_sender && (pd > previous_size_ || pd + 1 < first_size_))
-        return {"inconsistent DTS-UHD fragments"};
     previous_size_ = pd;
-    if (fefe && (pd <= 12 || wire[8] != 1 || word(wire, 10) || word(wire, 12) ||
-                 word(wire, 14) || word(wire, 16) != 0xfefe || word(wire, 18) != pd - 12))
-        return {"invalid DTS-UHD FEFE chunk"};
     for (unsigned i = fefe ? 12 : 1; i < pd; ++i) au_.push_back(wire[8 + (i ^ 1u)]);
-    for (unsigned i = pd; i < period_bytes_ - 8; ++i)
-        if (wire[8 + (i ^ 1u)]) return {"nonzero DTS-UHD padding"};
     if (++next_ != bursts) return {};
 
     const auto frame = framer_.probe(au_, true);

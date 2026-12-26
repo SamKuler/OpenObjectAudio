@@ -94,9 +94,7 @@ Iec61937Result DtsHdBurstPacker::push_inspected(std::span<const std::uint8_t> au
     // lanes, excluding the eight-byte IEC preamble.
     constexpr std::uint8_t prefix[]{1, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe};
     constexpr std::size_t wrapper = sizeof(prefix) + 2;
-    constexpr std::size_t alignment = 16;
-    const auto used = 8 + wrapper + au.size();
-    const auto pd = ((used + alignment - 1) / alignment) * alignment - 8;
+    const auto pd = detail::dts_hd_pd(wrapper + au.size());
     if (pd > period * 4 - detail::iec61937_overhead)
         return {"DTS-HD access unit exceeds burst capacity", parsed.exss_offset};
 

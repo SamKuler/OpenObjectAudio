@@ -137,6 +137,12 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 
 **预取解码恢复。** 两条预取流在 AU 2 缺失后，各次均跳过预测帧 AU 3，从同步帧 AU 4 重启 [OOA 原生解码](../../tests/transport_pbr_receiver.py)，AU 5 起恢复有效波形。48 和 192 kHz 共 44 次重启，核对 237,568 帧 5.1 PCM，其中 59,392 帧等待静音。六路样本与自写信号在原始时间位置的预期值相差不超过 `1e-6`。丢失判别、整帧取舍和解码器重启均由离线测试程序执行，范围限于每次单处中断。
 
+## 管道中的重同步
+
+[C11 宿主测试](../../tests/transport_host_tests.c)在一个 16,384 字节的完整周期之前插入 20 字节的残片，残片的 Pc 声明 65,536 字节。四组输入分别包含失序的 MBControl、长度冲突的 FEFE 块头、与 Pd 对齐长度冲突的 DTS-HD 包装头，以及在零填充区出现的下一处 Pa。严格模式均在前 21 字节内拒绝残片。按字节搜索时，宿主逐字节提交残片，再把有效周期的最后一字节单独提交。四组均在最后一字节到达时交付原始 AU。带时钟接收时，双通道载波起点为第 71 帧，四组均跳过 20 字节，在第 76 帧恢复。
+
+[POSIX 管道测试](../../tests/transport_resync.py)让 `ooa unpack dts-iv` 连续接收四突发 raw 和八突发 FEFE。中间一个 AU 的第二个突发突然改变周期，随后还有一个依赖旧历史的预测帧。`--resync` 与 `--clock` 都在输入管道保持打开时跳过 20,492 字节，从字节位置 36,876 交付下一同步 AU。段内时钟从零开始，名义延迟为 5,120 帧。`--clock` 的采集帧号为 9,290，缺帧数为零。测试核对了压缩字节与软件时钟，接收机锁定时间另测。
+
 ## 外部时间戳与重同步
 
 [互通工具](../../tools/verify_transport_interop.py)读取 [AndroidX 的 TS 样本](https://github.com/androidx/media/blob/8c6678b657ede1e7883fc164ef73ed483c7796c3/libraries/test_data/src/test/assets/media/ts/sample_dts_uhd.ts)与 [Media3 记录](https://github.com/androidx/media/blob/8c6678b657ede1e7883fc164ef73ed483c7796c3/libraries/test_data/src/test/assets/extractordumps/ts/sample_dts_uhd.ts.0.dump)。FFprobe 9.1 将私有 PES 识别为数据。以 90 kHz 时基减去首包 PTS 2,711,440，逐包核对时间、大小和 SHA-256。Media3 另提供微秒起点、同步标记和 Java 字节数组校验值。前 233 个间隔来自相邻 PTS，末包时长采用标称的 1,024/48,000 秒。
