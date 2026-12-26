@@ -35,20 +35,24 @@ struct Fields {
 // is distinct from the encoder having already folded a channel set.
 struct Mapping {
     bool primary{}, hierarchical{}, embedded{}, loro{};
-    unsigned speakers{}, first{}, targets{};
+    unsigned speakers{}, first{};
+    std::uint64_t target_mask{}; // One bit per destination plane, in active set order.
     std::optional<Fields> matrix;
 };
 
-// §8.6.2. A parallel matrix targets the primary group only. Its source
-// planes still follow every preceding set in the coded frame.
+// §8.3.2. Only bHierChSet members contribute columns to a hierarchical
+// matrix. Other selected sets still occupy their own decoded planes.
 struct MappingPrefix {
     unsigned total{}, primary{}, primary_sets{};
+    std::uint64_t hierarchy_mask{};
     bool primary_matrix{};
     // Only supplementary sets folded by the encoder establish the
     // reversal order. An independent replacement has no such fold.
     std::optional<bool> embedded_hierarchy;
 
     void add(const Mapping& map, unsigned channels) {
+        // The direct speaker mask permits at most 32 distinct active feeds.
+        if (map.hierarchical) hierarchy_mask |= ((std::uint64_t{1} << channels) - 1) << total;
         total += channels;
         if (map.primary) {
             ++primary_sets;

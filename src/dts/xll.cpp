@@ -271,17 +271,22 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
         return {};
     }
     Mapping result{.primary = primary != 0, .hierarchical = hierarchy != 0, .embedded = embedded != 0,
-                   .loro = type == 1,
-                   .first = previous.total, .targets = hierarchy ? previous.total : previous.primary,
-                   .matrix = {}};
+                   .loro = type == 1, .first = previous.total, .matrix = {}};
     if (coefficients) {
-        unsigned count = (channels + 1) * result.targets;
+        unsigned count;
         if (primary) {
             // §8.3.2, p. 130. N covers the whole primary group regardless
             // of which set carries the reduction matrix.
             const auto remaining = following_primary(following, frame.channel_sets - previous.primary_sets - 1);
             if (!remaining) return {};
             count = (previous.primary + channels + *remaining) * outputs[type];
+        } else {
+            // §8.6.2.3–4. Parallel rows reach all primaries. A hierarchy
+            // reaches its earlier members and must lead to a primary set.
+            const auto primaries = (std::uint64_t{1} << previous.primary) - 1;
+            result.target_mask = hierarchy ? previous.hierarchy_mask : primaries;
+            if (!(result.target_mask & primaries)) return {};
+            count = (channels + 1) * std::popcount(result.target_mask);
         }
         result.matrix = Fields{bits};
         // C.9 reserves magnitudes above 241. Each supplementary row

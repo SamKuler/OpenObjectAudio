@@ -420,6 +420,9 @@ int main(int argc, char** argv) {
     Bytes xll_matrices;
     for (const auto& au : standalone::alternate::stream()) mode1::append(xll_matrices, au);
     write("xll-alternate-matrices.dts", xll_matrices, 1);
+    Bytes xll_hierarchy;
+    for (unsigned au = 0; au < 4; ++au) mode1::append(xll_hierarchy, standalone::alternate::hierarchy(au));
+    write("xll-hierarchy-versions.dts", xll_hierarchy, 1);
     Bytes xll_dual;
     for (const auto& au : standalone::alternate::dual_stream()) mode1::append(xll_dual, au);
     write("xll-alternate-192.dts", xll_dual, 1);

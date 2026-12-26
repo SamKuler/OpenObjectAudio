@@ -23,7 +23,7 @@ inline Bytes band_frame(unsigned rate_code, std::span<const Set> sets,
         h.put(2, 0); h.put(2, set.replacement);
         if (set.replacement) h.put(1, set.active);
         if (set.mask) {
-            h.put(1, !set.first_channel);
+            h.put(1, !set.first_channel || set.primary);
             h.put(1, !set.matrix.empty());
             if (!set.matrix.empty()) h.put(1, 1); // Embedded.
             h.put(1, !set.parallel);
@@ -169,6 +169,33 @@ inline Bytes frame(bool version, unsigned au, bool residual = false) {
     return xll_frame(body, 4);
 }
 
+// §8.3.2. Both C versions lie outside the hierarchy. Put them
+// between L and R when they are primary and after R otherwise.
+// The fixed surround matrix always carries exactly two target columns.
+inline Bytes hierarchy(unsigned au) {
+    const bool primary = au >= 2;
+    const auto centre_set = [=](unsigned ch, bool active) {
+        return Set{.channels = 1, .first_channel = ch, .mask = 1, .precision = 20,
+                   .primary = primary, .parallel = true, .replacement = 1, .active = active};
+    };
+    const bool second = au == 1 || au == 2;
+    const auto a = centre_set(2, !second), b = centre_set(6, second);
+    const Set l{1, 0, 2};
+    const Set r{.channels = 1, .first_channel = 1, .mask = 4, .primary = true};
+    const Set rear{.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = surround, .storage = 16};
+    Bytes body;
+    const std::initializer_list<Set> split{l, a, b, r, rear}, separate{{2, 0, 6}, a, b, rear};
+    const auto sets = primary ? split : separate;
+    append_sets(body, sets, 24, true, {0, 4}, [au](unsigned ch, unsigned i) {
+        const auto t = 1000 * au + i;
+        const auto direct = sample(ch, t);
+        if (ch >= 2) return direct;
+        return direct + fold(ch ? -46341 : 46341, sample(ch + 3, t), 7);
+    });
+    while ((14 + body.size()) % 4) body.push_back(0);
+    return wrap_xll(xll_frame(body, static_cast<unsigned>(sets.size()), true), 6, 24);
+}
+
 // The first frame waits one AU. Then B, B, A, one per AU.
 inline std::vector<Bytes> stream() {
     const auto first = frame(false, 1);
@@ -186,7 +213,7 @@ inline std::vector<Bytes> stream() {
 // independent centre signals. Only the fixed surrounds fold into L/R.
 // The separate version_rows case exercises OOA's compatibility convention
 // for embedded matrices on replacement sets.
-enum class Fold { low, both, hierarchical, version_rows };
+enum class Fold { low, both, hierarchical, detached_primary, version_rows };
 
 inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear_first = false) {
     using namespace dts_uhd_fixture::bands;
@@ -200,6 +227,12 @@ inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear
         sets[1].matrix = centre_a;
         sets[2].matrix = centre_b;
         sets[1].parallel = sets[2].parallel = true;
+    }
+    if (mode == Fold::detached_primary) {
+        sets[1].primary = sets[2].primary = true;
+        sets[1].parallel = sets[2].parallel = true;
+        sets[1].storage = sets[2].storage = 16;
+        sets[3].parallel = false;
     }
     // A fixed hierarchical fold precedes every replacement. Its 2
     // targets and all 8 coefficients are fixed before either C version.
@@ -216,7 +249,7 @@ inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear
             const auto ch = set.first_channel + c;
             channels.push_back(analyse(2048, [=](unsigned i) {
                 const int x = static_cast<int>((ch + 1) * 1301 + 1000 * au + i);
-                return (i & 2 ? -x : x) * (ch == 2 || ch == 6 ? 16 : 1);
+                return (i & 2 ? -x : x) * ((ch == 2 || ch == 6) && mode != Fold::detached_primary ? 16 : 1);
             }));
         }
     }
@@ -244,6 +277,12 @@ inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear
             mix(channels[version ? 3 : 2], side ? gains.centre_right : gains.centre_left, 15);
         const int gain = mode == Fold::version_rows ? gains.surround : 46341;
         mix(channels[(rear_first ? 2 : 4) + side], side ? -gain : gain, 7);
+    }
+    if (mode == Fold::detached_primary) {
+        // Move the two independent versions in front of the L/R pair.
+        // Both bands and the seven history values still fold into L/R.
+        std::rotate(sets.begin(), sets.begin() + 1, sets.begin() + 3);
+        std::rotate(channels.begin(), channels.begin() + 2, channels.begin() + 4);
     }
     return band_frame(rate, sets, channels, upper);
 }

@@ -583,6 +583,14 @@ void replacement_matrices() {
             CHECK(before.pcm[6 * i + 2] * 0x1p23 == sample(second ? 6 : 2, i));
         }
     }
+    // Two independent versions, then the same versions between L and R.
+    // Only L/R participate in the hierarchy. The centre stays on its 20-bit grid.
+    for (unsigned au = 0; au < 4; ++au) {
+        const auto data = alt::hierarchy(au);
+        const auto unit = inspect_dts_access_unit(data, true);
+        CHECK(unit.status == DtsProbeStatus::frame_ready && unit.asset().xll.direct_speaker_mask == 0x3f);
+        expect(reader.decode(data), au == 1 || au == 2, au);
+    }
     // Conflicting or missing selections and a version with another position.
     rejected(custom({front, version(centre_a, 2, true), version(centre_b, 6, true), rear}));
     rejected(custom({front, version(centre_a, 2, false), version(centre_b, 6, false), rear}));
@@ -610,9 +618,25 @@ void replacement_matrices() {
     static constexpr unsigned rows[]{473, 497, 0, 0, 473, 0, 241, 0, 473, 0, 0, 0};
     const Set nested{.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = rows, .storage = 16};
     rejected(custom({front, version(centre_a, 2, false, false), version(centre_b, 6, true, false), nested}));
-    // Even when the versions themselves are independent, a subsequent
-    // hierarchical matrix would need to count replacement channels.
+    // Inactive hierarchy members make the number of columns ambiguous.
+    // With both versions outside it, the extra C column is invalid.
     rejected(custom({front, version({}, 2, false, false), version({}, 6, true, false), nested}));
+    rejected(custom({front, version({}, 2, false), version({}, 6, true), nested}));
+    // A participating active C and an inactive version outside the
+    // hierarchy give three targets by either physical or active count.
+    static constexpr unsigned routes[]{497, 497, 0, 0, 497, 0, 241, 0, 497, 0, 0, 497};
+    auto matrix = nested;
+    matrix.matrix = routes;
+    for (bool second : {false, true}) {
+        const auto a = version({}, 2, !second, second), b = version({}, 6, second, !second);
+        const auto bed = reader.decode(custom({front, a, b, matrix}));
+        CHECK(bed && bed.channels == 6);
+        for (unsigned i = 0; i < bed.frames; ++i) {
+            CHECK(bed.pcm[6*i] * 0x1p23 == sample(0, i) - 256 * sample(3, i));
+            CHECK(bed.pcm[6*i + 1] * 0x1p23 == sample(1, i) + 256 * sample(4, i));
+            CHECK(bed.pcm[6*i + 2] * 0x1p23 == sample(second ? 6 : 2, i) - 256 * sample(5, i));
+        }
+    }
     // Versions of a primary set change the number of parallel targets.
     const auto pair = [](unsigned first, bool active) {
         return Set{.channels = 2, .first_channel = first, .mask = 6, .primary = true, .replacement = 1, .active = active};
@@ -631,7 +655,7 @@ void replacement_bands() {
     const std::array roles{front_left, front_right, centre, lfe, surround_left, surround_right};
     for (const auto& [rate, clock] : {std::pair{4u, 0u}, std::pair{8u, 1u}, std::pair{14u, 2u}}) {
         dts::XllBedDecoder decoder;
-        for (const auto mode : {low, both, version_rows, hierarchical}) {
+        for (const auto mode : {low, both, version_rows, hierarchical, detached_primary}) {
             for (bool version : {false, true}) {
                 // Exercise both legal orders around the parallel fold.
                 const bool rear_first = version && (mode == low || mode == both);
@@ -648,7 +672,9 @@ void replacement_bands() {
                     for (unsigned c = 0; c < 6; ++c) {
                         const int value = static_cast<int>(1301 * (source[c] + 1) + 1000 * au + i);
                         const int signed_value = i & 2 ? -value : value;
-                        CHECK(bed.pcm[6 * i + c] * (c < 3 ? 0x1p23 : 0x1p15) == signed_value * (c == 2 ? 16 : 1));
+                        const auto centre_scale = mode == detached_primary ? 256 : 16;
+                        CHECK(bed.pcm[6 * i + c] * (c < 3 ? 0x1p23 : 0x1p15) ==
+                              signed_value * (c == 2 ? centre_scale : 1));
                     }
                 }
                 if (mode != both) continue;

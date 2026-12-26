@@ -135,6 +135,42 @@ class MixSets(unittest.TestCase):
             subprocess.run([args.fixture, root], check=True, stdout=subprocess.DEVNULL)
             check_loro(self, root / 'ma-loro.dts', 24, residual=True)
 
+    def test_hierarchy_versions(self):
+        # The selected C moves from outside the primary group to between
+        # L and R. Its signal bypasses both columns of the surround fold.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([args.fixture, root], check=True)
+            path = root / 'xll-hierarchy-versions.dts'
+            source = standalone(path, 6).samples
+            primary = xll_parts(source, kind=17, buffered=False)
+            extra = xll_parts(source[1:] + source[:1], kind=17)
+            src = root / 'mix.dts'
+            src.write_bytes(b''.join(mix_au(pair, (None, Direct(61)), channels=(6, 6),
+                                            layouts=(15,), order=(i % 2, 1 - i % 2))
+                                     for i, pair in enumerate(zip(primary, extra))))
+            expected = bytearray()
+            for au in range(4):
+                # The second asset has a one-AU wait, then plays B, A, A.
+                playing = (au, (au + 1) % 4) if au else (au,)
+                for t in range(512):
+                    values = [0] * 6
+                    for n in playing:
+                        centre = (2, 6, 6, 2)[n]
+                        for c, ch in enumerate((0, 1, centre, 5, 3, 4)):
+                            values[c] += ramp(ch, 1000 * n + t) * (1, 1, 16, 256, 256, 256)[c]
+                    expected.extend(pack('<6f', *(x / (1 << 23) for x in values)))
+            dst = root / 'mixed.f32'
+            command = [args.streams, 'decode', 'dts-mix', src, dst, '--presentation', '0']
+            report, = rows(subprocess.check_output(command, text=True))
+            self.assertEqual((report['asset_mask'], report['frames'], report['exss_xll']['muted_mask']),
+                             (3, 2048, 2))
+            self.assertEqual(report['speakers'], ['FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs'])
+            self.assertTrue(dst.read_bytes() == expected)
+            dst.unlink()
+            subprocess.run([*command, '--preroll', '2'], check=True, capture_output=True)
+            self.assertTrue(dst.read_bytes() == expected[1024 * 24:])
+
     def test_selected_versions(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

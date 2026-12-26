@@ -57,7 +57,8 @@ struct Downmix {
             std::fill_n(precision.begin() + map.first, set.channels, set.bits);
             if (map.primary || !map.embedded || (upper && !set.upper_downmix)) continue;
             auto fields = *map.matrix;
-            for (unsigned dest = 0; dest < map.targets; ++dest) {
+            for (auto targets = map.target_mask; targets; targets &= targets - 1) {
+                const auto dest = std::countr_zero(targets);
                 const auto code = fields.read(9);
                 const auto gain = magnitude(code);
                 const Wide inv = std::lround(65536 / gain);

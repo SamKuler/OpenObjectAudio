@@ -76,7 +76,7 @@ struct XllSpeakerMap {
     unsigned mask{}, groups{}, selected{};
     std::array<unsigned, 4> speakers{};
     dts::xll::MappingPrefix previous{};
-    bool complete{true}, coefficients{}, primary_versions{}, versioned_targets{};
+    bool complete{true}, whole_primary_matrix{}, primary_versions{}, inactive_hierarchy_member{};
 
     void add(BitReader& bits, unsigned channels, const DtsXllFrame& frame, Bytes following,
              unsigned group, bool active) {
@@ -95,17 +95,23 @@ struct XllSpeakerMap {
             complete = false;
             return;
         }
-        coefficients |= mapping->matrix.has_value();
         primary_versions |= group && mapping->primary;
-        // §8.3.2 counts earlier channels. A fixed hierarchical matrix
-        // before all replacements has the same targets for every choice.
-        versioned_targets |= groups && !mapping->primary && mapping->hierarchical && mapping->matrix;
+        if (mapping->matrix) {
+            if (mapping->primary || !mapping->hierarchical) whole_primary_matrix = true;
+            // A fixed hierarchical matrix has unambiguous columns when
+            // all earlier hierarchy members are active. An inactive set
+            // outside that hierarchy changes neither count nor order.
+            else if (group || inactive_hierarchy_member) complete = false;
+        }
         if (group) {
             auto& roles = speakers[group];
             if (roles && roles != mapping->speakers) complete = false;
             roles = mapping->speakers;
         }
-        if (!active) return;
+        if (!active) {
+            inactive_hierarchy_member |= mapping->hierarchical;
+            return;
+        }
         if (mask & mapping->speakers) complete = false;
         mask |= mapping->speakers;
         previous.add(*mapping, channels);
@@ -170,10 +176,9 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         offset += size;
     }
     // The direct replacement profile has one selected version per group.
-    // A Lo/Ro or parallel matrix counts primary channels only. Exclude
-    // versioned primary inputs and ambiguous hierarchical matrix sizes.
+    // Lo/Ro and parallel matrices address the whole primary group.
     if (mapping.complete && mapping.groups == mapping.selected &&
-        !(mapping.primary_versions && mapping.coefficients) && !mapping.versioned_targets) {
+        !(mapping.primary_versions && mapping.whole_primary_matrix)) {
         xll.direct_speaker_mask = mapping.mask;
         xll.has_core_residual = selected_residual;
     }
