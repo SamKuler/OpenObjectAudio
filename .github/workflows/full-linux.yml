@@ -207,25 +207,7 @@ jobs:
         run: |
           set -euo pipefail
           corpus="$RUNNER_TEMP/iamf-corpus"
-          mkdir -p "$corpus"
-          python3 - "$corpus" <<'EOF'
-          import hashlib, json, sys, time, urllib.request
-          from pathlib import Path
-          out = Path(sys.argv[1])
-          def fetch(url):
-              for attempt in range(5):
-                  try:
-                      return urllib.request.urlopen(url).read()
-                  except OSError:
-                      if attempt == 4:
-                          raise
-                      time.sleep(5)
-          for asset in json.loads(Path("tests/corpus/iamf-conformance.json").read_text())["assets"]:
-              data = fetch(asset["source"])
-              if hashlib.sha256(data).hexdigest() != asset["sha256"]:
-                  sys.exit(f"{asset['id']}: SHA-256 mismatch")
-              (out / asset["path"]).write_bytes(data)
-          EOF
+          python3 -B tools/fetch_corpus.py tests/corpus/iamf-conformance.json --root "$corpus"
           cli="$RUNNER_TEMP/install/full-${{ matrix.variant }}/bin/ooa"
           python3 tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli "$cli" \
             --corpus-root "$corpus" --work "$RUNNER_TEMP/iamf-verify" --report "$RUNNER_TEMP/iamf-verify.json"
@@ -275,24 +257,7 @@ jobs:
         run: |
           set -euo pipefail
           corpus="$RUNNER_TEMP/joc-corpus"
-          mkdir -p "$corpus"
-          python3 - "$corpus" <<'EOF'
-          import hashlib, json, sys, time, urllib.request
-          from pathlib import Path
-          out = Path(sys.argv[1])
-          for asset in json.loads(Path("tests/corpus/eac3-joc-9-1-6.json").read_text())["assets"]:
-              for attempt in range(5):
-                  try:
-                      data = urllib.request.urlopen(asset["source"]).read()
-                      break
-                  except OSError:
-                      if attempt == 4:
-                          raise
-                      time.sleep(5)
-              if hashlib.sha256(data).hexdigest() != asset["sha256"]:
-                  sys.exit(f"{asset['id']}: SHA-256 mismatch")
-              (out / asset["path"]).write_bytes(data)
-          EOF
+          python3 -B tools/fetch_corpus.py tests/corpus/eac3-joc-9-1-6.json --root "$corpus"
           python3 tests/eac3_916_identity.py --cli "$RUNNER_TEMP/install/full-${{ matrix.variant }}/bin/ooa" \
             --input "$corpus/dee_joc_916.ec3" --work "$RUNNER_TEMP/joc-916"
           # The minimal player host on the same Dolby-encoded stream, whose

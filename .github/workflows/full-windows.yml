@@ -138,25 +138,8 @@ jobs:
           set -euo pipefail
           cli="$RUNNER_TEMP/install/full-release/bin/ooa.exe"
           corpus="$RUNNER_TEMP/corpus"
-          mkdir -p "$corpus"
-          python - "$corpus" <<'EOF'
-          import hashlib, json, sys, time, urllib.request
-          from pathlib import Path
-          out = Path(sys.argv[1])
-          for manifest in ("tests/corpus/iamf-conformance.json", "tests/corpus/eac3-joc-9-1-6.json"):
-              for asset in json.loads(Path(manifest).read_text())["assets"]:
-                  for attempt in range(5):
-                      try:
-                          data = urllib.request.urlopen(asset["source"]).read()
-                          break
-                      except OSError:
-                          if attempt == 4:
-                              raise
-                          time.sleep(5)
-                  if hashlib.sha256(data).hexdigest() != asset["sha256"]:
-                      sys.exit(f"{asset['id']}: SHA-256 mismatch")
-                  (out / asset["path"]).write_bytes(data)
-          EOF
+          python -B tools/fetch_corpus.py tests/corpus/iamf-conformance.json \
+            tests/corpus/eac3-joc-9-1-6.json --root "$corpus"
           "$cli" capabilities
           python tools/verify_audio.py tests/corpus/iamf-conformance-verify.json --cli "$cli" \
             --corpus-root "$corpus" --work "$RUNNER_TEMP/iamf-verify" --report "$RUNNER_TEMP/iamf-verify.json"
