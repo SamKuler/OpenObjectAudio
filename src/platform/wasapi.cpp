@@ -133,6 +133,10 @@ Output::Status Output::start_with_subformat(const wchar_t* endpoint_id, ooa_tran
     return run_->session.start(endpoint_id, queue, settings, format);
 }
 
+Output::Status Output::resume_programme(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings) {
+    return run_->session.resume_programme(endpoint_id, queue, settings);
+}
+
 Output::Status Output::pump(std::uint32_t timeout_ms) noexcept { return run_->session.pump(timeout_ms); }
 Output::Status Output::stop() noexcept { return run_->session.stop(); }
 

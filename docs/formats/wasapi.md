@@ -101,7 +101,11 @@ const auto status = output.start_with_subformat(
 
 流式输入把 `total_frames` 留为零。收到 `END` 后，不足一包的余帧跳过提交，等待已提交数据排空后返回 `incomplete_packet`，`trailing_frames` 给出未提交帧数。此时最后一个 IEC 周期可能只交付了前缀。宿主可按可整除的设备缓冲长度重开，或选择另一条交付路径。队列尚未结束却无法供齐整包时立即报告 `underrun`。
 
-若首周期的节目参数与请求冲突，两个启动入口均返回 `unsupported_format`。若后续周期与已协商的节目参数冲突，适配器将该周期留在队首，等待已提交的整包排空后返回 `discontinuity`。此时 `trailing_frames` 表示从旧节目读出、因不足整包而未提交的帧数。预装首包期间遇到这种切换时，端点尚未启动，`submitted_frames` 为零。宿主应保留重新定位所需的 AU，停下生产线程后重置队列，按目标节目重新预装和协商。计划内的切换可预先分段，分别选择整除各段长度的设备缓冲。
+若首周期的节目参数与请求冲突，启动入口返回 `unsupported_format`。若后续周期与已协商的节目参数冲突，适配器将该周期留在队首，等待已提交的整包排空后返回 `discontinuity`。此时 `trailing_frames` 表示从旧节目读出、因不足整包而未提交的帧数。预装首包期间遇到这种切换时，端点尚未启动，`submitted_frames` 为零。
+
+当 `pump()` 检出节目采样率或声道数变化，且旧节目整包排空、`trailing_frames` 和 `hresult` 均为零时，可在同一 `Output` 上调用 `resume_programme(endpoint_id, queue, settings)`。保留原队列和读指针，直接为下一段选择端点和 `Subformat::standard` 描述符。队列的载波位置保持连续，设备时钟、`submitted_frames` 和可选的 `total_frames` 从新节目起算。描述符或缓冲协商失败时可以重试，进入首包预装后会消耗队列数据。`stop()` 会清除保留的边界。
+
+宿主需保留重新定位所需的 AU。预装期间切换、旧节目留有余帧、设备故障或时钟跳变时，应停下生产线程，重置队列并按目标节目重新预装和协商。计划内的切换可预先分段，分别选择整除各段长度的设备缓冲。
 
 `submitted_frames` 仅计成功释放的完整缓冲，包含启动前预装，可能领先于硬件进度。`clock_position / (double)clock_frequency` 是 [IAudioClock 报告的流内秒数](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)，`qpc_100ns` 是该次测量对应的性能计数器时间。设备位置可暂时保持不变。`GetPosition` 返回 `S_FALSE` 时，位置和计数器时间仍有效，精度有所降低。适配器重试一次，若仍为 `S_FALSE`，使用第二次读数并照常检查时钟和超时。重试失败时保留上次已确认的读数并报告失败码。位置或性能计数器倒退、继续提交时播放时钟已超过已提交区间、队列首帧跳变均报告 `discontinuity`。整包交付至 `END` 后，最后一次 `pump` 等待设备时钟追上已提交时长才返回 `drained`。该时刻只描述 Windows 端点，接收端缓存、解码延迟和扬声器实际发声时刻仍需独立测量。
 
@@ -134,4 +138,6 @@ MAT 1.0 使用五个 2,304 帧的设备缓冲交付三个周期。首次唤醒�
 
 掉线恢复用例把六个可区分的 AC-3 帧交给 512 和 1,152 帧的设备缓冲，在启动后第 0 次、第 1 次、中途和倒数第二次 `pump` 让等待、取时钟、`GetBuffer` 或 `ReleaseBuffer` 报告设备失效，或让事件停止到达。最后一次 `pump` 只等待排空，另测其中的等待失效、取时钟失效和事件停止。设备失效返回 `interrupted`，事件停止返回 `timeout`。等待或取时钟失败时，状态保留上次确认的播放时钟。`submitted_frames` 不计未释放的包。宿主停止后重置队列，按最后确认的播放位置取所在 AU 重新预装，在替换端点上启动。失败前收到的、该 AU 之前的载波，加上重开后收到的全部载波，与不中断的交付逐字节相同。从 AU 边界续播会改变流末尾相对设备缓冲的位置：1,152 帧缓冲能整除完整的六帧，从第三或第五帧续播时却余 384 或 768 帧，按[末包规则](#末包时钟和恢复)返回 `incomplete_packet`。用例随后以 512 帧缓冲重开，得到完整结果。
 
-[LLVM-MinGW 20260826](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260826)（Clang 23.1.0）交叉构建了 Windows x64 适配器、示例、HDMI 工具和测试程序。`transport` 与 `wasapi` 组件分别采用同一前缀和独立前缀安装。两种配置均用 `find_package(OOAWASAPI CONFIG REQUIRED)` 链接三类宿主，覆盖旧头文件的三参数调用、`auto fn = &Output::start` 成员函数指针，以及 `start_with_subformat` 和随包示例。交付行为使用内存端点验证，实际驱动协商、设备时钟、硬件切换与接收端解码待实测。
+内存端点另用同一队列连续交付单声道、立体声、单声道三段 E-AC-3。三次分别请求 1,536、3,072 和 6,144 帧的设备缓冲，拼接后的字节与原载波一致。DTS 用例覆盖声道数与采样率变化、换端点、协商失败后重试、队列归属和停止后重新预装。
+
+原有入口使用 [LLVM-MinGW 20260826](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260826)（Clang 23.1.0）交叉构建了 Windows x64 适配器、示例、HDMI 工具和测试程序。`transport` 与 `wasapi` 组件分别采用同一前缀和独立前缀安装。两种配置均用 `find_package(OOAWASAPI CONFIG REQUIRED)` 链接三类宿主，覆盖旧头文件的三参数调用、`auto fn = &Output::start` 成员函数指针，以及 `start_with_subformat` 和随包示例。`resume_programme` 已通过内存端点验证，Windows 构建、实际驱动协商、设备时钟、硬件切换与接收端解码待验证。

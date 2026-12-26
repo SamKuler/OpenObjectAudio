@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <new>
+#include <tuple>
 
 namespace ooa::wasapi {
 
@@ -30,9 +31,24 @@ class Session {
     std::unique_ptr<std::uint8_t[]> packet_;
     std::uint32_t stride_{}, bytes_{}, period_bytes_left_{};
     std::uint32_t content_rate_{}, content_channels_{};
-    std::uint64_t total_{};
+    std::uint64_t origin_{}, total_{};
     bool retry_{};
     typename Clock::time_point last_progress_{};
+
+    // ABI 1.5 reports a period's full length even partway through it.
+    // Record only a boundary reached by this consumer on a drained run.
+    struct Boundary {
+        std::uintptr_t source{};
+        ooa_transport_period period{};
+
+        bool matches(ooa_transport* queue, const ooa_transport_period& first) const noexcept {
+            const auto key = [](const ooa_transport_period& p) {
+                return std::tie(p.first_carrier_frame, p.carrier_rate_hz, p.source_rate_hz, p.source_channels,
+                                p.carrier_channels, p.carrier_frames, p.pc, p.pd);
+            };
+            return source == reinterpret_cast<std::uintptr_t>(queue) && key(period) == key(first);
+        }
+    } boundary_;
 
     Status close(State result, std::int32_t error = 0) noexcept {
         const auto cleanup = device_.close(status_.state == State::running);
@@ -54,7 +70,7 @@ class Session {
         return (10000000LL * frames + rate / 2) / rate;
     }
 
-    State prepare(bool late = false) noexcept {
+    State prepare(bool late = false, Boundary* change = nullptr) noexcept {
         if (retry_) return late ? State::discontinuity : State::running;
         const auto sent = status_.submitted_frames;
         std::uint32_t filled{};
@@ -74,6 +90,8 @@ class Session {
                 if ((period.source_rate_hz && period.source_rate_hz != content_rate_) ||
                     (period.source_channels && period.source_channels != content_channels_)) {
                     status_.trailing_frames = filled / stride_;
+                    if (change && !late && !filled && period.first_carrier_frame == origin_ + sent)
+                        *change = {reinterpret_cast<std::uintptr_t>(queue_), period};
                     return State::discontinuity;
                 }
                 period_bytes_left_ = stride_ * period.carrier_frames;
@@ -85,7 +103,7 @@ class Session {
             const auto count = std::min(bytes_ - filled, period_bytes_left_);
             const auto rc = read_(queue_, packet_.get() + filled, count, &next);
             if (rc != OOA_TRANSPORT_OK) return State::invalid_source;
-            if (next.first_carrier_frame != sent + filled / stride_) return State::discontinuity;
+            if (next.first_carrier_frame != origin_ + sent + filled / stride_) return State::discontinuity;
             filled += next.byte_count;
             period_bytes_left_ -= next.byte_count;
         }
@@ -142,12 +160,12 @@ class Session {
     // Query and playback share the queue snapshot, content checks and
     // endpoint selection. Only playback keeps the client for Initialize.
     Probe negotiate(const wchar_t* id, ooa_transport* queue, Output::Settings settings, Subformat format,
-                    ooa_transport_api_v1& api, ooa_transport_period& first) {
+                    ooa_transport_api_v1& api, ooa_transport_period& first, const Boundary* resume = nullptr) {
         using enum Probe::Result;
         if (!id || !*id) return {unavailable};
         if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
             api.peek_output(queue, &first) != OOA_TRANSPORT_OK ||
-            first.first_carrier_frame != 0) return {invalid_source};
+            (resume ? !resume->matches(queue, first) : first.first_carrier_frame != 0)) return {invalid_source};
         const auto stream = iec::identify(first);
         if (!stream.periods) return {invalid_request};
         Content content{settings.content_rate_hz, settings.speaker_mask, settings.average_bytes_per_sec};
@@ -190,6 +208,16 @@ public:
 
     Status start(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
                  Subformat format = Subformat::standard) {
+        return begin(id, queue, settings, format, nullptr);
+    }
+
+    Status resume_programme(const wchar_t* id, ooa_transport* queue, Output::Settings settings) {
+        return begin(id, queue, settings, Subformat::standard, &boundary_);
+    }
+
+private:
+    Status begin(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
+                 Subformat format, const Boundary* resume) {
         if (status_.state == State::running) return {State::busy};
         status_ = {};
         retry_ = false;
@@ -197,7 +225,7 @@ public:
         ooa_transport_period first{};
         // The transport identifies TrueHD, but its E-AC-3 snapshot cannot establish JOC.
         if (format == Subformat::ddplus_atmos) return close(State::unsupported_format);
-        const auto check = negotiate(id, queue, settings, format, api, first);
+        const auto check = negotiate(id, queue, settings, format, api, first, resume);
         if (check.result == Probe::Result::invalid_source) return close(State::invalid_source);
         if (check.result == Probe::Result::invalid_request) return close(State::unsupported_format);
         status_.carrier_rate_hz = first.carrier_rate_hz;
@@ -223,6 +251,8 @@ public:
 
         stride_ = 2u * first.carrier_channels;
         bytes_ = stride_ * status_.buffer_frames;
+        if (resume && bytes_ < 8) return close(State::unavailable);
+        origin_ = first.first_carrier_frame;
         period_bytes_left_ = stride_ * first.carrier_frames;
         content_rate_ = settings.content_rate_hz;
         content_channels_ = static_cast<unsigned>(std::popcount(settings.speaker_mask));
@@ -233,7 +263,15 @@ public:
         read_ = api.read_output;
         if (auto error = device_.connect(status_.clock_frequency)) return failed(error);
         if (!status_.clock_frequency) return close(State::unavailable);
+        boundary_ = {};
         if (auto state = prepare(); state != State::running) return close(state);
+        if (resume) {
+            // Confirm the retained head before submitting any bytes to the new endpoint.
+            const std::span<const std::uint8_t> packet(packet_.get(), bytes_);
+            if (iec::word(packet, 0) != 0xf872 || iec::word(packet, 2) != 0x4e1f ||
+                iec::word(packet, 4) != first.pc || iec::word(packet, 6) != first.pd)
+                return close(State::invalid_source);
+        }
         if (auto error = submit()) return failed(error);
         if (auto error = device_.start()) return failed(error);
         status_.state = State::running;
@@ -241,6 +279,7 @@ public:
         return status_;
     }
 
+public:
     Status pump(std::uint32_t timeout_ms) noexcept {
         if (status_.state != State::running) return status_;
         if (!timeout_ms || timeout_ms == UINT32_MAX) return close(State::timeout);
@@ -254,7 +293,8 @@ public:
         if (auto hr = device_.wait(static_cast<std::uint32_t>(remaining.count()))) return failed(hr);
         if (!sample_clock(pump_start, timeout)) return status_;
         const auto end = static_cast<double>(status_.submitted_frames) / status_.carrier_rate_hz;
-        const auto state = prepare(played_seconds() > end);
+        Boundary change;
+        const auto state = prepare(played_seconds() > end, &change);
         if (state == State::drained || state == State::incomplete_packet || state == State::discontinuity) {
             // The wakeup means a packet is writable, not that the previous
             // one has played. Stop only once the device clock catches up.
@@ -262,7 +302,9 @@ public:
                 device_.wait_for_clock();
                 if (!sample_clock(pump_start, timeout)) return status_;
             }
-            return close(state);
+            auto result = close(state);
+            if (!result.hresult) boundary_ = change;
+            return result;
         }
         if (state != State::running) return close(state);
         if (auto hr = submit()) return failed(hr);
@@ -270,6 +312,7 @@ public:
     }
 
     Status stop() noexcept {
+        boundary_ = {};
         return status_.state == State::running ? close(State::stopped) : status_;
     }
 };

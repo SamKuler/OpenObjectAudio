@@ -2,7 +2,7 @@
 // The real transport queue feeds a memory-only endpoint. No Windows API.
 #include "../src/platform/wasapi_session.hpp"
 #include "fixtures/dts_audio.hpp"
-#include "fixtures/ffmpeg/mono_frame.hpp"
+#include "fixtures/ffmpeg/dependent_frame.hpp"
 #include "fixtures/hdmi_mat.hpp"
 
 #include <ooa/truehd_decoder.hpp>
@@ -465,15 +465,107 @@ void programme_switch() {
         CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
         CHECK(next.first_carrier_frame == 1536 && next.source_channels == 6);
 
-        CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
-        source.wire.clear();
-        source.push(surround);
-        source.finish();
+        const auto prefix = device.received;
         device.frames = 512;
-        status = session.start(L"surround", source.queue, {48000, 0x60f});
+        constexpr Output::Settings replacement{48000, 0x60f, 0, 0, 512};
+        if (!status.trailing_frames) {
+            // An ordinary start still requires frame zero. Neither a
+            // mismatched programme nor a failing route consumes the head.
+            CHECK(session.start(L"surround", source.queue, replacement).state == State::invalid_source);
+            CHECK(session.resume_programme(L"surround", source.queue, stereo).state == State::unsupported_format);
+            device.open_error = Endpoint::unsupported;
+            CHECK(session.resume_programme(L"old", source.queue, replacement).state == State::unsupported_format);
+            device.open_error = 0;
+            CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 1536);
+            status = session.resume_programme(L"surround", source.queue, replacement);
+        } else {
+            CHECK(session.resume_programme(L"surround", source.queue, replacement).state == State::invalid_source);
+            CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+            source.wire.clear();
+            source.push(surround);
+            source.finish();
+            status = session.start(L"surround", source.queue, replacement);
+        }
         CHECK(status.state == State::running && ooa::iec::word(device.descriptor, 44) == 6);
-        CHECK(session.pump(1000).state == State::drained && device.received == source.wire);
+        CHECK(!status.clock_position && status.submitted_frames == 512);
+        CHECK(session.pump(1000).state == State::drained);
+        CHECK(std::equal(device.received.begin(), device.received.end(),
+                         source.wire.begin() + (frames == 768 ? prefix.size() : 0), source.wire.end()));
     }
+}
+
+void programme_chain() {
+    // Three independently configured DD+ programmes share a 192 kHz queue.
+    // Device clocks restart twice while the transport clock keeps advancing.
+    Source source;
+    std::array<std::optional<std::uint8_t>, 5> blocks{};
+    for (unsigned mode : {1u, 2u, 1u})
+        source.push(eac3_fixture::channel_frame(mode, false, 2048, false, {}, {}, {.later_dynrng = blocks}));
+    source.finish();
+    Endpoint device;
+    Session session(device);
+    Bytes joined;
+    for (unsigned i = 0; i < 3; ++i) {
+        device.frames = 1536u << i;
+        auto status = i ? session.resume_programme(L"B", source.queue, i == 1 ? stereo : mono)
+                        : session.start(L"A", source.queue, mono);
+        CHECK(status.state == State::running && status.carrier_rate_hz == 192000 && !status.clock_position);
+        CHECK(ooa::iec::word(device.descriptor, 44) == (i == 1 ? 2 : 1));
+        CHECK(session.resume_programme(L"other", source.queue, mono).state == State::busy);
+        while (status.state == State::running) status = session.pump(1000);
+        CHECK(status.state == (i == 2 ? State::drained : State::discontinuity));
+        CHECK(status.submitted_frames == 6144 && status.clock_position == 6144 * 3 && !status.trailing_frames);
+        joined.insert(joined.end(), device.received.begin(), device.received.end());
+    }
+    CHECK(joined == source.wire && device.starts == 3 && device.stops == 3);
+    CHECK(session.resume_programme(L"C", source.queue, mono).state == State::invalid_source);
+}
+
+void programme_boundary_ownership() {
+    // The next 1024-frame period changes from stereo to 5.1 at frame 512.
+    const auto next = dts_fixture::core(768, true, 16, 13, true, {32, 0});
+    constexpr Output::Settings surround{48000, 0x60f};
+    Source source(OOA_TRANSPORT_DTS_CORE);
+    const auto preload = [&](Source& s) {
+        s.push(dts_fixture::core());
+        s.push(next);
+        s.finish();
+    };
+    Endpoint device;
+    Session session(device);
+    const auto run = [&] {
+        preload(source);
+        CHECK(session.start(L"A", source.queue, stereo).state == State::running);
+        return session.pump(1000);
+    };
+    CHECK(run().state == State::discontinuity);
+    // A different queue can have identical descriptors and read position.
+    Source other(OOA_TRANSPORT_DTS_CORE);
+    preload(other);
+    std::array<std::uint8_t, 512 * 4> skip{};
+    ooa_transport_delivery read{};
+    CHECK(other.api.read_output(other.queue, skip.data(), skip.size(), &read) == OOA_TRANSPORT_OK);
+    CHECK(session.resume_programme(L"B", other.queue, surround).state == State::invalid_source);
+    CHECK(device.opens == 1);
+
+    // Reset the same handle and read halfway into the matching period.
+    // peek_output still reports frame 512 and the full 1024-frame period.
+    CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+    source.push(next);
+    source.finish();
+    CHECK(source.api.read_output(source.queue, skip.data(), skip.size(), &read) == OOA_TRANSPORT_OK);
+    CHECK(session.resume_programme(L"B", source.queue, surround).state == State::invalid_source);
+    CHECK(device.starts == 1 && device.releases == 1);
+
+    CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+    device.stop_error = Endpoint::disconnected;
+    CHECK(run().hresult == Endpoint::disconnected);
+    CHECK(session.resume_programme(L"B", source.queue, surround).state == State::invalid_source);
+    device.stop_error = 0;
+    CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+    CHECK(run().state == State::discontinuity);
+    session.stop();
+    CHECK(session.resume_programme(L"B", source.queue, surround).state == State::invalid_source);
 }
 
 void extension_rate() {
@@ -497,6 +589,9 @@ void extension_rate() {
             ooa_transport_period next{};
             CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
             CHECK(next.first_carrier_frame == 1024 && next.source_rate_hz == 48000);
+            CHECK(session.resume_programme(L"48k", source.queue, stereo).state == State::running);
+            CHECK(session.pump(1000).state == State::drained && device.received.size() == 512 * 4);
+            CHECK(std::equal(device.received.begin(), device.received.end(), source.wire.begin() + 1024 * 4));
         }
     }
 }
@@ -952,6 +1047,8 @@ int main() {
     truehd_subformats();
     negotiation_and_restart();
     programme_switch();
+    programme_chain();
+    programme_boundary_ownership();
     extension_rate();
     short_packet();
     buffer_retry();
