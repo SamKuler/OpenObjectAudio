@@ -45,8 +45,10 @@ record_ctest_results(Path(sys.argv[1]), cases)
 for case in cases:
     if case.get("skipped"):
         print(f"{case['name']}: {case['skipped']} unittest skips")
+required = {"ooa.io_render", "ooa.installed_io_render", "ooa.installed_mpegh_prediction",
+            "ooa.installed_mpegh_vectors", "ooa.installed_mpegh_codebook"}
 missing = [case["name"] for case in cases if case.get("result") != "passed" or
-           (case["name"] in {"ooa.io_render", "ooa.installed_io_render"} and case.get("skipped"))]
+           (case["name"] in required and case.get("skipped"))]
 if missing:
     sys.exit("Missing or skipped tests: " + ", ".join(missing))
 PY
@@ -73,16 +75,17 @@ PYTHON
 )
 cmake -S tests/installed -B "$consumer" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$sdk" \
   -DOOA_EXPECTED_FEATURES="$features" -DOOA_EXPECT_IO=ON -DOOA_EXPECT_DTS_NATIVE=ON -DOOA_EXPECT_DTS_HRA=ON \
+  -DOOA_MPEGH_HOA_HUFFMAN="$huffman" -DOOA_MPEGH_HOA_CODEBOOK="$codebook" -DOOA_MPEGH_HOA_NODES="$nodes" \
   -DOOA_DTS_TEST_FIXTURE="$build/ooa_dts_host_fixture" \
-  -DOOA_EXPECT_AC4_ASF=ON -DOOA_EXPECT_AC4_AJOC=ON -DOOA_EXPECT_DTS_ACE=ON -DOOA_EXPECT_MPEGH_FD=ON
+  -DOOA_EXPECT_AC4_ASF=ON -DOOA_EXPECT_AC4_AJOC=ON -DOOA_EXPECT_DTS_ACE=ON -DOOA_EXPECT_MPEGH_FD=ON -DOOA_EXPECT_MPEGH_STREAMS=ON
 cmake --build "$consumer" --parallel "$jobs"
 check_cases "$consumer" installed_ac4 installed_ac4_ajoc installed_ac4_python installed_ac4_objects \
   installed_ac4_surround installed_dts_ace installed_mpegh installed_mpegh_python \
+  installed_mpegh_prediction installed_mpegh_vectors installed_mpegh_codebook \
   installed_io installed_file_io installed_io_render installed_ac4_scene installed_ac4_adaptive
 
-# Supply the original tables to the independent PCM comparisons after relocation.
+# Compare the installed HOA predictor against the source table.
 lib="$sdk/lib/libooa.so"
 if [[ $(uname -s) == Darwin ]]; then lib="$sdk/lib/libooa.dylib"; fi
 py="$sdk/share/OpenObjectAudio/python"
 "$python" -B tests/mpegh_hoa_fdp.py "$lib" "$py" --rom "$fdp" --nodes "$nodes"
-"$python" -B tests/mpegh_codebook.py "$lib" "$py" --rom "$codebook" --nodes "$nodes" --huffman "$huffman"

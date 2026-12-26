@@ -305,7 +305,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('library')
     parser.add_argument('python')
-    parser.add_argument('tool', nargs='?')
+    parser.add_argument('tool', nargs='*', help='ooa_streams or ooa streams')
     parser.add_argument('--huffman')
     args = parser.parse_args()
     preload_sanitizer(args.library)

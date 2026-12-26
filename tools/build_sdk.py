@@ -1055,6 +1055,7 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
                 f"-DOOA_EXPECT_IO={'ON' if io_enabled else 'OFF'}",
                 f"-DOOA_EXPECT_ADM_GZIP={'ON' if 'adm_read' in features else 'OFF'}",
                 f"-DOOA_EXPECT_MPEGH_FD={'ON' if 'mpegh_fd' in features else 'OFF'}",
+                f"-DOOA_EXPECT_MPEGH_STREAMS={'ON' if io_enabled and 'mpegh_fd' in features else 'OFF'}",
                 f"-DOOA_EXPECT_AC4_ASF={'ON' if 'ac4_asf' in features else 'OFF'}",
                 f"-DOOA_EXPECT_AC4_AJOC={'ON' if 'ac4_ajoc_objects' in features else 'OFF'}",
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",

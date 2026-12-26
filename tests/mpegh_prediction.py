@@ -253,5 +253,5 @@ if __name__ == '__main__':
     sys.path.insert(0, sys.argv[2])
     import ooa
     library = ooa.Library(sys.argv[1])
-    PredictionFile.tool = sys.argv[3] if len(sys.argv) > 3 else None
+    PredictionFile.tool = sys.argv[3:]
     unittest.main(argv=sys.argv[:1])

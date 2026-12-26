@@ -21,7 +21,8 @@ class ObjectFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source, target = Path(tmp) / 'input', Path(tmp) / 'out.f32le'
             source.write_bytes(data)
-            result = subprocess.run([self.tool, 'decode', profile, source, target, *options], capture_output=True)
+            command = self.tool if isinstance(self.tool, list) else [self.tool]
+            result = subprocess.run([*command, 'decode', profile, source, target, *options], capture_output=True)
             self.assertEqual(result.returncode, int(reject), result.stderr)
             if reject:
                 self.assertFalse(target.exists())
