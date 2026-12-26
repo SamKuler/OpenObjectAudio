@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define OOA_IO_ABI_MAJOR 1u
-#define OOA_IO_ABI_MINOR 4u
+#define OOA_IO_ABI_MINOR 5u
 #define OOA_IO_AUTO_STREAM UINT32_MAX
 #define OOA_IO_ALL_FRAMES UINT64_MAX
 #define OOA_IO_CANCELLED (-1000)
@@ -79,7 +79,10 @@ typedef struct {
        OOA_TRUEHD_RENDER_96K enables 48/96 kHz with core ABI 1.111.
        Optionally add one of OOA_TRUEHD_EVOLUTION_PCM or
        OOA_TRUEHD_EVOLUTION_48K for a known outer metadata clock.
-       Binaural rendering stays at 48 kHz and requires zero flags. */
+       File ABI 1.5 and core ABI 1.114: OOA_BINAURAL takes
+       OOA_TRUEHD_BINAURAL_96K instead of OOA_TRUEHD_RENDER_96K,
+       with the same optional Evolution clock. It accepts 48/96 kHz
+       sources and returns 48 kHz stereo. Zero requires 48 kHz input. */
     uint32_t truehd_render_flags;
     /* Same 0/1 convention as ooa_truehd_config.assume_au_offset.
        Leave both TrueHD fields zero for other codecs. */
@@ -104,7 +107,8 @@ typedef struct {
 } ooa_io_block;
 
 /* TrueHD file index and decoder costs. Counts measure elementary bytes,
-   not container headers or physical device I/O. Preroll counts skipped PCM. */
+   not container headers or physical device I/O. Preroll counts skipped
+   PCM at the output rate, including filter delay compensation. */
 typedef struct {
     uint32_t struct_size, written_size, required_size, index_reused;
     uint64_t scan_bytes, read_bytes, preroll_frames, checkpoints;

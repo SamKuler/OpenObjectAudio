@@ -13,11 +13,11 @@ import sys
 from threading import Lock
 from typing import Callable, Sequence
 
-from . import (END, F64, I32, OK, OUT_HEADER, P, STATUS_NAMES, U32, U64, Array, ClosedError, Error, Speaker,
-               SpeakerStruct, sized, speaker, unsigned)
+from . import (END, F64, I32, OK, OUT_HEADER, P, STATUS_NAMES, TRUEHD_BINAURAL_96K, U32, U64, Array,
+               ClosedError, Error, Speaker, SpeakerStruct, sized, speaker, unsigned)
 from ._pcm import copy_pcm
 from .render import AudioBuffer, LAYOUT_CUSTOM, LAYOUTS, _set_custom_layout
-from .truehd import _speaker_flags
+from .truehd import _render_flags
 
 
 @dataclass(frozen=True)
@@ -264,7 +264,7 @@ def _branch_entry(entry: int | str) -> int:
 class _FileIO:
     """Each cursor retains both shared libraries through this binding."""
 
-    def __init__(self, directory: Path, core: C.CDLL):
+    def __init__(self, directory: Path, core: C.CDLL, core_abi: tuple[int, int]):
         names = {"darwin": ("libooa_io.dylib",), "win32": ("ooa_io.dll", "libooa_io.dll")}.get(
             sys.platform, ("libooa_io.so", "libooa_io.so.0"))
         for name in names:
@@ -273,7 +273,7 @@ class _FileIO:
                 break
         else:
             raise FileNotFoundError(f"no libooa_io under {directory}")
-        self.core = core
+        self.core, self.core_abi = core, core_abi
         try:
             entry = self._dll.ooa_io_get_api
         except AttributeError as exc:
@@ -297,9 +297,14 @@ class _FileIO:
 
     def _config(self, layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset):
         config = sized(_Config)
-        config.truehd_render_flags = _speaker_flags(layout, _flag("native_rates", native_rates), evolution_clock)
+        config.truehd_render_flags = _render_flags(layout, _flag("native_rates", native_rates), evolution_clock)
         config.truehd_assume_au_offset = _flag("assume_au_offset", assume_au_offset)
-        if config.truehd_render_flags or config.truehd_assume_au_offset:
+        if config.truehd_render_flags & TRUEHD_BINAURAL_96K:
+            feature = "96 kHz TrueHD binaural input"
+            self._require_minor(feature, 5)
+            if self.core_abi < (1, 114):
+                raise Error(feature, -10, {"stage": "ooa_get_api", "message": f"{feature} requires libooa ABI 1.114"})
+        elif config.truehd_render_flags or config.truehd_assume_au_offset:
             self._require_minor("TrueHD file options", 4)
         elif self.abi < (1, 4):
             config.struct_size = _Config.truehd_render_flags.offset

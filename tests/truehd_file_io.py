@@ -13,6 +13,7 @@ import zlib
 from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
 from file_io import interval
 from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, wav_planes
+from truehd_c_api import history96
 from truehd_containers import access_units, audible, clock, cut, edit_list, fourth_96k_cases, matroska, mp4
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
@@ -103,6 +104,99 @@ class TruehdFileTests(unittest.TestCase):
     def require_native_rates(self):
         if lib.io_abi < (1, 4) or lib.abi < (1, 111):
             self.skipTest("requires TrueHD speaker rate selection on file cursors")
+
+    def headphone_reference(self, raw, frames, **options):
+        if lib.io_abi < (1, 5) or not lib.can_render_truehd_binaural_96k():
+            self.skipTest("requires 96 kHz TrueHD binaural file input")
+        with lib.truehd_reader(layout="binaural", native_rates=True, **options) as reader:
+            blocks = list(reader.decode([raw]))
+        self.assertEqual(sum(b.source_frames for b in blocks), frames)
+        # The first 295 samples are filter delay. The programme may start
+        # in the drain block when the source is shorter than that delay.
+        linear = interval(concatenate(blocks), 295, 295 + (frames + 1) // 2)
+        self.assertTrue(all(any(p) for p in linear))
+        return linear
+
+    def test_binaural_native_input_and_shared_index(self):
+        extra = evolution(points("L", "R", lfe=True, snap=True), 0)
+        cases = list(fourth_96k_cases(extra=extra))
+        linear = self.headphone_reference(cases[0][1], 223)
+        # The 90 kHz edits select [16,104), six silent samples,
+        # [176,223) and [64,92) at 96 kHz. The laced MKV keeps [12,144).
+        spans = {None: [(0, 112)], 90000: [(8, 52), 3, (88, 112), (32, 46)], 1000: [(6, 72)]}
+        for name, data, signals, clock_rate in cases:
+            with self.subTest(source=name):
+                path = self.source(name, data)
+                index = self.work / f"{name}.idx"
+                options = dict(layout="binaural", native_rates=True, index_path=index)
+                expected = splice(linear, spans[clock_rate])
+                if clock_rate:
+                    track, = lib.probe(path).streams
+                    self.assertEqual(track.sample_rate, 96000)
+                with lib.open(path, **options) as audio:
+                    self.assertFalse(audio.stats.index_reused)
+                    self.assertEqual((audio.sample_rate, audio.programme, audio.stats.preroll_frames), (48000, 3, 295))
+                    self.assertEqual([s.name for s in audio.speakers], ["left_ear", "right_ear"])
+                    self.consume(audio, expected, size=13)
+                    self.assertEqual(audio.seek(seconds=41.75 / 48000), 41)
+                    self.consume(audio, expected, 41, size=3)
+                with self.assertRaises(ooa.Error) as disabled:
+                    lib.open(path, layout="binaural", index_path=index)
+                self.assertEqual(disabled.exception.status_name, "unsupported")
+                with lib.open(path, layout="5.1", native_rates=True, index_path=index) as audio:
+                    self.assertTrue(audio.stats.index_reused)
+                    self.assertEqual((audio.sample_rate, audio.frame_count), (96000, len(signals)))
+                    audio.seek(sample=len(signals) - 1)
+                    self.assertEqual(audio.read(1).planes[0][0], signals[-1][1] / 2**23)
+                dst = self.work / f"{name}.wav"
+                result = lib.render_file(path, dst, start_sample=37, frame_count=27, **options)
+                self.assertEqual((result.sample_rate, result.frame_count), (48000, 27))
+                with FloatWave(dst) as wave:
+                    self.assertEqual((wave.sample_rate, wave.channels, wave.frames), (48000, 2, 27))
+                self.assertEqual(wav_planes(dst), interval(expected, 37, 64))
+
+    def test_binaural_odd_movie_edits(self):
+        raw = motion96((7, 11))
+        # Both clocks are 96 kHz. Empty movie intervals [7,10) and
+        # [15,16) yield one and zero headphone samples. The media cut
+        # [5,6) also vanishes. The repeated final cut ends at source 177.
+        edits = [(5, 7), (-1, 3), (9, 5), (-1, 1), (143, 80), (5, 1), (4, 9), (143, 80)]
+        movie = mp4((access_units(raw), 96000, None, sum(n for _, n in edits)),
+                    movie_clock=96000, elst=edit_list(*edits, version=1), rate=96000)
+        path = self.source("odd.mov", movie.replace(b"isom", b"qt  ", 1))
+        for clock in ("pcm", "metadata-48k"):
+            linear = self.headphone_reference(raw, 177, evolution_clock=clock)
+            expected = splice(linear, [(3, 6), 1, (5, 7), (72, 89), (2, 7), (72, 89)])
+            options = dict(layout="binaural", native_rates=True, evolution_clock=clock, index_path=self.index)
+            with self.subTest(clock=clock), lib.open(path, **options) as audio:
+                self.assertEqual(audio.stats.index_reused, clock == "metadata-48k")
+                self.consume(audio, expected, size=5)
+                for pos in (28, 3, 22, 0):
+                    audio.seek(sample=pos)
+                    self.consume(audio, expected, pos, size=7)
+        with self.assertRaises(ooa.Error) as ambiguous:
+            lib.open(path, layout="binaural", native_rates=True, index_path=self.index)
+        self.assertEqual(ambiguous.exception.status_name, "unsupported")
+
+    def test_binaural_native_seek_and_rate_switch(self):
+        # An odd restart wraps after the first AU. The last AU has 79
+        # valid source samples. A fresh seek must also prime the FIR.
+        raw = history96()
+        ref = self.headphone_reference(raw, 17679)
+        high = self.source("history.thd", raw)
+        options = dict(layout="binaural", native_rates=True, index_path=self.index)
+        with lib.open(high, **options) as audio:
+            before = audio.stats.preroll_frames
+            audio.seek(sample=8607)
+            self.assertEqual(audio.stats.preroll_frames - before, 295 + 8607)
+            self.consume(audio, ref, 8607)
+            audio.seek(sample=55)
+            self.consume(audio, ref, 55, 311)
+        _, low = self.reference("binaural")
+        with lib.open(self.raw, **options) as audio:
+            self.assertFalse(audio.stats.index_reused)
+            self.assertEqual(audio.stats.preroll_frames, 255)
+            self.consume(audio, low)
 
     def test_native_rate_containers_and_index(self):
         self.require_native_rates()

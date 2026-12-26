@@ -111,9 +111,9 @@ ooa_io_config validate(const ooa_io_config* config, ooa_io_info* info) {
     if (config->struct_size >= OOA_END_FIELD(ooa_io_config, truehd_assume_au_offset))
         options.truehd_assume_au_offset = config->truehd_assume_au_offset;
     const auto flags = options.truehd_render_flags;
-    if (options.truehd_assume_au_offset > 1 ||
-        (flags && (options.layout == OOA_BINAURAL || !host::truehd_speaker_rates(flags))))
-        fail(OOA_INVALID_ARGUMENT, "configure", "invalid TrueHD speaker rate, clock or offset policy");
+    const auto rate = options.layout == OOA_BINAURAL ? OOA_TRUEHD_BINAURAL_96K : OOA_TRUEHD_RENDER_96K;
+    if (options.truehd_assume_au_offset > 1 || (flags && !host::truehd_render_rate(flags, rate)))
+        fail(OOA_INVALID_ARGUMENT, "configure", "invalid TrueHD render rate, clock or offset policy");
     const auto count = options.speakers.count;
     if ((options.layout == OOA_LAYOUT_CUSTOM) != (count != 0) || count > std::size(ooa_io_info{}.speakers))
         fail(OOA_INVALID_ARGUMENT, "layout", "custom layouts require 1..64 speakers, named layouts take none");
@@ -197,13 +197,29 @@ struct ooa_pcm_cursor {
         if (is_truehd(input, config.stream)) {
             if (!speakers.empty() && api.abi_minor < 107)
                 fail(OOA_ABI_MISMATCH, "layout", "custom TrueHD rendering requires core ABI 1.107");
-            if (config.truehd_render_flags) {
+            if (config.truehd_render_flags && config.layout == OOA_BINAURAL) {
+                if (api.abi_minor < 114)
+                    fail(OOA_ABI_MISMATCH, "configure", "96 kHz TrueHD binaural input requires core ABI 1.114");
+                require_feature(api, OOA_CAP_TRUEHD_BINAURAL, "TrueHD binaural mode unavailable", false,
+                                config.truehd_render_flags | OOA_TRUEHD_CLONEABLE);
+            } else if (config.truehd_render_flags) {
                 if (api.abi_minor < 111)
                     fail(OOA_ABI_MISMATCH, "configure", "96 kHz TrueHD rendering requires core ABI 1.111");
                 require_feature(api, OOA_CAP_TRUEHD_RENDER, "TrueHD speaker render mode unavailable",
                                 !speakers.empty(), config.truehd_render_flags);
             }
-            const auto movie = config.index_path ? cache::movie_index(input, config.stream) : std::nullopt;
+            std::optional<uint32_t> movie;
+            std::vector<TruehdMap::Gap> gaps;
+            const bool headphones = config.truehd_render_flags & OOA_TRUEHD_BINAURAL_96K;
+            if (input && (config.index_path || headphones)) {
+                const auto& file = input.file();
+                const auto track = std::ranges::find(file.tracks, config.stream, &ooa::container::AudioTrack::index);
+                if (track->status != ooa::container::Status::ok) throw ooa::container::ReadError(*track);
+                if (input.mov()) {
+                    if (config.index_path) movie = cache::movie_index(*track);
+                    if (headphones) gaps = TruehdMap::movie_gaps(*track, file.movie_timescale);
+                }
+            }
             input.reset();
             fs::path index;
             if (config.index_path) {
@@ -211,7 +227,7 @@ struct ooa_pcm_cursor {
                 index = absolute_path(config.index_path);
                 config.index_path = nullptr;
             }
-            truehd = std::make_unique<TruehdPlayback>(api, path, source_id, config, index, movie, batch);
+            truehd = std::make_unique<TruehdPlayback>(api, path, source_id, config, index, movie, gaps, batch);
             source_id.verify(path);
             return;
         }
@@ -450,7 +466,8 @@ extern "C" OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint
     // An older caller can request its own minor with a larger buffer.
     // Write only complete ABI revisions, even for intermediate capacities.
     constexpr uint32_t sizes[]{offsetof(ooa_io_api_v1, stats), offsetof(ooa_io_api_v1, ac4_mix),
-                               sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1)};
+                               sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1),
+                               sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1)};
     static_assert(std::size(sizes) == OOA_IO_ABI_MINOR + 1);
     if (capacity < sizes[minor]) return OOA_BUFFER_TOO_SMALL;
     const auto size = *std::prev(std::ranges::upper_bound(sizes, capacity));

@@ -2,9 +2,11 @@
 #pragma once
 
 #include "error.hpp"
+#include "../cli/mp4_edits.hpp"
 #include "../cli/packet_seek_source.hpp"
 #include "../cli/truehd_container.hpp"
 #include "../cli/truehd_raw.hpp"
+#include "../container/reader.hpp"
 #include <ooa/truehd_probe.hpp>
 
 #include <algorithm>
@@ -34,6 +36,57 @@ struct TruehdMap {
     uint64_t bytes{}, coded_frames{}, frames{};
     std::vector<Run> runs;
     std::vector<Extent> extents;
+
+    // The source index stores consecutive empty edits as one silent run.
+    // Retain their movie phase separately when opening a 96 kHz movie.
+    struct Gap { uint64_t source, output; };
+    static std::vector<Gap> movie_gaps(const container::AudioTrack& track, uint32_t clock) try {
+        std::vector<Gap> gaps;
+        if (track.sample_rate != 96000) return gaps;
+        uint64_t elapsed{};
+        for (const auto& edit : track.edits) {
+            if (edit.media_time == -1) {
+                const auto length = [&](int hz) {
+                    return static_cast<uint64_t>(cli::movie_frames(elapsed, edit.segment_duration, clock, {1, hz}));
+                };
+                if (const auto source = length(96000)) gaps.push_back({source, length(48000)});
+            }
+            elapsed += edit.segment_duration;
+        }
+        return gaps;
+    } catch (const std::runtime_error& e) {
+        throw container::ReadError(container::Status::invalid_data, e.what());
+    }
+
+    // The FIR keeps the even instants relative to the first AU. Project
+    // each media range independently, including repeated edits. Silence
+    // follows the movie clock even if a neighbouring edit vanishes.
+    void to_headphone_clock(std::span<const Gap> gaps) {
+        const auto half = [](uint64_t n) { return n / 2 + n % 2; };
+        uint64_t output{};
+        size_t kept{};
+        for (size_t i = 0; i < runs.size(); ++i) {
+            const auto [first, coded] = runs[i];
+            const auto end = i + 1 < runs.size() ? runs[i + 1].first : frames;
+            uint64_t count{};
+            if (coded == silence) {
+                for (auto left = end - first; left; gaps = gaps.subspan(1)) {
+                    if (gaps.empty() || gaps.front().source > left)
+                        fail(OOA_CORRUPT, "index", "TrueHD silence differs from movie edits");
+                    left -= gaps.front().source;
+                    count += gaps.front().output;
+                }
+            } else count = half(coded + (end - first)) - half(coded);
+            if (!count) continue;
+            runs[kept++] = {output, coded == silence ? silence : half(coded)};
+            output += count;
+        }
+        runs.resize(kept);
+        frames = output;
+        coded_frames = half(coded_frames);
+        rate = 48000;
+        au_frames = 40;
+    }
 };
 
 class TruehdSource {

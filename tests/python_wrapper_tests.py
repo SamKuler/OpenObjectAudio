@@ -832,8 +832,22 @@ class WrapperTests(unittest.TestCase):
         from truehd_render import timeline
         source, out = self.work / "scene.thd", self.work / "output.wav"
         source.write_bytes(timeline())
-        with self.assertRaises(ValueError):
-            lib.open(source, layout="binaural", native_rates=True)
+        if hasattr(ooa, "TRUEHD_BINAURAL_96K"):
+            # Check both negotiated versions before looking up the source.
+            missing = self.work / "missing.thd"
+            for component, field, limit, stage in (
+                    ("file", "abi", (1, 4), "ooa_io_get_api"),
+                    ("core", "core_abi", (1, 113), "ooa_get_api")):
+                if component == "core" and version < (1, 5):
+                    continue
+                with self.subTest(component=component), patch.object(lib._file_io, field, limit):
+                    with self.assertRaises(ooa.Error) as opening:
+                        lib.open(missing, layout="binaural", native_rates=True)
+                    with self.assertRaises(ooa.Error) as exporting:
+                        lib.render_file(missing, out, layout="binaural", native_rates=True, evolution_clock="pcm")
+                    for error in (opening.exception, exporting.exception):
+                        self.assertEqual((error.status, error.diagnostic["stage"]), (-10, stage))
+                    self.assertFalse(out.exists())
         with self.assertRaises(ValueError):
             lib.render_file(source, out, layout="5.1", evolution_clock="pcm")
         # An older reader could otherwise ignore the appended fields and

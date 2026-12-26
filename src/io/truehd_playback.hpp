@@ -117,11 +117,14 @@ class TruehdPlayback {
 public:
     TruehdPlayback(const ooa_api_v1& api, const std::filesystem::path& path, const FileIdentity& id,
                    const ooa_io_config& options, const std::filesystem::path& cache_path,
-                   std::optional<uint32_t> movie, cli::Outputs* batch)
+                   std::optional<uint32_t> movie, std::span<const TruehdMap::Gap> gaps, cli::Outputs* batch)
         : index_(api, settings(options)),
           map_(cache::get(path, id, options.stream, cache_path, movie, api,
-                          (options.truehd_render_flags & OOA_TRUEHD_RENDER_96K) != 0, stats_, batch)),
+                          options.truehd_render_flags != 0, stats_, batch)),
           source_(path, map_) {
+        // The persistent index always uses source samples. TruehdSeekIndex
+        // reads delay-compensated output frames, including the final AU.
+        if (options.layout == OOA_BINAURAL && map_.rate == 96000) map_.to_headphone_clock(gaps);
         prepare(active_.cursor, 0);
         const auto& first = active_.cursor.block();
         if (!first.channels || first.channels > std::size(info_.speakers) || first.sample_rate != map_.rate)

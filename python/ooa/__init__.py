@@ -511,7 +511,7 @@ class Library:
     @cached_property
     def _file_io(self) -> _FileIO:
         from .io import _FileIO
-        return _FileIO(self._directory, self._dll)
+        return _FileIO(self._directory, self._dll, self.abi)
 
     @property
     def io_abi(self) -> tuple[int, int]:
@@ -531,8 +531,9 @@ class Library:
         An ordered speaker sequence selects polar rendering (libooa_io ABI 1.3).
         For TrueHD, the default and programme=3 select the fourth presentation.
         Pass index_path to persist a TrueHD seek index (libooa_io ABI 1.1).
-        With file ABI 1.4, native_rates=True enables TrueHD 96 kHz speaker output
-        (core ABI 1.111). evolution_clock and assume_au_offset follow truehd_reader()."""
+        native_rates=True enables TrueHD 96 kHz speaker output (file ABI 1.4, core
+        ABI 1.111) or 96 kHz input for 48 kHz binaural output (file ABI 1.5, core
+        ABI 1.114). evolution_clock and assume_au_offset follow truehd_reader()."""
         from .io import PcmCursor
         return PcmCursor(self._file_io, path, layout, stream, programme, index_path,
                          native_rates, evolution_clock, assume_au_offset)

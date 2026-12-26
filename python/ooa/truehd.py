@@ -192,13 +192,11 @@ _LAYOUT_NAMES = {code: layout for layout, (code, _) in LAYOUTS.items()}
 _TRUEHD_CUSTOM = 16  # Zero requests raw signals on this interface.
 
 
-def _speaker_flags(layout, native_rates, evolution_clock, *, allow_binaural=False):
+def _render_flags(layout, native_rates, evolution_clock):
     if not native_rates or layout is None:
         if evolution_clock is not None:
             raise ValueError("evolution_clock requires a TrueHD render layout and native_rates=True")
         return 0
-    if layout == "binaural" and not allow_binaural:
-        raise ValueError("TrueHD binaural file output requires a 48 kHz source and native_rates=False")
     rate = TRUEHD_BINAURAL_96K if layout == "binaural" else TRUEHD_RENDER_96K
     if evolution_clock is None:
         return rate
@@ -319,7 +317,7 @@ class TruehdReader(_PcmReader[TruehdBlock]):
             copy_block = partial(_copy_block, custom=layout)
         if layout is not None and presentation != "fourth":
             raise ValueError("TrueHD rendering requires the fourth presentation")
-        cfg.required_flags = _speaker_flags(layout, native_rates, evolution_clock, allow_binaural=True)
+        cfg.required_flags = _render_flags(layout, native_rates, evolution_clock)
         if layout != "binaural" and (cloneable or clone_head_poses or binaural_filters is not None):
             raise ValueError("TrueHD filter and snapshot options require binaural output")
         if layout is None and (native_profile is not None or cold_start_first_target or assume_au_offset):

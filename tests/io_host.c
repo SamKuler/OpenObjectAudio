@@ -33,8 +33,14 @@ static void negotiate(void) {
     CHECK(io.written_size == prefix && io.render_file);
     for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     const uint32_t v11 = offsetof(ooa_io_api_v1, ac4_mix);
-    for (uint32_t minor = 2; minor <= OOA_IO_ABI_MINOR; ++minor)
+    // ABIs 1.2 through 1.5 share a table size. Older hosts negotiate
+    // their own minimum even when newer render flags are available.
+    for (uint32_t minor = 2; minor <= OOA_IO_ABI_MINOR; ++minor) {
         CHECK(ooa_io_get_api(1, minor, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
+        ooa_io_api_v1 compatible = {0};
+        CHECK(ooa_io_get_api(1, minor, sizeof(compatible), &compatible) == OOA_OK);
+        CHECK(compatible.abi_minor >= minor && compatible.written_size == sizeof(compatible) && compatible.dts_branch);
+    }
     CHECK(ooa_io_get_api(1, 1, v11 - 1, &io) == OOA_BUFFER_TOO_SMALL);
     CHECK(ooa_io_get_api(1, 1, v11, &io) == OOA_OK);
     CHECK(io.written_size == v11 && io.stats);
