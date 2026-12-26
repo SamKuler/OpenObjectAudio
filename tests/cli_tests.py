@@ -323,6 +323,11 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["dts_uhd_seek"], seek and caps["features"]["scene_render"])
         self.assertIs(caps["dts_uhd_binaural_seek"], seek and caps["features"]["scene_binaural"])
 
+    def test_mpegh_bed_matrix_capability(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        self.assertIs(caps["features"]["mpegh_fd_bed_downmix"],
+                      caps["abi_minor"] >= 108 and caps["features"]["mpegh_fd_bed"])
+
     def test_mpegh_fdp_capability(self):
         # The JSON report and the C query agree with the OOA_MPEGH_FDP build option.
         caps = json.loads(self.run_cli("capabilities").stdout)

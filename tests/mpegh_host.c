@@ -359,6 +359,60 @@ static void cosine_signal(const ooa_mpegh_block* b, unsigned ch, unsigned k) {
     }
 }
 
+#if OOA_ABI_MINOR >= 108
+static void bed_matrix(unsigned enabled, const uint8_t* au, uint32_t size) {
+    /* fixtures/mpegh_downmix.py: the coded stereo matrix takes only Ls and Rs. */
+    static const uint8_t config[] = {
+        0x0c, 0x19, 0x01, 0x80, 0x0a, 0x32, 0x00, 0x04, 0x80, 0x41,
+        0x9a, 0x08, 0x94, 0x20, 0x03, 0x60, 0x3f, 0x08, 0x18, 0x00
+    };
+    const uint32_t flags = OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX;
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .required_flags = flags, .input_mode = OOA_ACCESS_UNIT,
+                          .raw_config = config, .raw_config_bytes = sizeof(config), .downmix_layout = 2};
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_BED_DOWNMIX};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 108) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    c.struct_size = END_FIELD(ooa_mpegh_config, downmix_layout) - 1;
+    create(c, OOA_ABI_MISMATCH);
+    c.struct_size = sizeof(c);
+    c.required_flags |= OOA_MPEGH_FD_MAE;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_BED_DOWNMIX;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = flags;
+    c.downmix_layout = 0;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.downmix_layout = 64;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.downmix_layout = 1;
+    create(c, OOA_UNSUPPORTED);
+    c.downmix_layout = 2;
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block block = {.struct_size = sizeof(block)};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) CHECK(api.mpegh_reset(reader, pass) == OOA_OK);
+        push(reader, au, size, &block, OOA_OK, size);
+        CHECK(block.epoch == pass && block.start_sample == 0 && block.frames == 1024);
+        CHECK(block.cicp_layout == 2 && block.channels == 2 && block.pcm);
+        CHECK(block.speaker_roles[0] == OOA_FRONT_LEFT && block.speaker_roles[1] == OOA_FRONT_RIGHT);
+        CHECK(block.cicp_speakers[0] == 0 && block.cicp_speakers[1] == 1);
+        cosine_signal(&block, 0, 8);
+        cosine_signal(&block, 1, 9);
+        CHECK(api.mpegh_finish(reader, &block) == OOA_END);
+    }
+    api.mpegh_destroy(reader);
+}
+#endif
+
 static void bed(unsigned enabled) {
     /* fixtures/mpegh_bed.py config(6), frames(6)[0]. */
     static const uint8_t config[] = {0x0c, 0x19, 0x01, 0x80, 0x0a, 0x32, 0x00, 0x04, 0x80, 0x00};
@@ -370,6 +424,9 @@ static void bed(unsigned enabled) {
         {OOA_FRONT_LEFT, 4}, {OOA_FRONT_RIGHT, 5}, {OOA_CENTRE, 6},
         {OOA_LFE, 1}, {OOA_SURROUND_LEFT, 8}, {OOA_SURROUND_RIGHT, 9}
     };
+#if OOA_ABI_MINOR >= 108
+    bed_matrix(enabled, au, sizeof(au));
+#endif
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_MPEGH_FD_BED};
     ooa_capability_info info = {.struct_size = sizeof(info)};
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);

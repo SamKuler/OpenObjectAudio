@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 107u
+#define OOA_ABI_MINOR 108u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -285,7 +285,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_DIRECT_SUBSTREAMS,
        OOA_CAP_TRUEHD_SEGMENTS, /* ABI 1.104, zero flags, independent of rendering. */
        /* ABI 1.105. Optional local tables for frequency-domain prediction. */
-       OOA_CAP_MPEGH_FD_FDP };
+       OOA_CAP_MPEGH_FD_FDP,
+       /* ABI 1.108. Coded passive speaker-bed downmix. Query with zero flags. */
+       OOA_CAP_MPEGH_FD_BED_DOWNMIX };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -2069,7 +2071,10 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           NbitsQ=4 dictionaries. Direction slots and dictionary 0 also
           need HOA_DIRECTIONS. Transport count may
           be smaller than the number of reconstructed ACN components. */
-       OOA_MPEGH_FD_HOA_VECTORS = 1024u };
+       OOA_MPEGH_FD_HOA_VECTORS = 1024u,
+       /* ABI 1.108. Combine only with BED to apply one coded passive matrix.
+          Output PCM, layout, speaker indices and roles describe the target. */
+       OOA_MPEGH_FD_BED_DOWNMIX = 2048u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -2078,6 +2083,9 @@ typedef struct {
     uint32_t raw_config_bytes;
     /* ABI 1.78. Supply downmix_id (0..127) with MAE_DOWNMIX. */
     uint32_t reserved_after_config, downmix_id;
+    /* ABI 1.108. With BED_DOWNMIX supply the target CICP layout (1..63).
+       The decoder requires an unambiguous matrix for this layout. */
+    uint32_t reserved_after_downmix_id, downmix_layout;
 } ooa_mpegh_config;
 /* ABI 1.71. Angles in degrees, positive left/up. Radius and gain are
    linear. A zero-spread point uses the direction and gain for playback. */

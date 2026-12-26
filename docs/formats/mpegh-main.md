@@ -328,7 +328,7 @@ ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-la
 
 目标布局须匹配唯一的编码矩阵。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、同一组有多个矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
 
-输出摘要中，`downmix_id` 标识所选矩阵，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引，`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出线性增益。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。矩阵选择目前仅在文件工具开放。
+输出摘要中，`downmix_id` 标识所选矩阵，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引，`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出线性增益。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。宿主可通过 [C ABI 1.108](../HOST_API.md) 的 `OOA_MPEGH_FD_BED_DOWNMIX` 或 Python 的 `library.mpegh_reader(bed=True, downmix_layout=2)` 选择目标。矩阵明细由文件工具报告。
 
 ### 矩阵与 PCM 对照
 

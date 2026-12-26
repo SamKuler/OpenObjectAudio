@@ -353,7 +353,7 @@ OOA_LAYOUT(ooa_mpegh_interaction,
 OOA_LAYOUT(ooa_mpegh_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch),
     OOA_FIELD_END(raw_config), OOA_FIELD_END(raw_config_bytes), OOA_FIELD_END(reserved_after_config),
-    OOA_FIELD_END(downmix_id))
+    OOA_FIELD_END(downmix_id), OOA_FIELD_END(reserved_after_downmix_id), OOA_FIELD_END(downmix_layout))
 OOA_LAYOUT(ooa_mpegh_block,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(epoch), OOA_FIELD_END(access_unit), OOA_FIELD_END(source_byte_offset),

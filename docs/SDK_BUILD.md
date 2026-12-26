@@ -115,6 +115,7 @@ CMake 按[固定摘要](../third_party/mpegh-aac/pinned.json)核对来自 libxaa
 | 1.90 | `mpegh_fd_hoa_codebook` | `OOA_CAP_MPEGH_FD_HOA_CODEBOOK` | [码本量化向量](formats/mpegh-main.md#码本量化向量)，沿用向量模式，需本地 ROM，码本 0 另需方向表 |
 | 1.91 | `mpegh_fd_hoa_spatial_prediction` | `OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION` | [全带空间预测](formats/mpegh-main.md#全带空间预测)，随本地方向表启用 |
 | 1.105 | `mpegh_fd_fdp` | `OOA_CAP_MPEGH_FD_FDP` | [频域预测](formats/mpegh-main.md#频域预测)，随本地系数表启用，各模式的相依长窗均按码流使用 |
+| 1.108 | `mpegh_fd_bed_downmix` | `OOA_CAP_MPEGH_FD_BED_DOWNMIX` | 按目标 CICP 布局应用[被动声床矩阵](formats/mpegh-main.md#声床下混矩阵) |
 
 宿主查询上表各项时将 `ooa_capability_query.required_flags` 设为零。创建时，`ooa_mpegh_config.required_flags = 0` 保持立体声行为。独立选窗时，读取器按各声道的码流参数选择正弦窗或 KBD 窗，应用 TNS 并分别维护算术解码状态。恢复共用窗时可使用 M/S 立体声。
 

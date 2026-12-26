@@ -129,6 +129,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_MPEGH_FD_TNS:
     case OOA_CAP_MPEGH_FD_SEPARATE:
     case OOA_CAP_MPEGH_FD_BED:
+    case OOA_CAP_MPEGH_FD_BED_DOWNMIX:
     case OOA_CAP_MPEGH_FD_OBJECTS:
     case OOA_CAP_MPEGH_FD_SPREAD:
     case OOA_CAP_MPEGH_FD_HOA:
@@ -226,7 +227,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_MPEGH_FD_FDP)
+        if (q.feature > OOA_CAP_MPEGH_FD_BED_DOWNMIX)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

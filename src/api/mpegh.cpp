@@ -8,8 +8,9 @@
 struct ooa_mpegh_reader {
     ooa_diagnostic diagnostic{};
 #ifdef OOA_HAVE_MPEGH_FD
-    ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode, std::optional<ooa::mpegh::InteractionOptions> mae)
-        : decoder(mode, mae) {}
+    ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode, std::optional<ooa::mpegh::InteractionOptions> mae,
+                     std::optional<unsigned> target)
+        : decoder(mode, mae, target) {}
     ooa::mpegh::FdDecoder decoder;
     std::vector<uint32_t> roles;
     std::vector<ooa_mpegh_group> groups;
@@ -175,8 +176,14 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     const bool mae = c.required_flags & OOA_MPEGH_FD_MAE;
     const bool positions = c.required_flags & OOA_MPEGH_FD_MAE_POSITION;
     const bool downmix = c.required_flags & OOA_MPEGH_FD_MAE_DOWNMIX;
+    const bool matrix = c.required_flags & OOA_MPEGH_FD_BED_DOWNMIX;
+    if (matrix) {
+        if (c.required_flags != (OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX)) return OOA_UNSUPPORTED;
+        if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, downmix_layout)) return OOA_ABI_MISMATCH;
+        if (!c.downmix_layout || c.downmix_layout > 63) return OOA_INVALID_ARGUMENT;
+    }
     const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_POSITION |
-                                                    OOA_MPEGH_FD_MAE_DOWNMIX};
+                                                    OOA_MPEGH_FD_MAE_DOWNMIX | OOA_MPEGH_FD_BED_DOWNMIX};
     const bool directions = flags & OOA_MPEGH_FD_HOA_DIRECTIONS;
     if (flags & hoa_options) {
         if (c.required_flags & ~hoa_options) return OOA_UNSUPPORTED;
@@ -216,7 +223,8 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
             options.emplace().positions = positions;
             if (downmix) options->downmix_id = c.downmix_id;
         }
-        auto reader = std::make_unique<ooa_mpegh_reader>(mode, options);
+        const auto target = matrix ? std::optional<unsigned>{c.downmix_layout} : std::nullopt;
+        auto reader = std::make_unique<ooa_mpegh_reader>(mode, options, target);
         reader->epoch = c.epoch;
         reader->raw = c.input_mode == OOA_ACCESS_UNIT;
         if (reader->raw) {
