@@ -1666,7 +1666,7 @@ playback_screen = PolarScreen(width_azimuth=120, aspect_ratio=2)
 
 `renderer.clone(epoch)` 适用于 `profile="scene"`。副本从下一样本继续，保留布局、声道床适配设置、增益平滑和滤波历史。扬声器渲染器默认可克隆。
 
-### JOC 自定义扬声器输出
+### 自定义扬声器输出
 
 将有序的 `ooa.Speaker` 序列作为 `layout` 传给 `library.renderer`，并指定 `profile="oamd"`。序列布局自动选择 `ooa-polar-v1`，也可以显式指定同名算法。检查 `library.capability_report()["native_render_profiles"].get("ooa-polar-v1") == 6` 可确认当前库提供该算法。缺少相应能力时创建会抛出 `ooa.CapabilityError`。具名布局可显式选择该算法，省略时保留库的默认值。
 
@@ -1699,7 +1699,15 @@ with library.decoder(intent="scene", native=True) as decoder:
             print(block.start_sample, block.native_profile, len(block.planes))
 ```
 
-该序列接口用于 JOC 的原生帧。TrueHD 读取器与文件接口仍使用具名布局。TrueHD 可选的算法单独查询 `truehd_render_profiles`。
+同一个 `outputs` 也可传给 `library.truehd_reader(layout=outputs)`、`library.open(path, layout=outputs)` 和 `library.render_file(path, dst, layout=outputs)`。自定义目标的 `layout` 返回不可变扬声器元组。TrueHD 需要核心 ABI 1.107 和 `truehd_render_profiles` 中的 `ooa-polar-v1`，文件操作另需文件 ABI 1.3。旧版库依然可以使用其支持的具名预设。
+
+```python
+with library.open("movie.mkv", layout=outputs) as audio:
+    audio.seek(sample=48000)
+    block = audio.read(512)
+    if block is not None:
+        print(block.start_sample, len(block.planes))
+```
 
 ### 双耳快照
 

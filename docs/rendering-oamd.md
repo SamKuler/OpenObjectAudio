@@ -4,7 +4,7 @@
 
 ## 呈现规则
 
-库 0.3.0（ABI 1.106）提供默认 v2 和五个显式可选算法。它们共用帧所有权、定时过渡和目标扬声器身份。默认 v2 的呈现规则见下文。其他算法包括 [OOA room v1](rendering-ooa-room.md)、[ISF reference v1](rendering-isf-reference.md)、[9.1.6 投影](rendering-isf-reference.md#916-近似算法-id-4)、[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)和[极坐标输出](#极坐标输出)。
+库 0.3.0（ABI 1.107）提供默认 v2 和五个显式可选算法。它们共用帧所有权、定时过渡和目标扬声器身份。默认 v2 的呈现规则见下文。其他算法包括 [OOA room v1](rendering-ooa-room.md)、[ISF reference v1](rendering-isf-reference.md)、[9.1.6 投影](rendering-isf-reference.md#916-近似算法-id-4)、[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)和[极坐标输出](#极坐标输出)。
 
 默认 profile 为 `native_room_s420_s448_v2`（编号 1）。编号 0 保留为 v1 的历史身份。ROOM、SCREEN、实际扬声器 snap 和区域身份采用 [TS 103 420](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)；轴向声像、三轴尺寸、divergence、目标增益过渡及动态点的默认 trim 采用 [TS 103 448](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf) 的对应算法。该具名组合具有独立数值合同，商业 renderer 等价性另行验证。
 
@@ -84,7 +84,7 @@ ISF 使用 TS 103 190-2 表 A.37 对应的 `704` 矩阵，包含 11 个全频输
 
 ### 布局文件
 
-Full 的 `ooa render` 对 JOC 输出 WAV 与 JSONL，`ooa truehd render` 对第四呈现输出交织的小端 float32。两条命令均可用 `--layout-file` 取代 `--target`，自动选择 ID 6。
+Full 的 `ooa render` 对 JOC 和 TrueHD 输出 WAV 与 JSONL，`ooa truehd render` 和 `ooa truehd seek` 对第四呈现输出交织的小端 float32。三条命令均可用 `--layout-file` 取代 `--target`，自动选择 ID 6。
 
 ```json
 {
@@ -101,7 +101,7 @@ Full 的 `ooa render` 对 JOC 输出 WAV 与 JSONL，`ooa truehd render` 对第�
 - 数组顺序就是 PCM 平面或交织列顺序。每个全频扬声器的 `id` 为互异的正 32 位无符号整数。至少需要一个全频扬声器。
 - 方位角为 −180° 到 180°，左正右负。仰角为 −90° 到 90°，上正下负。距离默认 1，正值保留给宿主校准，计算方向时归一化。
 - `LFE` 与 `LFE2` 各允许一个，只接收相同身份的低频源。JOC 仍受自身低频绑定条件限制。源轨没有对应低频信息时，该路静音。
-- 布局文件最大 64 KiB。WAV 的声道掩码为零，实际角色、方向和 ID 见同名 JSONL 的 `segment.speakers`。原始 float32 的每帧字节数为输出路数乘 4。
+- 布局文件最大 64 KiB。WAV 的声道掩码为零，实际角色、方向和 ID 见同名 JSONL 的 `segment.speakers`（JOC）或 `segment.channel_order`（TrueHD）。原始 float32 的每帧字节数为输出路数乘 4。
 
 [22.2 示例](../examples/layouts/22.2.json)按 [ITU-R BS.2051-3 表 10](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2051-3-202205-I%21%21PDF-E.pdf#page=15) 的 System H 顺序列出 24 个输出，方向取 libear 0.9.0 的 `9+10+3` 标称值。第 4 和第 10 路为两个低频通道。Full SDK 将示例安装到 `share/OpenObjectAudio/examples/layouts/22.2.json`。
 
@@ -120,8 +120,8 @@ Full 的 `ooa render` 对 JOC 输出 WAV 与 JSONL，`ooa truehd render` 对第�
 | 入口 | 自定义 1–64 路 |
 | --- | --- |
 | JOC | C++ `OamdRenderConfig::target`、[C 渲染器](HOST_API.md)、[Python](PYTHON.md)、Full 的 `ooa render` |
-| TrueHD 第四呈现 | C++ `TruehdRenderer`、Full 的 `ooa truehd render` |
-| TrueHD 专用 C 读取器、`libooa_io`、`ooa truehd seek` | 使用最多 16 路的具名预设 |
+| TrueHD 第四呈现 | [C 读取器与 C++ 索引](HOST_API.md#truehd-自定义输出)、C++ `TruehdRenderer`、Python、Full 的 `ooa render`、`ooa truehd render` 和 `ooa truehd seek` |
+| 两种载体的文件读取与区间导出 | [文件 ABI 1.3](FILE_IO.md#自定义输出) 及 Python 的 `open` 和 `render_file` |
 
 [极坐标回归](../tests/oamd_polar_tests.cpp)核对独立增益、重合方向、低频隔离、下层声像、无可用方向时的恢复、声道排列和 TrueHD 的 64 平面时序。
 

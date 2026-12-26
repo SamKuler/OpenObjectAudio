@@ -207,7 +207,13 @@ build/ooa truehd render --target 5.1 --start-sample 96000 --frames 48000 objects
 | `9.1.4` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tbl Tbr |
 | `9.1.6` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tsl Tsr Tbl Tbr |
 
-Full 构建支持 `ooa truehd render --layout-file speakers.json input.thd output.f32le`。输出 1–64 路，按[极坐标布局文件](../rendering-oamd.md#极坐标输出)的数组顺序交织，使用 `ooa-polar-v1`。C++ 静态库的 `TruehdRenderResult::planes` 容量已扩展，使用方应与当前头文件一起重编。TrueHD C 读取器仍选择表中预设或双耳。
+Full 构建支持 `ooa truehd render --layout-file speakers.json input.thd output.f32le`。输出 1–64 路，按[极坐标布局文件](../rendering-oamd.md#极坐标输出)的数组顺序交织，使用 `ooa-polar-v1`。C++ 静态库的 `TruehdRenderResult::planes` 容量已扩展，使用方应与当前头文件一起重编。[TrueHD C 读取器](../HOST_API.md#truehd-自定义输出)和 C++ 索引从 ABI 1.107 起支持相同几何。Full 的 `ooa render` 可输出 WAV，`ooa truehd seek` 可按区间拼接小端 float32。
+
+```sh
+ooa render movie.mkv --layout-file examples/layouts/22.2.json -o room.wav
+printf '96000 512\n24000 256\n' > ranges.tsv
+ooa truehd seek --layout-file examples/layouts/22.2.json --ranges ranges.tsv movie.mkv clips.f32le
+```
 
 `--profile` 默认采用 [`native-room-s420-s448-v2`](../rendering-oamd.md)。可选 [`ooa-room-v1`](../rendering-ooa-room.md) 和 [`ooa-isf-reference-v1`](../rendering-isf-reference.md)。活动的 ISF 槽位需要相应矩阵。活动 ISF 可显式选择 [`ooa-isf-overlap-v1`](../rendering-isf-reference.md#有符号重叠算法-id-5) 近似计算六种扩展目标的发送。9.1.6 另可选择 `ooa-isf-916-approx-v1`。默认算法在这些布局遇到活动 ISF 时报告 `missing_isf_matrix`。在 ID 1–5 下，TrueHD 明确提供 LFE 和 LFE2 两列时，各自按对象增益送入同一 LFE，立体声目标丢弃两者。JOC 的低频绑定条件单独定义。
 

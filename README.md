@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。应用可以读取每路 PCM、声道或对象身份、位置和增益，也可以把场景渲染到扬声器或耳机。
 
-**0.3.0 开发预览 · C++20 · 核心 C ABI 1.106 · 文件 C ABI 1.2 · 传输 C ABI 1.8**
+**0.3.0 开发预览 · C++20 · 核心 C ABI 1.107 · 文件 C ABI 1.3 · 传输 C ABI 1.8**
 
 [支持矩阵](docs/SUPPORT.md) · [SDK 构建](docs/SDK_BUILD.md) · [C 接口](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [示例](examples/README.md)
 
@@ -83,6 +83,7 @@ Full 构建可直接使用 [22.2 布局文件](examples/layouts/22.2.json)。数
 
 ```sh
 ooa render tests/c_api_room.ec3 --layout-file examples/layouts/22.2.json -o room-222.wav
+ooa render movie.mkv --layout-file examples/layouts/22.2.json -o movie-222.wav
 ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f32le
 ```
 

@@ -1,6 +1,6 @@
 # 本地文件读取与导出
 
-`libooa_io` 提供文件接口 ABI 1.2。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
+`libooa_io` 提供文件接口 ABI 1.3。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
 
 | 输入 | 文件 | 渲染选择 |
 | --- | --- | --- |
@@ -38,6 +38,14 @@ print(result.path, result.frame_count)
 - `probe(path)` 读取目录，未知值为 `None`。E-AC-3 指定 `stream` 或 `programme` 才探测首个完整访问单元。TrueHD 指定 `stream` 时 `programmes` 为空。目录采样率是容器声明值，输出以 `audio.sample_rate` 为准。后续帧仍需逐帧验证。
 - `layout` 使用[原生 JOC 布局](SUPPORT.md#扬声器布局)或 `binaural`。双耳需要 48 kHz 和对应的 `oamd_binaural` 或 `truehd_binaural` 能力。文件接口采用核心默认渲染规则，遇到缺失的对象绑定或无法处理的控制会报告错误。
 - `read(n)` 返回 1 到 n 帧，允许短读。每个声道是一份 Python 持有的 `array('f')`，关闭后仍可使用。正常排空时返回 `None`，此时 `audio.frame_count` 为最终长度。此前长度可为 `None`。
+
+## 自定义输出
+
+文件 ABI 1.3 为 `ooa_io_config` 追加 `speakers`。将 `layout` 设为 `OOA_LAYOUT_CUSTOM`，传入 1–64 路有序的 `ooa_speaker` 记录。JOC 需要核心支持 [ID 6](rendering-oamd.md#极坐标输出)，TrueHD 第四呈现还需要核心 ABI 1.107。具名目标和双耳以空数组调用。
+
+`open` 在返回前复制布局，重放、跨编辑跳转及解码器重建沿用该副本。TrueHD 文件索引记录码流位置，同一文件可在不同输出布局间复用。文件导出的浮点 WAV 按数组顺序交织，通道详情由 `ooa_io_info.speakers` 给出。
+
+`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2 与 1.3 函数表大小相同，按库报告的次版本区分。
 
 ## JOC 电影时间线
 
@@ -100,6 +108,6 @@ find_package(OpenObjectAudio CONFIG REQUIRED COMPONENTS io)
 target_link_libraries(player PRIVATE OOA::ooa OOA::ooa_io)
 ```
 
-包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 2, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 需要 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。两个库均应保留到所有游标关闭。
+包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 3, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 需要 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。两个库均应保留到所有游标关闭。
 
 结构体清零后填入 `struct_size`。自动选轨使用 `OOA_IO_AUTO_STREAM`，导出到末尾使用 `OOA_IO_ALL_FRAMES`。目录回调的字符串仅在回调期间有效。宿主分配 `ooa_audio_buffer`，可用逐声道步长写入交错缓冲区。零容量返回 `OOA_BUFFER_TOO_SMALL` 并保留位置。完整调用见 [C11 消费示例](../tests/io_host.c)。
