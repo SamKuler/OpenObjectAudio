@@ -84,6 +84,31 @@ class StandaloneMatrices(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertFalse(dst.exists())
 
+    def test_primary_loro(self):
+        # The primary matrix moves from A to L/R to B to the surrounds.
+        # Rebuild each signed contribution on the widest (24-bit) grid.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([args.fixture, root], check=True)
+            path, dst = root / 'xll-primary-loro.dts', root / 'reduced.f32'
+            expected = bytearray()
+            for au, centre in enumerate((2, 6, 6, 2)):
+                for i in range(512):
+                    l, r, c, ls, rs, sub = (ramp(ch, 1000 * au + i) * scale for ch, scale in
+                                             zip((0, 1, centre, 3, 4, 5), (1, 1, 16, 256, 256, 256)))
+                    left = l + (23170 * c + 16384) // 32768 + (-23170 * ls + 16384) // 32768
+                    left += (16423 * sub + 16384) // 32768
+                    right = r + (-23170 * c + 16384) // 32768 + (23170 * rs + 16384) // 32768 - sub
+                    expected.extend(pack('<2f', left / (1 << 23), right / (1 << 23)))
+            command = [args.streams, 'decode', 'dts-xll-loro', path, dst]
+            report, = rows(subprocess.check_output(command, text=True))
+            self.assertEqual((report['backend_profile'], report['frames'], report['fallback_units']),
+                             ('native_xll_loro', 2048, 0))
+            self.assertTrue(dst.read_bytes() == expected)
+            dst.unlink()
+            subprocess.run([*command, '--preroll', '1'], check=True, capture_output=True)
+            self.assertTrue(dst.read_bytes() == expected[512 * 8:])
+
     # A codes C as channel 2, B as channel 6. The 48 kHz compatibility
     # stream embeds rows in both versions. In the 192 kHz stream only
     # the fixed surround set is folded into the primary L/R pair.
@@ -138,11 +163,17 @@ class MixSets(unittest.TestCase):
     def test_hierarchy_versions(self):
         # The selected C moves from outside the primary group to between
         # L and R. Its signal bypasses both columns of the surround fold.
+        self.check_fold_versions('xll-hierarchy-versions.dts')
+
+    def test_primary_parallel(self):
+        # The selected primary C receives the third parallel column.
+        self.check_fold_versions('xll-primary-parallel.dts')
+
+    def check_fold_versions(self, name):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             subprocess.run([args.fixture, root], check=True)
-            path = root / 'xll-hierarchy-versions.dts'
-            source = standalone(path, 6).samples
+            source = standalone(root / name, 6).samples
             primary = xll_parts(source, kind=17, buffered=False)
             extra = xll_parts(source[1:] + source[:1], kind=17)
             src = root / 'mix.dts'

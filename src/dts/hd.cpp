@@ -76,7 +76,7 @@ struct XllSpeakerMap {
     unsigned mask{}, groups{}, selected{};
     std::array<unsigned, 4> speakers{};
     dts::xll::MappingPrefix previous{};
-    bool complete{true}, whole_primary_matrix{}, primary_versions{}, inactive_hierarchy_member{};
+    bool complete{true}, inactive_primary{}, inactive_hierarchy_member{};
 
     void add(BitReader& bits, unsigned channels, const DtsXllFrame& frame, Bytes following,
              unsigned group, bool active) {
@@ -95,26 +95,25 @@ struct XllSpeakerMap {
             complete = false;
             return;
         }
-        primary_versions |= group && mapping->primary;
-        if (mapping->matrix) {
-            if (mapping->primary || !mapping->hierarchical) whole_primary_matrix = true;
-            // A fixed hierarchical matrix has unambiguous columns when
-            // all earlier hierarchy members are active. An inactive set
-            // outside that hierarchy changes neither count nor order.
-            else if (group || inactive_hierarchy_member) complete = false;
-        }
+        // A fixed hierarchical matrix counts only earlier members.
+        if (mapping->matrix && !mapping->primary && mapping->hierarchical &&
+            (group || inactive_hierarchy_member)) complete = false;
         if (group) {
             auto& roles = speakers[group];
             if (roles && roles != mapping->speakers) complete = false;
             roles = mapping->speakers;
         }
-        if (!active) {
+        if (active) {
+            if (mask & mapping->speakers) complete = false;
+            mask |= mapping->speakers;
+        } else {
+            inactive_primary |= mapping->primary;
             inactive_hierarchy_member |= mapping->hierarchical;
-            return;
         }
-        if (mask & mapping->speakers) complete = false;
-        mask |= mapping->speakers;
-        previous.add(*mapping, channels);
+        previous.add(*mapping, channels, active);
+        // §§8.3.2 and 8.6.2.3. Lo/Ro and parallel matrices cover all
+        // primaries. Physical and selected primary feeds must agree.
+        if (inactive_primary && (previous.primary_matrix || previous.parallel_matrix)) complete = false;
     }
 };
 
@@ -176,9 +175,7 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         offset += size;
     }
     // The direct replacement profile has one selected version per group.
-    // Lo/Ro and parallel matrices address the whole primary group.
-    if (mapping.complete && mapping.groups == mapping.selected &&
-        !(mapping.primary_versions && mapping.whole_primary_matrix)) {
+    if (mapping.complete && mapping.groups == mapping.selected) {
         xll.direct_speaker_mask = mapping.mask;
         xll.has_core_residual = selected_residual;
     }

@@ -196,6 +196,41 @@ inline Bytes hierarchy(unsigned au) {
     return wrap_xll(xll_frame(body, static_cast<unsigned>(sets.size()), true), 6, 24);
 }
 
+// §8.3.2. One C is primary, its alternate is an inactive supplementary
+// set. All physical primary feeds take part. Lo/Ro uses L R C Ls Rs LFE,
+// while the fixed parallel fold reaches L R C on their own sample grids.
+inline Bytes primary(unsigned au, bool loro) {
+    constexpr unsigned stereo[]{497, 0, 473, 217, 0, 449, 0, 497, 217, 0, 473, 241};
+    constexpr unsigned parallel[]{497, 497, 0, 0, 497, 0, 241, 0, 497, 0, 0, 473};
+    const auto version = [](unsigned ch, bool active) {
+        return Set{.channels = 1, .first_channel = ch, .mask = 1, .precision = 20,
+                   .primary = active, .parallel = true, .replacement = 1, .active = active};
+    };
+    const bool second = au == 1 || au == 2;
+    Set sets[]{{2, 0, 6}, version(2, !second), version(6, second),
+               {.channels = 3, .first_channel = 3, .mask = 0x38, .storage = 16, .primary = loro, .parallel = true}};
+    if (loro) {
+        // Exercise lookahead from before, between and after the two C headers.
+        constexpr unsigned order[]{1, 0, 2, 3};
+        auto& owner = sets[order[au]];
+        owner.matrix = stereo;
+        owner.embedded = false;
+    } else sets[3].matrix = parallel;
+
+    Bytes body;
+    append_sets(body, {sets[0], sets[1], sets[2], sets[3]}, 24, true, {0, 4}, [=](unsigned ch, unsigned i) {
+        const auto t = 1000 * au + i;
+        const auto direct = sample(ch, t);
+        if (!loro) {
+            if (ch < 2) return direct + (ch ? -256 : 256) * sample(ch + 3, t);
+            if (ch == (second ? 6u : 2u)) return direct + fold(23170, sample(5, t), 11);
+        }
+        return direct;
+    });
+    while ((14 + body.size()) % 4) body.push_back(0);
+    return wrap_xll(xll_frame(body, 4, true), 6, 24);
+}
+
 // The first frame waits one AU. Then B, B, A, one per AU.
 inline std::vector<Bytes> stream() {
     const auto first = frame(false, 1);

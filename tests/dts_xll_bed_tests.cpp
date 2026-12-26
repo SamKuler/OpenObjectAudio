@@ -591,6 +591,19 @@ void replacement_matrices() {
         CHECK(unit.status == DtsProbeStatus::frame_ready && unit.asset().xll.direct_speaker_mask == 0x3f);
         expect(reader.decode(data), au == 1 || au == 2, au);
     }
+    // A primary C and an inactive supplementary C. The fixed parallel
+    // fold now reaches the selected centre. A primary reduction leaves
+    // the independent six-channel PCM unchanged.
+    for (unsigned au = 0; au < 4; ++au) {
+        const bool second = au == 1 || au == 2;
+        for (bool loro : {false, true}) {
+            const auto data = alt::primary(au, loro);
+            const auto unit = inspect_dts_access_unit(data, true);
+            CHECK(unit.status == DtsProbeStatus::frame_ready && unit.asset().xll.direct_speaker_mask == 0x3f);
+            CHECK(unit.asset().xll.inactive_sets == (second ? 2 : 4));
+            expect(reader.decode(data), second, au);
+        }
+    }
     // Conflicting or missing selections and a version with another position.
     rejected(custom({front, version(centre_a, 2, true), version(centre_b, 6, true), rear}));
     rejected(custom({front, version(centre_a, 2, false), version(centre_b, 6, false), rear}));
@@ -644,6 +657,21 @@ void replacement_matrices() {
     const Set fold{.channels = 1, .first_channel = 2, .mask = 1, .matrix = centre_a, .parallel = true};
     const auto primary_versions = custom({pair(0, true), pair(7, false), fold}, 3, 3);
     rejected(primary_versions);
+    // The inactive C before the selected primary cannot terminate the
+    // primary group. A two-input Lo/Ro matrix for L R C is too short.
+    auto skipped = version({}, 2, false), chosen = version({}, 6, true);
+    chosen.primary = true;
+    rejected(custom({reduced, skipped, chosen}, 3, 3));
+    // An inactive compatibility matrix addressing just L R also lacks
+    // the selected primary C that follows it.
+    rejected(custom({front, version(centre_a, 2, false), chosen}, 3, 3));
+    // With both C versions marked primary, even a matrix matching the
+    // three selected inputs leaves the physical input count ambiguous.
+    static constexpr unsigned trio[]{497, 0, 473, 0, 497, 217};
+    chosen.matrix = trio;
+    chosen.embedded = false;
+    skipped.primary = true;
+    rejected(custom({front, skipped, chosen}, 3, 3));
     // Without the matrix, the same primary versions remain direct.
     const Set plain{.channels = 1, .first_channel = 2, .mask = 1};
     CHECK(dts::XllBedDecoder{}.decode(custom({pair(0, true), pair(7, false), plain}, 3, 3)));

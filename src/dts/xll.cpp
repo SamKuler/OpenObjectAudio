@@ -244,9 +244,9 @@ std::optional<unsigned> following_primary(Bytes data, unsigned sets) {
         ++count;
         if (!prefix.skip(count + 5 + 5 + 4 + 2) || !prefix.read(2, replacement) ||
             (replacement && !prefix.skip(1)) || !prefix.read(1, primary)) return {};
-        if (!primary) break;
-        if (replacement) return {}; // Alternate primary inputs need an explicit selection.
-        total += static_cast<unsigned>(count);
+        // An inactive supplementary version may lie between primary
+        // sets. Count every declared primary, independent of grouping.
+        if (primary) total += static_cast<unsigned>(count);
         data = data.subspan(size);
     }
     return total;
@@ -265,7 +265,9 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
     if (!bits.read(1, hierarchy)) return {};
     const bool supplementary = previous.total != previous.primary;
     if (primary) {
-        if (supplementary || (coefficients && previous.primary_matrix)) return {};
+        // Even an inactive parallel matrix must already have seen all
+        // its targets. An independent inactive set imposes no such bound.
+        if (supplementary || previous.parallel_matrix || (coefficients && previous.primary_matrix)) return {};
     } else if (!previous.primary || (embedded && previous.embedded_hierarchy &&
                                      *previous.embedded_hierarchy != (hierarchy != 0))) {
         return {};
@@ -277,7 +279,7 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
         if (primary) {
             // §8.3.2, p. 130. N covers the whole primary group regardless
             // of which set carries the reduction matrix.
-            const auto remaining = following_primary(following, frame.channel_sets - previous.primary_sets - 1);
+            const auto remaining = following_primary(following, frame.channel_sets - previous.wire_sets - 1);
             if (!remaining) return {};
             count = (previous.primary + channels + *remaining) * outputs[type];
         } else {

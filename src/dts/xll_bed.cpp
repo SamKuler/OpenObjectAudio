@@ -289,8 +289,9 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
             return {.error = "XLL precision exceeds ExSS maximum", .failure = Failure::corrupt};
         // Validate every subheader, but only selected versions contribute
         // matrix inputs, decoder state and output planes.
-        if (frame.inactive_sets & (1u << wire)) continue;
-        previous.add(set.map, set.channels);
+        const bool active = !(frame.inactive_sets & (1u << wire));
+        previous.add(set.map, set.channels, active);
+        if (!active) continue;
         set.bind_planes(planes, upper, samples);
         used[index++] = std::move(set);
     }
