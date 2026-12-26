@@ -46,7 +46,7 @@ ooa streams decode ac4-objects movie.mp4 signals.f32le --coded-stream 1 --assign
 
 ### 直接对象的子流声明
 
-直接对象绑定范围为单个本地组，组内可有多条音频子流。DSI v1 的[表 E.15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=238)按组内声明次序描述各条子流。直接编码要求 `b_ajoc=0`，动态标志与 TOC 的 `b_dynamic_objects` 相符。动态子流的床和 ISF 标志都须为 0。启用 [`--assignment declared`](ac4.md#直接编码的床与-isf) 时，解码器还逐项核对静态子流的类别，续接子流与起始子流使用相同的类别标志。
+直接对象绑定范围为单个本地组，组内可有多条音频子流。DSI v1 的[表 E.15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=238)按组内声明次序描述各条子流。直接编码要求 `b_ajoc=0`，动态标志与 TOC 的 `b_dynamic_objects` 相符。动态子流的床和 ISF 标志都须为 0。启用 [`--assignment declared`](ac4.md#直接编码的床与-isf) 或 [`--assignment distributed`](ac4-oamd.md#分布床) 时，解码器还逐项核对静态子流的类别，续接子流与起始子流使用相同的类别标志。
 
 | TOC 中的子流 | `b_substream_contains_bed_objects` | `b_substream_contains_dynamic_objects` | `b_substream_contains_ISF_objects` |
 | --- | ---: | ---: | ---: |
@@ -54,7 +54,7 @@ ooa streams decode ac4-objects movie.mp4 signals.f32le --coded-stream 1 --assign
 | 床起始（可含单个 LFE）或续接 | 1 | 0 | 0 |
 | ISF 起始或续接 | 0 | 0 | 1 |
 
-具体信号数、床掩码和 ISF 配置来自样本 TOC。物理载荷可以换序，DSI 对照仍按声明位置进行。类别冲突返回 `AC-4 substream coding disagrees with dac4`。目录中的 `toc_index` 只报告呈现匹配。完整的静态分配校验请使用 `decode` 和 `--assignment declared`。
+具体信号数、床掩码和 ISF 配置来自样本 TOC。物理载荷可以换序，DSI 对照仍按声明位置进行。类别冲突返回 `AC-4 substream coding disagrees with dac4`。目录中的 `toc_index` 只报告呈现匹配。需要完整的静态分配校验时，使用 `decode` 并选择 `--assignment declared` 或 `--assignment distributed`。
 
 例如，[直接编码的 5.1 床](ac4.md#直接声床中的单个-lfe)在 `dac4` 中只置床标志。[容器测试](../../tests/ac4_objects_cli.py)核对三种等价的 TOC 声床声明，均导出 LFE 在首位的六路 PCM。将 DSI 改为动态对象或同时置床和动态标志时，解码器拒绝该子流。
 
@@ -77,7 +77,9 @@ ooa streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timel
 
 `frames` 是每声道输出点数，含静音和重复段。`access_units` 统计有 PCM 入选的源编码帧数，每个编码帧只计一次。`movie` 另报告 `decoded_access_units` 总解码数和 `empty_edit_frames` 空编辑点数。[测试](../../tests/ac4_movie_cli.py)逐字节核对单声道、立体声、5.1 与 7.1 的电影输出。
 
-启用 `--assignment declared` 时，JSON 的 `slot_ranges` 按输出 PCM 帧编号列出 `first_frame`、`frames` 和交错顺序的 `slots`。各路以 `kind` 区分床（`speaker` 和缺省为 0 的 `instance`）、ISF（`format`、`ring`、`number`）和动态点（`ordinal`）。相邻且身份完全相同的区间合并，床实例变化时另起区间。空编辑写入静音并留出身份区间的空隙。[直接对象测试](../../tests/ac4_objects_cli.py)逐字节核对跨帧选取、空编辑和重复片段，并检查同宽床更换实例后的区间边界。
+`--assignment distributed` 沿用 `--assignment declared` 的身份校验，为每段追加 `distribute_bed_channels`。标志变化会切分区间，重复编辑按实际输出顺序保留该值。
+
+这两种模式下，JSON 的 `slot_ranges` 按输出 PCM 帧编号列出 `first_frame`、`frames` 和交错顺序的 `slots`。各路以 `kind` 区分床（`speaker` 和缺省为 0 的 `instance`）、ISF（`format`、`ring`、`number`）和动态点（`ordinal`）。相邻且身份完全相同的区间合并，床实例变化时另起区间。空编辑写入静音并留出身份区间的空隙。[直接对象测试](../../tests/ac4_objects_cli.py)逐字节核对跨帧选取、空编辑和重复片段，并检查同宽床更换实例后的区间边界。
 
 [直接对象 QMF](ac4.md#直接对象的-qmf-时钟)、自适应 Core 和 Full 都在 QMF 处理和重采样后执行电影时间轴编辑。[Core 验证](../../tests/ac4_adaptive_core.py)按下混信号宽度检查跨帧片段、重复片段和静音。
 

@@ -181,7 +181,7 @@ ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0
 
 Core 补充输入支持无 LFE 的单声道（`AMODE 0`）和立体声（`AMODE 2` 或 `AMODE 3`）。按[表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26)和[附录 C.3.5](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208)，`AMODE 3` 或 `SUMF=1` 时，解码器在合成前对和差子带 $M$、$S$ 做一次变换，得到 $L=M+S$、$R=M-S$。[混音矩阵](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=112)的两行依次接收合成后的 L、R。切换立体声编码时保留左右滤波历史。此入口拒绝双单声道和 Lt/Rt。
 
-独立 XLL 采用[表 8-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=125) 的 `bMappingCoeffsPresent=0`。支持 1 至 4 个独立编码的集合，合计最多 8 路，每路每个 AU 至多 8,192 个样本。各集合的采样率和频带数须一致，可混用 16 和 24 位存储。96 kHz 及以下采用单频带，128、176.4 和 192 kHz 采用[双频带合成](#双频带合成)。此路径拒绝带 Core 残差、替换组或内部映射系数的集合。
+独立 XLL 采用[表 8-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=125) 的 `bMappingCoeffsPresent=0`。支持 1 至 4 个活动集合，合计最多 8 路，每路每个 AU 至多 8,192 个样本。各集合的采样率和频带数须一致，可混用 16 和 24 位存储。96 kHz 及以下采用单频带，128、176.4 和 192 kHz 采用[双频带合成](#双频带合成)。[替换组](#xll-替换声道集)可逐帧切换。该路径要求独立信号，Core 残差和内部映射系数仍受限。
 
 读取器先在集合内恢复各路信号的原始顺序。双频带信号结合上带历史合成为完整波形。各路按集合编号依次送入 ExSS 矩阵，每行对应一路输入。输出列遵循表 7-10，混音后的 PCM 按主声道床的扬声器顺序交付。等待期间按资产声明的输入路数静音，保留矩阵更新。解码出的路数须与声明一致，连续读取期间保持固定。
 
@@ -750,15 +750,19 @@ python3 -B tests/dts_mix_sets.py build-core/ooa_streams build-core/ooa_dts_host_
 
 ### XLL 替换声道集
 
-[TS 102 114 §8.6.2.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=151)允许同一个 XLL 资产携带多个版本。原生主床按每帧标记选择活动版本。全部物理集合都占用 NAVI 条目，只有选中集合参与声道绑定、残差恢复和 PCM 输出。选择发生在资产内部，节目资产 ID 保持不变。存在未激活版本时，`ooa streams inspect dts` 的 `xll_channel_sets` 给出传输集合总数，`xll_inactive_sets` 的每个置位对应一个跳过的物理集合，从位 0 开始。
+[TS 102 114 §8.6.2.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=151)允许同一个 XLL 资产携带多个版本。原生主床和 ExSS 矩阵的独立补充输入都按每帧标记选择活动版本。全部物理集合都占用 NAVI 条目，只有选中集合参与声道绑定、残差恢复和 PCM 输出。选择发生在资产内部，节目资产 ID 保持不变。存在未激活版本时，`ooa streams inspect dts` 的 `xll_channel_sets` 给出传输集合总数，`xll_inactive_sets` 的每个置位对应一个跳过的物理集合，从位 0 开始。
 
-支持最多 16 个传输集合和三个替换组。每组恰好一个活动版本，组内版本须使用相同的扬声器位置，所有集合共用采样率和频带数。替换路径限直接映射的声道床。选中后沿用原有主集合、补充集合和声道数上限。[数值测试](../../tests/dts_xll_bed_tests.cpp)检查版本选择和错误映射，[混音测试](../../tests/dts_mix_sets.py)覆盖切换、XLL 延迟、预卷和区间导出。
+每份 XLL 资产可含最多 16 个传输集合和三个替换组。每组恰好一个活动版本，全部集合共用采样率和频带数。各资产独立解释组号。
 
-存在[下混矩阵](#分层与并行逆下混)时，替换范围限于补充集合。主集合可以携带 Lo/Ro 等降维矩阵，补充集合可以携带并行下混矩阵。两种矩阵都按主声道总数确定尺寸。解码器核对每个版本的子头、精度和矩阵，按 NAVI 的长度跳过未选版本的音频段。只有选中版本的缩放码和系数参与逆下混。
+**直接映射的声道床**要求同组版本使用相同的扬声器位置。选中后沿用原有主集合、补充集合和声道数上限。[数值测试](../../tests/dts_xll_bed_tests.cpp)检查版本选择和错误映射，[混音测试](../../tests/dts_mix_sets.py)覆盖切换、XLL 延迟、预卷和区间导出。
+
+直接映射的声道床带有[内部下混矩阵](#分层与并行逆下混)时，替换范围限于补充集合。主集合可以携带 Lo/Ro 等降维矩阵，补充集合可以携带并行下混矩阵。两种矩阵都按主声道总数确定尺寸。解码器核对每个版本的子头、精度和矩阵，按 NAVI 的长度跳过未选版本的音频段。只有选中版本的缩放码和系数参与逆下混。
 
 主集合替换与矩阵同时出现时，矩阵尺寸取决于主声道计数。分层补充矩阵还要计入此前的补充声道。这两种组合的物理集合与活动集合计数规则待核实，当前解码器均予以拒绝。
 
-[数值测试](../../tests/dts_xll_bed_tests.cpp)用两个中置版本逐样本核对并行逆下混。版本 A 以 −3 dB 缩放把中置混入左右，版本 B 以单位缩放只混入左声道，两者的环绕折叠增益也不同。测试覆盖连续切换、冷启动、Core 残差、主集合 Lo/Ro 与独立中置版本的组合，以及未选版本中错误的位宽或矩阵。[独立码流测试](../../tests/dts_mix_sets.py)的 `StandaloneMatrices`（`ooa.dts_mix_sets_standalone`）在默认构建中检查 XLL 延迟、预卷和顺序输出。带替换集合和矩阵的发行码流、双频带组合及 C 接口仍待专项验证。
+[数值测试](../../tests/dts_xll_bed_tests.cpp)用两个中置版本逐样本核对并行逆下混。版本 A 以 −3 dB 缩放把中置混入左右，版本 B 以单位缩放只混入左声道，两者的环绕折叠增益也不同。测试覆盖连续切换、冷启动、Core 残差、主集合 Lo/Ro 与独立中置版本的组合，以及未选版本中错误的位宽或矩阵。[独立码流测试](../../tests/dts_mix_sets.py)的 `StandaloneMatrices`（`ooa.dts_mix_sets_standalone`）在默认构建中检查 XLL 延迟、预卷和顺序输出。内部下混矩阵与替换集合并用时，双频带、C 接口和发行码流仍待专项验证。
+
+**类型 `000` 的独立补充输入**由 [ExSS 外部矩阵](#由矩阵分配的补充信号)分配。为保持矩阵行号，OOA 要求同组版本在物理顺序上相邻、声道数相同。解码器按传输顺序选取活动集合，每个集合先恢复原信号顺序，再依次送入矩阵。矩阵行数须与活动信号总数一致。[混音测试](../../tests/dts_exss_mix.py)用三组版本和一个固定集合核对两路输出，覆盖单频带、双频带、跨资产预取、版本切换和逆序排列。
 
 ### 声道组与位置
 
@@ -852,6 +856,14 @@ build/ooa pack dts-hd movie.mkv track.iec --coded-stream 1
 5. 自动模式建立高度绑定后，丢失高度组、切换 XLL 流 ID 或改变绑定均需重置读取器。高度扩展损坏时返回错误。Core 残差从零历史起步时也能得到 `fallback_units=0`，精确跳转仍需恢复滤波历史。
 
 ## DTS-HD 选轨和区间导出
+
+### QuickTime 的 DTS 压缩包
+
+`qt  ` 主品牌的 MOV 可在没有 `ddts` 的 `dtsc` 条目中描述单资产 DTS。读取器识别 [QuickTime v1](https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_1) 和 [v2](https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_2) 的压缩包表（`compressionID = −2`）。每个表项对应一个完整 AU，呈现类型由码流识别。播放时核对采样率、编码声床宽度和包时钟。电影编辑及跳转按选中音轨换算。独立 Core 与 HD 扩展可打在同一包中，内嵌于 ExSS 的 Core 和多资产目录另行处理。
+
+[容器回归](../../tests/dts_ma_container.py)覆盖纯 Core 兼容输出、MA 和固定高度。固定帧数指向完整呈现，例如 96 kHz MA 的 1,024 帧对应 48 kHz Core 的 512 帧。在 44.1 kHz 的媒体时基中，三个连续 512 点的 AU 应结束于 512、1,024、1,536。若封装时间表提前一整个采样，读取器报告时钟不连续。
+
+### 轨道选择
 
 完整 CLI 的 `--dts-native-objects`、`--dts-hd-objects` 和 `--dts-hd-mode1` 可读取 48 kHz 裸流，以及本地 MKV、MOV、普通 MP4 和分片 MP4 中符合对应呈现的音轨。`--dts-native-hra` 从同类文件读取 44.1、48、88.2 或 96 kHz 声道床。`--dts-native-express` 支持裸流、Matroska 和普通或分片 MP4。用 `ooa tracks` 查看从 0 开始的绝对流编号。多条 DTS 音轨需要 `--stream N`。在多节目音轨中读取对象时，用 `--dts-native-objects --presentation N` 指定节目。
 

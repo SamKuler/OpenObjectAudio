@@ -221,6 +221,7 @@ def play_segments(library, init, segments, write_pcm):
 | 1.105 | `mpegh_fd_fdp` |
 | 1.108 | `mpegh_fd_bed_downmix` |
 | 1.109 | [`ac4_ajoc_slots`、`ac4_direct_slots`](#ac-4-信号槽位) |
+| 1.112 | [`ac4_distributed_beds`](formats/ac4-oamd.md#分布床) |
 
 `library.capability_report()` 分别列出[第四呈现](#truehd-解码与渲染)源信号和扬声器的采样率，单位为 Hz。缺少对应后端时为 `[]`，仅提供基础能力时为 `[48000]`，扩展查询成功且可用时为 `[48000, 96000]`。
 
@@ -276,6 +277,7 @@ def play_segments(library, init, segments, write_pcm):
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
+| `allow_distributed_beds=True, bind_slots=True` | 1.112 | `ac4_distributed_beds` | 直接对象或 A-JOC 的[分布床](formats/ac4-oamd.md#分布床) |
 | `bind_width=True` 配合绑定对象 | 1.90 | `ac4_oamd_width` | [对象宽度](formats/ac4-scene.md#对象宽度)，同时开启发散和分区 |
 | `bind_anchors=True` 配合绑定对象 | 1.91 | `ac4_oamd_anchors` | [屏幕锚定](formats/ac4-scene.md#屏幕锚定)和距离系数，同时开启宽度、发散和分区 |
 | `ajoc="core"` | 1.65 | `ac4_ajoc_core` | A-JOC 的 5.0 或 5.1 静态下混 |
@@ -353,7 +355,9 @@ A-JOC 的下混与上混分别声明身份。各自的全频信号先列声床�
 
 读取[直接声床中的单个 LFE](formats/ac4.md#直接声床中的单个-lfe)时，使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True)`。例如 5.1 床中排在 C 之后的 LFE 更新对应 `signal_index=0`，样本取 `block.pcm[0::block.channels]`。直接编码遇到 LFE2 或多路低频时返回 `unsupported`。
 
-A-JOC 忽略声床掩码中的两个低频位，只按 `b_lfe` 绑定独立 LFE。声床分布和角色序号未严格递增的 A-JOC 声床列表超出绑定范围。
+A-JOC 忽略声床掩码中的两个低频位，只按 `b_lfe` 绑定独立 LFE。A-JOC 声床列表的角色序号须严格递增。
+
+含[分布床](formats/ac4-oamd.md#分布床)的输入可在上表对应的读取方式中追加 `allow_distributed_beds=True`。`block.distribute_bed_channels` 指示当前输出块选择的声床是否允许分配到多个声道。预设布局的每个角色只有一只扬声器，投影沿用该角色的增益。
 
 启用 `bind_slots` 后，每块的 `block.slots` 都含 `block.channels` 个 [`ooa.scene.SignalSlot`](../python/ooa/scene.py)，即使本块没有更新也可读取。`block.slots[i]`、`block.pcm[i::block.channels]` 和 `update.signal_index == i` 指向同一路输出。用 `ooa.scene.ELEMENT_KINDS[slot.kind]` 识别类型。
 
@@ -494,6 +498,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽。`mpegh_fd_hoa_vectors` 允许[直传标量向量](formats/mpegh-main.md#标量量化向量)及无固定槽输入。`mpegh_fd_hoa_huffman` 另允许 [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，`mpegh_fd_hoa_codebook` 支持[码本量化向量](formats/mpegh-main.md#码本量化向量)。两项均需本地码表 |
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
+
+ABI 1.112 起，`library.can_reuse_mpegh_oam()` 和 `library.capability_report()["mpegh_fd_oam_reuse"]` 报告对象模式能否在相依帧中[复用前一帧轨迹](formats/mpegh-main.md#相依帧复用)。沿用 `objects=True` 即可。
 
 ABI 1.111 起，`library.can_decode_mpegh_bed_22_2()` 和 `library.capability_report()["mpegh_fd_bed_22_2"]` 单独报告 LC Level 4 的 CICP 13（22.2）直出能力。支持时，`library.mpegh_reader(bed=True)` 自动接收该预设的全部 24 路。此扩展仅用于原始声床。MAE、对象、HOA 和指定目标的被动下混分别沿用各自的选项。以 CICP 13 作为被动矩阵的输入也要求 ABI 1.111，输出仍按目标布局排列。
 

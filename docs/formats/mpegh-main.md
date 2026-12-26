@@ -19,7 +19,7 @@ ooa streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline m
 
 - [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4。`mpegh-fd` 要求单个声道组继承参考布局或指定完全相同的扬声器序列。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)，`mpegh-oam-spread` 还接收[对象扩散](#对象扩散)。使用 AudioPreRoll 时须将其声明为首个元素。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
 - **帧内填充**。`ID_EXT_ELE_FILL`（[类型 0](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)）可位于首个声道元素之前、声道元素之间或帧尾。[ISO/IEC 23008-9 表 3](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=18)要求 FILL 的配置长度与分片标志均为 0。主帧和内嵌预卷均按[配置顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asc.cpp#L613-L672)读取扩展，保留填充与 OAM、HOA 的先后次序。每个填充可省略载荷、显式给出字节数（含零）或使用该元素声明的缺省长度。声道元素的位长度和帧尾对齐位单独校验。测试覆盖[预卷后的立体声对](../../tests/mpegh_fd_cli.py)、[声床与对象](../../tests/mpegh_lengths.py)和 [HOA 传输](../../tests/mpegh_hoa.py)。
-- **元数据分段标志**。逐帧解码要求每个访问单元携带完整、非空的[对象元数据或 HOA 数据块](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)，内嵌预卷也遵循此规则。`usacExtElementPayloadFrag` 置位时，[起止两位](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=75)须均为 1。跨 AU 的原始字节可用 [`ooa streams inspect mpegh INPUT --metadata hex`](mpegh.md#oam-与-hoa-原始载荷) 提取。[分段拼接规则](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=77)给出收齐数据块的时刻，OAM 轨迹、HOA 增益与投影适用的 PCM 区间仍待验证。解码器遇到首个非完整片段即返回 `unsupported`。
+- **元数据分段标志**。逐帧解码只接受完整的[对象元数据或 HOA 数据块](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)。相依帧可[复用上一帧的对象轨迹](#相依帧复用)。`usacExtElementPayloadFrag` 置位且长度非零时，[起止两位](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=75)须均为 1。跨 AU 的原始字节可用 [`ooa streams inspect mpegh INPUT --metadata hex`](mpegh.md#oam-与-hoa-原始载荷) 提取。[分段拼接规则](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=77)给出收齐数据块的时刻，OAM 轨迹、HOA 增益与投影适用的 PCM 区间仍待验证。解码器遇到首个非完整片段即返回 `unsupported`。
 - [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。支持左右独立频带数，共窗时可应用全带和逐带 M/S。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。ABI 1.83 起还支持[预测立体声](#预测立体声)。[频域预测](#频域预测)需要本地系数表。当前频域解码要求关闭 LTPF、混叠对称和 FAC。纯声道和声场模式还要求关闭接收端延迟补偿。
 - 合成后执行帧内裁剪。即使整帧裁掉，下一帧仍叠加其合成尾部。随机进入时从带预卷的独立帧或更早的独立帧开始。`--preroll N` 在编码时间轴丢弃前 N 个主访问单元（AU）的输出。内嵌预卷只计入 `embedded_preroll_units`。
 - 默认 `coded` 按编码顺序输出。`--timeline movie` 校验每帧的累计时刻，按照编辑表播放，替代手动预卷。报告 `frames` 为每路输出长度，`access_units` 为贡献样本的主 AU 数。同一段重复使用只解码一次。
@@ -375,7 +375,9 @@ ABI 1.71 提供 `OOA_CAP_MPEGH_FD_OBJECTS`。C 宿主单独选用 `OOA_MPEGH_FD_
 
 接收一个对象组，前面可有一个声道组。声道组可指定自己的布局。LC Level 1–4 的总信号上限分别为 5、9、16、28，参考布局上限为 5、9、16、24。扩展顺序为可选的 AudioPreRoll、声道组信号、一个 ObjectMetadata、对象信号。扩展编号见 [ISO/IEC 23008-3 修订表 75、76](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)。移位声道对的两路都须在所属组内。复原后，声床占前 B 路，编号从零开始的对象 j 绑定到第 B+j 路。
 
-[低延迟 OAM 解析器](../../src/mpegh/oam.cpp)按 256、512 或 1,024 点读入子帧。每个 AU 至少传一个目标，独立 AU 中每个已传子帧均使用帧内编码，见 [ISO/IEC 23008-9 §5.14.7](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=29) 和 [§5.34.2.13](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=52)。后续可逐对象绝对更新或带符号差分更新。固定属性保留到下一次帧内编码。遇到绝对刷新涉及非零固定属性时返回 `unsupported`，该组合的[固定字段解释](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L176-L390)仍需互通证据。
+[低延迟 OAM 解析器](../../src/mpegh/oam.cpp)按 256、512 或 1,024 点读入子帧。每个非空 OAM 载荷至少传一个目标。独立 AU 需携带完整 OAM，每个已传子帧均使用帧内编码，见 [ISO/IEC 23008-9 §5.14.7](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=29) 和 [§5.34.2.13](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=52)。后续可逐对象绝对更新或带符号差分更新。固定标志保留到下一次帧内编码。
+
+**固定字段的绝对更新**按对象生效。对显式更新的对象，固定方位、仰角、半径和增益的码值归零，分别对应 0°、0°、0.5 和 −16 dB。差分更新沿用固定值，未更新的对象保持原值。该规则取自 [Fraunhofer](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L320-L387) 与 [Ittiam](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L302-L455) 共用的解码行为。[对象回归](../../tests/mpegh_host.py)逐一核对两个对象的刷新、复用和后续差分。两套实现对固定扩散的历史处理有分歧，绝对更新遇到非零的固定宽度、高度或深度时返回 `unsupported`。
 
 | 字段 | 码值 q | 输出 |
 | --- | --- | --- |
@@ -389,6 +391,14 @@ ABI 1.71 提供 `OOA_CAP_MPEGH_FD_OBJECTS`。C 宿主单独选用 `OOA_MPEGH_FD_
 冷启动时第一个目标从起点保持到所在子帧末。预卷和连续解码沿用前一个目标。相邻有效目标之间的空位跨段插值，末尾空位保持最后的目标。此处采用 [Fraunhofer 的时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1671)，[Ittiam 的缺帧保持](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_decode_main.c#L1389-L1410)在内部空位可能产生不同轨迹。每段在最后一个采样点到达目标。整帧裁剪仍推进位置和合成历史。对象干声路径对 `receiverDelayCompensation` 两个取值使用同一时钟，混合组送往 [Ittiam 接收端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_init_config.c#L1486-L1493)时需设为 1。
 
 [自写码流](../../tests/fixtures/mpegh_oam.py)覆盖纯对象和混合组。[导出测试](../../tests/mpegh_oam.py)核对干声，[渲染测试](../../tests/mpegh_oam_render.py)按扬声器端点单独计算增益，核对 2、6、8、10、12 路 PCM。第三方编码器互通及商业渲染器输出仍待对照。
+
+### 相依帧复用
+
+当对象元数据元素缺席或显式长度为零时，已有完整历史的相依 AU 复用上一帧**解码后的子帧目标和相对时刻**。首段从上一帧的末端接入。若前一帧有两个方向不同的目标，下一帧会再次经过这两个目标。连续省略沿用同一组结果，差分只在收到新码时计算。声道频谱与干声仍逐帧解码。
+
+[对象测试](../../tests/mpegh_host.py)覆盖 256、512 和 1,024 点步长、稀疏目标和连续省略。[交互测试](../../tests/mpegh_mae_position.py)核对预卷、整帧裁剪及 MAE 偏移。轨迹在应用 MAE 前保存，宿主本帧的偏移只作用一次。重置后须从独立帧建立历史。HOA、非空分段载荷和独立帧缺失的 OAM 均不走复用路径。
+
+多子帧差分以时间上最近的有效目标为基准。这与 [Fraunhofer 解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L522-L535)及 [Ittiam 写端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_oam_enc_ld.c#L906-L948)一致。[Ittiam 读端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L740-L748)按本帧有效目标的序号取上帧历史。在上一帧有两个不同目标、本帧仅有一次差分更新时，两种规则可得到不同坐标。
 
 ## 对象扩散
 
