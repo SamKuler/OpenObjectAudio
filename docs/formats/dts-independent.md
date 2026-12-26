@@ -68,6 +68,51 @@ C 读取器经 Python 包装逐一选择预卷起点。从首个 XLL 同步位�
 
 这 19 份文件的编码延迟都落在 AU 边界，原始节目均延伸到末帧。另用[自写输入](../../tests/dts_hd_file.py)覆盖两端的帧内裁剪和 48 kHz 兼容床换算。五个动态点对象的输入在 7.1.4 和双耳目标上对照裸流与文件读取，分别核对完整 AU、跨包预取、位置继承和重复读取。
 
+## HRA 低频插值对照
+
+[dcadec-samples 8665d57](https://github.com/foo86/dcadec-samples/tree/8665d5718888f2b9192516f86014cc3642ed653a) 的六条 HRA 码流包含 XBR、XXCH、X96 与 XCh 的不同组合。[逐声道核对工具](../../tools/verify_dts_hra.py)按 `AUPR-HDR` 的延迟和原长裁剪，36 个编码 AU 中有 24 个完整 AU 进入比较。每路信噪比门槛均为 **80 dB**，包括 LFE。
+
+| 逐路 WAV 参考 | 通过的码流 | OOA 与参考的 LFE 对照 |
+| --- | ---: | --- |
+| 测试集随附 WAV | 0/6 | 16.81–16.86 dB |
+| dcadec 0.2.0 `-b`，定点 FIR | 6/6 | 16,384 个样本逐位一致 |
+| dcadec 0.2.0 `-i`，浮点 IIR | 0/6 | 16.81–16.86 dB |
+| dcadec 0.2.0 `-f`，浮点 FIR | 0/6 | 12.34–12.37 dB |
+
+随附 WAV 的 38 路全频声道均通过，信噪比为 98.74–112.13 dB。差异集中在 LFE 插值。[dcadec 的命令行选项](https://github.com/foo86/dcadec/blob/v0.2.0/dcadec.c#L222-L245)中，`-b` 强制 Core 定点解码，这六条流的 `LFF=2` 选择[定点 FIR](https://github.com/foo86/dcadec/blob/v0.2.0/libdcadec/core_decoder.c#L1031-L1044)。在浮点模式切换 `-f` 与 `-i` 时，38 路全频 WAV 逐字节相同，仅 LFE 变化。`-i` 的 LFE 与随附 WAV 在四条 48 kHz 码流上逐位一致，两条 96 kHz 码流的最大绝对差分别为 1、2 个 Q23 单位。
+
+OOA 与 `-b` 在 44 路、120,832 个样本上逐位一致。OOA 的[定点响应测量](../../third_party/etsi/README.md#dts-core-响应测量)也使用 dcadec，这项结果验证同一滤波选择下的解码一致性。原编码器和随附 WAV 的生成设置待确认。和差编码另需含对应标志的输入。
+
+复验时将 `DCADEC_SOURCE` 指向[固定版本源码](../../third_party/etsi/dts-pinned.json)的解压目录，`DCADEC_SAMPLES` 指向样本目录，`OOA_BUILD` 指向含 `ooa_streams` 和 `ooa_dts_hra_activity` 的 DTS VQ 测试构建。以下命令按原生声道分别导出 WAV。每份 JSON 的 `passed` 表示该条码流的核对结果。
+
+```sh
+work=$(mktemp -d)
+echo "$work"
+cmake -S third_party/dcadec -B "$work/decoder" -G Ninja -DCMAKE_BUILD_TYPE=Release -DDCADEC_SOURCE="$DCADEC_SOURCE"
+cmake --build "$work/decoder" --target dcadec -j 2
+for file in "$DCADEC_SAMPLES"/xbr_*.dtshd "$DCADEC_SAMPLES"/x96_x*.dtshd "$DCADEC_SAMPLES"/xxch_*.dtshd
+do
+    stem=$(basename "$file" .dtshd)
+    set --
+    case "$stem" in *xxch*) set -- xxch ;; esac
+    case "$stem" in xbr_*) set -- "$@" xbr ;; x96_*) set -- "$@" x96 ;; esac
+    for mode in original b i f
+    do
+        ref="$DCADEC_SAMPLES/reference/$stem"
+        if [ "$mode" != original ]
+        then
+            ref="$work/$mode-$stem"
+            "$work/decoder/dcadec" -q "-$mode" -m "$file" "${ref}_%s.wav"
+        fi
+        rc=0
+        python3 -B tools/verify_dts_hra.py check "$OOA_BUILD/ooa_streams" "$file" "$ref" \
+            --source "dcadec-samples 8665d57 / $mode" --reference-kind decoder \
+            --require "$@" --min-snr-db 80 > "$work/$mode-$stem.json" || rc=$?
+        printf '%s %s %s\n' "$stem" "$mode" "$rc"
+    done
+done
+```
+
 ## 复验
 
 按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。`dts_reference.py` 使用当前构建的通用 DTS 接口，`--library` 指向对应平台的共享库。以下命令从仓库根目录运行，以 macOS 为例。
