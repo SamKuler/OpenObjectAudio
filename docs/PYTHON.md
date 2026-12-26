@@ -335,7 +335,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频信号，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。遇到 LFE 且未启用 `direct_lfe=True` 时返回 `unsupported`。
+直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地对象组。组内可有多条音频子流，默认按声明顺序交付共 1–17 路全频信号，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。遇到 LFE 且未启用 `direct_lfe=True` 时返回 `unsupported`。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
@@ -345,7 +345,7 @@ def decode_samples(library, samples):
 - `ajoc="adaptive"` 使用[自适应重构](formats/ac4-ajoc.md#自适应下混)。更新按上混信号排列，时序可继承当前下混的时间表。`block.pcm` 交付对象增益处理前的重构信号。
 - `ajoc="adaptive_core"` 交付[下混对象](formats/ac4-ajoc.md#自适应-core)。`qin_order=True` 按矩阵输入顺序绑定下混属性。可直接使用索引 0–13。`block.object_count` 是实际交付的下混信号数，包含独立 LFE。
 
-三种 A-JOC Full 模式在索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
+三种 A-JOC Full 模式在索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 默认支持最多 17 路。ABI 1.119 起，级别 7 的直接对象和 Full A-JOC 可用 `bind_slots=True, wide_objects=True` 选择[30 路全频上限](formats/ac4-oamd.md#全频信号上限)。分别检查 `capability_report()` 的 `ac4_direct_wide_objects` 和 `ac4_ajoc_wide_objects`。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
 
 直接对象、自适应 Core 和 A-JOC Full 均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。`block.lfe_count` 是对象块开头的低频信号数。`block.lfe_first` 在该数为 1 或 2 时为真。扬声器输出的 `lfe_count` 为 0。
 
@@ -789,7 +789,7 @@ ABI 1.28 起，`uhd_xll` 帧提供从 `uhd_presentation_count` 到 `uhd_waveform
 
 Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声道床接受 AMODE 0、2 至 9。AMODE 1 须显式选择节目。`"native_core_v1"` 可提取带内嵌扩展的兼容 Core。选择 `"native_hra_v1"` 可解出内嵌或外置 XXCH 的后环绕，输出顺序按扬声器身份固定。`"native_96_24_v1"` 和 `"native_es_v1"` 分别要求 X96 和 XCh 扩展，输入普通 Core 时返回 `unsupported`。原生 XLL 主床支持[混合精度的分层及并行逆下混](formats/dts.md#分层与并行逆下混)，64 倍 LFE 残差另需 VQ 构建。详细格式边界见 [DTS](formats/dts.md)。
 
-`"native_hra_v1"` 要求 44.1 或 48 kHz Core 和内嵌 XXCH 或匹配的 ExSS 扩展。XBR 修正子带信号，XXCH 扩展声道，X96 将输出采样率加倍到 88.2 或 96 kHz。以 `frame.info().sample_rate` 和 `frame.copy().elements[0].speakers` 读取实际时钟和声道顺序。缺少构建能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_hra_v1"`。具备该能力的读取器收到仅含 Core 的 AU 时，解码返回 `unsupported`。
+`"native_hra_v1"` 要求内嵌 XXCH 或匹配的 ExSS 扩展。XBR 修正子带信号，XXCH 扩展声道，两者保留 [Core 采样率](formats/dts.md#原生-dts-hd-hra)。X96 将 44.1 或 48 kHz Core 的输出采样率加倍到 88.2 或 96 kHz。以 `frame.info().sample_rate` 和 `frame.copy().elements[0].speakers` 读取实际时钟和声道顺序。缺少构建能力时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"native_hra_v1"`。具备该能力的读取器收到仅含 Core 的 AU 时，解码返回 `unsupported`。
 
 请按解码后的采样率解释 `start_sample` 和 `sample_count`。对应 512 个 48 kHz Core 样本的 AU，96 kHz 输出为 1,024 个样本，192 kHz 输出为 2,048 个样本。带 Core 的高采样率 XLL 仍使用 `"native_xll_core_v1"`。合成倍频 Core 参考信号需要 D.9 合成表，解码 X96 扩展还需要 VQ 表。`frame.info().sample_rate` 给出实际输出采样率。
 

@@ -150,7 +150,7 @@ void usage() {
                  "markers lists the BRANCHPT branch points on each presentation's clock after the encoder delay.\n"
 #endif
                  "Use --presentation N for multi-programme files. DTS_PROFILE defaults to the native reader.\n"
-                 "--dts-native-hra selects a 44.1 or 48 kHz DTS-HD High Resolution bed (88.2 or 96 kHz with X96).\n"
+                 "--dts-native-hra selects a DTS-HD High Resolution bed at the Core rate (88.2 or 96 kHz with X96).\n"
                  "--dts-native-xll selects a standalone DTS-HD lossless bed without a Core substream.\n"
                  "--dts-native-xll-core decodes the DTS-HD MA bed using the Core reference where required.\n"
                  "--dts-native-fixed-heights requires the verified four-channel height extension for 7.1.4.\n"
