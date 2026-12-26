@@ -272,7 +272,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     // QMF history stays in speaker order across SUMF/SUMS changes.
     const unsigned front = roles.front() == centre ? 1 : 0;
     const unsigned surround = frame.audio_mode == 9 ? 3 : 2;
-    const auto prepare_pair = [&](unsigned left, auto& compatible) {
+    const auto prepare_pair = [&](unsigned left, std::vector<CoreSynthesis>& compatible) {
         if (!bed) {
             if (bands.x96.empty()) restore_pair(bands.channels, left);
             else restore_pair(bands.x96, left);
@@ -312,7 +312,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
         }
     }
     if (bed) {
-        const auto finish_pair = [&](unsigned left, bool paired, auto& compatible) {
+        const auto finish_pair = [&](unsigned left, bool paired, std::vector<CoreSynthesis>& compatible) {
             if (paired && (!waiting || double_rate)) restore_xll_pair(planes, left);
             if (compatible.empty()) return;
             // Keep the speaker pair warm during XLL delivery too. A later

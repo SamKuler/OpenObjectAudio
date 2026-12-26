@@ -56,17 +56,18 @@ struct VirtualHull {
     std::array<Arc, N> arcs{};
     std::array<Vector, N> base{};
     static constexpr auto diagonal_count = N * (N - 3) / 2;
-    std::array<Diagonal, diagonal_count> diagonals{};
+    using Diagonals = std::array<Diagonal, diagonal_count>;
+    Diagonals diagonals{};
 
     // Some paired loads start at odd double offsets. Align the scalar
     // coefficients and each sector independently to keep them in-page.
-    static constexpr auto alignment = std::bit_ceil(sizeof(arcs) + sizeof(base) + sizeof(diagonals));
+    static constexpr auto alignment = std::bit_ceil(sizeof(arcs) + sizeof(base) + sizeof(Diagonals));
 
 #ifdef OOA_PSR_PAIRED
     // Store the subset in traversal order so the polar loop can read
     // consecutive coefficients without an index lookup per diagonal.
-    struct alignas(std::bit_ceil(sizeof(diagonals))) Sector {
-        std::array<Diagonal, diagonal_count> edges{};
+    struct alignas(std::bit_ceil(sizeof(Diagonals))) Sector {
+        Diagonals edges{};
         unsigned count{};
     };
     std::array<std::array<bool, N>, N> active{};
