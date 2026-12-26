@@ -10,6 +10,7 @@
 #include "iamf.hpp"
 #include "metadata.hpp"
 #include "polar_layout.hpp"
+#include "speaker_names.hpp"
 #include "loaded_library.h"
 #include "programmes.hpp"
 #include <boost/program_options.hpp>
@@ -153,7 +154,7 @@ void usage() {
                  "--dts-mix-drc 0..100 requests pre-mix compression (default 100, limited by the programme).\n"
                  "--adapt-bed pans missing DTS-HD or DTS-UHD bed channels to the target speakers. Stereo omits LFE.\n"
                  "Use --dts-native-ace for DTS-UHD full-channel ACE mixes (raw, dtsx or dtsy in MP4).\n"
-                 "--dts-ace-order ROLE,ROLE,... uses speaker names from inspect and _ for unknown slots.\n"
+                 "--dts-ace-order ROLE,ROLE,... accepts full or short speaker names and _ for unknown slots.\n"
                  "--dts-ace-spectral-profile default|envelope_v1 selects the ACE spectral rules (envelope_v1 is experimental).\n"
                  "--dts-ace-prediction uniform11|unary21 selects the allocation syntax (default uniform11).\n"
                  "Use --dts-bed-order mask with ACE only for a known REM matrix row order.\n"
@@ -288,22 +289,12 @@ ooa_dts_ace_options ace_options(const po::variables_map &vars) {
         else if (value != "uniform11") throw po::error("--dts-ace-prediction expects uniform11 or unary21");
     }
     if (vars.count("dts-ace-order")) {
-        std::string_view names = vars["dts-ace-order"].as<std::string>();
-        for (;;) {
-            const auto end = names.find(',');
-            const auto name = names.substr(0, end);
-            if (options.source_count == OOA_DTS_ACE_MAX_CHANNELS)
-                throw po::error("--dts-ace-order accepts at most ten roles");
-            uint32_t role = OOA_DTS_ACE_UNKNOWN_ROLE;
-            if (name != "_") {
-                role = 0;
-                while (role <= OOA_BOTTOM_FRONT_RIGHT && name != speaker_name(role)) ++role;
-                if (role > OOA_BOTTOM_FRONT_RIGHT || role == OOA_CUSTOM)
-                    throw po::error("--dts-ace-order expects speaker roles or _ in coded order");
-            }
-            options.source_roles[options.source_count++] = role;
-            if (end == names.npos) break;
-            names.remove_prefix(end + 1);
+        try {
+            for (auto role : ace_source_order(vars["dts-ace-order"].as<std::string>()))
+                options.source_roles[options.source_count++] = role == ooa::SpeakerRole::custom
+                    ? OOA_DTS_ACE_UNKNOWN_ROLE : static_cast<uint32_t>(role);
+        } catch (const std::invalid_argument &error) {
+            throw po::error(std::string("--dts-ace-order ") + error.what());
         }
     }
     return options;

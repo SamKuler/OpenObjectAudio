@@ -228,7 +228,7 @@ def reference(tones):
     return pcm[N // 2:-N // 2]
 
 
-def expected(stereo, count, pair=0):
+def expected(stereo, count, pair=0, *, repeat=1):
     # First-band offset 8.85546875, predictive coefficient 614/1024.
     # Late refinement indices (0,1) add (-1/4, +1/4) to the stereo norms.
     offset = 8.85546875
@@ -239,7 +239,7 @@ def expected(stereo, count, pair=0):
     else:
         initial = [(3, -2 ** (offset + 9))]
         following = [(5, 2 ** (offset + 614 * 9 / 1024))]
-    return [reference([a, b, (0, 0)][:count]) for a, b in zip(initial, following)]
+    return [reference([a, b, (0, 0)][:count] * repeat) for a, b in zip(initial, following)]
 
 
 def inspect(tool, data, *, reject=False, source_order=None):

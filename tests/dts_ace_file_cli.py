@@ -300,6 +300,57 @@ class AceFileTests(unittest.TestCase):
         self.inspect(self.raw, units, offsets, *hint, binding="external", roles=SURROUND)
         self.check_ranges(self.raw, pcm, [(2047, 1), (1023, 2), (0, 1)], *hint, target="5.1")
 
+    def calibrate(self, planes, mask, *options):
+        from verify_audio_tests import write_wave
+        reference = self.raw.with_name("reference.wav")
+        write_wave(reference, 48000, planes, extensible=True, mask=mask)
+        script = Path(__file__).resolve().parents[1] / "tools" / "dts_ace_order.py"
+        report = json.loads(subprocess.check_output(
+            [sys.executable, "-B", script, cli, self.movie, reference, "--atol", "1e-6", *options]))
+        self.assertEqual(report["status"], "verified")
+        return "--dts-ace-order", report["ace_source_order"]
+
+    def test_calibrated_order_across_cli_and_edits(self):
+        # Calibration uses the coded timeline. Rendering follows the edit list,
+        # including the last drained sample, then seeks across the splice.
+        units = (ace.surround(4, False), ace.surround(4, True)) * 2
+        self.raw.write_bytes(b"".join(units))
+        edits = ((1007, 102), (3691, 405))
+        entry = replace(track(units, 0x0180a03f), edits=edits)
+        movie, offsets = mp4(pcm_track(), entry, movie_clock=48000, fragmented=True, fragment_size=2)
+        self.movie.write_bytes(movie)
+        pairs = [ace.expected(True, 2, i, repeat=2) for i in range(4)]
+        order = self.calibrate([pairs[3][0], pairs[1][1], pairs[0][0]], 0xc001, "--coded-stream", "1")
+        opts = "--stream", "1", *order
+        _, frames = self.inspect(self.movie, units, offsets[1], *opts, binding="external", roles=TEST_ORDER_514)
+
+        # Map every full-band signal directly from its analytic IMDCT.
+        full, rows = self.render(self.raw, *order, target="5.1.4")
+        segment, = (row for row in rows if row["type"] == "segment")
+        planes = {s["name"]: p for s, p in zip(segment["speakers"], wave_planes(self.wav))}
+        tones = [*ace.expected(False, 2, repeat=2), *(p for pair in pairs for p in pair)]
+        for role, signal in zip(TEST_ORDER_514[1:], tones):
+            ace.compare(planes[role], signal, role)
+
+        # The stream tool also accepts the file inspector's long names.
+        mapped = self.raw.with_suffix(".f32le")
+        metadata = json.loads(subprocess.check_output(
+            [cli, "streams", "decode", "dts-ace", self.raw, mapped,
+             "--ace-source-order", ",".join(frames[0]["ace_coded_roles"])]))
+        self.assertEqual(metadata["coded_speakers"], order[1].split(","))
+        decoded = array("f", mapped.read_bytes())
+        if sys.byteorder == "big":
+            decoded.byteswap()
+        for i, speaker in enumerate(frames[0]["ace_declared_speakers"]):
+            self.assertEqual(list(decoded[i::10]), planes[speaker["name"]])
+
+        pcm, _ = self.render(self.movie, *opts, target="5.1.4")
+        expected = b"".join(clip(full, start, start + count, 10) for start, count in edits)
+        self.assertEqual(pcm, expected)
+        cuts = [(506, 1), (101, 3), (0, 2), (101, 3)]
+        requests = self.check_ranges(self.movie, pcm, cuts, *opts, target="5.1.4")
+        self.assertGreater(requests[0]["checkpoint_frame"], 0)
+
     def test_prediction_history_after_checkpoint_compaction(self):
         units = switching_pairs()
         self.raw.write_bytes(b"".join(units))
@@ -367,9 +418,10 @@ class AceFileTests(unittest.TestCase):
         units = ace.rem_frames()[:2]
         self.movie.write_bytes(mp4(track(units, 0x3f), fragmented=True)[0])
         mask = "--dts-bed-order", "mask"
-        self.reject_render(self.movie, *ORDER)
+        order = self.calibrate([ace.expected(True, 2, 1)[0]], 0x1, "--coded-stream", "0")
+        self.reject_render(self.movie, *order)
         self.reject_render(self.movie, *mask)
-        pcm, _ = self.render(self.movie, *ORDER, *mask)
+        pcm, _ = self.render(self.movie, *order, *mask)
         # The matrix sends centre with opposite signs. Its coefficients
         # rise from zero across both AUs, before the global gain applies.
         q = 23170 / 32768
@@ -379,7 +431,7 @@ class AceFileTests(unittest.TestCase):
             expected = [q * (x + sign * q * c) * (1 - .9978 ** (n + 1))
                         for n, (x, c) in enumerate(zip(front, centre))]
             ace.compare(plane, expected, sign)
-        self.check_ranges(self.movie, pcm, [(1023, 2), (0, 1), (2047, 1)], *ORDER, *mask)
+        self.check_ranges(self.movie, pcm, [(1023, 2), (0, 1), (2047, 1)], *order, *mask)
 
     def test_single_sample_mask_conflict(self):
         # A surround pair in udts has the same channel count as the front pair.

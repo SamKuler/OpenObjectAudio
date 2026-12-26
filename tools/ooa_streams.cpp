@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "stream_inspection.hpp"
 #include "../src/cli/truehd_raw.hpp"
+#include "../src/cli/speaker_names.hpp"
 #include "../src/ac4/mp4.hpp"
 #ifdef OOA_HAVE_AC4_ASF
 #include "../src/ac4/asf_decoder.hpp"
@@ -23,7 +24,6 @@
 #include "../src/dts/lbr_frame.hpp"
 #ifdef OOA_HAVE_DTS_ACE
 #include "../src/dts/ace.hpp"
-#include "../src/dts/uhd_layout.hpp"
 #endif
 #include "../src/dts/uhd_mp4.hpp"
 #include "../src/transport/dts_uhd_burst.hpp"
@@ -550,12 +550,10 @@ void print_uhd_presentation(const DtsUhdObjectFrame& metadata, bool multiple) {
     std::cout << ']';
 }
 
-const char* role_name(SpeakerRole role);
-
 void print_uhd_speakers(const SpeakerLayout& speakers) {
     std::cout << '[';
     for (std::size_t i = 0; i < speakers.size(); ++i)
-        std::cout << (i ? ",\"" : "\"") << role_name(speakers[i].role) << '"';
+        std::cout << (i ? ",\"" : "\"") << cli::stream_speaker_name(speakers[i].role) << '"';
     std::cout << ']';
 }
 
@@ -1410,41 +1408,6 @@ void unpack_dts_iv(const char* path, std::FILE* output, bool resync, const char*
     }
 }
 
-const char* role_name(SpeakerRole role) {
-    using enum SpeakerRole;
-    switch (role) {
-    case front_left: return "FL";
-    case front_right: return "FR";
-    case centre: return "FC";
-    case lfe: return "LFE";
-    case surround_left: return "Ls";
-    case surround_right: return "Rs";
-    case side_left: return "Lss";
-    case side_right: return "Rss";
-    case rear_left: return "Lsr";
-    case rear_right: return "Rsr";
-    case back_centre: return "BC";
-    case front_left_of_centre: return "FLC";
-    case front_right_of_centre: return "FRC";
-    case top_front_left: return "TFL";
-    case top_front_right: return "TFR";
-    case top_front_centre: return "TFC";
-    case top_centre: return "TC";
-    case top_middle_left: return "TML";
-    case top_middle_right: return "TMR";
-    case wide_left: return "WL";
-    case wide_right: return "WR";
-    case lfe2: return "LFE2";
-    case top_rear_left: return "TBL";
-    case top_rear_right: return "TBR";
-    case top_rear_centre: return "TBC";
-    case bottom_front_centre: return "BFC";
-    case bottom_front_left: return "BFL";
-    case bottom_front_right: return "BFR";
-    default: throw std::runtime_error("unknown output speaker");
-    }
-}
-
 template<class Sample>
 void to_little_endian(std::span<Sample> samples) {
     if constexpr (std::endian::native == std::endian::big) {
@@ -1764,7 +1727,7 @@ const char* mpegh_speaker(SpeakerRole role) {
     case top_side_right: return "Tsr";
     case top_front_centre: return "Tfc";
     case top_rear_centre: return "Tbc";
-    default: return role_name(role);
+    default: return cli::stream_speaker_name(role);
     }
 }
 
@@ -1932,30 +1895,11 @@ void earcons(Input& input, std::FILE* output, std::ostream& summary) {
 constexpr std::string_view ace_refinements[]{"per-band", "per-bin", "per-bin-tail"};
 constexpr std::string_view ace_partitions[]{"joint", "component", "centered", "slot"};
 
-std::vector<SpeakerRole> ace_source_order(std::string_view names) {
-    std::vector<SpeakerRole> source;
-    for (;;) {
-        const auto end = names.find(',');
-        const auto name = names.substr(0, end);
-        auto role = SpeakerRole::custom;
-        for (const auto& group : dts::uhd_layout_detail::groups) {
-            if (name == role_name(group.first)) role = group.first;
-            else if (group.second != SpeakerRole::custom && name == role_name(group.second)) role = group.second;
-            if (role != SpeakerRole::custom) break;
-        }
-        if ((role == SpeakerRole::custom && name != "_") || source.size() == 10)
-            throw std::runtime_error("expected coded speaker names from declared_speakers or _ for unknown slots");
-        source.push_back(role);
-        if (end == names.npos) return source;
-        names.remove_prefix(end + 1);
-    }
-}
-
 void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, const SpeakerLayout& layout,
                       const dts::ace::ChannelOrder& order) {
     summary << R"(,"declared_speakers":[)";
     for (std::size_t i = 0; i < layout.size(); ++i)
-        summary << (i ? ",\"" : "\"") << role_name(layout[i].role) << '"';
+        summary << (i ? ",\"" : "\"") << cli::stream_speaker_name(layout[i].role) << '"';
     summary << R"(],"declared_positions":)";
     print_speaker_positions(summary, layout);
     const bool supplied = !order.source_for_output.empty();
@@ -1964,14 +1908,14 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
             << R"(","coded_speakers":[)";
     for (std::size_t i = 0; i < order.coded_roles.size(); ++i) {
         if (i) summary << ',';
-        if (const auto role = order.coded_roles[i]) summary << '"' << role_name(*role) << '"';
+        if (const auto role = order.coded_roles[i]) summary << '"' << cli::stream_speaker_name(*role) << '"';
         else summary << "null";
     }
     summary << R"(],"speakers":)";
     if (complete) {
         summary << '[';
         for (std::size_t i = 0; i < layout.size(); ++i)
-            summary << (i ? ",\"" : "\"") << role_name(supplied ? layout[i].role : *order.coded_roles[i]) << '"';
+            summary << (i ? ",\"" : "\"") << cli::stream_speaker_name(supplied ? layout[i].role : *order.coded_roles[i]) << '"';
         summary << ']';
     } else {
         // A channel mask alone does not bind multiple stereo streams to
@@ -1987,7 +1931,7 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
 }
 
 void inspect_ace(Input& input, std::optional<std::string_view> source) try {
-    const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
+    const auto roles = source ? cli::ace_source_order(*source) : std::vector<SpeakerRole>{};
     DtsUhdProbe probe;
     dts::ace::Format previous;
     std::cout << std::setprecision(17);
@@ -2057,7 +2001,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
                 const char* trace_path, std::ostream& summary) try {
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(options);
-    const auto roles = source ? ace_source_order(*source) : std::vector<SpeakerRole>{};
+    const auto roles = source ? cli::ace_source_order(*source) : std::vector<SpeakerRole>{};
     std::unique_ptr<std::FILE, decltype(&std::fclose)> trace(nullptr, std::fclose);
     dts::ace::Decoder::Observer observe;
     std::uint64_t access_unit = 0;
@@ -2173,7 +2117,7 @@ void report_external(std::ostream& summary, const ExternalMix& external) {
             << R"(,"trailing_frames":)" << external.trailing_frames()
             << R"(,"speakers":[)";
     for (std::size_t i = 0; i < pcm.roles.size(); ++i)
-        summary << (i ? ",\"" : "\"") << role_name(pcm.roles[i]) << '"';
+        summary << (i ? ",\"" : "\"") << cli::stream_speaker_name(pcm.roles[i]) << '"';
     summary << "]}";
 }
 #else
@@ -2271,7 +2215,7 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
               << R"(,"sample_rate":)" << pcm.rate << R"(,"frames":)" << pcm.frames
               << R"(,"channels":)" << pcm.roles.size() << R"(,"speakers":[)";
     for (std::size_t i = 0; i < pcm.roles.size(); ++i)
-        summary << (i ? ",\"" : "\"") << role_name(pcm.roles[i]) << '"';
+        summary << (i ? ",\"" : "\"") << cli::stream_speaker_name(pcm.roles[i]) << '"';
     summary << "]}\n";
 }
 
@@ -2418,7 +2362,7 @@ constexpr const char* usage =
     "Use --ace-masking peak (default) or envelope (experimental) for allocation models 0, 2 and 3.\n"
     "Use --ace-lts-flag reuse (default) or change (Table 9-41) for long-term prediction.\n"
     "Use --ace-partition joint (default), component, centered or slot (experimental) for vector splits.\n"
-    "Use --ace-source-order NAME,NAME,... with inspect or decode. Use _ for unknown slots.\n"
+    "Use --ace-source-order NAME,NAME,... with short or full speaker names and _ for unknown slots.\n"
     "Complete bindings export in declared order. Partial bindings keep coded order.\n"
     "Use --ace-trace FILE to write per-stream allocation diagnostics to a new JSON Lines file.\n"
 #endif
