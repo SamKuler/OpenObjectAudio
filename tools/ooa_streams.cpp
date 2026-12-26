@@ -1866,7 +1866,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
                     bytes.resize(sample.size);
                     if (!read(sample.offset, bytes)) fail(sample.offset, "cannot read mha1 sample");
                     audio = decoder.decode(bytes);
-                    if (audio.error.empty() && sample.sync && !audio.preroll_count)
+                    if (audio.error.empty() && sample.sync && !audio.has_preroll_extension)
                         fail(where, "expected independent mha1 sync sample with AudioPreRoll");
                 } else {
                     const auto result = reader.read_sample(sample, read, offset);

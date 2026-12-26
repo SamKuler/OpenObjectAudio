@@ -14,7 +14,7 @@ from fixtures import mpegh_hoa_higher as higher
 from fixtures.mpegh_fd import N, align, bits
 from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient, direction
 from mpegh_bed import mhas
-from mpegh_fd_cli import MOVIE, TRACK
+from mpegh_fd_cli import MOVIE, TRACK, roll_extension
 from mpegh_lengths import element
 from mpegh_mp4 import SYNC, TRIM, packet
 from mpegh_oam import ObjectFile
@@ -527,6 +527,29 @@ class HoaCli(ObjectFile):
         self.decode(data, profile='mpegh-fd', reject=True)
         for payload in (None, DELTA[:-1], DELTA + b'\0'):
             self.decode(mhas(cfg, first, hoa.au(1, payload)), profile=PROFILE, reject=True)
+
+    def test_zero_frame_sync_sample(self):
+        cfg = hoa.config(preroll=True)
+        boxes = box(b'mhaC', bytes([1, cfg[0], 6, 0, len(cfg)]) + cfg)
+        entry = hoa.au(0, FIRST, prefix=roll_extension(cfg, prior=None))
+        second = hoa.au(1, DELTA, prefix='0')
+        expected = hoa.reference()
+        # An independent mha1 sync sample needs the extension even when
+        # it carries no hidden frames. Its presence adds no PCM or overlap.
+        def track(first):
+            return movie([first, second], [N, N], b'mha1', boxes, scale=48000, sync=[True, False])[0]
+
+        self.check(track(entry), expected, *TRACK)
+        absent = hoa.au(0, FIRST, prefix='0')
+        self.decode(track(absent), *TRACK, profile=PROFILE, reject=True)
+
+        # A fragmented mhm1 track carries the configuration in MHAS.
+        first = hoa.au(0, FIRST, prefix=roll_extension(prior=None))
+        samples = [mhas(cfg, first), packet(2, second)]
+        start = 2**37 + 1
+        data, _ = movie(samples, [N, N], b'mhm1', b'', scale=48000, start=start,
+                        sync=[True, False], edits=[(129, start + N - 59)], edit_version=1)
+        self.check(data, expected[N-59:N+70], *MOVIE)
 
     def test_movie_time(self):
         for codec in (b'mhm1', b'mha1'):

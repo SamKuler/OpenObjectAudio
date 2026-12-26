@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from coded_mp4_fixture import movie
+from fixtures.mpegh_downmix import escaped
 from fixtures.mpegh_fd import N, SHORT, VARIABLE, compare, reference
 from fixtures.mpegh_history import BOUNDARIES, HISTORY
 from fixtures.mpegh_hoa import fill_element
@@ -33,11 +34,14 @@ PRIOR = align('10' + bits(bytes.fromhex(VARIABLE[0][0]))[1:-5])
 
 
 def roll_extension(config=b'', prior=PRIOR, crossfade=False):
-    # The configuration begins at bit 15 and the embedded AU at bit 35 or
-    # 107. Their byte counts exclude the surrounding partial bytes.
-    body = f'{len(config):04b}' + bits(config) + f'{int(crossfade)}001'
-    body += f'{len(prior):016b}' + bits(prior)
-    return '10' + f'{len(body) // 8:08b}' + body
+    # None writes numPreRollFrames=0. Extended config lengths cost an
+    # extra nibble, so align the extension before appending the main AU.
+    body = escaped(len(config), (4, 4, 8)) + bits(config)
+    body += f'{int(crossfade)}00{int(prior is not None)}'
+    if prior is not None:
+        body += f'{len(prior):016b}' + bits(prior)
+    payload = align(body)
+    return '10' + f'{len(payload):08b}' + bits(payload)
 
 
 def initial(config=b'', prior=PRIOR, crossfade=False):
@@ -323,11 +327,17 @@ class StereoFD(unittest.TestCase):
         first = cfg + packet(2, initial())
         changed = bytes([12]) + ROLL_CONFIG[1:]
         # The outer CPE is complete even when the embedded one is short.
-        for au in (initial(prior=PRIOR[:-1]), initial(changed), initial(crossfade=True)):
+        for au in (initial(prior=PRIOR[:-1]), initial(changed), initial(crossfade=True),
+                   initial(changed, prior=None), initial(prior=None, crossfade=True)):
             with self.subTest(au=au.hex()):
                 self.run_file(cfg + packet(2, au), error=1)
         self.run_file(first + packet(2, initial(changed)), error=1)
         self.run_file(first + packet(2, initial(crossfade=True)), error=1)
+        # A zero count still marks an access point. A dependent main AU
+        # cannot carry it, even after a complete independent frame.
+        seed = packet(2, history_with_extension(0))
+        dependent = history_with_extension(1, roll_extension(prior=None))
+        self.run_file(cfg + seed + packet(2, dependent), error=1)
 
     def test_later_random_access_point_and_cold_entry(self):
         # One second of continuous audio with an IPF every 24 frames.

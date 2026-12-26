@@ -341,8 +341,7 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     };
     if (event.preroll) {
         const auto& pre = *event.preroll;
-        if (pre.apply_crossfade || pre.frames.size() != 1)
-            return {"unsupported MPEG-H AudioPreRoll sequence"};
+        if (pre.apply_crossfade) return {"unsupported MPEG-H AudioPreRoll crossfade"};
         // The inspector bounded the config and inner AU within the declared
         // extension. These byte-sized payloads can start at any bit offset.
         if (pre.config_bytes) {
@@ -355,10 +354,10 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
                     return {"unsupported MPEG-H preroll configuration change"};
             }
         }
-        // At a random access point the embedded AU supplies the preceding
-        // overlap. During uninterrupted playback that history is already
-        // live. Keep the marker in the block for MP4 sync validation.
-        if (!started_) {
+        // The LC inspector permits zero or one embedded AU. At cold
+        // entry only that AU can supply preceding overlap. Continuous
+        // playback keeps the history from the actual previous frame.
+        if (!started_ && !pre.frames.empty()) {
             const auto& au = pre.frames.front();
             auto prior = *BitReader::from_range({bytes, au.bit_offset, au.bytes * 8});
             (void)prior.skip(2); // independent, without nested preroll
@@ -387,8 +386,13 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     }
     started_ = true;
     const auto& t = *event.timing;
-    return {{}, true, event.independent, pcm.subspan(t.first_sample * channels(), t.samples * channels()),
-            unsigned(event.preroll.has_value()), t.first_sample, t.frame_samples - t.first_sample - t.samples};
+    return {.ready = true,
+            .independent = event.independent,
+            .has_preroll_extension = event.preroll.has_value(),
+            .pcm = pcm.subspan(t.first_sample * channels(), t.samples * channels()),
+            .preroll_count = event.preroll ? static_cast<unsigned>(event.preroll->frames.size()) : 0u,
+            .trim_start = t.first_sample,
+            .trim_end = t.frame_samples - t.first_sample - t.samples};
 }
 
 std::string_view FdDecoder::finish() const noexcept {

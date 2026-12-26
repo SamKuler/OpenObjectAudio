@@ -11,6 +11,7 @@ from fixtures import mpegh_oam as oam
 from fixtures.mpegh_fd import align, reference
 from fixtures.mpegh_history import HISTORY
 from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, SEVEN_ONE_FOUR, mix
+from mpegh_fd_cli import roll_extension
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -544,6 +545,32 @@ class MpeghHost(unittest.TestCase):
                         slot = count + j
                         self.assertEqual(obj.signal_ids, (scene.signal_ids[slot],))
                         self.assertEqual(scene.plane(obj.signal_ids[0]), block.pcm[slot::block.channels])
+
+    def test_zero_frame_object_preroll(self):
+        self.require_objects()
+        cfg = oam.config(True, preroll=True)
+        first, update = oam.metadata()
+        previous = oam.au(0, first, True, roll='0')
+        second = oam.au(1, update, True, roll='0')
+        cold = oam.reference(True)[:N]
+        live = oam.reference(True, preroll=True)
+        for embedded in (b'', cfg):
+            with self.subTest(config_bytes=len(embedded)), library.mpegh_reader(
+                    objects=True, input_mode='access_unit', raw_config=cfg) as reader:
+                entry = oam.au(0, first, True, roll=roll_extension(embedded, prior=None))
+                a, = reader.decode([entry])
+                reader.reset()
+                # Play into the same access point from an unmarked AU.
+                # Its first ramp now inherits the preceding target.
+                _, b, c = reader.decode([previous, entry, second])
+                for i, block in enumerate((a, b, c)):
+                    self.assertEqual((block.preroll_count, block.start_sample), (0, i*N))
+                self.check_reference(a, cold, objects=2)
+                self.check_reference(b, live[:N], objects=2)
+                self.check_reference(c, live[N:], objects=2)
+                self.check_object_updates(a, 2, (oam.START, oam.START, oam.MIDDLE))
+                self.check_object_updates(b, 2, (oam.MIDDLE, oam.START, oam.MIDDLE))
+                self.check_object_updates(c, 2, (oam.MIDDLE, oam.MOVED, oam.END))
 
     def check_object_mix(self, out, dry, au, bed, head, tail, pair):
         for n in range(head, N-tail):

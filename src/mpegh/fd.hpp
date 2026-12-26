@@ -15,6 +15,7 @@ namespace ooa::mpegh {
 struct FdResult {
     std::string_view error{};
     bool ready{}, independent{};
+    bool has_preroll_extension{}; // AudioPreRoll may carry zero access units.
     std::span<float> pcm{}; // Speaker feeds then dry objects, or ACN/N3D. Valid until the next frame.
     unsigned preroll_count{}, trim_start{}, trim_end{};
 };
