@@ -530,7 +530,8 @@ with zipfile.ZipFile(source) as data:
                                                           "ac4_ajoc_core", "ac4_oamd_precision", "ac4_oamd_zones",
                                                           "ac4_oamd_divergence", "ac4_hfr", "ac4_presentation", "ac4_playback",
                                                           "ac4_grouped_channels", "ac4_embedded", "ac4_oamd_width",
-                                                          "ac4_oamd_anchors", "ac4_direct_lfe", "ac4_direct_substreams"])
+                                                          "ac4_oamd_anchors", "ac4_direct_lfe", "ac4_direct_substreams",
+                                                          "ac4_direct_slots"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -2026,10 +2027,17 @@ class PackageTests(unittest.TestCase):
         abi103 = {"major": 1, "minor": 103}
         substreams = [*lfe, "ac4_direct_substreams"]
         sdk_package.check_ac4_asf({**metadata, "features": substreams, "abi": abi103}, {})
-        asf_only = {**metadata, "features": substreams, "abi": {"major": 1, "minor": 109}}
+        abi108 = {"major": 1, "minor": 108}
+        sdk_package.check_ac4_asf({**metadata, "features": substreams, "abi": abi108}, {})
+        slots = [*substreams, "ac4_direct_slots"]
+        asf_only = {**metadata, "features": slots, "abi": {"major": 1, "minor": 109}}
         sdk_package.check_ac4_asf(asf_only, {})
+        with self.assertRaisesRegex(build_sdk.BuildError, "ac4_direct_slots"):
+            sdk_package.check_ac4_asf({**asf_only, "features": substreams}, {})
+        with self.assertRaisesRegex(build_sdk.BuildError, "ac4_direct_slots"):
+            sdk_package.check_ac4_asf({**asf_only, "abi": abi108}, {})
         with self.assertRaisesRegex(build_sdk.BuildError, "ac4_ajoc_slots"):
-            sdk_package.check_ac4_asf({**asf_only, "features": [*substreams, "ac4_ajoc_slots"]}, {})
+            sdk_package.check_ac4_asf({**asf_only, "features": [*slots, "ac4_ajoc_slots"]}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
                         {"abi": abi102, "features": substreams}, {"abi": abi103, "features": lfe},
                         {"abi": abi91, "features": lfe}, {"abi": abi102, "features": anchors},
@@ -2163,14 +2171,15 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(build_sdk.BuildError, "AC-4 A-JOC build material in SDK"):
             self.package("leaked")
 
-    def test_ajoc_slot_support_follows_the_packaged_abi(self):
+    def test_ac4_slot_support_follows_the_packaged_abi(self):
         manifest, dependencies, materials, _, _ = self.ajoc_sdk(109)
         materials["etsi-ac4-ajoc-pdf"] = {"sha256": "e" * 64}
         dependencies["ac4-ajoc"]["part1_pdf"] = {"archive_sha256": "e" * 64}
         manifest.write_text(json.dumps(dependencies))
-        previous = ["ac4_asf", *build_sdk.AC4_ASF_EXTENSIONS, "ac4_ajoc_objects",
-                    *(key for key, minor in build_sdk.AC4_AJOC_EXTENSIONS.items() if minor <= 108)]
-        current = [*previous, "ac4_ajoc_slots"]
+        previous = ["ac4_asf", "ac4_ajoc_objects",
+                    *(key for group in (build_sdk.AC4_ASF_EXTENSIONS, build_sdk.AC4_AJOC_EXTENSIONS)
+                      for key, minor in group.items() if minor <= 108)]
+        current = [*previous, "ac4_direct_slots", "ac4_ajoc_slots"]
 
         def package(features):
             self.write_report(features=features, materials=materials)
@@ -2178,16 +2187,16 @@ class PackageTests(unittest.TestCase):
 
         package(current)
         with self.assertRaisesRegex(build_sdk.BuildError, "ac4_ajoc_slots"):
-            package(previous)
+            package(current[:-1])
         with mock.patch.object(sdk_package, "check_ac4_asf"):
-            stale = package(previous)
+            stale = package(current[:-1])
         with self.assertRaisesRegex(build_sdk.BuildError, "ac4_ajoc_slots"):
             self.verify(stale, "verify-stale")
 
         (self.sdk / "include/ooa/ooa.h").write_text("#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR 108u\n")
         package(previous)
         with self.assertRaisesRegex(build_sdk.BuildError, "ac4_ajoc_slots"):
-            package(current)
+            package([*previous, "ac4_ajoc_slots"])
 
     def test_zip_package_is_reproducible_and_unpacks_to_its_checksums(self):
         (self.sdk / "lib/libooa.so.0").unlink(missing_ok=True)
@@ -2450,6 +2459,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["ac4_ajoc_adaptive"])
         self.assertFalse(local["features"]["ac4_ajoc_adaptive_core"])
         self.assertFalse(local["features"]["ac4_ajoc_slots"])
+        self.assertFalse(local["features"]["ac4_direct_slots"])
         self.assertFalse(local["features"]["ac4_direct_qmf"])
         self.assertFalse(local["features"]["ac4_ajoc_group_timing"])
         self.assertFalse(local["features"]["ac4_oamd_precision"])

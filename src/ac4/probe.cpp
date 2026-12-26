@@ -140,6 +140,7 @@ Ac4Audio audio_coding(Ac4Audio a) {
     // assignments per presentation. The decoder checks the selected
     // slots. Core skips the upmix payload after the control header.
     a.ajoc_downmix_assignment = a.ajoc_upmix_assignment = {};
+    a.direct_assignment = {};
     a.ajoc_distribute_bed = false;
     a.ajoc_upmix_static_count = 0;
     return a;
@@ -253,6 +254,12 @@ class Directory {
         return config;
     }
 
+    // Table 62 expressed in the standard speaker groups of Table 65.
+    unsigned bed_code() {
+        constexpr unsigned masks[]{0x01, 0x03, 0x0f, 0x4f, 0xaf, 0x1f, 0x5f, 0xbf};
+        return masks[read(3)];
+    }
+
     // Part 2 §§6.2.1.10, 6.3.2.10.8. The last array element is
     // the low bit of a packed mask. A-JOC ignores both LFE flags.
     unsigned ajoc_assignment(unsigned signals, Ac4AjocAssignment& assignment) {
@@ -265,10 +272,8 @@ class Directory {
             const auto& rings = detail::isf_rings[value];
             assigned = std::accumulate(rings.begin(), rings.end(), 0u);
         } else if (read()) {
-            // Table 63 expressed in the standard groups of Table 65.
-            constexpr unsigned masks[]{0x01, 0x03, 0x0b, 0x4b, 0xab, 0x1b, 0x5b, 0xbb};
             kind = Kind::standard_bed;
-            value = masks[read(3)];
+            value = bed_code() & ~(1u << 2); // Table 63 omits the direct bed's LFE.
         } else if (read()) {
             if (read()) {
                 kind = Kind::individual_bed;
@@ -338,16 +343,18 @@ class Directory {
         constexpr unsigned fullband[]{0, 1, 2, 3, 5};
         const auto code = read(3);
         if (code >= std::size(fullband)) throw "reserved AC-4 object count"sv;
+        using Kind = Ac4DirectAssignment::Kind;
         a.dynamic_objects = read();
         if (a.dynamic_objects) {
             a.lfe = read();
         } else if (read()) {
-            if (read()) { // Bed start.
-                if (read()) (void)read(3);
-                else (void)read(read() ? 17 : 10);
-            }
+            if (!read()) a.direct_assignment = {Kind::bed_continuation};
+            else if (read()) a.direct_assignment = {Kind::standard_bed, bed_code()};
+            else if (read()) a.direct_assignment = {Kind::individual_bed, read(17)};
+            else a.direct_assignment = {Kind::standard_bed, read(10)};
         } else if (read()) {
-            if (read()) (void)isf();
+            if (read()) a.direct_assignment = {Kind::isf, isf()};
+            else a.direct_assignment = {Kind::isf_continuation};
         } else {
             skip_bytes(read(4));
         }
@@ -568,12 +575,14 @@ class Directory {
             GroupFormat format{};
             bool independent{}, alternative{};
             const Ac4Audio* audio{};
+            bool shared_roles{};
         };
         const auto syntax = [](const Ac4Audio& a) {
             return std::tie(a.sample_rate, a.substream_version, a.channel_mode, a.object_count, a.lfe,
-                            a.dynamic_objects, a.ajoc, a.ajoc_downmix_count, a.ajoc_static_downmix,
+                            a.ajoc, a.ajoc_downmix_count, a.ajoc_static_downmix,
                             a.ajoc_dynamic_only, a.ajoc_downmix_dynamic_only, a.ajoc_downmix_static_count);
         };
+        bool shared_roles{};
         std::vector<Reference> refs(out.substreams.size());
         const auto bind = [&](std::optional<unsigned> i, Reference ref) {
             if (!i) return;
@@ -584,6 +593,8 @@ class Directory {
                     current.independent != ref.independent || current.alternative != ref.alternative ||
                     (ref.audio && syntax(*current.audio) != syntax(*ref.audio)))
                     throw "conflicting AC-4 substream references"sv;
+                if (ref.audio && ref.audio->dynamic_objects != current.audio->dynamic_objects)
+                    shared_roles = current.shared_roles = true;
                 return;
             }
             current = ref;
@@ -616,10 +627,53 @@ class Directory {
                 // Part 2 §6.2.1.4: a fraction > 1 implies factor = 1.
                 if (format.fraction > 1) {
                     auto& source = out.substreams[*a.substream_index].fragment_source;
-                    if (!source) source = Ac4Substream::Source{format.fraction, i, k, coding.associated,
-                                                               coding.dialogue};
+                    // Stabilize the representative when the same audio is referenced
+                    // under both roles and the group order changes between fragments.
+                    if (!source || (refs[*a.substream_index].shared_roles && a.dynamic_objects))
+                        source = Ac4Substream::Source{format.fraction, i, k, coding.associated, coding.dialogue};
                 }
             }
+        }
+        if (!shared_roles) return;
+
+        // Part 2 §4.5.1, Table 7 and §6.2.7.1. Direct audio_data_objs
+        // uses only the width and dedicated LFE. Its object type affects
+        // the separate group OAMD, or inline metadata for alternatives.
+        std::vector<bool> alternative(out.groups.size());
+        for (const auto& p : out.programs)
+            if (p.alternative)
+                for (auto g : p.groups) alternative[g] = true;
+
+        // A shared oamd_dyndata_multi follows object order (§6.2.8.4),
+        // independently of audio substream boundaries and speaker labels.
+        const auto dynamic_mask = [](const Ac4Group& group) {
+            std::vector<bool> mask;
+            for (const auto& a : group.audio) {
+                if (a.ajoc) continue;
+                if (a.lfe) mask.push_back(false);
+                mask.insert(mask.end(), a.object_count - a.lfe, a.dynamic_objects);
+            }
+            return mask;
+        };
+        std::vector<const Ac4Group*> owners(refs.size());
+        for (unsigned i = 0; i < out.groups.size(); ++i) {
+            const auto& group = out.groups[i];
+            bool uses_shared{};
+            for (const auto& a : group.audio) {
+                if (!a.substream_index) continue;
+                for (unsigned j = 0; j < formats[i].factor; ++j) {
+                    if (!refs[*a.substream_index + j].shared_roles) continue;
+                    if (alternative[i] || !group.oamd_substream ||
+                        (!a.dynamic_objects && a.direct_assignment.kind == Ac4DirectAssignment::Kind::none))
+                        throw "conflicting AC-4 substream references"sv;
+                    uses_shared = true;
+                }
+            }
+            if (!uses_shared) continue;
+            auto& owner = owners[*group.oamd_substream];
+            if (owner && dynamic_mask(*owner) != dynamic_mask(group))
+                throw "conflicting AC-4 OAMD object types"sv;
+            owner = &group;
         }
     }
 

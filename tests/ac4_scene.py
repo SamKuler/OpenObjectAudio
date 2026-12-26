@@ -308,6 +308,75 @@ class Ac4Scene(unittest.TestCase):
                     block, = reader.decode([unit])
                 self.check_signed_rows(block, caps['isf'])
 
+    def test_split_direct_isf(self):
+        caps = library.capabilities()
+        if not caps.get('ac4_direct_slots'):
+            self.skipTest('requires direct assignments')
+        from fixtures.ac4_adaptive import timing
+        from fixtures.ac4_direct import DYNAMIC_LFE, ISF_CONTINUE, assigned, isf_config
+
+        # M1 M2 | M3 U1 | LFE point. Move LFE ahead of both ISF fragments.
+        fields = [(0b1100, 4)] + timing(7, (0, 1)) + [(2, 3)]*5
+        fields += [(1, 2), (62, 6), (0, 6), (0, 5), (3, 2), (0, 1)]
+        unit = assigned(0, (2, 2, 1), (isf_config(0), ISF_CONTINUE, DYNAMIC_LFE), oamd=bits(fields))
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True) as reader:
+            block, = reader.decode([unit])
+        self.check_signed_rows(block, caps['isf'])
+
+    def test_direct_points_around_bed(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_direct_slots') and caps['oamd_render']):
+            self.skipTest('requires direct assignments and native bed rendering')
+        from fixtures.ac4_adaptive import timing
+        from fixtures.ac4_direct import DYNAMIC, DYNAMIC_LFE, assigned, bed_code
+
+        # OAMD order is rear-right point, L (-6 dB), R, LFE, upper-left
+        # point. The second AU carries no update for any of the signals.
+        fields = timing(9, (0, 1)) + [(1, 2), (62, 6), (62, 6), (0, 5), (3, 2), (0, 1)]
+        fields += [(0, 4), (20, 6), (0, 1), (2, 3), (2, 3)]
+        fields += [(1, 2), (0, 6), (0, 6), (31, 5), (3, 2), (0, 1)]
+        units = [assigned(i, (1, 2, 1), (DYNAMIC, bed_code(0), DYNAMIC_LFE), slots=(4, 2, 3),
+                          oamd=bits([(0b1100, 4)] + md)) for i, md in enumerate((fields, timing(0)))]
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True,
+                                direct_qmf=caps['ac4_direct_qmf']) as reader:
+            blocks = list(reader.decode(units))
+        outputs = list(render_objects(library, blocks, layout='5.1.4'))
+        self.assertEqual(len(outputs), 2)
+        for b, out in zip(blocks, outputs):
+            for ch, plane in enumerate(out.planes):
+                source = {0: 2, 1: 3, 3: 0, 5: 1, 6: 4}.get(ch)
+                if source is None:
+                    self.assertFalse(any(plane))
+                    continue
+                level = 10**(-6/20) if ch == 0 else 1
+                self.assertTrue(any(plane))
+                for t, x in enumerate(b.pcm[source::5]):
+                    phase = min(1, max(0, (b.start_sample+t-8)/513))
+                    self.assertAlmostEqual(plane[t], level*x*phase, delta=2e-8)
+
+    def test_direct_fold_uses_same_bed_only(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_direct_slots') and caps['oamd_render']):
+            self.skipTest('requires direct assignments and native bed rendering')
+        from fixtures.ac4_direct import BED_CONTINUE, assigned, bed_mask
+
+        # A rear pair only attenuates the matching bed's surround pair.
+        together = assigned(0, (2, 2), (bed_mask(0x18), BED_CONTINUE))
+        separate = assigned(0, (2, 2), (bed_mask(8), bed_mask(16)))
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True) as reader:
+            blocks = list(reader.decode([together, separate]))
+        outputs = list(render_objects(library, blocks, layout='5.1'))
+        self.assertEqual(len(outputs), 2)
+        half = math.sqrt(.5)
+        for i, (b, out) in enumerate(zip(blocks, outputs)):
+            self.assertEqual([s.bed_instance for s in b.slots], [0, 0, i, i])
+            self.assertFalse(any(any(p) for p in out.planes[:4]))
+            for side, plane in enumerate(out.planes[4:]):
+                level = (half if i == 0 else 1) * (10**(-6/20) if side == 0 else 1)
+                for t, (surround, rear) in enumerate(zip(b.pcm[side::4], b.pcm[side+2::4])):
+                    phase = min(1, max(0, (t-6)/513))
+                    self.assertAlmostEqual(plane[t], (level*surround + half*rear)*phase, delta=2e-8)
+
     def check_signed_rows(self, block, has_isf):
         from array import array
         # A missing matrix must fail before delivering the dynamic signal.

@@ -272,6 +272,31 @@ class Playback(unittest.TestCase):
                     self.assertEqual([s.kind for s in interval.programs[0][0].slots], first)
                     self.assertEqual([s.kind for s in interval.programs[7][0].slots], second)
 
+    def test_declared_and_legacy_direct_programs(self):
+        caps = library.capabilities()
+        if not caps.get('ac4_direct_slots'):
+            self.skipTest('requires direct assignments')
+        from fixtures.ac4_direct import DYNAMIC, assigned, bed_code
+        from fixtures.ac4_hfr import _source
+        from fixtures.ac4_presentations import multiplex
+
+        # Equal widths and identical source samples. Only ID 0 is a bed,
+        # and only that program requests slot identities.
+        modes = {7: DIRECT, 0: dict(**DIRECT, bind_slots=True, direct_qmf=caps['ac4_direct_qmf'])}
+        wanted = (7, 0, 0, 7, 0)
+        units = []
+        for seq in range(len(wanted)):
+            bed = assigned(seq, (2,), (bed_code(0),))
+            pair = assigned(seq, (2,), (DYNAMIC,))
+            sources = (_source(bed, 13, direct_assignment_bits=7), _source(pair, 13))
+            units.append(multiplex(seq, 13, sources, order=(seq%2, 1-seq%2)))
+        with library.ac4_playback(modes) as playback:
+            intervals = switched(playback, units, wanted)
+        self.compare(intervals, wanted, modes, units)
+        for interval in intervals:
+            self.assertEqual([s.bed_role for s in interval.programs[0][0].slots], [0, 1])
+            self.assertEqual(interval.programs[7][0].slots, ())
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

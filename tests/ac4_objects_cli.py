@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct AC-4 dynamic object essences. ETSI TS 103 190-2 §§6.2.1–6.2.3."""
+"""Direct AC-4 object signals. ETSI TS 103 190-2 §§6.2.1–6.2.3."""
 import json
 from pathlib import Path
 import struct
@@ -151,6 +151,70 @@ class DirectObjects(unittest.TestCase):
                     check_pcm(self, count, 13, struct.unpack(f'<{6144 * count}f', data), units=3)
         splice = frame(5, 0)
         self.assertEqual(self.run_file(splice * 2)[1], self.run_file(splice)[1] * 2)
+
+    def test_shared_pair_with_separate_oamd(self):
+        from fixtures.ac4_direct import DYNAMIC, assigned, shared_pair
+
+        stream = b''.join(shared_pair())
+        # The two presentations refer to the same audio. Compare both
+        # selections with the whole, unfragmented elementary pair.
+        reference = b''.join(assigned(i, (2,), (DYNAMIC,), index=3) for i in range(2))
+        _, expected = self.run_file(reference)
+        for identifier, slots in ((1, [dict(kind='bed', speaker=r) for r in ('L', 'R')]),
+                                  (2, [dict(kind='dynamic', ordinal=i) for i in range(2)])):
+            report, pcm = self.run_file(stream, '--presentation-id', str(identifier), '--assignment', 'declared')
+            self.assertEqual((report['rate_fraction'], report['transmission_frames']), (2, 4))
+            self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=3203, slots=slots)])
+            self.assertEqual(pcm, expected)
+
+    def test_declared_mixed_signals_and_movie_edits(self):
+        from ac4_direct_substreams_mp4 import group_dsi
+        from fixtures.ac4_direct import DYNAMIC, DYNAMIC_LFE, assigned, bed_code
+
+        def units(middle):
+            return [assigned(i, (1, 2, 1), (DYNAMIC, middle, DYNAMIC_LFE), index=3, slots=(4, 2, 3))
+                    for i in range(3)]
+
+        declared = ('--assignment', 'declared')
+        packets = units(bed_code(0))
+        raw = b''.join(packets)
+        self.run_file(raw, reject=True)
+        report, pcm = self.run_file(raw, *declared)
+        self.assertEqual(pcm, self.run_file(b''.join(units(DYNAMIC)))[1])
+        slots = [dict(kind='bed', speaker='LFE'), dict(kind='dynamic', ordinal=0),
+                 dict(kind='bed', speaker='L'), dict(kind='bed', speaker='R'), dict(kind='dynamic', ordinal=1)]
+        self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=4804, slots=slots)])
+
+        # The DSI lists dynamic, bed, dynamic in declaration order.
+        # Cut across a frame boundary, leave a gap, then repeat early samples.
+        origin = 2**35
+        for flags in ((4, 8, 4), (4, 2, 4), (4, 4, 8)):
+            dsi = group_dsi(3, 1, [(0, None, flag) for flag in flags])
+            encoded, _ = movie([p[4:] for p in packets], [8008]*3, start=origin, dsi=dsi,
+                               edits=[(15, origin+8000), (7, -1), (20, origin+375)],
+                               scale=240000, movie_scale=48000, edit_version=1, sync=[True, False, False])
+            args = (*declared, '--coded-stream', '1', '--timeline', 'movie')
+            if flags != (4, 8, 4):
+                self.run_file(encoded, *args, reject=True)
+                continue
+            edited, output = self.run_file(encoded, *args)
+            self.assertEqual(output, pcm[1600*20:1615*20] + bytes(7*20) + pcm[75*20:95*20])
+            self.assertEqual(edited['slot_ranges'], [dict(first_frame=0, frames=15, slots=slots),
+                                                    dict(first_frame=22, frames=20, slots=slots)])
+
+    def test_bed_instance_splice(self):
+        from fixtures.ac4_direct import BED_CONTINUE, assigned, bed_mask
+
+        # Only the assignment boundary changes. The same four speakers
+        # are first part of one bed, then independent pairs.
+        together = assigned(0, (2, 2), (bed_mask(0x18), BED_CONTINUE))
+        separate = assigned(0, (2, 2), (bed_mask(8), bed_mask(16)))
+        report, pcm = self.run_file(together + separate, '--assignment', 'declared')
+        self.assertEqual(pcm[:2048*16], pcm[2048*16:])
+        both = [dict(kind='bed', speaker=s) for s in ('Ls', 'Rs', 'Lb', 'Rb')]
+        pairs = both[:2] + [dict(s, instance=1) for s in both[2:]]
+        self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=2048, slots=both),
+                                                dict(first_frame=2048, frames=2048, slots=pairs)])
 
     def test_fractional_clock_and_mp4(self):
         packets = [frame(5, i, index=3, independent=not i, dialnorm=92+i) for i in range(5)]

@@ -31,9 +31,9 @@ struct Metadata {
 
     unsigned prefix() { return read() ? 2 + read() : 0; } // 0, 10, 11
 
-    void common_data(bool bind_bed) {
+    void common_data(std::string_view bed_error) {
         if (!read()) (void)read(5); // TS 103 448 §5.1.5 ignores master_screen_size_ratio.
-        if (read() && bind_bed) throw "unsupported AC-4 A-JOC bed distribution"sv;
+        if (read() && !bed_error.empty()) throw bed_error;
         if (read()) {
             unsigned size = 1;
             if (read() && !variable_bits(bits, 2, 2, size))
@@ -70,8 +70,9 @@ struct Metadata {
         return schedule;
     }
 
-    std::optional<OamdSchedule> substream_timing(unsigned samples, bool iframe_global, bool bind_bed = false) {
-        if (read()) common_data(bind_bed);
+    std::optional<OamdSchedule> substream_timing(unsigned samples, bool iframe_global,
+                                                  std::string_view bed_error = {}) {
+        if (read()) common_data(bed_error);
         if (!read()) return std::nullopt;
         return timing(samples, iframe_global);
     }
@@ -270,7 +271,8 @@ std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t>
                                                     unsigned frame_samples, bool iframe_global, bool bind_bed) {
     BitReader bits(data);
     Metadata md{bits};
-    const auto schedule = md.substream_timing(frame_samples, iframe_global, bind_bed);
+    const auto schedule = md.substream_timing(frame_samples, iframe_global,
+                                               bind_bed ? "unsupported AC-4 A-JOC bed distribution"sv : ""sv);
     // §6.2.8.4 skips every A-JOC signal in oamd_dyndata_multi.
     md.end_substream();
     return schedule;
@@ -278,12 +280,17 @@ std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t>
 
 std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
                                             bool independent, unsigned frame_samples, bool iframe_global,
-                                            std::optional<unsigned> lfe) {
+                                            std::optional<unsigned> lfe, std::span<const OamdSlot> slots) {
     BitReader bits(data);
-    const auto schedule = Metadata{bits}.substream_timing(frame_samples, iframe_global);
+    const bool bed = std::ranges::any_of(slots, [](const auto& slot) {
+        const auto* b = std::get_if<OamdBedSlot>(&slot);
+        return b && b->speaker != OamdSpeaker::lfe;
+    });
+    const auto schedule = Metadata{bits}.substream_timing(frame_samples, iframe_global,
+                                                          bed ? "unsupported AC-4 direct bed distribution"sv : ""sv);
     // §§6.2.1.11, 6.2.8.4. A direct LFE is listed first in its substream
     // as a non-dynamic object, at its coded position in the group.
-    return decode_blocks(bits, objects, independent, require_timing(schedule), Source::separate, lfe);
+    return decode_blocks(bits, objects, independent, require_timing(schedule), Source::separate, lfe, 0, slots);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,
@@ -313,7 +320,8 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
 
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, Source source,
-                                                   std::optional<unsigned> lfe, unsigned first_dynamic) {
+                                                   std::optional<unsigned> lfe, unsigned first_dynamic,
+                                                   std::span<const OamdSlot> slots) {
     Metadata md{bits, bind_zones_, bind_divergence_, bind_width_, bind_anchors_};
     const auto& times = schedule.times;
     const auto blocks = schedule.count;
@@ -326,11 +334,15 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
     for (unsigned i = 0; i < objects; ++i) {
         auto state = independent ? ObjectUpdate{} : previous_[i];
         state.signal_index = i;
+        // Direct groups can interleave static and dynamic substreams.
+        // A-JOC instead has a single static prefix in each portion.
+        const bool dynamic = slots.empty() ? i >= first_dynamic && i != lfe
+                                           : std::holds_alternative<OamdDynamicSlot>(slots[i]);
         for (unsigned b = 0; b < blocks; ++b) {
             const auto index = b * objects + i;
             // Part 2 §§6.2.8.3–5. A non-dynamic signal can still provide
             // the gain predictor for a following dynamic object.
-            md.update(state, independent && !b, i ? &result[index - 1] : nullptr, i >= first_dynamic && i != lfe);
+            md.update(state, independent && !b, i ? &result[index - 1] : nullptr, dynamic);
             state.sample_offset = times[b].sample;
             state.ramp_samples = times[b].ramp;
             result[index] = state;

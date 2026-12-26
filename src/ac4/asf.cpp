@@ -569,7 +569,9 @@ AsfSpectrum decode_asf(const Ac4Frame& frame, const Ac4Audio& audio,
         // Part 2 §6.2.3.4. The matrix follows the 5.X element directly,
         // without a byte alignment boundary.
         element = audio.lfe ? 4 : 3;
-    } else if (audio.dynamic_objects) {
+    } else if (audio.dynamic_objects || audio.direct_assignment.is_bed() || audio.direct_assignment.is_isf()) {
+        // Direct beds and ISF use the same element after the group has
+        // resolved its assignment across substreams.
         // Part 2 §§6.2.3.2–3 and table 60. n_objects_code selects the
         // element's object count; an explicit LFE is coded in front of
         // it and counted on top. The mode selects a coding element only.

@@ -5,37 +5,40 @@ from ac4_mp4 import bits
 from fixtures.ac4_wet import matrix as wet_matrix
 
 
-def signals(m, lfe, seq, n, triple, silence, spx):
-    # Part 1, book 1. Track 0 is LFE. Use seven bins at successively
-    # lower scales to distinguish all sixteen full-band inputs.
+def pulse(track, n, *, seq=0, silence=False):
+    # Part 1, book 1. Bin zero is the LFE. Repeat seven spectral
+    # lines with distinct scales to identify each full-band signal.
     width = 3 if n <= 512 else 5
+    if silence == "all" or (silence and track == 1):
+        return [(0, 4), (int(track != 0), width), (100, 8), (0, 1)]
+    shift = (track-1)//7 if track else 0
+    k = track - 7*shift
+    scale = (120, 112, 108, 116, 104, 100, 92, 88)[k] - 4*(shift+seq)
+    words = [(1, 1)] * (2 if track else 1)
+    words[k//4] = ((15, 14, 10, 12, 8, 14, 10, 12)[k], 5)
+    return [(1, 4), (len(words)-1, width)] + words + [(scale, 8), (0, 1)]
 
-    def pulse(track):
-        if silence == "all" or (silence and track == 1):
-            return [(0, 4), (int(track != 0), width), (100, 8), (0, 1)]
-        shift = (track-1)//7 if track else 0
-        k = track - 7*shift
-        scale = (120, 112, 108, 116, 104, 100, 92, 88)[k] - 4*(shift+seq)
-        words = [(1, 1)] * (2 if track else 1)
-        words[k//4] = ((15, 14, 10, 12, 8, 14, 10, 12)[k], 5)
-        return [(1, 4), (len(words)-1, width)] + words + [(scale, 8), (0, 1)]
+
+def signals(m, lfe, seq, n, triple, silence, spx):
+    def tone(track):
+        return pulse(track, n, seq=seq, silence=silence)
 
     transform = (1, 1) if n >= 1536 else (3 if n >= 768 else 2, 2)
     info = [transform, (2, 6)]
     active = 0 if silence == "all" else (1 << (m-1))-1
     fields = ([(1, 1), (active, m)] if silence else [(0, 1)]) + [(int(spx), 1)]
     if lfe:
-        fields += [(1, 3 if n >= 1536 else 2)] + pulse(0)
+        fields += [(1, 3 if n >= 1536 else 2)] + tone(0)
     for i in range(1, m, 2):
         if i+2 == m:
             fields += [(int(triple), 1)]
             if triple:
-                return fields + info + [(9, 4), (0, 4)] + pulse(i) + pulse(i+1) + pulse(i+2)
+                return fields + info + [(9, 4), (0, 4)] + tone(i) + tone(i+1) + tone(i+2)
         # Pairs alternate separate and joint sf_info, with implicit ASF.
         fields += [(1, 1)] + info + [(0, 2)] if seq % 2 else [(0, 1)] + info*2
-        fields += pulse(i) + pulse(i+1)
+        fields += tone(i) + tone(i+1)
     if m % 2:
-        fields += [(0, 1)] + info + pulse(m)
+        fields += [(0, 1)] + info + tone(m)
     return fields
 
 

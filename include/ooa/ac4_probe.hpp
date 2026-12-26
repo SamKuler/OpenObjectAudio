@@ -64,6 +64,19 @@ struct Ac4AjocAssignment {
     bool operator==(const Ac4AjocAssignment&) const = default;
 };
 
+// Part 2 Tables 61, 62, 64 and 65. Direct beds retain both LFE bits.
+// A continuation declares its family only, with no new mask or ISF format.
+struct Ac4DirectAssignment {
+    enum class Kind : std::uint8_t { none, standard_bed, individual_bed, isf, bed_continuation, isf_continuation };
+    Kind kind{};
+    std::uint32_t value{}; // 10-bit group mask, 17-bit speaker mask, or isf_config.
+    bool is_bed() const noexcept {
+        return kind == Kind::standard_bed || kind == Kind::individual_bed || kind == Kind::bed_continuation;
+    }
+    bool is_isf() const noexcept { return kind == Kind::isf || kind == Kind::isf_continuation; }
+    bool operator==(const Ac4DirectAssignment&) const = default;
+};
+
 struct Ac4Audio {
     std::optional<unsigned> substream_index{}, hsf_substream{}; // Absent for external groups.
     unsigned sample_rate{}, substream_version{};
@@ -81,6 +94,7 @@ struct Ac4Audio {
     bool ajoc_distribute_bed{}; // Common OAMD, applies to the bed of the selected decode mode.
     unsigned ajoc_upmix_static_count{}; // Excludes the optional LFE, like the downmix count above.
     Ac4AjocAssignment ajoc_downmix_assignment{}, ajoc_upmix_assignment{};
+    Ac4DirectAssignment direct_assignment{};
     bool operator==(const Ac4Audio&) const = default;
 };
 

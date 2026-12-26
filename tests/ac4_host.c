@@ -2261,6 +2261,182 @@ static void direct_substreams(ooa_ac4_config config, unsigned asf) {
 #endif
 
 #if OOA_ABI_MINOR >= 109
+/* fixtures.ac4_direct.shared_pair(). IDs 1 and 2 share audio slot 4.
+   Their OAMD substreams stay separate as the TOC order reverses. */
+static void shared_direct_pair(ooa_ac4_config config) {
+    static const uint8_t packets[] = {
+        0xac, 0x40, 0x00, 0x23, 0x80, 0x06, 0x28, 0x31, 0xa4, 0x00, 0x01, 0x31,
+        0xc4, 0x00, 0x11, 0x6b, 0x89, 0xc1, 0xd2, 0xbc, 0x14, 0x74, 0x10, 0x03,
+        0x00, 0x60, 0x04, 0x00, 0x80, 0x10, 0x60, 0x04, 0x00, 0x60, 0x04, 0x00,
+        0xce, 0xce, 0x00, 0xac, 0x40, 0x00, 0x32, 0x80, 0x16, 0x08, 0x31, 0xa4,
+        0x00, 0x00, 0x31, 0xc4, 0x00, 0x10, 0x6a, 0x89, 0xc0, 0xd2, 0xac, 0x14,
+        0x34, 0x10, 0x00, 0x00, 0x00, 0x10, 0x04, 0x00, 0xc0, 0x52, 0x02, 0x0a,
+        0x10, 0xd2, 0x02, 0xda, 0xfc, 0xf3, 0x63, 0xf3, 0xc0, 0x12, 0x08, 0x48,
+        0x42, 0x17, 0x5c, 0x02, 0x15, 0x5b, 0x00, 0x00, 0x20, 0xac, 0x40, 0x00,
+        0x23, 0x80, 0x26, 0x08, 0x31, 0xc4, 0x00, 0x10, 0x71, 0xa4, 0x00, 0x00,
+        0x2a, 0x89, 0xc0, 0xd2, 0xac, 0x14, 0x34, 0x10, 0x03, 0x00, 0x60, 0x04,
+        0x00, 0x80, 0x10, 0x60, 0x04, 0x00, 0x60, 0x04, 0x00, 0xce, 0xce, 0x00,
+        0xac, 0x40, 0x00, 0x2c, 0x80, 0x36, 0x08, 0x31, 0xc4, 0x00, 0x10, 0x71,
+        0xa4, 0x00, 0x00, 0x2a, 0x89, 0xc0, 0xd2, 0xac, 0x14, 0x34, 0x10, 0x00,
+        0x00, 0x00, 0x0c, 0x01, 0x80, 0xc0, 0x62, 0x02, 0x90, 0xe2, 0x02, 0xcc,
+        0x12, 0x08, 0x48, 0x42, 0x17, 0x5c, 0x02, 0x15, 0x5b, 0x00, 0x00, 0x20
+    };
+    /* Direct IMDCT with X[1]=8 and X[2]=-4, filtered at m*960/1001. */
+    static const double sample[][2] = {{.004598745620, -.000743715485}, {.004668585952, -.000803654366}};
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_BIND_SLOTS |
+                            OOA_AC4_PRESENTATION_ID | OOA_AC4_HFR;
+    ooa_ac4_config entries[] = {config, config};
+    entries[0].presentation = 2;
+    entries[1].presentation = 1;
+    ooa_array configs = {entries, 2, sizeof(config)};
+    ooa_ac4_playback* p;
+    CHECK(api.ac4_playback_create(configs, &p) == OOA_OK);
+    ooa_ac4_interval interval = {.struct_size = sizeof(interval)};
+    uint32_t pos = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t used;
+        CHECK(api.ac4_playback_push(p, packets + pos, sizeof(packets) - pos, &used, &interval) ==
+              (i == 3 ? OOA_OK : OOA_NEED_INPUT));
+        pos += used;
+    }
+    CHECK(pos == sizeof(packets));
+    for (unsigned i = 0; i < 2; ++i) {
+        if (i) CHECK(api.ac4_playback_finish(p, &interval) == OOA_OK);
+        CHECK(interval.frames == 1601 + i && interval.start_sample == 1601*i);
+        CHECK(interval.blocks.count == 2 && interval.blocks.stride >= END_FIELD(ooa_ac4_block, slots));
+        const ooa_ac4_block* point = interval.blocks.data;
+        const ooa_ac4_block* bed = (const ooa_ac4_block*)((const uint8_t*)point + interval.blocks.stride);
+        CHECK(point->presentation_id == 2 && point->presentation_index == 1-i);
+        CHECK(bed->presentation_id == 1 && bed->presentation_index == i);
+        CHECK(point->access_unit == 2*i && bed->access_unit == 2*i);
+        CHECK(point->rate_fraction == 2 && bed->rate_fraction == 2);
+        CHECK(point->channels == 2 && bed->channels == 2);
+        CHECK(point->frames == interval.frames && bed->frames == interval.frames);
+        CHECK(point->object_update_count == 2 && bed->object_update_count == 2 && point->slots && bed->slots);
+        CHECK(!memcmp(point->pcm, bed->pcm, 2 * interval.frames * sizeof(float)));
+        for (unsigned j = 0; j < 2; ++j) {
+            CHECK(fabs(point->pcm[3000+j] - sample[i][j]) < 4e-9);
+            CHECK(point->slots[j].kind == OOA_OAMD_DYNAMIC && point->slots[j].dynamic_ordinal == j);
+            CHECK(bed->slots[j].kind == OOA_OAMD_BED && bed->slots[j].bed_role == (j ? OOA_BED_RIGHT : OOA_BED_LEFT));
+            const ooa_ac4_object_update* a = point->object_updates + j;
+            const ooa_ac4_object_update* b = bed->object_updates + j;
+            CHECK(a->sample_offset == 13+i && a->x == (45.-j)/62 && a->gain == 1);
+            CHECK(b->sample_offset == 5+i && fabs(b->gain - (j ? 1. : pow(10., -6./20))) < 1e-14);
+        }
+    }
+    CHECK(api.ac4_playback_finish(p, &interval) == OOA_END);
+    api.ac4_playback_destroy(p);
+}
+
+static void direct_slots(ooa_ac4_config config, unsigned enabled) {
+    const uint32_t base = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_DIRECT_SLOTS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    config.required_flags = base | OOA_AC4_DIRECT_BIND_SLOTS;
+    if (api.abi_minor < 109) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    if (!enabled) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    shared_direct_pair(config);
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_DIRECT_BIND_SLOTS;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_BIND_SLOTS;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    /* fixtures.ac4_direct.assigned(0, (2,2,1), ..., slots=(4,2,3)).
+       Two stereo elements carry L/R/C/Ls (mask 0x17) or M1/M2/M3/U1.
+       The final mono element carries an explicit LFE ahead of its point.
+       All three arrays move coded signal 4 to the front. */
+    static const uint8_t bed[] = {
+        0xac, 0x40, 0x00, 0x4a, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x45, 0xa4,
+        0xd0, 0x00, 0xb9, 0xd1, 0x23, 0x0e, 0x70, 0x10, 0x03, 0x01, 0x40, 0x34,
+        0x06, 0x00, 0xd0, 0x60, 0x04, 0x00, 0xce, 0x72, 0x02, 0x0a, 0x12, 0x40,
+        0xa1, 0xb5, 0xf9, 0xe0, 0x00, 0x12, 0x08, 0x48, 0x42, 0x16, 0x5d, 0x02,
+        0x1a, 0x1a, 0x00, 0x00, 0x20, 0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x42,
+        0x1b, 0x99, 0x00, 0x00, 0x20, 0x00, 0x12, 0x08, 0x48, 0x42, 0x17, 0x5c,
+        0x02, 0x15, 0x5b, 0x00, 0x00, 0x20
+    };
+    static const uint8_t isf[] = {
+        0xac, 0x40, 0x00, 0x48, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x45, 0xa4,
+        0x60, 0xe8, 0x88, 0xc3, 0x9c, 0x04, 0x00, 0xc0, 0x50, 0x0d, 0x01, 0x80,
+        0x34, 0x60, 0x04, 0x00, 0xce, 0x72, 0x02, 0x0a, 0x12, 0x40, 0xa1, 0xb5,
+        0xf9, 0xe0, 0x00, 0x12, 0x08, 0x48, 0x42, 0x16, 0x5d, 0x02, 0x1a, 0x1a,
+        0x00, 0x00, 0x20, 0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x42, 0x1b, 0x99,
+        0x00, 0x00, 0x20, 0x00, 0x12, 0x08, 0x48, 0x42, 0x17, 0x5c, 0x02, 0x15,
+        0x5b, 0x00, 0x00, 0x20
+    };
+    /* Sample 1500 from separate cosine sums, then Part 1 QMF
+       analysis/synthesis. Spectrum bins 0..5 carry 32,8,-4,16,-2,1. */
+    static const double sample[][6] = {
+        {-0.005392347663, 0.003355512314, 0.001824289759, 0.004155116279, -0.000138726095, -0.000362982724},
+        {-0.013973428868, -0.001170614967, -0.000964939652, 0.007493180223, -0.000768091122, 0.000044481909}
+    };
+    ooa_ac4_block b = {.struct_size = sizeof(b)};
+    const uint32_t required[] = {OOA_AC4_DIRECT_LFE, OOA_AC4_DIRECT_BIND_SLOTS};
+    for (unsigned i = 0; i < 2; ++i) {
+        config.required_flags = base | required[i];
+        ooa_ac4_reader* r = create(config, OOA_OK);
+        push(r, bed, sizeof(bed), &b, OOA_UNSUPPORTED, 0);
+        api.ac4_destroy(r);
+    }
+
+    const unsigned qmf = capability(OOA_CAP_AC4_DIRECT_QMF);
+    for (unsigned clock = 0; clock <= qmf; ++clock) {
+        config.required_flags = base | OOA_AC4_DIRECT_LFE | OOA_AC4_DIRECT_BIND_SLOTS | OOA_AC4_BIND_ZONES;
+        if (clock) config.required_flags |= OOA_AC4_DIRECT_QMF;
+        ooa_ac4_reader* r = create(config, OOA_OK);
+        for (unsigned format = 0; format < 2; ++format) {
+            if (format) CHECK(api.ac4_reset(r, epoch + 1) == OOA_OK);
+            const uint8_t* data = format ? isf : bed;
+            const uint32_t bytes = format ? sizeof(isf) : sizeof(bed);
+            memset(&b, 0xa5, sizeof(b));
+            b.struct_size = END_FIELD(ooa_ac4_block, object_anchors);
+            push(r, data, bytes, &b, OOA_ABI_MISMATCH, 0);
+            guard(&b, END_FIELD(ooa_ac4_block, object_anchors));
+            b.struct_size = sizeof(b);
+            push(r, data, bytes, &b, clock ? OOA_NEED_INPUT : OOA_OK, bytes);
+            if (clock) CHECK(api.ac4_finish(r, &b) == OOA_OK);
+            CHECK(b.written_size >= END_FIELD(ooa_ac4_block, slots) && b.slots && b.pcm);
+            CHECK(b.channels == 6 && b.channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST);
+            CHECK(b.frames == 2048 && b.lookahead_access_units == clock && b.epoch == epoch + format);
+            CHECK(b.object_update_count == 6 && b.object_updates && b.object_zones);
+            for (unsigned i = 0; i < 6; ++i) {
+                const ooa_ac4_object_update* u = &b.object_updates[i];
+                CHECK(u->signal_index == i && u->active && u->sample_offset == 7 && u->ramp_samples == 512);
+                CHECK(fabs(u->gain - (i <= 1 ? pow(10., -6./20) : 1.)) < 1e-14);
+                CHECK(b.object_zones[i].elevation == (i == 5));
+                CHECK(fabs(b.pcm[6*1500+i] - sample[clock][i]) < 3e-9);
+            }
+            const ooa_slot* s = b.slots;
+            CHECK(s[0].kind == OOA_OAMD_BED && s[0].bed_role == OOA_BED_LFE);
+            CHECK(s[5].kind == OOA_OAMD_DYNAMIC && !s[5].dynamic_ordinal);
+            CHECK(b.object_updates[5].x == 45./62 && b.object_updates[5].y == .5);
+            for (unsigned i = 1; i <= 4; ++i) {
+                if (format) {
+                    CHECK(s[i].kind == OOA_OAMD_ISF && s[i].isf_format == 0);
+                    CHECK(s[i].isf_ring == (i <= 3 ? OOA_RING_MIDDLE : OOA_RING_UPPER));
+                    CHECK(s[i].isf_number == (i <= 3 ? i : 1));
+                } else {
+                    const unsigned roles[] = {OOA_BED_LEFT, OOA_BED_RIGHT, OOA_BED_CENTRE, OOA_BED_LEFT_SURROUND};
+                    CHECK(s[i].kind == OOA_OAMD_BED && !s[i].bed_instance && s[i].bed_role == roles[i-1]);
+                }
+            }
+            if (!format && capability(OOA_CAP_OAMD_RENDER)) {
+                double row[6];
+                CHECK(api.ac4_slot_gains(OOA_5_1, s, 6, 4, row, 6) == OOA_OK && row[4] == 1);
+            }
+            CHECK(api.ac4_finish(r, &b) == OOA_END);
+        }
+        api.ac4_destroy(r);
+    }
+}
+
 static void slot_rows(void) {
     /* Static gains are also usable by a host that supplies its own slots. */
     const ooa_slot bed[] = {
@@ -2610,6 +2786,7 @@ int main(int argc, char** argv) {
     direct_substreams(config, enabled);
 #endif
 #if OOA_ABI_MINOR >= 109
+    direct_slots(config, enabled);
     ajoc_slots(config);
 #endif
     ajoc_modes(config, enabled);

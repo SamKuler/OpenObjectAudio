@@ -289,7 +289,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        /* ABI 1.108. Coded passive speaker-bed downmix. Query with zero flags. */
        OOA_CAP_MPEGH_FD_BED_DOWNMIX,
        /* ABI 1.109. A-JOC Core and Full signal identities. Query with zero flags. */
-       OOA_CAP_AC4_AJOC_SLOTS };
+       OOA_CAP_AC4_AJOC_SLOTS,
+       /* ABI 1.109. Signal identities in direct AC-4 object groups. */
+       OOA_CAP_AC4_DIRECT_SLOTS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1890,7 +1892,11 @@ enum {
        ADAPTIVE_CORE uses the downmix assignment and requires QIN_ORDER
        above three full-band inputs. OBJECTS, WET and ADAPTIVE use the
        independent upmix assignment. Supply a block through slots. */
-    OOA_AC4_AJOC_BIND_SLOTS = 4194304u
+    OOA_AC4_AJOC_BIND_SLOTS = 4194304u,
+    /* ABI 1.109. Bind a direct group's declared signal identities.
+       Requires DIRECT_OBJECTS and BIND_OAMD. Supply a block through slots.
+       Keep DIRECT_LFE for a separately coded low-frequency signal. */
+    OOA_AC4_DIRECT_BIND_SLOTS = 8388608u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -1995,7 +2001,8 @@ typedef struct {
     /* ABI 1.91. One anchor per update with BIND_ANCHORS, otherwise NULL.
        Ignore for dedicated LFE. Same lifetime and order as object_updates. */
     const ooa_ac4_anchor* object_anchors;
-    /* ABI 1.109. With AJOC_BIND_SLOTS, channels identities in interleaved
+    /* ABI 1.109. With AJOC_BIND_SLOTS or DIRECT_BIND_SLOTS, one
+       identity per PCM channel, in interleaved
        signal order, including the separate LFE first when present.
        Same lifetime as pcm. object_updates index these slots. Only dynamic
        slots carry positions. Apply activity and gain to all slot kinds.

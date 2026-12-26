@@ -102,6 +102,9 @@ class CommandLine(unittest.TestCase):
                       caps["abi_minor"] >= 106 and caps["features"]["truehd_binaural"])
         direct = caps["features"]["ac4_direct_objects"]
         self.assertIs(caps["features"]["ac4_direct_substreams"], caps["abi_minor"] >= 103 and direct)
+        self.assertIs(caps["features"]["ac4_direct_slots"], caps["abi_minor"] >= 109 and direct)
+        self.assertIs(caps["features"]["ac4_ajoc_slots"],
+                      caps["abi_minor"] >= 109 and caps["features"]["ac4_ajoc_objects"])
         self.assertEqual(caps["ac4_direct_object_substreams"],
                          "multiple" if caps["features"]["ac4_direct_substreams"] else "single" if direct else "unavailable")
         if caps["features"]["truehd_render"]:

@@ -280,7 +280,7 @@ Mp4File read_mp4(std::uint64_t size, const ReadAt& read) {
 
 PresentationSelection select_presentation(const Mp4Config& config, const Ac4Inspection& info,
                                           std::optional<unsigned> index, std::optional<unsigned> id,
-                                          bool validate_upmix) noexcept {
+                                          bool validate_assignment) noexcept {
     // Part 1 E.4 uses the TOC directly. Part 2 E.6.1 requires selection
     // from DSI v1 even when the TOC offers additional presentations.
     if (config.dsi_version == 0) return select_presentation(info, index, id);
@@ -363,9 +363,15 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
                 (s.ajoc && (s.static_downmix != audio.ajoc_static_downmix ||
                             s.upmix != audio.object_count - audio.lfe ||
                             (!s.static_downmix && s.downmix != audio.ajoc_downmix_count - audio.lfe))) ||
-                (direct && (s.dynamic != audio.dynamic_objects || (s.dynamic && (s.bed || s.isf)))))
+                (direct && s.dynamic != audio.dynamic_objects))
                 return {.error = "AC-4 substream coding disagrees with dac4"};
-            if (s.ajoc && (audio.ajoc_dynamic_only || validate_upmix)) {
+            if (direct && (audio.dynamic_objects || validate_assignment)) {
+                // Table E.15 describes each member, including continuations.
+                const auto& a = audio.direct_assignment;
+                if (s.bed != a.is_bed() || s.isf != a.is_isf())
+                    return {.error = "AC-4 substream coding disagrees with dac4"};
+            }
+            if (s.ajoc && (audio.ajoc_dynamic_only || validate_assignment)) {
                 // §6.3.2.8.2 counts the dedicated LFE among dynamic objects.
                 // The static count only covers full-band reconstruction rows.
                 const auto& assignment = audio.ajoc_upmix_assignment;

@@ -388,6 +388,58 @@ void shared_payloads() {
     reject_toc(packet(mixed + "1 0 1 0 1 0 01 " + tail, {0xaa, 0xbb}));
 }
 
+void shared_direct_objects() {
+    // Two presentations have distinct OAMD (2, 3), but read the same
+    // stereo audio (4). Swap their group positions between fragments.
+    const auto frame = [](const std::string& second, bool reverse = false,
+                          bool same_oamd = false, bool alternative = false,
+                          const std::string& clock = "10") {
+        const std::string header = reverse ? "10 0000000101 " : "10 0000000100 ";
+        const std::string a = reverse ? "001" : "000";
+        const std::string b = reverse ? "000" : "001";
+        const auto programmes = header + "0 1 1100 0 01 000 0 0 "
+            "1 10 111 1 010 10 0000000000 0 " + a + " 0 0 00 00 "
+            "1 10 111 1 100 " + clock + " 0000000000 0 " + b + " 0 0 " +
+            (alternative ? "10" : "00") + " 01 ";
+        const std::string bed = "1 0 1 0 1 0 10 0 010 0111 000 0 0 1 11 010 0 ";
+        const auto other = std::string("1 0 1 0 1 0 ") + (same_oamd ? "10" : "11 000") +
+                           " 0 " + second + " 11 010 0 ";
+        const auto toc = programmes + (reverse ? other + bed : bed + other) +
+                         "00 010 00000000000 00000000000 00000000000 00000000000 ";
+        return reverse ? packet(toc + "00000000010", {2, 0xa5}) : packet(toc + "00000000001", {0});
+    };
+    const std::string dynamic = "010 1 0 0 0 1";
+    Ac4Assembler decoder;
+    for (bool reverse : {false, true}) {
+        const auto bytes = frame(dynamic, reverse);
+        const auto unit = inspect(bytes);
+        CHECK(unit.groups[reverse].audio[0].direct_assignment.is_bed());
+        CHECK(unit.groups[!reverse].audio[0].dynamic_objects);
+        const auto result = decoder.push(unit, bytes, 0);
+        CHECK(result.error.empty() && result.completed.size() == unsigned(reverse));
+        if (reverse) CHECK(result.completed.front().bytes == Data({0, 2, 0xa5}));
+    }
+    reject_toc(frame(dynamic, false, true)); // One OAMD cannot describe this pair both ways.
+    reject_toc(frame(dynamic, false, false, true)); // Inline alternative metadata.
+    reject_toc(frame(dynamic, false, false, false, "11")); // Different fragment clock.
+    reject_toc(frame("010 1 0 0 0 0")); // Independent flag.
+    reject_toc(frame("001 1 0 0 0 1")); // Width.
+    reject_toc(frame("001 1 1 0 0 1")); // Same total, dedicated LFE and mono instead of stereo.
+    reject_toc(frame("010 1 0 1 00 0 1")); // Different sample rate.
+
+    // Both groups use OAMD 2 in the order bed, bed, dynamic, dynamic.
+    // The two physical stereo pairs exchange roles between presentations.
+    const auto swapped = inspect(packet(
+        "10 0000000000 0 1 1101 1 01 000 0 0 "
+        "1 10 111 1 010 0000000000 0 000 0 0 01 00 "
+        "1 10 111 1 100 0000000000 0 001 0 0 01 01 "
+        "1 0 0 00 0 1 1 10 0 010 0111 000 0 0 1 11 000 0 010 1 0 0 0 1 11 010 0 "
+        "1 0 0 00 0 1 1 10 0 010 0111 000 0 0 1 11 010 0 010 1 0 0 0 1 11 000 0 "
+        "00 010 00000000000 00000000000 00000000000 00000000010 00000000010", {0, 0, 0, 0}));
+    CHECK(swapped.groups[0].audio[0].substream_index == swapped.groups[1].audio[1].substream_index);
+    CHECK(swapped.groups[0].audio[1].substream_index == swapped.groups[1].audio[0].substream_index);
+}
+
 // At 120 fps two presentations share the /2 payload (index 2), a third
 // uses /4 (index 3). Presentation metadata is in the respective first frame.
 Data mixed_frame(unsigned sequence, const Data& half, const Data& quarter, bool stereo = false) {
@@ -541,6 +593,7 @@ int main() try {
     size_extensions();
     presentation_ids();
     shared_payloads();
+    shared_direct_objects();
     assembly();
     boundaries();
     return 0;

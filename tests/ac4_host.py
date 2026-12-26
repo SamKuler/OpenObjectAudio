@@ -54,13 +54,17 @@ class Availability(unittest.TestCase):
                                                                  bind_anchors=True), 91),
                                         ('ac4_direct_lfe', dict(direct_objects=True, direct_lfe=True), 102),
                                         ('ac4_direct_substreams', None, 103),
-                                        ('ac4_ajoc_slots', dict(ajoc='adaptive_core', bind_slots=True), 109)):
+                                        ('ac4_ajoc_slots', dict(ajoc='adaptive_core', bind_slots=True), 109),
+                                        ('ac4_direct_slots', dict(direct_objects=True, bind_oamd=True,
+                                                                  bind_slots=True), 109)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled
             enabled = backend and library.abi >= (1, minor)
             self.assertEqual(capabilities[feature], enabled)
             self.assertEqual(report['features'][feature], enabled)
+            if hasattr(library, 'feature_support'):
+                self.assertIs(library.feature_support(feature), enabled if library.abi >= (1, minor) else None)
             if not enabled:
                 with self.assertRaises(ooa.CapabilityError) as missing:
                     if options is None:  # Bitstream-driven extensions.

@@ -21,7 +21,6 @@ import ac4_surround_cli as surround
 import ac4_switch_cli as switching
 
 N = 2048
-d.CODES.setdefault(0, 0)  # Table 60: code 0 with b_lfe is an LFE alone.
 
 # Long-window SIMPLE spectra in one scale factor band, book 1.
 # X[0] = 32 is the pulse the Part 1 5.1 tests use for their LFE.

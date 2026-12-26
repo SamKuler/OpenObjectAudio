@@ -425,6 +425,111 @@ void boundaries() {
         reject(state, pack(fields), 1, true, 2048, true);
 }
 
+void direct_assignments() {
+    using Decoder = ooa::ac4::AsfDecoder;
+    const auto submit = [](Decoder& decoder, const Data& raw) {
+        const auto info = ooa::inspect_ac4_sample(raw);
+        CHECK(info.status == ooa::Ac4Status::frame_ready);
+        return decoder.decode_objects({info, raw, 0, false}, true, false, true);
+    };
+
+    // Part 2 §6.2.1.11. Two stereo elements consume four static objects.
+    // Keep the audio, metadata and physical slot widths unchanged.
+    const auto stereo = [](const std::string& first, const std::string& second) {
+        auto raw = pack("10 0000000000 0 1 1101 1 1 00 1 10 001 0 0000000000 0 000 00 0 1 00 "
+                        "10 0 00 0 1 1 01 0 010 " + first + " 00 1 10 0 010 " + second +
+                        " 00 1 11 000 0 00 000 00000000011 00000000110 00000001101 00000001101");
+        constexpr std::uint8_t body[]{
+        0x60, 0x04, 0x00, 0xce, 0x72, 0x02, 0x0a, 0x12, 0x40, 0x00, 0x12, 0x08,
+        0x48, 0x42, 0x17, 0x5c, 0x02, 0x15, 0x5b, 0x00, 0x00, 0x20, 0x00, 0x12,
+        0x08, 0x48, 0x42, 0x16, 0x5d, 0x02, 0x1a, 0x1a, 0x00, 0x00, 0x20};
+        raw.insert(raw.end(), std::begin(body), std::end(body));
+        return raw;
+    };
+    const std::string pair = "0111 000", isf = "0011 000", bed_tail = "010", isf_tail = "0010";
+    Decoder beds;
+    const auto two = submit(beds, stereo(pair, pair));
+    CHECK(two.error.empty() && two.pcm.size() == 4*2048 && two.slots.size() == 4);
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto& s = std::get<ooa::OamdBedSlot>(two.slots[i]);
+        CHECK(s.instance == i/2 && s.speaker == (i%2 ? ooa::OamdSpeaker::right : ooa::OamdSpeaker::left));
+    }
+    Decoder spatial;
+    const auto four = submit(spatial, stereo(isf, isf_tail));
+    CHECK(four.error.empty() && four.pcm == two.pcm && four.slots.size() == 4);
+    CHECK(std::get<ooa::OamdIsfSlot>(four.slots[3]).ring == ooa::OamdRing::upper);
+
+    for (const auto& raw : {stereo(bed_tail, pair), stereo(isf, bed_tail), stereo(pair, bed_tail),
+                            stereo(isf, pair), stereo(pair, isf), stereo("0111 001", bed_tail),
+                            stereo("0111 010", bed_tail), stereo("000 0000", pair)}) {
+        Decoder invalid;
+        const auto r = submit(invalid, raw);
+        CHECK(r.error.starts_with("unsupported ") && r.slots.empty() && r.pcm.empty());
+    }
+
+    // A dynamic signal, a stereo bed and another point with an explicit
+    // LFE. The second AU refreshes group OAMD on dependent audio.
+    const Data first{
+        0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x45, 0xa3, 0x1d, 0x13, 0x83, 0x0e,
+        0x70, 0x10, 0x03, 0x01, 0x80, 0x34, 0x06, 0x00, 0x90, 0x60, 0x04, 0x00,
+        0xce, 0x72, 0x02, 0xda, 0xfc, 0xf0, 0x28, 0x40, 0xa1, 0xb1, 0xf9, 0xe0,
+        0x00, 0x12, 0x08, 0x48, 0x42, 0x15, 0x5b, 0x02, 0x16, 0x5d, 0x00, 0x00,
+        0x20, 0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x42, 0x1a, 0x1a, 0x00, 0x00,
+        0x20, 0x00, 0x0a, 0x21, 0x08, 0x5d, 0x70, 0x00, 0x00, 0x20};
+    const Data next{
+        0x80, 0x17, 0x53, 0x10, 0x00, 0x00, 0x45, 0xa3, 0x0d, 0x13, 0x81, 0x0e,
+        0x30, 0x10, 0x03, 0x01, 0x80, 0x34, 0x06, 0x00, 0x90, 0x60, 0x04, 0x00,
+        0xce, 0xd2, 0x02, 0xda, 0xfc, 0xf0, 0x28, 0x40, 0xa1, 0xb1, 0xf9, 0xe0,
+        0x00, 0x12, 0x08, 0x48, 0x42, 0x15, 0x5b, 0x02, 0x16, 0x5d, 0x00, 0x00,
+        0x20, 0x00, 0x10, 0x22, 0x07, 0xbc, 0x08, 0x42, 0x1a, 0x1a, 0x00, 0x00,
+        0x20, 0x00, 0x0a, 0x21, 0x08, 0x5d, 0x70, 0x00, 0x00, 0x20};
+    Decoder mixed;
+    mixed.set_allow_direct_lfe(true);
+    const auto a = submit(mixed, first);
+    const auto b = submit(mixed, next);
+    const std::vector<ooa::OamdSlot> expected{
+        ooa::OamdBedSlot{0, ooa::OamdSpeaker::lfe}, ooa::OamdDynamicSlot{0},
+        ooa::OamdBedSlot{0, ooa::OamdSpeaker::left}, ooa::OamdBedSlot{0, ooa::OamdSpeaker::right},
+        ooa::OamdDynamicSlot{1}};
+    for (const auto* block : {&a, &b}) {
+        CHECK(block->error.empty() && block->slots == expected && block->pcm.size() == 5*2048);
+        CHECK(block->updates.size() == 5);
+        for (unsigned i = 0; i < 5; ++i) {
+            const auto& u = block->updates[i];
+            CHECK(u.signal_index == i && u.sample_offset == (block == &a ? 7u : 13u));
+            CHECK(u.elevation == (i == 1 || i == 4));
+        }
+        CHECK(block->updates[1].x == 45./62 && block->updates[4].x == 44./62);
+    }
+    auto distributed = next;
+    distributed[24] |= 0x20; // b_bed_object_chan_distribute in the OAMD substream.
+    Decoder rejected;
+    rejected.set_allow_direct_lfe(true);
+    CHECK(submit(rejected, first).error.empty());
+    const auto failed = submit(rejected, distributed);
+    CHECK(failed.oamd_error && failed.error.starts_with("unsupported ") && failed.slots.empty());
+
+    // A change to the standard mask selects another pair while
+    // leaving the number of static objects and the audio payload intact.
+    const Data start{
+        0x80, 0x06, 0xf3, 0x16, 0x00, 0x00, 0x95, 0xa4, 0xc0, 0x04, 0xcc, 0x01,
+        0x80, 0x00, 0x02, 0x60, 0x04, 0x00, 0x00};
+    const Data continuation{
+        0x80, 0x16, 0xd3, 0x16, 0x00, 0x00, 0x15, 0x24, 0xc0, 0x04, 0x4c, 0x00,
+        0x00, 0x10, 0x0a, 0xce, 0x12, 0x08, 0x48, 0x42, 0x17};
+    for (bool change : {false, true}) {
+        auto part = continuation;
+        if (change) part[9] = 0x20; // L/R to Ls/Rs.
+        Decoder hfr;
+        hfr.set_allow_hfr(true);
+        const auto head = submit(hfr, start);
+        CHECK(head.error.empty() && hfr.assembling() && head.slots.empty());
+        const auto r = submit(hfr, part);
+        CHECK(r.error.empty() == !change && !r.error.starts_with("unsupported "));
+        CHECK(r.slots.empty() && r.pcm.empty());
+    }
+}
+
 #ifdef OOA_HAVE_AC4_AJOC
 void full_assignment() {
     // fixtures.ac4_adaptive.assigned_full(3, true, seq, bed_mask(8), 2)
@@ -630,6 +735,7 @@ void direct_lfe() {
 
 int main() try {
     direct_lfe();
+    direct_assignments();
     motion();
     precision();
     precision_boundaries();

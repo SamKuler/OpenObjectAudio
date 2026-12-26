@@ -26,6 +26,7 @@ _AC4_GROUPED_CHANNELS = 262144
 _AC4_BIND_WIDTH = 524288
 _AC4_BIND_ANCHORS = 1048576
 _AC4_DIRECT_LFE = 2097152
+_AC4_DIRECT_BIND_SLOTS = 8388608
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AC4_AJOC_BIND_SLOTS = 4194304
@@ -267,8 +268,9 @@ class Config(C.Structure):
             raise ValueError("direct_lfe requires direct_objects")
         if qin_order and ajoc != "adaptive_core":
             raise ValueError("qin_order requires ajoc='adaptive_core'")
-        if bind_slots and ajoc in (None, "core"):
-            raise ValueError("bind_slots requires adaptive Core or Full A-JOC")
+        bound = bind_oamd or ajoc not in (None, "core")
+        if bind_slots and not bound:
+            raise ValueError("bind_slots requires bound direct objects, adaptive Core or Full A-JOC")
         feature = "ac4_asf"
         if ajoc is not None:
             if not isinstance(ajoc, str):
@@ -298,6 +300,9 @@ class Config(C.Structure):
             if direct_qmf:
                 config.required_flags |= _AC4_DIRECT_QMF
                 feature = "ac4_direct_qmf"
+            if bind_slots:
+                library.require("ac4_direct_slots")
+                config.required_flags |= _AC4_DIRECT_BIND_SLOTS
         elif seven_channels:
             config.required_flags = _AC4_ASF_SEVEN_CHANNELS
             feature = "ac4_asf_seven_channels"
@@ -324,7 +329,6 @@ class Config(C.Structure):
                 raise ValueError("hfr requires grouped_channels, direct_objects or ajoc")
             library.require("ac4_hfr")
             config.required_flags |= _AC4_HFR
-        bound = bind_oamd or ajoc not in (None, "core")
         if bind_zones or bind_divergence or bind_width or bind_anchors:
             if not bound:
                 raise ValueError("spatial properties require bound direct or A-JOC objects")
@@ -365,6 +369,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     'adaptive_core' and the reconstructed rows in 'objects', 'wet' and 'adaptive'.
     With direct_objects=True, add direct_qmf=True for the same QMF clock
     as A-JOC, with or without separate OAMD (ABI 1.75).
+    For direct signals, combine bind_oamd=True and bind_slots=True to
+    identify beds, ISF and dynamic points in group declaration order
+    (ac4_direct_slots). A dedicated LFE still requires direct_lfe=True.
     Add direct_lfe=True (ABI 1.102) to accept an LFE in the first direct
     substream. With ac4_direct_substreams (ABI 1.103), any one substream
     may carry it. Such blocks report lfe_first with the LFE as signal 0.

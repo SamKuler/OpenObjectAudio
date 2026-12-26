@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ooa/bit_reader.hpp>
+#include <ooa/oamd.hpp>
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -36,7 +37,7 @@ struct OamdSchedule {
                                                                 unsigned frame_samples, bool iframe_global,
                                                                 bool bind_bed = false);
 
-// One non-alternative group of dynamic objects. The clock
+// One non-alternative object group. The clock
 // is the output PCM clock for this AU. Updates are ordered by sample,
 // then signal index. A global I-frame needs an update per object.
 class OamdState {
@@ -48,10 +49,12 @@ public:
     void set_bind_width(bool enabled) noexcept { bind_width_ = enabled; }
     void set_bind_anchors(bool enabled) noexcept { bind_anchors_ = enabled; }
     // lfe marks the coded position of an explicit LFE (b_lfe, no render
-    // fields). Updates keep the coded signal order.
+    // fields). Optional direct slots cover the complete group in this
+    // same order, before the host moves a dedicated LFE to signal 0.
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global,
-                                                   std::optional<unsigned> lfe = std::nullopt);
+                                                   std::optional<unsigned> lfe = std::nullopt,
+                                                   std::span<const OamdSlot> slots = {});
     // The optional LFE and any bed/ISF inputs precede first_dynamic.
     // Only the timing of this AU can be shared with the full reconstruction.
     [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,
@@ -69,7 +72,8 @@ private:
     enum class Source { separate, downmix, upmix };
     std::vector<ObjectUpdate> decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                            const OamdSchedule& schedule, Source source,
-                                           std::optional<unsigned> lfe, unsigned first_dynamic = 0);
+                                           std::optional<unsigned> lfe, unsigned first_dynamic,
+                                           std::span<const OamdSlot> slots = {});
     std::vector<ObjectUpdate> previous_;
     bool bind_zones_{};
     bool bind_divergence_{};

@@ -1514,7 +1514,7 @@ struct PcmExport {
 #ifdef OOA_HAVE_AC4_ASF
 // Edits can repeat or reorder the same source. Keep a range only where
 // the assignment changes or where the movie leaves a gap between writes.
-struct AjocAssignments {
+struct Ac4Assignments {
     struct Range {
         std::uint64_t end;
         std::vector<OamdSlot> slots;
@@ -1551,9 +1551,11 @@ struct AjocAssignments {
             for (std::size_t i = 0; i < range.slots.size(); ++i) {
                 if (i) out << ',';
                 const auto& slot = range.slots[i];
-                if (const auto* bed = std::get_if<OamdBedSlot>(&slot))
-                    out << R"({"kind":"bed","speaker":")" << names[static_cast<unsigned>(bed->speaker)] << R"("})";
-                else if (const auto* isf = std::get_if<OamdIsfSlot>(&slot))
+                if (const auto* bed = std::get_if<OamdBedSlot>(&slot)) {
+                    out << R"({"kind":"bed","speaker":")" << names[static_cast<unsigned>(bed->speaker)] << '"';
+                    if (bed->instance) out << R"(,"instance":)" << bed->instance;
+                    out << '}';
+                } else if (const auto* isf = std::get_if<OamdIsfSlot>(&slot))
                     out << R"({"kind":"isf","format":)" << isf->format
                         << R"(,"ring":")" << "MULZ"[static_cast<unsigned>(isf->ring)]
                         << R"(","number":)" << isf->number << '}';
@@ -1588,7 +1590,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         std::vector<OamdSlot> slots;
     };
     std::deque<Pending> pending;
-    AjocAssignments assignments;
+    Ac4Assignments assignments;
     const auto emit = [&](std::span<float> pcm) {
         sink.emit(pcm, decoder.channels(), [&](std::uint64_t first, std::uint64_t count) {
             assignments.record(first, count, pending.front().slots);
@@ -1601,7 +1603,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     std::optional<unsigned> first_id;
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset,
                              const ac4::Mp4Config* config = nullptr) {
-        const auto choice = config ? ac4::select_presentation(*config, info, index, id, bind_slots && reconstruct)
+        const auto choice = config ? ac4::select_presentation(*config, info, index, id, bind_slots && (direct || reconstruct))
                                    : ac4::select_presentation(info, index, id);
         if (!choice.error.empty()) fail(offset, choice.error);
         const ac4::AsfDecoder::Input input{info, data, choice.index, requested};
@@ -1619,7 +1621,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
             else if (adaptive_core) result = decoder.decode_ajoc_adaptive_core(input, qin, bind_slots);
             else if (reconstruct) result = decoder.decode_ajoc_objects(input, wet, adaptive, bind_slots);
 #endif
-            else if (direct) result = decoder.decode_objects(input, false, direct_qmf);
+            else if (direct) result = decoder.decode_objects(input, bind_slots, direct_qmf, bind_slots);
             else result = decoder.decode(input);
         } catch (const ac4::PcmOverflow& error) {
             fail(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding].offset : group_offset, error.message);
@@ -2369,8 +2371,8 @@ constexpr const char* usage =
     "    Pre-gain PCM. ac4-ajoc-core exports the static 5.0/5.1 downmix.\n"
 #ifdef OOA_HAVE_AC4_AJOC
     "    ac4-ajoc-adaptive-core exports downmix objects. Select -qin for four or more full-band tracks.\n"
-    "    [--assignment dynamic|declared] Use declared for A-JOC Core downmix or Full upmix slot ranges.\n"
 #endif
+    "    [--assignment dynamic|declared] Use declared for signal ranges in AC-4 object modes.\n"
     "ooa streams decode ac4-mix INPUT NEW.f32le [--mix main|associated|combined] [--associated-gain DB]\n"
     "    [--mix-switch AU:MODE[,AU:MODE...]] with the ac4-asf options. Part 2 main and associated\n"
     "    channel groups in the presentation layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
@@ -2793,7 +2795,8 @@ int ooa_streams_main(int argc, char** argv) {
             return 2;
         }
 #endif
-        if (asf && (format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" ||
+        if (asf && (format == "ac4-objects" || format == "ac4-objects-qmf" ||
+                    format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" ||
                     format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive") &&
             !bind_slots && std::string_view(argv[i]) == "--assignment") {
             const std::string_view mode(argv[i + 1]);

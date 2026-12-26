@@ -203,8 +203,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
     object mode with ajoc="objects", "wet", "adaptive" or "adaptive_core".
-    For A-JOC, bind_slots=True selects native bed and ISF routing for the
-    chosen output signals. ISF requires the corresponding matrix.
+    In either case, bind_slots=True selects native bed and ISF routing
+    for the chosen output signals. ISF requires the corresponding matrix.
     Enable bind_divergence on the reader for horizontal divergence and
     speaker zones, or bind_width for extent as well. With bind_anchors,
     screen placement precedes panning and disables snap for screen-anchored

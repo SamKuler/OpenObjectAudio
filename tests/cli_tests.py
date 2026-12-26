@@ -328,10 +328,12 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["features"]["mpegh_fd_bed_downmix"],
                       caps["abi_minor"] >= 108 and caps["features"]["mpegh_fd_bed"])
 
-    def test_ac4_ajoc_slot_capability(self):
+    def test_ac4_slot_capabilities(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
         self.assertIs(caps["features"]["ac4_ajoc_slots"],
                       caps["abi_minor"] >= 109 and caps["features"]["ac4_ajoc_adaptive_core"])
+        self.assertIs(caps["features"]["ac4_direct_slots"],
+                      caps["abi_minor"] >= 109 and caps["features"]["ac4_asf"])
 
     def test_mpegh_fdp_capability(self):
         # The JSON report and the C query agree with the OOA_MPEGH_FDP build option.

@@ -15,7 +15,7 @@ import ac4_rate_cli as rates
 import ac4_switch_cli as switching
 
 N = 2048
-CODES = {1: 1, 2: 2, 3: 3, 5: 4}  # Table 60 n_objects_code without LFE.
+CODES = {0: 0, 1: 1, 2: 2, 3: 3, 5: 4}  # Table 60 n_objects_code without LFE.
 
 
 def mono(word=None, index=13):
@@ -73,7 +73,7 @@ def index_bits(value):
 
 def group_frame(seq, lanes, *, independent=True, oamd=None, oamd_independent=None, slots=None,
                 index=13, rate=48000, compat=1, pres_independent=None, lfe=(), presentation=None,
-                metadata=None, dialnorm=96):
+                metadata=None, dialnorm=96, assignments=None):
     """lanes: (audio element, object count, b_audio_ndot) in declaration order.
 
     slots gives each lane's physical substream index. The presentation
@@ -105,18 +105,20 @@ def group_frame(seq, lanes, *, independent=True, oamd=None, oamd_independent=Non
     if 5 <= index <= 12:
         toc += [(0, 1)]
     toc += [(0, 10), (0, 1), (0, 3), (0, 2), (0, 1), (int(pres_independent), 1), (0, 2)]
-    toc += group_bits(lanes, slots, 1, oamd_independent, fs, lfe)
+    toc += group_bits(lanes, slots, 1, oamd_independent, fs, lfe, assignments)
     return packet(toc, payloads)
 
 
-def group_bits(lanes, slots, oamd_slot, oamd_independent, fs, lfe=()):
+def group_bits(lanes, slots, oamd_slot, oamd_independent, fs, lfe=(), assignments=None):
     # ac4_substream_group_info: present, no HSF, n_lf_substreams_minus2,
     # object coded, separate OAMD substream.
     toc = [(1, 1), (0, 1)]
-    toc += [(1, 1)] if len(lanes) == 1 else [(0, 1), (len(lanes) - 2, 2)]
+    toc += [(1, 1)] if len(lanes) == 1 else [(0, 1)] + index_bits(len(lanes) - 2)
     toc += [(0, 1), (1, 1), (int(oamd_independent), 1)] + index_bits(oamd_slot)
     for k, ((_, n, ndot), slot) in enumerate(zip(lanes, slots)):
-        toc += [(0, 1), (CODES[n], 3), (1, 1), (int(k in lfe), 1), (0, fs + 1), (int(ndot), 1)]
+        toc += [(0, 1), (CODES[n], 3)]
+        toc += [(1, 1), (int(k in lfe), 1)] if assignments is None else list(assignments[k])
+        toc += [(0, fs + 1), (int(ndot), 1)]
         toc += index_bits(slot)
     return toc + [(0, 1)]
 

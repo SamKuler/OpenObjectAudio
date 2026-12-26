@@ -49,6 +49,22 @@ def direct(count, seq, index, rate=48000, properties=None):
 class DirectQmfCli(AjocFile):
     kind = 'ac4-objects-qmf'
 
+    def test_declared_slots_across_delayed_splice(self):
+        from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC, ISF_CONTINUE, assigned, bed_mask, isf_config
+
+        # At 120 fps the prior two AUs are pending at the splice.
+        groups = ((isf_config(0), ISF_CONTINUE), (bed_mask(9), BED_CONTINUE))
+        raw = b''.join(assigned(i, (2, 2), g, index=12) for g in groups for i in range(2))
+        dynamic = b''.join(assigned(i, (2, 2), (DYNAMIC, DYNAMIC), index=12) for i in range(2))
+        self.run_file(raw, reject=True)
+        report, pcm = self.run_file(raw, '--assignment', 'declared', '--preroll', '1')
+        self.assertEqual(pcm, (self.run_file(dynamic)[1]*2)[400*16:])
+        ring = [dict(kind='isf', format=0, ring=r, number=n)
+                for r, n in (('M', 1), ('M', 2), ('M', 3), ('U', 1))]
+        bed = [dict(kind='bed', speaker=s) for s in ('L', 'R', 'Ls', 'Rs')]
+        self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=400, slots=ring),
+                                                dict(first_frame=400, frames=800, slots=bed)])
+
     def test_synthesis(self):
         for count, index in ((1, 13), (5, 11)):
             units = [direct(count, i, index) for i in range(3)]

@@ -50,6 +50,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 - `-DOOA_EXPECT_DTS_LBR=ON` 让 `ooa.installed_dts_express` 用安装的 C11 头文件和库验证 ABI 1.24 的节目选择。用自写立体声与 5.1 逐样本核对分块读取、快照和预卷。`OFF` 验证能力查询与创建结果。
 - `-DOOA_EXPECT_DTS_ACE=ON` 或 `OFF` 让 `ooa.installed_dts_ace` 用安装的 ABI 1.23 头文件与库校验原生 ACE 的能力查询和读取器配置。此项独立于 DTS Core、DCA 与测试素材生成器。
 - ABI 1.108 起，启用 MPEG-H FD 的 SDK 在 `OOA_EXPECTED_FEATURES` 中追加 `mpegh_fd_bed_downmix`。设置 `-DOOA_EXPECT_MPEGH_FD=ON` 后，[C11 宿主](../mpegh_host.c)以零标志查询 `OOA_CAP_MPEGH_FD_BED_DOWNMIX`，用 `OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX` 和目标 CICP 布局 `downmix_layout=2` 验证 5.1 声床下混后的立体声 PCM 与扬声器身份。[Python 宿主](../mpegh_host.py)用六路余弦信号和已知矩阵计算参考值，逐样本核对输出，并验证裁剪、重置和预卷。
+- ABI 1.109 起，在 `OOA_EXPECTED_FEATURES` 中给 ASF 构建追加 `ac4_direct_slots`，启用 A-JOC 对象重构时再追加 `ac4_ajoc_slots`。[直接对象宿主](../ac4_objects_host.py)用 `direct_objects=True, bind_oamd=True, bind_slots=True` 读取信号身份。[播放测试](../ac4_playback.py)按块步长核对节目切换。床的静态增益另需原生 OAMD 渲染，ISF 还需对应的矩阵。
 - ABI 1.102 起，`ac4_direct_lfe` 核对[直接对象 LFE](../ac4_direct_lfe.py)的信号顺序、绑定和渲染。ABI 1.103 起，`ac4_direct_substreams` 核对[同组多子流](../ac4_direct_substreams.py)的信号与元数据，含后置 LFE。
 - ABI 1.90 起，`ac4_oamd_width` 验证[对象宽度、分区、切换和重置](../ac4_width.py)。常规 SDK 使用[码本测试](../mpegh_codebook.py)核对缺表诊断与恢复。
 - ABI 1.91 起，`ac4_oamd_anchors` 验证[屏幕锚定、距离和节目切换](../ac4_anchors.py)。常规 SDK 关闭方向表及依赖它的空间预测。

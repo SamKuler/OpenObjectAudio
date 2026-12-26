@@ -38,7 +38,7 @@ public:
         std::vector<ObjectUpdate> updates{}; // Same AU as input, when OAMD binding is enabled.
         bool oamd_error{};
         unsigned decorrelators{}; // Declared in this input AU before QMF lookahead.
-        std::vector<OamdSlot> slots{}; // Bound A-JOC, per signal of this input AU, even without updates.
+        std::vector<OamdSlot> slots{}; // Bound assignments, per signal of this input AU, even without updates.
     };
 
     void set_allow_hfr(bool enabled) noexcept { allow_hfr_ = enabled; }
@@ -84,13 +84,12 @@ public:
         group_ = position;
         shape_ = Ac4Audio{.channel_mode = mode, .channel_count = channels};
     }
-    // Part 2 direct dynamic objects. One group can carry several audio
-    // substreams; only the first may carry an explicit LFE (§6.2.3.2).
-    // channels() counts object signals in element output order, substreams
-    // in declaration order, a substream's LFE before its element. channel_mode()
-    // is UINT32_MAX, or object_lfe_first when signal 0 is that LFE.
+    // Direct objects in substream declaration order. With bound OAMD,
+    // bind_slots also accepts explicit beds and ISF. A single dynamic
+    // substream's optional LFE moves to output 0 (object_lfe_first).
     // Select the IMDCT or shared object QMF clock for the whole stream.
-    [[nodiscard]] Result decode_objects(const Input& input, bool bind_oamd = false, bool direct_qmf = false);
+    [[nodiscard]] Result decode_objects(const Input& input, bool bind_oamd = false, bool direct_qmf = false,
+                                        bool bind_slots = false);
     // Part 2 static downmix only. The 5.X output is channel-based.
     [[nodiscard]] Result decode_ajoc_core(const Input& input);
     static constexpr unsigned max_fullband_objects = 17; // Direct or reconstructed, plus optional LFE.
@@ -146,9 +145,10 @@ private:
         // physical slot, so a slot change inside a unit is refused.
         std::vector<Ac4Assembler> audio;
     };
-    Result submit(const Input& input, const Ac4Group& group, Output output);
+    Result submit(const Input& input, const Ac4Group& group, Output output,
+                  std::span<const OamdSlot> direct_slots = {});
     Result decode_audio(const Ac4Frame& transport, const Ac4Presentation& program,
-                        const Ac4Group& group, Output output, Payload data);
+                        const Ac4Group& group, Output output, Payload data, std::span<const OamdSlot> direct_slots);
     std::optional<Fragments> fragments_;
     struct Lane {
         std::optional<unsigned> substream;
@@ -176,11 +176,11 @@ private:
     std::vector<ToolConfig> lane_configs_;
     std::vector<unsigned> widths_; // Objects per substream, fixed per stream.
     std::optional<unsigned> lfe_;  // Coded position of a direct LFE, fixed per stream.
+    std::vector<OamdSlot> bound_slots_; // Coded identities for one continuous segment.
     OamdState oamd_;
     std::optional<Resampler> resampler_;
 #ifdef OOA_HAVE_AC4_AJOC
     OamdState downmix_oamd_;
-    std::vector<OamdSlot> bound_slots_; // Fixed for one continuous QMF segment.
     AjocState matrix_;
     std::optional<AjocQmf> qmf_;
     unsigned dialogue_objects_{};

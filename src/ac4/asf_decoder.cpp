@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "asf_decoder.hpp"
 #include "asf.hpp"
+#include "direct_slots.hpp"
 #include "pcm.hpp"
 #include "../oamd_slots.hpp"
 
@@ -29,13 +30,13 @@ AsfDecoder::Result check_grouped(const AsfDecoder::Input& input, bool allow_hfr,
     return {};
 }
 
-// Part 2 §6.2.1 (ac4_substream_group_info) lets a group of direct dynamic
+// Part 2 §6.2.1 (ac4_substream_group_info) lets a group of direct
 // objects span several audio substreams. Their objects follow the
 // declaration order (§6.3.9.5). An explicit LFE (§6.2.3.2) is the first
 // object of its substream, in any substream of the group. The output
 // moves the group's only LFE to signal 0 (lfe_position). Fragmented
 // transmission (§5.1.3) cuts each substream separately.
-AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& group) {
+AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& group, bool bind_slots) {
     if (group.audio.size() == 1) return {};
     const auto& first = group.audio.front();
     // Sharing across presentations is valid. Within this group each
@@ -43,7 +44,7 @@ AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& g
     std::vector<bool> seen(input.info.substreams.size());
     for (std::size_t k = 0; k < group.audio.size(); ++k) {
         const auto& a = group.audio[k];
-        if (a.ajoc || !a.dynamic_objects)
+        if (a.ajoc || a.channel_mode || (!a.dynamic_objects && !bind_slots))
             return {"unsupported AC-4 group (requires direct dynamic objects in every substream)"};
         if (!a.object_count) return {"unsupported AC-4 direct object count"};
         const auto slot = *a.substream_index;
@@ -218,15 +219,14 @@ AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, boo
     return submit(input, group, Output::channels);
 }
 
-AsfDecoder::Result AsfDecoder::decode_objects(const Input& input, bool bind_oamd, bool direct_qmf) {
-    if (direct_qmf) {
-#ifdef OOA_HAVE_AC4_AJOC
-        return decode_part2(input, bind_oamd ? Output::bound_qmf : Output::signals_qmf);
-#else
-        return {"unsupported AC-4 direct object QMF output"};
+AsfDecoder::Result AsfDecoder::decode_objects(const Input& input, bool bind_oamd, bool direct_qmf, bool bind_slots) {
+    if (bind_slots && !bind_oamd) return {"unsupported AC-4 direct assignments without OAMD binding"};
+#ifndef OOA_HAVE_AC4_AJOC
+    if (direct_qmf) return {"unsupported AC-4 direct object QMF output"};
 #endif
-    }
-    return decode_part2(input, bind_oamd ? Output::bound : Output::signals);
+    const auto output = direct_qmf ? (bind_oamd ? Output::bound_qmf : Output::signals_qmf)
+                                   : (bind_oamd ? Output::bound : Output::signals);
+    return decode_part2(input, output, false, false, bind_slots);
 }
 
 AsfDecoder::Result AsfDecoder::decode_ajoc_core(const Input& input) {
@@ -252,7 +252,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     if (group_) return {"unsupported AC-4 object output for a selected substream group"};
     if (auto result = check_grouped(input, allow_hfr_, direct); !result.error.empty()) return result;
     const auto& group = info.groups[program.groups.front()];
-    if (auto result = check_lanes(input, group); !result.error.empty()) return result;
+    if (auto result = check_lanes(input, group, bind_slots); !result.error.empty()) return result;
     substream_groups_ = 1;
     const auto& audio = group.audio.front();
     const bool ajoc = output == Output::ajoc_core || reconstructs(output);
@@ -270,7 +270,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     } else if (ajoc && !audio.ajoc_static_downmix) {
         return {"unsupported AC-4 coding (requires static A-JOC downmix)"};
     }
-    if (!ajoc && !audio.dynamic_objects)
+    if (!ajoc && (audio.ajoc || audio.channel_mode || (!audio.dynamic_objects && !bind_slots)))
         return {"unsupported AC-4 object coding (requires direct dynamic objects)"};
     const auto lfe = ajoc ? std::optional<unsigned>{} : lfe_position(group);
     if (lfe && !allow_direct_lfe_)
@@ -304,8 +304,14 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     // OAMD signals its own random-access points.
     if (binds_direct(output) && !group.oamd_substream)
         return {.error = "unsupported AC-4 object binding without an OAMD substream", .oamd_error = true};
+    if (!bind_slots) return submit(input, group, output);
+
+    std::vector<OamdSlot> slots;
+    if (direct) {
+        if (const auto error = direct_slots(group, slots); !error.empty()) return {error};
+    }
 #ifdef OOA_HAVE_AC4_AJOC
-    if (bind_slots) {
+    else {
         const bool full = reconstructs(output);
         const auto& assignment = full ? audio.ajoc_upmix_assignment : audio.ajoc_downmix_assignment;
         const bool dynamic_only = full ? audio.ajoc_dynamic_only : audio.ajoc_downmix_dynamic_only;
@@ -313,23 +319,28 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
             return {"unsupported AC-4 A-JOC object assignment"};
         if (assignment.is_bed() && audio.ajoc_distribute_bed)
             return {.error = "unsupported AC-4 A-JOC bed distribution", .oamd_error = true};
-        auto slots = ajoc_slots(assignment, full ? audio.object_count : audio.ajoc_downmix_count, audio.lfe);
-        // The assembler tracks shared payload syntax. The selected
-        // presentation also owns the labels, even at the same width.
-        if (slots != bound_slots_) {
-            if (fragments_) return {"AC-4 A-JOC assignment changed during assembly"};
-            if (rate_ && info.frame.sequence_counter) return {"unsupported AC-4 A-JOC assignment change"};
-            bound_slots_ = slots;
-        }
-        auto result = submit(input, group, output);
-        if (result.error.empty() && !fragments_) result.slots = std::move(slots);
-        return result;
+        slots = ajoc_slots(assignment, full ? audio.object_count : audio.ajoc_downmix_count, audio.lfe);
     }
 #endif
-    return submit(input, group, output);
+    // Compare the selected presentation's coded identities before moving
+    // its LFE. In a fragmented unit the payload syntax alone is insufficient.
+    if (slots != bound_slots_) {
+        if (fragments_) return {direct ? "AC-4 direct assignment changed during assembly"sv
+                                       : "AC-4 A-JOC assignment changed during assembly"sv};
+        if (rate_ && info.frame.sequence_counter)
+            return {direct ? "unsupported AC-4 direct assignment change"sv : "unsupported AC-4 A-JOC assignment change"sv};
+        bound_slots_ = slots;
+    }
+    auto result = submit(input, group, output, slots);
+    if (result.error.empty() && !fragments_) {
+        if (lfe && *lfe) std::rotate(slots.begin(), slots.begin() + *lfe, slots.begin() + *lfe + 1);
+        result.slots = std::move(slots);
+    }
+    return result;
 }
 
-AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group, Output output) {
+AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group, Output output,
+                                      std::span<const OamdSlot> slots) {
     const auto& info = input.info;
     if (auto result = check_independence(input); !result.error.empty()) return result;
     const auto bytes = input.bytes;
@@ -401,7 +412,7 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
                                      bytes.subspan(end, sub.byte_offset + sub.byte_count - end)});
             payload.size_present = payload.size_present && sub.size_present;
         }
-        return decode_audio(info.frame, program, group, output, std::move(payload));
+        return decode_audio(info.frame, program, group, output, std::move(payload), slots);
     }
 
     // Part 2 §5.1.3 and Table 50. The presentation belongs to the
@@ -453,13 +464,14 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
         payload.lanes.push_back({body.subspan(packet.audio_offset, packet.audio_bytes),
                                  body.subspan(packet.audio_offset + packet.audio_bytes)});
     }
-    auto result = decode_audio(first.frame, first.program, first.group, output, std::move(payload));
+    auto result = decode_audio(first.frame, first.program, first.group, output, std::move(payload), slots);
     fragments_.reset();
     return result;
 }
 
 AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4Presentation& program,
-                                            const Ac4Group& group, Output output, Payload data) {
+                                            const Ac4Group& group, Output output, Payload data,
+                                            std::span<const OamdSlot> slots) {
     // Use the codec index for ASF and QMF. SNF uses the first TOC's
     // counter, while §5.11 clocks each transmission independently.
     auto frame = transport;
@@ -581,7 +593,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             // non-dynamic object. Gain prediction follows that order, so
             // relabel only after decoding (§§6.2.8.4, 6.3.9.5).
             result.updates = oamd_.decode(data.oamd, count, group.oamd_independent,
-                                          interval.samples, frame.iframe_global, lfe);
+                                          interval.samples, frame.iframe_global, lfe, slots);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }

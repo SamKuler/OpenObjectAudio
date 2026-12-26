@@ -10,6 +10,76 @@ from ac4_surround_cli import frame as channel_frame
 
 
 class DirectObjectsHost(unittest.TestCase):
+    def test_direct_assignments_and_lfe(self):
+        caps = library.capabilities()
+        if not caps.get('ac4_direct_slots'):
+            self.skipTest('requires direct assignments')
+        from dataclasses import replace
+        from fixtures.ac4_direct import DYNAMIC, DYNAMIC_LFE, assigned, bed_code, bed_mask
+
+        # Physical payload order differs from the group declarations.
+        # Move the final lane's LFE to 0, preserving both dynamic ordinals.
+        counts = (1, 2, 1)
+
+        def units(middle):
+            return [assigned(i, counts, (DYNAMIC, middle, DYNAMIC_LFE), slots=(4, 2, 3)) for i in range(3)]
+
+        bed, dynamic = units(bed_code(0)), units(DYNAMIC)
+        direct = dict(direct_objects=True, bind_oamd=True)
+        for options in (dict(direct_lfe=True), dict(bind_slots=True)):
+            with library.ac4_reader(**direct, **options) as reader:
+                with self.assertRaises(ooa.Error) as failure:
+                    reader.push(bed[0])
+                self.assertEqual(failure.exception.status_name, 'unsupported')
+        for qmf in ((False, True) if caps['ac4_direct_qmf'] else (False,)):
+            options = dict(**direct, direct_lfe=True, direct_qmf=qmf)
+            with library.ac4_reader(**options) as reader:
+                original = list(reader.decode(dynamic))
+            with library.ac4_reader(**options, bind_slots=True) as reader:
+                raw = b''.join(bed)
+                blocks = list(reader.decode(raw[i:i+7] for i in range(0, len(raw), 7)))
+                reader.reset(epoch=0)
+                restored = list(reader.decode(dynamic))
+            self.assertEqual([replace(b, slots=()) for b in restored], original)
+            self.assertEqual([b.pcm for b in blocks], [b.pcm for b in original])
+            self.assertEqual(len(blocks), 3)
+            for block in blocks:
+                self.assertEqual([s.kind for s in block.slots], [2, 4, 2, 2, 4])
+                self.assertEqual([s.bed_role for s in block.slots if s.kind == 2], [3, 0, 1])
+                self.assertEqual([s.dynamic_ordinal for s in block.slots if s.kind == 4], [0, 1])
+                self.assertEqual([(u.signal_index, round(u.x*62)) for u in block.object_updates
+                                  if u.signal_index in (1, 4)], [(1, 45), (4, 44)])
+                quiet = 10**(-6/20)
+                self.assertEqual([u.gain for u in block.object_updates], [quiet, 1, quiet, 1, 1])
+        # Static LFE and LFE2 bits cannot be substituted for b_lfe.
+        for role in (3, 16):
+            unit = assigned(0, (1,), (bed_mask(1 << role, standard=False),))
+            with library.ac4_reader(**direct, direct_lfe=True, bind_slots=True) as reader:
+                with self.assertRaises(ooa.Error) as failure:
+                    reader.push(unit)
+                self.assertEqual(failure.exception.status_name, 'unsupported')
+
+    def test_split_direct_assignment_and_splice(self):
+        if not library.capabilities().get('ac4_direct_slots'):
+            self.skipTest('requires direct assignments')
+        from fixtures.ac4_direct import BED_CONTINUE, ISF_CONTINUE, assigned, bed_mask, isf_config
+        # The same four PCM signals change labels at a counter-zero splice.
+        # Each assignment spans two substreams, each audio frame four AUs.
+        groups = ((bed_mask(9), BED_CONTINUE), (isf_config(0), ISF_CONTINUE))
+        whole = [assigned(i, (2, 2), group, index=4) for group in groups for i in range(2)]
+        parts = [p for group in groups for i in range(2)
+                 for p in assigned(i, (2, 2), group, slots=(3, 2), index=12, fraction=4)]
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True, hfr=True) as reader:
+            reference = list(reader.decode(whole))
+            reader.reset()
+            split = list(reader.decode(parts))
+        self.assertEqual((len(reference), len(split)), (4, 4))
+        self.assertEqual([s.bed_role for s in split[1].slots], [0, 1, 4, 5])
+        self.assertEqual([(s.isf_ring, s.isf_number) for s in split[2].slots],
+                         [(0, 1), (0, 2), (0, 3), (1, 1)])
+        for a, b in zip(reference, split):
+            self.assertEqual((a.slots, a.pcm, a.object_updates), (b.slots, b.pcm, b.object_updates))
+
     def test_exclusive_opt_in(self):
         with self.assertRaises(TypeError):
             library.ac4_reader(direct_objects=1)
@@ -17,6 +87,13 @@ class DirectObjectsHost(unittest.TestCase):
             library.ac4_reader(direct_objects=True, bind_oamd=1)
         with self.assertRaises(ValueError):
             library.ac4_reader(bind_oamd=True)
+        if 'ac4_direct_slots' in ooa.FEATURES:
+            with self.assertRaises(ValueError):
+                library.ac4_reader(direct_objects=True, bind_slots=True)
+            if not library.capabilities()['ac4_direct_slots']:
+                with self.assertRaises(ooa.CapabilityError) as failure:
+                    library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)
+                self.assertEqual(failure.exception.feature, 'ac4_direct_slots')
         for option in ('multichannel', 'seven_channels'):
             with self.assertRaises(ValueError):
                 library.ac4_reader(direct_objects=True, **{option: True})

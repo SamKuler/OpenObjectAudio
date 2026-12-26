@@ -65,15 +65,20 @@ def channels(seq, *, version=0, ids=(0, 7), order=(0, 1), independent=True, ster
 
 
 def multiplex(seq, index, sources, *, ids=(0, 7), order=(0, 1), fractions=(1, 1),
-              physical=None, shared=False, enabled=(None, None)):
+              physical=None, shared=False, shared_audio=False, enabled=(None, None)):
     """Combine two ac4_hfr._source tuples, optionally sharing the first audio and OAMD group.
 
     order lists the source indices in presentation order. physical lists the
     flattened payload indices in transmission order, including empty fragments.
     An enabled entry of None omits the presentation filter.
+    shared_audio retains two groups and separate OAMD with one physical audio payload.
     """
     first, second = (s[-1] for s in sources)
-    parts = [*first, *(second[:1] if shared else second)]
+    if shared_audio:
+        assert not shared and first[-1] == second[-1]
+        parts = [*first, *second[:-1]]
+    else:
+        parts = [*first, *(second[:1] if shared else second)]
     if physical is None:
         physical = tuple(range(len(parts)))
 
@@ -104,7 +109,8 @@ def multiplex(seq, index, sources, *, ids=(0, 7), order=(0, 1), fractions=(1, 1)
         toc += [(0b1010, 4), (external, 1)]
         if external:
             toc += [(oamd, 1)] + substream(offset + 1)
-        toc += [descriptor, (audio, 1)] + substream(offset + len(payloads) - 1) + [(0, 1)]
+        audio_index = len(first)-1 if shared_audio else offset + len(payloads) - 1
+        toc += [descriptor, (audio, 1)] + substream(audio_index) + [(0, 1)]
     return _packet(toc, [parts[i] for i in physical])
 
 

@@ -39,7 +39,7 @@ def default_cuts(payload, fraction, role):
 
 
 def transmissions(seq, lanes, index, fraction, *, independent, oamd, oamd_independent, slots=None,
-                  cuts=None, next_seq=None, compat=1, lfe=()):
+                  cuts=None, next_seq=None, compat=1, lfe=(), assignments=None):
     """F AC40 frames carrying one coded frame of a direct object group.
 
     lanes: (audio element, object count, b_audio_ndot) in declaration order.
@@ -72,7 +72,7 @@ def transmissions(seq, lanes, index, fraction, *, independent, oamd, oamd_indepe
                 toc += [(int(fraction == 4), 1)]
         toc += [(0, 10), (0, 1), (0, 3), (0, 2), (0, 1), (int(first and independent), 1), (0, 2)]
         toc += d.group_bits([(a, n, first and ndot) for a, n, ndot in lanes], slots, 1,
-                            first and oamd_independent, 1, lfe)
+                            first and oamd_independent, 1, lfe, assignments)
         frames.append(d.packet(toc, [p[phase] for p in pieces]))
         seq = next_seq if first and next_seq is not None else seq % 1020 + 1
     return tuple(frames)
