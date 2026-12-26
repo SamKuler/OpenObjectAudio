@@ -525,6 +525,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
+ABI 1.117 的 `library.can_decode_mpegh_oam_groups()` 对应 `capability_report()["mpegh_fd_oam_groups"]`。`objects=True` 可接收[多组 OAM](formats/mpegh-main.md#多对象组)。各组按自己的周期更新，`signal_index` 与整帧 PCM 槽号一致。
+
 ABI 1.115 的 `library.can_decode_mpegh_oam_priority()` 对应 `capability_report()["mpegh_fd_oam_priority"]`。`objects=True` 读取带[动态优先级](formats/mpegh-main.md#低延迟对象元数据)的信号，保留全部对象、轨迹和增益。
 
 ABI 1.113 起可分别查询两种输入。`library.can_decode_mpegh_bed_22_2_indexed()` 对应 `capability_report()` 中的 `mpegh_fd_bed_22_2_indexed`。使用 `bed=True` 时，完整的 22.2 索引列表按信号顺序输出，索引 26、36 始终对应 `lfe`、`lfe2`，即使 36 排在前面。
@@ -1552,7 +1554,7 @@ with library.adm_reader("field.wav") as reader, library.renderer(
 
 ### HOA 分量
 
-每个 `kind == "hoa"` 的场景元素带有 `hoa_normalization`。用 `zip(element.signal_ids, element.hoa_components)` 逐项取得信号 ID 及分量的 `order`、`degree`、`acn`。`reader.current_metadata.bindings` 按槽位保留来源，多个槽可以共享 `element_id`。见[静态 HOA 输入范围](formats/adm-bw64.md#静态-hoa-声场)。
+每个 `kind == "hoa"` 的场景元素带有 `hoa_normalization`。用 `zip(element.signal_ids, element.hoa_components)` 逐项取得信号 ID 及分量的 `order`、`degree`、`acn` 和线性幅值 `gain`。`HoaComponent.gain` 默认为 1，0 表示分量输入静音。ABI 1.117 在近场滤波之前应用分量增益。向较早的核心传递非单位增益会抛出 `ooa.CapabilityError("hoa_component_gain")`。`reader.current_metadata.bindings` 按槽位保留来源，多个槽可以共享 `element_id`。见[静态 HOA 输入范围](formats/adm-bw64.md#静态-hoa-声场)。
 
 ### BXML 与 SXML 文件
 

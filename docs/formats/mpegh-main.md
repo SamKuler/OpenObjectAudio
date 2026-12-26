@@ -408,6 +408,10 @@ ABI 1.117 起，使用 `OOA_CAP_MPEGH_FD_OBJECTS` 和查询标志 `OOA_MPEGH_FD_
 
 **双声道参考**。在 macOS arm64 上，取 `grouped()` 与 `grouped(bed=True)` 的两个 AU 各连续送入三次，以 MHAS 输入未改动的 mpeghdec `4448b69`，输出 CICP 2。每例均返回 6,144 帧，差错掩盖计数为零。OOA 的立体声输出与该参考的最大绝对差分别为 5.76×10⁻⁶ 和 5.98×10⁻⁵。
 
+**仰角与立体声下混**。前方点对象的高度分配取决于渲染器。在方位角和仰角各为 +30° 时，OOA 的 5.1.4 场景把信号送到左上前方，立体声则折到同方位的左声道，增益为 `(1, 0)`。同版 mpeghdec 将天顶信号等量折入左右声道，归一化后约为 `(0.96045, 0.27844)`。
+
+分别取 −30°、−15°、0°、15°、30° 的方位角和仰角，逐个激励单组、双组首路和双组次路。75 组共 460,800 帧，干声对独立余弦参考最大绝对误差 3.65×10⁻⁹。两种下混的 PCM 峰值差为 0.018798。切换分组、裸 AU 与 MHAS 或用 MAE 恢复同一目标位置，OOA 输出逐样本一致。[高度声道测试](../../tests/mpegh_oam_render.py)把第二组单独送到左右上前方，按干声与移动进度核对两路高度声道及折入立体声的分量。
+
 同版参考使用 `setMhaConfig` 读裸 AU 时，单独声床为静音，混合节目只保留对象。[带外配置回调](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_lib.cpp#L249-L268)缺少 [MHAS 路径的末子流标志](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_lib.cpp#L1306-L1313)。该标志控制[声床转换器初始化](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L884-L901)，未打开时[处理函数直接返回成功](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_formatConverterLib.cpp#L548-L562)。独立诊断构建仅在单流带外配置回调补上 `AC_CM_LAST_SUBSTREAM`，声床、纯对象、混合节目的裸 AU 输出均与原版 MHAS 逐样本相同。上述差异限于这套参考实现。
 
 ### 相依帧复用

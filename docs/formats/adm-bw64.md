@@ -162,8 +162,9 @@ ABI 1.57 将分段编码作为 OOA 扩展。输入选择沿用 [BS.2127-1 §5.2.
 
 - 支持 common definitions 与自定义 pack。分量由 `order` 和 `degree` 定位，ACN 为 `n(n+1)+m`。物理轨号、CHNA 行序与分量顺序相互独立。
 - 每个有效快照中，每个 HOA 声道提供一个静态块。组内各分量的精确时间区间和归一化须一致，同一组内的阶与度组合唯一。按实际 pack 路径读取继承参数，显式声明须相容。SN3D 为默认值，SN3D 与 N3D 最高 31 阶，FuMa 最高 3 阶。
-- 当前要求每个分量有效增益为 1、`screenRef` 为 0。`nfcRefDist` 可在 pack 或块上声明，沿路径与组内须一致。非零值要求渲染时提供[播放半径](../rendering.md#hoa-近场补偿)。方程、频率处理和同一快照内的多块变化返回 `unsupported`。相邻 S-ADM 完整快照可以各自声明新的块。`intermediate` 通过 `extended` 追加分量块时，只有先前的块对所有使用者都已结束，且两块互不重叠，才会移除旧块。
-- `OOA_HOA` 元素沿用通用场景 API。`max_frame_metadata_bytes` 计入每帧展开的 HOA 分量。`inspect` 输出 `hoa_normalization` 和 `hoa_components`。具有 `OOA_CAP_SCENE_RENDER` 的构建可按[场景渲染合同](../rendering.md)生成扬声器 PCM。
+- `screenRef` 须为 0。`nfcRefDist` 可在 pack 或块上声明，沿路径与组内须一致。非零值要求渲染时提供[播放半径](../rendering.md#hoa-近场补偿)。方程、频率处理和同一快照内的多块变化返回 `unsupported`。相邻 S-ADM 完整快照可以各自声明新的块。`intermediate` 通过 `extended` 追加分量块时，只有先前的块对所有使用者都已结束，且两块互不重叠，才会移除旧块。
+- 分量增益等于[对象路径](#对象交互)上的有效增益乘以块增益。静音将分量输入置零。共享轨道的场景实例可分别调节，原始 PCM 和 AllRAD 归一化保持不变。增益在近场补偿之前应用，快照只改变增益时延续滤波器历史。
+- `OOA_HOA` 元素沿用通用场景 API。`max_frame_metadata_bytes` 计入每帧展开的 HOA 分量。`inspect` 输出 `hoa_normalization` 和 `hoa_components`。任一分量增益偏离 1 时，该元素的每个分量均附带 `gain`。具有 `OOA_CAP_SCENE_RENDER` 的构建可按[场景渲染合同](../rendering.md)生成扬声器 PCM。
 
 `ooa inspect` 报告 `nfc_ref_dist`。渲染时用 `--hoa-playback-distance` 指定实际或虚拟扬声器的半径，单位为米。`ooa capabilities` 中的 `adm_matrix`、`adm_matrix_timing`、`hoa_nfc`、`hoa_nfc_binaural` 分别对应矩阵读取、矩阵时序、扬声器及双耳近场转换。
 
@@ -194,9 +195,33 @@ Objects 按 [BS.2076-3 §5.6.5](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-RE
 2. 当对象 `interact="1"`、生效的交互设置 `positionInteract="1"` 且该轴的 `positionInteractionRange` 同时给出 min 和 max 时，将初值限制在这两个界限之间。其他轴沿用各自初值。
 3. OOA 对嵌套对象按所选路径逐级累加偏移，再加到块位置上。距离下限为 0，方位角按整周折回 −180°…180°。有效偏移非零时，路径下的每个块都须为同一坐标系的 Objects。跨坐标系、DirectSpeakers、Matrix、HOA 和偏移后仰角超出 ±90° 时返回 `unsupported`。
 
-场景帧交付偏移后的运动端点，原始块位置保留在 XML 中。S-ADM 按当前快照给渐变两端施加一次偏移，包括从上一帧继承的前驱。接口当前只消费元数据给出的初值，宿主运行时调节偏移属于后续范围。
+场景帧交付偏移后的运动端点，原始块位置保留在 XML 中。S-ADM 按当前快照给渐变两端施加一次偏移，包括从上一帧继承的前驱。
 
 [BW64 用例](../../tests/adm_reader_tests.cpp)中，同一物理轨经两条 content 路径呈现。原方位为 10°，偏移范围为 −40°…20°。对象的 −60° 经限制后指向右前方 −30°，另一条路径的 AVS 给出 50°，经限制后指向左前方 30°。5.1 输出分别为原幅度和半幅度。[SXML 用例](../../tests/adm_sxml_file.py)对同一轨道在完整帧、增量帧和下一完整帧之间跳转，核对 2、6、8、10 路扬声器上的 PCM。
+
+## 对象交互
+
+宿主按 `audioObjectID` 和参数给出目标值。读取器先选择节目、互补对象和 `alternativeValueSet`，再按路径解析创作者的交互权限和范围。参数含义见 [ITU-R BS.2076-3 表 A1-30、条款 12–13](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=70)。
+
+```cpp
+ooa::AdmReaderOptions options;
+options.object_controls["AO_1003"] = {
+    {ooa::AdmParameter::gain, 0.75},
+    {ooa::AdmParameter::azimuth, 15.0}
+};
+```
+
+| 参数 | 宿主值 | 生效条件 |
+| --- | --- | --- |
+| `gain` | 非负线性倍率，替换该级初始增益 | 允许增益交互，按可用上下限裁剪 |
+| `mute` | 1 静音，0 解除该级静音 | `onOffInteract=1` |
+| `azimuth`、`elevation`、`distance` 或 `x`、`y`、`z` | 相对块位置的偏移，角度用度，其他用归一化坐标 | 允许位置交互，非零偏移与 Objects 块坐标系一致 |
+
+`interact=1` 开启交互。省略 `audioObjectInteraction` 时，OOA 允许增益和位置调节。存在该元素时，按其开关授权。只要给出了任意位置范围，就只开放同时声明上下限的轴。AVS 的交互元素整组替换对象的权限与范围，初始偏移则逐轴覆盖。
+
+同一对象出现在两条路径时，输入值共用，各自按有效范围裁剪。例如请求 15°，两条路径上限分别是 10° 和 20°，最终偏移为 10° 和 15°。沿路径逐级相乘增益、累加偏移。`interactions` 保存各级合成前的值，以生效的 AVS ID 或对象 ID 为键。
+
+文件打开时检查所选呈现。SXML 的每项设置须在至少一个快照中获准，后续跳转复用该快照的范围。实时 S-ADM 通过 `set_object_controls` 替换整组设置，下一次接收元数据时按当前权限应用。已接收的帧保留原设置。详见 [C 接口](../HOST_API.md#adm-对象交互)。
 
 ## 时间与增益
 
