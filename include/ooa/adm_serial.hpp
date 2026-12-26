@@ -190,7 +190,7 @@ private:
 // first PCM sample.
 struct AdmSerialFragment {
     std::uint64_t sequence{};  // Modulo 2^sequence_bits.
-    std::uint64_t timestamp{}; // Samples at sample_rate, modulo 2^timestamp_bits.
+    std::uint64_t timestamp{}; // Media ticks (PCM samples by default), modulo 2^timestamp_bits.
     std::int64_t arrival{};    // Receive time in samples at sample_rate, non-decreasing.
     bool first{}, last{};
     std::string_view payload;  // Copied.
@@ -210,6 +210,15 @@ struct AdmSerialReceiverOptions {
     // many bytes. Zero selects max_axml_bytes, which also bounds a document.
     std::size_t max_pending_bytes{};
     AdmReaderLimits limits;
+};
+
+// One simultaneous reading of the transport timestamp and the PCM clock.
+// The timestamp is unwrapped. The first document must start within half
+// a timestamp cycle of this anchor. Arrival and timeout stay in PCM samples.
+struct AdmSerialMediaClock {
+    std::uint32_t ticks_per_second{};
+    std::int64_t timestamp{};
+    std::int64_t pcm_sample{};
 };
 
 enum class AdmSerialDeliveryKind {
@@ -241,7 +250,8 @@ struct AdmSerialDelivery {
 
     // Documents, and dropped documents whose header was read.
     std::string document;
-    // The initial timestamp uses the wire value (signed for 64 bits).
+    // Unwrapped media ticks. Without a clock anchor the initial timestamp
+    // uses the wire value (signed for 64 bits).
     // Later timestamps use the nearest wrap relative to the previous PCM
     // end. Sequence and time differences must be under half a cycle.
     std::int64_t timestamp{};
@@ -253,7 +263,7 @@ struct AdmSerialDelivery {
     // The frame start and duration in samples on the frame's own time base.
     std::int64_t frame_start{};
     std::uint32_t frame_samples{};
-    // The frame's PCM on the media clock. A divided frame's static chunks
+    // The frame's PCM at sample_rate. A divided frame's static chunks
     // take none. pcm_skip media samples between the previous frame's PCM and
     // this frame's belong to no delivered frame, unknown before the first.
     std::int64_t pcm_start{};
@@ -273,6 +283,10 @@ struct AdmSerialDelivery {
 class AdmSerialReceiver final {
 public:
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create(AdmSerialReceiverOptions options);
+    // Convert each timestamp relative to the fixed anchor, rounding once to
+    // the nearest PCM sample (ties toward later time). No PCM resampling.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create(
+        AdmSerialReceiverOptions options, AdmSerialMediaClock clock);
     OOA_CPP_PUBLIC ~AdmSerialReceiver() noexcept;
     AdmSerialReceiver(const AdmSerialReceiver&) = delete;
     AdmSerialReceiver& operator=(const AdmSerialReceiver&) = delete;

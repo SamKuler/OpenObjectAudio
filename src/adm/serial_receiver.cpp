@@ -2,6 +2,7 @@
 #include "ooa/adm_serial.hpp"
 
 #include "serial_header.hpp"
+#include "../container/sample_time.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -31,6 +32,19 @@ std::int64_t distance(std::uint64_t value, std::uint64_t base, std::uint32_t bit
     return d >= half ? static_cast<std::int64_t>(d) - static_cast<std::int64_t>(m) - 1 : static_cast<std::int64_t>(d);
 }
 
+// A difference of two int64_t readings can span 65 signed bits. Keep
+// whole seconds wide and round the positive subsecond part so a tie goes
+// to the later instant on both sides of the anchor.
+Wide rescale_delta(const Wide& ticks, std::uint32_t from, std::uint32_t to) {
+    Wide seconds = ticks / from;
+    auto rest = (ticks % from).convert_to<std::int64_t>();
+    if (rest < 0) {
+        --seconds;
+        rest += from;
+    }
+    return seconds * to + time::rescale(rest, to, from, time::Round::nearest);
+}
+
 // Whole samples at rate, if the time is on the sample grid and in range.
 std::optional<std::int64_t> samples(const ExactSeconds& seconds, std::uint32_t rate) {
     const auto value = seconds * ExactSeconds(rate);
@@ -58,6 +72,7 @@ struct Assembly {
 
 struct AdmSerialReceiver::Impl {
     AdmSerialReceiverOptions options;
+    std::optional<AdmSerialMediaClock> media_clock;
     XmlLimits xml_limits;
     std::uint64_t timeout;
     std::size_t max_bytes;
@@ -114,12 +129,20 @@ struct AdmSerialReceiver::Impl {
     }
 
     std::optional<std::int64_t> unwrap_time(std::uint64_t raw) const {
-        if (!last) return static_cast<std::int64_t>(raw);
+        if (!last && !media_clock) return static_cast<std::int64_t>(raw);
         // A frame can last more than half a counter cycle. Unwrap the
-        // gap from the known PCM end, not the previous frame's start.
-        const auto expected = pcm_end.value_or(last->timestamp);
-        const auto delta = distance(raw, static_cast<std::uint64_t>(expected), options.timestamp_bits);
-        const Wide time = Wide{expected} + delta;
+        // gap from the known PCM end projected into transport ticks.
+        Wide expected = last ? last->timestamp : media_clock->timestamp;
+        if (pcm_end) {
+            expected = *pcm_end;
+            if (media_clock)
+                expected = media_clock->timestamp + rescale_delta(expected - media_clock->pcm_sample,
+                                                                  options.sample_rate, media_clock->ticks_per_second);
+        }
+        const Wide cycle = Wide{1} << options.timestamp_bits;
+        Wide wire_time = expected % cycle;
+        if (wire_time < 0) wire_time += cycle;
+        const Wide time = expected + distance(raw, wire_time.convert_to<std::uint64_t>(), options.timestamp_bits);
         if (time < std::numeric_limits<std::int64_t>::min() || time > std::numeric_limits<std::int64_t>::max())
             return std::nullopt;
         return static_cast<std::int64_t>(time);
@@ -168,13 +191,19 @@ struct AdmSerialReceiver::Impl {
             d.message = "frame start or duration is not on the sample clock";
             return drop(AdmSerialDropReason::invalid);
         }
-        if (!timestamp || *timestamp > std::numeric_limits<std::int64_t>::max() - *duration) {
+        Wide pcm = d.timestamp;
+        if (media_clock)
+            pcm = media_clock->pcm_sample + rescale_delta(pcm - media_clock->timestamp,
+                                                          media_clock->ticks_per_second, options.sample_rate);
+        constexpr auto high = std::numeric_limits<std::int64_t>::max();
+        if (!timestamp || pcm < std::numeric_limits<std::int64_t>::min() || pcm + *duration > high ||
+            (pcm_end && pcm - *pcm_end > high)) {
             d.message = "frame PCM interval exceeds the media timeline";
             return drop(AdmSerialDropReason::invalid);
         }
         d.frame_start = *start;
         d.frame_samples = static_cast<std::uint32_t>(*duration);
-        d.pcm_start = d.timestamp;
+        d.pcm_start = pcm.convert_to<std::int64_t>();
         const bool divided = h.type == AdmSerialFrameType::divided;
         const bool final = !divided || *h.chunk == h.chunk_count;
 
@@ -314,6 +343,14 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create(AdmSerialReceiverOp
         options.limits.max_xml_nodes == 0 || options.limits.max_xml_depth == 0 || options.limits.max_time_digits == 0)
         misuse("ADM reader limits must be positive");
     return std::unique_ptr<AdmSerialReceiver>(new AdmSerialReceiver(std::make_unique<Impl>(std::move(options))));
+}
+
+std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create(AdmSerialReceiverOptions options,
+                                                            AdmSerialMediaClock clock) {
+    if (!clock.ticks_per_second) misuse("S-ADM media clock requires a positive tick rate");
+    auto receiver = create(std::move(options));
+    receiver->impl_->media_clock = clock;
+    return receiver;
 }
 
 std::vector<AdmSerialDelivery> AdmSerialReceiver::receive(const AdmSerialFragment& fragment) {

@@ -1632,9 +1632,9 @@ struct Host {
 
     // Places frame k's PCM at media time origin + where(k).
     template <class Where>
-    Host(AdmSerialReceiverOptions options, Where where) {
+    Host(AdmSerialReceiverOptions options, Where where, std::optional<AdmSerialMediaClock> clock = {}) {
         options.sample_rate = rate;
-        receiver = AdmSerialReceiver::create(std::move(options));
+        receiver = clock ? AdmSerialReceiver::create(options, *clock) : AdmSerialReceiver::create(options);
         media.assign(std::size_t{total + 4 * frame_samples} * 2, 0.0f);
         for (unsigned k = 0; k < frames; ++k)
             std::copy_n(pcm().begin() + std::size_t{k} * frame_samples * 2, frame_samples * 2,
@@ -1652,6 +1652,8 @@ struct Host {
                 CHECK((h.status == AdmSerialStatus::partial) == (d.pcm_count == 0));
                 if (h.epoch != epoch) render.reset(epoch = h.epoch);
                 headers.push_back(h);
+                CHECK(d.pcm_start >= static_cast<std::int64_t>(media_origin) &&
+                      d.pcm_start + d.pcm_count <= static_cast<std::int64_t>(media_origin + media.size() / 2));
                 read_pcm(*serial, media.data() + (d.pcm_start - static_cast<std::int64_t>(media_origin)) * 2,
                          render, scenes);
                 CHECK(serial->remaining() == 0);
@@ -1967,18 +1969,103 @@ void receiver_counter_edges() {
     // A one-second frame exceeds half a cycle of this media clock. Its
     // successor starts exactly at the end of the previous PCM.
     options.timestamp_bits = 16;
-    receiver = AdmSerialReceiver::create(options);
     auto long_frame = first;
     constexpr auto duration = "duration=\"00:00:00.02000\""sv;
     long_frame.replace(long_frame.find(duration), duration.size(), "duration=\"00:00:01.00000\"");
     auto following = second;
     const auto start = time(10, 1);
     following.replace(following.find(start), start.size(), "10:00:01.00000");
-    CHECK(receiver->receive({1, 32000, 0, true, true, long_frame}).empty());
-    CHECK(receiver->receive({2, 32000 + rate, 0, true, true, following}).empty());
-    const auto docs = receiver->finish();
-    CHECK(docs.size() == 2 && docs[0].pcm_count == rate && docs[1].document == following);
-    CHECK(docs[1].pcm_start == 32000 + rate && docs[1].pcm_skip == 0 && !docs[1].realigned);
+    for (const auto ticks : {0u, rate, 90'000u}) {
+        receiver = ticks ? AdmSerialReceiver::create(options, {ticks, 32000, 32000})
+                         : AdmSerialReceiver::create(options);
+        const auto next = 32000 + (ticks ? ticks : rate);
+        CHECK(receiver->receive({1, 32000, 0, true, true, long_frame}).empty());
+        CHECK(receiver->receive({2, next, 0, true, true, following}).empty());
+        const auto docs = receiver->finish();
+        CHECK(docs.size() == 2 && docs[0].pcm_count == rate && docs[1].document == following);
+        CHECK(docs[1].timestamp == next && docs[1].pcm_start == 32000 + rate);
+        CHECK(docs[1].pcm_skip == 0 && !docs[1].realigned);
+    }
+}
+
+void receiver_media_clock() {
+    // The 90 kHz anchor falls one PCM sample after the first timestamp,
+    // across a wire wrap. From frame 3 on, skip 481 actual recording samples.
+    constexpr std::int64_t anchor = (std::int64_t{1} << 34) + 1;
+    const auto position = [](unsigned k) { return k * frame_samples + (k >= 3 ? 481u : 0u); };
+    const AdmSerialMediaClock clock{90'000, anchor, media_origin + 1};
+    std::vector<Sent> docs;
+    std::vector<std::pair<std::string, unsigned>> straight;
+    for (unsigned k = 0; k < frames; ++k) {
+        for (const auto& doc : divided(full(k), rotation(k))) {
+            docs.push_back({doc, static_cast<std::uint64_t>(anchor - 2 + k * 1800 + (k >= 3 ? 902 : 0))});
+            straight.emplace_back(doc, k);
+        }
+    }
+    auto wire = pieces(docs, 65530, 193);
+    for (std::size_t i = 1; i < wire.size(); i += 2) std::swap(wire[i - 1], wire[i]);
+    Host host({.timestamp_bits = 16}, position, clock);
+    host.play(wire);
+    host.finish();
+    CHECK(host.events.size() == docs.size());
+    for (std::size_t i = 0; i < docs.size(); ++i) {
+        const auto& d = host.events[i];
+        const auto k = straight[i].second;
+        CHECK(d.kind == AdmSerialDeliveryKind::document && d.timestamp == static_cast<std::int64_t>(docs[i].timestamp));
+        CHECK(d.pcm_start == static_cast<std::int64_t>(media_origin + position(k)));
+        CHECK(d.realigned == (k == 3 && straight[i - 1].second == 2));
+        if (k && d.pcm_count) CHECK(d.pcm_skip == (k == 3 ? 481 : 0));
+        else CHECK(!d.pcm_skip);
+    }
+    CHECK(host.scenes == direct(straight));
+    same(reference(), host.render.out);
+
+    // 1024 samples at 44.1 kHz occupy 102400/49 ticks at 90 kHz. Summing
+    // rounded durations would drift across this sequence of 16-bit wraps.
+    AdmSerialReceiverOptions options{.sample_rate = 44'100, .timestamp_bits = 16, .max_reorder = 100};
+    auto receiver = AdmSerialReceiver::create(options, {90'000, 0, 0});
+    for (unsigned k = 0; k < 100; ++k) {
+        auto f = intermediate(0);
+        f.counter = k + 1;
+        auto text = frame(f);
+        text.replace(text.find(time(10, 0)), time(10, 0).size(), std::to_string(k * 1024) + "S44100");
+        text.replace(text.find(time(0, 1)), time(0, 1).size(), "1024S44100");
+        const auto ticks = (k * 102400 + 24) / 49;
+        CHECK(receiver->receive({k, ticks, 0, true, true, text}).empty());
+    }
+    const auto events = receiver->finish();
+    CHECK(events.size() == 100);
+    for (unsigned k = 0; k < events.size(); ++k) {
+        const auto& d = events[k];
+        CHECK(d.kind == AdmSerialDeliveryKind::document && d.timestamp == (k * 102400 + 24) / 49);
+        CHECK(d.pcm_start == k * 1024 && d.frame_start == d.pcm_start);
+        CHECK(d.pcm_count == 1024 && !d.realigned && (!k || d.pcm_skip == 0));
+    }
+}
+
+void receiver_media_boundaries() {
+    AdmSerialReceiverOptions options{.sample_rate = rate, .timestamp_bits = 64};
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { (void)AdmSerialReceiver::create(options, {}); });
+    const auto first = frame(full(0)), second = frame(full(1));
+    // Both timestamps are half a sample behind. A change of sign around
+    // the anchor must not insert a one-sample gap into continuous PCM.
+    auto half = AdmSerialReceiver::create(options, {96'000, 0, 0});
+    CHECK(half->receive({1, UINT64_MAX, 0, true, true, first}).empty());
+    CHECK(half->receive({2, 1919, 0, true, true, second}).empty());
+    const auto continuous = half->finish();
+    CHECK(continuous.size() == 2 && continuous[0].timestamp == -1 && continuous[0].pcm_start == 0);
+    CHECK(continuous[1].pcm_start == frame_samples && continuous[1].pcm_skip == 0 && !continuous[1].realigned);
+
+    // A slower media clock permits a gap larger than int64_t even when
+    // both PCM endpoints fit. Keep the last valid anchor for a retry.
+    constexpr auto low = std::numeric_limits<std::int64_t>::min();
+    auto gap = AdmSerialReceiver::create(options, {24'000, 0, low});
+    CHECK(gap->receive({1, 0, 0, true, true, first}).empty());
+    CHECK(gap->receive({2, (std::uint64_t{1} << 62) + 480, 0, true, true, second}).empty());
+    CHECK(gap->receive({3, 480, 0, true, true, second}).empty());
+    const auto delivered = gap->finish();
+    CHECK(delivered.size() == 3 && delivered[0].pcm_start == low && delivered[1].drop == AdmSerialDropReason::invalid);
+    CHECK(delivered[2].document == second && delivered[2].pcm_start == low + frame_samples && delivered[2].pcm_skip == 0);
 }
 
 void receiver_alignment() {
@@ -2154,6 +2241,8 @@ int main() {
         receiver_bounds();
         receiver_deadlines();
         receiver_counter_edges();
+        receiver_media_clock();
+        receiver_media_boundaries();
         receiver_alignment();
         receiver_divided();
     } catch (const std::exception& error) {

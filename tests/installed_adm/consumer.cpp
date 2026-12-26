@@ -240,10 +240,18 @@ void check_serial() {
         return text;
     };
     const auto statics = afe.substr(0, channel_at) + afe.substr(channel_end);
-    const auto part = serial->push(chunk(statics, 1));
+    // A 90 kHz transport tick of 90000 coincides with the first PCM
+    // sample delivered above. Four ticks later the next two samples start.
+    auto timed = ooa::AdmSerialReceiver::create(receive_options, {90'000, 90'000, received[0].pcm_start});
+    check(timed->receive({1, 90'004, 0, true, true, chunk(statics, 1)}).empty() &&
+          timed->receive({2, 90'004, 1, true, true, chunk(channel, 2)}).empty(), "premature divided frame");
+    const auto parts = timed->finish();
+    check(parts.size() == 2 && parts[0].pcm_start == 9 && parts[0].pcm_count == 0 &&
+          parts[1].pcm_start == 9 && parts[1].pcm_count == 2, "incorrect independent media clock");
+    const auto part = serial->push(parts[0].document);
     check(part.status == ooa::AdmSerialStatus::partial && serial->remaining() == 0 && part.header.chunk == 1u,
           "incorrect divided S-ADM chunk");
-    const auto last = serial->push(chunk(channel, 2));
+    const auto last = serial->push(parts[1].document);
     check(last.status == ooa::AdmSerialStatus::presented && last.header.start_sample == 2 &&
           last.header.sample_count == 2 && last.epoch == 4, "incorrect divided S-ADM frame");
     const auto next = serial->read(interleaved, 2);
