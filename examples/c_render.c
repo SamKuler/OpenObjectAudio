@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Render two samples from a left speaker to an explicitly selected stereo layout.
 #include <ooa/ooa.h>
+#include <stddef.h>
 #include <stdio.h>
 
 int main(void) {
     ooa_api_v1 api = {0};
-    if (ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api) != OOA_OK)
+    if (ooa_get_api(OOA_ABI_MAJOR, 1, sizeof(api), &api) != OOA_OK ||
+        api.written_size < offsetof(ooa_api_v1, renderer_process) + sizeof(api.renderer_process)) {
+        fprintf(stderr, "Rendering requires the OOA C ABI 1.1 entries through renderer_process\n");
         return 1;
+    }
 
     const float pcm[] = {0.5f, -0.25f};
     const uint64_t signal_id = 17;

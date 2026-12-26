@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -47,8 +48,17 @@ void convert(const Request& request) {
         remaining = wave->second;
     }
 
+    // Native speakers drain without audio. Only binaural rendering uses
+    // the delayed-output entry, with OAMD support from ABI 1.6.
     ooa_api_v1 api{};
-    check(ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(api), &api), "ooa_get_api");
+    const bool binaural = request.target == "binaural";
+    check(ooa_get_api(OOA_ABI_MAJOR, binaural ? 6 : 1, sizeof(api), &api), "ooa_get_api");
+    auto required = offsetof(ooa_api_v1, frame_signal) + sizeof(api.frame_signal);
+    if (binaural)
+        required = offsetof(ooa_api_v1, renderer_drain_audio) + sizeof(api.renderer_drain_audio);
+    else if (!request.target.empty())
+        required = offsetof(ooa_api_v1, renderer_speaker) + sizeof(api.renderer_speaker);
+    if (api.written_size < required) throw std::runtime_error("incomplete OOA function table");
     auto dc = sized<ooa_decoder_config>();
     dc.input_mode = track && track->is_movie() ? OOA_ACCESS_UNIT : OOA_BYTE_STREAM;
     dc.intent = request.scene ? OOA_COMPLETE_SCENE : OOA_BASE_AUDIO;

@@ -171,10 +171,9 @@ int main(int argc, char** argv) {
     FILE* file = NULL;
     unsigned char* bytes = NULL;
     int result = 1;
-    ooa_status status = ooa_get_api(OOA_ABI_MAJOR, OOA_ABI_MINOR, sizeof(c.api), &c.api);
-    if (status != OOA_OK || c.api.written_size < sizeof(c.api)) {
-        fprintf(stderr, "This example requires the complete OOA C ABI %u.%u function table\n",
-                OOA_ABI_MAJOR, OOA_ABI_MINOR);
+    ooa_status status = ooa_get_api(OOA_ABI_MAJOR, 1, sizeof(c.api), &c.api);
+    if (status != OOA_OK || c.api.written_size < offsetof(ooa_api_v1, frame_signal) + sizeof(c.api.frame_signal)) {
+        fprintf(stderr, "Decoding requires the OOA C ABI 1.1 entries through frame_signal\n");
         return 1;
     }
     const ooa_decoder_config config = {.struct_size = sizeof(config),
