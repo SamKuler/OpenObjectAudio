@@ -11,12 +11,12 @@ import os
 from pathlib import Path
 import sys
 from threading import Lock
-from typing import Callable
+from typing import Callable, Sequence
 
-from . import (END, F64, I32, OK, OUT_HEADER, P, STATUS_NAMES, U32, U64, ClosedError, Error, Speaker,
+from . import (END, F64, I32, OK, OUT_HEADER, P, STATUS_NAMES, U32, U64, Array, ClosedError, Error, Speaker,
                SpeakerStruct, sized, speaker, unsigned)
 from ._pcm import copy_pcm
-from .render import AudioBuffer, LAYOUTS
+from .render import AudioBuffer, LAYOUT_CUSTOM, LAYOUTS, _set_custom_layout
 
 
 @dataclass(frozen=True)
@@ -119,13 +119,13 @@ class _ProbeConfig(C.Structure):
 
 class _Config(C.Structure):
     _fields_ = [("struct_size", U32), ("stream", U32), ("programme", U32), ("layout", U32),
-                ("index_path", C.c_char_p)]
+                ("index_path", C.c_char_p), ("speakers", Array)]
 
 
 class _Info(C.Structure):
     _fields_ = OUT_HEADER + [("stream", U32), ("programme", U32), ("layout", U32), ("sample_rate", U32),
                              ("channels", U32), ("frame_count_known", U32), ("frame_count", U64),
-                             ("speakers", SpeakerStruct * 16)]
+                             ("speakers", SpeakerStruct * 64)]
 
     def speaker_order(self):
         speakers = tuple(speaker(item) for item in self.speakers[:self.channels])
@@ -295,7 +295,14 @@ class _FileIO:
 
     def _config(self, layout, stream, programme, index_path):
         config = sized(_Config)
-        config.layout = _layout(layout)
+        if isinstance(layout, str):
+            config.layout = _layout(layout)
+            if self.abi < (1, 3):
+                config.struct_size = _Config.speakers.offset
+        else:
+            self._require_minor("custom_layout", 3)
+            _set_custom_layout(config, layout)
+            config.layout = LAYOUT_CUSTOM
         config.stream = _optional("stream", stream, 32)
         if programme is not None:
             config.programme = unsigned("programme", programme, 32)
@@ -457,7 +464,7 @@ class _FileIO:
 class PcmCursor:
     """One fixed file selection. Use serially on a worker and close after use."""
 
-    def __init__(self, io: _FileIO, path, layout: str, stream: int | None, programme: int | None,
+    def __init__(self, io: _FileIO, path, layout: str | Sequence[Speaker], stream: int | None, programme: int | None,
                  index_path: str | os.PathLike | None = None):
         self._io, self._handle, self._lock = io, P(), Lock()
         config = io._config(layout, stream, programme, index_path)
@@ -465,7 +472,8 @@ class PcmCursor:
         status = io.api.open(io.core.ooa_get_api, _path(path), C.byref(config), C.byref(self._handle),
                              C.byref(info), C.byref(error))
         _check("open", status, error)
-        self._info, self._layout, self._speakers = info, layout, info.speaker_order()
+        self._info, self._speakers = info, info.speaker_order()
+        self._layout = self._speakers if config.layout == LAYOUT_CUSTOM else layout
 
     @property
     def stream(self) -> int:
@@ -476,7 +484,7 @@ class PcmCursor:
         return self._info.programme
 
     @property
-    def layout(self) -> str:
+    def layout(self) -> str | tuple[Speaker, ...]:
         return self._layout
 
     @property
@@ -550,7 +558,7 @@ class PcmCursor:
             handle = self._live()
             if not unsigned("n", n, 32):
                 raise ValueError("n must be positive")
-            # Bound the host buffer to 256 KiB for a 16-channel read.
+            # At most 1 MiB of float PCM for 64 outputs.
             capacity = min(n, 4096)
             planes = tuple(array("f", [0]) * capacity for _ in self.speakers)
             buffer = sized(AudioBuffer)

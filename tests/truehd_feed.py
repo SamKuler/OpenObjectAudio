@@ -6,12 +6,12 @@ import sys
 import tempfile
 import unittest
 
-from python_wrapper_tests import preload_sanitizer
+from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer
 from truehd_containers import access_units, mp4
 from truehd_fragmented import fragment, initialization
 from truehd_matrix import rate_vector
 from truehd_render import LAYOUTS
-from truehd_render_clock import stream
+from truehd_render_clock import reference, stream
 
 
 class Host(unittest.TestCase):
@@ -184,6 +184,49 @@ class Host(unittest.TestCase):
         self.assertEqual([plane[0] for plane in first.planes], [0.125, -0.1875, 0.0625])
         with self.assertRaises(ooa.ClosedError):
             reader.push(raw)
+
+    def test_custom_output_clone_and_feed(self):
+        if not library.capabilities()["truehd_render"]:
+            self.skipTest("requires TrueHD object rendering")
+        speakers = polar_outputs(ooa.Speaker)
+        if "ooa-polar-v1" not in library.capability_report()["truehd_render_profiles"] or library.abi < (1, 107):
+            with self.assertRaises(ooa.CapabilityError):
+                library.truehd_reader(layout=speakers)
+            return
+
+        # The independent clock model includes the LFE and the two snapped
+        # objects, with a direction swap partway through the last ramp.
+        raw = stream(2040)
+        supplied = list(speakers)
+        with library.truehd_reader(layout=supplied, epoch=5) as reader:
+            supplied.clear()
+            self.assertEqual(reader.layout, speakers)
+            iterator = reader.decode([raw])
+            first = next(iterator)
+            with reader.clone(6) as branch:
+                blocks = [first, *iterator]
+                cloned = list(branch.decode([]))
+                self.assertEqual(branch.layout, speakers)
+            self.assertEqual([b.planes for b in cloned], [b.planes for b in blocks[1:]])
+            self.assertTrue(cloned and all(b.layout == speakers and b.epoch == 6 for b in cloned))
+            reader.reset()
+            with library.truehd_feed(self.init) as feed:
+                feed.schedule(1)
+                feed.finish()
+                feed.deliver(feed.next_request().ticket, self.whole)
+                feed_blocks = list(reader.decode_feed(feed))
+        self.assertEqual([b.planes for b in feed_blocks], [b.planes for b in blocks[:4]])
+        for b in blocks + feed_blocks:
+            self.assertEqual((b.layout, b.roles), (speakers, tuple(s.role for s in speakers)))
+        pcm = concatenate(blocks)
+        self.assertEqual((len(pcm), len(pcm[0])), (64, 2040))
+        self.assertEqual([i for i, p in enumerate(pcm) if any(p)], [61, 62, 63])
+        for i, (low, left, right) in enumerate(zip(*pcm[-3:])):
+            row = reference(i)
+            self.assertLess(max(abs(low - row[3]), abs(left - row[0]), abs(right - row[1])), 1e-7, i)
+        with library.truehd_reader(layout=speakers[::-1], native_profile="ooa-polar-v1") as reader:
+            reverse = concatenate(reader.decode([raw[:1], raw[1:]]))
+        self.assertEqual(reverse, pcm[::-1])
 
     def test_feed_pcm_matches_raw(self):
         capabilities = library.capabilities()

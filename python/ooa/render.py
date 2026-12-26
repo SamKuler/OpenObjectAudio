@@ -30,6 +30,7 @@ from .scene import (CARTESIAN_BOUNDS, DIRECT_SPEAKER_FIELDS, EDGES, ELEMENT_KIND
 
 BUFFER_TOO_SMALL = -1
 LAYOUT_CUSTOM = 0
+POLAR_PROFILE = "ooa-polar-v1"
 FRAME_GAIN_SMOOTHING = 1
 FRAME_POINT_GEOMETRY = 4
 FRAME_HOA_NFC = 8
@@ -281,7 +282,7 @@ def _fraction(part) -> FractionStruct:
                           unsigned("fraction denominator", part.denominator, 64))
 
 
-def _speaker_array(speakers: Sequence[Speaker], keep: list) -> Array:
+def _speaker_entries(speakers: Sequence[Speaker]):
     values = (SpeakerStruct * len(speakers))()
     for entry, speaker in zip(values, speakers):
         entry.struct_size = C.sizeof(SpeakerStruct)
@@ -290,8 +291,34 @@ def _speaker_array(speakers: Sequence[Speaker], keep: list) -> Array:
         if speaker.position is not None:
             entry.position_known = 1
             entry.azimuth, entry.elevation, entry.distance = speaker.position
+    return values
+
+
+def _speaker_view(values) -> Array:
+    return Array(C.addressof(values), len(values), C.sizeof(SpeakerStruct))
+
+
+def _speaker_array(speakers: Sequence[Speaker], keep: list) -> Array:
+    values = _speaker_entries(speakers)
     keep.append(values)
-    return Array(C.cast(values, P), len(values), C.sizeof(SpeakerStruct))
+    return _speaker_view(values)
+
+
+def _set_custom_layout(config, layout, native_profile=None) -> tuple[Speaker, ...]:
+    """The configuration owns the C entries through create/open/export.
+    The immutable Python snapshot survives both the caller's list and the config."""
+    if native_profile not in (None, POLAR_PROFILE):
+        raise ValueError(f"custom speakers require native_profile {POLAR_PROFILE}")
+    if not isinstance(layout, Sequence):
+        raise TypeError("layout must be a name or a sequence of Speaker values")
+    if not 1 <= len(layout) <= 64:
+        raise ValueError("a custom layout requires 1 to 64 speakers")
+    layout = tuple(layout)
+    if not all(isinstance(value, Speaker) for value in layout):
+        raise TypeError("custom layouts require Speaker values")
+    config._speaker_storage = values = _speaker_entries(layout)
+    config.speakers = _speaker_view(values)
+    return tuple(speaker(entry) for entry in values)
 
 
 def _layout_mix_array(mixes: Sequence[LayoutMix], keep: list) -> Array:
@@ -656,6 +683,7 @@ class Renderer:
                  adm_cartesian: str = "polar"):
         if profile not in PROFILES:
             raise ValueError("profile must be scene or oamd")
+        config = sized(RenderConfig)
         if isinstance(layout, str):
             if layout not in LAYOUTS:
                 raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
@@ -663,17 +691,11 @@ class Renderer:
                 raise CapabilityError("layout_" + layout.replace(".", "_"))
             layout_id, channels = LAYOUTS[layout]
         else:
-            if not isinstance(layout, Sequence):
-                raise TypeError("layout must be a name or a sequence of Speaker values")
-            if profile != "oamd" or native_profile not in (None, "ooa-polar-v1"):
-                raise ValueError("custom speakers require profile oamd and native_profile ooa-polar-v1")
-            if not 1 <= len(layout) <= 64:
-                raise ValueError("a custom layout requires 1 to 64 speakers")
-            layout = tuple(layout)
-            if not all(isinstance(value, Speaker) for value in layout):
-                raise TypeError("custom layouts require Speaker values")
+            if profile != "oamd":
+                raise ValueError("custom speakers require profile oamd")
+            layout = _set_custom_layout(config, layout, native_profile)
             layout_id, channels = LAYOUT_CUSTOM, len(layout)
-            native_profile = "ooa-polar-v1"
+            native_profile = POLAR_PROFILE
         if native_profile is not None and (profile != "oamd" or native_profile not in NATIVE_PROFILES):
             raise ValueError(f"native_profile needs profile oamd and one of {', '.join(NATIVE_PROFILES)}")
         if not (screen == "default" or screen is None or isinstance(screen, (PolarScreen, CartesianScreen))):
@@ -693,7 +715,6 @@ class Renderer:
         block = 256 if binaural_block_samples is None else unsigned("binaural_block_samples", binaural_block_samples, 32)
         if binaural and not 32 <= block <= 16384:
             raise ValueError("binaural_block_samples must be 32 to 16384")
-        config = sized(RenderConfig)
         playback = dts_target_loudness is not None or dts_drc is not None
         if playback:
             if profile != "scene":
@@ -768,9 +789,6 @@ class Renderer:
         config.sample_rate = unsigned("sample_rate", sample_rate, 32)
         config.epoch = unsigned("epoch", epoch, 64)
         config.layout = layout_id
-        if layout_id == LAYOUT_CUSTOM:
-            keep = []  # renderer_create borrows the speaker descriptors during setup.
-            config.speakers = _speaker_array(layout, keep)
         config.cold_start_first_target = int(bool(cold_start_first_target))
         if native_profile is not None:
             config.native_profile_known, config.native_profile = 1, NATIVE_PROFILES[native_profile]

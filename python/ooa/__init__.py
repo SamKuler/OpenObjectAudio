@@ -508,15 +508,16 @@ class Library:
         """List audio streams by container index, using the optional libooa_io."""
         return self._file_io.probe(path, stream, programme)
 
-    def open(self, path: str | os.PathLike, *, layout: str, stream: int | None = None,
+    def open(self, path: str | os.PathLike, *, layout: str | Sequence[Speaker], stream: int | None = None,
              programme: int | None = None, index_path: str | os.PathLike | None = None) -> PcmCursor:
         """Open a worker-serial PCM cursor for one programme and output layout.
+        An ordered speaker sequence selects polar rendering (libooa_io ABI 1.3).
         For TrueHD, the default and programme=3 select the fourth presentation.
         Pass index_path to persist a TrueHD seek index (libooa_io ABI 1.1)."""
         from .io import PcmCursor
         return PcmCursor(self._file_io, path, layout, stream, programme, index_path)
 
-    def render_file(self, src: str | os.PathLike, dst: str | os.PathLike, *, layout: str,
+    def render_file(self, src: str | os.PathLike, dst: str | os.PathLike, *, layout: str | Sequence[Speaker],
                     stream: int | None = None, programme: int | None = None, start_sample: int = 0,
                     frame_count: int | None = None, index_path: str | os.PathLike | None = None) -> RenderedFile:
         """Export a range of the output timeline to a new float32 WAVE file.
@@ -1076,12 +1077,13 @@ class Library:
                 intent: str = "base", native: bool = False) -> "Decoder":
         return Decoder(self, programme=programme, input_mode=input_mode, epoch=epoch, intent=intent, native=native)
 
-    def truehd_reader(self, *, presentation: str | None = None, layout: str | None = None,
+    def truehd_reader(self, *, presentation: str | None = None, layout: str | Sequence[Speaker] | None = None,
                       epoch: int = 0, native_rates: bool = False, cloneable: bool = False,
                       native_profile: str | None = None, binaural_filters: str | None = None,
                       cold_start_first_target: bool = False, assume_au_offset: bool = False) -> "TruehdReader":
         """Read raw TrueHD chunks or a media-segment feed into owned planar PCM blocks.
         Select two, six, eight, fourth or auto. A target layout selects fourth by default.
+        A speaker sequence selects ooa-polar-v1 and requires ABI 1.107.
         Without a layout, use fourth explicitly for streams with four substreams."""
         from .truehd import TruehdReader
         return TruehdReader(self, presentation, layout, epoch, native_rates, cloneable,

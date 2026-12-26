@@ -12,7 +12,7 @@ import zlib
 
 from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
 from file_io import interval
-from python_wrapper_tests import preload_sanitizer, wav_planes
+from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, wav_planes
 from truehd_containers import access_units, audible, clock, cut, edit_list, matroska, mp4
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
@@ -108,6 +108,41 @@ class TruehdFileTests(unittest.TestCase):
                 row[column], row[-1] = 96 / 512, -32 / 512
                 with lib.open(self.raw, layout=layout) as audio:
                     self.consume(audio, [array("f", [value]) * 40 for value in row])
+
+    def test_custom_layout_index_and_range(self):
+        speakers = polar_outputs(ooa.Speaker)
+        if lib.io_abi < (1, 3) or lib.abi < (1, 107):
+            with self.assertRaises(ooa.Error) as unavailable:
+                lib.open(self.raw, layout=speakers, index_path=self.index)
+            self.assertEqual(unavailable.exception.status, -10)
+            self.assertFalse(self.index.exists())
+            return
+        with lib.truehd_reader(layout=speakers) as reader:
+            expected = concatenate(reader.decode([self.data]))
+        self.assertEqual(len(expected[0]), 353)
+        self.assertTrue(any(expected[-1]) and any(expected[-2]))
+        self.assertTrue(any(expected[-3]))  # LFE
+        self.assertFalse(any(expected[0]))  # LFE2
+        # The first cursor builds an index. Opening it in a different speaker
+        # order must reuse only the index, not the original renderer.
+        supplied = list(speakers)
+        with lib.open(self.raw, layout=supplied, index_path=self.index) as audio:
+            supplied.clear()
+            self.assertFalse(audio.stats.index_reused)
+            self.assertEqual((audio.layout, audio.speakers), (speakers, speakers))
+            self.consume(audio, expected, size=11)
+            for start in (319, 55, 0):
+                audio.seek(sample=start)
+                self.consume(audio, expected, start)
+        with lib.open(self.raw, layout=speakers[::-1], index_path=self.index) as audio:
+            self.assertTrue(audio.stats.index_reused)
+            self.assertEqual(audio.speakers, speakers[::-1])
+            audio.seek(sample=87)
+            self.consume(audio, expected[::-1], 87)
+        out = self.work / "custom.wav"
+        result = lib.render_file(self.raw, out, layout=speakers, start_sample=111, frame_count=237, index_path=self.index)
+        self.assertEqual((result.speakers, result.sample_rate, result.frame_count), (speakers, 48000, 237))
+        self.assertEqual(wav_planes(out), interval(expected, 111, 348))
 
     def test_matroska_selection_delay_and_packed_units(self):
         tracks = [mkv_audio(b"A_TRUEHD", channels=8, language="eng"),

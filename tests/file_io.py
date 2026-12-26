@@ -16,7 +16,7 @@ import unittest
 from coded_mp4_fixture import movie
 from cli_tests import (ROOM_44100, eac3_crc, ec3_specific_box, ebml, matroska, matroska_tracks, mkv_audio, mkv_block,
                        mkv_headers, mp4_tracks, put_bits)
-from python_wrapper_tests import preload_sanitizer, wav_planes
+from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, wav_planes
 from truehd_containers import access_units
 from truehd_render import timeline
 from truehd_render_clock import stream as truehd_stream
@@ -122,6 +122,52 @@ class FileTests(unittest.TestCase):
                 audio.close()
                 with self.assertRaises(ooa.ClosedError):
                     audio.read(1)
+
+    def test_custom_speaker_seek_and_export(self):
+        speakers = polar_outputs(ooa.Speaker)
+        out = self.work / "custom.wav"
+        if lib.io_abi < (1, 3):
+            with self.assertRaises(ooa.Error) as opening:
+                lib.open(self.raw, layout=speakers)
+            with self.assertRaises(ooa.Error) as exporting:
+                lib.render_file(self.raw, out, layout=speakers)
+            self.assertEqual((opening.exception.status, exporting.exception.status), (-10, -10))
+            self.assertFalse(out.exists())
+            return
+        with self.assertRaises(ValueError):
+            lib.open(self.raw, layout=[])
+        with self.assertRaises(ValueError):
+            lib.render_file(self.raw, out, layout=(*speakers, ooa.Speaker(19, "custom", 66, (0, 0, 1))))
+        self.assertFalse(out.exists())
+
+        # Render the native frames directly. File playback must preserve
+        # both ends of the JOC response, including the final filter block.
+        with lib.decoder(intent="scene", native=True) as decoder:
+            events = decoder.decode(ooa.read_chunks(self.raw, 31))
+            config = next(events)
+            with lib.renderer(speakers, profile="oamd", sample_rate=config.sample_rate, epoch=config.epoch) as renderer:
+                blocks = []
+                for frame in events:
+                    with frame:
+                        blocks.append(renderer.process(frame))
+        expected = concatenate(blocks)
+        self.assertEqual(len(expected[0]), LEAD + len(self.units) * AU + TAIL)
+        self.assertEqual([i for i, p in enumerate(expected) if not any(p)], [0, 61])
+        supplied = list(speakers)
+        with lib.open(self.raw, layout=supplied) as audio:
+            supplied.clear()
+            self.assertEqual((audio.layout, audio.speakers), (speakers, speakers))
+            held = self.read_block(audio, expected, 0, 8192)
+            for start in (2 * AU + 37, 1, len(expected[0]) - 101):
+                self.assertEqual(audio.seek(sample=start), start)
+                self.read_block(audio, expected, start, 193)
+            audio.seek(sample=0)
+            self.drain(audio, expected)
+        self.assertEqual(audio.speakers, speakers)
+        self.assertEqual(list(held.planes), interval(expected, 0, held.sample_count))
+        result = lib.render_file(self.raw, out, layout=speakers[::-1], start_sample=1551, frame_count=3101)
+        self.assertEqual((result.speakers, result.frame_count), (speakers[::-1], 3101))
+        self.assertEqual(wav_planes(out), interval(expected[::-1], 1551, 4652))
 
     def test_stream_and_programme_selection(self):
         # First programme maps to sides, second to top rears. Only track 3 carries both.

@@ -6,11 +6,13 @@ import ctypes as C
 from array import array
 from contextlib import closing
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Generator, Iterator
 
-from . import END, NEED_INPUT, OK, OUT_HEADER, ClosedError, Error, F64, I32, I64, P, U32, U64, sized, unsigned
+from . import (END, NEED_INPUT, OK, OUT_HEADER, TRUEHD_RENDER, Array, CapabilityError, ClosedError, Error,
+               F64, I32, I64, P, Speaker, U32, U64, sized, unsigned)
 from ._pcm import _PcmReader, buffer_for
-from .render import LAYOUTS, NATIVE_PROFILES, filter_set
+from .render import LAYOUTS, NATIVE_PROFILES, POLAR_PROFILE, _set_custom_layout, filter_set
 from .scene import SlotStruct, Vec3
 
 if TYPE_CHECKING:
@@ -185,6 +187,7 @@ class SegmentFeed:
 
 _PRESENTATIONS = ("two", "six", "eight", "fourth", "auto")
 _LAYOUT_NAMES = {code: layout for layout, (code, _) in LAYOUTS.items()}
+_TRUEHD_CUSTOM = 16  # Zero requests raw signals on this interface.
 
 
 class _ReaderConfig(C.Structure):
@@ -192,7 +195,7 @@ class _ReaderConfig(C.Structure):
                 ("layout", U32), ("epoch", U64), ("native_profile_known", U32), ("native_profile", U32),
                 ("cold_start_first_target", U32), ("screen_known", U32), ("screen_bottom_left", Vec3),
                 ("screen_width", F64), ("screen_height", F64), ("binaural_filters", C.c_char_p),
-                ("assume_au_offset", U32)]
+                ("assume_au_offset", U32), ("speakers", Array)]
 
 
 class _Block(C.Structure):
@@ -235,7 +238,7 @@ class TruehdBlock:
     delay_samples: int
     filter_tail: bool
     presentation: str
-    layout: str | None
+    layout: str | tuple[Speaker, ...] | None
     substream_mask: int
     source_byte_offset: int | None
     planes: tuple[array, ...] = field(repr=False)
@@ -260,7 +263,7 @@ class TruehdBlock:
         return self.output_sample - self.delay_samples
 
 
-def _copy_block(block: _Block) -> TruehdBlock:
+def _copy_block(block: _Block, *, custom: tuple[Speaker, ...] | None = None) -> TruehdBlock:
     planes = []
     for i in range(block.channels):
         samples = array("f")
@@ -271,8 +274,9 @@ def _copy_block(block: _Block) -> TruehdBlock:
     slots = tuple(SignalSlot(s.kind, s.bed_instance, s.bed_role, s.isf_format, s.isf_ring,
                              s.isf_number, s.dynamic_ordinal)
                   for s in block.slots[:block.channels]) if block.slots else ()
+    layout = custom if block.layout == _TRUEHD_CUSTOM else _LAYOUT_NAMES.get(block.layout)
     return TruehdBlock(block.epoch, block.sample_rate, block.output_sample, block.delay_samples,
-                       bool(block.filter_tail), _PRESENTATIONS[block.presentation], _LAYOUT_NAMES.get(block.layout),
+                       bool(block.filter_tail), _PRESENTATIONS[block.presentation], layout,
                        block.substream_mask, None if block.filter_tail else block.source_byte_offset,
                        tuple(planes), roles, slots, C.string_at(block.oamd, block.oamd_bytes) if block.oamd_bytes else b"",
                        block.sample_offset if block.offset_known else None, bool(block.uninterpreted_extra))
@@ -289,8 +293,19 @@ class TruehdReader(_PcmReader[TruehdBlock]):
             presentation = "fourth" if layout is not None else "auto"
         if presentation not in _PRESENTATIONS:
             raise ValueError(f"presentation must be one of {', '.join(_PRESENTATIONS)}")
-        if layout is not None and layout not in LAYOUTS:
-            raise ValueError(f"unknown TrueHD layout {layout!r}")
+        cfg = sized(_ReaderConfig)
+        copy_block = _copy_block
+        if isinstance(layout, str):
+            if layout not in LAYOUTS:
+                raise ValueError(f"unknown TrueHD layout {layout!r}")
+            cfg.layout = LAYOUTS[layout][0]
+        elif layout is not None:
+            layout = _set_custom_layout(cfg, layout, native_profile)
+            if library.abi < (1, 107):
+                raise CapabilityError("truehd_custom_layout")
+            cfg.layout = _TRUEHD_CUSTOM
+            native_profile = POLAR_PROFILE
+            copy_block = partial(_copy_block, custom=layout)
         if layout is not None and presentation != "fourth":
             raise ValueError("TrueHD rendering requires the fourth presentation")
         if native_rates and presentation == "fourth":
@@ -301,10 +316,10 @@ class TruehdReader(_PcmReader[TruehdBlock]):
             raise ValueError("TrueHD rendering options require a target layout")
         library.require("truehd_decode" if layout is None else
                         "truehd_binaural" if layout == "binaural" else "truehd_render")
-        cfg = sized(_ReaderConfig)
+        if library.abi < (1, 107):
+            cfg.struct_size = _ReaderConfig.speakers.offset
         cfg.presentation = _PRESENTATIONS.index(presentation)
         self.layout = layout
-        cfg.layout = LAYOUTS[layout][0] if layout else 0
         cfg.epoch = unsigned("epoch", epoch, 64)
         cfg.required_flags = int(bool(native_rates)) | (int(bool(cloneable)) << 1)
         cfg.cold_start_first_target = bool(cold_start_first_target)
@@ -313,9 +328,11 @@ class TruehdReader(_PcmReader[TruehdBlock]):
             if native_profile not in NATIVE_PROFILES:
                 raise ValueError(f"unknown native profile {native_profile!r}")
             cfg.native_profile_known, cfg.native_profile = 1, NATIVE_PROFILES[native_profile]
+            if not library._query(TRUEHD_RENDER, cfg.native_profile).supported:
+                raise CapabilityError(native_profile)
         if binaural_filters is not None:
             cfg.binaural_filters = filter_set(library.binaural_filters(), binaural_filters).name.encode()
-        super().__init__(library, "truehd", C.byref(cfg), epoch, _Block, _copy_block)
+        super().__init__(library, "truehd", C.byref(cfg), epoch, _Block, copy_block)
 
     def clone(self, epoch: int) -> TruehdReader:
         """Copy decoder history and the unconsumed part of the current input chunk."""

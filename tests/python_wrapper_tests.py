@@ -115,6 +115,13 @@ def concatenate(frames):
     return planes or []
 
 
+def polar_outputs(speaker):
+    """A 64-output array with LFE2 first, LFE and the two front axes last."""
+    ring = tuple(speaker(19, "custom", i + 1, (6 * i - 177, 15, 2.5)) for i in range(60))
+    return (speaker(30, "lfe2", 0, (-60, -20, 2)), *ring, speaker(3, "lfe", 0, None),
+            speaker(19, "custom", 0xfffffffe, (45, 0, 1.5)), speaker(19, "custom", 0xffffffff, (-45, 0, 1.5)))
+
+
 class WrapperTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -7012,13 +7019,20 @@ class SceneTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.library.renderer([channel], native_profile="ooa-room-v1", **options)
         with self.assertRaises(ValueError):
+            self.library.truehd_reader(layout=(channel,), native_profile="ooa-room-v1")
+        with self.assertRaises(ValueError):
+            self.library.truehd_reader(layout=[channel] * 65)
+        # Profile 6 was already available for named targets before the
+        # TrueHD config could carry an array of speakers.
+        with patch.object(self.library, "abi", (1, 106)), self.assertRaises(ooa.CapabilityError) as old:
             self.library.truehd_reader(layout=(channel,), native_profile=polar)
+        self.assertEqual(old.exception.feature, "truehd_custom_layout")
 
         # A library can predate this algorithm while implementing the same ABI.
         query = self.library._query
 
         def without_polar(feature, profile=None, **kwargs):
-            if feature == ooa.OAMD_RENDER and profile == 6:
+            if feature in (ooa.OAMD_RENDER, ooa.TRUEHD_RENDER) and profile == 6:
                 return ooa.CapabilityInfo()
             return query(feature, profile, **kwargs)
 
@@ -7027,6 +7041,10 @@ class SceneTests(unittest.TestCase):
             for selected in (None, polar):
                 with self.subTest(profile=selected), self.assertRaises(ooa.CapabilityError):
                     self.library.renderer((channel,), native_profile=selected, **options)
+            if self.library.abi >= (1, 107) and self.library.feature_support("truehd_render"):
+                with self.assertRaises(ooa.CapabilityError) as unavailable:
+                    self.library.truehd_reader(layout=(channel,))
+                self.assertEqual(unavailable.exception.feature, polar)
 
         if not query(ooa.OAMD_RENDER, 6).supported:
             with self.assertRaises(ooa.CapabilityError):
