@@ -44,7 +44,8 @@ def hra_movie(paths, fragmented, base=48000, movie_clock=48000, *, channels=8, d
         cursor = data.index(b"ddts", cursor) + 4
         core_bytes = ((int.from_bytes(track.samples[0][5:8], "big") >> 4) & 0x3fff) + 1
         duration = int(track.rate != base)
-        flags = duration << 30 | code << 25 | 1 << 24 | 9 << 18 | core_bytes << 4
+        layout = 31 if code == 0 else 9  # Table E-3: unlisted combinations use ChannelLayout.
+        flags = duration << 30 | code << 25 | 1 << 24 | layout << 18 | core_bytes << 4
         bitrates = [len(sample) * 8 * base // 512 for sample in track.samples]
         # E.2.2. The AudioSampleEntry signals the base, ddts the full PCM clock.
         pack_into(">I", data, cursor - 12, base << 16)
