@@ -234,7 +234,7 @@ void block_gain_overlap() {
 
 // TS 102 366 6.9.4, specialized to the first two spectral bins. Integrate
 // I0 over a full turn for an independent reference to the alpha-5 KBD window.
-void two_bin_pcm() {
+void two_bin_pcm(bool converted) {
     constexpr double pi = std::numbers::pi;
     std::array<double, 257> window{};
     double sum = 0;
@@ -253,10 +253,16 @@ void two_bin_pcm() {
         {1024, 2048, true, 0x20, 2}, {-1024, 0, false, 0, 1},
         {0, -2048, true, 0, 1}, {0, 0, false, 0, 1}}};
     Bytes au;
-    for (const auto& b : blocks)
+    for (const auto& b : blocks) {
+        eac3_fixture::ChannelCoding coding{.short_transform_mask = b.short_windows ? 1u : 0u,
+                                          .second_mantissa = static_cast<uint16_t>(b.second)};
+        if (converted) {
+            coding.ac3_source.emplace();
+            if (au.empty()) coding.ac3_source->size_code = 37;
+        }
         au = joined(std::move(au), channel_frame(1, false, static_cast<uint16_t>(b.first), false, {},
-                    {{{31, {}, b.dynrng}, {}}}, {.short_transform_mask = b.short_windows ? 1u : 0u,
-                    .second_mantissa = static_cast<uint16_t>(b.second)}));
+                    {{{31, {}, b.dynrng}, {}}}, coding));
+    }
     Decoder decoder({.drc_scale = 1});
     const auto result = decode_au(decoder, au);
     require(result.frames.size() == blocks.size(), "six single-block transforms");
@@ -616,7 +622,8 @@ int main() {
         parsed_headers();
         programme_gain();
         block_gain_overlap();
-        two_bin_pcm();
+        two_bin_pcm(false);
+        two_bin_pcm(true);
         native_stereo_history();
         extended_programme_history();
         coupling_dither();

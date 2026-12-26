@@ -65,9 +65,6 @@ struct SelectedFrame {
             for (std::size_t i = 0; i < bytes.size(); ++i) normalized[i] = bytes[i ^ 1U];
             bytes = normalized;
         }
-        if (input.frame.header.stream_type == Eac3StreamType::converted_from_ac3)
-            fail(Status::unsupported_substream, Stage::input, origin + byte_offset,
-                 static_cast<int>(Eac3SubstreamIssue::converted_from_ac3));
         if (!eac3::parse_header(bytes, header))
             fail(Status::corrupt_audio, Stage::bitstream_header, origin + byte_offset,
                  header.parser_detail ? header.parser_detail : invalid_audio);

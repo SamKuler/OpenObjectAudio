@@ -26,8 +26,8 @@ enum class Eac3DecodeStatus {
 };
 
 enum class Eac3SubstreamIssue {
-    additional_independent, additional_dependent, converted_from_ac3,
-    dual_mono_with_dependent, dual_mono_dependent_without_channel_map,
+    additional_independent, additional_dependent,
+    dual_mono_with_dependent = 3, dual_mono_dependent_without_channel_map,
     presentation_not_found, conflicting_dependent_channels,
     dual_mono_with_multiple_dependents, channel_union_exceeds_limit
 };

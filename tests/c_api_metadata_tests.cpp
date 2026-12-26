@@ -281,10 +281,32 @@ void access_unit_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg)
         CHECK(diag.backend_known == (stage == OOA_STAGE_BASE));
         a.decoder_destroy(decoder);
     };
-    auto converted = eac3_fixture::mono_frame(6, false, false).bytes;
-    eac3_fixture::write(converted, 16, 2, 2); // strmtyp = converted from AC-3
-    eac3_fixture::update_crc(converted);
-    reject(converted, OOA_ACCESS_UNIT, OOA_UNSUPPORTED, OOA_STAGE_BASE, 0);
+    const std::array<std::optional<uint8_t>, 5> later{};
+    auto converted = eac3_fixture::channel_frame(2, false, 2048, false, {}, {},
+        {.later_dynrng = later, .ac3_source = eac3_fixture::Ac3Source{36}});
+    ooa_probe_input input{sizeof(input)};
+    input.bytes = converted.data();
+    input.byte_count = converted.size();
+    input.at_end = 1;
+    ooa_access_unit_info info{sizeof(info)};
+    CHECK(a.access_unit_probe(&input, &info) == OOA_OK && info.programme_count == 1 &&
+          info.programmes[0].stream_type == OOA_PROGRAMME_CONVERTED_FROM_AC3);
+    auto* decoded = inspect(a, converted);
+    ooa_frame_info frame{sizeof(frame)};
+    CHECK(a.frame_info(decoded, &frame) == OOA_OK && frame.base_decoded && frame.signal_count == 2 &&
+          frame.sample_count == 1536 && !frame.signals_reconstructed && !frame.scene_bound);
+    for (unsigned ch = 0; ch < frame.signal_count; ++ch) {
+        ooa_signal_view signal{sizeof(signal)};
+        CHECK(a.frame_signal(decoded, ch, &signal) == OOA_OK && signal.sample_count == frame.sample_count &&
+              signal.sample_stride == 1 && std::ranges::any_of(std::span(signal.samples, signal.sample_count),
+                                                              [](float x) { return x != 0; }));
+    }
+    a.frame_release(decoded);
+    reject(converted, OOA_ACCESS_UNIT, OOA_BINDING_UNRESOLVED, OOA_STAGE_CARRIER, 0);
+    auto invalid = converted;
+    eac3_fixture::write(invalid, 53, 6, 38); // First undefined AC-3 frmsizecod.
+    eac3_fixture::update_crc(invalid);
+    reject(invalid, OOA_ACCESS_UNIT, OOA_CORRUPT, OOA_STAGE_BASE, 0);
     const auto dep = eac3_fixture::mono_frame(6, false, false, true).bytes;
     const auto offset = converted.size();
     converted.insert(converted.end(), dep.begin(), dep.end());

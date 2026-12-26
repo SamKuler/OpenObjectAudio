@@ -77,8 +77,12 @@ bool enhanced_metadata(Bits& bits, Header& h) noexcept {
     }
     if (h.stream_type == Eac3StreamType::independent && h.num_blocks != 6)
         bits.skip(1); // convsync
-    if (h.stream_type == Eac3StreamType::converted_from_ac3 && (h.num_blocks == 6 || bits.read()))
-        bits.skip(6); // frmsizecod
+    if (h.stream_type == Eac3StreamType::converted_from_ac3) {
+        // E.1.2.2: blkid is implicit for six blocks. Table 4.13 describes
+        // the original AC-3 size code; frmsiz delimits this E-AC-3 frame.
+        const bool first_block = h.num_blocks == 6 || bits.read();
+        if (first_block && bits.read(6) > 37) return false;
+    }
     return bits.ok();
 }
 
@@ -89,8 +93,6 @@ bool parse_header(std::span<const std::uint8_t> normalized, Header& out) noexcep
     const auto [error, prefix] = parse_eac3_syncframe_header(normalized);
     if (error != Eac3Error::none || prefix.byte_order != Eac3ByteOrder::big_endian ||
         prefix.frame_bytes != normalized.size())
-        return false;
-    if (prefix.stream_type == Eac3StreamType::converted_from_ac3 && prefix.substream_id != 0)
         return false;
 
     out.stream_type = prefix.stream_type;

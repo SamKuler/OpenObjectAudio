@@ -468,6 +468,56 @@ void independent_programmes() {
     }
 }
 
+void converted_programme() {
+    using eac3_fixture::Ac3Source;
+    using eac3_fixture::channel_frame;
+    const std::array<std::optional<uint8_t>, 5> later{};
+    const auto stereo = channel_frame(2, false, 4096, false, {}, {}, {.later_dynrng = later});
+    Eac3Decoder selected({.independent_substream_id = 1}), reference;
+    // The same stereo spectrum first in one six-block syncframe, then
+    // split 1 + 2 + 3. Programme zero carries a distinct mono signal.
+    for (const auto& blocks : {std::vector<unsigned>{6}, {1, 2, 3}}) {
+        Bytes au;
+        std::vector<std::size_t> offsets;
+        for (unsigned i = 0; i < blocks.size(); ++i) {
+            const auto updates = std::span(later).first(blocks[i] - 1);
+            append(au, channel_frame(1, false, 1024, false, {}, {}, {.later_dynrng = updates}));
+            offsets.push_back(au.size());
+            auto converted = channel_frame(2, false, 4096, false, {}, {},
+                {.later_dynrng = updates, .substream_id = 1, .ac3_source = i ? Ac3Source{} : Ac3Source{36}});
+            set_aux(converted, container(1), 0);
+            append(au, swap_words(converted));
+        }
+        const auto actual = selected.decode(au, blocks.size(), 500);
+        const auto expected = reference.decode(stereo, blocks.size(), 0);
+        CHECK(actual && actual.frames.size() == blocks.size() && actual.accepted_bytes == au.size());
+        CHECK(expected && expected.frames.size() == 1);
+        const auto& control = expected.frames.front().scene->data();
+        std::size_t sample = 0;
+        for (unsigned i = 0; i < blocks.size(); ++i) {
+            const auto& frame = actual.frames[i];
+            const auto& data = frame.scene->data();
+            CHECK(frame.source_byte_offset == 500 + offsets[i]);
+            CHECK(frame.metadata_owner_byte_offset == frame.source_byte_offset);
+            CHECK(frame.regions.size() == 1 && frame.regions.front().stream_type == Eac3StreamType::converted_from_ac3);
+            CHECK(frame.regions.front().substream_id == 1 && frame.container(0, 0).key_id == 1);
+            CHECK(data.info.start_sample == control.info.start_sample + static_cast<std::int64_t>(sample));
+            CHECK(data.planes.size() == 2 && data.info.sample_count == 256 * blocks[i]);
+            for (unsigned ch = 0; ch < 2; ++ch) {
+                const auto pcm = std::span(control.planes.at(ch).samples).subspan(sample, data.info.sample_count);
+                CHECK(std::ranges::equal(data.planes[ch].samples, pcm));
+            }
+            sample += data.info.sample_count;
+        }
+        au.back() ^= 1;
+        CHECK(Eac3Decoder{}.decode(au, 0, 0)); // Unselected CRC is opaque.
+        Eac3Decoder check_crc({.independent_substream_id = 1});
+        const auto bad = check_crc.decode(au, 0, 500);
+        CHECK(bad.diagnostic.status == Eac3DecodeStatus::corrupt_audio && !bad.accepted_bytes && bad.frames.empty());
+        CHECK(bad.diagnostic.source_byte_offset == 500 + offsets.back());
+    }
+}
+
 void dependent_programme_selection() {
     using eac3_fixture::channel_frame;
     using Gain = eac3_fixture::ProgrammeGain;
@@ -1077,6 +1127,7 @@ int main() {
         dependent_channels();
         multichannel_planes();
         independent_programmes();
+        converted_programme();
         dependent_programme_selection();
         programme_selection_failures();
         multiple_dependent_boundaries();
