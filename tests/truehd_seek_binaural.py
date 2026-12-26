@@ -2,6 +2,7 @@
 """Compare restored TrueHD headphone ranges with a continuous 7.1.4-to-ear render.
 --library adds scene API references for pre-scheduled head motion."""
 import argparse
+import array
 import math
 from pathlib import Path
 import struct
@@ -82,7 +83,17 @@ class BinauralSeekTests(SeekCase):
         # clock from frame 0, in a single call per filter set.
         if self.library is None:
             self.skipTest('scene API reference needs --library')
-        sweep, planes = speaker_sweep()
+        from fixtures.mix_resample import resample
+
+        self.check_head_motion_scene(*speaker_sweep())
+        # The 96 kHz stream starts at 65520 and crosses the restart wrap.
+        # Schedule the same motion on the 48 kHz, zero-based output clock.
+        sweep, high = speaker_sweep(rate=1)
+        rows = resample(zip(*high), 96000, 48000)
+        planes = tuple(array.array('f', ch) for ch in zip(*rows))
+        self.check_head_motion_scene(sweep, planes, '--binaural-96k')
+
+    def check_head_motion_scene(self, sweep, planes, *rate_options):
         count = len(planes[0])
         poses = [(f, turn(1.2 * math.sin(f / 97), 0.5 * math.sin(f / 151))) for f in range(0, count + 400, 96)]
         with self.library.renderer('7.1.4', sample_rate=48000) as bed:
@@ -93,7 +104,7 @@ class BinauralSeekTests(SeekCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = self.poses_file(tmp, poses)
             for name in FILTERS:
-                with self.subTest(filters=name):
+                with self.subTest(filters=name, rate_options=rate_options):
                     with self.library.renderer('binaural', sample_rate=48000, binaural_filters=name) as renderer:
                         for f, pose in poses:
                             renderer.add_head_pose(f, pose)
@@ -101,9 +112,48 @@ class BinauralSeekTests(SeekCase):
                         tail = renderer.drain()
                         expected = b''.join(EARS.pack(*row) for row in zip(
                             *((a + b)[255:255 + count] for a, b in zip(block.planes, tail.planes))))
-                    options = ('--target', 'binaural', '--filters', name, '--head-poses', path)
+                    options = ('--target', 'binaural', '--filters', name, '--head-poses', path, *rate_options)
                     self.check_ranges(sweep, expected, 2, [(0, count), (517, 300), (40, 1), (839, 1)],
                                       *options, '--interval', '200')
+
+    def test_binaural_96k_clocks_and_tail(self):
+        from truehd_native_rate import motion96
+        from truehd_probe import SMPTE_TIMESTAMP
+
+        data = motion96((7, 11))
+        mode = ('--target', 'binaural', '--binaural-96k')
+        self.invoke(data, '0 1', *mode, reject=True)
+        # All 89 aligned samples come from drain. Restore inside the
+        # resampler lookahead and again just before the short final AU.
+        for clock in ('pcm', 'metadata-48k'):
+            with self.subTest(clock=clock):
+                options = (*mode, '--evolution-clock', clock, '--profile', 'ooa-room-v1')
+                expected = self.render(data, 'binaural', *options[2:])
+                cuts = [(88, 1), (39, 41), (0, 89), (80, 9), (38, 4), (88, 1)]
+                stats = self.check_ranges(SMPTE_TIMESTAMP + data, expected, 2, cuts, *options, '--interval', '40')
+                self.assertEqual((stats['frames'], stats['sample_rate'], stats['delay_samples']), (89, 48000, 295))
+                self.assertEqual((stats['source_first_sample'], stats['source_frames'], stats['source_sample_rate']),
+                                 (65520, 177, 96000))
+                self.assertEqual(stats['preroll_frames'], sum(start % 40 for start, _ in cuts))
+                self.invoke(data, '88 2', *options, reject=True)
+        old = timeline()
+        reference, _ = self.invoke(old, '0 353', '--target', 'binaural')
+        raw, stats = self.invoke(old, '0 353', *mode)
+        self.assertEqual(raw, reference)
+        self.assertEqual((stats['source_frames'], stats['source_sample_rate'], stats['delay_samples']),
+                         (353, 48000, 255))
+
+    def test_binaural_96k_input_selection(self):
+        from truehd_containers import fourth_96k_cases
+
+        for mode in (('--target', '7.1.4'), ('--presentation', '3')):
+            self.invoke(timeline(), '0 1', '--binaural-96k', *mode, reject=True)
+        extra = evolution(points('L', lfe=True, snap=True), 0)
+        for name, data, _, scale in fourth_96k_cases(extra=extra):
+            if scale is not None:
+                with self.subTest(container=name):
+                    self.invoke(data, '0 1', '--target', 'binaural', '--binaural-96k', reject=True)
+                    self.render(data, 'binaural', '--binaural-96k', error='raw TrueHD')
 
     def test_head_pose_options(self):
         data = timeline()

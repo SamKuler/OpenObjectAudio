@@ -37,14 +37,15 @@ constexpr auto usage =
 #endif
     "  [--profile NAME] [--assume-au-offset]\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    "  --target binaural (48 kHz) accepts --filters oar-ambient|oar-direct|oar-reverberant\n"
-    "  and --head-poses FILE: lines of 'frame w x y z', frames before container edits\n"
+    "  --target binaural [--binaural-96k] [--filters oar-ambient|oar-direct|oar-reverberant]\n"
+    "  --binaural-96k accepts 48 or 96 kHz raw FBA. Headphone output is always 48 kHz.\n"
+    "  --head-poses FILE: lines of 'frame w x y z', 48 kHz frames before container edits\n"
 #endif
 #endif
     "  [--interval FRAMES] [--max-checkpoints N]\n"
     "  [--stream N] [--segment N]  (zero-based stream, independent MKV clock segment)\n"
     "  input output.f32le\n"
-    "Each line contains a zero-based start frame and a positive frame count.\n"
+    "Ranges and checkpoint intervals count output frames. Each line gives a zero-based start and a positive count.\n"
     "The new output file contains the requested slices in order, interleaved in C API order.\n";
 
 template<class T>
@@ -62,6 +63,7 @@ struct Options {
     std::size_t limit{128};
     std::optional<unsigned> stream, segment;
     std::uint32_t evolution_clock{};
+    bool binaural_96k{};
     const char* ranges{};
     const char* poses{};
 #ifdef OOA_HAVE_LAYOUT_FILE
@@ -78,6 +80,10 @@ Options parse(int argc, char** argv) {
         const std::string_view key(argv[i]);
         if (key == "--assume-au-offset") {
             config.assume_au_offset = 1;
+            continue;
+        }
+        if (key == "--binaural-96k" && !opt.binaural_96k) {
+            opt.binaural_96k = true;
             continue;
         }
         if (++i >= argc - 2) throw std::invalid_argument(usage);
@@ -123,8 +129,11 @@ Options parse(int argc, char** argv) {
         else throw std::invalid_argument(usage);
     }
     if (!selected || !opt.ranges) throw std::invalid_argument(usage);
-    if (opt.evolution_clock && (config.layout == OOA_TRUEHD_SIGNALS || config.layout == OOA_BINAURAL))
-        throw std::invalid_argument("--evolution-clock requires a speaker target");
+    if (opt.binaural_96k && config.layout != OOA_BINAURAL)
+        throw std::invalid_argument("--binaural-96k requires --target binaural");
+    if (opt.evolution_clock &&
+        (config.layout == OOA_TRUEHD_SIGNALS || (config.layout == OOA_BINAURAL && !opt.binaural_96k)))
+        throw std::invalid_argument("--evolution-clock requires a speaker target or --binaural-96k");
     if (opt.poses && config.layout != OOA_BINAURAL) throw std::invalid_argument("--head-poses requires --target binaural");
     if (config.binaural_filters && config.layout != OOA_BINAURAL)
         throw std::invalid_argument("--filters requires --target binaural");
@@ -144,7 +153,7 @@ Index open_index(const Options& options) {
     if (const auto status = ooa_get_api(1, 7, sizeof(api), &api); status != OOA_OK)
         throw Index::Error(status);
     auto config = options.config;
-    if (config.layout != OOA_BINAURAL) {
+    if (config.layout != OOA_BINAURAL || options.binaural_96k) {
         // Each output mode negotiates its own rates. A worker without
         // the requested extension can still process a 48 kHz input.
         ooa_capability_query query{};
@@ -153,6 +162,10 @@ Index open_index(const Options& options) {
             query.feature = OOA_CAP_TRUEHD_DECODE;
             query.required_flags = config.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K
                                                                              : OOA_TRUEHD_NATIVE_RATES;
+        } else if (options.binaural_96k) {
+            query.feature = OOA_CAP_TRUEHD_BINAURAL;
+            query.required_flags = OOA_TRUEHD_BINAURAL_96K | OOA_TRUEHD_CLONEABLE |
+                                   config.required_flags | options.evolution_clock;
         } else {
             query.feature = OOA_CAP_TRUEHD_RENDER;
             query.required_flags = OOA_TRUEHD_RENDER_96K | options.evolution_clock;
@@ -164,6 +177,7 @@ Index open_index(const Options& options) {
         const auto status = api.query_capability(&query, &info);
         if (status != OOA_OK && status != OOA_UNSUPPORTED) throw Index::Error(status);
         if (status == OOA_OK && info.supported) config.required_flags = query.required_flags;
+        else if (options.binaural_96k) throw std::runtime_error("loaded libooa cannot apply --binaural-96k");
         else if (options.evolution_clock) throw std::runtime_error("loaded libooa cannot apply --evolution-clock");
     }
     return Index(api, config, options.interval, options.limit);
@@ -179,6 +193,9 @@ class Track {
     std::vector<std::uint8_t> bytes_;
     u64 frames_{}, prefix_{};
     unsigned au_frames_{}, delay_{};
+    unsigned source_rate_{};
+    u64 source_frames_{};
+    std::int64_t source_first_sample_{};
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
     std::optional<cli::PacketSeekSource> packets_;
@@ -265,6 +282,7 @@ public:
         if (!input_) throw std::runtime_error("cannot open input");
         if (options.poses) queue_poses(options.poses);
         if (options.stream || options.segment || TruehdContainer::recognizes(input_)) {
+            if (options.binaural_96k) throw std::invalid_argument("--binaural-96k requires raw TrueHD input");
             TruehdContainer demux(path, options.stream, options.segment);
             map_packets(demux);
             pts_ = demux.segment_pts();
@@ -272,7 +290,16 @@ public:
         } else
         {
             cli::TruehdRawInput raw;
-            while (input_) index_.append(raw.next(input_));
+            while (input_) {
+                index_.append(raw.next(input_), [this](const ooa_truehd_block& block) {
+                    if (!source_frames_) {
+                        source_first_sample_ = block.source_sample;
+                        source_rate_ = block.source_sample_rate;
+                        delay_ = block.delay_samples;
+                    }
+                    source_frames_ += block.source_frames;
+                });
+            }
             prefix_ = raw.timestamp().size();
             if (input_.bad() || !input_.eof()) throw std::runtime_error("FBA read failed");
             input_.clear();
@@ -285,6 +312,11 @@ public:
     void report_segment(unsigned segment) const {
         std::cout << R"(,"segment":)" << segment << R"(,"segment_pts":)" << pts_.value()
                   << R"(,"time_base":[)" << time_base_.first << ',' << time_base_.second << ']';
+    }
+
+    void report_source() const {
+        std::cout << R"(,"source_sample_rate":)" << source_rate_ << R"(,"source_frames":)" << source_frames_
+                  << R"(,"source_first_sample":)" << source_first_sample_ << R"(,"delay_samples":)" << delay_;
     }
 
     u64 frames() const { return frames_; }
@@ -406,6 +438,7 @@ int ooa_truehd_seek_main(int argc, char** argv) {
         std::cout << "{\"frames\":" << track.frames() << ",\"channels\":" << track.index().channels()
                   << ",\"sample_rate\":" << track.index().sample_rate();
         if (options.segment) track.report_segment(*options.segment);
+        if (options.binaural_96k) track.report_source();
 #ifdef OOA_HAVE_LAYOUT_FILE
         if (options.layout_file) {
             boost::json::array order;

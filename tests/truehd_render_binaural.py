@@ -30,8 +30,10 @@ def impulse(role, units=24):
     return data + b''.join(minor(i, silence) for i in range(2, units))
 
 
-def speaker_sweep():
-    """A 40-sample burst on each 7.1.4 role, then a simultaneous signed mix."""
+def speaker_sweep(*, rate=0):
+    """One AU on each 7.1.4 role, then a simultaneous signed mix."""
+    size = 40 << rate
+    start = 65520 if rate else 0
     names = LAYOUTS['7.1.4'].split()
     roles = ['LFE'] + [name for name in reversed(names) if name != 'LFE']
     payload = dynamic_payload(roles, has_lfe=True, snap=True)
@@ -41,11 +43,12 @@ def speaker_sweep():
     for i, row in enumerate(rows):
         values = [row.get(role, 0) for role in roles]
         if i == 0:
-            data += fourth(DYNAMIC, 0, values=values, steps=(14,) * len(roles), extra=evolution(payload, 0))
+            data += fourth(DYNAMIC, 0, values=values, steps=(14,) * len(roles), extra=evolution(payload, 0),
+                           rate=rate, time=start)
         else:
-            data += minor(i, values)
+            data += minor(start // size + i, values, size=size)
     # Book 0, quantization step 14 and signed 24-bit normalization.
-    planes = tuple(array.array('f', (row.get(name, 0) / 512 for row in rows for _ in range(40)))
+    planes = tuple(array.array('f', (row.get(name, 0) / 512 for row in rows for _ in range(size)))
                    for name in names)
     return data, planes
 
@@ -55,11 +58,43 @@ class BinauralTests(RenderCase):
 
     def test_native_rate_rejected_before_clock_selection(self):
         from truehd_native_rate import motion96
-        # Neither a known nor an ambiguous outer clock makes a 96 kHz
-        # speaker signal suitable for the 48 kHz headphone filter bank.
+        # Default headphone mode checks the source rate before the OAMD clock.
         for offsets in ((0, 0), (7, 11)):
             with self.subTest(offsets=offsets):
                 self.render(motion96(offsets), 'binaural', error='requires_48khz')
+
+    def test_binaural_96k_alignment(self):
+        from fixtures.mix_resample import resample
+        from truehd_native_rate import speaker96, speaker96_rows
+
+        if self.library is None:
+            self.skipTest('scene API reference needs --library')
+        # 177 source samples retain positions 0, 2, ... 176. Filter the
+        # authored columns as a whole, including silence just past the end.
+        rows = resample(speaker96_rows() + [(0.,) * 6], 96000, 48000)
+        planes = tuple(array.array('f', plane) for plane in zip(*(row + (0.,) * 6 for row in rows)))
+        with self.library.renderer('7.1.4', sample_rate=48000) as bed:
+            speakers = bed.speakers
+        for name in FILTERS:
+            with self.subTest(filters=name):
+                expected = self.scene_reference(speakers, planes, name)
+                raw = self.render(speaker96(), 'binaural', '--binaural-96k', '--filters', name)
+                self.compare(raw, expected, delta=1e-7)
+
+    def test_binaural_96k_ranges_and_clocks(self):
+        from truehd_native_rate import motion96
+
+        options = ('binaural', '--binaural-96k')
+        data = motion96((7, 11))
+        self.render(data, *options, error='unsupported_oamd_clock')
+        pcm = self.render(data, *options, '--evolution-clock', 'metadata-48k')
+        self.assertEqual(len(pcm), 89 * EARS.size)
+        self.assertEqual(pcm, self.render(motion96((14, 22)), *options, '--evolution-clock', 'pcm'))
+        self.assertNotEqual(pcm, self.render(data, *options, '--evolution-clock', 'pcm'))
+        cut = self.render(data, *options, '--evolution-clock', 'metadata-48k', '--start-sample', '39', '--frames', '50')
+        self.assertEqual(cut, pcm[39 * EARS.size:])
+        self.render(data, *options, '--evolution-clock', 'pcm', '--start-sample', '89', error='range_out_of_bounds')
+        self.assertEqual(self.render(timeline(), *options), self.render(timeline(), 'binaural'))
 
     def test_sides_and_filter_length(self):
         for near, role in enumerate(('Ls', 'Rs')):

@@ -111,7 +111,8 @@ void usage() {
                  "[--assume-au-offset] [--evolution-clock pcm|metadata-48k] --output FILE.wav [--overwrite]\n"
                  "TrueHD decode --base selects presentation 2, --scene exports presentation 3 signals.\n"
                  "--assume-au-offset treats omitted TrueHD outer offsets as zero for known encoders.\n"
-                 "For a known TrueHD speaker-rendering source, --evolution-clock interprets outer offsets and\n"
+                 "TrueHD binaural output is 48 kHz stereo. Raw 96 kHz TrueHD uses automatic rate conversion.\n"
+                 "For TrueHD speakers or 96 kHz binaural input, --evolution-clock interprets outer offsets and\n"
                  "durations in PCM samples or 48 kHz ticks. At 96 kHz the default accepts only zero offsets\n"
                  "and no explicit duration. OAMD updates and ramps always use 48 kHz ticks.\n"
                  "ooa tracks INPUT\n"
@@ -666,8 +667,7 @@ Options parse(int argc, char **argv) {
         throw po::error("render requires exactly one of --target or --layout-file");
     if (vars.count("target") && !targets.contains(o.target)) throw po::error("unknown target layout");
     if (vars.count("evolution-clock")) {
-        if (o.target == "binaural" || o.base)
-            throw po::error("--evolution-clock requires TrueHD speaker rendering");
+        if (o.base) throw po::error("--evolution-clock requires TrueHD rendering");
         const auto &clock = vars["evolution-clock"].as<std::string>();
         if (clock == "pcm") o.evolution_clock = OOA_TRUEHD_EVOLUTION_PCM;
         else if (clock == "metadata-48k") o.evolution_clock = OOA_TRUEHD_EVOLUTION_48K;
@@ -1146,10 +1146,12 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
             supported_truehd = render_profiles(api, i);
         }
     }
-    json::array rates, fourth_rates, speaker_rates;
+    json::array rates, fourth_rates, speaker_rates, binaural_input_rates;
     for (const int rate : truehd_fourth_rates) {
         if (truehd_fourth_rate_supported(api, rate)) fourth_rates.emplace_back(rate);
         if (truehd_speaker_rate_supported(api, rate)) speaker_rates.emplace_back(rate);
+        if (supports(api, OOA_CAP_TRUEHD_BINAURAL, rate == 48000 ? 0u : OOA_TRUEHD_BINAURAL_96K))
+            binaural_input_rates.emplace_back(rate);
     }
     for (const int rate : truehd_rates)
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
@@ -1162,6 +1164,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"truehd_fourth_rates", std::move(fourth_rates)},
                      {"truehd_speaker_rates", std::move(speaker_rates)},
+                     {"truehd_binaural_input_rates", std::move(binaural_input_rates)},
                      {"mpegh_fd_oam_reuse", api.abi_minor >= 112 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE)},
                      {"mpegh_fd_bed_22_2", api.abi_minor >= 111 &&
@@ -1725,7 +1728,7 @@ void reject_dts_options(const DtsOptions &options) {
 }
 void reject_truehd_timing(const Options &options) {
     if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
-    if (options.evolution_clock) throw po::error("--evolution-clock requires TrueHD speaker rendering");
+    if (options.evolution_clock) throw po::error("--evolution-clock requires TrueHD rendering");
 }
 int run_iamf(const Options &options) {
     reject_dts_options(options.dts);

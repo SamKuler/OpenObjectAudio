@@ -23,6 +23,8 @@ def main() -> int:
                    if out["tri_state"] else lib.capabilities())
         if queries:
             report = lib.capability_report()
+            if "truehd_binaural_96k" in queries:
+                report["truehd_binaural_96k"] = 96000 in report["truehd_binaural_input_rates"]
             out["flag_queries"] = {name: report[name] for name in queries}
     except Exception as error:  # noqa: BLE001 - the tool reports any refusal as a failed cell
         out["error"] = f"{type(error).__name__}: {error}"

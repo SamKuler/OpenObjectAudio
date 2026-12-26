@@ -45,7 +45,8 @@ void usage(std::ostream& out) {
     for (auto [name, id] : layouts) out << ' ' << name;
     out << "\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
-           "Headphones: --target binaural [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
+           "Headphones: --target binaural [--binaural-96k] [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
+           "--binaural-96k accepts 48 or 96 kHz raw FBA. Headphone ranges count 48 kHz output frames.\n"
 #endif
            "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1, ooa-polar-v1.\n"
            "Ranges count from frame zero. The full stream is decoded and checked. Output must be a new file.\n";
@@ -67,6 +68,7 @@ struct Options {
     OamdRenderConfig config;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::optional<std::string_view> filters;
+    bool binaural_96k{};
 #endif
 };
 
@@ -81,6 +83,12 @@ bool parse(int argc, char** argv, Options& options) {
             options.assume_au_offset = true;
             continue;
         }
+#ifdef OOA_HAVE_SCENE_BINAURAL
+        if (key == "--binaural-96k" && !options.binaural_96k) {
+            options.binaural_96k = true;
+            continue;
+        }
+#endif
         if (++i >= argc - 2) return false;
         const std::string_view value(argv[i]);
         if (value.empty()) return false;
@@ -118,10 +126,10 @@ bool parse(int argc, char** argv, Options& options) {
         if (name == options.target) options.config.target = make_oamd_layout(id);
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if (options.target == "binaural") {
-        if (options.clock != TruehdEvolutionClock::unambiguous) return false;
+        if (!options.binaural_96k && options.clock != TruehdEvolutionClock::unambiguous) return false;
         options.config.target = make_oamd_layout(OamdLayout::surround_7_1_4);
         if (!options.filters) options.filters = default_binaural_filter_set;
-    } else if (options.filters) return false;
+    } else if (options.filters || options.binaural_96k) return false;
 #endif
     if (options.config.target.empty()) return false;
     options.config.sample_rate = 48000;
@@ -136,28 +144,32 @@ bool parse(int argc, char** argv, Options& options) {
     return false;
 }
 
+enum class Output { speakers, binaural, binaural_96k };
+
 // The renderer and its headphone filters, copied together for MP4 edits
 // that replay earlier media.
-template<bool Headphones>
+template<Output mode>
 struct Worker {
     std::unique_ptr<TruehdRenderer> renderer;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::unique_ptr<SceneBinauralRenderer> ears;
+    ooa::detail::TruehdBinauralBed bed;
 #endif
     auto push(std::span<const std::uint8_t> bytes) {
-        // Enforce the filter bank's input rate before interpreting OAMD.
-        if constexpr (Headphones) return renderer->push(bytes);
+        // The default headphone mode requires a 48 kHz source.
+        if constexpr (mode == Output::binaural) return renderer->push(bytes);
         else return renderer->push_native(bytes);
     }
     TruehdRenderResult finish() { return renderer->finish(); }
 };
 
-template<bool Headphones>
-std::unique_ptr<Worker<Headphones>> copy_worker(const Worker<Headphones>& from) {
-    auto to = std::make_unique<Worker<Headphones>>();
+template<Output mode>
+std::unique_ptr<Worker<mode>> copy_worker(const Worker<mode>& from) {
+    auto to = std::make_unique<Worker<mode>>();
     to->renderer = from.renderer->clone(0);
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    if constexpr (Headphones) {
+    if constexpr (mode != Output::speakers) {
+        to->bed = from.bed;
         to->ears = from.ears->clone(0);
         if (!to->ears) throw std::runtime_error("binaural state cannot be copied for an MP4 edit replay");
     }
@@ -165,15 +177,17 @@ std::unique_ptr<Worker<Headphones>> copy_worker(const Worker<Headphones>& from) 
     return to;
 }
 
-template<bool Headphones>
+template<Output mode>
 bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRenderer> renderer, const Options& options) {
     std::vector<std::uint8_t> packed;
     unsigned delay_remaining = 0, sample_rate = 0;
     auto channels = static_cast<unsigned>(options.config.target.size());
-    auto worker = std::make_unique<Worker<Headphones>>();
+    auto worker = std::make_unique<Worker<mode>>();
     worker->renderer = std::move(renderer);
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    if constexpr (Headphones) {
+    if constexpr (mode != Output::speakers) {
+        if (options.binaural_96k && input.stream_index())
+            throw std::invalid_argument("--binaural-96k requires raw TrueHD input");
         SceneBinauralConfig config;
         config.rendered_bed = true;
         config.filters = *options.filters;
@@ -186,11 +200,10 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
             return false;
         }
         worker->ears = std::move(setup.renderer);
-        delay_remaining = worker->ears->delay_samples();
         channels = 2;
-    }
+    } else
 #endif
-    input.output_format(channels * 4, delay_remaining);
+        input.output_format(channels * 4);
     const auto failed = [&](const auto& result) {
         std::cerr << "TrueHD AU at byte " << input.timestamp().size() + result.byte_offset
                   << ": " << result.error << '\n';
@@ -228,15 +241,18 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     };
     const auto consume = [&](const auto& block) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if constexpr (Headphones) {
-            sample_rate = 48000;
-            auto bed = ooa::detail::truehd_bed(block, options.config.target);
-            const auto result = worker->ears->process_bed(std::move(bed));
+        if constexpr (mode != Output::speakers) {
+            const auto result = worker->bed.process(*worker->ears, block, options.config.target);
             if (!result.audio) {
                 std::cerr << "Binaural rendering failed at byte " << input.timestamp().size() + block.byte_offset << '\n';
                 return false;
             }
-            return write(result.audio->planes, block.frames);
+            if (!sample_rate) {
+                sample_rate = result.audio->info.sample_rate;
+                delay_remaining = worker->bed.delay_samples(*worker->ears);
+                input.output_format(channels * 4, delay_remaining);
+            }
+            return write(result.audio->planes, result.audio->info.sample_count);
         } else
 #endif
         {
@@ -246,11 +262,11 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     };
     // Headphone filters trail their input. Each pass of an MP4 edit replay
     // ends with that tail.
-    const auto drain = [&]([[maybe_unused]] Worker<Headphones>& done) {
+    const auto drain = [&]([[maybe_unused]] Worker<mode>& done) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if constexpr (Headphones) {
-            const auto tail = done.ears->flush();
-            const auto delay = done.ears->delay_samples();
+        if constexpr (mode != Output::speakers) {
+            const auto tail = done.bed.flush(*done.ears, 0, options.config.target);
+            const auto delay = done.bed.delay_samples(*done.ears);
             if (!tail.audio || tail.audio->info.sample_count < delay) {
                 std::cerr << "Binaural flush failed\n";
                 return false;
@@ -260,7 +276,7 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
 #endif
         return true;
     };
-    if (!truehd_blocks(input, worker, copy_worker<Headphones>, consume, failed, drain)) return false;
+    if (!truehd_blocks(input, worker, copy_worker<mode>, consume, failed, drain)) return false;
     if (!input.finish_silence(fill)) return false;
     const auto written = input.written();
     std::cout << sample_rate << " Hz, " << options.target;
@@ -292,9 +308,10 @@ int ooa_truehd_render_main(int argc, char** argv) try {
     }
     return truehd_file(argv[argc - 2], argv[argc - 1], options.range, [&](TruehdInput& input, std::FILE* output) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if (options.filters) return render<true>(input, output, std::move(setup.renderer), options);
+        if (options.binaural_96k) return render<Output::binaural_96k>(input, output, std::move(setup.renderer), options);
+        if (options.filters) return render<Output::binaural>(input, output, std::move(setup.renderer), options);
 #endif
-        return render<false>(input, output, std::move(setup.renderer), options);
+        return render<Output::speakers>(input, output, std::move(setup.renderer), options);
     });
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

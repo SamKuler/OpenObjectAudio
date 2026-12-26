@@ -2,6 +2,7 @@
 #include "truehd.hpp"
 #include "truehd_input.hpp"
 
+#include <boost/program_options/errors.hpp>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -125,8 +126,20 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     config = request.config;
     if (inspect) config.presentation = map.masks[3] ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
     const auto clock = config.required_flags;
-    if (config.layout != OOA_TRUEHD_SIGNALS && (map.sample_rate != 48000 || clock)) {
-        if (config.layout == OOA_BINAURAL) throw std::runtime_error("TrueHD binaural rendering requires 48 kHz");
+    const bool downsample = config.layout == OOA_BINAURAL && map.sample_rate == 96000;
+    if (config.layout == OOA_BINAURAL) {
+        if (clock && !downsample)
+            throw boost::program_options::error("--evolution-clock requires 96 kHz input for TrueHD binaural rendering");
+        if (downsample) {
+            if (source != TruehdSource::raw)
+                throw std::runtime_error("96 kHz TrueHD binaural rendering requires a raw stream");
+            config.required_flags |= OOA_TRUEHD_BINAURAL_96K;
+            if (!supports(api, OOA_CAP_TRUEHD_BINAURAL, config.required_flags))
+                throw std::runtime_error("96 kHz TrueHD binaural rendering requires libooa ABI 1.114 with headphone support");
+        } else if (map.sample_rate != 48000) {
+            throw std::runtime_error("TrueHD binaural rendering requires 48 or 96 kHz input");
+        }
+    } else if (config.layout != OOA_TRUEHD_SIGNALS && (map.sample_rate != 48000 || clock)) {
         if (!truehd_speaker_rate_supported(api, map.sample_rate, clock))
             throw std::runtime_error("TrueHD speaker rendering unavailable at " +
                                      std::to_string(map.sample_rate) + " Hz" +
@@ -204,7 +217,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         }
         return true;
     };
-    uint64_t units = 0;
+    uint64_t units = 0, source_frames = 0;
     uint32_t skip_delay = 0;
     // An empty chunk finishes the reader, unless a replay has already
     // produced every exported sample.
@@ -250,6 +263,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         }
         if (!block.filter_tail) {
             ++units;
+            if (downsample) source_frames += block.source_frames;
             if (inspect) {
                 json::object row{{"type","frame"},{"source_byte_offset",block.source_byte_offset},
                                  {"output_sample",block.output_sample},{"frames",block.frames},
@@ -291,6 +305,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     }
     json::object end{{"type","end"},{"frames",units},{"exported_samples",inspect ? 0 : input.written()},
                      {"exported_leading_silence",leading_silence},{"exported_edit_silence",edit_silence}};
+    if (downsample) end["source_frames"] = source_frames;
     if (input.replays()) {
         // frames counts replayed AUs again.
         end["replay_states"] = input.replay_points();

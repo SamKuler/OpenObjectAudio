@@ -51,6 +51,7 @@ endif()
 
 add_library(ooa STATIC
     src/bit_reader.cpp
+    src/mix_resampler.cpp
     src/eac3_access_unit.cpp
     src/eac3_stream_framer.cpp
     src/emdf.cpp

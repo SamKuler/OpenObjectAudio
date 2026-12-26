@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Rate conversion for ExSS mix voices, checked against an independent direct
 // convolution and against analytic tones, sweeps and impulses.
-#include "../src/dts/mix_resampler.hpp"
+#include "../src/mix_resampler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +14,7 @@
 #include <vector>
 
 namespace {
-using ooa::dts::MixResampler;
+using ooa::MixResampler;
 using Signal = std::vector<float>;
 
 struct Clock {

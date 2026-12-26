@@ -228,8 +228,12 @@ class WrapperTests(unittest.TestCase):
                 if abi >= (1, 112):
                     fields += ("mpegh_fd_oam_reuse",)
                 fields += fd_queries
+                if abi >= (1, 114):
+                    fields += ("truehd_binaural_input_rates",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
+                if abi < (1, 114):
+                    report.pop("truehd_binaural_input_rates", None)
                 self.assertEqual({key: reported[key] for key in report}, report)
                 self.assertEqual(reported["iamf"] is not None, features["iamf_decode"])
                 self.assertEqual(reported["binaural_filters"], [
@@ -646,8 +650,6 @@ class WrapperTests(unittest.TestCase):
                 lib.truehd_reader(presentation="fourth", native_rates=True)
             self.assertEqual(old.exception.feature, "truehd_fourth_96k")
             self.assertFalse(old.exception.recognized)
-        with self.assertRaises(ValueError):
-            lib.truehd_reader(layout="binaural", native_rates=True)
         if lib.abi < (1, 110):
             return
 
@@ -720,12 +722,77 @@ class WrapperTests(unittest.TestCase):
                     reader.reset()
                     self.assertEqual(concatenate(reader.decode([timeline()])), original)
 
+    def test_truehd_binaural_input_rates(self):
+        lib = self.library
+        if not hasattr(lib, "can_render_truehd_binaural_96k"):
+            self.skipTest("Python package predates the binaural input rate query")
+        key = "truehd_binaural_input_rates"
+        if not lib.feature_support("truehd_binaural"):
+            self.assertEqual(lib.capability_report()[key], [])
+            self.assertFalse(lib.can_render_truehd_binaural_96k())
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                lib.truehd_reader(layout="binaural", native_rates=True)
+            self.assertEqual(missing.exception.feature, "truehd_binaural")
+            return
+        with patch.object(lib, "abi", min(lib.abi, (1, 113))):
+            self.assertEqual(lib.capability_report()[key], [48000])
+            self.assertFalse(lib.can_render_truehd_binaural_96k())
+            with self.assertRaises(ooa.CapabilityError) as old:
+                lib.truehd_reader(layout="binaural", native_rates=True)
+            self.assertEqual(old.exception.feature, "truehd_binaural_96k")
+            self.assertFalse(old.exception.recognized)
+
+        from truehd_native_rate import motion96
+        from truehd_render import timeline
+        options = dict(layout="binaural", binaural_filters="oar-direct")
+        with lib.truehd_reader(**options) as reader:
+            normal = list(reader.decode([timeline()]))
+            reader.reset()
+            with self.assertRaises(ooa.Error) as unsupported:
+                list(reader.decode([motion96()]))
+            self.assertEqual(unsupported.exception.status_name, "unsupported")
+        if lib.abi < (1, 114):
+            for b in normal:
+                self.assertEqual((b.source_sample_rate, b.source_frames, b.source_sample), (None, None, None))
+            return
+
+        self.assertEqual(lib.capability_report()[key], [48000, 96000])
+        self.assertTrue(lib.can_render_truehd_binaural_96k())
+        # An older table still has the reader entry points. Only pose
+        # scheduling and trajectory snapshots need the later function.
+        short = self.short_table(ooa.Table.truehd_add_head_pose)
+        self.assertFalse(short.can_clone_truehd_head_poses())
+        with self.assertRaises(ooa.CapabilityError) as unavailable:
+            short.truehd_reader(**options, native_rates=True, clone_head_poses=True)
+        self.assertFalse(unavailable.exception.recognized)
+        with short.truehd_reader(**options, native_rates=True) as reader:
+            with self.assertRaises(ooa.CapabilityError):
+                reader.add_head_pose(0, (1, 0, 0, 0))
+            self.assertEqual(list(reader.decode([timeline()])), normal)
+        with lib.truehd_reader(**options, native_rates=True) as reader:
+            self.assertEqual(list(reader.decode([timeline()])), normal)
+            reader.reset()
+            with self.assertRaises(ooa.Error) as ambiguous:
+                list(reader.decode([motion96((1, 2))]))
+            self.assertEqual(ambiguous.exception.status_name, "unsupported")
+            self.assertEqual(ambiguous.exception.diagnostic["epoch"], 1)
+        # An outer offset in metadata ticks applies at twice its value
+        # on the source clock, before the bed is converted to 48 kHz.
+        with lib.truehd_reader(**options, native_rates=True, evolution_clock="pcm") as reader:
+            pcm = concatenate(reader.decode([motion96((2, 4))]))
+            reader.reset()
+            earlier = concatenate(reader.decode([motion96((1, 2))]))
+        with lib.truehd_reader(**options, native_rates=True, evolution_clock="metadata-48k") as reader:
+            metadata = concatenate(reader.decode([motion96((1, 2))]))
+        self.assertEqual(metadata, pcm)
+        self.assertNotEqual(metadata, earlier)
+
     def test_truehd_speaker_evolution_clock(self):
         lib = self.library
         if lib.abi < (1, 111) and not hasattr(ooa, "TRUEHD_EVOLUTION_PCM"):
             self.skipTest("Python package predates the Evolution clock option")
         for layout, native, clock in ((None, True, "pcm"), ("5.1", False, "pcm"),
-                                      ("binaural", True, "pcm"), ("5.1", True, "auto")):
+                                      ("binaural", False, "pcm"), ("5.1", True, "auto")):
             with self.subTest(layout=layout, native=native, clock=clock), self.assertRaises(ValueError):
                 lib.truehd_reader(layout=layout, native_rates=native, evolution_clock=clock)
         if not lib.feature_support("truehd_render") or lib.abi < (1, 111):

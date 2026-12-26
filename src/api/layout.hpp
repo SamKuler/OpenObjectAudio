@@ -430,7 +430,8 @@ OOA_LAYOUT(ooa_truehd_block,
     OOA_FIELD_END(frames), OOA_FIELD_END(channels), OOA_FIELD_END(presentation), OOA_FIELD_END(substream_mask),
     OOA_FIELD_END(layout), OOA_FIELD_END(delay_samples), OOA_FIELD_END(filter_tail), OOA_FIELD_END(planes),
     OOA_FIELD_END(speaker_roles), OOA_FIELD_END(slots), OOA_FIELD_END(oamd), OOA_FIELD_END(oamd_bytes),
-    OOA_FIELD_END(offset_known), OOA_FIELD_END(sample_offset), OOA_FIELD_END(uninterpreted_extra))
+    OOA_FIELD_END(offset_known), OOA_FIELD_END(sample_offset), OOA_FIELD_END(uninterpreted_extra),
+    OOA_FIELD_END(source_sample_rate), OOA_FIELD_END(source_frames), OOA_FIELD_END(source_sample))
 OOA_LAYOUT(ooa_probe_input,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(bytes), OOA_FIELD_END(byte_count),
     OOA_FIELD_END(at_end), OOA_FIELD_END(reserved))
@@ -668,8 +669,16 @@ template<class T> ooa_status validate_native_selection(const T& src, bool native
     return native ? OOA_OK : OOA_UNSUPPORTED;
 }
 
-constexpr bool truehd_speaker_rates(uint32_t flags) {
+constexpr bool truehd_render_rate(uint32_t flags, uint32_t rate) {
     constexpr auto clocks = OOA_TRUEHD_EVOLUTION_PCM | OOA_TRUEHD_EVOLUTION_48K;
-    return (flags & ~clocks) == OOA_TRUEHD_RENDER_96K && (flags & clocks) != clocks;
+    return (flags & ~clocks) == rate && (flags & clocks) != clocks;
+}
+
+constexpr bool truehd_speaker_rates(uint32_t flags) {
+    return truehd_render_rate(flags, OOA_TRUEHD_RENDER_96K);
+}
+
+constexpr bool truehd_binaural_rates(uint32_t flags) {
+    return truehd_render_rate(flags, OOA_TRUEHD_BINAURAL_96K);
 }
 } // namespace host

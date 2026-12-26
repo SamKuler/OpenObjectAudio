@@ -5,9 +5,9 @@
 #include <span>
 #include <vector>
 
-namespace ooa::dts {
+namespace ooa {
 
-// One ExSS voice within its 32, 44.1 or 48 kHz clock family.
+// Interleaved PCM conversion within one 32, 44.1 or 48 kHz clock family.
 // Sample k at the lower rate and sample k * ratio at the higher rate
 // describe the same instant. The symmetric FIR needs
 // lookahead() input frames after each output position. The signal is zero
@@ -45,4 +45,4 @@ private:
     std::vector<float> input_; // Interleaved input frames from base_.
 };
 
-} // namespace ooa::dts
+} // namespace ooa

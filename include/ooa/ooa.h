@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 113u
+#define OOA_ABI_MINOR 114u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1717,8 +1717,14 @@ enum { OOA_TRUEHD_SIGNALS = 0, OOA_TRUEHD_CUSTOM = 16 };
    zero outer offset and no explicit duration. When the authoring clock is
    known, add one of EVOLUTION_PCM (outer offsets and durations in source
    samples) or EVOLUTION_48K (in 48 kHz ticks) to the render rate flag on
-   both calls. Binaural output and readers without an explicit rate flag
-   remain at 48 kHz (up to 40 frames per AU).
+   both calls.
+   ABI 1.114: OOA_TRUEHD_BINAURAL_96K on OOA_CAP_TRUEHD_BINAURAL and
+   truehd_create accepts a 48 or 96 kHz fourth presentation and delivers
+   48 kHz stereo. The same optional Evolution clocks apply. At 96 kHz the
+   rendered 7.1.4 bed is low-pass filtered and decimated before headphone
+   processing. Delay includes 40 extra output frames. Pose times and
+   output_sample use the 48 kHz clock starting at floor(first restart / 2).
+   Without a rate flag, rendered audio still requires a 48 kHz source.
    Set OOA_TRUEHD_CLONEABLE on OOA_CAP_TRUEHD_BINAURAL and truehd_create
    to retain filter history for state recovery. Older libraries return
    OOA_UNSUPPORTED for these flags. ABI 1.106: OOA_TRUEHD_CLONE_HEAD_POSES
@@ -1726,7 +1732,8 @@ enum { OOA_TRUEHD_SIGNALS = 0, OOA_TRUEHD_CUSTOM = 16 };
    pending poses (truehd_add_head_pose); it implies OOA_TRUEHD_CLONEABLE. */
 enum { OOA_TRUEHD_NATIVE_RATES = 1u, OOA_TRUEHD_CLONEABLE = 2u, OOA_TRUEHD_CLONE_HEAD_POSES = 4u,
        OOA_TRUEHD_FOURTH_96K = 8u, OOA_TRUEHD_RENDER_96K = 16u,
-       OOA_TRUEHD_EVOLUTION_PCM = 32u, OOA_TRUEHD_EVOLUTION_48K = 64u };
+       OOA_TRUEHD_EVOLUTION_PCM = 32u, OOA_TRUEHD_EVOLUTION_48K = 64u,
+       OOA_TRUEHD_BINAURAL_96K = 128u };
 enum { OOA_TRUEHD_MAX_AU_FRAMES = 160 };
 typedef struct {
     uint32_t struct_size, required_flags, presentation, layout;
@@ -1749,7 +1756,8 @@ typedef struct {
    identifies each speaker plane. Raw fourth signals have slots instead,
    and oamd holds any new payload on this AU. Ears are left then right,
    with neither speaker_roles nor slots. output_sample uses the unwrapped
-   restart clock. output_sample - delay_samples may be negative during preroll.
+   restart clock converted to the output rate. Subtract delay_samples for
+   the audible sample position, which may be negative during preroll.
    A filter tail has no source AU and can exceed OOA_TRUEHD_MAX_AU_FRAMES. */
 typedef struct {
     OOA_OUT_HEADER;
@@ -1762,6 +1770,10 @@ typedef struct {
     const ooa_slot* slots;
     const uint8_t* oamd;
     uint32_t oamd_bytes, offset_known, sample_offset, uninterpreted_extra;
+    /* ABI 1.114. Original AU clock, length and unwrapped first sample,
+       before any output rate conversion. All three are zero for a tail. */
+    uint32_t source_sample_rate, source_frames;
+    int64_t source_sample;
 } ooa_truehd_block;
 
 /* ABI 1.104. Host-fed fragmented MP4 (mlpa). The host owns the manifest,
@@ -3106,9 +3118,10 @@ typedef struct {
     ooa_status(OOA_CALL* truehd_feed_info)(const ooa_truehd_feed*, ooa_truehd_feed_info*);
     /* ABI 1.106. Worker-serial. Adds a head pose to a TrueHD reader for
        OOA_BINAURAL, with the semantics of renderer_add_head_pose. sample is
-       on the rendered 7.1.4 bed's clock: a block's output_sample minus its
-       delay_samples, the unwrapped restart clock. The 255-sample filter
-       delay is already accounted for. truehd_reset discards the poses and
+       on the 48 kHz bed clock at the headphone input. Schedule each pose
+       at its audible position without adding filter or resampler latency.
+       Subtract delay_samples from output_sample to locate delivered audio.
+       truehd_reset discards the poses and
        truehd_clone copies them. A reader with poses since creation or reset
        clones only with OOA_TRUEHD_CLONE_HEAD_POSES, else OOA_UNSUPPORTED.
        A bad quaternion, an earlier sample than the last one's or a nonzero

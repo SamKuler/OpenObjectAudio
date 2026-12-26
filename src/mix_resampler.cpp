@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mix_resampler.hpp"
-#include "../audio_math.hpp"
+#include "audio_math.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -8,12 +8,12 @@
 #include <numbers>
 #include <string_view>
 
-namespace ooa::dts {
+namespace ooa {
 namespace {
 using namespace std::string_view_literals;
 
-// ExSS assets and their external Core can span quarter to quadruple
-// rate. A common reference clock gives an exact power-of-two ratio.
+// A common reference clock gives an exact power-of-two ratio.
+// The decoder rates span one quarter to four times that clock.
 unsigned reference_clock(unsigned rate) noexcept {
     for (unsigned ref : {32000u, 44100u, 48000u})
         for (unsigned hz = ref / 4; hz <= 4 * ref; hz *= 2)
@@ -138,4 +138,4 @@ std::vector<float> MixResampler::read(unsigned frames) {
     return output;
 }
 
-} // namespace ooa::dts
+} // namespace ooa

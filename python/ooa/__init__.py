@@ -106,6 +106,7 @@ MPEGH_FD_BED_22_2_INDEXED = 16384
 MPEGH_FD_EARCON = 32768
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
+TRUEHD_BINAURAL_96K = 128
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -1009,11 +1010,20 @@ class Library:
             "scene_binaural", 97, RENDER_CLONE_HEAD_POSES)
 
     def _truehd_96k(self, feature: str, flags: int) -> bool | None:
-        minor = 111 if feature == "truehd_render" else 110
+        minor = {"truehd_decode": 110, "truehd_render": 111, "truehd_binaural": 114}[feature]
         if self.abi < (1, minor):
             return None
         info = self._probe(FEATURES.index(feature), required_flags=flags)
         return bool(info.supported) if info is not None else None
+
+    def can_render_truehd_binaural_96k(self) -> bool:
+        """Whether a 96 kHz fourth presentation can feed 48 kHz binaural output."""
+        return bool(self._truehd_96k("truehd_binaural", TRUEHD_BINAURAL_96K))
+
+    def can_clone_truehd_head_poses(self) -> bool:
+        """Whether a TrueHD binaural reader can clone its head motion and pending poses."""
+        return "truehd_add_head_pose" in self._calls and bool(self._capability(
+            FEATURES.index("truehd_binaural"), required_flags=TRUEHD_CLONE_HEAD_POSES).supported)
 
     def capability_report(self) -> dict:
         """The library's ABI, version, modules and native rendering algorithms:
@@ -1127,8 +1137,8 @@ class Library:
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
                 "truehd_speaker_rates": truehd_rates("truehd_render", TRUEHD_RENDER_96K),
-                "truehd_binaural_head_poses": "truehd_add_head_pose" in self._calls and bool(self._capability(
-                    FEATURES.index("truehd_binaural"), required_flags=TRUEHD_CLONE_HEAD_POSES).supported),
+                "truehd_binaural_input_rates": truehd_rates("truehd_binaural", TRUEHD_BINAURAL_96K),
+                "truehd_binaural_head_poses": self.can_clone_truehd_head_poses(),
                 "truehd_render_profile": truehd, "truehd_render_profiles": truehd_profiles, "features": features}
 
     def require(self, feature: str) -> None:
@@ -1144,22 +1154,23 @@ class Library:
                       epoch: int = 0, native_rates: bool = False, cloneable: bool = False,
                       native_profile: str | None = None, binaural_filters: str | None = None,
                       cold_start_first_target: bool = False, assume_au_offset: bool = False,
-                      evolution_clock: str | None = None) -> "TruehdReader":
+                      evolution_clock: str | None = None, clone_head_poses: bool = False) -> "TruehdReader":
         """Read raw TrueHD chunks or a media-segment feed into owned planar PCM blocks.
         Select two, six, eight, fourth or auto. A target layout selects fourth by default.
         A speaker sequence selects ooa-polar-v1 and requires ABI 1.107.
         Without a layout, select a presentation explicitly on four-substream inputs.
         With native_rates=True, compatibility presentations accept their native rates.
         Fourth-presentation 96 kHz requires ABI 1.110 for source signals or ABI 1.111
-        for speakers. At 96 kHz, speakers use the 48 kHz OAMD clock for updates and
-        ramps. The default accepts a zero Evolution offset and no explicit duration.
+        for speakers. ABI 1.114 also accepts a 96 kHz source for 48 kHz binaural output.
+        At 96 kHz the bed uses the 48 kHz OAMD clock for updates and ramps.
+        The default accepts a zero Evolution offset and no explicit duration.
         For a known source, set evolution_clock to "pcm" or "metadata-48k" to
         interpret the outer offset and duration in that time base.
-        Binaural output requires 48 kHz."""
+        clone_head_poses=True enables snapshots including queued poses (ABI 1.106)."""
         from .truehd import TruehdReader
         return TruehdReader(self, presentation, layout, epoch, native_rates, cloneable,
                             native_profile, binaural_filters, cold_start_first_target, assume_au_offset,
-                            evolution_clock)
+                            evolution_clock, clone_head_poses)
 
     def truehd_feed(self, init, *, track_id: int = 0, window: int = 4, max_attempts: int = 3,
                     max_segment_bytes: int = 16 << 20) -> "SegmentFeed":

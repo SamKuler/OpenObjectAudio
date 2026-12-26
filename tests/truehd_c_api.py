@@ -7,13 +7,26 @@ import subprocess
 import sys
 import tempfile
 
-from truehd_fourth import THREE, evolution, fourth, minor
+from truehd_fourth import THREE, audio_unit, evolution, fourth, minor, plain_block
 from truehd_probe import MIXED
 from truehd_matrix import rate_vector
 from truehd_native_rate import motion96, speaker96, speaker96_rows
 from truehd_render import points, timeline
-from truehd_render_clock import stream as clock_stream
+from truehd_render_clock import levels, stream as clock_stream
 from truehd_render_isf import oamd
+
+
+def history96():
+    # An odd restart wraps on AU 1. The final 79 source samples give
+    # 40 output samples, matching the 8840-frame 48 kHz seek trajectory.
+    origin = 65531
+    data = bytearray(fourth(THREE, 0, rate=1, time=origin, values=levels(0), steps=(14,)*3,
+                            extra=evolution(points('L', 'R', lfe=True, snap=True), 0)))
+    lower = [plain_block([0]*n, size=80) for n in (2, 6, 8)]
+    for au in range(1, 221):
+        parts = lower + [plain_block(levels(au), size=80)]
+        data += audio_unit(b'', parts, b'', origin + (au-1)*80, 1 if au == 220 else 0)
+    return data
 
 
 def fixtures():
@@ -47,6 +60,11 @@ def fixtures():
     yield 'timeline.thd', timeline()
     yield 'high.thd', rate_vector(2, 160)[0]
     yield 'history.thd', clock_stream(8840)
+    yield 'history96.thd', history96()
+    for rate, start in ((0, 5), (1, 11)):
+        yield f'one{48 << rate}.thd', fourth(THREE, 0, rate=rate, time=start, pad=(40 << rate)-1,
+                                            values=(0, 84, -44), steps=(14,)*3,
+                                            extra=evolution(points('L', 'R', lfe=True, snap=True), 0))
     for name, aligned in [('untimed', None), ('aligned', True), ('unaligned', False)]:
         extra = evolution(points('L', snap=True), None, frame_aligned=aligned)
         yield f'{name}.thd', fourth(THREE, 0, values=(64, -96, 32), steps=(14,) * 3, extra=extra)

@@ -43,6 +43,7 @@ struct ooa_truehd_reader {
     std::unique_ptr<ooa::SceneBinauralRenderer> ears;
     ooa::SpeakerLayout bed;
     std::optional<ooa::RenderedAudio> filtered;
+    ooa::detail::TruehdBinauralBed headphone_bed;
 #endif
 #endif
 };
@@ -78,6 +79,14 @@ ooa_status stream_error(ooa_truehd_reader& r, std::string_view reason, uint64_t 
         reason == "conflicting_oamd_time" || reason == "unverified_oamd_slots")
         return fail(r, OOA_BINDING_UNRESOLVED, reason.data(), OOA_STAGE_BINDING, offset);
     return fail(r, OOA_CORRUPT, reason.data(), OOA_STAGE_BASE, offset);
+}
+
+void source_au(ooa_truehd_block& block, const auto& au) {
+    block.source_byte_offset = au.byte_offset;
+    block.substream_mask = au.substream_mask;
+    block.source_sample_rate = block.sample_rate;
+    block.source_frames = au.frames;
+    block.source_sample = static_cast<int64_t>(au.output_sample);
 }
 
 #ifdef OOA_HAVE_TRUEHD_RENDERER
@@ -139,10 +148,11 @@ ooa_status headphone_block(ooa_truehd_reader& r, RenderResult audio, ooa_truehd_
         return fail(r, OOA_DEPENDENCY_ERROR, "binaural_render_failed", OOA_STAGE_OAR_RENDER);
     r.filtered = std::move(audio.audio);
     for (unsigned ch = 0; ch < 2; ++ch) r.planes[ch] = r.filtered->planes[ch].data();
+    block.sample_rate = r.filtered->info.sample_rate;
     block.output_sample = r.filtered->info.start_sample;
     block.channels = 2;
     block.frames = r.filtered->info.sample_count;
-    block.delay_samples = r.ears->delay_samples();
+    block.delay_samples = r.headphone_bed.delay_samples(*r.ears);
     return OOA_OK;
 }
 #endif
@@ -164,20 +174,18 @@ ooa_status render_block(ooa_truehd_reader& r, const auto& result, uint32_t* cons
 #ifdef OOA_HAVE_SCENE_BINAURAL
         if (r.ears) {
             block.filter_tail = 1;
-            return headphone_block(r, r.ears->flush(), block);
+            return headphone_block(r, r.headphone_bed.flush(*r.ears, r.epoch, r.bed), block);
         }
 #endif
         return OOA_END;
     }
-    block.source_byte_offset = result.byte_offset;
-    block.substream_mask = result.substream_mask;
+    source_au(block, result);
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    if (r.ears)
-        return headphone_block(r, r.ears->process_bed(ooa::detail::truehd_bed(result, r.bed)), block);
+    if (r.ears) return headphone_block(r, r.headphone_bed.process(*r.ears, result, r.bed), block);
 #endif
     block.frames = result.frames;
     block.channels = result.channels;
-    block.output_sample = static_cast<int64_t>(result.output_sample);
+    block.output_sample = block.source_sample;
     for (unsigned ch = 0; ch < block.channels; ++ch) r.planes[ch] = result.planes[ch].data();
     block.speaker_roles = r.roles.data();
     return OOA_OK;
@@ -194,12 +202,11 @@ ooa_status decode_block(ooa_truehd_reader& r, std::span<const uint8_t> bytes, ui
     if (!(r.flags & (OOA_TRUEHD_NATIVE_RATES | OOA_TRUEHD_FOURTH_96K)) && au.sample_rate != 48000)
         return stream_error(r, "requires_48khz", au.byte_offset);
     block.sample_rate = au.sample_rate;
-    block.source_byte_offset = au.byte_offset;
-    block.output_sample = static_cast<int64_t>(au.output_sample);
+    source_au(block, au);
+    block.output_sample = block.source_sample;
     block.frames = au.frames;
     block.channels = au.channels;
     block.presentation = au.presentation;
-    block.substream_mask = au.substream_mask;
     block.uninterpreted_extra = au.uninterpreted_extra;
     auto& signals = std::get<ooa_truehd_reader::Signals>(r.pcm);
     for (unsigned ch = 0; ch < au.channels; ++ch) {
@@ -235,7 +242,7 @@ ooa_status advance(ooa_truehd_reader* r, std::span<const uint8_t> bytes, uint32_
     const auto status = guarded([&] {
 #ifdef OOA_HAVE_TRUEHD_RENDERER
         if (r->renderer) {
-            if (r->flags & OOA_TRUEHD_RENDER_96K) {
+            if (r->flags & (OOA_TRUEHD_RENDER_96K | OOA_TRUEHD_BINAURAL_96K)) {
                 const auto& result = r->pcm.emplace<TruehdNativeRenderResult>(
                     consumed ? r->renderer->push_native(bytes) : r->renderer->finish_native());
                 block.sample_rate = result.sample_rate;
@@ -261,7 +268,7 @@ ooa_status OOA_CALL truehd_create(const ooa_truehd_config* config, ooa_truehd_re
     ooa_truehd_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_truehd_config, layout)); s != OOA_OK) return s;
     constexpr uint32_t rate_flags = OOA_TRUEHD_NATIVE_RATES | OOA_TRUEHD_FOURTH_96K | OOA_TRUEHD_RENDER_96K |
-                                    OOA_TRUEHD_EVOLUTION_PCM | OOA_TRUEHD_EVOLUTION_48K;
+                                    OOA_TRUEHD_BINAURAL_96K | OOA_TRUEHD_EVOLUTION_PCM | OOA_TRUEHD_EVOLUTION_48K;
     if (c.required_flags & ~(rate_flags | OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES))
         return OOA_UNSUPPORTED;
     if (c.required_flags & OOA_TRUEHD_CLONE_HEAD_POSES) c.required_flags |= OOA_TRUEHD_CLONEABLE;
@@ -270,7 +277,9 @@ ooa_status OOA_CALL truehd_create(const ooa_truehd_config* config, ooa_truehd_re
         if (c.layout == OOA_TRUEHD_SIGNALS) {
             const auto flag = c.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K : OOA_TRUEHD_NATIVE_RATES;
             if (requested != flag) return OOA_INVALID_ARGUMENT;
-        } else if (c.layout == OOA_BINAURAL || !truehd_speaker_rates(requested)) {
+        } else if (c.layout == OOA_BINAURAL) {
+            if (!truehd_binaural_rates(requested)) return OOA_INVALID_ARGUMENT;
+        } else if (!truehd_speaker_rates(requested)) {
             return OOA_INVALID_ARGUMENT;
         }
     }
@@ -326,6 +335,7 @@ ooa_status OOA_CALL truehd_reset(ooa_truehd_reader* r, uint64_t epoch) noexcept 
     if (r->renderer) r->renderer->reset(epoch);
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if (r->ears) r->ears->reset(epoch);
+    r->headphone_bed = {};
 #endif
 #endif
     r->epoch = epoch;
@@ -353,6 +363,7 @@ ooa_status OOA_CALL truehd_clone(const ooa_truehd_reader* source, uint64_t epoch
             r->ears = source->ears->clone(epoch);
             if (!r->ears) return OOA_UNSUPPORTED;
             r->bed = source->bed;
+            r->headphone_bed = source->headphone_bed;
         }
 #endif
 #endif
@@ -369,7 +380,7 @@ ooa_status OOA_CALL truehd_add_head_pose(ooa_truehd_reader* r, const ooa_head_po
     if (r->diagnostic.status != OOA_OK) return r->diagnostic.status;
     if (r->ended) return OOA_INVALID_STATE;
 #if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_HAVE_SCENE_BINAURAL)
-    // The bed's clock is the decoded restart clock, as for renderer_add_head_pose.
+    // Poses follow the 48 kHz bed presented to OAR, before delivery delay.
     return guarded([&] {
         return r->ears->add_head_pose(p.sample, {p.w, p.x, p.y, p.z}) == ooa::RenderError::none
                    ? OOA_OK : OOA_INVALID_ARGUMENT;

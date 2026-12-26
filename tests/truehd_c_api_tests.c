@@ -67,6 +67,16 @@ static ooa_truehd_reader* create(ooa_truehd_config c, ooa_status expected) {
     return reader;
 }
 
+#if OOA_ABI_MINOR >= 114
+static void source_clock(const ooa_truehd_block* b, uint32_t rate, uint32_t samples, int64_t first) {
+    if (api.abi_minor >= 114) {
+        CHECK(b->source_sample_rate == rate && b->source_frames == samples && b->source_sample == first);
+    }
+}
+#else
+#define source_clock(...) ((void)0)
+#endif
+
 static void speakers(const ooa_truehd_block* b, const uint32_t* roles, unsigned count) {
     CHECK(b->channels == count && b->speaker_roles && !b->slots && !b->oamd && !b->oamd_bytes);
     CHECK(memcmp(b->speaker_roles, roles, count * sizeof(*roles)) == 0);
@@ -108,6 +118,7 @@ static void presentations(void) {
         } else {
             CHECK(status == OOA_OK && used == input.size && b.presentation == p && b.layout == OOA_TRUEHD_SIGNALS);
             CHECK(b.channels == channels[p] && b.frames == 40 && b.substream_mask == (2u << p) - 1);
+            source_clock(&b, 48000, 40, 0);
             if (p == OOA_TRUEHD_FOURTH) check_slots(&b);
             else {
                 speakers(&b, p == OOA_TRUEHD_EIGHT ? immersive : surround, channels[p]);
@@ -148,9 +159,18 @@ static void mixed_render(unsigned isf) {
 
 enum { frames = 353, delay = 255 };
 typedef struct {
-    uint32_t rate, length, pos, au_offset, count;
+    uint32_t rate, length; // Source clock and programme length.
+    uint32_t pos, au_offset, count; // Input offsets in bytes, output count in frames.
     float pcm[frames * 6]; // Also fits the 2-channel headphone delay and tail.
 } timeline;
+
+static unsigned source_step(ooa_truehd_config c, const timeline* t) {
+    return c.layout == OOA_BINAURAL ? t->rate / 48000 : 1;
+}
+
+static unsigned headphone_delay(const timeline* t) {
+    return delay + (t->rate == 96000 ? 40 : 0);
+}
 
 static void step(ooa_truehd_reader* reader, ooa_truehd_config c, const bytes* input, uint32_t chunk, timeline* t) {
     const uint32_t left = input->size - t->pos;
@@ -165,11 +185,15 @@ static void step(ooa_truehd_reader* reader, ooa_truehd_config c, const bytes* in
         return;
     }
     CHECK(status == OOA_OK && b.epoch == c.epoch && b.source_byte_offset == t->au_offset);
-    CHECK(b.output_sample == 65520 + t->count && b.sample_rate == t->rate && b.layout == c.layout);
+    const unsigned ratio = source_step(c, t);
+    CHECK(b.output_sample == 65520 / ratio + t->count && b.sample_rate == t->rate / ratio && b.layout == c.layout);
     CHECK(b.presentation == OOA_TRUEHD_FOURTH && b.substream_mask == 8 && !b.filter_tail);
-    const uint32_t au = t->rate / 1200, remaining = t->length - t->count;
-    CHECK(remaining && b.frames == (remaining < au ? remaining : au));
-    CHECK(b.delay_samples == (c.layout == OOA_BINAURAL ? delay : 0));
+    const uint32_t au = t->rate / 1200, start = t->count * ratio;
+    CHECK(start < t->length);
+    const uint32_t source = t->length - start < au ? t->length - start : au;
+    source_clock(&b, t->rate, source, 65520 + start);
+    CHECK(b.frames == (source + ratio - 1) / ratio);
+    CHECK(b.delay_samples == (c.layout == OOA_BINAURAL ? headphone_delay(t) : 0));
     if (c.layout == OOA_TRUEHD_SIGNALS) {
         CHECK(b.channels == 3 && !b.speaker_roles && b.slots);
         CHECK(b.slots[0].kind == OOA_OAMD_BED && b.slots[0].bed_role == OOA_BED_LFE);
@@ -197,24 +221,29 @@ static void step(ooa_truehd_reader* reader, ooa_truehd_config c, const bytes* in
 static uint32_t complete(ooa_truehd_reader* reader, ooa_truehd_config c, const bytes* input,
                          uint32_t chunk, timeline* t) {
     while (t->pos < input->size) step(reader, c, input, chunk, t);
-    CHECK(t->count == t->length);
-    uint32_t samples = t->length * (c.layout == OOA_5_1 ? 6 : 3);
+    const unsigned ratio = source_step(c, t);
+    CHECK(t->count == (t->length + ratio - 1) / ratio);
+    uint32_t samples = t->count * (c.layout == OOA_5_1 ? 6 : 3);
     ooa_truehd_block b = INIT(ooa_truehd_block);
     if (c.layout == OOA_BINAURAL) {
         b.struct_size = offsetof(ooa_truehd_block, planes);
         CHECK(api.truehd_finish(reader, &b) == OOA_ABI_MISMATCH);
         b.struct_size = sizeof(b);
         CHECK(api.truehd_finish(reader, &b) == OOA_OK);
-        CHECK(b.filter_tail && !b.substream_mask && b.output_sample == 65520 + frames && b.epoch == c.epoch);
+        const unsigned latency = headphone_delay(t);
+        CHECK(b.filter_tail && !b.substream_mask && !b.source_byte_offset && b.epoch == c.epoch);
+        CHECK(b.sample_rate == 48000 && b.output_sample == 65520 / ratio + t->count);
+        source_clock(&b, 0, 0, 0);
         // oar-direct has 256 taps. Drain includes the delayed programme end and the remaining filter response.
-        CHECK(b.channels == 2 && b.layout == OOA_BINAURAL && b.frames == delay + 255 && b.delay_samples == delay);
+        CHECK(b.channels == 2 && b.layout == OOA_BINAURAL && b.frames == latency + 255 && b.delay_samples == latency);
         CHECK(!b.speaker_roles && !b.slots && !b.oamd_bytes);
         double energy = 0;
-        for (unsigned i = delay; i < b.frames; ++i)
+        for (unsigned i = latency; i < b.frames; ++i)
             for (unsigned j = 0; j < b.channels; ++j) energy += b.planes[j][i] * b.planes[j][i];
         CHECK(energy > 0);
-        interleave(&b, t->pcm + frames * 2);
-        samples = (frames + b.frames) * 2;
+        interleave(&b, t->pcm + t->count * 2);
+        samples = (t->count + b.frames) * 2;
+        for (unsigned i = 0; i < latency * 2; ++i) CHECK(t->pcm[i] == 0);
     }
     CHECK(api.truehd_finish(reader, &b) == OOA_END);
     return samples;
@@ -225,7 +254,7 @@ static void stream(ooa_truehd_config c, uint32_t rate, const char* path, const c
     char filters[] = "oar-direct";
     if (c.layout == OOA_BINAURAL) {
         c.binaural_filters = filters;
-        c.required_flags = OOA_TRUEHD_CLONEABLE;
+        c.required_flags |= OOA_TRUEHD_CLONEABLE;
     }
     ooa_truehd_reader* reader = create(c, OOA_OK);
     filters[0] = '\0'; // The reader owns its filter selection across reset.
@@ -238,7 +267,7 @@ static void stream(ooa_truehd_config c, uint32_t rate, const char* path, const c
     // Save the next AU prefix during playback. Abort the original stream,
     // then compare a fresh replay to the independent copy.
     timeline branch = {.rate = rate, .length = rate == 96000 ? 177u : frames};
-    while (branch.count < 120) step(reader, c, &input, input.size, &branch);
+    while (branch.count * source_step(c, &branch) < 120) step(reader, c, &input, input.size, &branch);
     step(reader, c, &input, 3, &branch);
     CHECK(branch.pos == branch.au_offset + 3);
     ooa_truehd_reader* saved = NULL;
@@ -257,9 +286,21 @@ static void stream(ooa_truehd_config c, uint32_t rate, const char* path, const c
         const bytes standard = load("timeline.thd");
         CHECK(api.truehd_reset(reader, c.epoch) == OOA_OK);
         timeline other = {.rate = 48000, .length = frames};
-        while (other.count < 80) step(reader, c, &standard, standard.size, &other);
-        // At 48 kHz either Evolution clock reaches the first step at sample 55.
-        CHECK(other.pcm[54*6] == 0 && fabs(other.pcm[55*6] + 96.0 / (512 * 65)) < 4e-8);
+        if (c.layout == OOA_BINAURAL) {
+            const uint32_t n = complete(reader, c, &standard, standard.size, &other);
+            ooa_truehd_config plain = c;
+            plain.required_flags = 0;
+            plain.binaural_filters = "oar-direct";
+            ooa_truehd_reader* fixed = create(plain, OOA_OK);
+            timeline original = {.rate = 48000, .length = frames};
+            CHECK(complete(fixed, plain, &standard, standard.size, &original) == n);
+            CHECK(memcmp(other.pcm, original.pcm, n * sizeof(float)) == 0);
+            api.truehd_destroy(fixed);
+        } else {
+            while (other.count < 80) step(reader, c, &standard, standard.size, &other);
+            // At 48 kHz either Evolution clock reaches the first step at sample 55.
+            CHECK(other.pcm[54*6] == 0 && fabs(other.pcm[55*6] + 96.0 / (512 * 65)) < 4e-8);
+        }
         ++c.epoch;
     }
     CHECK(api.truehd_reset(reader, c.epoch) == OOA_OK);
@@ -272,7 +313,8 @@ static void stream(ooa_truehd_config c, uint32_t rate, const char* path, const c
     CHECK(memcmp(replay.pcm, branch.pcm, samples * sizeof(float)) == 0);
     api.truehd_destroy(saved);
     if (c.layout == OOA_5_1) save(output, replay.pcm, replay.length * 6);
-    if (c.layout == OOA_BINAURAL) save(output, replay.pcm + delay * 2, frames * 2);
+    if (c.layout == OOA_BINAURAL && output)
+        save(output, replay.pcm + headphone_delay(&replay) * 2, replay.count * 2);
 }
 
 #if OOA_ABI_MINOR >= 107
@@ -457,7 +499,12 @@ static void offset_policy(const char* path, uint32_t capacity, uint32_t rate_fla
     uint32_t used;
     CHECK(api.truehd_push(reader, input.data, input.size, &used, &b) == expected && used == input.size);
     if (expected == OOA_OK) {
-        CHECK(b.written_size == b.struct_size && b.required_size == sizeof(b) && b.speaker_roles == immersive);
+        CHECK(b.written_size == b.struct_size && b.speaker_roles == immersive);
+#if OOA_ABI_MINOR >= 114
+        CHECK(b.required_size == (api.abi_minor >= 114 ? sizeof(b) : offsetof(ooa_truehd_block, source_sample_rate)));
+#else
+        CHECK(b.required_size >= sizeof(b));
+#endif
         CHECK(b.frames == (rate_flag ? 80u : 40u) && b.planes[0][0] == -96 / 512.0f);
         CHECK(api.truehd_finish(reader, &b) == OOA_END);
     } else {
@@ -482,6 +529,7 @@ static void native_rates(void) {
     CHECK(api.truehd_push(reader, input.data, input.size, &used, &b) == OOA_OK);
     CHECK(b.sample_rate == 192000 && b.frames == OOA_TRUEHD_MAX_AU_FRAMES && used < input.size);
     speakers(&b, surround, 6);
+    source_clock(&b, 192000, 160, 0);
     CHECK(b.planes[0][159] == 459.0f / 8388608.0f);
     ooa_truehd_reader* copy = NULL;
     CHECK(api.truehd_clone(reader, 17, &copy) == OOA_OK);
@@ -489,6 +537,7 @@ static void native_rates(void) {
     const uint32_t next = used;
     CHECK(api.truehd_push(copy, input.data + next, input.size - next, &used, &b) == OOA_OK);
     CHECK(b.epoch == 17 && b.sample_rate == 192000 && b.output_sample == 160 && b.frames == 1);
+    source_clock(&b, 192000, 1, 160);
     CHECK(b.planes[0][0] == 462.0f / 8388608.0f);
     CHECK(api.truehd_finish(copy, &b) == OOA_END);
     CHECK(api.truehd_reset(copy, 18) == OOA_OK);
@@ -514,6 +563,7 @@ static uint32_t fourth96_unit(ooa_truehd_reader* reader, const bytes* input, uin
     CHECK(api.truehd_push(reader, data + buffered, input->size - pos - buffered, &used, &b) == OOA_OK);
     CHECK(used + buffered == size && b.source_byte_offset == pos && b.epoch == epoch);
     CHECK(b.sample_rate == 96000 && b.output_sample == 65520 + 80*au && b.frames == (au < 2 ? 80u : 17u));
+    source_clock(&b, 96000, b.frames, 65520 + 80*au);
     CHECK(b.layout == OOA_TRUEHD_SIGNALS && b.presentation == OOA_TRUEHD_FOURTH && b.substream_mask == 8);
     CHECK(!b.filter_tail && !b.delay_samples && !b.uninterpreted_extra);
     CHECK(b.channels == 3 && b.planes && !b.speaker_roles && b.slots);
@@ -679,6 +729,94 @@ static void speaker_rates(unsigned render, unsigned ears) {
     c.required_flags = OOA_TRUEHD_RENDER_96K | metadata;
     stream(c, 96000, "offset96.thd", "offset-metadata96.pcm");
     stream(c, 96000, "metadata96.thd", "metadata96.pcm");
+    reject_clock(c, "pcm96.thd", 1, OOA_STAGE_CARRIER);
+}
+#endif
+
+#if OOA_ABI_MINOR >= 114
+static void headphone_impulse(void) {
+    // One source sample on an odd restart. Both streams reach the same
+    // output instant. The decimator contributes just its centre coefficient.
+    float response[2][256 * 2];
+    for (unsigned high = 0; high < 2; ++high) {
+        const bytes input = load(high ? "one96.thd" : "one48.thd");
+        ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_BINAURAL);
+        c.binaural_filters = "oar-direct";
+        c.required_flags = high ? OOA_TRUEHD_BINAURAL_96K : 0;
+        ooa_truehd_reader* reader = create(c, OOA_OK);
+        const unsigned latency = high ? 295 : 255;
+        // An ABI 1.113 output buffer ends just before the new clock fields.
+        ooa_truehd_block b = {.struct_size = offsetof(ooa_truehd_block, source_sample_rate),
+                              .source_sample_rate = UINT32_MAX};
+        uint32_t used;
+        CHECK(api.truehd_push(reader, input.data, input.size, &used, &b) == OOA_OK && used == input.size);
+        CHECK(b.written_size == b.struct_size && b.required_size == sizeof(b) && b.source_sample_rate == UINT32_MAX);
+        CHECK(b.sample_rate == 48000 && b.output_sample == 5 && b.frames == 1 && b.delay_samples == latency);
+        CHECK(!b.filter_tail && b.channels == 2 && !b.planes[0][0] && !b.planes[1][0]);
+        CHECK(api.truehd_finish(reader, &b) == OOA_OK && b.filter_tail && b.output_sample == 6);
+        CHECK(b.source_sample_rate == UINT32_MAX && b.frames == latency + 255);
+        for (uint32_t n = 0; n < 256; ++n)
+            for (unsigned ear = 0; ear < 2; ++ear)
+                response[high][2*n + ear] = b.planes[ear][latency - 1 + n];
+        CHECK(api.truehd_finish(reader, &b) == OOA_END);
+        api.truehd_destroy(reader);
+    }
+    // 161-tap Kaiser low-pass, 22 kHz at 96 kHz, beta 10.06, unity DC gain.
+    const double centre = 0.45833287841850523;
+    double peak = 0;
+    for (unsigned i = 0; i < 256*2; ++i) {
+        CHECK(fabs(response[1][i] - centre * response[0][i]) < 2e-7);
+        peak = fmax(peak, fabs(response[1][i]));
+    }
+    CHECK(peak > 1e-4);
+}
+
+static void binaural_rates(unsigned ears) {
+    const uint32_t rate = OOA_TRUEHD_BINAURAL_96K;
+    const uint32_t pcm = OOA_TRUEHD_EVOLUTION_PCM, metadata = OOA_TRUEHD_EVOLUTION_48K;
+    ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_BINAURAL);
+    ooa_capability_query q = INIT(ooa_capability_query);
+    ooa_capability_info info = INIT(ooa_capability_info);
+    q.feature = OOA_CAP_TRUEHD_BINAURAL;
+    q.required_flags = c.required_flags = rate;
+    if (api.abi_minor < 114) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(supported(q.feature, rate) == ears);
+    CHECK(supported(q.feature, rate | pcm | OOA_TRUEHD_CLONEABLE) == ears);
+    CHECK(supported(q.feature, rate | metadata | OOA_TRUEHD_CLONE_HEAD_POSES) == ears);
+    q.feature = OOA_CAP_TRUEHD_DECODE;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    c.layout = OOA_TRUEHD_SIGNALS;
+    create(c, OOA_INVALID_ARGUMENT);
+    q.feature = OOA_CAP_TRUEHD_RENDER;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    c.layout = OOA_5_1;
+    create(c, OOA_INVALID_ARGUMENT);
+    q.feature = OOA_CAP_TRUEHD_BINAURAL;
+    c.layout = OOA_BINAURAL;
+    const uint32_t conflicts[] = {pcm, metadata, rate | pcm | metadata, rate | OOA_TRUEHD_RENDER_96K,
+                                  rate | OOA_TRUEHD_FOURTH_96K, rate | OOA_TRUEHD_NATIVE_RATES};
+    for (unsigned i = 0; i < sizeof(conflicts) / sizeof(*conflicts); ++i) {
+        q.required_flags = c.required_flags = conflicts[i];
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_INVALID_ARGUMENT);
+    }
+    c.required_flags = rate;
+    if (!ears) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    headphone_impulse();
+    stream(c, 96000, "speaker96.thd", NULL);
+    reject_clock(c, "offset96.thd", 0, OOA_STAGE_CARRIER);
+    c.required_flags = rate | pcm;
+    stream(c, 96000, "pcm96.thd", NULL);
+    reject_clock(c, "metadata96.thd", 1, OOA_STAGE_CARRIER);
+    c.required_flags = rate | metadata;
+    stream(c, 96000, "metadata96.thd", NULL);
     reject_clock(c, "pcm96.thd", 1, OOA_STAGE_CARRIER);
 }
 #endif
@@ -875,6 +1013,9 @@ int main(void) {
     const unsigned ears = supported(OOA_CAP_TRUEHD_BINAURAL, 0);
 #if OOA_ABI_MINOR >= 111
     speaker_rates(render, ears);
+#endif
+#if OOA_ABI_MINOR >= 114
+    binaural_rates(ears);
 #endif
     CHECK(!isf || render);
     CHECK(ears == (render && supported(OOA_CAP_SCENE_BINAURAL, 0)));

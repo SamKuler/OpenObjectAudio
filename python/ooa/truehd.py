@@ -7,14 +7,15 @@ from array import array
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Generator, Iterator
+from typing import TYPE_CHECKING, Generator, Iterator, Sequence
 
-from . import (END, NEED_INPUT, OK, OUT_HEADER, TRUEHD_CLONEABLE, TRUEHD_EVOLUTION_48K, TRUEHD_EVOLUTION_PCM,
-               TRUEHD_FOURTH_96K, TRUEHD_NATIVE_RATES, TRUEHD_RENDER, TRUEHD_RENDER_96K,
-               Array, CapabilityError, ClosedError, Error, F64, I32, I64, P, Speaker, U32, U64, sized, unsigned)
+from . import (END, NEED_INPUT, OK, OUT_HEADER, TRUEHD_BINAURAL_96K, TRUEHD_CLONE_HEAD_POSES, TRUEHD_CLONEABLE,
+               TRUEHD_EVOLUTION_48K, TRUEHD_EVOLUTION_PCM, TRUEHD_FOURTH_96K, TRUEHD_NATIVE_RATES,
+               TRUEHD_RENDER, TRUEHD_RENDER_96K, Array, CapabilityError, ClosedError, Error, F64, I32, I64,
+               P, Speaker, U32, U64, signed, sized, unsigned)
 from ._pcm import _PcmReader, buffer_for
-from .render import LAYOUTS, NATIVE_PROFILES, POLAR_PROFILE, _set_custom_layout, filter_set
-from .scene import SignalSlot, SlotStruct, Vec3, copy_slots
+from .render import HeadPoseStruct, LAYOUTS, NATIVE_PROFILES, POLAR_PROFILE, _set_custom_layout, filter_set
+from .scene import SignalSlot, SlotStruct, Vec3, _has_field, copy_slots
 
 if TYPE_CHECKING:
     from .io import PcmBlock
@@ -191,18 +192,19 @@ _LAYOUT_NAMES = {code: layout for layout, (code, _) in LAYOUTS.items()}
 _TRUEHD_CUSTOM = 16  # Zero requests raw signals on this interface.
 
 
-def _speaker_flags(layout, native_rates, evolution_clock):
+def _speaker_flags(layout, native_rates, evolution_clock, *, allow_binaural=False):
     if not native_rates or layout is None:
         if evolution_clock is not None:
-            raise ValueError("evolution_clock requires a TrueHD speaker layout and native_rates=True")
+            raise ValueError("evolution_clock requires a TrueHD render layout and native_rates=True")
         return 0
-    if layout == "binaural":
-        raise ValueError("TrueHD binaural output requires 48 kHz and native_rates=False")
+    if layout == "binaural" and not allow_binaural:
+        raise ValueError("TrueHD binaural file output requires a 48 kHz source and native_rates=False")
+    rate = TRUEHD_BINAURAL_96K if layout == "binaural" else TRUEHD_RENDER_96K
     if evolution_clock is None:
-        return TRUEHD_RENDER_96K
+        return rate
     if evolution_clock not in ("pcm", "metadata-48k"):
         raise ValueError("evolution_clock must be 'pcm', 'metadata-48k' or None")
-    return TRUEHD_RENDER_96K | (TRUEHD_EVOLUTION_PCM if evolution_clock == "pcm" else TRUEHD_EVOLUTION_48K)
+    return rate | (TRUEHD_EVOLUTION_PCM if evolution_clock == "pcm" else TRUEHD_EVOLUTION_48K)
 
 
 class _ReaderConfig(C.Structure):
@@ -220,7 +222,7 @@ class _Block(C.Structure):
         ("substream_mask", U32), ("layout", U32), ("delay_samples", U32), ("filter_tail", U32),
         ("planes", C.POINTER(P)), ("speaker_roles", C.POINTER(U32)), ("slots", C.POINTER(SlotStruct)),
         ("oamd", P), ("oamd_bytes", U32), ("offset_known", U32), ("sample_offset", U32),
-        ("uninterpreted_extra", U32)]
+        ("uninterpreted_extra", U32), ("source_sample_rate", U32), ("source_frames", U32), ("source_sample", I64)]
 
 
 @dataclass(frozen=True)
@@ -251,6 +253,9 @@ class TruehdBlock:
     sample_offset: int | None
     uninterpreted_extra: bool
     origin: UnitPosition | None = None
+    source_sample_rate: int | None = None
+    source_frames: int | None = None
+    source_sample: int | None = None
 
     @property
     def frames(self) -> int:
@@ -276,11 +281,15 @@ def _copy_block(block: _Block, *, custom: tuple[Speaker, ...] | None = None) -> 
     roles = tuple(block.speaker_roles[:block.channels]) if block.speaker_roles else ()
     slots = copy_slots(block)
     layout = custom if block.layout == _TRUEHD_CUSTOM else _LAYOUT_NAMES.get(block.layout)
+    source_clock = _has_field(block, "source_sample")
     return TruehdBlock(block.epoch, block.sample_rate, block.output_sample, block.delay_samples,
                        bool(block.filter_tail), _PRESENTATIONS[block.presentation], layout,
                        block.substream_mask, None if block.filter_tail else block.source_byte_offset,
                        tuple(planes), roles, slots, C.string_at(block.oamd, block.oamd_bytes) if block.oamd_bytes else b"",
-                       block.sample_offset if block.offset_known else None, bool(block.uninterpreted_extra))
+                       block.sample_offset if block.offset_known else None, bool(block.uninterpreted_extra),
+                       source_sample_rate=block.source_sample_rate if source_clock else None,
+                       source_frames=block.source_frames if source_clock else None,
+                       source_sample=block.source_sample if source_clock else None)
 
 
 class TruehdReader(_PcmReader[TruehdBlock]):
@@ -289,7 +298,8 @@ class TruehdReader(_PcmReader[TruehdBlock]):
     _decoded = _played = 0
 
     def __init__(self, library, presentation, layout, epoch, native_rates, cloneable, native_profile,
-                 binaural_filters, cold_start_first_target, assume_au_offset, evolution_clock=None):
+                 binaural_filters, cold_start_first_target, assume_au_offset, evolution_clock=None,
+                 clone_head_poses=False):
         if presentation is None:
             presentation = "fourth" if layout is not None else "auto"
         if presentation not in _PRESENTATIONS:
@@ -309,9 +319,9 @@ class TruehdReader(_PcmReader[TruehdBlock]):
             copy_block = partial(_copy_block, custom=layout)
         if layout is not None and presentation != "fourth":
             raise ValueError("TrueHD rendering requires the fourth presentation")
-        cfg.required_flags = _speaker_flags(layout, native_rates, evolution_clock)
-        if layout != "binaural" and (cloneable or binaural_filters is not None):
-            raise ValueError("TrueHD filter and cloneable options require binaural output")
+        cfg.required_flags = _speaker_flags(layout, native_rates, evolution_clock, allow_binaural=True)
+        if layout != "binaural" and (cloneable or clone_head_poses or binaural_filters is not None):
+            raise ValueError("TrueHD filter and snapshot options require binaural output")
         if layout is None and (native_profile is not None or cold_start_first_target or assume_au_offset):
             raise ValueError("TrueHD rendering options require a target layout")
         feature = ("truehd_decode" if layout is None else
@@ -322,17 +332,21 @@ class TruehdReader(_PcmReader[TruehdBlock]):
         cfg.presentation = _PRESENTATIONS.index(presentation)
         self.layout = layout
         cfg.epoch = unsigned("epoch", epoch, 64)
+        if clone_head_poses:
+            if not library.can_clone_truehd_head_poses():
+                raise CapabilityError("truehd_binaural_head_poses", recognized="truehd_add_head_pose" in library._calls)
+            cfg.required_flags |= TRUEHD_CLONE_HEAD_POSES
+        elif cloneable:
+            cfg.required_flags |= TRUEHD_CLONEABLE
         if native_rates and presentation == "fourth":
             if layout is None:
                 cfg.required_flags = TRUEHD_FOURTH_96K
             supported = library._truehd_96k(feature, cfg.required_flags)
             if not supported:
-                name = "truehd_fourth_96k" if layout is None else "truehd_render_96k"
+                name = "truehd_fourth_96k" if layout is None else feature + "_96k"
                 raise CapabilityError(name, recognized=supported is not None)
         elif native_rates:
             cfg.required_flags = TRUEHD_NATIVE_RATES
-        elif cloneable:
-            cfg.required_flags = TRUEHD_CLONEABLE
         cfg.cold_start_first_target = bool(cold_start_first_target)
         cfg.assume_au_offset = bool(assume_au_offset)
         if native_profile is not None:
@@ -344,6 +358,19 @@ class TruehdReader(_PcmReader[TruehdBlock]):
         if binaural_filters is not None:
             cfg.binaural_filters = filter_set(library.binaural_filters(), binaural_filters).name.encode()
         super().__init__(library, "truehd", C.byref(cfg), epoch, _Block, copy_block)
+
+    def add_head_pose(self, sample: int, pose: Sequence[float]) -> None:
+        """Queue (w, x, y, z) on the 48 kHz binaural programme clock before
+        decoding the affected audio. Use ascending sample times. Reset clears poses."""
+        handle = self._live()
+        if "truehd_add_head_pose" not in self.library._calls:
+            raise CapabilityError("truehd_binaural_head_poses", recognized=False)
+        value = sized(HeadPoseStruct)
+        value.sample = signed("sample", sample, 64)
+        value.w, value.x, value.y, value.z = pose
+        status = self.library.call("truehd_add_head_pose", handle, C.byref(value))
+        if status != OK:
+            self._fail("truehd_add_head_pose", status)
 
     def clone(self, epoch: int) -> TruehdReader:
         """Copy decoder history and the unconsumed part of the current input chunk."""

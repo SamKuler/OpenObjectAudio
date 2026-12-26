@@ -10,7 +10,7 @@ ooa_stream_module(dts src/dts/probe.cpp src/dts/hd.cpp src/dts/access_unit.cpp
     src/dts/framer.cpp src/dts/lbr_frame.cpp src/dts/uhd_directory.cpp src/dts/uhd.cpp src/dts/uhd_static.cpp src/dts/xll_synthesis.cpp
     src/dts/uhd_config.cpp src/dts/uhd_mp4.cpp src/dts/xll.cpp src/dts/xll_buffer.cpp src/dts/xll_bed.cpp src/dts/height.cpp
     src/dts/hd_objects.cpp src/dts/hd_fold.cpp src/dts/hd_unfold.cpp src/dts/scene.cpp
-    src/dts/mix_resampler.cpp src/dts/clock_resampler.cpp)
+    src/dts/clock_resampler.cpp)
 ooa_stream_module(dts_uhd_scene src/dts/uhd_objects.cpp
     src/dts/uhd_xll.cpp src/dts/uhd_scene.cpp)
 target_link_libraries(ooa_dts_uhd_scene PUBLIC ooa_dts)

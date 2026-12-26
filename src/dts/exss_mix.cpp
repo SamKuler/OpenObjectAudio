@@ -3,7 +3,7 @@
 
 #include "native_auto.hpp"
 #include "hd_gain.hpp"
-#include "mix_resampler.hpp"
+#include "../mix_resampler.hpp"
 #include "speaker_masks.hpp"
 
 #include <algorithm>

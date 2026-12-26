@@ -16,6 +16,7 @@ from truehd_fragmented import fragment, initialization
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
 from truehd_fourth import THREE, evolution, fourth
+from truehd_native_rate import motion96
 from truehd_probe import MIXED, SMPTE_TIMESTAMP
 from truehd_render import FRAME_BYTES_51, RAMP_64, RenderCase, points, timeline
 from truehd_render_clock import levels, stream
@@ -296,10 +297,42 @@ class TruehdCliTests(RenderCase):
                         self.invoke('render', src, *opts, other, error=True)
 
     @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
-    def test_binaural_requires_48k(self):
+    def test_binaural_96k(self):
         extra = evolution(points('L', snap=True), 0)
-        src = self.source('high.thd', fourth(THREE, 0, rate=1, extra=extra))
-        self.invoke('render', src, '--target', 'binaural', error=True)
+        unsupported = self.source('88k.thd', fourth(THREE, 0, rate=9, extra=extra))
+        self.invoke('render', unsupported, '--target', 'binaural', error=True)
+        # The last AU has 63 valid samples. Its final even sample still
+        # contributes to the output. All 112 frames arrive during drain.
+        for name, data, samples, clock_rate in fourth_96k_cases(extra=extra):
+            with self.subTest(input=name):
+                src = self.source(name, data)
+                if clock_rate:
+                    # The container edits and padding are on the source clock.
+                    self.invoke('render', src, '--target', 'binaural', '--overwrite', error=True)
+                    continue
+                rows = self.invoke('render', src, '--target', 'binaural', '--overwrite')
+                self.assertEqual((rows[0]['sample_rate'], rows[1]['delay_samples']), (96000, 295))
+                self.assertEqual((rows[-1]['frames'], rows[-1]['source_frames']), (3, len(samples)))
+                expected = self.render(data, 'binaural', '--binaural-96k')
+                self.assertTrue(any(expected))
+                self.assertEqual(len(expected), 112 * 8)
+                self.check_wave(rows, 2, expected)
+
+    @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
+    def test_binaural_evolution_clock(self):
+        data = motion96((7, 11))
+        src = self.source('motion.thd', data)
+        options = ('--target', 'binaural', '--binaural-filters', 'oar-direct', '--overwrite')
+        self.invoke('render', src, *options, error=True)
+        outputs = []
+        for clock in ('pcm', 'metadata-48k'):
+            args = ('--evolution-clock', clock)
+            rows = self.invoke('render', src, *options, *args)
+            self.assertEqual(rows[0]['evolution_clock'], clock)
+            expected = self.render(data, 'binaural', '--binaural-96k', '--filters', 'oar-direct', *args)
+            self.check_wave(rows, 2, expected)
+            outputs.append(expected)
+        self.assertNotEqual(*outputs)
 
     def test_edit_list_and_explicit_segment(self):
         movie = self.source('cuts.mp4', mp4((self.units, 48000, None, 84),

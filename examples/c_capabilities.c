@@ -120,6 +120,11 @@ int main(void) {
         fputs("48000", stdout);
         if (supports(&api, OOA_CAP_TRUEHD_RENDER, OOA_TRUEHD_RENDER_96K)) fputs(",96000", stdout);
     }
+    fputs("],\"truehd_binaural_input_rates\":[", stdout);
+    if (supported[OOA_CAP_TRUEHD_BINAURAL]) {
+        fputs("48000", stdout);
+        if (supports(&api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_BINAURAL_96K)) fputs(",96000", stdout);
+    }
     fputc(']', stdout);
     const _Bool reuse_oam = api.abi_minor >= 112 &&
         supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE);

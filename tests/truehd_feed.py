@@ -268,6 +268,107 @@ class Host(unittest.TestCase):
                 self.assertEqual(blocks[0].channels, len(LAYOUTS[layout].split()))
                 self.assertTrue(any(any(plane) for b in blocks for plane in b.planes))
 
+    def test_binaural_96k_stretches(self):
+        if library.abi < (1, 114) or not library.can_render_truehd_binaural_96k():
+            self.skipTest("requires TrueHD 96 kHz binaural input")
+        from truehd_native_rate import speaker96
+
+        # The 96 kHz restart wraps. The last AU contains 17 valid source
+        # samples, while each coded MP4 sample still spans 40 track ticks.
+        raw = speaker96()
+        a, b, c = access_units(raw)
+        init = initialization(mp4(([a, b, c], 48000, None, 0), rate=96000))
+        start = (1 << 34) + 11
+        first = fragment(1, (1, start, [a[:1]]), default_duration=8)
+        rest = fragment(2, (1, start + 8, [a[1:], b, c]), durations=[32, 40, 40])
+        again = fragment(1, (1, start, [a, b, c]))
+        options = dict(layout="binaural", native_rates=True, binaural_filters="oar-direct")
+        with library.truehd_reader(**options, cloneable=True) as reader:
+            it = reader.decode([a, b, c])
+            first_block = next(it)
+            with reader.clone(7) as copy:
+                continued = list(copy.decode([b + c]))
+            baseline = [first_block, *it]
+            self.assertEqual([b.planes for b in continued], [b.planes for b in baseline[1:]])
+        self.assertEqual([(b.source_sample_rate, b.source_sample, b.source_frames) for b in baseline],
+                         [(96000, 65520, 80), (96000, 65600, 80), (96000, 65680, 17), (0, 0, 0)])
+        self.assertEqual([(b.output_sample, b.frames) for b in baseline[:-1]],
+                         [(32760, 40), (32800, 40), (32840, 9)])
+        self.assertTrue(baseline[-1].filter_tail)
+        self.assertEqual(baseline[-1].output_sample, 32849)
+        for block in baseline:
+            self.assertEqual((block.sample_rate, block.channels, block.delay_samples), (48000, 2, 295))
+            self.assertEqual(block.start_sample, block.output_sample - 295)
+        programme = [p[295:295 + 89] for p in concatenate(baseline)]
+        self.assertTrue(all(any(p) for p in programme))
+
+        for play in (False, True):
+            with self.subTest(play=play), library.truehd_feed(init) as feed, \
+                    library.truehd_reader(**options, epoch=11) as reader:
+                read = reader.play_feed if play else reader.decode_feed
+                feed.schedule(41)
+                feed.schedule(42)
+                feed.schedule(43, discontinuity=True)
+                feed.finish()
+                feed.deliver(feed.next_request().ticket, first)
+                self.assertEqual(list(read(feed)), [])
+                feed.deliver(feed.next_request().ticket, rest)
+                result = list(read(feed))
+                feed.deliver(feed.next_request().ticket, again)
+                result.extend(read(feed))
+                self.assertTrue(feed.finished)
+                if play:
+                    self.assertEqual([(b.start_sample, b.sample_count) for b in result], [(0, 89), (89, 89)])
+                    self.assertEqual(concatenate(result), [p + p for p in programme])
+                else:
+                    self.assertEqual([b.planes for b in result], [b.planes for b in baseline] * 2)
+                    self.assertEqual([b.epoch for b in result], [11] * 4 + [12] * 4)
+                    self.assertEqual([b.origin.segment if b.origin else None for b in result],
+                                     [41, 42, 42, None, 43, 43, 43, None])
+                    self.assertEqual(result[0].origin.segment_offset, len(first) - 1)
+                    self.assertEqual([(b.origin.decode_time, b.source_sample, b.output_sample) for b in result if b.origin],
+                                     [(start, 65520, 32760), (start + 40, 65600, 32800),
+                                      (start + 80, 65680, 32840)] * 2)
+
+    def test_binaural_96k_head_pose_clone(self):
+        if library.abi < (1, 114) or not library.can_render_truehd_binaural_96k():
+            self.skipTest("requires TrueHD 96 kHz binaural input")
+        from truehd_fourth import THREE, evolution, fourth, minor
+        from truehd_render import points
+        from truehd_seek_binaural import turn
+
+        start = 65520
+        raw = fourth(THREE, 0, time=start, rate=1, values=(0, 64, 0), steps=(14,) * 3,
+                     extra=evolution(points("L", snap=True), 0))
+        raw += b"".join(minor(start // 80 + i, (0, -96 if i % 2 else 64, 0), size=80) for i in range(1, 24))
+        self.assertTrue(library.can_clone_truehd_head_poses())
+        options = dict(layout="binaural", native_rates=True, binaural_filters="oar-direct")
+        with library.truehd_reader(**options, clone_head_poses=True) as reader:
+            # Hold at the first 256-sample partition boundary, then turn.
+            for offset, angle in ((0, 0), (256, 0), (656, 1.4)):
+                reader.add_head_pose(start // 2 + offset, turn(angle))
+            with self.assertRaises(ooa.Error) as early:
+                reader.add_head_pose(start // 2, turn(0))
+            self.assertEqual(early.exception.status_name, "invalid_argument")
+            it = reader.decode([raw])
+            prefix = [next(it) for _ in range(10)]
+            with reader.clone(47) as branch:
+                tail = list(branch.decode([]))
+            rest = list(it)
+            self.assertEqual([b.planes for b in tail], [b.planes for b in rest])
+            self.assertTrue(all(b.epoch == 47 for b in tail))
+            with self.assertRaises(ooa.Error) as late:
+                reader.add_head_pose(start // 2 + 960, turn(0))
+            self.assertEqual(late.exception.status_name, "invalid_state")
+            reader.reset()
+            fixed = concatenate(reader.decode([raw]))
+        with self.assertRaises(ooa.ClosedError):
+            reader.add_head_pose(0, turn(0))
+        moving = concatenate(prefix + rest)
+        boundary = 295 + 256
+        self.assertEqual([p[:boundary] for p in moving], [p[:boundary] for p in fixed])
+        self.assertGreater(max(abs(x - y) for x, y in zip(moving[0][boundary:], fixed[0][boundary:])), 1e-3)
+
     def test_duration_across_deliveries(self):
         from truehd_render import timeline
         if not library.capabilities()["truehd_render"]:

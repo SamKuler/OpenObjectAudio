@@ -25,6 +25,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     const bool xll = presentation == OOA_DTS_NATIVE_XLL;
     const bool express = q.required_flags == OOA_DTS_NATIVE_EXPRESS ||
                          q.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION;
+    const auto ear_rates = q.required_flags & ~(OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES);
     if (q.required_flags &&
         !(q.feature == OOA_CAP_ADM_READ && q.required_flags == OOA_ADM_XML_GZIP) &&
         !(q.feature == OOA_CAP_MPEGH_FD_OBJECTS && q.required_flags == OOA_MPEGH_FD_OAM_REUSE) &&
@@ -43,8 +44,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !(q.feature == OOA_CAP_TRUEHD_DECODE &&
           (q.required_flags == OOA_TRUEHD_NATIVE_RATES || q.required_flags == OOA_TRUEHD_FOURTH_96K)) &&
         !(q.feature == OOA_CAP_TRUEHD_RENDER && truehd_speaker_rates(q.required_flags)) &&
-        !(q.feature == OOA_CAP_TRUEHD_BINAURAL &&
-          (q.required_flags & ~(OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES)) == 0))
+        !(q.feature == OOA_CAP_TRUEHD_BINAURAL && (!ear_rates || truehd_binaural_rates(ear_rates))))
         return OOA_UNSUPPORTED;
     status = validate_native_selection(q, q.feature == OOA_CAP_OAMD_RENDER || q.feature == OOA_CAP_TRUEHD_RENDER);
     if (status != OOA_OK)
