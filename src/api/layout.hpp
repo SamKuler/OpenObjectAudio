@@ -667,4 +667,9 @@ template<class T> ooa_status validate_native_selection(const T& src, bool native
     if (src.struct_size < OOA_END_FIELD(T, native_profile)) return OOA_ABI_MISMATCH;
     return native ? OOA_OK : OOA_UNSUPPORTED;
 }
+
+constexpr bool truehd_speaker_rates(uint32_t flags) {
+    constexpr auto clocks = OOA_TRUEHD_EVOLUTION_PCM | OOA_TRUEHD_EVOLUTION_48K;
+    return (flags & ~clocks) == OOA_TRUEHD_RENDER_96K && (flags & clocks) != clocks;
+}
 } // namespace host

@@ -747,6 +747,35 @@ class WrapperTests(unittest.TestCase):
                     fraction = min(1, max(0, (i - start + 1) / (duration + 1)))
                     self.assertAlmostEqual(value, fraction / 8, delta=1e-7)
 
+    def test_truehd_file_options_on_older_file_abi(self):
+        lib = self.library
+        if "native_rates" not in inspect.signature(lib.open).parameters:
+            self.skipTest("Python package predates the TrueHD file options")
+        try:
+            version = lib.io_abi
+        except FileNotFoundError:
+            self.skipTest("no file component installed")
+
+        from truehd_render import timeline
+        source, out = self.work / "scene.thd", self.work / "output.wav"
+        source.write_bytes(timeline())
+        with self.assertRaises(ValueError):
+            lib.open(source, layout="binaural", native_rates=True)
+        with self.assertRaises(ValueError):
+            lib.render_file(source, out, layout="5.1", evolution_clock="pcm")
+        # An older reader could otherwise ignore the appended fields and
+        # successfully export this 48 kHz stream with a different policy.
+        with patch.object(lib._file_io, "abi", min(version, (1, 3))):
+            if lib.feature_support("truehd_render"):
+                with lib.open(source, layout="5.1") as audio:
+                    self.assertEqual((audio.sample_rate, audio.frame_count), (48000, 353))
+            with self.assertRaises(ooa.Error) as opening:
+                lib.open(source, layout="5.1", native_rates=True)
+            with self.assertRaises(ooa.Error) as exporting:
+                lib.render_file(source, out, layout="5.1", assume_au_offset=True)
+            self.assertEqual((opening.exception.status, exporting.exception.status), (-10, -10))
+            self.assertFalse(out.exists())
+
     def test_truehd_fourth_96k_segment_clock(self):
         if self.library.abi < (1, 110):
             self.skipTest("requires 96 kHz fourth-presentation signals")

@@ -17,6 +17,7 @@ from . import (END, F64, I32, OK, OUT_HEADER, P, STATUS_NAMES, U32, U64, Array, 
                SpeakerStruct, sized, speaker, unsigned)
 from ._pcm import copy_pcm
 from .render import AudioBuffer, LAYOUT_CUSTOM, LAYOUTS, _set_custom_layout
+from .truehd import _speaker_flags
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,8 @@ class _ProbeConfig(C.Structure):
 
 class _Config(C.Structure):
     _fields_ = [("struct_size", U32), ("stream", U32), ("programme", U32), ("layout", U32),
-                ("index_path", C.c_char_p), ("speakers", Array)]
+                ("index_path", C.c_char_p), ("speakers", Array),
+                ("truehd_render_flags", U32), ("truehd_assume_au_offset", U32)]
 
 
 class _Info(C.Structure):
@@ -293,8 +295,14 @@ class _FileIO:
             raise Error(feature, -10, {"stage": "ooa_io_get_api",
                                        "message": f"{feature} requires libooa_io ABI 1.{minor}"})
 
-    def _config(self, layout, stream, programme, index_path):
+    def _config(self, layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset):
         config = sized(_Config)
+        config.truehd_render_flags = _speaker_flags(layout, _flag("native_rates", native_rates), evolution_clock)
+        config.truehd_assume_au_offset = _flag("assume_au_offset", assume_au_offset)
+        if config.truehd_render_flags or config.truehd_assume_au_offset:
+            self._require_minor("TrueHD file options", 4)
+        elif self.abi < (1, 4):
+            config.struct_size = _Config.truehd_render_flags.offset
         if isinstance(layout, str):
             config.layout = _layout(layout)
             if self.abi < (1, 3):
@@ -345,8 +353,9 @@ class _FileIO:
         _check("probe", status, error)
         return FileInfo(tuple(streams), tuple(programmes))
 
-    def render_file(self, src, dst, layout, stream, programme, start_sample, frame_count, index_path) -> RenderedFile:
-        config = self._config(layout, stream, programme, index_path)
+    def render_file(self, src, dst, layout, stream, programme, start_sample, frame_count, index_path,
+                    native_rates, evolution_clock, assume_au_offset) -> RenderedFile:
+        config = self._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset)
         info, error = sized(_Info), sized(_Error)
         output = _path(dst)
         first = unsigned("start_sample", start_sample, 64)
@@ -465,9 +474,10 @@ class PcmCursor:
     """One fixed file selection. Use serially on a worker and close after use."""
 
     def __init__(self, io: _FileIO, path, layout: str | Sequence[Speaker], stream: int | None, programme: int | None,
-                 index_path: str | os.PathLike | None = None):
+                 index_path: str | os.PathLike | None = None, native_rates: bool = False,
+                 evolution_clock: str | None = None, assume_au_offset: bool = False):
         self._io, self._handle, self._lock = io, P(), Lock()
-        config = io._config(layout, stream, programme, index_path)
+        config = io._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset)
         info, error = sized(_Info), sized(_Error)
         status = io.api.open(io.core.ooa_get_api, _path(path), C.byref(config), C.byref(self._handle),
                              C.byref(info), C.byref(error))

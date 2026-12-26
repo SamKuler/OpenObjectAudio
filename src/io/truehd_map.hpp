@@ -24,6 +24,9 @@ namespace ooa::io {
 // padding. Only the audible clock includes edits, repeats and empty edits.
 struct TruehdMap {
     static constexpr uint64_t silence = UINT64_MAX;
+    static constexpr bool supports(uint64_t rate, uint64_t frames_per_au, bool allow_96k) {
+        return (rate == 48000 && frames_per_au == 40) || (allow_96k && rate == 96000 && frames_per_au == 80);
+    }
     struct Run { uint64_t first, coded; };
     using Extent = cli::PacketSeekSource::Extent;
 
@@ -54,10 +57,12 @@ namespace truehd_map {
 
 // A terminator is valid only at a verified residual block boundary. Decode
 // the last restart interval as source signals, without a renderer or filters.
-inline uint32_t tail_frames(cli::PacketSeekSource& packets, uint64_t first, uint64_t end, const ooa_api_v1& api) {
+inline uint32_t tail_frames(cli::PacketSeekSource& packets, uint64_t first, uint64_t end,
+                            uint32_t rate, const ooa_api_v1& api) {
     ooa_truehd_config config{};
     config.struct_size = sizeof(config);
     config.presentation = OOA_TRUEHD_FOURTH;
+    if (rate == 96000) config.required_flags = OOA_TRUEHD_FOURTH_96K;
     ooa_truehd_reader* reader{};
     const auto status = api.truehd_create(&config, &reader);
     if (status != OOA_OK) fail(status, "truehd_create", "cannot inspect TrueHD final interval");
@@ -119,7 +124,8 @@ inline void take(TruehdMap& map, TruehdContainer& demux, uint64_t from, uint64_t
 
 } // namespace truehd_map
 
-inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t stream, const ooa_api_v1& api) {
+inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t stream, const ooa_api_v1& api,
+                                  bool allow_96k) {
     std::ifstream input(path, std::ios::binary);
     if (!input) fail(OOA_IO_ERROR, "open_input", "cannot open TrueHD input");
     TruehdMap map;
@@ -138,7 +144,8 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
                 restart = result.byte_offset;
                 const auto& format = probe.presentations();
                 if (!format.masks[3]) fail(OOA_NOT_FOUND, "truehd_probe", "missing_fourth_presentation", restart);
-                if (format.sample_rate != 48000) fail(OOA_UNSUPPORTED, "truehd_probe", "requires_48khz", restart);
+                if (!TruehdMap::supports(format.sample_rate, format.samples_per_unit, allow_96k))
+                    fail(OOA_UNSUPPORTED, "truehd_probe", allow_96k ? "requires_48_or_96khz" : "requires_48khz", restart);
                 map.rate = format.sample_rate;
                 map.au_frames = format.samples_per_unit;
             }
@@ -190,7 +197,7 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
     const auto end = probe.finish();
     if (end.status != TruehdStatus::end)
         fail(OOA_TRUNCATED, "truehd_probe", std::string(end.error), end.byte_offset);
-    const auto last = truehd_map::tail_frames(packets, restart, map.bytes, api);
+    const auto last = truehd_map::tail_frames(packets, restart, map.bytes, map.rate, api);
     map.coded_frames -= map.au_frames - last;
     map.extents = packets.extents();
     if (demux) {

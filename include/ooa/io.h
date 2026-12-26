@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define OOA_IO_ABI_MAJOR 1u
-#define OOA_IO_ABI_MINOR 3u
+#define OOA_IO_ABI_MINOR 4u
 #define OOA_IO_AUTO_STREAM UINT32_MAX
 #define OOA_IO_ALL_FRAMES UINT64_MAX
 #define OOA_IO_CANCELLED (-1000)
@@ -73,6 +73,17 @@ typedef struct {
        for JOC and TrueHD. Supply 1..64 ooa_speaker entries in PCM order.
        open copies the array. Leave it empty for named layouts and ears. */
     ooa_array speakers;
+    /* Request file ABI 1.4 before using either of the following fields.
+       Earlier file libraries can ignore this suffix. For TrueHD speakers,
+       zero keeps the 48 kHz limit.
+       OOA_TRUEHD_RENDER_96K enables 48/96 kHz with core ABI 1.111.
+       Optionally add one of OOA_TRUEHD_EVOLUTION_PCM or
+       OOA_TRUEHD_EVOLUTION_48K for a known outer metadata clock.
+       Binaural rendering stays at 48 kHz and requires zero flags. */
+    uint32_t truehd_render_flags;
+    /* Same 0/1 convention as ooa_truehd_config.assume_au_offset.
+       Leave both TrueHD fields zero for other codecs. */
+    uint32_t truehd_assume_au_offset;
 } ooa_io_config;
 
 typedef struct {

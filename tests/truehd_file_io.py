@@ -13,13 +13,15 @@ import zlib
 from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
 from file_io import interval
 from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, wav_planes
-from truehd_containers import access_units, audible, clock, cut, edit_list, matroska, mp4
+from truehd_containers import access_units, audible, clock, cut, edit_list, fourth_96k_cases, matroska, mp4
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
 from truehd_fragmented import fragment, initialization, split_fragments
+from truehd_native_rate import motion96
 from truehd_probe import SMPTE_TIMESTAMP
 from truehd_render import RAMP_64, points, timeline
 from truehd_render_clock import WRAP, stream
+from verify_audio import FloatWave
 
 
 def splice(planes, spans):
@@ -97,6 +99,113 @@ class TruehdFileTests(unittest.TestCase):
                     self.consume(audio, ref, 54, 97, size=1)
                     self.assertEqual(audio.seek(sample=353), 353)
                     self.assertIsNone(audio.read(11))
+
+    def require_native_rates(self):
+        if lib.io_abi < (1, 4) or lib.abi < (1, 111):
+            self.skipTest("requires TrueHD speaker rate selection on file cursors")
+
+    def test_native_rate_containers_and_index(self):
+        self.require_native_rates()
+        speakers = polar_outputs(ooa.Speaker)
+        extra = evolution(points("L", "R", lfe=True, snap=True), 0)
+        for name, data, signals, clock_rate in fourth_96k_cases(extra=extra):
+            with self.subTest(source=name):
+                path = self.source(name, data)
+                index = self.work / f"{name}.idx"
+                low, left, right = [array("f", (level / 2**23 for level in channel))
+                                    for channel in zip(*signals)]
+                silent = array("f", [0]) * len(signals)
+                expected = [left, right, silent, low, silent, silent]
+                # The default rate limit applies before scanning and on an index hit.
+                dst = self.work / f"{name}.wav"
+                with self.assertRaises(ooa.Error) as rejected:
+                    lib.render_file(path, dst, layout="5.1", index_path=index)
+                self.assertEqual(rejected.exception.status_name, "unsupported")
+                self.assertFalse(dst.exists())
+                self.assertFalse(index.exists())
+                with lib.open(path, layout="5.1", native_rates=True, index_path=index) as audio:
+                    self.assertEqual((audio.stream, audio.programme, audio.sample_rate), (0, 3, 96000))
+                    self.assertFalse(audio.stats.index_reused)
+                    self.assertGreater(audio.stats.scan_bytes, 0)
+                    self.consume(audio, expected, size=19)
+                    # MP4 replays the first AU after six silent frames and the short tail.
+                    start = 89 if clock_rate == 90000 else 79
+                    self.assertEqual(audio.seek(seconds=(start + .75) / 96000), start)
+                    self.consume(audio, expected, start, size=7)
+                with self.assertRaises(ooa.Error) as rejected:
+                    lib.open(path, layout="5.1", index_path=index)
+                self.assertEqual(rejected.exception.status_name, "unsupported")
+
+                # Reuse the byte map with the active planes at the end of a 64-output array.
+                wide = [silent] * 61 + [low, left, right]
+                with lib.open(path, layout=speakers, native_rates=True, index_path=index) as audio:
+                    self.assertTrue(audio.stats.index_reused)
+                    self.assertEqual((audio.stats.scan_bytes, audio.sample_rate, audio.speakers), (0, 96000, speakers))
+                    audio.seek(sample=len(signals) - 1)
+                    self.consume(audio, wide, len(signals) - 1)
+                    audio.seek(sample=0)
+                    self.consume(audio, wide, size=80)
+                result = lib.render_file(path, dst, layout="5.1", native_rates=True, index_path=index,
+                                         start_sample=67, frame_count=len(signals) - 67)
+                self.assertEqual((result.sample_rate, result.frame_count), (96000, len(signals) - 67))
+                with FloatWave(dst) as wave:
+                    self.assertEqual((wave.sample_rate, wave.channels, wave.frames), (96000, 6, len(signals) - 67))
+                self.assertEqual(wav_planes(dst), interval(expected, 67, len(signals)))
+
+    def test_native_rate_clock_across_edits(self):
+        self.require_native_rates()
+        raw = motion96((7, 11))
+        # Play the interrupted ramp through the short AU, insert six samples
+        # of silence, then revisit its onset. Edits use 48 kHz movie ticks.
+        edits = edit_list((144, 48), (-1, 3), (32, 52))
+        movie = self.source("ramp.mp4", mp4((access_units(raw), 96000, None, 103), elst=edits, rate=96000))
+        for clock, first, second in (("pcm", 39, 155), ("metadata-48k", 46, 166)):
+            options = dict(layout="5.1", native_rates=True, evolution_clock=clock)
+            with lib.truehd_reader(**options) as reader:
+                linear = concatenate(reader.decode([raw]))
+            self.assertEqual([next(i for i, v in enumerate(p) if v) for p in linear[:2]], [first, second])
+            expected = splice(linear, [(144, 177), 6, (32, 136)])
+            with self.subTest(clock=clock), lib.open(movie, index_path=self.index, **options) as audio:
+                self.assertEqual(audio.stats.index_reused, clock == "metadata-48k")
+                self.consume(audio, expected, size=11)
+                for start in (32, 38, second - 145, 0):
+                    audio.seek(sample=start)
+                    self.consume(audio, expected, start)
+                dst = self.work / f"{clock}.wav"
+                lib.render_file(movie, dst, start_sample=9, frame_count=106, index_path=self.index, **options)
+                self.assertEqual(wav_planes(dst), interval(expected, 9, 115))
+        # Reusing the index must not inherit a preceding renderer's clock policy.
+        with self.assertRaises(ooa.Error) as rejected:
+            lib.open(movie, layout="5.1", native_rates=True, index_path=self.index)
+        self.assertEqual(rejected.exception.status_name, "unsupported")
+        self.assertEqual(rejected.exception.diagnostic["byte"], 0)
+
+    def test_native_rate_missing_offset_and_wrong_duration_clock(self):
+        self.require_native_rates()
+        extra = evolution(points("L", snap=True), None)
+        self.raw.write_bytes(fourth(THREE, 0, rate=1, values=(64, -96, 32), steps=(14,)*3, extra=extra))
+        options = dict(layout="5.1", native_rates=True)
+        with self.assertRaises(ooa.Error) as strict:
+            lib.open(self.raw, **options)
+        self.assertEqual(strict.exception.status_name, "binding_unresolved")
+        expected = [array("f", [v]) * 80 for v in (-96/512, 0, 0, 0, 0, 0)]
+        with lib.open(self.raw, assume_au_offset=True, **options) as audio:
+            self.consume(audio, expected)
+        assumed = self.work / "assumed.wav"
+        lib.render_file(self.raw, assumed, assume_au_offset=True, **options)
+        self.assertEqual(wav_planes(assumed), expected)
+
+        # The first duration covers [7,155) in PCM frames. The other clock
+        # breaks continuity when the second AU supplies its first event.
+        raw = motion96((7, 11), durations=(148, 149), ramp_ticks=8)
+        self.raw.write_bytes(raw)
+        dst = self.work / "invalid.wav"
+        with self.assertRaises(ooa.Error) as failure:
+            lib.render_file(self.raw, dst, evolution_clock="metadata-48k", index_path=self.index, **options)
+        self.assertEqual(failure.exception.status_name, "unsupported")
+        self.assertEqual(failure.exception.diagnostic["byte"], len(access_units(raw)[0]))
+        self.assertFalse(dst.exists())
+        self.assertFalse(self.index.exists())
 
     def test_equal_width_layouts(self):
         # The two 14-channel targets have different speaker pairs at columns 8 and 10.

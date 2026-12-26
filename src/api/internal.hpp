@@ -250,11 +250,6 @@ ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4*, uint32_t, uint64_t, ooa
 ooa_status OOA_CALL adm_complementary_group(const ooa_adm_metadata*, uint64_t, ooa_adm_complementary_group_view*) noexcept;
 ooa_status adm_screen(const ooa_adm_screen* input, ooa::AdmScreen& out);
 ooa_status render_target(const ooa_render_config&, ooa::SpeakerLayout&);
-constexpr bool truehd_speaker_rates(uint32_t flags) {
-    constexpr auto clocks = OOA_TRUEHD_EVOLUTION_PCM | OOA_TRUEHD_EVOLUTION_48K;
-    return (flags & ~clocks) == OOA_TRUEHD_RENDER_96K && (flags & clocks) != clocks;
-}
-
 constexpr bool dts_uhd_flags(uint32_t flags) {
     constexpr uint32_t indices = OOA_DTS_UHD_INDEX_LAST | OOA_DTS_UHD_INDEX_COUNT;
     constexpr uint32_t scales = OOA_DTS_UHD_SCALE_TABLE_25 | OOA_DTS_UHD_SCALE_TEXT_19;

@@ -191,6 +191,20 @@ _LAYOUT_NAMES = {code: layout for layout, (code, _) in LAYOUTS.items()}
 _TRUEHD_CUSTOM = 16  # Zero requests raw signals on this interface.
 
 
+def _speaker_flags(layout, native_rates, evolution_clock):
+    if not native_rates or layout is None:
+        if evolution_clock is not None:
+            raise ValueError("evolution_clock requires a TrueHD speaker layout and native_rates=True")
+        return 0
+    if layout == "binaural":
+        raise ValueError("TrueHD binaural output requires 48 kHz and native_rates=False")
+    if evolution_clock is None:
+        return TRUEHD_RENDER_96K
+    if evolution_clock not in ("pcm", "metadata-48k"):
+        raise ValueError("evolution_clock must be 'pcm', 'metadata-48k' or None")
+    return TRUEHD_RENDER_96K | (TRUEHD_EVOLUTION_PCM if evolution_clock == "pcm" else TRUEHD_EVOLUTION_48K)
+
+
 class _ReaderConfig(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("presentation", U32),
                 ("layout", U32), ("epoch", U64), ("native_profile_known", U32), ("native_profile", U32),
@@ -295,14 +309,7 @@ class TruehdReader(_PcmReader[TruehdBlock]):
             copy_block = partial(_copy_block, custom=layout)
         if layout is not None and presentation != "fourth":
             raise ValueError("TrueHD rendering requires the fourth presentation")
-        if native_rates and layout == "binaural":
-            raise ValueError("TrueHD binaural output requires 48 kHz and native_rates=False")
-        if evolution_clock is not None:
-            if layout is None or not native_rates:
-                raise ValueError("evolution_clock requires a TrueHD speaker layout and native_rates=True")
-            if evolution_clock not in ("pcm", "metadata-48k"):
-                raise ValueError("evolution_clock must be 'pcm', 'metadata-48k' or None")
-            cfg.required_flags = TRUEHD_EVOLUTION_PCM if evolution_clock == "pcm" else TRUEHD_EVOLUTION_48K
+        cfg.required_flags = _speaker_flags(layout, native_rates, evolution_clock)
         if layout != "binaural" and (cloneable or binaural_filters is not None):
             raise ValueError("TrueHD filter and cloneable options require binaural output")
         if layout is None and (native_profile is not None or cold_start_first_target or assume_au_offset):
@@ -316,7 +323,8 @@ class TruehdReader(_PcmReader[TruehdBlock]):
         self.layout = layout
         cfg.epoch = unsigned("epoch", epoch, 64)
         if native_rates and presentation == "fourth":
-            cfg.required_flags |= TRUEHD_FOURTH_96K if layout is None else TRUEHD_RENDER_96K
+            if layout is None:
+                cfg.required_flags = TRUEHD_FOURTH_96K
             supported = library._truehd_96k(feature, cfg.required_flags)
             if not supported:
                 name = "truehd_fourth_96k" if layout is None else "truehd_render_96k"

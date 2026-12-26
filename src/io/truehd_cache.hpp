@@ -96,7 +96,7 @@ inline bool valid(const TruehdMap& m, uint64_t size) {
 }
 
 inline std::optional<TruehdMap> load(const fs::path& path, const FileIdentity& source,
-                                     uint32_t stream, uint32_t source_crc) {
+                                     uint32_t stream, uint32_t source_crc, bool allow_96k) {
     if (!fs::is_regular_file(fs::symlink_status(path)))
         fail(OOA_IO_ERROR, "index", "expected a regular index file");
     std::ifstream input(path, std::ios::binary);
@@ -123,7 +123,7 @@ inline std::optional<TruehdMap> load(const fs::path& path, const FileIdentity& s
     TruehdMap m;
     m.stream = stream;
     const auto rate = word(), au = word();
-    if (rate != 48000 || au != 40) return {};
+    if (!TruehdMap::supports(rate, au, allow_96k)) return {};
     m.rate = static_cast<uint32_t>(rate);
     m.au_frames = static_cast<uint32_t>(au);
     m.bytes = word();
@@ -180,16 +180,16 @@ inline void store(const fs::path& path, const FileIdentity& source, const Truehd
 
 inline TruehdMap get(const fs::path& input, const FileIdentity& source, uint32_t stream,
                      const fs::path& path, std::optional<uint32_t> movie, const ooa_api_v1& api,
-                     ooa_io_stats& stats, cli::Outputs* batch) {
+                     bool allow_96k, ooa_io_stats& stats, cli::Outputs* batch) {
     const auto source_crc = path.empty() ? 0u : source_checksum(input, source.bytes, movie);
     const bool replace = !path.empty() && fs::exists(fs::symlink_status(path));
     if (replace) {
-        if (auto m = load(path, source, stream, source_crc)) {
+        if (auto m = load(path, source, stream, source_crc, allow_96k)) {
             stats.index_reused = 1;
             return std::move(*m);
         }
     }
-    auto map = build_truehd_map(input, stream, api);
+    auto map = build_truehd_map(input, stream, api, allow_96k);
     stats.scan_bytes = map.bytes;
     if (!path.empty()) {
         source.verify(input);

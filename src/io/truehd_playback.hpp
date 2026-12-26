@@ -35,6 +35,8 @@ class TruehdPlayback {
             fail(OOA_UNSUPPORTED, "select_programme", "file rendering requires the fourth TrueHD presentation");
         auto config = sized<ooa_truehd_config>();
         config.presentation = OOA_TRUEHD_FOURTH;
+        config.required_flags = options.truehd_render_flags;
+        config.assume_au_offset = options.truehd_assume_au_offset;
         config.layout = options.layout;
         if (options.layout == OOA_LAYOUT_CUSTOM) {
             config.layout = OOA_TRUEHD_CUSTOM;
@@ -116,7 +118,9 @@ public:
     TruehdPlayback(const ooa_api_v1& api, const std::filesystem::path& path, const FileIdentity& id,
                    const ooa_io_config& options, const std::filesystem::path& cache_path,
                    std::optional<uint32_t> movie, cli::Outputs* batch)
-        : index_(api, settings(options)), map_(cache::get(path, id, options.stream, cache_path, movie, api, stats_, batch)),
+        : index_(api, settings(options)),
+          map_(cache::get(path, id, options.stream, cache_path, movie, api,
+                          (options.truehd_render_flags & OOA_TRUEHD_RENDER_96K) != 0, stats_, batch)),
           source_(path, map_) {
         prepare(active_.cursor, 0);
         const auto& first = active_.cursor.block();

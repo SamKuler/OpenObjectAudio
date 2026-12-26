@@ -33,10 +33,8 @@ static void negotiate(void) {
     CHECK(io.written_size == prefix && io.render_file);
     for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     const uint32_t v11 = offsetof(ooa_io_api_v1, ac4_mix);
-    CHECK(ooa_io_get_api(1, 2, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
-#if OOA_IO_ABI_MINOR >= 3
-    CHECK(ooa_io_get_api(1, 3, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
-#endif
+    for (uint32_t minor = 2; minor <= OOA_IO_ABI_MINOR; ++minor)
+        CHECK(ooa_io_get_api(1, minor, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
     CHECK(ooa_io_get_api(1, 1, v11 - 1, &io) == OOA_BUFFER_TOO_SMALL);
     CHECK(ooa_io_get_api(1, 1, v11, &io) == OOA_OK);
     CHECK(io.written_size == v11 && io.stats);
@@ -282,6 +280,19 @@ static void legacy_info(const char* path) {
     CHECK(info.required_size == sizeof(info) && info.speakers[5].role == OOA_SURROUND_RIGHT);
     for (size_t i = old_info; i < sizeof(info); ++i) CHECK(((unsigned char*)&info)[i] == 0xa5);
     io.close(cursor);
+#if OOA_IO_ABI_MINOR >= 4
+    // A 1.3 configuration ends after speakers. Make an accidental read of
+    // either 1.4 field observable on a JOC stream.
+    cfg.struct_size = offsetof(ooa_io_config, truehd_render_flags);
+    cfg.speakers.count = 0;
+    cfg.truehd_render_flags = OOA_TRUEHD_RENDER_96K;
+    cfg.truehd_assume_au_offset = 1;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_OK);
+    read_range(cursor, 0, 1536, 1);
+    io.close(cursor);
+    cfg.struct_size = sizeof(cfg);
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+#endif
 }
 
 static void invalid_target(const char* path) {
