@@ -222,13 +222,14 @@ class SeekTests(SeekCase):
                 self.assertEqual(stats['bytes_read'], len(data))
 
     def test_matrix_history_and_checkpoint_budget(self):
-        values = (64, -22, 33)
-        controls = matrix([(2, 4, 0, 0, {0: 0})], [1])
+        values = (-65, -22, 33)
+        controls = matrix([(2, 15, -1, 0, {0: 0})], [1], precision=3)
         data = fourth(THREE, 0, values=values, steps=(14, 0, 0), controls=controls)
         data += b''.join(minor(i, values) for i in range(1, 21))
-        # Each AU advances the coefficient by 1/16. The 40 steps use
-        # floor(32768/40), while each new AU starts at the exact endpoint.
-        pcm = b''.join(struct.pack('<3f', 1/8, -22 / 2**23, (au * 65536 + i * 1638) / 2**23)
+        # One 2^-19 increment acts on -65 * 2^14. The next AU advances
+        # by exactly -65/32, while the in-AU ramp uses floor(-65/32) = -3.
+        pcm = b''.join(struct.pack('<3f', -65/512, -22 / 2**23,
+                                   ((-65 * au * 1024 - 3 * i * 819) // 32768) / 2**23)
                        for au in range(21) for i in range(40))
         cuts = [(839, 1), (319, 89), (0, 1), (400, 42), (319, 89), (798, 42)]
         dense = sum(start % 40 for start, _ in cuts)

@@ -488,25 +488,59 @@ class FourthTests(unittest.TestCase):
         self.inspect(fourth(flagged=False, extra=evolution(payload)), 'missing_embedded_oamd')
         self.inspect(fourth(extra=evolution(payload)) + fourth('1f9eb800', time=40), 'layout_changed')
 
-    def test_unsupported_matrix(self):
+    def test_invalid_matrix(self):
         self.decode(fourth(THREE, 0, controls='10'), error='missing_matrix_config')
         self.decode(fourth(THREE, 0, controls=matrix([(3, 2, 0, 0, {0: 1})])), error='invalid_matrix')
-        self.decode(fourth(THREE, 0, controls=matrix([(2, 15, -1, 0, {0: 1})], [1], precision=3)),
-                    error='unsupported_interpolation_precision')
-        # An inherited delta format can exceed Q18 when a base changes scale.
+
+    def test_inherited_delta_at_max_precision(self):
+        # Both blocks use the same four-bit delta format. Changing the base
+        # scale in block two changes the step from 2^-18 to 2^-19.
+        values = (65, 22, 33)
         first = matrix([(2, 14, -1, 0, {0: 1})], [1], precision=3)
         second = matrix([(2, 15, -1, 0, {0: 1})])[:-1] + '1100001'
-        self.decode(fourth(THREE, 0, controls=first, lengths=(8, 32), second_controls=second),
-                    error='unsupported_interpolation_precision')
+        data = fourth(THREE, 0, values=values, steps=(14, 0, 0), controls=first,
+                      lengths=(8, 32), second_controls=second)
+        # Reuse the scaled delta with a new base on a different column.
+        replacement = matrix([(2, 3, 0, 0, {1: 3})])[:-1] + '10'
+        data += minor(1, values, resize=True) + minor(2, values, change=replacement)
+        data += minor(3, values, change='00')
+        x = values[0] << 14
+        base, step = Fraction(x, 65536), Fraction(x, 524288)
+        new_base = Fraction(3 * values[1], 8)
+        intervals = [(2*base, 2*step, range(8)), (base, step, range(8, 40)),
+                     (base + step, step, range(40)), (new_base, step, range(40)),
+                     (new_base + step, 0, range(40))]
+        expected = [(x, 22, math.floor(a + math.floor(d) * Fraction(i*819, 32768)))
+                    for a, d, frames in intervals for i in frames]
+        self.decode(data, pcm(expected))
+
+    def test_delta_format_after_row_reactivation(self):
+        values = (65, 22, 33)
+        keep = (1, 0, 0, 0, {1: 1})
+        high = (2, 15, -1, 0, {0: 0})
+        # Replacing the base count for one AU leaves the inactive row's
+        # four-bit delta format available when that row returns.
+        first = matrix([keep, high], [0, 1], precision=3)
+        data = fourth(THREE, 0, values=values, steps=(14, 0, 0), controls=first)
+        data += minor(1, values, change=matrix([keep]))
+        again = matrix([keep, high])[:-1] + '110' + '0000' + '1111'
+        data += minor(2, values, change=again)
+        data += minor(3, values, change='00')
+        x = values[0] << 14
+        step = Fraction(x, 1 << 19)
+        expected = [(x, 22, math.floor(a + math.floor(d) * Fraction(i * 819, 32768)))
+                    for a, d in ((0, step), (33, 0), (0, -step), (-step, 0))
+                    for i in range(40)]
+        self.decode(data, pcm(expected))
 
     def test_increment_and_endpoint_range(self):
-        # The negative endpoint is exactly representable in signed Q18.
+        # The lower bound -8192 is inclusive.
         controls = matrix([(2, 0, 6, 0, {0: 0})], [-128], delta_bits=8)
         data = fourth(THREE, 0, controls=controls) + minor(1, (1, 2, 3), change='00')
         expected = [(1, 2, -8192*i*819//32768) for i in range(40)] + [(1, 2, -8192)] * 40
         self.decode(data, pcm(expected))
-        for increment, base in [(128, 0), (127, 1)]:
-            # 128 * 2^6 exceeds signed Q18, either on input or at the AU boundary.
+        for increment, base in [(128, 0), (127, 1), (-129, 0), (-128, -1)]:
+            # Check both limits on input and at the AU boundary.
             controls = matrix([(2, 0, 6, 0, {0: base})], [increment], delta_bits=8)
             self.decode(fourth(THREE, 0, controls=controls), error='matrix_coefficient_range')
 

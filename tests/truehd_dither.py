@@ -142,7 +142,7 @@ class DitherTests(unittest.TestCase):
         # AU endpoint carried into the next unit before target quantization.
         values = (-63, 81, 0)
         x, y = -63 * 1024, 81
-        for frac, shift, dp in [(15, -1, 0), (14, 0, 3), (14, -1, 3), (15, -1, 2)]:
+        for frac, shift, dp in [(15, -1, 0), (14, 0, 3), (14, -1, 3), (15, -1, 2), (15, -1, 3)]:
             base = 2 << frac
             scale = Fraction(2) ** (shift - frac)
             initial = (-x * base + y * (base-1)) * scale
