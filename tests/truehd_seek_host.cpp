@@ -276,6 +276,50 @@ int main() try {
     require(ooa_get_api(1, 7, sizeof(api), &api) == OOA_OK);
     ooa_capability_query query{};
     query.struct_size = sizeof(query);
+#if OOA_ABI_MINOR >= 107
+    query.feature = OOA_CAP_TRUEHD_RENDER;
+    query.native_profile_known = 1;
+    query.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+    ooa_capability_info polar{};
+    polar.struct_size = sizeof(polar);
+    if (api.abi_minor >= 107 && api.query_capability(&query, &polar) == OOA_OK && polar.supported) {
+        auto array_config = config;
+        array_config.layout = OOA_TRUEHD_CUSTOM;
+        array_config.native_profile_known = 1;
+        array_config.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+        std::array<ooa_speaker, 64> speakers{};
+        for (unsigned i = 0; i < speakers.size(); ++i)
+            speakers[i] = {sizeof(ooa_speaker), OOA_CUSTOM, 100 + i, 1, 360. * i / 64 - 180, 0, 1};
+        speakers.back() = {sizeof(ooa_speaker), OOA_LFE};
+        array_config.speakers = {speakers.data(), 64, sizeof(ooa_speaker)};
+        ooa::TruehdSeekIndex room(api, array_config, 40, 3);
+        // No borrowed layout may be needed to build or restore a checkpoint.
+        speakers.fill({});
+        std::vector<float> expected;
+        room.append(data, [&](const ooa_truehd_block& block) {
+            require(block.channels == 64 && block.speaker_roles[63] == OOA_LFE);
+            for (unsigned n = 0; n < block.frames; ++n)
+                for (unsigned ch = 0; ch < 64; ++ch) expected.push_back(block.planes[ch][n]);
+        });
+        room.finish();
+        require(expected.size() == 353 * 64);
+        // The first ramp reaches step 32 at frame 86. The following
+        // update fades out LFE, so the final frame contains only mains.
+        require(std::abs(expected[86 * 64 + 63] - 64. * 32 / (512 * 65)) < 1e-7);
+        require(expected.back() == 0);
+        for (unsigned start : {319u, 0u, 136u, 39u}) {
+            unsigned at = start;
+            room.read(start, 34, 83, load, [&](const ooa_truehd_block& block, unsigned skip, unsigned n) {
+                require(block.channels == 64 && block.epoch == 83 && block.layout == OOA_TRUEHD_CUSTOM);
+                for (unsigned i = 0; i < n; ++i, ++at)
+                    for (unsigned ch = 0; ch < 64; ++ch)
+                        require(block.planes[ch][skip + i] == expected[64 * at + ch]);
+            });
+            require(at == start + 34);
+        }
+    }
+    query.native_profile_known = query.native_profile = 0;
+#endif
     query.feature = OOA_CAP_TRUEHD_BINAURAL;
     query.required_flags = OOA_TRUEHD_CLONEABLE;
     ooa_capability_info info{};

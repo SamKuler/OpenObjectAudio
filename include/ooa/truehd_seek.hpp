@@ -19,7 +19,8 @@
 
 namespace ooa {
 
-// Host-side adapter over the ABI 1.7 worker; head poses need ABI 1.106. Use append/finish to build
+// Host-side adapter over the ABI 1.7 worker; head poses need ABI 1.106.
+// ABI 1.107 copies a custom target during construction. Use append/finish to build
 // an index during playback, or read_next to decode an immutable FBA stream
 // on demand. The caller owns byte storage and applies container edits.
 class TruehdSeekIndex {
@@ -83,9 +84,10 @@ public:
             !api_.truehd_clone || !api_.truehd_diagnostic)
             throw Error(OOA_ABI_MISMATCH);
         track_head_ = (config.required_flags & OOA_TRUEHD_CLONE_HEAD_POSES) != 0;
-        if (track_head_ && (api_.abi_minor < 106 || !api_.truehd_add_head_pose ||
+        if (track_head_ && (api_.abi_minor < 106 ||
                             api_.written_size < offsetof(ooa_api_v1, truehd_add_head_pose) +
-                                                    sizeof(api_.truehd_add_head_pose)))
+                                                    sizeof(api_.truehd_add_head_pose) ||
+                            !api_.truehd_add_head_pose))
             throw Error(OOA_ABI_MISMATCH);
         if (config.layout == OOA_BINAURAL) config.required_flags |= OOA_TRUEHD_CLONEABLE;
         ooa_truehd_reader* worker{};
