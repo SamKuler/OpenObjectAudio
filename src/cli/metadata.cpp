@@ -37,52 +37,6 @@ static value payload_location(const ooa_payload_location &location) {
 value valid_range(ooa_range r) {
     return object{{"begin", known(r.begin_known, r.begin)}, {"end", known(r.end_known, r.end)}};
 }
-const char *speaker_name(uint32_t role) {
-    static constexpr const char *names[] = {"front_left",
-                                            "front_right",
-                                            "centre",
-                                            "lfe",
-                                            "surround_left",
-                                            "surround_right",
-                                            "side_left",
-                                            "side_right",
-                                            "rear_left",
-                                            "rear_right",
-                                            "top_front_left",
-                                            "top_front_right",
-                                            "top_side_left",
-                                            "top_side_right",
-                                            "top_middle_left",
-                                            "top_middle_right",
-                                            "top_rear_left",
-                                            "top_rear_right",
-                                            "top_centre",
-                                            "custom",
-                                            "back_centre",
-                                            "front_left_of_centre",
-                                            "front_right_of_centre",
-                                            "surround_direct_left",
-                                            "surround_direct_right",
-                                            "wide_left",
-                                            "wide_right",
-                                            "top_front_centre",
-                                            "top_surround_left",
-                                            "top_surround_right",
-                                            "lfe2",
-                                            "top_rear_centre",
-                                            "bottom_front_centre",
-                                            "bottom_front_left",
-                                            "bottom_front_right"};
-    return role < std::size(names) ? names[role] : "unknown";
-}
-
-value speaker(const ooa_speaker &s) {
-    return object{
-        {"role", s.role},
-        {"name", speaker_name(s.role)},
-        {"custom_id", s.custom_id},
-        {"polar", s.position_known ? value(array{s.azimuth, s.elevation, s.distance}) : value(nullptr)}};
-}
 object ear(uint32_t channel) {
     return {{"role", nullptr}, {"name", channel ? "right_ear" : "left_ear"}, {"custom_id", 0}, {"polar", nullptr}};
 }

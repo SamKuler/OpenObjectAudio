@@ -82,6 +82,7 @@ constexpr DtsHdProfile dts_hd_profiles[] = {hd_mode1, hd_objects, native_objects
 
 struct Options {
     std::string command, input, output, target, layout_file;
+    std::vector<ooa_speaker> custom_speakers;
     std::optional<unsigned> stream, segment;
     DtsOptions dts;
     std::optional<uint32_t> programme;    // E-AC-3 independent programme.
@@ -103,7 +104,7 @@ struct Options {
 };
 void usage() {
     std::cout << "ooa capabilities [--library-path]\n"
-                 "ooa render TrueHD.thd|INPUT.mkv|INPUT.mp4 [--stream N] --target LAYOUT "
+                 "ooa render TrueHD.thd|INPUT.mkv|INPUT.mp4 [--stream N] (--target LAYOUT | --layout-file FILE.json) "
                  "[--assume-au-offset] --output FILE.wav [--overwrite]\n"
                  "TrueHD decode --base selects presentation 2, --scene exports presentation 3 signals.\n"
                  "--assume-au-offset treats omitted TrueHD outer offsets as zero for known encoders.\n"
@@ -219,7 +220,8 @@ void usage() {
                  "E-AC-3 binaural output requires a 48 kHz JOC scene and renders through virtual 7.1.4 speakers.\n"
                  "ooa render JOC_INPUT [--stream N] [--programme N] --layout-file FILE.json "
                  "[--native-profile ooa-polar-v1] --output FILE.wav [--overwrite]\n"
-                 "The JSON speakers array lists 1 to 64 outputs in WAVE order, including at least one full-band speaker.\n"
+                 "JOC and TrueHD layout files select ooa-polar-v1. The JSON speakers array lists 1 to 64 outputs\n"
+                 "in WAVE order, including at least one full-band speaker.\n"
                  "Example (64 KiB file limit): {\"speakers\":[{\"id\":1,\"azimuth\":30,\"elevation\":0},{\"role\":\"LFE\"}]}\n"
                  "Custom IDs are positive integers. Angles are degrees, positive left and up. Distance defaults to 1.\n"
                  "LFE and LFE2 positions are optional. The .jsonl sidecar identifies each output channel.\n"
@@ -395,7 +397,7 @@ Options parse(int argc, char **argv) {
     if (render)
         flags.add_options()("assume-au-offset", po::bool_switch(&o.assume_au_offset),
                             "allow omitted zero outer offset in TrueHD")("target", po::value(&o.target), "target layout")(
-            "layout-file", po::value(&o.layout_file), "custom JOC speaker layout in JSON")(
+            "layout-file", po::value(&o.layout_file), "custom JOC or TrueHD speaker layout in JSON")(
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
             "adm-cartesian", po::value<std::string>(), "routing for ADM Cartesian Objects and DirectSpeakers")(
             "hoa-playback-distance", po::value<double>(), "ADM HOA playback radius in metres")(
@@ -672,7 +674,8 @@ Options parse(int argc, char **argv) {
     if (vars.count("layout-file")) {
         if (o.layout_file.empty()) throw po::error("--layout-file expects a JSON path");
         if (o.base || (o.native_profile && *o.native_profile != OOA_NATIVE_RENDER_OOA_POLAR_V1))
-            throw po::error("--layout-file requires JOC rendering with ooa-polar-v1");
+            throw po::error("--layout-file requires JOC or TrueHD rendering with ooa-polar-v1");
+        o.custom_speakers = read_polar_layout(o.layout_file);
         o.target = "custom";
         o.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
     }
@@ -1295,7 +1298,6 @@ class Consumer {
           decoder_(nullptr, api.decoder_destroy) {
         inspect_ = options.command == "inspect";
         render_ = options.command == "render";
-        if (!options.layout_file.empty()) custom_speakers_ = read_polar_layout(options.layout_file);
         if (!options.output.empty()) {
             outputs_ = std::make_unique<Outputs>(options.output, options.overwrite);
             const auto path = inspect_ ? options.output : options.output + ".jsonl";
@@ -1415,7 +1417,6 @@ class Consumer {
     fs::path segment_;
     bool inspect_{}, render_{};
     json::array speakers_;
-    std::vector<ooa_speaker> custom_speakers_;
     std::vector<uint32_t> roles_;
     RenderBuffer pcm_;
     PcmSelection selected_;
@@ -1526,12 +1527,12 @@ class Consumer {
         rc.native_profile = options_.native_profile.value_or(0);
         rc.sample_rate = sample_rate;
         uint32_t channels;
-        if (custom_speakers_.empty()) {
+        if (options_.custom_speakers.empty()) {
             std::tie(rc.layout, channels) = targets.at(options_.target);
         } else {
             rc.layout = OOA_LAYOUT_CUSTOM;
-            channels = static_cast<uint32_t>(custom_speakers_.size());
-            rc.speakers = {custom_speakers_.data(), channels, sizeof(ooa_speaker)};
+            rc.speakers = polar_speakers(options_.custom_speakers);
+            channels = rc.speakers.count;
         }
         if (rc.layout == OOA_BINAURAL) {
             if (sample_rate != 48000)
@@ -1653,7 +1654,7 @@ class Consumer {
                            {"speakers", speakers_},
                            {"signal_ids", render_ ? value(nullptr) : row.at("signal_ids")},
                            {"target", render_ ? value(options_.target) : value(nullptr)}};
-            if (render_ && (options_.dts_scene || options_.target == "binaural" || !custom_speakers_.empty()))
+            if (render_ && (options_.dts_scene || options_.target == "binaural" || !options_.custom_speakers.empty()))
                 segment["render_profile"] = info.profile == OOA_SCENE_PROFILE ? "scene" : "oamd";
             if (options_.dts.adapt_bed) segment["adapt_bed"] = true;
             if (options_.target == "binaural") {
@@ -1699,7 +1700,7 @@ int run_iamf(const Options &options) {
     if (options.programme_text) throw po::error("--programme selects an E-AC-3 programme; use --presentation for IAMF");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an IAMF file");
     if (options.base || options.native_profile)
-        throw po::error("--base, --native-profile and --layout-file apply to E-AC-3 input");
+        throw po::error("--base, --native-profile and --layout-file are incompatible with IAMF input");
 #ifdef OOA_CLI_IAMF
     if (options.command == "render" && !iamf_target(options.target))
         throw po::error("IAMF renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4, 9.1.6 or binaural");
@@ -2075,7 +2076,6 @@ std::optional<int> dispatch_native(const ooa_api_v1 &api, Options &options) {
 }
 
 int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource source) {
-    if (!options.layout_file.empty()) throw po::error("--layout-file requires E-AC-3 JOC input");
     if (options.programme_text || options.presentation || !options.complementary.empty())
         throw po::error("TrueHD selects a track with --stream");
     if (options.base && options.command == "render")
@@ -2083,14 +2083,20 @@ int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource sourc
     auto config = sized<ooa_truehd_config>();
     config.presentation = options.base ? OOA_TRUEHD_EIGHT : OOA_TRUEHD_FOURTH;
     if (options.command == "render") {
-        config.layout = targets.at(options.target).first;
+        if (options.custom_speakers.empty()) {
+            config.layout = targets.at(options.target).first;
+        } else {
+            if (api.abi_minor < 107) throw std::runtime_error("TrueHD --layout-file requires libooa ABI 1.107");
+            config.layout = OOA_TRUEHD_CUSTOM;
+            config.speakers = polar_speakers(options.custom_speakers);
+        }
         config.native_profile_known = options.native_profile.has_value();
         config.native_profile = options.native_profile.value_or(0);
         config.binaural_filters = options.binaural_filters.empty() ? nullptr : options.binaural_filters.c_str();
         config.assume_au_offset = options.assume_au_offset;
     }
-    truehd_consume(api, {options.command, options.input, options.output, options.target,
-                                options.stream, options.segment, options.overwrite, config}, source);
+    truehd_consume(api, {options.command, options.input, options.output, options.target, options.layout_file,
+                         options.stream, options.segment, options.overwrite, config}, source);
     return 0;
 }
 int run_adm(const ooa_api_v1 &api, const Options &options) {
@@ -2098,7 +2104,7 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
     if (options.stream) throw po::error("an ADM file has no container streams to select; use --programme for ADM");
     if (options.command == "decode") throw po::error("decode applies to E-AC-3; render or inspect an ADM file");
     if (options.base || options.native_profile)
-        throw po::error("--base, --native-profile and --layout-file apply to E-AC-3 input");
+        throw po::error("--base, --native-profile and --layout-file are incompatible with ADM input");
     if (options.adm_inputs.size() > 1 && !has_adm_multi_transport(api))
         throw std::runtime_error("--adm-input requires libooa ABI 1.53 with multi-transport ADM support");
     if ((options.command == "transports" || options.adm_inputs.size() == 1) && !has_adm_transports(api))

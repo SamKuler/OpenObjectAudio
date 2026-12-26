@@ -4,6 +4,10 @@
 #include "../src/cli/truehd_raw.hpp"
 #include "../src/cli/truehd_container.hpp"
 #include "../src/cli/packet_seek_source.hpp"
+#ifdef OOA_HAVE_LAYOUT_FILE
+#include "../src/cli/polar_layout.hpp"
+#include "../src/cli/speaker_json.hpp"
+#endif
 
 #include <bit>
 #include <charconv>
@@ -24,6 +28,10 @@ constexpr auto usage =
     "ooa truehd seek --presentation 0|1|2|3 --ranges FILE\n"
 #ifdef OOA_TRUEHD_RENDER_COMMAND
     "  Use --target LAYOUT instead of --presentation for rendering.\n"
+#ifdef OOA_HAVE_LAYOUT_FILE
+    "  Use --layout-file FILE.json instead of --target for 1-64 outputs with ooa-polar-v1.\n"
+    "  The JSON report lists these speakers in PCM order under channel_order.\n"
+#endif
     "  [--profile NAME] [--assume-au-offset]\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
     "  --target binaural accepts --filters oar-ambient|oar-direct|oar-reverberant\n"
@@ -52,6 +60,9 @@ struct Options {
     std::optional<unsigned> stream, segment;
     const char* ranges{};
     const char* poses{};
+#ifdef OOA_HAVE_LAYOUT_FILE
+    const char* layout_file{};
+#endif
 };
 
 Options parse(int argc, char** argv) {
@@ -78,6 +89,13 @@ Options parse(int argc, char** argv) {
             config.layout = it->second.first;
             config.presentation = OOA_TRUEHD_FOURTH;
             selected = true;
+#ifdef OOA_HAVE_LAYOUT_FILE
+        } else if (key == "--layout-file" && !selected) {
+            opt.layout_file = argv[i];
+            config.layout = OOA_TRUEHD_CUSTOM;
+            config.presentation = OOA_TRUEHD_FOURTH;
+            selected = true;
+#endif
         } else if (key == "--filters" && !config.binaural_filters) {
             config.binaural_filters = argv[i];
         } else if (key == "--profile" && !config.native_profile_known) {
@@ -98,6 +116,16 @@ Options parse(int argc, char** argv) {
     }
     if (!selected || !opt.ranges) throw std::invalid_argument(usage);
     if (opt.poses && config.layout != OOA_BINAURAL) throw std::invalid_argument("--head-poses requires --target binaural");
+    if (config.binaural_filters && config.layout != OOA_BINAURAL)
+        throw std::invalid_argument("--filters requires --target binaural");
+#ifdef OOA_HAVE_LAYOUT_FILE
+    if (opt.layout_file) {
+        if (config.native_profile_known && config.native_profile != OOA_NATIVE_RENDER_OOA_POLAR_V1)
+            throw std::invalid_argument("--layout-file requires the ooa-polar-v1 profile");
+        config.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+        config.native_profile_known = 1;
+    }
+#endif
     if (config.presentation < OOA_TRUEHD_FOURTH) config.required_flags = OOA_TRUEHD_NATIVE_RATES;
     return opt;
 }
@@ -303,7 +331,14 @@ int ooa_truehd_seek_main(int argc, char** argv) {
     }
     std::FILE* out{};
     try {
-        const auto options = parse(argc, argv);
+        auto options = parse(argc, argv);
+#ifdef OOA_HAVE_LAYOUT_FILE
+        std::vector<ooa_speaker> layout;
+        if (options.layout_file) {
+            layout = cli::read_polar_layout(options.layout_file);
+            options.config.speakers = cli::polar_speakers(layout);
+        }
+#endif
         std::ifstream schedule(options.ranges);
         if (!schedule) throw std::runtime_error("cannot open range file");
         const auto begin = Clock::now();
@@ -332,6 +367,14 @@ int ooa_truehd_seek_main(int argc, char** argv) {
         std::cout << "{\"frames\":" << track.frames() << ",\"channels\":" << track.index().channels()
                   << ",\"sample_rate\":" << track.index().sample_rate();
         if (options.segment) track.report_segment(*options.segment);
+#ifdef OOA_HAVE_LAYOUT_FILE
+        if (options.layout_file) {
+            boost::json::array order;
+            for (const auto& s : layout) order.push_back(cli::speaker(s));
+            std::cout << R"(,"target":"custom","native_profile":)" << options.config.native_profile
+                      << R"(,"channel_order":)" << order;
+        }
+#endif
         std::cout << ",\"ranges\":" << ranges << ",\"checkpoints\":" << track.index().checkpoints()
                   << ",\"preroll_frames\":" << total.preroll_frames << ",\"bytes_read\":" << total.bytes_read
                   << ",\"indexing_ms\":" << Millis(ready - begin).count()

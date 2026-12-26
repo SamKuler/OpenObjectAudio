@@ -8,10 +8,15 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace cli {
+
+inline ooa_array polar_speakers(std::span<const ooa_speaker> layout) {
+    return {layout.data(), static_cast<uint32_t>(layout.size()), sizeof(ooa_speaker)};
+}
 
 inline std::vector<ooa_speaker> read_polar_layout(const std::filesystem::path &path) {
     using boost::program_options::error;

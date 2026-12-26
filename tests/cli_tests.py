@@ -1013,7 +1013,8 @@ class FileConsumerTests(unittest.TestCase):
             self.assertFalse(refused.exists())
 
     def test_truehd_polar_output_order(self):
-        if not json.loads(self.run_cli("capabilities").stdout)["features"]["truehd_render"]:
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if not caps["features"]["truehd_render"]:
             self.skipTest("TrueHD rendering unavailable")
         from truehd_render import timeline
         source = self.work / "custom.thd"
@@ -1036,6 +1037,39 @@ class FileConsumerTests(unittest.TestCase):
         for other in (("--target", "5.1"), ("--layout-file", path)):
             self.run_cli("truehd", "render", "--layout-file", path, *other, source, rejected, ok=False)
             self.assertFalse(rejected.exists())
+        if caps["abi_minor"] < 107:
+            self.run_cli("render", source, "--layout-file", path, "-o", rejected, ok=False)
+            self.assertFalse(rejected.exists())
+            return
+
+        # The layout file now holds the reversed order. Compare the C ABI
+        # export with the sequential C++ render, including a replay and gaps.
+        from truehd_containers import access_units, audible, edit_list, mp4 as truehd_mp4
+        reference = b"".join(struct.pack("<64f", *row[::-1]) for row in pcm)
+        edits = edit_list((-1, 3), (300, 60), (-1, 5), (40, 60), (-1, 7))
+        movie = self.work / "replay.mp4"
+        movie.write_bytes(truehd_mp4((access_units(source.read_bytes()), 48000, None, 135), elst=edits))
+        edited = audible(reference, [3, (300, 353), 5, (40, 100), 7], 64 * 4)
+        for track, options, expected in ((source, (), reference),
+                                         (movie, ("--native-profile", "ooa-polar-v1"), edited)):
+            wav = track.with_suffix(".wav")
+            self.run_cli("render", track, "--layout-file", path, *options, "-o", wav)
+            self.assertEqual(self.assert_wave(wav, 64, len(expected) // 256), 0)
+            self.assertEqual(wav_payload(wav), expected)
+            origin, segment, end = self.rows(wav)
+            self.assertEqual((origin["native_profile"], segment["target"], segment["wave_mask"]), (6, "custom", 0))
+            self.assertEqual([s["custom_id"] for s in segment["channel_order"]], list(range(64, 0, -1)))
+            self.assertEqual([s["polar"] for s in segment["channel_order"]],
+                             [[s["azimuth"], 0, 1] for s in reversed(room)])
+            self.assertEqual(end["exported_edit_silence"], 15 if track == movie else 0)
+
+        before = path.read_bytes()
+        self.run_cli("render", source, "--layout-file", path, "--overwrite", "-o", path, ok=False)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(Path(str(path) + ".jsonl").exists())
+        for other in (("--target", "2.0"), ("--native-profile", "ooa-room-v1"), ("--binaural-filters", "oar-direct")):
+            self.run_cli("render", source, "--layout-file", path, *other, "-o", rejected, ok=False)
+            self.assertFalse(rejected.exists() or Path(str(rejected) + ".jsonl").exists())
 
     def test_joc_polar_output_order(self):
         caps = json.loads(self.run_cli("capabilities").stdout)

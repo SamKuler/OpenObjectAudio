@@ -125,7 +125,8 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     std::ofstream sidecar;
     std::ostream* report = &std::cout;
     const auto stage = [&](const fs::path& path) {
-        if (fs::exists(path) && fs::equivalent(path, request.input))
+        if (fs::exists(path) && (fs::equivalent(path, request.input) ||
+                               (!request.layout_file.empty() && fs::equivalent(path, request.layout_file))))
             throw std::runtime_error("output aliases input");
         return outputs->stage(path);
     };
@@ -161,17 +162,14 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     }
     emit(*report, std::move(origin));
     std::unique_ptr<WaveFile> wave;
-    std::array<Plane, 16> zero_planes;
-    static constexpr float zero = 0;
-    zero_planes.fill({&zero, 0});
-    unsigned output_channels{};
+    std::vector<Plane> planes;
     std::int64_t leading_silence{}, edit_silence{};
     const auto fill = [&](unsigned n) {
         if (wave) {
             // Until the first exported media sample, every written frame
             // came from an empty edit. Media itself may also be silent.
             if (wave->samples() == edit_silence) leading_silence += n;
-            wave->append(std::span(zero_planes).first(output_channels), 0, n);
+            wave->silence(n);
             edit_silence += n;
         }
         return true;
@@ -207,10 +205,11 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         }
         if (!units) {
             std::vector<uint32_t> roles;
-            auto order = channels(block, roles);
+            // Custom speaker identities and coordinates come from the ordered
+            // target. The block reports only the shared OOA_CUSTOM role.
+            auto order = block.layout == OOA_TRUEHD_CUSTOM ? speaker_list(config.speakers) : channels(block, roles);
             const auto mask = ordered_mask(roles);
             skip_delay = block.delay_samples;
-            output_channels = block.channels;
             input.output_format(block.channels * 4, block.delay_samples);
             if (!inspect) wave = std::make_unique<WaveFile>(stage(request.output), block.sample_rate, block.channels, mask);
             emit(*report, {{"type","segment"},{"channels",block.channels},{"channel_order",std::move(order)},
@@ -245,9 +244,9 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         skip_delay -= skip;
         input.select(count - skip, [&](unsigned offset, unsigned n) {
             if (wave) {
-                std::array<Plane, 16> planes;
+                planes.resize(block.channels);
                 for (uint32_t i = 0; i < block.channels; ++i) planes[i] = {block.planes[i], 1};
-                wave->append(std::span(planes).first(block.channels), offset + skip, n);
+                wave->append(planes, offset + skip, n);
             }
             return true;
         }, fill);

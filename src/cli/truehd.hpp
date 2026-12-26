@@ -9,7 +9,7 @@ enum class TruehdSource { other, raw, container };
 TruehdSource truehd_source(const std::filesystem::path& input, std::optional<unsigned> stream,
                            bool listing, bool available);
 struct TruehdRequest {
-    std::string command, input, output, target;
+    std::string command, input, output, target, layout_file;
     std::optional<unsigned> stream, segment;
     bool overwrite;
     ooa_truehd_config config;

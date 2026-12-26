@@ -56,6 +56,40 @@ class SeekCase(RenderCase):
 
 
 class SeekTests(SeekCase):
+    @unittest.skipUnless('--layout-file' in sys.argv, 'requires the JSON layout reader')
+    def test_custom_polar_ranges(self):
+        # The LFE signal follows its role to the last column. The first
+        # column is a separate LFE2 route and remains silent.
+        speakers = [{'role': 'LFE2'}] + [
+            {'id': 400 - i, 'azimuth': 5 * i - 155, 'elevation': 10, 'distance': 1.25} for i in range(62)
+        ] + [{'role': 'LFE', 'azimuth': 0, 'elevation': -15}]
+        data = timeline()
+        with tempfile.TemporaryDirectory() as tmp:
+            layout, source, output = (Path(tmp) / name for name in ('room.json', 'raw.thd', 'ref.f32le'))
+            source.write_bytes(data)
+            layout.write_text(json.dumps({'speakers': speakers}))
+            args = ('--layout-file', layout)
+            subprocess.run([self.exe, *args, source, output], check=True, capture_output=True)
+            pcm = output.read_bytes()
+            rows = list(struct.iter_unpack('<64f', pcm))
+            self.assertTrue(all(row[0] == 0 for row in rows))
+            self.assertGreater(max(abs(row[63]) for row in rows), 0.01)
+            cuts = [(352, 1), (54, 66), (39, 49), (86, 75), (319, 34), (54, 66)]
+            for profile in ((), ('--profile', 'ooa-polar-v1')):
+                stats = self.check_ranges(data, pcm, 64, cuts, *profile, *args, '--interval', '40')
+                self.assertEqual(stats['preroll_frames'], sum(start % 40 for start, _ in cuts))
+                self.assertEqual((stats['target'], stats['native_profile']), ('custom', 6))
+                order = stats['channel_order']
+                self.assertEqual([s['custom_id'] for s in order], [s.get('id', 0) for s in speakers])
+                self.assertEqual((order[0]['name'], order[-1]['name']), ('lfe2', 'lfe'))
+                self.assertEqual((order[0]['polar'], order[1]['polar'], order[-1]['polar']),
+                                 (None, [-155, 10, 1.25], [0, -15, 1]))
+            for incompatible in (('--target', '5.1'), ('--presentation', '3'), ('--profile', 'ooa-room-v1'),
+                                 ('--filters', 'oar-direct'), ('--head-poses', layout), args):
+                self.invoke(data, '0 1', *args, *incompatible, reject=True)
+            layout.write_text(json.dumps({'speakers': [{'role': 'LFE2'}]}))
+            self.invoke(data, '0 1', *args, reject=True)
+
     def test_smpte_file_checkpoints(self):
         # The index crosses multiple input buffers. Restore at later AUs
         # and at byte zero, where the first physical AU follows the stamp.
@@ -264,6 +298,8 @@ class SeekTests(SeekCase):
 
 
 if __name__ == '__main__':
+    if '--layout-file' in sys.argv:
+        sys.argv.remove('--layout-file')
     if '--measure' in sys.argv:
         sys.argv.remove('--measure')
     SeekTests.seek = sys.argv.pop(1)
