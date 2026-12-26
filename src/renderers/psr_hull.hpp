@@ -161,7 +161,7 @@ struct Triangle {
     std::uint8_t missing{};
 
     template<class T>
-    OOA_PSR_INLINE auto expand(std::array<T, 3> gains) const noexcept {
+    OOA_PSR_INLINE constexpr auto expand(std::array<T, 3> gains) const noexcept {
         // Triangle rows descend by speaker, while face slots ascend.
         // Each interior slot selects between two neighbouring rows.
         return std::array{missing == 0 ? T{} : gains[2],

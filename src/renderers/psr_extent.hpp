@@ -5,6 +5,7 @@
 #include "psr.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -204,6 +205,35 @@ struct CapGrid {
     }
 };
 
+#ifdef OOA_PSR_QUAD
+// A scalar ray has all four lanes available for a quadrilateral. Expand
+// each triangle's inverse into speaker slots once, before projecting rays.
+struct alignas(16) FaceProjection {
+    Ray<std::array<double, 4>> axes{};
+    std::array<double, 4> omitted{};
+
+    Quad solve(Vector p) const noexcept { return dot(p, std::bit_cast<Ray<Quad>>(axes)); }
+    Quad margin(Quad gains) const noexcept { return gains + std::bit_cast<Quad>(omitted); }
+};
+
+template<const auto& hull>
+inline constexpr auto projections = [] {
+    std::array<FaceProjection, hull.triangles.size()> faces{};
+    for (unsigned i = 0; i < faces.size(); ++i) {
+        const auto& t = hull.triangles[i];
+        if (t.sole_triangle) continue;
+        const auto rows = t.expand(t.inverse);
+        for (unsigned j = 0; j < rows.size(); ++j) {
+            faces[i].axes.x[j] = rows[j].x;
+            faces[i].axes.y[j] = rows[j].y;
+            faces[i].axes.z[j] = rows[j].z;
+        }
+        faces[i].omitted[t.missing] = 1.;
+    }
+    return faces;
+}();
+#endif
+
 template<class T>
 struct PowerSum {
     std::array<T, 12> power{};
@@ -262,27 +292,43 @@ struct PowerSum {
         }
     }
 
-    template<bool Fold51 = false, bool Retry = true>
-    OOA_PSR_INLINE bool add_face(const auto& hull, Ray<T> p, T weight, RayHint* hint) noexcept {
+    template<const auto& hull, bool Fold51 = false, bool Retry = true>
+    OOA_PSR_INLINE bool add_face(Ray<T> p, T weight, RayHint* hint) noexcept {
         if (!hint || hint->first >= hull.triangles.size()) return false;
         const auto& a = hull.triangles[hint->first];
-        const auto g = a.solve(p);
         if (a.sole_triangle) {
+            const auto g = a.solve(p);
             if (inside(g)) {
                 integrate_face<Fold51>(hull, hint->first, std::array{g[2], g[1], g[0]}, weight);
                 return true;
             }
         } else if (hint->second < hull.triangles.size() && hint->first != hint->second) {
-            const auto& b = hull.triangles[hint->second];
-            const auto f = b.solve(p);
-            // Test both splits together. All six gains must be strictly
-            // interior before combining the amplitudes in speaker order.
-            if (inside(std::array{minimum(g[0], f[0]), minimum(g[1], f[1]), minimum(g[2], f[2])})) {
-                auto gains = a.expand(g);
-                const auto other = b.expand(f);
-                for (unsigned i = 0; i < gains.size(); ++i) gains[i] += other[i];
-                integrate_face<Fold51>(hull, hint->first, gains, weight);
-                return true;
+#ifdef OOA_PSR_QUAD
+            if constexpr (std::is_same_v<T, double> && !Fold51) {
+                const auto& first = projections<hull>[hint->first];
+                const auto& second = projections<hull>[hint->second];
+                const auto x = first.solve(p), y = second.solve(p);
+                // Each split omits one zero row. Ignore that row only for
+                // the strict interior test, retaining zero in the sum.
+                if (least(minimum(first.margin(x), second.margin(y))) > interior) {
+                    const auto gains = std::bit_cast<std::array<double, 4>>(x + y);
+                    integrate_face<false>(hull, hint->first, gains, weight);
+                    return true;
+                }
+            } else
+#endif
+            {
+                const auto& b = hull.triangles[hint->second];
+                const auto g = a.solve(p), f = b.solve(p);
+                // Test both splits together. All six gains must be strictly
+                // interior before combining the amplitudes in speaker order.
+                if (inside(std::array{minimum(g[0], f[0]), minimum(g[1], f[1]), minimum(g[2], f[2])})) {
+                    auto gains = a.expand(g);
+                    const auto other = b.expand(f);
+                    for (unsigned i = 0; i < gains.size(); ++i) gains[i] += other[i];
+                    integrate_face<Fold51>(hull, hint->first, gains, weight);
+                    return true;
+                }
             }
         }
 #ifdef OOA_PSR_PAIRED
@@ -290,7 +336,7 @@ struct PowerSum {
             // A seek can cross several faces. Test the first ray's bin
             // against all lanes before falling back to scalar searches.
             auto next = hull.seed(p);
-            if (add_face<Fold51, false>(hull, p, weight, &next)) {
+            if (add_face<hull, Fold51, false>(p, weight, &next)) {
                 *hint = next;
                 return true;
             }
@@ -308,8 +354,8 @@ struct Accumulator : PowerSum<double> {
     OOA_PSR_INLINE void add(std::optional<PsrLayout> layout, Vector p, double weight, RayHint* hint = nullptr) noexcept {
         const auto accumulate = [&](auto gains) { integrate(gains, weight, pcm_plane); };
         if (sparse_triangles && layout && p.z > 0) {
-            if (*layout == PsrLayout::surround_7_1_4 && add_face(upper74, p, weight, hint)) return;
-            if (*layout == PsrLayout::surround_5_1_4 && add_face(upper54, p, weight, hint)) return;
+            if (*layout == PsrLayout::surround_7_1_4 && add_face<upper74>(p, weight, hint)) return;
+            if (*layout == PsrLayout::surround_5_1_4 && add_face<upper54>(p, weight, hint)) return;
         }
         if (layout) pan(*layout, p, accumulate, hint);
         else accumulate(psr_51_raw(p, hint));
@@ -354,7 +400,7 @@ struct Folded51Sum : LaneAccumulator<T> {
 
     OOA_PSR_INLINE void add(Ray<T> p, T weight, RayHint* hint) noexcept {
         p.z = magnitude(p.z);
-        if (!this->template add_face<true>(hull51, p, weight, hint)) this->separate(layout, p, weight, hint);
+        if (!this->template add_face<hull51, true>(p, weight, hint)) this->separate(layout, p, weight, hint);
     }
 };
 
@@ -447,8 +493,8 @@ struct LaneSum : LaneAccumulator<T> {
             if (virtual_ring(virtual7, folds7, p, weight, hint)) return;
         } else if (p.z[0] > 0.) {
             if constexpr (seven) {
-                if (this->add_face(upper74, p, weight, hint)) return;
-            } else if (this->add_face(upper54, p, weight, hint)) return;
+                if (this->template add_face<upper74>(p, weight, hint)) return;
+            } else if (this->template add_face<upper54>(p, weight, hint)) return;
         } else {
             if constexpr (seven) {
                 if (virtual_ring(virtual7, folds7, p, weight, hint)) return;
