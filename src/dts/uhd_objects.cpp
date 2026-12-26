@@ -319,7 +319,6 @@ struct Object {
     void append(unsigned id, Fields& f, bool inherited, DtsUhdObjectFrame& out, bool emit) {
         const bool start = !hoa && !bed && sources.empty();
         if (!inherited) {
-            if (!f.read(1)) throw "unsupported_dts_uhd_renderer_type"sv;
             if (start) fixed = f.read(1) != 0;
             active = f.read(1) != 0;
             if (start) definition(id, f);
@@ -441,7 +440,8 @@ struct DtsUhdObjects::State {
     std::map<unsigned, Group> groups;
     std::vector<unsigned> group_order;
     bool partitioned{};
-    std::bitset<256> explicit_active;
+    std::bitset<256> explicit_active, fixed_basic, fixed_extended;
+    std::vector<dts::BasicWaveforms> basic_inputs;
     std::optional<DtsUhdScaleCodes> presentation_scale;
     std::optional<DtsUhdStudio> studio;
 
@@ -650,11 +650,34 @@ struct DtsUhdObjects::State {
         if (present) studio = reference;
     }
 
+    // Table 7-22 fixes the input range on the first appearance. Read the
+    // bounded definition independently, without updating the extended
+    // predictor. An unsupported basic record cannot claim unused inputs.
+    void observe_basic(unsigned id, Fields body) {
+        if (std::ranges::find(basic_inputs, id, &dts::BasicWaveforms::id) != basic_inputs.end()) return;
+        auto& input = basic_inputs.emplace_back(dts::BasicWaveforms{id});
+        try {
+            Object object;
+            DtsUhdObjectFrame ignored{.duration_ticks = duration_ticks};
+            object.append(id, body, false, ignored, false);
+            if (body.bits.remaining_bits()) return;
+            if (object.fixed) fixed_basic.set(id);
+            input.chunk = object.chunk;
+            input.first = object.first_waveform;
+            input.count = object.bed ? static_cast<unsigned>(object.bed->layout.size())
+                        : object.hoa ? object.hoa->waveform_count
+                        : object.multipoint ? 1u : static_cast<unsigned>(object.sources.size());
+        } catch (std::string_view) {
+            // Table 7-18 permits the extended renderer to skip this body.
+        }
+    }
+
     DtsUhdObjectFrame decode(Fields& f, std::span<const dts::ObjectChunk> chunks,
                              std::optional<std::uint32_t> mask,
                              const std::bitset<256>& selected, bool emit) {
         DtsUhdObjectFrame result{.duration_ticks = duration_ticks};
-        std::bitset<256> seen;
+        const auto inherited_basic = fixed_basic;
+        std::bitset<256> seen, basic = inherited_basic, basic_only, requested = selected;
         std::array<unsigned, 256> location{};
         std::vector<unsigned> packed;
         partitioned |= chunks.size() > 1;
@@ -667,16 +690,42 @@ struct DtsUhdObjects::State {
             const auto ids = chunk.packed();
             for (unsigned i = 0; i < ids.size(); ++i) {
                 const auto id = ids[i];
-                if (seen[id]) throw "duplicate_dts_uhd_object"sv;
-                // Table 7-2 addresses the packed list, including groups.
-                // Omitted static IDs retain their last transmitted flag.
-                if (mask) explicit_active.set(id, i < 32 && ((*mask >> i) & 1u));
                 if (id < group_start) {
+                    // Tables 7-18/19. A common record occupies both renderer
+                    // slots. Only the extended path owns a predictor here.
+                    const bool common = f.read(1);
+                    const bool extended_only = !common && f.read(1);
+                    if (!extended_only) {
+                        if (basic[id]) throw "duplicate_dts_uhd_object"sv;
+                        basic.set(id);
+                    }
+                    std::optional<BitReader> next;
+                    if (!common) {
+                        const auto size = f.variable({8, 10, 12, 14}) + 1;
+                        next = f.bits;
+                        if (!next->skip(size) || !f.bits.limit(size)) throw truncated;
+                        if (!extended_only) {
+                            basic_only.set(id);
+                            if (mask && i < 32 && ((*mask >> i) & 1u)) requested.set(id);
+                            observe_basic(id, f);
+                            f.bits = *next;
+                            continue;
+                        }
+                    }
                     auto& object = objects[id];
-                    if (object.fixed) throw "duplicate_dts_uhd_object"sv;
+                    if (seen[id] || object.fixed) throw "duplicate_dts_uhd_object"sv;
                     object.append(id, f, false, result, emit);
-                    if (object.fixed) fixed_here.set(id);
+                    if (next) {
+                        if (f.bits.remaining_bits()) throw "invalid_dts_uhd_renderer_size"sv;
+                        f.bits = *next;
+                    }
+                    if (object.fixed) {
+                        fixed_here.set(id);
+                        fixed_extended.set(id);
+                        if (common) fixed_basic.set(id);
+                    }
                 } else {
+                    if (seen[id]) throw "duplicate_dts_uhd_object"sv;
                     auto& group = groups[id];
                     if (group.fixed) throw "duplicate_dts_uhd_object"sv;
                     group.read(f);
@@ -694,12 +743,23 @@ struct DtsUhdObjects::State {
                     if (group.fixed) fixed_here.set(id);
                     packed.push_back(id);
                 }
+                // Table 7-2 uses the original packed position. A skipped
+                // basic record cannot update the extended object's activity.
+                if (mask) explicit_active.set(id, i < 32 && ((*mask >> i) & 1u));
                 location[id] = block;
                 local.set(id);
                 seen.set(id);
             }
             // §6.3.7 permits reserved fields before the chunk boundary.
         }
+        // §7.8.7. Either renderer can have a static record. Keep the
+        // other renderer's inputs only for its own lifetime.
+        std::erase_if(basic_inputs, [&](const auto& input) {
+            return !basic_only[input.id] && !inherited_basic[input.id];
+        });
+        const auto unmatched = basic_only & ~seen & ~fixed_extended;
+        if ((unmatched & requested).any() || (unmatched.any() && selected.none() && !mask))
+            throw "unsupported_dts_uhd_renderer_type"sv;
         // Resolve inheritance and retire missing dynamic IDs only once
         // for the complete AP, independently of the physical chunk order.
         const bool has_chunk = !chunks.empty();
@@ -723,6 +783,11 @@ struct DtsUhdObjects::State {
         return result;
     }
 };
+
+std::span<const dts::BasicWaveforms> DtsUhdObjects::basic_waveforms() const noexcept {
+    if (!state_) return {};
+    return state_->basic_inputs;
+}
 
 DtsUhdObjects::DtsUhdObjects() = default;
 DtsUhdObjects::DtsUhdObjects(std::bitset<256> selected, DtsUhdIndexWidth width, DtsUhdNewPoints new_points)
@@ -781,14 +846,18 @@ DtsUhdObjectFrame DtsUhdObjects::parse_chunks(std::span<dts::ObjectChunk> chunks
         if (needed[id] || group.fixed)
             for (auto member : group.members) needed.set(member);
     }
+    // Only the record headers distinguish a renderer pair from a duplicate.
+    // Keep both records on a selection retry, even across two chunks.
     std::bitset<256> listed, optional;
+    for (const auto& chunk : chunks) {
+        for (auto id : chunk.packed()) {
+            if (listed[id]) needed.set(id);
+            listed.set(id);
+        }
+    }
     for (auto& chunk : chunks) {
         std::bitset<256> ids;
-        for (auto id : chunk.packed()) {
-            if (listed[id]) throw "duplicate_dts_uhd_object"sv;
-            listed.set(id);
-            ids.set(id);
-        }
+        for (auto id : chunk.packed()) ids.set(id);
         if ((ids & skipped_).any()) {
             if ((ids & needed).any()) throw "unsupported_dts_uhd_object_history"sv;
             chunk.directory_only = true;

@@ -4,7 +4,7 @@
 #include <ooa/renderer.hpp>
 #endif
 
-#include "fixtures/dts_uhd_groups.hpp"
+#include "fixtures/dts_uhd_point_rem.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -295,13 +295,14 @@ void inherited_parent() {
 struct GroupStream {
     DtsUhdDirectoryProbe probe;
     DtsUhdSceneDecoder decoder;
+    std::vector<uhd_fixture::Presentation> presentations{{}};
     unsigned sample{};
 
     DtsUhdSceneResult next(std::vector<fixture::Bytes> chunks) {
         const bool sync = sample == 0;
         auto [common, set] = fixture::xll(512, sample);
         const auto bytes = uhd_fixture::frame(sync, std::move(chunks),
-            {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}}, true, 512, 2, 0, {{}}, true);
+            {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}}, true, 512, 2, 0, presentations, true);
         const auto au = probe.probe_frame(bytes, true);
         CHECK(au.status == DtsProbeStatus::frame_ready);
         auto scene = decoder.decode(au.frame, 1, sample);
@@ -323,6 +324,216 @@ struct GroupStream {
 #endif
     }
 };
+
+// Replace the all-renderers flag of a fixture with a Table 7-18 header.
+void for_renderer(Bits& md, bool extended, const Bits& entry, int length_delta = 0) {
+    md.put(2, extended);
+    const auto size = static_cast<int>(entry.count) - 1 + length_delta;
+    uhd_fixture::variable(md, static_cast<unsigned>(size - 1), {8, 10, 12, 14});
+    for (unsigned i = 1; i < entry.count; ++i)
+        md.put(1, entry.data[i / 8] >> (7 - i % 8));
+}
+
+// The two renderer descriptions for ID 7 have independent waveforms,
+// gains and directions. Only the extended one sends -A to centre. A static
+// group keeps it active while another chunk supplies a common object on B.
+void renderer_variants() {
+    Bits basic, extended;
+    source(basic, 1, {100}, 60, false);
+    extended.put(3, 0b100); // Dynamic, inactive outside the group.
+    extended.put(3, 6); extended.put(3, 7); extended.put(1, 0);
+    uhd_fixture::variable(extended, 3, {1, 4, 4, 8});
+    extended.put(8, 0); // Waveform 0, no interaction, one point.
+    extended.put(2, 2); // REM.
+    extended.put(2, 3); extended.put(6, 54);
+    extended.put(2, 1); extended.put(8, 140); extended.put(1, 0);
+    fixture::point_rem_data::mono_exception(extended, 3);
+    extended.put(2, 3); extended.put(5, 0); extended.put(1, 0);
+    auto pair = header(true, {7, 7, 224});
+    for_renderer(pair, false, basic);
+    for_renderer(pair, true, extended);
+    pair.put(2, 3); members(pair, {7}, 1); pair.put(1, 0);
+    auto other = header(true, {11});
+    source(other, 1, {140});
+
+    // Reverse the renderer order. Only the gain changes in the extended
+    // version. The next AU omits the basic version and holds the matrix.
+    auto reverse = header(false, {7, 7});
+    Bits change, stay;
+    change.put(4, 0b1011); change.put(6, 48); change.put(4, 0);
+    stay.put(5, 0b11000);
+    for_renderer(reverse, true, change);
+    for_renderer(reverse, false, stay);
+    auto single = header(false, {7});
+    for_renderer(single, true, stay);
+    for (bool explicit_ids : {false, true}) {
+        GroupStream stream;
+        if (explicit_ids) stream.decoder = DtsUhdSceneDecoder(std::bitset<256>().set(224).set(11));
+#ifdef OOA_TEST_EAR_RENDERER
+        auto output = EarRenderer::create(layout, 48000, 1).renderer;
+        CHECK(output);
+#endif
+        for (unsigned au = 0; au < 3; ++au) {
+            const auto scene = au == 0 ? stream.next({pair.data, other.data})
+                                       : stream.next({au == 1 ? reverse.data : single.data});
+            if (!scene) throw std::runtime_error(std::string(scene.error));
+            CHECK(scene.metadata.properties.size() == 2 && scene.frame->data().elements.size() == 2);
+            const auto& point = scene.frame->data().elements.front();
+            CHECK(point.id == ElementId{1 + 256 * 7} && std::get<MonoObject>(point.content).signal == SignalId{769});
+            CHECK(point.layout_mixes.size() == 1 && point.layout_mixes.front().terms.size() == 1);
+            const auto gain = (au ? 16423.0 : 23170.0) / 32768;
+            CHECK(point.layout_mixes.front().terms[0].gain == -gain);
+#ifdef OOA_TEST_EAR_RENDERER
+            check_pcm(*output, *scene.frame, 512 * au, [gain](SpeakerRole role, unsigned t) -> double {
+                if (role == SpeakerRole::centre) return -gain * fixture::sample(0, t);
+                if (role == SpeakerRole::front_right) return fixture::sample(1, t);
+                return 0;
+            });
+#endif
+        }
+    }
+    // The basic variant keeps updating after a static extended entry.
+    // Both headers are required to distinguish a split pair from a duplicate.
+    auto basic_chunk = header(true, {7});
+    for_renderer(basic_chunk, false, basic);
+    auto fixed_chunk = header(true, {7, 11});
+    Bits fixed;
+    source(fixed, 0, {100});
+    for_renderer(fixed_chunk, true, fixed);
+    source(fixed_chunk, 1, {140});
+    auto basic_update = header(false, {7});
+    for_renderer(basic_update, false, stay);
+    GroupStream fork;
+    fork.decoder = DtsUhdSceneDecoder(std::bitset<256>().set(7).set(11));
+    // An unrelated basic-only object remains in the catalogue.
+    auto unrelated = header(true, {15});
+    for_renderer(unrelated, false, basic);
+    fork.expect_front_pair({fixed_chunk.data, basic_chunk.data, unrelated.data}, true);
+    fork.expect_front_pair({basic_update.data}, true);
+
+    // A dependent AP's second packed entry is the static extended one.
+    // Updating only the first (basic) entry must preserve its activation.
+    GroupStream masked;
+    masked.presentations.resize(2);
+    masked.presentations[0].selectable = false;
+    masked.presentations[1].dependencies = masked.presentations[1].explicit_lists = 1;
+    masked.presentations[1].object_masks[0] = 2;
+    auto dependent = header(false, {7, 7});
+    dependent.put(1, 0);
+    for_renderer(dependent, false, basic);
+    for_renderer(dependent, true, fixed);
+    Bits main;
+    main.put(8, 1); uhd_fixture::variable(main, 1, {0, 2, 4, 4});
+    main.put(4, 0); id(main, 11); main.put(6, 0);
+    source(main, 1, {140});
+    masked.expect_front_pair({dependent.data, main.data}, true);
+    masked.expect_front_pair({basic_update.data}, true);
+
+    // An explicitly excluded basic-only ID may occupy the same chunk.
+    auto local = header(true, {7, 11, 15});
+    source(local, 0, {100}); source(local, 1, {140});
+    for_renderer(local, false, basic);
+    GroupStream selected;
+    selected.decoder = DtsUhdSceneDecoder(std::bitset<256>().set(7).set(11));
+    selected.expect_front_pair({local.data}, true);
+    auto lower = header(false, {15, 7});
+    lower.put(1, 0);
+    for_renderer(lower, false, basic);
+    source(lower, 0, {100});
+    GroupStream dependency;
+    dependency.presentations = masked.presentations;
+    dependency.expect_front_pair({lower.data, main.data}, true);
+    GroupStream required;
+    required.presentations = masked.presentations;
+    required.presentations[1].object_masks[0] = 1;
+    CHECK(required.next({lower.data, main.data}).error == "unsupported_dts_uhd_renderer_type");
+
+    for (int delta : {-1, 1}) {
+        auto bad = header(true, {7, 11});
+        for_renderer(bad, true, extended, delta);
+        source(bad, 1, {140});
+        CHECK(!DtsUhdObjects{}.parse(bad.data, true, 512));
+    }
+    CHECK(DtsUhdObjects{}.parse(basic_chunk.data, true, 512).error == "unsupported_dts_uhd_renderer_type");
+    auto overrun = header(true, {7, 7});
+    for_renderer(overrun, true, extended);
+    for_renderer(overrun, false, basic, 2048);
+    CHECK(DtsUhdObjects{}.parse(overrun.data, true, 512).error == "short_dts_uhd_object_metadata");
+    auto duplicate = header(true, {7, 7});
+    for_renderer(duplicate, true, extended);
+    for_renderer(duplicate, true, extended);
+    CHECK(DtsUhdObjects{}.parse(duplicate.data, true, 512).error == "duplicate_dts_uhd_object");
+}
+
+// Each renderer consumes a different waveform. B remains a raw input
+// throughout the lifetime of its basic record and never enters the mix.
+void renderer_waveforms() {
+    for (bool fixed_basic : {false, true}) {
+        Bits basic, extended, hold;
+        source(basic, 1, {140}, 60, fixed_basic);
+        source(extended, 0, {100}, 60, !fixed_basic);
+        auto pair = header(true, {7, 7});
+        for_renderer(pair, false, basic);
+        for_renderer(pair, true, extended);
+        auto update = header(false, {7});
+        hold.put(5, 0b11000);
+        for_renderer(update, fixed_basic, hold);
+        GroupStream stream;
+        for (auto* md : {&pair, &update}) {
+            const auto scene = stream.next({md->data});
+            CHECK(scene && scene.waveform_count == 2 && scene.frame->data().elements.size() == 1);
+            CHECK(scene.metadata.sources.size() == 1 && scene.metadata.sources.front().waveform_index == 0);
+            check_waveforms(*scene.frame, stream.sample - 512);
+#ifdef OOA_TEST_EAR_RENDERER
+            auto output = EarRenderer::create(layout, 48000, 1);
+            CHECK(output.renderer);
+            check_pcm(*output.renderer, *scene.frame, stream.sample - 512, [](SpeakerRole role, unsigned t) {
+                return role == SpeakerRole::front_left ? fixture::sample(0, t) : 0;
+            });
+#endif
+        }
+        if (fixed_basic) {
+            auto common = header(false, {7});
+            common.put(5, 0b11000);
+            CHECK(stream.next({common.data}).error == "duplicate_dts_uhd_object");
+        } else CHECK(stream.next({}).error == "unbound_dts_uhd_waveform");
+    }
+
+    // A fixed common definition reserves both renderer slots, including
+    // when that object is excluded from an explicit selection.
+    GroupStream explicit_ids;
+    explicit_ids.decoder = DtsUhdSceneDecoder(std::bitset<256>().set(7).set(11));
+    auto all = header(true, {7, 11, 15});
+    source(all, 0, {100}); source(all, 1, {140}); source(all, 1, {120});
+    explicit_ids.expect_front_pair({all.data}, true);
+    auto conflict = header(false, {15});
+    Bits hold;
+    hold.put(5, 0b11000);
+    for_renderer(conflict, false, hold);
+    CHECK(explicit_ids.next({conflict.data}).error == "duplicate_dts_uhd_object");
+
+    // A third signal in the same chunk still needs a real owner.
+    auto pair = header(true, {7, 7});
+    for (unsigned ch : {0u, 1u}) {
+        Bits record;
+        record.put(3, 0b111); record.put(3, 6); record.put(3, 7); record.put(1, 0);
+        uhd_fixture::variable(record, 3, {1, 4, 4, 8});
+        record.put(4, ch); record.put(6, 0); // One point, ordinary positioning.
+        record.put(5, 0); // Default gain and direction. Hold for tick 2.
+        record.put(2, 3); record.put(5, 0); record.put(1, 0);
+        for_renderer(pair, ch == 0, record);
+    }
+    for (unsigned channels : {2u, 3u}) {
+        auto [common, set] = fixture::hoa_xll(channels);
+        const auto bytes = uhd_fixture::frame(true, {pair.data}, {{2, 0x40, common}, {3, 0x41, set}},
+                                              true, 1024, 2, 0, {{}}, true);
+        const auto au = DtsUhdDirectoryProbe{}.probe_frame(bytes, true);
+        CHECK(au.status == DtsProbeStatus::frame_ready);
+        const auto scene = DtsUhdSceneDecoder{}.decode(au.frame, 1, 0);
+        if (channels == 2) CHECK(scene && scene.waveform_count == 2);
+        else CHECK(scene.error == "unbound_dts_uhd_waveform");
+    }
+}
 
 void partitioned_group_priority() {
     // The two chunks exchange places. Static 224 must still precede
@@ -504,6 +715,8 @@ int main() try {
     overlap_and_mask_history();
     group_lifetime();
     inherited_parent();
+    renderer_variants();
+    renderer_waveforms();
     partitioned_group_priority();
     partitioned_group_members();
     mask_width();

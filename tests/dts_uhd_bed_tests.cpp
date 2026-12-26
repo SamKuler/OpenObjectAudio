@@ -24,10 +24,10 @@ DtsUhdSceneDecoder decoder(std::span<const DtsUhdAdjustment> requests = {}) {
                               std::nullopt, DtsUhdNewPoints::strict, DtsUhdBedOrder::mask, requests);
 }
 
-void define(Bits& md, unsigned layout, unsigned first = 0, bool interactive = false) {
+void define(Bits& md, unsigned layout, unsigned first = 0, bool interactive = false, unsigned chunk = 3) {
     md.put(3, 0b101); // Dynamic, active
     md.put(3, 0); md.put(3, 7); md.put(1, 0);
-    variable(md, 3, {1, 4, 4, 8});
+    variable(md, chunk, {1, 4, 4, 8});
     variable(md, first, {3, 3, 4, 8});
     md.put(2, interactive); md.put(4, layout);
 }
@@ -305,6 +305,64 @@ void rebind(bool exchange) {
     }
 }
 
+// A static point shares the first waveform with a stereo bed. The NULL
+// slot moves past the live set in the predictive AU, then carries the bed
+// itself at the next sync. Packing order must not change the EMA history.
+void null_audio_slot() {
+    DtsUhdDirectoryProbe probe;
+    auto stream = decoder();
+#ifdef OOA_TEST_EAR_RENDERER
+    auto output = EarRenderer::create(make_layout(LayoutPreset::stereo), 48000, 1).renderer;
+    CHECK(output);
+#endif
+    for (unsigned au = 0; au < 4; ++au) {
+        const bool sync = au == 0 || au == 2;
+        const unsigned live = au == 2 ? 5 : 3, idle = au == 2 ? 3 : 5;
+        auto md = au == 0 ? header(true, {7, 11}) : header(sync, {7});
+        if (sync) {
+            define(md, 14, 0, false, live);
+            md.put(16, 2); md.put(1, 1); // Explicit LR with REM.
+            md.put(1, 0); md.put(4, 1); // Unity gain, private signed matrix.
+            md.put(13, 2); md.put(1, 0); // Exact stereo bus.
+            md.put(2, 2); md.put(7, 60);      // A to FR.
+            md.put(2, 1); md.put(7, 64 + 60); // -B to FL.
+            md.put(2, 3); md.put(5, 31); md.put(1, 0);
+            if (au == 0) group_data::source(md, 0, {100}); // A to FL.
+        } else md.put(5, 0b11000); // Keep the bed, matrix and lambda.
+        auto [common, set] = xll(512, au * 512);
+        std::vector<uhd_fixture::Audio> audio{{2, 0x40, common, sync},
+            {live, 0x41, set, au != 1}, {idle, 0, {}, au != 1}};
+        if (!au) std::swap(audio[1], audio[2]);
+        const auto bytes = uhd_fixture::frame(sync, {md.data}, audio, true, 512, 2, 0, {{}}, true);
+        const auto packet = probe.probe_frame(bytes, true);
+        CHECK(packet.status == DtsProbeStatus::frame_ready);
+        const auto scene = stream.decode(packet.frame, 1, au * 512);
+        if (au == 3) {
+            // The FTOC now sends audio in slot 3, but the bed still points to NULL slot 5.
+            CHECK(scene.error == "missing_dts_uhd_object_waveform");
+            continue;
+        }
+        if (!scene) throw std::runtime_error(std::string(scene.error));
+        CHECK(scene.waveform_count == 2 && scene.frame->data().elements.size() == (au == 2 ? 1u : 2u));
+        const auto& bed = scene.frame->data().elements.back();
+        CHECK(scene.frame->gain_history_resets().contains(bed.id) == (au == 2));
+        CHECK(bed.layout_mixes.size() == 1 && bed.layout_mixes.front().terms.size() == 2);
+        CHECK(bed.layout_mixes.front().terms.front().signal == SignalId{1 + 256 * live});
+#ifdef OOA_TEST_EAR_RENDERER
+        const auto result = output->process(*scene.frame);
+        CHECK(result.audio);
+        for (unsigned i = 0; i < 512; ++i) {
+            const auto t = au * 512 + i;
+            const auto a = sample(0, t) / 32768.0, b = sample(1, t) / 32768.0;
+            const double gain = 1 - std::pow(.9999, (au == 2 ? i : t) + 1);
+            const double left = (au == 2 ? 0 : a) - gain * b;
+            CHECK(std::abs(result.audio->planes[0][i] - left) < 1e-7);
+            CHECK(std::abs(result.audio->planes[1][i] - gain * a) < 1e-7);
+        }
+#endif
+    }
+}
+
 void bad_matrix() {
     auto prefix = header(true, {7});
     define(prefix, 3);
@@ -326,6 +384,7 @@ int main() try {
     masks();
     hoa_adjustment();
     bad_matrix();
+    null_audio_slot();
     rebind(false);
     rebind(true);
     dependency(0);

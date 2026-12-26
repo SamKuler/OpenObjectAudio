@@ -4,10 +4,18 @@
 #include "xll.hpp"
 
 #include <array>
+#include <ranges>
 
 namespace ooa {
 namespace {
 namespace xll = dts::xll;
+
+// Tables 4-2 and 6-20. A NULL slot occupies a logical index but carries
+// no XLL bytes or channel sets. Keep the live chunks' original indices.
+auto channel_chunks(const DtsUhdDirectory& directory) {
+    return std::span(directory.audio).subspan(1) |
+           std::views::filter([](const auto& chunk) { return chunk.id != 0; });
+}
 
 // TS 103 491 Table 4-2. After PBR reassembly each playable FTOC
 // interval carries one logical XLL frame, including all channel sets.
@@ -19,7 +27,7 @@ DtsXllFrame read_frame(const DtsUhdDirectory& directory) {
     const auto bytes = directory.audio.front().bytes;
     std::uint64_t size = bytes.size();
     unsigned count = 0;
-    for (const auto& chunk : std::span(directory.audio).subspan(1)) {
+    for (const auto& chunk : channel_chunks(directory)) {
         if (chunk.id != 0x41 && chunk.id != 0x42)
             throw std::string_view("unsupported_dts_uhd_xll_chunk");
         count += chunk.id == 0x41 ? 1 : 2;
@@ -88,7 +96,7 @@ DtsUhdXllResult decode_dts_uhd_xll(const DtsUhdDirectory& directory) try {
         result.muted = true;
         return result;
     }
-    for (const auto& chunk : std::span(directory.audio).subspan(1))
+    for (const auto& chunk : channel_chunks(directory))
         decode_chunk(chunk, frame, result);
     return result;
 } catch (std::string_view error) {

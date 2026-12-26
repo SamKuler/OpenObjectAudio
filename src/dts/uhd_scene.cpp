@@ -383,6 +383,8 @@ std::string_view DtsUhdSceneDecoder::read_metadata(const DtsUhdDirectory& frame,
             ids.set(group.id);
             group.presentation_index = i;
         }
+        for (const auto& input : readers_[i].basic_waveforms())
+            if (!ids[input.id]) result.catalogue_ids.set(input.id);
         if ((registered & ids).any()) return "duplicate_dts_uhd_object";
         registered |= ids;
         if ((selected_ & ids).any()) result.presentation_mask |= 1u << i;
@@ -608,6 +610,18 @@ DtsUhdSceneResult DtsUhdSceneDecoder::read(const DtsUhdDirectory& frame, std::ui
     for (const auto& bed : objects.beds)
         if (auto error = bind_multichannel(bed, static_cast<unsigned>(bed.layout.size()), &bed, adapt_bed);
             !error.empty()) return {error};
+    // An alternative renderer may use its own raw inputs. Count only a
+    // complete range within the declared logical XLL chunk (Table 4-2).
+    // Its planes remain available for inspection, with no render element.
+    if (unbound) {
+        for (unsigned i = 0; i < readers_.size(); ++i) {
+            if (!(result.presentation_mask & (1u << i))) continue;
+            for (const auto& input : readers_[i].basic_waveforms()) {
+                if (!input.count || !signals.contains({input.chunk, input.first + input.count - 1})) continue;
+                for (unsigned ch = 0; ch < input.count; ++ch) bind(input.chunk, input.first + ch);
+            }
+        }
+    }
     // Other presentations may own the remaining waveforms in this XLL
     // frame. Keep the selected planes in stream order with their wire IDs.
     const auto all = UINT32_MAX >> (32 - frame.presentations.size());

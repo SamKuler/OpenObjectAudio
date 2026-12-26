@@ -42,6 +42,12 @@ inline std::string_view object_header(BitReader& bits, unsigned& index) noexcept
     return {};
 }
 
+// The basic renderer can own a different range of XLL inputs for
+// the same object. A zero count means its binding is unavailable.
+struct BasicWaveforms {
+    unsigned id{}, chunk{}, first{}, count{};
+};
+
 // Tables 6-6/7. The ID list can be inspected without interpreting the
 // renderer-dependent payload. Empty IDs denote an omitted predictive chunk.
 struct ObjectChunk {

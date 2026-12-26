@@ -257,7 +257,7 @@ void multi_set_navigation() {
     const auto one = channel_sets(false);
     auto two = channel_sets(true);
     const auto header = common_header(3, 8, static_cast<unsigned>(one.size() + two.size()));
-    const auto result = decode({{0, 0x40, header}, {90, 0x41, one}, {7, 0x42, two}});
+    const auto result = decode({{0, 0x40, header}, {90, 0x41, one}, {1, 0, {}}, {7, 0x42, two}});
     CHECK(result && result.frames == 512 && result.signals.size() == 18);
     for (unsigned index = 0; index < 18; ++index) {
         const auto& signal = result.signals[index];
@@ -393,6 +393,9 @@ void boundaries() {
     CHECK(decode_dts_uhd_xll(frame).error == "missing_dts_uhd_xll_header");
     frame.audio[0].id = 1; // ACE is a different audio codec.
     CHECK(decode_dts_uhd_xll(frame).error == "unsupported_dts_uhd_audio_codec");
+    reject({{2, 0, {}}, {0, 0x40, header}, {1, 0x41, payload}}); // Header must come first.
+    reject({{0, 0x40, header}, {1, 0, {}}}); // A NULL slot cannot supply the declared set.
+    reject({{0, 0x40, header}, {1, 0x43, payload}}); // Reserved ID with a valid set payload.
     reject({{0, 0x40, header}, {1, 0x42, payload}}); // Set count.
     reject({{0, 0x40, header}, {1, 0x41, payload}}, 1024);
     header.back() ^= 1;

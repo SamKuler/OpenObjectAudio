@@ -14,7 +14,7 @@
 
 namespace ooa {
 
-namespace dts { struct ObjectChunk; }
+namespace dts { struct ObjectChunk; struct BasicWaveforms; }
 
 // Table 7-32 uses a width function with an unspecified power-of-two
 // boundary. An explicit convention applies to every sync interval.
@@ -219,6 +219,7 @@ public:
 
 private:
     friend class DtsUhdSceneDecoder;
+    std::span<const dts::BasicWaveforms> basic_waveforms() const noexcept;
     DtsUhdObjectFrame parse_chunks(std::span<dts::ObjectChunk> chunks, bool sync, unsigned ticks,
                                    bool selectable, std::optional<std::uint32_t> object_mask, bool emit,
                                    bool interactive_limits = false);
