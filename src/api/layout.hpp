@@ -423,7 +423,7 @@ OOA_LAYOUT(ooa_truehd_config,
     OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
     OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(screen_known), OOA_FIELD_END(screen_bottom_left),
     OOA_FIELD_END(screen_width), OOA_FIELD_END(screen_height), OOA_FIELD_END(binaural_filters),
-    OOA_FIELD_END(assume_au_offset))
+    OOA_FIELD_END(assume_au_offset), OOA_FIELD_END(speakers))
 OOA_LAYOUT(ooa_truehd_block,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(epoch),
     OOA_FIELD_END(source_byte_offset), OOA_FIELD_END(output_sample), OOA_FIELD_END(sample_rate),

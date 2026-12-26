@@ -262,6 +262,120 @@ static void stream(uint32_t layout) {
     if (layout == OOA_BINAURAL) save("binaural.pcm", replay.pcm + delay * 2, frames * 2);
 }
 
+#if OOA_ABI_MINOR >= 107
+/* timeline.thd has two dynamic points at +45 and -45 degrees and an
+   independent LFE. Use a horizontal ring offset from both directions. */
+static void polar_timeline(uint32_t count) {
+    const bytes input = load("timeline.thd");
+    ooa_speaker layout[64];
+    uint32_t roles[64];
+    double gains[2][64] = {{0}};
+    for (uint32_t ch = 0; ch < count; ++ch) {
+        const uint32_t role = ch == 62 ? OOA_LFE : ch == 63 ? OOA_REAR_LEFT : OOA_CUSTOM;
+        roles[ch] = role;
+        layout[ch] = (ooa_speaker){sizeof(ooa_speaker), role, role == OOA_CUSTOM ? ch + 1 : 0,
+                                   role != OOA_LFE, 5.0 * ch - 158, 0, 1};
+    }
+    for (unsigned point = 0; point < 2; ++point) {
+        double energy = 0;
+        for (uint32_t ch = 0; ch < count; ++ch) {
+            if (roles[ch] == OOA_LFE) continue;
+            const double angle = (layout[ch].azimuth - (point ? -45 : 45)) * acos(-1) / 180;
+            const double weight = 1 / (1 - cos(angle));
+            gains[point][ch] = weight;
+            energy += weight * weight;
+        }
+        for (uint32_t ch = 0; ch < count; ++ch) gains[point][ch] /= sqrt(energy);
+    }
+    ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_TRUEHD_CUSTOM);
+    c.native_profile_known = 1;
+    c.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+    c.speakers = (ooa_array){layout, count, sizeof(*layout)};
+    ooa_truehd_reader* reader = create(c, OOA_OK);
+    memset(layout, 0, sizeof(layout)); /* The caller can release the array after create. */
+    ooa_head_pose pose = INIT(ooa_head_pose);
+    pose.w = 1;
+    CHECK(api.truehd_add_head_pose(reader, &pose) == OOA_UNSUPPORTED);
+    ooa_truehd_block b = INIT(ooa_truehd_block);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) CHECK(api.truehd_reset(reader, ++c.epoch) == OOA_OK);
+        uint32_t total = 0;
+        for (uint32_t pos = 0; pos < input.size;) {
+            uint32_t used;
+            CHECK(api.truehd_push(reader, input.data + pos, input.size - pos, &used, &b) == OOA_OK);
+            CHECK(used && used <= input.size - pos && b.source_byte_offset == pos);
+            pos += used;
+            CHECK(b.epoch == c.epoch && b.layout == OOA_TRUEHD_CUSTOM && b.presentation == OOA_TRUEHD_FOURTH);
+            CHECK(b.output_sample == 65520 + total && !b.delay_samples && b.frames == (total == 320 ? 33u : 40u));
+            speakers(&b, roles, count);
+            for (uint32_t i = 0; i < b.frames; ++i) {
+                const double sample = total + i;
+                const double in = fmin(65, fmax(0, sample - 86)) / 65;
+                const double out = fmin(32, fmax(0, sample - 54)) / 65 * (1 - in);
+                for (uint32_t ch = 0; ch < count; ++ch) {
+                    const double expected = roles[ch] == OOA_LFE ? 64 * out :
+                        -96 * out * gains[0][ch] + (32 + total / 40) * in * gains[1][ch];
+                    CHECK(fabs(b.planes[ch][i] - expected / 512) < 4e-8);
+                }
+            }
+            total += b.frames;
+            if (!pass && total == 120) {
+                ooa_truehd_reader* copy = NULL;
+                CHECK(api.truehd_clone(reader, ++c.epoch, &copy) == OOA_OK && copy);
+                api.truehd_destroy(reader);
+                reader = copy;
+            }
+        }
+        CHECK(total == frames && api.truehd_finish(reader, &b) == OOA_END);
+    }
+    api.truehd_destroy(reader);
+}
+
+static void polar_config(unsigned render) {
+    ooa_speaker layout[65];
+    for (unsigned i = 0; i < 65; ++i)
+        layout[i] = (ooa_speaker){sizeof(ooa_speaker), OOA_CUSTOM, i + 1, 1, (double)i, 0, 1};
+    ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_TRUEHD_CUSTOM);
+    c.speakers = (ooa_array){layout, 1, sizeof(*layout)};
+    c.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+    create(c, OOA_UNSUPPORTED); /* Missing explicit selection. */
+    c.native_profile_known = 1;
+    c.native_profile = OOA_NATIVE_RENDER_OOA_ROOM_V1;
+    create(c, OOA_UNSUPPORTED);
+    c.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+    c.struct_size = offsetof(ooa_truehd_config, speakers) + sizeof(c.speakers) - 1;
+    create(c, OOA_ABI_MISMATCH);
+    c.struct_size = sizeof(c);
+    if (!render) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    c.speakers.count = 65;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.speakers.count = 0;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.speakers.count = 2;
+    layout[1].custom_id = layout[0].custom_id;
+    create(c, OOA_INVALID_ARGUMENT); /* Duplicate identity. */
+    c.speakers.count = 1;
+    layout[0].struct_size = offsetof(ooa_speaker, distance);
+    create(c, OOA_ABI_MISMATCH);
+    layout[0] = (ooa_speaker){.struct_size = sizeof(*layout), .role = OOA_LFE};
+    create(c, OOA_INVALID_ARGUMENT); /* No full-band output. */
+    c.native_profile_known = 0;
+    c.layout = OOA_TRUEHD_SIGNALS;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.layout = OOA_5_1;
+    create(c, OOA_INVALID_ARGUMENT);
+    /* An old prefix ignores the trailing nonempty array. */
+    c.struct_size = offsetof(ooa_truehd_config, speakers);
+    api.truehd_destroy(create(c, OOA_OK));
+    polar_timeline(1);
+    polar_timeline(17);
+    polar_timeline(64);
+}
+#endif
+
 static void compare_ears(const ooa_truehd_block* original, const ooa_truehd_block* copy, uint64_t epoch) {
     CHECK(copy->epoch == epoch && copy->output_sample == original->output_sample && copy->delay_samples == delay);
     CHECK(copy->filter_tail == original->filter_tail);
@@ -568,6 +682,14 @@ int main(void) {
     ooa_capability_info info = INIT(ooa_capability_info);
     CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == render);
     CHECK(info.native_render_profile_known && info.native_render_profile == q.native_profile);
+#if OOA_ABI_MINOR >= 107
+    if (api.abi_minor >= 107) {
+        q.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+        CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == render);
+        CHECK(info.native_render_profile_known && info.native_render_profile == q.native_profile);
+        polar_config(info.supported);
+    }
+#endif
     q.native_profile = UINT32_MAX;
     CHECK(api.query_capability(&q, &info) == OOA_OK && !info.supported);
     create(config(OOA_TRUEHD_EIGHT, OOA_5_1), OOA_INVALID_ARGUMENT);

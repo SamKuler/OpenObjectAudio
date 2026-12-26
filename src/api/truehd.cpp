@@ -18,11 +18,17 @@ struct ooa_truehd_reader {
     bool ended{};
     ooa_diagnostic diagnostic{};
     std::unique_ptr<ooa::TruehdDecoder> decoder;
-    std::array<std::array<float, ooa::TruehdPcmResult::max_frames>, 16> signals{};
+    static constexpr auto max_sources = ooa::TruehdPcmResult::max_channels;
+#ifdef OOA_HAVE_TRUEHD_RENDERER
+    static constexpr auto max_outputs = ooa::OamdRenderer::max_outputs;
+#else
+    static constexpr auto max_outputs = max_sources;
+#endif
+    std::array<std::array<float, ooa::TruehdPcmResult::max_frames>, max_sources> signals{};
     std::vector<uint8_t> payload;
-    std::array<ooa_slot, 16> slots{};
-    std::array<uint32_t, 16> roles{};
-    std::array<const float*, 16> planes{};
+    std::array<ooa_slot, max_sources> slots{};
+    std::array<uint32_t, max_outputs> roles{};
+    std::array<const float*, max_outputs> planes{};
 #ifdef OOA_HAVE_TRUEHD_RENDERER
     std::unique_ptr<ooa::TruehdRenderer> renderer;
     ooa::TruehdRenderResult rendered;
@@ -69,7 +75,13 @@ ooa_status stream_error(ooa_truehd_reader& r, std::string_view reason, uint64_t 
 #ifdef OOA_HAVE_TRUEHD_RENDERER
 ooa_status setup_renderer(ooa_truehd_reader& r, const ooa_truehd_config& c) {
     ooa_render_config selection{};
-    selection.layout = c.layout == OOA_BINAURAL ? OOA_7_1_4 : c.layout;
+    selection.profile = OOA_OAMD_PROFILE;
+    if (c.layout == OOA_TRUEHD_CUSTOM) {
+        selection.layout = OOA_LAYOUT_CUSTOM;
+        selection.speakers = c.speakers;
+    } else {
+        selection.layout = c.layout == OOA_BINAURAL ? OOA_7_1_4 : c.layout;
+    }
     OamdRenderConfig config{};
     if (auto status = render_target(selection, config.target); status != OOA_OK) return status;
     config.sample_rate = 48000;
@@ -103,7 +115,8 @@ ooa_status setup_renderer(ooa_truehd_reader& r, const ooa_truehd_config& c) {
 #endif
     }
     auto setup = TruehdRenderer::create(std::move(config), c.assume_au_offset != 0);
-    if (setup.error == OamdRenderError::invalid_screen) return OOA_INVALID_ARGUMENT;
+    if (setup.error == OamdRenderError::invalid_screen || setup.error == OamdRenderError::invalid_layout)
+        return OOA_INVALID_ARGUMENT;
     if (!setup.renderer) return OOA_UNSUPPORTED;
     r.renderer = std::move(setup.renderer);
     return OOA_OK;
@@ -238,6 +251,13 @@ ooa_status OOA_CALL truehd_create(const ooa_truehd_config* config, ooa_truehd_re
         c.assume_au_offset > 1 || (c.layout && c.presentation != OOA_TRUEHD_FOURTH) ||
         (c.layout != OOA_BINAURAL && c.binaural_filters)) return OOA_INVALID_ARGUMENT;
     if (const auto s = validate_native_selection(c, c.layout != 0); s != OOA_OK) return s;
+    if (c.layout == OOA_TRUEHD_CUSTOM) {
+        if (c.struct_size < OOA_END_FIELD(ooa_truehd_config, speakers)) return OOA_ABI_MISMATCH;
+        if (!c.native_profile_known || c.native_profile != OOA_NATIVE_RENDER_OOA_POLAR_V1)
+            return OOA_UNSUPPORTED;
+    } else if (c.speakers.count) {
+        return OOA_INVALID_ARGUMENT;
+    }
     if (c.screen_known && c.struct_size < OOA_END_FIELD(ooa_truehd_config, screen_height))
         return OOA_ABI_MISMATCH;
     if (!c.layout && (c.screen_known || c.cold_start_first_target || c.assume_au_offset)) return OOA_INVALID_ARGUMENT;
