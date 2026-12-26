@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """MPEG-H elementLengthPresent with authored CPE, SCE, LFE and extension payloads."""
+from itertools import product
 import sys
 import unittest
 
 from fixtures import mpegh_bed as bed, mpegh_oam as oam, mpegh_spread as spread
 from fixtures.mpegh_fd import N, align, bits, reference
 from fixtures.mpegh_history import BOUNDARIES, HISTORY
+from fixtures.mpegh_hoa import fill_element
 from mpegh_fd_cli import roll_extension
 from mpegh_mp4 import ROLL_CONFIG, packet
 
@@ -66,26 +68,36 @@ class ElementLengths(unittest.TestCase):
     def test_object_metadata(self):
         # The CPE and two SCEs are sized in bits. OAM uses its own
         # default byte count on entry, then an explicit byte count.
-        for extended in (False, True):
-            with self.subTest(spread=extended):
+        for extended, fills, marked in product((False, True), repeat=3):
+            with self.subTest(spread=extended, fills=fills, marked=marked):
                 if extended:
                     payloads = (align('1' + spread.FIRST + '01' + spread.SWAP + '0'),
                                 align('1' + spread.DELTA + '01' + spread.ABSOLUTE + '0'))
                 else:
                     payloads = oam.metadata()
                 cfg = oam.config(True, preroll=True, default=len(payloads[0]),
-                                 oam=align('10' '000011' '000') if extended else None)
+                                 oam=align('10' '000011' '000') if extended else None,
+                                 fill_before=fill_element(default=2) if fills else '',
+                                 fill_after=fill_element() if fills else '', fragmented=marked)
                 frames = []
                 for i, md in enumerate(payloads):
                     front = bed.audio_bits(2, i, sequence='P')
-                    ext = ('10' + oam.word(len(md), 8) if i else '11') + bits(md)
+                    header = '10' + oam.word(len(md), 8) if i else '11'
+                    ext = header + ('11' if marked else '') + bits(md)
                     objects = [bed.audio_bits(2, i, sequence='S', frequencies=(k,)) for k in (6, 7)]
+                    # Both fills and OAM follow the bed CPE. Preserve their
+                    # declaration order in the embedded AU and in both live AUs.
+                    if fills:
+                        before = '0' if i else '11' + bits(b'\xa5' * 2)
+                        after = '10' + oam.word(i, 8) + bits(b'\xa5' * i)
+                        ext = before + ext + after
                     data = element(front) + ext + ''.join(map(element, objects))
                     roll = '0' if i else oam.roll(align('10' + data))
                     frames.append(align(str(1-i) + roll + data))
                 with library.mpegh_reader(objects=True, spread=extended, input_mode='access_unit',
                                           raw_config=lengths(cfg, objects=True)) as reader:
                     blocks = list(reader.decode(frames))
+                self.assertEqual(blocks[0].preroll_count, 1)
                 self.check_samples(blocks, oam.reference(True, preroll=True))
                 # The first ramp inherits its start point from the hidden AU.
                 first = blocks[0].object_updates[0]
@@ -97,6 +109,27 @@ class ElementLengths(unittest.TestCase):
                 else:
                     self.assertEqual((first.first.azimuth, first.last.azimuth), (15., 30.))
                     self.assertEqual(last.last.azimuth, -60.)
+
+    def test_bed_fill(self):
+        # Two consecutive fills before the first channel element and
+        # one at the LFE boundary. Only the four audio elements use bit counts.
+        layout = bits(bed.config(6))[:40]
+        sequence = [fill_element(), fill_element(default=1), oam.ELEMENT['P'], oam.ELEMENT['S'],
+                    fill_element(), oam.ELEMENT['F'], oam.ELEMENT['P']]
+        config = align(layout + f'{len(sequence)-1:04b}1' + ''.join(sequence) + '0')
+        frames = []
+        for i in (0, 1):
+            front, centre, lfe, rear = map(element, surround(i))
+            prefix = '0' + '11' + bits(b'\xa5')
+            middle = '10' + '11111111' + f'{2:016b}' + bits(b'\xa5' * 255)
+            frames.append(align(str(1-i) + prefix + front + centre + middle + lfe + rear))
+        with library.mpegh_reader(bed=True, input_mode='access_unit', raw_config=config) as reader:
+            self.check_samples(list(reader.decode(frames)), bed.reference(6))
+            reader.reset()
+            with self.assertRaises(ooa.Error) as error:
+                list(reader.decode([frames[0], frames[1][:-100]]))
+            self.assertEqual(error.exception.status_name, 'corrupt')
+            self.assertEqual(error.exception.diagnostic['sample'], N)
 
     def test_bad_length(self):
         cfg = lengths(bed.config(6))

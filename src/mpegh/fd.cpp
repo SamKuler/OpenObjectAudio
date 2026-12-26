@@ -136,7 +136,6 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         } else if (!i->index || std::ranges::find(bed.begin(), i, i->role, &BedSpeaker::role) != i)
             return "unsupported MPEG-H loudspeaker assignment";
     }
-    const bool preroll = !c.element_extensions.empty() && c.element_extensions.front() == 3;
     // A bed may carry downmix instructions that the decoder only needs
     // when a target layout was requested. Repeats were rejected on parsing.
     const auto known_extension = [&](unsigned id) {
@@ -145,17 +144,17 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if ((mode_ == Mode::stereo && (c.reference_layout.cicp != 2 || !c.plain_channel_pair)) ||
         !std::ranges::all_of(c.config_extensions, known_extension) ||
         c.object_metadata.size() != unsigned(objects) ||
-        c.hoa_metadata.size() != unsigned(hoa) ||
-        c.element_extensions.size() != unsigned(preroll) + unsigned(objects) + unsigned(hoa) + c.fill_elements.size())
+        c.hoa_metadata.size() != unsigned(hoa))
         return "unsupported MPEG-H elements or coding tools";
-    // Encoders may close a frame with fill bytes (libmpeghe adds one
-    // ID_EXT_ELE_FILL after the last core element). Other positions are
-    // not supported.
-    std::vector<unsigned> trailing_fills;
-    for (const auto& fill : c.fill_elements) {
-        if (fill.fragmented || fill.preceding_elements != c.channel_elements.size())
-            return "unsupported MPEG-H fill element position";
-        trailing_fills.push_back(fill.default_bytes);
+    // The frame repeats the configuration order. AudioPreRoll is always
+    // first and the frame inspector consumes it before the core decoder.
+    std::vector<FdExtension> extensions;
+    auto fill = c.fill_elements.begin();
+    for (const auto id : c.element_extensions) {
+        if (id == 3) continue;
+        if (id != 0 && id != 5 && id != 7) return "unsupported MPEG-H elements or coding tools";
+        const auto& e = id == 0 ? *fill++ : id == 5 ? c.object_metadata.front() : c.hoa_metadata.front();
+        extensions.push_back({e.preceding_elements, e.default_bytes, id == 0, e.fragmented});
     }
     const auto pad = bytes.size() * 8 - c.syntax_bits;
     if (bytes.back() & ((1u << pad) - 1)) return "invalid MPEG-H configuration padding";
@@ -192,7 +191,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     }
     if (hoa) {
         const auto& metadata = c.hoa_metadata.front();
-        if (metadata.fragmented || metadata.preceding_elements)
+        if (metadata.preceding_elements)
             return "unsupported MPEG-H HOA extension layout";
         HoaAmbience::Grid grid;
         if (mode_ == Mode::hoa_directions || mode_ == Mode::hoa_directions_vectors) {
@@ -204,8 +203,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         }
         const auto config = *BitReader::from_range({bytes, metadata.bit_offset, metadata.bytes * 8});
         const bool vectors = mode_ == Mode::hoa_vectors || mode_ == Mode::hoa_directions_vectors;
-        if (auto error = hoa_.emplace().configure(config, c.profile_level, metadata.default_bytes,
-                                                  signal_count, grid, vectors);
+        if (auto error = hoa_.emplace().configure(config, c.profile_level, signal_count, grid, vectors);
             !error.empty())
             return error;
         if (mode_ == Mode::hoa_first_order && hoa_->order() != 1)
@@ -214,7 +212,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (downmix_layout_) {
         if (auto error = set_downmix(bytes, c, bed); !error.empty()) return error;
     }
-    core_.emplace(std::move(plan), c.element_lengths, std::move(trailing_fills));
+    core_.emplace(std::move(plan), c.element_lengths, std::move(extensions));
     indices_.resize(bed.size());
     std::ranges::transform(bed, indices_.begin(), [](const auto& s) { return *s.index; });
     speakers_.resize(bed.size());

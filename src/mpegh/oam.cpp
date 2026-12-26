@@ -51,7 +51,6 @@ ObjectPoint point(const std::array<int, 7>& q, bool allow_spread) {
 
 std::string_view ObjectMetadata::configure(std::span<const std::uint8_t> bytes,
     const MpeghObjectMetadata& config, unsigned bed_channels, unsigned object_count, bool allow_spread) try {
-    if (config.fragmented) return "unsupported fragmented MPEG-H object metadata";
     auto bits = *BitReader::from_range({bytes, config.bit_offset, config.bytes * 8});
     if (!read(bits, 1)) return "unsupported MPEG-H efficient object metadata";
     step_ = read(bits, 1) ? 1024 : 64 * (read(bits, 6) + 1);
@@ -64,8 +63,6 @@ std::string_view ObjectMetadata::configure(std::span<const std::uint8_t> bytes,
     allow_spread_ = allow_spread;
     count_ = object_count;
     first_signal_ = bed_channels;
-    preceding_ = config.preceding_elements;
-    default_bytes_ = config.default_bytes;
     ramps_.reserve(count_ * (1024 / step_));
     return {};
 } catch (std::string_view message) {

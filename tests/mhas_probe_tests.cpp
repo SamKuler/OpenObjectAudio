@@ -282,6 +282,13 @@ void invalid_configuration() {
     reject({0x0b, 0x19, 0, 0xc0, 4, 0x12, 5, 0}); // Shift beyond the third speaker.
     reject({0x0b, 0x19, 0, 0x82, 2, 0, 0x80, 0x89, 2, 0, 0}); // Shift to a different signal group.
 
+    // Table 3 applies outside the LC decoder too. Only the first FILL
+    // declaration has zero config length and clear payload fragmentation.
+    constexpr std::uint8_t fill[]{6, 0x19, 0, 0x80, 2, 0x16, 0, 0x20, 0};
+    CHECK(configuration(fill).config->fill_elements.size() == 1);
+    reject({6, 0x19, 0, 0x80, 2, 0x16, 0, 0xa0, 0});
+    reject({6, 0x19, 0, 0x80, 2, 0x16, 2, 0x52, 0xa0, 0});
+
     // A following extension cannot lend bytes to a truncated embedded ASI.
     std::vector<std::uint8_t> short_scene(std::begin(mixed), std::end(mixed));
     short_scene[11] = 0x29;

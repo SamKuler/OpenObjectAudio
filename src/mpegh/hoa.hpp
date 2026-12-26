@@ -34,8 +34,7 @@ public:
     [[nodiscard]] unsigned channels() const noexcept { return channels_; }
 
     // Both readers are bounded by the corresponding extension's byte count.
-    [[nodiscard]] unsigned default_bytes() const noexcept { return default_bytes_; }
-    [[nodiscard]] std::string_view configure(BitReader bits, unsigned profile_level, unsigned default_bytes,
+    [[nodiscard]] std::string_view configure(BitReader bits, unsigned profile_level,
                                              unsigned transports, Grid grid, bool vectors = false) try {
         // ISO/IEC 23008-3:2019/Amd.1, Table 188. For orders 1–3 both
         // escapedValue fields end after their first three bits.
@@ -90,7 +89,6 @@ public:
         count_bits_ = count_bits;
         interpolation_ = interpolation;
         cosine_ = cosine;
-        default_bytes_ = default_bytes;
         max_exp_ = static_cast<int>(maximum);
         // The minimum exponent is -ceil(log2(1.5 * count)).
         const auto bias = ceil_log2((3 * count + 1) / 2);
@@ -269,7 +267,7 @@ private:
     Grid grid_;
     std::vector<Slot> slots_;
     std::span<const Row> matrix_;
-    unsigned order_{}, channels_{}, transports_{}, fixed_{}, additional_{}, default_bytes_{}, exp_bits_{};
+    unsigned order_{}, channels_{}, transports_{}, fixed_{}, additional_{}, exp_bits_{};
     unsigned vector_mode_{}, count_bits_{}, interpolation_{};
     unsigned prediction_sources_{}, prediction_bits_{};
     bool vectors_{}, cosine_{}, has_vector_{};

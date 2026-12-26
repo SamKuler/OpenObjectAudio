@@ -56,7 +56,8 @@ def bed_elements(cicp):
 
 
 def config(bed=False, *, preroll=False, step=512, last=False, oam=None, sequence='SS',
-           default=0, reference=None, delay=False, bed_cicp=0, bed_layout=None):
+           default=0, reference=None, delay=False, bed_cicp=0, bed_layout=None,
+           fill_before='', fill_after='', fragmented=False):
     # LC Level 2 or 3, 48 kHz, 1024 samples. A bed may have its own
     # CICP layout independently of the programme reference layout.
     cicp = bed_cicp or (2 if bed else 0)
@@ -79,22 +80,25 @@ def config(bed=False, *, preroll=False, step=512, last=False, oam=None, sequence
         length = '1' if step == N else '0' + word(step // 64 - 1, 6)
         oam = align('1' + length + '001')  # Low delay, room coordinates, uniform spread.
     size = '1' + word(default - 1, 8) if default else '0'
-    ext = '11' '0101' + word(len(oam), 4) + size + '0' + bits(oam)
+    ext = '11' '0101' + word(len(oam), 4) + size + str(int(fragmented)) + bits(oam)
     elements = '11' '0011' '0000' '00' if preroll else ''
     elements += ''.join(ELEMENT[k] for k in bed_ids)
     objects = ''.join(ELEMENT[k] for k in sequence)
+    ext = fill_before + ext + fill_after
     elements += objects + ext if last else ext + objects
-    return align(header + groups + word(len(sequence) + len(bed_ids) + preroll, 4) + '0' + elements + '0')
+    extra = preroll + bool(fill_before) + bool(fill_after)
+    return align(header + groups + word(len(sequence) + len(bed_ids) + extra, 4) + '0' + elements + '0')
 
 
-def au(index, payload, bed=False, *, roll='', last=False, sequence='SS', use_default=False, bed_cicp=0):
+def au(index, payload, bed=False, *, roll='', last=False, sequence='SS', use_default=False, bed_cicp=0,
+       segment=''):
     data = str(1 - index) + roll
     cicp = bed_cicp or (2 if bed else 0)
     if cicp:
         data += audio_bits(cicp, index, sequence=bed_elements(cicp))
     ext = '0'
     if payload is not None:
-        ext = ('11' if use_default else '10' + word(len(payload), 8)) + bits(payload)
+        ext = ('11' if use_default else '10' + word(len(payload), 8)) + segment + bits(payload)
     if cicp > 2:
         # The multichannel bed already uses bin 6 for C. Give the two
         # object SCEs distinct global gains after their FD and TNS bits.

@@ -260,7 +260,7 @@ class HoaHost(unittest.TestCase):
             if head == N:
                 self.assertIsNone(a.scene())
 
-    def test_trailing_fill_element(self):
+    def test_fill_element(self):
         # libmpeghe closes every frame with an ID_EXT_ELE_FILL after the
         # core elements. Its payload carries no state, so the decoded
         # field equals the stream without it.
@@ -282,22 +282,23 @@ class HoaHost(unittest.TestCase):
                 self.assertEqual(len(blocks), 2)
                 for i, block in enumerate(blocks):
                     self.check_block(block, expected[i*N:(i+1)*N])
-        # The same file through MHAS.
-        config = hoa.config(fill=hoa.fill_element())
-        data = (SYNC + packet(1, config) + packet(2, hoa.au(0, first, fill=pattern))
-                + packet(2, hoa.au(1, second, fill=False)))
+        # Place the fill between HOA and its first transport CPE in MHAS.
+        config = hoa.config(fill=hoa.fill_element(), fill_first=True)
+        data = (SYNC + packet(1, config) + packet(2, hoa.au(0, first, fill=pattern, fill_first=True))
+                + packet(2, hoa.au(1, second, fill=False, fill_first=True)))
         with library.mpegh_reader(hoa=True) as reader:
             blocks = list(reader.decode(data[i:i+1] for i in range(len(data))))
         self.assertEqual(len(blocks), 2)
         for i, block in enumerate(blocks):
             self.check_block(block, expected[i*N:(i+1)*N])
 
-        # Only trailing, unfragmented fill elements are accepted.
-        for config in (hoa.config(fill=hoa.fill_element(), fill_first=True),
-                       hoa.config(fill=hoa.fill_element(fragmented=True))):
-            with self.subTest(config=config.hex()), self.assertRaises(ooa.Error) as error:
-                raw(config)
-            self.assertEqual(error.exception.status_name, 'unsupported')
+        # FILL has no configuration bytes or segmentation mode.
+        with_config = '11' '0000' '0001' '00' + bits(pattern)
+        for invalid in (hoa.fill_element(fragmented=True), with_config):
+            with self.subTest(fill=invalid):
+                with self.assertRaises(ooa.Error) as error:
+                    raw(hoa.config(fill=invalid))
+                self.assertEqual(error.exception.status_name, 'corrupt')
 
     def test_invalid_fill_length(self):
         expected = hoa.reference()[N:]
@@ -319,7 +320,7 @@ class HoaHost(unittest.TestCase):
                 self.check_block(recovered, expected)
 
     def test_profile_limits(self):
-        for cfg in (bed.config(4), oam.config(True), hoa.config(last=True), hoa.config(fragmented=True),
+        for cfg in (bed.config(4), oam.config(True), hoa.config(last=True),
                     hoa.config(sequence='PSF'), hoa.config(sequence='PS'), hoa.config(sequence='PSSS')):
             with self.subTest(config=cfg.hex()), self.assertRaises(ooa.Error):
                 raw(cfg)
@@ -330,6 +331,37 @@ class HoaHost(unittest.TestCase):
         for descriptor in (hoa.descriptor()[:-1], hoa.descriptor() + b'\0'):
             with self.assertRaises(ooa.Error) as error:
                 raw(hoa.config(hoa=descriptor))
+            self.assertEqual(error.exception.status_name, 'corrupt')
+
+    def test_metadata_segments(self):
+        # The two segment flags precede the payload. Their bits are
+        # excluded from both the default and the explicit byte lengths.
+        config = hoa.config(preroll=True, fragmented=True, default=len(FIRST))
+        prior = hoa.au(0, FIRST, prefix='0', segment='11')
+        first = hoa.au(0, FIRST, prefix=hoa.roll(prior), use_default=True, segment='11')
+        second = hoa.au(1, DELTA, prefix='0', segment='11')
+        with raw(config) as reader:
+            a, b = reader.decode((first, second))
+            self.assertEqual(a.preroll_count, 1)
+            expected = hoa.reference(preroll=True)
+            self.check_block(a, expected[:N])
+            self.check_block(b, expected[N:])
+            for flags in ('10', '00', '01'):
+                reader.reset()
+                with self.subTest(flags=flags), self.assertRaises(ooa.Error) as error:
+                    list(reader.decode((first, hoa.au(1, DELTA, prefix='0', segment=flags))))
+                self.assertEqual(error.exception.status_name, 'unsupported')
+                d = error.exception.diagnostic
+                self.assertEqual((d['access_unit'], d['byte'], d['sample']), (1, len(first), N))
+            reader.reset()
+            bad = hoa.au(0, FIRST, prefix='0', segment='10')
+            with self.assertRaises(ooa.Error) as error:
+                reader.push(hoa.au(0, FIRST, prefix=hoa.roll(bad), segment='11'))
+            self.assertEqual(error.exception.status_name, 'unsupported')
+            self.assertEqual(error.exception.diagnostic['sample'], 0)
+            reader.reset()
+            with self.assertRaises(ooa.Error) as error:
+                reader.push(hoa.au(0, b'', prefix='0'))
             self.assertEqual(error.exception.status_name, 'corrupt')
 
     def test_invalid_metadata(self):

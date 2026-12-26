@@ -112,6 +112,20 @@ class ObjectAudio(ObjectFile):
             with self.subTest(default=n):
                 self.decode(mhas(oam.config(default=n), *frames), reject=True)
 
+    def test_metadata_segments(self):
+        cfg = oam.config(fragmented=True)
+        payload, update = oam.metadata()
+        first = oam.au(0, payload, segment='11')
+        second = oam.au(1, update, segment='11')
+        self.check(mhas(cfg, first, second), oam.reference())
+        # A complete-looking OAM payload cannot override its segment flags.
+        for flags in ('10', '00', '01'):
+            with self.subTest(flags=flags):
+                self.decode(mhas(cfg, first, oam.au(1, update, segment=flags)), reject=True)
+        # One OAM block split over two AUs has no per-AU metadata timeline here.
+        self.decode(mhas(cfg, oam.au(0, payload[:4], segment='10'),
+                         oam.au(1, payload[4:], segment='01')), reject=True)
+
     def test_track_and_movie_edits(self):
         for codec in (b'mhm1', b'mha1'):
             bare = codec == b'mha1'

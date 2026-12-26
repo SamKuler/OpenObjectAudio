@@ -10,6 +10,7 @@ import unittest
 from coded_mp4_fixture import movie
 from fixtures.mpegh_fd import N, SHORT, VARIABLE, compare, reference
 from fixtures.mpegh_history import BOUNDARIES, HISTORY
+from fixtures.mpegh_hoa import fill_element
 from mpegh_mp4 import (BUFFER, CFG, ROLL_CONFIG, ROLL_MHAC, SCENE, STEREO, SYNC, TRIM,
                        append_fragment, packet, wrap)
 
@@ -302,6 +303,20 @@ class StereoFD(unittest.TestCase):
         data, _ = movie(frames, [1920, 1920], b'mhm1', b'', scale=90000, start=origin,
                         movie_scale=1001, edits=[(13, origin + 1771)], edit_version=1)
         self.check(data, reference(list(map(tones, GAINS[:2])))[945:1568], 2, *MOVIE)
+
+    def test_fill_after_preroll(self):
+        # AudioPreRoll, fill and the stereo CPE. Each AU has its own fill
+        # header, including the one carrying the overlap for random access.
+        cfg = bits(STEREO)
+        preroll = '11' '0011' '0000' '00'
+        config = align(cfg[:40] + '00100' + preroll + fill_element(default=1) + cfg[45:])
+        prior = frame(GAINS[0], '0' + '11' + bits(b'\xa5'))
+        first = frame(GAINS[1], roll_extension(config, prior) + '0')
+        second = frame(GAINS[2], '0' + '10' + '00000001' + bits(b'\xa5'))
+        prefix = packet(1, config) + packet(2, first)
+        report = self.check(prefix + packet(2, second), reference(list(map(tones, GAINS)))[N:], 2)
+        self.assertEqual(report['embedded_preroll_units'], 1)
+        self.run_file(prefix + packet(2, second[:2]), error=1)
 
     def test_preroll_rejections(self):
         cfg = packet(1, ROLL_CONFIG)

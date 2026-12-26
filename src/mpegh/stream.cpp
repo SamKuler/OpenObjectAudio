@@ -210,8 +210,10 @@ Error read_elements(BitReader& bits, MpeghConfig& config, unsigned signals) {
                 !flag(bits, has_default) || (has_default && !escaped_value(bits, {8, 16, 0}, default_length)) ||
                 !flag(bits, fragmented) || !bits.skip(8 * static_cast<std::size_t>(bytes)))
                 return "truncated MPEG-H extension element";
-            // ISO/IEC 23008-9:2023 Table 3. A pre-roll extension must
-            // be first, unfragmented and explicitly sized in each frame.
+            // ISO/IEC 23008-9:2023 Table 3. FILL and AudioPreRoll have
+            // neither configuration bytes nor fragmented payloads.
+            if (id == 0 && (bytes || fragmented))
+                return "invalid MPEG-H fill declaration";
             if (id == 3 && (i || bytes || has_default || fragmented))
                 return "invalid MPEG-H AudioPreRoll declaration";
             if (id == 0 || id == 5 || id == 7) {

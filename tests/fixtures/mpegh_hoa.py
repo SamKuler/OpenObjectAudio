@@ -63,23 +63,25 @@ def metadata(start, changes, exceptions, *, maximum=4):
     return align(data)
 
 
-def au(index, payload, *, sequence='PSS', prefix='', use_default=False, last=False, fill=None):
+def au(index, payload, *, sequence='PSS', prefix='', use_default=False, last=False, fill=None,
+       fill_first=False, segment=''):
     """fill: None for no fill element, False for an absent one, or the
     payload bytes (b'' for an empty element). A tuple (payload,) uses the
     configured default length."""
     extension = '0'
     if payload is not None:
-        extension = ('11' if use_default else '10' + f'{len(payload):08b}') + bits(payload)
+        extension = ('11' if use_default else '10' + f'{len(payload):08b}') + segment + bits(payload)
     core = audio_bits(4, index, sequence=sequence)
-    data = str(1 - index) + prefix + (core + extension if last else extension + core)
+    field = ''
     if fill is False:
-        data += '0'
+        field = '0'
     elif isinstance(fill, tuple):
-        data += '11' + bits(fill[0])
+        field = '11' + bits(fill[0])
     elif fill is not None:
         size = f'{len(fill):08b}' if len(fill) < 255 else '11111111' + f'{len(fill)-253:016b}'
-        data += '10' + size + bits(fill)
-    return align(data)
+        field = '10' + size + bits(fill)
+    core = field + core if fill_first else core + field
+    return align(str(1 - index) + prefix + (core + extension if last else extension + core))
 
 
 def frames(*, sequence='PSS', preroll=False, use_default=False, last=False):

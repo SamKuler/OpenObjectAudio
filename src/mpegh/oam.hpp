@@ -32,14 +32,12 @@ public:
     static constexpr unsigned max_objects = 28; // LC Level 4 active core signals
     [[nodiscard]] std::string_view configure(std::span<const std::uint8_t> bytes,
         const MpeghObjectMetadata&, unsigned bed_channels, unsigned object_count, bool allow_spread = false);
-    [[nodiscard]] std::size_t preceding_elements() const noexcept { return preceding_; }
     [[nodiscard]] unsigned count() const noexcept { return count_; }
     [[nodiscard]] bool uniform_spread() const noexcept { return uniform_spread_; }
     [[nodiscard]] std::span<const ObjectRamp> ramps() const noexcept { return ramps_; }
 
     // Called within the FD parser's bit-error boundary. Defer history
     // updates until all audio elements and AU padding have been read.
-    [[nodiscard]] unsigned default_bytes() const noexcept { return default_bytes_; }
     void decode(BitReader, bool independent);
     // Apply offsets after decoding. Predictors remain in the authored
     // coordinate system and interpolation begins at the last adjusted target.
@@ -53,8 +51,7 @@ private:
         std::array<bool, 5> fixed{};
         bool initialized{};
     };
-    unsigned first_signal_{}, count_{}, step_{}, default_bytes_{};
-    std::size_t preceding_{};
+    unsigned first_signal_{}, count_{}, step_{};
     bool uniform_spread_{}, allow_spread_{};
     Predictor history_;
     std::vector<ObjectRamp> ramps_;

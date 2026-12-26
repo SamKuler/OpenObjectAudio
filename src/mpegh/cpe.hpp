@@ -20,18 +20,24 @@ struct FdElement {
     unsigned first, second{};
 };
 
+// Extension payloads stay in declaration order even when several
+// occur between the same two core elements.
+struct FdExtension {
+    std::size_t preceding_elements;
+    unsigned default_bytes;
+    bool fill, segment_flags;
+};
+
 // One 48 kHz FD programme, sharing the FFT plans across all signals.
 class FdChannels {
 public:
-    // trailing_fills holds the default byte length (0 if none) of each fill
-    // extension element coded after the last channel element.
     explicit FdChannels(std::vector<FdElement> elements, bool element_lengths = false,
-                        std::vector<unsigned> trailing_fills = {});
+                        std::vector<FdExtension> extensions = {});
     ~FdChannels();
     FdChannels(FdChannels&&) noexcept;
     FdChannels& operator=(FdChannels&&) noexcept;
     void reset() noexcept;
-    // From the first core element through AU alignment. Parse every
+    // From the end of any AudioPreRoll through AU alignment. Parse every
     // spectrum before committing any overlap, arithmetic state or PCM.
     [[nodiscard]] std::string_view decode(BitReader bits, std::span<float> interleaved,
                                           bool independent = true, ObjectMetadata* oam = nullptr,
