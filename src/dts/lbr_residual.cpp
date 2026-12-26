@@ -324,6 +324,30 @@ struct ChannelData {
     std::array<Balance, 8> balance{};
 };
 
+struct Substitution {
+    std::minstd_rand& noise;
+    std::span<float> shared;
+    std::array<bool, 32> ready{};
+
+    void fill(unsigned b, std::span<float> missing) {
+        const float peak = (std::numbers::pi_v<float> / 16) * static_cast<float>(std::min(4u, b - 1));
+        constexpr float unit = 2.0f / static_cast<float>(std::minstd_rand::max());
+        const auto generate = [&](std::span<float> samples) {
+            for (auto& x : samples) x = peak * (static_cast<float>(noise()) * unit - 1);
+        };
+        if (shared.empty()) return generate(missing);
+
+        // V1.3.1 §9.5.7. Each original channel needs the same value at
+        // a given band and time, even if TS2 ended at a different sample.
+        const auto band = shared.subspan(128 * b, 128);
+        if (!ready[b]) {
+            generate(band);
+            ready[b] = true;
+        }
+        std::ranges::copy(band.last(missing.size()), missing.begin());
+    }
+};
+
 struct Pair {
     Profile p;
     unsigned channels;
@@ -515,16 +539,12 @@ struct Pair {
         }
     }
 
-    void reconstruct(unsigned c, unsigned b, std::minstd_rand& noise) {
+    void reconstruct(unsigned c, unsigned b, Substitution& noise) {
         auto out = band(c, b);
         const auto& ch = data[c];
         if (ch.coded[b] < 128) {
             if (b < 2) return;
-            // Tables 9-28 and 9-32 allow a scaled TS2 layer to end
-            // inside a band. The noise floor rises over bands 2..5.
-            const float peak = (std::numbers::pi_v<float> / 16) * static_cast<float>(std::min(4u, b - 1));
-            constexpr float unit = 2.0f / static_cast<float>(std::minstd_rand::max());
-            for (auto& x : out.subspan(ch.coded[b])) x = peak * (static_cast<float>(noise()) * unit - 1);
+            noise.fill(b, out.subspan(ch.coded[b]));
         }
         for (unsigned i = 0; i < 64; ++i) {
             const auto gain = amplitude(ch.grid.scale(b, i));
@@ -592,6 +612,7 @@ void Residual::decode(const Chunks& chunks, unsigned channels, unsigned rate, un
     const Profile profile(clock, channels, rate, bitrate);
     const StereoDownmix downmix(chunks[11], channels, profile.bands);
     const auto retained = mix == Mix::embedded_stereo ? 2u : channels;
+    Substitution noise{noise_, {}};
     history_.resize(retained);
     for (unsigned ch = 0; ch < retained; ch += 2) {
         const auto count = std::min(2u, retained - ch);
@@ -609,6 +630,9 @@ void Residual::decode(const Chunks& chunks, unsigned channels, unsigned rate, un
         if (mix == Mix::original && !chunks[11].empty()) {
             if (!ch) {
                 pair.distribute(output, channels);
+                // All ECS references have been copied. Reuse the hidden
+                // mix plane for this frame's unscaled substitution values.
+                noise.shared = output.first(frames);
                 continue;
             }
             pair.check_replacements();
@@ -617,9 +641,9 @@ void Residual::decode(const Chunks& chunks, unsigned channels, unsigned rate, un
         if (!g.empty() || !high.empty()) {
             for (unsigned b = 0; b < profile.bands; ++b) {
                 if (b >= 2 && g.empty()) continue;
-                pair.reconstruct(0, b, noise_);
+                pair.reconstruct(0, b, noise);
                 if (count == 2) {
-                    if (!pair.shared(b)) pair.reconstruct(1, b, noise_);
+                    if (!pair.shared(b)) pair.reconstruct(1, b, noise);
                     pair.stereo(b);
                 }
             }

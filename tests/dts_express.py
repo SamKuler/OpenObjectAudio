@@ -42,12 +42,14 @@ def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True
 
 
 def wrap(payload, *, groups=15, sample_code=12, depth=24, bitrate=384000,
-         init=2, static=True, checksum=True, flags=0x14):
+         init=2, static=True, checksum=True, flags=0x14, scaled=None):
     config = struct.pack('>IB', 0x0a801921, init) if init else b''
     if init == 2:
         flags |= int(depth == 24) | (2 if groups & 8 else 0)
-        config += struct.pack('<BHHBBHH', sample_code, groups, 0x0801, flags, (bitrate >> 16) * 17,
-                              bitrate & 65535, bitrate & 65535)
+        scaled = bitrate if scaled is None else scaled
+        high = (bitrate >> 16) | ((scaled >> 16) << 4)
+        config += struct.pack('<BHHBBHH', sample_code, groups, 0x0801, flags, high,
+                              bitrate & 65535, scaled & 65535)
     size = 4096 - 36 - len(config) - 3
     header = struct.pack('>BH', 0x84 if checksum else 0x86, size)
     fill = size - (2 if checksum else 0) - len(payload) - 3
@@ -81,6 +83,21 @@ def access_unit():
     return wrap(content())
 
 
+def bitrate_units(*, repeat_headers=False):
+    # Table 9-20. For five full-band channels the Grid3 cutoff changes
+    # at 175 and 308 kb/s. All detail corrections are neutral, so each
+    # profile reconstructs the same tones, bass and residual impulses.
+    left = {(b, 127 - b): 1 for b in range(32)}
+    right = {(b, 9 + 3 * b): (-1) ** b for b in range(32)}
+    units = []
+    for rate, detail in ((308000, 32), (307999, 24), (174999, 21), (175000, 24), (308000, 32)):
+        data = content() + residual_chunks(left, right, detail=detail)
+        for init in (2, 1, 0):
+            units.append(wrap(data, bitrate=rate, scaled=160000, init=2 if repeat_headers else init,
+                              static=repeat_headers or not units))
+    return tuple(units)
+
+
 def embedded_unit(*, init=2, static=True, residual=b'', surround=b'', flags=0x14, sample_code=12):
     # The full-band slots begin with two independently coded mix channels.
     # The original channels carry five distinct, higher-frequency tones.
@@ -89,6 +106,22 @@ def embedded_unit(*, init=2, static=True, residual=b'', surround=b'', flags=0x14
     # Table 9-20: full Grid3 detail for seven coded channels starts at 396 kb/s.
     return wrap(ecs + lfe + tonal(7) + residual + surround, flags=flags | 0x20, bitrate=448000,
                 sample_code=sample_code, init=init, static=static)
+
+
+def wide_mix(groups, full, *, init=2, residual=b''):
+    # Table 9-17. The last two bed channels lead the tones. A secondary
+    # contribution at dAmp=1, dPh=0 gives each mix lane its tonal(2) level.
+    coded = full + 2
+    tones = ''
+    for side in (0, 1):
+        lead = coded - 1 - side
+        tones += '010001' + le(5, 4) + le(lead, (coded - 1).bit_length()) + '000000'
+        tones += '0' * side + '10001' + '0' * (coded - 2 - side)
+    data = chunk(14, le(38, 6) * 6) + chunk(21, tones + '011010')
+    ecs = chunk(11, le(0, 7) + le(32, 7) + '0' * (full * 32 * 4))
+    lfe = subwoofer() if groups & 8 else b''
+    return wrap(ecs + lfe + data + residual, groups=groups, flags=0x34, bitrate=576000,
+                init=init, static=init == 2)
 
 
 def write_header(path):
@@ -159,6 +192,10 @@ def continuation(tool, raw):
         assert run(tool, stream)[1] == raw
         assert run(tool, stream, preroll=3)[1] == raw[3 * 4096 * 6 * 4:]
         run(tool, wrap(data, init=init), reject=True)
+    units = bitrate_units()
+    expected = run(tool, units[0] * len(units))[1]
+    assert run(tool, b''.join(units))[1] == expected
+    assert run(tool, b''.join(units), preroll=8)[1] == expected[8 * 4096 * 6 * 4:]
     bad_sum = bytearray(first)
     bad_sum[55] ^= 1
     for invalid in (bad_sum, wrap(data, flags=8), wrap(data + chunk(14, le(1, 6) * 6)),
@@ -290,6 +327,15 @@ def embedded(tool):
         assert info == dict(reference, backend_profile='native_express_stereo')
         assert any(pcm) and pcm == expected
         assert run(tool, coded, mode, preroll=1)[1] == expected[len(expected) // 3:]
+    reference, expected = run(tool, wrap(tonal(2) + impulses, groups=2) * 3)
+    for mask, full in ((0x1f, 6), (0x843, 7), (0x84b, 7), (0x85b, 8)):
+        coded = b''.join(wide_mix(mask, full, init=i, residual=impulses) for i in (2, 1, 0))
+        info, pcm = run(tool, coded, mode)
+        assert info == dict(reference, backend_profile='native_express_stereo') and pcm == expected
+        assert run(tool, coded, mode, preroll=2)[1] == expected[2 * 4096 * 8:]
+        run(tool, coded, reject=True)  # The original bed needs a separate speaker mapping.
+    for mask, full in ((0x100f, 6), (0x84f, 9)):  # LFE2, too many coded channels
+        run(tool, wide_mix(mask, full), mode, reject=True)
     # A stereo request must never synthesize a missing mix from the bed.
     for data in (access_unit(), wrap(tonal(2), groups=2), wrap(content(), flags=0x34)):
         run(tool, data, mode, reject=True)
@@ -327,7 +373,9 @@ def reference(tool, ffmpeg):
         print(f'{label}: {len(actual)} samples, SNR {min(snr):.2f}..{max(snr):.2f} dB')
 
     compare('5.1 tones and LFE', access_unit(), 8, 42)
+    compare('5.1 residual profile changes', b''.join(bitrate_units(repeat_headers=True)), 1, 42)
     compare('embedded stereo tones', embedded_unit(), 8, 42, 'dts-express-stereo')
+    compare('7.1 embedded stereo', wide_mix(0x84b, 7), 8, 42, 'dts-express-stereo')
     for flags in (8, 16):
         compare(f'5.1 bandwidth 1/{flags // 4}', wrap(content(), flags=flags), 4, 40)
     for mask in range(1, 8):

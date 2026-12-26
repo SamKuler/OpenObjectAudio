@@ -16,14 +16,13 @@ using lbr::Bytes;
 using Failure = DtsDecodeFailure;
 
 struct Config {
-    unsigned rate{}, groups{}, bits{}, bitrate{};
+    unsigned rate{}, groups{}, bits{};
     LbrClock clock;
     bool stereo_downmix{};
     bool operator==(const Config&) const = default;
 };
 
-// ETSI TS 102 114 Tables 9-1..7 and 9-11. The residual profile is
-// selected by the original bitrate, before any transport rate reduction.
+// ETSI TS 102 114 Tables 9-1..7 and 9-11.
 Config initialization(const lbr::Initialization& init) {
     const auto rate = init.rate, groups = init.groups, flags = init.flags;
     if (!rate) throw "invalid_dts_lbr_rate"sv;
@@ -31,9 +30,9 @@ Config initialization(const lbr::Initialization& init) {
     const auto clock = lbr_clock(rate, flags);
     if (!clock.frames) throw "unsupported_dts_lbr_bandlimit"sv;
     if (flags & 0x40) throw "unsupported_dts_lbr_multichannel_downmix"sv;
-    if ((groups & ~0xfu) || !(groups & 7)) throw "unsupported_dts_lbr_speakers"sv;
+    if ((groups & 0x1000) || !(groups & 7)) throw "unsupported_dts_lbr_speakers"sv;
     if (bool(flags & 2) != bool(groups & 8)) throw "invalid_dts_lbr_lfe_flag"sv;
-    return {rate, groups, flags & 1 ? 24u : 16u, init.original_bitrate, clock, bool(flags & 0x20)};
+    return {rate, groups, flags & 1 ? 24u : 16u, clock, bool(flags & 0x20)};
 }
 
 } // namespace
@@ -41,6 +40,7 @@ Config initialization(const lbr::Initialization& init) {
 struct LbrDecoder::State {
     HdLayout layout;
     Config config;
+    unsigned bitrate{};
     lbr::Tones tones;
     lbr::Residual residual;
     lbr::Lfe subwoofer;
@@ -48,13 +48,17 @@ struct LbrDecoder::State {
 
     DtsPcmResult render(const DtsAccessUnitResult& unit, Bytes data, std::size_t header, lbr::Mix mix) {
         if (header == 16) {
-            const auto next = initialization(lbr::read_initialization(data.first<16>()));
+            const auto init = lbr::read_initialization(data.first<16>());
+            const auto next = initialization(init);
             if (config.rate && config != next) throw "unsupported_dts_lbr_config_change"sv;
             config = next;
+            // Tables 9-13 and 9-20. A new original bitrate updates Grid3
+            // detail for this and following AUs without resetting history.
+            bitrate = init.original_bitrate;
         } else if (!config.rate) {
             throw "unsupported_dts_lbr_missing_init"sv;
         }
-        const auto [rate, groups, bits, bitrate, clock, stereo_downmix] = config;
+        const auto [rate, groups, bits, clock, stereo_downmix] = config;
         const auto [frames, coded_frames] = clock;
         const auto channels = exss_speaker_count(groups);
         const bool have_lfe = groups & 8;
@@ -68,6 +72,9 @@ struct LbrDecoder::State {
         const bool stereo = mix == lbr::Mix::embedded_stereo;
         if (stereo && !stereo_downmix) throw "unsupported_dts_lbr_missing_stereo_downmix"sv;
         const auto coded = full + (stereo_downmix ? 2u : 0u);
+        // Table 9-17 defines tonal indices through channel 9. Only
+        // original output needs the speaker order of the complete bed.
+        if (coded > 10 || (!stereo && (groups & ~0xfu))) throw "unsupported_dts_lbr_speakers"sv;
         const auto chunks = lbr::frame_chunks(data.subspan(header), (coded + 1) / 2);
         if (have_lfe != !chunks[10].empty()) throw "invalid_dts_lbr_lfe_chunk"sv;
         if (stereo_downmix != !chunks[11].empty()) throw "invalid_dts_lbr_downmix_chunk"sv;

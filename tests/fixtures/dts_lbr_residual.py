@@ -19,7 +19,7 @@ def chunk(kind, bits):
 LONG_ZERO_STEP = '0' + '1110101000111' + '111' + '0' * 8
 
 
-def residual_chunks(left, right=None, *, order=None):
+def residual_chunks(left, right=None, *, order=None, detail=32):
     """Each channel maps (subband 0..31, time 0..127) to signed impulses ±1."""
     channels = (left,) if right is None else (left, right)
     # Table 9-59. Initial scale 22, then unit-spaced deltas +18, +6 and five zeros.
@@ -49,9 +49,9 @@ def residual_chunks(left, right=None, *, order=None):
     high += prefix + LONG_ZERO_STEP
 
     def grid3(band):
-        # At band 12 the remaining twenty groups of eight are coded together.
+        # At band 12 the remaining detailed Grid3 groups are coded together.
         if band == 12:
-            return '1' * (8 * 20)
+            return '1' * (8 * (detail - 12))
         return '1' * 8 if 4 <= band < 12 else ''
 
     # Grid2 uses one zero flag per eight values. Grid3 uses one bit per neutral value.

@@ -222,6 +222,29 @@ void grids() {
     for (unsigned i = 0; i < 10; ++i) near(out[7 * 128 + i], 0.47 * gain);
     CHECK(out[7 * 128 + 10] != next[7 * 128 + 10]);
 
+    // The first original pair has no time samples. The last (mono)
+    // channel transmits ten values in band 7, then needs the same noise
+    // as the pair starting at time 10, even though other bands differ.
+    Payload ecs;
+    ecs.put(0, 14);
+    Chunks surround{};
+    surround[11] = ecs.bytes;
+    surround[49] = surround[50] = low.bytes;
+    surround[66] = high.bytes;
+    surround[82] = time.bytes;
+    surround[98] = scaled.bytes;
+    std::vector<float> bed(5 * 4096);
+    Residual{}.decode(surround, 5, 48000, 384000, bed);
+    for (unsigned i = 0; i < 128; ++i) {
+        const auto index = 7 * 128 + i;
+        const auto centre = bed[4 * 4096 + index];
+        if (i < 10) near(centre, 0.47 * gain);
+        else {
+            const auto correction = i >= 32 && i < 48 ? corrections[(i - 32) / 2] : 0;
+            near(centre, bed[2 * 4096 + index] * std::exp2(-0.5 * correction));
+        }
+    }
+
     // An explicit invalid symbol in the same layer must fail.
     Payload malformed;
     malformed.put(0, 16);
