@@ -258,8 +258,10 @@ def run_host(program: Path, library: Path, library_dir: Path | None, fixtures: P
 
 def run_python(wrapper: Sdk, library: Sdk, c_cell: dict, report: Report, cell: str) -> dict | None:
     try:
+        # Python's -I isolates imports, but dyld can still redirect an
+        # absolute library path to a different SDK from the parent shell.
         result = run([sys.executable, "-I", "-B", PYTHON_HOST, wrapper.python, library.library],
-                     capture_output=True, text=True, timeout=300)
+                     env=library_environment(None), capture_output=True, text=True, timeout=300)
         out = json.loads(result.stdout.strip().splitlines()[-1])
     except subprocess.TimeoutExpired:
         report.check(False, "python.timeout", "tests/abi/acceptance/python_host.py",
