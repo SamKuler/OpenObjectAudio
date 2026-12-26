@@ -1123,6 +1123,8 @@ struct AdmSerialReader::Impl {
         std::vector<std::pair<std::string, std::string>> attributes; // Of audioFormatExtended.
         std::vector<XmlTreeNode> elements; // In the ADM namespace.
         std::size_t bytes{};               // Of the chunk document.
+        std::uint64_t counter{};
+        std::optional<std::uint64_t> count_to_same_chunk;
     };
     std::map<std::uint32_t, Part> parts;
     std::size_t part_bytes{};
@@ -1130,6 +1132,7 @@ struct AdmSerialReader::Impl {
     std::set<std::string> inherited_ids;
     std::set<std::pair<std::string, std::string>> inherited_others;
     std::optional<Transport> part_transport; // The latest selected transport.
+    bool transport_lost{}; // A skipped chunk could have changed the assignment.
     std::uint32_t chunk_count{};                      // numMetadataChunks of the flow.
     // The divided frame being received.
     struct Pending {
@@ -1150,6 +1153,7 @@ struct AdmSerialReader::Impl {
         inherited_ids.clear();
         inherited_others.clear();
         part_transport.reset();
+        transport_lost = false;
         chunk_count = 0;
         pending.reset();
     }
@@ -1422,7 +1426,7 @@ struct AdmSerialReader::Impl {
     // A chunk of a divided frame. Chunks of one frame share its counter,
     // flow, times and numMetadataChunks and arrive in index order; the last
     // index holds the dynamic metadata and ends the frame.
-    void begin_chunk(const XmlTreeNode& root, const Frame& frame) {
+    void begin_chunk(const XmlTreeNode& root, Frame& frame) {
         const auto& header = frame.header;
         if (chunk_count && chunk_count != header.chunk_count)
             invalid(root, "numMetadataChunks changes within a flow");
@@ -1444,6 +1448,29 @@ struct AdmSerialReader::Impl {
         }
         if (file_format && !state && *header.chunk != pending->last + 1)
             fail(AdmErrorKind::invalid_data, AdmStage::timeline, "incomplete initial divided frame in SXML", root.where);
+        // Chunk indices increase within a frame. Once we pass a scheduled
+        // index (BS.2125-1 Table 11), its previous contents are stale.
+        auto it = parts.upper_bound(pending->last);
+        while (it != parts.end() && it->first < *header.chunk) {
+            const auto& part = it->second;
+            if (part.count_to_same_chunk != header.counter - part.counter) {
+                ++it;
+                continue;
+            }
+            if (file_format)
+                fail(AdmErrorKind::invalid_data, AdmStage::timeline,
+                     "missing scheduled SXML chunk " + std::to_string(it->first), root.where);
+            part_bytes -= part.bytes;
+            it = parts.erase(it);
+            pending->contiguous = frame.contiguous = false;
+            inherited_ids.clear();
+            inherited_others.clear();
+            // The first mapping after the loss supersedes any declaration
+            // before it, including declarations earlier in this frame.
+            pending->declarations.clear();
+            part_transport.reset();
+            transport_lost = true;
+        }
         pending->last = *header.chunk;
     }
 
@@ -1456,8 +1483,10 @@ struct AdmSerialReader::Impl {
             part.attributes = std::move(afe.attributes);
             part.elements = std::move(afe.children);
         }
-        if (frame.transport)
+        if (frame.transport) {
             part_transport = frame.transport;
+            transport_lost = false;
+        }
         // Identifiers, blocks and transport are checked in isolation, as for
         // a waiting frame.
         State isolated;
@@ -1473,6 +1502,8 @@ struct AdmSerialReader::Impl {
                             (block.attribute("lstart") || block.attribute("lduration")))
                             unsupported(block, "a static chunk of a local flow carries frame-relative blocks");
             part.bytes = bytes;
+            part.counter = header.counter;
+            part.count_to_same_chunk = header.count_to_same_chunk;
             const auto old = parts.find(*header.chunk);
             const auto kept = part_bytes - (old == parts.end() ? 0 : old->second.bytes);
             if (bytes > options.limits.max_axml_bytes - kept)
@@ -1485,12 +1516,11 @@ struct AdmSerialReader::Impl {
             return result;
         }
 
-        // The last chunk. Every static chunk received since the flow became
-        // contiguous makes a complete frame; before that, continuous metadata
-        // stands in for chunks not yet received.
+        // Continuous metadata can stand in for unseen static chunks.
+        // A missed update requires the missing parts and a fresh mapping.
         pending.reset();
         const bool all = parts.size() == chunk_count - 1;
-        if (!all && !(state && frame.contiguous)) {
+        if (transport_lost || (!all && !(state && frame.contiguous))) {
             frame.transport.reset();
             frame.afe = nullptr;
             return present(root, frame, false, catalogue);

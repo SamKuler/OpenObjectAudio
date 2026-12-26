@@ -1395,6 +1395,43 @@ void divided_frames() {
     CHECK(last.status == AdmSerialStatus::resynchronised && last.epoch == 9);
 }
 
+void scheduled_chunks() {
+    // Chunk 1 is refreshed on time, without another schedule. Chunk 2 is
+    // due at frame 3. Chunk 3 is only sent once and stays valid throughout.
+    auto first = divided(full(0), rotation(0));
+    first[0].insert(first[0].find(" numMetadataChunks"), " countToSameChunk=\"1\"");
+    first[1].insert(first[1].find(" numMetadataChunks"), " countToSameChunk=\"2\"");
+    auto returned = full(3);
+    returned.with_transport = false;
+    auto serial = reader();
+    Render render(7);
+    const auto submit = [&](unsigned k, const std::vector<std::string>& docs, AdmSerialStatus status) {
+        const auto previous = serial->metadata();
+        for (std::size_t i = 0; i + 1 < docs.size(); ++i) {
+            CHECK(serial->push(docs[i]).status == AdmSerialStatus::partial);
+            CHECK(serial->metadata() == previous && !serial->remaining());
+        }
+        const auto h = serial->push(docs.back());
+        CHECK(h.status == status && h.epoch == (k < 2 ? 7 : 8));
+        CHECK(h.header.start_sample == k * frame_samples && serial->remaining() == frame_samples);
+        CHECK(bool(serial->metadata()) == (status != AdmSerialStatus::waiting));
+        if (k == 2) render.reset(h.epoch);
+        play(*serial, k, render);
+    };
+    submit(0, first, AdmSerialStatus::presented);
+    submit(1, divided(full(1), {1}), AdmSerialStatus::presented);
+    // The mapping on chunk 1 precedes the missing chunk. It cannot
+    // establish the track assignments after that gap.
+    submit(2, divided(full(2), {1}), AdmSerialStatus::waiting);
+    submit(3, divided(returned, {2}), AdmSerialStatus::waiting);
+    submit(4, divided(full(4), {}), AdmSerialStatus::resynchronised);
+    submit(5, divided(full(5), {}), AdmSerialStatus::presented);
+    auto expected = reference();
+    for (auto& plane : expected.planes)
+        std::fill(plane.begin() + 2 * frame_samples, plane.begin() + 4 * frame_samples, 0.0f);
+    same(expected, render.out);
+}
+
 void interrupted_divided_frame() {
     auto serial = reader();
     serial->push(frame(full(0)));
@@ -2079,6 +2116,7 @@ int main() {
         local_time_reference();
         local_rebinding();
         divided_frames();
+        scheduled_chunks();
         file_binding();
         file_catalogue();
         interrupted_divided_frame();

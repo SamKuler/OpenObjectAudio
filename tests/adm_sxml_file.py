@@ -84,6 +84,15 @@ class AdmFileTests(unittest.TestCase):
         self.check_programme(wave(divided=True), 24, "APR_1001", documents=4)
         self.check_programme(wave(chna=False, alignment=False), 24, "APR_1002", chna=False)
 
+    def test_missing_scheduled_static_chunk(self):
+        from fixtures.adm_sxml import _document
+
+        first = _document(24, 0, 1).replace(b'type="divided"', b'type="divided" countToSameChunk="2"')
+        docs = [(0, first)] + [(48, _document(24, k, 2)) for k in range(3)]
+        self.rejected(wave(divided=True, documents=docs), stage="timeline")
+        docs.insert(3, (0, _document(24, 2, 1)))
+        self.check_programme(wave(divided=True, documents=docs), 24, "APR_1001", documents=5)
+
     def test_transport_directory_uses_opening_header(self):
         # The damaged second frame only matters when opening a presentation.
         data = multi_transport(static="axml").replace(b"FF_00000002", b"FF_0000000Z")

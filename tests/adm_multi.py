@@ -213,6 +213,40 @@ class MultiTests(unittest.TestCase):
         with self.assertRaises(ooa.ClosedError):
             reader.read_multi(blocks, epoch=0, start_sample=0)
 
+    def test_scheduled_chunk_loss_and_transport_change(self):
+        static, first, second, third = (ElementTree.fromstring(xml) for _, xml in documents(divided=True))
+        static.find("frameHeader/frameFormat").set("countToSameChunk", "1")
+        # The static update is lost at sample 48. Its dynamic chunk announces
+        # a new right-hand track. The next static update carries no mapping.
+        changed = ElementTree.fromstring(documents(divided=True, second_track=2)[0][1])
+        second.find("frameHeader").extend(changed.findall("frameHeader/transportTrackFormat"))
+        replacement = changed.find("frameHeader")
+        for entry in replacement.findall("transportTrackFormat"):
+            replacement.remove(entry)
+        replacement.find("frameFormat").set("frameFormatID", "FF_00000003_01")
+        replacement.find("frameFormat").set("start", third.find("frameHeader/frameFormat").get("start"))
+
+        steps = ((0, (static, first), "presented", 1), (48, (second,), "waiting", None),
+                 (96, (changed, third), "resynchronised", 2))
+        with library.adm_serial_reader(sample_rate=48000, transports={LEFT: 1, RIGHT: 2}, epoch=EPOCH) as reader:
+            for start, parts, status, track in steps:
+                for part in parts:
+                    packet = reader.push(ElementTree.tostring(part))
+                epoch = EPOCH if start == 0 else EPOCH + 1
+                self.assertEqual((packet.status, packet.epoch), (status, epoch))
+                right = array("f", [0.125] * 96)
+                if track:
+                    right[track - 1::2] = samples(2, start, 48)
+                data = {LEFT: samples(1, start, 48), RIGHT: right}
+                frame = reader.read_multi(data, start_sample=start, epoch=epoch)
+                if not track:
+                    self.assertEqual((frame.start_sample, frame.sample_count, frame.planes, reader.metadata),
+                                     (48, 48, (), None))
+                else:
+                    binding, = (b for b in reader.metadata.bindings if b.transport_id == RIGHT)
+                    self.assertEqual(binding.transport_track, track)
+                    self.assertEqual(frame.plane(binding.signal_id), samples(2, start, 48))
+
     def test_live_scene_boundary(self):
         _, xml = documents()[0]
         xml = xml.replace(b'audioProgrammeName="Pair"', b'audioProgrammeName="Pair" end="00:00:00.00050"')
