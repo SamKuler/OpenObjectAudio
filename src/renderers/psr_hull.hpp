@@ -251,22 +251,19 @@ struct Hull {
     }
 #endif
 
-    OOA_PSR_INLINE bool try_face(Vector p, RayHint hint, auto accept) const noexcept {
+    OOA_PSR_INLINE bool try_face(Vector p, RayHint hint, auto single, auto pair) const noexcept {
         if (hint.first >= Faces || hint.second >= Faces) return false;
         const auto& a = triangles[hint.first];
         const auto g = a.solve(p);
         if (!inside(g)) return false;
         if (a.sole_triangle) {
-            accept(a, std::array{g[2], g[1], g[0]});
+            single(a, g);
         } else {
             if (hint.first == hint.second) return false;
             const auto& b = triangles[hint.second];
             const auto f = b.solve(p);
             if (!inside(f)) return false;
-            auto values = a.expand(g);
-            const auto other = b.expand(f);
-            for (unsigned i = 0; i < values.size(); ++i) values[i] += other[i];
-            accept(a, values);
+            pair(a, g, b, f);
         }
         return true;
     }
@@ -276,10 +273,14 @@ struct Hull {
     // one solution, even when their third gains straddle the tolerance.
     OOA_PSR_INLINE std::array<double, Vertices> pan(Vector p, RayHint* hint = nullptr) const noexcept {
         std::array<double, Vertices> gains{};
-        const auto store = [&](const auto& face, const auto& values) {
-            for (unsigned i = 0; i < values.size(); ++i) gains[face.speakers[i]] = values[i];
+        const auto store = [&](const auto& a, const auto& g) {
+            for (unsigned i = 0; i < 3; ++i) gains[a.vertices[i]] = g[i];
         };
-        if (hint && try_face(p, *hint, store)) return gains;
+        const auto combine = [&](const auto& a, const auto& g, const auto& b, const auto& f) {
+            store(a, g);
+            for (unsigned i = 0; i < 3; ++i) gains[b.vertices[i]] += f[i];
+        };
+        if (hint && try_face(p, *hint, store, combine)) return gains;
 
         // On a miss or near any edge, keep the canonical search order.
         unsigned first = 0;

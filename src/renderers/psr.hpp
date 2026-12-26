@@ -320,7 +320,14 @@ inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr
     const auto emit = [&](const auto& face, const auto& values) {
         out = normalized<12>(values, [&](unsigned i) { return pcm_plane(face.speakers[i]); });
     };
-    if (hull.try_face(p, hull.seed(p), emit)) return out;
+    const auto single = [&](const auto& a, const auto& g) { emit(a, std::array{g[2], g[1], g[0]}); };
+    const auto pair = [&](const auto& a, const auto& g, const auto& b, const auto& f) {
+        auto values = a.expand(g);
+        const auto other = b.expand(f);
+        for (unsigned i = 0; i < values.size(); ++i) values[i] += other[i];
+        emit(a, values);
+    };
+    if (hull.try_face(p, hull.seed(p), single, pair)) return out;
     return normalized<12>(hull.pan(p));
 }
 #endif
