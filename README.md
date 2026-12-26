@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。应用可以读取每路 PCM、声道或对象身份、位置和增益，也可以把场景渲染到扬声器或耳机。
 
-**0.3.0 开发预览 · C++20 · 核心 C ABI 1.115 · 文件 C ABI 1.5 · 传输 C ABI 1.8**
+**0.3.0 开发预览 · C++20 · 核心 C ABI 1.116 · 文件 C ABI 1.5 · 传输 C ABI 1.8**
 
 [支持矩阵](docs/SUPPORT.md) · [SDK 构建](docs/SDK_BUILD.md) · [C 接口](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [示例](examples/README.md)
 
@@ -93,15 +93,15 @@ ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f3
 
 | 格式 | 可用路径与边界 |
 | --- | --- |
-| [AC-3 / E-AC-3 / JOC](docs/formats/eac3-joc.md) | 独立节目选择、声道 PCM、JOC 信号重构及 [OAMD 场景绑定](docs/formats/joc-scene-binding.md) |
+| [AC-3 / E-AC-3 / JOC](docs/formats/eac3-joc.md) | 独立节目选择、声道 PCM、[32、44.1 和 48 kHz JOC 重构](docs/algorithms/joc-phase.md)及 [OAMD 场景绑定](docs/formats/joc-scene-binding.md) |
 | [TrueHD](docs/formats/truehd.md) | 兼容呈现最高 192 kHz。[MKV、普通和分片 MP4](docs/formats/truehd.md#文件工具与容器)支持跨包重组。宿主可通过 [C 和 Python](docs/HOST_API.md#truehd-宿主分段供给) 逐块送入 DASH 媒体段。第四呈现支持 [48、96 kHz 源信号](docs/formats/truehd.md#第四呈现的源信号)及[扬声器渲染](docs/HOST_API.md#truehd-扬声器时钟)，两档输入均可经 7.1.4 渲染为 [48 kHz 双耳输出](docs/formats/truehd.md#耳机输出) |
 | [DTS / DTS-HD](docs/formats/dts.md) | Core、ES、96/24、Express、HRA、MA、[XLL Lo/Ro 下混](docs/formats/dts.md#xll-主声道-loro-下混)、多节目选择与[多资产混音](docs/formats/dts.md#exss-0-多资产混音)，含双频带 [XLL 替换组](docs/formats/dts.md#xll-替换声道集)和 MOV 重复、倒序及重叠剪辑。CLI 支持[附加独立节目](docs/formats/dts.md#附加独立节目)和 DTS-HD [分支播放](docs/formats/dts.md#分支播放)。Full 和 Read 默认启用原生解码器 |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 声道床、点对象、Ambisonics、交互控制及随机访问。[PSR](docs/formats/dts-uhd-objects.md#近场与扩散) 支持 5.1、7.1、5.1.4 和 7.1.4 |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | `--with-dts-ace` 启用实验性声道混合解码，支持独立 LFE 流。多对立体声的声道归属仍需核对 |
 | [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道、[多子流的声床、ISF 与动态对象](docs/formats/ac4.md#多子流直接对象)、[单路 LFE](docs/formats/ac4.md#直接对象的独立-lfe) 和[同床双低频](docs/formats/ac4.md#直接声床中的双低频)。CLI 支持[混合主节目与解说](docs/formats/ac4.md#主节目与解说混合)，C 和 Python 通过 `libooa_io`（文件 ABI 1.2 起）调用。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md)，可分别绑定下混与上混的[声床、ISF 和动态对象](docs/formats/ac4-ajoc.md#信号身份)。两种入口均可读取[分布床](docs/formats/ac4-oamd.md#分布床) |
-| [MPEG-H](docs/formats/mpegh-main.md) | 48 kHz LC 频域解码、[灵活声床](docs/formats/mpegh-main.md#灵活声床)、[22.2 预设与显式声道顺序](docs/formats/mpegh-main.md#声道组和扬声器顺序)、[被动下混](docs/formats/mpegh-main.md#声床下混矩阵)、[带动态优先级的对象](docs/formats/mpegh-main.md#低延迟对象元数据)和 HOA。主节目与[提示音](docs/formats/mpegh-earcon.md)可分别导出。检查器可跨帧提取 [OAM 和 HOA 原始载荷](docs/formats/mpegh.md#oam-与-hoa-原始载荷)。相依长窗的[频域预测](docs/formats/mpegh-main.md#频域预测)需本地系数表，[空间预测](docs/formats/mpegh-main.md#全带空间预测)需方向表 |
-| [ADM / BW64 / S-ADM](docs/formats/adm-bw64.md) | 节目选择、对象与扬声器绑定、矩阵、HOA、分段和逐帧更新。C++ SDK 支持 [S-ADM 离线分片重排与 PCM 对齐](docs/formats/adm-bw64.md#离线接收) |
-| [IAMF / OAR](docs/formats/iamf-oar.md) | 从原始流或 MP4 选择混音呈现，交付元素 PCM、扬声器或双耳输出。支持[单层扩展码 0–19](docs/formats/iamf-oar.md#扩展扬声器布局) |
+| [MPEG-H](docs/formats/mpegh-main.md) | 48 kHz LC 频域解码、[灵活声床](docs/formats/mpegh-main.md#灵活声床)、[22.2 预设与显式声道顺序](docs/formats/mpegh-main.md#声道组和扬声器顺序)、[被动下混](docs/formats/mpegh-main.md#声床下混矩阵)、[带动态优先级的对象](docs/formats/mpegh-main.md#低延迟对象元数据)和 HOA。[提示音](docs/formats/mpegh-earcon.md)可单独导出或按节目和电影时间轴对齐。检查器可跨帧提取 [OAM 和 HOA 原始载荷](docs/formats/mpegh.md#oam-与-hoa-原始载荷)。相依长窗的[频域预测](docs/formats/mpegh-main.md#频域预测)需本地系数表，[空间预测](docs/formats/mpegh-main.md#全带空间预测)需方向表 |
+| [ADM / BW64 / S-ADM](docs/formats/adm-bw64.md) | 节目选择、对象与扬声器绑定、矩阵、HOA、分段和逐帧更新。C++ SDK 支持 [S-ADM 分片重排与双锚点时钟校准](docs/formats/adm-bw64.md#离线接收) |
+| [IAMF / OAR](docs/formats/iamf-oar.md) | 从原始流或 MP4 选择混音呈现，交付元素 PCM、扬声器或双耳输出。文件渲染可[跨样本项切换输入布局和帧长](docs/formats/iamf-oar.md#样本项切换)。支持[单层扩展码 0–19](docs/formats/iamf-oar.md#扩展扬声器布局) |
 
 ## 码流与传输
 

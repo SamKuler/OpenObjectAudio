@@ -27,6 +27,8 @@ PYTHONPATH=/path/to/sdk/share/OpenObjectAudio/python \
 
 ## 本地文件
 
+`library.capability_report()["joc_phase_rates"]` 列出[JOC 配置 3、4 的输入采样率](HOST_API.md#joc-环绕相位)，单位为 Hz。含 JOC 的 1.116 核心返回 `[32000, 44100, 48000]`，旧核心返回 `[48000]`。缺少重构后端时返回空列表。
+
 使用 [`Library.probe`、`Library.open` 与 `Library.render_file`](FILE_IO.md) 读取 E-AC-3/JOC 与 TrueHD 文件。TrueHD 支持 `index_path` 及 `audio.stats`。首次访问文件功能或 `library.io_abi` 时，封装从核心库所在目录加载 `libooa_io`，缺少该组件时抛出 `FileNotFoundError`。
 
 文件 ABI 1.4 起，`open()` 和 `render_file()` 可为 TrueHD 第四呈现指定 `native_rates`、`evolution_clock` 和 `assume_au_offset`，含义见 [TrueHD 解码与渲染](#truehd-解码与渲染)。默认沿用 48 kHz。96 kHz 扬声器输出还需核心 ABI 1.111 的 `truehd_speaker_rates` 包含 `96000`。文件中的采样位置和导出帧数按实际输出采样率计算。

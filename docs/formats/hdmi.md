@@ -25,7 +25,7 @@ build/ooa hdmi --inspect chunks.iec
 
 检查器逐段核对控制字节、分片顺序、长度与补零。FEFE 每段另验[块索引、六个零字节、块标识和分片长度](../TRANSPORT_API.md#块头与周期容量)，要求块长等于 Pd 减 12。重组后按帧目录核对 AU 边界、时钟和序列总时长。仅完整序列计入有效周期。两种映射均限离线检查，[软件接收测试](../TRANSPORT_API.md#dts-uhd-的-iec-软件接收)中的分片提取结果只适用于受测扫描器。WASAPI 和 Core Audio 的设备格式映射仍待验证。
 
-`source_rate_hz` 和 `source_channels` 描述压缩节目的采样率与声道数。AC-3、单一独立子流的 E-AC-3 及无扩展的常规 DTS Core 可核对两项。DTS Core 使用 [ETSI TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 和 LFF。DTS-UHD、TrueHD、含多个子流的 E-AC-3 及 XCH、XXCH 只核对采样率。需要选择资产、解析扩展或全流数值不一致的字段为 `null`。
+`source_rate_hz` 和 `source_channels` 描述压缩节目的采样率与声道数。AC-3、[单节目且声道映射稳定的 E-AC-3](../TRANSPORT_API.md#e-ac-3-节目声道数) 及无扩展的常规 DTS Core 可核对两项。DTS Core 使用 [ETSI TS 102 114 表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 和 LFF。DTS-UHD、TrueHD、多节目或声道映射有歧义的 E-AC-3 及 XCH、XXCH 只核对采样率。需要选择资产、解析扩展或全流数值不一致的字段为 `null`。
 
 ## 接收端 EDID
 

@@ -52,6 +52,12 @@ cmake --install build --config Release --component stream-tools --prefix /path/t
 
 `pc` 和 `pd` 分别是原始 burst-info 与 length-code。AC-3 和 DTS Core 的 `pd` 按位计，其余格式按字节计。DTS-HD 的 `pd` 包含包装头及 16 字节对齐填充。DTS-UHD 的 `pd` 包含控制字节、可选块头和本段数据。八字节 IEC 前导始终排除在 `pd` 之外。交付整个周期时使用 `byte_count`。
 
+## E-AC-3 节目声道数
+
+`source_channels` 按单个节目的声道位置并集计数。附属子流替换同一位置，补充新的位置。多节目、附属子流之间争用位置、同一附属子流切换映射、双单声道组合有歧义或结果超过 16 路时，声道数为零，表示未知。[HDMI 格式检查](formats/hdmi.md)按已知字段核对设备描述符。声道数与 JOC 对象数分别计算。
+
+封装器核对每帧 BSI 的边界、声道位图及转换帧的长度码。[通用附加信息](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=37)可占 1 至 64 字节，载波原样传递。[Type A 的复杂度字节](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=68)由原生解码器检查。
+
 ## 提取兼容 Core
 
 宿主以最低次版本 4 协商函数表，调用 `create_dts_compatible(presentation, &handle)`。节目编号从零开始，范围为 0 至 7，创建后固定。每次 `push` 提交一个完整 DTS AU。独立 Core 使用节目 0。DTS-HD 按 [TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=101) 读取节目的兼容 Core 声明。节目表取自 AU 内编号最高的子流目录，与解码入口的[跨子流节目](formats/dts.md#跨子流节目)规则一致。兼容 Core 链接和活动掩码使用逻辑资产 ID，即子流编号乘 8 加本地 ID，Core 因此可以位于 ExSS 0 至 3 中的任一子流。子流之间允许 1 至 3 个对齐零字节。资产在相邻 AU 中交换物理顺序时，选择跟随节目。提取时校验各层目录与所选资产的组件头，其他资产的载荷损坏不影响提取。某层省略静态字段时，沿用同一句柄上该子流最近一次的声明，规则见[省略静态字段](formats/dts.md#省略静态字段)。reset 清除这些声明，之后须从各层都带静态目录的 AU 开始。
