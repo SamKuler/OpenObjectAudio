@@ -10,7 +10,7 @@ from fixtures import mpegh_bed, mpegh_downmix as dmx, mpegh_explicit, mpegh_sepa
 from fixtures import mpegh_oam as oam
 from fixtures.mpegh_fd import align, reference
 from fixtures.mpegh_history import HISTORY
-from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, mix
+from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, SEVEN_ONE_FOUR, mix
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -368,6 +368,41 @@ class MpeghHost(unittest.TestCase):
         self.assertEqual((trimmed.epoch, trimmed.trim_start, tail.start_sample), (1, 96, N - 96))
         self.assertEqual(trimmed.pcm, first.pcm[96*2:])
         self.assertEqual(tail.pcm, second.pcm)
+
+    def test_downmixed_bed_scene(self):
+        capabilities = library.capabilities()
+        if not capabilities.get('mpegh_fd_bed_downmix') or not capabilities['scene_render']:
+            self.skipTest('requires coded bed downmix and scene rendering')
+        # Right-first mirror pair at ±31°, angular LFE, two rear height
+        # pairs. The target uses ±30° fronts and a single ±135° rear height pair.
+        layout = mpegh_explicit.flexible(((-31, 6), True), (2, False), ((0, -15, True), False),
+                                         (8, True), (13, True), (17, True), (20, True), (30, True), precise=True)
+        src = (1, 0, *SEVEN_ONE_FOUR[2:], 30, 31)
+        gains = {(i, i): 0 for i in range(2, 12)}
+        gains.update({(0, 1): 0, (1, 0): 0, (12, 10): -6, (13, 11): -6})
+        bits = dmx.matrix(src, gains, outputs=SEVEN_ONE_FOUR)
+        ext = dmx.extensions((1, dmx.downmix_config([(7, 1, 19, [([0], bits)])])))
+        cfg = mpegh_explicit.config(src, layout=layout, extensions=ext)
+        with library.mpegh_reader(bed=True, downmix_layout=19, input_mode='access_unit', raw_config=cfg) as reader:
+            blocks = list(reader.decode(mpegh_explicit.au(src, i) for i in range(2)))
+        self.assertEqual(len(blocks), 2)
+        expected = iter(mpegh_explicit.reference(src))
+        attenuation = 10 ** (-6 / 20)
+        with library.renderer('7.1.4', sample_rate=RATE) as renderer:
+            for block in blocks:
+                scene = block.scene()
+                self.assertEqual(block.cicp_speakers, SEVEN_ONE_FOUR)
+                self.assertEqual(scene.elements[0].speakers[0].position, (30, 0, 1.))
+                self.assertEqual(scene.elements[0].speakers[10].position, (135, 35, 1.))
+                out = renderer.process(scene)
+                self.assertEqual((out.start_sample, out.sample_count, out.delay_samples), (block.start_sample, N, 0))
+                for n in range(N):
+                    x = next(expected)
+                    # Renderer ports put sides before rears.
+                    row = (x[1], x[0], *x[2:4], *x[6:8], *x[4:6], *x[8:10],
+                           x[10] + x[12] * attenuation, x[11] + x[13] * attenuation)
+                    for ch, value in enumerate(row):
+                        self.assertAlmostEqual(out.planes[ch][n], value, delta=2e-8)
 
     def test_bed_trim_and_layout_reset(self):
         if library.abi < (1, 70):

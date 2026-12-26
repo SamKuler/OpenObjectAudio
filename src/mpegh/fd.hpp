@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cpe.hpp"
+#include "downmix.hpp"
 #include "hoa.hpp"
 #include "interaction.hpp"
 #include "oam.hpp"
@@ -10,8 +11,6 @@
 #include <cstdint>
 
 namespace ooa::mpegh {
-
-struct BedSpeaker;
 
 struct FdResult {
     std::string_view error{};
@@ -46,7 +45,7 @@ public:
     [[nodiscard]] unsigned cicp_layout() const noexcept { return layout_; }
     // Applied downmix: its ID, the source layout and the input-major gains.
     [[nodiscard]] std::optional<unsigned> downmix_id() const noexcept { return downmix_id_; }
-    [[nodiscard]] std::span<const std::uint32_t> downmix_sources() const noexcept { return sources_; }
+    [[nodiscard]] std::span<const BedSpeaker> downmix_sources() const noexcept { return sources_; }
     [[nodiscard]] std::span<const float> downmix_gains() const noexcept { return gains_; }
     [[nodiscard]] std::span<const std::uint32_t> cicp_speakers() const noexcept { return indices_; }
     [[nodiscard]] std::span<const SpeakerRole> speakers() const noexcept { return speakers_; }
@@ -64,14 +63,13 @@ public:
 
 private:
     std::string_view set_config(Bytes bytes, const MpeghEvent&);
-    std::string_view set_downmix(Bytes bytes, const MpeghConfig&, std::vector<std::uint32_t>& indices,
-                                 std::vector<BedSpeaker>& bed);
+    std::string_view set_downmix(Bytes bytes, const MpeghConfig&, std::vector<BedSpeaker>& bed);
     FdResult frame(Bytes bytes, const MpeghEvent&);
     MpeghStream stream_;
     Mode mode_;
     std::optional<InteractionOptions> mae_;
     std::optional<unsigned> downmix_layout_, downmix_id_;
-    std::vector<std::uint32_t> sources_;
+    std::vector<BedSpeaker> sources_;
     std::vector<float> gains_, mixed_;
     bool awaiting_scene_{};
     unsigned profile_level_{};

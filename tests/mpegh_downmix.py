@@ -103,7 +103,7 @@ class Downmix(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout)
         self.assertIn(message, result.stderr.decode())
 
-    def check(self, data, matrix, sources, rows, *options, downmix_id=9, target=2):
+    def check(self, data, matrix, sources, rows, *options, downmix_id=9, target=2, positions=None):
         info, pcm = self.decode(data, '--downmix-layout', str(target), *options)
         channels = len(OUTPUTS[target])
         names = LAYOUTS[target] if target in LAYOUTS else explicit.PRESETS[target][1]
@@ -112,6 +112,7 @@ class Downmix(unittest.TestCase):
                       downmix_id=downmix_id, downmix_source_speakers=list(sources),
                       frames=len(rows))
         self.assertEqual({k: info[k] for k in fields}, fields)
+        self.assertEqual(info.get('downmix_source_positions'), positions)
         self.assertEqual([len(row) for row in info['downmix_matrix']], [channels] * len(sources))
         for got, want in zip(info['downmix_matrix'], matrix):
             for g, w in zip(got, want):
@@ -246,6 +247,39 @@ class Downmix(unittest.TestCase):
         cfg = explicit.config(src, layout=layout, extensions=ext)
         data = mhas(cfg, [explicit.au(src, i) for i in range(2)])
         self.check(data, dmx.linear(gains, src), src, explicit.reference(src))
+
+    def test_flexible_matrix_geometry(self):
+        # A right-first pair, two unpaired speakers, LFE and centre. Encode
+        # with a known layout of the same compact shape. The two single
+        # speakers share opposite azimuths but differ in elevation.
+        src = (1, 0, 17, 21, 3, 2)
+        gains = {(0, 1): -1, (1, 0): -1, (2, 0): -2, (2, 1): -5, (3, 0): -3, (3, 1): -4,
+                 (4, 0): -6, (4, 1): -6, (5, 0): 0, (5, 1): 0}
+        bits = dmx.matrix(src, gains, full_single=True, lfe_only=False)
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 2, [([0], bits)])])))
+        aus = [explicit.au(src, i) for i in range(2)]
+        for az, precise in ((35, False), (31, True)):
+            layout = explicit.flexible(((-az, 5), True), ((az, 30), False), ((-az, 35), False),
+                                       ((0, -15, True), False), (2, False), precise=precise)
+            cfg = explicit.config(src, layout=layout, extensions=ext)
+            positions = [dict(azimuth=a, elevation=e, lfe=e == -15)
+                         for a, e in ((-az, 5), (az, 5), (az, 30), (-az, 35), (0, -15))] + [None]
+            data = mhas(cfg, aus)
+            self.check(data, dmx.linear(gains, src), [None] * 5 + [2], explicit.reference(src), positions=positions)
+            self.reject(data, 'loudspeaker assignment')
+
+    def test_two_rear_heights_per_side(self):
+        # CICP 20 and 30 both use Tbl for delivery. Matrix rows identify
+        # them independently at +135 and +110 degrees.
+        src = (20, 21, 30, 31)
+        gains = {(0, 0): 0, (1, 1): 0, (2, 0): -6, (3, 1): -6}
+        bits = dmx.matrix(src, gains)
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 2, [([0], bits)])])))
+        aus = [explicit.au(src, i) for i in range(2)]
+        cfg = explicit.config(src, group=explicit.flexible((20, True), ((110, 35), True)), extensions=ext)
+        self.check(mhas(cfg, aus), dmx.linear(gains, src), src, explicit.reference(src))
+        repeated = explicit.config((20, 21, 20, 21), extensions=ext)
+        self.reject(mhas(repeated, aus), 'repeated source speaker', '--downmix-layout', '2')
 
     def test_explicit_speaker_order(self):
         # The compact view follows the coded speaker list, so rows follow PCM order.

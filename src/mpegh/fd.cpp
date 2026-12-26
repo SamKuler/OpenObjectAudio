@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fd.hpp"
 
-#include "downmix.hpp"
-
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
 #include <ooa_mpegh_hoa_nodes.hpp>
 #endif
@@ -34,24 +32,6 @@ constexpr BedSpeaker bed_speakers[]{
     {41, 150, 0, rear_left},       {42, -150, 0, rear_right},
 };
 
-std::vector<std::uint32_t> flexible_indices(const MpeghLayout& layout) {
-    std::vector<std::uint32_t> indices;
-    indices.reserve(layout.speaker_count);
-    for (const auto& p : layout.positions) {
-        const auto speaker = std::ranges::find_if(bed_speakers, [&](const BedSpeaker& s) {
-            if (p.cicp) return s.index == *p.cicp;
-            return !p.lfe && s.role != lfe && s.azimuth == p.azimuth && s.elevation == p.elevation;
-        });
-        if (speaker == std::end(bed_speakers)) return {};
-        indices.push_back(speaker->index);
-        // Each supported lateral pair has consecutive CICP indices, left
-        // then right. The bitstream places the described side first.
-        if (p.symmetric)
-            indices.push_back(speaker->azimuth > 0 ? speaker->index + 1 : speaker->index - 1);
-    }
-    return indices;
-}
-
 // Table 184 expands a layout number into the same PCM order as a speaker list.
 std::vector<std::uint32_t> cicp_indices(unsigned cicp) {
     switch (cicp) {
@@ -75,21 +55,42 @@ std::vector<std::uint32_t> cicp_indices(unsigned cicp) {
     }
 }
 
-std::vector<std::uint32_t> speaker_indices(const MpeghLayout& layout) {
-    if (layout.type == 1) return {layout.speakers.begin(), layout.speakers.end()};
-    if (layout.type == 2) return flexible_indices(layout);
-    return cicp_indices(layout.cicp.value_or(0));
-}
-
 std::vector<BedSpeaker> resolve_bed(std::span<const std::uint32_t> indices) {
     std::vector<BedSpeaker> bed;
     bed.reserve(indices.size());
     for (auto id : indices) {
         const auto speaker = std::ranges::find(bed_speakers, id, &BedSpeaker::index);
-        if (speaker == std::end(bed_speakers) ||
-            std::ranges::find(bed, speaker->role, &BedSpeaker::role) != bed.end())
-            return {};
+        if (speaker == std::end(bed_speakers)) return {};
         bed.push_back(*speaker);
+    }
+    return bed;
+}
+
+BedSpeaker angular_speaker(int azimuth, int elevation, bool low_frequency) {
+    if (!low_frequency) {
+        for (const auto& s : bed_speakers)
+            if (s.role != lfe && s.azimuth == azimuth && s.elevation == elevation) return s;
+    }
+    return {std::nullopt, azimuth, elevation, low_frequency ? lfe : custom};
+}
+
+std::vector<BedSpeaker> resolve_bed(const MpeghLayout& layout) {
+    if (layout.type == 1) return resolve_bed(layout.speakers);
+    if (layout.type != 2) return resolve_bed(cicp_indices(layout.cicp.value_or(0)));
+    std::vector<BedSpeaker> bed;
+    bed.reserve(layout.speaker_count);
+    for (const auto& p : layout.positions) {
+        if (p.cicp) {
+            const auto s = std::ranges::find(bed_speakers, p.cicp, &BedSpeaker::index);
+            if (s == std::end(bed_speakers)) return {};
+            bed.push_back(*s);
+        } else {
+            bed.push_back(angular_speaker(p.azimuth, p.elevation, p.lfe));
+        }
+        if (p.symmetric) {
+            const auto& s = bed.back();
+            bed.push_back(angular_speaker(-s.azimuth, s.elevation, s.role == lfe));
+        }
     }
     return bed;
 }
@@ -124,11 +125,17 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 
     const auto& group_layout = c.groups.front().layout;
     const auto& source = group_layout ? *group_layout : c.reference_layout;
-    auto indices = has_bed ? speaker_indices(source) : std::vector<std::uint32_t>{};
-    if (indices.size() != bed_count || (!objects && group_layout && speaker_indices(c.reference_layout) != indices))
+    auto bed = has_bed ? resolve_bed(source) : std::vector<BedSpeaker>{};
+    if (bed.size() != bed_count || (!objects && group_layout && resolve_bed(c.reference_layout) != bed))
         return "unsupported MPEG-H speaker layout";
-    auto bed = resolve_bed(indices);
-    if (bed.size() != indices.size()) return "unsupported MPEG-H loudspeaker assignment";
+    // A coded matrix addresses source slots by geometry. Only a bed
+    // delivered directly needs a unique named role for every channel.
+    for (auto i = bed.begin(); i != bed.end(); ++i) {
+        if (downmix_layout_) {
+            if (std::find(bed.begin(), i, *i) != i) return "unsupported MPEG-H repeated source speaker";
+        } else if (!i->index || std::ranges::find(bed.begin(), i, i->role, &BedSpeaker::role) != i)
+            return "unsupported MPEG-H loudspeaker assignment";
+    }
     const bool preroll = !c.element_extensions.empty() && c.element_extensions.front() == 3;
     // A bed may carry downmix instructions that the decoder only needs
     // when a target layout was requested. Repeats were rejected on parsing.
@@ -205,10 +212,11 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
             return "unsupported MPEG-H HOA order for first-order reader";
     }
     if (downmix_layout_) {
-        if (auto error = set_downmix(bytes, c, indices, bed); !error.empty()) return error;
+        if (auto error = set_downmix(bytes, c, bed); !error.empty()) return error;
     }
     core_.emplace(std::move(plan), c.element_lengths, std::move(trailing_fills));
-    indices_ = std::move(indices);
+    indices_.resize(bed.size());
+    std::ranges::transform(bed, indices_.begin(), [](const auto& s) { return *s.index; });
     speakers_.resize(bed.size());
     std::ranges::transform(bed, speakers_.begin(), &BedSpeaker::role);
     const auto& layout = objects ? source : c.reference_layout;
@@ -227,13 +235,12 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 
 // Passive matrices without equalizers act on the decoded channel group
 // as plain gains. The PCM keeps the core clock with no filterbank delay.
-std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::vector<std::uint32_t>& indices,
-                                        std::vector<BedSpeaker>& bed) {
+std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::vector<BedSpeaker>& bed) {
     if (mode_ != Mode::bed)
         return "unsupported MPEG-H downmix for this programme";
     if (mae_) return "unsupported MPEG-H downmix with interaction";
-    auto output_indices = cicp_indices(*downmix_layout_);
-    if (output_indices.empty() || output_indices.size() >= indices.size())
+    auto output = resolve_bed(cicp_indices(*downmix_layout_));
+    if (output.empty() || output.size() >= bed.size())
         return "unsupported MPEG-H downmix layout pair";
     if (!c.downmix) return "unsupported MPEG-H downmix without downmix configuration";
     const auto& config = *c.downmix;
@@ -257,14 +264,12 @@ std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::
     const auto& matrix = target->matrices.front();
     const auto& group = c.groups.front();
     const auto& source = group.layout ? *group.layout : c.reference_layout;
-    auto output = resolve_bed(output_indices);
     const auto range = BitReader::from_range({bytes, matrix.bit_offset, matrix.bits});
     if (!range) return "truncated MPEG-H downmix matrix";
     if (auto error = decode_downmix_matrix(*range, {source.cicp.value_or(0), bed}, {target->cicp, output}, gains_);
         !error.empty()) return error;
     downmix_id_ = target->id;
-    sources_ = std::move(indices);
-    indices = std::move(output_indices);
+    sources_ = std::move(bed);
     bed = std::move(output);
     return {};
 }

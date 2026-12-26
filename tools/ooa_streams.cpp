@@ -1839,7 +1839,20 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
         const auto gains = decoder.downmix_gains();
         const auto outputs = gains.size() / sources.size();
         summary << R"(,"downmix_id":)" << *id << R"(,"downmix_source_speakers":[)";
-        for (std::size_t i = 0; i < sources.size(); ++i) summary << (i ? "," : "") << sources[i];
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            const auto index = sources[i].index;
+            summary << (i ? "," : "") << (index ? std::to_string(*index) : "null");
+        }
+        if (std::ranges::any_of(sources, [](const auto& s) { return !s.index; })) {
+            summary << R"(],"downmix_source_positions":[)";
+            for (std::size_t i = 0; i < sources.size(); ++i) {
+                const auto& s = sources[i];
+                if (i) summary << ',';
+                if (s.index) summary << "null";
+                else summary << R"({"azimuth":)" << s.azimuth << R"(,"elevation":)" << s.elevation
+                             << R"(,"lfe":)" << (s.role == SpeakerRole::lfe ? "true" : "false") << '}';
+            }
+        }
         summary << R"(],"downmix_matrix":[)";
         const auto precision = summary.precision(9);
         for (std::size_t i = 0; i < sources.size(); ++i) {

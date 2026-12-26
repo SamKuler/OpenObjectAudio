@@ -4,6 +4,7 @@
 #include <ooa/bit_reader.hpp>
 #include <ooa/speaker_layout.hpp>
 
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -13,9 +14,10 @@ namespace ooa::mpegh {
 // Nominal direction in degrees (azimuth positive to the left). A role
 // can correspond to several distinct CICP loudspeaker indices.
 struct BedSpeaker {
-    unsigned index;
+    std::optional<unsigned> index; // Absent for an angle without a nominal CICP speaker.
     int azimuth, elevation;
     SpeakerRole role;
+    bool operator==(const BedSpeaker&) const = default;
 };
 
 struct DownmixLayout {

@@ -275,9 +275,9 @@ ABI 1.70 的 `OOA_CAP_MPEGH_FD_BED` 对应单个声道组。C 宿主以 `OOA_MPE
 | CICP 17、18 | 在 6 后附加 Tfl Tfr Tfc Tbl Tbr TC。18 在 Ls Rs 后插入 Lb Rb |
 | CICP 19 | L R C LFE Lb Rb Lss Rss Tfl Tfr Tbl Tbr |
 | 显式列表（类型 1） | 逐路保留扬声器索引，`cicp_layout=0`。例如[自写 9.1.6](../../tests/fixtures/mpegh_explicit.py)的索引依次为 0、1、2、3、8、9、13、14、15、16、17、18、20、21、23、24 |
-| [灵活布局（类型 2）](#灵活声床) | 逐项展开扬声器和镜像对，按展开顺序交付精确匹配的 CICP 扬声器索引 |
+| [灵活布局（类型 2）](#灵活声床) | 原样输出时按展开顺序交付精确匹配的 CICP 扬声器索引。选取被动矩阵时按源角度展开，输出目标布局 |
 
-布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。显式列表支持索引 0–5、8–10、13–25、30、31、41、42，要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
+布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。显式列表支持索引 0–5、8–10、13–25、30、31、41、42，原样输出时要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
 
 [配置解析](../../src/mpegh/stream.cpp)保留每个元素的类型和移位。按编码顺序从未占用位置中分配信号。声道对的第二路可跳过 `shiftChannel1 + 1` 个空位。每路独立维护频谱和重叠历史，直至最后一个元素和末尾填充通过检查再一起合成。专用 LFE 仅用长窗，直接从全局增益开始，省略核心类型和 TNS 存在位。低频扬声器还可由 SCE 提供，见 [ISO/IEC 23008-9:2023](https://www.iso.org/standard/86274.html) 表 16、17 的 C6、C100 和[参考语法](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/FDK_tools_rom.cpp#L1118-L1137)。当前要求专用 LFE 落在低频位置、CPE 的两路均为全频。其他编码工具和额外配置扩展需关闭。
 
@@ -287,9 +287,10 @@ ABI 1.70 的 `OOA_CAP_MPEGH_FD_BED` 对应单个声道组。C 宿主以 `OOA_MPE
 
 [类型 2 布局](mpegh.md#配置与信号组)可混用 CICP 扬声器索引和角度描述，见 [ISO/IEC 23008-9:2023 §5.2.4–6](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=16)。[FD 解码器](../../src/mpegh/fd.cpp)按下列规则展开声床。
 
-- 索引沿用类型 1 的支持范围。全频角度按 1° 或 5° 精度解码，方位与仰角须同时等于[扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts#loudspeaker-geometry-table)中的标称值。普通角度匹配固定扬声器，屏幕专用索引保留在检查器。LFE1 使用显式索引 3，角度描述的 LFE 返回 `OOA_UNSUPPORTED`。
-- 镜像标志在当前声道之后添加方位相反、仰角相同的一路。例如 (−110°, 35°) 加镜像按 31、30 交付。各路 OOA 角色须互异。角度偏离标称值或角色重复时返回 `OOA_UNSUPPORTED`。
-- 仅含一个声道组的节目按参考布局报告 `cicp_layout`。声道组有独立布局时，两者展开后的索引及顺序须相同。含对象的节目按声床自身布局报告，前 B 路为展开后的声床，对象从槽 B 开始。类型 2 的布局编号为 0，`cicp_speakers` 提供逐路索引。布局在配置时确定，[MAE 位置偏移](#对象位置和下混条件)仍限动态对象。
+- 索引沿用类型 1 的支持范围。角度按 1° 或 5° 精度解码，方位正值向左，仰角正值向上。镜像标志在当前声道之后添加方位相反、仰角相同、低频属性相同的一路。例如 (−110°, 35°) 加镜像按 31、30 展开。
+- 原样交付要求各路 OOA 角色互异。全频声道的方位与仰角须同时匹配[扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts#loudspeaker-geometry-table)中的标称值。LFE1 使用显式索引 3。角度偏离标称值、以角度描述 LFE 或角色重复时返回 `OOA_UNSUPPORTED`。屏幕专用索引保留在检查器。
+- 选择[被动矩阵](#声床下混矩阵)时，矩阵按展开后的源顺序使用实际角度和低频属性，允许非标角度、以角度描述的 LFE 和同一角色下的不同方向。每个源扬声器只占一路。例如 20、30 可以各自用不同的增益送往同一目标。此时 `cicp_layout`、`cicp_speakers` 和 `block.scene()` 均描述目标声床。
+- 仅含一个声道组的节目要求参考布局和独立组布局展开后位置及顺序相同。原样交付时按参考布局报告 `cicp_layout`。含对象的节目按声床自身布局报告，前 B 路为展开后的声床，对象从槽 B 开始。类型 2 原样交付的布局编号为 0。声床位置在配置时确定，[MAE 位置偏移](#对象位置和下混条件)仍限动态对象。
 
 ## 声床下混矩阵
 
@@ -328,11 +329,15 @@ ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-la
 
 目标布局须匹配唯一的编码矩阵。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、同一组有多个矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
 
-输出摘要中，`downmix_id` 标识所选矩阵，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引，`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出线性增益。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。宿主可通过 [C ABI 1.108](../HOST_API.md) 的 `OOA_MPEGH_FD_BED_DOWNMIX` 或 Python 的 `library.mpegh_reader(bed=True, downmix_layout=2)` 选择目标。矩阵明细由文件工具报告。
+文件工具的输出摘要中，`downmix_id` 标识所选矩阵，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引。源角度没有对应索引时，该项为 `null`，摘要同时给出等长的 `downmix_source_positions`。其中角度项含 `azimuth`、`elevation`（度）和 `lfe`（布尔值），已有索引的项为 `null`。`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出线性增益。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。
+
+宿主可通过 [C ABI 1.108](../HOST_API.md) 的 `OOA_MPEGH_FD_BED_DOWNMIX` 或 Python 的 `library.mpegh_reader(bed=True, downmix_layout=2)` 选择目标。矩阵明细由文件工具报告。Python 的 `block.scene()` 将目标方向绑定为 `DirectSpeakers`。同名输出按角色直送，例如 CICP 19 的后方对在侧方对之前，7.1.4 渲染器按侧方、后方顺序交付。
 
 ### 矩阵与 PCM 对照
 
 [自动测试](../../tests/mpegh_downmix.py)使用[自写配置](../../tests/fixtures/mpegh_downmix.py)和余弦声床。5.1 到立体声覆盖 −3 dB 折叠、交叉馈送、+2 dB、四分之一 dB 步长和 LFE 路由。7.1.4 可在同一码流中选单声道或 7.1，后者从 PCM 反求的 12×8 项增益与目标逐项相差小于 10⁻⁴。普通及分片 MP4 的 `mhm1`、`mha1` 另覆盖 5.1 到立体声和 7.1 到 5.1 的逐帧裁剪、AudioPreRoll、跨帧剪辑、空编辑及片段重复。
+
+灵活布局测试在 1°、5° 两种精度下分别核对先右后左的镜像对、方位相反而仰角不同的两路独立信号和角度 LFE。[宿主渲染回归](../../tests/mpegh_host.py)将 14 路声床混到 CICP 19。前置对从 ±31° 映射到 ±30°，后上方 ±110° 的信号衰减 6 dB 后与 ±135° 的信号相加。两帧共 24,576 个 7.1.4 输出值逐样本对照直接余弦合成与手算路由。
 
 另用两份参考实现的矩阵解码函数逐项核对。16 种预设中有 114 种源声道数大于目标声道数的有序组合，每种用两套编码各测一次。源和目标通道从零计，$(i+2j)\bmod 5=0$ 时静音，其余路径取 $-((7i+3j+2ij+5)\bmod 48)/4$ dB。增益范围 −12 到 0 dB，关闭对称、可分离和 LFE 隔离。稀疏编码的游程与增益参数分别取 1、3。另测[显式 9.1.6](../../tests/fixtures/mpegh_explicit.py)到 CICP 18，以及三种模板各自开启和关闭 LFE 隔离的情形。隔离时仅保留同为低频或同为全频的路径。
 
