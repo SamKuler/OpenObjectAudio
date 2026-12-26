@@ -241,8 +241,16 @@ struct PowerSum {
             // registers and omit zero inputs outside the face.
             const auto add = [&, this](const auto& slots) {
                 std::array<T, 9> gains;
-                for (unsigned i = 0; i < gains.size(); ++i) gains[i] = local[slots[i]];
-                this->integrate(fold51(gains), weight, pcm_plane);
+                std::array<double, 9> selected;
+                for (unsigned i = 0; i < gains.size(); ++i) {
+                    gains[i] = local[slots[i]];
+                    selected[i] = slots[i] != N;
+                }
+                // Fold coefficients are nonnegative. The support of each
+                // constant face is the fold of its vertex indicators.
+                const auto support = fold51(selected);
+                this->integrate(fold51(gains), weight, pcm_plane,
+                                [&](unsigned i) { return support[i] != 0; });
             };
             const auto per_face = [&]<std::size_t... I>(std::index_sequence<I...>) {
                 OOA_PSR_INLINE_CALL ((hull51.triangles[I].sole_triangle == (N == 3) && index == I
