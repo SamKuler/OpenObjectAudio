@@ -220,7 +220,19 @@ struct CapGrid {
                     if (restart)
                         std::transform(rays.begin(), rays.end(), cursor,
                                        [layout](Ray<T> ray) { return seed_ray(layout, ray); });
-                    for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
+                    if constexpr (requires { visit.try_pair(rays[0], rays[1], share, cursor); }) {
+                        // After a miss, the next bearing may still pair with its successor.
+                        for (unsigned j = 0; j < rays.size();) {
+                            if (j + 1 < rays.size() && visit.try_pair(rays[j], rays[j + 1], share, cursor)) {
+                                j += 2;
+                                cursor += 2;
+                            } else {
+                                OOA_PSR_INLINE_CALL visit(rays[j++], share, cursor++);
+                            }
+                        }
+                    } else {
+                        for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
+                    }
                     continue;
                 }
 #endif
@@ -432,6 +444,90 @@ struct Accumulator : PowerSum<double> {
         else accumulate(psr_51_raw(p, hint));
     }
 };
+
+#ifdef OOA_PSR_QUAD
+// Each virtual side feeds four or five of the seven equatorial speakers.
+// Keep them in normalization order. Unused trailing slots contribute zero.
+struct SideMix {
+    static constexpr unsigned width = [] {
+        unsigned result = 0;
+        for (const auto& arc : virtual7.arcs) {
+            unsigned count = 0;
+            for (unsigned i = 0; i < equator7.size(); ++i) count += virtual7.contributes(arc, i);
+            result = std::max(result, count);
+        }
+        return result;
+    }();
+    struct Channel { double left, right, fold_left, fold_right; };
+    std::array<Channel, width> channels{};
+    std::array<unsigned, width> planes{};
+};
+
+using SideTable = std::array<SideMix, equator7.size()>;
+alignas(std::bit_ceil(sizeof(SideTable))) inline const auto side_table = [] {
+    SideTable table{};
+    for (unsigned i = 0; i < table.size(); ++i) {
+        const auto& arc = virtual7.arcs[i];
+        unsigned slot = 0;
+        for (unsigned k = 0; k < equator7.size(); ++k) {
+            if (!virtual7.contributes(arc, k)) continue;
+            table[i].planes[slot] = pcm_plane(k);
+            table[i].channels[slot++] = {virtual7.direct[arc.i][k], virtual7.direct[arc.j][k],
+                                         folds7[arc.i][k], folds7[arc.j][k]};
+        }
+    }
+    return table;
+}();
+
+template<PsrLayout Layout>
+struct AdjacentRays {
+    Accumulator& sum;
+
+    OOA_PSR_INLINE void operator()(Vector p, double w, RayHint* cursor) const noexcept {
+        sum.add(Layout, p, w, cursor);
+    }
+
+    OOA_PSR_INLINE bool try_pair(Vector a, Vector b, double weight, RayHint* hints) const noexcept {
+        if constexpr (Layout == PsrLayout::surround_7_1_4) {
+            if (a.z >= 0. || b.z >= 0.) return false;
+        }
+        const auto index = hints[0].first;
+        if (index >= virtual7.arcs.size() || index != hints[1].first) return false;
+        const auto p = pack(a, b);
+        const auto project = [p](Vector edge) {
+            return __builtin_elementwise_fma(Pair(edge.x), p.x, edge.y * p.y);
+        };
+        const auto& arc = virtual7.arcs[index];
+        const Pair l = project(arc.left), r = project(arc.right), z = magnitude(p.z);
+        // Both rays must pass the scalar side's four strict interior tests.
+        if (least(minimum(minimum(l, r), minimum(z, l + r - z))) <= interior) return false;
+
+        hints[0].second = hints[1].second = index;
+        const auto [u, v] = virtual7.side_split(z, l, r);
+        const auto left = l - u, right = r - v, first = u / h, second = v / h;
+        const auto& row = side_table[index];
+        std::array<Pair, SideMix::width> squared;
+        Pair norm{};
+        for (unsigned k = 0; k < squared.size(); ++k) {
+            const auto& c = row.channels[k];
+            const auto direct = left * c.left + right * c.right;
+            const auto amplitude = direct + (first * c.fold_left + second * c.fold_right);
+            squared[k] = amplitude * amplitude;
+            norm += squared[k];
+        }
+        // Normalize independently and preserve both additions in bearing order.
+        const Pair scale = Pair(weight) / norm;
+        for (unsigned k = 0; k < squared.size(); ++k) {
+            auto& value = sum.power[row.planes[k]];
+            value += scale[0] * squared[k][0];
+            value += scale[1] * squared[k][1];
+        }
+        sum.total += weight;
+        sum.total += weight;
+        return true;
+    }
+};
+#endif
 
 #ifdef OOA_PSR_PAIRED
 template<class T>
@@ -841,6 +937,13 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         const auto sweep = [&](auto target) {
             sweep_grid(target, az, el, spread, aperture, full, hint, saved != nullptr, sum, half,
                        [target](auto& dest) {
+#ifdef OOA_PSR_QUAD
+                           using Tag = decltype(target);
+                           if constexpr (std::is_same_v<Tag, std::integral_constant<PsrLayout, PsrLayout::surround_7_1_4>> ||
+                                         std::is_same_v<Tag, std::integral_constant<PsrLayout, PsrLayout::surround_7_1>>)
+                               return AdjacentRays<Tag::value>{dest};
+                           else
+#endif
                            return [&dest, target](Vector p, double w, RayHint* cursor) { dest.add(target, p, w, cursor); };
                        });
         };

@@ -170,16 +170,21 @@ struct VirtualHull {
 #endif
     }
 
-    template<bool Strict = false, class T>
-    OOA_PSR_INLINE auto side(const Folds& folds, const Arc& arc, T z, T l, T r) const noexcept {
-        std::array<T, N> gains{};
-        const auto i = arc.i, j = arc.j;
+    template<class T>
+    static auto side_split(T z, T l, T r) noexcept {
         // The horizontal contributions from both virtual speakers
         // total z at 45°. The two diagonal splits give the smallest
         // and largest possible left contribution. Average them before
         // adding folded and direct amplitudes.
         const T u = .5 * (positive(z - r) + minimum(l, z));
-        const T v = z - u;
+        return std::array<T, 2>{u, z - u};
+    }
+
+    template<bool Strict = false, class T>
+    OOA_PSR_INLINE auto side(const Folds& folds, const Arc& arc, T z, T l, T r) const noexcept {
+        std::array<T, N> gains{};
+        const auto i = arc.i, j = arc.j;
+        const auto [u, v] = side_split(z, l, r);
         // The vector caller and strict scalar path check all four margins.
         // The ordered search still clips each contribution at the boundary.
         const auto clip = [](T value, double cutoff) {

@@ -383,6 +383,44 @@ void paired_folds(const auto& equator, const auto& hull, const auto& folds) {
     }
 }
 
+#ifdef OOA_PSR_QUAD
+template<PsrLayout layout>
+void adjacent_sides() {
+    using namespace ooa::detail::psr;
+    Accumulator scalar, grouped;
+    AdjacentRays<layout> visit{grouped};
+    for (std::uint8_t i = 0; i < virtual7.arcs.size(); ++i) {
+        const auto& arc = virtual7.arcs[i];
+        const auto a = equator7[arc.i], b = equator7[arc.j];
+        const auto ray = [&](double l, double z) -> Vector {
+            return {l * a.x + (1 - l) * b.x, l * a.y + (1 - l) * b.y, z};
+        };
+        // Keep the previous sums so that combining two normalized
+        // powers before adding them changes the observable rounding.
+        const auto check = [&](Vector p, Vector q, std::uint8_t index, bool expected) {
+            RayHint hints[]{{index, 255}, {index, 255}};
+            if (visit.try_pair(p, q, .19, hints) != expected)
+                throw std::runtime_error("unexpected adjacent side selection");
+            if (expected) {
+                scalar.add(layout, p, .19);
+                scalar.add(layout, q, .19);
+            }
+            if (grouped.power != scalar.power || grouped.total != scalar.total)
+                throw std::runtime_error("adjacent rays changed ordered integration");
+            for (auto hint : hints)
+                if (hint.first != index || hint.second != (expected ? index : 255))
+                    throw std::runtime_error("adjacent rays changed face history");
+        };
+        const auto p = ray(.625, -.25), q = ray(.375, -.625);
+        check(p, q, i, true);
+        check(q, p, (i + 1) % virtual7.arcs.size(), false);
+        check(p, ray(.375, -.0), i, false);
+        check(ray(.625, -1. + epsilon), q, i, false);
+        check(p, ray(.375, .625), i, layout == PsrLayout::surround_7_1);
+    }
+}
+#endif
+
 void grouped_motion(Layout layout) {
     using namespace ooa::detail::psr;
     // A fifth point makes cache misses on either path observable.
@@ -599,6 +637,10 @@ int main() {
         paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5, folds5);
         paired_folds<PsrLayout::surround_7_1>(equator7, virtual7, folds7);
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
+#ifdef OOA_PSR_QUAD
+        adjacent_sides<PsrLayout::surround_7_1>();
+        adjacent_sides<PsrLayout::surround_7_1_4>();
+#endif
         grouped_motion(std::nullopt);
         grouped_motion(PsrLayout::surround_5_1_4);
         grouped_motion(PsrLayout::surround_7_1);
