@@ -2,13 +2,214 @@
 // C++20 host using only the installed header and the libooa function table.
 #include <ooa/truehd_seek.hpp>
 
+#include <cmath>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 
 namespace {
 void require(bool ok) {
     if (!ok) throw std::runtime_error("TrueHD seek host mismatch");
 }
+#if OOA_ABI_MINOR >= 106
+std::vector<std::uint8_t> file(const char* name) {
+    std::ifstream input(name, std::ios::binary);
+    std::vector<std::uint8_t> data(std::istreambuf_iterator<char>{input}, {});
+    require(!data.empty());
+    return data;
+}
+
+ooa_head_pose turn(std::int64_t sample, double yaw, double pitch) {
+    return {sizeof(ooa_head_pose), 0, sample, std::cos(yaw / 2) * std::cos(pitch / 2),
+            std::cos(yaw / 2) * std::sin(pitch / 2), std::sin(yaw / 2) * std::sin(pitch / 2),
+            std::sin(yaw / 2) * std::cos(pitch / 2)};
+}
+
+// Left ear, then right, for every delivered frame.
+struct Ears {
+    std::vector<float> pcm;
+    std::int64_t first{};
+    void add(const ooa_truehd_block& b) {
+        require(b.channels == 2 && b.delay_samples == 255);
+        if (pcm.empty()) first = b.output_sample;
+        require(b.output_sample == first + static_cast<std::int64_t>(pcm.size() / 2));
+        for (unsigned i = 0; i < b.frames; ++i) pcm.insert(pcm.end(), {b.planes[0][i], b.planes[1][i]});
+    }
+};
+
+// Index frames f carry the poses for the bed sample origin + f, where the
+// origin is the restart clock of the first AU. A C reader on that clock
+// gives the reference; checkpoints every 1000 frames restore the rotations.
+int head_motion() {
+    const auto data = file("history.thd");
+    ooa_api_v1 api{};
+    require(ooa_get_api(1, 106, sizeof(api), &api) == OOA_OK);
+    ooa_truehd_config config{};
+    config.struct_size = sizeof(config);
+    config.presentation = OOA_TRUEHD_FOURTH;
+    config.layout = OOA_BINAURAL;
+    config.binaural_filters = "oar-reverberant";
+    config.epoch = 4;
+    const auto keyframes = [](auto&& add, std::int64_t origin) {
+        // Yaw and pitch at 150 Hz keyframes, with the last pose beyond the stream.
+        for (int f = 0; f <= 9600; f += 320) add(turn(origin + f, 1.3 * std::sin(f * 3e-4), 0.4 * std::sin(f * 7e-4)));
+    };
+    const auto sequential = [&](ooa_truehd_config c, bool poses, std::int64_t origin) {
+        ooa_truehd_reader* raw{};
+        require(api.truehd_create(&c, &raw) == OOA_OK);
+        std::unique_ptr<ooa_truehd_reader, decltype(api.truehd_destroy)> reader(raw, api.truehd_destroy);
+        if (poses) keyframes([&](const ooa_head_pose& p) { require(api.truehd_add_head_pose(raw, &p) == OOA_OK); }, origin);
+        Ears out;
+        ooa_truehd_block b{};
+        b.struct_size = sizeof(b);
+        for (std::size_t pos = 0; pos < data.size();) {
+            std::uint32_t used{};
+            const auto status = api.truehd_push(raw, data.data() + pos, static_cast<std::uint32_t>(data.size() - pos), &used, &b);
+            require(status == OOA_OK || status == OOA_NEED_INPUT);
+            pos += used;
+            if (status == OOA_OK) out.add(b);
+        }
+        while (api.truehd_finish(raw, &b) == OOA_OK) out.add(b);
+        return out;
+    };
+    const auto fixed = sequential(config, false, 0);
+    config.required_flags = OOA_TRUEHD_CLONE_HEAD_POSES;
+    const auto expected = sequential(config, true, fixed.first);
+    require(expected.pcm.size() == fixed.pcm.size() && expected.pcm != fixed.pcm);
+
+    const auto build = [&](ooa_truehd_config c, bool poses, std::size_t limit) {
+        auto index = std::make_unique<ooa::TruehdSeekIndex>(c, 1000, limit);
+        if (poses) keyframes([&](const ooa_head_pose& p) { index->add_head_pose(p); }, 0);
+        Ears out;
+        const auto collect = [&](const ooa_truehd_block& b) { out.add(b); };
+        // Byte by byte through the first AUs, which the index holds back
+        // until its probe has the clock, then in 4 KiB chunks.
+        std::size_t pos = 0;
+        for (; pos < 3000; ++pos) index->append({data.data() + pos, 1}, collect);
+        for (; pos < data.size(); pos += 4096)
+            index->append(std::span(data).subspan(pos, std::min<std::size_t>(4096, data.size() - pos)), collect);
+        index->finish(collect);
+        return std::pair{std::move(index), out};
+    };
+    const auto load = [&](std::uint64_t offset, std::span<std::uint8_t> dst) {
+        require(offset <= data.size() && dst.size() <= data.size() - offset);
+        std::copy_n(data.data() + offset, dst.size(), dst.begin());
+    };
+    const auto check = [&](const ooa::TruehdSeekIndex& index, const Ears& reference, std::uint64_t start,
+                           std::uint64_t count, std::uint64_t epoch) {
+        auto at = start;
+        index.read(start, count, epoch, load, [&](const ooa_truehd_block& b, unsigned skip, unsigned n) {
+            require(b.epoch == epoch && b.output_sample - b.delay_samples + skip ==
+                    reference.first + static_cast<std::int64_t>(at));
+            for (unsigned i = 0; i < n; ++i, ++at)
+                for (unsigned ear = 0; ear < 2; ++ear)
+                    require(b.planes[ear][skip + i] == reference.pcm.at(2 * (255 + at) + ear));
+        });
+        require(at == start + count);
+    };
+    for (const std::size_t limit : {3u, 12u}) {
+        auto [index, out] = build(config, true, limit);
+        require(out.first == fixed.first && out.pcm == expected.pcm);
+        require(index->checkpoints() > 1 && index->checkpoints() <= limit);
+        // Forward and backward jumps across snapshots, between keyframes
+        // and past the last keyframe into the filter tail.
+        std::uint64_t epoch = 40;
+        for (const auto& [start, count] : std::initializer_list<std::pair<std::uint64_t, std::uint64_t>>{
+                 {8839, 1}, {4999, 700}, {1000, 1}, {319, 642}, {0, 8840}, {7999, 841}, {2560, 257}, {4999, 700}})
+            check(*index, expected, start, count, ++epoch);
+        try {
+            index->add_head_pose(turn(0, 0, 0));
+            return 1;
+        } catch (const std::logic_error&) {}
+    }
+
+    // On-demand decoding takes the first AU from the source for the clock
+    // and builds checkpoints as the cursor passes them.
+    {
+        ooa::TruehdSeekIndex lazy(config, 1000, 6);
+        keyframes([&](const ooa_head_pose& p) { lazy.add_head_pose(p); }, 0);
+        // Cancellation closes scheduling, but leaves the trajectory available
+        // for the next attempt on the same source.
+        struct Cancelled {};
+        ooa::TruehdSeekIndex::Cursor cancelled;
+        try {
+            lazy.read_next(cancelled, 0, 1, 1, data.size(), load,
+                           [](const auto&, unsigned, unsigned) { require(false); }, [] { throw Cancelled{}; });
+            return 1;
+        } catch (const Cancelled&) {}
+        try {
+            lazy.add_head_pose(turn(10000, 0, 0));
+            return 1;
+        } catch (const std::logic_error&) {}
+        std::uint64_t epoch = 70;
+        for (const auto& [start, count] : std::initializer_list<std::pair<std::uint64_t, std::uint64_t>>{
+                 {0, 2000}, {4999, 700}, {1000, 1}, {7999, 841}, {319, 642}}) {
+            ooa::TruehdSeekIndex::Cursor cursor;
+            auto at = start;
+            ++epoch;
+            const auto n = lazy.read_next(cursor, start, count, epoch, data.size(), load,
+                [&](const ooa_truehd_block& b, unsigned skip, unsigned take) {
+                    require(b.epoch == epoch && b.output_sample - b.delay_samples + skip ==
+                            expected.first + static_cast<std::int64_t>(at));
+                    for (unsigned i = 0; i < take; ++i, ++at)
+                        for (unsigned ear = 0; ear < 2; ++ear)
+                            require(b.planes[ear][skip + i] == expected.pcm.at(2 * (255 + at) + ear));
+                }, [] {});
+            require(n == count && at == start + count);
+        }
+        require(lazy.checkpoints() > 1);
+        try {
+            lazy.add_head_pose(turn(0, 0, 0));
+            return 1;
+        } catch (const std::logic_error&) {}
+    }
+
+    // A failed clock conversion must not publish a prefix of the trajectory.
+    // Retrying the same immutable source with a fresh cursor must fail again.
+    {
+        ooa::TruehdSeekIndex lazy(config);
+        lazy.add_head_pose(turn(0, 0.4, 0));
+        lazy.add_head_pose(turn(INT64_MAX, 0.7, 0));
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            ooa::TruehdSeekIndex::Cursor cursor;
+            try {
+                lazy.read_next(cursor, 0, 1, 1, data.size(), load,
+                               [](const auto&, unsigned, unsigned) { require(false); }, [] {});
+                return 1;
+            } catch (const std::out_of_range&) {}
+        }
+    }
+
+    // Without poses the opt-in leaves the fixed-head output unchanged.
+    auto [still, level] = build(config, false, 12);
+    require(level.pcm == fixed.pcm);
+    check(*still, fixed, 4999, 700, 60);
+    try {
+        still->add_head_pose(turn(0, 0, 0));
+        return 1;
+    } catch (const std::logic_error&) {}
+
+    ooa::TruehdSeekIndex invalid(config, 1000, 4);
+    auto bent = turn(0, 0.2, 0);
+    bent.w = 0.5;
+    try {
+        invalid.add_head_pose(bent);
+        return 1;
+    } catch (const std::invalid_argument&) {}
+    invalid.add_head_pose(turn(10, 0.2, 0));
+    try {
+        invalid.add_head_pose(turn(9, 0.2, 0));
+        return 1;
+    } catch (const std::invalid_argument&) {}
+    config.required_flags = 0;
+    ooa::TruehdSeekIndex untracked(config, 1000, 4);
+    try {
+        untracked.add_head_pose(turn(0, 0, 0));
+        return 1;
+    } catch (const std::logic_error&) {}
+    return 0;
+}
+#endif
 } // namespace
 
 int main() try {
@@ -109,7 +310,14 @@ int main() try {
     require(ears.frames() == 353);
     replay(97, 256);
     replay(352, 1);
+#if OOA_ABI_MINOR >= 106
+    if (api.abi_minor < 106) return 0;
+    query.required_flags = OOA_TRUEHD_CLONE_HEAD_POSES;
+    require(api.query_capability(&query, &info) == OOA_OK && info.supported);
+    return head_motion();
+#else
     return 0;
+#endif
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

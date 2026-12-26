@@ -40,7 +40,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 安装目录含 `bin/ooa` 时，消费工程通过 `ooa inspect --help` 识别可用命令。两种 CLI 都逐字段核对其能力报告，并按可用模块逐样本比较 WAVE 输出。文件 CLI 还核对分段报告、信号身份、场景元数据与显式渲染算法。精简的 `stream-tools` 使用默认渲染算法。直接运行 `python_wrapper_tests.py` 测试精简 CLI 时加上 `--stream-cli`。
 
-`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。ABI 1.104 和 1.105 的默认核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;truehd_segments;dts_uhd_objects;dts_uhd_sync"`。ABI 1.99 至 1.103 省略 `truehd_segments`。ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
+`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。ABI 1.104 至 1.106 的默认核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;truehd_segments;dts_uhd_objects;dts_uhd_sync"`。ABI 1.99 至 1.103 省略 `truehd_segments`。ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
 
 [`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在迁移安装目录后自动运行本工程，并传入构建树中可用的测试素材生成器。配置 `OOA_EXPECTED_FEATURES` 后，同一 [S-ADM C11 宿主](../adm_serial_host_tests.c)按 `adm_read` 的启用状态测试逐帧交付或功能缺席时的返回值。手工配置可选用以下参数。
 

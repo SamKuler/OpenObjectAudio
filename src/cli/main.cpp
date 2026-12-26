@@ -1239,6 +1239,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_uhd_seek", dts_seek_supported(api, false)},
                      {"dts_uhd_binaural_seek", dts_seek_supported(api, true)},
                      {"truehd_binaural_seek", supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONEABLE)},
+                     {"truehd_binaural_head_poses", api.abi_minor >= 106 && api.truehd_add_head_pose &&
+                          supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONE_HEAD_POSES)},
                      {"abi_major", api.abi_major},
                      {"abi_minor", api.abi_minor},
                      {"library_version", version},

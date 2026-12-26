@@ -336,6 +336,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertEqual(features["truehd_decode"], available)
         self.assertEqual(features["truehd_render"], available and features["scene_render"])
         self.assertEqual(features["truehd_binaural"], available and features["scene_binaural"])
+        self.assertIs(caps["truehd_binaural_head_poses"], caps["abi_minor"] >= 106 and features["truehd_binaural"])
         if features["oamd_render"]:
             self.assertEqual(features["truehd_isf"], available and features["isf"])
         self.assertEqual(caps["truehd_render_profile"], 1 if features["truehd_render"] else None)

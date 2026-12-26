@@ -170,7 +170,8 @@ if(BUILD_TESTING)
     endif()
     if(TARGET ooa_scene_binaural AND TARGET ooa_truehd_render)
         add_test(NAME ooa.truehd_seek_binaural COMMAND "${Python3_EXECUTABLE}" -B
-            "${PROJECT_SOURCE_DIR}/tests/truehd_seek_binaural.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference})
+            "${PROJECT_SOURCE_DIR}/tests/truehd_seek_binaural.py" $<TARGET_FILE:ooa_truehd_seek> ${ooa_truehd_reference}
+            --library $<TARGET_FILE:ooa_shared>)
     endif()
     add_test(NAME ooa.truehd_c_api COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/truehd_c_api.py" $<TARGET_FILE:ooa_truehd_c_api_tests> ${ooa_truehd_reference})

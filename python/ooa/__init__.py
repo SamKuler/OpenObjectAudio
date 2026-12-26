@@ -317,7 +317,8 @@ TABLE = [
     ("truehd_feed_cancel", (I32, P, U64), 104),
     ("truehd_feed_drop_from", (I32, P, U64), 104),
     ("truehd_feed_next_unit", (I32, P, P), 104),
-    ("truehd_feed_info", (I32, P, P), 104)]
+    ("truehd_feed_info", (I32, P, P), 104),
+    ("truehd_add_head_pose", (I32, P, P), 106)]
 
 
 class Table(C.Structure):

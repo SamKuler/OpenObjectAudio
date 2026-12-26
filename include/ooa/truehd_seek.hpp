@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -18,7 +19,7 @@
 
 namespace ooa {
 
-// Host-side adapter over the ABI 1.7 worker. Use append/finish to build
+// Host-side adapter over the ABI 1.7 worker; head poses need ABI 1.106. Use append/finish to build
 // an index during playback, or read_next to decode an immutable FBA stream
 // on demand. The caller owns byte storage and applies container edits.
 class TruehdSeekIndex {
@@ -81,11 +82,34 @@ public:
             !api_.truehd_create || !api_.truehd_destroy || !api_.truehd_push || !api_.truehd_finish ||
             !api_.truehd_clone || !api_.truehd_diagnostic)
             throw Error(OOA_ABI_MISMATCH);
+        track_head_ = (config.required_flags & OOA_TRUEHD_CLONE_HEAD_POSES) != 0;
+        if (track_head_ && (api_.abi_minor < 106 || !api_.truehd_add_head_pose ||
+                            api_.written_size < offsetof(ooa_api_v1, truehd_add_head_pose) +
+                                                    sizeof(api_.truehd_add_head_pose)))
+            throw Error(OOA_ABI_MISMATCH);
         if (config.layout == OOA_BINAURAL) config.required_flags |= OOA_TRUEHD_CLONEABLE;
         ooa_truehd_reader* worker{};
         check(api_.truehd_create(&config, &worker));
         building_ = Reader(worker, api_.truehd_destroy);
         points_.push_back({0, 0, clone(worker, config.epoch)});
+    }
+
+    // ABI 1.106. Set OOA_TRUEHD_CLONE_HEAD_POSES on a binaural index and
+    // queue the whole trajectory before the first append or read_next.
+    // Unlike the C reader, sample counts index frames: pose.sample == f
+    // applies to the sound that read(f, ...) returns. The restart clock
+    // origin is known only once the first AU has decoded. Append holds
+    // only an incomplete first AU until its restart clock is available.
+    // Every checkpoint then sees the same trajectory. Invalid poses throw
+    // std::invalid_argument.
+    void add_head_pose(const ooa_head_pose& pose) {
+        if (!track_head_) throw std::logic_error("TrueHD head poses require OOA_TRUEHD_CLONE_HEAD_POSES");
+        if (!building_ || size_ || !held_.empty()) throw std::logic_error("TrueHD head poses must precede input");
+        // Validate with the initial worker. Its clock probe never delivers audio.
+        const auto status = api_.truehd_add_head_pose(building_.get(), &pose);
+        if (status == OOA_INVALID_ARGUMENT) throw std::invalid_argument("invalid TrueHD head pose");
+        check(status, building_.get());
+        poses_.push_back(pose);
     }
 
     // Byte zero is the first AU, after any file header. Chunks may
@@ -100,16 +124,20 @@ public:
     template<class Visit>
     void append(std::span<const std::uint8_t> bytes, Visit&& visit) {
         if (!building_) throw std::logic_error("TrueHD index closed");
-        while (!bytes.empty()) {
-            save(building_.get());
+        if (!poses_.empty() && !bytes.empty()) {
+            auto rest = bytes;
             ooa_truehd_block block{};
-            const auto before = bytes.size();
-            const auto status = push(building_.get(), bytes, block);
-            size_ += before - bytes.size();
-            if (status == OOA_NEED_INPUT) continue;
-            record(frames_ + block.frames, block);
-            visit(static_cast<const ooa_truehd_block&>(block));
+            while (push(building_.get(), rest, block) == OOA_NEED_INPUT) {
+                if (rest.empty()) {
+                    held_.insert(held_.end(), bytes.begin(), bytes.end());
+                    return;
+                }
+            }
+            resolve(block);
+            // Replay the earlier partial AU, then borrow the current span.
+            if (!held_.empty()) feed(std::exchange(held_, {}), visit);
         }
+        feed(bytes, visit);
     }
 
     void finish() {
@@ -188,12 +216,21 @@ public:
                             ReadAt&& read_at, Visit&& visit, Poll&& poll) {
         cursor.preroll_ = 0;
         if (!total_bytes_) {
-            if (size_) throw std::logic_error("finish the appended TrueHD input before read_next");
+            if (size_ || !held_.empty()) throw std::logic_error("finish the appended TrueHD input before read_next");
             building_.reset();
             total_bytes_ = total_bytes;
         }
         if (*total_bytes_ != total_bytes) throw std::invalid_argument("TrueHD source size changed");
         poll();
+        if (!poses_.empty()) {
+            // A cancelled read or failed clock conversion leaves the origin
+            // checkpoint and the entire trajectory intact for the next cursor.
+            Cursor probe;
+            probe.reader_ = clone(points_.front().reader.get(), epoch);
+            probe.buffer_ = std::make_unique_for_overwrite<Cursor::Buffer>();
+            advance(probe, total_bytes, read_at, poll);
+            if (!probe.ended_) resolve(probe.block_);
+        }
         const auto next = [&] {
             advance(cursor, total_bytes, read_at, poll);
             if (cursor.ended_ || cursor.block_.filter_tail) {
@@ -219,6 +256,40 @@ private:
     std::uint32_t channels_{}, rate_{}, delay_{};
     std::optional<std::uint64_t> total_bytes_;
     bool complete_{};
+    // Pending head poses on the index clock and any incomplete first AU.
+    bool track_head_{};
+    std::vector<std::uint8_t> held_;
+    std::vector<ooa_head_pose> poses_;
+
+    template<class Visit>
+    void feed(std::span<const std::uint8_t> bytes, Visit&& visit) {
+        while (!bytes.empty()) {
+            save(building_.get());
+            ooa_truehd_block block{};
+            const auto before = bytes.size();
+            const auto status = push(building_.get(), bytes, block);
+            size_ += before - bytes.size();
+            if (status == OOA_NEED_INPUT) continue;
+            record(frames_ + block.frames, block);
+            visit(static_cast<const ooa_truehd_block&>(block));
+        }
+    }
+
+    // Publish a checkpoint only once all poses fit the restart clock.
+    // Its clone shares the frozen trajectory with the sequential reader.
+    void resolve(const ooa_truehd_block& first) {
+        auto worker = clone(points_.front().reader.get(), first.epoch);
+        const auto origin = first.output_sample;
+        for (auto pose : poses_) {
+            if (pose.sample > 0 ? origin > INT64_MAX - pose.sample : origin < INT64_MIN - pose.sample)
+                throw std::out_of_range("TrueHD head pose beyond the sample clock");
+            pose.sample += origin;
+            check(api_.truehd_add_head_pose(worker.get(), &pose), worker.get());
+        }
+        if (building_) building_ = clone(worker.get(), first.epoch);
+        points_.front().reader = std::move(worker);
+        poses_ = std::vector<ooa_head_pose>{};
+    }
 
     static ooa_api_v1 linked_api() {
         ooa_api_v1 api{};

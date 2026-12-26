@@ -37,7 +37,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
            express || ace || xll)) &&
         !(q.feature == OOA_CAP_DTS_UHD_OBJECTS && dts_uhd_flags(q.required_flags & ~(scene_flags | OOA_DTS_UHD_HOA | OOA_DTS_UHD_REM))) &&
         !(q.feature == OOA_CAP_TRUEHD_DECODE && q.required_flags == OOA_TRUEHD_NATIVE_RATES) &&
-        !(q.feature == OOA_CAP_TRUEHD_BINAURAL && q.required_flags == OOA_TRUEHD_CLONEABLE))
+        !(q.feature == OOA_CAP_TRUEHD_BINAURAL &&
+          (q.required_flags & ~(OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES)) == 0))
         return OOA_UNSUPPORTED;
     status = validate_native_selection(q, q.feature == OOA_CAP_OAMD_RENDER || q.feature == OOA_CAP_TRUEHD_RENDER);
     if (status != OOA_OK)
@@ -406,7 +407,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          truehd_feed_cancel,
                          truehd_feed_drop_from,
                          truehd_feed_next_unit,
-                         truehd_feed_info};
+                         truehd_feed_info,
+                         truehd_add_head_pose};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

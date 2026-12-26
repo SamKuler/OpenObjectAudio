@@ -210,7 +210,7 @@ cmake --build build --target ooa_cli --config Release
 build/ooa truehd render --target binaural --filters oar-direct objects.thd headphones.f32le
 ```
 
-`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具保留滤波历史，补偿 256 帧处理块产生的 255 采样延迟，末尾排空滤波器并裁至源音频的有效长度。截取范围使用补偿后的时钟。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
+`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具保留滤波历史，补偿 256 帧处理块产生的 255 采样延迟，末尾排空滤波器并裁至源音频的有效长度。截取范围使用补偿后的时钟。文件工具使用固定头位。ABI 1.106 的 C 读取器和 C++ 区间索引另接受[预排头部轨迹](../HOST_API.md#truehd-预排头部运动)，虚拟扬声器随头部转动保持在场景中的原位。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
 
 ### 事件与状态
 

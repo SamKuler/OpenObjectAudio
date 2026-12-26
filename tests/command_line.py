@@ -98,6 +98,8 @@ class CommandLine(unittest.TestCase):
         caps = json.loads(self.invoke("capabilities", "--library-path"))
         self.assertTrue(Path(caps["library_path"]).is_file())
         self.assertTrue(caps["features"]["truehd_decode"])
+        self.assertIs(caps["truehd_binaural_head_poses"],
+                      caps["abi_minor"] >= 106 and caps["features"]["truehd_binaural"])
         direct = caps["features"]["ac4_direct_objects"]
         self.assertIs(caps["features"]["ac4_direct_substreams"], caps["abi_minor"] >= 103 and direct)
         self.assertEqual(caps["ac4_direct_object_substreams"],

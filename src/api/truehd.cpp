@@ -90,6 +90,7 @@ ooa_status setup_renderer(ooa_truehd_reader& r, const ooa_truehd_config& c) {
         SceneBinauralConfig ears;
         ears.rendered_bed = true;
         ears.retain_bed_history = (c.required_flags & OOA_TRUEHD_CLONEABLE) != 0;
+        ears.retain_head_poses = (c.required_flags & OOA_TRUEHD_CLONE_HEAD_POSES) != 0;
         ears.epoch = c.epoch;
         if (c.binaural_filters) ears.filters = c.binaural_filters;
         auto setup = SceneBinauralRenderer::create(ears);
@@ -227,7 +228,9 @@ ooa_status OOA_CALL truehd_create(const ooa_truehd_config* config, ooa_truehd_re
     *out = nullptr;
     ooa_truehd_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_truehd_config, layout)); s != OOA_OK) return s;
-    if (c.required_flags & ~(OOA_TRUEHD_NATIVE_RATES | OOA_TRUEHD_CLONEABLE)) return OOA_UNSUPPORTED;
+    if (c.required_flags & ~(OOA_TRUEHD_NATIVE_RATES | OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES))
+        return OOA_UNSUPPORTED;
+    if (c.required_flags & OOA_TRUEHD_CLONE_HEAD_POSES) c.required_flags |= OOA_TRUEHD_CLONEABLE;
     if ((c.required_flags & OOA_TRUEHD_CLONEABLE) && c.layout != OOA_BINAURAL) return OOA_INVALID_ARGUMENT;
     if ((c.required_flags & OOA_TRUEHD_NATIVE_RATES) && (c.layout || c.presentation == OOA_TRUEHD_FOURTH))
         return OOA_INVALID_ARGUMENT;
@@ -309,6 +312,24 @@ ooa_status OOA_CALL truehd_clone(const ooa_truehd_reader* source, uint64_t epoch
         *out = r.release();
         return OOA_OK;
     });
+}
+ooa_status OOA_CALL truehd_add_head_pose(ooa_truehd_reader* r, const ooa_head_pose* pose) noexcept {
+    ooa_head_pose p{};
+    const auto s = input(pose, p, OOA_END_FIELD(ooa_head_pose, z));
+    if (s != OOA_OK) return s;
+    if (!r || p.reserved) return OOA_INVALID_ARGUMENT;
+    if (r->layout != OOA_BINAURAL) return OOA_UNSUPPORTED;
+    if (r->diagnostic.status != OOA_OK) return r->diagnostic.status;
+    if (r->ended) return OOA_INVALID_STATE;
+#if defined(OOA_HAVE_TRUEHD_RENDERER) && defined(OOA_HAVE_SCENE_BINAURAL)
+    // The bed's clock is the decoded restart clock, as for renderer_add_head_pose.
+    return guarded([&] {
+        return r->ears->add_head_pose(p.sample, {p.w, p.x, p.y, p.z}) == ooa::RenderError::none
+                   ? OOA_OK : OOA_INVALID_ARGUMENT;
+    });
+#else
+    return OOA_UNSUPPORTED;
+#endif
 }
 ooa_status OOA_CALL truehd_diagnostic(const ooa_truehd_reader* r, ooa_diagnostic* out) noexcept {
     if (!r) return OOA_INVALID_ARGUMENT;
