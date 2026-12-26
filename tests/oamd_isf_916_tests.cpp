@@ -137,7 +137,7 @@ void refusals() {
         const auto target = prepared(layout, approx, tables);
         CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
     }
-    CHECK(!OamdRenderer::supports_profile(static_cast<OamdRenderProfile>(6)));
+    CHECK(!OamdRenderer::supports_profile(static_cast<OamdRenderProfile>(7)));
     CHECK(OamdRenderer::supports_profile(overlap));
     CHECK(OamdRenderer::supports_profile(approx));
     std::cout << "9.1.6 without the approximation or either required table: missing_isf_matrix\n";

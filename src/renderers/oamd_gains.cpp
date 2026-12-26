@@ -48,7 +48,7 @@ std::optional<Target> qualify(SpeakerLayout layout) {
 
 namespace {
 bool uses_ooa_room_controls(const Target& target) {
-    return target.profile == OamdRenderProfile::ooa_room_v1 || uses_isf_reference(target.profile);
+    return target.polar || target.profile == OamdRenderProfile::ooa_room_v1 || uses_isf_reference(target.profile);
 }
 
 constexpr double half_pi = std::numbers::pi / 2;
@@ -443,22 +443,33 @@ Error dynamic_gains(const Target& target, const std::optional<OamdTargetScreen>&
     if (!state.zones.value) return unavailable(state.zones.origin, diagnostic);
     if (!state.snap.value) return unavailable(state.snap.origin, diagnostic);
     const auto zones = *state.zones.value;
-    if (!zones.elevation && target.top) position[2] = 0;
-    const auto [speakers, channels] = panner_speakers(target, zones);
-    if (speakers.empty()) return Error::empty_zone;
-    Gains gains;
-    if (*state.snap.value) {
-        position = snap_to(speakers, position);
-        gains = point_gains(speakers, position);
-    } else {
+    if (!zones.elevation) {
+        // The polar target may have lower speakers. Excluding the upper
+        // zone must not move a source below the listener to the middle.
+        if (target.polar) position[2] = std::min(0., position[2]);
+        else if (target.top) position[2] = 0;
+    }
+    const bool snap = *state.snap.value;
+    if (!snap) {
         if (!state.divergence.value) return unavailable(state.divergence.origin, diagnostic);
         if (!state.size.value && *state.divergence.value == 0)
             return unavailable(state.size.origin, diagnostic);
-        gains = panner(speakers, position, state.size.value.value_or(XYZ{}), *state.divergence.value);
     }
-    const auto trim_gain = std::pow(10., trim_db(trim, target, room_controls ? controlled : position) / 20);
-    result.assign(target.layout.size(), 0);
-    for (std::size_t i = 0; i < channels.size(); ++i) result[channels[i]] = gains[i] * trim_gain;
+    const auto size = state.size.value.value_or(XYZ{});
+    const auto divergence = state.divergence.value.value_or(0.);
+    if (target.polar) {
+        result = polar_gains(target, position, zones, snap, size, divergence);
+        if (result.empty()) return Error::empty_zone;
+    } else {
+        const auto [speakers, channels] = panner_speakers(target, zones);
+        if (speakers.empty()) return Error::empty_zone;
+        if (snap) position = snap_to(speakers, position);
+        const auto gains = snap ? point_gains(speakers, position) : panner(speakers, position, size, divergence);
+        result.assign(target.layout.size(), 0);
+        for (std::size_t i = 0; i < channels.size(); ++i) result[channels[i]] = gains[i];
+    }
+    const double trim_gain = std::pow(10., trim_db(trim, target, room_controls ? controlled : position) / 20);
+    for (auto& value : result) value *= trim_gain;
     return Error::none;
 }
 } // namespace
@@ -492,7 +503,12 @@ OamdTrimConfig select_trim(const OamdTrim* trim, const Target& target, std::size
 std::pair<Error, std::optional<Target>> setup(OamdRenderConfig& config) {
     if (!OamdRenderer::supports_profile(config.profile)) return {Error::unsupported_profile, {}};
     if (config.sample_rate == 0) return {Error::invalid_sample_rate, {}};
-    auto target = qualify(std::move(config.target));
+    std::optional<Target> target;
+    if (config.profile == OamdRenderProfile::ooa_polar_v1) {
+        target.emplace().layout = std::move(config.target);
+    } else {
+        target = qualify(std::move(config.target));
+    }
     if (!target) return {Error::invalid_layout, {}};
     target->profile = config.profile;
     if (config.screen) {
@@ -502,7 +518,8 @@ std::pair<Error, std::optional<Target>> setup(OamdRenderConfig& config) {
             !std::isfinite(s.bottom_left.x + s.width) || !std::isfinite(s.bottom_left.z + s.height))
             return {Error::invalid_screen, {}};
     }
-    if (const auto error = prepare_isf(*target, config.isf_matrices); error != Error::none)
+    const auto prepare = config.profile == OamdRenderProfile::ooa_polar_v1 ? prepare_polar : prepare_isf;
+    if (const auto error = prepare(*target, config.isf_matrices); error != Error::none)
         return {error, {}};
     return {Error::none, std::move(target)};
 }
@@ -571,14 +588,29 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
         if (const auto* bed = std::get_if<OamdBedSlot>(&slot)) {
             const bool lfe = bed->speaker == Label::lfe || bed->speaker == Label::lfe2;
             if (warp && !room_controls && !lfe) return Error::unsupported_warp;
-            row = bed_gains(target, *bed, native.program.slots);
-            if (room_controls && !lfe) {
-                const auto position = bed_position(bed->speaker);
-                if (!position) return Error::invalid_bound_frame;
-                apply_bed_controls(target, *position, selected, warp, row);
+            if (target.polar) {
+                if (lfe) {
+                    row = polar_bed(target, bed->speaker, 0);
+                } else {
+                    auto p = bed_position(bed->speaker);
+                    if (!p) return Error::invalid_bound_frame;
+                    const double y = room_y(*p, warp, selected);
+                    row = polar_bed(target, bed->speaker, y - (*p)[1]);
+                    (*p)[1] = y;
+                    const double trim = std::pow(10., trim_db(selected, target, *p) / 20);
+                    for (auto& v : row) v *= trim;
+                }
+            } else {
+                row = bed_gains(target, *bed, native.program.slots);
+                if (room_controls && !lfe) {
+                    const auto position = bed_position(bed->speaker);
+                    if (!position) return Error::invalid_bound_frame;
+                    apply_bed_controls(target, *position, selected, warp, row);
+                }
             }
         } else if (const auto* isf = std::get_if<OamdIsfSlot>(&slot)) {
-            if (const auto error = isf_control_row(target, *isf, selected, warp, row); error != Error::none)
+            const auto calculate_isf = target.polar ? polar_isf : isf_control_row;
+            if (const auto error = calculate_isf(target, *isf, selected, warp, row); error != Error::none)
                 return error;
         } else if (const auto err =
                        dynamic_gains(target, screen, state, slot, selected, warp, row, diagnostic);

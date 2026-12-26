@@ -39,6 +39,9 @@ enum class OamdRenderProfile {
     // Reference controls plus signed coefficient redistribution from the
     // matching base layout to added wides and top sides (OOA approximation).
     ooa_isf_overlap_v1 = 5,
+    // Unit-sphere panning for ordered physical targets. ISF uses the
+    // signed 7.1.4 reference followed by a projection onto those directions.
+    ooa_polar_v1 = 6,
 };
 enum class OamdColdStart { silence_until_first_update, first_target };
 struct OamdRenderConfig {
@@ -150,11 +153,12 @@ public:
     // Default for configurations that omit the profile field.
     static constexpr auto profile = OamdRenderProfile::native_room_s420_s448_v2;
     static constexpr std::uint32_t latency_samples = 0;
+    static constexpr std::size_t max_outputs = 64;
     [[nodiscard]] static constexpr bool supports_profile(OamdRenderProfile value) noexcept {
         return value == profile || value == OamdRenderProfile::ooa_room_v1 ||
                value == OamdRenderProfile::ooa_isf_reference_v1 ||
                value == OamdRenderProfile::ooa_isf_916_approx_v1 ||
-               value == OamdRenderProfile::ooa_isf_overlap_v1;
+               value == OamdRenderProfile::ooa_isf_overlap_v1 || value == OamdRenderProfile::ooa_polar_v1;
     }
     [[nodiscard]] static OamdRendererSetup create(OamdRenderConfig config);
     [[nodiscard]] OamdRenderProfile render_profile() const noexcept;

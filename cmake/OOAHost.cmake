@@ -685,6 +685,10 @@ if(OOA_CLI_BOOST_PREFIX)
         message(FATAL_ERROR "The file CLI requires native E-AC-3, KISS FFT and JOC tables")
     endif()
     include("${PROJECT_SOURCE_DIR}/cmake/OOACliBoost.cmake")
+    if(TARGET ooa_truehd_render_command)
+        target_link_libraries(ooa_truehd_render_command PRIVATE ooa_cli_boost)
+        target_compile_definitions(ooa_truehd_render_command PRIVATE OOA_HAVE_LAYOUT_FILE)
+    endif()
     # Several commands share static codec libraries. Let CMake avoid repeat
     # archives on linkers that can resolve backward references.
     if(POLICY CMP0156)

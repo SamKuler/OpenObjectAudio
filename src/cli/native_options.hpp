@@ -23,5 +23,6 @@ inline const std::map<std::string, uint32_t> native_profiles{
     {"ooa-room-v1", OOA_NATIVE_RENDER_OOA_ROOM_V1},
     {"ooa-isf-reference-v1", OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1},
     {"ooa-isf-916-approx-v1", OOA_NATIVE_RENDER_OOA_ISF_916_APPROX_V1},
-    {"ooa-isf-overlap-v1", OOA_NATIVE_RENDER_OOA_ISF_OVERLAP_V1}};
+    {"ooa-isf-overlap-v1", OOA_NATIVE_RENDER_OOA_ISF_OVERLAP_V1},
+    {"ooa-polar-v1", OOA_NATIVE_RENDER_OOA_POLAR_V1}};
 } // namespace cli

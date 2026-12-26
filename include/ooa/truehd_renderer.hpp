@@ -16,7 +16,7 @@ struct TruehdRenderResult {
     OamdRenderError render_error{};
     std::uint64_t epoch{}, output_sample{};
     unsigned frames{}, channels{}, substream_mask{};
-    std::array<std::array<float, 40>, 16> planes{};
+    std::array<std::array<float, 40>, OamdRenderer::max_outputs> planes{};
 };
 
 [[nodiscard]] std::string_view truehd_render_error(OamdRenderError code) noexcept;

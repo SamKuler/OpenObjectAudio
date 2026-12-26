@@ -194,7 +194,11 @@ class WrapperTests(unittest.TestCase):
             profiles["ooa-isf-overlap-v1"] = 5
         for prefix, enabled in (("native", features["oamd_render"]), ("truehd", features["truehd_render"])):
             self.assertEqual(report[f"{prefix}_render_profile"], 1 if enabled else None)
-            self.assertEqual(report[f"{prefix}_render_profiles"], profiles if enabled else {})
+            expected = profiles.copy() if enabled else {}
+            module = ooa.OAMD_RENDER if prefix == "native" else ooa.TRUEHD_RENDER
+            if enabled and self.library._query(module, 6).supported:
+                expected["ooa-polar-v1"] = 6
+            self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             if stream_cli:
@@ -6992,6 +6996,124 @@ class SceneTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 foreign.process(native)
             self.assertEqual(foreign.process(native.copy()).planes[0], frame.planes[0])
+
+    def test_custom_oamd_layout_contract(self):
+        channel = ooa.Speaker(19, "custom", 1, (12.5, -5, 2.5))
+        polar = "ooa-polar-v1"
+        options = dict(sample_rate=48000, profile="oamd")
+        for count in (0, 65):
+            layout = [replace(channel, custom_id=i + 1) for i in range(count)]
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                self.library.renderer(layout, **options)
+        with self.assertRaises(TypeError):
+            self.library.renderer([channel, (0, 0, 1)], **options)
+        with self.assertRaises(ValueError):
+            self.library.renderer([channel], sample_rate=48000)
+        with self.assertRaises(ValueError):
+            self.library.renderer([channel], native_profile="ooa-room-v1", **options)
+        with self.assertRaises(ValueError):
+            self.library.truehd_reader(layout=(channel,), native_profile=polar)
+
+        # A library can predate this algorithm while implementing the same ABI.
+        query = self.library._query
+
+        def without_polar(feature, profile=None, **kwargs):
+            if feature == ooa.OAMD_RENDER and profile == 6:
+                return ooa.CapabilityInfo()
+            return query(feature, profile, **kwargs)
+
+        with patch.object(self.library, "_query", side_effect=without_polar):
+            self.assertNotIn(polar, self.library.capability_report()["native_render_profiles"])
+            for selected in (None, polar):
+                with self.subTest(profile=selected), self.assertRaises(ooa.CapabilityError):
+                    self.library.renderer((channel,), native_profile=selected, **options)
+
+        if not query(ooa.OAMD_RENDER, 6).supported:
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.renderer((channel,), **options)
+            return
+        for layout in ((channel, channel), (replace(channel, custom_id=0),), (replace(channel, position=None),),
+                       (replace(channel, position=(0, 91, 1)),), (replace(channel, position=(0, 0, 0)),),
+                       (ooa.Speaker(3, "lfe", 0, None), ooa.Speaker(30, "lfe2", 0, None))):
+            with self.subTest(layout=layout), self.assertRaises(ooa.Error):
+                self.library.renderer(layout, **options)
+        with self.assertRaises(ValueError):
+            self.library.renderer([replace(channel, custom_id=1 << 32)], **options)
+
+    def test_custom_oamd_joc_pcm(self):
+        self.require("decode", "joc", "oamd_render")
+        if not self.library._query(ooa.OAMD_RENDER, 6).supported:
+            self.skipTest("this library lacks the polar renderer")
+        with self.library.decoder(intent="scene", native=True) as decoder:
+            config, *frames = decoder.decode(ooa.read_chunks(self.room, 7))
+        for frame in frames:
+            self.addCleanup(frame.release)
+        self.assertTrue(frames)
+
+        def render(layout, selected=None):
+            expected = tuple(layout)
+            with self.library.renderer(layout, profile="oamd", native_profile=selected,
+                                       sample_rate=config.sample_rate, epoch=config.epoch) as renderer:
+                if isinstance(layout, list):
+                    layout.clear()
+                self.assertEqual(renderer.layout, expected)
+                self.assertEqual(renderer.speakers, expected)
+                blocks = [renderer.process(frame) for frame in frames]
+                for frame, block in zip(frames, blocks):
+                    info = frame.info()
+                    self.assertEqual((block.native_profile, len(block.planes), block.start_sample, block.sample_count),
+                                     (6, len(expected), info.start_sample, info.sample_count))
+                self.assertIsNone(renderer.drain())
+            return concatenate(blocks)
+
+        # c_api_room.ec3 carries two top-back bed feeds. Keep each custom
+        # identity stationary while exchanging the actual directions.
+        left = ooa.Speaker(19, "custom", 101, (135, 30, 1.25))
+        right = ooa.Speaker(19, "custom", 0xffffffff, (-135, 30, 1.25))
+        pair = render((left, right))
+        swapped = render([replace(left, position=right.position), replace(right, position=left.position)])
+        self.assertNotEqual(pair[0], pair[1])
+        for a, b in zip(pair, reversed(swapped)):
+            self.assertLess(max(abs(x - y) for x, y in zip(a, b)), 1e-6)
+            self.assertGreater(max(map(abs, a)), 1e-3)
+        mono, = render([ooa.Speaker(19, "custom", 7, (0, 0, 1))])
+        self.assertGreater(max(map(abs, mono)), 1e-3)
+
+        # The same physical speakers, including the named LFE, can also
+        # arrive through the preset selector with an explicit polar profile.
+        with self.library.renderer("7.1.4", sample_rate=config.sample_rate, epoch=config.epoch,
+                                   profile="oamd", native_profile="ooa-polar-v1") as named:
+            from_array = render(named.speakers)
+            from_preset = concatenate(named.process(frame) for frame in frames)
+            self.assertEqual(from_array, from_preset)
+
+        with_bass = render([left, ooa.Speaker(3, "lfe", 0, None),
+                            ooa.Speaker(30, "lfe2", 0, (-60, -20, 1.5)), right])
+        self.assertEqual(with_bass[::3], pair)
+        self.assertFalse(any(with_bass[1]) or any(with_bass[2]))  # No LFE source.
+
+        # Four or more elevated feeds give the same height trim. Isolate the
+        # two signals on their exact axes, then use the spherical cosine rule
+        # to predict the inverse squared chord weights of the whole ring.
+        a, b, _, _ = render((left, right, ooa.Speaker(19, "custom", 3, (30, 30, 1)),
+                             ooa.Speaker(19, "custom", 4, (-30, 30, 1))))
+        ring = tuple(ooa.Speaker(19, "custom", i + 1, (360 * i / 64 - 177, 15, 2.5)) for i in range(64))
+        forward = render(list(ring))
+        backward = render(ring[::-1], "ooa-polar-v1")
+
+        def weights(source):
+            high, low = math.radians(30), math.radians(15)
+            vertical = math.sin(high) * math.sin(low)
+            horizontal = math.cos(high) * math.cos(low)
+            gains = [1 / (1 - vertical - horizontal * math.cos(math.radians(s.position[0] - source))) for s in ring]
+            norm = math.sqrt(sum(g * g for g in gains))
+            return [g / norm for g in gains]
+
+        for channel, (pcm, reverse, l, r) in enumerate(zip(forward, reversed(backward), weights(135), weights(-135))):
+            self.assertTrue(all(map(math.isfinite, pcm)))
+            self.assertGreater(max(map(abs, pcm)), 1e-4, channel)
+            self.assertLess(max(abs(x - y) for x, y in zip(pcm, reverse)), 1e-6, channel)
+            self.assertLess(max(abs(v - l * x - r * y) for v, x, y in zip(pcm, a, b)), 1e-6, channel)
 
     def test_object_identity_and_timing_cannot_alias_by_integer_wrap(self):
         scene = ooa.scene

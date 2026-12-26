@@ -8,12 +8,14 @@
 
 | 路径 | 可选扬声器布局 |
 | --- | --- |
-| [原生 JOC](rendering-oamd.md)、[TrueHD 第四呈现](formats/truehd.md#第四呈现渲染)的床与动态对象 | 2.0、5.1、5.1.2 顶侧、5.1.4、7.1、7.1.2 顶侧、7.1.4、7.1.6、9.1.4、9.1.6 |
-| [通用场景](rendering.md)与 [AC-4 对象渲染](formats/ac4-scene.md) | 上述十种，另有 5.1.2 顶前。通用场景包括 ADM、解码后绑定的 MPEG-H 场景和普通 DTS 场景 |
+| [原生 JOC](rendering-oamd.md)、[TrueHD 第四呈现](formats/truehd.md#第四呈现渲染)的床与动态对象 | 2.0、5.1、5.1.2 顶侧、5.1.2 顶前、5.1.4、5.1.6、7.1、7.1.2 顶侧、7.1.4、7.1.6、9.1、9.1.2 顶侧、9.1.4、9.1.6 |
+| [通用场景](rendering.md)与 [AC-4 对象渲染](formats/ac4-scene.md) | 上述 14 种。通用场景包括 ADM、解码后绑定的 MPEG-H 场景和普通 DTS 场景 |
 | [IAMF 直接经 OAR](formats/iamf-oar.md#oar-渲染器) | 2.0、5.1、5.1.4、7.1、7.1.4、9.1.6 |
 | [DTS-UHD PSR](formats/dts-uhd-objects.md#近场与扩散) | 5.1、7.1、5.1.4、7.1.4 |
 
-[7.1.6 与 9.1.4](rendering-oamd.md#716-和-914-目标)各有 14 路，前者含顶侧，后者含前宽。9.1.6 同时有这两对。原生路径遇到活动 ISF 信号时，表中前七种目标有对应矩阵。其余三种可显式选择 ID 5 的[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)。9.1.6 还可选用 ID 4 的投影近似。双耳属于单独的耳机输出，取决于构建能力。自定义扬声器坐标与各格式的准入规则见[渲染合同](rendering.md)。
+原生算法的活动 ISF 使用 2.0、5.1、5.1.2 顶侧、5.1.4、7.1、7.1.2 顶侧或 7.1.4 的标准矩阵。5.1.6、7.1.6、9.1、9.1.2、9.1.4、9.1.6 可选择 ID 5 的[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)。9.1.6 也可选择 ID 4。5.1.2 顶前没有同标签的内置矩阵。双耳输出依赖对应格式的耳机渲染器。
+
+[极坐标输出](rendering-oamd.md#极坐标输出)（ID 6）允许 1–64 路自定义几何。JOC 支持 C、C++、Python 和文件 CLI，TrueHD 第四呈现支持 C++ 和 Full 的 `ooa truehd render`。TrueHD 专用 C 读取器和 `libooa_io` 保留最多 16 路的具名目标。
 
 ## 载体与节目
 
@@ -28,7 +30,7 @@
 | [TrueHD 兼容呈现](formats/truehd.md) | 构建目录的 `ooa truehd decode` 从 major sync 读取连续 FBA，采样率为 44.1、48、88.2、96、176.4 或 192 kHz。0x31EA 和 0x31EB 支持单声道、以 L/R 为首的[六路与八路组分配](formats/truehd.md#选择兼容呈现)，包括 3.1.2、6.1、7.0、7.1 wide、顶侧和独立 LFE2。按呈现掩码选择参与解码的物理子流，输出交织 s24le | 已核对自写三子流、组合编码和 DEE 5.2.1、6.5.4 合成场景。四子流文件须显式选择呈现。C ABI 1.7 用 `OOA_TRUEHD_NATIVE_RATES` 启用扩展采样率。支持 −8 到 +7 的输出移位。显式 FIR 初态默认返回 `unsupported_filter_state`，[实验构建](formats/truehd.md#块解码与校验)的验证限于自写码流 |
 | [TrueHD 第四呈现](formats/truehd.md) | 实验性 `--presentation 3` 在 48 kHz 下还原 0x31EC 源信号，最多 16 列，支持四种子流组合、稀疏矩阵、限定插值与列重排 | 支持 AU 内第二块更新、基准与增量独立继承、矩阵噪声及净精度至 18 位的插值。两份 DEE 合成场景及两首发行曲的三条音轨已与独立解码器核对完整源列 PCM |
 | [TrueHD 声明与时间](formats/truehd.md) | `--embedded-oamd` 读取标记的 Evolution v0 载荷，按床、ISF 和动态对象核对列身份。显式偏移和唯一默认对象元素可得到更新起点、渐变终点及活动列。保留独立外部载荷对照 | 单一稳定节目，每 AU 最多一个 OAMD。外层时长、分组号和转码重复标志按原码报告，渲染拒绝外层时长。保护字段未经认证。默认渲染要求显式偏移，可对已知编码器选择缺省取零。分组与重复载荷的完整语义仍待验证 |
-| [TrueHD 对象渲染](formats/truehd.md#第四呈现渲染) | C ABI 1.7、实验性 C++ 工作线程与文件工具，48 kHz、单一默认对象元素。十种扬声器布局，支持床、动态对象、独立低频列、ISF、跨 AU 渐变、流尾裁剪和状态复制。离线工具可经 7.1.4 输出双耳 PCM | 需 libear，ISF 另需固定表，双耳选项需 OAR 和 IAMF 后端。7.1.6 和 9.1.4 的活动 ISF 需选 ID 5，9.1.6 可选 ID 4 或 5。两份 DEE 合成场景按缺省外偏取零核对声像与脉冲。显式外层持续时间与商业渲染参考待补充 |
+| [TrueHD 对象渲染](formats/truehd.md#第四呈现渲染) | C ABI 1.7、实验性 C++ 工作线程与文件工具，48 kHz、单一默认对象元素。14 种扬声器预设，支持床、动态对象、独立低频列、ISF、跨 AU 渐变、流尾裁剪和状态复制。离线工具可经 7.1.4 输出双耳 PCM | 需 libear，ISF 另需固定表，双耳选项需 OAR 和 IAMF 后端。7.1.6 和 9.1.4 的活动 ISF 需选 ID 5，9.1.6 可选 ID 4 或 5。两份 DEE 合成场景按缺省外偏取零核对声像与脉冲。显式外层持续时间与商业渲染参考待补充 |
 | [TrueHD 文件](formats/truehd.md#文件工具与容器) | `ooa` 和独立工具可读取裸流、MKV 的 A_TRUEHD、MP4 的 mlpa 和本地多轨连续分片。支持选轨、lacing、CodecDelay、DiscardPadding、MKV 显式分段、MP4 多段编辑（含重复区间和倒序排列的段，按保存的工作线程状态重放）与首尾、段间和连续空编辑、交错 trun 和可选 sidx、mfra | 容器由[原生读取器](SDK_BUILD.md#原生文件读取)解析。选中轨的导航索引须与相应片段一致。重放需要容器字节可直接寻址，耗时随重放跨度增长。纯空编辑列表、反向播放或变速段超出范围。[分段供给](formats/truehd.md#宿主分段供给)提供 C、Python 与构建树 C++ 接口，接收完整初始化段及逐块送入的 DASH 媒体段，可跨段重组 AU。[Python 读取器](PYTHON.md#truehd-解码与渲染)可交付源信号、扬声器或双耳 PCM |
 | [TrueHD 随机读取](formats/truehd.md#乱序读取) | C++20 宿主可在顺序输出时保存有上限的快照，回读已解出的 PCM。构建工具 `ooa truehd seek` 可对裸流、MKV 与 MP4 批量截取 | 单一配置的源列、扬声器或固定头位双耳。容器字节需能从文件直接寻址。C 宿主通过 `OOA_TRUEHD_CLONEABLE` 启用双耳快照 |
 | 文件工具 | 原生读取 AC-3/E-AC-3 裸流、MOV/MP4、Matroska、WAVE。`tracks` 列出容器流，`programmes` 列出所选音轨首个完整 AU 中的独立节目及其 dependent 数，`--stream` 选择实际索引，`--programme 0…7` 选择轨内节目 | 完整文件命令随 Full 和 Read 提供。单候选自动选择，多候选需显式选择。[Matroska 时间处理](HOST_API.md#matroska-时间处理)支持三种 lacing 的块级首尾裁剪及 CodecDelay 交集。编码类型与完整对象渲染资格分别检查 |
@@ -117,11 +119,12 @@ JOC 的 [48 kHz 双耳输出](HOST_API.md#原生双耳输出)由原生 7.1.4 渲
 | `ooa_room_v1`，ID 2，显式选择 | 床和动态点的 warp、两层 balance、封顶 trim；ISF 整环恒定增益 | 活动 ISF 槽位遇到生效的角向 warp、balance、非恒定 trim 或立体声中环非零 centre trim 时返回对应诊断 |
 | `ooa_isf_reference_v1`，ID 3，C/C++ 与 CLI 显式选择 | 以实际目标矩阵和固定 5.1.4 参考矩阵实现 ISF warp、分层 balance、非恒定 trim 与立体声 centre trim。床和动态点沿用 room v1 | Warp 适用于 5.1.X。工程近似允许系数极性翻转和能量随衰减量非单调变化 |
 | `ooa_isf_916_approx_v1`，ID 4，显式选择 | 在 9.1.6 上以 `704` 投影和 `504` 参考发送近似渲染 ISF，其他目标与 ID 3 相同 | 中性时前宽和顶侧的 ISF 分量为零，分层 balance 可驱动这四路。需同时具备两张矩阵 |
-| `ooa_isf_overlap_v1`，ID 5，显式选择 | 对 7.1.6、9.1.4、9.1.6 从 `704` 逐行计算前宽和顶侧的发送。其余七种目标与 ID 3 相同 | [有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)属于 OOA 工程近似。扩展布局下的活动 ISF 同时需要 `704` 和 `504` |
+| `ooa_isf_overlap_v1`，ID 5，显式选择 | 在六种扩展目标上插入前宽或顶侧对。其余目标与 ID 3 相同 | [有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)属于 OOA 工程近似。活动 ISF 需要对应基础矩阵和 `504` |
+| `ooa_polar_v1`，ID 6，显式选择 | 对物理方向计算等功率权重，ISF 由 7.1.4 投影 | [极坐标输出](rendering-oamd.md#极坐标输出)采用 OOA 自定义规则。输出数量与编码信号数分开计数 |
 
 各算法均保留源字段、来源与实际执行的 profile。公式和数值合同见 [v2](rendering-oamd.md)、[room v1](rendering-ooa-room.md) 与 [ISF reference v1](rendering-isf-reference.md)（含 ID 4 和 ID 5）。商业 renderer 的数值等价需要另外的参考验证。
 
-原生 C/C++ 目标布局为 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4、7.1.6、9.1.4、9.1.6，分别产生 2、6、8、8、10、10、12、14、14、16 个独立 PCM 平面，支持同一布局的通道顺序置换。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。9.1.6 在 7.1.4 之外增加前宽与顶侧两对，扬声器与声像器坐标取自 S448 的 22.2 配置（表 A.9），床、动态点与 LFE 可渲染，标准没有 9.1.6 的 ISF 矩阵。ID 1 至 3 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`。ID 1、2 可先因 balance 返回 `unsupported_balance`。ID 4 和 ID 5 的几何与算法见 [9.1.6 目标](rendering-oamd.md#916-目标)与 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)。CLI 提供同样的 10 个目标，见[文件工具](HOST_API.md#cli)。
+原生预设的[输出顺序](formats/truehd.md#第四呈现渲染)支持按扬声器身份重排。7.1.4 使用侧环绕、后环绕、顶前和顶后各一对，具体顺序与几何见[原生渲染合同](rendering-oamd.md#714-目标)。9.1.6 在 7.1.4 之外增加前宽与顶侧两对，扬声器与声像器坐标取自 S448 的 22.2 配置（表 A.9），床、动态点与 LFE 可渲染，标准没有 9.1.6 的 ISF 矩阵。ID 1 至 3 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`。ID 1、2 可先因 balance 返回 `unsupported_balance`。ID 4 和 ID 5 的几何与算法见 [9.1.6 目标](rendering-oamd.md#916-目标)与 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)。CLI 提供相同的 14 个预设，见[文件工具](HOST_API.md#cli)。
 
 自定义扬声器阵列需要独立的几何和分配规则。通用场景 renderer 的具名床可按身份直送到上述 12、14、16 路目标。点对象与 ADM DirectSpeakers 在 7.1.4 上按 BS.2051 System J（4+7+0）渲染，顶前、顶后取 U±045、U±135 并用实际的 ±30°、±135° 位置；9.1.6 在此之上加入 22.2（9+10+3）的 M±060 与 U±090。两者的点对象增益与 DirectSpeakers 降混同 Python EAR 一致，见[通用渲染合同](rendering.md#714-及其扩展布局)。
 

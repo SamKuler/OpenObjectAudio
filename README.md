@@ -77,9 +77,18 @@ ooa inspect tests/c_api_room.ec3
 ooa render tests/c_api_room.ec3 --target 5.1 --output room.wav
 ```
 
+### 按扬声器位置渲染
+
+Full 构建可直接使用 [22.2 布局文件](examples/layouts/22.2.json)。数组顺序决定输出声道顺序。
+
+```sh
+ooa render tests/c_api_room.ec3 --layout-file examples/layouts/22.2.json -o room-222.wav
+ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f32le
+```
+
 ## 格式支持
 
-[支持矩阵](docs/SUPPORT.md)分别列出声道解码、对象重构和空间渲染的范围。[扬声器布局](docs/SUPPORT.md#扬声器布局)由渲染路径决定，最高支持 9.1.6。
+[支持矩阵](docs/SUPPORT.md)分别列出声道解码、对象重构和空间渲染的范围。[扬声器布局](docs/SUPPORT.md#扬声器布局)按渲染路径列出。JOC 和 TrueHD 第四呈现提供 14 种预设，另可用[自定义几何](docs/rendering-oamd.md#极坐标输出)输出 1–64 路。
 
 | 格式 | 可用路径与边界 |
 | --- | --- |

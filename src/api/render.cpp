@@ -50,8 +50,11 @@ struct ooa_render_plan {
 namespace host {
 using namespace ooa;
 ooa_status render_target(const ooa_render_config& c, SpeakerLayout& result) {
-    if (c.layout == OOA_LAYOUT_CUSTOM)
+    if (c.layout == OOA_LAYOUT_CUSTOM) {
+        if (c.profile == OOA_OAMD_PROFILE && c.speakers.count > OamdRenderer::max_outputs)
+            return OOA_INVALID_ARGUMENT;
         return speakers(c.speakers, result);
+    }
     if (c.speakers.count)
         return OOA_INVALID_ARGUMENT;
     switch (c.layout) {

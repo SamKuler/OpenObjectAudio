@@ -814,6 +814,36 @@ void reference_exact_paths() {
     }
 }
 
+void polar_centre_trim() {
+    // An isolated centre correction on the 504 reference projects to a
+    // symmetric stereo pair with the same coefficient under either pan law.
+    auto native = decode(positive_centre_packet);
+    isolate_slot(native, 1, -6.);
+    Stream stream, flat;
+    stream.submit(native, 0, 0, 0, {}, JocSignalStatus::ok, 1);
+    flat.submit(with_controls(native, {}), 0, 0, 0, {}, JocSignalStatus::ok, 1);
+    const auto source = stream.take(1536), untrimmed = flat.take(1536);
+    const auto layout = make_oamd_layout(Layout::stereo);
+    const auto delta = [&](OamdRenderProfile profile) {
+        auto a = renderer(layout, isf_matrices, profile)->process(*source);
+        auto b = renderer(layout, isf_matrices, profile)->process(*untrimmed);
+        CHECK(a.audio && b.audio);
+        auto planes = a.audio->planes;
+        for (unsigned c = 0; c < 2; ++c)
+            for (unsigned n = 0; n < 1536; ++n) planes[c][n] -= b.audio->planes[c][n];
+        return planes;
+    };
+    const auto expected = delta(reference_v1);
+    const auto actual = delta(OamdRenderProfile::ooa_polar_v1);
+    double peak{};
+    for (unsigned c = 0; c < 2; ++c)
+        for (unsigned n = 0; n < 1536; ++n) {
+            peak = std::max(peak, std::abs(double(expected[c][n])));
+            CHECK(std::abs(actual[c][n] - expected[c][n]) < 2e-6);
+        }
+    CHECK(peak > 0.001);
+}
+
 void reference_stereo_vectors() {
     // Independently evaluated from the ETSI float32 matrices and the analytic
     // stereo projection. M2 and U1 are exercised as isolated reconstructed slots.
@@ -1103,6 +1133,7 @@ int main() {
         interrupted_constant_ramp();
         controls_and_provenance();
         reference_stereo_vectors();
+        polar_centre_trim();
         reference_signed_cancellation();
         reference_matrix_oracle();
         reference_pcm_grid();

@@ -923,8 +923,8 @@ ABI 1.7 在 `render_plan_execute` 后追加七个 `truehd_*` 入口。[C11 示�
 | 能力查询 | 可用条件和选择 |
 | --- | --- |
 | `OOA_CAP_TRUEHD_DECODE` | 核心内置。选择 `OOA_TRUEHD_TWO`、`OOA_TRUEHD_SIX`、`OOA_TRUEHD_EIGHT` 或 `OOA_TRUEHD_FOURTH`。四子流节目须明确选择呈现，其他流也可用 `OOA_TRUEHD_AUTO`。 |
-| `OOA_CAP_TRUEHD_RENDER` | 配置 libear。查询可带 `native_profile_known` 和 `native_profile`，目标为[十种扬声器布局](formats/truehd.md#第四呈现渲染)。 |
-| `OOA_CAP_TRUEHD_ISF` | 配置 libear 与固定 ISF 表。7.1.6 和 9.1.4 的活动 ISF 需显式选择 ID 5，9.1.6 可选 ID 4 或 5。 |
+| `OOA_CAP_TRUEHD_RENDER` | 配置 libear。查询可带 `native_profile_known` 和 `native_profile`，目标为[14 种扬声器布局](formats/truehd.md#第四呈现渲染)。 |
+| `OOA_CAP_TRUEHD_ISF` | 配置 libear 与固定 ISF 表。[扩展目标](rendering-isf-reference.md#有符号重叠算法-id-5)可显式选择 ID 5，9.1.6 还可选 ID 4。 |
 | `OOA_CAP_TRUEHD_BINAURAL` | 配置 libear 和 IAMF/OAR。先渲染至 7.1.4，再按虚拟扬声器身份滤波。 |
 
 ABI 1.7 通过 `required_flags` 协商可选行为，保持原有结构大小和函数表布局。先把所需标志写入 `ooa_capability_query`，查询对应能力。确认返回 `OOA_OK` 且 `supported=1` 后，用相同标志创建读取器。较早的库遇到未知标志返回 `OOA_UNSUPPORTED`。
@@ -1172,9 +1172,11 @@ ABI 1.5 让 C 宿主在解码前检查 IAMF 码流，并自行读取 MP4 中的 
 
 ABI 1.92 追加 `OOA_7_1_6`（11）与 `OOA_9_1_4`（12）。两种[14 路布局](rendering-oamd.md#716-和-914-目标)共享前八路，后六路通过 `renderer_speaker` 区分顶侧与前宽。按 `abi_minor >= 92` 和实际渲染能力选择。旧库遇到新目标返回 `OOA_UNSUPPORTED`。`OOA_BINAURAL` 保留数值 10。OAR 专用入口沿用原目标集。
 
+`OOA_9_1`、`OOA_9_1_2_TOP_SIDE`、`OOA_5_1_6` 的值分别为 13、14、15，旧库可能返回 `OOA_UNSUPPORTED`。JOC 自定义输出先用 `OOA_CAP_OAMD_RENDER` 查询 `native_profile_known=1` 和 `native_profile=OOA_NATIVE_RENDER_OOA_POLAR_V1`。创建时填入相同的算法选择，并设置 `profile=OOA_OAMD_PROFILE`、`layout=OOA_LAYOUT_CUSTOM` 和有序的 `speakers` 数组。主机可逐路调用 `renderer_speaker` 确认[极坐标输出](rendering-oamd.md#极坐标输出)。TrueHD 专用 C 读取器的布局值 0 表示交付解码信号。
+
 C ABI 的 `OOA_9_1_6`（值 9）提供 16 路目标，顺序为 L、R、C、LFE、侧左、侧右、后左、后右、前宽左、前宽右、顶前左、顶前右、顶侧左、顶侧右、顶后左、顶后右，几何与各类元素的规则见 [9.1.6 目标](rendering-oamd.md#916-目标)；ID 1 至 3 对活动 ISF 槽位返回 `OOA_UNSUPPORTED`。通过控制检查后诊断为 `missing_isf_matrix`，ID 1、2 可先因 balance 报告 `unsupported_balance`。ID 4 使用 `704` 和 `504` 做 [9.1.6 投影](rendering-isf-reference.md#916-近似算法-id-4)。
 
-ABI 1.93 新增 `OOA_NATIVE_RENDER_OOA_ISF_OVERLAP_V1`（ID 5）。它为 7.1.6、9.1.4、9.1.6 的活动 ISF 提供[近似矩阵](rendering-isf-reference.md#有符号重叠算法-id-5)。在能力查询和创建配置中设置 `native_profile_known=1`、`native_profile=5`。JOC 路径用 `OOA_CAP_OAMD_RENDER` 查询算法，单独用 `OOA_CAP_ISF` 查询表。TrueHD 路径的两项查询分别为 `OOA_CAP_TRUEHD_RENDER` 和 `OOA_CAP_TRUEHD_ISF`。查询表时保持 `native_profile_known=0`。算法可用且表缺失时仍可渲染床和动态对象。
+ABI 1.93 新增 `OOA_NATIVE_RENDER_OOA_ISF_OVERLAP_V1`（ID 5）。它为 5.1.6、7.1.6、9.1、9.1.2、9.1.4、9.1.6 的活动 ISF 提供[近似矩阵](rendering-isf-reference.md#有符号重叠算法-id-5)。在能力查询和创建配置中设置 `native_profile_known=1`、`native_profile=5`。JOC 路径用 `OOA_CAP_OAMD_RENDER` 查询算法，单独用 `OOA_CAP_ISF` 查询表。TrueHD 路径的两项查询分别为 `OOA_CAP_TRUEHD_RENDER` 和 `OOA_CAP_TRUEHD_ISF`。查询表时保持 `native_profile_known=0`。算法可用且表缺失时仍可渲染床和动态对象。
 
 C ABI 的 `OOA_7_1_4`（值 8）提供 12 路目标，适用于全部原生算法。PCM 顺序为 L、R、C、LFE、侧左、侧右、后左、后右、顶前左、顶前右、顶后左、顶后右。调用方为 `ooa_audio_buffer` 提供 12 路存储；`OOA_LAYOUT_CUSTOM` 可表达同一几何的其他顺序。C++ 对应 `OamdLayout::surround_7_1_4`。此布局追加值沿用 ABI 1.1 的结构和函数表；实际可用性通过创建实例检查，几何及控制合同见[7.1.4 目标](rendering-oamd.md#714-目标)。
 
@@ -1262,7 +1264,7 @@ ooa render input.ec3 --target binaural --native-profile ooa-room-v1 --binaural-f
 
 `ooa capabilities --library-path` 额外输出 `library_path`，记录能力查询函数所在动态库的加载路径。默认报告保持原字段。
 
-CLI 的原生扬声器目标为 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1.4` 和 `9.1.6`。其中 `5.1.2` 和 `7.1.2` 使用顶侧扬声器。`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前。`9.1.6` 输出 16 路，顺序同 `OOA_9_1_6`。以上 12、14 和 16 路布局的 `wave_mask` 为 0。查看 JSONL 的 `segment` 记录确认顺序。JOC、ADM 和 DTS 使用 `speakers`，TrueHD 使用 `channel_order`。通用场景渲染另可选 `5.1.2-top-front`，对应 ITU 2+5+0 顶前布局。`render --base` 显式请求基础声道呈现。完整 CLI 原生读取 AC-3/E-AC-3 裸流、MOV/MP4、Matroska 和 WAVE。各格式的输入范围见[支持矩阵](SUPPORT.md#载体与节目)。
+CLI 的原生扬声器预设为 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`5.1.6`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1`、`9.1.2`、`9.1.4` 和 `9.1.6`。双顶布局默认采用顶侧对，`5.1.2-top-front` 采用顶前对。`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前。`9.1.6` 输出 16 路，顺序同 `OOA_9_1_6`。以上 12、14 和 16 路布局的 `wave_mask` 为 0。查看 JSONL 的 `segment` 记录确认顺序。JOC、ADM 和 DTS 使用 `speakers`，TrueHD 使用 `channel_order`。自定义布局见[极坐标输出](rendering-oamd.md#极坐标输出)。`render --base` 显式请求基础声道呈现。完整 CLI 原生读取 AC-3/E-AC-3 裸流、MOV/MP4、Matroska 和 WAVE。各格式的输入范围见[支持矩阵](SUPPORT.md#载体与节目)。
 
 `--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）、`ooa-isf-916-approx-v1`（ID 4）和 `ooa-isf-overlap-v1`（ID 5）。`capabilities` 的 `native_render_profiles` 逐个查询这些 ID，只列出 C 接口报告支持的项。
 

@@ -390,6 +390,7 @@ if(OOA_LIBEAR_PREFIX)
     add_library(ooa_oamd_dsp STATIC
         src/renderers/oamd_mix.cpp
         src/renderers/oamd_gains.cpp
+        src/renderers/oamd_polar.cpp
         src/renderers/oamd_isf.cpp
         src/renderers/oamd_isf_controls.cpp
     )
@@ -429,6 +430,14 @@ if(OOA_LIBEAR_PREFIX)
         target_link_libraries(ooa_oamd_renderer PUBLIC ooa_joc_scene_binding PRIVATE ooa_oamd_dsp)
         set_target_properties(ooa_oamd_renderer PROPERTIES CXX_EXTENSIONS OFF)
         if(BUILD_TESTING AND OOA_ETSI_TABLES_DIR)
+            add_executable(ooa_oamd_polar_tests tests/oamd_polar_tests.cpp)
+            target_link_libraries(ooa_oamd_polar_tests PRIVATE ooa_oamd_renderer ooa_truehd_renderer)
+            target_compile_definitions(ooa_oamd_polar_tests PRIVATE
+                OOA_TEST_ETSI_HEADER="${ooa_etsi_header}")
+            set_target_properties(ooa_oamd_polar_tests PROPERTIES CXX_EXTENSIONS OFF)
+            add_test(NAME ooa.oamd_polar
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/truehd_render.py"
+                        --worker $<TARGET_FILE:ooa_oamd_polar_tests>)
             add_executable(ooa_oamd_renderer_tests tests/oamd_renderer_tests.cpp)
             target_link_libraries(ooa_oamd_renderer_tests PRIVATE ooa_oamd_renderer)
             target_compile_definitions(ooa_oamd_renderer_tests PRIVATE

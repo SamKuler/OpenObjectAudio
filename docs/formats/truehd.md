@@ -196,14 +196,20 @@ build/ooa truehd render --target 5.1 --start-sample 96000 --frames 48000 objects
 | `5.1` | L R C LFE Ls Rs |
 | `7.1` | L R C LFE Ls Rs Lb Rb |
 | `5.1.2` | L R C LFE Ls Rs Tsl Tsr |
+| `5.1.2-top-front` | L R C LFE Ls Rs Tfl Tfr |
 | `5.1.4` | L R C LFE Ls Rs Tfl Tfr Tbl Tbr |
+| `5.1.6` | L R C LFE Ls Rs Tfl Tfr Tsl Tsr Tbl Tbr |
 | `7.1.2` | L R C LFE Ls Rs Lb Rb Tsl Tsr |
 | `7.1.4` | L R C LFE Ls Rs Lb Rb Tfl Tfr Tbl Tbr |
 | `7.1.6` | L R C LFE Ls Rs Lb Rb Tfl Tfr Tsl Tsr Tbl Tbr |
+| `9.1` | L R C LFE Ls Rs Lb Rb Lw Rw |
+| `9.1.2` | L R C LFE Ls Rs Lb Rb Lw Rw Tsl Tsr |
 | `9.1.4` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tbl Tbr |
 | `9.1.6` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tsl Tsr Tbl Tbr |
 
-`--profile` 默认采用 [`native-room-s420-s448-v2`](../rendering-oamd.md)。可选 [`ooa-room-v1`](../rendering-ooa-room.md) 和 [`ooa-isf-reference-v1`](../rendering-isf-reference.md)。活动的 ISF 槽位需要相应矩阵。7.1.6、9.1.4 和 9.1.6 可直接渲染床与动态对象。活动 ISF 可显式选择 [`ooa-isf-overlap-v1`](../rendering-isf-reference.md#有符号重叠算法-id-5) 近似计算三种布局的发送，需要 `704` 和 `504`。9.1.6 另可选择 `ooa-isf-916-approx-v1`。默认算法在这些布局遇到活动 ISF 时报告 `missing_isf_matrix`。TrueHD 明确提供 LFE 和 LFE2 两列时，各自按对象增益送入同一 LFE，立体声目标丢弃两者。JOC 的低频绑定条件单独定义。
+Full 构建支持 `ooa truehd render --layout-file speakers.json input.thd output.f32le`。输出 1–64 路，按[极坐标布局文件](../rendering-oamd.md#极坐标输出)的数组顺序交织，使用 `ooa-polar-v1`。C++ 静态库的 `TruehdRenderResult::planes` 容量已扩展，使用方应与当前头文件一起重编。TrueHD C 读取器仍选择表中预设或双耳。
+
+`--profile` 默认采用 [`native-room-s420-s448-v2`](../rendering-oamd.md)。可选 [`ooa-room-v1`](../rendering-ooa-room.md) 和 [`ooa-isf-reference-v1`](../rendering-isf-reference.md)。活动的 ISF 槽位需要相应矩阵。活动 ISF 可显式选择 [`ooa-isf-overlap-v1`](../rendering-isf-reference.md#有符号重叠算法-id-5) 近似计算六种扩展目标的发送。9.1.6 另可选择 `ooa-isf-916-approx-v1`。默认算法在这些布局遇到活动 ISF 时报告 `missing_isf_matrix`。在 ID 1–5 下，TrueHD 明确提供 LFE 和 LFE2 两列时，各自按对象增益送入同一 LFE，立体声目标丢弃两者。JOC 的低频绑定条件单独定义。
 
 ### 耳机输出
 
@@ -353,7 +359,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 [容器测试](../../tests/truehd_containers.py)和[分片测试](../../tests/truehd_fragmented.py)覆盖轨道选择、时基量化、跨块裁剪、短编辑、连续与分散的空编辑、断片与损坏尾部。跨包拆分的 AU 覆盖长度字段和 major sync 头被切开、单包含多个 AU 及首尾残片、拆开 AU 的 lace、只含 AU 中段的包、裁剪归属、包时间戳约定、轨末与节目边界的残包及 MP4 编辑重放。[索引测试](../../tests/truehd_seek_container.py)用连续渲染切片及自写信号核对跨静音、重放和编码器短尾的区间，另测时长为 2⁶¹ 帧的静音段两端。[主 CLI 测试](../../tests/truehd_cli.py)经 C 函数表导出 WAVE 和 JSONL，校验双耳时钟和失败时原文件的保留。
 
-[对象渲染](../../tests/truehd_render.py)逐个激励十种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
+[对象渲染](../../tests/truehd_render.py)逐个激励 14 种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
 
 [分片 MP4 测试](../../tests/truehd_fragmented.py)用 90 kHz、44.1 kHz 和 10 kHz 媒体时钟核对同一组 48 kHz 编码列与扬声器输出，并在区间重放时检查[随机读取](../../tests/truehd_seek_container.py)。跨片重组用例包括单字节首包、多轨交错、长度字段拆分和重排编辑。[六档采样率测试](../../tests/truehd_containers.py)把 major sync 的采样率字段放在下一片首字节，逐样本核对 5.1 预测信号和仅保留一帧的末 AU。可选 `--ffmpeg` 覆盖六档采样率、立体声及 5.1 声道。两条由 FFmpeg 9.1 生成的 DASH 文件各含一个初始化段和四个媒体段。带尾部填充的 9,593 帧立体声解码与编码前整数一致。9,600 帧对象输入的 7.1.4 输出与裸流相同。两条流各取六个乱序区间，合计 3,768 帧与对应连续输出逐字节一致。
 

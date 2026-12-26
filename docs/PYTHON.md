@@ -1656,14 +1656,49 @@ playback_screen = PolarScreen(width_azimuth=120, aspect_ratio=2)
 
 ### 创建与使用渲染器
 
-`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False, dts_target_loudness=None, dts_drc=None)` 创建 `ooa.render.Renderer`。扬声器目标包括 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1.4` 与 `9.1.6`。两种 14 路目标要求 ABI 1.92，分别提供顶侧对和前宽对。通用场景另有 `5.1.2-top-front`。`speakers` 给出输出顺序。最后两个选项用于 [DTS-UHD 播放电平](#dts-uhd-播放电平)。
+`library.renderer(layout, sample_rate=…, epoch=0, profile="scene", native_profile=None, cold_start_first_target=False, screen="default", decorrelate=False, binaural_block_samples=None, binaural_filters=None, cloneable=False, adapt_bed=False, dts_target_loudness=None, dts_drc=None)` 创建 `ooa.render.Renderer`。扬声器预设包括 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`5.1.6`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1`、`9.1.2`、`9.1.4` 和 `9.1.6`。两种 14 路目标要求 ABI 1.92，分别提供顶侧对和前宽对。`5.1.2-top-front` 采用顶前对。`speakers` 给出输出顺序。最后两个选项用于 [DTS-UHD 播放电平](#dts-uhd-播放电平)。
 
 - `profile="scene"` 使用通用场景渲染器（`scene_render`）。`screen` 指定物理点映射、ADM screenRef 与 screenEdgeLock 使用的播放屏幕，可用 `"default"`（BS.2076 默认屏幕）、`ooa.scene.PolarScreen`、`CartesianScreen` 或 `None`（停用屏幕处理）。`decorrelate=True` 为 ADM diffuse 启用 BS.2127 去相关，增加 255 样本直达声延迟和 511 样本尾音。含 diffuse 的对象需要启用此项。
-- `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1`、`ooa-isf-916-approx-v1` 或 `ooa-isf-overlap-v1`。后者从 ABI 1.93 起可用。对带活动 ISF 的输入，检查 `library.capability_report()["native_render_profiles"]` 中的算法和 `library.capabilities()["isf"]`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
+- `profile="oamd"` 使用原生 OAMD 渲染器（`oamd_render`），消费 `decoder(intent="scene", native=True)` 交付的原生帧。`native_profile` 可选 `s420-s448-v2`、`ooa-room-v1`、`ooa-isf-reference-v1`、`ooa-isf-916-approx-v1`、`ooa-isf-overlap-v1`（ABI 1.93）或 `ooa-polar-v1`（ID 6）。对带活动 ISF 的输入，检查 `library.capability_report()["native_render_profiles"]` 中的算法和 `library.capabilities()["isf"]`。各算法的适用范围见[原生渲染合同](rendering-oamd.md)。
 
 `process(frame)` 返回 Python 自有的 `RenderedBlock`。`native_profile` 为实际执行的原生算法 ID，通用场景为 `None`。`delay_samples` 给出渲染器延迟，解码器延迟见 `StreamConfig.delay_samples`。`filter_tail` 沿用输入帧的滤波尾帧标记，渲染器 `drain()` 排出的尾音也带此标记。`drain()` 结束输入，交付剩余尾音，排空后返回 `None`。`reset(epoch)` 清空历史并接受该 epoch 的帧。
 
 `renderer.clone(epoch)` 适用于 `profile="scene"`。副本从下一样本继续，保留布局、声道床适配设置、增益平滑和滤波历史。扬声器渲染器默认可克隆。
+
+### JOC 自定义扬声器输出
+
+将有序的 `ooa.Speaker` 序列作为 `layout` 传给 `library.renderer`，并指定 `profile="oamd"`。序列布局自动选择 `ooa-polar-v1`，也可以显式指定同名算法。检查 `library.capability_report()["native_render_profiles"].get("ooa-polar-v1") == 6` 可确认当前库提供该算法。缺少相应能力时创建会抛出 `ooa.CapabilityError`。具名布局可显式选择该算法，省略时保留库的默认值。
+
+每个输出用 `Speaker(role, name, custom_id, position)` 描述。共 1–64 路，至少有一路全频扬声器。
+
+- 全频扬声器的 `position` 为 `(方位角, 仰角, 距离)`，方位角 −180° 至 180°，正前方为 0°、向左为正。仰角 −90° 至 90°，向上为正。距离取有限正数，声像按方向分配。
+- 自定义角色为 19，`custom_id` 在同一布局内唯一，取 1 至 4294967295。具名角色的 `custom_id` 为 0。LFE（3）和 LFE2（30）的位置可为 `None`。
+- `renderer.speakers` 按提交顺序给出实际输出，名称由数值角色确定。第 `i` 路对应 `block.planes[i]`。创建完成后可复用或修改原列表。
+
+以下示例处理一个配置保持不变的 JOC 文件。
+
+```python
+import ooa
+
+outputs = [
+    ooa.Speaker(19, "custom", 101, (35, 0, 2.0)),
+    ooa.Speaker(19, "custom", 102, (-35, 0, 2.0)),
+    ooa.Speaker(19, "custom", 103, (135, 30, 1.5)),
+    ooa.Speaker(19, "custom", 104, (-135, 30, 1.5)),
+    ooa.Speaker(3, "lfe", 0, None),
+]
+with library.decoder(intent="scene", native=True) as decoder:
+    events = decoder.decode(ooa.read_chunks("room.ec3"))
+    config = next(events)
+    with library.renderer(outputs, profile="oamd", sample_rate=config.sample_rate,
+                          epoch=config.epoch) as renderer:
+        for frame in events:
+            with frame:
+                block = renderer.process(frame)
+            print(block.start_sample, block.native_profile, len(block.planes))
+```
+
+该序列接口用于 JOC 的原生帧。TrueHD 读取器与文件接口仍使用具名布局。TrueHD 可选的算法单独查询 `truehd_render_profiles`。
 
 ### 双耳快照
 
@@ -1751,6 +1786,8 @@ with library.decoder(intent="scene", native=True) as decoder:
 [MPEG-H 宿主测试](../tests/mpegh_host.py)用自写双频信号、[相依帧频谱](../tests/fixtures/mpegh_history.py)、[长短窗切换序列](../tests/fixtures/mpegh_windows.py)和 [KBD 与 TNS 序列](../tests/fixtures/mpegh_tns.py)逐点对照格型滤波、IMDCT 和重叠相加结果，覆盖逐字节 MHAS、整帧裁剪后的历史、裸帧、内嵌预卷、从独立长短窗跳转和异常恢复。[多声道向量](../tests/fixtures/mpegh_bed.py)为每路分配不同频率，逐样本核对交错顺序、相依帧与跳转后的 PCM。使用 `--disabled` 检查缺少 MPEG-H FD 的构建。
 
 [安装消费工程](../tests/installed/README.md)中的 `ooa.installed_python` 使用安装后的库、包和 CLI 运行 `tests/python_wrapper_tests.py`：函数表与能力（核心 SDK 中验证 `CapabilityError`）；`from ooa import *` 导出文档中使用的名称；`c_api_mono.ac3`、`coupled_core.ac3` 的 PCM 与 CLI 逐位一致，1、7、4096 字节分块与整块相同；节目 0、1、7 的选择与 CLI 一致且互不相同；16 个具名信号的身份与顺序；缺席节目与超范围节目的错误；超出 C 类型的整数被拒绝；配置变化的 epoch 与各段 PCM，以及从 `2⁶⁴−1` 回绕到 `0`；200 次 decode/reset 后不残留旧配置；手动 push/receive、END 重复、reset 重放；重复 close、关闭后使用、异常退出、截断输入，以及示例程序的输出。完整 SDK 通过 `OOA_TEST_FIXTURE` 使用构建树的 `ooa_cli_fixture` 生成多节目输入。完整场景用 `c_api_room.ec3` 检验：`inspect` 意图的元素、更新与来源和 CLI `inspect` 逐帧相同，原生 OAMD 渲染（缺省与 `ooa-room-v1`）的 5.1.4 输出与 CLI `render` 写出的 WAVE 逐位相同。给出 `OOA_ADM_FIXTURE_DIR`（`ooa_adm_c_api_fixture` 写入的目录）时另测 ADM 读取：节目、长度、TrackUID、CHNA 行与对象路径；PCM 与 DirectSpeakers 字段；运动的精确分数时刻；seek、position、关闭后的帧与元数据；路径、bytes、memoryview 与文件对象读出相同的帧，文件对象不被关闭；节目缺席、XML 损坏与文件读取异常的诊断；同一 ADM 帧的 Python 副本（经 `frame_create` 重建）与原生帧渲染结果逐位相同，高度床各扬声器只在自己的输出声道出现，渲染器 epoch 不符时拒绝、reset 后恢复。
+
+自定义布局测试用 `c_api_room.ec3` 的顶后双床验证方向与输出顺序。先用四只高位扬声器测得两路轴上信号，保持相同的高度 trim，再用仰角 15°、水平间隔 5.625° 的 64 路环形阵列渲染。按球面余弦公式独立计算平方弦长的倒数并作等功率归一化，逐路核对 PCM、非零输出及反序结果。另测单声道、LFE 与 LFE2、具名和数组形式的 7.1.4 等价性、65 路拒绝及缺少算法时的诊断。
 
 ABI 1.6 的原生双耳测试以同一份 `c_api_room.ec3` 为输入，将 `ooa-room-v1` 的双耳 PCM 与先输出 7.1.4、再以具名声道床送入通用场景双耳渲染器的 PCM 逐样本对照，覆盖解码器尾帧、渲染尾音、算法 ID、延迟、有效区间、头部姿态、切换滤波器及重置重放。
 

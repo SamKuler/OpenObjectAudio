@@ -20,6 +20,7 @@ def native_profiles(abi_minor):
     profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4}
     if abi_minor >= 93:
         profiles["ooa-isf-overlap-v1"] = 5
+    profiles["ooa-polar-v1"] = 6
     return profiles
 
 
@@ -984,7 +985,11 @@ class FileConsumerTests(unittest.TestCase):
             self.assert_wave(wav, 6, 2688)
             frames = [r for r in self.rows(wav) if r["type"] == "frame"]
             self.assertEqual([r["render"]["native_profile"] for r in frames], [profile, profile])
-            waves.append(memoryview(wav_payload(wav)).cast("f"))
+            pcm = memoryview(wav_payload(wav)).cast("f")
+            if name == "ooa-polar-v1":
+                self.assertGreater(max(map(abs, pcm)), 0.01)
+            else:
+                waves.append(pcm)
         default, explicit_v2, room, *isf_profiles = waves
         self.assertEqual(default, explicit_v2)
         for wave in isf_profiles:
@@ -998,6 +1003,110 @@ class FileConsumerTests(unittest.TestCase):
         for args in (("--native-profile", "unknown"), ("--base", "--native-profile", "ooa-room-v1")):
             self.run_cli("render", source, "--target", "5.1", *args, "-o", refused, ok=False)
             self.assertFalse(refused.exists())
+
+    def test_truehd_polar_output_order(self):
+        if not json.loads(self.run_cli("capabilities").stdout)["features"]["truehd_render"]:
+            self.skipTest("TrueHD rendering unavailable")
+        from truehd_render import timeline
+        source = self.work / "custom.thd"
+        source.write_bytes(timeline())
+        path = self.work / "physical.json"
+        room = [{"id": i + 1, "azimuth": i * 360 / 64 - 180, "elevation": 0} for i in range(64)]
+
+        def render(speakers, name, *args):
+            path.write_text(json.dumps({"speakers": speakers}))
+            output = self.work / (name + ".f32le")
+            self.run_cli("truehd", "render", "--layout-file", path, *args, source, output)
+            return list(struct.iter_unpack("<64f", output.read_bytes()))
+
+        pcm = render(room, "full")
+        self.assertEqual(len(pcm), 353)
+        self.assertGreater(max(abs(x) for row in pcm for x in row), 0.01)
+        reverse = render(room[::-1], "clip", "--start-sample", "41", "--frames", "286")
+        self.assertEqual(reverse, [row[::-1] for row in pcm[41:327]])
+        rejected = self.work / "rejected.f32le"
+        for other in (("--target", "5.1"), ("--layout-file", path)):
+            self.run_cli("truehd", "render", "--layout-file", path, *other, source, rejected, ok=False)
+            self.assertFalse(rejected.exists())
+
+    def test_joc_polar_output_order(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if not caps["features"]["joc"] or "ooa-polar-v1" not in caps["native_render_profiles"]:
+            self.skipTest("custom polar JOC rendering unavailable")
+        room = Path(__file__).with_name("c_api_room.ec3")
+        layout = self.work / "room.json"
+
+        def render(speakers, name, *options):
+            layout.write_text(json.dumps({"speakers": speakers}))
+            out = self.work / f"{name}.wav"
+            self.run_cli("render", room, "--layout-file", layout, *options, "-o", out)
+            self.assertEqual(self.assert_wave(out, len(speakers), 2688), 0)
+            rows = self.rows(out)
+            segment, = (r for r in rows if r["type"] == "segment")
+            self.assertEqual((segment["target"], segment["wave_mask"], segment["channels"]),
+                             ("custom", 0, len(speakers)))
+            self.assertEqual([r["render"]["native_profile"] for r in rows if r["type"] == "frame"], [6, 6])
+            self.assertEqual(len(segment["speakers"]), len(speakers))
+            for given, actual in zip(speakers, segment["speakers"]):
+                self.assertEqual(actual["custom_id"], given.get("id", 0))
+                self.assertEqual(actual["name"], given.get("role", "custom").lower())
+                polar = [given["azimuth"], given["elevation"], given.get("distance", 1)] if "azimuth" in given else None
+                self.assertEqual(actual["polar"], polar)
+            pcm = wave_planes(out)
+            self.assertTrue(all(math.isfinite(x) for plane in pcm for x in plane))
+            return pcm
+
+        # The two active rows are top-back L/R. Put their directions in
+        # the last two columns, beyond every named layout, then reverse.
+        speakers = [{"id": 10, "azimuth": 45, "elevation": 15}, {"id": 11, "azimuth": -45, "elevation": 15}]
+        speakers += [{"id": 100 + i, "azimuth": 18 * (i % 20) - 180, "elevation": (-30, 0, 55)[i // 20]}
+                     for i in range(60)]
+        speakers += [{"id": 4294967295, "azimuth": 135, "elevation": 30, "distance": 1.5},
+                     {"id": 1, "azimuth": -135, "elevation": 30}]
+        forward = render(speakers, "forward")
+        reverse = render(speakers[::-1], "reverse", "--native-profile", "ooa-polar-v1")
+        for plane in forward[-2:]:
+            self.assertGreater(max(map(abs, plane)), 1e-3)
+        self.assertNotEqual(forward[-2], forward[-1])
+        for a, b in zip(forward, reversed(reverse)):
+            self.assertLess(max(abs(x - y) for x, y in zip(a, b)), 1e-6)
+        centre = {"id": 7, "azimuth": 0, "elevation": 0}
+        mono, = render([centre], "mono")
+        self.assertGreater(max(map(abs, mono)), 1e-3)
+        lfe, full, lfe2 = render([{"role": "LFE"}, centre, {"role": "LFE2", "azimuth": 0, "elevation": -10}], "lfes")
+        self.assertEqual(full, mono)
+        self.assertFalse(any(lfe) or any(lfe2))
+
+    def test_joc_polar_layout_errors_leave_inputs_intact(self):
+        room = Path(__file__).with_name("c_api_room.ec3")
+        out = self.work / "refused.wav"
+        layout = self.work / "speakers.json"
+        point = {"id": 1, "azimuth": 30, "elevation": 0}
+
+        def reject(source, *args):
+            result = self.run_cli("render", source, "--layout-file", layout, *args, "-o", out, ok=False)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertFalse(out.exists() or Path(str(out) + ".jsonl").exists())
+
+        for speakers in ([], [dict(point, id=i + 1) for i in range(65)], [point, point], [{"role": "LFE2"}],
+                         [dict(point, id=0)], [dict(point, id=2**32)], [dict(point, id=2.5)],
+                         [dict(point, azimuth=181)], [dict(point, elevation=-91)], [dict(point, distance=0)],
+                         [dict(point, role="LFE")], [point, {"role": "LFE", "azimuth": 30}]):
+            with self.subTest(speakers=speakers):
+                layout.write_text(json.dumps({"speakers": speakers}))
+                reject(room)
+        layout.write_text('{"speakers":[')
+        reject(room)
+        layout.write_text(json.dumps({"speakers": [point]}))
+        for args in (("--target", "5.1"), ("--base",), ("--native-profile", "ooa-room-v1")):
+            reject(room, *args)
+        iamf = self.work / "other.iamf"
+        subprocess.run([fixture, "iamf-presentations", iamf], check=True)
+        reject(iamf)
+        before = layout.read_bytes()
+        self.run_cli("render", room, "--layout-file", layout, "--overwrite", "-o", layout, ok=False)
+        self.assertEqual(layout.read_bytes(), before)
+        self.assertFalse(Path(str(layout) + ".jsonl").exists())
 
     def test_sample_rate_flag_alone_invalidates_the_room_mantissas(self):
         # Changing only fscod shifts the bit allocation in block 1. In block 2
@@ -1256,10 +1365,13 @@ class FileConsumerTests(unittest.TestCase):
             self.assertFalse(any(rows[row::4]))
 
         # 5.1.4: L, R, C, LFE, Ls, Rs, Tfl, Tfr, Tbl, Tbr. Neutral controls reuse the
-        # target's ISF matrix in every profile.
+        # target's ISF matrix in the native room profiles. The polar
+        # projector starts on the 7.1.4 reference for all target geometries.
         profiles = native_profiles(caps["abi_minor"])
         outputs = []
         for name, profile in profiles.items():
+            if name == "ooa-polar-v1":
+                continue
             wav = self.work / f"neutral-{name}.wav"
             self.run_cli("render", neutral, "--target", "5.1.4", "--native-profile", name, "-o", wav)
             self.assert_wave(wav, 10, 2688)
@@ -1269,6 +1381,22 @@ class FileConsumerTests(unittest.TestCase):
         for output in outputs[1:]:
             self.assertEqual(output, outputs[0])
         neutral_pcm = memoryview(outputs[2]).cast("f")
+
+        # One full-band destination receives the signed sum of the 7.1.4
+        # matrix columns, including the movement of a non-neutral M ring.
+        one = self.work / "single.json"
+        one.write_text('{"speakers":[{"id":7,"azimuth":0,"elevation":0}]}')
+        for source in (neutral, back):
+            raw = self.work / f"{source.stem}-714.wav"
+            polar = self.work / f"{source.stem}-polar.wav"
+            self.run_cli("render", source, "--target", "7.1.4", "--native-profile", "ooa-isf-reference-v1",
+                         "-o", raw)
+            self.run_cli("render", source, "--layout-file", one, "-o", polar)
+            planes = wave_planes(raw)
+            result, = wave_planes(polar)
+            self.assertEqual(len(result), len(planes[0]))
+            self.assertGreater(max(map(abs, result)), 0.001)
+            self.assertLess(max(abs(sum(row) - x) for row, x in zip(zip(*planes), result)), 2e-6)
 
         # A listener balance on the M ring is refused by v2 and room v1 ...
         refused = self.work / "refused.wav"

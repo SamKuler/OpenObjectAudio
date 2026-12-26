@@ -14,7 +14,7 @@ from functools import cached_property
 import os
 from pathlib import Path
 import sys
-from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequence
 
 if TYPE_CHECKING:
     from .ac4 import Ac4Playback, Ac4Reader
@@ -80,7 +80,7 @@ OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
 NATIVE_RENDER_PROFILES = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3,
-                          "ooa-isf-916-approx-v1": 4, "ooa-isf-overlap-v1": 5}
+                          "ooa-isf-916-approx-v1": 4, "ooa-isf-overlap-v1": 5, "ooa-polar-v1": 6}
 ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surround_right", "side_left",
          "side_right", "rear_left", "rear_right", "top_front_left", "top_front_right", "top_side_left",
          "top_side_right", "top_middle_left", "top_middle_right", "top_rear_left", "top_rear_right",
@@ -1153,7 +1153,7 @@ class Library:
                            bed=bed, objects=objects, spread=spread, hoa=hoa, mae=mae,
                            positions=positions, downmix_id=downmix_id)
 
-    def renderer(self, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
+    def renderer(self, layout: str | Sequence[Speaker], *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",
                  decorrelate: bool = False, binaural_block_samples: int | None = None,
                  binaural_filters: str | None = None, cloneable: bool = False,
@@ -1161,7 +1161,7 @@ class Library:
                  dts_target_loudness: float | None = None, dts_drc: str | None = None,
                  hoa_playback_distance_m: float = 0.0, point_panner: str = "ear",
                  adm_cartesian: str = "polar"):
-        """A scene or native OAMD renderer for a named layout. See ooa.render.Renderer."""
+        """A renderer for a named layout or an ordered sequence of OAMD speakers. See ooa.render.Renderer."""
         from .render import Renderer
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
                         native_profile=native_profile, cold_start_first_target=cold_start_first_target,

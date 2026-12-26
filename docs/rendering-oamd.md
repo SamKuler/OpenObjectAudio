@@ -4,7 +4,7 @@
 
 ## 呈现规则
 
-库 0.3.0（ABI 1.104）提供默认 v2 和四个显式可选算法。它们共用帧所有权、定时过渡和目标扬声器身份。默认 v2 的呈现规则见下文。其他算法包括 [OOA room v1](rendering-ooa-room.md)、[ISF reference v1](rendering-isf-reference.md)、[9.1.6 投影](rendering-isf-reference.md#916-近似算法-id-4)和[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)。
+库 0.3.0（ABI 1.104）提供默认 v2 和五个显式可选算法。它们共用帧所有权、定时过渡和目标扬声器身份。默认 v2 的呈现规则见下文。其他算法包括 [OOA room v1](rendering-ooa-room.md)、[ISF reference v1](rendering-isf-reference.md)、[9.1.6 投影](rendering-isf-reference.md#916-近似算法-id-4)、[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)和[极坐标输出](#极坐标输出)。
 
 默认 profile 为 `native_room_s420_s448_v2`（编号 1）。编号 0 保留为 v1 的历史身份。ROOM、SCREEN、实际扬声器 snap 和区域身份采用 [TS 103 420](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf)；轴向声像、三轴尺寸、divergence、目标增益过渡及动态点的默认 trim 采用 [TS 103 448](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf) 的对应算法。该具名组合具有独立数值合同，商业 renderer 等价性另行验证。
 
@@ -20,7 +20,7 @@
 | 对象 gain / inactive | 对象幅度与空间端点相乘；inactive 的新目标为零并遵循原 ramp |
 | priority | 保留源排序信息，完整混音保持其幅度 |
 
-`make_oamd_layout` 提供 stereo、5.1、7.1、5.1.2 顶侧、5.1.4、7.1.2 顶侧、7.1.4、7.1.6、9.1.4 和 9.1.6，分别交付 2、6、8、8、10、10、12、14、14、16 个 PCM 平面。预设采用此 profile 的标称安装位置；创建时核对角色与几何，输出顺序可以置换。设备校准和 bass management 由宿主承担。这些目标每个逻辑角色只有一个物理扬声器，`distribute_bed_channels` 置位时仍采用 S448 表 6。原始分配标志保留；自定义墙面阵列需要另行提供成员几何与分配规则。5.1 源的 Ls 到 7.1 目标落在侧方通道，后方通道仍为零。
+`make_oamd_layout` 提供 2.0、5.1、5.1.2 顶侧、5.1.2 顶前、5.1.4、5.1.6、7.1、7.1.2 顶侧、7.1.4、7.1.6、9.1、9.1.2 顶侧、9.1.4、9.1.6。各预设的[输出顺序](formats/truehd.md#第四呈现渲染)在两种载体之间一致。预设采用此 profile 的标称安装位置；创建时核对角色与几何，输出顺序可以置换。设备校准和 bass management 由宿主承担。这些目标每个逻辑角色只有一个物理扬声器，`distribute_bed_channels` 置位时仍采用 S448 表 6。原始分配标志保留；自定义墙面阵列需要另行提供成员几何与分配规则。5.1 源的 Ls 到 7.1 目标落在侧方通道，后方通道仍为零。
 
 v2 在目标匹配 5.1、5.1.2 或 5.1.4 且源 `warp_mode == 1` 时执行 5.1.X warp。此时活动动态点采用 `Y′ = min(1, 2Y)`，活动非 LFE 标签床和 ISF 变换返回 `unsupported_warp`。其余情况下，动态点采用原坐标，固定床及 ISF 沿用各自支持的路由与矩阵。目标匹配依据扬声器身份和几何，同为 8 路的 5.1.2 与 7.1 具有各自语义。原生 warp 位始终保留。
 
@@ -77,6 +77,53 @@ ISF 使用 TS 103 190-2 表 A.37 对应的 `704` 矩阵，包含 11 个全频输
 - **Warp**：9.1.6 不是 5.1.X 目标，各 profile 都旁路 warp。room v1 与 ISF reference v1 的床、点控制规则不变，作用于上表的扬声器。
 - **ISF**：TS 103 190-2 附件 A.2.1 没有带前宽或六个顶部输出的矩阵。ID 1 至 3 对通过控制检查的活动 ISF 槽位返回 `missing_isf_matrix`，诊断给出槽位。ID 1、2 遇到超出其范围的 balance 时先报告 `unsupported_balance`。ID 4 经 S448 点声像把 7.1.4 矩阵投到 9.1.6，并使用 5.1.4 参考矩阵计算残差，属于 OOA 自定义近似，规则与局限见 [9.1.6 近似](rendering-isf-reference.md#916-近似算法-id-4)。ID 5 在中性条件下也可由同号系数驱动前宽和顶侧，见[有符号重叠算法](rendering-isf-reference.md#有符号重叠算法-id-5)。
 - **通用场景 renderer**：具名床按身份直送 16 路；ADM 点对象与 7.1.4 一样返回 `unsupported_object_layout`。
+
+## 极坐标输出
+
+`ooa-polar-v1`（ID 6）从每个动态对象的位置直接求出 1–64 路发送增益。输出路数包含低频通道。JOC 的重构行数和 TrueHD 的编码列数由输入决定。此算法采用 OOA 的空间与增益定义。
+
+### 布局文件
+
+Full 的 `ooa render` 对 JOC 输出 WAV 与 JSONL，`ooa truehd render` 对第四呈现输出交织的小端 float32。两条命令均可用 `--layout-file` 取代 `--target`，自动选择 ID 6。
+
+```json
+{
+  "speakers": [
+    {"id": 1, "azimuth": 30, "elevation": 0},
+    {"id": 2, "azimuth": -30, "elevation": 0},
+    {"role": "LFE"},
+    {"id": 3, "azimuth": 90, "elevation": 30},
+    {"id": 4, "azimuth": -90, "elevation": 30}
+  ]
+}
+```
+
+- 数组顺序就是 PCM 平面或交织列顺序。每个全频扬声器的 `id` 为互异的正 32 位无符号整数。至少需要一个全频扬声器。
+- 方位角为 −180° 到 180°，左正右负。仰角为 −90° 到 90°，上正下负。距离默认 1，正值保留给宿主校准，计算方向时归一化。
+- `LFE` 与 `LFE2` 各允许一个，只接收相同身份的低频源。JOC 仍受自身低频绑定条件限制。源轨没有对应低频信息时，该路静音。
+- 布局文件最大 64 KiB。WAV 的声道掩码为零，实际角色、方向和 ID 见同名 JSONL 的 `segment.speakers`。原始 float32 的每帧字节数为输出路数乘 4。
+
+[22.2 示例](../examples/layouts/22.2.json)按 [ITU-R BS.2051-3 表 10](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2051-3-202205-I%21%21PDF-E.pdf#page=15) 的 System H 顺序列出 24 个输出，方向取 libear 0.9.0 的 `9+10+3` 标称值。第 4 和第 10 路为两个低频通道。
+
+### 声像与控制
+
+将房间位置变换为 `p = (2x−1, 1−2y, z)`。半径大于 1 时沿原方向缩到单位球面。每只合格全频扬声器的单位方向为 `uᵢ`，角向扩散量为三轴尺寸平方和 `b`。发送权重与 `1 / (‖p−uᵢ‖² + b)` 成比例，再归一化至平方和 1。位于中心的点源均分功率。点源与扬声器重合时仅向重合方向发送，多只同方向扬声器均分功率。
+
+吸附选择最近的合格方向，等距时均分功率。水平发散使用左右两个虚拟点，偏移量为 `min(divergence/2, x, 1−x)`，两组增益相加后归一化。声床优先按身份直送，缺少对应扬声器时使用标称方向。前后平衡或 warp 引起的深度变化先作用于方向，再重新分配。对象增益、trim 和跨帧渐变沿用原生渲染器。
+
+水平区以方位角绝对值划分。屏幕区为 0°–45°，中心区至 15°，侧区大于 45° 且小于 110°，后区从 110° 起。仅环绕模式允许大于 45° 且小于 135° 的方向。正仰角扬声器由高度区单独控制。关闭高度区时保留下方声源的负高度。目标的中层计数取非正仰角且方位角绝对值大于 45° 的全频扬声器数，上层计数取正仰角数。两者决定 trim 配置，中层计数为 2 时启用 5.1 类 warp 规则。
+
+活动 ISF 先按 `704` 与 `504` 计算带符号的参考发送，再把 7.1.4 的每个全频方向投影到物理扬声器并线性叠加。中置 trim 依照实际目标选择。缺少必需矩阵时返回 `missing_isf_matrix`。
+
+### 接口范围
+
+| 入口 | 自定义 1–64 路 |
+| --- | --- |
+| JOC | C++ `OamdRenderConfig::target`、[C 渲染器](HOST_API.md)、[Python](PYTHON.md)、Full 的 `ooa render` |
+| TrueHD 第四呈现 | C++ `TruehdRenderer`、Full 的 `ooa truehd render` |
+| TrueHD 专用 C 读取器、`libooa_io`、`ooa truehd seek` | 使用最多 16 路的具名预设 |
+
+[极坐标回归](../tests/oamd_polar_tests.cpp)核对独立增益、重合方向、低频隔离、下层声像、无可用方向时的恢复、声道排列和 TrueHD 的 64 平面时序。
 
 ## 时序与生命周期
 

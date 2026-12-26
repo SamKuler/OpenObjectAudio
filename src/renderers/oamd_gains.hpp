@@ -35,13 +35,19 @@ struct IsfReference {
            profile == OamdRenderProfile::ooa_isf_overlap_v1;
 }
 
+struct PolarGeometry;
 struct Target {
     SpeakerLayout layout;
     IsfMatrices isf; // [format][canonical M/U/L/Z row][target plane]
     unsigned mid{}, top{}; // S448 surround/rear and upper speaker counts.
     OamdRenderProfile profile{OamdRenderer::profile};
     std::optional<IsfReference> reference;
+    std::shared_ptr<const PolarGeometry> polar;
 };
+[[nodiscard]] OamdRenderError prepare_polar(Target&, std::span<const OamdIsfMatrixView>);
+[[nodiscard]] Gains polar_gains(const Target&, XYZ, OamdZones, bool snap, const XYZ& size, double divergence);
+[[nodiscard]] Gains polar_bed(const Target&, OamdSpeaker, double depth_shift);
+[[nodiscard]] OamdRenderError polar_isf(const Target&, OamdIsfSlot, const OamdTrimConfig&, bool warp, Gains&);
 [[nodiscard]] std::optional<Target> qualify(SpeakerLayout layout);
 
 [[nodiscard]] XYZ coordinate(SpeakerRole role);

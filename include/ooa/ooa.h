@@ -105,7 +105,10 @@ enum {
     /* ABI 1.93: OOA signed overlap from 7.1.4 for 7.1.6, 9.1.4 and 9.1.6.
        Active ISF requires OOA_CAP_ISF for JOC or OOA_CAP_TRUEHD_ISF for
        TrueHD. Other targets use ISF reference v1. */
-    OOA_NATIVE_RENDER_OOA_ISF_OVERLAP_V1 = 5
+    OOA_NATIVE_RENDER_OOA_ISF_OVERLAP_V1 = 5,
+    /* Explicit unit-sphere rendering. OOA_OAMD_PROFILE accepts 1..64 ordered
+       speakers via OOA_LAYOUT_CUSTOM. Query the profile before use. */
+    OOA_NATIVE_RENDER_OOA_POLAR_V1 = 6
 };
 enum { OOA_SIGNAL_UNSHIFTED, OOA_SIGNAL_PHASE_48K_V1 };
 enum {

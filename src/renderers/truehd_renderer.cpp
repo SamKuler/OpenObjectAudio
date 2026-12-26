@@ -95,7 +95,7 @@ struct TruehdRenderer::State {
 
         std::array<std::array<float, 40>, TruehdPcmResult::max_channels> samples;
         std::array<const float*, TruehdPcmResult::max_channels> inputs;
-        std::array<float*, 16> outputs;
+        std::array<float*, OamdRenderer::max_outputs> outputs;
         // ch_assign is already applied. The decoder verified each OAMD slot
         // against this presentation's column, including bed and ISF identities.
         for (unsigned ch = 0; ch < au.channels; ++ch) {

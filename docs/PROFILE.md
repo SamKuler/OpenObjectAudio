@@ -14,7 +14,7 @@
 | 节目 | 独立节目 ID 0…7，所选节目至多 8 个 dependent，合并后最多 16 个具名基础声道 | dependent 争用同一位置、双单声道主流带 dependent、多 dependent 组含双单声道、双单声道 dependent 缺少声道映射、Type 2 带 dependent |
 | 重构 | JOC（ETSI TS 103 420）配置 0/1/2 的未移相路径，配置 3/4 的 48 kHz 具名相位模型，每组 1536 样本，至多 16 条重构行另加 1 条 LFE 旁路 | 缺少矩阵行、基础声道身份不符 |
 | 对象属性与绑定 | OAMD v0 默认数据集，床、ISF 与动态对象槽位。JOC/OAMD 在所选节目的最后一个同步帧内唯一配对，位于同一容器且显式组号相同 | LFE2 与多 LFE 的来源绑定、未知必需属性与保留语义 |
-| 渲染 | `OOA_OAMD_PROFILE` 缺省算法 `native_room_s420_s448_v2`（ID 1），目标为 2.0、5.1、5.1.2 顶侧、7.1、7.1.2 顶侧、5.1.4、7.1.4，以及无活动 ISF 槽位的 7.1.6、9.1.4、9.1.6 | 自定义阵列、活动 ISF 到这三个目标、下述超出默认算法范围的控制。显式算法 `ooa_room_v1`（ID 2）、`ooa_isf_reference_v1`（ID 3）、`ooa_isf_916_approx_v1`（ID 4）、`ooa_isf_overlap_v1`（ID 5）均在本 profile 之外 |
+| 渲染 | `OOA_OAMD_PROFILE` 缺省算法 `native_room_s420_s448_v2`（ID 1），目标为 2.0、5.1、5.1.2 顶侧、7.1、7.1.2 顶侧、5.1.4、7.1.4，以及无活动 ISF 槽位的 5.1.2 顶前、5.1.6、7.1.6、9.1、9.1.2、9.1.4、9.1.6 | 自定义阵列、缺少对应矩阵的活动 ISF、下述超出默认算法范围的控制。显式算法 `ooa_room_v1`（ID 2）、`ooa_isf_reference_v1`（ID 3）、`ooa_isf_916_approx_v1`（ID 4）、`ooa_isf_overlap_v1`（ID 5）、`ooa_polar_v1`（ID 6）均在本 profile 之外 |
 | 宿主协议 | C ABI 1.2：`access_unit_probe` 列出节目并定位访问单元；`OOA_COMPLETE_SCENE` 解码、配置确认、渲染；seek 为 reset 加预滚动；目标切换为在帧边界新建渲染器、先送入保留的帧；所需长度由解码器历史、OAMD 增益斜坡与沿用属性的恢复点决定；后续配置以新 epoch 确认并重启渲染器；`finish` 与 `renderer_drain` 排空 | 音频回调中调用（`OOA_CAP_REALTIME` 为 false）；基础声道回退须显式选择 `OOA_BASE_AUDIO` |
 
 5.1.2 和 7.1.2 采用 `OOA_5_1_2_TOP_SIDE` 与 `OOA_7_1_2_TOP_SIDE`，顶侧左、右的方位角分别为 +90°、−90°，仰角均为 +30°。默认算法对动态点应用 trim，对床和 ISF 保留源增益及固定路由或标准矩阵，trim 数值不改变这些系数。活动槽位按目标配置和逐槽豁免选取控制，先检查 balance。warp 模式 1 只在 5.1、5.1.2、5.1.4 上生效，动态点按该变换定位，活动非 LFE 床和 ISF 在此组合下返回不支持。详见[原生渲染规则](rendering-oamd.md#呈现规则)。
@@ -61,7 +61,7 @@
 | `global_trim_mode` 为 3 | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_OAMD` | `OOA_ISSUE_RESERVED_TRIM` | `c_api_metadata_tests.cpp` |
 | 活动槽位选中有效的 listener 或 top/bottom balance | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD_RENDER` | `unsupported_balance`，先于 ISF 矩阵查询 | C 会话（9.1.6 配置 8） |
 | 5.1.X 目标启用 warp，活动槽位为非 LFE 床或 ISF | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD_RENDER` | `unsupported_warp` | C 会话（5.1 ISF）、`oamd_renderer_tests.cpp` |
-| 7.1.6、9.1.4、9.1.6 的活动 ISF 槽位通过控制检查 | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD_RENDER` | `missing_isf_matrix` | C 会话、`oamd_renderer_tests.cpp` |
+| 5.1.2 顶前、5.1.6、7.1.6、9.1、9.1.2、9.1.4、9.1.6 的活动 ISF 槽位通过控制检查 | `OOA_UNSUPPORTED` | `OOA_STAGE_OAMD_RENDER` | `missing_isf_matrix` | C 会话、`oamd_renderer_tests.cpp` |
 | 自定义阵列本身合法，但与具名目标的身份或几何不匹配 | `renderer_create` 返回 `OOA_UNSUPPORTED` | — | 具名布局允许声道置换 | C 会话（R/L 顺序通过，单独改变角色或角度时拒绝） |
 | 查询音频回调渲染能力 | `query_capability(OOA_CAP_REALTIME)` 返回 `OOA_OK`、`supported=0` | — | 仅工作线程处理 | `c_api_tests.c` |
 

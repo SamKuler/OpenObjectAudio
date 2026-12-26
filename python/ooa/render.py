@@ -15,7 +15,7 @@ import sys
 from typing import Optional, Sequence, Tuple, Union
 
 from . import (END, F64, FRAME_LAYOUT_MIXES, FRAME_OUTPUT_GAINS, I32, I64, OK, OUT_HEADER, P,
-               NATIVE_RENDER_PROFILES as NATIVE_PROFILES,
+               NATIVE_RENDER_PROFILES as NATIVE_PROFILES, OAMD_RENDER,
                RENDER_CLONE_HEAD_POSES, SCENE_ADAPT_BED, SCENE_CLONEABLE, STAGES, STATUS_NAMES, U32, U64,
                Array, CapabilityError, ClosedError, DiagnosticStruct, Error, Range, Speaker, SpeakerStruct, signed,
                sized, speaker, unsigned)
@@ -29,6 +29,7 @@ from .scene import (CARTESIAN_BOUNDS, DIRECT_SPEAKER_FIELDS, EDGES, ELEMENT_KIND
                     _has_field, screen_struct)
 
 BUFFER_TOO_SMALL = -1
+LAYOUT_CUSTOM = 0
 FRAME_GAIN_SMOOTHING = 1
 FRAME_POINT_GEOMETRY = 4
 FRAME_HOA_NFC = 8
@@ -584,6 +585,11 @@ class Renderer:
     """A scene renderer (profile "scene", libear) or the native OAMD renderer
     (profile "oamd", optionally with a native_profile name) for one layout.
 
+    For native OAMD, a sequence of 1 to 64 Speaker values selects
+    ooa-polar-v1 and preserves the output order. Give each full-range
+    speaker its (azimuth, elevation, distance) and each custom role a
+    unique nonzero custom_id. Reported names follow the numeric roles.
+
     The renderer's epoch must match the frames'; reset(epoch) starts a new one.
     speakers gives the output order. Use as a context manager or call close().
     The scene profile's reproduction screen applies to ADM screenRef,
@@ -640,20 +646,34 @@ class Renderer:
     scheduled poses. This option includes filter history on its own.
     """
 
-    def __init__(self, library, layout: str, *, sample_rate: int, epoch: int = 0, profile: str = "scene",
-                 native_profile: Optional[str] = None, cold_start_first_target: bool = False,
+    def __init__(self, library, layout: Union[str, Sequence[Speaker]], *, sample_rate: int, epoch: int = 0,
+                 profile: str = "scene", native_profile: Optional[str] = None, cold_start_first_target: bool = False,
                  screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
                  binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None,
                  cloneable: bool = False, clone_head_poses: bool = False, adapt_bed: bool = False,
                  dts_target_loudness: Optional[float] = None, dts_drc: Optional[str] = None,
                  hoa_playback_distance_m: float = 0.0, point_panner: str = "ear",
                  adm_cartesian: str = "polar"):
-        if layout not in LAYOUTS:
-            raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
-        if layout in ("7.1.6", "9.1.4") and library.abi < (1, 92):
-            raise CapabilityError("layout_" + layout.replace(".", "_"))
         if profile not in PROFILES:
             raise ValueError("profile must be scene or oamd")
+        if isinstance(layout, str):
+            if layout not in LAYOUTS:
+                raise ValueError(f"layout must be one of {', '.join(LAYOUTS)}")
+            if layout in ("7.1.6", "9.1.4") and library.abi < (1, 92):
+                raise CapabilityError("layout_" + layout.replace(".", "_"))
+            layout_id, channels = LAYOUTS[layout]
+        else:
+            if not isinstance(layout, Sequence):
+                raise TypeError("layout must be a name or a sequence of Speaker values")
+            if profile != "oamd" or native_profile not in (None, "ooa-polar-v1"):
+                raise ValueError("custom speakers require profile oamd and native_profile ooa-polar-v1")
+            if not 1 <= len(layout) <= 64:
+                raise ValueError("a custom layout requires 1 to 64 speakers")
+            layout = tuple(layout)
+            if not all(isinstance(value, Speaker) for value in layout):
+                raise TypeError("custom layouts require Speaker values")
+            layout_id, channels = LAYOUT_CUSTOM, len(layout)
+            native_profile = "ooa-polar-v1"
         if native_profile is not None and (profile != "oamd" or native_profile not in NATIVE_PROFILES):
             raise ValueError(f"native_profile needs profile oamd and one of {', '.join(NATIVE_PROFILES)}")
         if not (screen == "default" or screen is None or isinstance(screen, (PolarScreen, CartesianScreen))):
@@ -747,10 +767,15 @@ class Renderer:
         config.profile = PROFILES[profile]
         config.sample_rate = unsigned("sample_rate", sample_rate, 32)
         config.epoch = unsigned("epoch", epoch, 64)
-        config.layout = LAYOUTS[layout][0]
+        config.layout = layout_id
+        if layout_id == LAYOUT_CUSTOM:
+            keep = []  # renderer_create borrows the speaker descriptors during setup.
+            config.speakers = _speaker_array(layout, keep)
         config.cold_start_first_target = int(bool(cold_start_first_target))
         if native_profile is not None:
             config.native_profile_known, config.native_profile = 1, NATIVE_PROFILES[native_profile]
+            if not library._query(OAMD_RENDER, config.native_profile).supported:
+                raise CapabilityError(native_profile)
         if screen is None:
             config.adm_screen_mode = 2
         elif screen != "default":
@@ -773,7 +798,7 @@ class Renderer:
         status = _call(library, "renderer_create", C.addressof(config), C.byref(self._handle))
         if status != OK:
             raise Error("renderer_create", status)
-        self._channels = LAYOUTS[layout][1]
+        self._channels = channels
         speakers = []
         for c in range(0 if binaural else self._channels):
             view = sized(SpeakerView)

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/truehd_renderer.hpp>
 #include "truehd_file.hpp"
+#ifdef OOA_HAVE_LAYOUT_FILE
+#include "../src/cli/polar_layout.hpp"
+#endif
 #ifdef OOA_HAVE_SCENE_BINAURAL
 #include "../src/renderers/scene_binaural.hpp"
 #include "../src/renderers/truehd_bed.hpp"
@@ -34,13 +37,16 @@ void usage(std::ostream& out) {
            "Render the fourth presentation of aligned 48 kHz FBA to interleaved float32 in OOA speaker order.\n"
            "Use --assume-au-offset only for encoders omitting a zero outer offset.\n"
            "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
+#ifdef OOA_HAVE_LAYOUT_FILE
+           "Use --layout-file FILE.json instead of --target for 1-64 speakers with ooa-polar-v1.\n"
+#endif
            "Layouts:";
     for (auto [name, id] : layouts) out << ' ' << name;
     out << "\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
            "Headphones: --target binaural [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
 #endif
-           "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1.\n"
+           "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1, ooa-polar-v1.\n"
            "Ranges count from frame zero. The full stream is decoded and checked. Output must be a new file.\n";
 }
 
@@ -49,10 +55,11 @@ constexpr std::pair<std::string_view, OamdRenderProfile> profiles[]{
     {"ooa-room-v1", OamdRenderProfile::ooa_room_v1},
     {"ooa-isf-reference-v1", OamdRenderProfile::ooa_isf_reference_v1},
     {"ooa-isf-916-approx-v1", OamdRenderProfile::ooa_isf_916_approx_v1},
-    {"ooa-isf-overlap-v1", OamdRenderProfile::ooa_isf_overlap_v1}};
+    {"ooa-isf-overlap-v1", OamdRenderProfile::ooa_isf_overlap_v1},
+    {"ooa-polar-v1", OamdRenderProfile::ooa_polar_v1}};
 
 struct Options {
-    std::string_view target, profile = profiles[0].first;
+    std::string_view target, profile;
     TruehdRange range;
     bool assume_au_offset{};
     OamdRenderConfig config;
@@ -63,6 +70,9 @@ struct Options {
 
 bool parse(int argc, char** argv, Options& options) {
     if (argc < 5) return false;
+#ifdef OOA_HAVE_LAYOUT_FILE
+    const char* layout_file = nullptr;
+#endif
     for (int i = 1; i < argc - 2; ++i) {
         const std::string_view key(argv[i]);
         if (key == "--assume-au-offset") {
@@ -71,13 +81,32 @@ bool parse(int argc, char** argv, Options& options) {
         }
         if (++i >= argc - 2) return false;
         const std::string_view value(argv[i]);
-        if (key == "--target") options.target = value;
-        else if (key == "--profile") options.profile = value;
+        if (value.empty()) return false;
+        if (key == "--target" && options.target.empty()) options.target = value;
+        else if (key == "--profile" && options.profile.empty()) options.profile = value;
+#ifdef OOA_HAVE_LAYOUT_FILE
+        else if (key == "--layout-file" && !layout_file) layout_file = argv[i];
+#endif
 #ifdef OOA_HAVE_SCENE_BINAURAL
         else if (key == "--filters") options.filters = value;
 #endif
         else if (!options.range.parse(key, value)) return false;
     }
+#ifdef OOA_HAVE_LAYOUT_FILE
+    if (layout_file) {
+        if (!options.target.empty() || (!options.profile.empty() && options.profile != "ooa-polar-v1"))
+            return false;
+        options.target = "custom";
+        options.profile = "ooa-polar-v1";
+        for (const auto& item : cli::read_polar_layout(layout_file)) {
+            Speaker speaker{static_cast<SpeakerRole>(item.role), {}, item.custom_id};
+            if (item.position_known)
+                speaker.position = PolarPosition{item.azimuth, item.elevation, item.distance};
+            options.config.target.push_back(speaker);
+        }
+    }
+#endif
+    if (options.profile.empty()) options.profile = profiles[0].first;
     for (auto [name, id] : layouts)
         if (name == options.target) options.config.target = make_oamd_layout(id);
 #ifdef OOA_HAVE_SCENE_BINAURAL
@@ -215,7 +244,9 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     if (!truehd_blocks(input, worker, copy_worker, consume, failed, drain)) return false;
     if (!input.finish_silence(fill)) return false;
     const auto written = input.written();
-    std::cout << "48000 Hz, " << options.target << ", " << written << " frames, " << options.profile;
+    std::cout << "48000 Hz, " << options.target;
+    if (options.target == "custom") std::cout << " (" << channels << " channels)";
+    std::cout << ", " << written << " frames, " << options.profile;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if (options.filters) std::cout << ", " << *options.filters;
 #endif
@@ -225,7 +256,7 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
 }
 } // namespace
 
-int ooa_truehd_render_main(int argc, char** argv) {
+int ooa_truehd_render_main(int argc, char** argv) try {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         usage(std::cout);
         return 0;
@@ -243,4 +274,7 @@ int ooa_truehd_render_main(int argc, char** argv) {
     return truehd_file(argv[argc - 2], argv[argc - 1], options.range, [&](TruehdInput& input, std::FILE* output) {
         return render(input, output, std::move(setup.renderer), options);
     });
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }
