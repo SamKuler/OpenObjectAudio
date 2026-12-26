@@ -175,6 +175,11 @@ struct CapGrid {
     RayHint* samples(T az, double weight, GridStart initial, auto visit,
                      [[maybe_unused]] Layout layout = std::nullopt) const noexcept {
         const auto [p, east, north, rotated, tangent] = basis(az);
+#ifdef OOA_PSR_QUAD
+        // The folded panner consumes each rotated ray directly, avoiding
+        // a second pass over the ring when its face hints are warm.
+        constexpr bool pair_xy = std::is_same_v<T, double> && !std::is_same_v<Layout, std::nullopt_t>;
+#endif
         // Align the closure for arm64's paired load of the captured x and y.
         // A load straddling a page repeats in the scalar bearing loop.
         alignas(16) const auto grid = [=, this](Ray<T> u, Ray<T> v, T fraction, RayHint* cursor,
@@ -189,18 +194,30 @@ struct CapGrid {
                 // Keep the first rounded product fixed across both paths.
                 const auto make_ray = [&](std::array<double, 2> offset) {
                     const auto [x, y] = offset;
+#ifdef OOA_PSR_QUAD
+                    if constexpr (pair_xy) {
+                        // One centre leaves both lanes free for the horizontal coordinates.
+                        const auto xy = CapGrid<Pair>::coordinate(x, y, z, {p.x, p.y}, {u.x, u.y}, {v.x, v.y});
+                        return Vector{xy[0], xy[1], coordinate(x, y, z, p.z, u.z, v.z)};
+                    }
+#endif
                     return Ray<T>{coordinate(x, y, z, p.x, u.x, v.x),
                                   coordinate(x, y, z, p.y, u.y, v.y),
                                   coordinate(x, y, z, p.z, u.z, v.z)};
                 };
 #ifdef OOA_PSR_PAIRED
-                if (!std::is_same_v<T, double> || restart) {
-                    // A jump or a change of polar orientation can invalidate
-                    // a whole ring of face hints. Locate the first lane of
-                    // each ray together, then validate in bearing order.
-                    std::array<Ray<T>, bearings.size()> rays;
+#ifdef OOA_PSR_QUAD
+                // With paired coordinates, separate rotation from accumulation
+                // even when reusing the previous centre's face hints.
+                const bool prepare = pair_xy ? cursor != nullptr : restart;
+#else
+                const bool prepare = restart;
+#endif
+                if (!std::is_same_v<T, double> || prepare) {
+                    alignas(16) std::array<Ray<T>, bearings.size()> rays;
                     std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(), make_ray);
-                    if (restart) [[unlikely]]
+                    // Seed a whole ring after a jump, then validate in bearing order.
+                    if (restart)
                         std::transform(rays.begin(), rays.end(), cursor,
                                        [layout](Ray<T> ray) { return seed_ray(layout, ray); });
                     for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
@@ -256,6 +273,21 @@ inline constexpr auto projections = [] {
     }
     return faces;
 }();
+
+// The rear and overhead quadrilaterals each occupy two consecutive
+// left/right pairs. Both faces end in the same rear height channels.
+consteval unsigned rear_height_pair(const auto& hull) {
+    unsigned rear = 0;
+    for (const auto& t : hull.triangles) {
+        if (t.sole_triangle) continue;
+        const auto& s = t.speakers;
+        const auto last = pcm_plane(s[2]);
+        if (pcm_plane(s[1]) != pcm_plane(s[0]) + 1 || pcm_plane(s[3]) != last + 1 || (rear && rear != last))
+            throw "unexpected PSR quadrilateral channel order";
+        rear = last;
+    }
+    return rear;
+}
 #endif
 
 template<class T>
@@ -335,8 +367,18 @@ struct PowerSum {
                 // Each split omits one zero row. Ignore that row only for
                 // the strict interior test, retaining zero in the sum.
                 if (least(minimum(first.margin(x), second.margin(y))) > interior) {
-                    const auto gains = std::bit_cast<std::array<double, 4>>(x + y);
-                    integrate_face<false>(hull, hint->first, gains, weight);
+                    // Square both pairs together, then sum in the same
+                    // ascending channel order as the dense calculation.
+                    const auto start = pcm_plane(a.speakers[0]);
+                    constexpr auto rear = rear_height_pair(hull);
+                    const auto gains = x + y;
+                    const auto squared = gains * gains;
+                    const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);
+                    power[start] += scale * squared[0];
+                    power[start + 1] += scale * squared[1];
+                    power[rear] += scale * squared[2];
+                    power[rear + 1] += scale * squared[3];
+                    total += weight;
                     return true;
                 }
             } else
