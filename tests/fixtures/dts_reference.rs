@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Compile this offline generator against harlettizer's hz-dca at
 //! 831515549097b155e852a07a6b0d5645781f0484. See tests/dts_reference.py.
-use hz_dca::lossless::Layout;
+use hz_dca::core_decode::CoreDecoder;
+use hz_dca::exss::ExssHeader;
+use hz_dca::lossless::{self, Layout};
 use hz_dca::master::{Config, Encoder};
+use hz_dca::{encoder, split, xll};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -76,6 +79,57 @@ fn encode(dir: &Path, name: &str, config: Config, pcm: &[i32]) {
     fs::write(dir.join(format!("{name}.dts")), stream).unwrap();
 }
 
+// For each possible cut of the unbuffered 7.1.4 stream, measure what
+// resetting the Core synthesis history changes in the first XLL block.
+// The encoder's CoreDecoder reads the last encoded coefficients, so replay
+// the Core encoder and require that it writes the actual transmitted bytes.
+fn cold_core_delta(stream: &[u8], pcm: &[i32]) -> Vec<i32> {
+    let config = Config::reference(Layout::SevenPointOneFour, 24);
+    let (_, inverse) = xll::scale(config.lossless.fold.scale).unwrap();
+    let scale = |sample: i32| {
+        let value = (i64::from(sample) * i64::from(inverse) + 32768) >> 16;
+        value.clamp(-8388608, 8388607) as i32
+    };
+    let mut mixer = lossless::Encoder::new(config.lossless).unwrap();
+    let mut core = encoder::Encoder::new(config.core).unwrap();
+    let mut continuous = CoreDecoder::new();
+    let mut inputs = pcm.chunks_exact(12 * 512);
+    let mut bytes = Vec::new();
+    let mut delta = Vec::new();
+
+    // The first input primes the analysis bank. AU n carries Core from
+    // input n+1, with a silent input draining the last frame.
+    core.encode(mixer.core_input(inputs.next().unwrap()), &mut bytes);
+    for packet in split::frames(stream) {
+        let frame = packet.unwrap();
+        bytes.clear();
+        let next = inputs.next().unwrap_or(&[0; 12 * 512]);
+        core.encode(mixer.core_input(next), &mut bytes);
+        assert_eq!(frame.core.unwrap(), bytes);
+        continuous.decode(&core);
+        let mut cold = CoreDecoder::new();
+        cold.decode(&core);
+
+        let exss = frame.exss.unwrap();
+        let offset = ExssHeader::read(exss).unwrap().header_size as usize;
+        let header = xll::Headers::read(&exss[offset..], true).unwrap();
+        let independent = header.channel_sets[0].residual_encode;
+        // Core WAV order L R C LFE Ls Rs maps to XLL C L R LFE Lss Rss.
+        // The rear and height folds cancel in the difference. Round each
+        // predictor separately on the encoder's 24-bit grid.
+        for t in 0..512 {
+            for (ch, bit) in [1, 2, 0, 3, 4, 5].into_iter().enumerate() {
+                delta.push(if independent & (1 << bit) == 0 {
+                    scale(cold.channel(ch)[t]) - scale(continuous.channel(ch)[t])
+                } else {
+                    0
+                });
+            }
+        }
+    }
+    delta
+}
+
 fn main() {
     let dir = PathBuf::from(
         env::args_os()
@@ -105,6 +159,11 @@ fn main() {
             encode(&dir, &format!("{name}_smooth"), config, &pcm);
         }
         if layout == Layout::SevenPointOneFour {
+            let stream = fs::read(dir.join("x_714_24.dts")).unwrap();
+            save(
+                dir.join("x_714_24_delta.q23le"),
+                &cold_core_delta(&stream, &pcm),
+            );
             let mut bed = Vec::new();
             for row in pcm.chunks_exact(12) {
                 let mut mix = [0; 8];

@@ -20,6 +20,16 @@
 
 [FFmpeg 9.0.2 的 MOV 解复用器](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavformat/mov.c#L1207-L1218)对大于 `0xff` 的 `ddts` 声道掩码发出警告。分片样例中 7.1 兼容床的掩码为 `0x084b`。原生解码按码流中的声道身份输出，测试另核对扬声器顺序、WAVE 声道数及采样率。此对照限于上述编码器和呈现。商业发行流、动态对象和设备输出须分别验证。
 
+## 固定 7.1.4 的冷启动
+
+[制样程序](../../tests/fixtures/dts_reference.rs)为无预取的 `x_714_24.dts` 另存 `x_714_24_delta.q23le`。该流每 AU 有 512 个采样帧。[编码器](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/master.rs#L10-L21)先用第一个输入块建立分析历史，AU $n$ 的 Core 来自输入块 $n+1$，最后用静音排空。Core 合成延迟已由此抵消，按相同的 AU 编号对齐 XLL 和母带。
+
+制样时再次编码 Core，逐 AU 核对压缩字节。用 [harlettizer 的 CoreDecoder](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/core_decode.rs#L11-L36)分别连续解码和清空历史解码。按首个 XLL 声道集合的 `nResidualChEncode` 位，仅对差分通路计算冷启动修正。两次 Core 重构分别乘以 Q16 逆增益 92682、舍入并[限幅至有符号 24 位](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/lossless.rs#L1059-L1087)，再取冷启动减连续解码的差。文件以 32 位小端整数交织保存 FL、FR、FC、LFE、Lss、Rss 六路的 Q23 差值。独立编码的后环绕与高度声道沿用原值。
+
+[解码对照](../../tests/dts_reference.py)依次从 AU 1 至 23 开始读到流尾。只在首个 AU 将差值分别加到编码前的 7.1.4 母带和折叠后的 7.1 母带。23 个首帧共有 34,821 个非零差值，其中 AU 12 占 2,786 个。从第二个 AU 起直接对照连续母带。包含重复读取，`dts` 的 1,695,744 个声道样本和 `dts-bed` 的 1,130,496 个声道样本均逐位一致。
+
+另用 FFmpeg 9.1 `-flags +bitexact -core_only 1` 解码完整流及各切点后的裸流。连续解码的 73,728 个 Core 声道样本和 23 个冷启动首帧的 70,656 个样本均与制样器的 Core 重构相同。两者的定点合成有共同来源，这项复核验证码字解读、位置与时钟。
+
 ## DCA 自动高度与预卷
 
 本节记录旧版 FFmpeg DCA 后端的测量结果。当前通用呈现使用[原生解码](dts.md#原生声道自动选择)。历史测量只适用于当时的后端。

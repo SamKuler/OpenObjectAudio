@@ -18,6 +18,8 @@ from streams_oracle import worker
 WAV_51 = ('FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs')
 WAV_71 = ('FL', 'FR', 'FC', 'LFE', 'Lsr', 'Rsr', 'Lss', 'Rss')
 WAV_714 = WAV_71 + ('TFL', 'TFR', 'TBL', 'TBR')
+# The source WAV orders rear before side. Output uses side before rear.
+PLAYBACK_ORDER = (0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11)
 
 
 def compare(tool, directory, name, source_roles, *, reference=None, units=24, bed=False, preroll=0):
@@ -71,8 +73,7 @@ def indexed_units(tool, path):
 def seek_master(tool, library, directory, name, channels):
     packets, index = indexed_units(tool, directory / f'{name}_smooth.dts')
     master = (directory / f'{name}.s32le').read_bytes()
-    # The source WAV orders rear before side. Output uses side before rear.
-    order = (0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11)[:channels]
+    order = PLAYBACK_ORDER[:channels]
     rows = list(struct.iter_unpack(f'<{channels}i', master))
     expected = [tuple(tuple(row[ch] / (1 << 31) for row in rows[i:i+512]) for ch in order)
                 for i in range(0, len(rows), 512)]
@@ -108,32 +109,47 @@ def seek_master(tool, library, directory, name, channels):
     print(f'{name}: {seeks} seeks, {decoded} AUs, {decoded * 512 * channels} samples exact')
 
 
-def cold_start(tool, directory, packets, begin):
-    # Cutting into the stream discards the preceding Core filter history.
-    # The first AU still carries independent height signals. Remove their
-    # Q15 contributions from the cold bed, then require master PCM after
-    # the first 512-sample synthesis window.
-    data = b''.join(packets[begin:])
-    pcm, info = worker(tool, 'dts', data, 'decode')
-    bed, _ = worker(tool, 'dts-bed', data, 'decode')
-    units = len(packets) - begin
-    order = (0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11)
-    expected = dict(backend_profile='hd_ma_x', access_units=units, height_units=units,
-                    fallback_units=0, speakers=[WAV_714[i] for i in order], frames=units * 512)
-    if any(info.get(k) != v for k, v in expected.items()) or len(bed) != units * 512 * 8 * 4:
-        raise AssertionError(f'cold start: unexpected presentation {info}')
-    master = (directory / 'x_714_24.s32le').read_bytes()[begin * 512 * 12 * 4:]
-    if len(master) != len(pcm) or len(pcm) != units * 512 * 12 * 4:
-        raise AssertionError('cold start: unexpected PCM length')
-    for i, row in enumerate(struct.iter_unpack('<12i', master)):
-        output = [row[ch] >> 8 for ch in order]
-        if i < 512:
-            output[:8] = [v * 2**23 for v in struct.unpack_from('<8f', bed, i * 8 * 4)]
-            for height, dest in enumerate((0, 1, 6, 7), 8):
-                output[dest] -= (output[height] * 23170 + 16384) >> 15
-        if struct.unpack_from('<12f', pcm, i * 12 * 4) != tuple(v / 2**23 for v in output):
-            raise AssertionError(f'cold start: PCM mismatch at frame {i}')
-    print(f'cold start: first AU unfold exact, {(units - 1) * 512 * 12} subsequent master samples exact')
+def cold_starts(tool, directory, packets):
+    # The six Core-derived feeds come first in playback order. They have
+    # the same cold-start delta in the folded bed and the unfolded master.
+    delta = list(struct.iter_unpack('<6i', (directory / 'x_714_24_delta.q23le').read_bytes()))
+    if len(delta) != 512 * len(packets) or not all(any(row[c] for row in delta) for c in range(6)):
+        raise AssertionError('expected a synthesis-history difference on every Core feed')
+
+    for mode, name, roles in [('dts', 'x_714_24', WAV_714), ('dts-bed', 'x_714_24_fold71', WAV_71)]:
+        channels = len(roles)
+        order = PLAYBACK_ORDER[:channels]
+        master = (directory / f'{name}.s32le').read_bytes()
+        sample = struct.Struct(f'<{channels}f')
+        warm, cold = bytearray(), bytearray()
+        if len(master) != len(delta) * sample.size:
+            raise AssertionError(f'{name} master and Core history have different frame counts')
+        for row, change in zip(struct.iter_unpack(f'<{channels}i', master), delta):
+            values = [row[i] >> 8 for i in order]
+            warm.extend(sample.pack(*(v / 2**23 for v in values)))
+            for i, offset in enumerate(change):
+                values[i] += offset
+            cold.extend(sample.pack(*(v / 2**23 for v in values)))
+
+        block = sample.size * 512
+        total = 0
+        for begin in range(1, len(packets)):
+            pcm, info = worker(tool, mode, b''.join(packets[begin:]), 'decode')
+            units = len(packets) - begin
+            fields = dict(backend_profile='hd_ma_x', access_units=units, height_units=units if mode == 'dts' else 0,
+                          fallback_units=0, speakers=[roles[i] for i in order], frames=units * 512,
+                          sample_rate=48000, channels=channels, format='f32le')
+            if any(info.get(k) != v for k, v in fields.items()) or len(pcm) != units * block:
+                raise AssertionError(f'{mode} cold start at AU {begin}: unexpected presentation {info}')
+            # Only the first synthesis window lacks the preceding AU.
+            end = (begin + 1) * block
+            expected = cold[begin * block:end] + warm[end:]
+            if pcm != expected:
+                at = next(i for i, (a, b) in enumerate(zip(pcm, expected)) if a != b)
+                frame, ch = divmod(at // 4, channels)
+                raise AssertionError(f"{mode} cold start at AU {begin}: frame {frame}, {info['speakers'][ch]}")
+            total += len(pcm) // 4
+        print(f'{mode}: {len(packets) - 1} cold starts, {total} channel samples exact')
 
 
 def reject(tool, label, units):
@@ -172,8 +188,7 @@ if __name__ == '__main__':
         compare(tool, args.directory, f'x_segments_{1 << exponent}', WAV_714,
                 reference='x_heights', units=8)
 
-    # AU 12 activates all speakers and depends on the prior Core history.
     x, _ = indexed_units(tool, args.directory / 'x_714_24.dts')
     ma, _ = indexed_units(tool, args.directory / 'ma_71_24.dts')
-    cold_start(tool, args.directory, x, 12)
+    cold_starts(tool, args.directory, x)
     reject(tool, 'missing-heights', x[:12] + [ma[12]] + x[13:])
