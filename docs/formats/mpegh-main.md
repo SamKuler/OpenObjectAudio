@@ -17,7 +17,7 @@ ooa streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
 ooa streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline movie
 ```
 
-- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4。`mpegh-fd` 要求单个声道组继承参考布局或指定完全相同的扬声器序列。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)，`mpegh-oam-spread` 还接收[对象扩散](#对象扩散)。使用 AudioPreRoll 时须将其声明为首个元素。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。单轨 `mhm1` 的[容器检查](mpegh-mp4.md#mhm1-支持范围)另将包标签限制在 0–16。
+- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4。`mpegh-fd` 要求单个声道组继承参考布局或指定完全相同的扬声器序列。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)，`mpegh-oam-spread` 还接收[对象扩散](#对象扩散)。使用 AudioPreRoll 时须将其声明为首个元素。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。裸 MHAS 与[单轨 `mhm1`](mpegh-mp4.md#mhm1-支持范围)可携带[标签 2049 的提示音](mpegh-earcon.md)。提示音按自己的配置校验，主节目输出保持原来的采样时钟和增益。
 - **帧内填充**。`ID_EXT_ELE_FILL`（[类型 0](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)）可位于首个声道元素之前、声道元素之间或帧尾。[ISO/IEC 23008-9 表 3](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=18)要求 FILL 的配置长度与分片标志均为 0。主帧和内嵌预卷均按[配置顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asc.cpp#L613-L672)读取扩展，保留填充与 OAM、HOA 的先后次序。每个填充可省略载荷、显式给出字节数（含零）或使用该元素声明的缺省长度。声道元素的位长度和帧尾对齐位单独校验。测试覆盖[预卷后的立体声对](../../tests/mpegh_fd_cli.py)、[声床与对象](../../tests/mpegh_lengths.py)和 [HOA 传输](../../tests/mpegh_hoa.py)。
 - **元数据分段标志**。逐帧解码只接受完整的[对象元数据或 HOA 数据块](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)。相依帧可[复用上一帧的对象轨迹](#相依帧复用)。`usacExtElementPayloadFrag` 置位且长度非零时，[起止两位](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=75)须均为 1。跨 AU 的原始字节可用 [`ooa streams inspect mpegh INPUT --metadata hex`](mpegh.md#oam-与-hoa-原始载荷) 提取。[分段拼接规则](https://previewnorm.com/iec/ISO%20IEC%2023003-3-2020%20PDF.pdf#page=77)给出收齐数据块的时刻，OAM 轨迹、HOA 增益与投影适用的 PCM 区间仍待验证。解码器遇到首个非完整片段即返回 `unsupported`。
 - [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。支持左右独立频带数，共窗时可应用全带和逐带 M/S。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。ABI 1.83 起还支持[预测立体声](#预测立体声)。[频域预测](#频域预测)需要本地系数表。当前频域解码要求关闭 LTPF、混叠对称和 FAC。纯声道和声场模式还要求关闭接收端延迟补偿。
@@ -284,7 +284,9 @@ LC Level 4 的 CICP 13 可以交付 24 路原始声道，或按码流提供的[�
 
 CICP 13 的两路低频依次标为 LFE2、LFE3。其 CICP 索引 26、36 对应 `OOA_LFE` 和 `OOA_LFE2`。同方向的两个全频声道使用索引 27、28，分别是 Bfl、Bfr。Bfc 使用索引 29。通道排列取自 `cicp_speakers`，不能只依据角度合并。见 [C11 逐路 PCM 验证](../../tests/mpegh_host.c)。
 
-布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。显式列表支持索引 0–5、8–10、13–25、30、31、41、42，原样输出时要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
+ABI 1.113 起，`OOA_CAP_MPEGH_FD_BED` 的 `OOA_MPEGH_FD_BED_22_2_INDEXED` 子查询覆盖与 CICP 13 等价的完整索引集合。类型 1 可逐路排列这 24 个索引。类型 2 还可使用索引镜像，例如索引 36 带镜像展开为 36、26，索引 28 带镜像展开为 28、27。镜像保留频段。两类输入均按展开顺序交付，各索引恰好一次。`cicp_layout=0` 表示显式布局。纯角度无法标明这组索引。
+
+布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。其余显式列表支持索引 0–5、8–10、13–25、30、31、41、42，原样输出时要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
 
 [配置解析](../../src/mpegh/stream.cpp)保留每个元素的类型和移位。按编码顺序从未占用位置中分配信号。声道对的第二路可跳过 `shiftChannel1 + 1` 个空位。每路独立维护频谱和重叠历史，全部元素和帧尾对齐位通过检查后一起合成。专用 LFE 仅用长窗，直接从全局增益开始，省略核心类型和 TNS 存在位。低频扬声器还可由 SCE 提供，见 [ISO/IEC 23008-9:2023](https://www.iso.org/standard/86274.html) 表 16、17 的 C6、C100 和[参考语法](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/FDK_tools_rom.cpp#L1118-L1137)。当前要求专用 LFE 落在低频位置、CPE 的两路均为全频。其他编码工具和额外配置扩展需关闭。
 
@@ -308,7 +310,7 @@ ooa streams decode mpegh-fd bed.mhas stereo.f32le --downmix-layout 2
 ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-layout 6 --timeline movie
 ```
 
-- 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。LC Level 4 的 CICP 13（22.2）可用作矩阵输入。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
+- 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。LC Level 4 的 CICP 13（22.2）及其完整显式索引排列可用作矩阵输入。紧凑模板要求声道组声明对应的 CICP 预设。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
 - 执行被动矩阵，要求 `downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`、`equalizerPresent=0`。类型 1 缺少被动标志，Fraunhofer 解码器会启用主动下混，OOA 返回不支持。
 - 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{d_{ij}/20}$，$d_{ij}$ 为码流给出的分贝数。保留原始增益和浮点幅值，矩阵本身增加 0 点延迟。
 - [紧凑矩阵](../../src/mpegh/downmix.cpp)先把同一仰角、方位互为镜像的左右扬声器组成一项，正中和未配对的扬声器各占一项。镜像对以左侧为首，增益展开后恢复 PCM 槽序。`mixLFEOnlyToLFE=1` 时省略 LFE 与全频之间的路径，LFE 到 LFE 的存在位单独读取。

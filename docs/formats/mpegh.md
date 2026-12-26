@@ -9,7 +9,7 @@
 
 包数按传输包统计。配置包、音频帧包与场景信息包分别对应类型 1、2、3。一个访问单元可以同时带主流和多个子流的音频帧包，包数无法直接换算为 PCM 样本数或播放时长。同步包为可选项，包内的同步字节属于当前载荷。[ATSC A/342-3:2026-04 §5.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=12) 与 [Fraunhofer IIS 的 IEC 61937-13 说明](https://github.com/Fraunhofer-IIS/iec61937-13/wiki/Readers-guide-to-IEC61937%E2%80%9313) 分别说明了流封装与访问单元的组成。
 
-[提示音 PCM 提取](mpegh-earcon.md)单独处理裸流的标签 2049。该标签的类型 17 包可标记提示音序列结束，独立于主节目裁剪。
+[提示音 PCM 提取](mpegh-earcon.md)单独处理裸流及 `mhm1` 轨道的标签 2049。该标签的类型 17 包可标记提示音序列结束，独立于主节目裁剪。
 
 ## 包头与标签
 

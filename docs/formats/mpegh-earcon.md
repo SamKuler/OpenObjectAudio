@@ -1,11 +1,15 @@
 # MPEG-H MHAS 提示音 PCM 提取
 
-[MHAS](mpegh.md) 可以在主节目之外携带提示音（earcon），例如电视的界面音效。以下命令从裸 MHAS 中提取标签 2049 的 48 kHz、16 位 PCM，保留混音前的样本。MPEG-H 主节目压缩音频解码、对象重构和最终混音属于其他处理阶段。
+[MHAS](mpegh.md) 可以在主节目之外携带提示音（earcon），例如电视的界面音效。以下命令从裸 MHAS、普通或分片 MP4 的 `mhm1` 轨道提取标签 2049 的 48 kHz、16 位 PCM，保留混音前的样本。MPEG-H 主节目压缩音频解码、对象重构和最终混音属于其他处理阶段。
 
 ```sh
 ooa streams inspect mpegh-earcon INPUT.mhas
 ooa streams extract mpegh-earcon INPUT.mhas NEW.s16le
+ooa streams inspect mpegh-earcon movie.mp4 --coded-stream 1
+ooa streams extract mpegh-earcon movie.mp4 movie.s16le --coded-stream 1
 ```
+
+轨道编号按文件内所有轨道从 0 起算。`--coded-stream 1` 选择第二轨。`mhm1` 按编码顺序提取，包偏移指向原始 MP4 文件。[主节目解码](mpegh-main.md#原生读取器)使用同一组包校验规则，保持主帧的 PCM、对象更新和采样时钟。提示音的播出位置、主节目衰减与合成由后续处理决定。
 
 ## 输出与时间
 

@@ -499,6 +499,10 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
+ABI 1.113 起可分别查询两种输入。`library.can_decode_mpegh_bed_22_2_indexed()` 对应 `capability_report()` 中的 `mpegh_fd_bed_22_2_indexed`。使用 `bed=True` 时，完整的 22.2 索引列表按信号顺序输出，索引 26、36 始终对应 `lfe`、`lfe2`，即使 36 排在前面。
+
+`library.can_decode_mpegh_fd_with_earcons()` 对应 `mpegh_fd_earcon`。裸 MHAS 中的[提示音](formats/mpegh-earcon.md)独立于主节目。读取器检查提示音的包序列，`pcm`、`start_sample` 和 `trim_end` 均按主节目计算，`source_byte_offset` 仍计入完整输入的字节。
+
 ABI 1.112 起，`library.can_reuse_mpegh_oam()` 和 `library.capability_report()["mpegh_fd_oam_reuse"]` 报告对象模式能否在相依帧中[复用前一帧轨迹](formats/mpegh-main.md#相依帧复用)。沿用 `objects=True` 即可。
 
 ABI 1.111 起，`library.can_decode_mpegh_bed_22_2()` 和 `library.capability_report()["mpegh_fd_bed_22_2"]` 单独报告 LC Level 4 的 CICP 13（22.2）直出能力。支持时，`library.mpegh_reader(bed=True)` 自动接收该预设的全部 24 路。此扩展仅用于原始声床。MAE、对象、HOA 和指定目标的被动下混分别沿用各自的选项。以 CICP 13 作为被动矩阵的输入也要求 ABI 1.111，输出仍按目标布局排列。
