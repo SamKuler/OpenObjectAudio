@@ -2,6 +2,7 @@
 #include <ooa/mpegh_stream.hpp>
 
 #include "fields.hpp"
+#include "prefix.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -785,6 +786,30 @@ Error mpegh::read_extension(BitReader& bits, unsigned default_bytes, bool fragme
     return {};
 }
 
+Error mpegh::fd_entry(std::span<const std::uint8_t> payload, const MpeghEvent& event,
+                      std::span<const std::uint8_t> config, bool started, std::optional<BitReader>& prior) {
+    if (!event.independent && (!started || event.preroll)) return "unsupported dependent MPEG-H entry point";
+    if (!event.preroll) return {};
+    const auto& pre = *event.preroll;
+    if (pre.config_bytes) {
+        if (pre.config_bytes != config.size()) return "unsupported MPEG-H preroll configuration change";
+        BitReader embedded(payload);
+        if (!embedded.skip(pre.config_bit_offset)) return "truncated MPEG-H preroll configuration";
+        for (const auto byte : config) {
+            unsigned value;
+            if (!read(embedded, 8, value) || value != byte)
+                return "unsupported MPEG-H preroll configuration change";
+        }
+    }
+    if (!started && !pre.frames.empty()) {
+        const auto& au = pre.frames.front();
+        prior = BitReader::from_range({payload, au.bit_offset, au.bytes * 8});
+        // read_preroll verified independence and no nested AudioPreRoll.
+        if (!prior || !prior->skip(2)) return "truncated MPEG-H pre-roll frame";
+    }
+    return {};
+}
+
 struct MpeghMetadataAssembler::Track {
     struct Element {
         MpeghMetadataElement header;
@@ -793,12 +818,16 @@ struct MpeghMetadataAssembler::Track {
     std::uint64_t label{}, au{};
     std::vector<std::uint8_t> config;
     std::vector<Element> elements; // Through the final OAM or HOA, including any preceding FILL.
+    std::unique_ptr<mpegh::Prefix> prefix;
+    bool started{};
 
     bool pending() const noexcept {
         return std::ranges::any_of(elements, [](const auto& e) { return e.block.segments != 0; });
     }
 
-    std::size_t plan_bytes() const noexcept { return config.size() + elements.size() * sizeof(Element); }
+    std::size_t plan_bytes() const noexcept {
+        return config.size() + elements.size() * sizeof(Element) + (prefix ? prefix->bytes() : 0);
+    }
 };
 
 MpeghMetadataAssembler::MpeghMetadataAssembler() = default;
@@ -806,6 +835,11 @@ MpeghMetadataAssembler::~MpeghMetadataAssembler() = default;
 
 Error MpeghMetadataAssembler::configure(std::uint64_t label, const MpeghConfig& config,
                                         std::span<const std::uint8_t> config_bytes) {
+    return configure(label, config, config_bytes, nullptr);
+}
+
+Error MpeghMetadataAssembler::configure(std::uint64_t label, const MpeghConfig& config,
+                                        std::span<const std::uint8_t> config_bytes, PrefixFactory make_prefix) {
     const auto current = std::ranges::find_if(tracks_, [&](const Track& t) {
         return stream_group(t.label) == stream_group(label);
     });
@@ -821,9 +855,7 @@ Error MpeghMetadataAssembler::configure(std::uint64_t label, const MpeghConfig& 
         return "MPEG-H inspection stream limit exceeded";
     }
 
-    // No need to inspect elements beyond the last requested payload. A
-    // preceding core has no byte signature: only its coded bit count can
-    // locate the next extension without actually decoding the spectrum.
+    // Spectra beyond the last requested payload never need inspection.
     auto left = config.object_metadata.size() + config.hoa_metadata.size();
     std::size_t fills{}, objects{}, fields{};
     if (left) {
@@ -840,14 +872,18 @@ Error MpeghMetadataAssembler::configure(std::uint64_t label, const MpeghConfig& 
         const auto index = type == 0 ? fills++ : type == 5 ? objects++ : fields++;
         if (index >= list.size()) return "inconsistent MPEG-H extension layout";
         const auto& element = list[index];
-        if (element.preceding_elements && !config.element_lengths)
-            return "unsupported unsized audio before MPEG-H metadata";
         if (sizeof(Track::Element) > metadata_limit - retained - next.plan_bytes())
             return "MPEG-H metadata limit exceeded";
         next.elements.push_back({element, {type, static_cast<unsigned>(index)}});
         if (type != 0) --left;
     }
     if (left) return "inconsistent MPEG-H extension layout";
+    const auto preceding = next.elements.empty() ? 0 : next.elements.back().header.preceding_elements;
+    if (preceding && !config.element_lengths) {
+        if (!make_prefix) return "unsupported unsized audio before MPEG-H metadata";
+        if (const auto error = make_prefix(config, preceding, next.prefix); !error.empty()) return error;
+        if (next.plan_bytes() > metadata_limit - retained) return "MPEG-H metadata limit exceeded";
+    }
     retained_ = retained + next.plan_bytes();
     if (current == tracks_.end()) tracks_.push_back(std::move(next));
     else *current = std::move(next);
@@ -860,31 +896,58 @@ MpeghMetadataResult MpeghMetadataAssembler::frame(
     const auto track = std::ranges::find(tracks_, label, &Track::label);
     if (track == tracks_.end()) return {"missing MPEG-H metadata configuration"};
     MpeghMetadataResult result{.au = track->au};
-    BitReader bits(payload);
-    if (!event.audio_bit_offset || !bits.skip(event.audio_bit_offset)) return {"invalid MPEG-H audio offset"};
+    BitReader current(payload);
+    if (!event.audio_bit_offset || !current.skip(event.audio_bit_offset)) return {"invalid MPEG-H audio offset"};
 
-    // Validate the entire prefix before appending any bytes. A bad later
-    // element must not partially commit an earlier one on the same AU.
-    std::size_t preceding = 0, total = retained_;
+    // Check the entire prefix before publishing fragments or advancing
+    // prediction. Hidden frames prime spectra only, never metadata.
+    std::size_t total = retained_;
     std::vector<MpeghMetadataPayload*> destinations;
-    for (auto& element : track->elements) {
-        while (preceding < element.header.preceding_elements) {
-            unsigned n;
-            if (!read(bits, 16, n) || !bits.skip(n)) return {"truncated MPEG-H channel element"};
-            ++preceding;
+    const auto scan = [&](BitReader bits, bool hidden) -> Error {
+        std::size_t preceding = 0;
+        for (auto& element : track->elements) {
+            while (preceding < element.header.preceding_elements) {
+                if (track->prefix) {
+                    const auto error = track->prefix->read(bits, preceding, event.independent);
+                    if (!error.empty()) return error;
+                } else {
+                    unsigned n;
+                    if (!read(bits, 16, n) || !bits.skip(n)) return "truncated MPEG-H channel element";
+                }
+                ++preceding;
+            }
+            if (hidden && preceding == track->elements.back().header.preceding_elements) break;
+            mpegh::Extension ext;
+            const auto error = read_extension(bits, element.header.default_bytes, element.header.fragmented, ext);
+            if (!error.empty()) return error;
+            auto& block = element.block;
+            if (hidden || !ext.bytes() || block.type == 0) continue;
+            MpeghMetadataSegment part{block.type, block.index, ext.payload->position(), ext.bytes(), ext.start, ext.end};
+            if (part.start && block.segments) return "MPEG-H metadata start interrupts open segment";
+            if (!part.start && !block.segments) return "MPEG-H metadata continuation without start";
+            if (part.bytes > metadata_limit - total) return "MPEG-H metadata limit exceeded";
+            total += part.bytes;
+            result.fragments.push_back(part);
+            destinations.push_back(&block);
         }
-        auto& block = element.block;
-        mpegh::Extension ext;
-        const auto error = read_extension(bits, element.header.default_bytes, element.header.fragmented, ext);
+        return {};
+    };
+    if (track->prefix) {
+        std::optional<BitReader> prior;
+        const auto error = mpegh::fd_entry(payload, event, track->config, track->started, prior);
         if (!error.empty()) return {error};
-        if (!ext.bytes() || block.type == 0) continue;
-        MpeghMetadataSegment part{block.type, block.index, ext.payload->position(), ext.bytes(), ext.start, ext.end};
-        if (part.start && block.segments) return {"MPEG-H metadata start interrupts open segment"};
-        if (!part.start && !block.segments) return {"MPEG-H metadata continuation without start"};
-        if (part.bytes > metadata_limit - total) return {"MPEG-H metadata limit exceeded"};
-        total += part.bytes;
-        result.fragments.push_back(part);
-        destinations.push_back(&block);
+        // A failed cold attempt may have primed the hidden AU. Retrying
+        // must start cold even when the replacement has no pre-roll.
+        if (!track->started) track->prefix->reset();
+        if (prior) {
+            if (const auto e = scan(*prior, true); !e.empty()) return {e};
+            track->prefix->commit();
+        }
+    }
+    if (const auto error = scan(current, false); !error.empty()) return {error};
+    if (track->prefix) {
+        track->prefix->commit();
+        track->started = true;
     }
     for (std::size_t i = 0; i < result.fragments.size(); ++i) {
         const auto& part = result.fragments[i];

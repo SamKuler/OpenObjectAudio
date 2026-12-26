@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fd.hpp"
+#include "fields.hpp"
 
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
 #include <ooa_mpegh_hoa_nodes.hpp>
@@ -124,12 +125,11 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     const bool hoa = accepts_hoa();
     const bool spread = mode_ == Mode::spread;
     const bool objects = mode_ == Mode::objects || spread;
-    if (c.profile_level < 11 || c.profile_level > 14 || c.sample_rate != 48000 ||
-        c.frame_length_index != 1 || (!objects && c.receiver_delay_compensation))
+    const auto signal_limit = fd_signal_limit(c);
+    if (!signal_limit || (!objects && c.receiver_delay_compensation))
         return "unsupported MPEG-H frame profile";
     const auto level = c.profile_level - 11;
     constexpr unsigned reference_limit[]{5, 9, 16, 24};
-    constexpr unsigned signal_limit[]{5, 9, 16, ObjectMetadata::max_objects};
     const bool has_bed = c.groups.front().type == 0;
     if (c.reference_layout.speaker_count > reference_limit[level] ||
         c.groups.size() != unsigned(has_bed) + unsigned(objects) + unsigned(hoa) ||
@@ -139,7 +139,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     const auto bed_count = has_bed ? c.groups.front().signals : 0u;
     const auto object_count = objects ? c.groups.back().signals : 0u;
     const auto signal_count = hoa ? c.groups.front().signals : bed_count + object_count;
-    if (signal_count > signal_limit[level]) return "unsupported MPEG-H signal count";
+    if (signal_count > signal_limit) return "unsupported MPEG-H signal count";
 
     const auto& group_layout = c.groups.front().layout;
     const auto& source = group_layout ? *group_layout : c.reference_layout;
@@ -349,8 +349,10 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     if (mae_ && !interaction()) return {"unsupported MPEG-H audio before interaction scene"};
     // Independent entry initializes every spectral context. A repeated
     // configuration alone neither primes the decoder nor clears its overlap.
-    if (!event.independent && (!started_ || event.preroll))
-        return {"unsupported dependent MPEG-H entry point"};
+    if (event.independent && event.preroll && event.preroll->apply_crossfade)
+        return {"unsupported MPEG-H AudioPreRoll crossfade"};
+    std::optional<BitReader> prior;
+    if (const auto error = fd_entry(bytes, event, config_, started_, prior); !error.empty()) return {error};
     auto* metadata = oam_ ? &*oam_ : nullptr;
     auto* hoa = hoa_ ? &*hoa_ : nullptr;
     const auto decode_au = [&](BitReader bits, bool independent) {
@@ -359,30 +361,8 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
             metadata->position(interaction_->offsets());
         return error;
     };
-    if (event.preroll) {
-        const auto& pre = *event.preroll;
-        if (pre.apply_crossfade) return {"unsupported MPEG-H AudioPreRoll crossfade"};
-        // The inspector bounded the config and inner AU within the declared
-        // extension. These byte-sized payloads can start at any bit offset.
-        if (pre.config_bytes) {
-            if (pre.config_bytes != config_.size()) return {"unsupported MPEG-H preroll configuration change"};
-            BitReader config(bytes);
-            (void)config.skip(pre.config_bit_offset);
-            for (const auto b : config_) {
-                std::uint64_t value;
-                if (!config.read(8, value) || b != value)
-                    return {"unsupported MPEG-H preroll configuration change"};
-            }
-        }
-        // The LC inspector permits zero or one embedded AU. At cold
-        // entry only that AU can supply preceding overlap. Continuous
-        // playback keeps the history from the actual previous frame.
-        if (!started_ && !pre.frames.empty()) {
-            const auto& au = pre.frames.front();
-            auto prior = *BitReader::from_range({bytes, au.bit_offset, au.bytes * 8});
-            (void)prior.skip(2); // independent, without nested preroll
-            if (auto err = decode_au(prior, true); !err.empty()) return {err};
-        }
+    if (prior) {
+        if (auto err = decode_au(*prior, true); !err.empty()) return {err};
     }
     BitReader current(bytes);
     (void)current.skip(event.audio_bit_offset);

@@ -15,6 +15,7 @@
 #include "../src/container/pcm_edits.hpp"
 #ifdef OOA_HAVE_MPEGH_FD
 #include "../src/mpegh/fd.hpp"
+#include "../src/mpegh/prefix.hpp"
 #endif
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
@@ -990,7 +991,11 @@ std::optional<MpeghMetadataResult> assemble_metadata(MetadataInspection& inspect
                                                     std::uint64_t file_offset) {
     if (!inspector) return {};
     if (event.config) {
+#ifdef OOA_HAVE_MPEGH_FD
+        const auto error = inspector->configure(label, *event.config, payload, mpegh::make_fd_prefix);
+#else
         const auto error = inspector->configure(label, *event.config, payload);
+#endif
         if (!error.empty()) fail(file_offset, error);
     }
     if (!frame) return {};

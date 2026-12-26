@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ooa/bit_reader.hpp>
+#include <ooa/mpegh_stream.hpp>
 
 #include <array>
 #include <optional>
@@ -33,5 +34,11 @@ struct Extension {
 
 [[nodiscard]] std::string_view read_extension(BitReader& bits, unsigned default_bytes, bool fragmented,
                                                Extension& extension);
+
+// An LC access point can supply one prior frame for cold entry. Its
+// configuration must match the one used to locate the current spectra.
+[[nodiscard]] std::string_view fd_entry(std::span<const std::uint8_t> payload, const MpeghEvent& event,
+                                        std::span<const std::uint8_t> config, bool started,
+                                        std::optional<BitReader>& prior);
 
 } // namespace ooa::mpegh

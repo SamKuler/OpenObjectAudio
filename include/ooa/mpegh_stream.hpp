@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -205,6 +206,8 @@ struct MpeghMetadataResult {
     std::vector<MpeghMetadataPayload> payloads{}; // Only blocks completed by this AU.
 };
 
+namespace mpegh { class Prefix; }
+
 // Feed inspected configurations and outer frames in coded order. Use label
 // zero for bare mha1. AU numbers count outer frames from zero per coded
 // stream, before truncation and movie edits. Completion says nothing about
@@ -218,6 +221,12 @@ public:
 
     [[nodiscard]] std::string_view configure(std::uint64_t label, const MpeghConfig& config,
                                              std::span<const std::uint8_t> config_bytes);
+    // Optional worker for channels without explicit bit counts. The
+    // packet-only inspector has no dependency on the frequency decoder.
+    // Identical label and config bytes reuse the existing worker in either overload.
+    using PrefixFactory = std::string_view (*)(const MpeghConfig&, std::size_t, std::unique_ptr<mpegh::Prefix>&);
+    [[nodiscard]] std::string_view configure(std::uint64_t label, const MpeghConfig& config,
+                                             std::span<const std::uint8_t> config_bytes, PrefixFactory make_prefix);
     [[nodiscard]] MpeghMetadataResult frame(std::uint64_t label, std::span<const std::uint8_t> payload,
                                             const MpeghEvent& event);
     [[nodiscard]] std::string_view finish() const noexcept;

@@ -556,8 +556,12 @@ if(BUILD_TESTING)
     add_test(NAME ooa.transport_delivery COMMAND ooa_transport_delivery_tests)
     add_test(NAME ooa.hdmi_cli COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/hdmi_cli.py" $<TARGET_FILE:ooa_hdmi> $<TARGET_FILE:ooa_streams>)
+    set(mpegh_inspect_options)
+    if(TARGET ooa_mpegh_fd)
+        set(mpegh_inspect_options --fd)
+    endif()
     add_test(NAME ooa.mpegh_mp4 COMMAND "${Python3_EXECUTABLE}" -B
-        "${PROJECT_SOURCE_DIR}/tests/mpegh_mp4.py" $<TARGET_FILE:ooa_streams>)
+        "${PROJECT_SOURCE_DIR}/tests/mpegh_mp4.py" $<TARGET_FILE:ooa_streams> ${mpegh_inspect_options})
     add_test(NAME ooa.ac4_mp4 COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/ac4_mp4.py" $<TARGET_FILE:ooa_streams>)
     add_test(NAME ooa.transport_cli COMMAND "${Python3_EXECUTABLE}" -B

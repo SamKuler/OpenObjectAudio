@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpe.hpp"
 #include "fields.hpp"
+#include "prefix.hpp"
 #include "oam.hpp"
 #include "hoa.hpp"
 #include "../aac/filterbank.hpp"
@@ -57,7 +58,7 @@ struct ChannelHistory {
 };
 struct Signal {
     ChannelHistory history, pending;
-    Spectrum spectrum, overlap{};
+    Spectrum spectrum;
 };
 
 struct Prediction {
@@ -588,33 +589,102 @@ void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory
     }
 }
 
-} // namespace
-
-struct FdChannels::State {
-    State(std::vector<FdElement> plan, bool lengths, std::vector<FdExtension> ext)
-        : elements(std::move(plan)), element_lengths(lengths), extensions(std::move(ext)) {
-        std::size_t count = elements.size();
-        for (const auto& e : elements) count += e.type == MpeghChannelElement::Type::pair;
-        signals.resize(count);
-        pairs.resize(count - elements.size());
+// The inspector stops after a coded prefix. It needs the same arithmetic,
+// window and prediction histories as playback, without a synthesis bank.
+struct Spectra final : Prefix {
+    explicit Spectra(std::vector<FdElement> plan) : elements(std::move(plan)) {
+        unsigned stereo{};
+        for (auto& e : elements)
+            if (e.type == MpeghChannelElement::Type::pair) e.stereo = stereo++;
+        signals.resize(elements.size() + stereo);
+        pairs.resize(stereo);
     }
 
     std::vector<FdElement> elements;
+    std::vector<Signal> signals;
+    std::vector<StereoHistory> pairs;
+
+    std::string_view read(BitReader& bits, std::size_t ordinal, bool independent) override try {
+        const auto& e = elements[ordinal];
+        if (e.type == MpeghChannelElement::Type::pair)
+            pair(bits, independent, signals[e.first], signals[e.second], pairs[e.stereo]);
+        else
+            single(bits, independent, signals[e.first], e.type == MpeghChannelElement::Type::lfe);
+        return {};
+    } catch (std::string_view error) {
+        return error;
+    }
+
+    void commit() noexcept override {
+        for (const auto& e : elements) {
+            if (e.type != MpeghChannelElement::Type::pair) continue;
+            auto& p = pairs[e.stereo];
+            p.previous = p.pending;
+            p.left = signals[e.first].spectrum;
+            p.right = signals[e.second].spectrum;
+        }
+        for (auto& s : signals) s.history = s.pending;
+    }
+
+    void reset() noexcept override {
+        for (auto& p : pairs) p = {};
+        for (auto& s : signals) s.history = {};
+    }
+
+    std::size_t bytes() const noexcept override {
+        return sizeof(*this) + elements.capacity() * sizeof(FdElement) + signals.capacity() * sizeof(Signal)
+               + pairs.capacity() * sizeof(StereoHistory);
+    }
+};
+} // namespace
+
+unsigned fd_signal_limit(const MpeghConfig& c) noexcept {
+    if (c.profile_level < 11 || c.profile_level > 14 || c.sample_rate != 48000 || c.frame_length_index != 1)
+        return 0;
+    constexpr unsigned limits[]{5, 9, 16, ObjectMetadata::max_objects};
+    return limits[c.profile_level - 11];
+}
+
+std::string_view make_fd_prefix(const MpeghConfig& config, std::size_t preceding, std::unique_ptr<Prefix>& out) {
+    const auto limit = fd_signal_limit(config);
+    if (!limit) return "unsupported MPEG-H frame profile";
+    if (preceding > config.channel_elements.size()) return "inconsistent MPEG-H extension layout";
+    if (preceding > limit) return "unsupported MPEG-H signal count";
+    // A shifted CPE only reorders output speakers. Its two spectral
+    // histories stay together in transmission order across all AUs.
+    std::vector<FdElement> plan;
+    plan.reserve(preceding);
+    unsigned signals{};
+    for (const auto& e : std::span(config.channel_elements).first(preceding)) {
+        if (!e.plain) return "unsupported MPEG-H core tools";
+        FdElement binding{e.type, signals++};
+        if (e.type == MpeghChannelElement::Type::pair) binding.second = signals++;
+        if (signals > limit) return "unsupported MPEG-H signal count";
+        plan.push_back(binding);
+    }
+    out = std::make_unique<Spectra>(std::move(plan));
+    return {};
+}
+
+struct FdChannels::State {
+    State(std::vector<FdElement> plan, bool lengths, std::vector<FdExtension> ext)
+        : spectra(std::move(plan)), element_lengths(lengths), extensions(std::move(ext)),
+          overlap(spectra.signals.size()) {}
+
+    Spectra spectra;
     bool element_lengths;
     std::vector<FdExtension> extensions;
-    std::vector<Signal> signals; // Indexed by output slot, even for shifted pairs.
-    std::vector<StereoHistory> pairs; // In CPE transmission order.
+    std::vector<Spectrum> overlap;
     ooa::aac::Filterbank filterbank;
 
     void synthesize(std::size_t ch, std::span<float> pcm) noexcept {
-        auto& s = signals[ch];
+        const auto& s = spectra.signals[ch];
         const auto& current = s.pending;
         // Only the first transform inherits the last AU's trailing shape.
         // On entry both slopes use the transmitted window_shape.
         const bool head = s.history.sequence == Sequence::initial ? current.kbd : s.history.kbd;
         filterbank.synthesize(s.spectrum, current.sequence, head, current.kbd,
-                              s.overlap, pcm.subspan(ch), signals.size());
-        s.history = current;
+                              overlap[ch], pcm.subspan(ch), spectra.signals.size());
     }
 };
 
@@ -625,20 +695,17 @@ FdChannels::FdChannels(FdChannels&&) noexcept = default;
 FdChannels& FdChannels::operator=(FdChannels&&) noexcept = default;
 
 void FdChannels::reset() noexcept {
-    for (auto& p : state_->pairs) p = {};
-    for (auto& s : state_->signals) {
-        s.overlap = {};
-        s.history = {};
-    }
+    state_->spectra.reset();
+    for (auto& tail : state_->overlap) tail = {};
 }
 
 std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved,
                                     bool independent, ObjectMetadata* oam, HoaAmbience* hoa) try {
-    auto& signals = state_->signals;
-    if (interleaved.size() != n * (hoa ? hoa->channels() : signals.size())) return "invalid MPEG-H PCM extent";
+    auto& spectra = state_->spectra;
+    const auto channels = spectra.signals.size();
+    if (interleaved.size() != n * (hoa ? hoa->channels() : channels)) return "invalid MPEG-H PCM extent";
     std::optional<BitReader> metadata;
     auto ext = state_->extensions.begin();
-    auto stereo = state_->pairs.begin();
     for (std::size_t i = 0;; ++i) {
         while (ext != state_->extensions.end() && ext->preceding_elements == i) {
             const auto& e = *ext++;
@@ -651,7 +718,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
             else if (!oam || independent)
                 return block.payload ? "invalid MPEG-H metadata length" : "unsupported missing MPEG-H metadata element";
         }
-        if (i == state_->elements.size()) break;
+        if (i == spectra.elements.size()) break;
         // mpegh3daFrame: only SCE, CPE and LFE carry a 16-bit bit count.
         // Limit the arithmetic preview as well as the consumed payload.
         std::optional<BitReader> bounded;
@@ -662,11 +729,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
             (void)bounded->limit(length);
         }
         auto& payload = bounded ? *bounded : bits;
-        const auto& e = state_->elements[i];
-        if (e.type == MpeghChannelElement::Type::pair)
-            pair(payload, independent, signals[e.first], signals[e.second], *stereo++);
-        else
-            single(payload, independent, signals[e.first], e.type == MpeghChannelElement::Type::lfe);
+        if (const auto error = spectra.read(payload, i, independent); !error.empty()) return error;
         if (bounded && bounded->remaining_bits()) return "invalid MPEG-H channel element length";
     }
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
@@ -676,16 +739,9 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
         if (metadata) oam->decode(*metadata, independent);
         else oam->repeat();
     }
-    stereo = state_->pairs.begin();
-    for (const auto& e : state_->elements) {
-        if (e.type != MpeghChannelElement::Type::pair) continue;
-        auto& p = *stereo++;
-        p.previous = p.pending;
-        p.left = signals[e.first].spectrum;
-        p.right = signals[e.second].spectrum;
-    }
-    for (std::size_t ch = 0; ch < signals.size(); ++ch)
+    for (std::size_t ch = 0; ch < channels; ++ch)
         state_->synthesize(ch, interleaved);
+    spectra.commit();
     if (hoa) hoa->synthesize(interleaved);
     return {};
 } catch (std::string_view error) {

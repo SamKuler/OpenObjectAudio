@@ -14,10 +14,13 @@ namespace ooa::mpegh {
 class ObjectMetadata;
 class HoaAmbience;
 
-// PCM slots for one element. Only a CPE has a second slot.
+// Maximum active core signals, or zero for an unsupported FD clock/profile.
+[[nodiscard]] unsigned fd_signal_limit(const MpeghConfig&) noexcept;
+
+// Only a CPE has a second slot and an associated stereo predictor.
 struct FdElement {
     MpeghChannelElement::Type type;
-    unsigned first, second{};
+    unsigned first, second{}, stereo{};
 };
 
 // Extension payloads stay in declaration order even when several

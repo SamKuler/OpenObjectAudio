@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/mpegh/cpe.hpp"
 #include "../src/mpegh/oam.hpp"
+#include "../src/mpegh/prefix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -388,6 +389,54 @@ void repeated_object_targets() {
     CHECK(!decoder.decode(payload(absent), pcm, false, &objects).empty());
 }
 
+void metadata_prefix_retry() {
+    // A CPE, one fragmented OAM payload and an SCE. The CPEs use
+    // fixtures/mpegh_windows.py UNITS[6,0,1] and mpegh_history.py HISTORY[1].
+    constexpr std::uint8_t cfg[]{
+        0x0c, 0x19, 0x00, 0x82, 0x02, 0x20, 0x36, 0x60, 0x20, 0x1a, 0x8b, 0x90, 0x00};
+    constexpr std::uint8_t cold[]{
+        0xc3, 0xe0, 0x20, 0x03, 0x90, 0xa1, 0x62, 0x90, 0x03, 0x5f, 0x85, 0x37, 0x99, 0xa8, 0x80,
+        0x17, 0xd7, 0x6e, 0xfc, 0x8f, 0x46, 0x40, 0xbc, 0x50, 0xa3, 0x40, 0x00, 0x01, 0x68, 0x04,
+        0x03, 0xae, 0x02, 0x03, 0x8a, 0x00, 0x06, 0x0b, 0x46, 0x54, 0x4b, 0x4a, 0x40, 0x2e, 0x4d,
+        0x46, 0x55, 0x01, 0x51, 0x42, 0x85, 0xa0, 0x10, 0x0e, 0xb8};
+    constexpr std::uint8_t first[]{
+        0x84, 0x07, 0x14, 0x00, 0x0c, 0x16, 0x8c, 0xa8, 0x96, 0x94, 0x80, 0x5c, 0x9a, 0x8c, 0xaa,
+        0x02, 0xa2, 0x85, 0x0b, 0x40, 0x20, 0x1d, 0x70};
+    constexpr std::uint8_t interrupted[]{
+        0x05, 0x0b, 0x14, 0x80, 0x1d, 0x3c, 0xfd, 0x71, 0xfa, 0xc6, 0xa2, 0x00, 0x07, 0x68, 0x68,
+        0x22, 0x5c, 0xc8, 0x17, 0x8a, 0x14, 0x68, 0x00, 0x00, 0x2e, 0x00, 0x80, 0x2f, 0x00};
+    constexpr std::uint8_t tail[]{
+        0x04, 0x07, 0x14, 0x80, 0x73, 0xc8, 0x38, 0xb7, 0x4f, 0x01, 0x05, 0x5d, 0x9f, 0xfb, 0x12,
+        0x4d, 0x40, 0x6b, 0x40, 0x00, 0x01, 0x70, 0x04, 0x01, 0x78};
+
+    const auto config = ooa::inspect_mpegh_config(cfg);
+    CHECK(config.config.has_value());
+    ooa::MpeghMetadataAssembler assembler;
+    const auto configure = [&] {
+        return assembler.configure(0, *config.config, cfg, ooa::mpegh::make_fd_prefix);
+    };
+    const auto frame = [&](std::span<const std::uint8_t> bytes) {
+        return assembler.frame(0, bytes, ooa::inspect_mpegh_frame(bytes, *config.config));
+    };
+    CHECK(!assembler.configure(0, *config.config, cfg).empty());
+    CHECK(configure().empty());
+    // The hidden LONG_START conflicts with the outer ONLY_LONG. Its
+    // short tail must disappear on a cold retry without AudioPreRoll.
+    CHECK(!frame(cold).error.empty());
+    const auto head = frame(first);
+    CHECK(head.error.empty() && head.au == 0 && head.fragments.size() == 1);
+    CHECK(head.fragments[0].bit_offset == 130 && head.payloads.empty());
+    CHECK(configure().empty());
+    // A dependent LONG_START is valid here, but its extra start flag
+    // interrupts the open block. Retry with the original long history.
+    CHECK(!frame(interrupted).error.empty());
+    const auto done = frame(tail);
+    CHECK(done.error.empty() && done.au == 1 && done.fragments.size() == 1);
+    CHECK(done.fragments[0].bit_offset == 141 && done.payloads.size() == 1);
+    CHECK(done.payloads[0].bytes == std::vector<std::uint8_t>({0x8a, 0x14, 0x68, 0x00, 0x00}));
+    CHECK(assembler.finish().empty());
+}
+
 void arithmetic_bounds() {
     // Eleven escapes, (8191, -8190), ARITH_STOP, empty right channel.
     constexpr std::uint8_t limit[]{
@@ -487,5 +536,6 @@ int main() {
     separate_history();
     late_element_failure();
     repeated_object_targets();
+    metadata_prefix_retry();
     arithmetic_bounds();
 }
