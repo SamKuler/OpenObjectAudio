@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/speaker_layout.hpp"
 #include "nominal_speaker.hpp"
+#include "polar_angles.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -59,9 +60,8 @@ std::optional<PolarPosition> to_polar(CartesianPosition p) noexcept {
     const double distance = std::hypot(p.x, p.y, p.z);
     if (!std::isfinite(distance)) return std::nullopt;
     if (distance == 0.0) return PolarPosition{0.0, 0.0, 0.0};
-    const double horizontal = std::hypot(p.x, p.y);
-    return PolarPosition{horizontal == 0.0 ? 0.0 : std::atan2(-p.x, p.y) / radians,
-                         std::atan2(p.z, horizontal) / radians, distance};
+    const auto [az, el] = detail::polar_angles(p);
+    return PolarPosition{az, el, distance};
 }
 
 SpeakerLayout make_layout(LayoutPreset preset) {

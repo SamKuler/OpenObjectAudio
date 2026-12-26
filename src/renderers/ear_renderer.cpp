@@ -10,6 +10,7 @@
 #include "../adm_screen.hpp"
 #include "../hoa_basis.hpp"
 #include "../nominal_speaker.hpp"
+#include "../polar_angles.hpp"
 #include "../sample_interpolation.hpp"
 
 #include <ear/bs2051.hpp>
@@ -645,8 +646,7 @@ struct ObjectCalculator {
         const auto p = state.position;
         const auto scale = std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)});
         if (scale == 0.0) return std::nullopt;
-        const auto direction = *to_polar({p.x / scale, p.y / scale, p.z / scale});
-        double az = direction.azimuth, el = direction.elevation;
+        auto [az, el] = detail::polar_angles({p.x / scale, p.y / scale, p.z / scale});
         // A rectangular spread is oriented along the path's meridian. At
         // a pole recover it from the authored endpoints, even after a seek.
         if (psr_motion && !controls.arc_cap && controls.spread.second > 0 &&
