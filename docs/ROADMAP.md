@@ -22,7 +22,7 @@
 | P1 | [MPEG-H](formats/mpegh-main.md) | MHAS、mhm1/mha1、频域解码、MAE、提示音、HOA 和灵活声床的被动矩阵 | 时域核心、主动下混、均衡、额外矩阵模板和声床位置控制 |
 | P1 | [AC-4](formats/ac4.md) 与 [A-JOC](formats/ac4-ajoc.md) | ASF、直接对象、A-JOC Full 的床与 ISF 下混输入，普通和分片 MP4 | 为 Core 和上混端核对静态输出身份、对象增益、ISF 配置与时序，补充编码工具和节目交互组合 |
 | P1 | [ADM、S-ADM 与 Ambisonics](formats/adm-bw64.md) | BW64、场景、HOA、矩阵、分片重排和独立媒体时基 | 动态位置交互、真实异步流、漂移与长时恢复 |
-| P1 | [IAMF 与 OAR](formats/iamf-oar.md) | LPCM、Opus、FLAC、AAC-LC、双耳直达与混合呈现 | 外部耳机滤波器、布局切换和独立多呈现输出对照 |
+| P1 | [IAMF 与 OAR](formats/iamf-oar.md) | LPCM、Opus、FLAC、AAC-LC、双耳直达、混合呈现和电影时间轴 | 外部耳机滤波器、布局切换和独立多呈现输出对照 |
 | P1 | [空间渲染](rendering.md)与[文件读取](FILE_IO.md) | 按渲染器选择具名布局，JOC 与 TrueHD 支持 1–64 路自定义几何 | 逐布局核对分块、双耳跟踪、切轨、非连续编辑与预卷 |
 | P2 | [MAT 与 HDMI](formats/hdmi.md) | EDID、MAT 2.x 格式描述、CoreAudio 与 WASAPI 适配器 | 配对对象输入和实际载波，核实槽位、量化与校验后实现实时对象编码。独立验收端点协商、时钟恢复与接收机输出 |
 
