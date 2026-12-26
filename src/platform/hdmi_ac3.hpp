@@ -31,7 +31,7 @@ class CoreAudioDelivery {
     PacketView packet_{};
     std::uint32_t format_id_{}, hal_frames_per_queue_frame_{}, cursor_{}, filled_{};
     bool at_end_{};
-    double first_sample_{}, next_sample_{}, previous_wakeup_{};
+    double first_sample_{}, next_sample_{}, previous_wakeup_{}, submitted_end_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
     std::atomic_flag active_{};
@@ -78,11 +78,14 @@ class CoreAudioDelivery {
             cursor_ += take;
         }
 
-        // HAL supplies a zeroed fixed-packet buffer. Leave its unused suffix
-        // untouched. The last scheduled frames can still be in flight at EOF.
-        const auto count = start + copied / stride;
-        submitted_.store(count);
-        if (at_end_ && now >= first_sample_ + static_cast<double>(count)) result = State::drained;
+        // Keep the last valid prefix on its actual inOutputTime clock.
+        // A sub-frame deviation passes the cadence check above, and EOF
+        // may arrive in a later callback containing only HAL silence.
+        if (copied) {
+            submitted_end_ = output + copied / stride;
+            submitted_.store(start + copied / stride);
+        }
+        if (at_end_ && now >= submitted_end_) result = State::drained;
         if (result != State::running) interrupt(result);
     }
 

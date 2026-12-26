@@ -397,15 +397,12 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
         }
     }
     constexpr double origin = 1024.25;
-    out.mSampleTime = origin;
     std::size_t sent{};
-    // Split a MAT carrier frame, cross packet boundaries and leave a
-    // partial final buffer. The wakeup trails the output by 128 HAL frames.
-    for (unsigned n = 0; sink.status().state == State::running; ++n) {
-        const UInt32 frames = n % 2 ? 262 : 257;
+    const auto transfer = [&](UInt32 frames, double wake, double first) {
         Bytes bytes(4 * frames, 0xa5);
         AudioBufferList output{1, {{2, 4 * frames, bytes.data()}}};
-        now.mSampleTime = out.mSampleTime - 128;
+        now.mSampleTime = wake;
+        out.mSampleTime = first;
         hal.cycle(&now, &input, &now, &output, &out);
         const auto count = std::min(bytes.size(), wire.size() - sent);
         CHECK(output.mBuffers[0].mDataByteSize == bytes.size());
@@ -415,11 +412,45 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
         const auto status = sink.status();
         CHECK(status.carrier_rate_hz == format.mSampleRate && status.submitted_frames == sent / 4);
         CHECK(status.first_output_sample == origin);
-        CHECK(status.state == (now.mSampleTime >= origin + wire.size() / 4 ? State::drained : State::running));
-        out.mSampleTime += frames;
+        return status.state;
+    };
+
+    // Split a MAT carrier frame, cross packet boundaries and leave a
+    // partial final buffer. The wakeup trails the output by 128 HAL frames.
+    double scheduled = origin;
+    for (unsigned n = 0; sink.status().state == State::running; ++n) {
+        const UInt32 frames = n % 2 ? 262 : 257;
+        const auto state = transfer(frames, scheduled - 128, scheduled);
+        CHECK(state == (scheduled - 128 >= origin + wire.size() / 4 ? State::drained : State::running));
+        scheduled += frames;
     }
     CHECK(sent == wire.size() && sink.stop().state == State::drained);
     CHECK(hal.listeners.empty() && !hal.cycle);
+
+    // An accepted sub-frame offset on the final buffer shifts the drain
+    // boundary. Test an exact fill (EOF on the next call) and a short fill.
+    for (const double shift : {-0.25, 0.25}) {
+        CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+        preload();
+        CHECK(start().state == State::running);
+        sent = 0;
+        const auto total = static_cast<UInt32>(wire.size() / 4);
+        constexpr UInt32 tail = 257;
+        for (auto left = total - tail; left;) {
+            const auto frames = std::min(512u, left);
+            const double first = origin + sent / 4;
+            CHECK(transfer(frames, first - 128, first) == State::running);
+            left -= frames;
+        }
+        const auto nominal = origin + total;
+        const auto end = nominal + shift;
+        CHECK(transfer(tail + (shift > 0 ? 128 : 0), end - tail - 128, end - tail) == State::running);
+        if (shift < 0) CHECK(transfer(128, nominal - 128, nominal) == State::running);
+        const auto state = transfer(257, std::min(nominal, end), nominal + 128);
+        CHECK(state == (shift < 0 ? State::drained : State::running));
+        if (shift > 0) CHECK(transfer(257, nominal + 257, nominal + 385) == State::drained);
+        CHECK(sent == wire.size() && sink.stop().state == State::drained);
+    }
     api.destroy(handle);
     worker_timeouts(type, units, id, wire);
 }

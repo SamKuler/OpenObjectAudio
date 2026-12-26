@@ -183,9 +183,9 @@ target_link_libraries(player PRIVATE OOA::coreaudio_ac3)
 
 适配器状态采用 **HAL 双通道帧**。AC-3、E-AC-3 的 `carrier_rate_hz` 与传输队列相同。MAT 的队列时钟为 192 kHz，适配器时钟为 768 kHz，每个队列帧对应四个 HAL 帧。
 
-`submitted_frames` 从零开始，排除预取余量。首帧交付后，`first_output_sample` 记录首个 `inOutputTime.mSampleTime`。已提交区间的末端为 `first_output_sample + submitted_frames`，载波时长为 `submitted_frames / carrier_rate_hz` 秒。回调在收到队尾后，等到 `inNow.mSampleTime` 到达该末端才报告 `drained`。此时钟描述 HAL 调度，外部功放的解码及可听延迟另测。
+`submitted_frames` 从零开始，排除预取余量。首帧交付后，`first_output_sample` 记录首个 `inOutputTime.mSampleTime`。载波时长为 `submitted_frames / carrier_rate_hz` 秒。排空时刻取最后一次写入载波的回调所报 `inOutputTime.mSampleTime` 加上该次写入的有效帧数。末块的静音余区和后续空回调都保留这个时刻。收到队尾后，`inNow.mSampleTime` 到达该时刻才报告 `drained`。此时钟描述 HAL 调度，外部功放的解码及可听延迟另测。
 
-Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotypes/audiotimestamp/msampletime) 定义为绝对样本帧时间。[回调的 `inNow`](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 包含唤醒调度延迟，`inOutputTime` 给出本缓冲首帧交给硬件的时刻。适配器要求两个样本时间均有效，`inNow` 逐次前进且不晚于 `inOutputTime`，相邻唤醒间隔允许抖动。输出时刻按累计设备帧数核对。等待排空期间同样检查两个时钟。
+Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotypes/audiotimestamp/msampletime) 定义为绝对样本帧时间。[回调的 `inNow`](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 包含唤醒调度延迟，`inOutputTime` 给出本缓冲首帧交给硬件的时刻。适配器要求两个样本时间均有效，`inNow` 逐次前进且不晚于 `inOutputTime`，相邻唤醒间隔允许抖动。输出时刻按累计设备帧数核对。小于半帧的偏差可通过连续性检查，排空仍按末块的实际时刻判断。等待排空期间同样检查两个时钟。
 
 设备启动和停机都可能触发 [`kAudioDevicePropertyDeviceIsRunning`](https://developer.apple.com/documentation/coreaudio/kaudiodevicepropertydeviceisrunning) 通知。[监听器可能在 I/O 线程执行](https://developer.apple.com/documentation/coreaudio/audioobjectaddpropertylistenerblock(_:_:_:_:))，因此只设置原子标志。控制线程在 `AudioDeviceStart` 成功后和每次 `status()` 时检查标志，收到变化才向 HAL 查询当前运行状态。设备仍在运行时继续交付。设备已停止或查询失败时报告 `interrupted`，即使此后再无 I/O 回调，轮询宿主也能进入清理流程。多次通知合并查询当前值，短暂停机后已恢复的流仍按样本时钟检查连续性。[`kAudioDevicePropertyIOStoppedAbnormally`](https://developer.apple.com/documentation/coreaudio/kaudiodevicepropertyiostoppedabnormally) 仍直接触发中断。
 
@@ -221,7 +221,7 @@ HAL 回调和通知同时停顿时，[工作线程示例](../../examples/coreaud
 
 [回调测试](../../tests/hdmi_ac3_tests.cpp)使用实际传输队列，逐字节核对四个 AC-3、两个 E-AC-3 和三个 MAT 1.0 周期，验证首帧、余量、排空、欠载、时钟跳变和中断。MAT 向量含跨分隔标记与周期边界的 AU，变长请求可停在一个八通道帧内部。另在 512 帧和 257 帧回调中模拟路由丢失与输出时刻跳过一帧，宿主按最后一次正常回调的当前样本时间续播。回调会预取超过 `submitted_frames` 的队列数据，恢复位置不依据队列读指针。续播结果与不中断交付的拼接逐字节相同。
 
-[macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，并验证格式错配、注册失败后的回收、拔线、输出流替换、ID 复用、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。注册期间收到路由变化后，适配器停止添加后续监听。格式复核期间收到变化时，适配器在创建 I/O 回调前退出。两种情况下均核对已注册资源的回收和重启后的首块字节。该测试只链接传输库和系统运行库。掉线恢复用例在第 1、6、11 个 512 帧回调后拔出设备，`stop()` 完成清理，宿主按拔线前 HAL 报告的当前样本时间取所在 AU 重新预装，在重新接入、沿用原 ID 的设备上启动。拔线前收到的、该 AU 之前的字节，加上新一轮的全部字节，与不中断的交付逐字节相同。适配器状态只给出 `submitted_frames` 和首帧输出时刻，不含播放位置，宿主需自行读取设备当前时间。
+[macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，覆盖末块恰好填满和仅写入有效前缀、末块时刻提前或延后四分之一帧，并验证格式错配、注册失败后的回收、拔线、输出流替换、ID 复用、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。注册期间收到路由变化后，适配器停止添加后续监听。格式复核期间收到变化时，适配器在创建 I/O 回调前退出。两种情况下均核对已注册资源的回收和重启后的首块字节。该测试只链接传输库和系统运行库。掉线恢复用例在第 1、6、11 个 512 帧回调后拔出设备，`stop()` 完成清理，宿主按拔线前 HAL 报告的当前样本时间取所在 AU 重新预装，在重新接入、沿用原 ID 的设备上启动。拔线前收到的、该 AU 之前的字节，加上新一轮的全部字节，与不中断的交付逐字节相同。适配器状态只给出 `submitted_frames` 和首帧输出时刻，不含播放位置，宿主需自行读取设备当前时间。
 
 两条 MAT 路线各测试单独收到 I/O 停止通知及状态查询失败的情况。首个回调交付 257 个双通道帧，队列已预取 384 个八通道帧。此后暂停回调，控制线程从 `status()` 取得中断状态和实际交付的 257 帧。清理后从主同步头重新预装，重开时从新的样本时间起算，三个完整周期的 46,080 个双通道帧逐字节吻合。另测启动时的首次状态查询失败和注销失败同时发生，首个错误保留，清理可重试。
 
