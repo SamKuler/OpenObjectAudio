@@ -391,6 +391,117 @@ void screen_recovery(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
     a.frame_release(frame);
 }
 
+// A 5.0 downmix with energy only at bins 13 and 24. The reference
+// independently codes both bins below a coupling start of 25. The other
+// frame shares them at gains 2^-ch and 2^-(4-ch) (Table E.2.10).
+Bytes coupled_bed(bool shared) {
+    Bits b;
+    b.put(0x0b77, 16);
+    b.put(0, 16); // independent 0, fill in frame size below
+    b.put(0x3e, 8); // 48 kHz, six blocks, acmod 7
+    b.put(16, 5);
+    b.put(31, 5);
+    b.put(0, 4); // no compression, mixing, info or additional BSI
+    b.put(2, 2); // per-block exponents, no AHT
+    b.put(0, 10);
+    b.put(0b100000, 6); // coupling in use, then reuse
+    b.put(0xfff, 12); // D45 for all six coded channels
+    for (int i = 1; i < 6; ++i) b.put(0, 12);
+    b.put(0, 25); // converter exponents
+    b.put(1023, 10); // 16-bit mantissas
+    b.put(0, 1);
+    const int first = shared ? 13 : 25;
+    for (int block = 0; block < 6; ++block) {
+        b.put(0, 2); // no dynrng or SPX
+        if (!block) {
+            b.put(0x3f, 6); // ECPL for all five full-band channels
+            b.put(shared ? 0 : 1, 4);
+            b.put(0, 5); // end at 73, default grouping
+        }
+        b.put(0, 1); // reserved
+        for (int ch = 0; ch < 5; ++ch) {
+            if (block) b.put(0, ch ? 2 : 1); // reuse amplitudes
+            else {
+                if (shared) {
+                    b.put(4 * ch, 5);
+                    b.put(4 * (4 - ch), 5);
+                }
+                b.put(0, 25); // five bands above bin 24
+                if (ch)
+                    for (int i = 0; i < (shared ? 6 : 4); ++i) b.put(0, 9);
+            }
+            if (ch) b.put(0, 1);
+        }
+        if (!block) {
+            for (int i = 0; i < 6; ++i) {
+                b.put(0, 4);
+                const int bins = i ? first - 1 : 73 - first;
+                for (int j = 0; j < bins / 12; ++j) b.put(62, 7);
+                if (i) b.put(0, 2);
+            }
+        }
+        b.put(0, 1); // no converter SNR
+        b.put(0, block ? 1 : 6); // coupling leak
+        for (int ch = 0; ch < 5; ++ch) {
+            for (int bin = 0; bin < 13; ++bin) b.put(0, 16);
+            if (!shared || !ch) {
+                b.put(shared ? 4096 : 4096 >> ch, 16);
+                for (int bin = 14; bin < 24; ++bin) b.put(0, 16);
+                b.put(shared ? 2048 : 2048 >> (4 - ch), 16);
+            }
+            if (!ch)
+                for (int bin = 25; bin < 73; ++bin) b.put(0, 16);
+        }
+    }
+    const auto emdf = scene_emdf(metadata(5, 0b0'0001'00'01'0000001011, 19), 1, 0, 5);
+    b.bytes.resize((b.bytes.size() + emdf.size() + 5) & ~size_t{1});
+    eac3_fixture::write(b.bytes, 21, 11, b.bytes.size() / 2 - 1);
+    eac3_fixture::put_auxiliary_data(b.bytes, emdf);
+    return b.bytes;
+}
+
+void render_coupled_bed(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
+    const auto render = [&](bool shared) {
+        ooa_decoder* decoder{};
+        CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
+        ooa_stream_config config{sizeof(config)};
+        auto* frame = first_scene(a, decoder, coupled_bed(shared), config);
+        CHECK(a.decoder_finish(decoder) == OOA_OK);
+        ooa_render_config target{sizeof(target)};
+        target.profile = OOA_OAMD_PROFILE;
+        target.layout = OOA_5_1;
+        target.sample_rate = 48000;
+        ooa_renderer* renderer{};
+        CHECK(a.renderer_create(&target, &renderer) == OOA_OK);
+        std::array<std::vector<float>, 6> pcm;
+        std::array<std::array<float, 1536>, 6> scratch{};
+        std::array<float*, 6> planes{};
+        for (unsigned ch = 0; ch < planes.size(); ++ch) planes[ch] = scratch[ch].data();
+        const ooa_audio_buffer buffer{sizeof(buffer), 6, 1536, planes.data(), nullptr};
+        while (frame) {
+            ooa_frame_info info{sizeof(info)};
+            CHECK(a.frame_info(frame, &info) == OOA_OK && info.scene_bound && info.signal_count == 5);
+            ooa_render_result result{sizeof(result)};
+            CHECK(a.renderer_process(renderer, frame, &buffer, &result) == OOA_OK &&
+                  result.committed_frames == info.sample_count);
+            for (unsigned ch = 0; ch < planes.size(); ++ch)
+                pcm[ch].insert(pcm[ch].end(), planes[ch] + info.codec_valid.begin, planes[ch] + info.codec_valid.end);
+            a.frame_release(frame);
+            const auto status = a.decoder_receive(decoder, &frame);
+            CHECK(status == (frame ? OOA_OK : OOA_END));
+        }
+        a.renderer_destroy(renderer);
+        a.decoder_destroy(decoder);
+        return pcm;
+    };
+    const auto direct = render(false);
+    for (unsigned ch = 0; ch < direct.size(); ++ch) {
+        CHECK(direct[ch].size() == 1536);
+        CHECK(std::ranges::any_of(direct[ch], [](float x) { return x != 0; }) == (ch != 3));
+    }
+    CHECK(render(true) == direct);
+}
+
 void render_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
     ooa_capability_query query{sizeof(query), OOA_CAP_OAMD_RENDER};
     ooa_capability_info cap{sizeof(cap)};
@@ -398,6 +509,7 @@ void render_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
     if (!cap.supported) return;
 
     screen_recovery(a, cfg);
+    render_coupled_bed(a, cfg);
 
     // Stereo in R/L order qualifies. Change geometry and identity separately.
     ooa_speaker speakers[]{{sizeof(ooa_speaker), OOA_FRONT_RIGHT, 0, 1, -30, 0, 1},

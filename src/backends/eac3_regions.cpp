@@ -102,7 +102,7 @@ private:
 
     bool spectral_extension(bool first) noexcept;
     ParseStatus coupling(Block& block, bool was_coupled, bool first) noexcept;
-    ParseStatus enhanced_bands() noexcept;
+    bool enhanced_bands() noexcept;
     ParseStatus enhanced_coordinates(const std::array<bool, 6>& previous) noexcept;
     bool bandwidth(Block& block, bool first) noexcept;
     bool allocation_data(unsigned start, bool first, bool was_coupled) noexcept;
@@ -225,15 +225,12 @@ bool AudioSyntax::spectral_extension(bool first) noexcept {
 
 // TS 102 366 V1.4.1 §§E.1.3.3.16–19, E.2.5.2. The first four
 // subbands each span six bins, and every later subband spans twelve.
-ParseStatus AudioSyntax::enhanced_bands() noexcept {
+bool AudioSyntax::enhanced_bands() noexcept {
     const auto code = bits.read(4);
     const auto begin = code < 3 ? 2 * code : code < 13 ? code + 2 : 2 * code - 10;
     const auto spx = audio.spx.start_bin;
     const auto end = spx ? (spx - 37) / 12 + 4 : bits.read(4) + 7;
-    if (!bits.ok() || begin >= end) return ParseStatus::invalid;
-    // The bin-13 start needs a separately validated low-frequency
-    // compensation rule for the coupling channel (§6.2.2.4).
-    if (begin == 0) return ParseStatus::unsupported;
+    if (!bits.ok() || begin >= end) return false;
     if (bits.read())
         for (auto i = std::max(9u, begin + 1); i < end; ++i)
             ecpl_join[i] = bits.read();
@@ -249,7 +246,7 @@ ParseStatus AudioSyntax::enhanced_bands() noexcept {
     };
     channel[0].begin = edge(begin);
     channel[0].end = edge(end);
-    return bits.ok() ? ParseStatus::ok : ParseStatus::invalid;
+    return bits.ok();
 }
 
 // §E.1.2.4. The 2017 amplitude profile accepts zero reserved payloads.
@@ -310,8 +307,7 @@ ParseStatus AudioSyntax::coupling(Block& block, bool was_coupled, bool first) no
         auto& shared = channel[0];
         const auto old_begin = shared.begin, old_end = shared.end;
         if (enhanced) {
-            const auto status = enhanced_bands();
-            if (status != ParseStatus::ok) return status;
+            if (!enhanced_bands()) return ParseStatus::invalid;
         } else {
             cpl.phase_enabled = h.acmod == 2 && bits.read();
             const auto begin = bits.read(4);

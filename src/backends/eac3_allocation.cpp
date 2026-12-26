@@ -65,7 +65,8 @@ constexpr int density(std::uint8_t exponent) noexcept {
 
 // §6.2.2.4. Before the first flat or rising band from band 2 onwards,
 // the excitation follows the fast curve directly. Coupling starts with
-// transmitted leak levels and tracks both decays from its first band.
+// transmitted leak levels and tracks both decays from its first band,
+// including ECPL at bin 13. Only channels starting at band 0 use lowcomp.
 struct Excitation {
     int fast_decay, slow_decay, fast_gain, slow_gain;
     int fast, slow;
