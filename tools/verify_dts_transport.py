@@ -104,6 +104,15 @@ def packets(ffprobe, path):
     return Fraction(stream['time_base']), data['packets']
 
 
+def exss_carrier(ffmpeg, container, clock, lanes):
+    # MOV supplies packet boundaries and durations. dtshd_rate counts
+    # IEC 60958 frames (two lanes), not interleaved carrier frames.
+    return subprocess.check_output([
+        ffmpeg, '-v', 'error', '-nostdin', '-nofind_stream_info', '-i', container,
+        '-map', '0:1', '-c:a', 'copy', '-dtshd_rate', str(clock * 4 * (lanes // 2)),
+        '-dtshd_strict', '1', '-f', 'spdif', 'pipe:1'])
+
+
 def uhd_headers(tool, path, elementary, clock, rate, time_base, records):
     # MediaInfo 26.12's elementary parser checks the next sync before emitting
     # a frame. Supply one extra sync AU only to that parser, outside the comparison.
@@ -262,12 +271,7 @@ def verify(args, root):
                     raise AssertionError(f'{label}: differs from pinned LBR carrier')
                 totals['pinned_lbr_bytes'] += len(wire)
             if args.exss_ffmpeg and not uhd:
-                # Let MOV supply packet boundaries and durations. dtshd_rate counts
-                # IEC 60958 frames (two lanes), not interleaved carrier frames.
-                reference = subprocess.check_output([
-                    args.exss_ffmpeg, '-v', 'error', '-nostdin', '-nofind_stream_info', '-i', container,
-                    '-map', '0:1', '-c:a', 'copy', '-dtshd_rate', str(clock * 4 * (lanes // 2)),
-                    '-dtshd_strict', '1', '-f', 'spdif', 'pipe:1'])
+                reference = exss_carrier(args.exss_ffmpeg, container, clock, lanes)
                 if wire != reference:
                     raise AssertionError(f'{label}: differs from FFmpeg ExSS muxer')
                 totals['ffmpeg_exss_bytes'] += len(reference)

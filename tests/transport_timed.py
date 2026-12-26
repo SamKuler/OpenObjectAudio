@@ -11,6 +11,7 @@ import unittest
 from dts_ace_mp4 import pair
 import dts_express
 from dts_hd_mp4_cli import hd
+from dts_mp4_fixture import track
 from dts_standalone_xll_cli import standalone
 from transport_resync import pause, unit
 from transport_uhd_receiver import reference
@@ -102,6 +103,31 @@ class TimedCapture(unittest.TestCase):
                    stamped(SYNC, 0), stamped(PRED, N + 6, pauses=6, hint=115),
                    stamped(SYNC, 2 * N + 12, 1, missing=6),
                    tail=dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=17))
+
+    def test_pbr_switch_and_loss(self):
+        # The first XLL header starts in AU 1 and is due at AU 3.
+        # A pause preserves it, losing AU 2 invalidates it. After that
+        # gap the next sync AU is 4 and playback resumes at AU 5.
+        samples = track(self.root / 'objects-192000-pbr.dtsuhd').samples
+        counts = (8, 1, 4, 2, 8, 2, 1, 4)
+        factors = (2, 4, 1, 8, 2, 1, 4, 8)
+        gap = pause(208, 8) + pause(0, 8)
+        for mapping in ('raw', 'fefe'):
+            with self.subTest(mapping=mapping):
+                wire = [reference([au], 32768 // n, n, factor, mapping == 'fefe')[0]
+                        for au, n, factor in zip(samples, counts, factors)]
+                prefix = wire[0] + wire[1] + gap
+
+                def expected(i, segment=0):
+                    return stamped(samples[i], i * 2048 + (6 if i >= 2 else 0), segment, mapping=mapping,
+                                   lanes=8, frames=2048, bursts=counts[i], factor=factors[i],
+                                   pauses=6 if i == 2 else 0, hint=208 if i == 2 else 0,
+                                   missing=2048 if segment and i == 4 else 0,
+                                   skipped=len(gap) + len(wire[3]) if segment and i == 4 else 0)
+
+                self.check([(0, prefix + b''.join(wire[2:]))], *(expected(i) for i in range(8)))
+                self.check([(0, prefix), (3 * 2048 + 6, b''.join(wire[3:]))],
+                           expected(0), expected(1), *(expected(i, 1) for i in range(4, 8)))
 
     def test_gap_drains_earlier_candidates(self):
         # A false 65536-byte period conceals two valid sequences. Both

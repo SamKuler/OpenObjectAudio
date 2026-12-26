@@ -58,11 +58,16 @@ void DtsIvReader::unpack(DtsIvHeader& header, Bytes wire, unsigned start, unsign
     for (; pos < available; ++pos) au_.push_back(wire[8 + (pos ^ 1u)]);
 }
 
-std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed) try {
+std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed, bool resync) try {
     const auto exss = Bytes(au_).subspan(parsed.exss_offset);
+    constexpr auto xll = static_cast<unsigned>(DtsHdComponentKind::xll);
     unsigned active{};
     for (auto& asset : std::span(parsed.hd.assets).first(parsed.hd.asset_count)) {
-        if (!(asset.component_mask & static_cast<unsigned>(DtsHdComponentKind::xll))) continue;
+        // Strict reception can start with an independently timed Core
+        // while its extension waits for sync. An XLL-only asset has no
+        // fallback. Reacquisition always requires the full stream.
+        if (!(asset.component_mask & xll)) continue;
+        if (!resync && asset.component_mask != xll) continue;
         auto& buffer = xll_[asset.index];
         const auto id = 1u << asset.index;
         active |= id;
@@ -112,8 +117,8 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
     const auto& burst = packed.burst;
     if (word(wire, 4) != burst.pc) return {"DTS-HD period disagrees with payload"};
     if (carrier_rate && carrier_rate != burst.carrier_rate_hz) return {"carrier rate changed"};
-    if (resync) {
-        if (const auto error = check_xll(parsed); !error.empty()) return {error};
+    if (mode_ == Mode::receive) {
+        if (const auto error = check_xll(parsed, resync); !error.empty()) return {error};
     }
     carrier_rate = burst.carrier_rate_hz;
     channels = burst.carrier_channels;

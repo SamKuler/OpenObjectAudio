@@ -11,11 +11,12 @@ import tempfile
 import unittest
 
 from dts_ace_mp4 import pair
-from dts_express import tonal, wrap
+from dts_express import run as decode, tonal, wrap
 from dts_hd_mp4_cli import hd
 from dts_standalone_xll_cli import standalone
 from dts_mp4_fixture import track
 from fixtures.dts_embedded import asset, multiplex, omit_static, split
+from transport_receiver import xll_master
 from transport_uhd_receiver import reference
 from transport_unpack import uneven
 
@@ -24,13 +25,14 @@ def pause(hint, lanes=2):
     return pack('<5H', 0xf872, 0x4e1f, 3, 32, hint).ljust(6 * lanes, b'\0')
 
 
-def unit(payload, mapping, segment=0, skipped=0, *, lanes=2, clock=48000, frames=4096, pauses=0, hint=0):
+def unit(payload, mapping, segment=0, skipped=0, *, lanes=2, clock=48000, frames=4096, pauses=0, hint=0,
+         bursts=4, factor=2):
     multi = mapping != 'hd'
     return payload, dict(type='au', mapping=mapping, byte_count=len(payload), segment_index=segment,
                          discarded_bytes=skipped, pause_carrier_frames=pauses, first_gap_samples=hint,
                          carrier_rate_hz=4 * clock, carrier_channels=lanes, carrier_frames=frames,
-                         bursts_per_au=4 if multi else 1, delay_factor=2 if multi else 0,
-                         nominal_delay_frames=frames * 3 // 2 if multi else 0)
+                         bursts_per_au=bursts if multi else 1, delay_factor=factor if multi else 0,
+                         nominal_delay_frames=frames + frames // factor if multi else 0)
 
 
 class Resync(unittest.TestCase):
@@ -42,17 +44,16 @@ class Resync(unittest.TestCase):
         subprocess.run([args.fixture, cls.root], check=True)
 
     def receive(self, wire, *, strict=False, reject=False):
-        src, dst = self.root / 'input.iec', self.root / 'recovered.dts'
-        src.write_bytes(wire)
-        options = () if strict else ('--resync',)
-        result = subprocess.run([args.streams, 'unpack', 'dts-iv', src, dst, *options], capture_output=True)
-        self.assertEqual(result.returncode, int(reject), result.stderr)
-        if reject:
-            self.assertFalse(dst.exists())
-            return
-        data = dst.read_bytes()
-        dst.unlink()
-        return data, list(map(json.loads, result.stdout.splitlines()))
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            src, dst = Path(tmp) / 'input.iec', Path(tmp) / 'recovered.dts'
+            src.write_bytes(wire)
+            options = () if strict else ('--resync',)
+            result = subprocess.run([args.streams, 'unpack', 'dts-iv', src, dst, *options], capture_output=True)
+            self.assertEqual(result.returncode, int(reject), result.stderr)
+            if reject:
+                self.assertFalse(dst.exists())
+                return
+            return dst.read_bytes(), list(map(json.loads, result.stdout.splitlines()))
 
     def check(self, wire, *units, tail=None):
         data, records = self.receive(wire)
@@ -198,6 +199,8 @@ class Resync(unittest.TestCase):
         wire = self.hd_carrier(first, part, fresh, lanes=8)
         period = 32768
         self.check(wire, *(unit(x, 'hd', lanes=8, frames=2048) for x in (first, part, fresh)))
+        self.assertEqual(self.receive(wire, strict=True)[0], first + part + fresh)
+        self.receive(wire[period:], strict=True, reject=True)
         self.check(wire[period:], unit(fresh, 'hd', skipped=period, lanes=8, frames=2048))
 
     def test_lost_xll_header(self):
@@ -208,12 +211,47 @@ class Resync(unittest.TestCase):
         self.check(wire, unit(fresh, 'hd', frames=2048), unit(fresh, 'hd', 1, 8192, frames=2048))
         # Without a delay, a short header cannot provide this AU's frame.
         short = (self.root / 'xll-short.dts').read_bytes()
-        self.receive(self.hd_carrier(short), reject=True)
+        wire = self.hd_carrier(short)
+        self.receive(wire, strict=True, reject=True)
+        self.receive(wire, reject=True)
         self.check(self.hd_carrier(short, fresh), unit(fresh, 'hd', skipped=8192, frames=2048))
         first = standalone(self.root / 'xll-delay.dts', 6).samples[0]
         waiting = self.hd_carrier(first)
-        for suffix in (b'', b'x', waiting[:100]):
+        for suffix in (b'', pause(93), b'x', waiting[:100]):
             self.receive(waiting + suffix, reject=True)
+            self.receive(waiting + suffix, strict=True, reject=True)
+
+    def test_xll_reordered_prefetch(self):
+        # Two independent presentations. Asset 0 is already playable
+        # when asset 1 starts its first frame. Its tail moves to slot 0.
+        data = split(standalone(self.root / 'xll-stereo.dts', 2).samples[0])[1]
+        ready = asset(b'', kind=17, extra=data)
+        lead = asset(b'', kind=17, extra=data[:8], delay=1)
+        tail = asset(b'', kind=17, extra=data[8:], offset=None)
+        a = multiplex((ready, lead), order=(0, 1), masks=(1, 2), links=(None, None))
+        b = multiplex((ready, tail), order=(1, 0), masks=(1, 2), links=(None, None))
+        wire = self.hd_carrier(a, b, lanes=8)
+        for strict in (False, True):
+            self.receive(wire[:32768], strict=strict, reject=True)
+            self.assertEqual(self.receive(wire, strict=strict)[0], a + b)
+
+    def test_xll_pause_during_prefetch(self):
+        # A pause advances the carrier but supplies no XLL bytes. The
+        # replacement stream splits its first header across three AUs.
+        period = 32768
+        gap = pause(93, 8) + pause(0, 8)
+        for name, channels, cut in (('delay', 6, 1), ('switch', 8, 5)):
+            with self.subTest(name=name):
+                source = standalone(self.root / f'xll-{name}.dts', channels)
+                wire = self.hd_carrier(*source.samples, lanes=8)
+                prefix = wire[:cut * period] + gap
+                result, rows = self.receive(prefix + wire[cut * period:], strict=True)
+                self.assertEqual(result, b''.join(source.samples))
+                _, pcm = decode(args.streams, result, 'dts-xll')
+                self.assertTrue(pcm == xll_master('xll-' + name, source), 'wrong XLL ramp or transition')
+                self.assertEqual([r['first_carrier_frame'] for r in rows],
+                                 [i * 2048 + 6 * (i >= cut) for i in range(len(source.samples))])
+                self.assertEqual((rows[cut]['pause_carrier_frames'], rows[cut]['first_gap_samples']), (6, 93))
 
     def test_cold_hra_layout(self):
         full = hd(self.root / 'hra.dts').samples[0]

@@ -53,7 +53,7 @@ private:
     // ExSS 0 has eight logical asset IDs. Track them across physical reorderings.
     std::array<dts::XllBuffer, 8> xll_;
     unsigned xll_active_{}, xll_ready_{};
-    std::string_view check_xll(DtsAccessUnitResult& parsed);
+    std::string_view check_xll(DtsAccessUnitResult& parsed, bool resync);
     std::vector<std::uint8_t> au_;
     std::size_t prefix_required_{};
     void unpack(DtsIvHeader& header, Bytes wire, unsigned start, unsigned end);

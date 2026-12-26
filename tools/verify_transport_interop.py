@@ -327,7 +327,7 @@ def receiver_clocks(args, root):
     # FFprobe reads the MP4 clock. The multi-burst sender is a local
     # Python reference, independent of the C++ packetizer.
     from transport_uhd_receiver import reference
-    from verify_dts_transport import LBR_CARRIERS, cases, movie, mp4, packets, pcm_track
+    from verify_dts_transport import LBR_CARRIERS, cases, exss_carrier, movie, mp4, packets, pcm_track
 
     pause = None
     if args.kodi_refs:
@@ -347,7 +347,12 @@ def receiver_clocks(args, root):
                     period = int(base * records[0]['duration'] * clock * 4 * lanes * 2 / count)
                     wire, _ = reference(track.samples, period, count, delay, mapping == 'fefe')
                 else:
-                    wire = worker(args.tool, 'dts-hd' if lanes == 8 else 'dts-hd-2ch', b''.join(track.samples))
+                    if args.exss_ffmpeg:
+                        wire = exss_carrier(args.exss_ffmpeg, container, clock, lanes)
+                        totals[track.fourcc.decode() + '-hd'].update(ffmpeg_exss_bytes=len(wire))
+                    else:
+                        fmt = 'dts-hd' if lanes == 8 else 'dts-hd-2ch'
+                        wire = worker(args.tool, fmt, b''.join(track.samples))
                     if name in LBR_CARRIERS and sha256(wire).hexdigest() != LBR_CARRIERS[name]:
                         raise AssertionError(f'{name}: carrier differs from the pinned FFmpeg proposal')
                 size = check_received(args, root, wire, clock * 4, lanes, base, records, mapping, count, delay)
@@ -375,9 +380,6 @@ def dtshd_corpus(args, ff, root):
     paths = sorted(args.dtshd_corpus.glob('*.dtshd'))
     if len(paths) != 19:
         raise ValueError(f'expected 19 dcadec samples, found {len(paths)}')
-    for program in (args.ffprobe, args.exss_ffmpeg):
-        if program:
-            print(subprocess.check_output([program, '-version'], text=True).splitlines()[0])
     kodi = kodi_reference(args.kodi_refs, root, args.cxx) if args.kodi_refs else None
     totals = defaultdict(Counter)
     for path in paths:
@@ -487,15 +489,19 @@ if __name__ == '__main__':
     parser.add_argument('--receiver-clocks', action='store_true', help='verify Type IV reception against MP4 clocks')
     parser.add_argument('--kodi-refs', type=Path, help='directory of five pinned Kodi 21.3 source files')
     parser.add_argument('--cxx', default='c++', help='C++20 compiler for the optional Kodi adapter')
-    parser.add_argument('--exss-ffmpeg', type=Path, help='FFmpeg proposal 24424 with dtshd demuxing for standalone XLL')
+    parser.add_argument('--exss-ffmpeg', type=Path, help='FFmpeg proposal 24424 for standalone XLL and LBR')
     args = parser.parse_args()
     if args.kodi_refs and not (args.dtshd_corpus or args.receiver_clocks):
         parser.error('--kodi-refs requires --dtshd-corpus or --receiver-clocks')
-    if args.exss_ffmpeg and not args.dtshd_corpus:
-        parser.error('--exss-ffmpeg requires --dtshd-corpus')
+    if args.exss_ffmpeg and not (args.dtshd_corpus or args.receiver_clocks):
+        parser.error('--exss-ffmpeg requires --dtshd-corpus or --receiver-clocks')
     args.tool = args.tool.resolve()
     ffmpeg = [args.ffmpeg, '-nostdin', '-v', 'error', '-xerror']
     print(subprocess.check_output([args.ffmpeg, '-version'], text=True).splitlines()[0])
+    if args.dtshd_corpus or args.receiver_clocks or args.androidx_ts:
+        print(subprocess.check_output([args.ffprobe, '-version'], text=True).splitlines()[0])
+    if args.exss_ffmpeg:
+        print(subprocess.check_output([args.exss_ffmpeg, '-version'], text=True).splitlines()[0])
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([args.fixture.resolve(), tmp], check=True)
         round_trips(args.tool, ffmpeg, Path(tmp))
