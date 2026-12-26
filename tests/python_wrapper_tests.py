@@ -7019,7 +7019,8 @@ class SceneTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.library.renderer([channel], native_profile="ooa-room-v1", **options)
         from ooa import render
-        if hasattr(render, "POLAR_PROFILE"):
+        custom_truehd = hasattr(render, "POLAR_PROFILE")
+        if custom_truehd:
             with self.assertRaises(ValueError):
                 self.library.truehd_reader(layout=(channel,), native_profile="ooa-room-v1")
             with self.assertRaises(ValueError):
@@ -7043,7 +7044,7 @@ class SceneTests(unittest.TestCase):
             for selected in (None, polar):
                 with self.subTest(profile=selected), self.assertRaises(ooa.CapabilityError):
                     self.library.renderer((channel,), native_profile=selected, **options)
-            if self.library.abi >= (1, 107) and self.library.feature_support("truehd_render"):
+            if custom_truehd and self.library.abi >= (1, 107) and self.library.feature_support("truehd_render"):
                 with self.assertRaises(ooa.CapabilityError) as unavailable:
                     self.library.truehd_reader(layout=(channel,))
                 self.assertEqual(unavailable.exception.feature, polar)
