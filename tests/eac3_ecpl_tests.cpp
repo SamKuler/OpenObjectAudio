@@ -74,12 +74,13 @@ Signal encode(const Bands& bands, unsigned code, bool coupled, bool switch_mode 
         };
         put(2, 0); // no dynrng or SPX
         if (standard && coupled) {
-            put(11, 0); // conventional coupling, bins 37..72, no inversion
+            put(11, 1 << 9); // conventional coupling, bins 37..72, phase flags enabled
             for (int ch = 0; ch < 2; ++ch) {
                 put(1, 1);
                 put(2, 0);
                 put(24, 0x202020); // unity on each of the three bands
             }
+            put(3, 0b101); // Invert the first and last right bands for this block only.
         } else if (coupled) {
             if (block != 1) {
                 put(1, 1); // ecplinu
@@ -144,8 +145,9 @@ Signal encode(const Bands& bands, unsigned code, bool coupled, bool switch_mode 
                 const int last = bands.ends[i];
                 const int bin = block == 1 ? last - 1 : first;
                 const int value = coupled ? 4096 : scaled[amplitude(ch, i)];
+                const bool inverted = standard && ch && ((37 <= bin && bin < 49) || bin >= 61);
                 pos += 16 * (bin - first);
-                put(16, static_cast<uint16_t>(block == 2 ? -value : value));
+                put(16, static_cast<uint16_t>(block == 2 || inverted ? -value : value));
                 pos += 16 * (last - bin - 1);
                 first = last;
             }
