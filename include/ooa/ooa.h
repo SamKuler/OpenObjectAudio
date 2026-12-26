@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 118u
+#define OOA_ABI_MINOR 119u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1226,7 +1226,16 @@ typedef struct {
     ooa_iamf_animated_value values[2][3];
     int64_t control_samples[2][3];
 } ooa_iamf_subblock_view;
-/* target uses OOA_STEREO, OOA_5_1, OOA_7_1, OOA_5_1_4, OOA_7_1_4,
+/* ABI 1.119. Query OOA_CAP_OAR_RENDER with this flag alone for the
+   additional targets below and OOA_5_1_2_TOP_FRONT. Creation uses zero
+   flags. Channels follow OAR output order, including the low-frequency
+   planes. These target IDs are specific to ooa_oar_config. */
+#define OOA_OAR_EXTENDED_TARGETS 1u
+enum {
+    OOA_OAR_MONO = 256, OOA_OAR_3_1_2, OOA_OAR_7_1_2, OOA_OAR_7_1_5_4,
+    OOA_OAR_10_2_9_3, OOA_OAR_SYSTEM_E, OOA_OAR_SYSTEM_F, OOA_OAR_SYSTEM_G
+};
+/* Original targets: OOA_STEREO, OOA_5_1, OOA_7_1, OOA_5_1_4, OOA_7_1_4,
    OOA_9_1_6 or OOA_BINAURAL. Sample rate and block size come from the frame. */
 /* For an explicit selection check that the negotiated table covers
    binaural_filters. Earlier builds of ABI 1.5 only support the default.

@@ -267,6 +267,15 @@ std::optional<OarTarget> oar_target(uint32_t layout) {
     case OOA_7_1_4: return OarTarget::surround_7_1_4;
     case OOA_9_1_6: return OarTarget::surround_9_1_6;
     case OOA_BINAURAL: return OarTarget::binaural;
+    case OOA_OAR_MONO: return OarTarget::mono;
+    case OOA_OAR_3_1_2: return OarTarget::surround_3_1_2;
+    case OOA_5_1_2_TOP_FRONT: return OarTarget::surround_5_1_2;
+    case OOA_OAR_7_1_2: return OarTarget::surround_7_1_2;
+    case OOA_OAR_7_1_5_4: return OarTarget::surround_7_1_5_4;
+    case OOA_OAR_10_2_9_3: return OarTarget::surround_10_2_9_3;
+    case OOA_OAR_SYSTEM_E: return OarTarget::system_e;
+    case OOA_OAR_SYSTEM_F: return OarTarget::system_f;
+    case OOA_OAR_SYSTEM_G: return OarTarget::system_g;
     default: return {};
     }
 }

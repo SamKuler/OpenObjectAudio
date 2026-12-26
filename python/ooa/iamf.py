@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""IAMF decoding and OAR rendering through libooa's C interface (ABI 1.3 and 1.5).
+"""IAMF decoding and OAR rendering through libooa's C interface (ABI 1.3, 1.5 and 1.119).
 
 IamfReader takes raw IAMF bytes (descriptor OBUs, then temporal units) and
 delivers IamfFrame objects. An IamfFrame holds one native frame reference,
@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import Iterable, Iterator, Optional, Tuple
 
 from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64,
-               ClosedError, DiagnosticStruct, Error, SpeakerStruct, Speaker, signed, sized, speaker, unsigned)
+               CapabilityError, ClosedError, DiagnosticStruct, Error, SpeakerStruct, Speaker,
+               signed, sized, speaker, unsigned)
 from .render import RenderedBlock, add_head_pose, render_call
 from .scene import NativeFrame, SceneFrame
 
@@ -22,8 +23,11 @@ ELEMENT_TYPES = ["channel", "scene", "object"]
 PARAMETER_TYPES = ["mix_gain", "polar", "cartesian"]
 ANIMATIONS = ["step", "linear", "bezier"]
 ELEMENT_GAIN, POSITION, OUTPUT_GAIN = 0, 1, 2
-# OAR targets by the names the CLI uses, with their ooa_layout values.
-TARGETS = {"2.0": 1, "5.1": 2, "7.1": 6, "5.1.4": 7, "7.1.4": 8, "9.1.6": 9, "binaural": 10}
+# OAR output identifiers. The 5.1.2 identifier predates OAR support for that layout.
+EXTENDED_TARGETS = {"1.0": 256, "3.1.2": 257, "5.1.2": 3, "7.1.2": 258, "7.1.5.4": 259,
+                    "10.2.9.3": 260, "system-e": 261, "system-f": 262, "system-g": 263}
+TARGETS = {"2.0": 1, "5.1": 2, "7.1": 6, "5.1.4": 7, "7.1.4": 8, "9.1.6": 9, "binaural": 10,
+           **EXTENDED_TARGETS}
 
 
 class Config(C.Structure):
@@ -397,11 +401,13 @@ class OarChannel:
 class OarRenderer:
     """Renders the frames of one reader generation through OAR.
 
-    target is one of TARGETS. The renderer takes its sample rate, block size
-    and presentation from the first frame. process() returns the whole block
-    and its codec_valid range; drain() returns the pending filter tail once,
-    then None. With target binaural, binaural_filters names the filter set
-    (Library.binaural_filters()) for every element that passes the filters,
+    target is one of TARGETS. EXTENDED_TARGETS require a positive response
+    from Library.can_render_oar_extended_targets(). The renderer takes its
+    sample rate, block size and presentation from the first frame.
+    process() returns the whole block and its codec_valid range. drain()
+    returns the pending filter tail once, then None. With target binaural,
+    binaural_filters names the filter set (Library.binaural_filters())
+    for every element that passes the filters,
     in place of each element's own.
     """
 
@@ -411,6 +417,8 @@ class OarRenderer:
         library.require("oar_render")
         if target not in TARGETS:
             raise ValueError(f"target must be one of {', '.join(TARGETS)}")
+        if target in EXTENDED_TARGETS and not library.can_render_oar_extended_targets():
+            raise CapabilityError("oar_extended_targets", recognized=library.abi >= (1, 119))
         self.library = library
         self.target = target
         self._handle = P()

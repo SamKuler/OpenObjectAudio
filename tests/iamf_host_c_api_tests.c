@@ -17,7 +17,7 @@
     } while (0)
 #define INIT(type) {.struct_size = sizeof(type)}
 
-enum { frame = 480, units = 4, trimmed = 80, max_frames = 8 };
+enum { frame = 480, units = 4, trimmed = 80, max_frames = 8, max_channels = 24 };
 
 static ooa_api_v1 api;
 static char directory[1024];
@@ -542,8 +542,16 @@ static void check_adapted_bottom(const ooa_frame_info* info, const ooa_element_v
     api.frame_release(scene);
 }
 
+static void check_bottom_rear(const ooa_speaker* speaker, int left) {
+    CHECK(speaker->custom_id == (left ? 0x4274424Cu : 0x42744252u));
+    CHECK(speaker->position_known && speaker->azimuth == (left ? 135 : -135) &&
+          speaker->elevation == -30 && speaker->distance == 1);
+}
+
+/* direct[k] gives the expected channel index for input plane k. A null map
+   selects the 7.1.5.4 or Bottom-4ch fold to 7.1.4. */
 static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t substreams, const uint32_t* coded,
-                               const uint32_t* roles, uint32_t target, uint32_t outputs) {
+                               const uint32_t* roles, uint32_t target, uint32_t outputs, const uint32_t* direct) {
     bytes source = load(name);
     ooa_iamf_catalogue* c = catalogue(&source, source.size, 1, OOA_OK);
     ooa_iamf_audio_element_view element = INIT(ooa_iamf_audio_element_view);
@@ -560,6 +568,8 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
     ooa_frame* frames[2] = {NULL, NULL};
     uint32_t count = 0;
     while (count < 2) {
+        const uint64_t previous_size = size;
+        const uint32_t previous_count = count;
         if (size) {
             uint32_t consumed = 0;
             const ooa_status s = api.iamf_reader_push(reader, data, size > 4096 ? 4096 : (uint32_t)size, &consumed);
@@ -571,6 +581,7 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
             CHECK(s == OOA_OK || s == OOA_END);
         }
         while (count < 2 && api.iamf_reader_receive(reader, &frames[count]) == OOA_OK) ++count;
+        CHECK(size < previous_size || count > previous_count);
     }
     for (uint32_t u = 0; u < 2; ++u) {
         ooa_iamf_frame_view native = INIT(ooa_iamf_frame_view);
@@ -585,7 +596,7 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
         ooa_element_view bed = INIT(ooa_element_view);
         CHECK(api.frame_element(frames[u], 0, &bed) == OOA_OK);
         CHECK(bed.kind == OOA_DIRECT_SPEAKERS && bed.signal_count == inputs && bed.speakers.count == inputs);
-        ooa_plane_desc planes[17];
+        ooa_plane_desc planes[max_channels];
         for (uint32_t k = 0; k < inputs; ++k) {
             ooa_signal_view signal = INIT(ooa_signal_view);
             CHECK(api.frame_signal(frames[u], view.first_signal + k, &signal) == OOA_OK);
@@ -594,10 +605,7 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
             const ooa_speaker* speaker = (const ooa_speaker*)((const uint8_t*)bed.speakers.data + k * bed.speakers.stride);
             CHECK(speaker->role == roles[k] && signal.signal_id == bed.signal_ids[k]);
             if (speaker->role == OOA_CUSTOM) {
-                const int left = k == inputs - 2;
-                CHECK(speaker->custom_id == (left ? 0x4274424Cu : 0x42744252u));
-                CHECK(speaker->position_known && speaker->azimuth == (left ? 135 : -135) &&
-                      speaker->elevation == -30 && speaker->distance == 1);
+                check_bottom_rear(speaker, k == inputs - 2);
             } else {
                 CHECK(!speaker->custom_id && !speaker->position_known);
             }
@@ -612,9 +620,13 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
     CHECK(api.oar_create(&config, frames[0], &renderer, NULL) == OOA_OK && renderer);
     ooa_oar_info info = INIT(ooa_oar_info);
     CHECK(api.oar_info(renderer, &info) == OOA_OK && info.channel_count == outputs && !info.delay_samples);
-    float pcm[16][frame], *planes[16];
-    for (uint32_t k = 0; k < outputs; ++k) planes[k] = pcm[k];
-    const ooa_audio_buffer buffer = {sizeof(buffer), outputs, frame, planes, NULL};
+    float pcm[frame * max_channels], *planes[max_channels];
+    uint32_t strides[max_channels];
+    for (uint32_t k = 0; k < outputs; ++k) {
+        planes[k] = pcm + k;
+        strides[k] = outputs;
+    }
+    const ooa_audio_buffer buffer = {sizeof(buffer), outputs, frame, planes, strides};
     const float gain = 0.501187234f; /* -6 dB */
     for (uint32_t u = 0; u < 2; ++u) {
         ooa_render_result result = INIT(ooa_render_result);
@@ -626,19 +638,28 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
             const uint32_t role = channel.speaker.role;
             float expected[frame] = {0};
             for (uint32_t k = 0; k < inputs; ++k) {
-                uint32_t dest = roles[k];
-                if (dest == OOA_CUSTOM) dest = k == inputs - 2 ? OOA_REAR_LEFT : OOA_REAR_RIGHT;
-                if (dest == OOA_BOTTOM_FRONT_LEFT) dest = OOA_FRONT_LEFT;
-                if (dest == OOA_BOTTOM_FRONT_RIGHT) dest = OOA_FRONT_RIGHT;
-                const int top = role == OOA_TOP_FRONT_LEFT || role == OOA_TOP_FRONT_RIGHT ||
-                                role == OOA_TOP_REAR_LEFT || role == OOA_TOP_REAR_RIGHT;
-                if (dest == role || (dest == OOA_TOP_CENTRE && top)) {
-                    routed |= 1u << k;
-                    expected[3 + 7 * coded[k] + u] = impulse(coded[k]) * gain * (dest == OOA_TOP_CENTRE ? 0.5f : 1.0f);
+                float weight = 1;
+                if (direct) {
+                    if (o != direct[k]) continue;
+                    CHECK(role == roles[k]);
+                    if (role == OOA_CUSTOM) check_bottom_rear(&channel.speaker, k == inputs - 2);
+                    if (role == OOA_LFE || role == OOA_LFE2) CHECK(!channel.speaker.position_known);
+                } else if (roles[k] == OOA_TOP_CENTRE) {
+                    if (role != OOA_TOP_FRONT_LEFT && role != OOA_TOP_FRONT_RIGHT &&
+                        role != OOA_TOP_REAR_LEFT && role != OOA_TOP_REAR_RIGHT) continue;
+                    weight = 0.5f;
+                } else {
+                    uint32_t dest = roles[k];
+                    if (dest == OOA_CUSTOM) dest = k == inputs - 2 ? OOA_REAR_LEFT : OOA_REAR_RIGHT;
+                    if (dest == OOA_BOTTOM_FRONT_LEFT) dest = OOA_FRONT_LEFT;
+                    if (dest == OOA_BOTTOM_FRONT_RIGHT) dest = OOA_FRONT_RIGHT;
+                    if (dest != role) continue;
                 }
+                routed |= 1u << k;
+                expected[3 + 7 * coded[k] + u] = impulse(coded[k]) * gain * weight;
             }
             for (uint32_t n = 0; n < frame; ++n)
-                CHECK(pcm[o][n] - expected[n] < 1e-6f && expected[n] - pcm[o][n] < 1e-6f);
+                CHECK(pcm[n * outputs + o] - expected[n] < 1e-6f && expected[n] - pcm[n * outputs + o] < 1e-6f);
         }
         CHECK(routed == (1u << inputs) - 1);
     }
@@ -649,31 +670,59 @@ static void check_expanded_bed(const char* name, uint32_t inputs, uint32_t subst
 }
 
 static void test_expanded_layouts(void) {
+    static const uint32_t identity[] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23};
     static const uint32_t coded[16] = {2, 3, 14, 15, 6, 7, 0, 1, 4, 5, 8, 9, 12, 13, 10, 11};
     static const uint32_t roles[16] = {
         OOA_WIDE_LEFT,      OOA_WIDE_RIGHT,      OOA_CENTRE,        OOA_LFE,
         OOA_REAR_LEFT,      OOA_REAR_RIGHT,      OOA_FRONT_LEFT,    OOA_FRONT_RIGHT,
         OOA_SIDE_LEFT,      OOA_SIDE_RIGHT,      OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT,
         OOA_TOP_REAR_LEFT,  OOA_TOP_REAR_RIGHT,  OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT};
-    check_expanded_bed("expanded916.iamf", 16, 9, coded, roles, OOA_9_1_6, 16);
+    check_expanded_bed("expanded916.iamf", 16, 9, coded, roles, OOA_9_1_6, 16, identity);
 
-    static const uint32_t four_coded[] = {0, 1, 2, 3};
     static const uint32_t top_roles[] = {
         OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT};
-    check_expanded_bed("expanded-top4.iamf", 4, 2, four_coded, top_roles, OOA_7_1_4, 12);
+    check_expanded_bed("expanded-top4.iamf", 4, 2, identity, top_roles, OOA_7_1_4, 12, identity + 8);
 
     static const uint32_t six_coded[] = {0, 1, 4, 5, 2, 3};
     static const uint32_t six_roles[] = {
         OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT, OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT};
-    check_expanded_bed("expanded-top6.iamf", 6, 3, six_coded, six_roles, OOA_9_1_6, 16);
+    check_expanded_bed("expanded-top6.iamf", 6, 3, six_coded, six_roles, OOA_9_1_6, 16, identity + 10);
 
     static const uint32_t full_coded[] = {0, 1, 14, 16, 2, 3, 4, 5, 6, 7, 15, 8, 9, 10, 11, 12, 13};
     static const uint32_t full_roles[] = {
         OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_CENTRE, OOA_LFE, OOA_SIDE_LEFT, OOA_SIDE_RIGHT,
         OOA_REAR_LEFT, OOA_REAR_RIGHT, OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_CENTRE,
         OOA_TOP_REAR_LEFT, OOA_TOP_REAR_RIGHT, OOA_BOTTOM_FRONT_LEFT, OOA_BOTTOM_FRONT_RIGHT, OOA_CUSTOM, OOA_CUSTOM};
-    check_expanded_bed("expanded7154.iamf", 17, 10, full_coded, full_roles, OOA_7_1_4, 12);
-    check_expanded_bed("expanded-bottom4.iamf", 4, 2, four_coded, full_roles + 13, OOA_7_1_4, 12);
+    check_expanded_bed("expanded7154.iamf", 17, 10, full_coded, full_roles, OOA_7_1_4, 12, NULL);
+    check_expanded_bed("expanded-bottom4.iamf", 4, 2, identity, full_roles + 13, OOA_7_1_4, 12, NULL);
+
+#if OOA_ABI_MINOR >= 119
+    if (api.abi_minor < 119) return;
+    static const struct { uint32_t target, channels, first; } top_front[] = {
+        {OOA_OAR_3_1_2, 6, 4}, {OOA_5_1_2_TOP_FRONT, 8, 6}, {OOA_OAR_7_1_2, 10, 8},
+        {OOA_OAR_SYSTEM_E, 11, 6}, {OOA_OAR_SYSTEM_F, 12, 3}, {OOA_OAR_SYSTEM_G, 14, 8}};
+    for (unsigned i = 0; i < sizeof(top_front) / sizeof(top_front[0]); ++i)
+        check_expanded_bed("expanded-top-front.iamf", 2, 1, identity, top_roles, top_front[i].target,
+                           top_front[i].channels, identity + top_front[i].first);
+
+    static const uint32_t system_h_coded[] = {
+        2, 3, 16, 22, 6, 7, 0, 1, 17, 23, 4, 5, 8, 9, 18, 19, 12, 13, 10, 11, 20, 21, 14, 15};
+    static const uint32_t system_h_roles[] = {
+        OOA_WIDE_LEFT, OOA_WIDE_RIGHT, OOA_CENTRE, OOA_LFE, OOA_REAR_LEFT, OOA_REAR_RIGHT,
+        OOA_FRONT_LEFT, OOA_FRONT_RIGHT, OOA_BACK_CENTRE, OOA_LFE2, OOA_SIDE_LEFT, OOA_SIDE_RIGHT,
+        OOA_TOP_FRONT_LEFT, OOA_TOP_FRONT_RIGHT, OOA_TOP_FRONT_CENTRE, OOA_TOP_CENTRE, OOA_TOP_REAR_LEFT,
+        OOA_TOP_REAR_RIGHT, OOA_TOP_SIDE_LEFT, OOA_TOP_SIDE_RIGHT, OOA_TOP_REAR_CENTRE, OOA_BOTTOM_FRONT_CENTRE,
+        OOA_BOTTOM_FRONT_LEFT, OOA_BOTTOM_FRONT_RIGHT};
+    check_expanded_bed("expanded10293.iamf", 24, 16, system_h_coded, system_h_roles, OOA_OAR_10_2_9_3, 24, identity);
+    check_expanded_bed("expanded7154.iamf", 17, 10, full_coded, full_roles, OOA_OAR_7_1_5_4, 17, identity);
+    check_expanded_bed("expanded-bottom4.iamf", 4, 2, identity, full_roles + 13, OOA_OAR_7_1_5_4, 17, identity + 13);
+
+    static const uint32_t low_roles[] = {OOA_LFE, OOA_LFE2};
+    static const uint32_t system_h_lfe[] = {3, 9};
+    check_expanded_bed("expanded-lfe-pair.iamf", 2, 2, identity, low_roles, OOA_OAR_10_2_9_3, 24, system_h_lfe);
+    check_expanded_bed("expanded-lfe-pair.iamf", 2, 2, identity, low_roles, OOA_OAR_SYSTEM_F, 12, identity + 10);
+#endif
 }
 
 int main(int argc, char** argv) {

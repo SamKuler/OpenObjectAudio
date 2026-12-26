@@ -110,6 +110,7 @@ MPEGH_FD_GROUP_SPREAD = 262144
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
+OAR_EXTENDED_TARGETS = 1  # OOA_CAP_OAR_RENDER query only.
 ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
 AC4_DIRECT_DUAL_LFE = 33554432
@@ -643,6 +644,11 @@ class Library:
         """Modules compiled into this binary, one entry per feature of its query."""
         return {name: bool(self._capability(index).supported) for index, name in enumerate(FEATURES)}
 
+    def can_render_oar_extended_targets(self) -> bool:
+        """Whether OarRenderer accepts the additional IAMF loudspeaker targets of ABI 1.119."""
+        return self.abi >= (1, 119) and bool(self._capability(
+            FEATURES.index("oar_render"), required_flags=OAR_EXTENDED_TARGETS).supported)
+
     def can_reuse_mpegh_oam(self) -> bool:
         """Whether dependent object AUs can reuse the previous OAM subframe schedule."""
         return self.abi >= (1, 112) and bool(self._capability(
@@ -1092,6 +1098,7 @@ class Library:
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
                 "unrecognized_features": unrecognized,
                 "joc_phase_rates": joc_rates,
+                "oar_extended_targets": self.can_render_oar_extended_targets(),
                 "adm_serial_read": self.can_read_adm_serial(),
                 "adm_sxml": self.can_read_adm_sxml(),
                 "adm_transports": self.can_read_adm_transports(),

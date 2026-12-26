@@ -15,8 +15,25 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 block = 480
+
+# Output order from liboar's loudspeaker layouts. Equal channel counts
+# do not imply the same speaker sequence.
+extended_channels = {
+    "1.0": "M+000",
+    "3.1.2": "M+030 M-030 M+000 LFE1 U+045 U-045",
+    "5.1.2": "M+030 M-030 M+000 LFE1 M+110 M-110 U+030 U-030",
+    "7.1.2": "M+030 M-030 M+000 LFE1 M+090 M-090 M+135 M-135 U+045 U-045",
+    "7.1.5.4": ("M+030 M-030 M+000 LFE1 M+090 M-090 M+135 M-135 U+045 U-045 T+000 U+135 U-135 "
+                "B+045 B-045 B+135 B-135"),
+    "10.2.9.3": ("M+060 M-060 M+000 LFE1 M+135 M-135 M+030 M-030 M+180 LFE2 M+090 M-090 U+045 U-045 "
+                 "U+000 T+000 U+135 U-135 U+090 U-090 U+180 B+000 B+045 B-045"),
+    "system-e": "M+030 M-030 M+000 LFE1 M+110 M-110 U+030 U-030 U+110 U-110 B+000",
+    "system-f": "M+000 M+030 M-030 U+045 U-045 M+090 M-090 M+135 M-135 U+180 LFE1 LFE2",
+    "system-g": "M+030 M-030 M+000 LFE1 M+090 M-090 M+135 M-135 U+045 U-045 U+135 U-135 M+025 M-025",
+}
 
 
 def interleave(planes):
@@ -144,6 +161,60 @@ class IamfTests(unittest.TestCase):
                 self.assertEqual(pcm.tobytes(), out.read_bytes())
                 if target == "binaural":
                     self.assertGreater(drained, 0)
+
+    def test_oar_targets_require_the_negotiated_extension(self):
+        frame = self.decode(full.read_bytes())[0]
+        # A scene renderer can support 5.1.2 on a library whose OAR does not.
+        with patch.object(self.library, "abi", min(self.library.abi, (1, 118))):
+            self.assertFalse(self.library.can_render_oar_extended_targets())
+            for target in extended_channels:
+                with self.assertRaises(ooa.CapabilityError) as refused:
+                    ooa.iamf.OarRenderer(self.library, frame, target)
+                self.assertEqual(refused.exception.feature, "oar_extended_targets")
+                self.assertFalse(refused.exception.recognized)
+            with ooa.iamf.OarRenderer(self.library, frame, "5.1") as renderer:
+                self.assertTrue(any(renderer.process(frame).valid()[0]))
+
+    def test_oar_extended_speakers_and_stereo_routing(self):
+        if not self.library.can_render_oar_extended_targets():
+            self.skipTest("requires extended OAR targets")
+        # The two independently authored LPCM tracks distinguish permutations
+        # even when different layouts use the same number of outputs.
+        frames = self.decode(full.read_bytes(), presentation=200)
+        special = {"M+025": ("front_left_of_centre", 0), "M-025": ("front_right_of_centre", 0),
+                   "B+135": ("custom", 0x4274424C), "B-135": ("custom", 0x42744252),
+                   "U+180": ("top_rear_centre", 0), "LFE1": ("lfe", 0), "LFE2": ("lfe2", 0)}
+        for target, order in extended_channels.items():
+            with self.subTest(target=target), ooa.iamf.OarRenderer(self.library, frames[0], target) as renderer:
+                self.assertEqual([c.name for c in renderer.channels], order.split())
+                for channel in renderer.channels:
+                    name, speaker = channel.name, channel.speaker
+                    if name in special:
+                        self.assertEqual((speaker.name, speaker.custom_id), special[name])
+                    if name.startswith("LFE"):
+                        self.assertIsNone(speaker.position)
+                    else:
+                        elevation = {"M": 0, "U": 30, "T": 90, "B": -30}[name[0]]
+                        if target == "system-f" and name == "U+180":
+                            elevation = 45
+                        self.assertEqual(speaker.position, (int(name[1:]), elevation, 1))
+                for frame in frames:
+                    source = frame.scene()
+                    out = renderer.process(frame)
+                    self.assertEqual((out.start_sample, out.codec_valid), (source.start_sample, source.codec_valid))
+                    valid = slice(*source.codec_valid)
+                    left, right = (p[valid] for p in source.planes)
+                    self.assertNotEqual(left, right)
+                    planes = out.valid()
+                    for index, channel in enumerate(renderer.channels):
+                        plane = planes[index]
+                        if target == "1.0":
+                            self.assertEqual(list(plane), [(a + b) / 2 for a, b in zip(left, right)])
+                        elif channel.name in ("M+030", "M-030"):
+                            self.assertEqual(plane, left if channel.name == "M+030" else right)
+                        else:
+                            self.assertFalse(any(plane), channel.name)
+                self.assertIsNone(renderer.drain())
 
     def test_binaural_filters_and_head_pose(self):
         frames = self.decode(full.read_bytes())

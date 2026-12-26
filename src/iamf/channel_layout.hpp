@@ -18,6 +18,11 @@ namespace ooa::iamf_detail {
 // role follows libiamf's plane order for the indicated liboar layout. For
 // example 3.0 carries the L/R pair before C, and 9.1.6 puts FL/FR (+-60)
 // before FLc/FRc (+-30). Stereo-S belongs to 5.1.4, Stereo-SS to 7.1.4.
+// The Bottom-4 input subset and the 7.1.5.4 output use the same two
+// custom identities (big-endian ASCII BtBL and BtBR).
+inline constexpr Speaker bottom_rear_left{SpeakerRole::custom, PolarPosition{135, -30, 1}, 0x4274424Cu};
+inline constexpr Speaker bottom_rear_right{SpeakerRole::custom, PolarPosition{-135, -30, 1}, 0x42744252u};
+
 struct ChannelLayout {
     oar_layout_t oar;
     std::span<const Speaker> speakers;
@@ -43,14 +48,11 @@ inline const ChannelLayout* channel_layout(std::optional<std::uint32_t> code, st
         {top_centre}, {top_rear_left}, {top_rear_right}, {top_side_left}, {top_side_right}, {top_rear_centre},
         {bottom_front_centre}, {bottom_front_left}, {bottom_front_right}};
     static constexpr Speaker low_pair[]{{lfe}, {lfe2}};
-    // liboar doc/loudspeaker_layout_channel_order.md, 7.1.5.4. The custom
-    // identities are the big-endian ASCII labels BtBL and BtBR in both
-    // the full layout and its Bottom-4 subset.
     static constexpr Speaker seven_with_bottom[]{
         {front_left}, {front_right}, {centre}, {lfe}, {side_left}, {side_right}, {rear_left}, {rear_right},
         {top_front_left}, {top_front_right}, {top_centre}, {top_rear_left}, {top_rear_right},
         {bottom_front_left}, {bottom_front_right},
-        {custom, PolarPosition{135, -30, 1}, 0x4274424Cu}, {custom, PolarPosition{-135, -30, 1}, 0x42744252u}};
+        bottom_rear_left, bottom_rear_right};
     static constexpr ChannelLayout layouts[]{
         {ck_oar_layout_mono, std::span(five).subspan(2, 1)},
         {ck_oar_layout_stereo, std::span(five).first(2)},

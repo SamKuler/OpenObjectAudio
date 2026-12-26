@@ -1719,7 +1719,7 @@ with library.adm_serial_reader(sample_rate=48000, channels=channels, matrix_fir=
 ```python
 with library.iamf_reader(presentation=43) as reader:
     frames = list(reader.decode(ooa.read_chunks("input.iamf")))
-with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1、7.1、5.1.4、7.1.4、9.1.6、binaural
+with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:
     for frame in frames:
         block = renderer.process(frame)      # RenderedBlock：整块输出与 codec_valid
         pcm = block.valid()                  # 截到有效区间
@@ -1732,6 +1732,21 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:   # 2.0、5.1�
 `OarRenderer(library, frame, target, position_unit_samples=0, binaural_filters=None)` 从首帧取采样率、块长与 presentation，`channels` 给出输出顺序（名称与扬声器身份，双耳为 `left_ear`／`right_ear`，`binaural_filters` 可为双耳目标指定一套滤波器，代替各元素自己的配置；`add_head_pose` 与场景渲染器相同），另有 `delay_samples`、`tail_samples` 与 `position_update_samples`。`process(frame)` 返回 Python 自有的 `RenderedBlock`（起始样本、帧内 `codec_valid` 与每声道一个 `array('f')`），`drain()` 交付一次待排尾部后返回 `None`，`reset(epoch)` 以同一 epoch 清空滤波历史供同一代帧重放。OAR 不接受的块（例如增益子块未覆盖整帧）抛出 `ooa.Error`，渲染器状态不变。
 
 `ooa.iamf.catalogue(library, data, at_end=True)`（ABI 1.5）在解码前列出描述符：两个 profile、描述符字节数、编码配置（`codec_id`、本库能否解码、LPCM 采样率与位深）、音频元素与各 mix presentation（标签、sub-mix 的元素与布局，以及该 presentation 的读取器能否配置：`supported` 与不能时的 `support` 诊断）。字节停在描述符内部且 `at_end` 为假时返回 `None`。
+
+### OAR 输出目标
+
+| 能力 | `OarRenderer` 的 `target` |
+| --- | --- |
+| `oar_render` | `2.0`、`5.1`、`7.1`、`5.1.4`、`7.1.4`、`9.1.6`、`binaural` |
+| `oar_extended_targets`（ABI 1.119） | `1.0`、`3.1.2`、`5.1.2`、`7.1.2`、`7.1.5.4`、`10.2.9.3`、`system-e`、`system-f`、`system-g` |
+
+用 `library.can_render_oar_extended_targets()` 或 `library.capability_report()["oar_extended_targets"]` 查询扩展目标。通用场景渲染与 OAR 分别协商 `5.1.2`。旧库或缺少所需能力的构建收到扩展目标时，`OarRenderer` 抛出 `ooa.CapabilityError`。
+
+`renderer.channels[i]` 对应 `block.planes[i]`。扬声器输出的 `channel.name` 是 OAR 标签，`channel.speaker` 给出角色、位置与自定义 ID。
+
+- `system-g` 的 `M+025`、`M-025` 对应 `front_left_of_centre`、`front_right_of_centre`。
+- `7.1.5.4` 的 `B+135`、`B-135` 为 `custom`，`custom_id` 分别为 `0x4274424C`（BtBL）、`0x42744252`（BtBR）。
+- `U+180` 在 `system-f` 中仰角为 45°，在 `10.2.9.3` 中为 30°。这两个布局的 `LFE1`、`LFE2` 分别对应 `lfe`、`lfe2`，`position` 均为 `None`。
 
 ## 场景与渲染
 

@@ -16,7 +16,7 @@
         }                                                                                                   \
     } while (0)
 
-enum { block = 480, units = 4, trim_start = 17, trim_end = 23, speakers = 6,
+enum { block = 480, units = 4, trim_start = 17, trim_end = 23, speakers = 6, max_speakers = 24,
        parameter_obu = 3, delimiter_obu = 4, delimiter_size = 2 };
 
 typedef struct {
@@ -118,35 +118,31 @@ static double energy(const float* pcm, unsigned length) {
     return sum;
 }
 
-static void check_motion(float output[speakers][block]) {
-    /* A +30 to -30 degree equatorial arc goes from left through centre to right. */
-    const unsigned offsets[] = {6, 222, 444};
-    const unsigned expected_channels[] = {0, 2, 1};
-    for (unsigned window = 0; window < 3; ++window) {
-        double total = 0;
-        for (unsigned c = 0; c < speakers; ++c)
-            total += energy(output[c] + offsets[window], 30);
-        CHECK(total > 0.01);
-        CHECK(energy(output[expected_channels[window]] + offsets[window], 30) > 0.9 * total);
-    }
+static void check_dominant(float output[][block], unsigned channels, unsigned offset, unsigned speaker) {
+    double total = 0;
+    for (unsigned c = 0; c < channels; ++c)
+        total += energy(output[c] + offset, 30);
+    CHECK(total > 0.01 && energy(output[speaker] + offset, 30) > 0.9 * total);
 }
 
-static void check_speaker_pcm(float output[speakers][block], unsigned unit, int bed) {
+static void check_speaker_pcm(float output[][block], unsigned unit, int bed, unsigned channels, unsigned left) {
+    const unsigned right = channels == 1 ? left : left + 1;
     /* A position change may take one position-update sample. */
     const unsigned begin = unit == 0 ? trim_start : 1;
     const unsigned end = unit == units - 1 ? block - trim_end : block;
     for (unsigned n = begin; n < end; ++n) {
         const unsigned time = unit * block + n;
-        float expected[speakers] = {0};
+        float expected[max_speakers] = {0};
         if (bed) {
-            expected[0] = source_sample(1, time);
-            expected[1] = source_sample(2, time);
+            const float gain = channels == 1 ? 0.5f : 1.0f;
+            expected[left] = gain * source_sample(1, time);
+            expected[right] += gain * source_sample(2, time);
         } else {
             /* The ramp is linear in dB. Unit 3 combines two -6 dB gains. */
             const double db = unit == 0 ? 0 : unit == 1 ? -6.0 * n / block : -12.0;
-            expected[unit == 3 ? 1 : 0] = (float)(source_sample(0, time) * pow(10, db / 20));
+            expected[unit == 3 ? right : left] = (float)(source_sample(0, time) * pow(10, db / 20));
         }
-        for (unsigned c = 0; c < speakers; ++c)
+        for (unsigned c = 0; c < channels; ++c)
             CHECK(fabsf(output[c][n] - expected[c]) < 2e-5f);
     }
 }
@@ -165,10 +161,14 @@ static void verify_speaker_pcm(ooa_renderer* renderer, frame_list list, int bed,
             CHECK(!result.committed_frames);
         }
         render_block(renderer, list.frames[u], &buffer);
-        if (!bed && u == 2)
-            check_motion(samples);
-        else
-            check_speaker_pcm(samples, u, bed);
+        if (!bed && u == 2) {
+            /* A +30 to -30 degree equatorial arc goes from left through centre to right. */
+            check_dominant(samples, speakers, 6, 0);
+            check_dominant(samples, speakers, 222, 2);
+            check_dominant(samples, speakers, 444, 1);
+        } else {
+            check_speaker_pcm(samples, u, bed, speakers, 0);
+        }
     }
 }
 
@@ -304,6 +304,77 @@ static void test_speakers(frame_list list, int bed, const ooa_frame* other_gener
     CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_END && !result.committed_frames);
     api.renderer_destroy(renderer);
 }
+
+#if OOA_ABI_MINOR >= 119
+/* Keep all output layouts alive on the same decoded presentation. A host may
+   switch between them while their clocks, plane counts and routing stay local. */
+static void test_extended_targets(frame_list list, int bed) {
+    static const struct {
+        uint32_t id, channels, left, centre;
+        uint32_t probe, role;
+        int azimuth, elevation;
+    } layouts[] = {
+        {OOA_OAR_MONO,         1, 0, 0,  0, OOA_CENTRE,                 0,   0},
+        {OOA_OAR_3_1_2,        6, 0, 2,  4, OOA_TOP_FRONT_LEFT,        45,  30},
+        {OOA_5_1_2_TOP_FRONT,  8, 0, 2,  6, OOA_TOP_FRONT_LEFT,        30,  30},
+        {OOA_OAR_7_1_2,       10, 0, 2,  8, OOA_TOP_FRONT_LEFT,        45,  30},
+        {OOA_OAR_7_1_5_4,     17, 0, 2, 10, OOA_TOP_CENTRE,             0,  90},
+        {OOA_OAR_10_2_9_3,    24, 6, 2, 21, OOA_BOTTOM_FRONT_CENTRE,    0, -30},
+        {OOA_OAR_SYSTEM_E,    11, 0, 2, 10, OOA_BOTTOM_FRONT_CENTRE,    0, -30},
+        {OOA_OAR_SYSTEM_F,    12, 1, 0,  9, OOA_TOP_REAR_CENTRE,      180,  45},
+        {OOA_OAR_SYSTEM_G,    14, 0, 2, 12, OOA_FRONT_LEFT_OF_CENTRE,  25,   0},
+    };
+    enum { count = sizeof(layouts) / sizeof(layouts[0]) };
+    ooa_renderer* renderers[count] = {0};
+    const ooa_capability_query query = {sizeof(query), OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS};
+    ooa_capability_info capability = INIT(ooa_capability_info);
+    const ooa_status status = api.query_capability(&query, &capability);
+    if (api.abi_minor < 119) {
+        CHECK(status == OOA_UNSUPPORTED);
+        for (unsigned i = 0; i < count; ++i) {
+            const ooa_oar_config config = {.struct_size = sizeof(config), .target = layouts[i].id};
+            CHECK(api.oar_create(&config, list.frames[0], &renderers[i], NULL) == OOA_UNSUPPORTED && !renderers[i]);
+        }
+        return;
+    }
+    CHECK(status == OOA_OK && capability.supported);
+    const ooa_oar_config flagged = {.struct_size = sizeof(flagged), .required_flags = OOA_OAR_EXTENDED_TARGETS,
+                                    .target = OOA_OAR_MONO};
+    CHECK(api.oar_create(&flagged, list.frames[0], &renderers[0], NULL) == OOA_UNSUPPORTED && !renderers[0]);
+
+    for (unsigned i = 0; i < count; ++i) {
+        ooa_oar_info info = INIT(ooa_oar_info);
+        renderers[i] = create_renderer(layouts[i].id, list.frames[0], &info);
+        CHECK(info.channel_count == layouts[i].channels && !info.delay_samples && !info.tail_samples);
+        ooa_oar_channel_view channel = INIT(ooa_oar_channel_view);
+        CHECK(api.oar_channel(renderers[i], layouts[i].probe, &channel) == OOA_OK && channel.speaker_known);
+        CHECK(channel.speaker.role == layouts[i].role && channel.speaker.position_known &&
+              channel.speaker.azimuth == layouts[i].azimuth && channel.speaker.elevation == layouts[i].elevation &&
+              channel.speaker.distance == 1);
+    }
+    float pcm[max_speakers][block], *planes[max_speakers];
+    for (unsigned c = 0; c < max_speakers; ++c) planes[c] = pcm[c];
+    for (unsigned u = 0; u < list.count; ++u) {
+        for (unsigned i = 0; i < count; ++i) {
+            const ooa_audio_buffer buffer = {sizeof(buffer), layouts[i].channels, block, planes, NULL};
+            if (u == 1 && i && layouts[i - 1].channels != buffer.channel_count) {
+                /* The preceding layout's buffer must not consume this frame. */
+                ooa_audio_buffer stale = buffer;
+                stale.channel_count = layouts[i - 1].channels;
+                ooa_render_result result = INIT(ooa_render_result);
+                CHECK(api.renderer_process(renderers[i], list.frames[u], &stale, &result) == OOA_INVALID_ARGUMENT);
+                CHECK(!result.committed_frames);
+            }
+            render_block(renderers[i], list.frames[u], &buffer);
+            if (!bed && u == 2)
+                check_dominant(pcm, layouts[i].channels, 222, layouts[i].centre);
+            else
+                check_speaker_pcm(pcm, u, bed, layouts[i].channels, layouts[i].left);
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) api.renderer_destroy(renderers[i]);
+}
+#endif
 
 static void read_binaural(ooa_renderer* renderer, frame_list list, uint32_t tail, float* pcm,
                           int exercise_backpressure) {
@@ -508,14 +579,14 @@ static void test_seek(frame_list seek) {
           pose_error.message && strstr(pose_error.message, "binaural"));
     render_block(renderer, start, &output);
     check_renderer_recovered(renderer);
-    check_speaker_pcm(pcm, units - 1, 0);
+    check_speaker_pcm(pcm, units - 1, 0, speakers, 0);
 
     CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
     reject_partial_gain(renderer, refused, &output);
     CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
     check_renderer_recovered(renderer);
     render_block(renderer, start, &output);
-    check_speaker_pcm(pcm, units - 1, 0);
+    check_speaker_pcm(pcm, units - 1, 0, speakers, 0);
     api.renderer_destroy(renderer);
 }
 
@@ -601,6 +672,10 @@ int main(int argc, char** argv) {
     /* Render frames after the reader has been reset several times and destroyed. */
     test_speakers(whole, 0, masked.frames[1]);
     test_speakers(bed, 1, NULL);
+#if OOA_ABI_MINOR >= 119
+    test_extended_targets(whole, 0);
+    test_extended_targets(bed, 1);
+#endif
     test_binaural(whole, masked);
     test_seek(seek);
 

@@ -64,7 +64,10 @@ int main(int argc, char** argv) {
         write(dir / "entries.mp4", mp4::write(sequence, {.then = {mp4::presentations(-6 * 256)}, .roll = -2}));
         // Stereo, 3.1.2, 5.1.2 and 7.1.4 layers of one element.
         write(dir / "scalable.iamf", iamf_scalable::chain({}).bytes);
+        write(dir / "expanded-top-front.iamf", iamf_fixture::expanded_layout_stream(4, 1, 1));
         write(dir / "expanded-top4.iamf", iamf_fixture::expanded_layout_stream(6, 2, 2));
+        write(dir / "expanded10293.iamf", iamf_fixture::expanded_layout_stream(13, 16, 8));
+        write(dir / "expanded-lfe-pair.iamf", iamf_fixture::expanded_layout_stream(14, 2, 0));
         write(dir / "expanded7154.iamf", iamf_fixture::expanded_layout_stream(16, 10, 7));
         write(dir / "expanded-bottom4.iamf", iamf_fixture::expanded_layout_stream(17, 2, 2));
         write(dir / "expanded-top6.iamf", iamf_fixture::expanded_layout_stream(12, 3, 3));

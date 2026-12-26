@@ -133,7 +133,32 @@ void test_speaker_identity_and_routing() {
     };
     using R = SpeakerRole;
     const std::vector<Case> cases{
+        {OarTarget::mono, {R::centre}},
         {OarTarget::stereo, {R::front_left, R::front_right}},
+        {OarTarget::surround_3_1_2, {R::front_left, R::front_right, R::centre, R::lfe, R::top_front_left, R::top_front_right}},
+        {OarTarget::surround_5_1_2,
+         {R::front_left, R::front_right, R::centre, R::lfe, R::surround_left, R::surround_right,
+          R::top_front_left, R::top_front_right}},
+        {OarTarget::surround_7_1_2,
+         {R::front_left, R::front_right, R::centre, R::lfe, R::side_left, R::side_right,
+          R::rear_left, R::rear_right, R::top_front_left, R::top_front_right}},
+        {OarTarget::surround_7_1_5_4,
+         {R::front_left, R::front_right, R::centre, R::lfe, R::side_left, R::side_right, R::rear_left, R::rear_right,
+          R::top_front_left, R::top_front_right, R::top_centre, R::top_rear_left, R::top_rear_right,
+          R::bottom_front_left, R::bottom_front_right, R::custom, R::custom}},
+        {OarTarget::surround_10_2_9_3,
+         {R::wide_left, R::wide_right, R::centre, R::lfe, R::rear_left, R::rear_right, R::front_left, R::front_right,
+          R::back_centre, R::lfe2, R::side_left, R::side_right, R::top_front_left, R::top_front_right, R::top_front_centre,
+          R::top_centre, R::top_rear_left, R::top_rear_right, R::top_side_left, R::top_side_right, R::top_rear_centre,
+          R::bottom_front_centre, R::bottom_front_left, R::bottom_front_right}},
+        {OarTarget::system_e, {R::front_left, R::front_right, R::centre, R::lfe, R::surround_left, R::surround_right,
+                               R::top_front_left, R::top_front_right, R::top_rear_left, R::top_rear_right,
+                               R::bottom_front_centre}},
+        {OarTarget::system_f, {R::centre, R::front_left, R::front_right, R::top_front_left, R::top_front_right, R::side_left,
+                               R::side_right, R::rear_left, R::rear_right, R::top_rear_centre, R::lfe, R::lfe2}},
+        {OarTarget::system_g, {R::front_left, R::front_right, R::centre, R::lfe, R::side_left, R::side_right,
+                               R::rear_left, R::rear_right, R::top_front_left, R::top_front_right, R::top_rear_left,
+                               R::top_rear_right, R::front_left_of_centre, R::front_right_of_centre}},
         {OarTarget::surround_5_1, {R::front_left, R::front_right, R::centre, R::lfe, R::surround_left, R::surround_right}},
         {OarTarget::surround_7_1,
          {R::front_left, R::front_right, R::centre, R::lfe, R::side_left, R::side_right, R::rear_left, R::rear_right}},
@@ -150,16 +175,18 @@ void test_speaker_identity_and_routing() {
         // mainly at that loudspeaker; the LFE output stays silent.
         for (std::size_t i = 0; i < channels.size(); ++i) {
             const auto& sp = *channels[i].speaker;
-            if (sp.role == R::lfe) continue;
+            if (sp.role == R::lfe || sp.role == R::lfe2) continue;
+            CHECK(sp.position.has_value());
             auto fresh = renderer(c.target);
             const auto out = render(*fresh, still(sp.position->azimuth, sp.position->elevation, impulse()));
             double total = 0;
             for (std::size_t k = 0; k < out.size(); ++k) {
                 total += energy(out[k]);
                 for (std::size_t n = 0; n < 100; ++n) CHECK(out[k][n] == 0);
-                if (channels[k].speaker->role == R::lfe) CHECK(energy(out[k]) == 0);
+                if (channels[k].speaker->role == R::lfe || channels[k].speaker->role == R::lfe2)
+                    CHECK(energy(out[k]) == 0);
             }
-            CHECK(energy(out[i]) >= 0.9 * total && total > 0.5);
+            CHECK(std::abs(energy(out[i]) - 1.) < 1e-5 && total - energy(out[i]) < 1e-9);
         }
     }
 }

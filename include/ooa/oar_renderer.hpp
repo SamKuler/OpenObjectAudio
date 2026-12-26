@@ -29,6 +29,13 @@ enum class OarTarget : std::uint8_t {
     // pair, which liboar and BS.2051 call front left/right, has the wide
     // roles; the +-30 degree pair the front left/right roles.
     surround_9_1_6,
+    mono,
+    surround_3_1_2,   // top fronts at +/-45 degrees
+    surround_5_1_2,   // top fronts at +/-30 degrees
+    surround_7_1_2,   // top fronts at +/-45 degrees
+    surround_7_1_5_4, // Includes four bottom speakers.
+    surround_10_2_9_3,
+    system_e, system_f, system_g
 };
 
 enum class OarStatus : std::uint8_t { ok, invalid_argument, unsupported, renderer_failure, invalid_state };

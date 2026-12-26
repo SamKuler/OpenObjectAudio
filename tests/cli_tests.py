@@ -2279,7 +2279,8 @@ class IamfFileTests(unittest.TestCase):
         self.assertEqual(self.capabilities["codecs"], list(rates))
         self.assertEqual(self.capabilities["sample_rates"], rates)
         self.assertEqual(sorted(self.capabilities["targets"]),
-                         ["2.0", "5.1", "5.1.4", "7.1", "7.1.4", "9.1.6", "binaural"])
+                         ["1.0", "10.2.9.3", "2.0", "3.1.2", "5.1", "5.1.2", "5.1.4", "7.1", "7.1.2",
+                          "7.1.4", "7.1.5.4", "9.1.6", "binaural", "system-e", "system-f", "system-g"])
 
     def test_catalogue_and_inspect_list_presentations_elements_and_codecs(self):
         presentations = self.lines(self.run_cli("programmes", self.iamf))
@@ -2339,6 +2340,26 @@ class IamfFileTests(unittest.TestCase):
             self.assertEqual((left2[n], centre2[n], ls2[n]), (0, 0, 0))
         written = sum(s["samples"] for r in rows if r["type"] == "unit" for s in r["written"])
         self.assertEqual((written, rows[-1]["exported_samples"]), (length, length))
+
+    def test_oar_target_order_and_trim(self):
+        # Presentation 2 has a single object at -30 degrees. In system F
+        # centre comes first, and in system H the front pair follows M+135.
+        for name, count, slot in (("1.0", 1, 0), ("3.1.2", 6, 1), ("5.1.2", 8, 1), ("7.1.2", 10, 1),
+                                  ("7.1.5.4", 17, 1), ("10.2.9.3", 24, 7), ("system-e", 11, 1),
+                                  ("system-f", 12, 2), ("system-g", 14, 1)):
+            with self.subTest(target=name):
+                output, rows = self.render(2, name)
+                channels = next(r for r in rows if r["type"] == "segment")["speakers"]
+                self.assertEqual(channels[slot]["label"], "M+000" if name == "1.0" else "M-030")
+                if name == "7.1.5.4":
+                    self.assertEqual([c["custom_id"] for c in channels[-2:]], [0x4274424c, 0x42744252])
+                planes = self.planes(output, count)
+                self.assertEqual(len(planes[slot]), 4 * 480 - 80)
+                for i, plane in enumerate(planes):
+                    if i == slot:
+                        self.assertLess(max(abs(x - iamf_tone(0, n)) for n, x in enumerate(plane)), 2e-5)
+                    else:
+                        self.assertLess(max(map(abs, plane)), 2e-5)
 
     def test_9_1_6_output_keeps_sixteen_named_outputs(self):
         output, rows = self.render(1, "9.1.6")
@@ -3170,7 +3191,10 @@ class IamfFileTests(unittest.TestCase):
         self.assertIn("the stream has 1, 2", diagnostic["message"])
         self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
         self.run_cli("inspect", self.iamf, "--presentation", 9, code=1)
-        for args in (("--programme", 1, "--target", "5.1"), ("--target", "5.1.2"), ("--target", "9.1.2"),
+        self.run_cli("render", Path(__file__).with_name("c_api_room.ec3"), "--target", "system-f",
+                     "-o", output, code=2)
+        self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+        for args in (("--programme", 1, "--target", "5.1"), ("--target", "5.1.6"), ("--target", "9.1.2"),
                      ("--stream", 1, "--target", "5.1"),
                      ("--target", "5.1", "--base"), ("--target", "5.1", "--native-profile", "ooa-room-v1")):
             with self.subTest(args=args):

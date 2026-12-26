@@ -190,6 +190,8 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual({name for name, supported in features.items() if supported}, expected_features)
         report = self.library.capability_report()
         self.assertEqual(report["features"], features)
+        if abi >= (1, 119):
+            self.assertIs(report["oar_extended_targets"], features["oar_render"])
         self.assertEqual(report["unrecognized_features"], [])
         for name, enabled in features.items():
             self.assertIs(self.library.feature_support(name), enabled)
@@ -224,6 +226,9 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 119):
+                self.assertIs(reported.pop("oar_extended_targets", False), False)
+                self.assertIs(report.pop("oar_extended_targets", False), False)
             if abi < (1, 118):
                 self.assertIs(reported.pop("mpegh_fd_group_spread", False), False)
                 self.assertIs(report.pop("mpegh_fd_group_spread", False), False)
@@ -269,6 +274,8 @@ class WrapperTests(unittest.TestCase):
                     fields += tuple(controls)
                 if abi >= (1, 118):
                     fields += ("mpegh_fd_group_spread",)
+                if abi >= (1, 119):
+                    fields += ("oar_extended_targets",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):

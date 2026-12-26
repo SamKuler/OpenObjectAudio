@@ -21,10 +21,21 @@ using json::value;
 using namespace ooa;
 
 namespace {
-const std::map<std::string, OarTarget> targets{{"2.0", OarTarget::stereo},          {"5.1", OarTarget::surround_5_1},
-                                               {"7.1", OarTarget::surround_7_1},    {"5.1.4", OarTarget::surround_5_1_4},
-                                               {"7.1.4", OarTarget::surround_7_1_4}, {"9.1.6", OarTarget::surround_9_1_6},
-                                               {"binaural", OarTarget::binaural}};
+// IAMF section 3.7.6. Select the scalable input layer for the actual
+// playback system. Binaural starts with the highest available layer.
+struct Target {
+    OarTarget output;
+    std::optional<std::uint32_t> sound_system;
+};
+const std::map<std::string, Target> targets{
+    {"1.0", {OarTarget::mono, 12}}, {"2.0", {OarTarget::stereo, 0}},
+    {"3.1.2", {OarTarget::surround_3_1_2, 11}}, {"5.1", {OarTarget::surround_5_1, 1}},
+    {"5.1.2", {OarTarget::surround_5_1_2, 2}}, {"5.1.4", {OarTarget::surround_5_1_4, 3}},
+    {"7.1", {OarTarget::surround_7_1, 8}}, {"7.1.2", {OarTarget::surround_7_1_2, 10}},
+    {"7.1.4", {OarTarget::surround_7_1_4, 9}}, {"7.1.5.4", {OarTarget::surround_7_1_5_4, 14}},
+    {"9.1.6", {OarTarget::surround_9_1_6, 13}}, {"10.2.9.3", {OarTarget::surround_10_2_9_3, 7}},
+    {"system-e", {OarTarget::system_e, 4}}, {"system-f", {OarTarget::system_f, 5}},
+    {"system-g", {OarTarget::system_g, 6}}, {"binaural", {OarTarget::binaural, std::nullopt}}};
 constexpr std::size_t chunk_bytes = 1 << 20;
 
 const char *name(IamfElementType type) {
@@ -481,6 +492,7 @@ object speaker_row(const OarChannel &channel) {
     ooa_speaker s{};
     s.struct_size = sizeof s;
     s.role = static_cast<uint32_t>(channel.speaker->role);
+    s.custom_id = channel.speaker->custom_id;
     s.position_known = channel.speaker->position.has_value();
     if (channel.speaker->position) {
         s.azimuth = channel.speaker->position->azimuth;
@@ -551,7 +563,7 @@ class Render {
   private:
     void create(const IamfFrame &f, const std::vector<IamfElementInfo> &elements) {
         OarDiagnostic d;
-        renderer_ = OarRenderer::create({targets.at(request_.target), f.info.sample_rate, f.info.sample_count, 0},
+        renderer_ = OarRenderer::create({targets.at(request_.target).output, f.info.sample_rate, f.info.sample_count, 0},
                                         elements, d, request_.binaural_filters);
         if (!renderer_) {
             emit(std::cerr, {{"type", "diagnostic"}, {"operation", "renderer_create"}, {"format", "iamf"},
@@ -814,14 +826,7 @@ void iamf_presentations(const IamfRequest &request) {
     for (const auto &p : catalogue.descriptors.presentations) emit(std::cout, presentation_row(p, catalogue));
 }
 
-// The IAMF sound_system of a render target (IAMF section 3.7.6), which picks
-// the layer of a scalable channel element; binaural takes the highest layer.
-std::optional<std::uint32_t> playback(const std::string &target) {
-    static const std::map<std::string, std::uint32_t> systems{{"2.0", 0}, {"5.1", 1}, {"5.1.4", 3}, {"7.1", 8},
-                                                              {"7.1.4", 9}, {"9.1.6", 13}};
-    const auto it = systems.find(target);
-    return it == systems.end() ? std::nullopt : std::optional<std::uint32_t>(it->second);
-}
+
 
 void iamf_consume(const IamfRequest &request) {
     const bool inspect = request.command == "inspect";
@@ -980,7 +985,7 @@ void iamf_consume(const IamfRequest &request) {
     std::vector<std::uint8_t> chunk;
     while (source.next_sequence()) {
         reader.emplace(IamfReaderConfig{.mix_presentation_id = id, .epoch = 1, .start_sample = next_sample,
-                                        .playback_sound_system = inspect ? std::nullopt : playback(request.target)});
+                                        .playback_sound_system = inspect ? std::nullopt : targets.at(request.target).sound_system});
         configured = false;
         while (source.read(chunk)) {
             const auto status = reader->push(chunk);

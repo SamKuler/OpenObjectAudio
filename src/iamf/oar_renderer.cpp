@@ -30,53 +30,57 @@ struct Layout {
 OarChannel speaker(const char* name, SpeakerRole role, double azimuth, double elevation = 0) {
     return {name, Speaker{role, PolarPosition{azimuth, elevation, 1.0}, 0}};
 }
-OarChannel lfe() { return {"LFE1", Speaker{SpeakerRole::lfe, std::nullopt, 0}}; }
-
-// Channel order and nominal directions of OAR's target layouts (liboar
-// doc/loudspeaker_layout_channel_order.md; BS.2051 systems A, B, I, D, J).
+// The OAR output order differs from WAVE and, for system F, starts with C.
+// Keep the labels and nominal angles from the pinned renderer layout.c.
 Layout layout(OarTarget target) {
     using R = SpeakerRole;
-    const auto front = std::vector{speaker("M+030", R::front_left, 30), speaker("M-030", R::front_right, -30)};
-    auto front_centre = front;
-    front_centre.push_back(speaker("M+000", R::centre, 0));
-    front_centre.push_back(lfe());
-    auto with = [](std::vector<OarChannel> base, std::initializer_list<OarChannel> more) {
-        base.insert(base.end(), more);
-        return base;
-    };
+    const auto l = speaker("M+030", R::front_left, 30), r = speaker("M-030", R::front_right, -30);
+    const auto c = speaker("M+000", R::centre, 0);
+    const OarChannel sub{"LFE1", Speaker{R::lfe, std::nullopt, 0}}, sub2{"LFE2", Speaker{R::lfe2, std::nullopt, 0}};
+    const auto ls = speaker("M+110", R::surround_left, 110), rs = speaker("M-110", R::surround_right, -110);
+    const auto sl = speaker("M+090", R::side_left, 90), sr = speaker("M-090", R::side_right, -90);
+    const auto rl = speaker("M+135", R::rear_left, 135), rr = speaker("M-135", R::rear_right, -135);
+    const auto wl = speaker("M+060", R::wide_left, 60), wr = speaker("M-060", R::wide_right, -60);
+    const auto ul = speaker("U+030", R::top_front_left, 30, 30), ur = speaker("U-030", R::top_front_right, -30, 30);
+    const auto bl = speaker("U+110", R::top_rear_left, 110, 30), br = speaker("U-110", R::top_rear_right, -110, 30);
+    const auto fl = speaker("U+045", R::top_front_left, 45, 30), fr = speaker("U-045", R::top_front_right, -45, 30);
+    const auto tl = speaker("U+135", R::top_rear_left, 135, 30), tr = speaker("U-135", R::top_rear_right, -135, 30);
+    const auto ml = speaker("U+090", R::top_side_left, 90, 30), mr = speaker("U-090", R::top_side_right, -90, 30);
+    const auto top = speaker("T+000", R::top_centre, 0, 90);
+    const auto bottom = speaker("B+000", R::bottom_front_centre, 0, -30);
+    const auto dl = speaker("B+045", R::bottom_front_left, 45, -30), dr = speaker("B-045", R::bottom_front_right, -45, -30);
     switch (target) {
-    case OarTarget::stereo:
-        return {ck_oar_layout_stereo, front};
-    case OarTarget::surround_5_1:
-        return {ck_oar_layout_51, with(front_centre, {speaker("M+110", R::surround_left, 110),
-                                                      speaker("M-110", R::surround_right, -110)})};
-    case OarTarget::surround_7_1:
-        return {ck_oar_layout_71, with(front_centre, {speaker("M+090", R::side_left, 90), speaker("M-090", R::side_right, -90),
-                                                      speaker("M+135", R::rear_left, 135),
-                                                      speaker("M-135", R::rear_right, -135)})};
-    case OarTarget::surround_5_1_4:
-        return {ck_oar_layout_514,
-                with(front_centre, {speaker("M+110", R::surround_left, 110), speaker("M-110", R::surround_right, -110),
-                                    speaker("U+030", R::top_front_left, 30, 30), speaker("U-030", R::top_front_right, -30, 30),
-                                    speaker("U+110", R::top_rear_left, 110, 30), speaker("U-110", R::top_rear_right, -110, 30)})};
-    case OarTarget::surround_7_1_4:
-        return {ck_oar_layout_714,
-                with(front_centre, {speaker("M+090", R::side_left, 90), speaker("M-090", R::side_right, -90),
-                                    speaker("M+135", R::rear_left, 135), speaker("M-135", R::rear_right, -135),
-                                    speaker("U+045", R::top_front_left, 45, 30), speaker("U-045", R::top_front_right, -45, 30),
-                                    speaker("U+135", R::top_rear_left, 135, 30), speaker("U-135", R::top_rear_right, -135, 30)})};
+    case OarTarget::mono: return {ck_oar_layout_mono, {c}};
+    case OarTarget::stereo: return {ck_oar_layout_stereo, {l, r}};
+    case OarTarget::surround_3_1_2: return {ck_oar_layout_312, {l, r, c, sub, fl, fr}};
+    case OarTarget::surround_5_1: return {ck_oar_layout_51, {l, r, c, sub, ls, rs}};
+    case OarTarget::surround_5_1_2: return {ck_oar_layout_512, {l, r, c, sub, ls, rs, ul, ur}};
+    case OarTarget::surround_5_1_4: return {ck_oar_layout_514, {l, r, c, sub, ls, rs, ul, ur, bl, br}};
+    case OarTarget::surround_7_1: return {ck_oar_layout_71, {l, r, c, sub, sl, sr, rl, rr}};
+    case OarTarget::surround_7_1_2: return {ck_oar_layout_712, {l, r, c, sub, sl, sr, rl, rr, fl, fr}};
+    case OarTarget::surround_7_1_4: return {ck_oar_layout_714, {l, r, c, sub, sl, sr, rl, rr, fl, fr, tl, tr}};
+    case OarTarget::surround_9_1_6:
+        return {ck_oar_layout_916, {wl, wr, c, sub, rl, rr, l, r, sl, sr, fl, fr, tl, tr, ml, mr}};
+    case OarTarget::surround_7_1_5_4: {
+        return {ck_oar_layout_7154, {l, r, c, sub, sl, sr, rl, rr, fl, fr, top, tl, tr, dl, dr,
+                                     {"B+135", iamf_detail::bottom_rear_left}, {"B-135", iamf_detail::bottom_rear_right}}};
+    }
+    case OarTarget::surround_10_2_9_3:
+        return {ck_oar_layout_a293,
+                {wl, wr, c, sub, rl, rr, l, r, speaker("M+180", R::back_centre, 180), sub2, sl, sr, fl, fr,
+                 speaker("U+000", R::top_front_centre, 0, 30), top, tl, tr, ml, mr,
+                 speaker("U+180", R::top_rear_centre, 180, 30), bottom, dl, dr}};
+    case OarTarget::system_e:
+        return {ck_oar_layout_sound_system_e_451, {l, r, c, sub, ls, rs, ul, ur, bl, br, bottom}};
+    case OarTarget::system_f:
+        return {ck_oar_layout_sound_system_f_370, {c, l, r, fl, fr, sl, sr, rl, rr,
+                                                  speaker("U+180", R::top_rear_centre, 180, 45), sub, sub2}};
+    case OarTarget::system_g:
+        return {ck_oar_layout_sound_system_g_490,
+                {l, r, c, sub, sl, sr, rl, rr, fl, fr, tl, tr, speaker("M+025", R::front_left_of_centre, 25),
+                 speaker("M-025", R::front_right_of_centre, -25)}};
     case OarTarget::binaural:
         return {ck_oar_layout_binaural, {{"left_ear", std::nullopt}, {"right_ear", std::nullopt}}};
-    case OarTarget::surround_9_1_6:
-        // Directions are liboar's own for these channels (layout.c), upper layer at 30 degrees.
-        return {ck_oar_layout_916,
-                {speaker("M+060", R::wide_left, 60), speaker("M-060", R::wide_right, -60), speaker("M+000", R::centre, 0),
-                 lfe(), speaker("M+135", R::rear_left, 135), speaker("M-135", R::rear_right, -135),
-                 speaker("M+030", R::front_left, 30), speaker("M-030", R::front_right, -30),
-                 speaker("M+090", R::side_left, 90), speaker("M-090", R::side_right, -90),
-                 speaker("U+045", R::top_front_left, 45, 30), speaker("U-045", R::top_front_right, -45, 30),
-                 speaker("U+135", R::top_rear_left, 135, 30), speaker("U-135", R::top_rear_right, -135, 30),
-                 speaker("U+090", R::top_side_left, 90, 30), speaker("U-090", R::top_side_right, -90, 30)}};
     }
     return {ck_oar_layout_none, {}};
 }
@@ -153,6 +157,7 @@ struct OarRenderer::State {
     OarRendererConfig config;
     std::vector<IamfElementInfo> elements;
     std::vector<OarChannel> channels;
+    oar_layout_t target{};
     oar_t* oar{};
     std::map<std::uint32_t, int> groups;               // IAMF sub-mix -> OAR group.
     std::map<std::uint32_t, std::uint32_t> offset_ids; // Element -> gain ID of its gain offset.
@@ -185,8 +190,7 @@ struct OarRenderer::State {
         groups.clear();
         tail = 0;
         drained = broken = false;
-        const auto target = layout(config.target);
-        oar_config_t c{target.oar, config.block_samples, config.sample_rate};
+        oar_config_t c{target, config.block_samples, config.sample_rate};
         oar = oar_create(&c);
         if (!oar) return fail(OarStatus::renderer_failure, "oar_create failed");
         oar_enable_limiter(oar, 0);
@@ -452,7 +456,9 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
     auto state = std::make_unique<State>();
     state->config = config;
     state->elements.assign(elements.begin(), elements.end());
-    state->channels = layout(config.target).channels;
+    auto destination = layout(config.target);
+    state->target = destination.oar;
+    state->channels = std::move(destination.channels);
     diagnostic = {};
     auto refuse = [&](OarStatus status, std::string message, std::optional<std::uint32_t> id = {}) {
         diagnostic = {status, id, 0, std::move(message)};

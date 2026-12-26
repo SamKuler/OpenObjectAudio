@@ -238,8 +238,8 @@ void usage() {
                  "Example (64 KiB file limit): {\"speakers\":[{\"id\":1,\"azimuth\":30,\"elevation\":0},{\"role\":\"LFE\"}]}\n"
                  "Custom IDs are positive integers. Angles are degrees, positive left and up. Distance defaults to 1.\n"
                  "LFE and LFE2 positions are optional. The .jsonl sidecar identifies each output channel.\n"
-                 "A raw IAMF file (OBUs starting with an IA sequence header) renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4,\n"
-                 "9.1.6 or binaural. Native profiles apply to JOC and TrueHD object rendering.\n"
+                 "IAMF targets: 1.0, 2.0, 3.1.2, 5.1, 5.1.2, 5.1.4, 7.1, 7.1.2, 7.1.4, 7.1.5.4, 9.1.6,\n"
+                 "10.2.9.3, system-e, system-f, system-g and binaural. Native profiles apply to JOC and TrueHD.\n"
                  "A WAVE, RF64 or BW64 file with ADM metadata (an axml, bxml, sxml or chna chunk) is read by the\n"
                  "ADM reader: programmes lists its audioProgrammes, tracks its PCM tracks with their CHNA rows and\n"
                  "TrackUIDs, and --programme APR_ID selects an audioProgramme (default: the lowest numeric ID).\n"
@@ -695,7 +695,12 @@ Options parse(int argc, char **argv) {
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
     if (render && vars.count("target") == vars.count("layout-file"))
         throw po::error("render requires exactly one of --target or --layout-file");
-    if (vars.count("target") && !targets.contains(o.target)) throw po::error("unknown target layout");
+    if (vars.count("target") && !targets.contains(o.target)) {
+#ifdef OOA_CLI_IAMF
+        if (!iamf_target(o.target))
+#endif
+            throw po::error("unknown target layout");
+    }
     if (vars.count("evolution-clock")) {
         if (o.base) throw po::error("--evolution-clock requires TrueHD rendering");
         const auto &clock = vars["evolution-clock"].as<std::string>();
@@ -1204,6 +1209,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_binaural_input_rates", std::move(binaural_input_rates)},
                      {"mpegh_fd_oam_reuse", api.abi_minor >= 112 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE)},
+                     {"oar_extended_targets", api.abi_minor >= 119 &&
+                         supports(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS)},
                      {"mpegh_fd_group_spread", api.abi_minor >= 118 &&
                          supports(api, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_GROUP_SPREAD)},
                      {"mpegh_fd_oam_groups", api.abi_minor >= 117 &&
@@ -1786,7 +1793,7 @@ int run_iamf(const Options &options) {
         throw po::error("--base, --native-profile and --layout-file are incompatible with IAMF input");
 #ifdef OOA_CLI_IAMF
     if (options.command == "render" && !iamf_target(options.target))
-        throw po::error("IAMF renders to 2.0, 5.1, 7.1, 5.1.4, 7.1.4, 9.1.6 or binaural");
+        throw po::error("unsupported IAMF output target: " + options.target);
     if (!options.binaural_filters.empty()) {
         require_binaural_filters(load_api(), options.binaural_filters);
     }
@@ -2265,6 +2272,14 @@ int ooa_files_main(int argc, char **argv) {
 #endif
             return run_iamf(options);
         }
+#ifdef OOA_CLI_IAMF
+        // Keep OAR-only layouts out of the generic speaker target table.
+        if (options.command == "render" && options.layout_file.empty() && !targets.contains(options.target)) {
+            if (adm_requested || options.dts_scene || !(is_iamf(options.input) || is_iamf_mp4(options.input)))
+                throw po::error("--target " + options.target + " requires IAMF input");
+            return run_iamf(options);
+        }
+#endif
         if (!options.input.empty()) {
             if (adm_requested) {
                 if (options.dts_scene || !adm_wave(options.input)) {
