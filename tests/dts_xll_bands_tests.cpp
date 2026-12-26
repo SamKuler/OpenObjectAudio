@@ -170,7 +170,7 @@ void stereo_192k() {
     CHECK(damaged.error == "dts_xll_band_crc");
 }
 
-enum class Fold { none, low, both };
+enum class Fold { none, low, both, loro };
 
 // TS 102 114 Table 8-4. L/R and C share 24-bit storage. Encode each
 // signal in its own units, with an optional unity C contribution to L.
@@ -180,26 +180,31 @@ Bytes mixed_192k(Fold fold, bool wide_centre) {
     const auto precision = [=](bool centre) { return centre == wide_centre ? 20u : 16u; };
     for (bool centre : {false, true}) {
         const unsigned channels = centre ? 1 : 2;
-        const bool embedded = centre && fold != Fold::none;
+        const bool embedded = centre && (fold == Fold::low || fold == Fold::both);
+        const bool reduction = !centre && fold == Fold::loro;
+        const unsigned size = reduction ? 26 : 18;
         Bits h;
-        h.put(10, 17); h.put(4, channels - 1); h.put(channels, (1u << channels) - 1);
+        h.put(10, size - 1); h.put(4, channels - 1); h.put(channels, (1u << channels) - 1);
         h.put(5, precision(centre) - 1); h.put(5, 23); h.put(4, 14); h.put(4, 0);
-        h.put(1, !centre); h.put(1, embedded);
-        if (embedded) h.put(1, 1);
+        h.put(1, !centre || fold == Fold::loro); h.put(1, embedded || reduction);
+        if (embedded || reduction) h.put(1, embedded);
+        if (reduction) h.put(3, 1);
         h.put(1, 1); // Hierarchical.
         if (embedded)
             for (unsigned code : {497u, 497u, 497u, 0u}) h.put(9, code);
+        if (reduction)
+            for (unsigned code : {497u, 0u, 473u, 0u, 497u, 217u}) h.put(9, code);
         h.put(1, 1); h.put(11, centre ? 1 : 6);
         h.put(1, 0); // Two bands, direct order, no predictors.
         for (unsigned band = 0; band < 2; ++band) h.put(1 + 6 * channels, 0);
         if (embedded) h.put(1, fold == Fold::both);
         h.put(2, 0); // No split or width adjustment in the upper band.
-        h.data.resize(16);
+        h.data.resize(size - 2);
         h.crc();
         body.insert(body.end(), h.data.begin(), h.data.end());
     }
     for (bool upper : {false, true}) {
-        const bool mix = upper ? fold == Fold::both : fold != Fold::none;
+        const bool mix = fold == Fold::both || (!upper && fold == Fold::low);
         for (unsigned block = 0; block < 2; ++block) {
             for (bool centre : {false, true}) {
                 const unsigned width = precision(centre);
@@ -242,6 +247,15 @@ void mixed_precision() {
         for (auto fold : {Fold::low, Fold::both}) {
             const auto bed = dts::XllBedDecoder{}.decode(mixed_192k(fold, wide_centre));
             CHECK(bed && bed.speakers == direct.speakers && bed.pcm == direct.pcm);
+        }
+        // Apply C after both bands have been combined, including history.
+        dts::XllBedDecoder reader({}, dts::XllBedDecoder::Output::loro);
+        const auto mix = reader.decode(mixed_192k(Fold::loro, wide_centre));
+        CHECK(mix && mix.channels == 2 && mix.frames == direct.frames && mix.sample_rate == direct.sample_rate);
+        for (unsigned i = 0; i < mix.frames; ++i) {
+            const auto c = static_cast<std::int64_t>(direct.pcm[3 * i + 2] * 0x1p19);
+            CHECK(mix.pcm[2 * i] * 0x1p19 == direct.pcm[3 * i] * 0x1p19 + ((23170 * c + 16384) >> 15));
+            CHECK(mix.pcm[2 * i + 1] * 0x1p19 == direct.pcm[3 * i + 1] * 0x1p19 + ((-23170 * c + 16384) >> 15));
         }
     }
 }

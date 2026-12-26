@@ -265,6 +265,11 @@ void split_primary() {
         CHECK(unit.status == DtsProbeStatus::frame_ready && unit.hd.assets[0].xll.direct_speaker_mask == 0x7a7);
         const auto full = dts::XllBedDecoder{}.decode(data);
         CHECK(full && full.speakers == bed.speakers && full.pcm == bed.pcm);
+        // The primary matrix excludes two rear feeds. Dropping them
+        // after the normal eight-channel unfold would lose their signal.
+        dts::XllBedDecoder stereo({}, dts::XllBedDecoder::Output::loro);
+        const auto reduced = stereo.decode(data);
+        CHECK(!reduced && reduced.failure == DtsDecodeFailure::unsupported && reduced.pcm.empty());
     }
     for (unsigned i = 0; i < bed.frames; ++i) {
         for (unsigned c = 0; c < 8; ++c) {
@@ -294,11 +299,11 @@ void primary_matrix() {
     // three channels. Its last two coefficients look like a valid
     // surround mask if parsed as a two-channel matrix.
     unsigned stereo[]{497, 0, 0, 497, 259, 0};
-    const auto packet = [&] {
+    const auto packet = [&](unsigned type = 1) {
         Bytes body;
         append_sets(body, {{1, 0, 1, false, 20},
                            {.channels = 2, .first_channel = 1, .mask = 6, .matrix = stereo,
-                            .embedded = false, .primary = true}}, 24);
+                            .embedded = false, .primary = true, .downmix_type = type}}, 24);
         return wrap_xll(xll_frame(body, 2), 3, 24, false, true, 512, true, 3);
     };
     const auto au = packet();
@@ -306,11 +311,24 @@ void primary_matrix() {
     CHECK(unit.status == DtsProbeStatus::frame_ready && unit.hd.assets[0].xll.direct_speaker_mask == 7);
     const auto bed = dts::XllBedDecoder{}.decode(au);
     CHECK(bed && bed.channels == 3 && bed.frames == 512);
+    dts::XllBedDecoder reader({}, dts::XllBedDecoder::Output::loro);
+    const auto mix = reader.decode(au);
+    CHECK(mix && mix.channels == 2 && mix.frames == 512);
     for (unsigned i = 0; i < bed.frames; ++i) {
         CHECK(bed.pcm[3 * i] == sample(1, i) * 0x1p-23);
         CHECK(bed.pcm[3 * i + 1] == sample(2, i) * 0x1p-23);
         CHECK(bed.pcm[3 * i + 2] == sample(0, i) * 0x1p-19);
+        // The first column is the 20-bit C. Right adds L at -59 dB.
+        CHECK(mix.pcm[2 * i] == bed.pcm[3 * i + 2]);
+        const auto right = 16 * sample(0, i) + ((37 * sample(1, i) + 16384) >> 15);
+        CHECK(mix.pcm[2 * i + 1] * 0x1p23 == right);
     }
+    const auto ltrt = packet(2); // Same dimensions, different presentation.
+    CHECK(dts::XllBedDecoder{}.decode(ltrt).pcm == bed.pcm);
+    const auto rejected = reader.decode(ltrt);
+    CHECK(!rejected && rejected.failure == DtsDecodeFailure::unsupported && rejected.pcm.empty());
+    reader.reset();
+    CHECK(reader.decode(au).pcm == mix.pcm);
     stereo[5] = 511;
     const auto bad = packet();
     CHECK(!inspect_dts_access_unit(bad, true).hd.assets[0].xll.direct_speaker_mask);

@@ -2350,7 +2350,7 @@ constexpr const char* usage =
     "dts|"
 #endif
 #ifdef OOA_HAVE_DTS_CORE
-    "dts-native-auto|dts-core|dts-mix|dts-mono-a|dts-mono-b|dts-es|dts-xll-core|dts-fixed-heights|"
+    "dts-native-auto|dts-core|dts-mix|dts-mono-a|dts-mono-b|dts-es|dts-xll-core|dts-xll-core-loro|dts-fixed-heights|"
 #ifdef OOA_HAVE_DTS_LBR
     "dts-express|dts-express-stereo|"
 #endif
@@ -2361,7 +2361,8 @@ constexpr const char* usage =
     "dts-96-24|"
 #endif
 #endif
-    "dts-xll INPUT NEW.f32le [--preroll N]\n"
+    "dts-xll|dts-xll-loro INPUT NEW.f32le [--preroll N]\n"
+    "XLL -loro modes require a Lo/Ro matrix covering all decoded channels in the primary group.\n"
 #ifdef OOA_HAVE_DTS_CORE
     "dts-native-auto selects a channel bed from the first AU and unfolds supported fixed heights.\n"
 #ifdef OOA_HAVE_DTS
@@ -2431,6 +2432,7 @@ int ooa_streams_main(int argc, char** argv) {
         {"dts-96-24", Output::x96, "native_96_24"},
 #endif
         {"dts-xll-core", Output::xll, "native_xll_core"},
+        {"dts-xll-core-loro", Output::xll_loro, "native_xll_core_loro"},
         {"dts-fixed-heights", Output::fixed_heights, "native_fixed_heights"},
     };
     const auto native = std::ranges::find(native_modes, format, &NativeMode::name);
@@ -2482,7 +2484,9 @@ int ooa_streams_main(int argc, char** argv) {
 #else
     constexpr bool fd = false;
 #endif
-    const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || format == "dts-xll"));
+    const bool loro = format == "dts-xll-loro";
+    const bool xll = format == "dts-xll" || loro;
+    const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || xll));
     std::optional<std::uint64_t> preroll;
     std::optional<unsigned> downmix_id;
     std::optional<bool> movie_time;
@@ -2621,7 +2625,7 @@ int ooa_streams_main(int argc, char** argv) {
             std::cerr << "expected a pre-mix DRC percentage in 0..100\n";
             return 2;
         }
-        if (((decoding && (express || native_core || format == "dts-xll")) || pack_core) &&
+        if (((decoding && (express || native_core || xll)) || pack_core) &&
             !presentation && std::string_view(argv[i]) == "--presentation") {
             if (parse_count(argv[i + 1], presentation) && *presentation < 8) continue;
             std::cerr << "expected a zero-based DTS presentation index\n";
@@ -2858,7 +2862,11 @@ int ooa_streams_main(int argc, char** argv) {
                        preroll, summary, express_stereo ? "native_express_stereo" : "native_express");
             }
 #endif
-            else decode(input, output, dts::XllBedDecoder{presentation}, preroll, summary, "native_xll_bed");
+            else {
+                using XllOutput = dts::XllBedDecoder::Output;
+                decode(input, output, dts::XllBedDecoder{presentation, loro ? XllOutput::loro : XllOutput::bed},
+                       preroll, summary, loro ? "native_xll_loro" : "native_xll_bed");
+            }
         }
         if (output) {
             const int error = std::fclose(output);

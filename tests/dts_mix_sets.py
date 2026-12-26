@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DTS-HD XLL replacement groups within independently scheduled ExSS assets.
+"""DTS-HD XLL Lo/Ro matrices and replacement groups in scheduled ExSS assets.
 
 StandaloneMatrices needs only the default build. MixSets needs native DTS
 HRA tables, because it decodes through the ExSS mixer.
 """
 import argparse
 from pathlib import Path
-from struct import pack
+from struct import iter_unpack, pack
 import subprocess
 import tempfile
 import unittest
@@ -23,7 +23,67 @@ def ramp(channel, t):
     return -value if t % 2 else value
 
 
+def check_loro(test, path, bits, residual=False):
+    # Reconstruct the inputs from the fixture recipe. Only the MA case
+    # needs a Core reference, decoded separately at its original precision.
+    scale = 1 << (bits - 1)
+    dst = path.with_suffix('.f32')
+    if residual:
+        subprocess.run([args.streams, 'decode', 'dts-core', path, dst], check=True, capture_output=True)
+        reference = [int(fc * scale) for _, _, fc, *_ in iter_unpack('<6f', dst.read_bytes())]
+        dst.unlink()
+        test.assertTrue(any(reference))
+    expected = bytearray()
+    for au in range(4):
+        for i in range(512):
+            c, l, r, ls, rs, sub = (ramp(ch, au * 1000 + i) if i >= 96 or i // 16 == ch else 0
+                                     for ch in range(6))
+            if residual:
+                c += reference[512 * au + i]
+            # D.11 equal-power, -6 dB and unity. Round on each input.
+            left_fx = (-23170 * ls + 16384) // 32768 + (16423 * sub + 16384) // 32768
+            right_fx = (23170 * rs + 16384) // 32768 - sub
+            if au == 1:
+                left_fx, right_fx = right_fx, left_fx
+            left = l + (23170 * c + 16384) // 32768 + left_fx
+            right = r + (-23170 * c + 16384) // 32768 + right_fx
+            if au == 3:
+                left, right = right, left
+            expected.extend(pack('<2f', left / scale, right / scale))
+    mode = 'dts-xll-core-loro' if residual else 'dts-xll-loro'
+    command = [args.streams, 'decode', mode, path, dst, '--presentation', '0']
+    report, = rows(subprocess.check_output(command, text=True))
+    test.assertEqual((report['backend_profile'], report['frames'], report['speakers'], report['fallback_units']),
+                     ('native_xll_core_loro' if residual else 'native_xll_loro', 2048, ['FL', 'FR'], 0))
+    test.assertTrue(dst.read_bytes() == expected)
+    dst.unlink()
+    subprocess.run([*command, '--preroll', '1'], check=True, capture_output=True)
+    test.assertTrue(dst.read_bytes() == expected[512 * 8:])
+    if args.ffmpeg:
+        external = subprocess.check_output([args.ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-flags', '+bitexact',
+                                            '-downmix', 'stereo', '-f', 'dts', '-i', path, '-f', 'f32le', 'pipe:1'])
+        test.assertEqual(len(external), len(expected))
+        # The last matrix sends FL and FR across the stereo pair.
+        test.assertTrue(external[:3 * 512 * 8] == expected[:3 * 512 * 8])
+        difference = sum(x != y for x, y in zip(iter_unpack('<f', external), iter_unpack('<f', expected)))
+        print(f'{path.name} swapped front pair: {difference}/1024 samples differ from FFmpeg')
+
+
 class StandaloneMatrices(unittest.TestCase):
+    def test_loro(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([args.fixture, root], check=True, stdout=subprocess.DEVNULL)
+            for bits in (16, 24):
+                check_loro(self, root / f'xll-loro-{bits}.dts', bits)
+            # The matrix is missing from the first due frame. Even the
+            # initially scheduled silence must be removed from disk.
+            dst = root / 'partial.f32'
+            result = subprocess.run([args.streams, 'decode', 'dts-xll-loro', root / 'xll-delay.dts', dst],
+                                    capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(dst.exists())
+
     # Two versions of C (A codes it as channel 2, B as channel 6) replace
     # each other ahead of a parallel surround fold. Each frame folds the
     # selected C into L and R with that version's coefficients. Lossless
@@ -61,6 +121,12 @@ class StandaloneMatrices(unittest.TestCase):
 
 
 class MixSets(unittest.TestCase):
+    def test_loro_with_core(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([args.fixture, root], check=True, stdout=subprocess.DEVNULL)
+            check_loro(self, root / 'ma-loro.dts', 24, residual=True)
+
     def test_selected_versions(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -112,5 +178,6 @@ if __name__ == '__main__':
     parser.add_argument('streams', type=Path)
     parser.add_argument('fixture', type=Path)
     parser.add_argument('--cli', type=Path)
+    parser.add_argument('--ffmpeg', help='optional independent decoder for Lo/Ro comparisons')
     args, tests = parser.parse_known_args()
     unittest.main(argv=[__file__, *tests])

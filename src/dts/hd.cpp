@@ -95,9 +95,9 @@ struct XllSpeakerMap {
             complete = false;
             return;
         }
-        coefficients |= mapping->coefficients;
+        coefficients |= mapping->matrix.has_value();
         primary_versions |= group && mapping->primary;
-        hierarchical_matrix |= !mapping->primary && mapping->hierarchical && mapping->coefficients;
+        hierarchical_matrix |= !mapping->primary && mapping->hierarchical && mapping->matrix;
         if (group) {
             auto& roles = speakers[group];
             if (roles && roles != mapping->speakers) complete = false;

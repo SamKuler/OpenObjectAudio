@@ -174,7 +174,7 @@ void assemble(Bytes low, const Band& band, unsigned channels, unsigned start, un
 
 // Table 8-4. Predictors, decorrelation and channel permutation are
 // independent for each band. The high band signals its own precision.
-void read_band(Fields& fields, const DtsXllFrame& frame, ChannelSet& set, bool upper, bool embedded) {
+void read_band(Fields& fields, const DtsXllFrame& frame, ChannelSet& set, bool upper) {
     Band& band = upper ? set.upper : set;
     const bool reorder = fields.read(1);
     const auto order_bits = static_cast<unsigned>(std::bit_width(set.channels - 1));
@@ -200,7 +200,7 @@ void read_band(Fields& fields, const DtsXllFrame& frame, ChannelSet& set, bool u
         if (!p.adaptive) p.fixed = fields.read(2);
     for (auto& p : predictors) read_coefficients(fields, p);
 
-    if (upper && embedded) set.upper_downmix = fields.read(1);
+    if (upper && set.map.embedded) set.upper_downmix = fields.read(1);
     const bool split = upper ? fields.read(1) != 0 : frame.scalable_lsb;
     if (split && !frame.scalable_lsb) throw std::string_view("invalid_dts_xll_upper_split");
     auto channels = std::span(band.split).first(set.channels);
@@ -269,9 +269,10 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
     } else if (!previous.primary || (supplementary && previous.hierarchical != (hierarchy != 0))) {
         return {};
     }
-    Mapping result{.primary = primary != 0, .hierarchical = hierarchy != 0, .coefficients = coefficients != 0,
+    Mapping result{.primary = primary != 0, .hierarchical = hierarchy != 0, .embedded = embedded != 0,
+                   .loro = type == 1,
                    .first = previous.total, .targets = hierarchy ? previous.total : previous.primary,
-                   .embedded = {}};
+                   .matrix = {}};
     if (coefficients) {
         unsigned count = (channels + 1) * result.targets;
         if (primary) {
@@ -281,7 +282,7 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
             if (!remaining) return {};
             count = (previous.primary + channels + *remaining) * outputs[type];
         }
-        if (embedded) result.embedded = Fields{bits};
+        result.matrix = Fields{bits};
         // C.9 reserves magnitudes above 241. Each supplementary row
         // starts with a scale in the narrower range from -40 dB to 0 dB.
         for (unsigned i = 0; i < count; ++i) {
@@ -349,12 +350,10 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
         if (carrier != Carrier::bed) throw std::string_view("unsupported_dts_xll_replacement");
         fields.read(1); // Activity is already recorded in frame.inactive_sets.
     }
-    bool embedded{};
     if (carrier == Carrier::bed) {
         const auto mapping = read_mapping(fields.bits, set.channels, previous, frame, data);
         if (!mapping) throw std::string_view("unsupported_dts_xll_bed_mapping");
         set.map = *mapping;
-        embedded = mapping->embedded.has_value();
     } else if (fields.read(carrier == Carrier::hd_objects ? 2 : 1)) {
         throw std::string_view("unsupported_dts_xll_set");
     }
@@ -366,8 +365,8 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     const bool wide = set.storage_bits > 16 || frame.channel_sets > 1 ||
                       (carrier == Carrier::bed && set.bands == 2);
     set.allocation_bits = wide ? 5 : 4;
-    read_band(fields, frame, set, false, embedded);
-    if (set.bands == 2) read_band(fields, frame, set, true, embedded);
+    read_band(fields, frame, set, false);
+    if (set.bands == 2) read_band(fields, frame, set, true);
     // Table 8-4 permits arbitrary reserved bits before the CRC. The
     // HD extensions use only zero alignment before the checksum.
     if (carrier == Carrier::height || carrier == Carrier::hd_objects) fields.finish("invalid_dts_xll_set_padding");

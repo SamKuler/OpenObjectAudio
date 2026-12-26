@@ -56,7 +56,7 @@ struct Downmix {
             const auto& map = set.map;
             std::fill_n(precision.begin() + map.first, set.channels, set.bits);
             if (map.primary || !map.embedded || (upper && !set.upper_downmix)) continue;
-            auto fields = *map.embedded;
+            auto fields = *map.matrix;
             for (unsigned dest = 0; dest < map.targets; ++dest) {
                 const auto code = fields.read(9);
                 const auto gain = magnitude(code);
@@ -99,6 +99,41 @@ struct Downmix {
         }
     }
 };
+
+void stereo_layout(DtsPcmResult& result) {
+    result.channels = 2;
+    result.speakers = {front_left, front_right};
+}
+
+// TS 102 114 §8.3.2, Table 8-8 and C.9. One row per output, with
+// inputs in channel-set order. The primary matrix has no scale column.
+void reduce_loro(DtsPcmResult& result, xll::Fields fields, unsigned precision) {
+    std::array<std::array<Wide, 2>, Downmix::max_channels> gains;
+    auto inputs = std::span(gains).first(result.channels);
+    for (unsigned side = 0; side < 2; ++side)
+        for (auto& pair : inputs) {
+            const auto code = fields.read(9);
+            const auto weight = std::lround(32768 * magnitude(code));
+            pair[side] = code & 256 ? weight : -weight;
+        }
+
+    // Normalized PCM up to 24 bits is exact in float. Align every
+    // input to the widest primary grid before rounding each product.
+    // Both output samples are ready before reusing the input row.
+    const float scale = static_cast<float>(1u << (precision - 1));
+    for (unsigned i = 0; i < result.frames; ++i) {
+        Wide left{}, right{};
+        for (unsigned ch = 0; ch < result.channels; ++ch) {
+            const auto sample = static_cast<Wide>(result.pcm[i * result.channels + ch] * scale);
+            left += rounded(sample * inputs[ch][0], 15);
+            right += rounded(sample * inputs[ch][1], 15);
+        }
+        result.pcm[2 * i] = static_cast<float>(left) / scale;
+        result.pcm[2 * i + 1] = static_cast<float>(right) / scale;
+    }
+    stereo_layout(result);
+    result.pcm.resize(2 * result.frames);
+}
 
 // §8.5.5 restores the original channel order before the lossy signals are combined.
 void add_core(std::span<const CorePlane> core, SpeakerRole role, const xll::ChannelSet& set, unsigned ch,
@@ -163,7 +198,7 @@ DtsPcmResult xll_interval(const HdLayout& layout) {
 
 namespace {
 DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout,
-                        std::span<const CorePlane> core) try {
+                        std::span<const CorePlane> core, XllBedDecoder::Output output) try {
     const auto& asset = unit.asset();
     const auto& component = asset.components[asset.first_extension_index()];
     const auto& frame = asset.xll;
@@ -213,6 +248,17 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     if (previous.primary_sets > xll::max_primary || used.size() - previous.primary_sets > xll::max_supplementary)
         throw std::string_view("unsupported_dts_xll_groups");
 
+    std::optional<xll::Fields> loro;
+    if (output == XllBedDecoder::Output::loro) {
+        // Only a complete primary group can be reduced directly.
+        // Supplementary sets require a separate intermediate mix.
+        if (previous.primary != previous.total || previous.primary <= 2)
+            throw std::string_view("unsupported_dts_xll_loro_layout");
+        for (const auto& set : used)
+            if (set.map.loro) loro = set.map.matrix;
+        if (!loro) throw std::string_view("unsupported_dts_xll_missing_loro_matrix");
+    }
+
     // The following height/object extension, if any, is outside the coded bed.
     xll::decode_segments(data, frame, used, xll::Carrier::bed);
 
@@ -256,10 +302,12 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         for (const auto& set : used) {
             if (!(channel.bit & set.map.speakers)) continue;
             const auto ch = static_cast<unsigned>(std::popcount(set.map.speakers & (channel.bit - 1)));
-            set.write_pcm(ch, joined, std::span(result.pcm).subspan(result.speakers.size()), layout.channels);
-            result.speakers.push_back(channel.role);
+            const auto dest = loro ? set.map.first + ch : result.speakers.size();
+            set.write_pcm(ch, joined, std::span(result.pcm).subspan(dest), layout.channels);
+            if (!loro) result.speakers.push_back(channel.role);
         }
     }
+    if (loro) reduce_loro(result, *loro, std::ranges::max_element(used, {}, &xll::ChannelSet::bits)->bits);
     return result;
 } catch (std::string_view error) {
     return {.error = error, .failure = error.starts_with("unsupported_") ? Failure::unsupported : Failure::corrupt};
@@ -299,6 +347,7 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
         if (!unit.has_core()) {
             auto interval = xll_interval(layout_);
             if (!interval) return interval;
+            if (output_ == Output::loro) stereo_layout(interval);
             interval.pcm.resize(interval.frames * interval.channels);
             interval.xll_muted = true;
             return interval;
@@ -342,7 +391,7 @@ std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& ex
 DtsPcmResult XllBedDecoder::decode_selected(const DtsAccessUnitResult& unit, xll::Bytes exss,
                                             std::span<const CorePlane> core,
                                             std::optional<DtsPresentation> presentation) {
-    auto result = decode_bed(unit, exss, layout_, core);
+    auto result = decode_bed(unit, exss, layout_, core, output_);
     // The original host profiles describe the carrier signature, including
     // when callers request only the encoded bed. A decoded extension is
     // reported separately via standard_heights and the bound object planes.

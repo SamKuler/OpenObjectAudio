@@ -13,10 +13,12 @@ namespace ooa::dts {
 // arrangement or sample clock requires a reset, including during preroll.
 class CoreDecoder {
 public:
-    enum class Output { core, xll, auto_heights, fixed_heights, objects, x96, es, hra, mono_a, mono_b, matrix_input };
+    enum class Output { core, xll, auto_heights, fixed_heights, objects, x96, es, hra,
+                        mono_a, mono_b, matrix_input, xll_loro };
     explicit CoreDecoder(Output output = Output::core, core::JointCoding coding = core::JointCoding::automatic,
                          std::optional<unsigned> programme = {}, std::optional<DtsPresentation> presentation = {})
-        : output_(output), presentation_(presentation), selection_{programme}, subbands_(coding) {}
+        : output_(output), presentation_(presentation), selection_{programme}, subbands_(coding),
+          bed_({}, output == Output::xll_loro ? XllBedDecoder::Output::loro : XllBedDecoder::Output::bed) {}
     const ExssSelection& selection() const noexcept { return selection_; }
     unsigned pending_core_aus(bool include_preroll = true) const noexcept {
         return span_.count() + group_.pending(include_preroll);
@@ -41,8 +43,9 @@ public:
     void reset() noexcept;
 
 private:
+    bool xll_channels() const noexcept { return output_ == Output::xll || output_ == Output::xll_loro; }
     bool uses_xll() const noexcept {
-        return output_ == Output::xll || output_ == Output::objects ||
+        return xll_channels() || output_ == Output::objects ||
                output_ == Output::fixed_heights || output_ == Output::auto_heights;
     }
 

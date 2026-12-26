@@ -44,6 +44,24 @@ static Bytes presentation(Heights mode) {
     return bytes;
 }
 
+// Exercise C L R Ls Rs LFE separately before summing all six. AU 1
+// exchanges the effects feeds, AU 3 swaps the complete output rows.
+// Only C uses the optional Core reference.
+static Bytes loro(unsigned bits, unsigned au, bool residual) {
+    std::array<unsigned, 12> coefficients{473, 497, 0, 217, 0, 449, 217, 0, 497, 0, 473, 241};
+    if (au == 1)
+        for (unsigned i : {3u, 4u, 5u}) std::swap(coefficients[i], coefficients[i + 6]);
+    if (au == 3) std::rotate(coefficients.begin(), coefficients.begin() + 6, coefficients.end());
+    Bytes body;
+    append_sets(body, {{6, 0, 0x3f, residual, 0, coefficients}}, bits, false, {},
+                [au](unsigned ch, unsigned i) {
+                    return i < 96 && i / 16 != ch ? 0 : sample(ch, 1000 * au + i);
+                });
+    while ((14 + body.size()) % 4) body.push_back(0);
+    const auto carrier = residual ? core(192, true, 3) : Bytes{};
+    return pbr::packet(carrier, xll_frame(body, 1), {.channels=6, .bits=bits});
+}
+
 // Two bands per channel. The low band has a four-tap predictor, the
 // high band uses a new eight-sample prefix of a VQ row in each subframe.
 static Bytes predicted_core(unsigned frame, bool surround) {
@@ -340,6 +358,14 @@ int main(int argc, char** argv) {
     Bytes xll_matrices;
     for (const auto& au : standalone::alternate::stream()) mode1::append(xll_matrices, au);
     write("xll-alternate-matrices.dts", xll_matrices, 1);
+    for (unsigned bits : {16u, 24u}) {
+        Bytes stereo;
+        for (unsigned i = 0; i < 4; ++i) mode1::append(stereo, loro(bits, i, false));
+        write("xll-loro-" + std::to_string(bits) + ".dts", stereo, 1);
+    }
+    Bytes ma_loro;
+    for (unsigned i = 0; i < 4; ++i) mode1::append(ma_loro, loro(24, i, true));
+    write("ma-loro.dts", ma_loro, 1);
     write("xll-residual.dts", pbr::packet({}, standalone::waveform(2, 0, true), {.channels=2}), 1);
     Bytes xll_delay, xll_switch, xll_96;
     for (const auto& au : standalone::delayed()) mode1::append(xll_delay, au);

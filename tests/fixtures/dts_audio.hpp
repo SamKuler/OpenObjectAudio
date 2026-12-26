@@ -124,6 +124,7 @@ struct Set {
     bool parallel{};
     unsigned replacement{};
     bool active{};
+    unsigned downmix_type{1}; // Table 8-8, Lo/Ro.
 };
 
 struct HeightCoding {
@@ -158,7 +159,7 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
             h.put(1, !s.matrix.empty());
             if (!s.matrix.empty()) {
                 h.put(1, s.embedded);
-                if (primary) h.put(3, 1); // Lo/Ro
+                if (primary) h.put(3, s.downmix_type);
             }
             h.put(1, !s.parallel);
             for (auto coef : s.matrix) h.put(9, coef);

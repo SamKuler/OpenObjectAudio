@@ -102,6 +102,38 @@ void independent() {
     CHECK(reader.decode(end).pcm == second.pcm);
 }
 
+void loro_delay() {
+    // The matrix itself crosses the AU boundary. A Core fallback has
+    // no matching matrix, so it can only be consumed during preroll.
+    const unsigned matrix[]{497, 497, 0, 497, 0, 0, 497, 0, 497, 0, 497, 0};
+    Bytes body;
+    // The right sum exceeds 16-bit full scale, while each input fits.
+    append_sets(body, {{6, 0, 0x3f, false, 0, matrix}}, 16, false, {},
+                [](unsigned ch, unsigned i) { return 3 * sample(ch, i); });
+    while ((14 + body.size()) % 4) body.push_back(0);
+    const auto frame = xll_frame(body, 1);
+    const auto head = View(frame).first(24), tail = View(frame).subspan(24);
+    constexpr pbr::Header start{.channels=6, .bits=16, .delay=1}, end{.static_fields=false, .sync=false};
+    dts::XllBedDecoder reader({}, dts::XllBedDecoder::Output::loro);
+    const auto waiting = reader.decode(pbr::packet({}, head, start));
+    CHECK(waiting && waiting.xll_muted && waiting.channels == 2 && waiting.pcm == std::vector<float>(1024, 0));
+    const auto due = reader.decode(pbr::packet({}, tail, end));
+    CHECK(due && !due.xll_muted && due.frames == 512 && due.speakers == waiting.speakers);
+    for (unsigned i = 0; i < due.frames; ++i) {
+        CHECK(due.pcm[2 * i] * 0x1p15 == 3 * (sample(0, i) + sample(1, i) + sample(3, i)));
+        CHECK(due.pcm[2 * i + 1] * 0x1p15 == 3 * (sample(0, i) + sample(2, i) + sample(4, i)));
+    }
+    const auto missing = reader.decode(exss(6, 16));
+    CHECK(!missing && missing.failure == DtsDecodeFailure::unsupported && missing.pcm.empty());
+    const auto lead = pbr::packet(core(192, true), head, start);
+    CoreDecoder ma{CoreDecoder::Output::xll_loro};
+    const auto rejected = ma.decode(lead);
+    CHECK(!rejected && rejected.failure == DtsDecodeFailure::unsupported && rejected.pcm.empty());
+    ma.reset();
+    CHECK(ma.decode(lead, true));
+    CHECK(ma.decode(pbr::packet(core(192, true), tail, end)).pcm == due.pcm);
+}
+
 void long_delay() {
     // More than eight bits of delay, with a single split frame. Exercising
     // the last AU both ways distinguishes waiting from a late truncation.
@@ -193,6 +225,7 @@ int main() {
     schedule();
     es_recovery();
     independent();
+    loro_delay();
     long_delay();
     switches();
     boundaries();

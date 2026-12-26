@@ -682,6 +682,32 @@ ooa render music.mkv --stream 1 --dts-native-xll --target 7.1 --output bed.wav
 - **精度**支持 16 和 24 位存储。按各组有效位数归一化。[拆分码流](#xll-采样精度)覆盖 16、18、20、24 位有效精度、预测、声道重排及可变低位宽度。
 - **范围**[主床测试](../../tests/dts_xll_bed_tests.cpp)核对 48 kHz 的单声道、双声道、5.1 和两种 7.1 编码。双组还覆盖前六路 20 位、后两路 16 位的混合精度，各组按独立信号公式校验。使用 D4 载荷时只交付主床，额外的高度和对象由对象呈现接口处理。[独立 XLL 宿主](../../tests/dts_standalone_xll_host_tests.c)与[容器测试](../../tests/dts_standalone_xll_cli.py)核对初始静音、换流及恢复、帧时钟、错误归属和随机读取。
 
+### XLL 主声道 Lo/Ro 下混
+
+`ooa streams decode` 可显式应用主声道组自带的 Lo/Ro 矩阵，按 FL、FR 输出交织 float32。独立编码的 XLL 使用 `dts-xll-loro`，需要 Core 残差恢复的 MA 使用 `dts-xll-core-loro`，后者需要原生 Core 解码表。两者的 `backend_profile` 分别为 `native_xll_loro` 和 `native_xll_core_loro`。普通 `dts-xll` 和 `dts-xll-core` 仍交付完整声道床。
+
+```sh
+ooa streams decode dts-xll-loro input.dts stereo.f32le --presentation 0
+ooa streams decode dts-xll-core-loro film.mkv stereo-ma.f32le --coded-stream 1
+```
+
+[TS 102 114 表 8-8 与 §8.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=129) 以 `001` 表示 Lo/Ro。每个到期的 XLL 帧须有一张覆盖全部 3 至 8 路主声道的矩阵，可位于任一主集合中。`bDownmixCoeffCodeEmbedded` 表示矩阵存在，`bDownmixEmbedded` 描述编码时是否已经折叠。显式 Lo/Ro 命令按前者和矩阵类型选择，接受后者的两个取值。Lt/Rt、缺少矩阵、携带补充集合均返回不支持。补充集合与主矩阵联用仍需验证中间混音的缩放。
+
+[原生解码](../../src/dts/xll_bed.cpp)先恢复 Core 差值、低位和双频带波形，再取各集合原始声道顺序，按集合编号连接。第一组系数生成 Lo，第二组生成 Ro。按 [C.9 和 D.11](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=213) 读取带符号 Q15 系数。所有输入先对齐至主组内最高有效位宽，每项贡献为 `floor((样本 × 系数 + 16384) / 32768)`。逐项累加后按该位宽归一化，保留超出单位满幅的峰值。LFE 与其他输入同样按矩阵处理。
+
+独立 XLL 的等待、换流静音和淡入使用双声道时钟。带 Core 时，等待 AU 只允许用 `--preroll N` 预卷，避免把兼容 Core 当作矩阵输出。[缓冲测试](../../tests/dts_xll_buffer_tests.cpp)覆盖跨 AU 矩阵、缺失矩阵和两种等待行为。[主组测试](../../tests/dts_xll_bed_tests.cpp)和[双频带测试](../../tests/dts_xll_bands_tests.cpp)核对主组分拆、混合位宽、Lt/Rt 拒绝、重置和 192 kHz 合成顺序。
+
+[逐样本对照](../../tests/dts_mix_sets.py)使用[自写 5.1 信号](../../tests/dts_host_fixture.cpp)，分别编码为 16 位与 24 位独立 XLL、带中置 Core 残差的 24 位 MA。每条流有 4 个 48 kHz AU，每 AU 512 帧。每帧先逐路激励再同时发声，按独立整数公式计算期望值。MA 的中置差值使用单独解出的 Core 作为参考。三条流共 12,288 个输出声道值与期望逐位一致。
+
+- 前三个 AU 保持前左、前右各自直通，中间一帧交换环绕与低频贡献。全部 9,216 个声道值与 FFmpeg 9.1 的 `-flags +bitexact -downmix stereo` 逐位一致。
+- 第四个 AU 交换完整矩阵的左右两组系数，前左、前右也交叉路由。两条独立 XLL 各有 880/1,024 个声道值与 FFmpeg 不同，MA 有 944/1,024 个。独立 XLL 中单独激励前左时，OOA 只在右侧交付该信号，FFmpeg 两侧均静音。交叉路由、跨主集合位宽及商业发行流仍待厂商参考核验。
+
+在启用原生 Core 表的构建中可同时复验三条流。省略 `--ffmpeg` 可单独运行整数对照。
+
+```sh
+python3 -B tests/dts_mix_sets.py build-core/ooa_streams build-core/ooa_dts_host_fixture --ffmpeg ffmpeg StandaloneMatrices.test_loro MixSets.test_loro_with_core
+```
+
 ### XLL 替换声道集
 
 [TS 102 114 §8.6.2.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=151)允许同一个 XLL 资产携带多个版本。原生主床按每帧标记选择活动版本。全部物理集合都占用 NAVI 条目，只有选中集合参与声道绑定、残差恢复和 PCM 输出。选择发生在资产内部，节目资产 ID 保持不变。存在未激活版本时，`ooa streams inspect dts` 的 `xll_channel_sets` 给出传输集合总数，`xll_inactive_sets` 的每个置位对应一个跳过的物理集合，从位 0 开始。

@@ -31,11 +31,12 @@ struct Fields {
 };
 
 // The direct mapping is inspected before ExSS inheritance is available.
-// A decoder can revisit the embedded matrix while the AU is alive.
+// A decoder can revisit the matrix while the AU is alive. Its presence
+// is distinct from the encoder having already folded a channel set.
 struct Mapping {
-    bool primary{}, hierarchical{}, coefficients{};
+    bool primary{}, hierarchical{}, embedded{}, loro{};
     unsigned speakers{}, first{}, targets{};
-    std::optional<Fields> embedded;
+    std::optional<Fields> matrix;
 };
 
 // §8.6.2. A parallel matrix targets the primary group only. Its source
@@ -49,7 +50,7 @@ struct MappingPrefix {
         if (map.primary) {
             ++primary_sets;
             primary += channels;
-            primary_matrix |= map.coefficients;
+            primary_matrix |= map.matrix.has_value();
         }
         hierarchical = map.hierarchical;
     }
