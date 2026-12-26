@@ -12,7 +12,8 @@ the Python host and retained output PCM. --native times the renderer_process
 ctypes call, excluding output allocation and copying. It retains the ctypes
 round trip and clock overhead. Neither mode measures a device callback.
 In the concurrent trajectories each object has its own signal and gain.
-The block budget applies to the complete mix.
+The block budget applies to the complete mix. The JSON identifies shared
+libraries by SHA-256, including libraries resolved from installed prefixes.
 """
 import argparse
 from array import array
@@ -162,7 +163,7 @@ def measure(path, layout, case, args):
         lib = Library.from_prefix(path) if path.is_dir() else Library(path.resolve())
         if not lib.can_render_psr_extent():
             raise RuntimeError(f"{path} requires ABI 1.56 or later with scene rendering")
-        return render(lib, layout, case, args)
+        return render(lib, layout, case, args), lib.path
     except Error as exc:
         # The parent loading the results may have no ooa module on its path.
         raise RuntimeError(f"{path} {layout} {case}: {exc}") from None
@@ -211,7 +212,8 @@ def render(lib, layout, case, args):
     panner = "psr-5.1" if layout == "5.1" else "psr-auto"
     blocks = []
     over_budget = 0
-    largest_overrun = 0
+    total_overrun = largest_overrun = 0
+    late_run = longest_late_run = 0
     overrun_start = None
     overrun_cpu = None
     cpu_over_budget = 0
@@ -241,10 +243,15 @@ def render(lib, layout, case, args):
                 cpu_over_budget += thread_late
                 if excess > 0:
                     over_budget += 1
+                    total_overrun += excess
+                    late_run += 1
+                    longest_late_run = max(longest_late_run, late_run)
                     if excess > largest_overrun:
                         largest_overrun = excess
                         overrun_start = block.start_sample
                         overrun_cpu = thread_elapsed / 1000
+                else:
+                    late_run = 0
                 samples += block.sample_count
                 for plane in block.planes:
                     pcm.extend(plane)
@@ -256,7 +263,8 @@ def render(lib, layout, case, args):
     return {"abi": lib.abi, "blocks": len(blocks), "samples": samples, "warmup_block_us": cold_us,
             "median_block_us": statistics.median(timings), "max_block_us": max(timings),
             "p99_block_us": sorted(timings)[math.ceil(.99 * len(timings)) - 1],
-            "over_budget_blocks": over_budget, "max_overrun_us": largest_overrun / (RATE * 1000),
+            "over_budget_blocks": over_budget, "longest_over_budget_run": longest_late_run,
+            "total_overrun_us": total_overrun / (RATE * 1000), "max_overrun_us": largest_overrun / (RATE * 1000),
             "max_overrun_start_sample": overrun_start, "max_overrun_thread_us": overrun_cpu,
             "thread_over_budget_blocks": cpu_over_budget, "max_thread_us": max(thread),
             "us_per_sample": us / samples, "cpu_us_per_sample": sum(b["cpu_us"] for b in blocks) / samples,
@@ -292,9 +300,15 @@ def main():
     if args.dts_dir:
         args.case.extend(("psr.dtsuhd", "psr-auto.dtsuhd", "psr-extent.dtsuhd"))
 
+    libraries = {}
+
     def run(path, layout, case):
         with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as worker:
-            return worker.submit(measure, path, layout, case, args).result()
+            result, binary = worker.submit(measure, path, layout, case, args).result()
+        # Hash the loaded binary in the parent, outside the worker's peak RSS.
+        if path not in libraries:
+            libraries[path] = "sha256:" + hashlib.sha256(binary.read_bytes()).hexdigest()
+        return result
 
     results = []
     for layout in args.layout:
@@ -315,8 +329,9 @@ def main():
                     math.fsum((a - b) ** 2 for a, b in zip(pcm, expected)) / math.fsum(x * x for x in expected))
             results.append(row)
     print(json.dumps({"sample_rate": RATE, "timing": "ctypes.renderer_process" if args.native else "Renderer.process",
-                      "synthetic_cycles": args.cycles, "library": args.library, "reference": args.reference,
-                      "results": results}, default=str, indent=2))
+                      "synthetic_cycles": args.cycles, "library": libraries[args.library],
+                      "reference": libraries.get(args.reference),
+                      "results": results}, indent=2))
 
 
 if __name__ == "__main__":

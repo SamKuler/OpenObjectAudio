@@ -546,6 +546,8 @@ python3 tools/benchmark_psr.py --library sdk --reference previous-sdk --layout 7
 python3 -B tools/benchmark_psr.py --library sdk --native --layout 7.1.4 --case wide-rectangle horizontal wide-arc-cap alternating paired --blocks 8 --frames 256
 ```
 
+报告顶层的 `library` 和 `reference` 用 `sha256:` 加动态库摘要标识两个构建，传入 SDK 目录时也取实际加载的库。按每块的实际采样数计算时限。`over_budget_blocks` 统计超时块数，`longest_over_budget_run` 记录最长连续超时块数，`total_overrun_us` 累加每块超出时限的微秒数。提前完成的块不会抵消其他块的超时。
+
 要延长测试并保持同样的运动速度，可在第二条命令后追加 `--cycles 60`。每个合成周期重复同一段 PCM、轨迹和控制时间表，帧与更新的位置同步递增，渲染器持续工作。单独增加 `--blocks` 会把一段运动拉长，降低运动速度。`--dts-dir` 下的文件仍各解码一次。
 
 `--native` 的 `block_times` 逐块记录起始采样点、点数、墙钟时间、调用线程和进程的 CPU 时间。预算为该块点数除以 48 kHz，256 点约 5.333 ms。`over_budget_blocks` 和 `thread_over_budget_blocks` 分别统计墙钟和调用线程 CPU 超出预算的块数。`helper_us_per_sample` 用进程 CPU 减去调用线程 CPU，按采样点折算。该估计也包含进程内其他线程的开销，短块结果受计时器精度影响。`max_cpu_us` 为单块最大进程 CPU，`p99_block_us` 为本轮全部计时块的墙钟耗时第 99 百分位数，按最近秩法计算。`max_overrun_us` 为墙钟最大超出时间，`max_overrun_start_sample` 为对应块的起点。所有块均按时完成时，两项分别为 0 和 `null`。离线数据仅适用于所测负载，设备回调和并发对象的时限需另验。
