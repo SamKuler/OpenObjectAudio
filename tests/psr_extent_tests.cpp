@@ -322,10 +322,11 @@ void grouped_motion(Layout layout) {
     // Two interleaved paths straddle the equator. Each path should
     // precompute its next direction, including negative zero on the upper side.
     Motion motion(layout);
-    constexpr std::array elevations{-.25, -0., -.125, .125};
-    constexpr ooa::PointSpread ring{0, 4, 150, ring_degrees};
+    // A fifth point makes a cache miss on either path observable.
+    constexpr std::array elevations{-.25, -0., -.125, .125, -.0625};
+    constexpr ooa::PointSpread ring{0, elevations.size(), 150, ring_degrees};
     const auto at = [&](std::int64_t i) { return std::pair{30. + .125 * i, elevations[i]}; };
-    std::array<bool, 4> looked_ahead{};
+    std::array<bool, elevations.size()> looked_ahead{};
     for (unsigned i = 0; i < elevations.size(); ++i) {
         const auto [az, el] = at(i);
         const auto& actual = motion.get(az, el, true, ring, {}, i, elevations.size(), [&](std::int64_t j) {
@@ -336,7 +337,7 @@ void grouped_motion(Layout layout) {
         if (actual.power != scalar.power || actual.scale_radius != scalar.scale_radius)
             throw std::runtime_error("interleaved cap changed individual powers");
     }
-    if (!looked_ahead[1] || looked_ahead[2])
+    if (!looked_ahead[1] || looked_ahead[2] || looked_ahead[3])
         throw std::runtime_error("cap prefetch paired opposite hemispheres");
 
     ExtentScratch scratch;
