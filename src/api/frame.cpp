@@ -316,7 +316,7 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data, uin
     if (input.kind != OOA_OBJECT && input.kind != OOA_DIRECT_SPEAKERS && input.kind != OOA_HOA && input.iamf_gains.count)
         return OOA_INVALID_ARGUMENT;
     if (input.kind != OOA_HOA && (input.hoa_components.count || input.hoa_normalization || input.reserved_hoa ||
-                                  input.hoa_nfc_ref_dist != 0))
+                                  input.hoa_nfc_ref_dist != 0 || input.hoa_component_gains))
         return OOA_INVALID_ARGUMENT;
     if (input.kind == OOA_DIRECT_SPEAKERS) {
         if (input.signal_count != input.speakers.count || input.motions.count || input.surround_side_pair > 1)
@@ -426,7 +426,8 @@ ooa_status make_element(const ooa_element_desc& input, SceneFrameData& data, uin
             input.hoa_components, OOA_END_FIELD(ooa_hoa_component, degree), [&](const auto& c) -> ooa_status {
                 if (c.reserved)
                     return OOA_INVALID_ARGUMENT;
-                hoa.components.push_back({SignalId(input.signal_ids[index++]), c.order, c.degree});
+                const double gain = input.hoa_component_gains ? input.hoa_component_gains[index] : 1.;
+                hoa.components.push_back({SignalId(input.signal_ids[index++]), c.order, c.degree, gain});
                 return OOA_OK;
             });
         if (status != OOA_OK)
@@ -545,6 +546,10 @@ void scene_views(ooa_frame& f) {
                 out.signals.push_back(uint64_t(c.signal));
                 out.hoa_components.push_back({sizeof(ooa_hoa_component), c.order, c.degree, 0});
             }
+            if (std::ranges::any_of(hoa->components, [](const auto& c) { return c.gain != 1.; })) {
+                out.hoa_component_gains = std::make_unique<double[]>(hoa->components.size());
+                std::ranges::transform(hoa->components, out.hoa_component_gains.get(), &HoaComponent::gain);
+            }
         } else {
             const auto& obj = std::get<MonoObject>(el.content);
             out.view.kind = OOA_OBJECT;
@@ -644,6 +649,7 @@ void build_views(ooa_frame& frame) {
             e.gain_tracks.push_back({sizeof(ooa_iamf_gain_track), 0, array(subblocks)});
         e.view.iamf_gains = array(e.gain_tracks);
         e.view.hoa_components = array(e.hoa_components);
+        e.view.hoa_component_gains = e.hoa_component_gains.get();
         for (size_t i = 0; i < e.layout_mixes.size(); ++i) {
             e.layout_mixes[i].speakers = array(e.mix_data[i].speakers);
             e.layout_mixes[i].terms = array(e.mix_data[i].terms);
@@ -685,7 +691,7 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
         if (d.required_flags & ~uint32_t(OOA_FRAME_GAIN_SMOOTHING | OOA_FRAME_OUTPUT_GAINS |
                                          OOA_FRAME_RESET_GAIN_HISTORY | OOA_FRAME_LAYOUT_MIXES |
                                          OOA_FRAME_POINT_CONTROLS | OOA_FRAME_POINT_GEOMETRY | OOA_FRAME_HOA_NFC |
-                                         OOA_FRAME_ADM_CARTESIAN_DIRECT))
+                                         OOA_FRAME_ADM_CARTESIAN_DIRECT | OOA_FRAME_HOA_COMPONENT_GAIN))
             return OOA_UNSUPPORTED;
         std::vector<OutputGain> levels;
         if (d.required_flags & OOA_FRAME_OUTPUT_GAINS) {
@@ -740,6 +746,12 @@ ooa_status OOA_CALL frame_create(const ooa_frame_desc* desc, ooa_frame** out) no
             } else if (el.hoa_nfc_ref_dist != 0) {
                 return OOA_INVALID_ARGUMENT;
             }
+            if (d.required_flags & OOA_FRAME_HOA_COMPONENT_GAIN) {
+                if (el.kind == OOA_HOA && el.struct_size < OOA_END_FIELD(ooa_element_desc, hoa_component_gains))
+                    return OOA_ABI_MISMATCH;
+            } else if (el.hoa_component_gains) {
+                return OOA_INVALID_ARGUMENT;
+            }
             if (el.gain_smoothing != 0) {
                 if (!(d.required_flags & OOA_FRAME_GAIN_SMOOTHING))
                     return OOA_INVALID_ARGUMENT;
@@ -787,6 +799,8 @@ ooa_status OOA_CALL frame_element(const ooa_frame* f, uint32_t i, ooa_element_vi
     // A view without the gains would describe a gained object as unity, and
     // one without the HOA components an HOA element as plain signals.
     const auto& view = f->elements[i].view;
+    if (out && view.hoa_component_gains && out->struct_size < OOA_END_FIELD(ooa_element_view, hoa_component_gains))
+        return OOA_ABI_MISMATCH;
     if (out && view.hoa_nfc_ref_dist != 0 && out->struct_size < OOA_END_FIELD(ooa_element_view, hoa_nfc_ref_dist))
         return OOA_ABI_MISMATCH;
     if (out && view.point_geometry && out->struct_size < OOA_END_FIELD(ooa_element_view, point_geometry))

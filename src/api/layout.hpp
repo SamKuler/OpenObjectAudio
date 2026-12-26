@@ -106,7 +106,8 @@ OOA_LAYOUT(ooa_element_view,
     OOA_FIELD_END(lfe_bypass), OOA_FIELD_END(joc_row), OOA_FIELD_END(iamf_gains), OOA_FIELD_END(hoa_components),
     OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(reserved_hoa), OOA_FIELD_END(gain_smoothing),
     OOA_FIELD_END(reset_gain_history), offsetof(T, layout_mixes), OOA_FIELD_END(layout_mixes),
-    OOA_FIELD_END(point_controls), offsetof(T, point_geometry), OOA_FIELD_END(point_geometry), OOA_FIELD_END(hoa_nfc_ref_dist))
+    OOA_FIELD_END(point_controls), offsetof(T, point_geometry), OOA_FIELD_END(point_geometry), OOA_FIELD_END(hoa_nfc_ref_dist),
+    OOA_FIELD_END(hoa_component_gains))
 OOA_LAYOUT(ooa_motion,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(kind), OOA_FIELD_END(begin_sample), OOA_FIELD_END(end_sample),
     OOA_FIELD_END(first), OOA_FIELD_END(last), OOA_FIELD_END(begin_fraction), OOA_FIELD_END(end_fraction),
@@ -192,7 +193,8 @@ OOA_LAYOUT(ooa_element_desc,
     OOA_FIELD_END(adm_direct_speaker), OOA_FIELD_END(iamf_gains), OOA_FIELD_END(hoa_components),
     OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(reserved_hoa), OOA_FIELD_END(gain_smoothing),
     OOA_FIELD_END(reset_gain_history), OOA_FIELD_END(layout_mixes), OOA_FIELD_END(point_controls),
-    offsetof(T, point_geometry), OOA_FIELD_END(point_geometry), OOA_FIELD_END(hoa_nfc_ref_dist))
+    offsetof(T, point_geometry), OOA_FIELD_END(point_geometry), OOA_FIELD_END(hoa_nfc_ref_dist),
+    OOA_FIELD_END(hoa_component_gains))
 OOA_LAYOUT(ooa_adm_direct_speaker_desc,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(reserved), OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation),
     OOA_FIELD_END(distance), OOA_FIELD_END(gain), OOA_FIELD_END(azimuth_min), OOA_FIELD_END(azimuth_max),

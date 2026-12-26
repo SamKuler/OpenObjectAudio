@@ -282,6 +282,7 @@ struct HoaComponent {
     SignalId signal{};
     std::uint32_t order{};
     std::int32_t degree{};
+    double gain{1.}; // Nonnegative linear amplitude, applied before NFC and AllRAD.
 };
 
 // A scene-based element: higher-order Ambisonics components, each its own

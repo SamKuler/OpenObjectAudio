@@ -1849,6 +1849,16 @@ static void test_layout_mixes(void) {
         CHECK(api.frame_create(&s.frame, &frame) == OOA_UNSUPPORTED && !frame);
         return;
     }
+#if OOA_ABI_MINOR >= 117
+    if (api.abi_minor >= 117) {
+        const double attenuated = 0.25;
+        s.frame.required_flags |= OOA_FRAME_HOA_COMPONENT_GAIN;
+        s.element.hoa_component_gains = &attenuated;
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+        s.frame.required_flags = OOA_FRAME_LAYOUT_MIXES;
+        s.element.hoa_component_gains = NULL;
+    }
+#endif
 
     /* Fields outside an older descriptor are ignored even with a larger stride. */
     s.element.struct_size = offsetof(ooa_element_desc, layout_mixes);
@@ -2382,6 +2392,76 @@ static void test_hoa(void) {
     CHECK(api.frame_create(&object.frame, &refused) == OOA_INVALID_ARGUMENT && !refused);
 }
 
+#if OOA_ABI_MINOR >= 117
+static void test_hoa_component_gains(void) {
+    hoa_scene s;
+    build_hoa(&s);
+    double levels[] = {0., 0.25, 2.};
+    s.frame.required_flags = OOA_FRAME_HOA_COMPONENT_GAIN;
+    s.element.hoa_component_gains = levels;
+    ooa_frame* frame = NULL;
+    if (api.abi_minor < 117) {
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_UNSUPPORTED && !frame);
+        return;
+    }
+
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK);
+    levels[1] = 1.;
+    ooa_element_view v = {.struct_size = offsetof(ooa_element_view, hoa_component_gains)};
+    CHECK(api.frame_element(frame, 0, &v) == OOA_ABI_MISMATCH);
+    v.struct_size = sizeof(v);
+    CHECK(api.frame_element(frame, 0, &v) == OOA_OK && v.hoa_component_gains);
+    CHECK(v.hoa_component_gains[0] == 0 && v.hoa_component_gains[1] == 0.25 && v.hoa_component_gains[2] == 2);
+    /* The borrowed levels survive a frame_create copy. The IAMF track
+       and the per-component gains must both act on the audio. */
+    s.element.hoa_component_gains = v.hoa_component_gains;
+    ooa_frame* copy = NULL;
+    CHECK(api.frame_create(&s.frame, &copy) == OOA_OK);
+    api.frame_release(frame);
+    float scaled[3][samples];
+    levels[1] = 0.25;
+    for (int i = 0; i < 3; ++i) {
+        for (int n = 0; n < samples; ++n) scaled[i][n] = (float)(pcm[i][n] * levels[i]);
+        s.planes[i].samples = scaled[i];
+    }
+    s.element.hoa_component_gains = levels;
+    s.element.struct_size = offsetof(ooa_element_desc, hoa_component_gains);
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_ABI_MISMATCH && !frame);
+    s.frame.required_flags = 0;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK);
+    v.struct_size = offsetof(ooa_element_view, hoa_component_gains);
+    CHECK(api.frame_element(frame, 0, &v) == OOA_OK);
+    if (supported(OOA_CAP_SCENE_RENDER)) {
+        float out[2][samples], expected[2][samples];
+        render_iamf(copy, out);
+        render_iamf(frame, expected);
+        for (int c = 0; c < 2; ++c)
+            for (int n = 0; n < samples; ++n) CHECK(fabs(out[c][n] - expected[c][n]) < 1e-6);
+    }
+    api.frame_release(frame);
+    api.frame_release(copy);
+
+    s.element.struct_size = sizeof(s.element);
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    s.frame.required_flags = OOA_FRAME_HOA_COMPONENT_GAIN;
+    const double invalid[] = {-1., NAN, INFINITY};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        levels[2] = invalid[i];
+        CHECK(api.frame_create(&s.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+    }
+    levels[0] = levels[1] = levels[2] = 1.;
+    CHECK(api.frame_create(&s.frame, &frame) == OOA_OK);
+    v.struct_size = sizeof(v);
+    CHECK(api.frame_element(frame, 0, &v) == OOA_OK && !v.hoa_component_gains);
+    api.frame_release(frame);
+    iamf_scene object;
+    build_iamf(&object);
+    object.frame.required_flags = OOA_FRAME_HOA_COMPONENT_GAIN;
+    object.element.hoa_component_gains = levels;
+    CHECK(api.frame_create(&object.frame, &frame) == OOA_INVALID_ARGUMENT && !frame);
+}
+#endif
+
 #if OOA_ABI_MINOR >= 54
 /* Compare a first-order impulse corrected by the renderer with an ordinary
    HOA input carrying the bilinear impulse response of (s + c/Rref)/(s + c/Rplay). */
@@ -2781,6 +2861,9 @@ int main(int argc, char** argv) {
     test_iamf_motion();
     test_iamf_motion_on_sample_clock_limits();
     test_hoa();
+#if OOA_ABI_MINOR >= 117
+    test_hoa_component_gains();
+#endif
 #if OOA_ABI_MINOR >= 54
     test_hoa_nfc();
 #endif

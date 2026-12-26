@@ -533,15 +533,7 @@ object frame_row(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_frame_
             element["hoa_normalization"] = e.hoa_normalization < std::size(names) ? names[e.hoa_normalization] : "unknown";
             if (e.written_size >= offsetof(ooa_element_view, hoa_nfc_ref_dist) + sizeof(e.hoa_nfc_ref_dist))
                 element["nfc_ref_dist"] = e.hoa_nfc_ref_dist;
-            array components;
-            const auto *data = static_cast<const unsigned char *>(e.hoa_components.data);
-            for (uint32_t j = 0; j < e.hoa_components.count; ++j) {
-                const auto &c = *reinterpret_cast<const ooa_hoa_component *>(data + size_t(j) * e.hoa_components.stride);
-                const auto n = static_cast<int>(c.order);
-                components.emplace_back(object{{"signal_id", e.signal_ids[j]}, {"order", c.order},
-                                               {"degree", c.degree}, {"acn", n * (n + 1) + c.degree}});
-            }
-            element["hoa_components"] = std::move(components);
+            element["hoa_components"] = hoa_components(e);
         }
         if (e.kind != OOA_ADM_DIRECT_SPEAKER) continue;
         auto d = sized<ooa_adm_direct_speaker_view>();

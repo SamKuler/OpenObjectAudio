@@ -365,8 +365,9 @@ FrameError validate_frame(const SceneFrameData& data, const ObjectSmoothing& smo
             for (const auto& c : hoa->components) {
                 const auto magnitude = static_cast<std::uint32_t>(c.degree < 0 ? -std::int64_t{c.degree} : c.degree);
                 if (c.order > 31 || magnitude > c.order || !harmonics.insert({c.order, c.degree}).second ||
-                    (hoa->normalization == HoaNormalization::fuma && c.order > 3))
+                    (hoa->normalization == HoaNormalization::fuma && c.order > 3) || !finite_nonnegative(c.gain))
                     return FrameError::invalid_hoa;
+                if (c.gain != 1. && !element.layout_mixes.empty()) return FrameError::invalid_layout_mix;
             }
             for (const auto& track : hoa->iamf_gains)
                 if (!valid(track, info.start_sample, info.start_sample + info.sample_count))

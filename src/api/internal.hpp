@@ -17,6 +17,7 @@ struct HostElement {
     std::vector<ooa_iamf_gain_track> gain_tracks;
     std::vector<std::vector<ooa_iamf_gain_subblock>> gain_subblocks;
     std::vector<ooa_hoa_component> hoa_components; // An HOA element's, one per signal.
+    std::unique_ptr<double[]> hoa_component_gains; // Allocated only for non-unit HOA gains.
     struct MixData {
         std::vector<ooa_speaker> speakers;
         std::vector<ooa_mix_term> terms;

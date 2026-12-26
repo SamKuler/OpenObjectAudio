@@ -1245,7 +1245,7 @@ struct HoaCalculator {
     std::vector<float> gain;
     using FilterId = std::tuple<ElementId, SignalId, std::uint32_t, std::int32_t, HoaNormalization, double>;
     using History = std::map<FilterId, detail::HoaNfcFilter>;
-    std::vector<float> filtered;
+    std::vector<float> processed;
 
     static double norm(HoaNormalization normalization, std::uint32_t n, std::uint32_t m) {
         const double sn3d = detail::sn3d_factor(n, m);
@@ -1346,23 +1346,25 @@ struct HoaCalculator {
             const auto& c = hoa.components[k];
             const auto& signal = frame.plane(c.signal)->samples;
             auto* filter = filters.empty() ? nullptr : filters[k];
-            if (filter) {
-                // Each IIR runs once per component before the AllRAD mix.
-                // Advance through codec padding with silence so only the
-                // response of earlier valid samples can reach the next block.
-                const auto begin = info.codec_valid.begin.value_or(0);
-                const auto end = info.codec_valid.end.value_or(info.sample_count);
-                filtered.resize(signal.size());
+            const auto* input = &signal;
+            if (filter || c.gain != 1. || !gain.empty()) {
+                // Keep the shared PCM and normalised matrix intact. Feed
+                // the IIR each component's gained input, advancing with
+                // silence during mute and codec padding.
+                const auto begin = filter ? info.codec_valid.begin.value_or(0) : 0;
+                const auto end = filter ? info.codec_valid.end.value_or(info.sample_count) : info.sample_count;
+                processed.resize(signal.size());
                 for (std::size_t n = 0; n < signal.size(); ++n) {
                     double x = 0;
                     if (n >= begin && n < end) {
-                        x = signal[n];
+                        x = signal[n] * c.gain;
                         if (!gain.empty()) x *= gain[n];
                     }
-                    const double y = filter->process(x);
+                    const double y = filter ? filter->process(x) : x;
                     if (!(std::abs(y) <= std::numeric_limits<float>::max())) throw RenderError::numeric_overflow;
-                    filtered[n] = static_cast<float>(y);
+                    processed[n] = static_cast<float>(y);
                 }
+                input = &processed;
             }
             const auto& column = columns.at({c.order, c.degree});
             const auto m = static_cast<std::uint32_t>(std::abs(c.degree));
@@ -1370,12 +1372,7 @@ struct HoaCalculator {
             for (std::size_t ch = 0; ch < channels; ++ch) {
                 const auto coefficient = static_cast<float>(column[ch] * scale * conversion);
                 if (coefficient == 0) continue;
-                auto& plane = out.planes[targets[ch]];
-                if (filter || gain.empty()) {
-                    mix(filter ? filtered : signal, plane, coefficient);
-                } else {
-                    for (std::size_t n = 0; n < signal.size(); ++n) plane[n] += coefficient * (gain[n] * signal[n]);
-                }
+                mix(*input, out.planes[targets[ch]], coefficient);
             }
         }
     }

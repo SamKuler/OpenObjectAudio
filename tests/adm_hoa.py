@@ -38,6 +38,13 @@ def normalized(norm):
     return root
 
 
+def interactive_gain(obj):
+    obj.set("interact", "1")
+    ET.SubElement(obj, "gain").text = "0.5"
+    interaction = ET.SubElement(obj, "audioObjectInteraction", onOffInteract="1", gainInteract="1")
+    ET.SubElement(interaction, "gainInteractionRange", bound="max").text = "0.75"
+
+
 class HoaTests(unittest.TestCase):
     def check_frame(self, frame, metadata, norm="sn3d", *, common=False, nested=False, shared=False):
         slots = range(4) if common else hoa.SLOTS
@@ -102,6 +109,49 @@ class HoaTests(unittest.TestCase):
             norms = {e.id: e.hoa_normalization for e in reader.read().elements}
             self.assertEqual({b.object_path[0][0]: norms[b.element_id] for b in reader.metadata.bindings},
                              {"AO_1001": "sn3d", "AO_1002": "n3d"})
+
+    def test_shared_component_gains(self):
+        if not library.can_read_adm_object_controls():
+            self.skipTest("requires ADM object controls")
+        root = hoa.document(shared=True)
+        first, second = root.findall("audioObject")
+        interactive_gain(first)
+        ET.SubElement(second, "gain").text = "0.25"
+        blocks = list(root.iter("audioBlockFormat"))
+        ET.SubElement(blocks[1], "gain", gainUnit="dB").text = "-6"
+        ET.SubElement(blocks[2], "gain").text = "0"
+        ET.SubElement(blocks[3], "gain").text = "2"
+        levels = (1., 10 ** (-6 / 20), 0., 2.)
+        source = hoa.wave(root)
+        ET.SubElement(first, "mute").text = "1"
+        muted = hoa.wave(root)
+        for data, controls, multiplier in ((source, None, .5), (source, {"gain": 2.}, .75),
+                                           (source, {"mute": True}, 0.), (muted, None, 0.),
+                                           (muted, {"mute": False}, .5)):
+            values = {"AO_1001": controls} if controls else None
+            with self.subTest(controls=controls, multiplier=multiplier), library.adm_reader(
+                    data, object_controls=values) as reader:
+                with reader.read_native() as native:
+                    frame = native.copy()
+                    self.check_frame(frame, reader.metadata, shared=True)
+                    for element, scale in zip(frame.elements, (multiplier, .25)):
+                        for c in element.hoa_components:
+                            self.assertAlmostEqual(c.gain, levels[c.acn] * scale, delta=1e-7)
+                    if library.capabilities()["scene_render"]:
+                        for scene in (frame, native):
+                            with library.renderer("5.1.4", sample_rate=48000) as renderer:
+                                audio = renderer.process(scene)
+                            self.assertEqual((len(audio.planes), audio.sample_count), (len(DECODE), len(hoa.SAMPLES)))
+                            for plane, column in zip(audio.planes, DECODE):
+                                for actual, row in zip(plane, hoa.SAMPLES):
+                                    expected = sum(x * d * g for x, d, g in zip(row, column, levels))
+                                    self.assertAlmostEqual(actual, expected * (multiplier + .25) / 4, delta=1e-6)
+                reader.seek(10)
+                self.assertEqual(reader.read().elements, frame.elements)
+        with self.assertRaises(ooa.Error) as error:
+            library.adm_reader(source, object_controls={"AO_1002": {"gain": .5}})
+        self.assertEqual((error.exception.status_name, error.exception.diagnostic["stage"]),
+                         ("invalid_argument", "binding"))
 
     def test_serial_pcm(self):
         with library.adm_serial_reader(sample_rate=48000, channels=4) as reader:
@@ -315,9 +365,45 @@ class HoaTests(unittest.TestCase):
         self.assertEqual(after_impulse("object"), 0)
         self.assertEqual(after_impulse("uid"), 0)
 
+    def test_component_gain_precedes_live_nfc(self):
+        if not library.can_read_adm_object_controls() or not library.can_render_hoa_nfc():
+            self.skipTest("requires ADM controls and NFC")
+        # The bilinear first-order response (s+c/Rref)/(s+c/Rplay) carries
+        # the last Y impulse across mute. New samples in the muted frame
+        # must not enter the filter or appear when the input is restored.
+        ref, play = .5, 2.
+        a, b = (343 / (2 * 48000 * distance) for distance in (ref, play))
+        previous = response = 0.
+        controls = {"AO_1001": {"gain": .25}}
+        with library.adm_serial_reader(sample_rate=48000, channels=4, object_controls=controls) as reader, \
+                library.renderer("5.1.4", sample_rate=48000, hoa_playback_distance_m=play) as renderer:
+            for index, gain in enumerate((.25, 0., .5)):
+                xml = hoa.timed_frame(index, "total")
+                interactive_gain(xml.find(".//audioObject"))
+                ET.SubElement(xml.find(".//audioPackFormat"), "nfcRefDist").text = str(ref)
+                ET.SubElement(xml.findall(".//audioBlockFormat")[1], "gain").text = "0.5"
+                reader.push(ET.tostring(xml))
+                if index < 2:
+                    reader.set_object_controls({"AO_1001": {"mute": True}} if not index else {})
+                signal = [.5 if index == 1 else 0.] * len(hoa.SAMPLES)
+                if index == 0:
+                    signal[-1] = 1.
+                if index == 2:
+                    signal[0] = -.25
+                pcm = array("f", (v if k == 1 else 0. for v in signal for k in hoa.TRACKS))
+                with reader.read_native(pcm) as native:
+                    audio = renderer.process(native if index != 1 else native.copy())
+                for n, value in enumerate(signal):
+                    x = value * gain * .5
+                    response = ((1 + a) * x + (a - 1) * previous + (1 - b) * response) / (1 + b)
+                    previous = x
+                    for plane, column in zip(audio.planes, DECODE):
+                        self.assertAlmostEqual(plane[n], response * column[1], delta=1e-7)
+
     def test_parameters(self):
         for path, name, value in ((".//audioBlockFormat", "screenRef", "1"),
-                                  (".//audioBlockFormat", "normalization", "N3D"), ("audioObject", "gain", "0.5")):
+                                  (".//audioBlockFormat", "normalization", "N3D"),
+                                  (".//audioBlockFormat", "gain", "-0.5")):
             root = hoa.document()
             ET.SubElement(root.find(path), name).text = value
             with self.subTest(name=name):

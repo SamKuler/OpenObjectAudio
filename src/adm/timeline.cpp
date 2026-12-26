@@ -637,8 +637,11 @@ HoaScene read_hoa_scene(const BoundPresentation& bound, const std::vector<Channe
         if (block.begin != interval.begin || block.end != interval.end)
             ctx.fail(Kind::unsupported, "rtime/duration", "HOA components have different block intervals");
         const auto& target = std::get<HoaTarget>(block.target);
-        if (target.gain * item.gain != 1.0)
-            ctx.fail(Kind::unsupported, "gain", "HOA requires unit effective gain per component");
+        // BS.2076-3 section 12. A shared PCM track may have distinct
+        // object gains in different instances of the same HOA pack.
+        const double gain = target.gain * item.gain;
+        if (!std::isfinite(gain))
+            ctx.fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
         const auto normalization = hoa_normalization(*item.hoa, target, ctx);
         const auto& pack_radius = item.hoa->nfc_ref_dist;
         if (pack_radius && target.nfc_ref_dist && pack_radius != target.nfc_ref_dist)
@@ -659,7 +662,7 @@ HoaScene read_hoa_scene(const BoundPresentation& bound, const std::vector<Channe
         if (harmonics.test(acn))
             ctx.fail(Kind::invalid, "order/degree", "duplicate harmonic in one HOA pack instance");
         harmonics.set(acn);
-        scene.components.push_back({item.signal, target.order, target.degree});
+        scene.components.push_back({item.signal, target.order, target.degree, gain});
     }
     return scene;
 }

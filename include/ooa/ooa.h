@@ -552,6 +552,10 @@ typedef struct {
     /* ABI 1.54. HOA production reference radius (metres), zero when absent.
        Nonzero requires a view that includes this field. */
     double hoa_nfc_ref_dist;
+    /* ABI 1.117. Linear amplitudes in signal_ids order, valid while the
+       frame lives. NULL for unity throughout. A non-NULL array has
+       signal_count entries and requires a view through this field. */
+    const double* hoa_component_gains;
 } ooa_element_view;
 /* PHYSICAL_LINEAR uses Cartesian x right, y front, z up; ADM_POLAR uses
    azimuth in degrees (left positive), elevation in degrees, and distance;
@@ -847,6 +851,11 @@ typedef struct {
     /* ABI 1.54. Finite nonnegative radius in metres. A positive radius
        requires OOA_FRAME_HOA_NFC in ooa_frame_desc.required_flags. */
     double hoa_nfc_ref_dist;
+    /* ABI 1.117. NULL means unity. Otherwise supply signal_count finite,
+       nonnegative linear amplitudes in signal_ids order, borrowed during
+       frame_create. Zero mutes the component input. Applied before NFC and
+       HOA decoding. Requires OOA_FRAME_HOA_COMPONENT_GAIN. */
+    const double* hoa_component_gains;
 } ooa_element_desc;
 /* Capability queries for OOA_CAP_DTS_UHD_OBJECTS, OOA_CAP_SCENE_RENDER
    and OOA_CAP_SCENE_BINAURAL accept OOA_FRAME_GAIN_SMOOTHING,
@@ -999,6 +1008,10 @@ enum {
 /* Set in frame_create when a Cartesian DirectSpeakers descriptor carries
    axis bounds or a screenEdgeLock. Older libraries reject this flag. */
 #define OOA_FRAME_ADM_CARTESIAN_DIRECT 128u
+/* ABI 1.117. Scoped to frame_create. Check abi_minor >= 117 and the
+   desired scene rendering capability. Supply all HOA descriptors through
+   hoa_component_gains. Non-unit gains cannot be combined with layout_mixes. */
+#define OOA_FRAME_HOA_COMPONENT_GAIN 512u
 typedef struct {
     uint32_t struct_size, required_flags;
     uint64_t epoch;

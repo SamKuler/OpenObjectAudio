@@ -145,7 +145,8 @@ class PointGeometryStruct(C.Structure):
 ELEMENT_TAIL_FIELDS = [("point_controls", C.POINTER(PointControlsStruct))]
 if C.sizeof(P) == 4:
     ELEMENT_TAIL_FIELDS.append(("reserved_after_controls", U32))
-ELEMENT_TAIL_FIELDS.extend([("point_geometry", C.POINTER(PointGeometryStruct)), ("hoa_nfc_ref_dist", F64)])
+ELEMENT_TAIL_FIELDS.extend([("point_geometry", C.POINTER(PointGeometryStruct)), ("hoa_nfc_ref_dist", F64),
+                            ("hoa_component_gains", C.POINTER(F64))])
 
 
 class ElementView(C.Structure):
@@ -305,6 +306,7 @@ class HoaComponent:
     """The real spherical harmonic of one HOA signal: order n and degree m, |m| <= n."""
     order: int
     degree: int
+    gain: float = 1.0  # Linear amplitude applied to this component before NFC and decoding.
 
     @property
     def acn(self) -> int:
@@ -687,9 +689,11 @@ def copy_frame(library, frame) -> SceneFrame:
                               bool(e.lfe_bypass), e.joc_row)
         components, normalization = (), None
         if kind == "hoa":
-            components = tuple(HoaComponent(c.order, c.degree) for c in (
-                HoaComponentStruct.from_address(e.hoa_components.data + n * e.hoa_components.stride)
-                for n in range(e.hoa_components.count)))
+            gains = e.hoa_component_gains if _has_field(e, "hoa_component_gains") else None
+            rows = (HoaComponentStruct.from_address(e.hoa_components.data + n * e.hoa_components.stride)
+                    for n in range(e.hoa_components.count))
+            components = tuple(HoaComponent(c.order, c.degree, gains[n] if gains else 1.0)
+                               for n, c in enumerate(rows))
             normalization = HOA_NORMALIZATIONS[e.hoa_normalization]
         elements.append(Element(e.element_id, kind, tuple(e.signal_ids[n] for n in range(e.signal_count)),
                                 speakers, direct, bool(e.surround_side_pair), slot, _iamf_gains(e.iamf_gains),

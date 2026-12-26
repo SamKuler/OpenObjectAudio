@@ -20,6 +20,7 @@ json::value valid_range(ooa_range);
 json::value slot(const ooa_slot &);
 json::object ear(uint32_t channel);
 json::array speaker_list(ooa_array);
+json::array hoa_components(const ooa_element_view &);
 std::string hex_bytes(const uint8_t *bytes, uint64_t count);
 json::object configuration(const ooa_stream_config &, uint64_t accepted_epoch);
 json::object frame_metadata(const ooa_api_v1 &, const ooa_frame *, const ooa_frame_info &,

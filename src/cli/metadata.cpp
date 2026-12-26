@@ -54,6 +54,20 @@ array speaker_list(ooa_array list) {
         result.push_back(speaker(array_entry<ooa_speaker>(list, i)));
     return result;
 }
+array hoa_components(const ooa_element_view &e) {
+    const bool gains = e.written_size >= offsetof(ooa_element_view, hoa_component_gains) + sizeof(e.hoa_component_gains)
+                       && e.hoa_component_gains;
+    array result;
+    for (uint32_t i = 0; i < e.hoa_components.count; ++i) {
+        const auto &c = array_entry<ooa_hoa_component>(e.hoa_components, i);
+        const auto n = static_cast<int>(c.order);
+        object row{{"signal_id", e.signal_ids[i]}, {"order", c.order},
+                   {"degree", c.degree}, {"acn", n * (n + 1) + c.degree}};
+        if (gains) row["gain"] = e.hoa_component_gains[i];
+        result.emplace_back(std::move(row));
+    }
+    return result;
+}
 value slot(const ooa_slot &s) {
     return object{{"kind", s.kind},
                   {"bed_instance", s.bed_instance},
@@ -227,14 +241,7 @@ object frame_metadata(const ooa_api_v1 &api, const ooa_frame *frame, const ooa_f
             static constexpr const char *names[] = {"n3d", "sn3d", "fuma"};
             auto &element = elements.back().as_object();
             element["hoa_normalization"] = e.hoa_normalization < std::size(names) ? names[e.hoa_normalization] : "unknown";
-            array components;
-            for (uint32_t j = 0; j < e.hoa_components.count; ++j) {
-                const auto &c = array_entry<ooa_hoa_component>(e.hoa_components, j);
-                const auto n = static_cast<int>(c.order);
-                components.emplace_back(object{{"signal_id", e.signal_ids[j]}, {"order", c.order},
-                                               {"degree", c.degree}, {"acn", n * (n + 1) + c.degree}});
-            }
-            element["hoa_components"] = std::move(components);
+            element["hoa_components"] = hoa_components(e);
         }
         if (e.written_size >= offsetof(ooa_element_view, gain_smoothing) + sizeof(e.gain_smoothing) &&
             e.gain_smoothing != 0.0)

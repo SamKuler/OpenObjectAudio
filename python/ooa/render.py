@@ -34,6 +34,7 @@ POLAR_PROFILE = "ooa-polar-v1"
 FRAME_GAIN_SMOOTHING = 1
 FRAME_POINT_GEOMETRY = 4
 FRAME_HOA_NFC = 8
+FRAME_HOA_COMPONENT_GAIN = 512
 FRAME_ADM_CARTESIAN_DIRECT = 128
 FRAME_RESET_GAIN_HISTORY = 16777216
 FRAME_POINT_CONTROLS = 2147483648
@@ -371,7 +372,7 @@ def _point_geometry(geometry: PointGeometry, keep: list) -> PointGeometryStruct:
     return result
 
 
-def _hoa_distance(name: str, value: float) -> float:
+def _hoa_nonnegative(name: str, value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a number")
     if not 0 <= value <= sys.float_info.max:
@@ -410,7 +411,7 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                            unsigned("element_id", element.id, 64),
                            C.cast(ids, C.POINTER(U64)), len(element.signal_ids))
         desc.surround_side_pair = int(element.surround_side_pair)
-        desc.hoa_nfc_ref_dist = _hoa_distance("hoa_nfc_ref_dist", element.hoa_nfc_ref_dist)
+        desc.hoa_nfc_ref_dist = _hoa_nonnegative("hoa_nfc_ref_dist", element.hoa_nfc_ref_dist)
         if desc.hoa_nfc_ref_dist:
             if element.kind != "hoa":
                 raise ValueError("hoa_nfc_ref_dist requires an HOA element")
@@ -482,6 +483,14 @@ def create_native(library, frame: SceneFrame) -> NativeFrame:
                 order = unsigned("HOA order", c.order, 32)
                 components[n] = HoaComponentStruct(C.sizeof(HoaComponentStruct), order,
                                                    signed("HOA degree", c.degree, 32), 0)
+            gains = [_hoa_nonnegative("HOA component gain", c.gain) for c in element.hoa_components]
+            if any(gain != 1.0 for gain in gains):
+                if library.abi < (1, 117):
+                    raise CapabilityError("hoa_component_gain")
+                required_flags |= FRAME_HOA_COMPONENT_GAIN
+                levels = (F64 * len(gains))(*gains)
+                keep.append(levels)
+                desc.hoa_component_gains = levels
             keep.append(components)
             desc.hoa_components = Array(C.cast(components, P), len(element.hoa_components),
                                         C.sizeof(HoaComponentStruct))
@@ -733,7 +742,7 @@ class Renderer:
             if not library.can_render_dts_uhd_playback(scene_feature):
                 raise CapabilityError("dts_uhd_playback_binaural" if binaural else "dts_uhd_playback")
             config.required_flags = RENDER_DTS_UHD_V1
-        config.hoa_playback_distance_m = _hoa_distance("hoa_playback_distance_m", hoa_playback_distance_m)
+        config.hoa_playback_distance_m = _hoa_nonnegative("hoa_playback_distance_m", hoa_playback_distance_m)
         if config.hoa_playback_distance_m:
             if profile != "scene":
                 raise ValueError("hoa_playback_distance_m requires profile scene")
