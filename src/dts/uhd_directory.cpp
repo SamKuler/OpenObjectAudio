@@ -98,22 +98,35 @@ std::string_view read_pbr(BitReader& bits, DtsUhdPbr& pbr) {
 
 } // namespace
 
-dts::UhdFramer::Extent dts::UhdFramer::inspect_extent(Bytes bytes) const {
+bool dts::UhdExtent::valid_metadata(Bytes bytes) noexcept {
+    while (checked < metadata.size()) {
+        const auto [offset, size] = metadata[checked];
+        if (bytes.size() < offset + size) break;
+        if (!valid_crc(bytes.subspan(offset, size))) return false;
+        ++checked;
+    }
+    return true;
+}
+
+dts::UhdExtent dts::UhdFramer::inspect_extent(Bytes bytes) const {
     BitReader bits(bytes);
     const auto ftoc = read_ftoc(bytes, bits, mix_, mix_.has_value());
     if (!ftoc.error.empty() || ftoc.required) return {ftoc.error, ftoc.required};
-    const auto measure = [&](auto probe, unsigned ticks) {
-        const auto r = probe.probe_frame(bytes.first(ftoc.size));
-        return Extent{r.error, 0, r.required_bytes ? r.required_bytes : r.consumed_bytes, ticks};
-    };
+    const auto directory = bytes.first(ftoc.size);
     // The full-channel probe accepts exactly one 1024-sample ACE
     // frame at the base rate (§9.4.1). General mixes signal their own
     // duration at each sync, even when the waveform rate stays fixed.
-    if (ftoc.mix == UhdMix::full_channel) return measure(ace_, 1024);
-    if (!ftoc.sync) return measure(general_, 0);
-    DtsUhdDirectory timing;
-    if (const auto error = sync_fields(bits, timing); !error.empty()) return {error};
-    return measure(DtsUhdDirectoryProbe{}, timing.frame_duration);
+    if (ftoc.mix == UhdMix::full_channel) {
+        auto probe = ace_;
+        const auto r = probe.probe_frame(directory);
+        return {r.error, 0, r.required_bytes ? r.required_bytes : r.consumed_bytes, 1024};
+    }
+    auto probe = ftoc.sync ? DtsUhdDirectoryProbe{} : general_;
+    UhdExtent extent;
+    const auto r = probe.inspect(directory, false, &extent);
+    extent.error = r.error;
+    extent.frame_bytes = r.required_bytes ? r.required_bytes : r.consumed_bytes;
+    return extent;
 }
 
 // Physical payloads run ahead of the audio clock. The current directory
@@ -171,6 +184,11 @@ std::string_view DtsUhdDirectoryProbe::PbrBuffer::supply(DtsUhdDirectory& frame,
 }
 
 DtsUhdDirectoryResult DtsUhdDirectoryProbe::probe_frame(Bytes bytes, bool at_end) {
+    return inspect(bytes, at_end, nullptr);
+}
+
+DtsUhdDirectoryResult DtsUhdDirectoryProbe::inspect(Bytes bytes, bool at_end, dts::UhdExtent* extent,
+                                                    std::size_t verified_prefix) {
     const auto invalid = [&](std::string_view error) {
         reset();
         return DtsUhdDirectoryResult{Status::error, 0, 0, error};
@@ -205,6 +223,7 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::probe_frame(Bytes bytes, bool at_end
     }
     if (auto error = read_presentations(bits, frame); !error.empty()) return invalid(error);
     frame.samples = frame.frame_duration * (frame.sample_rate / frame.clock_rate);
+    if (extent) extent->ticks = frame.frame_duration;
 
     // Table 6-20. Both lists have up to 255 entries of at most 65535 bytes.
     // Finish counting the whole frame even if the supplied prefix ends early.
@@ -217,16 +236,18 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::probe_frame(Bytes bytes, bool at_end
     const auto md_count = variable(bits, {2, 4, 6, 8});
     if (!md_count) return invalid(short_ftoc);
     if (*md_count > 255) return invalid("invalid_dts_uhd_metadata_count");
-    frame.metadata.reserve(*md_count);
+    if (!extent) frame.metadata.reserve(*md_count);
     for (unsigned n = 0; n < *md_count; ++n) {
         const auto size = variable(bits, {6, 9, 12, 15});
         std::uint64_t crc;
         if (!size || !bits.read(1, crc)) return invalid(short_ftoc);
         const unsigned trailer = crc ? 2 : 0;
         if (*size <= trailer || *size > 32767) return invalid("invalid_dts_uhd_metadata_size");
+        if (extent && crc) extent->metadata.push_back({frame.frame_bytes, *size});
         const auto data = payload(*size);
         if (data.empty()) continue;
-        if (crc && !dts::valid_crc(data)) return invalid("dts_uhd_metadata_crc");
+        if (crc && frame.frame_bytes > verified_prefix && !dts::valid_crc(data))
+            return invalid("dts_uhd_metadata_crc");
         frame.metadata.push_back({data.first(*size - trailer), crc != 0});
     }
 

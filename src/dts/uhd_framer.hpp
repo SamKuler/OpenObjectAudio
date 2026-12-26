@@ -16,24 +16,35 @@ struct UhdUnit {
     bool sync{}, full_channel{};
 };
 
+struct UhdExtent {
+    std::string_view error{};
+    std::size_t required{}, frame_bytes{};
+    unsigned ticks{};
+
+    // Use AU offsets so checks survive fragment boundaries and buffer growth.
+    struct MetadataCrc { std::size_t offset, size; };
+    std::vector<MetadataCrc> metadata{};
+    std::size_t checked{};
+    bool valid_metadata(std::span<const std::uint8_t> bytes) noexcept;
+    std::size_t verified_prefix() const noexcept {
+        if (!checked) return 0;
+        const auto [offset, size] = metadata[checked - 1];
+        return offset + size;
+    }
+};
+
 class UhdFramer {
     std::optional<UhdMix> mix_;
     DtsUhdProbe ace_;
     DtsUhdDirectoryProbe general_;
 
 public:
-    struct Extent {
-        std::string_view error{};
-        std::size_t required{}, frame_bytes{};
-        unsigned ticks{}; // A general-mix prediction inherits its duration (zero here).
-    };
-
     // Probe only the directory. Its need_more result gives the physical
     // extent, including the transmitted PBR contribution. A header-only
     // frame can complete here, so keep prediction and buffer state private.
-    Extent inspect_extent(std::span<const std::uint8_t> bytes) const;
+    UhdExtent inspect_extent(std::span<const std::uint8_t> bytes) const;
 
-    UhdUnit probe(std::span<const std::uint8_t> bytes, bool end) {
+    UhdUnit probe(std::span<const std::uint8_t> bytes, bool end, const UhdExtent* prefix = nullptr) {
         if (!mix_) {
             BitReader bits(bytes);
             const auto first = read_ftoc(bytes, bits, {}, false);
@@ -46,7 +57,7 @@ public:
             const auto& f = r.frame;
             return {r.error, r.consumed_bytes, f.sample_rate, f.samples, f.sample_rate, f.sync_frame, true};
         }
-        const auto r = general_.probe_frame(bytes, end);
+        const auto r = general_.inspect(bytes, end, nullptr, prefix ? prefix->verified_prefix() : 0);
         const auto& f = r.frame;
         return {r.error, r.consumed_bytes, f.clock_rate, f.frame_duration, f.sample_rate, f.sync_frame, false};
     }

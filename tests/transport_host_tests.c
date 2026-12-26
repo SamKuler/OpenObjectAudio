@@ -823,7 +823,64 @@ static void sync_uhd(const uint8_t* wire) {
     api.destroy_receiver(h);
 }
 
+static void metadata_across_bursts(int fefe) {
+    /* General mix at 48 kHz, 1024 ticks. Two four-byte metadata chunks
+       precede opaque audio. The prediction omits CRC on the first chunk.
+       The second CRC (c7 24) spans two equal-sized fragments in both AUs. */
+    const uint8_t sync[44] = {
+        0x40,0x41,0x1b,0xf2,0x39,0x00,0x30,0x14,0x12,0x12,0x41,0x05,0x40,0x9e,0x53,
+        1,2,0x0e,0x7c,3,0x7f,0xc7,0x24};
+    const uint8_t pred[38] = {
+        0x71,0xc4,0x42,0xe8,0x2d,0x04,0x04,0x90,0x04,0x80,0xc2,0x88,
+        1,2,3,4,3,0x7f,0xc7,0x24};
+    enum { period = 8192 };
+    uint8_t wire[2 * period];
+    ooa_transport* sender;
+    ooa_transport_receiver* receiver;
+    CHECK((fefe ? api.create_dts_uhd_fefe : api.create_dts_uhd)(2, 2, 4, &sender) == OOA_TRANSPORT_OK);
+    CHECK(api.create_dts_receiver(&receiver) == OOA_TRANSPORT_OK);
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint8_t* data = i ? pred : sync;
+        const uint32_t size = i ? sizeof(pred) : sizeof(sync);
+        ooa_transport_sequence seq;
+        ooa_transport_access_unit out;
+        CHECK(api.push_sequence(sender, data, size, &seq) == OOA_TRANSPORT_OK && seq.burst_count == 2);
+        for (unsigned b = 0; b < 2; ++b) {
+            CHECK(seq.bursts[b].byte_count == period);
+            memcpy(wire + b * period, seq.bursts[b].bytes, period);
+        }
+        /* First payload word of burst 1. MBControl shares it in raw mode. */
+        const unsigned word = period + 8 + (fefe ? 12 : 0);
+        const unsigned end = word + 2;
+        const unsigned crc = word + (fefe ? 1 : 0);
+        if (i == 0) {
+            /* When both periods arrive together, the first CRC is checked
+               in the prefix and the second only at final AU validation. */
+            wire[crc] ^= 1;
+            CHECK(api.receive_dts(receiver, wire, sizeof(wire), &out) == OOA_TRANSPORT_REJECTED);
+            CHECK(!out.byte_offset && !out.byte_count && !out.bytes);
+            CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+            wire[crc] ^= 1;
+        }
+        if (i == 2) wire[crc] ^= 1;
+        CHECK(api.receive_dts(receiver, wire, end - 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+        const ooa_transport_status status = api.receive_dts(receiver, wire + end - 1, 1, &out);
+        CHECK(out.consumed_bytes == 1 && !out.byte_count && !out.bytes);
+        if (i == 2) {
+            CHECK(status == OOA_TRANSPORT_REJECTED && out.byte_offset == i * sizeof(wire));
+        } else {
+            CHECK(status == OOA_TRANSPORT_NEED_INPUT);
+            CHECK(api.receive_dts(receiver, wire + end, sizeof(wire) - end, &out) == OOA_TRANSPORT_OK);
+            CHECK(out.byte_offset == i * sizeof(wire) && out.first_carrier_frame == i * 4096);
+            CHECK(out.byte_count == size && !memcmp(out.bytes, data, size));
+        }
+    }
+    api.destroy_receiver(receiver);
+    api.destroy(sender);
+}
+
 static void uhd(int fefe) {
+    metadata_across_bursts(fefe);
     const uint8_t next[17] = {0x71,0xc4,0x42,0xe8,0x14,0x0b};
     ooa_transport* handle;
     ooa_transport_result old;

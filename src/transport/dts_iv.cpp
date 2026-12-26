@@ -65,7 +65,7 @@ void DtsIvReader::unpack(DtsIvHeader& header, Bytes wire, unsigned start, unsign
         pos = start;
         if (!pending()) {
             au_.clear();
-            frame_bytes_ = 0;
+            extent_ = {};
             prefix_required_ = 4; // Core, ExSS and FTOC sync words.
         }
     }
@@ -204,22 +204,21 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     };
     if (wire.size() < header.period_bytes || next_ + 1 < count) {
         if (prefix_required_ && au_.size() >= prefix_required_) {
-            const auto extent = framer_.inspect_extent(au_);
-            if (!extent.error.empty()) return {extent.error, true};
-            prefix_required_ = extent.required;
-            frame_bytes_ = extent.frame_bytes;
-            if (frame_bytes_) {
-                const auto duration = extent.ticks ? extent.ticks * 4 : frames;
-                if (const auto error = check_duration(duration); !error.empty()) return {error, true};
+            extent_ = framer_.inspect_extent(au_);
+            if (!extent_.error.empty()) return {extent_.error, true};
+            prefix_required_ = extent_.required;
+            if (extent_.frame_bytes) {
+                if (const auto error = check_duration(extent_.ticks * 4); !error.empty()) return {error, true};
             }
         }
+        if (!extent_.valid_metadata(au_)) return {"dts_uhd_metadata_crc", true};
         // Pd fixes this fragment's end before its last byte arrives.
         // Each remaining burst carries at least one compressed byte.
         const auto declared = au_.size() + (pd - header.payload_pos);
         const auto remaining = count - next_ - 1;
         const auto capacity = header.period_bytes - detail::iec61937_overhead - (chunked ? 12 : 1);
-        if ((frame_bytes_ && declared + remaining > frame_bytes_) ||
-            declared + remaining * capacity < std::max(frame_bytes_, prefix_required_))
+        if ((extent_.frame_bytes && declared + remaining > extent_.frame_bytes) ||
+            declared + remaining * capacity < std::max(extent_.frame_bytes, prefix_required_))
             return {"DTS-UHD fragment lengths disagree with FTOC", true};
     }
     if (wire.size() < header.period_bytes) return {};
@@ -233,7 +232,9 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     previous_size_ = pd;
     if (++next_ != bursts) return {};
 
-    const auto frame = framer_.probe(au_, true);
+    // unpack() only appends to this AU. Reuse CRCs checked on its earlier
+    // fragments and validate any remaining chunks with the final period.
+    const auto frame = framer_.probe(au_, true, &extent_);
     if (!frame.error.empty()) return {frame.error, true};
     if (frame.consumed_bytes != au_.size()) return {"multiple AUs in DTS-UHD sequence", true};
     frames = frame.ticks * 4;

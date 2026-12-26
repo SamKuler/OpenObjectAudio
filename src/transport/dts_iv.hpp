@@ -57,7 +57,8 @@ private:
     unsigned xll_active_{}, xll_ready_{};
     std::string_view check_xll(DtsAccessUnitResult& parsed, bool resync);
     std::vector<std::uint8_t> au_;
-    std::size_t prefix_required_{}, frame_bytes_{};
+    std::size_t prefix_required_{};
+    dts::UhdExtent extent_;
     void unpack(DtsIvHeader& header, Bytes wire, unsigned start, unsigned end);
     unsigned next_{}, first_size_{}, previous_size_{}, period_bytes_{};
     Result read_hd(DtsIvHeader& header, Bytes wire, bool resync);

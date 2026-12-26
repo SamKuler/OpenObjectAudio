@@ -10,6 +10,8 @@
 
 namespace ooa {
 
+namespace dts { class UhdFramer; struct UhdExtent; }
+
 struct DtsUhdMetadataChunk {
     std::span<const std::uint8_t> bytes{}; // Starts at the chunk ID, excludes any verified CRC.
     bool crc_present{};
@@ -74,6 +76,10 @@ public:
     void reset() noexcept { *this = {}; }
 
 private:
+    friend class dts::UhdFramer;
+    DtsUhdDirectoryResult inspect(std::span<const std::uint8_t>, bool at_end,
+                                  dts::UhdExtent* extent, std::size_t verified_prefix = 0);
+
     struct PbrBuffer {
         std::vector<std::uint8_t> bytes;
         std::size_t partial{}; // First incomplete XLL header or frame.
