@@ -1477,9 +1477,18 @@ ooa tracks input.wav
 ooa inspect dual.wav --adm-xml sxml
 ooa inspect input.wav --programme APR_1001 --output report.jsonl
 ooa render input.wav --programme APR_1001 --target 5.1 --output rendered.wav
+ooa inspect input.wav --programme APR_1001 --adm-control AO_1001:gain=0.5
+ooa render input.wav --programme APR_1001 --adm-control AO_1001:gain=0.5 \
+    --adm-control AO_1001:azimuth=-15 --target 5.1 --output adjusted.wav
 ```
 
 `--programme` 对 ADM 输入是 `audioProgrammeID`，缺省时读取器选择数值最小的节目，没有节目时读取根对象。`--stream`、`--presentation`、`decode`、`--base` 与 `--native-profile` 只适用于其他格式，对 ADM 输入报参数错误。
+
+ABI 1.117 起，`ooa capabilities` 的 `adm_object_controls` 为 `true` 时，`inspect` 和 `render` 接受 `--adm-control audioObjectID:字段=数值`。先用 `inspect` 查看所选节目和互补对象中的 `binding.object_path`。按路径节点的 `id` 指定对象，每个对象的每个字段可设置一次。上例将对象的线性增益设为 0.5，渲染时还将方位角偏移设为 −15°。
+
+- `gain` 为非负线性增益，`mute` 取 0 或 1。位置偏移采用对象的坐标系，极坐标使用以度为单位的 `azimuth`、`elevation` 和归一化的 `distance`，笛卡尔坐标使用 `X`、`Y`、`Z`。
+- 路径节点的 `parameters` 按当前交互权限列出字段。每项包含替换对象初值并按范围裁剪后的 `value`、下限 `minimum` 和上限 `maximum`，无界端为 `null`。位置偏移仍须匹配对象块的坐标系。没有可调字段的节点省略 `parameters`。
+- 静态 ADM 的每项请求须由所选呈现授权。SXML 文件的每项请求须至少在一个快照中获准，并且仅在获准的快照中生效。绑定变化时，`frame` 行用 `serial_document` 标识当前文档，并在 `object_bindings` 或矩阵的 `matrix_bindings` 中列出变更的绑定。权限不足或库版本过旧时，显式控制请求会报错退出。
 
 容器与 ADM 文档解析成功后即可列出目录。所有呈现均不可读时，`programmes` 仍报告各呈现的诊断，`tracks` 仍列出物理 PCM 轨，绑定数组为空。容器或文档解析失败时，目录命令报错退出。
 

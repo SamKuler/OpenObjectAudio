@@ -1388,43 +1388,48 @@ class Library:
 
     def adm_reader(self, source, *, programme: str | None = None, epoch: int = 0, complementary_objects=(),
                    xml_carrier: str | None = None, transport_id: str | None = None,
-                   matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False):
+                   matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False,
+                   object_controls: Mapping[str, Mapping[str, float | bool]] | None = None):
         """Opens an ADM/BW64 source (a path, a bytes-like object or a seekable binary
         file). ABI 1.51 accepts xml_carrier="axml", "bxml" or "sxml" to select a
         specific metadata chunk. ABI 1.52 accepts transport_id to select an SXML
         mapping. ABI 1.58 accepts matrix_variables={} for half-turn phase shifts
         or a mapping of names to values. ABI 1.59 adds matrix_fir=True for
-        approximate phase shifts. See ooa.adm.AdmReader for units."""
+        approximate phase shifts. ABI 1.117 adds object_controls keyed by
+        audioObjectID. See ooa.adm.AdmReader for units."""
         from .adm import AdmReader
         return AdmReader(self, source, programme=programme, epoch=epoch, complementary_objects=complementary_objects,
                          xml_carrier=xml_carrier, transport_id=transport_id, matrix_variables=matrix_variables,
-                         matrix_fir=matrix_fir)
+                         matrix_fir=matrix_fir, object_controls=object_controls)
 
     def adm_multi_reader(self, sources: Mapping[str, object], *, programme: str | None = None,
                          epoch: int = 0, complementary_objects=(),
-                         matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False):
+                         matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False,
+                         object_controls: Mapping[str, Mapping[str, float | bool]] | None = None):
         """Open synchronised WAVE sources keyed by transport ID (ABI 1.53).
         The first source supplies SXML. Mapping order defines the global track numbers.
         matrix_variables (ABI 1.58) and matrix_fir (ABI 1.59) apply to the shared
-        matrix across all sources. See ooa.adm.AdmReader."""
+        matrix across all sources. object_controls follows adm_reader() (ABI 1.117)."""
         from .adm import AdmReader
         return AdmReader(self, sources, programme=programme, epoch=epoch,
                          complementary_objects=complementary_objects, matrix_variables=matrix_variables,
-                         matrix_fir=matrix_fir, _multi=True)
+                         matrix_fir=matrix_fir, object_controls=object_controls, _multi=True)
 
     def adm_serial_reader(self, *, sample_rate: int, channels: int | None = None, programme: str | None = None,
                           transport_id: str | None = None, epoch: int = 0, transports: Mapping[str, int] | None = None,
                           matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False,
-                          matrix_max_delay_samples: int = 0):
+                          matrix_max_delay_samples: int = 0,
+                          object_controls: Mapping[str, Mapping[str, float | bool]] | None = None):
         """Read S-ADM frames with separate interleaved float32 PCM (ABI 1.50).
         For synchronised inputs pass transports={id: channels, ...} and use read_multi() (ABI 1.53).
         matrix_variables applies to all pushed documents (ABI 1.58). With matrix_fir=True,
-        use write() or write_multi(), pull() and finish() (ABI 1.60). See ooa.adm.AdmSerialReader."""
+        use write() or write_multi(), pull() and finish() (ABI 1.60). object_controls
+        follows adm_reader() and applies per snapshot (ABI 1.117)."""
         from .adm import AdmSerialReader
         return AdmSerialReader(self, sample_rate=sample_rate, channels=channels, programme=programme,
                                transport_id=transport_id, epoch=epoch, transports=transports,
                                matrix_variables=matrix_variables, matrix_fir=matrix_fir,
-                               matrix_max_delay_samples=matrix_max_delay_samples)
+                               matrix_max_delay_samples=matrix_max_delay_samples, object_controls=object_controls)
 
 
 def _decoder_diagnostic(library: Library, operation: str, handle) -> dict:

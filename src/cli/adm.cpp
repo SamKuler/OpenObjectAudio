@@ -6,6 +6,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <fstream>
 #include <iostream>
@@ -37,6 +38,9 @@ bool has_adm_matrix_dynamic(const ooa_api_v1 &api) {
     return api.abi_minor >= 57 && has_adm_matrix_timing(api) &&
            api.written_size >= offsetof(ooa_api_v1, adm_matrix_bus_block) + sizeof(api.adm_matrix_bus_block) &&
            api.adm_matrix_bus && api.adm_matrix_bus_term && api.adm_matrix_bus_block;
+}
+bool has_adm_object_controls(const ooa_api_v1 &api) {
+    return api.abi_minor >= 117 && supports(api, OOA_CAP_ADM_READ, OOA_ADM_OBJECT_CONTROLS);
 }
 
 namespace {
@@ -171,6 +175,15 @@ class Reader {
                 variables.push_back({name.c_str(), value.c_str()});
             config.matrix_variables = variables.data();
             config.matrix_variable_count = static_cast<uint32_t>(variables.size());
+        }
+        std::vector<ooa_adm_object_control> controls;
+        if (!request.object_controls.empty()) {
+            controls.reserve(request.object_controls.size());
+            for (const auto &[key, value] : request.object_controls)
+                controls.push_back({key.first.c_str(), key.second, value});
+            config.required_flags |= OOA_ADM_OBJECT_CONTROLS;
+            config.object_controls = controls.data();
+            config.object_control_count = static_cast<uint32_t>(controls.size());
         }
         diagnostic_ = sized<ooa_adm_diagnostic>();
         ooa_adm_reader *reader = nullptr;
@@ -331,9 +344,22 @@ Binding binding(const ooa_api_v1 &api, const ooa_adm_metadata *m, uint64_t i, bo
     for (uint64_t j = 0; j < b.object_path_count; ++j) {
         auto p = sized<ooa_adm_path_view>();
         require(api.adm_binding_path(m, i, OOA_ADM_OBJECT_PATH, j, &p), "adm_binding_path");
-        objects.push_back(object{{"id", p.id},
-                                 {"occurrence", p.occurrence},
-                                 {"alternative_value_set", text(p.alternative_value_set)}});
+        object entry{{"id", p.id},
+                     {"occurrence", p.occurrence},
+                     {"alternative_value_set", text(p.alternative_value_set)}};
+        if (p.written_size >= offsetof(ooa_adm_path_view, parameters) + sizeof(p.parameters)) {
+            object parameters;
+            for (size_t k = 0; k < adm_parameter_names.size(); ++k) {
+                const auto &control = p.parameters[k];
+                if (!control.enabled) continue;
+                parameters[adm_parameter_names[k]] =
+                    object{{"value", control.value},
+                           {"minimum", known(std::isfinite(control.minimum), control.minimum)},
+                           {"maximum", known(std::isfinite(control.maximum), control.maximum)}};
+            }
+            if (!parameters.empty()) entry["parameters"] = std::move(parameters);
+        }
+        objects.emplace_back(std::move(entry));
     }
     for (uint64_t j = 0; j < b.pack_path_count; ++j) {
         auto p = sized<ooa_adm_path_view>();
@@ -962,11 +988,13 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
         emit(report.out(), std::move(row));
     }
     const bool multi = request.inputs.size() > 1;
-    std::map<uint64_t, object> serial_matrices;
+    const bool serial_controls = info.serial_documents > 1 && has_adm_object_controls(api);
+    std::map<uint64_t, object> serial_bindings;
     for (uint64_t i = 0; i < info.element_count; ++i) {
         auto row = binding_row(api, binding(api, file.metadata(), i, multi));
-        if (info.serial_documents > 1 && row.contains("matrix_blocks"))
-            serial_matrices.emplace(i, row);
+        if ((info.serial_documents > 1 && row.contains("matrix_blocks")) ||
+            (serial_controls && !row.at("object_path").as_array().empty()))
+            serial_bindings.emplace(i, row);
         emit(report.out(), std::move(row));
     }
     std::optional<Render> render;
@@ -976,19 +1004,19 @@ void adm_consume(const ooa_api_v1 &api, const AdmRequest &request) {
         auto f = sized<ooa_frame_info>();
         require(api.frame_info(frame.get(), &f), "frame_info");
         auto row = frame_row(api, frame.get(), f);
-        // SXML fixes track identities, but a new snapshot can change the mix.
-        if (!serial_matrices.empty() && frames && file.refresh_metadata()) {
-            array changes;
-            for (auto &[index, previous] : serial_matrices) {
+        // A new SXML snapshot can change the mix or grant and revoke object controls.
+        if (!serial_bindings.empty() && frames && file.refresh_metadata()) {
+            array matrices, objects;
+            for (auto &[index, previous] : serial_bindings) {
                 auto current = binding_row(api, binding(api, file.metadata(), index, multi));
                 if (current == previous) continue;
                 previous = current;
+                auto &changes = current.contains("matrix_blocks") ? matrices : objects;
                 changes.emplace_back(std::move(current));
             }
-            if (!changes.empty()) {
-                row["serial_document"] = info.serial_document;
-                row["matrix_bindings"] = std::move(changes);
-            }
+            if (!matrices.empty() || !objects.empty()) row["serial_document"] = info.serial_document;
+            if (!matrices.empty()) row["matrix_bindings"] = std::move(matrices);
+            if (!objects.empty()) row["object_bindings"] = std::move(objects);
         }
         ++frames;
         samples += f.sample_count;

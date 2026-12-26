@@ -101,6 +101,7 @@ struct Options {
     uint32_t adm_xml{};
     std::vector<AdmInput> adm_inputs; // Explicit SXML mappings, starting with --adm-transport.
     AdmMatrixControls adm_matrix_controls;
+    AdmObjectControls adm_object_controls;
     const AdmCartesian *adm_cartesian{};
     double hoa_playback_distance_m{};
     std::string binaural_filters;           // A named filter set; empty for the default.
@@ -206,8 +207,10 @@ void usage() {
                  "Use --stream N for DTS-UHD in MP4. Raw XLL scenes use .dtsuhd, a UHD sync word or --dts-uhd.\n"
                  "When dts_uhd_hoa is available, supported type 4 soundfields are decoded as AmbiX automatically.\n"
                  "ooa decode INPUT [--stream N] [--programme N] (--base | --scene) --output FILE.wav [--overwrite]\n"
-                 "ooa inspect ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--output REPORT.jsonl] [--overwrite]\n"
-                 "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
+                 "ooa inspect ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--adm-control AO_ID:FIELD=VALUE]... "
+                 "[--output REPORT.jsonl] [--overwrite]\n"
+                 "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... [--adm-control AO_ID:FIELD=VALUE]... "
+                 "--target LAYOUT --output FILE.wav "
                  "[--adm-cartesian polar|allocentric|direct|all] [--hoa-playback-distance METRES] [--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
                  "--target {";
@@ -248,6 +251,8 @@ void usage() {
                  "--adm-matrix-var NAME=VALUE enables controls and binds one decimal value (linear gain, phase\n"
                  "in degrees or delay in milliseconds). The last '=' separates the case-sensitive name from its\n"
                  "value. Repeat for each variable.\n"
+                 "inspect and render accept --adm-control AO_1001:gain=0.5 once per object and parameter.\n"
+                 "Use gain (linear), mute (0 or 1), or position offsets azimuth, elevation, distance, X, Y, Z.\n"
                  "transports lists the first SXML frame's transportTrackFormat entries. Use --adm-transport TP_ID\n"
                  "with programmes, tracks, inspect or render to select a mapping and its SXML carrier.\n"
                  "For synchronised SXML files, name the first with --adm-transport TP_0001 and add one\n"
@@ -335,6 +340,25 @@ void parse_dts_screen(const std::string &text, DtsOptions &options) {
     options.screen_mode = OOA_ADM_SCREEN_GIVEN;
 }
 
+void parse_adm_control(AdmObjectControls &controls, const std::string &text) {
+    const auto colon = text.find(':'), equal = text.find('=');
+    if (colon == 0 || colon == std::string::npos || equal == std::string::npos || equal <= colon + 1)
+        throw po::error("--adm-control expects audioObjectID:parameter=value");
+    const auto name = text.substr(colon + 1, equal - colon - 1);
+    const auto it = std::find(adm_parameter_names.begin(), adm_parameter_names.end(), name);
+    if (it == adm_parameter_names.end()) throw po::error("unknown --adm-control parameter: " + name);
+    const auto parameter = static_cast<uint32_t>(it - adm_parameter_names.begin());
+    std::istringstream field(text.substr(equal + 1));
+    field.imbue(std::locale::classic());
+    double value;
+    if (!(field >> std::noskipws >> value) || !field.eof() || !std::isfinite(value))
+        throw po::error("--adm-control expects a finite number");
+    if (parameter == OOA_ADM_GAIN && value < 0) throw po::error("--adm-control gain must be nonnegative");
+    if (parameter == OOA_ADM_MUTE && value != 0 && value != 1) throw po::error("--adm-control mute expects 0 or 1");
+    if (!controls.try_emplace(std::pair{text.substr(0, colon), parameter}, value).second)
+        throw po::error("duplicate --adm-control: " + text.substr(0, equal));
+}
+
 Options parse(int argc, char **argv) {
     Options o;
     o.command = argv[1];
@@ -391,7 +415,8 @@ Options parse(int argc, char **argv) {
     }
     if (inspect || render)
         flags.add_options()("complementary", po::value(&o.complementary)->composing(),
-                            "ADM audioObjectID to present instead of its complementary group's default");
+                            "ADM audioObjectID to present instead of its complementary group's default")(
+            "adm-control", po::value<std::vector<std::string>>()->composing(), "set ADM audioObjectID:parameter=value");
     if (decode || render) flags.add_options()("base", po::bool_switch(&o.base), "decode base channels");
     if (decode) flags.add_options()("scene", po::bool_switch(&o.scene), "reconstruct complete scene");
     if (render)
@@ -432,6 +457,9 @@ Options parse(int argc, char **argv) {
         else if (name == "sxml") o.adm_xml = OOA_ADM_SELECT_SXML;
         else throw po::error("--adm-xml expects axml, bxml or sxml");
     }
+    if (vars.count("adm-control"))
+        for (const auto &item : vars["adm-control"].as<std::vector<std::string>>())
+            parse_adm_control(o.adm_object_controls, item);
     if (vars.count("adm-matrix-controls") || vars.count("adm-matrix-var"))
         o.adm_matrix_controls.flags |= OOA_ADM_MATRIX_CONTROLS;
     if (vars.count("adm-matrix-fir")) o.adm_matrix_controls.flags |= OOA_ADM_MATRIX_FIR;
@@ -1206,8 +1234,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"adm_matrix_timing", matrix_timing},
                      {"adm_matrix_chain", api.abi_minor >= 56 && matrix_timing},
                      {"adm_matrix_dynamic", has_adm_matrix_dynamic(api) && features.at("adm_read").as_bool()},
-                     {"adm_object_controls", api.abi_minor >= 117 &&
-                         supports(api, OOA_CAP_ADM_READ, OOA_ADM_OBJECT_CONTROLS)},
+                     {"adm_object_controls", has_adm_object_controls(api)},
                      {"adm_matrix_controls", api.abi_minor >= 58 && features.at("adm_read").as_bool()},
                      {"adm_matrix_fir", api.abi_minor >= 59 && features.at("adm_read").as_bool()},
                      {"adm_serial_fir", api.abi_minor >= 60 && features.at("adm_read").as_bool() &&
@@ -2167,6 +2194,8 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
 #ifdef OOA_CLI_ADM
     if (!supports(api, OOA_CAP_ADM_READ))
         throw std::runtime_error("this libooa has no ADM reader (configure with OOA_ADM_PREFIX and OOA_BW64_PREFIX)");
+    if (!options.adm_object_controls.empty() && !has_adm_object_controls(api))
+        throw std::runtime_error("--adm-control requires libooa ABI 1.117 with ADM object controls");
     if (options.adm_xml && api.abi_minor < 51)
         throw std::runtime_error("--adm-xml requires libooa ABI 1.51");
     if ((options.adm_matrix_controls.flags & OOA_ADM_MATRIX_FIR) && api.abi_minor < 59)
@@ -2187,7 +2216,7 @@ int run_adm(const ooa_api_v1 &api, const Options &options) {
     require_binaural_filters(api, options.binaural_filters);
     AdmRequest request{options.command, options.output, options.target, options.adm_inputs, options.programme_text,
                        options.overwrite, options.complementary, options.binaural_filters, options.adm_xml,
-                       options.hoa_playback_distance_m, cartesian, options.adm_matrix_controls};
+                       options.hoa_playback_distance_m, cartesian, options.adm_matrix_controls, options.adm_object_controls};
     if (request.inputs.empty()) request.inputs.push_back({options.input, std::nullopt});
     if (options.command == "transports")
         adm_transports(api, request);
@@ -2224,7 +2253,7 @@ int ooa_files_main(int argc, char **argv) {
             throw std::runtime_error("--target " + options.target + " requires libooa ABI 1.92");
         if (options.command == "transports") return run_adm(api, options);
         const bool adm_requested = options.adm_xml || options.hoa_playback_distance_m || options.adm_cartesian ||
-                                   options.adm_matrix_controls.flags;
+                                   options.adm_matrix_controls.flags || !options.adm_object_controls.empty();
         if (options.iamf_movie) {
 #ifdef OOA_CLI_IAMF
             if (adm_requested || options.dts_scene || !is_iamf_mp4(options.input))
@@ -2235,6 +2264,7 @@ int ooa_files_main(int argc, char **argv) {
         if (!options.input.empty()) {
             if (adm_requested) {
                 if (options.dts_scene || !adm_wave(options.input)) {
+                    if (!options.adm_object_controls.empty()) throw po::error("--adm-control requires ADM input");
                     if (options.adm_matrix_controls.flags & OOA_ADM_MATRIX_FIR)
                         throw po::error("--adm-matrix-fir requires ADM input");
                     if (options.adm_matrix_controls.flags)

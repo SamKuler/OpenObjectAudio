@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """BS.2088-2 file delivery through the public Python ADM reader."""
 import argparse
+from array import array
 import io
 from pathlib import Path
 import struct
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
 
+from fixtures import adm_multi, adm_sxml
 from fixtures.adm_sxml import multi_transport, sample, wave
 
 
@@ -26,6 +28,22 @@ class AdmFileTests(unittest.TestCase):
         self.assertTrue(self.library.can_read_adm_sxml() and report["adm_sxml"])
         self.assertTrue(self.library.can_read_adm_transports() and report["adm_transports"])
         self.assertEqual((self.library.can_read_adm_xml_gzip(), report["adm_xml_gzip"]), (self.gzip, self.gzip))
+
+    def test_object_control_negotiation(self):
+        supported = self.library.abi >= (1, 117)
+        self.assertEqual(self.library.can_read_adm_object_controls(), supported)
+        self.assertEqual(self.library.capability_report()["adm_object_controls"], supported)
+        if supported:
+            return
+        with self.library.adm_reader(wave()) as reader:
+            self.assertEqual(reader.metadata.bindings[0].object_controls, ())
+            self.assertEqual(reader.read(1).planes[0][0], sample(2, 0))
+        with self.assertRaises(ooa.CapabilityError) as error:
+            self.library.adm_reader(b"", object_controls={"AO_1001": {"gain": .5}})
+        self.assertEqual(error.exception.feature, "adm_object_controls")
+        with self.library.adm_serial_reader(sample_rate=48000, channels=2) as reader:
+            with self.assertRaises(ooa.CapabilityError):
+                reader.set_object_controls({})
 
     def check_frame(self, frame, binding, start, epoch):
         self.assertEqual((frame.start_sample, frame.epoch, frame.sample_rate), (start, epoch, 48000))
@@ -596,6 +614,190 @@ class AdmFileTests(unittest.TestCase):
                 self.rejected(data, "unsupported")
 
 
+def object_range(lo, hi, left, right):
+    return f"""<audioObjectInteraction onOffInteract="1" gainInteract="1" positionInteract="1">
+      <gainInteractionRange bound="min">{lo}</gainInteractionRange>
+      <gainInteractionRange bound="max">{hi}</gainInteractionRange>
+      <positionInteractionRange coordinate="azimuth" bound="min">{left}</positionInteractionRange>
+      <positionInteractionRange coordinate="azimuth" bound="max">{right}</positionInteractionRange>
+    </audioObjectInteraction>"""
+
+
+def shared_object():
+    # One physical signal, the same object under two contents. The parent
+    # and the block each supply half gain and opposite azimuth offsets.
+    xml = f"""<audioFormatExtended version="ITU-R_BS.2076-3">
+    <audioProgramme audioProgrammeID="APR_1001" audioProgrammeName="Both">
+      <audioContentIDRef>ACO_1001</audioContentIDRef><audioContentIDRef>ACO_1002</audioContentIDRef>
+    </audioProgramme>
+    <audioContent audioContentID="ACO_1001" audioContentName="Left">
+      <audioObjectIDRef>AO_1003</audioObjectIDRef><alternativeValueSetIDRef>AVS_1001_0001</alternativeValueSetIDRef>
+    </audioContent>
+    <audioContent audioContentID="ACO_1002" audioContentName="Right">
+      <audioObjectIDRef>AO_1003</audioObjectIDRef>
+    </audioContent>
+    <audioObject audioObjectID="AO_1003" audioObjectName="Parent" interact="1">
+      <gain>0.5</gain><positionOffset coordinate="azimuth">-10</positionOffset>
+      <audioObjectIDRef>AO_1001</audioObjectIDRef>
+    </audioObject>
+    <audioObject audioObjectID="AO_1001" audioObjectName="Point" interact="1">
+      <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000001</audioTrackUIDRef>
+      <gain>0.75</gain><positionOffset coordinate="azimuth">-30</positionOffset>
+      {object_range(.5, .75, -60, -30)}
+      <alternativeValueSet alternativeValueSetID="AVS_1001_0001">
+        <positionOffset coordinate="azimuth">30</positionOffset><gain>0.125</gain>
+        {object_range(.125, .25, 30, 60)}
+      </alternativeValueSet>
+    </audioObject>
+    <audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Point">
+      <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+    </audioPackFormat>
+    <audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Point">
+      <audioBlockFormat>
+        <position coordinate="azimuth">10</position><position coordinate="elevation">0</position><gain>0.5</gain>
+      </audioBlockFormat>
+    </audioChannelFormat>
+    </audioFormatExtended>"""
+    return adm_multi._wave((1,), 24, adm_sxml._chunk(b"axml", xml.encode()))
+
+
+def interactive(xml):
+    return xml.replace(b'audioObjectName="Fixed">', b'audioObjectName="Fixed" interact="1">')
+
+
+class ObjectControlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not cls.library.can_read_adm_object_controls():
+            raise unittest.SkipTest("requires ADM object controls")
+        cls.render = cls.library.capabilities()["scene_render"]
+
+    def check_speakers(self, frame, gains):
+        samples = [sample(1, i) for i in range(frame.start_sample, frame.start_sample + frame.sample_count)]
+        self.assertEqual(list(frame.planes[0]), samples)
+        if self.render:
+            with self.library.renderer("2.0", sample_rate=48000, epoch=frame.epoch) as renderer:
+                output = renderer.process(frame)
+            self.assertEqual((len(output.planes), output.sample_count), (2, len(samples)))
+            for gain, plane in zip(gains, output.planes):
+                for value, x in zip(plane, samples):
+                    self.assertAlmostEqual(value, x * gain, delta=1e-6)
+
+    def test_shared_paths_and_ranges(self):
+        source = shared_object()
+        with self.library.adm_reader(source) as reader:
+            self.check_speakers(reader.read(), (.5 * .125 * .5, .5 * .75 * .5))
+        controls = {"AO_1003": {"gain": .25}, "AO_1001": {"gain": .375, "mute": False, "azimuth": 0}}
+        with self.library.adm_reader(source, object_controls=controls) as reader:
+            bindings = reader.metadata.bindings
+            frame = reader.read()
+        self.assertEqual([b.alternative_value_sets for b in bindings], [(None, "AVS_1001_0001"), (None, None)])
+        for b, gain, angle in zip(bindings, ((.25, .125, .25), (.5, .5, .75)), ((30, 30, 60), (-30, -60, -30))):
+            self.assertEqual(b.object_path, (("AO_1003", 0), ("AO_1001", 0)))
+            parent, leaf = b.object_controls
+            self.assertIn(ooa.adm.AdmControlRange("gain", .25, 0, float("inf")), parent)
+            self.assertEqual(leaf, (ooa.adm.AdmControlRange("gain", *gain),
+                                    ooa.adm.AdmControlRange("mute", False, 0, 1),
+                                    ooa.adm.AdmControlRange("azimuth", *angle)))
+        self.assertEqual([(u.last.position, u.last.gain) for u in frame.updates],
+                         [((30, 0, 1), .25 * .25 * .5), ((-30, 0, 1), .25 * .5 * .5)])
+        self.check_speakers(frame, (.25 * .25 * .5, .25 * .5 * .5))
+        with self.library.adm_reader(source, object_controls={"AO_1001": {"mute": True}}) as reader:
+            self.check_speakers(reader.read(), (0., 0.))
+
+    def test_input_and_presentation_errors(self):
+        source = shared_object()
+        for values, error in (({}, ValueError), ([], TypeError), ({"mute": 1}, TypeError), ({"gain": True}, TypeError),
+                              ({"gain": -1}, ValueError), ({"gain": float("nan")}, ValueError),
+                              ({"x": float("inf")}, ValueError), ({"z": 10**400}, ValueError),
+                              ({"pan": 0}, ValueError), ({"elevation": "0"}, TypeError)):
+            with self.subTest(values=values), self.assertRaises(error):
+                self.library.adm_reader(source, object_controls={"AO_1001": values})
+        for name, values in (("AO_1002", {"gain": 1}), ("AO_1001", {"distance": .5}), ("AO_1003", {"mute": True})):
+            with self.subTest(name=name), self.assertRaises(ooa.Error) as error:
+                self.library.adm_reader(source, object_controls={name: values})
+            self.assertEqual((error.exception.status_name, error.exception.diagnostic["stage"]),
+                             ("invalid_argument", "binding"))
+        with self.assertRaises(ooa.Error) as error:
+            self.library.adm_reader(source, object_controls={"AO_1003": {"x": .25}})
+        self.assertEqual((error.exception.status_name, error.exception.diagnostic["stage"]), ("unsupported", "timeline"))
+
+    def test_sxml_permissions_and_seek(self):
+        def edits(xml):
+            if b"FF_00000001" in xml:
+                return interactive(xml).replace(b"</audioObject>", object_range(.25, .5, -60, 0).encode()
+                                                + b"</audioObject>", 1)
+            return xml
+
+        controls = {"AO_1002": {"gain": .75, "azimuth": -70}}
+        with self.library.adm_reader(wave(edit_xml=edits), programme="APR_1002", object_controls=controls) as reader:
+            controls["AO_1002"].clear()
+            # The intermediate frame inherits the interaction. The next full one drops it.
+            for start in (100, 53, 7, 96, 95):
+                reader.seek(start)
+                frame = reader.read(13)
+                self.assertEqual(bool(reader.current_metadata.bindings[0].object_controls[0]), start < 96)
+                self.assertEqual(frame.updates[0].last.position, (-30 if start < 96 else 30, 0, 1))
+                self.check_speakers(frame, (0., .5) if start < 96 else (1., 0.))
+
+    def test_coordinate_axes(self):
+        def cartesian(xml):
+            root = ElementTree.fromstring(interactive(xml))
+            block = root.find(".//audioChannelFormat[@audioChannelFormatID='AC_00031002']/audioBlockFormat")
+            block.insert(0, ElementTree.fromstring("<cartesian>1</cartesian>"))
+            for p, axis, value in zip(block.findall("position"), "XY", ("-0.5", "0.5")):
+                p.set("coordinate", axis)
+                p.text = value
+            ElementTree.SubElement(block, "position", coordinate="Z").text = "0"
+            return ElementTree.tostring(root, encoding="utf-8")
+
+        for edit, values, position in ((cartesian, {"x": .25, "y": -.125, "z": .5}, (-.25, .375, .5)),
+                                       (interactive, {"azimuth": 160, "elevation": 15, "distance": -.5}, (-170, 15, .5))):
+            with self.library.adm_reader(wave(edit_xml=edit), programme="APR_1002",
+                                         object_controls={"AO_1002": values}) as reader:
+                self.assertEqual(reader.read().updates[0].last.position, position)
+
+    def test_multi_transport(self):
+        first, second, _ = adm_multi.waves(edit_xml=interactive)
+        controls = {"AO_1002": {"gain": .25, "azimuth": 60}}
+        with self.library.adm_multi_reader({"TP_0001": first, "TP_0002": second}, object_controls=controls) as reader:
+            frame = reader.read()
+            self.assertEqual([(u.last.position, u.last.gain) for u in frame.updates],
+                             [((30, 0, 1), 1.), ((30, 0, 1), .25)])
+
+    def test_serial_update_and_buffered_snapshots(self):
+        pcm = array("f", (sample(ch, i) for i in range(144) for ch in (1, 2)))
+        for buffered in (False, True):
+            with self.subTest(buffered=buffered), self.library.adm_serial_reader(
+                    sample_rate=48000, channels=2, programme="APR_1002", matrix_fir=buffered,
+                    object_controls={"AO_1002": {"gain": .25}}) as reader:
+                frames = []
+                for i in range(3):
+                    reader.push(interactive(adm_sxml._document(32, i)))
+                    if i == 0:
+                        reader.set_object_controls({"AO_1002": {"gain": .75, "azimuth": -60}})
+                        with self.assertRaises(ooa.Error) as error:
+                            reader.set_object_controls({"bad-id": {"gain": .5}})
+                        self.assertEqual(error.exception.status_name, "invalid_argument")
+                    elif i == 1:
+                        reader.set_object_controls({})
+                    block = pcm[96 * i:96 * (i + 1)]
+                    if buffered:
+                        self.assertEqual(reader.write(block), 48)
+                    else:
+                        frames.append((reader.read(block), reader.metadata))
+                if buffered:
+                    reader.finish()
+                    frames.extend(iter(reader.pull, None))
+            self.assertEqual(len(frames), 3)
+            for (frame, meta), expected in zip(frames, ((.25, 0.), (0., .75), (1., 0.))):
+                self.check_speakers(frame, expected)
+                gain = meta.bindings[0].object_controls[0][0]
+                self.assertEqual((gain.parameter, gain.value), ("gain", sum(expected)))
+            with self.assertRaises(ooa.ClosedError):
+                reader.set_object_controls({})
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True)
@@ -609,4 +811,5 @@ if __name__ == "__main__":
 
     AdmFileTests.library = ooa.Library(args.library)
     AdmFileTests.gzip = args.gzip
+    ObjectControlTests.library = AdmFileTests.library
     unittest.main(argv=[sys.argv[0]])

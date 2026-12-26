@@ -130,6 +130,8 @@ def wave(container="BW64", bits=24, *, compressed=False, divided=False, chna=Tru
         xml = _sxml(bits, divided, compressed, alignment, edit_xml, documents)
     else:
         xml = _adm(_elements(bits) + _channels()).encode()
+        if edit_xml:
+            xml = edit_xml(xml)
         if carrier == "bxml":
             xml = struct.pack("<H", compressed) + (gzip.compress(xml, mtime=0) if compressed else xml)
     # RF64 resolves both the audio and metadata lengths through ds64.

@@ -299,6 +299,7 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["adm_matrix_timing"], caps["abi_minor"] >= 55 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_matrix_chain"], caps["abi_minor"] >= 56 and caps["adm_matrix_timing"])
         self.assertIs(caps["adm_matrix_dynamic"], caps["abi_minor"] >= 57 and caps["adm_matrix_chain"])
+        self.assertIs(caps["adm_object_controls"], caps["abi_minor"] >= 117 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_matrix_controls"], caps["abi_minor"] >= 58 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_matrix_fir"], caps["abi_minor"] >= 59 and caps["features"]["adm_read"])
         self.assertIs(caps["adm_allocentric"], caps["abi_minor"] >= 56 and caps["features"]["scene_render"])
@@ -3227,6 +3228,7 @@ class AdmFileTests(unittest.TestCase):
         cls.matrix_timing = caps["adm_matrix_timing"]
         cls.matrix_chain = caps["adm_matrix_chain"]
         cls.matrix_dynamic = caps["adm_matrix_dynamic"]
+        cls.object_controls = caps["adm_object_controls"]
         cls.matrix_controls = caps["adm_matrix_controls"]
         cls.matrix_fir = caps["adm_matrix_fir"]
         cls.allocentric = caps["adm_allocentric"]
@@ -3361,6 +3363,147 @@ class AdmFileTests(unittest.TestCase):
         self.assertEqual((left["bindings"][0]["programme"], right["bindings"], failed["programme"]),
                          ("APR_1002", [], "APR_1001"))
         self.assertEqual(self.rows("inspect", path, "--programme", "APR_1002")[-1]["samples"], 144)
+
+    @staticmethod
+    def interactive_objects(xml):
+        return xml.replace(b'audioObjectName="Moving">', b'''audioObjectName="Moving" interact="1">
+          <audioObjectInteraction onOffInteract="1" gainInteract="1" positionInteract="1">
+            <gainInteractionRange bound="min">0.25</gainInteractionRange>
+            <gainInteractionRange bound="max">0.75</gainInteractionRange>
+            <positionInteractionRange coordinate="azimuth" bound="min">-30</positionInteractionRange>
+            <positionInteractionRange coordinate="azimuth" bound="max">30</positionInteractionRange>
+          </audioObjectInteraction>''').replace(
+            b'audioObjectName="Fixed">', b'audioObjectName="Fixed" interact="1">'
+            b'<audioObjectInteraction onOffInteract="0" gainInteract="1"/>')
+
+    def test_adm_control_syntax_and_reader_negotiation(self):
+        source = self.work / "common-stereo.wav"
+        for item in ("gain=1", ":gain=1", "AO_1001:=1", "AO_1001:volume=2", "AO_1001:mute=2",
+                     "AO_1001:gain=-1", "AO_1001:gain=", "AO_1001:gain=nan", "AO_1001:X=0.25dB"):
+            self.run_cli("inspect", source, "--adm-control", item, code=2)
+        options = ("--adm-control", "AO_1001:gain=0.5")
+        for extra in (options, ("--dts-uhd",), ("--stream", 0), ("--presentation", 0)):
+            self.run_cli("inspect", source, *options, *extra, code=2)
+        plain = self.work / "plain.wav"
+        plain.write_bytes(pcm_wave(2, 4))
+        self.run_cli("inspect", plain, *options, code=2)
+        self.run_cli("tracks", source, *options, code=2)
+        if not self.object_controls:
+            output = self.work / "unsupported.wav"
+            for args in (("inspect", source), ("render", source, "--target", "2.0", "-o", output)):
+                refused = self.run_cli(*args, *options, code=1)
+                self.assertIn(b"ABI 1.117", refused.stderr)
+            self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+
+    def test_adm_controls_follow_programme_and_object_permissions(self):
+        if not self.object_controls:
+            self.skipTest("requires ADM object controls")
+        from fixtures.adm_sxml import wave
+        source = self.work / "objects.wav"
+        source.write_bytes(wave(carrier="axml", edit_xml=self.interactive_objects))
+        rows = self.rows("inspect", source, "--adm-control", "AO_1001:gain=1",
+                         "--adm-control", "AO_1001:azimuth=-50")
+        binding, = [r for r in rows if r["type"] == "binding"]
+        path, = binding["object_path"]
+        self.assertEqual((path["id"], binding["physical_track"]), ("AO_1001", 2))
+        self.assertEqual(path["parameters"], {
+            "gain": dict(value=.75, minimum=.25, maximum=.75), "mute": dict(value=0, minimum=0, maximum=1),
+            "azimuth": dict(value=-30, minimum=-30, maximum=30)})
+        start = next(r for r in rows if r["type"] == "frame")["updates"][0]["first"]
+        self.assertEqual((start["position"], start["gain"]), ([0, 0, 1], .75))
+        for unavailable in ("AO_1001:distance=0.2", "AO_1002:gain=0.125", "AO_9999:mute=1"):
+            failure = self.diagnostic(self.run_cli("inspect", source, "--adm-control", unavailable, code=1))
+            self.assertEqual((failure["stage"], failure["status_name"]), ("binding", "invalid_argument"))
+        rows = self.rows("inspect", source, "--programme", "APR_1002", "--adm-control", "AO_1002:gain=0.125")
+        fixed, = [r for r in rows if r["type"] == "binding"]
+        self.assertEqual(fixed["object_path"][0]["parameters"], {"gain": dict(value=.125, minimum=0, maximum=None)})
+
+    def test_adm_control_offsets_use_the_object_coordinate_system(self):
+        if not self.object_controls:
+            self.skipTest("requires ADM object controls")
+        from xml.etree import ElementTree as ET
+        from fixtures.adm_sxml import wave
+
+        def enable_position(xml):
+            root = ET.fromstring(xml)
+            obj = root.find("audioObject[@audioObjectID='AO_1002']")
+            obj.set("interact", "1")
+            ET.SubElement(obj, "audioObjectInteraction", onOffInteract="0", positionInteract="1")
+            if cartesian:
+                for block in root.findall("audioChannelFormat[@audioChannelFormatID='AC_00031002']/audioBlockFormat"):
+                    for position in block.findall("position"):
+                        block.remove(position)
+                    ET.SubElement(block, "cartesian").text = "1"
+                    for axis in "XYZ":
+                        ET.SubElement(block, "position", coordinate=axis).text = "0"
+            return ET.tostring(root)
+
+        source = self.work / "offsets.wav"
+        for cartesian, offsets, expected in (
+            (False, dict(azimuth=-15, elevation=30, distance=-.25), [15, 30, .75]),
+            (True, dict(X=.125, Y=-.25, Z=.5), [.125, -.25, .5]),
+        ):
+            source.write_bytes(wave(carrier="axml", edit_xml=enable_position))
+            args = [s for k, v in offsets.items() for s in ("--adm-control", f"AO_1002:{k}={v}")]
+            rows = self.rows("inspect", source, "--programme", "APR_1002", *args)
+            binding, = [r for r in rows if r["type"] == "binding"]
+            parameters = binding["object_path"][0]["parameters"]
+            for axis, offset in offsets.items():
+                self.assertEqual(parameters[axis], dict(value=offset, minimum=None, maximum=None))
+            self.assertEqual(next(r for r in rows if r["type"] == "frame")["updates"][0]["first"]["position"], expected)
+
+    def test_adm_control_render_applies_gain_and_mute_to_the_selected_track(self):
+        if not self.object_controls:
+            self.skipTest("requires ADM object controls")
+        self.require_renderer()
+        from fixtures.adm_sxml import sample, wave
+        source = self.work / "objects.wav"
+        source.write_bytes(wave(carrier="axml", edit_xml=self.interactive_objects))
+        for n, gain, mute in ((1, .5, False), (2, .125, False), (1, .5, True)):
+            output = self.work / f"object-{n}-{mute}.wav"
+            args = ["--adm-control", f"AO_100{n}:gain={gain}"]
+            if mute:
+                args += ["--adm-control", "AO_1001:mute=1"]
+            self.run_cli("render", source, "--programme", f"APR_100{n}", *args, "--target", "5.1", "-o", output)
+            # Programme 1 follows PCM track 2 across L, R, C. Programme 2 holds track 1 at L.
+            expected = [[0.] * 144 for _ in range(6)]
+            if not mute:
+                for i in range(144):
+                    expected[i // 48 if n == 1 else 0][i] = sample(3 - n, i) * gain
+            self.assertEqual(wave_planes(output), expected)
+            rows = [json.loads(line) for line in Path(str(output) + ".jsonl").read_text().splitlines()]
+            binding, = [r for r in rows if r["type"] == "binding"]
+            self.assertEqual(binding["object_path"][0]["parameters"]["gain"]["value"], gain)
+
+    def test_serial_adm_reports_control_changes_on_the_active_snapshot(self):
+        if not (self.object_controls and self.sxml):
+            self.skipTest("requires serial ADM object controls")
+        from fixtures.adm_sxml import wave
+        path = self.work / "controls.wav"
+        options = ("--adm-control", "AO_1001:gain=0.5")
+        for enabled_at_end, expected in ((False, [.5, .5, 1]), (True, [1, 1, .5])):
+            def change(xml):
+                last = b"FF_00000003" in xml
+                return self.interactive_objects(xml) if last == enabled_at_end else xml
+
+            path.write_bytes(wave(edit_xml=change))
+            rows = self.rows("inspect", path, *options)
+            frames = [r for r in rows if r["type"] == "frame"]
+            self.assertEqual([r["updates"][0]["last"]["gain"] for r in frames], expected)
+            changed, = [r for r in frames if "object_bindings" in r]
+            self.assertEqual((changed["start_sample"], changed["serial_document"]), (96, 3))
+            obj = changed["object_bindings"][0]["object_path"][0]
+            if enabled_at_end:
+                self.assertEqual(obj["parameters"]["gain"]["value"], .5)
+            else:
+                self.assertNotIn("parameters", obj)
+
+        # The gain becomes available, but no snapshot permits a distance offset.
+        output = self.work / "denied.jsonl"
+        refused = self.run_cli("inspect", path, *options, "--adm-control", "AO_1001:distance=0.2", "-o", output, code=1)
+        failure = self.diagnostic(refused)
+        self.assertEqual((failure["stage"], failure["status_name"]), ("binding", "invalid_argument"))
+        self.assertFalse(output.exists())
 
     def test_serial_file_matches_static_adm_render(self):
         if not self.sxml:

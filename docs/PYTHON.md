@@ -1465,7 +1465,7 @@ with library.dts_reader(presentation="uhd_objects") as reader, library.renderer(
 
 ## ADM/BW64 读取
 
-`library.adm_reader(source, *, programme=None, epoch=0, complementary_objects=(), xml_carrier=None, transport_id=None)` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；成员选择需要 SDK 的函数表包含 `adm_complementary_group`。缺少此入口时，显式选择抛出 `ooa.Error`（`abi_mismatch`），默认选择仍可使用。成员不属于所选呈现的互补组时抛出 `ooa.Error`（`invalid_argument`）。
+`library.adm_reader(source, *, programme=None, epoch=0, complementary_objects=(), xml_carrier=None, transport_id=None, matrix_variables=None, matrix_fir=False, object_controls=None)` 经 libooa 的 ADM C 读取器（ABI 1.4，需要 `adm_read` 能力，缺少时抛出 `CapabilityError`）打开一个 ADM/BW64 来源，返回 `ooa.adm.AdmReader`。`source` 可以是路径、bytes 类对象或带 `seek()`／`read()` 的二进制文件；路径由读取器打开并在 `close()` 时关闭，传入的文件对象归调用方所有，读取器关闭后仍保持打开。`programme` 为 `audioProgrammeID` 字符串，缺省时由读取器选择数值最小的节目，没有节目时读取根对象。`complementary_objects` 为各互补对象组至多选择一个 `audioObjectID`，代替组的默认成员；成员选择需要 SDK 的函数表包含 `adm_complementary_group`。缺少此入口时，显式选择抛出 `ooa.Error`（`abi_mismatch`），默认选择仍可使用。成员不属于所选呈现的互补组时抛出 `ooa.Error`（`invalid_argument`）。
 
 ```python
 with library.adm_reader("input.wav", programme="APR_1001") as reader:
@@ -1483,6 +1483,33 @@ with library.adm_reader("input.wav", programme="APR_1001") as reader:
 打开、读取与跳转失败抛出 `ooa.Error`，其 `diagnostic` 给出 `stage`（`container`、`xml`、`binding`、`timeline`、`reader`）、状态名、字节偏移、XML 行列、CHNA 行与消息；文件对象读取时抛出的异常作为 `__cause__` 保留，读取器报告 `io_error`。帧与元数据在读取器关闭、被回收或库对象释放后仍然有效；关闭后再读取抛出 `ClosedError`。
 
 复制 ADM polar 端点参数时，以库交付的参数结构长度为准。较早的 ABI 1.5 库可交付仅带 `channel_lock` 的参数，保留其锁定及距离设置。缺省 `divergence` 为 `(0.0, 0.0)`，`zone_exclusion` 为空元组，`screen_ref` 为 `None`，两个屏幕边缘锁定各为 `None`。启用 `screen_ref` 时，缺省参考屏幕为 BS.2076 的默认 `PolarScreen()`。
+
+### ADM 对象控制
+
+`library.can_read_adm_object_controls()` 与 `library.capability_report()["adm_object_controls"]` 查询 ABI 1.117 的对象控制能力。`adm_reader`、`adm_multi_reader` 和 `adm_serial_reader` 都接受 `object_controls`。省略或传 `None` 使用作者设定。较早的库可照常读取，显式请求对象控制时抛出 `ooa.CapabilityError`。
+
+每个 `audioObjectID` 对应一组参数。下面的示例假设所选节目允许调节 `AO_1001` 的增益、静音和方位角。
+
+```python
+controls = {"AO_1001": {"gain": 0.5, "mute": False, "azimuth": -15}}
+with library.adm_reader("input.wav", object_controls=controls) as reader:
+    for binding in reader.metadata.bindings:
+        for obj, avs, ranges in zip(binding.object_path, binding.alternative_value_sets, binding.object_controls):
+            for item in ranges:
+                print(obj, avs, item.parameter, item.value, item.minimum, item.maximum)
+```
+
+| 参数 | 取值 |
+|---|---|
+| `gain` | 非负线性振幅，1 为单位增益 |
+| `mute` | 布尔值，`True` 为静音 |
+| `azimuth`、`elevation` | 极坐标方位角和仰角偏移，单位为度 |
+| `distance` | 极坐标距离偏移，与块的距离使用同一单位 |
+| `x`、`y`、`z` | 笛卡尔坐标偏移，与块的 X、Y、Z 使用同一单位 |
+
+数值须为有限实数。每条对象路径先选用生效的 `alternativeValueSet`，再以宿主设置替换对应参数，按该路径允许的范围截取。路径上各级增益与块增益相乘，位置偏移相加。坐标系须与对象块一致。`frame.planes` 保留源信号，渲染器根据场景端点交付调整后的 PCM。
+
+`binding.object_controls` 按 `object_path` 的顺序复制每一级的 `AdmControlRange` 元组，列出已开放的参数。`value` 表示当前对象经范围限制后的值，先于祖先和块的合成。无界端点以正负无穷表示。旧库缺少范围字段时，外层元组为空。静态 ADM 中，所选呈现没有可用对象或参数时抛出 `ooa.Error`（`invalid_argument`）。SXML 与 S-ADM 逐快照应用当时开放的控制。
 
 ### Direct Matrix 与 HOA 近场补偿
 
@@ -1591,7 +1618,7 @@ with library.adm_serial_reader(sample_rate=48000, transports=layout) as reader:
 
 ## S-ADM 帧读取
 
-`library.adm_serial_reader(*, sample_rate, channels=None, programme=None, transport_id=None, epoch=0, transports=None, matrix_variables=None, matrix_fir=False, matrix_max_delay_samples=0)` 创建 `ooa.adm.AdmSerialReader`。宿主按[帧序列的同步规则](formats/adm-bw64.md#s-adm-帧序列)提供 XML 文档和对应时段的交错 float32 PCM。每个读取器在同一工作线程上依次调用。容器解包和网络接收由宿主负责。
+`library.adm_serial_reader(*, sample_rate, channels=None, programme=None, transport_id=None, epoch=0, transports=None, matrix_variables=None, matrix_fir=False, matrix_max_delay_samples=0, object_controls=None)` 创建 `ooa.adm.AdmSerialReader`。宿主按[帧序列的同步规则](formats/adm-bw64.md#s-adm-帧序列)提供 XML 文档和对应时段的交错 float32 PCM。每个读取器在同一工作线程上依次调用。容器解包和网络接收由宿主负责。
 
 `library.can_read_adm_serial()` 和 `library.capability_report()["adm_serial_read"]` 要求 ABI 至少为 1.50，并具备 `adm_read` 能力和完整的串行读取函数表。缺少任一条件时，创建读取器抛出 `ooa.CapabilityError`，其 `feature` 为 `"adm_serial_read"`。文件读取器仍按 `adm_read` 查询。
 
@@ -1626,6 +1653,21 @@ with library.adm_serial_reader(sample_rate=48000, channels=channels, transport_i
 `metadata` 每次访问时复制当前累积的 `AdmMetadata`，等待同步时为 `None`。局部时间块在累积 AXML 中已换算为 `rtime` 和 `duration`。已取得的帧头、元数据和场景副本在下次推帧、重置和关闭后仍然有效。
 
 提前推帧会抛出 `ooa.Error`（`invalid_argument`），可继续读取当前 PCM。文档解析或绑定失败时，异常的 `diagnostic` 包含阶段、消息与可用的错误位置，读取器清空连续状态。`reset()` 还会丢弃未读 PCM 和已保存的分段。随后用完整帧或齐全的分段恢复同步。`close()` 可重复调用，关闭后再次操作读取器会抛出 `ooa.ClosedError`。
+
+### 更新 S-ADM 对象控制
+
+`reader.set_object_controls(object_controls)` 整体替换后续快照使用的[对象控制](#adm-对象控制)。在目标快照的 `push(xml)` 之前调用。已接受的场景和缓冲队列中的输出保留原值，更新失败时沿用上一组设置。传 `{}` 清除宿主设置。
+
+```python
+with library.adm_serial_reader(sample_rate=48000, channels=2) as reader:
+    for xml, pcm, controls in intervals:
+        reader.set_object_controls(controls)
+        reader.push(xml)
+        offset = 0
+        while reader.remaining:
+            frame = reader.read(memoryview(pcm)[offset:])
+            offset += frame.sample_count * 2
+```
 
 ### S-ADM 矩阵相移与缓冲读取
 

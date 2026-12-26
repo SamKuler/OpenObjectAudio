@@ -21,8 +21,8 @@ from pathlib import Path
 import sys
 from typing import Iterator, Optional, Tuple
 
-from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, U32, U64, CapabilityError,
-               ClosedError, Error, STATUS_NAMES, signed, sized, unsigned)
+from . import (ADM_OBJECT_CONTROLS, END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, U32, U64,
+               CapabilityError, ClosedError, Error, STATUS_NAMES, signed, sized, unsigned)
 from .scene import FractionStruct, NativeFrame, SceneFrame, _fraction, _has_field
 
 INVALID_STATE, NOT_FOUND, IO_ERROR = -3, -12, -13
@@ -33,6 +33,8 @@ MULTI_TRANSPORT = 32
 MATRIX_CONTROLS = 64
 MATRIX_FIR = 128
 SERIAL_FIR = 256
+# ooa_adm_object_control.parameter and ooa_adm_path_view.parameters use the same order.
+OBJECT_PARAMETERS = ("gain", "mute", "azimuth", "elevation", "distance", "x", "y", "z")
 SERIAL_TYPES = ("header", "full", "intermediate", "divided", "all")
 SERIAL_REFERENCES = ("total", "local")
 SERIAL_CHANGES = ("added", "changed", "extended", "expired")
@@ -65,11 +67,20 @@ class MatrixVariable(C.Structure):
     _fields_ = [("name", C.c_char_p), ("value", C.c_char_p)]
 
 
+class ObjectControl(C.Structure):
+    _fields_ = [("object_id", C.c_char_p), ("parameter", U32), ("value", F64)]
+
+
+class ControlRange(C.Structure):
+    _fields_ = [("enabled", U32), ("value", F64), ("minimum", F64), ("maximum", F64)]
+
+
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("programme_id", C.c_char_p), ("epoch", U64),
                 ("limits", P), ("complementary_objects", C.POINTER(C.c_char_p)),
                 ("complementary_object_count", U32), ("complementary_reserved", U32), ("transport_id", C.c_char_p),
-                ("matrix_variables", C.POINTER(MatrixVariable)), ("matrix_variable_count", U32)]
+                ("matrix_variables", C.POINTER(MatrixVariable)), ("matrix_variable_count", U32),
+                ("object_controls", C.POINTER(ObjectControl)), ("object_control_count", U32)]
 
 
 class SerialConfig(C.Structure):
@@ -77,7 +88,8 @@ class SerialConfig(C.Structure):
                 ("programme_id", C.c_char_p), ("transport_id", C.c_char_p), ("epoch", U64), ("limits", P),
                 ("transports", C.POINTER(TransportLayout)), ("transport_count", U32),
                 ("matrix_variables", C.POINTER(MatrixVariable)), ("matrix_variable_count", U32),
-                ("matrix_max_delay_samples", U32)]
+                ("matrix_max_delay_samples", U32),
+                ("object_controls", C.POINTER(ObjectControl)), ("object_control_count", U32)]
 
 
 class SerialView(C.Structure):
@@ -152,7 +164,8 @@ class MatrixBlockView(C.Structure):
 
 
 class PathView(C.Structure):
-    _fields_ = OUT_HEADER + [("id", C.c_char_p), ("occurrence", U64), ("alternative_value_set", C.c_char_p)]
+    _fields_ = OUT_HEADER + [("id", C.c_char_p), ("occurrence", U64), ("alternative_value_set", C.c_char_p),
+                            ("parameters", ControlRange * len(OBJECT_PARAMETERS))]
 
 
 class GroupView(C.Structure):
@@ -257,6 +270,19 @@ class AdmMatrixBus:
 
 
 @dataclass(frozen=True)
+class AdmControlRange:
+    """One enabled parameter on one object path entry (ABI 1.117).
+
+    The value includes the selected alternative and range clipping, before
+    composition with ancestors or the block. Infinite bounds are open.
+    """
+    parameter: str
+    value: float | bool
+    minimum: float
+    maximum: float
+
+
+@dataclass(frozen=True)
 class AdmBinding:
     """One signal's pack slot and source identity. Matrix inputs are listed in matrix_terms."""
     element_id: int
@@ -280,6 +306,8 @@ class AdmBinding:
     matrix_blocks: Tuple[AdmMatrixBlock, ...] = ()
     matrix_encode_pack_id: Optional[str] = None
     matrix_buses: Tuple[AdmMatrixBus, ...] = ()
+    # One tuple per object_path entry. Older libraries return an empty outer tuple.
+    object_controls: Tuple[Tuple[AdmControlRange, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -488,6 +516,45 @@ def _matrix_controls(library, config, variables, *, matrix_fir=False):
         config.matrix_variables = (MatrixVariable * len(entries))(*entries)
 
 
+def _object_control_array(library, controls):
+    if not library.can_read_adm_object_controls():
+        raise CapabilityError("adm_object_controls")
+    if not isinstance(controls, Mapping):
+        raise TypeError("object_controls must be a mapping keyed by audioObjectID")
+    entries = []
+    for identifier, values in controls.items():
+        key = _identifier("audioObjectID", identifier)
+        if not isinstance(values, Mapping):
+            raise TypeError(f"{identifier} controls must be a mapping keyed by parameter")
+        if not values:
+            raise ValueError(f"{identifier} requires at least one control")
+        for name, value in values.items():
+            if name not in OBJECT_PARAMETERS:
+                raise ValueError(f"unknown ADM object parameter {name!r}")
+            if name == "mute":
+                if not isinstance(value, bool):
+                    raise TypeError("mute must be a boolean")
+            else:
+                if isinstance(value, bool) or not isinstance(value, Real):
+                    raise TypeError(f"{name} must be a real number")
+                if not -sys.float_info.max <= value <= sys.float_info.max:
+                    raise ValueError(f"{name} must be finite")
+                if name == "gain" and value < 0:
+                    raise ValueError("gain must be nonnegative")
+            entries.append(ObjectControl(key, OBJECT_PARAMETERS.index(name), float(value)))
+    count = unsigned("object_control_count", len(entries), 32)
+    return (ObjectControl * count)(*entries)
+
+
+def _object_controls(library, config, controls):
+    if controls is None:
+        return
+    entries = _object_control_array(library, controls)
+    config.required_flags |= ADM_OBJECT_CONTROLS
+    config.object_controls = entries or None
+    config.object_control_count = len(entries)
+
+
 def _transport_map(mapping):
     if not isinstance(mapping, Mapping):
         raise TypeError("expected a mapping keyed by transport ID")
@@ -526,13 +593,16 @@ class AdmReader:
     residual phase shifts with a centred Hilbert FIR. Positive angles advance
     a cosine. The reader looks ahead while preserving timestamps and length.
     Constant phases work with matrix_variables=None or {} in this mode.
-    Both controls are off by default.
+    With ABI 1.117, object_controls maps audioObjectIDs to parameter values.
+    Use nonnegative linear gain, boolean mute, or position offsets (azimuth
+    and elevation in degrees, distance, or Cartesian x, y, z).
     """
 
     def __init__(self, library, source, *, programme: Optional[str] = None, epoch: int = 0,
                  complementary_objects: Tuple[str, ...] = (), xml_carrier: Optional[str] = None,
                  transport_id: Optional[str] = None, matrix_variables: Mapping[str, float | str] | None = None,
-                 matrix_fir: bool = False, _multi: bool = False):
+                 matrix_fir: bool = False, object_controls: Mapping[str, Mapping[str, float | bool]] | None = None,
+                 _multi: bool = False):
         if _multi:
             if not library.can_read_adm_multi_transport():
                 raise CapabilityError("adm_multi_transport")
@@ -569,6 +639,7 @@ class AdmReader:
             config.complementary_object_count = len(chosen)
             config.complementary_objects = (C.c_char_p * len(chosen))(*chosen)
         _matrix_controls(library, config, matrix_variables, matrix_fir=matrix_fir)
+        _object_controls(library, config, object_controls)
         self._handle = P()
         self._sources = []
         try:
@@ -757,12 +828,16 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
     for i in range(v.element_count):
         b = sized(BindingView)
         check("adm_binding", lib.call("adm_binding", handle, i, C.addressof(b)))
-        objects, packs, alternatives = [], [], []
+        objects, packs, alternatives, controls = [], [], [], []
         for j in range(b.object_path_count):
             path = sized(PathView)
             check("adm_binding_path", lib.call("adm_binding_path", handle, i, OBJECT_PATH, j, C.addressof(path)))
             objects.append((_text(path.id), path.occurrence))
             alternatives.append(_text(path.alternative_value_set))
+            if _has_field(path, "parameters"):
+                controls.append(tuple(
+                    AdmControlRange(name, bool(p.value) if name == "mute" else p.value, p.minimum, p.maximum)
+                    for name, p in zip(OBJECT_PARAMETERS, path.parameters) if p.enabled))
         for j in range(b.pack_path_count):
             path = sized(PathView)
             check("adm_binding_path", lib.call("adm_binding_path", handle, i, PACK_PATH, j, C.addressof(path)))
@@ -783,7 +858,7 @@ def _copy_metadata(lib, handle) -> AdmMetadata:
                                    _text(b.matrix_channel_id) if _has_field(b, "matrix_channel_id") else None,
                                    terms, blocks,
                                    _text(b.matrix_encode_pack_id) if _has_field(b, "matrix_encode_pack_id") else None,
-                                   tuple(buses)))
+                                   tuple(buses), tuple(controls)))
     groups = []
     for i in range(v.complementary_group_count):
         g = sized(GroupView)
@@ -811,6 +886,7 @@ class AdmSerialReader:
     With transports={id: channels, ...}, use read_multi() or read_multi_native().
     Configuration order defines the global tracks. Blocks may arrive in any order.
     matrix_variables uses the same units and names as AdmReader and applies to all frames.
+    object_controls applies only to parameters enabled in each snapshot (ABI 1.117).
 
     With matrix_fir=True (ABI 1.60), advance by the count returned from write()
     or write_multi(). Pull ready frames after each write. After the last input,
@@ -821,7 +897,8 @@ class AdmSerialReader:
     def __init__(self, library, *, sample_rate: int, channels: Optional[int] = None, programme: Optional[str] = None,
                  transport_id: Optional[str] = None, epoch: int = 0, transports: Optional[Mapping[str, int]] = None,
                  matrix_variables: Mapping[str, float | str] | None = None, matrix_fir: bool = False,
-                 matrix_max_delay_samples: int = 0):
+                 matrix_max_delay_samples: int = 0,
+                 object_controls: Mapping[str, Mapping[str, float | bool]] | None = None):
         self.library, self._handle = library, P()
         config = sized(SerialConfig)
         self._transports = {}
@@ -852,6 +929,7 @@ class AdmSerialReader:
         if config.matrix_max_delay_samples and not matrix_fir:
             raise ValueError("matrix_max_delay_samples requires matrix_fir=True")
         _matrix_controls(library, config, matrix_variables, matrix_fir=matrix_fir)
+        _object_controls(library, config, object_controls)
         diagnostic = sized(DiagnosticStruct)
         status = library.call("adm_serial_create", C.byref(config), C.byref(self._handle), C.byref(diagnostic))
         if status != OK:
@@ -891,6 +969,19 @@ class AdmSerialReader:
         status = self.library.call(operation, self._live(), *args)
         if status != OK:
             raise Error(operation, status)
+
+    def set_object_controls(self, object_controls: Mapping[str, Mapping[str, float | bool]]) -> None:
+        """Replace controls for future S-ADM snapshots. Pass {} to restore authored values.
+
+        The current snapshot and any buffered output retain their original settings.
+        """
+        handle = self._live()
+        entries = _object_control_array(self.library, object_controls)
+        diagnostic = sized(DiagnosticStruct)
+        operation = "adm_serial_set_object_controls"
+        status = self.library.call(operation, handle, entries or None, len(entries), C.byref(diagnostic))
+        if status != OK:
+            raise Error(operation, status, _diagnostic(diagnostic))
 
     def push(self, xml) -> AdmSerialFrame:
         """Apply a complete frame or chunk as text or bytes and copy the borrowed header."""
