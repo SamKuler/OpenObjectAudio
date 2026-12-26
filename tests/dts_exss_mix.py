@@ -194,9 +194,10 @@ class MixedAudio(unittest.TestCase):
         self.decode(units, '--presentation', '2', mode='core', reject=True)
 
     @staticmethod
-    def matrix_samples(count):
+    def matrix_samples(count, pair_bits=24):
         # Same signed ramps as dts_fixture::sample, in XLL set order.
-        return [tuple((1301 * ch + i) * (-1 if i % 2 else 1) / 2**23 for ch in (1, 2, 3))
+        scale = (2**(1 - pair_bits), 2**(1 - pair_bits), 2**-23)
+        return [tuple((1301 * ch + i) * (-1 if i % 2 else 1) * s for ch, s in enumerate(scale, 1))
                 for i in range(count)]
 
     def test_xll_matrix_input(self):
@@ -220,15 +221,51 @@ class MixedAudio(unittest.TestCase):
                 self.decode([unit], '--presentation', '2', mode='native-auto', reject=True)
                 self.decode([unit], '--presentation', '2', mode='xll', reject=True)
 
+    def test_xll_matrix_bands(self):
+        # Route each reconstructed input at unity. The pair uses 16-bit
+        # storage, the mono set 24-bit. Split the final upper-band segment
+        # across AUs and reverse the asset order at the recovery point.
+        samples = self.matrix_samples(2048, pair_bits=16)
+        for rate, channels in ((128000, 3), (176400, 3), (192000, 3), (192000, 2)):
+            ma = hd(self.root / f'ma-{rate}.dts').samples
+            primary = asset(b'', kind=17, static=False, extra=split(ma[0])[1])
+            name = 'matrix-pair' if channels == 2 else 'matrix'
+            payload = (self.root / f'{name}-{rate}.xll').read_bytes()
+
+            def unit(data, control=None, **buffer):
+                extra = asset(b'', kind=17, static=False, extra=data, **buffer)
+                return mix_au((primary, extra), (None, control), channels=(2, channels), unmapped=(1,),
+                              order=(1, 0) if control else (0, 1), clock=rate // 4, rates=(rate, rate))
+
+            routes = ((0, 1),) if channels == 2 else ((0, 1), (2, 0))
+            for inputs in routes:
+                with self.subTest(rate=rate, channels=channels, signals=inputs):
+                    rows = tuple(tuple(61 if ch == src else 0 for src in inputs) for ch in range(channels))
+                    units = [unit(payload[:-64], Matrix(0, rows), delay=1),
+                             unit(payload[-64:], offset=None), unit(payload)]
+                    active = [tuple(row[ch] for ch in inputs) for row in samples]
+                    expected = [(0., 0.)] * 2048 + active * 2
+                    report = self.compare(units, expected, rate=rate, ticks=2048, relative=0)
+                    self.check_xll(report, 3, muted=2)
+                    if args.cli:
+                        src = self.root / 'matrix.dts'
+                        src.write_bytes(b''.join(units))
+                        pcm = b''.join(pack('<ff', *pair) for pair in expected)
+                        self.check_xll_ranges(src, ('--dts-native-mix', '--presentation', '0'), pcm, 2048)
+            damaged = bytearray(payload)
+            damaged[-8] ^= 1  # Damage the last upper-band block, retaining the NAVI.
+            matrix = Matrix(0, IDENTITY + ((0, 0),) * (channels - 2))
+            self.decode([unit(damaged, matrix)], '--presentation', '0', reject=True)
+
     def test_xll_matrix_recovery(self):
         ma = hd(self.root / 'ma-stereo.dts').samples
         compatible = self.source(tuple(split(au)[0] for au in ma * 2))
         full = frames(self.decode(ma * 2, mode='xll-core')[1])
-        for rate in (12000, 24000, 48000, 96000):
+        for rate in (12000, 24000, 48000, 96000, 192000):
             with self.subTest(rate=rate):
                 units = matrix_programme(ma, (self.root / f'matrix-{rate}.xll').read_bytes(), rate)
                 count = 512 * rate // 48000
-                active = self.matrix_samples(count)
+                active = self.matrix_samples(count, pair_bits=16 if rate == 192000 else 24)
                 mute = [(0., 0., 0.)] * (2 * count)
                 fade = [tuple(x * i / (count - 1) for x in row) for i, row in enumerate(active)]
                 signals = mute + active * 2 + mute + fade + active

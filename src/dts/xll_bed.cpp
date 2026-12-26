@@ -178,7 +178,7 @@ void order_compatibility_bed(DtsPcmResult& result) {
 DtsPcmResult xll_interval(const HdLayout& layout, bool matrix) {
     const auto frames = exss_samples(layout.duration, layout.clock, layout.rate);
     if (!frames) return {.error = "fractional XLL sample count", .failure = Failure::corrupt};
-    if (*frames > 8192 || layout.rate > (matrix ? 96000u : 192000u) || layout.channels > Downmix::max_channels)
+    if (*frames > 8192 || layout.rate > 192000 || layout.channels > Downmix::max_channels)
         return {.error = "unsupported XLL interval", .failure = Failure::unsupported};
     DtsPcmResult result;
     if (!matrix) {
@@ -202,30 +202,33 @@ namespace {
 // TS 102 114 Tables 8-3 and 8-4. With no internal speaker coefficients,
 // the ExSS matrix receives the original channels in channel-set order.
 DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, const HdLayout& layout) {
-    if (!frame.navi_bytes || frame.bands != 1 || frame.channel_sets > xll::max_primary)
+    if (!frame.navi_bytes || !frame.bands || frame.bands > 2 || frame.channel_sets > xll::max_primary)
         throw std::string_view("unsupported_dts_xll_matrix_sets");
     auto result = xll_interval(layout, true);
     if (!result) return result;
-    if (frame.segments * frame.samples_per_segment != result.frames)
+    const auto samples = frame.segments * frame.samples_per_segment;
+    if (samples * frame.bands != result.frames)
         throw std::string_view("invalid_dts_xll_matrix_duration");
     std::array<xll::ChannelSet, xll::max_primary> sets;
     auto used = std::span(sets).first(frame.channel_sets);
     std::vector<std::int32_t> signals(result.frames * result.channels);
-    auto planes = std::span(signals);
-    std::span<std::int32_t> upper;
+    const auto plane_size = result.channels * samples;
+    auto planes = std::span(signals).first(plane_size);
+    auto upper = std::span(signals).subspan(plane_size);
     for (auto& set : used) {
         set = xll::read_set(data, frame, layout.rate, xll::Carrier::matrix);
-        if (set.bits > layout.bits || set.channels * result.frames > planes.size())
+        if (set.bits > layout.bits || set.channels * samples > planes.size())
             throw std::string_view("invalid_dts_xll_matrix_layout");
-        set.bind_planes(planes, upper, result.frames);
+        set.bind_planes(planes, upper, samples);
     }
     if (!planes.empty()) throw std::string_view("invalid_dts_xll_matrix_layout");
     xll::decode_segments(data, frame, used, xll::Carrier::matrix);
+    std::vector<std::int32_t> joined(frame.bands == 2 ? result.frames : 0);
     result.pcm.resize(signals.size());
     unsigned input{};
     for (const auto& set : used)
         for (unsigned ch = 0; ch < set.channels; ++ch)
-            set.write_pcm(ch, {}, std::span(result.pcm).subspan(input++), result.channels);
+            set.write_pcm(ch, joined, std::span(result.pcm).subspan(input++), result.channels);
     return result;
 }
 

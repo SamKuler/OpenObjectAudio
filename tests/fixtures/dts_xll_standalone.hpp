@@ -2,8 +2,63 @@
 #pragma once
 
 #include "dts_xll_buffer.hpp"
+#include "dts_uhd_bands.hpp"
 
 namespace dts_fixture::standalone {
+
+// Table 8-4. Leave the channels unassigned for an external matrix.
+// A 16-bit pair uses four-bit ABIT. Adding a 24-bit mono set widens ABIT
+// for both sets. Each band carries two segments and its own CRCs.
+inline Bytes matrix_bands(unsigned rate_code, bool add_mono) {
+    using dts_uhd_fixture::bands::analyse;
+    const auto signal = [](unsigned ch) {
+        return analyse(2048, [ch](unsigned i) { return sample(ch, i); });
+    };
+    const std::array channels{signal(0), signal(1), signal(2)};
+    struct Group { unsigned first, count, bits; };
+    constexpr Group layout[]{{0, 2, 16}, {2, 1, 24}};
+    const auto sets = std::span(layout).first(add_mono ? 2 : 1);
+    const unsigned allocation = add_mono ? 5 : 4;
+    Bytes body, payload;
+    Bits navi;
+    for (const auto& [first, count, bits] : sets) {
+        Bits h;
+        h.put(10, 9); h.put(4, count - 1); h.put(count, (1u << count) - 1);
+        h.put(5, bits - 1); h.put(5, bits - 1); h.put(4, rate_code);
+        h.put(4, 0); h.put(1, 0); h.put(1, 0); // No mapping coefficients, two bands.
+        h.put(1 + 6 * count, 0); h.put(3 + 6 * count, 0);
+        h.data.resize(8);
+        h.crc();
+        body.insert(body.end(), h.data.begin(), h.data.end());
+    }
+    for (unsigned band : {0u, 1u}) {
+        for (unsigned start : {0u, 512u}) {
+            for (const auto& [first, count, bits] : sets) {
+                const auto group = std::span(channels).subspan(first, count);
+                Bits part;
+                if (start) part.put(1, 1); // Reuse linear coding.
+                else {
+                    part.put(2, 2); part.put(allocation, 0); part.put(allocation, bits - 1);
+                }
+                for (const auto& ch : group)
+                    for (auto v : std::span(ch.codes[band]).subspan(start, 512)) part.put(bits, v);
+                if (band && !start) {
+                    part.put(5, 31);
+                    for (const auto& ch : group)
+                        for (auto x : ch.history) part.put(32, static_cast<unsigned>(x));
+                }
+                part.crc();
+                navi.put(16, static_cast<unsigned>(part.data.size() - 1));
+                payload.insert(payload.end(), part.data.begin(), part.data.end());
+            }
+        }
+    }
+    navi.crc();
+    body.insert(body.end(), navi.data.begin(), navi.data.end());
+    body.insert(body.end(), payload.begin(), payload.end());
+    while ((14 + body.size()) % 4) body.push_back(0);
+    return xll_frame(body, static_cast<unsigned>(sets.size()), false, 9, 3);
+}
 
 // §8.6.2.3. Both parallel matrices address L/R. The first folds in
 // 24-bit C, the second folds in the 16-bit surrounds. With two -3 dB

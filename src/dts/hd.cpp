@@ -150,9 +150,10 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
         if (!active) xll.inactive_sets |= static_cast<std::uint16_t>(1u << i);
         else selected_residual |= residual;
         mapping.add(fields.bits, channels, xll, data.subspan(offset + size), group, active);
-        // For higher rates the extra-band flag follows the speaker map.
-        // The ExSS asset's maximum rate is not the coded band count.
-        if (rate > 96000 && !mapping.complete) known = false;
+        // Table 8-4 places the extra-band flag after either mapping
+        // branch. Without speaker feeds we can locate it when the
+        // channel set leaves all mapping to the ExSS matrix.
+        if (rate > 96000 && (speaker_feeds ? !mapping.complete : fields.read(1) != 0)) known = false;
         if (known) {
             const auto count = dts::xll::read_band_count(fields.bits, rate);
             if (!count) throw Failure{"short_dts_xll_band_header"};

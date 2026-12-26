@@ -304,6 +304,7 @@ int main(int argc, char** argv) {
     for (auto [rate, base_code, code, ref] : {std::tuple{32000u, 3u, 3u, 0u},
                                             std::tuple{44100u, 8u, 7u, 1u},
                                             std::tuple{48000u, 13u, 13u, 2u}}) {
+        write("matrix-" + std::to_string(rate * 4) + ".xll", standalone::matrix_bands(code + 1, true), 1);
         for (bool upper : {false, true}) {
             Bytes stream, split, longer;
             std::array<Bytes, 3> units;
@@ -345,6 +346,7 @@ int main(int argc, char** argv) {
         while ((14 + body.size()) % 4) body.push_back(0);
         write("matrix-" + std::to_string(hz) + ".xll", xll_frame(body, 2, false, shift), 1);
     }
+    write("matrix-pair-192000.xll", standalone::matrix_bands(14, false), 1);
     Bytes pair_inputs;
     append_sets(pair_inputs, {{2, 0, 0}}, 24);
     while ((14 + pair_inputs.size()) % 4) pair_inputs.push_back(0);
