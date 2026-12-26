@@ -6,9 +6,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from dts_corpus import ALIASES
-from dts_xxch_reference_extensions import unit
+from dts_core_alignment import single
+from dts_hd_mp4_cli import hd
+from dts_xxch_reference_extensions import pulse, unit
+from fixtures.dts_embedded import alignment_parts
 from fixtures.dts_hd_file import aupr, programmes
 from streams_oracle import worker
 from verify_audio_tests import verify_audio, write_wave
@@ -25,6 +29,8 @@ class HraReference(unittest.TestCase):
         self.prefix = root / 'test'
         self.raw = root / 'test.dts'
         self.wrapped = root / 'test.dtshd'
+
+    def mixed(self):
         packets = []
         # Same component mask throughout. The front XBR contribution is in
         # preroll or in an AU with SUMF clear. Only the surround pair qualifies.
@@ -36,59 +42,114 @@ class HraReference(unittest.TestCase):
         self.raw.write_bytes(stream)
         title = aupr(0, 5, 96000, 1024, 1024, 4096, groups=0x84b)
         self.wrapped.write_bytes(programmes(stream, [title])[0])
+        self.references(stream, 1024)
 
-        # Local PCM is a control for the comparator only. The fixture above
-        # supplies independent expectations for the actual layer masks.
+    def references(self, stream, delay=0):
+        # Local PCM is a control for the comparator only. The fixtures
+        # supply independent expectations for the actual layer masks.
         decoded, meta = worker(STREAMS, 'dts-hra', stream, 'decode')
-        pcm = verify_audio.floats(decoded)[1024*8:]
+        pcm = verify_audio.floats(decoded)[delay*8:]
         self.planes = {role: pcm[i::8] for i, role in enumerate(meta['speakers'])}
         for role, samples in self.planes.items():
-            write_wave(root / f'test_{ALIASES.get(role, role)}.wav', 96000, [samples])
+            write_wave(self.raw.parent / f'test_{ALIASES.get(role, role)}.wav', meta['sample_rate'], [samples])
 
-    def run_check(self, path, pair, *options):
+    def run_check(self, path, required, *options):
         command = [sys.executable, '-B', VERIFY, 'check', STREAMS, path, self.prefix,
                    '--source', 'synthetic controls', '--reference-kind', 'self-test',
-                   '--require', 'xxch', 'x96', 'xbr', pair, '--min-snr-db', '80', *options]
+                   '--require', *required, '--min-snr-db', '80', *options]
         return subprocess.run(command, capture_output=True)
 
-    def verify(self, path, pair, *options):
-        result = self.run_check(path, pair, *options)
+    def verify(self, path, required, *options):
+        result = self.run_check(path, required, *options)
         self.assertTrue(result.stdout, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0 if report['passed'] else 1)
         return report
 
     def test_layer_activity_on_the_flagged_pair(self):
-        valid = self.verify(self.wrapped, 'sums')
+        self.mixed()
+        valid = self.verify(self.wrapped, ('xxch', 'x96', 'xbr', 'sums'))
         self.assertTrue(valid['passed'])
         self.assertEqual((valid['sample_rate'], valid['delay'], valid['samples']), (96000, 1024, 4096))
         self.assertEqual(valid['coverage']['matching_aus'], [3, 4])
         masks = valid['coverage']['activity_masks']
         self.assertEqual([row['xbr'] for row in masks], [2, 0, 1, 0x200, 0x202])
         self.assertTrue(all(row['x96'] == 0x787 and row['xxch'] == 0x180 for row in masks))
-        missing = self.verify(self.wrapped, 'sumf')
+        missing = self.verify(self.wrapped, ('xxch', 'x96', 'xbr', 'sumf'))
         self.assertFalse(missing['passed'])
         self.assertEqual(missing['coverage']['matching_aus'], [])
         self.assertTrue(all(row['exact'] for row in missing['channels'].values()))
 
+    def test_filter_tail_does_not_activate_a_pair(self):
+        def silent_front(ch, group, band):
+            return (0,) * 8 if ch in (1, 2) else pulse(ch, group, band)
+
+        first = unit(0, 7, 'none', 48000, external=True, es=False)
+        with patch('dts_xxch_reference_extensions.pulse', silent_front):
+            second = bytearray(unit(1, 7, 'none', 48000, external=True, es=False))
+        second[12] |= 0x20
+        self.raw.write_bytes(first + second)
+        self.references(first + second, 512)
+        for role in ('FL', 'FR'):
+            self.assertTrue(any(self.planes[role]))
+        result = self.verify(self.raw, ('xxch', 'sumf'), '--delay', '512')
+        self.assertTrue(all(ch['exact'] for ch in result['channels'].values()))
+        self.assertEqual(result['coverage']['matching_aus'], [])
+        self.assertFalse(result['passed'])
+
+    def test_joint_numbering(self):
+        root = self.raw.parent
+        subprocess.run([FIXTURE, root], check=True)
+        self.raw.write_bytes((root / 'xxch-join.dts').read_bytes())
+        for coding, name in [('local', 'lsr'), ('dca', 'rss')]:
+            self.references((root / f'xxch-{name}.dts').read_bytes())
+            result = self.verify(self.raw, ('xxch', 'x96'), '--delay', '0', '--joint-coding', coding)
+            self.assertTrue(result['passed'])
+            self.assertEqual(result['joint_coding'], coding)
+            self.assertTrue(all(ch['exact'] for ch in result['channels'].values()))
+        wrong = self.verify(self.raw, ('xxch', 'x96'), '--delay', '0', '--joint-coding', 'local')
+        self.assertFalse(wrong['passed'])
+        self.assertEqual([k for k, v in wrong['channels'].items() if not v['passed']], ['Rsr'])
+        self.assertEqual(self.run_check(self.raw, ('xxch', 'x96'), '--delay', '0').returncode, 1)
+
+    def test_fragmented_core(self):
+        root = self.raw.parent
+        subprocess.run([FIXTURE, root], check=True)
+        frames = [bytearray(v) for v in hd(root / 'xxch-5.dts', repeat=2).samples[:4]]
+        for i, data in enumerate(frames):
+            data[12] |= 0x20 if i < 2 else 0x10
+        self.references(b''.join(frames))
+        # Each first packet carries only the Core sync, each following
+        # packet finishes its header and audio. XXCH remains one per AU.
+        parts = alignment_parts(frames, 2, kind=20, channels=8)
+        self.raw.write_bytes(b''.join(single(parts)))
+        for flag, positions in [('sumf', [0, 1]), ('sums', [2, 3])]:
+            result = self.verify(self.raw, ('xxch', flag), '--delay', '0')
+            self.assertTrue(result['passed'])
+            self.assertEqual(result['coverage']['matching_aus'], positions)
+            self.assertTrue(all(ch['exact'] for ch in result['channels'].values()))
+
     def test_reference_layout_and_clock(self):
+        self.mixed()
         # A matched subset of the expected speakers must not pass by itself.
         extra = self.prefix.with_name('test_Cs.wav')
         write_wave(extra, 96000, [self.planes['FC']])
-        self.assertEqual(self.run_check(self.wrapped, 'sums').returncode, 1)
+        self.assertEqual(self.run_check(self.wrapped, ('xxch',)).returncode, 1)
         extra.unlink()
         write_wave(self.prefix.with_name('test_C.wav'), 48000, [self.planes['FC']])
-        self.assertEqual(self.run_check(self.wrapped, 'sums').returncode, 1)
+        self.assertEqual(self.run_check(self.wrapped, ('xxch',)).returncode, 1)
 
     def test_raw_delay_and_channel_identity(self):
-        self.assertTrue(self.verify(self.raw, 'sums', '--delay', '1024')['passed'])
-        self.assertFalse(self.verify(self.raw, 'sums', '--delay', '1023')['passed'])
+        self.mixed()
+        self.assertTrue(self.verify(self.raw, ('xxch',), '--delay', '1024')['passed'])
+        self.assertFalse(self.verify(self.raw, ('xxch',), '--delay', '1023')['passed'])
         write_wave(self.prefix.with_name('test_Lss.wav'), 96000, [self.planes['Lsr']])
-        report = self.verify(self.wrapped, 'sums')
+        report = self.verify(self.wrapped, ('xxch', 'x96', 'xbr', 'sums'))
         self.assertFalse(report['passed'])
         self.assertEqual([k for k, v in report['channels'].items() if not v['passed']], ['Lss'])
 
 
 if __name__ == '__main__':
     STREAMS = Path(sys.argv.pop(1))
+    FIXTURE = Path(sys.argv.pop(1))
     unittest.main()

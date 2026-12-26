@@ -84,6 +84,8 @@ def coverage(rows, activity, required, rate, delay, length):
     for i, (row, masks) in enumerate(zip(rows, activity)):
         if row['offset'] != masks['offset']:
             raise ValueError(f'AU {i}: activity and inspect disagree on byte offset')
+        if 'core_window' in masks:
+            row.update(masks.pop('core_window'))
         flags = {key for key in ('sumf', 'sums') if row[key]}
         if row['audio_mode'] == 3:
             flags.add('amode3')
@@ -108,8 +110,11 @@ def coverage(rows, activity, required, rate, delay, length):
                           core_extension_id=row.get('core_extension_id'), component_mask=mask,
                           compared_in_full=included, **masks))
         if included and required <= flags | declared:
-            if all(masks[k] for k in required.intersection(LAYERS)) and all(
-                    masks[k] & masks['primary'] & pair for k in required & {'xbr', 'x96'} for pair in pairs):
+            active = all(masks[k] for k in required.intersection(LAYERS))
+            paired = all(masks['active_primary'] & pair for pair in pairs)
+            corrected = all(masks[k] & masks['primary'] & pair
+                            for k in required & {'xbr', 'x96'} for pair in pairs)
+            if active and paired and corrected:
                 matches.append(i)
         position = end
     return dict(required=sorted(required), flag_counts=flag_counts, declared=layers, matching_aus=matches,
@@ -134,9 +139,10 @@ def compare(path, values, rate, threshold):
 def check(args):
     tool = args.streams.resolve()
     probe = tool.with_name('ooa_dts_hra_activity' + tool.suffix)
+    joint = ['--joint-coding', args.joint_coding] if args.joint_coding else []
     with tempfile.TemporaryDirectory() as work:
         out = Path(work) / 'bed.f32le'
-        meta = json.loads(subprocess.check_output([tool, 'decode', 'dts-hra', args.input, out]))
+        meta = json.loads(subprocess.check_output([tool, 'decode', 'dts-hra', args.input, out, *joint]))
         if meta['backend_profile'] != 'native_hra' or meta['fallback_units']:
             raise ValueError('expected complete HRA decoding')
         pcm = floats(out.read_bytes())
@@ -149,7 +155,7 @@ def check(args):
         raise ValueError(f'WAV channel mismatch: missing {sorted(expected - supplied)}, '
                          f'unmapped {sorted(supplied - expected)}')
     rows = [json.loads(row) for row in subprocess.check_output([tool, 'inspect', 'dts', args.input]).splitlines()]
-    timing, *activity = map(json.loads, subprocess.check_output([probe, args.input]).splitlines())
+    timing, *activity = map(json.loads, subprocess.check_output([probe, args.input, *joint]).splitlines())
     if timing:
         delay, length = timing['delay'], timing['samples']
         if rate != timing['sample_rate'] or args.delay not in (None, delay):
@@ -170,6 +176,7 @@ def check(args):
         values = pcm[delay*channels+i:(delay+length)*channels:channels]
         results[role] = compare(wave_path(args.prefix, role), values, rate, args.min_snr_db)
     return dict(source=args.source, reference_kind=args.reference_kind, input_sha256=sha256(args.input),
+                joint_coding=meta.get('joint_coding', 'automatic'),
                 streams_sha256=sha256(tool), activity_probe_sha256=sha256(probe),
                 sample_rate=rate, delay=delay, delay_source='AUPR-HDR' if timing else 'supplied',
                 samples=length, access_units=len(rows), coverage=evidence, channels=results,
@@ -189,6 +196,8 @@ def main():
     run.add_argument('prefix', type=Path, help='mono reference stem, e.g. refs/probe for refs/probe_L.wav')
     run.add_argument('--source', required=True, help='reported encoder/version or corpus revision')
     run.add_argument('--reference-kind', choices=('master', 'decoder', 'self-test'), required=True)
+    run.add_argument('--joint-coding', choices=('local', 'dca'),
+                     help='select the same joint source numbering for PCM and subband activity')
     run.add_argument('--delay', type=int, help='raw input delay at output rate, read from AUPR-HDR for .dtshd')
     run.add_argument('--require', nargs='+', choices=(*LAYERS, 'amode3', 'sumf', 'sums'), required=True,
                      help='one complete compared AU must exercise all named features together')

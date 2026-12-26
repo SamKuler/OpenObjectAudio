@@ -2,6 +2,7 @@
 // Source-tree verification probe. Masks are DTS speaker positions (Table 6-22)
 // of the coded feeds, before the sum/difference transform and inverse downmix.
 #include "../src/dts/coded_input.hpp"
+#include "../src/dts/core_span.hpp"
 #include "../src/dts/core_subbands.hpp"
 #include "../src/dts/speaker_masks.hpp"
 
@@ -9,20 +10,21 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <vector>
 
 namespace {
 using namespace ooa;
 using namespace ooa::dts;
 
 struct Activity {
-    unsigned primary{}, xbr{}, x96{}, xxch{};
+    unsigned primary{}, active_primary{}, xbr{}, x96{}, xxch{};
 };
 
-// Decode the same AU twice from the same predictor and noise state. Removing
-// XBR keeps the X96 clock, channel sets, and both predictors intact.
-Activity measure(CoreSubbands& decoder, const DtsAccessUnitResult& au, std::span<const std::uint8_t> packet) {
-    if (!au.has_core() || au.hd.requires_presentation())
-        throw std::string_view("expected one complete Core with one HRA presentation");
+using Bytes = std::span<const std::uint8_t>;
+
+CoreExtensions extensions(const DtsAccessUnitResult& au, Bytes packet) {
+    if (au.hd.requires_presentation())
+        throw std::string_view("expected one HRA presentation");
     CoreExtensions parts;
     for (const auto& component : std::span(au.asset().components).first(au.asset().component_count)) {
         const auto bytes = packet.subspan(au.exss_offset + component.byte_offset, component.byte_count);
@@ -34,6 +36,50 @@ Activity measure(CoreSubbands& decoder, const DtsAccessUnitResult& au, std::span
         default: throw std::string_view("expected HRA components");
         }
     }
+    return parts;
+}
+
+Activity measure(unsigned mode, const CoreBands& base, const std::optional<CoreBands>& corrected = {}) {
+    Activity result;
+    const auto primary = core_primary_order(mode).size();
+    const auto& final = corrected ? *corrected : base;
+    const auto active = [](const auto& plane) {
+        return std::ranges::any_of(plane, [](const auto& block) {
+            return std::ranges::any_of(block, [](auto sample) { return sample != 0; });
+        });
+    };
+    for (unsigned c = 0; c < base.channels.size(); ++c) {
+        const auto bit = hd_speaker(base.order[c]).bit;
+        if (c < primary) {
+            result.primary |= bit;
+            // Test the actual matrix input. Synthesis tails can outlast a coded pulse.
+            if (final.x96.empty() ? active(final.channels[c]) : active(final.x96[c]))
+                result.active_primary |= bit;
+        }
+        if (corrected && (base.x96.empty() ? corrected->channels[c] != base.channels[c]
+                                          : corrected->x96[c] != base.x96[c]))
+            result.xbr |= bit;
+        // The low half of X96 already contains Core. Above band 31
+        // the comparison is against a zero extension.
+        if (!base.x96.empty()) {
+            for (unsigned b = 0; b < base.channels[c].size(); ++b) {
+                CoreBlock96 low{};
+                std::ranges::copy(base.channels[c][b], low.begin());
+                if (base.x96[c][b] != low) {
+                    result.x96 |= bit;
+                    break;
+                }
+            }
+        }
+        if (!base.xxch.empty() && c >= primary && active(base.channels[c]))
+            result.xxch |= bit;
+    }
+    return result;
+}
+
+// Removing XBR from a copy of the same AU keeps the X96 clock,
+// channel sets, prediction history and noise state intact.
+Activity complete(CoreSubbands& decoder, const DtsAccessUnitResult& au, CoreExtensions parts) {
     const auto& frame = au.core;
     CoreExtension ext = CoreExtension::none;
     if (hra_uses_x96(au.asset())) ext = CoreExtension::x96;
@@ -46,36 +92,41 @@ Activity measure(CoreSubbands& decoder, const DtsAccessUnitResult& au, std::span
         parts.xbr = {};
     }
     const auto base = decoder.decode(frame, ext, parts);
-    Activity result;
-    const auto primary = core_primary_order(frame.audio_mode).size();
-    for (unsigned c = 0; c < base.channels.size(); ++c) {
-        const auto bit = hd_speaker(base.order[c]).bit;
-        if (c < primary) result.primary |= bit;
-        if (corrected && (base.x96.empty() ? corrected->channels[c] != base.channels[c]
-                                          : corrected->x96[c] != base.x96[c]))
-            result.xbr |= bit;
-        // The low half of X96 already contains Core. Above band 31
-        // the comparison is against a zero extension.
-        if (!base.x96.empty()) {
-            for (unsigned b = 0; b < frame.blocks; ++b) {
-                CoreBlock96 low{};
-                std::ranges::copy(base.channels[c][b], low.begin());
-                if (base.x96[c][b] != low) {
-                    result.x96 |= bit;
-                    break;
-                }
-            }
-        }
-        if (!base.xxch.empty() && c >= primary &&
-            std::ranges::any_of(base.channels[c], [](const auto& block) { return block != CoreBlock{}; }))
-            result.xxch |= bit;
-    }
-    return result;
+    return measure(frame.audio_mode, base, corrected);
 }
+
+void report(std::uint64_t offset, Activity result, const DtsFrame* window = nullptr, unsigned count = 1) {
+    std::cout << R"({"offset":)" << offset << R"(,"primary":)" << result.primary
+              << R"(,"active_primary":)" << result.active_primary
+              << R"(,"xbr":)" << result.xbr << R"(,"x96":)" << result.x96 << R"(,"xxch":)" << result.xxch;
+    if (window) {
+        // inspect only sees the original fragments. Read both raw flags
+        // from the reassembled header, including SUMF on AMODE 3.
+        const auto flags = core_pair_flags(*window);
+        std::cout << R"(,"core_window":{"audio_mode":)" << window->audio_mode
+                  << R"(,"core_samples":)" << window->samples / count
+                  << R"(,"core_rate_hz":)" << window->sample_rate
+                  << R"(,"sumf":)" << std::boolalpha << flags.sumf << R"(,"sums":)" << flags.sums << '}';
+    }
+    std::cout << "}\n";
+}
+
+struct Interval {
+    std::uint64_t offset;
+    std::vector<std::uint8_t> xxch;
+};
+
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc != 2) throw std::string_view("usage: ooa_dts_hra_activity INPUT");
+    auto coding = core::JointCoding::automatic;
+    if (argc == 4 && std::string_view(argv[2]) == "--joint-coding") {
+        const std::string_view name(argv[3]);
+        if (name == "local") coding = core::JointCoding::local;
+        if (name == "dca") coding = core::JointCoding::dca;
+    }
+    if (argc != 2 && coding == core::JointCoding::automatic)
+        throw std::string_view("usage: ooa_dts_hra_activity INPUT [--joint-coding local|dca]");
     std::ifstream file(argv[1], std::ios::binary);
     if (!file) throw std::string_view("cannot open DTS input");
     if (const auto header = read_hd_file(file)) {
@@ -87,16 +138,37 @@ int main(int argc, char** argv) try {
         std::cout << "null\n";
     }
     CodedInput input(argv[1]);
-    CoreSubbands decoder;
+    CoreSubbands decoder(coding);
+    CoreSpan span;
+    std::vector<Interval> intervals;
     ExssStatics statics;
     while (input.next()) {
-        const auto unit = input.parse([&](auto b, bool end) { return inspect_exss_chain(b, end, statics); });
-        const auto result = measure(decoder, unit, input.view().first(unit.consumed_bytes));
-        std::cout << R"({"offset":)" << input.offset << R"(,"primary":)" << result.primary
-                  << R"(,"xbr":)" << result.xbr << R"(,"x96":)" << result.x96
-                  << R"(,"xxch":)" << result.xxch << "}\n";
+        auto unit = input.parse([&](auto b, bool end) { return inspect_exss_chain(b, end, statics); });
+        const auto packet = input.view().first(unit.consumed_bytes);
+        const auto parts = extensions(unit, packet);
+        const bool split = !unit.has_core();
+        if (split && unit.asset().component_mask != 0x50)
+            throw std::string_view("expected one Core or a fragmented Core with XXCH");
+        if (const auto error = span.push(unit, packet); !error.empty()) throw error;
+        if (!split) {
+            report(input.offset, complete(decoder, unit, parts));
+        } else {
+            // Construction 20 carries a separate XXCH for each ExSS interval.
+            // CoreSpan bounds the group and checks its clock before decoding.
+            intervals.push_back({input.offset, {parts.xxch.begin(), parts.xxch.end()}});
+            if (!span.pending()) {
+                const auto count = static_cast<unsigned>(intervals.size());
+                std::vector<Bytes> rear;
+                for (const auto& interval : intervals) rear.emplace_back(interval.xxch);
+                const auto windows = decoder.decode_windows(unit.core, count, rear);
+                for (unsigned i = 0; i < count; ++i)
+                    report(intervals[i].offset, measure(unit.core.audio_mode, windows[i]), &unit.core, count);
+                intervals.clear();
+            }
+        }
         input.advance(unit.consumed_bytes);
     }
+    if (span.pending()) throw std::string_view("incomplete DTS Core window");
     return 0;
 } catch (std::string_view error) {
     std::cerr << error << '\n';

@@ -378,7 +378,8 @@ if(BUILD_TESTING)
             target_link_libraries(ooa_dts_hra_activity PRIVATE ooa_dts_core ooa_native_container)
             set_target_properties(ooa_dts_hra_activity PROPERTIES CXX_EXTENSIONS OFF)
             add_test(NAME ooa.dts_hra_reference COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/dts_hra_reference.py" $<TARGET_FILE:ooa_streams>)
+                "${PROJECT_SOURCE_DIR}/tests/dts_hra_reference.py" $<TARGET_FILE:ooa_streams>
+                $<TARGET_FILE:ooa_dts_host_fixture>)
             ooa_stream_test(dts_xbr ooa_dts_core)
             ooa_stream_test(dts_xxch ooa_dts_core)
             ooa_stream_test(dts_xxch_sets ooa_dts_core)
