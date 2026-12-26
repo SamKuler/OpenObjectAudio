@@ -80,16 +80,16 @@ class Session {
             if (!period_bytes_left_) {
                 ooa_transport_period period{};
                 const auto rc = peek_(queue_, &period);
-                if (rc == OOA_TRANSPORT_END) {
-                    status_.trailing_frames = filled / stride_;
-                    if (total_ && sent + status_.trailing_frames != total_) return State::invalid_source;
-                    return filled ? State::incomplete_packet : State::drained;
-                }
                 if (rc == OOA_TRANSPORT_NEED_INPUT) return State::underrun;
-                if (rc != OOA_TRANSPORT_OK) return State::invalid_source;
-                if ((period.source_rate_hz && period.source_rate_hz != content_rate_) ||
+                if (rc != OOA_TRANSPORT_OK && rc != OOA_TRANSPORT_END) return State::invalid_source;
+                // The declared length belongs to this programme, including
+                // any prefix read into a packet that cannot be submitted.
+                if (rc == OOA_TRANSPORT_END ||
+                    (period.source_rate_hz && period.source_rate_hz != content_rate_) ||
                     (period.source_channels && period.source_channels != content_channels_)) {
                     status_.trailing_frames = filled / stride_;
+                    if (total_ && sent + status_.trailing_frames != total_) return State::invalid_source;
+                    if (rc == OOA_TRANSPORT_END) return filled ? State::incomplete_packet : State::drained;
                     if (change && !late && !filled && period.first_carrier_frame == origin_ + sent)
                         *change = {reinterpret_cast<std::uintptr_t>(queue_), period};
                     return State::discontinuity;

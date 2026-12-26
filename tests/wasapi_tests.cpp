@@ -556,6 +556,50 @@ void programme_chain() {
     CHECK(session.resume_programme(L"C", source.queue, mono).state == State::invalid_source);
 }
 
+void programme_length() {
+    // End the same 32 ms programme at EOF or at the first stereo period.
+    constexpr unsigned frames = 6144;
+    std::array<std::optional<std::uint8_t>, 5> blocks{};
+    const auto first = eac3_fixture::channel_frame(1, false, 2048, false, {}, {}, {.later_dynrng = blocks});
+    const auto next = eac3_fixture::channel_frame(2, false, 2048, false, {}, {}, {.later_dynrng = blocks});
+    struct Run { unsigned buffer, total; };
+    for (bool change : {false, true}) {
+        for (const auto [buffer, total] : {Run{1536, 0}, Run{1536, frames}, Run{1536, 2 * frames},
+                                           Run{4096, 2 * frames}, Run{2 * frames, 2 * frames}}) {
+            Source source;
+            source.push(first);
+            if (change) source.push(next);
+            source.finish();
+            Endpoint device;
+            device.frames = buffer;
+            Session session(device);
+            auto status = session.start(L"mono", source.queue, {48000, 4, 0, buffer, total});
+            while (status.state == State::running) status = session.pump(1000);
+            const bool mismatch = total && total != frames;
+            const auto expected = change ? State::discontinuity : State::drained;
+            CHECK(status.state == (mismatch ? State::invalid_source : expected));
+            CHECK(!status.hresult && status.submitted_frames == frames / buffer * buffer);
+            CHECK(status.trailing_frames == frames % buffer);
+            if (!mismatch) CHECK(status.clock_position == 3 * frames);
+            CHECK(device.received.size() == status.submitted_frames * 4);
+            CHECK(std::equal(device.received.begin(), device.received.end(), source.wire.begin()));
+            if (!change) continue;
+            ooa_transport_period head{};
+            if (mismatch) {
+                CHECK(session.probe(L"stereo", source.queue, stereo).result == Output::Probe::Result::invalid_source);
+                CHECK(session.resume_programme(L"stereo", source.queue, stereo).state == State::invalid_source);
+                CHECK(device.opens == 1);
+            }
+            CHECK(source.api.peek_output(source.queue, &head) == OOA_TRANSPORT_OK);
+            CHECK(head.first_carrier_frame == frames && head.source_channels == 2);
+            if (!mismatch) {
+                CHECK(session.probe(L"stereo", source.queue, stereo).result == Output::Probe::Result::supported);
+                CHECK(session.resume_programme(L"stereo", source.queue, stereo).state == State::running);
+            }
+        }
+    }
+}
+
 void programme_boundary_ownership() {
     // The next 1024-frame period changes from stereo to 5.1 at frame 512.
     const auto next = dts_fixture::core(768, true, 16, 13, true, {32, 0});
@@ -1085,6 +1129,7 @@ int main() {
     negotiation_and_restart();
     programme_switch();
     programme_chain();
+    programme_length();
     programme_boundary_ownership();
     extension_rate();
     short_packet();
