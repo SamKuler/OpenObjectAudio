@@ -299,12 +299,14 @@ int main(int argc, char** argv) {
     mode1::append(prefetched, pbr::packet(base, xll.subspan(100), {.sync = false}));
     write("d4-pbr-prefetch.dts", prefetched, 1);
     const auto independent = standalone::waveform(2, 0);
+    const Set matrix_pair{.channels = 2, .first_channel = 0, .mask = 0, .storage = 16};
     // The first full-rate pair warms the filter for the residual on the
     // second, inherited AU. Quarter-rate Core assets need 1024 ticks.
     for (auto [rate, base_code, code, ref] : {std::tuple{32000u, 3u, 3u, 0u},
                                             std::tuple{44100u, 8u, 7u, 1u},
                                             std::tuple{48000u, 13u, 13u, 2u}}) {
-        write("matrix-" + std::to_string(rate * 4) + ".xll", standalone::matrix_bands(code + 1, true), 1);
+        write("matrix-" + std::to_string(rate * 4) + ".xll",
+              standalone::matrix_bands(code + 1, {matrix_pair, {1, 2, 0}}), 1);
         for (bool upper : {false, true}) {
             Bytes stream, split, longer;
             std::array<Bytes, 3> units;
@@ -346,7 +348,30 @@ int main(int argc, char** argv) {
         while ((14 + body.size()) % 4) body.push_back(0);
         write("matrix-" + std::to_string(hz) + ".xll", xll_frame(body, 2, false, shift), 1);
     }
-    write("matrix-pair-192000.xll", standalone::matrix_bands(14, false), 1);
+    write("matrix-pair-192000.xll", standalone::matrix_bands(14, {matrix_pair}), 1);
+    // Four active sets in wire order. The fixed mono lies between
+    // replacement groups 3 and 1. Group 2 supplies the final signal.
+    const auto version = [](unsigned group, unsigned first, bool active, unsigned count = 1) {
+        return Set{.channels = count, .first_channel = first, .mask = 0, .replacement = group, .active = active};
+    };
+    const auto matrix_sets = [&](std::string name, std::initializer_list<Set> sets) {
+        Bytes body;
+        append_sets(body, sets, 24, true, {24, 4});
+        while ((14 + body.size()) % 4) body.push_back(0);
+        write("matrix-" + name + ".xll", xll_frame(body, static_cast<unsigned>(sets.size()), true), 1);
+    };
+    for (unsigned selection : {0u, 3u, 5u, 6u}) {
+        const auto sets = {version(3, 0, !(selection & 1), 2), version(3, 2, selection & 1, 2), Set{1, 8, 0},
+                           version(1, 4, !(selection & 2)), version(1, 5, selection & 2),
+                           version(2, 6, !(selection & 4)), version(2, 7, selection & 4)};
+        const auto suffix = "-" + std::to_string(selection);
+        matrix_sets("48000" + suffix, sets);
+        write("matrix-192000" + suffix + ".xll", standalone::matrix_bands(14, sets), 1);
+    }
+    matrix_sets("missing", {version(1, 0, false), version(1, 1, false), {2, 2, 0}});
+    matrix_sets("conflict", {version(1, 0, true), version(1, 1, true)});
+    matrix_sets("width", {version(1, 0, true, 2), version(1, 2, false)});
+    matrix_sets("interleaved", {version(1, 0, false), {1, 1, 0}, version(1, 2, true)});
     Bytes pair_inputs;
     append_sets(pair_inputs, {{2, 0, 0}}, 24);
     while ((14 + pair_inputs.size()) % 4) pair_inputs.push_back(0);

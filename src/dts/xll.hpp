@@ -110,6 +110,7 @@ struct Band {
 // separately predicted upper band and a per-channel synthesis history.
 struct ChannelSet : Band {
     unsigned channels{}, bits{}, storage_bits{}, allocation_bits{};
+    unsigned replacement{}; // Table 8-7, zero for a fixed channel set.
     Mapping map{}; // Direct speaker feeds in the main XLL stream.
     unsigned residual_mask{}; // Original set order. Each set bit needs the corresponding Core signal.
     unsigned bands{1};

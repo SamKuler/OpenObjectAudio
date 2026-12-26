@@ -9,32 +9,36 @@ namespace dts_fixture::standalone {
 // Table 8-4. Leave the channels unassigned for an external matrix.
 // A 16-bit pair uses four-bit ABIT. Adding a 24-bit mono set widens ABIT
 // for both sets. Each band carries two segments and its own CRCs.
-inline Bytes matrix_bands(unsigned rate_code, bool add_mono) {
-    using dts_uhd_fixture::bands::analyse;
-    const auto signal = [](unsigned ch) {
-        return analyse(2048, [ch](unsigned i) { return sample(ch, i); });
-    };
-    const std::array channels{signal(0), signal(1), signal(2)};
-    struct Group { unsigned first, count, bits; };
-    constexpr Group layout[]{{0, 2, 16}, {2, 1, 24}};
-    const auto sets = std::span(layout).first(add_mono ? 2 : 1);
-    const unsigned allocation = add_mono ? 5 : 4;
+inline Bytes matrix_bands(unsigned rate_code, std::initializer_list<Set> sets) {
+    using namespace dts_uhd_fixture::bands;
+    std::vector<Channel> channels;
+    const auto width = [](const Set& set) { return set.storage ? set.storage : 24u; };
+    const unsigned allocation = sets.size() == 1 && width(*sets.begin()) == 16 ? 4 : 5;
     Bytes body, payload;
     Bits navi;
-    for (const auto& [first, count, bits] : sets) {
+    for (const auto& set : sets) {
+        const auto count = set.channels, bits = width(set);
+        for (unsigned ch = 0; ch < count; ++ch)
+            channels.push_back(analyse(2048, [&](unsigned i) { return sample(set.first_channel + ch, i); }));
         Bits h;
-        h.put(10, 9); h.put(4, count - 1); h.put(count, (1u << count) - 1);
+        const unsigned size = set.replacement ? 12 : 10;
+        h.put(10, size - 1); h.put(4, count - 1); h.put(count, (1u << count) - 1);
         h.put(5, bits - 1); h.put(5, bits - 1); h.put(4, rate_code);
-        h.put(4, 0); h.put(1, 0); h.put(1, 0); // No mapping coefficients, two bands.
+        h.put(2, 0); h.put(2, set.replacement);
+        if (set.replacement) h.put(1, set.active);
+        h.put(1, 0); h.put(1, 0); // No mapping coefficients, two bands.
         h.put(1 + 6 * count, 0); h.put(3 + 6 * count, 0);
-        h.data.resize(8);
+        h.data.resize(size - 2);
         h.crc();
         body.insert(body.end(), h.data.begin(), h.data.end());
     }
     for (unsigned band : {0u, 1u}) {
         for (unsigned start : {0u, 512u}) {
-            for (const auto& [first, count, bits] : sets) {
-                const auto group = std::span(channels).subspan(first, count);
+            auto remaining = std::span(channels);
+            for (const auto& set : sets) {
+                const auto bits = width(set);
+                const auto group = remaining.first(set.channels);
+                remaining = remaining.subspan(set.channels);
                 Bits part;
                 if (start) part.put(1, 1); // Reuse linear coding.
                 else {

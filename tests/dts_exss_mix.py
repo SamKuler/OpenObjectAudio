@@ -227,10 +227,10 @@ class MixedAudio(unittest.TestCase):
                 self.decode([unit], '--presentation', '0', reject=True)
 
     @staticmethod
-    def matrix_samples(count, pair_bits=24):
+    def matrix_samples(count, pair_bits=24, channels=(0, 1, 2)):
         # Same signed ramps as dts_fixture::sample, in XLL set order.
-        scale = (2**(1 - pair_bits), 2**(1 - pair_bits), 2**-23)
-        return [tuple((1301 * ch + i) * (-1 if i % 2 else 1) * s for ch, s in enumerate(scale, 1))
+        scale = [(ch + 1, 2**(1 - pair_bits) if ch < 2 else 2**-23) for ch in channels]
+        return [tuple((1301 * ch + i) * (-1 if i % 2 else 1) * s for ch, s in scale)
                 for i in range(count)]
 
     def test_xll_matrix_input(self):
@@ -319,6 +319,85 @@ class MixedAudio(unittest.TestCase):
                 report = self.compare(units, expected, lookahead=lead, relative=1e-6)
                 self.check_xll(report, 3, core=1, muted=2, faded=2, counts=(2, 0, 0))
                 self.decode(units[:2], '--presentation', '0', reject=True)
+
+    def test_xll_matrix_versions(self):
+        # The main stereo bed waits one AU, the matrix input waits two.
+        # AUs 2 and 3 carry the complete next version while playing the
+        # preceding one. The matrix changes on the playback clock at AU 3.
+        stereo = (self.root / 'xll-stereo.dts').read_bytes()
+        main = xll_parts([stereo] * 6, kind=17)
+        mono = ((61, 61), (0, 49), (49, 0))
+        controls = (Matrix(61, IDENTITY + mono), None, None,
+                    Matrix(61, IDENTITY[::-1] + mono), None, None)
+        for rate in (48000, 192000):
+            with self.subTest(rate=rate):
+                a, b, c, d = [(self.root / f'matrix-{rate}-{v}.xll').read_bytes() for v in (0, 3, 5, 6)]
+                chunks = ((a[:4], 2, 0), (a[4:], 0, None), (b, 1, 0), (c, 1, 0),
+                          (d[:4], 1, 0), (d[4:], 0, None))
+                units = []
+                for i, (data, delay, offset) in enumerate(chunks):
+                    extra = asset(b'', kind=17, static=False, extra=data, delay=delay, offset=offset)
+                    units.append(mix_au((main[i], extra), (None, controls[i]), channels=(2, 5), unmapped=(1,),
+                                        rates=(48000, rate), order=(i % 2, 1 - i % 2)))
+
+                # Signed ramps in the active sets' original channel order.
+                # The pair and two mono groups switch independently.
+                samples = 512 * rate // 48000
+                active = ((0, 1, 8, 4, 6), (2, 3, 8, 5, 6), (2, 3, 8, 4, 7), (0, 1, 8, 5, 7))
+                signals = [row for group in active for row in self.matrix_samples(samples, channels=group)]
+                if rate != 48000:
+                    signals = resample(signals, rate, 48000)
+                primary = self.matrix_samples(512, channels=(0, 1))
+                pcm = bytearray(512 * 8)
+                for row in primary:
+                    pcm.extend(pack('<2f', *row))
+                quiet = gain(-6) / 32768
+                for n, (x, y, both, right, left) in enumerate(signals):
+                    mix = max(0, min(1, (n - 512) / 512))
+                    l, r = primary[n % 512]
+                    l += x * (1 - mix) + y * mix + both + quiet * left
+                    r += y * (1 - mix) + x * mix + both + quiet * right
+                    pcm.extend(pack('<2f', l, r))
+                report = self.compare(units, frames(pcm), lookahead=0 if rate == 48000 else 40,
+                                      relative=0 if rate == 48000 else 1e-6)
+                self.check_xll(report, 3, muted=3, counts=(0, 1, 0))
+                if args.cli and rate == 48000:
+                    src = self.root / 'versions.dts'
+                    src.write_bytes(b''.join(units))
+                    self.check_xll_ranges(src, ('--dts-native-mix', '--presentation', '0'), pcm, 3 * 512)
+
+    def test_xll_matrix_inactive_segments(self):
+        # A damaged final upper-band segment belongs to channel 7.
+        # Its bytes always occupy a NAVI entry, even when 6 is selected.
+        primary = split(hd(self.root / 'ma-192000.dts').samples[0])[1]
+        main = asset(b'', kind=17, static=False, extra=primary)
+        lower = mix_au((main,), (None,), masks=(1,), rates=(192000,))
+        matrix = Matrix(0, ((0, 0),) * 3 + IDENTITY)
+
+        def unit(payload):
+            extra = asset(b'', kind=17, static=False, extra=payload)
+            return lower + substream((extra,), (matrix,), (1, 1), channels=(5,), unmapped=(0,), rates=(192000,))
+
+        first, second = [bytearray((self.root / f'matrix-192000-{v}.xll').read_bytes()) for v in (0, 6)]
+        first[-8] ^= 1
+        for payload, inputs in ((first, (4, 6)), (second, (5, 7))):
+            self.compare([unit(payload)], self.matrix_samples(2048, channels=inputs),
+                         mask=0x101, ticks=2048, rate=192000, relative=0)
+        second[-8] ^= 1
+        self.decode([unit(second)], '--presentation', '0', reject=True)
+        # Damage the inactive set's header CRC after the 14-byte common
+        # header and two 12-byte set headers, including their checksums.
+        first[14 + 2 * 12 - 1] ^= 1
+        self.decode([unit(first)], '--presentation', '0', reject=True)
+
+    def test_xll_matrix_version_boundaries(self):
+        # The declared number of rows matches the actual active channels
+        # even in these malformed or ambiguous two-channel selections.
+        for name in ('missing', 'conflict', 'width', 'interleaved'):
+            with self.subTest(name=name):
+                extra = asset(b'', kind=17, static=False, extra=(self.root / f'matrix-{name}.xll').read_bytes())
+                unit = mix_au((self.cores[0], extra), (None, Matrix(0, IDENTITY)), unmapped=(1,))
+                self.decode([unit], '--presentation', '0', reject=True)
 
     def test_xll_matrix_boundaries(self):
         frame = (self.root / 'matrix-48000.xll').read_bytes()

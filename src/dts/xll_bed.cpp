@@ -202,7 +202,8 @@ namespace {
 // TS 102 114 Tables 8-3 and 8-4. With no internal speaker coefficients,
 // the ExSS matrix receives the original channels in channel-set order.
 DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, const HdLayout& layout) {
-    if (!frame.navi_bytes || !frame.bands || frame.bands > 2 || frame.channel_sets > xll::max_primary)
+    const auto active_sets = frame.channel_sets - std::popcount(frame.inactive_sets);
+    if (!frame.navi_bytes || !frame.bands || frame.bands > 2 || active_sets > xll::max_primary)
         throw std::string_view("unsupported_dts_xll_matrix_sets");
     auto result = xll_interval(layout, true);
     if (!result) return result;
@@ -210,18 +211,37 @@ DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, cons
     if (samples * frame.bands != result.frames)
         throw std::string_view("invalid_dts_xll_matrix_duration");
     std::array<xll::ChannelSet, xll::max_primary> sets;
-    auto used = std::span(sets).first(frame.channel_sets);
+    auto used = std::span(sets).first(active_sets);
     std::vector<std::int32_t> signals(result.frames * result.channels);
     const auto plane_size = result.channels * samples;
     auto planes = std::span(signals).first(plane_size);
     auto upper = std::span(signals).subspan(plane_size);
-    for (auto& set : used) {
-        set = xll::read_set(data, frame, layout.rate, xll::Carrier::matrix);
-        if (set.bits > layout.bits || set.channels * samples > planes.size())
+    // Table 8-4 and §8.6.2.1. For unlabelled matrix inputs OOA accepts
+    // adjacent, equally wide versions so each occupies the same rows.
+    std::array<unsigned, 4> widths{};
+    unsigned previous{}, missing{};
+    for (unsigned wire = 0, index = 0; wire < frame.channel_sets; ++wire) {
+        auto set = xll::read_set(data, frame, layout.rate, xll::Carrier::matrix);
+        if (set.bits > layout.bits) throw std::string_view("invalid_dts_xll_matrix_layout");
+        const auto group = set.replacement;
+        if (group) {
+            if (!widths[group]) {
+                widths[group] = set.channels;
+                missing |= 1u << group;
+            } else if (group != previous || widths[group] != set.channels) {
+                throw std::string_view("unsupported_dts_xll_matrix_replacement");
+            }
+        }
+        previous = group;
+        if (frame.inactive_sets & (1u << wire)) continue;
+        // Header inspection has already excluded two active versions.
+        missing &= ~(1u << group);
+        if (set.channels * samples > planes.size())
             throw std::string_view("invalid_dts_xll_matrix_layout");
         set.bind_planes(planes, upper, samples);
+        used[index++] = std::move(set);
     }
-    if (!planes.empty()) throw std::string_view("invalid_dts_xll_matrix_layout");
+    if (missing || !planes.empty()) throw std::string_view("invalid_dts_xll_matrix_layout");
     xll::decode_segments(data, frame, used, xll::Carrier::matrix);
     std::vector<std::int32_t> joined(frame.bands == 2 ? result.frames : 0);
     result.pcm.resize(signals.size());

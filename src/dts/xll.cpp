@@ -346,8 +346,10 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
         dts_hd_sample_rates[frequency] != sample_rate ||
         sample_rate > 192000 || fields.read(2))
         throw std::string_view("unsupported_dts_xll_set");
-    if (fields.read(2)) {
-        if (carrier != Carrier::bed) throw std::string_view("unsupported_dts_xll_replacement");
+    set.replacement = fields.read(2);
+    if (set.replacement) {
+        if (carrier != Carrier::bed && carrier != Carrier::matrix)
+            throw std::string_view("unsupported_dts_xll_replacement");
         fields.read(1); // Activity is already recorded in frame.inactive_sets.
     }
     if (carrier == Carrier::bed) {
@@ -409,7 +411,7 @@ Bytes decode_segments(Bytes data, const DtsXllFrame& frame, std::span<ChannelSet
     const auto bands = sets.front().bands;
     // All wire sets have NAVI entries. Only active versions own decoder
     // state and output planes. Extension layers keep their own set count.
-    const unsigned inactive = carrier == Carrier::bed ? frame.inactive_sets : 0;
+    const unsigned inactive = carrier == Carrier::bed || carrier == Carrier::matrix ? frame.inactive_sets : 0;
     const auto coded_sets = sets.size() + std::popcount(inactive);
     const auto size = (frame.segment_size_bits * frame.segments * coded_sets * bands + 7) / 8 + 2;
     if (size > data.size()) throw std::string_view("short_dts_xll_navi");
