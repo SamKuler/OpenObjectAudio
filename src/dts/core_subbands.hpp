@@ -34,7 +34,6 @@ inline JointSource rear_source(JointCoding coding, unsigned code, unsigned end,
     if (coding == JointCoding::local) return code == 1 ? local : JointSource{};
     if (code == 2) return local;
     if (code != 1) return {};
-    if (!previous.channel) throw std::string_view("unsupported_dts_xxch_joint");
     if (coding == JointCoding::dca) return previous;
     if (previous.end > end) throw std::string_view("unsupported_dts_xxch_joint");
     return local;

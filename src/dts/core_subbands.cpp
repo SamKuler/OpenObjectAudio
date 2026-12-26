@@ -117,7 +117,8 @@ struct Band {
 };
 
 struct Channel {
-    unsigned count{}, vq_start{}, source{}, transient_book{}, scale_book{}, allocation_book{}, joint_book{};
+    unsigned count{}, vq_start{}, transient_book{}, scale_book{}, allocation_book{}, joint_book{};
+    core::JointSource source{};
     std::array<Codebook, 11> books{};
     std::array<Band, 32> data{};
     std::array<int, 32> joint{};
@@ -128,7 +129,7 @@ struct Channel {
 // Tables 5-21 and 6-18. XCh carries a separate header for Cs, while
 // JOINX still numbers its source in the preceding Core channels.
 void read_channels(Fields& bits, std::span<Channel> all, unsigned first,
-                   std::optional<core::JointSource> previous = {},
+                   core::JointSource previous = {},
                    core::JointCoding coding = core::JointCoding::automatic) {
     auto channels = all.subspan(first);
     for (auto& ch : channels) {
@@ -144,13 +145,15 @@ void read_channels(Fields& bits, std::span<Channel> all, unsigned first,
     }
     for (unsigned i = 0; i < channels.size(); ++i) {
         auto& ch = channels[i];
-        ch.source = bits.read(3); // JOINX is one-based and references an earlier channel.
-        if (!ch.source) continue;
-        if (previous) {
+        const auto code = bits.read(3);
+        if (!code) continue;
+        if (previous.channel) {
             const auto local = i ? core::JointSource{first + 1, channels.front().count} : core::JointSource{};
-            ch.source = core::rear_source(coding, ch.source, ch.count, *previous, local).channel;
+            ch.source = core::rear_source(coding, code, ch.count, previous, local);
+        } else if (code <= first + i) {
+            ch.source = {code, all[code - 1].count};
         }
-        if (!ch.source || ch.source > first + i || all[ch.source - 1].count <= ch.count)
+        if (ch.source.end <= ch.count)
             throw "invalid_dts_core_joint_source"sv;
     }
     for (auto& ch : channels) ch.transient_book = bits.read(2);
@@ -169,8 +172,7 @@ void read_channels(Fields& bits, std::span<Channel> all, unsigned first,
     }
 }
 
-void read_side_info(Fields& bits, std::span<Channel> all, unsigned first, unsigned groups) {
-    auto channels = all.subspan(first);
+void read_side_info(Fields& bits, std::span<Channel> channels, unsigned groups) {
 #ifdef OOA_HAVE_DTS_VQ
     // Table 5-28. All PMODE fields precede the first predictor index.
     std::array<unsigned, 5> modes{};
@@ -216,10 +218,10 @@ void read_side_info(Fields& bits, std::span<Channel> all, unsigned first, unsign
         }
     }
     for (auto& ch : channels)
-        if (ch.source) ch.joint_book = bits.book();
+        if (ch.source.channel) ch.joint_book = bits.book();
     for (auto& ch : channels) {
-        if (!ch.source) continue;
-        for (unsigned n = ch.count; n < all[ch.source - 1].count; ++n) {
+        if (!ch.source.channel) continue;
+        for (unsigned n = ch.count; n < ch.source.end; ++n) {
             const auto index = 64 + scale_code(bits, ch.joint_book, 0);
             if (static_cast<unsigned>(index) >= tables::jointQ17.size())
                 throw "invalid_dts_core_joint_scale"sv;
@@ -307,10 +309,10 @@ void predict(const Channel& ch, std::span<CoreBlock> blocks, const std::array<Co
 void copy_joint(CoreBands& output, std::span<const Channel> channels, unsigned first, unsigned begin, unsigned end) {
     for (unsigned i = first; i < channels.size(); ++i) {
         const auto& ch = channels[i];
-        if (!ch.source) continue;
-        const auto src = ch.source - 1;
+        if (!ch.source.channel) continue;
+        const auto src = ch.source.channel - 1;
         for (unsigned block = begin; block < end; ++block) {
-            for (unsigned n = ch.count; n < channels[src].count; ++n) {
+            for (unsigned n = ch.count; n < ch.source.end; ++n) {
                 const auto value = std::int64_t{output.channels[src][block][n]} * ch.joint[n];
                 output.channels[i][block][n] = clip((value + (1 << 16)) >> 17);
             }
@@ -456,7 +458,7 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             }
             const auto groups = partition[sf];
             const auto end = start + groups * 8;
-            read_side_info(input, channels, first, groups);
+            read_side_info(input, channels.subspan(first), groups);
 #ifdef OOA_HAVE_DTS_HRA
             for (unsigned i = first; i < std::min(limit, covered); ++i) {
                 links[i].seven = channels[i].scale_book == 6;
@@ -540,18 +542,18 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             output.channels.resize(static_cast<unsigned>(std::popcount(layout.mask)));
             auto& mixes = windows[i].xxch;
             mixes.reserve(layout.sets.size());
+            // DCA numbers relative to transmission order. A preceding
+            // set may occupy a higher plane in canonical speaker order.
+            core::JointSource previous{count, storage[count - 1].count};
             for (const auto& set : layout.sets) {
                 const auto first = set.mix.first;
                 const auto limit = first + set.mix.count;
                 Fields header{set.channels};
-                // The measured low-band numbering covers the first XXCH
-                // set only. A second set has no established cross-set anchor.
-                const auto previous = mixes.empty()
-                    ? core::JointSource{count, storage[count - 1].count} : core::JointSource{};
                 if (i) std::fill(storage.begin() + first, storage.begin() + limit, Channel{});
                 read_channels(header, std::span(storage).first(limit), first, previous, coding_);
                 Fields audio{BitReader(set.audio)};
                 read_subframes(audio, first, limit, i * width, partition);
+                previous = {limit, storage[limit - 1].count};
                 mixes.push_back(set.mix);
             }
         }

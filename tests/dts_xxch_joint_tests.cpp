@@ -46,6 +46,7 @@ Bytes primary(unsigned active = 0x1f, bool lfe = true) {
 struct Rear {
     unsigned join{1}, target{1}; // 0 = Lsr, 1 = Rsr
     bool extra_band{true}; // Other rear channel reaches band 2.
+    bool copy_rear{}; // Unity gain, pulse of the other rear channel instead of Rss.
 };
 
 Bytes rear_set(Rear rear, unsigned first, unsigned count) {
@@ -76,7 +77,7 @@ Bytes rear_set(Rear rear, unsigned first, unsigned count) {
             if (c == rear.target && !rear.join) audio.put(7, 110);
         }
         if (rear.join && first <= rear.target && rear.target < end) {
-            audio.put(3, 5); audio.put(6, rear.extra_band && sf ? 12 : 0);
+            audio.put(3, 5); audio.put(6, rear.extra_band && !rear.copy_rear && sf ? 12 : 0);
         }
         const auto pulse = [&](unsigned t, unsigned value) {
             for (unsigned i = 0; i < 8; ++i) audio.put(8, i == t + sf ? value : 0);
@@ -84,7 +85,10 @@ Bytes rear_set(Rear rear, unsigned first, unsigned count) {
         for (unsigned c = first; c < end; ++c) {
             if (c == rear.target) {
                 pulse(1, 11);
-                if (!rear.join) pulse(4, 35);
+                if (!rear.join) {
+                    if (rear.copy_rear) pulse(5, 221);
+                    else pulse(4, 35);
+                }
             } else pulse(5, 221);
         }
         audio.put(16, 0xffff);
@@ -182,15 +186,37 @@ void dca_order() {
             const auto missing = CoreDecoder{hra, JointCoding::local}.decode(access_unit(encoded, 0x10, lfe));
             CHECK(!missing && missing.failure == DtsDecodeFailure::corrupt);
 
-            // Compare a split stream with the equivalent single-set
-            // signal. Only the first set has an established Core source.
+            // The first set follows the Core. The other rear channel
+            // cannot supply an extra band when transmitted first.
             const auto first = rear_set(joint, target, 1);
             const auto other = rear_set(joint, 1 - target, 1);
             using dts_fixture::xxch_sets::extension;
             const auto split = compat(extension(first, other, true, lfe));
             CHECK(split && split.pcm == direct.pcm);
             const auto later = compat(extension(other, first, true, lfe));
-            CHECK(!later && later.failure == DtsDecodeFailure::unsupported && later.pcm.empty());
+            CHECK(!later && later.failure == DtsDecodeFailure::corrupt && later.pcm.empty());
+        }
+    }
+}
+
+void split_joint() {
+    using dts_fixture::xxch_sets::extension;
+    for (bool lfe : {false, true}) {
+        CoreDecoder paired{hra, JointCoding::dca}, control{hra};
+        for (unsigned target : {1u, 0u, 1u}) {
+            // The previous set carries a negative pulse at sample 5. Rss
+            // carries the opposite polarity one sample earlier.
+            const Rear joint{1, target, true, true};
+            const auto sets = extension(rear_set(joint, 1 - target, 1), rear_set(joint, target, 1), true, lfe);
+            const auto coded = access_unit(sets, 0x10, lfe);
+            const auto direct = access_unit(rear_pair({0, target, true, true}, lfe), 0x10, lfe);
+            const auto got = paired.decode(coded);
+            const auto expected = control.decode(direct);
+            CHECK(got && expected && got.speakers == expected.speakers && got.pcm == expected.pcm);
+            const auto automatic = CoreDecoder{hra}.decode(coded);
+            const auto local = CoreDecoder{hra, JointCoding::local}.decode(coded);
+            CHECK(!automatic && automatic.failure == DtsDecodeFailure::unsupported);
+            CHECK(!local && local.failure == DtsDecodeFailure::corrupt);
         }
     }
 }
@@ -205,6 +231,7 @@ void reject(const Bytes& rear) {
 int main() {
     joint();
     set_local();
+    split_joint();
     dca_order();
     reject(rear_pair({3}));           // Self-reference
     reject(rear_pair({3, 0}));        // Later source
