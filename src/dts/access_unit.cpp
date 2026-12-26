@@ -86,7 +86,8 @@ enum class Scope { all_components, programme, chain };
 // to four layers. Stateless callers leave both spans empty.
 DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope,
                                std::span<const DtsHdDeclaration> statics = {},
-                               std::span<DtsHdDeclaration> declared = {}) noexcept {
+                               std::span<DtsHdDeclaration> declared = {},
+                               std::size_t wrapper_au_bytes = 0) noexcept {
     DtsAccessUnitResult unit;
     unit.status = DtsProbeStatus::frame_ready;
     if (bytes.size() < 4 || !possible_exss(bytes)) {
@@ -122,7 +123,10 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope,
     // of the first component, so a speculative standalone parse is unsafe.
     auto offset = unit.exss_offset;
     for (unsigned index = 0; ; ++index) {
-        const auto layer = probe_dts_frame(bytes.subspan(offset));
+        // In a Type IV wrapper ExSS 0 ends exactly at the AU boundary,
+        // after any separate Core and its DWORD alignment.
+        const auto layer = dts::probe_frame(bytes.subspan(offset), false,
+                                            wrapper_au_bytes ? wrapper_au_bytes - offset : 0);
         if (layer.status == DtsProbeStatus::need_more) {
             if (at_end) return invalid(offset, "truncated_dts_exss");
             return {DtsProbeStatus::need_more, 0, offset + layer.required_bytes};
@@ -206,9 +210,10 @@ DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
 }
 
 namespace dts {
-DtsAccessUnitResult inspect_hd_transport(Bytes bytes, bool at_end, DtsHdDeclaration& declaration) noexcept {
+DtsAccessUnitResult inspect_hd_transport(Bytes bytes, bool at_end, DtsHdDeclaration& declaration,
+                                          std::size_t wrapper_au_bytes) noexcept {
     DtsHdDeclaration next{};
-    auto unit = inspect_au(bytes, at_end, Scope::all_components, {&declaration, 1}, {&next, 1});
+    auto unit = inspect_au(bytes, at_end, Scope::all_components, {&declaration, 1}, {&next, 1}, wrapper_au_bytes);
     if (unit.status == DtsProbeStatus::frame_ready && next.declared) declaration = next;
     return unit;
 }

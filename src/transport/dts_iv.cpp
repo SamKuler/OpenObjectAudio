@@ -98,10 +98,14 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
     unpack(header, wire, 12, 12 + size);
     if (wire.size() < header.period_bytes) {
         if (prefix_required_ && au_.size() >= prefix_required_) {
-            const auto first = probe_dts_frame(au_);
-            if (!first.error.empty()) return {first.error};
-            if (first.required_bytes > size) return {"DTS-HD frame exceeds wrapper length"};
-            prefix_required_ = first.required_bytes;
+            // Use the AU parser for the optional Core and its DWORD
+            // alignment. Only a complete carrier period commits history.
+            auto declaration = hd_.declaration_;
+            const auto prefix = dts::inspect_hd_transport(au_, au_.size() == size, declaration, size);
+            if (!prefix.error.empty()) return {prefix.error};
+            if (prefix.required_bytes > size) return {"DTS-HD frame exceeds wrapper length"};
+            if (prefix.status == DtsProbeStatus::frame_ready && !prefix.has_hd()) return {"missing DTS-HD ExSS"};
+            prefix_required_ = prefix.required_bytes;
         }
         return {};
     }
@@ -164,12 +168,27 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     }
     if (header.nonzero_padding(wire, pd)) return {"nonzero DTS-UHD padding"};
     unpack(header, wire, chunked ? 12 : 1, pd);
+    // Pc and MaxBursts fix the bytes per AU. A complete FTOC fixes
+    // its duration, even if most of the audio has yet to arrive.
+    unsigned lanes{};
+    const auto check_duration = [&](unsigned duration) -> std::string_view {
+        const auto words = header.period_bytes / 2 * count;
+        if (words == duration * 2) lanes = 2;
+        else if (words == duration * 8) lanes = 8;
+        else return "DTS-UHD carrier duration mismatch";
+        if (carrier_rate && channels != lanes) return "DTS-UHD carrier changed";
+        return {};
+    };
     if (wire.size() < header.period_bytes || next_ + 1 < count) {
         if (prefix_required_ && au_.size() >= prefix_required_) {
             const auto extent = framer_.inspect_extent(au_);
             if (!extent.error.empty()) return {extent.error, true};
             prefix_required_ = extent.required;
             frame_bytes_ = extent.frame_bytes;
+            if (frame_bytes_) {
+                const auto duration = extent.ticks ? extent.ticks * 4 : frames;
+                if (const auto error = check_duration(duration); !error.empty()) return {error, true};
+            }
         }
         // Pd fixes this fragment's end before its last byte arrives.
         // Each remaining burst carries at least one compressed byte.
@@ -195,12 +214,8 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     if (!frame.error.empty()) return {frame.error, true};
     if (frame.consumed_bytes != au_.size()) return {"multiple AUs in DTS-UHD sequence", true};
     frames = frame.ticks * 4;
-    const auto bytes = period_bytes_ * bursts;
-    const auto lanes = bytes / (frames * 2);
-    if ((lanes != 2 && lanes != 8) || frames * lanes * 2 != bytes || frames % bursts)
-        return {"DTS-UHD carrier duration mismatch", true};
-    if (carrier_rate && (channels != lanes || carrier_rate != frame.clock * 4))
-        return {"DTS-UHD carrier changed", true};
+    if (const auto error = check_duration(frames); !error.empty()) return {error, true};
+    if (carrier_rate && carrier_rate != frame.clock * 4) return {"DTS-UHD carrier changed", true};
     source_rate = frame.sample_rate;
     carrier_rate = frame.clock * 4;
     channels = lanes;

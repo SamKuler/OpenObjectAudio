@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_uhd_directory.hpp>
 
-#include "uhd_fields.hpp"
+#include "uhd_framer.hpp"
 #include "xll.hpp"
 
 #include <bit>
@@ -97,6 +97,24 @@ std::string_view read_pbr(BitReader& bits, DtsUhdPbr& pbr) {
 }
 
 } // namespace
+
+dts::UhdFramer::Extent dts::UhdFramer::inspect_extent(Bytes bytes) const {
+    BitReader bits(bytes);
+    const auto ftoc = read_ftoc(bytes, bits, mix_, mix_.has_value());
+    if (!ftoc.error.empty() || ftoc.required) return {ftoc.error, ftoc.required};
+    const auto measure = [&](auto probe, unsigned ticks) {
+        const auto r = probe.probe_frame(bytes.first(ftoc.size));
+        return Extent{r.error, 0, r.required_bytes ? r.required_bytes : r.consumed_bytes, ticks};
+    };
+    // The full-channel probe accepts exactly one 1024-sample ACE
+    // frame at the base rate (§9.4.1). General mixes signal their own
+    // duration at each sync, even when the waveform rate stays fixed.
+    if (ftoc.mix == UhdMix::full_channel) return measure(ace_, 1024);
+    if (!ftoc.sync) return measure(general_, 0);
+    DtsUhdDirectory timing;
+    if (const auto error = sync_fields(bits, timing); !error.empty()) return {error};
+    return measure(DtsUhdDirectoryProbe{}, timing.frame_duration);
+}
 
 // Physical payloads run ahead of the audio clock. The current directory
 // describes the logical bytes due at this tick, not the incoming split.

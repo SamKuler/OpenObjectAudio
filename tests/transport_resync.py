@@ -116,7 +116,9 @@ class Resync(unittest.TestCase):
         self.check(prefix + wire + tail, unit(sync, 'fefe', 0, len(prefix)), unit(predicted, 'fefe'),
                    tail=dict(type='trailing_discard', discarded_bytes=len(tail)))
 
-    def pipe_relock(self, sync, initial, lost):
+    def pipe_relock(self, sync, initial, lost, *, initial_au=None):
+        if initial_au is None:
+            initial_au = sync
         recovered = reference([sync], 2048, 8, 4, True)[0]
         offset = len(initial + lost)
         clock = self.root / 'live.clock'
@@ -132,7 +134,7 @@ class Resync(unittest.TestCase):
                         self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'AU blocked on further input')
                         row = json.loads(proc.stdout.readline())
                         self.assertEqual((row['segment_index'], row['first_carrier_frame']), (i, 0))
-                        self.assertEqual(dst.read_bytes(), sync * (i + 1))
+                        self.assertEqual(dst.read_bytes(), initial_au + sync * i)
                     self.assertEqual((row['byte_offset'], row['discarded_bytes']), (offset, len(lost)))
                     self.assertEqual((row['mapping'], row['bursts_per_au'], row['nominal_delay_frames']),
                                      ('fefe', 8, 5120))
@@ -151,6 +153,21 @@ class Resync(unittest.TestCase):
         # reject its nonzero index. The next prediction has lost its sync.
         bad = b[4096:4100] + pack('<HH', 0x0d11, 65520) + b[4104:4108]
         self.pipe_relock(sync, a, b[:4096] + bad + b)
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_exss_length(self):
+        # The ExSS header declares a 4096-byte frame. The wrapper and Pd
+        # claim enough room to hide the next complete multi-burst sequence.
+        init = wrap(tonal(2), groups=2)
+        inherited = wrap(tonal(2), groups=2, init=0, static=False)
+        wire = self.hd_carrier(init, inherited)
+        initial = wire[:65536]
+        for offset in (0, len(initial)):
+            with self.subTest(static=offset == 0):
+                prefix = bytearray(wire[offset:offset + 64])
+                prefix[6:8] = pack('<H', 30024)
+                prefix[18:20] = pack('<H', 30000)
+                self.pipe_relock(pair()[0], initial, pause(22) + pause(0) + prefix, initial_au=init)
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_after_split_ftoc(self):
@@ -180,6 +197,33 @@ class Resync(unittest.TestCase):
                     data = au[:24000 * count].ljust(24000 * count, b'\0')
                     bad = reference([data], 32768, count, 2, fefe)[0][:48]
                     self.pipe_relock(sync, uneven(sync, fefe), pause(93) + pause(0) + bad)
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_incompatible_period(self):
+        # Pd and FTOC lengths agree. Two 65536-byte periods would need
+        # 16 lanes for ACE or four for a 4096-tick general mix. A single
+        # such period fits eight lanes, but an ACE prediction cannot
+        # reinitialize the two-lane stream after a carrier change.
+        sync = pair()[0]
+        general = track(self.root / 'objects-192000-long.dtsuhd').samples[0]
+        prediction = bytes.fromhex('71c442e8 1fe03000') + bytes(60000)
+        for fefe in (False, True):
+            for name, au, count in (('ace', LARGE_AU, 2), ('general', general, 2), ('switch', prediction, 1)):
+                with self.subTest(fefe=fefe, case=name):
+                    lost = reference([au], 65536, count, 2, fefe)[0][:48]
+                    self.pipe_relock(sync, uneven(sync, fefe), pause(22) + pause(0) + lost)
+
+    def test_new_duration_at_sync(self):
+        # Same eight-lane carrier and MBControl throughout. Each sync
+        # sets its own duration. The prediction inherits 512 ticks on
+        # either side of the 4096-tick frame.
+        short, update = track(self.root / 'objects-192000.dtsuhd').samples
+        long = track(self.root / 'objects-192000-long.dtsuhd').samples[0]
+        small = reference([short, update], 8192, 4, 2, True)[0]
+        large = reference([long], 65536, 4, 2, True)[0]
+        pair_units = [unit(au, 'fefe', lanes=8, frames=2048) for au in (short, update)]
+        self.check(small + pause(22, 8) + large + small, *pair_units,
+                   unit(long, 'fefe', lanes=8, frames=16384, pauses=3, hint=22), *pair_units)
 
     def test_pause_and_clean_switches(self):
         sync, predicted = pair()

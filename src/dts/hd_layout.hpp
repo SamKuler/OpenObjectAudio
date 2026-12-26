@@ -32,10 +32,13 @@ struct ExssStatics {
 // With declared, a present static block is copied for later AUs.
 DtsHdResult parse_exss_directory(const DtsFrame& frame, const ExssStatics::Layer* inherited = nullptr,
                                  ExssStatics::Layer* declared = nullptr) noexcept;
+// A nonzero ExSS extent bounds the final substream even when the
+// frame payload is still arriving. Raw streams have no such bound.
+DtsProbeResult probe_frame(std::span<const std::uint8_t> bytes, bool at_end, std::size_t exss_bytes) noexcept;
 // Type IV carries ExSS 0 only. Validate every component, including
 // secondary assets, and retain its declaration on a complete access unit.
 DtsAccessUnitResult inspect_hd_transport(std::span<const std::uint8_t> bytes, bool at_end,
-                                          DtsHdDeclaration& declaration) noexcept;
+                                          DtsHdDeclaration& declaration, std::size_t wrapper_au_bytes = 0) noexcept;
 DtsAccessUnitResult inspect_programmes(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
 // The highest ExSS directory defines the available presentations. In the
 // combined directory, bit 8 * substream + asset identifies one voice.

@@ -194,7 +194,7 @@ std::string_view dts::CoreSpan::push(DtsAccessUnitResult& part, Bytes au) {
     return {};
 }
 
-DtsProbeResult probe_dts_frame(Bytes bytes, bool at_end) noexcept {
+DtsProbeResult dts::probe_frame(Bytes bytes, bool at_end, std::size_t exss_bytes) noexcept {
     if (at_end && bytes.empty()) return {DtsProbeStatus::end};
     if (bytes.size() < 4) return incomplete(at_end, 4, "truncated_dts_sync");
 
@@ -215,6 +215,8 @@ DtsProbeResult probe_dts_frame(Bytes bytes, bool at_end) noexcept {
         if (bytes.size() < size) return incomplete(at_end, size, "truncated_dts_exss_header");
         if (auto error = exss_header(frame, bytes.first(size)); !error.empty())
             return invalid(error);
+        if (exss_bytes && frame.frame_bytes != exss_bytes)
+            return invalid("DTS-HD ExSS length disagrees with wrapper");
     } else {
         const auto size = wire_size(frame.packing, core_prefix_size);
         if (bytes.size() < size) return incomplete(at_end, size, "truncated_dts_core_header");
@@ -225,6 +227,10 @@ DtsProbeResult probe_dts_frame(Bytes bytes, bool at_end) noexcept {
         return incomplete(at_end, frame.frame_bytes, "truncated_dts_frame");
     frame.bytes = bytes.first(frame.frame_bytes);
     return {DtsProbeStatus::frame_ready, frame.frame_bytes, 0, {}, frame};
+}
+
+DtsProbeResult probe_dts_frame(Bytes bytes, bool at_end) noexcept {
+    return dts::probe_frame(bytes, at_end, 0);
 }
 
 bool unpack_dts_core(const DtsFrame& frame, std::span<std::uint8_t> output) noexcept {

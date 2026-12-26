@@ -292,6 +292,29 @@ static void dts(void) {
     CHECK(api.receive_dts(receiver, short_au, 33, &out) == OOA_TRANSPORT_NEED_INPUT);
     CHECK(api.receive_dts(receiver, short_au + 33, 1, &out) == OOA_TRANSPORT_REJECTED);
     CHECK(!out.byte_offset && out.error && !out.bytes && !out.byte_count);
+    /* Core lengths 1021..1024 all put ExSS 0 at the same DWORD.
+       The final length bits arrive in the fifth ExSS word. */
+    enum { exss_word = 20 + 1024 + 10 };
+    uint8_t aligned[8192];
+    memcpy(aligned, wire, sizeof(aligned));
+    for (unsigned pad = 0; pad <= 3; ++pad) {
+        aligned[20 + (7 ^ 1)] = (uint8_t)(au[7] - pad * 16);
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+        for (unsigned i = 0; i < exss_word; ++i)
+            CHECK(api.receive_dts(receiver, aligned + i, 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts(receiver, aligned + exss_word, sizeof(aligned) - exss_word - 1, &out) ==
+              OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts(receiver, aligned + sizeof(aligned) - 1, 1, &out) == OOA_TRANSPORT_OK);
+        CHECK(out.byte_count == sizeof(au) && out.bytes[7] == aligned[26] && !out.byte_offset);
+
+        /* One extra AU byte still fits the same aligned Pd. Reject at
+           the second Pa only once the ExSS size is known. */
+        ++aligned[18];
+        CHECK(api.receive_dts(receiver, aligned, exss_word - 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts(receiver, aligned + exss_word - 1, 1, &out) == OOA_TRANSPORT_REJECTED);
+        CHECK(out.consumed_bytes == 1 && out.byte_offset == sizeof(aligned) && out.error && !out.bytes);
+        --aligned[18];
+    }
     /* An empty HD payload cannot establish the carrier clock. */
     uint8_t empty[8192] = {0};
     memcpy(empty, wire, 18);
