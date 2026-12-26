@@ -41,8 +41,7 @@ Iec61937Result DtsHdBurstPacker::push_inspected(std::span<const std::uint8_t> au
     unsigned clock = hd.reference_clock;
     unsigned ticks = hd.duration_samples;
     if (parsed.has_core()) {
-        if (core.termination || (core.sample_rate != 32000 && core.sample_rate != 44100 && core.sample_rate != 48000))
-            return {"expected a normal 32, 44.1 or 48 kHz DTS-HD Core"};
+        if (const auto error = detail::dts_hd_core_clock(core); !error.empty()) return {error};
         clock = core.sample_rate;
         ticks = core.samples;
     } else {
@@ -81,13 +80,10 @@ Iec61937Result DtsHdBurstPacker::push_inspected(std::span<const std::uint8_t> au
         lbr_assets |= id;
     }
 
-    // IEC 61937-5:2006/AMD1:2019 Table 6, profile 0. A carrier frame
-    // contains one or four IEC 60958 frames. Pc codes 6 and 7 are reserved.
     const std::uint16_t channels = carrier_ == Carrier::two_channel ? 2 : 8;
     const auto frames = ticks * 4;
-    const auto period = frames * (channels / 2);
-    if (ticks < 512 || !std::has_single_bit(period) || period > 16384)
-        return {"unsupported DTS-HD burst period"};
+    const auto period = detail::dts_hd_period(ticks, channels);
+    if (!period) return {"unsupported DTS-HD burst period"};
     const auto pc = static_cast<std::uint16_t>(0x11 | ((std::countr_zero(period) - 9) << 8));
 
     // FFmpeg 9.1 spdif, -dtshd_rate 768000. The wrapper carries the

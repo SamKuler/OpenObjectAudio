@@ -236,6 +236,59 @@ static void eac3_stream(void) {
     api.destroy(handle);
 }
 
+static void hd_core_prefix(ooa_transport_receiver* receiver, const uint8_t* wire, const uint8_t* au) {
+    /* The 16384-byte Core can hide a complete 8192-byte period. Only a
+       contradictory declaration permits the receiver to relock there. */
+    uint8_t prefix[34];
+    memcpy(prefix, wire, sizeof(prefix));
+    prefix[5] = 4; /* Pc 0x411, 512 samples on eight lanes */
+    prefix[6] = 0x48;
+    prefix[7] = 0x75; /* Pd 30024 */
+    prefix[18] = 0x30;
+    prefix[19] = 0x75; /* AU 30000 */
+    prefix[20 + (5 ^ 1)] |= 3;
+    prefix[20 + (6 ^ 1)] = 255; /* FSIZE 16383 */
+    /* Reacquisition requires an independent AU. Wrap the same Core in
+       ExSS 0 (fixtures/dts_embedded.py, packet) without an XLL wait. */
+    uint8_t sync[48 + 1024] = {
+        0x64, 0x58, 0x20, 0x25, 0, 5, 0xe0, 0x85, 0xf8, 0, 0x80, 0x80,
+        0xff, 0xc2, 0xe0, 0x5f, 0, 0x78, 0, 0x80, 0, 0x80, 0x7f, 0xf0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x63, 0xd9,
+        2, 0xb0, 0x92, 0x61};
+    memcpy(sync + 52, au + 4, 1024 - 4);
+    ooa_transport* sender;
+    ooa_transport_result result;
+    CHECK(api.create(OOA_TRANSPORT_DTS_HD_2CH, &sender) == OOA_TRANSPORT_OK);
+    CHECK(api.push(sender, sync, sizeof(sync), &result) == OOA_TRANSPORT_OK);
+    const ooa_transport_burst* burst = &result.bursts[0];
+    CHECK(burst->byte_count == 8192);
+    const uint8_t changes[][2] = {
+        {5, 0}, /* Possible prefix */
+        {5, 1}, /* Pc 0x511 */
+        {20 + (4 ^ 1), 0x80}, /* Termination */
+        {20 + (8 ^ 1), 4}, /* 24 kHz */
+    };
+    for (unsigned i = 0; i < sizeof(changes) / sizeof(*changes); ++i) {
+        const unsigned at = changes[i][0], mask = changes[i][1];
+        prefix[at] ^= mask;
+        ooa_transport_sync_unit out;
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+        CHECK(api.receive_dts(receiver, prefix, 33, &out.unit) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts(receiver, prefix + 33, 1, &out.unit) ==
+              (mask ? OOA_TRANSPORT_REJECTED : OOA_TRANSPORT_NEED_INPUT));
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+        CHECK(api.receive_dts_sync(receiver, prefix, sizeof(prefix), &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts_sync(receiver, burst->bytes, burst->byte_count, &out) ==
+              (mask ? OOA_TRANSPORT_OK : OOA_TRANSPORT_NEED_INPUT));
+        if (mask) {
+            CHECK(out.unit.byte_offset == sizeof(prefix) && out.discarded_bytes == sizeof(prefix));
+            CHECK(out.unit.byte_count == sizeof(sync) && !memcmp(out.unit.bytes, sync, sizeof(sync)));
+        }
+        prefix[at] ^= mask;
+    }
+    api.destroy(sender);
+}
+
 static void dts(void) {
     /* Synthetic 512-sample core and 64-byte ExSS 0 from dts_hd_burst_tests.cpp. */
     uint8_t au[1024 + 64] = {0x7f, 0xfe, 0x80, 0x01, 0xfc, 0x3c, 0x3f, 0xf0, 0xb5, 0xe0, 1, 0x38, 0, 3};
@@ -314,7 +367,17 @@ static void dts(void) {
         CHECK(api.receive_dts(receiver, aligned + exss_word - 1, 1, &out) == OOA_TRANSPORT_REJECTED);
         CHECK(out.consumed_bytes == 1 && out.byte_offset == sizeof(aligned) && out.error && !out.bytes);
         --aligned[18];
+
+        /* A matching length cannot make ExSS 1 the first directory.
+           The index is already visible in the third ExSS word. */
+        aligned[20 + 1024 + (5 ^ 1)] |= 0x40;
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+        CHECK(api.receive_dts(receiver, aligned, exss_word - 5, &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts(receiver, aligned + exss_word - 5, 1, &out) == OOA_TRANSPORT_REJECTED);
+        CHECK(!out.byte_offset && out.error && !out.bytes);
+        aligned[20 + 1024 + (5 ^ 1)] &= 0x3f;
     }
+    hd_core_prefix(receiver, wire, au);
     /* An empty HD payload cannot establish the carrier clock. */
     uint8_t empty[8192] = {0};
     memcpy(empty, wire, 18);

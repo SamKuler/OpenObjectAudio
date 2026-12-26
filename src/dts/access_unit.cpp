@@ -87,18 +87,18 @@ enum class Scope { all_components, programme, chain };
 DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope,
                                std::span<const DtsHdDeclaration> statics = {},
                                std::span<DtsHdDeclaration> declared = {},
-                               std::size_t wrapper_au_bytes = 0) noexcept {
+                               dts::HdWrapper* wrapper = nullptr) noexcept {
     DtsAccessUnitResult unit;
     unit.status = DtsProbeStatus::frame_ready;
     if (bytes.size() < 4 || !possible_exss(bytes)) {
-        const auto first = probe_dts_frame(bytes, at_end);
+        const auto first = dts::probe_frame(bytes, at_end, wrapper);
         if (first.status != DtsProbeStatus::frame_ready)
             return {first.status, 0, first.required_bytes, 0, first.error};
         unit.core = first.frame;
         unit.consumed_bytes = first.consumed_bytes;
         auto tail = bytes.subspan(first.consumed_bytes);
         if (tail.empty() && at_end) return unit;
-        const auto padding = (4 - first.consumed_bytes % 4) % 4;
+        const auto padding = dts::core_padding(first.consumed_bytes);
         if (padding && !tail.empty() && tail.front() == 0) {
             if (tail.size() < padding)
                 return at_end ? invalid(first.consumed_bytes, "truncated_dts_alignment")
@@ -106,7 +106,7 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope,
             if (!std::ranges::all_of(tail.first(padding), [](auto b) { return b == 0; }))
                 return invalid(first.consumed_bytes, "invalid_dts_alignment");
             tail = tail.subspan(padding);
-        } else if (!possible_exss(tail)) {
+        } else if (!wrapper && !possible_exss(tail)) {
             return unit;
         } else if (tail.empty()) {
             return {DtsProbeStatus::need_more, 0, first.consumed_bytes + 1};
@@ -125,8 +125,7 @@ DtsAccessUnitResult inspect_au(Bytes bytes, bool at_end, Scope scope,
     for (unsigned index = 0; ; ++index) {
         // In a Type IV wrapper ExSS 0 ends exactly at the AU boundary,
         // after any separate Core and its DWORD alignment.
-        const auto layer = dts::probe_frame(bytes.subspan(offset), false,
-                                            wrapper_au_bytes ? wrapper_au_bytes - offset : 0);
+        const auto layer = dts::probe_frame(bytes.subspan(offset), false, wrapper, offset);
         if (layer.status == DtsProbeStatus::need_more) {
             if (at_end) return invalid(offset, "truncated_dts_exss");
             return {DtsProbeStatus::need_more, 0, offset + layer.required_bytes};
@@ -211,9 +210,9 @@ DtsAccessUnitResult inspect_dts_access_unit(Bytes bytes, bool at_end) noexcept {
 
 namespace dts {
 DtsAccessUnitResult inspect_hd_transport(Bytes bytes, bool at_end, DtsHdDeclaration& declaration,
-                                          std::size_t wrapper_au_bytes) noexcept {
+                                          HdWrapper* wrapper) noexcept {
     DtsHdDeclaration next{};
-    auto unit = inspect_au(bytes, at_end, Scope::all_components, {&declaration, 1}, {&next, 1}, wrapper_au_bytes);
+    auto unit = inspect_au(bytes, at_end, Scope::all_components, {&declaration, 1}, {&next, 1}, wrapper);
     if (unit.status == DtsProbeStatus::frame_ready && next.declared) declaration = next;
     return unit;
 }

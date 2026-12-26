@@ -32,13 +32,20 @@ struct ExssStatics {
 // With declared, a present static block is copied for later AUs.
 DtsHdResult parse_exss_directory(const DtsFrame& frame, const ExssStatics::Layer* inherited = nullptr,
                                  ExssStatics::Layer* declared = nullptr) noexcept;
-// A nonzero ExSS extent bounds the final substream even when the
-// frame payload is still arriving. Raw streams have no such bound.
-DtsProbeResult probe_frame(std::span<const std::uint8_t> bytes, bool at_end, std::size_t exss_bytes) noexcept;
+constexpr std::size_t core_padding(std::size_t size) noexcept { return (4 - size % 4) % 4; }
+
+// A Type IV wrapper fixes the AU boundary. The separate Core header
+// gives the receiver its clock before the compressed payload arrives.
+struct HdWrapper {
+    std::size_t au_bytes;
+    DtsFrame core{};
+};
+DtsProbeResult probe_frame(std::span<const std::uint8_t> bytes, bool at_end, HdWrapper* wrapper,
+                           std::size_t offset = 0) noexcept;
 // Type IV carries ExSS 0 only. Validate every component, including
 // secondary assets, and retain its declaration on a complete access unit.
 DtsAccessUnitResult inspect_hd_transport(std::span<const std::uint8_t> bytes, bool at_end,
-                                          DtsHdDeclaration& declaration, std::size_t wrapper_au_bytes = 0) noexcept;
+                                          DtsHdDeclaration& declaration, HdWrapper* wrapper = nullptr) noexcept;
 DtsAccessUnitResult inspect_programmes(std::span<const std::uint8_t> bytes, bool at_end) noexcept;
 // The highest ExSS directory defines the available presentations. In the
 // combined directory, bit 8 * substream + asset identifies one voice.

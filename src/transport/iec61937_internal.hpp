@@ -1,12 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/dts_probe.hpp>
 #include <ooa/iec61937.hpp>
+
+#include <bit>
 
 namespace ooa::detail {
 
 // IEC 61937-1 §6.3 reserves four zero subframes after the payload.
 inline constexpr std::size_t iec61937_overhead = 8 + 8; // Preamble and gap in bytes.
+
+inline std::string_view dts_hd_core_clock(const DtsFrame& core) {
+    if (core.termination || (core.sample_rate != 32000 && core.sample_rate != 44100 && core.sample_rate != 48000))
+        return "expected a normal 32, 44.1 or 48 kHz DTS-HD Core";
+    return {};
+}
+
+// IEC 61937-5:2006/AMD1:2019 Table 6, profile 0. A carrier frame
+// contains one or four IEC 60958 frames. Pc codes 6 and 7 are reserved.
+inline unsigned dts_hd_period(unsigned ticks, unsigned channels) {
+    const auto period = ticks * 4 * (channels / 2);
+    return ticks >= 512 && std::has_single_bit(period) && period <= 16384 ? period : 0;
+}
 
 // Type IV profile 0 aligns the preamble, wrapper and AU together.
 // Pd counts the wrapper, AU and alignment padding on both carriers.

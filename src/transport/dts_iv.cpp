@@ -94,6 +94,7 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
     if (word(wire, 8) != 0x0100 || !chunk_marker(wire)) return {"invalid DTS-HD wrapper"};
     const auto size = word(wire, 18);
     if (!size || detail::dts_hd_pd(12 + size) != header.pd) return {"invalid DTS-HD wrapper length"};
+    if (size < 4) return {"truncated_dts_sync"};
     if (header.nonzero_padding(wire, 12 + size)) return {"nonzero DTS-HD padding"};
     unpack(header, wire, 12, 12 + size);
     if (wire.size() < header.period_bytes) {
@@ -101,10 +102,17 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
             // Use the AU parser for the optional Core and its DWORD
             // alignment. Only a complete carrier period commits history.
             auto declaration = hd_.declaration_;
-            const auto prefix = dts::inspect_hd_transport(au_, au_.size() == size, declaration, size);
+            dts::HdWrapper wrapper{size};
+            const auto prefix = dts::inspect_hd_transport(au_, au_.size() == size, declaration, &wrapper);
             if (!prefix.error.empty()) return {prefix.error};
             if (prefix.required_bytes > size) return {"DTS-HD frame exceeds wrapper length"};
-            if (prefix.status == DtsProbeStatus::frame_ready && !prefix.has_hd()) return {"missing DTS-HD ExSS"};
+            if (const auto& core = wrapper.core; core.frame_bytes) {
+                if (const auto error = detail::dts_hd_core_clock(core); !error.empty()) return {error};
+                const auto period = header.period_bytes / 4;
+                if (period != detail::dts_hd_period(core.samples, 2) &&
+                    period != detail::dts_hd_period(core.samples, 8))
+                    return {"DTS-HD period disagrees with payload"};
+            }
             prefix_required_ = prefix.required_bytes;
         }
         return {};
@@ -112,7 +120,9 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
     if (!carrier_rate) {
         // Pc counts two-word frames. The coded duration distinguishes
         // two- and eight-lane carriers even for the same value of Pc.
-        const auto first = inspect_dts_access_unit(au_, true);
+        DtsHdDeclaration declaration{};
+        dts::HdWrapper wrapper{size};
+        const auto first = dts::inspect_hd_transport(au_, true, declaration, &wrapper);
         if (first.status != DtsProbeStatus::frame_ready) return {first.error};
         // The separate Core clock alone cannot initialize an inherited ExSS.
         if (resync && !first.hd.static_fields) return {"missing initial DTS-HD declaration"};

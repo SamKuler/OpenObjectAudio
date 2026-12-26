@@ -11,6 +11,7 @@ namespace {
 
 using Bytes = std::span<const std::uint8_t>;
 constexpr std::size_t core_prefix_size = 14;
+constexpr std::size_t min_exss_header = 17;
 
 DtsProbeResult invalid(std::string_view reason) noexcept {
     return {DtsProbeStatus::error, 0, 0, reason};
@@ -98,8 +99,6 @@ std::string_view core_header(DtsFrame& frame, Bytes bytes) noexcept {
 // TS 102 114 V1.6.1 §7.5.2, Table 7-2. The lengths occupy 24 or 32 bits
 // between the 3-bit index/size selector and the static-fields flag.
 std::string_view exss_header(DtsFrame& frame, Bytes bytes) noexcept {
-    frame.exss_index = bytes[5] >> 6;
-    frame.large_header = (bytes[5] & 32) != 0;
     std::uint64_t lengths = bytes[5] & 31;
     for (std::size_t i = 6; i < bytes.size(); ++i)
         lengths = (lengths << 8) | bytes[i];
@@ -109,7 +108,7 @@ std::string_view exss_header(DtsFrame& frame, Bytes bytes) noexcept {
     frame.frame_bytes = static_cast<std::size_t>(lengths & ((1U << width) - 1)) + 1;
     // One asset at minimum: static flag, size, descriptor (at least four
     // bytes), backward-compatible Core flag, byte alignment and CRC16.
-    if (frame.header_bytes < (frame.large_header ? 19U : 17U) ||
+    if (frame.header_bytes < (frame.large_header ? 19U : min_exss_header) ||
         frame.header_bytes >= frame.frame_bytes)
         return "invalid_dts_exss_size";
     return {};
@@ -194,7 +193,7 @@ std::string_view dts::CoreSpan::push(DtsAccessUnitResult& part, Bytes au) {
     return {};
 }
 
-DtsProbeResult dts::probe_frame(Bytes bytes, bool at_end, std::size_t exss_bytes) noexcept {
+DtsProbeResult dts::probe_frame(Bytes bytes, bool at_end, HdWrapper* wrapper, std::size_t offset) noexcept {
     if (at_end && bytes.empty()) return {DtsProbeStatus::end};
     if (bytes.size() < 4) return incomplete(at_end, 4, "truncated_dts_sync");
 
@@ -211,17 +210,28 @@ DtsProbeResult dts::probe_frame(Bytes bytes, bool at_end, std::size_t exss_bytes
     }
     if (frame.kind == DtsFrameKind::exss) {
         if (bytes.size() < 6) return incomplete(at_end, 6, "truncated_dts_exss_header");
-        const auto size = (bytes[5] & 32) ? 10U : 9U;
+        frame.exss_index = bytes[5] >> 6;
+        frame.large_header = (bytes[5] & 32) != 0;
+        if (wrapper && frame.exss_index) return invalid("expected_dts_exss_zero");
+        const auto size = frame.large_header ? 10U : 9U;
         if (bytes.size() < size) return incomplete(at_end, size, "truncated_dts_exss_header");
         if (auto error = exss_header(frame, bytes.first(size)); !error.empty())
             return invalid(error);
-        if (exss_bytes && frame.frame_bytes != exss_bytes)
+        if (wrapper && offset + frame.frame_bytes != wrapper->au_bytes)
             return invalid("DTS-HD ExSS length disagrees with wrapper");
     } else {
+        if (wrapper && offset) return invalid("expected_exss");
+        if (wrapper && frame.packing != DtsPacking::be16) return invalid("unsupported_dts_hd_packing");
         const auto size = wire_size(frame.packing, core_prefix_size);
         if (bytes.size() < size) return incomplete(at_end, size, "truncated_dts_core_header");
         if (auto error = core_header(frame, bytes); !error.empty())
             return invalid(error);
+        if (wrapper) {
+            // A complete ExSS needs its header and at least one payload byte.
+            const auto aligned = frame.frame_bytes + core_padding(frame.frame_bytes);
+            if (aligned + min_exss_header >= wrapper->au_bytes) return invalid("missing DTS-HD ExSS");
+            wrapper->core = frame;
+        }
     }
     if (bytes.size() < frame.frame_bytes)
         return incomplete(at_end, frame.frame_bytes, "truncated_dts_frame");
@@ -230,7 +240,7 @@ DtsProbeResult dts::probe_frame(Bytes bytes, bool at_end, std::size_t exss_bytes
 }
 
 DtsProbeResult probe_dts_frame(Bytes bytes, bool at_end) noexcept {
-    return dts::probe_frame(bytes, at_end, 0);
+    return dts::probe_frame(bytes, at_end, nullptr);
 }
 
 bool unpack_dts_core(const DtsFrame& frame, std::span<std::uint8_t> output) noexcept {
