@@ -445,6 +445,81 @@ class MixedAudio(unittest.TestCase):
                                       relative=0 if rate == out else 1e-6)
                 self.check_xll(report, 3, muted=2)
 
+    def test_xll_matrix_stream_switch(self):
+        # A pending three-row header is discarded at the first switch.
+        # The next stream splits its first five-row frame across two AUs.
+        # Only the transition carries the new matrix, including on return.
+        cores = (self.cores * 3)[:8]
+        reference = self.source(cores)
+        narrow = Matrix(61, IDENTITY + ((0, 0),))
+        wide = Matrix(0, ((0, 61), (0, 0), (61, 0), (61, 0), (0, 61)), post=36)
+        back = Matrix(61, narrow.rows, post=18)
+        # C.5. D.11 rows 36 and 18 give -42 and -51 dB before the
+        # fixed +45 dB multiplier. The initial post gain is unity.
+        wide_post, back_post = [(gain(db) * 5827066 + 512) // 1024 for db in (-42, -51)]
+        for rate in (48000, 192000):
+            count = 512 * rate // 48000
+            a, b, c = [(self.root / f'matrix-{rate}{suffix}.xll').read_bytes() for suffix in ('', '-0', '-6')]
+            parts = ((a + a[:4], 0, 0, narrow), (a[-4:] + b[:4], 1, 4, wide), (b[4:], 1, None, None),
+                     (c, 1, 0, None), (a, 3, 0, back)) + ((a, 3, 0, None),) * 3
+
+            def unit(i, primary, control):
+                data, stream, offset, _ = parts[i]
+                extra = asset(b'', kind=17, static=False, extra=data, stream_id=stream, delay=int(i == 1), offset=offset)
+                return mix_au((primary, extra), (None, control), channels=(2, 5 if stream == 1 else 3),
+                              unmapped=(1,), rates=(48000, rate), order=(i % 2, 1 - i % 2))
+
+            def play(rows, fade=False):
+                if fade:
+                    for i in range(count):
+                        rows[i] = tuple(x * i / (count - 1) for x in rows[i])
+                return rows if rate == 48000 else resample(rows, rate, 48000)
+
+            pair = self.matrix_samples(count, 16 if rate == 192000 else 24, (0, 1))
+            routed = [(x + y, z + w) for channels in ((8, 4, 0, 6), (8, 5, 0, 7))
+                      for x, y, z, w in self.matrix_samples(count, channels=channels)]
+            mute = [(0., 0.)] * 512
+            signals = play(pair) + mute + play(routed, True) + mute + play(pair * 3, True)
+            expected = []
+            for i, ((l, r), (x, y)) in enumerate(zip(reference, signals)):
+                # The main scale and post gain ramp on the output clock
+                # through both muted intervals. Post applies to both arms.
+                first = max(0, min(512, i - 512))
+                second = max(0, min(512, i - 2048))
+                scale = (512 - first + second) / 512
+                post = ramp(wide_post, back_post, second) if second else ramp(1 << 20, wide_post, first)
+                expected.append(((l * scale + x) * post / 2**20, (r * scale + y) * post / 2**20))
+
+            # The grouped Core queues both widths before the first read.
+            for main in (cores, alignment_parts(cores, 4, kind=19, mix=True)):
+                units = [unit(i, primary, parts[i][3]) for i, primary in enumerate(main)]
+                report = self.compare(units, expected, lookahead=40 if rate == 192000 else 0, relative=1e-6)
+                self.check_xll(report, 2, muted=2, faded=2)
+            # An old matrix cannot be inherited across a change of width.
+            self.decode([unit(0, cores[0], narrow), unit(1, cores[1], None)], '--presentation', '0', reject=True)
+
+    def test_xll_matrix_full_width(self):
+        # Four 16-channel sets. Each row has a unique pair of sends
+        # and an impulse at a distinct time, including across set boundaries.
+        data = (self.root / 'matrix-64-12000.xll').read_bytes()
+        extra = asset(b'', kind=17, static=False, extra=data)
+
+        def unit(count):
+            rows = tuple((61 - 2 * (i // 8), 61 - 2 * (i % 8)) for i in range(count))
+            return mix_au((self.cores[0], extra), (None, Matrix(0, rows)), channels=(2, count),
+                          unmapped=(1,), rates=(48000, 12000))
+
+        # Constant gains commute with conversion. Sum the tagged integer
+        # ramps at 12 kHz using every pair of 0 through -7 dB gains.
+        columns = tuple(zip(*product([gain(-i) / 32768 for i in range(8)], repeat=2)))
+        stereo = []
+        for t, row in enumerate(self.matrix_samples(128, channels=range(64))):
+            tagged = [x + (0.25 if t == 2 * ch else 0) for ch, x in enumerate(row)]
+            stereo.append(tuple(sum(x * g for x, g in zip(tagged, weights)) for weights in columns))
+        self.compare([unit(64)], resample(stereo, 12000, 48000), lookahead=160, relative=1e-6)
+        for count in (63, 65):
+            self.decode([unit(count)], '--presentation', '0', reject=True)
+
     def test_xll_matrix_boundaries(self):
         frame = (self.root / 'matrix-48000.xll').read_bytes()
         matrix = Matrix(0, ((0, 61), (61, 0), (49, 0)))

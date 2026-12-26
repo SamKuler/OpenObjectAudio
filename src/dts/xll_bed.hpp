@@ -49,10 +49,11 @@ public:
         std::span<const std::uint8_t> exss, std::span<const CorePlane> core,
         std::optional<DtsPresentation> presentation = {});
     const HdLayout& layout() const noexcept { return layout_; }
-    bool waiting() const noexcept { return waiting_; }
-    bool muted() const noexcept { return waiting_; }
+    bool waiting() const noexcept { return interval_ != Interval::due; }
+    bool switched() const noexcept { return interval_ == Interval::transition; }
+    bool muted() const noexcept { return waiting(); }
     bool fade_in() const noexcept { return fade_in_; }
-    bool missing_xll() const noexcept { return waiting_ && !delivered_; }
+    bool missing_xll() const noexcept { return waiting() && !delivered_; }
     void reset() noexcept { *this = XllBedDecoder(selection_.presentation, output_); }
 
 private:
@@ -60,7 +61,9 @@ private:
     Output output_{Output::bed};
     DtsPcmResult consume(std::span<const std::uint8_t> access_unit, bool preroll, bool standalone_only);
     HdLayout layout_;
-    bool waiting_{}, fade_pending_{}, fade_in_{}, delivered_{};
+    enum class Interval { due, waiting, transition };
+    Interval interval_{};
+    bool fade_pending_{}, fade_in_{}, delivered_{};
     XllBuffer buffer_;
 };
 

@@ -348,6 +348,16 @@ int main(int argc, char** argv) {
         while ((14 + body.size()) % 4) body.push_back(0);
         write("matrix-" + std::to_string(hz) + ".xll", xll_frame(body, 2, false, shift), 1);
     }
+    // Table 8-4. Four full primary sets at 12 kHz fit in one short ExSS.
+    // Tag each signal with a quarter-scale impulse at its own time.
+    const auto tagged = [](unsigned ch, unsigned i) {
+        return sample(ch, i) + (i == 2 * ch ? 1 << 21 : 0);
+    };
+    Bytes wide;
+    append_sets(wide, {{16, 0, 0}, {16, 16, 0}, {16, 32, 0}, {16, 48, 0}},
+                24, false, {}, tagged, 10, 64);
+    while ((14 + wide.size()) % 4) wide.push_back(0);
+    write("matrix-64-12000.xll", xll_frame(wide, 4, false, 6), 1);
     write("matrix-pair-192000.xll", standalone::matrix_bands(14, {matrix_pair}), 1);
     // Four active sets in wire order. The fixed mono lies between
     // replacement groups 3 and 1. Group 2 supplies the final signal.

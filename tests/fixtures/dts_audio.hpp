@@ -147,7 +147,10 @@ inline void append_sets(Bytes& frame, std::initializer_list<Set> sets, unsigned 
     for (const auto& s : sets) {
         Bits h;
         const auto extra = s.matrix.empty() ? 0u : (9 * static_cast<unsigned>(s.matrix.size()) + 4 + 7) / 8;
-        const unsigned bytes = (!s.mask ? 10 : s.channels > 2 ? 16 : 12)
+        // External matrix inputs carry one residual bit and six
+        // predictor bits per channel, plus the optional activity flag.
+        const auto external = 2 + (34 + 7 * s.channels + (s.replacement != 0) + 7) / 8;
+        const unsigned bytes = (!s.mask ? std::max(10u, external) : s.channels > 2 ? 16 : 12)
                              + (scalable ? 2 + s.channels : 0) + extra
                              + (mask_bits > 11 ? (mask_bits - 11 + 7) / 8 : 0);
         h.put(10, bytes - 1); h.put(4, s.channels - 1);

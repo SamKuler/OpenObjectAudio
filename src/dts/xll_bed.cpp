@@ -179,7 +179,10 @@ void order_compatibility_bed(DtsPcmResult& result) {
 DtsPcmResult xll_interval(const HdLayout& layout, bool matrix) {
     const auto frames = exss_samples(layout.duration, layout.clock, layout.rate);
     if (!frames) return {.error = "fractional XLL sample count", .failure = Failure::corrupt};
-    if (*frames > 8192 || layout.rate > 192000 || layout.channels > Downmix::max_channels)
+    // Table 8-4: up to 16 coded inputs per primary set. External
+    // matrix rows do not consume the direct bed's speaker slots.
+    constexpr unsigned matrix_inputs = 16 * xll::max_primary;
+    if (*frames > 8192 || layout.rate > 192000 || layout.channels > (matrix ? matrix_inputs : Downmix::max_channels))
         return {.error = "unsupported XLL interval", .failure = Failure::unsupported};
     DtsPcmResult result;
     if (!matrix) {
@@ -392,7 +395,7 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
     auto exss = bytes.subspan(unit.exss_offset);
     if (const auto error = select(unit, exss); !error.empty())
         return {.error = error, .failure = Failure::unsupported};
-    if (waiting_) {
+    if (waiting()) {
         if (preroll) return {};
         if (!unit.has_core()) {
             auto interval = xll_interval(layout_, output_ == Output::matrix);
@@ -432,7 +435,7 @@ std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& ex
     exss = selection.frame;
     if (!matches_components(unit, static_cast<unsigned>(DtsHdComponentKind::xll)))
         return "unsupported_dts_xll_components";
-    waiting_ = exss.empty();
+    interval_ = selection.switched ? Interval::transition : exss.empty() ? Interval::waiting : Interval::due;
     fade_in_ = false;
     fade_pending_ = !unit.has_core() && (selection.switched || fade_pending_);
     return {};

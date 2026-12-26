@@ -11,6 +11,7 @@
 #include <cmath>
 #include <numeric>
 #include <optional>
+#include <queue>
 #include <utility>
 
 namespace ooa::dts {
@@ -246,7 +247,9 @@ struct Voice {
     std::vector<SpeakerRole> roles;
     Gains gains;
     unsigned rate{}, channels{};
-    std::optional<MixResampler> resampler;
+    // A switch can change the number of matrix inputs while earlier
+    // intervals still await delivery. Drain each width in decode order.
+    std::queue<MixResampler> resamplers;
     explicit Voice(Source k) : kind(k), decoder(make_decoder(k)) {}
 };
 
@@ -308,9 +311,11 @@ struct ExssMixDecoder::State {
         }
         if (!convert || std::uint64_t{pcm.frames} * rate != std::uint64_t{primary.frames} * voice.rate)
             throw "unsupported_dts_mix_clock"sv;
-        if (!voice.resampler) {
-            voice.resampler.emplace(voice.rate, rate, pcm.channels);
-            lookahead = std::max(lookahead, voice.resampler->output_lookahead());
+        auto& filters = voice.resamplers;
+        if (filters.empty() || filters.back().channels() != pcm.channels) {
+            if (!filters.empty()) filters.back().end();
+            const auto& filter = filters.emplace(voice.rate, rate, pcm.channels);
+            lookahead = std::max(lookahead, filter.output_lookahead());
         }
     }
 
@@ -351,7 +356,8 @@ struct ExssMixDecoder::State {
             if (kind == Source::ma || kind == Source::xll || kind == Source::matrix_xll) xll.asset_mask |= bit;
             const auto* core = std::get_if<CoreDecoder>(&voice.decoder);
             const HdLayout* waiting_layout{};
-            if (const auto* bed = std::get_if<XllBedDecoder>(&voice.decoder)) {
+            const auto* bed = std::get_if<XllBedDecoder>(&voice.decoder);
+            if (bed) {
                 if (bed->muted()) {
                     xll.muted_mask |= bit;
                     if (preroll && pcm.error.empty()) waiting_layout = &bed->layout();
@@ -366,12 +372,14 @@ struct ExssMixDecoder::State {
             }
             if (waiting_layout) pcm = xll_interval(*waiting_layout, kind == Source::matrix_xll);
             if (!pcm) return pcm;
-            if (!voice.channels) {
-                voice.channels = pcm.channels;
-                voice.roles = pcm.speakers;
-            }
-            if (pcm.channels != voice.channels || pcm.speakers != voice.roles)
+            if (!voice.channels) voice.roles = pcm.speakers;
+            // §7.5.3.4. A standalone XLL stream is silent on its transition
+            // interval. Only an explicit matrix can bind a new row count.
+            const bool resize = voice.channels && voice.channels != pcm.channels;
+            const bool new_matrix = bed && bed->switched() && kind == Source::matrix_xll && mix.matrix;
+            if (pcm.speakers != voice.roles || (resize && !new_matrix))
                 throw "unsupported_dts_mix_layout_change"sv;
+            voice.channels = pcm.channels;
             if (!stage) {
                 if (!rate) rate = pcm.sample_rate;
                 if (pcm.sample_rate != rate) throw "unsupported_dts_mix_clock"sv;
@@ -422,13 +430,16 @@ struct ExssMixDecoder::State {
             if (!preroll) {
                 step.level = drc.levels(mix, curve, bit, secondary_scale, drc_report);
                 step.previous = voice.gains.main.empty() ? current : voice.gains;
+                // Keep the main and post ramps across the mute. The new
+                // input rows have no correspondence to the old sends.
+                if (resize) step.previous.send = current.send;
                 step.current = current;
             }
-            if (voice.resampler) {
+            if (!voice.resamplers.empty()) {
                 // A layout-only XLL preroll still spans a full interval on
                 // this voice's input clock. Its FIR history starts silent.
                 if (waiting_layout) pcm.pcm.resize(pcm.frames * pcm.channels);
-                voice.resampler->push(pcm.pcm);
+                voice.resamplers.back().push(pcm.pcm);
                 step.muted = xll.muted_mask & bit;
             } else step.pcm = std::move(pcm);
             if (update) voice.gains = std::move(next);
@@ -449,9 +460,12 @@ struct ExssMixDecoder::State {
                         ramp(pending.prior[c], pending.next[c], i, output.frames) * 0x1p-15f;
         }
         for (auto& step : pending.stages) {
-            if (auto& resampler = voices[step.voice].resampler) {
-                step.pcm.channels = resampler->channels();
-                step.pcm.pcm = resampler->read(output.frames);
+            auto& filters = voices[step.voice].resamplers;
+            if (!filters.empty()) {
+                auto& filter = filters.front();
+                step.pcm.channels = filter.channels();
+                step.pcm.pcm = filter.read(output.frames);
+                if (filter.ended() && !filter.available()) filters.pop();
                 // FIR support straddles AU boundaries. Keep an explicit XLL
                 // mute silent while applying the stage's main and post gains.
                 if (step.muted) std::ranges::fill(step.pcm.pcm, 0.0f);
@@ -587,7 +601,7 @@ DtsPcmResult ExssMixDecoder::finish() try {
     if (!holding()) return {};
     state.failed = true;
     for (auto& voice : state.voices)
-        if (voice.resampler) voice.resampler->end();
+        if (!voice.resamplers.empty()) voice.resamplers.back().end();
     auto ready = std::exchange(state.held, {});
     auto pcm = deliver(ready);
     state.failed = false;
