@@ -119,7 +119,7 @@ build/ooa truehd seek --target 7.1.4 --stream 1 --interval 24000 --max-checkpoin
   --ranges ranges.tsv movie.mkv room.f32le
 ```
 
-[读取工具](../../tools/truehd_seek.cpp)按行接收从 0 起算的开始帧和正帧数，以空格或制表符分隔。每行对应容器裁剪后可听时间线上的半开区间。MP4 编辑重放时，后续轮次的输出帧映射回较早的编码帧，读取器按一般跳转从最近的检查点恢复。允许倒序、重叠与重复。输出按请求顺序拼接为交织 f32le，只创建新文件。任何区间越界或源流未通过完整校验都会使整批失败。`--presentation 0…3` 保持 C 接口原始列序，整数按 2²³ 归一化。7.1 的侧环绕在后环绕之前，与 s24le 文件工具的顺序不同。`--target` 选择扬声器或 `binaural`，支持与渲染工具相同的 `--profile` 和 `--assume-au-offset`。双耳可用 `--filters` 选择固定滤波器。
+[读取工具](../../tools/truehd_seek.cpp)按行接收从 0 起算的开始帧和正帧数，以空格或制表符分隔。每行对应容器裁剪后可听时间线上的半开区间。MP4 编辑重放时，后续轮次的输出帧映射回较早的编码帧，读取器按一般跳转从最近的检查点恢复。允许倒序、重叠与重复。输出按请求顺序拼接为交织 f32le，只创建新文件。任何区间越界或源流未通过完整校验都会使整批失败。`--presentation 0…3` 保持 C 接口原始列序，整数按 2²³ 归一化。7.1 的侧环绕在后环绕之前，与 s24le 文件工具的顺序不同。`--target` 选择扬声器或 `binaural`，支持与渲染工具相同的 `--profile` 和 `--assume-au-offset`。扬声器输出沿用[渲染时基](#事件与状态)，可指定 `--evolution-clock`。双耳可用 `--filters` 选择固定滤波器。
 
 `--interval` 默认 24,000 帧，检查点落在达到间隔后的首个 AU 边界。`--max-checkpoints` 默认 128，包含流首。达到预算时保留流首与其后每隔一个的检查点，实际间隔加倍。设为 1 时每次从头重放。JSON 的 `frames` 为可听总帧数，`indexing_ms` 与 `ranges_ms` 分别记录初始化和批量读取时间，`preroll_frames` 为各次恢复到目标帧的预滚总量，`bytes_read` 仅统计查询阶段提交给缓存的 FBA 字节（含预取）。空编辑在索引中只占一个输出区间。建表后仅读取空编辑时，`bytes_read` 为零。
 
@@ -178,7 +178,7 @@ build/ooa_truehd_segments host.script out/
 
 ## 第四呈现渲染
 
-按[构建说明](../../README.md)准备 libear 和可选的 [ISF 矩阵](isf.md)。扬声器渲染独立于 FFmpeg、KISS FFT 和 JOC。裸流输入从字节 0 的 48 kHz FBA major sync 开始。示例导出整段 7.1.4 和从第 2 秒起的一秒 5.1。
+按[构建说明](../../README.md)准备 libear 和可选的 [ISF 矩阵](isf.md)。扬声器渲染独立于 FFmpeg、KISS FFT 和 JOC。裸流须从首个 FBA major sync 开始，输出保留 48 或 96 kHz 的源采样率。两档共用床、动态对象和 ISF 的路由与增益计算。下例从 48 kHz 输入导出整段 7.1.4 和从第 2 秒起的一秒 5.1。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -187,6 +187,8 @@ cmake --build build --target ooa_cli --config Release
 build/ooa truehd render --target 7.1.4 objects.thd room.f32le
 build/ooa truehd render --target 5.1 --start-sample 96000 --frames 48000 objects.thd excerpt.f32le
 ```
+
+若 96 kHz 输入的 Evolution 偏移和覆盖时长以源 PCM 样本为单位，可用 `ooa truehd render --target 5.1 --evolution-clock pcm input96.thd room96.f32le`。其他来源按[事件与状态](#事件与状态)选择时基。
 
 输出为无文件头的小端交织 float32。每列源整数乘以 `2⁻²³` 后混音，保留叠加产生的峰值，电平可超出 ±1。仅创建新文件。切片按有效 PCM 帧从零计数，起点包含在内，省略帧数时取至流尾。命令行从流首重放并检查完整输入，越界、解码或写入失败时删除本次部分输出。
 
@@ -207,7 +209,7 @@ build/ooa truehd render --target 5.1 --start-sample 96000 --frames 48000 objects
 | `9.1.4` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tbl Tbr |
 | `9.1.6` | L R C LFE Ls Rs Lb Rb Lw Rw Tfl Tfr Tsl Tsr Tbl Tbr |
 
-Full 构建支持 `ooa truehd render --layout-file speakers.json input.thd output.f32le`。输出 1–64 路，按[极坐标布局文件](../rendering-oamd.md#极坐标输出)的数组顺序交织，使用 `ooa-polar-v1`。C++ 静态库的 `TruehdRenderResult::planes` 容量已扩展，使用方应与当前头文件一起重编。[TrueHD C 读取器](../HOST_API.md#truehd-自定义输出)和 C++ 索引从 ABI 1.107 起支持相同几何。Full 的 `ooa render` 可输出 WAV，`ooa truehd seek` 可按区间拼接小端 float32。
+Full 构建支持 `ooa truehd render --layout-file speakers.json input.thd output.f32le`。输出 1–64 路，按[极坐标布局文件](../rendering-oamd.md#极坐标输出)的数组顺序交织，使用 `ooa-polar-v1`。[TrueHD C 读取器](../HOST_API.md#truehd-自定义输出)和 C++ 索引从 ABI 1.107 起支持相同几何。Full 的 `ooa render` 可输出 WAV，`ooa truehd seek` 可按区间拼接小端 float32。
 
 ```sh
 ooa render movie.mkv --layout-file examples/layouts/22.2.json -o room.wav
@@ -219,7 +221,7 @@ ooa truehd seek --layout-file examples/layouts/22.2.json --ranges ranges.tsv mov
 
 ### 耳机输出
 
-在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，`ooa truehd render` 可输出 L、R 两列双耳 PCM。先按上述 profile 渲染至 7.1.4，再把各列按扬声器身份送入 liboar 的虚拟扬声器。双耳处理使用声道床的空间信息，逐对象耳机混音指令仍待支持。启用原生 IAMF AAC-LC 解码时还需 KISS FFT。
+在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，`ooa truehd render` 可将 48 kHz 输入渲染为 L、R 两列双耳 PCM。先按上述 profile 渲染至 7.1.4，再把各列按扬声器身份送入 liboar 的虚拟扬声器。双耳处理使用声道床的空间信息，逐对象耳机混音指令仍待支持。启用原生 IAMF AAC-LC 解码时还需 KISS FFT。
 
 ```sh
 cmake -S . -B build -DOOA_OAR_PREFIX="$OAR" -DOOA_IAMF_PREFIX="$IAMF" \
@@ -234,15 +236,26 @@ build/ooa truehd render --target binaural --filters oar-direct objects.thd headp
 
 每个载荷使用唯一的默认对象元素和同载荷的控制参数。默认要求显式外层偏移、稳定槽位、严格递增的事件起点。带 `duration` 的载荷按[显式覆盖区间](#显式覆盖区间)校验。对象备选元素、多个候选对象元素和起点冲突会返回错误。扩展区须与 Evolution 声明相符。内层长度之后至奇偶校验字节之前仅接受零填充。
 
-已知编码器将零外偏写成字段缺省时，可显式传 `--assume-au-offset`，对应 C 配置 `assume_au_offset=1` 和 C++ `TruehdRenderer::create(config, true)`。该约定以承载 AU 首样本为外层锚点，保留内层偏移和块因子。显式 `frame_aligned=false` 的无偏移载荷仍拒绝。原始输出和检查器始终保留缺省状态。此选择已用下文独立编码器验证，其他编码器需要各自核对。
+扬声器输出以源 PCM 样本为单位。令 `U = AU.output_sample`，`s = 采样率 / 48000`，`m = Evolution.sample_offset`。外层偏移和覆盖时长共用倍率 `k`。48 kHz 下所有模式均取 `k = s = 1`。96 kHz 下 `s = 2`，外层单位须根据[编码来源](#时基的独立对照)选择。`ooa render`、`ooa truehd render` 和 `ooa truehd seek` 的扬声器目标使用同一选项。
 
-1. 按 `AU.output_sample + Evolution.sample_offset + update.start_sample` 定位事件。`update.start_sample` 已包含内层偏移和块因子。外层相加采用下文的实现对照规则。进入播放队列的只有未来的增益矩阵，两个偏移相加最多提前 4094 个采样。
-2. 首事件前保持静音。零时长立即切换。时长 D 的事件在起点推进首个 `1/(D+1)` 步，在起点加 D 处到达端点。新事件从上一采样实际应用的增益继续。无新载荷的重启点保留渐变、待生效更新和对象历史。
-3. 解码器按终止字段裁剪尾部。事件可在最后一个有效采样开始，未结束的渐变止于音频末尾。整条流缺少事件或仍有尚未开始的事件时，`finish()` 分别返回 `missing_embedded_oamd` 或 `oamd_update_out_of_range`。
+| 96 kHz 下的 `--evolution-clock` | C++ `TruehdEvolutionClock` | 外层偏移与覆盖时长 |
+| --- | --- | --- |
+| 省略 | `unambiguous` | 只接受零外偏且未声明 `duration`。非零外偏或任意显式时长返回 `unsupported_oamd_clock` |
+| `pcm` | `pcm` | 源 PCM 样本，`k = 1`，保留奇数偏移 |
+| `metadata-48k` | `metadata_48k` | 48 kHz 刻度，`k = 2` |
 
-[`TruehdRenderer`](../../include/ooa/truehd_renderer.hpp) 在宿主工作线程运行。给 `create` 提供采样率 48000 的 `OamdRenderConfig`。C++ 宿主可传目标屏幕、置换扬声器顺序，或用 `first_target` 在首次激活时直接应用目标。每次 `push` 后按 `consumed_bytes` 继续送入剩余字节。每个 `unit_ready` 结果拥有至多 40 帧平面 PCM，携带 `epoch`、AU 字节位置和展开后的输出时钟。错误后用 `reset(new_epoch)` 从流首重新开始。
+时基选择与缺省偏移分开处理。已知编码器会省略零外偏时，可传 `--assume-au-offset`，对应 C 配置 `assume_au_offset=1` 和 C++ 构造参数 `assume_au_offset=true`。此时缺省的 `m` 按 0 处理，锚点为承载 AU 的首样本。显式 `frame_aligned=false` 的无偏移载荷仍返回 `missing_oamd_offset`。声明覆盖区间及接续该区间的载荷均要求显式偏移。
 
-宿主需要重复跳转时，可保存 `clone(new_epoch)` 和下一个未消费字节的位置。副本独立拥有预测器、部分 AU、元数据前驱、待生效事件和渐变进度，仅读取共享的目标配置。恢复时从保存的字节位置继续送入同一流，丢弃目标前的输出。宿主控制保留副本的数量。文件工具按顺序处理，未生成持久化索引。
+1. 外层锚点为 `A = U + k × m`。内层偏移 `I = update.start_sample = OAMD.sample_offset + 32 × block_offset_factor` 和渐变时长 `d = update.ramp_samples` 始终使用 48 kHz 时基。事件在 `S = A + s × I` 生效，渐变时长为 `D = s × d`。96 kHz 默认模式也支持非零内层偏移和渐变。`U` 已在输出时钟上，直接参与相加。
+2. 首事件前保持静音。新事件沿用[原生增益插值](../rendering-oamd.md#时序与生命周期)，从前一采样实际应用的增益矩阵向新目标线性渐变。在 `t ≥ S` 时，进度为 `min(1, (t − S + 1) / (D + 1))`。零时长立即切换。96 kHz 下，64 个内层刻度从 `S` 开始走 129 步，在 `S + 128` 到达目标。无新载荷的重启点保留渐变、待生效更新和对象历史。
+3. 解码器按终止字段裁剪尾部。事件可在最后一个有效采样开始，未结束的渐变止于音频末尾。整条流缺少事件或仍有尚未开始的事件时，结束检查分别返回 `missing_embedded_oamd` 或 `oamd_update_out_of_range`。
+
+[`TruehdRenderer`](../../include/ooa/truehd_renderer.hpp) 在宿主工作线程运行。`create(config, assume_au_offset)` 使用默认时基，`create_native(config, assume_au_offset, clock)` 指定时基。两者的 `OamdRenderConfig.sample_rate` 均设为 48000，用于配置目标几何与增益。实际输出采样率由输入决定。C++ 宿主可传目标屏幕、置换扬声器顺序，或用 `first_target` 在首次激活时直接应用目标。
+
+- `push` 与 `finish` 保留 `TruehdRenderResult`，每列最多 40 帧。`push` 仅接受 48 kHz，遇到 96 kHz 返回 `requires_48khz`。
+- `push_native` 与 `finish_native` 返回 `TruehdNativeRenderResult`，每列最多 80 帧。`unit_ready` 时按 `sample_rate` 和有效 `frames` 读取平面 PCM。两套入口共用状态和结束检查。
+
+每次送入后按 `consumed_bytes` 继续提交剩余字节。结果拥有样本并携带 `epoch`、AU 字节位置和展开后的输出时钟。重复跳转时，保存 `clone(new_epoch)` 和下一个未消费字节的位置。副本独立拥有预测器、部分 AU、元数据前驱、待生效事件和渐变进度，共享只读目标配置。恢复时从保存的位置继续送入同一流，丢弃目标前的输出。错误后用 `reset(new_epoch)` 从流首重新开始。复制和重置均保留时基与缺省偏移策略。
 
 ## 原生 PCM 解码
 
@@ -256,7 +269,7 @@ build/ooa truehd render --target binaural --filters oar-direct objects.thd headp
 | 88.2、96 kHz | 80 | 128 |
 | 176.4、192 kHz | 160 | 256 |
 
-解码器按原采样率输出，`TruehdPcmResult::sample_rate` 给出 Hz。兼容呈现可通过 `ooa decode --base` 写入同采样率 WAVE。C 宿主使用 [`OOA_TRUEHD_NATIVE_RATES`](../HOST_API.md#truehd-的-c-接口) 启用兼容呈现的六档采样率。第四呈现的源信号另用 `OOA_TRUEHD_FOURTH_96K`，渲染仍限 48 kHz。
+解码器按原采样率输出，`TruehdPcmResult::sample_rate` 给出 Hz。兼容呈现可通过 `ooa decode --base` 写入同采样率 WAVE。C 宿主使用 [`OOA_TRUEHD_NATIVE_RATES`](../HOST_API.md#truehd-的-c-接口) 启用兼容呈现的六档采样率。第四呈现的源信号用 `OOA_TRUEHD_FOURTH_96K`，扬声器输出从 ABI 1.111 起用 `OOA_TRUEHD_RENDER_96K`，均支持 48 和 96 kHz。双耳输出与未启用相应标志的第四呈现读取器限 48 kHz。
 
 `--presentation 0`、`1`、`2` 分别请求标称 2、6、8 路呈现。C++ 构造参数对应 `TruehdPresentation::two_channel`、`six_channel`、`eight_channel`。`reset` 保留选择。呈现可以复用低阶音频，例如标称 8 路呈现复制 5.1 时实际交付 6 路。返回结果中的 `presentation` 是请求或自动选中的索引，`substream_mask` 是实际使用的物理子流，`speakers` 按 PCM 列给出静态存储的扬声器身份。
 
@@ -301,7 +314,7 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 
 ### 第四呈现的源信号
 
-第四呈现的源信号解码处于实验阶段。`--presentation 3` 和 `TruehdPresentation::fourth` 按原采样率交付 [48 或 96 kHz](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-home-theater.pdf#page=12) 源列，每 AU 分别为 [40 或 80 帧](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=9)。`output_sample` 按源采样率推进，`frames` 已扣除尾部填充。C 宿主从 ABI 1.110 起可对 `OOA_CAP_TRUEHD_DECODE` 查询 `OOA_TRUEHD_FOURTH_96K`，再用同一标志创建 `OOA_TRUEHD_FOURTH`、`OOA_TRUEHD_SIGNALS` 读取器。未设置该标志的 C 读取器仍限 48 kHz。
+第四呈现的源信号解码处于实验阶段。`--presentation 3` 和 `TruehdPresentation::fourth` 按原采样率交付 [48 或 96 kHz](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-home-theater.pdf#page=12) 源列，每 AU 分别为 [40 或 80 帧](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=9)。`output_sample` 按源采样率推进，`frames` 已扣除尾部填充。C 宿主从 ABI 1.110 起可对 `OOA_CAP_TRUEHD_DECODE` 查询 `OOA_TRUEHD_FOURTH_96K`，再用同一标志创建 `OOA_TRUEHD_FOURTH`、`OOA_TRUEHD_SIGNALS` 读取器。未设置该标志的第四呈现源列读取器仍限 48 kHz。
 
 掩码 8、12、14、15 分别引用子流 3、2+3、1+2+3 和 0+1+2+3。解码器按各段重启头的范围拼接连续源列，应用第四段的矩阵、输出移位与 `ch_assign`。使用低阶的原始预测结果，低阶呈现自身的矩阵仅影响显式选择该呈现的解码。
 
@@ -327,24 +340,27 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 
 ## 内嵌 OAMD
 
-`ooa probe --embedded-oamd` 以单一稳定的 48 kHz 节目为单位检查全部 AU，要求至少一个匹配的 OAMD。第四呈现的 PCM 解码也使用同一[读取路径](../../src/truehd_probe.cpp)，允许仅含音频的段。需要保留元数据时读取 C++ 结果的 `oamd` 字段，包含本 AU 新增的原始载荷字节、解析后的元素、外层配置和保护码。没有新载荷时该字段为空。调用方可在下一次 `push`、`reset` 或销毁解码器后继续读取之前的结果。
+`ooa probe --embedded-oamd` 以单一稳定的 48 或 96 kHz 节目为单位检查全部 AU，要求至少一个匹配的 OAMD。第四呈现的 PCM 解码也使用同一[读取路径](../../src/truehd_probe.cpp)，允许仅含音频的段。需要保留元数据时读取 C++ 结果的 `oamd` 字段，包含本 AU 新增的原始载荷字节、解析后的元素、外层配置和保护码。没有新载荷时该字段为空。调用方可在下一次 `push`、`reset` 或销毁解码器后继续读取之前的结果。
 
-96 kHz 源列解码照常校验载荷与槽位身份，保留 Evolution 偏移、OAMD 偏移与渐变字段的原有单位。这些字段到 96 kHz 输出时钟的映射仍需独立参考验证。以下更新时刻、覆盖区间和渲染规则适用于 48 kHz。
+48 和 96 kHz 源列解码均校验载荷与槽位身份，保留 Evolution 偏移与时长、OAMD 偏移与渐变字段的原有单位及缺省状态。扬声器渲染器在[安排事件](#事件与状态)时换算为源 PCM 样本。
 
 - 以 major sync 标志 `0x1000` 和已校验的 EXTRA_DATA 为入口。按扩展区内的 12 位字节数限定 Evolution v0，复用 EMDF 载荷语法，读取 ID 11。该标志在 2018 年高层说明中属于保留位，具体用法来自独立实现对照。普通 EMDF 的同步字和保护要求保持不变。Evolution 接受字节对齐的零填充。若声明长度为奇数字节，允许计入奇偶校验前的整字对齐填充，至多 15 个零位。外偏限单组 11 位，续位为 1 时拒绝。
 - 每 AU 接受一个可唯一识别的 OAMD。检查床实例和扬声器、ISF 格式与环内序号、动态对象序号。重复 ID、截断、未知列顺序或槽位不符会失败。选择兼容呈现时对第四呈现的载荷内容保持独立。
-- `embedded_oamd` 记录 AU、样本位置、载荷大小、密钥编号及保护码。保护字段的存在与认证结果分别报告，当前 `protection_verified` 为假。外层载荷配置按原码报告 `duration`、`group_id`、`codec_data`、`discard_unknown`、`frame_aligned`、`create_duplicate`、`remove_duplicate`、`priority` 与 `proc_allowed`，未编码的可选字段为 `null`。仅当 `frame_aligned=true` 时，两个重复标志才有布尔值。外层偏移和时长都显式时，`coverage_end_sample` 为声明时段后的第一个样本。按 [ETSI TS 103 190-1 V1.4.1 §4.3.15.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf) 的通用定义，时长是载荷适用的样本数，分组标记相关载荷，两个重复标志只约束转码。TrueHD 高层说明未定义 Evolution，这些字段都不改变更新起点和渐变终点。去重和密钥验证仍待实现。
-- 有显式外层偏移且默认对象元素唯一时输出 `embedded_oamd_update`，起点按本 AU 输出时钟、外层偏移、OAMD 偏移和块因子计算。偏移缺失时报告 `null` 并保留载荷。检查器按标称帧数在 EOF 核对更新范围，消费流式记录时须确认最终 `summary` 和退出状态。完整的渐变历史与实际流尾裁剪需在场景层处理。
-- 渲染器先检查外层偏移。缺少可用偏移时返回 `missing_oamd_offset`。分组号单独存在时不影响渲染。同一 AU 出现两个 ID 11 载荷时，无论字节是否相同、分组是否不同，都返回 `ambiguous_oamd`。
-- 位置相同的后续更新按一般规则从当时实际增益开始新渐变，终点只取决于自身起点和 `ramp_samples`。前一渐变未结束时，零时长更新立即到达目标，较长时长则推迟终点。前一渐变已结束时，输出不变。另一独立实现在导出元数据时省略时序全零且数值未变的重复载荷，因此前一渐变照常结束。两种读法在渐变期间的输出不同，需要商业编码器输出确认。
+- `embedded_oamd` 记录 AU、样本位置、载荷大小、密钥编号及保护码。保护字段的存在与认证结果分别报告，当前 `protection_verified` 为假。外层载荷配置按原码报告 `duration`、`group_id`、`codec_data`、`discard_unknown`、`frame_aligned`、`create_duplicate`、`remove_duplicate`、`priority` 与 `proc_allowed`，未编码的可选字段为 `null`。仅当 `frame_aligned=true` 时，两个重复标志才有布尔值。外层偏移和时长都显式且时基明确时，`coverage_end_sample` 为声明时段后的第一个样本。按 [ETSI TS 103 190-1 V1.4.1 §4.3.15.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf) 的通用定义，时长是载荷适用的样本数，分组标记相关载荷，两个重复标志只约束转码。TrueHD 高层说明未定义 Evolution，这些字段都不改变更新起点和渐变终点。去重和密钥验证仍待实现。
+- 96 kHz 下，`sample_offset` 和 `duration` 保留原码。`sample_offset_pcm` 和 `duration_pcm` 按 `--evolution-clock pcm` 或 `--evolution-clock metadata-48k` 换算成源样本。外层单位有歧义时，`evolution_clock` 为 `unresolved`，对应的 PCM 字段为 `null`，汇总字段 `unresolved_evolution_payloads` 计入该载荷。使用外部元数据时，命令行的 `--sample-offset` 已按源 PCM 计数。
+- 有显式外层偏移、时基明确且默认对象元素唯一时输出 `embedded_oamd_update`，起点按本 AU 输出时钟、外层偏移、OAMD 偏移和块因子计算。96 kHz 下，`oamd_ramp_samples` 为原始 OAMD 时长，`begin_sample`、`end_sample` 和 `ramp_samples` 均按源 PCM 计。偏移缺失时报告 `null` 并保留载荷。检查器按标称帧数在 EOF 核对更新范围，消费流式记录时须确认最终 `summary` 和退出状态。完整的渐变历史与实际流尾裁剪需在场景层处理。
+- 渲染器先检查外层时基，缺少可用偏移时返回 `missing_oamd_offset`。分组号单独存在时不影响渲染。同一 AU 出现两个 ID 11 载荷时，无论字节是否相同、分组是否不同，都返回 `ambiguous_oamd`。
+- 目标相同的后续更新仍从当时实际增益开始新渐变。前一渐变未结束时，零时长更新立即到达目标，较长时长可推迟终点。前一渐变已结束时，输出不变。独立实现的重复事件处理见[时基的独立对照](#时基的独立对照)。
 
 ### 显式覆盖区间
 
-[ETSI TS 102 366 V1.4.1 §H.2.2.3](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=207) 在通用 EMDF 语法中以 PCM 样本计偏移和时长，允许二者跨帧。TrueHD 高层说明未规定 Evolution 载荷到期时如何处理增益。OOA 在 48 kHz 第四呈现采用以下规则。
+[ETSI TS 102 366 V1.4.1 §H.2.2.3](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=207) 在通用 EMDF 语法中以 PCM 样本计偏移和时长，允许二者跨帧。TrueHD 高层说明未规定 Evolution 载荷到期时如何处理增益。OOA 第四呈现渲染器按[所选外层时基](#事件与状态)换算覆盖时长。
 
-- 令 `A = AU.output_sample + Evolution.sample_offset`，`E = A + duration`。载荷覆盖 `[A, E)`。每次更新及其渐变终点须在区间内，即 `update.start_sample + update.ramp_samples < duration`。时长为零时无法覆盖任何更新。
+- 令 `E = A + k × duration`。载荷覆盖 `[A, E)`。每次更新及其渐变终点须在区间内，即 `S + D < E`。时长为零时无法覆盖任何更新。
 - 后继载荷的首个实际更新须在 `E` 生效。当前载荷和后继载荷均须显式给出外层偏移。超出覆盖、衔接处有空隙或重叠、依赖推定偏移时返回 `unsupported_oamd_duration`。
-- 连续区结束时，`E` 须落在最后一个有效样本之后，最晚到末 AU 的标称终点。末 AU 从第 320 帧开始、含 33 个有效样本时，允许 `353 ≤ E ≤ 360`。每次 `push` 核对即将输出的有效样本，`finish` 核对最终截止点。分片间等待保留覆盖状态，快照复制该状态，`reset` 开始新的连续区。
+- 连续区结束时，`E` 须落在最后一个有效样本之后，最晚到末 AU 的标称终点。48 kHz 末 AU 从第 320 帧开始、含 33 个有效样本时，允许 `353 ≤ E ≤ 360`。渲染器在交付每个 AU 时核对有效样本，在流尾核对最终截止点。分片间等待保留覆盖状态，快照复制该状态，`reset` 开始新的连续区。
+
+[96 kHz 双 AU 用例](../../tests/truehd_renderer_tests.cpp)的外偏均为 7，首个更新的内偏为 8、渐变为 7。`pcm` 下首段声明时长 80，更新从 23 渐变到 37，后继在 87 接管。`metadata-48k` 下首段声明时长 40，更新从 30 渐变到 44，后继在 94 接管。末 AU 仅保留 17 帧，两例的覆盖均可到达标称终点 160，有效 PCM 均为 97 帧。
 
 容器编辑和双耳延迟在源时钟校验之后处理。[逐样本测试](../../tests/truehd_render.py)核对两段连续覆盖的增益和渐变端点。[分段供给](../../tests/truehd_feed.py)、[双耳跳转](../../tests/truehd_seek_binaural.py)和[自定义阵列读取](../../tests/truehd_file_io.py)覆盖跨片重组、头姿、重复编辑、静音和流尾裁剪。验证采用自写信号，商业编码器和渲染器的对应输出待对照。
 
@@ -358,9 +374,9 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 | `--require-fourth` | 每个 major sync 都须声明第四呈现。允许纯声道床。 |
 | `--require-dynamic` | 每个 major sync 的第四呈现都须包含动态对象。缺第四呈现和缺动态对象分别报告。 |
 | `--oamd program.bin` | 用 OOA 的 OAMD 解析器读取一份独立 v0 载荷（最多 1 MiB）。每个 major sync 逐列对照床实例与扬声器、ISF 格式与环内序号、动态对象序号。仅核对声明，外部载荷的来源需另验。 |
-| `--anchor-au N --sample-offset S` | 与 `--oamd` 一起给出。48 kHz 下用第 N 个 AU 的起点加上非负的外层偏移 S（采样数）作为锚点。N 从 0 起算，包含 minor sync。要求唯一的默认对象元素。 |
+| `--anchor-au N --sample-offset S` | 与 `--oamd` 一起给出。48 或 96 kHz 下，锚点为第 N 个 AU 的起点加上非负偏移 S。S 直接按源 PCM 样本计数。N 从 0 起算，包含 minor sync。要求唯一的默认对象元素。 |
 
-每条 `external_oamd_update` 的 `begin_sample` 等于锚点加 OAMD 样本偏移和 `32 × block_offset_factor`。`end_sample` 为标称渐变终点，`target_au` 为事件起点所在的 AU，`active_columns` 使用从 0 起算的输出列号。事件起点须落在标称流范围内，渐变终点可以越过流尾。例如 AU 1 的首样本为 3040，外层偏移 7，OAMD 偏移 16，块偏移因子 1，事件起点为 3095，64 个采样的渐变结束于 3159。该检查使用显式提供的时间和载荷。
+令 `s = sample_rate / 48000`。每条 `external_oamd_update` 的 `begin_sample` 等于锚点加 `s × (OAMD.sample_offset + 32 × block_offset_factor)`。`end_sample` 为起点加 `s × OAMD.ramp_samples`，`target_au` 为事件起点所在的 AU，`active_columns` 使用从 0 起算的输出列号。事件起点须落在标称流范围内，渐变终点可以越过流尾。例如 AU 1 的首样本为 3040，外部偏移 S 为 7，OAMD 偏移为 16，块偏移因子为 1，原始渐变时长为 64。48 kHz 时，更新从 3095 渐变到 3159。96 kHz 时，更新从 3143 渐变到 3271。
 
 `presentation_masks` 按 2、6、8、16 声道呈现排列，位 0 代表子流 0，零代表缺席。`fourth_slots` 展开第四呈现的输出顺序。例如表 19 后的 14 路示例给出 `C LFE M1 M2 M3 M4 M5 M6 M7 U1 U2 U3 Obj1 Obj2`，其中动态对象只有两路。
 
@@ -377,7 +393,9 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 | 48 kHz | 24 位，外层偏移缺省、7 或 39 | 48 | 201 | 4,906,404 |
 | 96 kHz | 16 位或 24 位，外层偏移 7 | 32 | 101 | 3,270,936 |
 
-16 位输入左移 8 位后与解码的 24 位整数比较。48 kHz 组另核对 2,308,896 个 5.1 输出样本，可选 `--remux` 用 FFmpeg 分别封装 MKV 与 MP4，再检查源整数和主 CLI 的 WAVE 负载。96 kHz 组验证源列与有效长度，商业编码器和扬声器渲染仍需单独验证。
+16 位输入左移 8 位后与解码的 24 位整数比较。48 kHz 组另核对 2,308,896 个 5.1 输出样本，可选 `--remux` 用 FFmpeg 分别封装 MKV 与 MP4，再检查源整数和主 CLI 的 WAVE 负载。表中 96 kHz 组验证源列与有效长度。
+
+96 kHz 的[扬声器测试](../../tests/truehd_cli.py)逐样本核对 5.1、极坐标布局和三种时基选择下的渐变。[区间读取](../../tests/truehd_seek.py)与[容器编辑](../../tests/truehd_seek_container.py)覆盖待生效事件、重排及截取。外部实现的事件和 PCM 对照见[时基的独立对照](#时基的独立对照)。
 
 ```sh
 python3 -B tests/truehd_harlettizer.py build /path/to/harlettizer --remux
@@ -489,11 +507,32 @@ FBA 的 `substream_info` 最高位标记 16 声道呈现存在，实际路数为
 
 ## 时间和随机访问
 
-48 kHz 的标称 AU 为 40 个采样。按 Dolby §§2.7、4.6、4.7，`input_timing` 用于 FIFO，restart 的 `output_timing` 是输出首样本编号模 65536。连续区间展开回绕，以输出位置推进 minor AU，按实际有效长度处理流尾。单独保留容器 PTS、裁剪与配置边界。上游的[累计样本计数](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/stream.rs#L488-L505)跳过重复 AU，亦未计入 [`gap_before`](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L193-L216)。拼接处需利用外部时间依据另行判定。
-
-48 kHz 更新时刻的候选公式为 `AU 输出首样本 + Evo.smploffst + OAMD.sample_offset + 32 × block_offset_factor`。其中后两项依据 [TS 103 420 V1.2.1 §5.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=24)，TrueHD 的外层锚点取自 [truehdd 的 DAMF 导出实现](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/src/damf.rs#L413-L441)。其[单块示例](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/src/damf.rs#L1056-L1071)把 3040、7、16、1 映射到 3095，事件落在下一 AU。自写载荷已覆盖非零外层偏移、多更新和跨 AU 的标称渐变终点。缺省偏移与实际轨迹仍需配对参考。按 40 样本递进 AU，按事件时间推进 OAMD。
+第四呈现的标称 AU 在 48 kHz 下为 40 帧，在 96 kHz 下为 80 帧。按 Dolby §§2.7、4.6、4.7，`input_timing` 用于 FIFO，restart 的 `output_timing` 是输出首样本编号模 65536。连续区间展开回绕，以输出位置推进 minor AU，按实际有效长度处理流尾。单独保留容器 PTS、裁剪与配置边界。上游的[累计样本计数](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/stream.rs#L488-L505)跳过重复 AU，亦未计入 [`gap_before`](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L193-L216)。拼接处需利用外部时间依据另行判定。
 
 [稀疏索引](../../include/ooa/truehd_seek.hpp)在 AU 边界保存下一个未消费字节和完整工作线程副本。副本包含预测历史、列重排、矩阵插值、展开后的输出时钟、渐变和待生效事件。恢复后从该字节重放到目标采样。无新元数据的 major sync 本身不足以重建渐变。
+
+### 时基的独立对照
+
+OAMD 内层偏移和块因子的含义取自 E-AC-3 的 [ETSI TS 103 420 V1.2.1 §5.3](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=24)。48 kHz 下，[truehdd 的单块示例](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/src/damf.rs#L1056-L1071)将 AU 起点 3040、外偏 7、内偏 16 和块因子 1 映射到采样位置 3095，落在下一 AU。
+
+[EP 3 175 446 B1 表 2 和第 0059–0060 段](https://data.epo.org/publication-server/rest/v1.2/publication-dates/20190619/patents/EP3175446NWB1/document.pdf#page=12)的实施例以 48 kHz 为基准。96 kHz 音频中，Evolution 时间戳 1000 对应 2000 个 PCM 样本。OAMD 内偏、块偏移和渐变时长也乘 2，音频起点保持原值。该实施例对应 `metadata-48k` 的更新时刻。两段未规定外层 `duration` 的单位。OOA 约定它与外偏共用时基。
+
+[harlettizer b623e52](https://github.com/harletty/harlettizer/blob/b623e525b3c46d26386f00531bae0a17b3a6e842/crates/hz-mlp/src/encoder.rs#L1056-L1078) 的 `set_evolution_at` 接受 AU 内的源采样位置。96 kHz 下实测外偏 1–79 均按原值写入，零值则[省略字段](https://github.com/harletty/harlettizer/blob/b623e525b3c46d26386f00531bae0a17b3a6e842/crates/hz-meta/src/emdf.rs#L207-L215)。用它编码 817 帧、12 列的 96 kHz 测试信号，在第 3 个 AU 写入一次更新。取 `U = 160`、`m = 7`、内偏 0、块因子 1、`d = 64`。LFE 源列恒定为 1/32，观察 5.1 输出的 LFE。下表的样本序号从零计。
+
+| 路径 | 更新起点 S | 渐变时长 D | 首个非零样本 | 首次达到目标 |
+| --- | ---: | ---: | ---: | ---: |
+| OOA `pcm` | 231 | 128 | 231 | 359 |
+| OOA `metadata-48k` | 238 | 128 | 238 | 366 |
+| [oadec e99b482](https://github.com/blast1see/oadec/blob/e99b48296edc7129fe2e387522574b217942ebec/crates/oadec-spatial/src/program.rs#L681-L702) 的 DAMF 与 `--render-timing stream` | 230 | 128 | 231 | 358 |
+| [truehdd e004cb7](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/src/damf.rs#L413-L441) 的 DAMF | 199 | 64 | — | — |
+
+oadec 在 96 kHz 下把外偏向下取整到偶数，再将内偏、[块偏移和渐变](https://github.com/blast1see/oadec/blob/e99b48296edc7129fe2e387522574b217942ebec/crates/oadec-spatial/src/program.rs#L784-L787)换算到 PCM 时钟。实测非零渐变在起点的进度为 0，随后按 `(t − S) / D` 推进。truehdd 导出单块事件时取 `U + m + I` 并保留 `d`，多块导出受限，此处只对照元数据。OOA 默认对该非零外偏报告 `unsupported_oamd_clock`。
+
+相同目标的更新也可能改变输出。例如 96 kHz 下 LFE 从样本 0 开始渐变，`D = 128`，下一 AU 在样本 80 用零内偏、零块因子和零渐变重申同一目标。OOA 在 80 处达到目标，oadec 的默认导出省略第二次更新，流式渲染在该处仍为目标的 `80/128`。将第二次内偏改为 1，两者都在 82 处达到目标。
+
+仅改变 96 kHz 载荷的外层 `duration`，分别取缺省、0、1、80、160、2047、2048 和 4,196,351，oadec 的流式 PCM 和两套 DAMF 的事件保持不变。这组结果无法判定覆盖时长的单位。
+
+对照覆盖 48 和 96 kHz，共 196 条单更新码流和 24 条渐变中从左移至右的双更新码流。其中 harlettizer 编码 158 条，手写 62 条。每条分别用三种时基策略读取，660 组中 476 组输出 5.1 PCM，117 组因时基未确定、67 组因覆盖区间不合要求被拒绝。OOA 按配置累计输出 438,500 帧，与上述增益公式逐样本比较，最大绝对误差低于 `4.66 × 10⁻⁹`。oadec 的 PCM 单独按其时基和插值公式核对。以上结果适用于自写信号和指定实现，商业编码器的时基与商业渲染器的输出仍待配对验证。
 
 ## 语料与最小验收
 

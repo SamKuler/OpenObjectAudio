@@ -1,11 +1,11 @@
 # 本地文件读取与导出
 
-`libooa_io` 提供文件接口 ABI 1.3。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
+`libooa_io` 提供文件接口 ABI 1.4。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
 
 | 输入 | 文件 | 渲染选择 |
 | --- | --- | --- |
 | E-AC-3/JOC | 裸流、MKV、MKA、MOV、普通及分片 MP4 | 可重建、绑定和渲染的节目，ID 0–7，默认 0 |
-| TrueHD | FBA 裸流（可带 16 字节时间戳）、MKV、MKA、普通及分片 MP4 | 48 kHz 第四呈现，布局见[支持矩阵](SUPPORT.md)。其他呈现的信号解码见[底层接口](formats/truehd.md) |
+| TrueHD | FBA 裸流（可带 16 字节时间戳）、MKV、MKA、普通及分片 MP4 | 第四呈现支持 48 和 96 kHz 扬声器输出、48 kHz 双耳输出，布局见[支持矩阵](SUPPORT.md)。其他呈现的信号解码见[底层接口](formats/truehd.md) |
 
 CLI 和 `libooa_io` 共用原生 Matroska 与 MP4 索引。目录保留全局流号，未识别的编码名称留空。
 
@@ -45,7 +45,7 @@ print(result.path, result.frame_count)
 
 `open` 在返回前复制布局，重放、跨编辑跳转及解码器重建沿用该副本。TrueHD 文件索引记录码流位置，同一文件可在不同输出布局间复用。文件导出的浮点 WAV 按数组顺序交织，通道详情由 `ooa_io_info.speakers` 给出。
 
-`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2 与 1.3 函数表大小相同，按库报告的次版本区分。
+`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2、1.3 和 1.4 函数表大小相同，按库报告的次版本区分。
 
 ## JOC 电影时间线
 
@@ -56,6 +56,8 @@ CLI 的 `packet` 行保留容器时钟，单段编辑沿用剪辑起点偏移。
 多段编辑按电影顺序交付，空编辑输出等长静音。向后重复播放时，游标先尝试复用当前 PCM 块，超出范围则从首个访问单元重建 JOC 和双耳滤波历史。内存只保留当前渲染块及索引，靠近片尾的重复区间可能需要较长预卷。编辑过程中须保持同一音频配置。读到文件结束时还会校验未被编辑选中的尾段。
 
 ## TrueHD 时间线与索引
+
+文件 ABI 1.4 和核心 ABI 1.111 可显式开启 96 kHz 扬声器输出。Python 调用 `lib.open` 或 `lib.render_file` 时传入 `native_rates=True`。非零外偏或显式覆盖时长需要已知的 `evolution_clock="pcm"` 或 `"metadata-48k"`。单位约定和诊断见[核心接口](HOST_API.md#truehd-扬声器时钟)。双耳输出仍限 48 kHz，文件跳转需要核心的 `OOA_CAP_TRUEHD_BINAURAL` 支持 `OOA_TRUEHD_CLONEABLE`。
 
 ```python
 with lib.open("film.mkv", stream=2, layout="7.1.4", index_path="film-2.idx") as audio:
@@ -108,6 +110,10 @@ find_package(OpenObjectAudio CONFIG REQUIRED COMPONENTS io)
 target_link_libraries(player PRIVATE OOA::ooa OOA::ooa_io)
 ```
 
-包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 3, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 需要 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。两个库均应保留到所有游标关闭。
+包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 4, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 需要 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。
+
+文件 ABI 1.4 在 `ooa_io_config` 末尾增加 `truehd_render_flags` 和 `truehd_assume_au_offset`。使用前请求最低版本 1.4，旧版库可能忽略末尾字段。前者取核心扬声器标志组合，后者取 0 或 1，沿用核心的缺省外偏策略。其他编码保留两个零值。
+
+索引保存编码位置与媒体时钟，48 kHz 每 AU 标称 40 帧，96 kHz 为 80 帧。不同扬声器阵列和外层时钟可共用同一个媒体索引。即使命中 96 kHz 索引，打开时仍需启用对应的渲染能力。独立索引可在首个 AU 的渲染验证前写入。两个库均应保留到所有游标关闭。
 
 结构体清零后填入 `struct_size`。自动选轨使用 `OOA_IO_AUTO_STREAM`，导出到末尾使用 `OOA_IO_ALL_FRAMES`。目录回调的字符串仅在回调期间有效。宿主分配 `ooa_audio_buffer`，可用逐声道步长写入交错缓冲区。零容量返回 `OOA_BUFFER_TOO_SMALL` 并保留位置。完整调用见 [C11 消费示例](../tests/io_host.c)。

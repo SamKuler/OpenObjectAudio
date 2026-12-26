@@ -273,11 +273,16 @@ ABI 1.70 的 `OOA_CAP_MPEGH_FD_BED` 对应单个声道组。C 宿主以 `OOA_MPE
 | CICP 5、6、7 | L R C Ls Rs。6 在 C 后插入 LFE。7 在 6 的末尾附加 Lw Rw |
 | CICP 9、10 | L R BC 或 L R Ls Rs |
 | CICP 11、12 | 在 6 后分别附加 BC 或 Lb Rb |
+| CICP 13（22.2） | Lw Rw C LFE2 Lb Rb L R BC LFE3 Lss Rss Tfl Tfr Tfc TC Tbl Tbr Tsl Tsr Tbc Bfc Bfl Bfr |
 | CICP 14、16 | 在 6 后附加 Tfl Tfr。16 另附加 Tbl Tbr |
 | CICP 17、18 | 在 6 后附加 Tfl Tfr Tfc Tbl Tbr TC。18 在 Ls Rs 后插入 Lb Rb |
 | CICP 19 | L R C LFE Lb Rb Lss Rss Tfl Tfr Tbl Tbr |
 | 显式列表（类型 1） | 逐路保留扬声器索引，`cicp_layout=0`。例如[自写 9.1.6](../../tests/fixtures/mpegh_explicit.py)的索引依次为 0、1、2、3、8、9、13、14、15、16、17、18、20、21、23、24 |
 | [灵活布局（类型 2）](#灵活声床) | 原样输出时按展开顺序交付精确匹配的 CICP 扬声器索引。选取被动矩阵时按源角度展开，输出目标布局 |
+
+LC Level 4 的 CICP 13 可以交付 24 路原始声道，或按码流提供的[被动矩阵](#声床下混矩阵)输出较小布局。直接输出时，C 宿主先用 `OOA_CAP_MPEGH_FD_BED` 和 `OOA_MPEGH_FD_BED_22_2` 查询能力，再将该标志与 `OOA_MPEGH_FD_BED` 组合创建读取器。该组合适用于单个普通声道组。选择对象、MAE、HOA 或下混矩阵时使用各自的标志。工具和 Python 自动为普通声床启用已协商的 24 路输出。
+
+CICP 13 的两路低频依次标为 LFE2、LFE3。其 CICP 索引 26、36 对应 `OOA_LFE` 和 `OOA_LFE2`。同方向的两个全频声道使用索引 27、28，分别是 Bfl、Bfr。Bfc 使用索引 29。通道排列取自 `cicp_speakers`，不能只依据角度合并。见 [C11 逐路 PCM 验证](../../tests/mpegh_host.c)。
 
 布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。显式列表支持索引 0–5、8–10、13–25、30、31、41、42，原样输出时要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
 
@@ -303,7 +308,7 @@ ooa streams decode mpegh-fd bed.mhas stereo.f32le --downmix-layout 2
 ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-layout 6 --timeline movie
 ```
 
-- 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。另支持将 LC Level 4 的 CICP 13（22.2）用作矩阵输入。该布局要求显式选择下混，直接输出 24 路仍返回 `unsupported`。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
+- 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。LC Level 4 的 CICP 13（22.2）可用作矩阵输入。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
 - 执行被动矩阵，要求 `downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`、`equalizerPresent=0`。类型 1 缺少被动标志，Fraunhofer 解码器会启用主动下混，OOA 返回不支持。
 - 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{d_{ij}/20}$，$d_{ij}$ 为码流给出的分贝数。保留原始增益和浮点幅值，矩阵本身增加 0 点延迟。
 - [紧凑矩阵](../../src/mpegh/downmix.cpp)先把同一仰角、方位互为镜像的左右扬声器组成一项，正中和未配对的扬声器各占一项。镜像对以左侧为首，增益展开后恢复 PCM 槽序。`mixLFEOnlyToLFE=1` 时省略 LFE 与全频之间的路径，LFE 到 LFE 的存在位单独读取。

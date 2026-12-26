@@ -325,6 +325,8 @@ class FileConsumerTests(unittest.TestCase):
 
     def test_mpegh_bed_matrix_capability(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
+        self.assertIs(caps["mpegh_fd_bed_22_2"],
+                      caps["abi_minor"] >= 111 and caps["features"]["mpegh_fd_bed"])
         self.assertIs(caps["features"]["mpegh_fd_bed_downmix"],
                       caps["abi_minor"] >= 108 and caps["features"]["mpegh_fd_bed"])
 
