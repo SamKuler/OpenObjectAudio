@@ -125,7 +125,20 @@ done
 
 [选轨测试](../../tests/dts_hra_reference.py)对同一份 48 kHz HRA 使用 `--presentation 0` 读取多节目文件，使用 `--coded-stream 1 --presentation 0 --delay 512` 读取 Matroska。节目 0 绑定资产 2，`--require xxch sums` 只命中 AU 1、2。外层 Core 的 SUMF 属于另一个节目。可运行 `ctest --test-dir "$OOA_BUILD" -R '^ooa\.dts_hra_reference$' --output-on-failure` 复验。
 
-**修正与和差的次序。** 上述测试集的 `xbr_xxch_71_24_48_3840.dtshd` 和 `x96_xxch_71_24_96_3840.dtshd` 各有 6 个 AU。用 dcadec 0.2.0 分别解出原件的 Core 子带 $B$ 和含修正的子带 $T$。X96 对照将 $B$ 的高 32 带置零。AU 1 至 5 的前置、环绕两对主声道均有非零修正 $T-B$。
+### 命中区间的逐声道核对
+
+`channels` 统计参考 WAV 的整个时段，包括两端的部分 AU。`coverage.matching_aus` 只计完整落入该时段、同时满足所需标志和子带活动的 AU。对应的 `coverage.matching_ranges` 以参考 WAV 的首个样本为零点，按输出采样率记录左闭右开区间。`matching_channels` 在这些区间合计参考能量与误差能量，逐声道计算信噪比。验收须命中至少一个 AU，两个时段的每路信号均须达到 `--min-snr-db`，包括 LFE。参考和解码输出的各路在全时段须有信号。命中区间内单路参考为静音时，`reference_silent` 为真，该路仅在实测也为全零时通过。
+
+[公开信号测试](../../tests/dts_hra_reference.py)从下述两份原件直接取出 `STRMDATA`，用 FFmpeg 9.1 的 `+bitexact` 解码。48 和 96 kHz 的参考区间分别为 `[1025, 2559)` 和 `[2049, 5119)`，仅完整包含 AU 3。按扬声器重排后，八路共 36,832 个样本与 OOA 逐位一致。只将参考 WAV 中 AU 3 的左前声道乘以 1.000125，全段信噪比分别为 82.78 和 82.59 dB，命中区间均为 78.06 dB。80 dB 门槛能检出这两处偏差。此对照验证区间选择与声道误差，原件的和差标志保持不变。
+
+```sh
+python3 -B tests/dts_hra_reference.py "$OOA_BUILD/ooa_streams" "$OOA_BUILD/ooa_dts_host_fixture" \
+    --corpus "$DCADEC_SAMPLES" --ffmpeg ffmpeg
+```
+
+### 修正与和差的次序
+
+上述测试集的 `xbr_xxch_71_24_48_3840.dtshd` 和 `x96_xxch_71_24_96_3840.dtshd` 各有 6 个 AU。用 dcadec 0.2.0 分别解出原件的 Core 子带 $B$ 和含修正的子带 $T$。X96 对照将 $B$ 的高 32 带置零。AU 1 至 5 的前置、环绕两对主声道均有非零修正 $T-B$。
 
 外部实验在 [dcadec 定点合成器入口](https://github.com/foo86/dcadec/blob/v0.2.0/libdcadec/core_decoder.c#L1009-L1023)按 [ETSI TS 102 114 C.3.5](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208) 独立施加 $A(M,S)=(M+S,M-S)$，保留预测历史。两份原件的 SUMF、SUMS 都为零。在送入 OOA 的副本中，将每个 Core 偏移 12 处的字节与掩码按位或（`20` 为 SUMF，`10` 为 SUMS）。每份分别测试恒定掩码 `00`、`20`、`10`、`30` 和逐 AU 切换 `00 30 20 10 30 00`（十六进制）。
 

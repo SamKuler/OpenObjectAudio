@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise HRA coverage and reference matching on controlled subband pulses."""
+"""Exercise HRA coverage with synthetic pulses and optional public-domain 7.1 signals."""
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -9,10 +10,10 @@ import unittest
 from unittest.mock import patch
 
 from cli_tests import matroska_tracks, mkv_audio
-from dts_corpus import ALIASES
+from dts_corpus import ALIASES, WAV_ORDER, unpack
 from dts_core_alignment import single
 from dts_hd_mp4_cli import hd
-from dts_xxch_reference_extensions import pulse, unit
+from dts_xxch_reference_extensions import external_decode, pulse, unit
 from fixtures.dts_embedded import alignment_parts, asset, multiplex, split
 from fixtures.dts_hd_file import aupr, programmes
 from streams_oracle import worker
@@ -56,7 +57,7 @@ class HraReference(unittest.TestCase):
 
     def run_check(self, path, required, *options):
         command = [sys.executable, '-B', VERIFY, 'check', STREAMS, path, self.prefix,
-                   '--source', 'synthetic controls', '--reference-kind', 'self-test',
+                   '--source', 'HRA verifier controls', '--reference-kind', 'self-test',
                    '--require', *required, '--min-snr-db', '80', *options]
         return subprocess.run(command, capture_output=True)
 
@@ -80,6 +81,78 @@ class HraReference(unittest.TestCase):
         self.assertFalse(missing['passed'])
         self.assertEqual(missing['coverage']['matching_aus'], [])
         self.assertTrue(all(row['exact'] for row in missing['channels'].values()))
+
+    def test_matching_aus_have_their_own_snr(self):
+        # The centre is silent in both measured AUs, then active in the last one.
+        def late_centre(ch, group, band):
+            return (0,) * 8 if ch == 0 and group < 10 else pulse(ch, group, band)
+
+        packets = []
+        with patch('dts_xxch_reference_extensions.pulse', late_centre):
+            for i in range(6):
+                data = bytearray(unit(i, 7, 'xbr', 48000, external=True, es=False, xbr_channels=(1,)))
+                if i in (0, 2, 4):
+                    data[12] |= 0x20
+                packets.append(data)
+        delay = 41  # AU 0 is only partly present in the reference.
+        stream = b''.join(packets)
+        self.raw.write_bytes(stream)
+        self.references(stream, delay)
+        options = (self.raw, ('xxch', 'xbr', 'sumf'), '--delay', str(delay))
+        self.assertTrue(self.verify(*options)['passed'])
+
+        # A gain error on just the two disjoint SUMF windows gives 78 dB
+        # there but over 80 dB once the rest of the track is included.
+        left = [v * 1.000125 if (i + delay) // 512 in (2, 4) else v
+                for i, v in enumerate(self.planes['FL'])]
+        write_wave(self.prefix.with_name('test_L.wav'), 48000, [left])
+        report = self.verify(*options)
+        self.assertEqual(report['coverage']['matching_aus'], [2, 4])
+        self.assertTrue(all(row['passed'] for row in report['channels'].values()))
+        self.assertFalse(report['passed'])
+        focused = report['matching_channels']
+        self.assertEqual([role for role, row in focused.items() if not row['passed']], ['FL'])
+        self.assertAlmostEqual(focused['FL']['snr_db'], 78.06, places=2)
+        self.assertTrue(focused['FC']['exact'] and focused['FC']['reference_silent'])
+
+        # Silent reference samples cannot excuse a nonzero decoded output.
+        wrong = [0 if (i + delay) // 512 in (2, 4) else v for i, v in enumerate(self.planes['FL'])]
+        write_wave(self.prefix.with_name('test_L.wav'), 48000, [wrong])
+        mismatch = self.verify(*options)['matching_channels']['FL']
+        self.assertTrue(mismatch['reference_silent'])
+        self.assertFalse(mismatch['passed'])
+
+    def test_public_reference_crop(self):
+        if not args.corpus:
+            self.skipTest('requires dcadec-samples and FFmpeg')
+        for layer, rate in (('xbr', 48), ('x96', 96)):
+            with self.subTest(layer=layer):
+                title = unpack(args.corpus / f'{layer}_xxch_71_24_{rate}_3840.dtshd')
+                self.raw.write_bytes(title.stream)
+                frames = title.units * title.block
+                ref = external_decode(args.ffmpeg, title.stream, WAV_ORDER[8], title.rate, frames)
+                # Use unmodified HRA. At both ends leave one sample of the adjacent
+                # AU outside the reference so only AU 3 qualifies for coverage.
+                start, stop = title.delay + 1, title.delay + 3 * title.block - 1
+                for role, samples in ref.items():
+                    plane = [v / 2**23 for v in samples[start:stop]]
+                    write_wave(self.prefix.with_name(f'test_{role}.wav'), title.rate, [plane])
+                options = (self.raw, ('xxch', layer), '--delay', str(start))
+                clean = self.verify(*options)
+                self.assertTrue(clean['passed'])
+                self.assertTrue(all(row['exact'] for row in clean['channels'].values()))
+                self.assertEqual(clean['coverage']['flag_counts'], {})
+                self.assertEqual(clean['coverage']['matching_aus'], [3])
+                self.assertEqual(clean['coverage']['matching_ranges'], [[title.block - 1, 2 * title.block - 1]])
+
+                # Change the reference level of that AU only, keeping every coded bit.
+                left = [v * (1.000125 if i // title.block == 3 else 1) / 2**23
+                        for i, v in enumerate(ref['L'][start:stop], start)]
+                write_wave(self.prefix.with_name('test_L.wav'), title.rate, [left])
+                wrong = self.verify(*options)
+                self.assertTrue(wrong['channels']['FL']['passed'])
+                self.assertFalse(wrong['matching_channels']['FL']['passed'])
+                self.assertFalse(wrong['passed'])
 
     def test_filter_tail_does_not_activate_a_pair(self):
         def silent_front(ch, group, band):
@@ -191,6 +264,11 @@ class HraReference(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    STREAMS = Path(sys.argv.pop(1))
-    FIXTURE = Path(sys.argv.pop(1))
-    unittest.main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('streams', type=Path)
+    parser.add_argument('fixture', type=Path)
+    parser.add_argument('--corpus', type=Path, help='also check the public dcadec-samples 7.1 HRA files')
+    parser.add_argument('--ffmpeg', default='ffmpeg')
+    args, tests = parser.parse_known_args()
+    STREAMS, FIXTURE = args.streams, args.fixture
+    unittest.main(argv=[__file__, *tests])

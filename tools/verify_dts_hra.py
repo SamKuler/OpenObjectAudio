@@ -10,6 +10,7 @@ r"""Prepare test signals and compare a local DTS-HD HRA encode with named mono W
 Build ooa_streams and ooa_dts_hra_activity together with DTS VQ and BUILD_TESTING.
 The source label and reference kind describe the supplied files. Activity is measured
 using OOA's subband decoder. Independent evidence comes from the paired waveforms.
+matching_ranges are half-open sample ranges relative to the start of the reference WAVs.
 """
 import argparse
 from collections import Counter
@@ -77,6 +78,7 @@ def coverage(rows, activity, required, rate, delay, length, asset_index):
     flag_counts = Counter()
     layers = Counter()
     matches = []
+    ranges = []
     units = []
     position = 0
     if len(rows) != len(activity):
@@ -120,24 +122,39 @@ def coverage(rows, activity, required, rate, delay, length, asset_index):
                             for k in required & {'xbr', 'x96'} for pair in pairs)
             if active and paired and corrected:
                 matches.append(i)
+                # The WAV and the cropped decoder output both start after the coded delay.
+                ranges.append((position - delay, end - delay))
         position = end
     return dict(required=sorted(required), flag_counts=flag_counts, declared=layers, matching_aus=matches,
-                coded_frames=position, activity_masks=units)
+                matching_ranges=ranges, coded_frames=position, activity_masks=units)
 
 
-def compare(path, values, rate, threshold):
+def score(ref, values, ranges, threshold):
+    power = error = peak = 0.0
+    for start, end in ranges:
+        for i in range(start, end):
+            x, y = ref[i], values[i]
+            power += x*x
+            error += (x-y)**2
+            peak = max(peak, abs(x-y))
+    if not math.isfinite(error):
+        raise ValueError('non-finite PCM in reference or decoded audio')
+    # An unrelated channel may be intentionally silent throughout the matching AUs.
+    snr = 10 * math.log10(power / error) if error and power else None
+    return dict(snr_db=snr, exact=error == 0, reference_silent=power == 0, peak_q23=peak * 2**23,
+                minimum_db=threshold, passed=error == 0 or (snr is not None and snr >= threshold))
+
+
+def compare(path, values, rate, threshold, ranges):
     with FloatWave(path) as wav:
         if (wav.sample_rate, wav.channels, wav.frames) != (rate, 1, len(values)):
             raise ValueError(f'{path}: expected {len(values)} mono samples at {rate} Hz')
         ref = floats(wav.read(wav.frames))
-    power = sum(x*x for x in ref)
-    error = sum((x-y)**2 for x, y in zip(ref, values))
-    if not math.isfinite(error) or not power or not any(values):
-        raise ValueError(f'{path}: silent or non-finite channel')
-    snr = 10 * math.log10(power / error) if error else None
-    return dict(reference_sha256=sha256(path), snr_db=snr, exact=error == 0,
-                peak_q23=max(abs(x-y) for x, y in zip(ref, values)) * 2**23,
-                minimum_db=threshold, passed=snr is None or snr >= threshold)
+    if not any(ref) or not any(values):
+        raise ValueError(f'{path}: silent channel')
+    full = score(ref, values, [(0, len(values))], threshold)
+    full['reference_sha256'] = sha256(path)
+    return full, score(ref, values, ranges, threshold) if ranges else None
 
 
 def check(args):
@@ -180,17 +197,21 @@ def check(args):
     evidence = coverage(rows, activity, set(args.require), rate, delay, length, meta.get('asset_index', 0))
     if len(rows) != meta['access_units'] or evidence['coded_frames'] != frames:
         raise ValueError('inspected units or output clock differ from decoded audio')
-    results = {}
+    results, matching = {}, {}
     for i, role in enumerate(meta['speakers']):
         values = pcm[delay*channels+i:(delay+length)*channels:channels]
-        results[role] = compare(wave_path(args.prefix, role), values, rate, args.min_snr_db)
+        results[role], focused = compare(wave_path(args.prefix, role), values, rate, args.min_snr_db,
+                                         evidence['matching_ranges'])
+        if focused is not None:
+            matching[role] = focused
+    passed = bool(matching) and all(row['passed'] for group in (results, matching) for row in group.values())
     return dict(source=args.source, reference_kind=args.reference_kind, input_sha256=sha256(args.input),
                 coded_stream=args.coded_stream, presentation=args.presentation, asset_index=meta.get('asset_index'),
                 joint_coding=meta.get('joint_coding', 'automatic'),
                 streams_sha256=sha256(tool), activity_probe_sha256=sha256(probe),
                 sample_rate=rate, delay=delay, delay_source='AUPR-HDR' if timing else 'supplied',
                 samples=length, access_units=len(rows), coverage=evidence, channels=results,
-                passed=bool(evidence['matching_aus']) and all(row['passed'] for row in results.values()))
+                matching_channels=matching, passed=passed)
 
 
 def main():
@@ -213,7 +234,8 @@ def main():
     run.add_argument('--delay', type=int, help='raw input delay at output rate, read from AUPR-HDR for .dtshd')
     run.add_argument('--require', nargs='+', choices=(*LAYERS, 'amode3', 'sumf', 'sums'), required=True,
                      help='one complete compared AU must exercise all named features together')
-    run.add_argument('--min-snr-db', type=float, required=True, help='minimum on every channel, including LFE')
+    run.add_argument('--min-snr-db', type=float, required=True,
+                     help='minimum on every channel over the full reference and over the matching AUs')
     args = parser.parse_args()
     if args.action == 'prepare':
         result = prepare(args.prefix, args.rate, args.layout)
