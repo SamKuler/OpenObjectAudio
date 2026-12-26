@@ -2538,6 +2538,90 @@ class IamfFileTests(unittest.TestCase):
                 end = rows[-1]
                 self.assertEqual(end["container"], {"units": 4, "timeline_mismatches": 0, "edit_consistent": None})
 
+    def test_movie_edits_follow_media_samples_across_entries(self):
+        source, output = self.work / "replay.mp4", self.work / "movie.wav"
+        pcm = [struct.pack("<ff", n / 32768, -n / 32768) for n in range(1, 513)]
+        media = pcm[:248] + pcm[256:504]  # End trim reduces media time, start trim stays in it.
+        valid = b"".join(media[8:248] + media[256:496])
+        for layout in ("mp4", "fragmented"):
+            for clock in (48000, 90000, 44100):
+                # Repeated and overlapping intervals, a backward jump, empty
+                # edits on three distinct movie clocks.
+                edits = [(17, -1), (65, 306), (42, -1), (40, 121), (50, 100), (40, 121), (28, 410), (11, -1)]
+                subprocess.run([fixture, "iamf-movie", source, layout, str(clock), "ok",
+                                *(str(v) for pair in edits for v in pair)], check=True)
+                opts = ("--target", "binaural", "--presentation", 27, "-o", output, "--overwrite")
+                self.run_cli("render", source, *opts)
+                self.assertEqual(wav_payload(output), valid)
+                self.run_cli("render", source, *opts, "--timeline", "movie")
+                rows = self.rows(output)
+                self.assertEqual(rows[0]["export_extent"], "movie_edits")
+                expected = bytearray()
+                destinations = {}
+                total = previous = 0
+                for duration, at in edits:
+                    total += duration
+                    now = math.ceil(Fraction(total * 48000, clock))
+                    count = now - previous
+                    if at < 0:
+                        expected.extend(bytes(count * 8))
+                    else:
+                        first = math.ceil(Fraction(at * 48000, clock))
+                        destinations.update((previous + i, first + i) for i in range(count))
+                        expected.extend(b"".join(media[first:first + count]))
+                    previous = now
+                self.assertEqual(wav_payload(output), expected)
+                placed = {cut["output_sample"] + n: cut["source_sample"] + n
+                          for row in rows if row["type"] == "unit"
+                          for cut in row["written"] for n in range(cut["samples"])}
+                self.assertEqual(placed, destinations)
+                self.assertEqual(rows[-2]["silence_samples"], previous - len(destinations))
+                self.assertEqual(rows[-1]["exported_samples"], previous)
+                self.assertEqual(rows[-1]["container"]["timeline_mismatches"], 0)
+
+    def test_movie_extent_includes_only_scheduled_binaural_audio(self):
+        source, dest = self.work / "objects.mp4", self.work / "cut.wav"
+        for layout in ("mp4", "fragmented"):
+            subprocess.run([fixture, "iamf-presentations", source, layout], check=True)
+            opts = ("--target", "binaural", "--presentation", 2, "-o", dest, "--overwrite")
+            self.run_cli("render", source, *opts)
+            full = wav_payload(dest)
+            tail = struct.iter_unpack("<f", full[1840 * 8:])
+            self.assertGreater(max(abs(x) for x, in tail), 1e-4)
+            self.run_cli("render", source, *opts, "--timeline", "movie")
+            self.assertEqual(wav_payload(dest), full[:1840 * 8])
+            # The same previously filtered samples play both times, even
+            # when their source history lies outside the movie interval.
+            subprocess.run([fixture, "iamf-movie", source, layout, "48000", "objects",
+                            "440", "1400", "88", "13", "440", "1400"], check=True)
+            self.run_cli("render", source, *opts, "--timeline", "movie")
+            final = full[1400 * 8:1840 * 8]
+            self.assertEqual(wav_payload(dest), final + full[13 * 8:101 * 8] + final)
+
+    def test_movie_uses_initial_fragment_time_and_open_edit(self):
+        source, dest = self.work / "offset.mp4", self.work / "cut.wav"
+        # tfdt=317 at 90 kHz. The edit starts 15 ticks later, after exactly
+        # eight priming samples. An open edit runs through the end trim.
+        subprocess.run([fixture, "iamf-movie", source, "fragmented", "90000", "offset", "0", "332"], check=True)
+        self.run_cli("render", source, "--target", "binaural", "--timeline", "movie", "-o", dest)
+        expected = b"".join(struct.pack("<ff", n / 32768, -n / 32768) for n in range(9, 249))
+        self.assertEqual(wav_payload(dest), expected)
+        self.assertTrue(self.rows(dest)[-1]["container"]["edit_consistent"])
+
+    def test_movie_rejects_priming_outside_media_and_clock_drift(self):
+        source, output = self.work / "bad.mp4", self.work / "bad.wav"
+        opts = ("--target", "binaural", "--timeline", "movie", "-o", output)
+        self.run_cli("render", self.iamf, *opts, code=2)
+        for case, edits in (("ok", [64, 0]), ("ok", [12, 246]), ("ok", [22, 490]), ("drift", [100, 8]),
+                            ("zero-movie-clock", [100, 8])):
+            subprocess.run([fixture, "iamf-movie", source, "mp4", "48000", case, *map(str, edits)], check=True)
+            if case == "zero-movie-clock":
+                data = bytearray(source.read_bytes())
+                struct.pack_into(">I", data, data.index(b"mvhd") + 16, 0)
+                source.write_bytes(data)
+            self.run_cli("render", source, *opts, code=1)
+            self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+
     def test_sample_entries_continue_the_render(self):
         """A track whose samples change to a second sample entry, the same elements with the bed at -6 dB,
         reads as two IA sequences on one clock: inspect reports a configuration for each entry and each

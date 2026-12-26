@@ -399,6 +399,45 @@ int main(int argc, char **argv) {
                                                         static_cast<std::streamsize>(bytes.size()));
         return 0;
     }
+    if (mode == "iamf-movie") {
+        // Two IA sequences with distinct amplitudes, eight leading and
+        // eight trailing trim samples each, one coupled pair per TU.
+        if (argc < 6 || argc % 2) return 2;
+        using namespace iamf_fixture;
+        iamf_mp4_fixture::Options options{.fragmented = std::string_view(argv[3]) == "fragmented"};
+        options.timescale = static_cast<unsigned>(std::stoul(argv[4]));
+        for (int i = 6; i < argc; i += 2) options.edits.emplace_back(std::stoull(argv[i]), std::stoll(argv[i + 1]));
+        auto sequence = [&](unsigned first) {
+            iamf_mp4_fixture::Sequence s;
+            s.descriptors = ia_sequence_header();
+            append(s.descriptors, lpcm_codec_config(1, 64));
+            append(s.descriptors, channel_element(20, 1, {0}, 9, 1));
+            append(s.descriptors, mix_presentation_obu(27, 48000, {{20, 31, 0, {}, {}}}, 32));
+            for (unsigned i = 0; i < 4; ++i) {
+                std::vector<int16_t> pcm(128);
+                for (unsigned j = 0; j < 64; ++j) {
+                    pcm[2 * j] = static_cast<int16_t>((first + i) * 64 + j + 1);
+                    pcm[2 * j + 1] = -pcm[2 * j];
+                }
+                s.units.push_back(lpcm_frame(0, pcm, i == 3 ? 8 : 0, i ? 0 : 8));
+                const auto ticks = [&](unsigned point) { return (point * options.timescale + 24000) / 48000; };
+                const auto start = first / 4 * 248 + i * 64;
+                s.durations.push_back(ticks(start + (i == 3 ? 56 : 64)) - ticks(start));
+            }
+            return s;
+        };
+        const std::string_view scenario = argv[5];
+        auto source = sequence(0);
+        if (scenario == "objects") source = iamf_mp4_fixture::presentations();
+        else if (scenario == "offset") options.fragment_times = {317};
+        else {
+            options.then = {sequence(4)};
+            if (scenario == "drift") ++source.durations[1];
+        }
+        std::ofstream out(argv[2], std::ios::binary);
+        write_frame(out, iamf_mp4_fixture::write(source, options));
+        return !out;
+    }
     if (mode == "iamf-initial-entry") {
         if (argc != 5) return 2;
         const std::string_view container = argv[3], scenario = argv[4];

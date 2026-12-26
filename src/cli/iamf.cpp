@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "iamf.hpp"
 #include "../iamf/obu.hpp"
+#include "../container/pcm_edits.hpp"
+#include "../container/sample_time.hpp"
 #include <ooa/iamf_mp4.hpp>
 #include <ooa/oar_renderer.hpp>
 #include <boost/program_options/errors.hpp>
@@ -171,15 +173,8 @@ class Input {
             chunk = descriptors();
             descriptors_sent_ = true;
         }
-        while (next_ < run_end_ && (chunk.empty() || chunk.size() < chunk_bytes)) {
-            const auto &s = track_->samples[next_++];
-            const auto at = chunk.size();
-            chunk.resize(at + s.size);
-            file_.clear();
-            file_.seekg(static_cast<std::streamoff>(s.offset));
-            file_.read(reinterpret_cast<char *>(chunk.data() + at), static_cast<std::streamsize>(s.size));
-            if (file_.gcount() != static_cast<std::streamsize>(s.size)) throw std::runtime_error("MP4 sample read failed");
-        }
+        while (next_ < run_end_ && (chunk.empty() || chunk.size() < chunk_bytes))
+            append_sample(track_->samples[next_++], chunk);
         return !chunk.empty();
     }
 
@@ -189,6 +184,37 @@ class Input {
     }
     unsigned stream() const { return track_ ? track_->index : 0; }
     std::uint32_t movie_timescale() const { return movie_timescale_; }
+
+    // IAMF §6.2.2: start trim occupies media time, end trim does not.
+    // Read the last TU of each sequence for its exact end trim. The track
+    // clock can round the endpoint, and the renderer requires one frame size.
+    mp4::PcmTimeline movie_timeline(std::uint32_t rate, std::uint32_t block) {
+        const auto &samples = track_->samples;
+        auto available = static_cast<std::int64_t>(samples.size()) * block;
+        std::vector<std::uint8_t> data;
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            if (i + 1 < samples.size() && samples[i + 1].entry == samples[i].entry) continue;
+            data.clear();
+            append_sample(samples[i], data);
+            std::span<const std::uint8_t> bytes(data);
+            // All audio frames of an IA Sample carry the same trim (§6.2.5).
+            std::optional<std::uint64_t> padding;
+            while (!bytes.empty()) {
+                iamf_detail::Obu obu;
+                if (iamf_detail::frame_obu(bytes, obu) != iamf_detail::Framing::complete)
+                    throw std::runtime_error("invalid OBU at IAMF sequence end");
+                if (iamf_detail::audio_frame(obu.type)) {
+                    if (padding && *padding != obu.trim.end)
+                        throw std::runtime_error("inconsistent IAMF end trim");
+                    padding = obu.trim.end;
+                }
+                bytes = bytes.subspan(obu.size());
+            }
+            if (!padding || *padding > block) throw std::runtime_error("invalid final IAMF audio frame");
+            available -= static_cast<std::int64_t>(*padding);
+        }
+        return {*track_, movie_timescale_, rate, available};
+    }
 
     // The file offset of a byte of the current IA sequence.
     std::uint64_t file_offset(std::uint64_t at) const {
@@ -206,6 +232,14 @@ class Input {
   private:
     const std::vector<std::uint8_t> &descriptors() const { return track_->entries[entry_].descriptors; }
 
+    void append_sample(const IamfMp4Sample &s, std::vector<std::uint8_t> &chunk) {
+        const auto at = chunk.size();
+        chunk.resize(at + s.size);
+        file_.clear();
+        file_.seekg(static_cast<std::streamoff>(s.offset));
+        file_.read(reinterpret_cast<char *>(chunk.data() + at), static_cast<std::streamsize>(s.size));
+        if (file_.gcount() != static_cast<std::streamsize>(s.size)) throw std::runtime_error("MP4 sample read failed");
+    }
     std::ifstream file_;
     std::optional<IamfMp4Track> track_;
     std::vector<std::uint64_t> starts_; // Sequence offset of each sample of the run.
@@ -422,34 +456,31 @@ object speaker_row(const OarChannel &channel) {
     return row;
 }
 
-// Renders the selected presentation and writes one WAVE: each frame's valid
-// samples, inputs outside the valid range silenced so that they leave no
-// trace, and after the last valid sample the renderer's tail.
+// Render once in media order, preserving the filter history across cuts.
+// Default output includes the response after the last valid sample. Movie
+// edits place the rendered samples directly at their WAVE destinations.
 class Render {
   public:
-    Render(const IamfRequest &r, Outputs &outputs, std::ostream &report) : request_(r), outputs_(outputs), report_(report) {}
+    Render(const IamfRequest &r, Input &source, Outputs &outputs, std::ostream &report)
+        : request_(r), source_(source), outputs_(outputs), report_(report) {}
 
-    void frame(const IamfFrame &f, const std::vector<IamfElementInfo> &elements, object container) {
+    void frame(IamfFrame &&f, const std::vector<IamfElementInfo> &elements, object container) {
         if (!renderer_) open(f, elements);
         if (pending_) write_frame(*pending_, false);
-        pending_ = f;
+        pending_ = std::move(f);
         pending_container_ = std::move(container);
-        const auto begin = f.info.codec_valid.begin.value_or(0), end = f.info.codec_valid.end.value_or(f.info.sample_count);
-        if (begin || end < f.info.sample_count)
-            for (auto &e : pending_->elements)
-                for (auto &plane : e.planes) {
-                    std::fill(plane.samples.begin(), plane.samples.begin() + begin, 0.0f);
-                    std::fill(plane.samples.begin() + end, plane.samples.end(), 0.0f);
-                }
     }
     void finish() {
         if (!pending_) throw std::runtime_error("input produced no frames");
         write_frame(*pending_, true);
         pending_.reset();
+        if (edits_ && edits_->finish() != wave_->samples()) throw std::runtime_error("incomplete IAMF movie timeline");
         wave_->close();
-        emit(report_, {{"type", "segment_end"}, {"file", segment_.filename().string()}, {"samples", wave_->samples()}});
+        object end{{"type", "segment_end"}, {"file", segment_.filename().string()}, {"samples", wave_->samples()}};
+        if (request_.movie) end["silence_samples"] = silence_;
+        emit(report_, std::move(end));
     }
-    std::uint64_t exported() const { return exported_; }
+    std::uint64_t exported() const { return static_cast<std::uint64_t>(wave_->samples()); }
 
   private:
     void open(const IamfFrame &f, const std::vector<IamfElementInfo> &elements) {
@@ -471,6 +502,15 @@ class Render {
         segment_ = request_.output;
         wave_ = std::make_unique<WaveFile>(outputs_.stage(segment_), static_cast<int>(f.info.sample_rate),
                                            static_cast<int>(renderer_->channels().size()), mask);
+        if (request_.movie && !source_.track()->edits.empty()) {
+            auto plan = source_.movie_timeline(f.info.sample_rate, f.info.sample_count);
+            plan.visit([](int64_t, mp4::Window) {}, [&](int64_t at, int64_t length) {
+                wave_->position(at);
+                wave_->silence(length);
+                silence_ += length;
+            });
+            edits_.emplace(std::move(plan));
+        }
         emit(report_, {{"type", "segment"},
                        {"config", 1},
                        {"file", segment_.filename().string()},
@@ -487,12 +527,24 @@ class Render {
     }
     void write(const std::vector<std::vector<float>> &planes, std::int64_t source, std::uint32_t offset,
                std::uint32_t count, array &slices) {
-        if (!count) return;
+        if (!count && !edits_) return;
         std::vector<Plane> view;
         for (const auto &p : planes) view.push_back({p.data(), 1});
-        slices.push_back(object{{"source_sample", source + offset}, {"output_sample", wave_->samples()}, {"samples", count}});
-        wave_->append(view, offset, count);
-        exported_ += count;
+        auto place = [&](int64_t at, uint32_t from, uint32_t length) {
+            slices.push_back(object{{"source_sample", source + from}, {"output_sample", at}, {"samples", length}});
+            wave_->append(view, from, length);
+        };
+        if (edits_) {
+            // Advance over the complete media interval, including decoder
+            // priming. An explicit edit may only select valid samples.
+            edits_->write(offset + count, [&](int64_t at, int64_t from, int64_t length) {
+                if (from < offset) throw std::runtime_error("IAMF movie edit selects codec pre-skip");
+                wave_->position(at);
+                place(at, static_cast<uint32_t>(from), static_cast<uint32_t>(length));
+            });
+        } else {
+            place(wave_->samples(), offset, count);
+        }
     }
     void write_frame(const IamfFrame &f, bool last) {
         std::vector<std::vector<float>> out;
@@ -503,7 +555,7 @@ class Render {
         auto row = unit_row(f);
         if (!pending_container_.empty()) row["container"] = std::move(pending_container_);
         array slices;
-        if (!last) {
+        if (!last || request_.movie) {
             write(out, f.info.start_sample, begin, end - begin, slices);
         } else {
             // The response to the last valid sample runs tail_samples further:
@@ -527,6 +579,7 @@ class Render {
     }
 
     const IamfRequest &request_;
+    Input &source_;
     Outputs &outputs_;
     std::ostream &report_;
     std::unique_ptr<OarRenderer> renderer_;
@@ -534,7 +587,8 @@ class Render {
     fs::path segment_;
     std::optional<IamfFrame> pending_;
     object pending_container_;
-    std::uint64_t exported_{};
+    std::optional<mp4::PcmEdits> edits_;
+    std::int64_t silence_{};
 };
 
 std::uint32_t select(const IamfRequest &request, const Catalogue &catalogue, const char *operation) {
@@ -672,6 +726,7 @@ void iamf_consume(const IamfRequest &request) {
     const auto id = select(request, catalogue, operation);
     Input source(request.input, request.stream);
     const auto *track = source.track();
+    if (request.movie && !source.movie_timescale()) throw std::runtime_error("missing IAMF movie timescale");
     std::unique_ptr<Outputs> outputs;
     std::ofstream file;
     std::ostream *report = &std::cout;
@@ -692,7 +747,7 @@ void iamf_consume(const IamfRequest &request) {
                    {"presentation_selected", request.presentation.has_value()},
                    {"intent", operation},
                    {"byte_coordinates", "file"},
-                   {"export_extent", "valid_samples_then_renderer_tail"}});
+                   {"export_extent", request.movie ? "movie_edits" : "valid_samples_then_renderer_tail"}});
     if (track) {
         array edits;
         for (const auto &e : track->edits)
@@ -723,7 +778,7 @@ void iamf_consume(const IamfRequest &request) {
     std::optional<std::vector<IamfElementInfo>> rendered_elements;
     std::int64_t next_sample = 0;
     std::optional<Render> render;
-    if (!inspect) render.emplace(request, *outputs, *report);
+    if (!inspect) render.emplace(request, source, *outputs, *report);
     bool configured = false;
     std::uint64_t units = 0, timeline_mismatches = 0, leading_trim = 0, valid_samples = 0;
     std::uint32_t sample_rate = 0;
@@ -738,6 +793,8 @@ void iamf_consume(const IamfRequest &request) {
             sample_rate = f->info.sample_rate;
             // A sequence after this one starts where its valid samples end: samples trimmed at the
             // end take no time on the track (IAMF section 6.2.2).
+            if (request.movie && f->info.start_sample != next_sample)
+                throw std::runtime_error("nonterminal end trim in IAMF movie");
             next_sample = f->info.start_sample + end;
             if (!configured) {
                 if (render && rendered_elements && !same_elements(*rendered_elements, reader->elements()))
@@ -775,15 +832,28 @@ void iamf_consume(const IamfRequest &request) {
                 // and its decode time is the unit's first sample (IAMF section 6.2.2).
                 const auto i = source.sample_at(sequence_offset);
                 const auto &s = track->samples.at(i);
-                const bool timed = std::uint64_t(f->info.start_sample) * track->timescale ==
-                                       s.decode_time * f->info.sample_rate &&
-                                   std::uint64_t(end) * track->timescale == std::uint64_t(s.duration) * f->info.sample_rate;
+                bool timed;
+                if (request.movie) {
+                    // Check cumulative endpoints relative to the first tfdt.
+                    // Per-AU rounding would accumulate error on a fractional clock.
+                    const auto ticks = s.decode_time - track->samples.front().decode_time + s.duration;
+                    const auto lo = time::rescale(next_sample, track->timescale, sample_rate, time::Round::down);
+                    const auto hi = time::rescale(next_sample, track->timescale, sample_rate, time::Round::up);
+                    const bool contiguous = !i || s.decode_time == track->samples[i - 1].decode_time +
+                                                                       track->samples[i - 1].duration;
+                    timed = i == units - 1 && contiguous && hi >= 0 && ticks >= std::uint64_t(lo) && ticks <= std::uint64_t(hi);
+                    if (!timed)
+                        throw std::runtime_error("IAMF sample timing diverges from movie at byte " + std::to_string(s.offset));
+                } else {
+                    timed = std::uint64_t(f->info.start_sample) * track->timescale == s.decode_time * f->info.sample_rate &&
+                            std::uint64_t(end) * track->timescale == std::uint64_t(s.duration) * f->info.sample_rate;
+                }
                 timeline_mismatches += !timed;
                 container = object{{"sample", i}, {"sample_entry", s.entry}, {"decode_time", s.decode_time},
                                    {"duration", s.duration}, {"consistent", timed}};
             }
             if (render) {
-                render->frame(*f, reader->elements(), std::move(container));
+                render->frame(std::move(*f), reader->elements(), std::move(container));
             } else {
                 auto row = unit_row(*f);
                 if (track) row["container"] = std::move(container);
@@ -814,15 +884,21 @@ void iamf_consume(const IamfRequest &request) {
         take();
     }
     if (!units) throw std::runtime_error("input produced no frames");
+    if (request.movie && units != track->samples.size())
+        throw std::runtime_error("incomplete IAMF movie sample sequence");
     if (render) render->finish();
     object end_row{{"type", "end"}, {"units", units}, {"exported_samples", render ? render->exported() : 0}};
     if (track) {
         // The single edit of a trimmed IAMF track starts at the start trim and lasts the valid
         // samples (section 6.2.2); without one, there is nothing to compare.
         value edit = nullptr;
-        if (track->edits.size() == 1 && track->edits[0].media_time >= 0 && sample_rate && source.movie_timescale())
-            edit = std::uint64_t(track->edits[0].media_time) * sample_rate == leading_trim * track->timescale &&
-                   track->edits[0].segment_duration * sample_rate == valid_samples * source.movie_timescale();
+        if (track->edits.size() == 1 && track->edits[0].media_time >= 0 && sample_rate && source.movie_timescale()) {
+            // A single movie cut has no gaps or replays. After the pre-skip
+            // check, its length tells whether it covers all valid samples.
+            if (request.movie) edit = render->exported() == valid_samples;
+            else edit = std::uint64_t(track->edits[0].media_time) * sample_rate == leading_trim * track->timescale &&
+                        track->edits[0].segment_duration * sample_rate == valid_samples * source.movie_timescale();
+        }
         end_row["container"] = object{{"units", track->samples.size()},
                                       {"timeline_mismatches", timeline_mismatches},
                                       {"edit_consistent", edit}};

@@ -16,6 +16,7 @@ struct IamfRequest {
     std::optional<unsigned> stream; // The MP4 track index; a raw file has stream 0.
     bool overwrite{};
     std::string binaural_filters; // Empty for each element's own.
+    bool movie{};
 };
 // The target names render accepts for IAMF input.
 bool iamf_target(const std::string &name);

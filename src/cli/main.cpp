@@ -89,6 +89,7 @@ struct Options {
     std::optional<uint32_t> programme;    // E-AC-3 independent programme.
     std::optional<std::string> programme_text; // --programme as given: E-AC-3 ID or ADM audioProgrammeID.
     std::optional<uint32_t> presentation; // IAMF mix presentation.
+    bool iamf_movie{};
     std::optional<std::string> presentation_name; // markers: DTS-HD AUPRINFO text.
     // markers: half-open range of presentation samples.
     int64_t from_sample{std::numeric_limits<int64_t>::min()}, to_sample{std::numeric_limits<int64_t>::max()};
@@ -216,6 +217,7 @@ void usage() {
                  "--programme N selects an independent E-AC-3 programme within that stream (0-7, default 0).\n"
                  "For IAMF, --presentation ID selects a mix presentation by its mix_presentation_id "
                  "(default: the first in the stream).\n"
+                 "For IAMF in MP4, render --timeline movie applies track edits and stops at the movie endpoint.\n"
                  "programmes lists the independent programmes observed in the stream's first complete access unit,\n"
                  "or the mix presentations of a raw IAMF file.\n"
                  "E-AC-3 binaural output requires a 48 kHz JOC scene and renders through virtual 7.1.4 speakers.\n"
@@ -394,7 +396,8 @@ Options parse(int argc, char **argv) {
             "hoa-playback-distance", po::value<double>(), "ADM HOA playback radius in metres")(
             "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
     if (render)
-        flags.add_options()("adapt-bed", po::bool_switch(&o.dts.adapt_bed), "adapt DTS bed to target speakers")(
+        flags.add_options()("timeline", po::value<std::string>(), "movie: apply IAMF track edits")(
+            "adapt-bed", po::bool_switch(&o.dts.adapt_bed), "adapt DTS bed to target speakers")(
             "dts-screen", po::value<std::string>(), "DTS-UHD playback screen")(
             "dts-panner", po::value<std::string>(), "DTS-UHD physical point panner")(
             "dts-target-loudness", po::value<double>(), "DTS-UHD programme target in dB")(
@@ -603,6 +606,10 @@ Options parse(int argc, char **argv) {
         }
     } else if (vars.count("interval") || vars.count("max-checkpoints")) {
         throw po::error("checkpoint options require --ranges or --branch-path");
+    }
+    if (vars.count("timeline")) {
+        if (vars["timeline"].as<std::string>() != "movie") throw po::error("--timeline expects movie");
+        o.iamf_movie = true;
     }
     if (vars.count("stream")) {
         const int index = vars["stream"].as<int>();
@@ -1699,7 +1706,8 @@ int run_iamf(const Options &options) {
         require_binaural_filters(load_api(), options.binaural_filters);
     }
     const IamfRequest request{options.command, options.input,         options.output, options.target,
-                              options.presentation, options.stream, options.overwrite, options.binaural_filters};
+                              options.presentation, options.stream, options.overwrite, options.binaural_filters,
+                              options.iamf_movie};
     if (options.command == "tracks")
         for (auto &row : iamf_tracks(options.input)) emit(std::cout, std::move(row));
     else if (options.command == "programmes")
@@ -2161,6 +2169,13 @@ int ooa_files_main(int argc, char **argv) {
         if (options.command == "transports") return run_adm(api, options);
         const bool adm_requested = options.adm_xml || options.hoa_playback_distance_m || options.adm_cartesian ||
                                    options.adm_matrix_controls.flags;
+        if (options.iamf_movie) {
+#ifdef OOA_CLI_IAMF
+            if (adm_requested || options.dts_scene || !is_iamf_mp4(options.input))
+                throw po::error("--timeline movie requires an IAMF track in MP4");
+#endif
+            return run_iamf(options);
+        }
         if (!options.input.empty()) {
             if (adm_requested) {
                 if (options.dts_scene || !adm_wave(options.input)) {
