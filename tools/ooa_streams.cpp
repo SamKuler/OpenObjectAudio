@@ -2321,7 +2321,7 @@ constexpr const char* usage =
 #endif
     "ooa streams decode ac4-mix INPUT NEW.f32le [--mix main|associated|combined] [--associated-gain DB]\n"
     "    [--mix-switch AU:MODE[,AU:MODE...]] with the ac4-asf options. Part 2 main and associated\n"
-    "    channel groups in the main layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
+    "    channel groups in the presentation layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"

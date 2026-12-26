@@ -89,7 +89,7 @@ ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f3
 
 ## 格式支持
 
-[支持矩阵](docs/SUPPORT.md)分别列出声道解码、对象重构和空间渲染的范围。[扬声器布局](docs/SUPPORT.md#扬声器布局)按渲染路径列出。JOC 和 TrueHD 第四呈现提供 14 种预设，另可用[自定义几何](docs/rendering-oamd.md#极坐标输出)输出 1–64 路。
+[支持矩阵](docs/SUPPORT.md)列出声道解码、对象重构和空间渲染的范围。[路线图](docs/ROADMAP.md#对象音频覆盖缺口)列出待实现的功能和验收依据。[扬声器布局](docs/SUPPORT.md#扬声器布局)按渲染路径列出。JOC 和 TrueHD 第四呈现提供 14 种预设，另可用[自定义几何](docs/rendering-oamd.md#极坐标输出)输出 1–64 路。
 
 | 格式 | 可用路径与边界 |
 | --- | --- |
@@ -99,7 +99,7 @@ ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f3
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 声道床、点对象、Ambisonics、交互控制及随机访问。[PSR](docs/formats/dts-uhd-objects.md#近场与扩散) 支持 5.1、7.1、5.1.4 和 7.1.4 |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | `--with-dts-ace` 启用实验性声道混合解码。多对立体声的声道归属仍需核对 |
 | [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道、[多子流直接对象](docs/formats/ac4.md#多子流直接对象)及[独立 LFE](docs/formats/ac4.md#直接对象的独立-lfe)。CLI、C 和 Python 可[混合主节目与解说](docs/formats/ac4.md#主节目与解说混合)。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md) |
-| [MPEG-H](docs/formats/mpegh-main.md) | 48 kHz LC 频域解码、[灵活声床](docs/formats/mpegh-main.md#灵活声床)、对象和 HOA。相依长窗的[频域预测](docs/formats/mpegh-main.md#频域预测)需本地系数表，[空间预测](docs/formats/mpegh-main.md#全带空间预测)需方向表 |
+| [MPEG-H](docs/formats/mpegh-main.md) | 48 kHz LC 频域解码、[灵活声床](docs/formats/mpegh-main.md#灵活声床)、[被动下混](docs/formats/mpegh-main.md#声床下混矩阵)、对象和 HOA。相依长窗的[频域预测](docs/formats/mpegh-main.md#频域预测)需本地系数表，[空间预测](docs/formats/mpegh-main.md#全带空间预测)需方向表 |
 | [ADM / BW64 / S-ADM](docs/formats/adm-bw64.md) | 节目选择、对象与扬声器绑定、矩阵、HOA、分段和逐帧更新。C++ SDK 支持 [S-ADM 离线分片重排与 PCM 对齐](docs/formats/adm-bw64.md#离线接收) |
 | [IAMF / OAR](docs/formats/iamf-oar.md) | 从原始流或 MP4 选择混音呈现，交付元素 PCM、扬声器或双耳输出。支持[单层扩展码 0–19](docs/formats/iamf-oar.md#扩展扬声器布局) |
 
