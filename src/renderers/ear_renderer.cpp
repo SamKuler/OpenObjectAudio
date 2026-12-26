@@ -1055,8 +1055,11 @@ struct ObjectCalculator {
                    same_position(x.first.position, y.first.position) && same_position(x.last.position, y.last.position);
         };
         std::array<const MonoObject*, tracks> paths{};
-        unsigned distinct = 0, shared = 0, i = 0;
-        for (; i < elements.size() && i < tracks; ++i) {
+        // Each distinct path can also cover subsequent objects on that
+        // path or an earlier one. Keep those objects together when splitting.
+        std::array<unsigned, tracks> prefix{};
+        unsigned distinct = 0, shared = 0;
+        for (unsigned i = 0; i < elements.size() && i < tracks; ++i) {
             const auto& element = elements[i];
             // Held positions and snapped sources already reuse the short
             // direction ring without breaking up their constant-gain spans.
@@ -1073,9 +1076,14 @@ struct ObjectCalculator {
             })) {
                 if (distinct <= 2) shared = i + 1;
             } else paths[distinct++] = &object;
+            prefix[distinct - 1] = i + 1;
         }
 #if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
-        if (distinct > 1 && prefetch_tracks(elements.front(), std::span(paths).first(distinct), info)) return i;
+        if (distinct > 1) {
+            const auto group = psr_motion->group_size(distinct, info.sample_count);
+            if (group && prefetch_tracks(elements.front(), std::span(paths).first(group), info))
+                return prefix[group - 1];
+        }
 #endif
         // Interleaving unrelated paths can evict ray hints. The direction
         // ring accommodates two recurring paths at a time.

@@ -389,6 +389,15 @@ public:
     explicit Motion(std::optional<PsrLayout> target) : layout(target) {}
 
 #if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
+    // Divide the paths evenly over the fewest windows. A lone remainder
+    // would require a separate, less parallel single-path dispatch.
+    static unsigned group_size(unsigned tracks, unsigned frames) noexcept {
+        const unsigned capacity = Window::capacity / frames;
+        if (capacity < 2) return 0;
+        const unsigned windows = (tracks + capacity - 1) / capacity;
+        return (tracks + windows - 1) / windows;
+    }
+
     // Fill a single window with independent trajectories under the same
     // controls. Mixing still requests each power by its actual projected key.
     bool prefetch(unsigned tracks, std::int64_t begin, unsigned frames, bool arc, PointSpread spread,
