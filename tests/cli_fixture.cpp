@@ -495,7 +495,7 @@ int main(int argc, char **argv) {
             source = iamf_mp4_fixture::bed_alone(2);
             options.fragments = 2;
             options.fragment_times = {0, 960};
-        } else if (scenario == "impulse" || scenario == "empty-end") {
+        } else if (scenario == "impulse" || scenario == "empty-end" || scenario == "empty-middle") {
             source.descriptors = ia_sequence_header();
             append(source.descriptors, lpcm_codec_config(1, 64));
             append(source.descriptors, object_element(10, 1, {0}));
@@ -504,12 +504,16 @@ int main(int argc, char **argv) {
             pcm.back() = 12345;
             source.units = {lpcm_frame(0, pcm)};
             source.durations = {64};
-            if (scenario == "empty-end") {
+            if (scenario != "impulse") {
                 auto empty = source;
                 empty.units[0] = gain_block(34, {{64, 0, -6 * 256}});
                 append(empty.units[0], lpcm_frame(0, pcm, 64));
                 empty.durations[0] = 0;
                 options.then = {empty};
+                if (scenario == "empty-middle") {
+                    options.then.push_back(source);
+                    options.then_entry = {0, 1};
+                }
             }
         } else if (scenario == "switch" || scenario == "rate-change" || scenario == "surround") {
             // A 5.1 bed with distinct signals in L R | Ls Rs | C | LFE order.

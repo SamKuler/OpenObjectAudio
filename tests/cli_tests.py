@@ -2942,6 +2942,18 @@ class IamfFileTests(unittest.TestCase):
                 self.assertEqual(wav_payload(output), reference)
                 self.assertTrue(self.rows(output)[-1]["container"]["edit_consistent"])
 
+    def test_movie_skips_a_zero_duration_entry_inside_one_edit(self):
+        source, output = self.work / "middle.mp4", self.work / "middle.wav"
+        subprocess.run([fixture, "iamf-movie", source, "mp4", "48000", "empty-middle", "128", "0"], check=True)
+        self.run_cli("render", source, "--target", "5.1", "--timeline", "movie", "-o", output)
+        rows = self.rows(output)
+        self.assertEqual([r["written"] for r in rows if r["type"] == "unit"], [
+            [{"source_sample": 0, "output_sample": 0, "samples": 64}], [],
+            [{"source_sample": 64, "output_sample": 64, "samples": 64}]])
+        pcm = wav_payload(output)
+        self.assertEqual(len(pcm), 128 * 24)
+        self.assertEqual(pcm[:64 * 24], pcm[64 * 24:])
+
     def test_entry_without_selected_presentation_or_output_rate_stops_publication(self):
         source, output = self.work / "bad.mp4", self.work / "bad.wav"
         for status in ("not_found", "unsupported"):

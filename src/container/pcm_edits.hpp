@@ -149,6 +149,7 @@ public:
     // The prefix before done_ contains only finished cuts. Swapping a
     // completed cut with one already visited keeps future starts ordered.
     void write(unsigned frames, auto emit) {
+        if (!frames) return;
         const auto end = source_ + frames;
         for (auto i = done_; i < cuts_.size() && cuts_[i].media.begin < end; ++i) {
             const auto& [media, dest] = cuts_[i];
