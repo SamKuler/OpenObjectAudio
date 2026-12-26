@@ -31,7 +31,15 @@ struct MpeghEarconEvent {
 // Errors preserve the last accepted state. Events own their sample data.
 class MpeghEarcons {
 public:
-    [[nodiscard]] MpeghEarconEvent push(const MhasPacket& packet, std::uint64_t offset);
+    [[nodiscard]] static constexpr bool handles(const MhasPacket& packet) noexcept {
+        return packet.label == 2049 &&
+               (packet.type == 19 || packet.type == 20 || packet.type == 17 || packet.type == 21);
+    }
+    // Inspection keeps the frame description and skips unpacking the samples.
+    [[nodiscard]] MpeghEarconEvent push(const MhasPacket& packet, std::uint64_t offset, bool extract = true);
+    // Advance the same sequence checks without allocating PCM for a dry programme.
+    [[nodiscard]] std::string_view validate(const MhasPacket& packet, std::uint64_t offset);
+    [[nodiscard]] std::string_view finish_frame() const noexcept;
     [[nodiscard]] std::string_view finish() const noexcept;
 
 private:

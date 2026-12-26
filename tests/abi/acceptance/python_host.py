@@ -10,7 +10,7 @@ import sys
 
 
 def main() -> int:
-    wrapper, library = sys.argv[1:3]
+    wrapper, library, *queries = sys.argv[1:]
     sys.path.insert(0, wrapper)
     import ooa
 
@@ -21,6 +21,9 @@ def main() -> int:
         out["tri_state"] = hasattr(lib, "feature_support")
         support = ({name: lib.feature_support(name) for name in out["features"]}
                    if out["tri_state"] else lib.capabilities())
+        if queries:
+            report = lib.capability_report()
+            out["flag_queries"] = {name: report[name] for name in queries}
     except Exception as error:  # noqa: BLE001 - the tool reports any refusal as a failed cell
         out["error"] = f"{type(error).__name__}: {error}"
         print(json.dumps(out))

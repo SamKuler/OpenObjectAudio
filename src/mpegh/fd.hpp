@@ -6,6 +6,7 @@
 #include "hoa.hpp"
 #include "interaction.hpp"
 #include "oam.hpp"
+#include <ooa/mpegh_earcon.hpp>
 #include <ooa/speaker_layout.hpp>
 
 #include <cstdint>
@@ -67,6 +68,7 @@ private:
     std::string_view set_downmix(Bytes bytes, const MpeghConfig&, std::vector<BedSpeaker>& bed);
     FdResult frame(Bytes bytes, const MpeghEvent&);
     MpeghStream stream_;
+    MpeghEarcons earcons_;
     Mode mode_;
     std::optional<InteractionOptions> mae_;
     std::optional<unsigned> downmix_layout_, downmix_id_;

@@ -271,6 +271,31 @@ class Downmix(unittest.TestCase):
                                 self.assertLess(error, 1e-7, (speaker, target))
                         self.assertIsNone(next(actual, None))
 
+    def test_explicit_22_2(self):
+        # The two LFE gains are independent of each other and the lower pair.
+        src = explicit.CICP_13[::-1]
+        gains = {(src.index(26), LFE): -3, (src.index(36), LFE): -6,
+                 (src.index(27), L): 0, (src.index(28), R): 0, (src.index(29), C): 0}
+        bits = dmx.matrix(src, gains, outputs=FIVE_ONE, symmetric=[True, True, False, True])
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 6, [([0], bits)])])))
+        frames = [explicit.au(src, i) for i in range(2)]
+        flex = explicit.flexible(*((i, False) for i in src))
+        cfg = explicit.config(src, level=14, group=flex, extensions=ext)
+        self.check(mhas(cfg, frames), dmx.linear(gains, src, FIVE_ONE), src, explicit.reference(src), target=6)
+
+        # Only the channel group's own CICP number authorizes a template,
+        # even for an explicit list in canonical order.
+        src = explicit.CICP_13
+        gains = {(src.index(27), L): 0, (src.index(28), R): 0}
+        bits = dmx.matrix(src, gains, outputs=FIVE_ONE, template=template_22_2(6))
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 6, [([0], bits)])])))
+        frames = [explicit.au(src, i) for i in range(2)]
+        cfg = explicit.config(src, level=14, group=f'00{13:06b}', extensions=ext)
+        self.check(mhas(cfg, frames), dmx.linear(gains, src, FIVE_ONE), src, explicit.reference(src), target=6)
+        flex = explicit.flexible(*((i, False) for i in src))
+        cfg = explicit.config(src, level=14, preset=13, group=flex, extensions=ext)
+        self.reject(mhas(cfg, frames), 'downmix compact template', '--downmix-layout', '6')
+
     def test_22_2_mono_requires_explicit_routes(self):
         # Mono is a valid passive output, but has no template for CICP 13.
         source = explicit.CICP_13

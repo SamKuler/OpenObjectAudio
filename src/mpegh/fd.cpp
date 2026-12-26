@@ -92,8 +92,37 @@ BedSpeaker angular_speaker(int azimuth, int elevation, bool low_frequency) {
     return {std::nullopt, azimuth, elevation, low_frequency ? lfe : custom};
 }
 
+// An explicit 22.2 bed may permute Table 184, but every slot must be
+// identified by index. Mirroring an index preserves its frequency band.
+std::vector<BedSpeaker> explicit_22_2(const MpeghLayout& layout) {
+    const auto ids = cicp_indices(13);
+    if (layout.type == 1) {
+        if (!std::ranges::is_permutation(layout.speakers, ids)) return {};
+        return resolve_bed(layout.speakers, speakers_22_2);
+    }
+    const auto reference = resolve_bed(ids, speakers_22_2);
+    std::vector<BedSpeaker> bed;
+    bed.reserve(ids.size());
+    for (const auto& p : layout.positions) {
+        const auto s = std::ranges::find(reference, p.cicp, &BedSpeaker::index);
+        if (s == reference.end()) return {};
+        bed.push_back(*s);
+        if (p.symmetric) {
+            const auto mirror = std::ranges::find_if(reference, [&](const auto& other) { return s->mirrors(other); });
+            if (mirror == reference.end()) return {};
+            bed.push_back(*mirror);
+        }
+    }
+    if (!std::ranges::is_permutation(bed, reference)) return {};
+    return bed;
+}
+
 std::vector<BedSpeaker> resolve_bed(const MpeghLayout& layout, bool allow_22_2) {
     if (allow_22_2 && layout.cicp == 13) return resolve_bed(cicp_indices(13), speakers_22_2);
+    if (allow_22_2 && !layout.cicp && layout.speaker_count == 24) {
+        auto bed = explicit_22_2(layout);
+        if (!bed.empty()) return bed;
+    }
     if (layout.type == 1) return resolve_bed(layout.speakers);
     if (layout.type != 2) return resolve_bed(cicp_indices(layout.cicp.value_or(0)));
     std::vector<BedSpeaker> bed;
@@ -306,11 +335,19 @@ FdResult FdDecoder::decode(Bytes bytes) {
 }
 
 FdResult FdDecoder::push(const MhasPacket& packet, std::uint64_t offset) {
-    return accept(packet, stream_.push(packet, offset));
+    const auto event = stream_.push(packet, offset);
+    if (event.error.empty()) {
+        // ATSC A/342-3 A.6. The main frame delimits earcon packets but
+        // only programme audio advances the dry output sample clock.
+        if (const auto error = earcons_.validate(packet, offset); !error.empty()) return {error};
+    }
+    return accept(packet, event);
 }
 
 FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
     if (!event.error.empty()) return {event.error};
+    // Checked in packet order by push() for raw MHAS or SampleReader for mhm1.
+    if (MpeghEarcons::handles(packet)) return {};
     // ISO/IEC 23008-3 Table 226: application packet types have their own
     // label space and cannot change the decoder's programme state.
     if ((packet.type >= 128 && packet.type <= 261) || packet.type >= 390) return {};
@@ -396,11 +433,13 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
 }
 
 std::string_view FdDecoder::finish() const noexcept {
-    return stream_.finish();
+    if (const auto error = stream_.finish(); !error.empty()) return error;
+    return earcons_.finish();
 }
 
 void FdDecoder::reset() noexcept {
     stream_ = {};
+    earcons_ = {};
     if (raw_) {
         core_->reset();
         if (oam_) oam_->reset();

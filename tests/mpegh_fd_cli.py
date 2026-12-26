@@ -12,8 +12,8 @@ from fixtures.mpegh_downmix import escaped
 from fixtures.mpegh_fd import N, SHORT, VARIABLE, compare, reference
 from fixtures.mpegh_history import BOUNDARIES, HISTORY
 from fixtures.mpegh_hoa import fill_element
-from mpegh_mp4 import (BUFFER, CFG, ROLL_CONFIG, ROLL_MHAC, SCENE, STEREO, SYNC, TRIM,
-                       append_fragment, packet, wrap)
+from mpegh_mp4 import (BUFFER, CFG, EARCON_CONFIG, EARCON_INFO, EARCON_LAST, ROLL_CONFIG,
+                       ROLL_MHAC, SCENE, STEREO, SYNC, TRIM, append_fragment, earcon_pcm, packet, wrap)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from verify_mpegh_signal import BINS, align, bits, frame
@@ -166,6 +166,53 @@ class StereoFD(unittest.TestCase):
         self.check(prefix + private + frame_packet, reference([tones(GAINS[0])])[32:], 1)
         for kind in (127, 262, 389):
             self.run_file(prefix + packet(kind, CFG) + frame_packet, error=1)
+
+    def test_earcons_preserve_main_tracks(self):
+        # Nonzero stereo earcons flank a dependent CPE. Neither the
+        # variable gain nor the label-2049 tail marker changes the dry AU.
+        first, second = (packet(2, bytes.fromhex(code)) for code, _ in HISTORY[:2])
+        end = packet(17, b'\x80\x4f')
+        head = EARCON_INFO + EARCON_CONFIG
+        a = head + earcon_pcm(N - 96)
+        b = head + EARCON_LAST + earcon_pcm(4, attenuation=44)
+        stream = CFG + TRIM + a + first + CFG + end + b + second
+        dry = CFG + TRIM + first + CFG + end + second
+        baseline = self.run_file(dry)
+        self.assertEqual(self.run_file(stream), baseline)
+        expected = reference([pair for _, pair in HISTORY[:2]])[96:-79]
+        self.check(stream, expected, 2)
+        for start in (None, 2**35):
+            for before in (True, False):
+                samples = [CFG + TRIM + (a + first if before else first + a),
+                           end + (b + second if before else second + b)]
+                with self.subTest(start=start, before=before):
+                    data, _ = wrap(*samples, ticks=[N - 96, N - 79], sync=[True, False], start=start)
+                    self.assertEqual(self.run_file(data, *TRACK), baseline)
+                    # A coarse clock needs a timing pre-pass. The edit selects
+                    # 15 ms inside the dependent AU and keeps the first AU's overlap.
+                    data, _ = movie(samples, [19, 20], b'mhm1', b'', scale=1000, start=start,
+                                    sync=[True, False], edits=[(15, (start or 0) + 20)],
+                                    edit_version=int(start is not None))
+                    self.check(data, expected[960:1680], 1, *MOVIE)
+
+    def test_earcon_errors_after_audio(self):
+        audio = packet(2, frame(GAINS[0]))
+        head = EARCON_INFO + EARCON_CONFIG
+        data = earcon_pcm(4)
+        last = head + EARCON_LAST + data
+        # No late error may leave a partial main-programme file behind.
+        for name, suffix in dict(
+                no_header=data, no_config=EARCON_INFO + data, interrupted=head + audio,
+                no_marker=head + data, no_pcm=head + EARCON_LAST, duplicate=last + last,
+                trim=head + packet(17, b'\x80\x01', 2049) + data,
+                missing_samples=head + EARCON_LAST + packet(21, bytes.fromhex('02942b000020'), 2049),
+                other_label=packet(19, bytes.fromhex('034ab0010ab008'), 2050),
+                other_type=packet(22, b'\0', 2049), main_trim=TRIM + last).items():
+            with self.subTest(case=name):
+                self.run_file(CFG + audio + suffix, error=1)
+                # A complete first sample may already have reached the sink.
+                data, _ = wrap(CFG + audio, CFG + audio + suffix)
+                self.run_file(data, *TRACK, error=1)
 
     def test_mid_side_masks(self):
         data = bits(frame(GAINS[0]))

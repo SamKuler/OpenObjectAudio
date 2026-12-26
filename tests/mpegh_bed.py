@@ -94,8 +94,34 @@ class ChannelBeds(unittest.TestCase):
         wrong = explicit.config(swapped, preset=13, level=14)
         self.decode(mhas(wrong, explicit.au(swapped, 0)), reject=True)
         self.decode(mhas(explicit.config(source, preset=13, level=13), first), reject=True)
-        self.decode(mhas(explicit.config(source, level=14), first), reject=True)
         self.decode(mhas(cfg, first, second[:-1]), reject=True)
+
+    def test_explicit_22_2(self):
+        # Three right-first mirrored pairs. LFE3 and Bfr share a direction,
+        # as do LFE2 and Bfl. Each signal has its own nonzero level.
+        pairs = (36, 26, 28, 27, 33, 32)
+        source = pairs + tuple(i for i in explicit.CICP_13 if i not in pairs)
+        tail = [(i, False) for i in source[len(pairs):]]
+        layout = explicit.flexible((36, True), (28, True), (33, True), *tail)
+        labels = dict(zip(explicit.CICP_13, explicit.SPEAKERS_13))
+        names = [labels[i] for i in source]
+        aus = [explicit.au(source, i) for i in range(2)]
+        rows = explicit.reference(source)
+        for options in ({}, dict(layout=layout), dict(group=layout)):
+            with self.subTest(placement=list(options)):
+                cfg = explicit.config(source, level=14, **options)
+                report, pcm = self.decode(mhas(cfg, *aus))
+                self.assertEqual((report['cicp_layout'], report['cicp_speakers'], report['speakers']),
+                                 (0, list(source), names))
+                compare(0, pcm, rows, speakers=names)
+
+        # The group must agree in order. An angular LFE or a 30° top-front
+        # pair in place of the 45° indices loses the exact indexed set.
+        wrong_lfe = explicit.flexible(((-45, -15, True), True), (28, True), (33, True), *tail)
+        for options in (dict(group=f'00{13:06b}'), dict(layout=wrong_lfe)):
+            self.decode(mhas(explicit.config(source, level=14, **options), *aus), reject=True)
+        other = source[:4] + (18, 17) + source[6:]
+        self.decode(mhas(explicit.config(other, level=14), *aus), reject=True)
 
     def test_explicit_speaker_order(self):
         for preset, (indices, names) in explicit.PRESETS.items():

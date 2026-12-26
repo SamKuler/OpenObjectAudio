@@ -36,9 +36,7 @@ std::vector<Compact> compact(std::span<const BedSpeaker> speakers) {
         }
         Compact entry{Compact::Kind::single, i, i, a.low_frequency()};
         for (std::size_t j = i + 1; j < speakers.size(); ++j) {
-            const auto& b = speakers[j];
-            if (used[j] || b.low_frequency() != entry.lfe ||
-                b.elevation != a.elevation || b.azimuth != -a.azimuth) continue;
+            if (used[j] || !a.mirrors(speakers[j])) continue;
             used[j] = true;
             entry.kind = Compact::Kind::pair;
             entry.first = a.azimuth > 0 ? i : j;

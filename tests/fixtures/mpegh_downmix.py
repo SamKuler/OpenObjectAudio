@@ -27,9 +27,9 @@ def uint(value, width):
 
 def escaped(value, widths):
     out = ''
-    for width in widths:
+    for i, width in enumerate(widths):
         top = (1 << width) - 1
-        if value < top or width == widths[-1]:
+        if value < top or i == len(widths) - 1:
             return out + uint(value, width)
         out += uint(top, width)
         value -= top

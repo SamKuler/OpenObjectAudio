@@ -194,6 +194,9 @@ class WrapperTests(unittest.TestCase):
         for name, enabled in features.items():
             self.assertIs(self.library.feature_support(name), enabled)
         self.assertEqual((report["abi_major"], report["abi_minor"]), abi)
+        fd_queries = ("mpegh_fd_bed_22_2_indexed", "mpegh_fd_earcon") if abi >= (1, 113) else ()
+        for key in fd_queries:
+            self.assertIs(report[key], features["mpegh_fd"])
         if features["oamd_render"]:
             self.assertEqual(features["truehd_isf"], features["isf"])
         profiles = {"s420-s448-v2": 1, "ooa-room-v1": 2, "ooa-isf-reference-v1": 3, "ooa-isf-916-approx-v1": 4}
@@ -224,6 +227,7 @@ class WrapperTests(unittest.TestCase):
                     fields += ("truehd_speaker_rates", "mpegh_fd_bed_22_2")
                 if abi >= (1, 112):
                     fields += ("mpegh_fd_oam_reuse",)
+                fields += fd_queries
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 self.assertEqual({key: reported[key] for key in report}, report)

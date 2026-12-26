@@ -24,6 +24,12 @@ class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
         report = library.capability_report()
+        if hasattr(library, 'can_decode_mpegh_fd_with_earcons'):
+            enabled = not args.disabled and library.abi >= (1, 113)
+            self.assertEqual(library.can_decode_mpegh_bed_22_2_indexed(), enabled)
+            self.assertEqual(library.can_decode_mpegh_fd_with_earcons(), enabled)
+            self.assertEqual(report['mpegh_fd_bed_22_2_indexed'], enabled)
+            self.assertEqual(report['mpegh_fd_earcon'], enabled)
         if hasattr(library, 'can_reuse_mpegh_oam'):
             enabled = not args.disabled and library.abi >= (1, 112)
             self.assertEqual(library.can_reuse_mpegh_oam(), enabled)
@@ -438,9 +444,62 @@ class MpeghHost(unittest.TestCase):
         stream = packet(1, config) + TRIM + packet(2, mpegh_explicit.au(src, 0))
         with library.mpegh_reader(bed=True) as reader:
             block, = reader.decode(stream[i:i+7] for i in range(0, len(stream), 7))
+        self.assertEqual(block.frames, N-96)
+        self.check_22_2_scene(block, src)
+
+    def test_indexed_22_2(self):
+        if library.abi < (1, 113) or not hasattr(ooa, 'MPEGH_FD_BED_22_2'):
+            self.skipTest('indexed 22.2 requires ABI 1.113 and a 22.2 reader')
+        # Right-first pairs at the same angles carry full-band and LFE
+        # signals. Both precede the upper front pair and the remaining bed.
+        pairs = (28, 27, 36, 26, 33, 32)
+        rest = tuple(i for i in reversed(mpegh_explicit.CICP_13) if i not in pairs)
+        src = pairs + rest
+        mirrored = mpegh_explicit.flexible((28, True), (36, True), (33, True),
+                                           *((i, False) for i in rest))
+        labels = dict(zip(mpegh_explicit.CICP_13, mpegh_explicit.SPEAKERS_13))
+        names = tuple(labels[i] for i in src)
+        gains = {(1, 0): 0, (0, 1): 0, (3, 3): -3, (2, 3): -6, (5, 4): 0, (4, 5): 0}
+        matrix = dmx.matrix(src, gains, outputs=FIVE_ONE, symmetric=(True, True, False, True))
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 6, [([0], matrix)])])))
+        config = mpegh_explicit.config(src, level=14, layout=mirrored, extensions=ext)
+        raw = tuple(mpegh_explicit.au(src, i) for i in (0, 1))
+        source = mpegh_explicit.reference(src)
+        with library.mpegh_reader(bed=True) as reader:
+            indexed = packet(1, mpegh_explicit.config(src, level=14)) + packet(2, raw[0])
+            first, = reader.decode([indexed])
+            reader.reset()
+            stream = packet(1, config) + b''.join(packet(2, au) for au in raw)
+            blocks = list(reader.decode(stream[i:i+7] for i in range(0, len(stream), 7)))
+        self.assertEqual((first.epoch, first.cicp_layout, first.cicp_speakers, first.speakers), (0, 0, src, names))
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(first.pcm, blocks[0].pcm)
+        for i, block in enumerate(blocks):
+            self.assertEqual((block.epoch, block.cicp_layout, block.cicp_speakers, block.start_sample), (1, 0, src, i*N))
+            self.check_reference(block, source[i*N:(i+1)*N], names)
+        self.check_22_2_scene(first, src)
+
+        with library.mpegh_reader(bed=True, downmix_layout=6, input_mode='access_unit', raw_config=config) as reader:
+            downmixed = list(reader.decode(raw))
+        self.assertEqual(len(downmixed), 2)
+        rows = [(x[1], x[0], 0., x[3]*10**(-3/20) + x[2]*10**(-6/20), x[5], x[4]) for x in source]
+        for i, block in enumerate(downmixed):
+            self.assertEqual((block.cicp_layout, block.cicp_speakers), (6, FIVE_ONE))
+            self.check_reference(block, rows[i*N:(i+1)*N], mpegh_bed.LAYOUTS[6])
+
+        # The group reverses just the lower front pair. The index set,
+        # element types and LFE slots still match the reference layout.
+        swapped = (27, 28, *src[2:])
+        bad = mpegh_explicit.config(swapped, level=14, group=mirrored, extensions=ext)
+        for target in (None, 6):
+            with self.subTest(target=target), self.assertRaises(ooa.Error) as failed:
+                library.mpegh_reader(bed=True, downmix_layout=target, input_mode='access_unit', raw_config=bad)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+
+    def check_22_2_scene(self, block, src):
         scene = block.scene()
         bed, = scene.elements
-        self.assertEqual((block.bed_channels, scene.sample_count), (24, N-96))
+        self.assertEqual((block.bed_channels, scene.sample_count), (24, block.frames))
         self.assertEqual(bed.signal_ids, tuple(i+1 for i in src))
         self.assertEqual(scene.planes, tuple(block.pcm[i::24] for i in range(24)))
         # LFE2 and LFE3 share positions with the two lower full-band
@@ -462,7 +521,8 @@ class MpeghHost(unittest.TestCase):
             out = renderer.process(scene)
         # The single LFE receives both low-frequency feeds at unity.
         # At ±45° the bottom pair splits equally between front and wide.
-        for i, x in enumerate(zip(*scene.planes)):
+        ordered = (scene.planes[src.index(index)] for index in mpegh_explicit.CICP_13)
+        for i, x in enumerate(zip(*ordered)):
             left, right = x[22]/math.sqrt(2), x[23]/math.sqrt(2)
             for ch, expected in ((0, x[6]+left), (1, x[7]+right), (2, x[2]+x[21]), (3, x[3]+x[9]),
                                  (8, x[0]+left), (9, x[1]+right)):
@@ -734,6 +794,68 @@ class MpeghHost(unittest.TestCase):
                         self.assertEqual((out.start_sample, out.delay_samples, len(out.planes)), (clock, 0, channels))
                         self.check_object_mix(out, dry, i, bed, head, tail, pair)
                         clock += block.frames
+
+    def test_earcon_object_clock(self):
+        if library.abi < (1, 113):
+            self.skipTest('MHAS earcons require ABI 1.113')
+        from mpegh_fd_cli import EARCON_INFO, EARCON_CONFIG, EARCON_LAST, earcon_pcm
+
+        # Main label 16 carries two objects over a CPE and one hidden AU.
+        # The first PCMDATA uses an escaped payload length. On the second
+        # AU, a main trim and the earcon's end marker both precede PCM.
+        config = SYNC + packet(1, oam.config(True, preroll=True), 16)
+        first, second = (packet(2, raw, 16) for raw in oam.frames(True, preroll=True))
+        head = config + packet(17, b'\xa0\x25', 16) + EARCON_INFO + EARCON_CONFIG + earcon_pcm(N-37)
+        tail = EARCON_INFO + packet(17, b'\x80\x35', 16) + EARCON_CONFIG + EARCON_LAST + earcon_pcm(7, 44)
+        stream = head + first + tail + second
+        with library.mpegh_reader(objects=True, epoch=19) as reader:
+            a, b = reader.decode([stream])
+            self.assertIs(reader.finish(), ooa.END)
+            reader.reset(epoch=19)
+            self.assertEqual(list(reader.decode(stream[i:i+1] for i in range(len(stream)))), [a, b])
+        self.assertEqual((a.label, b.label, a.preroll_count, b.preroll_count), (16, 16, 1, 0))
+        self.assertEqual((a.source_byte_offset, a.source_bytes), (len(head), len(first)))
+        self.assertEqual((b.source_byte_offset, b.source_bytes), (len(head+first+tail), len(second)))
+        self.assertEqual((a.access_unit, a.start_sample, a.trim_start, a.frames), (0, 0, 37, N-37))
+        self.assertEqual((b.access_unit, b.start_sample, b.trim_end, b.frames), (1, N-37, 53, N-53))
+        self.check_object_updates(a, 2, (oam.START, oam.START, oam.MIDDLE))
+        self.check_object_updates(b, 2, (oam.MIDDLE, oam.MOVED, oam.END))
+        dry = oam.reference(True, preroll=True)[37:-53]
+        pcm = a.pcm + b.pcm
+        self.assertEqual(len(pcm), 4*len(dry))
+        for i, row in enumerate(dry):
+            for ch, expected in enumerate(row):
+                self.assertAlmostEqual(pcm[4*i+ch], expected, delta=2e-8)
+
+    def test_earcon_diagnostics_and_reset(self):
+        if library.abi < (1, 113):
+            self.skipTest('MHAS earcons require ABI 1.113')
+        from mpegh_fd_cli import EARCON_INFO, EARCON_CONFIG, EARCON_LAST, earcon_pcm
+
+        main = CFG + TRIM + packet(2, frame(GAINS[0]))
+        head = EARCON_INFO + EARCON_CONFIG
+        pcm = earcon_pcm(4)
+        # A side-stream packet contributes bytes but no AU or samples.
+        # EOF must still detect either an open earcon or a pending main trim.
+        cases = ((head, packet(17, b'\x80\x01', 2049), 'corrupt', 'base'),
+                 (head + EARCON_LAST, pcm[:-1], 'truncated', 'framing'),
+                 (head + pcm, b'', 'truncated', 'base'),
+                 (TRIM + head + EARCON_LAST + pcm, b'', 'truncated', 'base'),
+                 (head, packet(17, b'\x80\x00', 2050), 'unsupported', 'base'))
+        with library.mpegh_reader(epoch=71) as reader:
+            for prior, bad, status, stage in cases:
+                with self.subTest(status=status, stage=stage, offset=len(prior)):
+                    output = reader.decode([main + prior + bad])
+                    self.assertEqual(next(output).frames, N-96)
+                    with self.assertRaises(ooa.Error) as error:
+                        next(output)
+                    d = error.exception.diagnostic
+                    self.assertEqual((error.exception.status_name, d['stage']), (status, stage))
+                    self.assertEqual((d['byte'], d['access_unit'], d['sample']), (len(main+prior), 1, N-96))
+                reader.reset()
+            block, = reader.decode([CFG + head + EARCON_LAST + pcm + packet(2, frame(GAINS[0]))])
+            self.assertEqual((block.epoch, block.access_unit, block.start_sample), (71+len(cases), 0, 0))
+            self.check_pcm(block, GAINS[0])
 
     def test_fixed_object_refresh(self):
         self.require_objects()

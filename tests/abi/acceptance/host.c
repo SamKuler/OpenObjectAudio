@@ -224,6 +224,22 @@ static void negotiate(ooa_api_v1* api) {
 
 /* --- Capability semantics ----------------------------------------------- */
 
+#if OOA_ABI_MINOR >= 113
+// Both extensions ship with the FD decoder. A pre-1.113 library cannot
+// recognise the query, even if its ordinary FD decoder is enabled.
+static const char* mpegh_query(const ooa_api_v1* api, uint32_t feature, uint32_t flag, int fd) {
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature, .required_flags = flag};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    const ooa_status status = api->query_capability(&query, &info);
+    CHECK("capability.mpegh_query", api->abi_minor < 113 ? status == OOA_UNSUPPORTED
+                                                       : status == OOA_OK && (int)info.supported == fd,
+          "ABI 1.%u feature %u flag %u returned status %d, supported %u (FD %d)",
+          api->abi_minor, feature, flag, status, info.supported, fd);
+    if (status != OOA_OK) return "null";
+    return info.supported ? "true" : "false";
+}
+#endif
+
 static void capabilities(const ooa_api_v1* api) {
     int statuses[CAP_PROBES];
     int supported[CAP_PROBES];
@@ -249,8 +265,16 @@ static void capabilities(const ooa_api_v1* api) {
             ++outside;
         }
     }
+#if OOA_ABI_MINOR >= 113
+    const int fd = supported[OOA_CAP_MPEGH_FD];
+    const char* indexed = mpegh_query(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2_INDEXED, fd);
+    const char* earcon = mpegh_query(api, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_EARCON, fd);
+#endif
     printf("{\"fact\":\"capabilities\",\"version\":");
     json_string(version);
+#if OOA_ABI_MINOR >= 113
+    printf(",\"flag_queries\":{\"mpegh_fd_bed_22_2_indexed\":%s,\"mpegh_fd_earcon\":%s}", indexed, earcon);
+#endif
     printf(",\"status\":[");
     for (uint32_t id = 0; id < CAP_PROBES; ++id) printf("%s%d", id ? "," : "", statuses[id]);
     printf("],\"supported\":[");

@@ -9,18 +9,12 @@ import unittest
 
 from coded_mp4_fixture import MovieTest, box, full, movie, streams_command, words
 from fixtures import mpegh_bed as bed, mpegh_hoa as hoa, mpegh_oam as oam
+from fixtures.mpegh_downmix import escaped
 from fixtures.mpegh_fd import align, bits
 
 
 def packet(kind, payload, label=1):
-    # Small MHAS payloads, including extended packet types and labels.
-    fields = f'{min(kind, 7):03b}'
-    if kind >= 7:
-        fields += f'{min(kind - 7, 255):08b}'
-    if kind >= 262:
-        fields += f'{kind - 262:08b}'
-    fields += f'{min(label, 3):02b}' + (f'{label-3:08b}' if label >= 3 else '')
-    fields += f'{len(payload):011b}'
+    fields = escaped(kind, (3, 8, 8)) + escaped(label, (2, 8, 32)) + escaped(len(payload), (11, 24, 24))
     return int(fields, 2).to_bytes(len(fields) // 8, 'big') + payload
 
 
@@ -38,6 +32,18 @@ MHAC = box(b'mhaC', bytes([1, 11, 2, 0, len(STEREO)]) + STEREO)
 ROLL_CONFIG = bytes.fromhex('0b1900800216602000')
 ROLL_AU = bytes.fromhex('c1d216320100042cc04001200050002b')
 ROLL_MHAC = box(b'mhaC', bytes([1, 11, 2, 0, len(ROLL_CONFIG)]) + ROLL_CONFIG)
+
+
+# Active left/right PCM, signal IDs 37 and 5. The gain mode in
+# PCMCONFIG selects a per-packet attenuation code before pcmVarFrameSize.
+EARCON_INFO = packet(19, bytes.fromhex('034ab0010ab008'), 2049)
+EARCON_CONFIG = packet(20, bytes.fromhex('0218c942aec0'), 2049)
+EARCON_LAST = packet(17, b'\x80\0', 2049)
+
+
+def earcon_pcm(frames, attenuation=96, pair='80007fff'):
+    header = f'{1:07b}{37:07b}{5:07b}{attenuation:08b}{frames:016b}'
+    return packet(21, align(header + bits(bytes.fromhex(pair)) * frames), 2049)
 
 
 def wrap(*samples, codec=b'mhm1', boxes=b'', ticks=None, **options):
@@ -80,6 +86,114 @@ class MhmMovies(MovieTest):
                     self.assertEqual(rows[-2]['truncation']['samples'], 96)
                     self.assertNotIn('truncation', rows[-1])
                     self.assertEqual(rows[-1]['scene_offset'], len(SYNC + CFG))
+
+    def extract_earcons(self, data, *, stream=1, reject=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, target = Path(tmp) / 'input', Path(tmp) / 'output.s16le'
+            source.write_bytes(data)
+            args = [*streams_command(self.tool), 'extract', 'mpegh-earcon', source, target,
+                    '--coded-stream', str(stream)]
+            result = subprocess.run(args, capture_output=True)
+            self.assertEqual(result.returncode, int(reject), result.stderr)
+            if reject:
+                self.assertFalse(target.exists())
+                self.assertFalse(result.stdout)
+                return
+            return json.loads(result.stdout), target.read_bytes()
+
+    def test_earcon_sequence_and_packet_offsets(self):
+        head = EARCON_INFO + EARCON_CONFIG
+        first = CFG + TRIM + IFRAME + head + earcon_pcm(928)
+        second = CFG + IFRAME + head + EARCON_LAST + earcon_pcm(4, 44, '1234abcd')
+        raw = self.inspect(first + second, stream=None, fmt='mpegh-earcon')
+        self.assertEqual([(r['frames'], r['last'], r['attenuation_code']) for r in raw],
+                         [(928, False, 96), (4, True, 44)])
+        plain, pos = wrap(first, second, ticks=[928, 1024])
+        # Repeated in-band configuration in a new moof preserves the
+        # earcon sequence, even though the next mdat is non-contiguous.
+        part, begin = wrap(first, ticks=[928], start=2**34)
+        split, end = append_fragment(part, second)
+        for data, offsets in ((plain, [pos, pos + len(first)]), (split, [begin, end])):
+            rows = self.inspect(data, fmt='mpegh-earcon')
+            self.assertEqual(len(rows), 2)
+            for row, ref, at, sample in zip(rows, raw, offsets, (first, second)):
+                start = at + sample.index(head)
+                expected = dict(ref, info_offset=start, config_offset=start + len(EARCON_INFO),
+                                data_offset=start + len(head) + (len(EARCON_LAST) if ref['last'] else 0))
+                self.assertEqual(row, expected)
+            info, pcm = self.extract_earcons(data)
+            self.assertEqual(info, dict(format='s16le', sample_rate=48000, channels=2, frames=932, sequences=1))
+            self.assertEqual(pcm, bytes.fromhex('0080ff7f') * 928 + bytes.fromhex('3412cdab') * 4)
+            detail = self.inspect(data)
+            self.assertEqual([r['clock_delta_ticks'] for r in detail if r['type'] == 2], [0, 0])
+            self.assertEqual([r['truncation']['samples'] for r in detail if 'truncation' in r], [96, 96, 0])
+            for fmt in ('mhas', 'mpegh'):
+                packets = detail if fmt == 'mpegh' else self.inspect(data, fmt=fmt)
+                self.assertEqual([r['packet_file_offset'] for r in packets if r['type'] == 21],
+                                 [r['data_offset'] for r in rows])
+
+        # A new moof may repeat the programme configuration while the
+        # earcon loudness must stay fixed until its own end marker.
+        changed = second.replace(EARCON_CONFIG, packet(20, bytes.fromhex('0218c94296c0'), 2049))
+        invalid, pos = append_fragment(part, changed)
+        error = self.inspect(invalid, fmt='mpegh-earcon', reject=True)
+        self.assertIn(f'byte {pos + len(CFG + IFRAME + EARCON_INFO)}:', error)
+        self.extract_earcons(invalid, reject=True)
+
+    def test_earcon_track_selection(self):
+        from dts_mp4_fixture import Track, mp4
+
+        # Reuse interleaved audio chunks with plain AudioSampleEntry headers.
+        head = EARCON_INFO + EARCON_CONFIG + EARCON_LAST
+        sample = CFG + head + earcon_pcm(2) + IFRAME + head + earcon_pcm(1, 32, '0001ffff')
+        other = CFG + IFRAME + head + earcon_pcm(4)
+        tracks = [Track((au, CFG + IFRAME), 1024, 48000, None, waveforms=0) for au in (sample, other)]
+        for fragmented in (False, True):
+            data, positions = mp4(*tracks, fragmented=fragmented, sync=False, separate_mdats=True)
+            data = data.replace(words(36) + b'sowt', words(36) + b'mhm1')
+            for i, groups in enumerate(([2, 1], [4])):
+                rows = self.inspect(data, fmt='mpegh-earcon', stream=i)
+                self.assertEqual([r['frames'] for r in rows], groups)
+                self.assertEqual(rows[0]['info_offset'], positions[i][0] + tracks[i].samples[0].index(head))
+                info, pcm = self.extract_earcons(data, stream=i)
+                self.assertEqual((info['sequences'], info['frames']), (len(groups), sum(groups)))
+                self.assertEqual(pcm, bytes.fromhex('0080ff7f') * groups[0] + (b'' if i else bytes.fromhex('0100ffff')))
+
+    def test_earcon_sample_boundary_and_rejection(self):
+        head = EARCON_INFO + EARCON_CONFIG
+        pcm = earcon_pcm(4)
+        last = head + EARCON_LAST + pcm
+        # These packets form a valid raw frame. An mhm1 sample cannot
+        # supply the missing PCM of a group begun in the previous sample.
+        split = CFG + IFRAME + head + EARCON_LAST
+        self.assertEqual(len(self.inspect(split + pcm + NEXT, fmt='mpegh-earcon', stream=None)), 1)
+        for start in (None, 300):
+            data, pos = wrap(split, pcm + NEXT, start=start, sync=[True, False])
+            err = self.inspect(data, fmt='mpegh-earcon', reject=True)
+            self.assertIn(f'byte {pos + len(split)}:', err)
+            self.extract_earcons(data, reject=True)
+        valid = CFG + last + IFRAME
+        broken = dict(no_marker=CFG + IFRAME + head + pcm,
+                      no_data=split, interrupted=CFG + head + IFRAME + EARCON_LAST + pcm,
+                      no_main=CFG + last, late_trim=CFG + IFRAME + last + TRIM,
+                      invalid_marker=CFG + IFRAME + head + packet(17, b'\x80\x01', 2049) + pcm,
+                      short_payload=CFG + IFRAME + head + EARCON_LAST + packet(21, b'\x02', 2049),
+                      unknown_type=CFG + IFRAME + packet(22, b'\0', 2049),
+                      unknown_label=CFG + IFRAME + packet(19, bytes.fromhex('034ab0010ab008'), 2050))
+        for name, sample in broken.items():
+            with self.subTest(case=name):
+                data, _ = wrap(valid, sample)
+                self.inspect(data, reject=True)
+                self.extract_earcons(data, reject=True)
+        # Across a sample boundary two groups still need a main frame between them.
+        self.extract_earcons(wrap(CFG + IFRAME + last, valid)[0], reject=True)
+        plain, _ = wrap(CFG + IFRAME)
+        self.assertEqual(self.inspect(plain, fmt='mpegh-earcon'), [])
+        self.extract_earcons(plain, reject=True)
+        self.extract_earcons(wrap(valid)[0], stream=0, reject=True)
+        bare, _ = wrap(ROLL_AU, codec=b'mha1', boxes=ROLL_MHAC)
+        self.inspect(bare, fmt='mpegh-earcon', reject=True)
+        self.extract_earcons(bare, reject=True)
 
     def check_preroll(self, data, position, roll):
         raw = ''.join(f'{v:08b}' for v in data)

@@ -34,19 +34,24 @@ public:
             if (read(7) != ids[i]) throw "unsupported MPEG-H earcon signal order"sv;
     }
 
-    void samples(MpeghEarconPcm& pcm) {
+    void samples(MpeghEarconPcm& pcm, bool extract) {
         pcm.frames = read(16); // pcmVarFrameSize, per signal.
         const auto count = pcm.frames * pcm.channels;
         // Dropping the partial byte accounts for the trailing alignment bits.
         if (!count || bits.remaining_bits() / 8 != 2 * count)
             throw "invalid MPEG-H earcon PCM length"sv;
+        if (!extract) return;
         pcm.samples.resize(count);
         for (auto& sample : pcm.samples) sample = static_cast<std::int16_t>(read(16));
     }
 };
 } // namespace
 
-MpeghEarconEvent MpeghEarcons::push(const MhasPacket& packet, std::uint64_t offset) try {
+std::string_view MpeghEarcons::validate(const MhasPacket& packet, std::uint64_t offset) {
+    return push(packet, offset, false).error;
+}
+
+MpeghEarconEvent MpeghEarcons::push(const MhasPacket& packet, std::uint64_t offset, bool extract) try {
     if (packet.type == 2 && packet.label <= 16) {
         if (stage_ != Stage::info) return {.error = "main frame interrupts MPEG-H earcon"};
         pcm_since_main_ = false;
@@ -117,7 +122,7 @@ MpeghEarconEvent MpeghEarcons::push(const MhasPacket& packet, std::uint64_t offs
         pcm.info_offset = info_offset_;
         pcm.config_offset = config_offset_;
         pcm.data_offset = offset;
-        payload.samples(pcm);
+        payload.samples(pcm, extract);
         if (pcm.last) gain_.reset();
         pcm_since_main_ = true;
         stage_ = Stage::info;
@@ -129,8 +134,13 @@ MpeghEarconEvent MpeghEarcons::push(const MhasPacket& packet, std::uint64_t offs
     return {.error = error};
 }
 
-std::string_view MpeghEarcons::finish() const noexcept {
+std::string_view MpeghEarcons::finish_frame() const noexcept {
     if (stage_ != Stage::info) return "incomplete MPEG-H earcon frame";
+    return {};
+}
+
+std::string_view MpeghEarcons::finish() const noexcept {
+    if (const auto error = finish_frame(); !error.empty()) return error;
     if (gain_) return "missing MPEG-H earcon end marker";
     return {};
 }

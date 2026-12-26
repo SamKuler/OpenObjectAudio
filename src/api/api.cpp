@@ -28,7 +28,9 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     if (q.required_flags &&
         !(q.feature == OOA_CAP_ADM_READ && q.required_flags == OOA_ADM_XML_GZIP) &&
         !(q.feature == OOA_CAP_MPEGH_FD_OBJECTS && q.required_flags == OOA_MPEGH_FD_OAM_REUSE) &&
-        !(q.feature == OOA_CAP_MPEGH_FD_BED && q.required_flags == OOA_MPEGH_FD_BED_22_2) &&
+        !(q.feature == OOA_CAP_MPEGH_FD && q.required_flags == OOA_MPEGH_FD_EARCON) &&
+        !(q.feature == OOA_CAP_MPEGH_FD_BED && (q.required_flags == OOA_MPEGH_FD_BED_22_2 ||
+                                               q.required_flags == OOA_MPEGH_FD_BED_22_2_INDEXED)) &&
         !(q.feature == OOA_CAP_SCENE_RENDER && (q.required_flags & ~(render_flags | OOA_SCENE_ADAPT_BED)) == 0) &&
         !(q.feature == OOA_CAP_SCENE_BINAURAL &&
           (q.required_flags & ~(render_flags | OOA_RENDER_CLONE_HEAD_POSES)) == 0) &&

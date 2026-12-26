@@ -102,6 +102,8 @@ TRUEHD_FOURTH_96K = 8
 TRUEHD_RENDER_96K = 16
 MPEGH_FD_BED_22_2 = 4096
 MPEGH_FD_OAM_REUSE = 8192
+MPEGH_FD_BED_22_2_INDEXED = 16384
+MPEGH_FD_EARCON = 32768
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 DTS_MODE1_SCENE = 8
@@ -642,6 +644,16 @@ class Library:
         return self.abi >= (1, 111) and bool(self._capability(
             FEATURES.index("mpegh_fd_bed"), required_flags=MPEGH_FD_BED_22_2).supported)
 
+    def can_decode_mpegh_bed_22_2_indexed(self) -> bool:
+        """Whether a 22.2 source can use an explicit list of CICP speaker indices."""
+        return self.abi >= (1, 113) and bool(self._capability(
+            FEATURES.index("mpegh_fd_bed"), required_flags=MPEGH_FD_BED_22_2_INDEXED).supported)
+
+    def can_decode_mpegh_fd_with_earcons(self) -> bool:
+        """Whether the FD reader can decode the MHAS main programme alongside label 2049 earcons."""
+        return self.abi >= (1, 113) and bool(self._capability(
+            FEATURES.index("mpegh_fd"), required_flags=MPEGH_FD_EARCON).supported)
+
     def _dts_capability(self, minor: int, flag: int) -> bool:
         return self.abi >= (1, minor) and bool(self._capability(
             FEATURES.index("dts_decode"), required_flags=flag).supported)
@@ -1111,6 +1123,8 @@ class Library:
                 "native_render_profile": native, "native_render_profiles": native_profiles,
                 "mpegh_fd_bed_22_2": self.can_decode_mpegh_bed_22_2(),
                 "mpegh_fd_oam_reuse": self.can_reuse_mpegh_oam(),
+                "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
+                "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
                 "truehd_speaker_rates": truehd_rates("truehd_render", TRUEHD_RENDER_96K),
                 "truehd_binaural_head_poses": "truehd_add_head_pose" in self._calls and bool(self._capability(

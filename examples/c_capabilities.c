@@ -127,6 +127,12 @@ int main(void) {
     const _Bool bed_22_2 = api.abi_minor >= 111 &&
         supports(&api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2);
     printf(",\"mpegh_fd_bed_22_2\":%s", bed_22_2 ? "true" : "false");
+    const _Bool indexed_22_2 = api.abi_minor >= 113 &&
+        supports(&api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2_INDEXED);
+    printf(",\"mpegh_fd_bed_22_2_indexed\":%s", indexed_22_2 ? "true" : "false");
+    const _Bool earcon = api.abi_minor >= 113 &&
+        supports(&api, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_EARCON);
+    printf(",\"mpegh_fd_earcon\":%s", earcon ? "true" : "false");
     const _Bool motion = api.abi_minor >= 106 &&
         api.written_size >= offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose) &&
         api.truehd_add_head_pose && supports(&api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONE_HEAD_POSES);

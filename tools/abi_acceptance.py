@@ -257,10 +257,13 @@ def run_host(program: Path, library: Path, library_dir: Path | None, fixtures: P
 
 
 def run_python(wrapper: Sdk, library: Sdk, c_cell: dict, report: Report, cell: str) -> dict | None:
+    caps = c_cell["facts"].get("capabilities", {})
+    # Use the queries known to the host's own header, including on a downgrade.
+    queries = caps.get("flag_queries", {})
     try:
         # Python's -I isolates imports, but dyld can still redirect an
         # absolute library path to a different SDK from the parent shell.
-        result = run([sys.executable, "-I", "-B", PYTHON_HOST, wrapper.python, library.library],
+        result = run([sys.executable, "-I", "-B", PYTHON_HOST, wrapper.python, library.library, *queries],
                      env=library_environment(None), capture_output=True, text=True, timeout=300)
         out = json.loads(result.stdout.strip().splitlines()[-1])
     except subprocess.TimeoutExpired:
@@ -283,7 +286,6 @@ def run_python(wrapper: Sdk, library: Sdk, c_cell: dict, report: Report, cell: s
     abi = c_cell["facts"].get("abi", {})
     report.check(out["abi"] == [1, abi.get("library_minor")], "python.abi", "python/ooa/__init__.py Library",
                  f"wrapper reports {out['abi']}, C host 1.{abi.get('library_minor')}", cell)
-    caps = c_cell["facts"].get("capabilities", {})
     report.check(out["version"] == caps.get("version"), "python.version", "python/ooa/__init__.py Library",
                  f"wrapper reports {out['version']}, C host {caps.get('version')}", cell)
     status, supported = caps.get("status", []), caps.get("supported", [])
@@ -298,6 +300,11 @@ def run_python(wrapper: Sdk, library: Sdk, c_cell: dict, report: Report, cell: s
         py_view = out["support"].get(name, "missing")
         if py_view is not c_view:
             wrong.append(f"{index} {name}: python {py_view}, C {c_view}")
+    for name, supported_flag in queries.items():
+        # capability_report exposes an unknown flag as unavailable.
+        value = out["flag_queries"][name]
+        report.check(value is bool(supported_flag), "python.flag_query", "python/ooa/__init__.py capability_report",
+                     f"{name}: python {value}, C {supported_flag}", cell)
     report.check(not wrong, "python.capabilities", "python/ooa/__init__.py feature_support",
                  "; ".join(wrong[:8]) or "all features agree", cell)
     return out
@@ -456,7 +463,8 @@ def command_run(args: argparse.Namespace) -> int:
             cells[name] = run_host(program, sdk.library, sdk.library.parent, fixtures, report, name)
             py = run_python(sdks[host], sdk, cells[name], report, f"{host}-python/{lib}-lib")
             if py is not None:
-                cells[name]["python"] = {k: py.get(k) for k in ("abi", "version", "wrapper", "tri_state", "error")}
+                keys = ("abi", "version", "wrapper", "tri_state", "error", "flag_queries")
+                cells[name]["python"] = {k: py.get(k) for k in keys}
     semantics(report, sdks, cells)
     upgrade = in_place(report, sdks["baseline"], sdks["candidate"], work, fixtures,
                        cells.get("baseline-host/candidate-lib"), "upgrade")
@@ -475,7 +483,8 @@ def command_run(args: argparse.Namespace) -> int:
         "candidate": {**descriptions["candidate"], "commit": args.candidate_commit},
         "baseline": {**descriptions["baseline"], "commit": args.baseline_commit},
         "cells": {name: {"exit": c["exit"], "checks": c["checks"], "failed": c["failed"],
-                         "abi": c["facts"].get("abi"), "python": c.get("python"), "probes": c["probes"]}
+                         "abi": c["facts"].get("abi"), "python": c.get("python"), "probes": c["probes"],
+                         "flag_queries": c["facts"].get("capabilities", {}).get("flag_queries", {})}
                   for name, c in cells.items()},
         "failures": report.failures, "review": report.review, "passed": len(report.passed),
     }

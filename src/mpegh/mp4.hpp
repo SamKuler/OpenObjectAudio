@@ -3,6 +3,7 @@
 
 #include "../container/coded_audio_track.hpp"
 
+#include <ooa/mpegh_earcon.hpp>
 #include <ooa/mpegh_stream.hpp>
 
 namespace ooa::mpegh {
@@ -32,12 +33,15 @@ struct Mp4File : mp4::AudioFile<Mp4Track, Mp4Summary> {
 
 // Read one track in coded order. Packet payloads borrow the current sample
 // until the next call. Stop on error, including a partial or malformed AU.
+// Call finish() after the final sample to close any pending earcon sequence.
 class SampleReader {
     std::vector<std::uint8_t> bytes_;
     MpeghStream stream_;
+    MpeghEarcons earcons_;
+    bool extract_earcons_;
 
 public:
-    SampleReader() = default;
+    explicit SampleReader(bool extract_earcons = false) : extract_earcons_(extract_earcons) {}
     SampleReader(const SampleReader&) = delete;
     SampleReader& operator=(const SampleReader&) = delete;
 
@@ -47,8 +51,12 @@ public:
         MpeghEvent event;
     };
     std::vector<Item> packets;
+    // At most one complete group on either side of the main frame. Earcon
+    // offsets refer to physical packet headers in the original file.
+    std::array<std::optional<MpeghEarconPcm>, 2> earcon_frames;
 
     [[nodiscard]] Mp4Result read_sample(const Mp4Sample& sample, const ReadAt& read, std::uint64_t offset);
+    [[nodiscard]] std::string_view finish() const noexcept { return earcons_.finish(); }
 };
 
 } // namespace ooa::mpegh

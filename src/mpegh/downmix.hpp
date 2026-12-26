@@ -18,6 +18,9 @@ struct BedSpeaker {
     int azimuth, elevation;
     SpeakerRole role;
     bool low_frequency() const noexcept { return role == SpeakerRole::lfe || role == SpeakerRole::lfe2; }
+    bool mirrors(const BedSpeaker& other) const noexcept {
+        return azimuth == -other.azimuth && elevation == other.elevation && low_frequency() == other.low_frequency();
+    }
     bool operator==(const BedSpeaker&) const = default;
 };
 

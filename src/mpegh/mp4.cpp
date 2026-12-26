@@ -82,6 +82,7 @@ Mp4File read_mp4(std::uint64_t size, const ReadAt& read) {
 Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read, std::uint64_t offset) {
     using Status = Mp4Result::Status;
     packets.clear();
+    earcon_frames = {};
     bytes_.resize(sample.size);
     if (!read(sample.offset, bytes_)) return {Status::read_error, sample.offset, "cannot read mhm1 sample"};
     bool config{}, frame{};
@@ -94,7 +95,9 @@ Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read,
         if (result.status != MhasStatus::packet_ready)
             return {Status::invalid_data, where, std::string(result.error)};
         const auto& packet = result.packet;
-        if (packet.label > 16) return {Status::unsupported, where, "non-main MHAS label in mhm1"};
+        const bool earcon = MpeghEarcons::handles(packet);
+        if (packet.label > 16 && !earcon)
+            return {Status::unsupported, where, "unsupported auxiliary MHAS packet in mhm1"};
         // ISO/IEC 23008-3, 20.6.1. Each sample closes exactly one frame.
         switch (packet.type) {
         case 1:
@@ -114,17 +117,25 @@ Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read,
         case 9: case 10:
             return {Status::invalid_data, where, "MHAS packet CRC in mhm1"};
         case 17:
-            if (frame) return {Status::invalid_data, where, "mhm1 truncation after frame"};
+            if (frame && !earcon) return {Status::invalid_data, where, "mhm1 truncation after frame"};
             break;
         }
         auto event = stream_.push(packet, offset + at);
         if (!event.error.empty()) return {Status::invalid_data, where, std::string(event.error)};
         if (packet.type == 2 && sample.sync && !event.independent)
             return {Status::invalid_data, where, "dependent frame in mhm1 sync sample"};
+        if (earcon || packet.type == 2) {
+            auto side = earcons_.push(packet, where, extract_earcons_);
+            if (!side.error.empty()) return {Status::invalid_data, where, std::string(side.error)};
+            if (side.pcm) earcon_frames[frame] = std::move(side.pcm);
+        }
         packets.push_back({offset + at, packet, std::move(event)});
         at += result.consumed_bytes;
     }
     if (!frame) return {Status::invalid_data, sample.offset, "missing frame in mhm1 sample"};
+    // Only complete earcon frames may continue a sequence in another sample.
+    if (const auto error = earcons_.finish_frame(); !error.empty())
+        return {Status::invalid_data, sample.offset + sample.size, std::string(error)};
     return {};
 }
 } // namespace ooa::mpegh

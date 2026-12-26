@@ -35,7 +35,7 @@ _LABELS = {"front_left": "L", "front_right": "R", "centre": "C",
            "top_side_left": "Tsl", "top_side_right": "Tsr", "top_centre": "TC",
            "top_rear_left": "Tbl", "top_rear_right": "Tbr", "top_rear_centre": "Tbc",
            "bottom_front_centre": "Bfc", "bottom_front_left": "Bfl", "bottom_front_right": "Bfr"}
-# CICP 13 carries LFE2 and LFE3 in the first and second OOA subwoofer slots.
+# CICP indices identify the two low-frequency roles even when LFE3 comes first.
 _LFE_LABELS = {(3, "lfe"): "LFE", (26, "lfe"): "LFE2", (36, "lfe2"): "LFE3"}
 _ROLES = {label: ROLES.index(name) for name, label in _LABELS.items()}
 _ROLES.update({label: ROLES.index(name) for (_, name), label in _LFE_LABELS.items()})
@@ -206,7 +206,7 @@ class MpeghBlock:
     """One outer AU with trimmed PCM and effective object updates, even after a full trim.
 
     cicp_speakers and speakers identify the leading bed channels by CICP index and name.
-    In CICP 13, LFE2 (26) and LFE3 (36) map to the scene roles lfe and lfe2.
+    In 22.2, LFE2 (26) and LFE3 (36) map to the scene roles lfe and lfe2.
     cicp_layout describes the output, including any selected bed downmix.
     It is zero for an unmixed explicit list, flexible bed or object-only AU. Object
     signals follow the bed in the interleaved PCM. In MAE mode, PCM already
@@ -416,8 +416,10 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     mode and clears the scene in MHAS mode. Add positions=True for MAE offsets
     on objects. A downmix_id selects matching preset conditions or falls back
     to the base conditions. The decoded signals keep their original layout.
-    With bed=True alone, a library supporting the 22.2 extension (ABI 1.111)
-    also delivers all 24 channels of a CICP 13 bed in their coded order.
+    With bed=True alone, the 22.2 extension (ABI 1.111) delivers all 24
+    channels of a CICP 13 bed. With can_decode_mpegh_bed_22_2_indexed()
+    (ABI 1.113), an explicit list of those indices keeps its declared order,
+    including mirrored pairs. Its cicp_layout is zero.
     With bed=True and mae=False, downmix_layout selects a coded passive
     matrix by target CICP layout (1..63, ABI 1.108). The target must have
     fewer channels than the source. Reset retains the target.
