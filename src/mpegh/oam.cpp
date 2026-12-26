@@ -97,9 +97,12 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
             const auto width = absolute ? 0 : read(bits, 3) + 2;
             for (unsigned f = 0; f < fields; ++f) {
                 if (next.fixed[f < spread ? f : spread]) {
-                    // Fixed nonzero values have differing interpretations
-                    // on absolute refresh. Preserve the known subset.
-                    if (absolute && q[f]) throw "unsupported MPEG-H fixed field refresh"sv;
+                    // Fraunhofer get_dframe and Ittiam impeghd_single_dyn_obj_md
+                    // reset fixed position and gain codes on this object only.
+                    // Their fixed spread histories diverge.
+                    if (!absolute) continue;
+                    if (f >= spread && q[f]) throw "unsupported MPEG-H fixed spread refresh"sv;
+                    q[f] = 0;
                 } else if (absolute) {
                     q[f] = absolute_value(bits, f);
                 } else if (read(bits, 1)) {

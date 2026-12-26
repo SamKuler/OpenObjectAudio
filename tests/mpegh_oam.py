@@ -209,13 +209,17 @@ class ObjectAudio(ObjectFile):
     def test_unsupported_properties(self):
         cfg = oam.config(step=N)
         self.decode(mhas(cfg, oam.au(0, align(oam.intra(oam.START, spread=1)))), reject=True)
-        # A fixed nonzero radius has no transmitted field in an absolute
-        # update. The supported profile requires an unambiguous radius.
+
+    def test_fixed_radius_refresh(self):
+        cfg = oam.config(step=N)
+        # The absolute update carries no radius. The gain immediately
+        # follows elevation and the two dry signals retain their spectra.
         first = oam.au(0, align(oam.intra(oam.START, fixed_radius=True)))
         unchanged = oam.au(1, align('00' '0' '0'))
         self.check(mhas(cfg, first, unchanged), oam.reference())
         absolute = '01' '0' '1' + oam.word(-40, 8) + oam.word(15, 6) + oam.word(-8, 7)
-        self.decode(mhas(cfg, first, oam.au(1, align(absolute))), reject=True)
+        self.check(mhas(cfg, first, oam.au(1, align(absolute))), oam.reference())
+        self.decode(mhas(cfg, first, oam.au(1, align(absolute)[:-1])), reject=True)
 
 
 if __name__ == '__main__':

@@ -735,6 +735,49 @@ class MpeghHost(unittest.TestCase):
                         self.check_object_mix(out, dry, i, bed, head, tail, pair)
                         clock += block.frames
 
+    def test_fixed_object_refresh(self):
+        self.require_objects()
+        # Both objects start at the same fixed position. An absolute
+        # update carries only object 1's gain, then a two-bit delta
+        # changes the gains by +1 and -1 after absent and empty payloads.
+        w = oam.word
+        position = ('1' '1' + w(14, 8) + '1' + w(-4, 6) + '1' + w(6, 4)
+                    + '00' + w(32, 7) + w(20, 7) + '1' + w(0, 7))
+        absolute = '01' '0' '1' + w(24, 7)
+        delta = '00' '1' '000' '1' '01' '1' '000' '1' '11'
+        before = ((14, -4, 6, 32), (14, -4, 6, 20))
+        after = (before[0], (0, 0, 0, 24))
+        changed = ((14, -4, 6, 33), (0, 0, 0, 23))
+
+        # New intra data fixes gain instead. Refreshing only object 0
+        # gives it gain code zero (-16 dB), followed by a turn on object 1.
+        gain = ('1' '00' + w(20, 8) + w(-20, 8) + '01' + w(0, 6)
+                + '01' + w(3, 4) + '1' + w(24, 7) + '1' + w(0, 7))
+        left = '01' '1' + w(12, 8) + w(4, 6) + w(5, 4) + '0'
+        turn = '00' '0' '1' '000' '1' '01' '00'
+        pair = ((20, 0, 3, 24), (-20, 0, 3, 24))
+        moved = ((12, 4, 5, 0), pair[1])
+        end = (moved[0], (-19, 0, 3, 24))
+        targets = (before, after, after, after, changed, pair, moved, end)
+        payloads = (align(position), align(absolute), None, b'', align(delta), align(gain), align(left), align(turn))
+        # Keep both spectral histories on the first refresh. HISTORY[9]
+        # repeats the same spectrum with both arithmetic contexts reset.
+        spectra = (0, 1) + (9,) * (len(payloads) - 2)
+        raw = [history_with_extension(i, oam.extension(md)) for i, md in zip(spectra, payloads)]
+        cfg = oam.config(sequence='P', step=N)
+        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg) as reader:
+            if library.abi < (1, 112):
+                with self.assertRaises(ooa.Error) as failed:
+                    list(reader.decode(raw[:2]))
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+                return
+            blocks = list(reader.decode(raw))
+        self.assertEqual(len(blocks), len(targets))
+        dry = reference([HISTORY[i][1] for i in spectra])
+        for i, block in enumerate(blocks):
+            self.check_reference(block, dry[i*N:(i+1)*N], (), objects=2)
+            self.check_object_updates(block, 0, (targets[max(i-1, 0)], targets[i]), (N,))
+
     def test_object_repeated_timeline(self):
         self.require_objects()
         if not oam.can_reuse_oam(library):
