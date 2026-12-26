@@ -338,7 +338,7 @@ struct LaneAccumulator : PowerSum<T> {
 
 template<class T = Pair>
 struct Folded51Sum : LaneAccumulator<T> {
-    static constexpr std::optional<PsrLayout> layout = std::nullopt;
+    static constexpr auto layout = std::nullopt;
 
     static RayHint seed(Ray<T> p) noexcept {
         return hull51.seed(Vector{p.x[0], p.y[0], std::abs(p.z[0])});
@@ -444,41 +444,55 @@ struct LaneSum : LaneAccumulator<T> {
 };
 #endif
 
+// Keep the unnormalized squares and their sum. Each visit still applies
+// its own weight in the original order of the quadrature.
+struct FixedRay {
+    // The virtual ring has at most seven outputs. An upper face uses
+    // at most two triangles, and the 5.1 fold has five output channels.
+    std::array<double, equator7.size()> squared{};
+    double norm{};
+    std::array<std::uint8_t, equator7.size()> planes{};
+    std::uint8_t count{};
+
+    FixedRay() = default;
+    FixedRay(std::optional<PsrLayout> target, Vector p) noexcept {
+        const auto store = [&](auto gains) {
+            for (unsigned k = 0; k < gains.size(); ++k) {
+                if (gains[k] == 0) continue;
+                squared[count] = gains[k] * gains[k];
+                norm += squared[count];
+                planes[count++] = static_cast<std::uint8_t>(pcm_plane(k));
+            }
+        };
+        if (target) pan(*target, p, store);
+        else store(psr_51_raw(p));
+    }
+
+    template<class T>
+    void add(PowerSum<T>& sum, double weight) const noexcept {
+        const double scale = weight / norm;
+        for (unsigned k = 0; k < count; ++k)
+            sum.power[planes[k]] += broadcast<T>(scale) * broadcast<T>(squared[k]);
+        sum.total += broadcast<T>(weight);
+    }
+};
+
 // Every cap wider than 300 degrees blends towards the same sphere.
-// Cache the unnormalized squared gains, preserving the original order
-// of both normalization and accumulation for each individual ray.
 struct Sphere {
-    struct Node {
-        std::array<double, 11> squared{};
-        double norm{};
-    };
     std::optional<PsrLayout> layout;
-    std::array<Node, (360 / ring_degrees) * bearings.size()> nodes{};
+    std::array<FixedRay, (360 / ring_degrees) * bearings.size()> nodes{};
 
     explicit Sphere(std::optional<PsrLayout> target) noexcept : layout(target) {
         unsigned i = 0;
         CapGrid(90., 360).samples(0., 1., {}, [&](Vector p, double, RayHint*) {
-            auto& node = nodes[i++];
-            const auto store = [&](auto gains) {
-                for (unsigned k = 0; k < gains.size(); ++k) {
-                    node.squared[k] = gains[k] * gains[k];
-                    node.norm += node.squared[k];
-                }
-            };
-            if (target) pan(*target, p, store);
-            else store(psr_51_raw(p));
+            nodes[i++] = FixedRay(target, p);
         });
     }
 
     template<class T>
     void add(PowerSum<T>& sum, double full) const noexcept {
         const double weight = full * (ring_degrees / 360.) / bearings.size();
-        for (const auto& node : nodes) {
-            const double scale = weight / node.norm;
-            for (unsigned k = 0; k < node.squared.size(); ++k)
-                sum.power[pcm_plane(k)] += broadcast<T>(scale) * broadcast<T>(node.squared[k]);
-            sum.total += broadcast<T>(weight);
-        }
+        for (const auto& node : nodes) node.add(sum, weight);
     }
 };
 
@@ -560,10 +574,10 @@ struct MeridianGrid {
         });
     }
 
-    RayHint* samples(T az, double weight, RayHint* hint, auto visit) const noexcept {
+    RayHint* samples(T az, double weight, RayHint* hint, unsigned limit, auto visit) const noexcept {
         // Extending the meridian through a pole rotates the azimuth by 180°.
         const auto [s, c] = trig(az);
-        for (unsigned i = 0; i < count; ++i) {
+        for (unsigned i = 0; i < limit; ++i) {
             const auto [z, radius] = rows[i].angle;
             OOA_PSR_INLINE_CALL visit(Ray<T>{radius * c, radius * s, z}, broadcast<T>(weight * rows[i].weight),
                                  hint ? hint++ : nullptr);
@@ -572,19 +586,57 @@ struct MeridianGrid {
     }
 };
 
+#ifdef OOA_PSR_PAIRED
+// For each axis wider than 330°, spread_axis appends a fixed turn with
+// equal cell lengths. Their intersections depend only on the layout.
+// Store one half-turn of longitude because the other half is reflected.
+inline constexpr unsigned fixed_rows = 360 / cell_degrees;
+template<auto Layout>
+inline const auto& fixed_meridians() {
+    static const auto columns = [] {
+        std::array<std::array<FixedRay, fixed_rows>, fixed_rows / 2> result{};
+        unsigned column = 0;
+        spread_axis(0., 360., true, [&](double a, double, bool) {
+            const auto [s, c] = trig(a);
+            unsigned row = 0;
+            spread_axis(0., 360., false, [&](double e, double, bool) {
+                const auto [z, radius] = trig(e);
+                result[column][row++] = FixedRay(Layout, {radius * c, radius * s, z});
+            });
+            ++column;
+        });
+        return result;
+    }();
+    return columns;
+}
+#endif
+
 // The fixed grid needs only one half turn. Reflection exchanges each
 // left/right pair and preserves the cap bearings, including at the poles.
 template<class T, class Sum>
 inline void sweep_grid(T az, T el, PointSpread spread, double aperture, double full, GridStart start,
                        bool reuse, Sum& sum, Sum& half, auto accumulate) noexcept {
     const auto sweep = [&]<class Grid>(const Grid& grid) {
+        [[maybe_unused]] unsigned column = 0;
         spread_axis(az, spread.first, true, [&](T longitude, double weight, bool reflect) {
             if (reflect && reuse) return;
             const auto visit = accumulate(reflect ? half : sum);
             if constexpr (std::is_same_v<Grid, CapGrid<T>>)
                 start.hints = grid.template samples<Sum>(longitude, (1 - full) * weight, start, visit);
-            else
-                start.hints = grid.samples(longitude, weight, start.hints, visit);
+            else {
+#ifdef OOA_PSR_PAIRED
+                if constexpr (!std::is_same_v<T, double>) {
+                    const bool fixed = reflect && spread.second > 330;
+                    const auto limit = fixed ? grid.count - fixed_rows : grid.count;
+                    start.hints = grid.samples(longitude, weight, start.hints, limit, visit);
+                    if (!fixed) return;
+                    const double share = weight * grid.rows[limit].weight;
+                    for (const auto& ray : fixed_meridians<Sum::layout>()[column++]) ray.add(half, share);
+                    start.hints += fixed_rows;
+                } else
+#endif
+                    start.hints = grid.samples(longitude, weight, start.hints, grid.count, visit);
+            }
         });
     };
     if (aperture > 0) sweep(CapGrid(el, aperture));

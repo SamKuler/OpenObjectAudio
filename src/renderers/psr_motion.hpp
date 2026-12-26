@@ -229,24 +229,56 @@ class Motion {
             // sample of every run so the output can still be read by time.
             constexpr unsigned group_size = 4; // One quad or two pairs.
             std::array<Entry*, capacity> order;
-            std::array<unsigned, capacity + 1> cuts;
-            unsigned active = 0, groups = 0;
+            unsigned active = 0;
             for (unsigned base = 0; base < path.count; base += frames) {
                 auto* entries = path.entries + base;
-                const auto first = active;
                 for (unsigned j = 0; j < frames; ++j)
                     if (!j || entries[j].key != entries[j - 1].key) order[active++] = entries + j;
+            }
+
+            // Short stepped paths can revisit the same direction on several
+            // tracks. Resolve hits while all caches are idle. Limit the scan
+            // to one slice per worker and skip it for continuous motion.
+            constexpr auto scan_limit = std::tuple_size_v<decltype(workers)> * slice_size;
+            struct Copy { Entry* to; const Entry* from; };
+            std::array<Copy, scan_limit> copies;
+            unsigned repeated = 0, pending = active;
+            if (active < path.count && active <= scan_limit) {
+                pending = 0;
+                for (auto* head : std::span(order).first(active)) {
+                    const auto queued = std::span(order).first(pending);
+                    const auto match = std::ranges::find(queued, head->key, &Entry::key);
+                    if (match != queued.end()) {
+                        copies[repeated++] = {head, *match};
+                        continue;
+                    }
+                    const PsrExtentPower* hit = nullptr;
+                    for (const auto& cache : workers)
+                        if ((hit = cache.find(head->key))) break;
+                    if (hit) head->power = *hit;
+                    else order[pending++] = head;
+                }
+            }
+
+            // Compaction preserves sample order. Keep partial quads within
+            // their own path, including when an entire track was cached.
+            std::array<std::uint16_t, capacity + 1> cuts;
+            unsigned groups = 0;
+            for (unsigned first = 0, base = 0; base < path.count; base += frames) {
+                auto end = first;
+                while (end < pending && order[end] < path.entries + base + frames) ++end;
 #ifdef OOA_PSR_QUAD
-                auto track = std::span(order).subspan(first, active - first);
+                auto track = std::span(order).subspan(first, end - first);
                 for (; track.size() >= 8; track = track.subspan(8)) regroup(track.first<8>());
 #endif
-                // Each path starts a new group even after a partial quad.
-                for (auto j = first; j < active; j += group_size) cuts[groups++] = j;
+                for (auto j = first; j < end; j += group_size) cuts[groups++] = j;
+                first = end;
             }
-            cuts[groups] = active;
-            // Only the worker-thread renderer enters this synchronous loop.
+            cuts[groups] = pending;
+            // Keep the original parallelism up to one worker per remaining group.
             const auto limit = tracks > 1 ? workers.size() : single_path_workers;
-            const auto slices = std::min({limit, lanes(), std::size_t(std::max(1u, active / slice_size))});
+            const auto work = std::min(groups, active / slice_size);
+            const auto slices = std::min({limit, lanes(), std::size_t(std::max(1u, work))});
             const auto boundary = [&](std::size_t i) { return groups * i / slices; };
             const auto solve = [&](Cache& cache, std::size_t group) {
                 const auto end = cuts[group + 1];
@@ -277,7 +309,8 @@ class Motion {
                 }
             };
             if (slices > 1) spread(slices, run);
-            else run(0);
+            else if (groups) run(0);
+            for (auto [to, from] : std::span(copies).first(repeated)) to->power = from->power;
             // Fill held samples in time order only after all run heads are ready.
             if (active < path.count) {
                 for (unsigned base = 0; base < path.count; base += frames) {

@@ -424,6 +424,11 @@ void grouped_motion(Layout layout) {
             }
         }
     };
+    // Enter and leave the fixed rectangle rows independently on each
+    // axis. Reuse the same scratch while changing their relative weight.
+    for (double width : {330., std::nextafter(330., 360.), 343.125, 360.})
+        for (double height : {360., 339.25, std::nextafter(330., 360.), 330.})
+            compare(Pair{13., 13.125}, Pair{-17., -16.875}, width, height);
 #ifdef OOA_PSR_QUAD
     // The first two centres stay level while the remaining centres
     // cross the equator. Only a common latitude can reuse a half-grid.

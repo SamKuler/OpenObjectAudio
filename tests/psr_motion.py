@@ -73,6 +73,23 @@ def paused(scene):
                    elements=tuple(replace(e, gain_smoothing=.93) for e in scene.elements))
 
 
+def stepped(scene):
+    """Revisit shared directions with different gains, then move one of them."""
+    begin, n = scene.start_sample, scene.sample_count
+    points = [u.first.position for u in scene.updates]
+    if begin == 2 * n:
+        points[-1] = scene.updates[-1].last.position
+    updates = []
+    for i, path in enumerate(scene.updates):
+        for j in range(8):
+            t = begin + j * n // 8
+            p = replace(path.first, position=points[(i + j % 2) % len(points)], gain=(i + j + 1) / 12)
+            updates.append(replace(path, begin_sample=t, end_sample=t, first=p, last=p,
+                                   activation="update" if j else "initial"))
+    return replace(scene, updates=tuple(updates),
+                   elements=tuple(replace(e, gain_smoothing=.93) for e in scene.elements))
+
+
 def uneven(scene):
     """Rotate the longest excursion across tracks with partial final quads."""
     start, n = scene.start_sample, scene.sample_count
@@ -85,9 +102,9 @@ def check_mix(lib, layout, case):
     # Compare every sample to a sum of independently rendered stems. Keep
     # a separate renderer for each stem so their gain histories stay live.
     panner = "psr-5.1" if layout == "5.1" else "psr-auto"
-    cfg = SimpleNamespace(frames=64 if case == "uneven" else 129, blocks=3)
+    cfg = SimpleNamespace(frames=64 if case in ("uneven", "stepped") else 129, blocks=3)
     variants = {"controlled": ("four-interleaved", controlled), "paused": ("four-different", paused),
-                "uneven": ("four-different", uneven)}
+                "uneven": ("four-different", uneven), "stepped": ("four-different", stepped)}
     base, transform = variants.get(case, (case, None))
     with ExitStack() as stack:
         def renderer():
@@ -227,7 +244,7 @@ def verify(lib):
         checks += 1
     print(f"{checks} PSR motion comparisons, {samples} identical channel samples")
     errors = [check_mix(lib, layout, case) for layout in psr.CHANNELS
-              for case in (*psr.MULTI, "controlled", "paused", "uneven")]
+              for case in (*psr.MULTI, "controlled", "paused", "uneven", "stepped")]
     print(f"{len(errors)} independent stem comparisons, maximum absolute mix error {max(errors):.9g}")
     check_retry(lib, "four-interleaved", 257)
     # A partially collected short window must leave no stale powers
