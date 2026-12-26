@@ -2124,10 +2124,83 @@ void receiver_coarse_media_clock() {
     CHECK(used.pcm_start == 8009 && used.realigned && used.pcm_skip == 0);
 }
 
+void receiver_clock_span() {
+    // Two recordings of the same programme carry its metadata on separate
+    // 90 kHz clocks at -50 and +50 ppm. Calibrate for two seconds, then join
+    // six hours after the first reading, just before a 32-bit wire wrap.
+    constexpr auto tracks =
+        R"(<transportTrackFormat transportID="TP_0001"><audioTrack trackID="1">)"
+        R"(<audioTrackUIDRef>ATU_00000002</audioTrackUIDRef></audioTrack></transportTrackFormat>)"
+        R"(<transportTrackFormat transportID="TP_0002"><audioTrack trackID="1">)"
+        R"(<audioTrackUIDRef>ATU_00000001</audioTrackUIDRef></audioTrack></transportTrackFormat>)";
+    constexpr unsigned n = 10;
+    for (const auto hz : {44'100u, 192'000u}) {
+        const auto count = hz / 50;
+        const auto capture = [&](std::int64_t ticks, std::int64_t origin, std::int64_t offset, unsigned gap) {
+            constexpr auto elapsed = 6 * 3600LL;
+            const AdmSerialClockPoint first{origin - elapsed * ticks / 2, offset - elapsed * hz};
+            auto receiver = AdmSerialReceiver::create_with_clock_span(
+                {.sample_rate = hz, .sequence_bits = 8}, first, {first.timestamp + ticks, first.pcm_sample + 2 * hz});
+            const auto position = [gap](unsigned k) { return k + (k >= 8 ? gap : 0); };
+            const auto timestamp = [&](unsigned k) { return origin + (position(k) * ticks + 50) / 100; };
+            for (unsigned k = 0; k < n; ++k) {
+                if (k == 1) continue; // Wire sequence 255 is missing.
+                const auto stamp = static_cast<std::uint32_t>(timestamp(k));
+                const auto text = edit(full(k), transport, tracks);
+                CHECK(receiver->receive({254 + k, stamp, k, true, true, text}).empty());
+            }
+            const auto events = receiver->finish();
+            CHECK(events.size() == n && events[1].kind == AdmSerialDeliveryKind::lost && events[1].count == 1);
+            for (unsigned k = 0; k < n; ++k) {
+                if (k == 1) continue;
+                const auto& d = events[k];
+                CHECK(d.kind == AdmSerialDeliveryKind::document && d.counter == k + 1);
+                CHECK(d.timestamp == timestamp(k) && d.realigned == (k == 8 && gap));
+                CHECK(d.pcm_start == offset + position(k) * count && d.pcm_count == count);
+                if (k) CHECK(d.pcm_skip == (k == 2 ? count : k == 8 ? gap * count : 0));
+            }
+            return events;
+        };
+        // Only the second recording contains an extra 40 ms before frame 9.
+        const auto a = capture(179'991, (std::int64_t{1} << 54) - 1201, -117, 0);
+        const auto b = capture(180'009, -3051, 207, 2);
+
+        auto serial = AdmSerialReader::create({.sample_rate = hz, .transports = {{"TP_0001", 1}, {"TP_0002", 1}}});
+        std::vector<float> left(n * count), right(n * count);
+        for (unsigned i = 0; i < n * count; ++i) {
+            left[i] = static_cast<float>(i + 1) / 65536;
+            right[i] = -left[i];
+        }
+        auto delayed = right;
+        delayed.insert(delayed.begin() + 8 * count, 2 * count, 0.0f);
+        for (unsigned k = 0; k < n; ++k) {
+            if (k == 1) continue;
+            const auto h = serial->push(a[k].document);
+            CHECK(h.status == (k == 2 ? AdmSerialStatus::resynchronised : AdmSerialStatus::presented));
+            CHECK(h.header.start_sample == k * count);
+            const AdmTransportPcm inputs[]{
+                {"TP_0002", delayed.data() + (b[k].pcm_start - 207), h.header.start_sample, h.epoch, hz, 1, count},
+                {"TP_0001", left.data() + (a[k].pcm_start + 117), h.header.start_sample, h.epoch, hz, 1, count}};
+            const auto scene = serial->read_multi(inputs, count);
+            CHECK(scene && scene->data().info.sample_count == count && scene->data().info.start_sample == k * count);
+            const auto* one = scene->plane(serial->metadata()->elements.at(0).signal);
+            const auto* two = scene->plane(serial->metadata()->elements.at(1).signal);
+            const auto start = k * count;
+            CHECK(one && std::equal(one->samples.begin(), one->samples.end(),
+                                    right.begin() + start, right.begin() + start + count));
+            CHECK(two && std::equal(two->samples.begin(), two->samples.end(),
+                                    left.begin() + start, left.begin() + start + count));
+        }
+    }
+}
+
 void receiver_media_boundaries() {
     AdmSerialReceiverOptions options{.sample_rate = rate, .timestamp_bits = 64};
     REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
             [&] { (void)AdmSerialReceiver::create_with_clock(options, {}); });
+    for (const AdmSerialClockPoint end : {AdmSerialClockPoint{0, 1}, {1, 0}, {-1, 1}, {1, -1}})
+        REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
+                [&] { (void)AdmSerialReceiver::create_with_clock_span(options, {}, end); });
     const auto first = frame(full(0)), second = frame(full(1));
     // Both timestamps are half a sample behind. A change of sign around
     // the anchor must not insert a one-sample gap into continuous PCM.
@@ -2148,6 +2221,16 @@ void receiver_media_boundaries() {
     const auto delivered = gap->finish();
     CHECK(delivered.size() == 3 && delivered[0].pcm_start == low && delivered[1].drop == AdmSerialDropReason::invalid);
     CHECK(delivered[2].document == second && delivered[2].pcm_start == low + frame_samples && delivered[2].pcm_skip == 0);
+
+    // Nearly full int64 spans put the two readings on opposite sides of
+    // a half-sample boundary. Their rounded starts are exactly 960 apart.
+    constexpr auto high = std::numeric_limits<std::int64_t>::max();
+    auto wide = AdmSerialReceiver::create_with_clock_span(options, {low, low}, {high, high - 3});
+    CHECK(wide->receive({1, UINT64_MAX, 0, true, true, first}).empty());
+    CHECK(wide->receive({2, 960, 0, true, true, second}).empty());
+    const auto rounded = wide->finish();
+    CHECK(rounded.size() == 2 && rounded[0].pcm_start == -2 && rounded[1].pcm_start == 958);
+    CHECK(rounded[1].pcm_skip == 0 && !rounded[1].realigned);
 }
 
 void receiver_alignment() {
@@ -2367,6 +2450,7 @@ int main() {
         receiver_counter_edges();
         receiver_media_clock();
         receiver_coarse_media_clock();
+        receiver_clock_span();
         receiver_media_boundaries();
         receiver_alignment();
         receiver_resume_divided_clock();

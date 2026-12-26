@@ -2,7 +2,6 @@
 #include "ooa/adm_serial.hpp"
 
 #include "serial_header.hpp"
-#include "../container/sample_time.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -13,7 +12,9 @@ namespace ooa {
 namespace {
 
 using namespace adm_detail;
-using Wide = boost::multiprecision::int128_t;
+// Deltas of signed clock readings need 65 bits before multiplication
+// by a measured span. A predicted PCM offset can be wider still.
+using Wide = boost::multiprecision::int256_t;
 
 [[noreturn]] void misuse(const char* message) {
     throw AdmReaderError({AdmErrorKind::invalid_argument, AdmStage::reader, message, {}, {}, {}, {}, {}});
@@ -32,18 +33,18 @@ std::int64_t distance(std::uint64_t value, std::uint64_t base, std::uint32_t bit
     return d >= half ? static_cast<std::int64_t>(d) - static_cast<std::int64_t>(m) - 1 : static_cast<std::int64_t>(d);
 }
 
-// A difference of two int64_t readings can span 65 signed bits. Keep
-// whole seconds wide and round the positive subsecond part so a tie goes
-// to the later instant on both sides of the anchor.
-Wide rescale_delta(const Wide& ticks, std::uint32_t from, std::uint32_t to) {
-    Wide seconds = ticks / from;
-    auto rest = (ticks % from).convert_to<std::int64_t>();
-    if (rest < 0) {
-        --seconds;
-        rest += from;
-    }
-    return seconds * to + time::rescale(rest, to, from, time::Round::nearest);
+// Round to nearest, with ties going later on either side of the anchor.
+// Integer division truncates toward zero, so implement floor for negatives.
+Wide rescale_delta(const Wide& delta, const Wide& from, const Wide& to) {
+    Wide numerator = delta * to + from / 2;
+    if (numerator < 0) numerator -= from - 1;
+    return numerator / from;
 }
+
+struct MediaClock {
+    AdmSerialClockPoint origin;
+    Wide ticks, samples;
+};
 
 // Whole samples at rate, if the time is on the sample grid and in range.
 std::optional<std::int64_t> samples(const ExactSeconds& seconds, std::uint32_t rate) {
@@ -72,7 +73,7 @@ struct Assembly {
 
 struct AdmSerialReceiver::Impl {
     AdmSerialReceiverOptions options;
-    std::optional<AdmSerialMediaClock> media_clock;
+    std::optional<MediaClock> media_clock;
     XmlLimits xml_limits;
     std::uint64_t timeout;
     std::size_t max_bytes;
@@ -130,15 +131,15 @@ struct AdmSerialReceiver::Impl {
 
     Wide media_ticks(const Wide& pcm) const {
         if (!media_clock) return pcm;
-        return media_clock->timestamp + rescale_delta(pcm - media_clock->pcm_sample,
-                                                       options.sample_rate, media_clock->ticks_per_second);
+        const auto& clock = *media_clock;
+        return clock.origin.timestamp + rescale_delta(pcm - clock.origin.pcm_sample, clock.samples, clock.ticks);
     }
 
     std::optional<std::int64_t> unwrap_time(std::uint64_t raw) const {
         if (!last && !media_clock) return static_cast<std::int64_t>(raw);
         // A frame can last more than half a counter cycle. Unwrap the
         // gap from the known PCM end projected into transport ticks.
-        Wide expected = last ? last->timestamp : media_clock->timestamp;
+        Wide expected = last ? last->timestamp : media_clock->origin.timestamp;
         if (pcm_end) expected = media_ticks(*pcm_end);
         const Wide cycle = Wide{1} << options.timestamp_bits;
         Wide wire_time = expected % cycle;
@@ -194,12 +195,12 @@ struct AdmSerialReceiver::Impl {
         }
         Wide pcm = d.timestamp;
         if (media_clock) {
-            pcm = media_clock->pcm_sample + rescale_delta(pcm - media_clock->timestamp,
-                                                          media_clock->ticks_per_second, options.sample_rate);
+            const auto& clock = *media_clock;
+            pcm = clock.origin.pcm_sample + rescale_delta(pcm - clock.origin.timestamp, clock.ticks, clock.samples);
             // Several PCM samples can share one coarse tick. Preserve the
             // flow's exact sample offset only when it predicts this tick
             // and the sample has not already been consumed.
-            if (media_clock->ticks_per_second < options.sample_rate && last && last->flow == h.flow_id) {
+            if (clock.ticks < clock.samples && last && last->flow == h.flow_id) {
                 const Wide aligned = last->offset + *start;
                 if ((!pcm_end || aligned >= *pcm_end) && media_ticks(aligned) == d.timestamp) pcm = aligned;
             }
@@ -363,7 +364,18 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock(
     AdmSerialReceiverOptions options, AdmSerialMediaClock clock) {
     if (!clock.ticks_per_second) misuse("S-ADM media clock requires a positive tick rate");
     auto receiver = create(std::move(options));
-    receiver->impl_->media_clock = clock;
+    receiver->impl_->media_clock = MediaClock{{clock.timestamp, clock.pcm_sample},
+                                             clock.ticks_per_second, receiver->impl_->options.sample_rate};
+    return receiver;
+}
+
+std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_span(
+    AdmSerialReceiverOptions options, AdmSerialClockPoint first, AdmSerialClockPoint last) {
+    if (first.timestamp >= last.timestamp || first.pcm_sample >= last.pcm_sample)
+        misuse("S-ADM media and PCM clocks must both advance between readings");
+    auto receiver = create(std::move(options));
+    receiver->impl_->media_clock = MediaClock{first, Wide{last.timestamp} - first.timestamp,
+                                             Wide{last.pcm_sample} - first.pcm_sample};
     return receiver;
 }
 

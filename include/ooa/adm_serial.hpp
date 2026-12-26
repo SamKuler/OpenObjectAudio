@@ -221,6 +221,13 @@ struct AdmSerialMediaClock {
     std::int64_t pcm_sample{};
 };
 
+// Simultaneous readings for a measured clock span. Both readings are
+// unwrapped, even when the media timestamp wraps between observations.
+struct AdmSerialClockPoint {
+    std::int64_t timestamp{};
+    std::int64_t pcm_sample{};
+};
+
 enum class AdmSerialDeliveryKind {
     document,  // Push to AdmSerialReader, then read pcm_count samples from pcm_start.
     lost,      // Sequence numbers given up.
@@ -289,6 +296,12 @@ public:
     // No drift estimation or PCM resampling.
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock(
         AdmSerialReceiverOptions options, AdmSerialMediaClock clock);
+    // Use (last.pcm_sample - first.pcm_sample) / (last.timestamp - first.timestamp)
+    // as the samples-per-tick ratio, including outside the measured span.
+    // Both clocks must advance. Anchor the first document within half a
+    // timestamp cycle of first. Rounding and coarse ticks follow create_with_clock.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock_span(
+        AdmSerialReceiverOptions options, AdmSerialClockPoint first, AdmSerialClockPoint last);
     OOA_CPP_PUBLIC ~AdmSerialReceiver() noexcept;
     AdmSerialReceiver(const AdmSerialReceiver&) = delete;
     AdmSerialReceiver& operator=(const AdmSerialReceiver&) = delete;

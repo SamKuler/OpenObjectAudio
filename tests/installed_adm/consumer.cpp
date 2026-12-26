@@ -250,6 +250,14 @@ void check_serial() {
     const auto parts = timed->finish();
     check(parts.size() == 2 && parts[0].pcm_start == 9 && parts[0].pcm_count == 0 &&
           parts[1].pcm_start == 9 && parts[1].pcm_count == 2, "incorrect independent media clock");
+    // A minute of measured ticks at -50 ppm. After an hour the nominal
+    // clock would place the same frame 8640 samples early.
+    auto measured = ooa::AdmSerialReceiver::create_with_clock_span(
+        receive_options, {90'000, 7}, {5'489'730, 2'880'007});
+    check(measured->receive({1, 90'004 + 60 * 5'399'730, 0, true, true, xml}).empty(), "premature full frame");
+    const auto hour = measured->finish();
+    check(hour.size() == 1 && hour[0].pcm_start == 172'800'009 && hour[0].pcm_count == 2,
+          "incorrect measured media clock");
     const auto part = serial->push(parts[0].document);
     check(part.status == ooa::AdmSerialStatus::partial && serial->remaining() == 0 && part.header.chunk == 1u,
           "incorrect divided S-ADM chunk");
