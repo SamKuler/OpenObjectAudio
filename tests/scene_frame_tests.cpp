@@ -264,6 +264,14 @@ void timing() {
           "last positive sample before origin");
     check(sample_physical({lo,hi,{{-1,0,0},1},{{1,0,0},1}}, 0).position.x == std::ldexp(1.,-64),
           "odd full-width interval preserves one-sample numerator at its midpoint");
+    // A crossing and a gain fade use the same weights, even when
+    // multiplying the endpoints directly would overflow.
+    for (double v : {2 * std::numeric_limits<double>::denorm_min(), 0x1p-126, 1.0,
+                     double(std::numeric_limits<float>::max()), std::numeric_limits<double>::max()}) {
+        const auto mid = sample_physical({0,8,{{v,-v,0},0},{{-v,v,v},v}}, 4);
+        check(mid.position.x == 0 && mid.position.y == 0 && mid.position.z == v * .5 && mid.gain == v * .5,
+              "physical midpoint preserves cancellation and amplitude across exponents");
+    }
 }
 
 void fractional_timing() {

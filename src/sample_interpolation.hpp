@@ -19,11 +19,17 @@ inline ObjectState interpolate_physical(const ObjectState& first, const ObjectSt
     const auto duration = static_cast<double>(first_weight + last_weight);
     auto interpolate = [&](double a, double b) {
         if (a == b) return a;
-        // Normalize by a power of two to keep weighted products finite,
-        // including subnormal coordinates and positions near DBL_MAX.
-        const int exponent = std::ilogb(std::max(std::abs(a), std::abs(b)));
-        const auto x = std::scalbn(a, -exponent);
-        const auto y = std::scalbn(b, -exponent);
+        // Scaling by a power of two leaves the rounded result unchanged
+        // while all intermediates are normal. The normal float exponent
+        // range fits in double even with 64-bit weights and their residuals.
+        const auto in_range = [](double value) {
+            return value == 0. || (std::abs(value) >= std::numeric_limits<float>::min() &&
+                                   std::abs(value) <= std::numeric_limits<float>::max());
+        };
+        const bool scale = !in_range(a) || !in_range(b);
+        const int exponent = scale ? std::ilogb(std::max(std::abs(a), std::abs(b))) : 0;
+        const auto x = scale ? std::scalbn(a, -exponent) : a;
+        const auto y = scale ? std::scalbn(b, -exponent) : b;
         double sum;
         constexpr auto exact_limit = std::uint64_t{1} << std::numeric_limits<double>::digits;
         if (first_weight <= exact_limit && last_weight <= exact_limit) {
@@ -65,7 +71,7 @@ inline ObjectState interpolate_physical(const ObjectState& first, const ObjectSt
             sum = 0;
             for (std::size_t i = 0; i < used; ++i) sum += partials[i];
         }
-        const auto value = std::scalbn(sum / duration, exponent);
+        const auto value = scale ? std::scalbn(sum / duration, exponent) : sum / duration;
         return std::clamp(value, std::min(a, b), std::max(a, b));
     };
     return {{interpolate(first.position.x, last.position.x), interpolate(first.position.y, last.position.y),
