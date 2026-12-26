@@ -65,7 +65,7 @@ TrueHD 输入的 `--wasapi-format` 和 Windows `--check` 接受末尾参数 `--m
 build/ooa hdmi --wasapi-format truehd.iec 96000 0x63f --mat-version 2.0
 ```
 
-`requested.mat_version` 只标记请求的驱动描述符。`input.format` 始终为 `truehd`，原始 IEC 文件保持原样。
+`requested.mat_version` 只标记请求的驱动描述符。`input.format` 始终为 `truehd`，原始 IEC 文件保持原样。Windows C++ 宿主也可用 [`Output::probe`](wasapi.md#按队首周期查询端点) 直接从预装队列查询指定端点的独占格式和最短周期。
 
 Windows 的 `ooa hdmi --check room.iec 48000 0x37` 使用同一描述符，逐个查询活动播放端点的 [WASAPI 独占格式支持](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported)。`endpoints` 记录端点 ID、名称、外形类别和 HRESULT。`is_format_supported` 为 `true` 或 `false` 时表示驱动给出确定答复。查询失败时该值为 `null`，`error_at` 标出步骤，进程返回 1。驱动接受描述符后，接收端对实际节目的解码能力仍须另验。
 

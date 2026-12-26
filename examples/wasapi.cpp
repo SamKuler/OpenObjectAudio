@@ -9,6 +9,21 @@
 
 using ooa::wasapi::Output;
 
+struct TruehdFormats {
+    Output::Probe mat_1_0, mat_2_0, mat_2_1;
+};
+
+// In a COM-initialized settings worker, display each driver's answer
+// independently. Only the MAT 1.0 result applies to send_iec61937.
+TruehdFormats query_truehd_versions(const wchar_t* endpoint_id, ooa_transport* queue,
+                                     Output::Settings settings) {
+    Output output;
+    using enum Output::Subformat;
+    return {output.probe(endpoint_id, queue, settings, mat_1_0),
+            output.probe(endpoint_id, queue, settings, mat_2_0),
+            output.probe(endpoint_id, queue, settings, mat_2_1)};
+}
+
 Output::Status send_iec61937(const wchar_t* endpoint_id, ooa_transport* queue,
                              Output::Settings settings, const std::atomic_bool& cancel) {
     if (cancel.load()) return {};

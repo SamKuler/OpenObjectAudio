@@ -32,10 +32,27 @@ public:
         std::uint64_t clock_frequency{}, clock_position{}, qpc_100ns{};
     };
 
+    // standard uses the exact descriptor that start() requests. The other
+    // choices query driver capabilities only and never select a wire format.
+    enum class Subformat { standard, ddplus_atmos, mat_1_0, mat_2_0, mat_2_1 };
+
+    struct Probe {
+        enum class Result { unavailable, busy, invalid_source, invalid_request, unsupported, supported };
+        Result result{};
+        std::int32_t hresult{}; // With supported, a failure refers to GetDevicePeriod.
+        std::int64_t minimum_period_100ns{}; // Available on supported with hresult == 0.
+    };
+
     Output();
     ~Output();
     Output(const Output&) = delete;
     Output& operator=(const Output&) = delete;
+
+    // Query a selected endpoint from a fresh, preloaded queue. Neither
+    // initializes an audio stream nor consumes data. Buffer sizing and
+    // total_frames apply at start only. A running Output returns busy.
+    [[nodiscard]] Probe probe(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings,
+                              Subformat format = Subformat::standard);
 
     // Preload a fresh transport 1.5 queue with enough data for one buffer.
     // Negotiation only peeks. Prefill consumes data even if Start fails.

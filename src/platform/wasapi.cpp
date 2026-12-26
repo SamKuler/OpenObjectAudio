@@ -119,6 +119,11 @@ struct Output::Run {
 Output::Output() : run_(std::make_unique<Run>()) {}
 Output::~Output() = default;
 
+Output::Probe Output::probe(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings,
+                            Subformat format) {
+    return run_->session.probe(endpoint_id, queue, settings, format);
+}
+
 Output::Status Output::start(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings) {
     return run_->session.start(endpoint_id, queue, settings);
 }

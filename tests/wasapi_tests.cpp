@@ -228,6 +228,89 @@ void carriers() {
     CHECK(device.opens == 1);
 }
 
+void probe_formats() {
+    using enum Output::Subformat;
+    using enum Output::Probe::Result;
+    struct Selected : Endpoint {
+        bool opened{};
+        int period_error{};
+        unsigned queries{};
+        int open(const wchar_t* name, const std::array<std::uint8_t, 52>& format) {
+            CHECK(!opened);
+            opened = true;
+            return Endpoint::open(name, format);
+        }
+        int minimum_period(std::int64_t& value) {
+            ++queries;
+            Endpoint::minimum_period(value);
+            return period_error;
+        }
+        int close(bool started) {
+            opened = false;
+            return Endpoint::close(started);
+        }
+    } device;
+    Session session(device);
+    Source mat(OOA_TRANSPORT_TRUEHD_MAT);
+    CHECK(session.probe(L"id", mat.queue, stereo).result == invalid_source);
+    for (const auto& unit : hdmi_fixture::mat_units()) mat.push(unit);
+    mat.finish();
+    CHECK(session.probe(L"id", mat.queue, stereo, ddplus_atmos).result == invalid_request);
+    CHECK(session.probe(L"id", mat.queue, {44100, 3}, mat_2_1).result == invalid_request);
+    CHECK(!device.opens);
+
+    // The endpoint accepts 2.1, rejects 1.0 and loses timing on 2.0.
+    // None of these answers implies another version's acceptance.
+    device.open_error = Endpoint::unsupported;
+    auto result = session.probe(L"id", mat.queue, stereo, mat_1_0);
+    CHECK(result.result == unsupported && result.hresult == Endpoint::unsupported);
+    CHECK(!device.opened && !device.queries && !result.minimum_period_100ns);
+    const auto baseline = device.descriptor;
+    CHECK(ooa::iec::word(baseline, 24) == 0x0c);
+    device.open_error = 0;
+    device.period_error = Endpoint::disconnected;
+    result = session.probe(L"id", mat.queue, stereo, mat_2_0);
+    CHECK(result.result == supported && result.hresult == Endpoint::disconnected);
+    CHECK(!device.opened && !result.minimum_period_100ns);
+    auto expected = baseline;
+    expected[25] = 1;
+    CHECK(device.descriptor == expected);
+    device.period_error = 0;
+    result = session.probe(L"id", mat.queue, stereo, mat_2_1);
+    CHECK(result.result == supported && !result.hresult && result.minimum_period_100ns == 40000);
+    expected[25] = 3;
+    CHECK(device.descriptor == expected && device.queries == 2 && !device.opened);
+    device.period_error = Endpoint::disconnected;
+    const auto lost = session.start(L"lost", mat.queue, stereo);
+    CHECK(lost.state == State::interrupted && lost.hresult == Endpoint::disconnected);
+    CHECK(device.descriptor == baseline && !device.opened);
+    CHECK(device.periods.empty() && device.packet.empty() && !device.gets && !device.starts);
+    ooa_transport_period first{};
+    CHECK(mat.api.peek_output(mat.queue, &first) == OOA_TRANSPORT_OK && !first.first_carrier_frame);
+
+    // start() negotiates the original descriptor afresh on the selected endpoint.
+    device.period_error = 0;
+    device.frames = 2304;
+    auto status = session.start(L"new", mat.queue, stereo);
+    CHECK(status.state == State::running && device.id == L"new" && device.descriptor == baseline);
+    CHECK(session.probe(L"id", mat.queue, stereo, mat_2_1).result == busy);
+    CHECK(device.opened && device.opens == 5);
+    while (status.state == State::running) status = session.pump(1000);
+    CHECK(status.state == State::drained && !device.opened && device.received == mat.wire);
+
+    Source ddp;
+    ddp.push(eac3_fixture::mono_frame(6, false, false).bytes);
+    CHECK(session.probe(L"id", ddp.queue, mono, mat_1_0).result == invalid_request);
+    device.open_error = Endpoint::disconnected;
+    result = session.probe(L"id", ddp.queue, mono);
+    CHECK(result.result == unavailable && result.hresult == Endpoint::disconnected);
+    CHECK(!device.opened && ooa::iec::word(device.descriptor, 24) == 0x0a);
+    device.open_error = 0;
+    CHECK(session.probe(L"id", ddp.queue, mono, ddplus_atmos).result == supported);
+    CHECK(!device.opened && ooa::iec::word(device.descriptor, 24) == 0x10a);
+    CHECK(session.stop().state == State::drained);
+}
+
 void negotiation_and_restart() {
     Endpoint device;
     Session session(device);
@@ -764,6 +847,7 @@ void dropout_recovery() {
 
 int main() {
     carriers();
+    probe_formats();
     negotiation_and_restart();
     programme_switch();
     extension_rate();

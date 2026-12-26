@@ -45,9 +45,32 @@ build/ooa hdmi --wasapi-format room.iec 48000 0x37
 build/ooa hdmi --wasapi-format room.iec 48000 0x37 --eac3-atmos
 ```
 
-默认的 `requested.eac3_subformat` 为 `ddplus`。在命令末尾加 `--eac3-atmos` 时，该字段为 `ddplus_atmos`，[子类型 GUID](https://github.com/microsoft/win32metadata/blob/f1ccbb0019072335b0142cc6d140127d203d034a/generation/WinSDK/RecompiledIdlHeaders/shared/ksmedia.h#L3516-L3524) 的首字段从 `0000000a` 变为 `0000010a`。两者共用节目参数和载波校验，`input.format` 均为 `eac3`。Windows 上将 `--wasapi-format` 换成 `--check` 可分别查询驱动。该选项仅选择查询格式，码流中的 JOC 和[接收端的 EDID 声明](hdmi.md#接收端-edid)需独立核对。`Output` 仍使用默认 DD+ 描述符。
+默认的 `requested.eac3_subformat` 为 `ddplus`。在命令末尾加 `--eac3-atmos` 时，该字段为 `ddplus_atmos`，[子类型 GUID](https://github.com/microsoft/win32metadata/blob/f1ccbb0019072335b0142cc6d140127d203d034a/generation/WinSDK/RecompiledIdlHeaders/shared/ksmedia.h#L3516-L3524) 的首字段从 `0000000a` 变为 `0000010a`。两者共用节目参数和载波校验，`input.format` 均为 `eac3`。Windows 上将 `--wasapi-format` 换成 `--check` 可分别查询驱动。该选项仅选择查询格式，码流中的 JOC 和[接收端的 EDID 声明](hdmi.md#接收端-edid)需独立核对。`Output::start` 使用默认 DD+ 描述符。
 
 TrueHD 输入可用 [`--mat-version`](hdmi.md#windows-描述符与端点查询) 分别查询 1.0、2.0 和 2.1。[微软的三个示例](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions#dolby-truehd-mat)都使用 TrueHD 节目。[实时 MAT 2.0](hdmi.md#mat-20-实时编码) 另需把对象 PCM 和元数据编码成包。[Microsoft Spatial Sound](https://learn.microsoft.com/en-us/windows/win32/coreaudio/spatial-sound) 允许应用向系统提交对象音频和位置，[GetBuffer](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudioclient/nf-spatialaudioclient-ispatialaudioobjectbase-getbuffer) 提供写入缓冲，[GetService](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudioclient/nf-spatialaudioclient-ispatialaudioobjectrenderstreambase-getservice) 提供播放时钟和音量服务。公开接口未列出向应用返回 MAT 码流的途径。
+
+### 按队首周期查询端点
+
+已初始化 COM 的宿主工作线程可直接用预装队列查询指定播放端点。[示例中的 `query_truehd_versions`](../../examples/wasapi.cpp)逐一查询三个 MAT 子类型。各版本的答复独立，宿主可以分别展示。
+
+```cpp
+using ooa::wasapi::Output;
+Output output;
+const auto playback = output.probe(endpoint_id, queue, settings);
+const auto mat21 = output.probe(endpoint_id, queue, settings, Output::Subformat::mat_2_1);
+```
+
+`probe` 和 `start` 都从第 0 帧的 `peek_output` 快照构造描述符。默认的 `Subformat::standard` 与 `start` 一致。对 E-AC-3 可额外查询 `ddplus_atmos`，对 TrueHD 可显式查询 `mat_1_0`、`mat_2_0`、`mat_2_1`。查询在 [IsFormatSupported](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-isformatsupported) 和 [GetDevicePeriod](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getdeviceperiod) 后释放客户端，队列读取位置和当前播放状态保持原样。`requested_frames` 和 `total_frames` 仅在启动时使用。
+
+| `Output::Probe::Result` | 含义 |
+| --- | --- |
+| `supported` | 驱动接受描述符。`hresult == 0` 时，`minimum_period_100ns` 给出独占模式最短周期。读取周期失败时保留格式答复，`hresult` 给出该次错误，周期字段为零。 |
+| `unsupported` | 驱动明确拒绝该描述符，`hresult` 为 `AUDCLNT_E_UNSUPPORTED_FORMAT`。 |
+| `unavailable` | 端点 ID 为空、端点失效或系统查询失败，`hresult` 保留系统错误码。 |
+| `invalid_source`、`invalid_request` | 队首缺少可用的第 0 帧快照，或所选节目、子类型及载波无法构成有效描述符。两种情况均跳过端点查询。 |
+| `busy` | 同一 `Output` 正在交付。 |
+
+启动时再次核对端点，沿用 DD+ 和 MAT 1.0 的播放描述符。MAT 2.x 的驱动答复仅适用于所查格式，载荷编码和接收端验收分别进行。
 
 ## 启动和逐包交付
 
@@ -81,6 +104,8 @@ ctest --test-dir build -C Release -R '^ooa\.wasapi$' --output-on-failure
 ```
 
 [模拟端点测试](../../tests/wasapi_tests.cpp)把自写 AU 送入真实传输队列，以离线检查器核对描述符，逐字节比较五类载波。测试覆盖节目参数冲突、协商失败后复用队列、驱动对齐、预装、跨周期、短读、时钟回退、设备失效和重开。可控时钟核对事件等待与排空共用的 100 毫秒预算，并验证跨两次调用的 80 毫秒停滞上限。
+
+同一条 TrueHD 队列上的三次查询分别模拟拒绝 MAT 1.0、接受 MAT 2.0 后读取周期失败、接受 MAT 2.1 并返回 4 ms。查询期间设备初始化和取缓冲次数均为零。换到接受 1.0 的模拟端点后，三个周期共 184,320 字节与原始载波逐字节相同。
 
 DTS Core 的 512 帧和 1,024 帧立体声周期连续交付，随后在同一 48 kHz 载波上切换到 5.1。设备缓冲分别为 768、1,024 和 2,048 帧时，已提交 1,536、1,024 和 0 帧，未提交的旧节目余量分别为 0、512 和 1,536 帧。三组均从队首读到第 1,536 帧对应的新节目描述，重开后按六声道描述符逐字节核对首个 5.1 周期。另用带 X96 标志的 Core 头验证节目采样率从未知变为已知时的处理。
 

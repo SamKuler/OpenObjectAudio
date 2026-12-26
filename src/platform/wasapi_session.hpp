@@ -20,6 +20,8 @@ template<class Endpoint, class Clock = std::chrono::steady_clock>
 class Session {
     using State = Output::State;
     using Status = Output::Status;
+    using Probe = Output::Probe;
+    using Subformat = Output::Subformat;
     Endpoint& device_;
     Status status_{};
     ooa_transport* queue_{};
@@ -137,37 +139,69 @@ class Session {
         return static_cast<double>(status_.clock_position) / static_cast<double>(status_.clock_frequency);
     }
 
+    // Query and playback share the queue snapshot, content checks and
+    // endpoint selection. Only playback keeps the client for Initialize.
+    Probe negotiate(const wchar_t* id, ooa_transport* queue, Output::Settings settings, Subformat format,
+                    ooa_transport_api_v1& api, ooa_transport_period& first) {
+        using enum Probe::Result;
+        if (!id || !*id) return {unavailable};
+        if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
+            api.peek_output(queue, &first) != OOA_TRANSPORT_OK ||
+            first.first_carrier_frame != 0) return {invalid_source};
+        const auto stream = iec::identify(first);
+        if (!stream.periods) return {invalid_request};
+        Content content{settings.content_rate_hz, settings.speaker_mask, settings.average_bytes_per_sec};
+        switch (format) {
+        case Subformat::standard: break;
+        case Subformat::ddplus_atmos: content.eac3_atmos = true; break;
+        case Subformat::mat_1_0: content.mat_version = "1.0"; break;
+        case Subformat::mat_2_0: content.mat_version = "2.0"; break;
+        case Subformat::mat_2_1: content.mat_version = "2.1"; break;
+        default: return {invalid_request};
+        }
+        std::array<std::uint8_t, 52> descriptor{};
+        try {
+            descriptor = describe(stream, content);
+        } catch (const std::invalid_argument&) {
+            return {invalid_request};
+        }
+        if (auto hr = device_.open(id, descriptor))
+            return {Endpoint::failure(hr) == State::unsupported_format ? unsupported : unavailable, hr};
+        std::int64_t minimum{};
+        if (auto hr = device_.minimum_period(minimum)) return {supported, hr};
+        return {supported, 0, minimum};
+    }
+
 public:
     explicit Session(Endpoint& device) : device_(device) {}
     ~Session() { stop(); }
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
+    Probe probe(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
+                Subformat format = Subformat::standard) {
+        if (status_.state == State::running) return {Probe::Result::busy};
+        ooa_transport_api_v1 api{};
+        ooa_transport_period first{};
+        const auto result = negotiate(id, queue, settings, format, api, first);
+        device_.close(false);
+        return result;
+    }
+
     Status start(const wchar_t* id, ooa_transport* queue, Output::Settings settings) {
         if (status_.state == State::running) return {State::busy};
         status_ = {};
         retry_ = false;
-        if (!id || !*id) return close(State::unavailable);
         ooa_transport_api_v1 api{};
         ooa_transport_period first{};
-        if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
-            api.peek_output(queue, &first) != OOA_TRANSPORT_OK ||
-            first.first_carrier_frame != 0) return close(State::invalid_source);
-        const auto stream = iec::identify(first);
-        if (!stream.periods) return close(State::unsupported_format);
-        std::array<std::uint8_t, 52> descriptor{};
-        try {
-            descriptor = describe(stream, {settings.content_rate_hz, settings.speaker_mask,
-                                           settings.average_bytes_per_sec});
-        } catch (const std::invalid_argument&) {
-            return close(State::unsupported_format);
-        }
-        status_.carrier_rate_hz = stream.rate_hz;
-        if (auto hr = device_.open(id, descriptor)) return failed(hr);
-        std::int64_t minimum{};
-        if (auto hr = device_.minimum_period(minimum)) return failed(hr);
-        const auto frames = settings.requested_frames ? settings.requested_frames : stream.min_frames;
-        auto hr = device_.initialize(std::max(minimum, duration(frames)));
+        const auto check = negotiate(id, queue, settings, Subformat::standard, api, first);
+        if (check.result == Probe::Result::invalid_source) return close(State::invalid_source);
+        if (check.result == Probe::Result::invalid_request) return close(State::unsupported_format);
+        status_.carrier_rate_hz = first.carrier_rate_hz;
+        if (check.hresult) return failed(check.hresult);
+        if (check.result != Probe::Result::supported) return close(State::unavailable);
+        const auto frames = settings.requested_frames ? settings.requested_frames : first.carrier_frames;
+        auto hr = device_.initialize(std::max(check.minimum_period_100ns, duration(frames)));
         if (hr == Endpoint::not_aligned) {
             std::uint32_t aligned{};
             if (auto error = device_.size(aligned)) return failed(error);
@@ -178,13 +212,13 @@ public:
         if (hr) return failed(hr);
         if (auto error = device_.size(status_.buffer_frames)) return failed(error);
         // WASAPI limits exclusive pull-mode buffers to five seconds.
-        if (!status_.buffer_frames || status_.buffer_frames > 5 * stream.rate_hz)
+        if (!status_.buffer_frames || status_.buffer_frames > 5 * first.carrier_rate_hz)
             return close(State::unavailable);
         total_ = settings.total_frames;
         status_.trailing_frames = static_cast<std::uint32_t>(total_ % status_.buffer_frames);
         if (status_.trailing_frames) return close(State::incomplete_packet);
 
-        stride_ = 2u * stream.channels;
+        stride_ = 2u * first.carrier_channels;
         bytes_ = stride_ * status_.buffer_frames;
         period_bytes_left_ = stride_ * first.carrier_frames;
         content_rate_ = settings.content_rate_hz;
