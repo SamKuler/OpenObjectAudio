@@ -26,8 +26,9 @@ using Index = ooa::TruehdSeekIndex;
 
 constexpr auto usage =
     "ooa truehd seek --presentation 0|1|2|3 --ranges FILE\n"
+    "  Presentation 3 exports 48 or 96 kHz signals in declared slot order.\n"
 #ifdef OOA_TRUEHD_RENDER_COMMAND
-    "  Use --target LAYOUT instead of --presentation for rendering.\n"
+    "  Use --target LAYOUT instead of --presentation for 48 kHz rendering.\n"
 #ifdef OOA_HAVE_LAYOUT_FILE
     "  Use --layout-file FILE.json instead of --target for 1-64 outputs with ooa-polar-v1.\n"
     "  The JSON report lists these speakers in PCM order under channel_order.\n"
@@ -126,8 +127,29 @@ Options parse(int argc, char** argv) {
         config.native_profile_known = 1;
     }
 #endif
-    if (config.presentation < OOA_TRUEHD_FOURTH) config.required_flags = OOA_TRUEHD_NATIVE_RATES;
     return opt;
+}
+
+Index open_index(const Options& options) {
+    ooa_api_v1 api{};
+    if (const auto status = ooa_get_api(1, 7, sizeof(api), &api); status != OOA_OK)
+        throw Index::Error(status);
+    auto config = options.config;
+    if (config.layout == OOA_TRUEHD_SIGNALS) {
+        // The two rate extensions are independent. Older workers still
+        // accept 48 kHz signals without either flag.
+        ooa_capability_query query{};
+        query.struct_size = sizeof(query);
+        query.feature = OOA_CAP_TRUEHD_DECODE;
+        query.required_flags = config.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K
+                                                                         : OOA_TRUEHD_NATIVE_RATES;
+        ooa_capability_info info{};
+        info.struct_size = sizeof(info);
+        const auto status = api.query_capability(&query, &info);
+        if (status != OOA_OK && status != OOA_UNSUPPORTED) throw Index::Error(status);
+        if (status == OOA_OK && info.supported) config.required_flags = query.required_flags;
+    }
+    return Index(api, config, options.interval, options.limit);
 }
 
 class Track {
@@ -222,7 +244,7 @@ class Track {
 
 public:
     Track(const char* path, const Options& options)
-        : input_(path, std::ios::binary), index_(options.config, options.interval, options.limit) {
+        : input_(path, std::ios::binary), index_(open_index(options)) {
         if (!input_) throw std::runtime_error("cannot open input");
         if (options.poses) queue_poses(options.poses);
         if (options.stream || options.segment || TruehdContainer::recognizes(input_)) {

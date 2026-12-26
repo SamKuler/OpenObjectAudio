@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from truehd_fourth import THREE, evolution, fourth, matrix, minor
+from truehd_fourth import THREE, evolution, fourth, high_rate_vectors, matrix, minor
 from truehd_render import LAYOUTS, RAMP_64, RenderCase, points, timeline
 from truehd_matrix import EXPECT_FIR_STATE, predictor, rate_vector, six_channel, segment
 from truehd_probe import SMPTE_TIMESTAMP, major, unit, word
@@ -148,6 +148,28 @@ class SeekTests(SeekCase):
                 stats = self.check_ranges(data, pcm, 6, [(size, 1), (0, size+1), (size-3, 4)],
                                           '--presentation', '1', '--interval', '27')
                 self.assertEqual(stats['sample_rate'], rate)
+
+    def test_fourth_96k(self):
+        from truehd_containers import access_units, audible, edit_list, mp4
+
+        # The final 17 frames depend on the matrix state from the first two
+        # 80-frame AUs. Restore it both at a checkpoint and from the origin.
+        data, raw = next((data, raw) for name, data, raw in high_rate_vectors() if name == 'delta-tail')
+        pcm = b''.join(struct.pack('<f', int.from_bytes(raw[i:i+3], 'little', signed=True) / 2**23)
+                       for i in range(0, len(raw), 3))
+        mode = ('--presentation', '3', '--interval', '80')
+        cuts = [(176, 1), (79, 83), (0, 177), (160, 17), (79, 83)]
+        for limit in (1, 3):
+            stats = self.check_ranges(data, pcm, 3, cuts, *mode, '--max-checkpoints', str(limit))
+            self.assertEqual(stats['sample_rate'], 96000)
+            self.assertEqual(stats['preroll_frames'], sum(i if limit == 1 else i % 80 for i, _ in cuts))
+        self.invoke(data, '176 2', *mode, reject=True)
+
+        # Repeat material across the 80-frame boundary after a silent edit.
+        edits = edit_list((152, 25), (-1, 3), (71, 19))
+        movie = mp4((access_units(data), 96000, None, 47), movie_clock=96000, rate=96000, elst=edits)
+        expected = audible(pcm, [(152, 177), 3, (71, 90)], 12)
+        self.check_ranges(movie, expected, 3, [(22, 19), (0, 47), (45, 2)], *mode)
 
     def test_explicit_fir_state(self):
         # Column 0 runs x[n] = 2x[n-1] - x[n-2] + 1. A seed (newest, older)

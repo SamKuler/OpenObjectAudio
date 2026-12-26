@@ -35,8 +35,12 @@ target_link_libraries(ooa_installed_truehd PRIVATE OOA::ooa)
 if(UNIX)
     target_link_libraries(ooa_installed_truehd PRIVATE m)
 endif()
+add_executable(ooa_installed_truehd_example ../../examples/c_truehd.c)
+target_compile_features(ooa_installed_truehd_example PRIVATE c_std_11)
+target_link_libraries(ooa_installed_truehd_example PRIVATE OOA::ooa)
 add_test(NAME ooa.installed_truehd COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_CURRENT_SOURCE_DIR}/../truehd_c_api.py" $<TARGET_FILE:ooa_installed_truehd>)
+    "${CMAKE_CURRENT_SOURCE_DIR}/../truehd_c_api.py" $<TARGET_FILE:ooa_installed_truehd>
+    --example $<TARGET_FILE:ooa_installed_truehd_example>)
 
 add_executable(ooa_installed_c_api_tests ../c_api_tests.c)
 set_target_properties(ooa_installed_c_api_tests PROPERTIES

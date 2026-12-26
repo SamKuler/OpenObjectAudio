@@ -78,6 +78,9 @@ static void check_slots(const ooa_truehd_block* b) {
     CHECK(b->offset_known && b->sample_offset == 7 && !b->uninterpreted_extra);
     CHECK(memcmp(b->oamd, payload.data, payload.size) == 0);
     for (unsigned i = 0; i < 14; ++i) {
+        // Fourth presentation: move the final coded column to slot 0.
+        const unsigned level = i ? i : 14;
+        for (unsigned j = 0; j < b->frames; ++j) CHECK(b->planes[i][j] == level / 8388608.0f);
         const ooa_slot s = b->slots[i];
         if (i < 2) {
             CHECK(s.kind == OOA_OAMD_BED && s.bed_instance == 0);
@@ -106,11 +109,10 @@ static void presentations(void) {
             CHECK(status == OOA_OK && used == input.size && b.presentation == p && b.layout == OOA_TRUEHD_SIGNALS);
             CHECK(b.channels == channels[p] && b.frames == 40 && b.substream_mask == (2u << p) - 1);
             if (p == OOA_TRUEHD_FOURTH) check_slots(&b);
-            else speakers(&b, p == OOA_TRUEHD_EIGHT ? immersive : surround, channels[p]);
-            for (unsigned j = 0; j < b.channels; ++j) {
-                // The fourth presentation rotates the last coded column to slot zero.
-                unsigned level = p == OOA_TRUEHD_FOURTH ? (j ? j : 14) : j + 1;
-                for (unsigned i = 0; i < b.frames; ++i) CHECK(b.planes[j][i] == level / 8388608.0f);
+            else {
+                speakers(&b, p == OOA_TRUEHD_EIGHT ? immersive : surround, channels[p]);
+                for (unsigned j = 0; j < b.channels; ++j)
+                    for (unsigned i = 0; i < b.frames; ++i) CHECK(b.planes[j][i] == (j+1) / 8388608.0f);
             }
             CHECK(api.truehd_finish(reader, &b) == OOA_END);
         }
@@ -485,6 +487,105 @@ static void native_rates(void) {
     create(c, OOA_UNSUPPORTED);
 }
 
+#if OOA_ABI_MINOR >= 110
+static uint32_t fourth96_unit(ooa_truehd_reader* reader, const bytes* input, uint32_t pos,
+                              uint32_t buffered, unsigned au, uint64_t epoch) {
+    /* FBA length is in words. A cloned reader already owns the partial prefix. */
+    const uint8_t* data = input->data + pos;
+    const uint32_t size = 2u * (((data[0] & 15u) << 8) | data[1]);
+    ooa_truehd_block b = INIT(ooa_truehd_block);
+    uint32_t used;
+    CHECK(api.truehd_push(reader, data + buffered, input->size - pos - buffered, &used, &b) == OOA_OK);
+    CHECK(used + buffered == size && b.source_byte_offset == pos && b.epoch == epoch);
+    CHECK(b.sample_rate == 96000 && b.output_sample == 65520 + 80*au && b.frames == (au < 2 ? 80u : 17u));
+    CHECK(b.layout == OOA_TRUEHD_SIGNALS && b.presentation == OOA_TRUEHD_FOURTH && b.substream_mask == 8);
+    CHECK(!b.filter_tail && !b.delay_samples && !b.uninterpreted_extra);
+    CHECK(b.channels == 3 && b.planes && !b.speaker_roles && b.slots);
+    CHECK(b.slots[0].kind == OOA_OAMD_BED && b.slots[0].bed_role == OOA_BED_LFE);
+    for (unsigned j = 1; j < 3; ++j)
+        CHECK(b.slots[j].kind == OOA_OAMD_DYNAMIC && b.slots[j].dynamic_ordinal == j-1);
+    for (unsigned j = 0; j < b.frames; ++j) {
+        CHECK(b.planes[0][j] == (32 + au) / 512.f);
+        CHECK(b.planes[1][j] == 64 / 512.f && b.planes[2][j] == -96 / 512.f);
+    }
+    if (au == 1) {
+        CHECK(!b.oamd && !b.oamd_bytes && !b.offset_known);
+    } else {
+        const bytes payload = load(au ? "right96.oamd" : "left96.oamd");
+        CHECK(b.oamd && b.oamd_bytes == payload.size && !memcmp(b.oamd, payload.data, payload.size));
+        CHECK(b.offset_known && b.sample_offset == (au ? 11u : 61u));
+    }
+    return pos + size;
+}
+
+static void fourth96(void) {
+    ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_TRUEHD_SIGNALS);
+    c.required_flags = OOA_TRUEHD_FOURTH_96K;
+    ooa_capability_query q = INIT(ooa_capability_query);
+    q.feature = OOA_CAP_TRUEHD_DECODE;
+    q.required_flags = c.required_flags;
+    ooa_capability_info info = INIT(ooa_capability_info);
+    if (api.abi_minor < 110) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported);
+    q.required_flags |= OOA_TRUEHD_NATIVE_RATES;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    c.required_flags = q.required_flags;
+    create(c, OOA_INVALID_ARGUMENT);
+    q.required_flags = OOA_TRUEHD_FOURTH_96K;
+    q.feature = OOA_CAP_TRUEHD_RENDER;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    q.feature = OOA_CAP_TRUEHD_BINAURAL;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    c.required_flags = OOA_TRUEHD_FOURTH_96K;
+    for (unsigned p = OOA_TRUEHD_TWO; p <= OOA_TRUEHD_AUTO; ++p) {
+        if (p == OOA_TRUEHD_FOURTH) continue;
+        c.presentation = p;
+        create(c, OOA_INVALID_ARGUMENT);
+    }
+    c.presentation = OOA_TRUEHD_FOURTH;
+    c.layout = OOA_5_1;
+    create(c, OOA_INVALID_ARGUMENT);
+    c.layout = OOA_BINAURAL;
+    create(c, OOA_INVALID_ARGUMENT);
+
+    const bytes input = load("fourth96.thd");
+    ooa_truehd_block b = INIT(ooa_truehd_block);
+    uint32_t used;
+    c = config(OOA_TRUEHD_FOURTH, OOA_TRUEHD_SIGNALS);
+    ooa_truehd_reader* r = create(c, OOA_OK);
+    CHECK(api.truehd_push(r, input.data, input.size, &used, &b) == OOA_UNSUPPORTED);
+    api.truehd_destroy(r);
+
+    c.required_flags = OOA_TRUEHD_FOURTH_96K;
+    r = create(c, OOA_OK);
+    uint32_t pos = fourth96_unit(r, &input, 0, 0, 0, c.epoch);
+    CHECK(api.truehd_push(r, input.data + pos, 3, &used, &b) == OOA_NEED_INPUT && used == 3);
+    ooa_truehd_reader* copy = NULL;
+    CHECK(api.truehd_clone(r, 13, &copy) == OOA_OK && copy);
+
+    /* Reconfigure the source clock across resets while the clone retains
+       its old packet prefix, assignment and unwrapped sample clock. */
+    for (unsigned i = 0; i < 2; ++i) {
+        const bytes mixed = load(i ? "mixed96.thd" : "mixed.thd");
+        CHECK(api.truehd_reset(r, 14+i) == OOA_OK);
+        CHECK(api.truehd_push(r, mixed.data, mixed.size, &used, &b) == OOA_OK && used == mixed.size);
+        CHECK(b.epoch == 14+i && !b.source_byte_offset && !b.output_sample && b.channels == 14);
+        CHECK(b.frames == (40u << i) && b.sample_rate == (48000u << i) && b.substream_mask == 15);
+        check_slots(&b);
+        CHECK(api.truehd_finish(r, &b) == OOA_END);
+    }
+    api.truehd_destroy(r);
+    pos = fourth96_unit(copy, &input, pos, 3, 1, 13);
+    CHECK(fourth96_unit(copy, &input, pos, 0, 2, 13) == input.size);
+    CHECK(api.truehd_finish(copy, &b) == OOA_END);
+    api.truehd_destroy(copy);
+}
+#endif
+
 static void headphone_preroll(void) {
     const bytes input = load("aligned.thd");
     ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_BINAURAL);
@@ -669,6 +770,9 @@ int main(void) {
           api.truehd_reset && api.truehd_clone && api.truehd_diagnostic);
     CHECK(supported(OOA_CAP_TRUEHD_DECODE, 0));
     native_rates();
+#if OOA_ABI_MINOR >= 110
+    fourth96();
+#endif
     const unsigned render = supported(OOA_CAP_TRUEHD_RENDER, 0);
     const unsigned isf = supported(OOA_CAP_TRUEHD_ISF, 0);
     const unsigned ears = supported(OOA_CAP_TRUEHD_BINAURAL, 0);

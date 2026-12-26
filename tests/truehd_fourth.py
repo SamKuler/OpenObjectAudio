@@ -21,9 +21,9 @@ from truehd_probe import BED, DYNAMIC, MIXED, checked, major, object_payload, po
 THREE = '1f9e2c00'  # LFE and two dynamic signals.
 
 
-def header(meaning, extension, evolution=True):
+def header(meaning, extension, evolution=True, *, rate=0):
     info = (0xc8, 0xc8, 0xe8, 0xfc)[extension]
-    data = bytearray(major(meaning, info, extension)[:-2])
+    data = bytearray(major(meaning, info, extension, rate=rate)[:-2])
     data[6:8] = word(0x804f)
     data[10:12] = word(0x1000 if evolution else 0)
     return data + word(polynomial_mod(int.from_bytes(data, 'big'), 0x1002d))
@@ -71,31 +71,68 @@ def matrix(rows, delta=None, precision=0, *, scales=(), channels=3, delta_bits=3
     return config + values + '111' + f'{delta_bits:04b}{precision:02b}' * len(rows) + changes
 
 
+def audio_unit(head, parts, extra, timing, pad):
+    if pad:
+        tail = word(0xd234) + word(0xe000 | pad)
+        parts = [part + tail for part in parts]
+    return unit(head, parts, extra, input_timing=timing % 65536)
+
+
 def fourth(meaning=DYNAMIC, extension=3, *, time=0, check=0, values=None,
-           extra=b'', flagged=True, **kwargs):
+           extra=b'', flagged=True, rate=0, pad=0, **kwargs):
     count = int(meaning[4], 16) + 1
     values = values or list(range(1, count + 1))
+    size = 40 << (rate & 7)
     parts = []
     for first, end, sync in [(0, 2, 0x31ea), (2 if extension == 3 else 0, 6, 0x31ea),
                              (6 if extension >= 2 else 0, 8, 0x31eb)]:
-        parts.append(segment(first, range(first + 1, end + 1), sync=sync, time=time))
+        prefix = values[first:end] if extension else range(first + 1, end + 1)
+        parts.append(segment(first, prefix, sync=sync, time=time, lengths=(size,)))
     first = 8 if extension else 0
-    last = segment(first, values[first:], sync=0x31ec, time=time, check=check, **kwargs)
-    return unit(header(meaning, extension, flagged), parts + [last], extra, input_timing=(time-40) % 65536)
+    kwargs.setdefault('lengths', (size,))
+    parts.append(segment(first, values[first:], sync=0x31ec, time=time, check=check, **kwargs))
+    return audio_unit(header(meaning, extension, flagged, rate=rate), parts, extra, time - size, pad)
 
 
-def plain_block(values, change=None, resize=False):
+def plain_block(values, change=None, resize=False, *, size=40):
     prefix = '0'
     if change is not None or resize:
-        prefix = '100' + ('1' + f'{40:09b}' if resize else '0')
+        prefix = '100' + ('1' + f'{size:09b}' if resize else '0')
         prefix += ('1' + change if change is not None else '0') + '00' + '0' * len(values)
-    return pack(prefix + ''.join(f'{x+128:08b}' for x in values) * 40 + '1')
+    return pack(prefix + ''.join(f'{x+128:08b}' for x in values) * size + '1')
 
 
-def minor(index, values, *, extra=b'', change=None, resize=False):
+def minor(index, values, *, extra=b'', change=None, resize=False, size=40, pad=0):
     # Extension 0 decodes the final substream independently.
-    return unit(b'', [plain_block([0] * n) for n in (2, 6, 8)] + [plain_block(values, change, resize)],
-                extra, input_timing=40 * (index-1))
+    parts = [plain_block([0] * n, size=size) for n in (2, 6, 8)]
+    parts.append(plain_block(values, change, resize, size=size))
+    return audio_unit(b'', parts, extra, size * (index-1), pad)
+
+
+def high_rate_vectors():
+    """96 kHz FBA, fourth-presentation elementary stream and exact s24le output."""
+    # A row in 31EC reads the first reconstructed column, including when
+    # that column comes from a lower substream. Rotate after interpolation.
+    values = [100, *range(2, 13)]
+    order = [*range(1, 12), 0]
+    controls = matrix([(11, 0, 0, 0, {0: 1})], [1], channels=12)
+    expected = pcm([100 + 100 * 819 * i // 65536, *values[:-1]] for i in range(80))
+    for extension, mask in enumerate((8, 12, 14, 15)):
+        data = fourth(DYNAMIC, extension, rate=1, values=values, lengths=(13, 67),
+                      controls=controls, assignment=order)
+        yield f'mask-{mask}', data, expected
+
+    # Exact endpoint history, then a short final AU. The fractional
+    # negative increment rounds down before multiplying by the time step.
+    values = (-61, 22, 33)
+    row = matrix([(2, 3, 0, 0, {0: 2})], [3])
+    data = fourth(THREE, 0, rate=1, values=values, lengths=(8, 72), controls=row)
+    data += minor(1, values, size=80, resize=True)
+    data += minor(2, values, size=80, pad=63)
+    start, step = Fraction(-122, 8), Fraction(-183, 8)
+    expected = pcm((-61, 22, math.floor(start + au*step + math.floor(step)*Fraction(i*819, 65536)))
+                   for au, length in enumerate((80, 80, 17)) for i in range(length))
+    yield 'delta-tail', data, expected
 
 
 def relocated_restart(part, channels, check):
@@ -237,6 +274,37 @@ class FourthTests(unittest.TestCase):
                 rng.shuffle(order)
                 row = [order.index(i) + 1 for i in range(n)]
                 self.decode(fourth(meaning, ext, assignment=order), pcm([row] * 40))
+
+    def test_96khz_signals(self):
+        for name, data, expected in high_rate_vectors():
+            with self.subTest(vector=name):
+                self.decode(data, expected)
+
+    def test_96khz_restart_check(self):
+        # Each full AU advances the coefficient by one. Only the third
+        # column varies, so it determines the next restart's folded check.
+        values = (-61, 22, 33)
+        controls = matrix([(2, 0, 0, 0, {0: 1})], [1])
+        data = fourth(THREE, 0, rate=1, values=values, controls=controls)
+        data += b''.join(minor(i, values, size=80) for i in range(1, 8))
+        third = [-61*coef + (-61 * 819 * i // 65536) for coef in range(1, 9) for i in range(80)]
+        check = reduce(xor, (b for v in third for b in ((v & 0xffffff) << 2).to_bytes(4, 'little')))
+        tail = fourth(THREE, 0, rate=1, time=640, check=check, pad=63)
+        expected = [(-61, 22, v) for v in third] + [(1, 2, 3)] * 17
+        self.decode(data + tail, pcm(expected))
+        bad = fourth(THREE, 0, rate=1, time=640, check=check ^ 1, pad=63)
+        self.decode(data + bad, error='lossless_check')
+
+    def test_fourth_rate_boundaries(self):
+        # Both the 44.1 kHz family and 192 kHz remain available to
+        # compatible presentations on the same four-substream carrier.
+        for code, frames in ((8, 40), (9, 80), (10, 160), (2, 160)):
+            with self.subTest(rate_code=code):
+                data = fourth(rate=code)
+                self.decode(data, pcm([(1, 2)] * frames), presentation=0)
+                self.decode(data, error='unsupported_fourth_sample_rate')
+        self.decode(fourth(rate=1, lengths=(40,)), error='incomplete_frame')
+        self.decode(fourth(rate=1, pad=80), error='bad_tail')
 
     def test_all_dependencies_and_columns(self):
         for meaning, n in [(DYNAMIC, 12), (MIXED, 14), (BED, 16)]:

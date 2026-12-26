@@ -137,8 +137,8 @@ def matroska(blocks, *, codec_delay_ns=None):
     return matroska_tracks([mkv_audio(codec_delay_ns=codec_delay_ns)], ((1, *block) for block in blocks))
 
 
-def mkv_audio(codec=b"A_EAC3", *, title=None, language=None, default=True, codec_delay_ns=None, channels=1):
-    audio = ebml("e1", ebml("b5", struct.pack(">d", 48000)) + ebml("9f", bytes([channels])) + ebml("6264", b"\x10"))
+def mkv_audio(codec=b"A_EAC3", *, title=None, language=None, default=True, codec_delay_ns=None, channels=1, rate=48000):
+    audio = ebml("e1", ebml("b5", struct.pack(">d", rate)) + ebml("9f", bytes([channels])) + ebml("6264", b"\x10"))
     track = ebml("83", b"\x02") + ebml("86", codec) + ebml("88", bytes([default])) + audio
     if title is not None:
         track += ebml("536e", title.encode())
@@ -347,6 +347,8 @@ class FileConsumerTests(unittest.TestCase):
         features = caps["features"]
         available = caps["abi_minor"] >= 7
         self.assertEqual(features["truehd_decode"], available)
+        self.assertEqual(caps["truehd_fourth_rates"],
+                         [48000, 96000] if caps["abi_minor"] >= 110 else [48000] if available else [])
         self.assertEqual(features["truehd_render"], available and features["scene_render"])
         self.assertEqual(features["truehd_binaural"], available and features["scene_binaural"])
         self.assertIs(caps["truehd_binaural_head_poses"], caps["abi_minor"] >= 106 and features["truehd_binaural"])

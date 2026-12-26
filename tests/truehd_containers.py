@@ -110,6 +110,35 @@ def matroska(*blocks, delay=None):
     return matroska_tracks([track], ((1, *block) for block in blocks))
 
 
+def fourth_96k_cases():
+    """Three 80-frame AUs with an outer OAMD offset and 17 samples of encoder padding."""
+    from truehd_fragmented import fragment, initialization
+
+    levels = ((64, -96, 32), (50, -65, 35), (-21, 32, -69))
+    units = [fourth(THREE, 0, rate=1, values=levels[0], steps=(14,) * 3,
+                    extra=evolution(points('L', lfe=True), 63)),
+             minor(1, levels[1], size=80), minor(2, levels[2], size=80, pad=17)]
+    signals = [tuple(x << 14 for x in levels[i // 80]) for i in range(223)]
+    yield 'fourth.thd', b''.join(units), signals, None
+
+    # 90 kHz media ticks, 48 kHz movie ticks. The third edit intersects
+    # the short last AU. The fourth replays across the first AU boundary.
+    edits = edit_list((15, 44), (-1, 3), (165, 30), (60, 14))
+    edited = signals[16:104] + [(0, 0, 0)] * 6 + signals[176:] + signals[64:92]
+    movie = mp4((units, 90000, None, 91), elst=edits, rate=96000)
+    yield 'fourth.mp4', movie, edited, 90000
+    # The rate nibble starts the second fragment.
+    first = fragment(1, (1, 0, [units[0][:8]]), default_duration=75)
+    last = fragment(2, (1, 75, [units[0][8:] + units[1], units[2]]), default_duration=75)
+    yield 'split.mp4', initialization(movie) + first + last, edited, 90000
+
+    # CodecDelay removes 12 samples. DiscardPadding applies once to all
+    # three laces and spans 96 samples including the encoder padding.
+    track = mkv_audio(b'A_TRUEHD', channels=8, rate=96000, codec_delay_ns=125000)
+    laced = matroska_tracks([track], [(1, 0, units, 1_000_000, 'ebml', None)])
+    yield 'fourth.mkv', laced, signals[12:144], 1000
+
+
 def segmented_track(first):
     """Nine AUs with a short tail, a 41 ms PTS jump, then a new zero-origin stream."""
     # One millisecond per 40 frames accumulates 7/6 ticks by AU 7. The
@@ -337,6 +366,13 @@ class ContainerTests(SeekCase):
         earlier = matroska((0, first, 2_000_000), (51, head, 0), (52, tail, 0))
         self.check_tool(earlier, [*command, '0'], None)
         self.check_tool(earlier, [*command, '1'], pcm([(1, 2, 3)] * 40 + [(11, 12, 13)] * 40))
+
+    def test_fourth_96k(self):
+        for name, data, samples, _ in fourth_96k_cases():
+            with self.subTest(container=name):
+                command = [self.decoder, '--presentation', '3']
+                self.check_tool(data, command, pcm(samples))
+                self.check_tool(data, [*command, '--start-sample', '62', '--frames', '19'], pcm(samples[62:81]))
 
     def test_fragmented_split_major_sync(self):
         from truehd_fragmented import fragment, initialization

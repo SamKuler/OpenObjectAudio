@@ -93,7 +93,10 @@ ROLES = ["front_left", "front_right", "centre", "lfe", "surround_left", "surroun
 ACCESS_UNIT, BYTE_STREAM = 0, 1
 SCENE_CLONEABLE = 2
 RENDER_CLONE_HEAD_POSES = 256
+TRUEHD_NATIVE_RATES = 1
+TRUEHD_CLONEABLE = 2
 TRUEHD_CLONE_HEAD_POSES = 4
+TRUEHD_FOURTH_96K = 8
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -967,6 +970,12 @@ class Library:
         return "renderer_clone" in self._calls and self._scene_capability(
             "scene_binaural", 97, RENDER_CLONE_HEAD_POSES)
 
+    def _truehd_fourth_96k(self) -> bool | None:
+        if self.abi < (1, 110):
+            return None
+        info = self._probe(FEATURES.index("truehd_decode"), required_flags=TRUEHD_FOURTH_96K)
+        return bool(info.supported) if info is not None else None
+
     def capability_report(self) -> dict:
         """The library's ABI, version, modules and native rendering algorithms:
         the same fields as `ooa capabilities` prints for this library."""
@@ -987,6 +996,9 @@ class Library:
 
         native, native_profiles = profiles(OAMD_RENDER)
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
+        fourth_rates = [48000] if features["truehd_decode"] else []
+        if fourth_rates and self._truehd_fourth_96k():
+            fourth_rates.append(96000)
         uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
                 "unrecognized_features": unrecognized,
@@ -1068,6 +1080,7 @@ class Library:
                 "dts_uhd_seek": uhd and self.can_clone("scene_render"),
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
+                "truehd_fourth_rates": fourth_rates,
                 "truehd_binaural_head_poses": "truehd_add_head_pose" in self._calls and bool(self._capability(
                     FEATURES.index("truehd_binaural"), required_flags=TRUEHD_CLONE_HEAD_POSES).supported),
                 "truehd_render_profile": truehd, "truehd_render_profiles": truehd_profiles, "features": features}
@@ -1088,7 +1101,9 @@ class Library:
         """Read raw TrueHD chunks or a media-segment feed into owned planar PCM blocks.
         Select two, six, eight, fourth or auto. A target layout selects fourth by default.
         A speaker sequence selects ooa-polar-v1 and requires ABI 1.107.
-        Without a layout, use fourth explicitly for streams with four substreams."""
+        Without a layout, select a presentation explicitly on four-substream inputs.
+        native_rates=True enables the compatibility rates or, with fourth, 96 kHz
+        source signals (ABI 1.110). Rendering requires 48 kHz."""
         from .truehd import TruehdReader
         return TruehdReader(self, presentation, layout, epoch, native_rates, cloneable,
                             native_profile, binaural_filters, cold_start_first_target, assume_au_offset)

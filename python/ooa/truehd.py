@@ -9,8 +9,9 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Generator, Iterator
 
-from . import (END, NEED_INPUT, OK, OUT_HEADER, TRUEHD_RENDER, Array, CapabilityError, ClosedError, Error,
-               F64, I32, I64, P, Speaker, U32, U64, sized, unsigned)
+from . import (END, NEED_INPUT, OK, OUT_HEADER, TRUEHD_CLONEABLE, TRUEHD_FOURTH_96K, TRUEHD_NATIVE_RATES,
+               TRUEHD_RENDER, Array, CapabilityError, ClosedError, Error, F64, I32, I64, P, Speaker,
+               U32, U64, sized, unsigned)
 from ._pcm import _PcmReader, buffer_for
 from .render import LAYOUTS, NATIVE_PROFILES, POLAR_PROFILE, _set_custom_layout, filter_set
 from .scene import SignalSlot, SlotStruct, Vec3, copy_slots
@@ -294,8 +295,8 @@ class TruehdReader(_PcmReader[TruehdBlock]):
             copy_block = partial(_copy_block, custom=layout)
         if layout is not None and presentation != "fourth":
             raise ValueError("TrueHD rendering requires the fourth presentation")
-        if native_rates and presentation == "fourth":
-            raise ValueError("native_rates applies to compatibility presentations")
+        if native_rates and layout is not None:
+            raise ValueError("native_rates requires TrueHD signal output without a rendering layout")
         if layout != "binaural" and (cloneable or binaural_filters is not None):
             raise ValueError("TrueHD filter and cloneable options require binaural output")
         if layout is None and (native_profile is not None or cold_start_first_target or assume_au_offset):
@@ -307,7 +308,15 @@ class TruehdReader(_PcmReader[TruehdBlock]):
         cfg.presentation = _PRESENTATIONS.index(presentation)
         self.layout = layout
         cfg.epoch = unsigned("epoch", epoch, 64)
-        cfg.required_flags = int(bool(native_rates)) | (int(bool(cloneable)) << 1)
+        if native_rates and presentation == "fourth":
+            supported = library._truehd_fourth_96k()
+            if not supported:
+                raise CapabilityError("truehd_fourth_96k", recognized=supported is not None)
+            cfg.required_flags = TRUEHD_FOURTH_96K
+        elif native_rates:
+            cfg.required_flags = TRUEHD_NATIVE_RATES
+        elif cloneable:
+            cfg.required_flags = TRUEHD_CLONEABLE
         cfg.cold_start_first_target = bool(cold_start_first_target)
         cfg.assume_au_offset = bool(assume_au_offset)
         if native_profile is not None:

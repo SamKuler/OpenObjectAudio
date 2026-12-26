@@ -174,6 +174,25 @@ void fourth_signal_lifetime() {
     for (unsigned i = 0; i < held.channels * held.frames; ++i)
         CHECK(held.pcm[i] == static_cast<int>(i % 12) + 1);
 
+    // Same authored source and raw Evolution fields, now with 80-frame
+    // blocks. The restart clock wraps before the next AU.
+    constexpr auto high = hex("d063ffa0f8726fba1007804fb752100000008c7f43fc00000000000000011f9ebc007691200e202120312046"
+                              "f1eafff0011000000008420000000003fe940480010120008040eb09"
+                              "f1eafff025500000000842000000000210620ab89404800301200100480050120018040065a3"
+                              "f1ebfff067700000000842000000000210620a30eb8940480070120020048791"
+                              "f1ecfff08bb00000000842000000000210620a30e4125174e94048009012002804800b0120030040f592"
+                              "9006000902e01c20417800200067");
+    TruehdDecoder decoder(TruehdPresentation::fourth);
+    const auto entry = decoder.push(high);
+    CHECK(entry.status == TruehdStatus::unit_ready && entry.sample_rate == 96000 && entry.frames == 80);
+    CHECK(entry.output_sample == 65520 && entry.fourth_slots == held.fourth_slots);
+    CHECK(entry.oamd && entry.oamd->config.sample_offset == 7 && entry.oamd->frame.payload == held.oamd->frame.payload);
+    const auto next = decoder.push(following);
+    CHECK(next.status == TruehdStatus::unit_ready && next.output_sample == 65600 && !next.oamd);
+    CHECK(next.frames == 80 && next.channels == 12 && next.pcm == entry.pcm);
+    for (unsigned i = 0; i < next.channels * next.frames; ++i)
+        CHECK(next.pcm[i] == static_cast<int>(i % 12) + 1);
+
     // 44.1 kHz retains the same 40-frame blocks. Only the compatibility
     // presentations can use this rate on a four-substream carrier.
     constexpr auto header = hex("f8726fba8007804fb752100000008c7f43fc00000000000000011f9ebc008833");
@@ -184,7 +203,7 @@ void fourth_signal_lifetime() {
     for (unsigned i = 0; i < compat.frames * compat.channels; ++i)
         CHECK(compat.pcm[i] == static_cast<int>(i % 8) + 1);
     const auto rejected = TruehdDecoder(TruehdPresentation::fourth).push(alternate);
-    CHECK(rejected.status == TruehdStatus::error && rejected.error == "requires_48khz");
+    CHECK(rejected.status == TruehdStatus::error && rejected.error == "unsupported_fourth_sample_rate");
 }
 
 void failures() {

@@ -18,7 +18,7 @@ import unittest
 from cli_tests import wav_payload
 
 
-FRAMES = 8017  # Two restart intervals, with 17 samples in the last AU.
+FRAMES = 8017  # Both 40- and 80-sample access units end with 17 valid frames.
 
 
 def compile_encoder(checkout, tmp):
@@ -90,6 +90,31 @@ class FourthPresentation(unittest.TestCase):
                                 [encoder, str(channels), str(offset)], input=pcm))
                             self.check_stream(stream, source, rows, offset)
 
+                    # Signal export at 96 kHz keeps the integer columns.
+                    # The 16-bit encoder input is right-aligned in i32;
+                    # the decoded s24le columns are left-aligned.
+                    for depth in (16, 24):
+                        name = f'{signal.__name__}-{channels}-96000-{depth}'
+                        with self.subTest(stream=name):
+                            stream = Path(tmp) / f'{name}.thd'
+                            data, expected = pcm, source
+                            if depth == 16:
+                                values = [v >> 2 for row in rows for v in row]
+                                data = struct.pack(f'<{len(values)}i', *values)
+                                expected = b''.join((v << 8).to_bytes(3, 'little', signed=True) for v in values)
+                            stream.write_bytes(subprocess.check_output(
+                                [encoder, str(channels), '7', '96000', str(depth)], input=data))
+                            self.check_columns(stream, expected)
+
+    def check_columns(self, stream, expected):
+        decoded = stream.with_suffix('.s24le')
+        subprocess.run([BUILD / 'ooa_truehd_decode', '--presentation', '3', stream, decoded],
+                       check=True)
+        self.assertTrue(decoded.read_bytes() == expected, 'Fourth-presentation PCM differs')
+        if args.reference:
+            other = subprocess.check_output([args.reference, stream])
+            self.assertTrue(other == expected, 'Independent fourth-presentation PCM differs')
+
     def check_stream(self, stream, source, rows, offset):
         records = subprocess.check_output([BUILD / 'ooa_truehd_probe', '--embedded-oamd', stream])
         records = [json.loads(line) for line in records.splitlines()]
@@ -100,10 +125,7 @@ class FourthPresentation(unittest.TestCase):
         if offset:
             updates = [r['begin_sample'] for r in records if r['type'] == 'embedded_oamd_update']
             self.assertEqual(updates, list(range(offset, FRAMES, 1520)))
-        decoded = stream.with_suffix('.s24le')
-        subprocess.run([BUILD / 'ooa_truehd_decode', '--presentation', '3', stream, decoded],
-                       check=True)
-        self.assertTrue(decoded.read_bytes() == source, 'Fourth-presentation PCM differs')
+        self.check_columns(stream, source)
 
         rendered = stream.with_suffix('.f32le')
         command = [BUILD / 'ooa_truehd_render', '--target', '5.1']
@@ -143,6 +165,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path)
     parser.add_argument('harlettizer', type=Path)
+    parser.add_argument('--reference', help='external decoder accepting a file and emitting presentation 3 s24le')
     parser.add_argument('--remux', action='store_true',
                         help='also remux with local FFmpeg, check slots and render WAVE using the host CLI')
     args = parser.parse_args()

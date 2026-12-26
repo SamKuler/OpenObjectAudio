@@ -161,6 +161,7 @@ TruehdRenderResult TruehdRenderer::push(std::span<const std::uint8_t> bytes) {
     const auto au = st.decoder.push(bytes);
     TruehdRenderResult result{au.status, au.consumed_bytes, au.byte_offset, au.error};
     if (au.status != TruehdStatus::unit_ready) return result;
+    if (au.sample_rate != 48000) return st.fail(au.consumed_bytes, au.byte_offset, "requires_48khz");
     if (const auto reason = st.schedule(au); !reason.empty())
         return st.fail(au.consumed_bytes, au.byte_offset, reason);
     if (auto& coverage = st.coverage) {

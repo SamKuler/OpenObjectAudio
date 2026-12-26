@@ -15,7 +15,7 @@ namespace {
 constexpr auto usage = "ooa truehd decode [--presentation 0|1|2|3] [--start-sample N] [--frames N] input output.s24le\n"
     "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
     "Decode aligned TrueHD audio to interleaved signed 24-bit PCM at its source rate.\n"
-    "0/1/2 select compatibility audio. 3 exports fourth-presentation signals in declared slot order.\n"
+    "0/1/2 select compatibility audio. 3 exports 48 or 96 kHz fourth-presentation signals in declared slot order.\n"
     "Four-substream inputs require an explicit selection. Compatibility channels follow FFmpeg order.\n";
 
 // Raw s24le has no channel mask. Match FFmpeg's native channel order and

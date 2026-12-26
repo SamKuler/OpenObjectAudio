@@ -210,6 +210,46 @@ int head_motion() {
     return 0;
 }
 #endif
+
+#if OOA_ABI_MINOR >= 110
+void fourth_96k(const ooa_api_v1& api, ooa_truehd_config config) {
+    ooa_capability_query query{};
+    query.struct_size = sizeof(query);
+    query.feature = OOA_CAP_TRUEHD_DECODE;
+    query.required_flags = OOA_TRUEHD_FOURTH_96K;
+    ooa_capability_info info{};
+    info.struct_size = sizeof(info);
+    require(api.query_capability(&query, &info) == OOA_OK && info.supported);
+    config.required_flags = query.required_flags;
+    const auto data = file("fourth96.thd");
+    const auto load = [&](std::uint64_t offset, std::span<std::uint8_t> dst) {
+        require(offset <= data.size() && dst.size() <= data.size() - offset);
+        std::copy_n(data.data() + offset, dst.size(), dst.begin());
+    };
+    // Start in the short last AU, then restore earlier checkpoints. The
+    // unwrapped clock and each AU's original metadata survive partial reads.
+    ooa::TruehdSeekIndex index(api, config, 80, 3);
+    ooa::TruehdSeekIndex::Cursor cursor;
+    for (unsigned start : {176u, 79u, 160u, 0u}) {
+        unsigned at = start;
+        const auto n = index.read_next(cursor, start, 177, 99, data.size(), load,
+            [&](const ooa_truehd_block& b, unsigned first, unsigned count) {
+                const auto au = at / 80;
+                require(b.epoch == 99 && b.output_sample + first == 65520 + at);
+                require(b.frames == (au == 2 ? 17u : 80u) && b.channels == 3 && b.slots);
+                require(b.slots[0].kind == OOA_OAMD_BED && b.slots[0].bed_role == OOA_BED_LFE);
+                require((b.oamd_bytes != 0) == (au != 1));
+                if (au != 1) require(b.offset_known && b.sample_offset == (au == 0 ? 61u : 11u));
+                for (unsigned i = first; i < first + count; ++i, ++at) {
+                    require(b.planes[0][i] == (32 + au) / 512.f);
+                    require(b.planes[1][i] == 64 / 512.f && b.planes[2][i] == -96 / 512.f);
+                }
+            }, [] {});
+        require(n == 177 - start && at == 177);
+    }
+    require(index.frames() == 177 && index.sample_rate() == 96000 && index.checkpoints() == 3);
+}
+#endif
 } // namespace
 
 int main() try {
@@ -274,6 +314,9 @@ int main() try {
 
     ooa_api_v1 api{};
     require(ooa_get_api(1, 7, sizeof(api), &api) == OOA_OK);
+#if OOA_ABI_MINOR >= 110
+    if (api.abi_minor >= 110) fourth_96k(api, config);
+#endif
     ooa_capability_query query{};
     query.struct_size = sizeof(query);
 #if OOA_ABI_MINOR >= 107

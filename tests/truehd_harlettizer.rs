@@ -37,10 +37,16 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let channels = args.next().unwrap().parse().unwrap();
     let offset = args.next().unwrap().parse().unwrap();
+    let sample_rate = args.next().map_or(48_000, |s| s.parse().unwrap());
+    let bits = match args.next().as_deref() {
+        Some("16") => SampleBits::Sixteen,
+        Some("24") | None => SampleBits::TwentyFour,
+        _ => panic!("expected 16 or 24 input bits"),
+    };
     let mut encoder = Encoder::new(Config {
         channels,
-        sample_rate: 48_000,
-        bits: SampleBits::TwentyFour,
+        sample_rate,
+        bits,
     })
     .unwrap();
     let mut data = Vec::new();

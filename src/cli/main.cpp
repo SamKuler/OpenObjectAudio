@@ -1131,7 +1131,9 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
             supported_truehd = render_profiles(api, i);
         }
     }
-    json::array rates;
+    json::array rates, fourth_rates;
+    for (const int rate : truehd_fourth_rates)
+        if (truehd_fourth_rate_supported(api, rate)) fourth_rates.emplace_back(rate);
     for (const int rate : truehd_rates)
         if (truehd_rate_supported(api, rate)) rates.emplace_back(rate);
     const bool uhd = features.at("dts_uhd_objects").as_bool();
@@ -1141,6 +1143,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     const bool matrix_timing = has_adm_matrix_timing(api) && features.at("adm_read").as_bool();
     object report = {{"type", "capabilities"},
                      {"truehd_compatibility_rates", std::move(rates)},
+                     {"truehd_fourth_rates", std::move(fourth_rates)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
                      {"psr_5_1", api.abi_minor >= psr_5_1.abi_minor && scene},
                      {"psr_auto", api.abi_minor >= psr_auto.abi_minor && scene},

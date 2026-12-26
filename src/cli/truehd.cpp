@@ -14,6 +14,11 @@ bool truehd_rate_supported(const ooa_api_v1& api, int rate) {
            supports(api, OOA_CAP_TRUEHD_DECODE, rate == 48000 ? 0 : OOA_TRUEHD_NATIVE_RATES);
 }
 
+bool truehd_fourth_rate_supported(const ooa_api_v1& api, int rate) {
+    return std::ranges::find(truehd_fourth_rates, rate) != std::end(truehd_fourth_rates) &&
+           supports(api, OOA_CAP_TRUEHD_DECODE, rate == 48000 ? 0 : OOA_TRUEHD_FOURTH_96K);
+}
+
 TruehdSource truehd_source(const fs::path& path, std::optional<unsigned> stream, bool listing, bool available) {
     if (!fs::is_regular_file(path)) return TruehdSource::other;
     std::ifstream input(path, std::ios::binary);
@@ -112,10 +117,20 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     }
     const bool inspect = request.command == "inspect";
     config = request.config;
-    if (inspect) config.presentation = map.masks[3] && map.sample_rate == 48000
-                                          ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
-    if (map.sample_rate != 48000 && config.presentation < OOA_TRUEHD_FOURTH)
-        config.required_flags = OOA_TRUEHD_NATIVE_RATES;
+    if (inspect) config.presentation = map.masks[3] ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
+    if (map.sample_rate != 48000) {
+        if (config.layout != OOA_TRUEHD_SIGNALS) throw std::runtime_error("TrueHD rendering requires 48 kHz");
+        // Inspection may use the compatibility bed with an older library.
+        // An explicit signal export must keep the requested presentation.
+        if (config.presentation == OOA_TRUEHD_FOURTH && !truehd_fourth_rate_supported(api, map.sample_rate)) {
+            if (!inspect)
+                throw std::runtime_error("TrueHD fourth presentation decoding unavailable at " +
+                                         std::to_string(map.sample_rate) + " Hz");
+            config.presentation = OOA_TRUEHD_EIGHT;
+        }
+        config.required_flags = config.presentation == OOA_TRUEHD_FOURTH
+                                    ? OOA_TRUEHD_FOURTH_96K : OOA_TRUEHD_NATIVE_RATES;
+    }
     // Binaural readers keep the pending filter response only on request.
     if (input.replays() && config.layout == OOA_BINAURAL) config.required_flags |= OOA_TRUEHD_CLONEABLE;
     ooa_truehd_reader* handle{};

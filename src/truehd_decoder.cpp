@@ -240,7 +240,7 @@ struct Substream {
         }
     }
 
-    void read_row(Syntax& s, Row& row, bool final, unsigned frame) {
+    void read_row(Syntax& s, Row& row, bool final, unsigned frame, unsigned time_step) {
         std::array<unsigned, max_channels> bypass{};
         for (unsigned i = 0; i < matrix_count; ++i)
             if (matrices[i].bypass) bypass[i] = s.read(matrices[i].bypass);
@@ -264,15 +264,13 @@ struct Substream {
             }
             auto mixed = acc >> m.precision;
             if (interpolating || m.dither_scale) {
-                // Round the delta dot product down before the Q15 time step.
-                // All additions have Q15 precision. The remaining low bits
-                // of the positive fraction cannot carry into the final floor.
-                // Q19 dot products have magnitude <= 16 * 2^23 * 2^32. The time step
-                // uses the AU sample index even when this block changes rows.
+                // Round the delta dot product down before the Q16 time step.
+                // Only the positive fraction of the base enters this sum.
+                // Its lower bits cannot carry into the final floor.
                 const auto fraction = acc & ((std::int64_t{1} << m.precision) - 1);
-                const auto tick = 819 * frame;
-                const auto noise = dither.q15(matrix_count - i, frame, m.dither_scale);
-                mixed += (((fraction << 15) >> m.precision) + noise + (delta >> m.precision) * tick) >> 15;
+                const auto tick = time_step * frame;
+                const auto noise = dither.q16(matrix_count - i, frame, m.dither_scale);
+                mixed += (((fraction << 16) >> m.precision) + noise + (delta >> m.precision) * tick) >> 16;
             }
             const auto step = std::int64_t{1} << quant[m.target];
             const auto value = (mixed & -step) + bypass[i];
@@ -293,6 +291,9 @@ struct Substream {
         Syntax s{BitReader(data)};
         if (major && !s.bits.skip(restart.block_header_bit)) throw Failure{"short_restart"};
         if (final && restart.sync_word != 0x31ea) dither.fill_pool();
+        // Interpolation spans the nominal AU, including both blocks and
+        // any final padding. Its Q16 increment is 1638 at 48 kHz and 819 at 96 kHz.
+        const auto time_step = (1u << 16) / static_cast<unsigned>(samples.size());
         unsigned frames = 0;
         const unsigned limit = restart.sync_word == 0x31ea ? 4 : 2; // §4.6.1
         for (unsigned block = 0;; ++block) {
@@ -303,7 +304,7 @@ struct Substream {
                 parameters(s);
             }
             if (length < 8 || length > samples.size() - frames) throw Failure{"bad_block_size"};
-            for (unsigned i = 0; i < length; ++i, ++frames) read_row(s, samples[frames], final, frames);
+            for (unsigned i = 0; i < length; ++i, ++frames) read_row(s, samples[frames], final, frames, time_step);
             if (s.read(1)) break;
         }
         if (frames != samples.size()) throw Failure{"incomplete_frame"};
@@ -402,7 +403,8 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
     static constexpr SpeakerRole mono[]{centre};
     static constexpr SpeakerRole stereo[]{front_left, front_right};
     if (requested == TruehdPresentation::fourth) {
-        if (map.sample_rate != 48000) throw Failure{"requires_48khz"};
+        if (map.sample_rate != 48000 && map.sample_rate != 96000)
+            throw Failure{"unsupported_fourth_sample_rate"};
         if (!map.masks[3]) throw Failure{"missing_fourth_presentation"};
         return {3, map.masks[3], {}};
     }

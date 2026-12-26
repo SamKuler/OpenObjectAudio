@@ -95,9 +95,12 @@ class DitherTests(unittest.TestCase):
     def test_all_scales_and_rows(self):
         rows = [(i, 0, 0, 0, {i: 1}) for i in range(16)]
         controls = matrix(rows, scales=range(16), channels=16)
-        data = fourth(BED, 0, seed=0x123456, controls=controls, values=[0]*16, lengths=(8, 32))
-        self.compare(data, pcm([0] + [(level(16-i, t) * 2**i) // 128 for i in range(1, 16)]
-                               for t in range(40)))
+        for rate, size, width in ((0, 40, 64), (1, 80, 128)):
+            with self.subTest(rate_code=rate):
+                data = fourth(BED, 0, rate=rate, seed=0x123456, controls=controls,
+                              values=[0]*16, lengths=(8, size - 8))
+                self.compare(data, pcm([0] + [(level(16-i, t, width) * 2**i) // 128 for i in range(1, 16)]
+                                       for t in range(size)))
 
     def test_compatibility(self):
         matrices = [(i, 0, 0, {i: 1}) for i in range(8)]
@@ -124,18 +127,20 @@ class DitherTests(unittest.TestCase):
     def test_interpolation_rounding_and_bypass(self):
         rows = [(2, 3, 0, 2, {0: 3}), (1, 2, 0, 0, {2: -3})]
         controls = matrix(rows, [-3, 0], precision=1, scales=[1, 3])
-        data = fourth(THREE, 0, values=[-61, 22, 0], controls=controls, seed=0x123456,
-                      dither_shift=13, steps=(0, 0, 2), lengths=(16, 24),
-                      bypass=('00', '01', '10', '11'))
-        expected = []
-        for t in range(40):
-            # 183 / 16 floors to 11 before interpolation. Add dither before
-            # quantizing to multiples of 4. The second row sees the bypass.
-            a = Fraction(-183, 8) + Fraction(11*819*t, 32768) + Fraction(level(2, t), 64)
-            third = a // 4 * 4 + t % 4
-            second = (-12*third + level(1, t)) // 16
-            expected.append((-61, second, third))
-        self.compare(data, pcm(expected))
+        for rate, size, width, denominator in ((0, 40, 64, 32768), (1, 80, 128, 65536)):
+            with self.subTest(rate_code=rate):
+                data = fourth(THREE, 0, rate=rate, values=[-61, 22, 0], controls=controls, seed=0x123456,
+                              dither_shift=13, steps=(0, 0, 2), lengths=(16, size - 16),
+                              bypass=('00', '01', '10', '11'))
+                expected = []
+                for t in range(size):
+                    # 183 / 16 floors to 11 before interpolation. Add dither before
+                    # quantizing to multiples of 4. The second row sees the bypass.
+                    a = Fraction(-183, 8) + Fraction(11*819*t, denominator) + Fraction(level(2, t, width), 64)
+                    third = a // 4 * 4 + t % 4
+                    second = (-12*third + level(1, t, width)) // 16
+                    expected.append((-61, second, third))
+                self.compare(data, pcm(expected))
 
     def test_high_precision_delta(self):
         # Signed field extrema, a negative delta dot product, and a fractional

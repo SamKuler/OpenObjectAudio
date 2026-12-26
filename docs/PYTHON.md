@@ -77,22 +77,25 @@ library.dts_branch("collection.dtshd", layout="5.1", profile="native_core_v1",
 | 参数 | 用法 |
 | --- | --- |
 | `presentation` | 兼容呈现用 `"two"`、`"six"`、`"eight"`。省略布局时默认 `"auto"`。四子流输入须明确选择呈现，原始第四呈现用 `"fourth"`。 |
-| `native_rates` | 兼容呈现设为 `True` 时支持 44.1、48、88.2、96、176.4、192 kHz。第四呈现和空间渲染限 48 kHz。 |
+| `native_rates` | 默认 `False`，只接收 48 kHz。输出源信号时设为 `True`，兼容呈现接收 44.1、48、88.2、96、176.4、192 kHz，第四呈现接收 48、96 kHz（ABI 1.110）。 |
 | `layout` | 留空输出源信号。传入 `"5.1"`、`"7.1.4"`、`"9.1.6"` 等[原生布局](formats/truehd.md#第四呈现渲染)或 `"binaural"` 时默认选择第四呈现，需要渲染后端。 |
 | `native_profile` | 选择原生算法，例如 `"ooa-room-v1"`。省略时使用库默认值。`cold_start_first_target` 与 `assume_au_offset` 沿用 [C 读取器](HOST_API.md#truehd-的-c-接口)的约定。 |
 | `binaural_filters`、`cloneable` | 双耳滤波器名称见 `library.binaural_filters()`。需要快照时启用 `cloneable=True`。 |
 | `epoch` | 初始时间线编号，默认 0。重置或进入下一个连续区间时递增。 |
 
 ```python
-def read_fba(library, path, write_pcm):
-    with open(path, "rb") as source, library.truehd_reader(presentation="fourth") as reader:
+def read_fba(library, path, write_pcm, *, native_rates=False):
+    with open(path, "rb") as source, library.truehd_reader(
+            presentation="fourth", native_rates=native_rates) as reader:
         for block in reader.decode(iter(lambda: source.read(65536), b"")):
             write_pcm(block.planes, block.sample_rate)
 ```
 
+读取 96 kHz 第四呈现时，先确认 `96000 in library.capability_report()["truehd_fourth_rates"]`，再调用 `read_fba(library, path, write_pcm, native_rates=True)`。输出保持源采样率，每个 AU 在 48 kHz 下最多 40 帧，在 96 kHz 下最多 80 帧。旧库上显式请求第四呈现的扩展采样率时，创建读取器会抛出 `ooa.CapabilityError`。扬声器和双耳渲染仍限 48 kHz，`native_rates=True` 与 `layout` 同用会抛出 `ValueError`。
+
 `decode(chunks)` 在输入迭代结束后排空。手动模式用 `push(data)` 取得已消费字节数与一个块或 `None`，按消费量继续提交余下字节。文件结束后反复调用 `finish()` 直到 `ooa.END`。`clone(epoch)` 复制当前解码历史和迭代器正在消费的块的余下输入，后续数据由宿主另行提供。`reset()` 清除旧时间线与错误。
 
-源信号按 `roles` 辨识声道，第四呈现用 `slots` 标明声床、ISF 或动态对象身份。`oamd` 保存当前 AU 的元数据载荷，`sample_offset` 为可选样本偏移。双耳输出顺序为左耳、右耳。`start_sample` 等于 `output_sample - delay_samples`，预卷时可为负值。`filter_tail=True` 表示没有源 AU 的滤波尾音。
+源信号按 `roles` 辨识声道，第四呈现用 `slots` 标明声床、ISF 或动态对象身份。`oamd` 保存当前 AU 的元数据载荷，`sample_offset` 按码流原单位返回可选偏移。双耳输出顺序为左耳、右耳。`start_sample` 等于 `output_sample - delay_samples`，按 `block.sample_rate` 计帧，预卷时可为负值。`filter_tail=True` 表示没有源 AU 的滤波尾音。
 
 ## TrueHD 分段供给
 
@@ -196,7 +199,9 @@ def play_segments(library, init, segments, write_pcm):
 | 1.108 | `mpegh_fd_bed_downmix` |
 | 1.109 | [`ac4_ajoc_slots`、`ac4_direct_slots`](#ac-4-信号槽位) |
 
-`truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。[TrueHD 读取器](#truehd-解码与渲染)可直接交付源信号或渲染后的 PCM。本地文件的跳转与索引见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
+`library.capability_report()["truehd_fourth_rates"]` 列出[第四呈现源信号](#truehd-解码与渲染)的采样率，单位为 Hz。缺少 TrueHD 解码器时为 `[]`，支持基础解码时为 `[48000]`。ABI 1.110 起，封装在 `truehd_decode` 查询上单独指定 `OOA_TRUEHD_FOURTH_96K`，支持时返回 `[48000, 96000]`。能力编号保持不变。
+
+`truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。本地文件的跳转与索引见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
 `library.capability_report()` 另给出 ABI、缺省原生渲染算法和逐个查询所得的原生算法名称与 ID，字段与 `ooa capabilities` 对应。`oamd_prepare` 仅表示 C 接口可分步准备和执行 OAMD 扬声器渲染。Python 的 `Renderer.process()` 在调用线程完成整帧渲染和 PCM 复制，适合离线处理。全局 `realtime` 仍为 `False`。
 

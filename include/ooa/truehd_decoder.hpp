@@ -28,7 +28,8 @@ struct TruehdPcmResult {
     std::span<const SpeakerRole> speakers{};
     // Presentation 3 has signals in declared slot order instead of a speaker layout.
     std::vector<OamdSlot> fourth_slots{};
-    // New metadata on this AU only. An absent offset has no inferred timestamp.
+    // New metadata on this AU only. Coded offsets are preserved as read.
+    // Object rendering and its mapping to the PCM timeline require 48 kHz.
     std::optional<TruehdOamd> oamd{};
     // Signed 24-bit interleaved PCM at sample_rate Hz. Read frames * channels on unit_ready.
     std::array<std::int32_t, max_frames * max_channels> pcm{};
@@ -37,7 +38,7 @@ struct TruehdPcmResult {
 };
 
 // Serial worker for aligned FBA at a single sample rate. Begin at a major sync.
-// Compatibility presentations use 44.1 or 48 kHz and their 2x/4x rates. Fourth requires 48 kHz.
+// Compatibility presentations use 44.1 or 48 kHz and their 2x/4x rates. Fourth signals use 48 or 96 kHz.
 // Four-substream carriers require an explicit presentation.
 // Resubmit the unconsumed suffix after each AU. A failure is sticky until reset.
 class TruehdDecoder {

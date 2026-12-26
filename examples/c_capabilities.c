@@ -109,6 +109,12 @@ int main(void) {
            api.abi_minor >= 101 && supports(&api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_AUTO) ? "true" : "false",
            api.abi_minor >= 101 && clone && supports(&api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_AUTO | OOA_SCENE_CLONEABLE)
                ? "true" : "false");
+    fputs(",\"truehd_fourth_rates\":[", stdout);
+    if (supported[OOA_CAP_TRUEHD_DECODE]) {
+        fputs("48000", stdout);
+        if (supports(&api, OOA_CAP_TRUEHD_DECODE, OOA_TRUEHD_FOURTH_96K)) fputs(",96000", stdout);
+    }
+    fputc(']', stdout);
     const _Bool motion = api.abi_minor >= 106 &&
         api.written_size >= offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose) &&
         api.truehd_add_head_pose && supports(&api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONE_HEAD_POSES);

@@ -218,6 +218,8 @@ class WrapperTests(unittest.TestCase):
                 elif abi >= (1, 106):
                     # The stream CLI reported the flag before the Python wrapper did.
                     self.assertIs(reported.pop("truehd_binaural_head_poses"), features["truehd_binaural"])
+                if abi >= (1, 110):
+                    fields += ("truehd_fourth_rates",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 self.assertEqual({key: reported[key] for key in report}, report)
@@ -623,6 +625,71 @@ class WrapperTests(unittest.TestCase):
                     self.library.call_typed("truehd_destroy", (None, ooa.P), reader)
                 self.assertEqual(status, ooa.OK if features[feature] else -4)
                 self.assertEqual(bool(reader), features[feature])
+
+    def test_truehd_fourth_signal_rates(self):
+        lib = self.library
+        if lib.abi < (1, 110) and not hasattr(ooa, "TRUEHD_FOURTH_96K"):
+            self.skipTest("Python package predates the fourth-presentation rate query")
+        with patch.object(lib, "abi", (1, 6)):
+            self.assertEqual(lib.capability_report()["truehd_fourth_rates"], [])
+        with patch.object(lib, "abi", (1, 109)):
+            self.assertEqual(lib.capability_report()["truehd_fourth_rates"], [48000])
+            with self.assertRaises(ooa.CapabilityError) as old:
+                lib.truehd_reader(presentation="fourth", native_rates=True)
+            self.assertEqual(old.exception.feature, "truehd_fourth_96k")
+            self.assertFalse(old.exception.recognized)
+        for layout in ("5.1", "binaural"):
+            with self.assertRaises(ValueError):
+                lib.truehd_reader(layout=layout, native_rates=True)
+        if lib.abi < (1, 110):
+            return
+
+        from truehd_fourth import fourth, high_rate_vectors
+        self.assertEqual(lib.capability_report()["truehd_fourth_rates"], [48000, 96000])
+        with lib.truehd_reader(presentation="fourth") as reader:
+            with self.assertRaises(ooa.Error) as rejected:
+                list(reader.decode([fourth(rate=1)]))
+            self.assertEqual(rejected.exception.status_name, "unsupported")
+
+        with lib.truehd_reader(presentation="fourth", native_rates=True) as reader:
+            for name, raw, expected in high_rate_vectors():
+                with self.subTest(vector=name):
+                    blocks = list(reader.decode(raw[i:i+17] for i in range(0, len(raw), 17)))
+                    reader.reset()
+                    start = 0
+                    for block in blocks:
+                        self.assertEqual((block.presentation, block.sample_rate, block.start_sample),
+                                         ("fourth", 96000, start))
+                        self.assertEqual(len(block.slots), block.channels)
+                        start += block.frames
+                    actual = [v * 2**23 for b in blocks for row in zip(*b.planes) for v in row]
+                    self.assertEqual(actual, [int.from_bytes(expected[i:i+3], "little", signed=True)
+                                              for i in range(0, len(expected), 3)])
+            normal, = reader.decode([fourth()])
+            self.assertEqual((normal.sample_rate, normal.frames), (48000, 40))
+
+    def test_truehd_fourth_96k_segment_clock(self):
+        if self.library.abi < (1, 110):
+            self.skipTest("requires 96 kHz fourth-presentation signals")
+        from truehd_containers import mp4
+        from truehd_fourth import THREE, evolution, fourth, minor
+        from truehd_fragmented import fragment, initialization
+        from truehd_render import points
+
+        # Each 80-sample AU spans 40 track ticks. The Evolution offset
+        # belongs to the bitstream and is delivered unchanged.
+        payload = points("L", "R", lfe=True)
+        units = [fourth(THREE, 0, rate=1, extra=evolution(payload, 7)), minor(1, (-61, 22, 33), size=80)]
+        init = initialization(mp4((units, 48000, None, 0), rate=96000))
+        with self.library.truehd_feed(init) as feed, \
+                self.library.truehd_reader(presentation="fourth", native_rates=True) as reader:
+            feed.schedule(3)
+            feed.finish()
+            feed.deliver(feed.next_request().ticket, fragment(1, (1, 240, units), default_duration=40))
+            a, b = reader.decode_feed(feed)
+        self.assertEqual((a.start_sample, b.start_sample, b.frames), (0, 80, 80))
+        self.assertEqual((a.origin.timescale, a.origin.decode_time, b.origin.decode_time), (48000, 240, 280))
+        self.assertEqual((a.oamd, a.sample_offset), (payload, 7))
 
     def test_dts_uhd_sync_windows(self):
         if not hasattr(self.library, "dts_uhd_find_sync"):

@@ -10,7 +10,8 @@ import tempfile
 import unittest
 
 from cli_tests import matroska_tracks, mkv_audio, wav_payload, wave_with_fact
-from truehd_containers import access_units, audible, clock, cut, matroska, mp4, segmented_track, edit_list
+from truehd_containers import (access_units, audible, clock, cut, edit_list, fourth_96k_cases,
+                               matroska, mp4, segmented_track)
 from truehd_fragmented import fragment, initialization
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
@@ -180,6 +181,52 @@ class TruehdCliTests(RenderCase):
                 pcm = b''.join(struct.pack('<6f', *(v / 2**23 for v in row)) for row in samples)
                 rows = self.invoke('decode', src, '--base', '--overwrite')
                 self.check_wave(rows, 6, pcm, rate)
+
+    def test_fourth_rate_selection(self):
+        # Both rates have 80 frames per AU. Only 96 kHz supports
+        # presentation 3. The eight-channel compatibility bed works at both.
+        for code, rate in ((1, 96000), (9, 88200)):
+            with self.subTest(rate=rate):
+                src = self.source('four.thd', fourth(rate=code))
+                inspected = self.invoke('inspect', src)
+                self.assertEqual(inspected[0]['presentation'], 3 if rate == 96000 else 2)
+                base = self.invoke('decode', src, '--base', '--overwrite')
+                bed = struct.pack('<8f', *(n / 2**23 for n in range(1, 9))) * 80
+                self.check_wave(base, 8, bed, rate)
+                if rate == 88200:
+                    self.invoke('decode', src, '--scene', '--overwrite', error=True)
+                    continue
+                slots = self.invoke('decode', src, '--scene', '--overwrite')
+                signals = struct.pack('<12f', *(n / 2**23 for n in range(1, 13))) * 80
+                self.check_wave(slots, 12, signals, rate, expected_mask=0)
+
+    def test_fourth_96k(self):
+        # Inspection follows original AUs. Export follows edits, codec
+        # padding and the 96 kHz media clock, including replayed samples.
+        for name, data, samples, clock_rate in fourth_96k_cases():
+            with self.subTest(container=name):
+                src = self.source(name, data)
+                track, = self.invoke('tracks', src)
+                self.assertEqual((track['codec_supported'], track['sample_rate']), (True, 96000))
+                head, segment, *frames, end = self.invoke('inspect', src)
+                self.assertEqual((head['presentation'], head['sample_rate'], end['frames']), (3, 96000, 3))
+                self.assertEqual([(r['output_sample'], r['frames'], r['substream_mask']) for r in frames],
+                                 [(0, 80, 8), (80, 80, 8), (160, 63, 8)])
+                self.assertEqual([(r['oamd_bytes'], r['sample_offset']) for r in frames],
+                                 [(len(points('L', lfe=True)), 63), (0, None), (0, None)])
+                if clock_rate:
+                    self.assertEqual(head['time_base'], [1, clock_rate])
+                    self.assertEqual([r['packet_pts'] for r in frames],
+                                     [0, 75, 150] if clock_rate == 90000 else [125, None, None])
+                rows = self.invoke('decode', src, '--scene', '--overwrite')
+                self.assertEqual(rows[0]['presentation'], 3)
+                self.assertEqual(rows[1]['channel_order'], segment['channel_order'])
+                self.assertEqual([(s['kind'], s['bed_role'], s['dynamic_ordinal']) for s in segment['channel_order']],
+                                 [(2, 3, 0), (4, 0, 0), (4, 0, 1)])
+                pcm = b''.join(struct.pack('<3f', *(x / 2**23 for x in row)) for row in samples)
+                self.check_wave(rows, 3, pcm, 96000)
+                self.assertEqual(rows[-1]['exported_edit_silence'], 6 if clock_rate == 90000 else 0)
+                self.invoke('render', src, '--target', '5.1', '--overwrite', error=True)
 
     def test_edit_list_and_explicit_segment(self):
         movie = self.source('cuts.mp4', mp4((self.units, 48000, None, 84),

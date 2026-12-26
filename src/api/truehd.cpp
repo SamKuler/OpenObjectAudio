@@ -183,7 +183,7 @@ ooa_status decode_block(ooa_truehd_reader& r, std::span<const uint8_t> bytes, ui
     if (au.status == TruehdStatus::error) return stream_error(r, au.error, au.byte_offset);
     if (au.status == TruehdStatus::need_input) return OOA_NEED_INPUT;
     if (au.status == TruehdStatus::end) return OOA_END;
-    if (!(r.flags & OOA_TRUEHD_NATIVE_RATES) && au.sample_rate != 48000)
+    if (!(r.flags & (OOA_TRUEHD_NATIVE_RATES | OOA_TRUEHD_FOURTH_96K)) && au.sample_rate != 48000)
         return stream_error(r, "requires_48khz", au.byte_offset);
     block.sample_rate = au.sample_rate;
     block.source_byte_offset = au.byte_offset;
@@ -241,11 +241,13 @@ ooa_status OOA_CALL truehd_create(const ooa_truehd_config* config, ooa_truehd_re
     *out = nullptr;
     ooa_truehd_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_truehd_config, layout)); s != OOA_OK) return s;
-    if (c.required_flags & ~(OOA_TRUEHD_NATIVE_RATES | OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES))
+    constexpr uint32_t rate_flags = OOA_TRUEHD_NATIVE_RATES | OOA_TRUEHD_FOURTH_96K;
+    if (c.required_flags & ~(rate_flags | OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES))
         return OOA_UNSUPPORTED;
     if (c.required_flags & OOA_TRUEHD_CLONE_HEAD_POSES) c.required_flags |= OOA_TRUEHD_CLONEABLE;
     if ((c.required_flags & OOA_TRUEHD_CLONEABLE) && c.layout != OOA_BINAURAL) return OOA_INVALID_ARGUMENT;
-    if ((c.required_flags & OOA_TRUEHD_NATIVE_RATES) && (c.layout || c.presentation == OOA_TRUEHD_FOURTH))
+    const auto allowed_rate = c.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K : OOA_TRUEHD_NATIVE_RATES;
+    if (const auto requested = c.required_flags & rate_flags; requested && (c.layout || requested != allowed_rate))
         return OOA_INVALID_ARGUMENT;
     if (c.presentation > OOA_TRUEHD_AUTO || c.screen_known > 1 || c.cold_start_first_target > 1 ||
         c.assume_au_offset > 1 || (c.layout && c.presentation != OOA_TRUEHD_FOURTH) ||

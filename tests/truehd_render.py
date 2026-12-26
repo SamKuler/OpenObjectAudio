@@ -145,6 +145,13 @@ class RenderCase(unittest.TestCase):
 
 
 class RenderTests(RenderCase):
+    def test_96khz_requires_a_render_clock(self):
+        # Even a short final AU still has a 96 kHz source clock.
+        extra = evolution(points('L', 'R', snap=True), 7)
+        for pad in (0, 63):
+            with self.subTest(pad=pad):
+                self.render(fourth(THREE, 0, rate=1, extra=extra, pad=pad), error='requires_48khz')
+
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional encoded-block comparison')
     def test_relocated_encoded_audio(self):
         # FFmpeg encodes the mono sine or the six sines and signed stereo

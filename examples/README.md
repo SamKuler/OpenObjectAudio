@@ -63,7 +63,13 @@ ABI 1.43 起，`ooa_c_dts input.dts mix 0` 按第一个节目的[多资产混音
 /tmp/ooa-examples/ooa_c_truehd input.thd binaural
 ```
 
-[`c_truehd.c`](c_truehd.c) 通过 ABI 1.7 按 4 KiB 读取连续 FBA 裸流，统计访问单元、有效帧、通道数和最大绝对值。`base` 查询扩展采样率并读取兼容呈现 2，允许复制低阶音频。`signals` 读取 48 kHz 第四呈现的原始信号。渲染选项需要对应的扬声器或双耳后端。双耳统计补偿滤波延迟并截去节目结束后的余响。对于已确认将零外层偏移省略的编码器，可在渲染选项后传入 `--assume-au-offset`。MKV、MP4 选轨示例见 [TrueHD 文件工具](../docs/formats/truehd.md#文件工具与容器)。
+[`c_truehd.c`](c_truehd.c) 最低要求 ABI 1.7，按 4 KiB 读取连续 FBA 裸流，统计采样率、访问单元、有效帧、通道数和最大绝对值。
+
+- `signals`（默认）读取第四呈现的原始信号。示例通过 `OOA_CAP_TRUEHD_DECODE` 查询 ABI 1.110 引入的 `OOA_TRUEHD_FOURTH_96K`。支持时可读取 48 和 96 kHz，旧库沿用 48 kHz。
+- `base` 读取兼容呈现 2，允许复制低阶音频。示例独立查询 `OOA_TRUEHD_NATIVE_RATES`，支持时可读取 44.1 和 48 kHz 及各自的两倍、四倍采样率。
+- `7.1.4` 和 `binaural` 仅渲染 48 kHz 第四呈现，需要对应的扬声器或双耳后端。双耳统计补偿滤波延迟并截去节目结束后的余响。对于已确认将零外层偏移省略的编码器，可在渲染选项后传入 `--assume-au-offset`。
+
+MKV、MP4 选轨示例见 [TrueHD 文件工具](../docs/formats/truehd.md#文件工具与容器)。
 
 ## 裸流解码
 

@@ -256,7 +256,7 @@ build/ooa truehd render --target binaural --filters oar-direct objects.thd headp
 | 88.2、96 kHz | 80 | 128 |
 | 176.4、192 kHz | 160 | 256 |
 
-解码器按原采样率输出，`TruehdPcmResult::sample_rate` 给出 Hz。兼容呈现可通过 `ooa decode --base` 写入同采样率 WAVE。C 宿主使用 [`OOA_TRUEHD_NATIVE_RATES`](../HOST_API.md#truehd-的-c-接口) 启用扩展，第四呈现及其渲染仍限 48 kHz。
+解码器按原采样率输出，`TruehdPcmResult::sample_rate` 给出 Hz。兼容呈现可通过 `ooa decode --base` 写入同采样率 WAVE。C 宿主使用 [`OOA_TRUEHD_NATIVE_RATES`](../HOST_API.md#truehd-的-c-接口) 启用兼容呈现的六档采样率。第四呈现的源信号另用 `OOA_TRUEHD_FOURTH_96K`，渲染仍限 48 kHz。
 
 `--presentation 0`、`1`、`2` 分别请求标称 2、6、8 路呈现。C++ 构造参数对应 `TruehdPresentation::two_channel`、`six_channel`、`eight_channel`。`reset` 保留选择。呈现可以复用低阶音频，例如标称 8 路呈现复制 5.1 时实际交付 6 路。返回结果中的 `presentation` 是请求或自动选中的索引，`substream_mask` 是实际使用的物理子流，`speakers` 按 PCM 列给出静态存储的扬声器身份。
 
@@ -301,13 +301,17 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 
 ### 第四呈现的源信号
 
-`--presentation 3` 和 `TruehdPresentation::fourth` 启用实验性 48 kHz 路径。掩码 8、12、14、15 分别引用子流 3、2+3、1+2+3 和 0+1+2+3。解码器按各段重启头的范围拼接连续源列，应用第四段的矩阵、输出移位与 `ch_assign`。使用低阶的原始预测结果，低阶呈现自身的矩阵仅影响显式选择该呈现的解码。
+第四呈现的源信号解码处于实验阶段。`--presentation 3` 和 `TruehdPresentation::fourth` 按原采样率交付 [48 或 96 kHz](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-home-theater.pdf#page=12) 源列，每 AU 分别为 [40 或 80 帧](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=9)。`output_sample` 按源采样率推进，`frames` 已扣除尾部填充。C 宿主从 ABI 1.110 起可对 `OOA_CAP_TRUEHD_DECODE` 查询 `OOA_TRUEHD_FOURTH_96K`，再用同一标志创建 `OOA_TRUEHD_FOURTH`、`OOA_TRUEHD_SIGNALS` 读取器。未设置该标志的 C 读取器仍限 48 kHz。
+
+掩码 8、12、14、15 分别引用子流 3、2+3、1+2+3 和 0+1+2+3。解码器按各段重启头的范围拼接连续源列，应用第四段的矩阵、输出移位与 `ch_assign`。使用低阶的原始预测结果，低阶呈现自身的矩阵仅影响显式选择该呈现的解码。
 
 `fourth_slots` 的每个元素对应一列输出整数，`speakers` 留空。文件工具按此顺序输出并打印列名。动态专用节目的可选 LFE 排在最前。混合节目先输出床，再输出按环与序号排列的 ISF，最后输出动态信号。列名代表编码后的信号身份，`Obj1` 表示本节目的第一个动态信号。上游空间聚类可能已合并制作工程中的对象。扬声器输出由第四呈现渲染器计算。
 
 `0x31EC` 的两个块均可更新矩阵。基准行描述、增量格式和增量值按行号独立继承。基准行描述提供目标列、精度、移位、旁路位数、噪声字段和源列掩码，随后按行读取系数。掩码最低位对应源列 0。每行最多 3 个旁路位和一个 4 位噪声量级。重设基准行可沿用增量。关闭插值清空活动行的增量值并保留格式。
 
-插值使用当前 AU 的采样序号 `i`，第二块继续计数。设 `a` 为基准行与当前信号的点积，`d` 为增量行点积，均已应用系数精度及移位。噪声值为 `n` 时，量化和加旁路位之前的值为 `floor(a + floor(d) × 819 × i / 32768 + n)`。末块的基准行加完整增量得到下一 AU 的起点。系数、增量及端点共用 19 个二进制小数位，取值范围为 [−8192, 8192)。行的净小数位数等于分数位数减去系数移位再加增量精度，最大值为 15 − (−1) + 3 = 19。实现用 64 位有符号整数保存定点值和计算点积，16 项累加的绝对值上界为 $16 \times 2^{23} \times 2^{32}=2^{59}$。新增的第 19 位由[自写码流](../../tests/truehd_fourth.py)与有理数逐样本对照，另核对矩阵噪声及索引恢复。
+插值使用当前 AU 的采样序号 `i`，第二块继续计数。设 `a` 为基准行与当前信号的点积，`d` 为增量行点积，均已应用系数精度及移位，`n` 为噪声值。[时间步长](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L756-L825)取 `q = floor(65536 / 每 AU 标称帧数)`，48 kHz 为 1638，96 kHz 为 819。量化和加旁路位之前的值为 `floor(a + floor(d) × q × i / 65536 + n)`。短尾 AU 使用相同的标称步长。
+
+末块的基准行加完整增量得到下一 AU 的起点。系数、增量及端点共用 19 个二进制小数位，取值范围为 [−8192, 8192)。行的净小数位数等于分数位数减去系数移位再加增量精度，最大值为 15 − (−1) + 3 = 19。实现用 64 位有符号整数保存定点值和计算点积，16 项累加的绝对值上界为 $16 \times 2^{23} \times 2^{32}=2^{59}$。第 19 位由[自写码流](../../tests/truehd_fourth.py)与有理数逐样本对照，另核对矩阵噪声及索引恢复。独立解码器 truehd 0.9.0 [采用 18 位小数](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L1214-L1237)。四个 48 kHz 边界向量需要第 19 位，独立解码器的结果超出有符号 24 位整数范围。这四例以有理数公式为准。
 
 ### 块解码与校验
 
@@ -323,7 +327,9 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 
 ## 内嵌 OAMD
 
-`ooa probe --embedded-oamd` 以单一稳定节目为单位检查全部 AU，要求至少一个匹配的 OAMD。第四呈现的 PCM 解码也使用同一[读取路径](../../src/truehd_probe.cpp)，允许仅含音频的段。需要保留元数据时读取 C++ 结果的 `oamd` 字段，包含本 AU 新增的原始载荷字节、解析后的元素、外层配置和保护码。没有新载荷时该字段为空。调用方可在下一次 `push`、`reset` 或销毁解码器后继续读取之前的结果。
+`ooa probe --embedded-oamd` 以单一稳定的 48 kHz 节目为单位检查全部 AU，要求至少一个匹配的 OAMD。第四呈现的 PCM 解码也使用同一[读取路径](../../src/truehd_probe.cpp)，允许仅含音频的段。需要保留元数据时读取 C++ 结果的 `oamd` 字段，包含本 AU 新增的原始载荷字节、解析后的元素、外层配置和保护码。没有新载荷时该字段为空。调用方可在下一次 `push`、`reset` 或销毁解码器后继续读取之前的结果。
+
+96 kHz 源列解码照常校验载荷与槽位身份，保留 Evolution 偏移、OAMD 偏移与渐变字段的原有单位。这些字段到 96 kHz 输出时钟的映射仍需独立参考验证。以下更新时刻、覆盖区间和渲染规则适用于 48 kHz。
 
 - 以 major sync 标志 `0x1000` 和已校验的 EXTRA_DATA 为入口。按扩展区内的 12 位字节数限定 Evolution v0，复用 EMDF 载荷语法，读取 ID 11。该标志在 2018 年高层说明中属于保留位，具体用法来自独立实现对照。普通 EMDF 的同步字和保护要求保持不变。Evolution 接受字节对齐的零填充。若声明长度为奇数字节，允许计入奇偶校验前的整字对齐填充，至多 15 个零位。外偏限单组 11 位，续位为 1 时拒绝。
 - 每 AU 接受一个可唯一识别的 OAMD。检查床实例和扬声器、ISF 格式与环内序号、动态对象序号。重复 ID、截断、未知列顺序或槽位不符会失败。选择兼容呈现时对第四呈现的载荷内容保持独立。
@@ -364,7 +370,14 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 
 ## 可重复验证
 
-[独立编码器对照](../../tests/truehd_harlettizer.py)使用 [harlettizer 的固定版本](https://github.com/harletty/harlettizer/tree/b623e525b3c46d26386f00531bae0a17b3a6e842)在独立测试进程中编码自写 PCM。测试读取已有的本地源码，使用 Rust 2024 工具链，OOA 与 SDK 均不链接该编码器。测试包含阶跃、分列正弦、错位冲激和确定性噪声，交叉 9、12、14、16 列与三种外层偏移。48 条码流各 8,017 帧，共核对 4,906,404 个源整数和 2,308,896 个 5.1 输出样本。可选 `--remux` 用 FFmpeg 分别封装 MKV 与 MP4，经独立工具检查源整数，再对照主 CLI 的 WAVE 负载。该组验证独立编码器的压缩码流互操作。发行曲另见下文。
+[独立编码器对照](../../tests/truehd_harlettizer.py)使用 [harlettizer 的固定版本](https://github.com/harletty/harlettizer/tree/b623e525b3c46d26386f00531bae0a17b3a6e842)在独立测试进程中编码自写 PCM。测试读取已有的本地源码，使用 Rust 2024 工具链，OOA 与 SDK 均不链接该编码器。测试包含阶跃、分列正弦、错位冲激和确定性噪声，覆盖 9、12、14、16 列。每条码流均为 8,017 帧，末 AU 保留 17 帧。`--reference PATH` 可调用独立解码程序，传入裸流路径，从标准输出读取呈现 3 的 s24le。以下两组的源整数、OOA 输出和 [truehd 0.9.0 的第四呈现输出](https://github.com/truehdd/truehdd/blob/e004cb7965c6d8ac79a3a59484650f8f789291d9/truehd/src/process/decode.rs#L79-L121)逐字节一致。
+
+| 采样率 | 制样条件 | 码流 | 每条 AU 数 | 核对的源整数 |
+| --- | --- | ---: | ---: | ---: |
+| 48 kHz | 24 位，外层偏移缺省、7 或 39 | 48 | 201 | 4,906,404 |
+| 96 kHz | 16 位或 24 位，外层偏移 7 | 32 | 101 | 3,270,936 |
+
+16 位输入左移 8 位后与解码的 24 位整数比较。48 kHz 组另核对 2,308,896 个 5.1 输出样本，可选 `--remux` 用 FFmpeg 分别封装 MKV 与 MP4，再检查源整数和主 CLI 的 WAVE 负载。96 kHz 组验证源列与有效长度，商业编码器和扬声器渲染仍需单独验证。
 
 ```sh
 python3 -B tests/truehd_harlettizer.py build /path/to/harlettizer --remux

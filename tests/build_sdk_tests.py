@@ -2390,7 +2390,7 @@ class PackageTests(unittest.TestCase):
 #include <ooa/ooa.h>
 #include <string.h>
 static ooa_status OOA_CALL query(const ooa_capability_query* q, ooa_capability_info* out) {
-    if (q->feature > OOA_CAP_TRUEHD_BINAURAL) return OOA_UNSUPPORTED;
+    if (q->feature > OOA_CAP_TRUEHD_BINAURAL || q->required_flags) return OOA_UNSUPPORTED;
     out->library_version = "0.2.0";
     out->supported = q->feature == OOA_CAP_TRUEHD_DECODE;
     return OOA_OK;
@@ -2439,6 +2439,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         names = list(local["features"])
         self.assertEqual(local["unrecognized_features"], names[names.index("dts_decode"):])
         self.assertTrue(local["features"]["truehd_decode"])
+        self.assertEqual(local["truehd_fourth_rates"], [48000])
         self.assertFalse(local["features"]["dts_decode"])
         self.assertFalse(local["features"]["dts_fixed_heights"])
         self.assertFalse(local["features"]["dts_uhd_objects"])

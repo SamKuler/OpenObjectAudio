@@ -35,11 +35,11 @@ public:
     }
 
     // Rows are numbered from 1 at the end of the matrix. Level * 2^(scale-7)
-    // enters the same Q15 sum as the fractional dot product and interpolation.
-    std::int32_t q15(unsigned reverse_row, unsigned frame, unsigned scale) const {
+    // enters the same Q16 sum as the fractional dot product and interpolation.
+    std::int32_t q16(unsigned reverse_row, unsigned frame, unsigned scale) const {
         if (!scale) return 0;
         const auto index = (reverse_row + (2 * reverse_row + 1) * frame) & (pool_size_ - 1);
-        return pool_[index] * (1 << (scale + 8));
+        return pool_[index] * (1 << (scale + 9));
     }
 
 private:
