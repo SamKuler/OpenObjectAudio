@@ -303,7 +303,7 @@ ooa streams decode mpegh-fd bed.mhas stereo.f32le --downmix-layout 2
 ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-layout 6 --timeline movie
 ```
 
-- 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
+- 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。另支持将 LC Level 4 的 CICP 13（22.2）用作矩阵输入。该布局要求显式选择下混，直接输出 24 路仍返回 `unsupported`。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
 - 执行被动矩阵，要求 `downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`、`equalizerPresent=0`。类型 1 缺少被动标志，Fraunhofer 解码器会启用主动下混，OOA 返回不支持。
 - 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{d_{ij}/20}$，$d_{ij}$ 为码流给出的分贝数。保留原始增益和浮点幅值，矩阵本身增加 0 点延迟。
 - [紧凑矩阵](../../src/mpegh/downmix.cpp)先把同一仰角、方位互为镜像的左右扬声器组成一项，正中和未配对的扬声器各占一项。镜像对以左侧为首，增益展开后恢复 PCM 槽序。`mixLFEOnlyToLFE=1` 时省略 LFE 与全频之间的路径，LFE 到 LFE 的存在位单独读取。
@@ -312,7 +312,7 @@ ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-la
 
 `useCompactTemplate=1` 时，稀疏游程码描述路径存在位与模板的异或值。模板只预测路径，实际增益仍逐项解码。信号组须[指定或继承 CICP 布局](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L664-L688)。显式列表和灵活布局即使具有同样的扬声器顺序，也只能使用无模板的矩阵。
 
-三种模板均以 CICP 6 为目标，共有的前置对、中置、LFE 和环绕对各自对应同名输出。源布局末尾额外一对的预测路径见下表。开启 LFE 隔离时，LFE 到 LFE 的单独存在位直接生效。
+CICP 7、12 和 14 到 6 的三种模板中，共有的前置对、中置、LFE 和环绕对各自对应同名输出。源布局末尾额外一对的预测路径见下表。开启 LFE 隔离时，LFE 到 LFE 的单独存在位直接生效。
 
 | 源布局 | 额外一对 | 预测目标 |
 | --- | --- | --- |
@@ -320,7 +320,17 @@ ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-la
 | CICP 12 | Lb、Rb | 环绕对 |
 | CICP 14 | Tfl、Tfr | 前置对 |
 
-预测路径可与 [Fraunhofer 的模板](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L112-L124)及 [libmpegh 的布局数据](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_format_conv_rom.c#L335-L346)核对。[游程还原和异或顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L572-L623)沿用 Fraunhofer 的语法。其他模板返回不支持。
+CICP 13 的 [24 路输入顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/FDK_cicp2geometry.cpp#L292-L295)压缩为 15 项。其中第 4、10 路（从 1 起算）为 LFE2 和 LFE3，索引 26、36。两路分别与最末的下层左右声道（索引 27、28）同向，方位为 ±45°，仰角为 −15°。低频与全频分别配对。码流可给两个低频输入设置不同增益，开启低频隔离时只允许它们通往目标 LFE。
+
+| CICP 13 的模板目标 | 预测路径举例 |
+| --- | --- |
+| 2 | 每个紧凑输入均指向前置对。开启低频隔离时省略低频输入 |
+| 6 | 宽侧对、侧方对均指向前置对和环绕对。下层中置指向中置，下层左右指向前置对 |
+| 7 | 宽侧对指向目标宽侧对 |
+| 12 | 后方对和后中置指向目标后方对 |
+| 14 | 上层除后上中置外均指向前上对，后上中置指向环绕对 |
+
+八种模板可与 [Fraunhofer 的模板](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L107-L154)及 [libmpegh 的布局数据](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_format_conv_rom.c#L331-L375)核对。[游程还原和异或顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L572-L623)沿用 Fraunhofer 的语法。其他模板返回不支持。
 
 ### 矩阵语法与输出
 
@@ -341,7 +351,11 @@ ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-la
 
 灵活布局测试在 1°、5° 两种精度下分别核对先右后左的镜像对、方位相反而仰角不同的两路独立信号和角度 LFE。[宿主渲染回归](../../tests/mpegh_host.py)将 14 路声床混到 CICP 19。前置对从 ±31° 映射到 ±30°，后上方 ±110° 的信号衰减 6 dB 后与 ±135° 的信号相加。两帧共 24,576 个 7.1.4 输出值逐样本对照直接余弦合成与手算路由。
 
-另用两份参考实现的矩阵解码函数逐项核对。16 种预设中有 114 种源声道数大于目标声道数的有序组合，每种用两套编码各测一次。源和目标通道从零计，$(i+2j)\bmod 5=0$ 时静音，其余路径取 $-((7i+3j+2ij+5)\bmod 48)/4$ dB。增益范围 −12 到 0 dB，关闭对称、可分离和 LFE 隔离。稀疏编码的游程与增益参数分别取 1、3。另测[显式 9.1.6](../../tests/fixtures/mpegh_explicit.py)到 CICP 18，以及三种模板各自开启和关闭 LFE 隔离的情形。隔离时仅保留同为低频或同为全频的路径。
+[22.2 下混测试](../../tests/mpegh_downmix.py)依次单独激励 24 路输入。每路发送一个非零频谱系数，下一帧用零频谱单独检查合成尾窗。五种模板逐样本核对全部输出，另用两帧相依信号检查低频隔离的开关。[宿主测试](../../tests/mpegh_host.py)分别给 LFE2、LFE3 施加 −3、−6 dB，同时将同方向的下层左右声道以单位增益送往前置对。
+
+另独立调用 Fraunhofer 4448b69 的矩阵解码器复核 22.2 输入。五种模板各测两种低频隔离状态与三种稀疏度，共 30 份配置。关闭模板时，16 种目标分别开启和关闭隔离，另得 32 份配置。共 9,744 项定点增益相对指定值最大绝对差小于 3.06×10⁻⁵。OOA 的 831,488 个 PCM 样本值相对直接余弦合成后按指定增益混合的结果最大绝对差小于 1.47×10⁻⁷。
+
+其余输入用两份参考实现的矩阵解码函数逐项核对。16 种预设中有 114 种源声道数大于目标声道数的有序组合，每种用两套编码各测一次。源和目标通道从零计，$(i+2j)\bmod 5=0$ 时静音，其余路径取 $-((7i+3j+2ij+5)\bmod 48)/4$ dB。增益范围 −12 到 0 dB，关闭对称、可分离和 LFE 隔离。稀疏编码的游程与增益参数分别取 1、3。另测[显式 9.1.6](../../tests/fixtures/mpegh_explicit.py)到 CICP 18，以及三种模板各自开启和关闭 LFE 隔离的情形。隔离时仅保留同为低频或同为全频的路径。
 
 | 编码与矩阵参考 | 配置数 | 线性增益数 | 增益最大绝对差上界 |
 | --- | ---: | ---: | ---: |

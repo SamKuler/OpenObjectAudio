@@ -10,7 +10,7 @@ from fixtures import mpegh_bed, mpegh_downmix as dmx, mpegh_explicit, mpegh_sepa
 from fixtures import mpegh_oam as oam
 from fixtures.mpegh_fd import align, reference
 from fixtures.mpegh_history import HISTORY
-from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, SEVEN_ONE_FOUR, mix
+from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, SEVEN_ONE_FOUR, mix, template_22_2
 from mpegh_fd_cli import roll_extension
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
 
@@ -369,6 +369,40 @@ class MpeghHost(unittest.TestCase):
         self.assertEqual((trimmed.epoch, trimmed.trim_start, tail.start_sample), (1, 96, N - 96))
         self.assertEqual(trimmed.pcm, first.pcm[96*2:])
         self.assertEqual(tail.pcm, second.pcm)
+
+    def test_22_2_matrix_input(self):
+        if not library.capabilities().get('mpegh_fd_bed_downmix'):
+            self.skipTest('requires coded bed downmix')
+        src = mpegh_explicit.CICP_13
+        # Unequal LFE gains. The co-located lower pair feeds L/R at unity.
+        gains = {(3, 3): -3, (9, 3): -6, (21, 2): 0, (22, 0): 0, (23, 1): 0}
+        matrix = dmx.matrix(src, gains, outputs=FIVE_ONE, template=template_22_2(6),
+                            symmetric=(True, True, False, True))
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 6, [([0], matrix)])])))
+        config = mpegh_explicit.config(src, preset=13, level=14, extensions=ext)
+        options = dict(bed=True, input_mode='access_unit', raw_config=config)
+        with self.assertRaises(ooa.Error) as failed:
+            library.mpegh_reader(**options)
+        self.assertEqual(failed.exception.status_name, 'unsupported')
+
+        with library.mpegh_reader(downmix_layout=6, **options) as reader:
+            blocks = list(reader.decode(mpegh_explicit.au(src, i) for i in (0, 1)))
+        self.assertEqual(len(blocks), 2)
+        rows = [(x[22], x[23], x[21], x[3]*10**(-3/20) + x[9]*10**(-6/20), 0., 0.)
+                for x in mpegh_explicit.reference(src)]
+        for i, block in enumerate(blocks):
+            self.assertEqual((block.cicp_layout, block.cicp_speakers, block.bed_channels), (6, FIVE_ONE, 6))
+            self.check_reference(block, rows[i*N:(i+1)*N], mpegh_bed.LAYOUTS[6])
+
+        # Moving the second dedicated LFE to the lower left full-band
+        # slot is an invalid assignment even though both share an angle.
+        swapped = list(src)
+        swapped[9], swapped[22] = swapped[22], swapped[9]
+        for layout, level in ((src, 13), (swapped, 14)):
+            options['raw_config'] = mpegh_explicit.config(layout, preset=13, level=level, extensions=ext)
+            with self.assertRaises(ooa.Error) as failed:
+                library.mpegh_reader(downmix_layout=6, **options)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
 
     def test_downmixed_bed_scene(self):
         capabilities = library.capabilities()

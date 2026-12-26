@@ -50,13 +50,41 @@ std::vector<Compact> compact(std::span<const BedSpeaker> speakers) {
     return entries;
 }
 
-// CICP 7, 12 and 14 to CICP 6. Each compact pair is led by its
-// left speaker. Predict presence only, never the gain of a route.
-bool five_one_route(SpeakerRole from, SpeakerRole to) noexcept {
+// Templates predict presence only. Each mirrored pair is represented
+// by its left speaker, including the two low-frequency feeds in CICP 13.
+bool has_template(unsigned source, unsigned target) noexcept {
+    if (source == 13)
+        return target == 2 || target == 6 || target == 7 || target == 12 || target == 14;
+    return target == 6 && (source == 7 || source == 12 || source == 14);
+}
+
+bool template_route(unsigned source, unsigned target, SpeakerRole from, SpeakerRole to) noexcept {
     using enum SpeakerRole;
-    return from == to ||
-           (to == front_left && (from == wide_left || from == top_front_left)) ||
-           (to == surround_left && (from == wide_left || from == rear_left));
+    if (source != 13)
+        return from == to ||
+               (to == front_left && (from == wide_left || from == top_front_left)) ||
+               (to == surround_left && (from == wide_left || from == rear_left));
+
+    if (target == 2) return true;
+    // The 5.1.2 template gathers the upper layer into the height pair,
+    // except for the upper back centre, which feeds the surround pair.
+    switch (from) {
+    case wide_left:
+        if (target == 7) return to == wide_left;
+        [[fallthrough]];
+    case side_left: return to == front_left || to == surround_left;
+    case rear_left:
+    case back_centre: return to == (target == 12 ? rear_left : surround_left);
+    case top_front_left:
+    case top_front_centre: return to == (target == 14 ? top_front_left : front_left);
+    case top_centre: return target == 14 ? to == top_front_left : to != lfe;
+    case top_rear_left: return to == (target == 14 ? top_front_left : surround_left);
+    case top_side_left: return target == 14 ? to == top_front_left : to == front_left || to == surround_left;
+    case top_rear_centre: return to == surround_left;
+    case bottom_front_left: return to == front_left;
+    case bottom_front_centre: return to == centre;
+    default: return from == to;
+    }
 }
 
 bool read(BitReader& bits, unsigned width, unsigned& value) noexcept {
@@ -188,7 +216,7 @@ Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout o
         unsigned template_flag;
         if (!read(bits, 1, template_flag)) return "truncated MPEG-H downmix compact matrix";
         // Only signalled CICP layouts identify a template.
-        if (template_flag && (output.cicp != 6 || (input.cicp != 7 && input.cicp != 12 && input.cicp != 14)))
+        if (template_flag && !has_template(input.cicp, output.cicp))
             return "unsupported MPEG-H downmix compact template";
         std::size_t in_count = in.size(), out_count = out.size();
         if (lfe_only) {
@@ -216,7 +244,8 @@ Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout o
                 } else if (!lfe_only || in[i].lfe == out[j].lfe) {
                     at(i, j) = flat[next++];
                     if (template_flag)
-                        at(i, j) ^= five_one_route(inputs[in[i].first].role, outputs[out[j].first].role);
+                        at(i, j) ^= template_route(input.cicp, output.cicp,
+                                                   inputs[in[i].first].role, outputs[out[j].first].role);
                 }
             }
         }

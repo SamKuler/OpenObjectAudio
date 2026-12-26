@@ -14,6 +14,7 @@ import unittest
 from fixtures import mpegh_explicit as explicit
 from fixtures import mpegh_downmix as dmx
 from fixtures.mpegh_bed import LAYOUTS, config, frames, reference
+from fixtures.mpegh_fd import reference as cosine
 from mpegh_bed import track
 from mpegh_fd_cli import MOVIE, TRACK
 from mpegh_mp4 import SYNC, packet, wrap
@@ -22,7 +23,8 @@ FIVE_ONE = (0, 1, 2, 3, 4, 5)  # L, R, C, LFE, Ls, Rs
 L, R, C, LFE, LS, RS = range(6)
 SEVEN_ONE = FIVE_ONE + (8, 9)
 SEVEN_ONE_FOUR = (0, 1, 2, 3, 8, 9, 13, 14, 17, 18, 20, 21)
-OUTPUTS = {1: (2,), 2: (0, 1), 6: FIVE_ONE, 12: SEVEN_ONE, 18: explicit.PRESETS[18][0]}
+OUTPUTS = {1: (2,), 2: (0, 1), 6: FIVE_ONE, 7: FIVE_ONE + (15, 16), 12: SEVEN_ONE,
+           14: FIVE_ONE + (17, 18), 18: explicit.PRESETS[18][0]}
 
 # ITU-style fold-down: centre and surrounds at -3 dB, LFE dropped.
 FOLD = {(L, 0): 0, (R, 1): 0, (C, 0): -3, (C, 1): -3, (LS, 0): -3, (RS, 1): -3}
@@ -62,6 +64,23 @@ def preset_stream(source, *targets):
 
 def mix(rows, matrix):
     return [tuple(sum(x * g[o] for x, g in zip(row, matrix)) for o in range(len(matrix[0]))) for row in rows]
+
+
+def template_22_2(target):
+    # Compact inputs: wide, C, LFE pair, rear, front, back centre, side,
+    # upper front, upper C, top, upper rear, upper side, upper back centre,
+    # lower C, lower front. Columns: front, C, LFE, surround, extra pair.
+    if target == 2:
+        return {(row, 0) for row in range(15)}
+    columns = ['03', '1', '2', '3', '0', '3', '03', '0', '0', '013', '3', '03', '3', '1', '0']
+    if target == 7:
+        columns[0], columns[9] = '4', '0134'
+    elif target == 12:
+        columns[3] = columns[5] = '4'
+        columns[9] = '0134'
+    elif target == 14:
+        columns[7:12] = ['4'] * 5
+    return {(i, int(j)) for i, row in enumerate(columns) for j in row}
 
 
 def solve(rows, outputs):
@@ -217,6 +236,54 @@ class Downmix(unittest.TestCase):
                     bits = dmx.matrix(src, gains, outputs=FIVE_ONE, template=template, lfe_only=lfe_only)
                     matrix = dmx.linear(gains, src, FIVE_ONE)
                     self.check(preset_stream(layout, (6, bits)), matrix, src, reference(layout), target=6)
+
+    def test_compact_templates_from_22_2(self):
+        source = explicit.CICP_13
+        frames = [explicit.au(source, k) for k in (0, 1)]
+        rows = explicit.reference(source)
+        # Excite one channel per independent AU, then isolate its synthesis
+        # tail in a silent AU. Both low-frequency positions share azimuths
+        # with lower speakers but must retain independent matrix rows.
+        silent = explicit.au(source, 0, solo=-1)
+        probes = [au for i in range(len(source)) for au in (explicit.au(source, 0, solo=i), silent)]
+        pulses = [cosine([([(1, -2, 164+i)],), ([],)]) for i in range(len(source))]
+        for target in (2, 6, 7, 12, 14):
+            outputs = OUTPUTS[target]
+            asymmetric = [False] * len(dmx.compact(outputs))
+            for isolated in (False, True):
+                with self.subTest(target=target, isolated=isolated):
+                    gains = {(i, j): -((i + 3*j) % 8) for i, src in enumerate(source)
+                             for j, out in enumerate(outputs)
+                             if not isolated or (src in (26, 36)) == (out == 3)}
+                    payload = dmx.matrix(source, gains, outputs=outputs, lfe_only=isolated,
+                                         separable=asymmetric, symmetric=asymmetric,
+                                         template=template_22_2(target))
+                    ext = dmx.extensions((1, dmx.downmix_config([(9, 1, target, [([0], payload)])])))
+                    cfg = explicit.config(source, preset=13, level=14, extensions=ext)
+                    matrix = dmx.linear(gains, source, outputs)
+                    self.check(mhas(cfg, frames), matrix, source, rows, target=target)
+                    if not isolated:
+                        _, pcm = self.decode(mhas(cfg, probes), '--downmix-layout', str(target))
+                        actual = struct.iter_unpack(f'<{len(outputs)}f', pcm)
+                        for speaker, route, pulse in zip(source, matrix, pulses):
+                            for x, in pulse:
+                                error = max(abs(y - x*g) for y, g in zip(next(actual), route))
+                                self.assertLess(error, 1e-7, (speaker, target))
+                        self.assertIsNone(next(actual, None))
+
+    def test_22_2_mono_requires_explicit_routes(self):
+        # Mono is a valid passive output, but has no template for CICP 13.
+        source = explicit.CICP_13
+        gains = {(21, 0): 0}  # Lower centre only.
+        frames = [explicit.au(source, k) for k in (0, 1)]
+
+        def stream(template):
+            bits = dmx.matrix(source, gains, outputs=OUTPUTS[1], template=template)
+            ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 1, [([0], bits)])])))
+            return mhas(explicit.config(source, preset=13, level=14, extensions=ext), frames)
+
+        self.check(stream(()), dmx.linear(gains, source, OUTPUTS[1]), source, explicit.reference(source), target=1)
+        self.reject(stream({(13, 0)}), 'downmix compact template', '--downmix-layout', '1')
 
     def test_group_controls_template_selection(self):
         # The reference and the channel group agree in both cases. Only

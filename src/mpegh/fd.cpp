@@ -32,6 +32,15 @@ constexpr BedSpeaker bed_speakers[]{
     {41, 150, 0, rear_left},       {42, -150, 0, rear_right},
 };
 
+// Additional input directions of CICP 13. Its two low-frequency feeds
+// (LFE2, LFE3) occupy the same directions as the lower front pair.
+constexpr BedSpeaker matrix_speakers[]{
+    {26, 45, -15, lfe},               {36, -45, -15, lfe},
+    {27, 45, -15, bottom_front_left}, {28, -45, -15, bottom_front_right},
+    {29, 0, -15, bottom_front_centre},
+    {32, 45, 35, top_front_left},     {33, -45, 35, top_front_right},
+};
+
 // Table 184 expands a layout number into the same PCM order as a speaker list.
 std::vector<std::uint32_t> cicp_indices(unsigned cicp) {
     switch (cicp) {
@@ -46,6 +55,8 @@ std::vector<std::uint32_t> cicp_indices(unsigned cicp) {
     case 10: return {0, 1, 4, 5};
     case 11: return {0, 1, 2, 3, 4, 5, 10};
     case 12: return {0, 1, 2, 3, 4, 5, 8, 9};
+    case 13: return {15, 16, 2, 26, 8, 9, 0, 1, 10, 36, 13, 14,
+                     32, 33, 19, 25, 20, 21, 23, 24, 22, 29, 27, 28};
     case 14: return {0, 1, 2, 3, 4, 5, 17, 18};
     case 16: return {0, 1, 2, 3, 4, 5, 17, 18, 30, 31};
     case 17: return {0, 1, 2, 3, 4, 5, 17, 18, 19, 30, 31, 25};
@@ -55,13 +66,19 @@ std::vector<std::uint32_t> cicp_indices(unsigned cicp) {
     }
 }
 
-std::vector<BedSpeaker> resolve_bed(std::span<const std::uint32_t> indices) {
+std::vector<BedSpeaker> resolve_bed(std::span<const std::uint32_t> indices,
+                                    std::span<const BedSpeaker> extra = {}) {
     std::vector<BedSpeaker> bed;
     bed.reserve(indices.size());
     for (auto id : indices) {
         const auto speaker = std::ranges::find(bed_speakers, id, &BedSpeaker::index);
-        if (speaker == std::end(bed_speakers)) return {};
-        bed.push_back(*speaker);
+        if (speaker != std::end(bed_speakers)) {
+            bed.push_back(*speaker);
+        } else {
+            const auto source = std::ranges::find(extra, id, &BedSpeaker::index);
+            if (source == extra.end()) return {};
+            bed.push_back(*source);
+        }
     }
     return bed;
 }
@@ -74,7 +91,8 @@ BedSpeaker angular_speaker(int azimuth, int elevation, bool low_frequency) {
     return {std::nullopt, azimuth, elevation, low_frequency ? lfe : custom};
 }
 
-std::vector<BedSpeaker> resolve_bed(const MpeghLayout& layout) {
+std::vector<BedSpeaker> resolve_bed(const MpeghLayout& layout, bool matrix_input) {
+    if (matrix_input && layout.cicp == 13) return resolve_bed(cicp_indices(13), matrix_speakers);
     if (layout.type == 1) return resolve_bed(layout.speakers);
     if (layout.type != 2) return resolve_bed(cicp_indices(layout.cicp.value_or(0)));
     std::vector<BedSpeaker> bed;
@@ -125,8 +143,10 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 
     const auto& group_layout = c.groups.front().layout;
     const auto& source = group_layout ? *group_layout : c.reference_layout;
-    auto bed = has_bed ? resolve_bed(source) : std::vector<BedSpeaker>{};
-    if (bed.size() != bed_count || (!objects && group_layout && resolve_bed(c.reference_layout) != bed))
+    const bool matrix_input = downmix_layout_.has_value();
+    auto bed = has_bed ? resolve_bed(source, matrix_input) : std::vector<BedSpeaker>{};
+    if (bed.size() != bed_count ||
+        (!objects && group_layout && resolve_bed(c.reference_layout, matrix_input) != bed))
         return "unsupported MPEG-H speaker layout";
     // A coded matrix addresses source slots by geometry. Only a bed
     // delivered directly needs a unique named role for every channel.

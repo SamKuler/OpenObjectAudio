@@ -10,9 +10,11 @@ import math
 # CICP mirror pairs. Heights with the same azimuth as a ground speaker
 # remain distinct when forming compact configurations.
 GEOMETRY = {2: (0, 0, False), 3: (0, 0, True), 10: (180, 0, False),
-            19: (0, 35, False), 22: (180, 35, False), 25: (0, 90, False)}
+            19: (0, 35, False), 22: (180, 35, False), 25: (0, 90, False),
+            26: (45, -15, True), 36: (-45, -15, True), 29: (0, -15, False)}
 for first, az, el in ((0, 30, 0), (4, 110, 0), (8, 135, 0), (13, 90, 0), (15, 60, 0),
-                      (17, 30, 35), (20, 135, 35), (23, 90, 35), (30, 110, 35), (41, 150, 0)):
+                      (17, 30, 35), (20, 135, 35), (23, 90, 35), (27, 45, -15), (30, 110, 35),
+                      (32, 45, 35), (41, 150, 0)):
     GEOMETRY[first] = (az, el, False)
     GEOMETRY[first + 1] = (-az, el, False)
 STEREO = (0, 1)

@@ -39,6 +39,11 @@ def flexible(*entries, precise=False):
     return data
 
 
+# Table 184, CICP 13. LFE2 and LFE3 occupy separate nonadjacent slots.
+CICP_13 = (15, 16, 2, 26, 8, 9, 0, 1, 10, 36, 13, 14, 32, 33, 19, 25, 20, 21, 23, 24, 22, 29, 27, 28)
+LOW_FREQUENCY = (3, 26, 36)
+
+
 def config(indices, *, preset=None, level=13, layout=None, group=None, extensions=''):
     count = len(indices) - 1
     if layout is None:
@@ -47,17 +52,22 @@ def config(indices, *, preset=None, level=13, layout=None, group=None, extension
     override = '1' + group if group else '0'
     # One signal per element. At 16 elements the count overflows the first digit.
     elements = f'{count:04b}' if count < 15 else '1111' + f'{count-15:08b}'
-    ids = ''.join('10' if s == 3 else '000000' for s in indices)
+    ids = ''.join('10' if s in LOW_FREQUENCY else '000000' for s in indices)
     return align(f'{level:08b}' '00011' '001' '00' + layout + '00000' '000' +
                  f'{count:05b}' + override + elements + '0' + ids + ('1' + extensions if extensions else '0'))
 
 
-def au(indices, dependent):
+def au(indices, dependent, *, solo=None):
     data = '0' if dependent else '1'
     for i, s in enumerate(indices):
         # Same two spectral bins as the LFE in mpegh_bed. Distinct gains
         # make a permutation within any one layer observable in the PCM.
-        data += ('' if s == 3 else '00') + f'{164+i:08b}' + '000000001' + '000'
+        data += '' if s in LOW_FREQUENCY else '00'
+        if solo is not None and i != solo:
+            # Silent long-window channel, max_sfb = 0 and no FAC.
+            data += '00000000' '000000000' '000' + ('1' if dependent else '') + '0'
+            continue
+        data += f'{164+i:08b}' + '000000001' + '000'
         data += ('0' if dependent else '') + CODES[1][dependent] + str(dependent) + '0'
     return align(data)
 
