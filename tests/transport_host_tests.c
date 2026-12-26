@@ -280,6 +280,18 @@ static void dts(void) {
     CHECK(!out.delay_factor && !out.nominal_delay_frames && !out.error);
     CHECK(out.bytes && out.byte_count == sizeof(au) && !memcmp(out.bytes, au, sizeof(au)));
     CHECK(api.receive_dts(receiver, NULL, 0, &out) == OOA_TRANSPORT_END);
+    /* Pd and the wrapper agree on a 32-byte AU, but the completed Core
+       header needs 1024 bytes. No padding or subsequent input is needed. */
+    uint8_t short_au[34];
+    memcpy(short_au, wire, sizeof(short_au));
+    short_au[6] = 56;
+    short_au[7] = 0;
+    short_au[18] = 32;
+    short_au[19] = 0;
+    CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts(receiver, short_au, 33, &out) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.receive_dts(receiver, short_au + 33, 1, &out) == OOA_TRANSPORT_REJECTED);
+    CHECK(!out.byte_offset && out.error && !out.bytes && !out.byte_count);
     /* An empty HD payload cannot establish the carrier clock. */
     uint8_t empty[8192] = {0};
     memcpy(empty, wire, 18);
@@ -506,6 +518,15 @@ static void live_recovery(const uint8_t* wire, uint32_t period) {
         {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x05, 0xe8, 0xff, 0, 1, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe, 0x40, 0x9c},
         /* The next Pa lands inside the padding of an interrupted period. */
         {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x0d, 3, 0, 0x40, 0x20, 0, 0x41},
+        /* Raw: uhd_sync with a damaged FTOC CRC, then a prediction
+           without an established stream. Both have valid MBControl. */
+        {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x0d, 0xf0, 0xff, 0x40, 1, 0x1b, 0x41,
+         0x2a, 0xf2, 3, 0x18, 0x60, 0x20, 0x6e, 0x72},
+        {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x0d, 0xf0, 0xff, 0x71, 1, 0x42, 0xc4, 0x14, 0xe8, 0, 0x0b},
+        /* FEFE and HD wrappers have valid lengths. The next Pa cannot
+           be the compressed sync word that each wrapper requires. */
+        {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x0d, 0xf0, 0xff, 1, 0, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe, 0xe4, 0xff},
+        {0x72, 0xf8, 0x1f, 0x4e, 0x11, 0x05, 0xe8, 0xff, 0, 1, 0, 0, 0, 0, 0, 0, 0xfe, 0xfe, 0xdc, 0xff},
     };
     ooa_transport_receiver* h;
     CHECK(api.create_dts_receiver(&h) == OOA_TRANSPORT_OK);
@@ -529,11 +550,10 @@ static void live_recovery(const uint8_t* wire, uint32_t period) {
         CHECK(timed.capture_first_carrier_frame == 76 && !timed.missing_carrier_frames);
         CHECK(timed.sync.discarded_bytes == 20 && timed.sync.unit.consumed_bytes == period);
 
-        /* Strict input stops at the bad period. Its padding first
-           becomes invalid when the next Pa starts. */
+        /* The following Pa/Pb exposes invalid stuffing or a bad sync. */
         CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
         ooa_transport_status status = api.receive_dts(h, decoys[i], sizeof(decoys[i]), &out.unit);
-        if (status == OOA_TRANSPORT_NEED_INPUT) status = api.receive_dts(h, wire, 1, &out.unit);
+        if (status == OOA_TRANSPORT_NEED_INPUT) status = api.receive_dts(h, wire, 4, &out.unit);
         CHECK(status == OOA_TRANSPORT_REJECTED && !out.unit.byte_offset && out.unit.error);
     }
     api.destroy_receiver(h);
@@ -550,6 +570,17 @@ static void sync_replay(void) {
     CHECK(api.push_sequence(sender, uhd_sync, sizeof(uhd_sync), &seq) == OOA_TRANSPORT_OK);
     CHECK(seq.bursts[0].byte_count == sizeof(capture));
     memcpy(capture, seq.bursts[0].bytes, sizeof(capture));
+    /* A valid FTOC split at every byte cannot release the AU until the
+       entire 65536-byte period, including the zero gap, has arrived. */
+    ooa_transport_receiver* h;
+    ooa_transport_sync_unit out;
+    CHECK(api.create_dts_receiver(&h) == OOA_TRANSPORT_OK);
+    for (unsigned i = 0; i < sizeof(capture); ++i) {
+        const ooa_transport_status want = i + 1 == sizeof(capture) ? OOA_TRANSPORT_OK : OOA_TRANSPORT_NEED_INPUT;
+        CHECK(api.receive_dts_sync(h, capture + i, 1, &out) == want && out.unit.consumed_bytes == 1);
+    }
+    CHECK(!out.discarded_bytes && !out.unit.byte_offset && out.unit.carrier_channels == 8);
+    CHECK(out.unit.byte_count == sizeof(uhd_sync) && !memcmp(out.unit.bytes, uhd_sync, sizeof(uhd_sync)));
     capture[6] = 0xf0;
     capture[7] = 0xff;
     api.destroy(sender);
@@ -560,9 +591,6 @@ static void sync_replay(void) {
     live_recovery(wire, period);
     memcpy(capture + prefix, wire, period);
     memcpy(capture + prefix + period, wire, period);
-    ooa_transport_receiver* h;
-    ooa_transport_sync_unit out;
-    CHECK(api.create_dts_receiver(&h) == OOA_TRANSPORT_OK);
     for (unsigned eof = 0; eof <= 1; ++eof) {
         const uint32_t length = eof ? end + 3 : 4 * period;
         CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);

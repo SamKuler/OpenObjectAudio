@@ -171,7 +171,7 @@ build/ooa unpack dts-iv capture.iec recovered.dts --resync > segments.jsonl
 
 传输 ABI 1.7 提供 `receive_dts_sync`。搜索模式逐字节定位 Pa、Pb，核对 Pc、Pd 和整个序列。每个候选最多八个周期，每周期最多 65,536 字节。
 
-分块输入时，接收器按已到达的字节核对 MBControl、FEFE 块头、DTS-HD 包装头和零填充。发现矛盾后，搜索模式立即在缓存中查找下一处前导，[管道仍打开时即可恢复](formats/dts-transport-reference.md#管道中的重同步)。严格模式直接返回 `REJECTED`。若候选仍符合传输规则，载荷中的 Pa、Pb 按压缩数据保留，直至收齐周期、遇到采集时钟缺口或 EOF。只有整个序列通过校验后才交付 AU。
+分块输入时，接收器按已到达的字节核对 MBControl、FEFE 块头、DTS-HD 包装头和零填充。DTS-HD 包装内的首帧同步字与声明长度、DTS-UHD 跨片 FTOC 的同步字、前驱要求及适用的 CRC 均可提前核对。预读仅检查已收齐的字，完整周期到达后才提交预测与预取状态。发现矛盾后，搜索模式立即在缓存中查找下一处前导，[管道仍打开时即可恢复](formats/dts-transport-reference.md#管道中的重同步)。严格模式直接返回 `REJECTED`。若候选仍符合传输规则，载荷中的 Pa、Pb 按压缩数据保留，直至收齐周期、遇到采集时钟缺口或 EOF。只有整个序列通过校验后才交付 AU。
 
 - DTS-HD 起点须带 ExSS 静态目录。LBR 需要初始化头，XLL 需要声明同步位置。DTS-UHD 从突发序号零开始重组，首个物理 AU 必须具备同步帧目录。残片和缺少历史的预测帧会被跳过。预取流从同步帧开始仍可能需要等待音频。
 - `segment_index` 从 0 开始。失去同步后，接收器清除前一段的解析历史。下次锁定时编号加一，`first_carrier_frame` 从零计时。映射、通道数或载波频率切换时，如果当前 Pa 本身就是新的同步起点，可以从该位置直接恢复。

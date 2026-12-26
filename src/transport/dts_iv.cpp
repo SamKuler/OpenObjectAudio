@@ -43,6 +43,21 @@ bool DtsIvHeader::nonzero_padding(Bytes wire, unsigned used) {
     return std::ranges::any_of(padding, [](auto byte) { return byte != 0; });
 }
 
+// Restore only newly arrived LE16 words. The compressed header can
+// straddle both read boundaries and multiple Type IV fragments.
+void DtsIvReader::unpack(DtsIvHeader& header, Bytes wire, unsigned start, unsigned end) {
+    auto& pos = header.payload_pos;
+    if (!pos) {
+        pos = start;
+        if (!pending()) {
+            au_.clear();
+            prefix_required_ = 4; // Core, ExSS and FTOC sync words.
+        }
+    }
+    const auto available = std::min<std::size_t>(end, (wire.size() - 8) & ~std::size_t{1});
+    for (; pos < available; ++pos) au_.push_back(wire[8 + (pos ^ 1u)]);
+}
+
 std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed) try {
     const auto exss = Bytes(au_).subspan(parsed.exss_offset);
     unsigned active{};
@@ -70,9 +85,16 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
     const auto size = word(wire, 18);
     if (!size || detail::dts_hd_pd(12 + size) != header.pd) return {"invalid DTS-HD wrapper length"};
     if (header.nonzero_padding(wire, 12 + size)) return {"nonzero DTS-HD padding"};
-    if (wire.size() < header.period_bytes) return {};
-    au_.resize(size);
-    for (unsigned i = 0; i < size; ++i) au_[i] = wire[20 + (i ^ 1u)];
+    unpack(header, wire, 12, 12 + size);
+    if (wire.size() < header.period_bytes) {
+        if (prefix_required_ && au_.size() >= prefix_required_) {
+            const auto first = probe_dts_frame(au_);
+            if (!first.error.empty()) return {first.error};
+            if (first.required_bytes > size) return {"DTS-HD frame exceeds wrapper length"};
+            prefix_required_ = first.required_bytes;
+        }
+        return {};
+    }
     if (!carrier_rate) {
         // Pc counts two-word frames. The coded duration distinguishes
         // two- and eight-lane carriers even for the same value of Pc.
@@ -131,6 +153,15 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
         if (!chunk_marker(wire) || word(wire, 18) != pd - 12) return {"invalid DTS-UHD FEFE chunk"};
     }
     if (header.nonzero_padding(wire, pd)) return {"nonzero DTS-UHD padding"};
+    unpack(header, wire, chunked ? 12 : 1, pd);
+    // Check an incomplete AU without advancing prediction or prefetch
+    // history. Only retry when the parser's requested prefix has arrived.
+    if ((wire.size() < header.period_bytes || next_ + 1 < count) &&
+        prefix_required_ && au_.size() >= prefix_required_) {
+        const auto ftoc = framer_.inspect_ftoc(au_);
+        if (!ftoc.error.empty()) return {ftoc.error, true};
+        prefix_required_ = ftoc.required;
+    }
     if (wire.size() < header.period_bytes) return {};
     if (!pending()) {
         fefe = chunked;
@@ -138,10 +169,8 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
         delay_factor = factor;
         period_bytes_ = header.period_bytes;
         first_size_ = pd;
-        au_.clear();
     }
     previous_size_ = pd;
-    for (unsigned i = fefe ? 12 : 1; i < pd; ++i) au_.push_back(wire[8 + (i ^ 1u)]);
     if (++next_ != bursts) return {};
 
     const auto frame = framer_.probe(au_, true);

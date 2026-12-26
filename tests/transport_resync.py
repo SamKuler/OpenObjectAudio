@@ -111,16 +111,9 @@ class Resync(unittest.TestCase):
         self.check(prefix + wire + tail, unit(sync, 'fefe', 0, len(prefix)), unit(predicted, 'fefe'),
                    tail=dict(type='trailing_discard', discarded_bytes=len(tail)))
 
-    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
-    def test_pipe_relock_before_eof(self):
-        sync, prediction = pair()
-        a, b = (uneven(au, False) for au in (sync, prediction))
-        # The second burst changes period mid-AU. Even a cold retry must
-        # reject its nonzero index. The next prediction has lost its sync.
-        bad = b[4096:4100] + pack('<HH', 0x0d11, 65520) + b[4104:4108]
-        lost = b[:4096] + bad + b
+    def pipe_relock(self, sync, initial, lost):
         recovered = reference([sync], 2048, 8, 4, True)[0]
-        offset = len(a + lost)
+        offset = len(initial + lost)
         clock = self.root / 'live.clock'
         clock.write_text(f'71 192000 2 {(offset + len(recovered)) // 4}\n', encoding='ascii')
         for options in (('--resync',), ('--clock', clock)):
@@ -128,7 +121,7 @@ class Resync(unittest.TestCase):
                 dst = self.root / 'live.dts'
                 cmd = [args.streams, 'unpack', 'dts-iv', '-', dst, *options]
                 with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-                    for i, data in enumerate((a, lost + recovered)):
+                    for i, data in enumerate((initial, lost + recovered)):
                         proc.stdin.write(data)
                         proc.stdin.flush()
                         self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'AU blocked on further input')
@@ -144,6 +137,29 @@ class Resync(unittest.TestCase):
                     self.assertEqual(proc.communicate(timeout=5)[0], b'')
                     self.assertEqual(proc.returncode, 0)
                 dst.unlink()
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_before_eof(self):
+        sync, prediction = pair()
+        a, b = (uneven(au, False) for au in (sync, prediction))
+        # The second burst changes period mid-AU. Even a cold retry must
+        # reject its nonzero index. The next prediction has lost its sync.
+        bad = b[4096:4100] + pack('<HH', 0x0d11, 65520) + b[4104:4108]
+        self.pipe_relock(sync, a, b[:4096] + bad + b)
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_after_split_ftoc(self):
+        sync = pair()[0]
+        # Six FTOC bytes in the first fragment. The second has a valid
+        # wrapper, a bad CRC and room to hide the next complete sequence.
+        tail = bytearray(sync[6:])
+        tail[4] ^= 1
+        for fefe in (False, True):
+            with self.subTest(fefe=fefe):
+                first = reference([sync[:12]], 32768, 2, 2, fefe)[0][:32768]
+                large = bytes(24000) + tail.ljust(24000, b'\0')
+                second = reference([large], 32768, 2, 2, fefe)[0][32768:32768 + 48]
+                self.pipe_relock(sync, uneven(sync, fefe), first + second)
 
     def test_pause_and_clean_switches(self):
         sync, predicted = pair()

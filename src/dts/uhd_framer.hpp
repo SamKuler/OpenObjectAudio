@@ -22,10 +22,14 @@ class UhdFramer {
     DtsUhdDirectoryProbe general_;
 
 public:
+    UhdFtoc inspect_ftoc(std::span<const std::uint8_t> bytes) const noexcept {
+        BitReader bits(bytes);
+        return read_ftoc(bytes, bits, mix_, mix_.has_value());
+    }
+
     UhdUnit probe(std::span<const std::uint8_t> bytes, bool end) {
         if (!mix_) {
-            BitReader bits(bytes);
-            const auto first = read_ftoc(bytes, bits, {}, false);
+            const auto first = inspect_ftoc(bytes);
             if (!first.error.empty()) return {first.error};
             if (first.required) return end ? UhdUnit{"truncated_dts_uhd_frame"} : UhdUnit{};
             mix_ = first.mix;
