@@ -110,6 +110,8 @@ struct AdmSerialOptions {
     // Buffered input uses write/write_multi and pull instead of read/read_multi.
     bool matrix_fir{};
     std::uint32_t matrix_max_delay_samples{}; // Per stage. Zero selects a quarter second.
+    // Apply to the enabled coordinates of each snapshot, including after reset.
+    AdmObjectControls object_controls;
 };
 
 struct AdmSerialOutput {
@@ -143,6 +145,9 @@ public:
 
     // Applies one frame document. The previous frame's PCM must be consumed.
     OOA_CPP_PUBLIC AdmSerialFrame push(std::string_view frame);
+    // Replace the settings for future snapshots. A bad request leaves the
+    // previous settings and any pending audio intact. An empty map clears.
+    OOA_CPP_PUBLIC void set_object_controls(AdmObjectControls controls);
     // interleaved holds max_frames * channels samples continuing the current
     // frame's PCM. Returns at most max_frames and fewer at a scene boundary
     // or at the frame end; null once the frame's PCM is consumed.

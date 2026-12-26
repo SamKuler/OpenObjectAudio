@@ -200,6 +200,10 @@ class WrapperTests(unittest.TestCase):
         phase_rates = ([32000, 44100, 48000] if abi >= (1, 116) else [48000]) if features["joc"] else []
         if "joc_phase_rates" in report:
             self.assertEqual(report["joc_phase_rates"], phase_rates)
+        controls = {"adm_object_controls": features["adm_read"]}
+        if abi >= (1, 117):
+            for key, enabled in controls.items():
+                self.assertIs(report[key], enabled)
         extensions = ("ac4_direct_dual_lfe", "mpegh_fd_oam_priority")
         if abi >= (1, 115):
             self.assertIs(report["ac4_direct_dual_lfe"], features["ac4_direct_lfe"])
@@ -218,6 +222,10 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 117):
+                for key in controls:
+                    self.assertIs(reported.pop(key, False), False)
+                    self.assertIs(report.pop(key, False), False)
             if abi < (1, 116):
                 self.assertEqual(reported.pop("joc_phase_rates", phase_rates), phase_rates)
                 report.pop("joc_phase_rates", None)
@@ -252,6 +260,8 @@ class WrapperTests(unittest.TestCase):
                     fields += extensions
                 if abi >= (1, 116):
                     fields += ("joc_phase_rates",)
+                if abi >= (1, 117):
+                    fields += tuple(controls)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):

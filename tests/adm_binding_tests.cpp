@@ -323,6 +323,18 @@ void alternative_values() {
                                     "</audioObjectInteraction>";
     p = compile_xml(doc("", "<gain>0.5</gain>" + interaction, " interact='1'"), rows);
     check(p.items[0].gain == .5 * .25, "AVS interaction clamps the AVS gain");
+    for (const auto* at : {"min", "max"}) {
+        std::string field = std::string("<gainInteractionRange bound='") + at + "'>";
+        auto invalid = "<audioObjectInteraction onOffInteract='0' gainInteract='1'>" + field +
+                       "0.25</gainInteractionRange>" + field + "4</gainInteractionRange></audioObjectInteraction>";
+        rejects(K::invalid, [&] { compile_xml(doc("", invalid, "interact='1'"), rows, "APR_1002"); });
+    }
+    rejects(K::unsupported, [&] {
+        compile_xml(doc("", "<audioObjectInteraction onOffInteract='0' gainInteract='1'>"
+                            "<gainInteractionRange bound='max' gainUnits='dB'>6</gainInteractionRange>"
+                            "</audioObjectInteraction>", "interact='1'"), rows, "APR_1002");
+    });
+    rejects(K::unsupported, [&] { compile_xml(doc("<gain>-1</gain>", "", "interact='1'"), rows); });
     const std::string spatial_defaults =
         "<headLocked>1</headLocked><positionOffset coordinate='azimuth'>15</positionOffset>"
         "<audioObjectInteraction onOffInteract='0' positionInteract='1'>"

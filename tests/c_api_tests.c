@@ -170,6 +170,9 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 109
                            offsetof(ooa_api_v1, ac4_slot_gains) + sizeof(api.ac4_slot_gains),
 #endif
+#if OOA_ABI_MINOR >= 117
+                           offsetof(ooa_api_v1, adm_serial_set_object_controls) + sizeof(api.adm_serial_set_object_controls),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -231,6 +234,10 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 109
             if (ends[i] >= offsetof(ooa_api_v1, ac4_slot_gains))
                 CHECK(copied.truehd_add_head_pose == api.truehd_add_head_pose);
+#endif
+#if OOA_ABI_MINOR >= 117
+            if (ends[i] >= offsetof(ooa_api_v1, adm_serial_set_object_controls))
+                CHECK(copied.ac4_slot_gains == api.ac4_slot_gains);
 #endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }

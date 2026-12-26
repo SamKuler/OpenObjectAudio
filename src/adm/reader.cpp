@@ -7,6 +7,7 @@
 
 #include <adm/document.hpp>
 #include <adm/elements/audio_programme.hpp>
+#include <adm/elements/audio_object.hpp>
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,35 @@
 
 namespace ooa {
 namespace adm_detail {
+
+void validate_object_controls(AdmObjectControls& controls) {
+    AdmObjectControls normalized;
+    for (auto& [id, edits] : controls) {
+        std::string key;
+        try {
+            key = adm::formatId(adm::parseAudioObjectId(id));
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception&) {
+            throw AdmReaderError({AdmErrorKind::invalid_argument, AdmStage::reader, "invalid audioObjectID: " + id});
+        }
+        if (edits.empty())
+            throw AdmReaderError({AdmErrorKind::invalid_argument, AdmStage::reader,
+                                  "empty control group for " + key});
+        auto& target = normalized[key];
+        for (const auto& [parameter, value] : edits) {
+            if (parameter < AdmParameter::gain || parameter > AdmParameter::z || !std::isfinite(value) ||
+                (parameter == AdmParameter::mute && value != 0 && value != 1) ||
+                (parameter == AdmParameter::gain && value < 0))
+                throw AdmReaderError({AdmErrorKind::invalid_argument, AdmStage::reader,
+                                      "invalid ADM control value for " + id});
+            if (!target.emplace(parameter, value).second)
+                throw AdmReaderError({AdmErrorKind::invalid_argument, AdmStage::reader,
+                                      "duplicate control for " + key});
+        }
+    }
+    controls = std::move(normalized);
+}
 
 void validate_matrix_variables(const std::optional<AdmMatrixVariables>& variables) {
     if (!variables) return;
@@ -96,6 +126,7 @@ std::shared_ptr<AdmMetadata> make_metadata(const CompiledTimeline& timeline, boo
         metadata->axml = std::shared_ptr<const std::string>(bound.document, &document.axml);
     }
     metadata->programmes = programme_infos(document);
+    metadata->interactions = bound.interactions;
     metadata->elements.reserve(bound.items.size());
     for (const auto& item : bound.items) {
         AdmElementSource element;
@@ -273,7 +304,7 @@ CompiledTimeline prepare_timeline(Bw64Source& input, AdmReaderOptions& options,
         return compile_presentation(std::move(document), input.format(),
                                     std::move(options.programme_id), {limits.max_binding_work, limits.max_time_digits},
                                     options.complementary_objects, nullptr, options.matrix_variables,
-                                    options.matrix_fir);
+                                    options.matrix_fir, options.object_controls);
     });
     return with_binding(AdmStage::timeline, source, [&] {
         return compile_timeline(std::move(presentation),
@@ -489,6 +520,30 @@ bool same_sources(const AdmElementSource& a, const AdmElementSource& b) {
 
 // A file is one continuous programme. The scan establishes its duration,
 // signal bindings and decorrelation requirements before a renderer opens.
+// A file request must be usable on at least one selected path. SXML
+// permissions may change between snapshots without changing the binding.
+void match_controls(AdmObjectControls& pending, const AdmMetadata& snapshot) {
+    if (pending.empty()) return;
+    for (const auto& element : snapshot.elements) {
+        for (const auto& node : element.object_path) {
+            const auto request = pending.find(node.id);
+            if (request == pending.end()) continue;
+            const auto& key = node.alternative_value_set ? *node.alternative_value_set : node.id;
+            const auto ranges = snapshot.interactions.find(key);
+            if (ranges == snapshot.interactions.end()) continue;
+            std::erase_if(request->second, [&](const auto& control) { return ranges->second.contains(control.first); });
+            if (request->second.empty()) pending.erase(request);
+            if (pending.empty()) return;
+        }
+    }
+}
+
+void require_controls_matched(const AdmObjectControls& pending) {
+    if (!pending.empty())
+        throw AdmReaderError({AdmErrorKind::invalid_argument, AdmStage::binding,
+                              "requested control unavailable for " + pending.begin()->first});
+}
+
 // Keep the index, the delivery cursor and an optional FIR preview cursor.
 class SerialFile {
     struct Start {
@@ -510,6 +565,7 @@ public:
         : files_(files), input_(files.primary()), source_(files.source()), options_(std::move(options)),
           entries_(with_container(source_, [&] { return input_.index_sxml(); })) {
         auto scan = begin(options_.epoch);
+        auto pending = options_.object_controls;
         Start previous_full;
         while (scan.next < entries_.size()) {
             const Start here{scan.end, scan.next};
@@ -521,6 +577,7 @@ public:
                 previous_full = here;
             }
             const auto info = scan.reader->metadata();
+            match_controls(pending, *info);
             if (fir) fir->include(*info);
             include_delays(delays, *info);
             // The opening binding is the identity contract for the file.
@@ -532,6 +589,7 @@ public:
             diffuse_ |= info->diffuse;
             SerialDelivery::skip(*scan.reader, scan.reader->remaining());
         }
+        require_controls_matched(pending);
         seek(0, options_.epoch);
     }
 
@@ -630,6 +688,7 @@ private:
         options.programme_id = options_.programme_id;
         options.transport_id = options_.transport_id;
         options.matrix_variables = options_.matrix_variables;
+        options.object_controls = options_.object_controls;
         options.epoch = epoch;
         options.limits = options_.limits;
         Cursor cursor;
@@ -695,6 +754,7 @@ struct AdmReader::Impl {
         : files(std::move(inputs)), epoch(options.epoch) {
         if (options.matrix_fir && !options.matrix_variables) options.matrix_variables.emplace();
         validate_matrix_variables(options.matrix_variables);
+        validate_object_controls(options.object_controls);
         if (options.matrix_fir) fir.emplace();
         auto& input = files.primary();
         const auto delay_budget = options.limits.max_matrix_delay_bytes;
@@ -706,6 +766,8 @@ struct AdmReader::Impl {
         } else {
             timeline.emplace(prepare_timeline(input, options, files.source()));
             auto info = make_metadata(*timeline);
+            match_controls(options.object_controls, *info);
+            require_controls_matched(options.object_controls);
             info->xml_carrier = options.xml_carrier;
             info->xml_compressed = input.bxml_compressed();
             metadata = std::move(info);

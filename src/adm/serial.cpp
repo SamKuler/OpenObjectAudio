@@ -1206,7 +1206,8 @@ struct AdmSerialReader::Impl {
             try {
                 return compile_presentation(document, pcm, options.programme_id,
                                             {limits.max_binding_work, limits.max_time_digits}, complementary,
-                                            &current, options.matrix_variables, options.matrix_fir);
+                                            &current, options.matrix_variables, options.matrix_fir,
+                                            options.object_controls);
             } catch (const BindingError& error) {
                 if (error.kind == BindingErrorKind::missing_track && (file_format || !options.transports.empty()) && state->transport &&
                     state->transport->multiple_interfaces)
@@ -1756,6 +1757,7 @@ std::unique_ptr<AdmSerialReader> AdmSerialReader::create(AdmSerialOptions option
     if (!options.matrix_fir && options.matrix_max_delay_samples)
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, "a live matrix delay limit requires buffered delivery");
     validate_matrix_variables(options.matrix_variables);
+    validate_object_controls(options.object_controls);
     if (options.sample_rate == 0 || (options.channels == 0 && options.transports.empty()))
         fail(AdmErrorKind::invalid_argument, AdmStage::reader, "S-ADM reader requires a sample rate and PCM tracks");
     const auto& l = options.limits;
@@ -1798,6 +1800,11 @@ std::optional<AdmCatalogue> adm_detail::SerialDelivery::catalogue(AdmSerialReade
 bool adm_detail::SerialDelivery::transports(AdmSerialReader& reader, std::string_view xml,
                                             std::vector<AdmTransportInfo>& result) {
     return reader.impl_->push(xml, nullptr, &result).status != AdmSerialStatus::partial;
+}
+
+void AdmSerialReader::set_object_controls(AdmObjectControls controls) {
+    adm_detail::validate_object_controls(controls);
+    impl_->options.object_controls = std::move(controls);
 }
 
 AdmSerialFrame AdmSerialReader::push(std::string_view frame) {

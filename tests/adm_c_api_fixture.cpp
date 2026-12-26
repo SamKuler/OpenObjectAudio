@@ -448,11 +448,16 @@ constexpr std::string_view selection = R"(<audioFormatExtended version="ITU-R_BS
 <audioObject audioObjectID="AO_1002" audioObjectName="Dialogue FR">
   <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000002</audioTrackUIDRef>
 </audioObject>
-<audioObject audioObjectID="AO_1003" audioObjectName="Music">
+<audioObject audioObjectID="AO_1003" audioObjectName="Music" interact="1">
   <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000003</audioTrackUIDRef>
   <headLocked>1</headLocked><positionOffset coordinate="azimuth">15</positionOffset><mute>1</mute>
   <alternativeValueSet alternativeValueSetID="AVS_1003_0001">
     <headLocked>0</headLocked><positionOffset coordinate="azimuth">0</positionOffset><mute>0</mute><gain>0.5</gain>
+    <audioObjectInteraction onOffInteract="1" gainInteract="1" positionInteract="1">
+      <gainInteractionRange bound="max">0.75</gainInteractionRange>
+      <positionInteractionRange coordinate="azimuth" bound="min">-30</positionInteractionRange>
+      <positionInteractionRange coordinate="azimuth" bound="max">30</positionInteractionRange>
+    </audioObjectInteraction>
   </alternativeValueSet>
 </audioObject>
 <audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Centre">

@@ -78,6 +78,17 @@ enum class AdmXmlCarrier { none, axml, bxml, sxml, serial };
 // minus on a reference in the document negates the named value.
 using AdmMatrixVariables = std::map<std::string, std::string, std::less<>>;
 
+// Host choices use absolute object gains (linear), mute (0/1) and offsets
+// from the authored block positions. The key is a canonical audioObjectID.
+enum class AdmParameter { gain, mute, azimuth, elevation, distance, x, y, z };
+using AdmObjectControls = std::map<std::string, std::map<AdmParameter, double>, std::less<>>;
+
+struct AdmControlRange {
+    double value, minimum, maximum; // An unbounded end uses the corresponding infinity.
+};
+// Keys are the active alternativeValueSetID, or audioObjectID on unmodified paths.
+using AdmInteractions = std::map<std::string, std::map<AdmParameter, AdmControlRange>, std::less<>>;
+
 struct AdmReaderOptions {
     std::optional<std::string> programme_id;
     // At most one audioObject ID per complementary group: the member to
@@ -95,6 +106,7 @@ struct AdmReaderOptions {
     std::optional<AdmMatrixVariables> matrix_variables;
     // Opt into centred quadrature filtering. Available on seekable inputs only.
     bool matrix_fir{};
+    AdmObjectControls object_controls;
 };
 
 struct AdmTransportInfo {
@@ -230,6 +242,7 @@ struct AdmMetadata {
     bool xml_compressed{};
     std::uint64_t serial_documents{}, serial_document{}; // Count and one-based SXML document index.
     std::optional<std::string> transport_id; // Active mapping, including inherited assignments.
+    AdmInteractions interactions; // Enabled controls at each object, before hierarchy composition.
 };
 
 // Experimental matching-compiler/stdlib interface. Serialize calls on one worker.

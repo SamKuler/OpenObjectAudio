@@ -96,11 +96,12 @@ struct PositionControls {
     struct Axis {
         std::string_view name;
         double ObjectOffset::*member;
+        AdmParameter parameter;
     };
     static constexpr Axis axes[] = {
-        {"azimuth", &ObjectOffset::azimuth}, {"elevation", &ObjectOffset::elevation},
-        {"distance", &ObjectOffset::distance}, {"X", &ObjectOffset::x}, {"Y", &ObjectOffset::y},
-        {"Z", &ObjectOffset::z}};
+        {"azimuth", &ObjectOffset::azimuth, AdmParameter::azimuth}, {"elevation", &ObjectOffset::elevation, AdmParameter::elevation},
+        {"distance", &ObjectOffset::distance, AdmParameter::distance}, {"X", &ObjectOffset::x, AdmParameter::x}, {"Y", &ObjectOffset::y, AdmParameter::y},
+        {"Z", &ObjectOffset::z, AdmParameter::z}};
     struct Coordinate {
         std::optional<double> offset, lo, hi;
     };
@@ -140,7 +141,7 @@ struct Alternative {
     std::optional<bool> mute;
     bool head_locked_replaced{};
     PositionControls position;
-    bool interaction{}, gain_interact{}, position_interact{};
+    bool interaction{}, gain_interact{}, position_interact{}, on_off{};
     std::optional<double> gain_min, gain_max;
 };
 
@@ -195,6 +196,7 @@ class Compiler {
     allocation::Budget budget;
     SerialEncoders* serial;
     const std::optional<AdmMatrixVariables>& variables;
+    const AdmObjectControls& controls;
     bool matrix_fir;
     std::size_t max_time_digits;
     std::map<std::string, const ChnaEntry*> rows;
@@ -422,11 +424,14 @@ class Compiler {
                     fail(Kind::unsupported, *p, "nonneutral " + name + " in an alternativeValueSet");
             } else if (name == "audioObjectInteraction") {
                 out.interaction = true;
-                out.gain_interact = attribute(p, "gainInteract") == "1";
-                const auto position = attribute(p, "positionInteract").value_or("0");
-                if (position != "0" && position != "1")
-                    fail(Kind::invalid, *p, "positionInteract requires 0 or 1");
-                out.position_interact = position == "1";
+                const auto flag = [&](const char* key) {
+                    const auto v = attribute(p, key).value_or("0");
+                    if (v != "0" && v != "1") fail(Kind::invalid, *p, std::string(key) + " requires 0 or 1");
+                    return v == "1";
+                };
+                out.gain_interact = flag("gainInteract");
+                out.position_interact = flag("positionInteract");
+                out.on_off = flag("onOffInteract");
                 for (const auto* range : children(p)) {
                     if (!range->attribute && range->local_name == "positionInteractionRange") {
                         for (const auto* a : children(range))
@@ -436,13 +441,22 @@ class Compiler {
                                           attribute(range, "bound").value_or(""));
                         continue;
                     }
-                    if (range->attribute || range->local_name != "gainInteractionRange")
+                    if (range->attribute && (range->local_name == "onOffInteract" ||
+                                             range->local_name == "gainInteract" ||
+                                             range->local_name == "positionInteract"))
                         continue;
+                    if (range->attribute || range->local_name != "gainInteractionRange")
+                        fail(Kind::unsupported, *range, "unsupported audioObjectInteraction property");
+                    for (const auto* a : children(range))
+                        if (!a->attribute || (a->local_name != "bound" && a->local_name != "gainUnit"))
+                            fail(Kind::unsupported, *a, "unsupported gainInteractionRange property");
                     const auto bound = attribute(range, "bound");
                     const auto value = linear_gain(range->value, attribute(range, "gainUnit").value_or("linear"));
                     if (!value || *value < 0 || (bound != "min" && bound != "max"))
                         fail(Kind::invalid, *range, "invalid gain interaction bound");
-                    (bound == "min" ? out.gain_min : out.gain_max) = *value;
+                    auto& limit = bound == "min" ? out.gain_min : out.gain_max;
+                    if (limit) fail(Kind::invalid, *range, "duplicate gain interaction bound");
+                    limit = *value;
                 }
             } else if (name != "audioObjectLabel") {
                 fail(Kind::unsupported, *p, "unsupported alternativeValueSet element");
@@ -465,16 +479,19 @@ class Compiler {
         if (alternative.mute)
             mute = *alternative.mute;
         double lo = 0, hi = std::numeric_limits<double>::infinity();
-        bool clamp = false, bounded_above = false, position_interact = false;
+        bool gain_interact = enabled, position_interact = enabled, on_off = false;
+        bool bounded_gain = false, bounded_above = false;
         if (alternative.interaction) {
             // BS.2076-3 forbids it without interact=1; earlier versions ignore it then.
             if (!enabled && doc.explicit_version.value_or(0) >= 3)
                 throw BindingError(Kind::invalid, path + "." + avs + ".audioObjectInteraction", origin(id),
                                    "interaction requires interact=1");
             position_interact = enabled && alternative.position_interact;
-            clamp = enabled && alternative.gain_interact && (alternative.gain_min || alternative.gain_max);
+            gain_interact = enabled && alternative.gain_interact;
+            on_off = enabled && alternative.on_off;
             lo = alternative.gain_min.value_or(0);
             hi = alternative.gain_max.value_or(hi);
+            bounded_gain = alternative.gain_min || alternative.gain_max;
             bounded_above = alternative.gain_max.has_value();
         } else if (obj->has<adm::AudioObjectInteraction>()) {
             if (!enabled && doc.explicit_version.value_or(0) >= 3)
@@ -483,10 +500,11 @@ class Compiler {
             auto interaction = obj->get<adm::AudioObjectInteraction>();
             position_interact = enabled && interaction.has<adm::PositionInteract>() &&
                                 interaction.get<adm::PositionInteract>().get();
-            if (enabled && interaction.has<adm::GainInteract>() &&
-                interaction.get<adm::GainInteract>().get() && interaction.has<adm::GainInteractionRange>()) {
+            on_off = enabled && interaction.get<adm::OnOffInteract>().get();
+            gain_interact = enabled && interaction.has<adm::GainInteract>() && interaction.get<adm::GainInteract>().get();
+            if (gain_interact && interaction.has<adm::GainInteractionRange>()) {
                 auto range = interaction.get<adm::GainInteractionRange>();
-                clamp = true;
+                bounded_gain = true;
                 if (range.has<adm::GainInteractionMin>())
                     lo = range.get<adm::GainInteractionMin>().get().asLinear();
                 if (range.has<adm::GainInteractionMax>())
@@ -494,11 +512,26 @@ class Compiler {
                 bounded_above = range.has<adm::GainInteractionMax>();
             }
         }
-        if (clamp) {
+        // BS.2076-3 §§12–13. A user value replaces this object's initial
+        // value, before clamping and composition with the rest of its path.
+        const auto request = controls.find(id);
+        const auto resolve = [&](AdmParameter key, double initial, double low, double high) {
+            auto value = initial;
+            if (request != controls.end())
+                if (const auto it = request->second.find(key); it != request->second.end()) value = it->second;
+            // An unbounded authored gain still has to satisfy the scene
+            // profile. Do not silently turn a negative gain into silence.
+            if (key != AdmParameter::gain || bounded_gain)
+                value = std::clamp(value, low, high);
+            result.interactions[avs.empty() ? id : avs][key] = {value, low, high};
+            return value;
+        };
+        if (on_off) mute = resolve(AdmParameter::mute, mute, 0., 1.) != 0;
+        if (gain_interact) {
             if (lo < 0 || !std::isfinite(lo) || hi < lo || (bounded_above && !std::isfinite(hi)))
                 throw BindingError(Kind::invalid, path + ".gainInteractionRange", origin(id),
                                    "invalid gain bounds");
-            gain = std::clamp(gain, lo, hi);
+            gain = resolve(AdmParameter::gain, gain, lo, hi);
         }
         if (!std::isfinite(gain))
             throw BindingError(Kind::invalid, path + ".gain", origin(id),
@@ -513,14 +546,18 @@ class Compiler {
 
         // BS.2076-3 §§5.6.5, 13. Offsets override one coordinate at a time,
         // while audioObjectInteraction replaces the complete set of bounds.
+        const auto& ranges = alternative.interaction ? alternative.position : position;
+        const bool unconstrained = std::ranges::none_of(ranges.values, [](const auto& c) { return c.lo || c.hi; });
         for (std::size_t i = 0; i < position.values.size(); ++i) {
             const auto& axis = PositionControls::axes[i];
             const auto& base = position.values[i];
             const auto& av = alternative.position.values[i];
-            const auto& range = alternative.interaction ? av : base;
+            const auto& range = ranges.values[i];
             auto value = av.offset.value_or(base.offset.value_or(0.));
-            if (position_interact && range.lo && range.hi)
-                value = std::clamp(value, *range.lo, *range.hi);
+            if (position_interact && (unconstrained || (range.lo && range.hi))) {
+                constexpr auto inf = std::numeric_limits<double>::infinity();
+                value = resolve(axis.parameter, value, range.lo.value_or(-inf), range.hi.value_or(inf));
+            }
             auto& sum = selected.offset.*axis.member;
             sum += value;
             if (!std::isfinite(sum))
@@ -1285,9 +1322,10 @@ class Compiler {
   public:
     Compiler(std::shared_ptr<const ParsedDocument> source, PcmFormat pcm, BindingLimits limits,
              std::vector<std::string> complementary_objects, SerialEncoders* encoders_out,
-             const std::optional<AdmMatrixVariables>& matrix_variables, bool fir)
+             const std::optional<AdmMatrixVariables>& matrix_variables, bool fir,
+             const AdmObjectControls& object_controls)
         : result{std::move(source), pcm}, doc(*result.document), budget{limits.max_work}, serial(encoders_out),
-          variables(matrix_variables), matrix_fir(fir), max_time_digits(limits.max_time_digits),
+          variables(matrix_variables), controls(object_controls), matrix_fir(fir), max_time_digits(limits.max_time_digits),
           requested_objects(std::move(complementary_objects)) {
         for (const auto& [id, e] : doc.elements) {
             if (!id.starts_with("AT_") && !id.starts_with("AS_"))
@@ -1397,8 +1435,9 @@ class Compiler {
 BoundPresentation compile_presentation(std::shared_ptr<const ParsedDocument> document, const PcmFormat& pcm,
                                        std::optional<std::string> programme, const BindingLimits& limits,
                                        const std::vector<std::string>& complementary_objects, SerialEncoders* serial,
-                                       const std::optional<AdmMatrixVariables>& variables, bool matrix_fir) {
-    return Compiler(std::move(document), pcm, limits, complementary_objects, serial, variables, matrix_fir)
+                                       const std::optional<AdmMatrixVariables>& variables, bool matrix_fir,
+                                       const AdmObjectControls& controls) {
+    return Compiler(std::move(document), pcm, limits, complementary_objects, serial, variables, matrix_fir, controls)
         .run(std::move(programme));
 }
 } // namespace ooa::adm_detail

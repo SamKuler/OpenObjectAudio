@@ -885,6 +885,80 @@ static ooa_status open_selection(const char* directory, const char* const* chose
 /* The complementary group and the active alternativeValueSet as metadata,
    and their effect on the centre loudspeaker: English dialogue (0.25) by
    default or French (0.125) on request, plus the music (-0.125) at half gain. */
+#if OOA_ABI_MINOR >= 117
+static void object_controls(const char* directory) {
+    source data = load(directory, "selection.wav");
+    const ooa_adm_input input = input_for(&data);
+    ooa_adm_reader* reader = NULL;
+    ooa_adm_object_control edits[] = {{"AO_1003", OOA_ADM_GAIN, 2}, {"AO_1003", OOA_ADM_AZIMUTH, 60}};
+    ooa_adm_config config = INIT(ooa_adm_config);
+    config.required_flags = OOA_ADM_OBJECT_CONTROLS;
+    config.object_controls = edits;
+    config.object_control_count = 2;
+    if (api.abi_minor < 117) {
+        STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_UNSUPPORTED);
+        free(data.bytes);
+        return;
+    }
+    config.struct_size = offsetof(ooa_adm_config, object_control_count);
+    STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_ABI_MISMATCH);
+    config.struct_size = sizeof(config);
+    config.object_controls = NULL;
+    STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_INVALID_ARGUMENT);
+    config.object_controls = edits;
+    edits[0].value = NAN;
+    STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_INVALID_ARGUMENT);
+    edits[0].value = 2;
+    STATUS(api.adm_reader_open(&input, &config, &reader, NULL), OOA_OK);
+    edits[1].value = 0; /* The reader has already consumed this array. */
+    ooa_adm_metadata* metadata = NULL;
+    STATUS(api.adm_reader_metadata(reader, &metadata), OOA_OK);
+    ooa_adm_path_view item = INIT(ooa_adm_path_view);
+    item.struct_size = sizeof(item) - 1;
+    memset(item.parameters, 0x5a, sizeof(item.parameters));
+    STATUS(api.adm_binding_path(metadata, 1, OOA_ADM_OBJECT_PATH, 0, &item), OOA_OK);
+    CHECK(item.written_size == offsetof(ooa_adm_path_view, parameters));
+    for (size_t i = 0; i < sizeof(item.parameters); ++i) CHECK(((unsigned char*)item.parameters)[i] == 0x5a);
+    item.struct_size = sizeof(item);
+    STATUS(api.adm_binding_path(metadata, 1, OOA_ADM_OBJECT_PATH, 0, &item), OOA_OK);
+    CHECK(item.parameters[OOA_ADM_GAIN].enabled && item.parameters[OOA_ADM_GAIN].value == .75 &&
+          item.parameters[OOA_ADM_AZIMUTH].minimum == -30 && item.parameters[OOA_ADM_AZIMUTH].value == 30 &&
+          item.parameters[OOA_ADM_MUTE].enabled && !item.parameters[OOA_ADM_ELEVATION].enabled);
+    if (has_feature(OOA_CAP_SCENE_RENDER)) {
+        ooa_frame* frame = NULL;
+        STATUS(api.adm_reader_read(reader, 4, &frame, NULL), OOA_OK);
+        ooa_renderer* render = renderer(OOA_5_1, 0);
+        float pcm[6][4];
+        float* planes[6];
+        for (uint32_t ch = 0; ch < 6; ++ch) planes[ch] = pcm[ch];
+        const ooa_audio_buffer output = {sizeof(output), 6, 4, planes, NULL};
+        ooa_render_result result = INIT(ooa_render_result);
+        STATUS(api.renderer_process(render, frame, &output, &result), OOA_OK);
+        for (unsigned ch = 0; ch < 6; ++ch)
+            for (unsigned n = 0; n < 4; ++n)
+                CHECK(fabsf(pcm[ch][n] - (ch == 0 ? -.09375f : ch == 2 ? .25f : 0.f)) < 1e-6f);
+        api.renderer_destroy(render);
+        api.frame_release(frame);
+    }
+    api.adm_metadata_release(metadata);
+    api.adm_reader_destroy(reader);
+    free(data.bytes);
+
+    ooa_adm_serial_config serial = INIT(ooa_adm_serial_config);
+    serial.sample_rate = 48000;
+    serial.channels = 1;
+    ooa_adm_serial_reader* live = NULL;
+    STATUS(api.adm_serial_create(&serial, &live, NULL), OOA_OK);
+    edits[0] = (ooa_adm_object_control){"AO_100a", OOA_ADM_GAIN, .5};
+    edits[1] = (ooa_adm_object_control){"AO_100A", OOA_ADM_MUTE, 0};
+    STATUS(api.adm_serial_set_object_controls(live, edits, 2, NULL), OOA_OK);
+    edits[1].parameter = OOA_ADM_GAIN;
+    STATUS(api.adm_serial_set_object_controls(live, edits, 2, NULL), OOA_INVALID_ARGUMENT);
+    STATUS(api.adm_serial_set_object_controls(live, NULL, 0, NULL), OOA_OK);
+    api.adm_serial_destroy(live);
+}
+#endif
+
 static void selection_file(const char* directory) {
     const char* french[1] = {"AO_1002"};
     const char* both[2] = {"AO_1001", "AO_1002"};
@@ -1113,6 +1187,9 @@ int main(int argc, char** argv) {
     screen_file(argv[1]);
     diffuse_file(argv[1]);
     selection_file(argv[1]);
+#if OOA_ABI_MINOR >= 117
+    object_controls(argv[1]);
+#endif
     pcm_formats(argv[1]);
     parents_file(argv[1]);
     ds_gain_file(argv[1]);

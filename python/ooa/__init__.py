@@ -108,6 +108,7 @@ MPEGH_FD_OAM_PRIORITY = 65536
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
+ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
 AC4_DIRECT_DUAL_LFE = 33554432
 DTS_MODE1_SCENE = 8
@@ -336,7 +337,8 @@ TABLE = [
     ("truehd_feed_next_unit", (I32, P, P), 104),
     ("truehd_feed_info", (I32, P, P), 104),
     ("truehd_add_head_pose", (I32, P, P), 106),
-    ("ac4_slot_gains", (I32, U32, P, U32, U32, P, U32), 109)]
+    ("ac4_slot_gains", (I32, U32, P, U32, U32, P, U32), 109),
+    ("adm_serial_set_object_controls", (I32, P, P, U32, P), 117)]
 
 
 class Table(C.Structure):
@@ -984,6 +986,11 @@ class Library:
         """Whether the ADM reader supports timed Encode buses feeding a Decode Matrix."""
         return self.abi >= (1, 57) and "adm_matrix_bus_block" in self._calls and self.can_read_adm_matrix_chain()
 
+    def can_read_adm_object_controls(self) -> bool:
+        """Whether the ADM reader accepts per-object gain, mute and position settings."""
+        return self.abi >= (1, 117) and bool(self._capability(
+            FEATURES.index("adm_read"), required_flags=ADM_OBJECT_CONTROLS).supported)
+
     def can_read_adm_matrix_controls(self) -> bool:
         """Whether ADM readers accept half-turn phase shifts and named matrix variables."""
         return self.abi >= (1, 58) and self.can_read_adm_matrix_dynamic()
@@ -1081,6 +1088,7 @@ class Library:
                 "adm_matrix_timing": self.can_read_adm_matrix_timing(),
                 "adm_matrix_chain": self.can_read_adm_matrix_chain(),
                 "adm_matrix_dynamic": self.can_read_adm_matrix_dynamic(),
+                "adm_object_controls": self.can_read_adm_object_controls(),
                 "adm_matrix_controls": self.can_read_adm_matrix_controls(),
                 "adm_matrix_fir": self.can_read_adm_matrix_fir(),
                 "adm_serial_fir": self.can_read_adm_serial_fir(),

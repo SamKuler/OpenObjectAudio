@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 116u
+#define OOA_ABI_MINOR 117u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1315,6 +1315,25 @@ typedef struct {
 typedef struct {
     const char *name, *value;
 } ooa_adm_matrix_variable;
+/* ABI 1.117. Query OOA_CAP_ADM_READ with this flag. Set it on a file
+   or serial configuration to supply one value per (audioObjectID, parameter)
+   during open/create. Values replace object defaults before range clipping.
+   Serial snapshots only apply controls currently enabled by the presentation. */
+#define OOA_ADM_OBJECT_CONTROLS UINT32_C(512)
+enum {
+    OOA_ADM_GAIN, OOA_ADM_MUTE, OOA_ADM_AZIMUTH, OOA_ADM_ELEVATION,
+    OOA_ADM_DISTANCE, OOA_ADM_X, OOA_ADM_Y, OOA_ADM_Z, OOA_ADM_PARAMETER_COUNT
+};
+typedef struct {
+    const char* object_id;
+    uint32_t parameter;
+    double value; /* Linear gain, mute (0/1), degrees or normalized coordinate offset. */
+} ooa_adm_object_control;
+typedef struct {
+    uint32_t enabled;
+    double value, minimum, maximum; /* Effective object value. Infinite ends are unbounded. */
+} ooa_adm_control_range;
+
 /* ABI 1.50. Serial ADM (S-ADM), one XML document per frame or divided
    chunk. Requires OOA_CAP_ADM_READ and the serial entries in ooa_api_v1.
    Strings and limits are borrowed for create only. Track IDs start at 1. */
@@ -1335,6 +1354,8 @@ typedef struct {
     /* ABI 1.60. Required with OOA_ADM_SERIAL_FIR, ignored otherwise.
        Per-stage Matrix delay limit in samples. Zero selects sample_rate / 4. */
     uint32_t matrix_max_delay_samples;
+    const ooa_adm_object_control* object_controls; /* ABI 1.117, OOA_ADM_OBJECT_CONTROLS */
+    uint32_t object_control_count;
 } ooa_adm_serial_config;
 enum { OOA_ADM_SERIAL_HEADER, OOA_ADM_SERIAL_FULL, OOA_ADM_SERIAL_INTERMEDIATE,
        OOA_ADM_SERIAL_DIVIDED, OOA_ADM_SERIAL_ALL };
@@ -1384,6 +1405,8 @@ typedef struct {
     const char* transport_id; /* ABI 1.52, borrowed during open, requires OOA_ADM_SELECT_TRANSPORT. */
     const ooa_adm_matrix_variable* matrix_variables; /* ABI 1.58, OOA_ADM_MATRIX_CONTROLS */
     uint32_t matrix_variable_count;
+    const ooa_adm_object_control* object_controls; /* ABI 1.117, OOA_ADM_OBJECT_CONTROLS */
+    uint32_t object_control_count;
 } ooa_adm_config;
 enum { OOA_ADM_STAGE_CONTAINER, OOA_ADM_STAGE_XML, OOA_ADM_STAGE_BINDING, OOA_ADM_STAGE_TIMELINE, OOA_ADM_STAGE_READER };
 /* Byte offsets use the container or AXML origin. XML lines are one-based,
@@ -1503,6 +1526,10 @@ typedef struct {
     const char *id;
     uint64_t occurrence;  /* object references only, zero for pack path */
     const char* alternative_value_set;
+    /* ABI 1.117. On an object path, the effective permissions and values
+       after alternative selection. Coordinate axes still require matching
+       Objects blocks. Read only when written_size includes the whole array. */
+    ooa_adm_control_range parameters[OOA_ADM_PARAMETER_COUNT];
 } ooa_adm_path_view;
 /* ABI 1.5. A set of mutually exclusive objects that the presentation reaches:
    members lists the default first and the others in authored order;
@@ -3159,6 +3186,12 @@ typedef struct {
     ooa_status(OOA_CALL* ac4_slot_gains)(uint32_t layout, const ooa_slot* slots,
                                         uint32_t signal_count, uint32_t signal_index,
                                         double* gains, uint32_t channels);
+    /* ABI 1.117. Replace the S-ADM control set for subsequent metadata
+       snapshots. Count zero clears it. Already accepted frames, including
+       FIR-delayed output, keep their own settings. On failure the previous
+       set remains active. The array and IDs are borrowed for this call. */
+    ooa_status(OOA_CALL* adm_serial_set_object_controls)(ooa_adm_serial_reader*, const ooa_adm_object_control*,
+                                                        uint32_t count, ooa_adm_diagnostic*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

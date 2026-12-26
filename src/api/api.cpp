@@ -28,7 +28,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     const auto ear_rates = q.required_flags & ~(OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES);
     if (q.required_flags &&
         !(q.feature == OOA_CAP_JOC && q.required_flags == OOA_JOC_PHASE_RATES) &&
-        !(q.feature == OOA_CAP_ADM_READ && q.required_flags == OOA_ADM_XML_GZIP) &&
+        !(q.feature == OOA_CAP_ADM_READ &&
+          (q.required_flags == OOA_ADM_XML_GZIP || q.required_flags == OOA_ADM_OBJECT_CONTROLS)) &&
         !(q.feature == OOA_CAP_AC4_DIRECT_LFE && q.required_flags == OOA_AC4_DIRECT_DUAL_LFE) &&
         !(q.feature == OOA_CAP_MPEGH_FD_OBJECTS &&
           (q.required_flags == OOA_MPEGH_FD_OAM_REUSE || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY)) &&
@@ -422,7 +423,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          truehd_feed_next_unit,
                          truehd_feed_info,
                          truehd_add_head_pose,
-                         ac4_slot_gains};
+                         ac4_slot_gains,
+                         adm_serial_set_object_controls};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

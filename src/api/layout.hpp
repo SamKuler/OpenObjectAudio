@@ -321,7 +321,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(truehd_feed_schedule), OOA_FIELD_END(truehd_feed_finish), OOA_FIELD_END(truehd_feed_next_request),
     OOA_FIELD_END(truehd_feed_deliver), OOA_FIELD_END(truehd_feed_fail), OOA_FIELD_END(truehd_feed_cancel),
     OOA_FIELD_END(truehd_feed_drop_from), OOA_FIELD_END(truehd_feed_next_unit), OOA_FIELD_END(truehd_feed_info),
-    OOA_FIELD_END(truehd_add_head_pose), OOA_FIELD_END(ac4_slot_gains))
+    OOA_FIELD_END(truehd_add_head_pose), OOA_FIELD_END(ac4_slot_gains),
+    OOA_FIELD_END(adm_serial_set_object_controls))
 OOA_LAYOUT(ooa_truehd_feed_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(window), OOA_FIELD_END(max_attempts),
     OOA_FIELD_END(max_segment_bytes))
@@ -498,7 +499,7 @@ OOA_LAYOUT(ooa_adm_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(programme_id),
     OOA_FIELD_END(epoch), OOA_FIELD_END(limits), OOA_FIELD_END(complementary_objects),
     OOA_FIELD_END(complementary_object_count), OOA_FIELD_END(complementary_reserved), OOA_FIELD_END(transport_id),
-    OOA_FIELD_END(matrix_variable_count))
+    OOA_FIELD_END(matrix_variable_count), OOA_FIELD_END(object_control_count))
 OOA_LAYOUT(ooa_adm_complementary_group_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(members), OOA_FIELD_END(member_count), OOA_FIELD_END(selected))
@@ -512,7 +513,8 @@ OOA_LAYOUT(ooa_adm_serial_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(sample_rate),
     OOA_FIELD_END(channels), OOA_FIELD_END(programme_id), OOA_FIELD_END(transport_id),
     OOA_FIELD_END(epoch), OOA_FIELD_END(limits), OOA_FIELD_END(transports), OOA_FIELD_END(transport_count),
-    OOA_FIELD_END(matrix_variable_count), OOA_FIELD_END(matrix_max_delay_samples))
+    OOA_FIELD_END(matrix_variable_count), OOA_FIELD_END(matrix_max_delay_samples),
+    OOA_FIELD_END(object_control_count))
 OOA_LAYOUT(ooa_adm_serial_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(status), OOA_FIELD_END(type), OOA_FIELD_END(time_reference), OOA_FIELD_END(transport_tracks),
@@ -562,7 +564,8 @@ OOA_LAYOUT(ooa_adm_matrix_block_view,
     OOA_FIELD_END(interpolation_end_fraction), OOA_FIELD_END(start_gain), OOA_FIELD_END(gain))
 OOA_LAYOUT(ooa_adm_path_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
-    OOA_FIELD_END(id), OOA_FIELD_END(occurrence), OOA_FIELD_END(alternative_value_set))
+    OOA_FIELD_END(id), OOA_FIELD_END(occurrence), OOA_FIELD_END(alternative_value_set),
+    OOA_FIELD_END(parameters))
 OOA_LAYOUT(ooa_adm_direct_speaker_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(signal_id), OOA_FIELD_END(azimuth), OOA_FIELD_END(elevation), OOA_FIELD_END(distance),

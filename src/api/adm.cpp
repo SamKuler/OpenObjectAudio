@@ -134,18 +134,41 @@ ooa_status matrix_options(Config& c, std::optional<ooa::AdmMatrixVariables>& var
     return OOA_OK;
 }
 
+ooa_status read_controls(const ooa_adm_object_control* data, uint32_t count, ooa::AdmObjectControls& controls) {
+    if (count && !data) return OOA_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& edit = data[i];
+        if (!edit.object_id || edit.parameter >= OOA_ADM_PARAMETER_COUNT ||
+            !controls[edit.object_id].try_emplace(static_cast<ooa::AdmParameter>(edit.parameter), edit.value).second)
+            return OOA_INVALID_ARGUMENT;
+    }
+    return OOA_OK;
+}
+
+template<class Config>
+ooa_status object_options(Config& c, ooa::AdmObjectControls& controls) {
+    if (!(c.required_flags & OOA_ADM_OBJECT_CONTROLS))
+        return c.object_controls || c.object_control_count ? OOA_INVALID_ARGUMENT : OOA_OK;
+    if (c.struct_size < OOA_END_FIELD(Config, object_control_count)) return OOA_ABI_MISMATCH;
+    c.required_flags &= ~OOA_ADM_OBJECT_CONTROLS;
+    return read_controls(c.object_controls, c.object_control_count, controls);
+}
+
 ooa_status options_for(const ooa_adm_config* config, ooa::AdmReaderOptions& options) {
     if (!config) return OOA_OK;
     ooa_adm_config c{};
     auto status = input(config, c, sizeof(uint32_t));
     if (status != OOA_OK) return status;
     if (c.required_flags & ~(OOA_ADM_SELECT_AXML | OOA_ADM_SELECT_BXML | OOA_ADM_SELECT_SXML |
-                             OOA_ADM_SELECT_TRANSPORT | OOA_ADM_MATRIX_CONTROLS | OOA_ADM_MATRIX_FIR))
+                             OOA_ADM_SELECT_TRANSPORT | OOA_ADM_MATRIX_CONTROLS | OOA_ADM_MATRIX_FIR |
+                             OOA_ADM_OBJECT_CONTROLS))
         return OOA_UNSUPPORTED;
     if (c.required_flags & OOA_ADM_MATRIX_FIR) {
         options.matrix_fir = true;
         c.required_flags = (c.required_flags & ~OOA_ADM_MATRIX_FIR) | OOA_ADM_MATRIX_CONTROLS;
     }
+    status = object_options(c, options.object_controls);
+    if (status != OOA_OK) return status;
     status = matrix_options(c, options.matrix_variables);
     if (status != OOA_OK) return status;
     if (c.required_flags & OOA_ADM_SELECT_TRANSPORT) {
@@ -428,7 +451,8 @@ ooa_status OOA_CALL adm_serial_create(const ooa_adm_serial_config* config, ooa_a
         ooa_adm_serial_config c{};
         auto status = input(config, c, OOA_END_FIELD(ooa_adm_serial_config, channels));
         if (status != OOA_OK) return status;
-        if (c.required_flags & ~(OOA_ADM_MULTI_TRANSPORT | OOA_ADM_MATRIX_CONTROLS | OOA_ADM_SERIAL_FIR))
+        if (c.required_flags & ~(OOA_ADM_MULTI_TRANSPORT | OOA_ADM_MATRIX_CONTROLS | OOA_ADM_SERIAL_FIR |
+                                 OOA_ADM_OBJECT_CONTROLS))
             return OOA_UNSUPPORTED;
         ooa::AdmSerialOptions options;
         if (c.required_flags & OOA_ADM_SERIAL_FIR) {
@@ -439,6 +463,8 @@ ooa_status OOA_CALL adm_serial_create(const ooa_adm_serial_config* config, ooa_a
             options.matrix_max_delay_samples = c.matrix_max_delay_samples;
             c.required_flags = (c.required_flags & ~OOA_ADM_SERIAL_FIR) | OOA_ADM_MATRIX_CONTROLS;
         }
+        status = object_options(c, options.object_controls);
+        if (status != OOA_OK) return status;
         status = matrix_options(c, options.matrix_variables);
         if (status != OOA_OK) return status;
         if (c.required_flags & OOA_ADM_MULTI_TRANSPORT) {
@@ -625,6 +651,23 @@ ooa_status OOA_CALL adm_serial_remaining(const ooa_adm_serial_reader* reader, ui
 #else
     return OOA_UNSUPPORTED;
 #endif
+}
+
+ooa_status OOA_CALL adm_serial_set_object_controls(ooa_adm_serial_reader* reader,
+                                                   const ooa_adm_object_control* data, uint32_t count,
+                                                   ooa_adm_diagnostic* diagnostic) noexcept {
+    return diagnose(diagnostic, [&](ooa_adm_diagnostic&) -> ooa_status {
+#ifdef OOA_HAVE_ADM
+        if (!reader) return OOA_INVALID_ARGUMENT;
+        ooa::AdmObjectControls controls;
+        const auto rc = read_controls(data, count, controls);
+        if (rc != OOA_OK) return rc;
+        reader->reader->set_object_controls(std::move(controls));
+        return OOA_OK;
+#else
+        return OOA_UNSUPPORTED;
+#endif
+    });
 }
 
 ooa_status OOA_CALL adm_serial_reset(ooa_adm_serial_reader* reader) noexcept {
@@ -903,6 +946,11 @@ ooa_status OOA_CALL adm_binding_path(const ooa_adm_metadata* metadata, uint64_t 
         v.id = object.id.c_str();
         v.occurrence = object.occurrence;
         if (object.alternative_value_set) v.alternative_value_set = object.alternative_value_set->c_str();
+        const auto& table = metadata->data->interactions;
+        const auto& key = object.alternative_value_set ? *object.alternative_value_set : object.id;
+        if (const auto it = table.find(key); it != table.end())
+            for (const auto& [id, control] : it->second)
+                v.parameters[static_cast<size_t>(id)] = {1, control.value, control.minimum, control.maximum};
     } else if (kind == OOA_ADM_PACK_PATH && index < e.pack_path.size()) {
         v.id = e.pack_path[static_cast<size_t>(index)].c_str();
     } else return OOA_INVALID_ARGUMENT;

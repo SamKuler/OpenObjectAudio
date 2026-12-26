@@ -1206,6 +1206,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"adm_matrix_timing", matrix_timing},
                      {"adm_matrix_chain", api.abi_minor >= 56 && matrix_timing},
                      {"adm_matrix_dynamic", has_adm_matrix_dynamic(api) && features.at("adm_read").as_bool()},
+                     {"adm_object_controls", api.abi_minor >= 117 &&
+                         supports(api, OOA_CAP_ADM_READ, OOA_ADM_OBJECT_CONTROLS)},
                      {"adm_matrix_controls", api.abi_minor >= 58 && features.at("adm_read").as_bool()},
                      {"adm_matrix_fir", api.abi_minor >= 59 && features.at("adm_read").as_bool()},
                      {"adm_serial_fir", api.abi_minor >= 60 && features.at("adm_read").as_bool() &&
