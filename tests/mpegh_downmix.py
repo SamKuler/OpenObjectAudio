@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Execute coded MPEG-H 5.1 to stereo bed downmix matrices.
+"""Execute coded MPEG-H passive bed downmix matrices.
 
 Each source slot carries its own cosine, so the PCM identifies which
 source reaches which output, at which gain."""
@@ -13,13 +13,16 @@ import unittest
 
 from fixtures import mpegh_explicit as explicit
 from fixtures import mpegh_downmix as dmx
-from fixtures.mpegh_bed import config, frames, reference
+from fixtures.mpegh_bed import LAYOUTS, config, frames, reference
 from mpegh_bed import track
 from mpegh_fd_cli import MOVIE, TRACK
 from mpegh_mp4 import SYNC, packet, wrap
 
 FIVE_ONE = (0, 1, 2, 3, 4, 5)  # L, R, C, LFE, Ls, Rs
 L, R, C, LFE, LS, RS = range(6)
+SEVEN_ONE = FIVE_ONE + (8, 9)
+SEVEN_ONE_FOUR = (0, 1, 2, 3, 8, 9, 13, 14, 17, 18, 20, 21)
+OUTPUTS = {1: (2,), 2: (0, 1), 6: FIVE_ONE, 12: SEVEN_ONE, 18: explicit.PRESETS[18][0]}
 
 # ITU-style fold-down: centre and surrounds at -3 dB, LFE dropped.
 FOLD = {(L, 0): 0, (R, 1): 0, (C, 0): -3, (C, 1): -3, (LS, 0): -3, (RS, 1): -3}
@@ -51,6 +54,12 @@ def downmix_stream(matrix_bits, *, targets=None, speakers=FIVE_ONE, **options):
     return bed(dmx.extensions((1, dmx.downmix_config(targets, **options))), speakers)
 
 
+def preset_stream(source, *targets):
+    entries = [(i + 9, 1, layout, [([0], bits)]) for i, (layout, bits) in enumerate(targets)]
+    ext = dmx.extensions((1, dmx.downmix_config(entries)))
+    return mhas(config(source, extensions=ext), frames(source))
+
+
 def mix(rows, matrix):
     return [tuple(sum(x * g[o] for x, g in zip(row, matrix)) for o in range(len(matrix[0]))) for row in rows]
 
@@ -79,7 +88,9 @@ class Downmix(unittest.TestCase):
             source, target = Path(tmp) / 'input.mhas', Path(tmp) / 'output.f32le'
             source.write_bytes(data)
             result = subprocess.run([TOOL, 'decode', 'mpegh-fd', source, target, *options], capture_output=True)
-            pcm = target.read_bytes() if target.exists() and result.returncode == 0 else None
+            if result.returncode:
+                self.assertFalse(target.exists())
+            pcm = target.read_bytes() if target.exists() else None
             return result, pcm
 
     def decode(self, data, *options):
@@ -92,19 +103,23 @@ class Downmix(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout)
         self.assertIn(message, result.stderr.decode())
 
-    def check(self, data, matrix, sources, rows, *options, downmix_id=9):
-        info, pcm = self.decode(data, '--downmix-layout', '2', *options)
-        fields = dict(profile='mpegh_bed_fd', channels=2, cicp_layout=2, cicp_speakers=[0, 1],
-                      speakers=['L', 'R'], downmix_id=downmix_id, downmix_source_speakers=list(sources),
+    def check(self, data, matrix, sources, rows, *options, downmix_id=9, target=2):
+        info, pcm = self.decode(data, '--downmix-layout', str(target), *options)
+        channels = len(OUTPUTS[target])
+        names = LAYOUTS[target] if target in LAYOUTS else explicit.PRESETS[target][1]
+        fields = dict(profile='mpegh_bed_fd', channels=channels, cicp_layout=target,
+                      cicp_speakers=list(OUTPUTS[target]), speakers=list(names),
+                      downmix_id=downmix_id, downmix_source_speakers=list(sources),
                       frames=len(rows))
         self.assertEqual({k: info[k] for k in fields}, fields)
+        self.assertEqual([len(row) for row in info['downmix_matrix']], [channels] * len(sources))
         for got, want in zip(info['downmix_matrix'], matrix):
             for g, w in zip(got, want):
                 self.assertAlmostEqual(g, w, delta=2e-7 * max(1, w))
-        output = list(struct.iter_unpack('<2f', pcm))
+        output = list(struct.iter_unpack(f'<{channels}f', pcm))
         self.assertEqual(len(output), len(rows))
         for n, (got, want) in enumerate(zip(output, mix(rows, matrix))):
-            for o in range(2):
+            for o in range(channels):
                 self.assertLess(abs(got[o] - want[o]), 1e-6, (n, o))
         return output
 
@@ -147,6 +162,91 @@ class Downmix(unittest.TestCase):
         # C is a centre input: asymmetric outputs need both of its gains.
         self.check(downmix_stream(bits), dmx.linear(gains, FIVE_ONE), FIVE_ONE, reference(6))
 
+    def test_height_bed_multiple_targets(self):
+        # 7.1.4 has rears before sides. 7.1 has surrounds before rears.
+        # Send the front and rear heights to different pairs at different
+        # levels, preserve LFE and choose the second of two coded matrices.
+        src = SEVEN_ONE_FOUR
+        gains = {(i, o): 0 for i, o in enumerate((0, 1, 2, 3, 6, 7, 4, 5))}
+        gains.update({(8, 0): -6, (9, 1): -6, (10, 4): -3, (11, 5): -3})
+        mono = {(i, 0): -i for i in range(len(src)) if i != LFE}
+        one = dmx.matrix(src, mono, outputs=OUTPUTS[1], minimum=-12, symmetric=[False],
+                         raw_compact=True, raw_gains=True)
+        eight = dmx.matrix(src, gains, outputs=SEVEN_ONE, run_param=2)
+        data = preset_stream(19, (1, one), (12, eight))
+        rows = reference(19)
+        self.check(data, dmx.linear(mono, src, OUTPUTS[1]), src, rows, target=1)
+        matrix = dmx.linear(gains, src, SEVEN_ONE)
+        out = self.check(data, matrix, src, rows, target=12, downmix_id=10)
+        for i, row in enumerate(solve(rows, out)):
+            for o, value in enumerate(row):
+                self.assertAlmostEqual(value, matrix[i][o], delta=1e-4, msg=(i, o))
+
+    def test_explicit_bed_to_height_target(self):
+        # A 16-by-14 matrix needs all three length fields. Cross-feeds
+        # distinguish the two rear angles and the target's centre heights.
+        src, dst = explicit.INDICES, OUTPUTS[18]
+        gains = {(i, j): -((7*i + 3*j + 2*i*j + 5) % 48) / 4
+                 for i in range(len(src)) for j in range(len(dst)) if (i + 2*j) % 5}
+        flags = [False] * len(dmx.compact(dst))
+        bits = dmx.matrix(src, gains, outputs=dst, separable=flags, symmetric=flags,
+                          lfe_only=False, raw_compact=True, raw_gains=True, precision=2, minimum=-12)
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 18, [([0], bits)])])))
+        data = mhas(explicit.config(src, extensions=ext), explicit.FRAMES)
+        self.check(data, dmx.linear(gains, src, dst), src, explicit.reference(src), target=18)
+
+    def test_compact_templates_to_five_one(self):
+        # The additional wide, rear or height pair predicts different
+        # destinations. Flip one predicted front path off and add C -> L/R.
+        common = {(i, i) for i in range(4)}
+        for layout, pair, predicted in ((7, (15, 16), (0, 3)), (12, (8, 9), (3,)), (14, (17, 18), (0,))):
+            src = FIVE_ONE + pair
+            template = common | {(4, o) for o in predicted}
+            routes = {(i, i): 0 for i in (C, LS, RS)}
+            routes.update({(C, L): -3, (C, R): -3})
+            for o in predicted:
+                left = L if o == 0 else LS
+                routes[6, left] = routes[7, left + 1] = -4 - o
+            # Test LFE as a separate presence bit and as an ordinary
+            # template cell. In the latter case disable LFE and route
+            # its input to C instead.
+            for lfe_only in (True, False):
+                with self.subTest(layout=layout, lfe_only=lfe_only):
+                    gains = {**routes, (LFE, LFE if lfe_only else C): 0 if lfe_only else -8}
+                    bits = dmx.matrix(src, gains, outputs=FIVE_ONE, template=template, lfe_only=lfe_only)
+                    matrix = dmx.linear(gains, src, FIVE_ONE)
+                    self.check(preset_stream(layout, (6, bits)), matrix, src, reference(layout), target=6)
+
+    def test_group_controls_template_selection(self):
+        # The reference and the channel group agree in both cases. Only
+        # the group's own description determines whether it has a CICP ID.
+        template = {(i, i) for i in range(4)} | {(4, 3)}
+        routes = {(i, i): 0 for i in range(6)}
+        routes.update({(6, LS): -3, (7, RS): -3})
+        bits = dmx.matrix(SEVEN_ONE, routes, outputs=FIVE_ONE, template=template)
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 6, [([0], bits)])])))
+        aus = [explicit.au(SEVEN_ONE, i) for i in range(2)]
+        cfg = explicit.config(SEVEN_ONE, group=f'00{12:06b}', extensions=ext)
+        self.check(mhas(cfg, aus), dmx.linear(routes, SEVEN_ONE, FIVE_ONE), SEVEN_ONE,
+                   explicit.reference(SEVEN_ONE), target=6)
+        flexible = explicit.flexible((L, True), (C, False), (LFE, False), (LS, True), (8, True))
+        cfg = explicit.config(SEVEN_ONE, preset=12, group=flexible, extensions=ext)
+        self.reject(mhas(cfg, aus), 'downmix compact template', '--downmix-layout', '6')
+
+    def test_flexible_unpaired_speakers(self):
+        # +30 on the floor and -30 overhead are single inputs. Pairing by
+        # azimuth alone would consume fewer gains and swap the feeds.
+        src = (0, 18, 10, 3, 21, 20)
+        layout = explicit.flexible(((30, 0), False), ((-30, 35), False),
+                                   (10, False), (3, False), ((-135, 35), True))
+        gains = {(0, 0): -1, (0, 1): -3, (1, 0): -5, (1, 1): -2,
+                 (2, 0): -3, (2, 1): -3, (4, 1): -7, (5, 0): -7}
+        bits = dmx.matrix(src, gains, full_single=True)
+        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 2, [([0], bits)])])))
+        cfg = explicit.config(src, layout=layout, extensions=ext)
+        data = mhas(cfg, [explicit.au(src, i) for i in range(2)])
+        self.check(data, dmx.linear(gains, src), src, explicit.reference(src))
+
     def test_explicit_speaker_order(self):
         # The compact view follows the coded speaker list, so rows follow PCM order.
         speakers = (5, 4, 3, 2, 1, 0)
@@ -171,26 +271,32 @@ class Downmix(unittest.TestCase):
                 self.check(mhas(cfg, aus), dmx.linear(gains, speakers), speakers, explicit.reference(speakers))
 
     def test_track_trim_preroll_and_edits(self):
-        # The first target uses rules. Only the second has a stereo matrix.
-        bits = dmx.matrix(FIVE_ONE, ASYMMETRIC, **ASYMMETRIC_CODING)
-        matrix = dmx.linear(ASYMMETRIC, FIVE_ONE)
-        targets = [(4, 0, 1, []), (12, 1, 2, [([0], bits)])]
+        self.check_edits(6, FIVE_ONE, 2, ASYMMETRIC, **ASYMMETRIC_CODING)
+        gains = {(i, i): 0 for i in range(6)}
+        gains.update({(6, LS): -3, (7, RS): -3})
+        self.check_edits(12, SEVEN_ONE, 6, gains, template={(i, i) for i in range(4)} | {(4, 3)})
+
+    def check_edits(self, layout, sources, target, gains, **coding):
+        # The first target uses rules. Only the second has a matrix.
+        bits = dmx.matrix(sources, gains, outputs=OUTPUTS[target], **coding)
+        matrix = dmx.linear(gains, sources, OUTPUTS[target])
+        targets = [(4, 0, 1, []), (12, 1, target, [([0], bits)])]
         extension = dmx.extensions((1, dmx.downmix_config(targets)))
         for codec in (b'mhm1', b'mha1'):
-            samples, ticks, boxes, rows = track(6, codec == b'mha1', extensions=extension)
+            samples, ticks, boxes, rows = track(layout, codec == b'mha1', extensions=extension)
             # mhm1 trims the AUs, mha1 supplies overlap via AudioPreRoll.
             # Revisit the second AU after a cut across the AU boundary.
             edge = ticks[0]
             repeat = rows[edge+13:edge+60]
-            edited = repeat + [(0.,) * 6] * 7 + rows[edge-23:edge+8] + repeat
+            edited = repeat + [(0.,) * len(sources)] * 7 + rows[edge-23:edge+8] + repeat
             for start in (None, 2**40 + 3):
-                with self.subTest(codec=codec, start=start):
+                with self.subTest(layout=layout, codec=codec, start=start):
                     t = (start or 0) + edge
                     edits = [(47, t + 13), (7, -1), (31, t - 23), (47, t + 13)]
                     data, _ = wrap(*samples, codec=codec, boxes=boxes, ticks=ticks, start=start,
                                    sync=[True, False], edits=edits, edit_version=int(start is not None))
-                    self.check(data, matrix, FIVE_ONE, rows, *TRACK, downmix_id=12)
-                    self.check(data, matrix, FIVE_ONE, edited, *MOVIE, downmix_id=12)
+                    self.check(data, matrix, sources, rows, *TRACK, downmix_id=12, target=target)
+                    self.check(data, matrix, sources, edited, *MOVIE, downmix_id=12, target=target)
 
     def test_without_selection(self):
         # The instructions do not change the decoded bed unless a target is chosen.
@@ -199,6 +305,14 @@ class Downmix(unittest.TestCase):
         self.assertEqual((info['channels'], info['cicp_layout']), (6, 6))
         self.assertNotIn('downmix_id', info)
         self.assertEqual(pcm, self.decode(bed())[1])
+
+    def test_last_pair_truncation(self):
+        # An extra input pair requires another presence bit. A matrix
+        # truncated in that pair's gain must fail before emitting PCM.
+        gains = {**FOLD, (6, 0): -5, (7, 1): -5}
+        stereo = dmx.matrix(SEVEN_ONE, gains, raw_compact=True)
+        self.check(preset_stream(12, (2, stereo)), dmx.linear(gains, SEVEN_ONE), SEVEN_ONE, reference(12))
+        self.reject(preset_stream(12, (2, stereo[:-1])), 'truncated MPEG-H downmix gain', '--downmix-layout', '2')
 
     def test_unsupported_targets(self):
         bits = dmx.matrix(FIVE_ONE, FOLD)
@@ -215,7 +329,7 @@ class Downmix(unittest.TestCase):
             (downmix_stream(bits, immersive=True), 'immersive downmix', {}),
             (downmix_stream(bits, kind=0), 'rule-based downmix', {}),
             (downmix_stream(dmx.matrix(FIVE_ONE, FOLD, equalizer=True)), 'downmix equalizer', {}),
-            (downmix_stream(dmx.matrix(FIVE_ONE, FOLD, template=True)), 'downmix compact template', {}),
+            (downmix_stream(dmx.matrix(FIVE_ONE, FOLD, template={(0, 0)})), 'downmix compact template', {}),
             (downmix_stream(bits + '0'), 'invalid MPEG-H downmix matrix length', {}),
             (downmix_stream(bits[:-1]), 'truncated MPEG-H downmix', {}),
         ]
@@ -223,15 +337,15 @@ class Downmix(unittest.TestCase):
             with self.subTest(message=message):
                 self.reject(data, message, '--downmix-layout', '2')
 
-        # A 7.1 bed has a well-defined layout, but not the supported pair.
-        seven = mhas(config(12, extensions=dmx.extensions((1, dmx.downmix_config([(9, 1, 2, [([0], bits)])])))),
-                     frames(12))
-        self.reject(seven, 'downmix layout pair', '--downmix-layout', '2')
+        templated = dmx.matrix(SEVEN_ONE_FOUR, {}, outputs=FIVE_ONE, template={(0, 0)})
+        self.reject(preset_stream(19, (6, templated)), 'downmix compact template', '--downmix-layout', '6')
+        for layout in (6, 12, 13):
+            self.reject(preset_stream(6, (layout, bits)), 'downmix layout pair', '--downmix-layout', str(layout))
         # A matrix for a group that does not exist is invalid in any mode.
         bad = downmix_stream(bits, targets=[(9, 1, 2, [([1], bits)])])
         self.reject(bad, 'invalid MPEG-H downmix signal group')
-        # Only stereo is a supported target, and only for mpegh-fd.
-        self.reject(downmix_stream(bits), 'downmix target layout 2', '--downmix-layout', '6', code=2)
+        for invalid in ('0', '64'):
+            self.reject(downmix_stream(bits), 'downmix target layout', '--downmix-layout', invalid, code=2)
 
 
 if __name__ == '__main__':

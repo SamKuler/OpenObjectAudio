@@ -23,7 +23,7 @@ struct Compact {
     bool lfe{};
 };
 
-std::vector<Compact> compact(std::span<const DownmixSpeaker> speakers) {
+std::vector<Compact> compact(std::span<const BedSpeaker> speakers) {
     std::vector<Compact> entries;
     std::vector<bool> used(speakers.size());
     for (std::size_t i = 0; i < speakers.size(); ++i) {
@@ -31,13 +31,14 @@ std::vector<Compact> compact(std::span<const DownmixSpeaker> speakers) {
         used[i] = true;
         const auto& a = speakers[i];
         if (a.azimuth == 0 || a.azimuth == 180 || a.azimuth == -180) {
-            entries.push_back({Compact::Kind::centre, i, i, a.lfe});
+            entries.push_back({Compact::Kind::centre, i, i, a.role == SpeakerRole::lfe});
             continue;
         }
-        Compact entry{Compact::Kind::single, i, i, a.lfe};
+        Compact entry{Compact::Kind::single, i, i, a.role == SpeakerRole::lfe};
         for (std::size_t j = i + 1; j < speakers.size(); ++j) {
             const auto& b = speakers[j];
-            if (used[j] || b.lfe != a.lfe || b.elevation != a.elevation || b.azimuth != -a.azimuth) continue;
+            if (used[j] || (b.role == SpeakerRole::lfe) != entry.lfe ||
+                b.elevation != a.elevation || b.azimuth != -a.azimuth) continue;
             used[j] = true;
             entry.kind = Compact::Kind::pair;
             entry.first = a.azimuth > 0 ? i : j;
@@ -47,6 +48,15 @@ std::vector<Compact> compact(std::span<const DownmixSpeaker> speakers) {
         entries.push_back(entry);
     }
     return entries;
+}
+
+// CICP 7, 12 and 14 to CICP 6. Each compact pair is led by its
+// left speaker. Predict presence only, never the gain of a route.
+bool five_one_route(SpeakerRole from, SpeakerRole to) noexcept {
+    using enum SpeakerRole;
+    return from == to ||
+           (to == front_left && (from == wide_left || from == top_front_left)) ||
+           (to == surround_left && (from == wide_left || from == rear_left));
 }
 
 bool read(BitReader& bits, unsigned width, unsigned& value) noexcept {
@@ -133,21 +143,9 @@ struct GainCoder {
 };
 } // namespace
 
-std::optional<DownmixSpeaker> downmix_speaker(unsigned cicp_index) noexcept {
-    // ISO/IEC 23091-3 loudspeaker positions as tabulated by both decoders.
-    switch (cicp_index) {
-    case 0: return DownmixSpeaker{30, 0, false};
-    case 1: return DownmixSpeaker{-30, 0, false};
-    case 2: return DownmixSpeaker{0, 0, false};
-    case 3: return DownmixSpeaker{0, -15, true};
-    case 4: return DownmixSpeaker{110, 0, false};
-    case 5: return DownmixSpeaker{-110, 0, false};
-    default: return std::nullopt;
-    }
-}
-
-Error decode_downmix_matrix(BitReader bits, std::span<const DownmixSpeaker> inputs,
-                            std::span<const DownmixSpeaker> outputs, std::vector<float>& gains) {
+Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout output,
+                            std::vector<float>& gains) {
+    const auto inputs = input.speakers, outputs = output.speakers;
     const auto in = compact(inputs), out = compact(outputs);
     unsigned equalizer;
     if (!read(bits, 1, equalizer)) return "truncated MPEG-H downmix matrix";
@@ -189,7 +187,9 @@ Error decode_downmix_matrix(BitReader bits, std::span<const DownmixSpeaker> inpu
     } else {
         unsigned template_flag;
         if (!read(bits, 1, template_flag)) return "truncated MPEG-H downmix compact matrix";
-        if (template_flag) return "unsupported MPEG-H downmix compact template";
+        // Only signalled CICP layouts identify a template.
+        if (template_flag && (output.cicp != 6 || (input.cicp != 7 && input.cicp != 12 && input.cicp != 14)))
+            return "unsupported MPEG-H downmix compact template";
         std::size_t in_count = in.size(), out_count = out.size();
         if (lfe_only) {
             for (const auto& e : in) in_count -= e.lfe;
@@ -215,6 +215,8 @@ Error decode_downmix_matrix(BitReader bits, std::span<const DownmixSpeaker> inpu
                     if (!read(bits, 1, at(i, j))) return "truncated MPEG-H downmix compact matrix";
                 } else if (!lfe_only || in[i].lfe == out[j].lfe) {
                     at(i, j) = flat[next++];
+                    if (template_flag)
+                        at(i, j) ^= five_one_route(inputs[in[i].first].role, outputs[out[j].first].role);
                 }
             }
         }

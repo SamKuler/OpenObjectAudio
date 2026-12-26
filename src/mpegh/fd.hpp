@@ -11,6 +11,8 @@
 
 namespace ooa::mpegh {
 
+struct BedSpeaker;
+
 struct FdResult {
     std::string_view error{};
     bool ready{}, independent{};
@@ -24,8 +26,7 @@ class FdDecoder {
 public:
     enum class Mode { stereo, bed, objects, spread, hoa, hoa_first_order, hoa_directions,
                       hoa_vectors, hoa_directions_vectors };
-    // downmix_layout selects a coded bed downmix matrix by its CICP target
-    // layout. Only the passive 5.1 to stereo matrix is executed.
+    // downmix_layout selects a coded passive matrix by its CICP target.
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
                        std::optional<unsigned> downmix_layout = {})
         : mode_(mode), mae_(mae), downmix_layout_(downmix_layout) {}
@@ -64,7 +65,7 @@ public:
 private:
     std::string_view set_config(Bytes bytes, const MpeghEvent&);
     std::string_view set_downmix(Bytes bytes, const MpeghConfig&, std::vector<std::uint32_t>& indices,
-                                 std::vector<SpeakerRole>& roles);
+                                 std::vector<BedSpeaker>& bed);
     FdResult frame(Bytes bytes, const MpeghEvent&);
     MpeghStream stream_;
     Mode mode_;

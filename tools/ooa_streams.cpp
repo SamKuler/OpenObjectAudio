@@ -1853,7 +1853,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
         summary << R"(,"mae_preset_id":)" << (preset ? std::to_string(*preset) : "null");
     }
     if (const auto id = decoder.downmix_id()) {
-        // Input-major rows: the gains of each source speaker into L and R.
+        // Input-major rows: the gains of each source speaker in target PCM order.
         const auto sources = decoder.downmix_sources();
         const auto gains = decoder.downmix_gains();
         const auto outputs = gains.size() / sources.size();
@@ -2324,7 +2324,7 @@ constexpr const char* usage =
     "    channel groups in the main layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout 2] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
 #ifdef OOA_HAVE_MPEGH_FDP
@@ -2343,7 +2343,7 @@ constexpr const char* usage =
 #endif
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
     "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
-    "    mpegh-fd --downmix-layout 2 executes the coded passive 5.1 to stereo bed downmix matrix.\n"
+    "    mpegh-fd --downmix-layout CICP applies a coded passive bed matrix to a smaller speaker layout.\n"
 #endif
     "ooa streams inspect mpegh-earcon INPUT.mhas\n"
     "ooa streams extract mpegh-earcon INPUT.mhas NEW.s16le\n"
@@ -2769,8 +2769,8 @@ int ooa_streams_main(int argc, char** argv) {
             return 2;
         }
         if (fd && format == "mpegh-fd" && !downmix_layout && std::string_view(argv[i]) == "--downmix-layout") {
-            if (parse_count(argv[i + 1], downmix_layout) && *downmix_layout == 2) continue;
-            std::cerr << "expected the MPEG-H downmix target layout 2\n";
+            if (parse_count(argv[i + 1], downmix_layout) && *downmix_layout > 0 && *downmix_layout < 64) continue;
+            std::cerr << "expected an MPEG-H downmix target layout in 1..63\n";
             return 2;
         }
         if (decoding && !preroll && std::string_view(argv[i]) == "--preroll") {

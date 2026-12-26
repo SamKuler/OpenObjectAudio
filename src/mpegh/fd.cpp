@@ -8,7 +8,6 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <iterator>
 #include <numeric>
 
@@ -16,12 +15,6 @@ namespace ooa::mpegh {
 namespace {
 // ISO/IEC 23008-3 Table 183. Distinct CICP angles can share a role.
 // Only indexed descriptions identify LFE1, which has no nominal elevation.
-struct BedSpeaker {
-    unsigned index;
-    int azimuth, elevation;
-    SpeakerRole role;
-};
-
 using enum SpeakerRole;
 constexpr BedSpeaker bed_speakers[]{
     {0, 30, 0, front_left},        {1, -30, 0, front_right},
@@ -60,10 +53,8 @@ std::vector<std::uint32_t> flexible_indices(const MpeghLayout& layout) {
 }
 
 // Table 184 expands a layout number into the same PCM order as a speaker list.
-std::vector<std::uint32_t> speaker_indices(const MpeghLayout& layout) {
-    if (layout.type == 1) return {layout.speakers.begin(), layout.speakers.end()};
-    if (layout.type == 2) return flexible_indices(layout);
-    switch (layout.cicp.value_or(0)) {
+std::vector<std::uint32_t> cicp_indices(unsigned cicp) {
+    switch (cicp) {
     case 1: return {2};
     case 2: return {0, 1};
     case 3: return {0, 1, 2};
@@ -82,6 +73,25 @@ std::vector<std::uint32_t> speaker_indices(const MpeghLayout& layout) {
     case 19: return {0, 1, 2, 3, 8, 9, 13, 14, 17, 18, 20, 21};
     default: return {};
     }
+}
+
+std::vector<std::uint32_t> speaker_indices(const MpeghLayout& layout) {
+    if (layout.type == 1) return {layout.speakers.begin(), layout.speakers.end()};
+    if (layout.type == 2) return flexible_indices(layout);
+    return cicp_indices(layout.cicp.value_or(0));
+}
+
+std::vector<BedSpeaker> resolve_bed(std::span<const std::uint32_t> indices) {
+    std::vector<BedSpeaker> bed;
+    bed.reserve(indices.size());
+    for (auto id : indices) {
+        const auto speaker = std::ranges::find(bed_speakers, id, &BedSpeaker::index);
+        if (speaker == std::end(bed_speakers) ||
+            std::ranges::find(bed, speaker->role, &BedSpeaker::role) != bed.end())
+            return {};
+        bed.push_back(*speaker);
+    }
+    return bed;
 }
 } // namespace
 
@@ -117,13 +127,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     auto indices = has_bed ? speaker_indices(source) : std::vector<std::uint32_t>{};
     if (indices.size() != bed_count || (!objects && group_layout && speaker_indices(c.reference_layout) != indices))
         return "unsupported MPEG-H speaker layout";
-    std::vector<SpeakerRole> roles;
-    for (auto id : indices) {
-        const auto speaker = std::ranges::find(bed_speakers, id, &BedSpeaker::index);
-        if (speaker == std::end(bed_speakers) || std::ranges::find(roles, speaker->role) != roles.end())
-            return "unsupported MPEG-H loudspeaker assignment";
-        roles.push_back(speaker->role);
-    }
+    auto bed = resolve_bed(indices);
+    if (bed.size() != indices.size()) return "unsupported MPEG-H loudspeaker assignment";
     const bool preroll = !c.element_extensions.empty() && c.element_extensions.front() == 3;
     // A bed may carry downmix instructions that the decoder only needs
     // when a target layout was requested. Repeats were rejected on parsing.
@@ -165,9 +170,9 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
             binding.second = free[e.shift];
             free.erase(free.begin() + e.shift);
             if (in_bed && binding.second >= bed_count) return "unsupported MPEG-H pair across groups";
-            if (in_bed && (roles[binding.first] == SpeakerRole::lfe || roles[binding.second] == SpeakerRole::lfe))
+            if (in_bed && (bed[binding.first].role == lfe || bed[binding.second].role == lfe))
                 return "unsupported MPEG-H LFE in channel pair";
-        } else if (e.type == Kind::lfe && (!in_bed || roles[binding.first] != SpeakerRole::lfe)) {
+        } else if (e.type == Kind::lfe && (!in_bed || bed[binding.first].role != lfe)) {
             return "unsupported MPEG-H LFE assignment";
         }
         plan.push_back(binding);
@@ -200,11 +205,12 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
             return "unsupported MPEG-H HOA order for first-order reader";
     }
     if (downmix_layout_) {
-        if (auto error = set_downmix(bytes, c, indices, roles); !error.empty()) return error;
+        if (auto error = set_downmix(bytes, c, indices, bed); !error.empty()) return error;
     }
     core_.emplace(std::move(plan), c.element_lengths, std::move(trailing_fills));
     indices_ = std::move(indices);
-    speakers_ = std::move(roles);
+    speakers_.resize(bed.size());
+    std::ranges::transform(bed, speakers_.begin(), &BedSpeaker::role);
     const auto& layout = objects ? source : c.reference_layout;
     layout_ = downmix_layout_ ? *downmix_layout_ : has_bed ? layout.cicp.value_or(0) : 0;
     profile_level_ = c.profile_level;
@@ -219,17 +225,15 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     return {};
 }
 
-// One channel group as 5.1 in any speaker order, rendered to CICP 2 by
-// the matrix of downmixConfig() that names that target. OOA executes only
-// passive matrices without equalizers. They act on every sample as plain
-// gains, so the PCM keeps the core clock and gains no filterbank delay.
+// Passive matrices without equalizers act on the decoded channel group
+// as plain gains. The PCM keeps the core clock with no filterbank delay.
 std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::vector<std::uint32_t>& indices,
-                                        std::vector<SpeakerRole>& roles) {
+                                        std::vector<BedSpeaker>& bed) {
     if (mode_ != Mode::bed)
         return "unsupported MPEG-H downmix for this programme";
     if (mae_) return "unsupported MPEG-H downmix with interaction";
-    constexpr std::array<unsigned, 6> five_one{0, 1, 2, 3, 4, 5};
-    if (*downmix_layout_ != 2 || !std::ranges::is_permutation(indices, five_one))
+    auto output_indices = cicp_indices(*downmix_layout_);
+    if (output_indices.empty() || output_indices.size() >= indices.size())
         return "unsupported MPEG-H downmix layout pair";
     if (!c.downmix) return "unsupported MPEG-H downmix without downmix configuration";
     const auto& config = *c.downmix;
@@ -251,16 +255,17 @@ std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::
     // each matrix's nonempty group list against that group.
     if (target->matrices.size() != 1) return "unsupported ambiguous MPEG-H downmix matrix";
     const auto& matrix = target->matrices.front();
-    std::array<DownmixSpeaker, five_one.size()> inputs;
-    std::ranges::transform(indices, inputs.begin(), [](auto index) { return *downmix_speaker(index); });
-    const std::array outputs{*downmix_speaker(0), *downmix_speaker(1)};
+    const auto& group = c.groups.front();
+    const auto& source = group.layout ? *group.layout : c.reference_layout;
+    auto output = resolve_bed(output_indices);
     const auto range = BitReader::from_range({bytes, matrix.bit_offset, matrix.bits});
     if (!range) return "truncated MPEG-H downmix matrix";
-    if (auto error = decode_downmix_matrix(*range, inputs, outputs, gains_); !error.empty()) return error;
+    if (auto error = decode_downmix_matrix(*range, {source.cicp.value_or(0), bed}, {target->cicp, output}, gains_);
+        !error.empty()) return error;
     downmix_id_ = target->id;
-    sources_ = indices;
-    indices = {0, 1};
-    roles = {SpeakerRole::front_left, SpeakerRole::front_right};
+    sources_ = std::move(indices);
+    indices = std::move(output_indices);
+    bed = std::move(output);
     return {};
 }
 

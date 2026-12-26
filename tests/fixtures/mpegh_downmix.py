@@ -7,9 +7,14 @@ OOA documents: zero runs closed by a one in the compact matrix
 (Fraunhofer) and fractional raw gains (libmpegh)."""
 import math
 
-# Azimuth (positive left), elevation and LFE of CICP loudspeakers 0-5.
-GEOMETRY = {0: (30, 0, False), 1: (-30, 0, False), 2: (0, 0, False),
-            3: (0, -15, True), 4: (110, 0, False), 5: (-110, 0, False)}
+# CICP mirror pairs. Heights with the same azimuth as a ground speaker
+# remain distinct when forming compact configurations.
+GEOMETRY = {2: (0, 0, False), 3: (0, 0, True), 10: (180, 0, False),
+            19: (0, 35, False), 22: (180, 35, False), 25: (0, 90, False)}
+for first, az, el in ((0, 30, 0), (4, 110, 0), (8, 135, 0), (13, 90, 0), (15, 60, 0),
+                      (17, 30, 35), (20, 135, 35), (23, 90, 35), (30, 110, 35), (41, 150, 0)):
+    GEOMETRY[first] = (az, el, False)
+    GEOMETRY[first + 1] = (-az, el, False)
 STEREO = (0, 1)
 
 
@@ -106,7 +111,7 @@ def truncated(value, size):
 
 def matrix(inputs, gains, *, outputs=STEREO, precision=0, maximum=0, minimum=-8, raw_compact=False,
            lfe_only=True, raw_gains=False, param=1, run_param=1, separable=None, symmetric=None,
-           full_single=False, equalizer=False, template=False):
+           full_single=False, equalizer=False, template=()):
     """gains[(input_slot, output_slot)] in dB. Missing entries are silent.
 
     separable and symmetric are per compact output, or None to send the
@@ -132,8 +137,9 @@ def matrix(inputs, gains, *, outputs=STEREO, precision=0, maximum=0, minimum=-8,
         out += ''.join(str(cells[i][j]) for i, a in enumerate(ins) for j, b in enumerate(outs)
                        if not lfe_only or a[3] == b[3])
     else:
-        out += str(int(template))
-        flat = [cells[i][j] for i, a in enumerate(ins) for j, b in enumerate(outs)
+        # The template lists predicted routes in compact row and column order.
+        out += str(int(bool(template)))
+        flat = [cells[i][j] ^ int((i, j) in template) for i, a in enumerate(ins) for j, b in enumerate(outs)
                 if not lfe_only or (not a[3] and not b[3])]
         out += uint(run_param, 4 if len(flat) >= 256 else 3)
         run, max_head = 0, len(flat) >> run_param
