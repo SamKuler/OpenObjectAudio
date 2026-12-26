@@ -647,6 +647,14 @@ static void objects(unsigned enabled) {
         return;
     }
     CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+#if OOA_ABI_MINOR >= 112
+    query.required_flags = OOA_MPEGH_FD_OAM_REUSE;
+    if (api.abi_minor >= 112) {
+        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    } else {
+        CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
+    }
+#endif
     query.required_flags = OOA_MPEGH_FD_OBJECTS;
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
     create(c, OOA_UNSUPPORTED);

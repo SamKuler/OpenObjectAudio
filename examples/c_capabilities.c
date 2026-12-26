@@ -121,6 +121,9 @@ int main(void) {
         if (supports(&api, OOA_CAP_TRUEHD_RENDER, OOA_TRUEHD_RENDER_96K)) fputs(",96000", stdout);
     }
     fputc(']', stdout);
+    const _Bool reuse_oam = api.abi_minor >= 112 &&
+        supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE);
+    printf(",\"mpegh_fd_oam_reuse\":%s", reuse_oam ? "true" : "false");
     const _Bool bed_22_2 = api.abi_minor >= 111 &&
         supports(&api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2);
     printf(",\"mpegh_fd_bed_22_2\":%s", bed_22_2 ? "true" : "false");

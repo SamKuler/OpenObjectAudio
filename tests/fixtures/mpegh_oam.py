@@ -14,6 +14,13 @@ WIDTHS = (8, 6, 4, 7)
 ELEMENT = {'S': '000000', 'P': '0100000000', 'F': '10'}
 
 
+def can_reuse_oam(library):
+    if hasattr(library, 'can_reuse_mpegh_oam'):
+        return library.can_reuse_mpegh_oam()
+    # A pre-1.112 Python wrapper can still use a new object decoder.
+    return library.abi >= (1, 112) and library.capabilities().get('mpegh_fd_objects', False)
+
+
 def word(value, width):
     return f'{value % (1 << width):0{width}b}'
 
@@ -90,15 +97,19 @@ def config(bed=False, *, preroll=False, step=512, last=False, oam=None, sequence
     return align(header + groups + word(len(sequence) + len(bed_ids) + extra, 4) + '0' + elements + '0')
 
 
+def extension(payload, *, segment='', use_default=False):
+    if payload is None:
+        return '0'
+    return ('11' if use_default else '10' + word(len(payload), 8)) + segment + bits(payload)
+
+
 def au(index, payload, bed=False, *, roll='', last=False, sequence='SS', use_default=False, bed_cicp=0,
        segment=''):
     data = str(1 - index) + roll
     cicp = bed_cicp or (2 if bed else 0)
     if cicp:
         data += audio_bits(cicp, index, sequence=bed_elements(cicp))
-    ext = '0'
-    if payload is not None:
-        ext = ('11' if use_default else '10' + word(len(payload), 8)) + segment + bits(payload)
+    ext = extension(payload, segment=segment, use_default=use_default)
     if cicp > 2:
         # The multichannel bed already uses bin 6 for C. Give the two
         # object SCEs distinct global gains after their FD and TNS bits.

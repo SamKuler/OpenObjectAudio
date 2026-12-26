@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cpe.hpp"
+#include "fields.hpp"
 #include "oam.hpp"
 #include "hoa.hpp"
 #include "../aac/filterbank.hpp"
@@ -587,40 +588,6 @@ void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory
     }
 }
 
-// The configuration stores default length minus one. Zero here means
-// no default was declared. Only an explicit payload length can be zero.
-unsigned extension_bytes(BitReader& frame, unsigned default_bytes) {
-    if (read(frame, 1)) {
-        if (!default_bytes) throw "missing MPEG-H extension default length"sv;
-        return default_bytes;
-    }
-    const auto bytes = read(frame, 8);
-    return bytes == 255 ? 253 + read(frame, 16) : bytes;
-}
-
-// Keep the metadata history unchanged until the remaining spectra and
-// alignment bits have also been checked.
-BitReader extension(BitReader& frame, const FdExtension& ext) {
-    if (!read(frame, 1)) throw "unsupported missing MPEG-H metadata element"sv;
-    const auto length = extension_bytes(frame, ext.default_bytes);
-    if (!length) throw "invalid MPEG-H metadata length"sv;
-    // The start and stop flags precede the counted bytes. This decoder
-    // needs one complete OAM or HOA block in the current AU.
-    if (ext.segment_flags && read(frame, 2) != 3)
-        throw "unsupported MPEG-H metadata spanning access units"sv;
-    auto bits = frame;
-    if (!frame.skip(length * 8)) throw "truncated MPEG-H metadata payload"sv;
-    (void)bits.limit(length * 8);
-    return bits;
-}
-
-// ID_EXT_ELE_FILL carries no decoder state. It may be absent or empty.
-void skip_fill(BitReader& frame, unsigned default_bytes) {
-    if (!read(frame, 1)) return;
-    const auto length = extension_bytes(frame, default_bytes);
-    if (!frame.skip(length * 8)) throw "truncated MPEG-H fill element"sv;
-}
-
 } // namespace
 
 struct FdChannels::State {
@@ -674,9 +641,15 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     auto stereo = state_->pairs.begin();
     for (std::size_t i = 0;; ++i) {
         while (ext != state_->extensions.end() && ext->preceding_elements == i) {
-            if (ext->fill) skip_fill(bits, ext->default_bytes);
-            else metadata = extension(bits, *ext);
-            ++ext;
+            const auto& e = *ext++;
+            Extension block;
+            if (const auto error = read_extension(bits, e.default_bytes, e.segment_flags, block); !error.empty())
+                return error;
+            if (e.fill) continue;
+            if (!block.start || !block.end) return "unsupported MPEG-H metadata spanning access units";
+            if (block.bytes()) metadata = block.payload;
+            else if (!oam || independent)
+                return block.payload ? "invalid MPEG-H metadata length" : "unsupported missing MPEG-H metadata element";
         }
         if (i == state_->elements.size()) break;
         // mpegh3daFrame: only SCE, CPE and LFE carry a 16-bit bit count.
@@ -699,7 +672,10 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         return "invalid MPEG-H frame padding";
     if (hoa) hoa->decode(*metadata, independent);
-    else if (metadata) oam->decode(*metadata, independent);
+    else if (oam) {
+        if (metadata) oam->decode(*metadata, independent);
+        else oam->repeat();
+    }
     stereo = state_->pairs.begin();
     for (const auto& e : state_->elements) {
         if (e.type != MpeghChannelElement::Type::pair) continue;

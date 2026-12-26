@@ -64,6 +64,7 @@ std::string_view ObjectMetadata::configure(std::span<const std::uint8_t> bytes,
     count_ = object_count;
     first_signal_ = bed_channels;
     ramps_.reserve(count_ * (1024 / step_));
+    authored_.reserve(count_ * (1024 / step_));
     return {};
 } catch (std::string_view message) {
     return message;
@@ -128,6 +129,17 @@ void ObjectMetadata::decode(BitReader bits, bool independent) {
     }
     padding(bits);
     history_ = next;
+    authored_ = ramps_;
+}
+
+// An absent or empty OAM on a dependent AU repeats the decoded target
+// schedule, including skipped slots. Only its entry point changes. Keep
+// the unadjusted targets so the current MAE offsets apply exactly once.
+void ObjectMetadata::repeat() {
+    if (authored_.empty()) throw "unsupported missing MPEG-H metadata element"sv;
+    ramps_ = authored_;
+    for (unsigned i = 0; i < count_; ++i)
+        ramps_[i].first = ramps_[ramps_.size() - count_ + i].last;
 }
 
 void ObjectMetadata::position(std::span<const PositionOffset> offsets) {
@@ -157,6 +169,7 @@ void ObjectMetadata::position(std::span<const PositionOffset> offsets) {
 void ObjectMetadata::reset() noexcept {
     history_ = {};
     ramps_.clear();
+    authored_.clear();
     targets_.clear();
 }
 

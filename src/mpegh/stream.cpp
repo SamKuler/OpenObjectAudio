@@ -758,15 +758,16 @@ std::string_view MpeghStream::finish() const noexcept {
 
 namespace {
 constexpr std::size_t metadata_limit = 64u << 20;
+} // namespace
 
 // ISO/IEC 23003-3, UsacExtElement(). Presence and length gate the
 // segment flags. Neither the flags nor the header count as payload bytes.
-Error read_segment(BitReader& bits, const MpeghMetadataElement& element, MpeghMetadataSegment& part) {
+Error mpegh::read_extension(BitReader& bits, unsigned default_bytes, bool fragmented, Extension& extension) {
     bool present, use_default;
     if (!flag(bits, present)) return "truncated MPEG-H extension presence";
     if (!present) return {};
     if (!flag(bits, use_default)) return "truncated MPEG-H extension length flag";
-    unsigned length = element.default_bytes;
+    unsigned length = default_bytes;
     if (use_default) {
         if (!length) return "missing MPEG-H extension default length";
     } else {
@@ -775,17 +776,14 @@ Error read_segment(BitReader& bits, const MpeghMetadataElement& element, MpeghMe
             if (!read(bits, 16, length)) return "truncated MPEG-H escaped extension length";
             length += 253;
         }
-        if (!length) return {};
     }
-    part.start = part.end = true;
-    if (element.fragmented && (!flag(bits, part.start) || !flag(bits, part.end)))
+    if (length && fragmented && (!flag(bits, extension.start) || !flag(bits, extension.end)))
         return "truncated MPEG-H metadata segment flags";
-    part.bit_offset = bits.position();
-    part.bytes = length;
-    if (!bits.skip(part.bytes * 8)) return "truncated MPEG-H extension payload";
+    extension.payload = bits;
+    if (!bits.skip(length * 8)) return "truncated MPEG-H extension payload";
+    (void)extension.payload->limit(length * 8);
     return {};
 }
-} // namespace
 
 struct MpeghMetadataAssembler::Track {
     struct Element {
@@ -876,9 +874,11 @@ MpeghMetadataResult MpeghMetadataAssembler::frame(
             ++preceding;
         }
         auto& block = element.block;
-        MpeghMetadataSegment part{block.type, block.index};
-        if (const auto error = read_segment(bits, element.header, part); !error.empty()) return {error};
-        if (!part.bytes || block.type == 0) continue;
+        mpegh::Extension ext;
+        const auto error = read_extension(bits, element.header.default_bytes, element.header.fragmented, ext);
+        if (!error.empty()) return {error};
+        if (!ext.bytes() || block.type == 0) continue;
+        MpeghMetadataSegment part{block.type, block.index, ext.payload->position(), ext.bytes(), ext.start, ext.end};
         if (part.start && block.segments) return {"MPEG-H metadata start interrupts open segment"};
         if (!part.start && !block.segments) return {"MPEG-H metadata continuation without start"};
         if (part.bytes > metadata_limit - total) return {"MPEG-H metadata limit exceeded"};

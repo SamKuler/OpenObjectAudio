@@ -101,6 +101,7 @@ TRUEHD_CLONE_HEAD_POSES = 4
 TRUEHD_FOURTH_96K = 8
 TRUEHD_RENDER_96K = 16
 MPEGH_FD_BED_22_2 = 4096
+MPEGH_FD_OAM_REUSE = 8192
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 DTS_MODE1_SCENE = 8
@@ -631,6 +632,11 @@ class Library:
         """Modules compiled into this binary, one entry per feature of its query."""
         return {name: bool(self._capability(index).supported) for index, name in enumerate(FEATURES)}
 
+    def can_reuse_mpegh_oam(self) -> bool:
+        """Whether dependent object AUs can reuse the previous OAM subframe schedule."""
+        return self.abi >= (1, 112) and bool(self._capability(
+            FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_REUSE).supported)
+
     def can_decode_mpegh_bed_22_2(self) -> bool:
         """Return whether a plain MPEG-H bed reader can deliver CICP 13 in 24-channel order."""
         return self.abi >= (1, 111) and bool(self._capability(
@@ -1104,6 +1110,7 @@ class Library:
                 "dts_uhd_binaural_seek": uhd and self.can_clone("scene_binaural"),
                 "native_render_profile": native, "native_render_profiles": native_profiles,
                 "mpegh_fd_bed_22_2": self.can_decode_mpegh_bed_22_2(),
+                "mpegh_fd_oam_reuse": self.can_reuse_mpegh_oam(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
                 "truehd_speaker_rates": truehd_rates("truehd_render", TRUEHD_RENDER_96K),
                 "truehd_binaural_head_poses": "truehd_add_head_pose" in self._calls and bool(self._capability(

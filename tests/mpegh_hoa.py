@@ -353,6 +353,14 @@ class HoaHost(unittest.TestCase):
                 self.assertEqual(error.exception.status_name, 'unsupported')
                 d = error.exception.diagnostic
                 self.assertEqual((d['access_unit'], d['byte'], d['sample']), (1, len(first), N))
+            # A complete previous HOA block cannot supply a missing
+            # exponent and exception schedule for a dependent frame.
+            for payload, status in ((None, 'unsupported'), (b'', 'corrupt')):
+                reader.reset()
+                reader.push(first)
+                with self.subTest(payload=payload), self.assertRaises(ooa.Error) as error:
+                    reader.push(hoa.au(1, payload, prefix='0'))
+                self.assertEqual(error.exception.status_name, status)
             reader.reset()
             bad = hoa.au(0, FIRST, prefix='0', segment='10')
             with self.assertRaises(ooa.Error) as error:

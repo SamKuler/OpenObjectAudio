@@ -2130,7 +2130,12 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           The two low-frequency feeds at CICP indices 26 and 36 have OOA
           roles OOA_LFE and OOA_LFE2 in PCM order. Use cicp_speakers for
           exact source identity, including feeds at identical angles. */
-       OOA_MPEGH_FD_BED_22_2 = 4096u };
+       OOA_MPEGH_FD_BED_22_2 = 4096u,
+       /* ABI 1.112. Query OOA_CAP_MPEGH_FD_OBJECTS with this flag alone
+          to check for dependent AUs with absent or zero-length OAM.
+          Object readers reuse the last complete subframe schedule.
+          Query only. Creation still uses the ordinary object options. */
+       OOA_MPEGH_FD_OAM_REUSE = 8192u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;

@@ -112,6 +112,17 @@ class ObjectAudio(ObjectFile):
             with self.subTest(default=n):
                 self.decode(mhas(oam.config(default=n), *frames), reject=True)
 
+    def test_absent_or_empty_dependent_oam(self):
+        # Empty elements omit both segment bits. The following spectra
+        # still supply fresh object signals, after a discrete stereo bed.
+        cfg = oam.config(True, fragmented=True)
+        first = oam.au(0, oam.metadata()[0], True, segment='11')
+        for payload in (None, b''):
+            with self.subTest(payload=payload):
+                second = oam.au(1, payload, True)
+                self.check(mhas(cfg, first, second), oam.reference(True), bed=True)
+                self.decode(mhas(cfg, first, oam.au(0, payload, True)), reject=True)
+
     def test_metadata_segments(self):
         cfg = oam.config(fragmented=True)
         payload, update = oam.metadata()
@@ -172,9 +183,9 @@ class ObjectAudio(ObjectFile):
         cfg = oam.config()
         first, _ = oam.frames()
         _, payload = oam.metadata()
-        # Missing extension, no present slots, short final absolute gain,
+        # Present but no active slots, short final absolute gain,
         # and an extra byte separating the metadata from valid spectra.
-        for bad in (None, b'\0', payload[:-1], payload + b'\0'):
+        for bad in (b'\0', payload[:-1], payload + b'\0'):
             with self.subTest(payload=bad):
                 self.decode(mhas(cfg, first, oam.au(1, bad)), reject=True)
 

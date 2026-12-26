@@ -7,7 +7,7 @@ import unittest
 from fixtures import mpegh_bed as bed, mpegh_mae as mae, mpegh_mae_position as vectors
 from fixtures import mpegh_oam as oam, mpegh_spread as spread
 from fixtures.mpegh_fd import N, align
-from mpegh_fd_cli import TRACK
+from mpegh_fd_cli import TRACK, history_with_extension
 from mpegh_mae import mhas, scaled
 from mpegh_mp4 import packet, wrap
 from mpegh_oam import ObjectFile
@@ -27,6 +27,11 @@ def coords(point):
 
 
 class PositionHost(unittest.TestCase):
+    def require_oam_reuse(self):
+        if library.abi < (1, 112):
+            self.skipTest('dependent OAM reuse requires ABI 1.112')
+        self.assertTrue(oam.can_reuse_oam(library))
+
     def test_opt_in(self):
         for feature in ('mpegh_fd_mae_position', 'mpegh_fd_mae_downmix'):
             self.assertTrue(library.capabilities()[feature])
@@ -240,6 +245,104 @@ class PositionHost(unittest.TestCase):
                                                        msg=f'AU {k}, sample {n}, channel {ch}')
                         clock += block.frames
                     self.assertIsNone(renderer.drain())
+
+    def test_repeated_motion_after_preroll_and_full_trim(self):
+        self.require_oam_reuse()
+        # A cold reader uses the embedded AU. A running reader instead
+        # starts the same independent frame at the previous real target.
+        cfg, first, _ = vectors.motion(10)
+        previous = oam.au(0, oam.metadata()[0], True, roll='0')
+        trimmed = packet(17, (0xa000 + N).to_bytes(2, 'big')) + packet(2, first)
+        expected = scaled(oam.reference(True, preroll=True)[N+121:], 0, 0, -6, -6)
+        for warm in (False, True):
+            prefix = mhas(cfg, vectors.SCENE) + (packet(2, previous) if warm else b'')
+            for payload in (None, b''):
+                with self.subTest(warm=warm, payload=payload), position_reader() as reader:
+                    current = oam.au(1, payload, True, roll='0')
+                    data = prefix + trimmed + packet(17, b'\xa0\x79') + packet(2, current)
+                    blocks = reader.decode([data])
+                    if warm:
+                        lead = next(blocks)
+                    hidden = next(blocks)
+                    self.assertEqual((hidden.frames, hidden.trim_start, hidden.preroll_count), (0, N, 1))
+                    self.assertIsNone(hidden.scene())
+                    start = hidden.object_updates[0].first
+                    self.assertEqual(coords(start), (30, -6, 2) if warm else (-30, 30, 2))
+                    if warm:
+                        self.assertEqual(start, lead.object_updates[-2].last)
+
+                    # The new MAE gain scales only the object PCM. The two
+                    # authored OAM gain ramps retain their AU-relative times.
+                    reader.select(preset_id=4, controls=[Control(77, position=USER, gain_db=-6)])
+                    block, = blocks
+                    self.assertEqual((block.start_sample, block.frames, block.trim_start, block.preroll_count),
+                                     (N if warm else 0, N-121, 121, 0))
+                    self.assertEqual(len(block.pcm), 4 * len(expected))
+                    self.assertLess(max(abs(x-y) for i, row in enumerate(expected)
+                                        for x, y in zip(block.pcm[4*i:4*i+4], row)), 1e-7)
+                    updates = block.object_updates
+                    self.assertEqual([(u.signal_index, u.begin_sample, u.end_sample) for u in updates],
+                                     [(2, 0, 512), (3, 0, 512), (2, 512, N), (3, 512, N)])
+                    targets = ((0, 12, .5, 0), (-60, 12, .25, -6), (-60, 42, 1, -12), (0, 42, .5, 0))
+                    starts = hidden.object_updates[-2:] + updates[:2]
+                    for update, prior, (az, el, radius, db) in zip(updates, starts, targets):
+                        self.assertEqual(update.first, prior.last)
+                        self.assertEqual(coords(update.last), (az, el, radius))
+                        self.assertAlmostEqual(update.last.gain, 10**(db/20), delta=1e-12)
+
+    def test_hidden_repeat_and_subsequent_position_changes(self):
+        self.require_oam_reuse()
+        cfg = oam.config(step=256, sequence='P')
+        scene = mae.scene([mae.group(77, (0, 1), position=True)], [vectors.PRESET])
+        first = oam.metadata(256)[0]
+
+        def read(payloads):
+            data = mhas(cfg, scene)
+            for i, payload in enumerate(payloads):
+                if i == 1:
+                    data += packet(17, (0x8000 + N).to_bytes(2, 'big'))
+                data += packet(2, history_with_extension(i, oam.extension(payload)))
+            with position_reader() as reader:
+                blocks = reader.decode([data])
+                next(blocks)
+                reader.select(controls=[Control(77, position=USER)])
+                hidden, same = next(blocks), next(blocks)
+                reader.select()
+                restored, = blocks
+                return hidden, same, restored
+
+        # A fully discarded repeat still adjusts the endpoint for the
+        # following AU. Applying the same offset twice would move it again.
+        reference = read([first] * 4)
+        actual = read([first, None, b'', None])
+        self.assertEqual([b.frames for b in actual], [0, N, N])
+        self.assertEqual([b.start_sample for b in actual], [N, N, 2*N])
+        for block, explicit in zip(actual, reference):
+            self.assertEqual(block.object_updates, explicit.object_updates)
+            self.assertEqual(block.pcm, explicit.pcm)
+        hidden, same, restored = actual
+        self.assertEqual(same.object_updates[0].first, hidden.object_updates[-2].last)
+        self.assertEqual(coords(same.object_updates[0].last), (15, 36, .5))
+        self.assertEqual(coords(restored.object_updates[0].last), (30, 30, 1))
+
+    def test_missing_motion_requires_dependent_au_and_history(self):
+        cfg = oam.config(True, preroll=True)
+        previous = oam.au(0, oam.metadata()[0], True, roll='0')
+        for payload, status in ((None, 'unsupported'), (b'', 'corrupt')):
+            # Even a valid embedded predecessor cannot supply a missing
+            # independent outer frame. Reset also removes all real history.
+            with self.subTest(payload=payload), position_reader() as reader:
+                independent = oam.au(0, payload, True, roll=oam.roll(previous))
+                with self.assertRaises(ooa.Error) as error:
+                    list(reader.decode([mhas(cfg, vectors.SCENE, independent)]))
+                self.assertEqual(error.exception.status_name, status)
+                reader.reset()
+                list(reader.decode([mhas(cfg, vectors.SCENE, previous)]))
+                reader.reset()
+                dependent = oam.au(1, payload, True, roll='0')
+                with self.assertRaises(ooa.Error) as error:
+                    list(reader.decode([mhas(cfg, vectors.SCENE, dependent)]))
+                self.assertEqual(error.exception.status_name, 'unsupported')
 
 
 class DownmixCli(ObjectFile):

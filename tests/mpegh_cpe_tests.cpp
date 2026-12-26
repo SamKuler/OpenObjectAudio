@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/mpegh/cpe.hpp"
+#include "../src/mpegh/oam.hpp"
 
 #include <algorithm>
 #include <array>
@@ -343,6 +344,50 @@ void late_element_failure() {
     CHECK(actual == expected);
 }
 
+void repeated_object_targets() {
+    // fixtures/mpegh_spread.py FIRST, gap, SWAP, gap. Each present
+    // slot carries two nonuniform spreads. The SCEs reset arithmetic
+    // on the dependent AUs, repeating bins 6 and 7 at the same gains.
+    constexpr std::uint8_t config[]{0x83, 0};
+    constexpr std::uint8_t first[]{
+        0xc2, 0x5e, 0x8a, 0x20, 0x2c, 0xa0, 0x00, 0x00, 0x3c, 0x7b, 0xda, 0x28, 0x80, 0xb2, 0x80,
+        0xf1, 0xef, 0x00, 0x00, 0x01, 0x68, 0x04, 0x03, 0xae, 0x2d, 0x00, 0x80, 0x6d, 0xfe, 0x00};
+    constexpr std::uint8_t bad[]{
+        0x40, 0x5c, 0x00, 0x01, 0x68, 0x04, 0x03, 0xd7, 0x16, 0x80, 0x40, 0x3b, 0x7f, 0x80};
+    constexpr std::uint8_t absent[]{0x0b, 0x40, 0x20, 0x1e, 0xb8, 0xb4, 0x02, 0x01, 0xdb, 0xfc};
+    constexpr std::uint8_t empty[]{0x40, 0x05, 0xa0, 0x10, 0x0f, 0x5c, 0x5a, 0x01, 0x00, 0xed, 0xfe, 0x00};
+    ooa::mpegh::ObjectMetadata objects;
+    CHECK(objects.configure(config, {0, 2}, 0, 2, true).empty());
+    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, true}});
+    Pcm pcm;
+    CHECK(decoder.decode(payload(first), pcm, true, &objects).empty());
+    const auto initial = pcm;
+    std::array<ooa::mpegh::PositionOffset, 2> offsets{{{5, 0, 2}, {}}};
+    objects.position(offsets);
+    // One valid delta slot but an extra byte of OAM padding. A retry
+    // must retain both the full authored schedule and the synthesis tail.
+    CHECK(!decoder.decode(payload(bad), pcm, false, &objects).empty());
+    CHECK(pcm == initial);
+    const auto left = wave({{6, 1, 180}}), right = wave({{7, -2, 180}});
+    for (const auto frame : {payload(absent), payload(empty)}) {
+        CHECK(decoder.decode(frame, pcm, false, &objects).empty());
+        compare(pcm, 0, left, left);
+        compare(pcm, 1, right, right);
+        offsets[0].azimuth += 5;
+        objects.position(offsets);
+        const auto r = objects.ramps();
+        CHECK(r.size() == 6 && r[0].begin == 0 && r[0].end == 256);
+        CHECK(r[2].begin == 256 && r[2].end == 768 && r[4].begin == 768 && r[4].end == 1024);
+        CHECK(r[0].first.azimuth == 25 + offsets[0].azimuth && r[0].last.azimuth == 30 + offsets[0].azimuth);
+        CHECK(r[0].first.radius == 4 && r[0].last.radius == 4);
+        CHECK(r[0].first.spread.width == 180 && r[0].last.spread.width == 0);
+        CHECK(r[1].first.spread.height == 0 && r[1].last.spread.height == 90);
+        CHECK(r[2].last.spread.depth == 15.5 && r[3].last.spread.depth == 0);
+    }
+    objects.reset();
+    CHECK(!decoder.decode(payload(absent), pcm, false, &objects).empty());
+}
+
 void arithmetic_bounds() {
     // Eleven escapes, (8191, -8190), ARITH_STOP, empty right channel.
     constexpr std::uint8_t limit[]{
@@ -441,5 +486,6 @@ int main() {
     kbd_and_tns_history();
     separate_history();
     late_element_failure();
+    repeated_object_targets();
     arithmetic_bounds();
 }

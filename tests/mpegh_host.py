@@ -11,7 +11,7 @@ from fixtures import mpegh_oam as oam
 from fixtures.mpegh_fd import align, reference
 from fixtures.mpegh_history import HISTORY
 from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, SEVEN_ONE_FOUR, mix, template_22_2
-from mpegh_fd_cli import roll_extension
+from mpegh_fd_cli import history_with_extension, roll_extension
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -24,6 +24,10 @@ class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
         report = library.capability_report()
+        if hasattr(library, 'can_reuse_mpegh_oam'):
+            enabled = not args.disabled and library.abi >= (1, 112)
+            self.assertEqual(library.can_reuse_mpegh_oam(), enabled)
+            self.assertEqual(report['mpegh_fd_oam_reuse'], enabled)
         if hasattr(ooa, 'MPEGH_FD_BED_22_2'):
             enabled = not args.disabled and library.abi >= (1, 111)
             self.assertEqual(library.can_decode_mpegh_bed_22_2(), enabled)
@@ -600,9 +604,9 @@ class MpeghHost(unittest.TestCase):
         if library.abi < (1, 71) or 'mpegh_fd_objects' not in ooa.FEATURES:
             self.skipTest('MPEG-H objects require ABI 1.71')
 
-    def check_object_updates(self, block, bed_channels, states):
+    def check_object_updates(self, block, bed_channels, states, ends=(512, N)):
         # Time-major pairs, each addressed by its actual interleaved PCM slot.
-        order = [(bed_channels + j, n, n + 512) for n in (0, 512) for j in (0, 1)]
+        order = [(bed_channels + j, begin, end) for begin, end in zip((0, *ends), ends) for j in (0, 1)]
         updates = block.object_updates
         self.assertEqual([(u.signal_index, u.begin_sample, u.end_sample) for u in updates], order)
         for i, update in enumerate(updates):
@@ -731,11 +735,75 @@ class MpeghHost(unittest.TestCase):
                         self.check_object_mix(out, dry, i, bed, head, tail, pair)
                         clock += block.frames
 
+    def test_object_repeated_timeline(self):
+        self.require_objects()
+        if not oam.can_reuse_oam(library):
+            self.skipTest('requires dependent OAM reuse')
+        # Each AU carries a different CPE spectrum. Omitted OAM repeats
+        # the decoded targets and relative times, never the coded deltas.
+        dry = reference([pair for _, pair in HISTORY[:6]])
+        move, end = oam.MOVED, oam.END
+        for step, change, ends, targets in (
+                (1024, oam.metadata(1024)[1], (N,), (move,)),
+                (512, oam.metadata(512)[1], (512, N), (move, end)),
+                (256, align('1' + oam.DELTA + '01' + oam.ABSOLUTE + '0'), (256, 768, N), (move, end, end)),
+                (256, align('01' + oam.DELTA + '01' + oam.ABSOLUTE), (512, N), (move, end))):
+            first = oam.metadata(step)[0]
+            # A new delta in the last slot updates the already moved
+            # first object. Object 2 keeps its previous absolute value.
+            delta = align(oam.DELTA if step == N else '0' * (N//step - 1) + '1' + oam.DELTA)
+            last = targets[-1]
+            after = ((0, 6, 3, 12), last[1])
+            for fragmented in (False, True):
+                cfg = oam.config(sequence='P', step=step, fragmented=fragmented)
+                for missing in (None, b''):
+                    with self.subTest(ends=ends, fragmented=fragmented, missing=missing):
+                        payloads = (first, change, missing, missing, delta, missing)
+                        fields = [oam.extension(data, segment='11' if fragmented and data else '')
+                                  for data in payloads]
+                        raw = [history_with_extension(i, field) for i, field in enumerate(fields)]
+                        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg) as reader:
+                            blocks = list(reader.decode(raw))
+                        self.assertEqual(len(blocks), len(raw))
+                        for i, block in enumerate(blocks):
+                            self.assertEqual((block.independent, block.access_unit, block.start_sample),
+                                             (i == 0, i, i*N))
+                            self.check_reference(block, dry[i*N:(i+1)*N], (), objects=2)
+                        self.check_object_updates(blocks[1], 0, (oam.MIDDLE, *targets), ends)
+                        for block in blocks[2:4]:
+                            self.check_object_updates(block, 0, (last, *targets), ends)
+                        self.check_object_updates(blocks[4], 0, (last, after), (N,))
+                        self.check_object_updates(blocks[5], 0, (after, after), (N,))
+
+    def test_render_repeated_object_ramps(self):
+        self.require_objects()
+        if not oam.can_reuse_oam(library) or not library.capabilities()['scene_render']:
+            self.skipTest('requires dependent OAM reuse and scene rendering')
+        # The first AU ends with X on R at -12 dB. Each following AU
+        # moves X to L at unity by sample 511, then back to R by 1023.
+        left = ((20, 0, 3, 32), (-20, 0, 3, 20))
+        right = ((-20, 0, 3, 8), (20, 0, 3, 32))
+        payload = align('1' + oam.intra(left) + '1' + oam.intra(right))
+        raw = [history_with_extension(i, oam.extension(data)) for i, data in enumerate((payload, None, b''))]
+        stream = packet(1, oam.config(sequence='P')) + b''.join(packet(2, au) for au in raw)
+        dry = reference([pair for _, pair in HISTORY[:3]])
+        with library.mpegh_reader(objects=True) as reader, library.renderer('2.0', sample_rate=RATE) as renderer:
+            first, absent, empty = reader.decode(stream[i:i+1] for i in range(len(stream)))
+            renderer.process(first.scene())
+            for i, block in enumerate((absent, empty), 1):
+                out = renderer.process(block.scene())
+                self.assertEqual((out.start_sample, out.sample_count), (i*N, N))
+                self.check_object_mix(out, dry, i, bed=False, head=0, tail=0, pair=0)
+
     def test_object_metadata_errors_and_reset(self):
         self.require_objects()
         first, second = oam.frames()
+        bad_units = [(oam.au(0, None), 'unsupported'), (oam.au(0, b''), 'corrupt'),
+                     (oam.au(1, b'\0'), 'corrupt')]
+        if not oam.can_reuse_oam(library):
+            bad_units.append((oam.au(1, None), 'unsupported'))
         with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=oam.config()) as reader:
-            for bad, status in ((oam.au(1, None), 'unsupported'), (oam.au(1, b'\0'), 'corrupt')):
+            for bad, status in bad_units:
                 reader.push(first)
                 with self.assertRaises(ooa.Error) as failed:
                     reader.push(bad)
@@ -743,12 +811,15 @@ class MpeghHost(unittest.TestCase):
                 d = failed.exception.diagnostic
                 self.assertEqual((d['access_unit'], d['byte'], d['sample']), (1, len(first), N))
                 reader.reset()
-            with self.assertRaises(ooa.Error) as cold:
-                reader.push(second)
-            self.assertEqual(cold.exception.status_name, 'unsupported')
-            reader.reset()
+            cold_entries = (second, oam.au(1, None), oam.au(1, b''))
+            for dependent in cold_entries:
+                with self.assertRaises(ooa.Error) as cold:
+                    reader.push(dependent)
+                self.assertEqual(cold.exception.status_name, 'unsupported')
+                reader.reset()
             recovered, = reader.decode([first])
-            self.assertEqual((recovered.start_sample, recovered.epoch, recovered.object_count), (0, 3, 2))
+            self.assertEqual((recovered.start_sample, recovered.epoch, recovered.object_count),
+                             (0, len(bad_units) + len(cold_entries), 2))
 
     def test_partial_packets_and_pending_input(self):
         first, second, third = (packet(2, frame(g)) for g in GAINS[:3])

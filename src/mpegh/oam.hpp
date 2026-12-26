@@ -39,6 +39,7 @@ public:
     // Called within the FD parser's bit-error boundary. Defer history
     // updates until all audio elements and AU padding have been read.
     void decode(BitReader, bool independent);
+    void repeat();
     // Apply offsets after decoding. Predictors remain in the authored
     // coordinate system and interpolation begins at the last adjusted target.
     void position(std::span<const PositionOffset> offsets);
@@ -54,7 +55,7 @@ private:
     unsigned first_signal_{}, count_{}, step_{};
     bool uniform_spread_{}, allow_spread_{};
     Predictor history_;
-    std::vector<ObjectRamp> ramps_;
+    std::vector<ObjectRamp> ramps_, authored_;
     std::vector<ObjectPoint> targets_;
 };
 

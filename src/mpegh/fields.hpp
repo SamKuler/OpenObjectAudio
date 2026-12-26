@@ -4,6 +4,8 @@
 #include <ooa/bit_reader.hpp>
 
 #include <array>
+#include <optional>
+#include <string_view>
 
 namespace ooa::mpegh {
 
@@ -19,5 +21,17 @@ inline bool escaped_value(BitReader& bits, std::array<unsigned, 3> widths, std::
     }
     return true;
 }
+
+// UsacExtElement() may be absent or explicitly empty. A present
+// payload is bounded in the original AU, including for unaligned fields.
+struct Extension {
+    std::optional<BitReader> payload;
+    bool start{true}, end{true};
+
+    std::size_t bytes() const noexcept { return payload ? payload->remaining_bits() / 8 : 0; }
+};
+
+[[nodiscard]] std::string_view read_extension(BitReader& bits, unsigned default_bytes, bool fragmented,
+                                               Extension& extension);
 
 } // namespace ooa::mpegh
