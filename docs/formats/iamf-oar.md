@@ -122,6 +122,8 @@ OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`ex
 
 每个交付帧的所有平面共用一个 `codec_valid` 区间。读取器在解码前逐个检查所选 presentation 的音频子流：起止裁剪之和至多为一帧，省略裁剪等同于两端为零，同一时间单元内各子流的起止值须分别一致。冲突时返回 `invalid_data`，定位到冲突 OBU 的字节偏移、元素及子流。已完成的帧仍可取出。其他 presentation 独占的子流不参与比较。
 
+[IAMF 第 3.2 节](https://aomediacodec.github.io/iamf/v2.0.0.html)限定同一编码配置内的裁剪顺序。首裁可以跨越多帧，每个带首裁的帧之前都须整帧首裁。末裁只能出现在最后一帧。首尾裁剪可同时作用在一个帧上，裁剪之和等于帧长时交付空的有效区间。读取器按 IA 序列记录这一状态，`reset()` 或新建读取器时重新开始。
+
 Ambisonics 描述符的诊断同时用于目录查询和解码。声道映射引用越界时给出 ACN 与子流索引；映射或投影矩阵的字节不足时指出具体截断字段。
 
 流结束时，若 libiamf 已收到当前时间单元中所选 presentation 的部分音频帧而单元未完成（例如缺少最后一个必需子流），`finish()` 报告截断并列出缺少的子流；libiamf 自身会静默丢弃这样的单元。此前已完整解码的单元仍可 `pop()`。
@@ -273,7 +275,7 @@ IAMF 按编码规定采样率（3.13 节）：LPCM 为 16、32、44.1、48、96 
 
 ## MP4 中的 IAMF
 
-`read_iamf_mp4()`（`ooa/iamf_mp4.hpp`）按 IAMF 第 6 节读取 ISO 基础媒体文件：找到以 `iamf` 样本项描述的轨，取其每个样本项 `iacb` 盒中的描述符（configurationVersion 必须为 1），以及每个样本的文件偏移、大小、时长、解码时间与所属样本项——普通文件来自 `stts`、`stsz` 或 `stz2`（4、8、16 位字段，ISO/IEC 14496-12 8.7.3.3，4 位字段两个一字节、奇数个时末尾补半字节）、`stsc`（含样本描述索引）、`stco`/`co64`，分片文件来自 `trex`、`tfhd`（含样本描述索引）、`tfdt`、`trun`（含 default-base-is-moof 与旧式基址）。一个样本就是一个不带时间分隔符的时间单元，样本项的描述符之后接上该样本项连续样本的字节即为 `IamfReader` 可读的 IA 序列。6.2.3 节规定一个样本只关联一个样本项，所需描述符不同时须另立样本项，例如把不同配置的 IA 序列首尾相接；因此样本项改变处开始一个新的 IA 序列：`IamfMp4Sample::entry` 给出样本所属的样本项，`IamfMp4Track::entries` 依 `stsd` 顺序给出各样本项的描述符与文件偏移（`descriptors` 为第一个样本项的），`iamf_mp4_run_start()` 给出样本所在的同一样本项连续样本段的第一个样本。同一样本项在不连续的几段中出现时，每段都从它的描述符重新开始。edit 列表原样报告，`roll` 样本组按样本的实际归属报告（见下）。读取只把 `moov` 与各 `moof` 载入内存（各不超过 64 MiB），样本数受上限约束，每个盒的大小、条目数与样本数据范围都在文件内核对。每条轨都有摘要（`all_tracks`：在 `moov` 中的序号、轨 ID、handler 类型与样本项类型）；其他轨的样本表不解析，分片中其他轨的 `trun` 字段照常读过，以确定后续数据的位置。一条 IAMF 轨不可读（例如 `iacb` 版本 2、`iamf` 以外的样本项、样本描述索引没有对应样本项、`stsz` 与 `stz2` 并存或 `stz2` 字段宽度不是 4、8、16、样本数超限）时，摘要给出状态、文件偏移与原因，其他 IAMF 轨照常读取；分片中该轨自己的样本超出上限、样本描述索引没有对应样本项、带合成偏移或数据越过文件末尾时同样只使该轨不可读，其字段照常读过，后续轨的数据位置不受影响；没有可读的 IAMF 轨时，文件报告第一条 IAMF 轨的原因。
+`read_iamf_mp4()`（`ooa/iamf_mp4.hpp`）按 IAMF 第 6 节读取 ISO 基础媒体文件：找到以 `iamf` 样本项描述的轨，取其每个样本项 `iacb` 盒中的描述符（configurationVersion 必须为 1），以及每个样本的文件偏移、大小、时长、解码时间与所属样本项——普通文件来自 `stts`、`stsz` 或 `stz2`（4、8、16 位字段，ISO/IEC 14496-12 8.7.3.3，4 位字段两个一字节、奇数个时末尾补半字节）、`stsc`（含样本描述索引）、`stco`/`co64`，分片文件来自 `trex`、`tfhd`（含样本描述索引）、`tfdt`、`trun`（含 default-base-is-moof 与旧式基址）。一个样本就是一个不带时间分隔符的时间单元，样本项的描述符之后接上该样本项连续样本的字节即为 `IamfReader` 可读的 IA 序列。6.2.2 节规定一个样本只关联一个样本项，所需描述符不同时须另立样本项，例如把不同配置的 IA 序列首尾相接；因此样本项改变处开始一个新的 IA 序列：`IamfMp4Sample::entry` 给出样本所属的样本项，`IamfMp4Track::entries` 依 `stsd` 顺序给出各样本项的描述符与文件偏移（`descriptors` 为第一个样本项的），`iamf_mp4_run_start()` 给出样本所在的同一样本项连续样本段的第一个样本。同一样本项在不连续的几段中出现时，每段都从它的描述符重新开始。edit 列表原样报告，`roll` 样本组按样本的实际归属报告（见下）。读取只把 `moov` 与各 `moof` 载入内存（各不超过 64 MiB），样本数受上限约束，每个盒的大小、条目数与样本数据范围都在文件内核对。每条轨都有摘要（`all_tracks`：在 `moov` 中的序号、轨 ID、handler 类型与样本项类型）；其他轨的样本表不解析，分片中其他轨的 `trun` 字段照常读过，以确定后续数据的位置。一条 IAMF 轨不可读（例如 `iacb` 版本 2、`iamf` 以外的样本项、样本描述索引没有对应样本项、`stsz` 与 `stz2` 并存或 `stz2` 字段宽度不是 4、8、16、样本数超限）时，摘要给出状态、文件偏移与原因，其他 IAMF 轨照常读取；分片中该轨自己的样本超出上限、样本描述索引没有对应样本项、带合成偏移或数据越过文件末尾时同样只使该轨不可读，其字段照常读过，后续轨的数据位置不受影响；没有可读的 IAMF 轨时，文件报告第一条 IAMF 轨的原因。
 
 - 裁剪：音频帧 OBU 中的 `num_samples_to_trim_at_start/end` 是解码器必须执行的规则（IAMF 3.2 节），由 `IamfReader` 应用；MP4 样本时长不含末尾裁剪的样本（6.2.2 节），CLI 逐单元核对。有裁剪时须写 `elst`。默认导出按 OBU 裁剪，另可选择[电影时间轴](#电影时间轴)应用编辑列表。
 - **媒体位置**　每个 `iamf` 样本项的 `data_reference_index` 从 1 起，须指向该轨 `dref` 中标为本文件的 `url ` 项。引用外部媒体时该轨报告 `unsupported`，引用越界时报告 `invalid_data`。普通与分片 MP4 的每个样本都须有数据，且全部字节落在同一 `mdat` 的载荷内。索引只读取盒结构和样本表。
@@ -327,9 +329,23 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 
 ## 命令行
 
-完整配置的 CLI 读取原始 IAMF 文件与 MP4 中的 IAMF 轨：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target {2.0,5.1,7.1,5.1.4,7.1.4,9.1.6,binaural}` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。导出每帧的有效样本，被裁剪的输入样本先置零再渲染，最后一个有效样本之后写出渲染器声明的尾部。MP4 输入按 `--stream` 选择轨，渲染结果与同一内容的原始序列相同，报告另含容器时间线的核对。
+完整配置的 CLI 读取原始 IAMF 文件与 MP4 中的 IAMF 轨：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target {2.0,5.1,7.1,5.1.4,7.1.4,9.1.6,binaural}` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。被裁剪的输入样本先置零再渲染。默认导出每帧的有效样本和轨道结束后剩余的滤波响应。MP4 输入按 `--stream` 选择轨，报告另含容器时间线的核对。
 
 `ooa.cli` 以自写的两节目文件验证：两个 mix presentation 共用对象元素 10 与立体声元素 20，presentation 1 在第 3 个单元把对象从 +30° 移到 +110°（参数更新），presentation 2 只含对象、位置取定义的缺省值 −30°，最后一个单元裁去 80 个样本。测试核对目录与 inspect 各行、两个 presentation 的 5.1 输出逐样本等于各自预期（对象与床落在各自扬声器，参数更新后对象转到左环绕）、9.1.6 输出的 16 路身份（对象与床落在 ±30° 一对，+110° 的对象在侧左与后左之间保持功率，其余输出为零）、导出长度为有效样本数、双耳输出在裁剪后的终点之后带 8191 个样本的尾部，以及不存在的 presentation、对 IAMF 使用 `--programme`、`decode`、`--base`、`--native-profile`、非 OAR 目标或流 1，对 E-AC-3 使用 `--presentation` 或 `binaural` 时的退出码。同一文件写成普通 MP4、分片 MP4 与前面多一条非 IAMF 轨的 MP4 后，渲染出的 WAVE 与原始文件逐字节相同，各单元的时间、裁剪与写出区间相同，`unit` 行的容器样本序号、解码时间与时长一致，`source_byte_offset` 指向文件中该单元的第一个 OBU；`--stream` 指向非 IAMF 轨或不存在的轨时报参数错误。
+
+### 样本项切换
+
+普通与分片 MP4 均可在同一轨中串接多个 IA 序列。[IAMF 6.2.2 节](https://aomediacodec.github.io/iamf/v2.0.0.html#isobmff-singletrack-basicencapsulationscheme)要求在描述符配置变化时使用新的样本项。`ooa render` 在首个实际样本项选定 presentation ID，各段沿用该 ID，允许呈现顺序、元素、输入布局和帧长变化。每段都须能渲染到指定目标，采样率须与首段一致。某段缺少选定 ID、切换采样率或目标与输入布局不兼容时，命令报告失败并撤销暂存输出。
+
+`inspect` 和 `render` 按 [IAMF 6.2.5 节](https://aomediacodec.github.io/iamf/v2.0.0.html#iasampleformat)逐个提交 MP4 样本。样本内的 OBU 须完整，音频帧的首尾裁剪量须一致，时间分隔 OBU 仅用于原始序列。每个样本须交付所选呈现的一个时间单元。保留 OBU 可在音频帧之前或之后出现。读取器以已识别的时间单元数据定位，因此 `source_byte_offset` 可能晚于容器样本的起点。
+
+OOA 按以下方式连接各段的有效 PCM。
+
+- 元素配置相同且滤波时钟连续时沿用渲染器。元素配置或帧长改变时重建 OAR。双耳卷积要求前段最后一个样本与新段第一个样本均有效，否则重建 OAR。这样，全裁段的增益参数也与前段余响隔离。
+- 旧渲染器从末帧有效区间的终点开始交付余响，先取帧内响应，再取排空响应。余响从下一段首个有效样本开始逐声道相加，段间时长只计有效样本。多段余响重叠时保留一份累计结果。整段都被裁掉时只保留此前的余响。上述衔接是 OOA 的导出策略。
+- `configuration` 先于本段首个 `unit`，报告样本项、呈现和元素。渲染时另给出本段的 `tail_samples` 与 `position_update_samples`。`segment` 对应整份 WAVE，滤波参数取自首段。`unit.render.overlap_samples` 计入本单元有效区间与此前余响相交的样本数，按编辑前的 PCM 计算。`segment_end.exported_tail_samples` 是最后一个有效样本之后实际写出的余响长度。
+
+[CLI 行为测试](../../tests/cli_tests.py)把带对象的两种呈现接到 5.1 声床，再复用首个样本项。中段颠倒呈现顺序，帧长从 480 改为 64，两端各裁 8 个样本。六路声床以独立生成的信号及各呈现增益逐样本核对。双耳以每段单独渲染后按有效长度叠加的 PCM 为参考，覆盖 Direct 与 Ambient、前段余响长于后段、末段全裁、非零分片起点和跨切换点的重复选段。该对照验证段间时序与信号叠加，双耳滤波算法由同一 OAR 实现提供。
 
 ### 电影时间轴
 
@@ -337,13 +353,15 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 ooa render movie.mp4 --stream 1 --presentation 27 --target binaural --timeline movie -o movie.wav
 ```
 
-默认导出每个时间单元的有效 PCM，再追加最后一个有效样本的滤波尾。显式 `--timeline movie` 用于普通或分片 MP4 中的 IAMF 轨，输出止于电影时间轴的终点。没有编辑表时输出各时间单元的有效 PCM。
+显式 `--timeline movie` 用于普通或分片 MP4 中的 IAMF 轨，输出止于电影时间轴的终点。没有编辑表时输出各时间单元的有效 PCM。
 
 - [IAMF 6.2.2 节](https://aomediacodec.github.io/iamf/v2.0.0.html#isobmff-singletrack-basicencapsulationscheme)规定，轨道时长包括帧首待裁样本，帧尾待裁样本在时长之外。每个样本项连续段按[第 6.2.5 节](https://aomediacodec.github.io/iamf/v2.0.0.html#iasampleformat)读取最后一个时间单元的音频帧，使用共同的末裁长度确定媒体终点。显式编辑选中已裁掉的帧首样本时，渲染报告冲突。
-- 轨道采用连续解码时间。以首个解码时间为原点，将累计 PCM 终点换算到轨道时钟，接受向上或向下取整的刻度。样本项切换沿用相同的帧长、采样率与元素配置。容器时间空档需要宿主调度。
+- 轨道采用连续解码时间。以首个解码时间为原点，将累计 PCM 终点换算到轨道时钟，接受向上或向下取整的刻度。每个样本项使用所选 presentation 的帧长，媒体时长按各连续段分别计数后累加。容器时间空档需要宿主调度。
 - [公共 MP4 编辑实现](../../src/container/pcm_edits.hpp)按原速媒体区间处理重复、重叠和倒序选段。媒体起点用轨道时钟，段长用电影时钟。半开区间的两个端点都向上取整到 PCM 样本，起点的小数部分参与终点计算。含空编辑时，按累计电影时钟确定各段输出长度，空编辑写入静音。分片文件最后一个媒体段的时长为 0 时，播放至媒体终点。编辑表须选中至少一个媒体样本。
 - OAR 按媒体顺序连续渲染一次。编辑作用于渲染后的 PCM，片段开头保留此前信号产生的滤波响应。重复选取同一段会写出相同的样本。双耳滤波器的固有尾长仍由 `tail_samples` 报告。
-- 电影模式的 JSONL 以 `export_extent=movie_edits` 标识。每个 `unit.written` 列出它对输出的全部贡献，`source_sample` 是相对于轨道起点的媒体样本，`output_sample` 是电影输出中的位置。空档样本数见 `segment_end.silence_samples`。单个非空媒体编辑的 `edit_consistent` 表示该段是否覆盖全部有效样本，多项编辑为 `null`。
+- 电影模式的 JSONL 以 `export_extent=movie_edits` 标识。每个 `unit.written` 列出它对输出的全部贡献，`source_sample` 是相对于轨道起点的媒体样本，`output_sample` 是电影输出中的位置。空档样本数见 `segment_end.silence_samples`。
+- `end.container.edit_consistent` 核对单个媒体编辑。按首个解码时间、轨道与电影时基换算出的区间须恰好覆盖全部有效样本。片间时间空档或跨样本项的中间首裁会把有效区间分开，即使选段长度恰好等于有效样本总数，该项仍为 `false`。分片的开放编辑延续到媒体终点。无编辑、多项编辑、空编辑及缺少电影时基时为 `null`。
+- `inspect` 和默认导出只报告编辑与有效样本的差异。逐单元的 `container.consistent` 仍按绝对解码时间与相对 PCM 起点核对，因此非零首个 `tfdt` 可使单元计入 `timeline_mismatches`，同时编辑覆盖全部有效样本。电影导出在执行编辑时校验时序与预跳过区间。
 
 [CLI 行为测试](../../tests/cli_tests.py)使用两个样本项的布局 9 文件，逐样本核对三种时基下的空编辑、重叠和倒序选段，另验证首个分片时间非零的开放编辑、跨剪辑点的对象双耳响应、预跳过冲突和时钟漂移。
 

@@ -47,7 +47,7 @@ def same_timeline(raw_units, units):
         all(x[key] == y[key] for key in TIMELINE) for x, y in zip(raw_units, units))
 
 
-def check_track(rows, units, *, fragmented, edits, roll, implied, offset):
+def check_track(rows, units, *, fragmented, edits, roll, implied, offset, valid_range):
     track = next(r for r in rows if r["type"] == "container")
     summary = next(r for r in rows if r["type"] == "end")["container"]
     expected = {
@@ -57,7 +57,15 @@ def check_track(rows, units, *, fragmented, edits, roll, implied, offset):
     }
     if any(track[key] != value for key, value in expected.items()):
         raise ValueError(f"expected track {expected}, got {track}")
-    edit_consistent = bool(edits[0]["segment_duration"]) if edits else None
+    # These fixtures have one contiguous valid range on a 48 kHz clock.
+    # A zero-length fragment edit runs to the media endpoint. Its start,
+    # like any explicit edit, is measured from the file's absolute origin.
+    edit_consistent = None
+    if edits:
+        first, stop = (offset + value for value in valid_range)
+        start, duration = edits[0]["media_time"], edits[0]["segment_duration"]
+        end = stop if fragmented and not duration else start + duration
+        edit_consistent = (start, end) == (first, stop)
     if (summary["timeline_mismatches"] != (len(units) if offset else 0)
             or summary["edit_consistent"] is not edit_consistent):
         raise ValueError(f"unexpected timing diagnostics: {summary}")
@@ -98,7 +106,8 @@ def main(argv=None):
             edits = [{"media_time": trim, "segment_duration": 0 if fragmented else valid}] if trim else []
             try:
                 check_track(rows, units, fragmented=fragmented, edits=edits, roll=roll,
-                            implied=roll is not None, offset=trim if fragmented else 0)
+                            implied=roll is not None, offset=trim if fragmented else 0,
+                            valid_range=(trim, trim + valid))
             except ValueError as error:
                 raise ValueError(f"{mp4.name}: {error}") from error
             print(f"{mp4.name} | {presentation} | {target} | {len(units)} | {same_wave} | {timeline} | ok")

@@ -80,6 +80,7 @@ struct IamfReader::State {
     // Data OBUs libiamf took since it last completed a temporal unit.
     std::set<std::uint64_t> unit_substreams;
     std::optional<AudioTrim> unit_trim; // Set by the first selected substream in this unit.
+    enum class TrimPhase { priming, audio, ended } trim_phase{TrimPhase::priming};
 
     explicit State(IamfReaderConfig c) : config(c), next_sample(c.start_sample) { open(); }
     ~State() { close(); }
@@ -581,7 +582,10 @@ struct IamfReader::State {
     // A physical unit includes unselected substreams. Only selected ones
     // contribute to the single codec-valid interval delivered with the PCM.
     IamfStatus check_data_obu(const Obu& obu, std::span<const std::uint8_t> bytes) {
-        if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && !descriptor(obu.type))) {
+        // Reserved OBUs can trail the preceding TU. Only a delimiter or
+        // recognized IA data establishes the beginning of the next one.
+        const bool data = obu.type == obu_parameter_block || obu.type == obu_metadata || audio_frame(obu.type);
+        if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && data)) {
             if (unit_trim) return missing_substreams(false);
             unit_offset = consumed;
             remaining_streams = stream_count;
@@ -609,7 +613,19 @@ struct IamfReader::State {
         if (unit_trim && *unit_trim != obu.trim)
             return fail(IamfStage::obu, IamfStatus::invalid_data, consumed,
                         "inconsistent codec trim for substream " + std::to_string(id), 0, e->id);
-        unit_trim = obu.trim;
+        if (!unit_trim) {
+            // IAMF §3.2. The selected substreams share one trim window.
+            // Only whole leading skips may precede another start trim.
+            if (trim_phase == TrimPhase::ended)
+                return fail(IamfStage::obu, IamfStatus::invalid_data, consumed,
+                            "audio follows end trim for substream " + std::to_string(id), 0, e->id);
+            if (trim_phase == TrimPhase::audio && obu.trim.start)
+                return fail(IamfStage::obu, IamfStatus::invalid_data, consumed,
+                            "start trim follows audio for substream " + std::to_string(id), 0, e->id);
+            if (obu.trim.end) trim_phase = TrimPhase::ended;
+            else if (obu.trim.start < e->samples_per_frame) trim_phase = TrimPhase::audio;
+            unit_trim = obu.trim;
+        }
         unit_substreams.insert(id);
         return IamfStatus::ok;
     }

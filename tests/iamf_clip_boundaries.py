@@ -269,6 +269,7 @@ def main(argv=None):
                   f"{same_wave} | {timeline} | {end['timeline_mismatches']} | {end['edit_consistent']} | "
                   f"{container.get('roll_distance')}")
             check_track(rows, units, fragmented=sizes is not None, roll=roll, implied=False, offset=0,
+                        valid_range=(start_trim, start_trim + VALID_SAMPLES),
                         edits=[{"media_time": start_trim, "segment_duration": VALID_SAMPLES}])
             if not same_wave or not timeline or rows[0]["format"] != "iamf-mp4":
                 failures.append(f"{raw_name} {name}")

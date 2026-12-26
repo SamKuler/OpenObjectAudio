@@ -2619,6 +2619,30 @@ class IamfFileTests(unittest.TestCase):
                 end = rows[-1]
                 self.assertEqual(end["container"], {"units": 4, "timeline_mismatches": 0, "edit_consistent": None})
 
+    def test_mp4_samples_must_deliver_one_complete_temporal_unit(self):
+        source, output = self.work / "sample.mp4", self.work / "sample.wav"
+        for case in ("split", "double", "unselected", "delimiter"):
+            subprocess.run([fixture, "iamf-presentations", source, case], check=True)
+            for command, options in (("inspect", ()), ("render", ()), ("render", ("--timeline", "movie"))):
+                with self.subTest(case=case, command=command, options=options):
+                    args = () if command == "inspect" else ("--target", "5.1", "-o", output, *options)
+                    result = self.run_cli(command, source, "--presentation", 2, *args, code=1)
+                    error = next(json.loads(l) for l in result.stderr.splitlines() if l.startswith(b"{"))
+                    self.assertEqual((error["stage"], error["status"]), ("obu", "invalid_data"))
+                    self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+
+        # A reserved OBU can precede the first unit or trail its audio.
+        # In either position the next unit begins in the second sample.
+        reference, _ = self.render(2, "5.1")
+        for case, prefix in (("reserved", 5), ("reserved-tail", 0)):
+            subprocess.run([fixture, "iamf-presentations", source, case], check=True)
+            self.run_cli("render", source, "--target", "5.1", "--presentation", 2, "-o", output, "--overwrite")
+            self.assertEqual(wav_payload(output), wav_payload(reference))
+            data = source.read_bytes()
+            offsets = struct.unpack_from(">4I", data, data.index(b"stco") + 12)
+            units = [r for r in self.rows(output) if r["type"] == "unit"]
+            self.assertEqual([r["source_byte_offset"] for r in units], [offsets[0] + prefix, *offsets[1:]])
+
     def test_movie_edits_follow_media_samples_across_entries(self):
         source, output = self.work / "replay.mp4", self.work / "movie.wav"
         pcm = [struct.pack("<ff", n / 32768, -n / 32768) for n in range(1, 513)]
@@ -2689,6 +2713,66 @@ class IamfFileTests(unittest.TestCase):
         self.assertEqual(wav_payload(dest), expected)
         self.assertTrue(self.rows(dest)[-1]["container"]["edit_consistent"])
 
+    def test_single_edit_covers_one_continuous_valid_interval(self):
+        source = self.work / "one-cut.mp4"
+        default = self.work / "valid.wav"
+        for layout, clock, scenario, length, first, matches, playable in (
+            # The length equals the valid sample count, but the interval
+            # includes the second sequence's pre-skip and omits the end.
+            ("mp4", 48000, "switch", 3920, 0, False, False),
+            ("mp4", 48000, "ok", 480, 8, False, False),
+            ("mp4", 48000, "offset", 240, 8, True, True),
+            ("mp4", 48000, "offset", 239, 9, False, True),
+            ("mp4", 48000, "offset", 0, 8, False, False),
+            # tfdt=317. The 44.1 kHz endpoints project to [8, 248) at 48 kHz.
+            ("fragmented", 48000, "offset", 240, 8, False, False),
+            ("fragmented", 48000, "offset", 240, 325, True, True),
+            ("fragmented", 90000, "offset", 0, 332, True, True),
+            ("fragmented", 44100, "offset", 220, 324, True, True),
+        ):
+            with self.subTest(layout=layout, clock=clock, scenario=scenario, edit=(length, first)):
+                movie = self.work / f"movie-{layout}-{clock}-{scenario}-{length}-{first}.wav"
+                subprocess.run([fixture, "iamf-movie", source, layout, str(clock), scenario,
+                                str(length), str(first)], check=True)
+                inspected = self.lines(self.run_cli("inspect", source))[-1]["container"]
+                self.run_cli("render", source, "--target", "binaural", "-o", default, "--overwrite")
+                self.assertEqual(self.rows(default)[-1]["container"], inspected)
+                self.assertIs(inspected["edit_consistent"], matches)
+                if layout == "fragmented":
+                    self.assertEqual(inspected["timeline_mismatches"], 4)
+                self.run_cli("render", source, "--target", "binaural", "--timeline", "movie", "-o", movie,
+                             code=0 if playable else 1)
+                if playable:
+                    self.assertIs(self.rows(movie)[-1]["container"]["edit_consistent"], matches)
+                    self.assertEqual(wav_payload(movie), wav_payload(default)[0 if matches else 8:])
+                else:
+                    self.assertFalse(movie.exists() or Path(str(movie) + ".jsonl").exists())
+
+    def test_single_edit_cannot_cover_audio_beyond_a_fragment_gap(self):
+        source, output = self.work / "gap.mp4", self.work / "gap.wav"
+        # The edit covers the first 480 samples and a 480-sample gap.
+        subprocess.run([fixture, "iamf-movie", source, "fragmented", "48000", "gap", "960", "0"], check=True)
+        summary = self.lines(self.run_cli("inspect", source))[-1]["container"]
+        self.assertIs(summary["edit_consistent"], False)
+        self.run_cli("render", source, "--target", "2.0", "-o", output)
+        self.assertEqual(self.rows(output)[-1]["container"], summary)
+        self.assertEqual(len(wav_payload(output)), 960 * 8)
+        self.run_cli("render", source, "--target", "2.0", "--timeline", "movie", "-o", self.work / "movie.wav", code=1)
+
+    def test_absolute_fragment_time_cannot_wrap_to_a_relative_pcm_position(self):
+        source, output = self.work / "long.mp4", self.work / "long.wav"
+        subprocess.run([fixture, "iamf-movie", source, "fragmented", "48000", "offset"], check=True)
+        data = bytearray(source.read_bytes())
+        for origin in (1 << 57, 1 << 63):
+            struct.pack_into(">Q", data, data.index(b"tfdt") + 8, origin)
+            source.write_bytes(data)
+            inspected = self.lines(self.run_cli("inspect", source))
+            self.assertEqual(inspected[-1]["container"]["timeline_mismatches"], 4)
+            self.run_cli("render", source, "--target", "binaural", "--timeline", "movie",
+                         "-o", output, "--overwrite")
+            self.assertEqual(self.rows(output)[-1]["container"]["timeline_mismatches"], 0)
+            self.assertEqual(len(wav_payload(output)), 240 * 8)
+
     def test_movie_rejects_priming_outside_media_and_clock_drift(self):
         source, output = self.work / "bad.mp4", self.work / "bad.wav"
         opts = ("--target", "binaural", "--timeline", "movie", "-o", output)
@@ -2707,8 +2791,7 @@ class IamfFileTests(unittest.TestCase):
         """A track whose samples change to a second sample entry, the same elements with the bed at -6 dB,
         reads as two IA sequences on one clock: inspect reports a configuration for each entry and each
         unit's entry and decode time, and the render goes on into one file, where the bed of the second
-        run is 6 dB lower. A second entry with other elements stops the render with the reason; inspect
-        reads through it."""
+        run is 6 dB lower. With just the bed in the second entry the object stops at the switch."""
         track = self.work / "entries.mp4"
         subprocess.run([fixture, "iamf-presentations", track, "entries"], check=True)
         rows = self.lines(self.run_cli("inspect", track, "--presentation", 1))
@@ -2735,12 +2818,146 @@ class IamfFileTests(unittest.TestCase):
         self.assertEqual([len(r["elements"]) for r in rows if r["type"] == "configuration"], [2, 1])
         self.assertEqual(sum(r["type"] == "unit" for r in rows), 7)
         output = self.work / "entries-bed.wav"
-        call = self.run_cli("render", other, "--presentation", 1, "--target", "5.1", "-o", output, code=1)
-        diagnostic = [json.loads(l) for l in call.stderr.splitlines() if l.startswith(b"{")][-1]
-        self.assertEqual((diagnostic["status"], diagnostic["message"]),
-                         ("unsupported", "sample entry 1 changes the elements of mix presentation 1; "
-                                         "the render cannot go on"))
-        self.assertFalse(output.exists())
+        self.run_cli("render", other, "--presentation", 1, "--target", "5.1", "-o", output)
+        first, _ = self.render(1, "5.1")
+        self.assertEqual(wav_payload(output)[:1840 * 24], wav_payload(first))
+        bed = self.planes(output, 6)
+        self.assertEqual(len(bed[0]), 1840 + 1440)
+        for c, plane in enumerate(bed):
+            for n, sample in enumerate(plane[1840:]):
+                self.assertAlmostEqual(sample, iamf_tone(3 + c, n) if c < 2 else 0, delta=1e-6)
+
+    def test_movie_switches_input_layout_and_frame_size_by_presentation_id(self):
+        source, output = self.work / "switch.mp4", self.work / "switch.wav"
+        for presentation in (1, 2):
+            raw, _ = self.render(presentation, "5.1")
+            # Presentation 1 is first only in the opening sample entry.
+            select = () if presentation == 1 else ("--presentation", 2)
+            gain = 1 if presentation == 1 else 10 ** (-6 / 20)
+            for layout, origin in (("mp4", 0), ("fragmented", 317)):
+                with self.subTest(presentation=presentation, layout=layout):
+                    subprocess.run([fixture, "iamf-movie", source, layout, "48000", "switch",
+                                    "1840", str(origin), "2080", str(origin + 1848)], check=True)
+                    self.run_cli("render", source, *select, "--target", "5.1", "--timeline", "movie",
+                                 "-o", output, "--overwrite")
+                    data = wav_payload(output)
+                    self.assertEqual(len(data), (1840 + 240 + 1840) * 24)
+                    self.assertEqual(data[:1840 * 24], wav_payload(raw))
+                    self.assertEqual(data[2080 * 24:], wav_payload(raw))
+                    # The middle entry codes L R | Ls Rs | C | LFE, with
+                    # eight samples trimmed from the beginning and end.
+                    planes = self.planes(output, 6)
+                    for c, signal in enumerate((3, 4, 7, 8, 5, 6)):
+                        for n, sample in enumerate(planes[c][1840:2080]):
+                            self.assertAlmostEqual(sample, iamf_tone(signal, n + 8) * gain, delta=1e-6)
+                    rows = self.rows(output)
+                    changes = [(r["sample_entry"], r["presentation"]) for r in rows if r["type"] == "configuration"]
+                    self.assertEqual(changes, [(0, presentation), (1, presentation), (0, presentation)])
+                    current = None
+                    for r in rows:
+                        if r["type"] == "configuration":
+                            current = r["sample_entry"]
+                        if r["type"] == "unit":
+                            self.assertEqual(r["container"]["sample_entry"], current)
+                            self.assertEqual(r["container"]["decode_time"], origin + r["start_sample"])
+                    self.assertEqual(rows[-1]["container"]["timeline_mismatches"], 0)
+
+    @staticmethod
+    def overlap_binaural(*runs):
+        # Place independent stereo renders at cumulative valid lengths,
+        # retaining the response past the last valid input of each one.
+        samples, at = [], 0
+        for valid, pcm in runs:
+            samples.extend([0.] * max(0, at + len(pcm) // 4 - len(samples)))
+            for i, (value,) in enumerate(struct.iter_unpack("<f", pcm), at):
+                samples[i] += value
+            at += 2 * valid
+        return struct.pack(f"<{len(samples)}f", *samples)
+
+    def test_binaural_tail_starts_at_the_trimmed_boundary(self):
+        source, output = self.work / "two.mp4", self.work / "two.wav"
+        # Unchanged object, then a different entry containing only unfiltered
+        # stereo. The earlier tail can outlast the whole second entry.
+        raw = {p: wav_payload(self.render(p, "binaural")[0]) for p in (1, 2)}
+        for variant, presentation in (("entries", 2), ("entries-bed", 1), ("entries-bed-priming", 1)):
+            subprocess.run([fixture, "iamf-presentations", source, variant], check=True)
+            a = raw[presentation]
+            b = a if presentation == 2 else b"".join(struct.pack("<ff", iamf_tone(3, n), iamf_tone(4, n))
+                                                     for n in range(1440))
+            duration = 1840 if presentation == 2 else 1440
+            expected = self.overlap_binaural((1840, a), (duration, b))
+            opts = ("--presentation", presentation, "--target", "binaural", "-o", output, "--overwrite")
+            self.run_cli("render", source, *opts)
+            self.assertEqual(wav_payload(output), expected)
+            self.assertEqual(self.rows(output)[-2]["exported_tail_samples"], len(expected) // 8 - 1840 - duration)
+            self.run_cli("render", source, *opts, "--timeline", "movie")
+            self.assertEqual(wav_payload(output), expected[:(1840 + duration) * 8])
+            self.assertEqual(self.rows(output)[-2]["exported_tail_samples"], 0)
+
+    def test_movie_replays_the_same_binaural_history_across_layout_changes(self):
+        source, output = self.work / "replay.mp4", self.work / "play.wav"
+        middle = self.work / "surround.iamf"
+        subprocess.run([fixture, "iamf-movie", middle, "raw", "48000", "surround"], check=True)
+        # tfdt = 317. Jump back, skip codec priming, repeat an interval
+        # spanning the second switch and play to the trimmed end.
+        edits = [(300, 2000), (17, -1), (80, 1760), (90, 1848), (300, 2000), (0, 3898)]
+        subprocess.run([fixture, "iamf-movie", source, "fragmented", "48000", "switch",
+                        *(str(v) for size, at in edits for v in (size, at + 317 if at >= 0 else -1))], check=True)
+        for filters, tail in (("oar-direct", 255), ("oar-ambient", 8191)):
+            opts = ("--presentation", 2, "--target", "binaural", "--binaural-filters", filters,
+                    "-o", output, "--overwrite")
+            self.run_cli("render", self.iamf, *opts)
+            a = wav_payload(output)
+            self.run_cli("render", middle, *opts)
+            b = wav_payload(output)
+            full = self.overlap_binaural((1840, a), (240, b), (1840, a))
+            self.run_cli("render", source, *opts)
+            self.assertEqual(wav_payload(output), full)
+            self.run_cli("render", source, *opts, "--timeline", "movie")
+            # Media coordinates include eight pre-skip samples at 1840.
+            expected = bytearray()
+            for size, at in edits:
+                if at < 0:
+                    expected.extend(bytes(size * 8))
+                else:
+                    first = at - (8 if at >= 1848 else 0)
+                    expected.extend(full[first * 8:(first + (size or 3928 - at)) * 8])
+            self.assertEqual(wav_payload(output), expected)
+            rows = self.rows(output)
+            self.assertEqual([(r["tail_samples"], r["position_update_samples"])
+                              for r in rows if r["type"] == "configuration"], [(tail, 480), (0, 64), (tail, 480)])
+            self.assertEqual(sum(r["render"]["overlap_samples"] for r in rows if r["type"] == "unit"),
+                             min(tail, 240 + 1840))
+            self.assertEqual(rows[-1]["exported_samples"], len(expected) // 8)
+
+    def test_fully_trimmed_entry_gain_cannot_change_an_earlier_response(self):
+        source, output = self.work / "end.mp4", self.work / "end.wav"
+        for scenario in ("impulse", "empty-end"):
+            subprocess.run([fixture, "iamf-movie", source, "mp4", "48000", scenario, "64", "0"], check=True)
+            self.run_cli("render", source, "--target", "binaural", "-o", output, "--overwrite")
+            if scenario == "impulse":
+                reference = wav_payload(output)
+                self.assertGreater(max(abs(v) for v, in struct.iter_unpack("<f", reference[64 * 8:])), 1e-3)
+            else:
+                self.assertEqual(wav_payload(output), reference)
+                self.assertTrue(self.rows(output)[-1]["container"]["edit_consistent"])
+
+    def test_entry_without_selected_presentation_or_output_rate_stops_publication(self):
+        source, output = self.work / "bad.mp4", self.work / "bad.wav"
+        for status in ("not_found", "unsupported"):
+            if status == "not_found":
+                subprocess.run([fixture, "iamf-presentations", source, "entries-bed-priming"], check=True)
+            else:
+                subprocess.run([fixture, "iamf-movie", source, "mp4", "48000", "rate-change",
+                                "1840", "0", "2080", "1848"], check=True)
+            for timeline in ((), ("--timeline", "movie")):
+                call = self.run_cli("render", source, "--presentation", 2, "--target", "5.1", *timeline,
+                                    "-o", output, code=1)
+                d = next(json.loads(line) for line in call.stderr.splitlines() if line.startswith(b"{"))
+                self.assertEqual(d["status"], status)
+                if status == "not_found":
+                    self.assertEqual(d["byte_offset"], source.read_bytes().rindex(b"\xf8\x06iamf"))
+                self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
 
     def initial_entry_fixture(self, layout, scenario):
         source = self.work / f"{layout}-{scenario}.mp4"

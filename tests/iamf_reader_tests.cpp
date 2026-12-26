@@ -719,6 +719,48 @@ void test_substream_trims() {
     }
 }
 
+void test_trim_order() {
+    Bytes head = ia_sequence_header();
+    append(head, lpcm_codec_config(1, frame));
+    append(head, channel_element(10, 1, {0}, 0, 0));
+    append(head, mix_presentation_obu(100, 48000, {{10, 30, 0, {}, {}}}, 32));
+    const std::vector<std::int16_t> pcm(frame, 2468);
+    auto good = head;
+    // Two whole pre-skip frames followed by one frame trimmed on both sides.
+    append(good, lpcm_frame(0, pcm, 0, frame));
+    append(good, lpcm_frame(0, pcm, 0, frame));
+    append(good, lpcm_frame(0, pcm, 9, 17));
+    const auto valid = decode(good, 7);
+    CHECK(valid.size() == 3);
+    CHECK(valid[0].info.codec_valid.begin == frame && valid[1].info.codec_valid.begin == frame);
+    CHECK(valid[2].info.codec_valid.begin == 17 && valid[2].info.codec_valid.end == frame - 9);
+
+    for (const auto [first_end, second_start] : {std::pair{0u, 1u}, {0u, frame}, {9u, 0u}, {frame, 0u}}) {
+        auto bytes = head;
+        append(bytes, lpcm_frame(0, pcm, first_end));
+        const auto offset = bytes.size();
+        append(bytes, lpcm_frame(0, pcm, 0, second_start));
+        for (bool bounded : {false, true}) {
+            IamfReader reader;
+            if (bounded) {
+                std::size_t accepted = 0;
+                CHECK(reader.push_until_frame(bytes, accepted) == IamfStatus::ok && accepted == offset);
+                const auto first = reader.pop();
+                CHECK(first && first->unit == 0);
+                CHECK(reader.push_until_frame(std::span(bytes).subspan(offset), accepted) == IamfStatus::invalid_data);
+            } else {
+                CHECK(reader.push(bytes) == IamfStatus::invalid_data);
+                const auto first = reader.pop();
+                CHECK(first && first->unit == 0);
+            }
+            const auto &d = reader.diagnostic();
+            CHECK(!reader.pop() && d.stage == IamfStage::obu && d.byte_offset == offset && d.element_id == 10);
+            reader.reset();
+            CHECK(same(decode(reader, good), valid));
+        }
+    }
+}
+
 void test_offsets_without_delimiters() {
     Bytes bytes = ia_sequence_header();
     append(bytes, lpcm_codec_config(1, frame));
@@ -1391,6 +1433,7 @@ int main() {
         test_binaural_layout_declarations();
         test_expanded_layouts();
         test_substream_trims();
+        test_trim_order();
         test_ambisonics();
         test_sample_rates();
         test_chunking_reset_and_replay();

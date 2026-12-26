@@ -421,7 +421,36 @@ int main(int argc, char **argv) {
             bytes = iamf_mp4_fixture::write(sequence, {.then = {iamf_mp4_fixture::presentations(-6 * 256)}});
         else if (layout == "entries-bed")
             bytes = iamf_mp4_fixture::write(sequence, {.then = {iamf_mp4_fixture::bed_alone()}});
-        else if (layout == "tracks")
+        else if (layout == "entries-bed-priming") {
+            // A final sequence containing only codec priming.
+            using namespace iamf_fixture;
+            iamf_mp4_fixture::Sequence priming;
+            priming.units = {lpcm_frame(0, std::vector<std::int16_t>(480, 1296), 0, 480)};
+            append(priming.units.back(), lpcm_frame(1, std::vector<std::int16_t>(960, -1296), 0, 480));
+            priming.durations = {480};
+            bytes = iamf_mp4_fixture::write(sequence, {.then = {iamf_mp4_fixture::bed_alone(), priming},
+                                                         .then_entry = {0, 1}, .edits = {{3280, 0}}});
+        } else if (layout == "split" || layout == "unselected" || layout == "double" ||
+                   layout == "delimiter" || layout == "reserved" || layout == "reserved-tail") {
+            using namespace iamf_fixture;
+            auto track = sequence;
+            if (layout == "split") {
+                // The concatenated OBU stream stays byte-identical.
+                track.units[1].insert(track.units[1].begin(), track.units[0].back());
+                track.units[0].pop_back();
+            } else if (layout == "double") {
+                append(track.units.front(), track.units[1]);
+            } else if (layout == "unselected") {
+                // Only the bed remains, outside presentation 2.
+                track.units.back() = lpcm_frame(1, std::vector<std::int16_t>(960, 1024), 80);
+            } else if (layout == "reserved-tail") {
+                append(track.units[0], obu(25, {7, 8, 9}));
+            } else {
+                const auto prefix = layout == "delimiter" ? obu(temporal_delimiter, {}) : obu(25, {7, 8, 9});
+                track.units[0].insert(track.units[0].begin(), prefix.begin(), prefix.end());
+            }
+            bytes = iamf_mp4_fixture::write(track);
+        } else if (layout == "tracks")
             bytes = iamf_mp4_fixture::write(sequence, {.leading_track = true,
                                                        .video = iamf_mp4_fixture::Video{true, 3000},
                                                        .iacb_versions = {1, 1, 2}});
@@ -462,7 +491,61 @@ int main(int argc, char **argv) {
         auto source = sequence(0);
         if (scenario == "objects") source = iamf_mp4_fixture::presentations();
         else if (scenario == "offset") options.fragment_times = {317};
-        else {
+        else if (scenario == "gap") {
+            source = iamf_mp4_fixture::bed_alone(2);
+            options.fragments = 2;
+            options.fragment_times = {0, 960};
+        } else if (scenario == "impulse" || scenario == "empty-end") {
+            source.descriptors = ia_sequence_header();
+            append(source.descriptors, lpcm_codec_config(1, 64));
+            append(source.descriptors, object_element(10, 1, {0}));
+            append(source.descriptors, mix_presentation_obu(1, 48000, {{10, 30, 0, 40, {{30, 0, 127}}}}, 34));
+            std::vector<std::int16_t> pcm(64);
+            pcm.back() = 12345;
+            source.units = {lpcm_frame(0, pcm)};
+            source.durations = {64};
+            if (scenario == "empty-end") {
+                auto empty = source;
+                empty.units[0] = gain_block(34, {{64, 0, -6 * 256}});
+                append(empty.units[0], lpcm_frame(0, pcm, 64));
+                empty.durations[0] = 0;
+                options.then = {empty};
+            }
+        } else if (scenario == "switch" || scenario == "rate-change" || scenario == "surround") {
+            // A 5.1 bed with distinct signals in L R | Ls Rs | C | LFE order.
+            // Both presentation IDs survive the switch, in the opposite order.
+            using namespace iamf_mp4_fixture;
+            Sequence bed;
+            const auto rate = scenario == "rate-change" ? 44100u : 48000u;
+            bed.descriptors = ia_sequence_header();
+            append(bed.descriptors, lpcm_codec_config(1, 64, 16, rate));
+            append(bed.descriptors, channel_element(20, 1, {0, 1, 2, 3}, 2, 2));
+            append(bed.descriptors, mix_presentation_obu(2, rate, {{20, 33, -6 * 256, {}, {}}}, 34));
+            append(bed.descriptors, mix_presentation_obu(1, rate, {{20, 31, 0, {}, {}}}, 32));
+            for (unsigned u = 0; u < 4; ++u) {
+                Bytes unit;
+                for (unsigned s = 0, channel = 0; s < 4; ++s) {
+                    const auto width = s < 2 ? 2u : 1u;
+                    std::vector<std::int16_t> pcm;
+                    for (unsigned n = 0; n < 64; ++n)
+                        for (unsigned c = 0; c < width; ++c)
+                            pcm.push_back(tone(3 + channel + c, u * 64 + n));
+                    append(unit, lpcm_frame(s, pcm, u == 3 ? 8 : 0, u ? 0 : 8));
+                    channel += width;
+                }
+                bed.units.push_back(std::move(unit));
+                bed.durations.push_back(u == 3 ? 56 : 64);
+            }
+            if (scenario == "surround") {
+                std::ofstream out(argv[2], std::ios::binary);
+                write_frame(out, bed.raw());
+                return !out;
+            }
+            source = presentations();
+            options.then = {bed, source};
+            options.then_entry = {0, 1};
+            options.fragment_times = {317, 317 + 1840, 317 + 1840 + 248};
+        } else {
             options.then = {sequence(4)};
             if (scenario == "drift") ++source.durations[1];
         }

@@ -25,6 +25,7 @@ constexpr unsigned obu_temporal_delimiter = 4;
 constexpr unsigned obu_audio_frame = 5;     // Explicit substream ID.
 constexpr unsigned obu_audio_frame_id0 = 6; // 6..23 carry substream IDs 0..17.
 constexpr unsigned obu_audio_frame_id17 = 23;
+constexpr unsigned obu_metadata = 24;
 constexpr unsigned obu_sequence_header = 31;
 constexpr std::size_t obu_max_size = 2u << 20; // IAMF section 3.2: an OBU is at most 2 MB.
 constexpr unsigned binaural_layout = 9; // IAMF §3.6.1, already rendered left/right ears.
@@ -84,10 +85,6 @@ inline std::optional<std::string> codec_refusal(const IamfCodecDescriptor& c) {
         return "sample rate " + (rate ? std::to_string(*rate) + " Hz" : std::string("unknown")) +
                " is not one IAMF allows for " + c.codec;
     return {};
-}
-inline bool descriptor(unsigned type) {
-    return type == obu_sequence_header || type == obu_codec_config || type == obu_audio_element ||
-           type == obu_mix_presentation;
 }
 
 std::optional<std::uint64_t> read_leb128(std::span<const std::uint8_t> bytes, std::size_t& i);
