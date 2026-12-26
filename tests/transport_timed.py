@@ -13,7 +13,7 @@ import dts_express
 from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import track
 from dts_standalone_xll_cli import standalone
-from transport_resync import pause, unit
+from transport_resync import LARGE_AU, pause, unit
 from transport_uhd_receiver import reference
 from transport_unpack import uneven
 
@@ -132,11 +132,10 @@ class TimedCapture(unittest.TestCase):
     def test_gap_drains_earlier_candidates(self):
         # A false 65536-byte period conceals two valid sequences. Both
         # must be delivered on the old clock before applying the gap.
-        prefix = reference([SYNC], 65536, 1, 4, False)[0][:20]
-        prefix = prefix[:6] + struct.pack('<H', 65520) + prefix[8:]
+        prefix = reference([LARGE_AU], 65536, 1, 4, False)[0][:24]
         self.check([(0, prefix + A + B), (2 * N + 32, A)],
-                   stamped(SYNC, 5, skipped=20), stamped(PRED, 5 + N),
-                   stamped(SYNC, 2 * N + 32, 1, missing=27))
+                   stamped(SYNC, 6, skipped=24), stamped(PRED, 6 + N),
+                   stamped(SYNC, 2 * N + 32, 1, missing=26))
 
     def test_preamble_must_start_on_a_carrier_frame(self):
         # A valid sequence starting mid-frame cannot establish history

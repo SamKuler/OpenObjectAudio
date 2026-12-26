@@ -581,8 +581,11 @@ static void sync_replay(void) {
     }
     CHECK(!out.discarded_bytes && !out.unit.byte_offset && out.unit.carrier_channels == 8);
     CHECK(out.unit.byte_count == sizeof(uhd_sync) && !memcmp(out.unit.bytes, uhd_sync, sizeof(uhd_sync)));
-    capture[6] = 0xf0;
-    capture[7] = 0xff;
+    /* A 12-byte FTOC, 3 bytes of metadata and 65504 bytes of
+       opaque audio fill the declared Pd, including MBControl. */
+    const uint8_t large[] = {0xf0, 0xff, 0x40, 1, 0x1b, 0x41, 0x2e, 0xf2,
+                             3, 0x18, 0x57, 0x3f, 0x44, 0x80, 1, 0x8d, 8, 0};
+    memcpy(capture + 6, large, sizeof(large));
     api.destroy(sender);
     CHECK(api.create_dts_uhd(2, 1, 4, &sender) == OOA_TRANSPORT_OK);
     CHECK(api.push_sequence(sender, uhd_sync, sizeof(uhd_sync), &seq) == OOA_TRANSPORT_OK);
@@ -591,6 +594,12 @@ static void sync_replay(void) {
     live_recovery(wire, period);
     memcpy(capture + prefix, wire, period);
     memcpy(capture + prefix + period, wire, period);
+    /* Nested preambles are legal payload. Only corrupt the final
+       stuffing byte after checking delivery of the entire outer AU. */
+    CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts_sync(h, capture, sizeof(capture), &out) == OOA_TRANSPORT_OK);
+    CHECK(!out.unit.byte_offset && out.unit.byte_count == 65519 && out.unit.carrier_channels == 8);
+    capture[sizeof(capture) - 1] = 1;
     for (unsigned eof = 0; eof <= 1; ++eof) {
         const uint32_t length = eof ? end + 3 : 4 * period;
         CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);

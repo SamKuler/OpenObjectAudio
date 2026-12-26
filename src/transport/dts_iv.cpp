@@ -52,6 +52,7 @@ void DtsIvReader::unpack(DtsIvHeader& header, Bytes wire, unsigned start, unsign
         pos = start;
         if (!pending()) {
             au_.clear();
+            frame_bytes_ = 0;
             prefix_required_ = 4; // Core, ExSS and FTOC sync words.
         }
     }
@@ -163,13 +164,21 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     }
     if (header.nonzero_padding(wire, pd)) return {"nonzero DTS-UHD padding"};
     unpack(header, wire, chunked ? 12 : 1, pd);
-    // Check an incomplete AU without advancing prediction or prefetch
-    // history. Only retry when the parser's requested prefix has arrived.
-    if ((wire.size() < header.period_bytes || next_ + 1 < count) &&
-        prefix_required_ && au_.size() >= prefix_required_) {
-        const auto ftoc = framer_.inspect_ftoc(au_);
-        if (!ftoc.error.empty()) return {ftoc.error, true};
-        prefix_required_ = ftoc.required;
+    if (wire.size() < header.period_bytes || next_ + 1 < count) {
+        if (prefix_required_ && au_.size() >= prefix_required_) {
+            const auto extent = framer_.inspect_extent(au_);
+            if (!extent.error.empty()) return {extent.error, true};
+            prefix_required_ = extent.required;
+            frame_bytes_ = extent.frame_bytes;
+        }
+        // Pd fixes this fragment's end before its last byte arrives.
+        // Each remaining burst carries at least one compressed byte.
+        const auto declared = au_.size() + (pd - header.payload_pos);
+        const auto remaining = count - next_ - 1;
+        const auto capacity = header.period_bytes - detail::iec61937_overhead - (chunked ? 12 : 1);
+        if ((frame_bytes_ && declared + remaining > frame_bytes_) ||
+            declared + remaining * capacity < std::max(frame_bytes_, prefix_required_))
+            return {"DTS-UHD fragment lengths disagree with FTOC", true};
     }
     if (wire.size() < header.period_bytes) return {};
     if (!pending()) {

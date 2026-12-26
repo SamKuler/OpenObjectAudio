@@ -21,6 +21,11 @@ from transport_uhd_receiver import reference
 from transport_unpack import uneven
 
 
+# 12-byte sync FTOC, three metadata bytes and one opaque 65,504-byte
+# ACE chunk. The 16-bit length tier includes offsets 512, 2048 and 8192.
+LARGE_AU = bytes.fromhex('40411bf2 2e18033f5780 448d 010008') + bytes(65504)
+
+
 def pause(hint, lanes=2):
     return pack('<5H', 0xf872, 0x4e1f, 3, 32, hint).ljust(6 * lanes, b'\0')
 
@@ -103,8 +108,7 @@ class Resync(unittest.TestCase):
         sync, predicted = pair()
         # The false Pa straddles a 32 KiB file read. Its declared 65536-byte
         # period never completes, but two valid AUs remain at EOF.
-        decoy = reference([sync], 65536, 1, 4, False)[0][:43]
-        decoy = decoy[:6] + pack('<H', 65520) + decoy[8:]
+        decoy = reference([LARGE_AU], 65536, 1, 4, False)[0][:43]
         prefix = bytes(32765) + decoy + b'x'
         wire = reference([sync, predicted], 4096, 4, 2, True)[0]
         tail = wire[:4099]
@@ -161,6 +165,21 @@ class Resync(unittest.TestCase):
                 large = bytes(24000) + tail.ljust(24000, b'\0')
                 second = reference([large], 32768, 2, 2, fefe)[0][32768:32768 + 48]
                 self.pipe_relock(sync, uneven(sync, fefe), first + second)
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_impossible_extent(self):
+        # The controls, wrapper and FTOC have valid syntax and checksums.
+        # The current fragment alone exceeds the full AU, or the final
+        # fragment is too small to contain the declared audio chunk.
+        sync, prediction = pair()
+        first = track(self.root / 'objects-192000-pbr.dtsuhd').samples[0]
+        for fefe in (False, True):
+            for name, au, count in (('sync', sync, 2), ('prediction', prediction, 1),
+                                    ('short', LARGE_AU, 1), ('prefetch', first, 1)):
+                with self.subTest(fefe=fefe, case=name):
+                    data = au[:24000 * count].ljust(24000 * count, b'\0')
+                    bad = reference([data], 32768, count, 2, fefe)[0][:48]
+                    self.pipe_relock(sync, uneven(sync, fefe), pause(93) + pause(0) + bad)
 
     def test_pause_and_clean_switches(self):
         sync, predicted = pair()
