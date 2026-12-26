@@ -216,13 +216,17 @@ void restarted_grids() {
     constexpr std::array rear{-160., -110., 110., 160.};
     std::array<RayHint*, rear.size()> grids{};
     for (unsigned i = 0; i < rear.size(); ++i) {
-        grids[i] = scratch.resume(rear[i], 0.);
+        bool restart;
+        grids[i] = scratch.resume(rear[i], 0., &restart);
+        if (!restart) throw std::runtime_error("distant PSR path reused stale ray hints");
         for (unsigned j = 0; j < i; ++j)
             if (grids[j] == grids[i]) throw std::runtime_error("restarted PSR paths displaced each other");
     }
-    for (unsigned i = 0; i < rear.size(); ++i)
-        if (scratch.resume(rear[i] + .5, .5) != grids[i])
+    for (unsigned i = 0; i < rear.size(); ++i) {
+        bool restart;
+        if (scratch.resume(rear[i] + .5, .5, &restart) != grids[i] || restart)
             throw std::runtime_error("lost PSR grid on the block after a restart");
+    }
 }
 
 void ray_motion(Layout layout) {
@@ -366,6 +370,14 @@ void grouped_motion(Layout layout) {
         const ooa::PointRadius radius{0, lanes<T>, .75, 2.};
         for (const bool cap : {false, true}) {
             const auto group = ooa::detail::psr_extent_lanes(layout, az, el, cap, spread, radius, scratch);
+            if (cap) {
+                // Compare a newly seeded ring with the previous rectangle's hints.
+                ExtentScratch cold;
+                const auto seeded = ooa::detail::psr_extent_lanes(layout, az, el, cap, spread, radius, cold);
+                for (unsigned i = 0; i < group.size(); ++i)
+                    if (seeded[i].power != group[i].power)
+                        throw std::runtime_error("cold PSR ring changed individual powers");
+            }
             for (unsigned i = 0; i < group.size(); ++i) {
                 const auto scalar = ooa::detail::psr_extent_power(layout, az[i], el[i], cap, spread, radius);
                 if (scalar.power != group[i].power || scalar.scale_radius != group[i].scale_radius)
