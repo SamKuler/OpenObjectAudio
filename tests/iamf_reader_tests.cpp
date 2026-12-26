@@ -981,70 +981,73 @@ void check_impulse_plane(const SignalPlane& plane, unsigned c, unsigned u) {
 // SiL, SiR, TpFL, TpFR, TpBL, TpBR, TpSiL, TpSiR), and the element binds as a
 // bed of those loudspeakers with its mix gain. The descriptors record the
 // expanded code; the element carries code 15, not libiamf's own number.
-// Other expanded codes deliver their PCM without a scene; a reserved code
-// and coded channels that differ from the layout are refused before
-// decoding (iamf_scalable_tests: an expanded layer in a scalable element).
+// For the auxiliary layouts 0..7, libiamf delivers just the signalled
+// channels. 3.0 carries L/R as a coupled pair and C as a mono substream.
 void test_expanded_layouts() {
     using enum SpeakerRole;
-    // Coded channel of each delivered plane.
-    const std::vector<unsigned> coded{2, 3, 14, 15, 6, 7, 0, 1, 4, 5, 8, 9, 12, 13, 10, 11};
-    const std::vector<SpeakerRole> roles{wide_left,      wide_right,      centre,         lfe,
-                                         rear_left,      rear_right,      front_left,     front_right,
-                                         side_left,      side_right,      top_front_left, top_front_right,
-                                         top_rear_left,  top_rear_right,  top_side_left,  top_side_right};
-    const auto bytes = expanded_layout_stream(8, 9, 7);
-    {
+    struct Layout {
+        unsigned expanded, substreams, coupled;
+        std::vector<SpeakerRole> roles;
+        std::vector<unsigned> coded; // Coded channel of each delivered plane.
+    };
+    const Layout layouts[]{
+        {0, 1, 0, {lfe}, {0}},
+        {1, 1, 1, {surround_left, surround_right}, {0, 1}},
+        {2, 1, 1, {side_left, side_right}, {0, 1}},
+        {3, 1, 1, {rear_left, rear_right}, {0, 1}},
+        {4, 1, 1, {top_front_left, top_front_right}, {0, 1}},
+        {5, 1, 1, {top_rear_left, top_rear_right}, {0, 1}},
+        {6, 2, 2, {top_front_left, top_front_right, top_rear_left, top_rear_right}, {0, 1, 2, 3}},
+        {7, 2, 1, {front_left, front_right, centre}, {0, 1, 2}},
+        {8, 9, 7,
+         {wide_left, wide_right, centre, lfe, rear_left, rear_right, front_left, front_right, side_left, side_right,
+          top_front_left, top_front_right, top_rear_left, top_rear_right, top_side_left, top_side_right},
+         {2, 3, 14, 15, 6, 7, 0, 1, 4, 5, 8, 9, 12, 13, 10, 11}}};
+    for (const auto& layout : layouts) {
+        const auto bytes = expanded_layout_stream(layout.expanded, layout.substreams, layout.coupled);
+        const auto count = layout.roles.size();
         IamfDescriptors descriptors;
         IamfDiagnostic d;
         CHECK(describe_iamf(bytes, true, descriptors, d) == IamfStatus::ok && descriptors.elements.size() == 1);
         const auto& e = descriptors.elements[0];
-        CHECK(e.channels == 16 && e.layers == 1 && e.loudspeaker_layout == 15u && e.layer_layouts == std::vector{15u} &&
-              e.expanded_loudspeaker_layout == 8u);
-    }
-    for (const std::size_t chunk : {std::size_t(0), std::size_t(1000000)}) {
-        IamfReader reader;
-        const auto result = decode(reader, bytes, chunk);
-        CHECK(result.size() == 2 && reader.elements().size() == 1);
-        const auto& info = reader.elements()[0];
-        CHECK(info.channels == 16 && info.loudspeaker_layout == 15u && info.expanded_loudspeaker_layout == 8u);
-        for (const auto& f : result) {
-            const auto& planes = element(f, 20).planes;
-            CHECK(planes.size() == 16);
-            for (unsigned k = 0; k < 16; ++k) {
-                CHECK(planes[k].id == iamf_signal_id(20, k));
-                check_impulse_plane(planes[k], coded[k], f.unit);
+        CHECK(e.channels == count && e.layers == 1 && e.loudspeaker_layout == 15u && e.layer_layouts == std::vector{15u} &&
+              e.expanded_loudspeaker_layout == layout.expanded);
+        for (const std::size_t chunk : {std::size_t(0), std::size_t(1000000)}) {
+            IamfReader reader;
+            const auto result = decode(reader, bytes, chunk);
+            CHECK(result.size() == 2 && reader.elements().size() == 1);
+            const auto& info = reader.elements()[0];
+            CHECK(info.channels == count && info.loudspeaker_layout == 15u &&
+                  info.expanded_loudspeaker_layout == layout.expanded);
+            for (const auto& f : result) {
+                const auto& planes = element(f, 20).planes;
+                CHECK(planes.size() == count && f.scene && !f.binding_error);
+                const auto& data = f.scene->data();
+                CHECK(data.elements.size() == 1 && data.elements[0].id == iamf_element_id(20, 0) && data.planes.size() == count);
+                const auto& bed = std::get<DirectSpeakers>(data.elements[0].content);
+                CHECK(bed.layout.size() == count && bed.signals.size() == count);
+                for (unsigned k = 0; k < count; ++k) {
+                    CHECK(planes[k].id == iamf_signal_id(20, k) && bed.signals[k] == planes[k].id);
+                    CHECK(bed.layout[k].role == layout.roles[k] && !bed.layout[k].position);
+                    check_impulse_plane(planes[k], layout.coded[k], f.unit);
+                    const auto* signal = f.scene->plane(bed.signals[k]);
+                    CHECK(signal && signal->samples == planes[k].samples);
+                }
+                CHECK(bed.iamf_gains.size() == 1 && bed.iamf_gains[0].size() == 1 &&
+                      bed.iamf_gains[0][0].gain_db.start == -6);
             }
-            CHECK(f.scene && !f.binding_error);
-            const auto& data = f.scene->data();
-            CHECK(data.elements.size() == 1 && data.elements[0].id == iamf_element_id(20, 0) && data.planes.size() == 16);
-            const auto& bed = std::get<DirectSpeakers>(data.elements[0].content);
-            CHECK(bed.layout.size() == 16 && bed.signals.size() == 16);
-            for (unsigned k = 0; k < 16; ++k)
-                CHECK(bed.layout[k].role == roles[k] && !bed.layout[k].position && bed.signals[k] == iamf_signal_id(20, k));
-            CHECK(bed.iamf_gains.size() == 1 && bed.iamf_gains[0].size() == 1 &&
-                  bed.iamf_gains[0][0].gain_db.start == -6);
         }
     }
-    // Subset layouts: the PCM in libiamf's order, no named bed.
-    struct Subset {
-        unsigned expanded, substreams, coupled;
-        std::vector<unsigned> coded;
-    };
-    for (const auto& s : std::vector<Subset>{{0, 1, 0, {0}},           // LFE
-                                             {1, 1, 1, {0, 1}},        // Stereo-S
-                                             {7, 2, 1, {0, 1, 2}},     // 3.0ch
-                                             {12, 3, 3, {0, 1, 4, 5, 2, 3}}}) { // Top-6ch
-        const auto result = decode(expanded_layout_stream(s.expanded, s.substreams, s.coupled));
-        CHECK(result.size() == 2);
-        for (const auto& f : result) {
-            const auto& planes = element(f, 20).planes;
-            CHECK(planes.size() == s.coded.size());
-            for (unsigned k = 0; k < planes.size(); ++k) check_impulse_plane(planes[k], s.coded[k], f.unit);
-            CHECK(!f.scene && f.binding_error && f.binding_error->status == IamfStatus::unsupported &&
-                  f.binding_error->message ==
-                      "expanded loudspeaker layout " + std::to_string(s.expanded) +
-                          " has no named loudspeakers in the scene model");
-        }
+    // Top-6ch still delivers PCM in libiamf's order without a scene.
+    const auto top_six = decode(expanded_layout_stream(12, 3, 3));
+    CHECK(top_six.size() == 2);
+    for (const auto& f : top_six) {
+        const auto& planes = element(f, 20).planes;
+        constexpr unsigned coded[]{0, 1, 4, 5, 2, 3};
+        CHECK(planes.size() == std::size(coded));
+        for (unsigned k = 0; k < planes.size(); ++k) check_impulse_plane(planes[k], coded[k], f.unit);
+        CHECK(!f.scene && f.binding_error && f.binding_error->status == IamfStatus::unsupported &&
+              f.binding_error->element_id == 20);
     }
     // Nine streams, seven coupled: the other splits adding up to 16 either
     // pair FC with LFE1, split a required pair or claim more pairs than streams.

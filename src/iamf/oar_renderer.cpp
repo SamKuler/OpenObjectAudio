@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/oar_renderer.hpp"
 
+#include "channel_layout.hpp"
 #include "obu.hpp"
 #include "../iamf_curve.hpp"
 #include "../renderers/head_trajectory.hpp"
 
-extern "C" {
-#include <oar.h>
-}
 #include <absl/base/log_severity.h>
 #include <absl/log/globals.h>
 
@@ -83,18 +81,6 @@ Layout layout(OarTarget target) {
     return {ck_oar_layout_none, {}};
 }
 
-// IAMF loudspeaker_layout codes 0..8 (IAMF v2.0.0 section 3.6.2), and code
-// 15 with expanded code 8 (9.1.6), and their OAR inputs. libiamf delivers
-// 9.1.6 in liboar's 9.1.6 channel order.
-std::optional<oar_layout_t> input_layout(std::uint32_t code, std::optional<std::uint32_t> expanded) {
-    constexpr oar_layout_t layouts[]{ck_oar_layout_mono, ck_oar_layout_stereo, ck_oar_layout_51,
-                                     ck_oar_layout_512,  ck_oar_layout_514,    ck_oar_layout_71,
-                                     ck_oar_layout_712,  ck_oar_layout_714,    ck_oar_layout_312};
-    if (code < std::size(layouts)) return layouts[code];
-    if (code == 15 && expanded == 8u) return ck_oar_layout_916;
-    return std::nullopt;
-}
-
 animation_type_t animation(IamfAnimation value) {
     return value == IamfAnimation::linear ? ck_animation_type_linear : ck_animation_type_step;
 }
@@ -141,7 +127,7 @@ double value_at(const IamfSubblock& s, const IamfAnimatedValue& v, std::int64_t 
 } // namespace
 
 bool iamf_detail::oar_accepts_channel_layout(const IamfElementDescriptor& e) {
-    return e.loudspeaker_layout && input_layout(*e.loudspeaker_layout, e.expanded_loudspeaker_layout).has_value();
+    return channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout) != nullptr;
 }
 
 struct OarRenderer::State {
@@ -206,12 +192,12 @@ struct OarRenderer::State {
                     return fail(OarStatus::unsupported, "scene element channel count", 0, e.id);
                 ec.sbc.order = static_cast<oar_hoa_t>(order);
             } else {
-                const auto in = e.loudspeaker_layout
-                                    ? input_layout(*e.loudspeaker_layout, e.expanded_loudspeaker_layout)
-                                    : std::nullopt;
+                const auto* in = iamf_detail::channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout);
                 if (!in) return fail(OarStatus::unsupported, "channel element layout", 0, e.id);
+                if (e.channels != in->roles.size())
+                    return fail(OarStatus::invalid_argument, "channel count differs from the layout", 0, e.id);
                 ec.type = ck_channel_based;
-                ec.cbc.layout = *in;
+                ec.cbc.layout = in->oar;
             }
             ec.parameters.flags = def_parameter_set_flag_iamf_element_rendering_config;
             ec.parameters.element_rendering_config.headphones_rendering_mode =

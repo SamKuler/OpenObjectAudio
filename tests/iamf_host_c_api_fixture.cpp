@@ -2,8 +2,8 @@
 // Writes the inputs of the IAMF catalogue and MP4 C API tests: the two-presentation
 // IA sequence raw and as IAMF tracks of a plain and a fragmented MP4 file, a
 // track of two sample entries, a scalable channel element, a sequence whose
-// presentations use codecs, rates and layers the reader refuses, and a 9.1.6
-// element of expanded loudspeaker layout 8 with one impulse per channel.
+// presentations use codecs, rates and layers the reader refuses, and 9.1.6
+// and Top-4 elements with one impulse per channel.
 #include "fixtures/iamf_mp4.hpp"
 #include "fixtures/iamf_scalable.hpp"
 
@@ -58,6 +58,7 @@ int main(int argc, char** argv) {
         write(dir / "entries.mp4", mp4::write(sequence, {.then = {mp4::presentations(-6 * 256)}, .roll = -2}));
         // Stereo, 3.1.2, 5.1.2 and 7.1.4 layers of one element.
         write(dir / "scalable.iamf", iamf_scalable::chain({}).bytes);
+        write(dir / "expanded-top4.iamf", iamf_fixture::expanded_layout_stream(6, 2, 2));
         write(dir / "expanded916.iamf", iamf_fixture::expanded_layout_stream(8, 9, 7));
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
