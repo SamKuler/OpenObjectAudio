@@ -50,7 +50,7 @@ CODES = {
 }
 
 
-def config(cicp, *, preroll=False, sequence=None, shifts=()):
+def config(cicp, *, preroll=False, sequence=None, shifts=(), extensions=''):
     # LC Level 1–3, 48 kHz, 1024 samples. One channel group inherits the
     # reference layout. No extra tools, element lengths or config extensions.
     group = len(LAYOUTS[cicp]) - 1
@@ -68,7 +68,8 @@ def config(cicp, *, preroll=False, sequence=None, shifts=()):
             header += '01' '0000' '00' + shift + '0'
         else:
             header += '00' '0000' if kind == 'S' else '10'
-    return align(prefix + header + '0')
+    # extensions holds an encoded mpegh3daConfigExtension() after its flag.
+    return align(prefix + header + ('1' + extensions if extensions else '0'))
 
 
 def bins(cicp):

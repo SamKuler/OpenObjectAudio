@@ -453,6 +453,50 @@ Error read_scene(BitReader bits, bool main_stream, MpeghScene& scene, std::span<
     return {};
 }
 
+// downmixConfig() of configuration extension 1, as parsed by both open
+// MPEG-H decoders (libmpegh f7ff0ac and Fraunhofer mpeghdec 4448b69).
+// Matrices stay coded here. They are decoded against the input and
+// output geometry once a target layout has been chosen.
+Error read_downmix(BitReader bits, MpeghDownmixConfig& config) {
+    if (!read(bits, 2, config.type)) return "truncated MPEG-H downmix configuration";
+    if (config.type == 3) return "reserved MPEG-H downmix configuration type";
+    if (config.type != 1) {
+        if (!flag(bits, config.passive) || (!config.passive && !read(bits, 3, config.phase_align)) ||
+            !flag(bits, config.immersive))
+            return "truncated MPEG-H downmix rules";
+    }
+    if (config.type != 0) {
+        unsigned count;
+        if (!read(bits, 5, count)) return "truncated MPEG-H downmix ID count";
+        config.targets.reserve(count);
+        for (unsigned i = 0; i < count; ++i) {
+            auto& target = config.targets.emplace_back();
+            if (!read(bits, 7, target.id) || !read(bits, 2, target.type) || !read(bits, 6, target.cicp))
+                return "truncated MPEG-H downmix ID";
+            if (target.type > 1) return "reserved MPEG-H downmix type";
+            if (target.type == 0) continue;
+            std::uint64_t matrices;
+            if (!escaped_value(bits, {1, 3, 0}, matrices)) return "truncated MPEG-H downmix matrix count";
+            for (std::uint64_t m = 0; m <= matrices; ++m) {
+                auto& matrix = target.matrices.emplace_back();
+                std::uint64_t groups, length;
+                if (!escaped_value(bits, {1, 4, 4}, groups)) return "truncated MPEG-H downmix group count";
+                for (std::uint64_t g = 0; g <= groups; ++g) {
+                    unsigned id;
+                    if (!read(bits, 5, id)) return "truncated MPEG-H downmix group ID";
+                    matrix.groups.push_back(id);
+                }
+                if (!escaped_value(bits, {8, 8, 12}, length)) return "truncated MPEG-H downmix matrix length";
+                matrix.bit_offset = bits.position();
+                matrix.bits = static_cast<std::size_t>(length);
+                if (!bits.skip(matrix.bits)) return "truncated MPEG-H downmix matrix";
+            }
+        }
+    }
+    if (bits.remaining_bits() >= 8) return "trailing MPEG-H downmix configuration data";
+    return {};
+}
+
 bool low_complexity(const MpeghConfig& config) noexcept {
     // Baseline is a subset of LC.
     return config.profile_level >= 11 && config.profile_level <= 20;
@@ -508,6 +552,15 @@ Error read_config(BitReader bits, bool main_stream, MpeghEvent& event, std::vect
                 if (!error.empty()) return error;
                 if (low_complexity(config) && !config.element_lengths && !event.scene->switch_groups.empty())
                     return "MPEG-H LC embedded switch groups require element lengths";
+            } else if (id == 1) {
+                if (config.downmix) return "duplicate MPEG-H downmix config extension";
+                (void)payload.limit(length);
+                if (const auto error = read_downmix(payload, config.downmix.emplace()); !error.empty())
+                    return error;
+                for (const auto& target : config.downmix->targets)
+                    for (const auto& matrix : target.matrices)
+                        for (const auto group : matrix.groups)
+                            if (group >= config.groups.size()) return "invalid MPEG-H downmix signal group";
             }
             config.config_extensions.push_back(static_cast<unsigned>(id));
         }

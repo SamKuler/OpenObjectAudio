@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fd.hpp"
 
+#include "downmix.hpp"
+
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
 #include <ooa_mpegh_hoa_nodes.hpp>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <numeric>
 
 namespace ooa::mpegh {
@@ -106,8 +109,13 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         roles.push_back(role);
     }
     const bool preroll = !c.element_extensions.empty() && c.element_extensions.front() == 3;
+    // A bed may carry downmix instructions that the decoder only needs
+    // when a target layout was requested. Repeats were rejected on parsing.
+    const auto known_extension = [&](unsigned id) {
+        return (id == 3 && mae_ && event.scene) || (id == 1 && mode_ == Mode::bed);
+    };
     if ((mode_ == Mode::stereo && (c.reference_layout.cicp != 2 || !c.plain_channel_pair)) ||
-        (!c.config_extensions.empty() && !(mae_ && event.scene && c.config_extensions.size() == 1)) ||
+        !std::ranges::all_of(c.config_extensions, known_extension) ||
         c.object_metadata.size() != unsigned(objects) ||
         c.hoa_metadata.size() != unsigned(hoa) ||
         c.element_extensions.size() != unsigned(preroll) + unsigned(objects) + unsigned(hoa) + c.fill_elements.size())
@@ -175,19 +183,68 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         if (mode_ == Mode::hoa_first_order && hoa_->order() != 1)
             return "unsupported MPEG-H HOA order for first-order reader";
     }
+    if (downmix_layout_) {
+        if (auto error = set_downmix(bytes, c, indices, roles); !error.empty()) return error;
+    }
     core_.emplace(std::move(plan), c.element_lengths, std::move(trailing_fills));
     indices_ = std::move(indices);
     speakers_ = std::move(roles);
     const auto& layout = objects ? source : c.reference_layout;
-    layout_ = has_bed ? layout.cicp.value_or(0) : 0;
+    layout_ = downmix_layout_ ? *downmix_layout_ : has_bed ? layout.cicp.value_or(0) : 0;
     profile_level_ = c.profile_level;
     if (mae_ && event.scene) {
         if (auto error = interaction_.emplace().configure(profile_level_, channels(),
                 static_cast<unsigned>(speakers_.size()), *event.scene, *mae_); !error.empty())
             return error;
     }
-    samples_.resize(1024 * channels());
+    samples_.resize(1024 * (hoa ? channels() : signal_count));
+    mixed_.resize(downmix_layout_ ? 1024 * channels() : 0);
     config_.assign(bytes.begin(), bytes.end());
+    return {};
+}
+
+// One channel group as 5.1 in any speaker order, rendered to CICP 2 by
+// the matrix of downmixConfig() that names that target. OOA executes only
+// passive matrices without equalizers. They act on every sample as plain
+// gains, so the PCM keeps the core clock and gains no filterbank delay.
+std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::vector<std::uint32_t>& indices,
+                                        std::vector<SpeakerRole>& roles) {
+    if (mode_ != Mode::bed)
+        return "unsupported MPEG-H downmix for this programme";
+    if (mae_) return "unsupported MPEG-H downmix with interaction";
+    constexpr std::array<unsigned, 6> five_one{0, 1, 2, 3, 4, 5};
+    if (*downmix_layout_ != 2 || !std::ranges::is_permutation(indices, five_one))
+        return "unsupported MPEG-H downmix layout pair";
+    if (!c.downmix) return "unsupported MPEG-H downmix without downmix configuration";
+    const auto& config = *c.downmix;
+    if (config.type == 0) return "unsupported MPEG-H rule-based downmix";
+    // Fraunhofer's decoder ignores coded matrices in immersive mode. A
+    // missing passive flag (type 1) or a clear one selects its adaptive
+    // equalization, which a static gain matrix does not reproduce.
+    if (config.type == 2 && config.immersive) return "unsupported MPEG-H immersive downmix";
+    if (config.type == 1 || !config.passive) return "unsupported MPEG-H active downmix";
+    const MpeghDownmixTarget* target = nullptr;
+    for (const auto& t : config.targets) {
+        if (t.cicp != *downmix_layout_) continue;
+        if (target) return "unsupported ambiguous MPEG-H downmix target layout";
+        target = &t;
+    }
+    if (!target) return "unsupported MPEG-H downmix target layout";
+    if (target->type == 0) return "unsupported MPEG-H rule-based downmix";
+    // Bed mode has a single channel group. The parser has already checked
+    // each matrix's nonempty group list against that group.
+    if (target->matrices.size() != 1) return "unsupported ambiguous MPEG-H downmix matrix";
+    const auto& matrix = target->matrices.front();
+    std::array<DownmixSpeaker, five_one.size()> inputs;
+    std::ranges::transform(indices, inputs.begin(), [](auto index) { return *downmix_speaker(index); });
+    const std::array outputs{*downmix_speaker(0), *downmix_speaker(1)};
+    const auto range = BitReader::from_range({bytes, matrix.bit_offset, matrix.bits});
+    if (!range) return "truncated MPEG-H downmix matrix";
+    if (auto error = decode_downmix_matrix(*range, inputs, outputs, gains_); !error.empty()) return error;
+    downmix_id_ = target->id;
+    sources_ = indices;
+    indices = {0, 1};
+    roles = {SpeakerRole::front_left, SpeakerRole::front_right};
     return {};
 }
 
@@ -290,9 +347,23 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     // User gains affect the next complete outer AU, never the spectral
     // overlap or object history carried into subsequent selections.
     if (interaction_) interaction_->apply(samples_);
+    std::span<float> pcm = samples_;
+    if (!gains_.empty()) {
+        const auto inputs = sources_.size(), outputs = std::size_t{channels()};
+        for (std::size_t n = 0; n < 1024; ++n) {
+            const auto* x = &samples_[n * inputs];
+            auto* y = &mixed_[n * outputs];
+            for (std::size_t o = 0; o < outputs; ++o) {
+                float sum = 0;
+                for (std::size_t i = 0; i < inputs; ++i) sum += x[i] * gains_[i * outputs + o];
+                y[o] = sum;
+            }
+        }
+        pcm = mixed_;
+    }
     started_ = true;
     const auto& t = *event.timing;
-    return {{}, true, event.independent, std::span(samples_).subspan(t.first_sample * channels(), t.samples * channels()),
+    return {{}, true, event.independent, pcm.subspan(t.first_sample * channels(), t.samples * channels()),
             unsigned(event.preroll.has_value()), t.first_sample, t.frame_samples - t.first_sample - t.samples};
 }
 
@@ -317,6 +388,10 @@ void FdDecoder::reset() noexcept {
         indices_.clear();
         speakers_.clear();
         layout_ = 0;
+        downmix_id_.reset();
+        sources_.clear();
+        gains_.clear();
+        mixed_.clear();
     }
     label_ = 0;
     started_ = false;

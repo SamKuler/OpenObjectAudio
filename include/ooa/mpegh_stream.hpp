@@ -46,6 +46,25 @@ struct MpeghMetadataElement {
 
 using MpeghObjectMetadata = MpeghMetadataElement;
 
+// One coded DownmixMatrix() and the signal groups it applies to. The bits
+// start at bit_offset within the configuration payload.
+struct MpeghDownmixMatrix {
+    std::vector<unsigned> groups{};
+    std::size_t bit_offset{}, bits{};
+};
+
+struct MpeghDownmixTarget {
+    unsigned id{}, type{}, cicp{}; // Type 0 leaves the matrix to the decoder's rules.
+    std::vector<MpeghDownmixMatrix> matrices{};
+};
+
+// Configuration extension 1. Each target names a CICP output layout.
+struct MpeghDownmixConfig {
+    unsigned type{}, phase_align{};
+    bool passive{}, immersive{};
+    std::vector<MpeghDownmixTarget> targets{}; // Coded order.
+};
+
 struct MpeghConfig {
     unsigned profile_level{}, sample_rate{}, frame_length_index{}, elements{};
     bool receiver_delay_compensation{};
@@ -57,6 +76,7 @@ struct MpeghConfig {
     std::vector<MpeghChannelElement> channel_elements{}; // Coded order, excluding extensions.
     std::vector<MpeghMetadataElement> object_metadata{}, hoa_metadata{};
     std::vector<MpeghMetadataElement> fill_elements{}; // ID_EXT_ELE_FILL, payload ignored.
+    std::optional<MpeghDownmixConfig> downmix{};
 };
 
 struct MpeghGroup {
