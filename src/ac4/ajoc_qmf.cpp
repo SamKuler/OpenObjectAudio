@@ -114,8 +114,9 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
                     output[position * objects + o] = pcm_sample(pcm[n], PcmOverflow::filter);
             }
         };
-        // Part 2 §§5.7.2.1–3, 6.2.3.4. The decoder puts the optional
-        // LFE last in analysis order. Both dynamic-only outputs put it first.
+        // §5.7.2.3 inserts LFE after any reconstructed L/R/C in Q′out.
+        // The host uses §6.2.3.4 OAMD order instead: take LFE straight
+        // from the final analysis plane to slot 0 and preserve Qout rows.
         if (lfe) synthesize(0, downmix_.back());
         // §§4.8.3.9, 4.8.7. Direct objects and adaptive Core
         // share the Full clock and bypass all matrix processing.

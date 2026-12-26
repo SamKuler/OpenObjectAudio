@@ -141,6 +141,7 @@ AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_adaptive_core": 73,
     "ac4_direct_qmf": 75,
     "ac4_ajoc_group_timing": 83,
+    "ac4_ajoc_slots": 109,
 }
 CONFIG_FEATURES = {
     "core": ("truehd_decode", "truehd_segments", "dts_uhd_objects", "dts_uhd_sync"),

@@ -15,7 +15,7 @@ from ac4_host import protected
 from ac4_precision import move
 from ac4_rate_cli import LENGTHS, TICKS, filtered_at
 from ac4_surround_cli import SPEAKERS
-from fixtures.ac4_adaptive import program as adaptive_program, timing
+from fixtures.ac4_adaptive import assigned_packet, bed_mask, program as adaptive_program, timing
 from fixtures.ac4_group_timing import group, packet
 from fixtures.ac4_hfr import RATES, fragment
 from fixtures.ac4_wet import matrix, wet_program
@@ -171,6 +171,35 @@ class HighRateAjoc(AjocFile):
                                      [(j, last, 512) for j in range(len(xs)+1)])
                     self.assertEqual([u.x for u in updates[1:]], [(x+shift)/62 for x in xs])
                     self.assertEqual([u.sample_offset for u in blocks[3].object_updates], [final]*(len(xs)+1))
+
+    def test_assignment_inside_audio_frame(self):
+        if not library.capabilities().get('ac4_ajoc_slots'):
+            self.skipTest('requires adaptive Core assignments')
+        # A replacement fragment signals Ls/Rs instead of L/R while
+        # preserving the number of static signals, LFE and payload cuts.
+        def parts(seq, mask):
+            assignment = bed_mask(mask)
+            unit = assigned_packet(2, True, seq, assignment, 2, index=3)
+            return fragment(unit, 11, 4, 4*seq, dmx_assignment_bits=sum(n for _, n in assignment))
+
+        first, second, surround = parts(0, 1), parts(1, 1), parts(1, 8)
+        with library.ac4_reader(ajoc='adaptive_core', bind_slots=True, hfr=True) as reader:
+            for part in first + second[:2]:
+                self.assertEqual(reader.push(part), (len(part), None))
+            with self.assertRaises(ooa.Error) as failure:
+                reader.push(surround[2])
+            d = failure.exception.diagnostic
+            self.assertEqual((failure.exception.status_name, d['access_unit'], d['byte']),
+                             ('corrupt', 4, sum(map(len, first))))
+            with self.assertRaises(ooa.Error) as retry:
+                reader.finish()
+            self.assertEqual(retry.exception.diagnostic, d)
+            reader.reset()
+            blocks = list(reader.decode(first + second))
+            self.assertEqual([b.frames for b in blocks], [1601, 1602])
+            for b in blocks:
+                self.assertEqual([s.bed_role for s in b.slots], [3, 0, 1])
+                self.assertTrue(all(any(b.pcm[i::3]) for i in range(3)))
 
     def test_splice_with_pending_wet_output(self):
         # Repeated splices close segments while old QMF output is still queued.

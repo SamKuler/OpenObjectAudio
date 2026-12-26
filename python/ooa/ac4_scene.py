@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""OOA loudspeaker rendering of bound AC-4 room points on a serial worker."""
+"""OOA loudspeaker rendering of AC-4 beds, ISF and room points on a serial worker."""
 from __future__ import annotations
 
 from array import array
 from collections import deque
 from contextlib import ExitStack, closing, nullcontext
 import ctypes as C
-from dataclasses import dataclass, replace
+from dataclasses import astuple, dataclass, replace
 from itertools import chain, groupby
 from typing import Iterable, Iterator
 
 from . import CapabilityError, Error, FEATURES, OK, unsigned
 from .ac4 import Ac4Block, Ac4Interval, Anchor, ObjectUpdate, Width, Zone
 from .render import LAYOUTS, RenderedBlock, Renderer
-from .scene import AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, Update
+from .scene import ELEMENT_KINDS, AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, SlotStruct, Update
+
+_DYNAMIC = ELEMENT_KINDS.index("oamd_dynamic")
 
 
 class _Screen(C.Structure):
@@ -36,12 +38,27 @@ class Ac4Screen:
             raise ValueError("AC-4 screen must have positive dimensions and fit in the room")
 
 
-def _zone_targets(library, layout: str, block: Ac4Block, screen: _Screen | None):
+def _static_routes(library, layout: str, block: Ac4Block, speakers) -> dict[int, tuple[float, ...]]:
+    if not block.slots:
+        return {0: tuple(float(s.name == "lfe") for s in speakers)} if block.lfe_first else {}
+    index, channels = LAYOUTS[layout]
+    slots = (SlotStruct * len(block.slots))(*(SlotStruct(*astuple(s)) for s in block.slots))
+    gains = (C.c_double * channels)()
+    routes = {}
+    for i, slot in enumerate(block.slots):
+        if slot.kind == _DYNAMIC:
+            continue
+        status = library.call("ac4_slot_gains", index, slots, len(slots), i, gains, channels)
+        if status != OK:
+            raise Error("ac4_slot_gains", status)
+        routes[i] = tuple(gains)
+    return routes
+
+
+def _zone_targets(library, layout: str, updates, screen: _Screen | None):
     index, channels = LAYOUTS[layout]
     gains = (C.c_double * channels)()
-    for u in block.object_updates:
-        if block.lfe_first and u.signal_index == 0:
-            continue
+    for u in updates:
         point = ObjectUpdate(u.signal_index, u.sample_offset, u.ramp_samples, u.active,
                              u.gain, u.priority, u.x, u.y, u.z)
         zone = Zone(u.zone_mask, u.elevation, u.snap)
@@ -67,13 +84,11 @@ def _zone_targets(library, layout: str, block: Ac4Block, screen: _Screen | None)
         yield tuple(array("f", gains))
 
 
-def _point_targets(panner: Renderer, block: Ac4Block, origin: int) -> tuple[tuple[float, ...], ...]:
+def _point_targets(panner: Renderer, block: Ac4Block, origin: int, updates) -> tuple[tuple[float, ...], ...]:
     # Render one unit sample per target on a separate clock. Each output
     # column is the full speaker-gain vector for that update, in bus order.
     motions = []
-    for u in block.object_updates:
-        if block.lfe_first and u.signal_index == 0:
-            continue
+    for u in updates:
         if u.active and (u.zone_mask or not u.elevation or u.snap):
             raise CapabilityError("ac4_oamd_zones")
         # TS 103 190-2 §6.3.9.8.4: left to right, front to back, signed height.
@@ -114,18 +129,24 @@ _UPPER_LABELS = {
 
 def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: int) -> SceneFrame:
     at = block.start_sample + begin
-    ids, planes, elements = [], [], []
+    planes, elements = {}, []
     n = block.channels
     for index, ramp in ramps.items():
-        signal = index + 1
-        ids.append(signal)
-        planes.append(block.pcm[begin*n + index:end*n:n])
         # Use the native DirectSpeakers gain interpolator for every route.
         for ch, speaker in enumerate(speakers):
             last = ramp.target[ch]
             first = ramp.start[ch] if at < ramp.end else last
             if not first and not last:
                 continue
+            # ISF rows have fixed polarity until a splice. ADM gains are
+            # nonnegative, so all negative sends share one inverted plane.
+            invert = first < 0 or last < 0
+            signal = index + 1 + (n if invert else 0)
+            if signal not in planes:
+                source = block.pcm[begin*n + index:end*n:n]
+                planes[signal] = array("f", (-x for x in source)) if invert else source
+            if invert:
+                first, last = -first, -last
             envelope = (GainRamp(ramp.begin, ramp.end, ramp.begin, ramp.end, first)
                         if first != last else None)
             if speaker.name == "lfe":
@@ -136,9 +157,9 @@ def _scene(block: Ac4Block, speakers, ramps: dict[int, _Ramp], begin: int, end: 
                 labels = _UPPER_LABELS.get(speaker.name, (f"{layer}{position[0]:+04.0f}",))
             route = AdmDirectSpeaker(signal, *position, last, (None, None), (None, None),
                                      (None, None), None, None, None, labels, gain_ramp=envelope)
-            elements.append(Element(signal + ch*n, "adm_direct_speaker", (signal,), (), route))
+            elements.append(Element(index + 1 + ch*n, "adm_direct_speaker", (signal,), (), route))
     return SceneFrame(block.epoch, block.sample_rate, at, end - begin, (0, end - begin),
-                      tuple(ids), tuple(planes), tuple(elements))
+                      tuple(planes), tuple(planes.values()), tuple(elements))
 
 
 def _object_windows(blocks: Iterable[Ac4Block], advance: int) -> Iterator[Ac4Block]:
@@ -157,6 +178,8 @@ def _object_windows(blocks: Iterable[Ac4Block], advance: int) -> Iterator[Ac4Blo
             if block.sequence_counter != 0:
                 if block.presentation_id != previous.presentation_id:
                     raise ValueError("render each AC-4 presentation in a separate iterator")
+                if block.slots != previous.slots:
+                    raise ValueError("an AC-4 signal assignment change requires a splice")
                 if advance:
                     # Offsets are still on the coded clock, relative to the
                     # earlier block. Events at the cut stay in the next block.
@@ -180,6 +203,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
     object mode with ajoc="objects", "wet", "adaptive" or "adaptive_core".
+    For A-JOC, bind_slots=True selects native bed and ISF routing for the
+    chosen output signals. ISF requires the corresponding matrix.
     Enable bind_divergence on the reader for horizontal divergence and
     speaker zones, or bind_width for extent as well. With bind_anchors,
     screen placement precedes panning and disables snap for screen-anchored
@@ -219,13 +244,15 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
                 raise CapabilityError("ac4_oamd_width")
             if not divergence and any(u.divergence for u in block.object_updates):
                 raise CapabilityError("ac4_oamd_divergence")
-            if block.sequence_counter == 0:
+            if block is first or block.sequence_counter == 0:
                 ramps.clear()
+                routes = _static_routes(library, layout, block, renderer.speakers)
             planes = tuple(array("f") for _ in renderer.speakers)
+            dynamic = (u for u in block.object_updates if u.signal_index not in routes)
             if panner is None:
-                points = _zone_targets(library, layout, block, playback_screen)
+                points = _zone_targets(library, layout, dynamic, playback_screen)
             else:
-                targets = _point_targets(panner, block, origin)
+                targets = _point_targets(panner, block, origin, dynamic)
                 origin += len(targets)
                 points = iter(targets)
 
@@ -243,8 +270,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
                     append(begin, at)
                 t = block.start_sample + at
                 for u in group:
-                    if block.lfe_first and u.signal_index == 0:
-                        target = tuple(u.gain if u.active and s.name == "lfe" else 0.0 for s in renderer.speakers)
+                    if u.signal_index in routes:
+                        target = tuple(g * u.gain if u.active else 0.0 for g in routes[u.signal_index])
                     else:
                         target = next(points)
                     old = ramps.get(u.signal_index)

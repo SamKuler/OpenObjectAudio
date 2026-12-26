@@ -210,6 +210,129 @@ class Ac4Scene(unittest.TestCase):
         self.assertEqual([b.start_sample for b in spliced], [0, 2048, 4096, 6144])
         self.assertEqual([b.planes for b in spliced[2:]], [b.planes for b in original])
 
+    def test_assigned_bed_and_points(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_ajoc_slots') and caps['oamd_render']):
+            self.skipTest('requires adaptive Core assignments and native bed rendering')
+        from fixtures.ac4_adaptive import assigned_packet, bed_code, timing
+
+        # LFE, L (-6 dB), R (inactive), C, Ls, Rs, Tsl, Tsr and a point
+        # in the right front corner. The side pair matches only U±090.
+        fields = timing(9, (0, 1)) + [(2, 3), (0, 4), (20, 6), (0, 1), (2, 2)] + [(2, 3)]*5
+        fields += [(1, 2), (62, 6), (0, 6), (0, 5), (3, 2), (0, 1)]
+        units = [assigned_packet(8, True, i, bed_code(3), 7, dmx=md)
+                 for i, md in enumerate((fields, timing(0)))]
+        with library.ac4_reader(ajoc='adaptive_core', qin_order=True, bind_slots=True) as reader:
+            blocks = list(reader.decode(units))
+        for layout, height in (('5.1.2', 1), ('5.1.2-top-front', math.sqrt(.5))):
+            outputs = list(render_objects(library, blocks, layout=layout))
+            self.assertEqual(len(outputs), 2)
+            for b, out in zip(blocks, outputs):
+                for ch, source in enumerate((1, 8, 3, 0, 4, 5, 6, 7)):
+                    level = {0: 10**(-6/20), 6: height, 7: height}.get(ch, 1)
+                    for i, value in enumerate(b.pcm[source::9]):
+                        phase = min(1, max(0, (b.start_sample+i-8)/513))
+                        self.assertAlmostEqual(out.planes[ch][i], level * value * phase, delta=2e-8)
+
+    def test_assigned_splice_during_lookahead(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_ajoc_slots') and caps['oamd_render']):
+            self.skipTest('requires adaptive Core assignments and native bed rendering')
+        from fixtures.ac4_adaptive import assigned_packet, bed_list, timing
+
+        # The three-AU QMF queue still holds both L/R blocks when R/C
+        # arrives. The old gain ramps must end at the splice.
+        units = [assigned_packet(2, False, i, bed_list(2, *roles), 2, index=12,
+                                 dmx=timing(23, (0, 1)) + [(2, 3)]*2 if i == 0 else timing(0))
+                 for roles in ((0, 1), (1, 2)) for i in range(2)]
+        with library.ac4_reader(ajoc='adaptive_core', bind_slots=True) as reader:
+            blocks = list(reader.decode(units))
+        self.assertEqual([[s.bed_role for s in b.slots] for b in blocks], [[0, 1]]*2 + [[1, 2]]*2)
+        outputs = list(render_objects(library, blocks, layout='5.1', oamd_advance_samples=17))
+        self.assertEqual(len(outputs), 4)
+        for i, (block, out) in enumerate(zip(blocks, outputs)):
+            self.assertEqual(out.start_sample, 400*i)
+            for ch, plane in enumerate(out.planes):
+                source = ch - i//2
+                if source not in (0, 1):
+                    self.assertFalse(any(plane))
+                    continue
+                for t, sample in enumerate(block.pcm[source::2]):
+                    phase = min(1, max(0, (400*(i%2)+t-5)/513))
+                    self.assertAlmostEqual(plane[t], sample*phase, delta=2e-8)
+
+    def test_full_bed_and_wet_row_at_splice(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_ajoc_slots') and caps['oamd_render']):
+            self.skipTest('requires A-JOC assignments and native bed rendering')
+        from fixtures.ac4_adaptive import assigned_full, bed_list, timing
+
+        # Maximum Full width. Route the dedicated LFE, the second bed row
+        # at -6 dB and the final wet-only row at the top front left.
+        fields = timing(13, (1, 1)) + [(2, 3), (2, 2), (0, 4), (20, 6), (0, 1)] + [(2, 2)]*14
+        fields += [(1, 2), (0, 6), (0, 6), (31, 5), (3, 2), (0, 1)]
+        units = [assigned_full(17, True, i, bed_list(17, 0, role), 2, wet=True,
+                               umx=fields if i == 0 else timing(0))
+                 for role in (2, 4) for i in range(2)]
+        with library.ac4_reader(ajoc='adaptive', bind_slots=True) as reader:
+            blocks = list(reader.decode(units))
+        outputs = list(render_objects(library, blocks, layout='5.1.4'))
+        self.assertEqual(len(outputs), 4)
+        for i, (b, out) in enumerate(zip(blocks, outputs)):
+            routes = {3: (0, 1), (2 if i < 2 else 4): (2, 10**(-6/20)), 6: (17, 1)}
+            for ch, plane in enumerate(out.planes):
+                if ch not in routes:
+                    self.assertFalse(any(plane))
+                    continue
+                source, gain = routes[ch]
+                self.assertTrue(any(plane))
+                for t, x in enumerate(b.pcm[source::18]):
+                    phase = min(1, max(0, (2048*(i%2)+t-44)/513))
+                    self.assertAlmostEqual(plane[t], gain*x*phase, delta=2e-8)
+
+    def test_signed_isf_and_points(self):
+        caps = library.capabilities()
+        if not caps.get('ac4_ajoc_slots'):
+            self.skipTest('requires A-JOC assignments')
+        from fixtures.ac4_adaptive import assigned_full, assigned_packet, isf_config, timing
+
+        # SR3100, dedicated LFE and a dynamic front-right signal.
+        fields = timing(7, (0, 1)) + [(2, 3)]*5
+        fields += [(1, 2), (62, 6), (0, 6), (0, 5), (3, 2), (0, 1)]
+        for mode in ('adaptive_core', 'wet', 'adaptive'):
+            core = mode == 'adaptive_core'
+            unit = (assigned_packet(5, True, 0, isf_config(0), 4, dmx=fields) if core else
+                    assigned_full(5, True, 0, isf_config(0), 4, mode=mode, umx=fields))
+            with self.subTest(mode=mode):
+                with library.ac4_reader(ajoc=mode, bind_slots=True, qin_order=core) as reader:
+                    block, = reader.decode([unit])
+                self.check_signed_rows(block, caps['isf'])
+
+    def check_signed_rows(self, block, has_isf):
+        from array import array
+        # A missing matrix must fail before delivering the dynamic signal.
+        with self.assertRaises(ooa.Error) as failure:
+            next(render_objects(library, [block], layout='9.1.6' if has_isf else '2.0'))
+        self.assertEqual(failure.exception.status_name, 'unsupported')
+        if not has_isf:
+            return
+        # Measure the static rows at full gain, then null the two
+        # mirrored M2/M3 rows against twice the centre M1 row.
+        probes = [float(i == j) for i in range(6) for j in range(6)] + [0, -2, 1, 1, 0, 0]
+        block.pcm[600*6:607*6] = array('f', probes)
+        out, = render_objects(library, [block], layout='2.0')
+        left, right = (p[600:606] for p in out.planes)
+        self.assertEqual((left[0], right[0], left[5], right[5]), (0, 0, 0, 1))
+        self.assertGreater(left[2], 1)
+        self.assertLess(left[3], 0)
+        self.assertEqual(left[1:5], array('f', (right[1], right[3], right[2], right[4])))
+        self.assertGreater(left[4], 0)
+        for plane, row in zip(out.planes, (left, right)):
+            self.assertAlmostEqual(plane[606], 0, delta=2e-7)
+            for i, sample in enumerate(plane):
+                expected = sum(g*x for g, x in zip(row, block.pcm[6*i:6*i+6]))
+                self.assertAlmostEqual(sample, expected * min(1, max(0, (i-6)/513)), delta=2e-7)
+
     def test_live_program_buses(self):
         if not library.capabilities().get("ac4_playback"):
             self.skipTest("requires ABI 1.86 playback")

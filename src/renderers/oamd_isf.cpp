@@ -38,13 +38,6 @@ std::optional<Label> output_label(Role role) {
     }
 }
 
-std::optional<unsigned> row_index(OamdIsfSlot slot) {
-    if (slot.format >= detail::isf_rings.size()) return {};
-    const auto& counts = detail::isf_rings[slot.format];
-    const auto ring = static_cast<unsigned>(slot.ring);
-    if (ring >= counts.size() || slot.number == 0 || slot.number > counts[ring]) return {};
-    return std::accumulate(counts.begin(), counts.begin() + ring, slot.number - 1);
-}
 using IndexedLabels = std::vector<std::pair<std::size_t, Label>>;
 
 OamdRenderError read_matrices(std::span<const OamdIsfMatrixView> tables, const IndexedLabels& speakers,
@@ -72,7 +65,7 @@ OamdRenderError read_matrices(std::span<const OamdIsfMatrixView> tables, const I
         std::vector<std::size_t> source_rows(rows, rows);
         for (std::size_t src = 0; src < rows; ++src) {
             const auto& slot = table.inputs[src];
-            const auto i = row_index(slot);
+            const auto i = isf_row_index(slot);
             if (slot.format != format || !i || source_rows[*i] != rows) return Error::invalid_isf_matrix;
             source_rows[*i] = src;
         }
@@ -191,7 +184,7 @@ OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> t
 }
 
 const std::vector<float>* isf_row(const IsfMatrices& matrices, OamdIsfSlot slot) {
-    const auto row = row_index(slot);
+    const auto row = isf_row_index(slot);
     if (!row || matrices[slot.format].empty()) return nullptr;
     return &matrices[slot.format][*row];
 }

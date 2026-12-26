@@ -37,6 +37,9 @@ enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_s
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
 static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 109
+    if (api.abi_minor >= 109) return END_FIELD(ooa_ac4_block, slots);
+#endif
 #if OOA_ABI_MINOR >= 91
     if (api.abi_minor >= 91) return END_FIELD(ooa_ac4_block, object_anchors);
 #endif
@@ -102,6 +105,9 @@ static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* sa
 #endif
 #if OOA_ABI_MINOR >= 91
     if (api.abi_minor >= 91) CHECK(!b->object_anchors);
+#endif
+#if OOA_ABI_MINOR >= 109
+    if (api.abi_minor >= 109) CHECK(!b->slots);
 #endif
     CHECK(b->lookahead_access_units == 1 && b->input_dialnorm_dbfs == (au ? -24.25 : -23));
     CHECK(b->drc_present == !au && b->dialogue_present == !au && b->emdf_payloads == au);
@@ -2254,6 +2260,300 @@ static void direct_substreams(ooa_ac4_config config, unsigned asf) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 109
+static void slot_rows(void) {
+    /* Static gains are also usable by a host that supplies its own slots. */
+    const ooa_slot bed[] = {
+        {.kind = OOA_OAMD_BED, .bed_role = OOA_BED_LEFT},
+        {.kind = OOA_OAMD_DYNAMIC, .dynamic_ordinal = 0}
+    };
+    double row[6];
+    CHECK(api.written_size >= END_FIELD(ooa_api_v1, ac4_slot_gains) && api.ac4_slot_gains);
+    const ooa_status status = api.ac4_slot_gains(OOA_5_1, bed, 2, 0, row, 6);
+    if (!capability(OOA_CAP_OAMD_RENDER)) {
+        CHECK(status == OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(status == OOA_OK && row[0] == 1 && row[1] == 0);
+    CHECK(api.ac4_slot_gains(OOA_5_1, NULL, 2, 0, row, 6) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_slot_gains(OOA_5_1, bed, 2, 0, NULL, 6) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_slot_gains(OOA_5_1, bed, 2, 0, row, 5) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_slot_gains(OOA_5_1, bed, 2, 1, row, 6) == OOA_INVALID_ARGUMENT); /* Dynamic. */
+    CHECK(api.ac4_slot_gains(OOA_5_1, bed, 2, 2, row, 6) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_slot_gains(UINT32_MAX, bed, 2, 0, row, 6) == OOA_INVALID_ARGUMENT);
+    CHECK(api.ac4_slot_gains(OOA_BINAURAL, bed, 2, 0, row, 2) == OOA_UNSUPPORTED);
+
+    /* TS 103 448 table 6. Ls folds at 1/sqrt(2) only with both back
+       channels in this bed. Another bed's Rb cannot form that pair. */
+    ooa_slot surround[] = {
+        {.kind = OOA_OAMD_BED, .bed_role = OOA_BED_LEFT_SURROUND},
+        {.kind = OOA_OAMD_BED, .bed_role = OOA_BED_LEFT_BACK},
+        {.kind = OOA_OAMD_BED, .bed_role = OOA_BED_RIGHT_BACK}
+    };
+    CHECK(api.ac4_slot_gains(OOA_5_1, surround, 3, 0, row, 6) == OOA_OK);
+    CHECK(fabs(row[4] - sqrt(.5)) < 1e-12);
+    surround[2].bed_instance = 1;
+    CHECK(api.ac4_slot_gains(OOA_5_1, surround, 3, 0, row, 6) == OOA_OK && row[4] == 1);
+}
+
+static void check_slots(const ooa_ac4_block* b, int isf) {
+    /* Pseudocode 14a rotates 1 2 3 4 to 3 4 1 2. ac4_adaptive_core.plane
+       at sample 1500 of one AU, before applying the OAMD mute on track 3. */
+    static const double qin[] = {-0.013973428868, 0.007493180223, -0.000768091122,
+                                 -0.001170614967, -0.000964939652};
+    const unsigned first_fullband = isf ? 0 : 1;
+    CHECK(b->written_size >= END_FIELD(ooa_ac4_block, slots) && b->slots);
+    CHECK(b->presentation_id_present && b->presentation_id == (isf ? 7u : 0u));
+    CHECK(b->channel_mode == (isf ? OOA_AC4_OBJECT_SIGNALS : OOA_AC4_OBJECT_SIGNALS_LFE_FIRST));
+    CHECK(b->channels == (isf ? 4u : 5u) && b->frames == 2048 && b->pcm);
+    CHECK(b->object_update_count == b->channels && b->object_updates);
+    for (unsigned i = 0; i < b->channels; ++i) {
+        const ooa_slot* s = &b->slots[i];
+        const ooa_ac4_object_update* u = &b->object_updates[i];
+        CHECK(u->signal_index == i && u->sample_offset == 7 && u->active);
+        CHECK(u->gain == (i == first_fullband ? 0 : 1));
+        CHECK(fabs(b->pcm[1500 * b->channels + i] - qin[i + isf]) < 3e-9);
+        if (isf) {
+            CHECK(s->kind == OOA_OAMD_ISF && s->isf_format == 0);
+            CHECK(s->isf_ring == (i < 3 ? OOA_RING_MIDDLE : OOA_RING_UPPER));
+            CHECK(s->isf_number == (i < 3 ? i+1 : 1));
+        } else if (i < 3) {
+            const unsigned roles[] = {OOA_BED_LFE, OOA_BED_LEFT, OOA_BED_CENTRE};
+            CHECK(s->kind == OOA_OAMD_BED && s->bed_instance == 0 && s->bed_role == roles[i]);
+        } else {
+            CHECK(s->kind == OOA_OAMD_DYNAMIC && s->dynamic_ordinal == i - 3);
+            CHECK(u->x == (i+1) / 62. && u->y == 12. / 62.);
+        }
+    }
+    if (!capability(OOA_CAP_OAMD_RENDER)) return;
+    double row[8];
+    if (!isf) {
+        const unsigned channels[] = {3, 0, 2};
+        for (unsigned i = 0; i < 3; ++i) {
+            CHECK(api.ac4_slot_gains(OOA_5_1, b->slots, b->channels, i, row, 6) == OOA_OK);
+            for (unsigned j = 0; j < 6; ++j) CHECK(row[j] == (j == channels[i]));
+        }
+    } else {
+        /* TS 103 190-2 A.2.1, SR3100_to_5. The M2 row retains
+           negative sends. The LFE column inserted at index 3 is empty. */
+        const ooa_status status = api.ac4_slot_gains(OOA_5_1, b->slots, b->channels, 1, row, 6);
+        if (!capability(OOA_CAP_ISF)) {
+            CHECK(status == OOA_UNSUPPORTED);
+            return;
+        }
+        CHECK(status == OOA_OK && row[3] == 0);
+        CHECK(fabs(row[1] + .468291) < 1e-6 && fabs(row[4] - .887032) < 1e-6);
+        CHECK(api.ac4_slot_gains(OOA_5_1, b->slots, b->channels, 3, row, 6) == OOA_OK);
+        CHECK(row[2] == 0 && row[3] == 0 && fabs(row[5] - .375159) < 1e-6);
+        CHECK(api.ac4_slot_gains(OOA_5_1_2_TOP_FRONT, b->slots, b->channels, 3, row, 8) == OOA_UNSUPPORTED);
+    }
+}
+
+static void full_slots(ooa_ac4_config config) {
+    /* fixtures/ac4_adaptive.assigned_full, one AU per test.
+       A list of one (C) omits the count field. The dry matrix feeds
+       it from L. The wet matrix carries SR7.5.3.0 plus two points. */
+    static const uint8_t dry[] = {
+        0xac, 0x40, 0x00, 0x30, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x52, 0xe0,
+        0x01, 0x15, 0x00, 0x30, 0x40, 0x60, 0x04, 0x00, 0x00, 0x38, 0x01, 0x06,
+        0x10, 0x81, 0xce, 0x01, 0x0a, 0xad, 0x8c, 0x26, 0x10, 0xb2, 0xe8, 0x10,
+        0xd0, 0xd0, 0x42, 0x10, 0xdc, 0xc8, 0x14, 0x00, 0x7e, 0x1f, 0x3d, 0x48,
+        0x30, 0x80, 0x00, 0x20
+    };
+    static const uint8_t wet[] = {
+        0xac, 0x40, 0x00, 0x6a, 0x80, 0x07, 0x73, 0x30, 0x00, 0x02, 0x53, 0xe7,
+        0x93, 0x0a, 0x80, 0x18, 0x5a, 0x60, 0x04, 0x00, 0x00, 0xac, 0x04, 0x40,
+        0xf7, 0x80, 0x41, 0x84, 0x20, 0x73, 0x80, 0x42, 0xab, 0x63, 0x09, 0x84,
+        0x2c, 0xba, 0x04, 0x34, 0x34, 0x10, 0x84, 0x37, 0x32, 0x1f, 0xff, 0xff,
+        0xa0, 0xff, 0x70, 0xdc, 0xf8, 0x27, 0xe0, 0x3e, 0x81, 0xf8, 0x0f, 0xa0,
+        0x7e, 0x03, 0xe8, 0x1f, 0x80, 0xfa, 0x07, 0xe0, 0x3e, 0x81, 0xf8, 0x0f,
+        0xa0, 0x7e, 0x03, 0xe8, 0x1f, 0x34, 0x9c, 0x71, 0x14, 0x04, 0x91, 0x35,
+        0x24, 0xee, 0xa5, 0x2d, 0x6f, 0xfa, 0xf5, 0xeb, 0x15, 0x83, 0xd4, 0x83,
+        0x21, 0x12, 0x49, 0x24, 0x92, 0x49, 0x26, 0xf8, 0xa7, 0x9b, 0xa2, 0x9e,
+        0x00, 0x20
+    };
+    /* The adaptive Core and Full masks declare two bed signals each:
+       L/R in Core, Ls/Rs in Full. Full adds one dynamic difference row. */
+    static const uint8_t adaptive[] = {
+        0xac, 0x40, 0x00, 0x38, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x53, 0x08,
+        0x80, 0x1c, 0x21, 0x01, 0x05, 0x40, 0x0c, 0x12, 0x00, 0x64, 0x04, 0x00,
+        0x00, 0x40, 0x08, 0x81, 0xef, 0x04, 0x28, 0x42, 0x17, 0x5c, 0x02, 0x15,
+        0x5b, 0x1c, 0xe4, 0x05, 0x08, 0x83, 0xa0, 0x03, 0xf7, 0xdf, 0xff, 0xff,
+        0xac, 0xc4, 0x7f, 0xa9, 0x06, 0x42, 0x27, 0xc8, 0xa7, 0x80, 0x00, 0x20
+    };
+    /* Sample 1500 from direct QMF sums with X[0]=32 on LFE, L[1]=8
+       and R[2]=-4. Wet uses the three all-pass impulse responses of
+       ac4_ajoc_wet_cli.synthesized_pcm followed by seven scaled pairs. */
+    static const double dry_sample[] = {-0.001171758159};
+    static const double wet_sample[] = {
+        -0.013973428725, -0.000347954230, 0.000297727849, 0.000148500761,
+        -0.000087717587, -0.000072296400, -0.000175435173, -0.000144592801,
+        -0.000263152760, -0.000216889201, -0.000350870346, -0.000289185601,
+        -0.000438587933, -0.000361482002, -0.000526305519, -0.000433778402,
+        -0.000614023106, -0.000506074803
+    };
+    static const double adaptive_sample[] = {-0.013973428725, -0.001171758159, -0.000965881983, -0.000205876176};
+    static const struct {
+        uint32_t mode;
+        const uint8_t* data;
+        uint32_t size, channels;
+        const double* sample;
+    } cases[] = {
+        {OOA_AC4_AJOC_OBJECTS, dry, sizeof(dry), 1, dry_sample},
+        {OOA_AC4_AJOC_WET, wet, sizeof(wet), 18, wet_sample},
+        {OOA_AC4_AJOC_ADAPTIVE, adaptive, sizeof(adaptive), 4, adaptive_sample}
+    };
+    for (unsigned k = 0; k < sizeof(cases) / sizeof(*cases); ++k) {
+        ooa_ac4_block b = {.struct_size = sizeof(b)};
+        config.required_flags = cases[k].mode;
+        ooa_ac4_reader* r = create(config, OOA_OK);
+        push(r, cases[k].data, cases[k].size, &b, OOA_UNSUPPORTED, 0);
+        api.ac4_destroy(r);
+
+        config.required_flags |= OOA_AC4_AJOC_BIND_SLOTS;
+        r = create(config, OOA_OK);
+        b.struct_size = END_FIELD(ooa_ac4_block, object_anchors);
+        push(r, cases[k].data, cases[k].size, &b, OOA_ABI_MISMATCH, 0);
+        b.struct_size = sizeof(b);
+        push(r, cases[k].data, cases[k].size, &b, OOA_NEED_INPUT, cases[k].size);
+        CHECK(api.ac4_finish(r, &b) == OOA_OK && b.written_size >= END_FIELD(ooa_ac4_block, slots));
+        CHECK(b.slots && b.channels == cases[k].channels && b.pcm && b.frames == 2048);
+        CHECK(b.object_updates && b.object_update_count == b.channels);
+        const unsigned lfe = cases[k].mode != OOA_AC4_AJOC_OBJECTS;
+        CHECK(b.channel_mode == (lfe ? OOA_AC4_OBJECT_SIGNALS_LFE_FIRST : OOA_AC4_OBJECT_SIGNALS));
+        for (unsigned i = 0; i < b.channels; ++i) {
+            const ooa_ac4_object_update* u = &b.object_updates[i];
+            CHECK(u->signal_index == i && u->sample_offset == 53 && u->active && u->gain == (i != lfe));
+            CHECK(fabs(b.pcm[1500*b.channels + i] - cases[k].sample[i]) < 3e-9);
+        }
+        const ooa_slot* s = b.slots;
+        if (lfe) CHECK(s[0].kind == OOA_OAMD_BED && s[0].bed_role == OOA_BED_LFE);
+        if (cases[k].mode == OOA_AC4_AJOC_OBJECTS) {
+            CHECK(s[0].kind == OOA_OAMD_BED && s[0].bed_role == OOA_BED_CENTRE);
+        } else if (cases[k].mode == OOA_AC4_AJOC_WET) {
+            for (unsigned i = 1; i <= 15; ++i) {
+                CHECK(s[i].kind == OOA_OAMD_ISF && s[i].isf_format == 4);
+                CHECK(s[i].isf_ring == (i <= 7 ? OOA_RING_MIDDLE : i <= 12 ? OOA_RING_UPPER : OOA_RING_LOWER));
+                CHECK(s[i].isf_number == (i <= 7 ? i : i <= 12 ? i-7 : i-12));
+            }
+            CHECK(s[16].kind == OOA_OAMD_DYNAMIC && s[16].dynamic_ordinal == 0);
+            CHECK(s[17].kind == OOA_OAMD_DYNAMIC && s[17].dynamic_ordinal == 1);
+            if (capability(OOA_CAP_ISF)) {
+                double row[6];
+                CHECK(api.ac4_slot_gains(OOA_5_1, s, b.channels, 15, row, 6) == OOA_OK && row[3] == 0);
+            }
+        } else {
+            CHECK(s[1].kind == OOA_OAMD_BED && s[1].bed_role == OOA_BED_LEFT_SURROUND);
+            CHECK(s[2].kind == OOA_OAMD_BED && s[2].bed_role == OOA_BED_RIGHT_SURROUND);
+            CHECK(s[3].kind == OOA_OAMD_DYNAMIC && s[3].dynamic_ordinal == 0);
+        }
+        CHECK(api.ac4_finish(r, &b) == OOA_END);
+        api.ac4_destroy(r);
+    }
+}
+
+static void ajoc_slots(ooa_ac4_config config) {
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_AJOC_SLOTS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    config.required_flags = OOA_AC4_AJOC_ADAPTIVE_CORE | OOA_AC4_AJOC_BIND_SLOTS;
+    if (api.abi_minor < 109) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    slot_rows();
+    CHECK(api.query_capability(&q, &info) == OOA_OK);
+    CHECK(info.supported == (unsigned)capability(OOA_CAP_AC4_AJOC_ADAPTIVE_CORE));
+    if (!info.supported) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    config.required_flags = OOA_AC4_AJOC_BIND_SLOTS;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags |= OOA_AC4_AJOC_CORE;
+    create(config, OOA_INVALID_ARGUMENT);
+    full_slots(config);
+
+    /* ac4_presentations.multiplex(0, 13, ...) with assigned_packet(4,
+       True, 0, bed_list(4, 0, 2), 2) and assigned_packet(4, False, 0,
+       isf_config(0), 4), in presentation IDs 0 and 7 respectively. */
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x98, 0x80, 0x07, 0x68, 0x31, 0x80, 0x00, 0x04, 0xc6,
+        0x70, 0x00, 0x23, 0x53, 0x18, 0x20, 0x58, 0x92, 0xa9, 0x0d, 0x18, 0x93,
+        0x80, 0x00, 0x18, 0x40, 0x00, 0x60, 0xdc, 0x64, 0x04, 0x00, 0x00, 0x78,
+        0x08, 0x81, 0xef, 0x04, 0x28, 0x42, 0x17, 0x5c, 0x02, 0x15, 0x5b, 0x08,
+        0x50, 0x84, 0x2c, 0xba, 0x04, 0x34, 0x34, 0x39, 0xc8, 0x0a, 0x11, 0x22,
+        0x19, 0x3c, 0x8a, 0x64, 0xf0, 0x7d, 0x00, 0x1f, 0x8f, 0xa7, 0xcb, 0xe3,
+        0xf9, 0xff, 0xff, 0xfd, 0x66, 0x20, 0xf8, 0xbd, 0x48, 0x32, 0x7e, 0x8a,
+        0x79, 0xf6, 0x29, 0xe7, 0xc8, 0xa7, 0x9e, 0xe2, 0x9e, 0x7a, 0x8a, 0x78,
+        0x00, 0x20, 0x64, 0x04, 0x00, 0x00, 0x66, 0x10, 0xa1, 0x08, 0x5d, 0x70,
+        0x08, 0x55, 0x6c, 0x21, 0x42, 0x10, 0xb2, 0xe8, 0x10, 0xd0, 0xd0, 0xe7,
+        0x20, 0x22, 0x24, 0x83, 0xe8, 0x00, 0xfc, 0x7d, 0x3e, 0x5f, 0x1f, 0xcf,
+        0xff, 0xff, 0xeb, 0x31, 0x07, 0xc5, 0xea, 0x41, 0x9f, 0xa2, 0x9e, 0x7d,
+        0x8a, 0x79, 0xf2, 0x29, 0xe7, 0xb8, 0xa7, 0x9e, 0xa2, 0x9e, 0x00, 0x20
+    };
+    const uint32_t core = OOA_AC4_PRESENTATION_ID | OOA_AC4_AJOC_ADAPTIVE_CORE;
+    config.presentation = 0;
+    /* An ABI 1.108 Full reader still consumes the matrix inputs and
+       receives only its requested prefix, with no Core slot storage. */
+    ooa_ac4_block b;
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_ac4_block, object_anchors);
+    config.required_flags = OOA_AC4_PRESENTATION_ID | OOA_AC4_AJOC_ADAPTIVE;
+    ooa_ac4_reader* reader = create(config, OOA_OK);
+    push(reader, packet, sizeof(packet), &b, OOA_NEED_INPUT, sizeof(packet));
+    CHECK(api.ac4_finish(reader, &b) == OOA_OK && b.channels == 6 && b.frames == 2048);
+    CHECK(b.written_size == b.struct_size && b.required_size >= END_FIELD(ooa_ac4_block, slots));
+    guard(&b, END_FIELD(ooa_ac4_block, object_anchors));
+    api.ac4_destroy(reader);
+
+    b.struct_size = sizeof(b);
+    config.required_flags = core | OOA_AC4_AJOC_QIN_ORDER;
+    reader = create(config, OOA_OK);
+    push(reader, packet, sizeof(packet), &b, OOA_UNSUPPORTED, 0);
+    api.ac4_destroy(reader);
+    config.required_flags = core | OOA_AC4_AJOC_BIND_SLOTS;
+    reader = create(config, OOA_OK);
+    push(reader, packet, sizeof(packet), &b, OOA_UNSUPPORTED, 0);
+    api.ac4_destroy(reader);
+
+    config.required_flags |= OOA_AC4_AJOC_QIN_ORDER;
+    reader = create(config, OOA_OK);
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_ac4_block, object_anchors); /* ABI 1.108 */
+    push(reader, packet, sizeof(packet), &b, OOA_ABI_MISMATCH, 0);
+    guard(&b, END_FIELD(ooa_ac4_block, object_anchors));
+    b.struct_size = sizeof(b);
+    push(reader, packet, sizeof(packet), &b, OOA_NEED_INPUT, sizeof(packet));
+    b.struct_size = END_FIELD(ooa_ac4_block, slots) - 1;
+    CHECK(api.ac4_finish(reader, &b) == OOA_ABI_MISMATCH);
+    b.struct_size++;
+    CHECK(api.ac4_finish(reader, &b) == OOA_OK);
+    check_slots(&b, 0);
+    CHECK(api.ac4_finish(reader, &b) == OOA_END);
+    api.ac4_destroy(reader);
+
+    /* Cross-check both programs after draining and changing selection.
+       The borrowed rows and PCM belong to their respective queued blocks. */
+    ooa_ac4_config entries[] = {config, config};
+    entries[1].presentation = 7;
+    ooa_array configs = {entries, 2, sizeof(config)};
+    ooa_ac4_playback* player;
+    CHECK(api.ac4_playback_create(configs, &player) == OOA_OK);
+    ooa_ac4_interval interval = {.struct_size = sizeof(interval)};
+    uint32_t used;
+    CHECK(api.ac4_playback_push(player, packet, sizeof(packet), &used, &interval) == OOA_NEED_INPUT);
+    CHECK(used == sizeof(packet) && api.ac4_playback_finish(player, &interval) == OOA_OK);
+    CHECK(interval.blocks.count == 2 && interval.blocks.stride >= END_FIELD(ooa_ac4_block, slots));
+    const uint8_t* p = interval.blocks.data;
+    CHECK(api.ac4_playback_select(player, 7) == OOA_OK);
+    check_slots((const ooa_ac4_block*)(p + interval.blocks.stride), 1);
+    check_slots((const ooa_ac4_block*)p, 0);
+    CHECK(api.ac4_playback_finish(player, &interval) == OOA_END);
+    api.ac4_playback_destroy(player);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -2308,6 +2608,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 103
     direct_substreams(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 109
+    ajoc_slots(config);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;

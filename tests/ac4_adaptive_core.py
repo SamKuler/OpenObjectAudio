@@ -106,6 +106,45 @@ class AdaptiveCoreCli(AjocFile):
                     self.assertEqual(actual, excerpt + bytes(7*stride) + pcm[:9*stride] + excerpt)
                     self.assertEqual((summary['decoded_access_units'], summary['empty_edit_frames']), (3, 7))
 
+    def test_declared_slot_ranges(self):
+        from fixtures.ac4_adaptive import assigned_packet, bed_code, isf_config
+
+        bed = [assigned_packet(4, True, seq, bed_code(1), 3) for seq in (0, 1)]
+        field = [assigned_packet(4, True, seq, isf_config(0), 4) for seq in (0, 1)]
+        lfe = {'kind': 'bed', 'speaker': 'LFE'}
+        front = [lfe, *({'kind': 'bed', 'speaker': name} for name in ('L', 'R', 'C')),
+                 {'kind': 'dynamic', 'ordinal': 0}]
+        ring = [lfe, *({'kind': 'isf', 'format': 0, 'ring': name, 'number': number}
+                       for name, number in (('M', 1), ('M', 2), ('M', 3), ('U', 1)))]
+        args = ('--assignment', 'declared')
+        raw = b''.join(bed + field)
+        report, pcm = self.run_file(raw, *args, kind=self.qin)
+        self.assertEqual(report['slot_ranges'], [
+            dict(first_frame=0, frames=4096, slots=front), dict(first_frame=4096, frames=4096, slots=ring)])
+        self.assertEqual(len(pcm), 8192 * 20)
+        self.assertTrue(any(pcm))
+        skip, selected = self.run_file(raw, *args, '--preroll', '2', kind=self.qin)
+        self.assertEqual(selected, pcm[4096*20:])
+        self.assertEqual(skip['slot_ranges'], [dict(first_frame=0, frames=4096, slots=ring)])
+
+        # Keep a backward edit, a gap and a cut across the splice in output order.
+        movie = mp4(bed + field, mode=4, index=13, objects=5, adaptive_inputs=4,
+                    edits=[(15, 4200), (7, -1), (12, 4091), (4, 0)])
+        edited, audio = self.run_file(movie, *args, '--coded-stream', '1', '--timeline', 'movie', kind=self.qin)
+        self.assertEqual(audio, pcm[4200*20:4215*20] + bytes(7*20) + pcm[4091*20:4103*20] + pcm[:80])
+        self.assertEqual(edited['slot_ranges'], [
+            dict(first_frame=0, frames=15, slots=ring), dict(first_frame=22, frames=5, slots=front),
+            dict(first_frame=27, frames=7, slots=ring), dict(first_frame=34, frames=4, slots=front)])
+
+        # Later input may fill a hole *before* a previously written interval.
+        for start in (None, 2**34 + 7):
+            origin = start or 0
+            movie = mp4(bed, mode=4, index=13, start=start, objects=5, adaptive_inputs=4,
+                        edits=[(10, origin + 2050), (12, origin + 32)])
+            joined, audio = self.run_file(movie, *args, '--coded-stream', '1', '--timeline', 'movie', kind=self.qin)
+            self.assertEqual(audio, pcm[2050*20:2060*20] + pcm[32*20:44*20])
+            self.assertEqual(joined['slot_ranges'], [dict(first_frame=0, frames=22, slots=front)])
+
     def test_upmix_limit(self):
         # Level 7 permits more rows than the Full decoder can synthesize.
         # Only the five downmix signals contribute to the Core output.
@@ -185,6 +224,100 @@ class AdaptiveCoreHost(unittest.TestCase):
                                      [(j, 7+32*i, 512) for j in range(17)])
                     self.assertEqual([(u.x, u.y, u.z) for u in block.object_updates[1:]],
                                      [((2+j)/62, 12/62, .2) for j in range(16)])
+
+    def test_assignment_selection(self):
+        if 'ac4_ajoc_slots' not in ooa.FEATURES:
+            self.skipTest('requires the ABI 1.109 binding')
+        from fixtures.ac4_adaptive import assigned_packet, bed_code
+        with self.assertRaises(TypeError):
+            library.ac4_reader(ajoc='adaptive_core', bind_slots=1)
+        for mode in (None, 'core'):
+            with self.assertRaises(ValueError):
+                library.ac4_reader(ajoc=mode, bind_slots=True)
+        for mode in ('objects', 'wet', 'adaptive'):
+            with self.assertRaises(ValueError):
+                library.ac4_reader(ajoc=mode, bind_slots=True, qin_order=True)
+        if not library.capabilities()['ac4_ajoc_slots']:
+            for mode in ('objects', 'wet', 'adaptive', 'adaptive_core'):
+                with self.assertRaises(ooa.CapabilityError) as failed:
+                    library.ac4_reader(ajoc=mode, bind_slots=True)
+                self.assertEqual(failed.exception.feature, 'ac4_ajoc_slots')
+            return
+        static = assigned_packet(4, False, 0, bed_code(0), 2)
+        for option in (dict(qin_order=True), dict(bind_slots=True)):
+            with library.ac4_reader(ajoc='adaptive_core', **option) as reader:
+                with self.assertRaises(ooa.Error) as failed:
+                    list(reader.decode([static]))
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+        # Existing all-dynamic streams only acquire the slot identities.
+        from dataclasses import replace
+        unit = packet(2, True, 0)
+        with library.ac4_reader(ajoc='adaptive_core') as reader:
+            old, = reader.decode([unit])
+        with library.ac4_reader(ajoc='adaptive_core', bind_slots=True) as reader:
+            new, = reader.decode([unit])
+        self.assertEqual(replace(new, slots=()), old)
+        self.assertEqual([s.kind for s in new.slots], [2, 4, 4])
+        self.assertEqual([s.dynamic_ordinal for s in new.slots[1:]], [0, 1])
+
+    def test_core_assignments(self):
+        if not library.capabilities().get('ac4_ajoc_slots'):
+            self.skipTest('requires adaptive Core assignments')
+        from fixtures.ac4_adaptive import assigned_packet, bed_code, bed_list, bed_mask, isf_config
+        from ooa.scene import SignalSlot
+
+        def bed(*roles):
+            return [SignalSlot(2, 0, role, 0, 0, 0, 0) for role in roles]
+
+        five = (0, 1, 2, 4, 5)
+        seven = five + (6, 7)
+        heights = (8, 9, 12, 13)
+        beds = [(0, 1), (0, 1, 2), five, five+(10, 11), five+heights, seven, seven+(10, 11), seven+heights]
+        # Low bits first. Both LFE mask positions are ignored for A-JOC.
+        cases = [(bed_code(i), bed(*roles), 2) for i, roles in enumerate(beds)]
+        cases += [(bed_mask(0x305), bed(0, 1, 14, 15), 1),
+                  (bed_mask(0x1800a, standard=False), bed(1, 15), 1),
+                  (bed_list(1, 2), bed(2), 0)]
+        for fmt, rings in enumerate(((3, 1), (5, 3), (7, 3), (9, 5), (7, 5, 3))):
+            rows = [SignalSlot(3, 0, 0, fmt, ring, j+1, 0) for ring, count in enumerate(rings)
+                    for j in range(count)]
+            cases.append((isf_config(fmt), rows, 1))
+        for assignment, prefix, dynamic in cases:
+            m = len(prefix) + dynamic
+            expected = bed(3) + prefix + [SignalSlot(4, 0, 0, 0, 0, 0, i) for i in range(dynamic)]
+            with self.subTest(assignment=assignment):
+                units = [assigned_packet(m, True, i, assignment, len(prefix)) for i in range(2)]
+                with library.ac4_reader(ajoc='adaptive_core', qin_order=True, bind_slots=True) as reader:
+                    blocks = list(reader.decode(units))
+                # The same coded tracks, all dynamic, keep the same Qin order.
+                with library.ac4_reader(ajoc='adaptive_core', qin_order=True) as reader:
+                    reference = list(reader.decode([packet(m, True, i) for i in range(2)]))
+                self.assertEqual(len(blocks), 2)
+                for block, raw in zip(blocks, reference):
+                    self.assertEqual(raw.slots, ())
+                    self.assertEqual(block.slots, tuple(expected))
+                    self.assertEqual(block.pcm, raw.pcm)
+                    self.assertEqual([(u.signal_index, u.gain) for u in block.object_updates],
+                                     [(i, float(i != 1)) for i in range(m+1)])
+                    self.assertEqual(block.object_updates[len(prefix)+1:], raw.object_updates[len(prefix)+1:])
+
+    def test_fragmented_assignment(self):
+        if not library.capabilities().get('ac4_ajoc_slots'):
+            self.skipTest('requires adaptive Core assignments')
+        from fixtures.ac4_adaptive import assigned_packet, bed_list
+        from fixtures.ac4_hfr import fragment
+        assignment = bed_list(4, 0, 2)
+        units = [assigned_packet(4, True, i, assignment, 2, index=3) for i in range(3)]
+        parts = [f for i, u in enumerate(units)
+                 for f in fragment(u, 11, 4, 4*i, dmx_assignment_bits=sum(w for _, w in assignment))]
+        mode = dict(ajoc='adaptive_core', bind_slots=True, qin_order=True)
+        with library.ac4_reader(**mode) as reader:
+            whole = list(reader.decode(units))
+        with library.ac4_reader(**mode, hfr=True) as reader:
+            fragmented = list(reader.decode(parts))
+        self.assertEqual(len(fragmented), 3)
+        for a, b in zip(whole, fragmented):
+            self.assertEqual((a.slots, a.pcm, a.object_updates), (b.slots, b.pcm, b.object_updates))
 
     def test_downmix_history_and_splice(self):
         # Two updates in the first AU, none in the second. Predict the

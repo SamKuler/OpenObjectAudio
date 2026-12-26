@@ -43,6 +43,24 @@ class SlotStruct(C.Structure):
                                          "dynamic_ordinal")]
 
 
+@dataclass(frozen=True)
+class SignalSlot:
+    """Native signal identity in PCM order. Kind indexes ELEMENT_KINDS."""
+    kind: int
+    bed_instance: int
+    bed_role: int
+    isf_format: int
+    isf_ring: int
+    isf_number: int
+    dynamic_ordinal: int
+
+
+def copy_slots(block) -> tuple[SignalSlot, ...]:
+    return tuple(SignalSlot(s.kind, s.bed_instance, s.bed_role, s.isf_format, s.isf_ring,
+                            s.isf_number, s.dynamic_ordinal)
+                 for s in block.slots[:block.channels]) if block.slots else ()
+
+
 class FractionStruct(C.Structure):
     _fields_ = [("numerator", U64), ("denominator", U64)]
 

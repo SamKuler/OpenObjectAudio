@@ -102,6 +102,8 @@ ooa_speaker speaker(const ooa::Speaker& s);
 ooa_status speakers(ooa_array input, ooa::SpeakerLayout& result);
 void build_views(ooa_frame&);
 ooa_slot slot_identity(const ooa::OamdSlot&);
+ooa_status OOA_CALL ac4_slot_gains(uint32_t, const ooa_slot*, uint32_t, uint32_t,
+                                    double*, uint32_t) noexcept;
 void inspect_source(ooa_frame&, const std::shared_ptr<const ooa::OamdFrame>&, const ooa::JocBindingOrigin&);
 void fill_info(ooa_frame_info&, const ooa::FrameInfo&);
 ooa_status OOA_CALL query_capability(const ooa_capability_query*, ooa_capability_info*) noexcept;

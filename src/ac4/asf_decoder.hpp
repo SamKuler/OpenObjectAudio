@@ -10,6 +10,7 @@
 #include "ajoc_qmf.hpp"
 #endif
 #include <ooa/ac4_probe.hpp>
+#include <ooa/oamd.hpp>
 
 #include <optional>
 #include <string_view>
@@ -37,6 +38,7 @@ public:
         std::vector<ObjectUpdate> updates{}; // Same AU as input, when OAMD binding is enabled.
         bool oamd_error{};
         unsigned decorrelators{}; // Declared in this input AU before QMF lookahead.
+        std::vector<OamdSlot> slots{}; // Bound A-JOC, per signal of this input AU, even without updates.
     };
 
     void set_allow_hfr(bool enabled) noexcept { allow_hfr_ = enabled; }
@@ -96,10 +98,15 @@ public:
 #ifdef OOA_HAVE_AC4_AJOC
     // Core binds the first OAMD portion. More than three full-band
     // signals require the caller to select the matrix input order (Qin).
-    [[nodiscard]] Result decode_ajoc_adaptive_core(const Input& input, bool qin_order = false);
+    // bind_slots adds the static prefix and identifies all signals, LFE first.
+    [[nodiscard]] Result decode_ajoc_adaptive_core(const Input& input, bool qin_order = false,
+                                                  bool bind_slots = false);
     // Reconstructed signals with in-band updates. Select either static
     // or adaptive downmix for the stream. Wet processing is independent.
-    [[nodiscard]] Result decode_ajoc_objects(const Input& input, bool allow_wet = false, bool adaptive = false);
+    // bind_slots exports the second assignment in reconstruction row order,
+    // preceded by any separate LFE, regardless of the Core assignment.
+    [[nodiscard]] Result decode_ajoc_objects(const Input& input, bool allow_wet = false, bool adaptive = false,
+                                             bool bind_slots = false);
 #endif
     [[nodiscard]] std::vector<float> finish();
     [[nodiscard]] unsigned sample_rate() const noexcept { return rate_; }
@@ -118,7 +125,7 @@ private:
         return output == Output::ajoc_objects || output == Output::ajoc_wet;
     }
     Result decode_part2(const Input& input, Output output,
-                        bool adaptive = false, bool qin_order = false);
+                        bool adaptive = false, bool qin_order = false, bool bind_slots = false);
     // One coded element and its trailing metadata per audio substream,
     // in the group's declaration order (Part 2 §6.3.9.5).
     struct Coded {
@@ -173,6 +180,7 @@ private:
     std::optional<Resampler> resampler_;
 #ifdef OOA_HAVE_AC4_AJOC
     OamdState downmix_oamd_;
+    std::vector<OamdSlot> bound_slots_; // Fixed for one continuous QMF segment.
     AjocState matrix_;
     std::optional<AjocQmf> qmf_;
     unsigned dialogue_objects_{};

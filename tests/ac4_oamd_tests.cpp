@@ -425,6 +425,157 @@ void boundaries() {
         reject(state, pack(fields), 1, true, 2048, true);
 }
 
+#ifdef OOA_HAVE_AC4_AJOC
+void full_assignment() {
+    // fixtures.ac4_adaptive.assigned_full(3, true, seq, bed_mask(8), 2)
+    // with two Core bed signals. Full uses Ls/Rs and a dynamic difference
+    // row. Only the first schedule is present in AU 1.
+    using Decoder = ooa::ac4::AsfDecoder;
+    const Data first{
+        0xac, 0x40, 0x00, 0x38, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x53, 0x08,
+        0x80, 0x1c, 0x21, 0x01, 0x05, 0x40, 0x0c, 0x12, 0x00, 0x64, 0x04, 0x00,
+        0x00, 0x40, 0x08, 0x81, 0xef, 0x04, 0x28, 0x42, 0x17, 0x5c, 0x02, 0x15,
+        0x5b, 0x1c, 0xe4, 0x05, 0x08, 0x83, 0xa0, 0x03, 0xf7, 0xdf, 0xff, 0xff,
+        0xac, 0xc4, 0x7f, 0xa9, 0x06, 0x42, 0x27, 0xc8, 0xa7, 0x80, 0x00, 0x20};
+    const Data hold{
+        0xac, 0x40, 0x00, 0x2a, 0x80, 0x17, 0x53, 0x10, 0x00, 0x00, 0x53, 0x08,
+        0x81, 0x0c, 0x21, 0x01, 0x01, 0x40, 0x0c, 0x0b, 0x00, 0x64, 0x04, 0x00,
+        0x00, 0x24, 0x08, 0x81, 0xee, 0x8c, 0x20, 0x42, 0xeb, 0x60, 0x42, 0xab,
+        0x43, 0x9c, 0x82, 0xa4, 0x83, 0x97, 0x80, 0x00, 0x00, 0x20};
+    const Data reuse{
+        0xac, 0x40, 0x00, 0x2d, 0x80, 0x27, 0x53, 0x10, 0x00, 0x00, 0x53, 0x08,
+        0x81, 0x0c, 0x21, 0x01, 0x01, 0x40, 0x0c, 0x0c, 0x80, 0x64, 0x04, 0x00,
+        0x00, 0x2a, 0x08, 0x81, 0xee, 0x04, 0x28, 0x42, 0x17, 0x5a, 0x02, 0x15,
+        0x59, 0x1c, 0xe4, 0x25, 0x24, 0x1c, 0xbe, 0xa4, 0x39, 0x24, 0xc0, 0x00,
+        0x20};
+    const auto submit = [](Decoder& decoder, const Data& bytes) {
+        const auto info = ooa::inspect_ac4_frame(bytes);
+        CHECK(info.status == ooa::Ac4Status::frame_ready);
+        return decoder.decode_ajoc_objects({info, bytes, 0, false}, true, true, true);
+    };
+    const auto info = ooa::inspect_ac4_frame(first);
+    Decoder core;
+    const auto down = core.decode_ajoc_adaptive_core({info, first, 0, false}, false, true);
+    const std::vector<ooa::OamdSlot> input{
+        ooa::OamdBedSlot{0, ooa::OamdSpeaker::lfe}, ooa::OamdBedSlot{0, ooa::OamdSpeaker::left},
+        ooa::OamdBedSlot{0, ooa::OamdSpeaker::right}};
+    CHECK(down.error.empty() && down.slots == input);
+    CHECK(down.updates.size() == 3 && down.updates[1].sample_offset == 7);
+
+    // Table 65. The downmix changes from L/R to Lb/Rb in AU 1,
+    // retaining its basic-info count. Full keeps its own assignments.
+    const std::vector<ooa::OamdSlot> expected{
+        ooa::OamdBedSlot{0, ooa::OamdSpeaker::lfe},
+        ooa::OamdBedSlot{0, ooa::OamdSpeaker::left_surround},
+        ooa::OamdBedSlot{0, ooa::OamdSpeaker::right_surround}, ooa::OamdDynamicSlot{0}};
+    Decoder full;
+    const auto a = submit(full, first);
+    const auto b = submit(full, hold);
+    const auto c = submit(full, reuse);
+    for (const auto* result : {&a, &b, &c})
+        CHECK(result->error.empty() && result->slots == expected);
+    CHECK(a.updates.size() == 4 && b.updates.empty() && c.updates.size() == 4);
+    CHECK(a.updates[1].gain == 0 && c.updates[1].gain == 0 && c.updates[2].gain == 1);
+    CHECK(a.updates[3].x == 60./62 && c.updates[3].x == a.updates[3].x);
+    CHECK(a.updates[3].sample_offset == 53 && c.updates[3].sample_offset == 117);
+    const auto tail = full.finish();
+    CHECK(a.pcm.empty() && b.pcm.size() == 8192 && c.pcm.size() == 8192 && tail.size() == 8192);
+    // QMF with L[1]=8, R[2]=-4 halved per AU. UMX row 2 is
+    // (L-R)*1025/1024 even when row 0 is muted in the metadata.
+    CHECK(std::abs(b.pcm[6003] + .000412436985) < 3e-9);
+    CHECK(std::abs(c.pcm[6003] + .000206218299) < 3e-9);
+    CHECK(std::abs(tail[6003] + .000051468947) < 3e-9);
+
+    // §5.1.3. Switch only the Full mask in transmission 1 of a
+    // four-part frame. The width and every audio payload byte agree.
+    const Data start{
+        0xac, 0x40, 0x00, 0x14, 0x80, 0x06, 0xf3, 0x16, 0x00, 0x00, 0x94, 0xc2,
+        0x20, 0x07, 0x08, 0x40, 0x41, 0x50, 0x03, 0x00, 0x00, 0x64, 0x04, 0x00};
+    const Data next{
+        0xac, 0x40, 0x00, 0x12, 0x80, 0x16, 0xd3, 0x16, 0x00, 0x00, 0x14, 0xc2,
+        0x20, 0x07, 0x08, 0x40, 0x80, 0x50, 0x00, 0x00, 0x20, 0x00};
+    auto same = next;
+    same[16] = 0x40; // Preserve the Ls/Rs bit from the first transmission.
+    Decoder control;
+    control.set_allow_hfr(true);
+    CHECK(submit(control, start).error.empty());
+    CHECK(submit(control, same).error.empty() && control.assembling());
+    Decoder fragments;
+    fragments.set_allow_hfr(true);
+    const auto partial = submit(fragments, start);
+    CHECK(partial.error.empty() && fragments.assembling() && partial.slots.empty());
+    const auto mismatch = submit(fragments, next);
+    CHECK(!mismatch.error.empty() && !mismatch.error.starts_with("unsupported "));
+    CHECK(mismatch.slots.empty() && mismatch.pcm.empty());
+}
+
+void adaptive_core_slots() {
+    // fixtures/ac4_adaptive.assigned_packet(2, false, seq, assignment, 2).
+    // Tables 65, 64 and 66 signal L/R in three ways. The first two include
+    // both inapplicable LFE flags. AU 0 sends two updates, AU 1 none,
+    // AU 2 reuses the last basic information from AU 0 on each signal.
+    const Data first{
+        0xac, 0x40, 0x00, 0x3a, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x52, 0x08,
+        0xa0, 0x5c, 0x29, 0x50, 0x03, 0x05, 0x00, 0x64, 0x04, 0x00, 0x00, 0x48,
+        0x10, 0xa1, 0x08, 0x5d, 0x70, 0x08, 0x55, 0x6c, 0x74, 0xa0, 0x10, 0x80,
+        0x50, 0x04, 0x43, 0x06, 0x0e, 0x80, 0x0f, 0xdf, 0x7f, 0xff, 0xfe, 0xb3,
+        0x11, 0xfe, 0xa4, 0x19, 0xfa, 0x29, 0xe7, 0xd8, 0xa7, 0x9f, 0x22, 0x9e,
+        0x00, 0x20};
+    const Data hold{
+        0xac, 0x40, 0x00, 0x22, 0x80, 0x17, 0x53, 0x10, 0x00, 0x00, 0x52, 0x08,
+        0xe0, 0x01, 0x78, 0x50, 0xa0, 0x06, 0x03, 0xc0, 0x64, 0x04, 0x00, 0x00,
+        0x16, 0x30, 0x81, 0x0b, 0xad, 0x81, 0x0a, 0xad, 0x0e, 0x00, 0x1c, 0xa8,
+        0x00, 0x20};
+    const Data reuse{
+        0xac, 0x40, 0x00, 0x27, 0x80, 0x27, 0x53, 0x10, 0x00, 0x00, 0x52, 0x08,
+        0x40, 0x70, 0xa1, 0x40, 0x0c, 0x0a, 0x80, 0x64, 0x04, 0x00, 0x00, 0x22,
+        0x10, 0xa1, 0x08, 0x5d, 0x68, 0x08, 0x55, 0x64, 0x73, 0x90, 0x94, 0x83,
+        0x97, 0xd4, 0x87, 0x33, 0x30, 0x00, 0x20};
+    using Decoder = ooa::ac4::AsfDecoder;
+    const auto submit = [](Decoder& decoder, const Data& bytes) {
+        const auto info = ooa::inspect_ac4_frame(bytes);
+        CHECK(info.status == ooa::Ac4Status::frame_ready);
+        return decoder.decode_ajoc_adaptive_core({info, bytes, 0, false}, false, true);
+    };
+    Decoder decoder;
+    const auto a = submit(decoder, first);
+    const auto b = submit(decoder, hold);
+    const auto c = submit(decoder, reuse);
+    const std::vector<ooa::OamdSlot> lr{ooa::OamdBedSlot{0, ooa::OamdSpeaker::left},
+                                        ooa::OamdBedSlot{0, ooa::OamdSpeaker::right}};
+    for (const auto* result : {&a, &b, &c}) {
+        CHECK(result->error.empty() && result->slots == lr);
+    }
+    CHECK(a.updates.size() == 4 && b.updates.empty() && c.updates.size() == 2);
+    const auto tail = decoder.finish();
+    CHECK(a.pcm.empty() && b.pcm.size() == 4096 && c.pcm.size() == 4096 && tail.size() == 4096);
+    // Tables 101–102. L sends values 20 and 17, R inherits from L at
+    // each timestamp. The raw signals retain their original amplitudes.
+    constexpr double expected[][2]{{-.001548209577, -.001136175008},  // QMF, sample 1500 of each AU
+                                   {-.000774104672, -.000568087562},
+                                   {-.000292653684, -.000241234957}};
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(a.updates[i].signal_index == i && a.updates[i].sample_offset == 9);
+        CHECK(std::abs(a.updates[i].gain - std::pow(10., -6./20)) < 1e-14);
+        CHECK(a.updates[i+2].signal_index == i && a.updates[i+2].sample_offset == 73);
+        CHECK(std::abs(a.updates[i+2].gain - std::pow(10., -3./20)) < 1e-14);
+        CHECK(c.updates[i].signal_index == i && c.updates[i].sample_offset == 71);
+        CHECK(c.updates[i].gain == a.updates[i+2].gain);
+        CHECK(std::abs(b.pcm[3000+i] - expected[0][i]) < 3e-9);
+        CHECK(std::abs(c.pcm[3000+i] - expected[1][i]) < 3e-9);
+        CHECK(std::abs(tail[3000+i] - expected[2][i]) < 3e-9);
+    }
+
+    // §6.3.9.2.4 permits distribution across speakers. The one-slot
+    // projection cannot promise a direct bed assignment in that case.
+    auto distributed = first;
+    distributed[13] |= 2;
+    Decoder other;
+    const auto rejected = submit(other, distributed);
+    CHECK(rejected.oamd_error && rejected.error.starts_with("unsupported ") && rejected.slots.empty());
+}
+#endif
+
 // Part 2 §§6.2.1.11, 6.2.8.4–5. ac4_direct_lfe.lane_frame, one
 // LFE plus a silent object, followed by a second substream with X[1]=8.
 // The dependent frame reuses the first frame's gain and coordinates.
@@ -487,6 +638,10 @@ int main() try {
     anchor_controls();
     ajoc_controls();
     ajoc_static_prefix();
+#ifdef OOA_HAVE_AC4_AJOC
+    adaptive_core_slots();
+    full_assignment();
+#endif
     levels_and_clock();
     boundaries();
 } catch (std::string_view error) {

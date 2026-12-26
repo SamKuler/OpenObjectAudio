@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Self-authored adaptive A-JOC. TS 103 190-2 §§6.2.3.4, 6.2.5 and 6.2.8."""
+"""Self-authored A-JOC Core and Full assignments. TS 103 190-2 §§6.2.3.4, 6.2.5 and 6.2.8."""
 from ac4_ajoc_cli import frame, transform_length
 from ac4_mp4 import bits
+from fixtures.ac4_wet import matrix as wet_matrix
 
 
 def signals(m, lfe, seq, n, triple, silence, spx):
@@ -49,17 +50,21 @@ def position(x, y=34):
     return [(1, 2), (x, 6), (y, 6), (19, 5), (3, 2), (0, 1)]
 
 
-def metadata(count, lfe, seq, downmix):
+def metadata(count, lfe, seq, downmix, *, fixed=0, derive=True):
     # Only AU 1 derives timing. Each side keeps its own position history.
     if downmix:
         fields = timing(7, (seq, 1))
     else:
-        fields = [(1, 2)] if seq == 1 else timing(21, (seq+1, 2))
+        fields = [(1, 2)] if derive and seq == 1 else timing(21, (seq+1, 2))
     if lfe:
         fields += [(2, 3)]
+    # §6.2.8.3. Static objects carry only basic information. Mute
+    # the first assigned signal, then reuse its gain across updates.
+    if fixed:
+        fields += [(2, 3)]*fixed if seq else [(4, 6)] + [(2, 3)]*(fixed-1)
     if seq:
-        return fields + [(6, 4)]*count
-    for i in range(count):
+        return fields + [(6, 4)]*(count-fixed)
+    for i in range(fixed, count):
         fields += position(i+2, 12) if downmix else position(62-i)
     return fields
 
@@ -90,7 +95,7 @@ def matrix(m, wet, *, hold=False, delta=False):
 
 
 def packet(m, lfe, seq, *, index=13, triple=False, wet=False, silence=False, spx=False,
-           dmx=None, umx=None, control=None, extension=False, **options):
+           dmx=None, umx=None, control=None, extension=False, counter=None, **options):
     u = m + 1
     options.setdefault('compat', 1 if m <= 6 else 2 if m <= 8 else 3 if m <= 10 else 7)
     fields = signals(m, lfe, seq, transform_length(index), triple, silence, spx)
@@ -104,8 +109,51 @@ def packet(m, lfe, seq, *, index=13, triple=False, wet=False, silence=False, spx
     else:
         fields += [(1, 2)]
     fields += umx if umx is not None else metadata(u, lfe, seq, False)
-    return frame(3+lfe, seq, index=index, independent=seq == 0, objects=u, adaptive=True, dmx_count=m,
+    # An independent payload can also occur at a nonzero sequence counter.
+    return frame(3+lfe, seq if counter is None else counter, index=index, independent=seq == 0,
+                 objects=u, adaptive=True, dmx_count=m,
                  presentation=bits([(0, 1), (100, 7), (0, 1), (1, 5), (0, 4)]), audio=bits(fields), **options)
+
+
+def bed_code(code):
+    # §6.2.1.10, table 63. A-JOC carries LFE separately.
+    return [(0, 2), (1, 1), (code, 3)]
+
+
+def isf_config(code):
+    return [(0, 1), (1, 1), (code, 3)]  # Table 61.
+
+
+def bed_mask(flags, *, standard=True):
+    # Tables 64–65. Bit zero selects L or L/R respectively.
+    return [(0, 3), (1, 1), (int(not standard), 1), (flags, 10 if standard else 17)]
+
+
+def bed_list(m, *channels):
+    # Table 66. The count depends on the full-band width, not the LFE.
+    count = [(len(channels)-1, (m-1).bit_length())] if m > 1 else []
+    return [(0, 4)] + count + [(ch, 4) for ch in channels]
+
+
+def assigned_packet(m, lfe, seq, assignment, fixed, *, dmx=None, **options):
+    if dmx is None:
+        dmx = metadata(m, lfe, seq, True, fixed=fixed)
+    return packet(m, lfe, seq, dmx_assignment=assignment, dmx=dmx, **options)
+
+
+def assigned_full(m, lfe, seq, assignment, fixed=0, *, mode='adaptive', umx=None, index=13, counter=None, **options):
+    """Declare m full-band matrix rows plus optional LFE, independently of the downmix."""
+    if umx is None:
+        umx = metadata(m, lfe, seq, False, fixed=fixed, derive=mode == 'adaptive')
+    if mode == 'adaptive':
+        # The final row carries the difference or the wet return.
+        return packet(m-1, lfe, seq, assignment=assignment, umx=umx, index=index, counter=counter, **options)
+    # Static 5.X downmix. Wet uses three decorrelators and at least three rows.
+    assert mode in ('objects', 'wet')
+    options.setdefault('compat', 3 if m > 15 else 1)
+    control = wet_matrix(int(seq != 0), m) if mode == 'wet' else None
+    return frame(3+lfe, seq if counter is None else counter, objects=m, index=index, independent=seq == 0,
+                 matrix=control, update_fields=umx, assignment=assignment, **options)
 
 
 def program(m, lfe, **options):

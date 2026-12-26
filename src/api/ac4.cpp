@@ -30,10 +30,12 @@ struct ooa_ac4_reader {
         std::vector<double> divergence;
         std::vector<ooa_ac4_width> widths;
         std::vector<ooa_ac4_anchor> anchors;
+        std::vector<ooa_slot> slots;
     } storage;
     struct Pending {
         ooa_ac4_block block;
         std::vector<ooa::ac4::ObjectUpdate> updates;
+        std::vector<ooa::OamdSlot> slots;
     };
     std::vector<Pending> pending;
     ooa_ac4_block source{}; // First transmission identity, before codec lookahead.
@@ -91,7 +93,7 @@ constexpr uint32_t spatial_options = OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENC
                                      OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
 constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE;
-constexpr uint32_t ajoc_options = OOA_AC4_AJOC_RATES | OOA_AC4_AJOC_QIN_ORDER;
+constexpr uint32_t ajoc_options = OOA_AC4_AJOC_RATES | OOA_AC4_AJOC_QIN_ORDER | OOA_AC4_AJOC_BIND_SLOTS;
 constexpr uint32_t ajoc_flags = OOA_AC4_AJOC_CORE | ajoc_objects;
 
 #ifdef OOA_HAVE_AC4_ASF
@@ -165,12 +167,18 @@ Ac4Inspection inspect(ooa_ac4_reader& r, std::span<const uint8_t> bytes, uint32_
 }
 
 ooa_status deliver(ooa_ac4_reader& r, ooa_ac4_block block,
-                   std::span<const ac4::ObjectUpdate> updates, ooa_ac4_block* out) {
+                   std::span<const ac4::ObjectUpdate> updates, std::span<const OamdSlot> slots,
+                   ooa_ac4_block* out) {
     block.frames = static_cast<uint32_t>(r.storage.samples.size() / block.channels);
     if (r.position > INT64_MAX - block.frames)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_TIMELINE, "AC-4 sample clock overflow", &block);
     block.start_sample = r.position;
     block.pcm = r.storage.samples.data();
+    if (!slots.empty()) {
+        r.storage.slots.resize(slots.size());
+        std::ranges::transform(slots, r.storage.slots.begin(), slot_identity);
+        block.slots = r.storage.slots.data();
+    }
     const auto copy_values = [&](auto& values, auto extract) {
         values.clear();
         values.reserve(updates.size());
@@ -206,13 +214,15 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const ac4::AsfDecoder::Inpu
     if (flags & OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(input);
 #ifdef OOA_HAVE_AC4_AJOC
     if (flags & OOA_AC4_AJOC_ADAPTIVE_CORE)
-        return r.decoder.decode_ajoc_adaptive_core(input, (flags & OOA_AC4_AJOC_QIN_ORDER) != 0);
+        return r.decoder.decode_ajoc_adaptive_core(input, (flags & OOA_AC4_AJOC_QIN_ORDER) != 0,
+                                                   (flags & OOA_AC4_AJOC_BIND_SLOTS) != 0);
     if (flags & ajoc_full) {
         // Readers predating the rates option expect a single final block.
         if (input.info.frame.frame_rate_index != 13 && !(flags & OOA_AC4_AJOC_RATES))
             return {"unsupported AC-4 A-JOC frame rate without opt-in"};
         const bool adaptive = (flags & OOA_AC4_AJOC_ADAPTIVE) != 0;
-        return r.decoder.decode_ajoc_objects(input, adaptive || (flags & OOA_AC4_AJOC_WET), adaptive);
+        return r.decoder.decode_ajoc_objects(input, adaptive || (flags & OOA_AC4_AJOC_WET), adaptive,
+                                             (flags & OOA_AC4_AJOC_BIND_SLOTS) != 0);
     }
 #endif
     if (flags & OOA_AC4_DIRECT_OBJECTS)
@@ -225,7 +235,7 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const ac4::AsfDecoder::Inpu
 
 ooa_status deliver_pending(ooa_ac4_reader& r, ooa_ac4_block* out) {
     const auto& first = r.pending.front();
-    const auto status = deliver(r, first.block, first.updates, out);
+    const auto status = deliver(r, first.block, first.updates, first.slots, out);
     r.pending.erase(r.pending.begin());
     return status;
 }
@@ -295,10 +305,10 @@ ooa_status decode_frame(ooa_ac4_reader& r, const Ac4Inspection& info, std::span<
     block.dialogue_present = result.input.dialogue;
     block.emdf_payloads = result.input.emdf_payloads;
     r.storage.samples = std::move(result.pcm);
-    if (!block.lookahead_access_units) return deliver(r, block, result.updates, out);
+    if (!block.lookahead_access_units) return deliver(r, block, result.updates, result.slots, out);
     // The source clock advances on input. Metadata follows the oldest
     // audible block, including during a splice or a multi-block drain.
-    r.pending.push_back({block, std::move(result.updates)});
+    r.pending.push_back({block, std::move(result.updates), std::move(result.slots)});
     return r.storage.samples.empty() ? OOA_NEED_INPUT : deliver_pending(r, out);
 }
 
@@ -313,7 +323,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & OOA_AC4_BIND_ANCHORS)
+    if (flags & OOA_AC4_AJOC_BIND_SLOTS)
+        minimum = OOA_END_FIELD(ooa_ac4_block, slots);
+    else if (flags & OOA_AC4_BIND_ANCHORS)
         minimum = OOA_END_FIELD(ooa_ac4_block, object_anchors);
     else if (flags & OOA_AC4_BIND_WIDTH)
         minimum = OOA_END_FIELD(ooa_ac4_block, object_widths);
@@ -506,6 +518,7 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_AJOC_BIND_SLOTS) && !(flags & ajoc_objects)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_ANCHORS) && !(flags & OOA_AC4_BIND_WIDTH)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_WIDTH) && !(flags & OOA_AC4_BIND_DIVERGENCE)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;

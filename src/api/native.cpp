@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
+#include "../renderers/oamd_gains.hpp"
+#ifdef OOA_ISF_HEADER
+#include OOA_ISF_HEADER
+#endif
+
 namespace host {
 using namespace ooa;
 ooa_slot slot_identity(const OamdSlot& slot) {
@@ -19,6 +24,56 @@ ooa_slot slot_identity(const OamdSlot& slot) {
     }
     return out;
 }
+
+ooa_status OOA_CALL ac4_slot_gains(uint32_t layout, const ooa_slot* slots, uint32_t signal_count,
+                                   uint32_t signal_index, double* gains, uint32_t channels) noexcept {
+    std::array<OamdSlot, 18> native; // Up to 17 full-band outputs plus a separate LFE.
+    if (!slots || !gains || signal_count > native.size() || signal_index >= signal_count || !channels)
+        return OOA_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < signal_count; ++i) {
+        const auto& slot = slots[i];
+        if (slot.kind == OOA_OAMD_BED) {
+            if (slot.bed_role > OOA_BED_LFE2) return OOA_INVALID_ARGUMENT;
+            native[i] = OamdBedSlot{slot.bed_instance, OamdSpeaker(slot.bed_role)};
+        } else if (slot.kind == OOA_OAMD_ISF) {
+            const OamdIsfSlot isf{slot.isf_format, OamdRing(slot.isf_ring), slot.isf_number};
+            if (!oamd_render::isf_row_index(isf)) return OOA_INVALID_ARGUMENT;
+            native[i] = isf;
+        } else if (slot.kind == OOA_OAMD_DYNAMIC && i != signal_index) {
+            native[i] = OamdDynamicSlot{slot.dynamic_ordinal};
+        } else {
+            return OOA_INVALID_ARGUMENT;
+        }
+    }
+    if (layout == OOA_LAYOUT_CUSTOM || layout == OOA_BINAURAL) return OOA_UNSUPPORTED;
+    return guarded([&]() -> ooa_status {
+        ooa_render_config config{};
+        config.layout = layout;
+        SpeakerLayout speakers;
+        if (render_target(config, speakers) != OOA_OK || speakers.size() != channels)
+            return OOA_INVALID_ARGUMENT;
+#ifdef OOA_HAVE_OAMD_RENDERER
+        auto target = oamd_render::qualify(std::move(speakers));
+        if (!target) return OOA_UNSUPPORTED;
+        const auto& slot = native[signal_index];
+        if (const auto* bed = std::get_if<OamdBedSlot>(&slot)) {
+            const auto row = oamd_render::bed_gains(*target, *bed, std::span(native).first(signal_count));
+            std::ranges::copy(row, gains);
+            return OOA_OK;
+        }
+#ifdef OOA_ISF_HEADER
+        if (oamd_render::prepare_isf(*target, etsi_ts103190::isf_matrices) != OamdRenderError::none)
+            return OOA_UNSUPPORTED;
+        if (const auto* row = oamd_render::isf_row(target->isf, std::get<OamdIsfSlot>(slot))) {
+            std::ranges::copy(*row, gains);
+            return OOA_OK;
+        }
+#endif
+#endif
+        return OOA_UNSUPPORTED;
+    });
+}
+
 #ifdef OOA_HAVE_BINDING
 namespace {
 template <class T> ooa_value value(const OamdValue<T>& item) {

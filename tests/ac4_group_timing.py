@@ -7,7 +7,7 @@ from ac4_ajoc_cli import AjocFile
 from ac4_mp4 import bits
 from ac4_precision import move, point
 from ac4_surround_cli import SPEAKERS
-from fixtures.ac4_adaptive import position, timing
+from fixtures.ac4_adaptive import bed_code, position, timing
 from fixtures.ac4_group_timing import group, packet
 
 
@@ -168,6 +168,28 @@ class GroupTiming(AjocFile):
             self.reject(mode, packet(0, u, dmx=d, oamd=group(GROUP), oamd_independent=False), 'corrupt')
             self.reject(mode, packet(0, u, dmx=d, oamd=extra), 'unsupported')
             self.reject(mode, packet(0, u, dmx=DMX_GROUP + properties(DOWN), oamd=common_only), 'unsupported')
+
+    def test_core_bed_distribution_in_group(self):
+        if not library.capabilities().get('ac4_ajoc_slots'):
+            self.skipTest('requires adaptive Core assignments')
+        # The common flag is in a separate OAMD substream. Both bed
+        # signals inherit its timing, Full uses a dynamic-only assignment.
+        def source(distribute):
+            common = [(1, 1), (1, 1), (distribute, 1), (0, 1)]
+            return packet(0, UMX_DMX + properties(UP), dmx=DMX_GROUP + [(2, 3)]*2,
+                          dmx_assignment=bed_code(0), oamd=bits(common + CORE))
+
+        plain, distributed = source(False), source(True)
+        with library.ac4_reader(ajoc='adaptive_core', bind_slots=True) as reader:
+            with self.assertRaises(ooa.Error) as failure:
+                reader.push(distributed)
+            self.assertEqual((failure.exception.status_name, failure.exception.diagnostic['stage']),
+                             ('unsupported', 'oamd'))
+            reader.reset()
+            block, = reader.decode([plain])
+            self.assertEqual([s.bed_role for s in block.slots], [0, 1])
+            self.assertEqual([u.sample_offset for u in block.object_updates], [49, 49])
+        self.assertEqual(decode('adaptive', plain)[0].pcm, decode('adaptive', distributed)[0].pcm)
 
     def test_full_without_source(self):
         # Static Core has no DMX schedule. Adaptive Core can finish

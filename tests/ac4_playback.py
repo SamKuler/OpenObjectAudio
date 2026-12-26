@@ -244,6 +244,34 @@ class Playback(unittest.TestCase):
                             out = switched(playback, chunks, wanted)
                         self.compare(out, wanted, modes, units, span=max(fractions), **options)
 
+    def test_independent_assignments(self):
+        if not library.capabilities().get('ac4_ajoc_slots'):
+            self.skipTest('requires A-JOC assignments')
+        from fixtures.ac4_adaptive import assigned_full, bed_code, bed_list, isf_config, metadata
+        from fixtures.ac4_hfr import _source
+        from fixtures.ac4_presentations import multiplex
+        wanted = (7, 0, 7, 0)
+        units = []
+        for seq in range(len(wanted)):
+            bed = assigned_full(5, True, seq, isf_config(0), 4, dmx_assignment=bed_list(4, 0, 2),
+                                dmx=metadata(4, True, seq, True, fixed=2))
+            isf = assigned_full(5, False, seq, bed_code(1), 3, dmx_assignment=isf_config(0),
+                                dmx=metadata(4, False, seq, True, fixed=4))
+            sources = (_source(bed, 13, 14, 5), _source(isf, 13, 5, 6))
+            units.append(multiplex(seq, 13, sources, order=(seq%2, 1-seq%2)))
+        core = dict(ajoc='adaptive_core', qin_order=True, bind_slots=True)
+        full = dict(ajoc='adaptive', bind_slots=True)
+        for modes, first, second in (({7: core, 0: core}, [2, 2, 2, 4, 4], [3]*4),
+                                     ({7: full, 0: full}, [2, 3, 3, 3, 3, 4], [2, 2, 2, 4, 4])):
+            with self.subTest(mode=modes[0]['ajoc']):
+                with library.ac4_playback(modes) as playback:
+                    intervals = switched(playback, units, wanted)
+                    playback.reset()
+                self.compare(intervals, wanted, modes, units)
+                for interval in intervals:
+                    self.assertEqual([s.kind for s in interval.programs[0][0].slots], first)
+                    self.assertEqual([s.kind for s in interval.programs[7][0].slots], second)
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

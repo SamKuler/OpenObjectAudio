@@ -33,7 +33,8 @@ struct OamdSchedule {
 // In a group containing only A-JOC, the separate substream carries
 // common data and optional group timing. Both sets of properties are in-band.
 [[nodiscard]] std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t> data,
-                                                                unsigned frame_samples, bool iframe_global);
+                                                                unsigned frame_samples, bool iframe_global,
+                                                                bool bind_bed = false);
 
 // One non-alternative group of dynamic objects. The clock
 // is the output PCM clock for this AU. Updates are ordered by sample,
@@ -60,7 +61,7 @@ public:
     // Start at b_umx_timing in the full decode portion of audio_data_ajoc().
     [[nodiscard]] std::vector<ObjectUpdate> decode_upmix(BitReader& bits, unsigned objects,
                                                         bool independent, unsigned frame_samples,
-                                                        bool iframe_global, bool lfe_first,
+                                                        bool iframe_global, unsigned first_dynamic,
                                                         const OamdSchedule* downmix = nullptr,
                                                         const std::optional<OamdSchedule>& group = std::nullopt);
 

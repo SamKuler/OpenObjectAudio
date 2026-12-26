@@ -12,9 +12,9 @@ RATES = {
 }
 
 
-def _source(unit, index, dmx_assignment_bits=1):
+def _source(unit, index, dmx_assignment_bits=1, umx_assignment_bits=1):
     # ac4_objects_cli.frame, ac4_ajoc_cli.frame and ac4_group_timing.packet
-    # use one presentation, dynamic objects and short, explicit sizes.
+    # use one presentation and short, explicit sizes.
     data = unit[4:]
     stream = ''.join(f'{b:08b}' for b in data)
     assert int(stream[14:18], 2) == index
@@ -31,7 +31,7 @@ def _source(unit, index, dmx_assignment_bits=1):
         # b_ajoc, b_lfe, b_static_dmx, optional downmix count and assignment.
         pos += 3 + (4+dmx_assignment_bits)*(stream[pos+2] == '0')
         pos += 1 + 3*int(stream[pos])  # Common OAMD in the audio descriptor.
-        pos += 4 + 4*(stream[pos:pos+4] == '1111') + 1
+        pos += 4 + 4*(stream[pos:pos+4] == '1111') + umx_assignment_bits
     else:
         pos += 6  # b_ajoc, n_objects_code, b_dynamic_objects, b_lfe.
     pos += 2  # b_sf_multiplier, b_bitrate_info
@@ -52,14 +52,16 @@ def _source(unit, index, dmx_assignment_bits=1):
     return int(stream[18]), int(stream[25:28], 2), pres, oamd, descriptor, audio, payloads
 
 
-def fragment(unit, index, fraction, seq, *, order=None, cuts=None, next_seq=None, dmx_assignment_bits=1):
+def fragment(unit, index, fraction, seq, *, order=None, cuts=None, next_seq=None,
+             dmx_assignment_bits=1, umx_assignment_bits=1):
     """Return F AC40 packets for an ordinary object sync frame at RATES[index, fraction].
 
     order lists original substream indices in transmission order. cuts maps
     original indices to F-1 byte positions, repeated positions give empty slices.
     At a splice, next_seq selects the first nonzero counter after zero.
     """
-    sync, compat, pres, oamd, descriptor, audio, payloads = _source(unit, RATES[index, fraction], dmx_assignment_bits)
+    source = _source(unit, RATES[index, fraction], dmx_assignment_bits, umx_assignment_bits)
+    sync, compat, pres, oamd, descriptor, audio, payloads = source
     count = len(payloads)
     if order is None:
         order = tuple(range(count))

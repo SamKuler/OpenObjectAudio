@@ -44,7 +44,8 @@ struct Mp4Config {
 // DSI v1 or in the TOC for a version-0 DSI.
 [[nodiscard]] PresentationSelection select_presentation(const Mp4Config& config, const Ac4Inspection& info,
                                                          std::optional<unsigned> index,
-                                                         std::optional<unsigned> id) noexcept;
+                                                         std::optional<unsigned> id,
+                                                         bool validate_upmix = false) noexcept;
 
 using Mp4Track = mp4::AudioTrack<Mp4Config>;
 

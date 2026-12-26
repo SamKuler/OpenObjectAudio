@@ -31,9 +31,9 @@ struct Metadata {
 
     unsigned prefix() { return read() ? 2 + read() : 0; } // 0, 10, 11
 
-    void common_data() {
+    void common_data(bool bind_bed) {
         if (!read()) (void)read(5); // TS 103 448 §5.1.5 ignores master_screen_size_ratio.
-        (void)read(); // Bed distribution.
+        if (read() && bind_bed) throw "unsupported AC-4 A-JOC bed distribution"sv;
         if (read()) {
             unsigned size = 1;
             if (read() && !variable_bits(bits, 2, 2, size))
@@ -70,8 +70,8 @@ struct Metadata {
         return schedule;
     }
 
-    std::optional<OamdSchedule> substream_timing(unsigned samples, bool iframe_global) {
-        if (read()) common_data();
+    std::optional<OamdSchedule> substream_timing(unsigned samples, bool iframe_global, bool bind_bed = false) {
+        if (read()) common_data(bind_bed);
         if (!read()) return std::nullopt;
         return timing(samples, iframe_global);
     }
@@ -267,10 +267,10 @@ OamdSchedule require_timing(const std::optional<OamdSchedule>& group) {
 } // namespace
 
 std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t> data,
-                                                    unsigned frame_samples, bool iframe_global) {
+                                                    unsigned frame_samples, bool iframe_global, bool bind_bed) {
     BitReader bits(data);
     Metadata md{bits};
-    const auto schedule = md.substream_timing(frame_samples, iframe_global);
+    const auto schedule = md.substream_timing(frame_samples, iframe_global, bind_bed);
     // §6.2.8.4 skips every A-JOC signal in oamd_dyndata_multi.
     md.end_substream();
     return schedule;
@@ -296,7 +296,7 @@ std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned ob
 }
 
 std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned objects, bool independent,
-                                                  unsigned frame_samples, bool iframe_global, bool lfe_first,
+                                                  unsigned frame_samples, bool iframe_global, unsigned first_dynamic,
                                                   const OamdSchedule* downmix,
                                                   const std::optional<OamdSchedule>& group) {
     // §6.2.3.4. When b_umx_timing is clear the derive bit is present
@@ -308,8 +308,7 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
         if (!downmix) throw "AC-4 OAMD timing references absent downmix"sv;
         schedule = *downmix;
     } else schedule = require_timing(group);
-    return decode_blocks(bits, objects, independent, schedule, Source::upmix,
-                         lfe_first ? std::optional{0u} : std::nullopt);
+    return decode_blocks(bits, objects, independent, schedule, Source::upmix, std::nullopt, first_dynamic);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,

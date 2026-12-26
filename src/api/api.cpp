@@ -118,6 +118,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_AJOC_RATES:
     case OOA_CAP_AC4_AJOC_ADAPTIVE:
     case OOA_CAP_AC4_AJOC_ADAPTIVE_CORE:
+    case OOA_CAP_AC4_AJOC_SLOTS:
     case OOA_CAP_AC4_DIRECT_QMF:
     case OOA_CAP_AC4_AJOC_GROUP_TIMING:
 #endif
@@ -227,7 +228,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_MPEGH_FD_BED_DOWNMIX)
+        if (q.feature > OOA_CAP_AC4_AJOC_SLOTS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);
@@ -409,7 +410,8 @@ extern "C" OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t major, uint32_t m
                          truehd_feed_drop_from,
                          truehd_feed_next_unit,
                          truehd_feed_info,
-                         truehd_add_head_pose};
+                         truehd_add_head_pose,
+                         ac4_slot_gains};
     std::memcpy(out, &api, api.written_size);
     return OOA_OK;
 }

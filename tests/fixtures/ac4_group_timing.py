@@ -16,7 +16,7 @@ def group(timing, *, common=False):
 
 
 def packet(seq, umx, *, dmx=None, oamd=None, lfe=False, index=13,
-           oamd_independent=True, audio_independent=None):
+           oamd_independent=True, audio_independent=None, dmx_assignment=((1, 1),)):
     """Three reconstructed points from a static bed or two adaptive points, plus optional LFE."""
     sync = seq == 0
     independent = sync if audio_independent is None else audio_independent
@@ -31,7 +31,7 @@ def packet(seq, umx, *, dmx=None, oamd=None, lfe=False, index=13,
     presentation = bits([(0, 1), (96, 7), (0, 1), (1, 5), (0, 4 if adaptive else 7)])
     if oamd is None:
         return frame(3 + lfe, seq, index=index, independent=independent, adaptive=adaptive,
-                     dmx_count=2, objects=3, audio=audio, presentation=presentation)
+                     dmx_count=2, dmx_assignment=dmx_assignment, objects=3, audio=audio, presentation=presentation)
 
     # Presentation 0, OAMD 1 and audio 2, each with its own dependency bit.
     toc = [(2, 2), (seq, 10), (0, 1), (1, 1), (index, 4), (sync, 1), (1, 1), (0, 2)]
@@ -43,7 +43,7 @@ def packet(seq, umx, *, dmx=None, oamd=None, lfe=False, index=13,
     toc += [(0, 10), (0, 1), (0, 3), (0, 3), (sync, 1), (0, 2)]
     toc += [(0b10101, 5), (oamd_independent, 1), (1, 2), (1, 1), (lfe, 1), (not adaptive, 1)]
     if adaptive:
-        toc += [(1, 4), (1, 1)]
+        toc += [(1, 4)] + list(dmx_assignment)
     toc += [(0, 1), (2, 4), (1, 1), (0, 2), (independent, 1), (2, 2), (0, 1)]
     payload = pack('>H', len(audio) << 1) + audio + bits([(0, 4), (1, 7), (0, 3)])
     parts = (presentation, oamd, payload)

@@ -4,6 +4,7 @@
 #include <ooa/oamd_renderer.hpp>
 #include "../oamd_isf_format.hpp"
 
+#include <numeric>
 #include <utility>
 
 namespace ooa::oamd_render {
@@ -49,6 +50,7 @@ struct Target {
 [[nodiscard]] Gains polar_bed(const Target&, OamdSpeaker, double depth_shift);
 [[nodiscard]] OamdRenderError polar_isf(const Target&, OamdIsfSlot, const OamdTrimConfig&, bool warp, Gains&);
 [[nodiscard]] std::optional<Target> qualify(SpeakerLayout layout);
+[[nodiscard]] Gains bed_gains(const Target&, const OamdBedSlot&, std::span<const OamdSlot>);
 
 [[nodiscard]] XYZ coordinate(SpeakerRole role);
 [[nodiscard]] PannerSpeakers panner_speakers(const Target& target, OamdZones zones);
@@ -56,6 +58,14 @@ struct Target {
 [[nodiscard]] double controlled_y(double y, bool warp, double balance);
 [[nodiscard]] double trim_db(const OamdTrimConfig& trim, const Target& target, const XYZ& position);
 
+// TS 103 190-2 Table 61 and TS 103 420 Table 11b share the M/U/L/Z sequence.
+[[nodiscard]] constexpr std::optional<unsigned> isf_row_index(OamdIsfSlot slot) {
+    if (slot.format >= detail::isf_rings.size()) return {};
+    const auto& counts = detail::isf_rings[slot.format];
+    const auto ring = static_cast<unsigned>(slot.ring);
+    if (ring >= counts.size() || slot.number == 0 || slot.number > counts[ring]) return {};
+    return std::accumulate(counts.begin(), counts.begin() + ring, slot.number - 1);
+}
 [[nodiscard]] OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> tables);
 [[nodiscard]] const std::vector<float>* isf_row(const IsfMatrices& matrices, OamdIsfSlot slot);
 [[nodiscard]] OamdRenderError isf_control_row(const Target& target, OamdIsfSlot slot,

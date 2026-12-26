@@ -167,6 +167,9 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 106
                            offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose),
 #endif
+#if OOA_ABI_MINOR >= 109
+                           offsetof(ooa_api_v1, ac4_slot_gains) + sizeof(api.ac4_slot_gains),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -225,6 +228,10 @@ static void test_prefix(void) {
             if (ends[i] >= offsetof(ooa_api_v1, truehd_add_head_pose))
                 CHECK(copied.truehd_feed_info == api.truehd_feed_info);
 #endif
+#if OOA_ABI_MINOR >= 109
+            if (ends[i] >= offsetof(ooa_api_v1, ac4_slot_gains))
+                CHECK(copied.truehd_add_head_pose == api.truehd_add_head_pose);
+#endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }
     }
@@ -265,7 +272,11 @@ static void test_prefix(void) {
     query.struct_size = offsetof(ooa_capability_query, required_flags);
     memset(&info, 0xbf, sizeof(info));
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
-#if OOA_ABI_MINOR >= 108
+#if OOA_ABI_MINOR >= 109
+    const uint32_t last_feature = OOA_CAP_AC4_AJOC_SLOTS;
+    CHECK(api.ac4_slot_gains);
+    CHECK(supports(OOA_CAP_AC4_AJOC_SLOTS) == supports(OOA_CAP_AC4_AJOC_ADAPTIVE_CORE));
+#elif OOA_ABI_MINOR >= 108
     const uint32_t last_feature = OOA_CAP_MPEGH_FD_BED_DOWNMIX;
 #elif OOA_ABI_MINOR >= 105
     const uint32_t last_feature = OOA_CAP_MPEGH_FD_FDP;

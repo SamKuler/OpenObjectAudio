@@ -4,11 +4,13 @@
 #include "fields.hpp"
 #include "frame_clock.hpp"
 #include "../audio_math.hpp"
+#include "../oamd_isf_format.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <limits>
+#include <numeric>
 #include <tuple>
 #include <utility>
 
@@ -134,6 +136,12 @@ std::pair<std::size_t, std::size_t> audio_range(std::span<const std::uint8_t> by
 // b_audio_ndot can vary between the first fragment and its continuations.
 Ac4Audio audio_coding(Ac4Audio a) {
     a.independent_mask = 0;
+    // Shared payloads have one syntax but can have distinct speaker
+    // assignments per presentation. The decoder checks the selected
+    // slots. Core skips the upmix payload after the control header.
+    a.ajoc_downmix_assignment = a.ajoc_upmix_assignment = {};
+    a.ajoc_distribute_bed = false;
+    a.ajoc_upmix_static_count = 0;
     return a;
 }
 
@@ -240,36 +248,57 @@ class Directory {
     }
 
     unsigned isf() {
-        constexpr unsigned sizes[]{4, 8, 10, 14, 15, 30};
         const auto config = read(3);
-        if (config >= std::size(sizes)) throw "reserved AC-4 ISF configuration"sv;
-        return sizes[config];
+        if (config >= detail::isf_rings.size()) throw "reserved AC-4 ISF configuration"sv;
+        return config;
     }
 
-    // Part 2 tables 63–66. Count only fullband static objects. The two LFE
-    // flags in a bed assignment are ignored for A-JOC per §6.3.2.10.8.2.
-    unsigned ajoc_assignment(unsigned signals) {
-        unsigned assigned{};
+    // Part 2 §§6.2.1.10, 6.3.2.10.8. The last array element is
+    // the low bit of a packed mask. A-JOC ignores both LFE flags.
+    unsigned ajoc_assignment(unsigned signals, Ac4AjocAssignment& assignment) {
+        using Kind = Ac4AjocAssignment::Kind;
+        Kind kind;
+        unsigned assigned{}, value{};
         if (read()) {
-            assigned = isf();
+            kind = Kind::isf;
+            value = isf();
+            const auto& rings = detail::isf_rings[value];
+            assigned = std::accumulate(rings.begin(), rings.end(), 0u);
         } else if (read()) {
-            constexpr unsigned beds[]{2, 3, 5, 7, 9, 7, 9, 11};
-            assigned = beds[read(3)];
+            // Table 63 expressed in the standard groups of Table 65.
+            constexpr unsigned masks[]{0x01, 0x03, 0x0b, 0x4b, 0xab, 0x1b, 0x5b, 0xbb};
+            kind = Kind::standard_bed;
+            value = masks[read(3)];
         } else if (read()) {
             if (read()) {
-                assigned = static_cast<unsigned>(std::popcount(read(17) & ~((1U << 3) | (1U << 16))));
+                kind = Kind::individual_bed;
+                value = read(17) & ~((1U << 3) | (1U << 16));
+                assigned = static_cast<unsigned>(std::popcount(value));
             } else {
-                const auto flags = read(10);
-                assigned = 2 * static_cast<unsigned>(std::popcount(flags & 0x1f9U)) + ((flags >> 1) & 1);
+                kind = Kind::standard_bed;
+                value = read(10) & ~((1U << 2) | (1U << 9));
             }
         } else {
-            assigned = 1 + read(static_cast<unsigned>(std::bit_width(signals - 1)));
-            if (assigned > signals) throw "invalid AC-4 bed assignment count"sv;
-            for (unsigned i = 0; i < assigned; ++i)
-                if (read(4) == 3) throw "reserved AC-4 bed assignment"sv;
-            return assigned;
+            const auto minus_one = read(static_cast<unsigned>(std::bit_width(signals - 1)));
+            if (minus_one >= signals) throw "invalid AC-4 bed assignment count"sv;
+            assigned = minus_one + 1;
+            kind = Kind::individual_bed;
+            for (unsigned i = 0; i < assigned; ++i) {
+                const auto speaker = read(4);
+                if (speaker == 3) throw "reserved AC-4 bed assignment"sv;
+                // Table 66 requires table order. A mask represents the
+                // list exactly only for distinct, increasing indices.
+                const auto bit = 1U << speaker;
+                if (bit <= value) kind = Kind::none;
+                value |= bit;
+            }
         }
+        // Every selected standard group except C contributes a pair.
+        if (kind == Kind::standard_bed)
+            assigned = 2 * static_cast<unsigned>(std::popcount(value)) - ((value >> 1) & 1);
         if (assigned > signals) throw "AC-4 static objects exceed A-JOC signals"sv;
+        assignment.kind = assigned ? kind : Kind::none;
+        assignment.value = static_cast<std::uint16_t>(value);
         return assigned;
     }
 
@@ -283,11 +312,12 @@ class Directory {
                 downmix = read(4) + 1;
                 a.ajoc_downmix_dynamic_only = read();
                 if (!a.ajoc_downmix_dynamic_only)
-                    a.ajoc_downmix_static_count = static_cast<std::uint8_t>(ajoc_assignment(downmix));
+                    a.ajoc_downmix_static_count =
+                        static_cast<std::uint8_t>(ajoc_assignment(downmix, a.ajoc_downmix_assignment));
             }
             if (read()) { // Bounded OAMD common data (§6.2.8.1).
                 if (!read()) (void)read(5);
-                (void)read();
+                a.ajoc_distribute_bed = read();
                 a.ajoc_oamd_extension = read();
                 if (a.ajoc_oamd_extension) skip_bytes(read() ? variable(2, 2) : 1);
             }
@@ -296,7 +326,8 @@ class Directory {
             if (a.lfe && upmix == std::numeric_limits<unsigned>::max())
                 throw "AC-4 object count overflow"sv;
             a.ajoc_dynamic_only = read();
-            if (!a.ajoc_dynamic_only) ajoc_assignment(upmix);
+            if (!a.ajoc_dynamic_only)
+                a.ajoc_upmix_static_count = ajoc_assignment(upmix, a.ajoc_upmix_assignment);
             a.ajoc_downmix_count = downmix + a.lfe;
             a.object_count = upmix + a.lfe;
             return;

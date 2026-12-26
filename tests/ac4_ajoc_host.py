@@ -69,6 +69,37 @@ class AjocCore(unittest.TestCase):
 
 
 class AjocObjects(unittest.TestCase):
+    def test_full_assignment_selection(self):
+        if not library.capabilities().get('ac4_ajoc_slots'):
+            self.skipTest('requires A-JOC assignments')
+        from fixtures.ac4_adaptive import assigned_full, bed_code
+        for mode in ('objects', 'wet', 'adaptive'):
+            lfe = mode != 'objects'
+            units = [assigned_full(5, lfe, i, bed_code(1), 3, mode=mode, index=11) for i in range(3)]
+            dynamic = [assigned_full(5, lfe, i, [(1, 1)], mode=mode, index=11) for i in range(3)]
+            with self.subTest(mode=mode):
+                with library.ac4_reader(ajoc=mode) as reader:
+                    with self.assertRaises(ooa.Error) as failed:
+                        reader.push(units[0])
+                    self.assertEqual(failed.exception.status_name, 'unsupported')
+                    reader.reset(epoch=0)
+                    original = list(reader.decode(dynamic))
+                with library.ac4_reader(ajoc=mode, bind_slots=True) as reader:
+                    # Reset while all three QMF blocks are pending.
+                    for unit in dynamic:
+                        self.assertEqual(reader.push(unit), (len(unit), None))
+                    reader.reset(epoch=0)
+                    blocks = list(reader.decode(units))
+                    reader.reset(epoch=0)
+                    restored = list(reader.decode(dynamic))
+                self.assertEqual([replace(b, slots=()) for b in restored], original)
+                self.assertEqual([b.pcm for b in blocks], [b.pcm for b in original])
+                self.assertEqual(len(blocks), 3)
+                for b in blocks:
+                    self.assertEqual([s.bed_role for s in b.slots if s.kind == 2], [3]*lfe + [0, 1, 2])
+                    self.assertEqual([s.dynamic_ordinal for s in b.slots if s.kind == 4], [0, 1])
+                    self.assertEqual([u.gain for u in b.object_updates], [1]*lfe + [0, 1, 1, 1, 1])
+
     def test_wet_selection_and_history(self):
         packets = wet_program()
         with library.ac4_reader(ajoc='objects') as reader:

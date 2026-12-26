@@ -25,7 +25,7 @@ class Availability(unittest.TestCase):
             self.assertEqual(report['ac4_direct_object_substreams'], tier)
         object_features = ('ac4_ajoc_objects', 'ac4_ajoc_wet', 'ac4_ajoc_rates',
                            'ac4_ajoc_adaptive', 'ac4_ajoc_adaptive_core', 'ac4_direct_qmf',
-                           'ac4_ajoc_group_timing')
+                           'ac4_ajoc_group_timing', 'ac4_ajoc_slots')
         for feature, options, minor in (('ac4_asf', {}, 61),
                                         ('ac4_asf_multichannel', dict(multichannel=True), 62),
                                         ('ac4_asf_seven_channels', dict(seven_channels=True), 63),
@@ -53,7 +53,8 @@ class Availability(unittest.TestCase):
                                         ('ac4_oamd_anchors', dict(direct_objects=True, bind_oamd=True,
                                                                  bind_anchors=True), 91),
                                         ('ac4_direct_lfe', dict(direct_objects=True, direct_lfe=True), 102),
-                                        ('ac4_direct_substreams', None, 103)):
+                                        ('ac4_direct_substreams', None, 103),
+                                        ('ac4_ajoc_slots', dict(ajoc='adaptive_core', bind_slots=True), 109)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled

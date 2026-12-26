@@ -13,7 +13,7 @@ from . import (END, NEED_INPUT, OK, OUT_HEADER, TRUEHD_RENDER, Array, Capability
                F64, I32, I64, P, Speaker, U32, U64, sized, unsigned)
 from ._pcm import _PcmReader, buffer_for
 from .render import LAYOUTS, NATIVE_PROFILES, POLAR_PROFILE, _set_custom_layout, filter_set
-from .scene import SlotStruct, Vec3
+from .scene import SignalSlot, SlotStruct, Vec3, copy_slots
 
 if TYPE_CHECKING:
     from .io import PcmBlock
@@ -209,18 +209,6 @@ class _Block(C.Structure):
 
 
 @dataclass(frozen=True)
-class SignalSlot:
-    """Identity of a signal before fourth-presentation rendering."""
-    kind: int
-    bed_instance: int
-    bed_role: int
-    isf_format: int
-    isf_ring: int
-    isf_number: int
-    dynamic_ordinal: int
-
-
-@dataclass(frozen=True)
 class UnitPosition:
     segment: int
     segment_offset: int
@@ -271,9 +259,7 @@ def _copy_block(block: _Block, *, custom: tuple[Speaker, ...] | None = None) -> 
             samples.frombytes(C.string_at(block.planes[i], block.frames * C.sizeof(C.c_float)))
         planes.append(samples)
     roles = tuple(block.speaker_roles[:block.channels]) if block.speaker_roles else ()
-    slots = tuple(SignalSlot(s.kind, s.bed_instance, s.bed_role, s.isf_format, s.isf_ring,
-                             s.isf_number, s.dynamic_ordinal)
-                  for s in block.slots[:block.channels]) if block.slots else ()
+    slots = copy_slots(block)
     layout = custom if block.layout == _TRUEHD_CUSTOM else _LAYOUT_NAMES.get(block.layout)
     return TruehdBlock(block.epoch, block.sample_rate, block.output_sample, block.delay_samples,
                        bool(block.filter_tail), _PRESENTATIONS[block.presentation], layout,

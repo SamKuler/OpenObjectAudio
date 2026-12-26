@@ -297,8 +297,10 @@ std::optional<XYZ> bed_position(Label label) {
     }
 }
 
+} // namespace
+
 // S448 Table 6. For Ls/Rs the input bed's Lb/Rb pair controls the fold-down gain.
-Gains bed_gains(const Target& target, const OamdBedSlot& bed, const std::vector<OamdSlot>& slots) {
+Gains bed_gains(const Target& target, const OamdBedSlot& bed, std::span<const OamdSlot> slots) {
     const auto has = [&](Label label) {
         return std::ranges::find(slots, OamdSlot{OamdBedSlot{bed.instance, label}}) != slots.end();
     };
@@ -381,6 +383,7 @@ Gains bed_gains(const Target& target, const OamdBedSlot& bed, const std::vector<
     return gains;
 }
 
+namespace {
 Error unavailable(OamdOrigin origin, OamdRenderDiagnostic& diagnostic) {
     diagnostic.property_origin = origin;
     return origin == OamdOrigin::reserved ? Error::reserved_metadata : Error::missing_metadata;

@@ -55,7 +55,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_grouped_channels", "ac4_embedded", "mpegh_fd_hoa_huffman",
             "ac4_oamd_width", "mpegh_fd_hoa_codebook", "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction",
             "dts_uhd_sync", "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments",
-            "mpegh_fd_fdp", "mpegh_fd_bed_downmix"]
+            "mpegh_fd_fdp", "mpegh_fd_bed_downmix", "ac4_ajoc_slots"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -77,7 +77,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "mpegh_fd_hoa_huffman": 89, "ac4_oamd_width": 90, "mpegh_fd_hoa_codebook": 90,
                  "ac4_oamd_anchors": 91, "mpegh_fd_hoa_spatial_prediction": 91, "dts_uhd_sync": 99,
                  "ac4_direct_lfe": 102, "ac4_direct_substreams": 103, "truehd_segments": 104,
-                 "mpegh_fd_fdp": 105, "mpegh_fd_bed_downmix": 108}
+                 "mpegh_fd_fdp": 105, "mpegh_fd_bed_downmix": 108, "ac4_ajoc_slots": 109}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).
@@ -318,7 +318,8 @@ TABLE = [
     ("truehd_feed_drop_from", (I32, P, U64), 104),
     ("truehd_feed_next_unit", (I32, P, P), 104),
     ("truehd_feed_info", (I32, P, P), 104),
-    ("truehd_add_head_pose", (I32, P, P), 106)]
+    ("truehd_add_head_pose", (I32, P, P), 106),
+    ("ac4_slot_gains", (I32, U32, P, U32, U32, P, U32), 109)]
 
 
 class Table(C.Structure):
@@ -1099,12 +1100,16 @@ class Library:
     def ac4_reader(self, *, input_mode: str = "byte_stream", epoch: int = 0,
                    multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,
                    direct_objects: bool = False, bind_oamd: bool = False,
-                   ajoc: str | None = None, qin_order: bool = False, direct_qmf: bool = False,
-                   direct_lfe: bool = False,
+                   ajoc: str | None = None, qin_order: bool = False, bind_slots: bool = False,
+                   direct_qmf: bool = False, direct_lfe: bool = False,
                    bind_zones: bool = False, bind_divergence: bool = False, bind_width: bool = False,
                    bind_anchors: bool = False, hfr: bool = False,
                    presentation_index: int | None = None, presentation_id: int | None = None) -> Ac4Reader:
         """Read AC-4 channels or objects. A-JOC modes include static or adaptive Core and Full outputs.
+        With bind_slots=True (ABI 1.109), ajoc="adaptive_core" identifies downmix
+        signals and requires qin_order=True for four or more full-band inputs.
+        Full modes "objects", "wet" and "adaptive" identify reconstructed
+        signals in upmix order, with the separate LFE first when present.
         Use bind_anchors=True (ABI 1.91) on bound objects for screen mapping,
         distance metadata, width, divergence and zones.
         With ac4_ajoc_group_timing (ABI 1.83), object updates follow the group OAMD
@@ -1120,8 +1125,8 @@ class Library:
         return Ac4Reader(self, input_mode=input_mode, epoch=epoch, multichannel=multichannel,
                          seven_channels=seven_channels, grouped_channels=grouped_channels,
                          direct_objects=direct_objects, bind_oamd=bind_oamd,
-                         ajoc=ajoc, qin_order=qin_order, direct_qmf=direct_qmf, direct_lfe=direct_lfe,
-                         bind_zones=bind_zones,
+                         ajoc=ajoc, qin_order=qin_order, bind_slots=bind_slots,
+                         direct_qmf=direct_qmf, direct_lfe=direct_lfe, bind_zones=bind_zones,
                          bind_divergence=bind_divergence, bind_width=bind_width, bind_anchors=bind_anchors,
                          hfr=hfr, presentation_index=presentation_index,
                          presentation_id=presentation_id)

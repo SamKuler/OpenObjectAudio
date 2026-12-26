@@ -56,7 +56,7 @@ PY
 }
 
 check_cases "$build" ac4_asf_tables ac4_ajoc_tables ac4_surround_cli ac4_direct_substreams_mp4_qmf \
-  ac4_ajoc_objects_cli ac4_ajoc_wet_cli ac4_adaptive_cli ac4_scene dts_ace dts_ace_mp4 \
+  ac4_ajoc_objects_cli ac4_ajoc_wet_cli ac4_adaptive_cli ac4_adaptive_core_cli ac4_scene dts_ace dts_ace_mp4 \
   dts_ace_host dts_ace_file_cli mpegh_fdp_python mpegh_hoa_fdp_python mpegh_spatial_prediction \
   mpegh_directions_python mpegh_vectors_python mpegh_codebook_python file_io io_render
 
@@ -91,7 +91,8 @@ check_cases "$consumer" installed_ac4 installed_ac4_ajoc installed_ac4_python in
   installed_ac4_surround installed_dts_ace installed_dts_express installed_mpegh installed_mpegh_python \
   installed_python installed_adm_sxml \
   installed_mpegh_prediction installed_mpegh_vectors installed_mpegh_codebook \
-  installed_io installed_file_io installed_io_render installed_ac4_scene installed_ac4_adaptive
+  installed_io installed_file_io installed_io_render installed_ac4_scene installed_ac4_playback \
+  installed_ac4_adaptive installed_ac4_adaptive_core
 
 # Compare the installed HOA predictor against the source table.
 lib="$sdk/lib/libooa.so"

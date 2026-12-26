@@ -53,6 +53,17 @@ struct Ac4Substream {
     std::optional<Source> fragment_source{};
 };
 
+// Part 2 Tables 61 and 63–66. Each Core or Full assignment has at most one static prefix.
+// The separate b_lfe is outside these masks. An unordered or repeated
+// individual assignment still defines a count for Full matrix decoding.
+struct Ac4AjocAssignment {
+    enum class Kind : std::uint8_t { none, standard_bed, individual_bed, isf };
+    Kind kind{};
+    std::uint16_t value{}; // Standard group mask, individual speaker mask, or isf_config.
+    bool is_bed() const noexcept { return kind == Kind::standard_bed || kind == Kind::individual_bed; }
+    bool operator==(const Ac4AjocAssignment&) const = default;
+};
+
 struct Ac4Audio {
     std::optional<unsigned> substream_index{}, hsf_substream{}; // Absent for external groups.
     unsigned sample_rate{}, substream_version{};
@@ -67,6 +78,9 @@ struct Ac4Audio {
     bool ajoc_oamd_extension{}; // Additional common data in ac4_substream_info_ajoc.
     bool ajoc_downmix_dynamic_only{}; // Adaptive downmix assignment, excluding the separate LFE.
     std::uint8_t ajoc_downmix_static_count{}; // Bed or ISF prefix of the 1–16 full-band inputs.
+    bool ajoc_distribute_bed{}; // Common OAMD, applies to the bed of the selected decode mode.
+    unsigned ajoc_upmix_static_count{}; // Excludes the optional LFE, like the downmix count above.
+    Ac4AjocAssignment ajoc_downmix_assignment{}, ajoc_upmix_assignment{};
     bool operator==(const Ac4Audio&) const = default;
 };
 

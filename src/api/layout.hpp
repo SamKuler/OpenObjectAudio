@@ -321,7 +321,7 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(truehd_feed_schedule), OOA_FIELD_END(truehd_feed_finish), OOA_FIELD_END(truehd_feed_next_request),
     OOA_FIELD_END(truehd_feed_deliver), OOA_FIELD_END(truehd_feed_fail), OOA_FIELD_END(truehd_feed_cancel),
     OOA_FIELD_END(truehd_feed_drop_from), OOA_FIELD_END(truehd_feed_next_unit), OOA_FIELD_END(truehd_feed_info),
-    OOA_FIELD_END(truehd_add_head_pose))
+    OOA_FIELD_END(truehd_add_head_pose), OOA_FIELD_END(ac4_slot_gains))
 OOA_LAYOUT(ooa_truehd_feed_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(window), OOA_FIELD_END(max_attempts),
     OOA_FIELD_END(max_segment_bytes))
@@ -383,7 +383,7 @@ OOA_LAYOUT(ooa_ac4_block,
     OOA_FIELD_END(object_zones), OOA_FIELD_END(object_divergence), OOA_FIELD_END(rate_fraction),
     OOA_FIELD_END(audio_frame_rate_index), OOA_FIELD_END(presentation_index), OOA_FIELD_END(presentation_count),
     OOA_FIELD_END(presentation_id), OOA_FIELD_END(presentation_id_present), OOA_FIELD_END(object_widths),
-    OOA_FIELD_END(object_anchors))
+    OOA_FIELD_END(object_anchors), OOA_FIELD_END(slots))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))

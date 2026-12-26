@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 108u
+#define OOA_ABI_MINOR 109u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -287,7 +287,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        /* ABI 1.105. Optional local tables for frequency-domain prediction. */
        OOA_CAP_MPEGH_FD_FDP,
        /* ABI 1.108. Coded passive speaker-bed downmix. Query with zero flags. */
-       OOA_CAP_MPEGH_FD_BED_DOWNMIX };
+       OOA_CAP_MPEGH_FD_BED_DOWNMIX,
+       /* ABI 1.109. A-JOC Core and Full signal identities. Query with zero flags. */
+       OOA_CAP_AC4_AJOC_SLOTS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1883,7 +1885,12 @@ enum {
        Several LFEs in one group return OOA_UNSUPPORTED. Groups without an
        LFE keep OBJECT_SIGNALS. Without this flag a direct LFE returns
        OOA_UNSUPPORTED. */
-    OOA_AC4_DIRECT_LFE = 2097152u
+    OOA_AC4_DIRECT_LFE = 2097152u,
+    /* ABI 1.109. Bind the signalled bed or ISF prefix and dynamic suffix.
+       ADAPTIVE_CORE uses the downmix assignment and requires QIN_ORDER
+       above three full-band inputs. OBJECTS, WET and ADAPTIVE use the
+       independent upmix assignment. Supply a block through slots. */
+    OOA_AC4_AJOC_BIND_SLOTS = 4194304u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -1988,6 +1995,12 @@ typedef struct {
     /* ABI 1.91. One anchor per update with BIND_ANCHORS, otherwise NULL.
        Ignore for dedicated LFE. Same lifetime and order as object_updates. */
     const ooa_ac4_anchor* object_anchors;
+    /* ABI 1.109. With AJOC_BIND_SLOTS, channels identities in interleaved
+       signal order, including the separate LFE first when present.
+       Same lifetime as pcm. object_updates index these slots. Only dynamic
+       slots carry positions. Apply activity and gain to all slot kinds.
+       NULL unless requested. Read interval blocks using blocks.stride. */
+    const ooa_slot* slots;
 } ooa_ac4_block;
 
 /* ABI 1.86. A group of independently decoded presentations on a common
@@ -3045,6 +3058,14 @@ typedef struct {
        other layouts return OOA_UNSUPPORTED. After finish OOA_INVALID_STATE,
        after a stream error that error until reset. */
     ooa_status(OOA_CALL* truehd_add_head_pose)(ooa_truehd_reader*, const ooa_head_pose*);
+    /* ABI 1.109. Worker-thread routing for a bed or ISF signal. Supply
+       the block's complete slot array. Returns channels signed amplitude
+       gains in layout order, before timed activity and gain. Requires
+       native OAMD rendering and, for ISF, a matching standard matrix.
+       Use ac4_point_gains and its extensions for dynamic slots. */
+    ooa_status(OOA_CALL* ac4_slot_gains)(uint32_t layout, const ooa_slot* slots,
+                                        uint32_t signal_count, uint32_t signal_index,
+                                        double* gains, uint32_t channels);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

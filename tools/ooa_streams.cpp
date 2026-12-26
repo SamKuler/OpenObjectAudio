@@ -9,6 +9,7 @@
 #include "../src/ac4/movie.hpp"
 #include "../src/ac4/pcm.hpp"
 #include <deque>
+#include <map>
 #endif
 #include "../src/mpegh/mp4.hpp"
 #include "../src/container/pcm_edits.hpp"
@@ -1462,10 +1463,15 @@ struct PcmExport {
     }
 
     void emit(std::span<float> pcm, unsigned channels) {
+        emit(pcm, channels, [](auto, auto) {});
+    }
+
+    void emit(std::span<float> pcm, unsigned channels, auto wrote) {
         if (++units <= preroll || pcm.empty()) return;
         const auto count = static_cast<unsigned>(pcm.size() / channels);
         if (!edits) {
             ++media_units;
+            wrote(frames, count);
             frames += count;
             write_pcm(output, pcm);
             return;
@@ -1475,6 +1481,7 @@ struct PcmExport {
         edits->write(count, [&](std::uint64_t destination, std::size_t first, std::size_t n) {
             if (destination != frames) seek(destination, channels);
             write_bytes(output, pcm.data() + first * channels, n * channels * sizeof(float));
+            wrote(destination, n);
             frames = destination + n;
             used = true;
         });
@@ -1505,9 +1512,63 @@ struct PcmExport {
 #endif
 
 #ifdef OOA_HAVE_AC4_ASF
+// Edits can repeat or reorder the same source. Keep a range only where
+// the assignment changes or where the movie leaves a gap between writes.
+struct AjocAssignments {
+    struct Range {
+        std::uint64_t end;
+        std::vector<OamdSlot> slots;
+    };
+    std::map<std::uint64_t, Range> output;
+
+    void record(std::uint64_t first, std::uint64_t count, const std::vector<OamdSlot>& slots) {
+        if (slots.empty()) return;
+        auto after = output.lower_bound(first);
+        auto end = first + count;
+        // A reverse edit can place the following range before this one.
+        if (after != output.end() && after->first == end && after->second.slots == slots) {
+            end = after->second.end;
+            after = output.erase(after);
+        }
+        if (after != output.begin()) {
+            auto& prev = std::prev(after)->second;
+            if (prev.end == first && prev.slots == slots) {
+                prev.end = end;
+                return;
+            }
+        }
+        output.emplace_hint(after, first, Range{end, slots});
+    }
+
+    void report(std::ostream& out) const {
+        // TS 103 190-2 tables 64–66, in OamdSpeaker order.
+        constexpr const char* names[]{"L", "R", "C", "LFE", "Ls", "Rs", "Lb", "Rb", "Tfl",
+                                      "Tfr", "Tsl", "Tsr", "Tbl", "Tbr", "Lw", "Rw", "LFE2"};
+        out << R"(,"slot_ranges":[)";
+        for (const auto& [first, range] : output) {
+            if (first != output.begin()->first) out << ',';
+            out << R"({"first_frame":)" << first << R"(,"frames":)" << range.end - first << R"(,"slots":[)";
+            for (std::size_t i = 0; i < range.slots.size(); ++i) {
+                if (i) out << ',';
+                const auto& slot = range.slots[i];
+                if (const auto* bed = std::get_if<OamdBedSlot>(&slot))
+                    out << R"({"kind":"bed","speaker":")" << names[static_cast<unsigned>(bed->speaker)] << R"("})";
+                else if (const auto* isf = std::get_if<OamdIsfSlot>(&slot))
+                    out << R"({"kind":"isf","format":)" << isf->format
+                        << R"(,"ring":")" << "MULZ"[static_cast<unsigned>(isf->ring)]
+                        << R"(","number":)" << isf->number << '}';
+                else
+                    out << R"({"kind":"dynamic","ordinal":)" << std::get<OamdDynamicSlot>(slot).ordinal << '}';
+            }
+            out << "]}";
+        }
+        out << ']';
+    }
+};
+
 void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output, std::string_view format,
                 std::uint64_t preroll, bool movie_time, std::optional<unsigned> index,
-                std::optional<unsigned> id, std::ostream& summary) {
+                std::optional<unsigned> id, bool bind_slots, std::ostream& summary) {
     ac4::AsfDecoder decoder;
     decoder.set_allow_hfr(true);
     decoder.set_allow_direct_lfe(true);
@@ -1522,14 +1583,25 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     unsigned downmix_count{}, max_decorrelators{};
     PcmExport sink{output, preroll};
     std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
-    std::deque<std::uint64_t> pending;
+    struct Pending {
+        std::uint64_t offset;
+        std::vector<OamdSlot> slots;
+    };
+    std::deque<Pending> pending;
+    AjocAssignments assignments;
+    const auto emit = [&](std::span<float> pcm) {
+        sink.emit(pcm, decoder.channels(), [&](std::uint64_t first, std::uint64_t count) {
+            assignments.record(first, count, pending.front().slots);
+        });
+        pending.pop_front();
+    };
     double min_level = std::numeric_limits<double>::infinity(), max_level = -min_level;
     const bool requested = index || id;
     unsigned first_index{}, first_count{};
     std::optional<unsigned> first_id;
     const auto consume = [&](const Ac4Inspection& info, Bytes data, std::uint64_t offset,
                              const ac4::Mp4Config* config = nullptr) {
-        const auto choice = config ? ac4::select_presentation(*config, info, index, id)
+        const auto choice = config ? ac4::select_presentation(*config, info, index, id, bind_slots && reconstruct)
                                    : ac4::select_presentation(info, index, id);
         if (!choice.error.empty()) fail(offset, choice.error);
         const ac4::AsfDecoder::Input input{info, data, choice.index, requested};
@@ -1544,29 +1616,26 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         try {
             if (core) result = decoder.decode_ajoc_core(input);
 #ifdef OOA_HAVE_AC4_AJOC
-            else if (adaptive_core) result = decoder.decode_ajoc_adaptive_core(input, qin);
-            else if (reconstruct) result = decoder.decode_ajoc_objects(input, wet, adaptive);
+            else if (adaptive_core) result = decoder.decode_ajoc_adaptive_core(input, qin, bind_slots);
+            else if (reconstruct) result = decoder.decode_ajoc_objects(input, wet, adaptive, bind_slots);
 #endif
             else if (direct) result = decoder.decode_objects(input, false, direct_qmf);
             else result = decoder.decode(input);
         } catch (const ac4::PcmOverflow& error) {
-            fail(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding] : group_offset, error.message);
+            fail(error.origin == ac4::PcmOverflow::filter ? pending[error.preceding].offset : group_offset, error.message);
         }
         if (!result.error.empty()) fail(group_offset, result.error);
         if (decoder.assembling()) return;
         if (core || adaptive_core || reconstruct)
             downmix_count = info.groups[input.program().groups.front()].audio.front().ajoc_downmix_count;
         if (wet) max_decorrelators = std::max(max_decorrelators, result.decorrelators);
-        pending.push_back(group_offset);
+        pending.push_back({group_offset, std::move(result.slots)});
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
         max_level = std::max(max_level, result.input.dialnorm_dbfs);
         drc_frames += result.input.drc;
         dialogue_frames += result.input.dialogue;
         emdf_payloads += result.input.emdf_payloads;
-        if (!result.pcm.empty()) {
-            sink.emit(result.pcm, decoder.channels());
-            pending.pop_front();
-        }
+        if (!result.pcm.empty()) emit(result.pcm);
     };
     if (stream) {
         visit_movie(path, *stream, true, ac4::read_mp4, &ac4::Mp4Summary::ac4,
@@ -1593,11 +1662,10 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     if (decoder.assembling()) fail(group_offset, "truncated AC-4 audio fragment sequence");
     try {
         for (auto tail = decoder.finish(); !tail.empty(); tail = decoder.finish()) {
-            sink.emit(tail, decoder.channels());
-            pending.pop_front();
+            emit(tail);
         }
     } catch (const ac4::PcmOverflow& error) {
-        fail(pending[error.preceding], error.message);
+        fail(pending[error.preceding].offset, error.message);
     }
     if (direct || adaptive_core || reconstruct) {
         const auto profile = direct_qmf ? "ac4_direct_objects_qmf"
@@ -1625,6 +1693,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     }
     if (core || adaptive_core || reconstruct)
         summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
+    if (bind_slots) assignments.report(summary);
     if (wet) summary << R"(,"max_decorrelators":)" << max_decorrelators;
     if (adaptive_core) summary << R"(,"downmix_order":"qin")";
     if (decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
@@ -2300,6 +2369,7 @@ constexpr const char* usage =
     "    Pre-gain PCM. ac4-ajoc-core exports the static 5.0/5.1 downmix.\n"
 #ifdef OOA_HAVE_AC4_AJOC
     "    ac4-ajoc-adaptive-core exports downmix objects. Select -qin for four or more full-band tracks.\n"
+    "    [--assignment dynamic|declared] Use declared for A-JOC Core downmix or Full upmix slot ranges.\n"
 #endif
     "ooa streams decode ac4-mix INPUT NEW.f32le [--mix main|associated|combined] [--associated-gain DB]\n"
     "    [--mix-switch AU:MODE[,AU:MODE...]] with the ac4-asf options. Part 2 main and associated\n"
@@ -2494,7 +2564,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || xll));
     std::optional<std::uint64_t> preroll;
     std::optional<unsigned> downmix_id, downmix_layout;
-    std::optional<bool> movie_time;
+    std::optional<bool> movie_time, bind_slots;
     const bool pack_uhd = packing && format == "dts-uhd";
     const bool pack_core = packing && format == "dts-compatible";
     std::optional<unsigned> delay_factor, burst_count, carrier_channels;
@@ -2513,7 +2583,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool resync = unpacking && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
     if (resync) --argc; // All remaining options take a value.
     const auto is_option = [](std::string_view arg) {
-        return arg == "--timeline" || arg == "--downmix-id" || arg == "--downmix-layout" || arg == "--preroll" || arg == "--coded-stream" ||
+        return arg == "--assignment" || arg == "--timeline" || arg == "--downmix-id" || arg == "--downmix-layout" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--external" || arg == "--external-presentation" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
@@ -2723,6 +2793,17 @@ int ooa_streams_main(int argc, char** argv) {
             return 2;
         }
 #endif
+        if (asf && (format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" ||
+                    format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive") &&
+            !bind_slots && std::string_view(argv[i]) == "--assignment") {
+            const std::string_view mode(argv[i + 1]);
+            if (mode != "declared" && mode != "dynamic") {
+                std::cerr << "expected --assignment dynamic or declared\n";
+                return 2;
+            }
+            bind_slots = mode == "declared";
+            continue;
+        }
         if (asf && !presentation && !ac4_id &&
             (std::string_view(argv[i]) == "--presentation" || std::string_view(argv[i]) == "--presentation-id")) {
             auto& selector = std::string_view(argv[i]) == "--presentation" ? presentation : ac4_id;
@@ -2823,7 +2904,7 @@ int ooa_streams_main(int argc, char** argv) {
             decode_ac4_mix(argv[3], output, preroll.value_or(0), mix_options, summary);
         } else if (asf) {
             decode_asf(argv[3], stream, output, format, preroll.value_or(0), movie_time.value_or(false),
-                       presentation, ac4_id, summary);
+                       presentation, ac4_id, bind_slots.value_or(false), summary);
 #endif
         } else if (inspecting) {
             Input input(argv[3], format, stream);
