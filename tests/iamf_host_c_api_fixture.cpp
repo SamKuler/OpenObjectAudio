@@ -59,6 +59,7 @@ int main(int argc, char** argv) {
         // Stereo, 3.1.2, 5.1.2 and 7.1.4 layers of one element.
         write(dir / "scalable.iamf", iamf_scalable::chain({}).bytes);
         write(dir / "expanded-top4.iamf", iamf_fixture::expanded_layout_stream(6, 2, 2));
+        write(dir / "expanded7154.iamf", iamf_fixture::expanded_layout_stream(16, 10, 7));
         write(dir / "expanded-bottom4.iamf", iamf_fixture::expanded_layout_stream(17, 2, 2));
         write(dir / "expanded-top6.iamf", iamf_fixture::expanded_layout_stream(12, 3, 3));
         write(dir / "expanded916.iamf", iamf_fixture::expanded_layout_stream(8, 9, 7));

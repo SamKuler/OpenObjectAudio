@@ -20,28 +20,37 @@ namespace ooa::iamf_detail {
 // before FLc/FRc (+-30). Stereo-S belongs to 5.1.4, Stereo-SS to 7.1.4.
 struct ChannelLayout {
     oar_layout_t oar;
-    // Empty for layouts containing bottom back channels (BtBL/BtBR),
-    // which have no named roles in the scene model.
-    std::span<const SpeakerRole> roles;
+    std::span<const Speaker> speakers;
 };
 
 inline const ChannelLayout* channel_layout(std::optional<std::uint32_t> code, std::optional<std::uint32_t> expanded) {
     using enum SpeakerRole;
-    static constexpr SpeakerRole five[]{front_left, front_right, centre, lfe, surround_left, surround_right,
-                                         top_front_left, top_front_right, top_rear_left, top_rear_right};
-    static constexpr SpeakerRole seven[]{front_left, front_right, centre, lfe, side_left, side_right, rear_left, rear_right,
-                                          top_front_left, top_front_right, top_rear_left, top_rear_right};
-    static constexpr SpeakerRole three[]{front_left, front_right, centre, lfe, top_front_left, top_front_right};
-    static constexpr SpeakerRole nine[]{wide_left, wide_right, centre, lfe, rear_left, rear_right, front_left, front_right,
-                                         side_left, side_right, top_front_left, top_front_right, top_rear_left,
-                                         top_rear_right, top_side_left, top_side_right};
-    static constexpr SpeakerRole system_h[]{
-        wide_left, wide_right, centre, lfe, rear_left, rear_right, front_left, front_right, back_centre, lfe2,
-        side_left, side_right, top_front_left, top_front_right, top_front_centre, top_centre, top_rear_left,
-        top_rear_right, top_side_left, top_side_right, top_rear_centre, bottom_front_centre, bottom_front_left,
-        bottom_front_right};
-    static constexpr SpeakerRole low_pair[]{lfe, lfe2};
-    static constexpr SpeakerRole top_five[]{top_front_left, top_front_right, top_centre, top_rear_left, top_rear_right};
+    static constexpr Speaker five[]{
+        {front_left}, {front_right}, {centre}, {lfe}, {surround_left}, {surround_right},
+        {top_front_left}, {top_front_right}, {top_rear_left}, {top_rear_right}};
+    static constexpr Speaker seven[]{
+        {front_left}, {front_right}, {centre}, {lfe}, {side_left}, {side_right}, {rear_left}, {rear_right},
+        {top_front_left}, {top_front_right}, {top_rear_left}, {top_rear_right}};
+    static constexpr Speaker three[]{
+        {front_left}, {front_right}, {centre}, {lfe}, {top_front_left}, {top_front_right}};
+    static constexpr Speaker nine[]{
+        {wide_left}, {wide_right}, {centre}, {lfe}, {rear_left}, {rear_right}, {front_left}, {front_right},
+        {side_left}, {side_right}, {top_front_left}, {top_front_right}, {top_rear_left}, {top_rear_right},
+        {top_side_left}, {top_side_right}};
+    static constexpr Speaker system_h[]{
+        {wide_left}, {wide_right}, {centre}, {lfe}, {rear_left}, {rear_right}, {front_left}, {front_right},
+        {back_centre}, {lfe2}, {side_left}, {side_right}, {top_front_left}, {top_front_right}, {top_front_centre},
+        {top_centre}, {top_rear_left}, {top_rear_right}, {top_side_left}, {top_side_right}, {top_rear_centre},
+        {bottom_front_centre}, {bottom_front_left}, {bottom_front_right}};
+    static constexpr Speaker low_pair[]{{lfe}, {lfe2}};
+    // liboar doc/loudspeaker_layout_channel_order.md, 7.1.5.4. The custom
+    // identities are the big-endian ASCII labels BtBL and BtBR in both
+    // the full layout and its Bottom-4 subset.
+    static constexpr Speaker seven_with_bottom[]{
+        {front_left}, {front_right}, {centre}, {lfe}, {side_left}, {side_right}, {rear_left}, {rear_right},
+        {top_front_left}, {top_front_right}, {top_centre}, {top_rear_left}, {top_rear_right},
+        {bottom_front_left}, {bottom_front_right},
+        {custom, PolarPosition{135, -30, 1}, 0x4274424Cu}, {custom, PolarPosition{-135, -30, 1}, 0x42744252u}};
     static constexpr ChannelLayout layouts[]{
         {ck_oar_layout_mono, std::span(five).subspan(2, 1)},
         {ck_oar_layout_stereo, std::span(five).first(2)},
@@ -70,10 +79,10 @@ inline const ChannelLayout* channel_layout(std::optional<std::uint32_t> code, st
         {ck_oar_layout_a293, system_h},
         {ck_oar_layout_lfe_pair, low_pair},
         {ck_oar_layout_bottom_3ch, std::span(system_h).last(3)},
-        {ck_oar_layout_7154, {}},
-        {ck_oar_layout_bottom_4ch, {}},
-        {ck_oar_layout_top_1ch, std::span(top_five).subspan(2, 1)},
-        {ck_oar_layout_top_5ch, top_five},
+        {ck_oar_layout_7154, seven_with_bottom},
+        {ck_oar_layout_bottom_4ch, std::span(seven_with_bottom).last(4)},
+        {ck_oar_layout_top_1ch, std::span(seven_with_bottom).subspan(10, 1)},
+        {ck_oar_layout_top_5ch, std::span(seven_with_bottom).subspan(8, 5)},
     };
     if (code && *code < std::size(layouts)) return &layouts[*code];
     if (code == 15u && expanded && *expanded < std::size(expanded_layouts)) return &expanded_layouts[*expanded];

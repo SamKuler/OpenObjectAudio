@@ -2125,8 +2125,8 @@ class IamfFileTests(unittest.TestCase):
                 for n in range(480):
                     expected = impulse * gain if n == 3 + 7 * c + u else 0
                     self.assertAlmostEqual(planes[o][u * 480 + n], expected, delta=1e-6)
-        # Bottom-4 has a native OAR input even though its bottom rear pair
-        # has no scene roles. Indices are the destinations of coded impulses.
+        # Indices are the native OAR destinations of coded impulses.
+        # Bottom-4 binds its two bottom rear speakers by custom identity.
         for code, streams, target, count, outputs in (
             (1, 1, "5.1.4", 10, (4, 5)),           # Stereo-S
             (9, 1, "9.1.6", 16, (0, 1)),           # Stereo-F at +/-60
@@ -2145,7 +2145,7 @@ class IamfFileTests(unittest.TestCase):
             units = [u for u in rows if u["type"] == "unit"]
             self.assertEqual(len(units), 2)
             for unit in units:
-                self.assertEqual(unit["binding"] == "bound", code != 17)
+                self.assertEqual(unit["binding"], "bound")
                 self.assertEqual(unit["elements"][0]["signal_ids"], [(1 << 40) | (20 << 8) | k for k in range(len(outputs))])
             output = self.work / f"expanded-{code}.wav"
             self.run_cli("render", source, "--target", target, "-o", output)

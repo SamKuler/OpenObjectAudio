@@ -96,7 +96,7 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
 | 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，多个样本项，`stsz` 或 `stz2` 样本大小，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中 `iamf` 以外的样本项、速率不为 1 的 edit、其他容器（Matroska 等） |
 | 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）、FLAC（见 [FLAC](#flac)）与原生 AAC-LC（见 [AAC](#aac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | IAMF 未定义的编码；IAMF 不允许该编码的采样率或 AAC-LC 解码器配置 |
-| 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM，并绑定为场景模型的 HOA 元素 | 双耳声道元素与扩展码 16、17 的场景绑定；可伸缩元素中的扩展布局；IAMF v2.0.0 保留的扩展码（见[扩展扬声器布局](#扩展扬声器布局)） |
+| 元素 | 对象元素（1 或 2 个对象）；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM，并绑定为场景模型的 HOA 元素 | 双耳声道元素的场景绑定；可伸缩元素中的扩展布局；IAMF v2.0.0 保留的扩展码（见[扩展扬声器布局](#扩展扬声器布局)） |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画；可伸缩声道元素的 demixing、output gain 与 recon gain 由 libiamf 在重建中应用 | demixing 与 recon gain 参数不随帧导出 |
 | 呈现 | 按 ID 选择 mix presentation；缺省时取第一个；OAR 渲染至多两个 sub-mix，各用自己的输出 mix gain | 交互选择以外的偏好规则、两个以上的 sub-mix |
 
@@ -116,7 +116,7 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 - presentation 的输出 mix gain；
 - 场景帧绑定，或说明不能绑定的原因。
 
-绑定规则：对象元素的位置参数每个子块成为 `MonoObject` 的一段 `IamfPositionRamp`，保留子块自身的起止样本（可以在本帧之外，分帧不改变轨迹），在其起始样本生效：极坐标的 STEP 保持，线性子块沿最短大圆弧匀速移动、距离线性（7.5.2 节）；笛卡尔的 x、y、z 各按自己的曲线（STEP、线性或 7.5.3 节的贝塞尔），控制点相对时间为 0 的贝塞尔按 3.9.1 节记为线性。元素 mix gain、element gain offset 与元素所在 sub-mix 的输出 mix gain 各成为对象的一条 `IamfGainTrack`（dB，子块原样保留，同样可为贝塞尔），各应用一次，按 IAMF 7.4 节与 A6.1 节，输出 mix gain 作用于混合后的信号，渲染是线性的，因此等于作用于每个元素；全程 0 dB 的增益省略。参数窗口短于帧时（裁剪的帧），窗口之外保持最近的值。布局代码 0–8 的单层声道元素成为具名 `DirectSpeakers`，增益轨与对象相同；声道按 libiamf 交付的顺序（即 liboar 的输入声道顺序：L、R、C、LFE、环绕，再是顶层）取 IAMF 3.6.1 节扬声器的角色：5.1 的 Ls/Rs 为 `surround_left`／`surround_right`（BS.2051 系统 B 的 ±110°），7.1 的 Lss/Rss 与 Lrs/Rrs 为侧对与后对，Ltf/Rtf 为 `top_front_left`／`top_front_right`，5.1.4 的 Ltr/Rtr 与 7.1.4 的 Ltb/Rtb 为 `top_rear_left`／`top_rear_right`。床按角色路由，同一角色在不同布局中的标称方位（例如 5.1.2 的 U±030 与 7.1.2 的 U±045）不区分，与其他格式的具名床相同。场景模型只表达这些量，摇移由渲染器决定：通用场景渲染器按 BS.2127 摇移每个样本的位置（极坐标距离与 ADM 距离同义，笛卡尔位置经 BS.2127 第 10 节换算，与 OAR 的换算相同），见[渲染](../rendering.md#iamf-位置与增益)。场景元素（Ambisonics，3.6.3 节）成为一个 `HoaScene`：libiamf 按 `channel_mapping`（mono 模式）或 `demixing_matrix`（projection 模式）重建的第 k 路即 ACN k，记下其阶 n 与度 m（k = n² + n + m），归一化为 IAMF 规定的 SN3D，增益轨与对象相同；`channel_mapping` 为 255 的路是静音信号，照样作为该分量保留。扩展布局（代码 15）中的扩展码 0–15、18、19 按同样规则绑定。双耳输入（普通代码 9）与扩展码 16、17 交付元素 PCM、参数和场景绑定诊断。OAR 可直接接收扩展码 16、17，见[扩展扬声器布局](#扩展扬声器布局)。
+绑定规则：对象元素的位置参数每个子块成为 `MonoObject` 的一段 `IamfPositionRamp`，保留子块自身的起止样本（可以在本帧之外，分帧不改变轨迹），在其起始样本生效：极坐标的 STEP 保持，线性子块沿最短大圆弧匀速移动、距离线性（7.5.2 节）；笛卡尔的 x、y、z 各按自己的曲线（STEP、线性或 7.5.3 节的贝塞尔），控制点相对时间为 0 的贝塞尔按 3.9.1 节记为线性。元素 mix gain、element gain offset 与元素所在 sub-mix 的输出 mix gain 各成为对象的一条 `IamfGainTrack`（dB，子块原样保留，同样可为贝塞尔），各应用一次，按 IAMF 7.4 节与 A6.1 节，输出 mix gain 作用于混合后的信号，渲染是线性的，因此等于作用于每个元素；全程 0 dB 的增益省略。参数窗口短于帧时（裁剪的帧），窗口之外保持最近的值。布局代码 0–8 的单层声道元素成为具名 `DirectSpeakers`，增益轨与对象相同；声道按 libiamf 交付的顺序（即 liboar 的输入声道顺序：L、R、C、LFE、环绕，再是顶层）取 IAMF 3.6.1 节扬声器的角色：5.1 的 Ls/Rs 为 `surround_left`／`surround_right`（BS.2051 系统 B 的 ±110°），7.1 的 Lss/Rss 与 Lrs/Rrs 为侧对与后对，Ltf/Rtf 为 `top_front_left`／`top_front_right`，5.1.4 的 Ltr/Rtr 与 7.1.4 的 Ltb/Rtb 为 `top_rear_left`／`top_rear_right`。床按角色路由，同一角色在不同布局中的标称方位（例如 5.1.2 的 U±030 与 7.1.2 的 U±045）不区分，与其他格式的具名床相同。场景模型只表达这些量，摇移由渲染器决定：通用场景渲染器按 BS.2127 摇移每个样本的位置（极坐标距离与 ADM 距离同义，笛卡尔位置经 BS.2127 第 10 节换算，与 OAR 的换算相同），见[渲染](../rendering.md#iamf-位置与增益)。场景元素（Ambisonics，3.6.3 节）成为一个 `HoaScene`：libiamf 按 `channel_mapping`（mono 模式）或 `demixing_matrix`（projection 模式）重建的第 k 路即 ACN k，记下其阶 n 与度 m（k = n² + n + m），归一化为 IAMF 规定的 SN3D，增益轨与对象相同；`channel_mapping` 为 255 的路是静音信号，照样作为该分量保留。[扩展布局](#扩展扬声器布局)（代码 15）的扩展码 0–19 均可绑定为声道床，底层后对使用自定义身份和显式位置。双耳输入（普通代码 9）交付元素 PCM、参数和场景绑定诊断。
 
 OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。可伸缩声道元素交付 libiamf 重建的那一层，见[可伸缩声道元素](#可伸缩声道元素)。
 
@@ -149,7 +149,7 @@ Ambisonics 描述符的诊断同时用于目录查询和解码。声道映射引
 | 情况 | 结果 |
 | --- | --- |
 | 扩展码 0–15、18、19 | 按实际源平面绑定为具名声道床。OAR 直接接收对应布局 |
-| 扩展码 16、17 | 交付全部源平面与参数，OAR 直接渲染。通用场景缺少底层后对 BtBL/BtBR 的具名角色，整帧的绑定结果为 `binding`／`unsupported` |
+| 扩展码 16、17 | 底层后对 BtBL/BtBR 按位置和自定义身份绑定，其余声道使用具名角色。OAR 直接接收对应布局 |
 | 单层扩展布局的子流数、耦合对数与布局或子流 ID 列表长度冲突 | 描述符阶段 `obu`／`invalid_data`，指出扩展码、预期和实际的子流数、耦合对数与 ID 列表长度 |
 | 保留扩展码（20–255） | 所选 presentation 用到时 `element`／`unsupported`（libiamf 会静默丢弃该 presentation）；目录照常列出 |
 | 多层元素含代码 15 | `element`／`unsupported`；目录照常列出层数与 `layer_layouts`，扩展码只在第一层为 15 时给出 |
@@ -178,7 +178,18 @@ Ambisonics 描述符的诊断同时用于目录查询和解码。声道映射引
 
 [布局映射](../../src/iamf/channel_layout.hpp)同时用于场景绑定、OAR 输入和 CLI 呈现查询。Stereo-S 的环绕对位于 ±110°，Stereo-SS 的侧对位于 ±90°。Stereo-F 取前宽对 ±60°，普通立体声取前对 ±30°。C++ 宿主直接向 `OarRenderer::create` 提供声道元素时，`channels` 须与实际源平面数相等，例如 Top-4ch 填 4。数量冲突会返回 `invalid_argument` 和对应的元素 ID。
 
-C 宿主在目录与帧视图中看到的 `loudspeaker_layout` 为 15。绑定成功时，`frame_element` 给出扬声器角色和信号 ID。含 BtBL/BtBR 时，`scene_bound` 为 0，`iamf_frame` 报告场景绑定诊断，`frame_signal` 仍可读取所有源平面，`oar_create` 接收同一帧。CLI 的 `programmes` 按 OAR 能力报告 `renderable`，`inspect` 的 `binding` 单独报告场景绑定结果。
+### 底层后方声道
+
+[OAR 第 3.1.1.2、4.1.1.1 节](https://aomedia.org/specifications/oar/1.0.0/)给出 7.1.5.4 和 Bottom-4ch 的声道顺序及 B±135 的下混规则。坐标取自[固定版 liboar 的 7.1.5.4 表](https://github.com/AOMediaCodec/oar/blob/a7a5cc890ee088e71ff6dc13628e6e7fe74a1481/doc/loudspeaker_layout_channel_order.md#7154)。OOA 将声道名的四个 ASCII 字节按大端解释为 `custom_id`，两个布局使用相同的扬声器身份。信号 ID 仍取决于元素 ID 和该元素内的平面索引。
+
+| 声道 | 7.1.5.4 平面 | Bottom-4ch 平面 | 角色 | `custom_id` | 方位、仰角、距离 |
+| --- | --- | --- | --- | --- | --- |
+| BtBL | 15 | 2 | `OOA_CUSTOM` | `0x4274424C` | +135°、−30°、1 |
+| BtBR | 16 | 3 | `OOA_CUSTOM` | `0x42744252` | −135°、−30°、1 |
+
+C++ 可将 `IamfFrame::scene` 交给 `EarRenderer`。目标中具有相同自定义身份的扬声器按身份直达。目标缺少对应声道时，严格模式报告 `missing_speaker`，开启 `adapt_bed` 后按位置分配。实测在 7.1.4 目标上，BtBL、BtBR 分别以单位权重到达同侧后方，元素增益另行应用。
+
+C 宿主在目录与帧视图中看到的 `loudspeaker_layout` 为 15。`frame_element` 提供扬声器数组和信号 ID，底层后对的 `position_known` 为 1。直接渲染 IAMF 帧时调用 `oar_create`。通用场景路径通过 `frame_create` 复制平面、扬声器、信号和增益轨，再向 `OOA_SCENE_PROFILE` 渲染器提交新帧。扬声器适配需要 `OOA_SCENE_ADAPT_BED`。CLI 的 `programmes` 按 OAR 能力报告 `renderable`，`inspect` 的 `binding` 单独报告场景绑定结果。
 
 ### 完整布局与下混
 
@@ -203,11 +214,11 @@ IAMF 第 3.6.2.3 节规定耦合声道对在前，独立中置与 LFE 紧随其�
 
 [自写 LPCM 码流](../../tests/fixtures/iamf_stream.hpp)的 `expanded_layout_stream` 在每个编码声道 c、每个单元 u 的第 3 + 7c + u 个样本写入脉冲，幅度为 (4096 + 1024c)/32768，奇数声道取负。两单元均使用 −6 dB 元素增益。
 
-- [读取器](../../tests/iamf_reader_tests.cpp)核对扩展码 0–19 在整块和随机分块下的每个平面、信号 ID 和绑定结果。18 种具名布局另核对扬声器身份和增益轨。24 路输入使用 Advanced-2。子流数、耦合关系或列表长度冲突，保留码 20 与 255，以及[多层组合](../../tests/iamf_scalable_tests.cpp)各有独立拒绝用例。
+- [读取器](../../tests/iamf_reader_tests.cpp)核对扩展码 0–19 在整块和随机分块下的每个平面、信号 ID 和绑定结果。20 种布局均核对扬声器身份和增益轨，扩展码 16、17 另核对底层后对的坐标和自定义 ID。24 路输入使用 Advanced-2。子流数、耦合关系或列表长度冲突，保留码 20 与 255，以及[多层组合](../../tests/iamf_scalable_tests.cpp)各有独立拒绝用例。
 - [OAR 管线](../../tests/iamf_oar_pipeline_tests.cpp)核对 17 种辅助布局的六种扬声器目标与双耳输出。完整布局本身可作目标时，参考值按脉冲位置与增益独立计算，另与通用场景的 libear 具名声道床对照。其余目标用同一 liboar 渲染完整布局，只在对应位置送入脉冲。两类逐样本绝对差均小于 10⁻⁶。双耳对照使用耳机模式 1 与 `oar-direct`，每块 64 个样本，包含 255 个尾部样本。
 - 三个完整布局分别核对上述下混路径的逐样本输出。10.2.9.3 与 7.1.5.4 的 41 路源信号分别检查六种扬声器目标的脉冲到达情况，并逐路单独渲染到双耳。LFE 和 LFE-Pair 另验证立体声与耳机模式 0 的静音。
 - 混音用例将立体声主床与 3.0 辅助床叠加。辅助床取 −6 dB，输出增益在 480 个样本内由 0 线性降到 −12 dB。首尾分别裁去 7、13 个样本，逐样本核对左右合成、中置独立信号及其余声道的静音，绝对差小于 2×10⁻⁶。
-- [C 宿主](../../tests/iamf_host_c_api_tests.c)核对 9.1.6、Top-4ch、Top-6ch 与 Bottom-4ch 的目录、帧视图、绑定状态、信号与渲染结果。[CLI](../../tests/cli_tests.py)核对 9.1.6、Stereo-S、Stereo-F、Top-6ch 和 Bottom-4ch 的 WAVE 逐路样本，以及保留扩展码的目录与渲染诊断。
+- [C 宿主](../../tests/iamf_host_c_api_tests.c)核对 9.1.6、Top-4ch、Top-6ch、7.1.5.4 与 Bottom-4ch 的目录、帧视图、绑定状态、信号与 OAR 渲染结果。启用 libear 时，7.1.5.4 和 Bottom-4ch 的底层后对同时验证 C 视图重建后的扬声器适配。C++ 还验证自定义扬声器左右反序后的信号路由。[CLI](../../tests/cli_tests.py)核对 9.1.6、Stereo-S、Stereo-F、Top-6ch 和 Bottom-4ch 的 WAVE 逐路样本，以及保留扩展码的目录与渲染诊断。
 
 ## 采样率
 
@@ -344,7 +355,7 @@ iamf-tools 的 5.1 WAVE 掩码 0x3F 将最后两路标为后置扬声器，CLI �
 
 ## 场景模型的缺口与消费者
 
-对象元素映射到拥有型帧中的对象，位置与增益保留子块时间；布局代码 0–8 和扩展码 0–15、18、19 的声道元素映射到具名扬声器床；场景元素映射到 HOA 元素（ACN 分量与 SN3D 归一化）。OAR 渲染器直接消费适配器的帧；场景帧绑定可交给本库既有的 libear 渲染器，HOA 元素在其中按 BS.2127 的 AllRAD 设计解码（见[渲染](../rendering.md#hoa)），两条路径的对照见验证记录。
+对象元素映射到拥有型帧中的对象，位置与增益保留子块时间；布局代码 0–8 和扩展码 0–19 的声道元素映射到扬声器床；场景元素映射到 HOA 元素（ACN 分量与 SN3D 归一化）。OAR 渲染器直接消费适配器的帧；场景帧绑定可交给本库既有的 libear 渲染器，HOA 元素在其中按 BS.2127 的 AllRAD 设计解码（见[渲染](../rendering.md#hoa)），两条路径的对照见验证记录。
 
 ## 语料与可观测真值
 

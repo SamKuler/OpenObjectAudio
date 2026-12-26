@@ -673,6 +673,53 @@ void test_expanded_auxiliary_mix() {
 }
 
 #ifdef OOA_TEST_EAR_RENDERER
+// The two bottom rear identities can be routed directly, in either order,
+// or adapted by position on a system J target without bottom speakers.
+void test_bottom_rear_scene() {
+    using enum SpeakerRole;
+    const double gain = std::pow(10.0, -6.0 / 20);
+    for (const bool full : {false, true}) {
+        std::vector<IamfElementInfo> elements;
+        const auto frames = decode(full ? expanded_layout_stream(16, 10, 7) : expanded_layout_stream(17, 2, 2), elements);
+        CHECK(frames.size() == 2 && frames[0].scene && frames[1].scene);
+        OarDiagnostic d;
+        auto native = OarRenderer::create({OarTarget::surround_7_1_4, 48000, frame}, elements, d);
+        CHECK(native);
+        SpeakerLayout system_j;
+        for (const auto& channel : native->channels()) system_j.push_back(channel.speaker.value());
+        auto strict = EarRenderer::create(system_j, 48000, 0);
+        CHECK(strict.renderer && strict.renderer->process(*frames[0].scene).error == RenderError::missing_speaker);
+        auto adapted = EarRenderer::create(system_j, 48000, 0, {.adapt_bed = true});
+        CHECK(adapted.renderer);
+        SpeakerLayout target{{custom, PolarPosition{-135, -30, 1}, 0x42744252u},
+                             {custom, PolarPosition{135, -30, 1}, 0x4274424Cu},
+                             {bottom_front_left, PolarPosition{45, -30, 1}},
+                             {bottom_front_right, PolarPosition{-45, -30, 1}}};
+        if (full) {
+            target.insert(target.end(), system_j.begin(), system_j.end());
+            target.push_back({top_centre, PolarPosition{0, 90, 1}});
+        }
+        auto direct = EarRenderer::create(target, 48000, 0);
+        CHECK(direct.renderer);
+        for (unsigned u = 0; u < frames.size(); ++u) {
+            const auto exact = direct.renderer->process(*frames[u].scene);
+            const auto mixed = adapted.renderer->process(*frames[u].scene);
+            CHECK(exact.audio && mixed.audio);
+            for (unsigned side = 0; side < 2; ++side) {
+                const auto coded = (full ? 12 : 2) + side;
+                const auto sample = expanded_impulse_at(coded, u);
+                const auto level = gain * expanded_impulse(coded);
+                for (unsigned n = 0; n < frame; ++n)
+                    CHECK(std::abs(exact.audio->planes[1 - side][n] - (n == sample ? level : 0.0)) < 1e-6);
+                for (unsigned c = 0; c < mixed.audio->planes.size(); ++c) {
+                    const auto actual = mixed.audio->planes[c][sample];
+                    CHECK(std::abs(actual - (c == 6 + side ? level : 0.0)) < 1e-6);
+                }
+            }
+        }
+    }
+}
+
 // The same IAMF scenes, bound to scene frames and rendered by libear, against
 // OAR. Speaker energies per direction are printed for the validation record;
 // both renderers must put a source at a loudspeaker direction mainly on it.
@@ -938,6 +985,7 @@ int main() {
         test_large_expanded_beds();
         test_expanded_auxiliary_mix();
 #ifdef OOA_TEST_EAR_RENDERER
+        test_bottom_rear_scene();
         test_oar_against_libear();
         test_scene_paths_render_like_stepped_positions();
         test_named_beds_route_with_gains();

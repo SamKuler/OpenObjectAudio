@@ -1016,9 +1016,11 @@ void test_expanded_layouts() {
          {2, 3, 16, 22, 6, 7, 0, 1, 17, 23, 4, 5, 8, 9, 18, 19, 12, 13, 10, 11, 20, 21, 14, 15}},
         {14, 2, 0, {lfe, lfe2}, {0, 1}},
         {15, 2, 1, {bottom_front_centre, bottom_front_left, bottom_front_right}, {2, 0, 1}},
-        // BtBL and BtBR have no named roles. All planes must still reach the native renderer.
-        {16, 10, 7, {}, {0, 1, 14, 16, 2, 3, 4, 5, 6, 7, 15, 8, 9, 10, 11, 12, 13}},
-        {17, 2, 2, {}, {0, 1, 2, 3}},
+        {16, 10, 7,
+         {front_left, front_right, centre, lfe, side_left, side_right, rear_left, rear_right, top_front_left,
+          top_front_right, top_centre, top_rear_left, top_rear_right, bottom_front_left, bottom_front_right, custom, custom},
+         {0, 1, 14, 16, 2, 3, 4, 5, 6, 7, 15, 8, 9, 10, 11, 12, 13}},
+        {17, 2, 2, {bottom_front_left, bottom_front_right, custom, custom}, {0, 1, 2, 3}},
         {18, 1, 0, {top_centre}, {0}},
         {19, 3, 2, {top_front_left, top_front_right, top_centre, top_rear_left, top_rear_right}, {0, 1, 4, 2, 3}}};
     for (const auto& layout : layouts) {
@@ -1044,11 +1046,6 @@ void test_expanded_layouts() {
                     CHECK(planes[k].id == iamf_signal_id(20, k));
                     check_impulse_plane(planes[k], layout.coded[k], f.unit);
                 }
-                if (layout.roles.empty()) {
-                    CHECK(!f.scene && f.binding_error && f.binding_error->stage == IamfStage::binding &&
-                          f.binding_error->status == IamfStatus::unsupported && f.binding_error->element_id == 20);
-                    continue;
-                }
                 CHECK(f.scene && !f.binding_error);
                 const auto& data = f.scene->data();
                 CHECK(data.elements.size() == 1 && data.elements[0].id == iamf_element_id(20, 0) && data.planes.size() == count);
@@ -1056,7 +1053,16 @@ void test_expanded_layouts() {
                 CHECK(bed.layout.size() == count && bed.signals.size() == count);
                 for (unsigned k = 0; k < count; ++k) {
                     CHECK(bed.signals[k] == planes[k].id);
-                    CHECK(bed.layout[k].role == layout.roles[k] && !bed.layout[k].position);
+                    const auto& speaker = bed.layout[k];
+                    CHECK(speaker.role == layout.roles[k]);
+                    if (speaker.role == custom) {
+                        const bool left = k == count - 2;
+                        CHECK(speaker.custom_id == (left ? 0x4274424Cu : 0x42744252u));
+                        CHECK(speaker.position && speaker.position->azimuth == (left ? 135 : -135) &&
+                              speaker.position->elevation == -30 && speaker.position->distance == 1);
+                    } else {
+                        CHECK(!speaker.custom_id && !speaker.position);
+                    }
                     const auto* signal = f.scene->plane(bed.signals[k]);
                     CHECK(signal && signal->samples == planes[k].samples);
                 }
