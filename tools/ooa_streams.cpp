@@ -1939,6 +1939,12 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
         if (const auto role = order.coded_roles[i]) summary << '"' << cli::stream_speaker_name(*role) << '"';
         else summary << "null";
     }
+    summary << R"(],"coded_role_ids":[)";
+    for (std::size_t i = 0; i < order.coded_roles.size(); ++i) {
+        if (i) summary << ',';
+        if (const auto role = order.coded_roles[i]) summary << static_cast<std::uint32_t>(*role);
+        else summary << "null";
+    }
     summary << R"(],"speakers":)";
     if (complete) {
         summary << '[';

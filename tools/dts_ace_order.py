@@ -4,11 +4,11 @@
 
 The WAVE can contain a subset of the declared speakers. For edited MP4
 references, select --coded-stream N --timeline movie. Compare all selected
-samples and replay a unique assignment through the decoder.
+samples. Replay the shared slots of all matching orders through the decoder.
+Use ace_source_roles with the host API, keeping null positions unknown.
 Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input errors.
 """
 import argparse
-from itertools import islice
 import json
 import math
 from pathlib import Path
@@ -47,9 +47,8 @@ def reference_roles(wave, order, info):
     return names
 
 
-def match_planes(pcm, wave, roles, info, atol):
+def match_planes(pcm, wave, roles, known, slots, atol):
     """Keep each reference role's maximum error for all still compatible slots."""
-    known = info['coded_speakers']
     peaks = {role: {i: 0.0 for i, name in enumerate(known) if name in (None, role)} for role in roles}
     with pcm.open('rb') as raw:
         while wave.remaining:
@@ -63,7 +62,7 @@ def match_planes(pcm, wave, roles, info, atol):
             for j, role in enumerate(roles):
                 plane = reference[j::wave.channels]
                 for i in list(peaks[role]):
-                    error = max(abs(x - y) for x, y in zip(plane, actual[i::len(known)]))
+                    error = max(abs(x - y) for x, y in zip(plane, actual[slots[i]::len(known)]))
                     if error > atol:
                         del peaks[role][i]
                     else:
@@ -112,32 +111,55 @@ def calibrate(args, folder):
         return json.loads(result.stdout)
 
     coded = folder / 'coded.f32le'
-    info = decode(coded)
+    hints = ['--ace-source-order', args.ace_source_order] if args.ace_source_order is not None else []
+    info = decode(coded, *hints)
+    known = info['coded_speakers']
+    # A supplied order may already resolve the mix. The decoder then writes
+    # declared order, while the constraints still refer to coded slots.
+    slots = ([info['speakers'].index(name) for name in known] if info['binding'] == 'external'
+             else range(len(known)))
     with FloatWave(args.reference) as wave:
         roles = reference_roles(wave, args.reference_order, info)
-        peaks = match_planes(coded, wave, roles, info, args.atol)
-    orders = list(islice(assignments(info, peaks), 2))
+        peaks = match_planes(coded, wave, roles, known, slots, args.atol)
     report = dict(frames=info['frames'], sample_rate=info['sample_rate'], reference_order=roles,
                   atol=args.atol, decode_options=extra)
-    if len(orders) != 1:
-        return dict(report, status='ambiguous' if orders else 'unmatched')
+    if hints:
+        report['input_source_order'] = args.ace_source_order
+    orders = assignments(info, peaks)
+    first = next(orders, None)
+    if first is None:
+        return dict(report, status='unmatched')
+    # Two orders establish ambiguity but can still agree on a role that
+    # changes in a later permutation. Known slots are a lower bound.
+    common = list(first)
+    for other in orders:
+        common = [a if a == b else None for a, b in zip(common, other)]
+        if common == known:
+            break
 
-    order, = orders
+    names = ','.join(name or '_' for name in common)
+    partial = None in common
     mapped = folder / 'mapped.f32le'
-    result = decode(mapped, '--ace-source-order', ','.join(order))
-    if (result['binding'] != 'external' or result['coded_speakers'] != list(order)
-            or result['speakers'] != info['declared_speakers'] or result['frames'] != info['frames']
+    result = decode(mapped, '--ace-source-order', names)
+    speakers = None if partial else info['declared_speakers']
+    if (result['binding'] != ('partial' if partial else 'external') or result['coded_speakers'] != common
+            or result['speakers'] != speakers or result['frames'] != info['frames']
             or result['sample_rate'] != info['sample_rate']):
-        raise ValueError('decoder did not confirm the complete assignment')
-    # Include the unreferenced partners and any pair fixed by elimination.
-    indices = [order.index(role) for role in result['speakers']]
+        raise ValueError('decoder did not confirm the assignment')
+    # Partial assignments preserve the entire coded PCM order.
+    indices = slots if partial else [slots[common.index(role)] for role in speakers]
     with coded.open('rb') as original, mapped.open('rb') as replay:
-        while block := original.read(4 * len(order) * CHUNK_FRAMES):
+        while block := original.read(4 * len(common) * CHUNK_FRAMES):
             a, b = memoryview(block).cast('I'), memoryview(replay.read(len(block))).cast('I')
-            if any(a[src::len(order)] != b[dst::len(order)] for dst, src in enumerate(indices)):
+            if any(a[src::len(common)] != b[dst::len(common)] for dst, src in enumerate(indices)):
                 raise ValueError('replayed samples disagree with the coded planes')
-    errors = {role: peaks[role][order.index(role)] for role in roles}
-    return dict(report, status='verified', ace_source_order=','.join(order), max_abs=errors)
+    # Older stream tools supply names only.
+    if 'coded_role_ids' in result:
+        report['ace_source_roles'] = result['coded_role_ids']
+    if partial:
+        return dict(report, status='ambiguous', ace_source_hints=names)
+    errors = {role: peaks[role][common.index(role)] for role in roles}
+    return dict(report, status='verified', ace_source_order=names, max_abs=errors)
 
 
 def main():
@@ -146,6 +168,7 @@ def main():
     parser.add_argument('input', type=Path)
     parser.add_argument('reference', type=Path)
     parser.add_argument('--reference-order', help='reference channels in WAVE order, e.g. TBL,TFR,Ls')
+    parser.add_argument('--ace-source-order', help='known coded slots from an earlier calibration, _ for unknown')
     parser.add_argument('--atol', type=float, default=0, help='absolute error allowed per sample (default 0)')
     for name in DECODE_OPTIONS:
         parser.add_argument('--' + name, dest=name, metavar='VALUE', help='pass to both ACE decodes')

@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,7 @@ ENVELOPE = dict(refinement='per-bin-tail', partition='centered', masking='envelo
 
 
 def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, plain=None, split=False,
-          static_ld=False, gain=False, rem=False, envelope=False):
+          static_ld=False, gain=False, rem=False, envelope=False, source_roles=None):
     stream = b''.join(units)
     info, pcm = ace.decode(tool, stream if plain is None else b''.join(plain), prediction=prediction,
                            **(ENVELOPE if envelope else {}))
@@ -34,6 +35,10 @@ def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, pl
             flags.append('--rem')
         if envelope:
             flags.append('--envelope-v1')
+        if source_roles is not None:
+            order = Path(tmp) / 'order.u32'
+            order.write_bytes(struct.pack(f'={channels}I', *(0xffffffff if r is None else r for r in source_roles)))
+            flags.extend(['--source-roles', order])
         subprocess.run([host, source, reference, str(channels), str(rate), prediction, *flags,
                         *(str(len(unit)) for unit in units)], check=True)
     return pcm
@@ -93,6 +98,53 @@ def check_source_order(library, units, pcm, hints, coded, declared):
                 count += 1
     if count != len(units):
         raise AssertionError(f'expected {len(units)} ACE frames, got {count}')
+
+
+def check_calibration(host, tool, library, units, pcm):
+    """Pass only positions that agree across every compatible role assignment."""
+    from verify_audio_tests import write_wave
+    declared = (2, 0, 1, 4, 5, 3, 10, 11, 16, 17)
+    complete = (3, 2, 16, 17, 10, 11, 4, 5, 0, 1)
+    script = Path(__file__).resolve().parents[1] / 'tools/dts_ace_order.py'
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / 'source.dtsx'
+        source.write_bytes(b''.join(units))
+        reference = Path(tmp) / 'reference.wav'
+
+        def match(mask, plane, expected, hints=None):
+            write_wave(reference, 48000, [plane], extensible=True, mask=mask)
+            command = [sys.executable, '-B', script, tool, source, reference, '--atol', '1e-6']
+            if hints:
+                command.extend(['--ace-source-order', hints])
+            result = subprocess.run(command, capture_output=True)
+            status = 'unmatched' if expected is None else 'ambiguous' if None in expected else 'verified'
+            if result.returncode != int(status != 'verified'):
+                raise AssertionError(result)
+            report = json.loads(result.stdout)
+            if report['status'] != status or ('ace_source_order' in report) != (status == 'verified'):
+                raise AssertionError(report)
+            if expected is None:
+                if 'ace_source_hints' in report or 'ace_source_roles' in report:
+                    raise AssertionError(report)
+                return
+            roles = report['ace_source_roles']
+            if tuple(roles) != expected:
+                raise AssertionError(report)
+            check_source_order(library, units, pcm, roles, expected, declared)
+            check(host, tool, units, 10, source_roles=roles)
+            return report['ace_source_hints' if status == 'ambiguous' else 'ace_source_order']
+
+        # One front-left reference leaves six permutations. The first two
+        # also agree on another pair, which later permutations must exclude.
+        front = ace.expected(True, 2, 3, repeat=2)[0]
+        high = ace.expected(True, 2, 1, repeat=2)[1]
+        rear = ace.expected(True, 2, 0, repeat=2)[0]
+        first = match(0x1, front, (3, 2) + (None,) * 6 + (0, 1))
+        second = match(0x4000, high, (3, 2, None, None, 10, 11, None, None, 0, 1), first)
+        verified = match(0x8000, rear, complete, second)
+        # Complete hints make the first decode emit declared order.
+        match(0x1, front, complete, verified)
+        match(0x1, rear, None, first)
 
 
 def check_hints(library, units, pcm):
@@ -340,6 +392,7 @@ def main():
             scaled = (ace.surround(2, False, gain=0), units[1], ace.surround(2, False, gain=54), units[3])
             check(args.host, args.tool, scaled, 6, plain=units, gain=True)
         elif pairs == 4 and library and library.can_decode_dts_native_ace_partial_order():
+            check_calibration(args.host, args.tool, library, units, pcm)
             # One top rear hint determines its partner. Three pairs remain ambiguous.
             check_source_order(library, units, pcm, (None, None, 16) + (None,) * 7,
                                (3, 2, 16, 17) + (None,) * 6, (2, 0, 1, 4, 5, 3, 10, 11, 16, 17))

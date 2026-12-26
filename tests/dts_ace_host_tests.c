@@ -770,11 +770,16 @@ int main(int argc, char** argv) {
         cfg.required_flags |= OOA_DTS_ACE_ENVELOPE_V1;
     }
 #endif
-    units = (unsigned)argc - first_length;
-    CHECK(units >= 4 && units <= max_units);
     channels = (unsigned)strtoul(argv[3], NULL, 10);
     rate = (unsigned)strtoul(argv[4], NULL, 10);
     CHECK(channels == 1 || channels == 2 || channels == 6 || channels == 8 || channels == 9 || channels == 10);
+    if (!strcmp(argv[first_length], "--source-roles")) {
+        cfg.ace.source_count = channels;
+        read_file(argv[first_length + 1], cfg.ace.source_roles, channels * sizeof(uint32_t));
+        first_length += 2;
+    }
+    units = (unsigned)argc - first_length;
+    CHECK(units >= 4 && units <= max_units);
     if (!strcmp(argv[5], "unary21")) cfg.ace.prediction = OOA_DTS_ACE_UNARY21;
     for (unsigned i = 0; i < units; ++i) {
         const unsigned long n = strtoul(argv[first_length + i], NULL, 10);
@@ -796,6 +801,10 @@ int main(int argc, char** argv) {
     read_file(argv[2], reference, size);
     packets(cfg, NULL);
     split_stream(cfg);
+    if (cfg.ace.source_count) {
+        free(reference);
+        return 0;
+    }
     if (channels == 6) packet_errors(cfg);
 #if OOA_ABI_MINOR >= 81
     if (api.abi_minor >= 81 && split_pair && channels == 2) mask_packets(cfg);

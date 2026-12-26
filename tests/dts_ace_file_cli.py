@@ -312,7 +312,7 @@ class AceFileTests(unittest.TestCase):
         if ambiguous:
             self.assertEqual(report["status"], "ambiguous")
             self.assertNotIn("ace_source_order", report)
-            return
+            return "--dts-ace-order", report["ace_source_hints"]
         self.assertEqual(report["status"], "verified")
         return "--dts-ace-order", report["ace_source_order"]
 
@@ -341,8 +341,14 @@ class AceFileTests(unittest.TestCase):
         reference = [pairs[3][0], pairs[1][1], pairs[0][0]]
         order = self.calibrate(reference, 0xc001, "--coded-stream", "1")
         edited = [plane[1007:1109] + plane[3691:] for plane in reference]
-        self.assertEqual(self.calibrate(edited, 0xc001, "--coded-stream", "1", "--timeline", "movie"), order)
-        opts = "--stream", "1", *order
+        movie_options = "--coded-stream", "1", "--timeline", "movie"
+        partial = self.calibrate(edited[:1], 0x1, *movie_options, ambiguous=True)
+        self.inspect(self.movie, units, offsets[1], "--stream", "1", *partial, binding="partial",
+                     roles=["lfe", "centre"] + [None] * 6 + STEREO)
+        self.reject_render(self.movie, "--stream", "1", *partial, target="5.1.4")
+        combined = self.calibrate(edited[1:], 0xc000, *movie_options, "--ace-source-order", partial[1])
+        self.assertEqual(combined, order)
+        opts = "--stream", "1", *combined
         _, frames = self.inspect(self.movie, units, offsets[1], *opts, binding="external", roles=TEST_ORDER_514)
 
         # Map every full-band signal directly from its analytic IMDCT.
