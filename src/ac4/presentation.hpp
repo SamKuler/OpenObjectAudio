@@ -8,6 +8,31 @@
 
 namespace ooa::ac4 {
 
+// Part 2 Table A.27. Modes 0–10 have a fixed set of speaker groups.
+// Keep LFE in the set even when E.10.3 omits it in the DSI mask.
+inline constexpr unsigned lfe_bit = 1u << 6;
+constexpr unsigned channel_mask(unsigned mode) noexcept {
+    unsigned mask = mode == 0 ? 2u : mode == 1 ? 1u : mode == 2 ? 3u : 7u;
+    if (mode >= 5) {
+        constexpr unsigned pairs[]{3, 17, 4}; // Back, wide, top front.
+        mask |= 1u << pairs[(mode - 5) / 2];
+    }
+    if (mode >= 4 && mode % 2 == 0) mask |= lfe_bit;
+    return mask;
+}
+
+// §6.3.3.1.27, pseudocode 25. The union can require a third mode:
+// 5.1 + 7.0 needs 7.1. Mono plus stereo is explicitly stereo.
+constexpr std::optional<unsigned> presentation_channel_mode(const Ac4Audio& a, const Ac4Audio& b) noexcept {
+    const auto x = a.channel_mode, y = b.channel_mode;
+    if (!x || !y || *x > 10 || *y > 10) return {};
+    if ((x == 0 && y == 1) || (x == 1 && y == 0)) return 1;
+    const auto combined = channel_mask(*x) | channel_mask(*y);
+    for (unsigned mode = 0; mode <= 10; ++mode)
+        if (channel_mask(mode) == combined) return mode;
+    return {};
+}
+
 struct PresentationSelection {
     unsigned index{}; // Zero-based index in this frame's TOC.
     std::string_view error{};

@@ -187,6 +187,84 @@ class AssociatedMix(unittest.TestCase):
         self.assertEqual(summary['associated_channels'], 2)
         self.assertClose(pcm, combine(main, associated, model(metas, 4, 1, ['combined'] * 2)))
 
+    def test_presentation_layout_embeds_both_groups(self):
+        # §6.3.3.1.27. In the 5.1 + 7.0 cases neither group alone gives
+        # the presentation layout. Check both LFE directions and all three pairs.
+        for m, a, output in ((0, 1, 1), (0, 4, 4), (1, 4, 4), (3, 4, 4),
+                             (4, 5, 6), (4, 7, 8), (4, 9, 10), (5, 4, 6), (7, 4, 8), (9, 4, 10)):
+            with self.subTest(main=m, associated=a, output=output):
+                pres = presentation_data(output, gains=[8, 16], associated=dict(main=4, centre=2, front=8),
+                                         lfe_mix=9 if 'LFE' in SPEAKERS[output] else None)
+                units = [frame(i, m, a, independent=i != 1, presentation=pres) for i in range(3)]
+                summary, pcm = self.run_tool(b''.join(units), '--mix', 'main', '--associated-gain', -6,
+                                             '--mix-switch', '1:associated,2:combined')
+                self.assertEqual(summary['speakers'], list(SPEAKERS[output]))
+                main, commentary = self.references(3, m, a)
+                n = len(SPEAKERS[output])
+                self.assertEqual(len(pcm), 3*2048*n)
+                for i in range(3):
+                    for ch, speaker in enumerate(SPEAKERS[output]):
+                        # Scale the original main channels before embedding.
+                        source = 'C' if m == 0 and output == 1 else speaker
+                        level = 4 + (2 if source == 'C' else 8 if source in ('L', 'R') else 0)
+                        g = db(-2 - (0.3 * level if i == 2 else 0))
+                        if m == 0 and output == 1:
+                            g *= 0.707  # Part 1 §6.2.17.6, mono centre to stereo.
+                        bed = [0.0] * 2048
+                        if i != 1 and source in SPEAKERS[m]:
+                            bed = main[i][SPEAKERS[m].index(source)::len(SPEAKERS[m])]
+                        voice = [0.0] * 2048
+                        if i != 0 and speaker in SPEAKERS[a]:
+                            voice = commentary[i][SPEAKERS[a].index(speaker)::len(SPEAKERS[a])]
+                        plane = pcm[i*n*2048+ch:(i+1)*n*2048:n]
+                        self.assertClose(plane, [g*x + db(-10)*y for x, y in zip(bed, voice)])
+
+    def test_presentation_layout_fragmented_movie(self):
+        # 5.1 + 7.0 rear, including a switch within the last codec frame.
+        units = [frame(i, 4, 5, index=11, fraction=4, identifier=7,
+                       presentation=presentation_data(6, lfe_mix=9)) for i in range(8)]
+        opts = ('--mix', 'main', '--mix-switch', '5:associated', '--presentation-id', 7)
+        _, pcm = self.run_tool(b''.join(units), *opts)
+        main, commentary = self.references(2, 4, 5, index=3, independent=lambda _: True)
+        expected = []
+        # 1601 samples in the first codec frame, 401 in the next transmission.
+        for block in (main[0], main[1][:401*6]):
+            for i in range(0, len(block), 6):
+                expected.extend(block[i:i+5] + [0.0, 0.0, block[i+5]])
+        for i in range(401*7, len(commentary[1]), 7):
+            expected.extend(commentary[1][i:i+7] + [0.0])
+        self.assertEqual(pcm, expected)
+
+        def track(mode, mask):
+            dsi = mix_dsi(11, mode=mode, mask=mask, groups=((7, 0), (15, 0)), fraction=4, compat=7)
+            return movie([u[4:] for u in units], [2002]*8, dsi=dsi, sync=[i % 4 == 0 for i in range(8)],
+                         edits=[(100, 9960)])[0]
+        summary, cut = self.run_tool(track(6, 15), *opts, '--coded-stream', 1, '--timeline', 'movie')
+        self.assertEqual(summary['speakers'], list(SPEAKERS[6]))
+        self.assertEqual(cut, expected[1992*8:2012*8])
+        for mode, mask in ((5, 15), (6, 7)):
+            self.run_tool(track(mode, mask), *opts, '--coded-stream', 1, reject='channels disagree with dac4')
+
+    def test_presentation_layout_file_callback(self):
+        try:
+            _ = library.io_abi
+        except FileNotFoundError:
+            self.skipTest('optional libooa_io unavailable')
+        # The 7.0 commentary is first in the presentation. The 5.1 main
+        # LFE moves to signal 7 even while the commentary is muted.
+        units = [frame(i, 4, 5, config=5, refs=(1, 0), classifiers=(0, 5),
+                       presentation=presentation_data(6, lfe_mix=9)) for i in range(2)]
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'mix.ac4'
+            source.write_bytes(b''.join(units))
+            blocks = []
+            library.ac4_mix(source, mode='main', switches=[(1, 'associated')], on_block=blocks.append)
+        self.assertEqual([b.roles for b in blocks], [(0, 1, 2, 6, 7, 8, 9, 3)] * 2)
+        main, commentary = self.references(2, 4, 5, independent=lambda _: True)
+        self.assertEqual(list(blocks[0].pcm[7::8]), main[0][5::6])
+        self.assertEqual(list(blocks[1].pcm[5::8]), commentary[1][5::7])
+        self.assertFalse(any(blocks[1].pcm[7::8]))
+
     def test_roles_from_content_classifiers(self):
         # Table 54. The presentation lists the commentary first, and its
         # payload takes the lower substream index. sg_gain follows the list.
@@ -427,7 +505,9 @@ class AssociatedMix(unittest.TestCase):
 
     def test_rejected_layouts(self):
         cases = (
-            (frame(0, 1, 4), 'unsupported AC-4 associated channels outside the main layout'),
+            (frame(0, 6, 7), 'unsupported AC-4 presentation channel layout'),
+            (frame(0, 9, 5), 'unsupported AC-4 presentation channel layout'),
+            (frame(0, 1, 4, presentation=presentation_data(4, lfe_mix=9)[:-1]), 'metadata exceeds substream'),
             (frame(0, 2, 0), 'unsupported standalone AC-4 3.0 presentation'),
             (frame(0, 1, 1, multipliers=(True, False)), 'sampling frequency difference between main and associated'),
             (frame(0, config=0), 'unsupported AC-4 presentation configuration for main and associated mixing'),

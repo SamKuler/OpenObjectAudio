@@ -23,7 +23,7 @@ def mono_audio(index=13):
     return bits([(0, 2), transform, (1, 6)] + words)
 
 
-def presentation_data(mode, *, dialnorm=96, groups=2, gains=None, keep=False, associated=None):
+def presentation_data(mode, *, dialnorm=96, groups=2, gains=None, keep=False, associated=None, lfe_mix=None):
     """Presentation substream of a channel presentation with pres_ch_mode = mode.
 
     gains: sg_gain codes (table 70), keep: b_keep. associated: codes for the
@@ -43,7 +43,10 @@ def presentation_data(mode, *, dialnorm=96, groups=2, gains=None, keep=False, as
             code = associated.get(key)
             fields += [(code is not None, 1)] + ([(code, 8)] if code is not None else [])
     if mode >= 3:
-        fields += [(0, 1)]  # No custom downmix data.
+        fields += [(lfe_mix is not None, 1)]
+        if lfe_mix is not None:
+            # §6.2.9.2. A 5.1 or 7.1 presentation includes b_lfe_mixinfo.
+            fields += [(4, 3), (5, 3), (0, 1), (1, 1), (lfe_mix, 5), (2, 2)]
     if mode > 4:
         fields += [(0, 1)]  # b_corr_for_immersive_out
     if mode > 1:
@@ -127,10 +130,10 @@ def frame(seq, main_mode=1, associated_mode=0, *, index=13, rate=48000, independ
     return _packet(toc + directory + groups, parts)
 
 
-def mix_dsi(index, *, mode=1, mask=1, groups=((1, 0), (2, 0)), classifiers=None, fraction=1):
-    """Part 2 E.10–11. Stereo programme and mono commentary, presentation ID 7."""
+def mix_dsi(index, *, mode=1, mask=1, groups=((1, 0), (2, 0)), classifiers=None, fraction=1, compat=1):
+    """Part 2 E.10–11. Presentation ID 7, defaulting to stereo with mono commentary."""
     config = 5 if classifiers else 2
-    fields = [(config, 5), (1, 3), (1, 1), (7, 5), (0, 2), (fraction // 2, 2), (0, 15),
+    fields = [(config, 5), (compat, 3), (1, 1), (7, 5), (0, 2), (fraction // 2, 2), (0, 15),
               (1, 1), (mode, 5), (mask, 24), (0, 3)]
     if config == 5:
         fields += [(len(groups) - 2, 3)]

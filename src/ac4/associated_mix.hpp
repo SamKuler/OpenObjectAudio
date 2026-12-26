@@ -16,7 +16,7 @@ namespace ooa::ac4 {
 // associated-type content classifier (Part 2 tables 53 and 54). Each group
 // has one local audio substream at a common sample rate. Both groups are
 // decoded on every frame, so a mode change keeps both histories. The output
-// uses the main group's channel layout and order (pres_ch_mode,
+// uses the combined presentation layout and order (pres_ch_mode,
 // §6.3.3.1.27) and mixes after the group gains of §4.8.4, the main scaling
 // and user gain of §4.8.3.17 and the mono panning of §5.10.2.3.
 class AssociatedMix {
@@ -30,7 +30,7 @@ public:
 
     struct Result {
         std::string_view error{};
-        std::vector<float> pcm{}; // Interleaved in the main layout. Empty during priming.
+        std::vector<float> pcm{}; // Interleaved in the presentation layout. Empty during priming.
         // Metadata of the completed input codec frame, valid when !assembling().
         // Dialogue and EMDF cover both groups.
         InputMetadata input{};
@@ -48,8 +48,8 @@ public:
     // Each call drains one resampler tail of both groups.
     [[nodiscard]] std::vector<float> finish();
 
-    [[nodiscard]] unsigned channels() const noexcept { return main_.channels(); }
-    [[nodiscard]] unsigned channel_mode() const noexcept { return main_.channel_mode(); }
+    [[nodiscard]] unsigned channels() const noexcept { return static_cast<unsigned>(layout_.size()); }
+    [[nodiscard]] unsigned channel_mode() const noexcept { return presentation_mode_; }
     [[nodiscard]] unsigned associated_channels() const noexcept { return associated_.channels(); }
     [[nodiscard]] unsigned sample_rate() const noexcept { return main_.sample_rate(); }
     [[nodiscard]] unsigned frame_rate_index() const noexcept { return main_.frame_rate_index(); }
@@ -57,14 +57,14 @@ public:
     [[nodiscard]] std::optional<unsigned> associated_classifier() const noexcept { return classifier_; }
 
     // Clockwise speaker angles of the horizontal-plane subset (table 33)
-    // for a main channel mode, in output order. LFE and heights are absent.
+    // for a presentation channel mode. LFE and heights are absent.
     struct Speaker {
         unsigned channel;
         double degrees;
     };
     [[nodiscard]] static std::vector<Speaker> horizontal(unsigned channel_mode);
     // §5.10.2.3 gains of a mono signal at pan_associated degrees, one per
-    // output channel of the main mode.
+    // output channel of the presentation.
     [[nodiscard]] static std::vector<double> pan(unsigned channel_mode, double degrees);
 
 private:
@@ -72,8 +72,10 @@ private:
         unsigned start; // Sample offset in the codec frame.
         Mode mode;
         double user_gain;
-        std::vector<double> main{};       // One per output channel.
-        std::vector<double> associated{}; // Output channel by associated channel.
+        // Each speaker receives at most one signal from each group.
+        struct Source { unsigned channel{}; double gain{}; };
+        struct SpeakerMix { Source main, associated; };
+        std::vector<SpeakerMix> speakers{};
     };
     using Envelope = std::vector<Gains>;
     void apply_metadata(Gains& gains, const InputMetadata& input) const;
@@ -84,9 +86,8 @@ private:
     FrameClock clock_;
     unsigned frame_samples_{}, main_group_{}, associated_group_{};
     std::deque<Envelope> pending_; // One per codec frame through assembly and lookahead.
-    // Associated channel k feeds output channel map_[k]. Empty for mono.
-    std::vector<unsigned> map_;
-    unsigned main_mode_{};
+    unsigned presentation_mode_{};
+    std::vector<Label> layout_;
     std::optional<unsigned> classifier_;
     Mode mode_{Mode::combined};
     double associated_gain_{1.0};

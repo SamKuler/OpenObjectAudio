@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "associated_mix.hpp"
 #include "pcm.hpp"
+#include "presentation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -146,30 +147,23 @@ AssociatedMix::Result AssociatedMix::decode(const AsfDecoder::Input& input, bool
         main_group_ = role.main;
         associated_group_ = role.associated;
         classifier_ = associated.content_classifier;
-        main_mode_ = *m.channel_mode;
-        const auto out = labels(main_mode_), in = labels(*a.channel_mode);
+        const auto mode = presentation_channel_mode(m, a);
+        if (!mode) return {"unsupported AC-4 presentation channel layout"};
+        presentation_mode_ = *mode;
+        layout_ = labels(*mode);
         // Table 55 counts every contributing track except mono_data(1) LFE.
-        constexpr int track_limits[]{2, 6, 9, 11};
-        const auto fullband = [](const auto& order) {
-            return std::ranges::count_if(order, [](Label label) { return label != Label::LFE; });
+        constexpr unsigned track_limits[]{2, 6, 9, 11};
+        const auto fullband = [](const Ac4Audio& audio) {
+            return audio.channel_count - ((channel_mask(*audio.channel_mode) & lfe_bit) != 0);
         };
         if (const auto level = *program.md_compat; level < std::size(track_limits) &&
-            fullband(out) + fullband(in) > track_limits[level])
+            fullband(m) + fullband(a) > track_limits[level])
             return {"AC-4 main and associated tracks exceed md_compat level"};
-        // §§5.10.2.1–3: pan mono, embed other channels in the main layout.
-        map_.clear();
-        if (*a.channel_mode != 0) {
-            for (const auto label : in) {
-                const auto it = std::find(out.begin(), out.end(), label);
-                if (it == out.end()) return {"unsupported AC-4 associated channels outside the main layout"};
-                map_.push_back(static_cast<unsigned>(it - out.begin()));
-            }
-        }
         pending_.emplace_back();
         frame_samples_ = 0;
     }
-    main_.select_group(role.main, role.main);
-    associated_.select_group(role.associated, role.main);
+    main_.select_group(role.main, channel_mode(), channels());
+    associated_.select_group(role.associated, channel_mode(), channels());
     auto first = main_.decode(input, multichannel, seven_channel);
     if (!first.error.empty()) return {first.error};
     auto second = associated_.decode(input, multichannel, seven_channel);
@@ -210,11 +204,10 @@ std::vector<float> AssociatedMix::finish() {
 }
 
 void AssociatedMix::apply_metadata(Gains& g, const InputMetadata& input) const {
-    const auto out = labels(main_mode_);
-    const auto channels = out.size();
-    const auto inputs = map_.empty() ? std::size_t{1} : map_.size();
-    g.main.resize(channels);
-    g.associated.resize(channels * inputs);
+    g.speakers.resize(channels());
+    const auto output = [&](Label speaker) {
+        return std::ranges::find(layout_, speaker) - layout_.begin();
+    };
     // §4.8.4 substream group gains, 0 dB unless signalled.
     double main_group = 1, associated_group = 1;
     if (input.group_gains_db.size() > std::max(main_group_, associated_group_)) {
@@ -223,44 +216,53 @@ void AssociatedMix::apply_metadata(Gains& g, const InputMetadata& input) const {
     }
     if (g.mode != Mode::associated) {
         const auto scaling = g.mode == Mode::combined ? input.associated : std::nullopt;
-        for (std::size_t ch = 0; ch < channels; ++ch) {
+        // §4.8.3.17 scales the source channels before §5.10.2.1 embedding.
+        const auto source = labels(main_.channel_mode());
+        for (unsigned ch = 0; ch < source.size(); ++ch) {
             double db = 0;
             if (scaling) {
                 db = scaling->scale_main_db;
-                if (out[ch] == Label::C) db += scaling->scale_main_centre_db;
-                if (out[ch] == Label::L || out[ch] == Label::R) db += scaling->scale_main_front_db;
+                if (source[ch] == Label::C) db += scaling->scale_main_centre_db;
+                if (source[ch] == Label::L || source[ch] == Label::R) db += scaling->scale_main_front_db;
             }
-            g.main[ch] = main_group * linear(db);
+            const double gain = main_group * linear(db);
+            if (main_.channel_mode() == 0 && presentation_mode_ == 1) {
+                // Part 1 §6.2.17.6, centre into the stereo presentation.
+                for (auto& speaker : g.speakers) speaker.main = {ch, 0.707 * gain};
+            } else {
+                g.speakers[output(source[ch])].main = {ch, gain};
+            }
         }
     }
     if (g.mode != Mode::main) {
         const auto factor = associated_group * g.user_gain;
-        if (map_.empty()) {
+        if (associated_.channel_mode() == 0) {
             const auto& a = input.associated;
             const auto degrees = a && a->pan_degrees ? *a->pan_degrees : 0.0;
-            const auto panning = pan(main_mode_, degrees);
-            for (std::size_t ch = 0; ch < channels; ++ch) g.associated[ch] = panning[ch] * factor;
+            const auto panning = pan(presentation_mode_, degrees);
+            for (unsigned ch = 0; ch < channels(); ++ch) g.speakers[ch].associated = {0, panning[ch] * factor};
         } else {
-            for (std::size_t k = 0; k < map_.size(); ++k) g.associated[map_[k] * inputs + k] = factor;
+            const auto source = labels(associated_.channel_mode());
+            for (unsigned ch = 0; ch < source.size(); ++ch)
+                g.speakers[output(source[ch])].associated = {ch, factor};
         }
     }
 }
 
 std::vector<float> AssociatedMix::mix(const Envelope& envelope, const std::vector<float>& main,
                                       const std::vector<float>& associated) const {
-    const auto channels = main_.channels();
-    const auto inputs = associated_.channels();
-    const auto frames = main.size() / channels;
-    std::vector<float> out(main.size());
+    const auto main_width = main_.channels(), associated_width = associated_.channels();
+    const auto frames = main.size() / main_width;
+    std::vector<float> out(frames * channels());
     for (std::size_t s = 0; s < envelope.size(); ++s) {
         const auto& gains = envelope[s];
         const auto end = s + 1 < envelope.size() ? envelope[s + 1].start : frames;
         for (std::size_t i = gains.start; i < end; ++i) {
-            for (std::size_t ch = 0; ch < channels; ++ch) {
-                double sum = gains.main[ch] * main[i * channels + ch];
-                for (std::size_t k = 0; k < inputs; ++k)
-                    sum += gains.associated[ch * inputs + k] * associated[i * inputs + k];
-                out[i * channels + ch] = pcm_sample(sum, PcmOverflow::filter);
+            for (unsigned ch = 0; ch < channels(); ++ch) {
+                const auto& [m, a] = gains.speakers[ch];
+                const double sum = m.gain * main[i * main_width + m.channel] +
+                                   a.gain * associated[i * associated_width + a.channel];
+                out[i * channels() + ch] = pcm_sample(sum, PcmOverflow::filter);
             }
         }
     }

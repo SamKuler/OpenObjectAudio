@@ -177,12 +177,6 @@ AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, boo
         return {"reserved AC-4 channel compatibility level"};
     // Part 1 presentations create one inline audio descriptor per group.
     const auto& group = info.groups[program.groups[group_.value_or(0)]];
-    if (group_) {
-        if (shape_group_ >= program.groups.size()) return {"unsupported AC-4 presentation layout group"};
-        shape_ = info.groups[program.groups[shape_group_]].audio.front();
-    } else {
-        shape_.reset();
-    }
     substream_groups_ = substream_groups(program);
     const auto& audio = group.audio.front();
     if (!audio.channel_mode) return {"unsupported AC-4 object substream for channel output"};
@@ -232,7 +226,6 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     if (auto result = check_grouped(input, allow_hfr_, direct); !result.error.empty()) return result;
     const auto& group = info.groups[program.groups.front()];
     if (auto result = check_lanes(input, group); !result.error.empty()) return result;
-    shape_.reset();
     substream_groups_ = 1;
     const auto& audio = group.audio.front();
     const bool ajoc = output == Output::ajoc_core || reconstructs(output);

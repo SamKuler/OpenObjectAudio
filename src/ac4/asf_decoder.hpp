@@ -76,11 +76,11 @@ public:
     [[nodiscard]] Result decode(const Input& input, bool multichannel = true, bool seven_channel = true);
     // Decode one channel group of a version-1 presentation with several
     // substream groups (Part 2 table 53). position indexes the presentation's
-    // groups. The group at shape supplies pres_ch_mode for the presentation
-    // substream (§6.3.3.1.27). The caller validates the combination.
-    void select_group(unsigned position, unsigned shape) noexcept {
+    // groups. The caller supplies the combined layout for the presentation
+    // substream (§6.3.3.1.27), independently of this group's own layout.
+    void select_group(unsigned position, unsigned mode, unsigned channels) noexcept {
         group_ = position;
-        shape_group_ = shape;
+        shape_ = Ac4Audio{.channel_mode = mode, .channel_count = channels};
     }
     // Part 2 direct dynamic objects. One group can carry several audio
     // substreams; only the first may carry an explicit LFE (§6.2.3.2).
@@ -154,7 +154,6 @@ private:
     };
     Source source_;
     std::optional<unsigned> group_;
-    unsigned shape_group_{};
     // Presentation layout of the frame being decoded, when group_ is set.
     std::optional<Ac4Audio> shape_;
     unsigned substream_groups_{1};

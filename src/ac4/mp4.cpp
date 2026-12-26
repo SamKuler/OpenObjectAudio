@@ -217,33 +217,9 @@ public:
     }
 };
 
-// Table A.27. Modes 0–10 have a fixed set of speaker groups. Keep LFE
-// in the set for layout comparisons; E.10.3 omits it in the DSI mask.
-constexpr unsigned lfe_bit = 1u << 6;
-unsigned channel_mask(unsigned mode) {
-    unsigned mask = mode == 0 ? 2u : mode == 1 ? 1u : mode == 2 ? 3u : 7u;
-    if (mode >= 5) {
-        constexpr unsigned pairs[]{3, 17, 4}; // Back, wide, top front.
-        mask |= 1u << pairs[(mode - 5) / 2];
-    }
-    if (mode >= 4 && mode % 2 == 0) mask |= lfe_bit;
-    return mask;
-}
-
 bool matches_channels(unsigned mode, unsigned mask) {
     const auto expected = channel_mask(mode);
     return mask == expected || mask == (expected & ~lfe_bit);
-}
-
-// §6.3.3.1.27. For two beds where one embeds in the other, the enclosing
-// layout is pres_ch_mode. Mono with stereo is the explicit exception.
-std::optional<unsigned> embedded_mode(const Ac4Group& a, const Ac4Group& b) {
-    if (a.audio.size() != 1 || b.audio.size() != 1) return {};
-    const auto x = a.audio.front().channel_mode, y = b.audio.front().channel_mode;
-    if (!x || !y || *x > 10 || *y > 10) return {};
-    const auto [lo, hi] = std::minmax(*x, *y);
-    if ((lo == 0 && hi == 1) || !(channel_mask(lo) & ~channel_mask(hi))) return hi;
-    return {};
 }
 
 // TS 103 190-1 and -2, Table E.1. At 29.97 fps the alternative 48 kHz
@@ -343,9 +319,13 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
     if (selected.version == 1 && selected.groups.size() != p.groups.size())
         return {.error = "AC-4 group count disagrees with dac4"};
     if (selected.groups.size() == 2) {
-        const auto mode = embedded_mode(info.groups[p.groups[0]], info.groups[p.groups[1]]);
-        if (mode && (selected.channel_mode != mode || !matches_channels(*mode, selected.channel_groups)))
-            return {.error = "AC-4 presentation channels disagree with dac4"};
+        const auto& a = info.groups[p.groups[0]].audio;
+        const auto& b = info.groups[p.groups[1]].audio;
+        if (a.size() == 1 && b.size() == 1) {
+            const auto mode = presentation_channel_mode(a.front(), b.front());
+            if (mode && (selected.channel_mode != mode || !matches_channels(*mode, selected.channel_groups)))
+                return {.error = "AC-4 presentation channels disagree with dac4"};
+        }
     }
     for (std::size_t i = 0; i < selected.groups.size(); ++i) {
         // Annex E, Table E.15. Group order follows this presentation's

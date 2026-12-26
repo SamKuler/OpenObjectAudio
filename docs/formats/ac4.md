@@ -393,8 +393,17 @@ ooa streams decode ac4-mix input.ac4 mix.f32le --mix main --mix-switch 120:combi
 
 - 每组一个本地声道子流，`rate_factor=1`。两组共用基础采样率和呈现时钟，支持整帧及[两片、四片传输](#高帧率音频分片)。目录与音频的其余限制同 [Part 2 声道组](#part-2-声道组)。
 - [表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157) 的 `md_compat` 按两组全频轨道之和计算，单独编码的 LFE 除外。0、1、2、3 级上限分别为 2、6、9、11，7 级允许更多轨道。即使仅导出主节目，两组也共同计入上限。
-- 输出采用主节目的声道布局和顺序，即 [§6.3.3.1.27](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=170) 的 `pres_ch_mode`。多声道附属音频按扬声器身份并入主布局，主布局缺少的附属声道返回 `unsupported AC-4 associated channels outside the main layout`。单声道附属音频按 `pan_associated` 声像，缺省为 0°。
+- 输出采用 [§6.3.3.1.27 伪代码 25](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=171) 的 `pres_ch_mode`。混音器按两组扬声器的并集选择覆盖全部声道的最小布局，单声道配立体声时取立体声。呈现级 DRC、下混参数和 LFE 标志均按此布局读取。
 - 两组逐帧解码，各自保留重叠窗、重采样和工具历史。`--mix main|associated|combined` 选择纯主声、纯解说或组合。`--mix-switch AU:MODE,...` 与文件接口的 `switches` 从指定传输帧的首个采样点起直接切换，帧号从 0 计。
+
+按 [§5.10.2.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=101)，两组在施加各自的增益后按扬声器身份混合。三种混音模式保持相同的输出顺序。单独播放一组时，仅由另一组提供的声道静音。后环绕、前宽和前上方三种附加声道对一次可保留一种。两组分别携带不同的附加对时，所需布局超过当前 8 路范围，返回 `OOA_UNSUPPORTED`。
+
+| 主节目 | 附属音频 | 呈现及信号路由 |
+| --- | --- | --- |
+| 单声道 | 立体声 | 立体声。主节目先应用中置增益，再按 [Part 1 §6.2.17.6](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=272) 各以 0.707 送入 L、R |
+| 立体声 | 单声道 | 立体声。附属音频按 `pan_associated` 定位，缺省为 0° |
+| 立体声 | 5.1 | 5.1。L、R 混合两组信号，C、Ls、Rs、LFE 来自附属音频 |
+| 5.1 | 7.0，含后环绕 | 7.1。输出依次为 L、R、C、Ls、Rs、Lb、Rb、LFE。主节目的 LFE 从第 6 路移至第 8 路 |
 
 按 [Part 2 §5.1.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=56)，分片输入的呈现子流随首片完整给出。主辅角色与组增益的对应关系取自首片目录。两个音频子流分别组装，允许切分位置不同和空片。每收齐一个编码帧，两组各解码一次，呈现元数据也只统计一次。
 
@@ -413,11 +422,11 @@ ooa streams decode ac4-mix input.ac4 mix.f32le --mix main --mix-switch 120:combi
 
 `b_keep` 沿用同一呈现上一帧的组增益。初始帧、序号 0 的拼接帧和切换呈现 ID 后，首次显式给出前为 0 dB。规范未说明本帧不携带组增益时的取值，libooa 取 0 dB。`b_associated=0` 的帧不缩放主节目，单声道附属音频取 0°。`pan_associated` 的 `0xf0`–`0xff` 返回错误，`b_associated=1` 时 `b_associate_is_mono` 与附属子流的声道模式冲突会返回 `conflicting AC-4 associated mono flag`。
 
-声像先按立体声映射规则折算角度，再在水平面相邻两只扬声器之间取 `cos(r × 90°)` 与 `sin(r × 90°)`。角度沿 [Part 1 §4.3.12.4.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=119) 的顺时针方向，L、R 取 330° 和 30°，与立体声映射一致。表 33 未给出各扬声器角度，其余取信息性的表 A.30：C 为 0°，Ls/Rs 在有后环绕时为 270°/90°，否则为 250°/110°，Lb/Rb 为 225°/135°，Lw/Rw 为 300°/60°。单声道主节目直接接收附属信号。
+声像先按立体声映射规则折算角度，再在水平面相邻两只扬声器之间取 `cos(r × 90°)` 与 `sin(r × 90°)`。角度沿 [Part 1 §4.3.12.4.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=119) 的顺时针方向，L、R 取 330° 和 30°，与立体声映射一致。表 33 未给出各扬声器角度，其余取信息性的表 A.30：C 为 0°，Ls/Rs 在有后环绕时为 270°/90°，否则为 250°/110°，Lb/Rb 为 225°/135°，Lw/Rw 为 300°/60°。两组均为单声道时直接相加。
 
-摘要中的 `main_group`、`associated_group`（呈现内位置）、`associated_channels` 和 `associated_classifier` 描述首帧。`mix` 记录初始模式，`mix_switches` 统计流内已执行的切换指令，`associated_metadata_frames` 统计携带 `b_associated` 的帧数。`associated_gain_db` 以数字报告用户增益，`--associated-gain -inf` 将附属音频静音并报告字符串 `"-inf"`。C 与 Python 读取器继续拒绝含两个组的呈现。
+摘要中的 `main_group`、`associated_group`（呈现内位置）、`associated_channels` 和 `associated_classifier` 描述首帧。`mix` 记录初始模式，`mix_switches` 统计流内已执行的切换指令，`associated_metadata_frames` 统计携带 `b_associated` 的帧数。`associated_gain_db` 以数字报告用户增益，`--associated-gain -inf` 将附属音频静音并报告字符串 `"-inf"`。双组混音使用文件接口 `ac4_mix`，核心 `ac4_reader` 接收单组呈现。
 
-[测试](../../tests/ac4_associated_mix.py)以自写码流核对单声道、立体声、5.1 和 7.1 主节目的解说混合，含 5.1 解说的 LFE 定位。参考为同一编码元素单独构成单组呈现时的解码结果。纯主声与参考逐值相同，纯解说和组合与按上述规则独立计算的结果相差小于 1×10⁻⁸。整帧测试覆盖组增益、`b_keep`、缩放、静音、声像和拼接增益隔离。分片测试在表 18 的 11 种时钟组合上逐样本核对编码帧内切换、角色顺序与物理槽位变化。另测预卷后的 5.1 回调、拼接跳相、末块排空、跨切换点的电影剪辑、缺片和浮点溢出定位。商业编码器和解码器对照待验证。
+[混音测试](../../tests/ac4_associated_mix.py)将两个编码元素分别解码，再按扬声器名称和增益独立计算各输出采样值，允许绝对误差小于 1×10⁻⁸。覆盖单声道与立体声、立体声与 5.1、5.1 与三种 7.0 的双向组合，核对呈现级 LFE 参数、文件回调顺序和模式切换。整帧测试覆盖组增益、`b_keep`、缩放、静音、声像和拼接增益隔离。分片测试在表 18 的 11 种时钟组合上逐样本核对编码帧内切换、角色顺序与物理槽位变化。另测预卷后的 5.1 回调、拼接跳相、末块排空、跨切换点的电影剪辑、缺片和浮点溢出定位。商业编码器和解码器对照待验证。
 
 ### 输入元数据
 
