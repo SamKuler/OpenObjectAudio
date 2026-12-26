@@ -384,38 +384,45 @@ struct LaneSum : LaneAccumulator<T> {
             return r.x * p.x + r.y * p.y;
 #endif
         };
+        // A height layout uses the ring below the equator only. Keep
+        // upper rays negative so a mixed group cannot pass the side test.
+        if constexpr (Layout == PsrLayout::surround_7_1) p.z = magnitude(p.z);
+        else p.z = -p.z;
+        // The ring needs only the first arc index. Remember the previous
+        // face in the second slot, outside any upper triangle index.
+        constexpr auto polar = UINT8_MAX;
+        bool side = hint->second != polar;
         T l, r;
         const auto hit = [&](unsigned index) {
             l = project(hull.arcs[index].left);
             r = project(hull.arcs[index].right);
-            return least(minimum(l, r)) > interior;
+            const T margin = minimum(l, r);
+            const T gap = l + r - p.z;
+            // Test all lanes of the predicted face in one reduction. On
+            // a side, both virtual and direct terms are bounded below by
+            // half of min(l, r, z, l+r-z). At z=0 both virtual terms vanish.
+            if (side) {
+                if (least(minimum(margin, minimum(gap, p.z))) > interior) return true;
+                if (least(margin) <= interior) return false;
+                side = greatest(magnitude(p.z)) == 0.;
+                return side || greatest(gap) < -interior;
+            }
+            // A polar hit needs both arc coordinates and z-(l+r)
+            // strictly positive. Negate the same rounded gap as above.
+            if (least(minimum(margin, -gap)) > interior) return true;
+            side = true;
+            return least(margin) > interior &&
+                   (least(minimum(gap, p.z)) > interior || greatest(magnitude(p.z)) == 0.);
         };
         if (hint->first >= N || !hit(hint->first)) {
             const auto index = hull.sector_for(p.x[0], p.y[0]);
-            if (!hit(index)) return false;
+            if (index == hint->first || !hit(index)) return false;
             hint->first = index;
         }
-        // For height layouts keep rays on the wrong side negative.
-        // A polar hit needs z > l+r and both l and r are positive.
-        if constexpr (Layout == PsrLayout::surround_7_1) p.z = magnitude(p.z);
-        else p.z = -p.z;
-        // On a side the two splits give u, v, l-u and r-v at least
-        // half of min(l, r, z, l+r-z). The arc hit already tested l,r.
-        // At z=0 both virtual terms vanish exactly. Keep every other
-        // boundary in the scalar solver with its individual cutoffs.
-        const T gap = l + r - p.z;
-        const auto side = gap > interior;
-        if (side[0]) {
-            if constexpr (Layout == PsrLayout::surround_7_1) {
-                if (least(gap) <= interior || (least(p.z) <= interior && greatest(p.z) != 0.)) return false;
-            } else if (least(minimum(gap, p.z)) <= interior && greatest(magnitude(p.z)) != 0.) {
-                return false;
-            }
-        } else if (greatest(gap) >= -interior) return false;
-        hint->second = hint->first;
+        hint->second = side ? hint->first : polar;
         // Only the side fold has arc-specific speaker slots. All polar
         // sectors use the same loop over their ordered coefficients.
-        if (side[0]) {
+        if (side) {
             const auto add = [&, this](const auto& side_arc) {
                 this->integrate(hull.side(folds, side_arc, p.z, l, r), weight, pcm_plane,
                                 [&](unsigned k) { return hull.contributes(side_arc, k); });

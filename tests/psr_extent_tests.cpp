@@ -310,7 +310,7 @@ void polar_sectors(const auto& hull) {
 }
 
 template<PsrLayout layout>
-void paired_folds(const auto& equator, const auto& hull) {
+void paired_folds(const auto& equator, const auto& hull, const auto& folds) {
     using namespace ooa::detail::psr;
     LaneSum<layout> paired;
     Accumulator first, second;
@@ -342,6 +342,18 @@ void paired_folds(const auto& equator, const auto& hull) {
         compare(ray(-1.), ray(-1. - 2 * epsilon));
         compare(ray(-1.02), ray(-1.04));
         compare(ray(-2.5), ray(-2.51));
+        // A polar hint may lead straight to the equator. Both lanes
+        // must then be rechecked when they cross the rim independently.
+        const auto fast = [&](Vector x, Vector y) {
+            auto previous = hint;
+            LaneSum<layout> probe;
+            return probe.virtual_ring(hull, folds, pack(x, y), Pair{.23, .19}, &previous);
+        };
+        if (!fast(ray(-0.), ray(0.)) || fast(ray(-0.), ray(-h * epsilon)) || fast(ray(0.), ray(0., 0.)))
+            throw std::runtime_error("virtual ring misclassified an equator transition");
+        compare(ray(-0.), ray(0.));
+        for (const auto d : {2 * interior, interior, 0., -interior, -2 * interior})
+            compare(ray(-1. + d), ray(-1. - 2 * interior));
         // Sweep opposite sides of each polar sector, from the rim to
         // the pole. Both rays stay strictly inside the same arc.
         for (double t : {2 * interior, .1, .3}) {
@@ -572,9 +584,9 @@ int main() {
 #ifdef OOA_PSR_PAIRED
         polar_sectors(virtual5);
         polar_sectors(virtual7);
-        paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5);
-        paired_folds<PsrLayout::surround_7_1>(equator7, virtual7);
-        paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7);
+        paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5, folds5);
+        paired_folds<PsrLayout::surround_7_1>(equator7, virtual7, folds7);
+        paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
         grouped_motion(std::nullopt);
         grouped_motion(PsrLayout::surround_5_1_4);
         grouped_motion(PsrLayout::surround_7_1);
