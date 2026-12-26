@@ -180,7 +180,16 @@ ooa render surround.dtsx --target 5.1 --output surround.wav \
 python3 tools/dts_ace_order.py ooa input.dtsx reference.wav --reference-order FL,TFR,TBL --atol 1e-6
 ```
 
-程序逐样本比较整段信号，保留与流分组和已知角色相符的顺序。只有唯一解会用 `--ace-source-order` 再次解码并核对所有输出平面。结果 `verified`（退出码 0）中的 `ace_source_order` 可用于同一段码流。多解为 `ambiguous`，无解为 `unmatched`（均为退出码 1），输入有误时退出码为 2。相同信号、静音和过宽的容差都可能产生多解。
+程序逐样本比较整段信号，保留与流分组和已知角色相符的顺序。工具把所有候选共有的位置回传解码器，复核各个 PCM 平面。
+
+| 结果 | 退出码 | 可用信息 |
+| --- | ---: | --- |
+| `verified` | 0 | `ace_source_order` 是唯一顺序，可用于同一段码流 |
+| `ambiguous` | 1 | `ace_source_hints` 仅保留所有候选共同的位置，待定位置为 `_`。相同信号、静音和过宽的容差都可能产生多解 |
+| `unmatched` | 1 | 当前参考与声道约束没有共同的解 |
+| 输入错误 | 2 | 检查声道名、采样率、对齐和输入格式 |
+
+校准时可以用 `--ace-source-order` 传入已有提示。跨次传递的提示仅保留已知槽位。需要联合检查多路约束时，将这些参考声道放进同一份 WAVE。解码工具返回角色编号时，报告的 `ace_source_roles` 可直接用于 Python 的 `ace_source_order`。C 宿主将其中的 `null` 换成 `OOA_DTS_ACE_UNKNOWN_ROLE`，保留数组长度。部分绑定可读取编码顺序的 PCM，渲染需要完整绑定。
 
 参考取自剪辑后的 MP4 时，给校准工具和 `ooa streams decode dts-ace` 传入 `--timeline movie`。两者按影片时间轴处理重排、重复和空编辑。默认的 `coded` 按码流顺序读取。非零 `--preroll` 只用于编码时间轴。文件命令的 `--dts-ace-order` 和码流命令的 `--ace-source-order` 都接受长名与短名。
 
