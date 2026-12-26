@@ -48,6 +48,10 @@ DtsAccessUnitResult inspect_exss_chain(std::span<const std::uint8_t> bytes, bool
                                        ExssStatics& statics) noexcept;
 std::string_view inspect_components(DtsHdAsset& asset, std::span<const std::uint8_t> exss) noexcept;
 
+struct CorePairFlags { bool sumf, sums; };
+// Read the raw header bits of a complete, successfully probed Core.
+CorePairFlags core_pair_flags(const DtsFrame& frame) noexcept;
+
 // The ExSS directory and component inspection already verified sync and extent.
 std::string_view read_embedded_core(std::span<const std::uint8_t> component, DtsFrame& frame) noexcept;
 

@@ -95,6 +95,22 @@ class NativeCore(DtsFiles):
             self.src.write_bytes(prefix + wrong)
             self.decode(codec='dts-core', code=1)
 
+    def test_raw_sum_flags(self):
+        # AMODE 3 requests the matrix while both raw flags stay clear.
+        data = bytearray(core_track(self.work / 'core.dts').samples[0])
+        data[8] |= 0x40
+        self.src.write_bytes(data)
+        frame = json.loads(subprocess.check_output([TOOL, 'inspect', 'dts', self.src]))
+        self.assertEqual((frame['audio_mode'], frame['sumf'], frame['sums']), (3, False, False))
+
+        surround = bytearray(core_track(self.work / 'xxch-5.dts').samples[0])
+        for mask in (0x10, 0x20, 0x30):
+            surround[12] = (surround[12] & ~0x30) | mask
+            self.src.write_bytes(surround)
+            frame = json.loads(subprocess.check_output([TOOL, 'inspect', 'dts', self.src]))
+            self.assertEqual((frame['sumf'], frame['sums']), (bool(mask & 32), bool(mask & 16)))
+            self.assertEqual(frame['assets'][0]['component_mask'], 0x41)
+
     def test_dual_mono_timing(self):
         self.src.write_bytes((self.work / 'core-varying.dts').read_bytes())
         _, stereo = self.decode(codec='dts-core')

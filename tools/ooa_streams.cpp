@@ -17,6 +17,7 @@
 #include <ooa/dts_access_unit.hpp>
 #include <ooa/dts_decoder.hpp>
 #include "../src/dts/coded_input.hpp"
+#include "../src/dts/hd_layout.hpp"
 #include "../src/dts/hd_objects.hpp"
 #include "../src/dts/lbr_clock.hpp"
 #include "../src/dts/lbr_frame.hpp"
@@ -315,10 +316,12 @@ void print_dts(const DtsAccessUnitResult& au, Bytes packet, LbrInitializations& 
     if (au.has_core()) {
         constexpr const char* packings[]{"be16", "le16", "be14", "le14"};
         const auto& core = au.core;
+        const auto flags = dts::core_pair_flags(core);
         std::cout << R"(,"core_bytes":)" << core.frame_bytes
                   << R"(,"packing":")" << packings[static_cast<unsigned>(core.packing)]
                   << R"(","core_rate_hz":)" << core.sample_rate << R"(,"core_samples":)" << core.samples
-                  << R"(,"audio_mode":)" << core.audio_mode << R"(,"lfe":)" << core.lfe;
+                  << R"(,"audio_mode":)" << core.audio_mode << R"(,"lfe":)" << core.lfe
+                  << R"(,"sumf":)" << flags.sumf << R"(,"sums":)" << flags.sums;
         if (core.in_exss)
             std::cout << R"(,"core_in_exss":true,"core_offset":)" << au.hd.assets[0].components[0].byte_offset;
         if (core.termination)

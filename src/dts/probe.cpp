@@ -117,6 +117,15 @@ std::string_view exss_header(DtsFrame& frame, Bytes bytes) noexcept {
 
 } // namespace
 
+dts::CorePairFlags dts::core_pair_flags(const DtsFrame& frame) noexcept {
+    // Table 5-1. The normal probe stops at VERNUM. With HCRC the
+    // two matrix flags occupy the following byte.
+    std::array<std::uint8_t, 15> header;
+    unpack(frame.packing, frame.bytes, header);
+    const auto flags = header[header[4] & 2 ? 14 : 12];
+    return {(flags & 0x20) != 0, (flags & 0x10) != 0};
+}
+
 std::string_view dts::read_embedded_core(Bytes component, DtsFrame& frame) noexcept {
     if (component.size() < core_prefix_size) return "truncated_dts_core_header";
     if (const auto error = core_header(frame, component); !error.empty()) return error;

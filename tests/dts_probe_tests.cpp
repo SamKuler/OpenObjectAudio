@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_probe.hpp>
+#include "../src/dts/hd_layout.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -124,6 +125,17 @@ void declarations() {
     put(data, 80, 3, 6);
     put(data, 83, 1, 1);
     put(data, 85, 2, 2);
+    // CRC shifts the matrix flags from bit 98 to bit 114. Their
+    // interpretation must survive 14-bit packing and byte swapping.
+    put(data, 98, 2, 2);
+    put(data, 114, 2, 1);
+    for (auto format : {DtsPacking::be16, DtsPacking::le16, DtsPacking::be14, DtsPacking::le14}) {
+        const auto wire = pack(data, format);
+        const auto result = probe_dts_frame(wire, true);
+        CHECK(result.status == DtsProbeStatus::frame_ready);
+        const auto flags = dts::core_pair_flags(result.frame);
+        CHECK(!flags.sumf && flags.sums);
+    }
     for (unsigned blocks : {8U, 16U, 32U, 64U, 128U}) {
         put(data, 39, 7, blocks - 1);
         const auto result = probe_dts_frame(data, true);
