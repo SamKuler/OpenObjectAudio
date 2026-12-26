@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <regex>
 #include <sstream>
@@ -2057,17 +2058,25 @@ void receiver_coarse_media_clock() {
         return std::regex_replace(text, duration, " duration=\"00:00:00.01001S24000\"");
     };
 
-    for (unsigned hz : {48'000u, 96'000u, 192'000u}) {
+    const auto capture = [&](unsigned hz, bool changing) {
         const auto count = hz / 24'000 * 1001;
         constexpr std::int64_t anchor = (std::int64_t{1} << 33) - 5000;
-        auto receiver = AdmSerialReceiver::create_with_clock(
-            {.sample_rate = hz, .sequence_bits = 8, .timestamp_bits = 16}, {90'000, anchor, 0});
+        // Measurements at frame boundaries 1, 2, 4 and 6. Frame 3 begins
+        // half a tick before its wire timestamp, even after the missed frame.
+        constexpr std::int64_t observed[]{0, 3754, 7508, 11264, 15019, 18771, 22523};
+        const auto tick = [&](unsigned k) { return anchor + (changing ? observed[k] : (k * 15015 + 2) / 4); };
+        const AdmSerialClockPoint points[]{{tick(1), count}, {tick(2), 2 * count},
+                                           {tick(4), 4 * count}, {tick(6), 6 * count}};
+        const AdmSerialReceiverOptions options{.sample_rate = hz, .sequence_bits = 8, .timestamp_bits = 16};
+        auto receiver = changing ? AdmSerialReceiver::create_with_clock_points(options, points)
+                                 : AdmSerialReceiver::create_with_clock(options, {90'000, anchor, 0});
         auto serial = AdmSerialReader::create({.sample_rate = hz, .channels = 2});
         std::vector<float> audio(2 * frames * count);
+        for (unsigned i = 0; i < frames * count; ++i) audio[2 * i] = -(i + 1.f) / 65536;
         unsigned seq = 252;
         for (unsigned k = 0; k < frames; ++k) {
             audio[2 * k * count + 1] = 0.5f;
-            const auto stamp = static_cast<std::uint64_t>(anchor + (k * 15015 + 2) / 4);
+            const auto stamp = static_cast<std::uint64_t>(tick(k));
             // Lose wire number 255, then recover with all four chunks of
             // frame 3 after both sequence and timestamp have wrapped.
             const auto docs = k == 2 ? divided(full(k), rotation(0)) : std::vector{frame(full(k))};
@@ -2084,15 +2093,20 @@ void receiver_coarse_media_clock() {
             if (d.kind != AdmSerialDeliveryKind::document) continue;
             const auto k = d.counter - 1;
             CHECK(k < frames && k != 1 && d.pcm_start == static_cast<std::int64_t>(k * count));
-            CHECK(!d.realigned && d.timestamp == anchor + static_cast<std::int64_t>((k * 15015 + 2) / 4));
+            CHECK(!d.realigned && d.timestamp == tick(k));
             const auto header = serial->push(d.document);
             if (!d.pcm_count) continue;
             CHECK(d.pcm_count == count && (!k || d.pcm_skip == (k == 2 ? count : 0)));
             CHECK(header.status == (k == 2 ? AdmSerialStatus::resynchronised : AdmSerialStatus::presented));
             const auto scene = serial->read(audio.data() + 2 * d.pcm_start, count);
-            CHECK(scene && scene->data().info.start_sample == d.pcm_start);
-            const auto* track = scene->plane(serial->metadata()->elements.at(0).signal);
-            CHECK(track && track->samples.front() == 0.5f);
+            CHECK(scene && scene->data().info.start_sample == d.pcm_start && scene->data().info.sample_count == count);
+            const auto* one = scene->plane(serial->metadata()->elements.at(0).signal);
+            const auto* two = scene->plane(serial->metadata()->elements.at(1).signal);
+            CHECK(one && two);
+            for (unsigned i = 0; i < count; ++i) {
+                CHECK(one->samples[i] == (i ? 0.f : 0.5f));
+                CHECK(two->samples[i] == audio[2 * (k * count + i)]);
+            }
             if (k == 3) {
                 const auto& object = std::get<MonoObject>(scene->data().elements.front().content);
                 const auto& motion = std::get<AdmRamp<AdmPolarState>>(object.initial);
@@ -2101,6 +2115,10 @@ void receiver_coarse_media_clock() {
             ++delivered;
         }
         CHECK(delivered == frames - 1);
+    };
+    for (unsigned hz : {48'000u, 96'000u, 192'000u}) {
+        capture(hz, false);
+        capture(hz, true);
     }
 
     // A different flow cannot inherit the offset. A real tick change
@@ -2194,6 +2212,49 @@ void receiver_clock_span() {
     }
 }
 
+void receiver_clock_points() {
+    // Three six-hour intervals at -50, +50 and -50 ppm relative to 90 kHz.
+    // Four-hour frames cross calibration points and many 16-bit wraps.
+    constexpr std::int64_t base = (std::int64_t{1} << 54) - 17;
+    constexpr std::int64_t ticks[]{0, 1'295'935'200, 2'591'935'200, 3'888'000'000, 5'183'935'200, 6'479'870'400};
+    for (const auto hz : {44'100u, 192'000u}) {
+        const auto hour = std::int64_t{3600} * hz;
+        AdmSerialClockPoint points[]{{base, -117}, {base + 1'943'902'800, 6 * hour - 117},
+                                     {base + 3'888'000'000, 12 * hour - 117},
+                                     {base + 5'831'902'800, 18 * hour - 117}};
+        auto receiver = AdmSerialReceiver::create_with_clock_points({.sample_rate = hz, .timestamp_bits = 16}, points);
+        std::ranges::fill(points, AdmSerialClockPoint{});
+        for (unsigned k = 0; k < std::size(ticks); ++k) {
+            auto text = edit(intermediate(k), time(10, k), time(10 + 4 * k, 0));
+            text.replace(text.find(time(0, 1)), time(0, 1).size(), time(4, 0));
+            const auto wire = static_cast<std::uint16_t>(base + ticks[k]);
+            CHECK(receiver->receive({k, wire, 0, true, true, text}).empty());
+        }
+        const auto docs = receiver->finish();
+        CHECK(docs.size() == std::size(ticks));
+        for (unsigned k = 0; k < docs.size(); ++k) {
+            const auto& d = docs[k];
+            CHECK(d.kind == AdmSerialDeliveryKind::document && d.timestamp == base + ticks[k]);
+            CHECK(d.pcm_start == k * 4 * hour - 117 && d.pcm_count == 4 * hour);
+            CHECK(!d.realigned && (!k || d.pcm_skip == 0));
+        }
+    }
+
+    // At tick 320 the preceding coarse interval still names sample 960,
+    // even though the next interval has two ticks per sample.
+    const AdmSerialClockPoint points[]{{0, 0}, {320, 961}, {2240, 1921}};
+    auto receiver = AdmSerialReceiver::create_with_clock_points({.sample_rate = rate}, points);
+    CHECK(receiver->receive({0, 0, 0, true, true, frame(full(0))}).empty());
+    CHECK(receiver->receive({1, 320, 0, true, true, frame(full(1))}).empty());
+    // In the finer interval a three-sample jump changes the offset once.
+    CHECK(receiver->receive({2, 2244, 0, true, true, frame(full(2))}).empty());
+    CHECK(receiver->receive({3, 4164, 0, true, true, frame(full(3))}).empty());
+    const auto docs = receiver->finish();
+    CHECK(docs.size() == 4 && docs[1].pcm_start == 960 && docs[1].pcm_skip == 0 && !docs[1].realigned);
+    CHECK(docs[2].pcm_start == 1923 && docs[2].pcm_skip == 3 && docs[2].realigned);
+    CHECK(docs[3].pcm_start == 2883 && docs[3].pcm_skip == 0 && !docs[3].realigned);
+}
+
 void receiver_media_boundaries() {
     AdmSerialReceiverOptions options{.sample_rate = rate, .timestamp_bits = 64};
     REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
@@ -2201,6 +2262,10 @@ void receiver_media_boundaries() {
     for (const AdmSerialClockPoint end : {AdmSerialClockPoint{0, 1}, {1, 0}, {-1, 1}, {1, -1}})
         REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
                 [&] { (void)AdmSerialReceiver::create_with_clock_span(options, {}, end); });
+    for (const auto& points : std::vector<std::vector<AdmSerialClockPoint>>{
+             {}, {{1, 2}}, {{0, 0}, {1, 2}, {1, 3}}, {{0, 0}, {1, 2}, {2, 1}}})
+        REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
+                [&] { (void)AdmSerialReceiver::create_with_clock_points(options, points); });
     const auto first = frame(full(0)), second = frame(full(1));
     // Both timestamps are half a sample behind. A change of sign around
     // the anchor must not insert a one-sample gap into continuous PCM.
@@ -2451,6 +2516,7 @@ int main() {
         receiver_media_clock();
         receiver_coarse_media_clock();
         receiver_clock_span();
+        receiver_clock_points();
         receiver_media_boundaries();
         receiver_alignment();
         receiver_resume_divided_clock();

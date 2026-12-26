@@ -307,6 +307,12 @@ public:
     // timestamp cycle of first. Rounding and coarse ticks follow create_with_clock.
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock_span(
         AdmSerialReceiverOptions options, AdmSerialClockPoint first, AdmSerialClockPoint last);
+    // Interpolate between consecutive observations of the two clocks. Supply
+    // at least two readings, strictly increasing on both axes. The first and
+    // last intervals also set the rates outside the observed range. The
+    // receiver copies the calibration. Wraps and ties follow create_with_clock_span.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock_points(
+        AdmSerialReceiverOptions options, std::span<const AdmSerialClockPoint> points);
     OOA_CPP_PUBLIC ~AdmSerialReceiver() noexcept;
     AdmSerialReceiver(const AdmSerialReceiver&) = delete;
     AdmSerialReceiver& operator=(const AdmSerialReceiver&) = delete;

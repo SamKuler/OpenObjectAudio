@@ -258,6 +258,13 @@ void check_serial() {
     const auto hour = measured->finish();
     check(hour.size() == 1 && hour[0].pcm_start == 172'800'009 && hour[0].pcm_count == 2,
           "incorrect measured media clock");
+    // Two minutes average exactly 90 kHz. The second minute runs at +50 ppm.
+    const ooa::AdmSerialClockPoint observations[]{{90'000, 7}, {5'489'730, 2'880'007}, {10'890'000, 5'760'007}};
+    auto varying = ooa::AdmSerialReceiver::create_with_clock_points(receive_options, observations);
+    check(varying->receive({1, 8'189'865, 0, true, true, xml}).empty(), "premature calibrated frame");
+    const auto middle = varying->finish();
+    check(middle.size() == 1 && middle[0].pcm_start == 4'320'007 && middle[0].document == xml,
+          "incorrect time at 90 seconds of varying media clock");
     const auto part = serial->push(parts[0].document);
     check(part.status == ooa::AdmSerialStatus::partial && serial->remaining() == 0 && part.header.chunk == 1u,
           "incorrect divided S-ADM chunk");

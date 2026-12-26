@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <map>
 
@@ -41,9 +42,9 @@ Wide rescale_delta(const Wide& delta, const Wide& from, const Wide& to) {
     return numerator / from;
 }
 
-struct MediaClock {
+struct ClockSpan {
     AdmSerialClockPoint origin;
-    Wide ticks, samples;
+    std::uint64_t ticks, samples;
 };
 
 // Whole samples at rate, if the time is on the sample grid and in range.
@@ -73,7 +74,7 @@ struct Assembly {
 
 struct AdmSerialReceiver::Impl {
     AdmSerialReceiverOptions options;
-    std::optional<MediaClock> media_clock;
+    std::vector<ClockSpan> calibration;
     XmlLimits xml_limits;
     std::uint64_t timeout;
     std::size_t max_bytes;
@@ -129,17 +130,26 @@ struct AdmSerialReceiver::Impl {
         while (recent.size() > history) recent.pop_front();
     }
 
+    // The two axes have the same ordering, but a frame can start in
+    // one interval and end in another. Search on the known axis. The
+    // outer intervals extend beyond the first and last observations.
+    const ClockSpan& interval(const Wide& reading, std::int64_t AdmSerialClockPoint::*axis) const {
+        const auto after = std::upper_bound(calibration.begin() + 1, calibration.end(), reading,
+            [axis](const Wide& value, const ClockSpan& span) { return value < span.origin.*axis; });
+        return *std::prev(after);
+    }
+
     Wide media_ticks(const Wide& pcm) const {
-        if (!media_clock) return pcm;
-        const auto& clock = *media_clock;
+        if (calibration.empty()) return pcm;
+        const auto& clock = interval(pcm, &AdmSerialClockPoint::pcm_sample);
         return clock.origin.timestamp + rescale_delta(pcm - clock.origin.pcm_sample, clock.samples, clock.ticks);
     }
 
     std::optional<std::int64_t> unwrap_time(std::uint64_t raw) const {
-        if (!last && !media_clock) return static_cast<std::int64_t>(raw);
+        if (!last && calibration.empty()) return static_cast<std::int64_t>(raw);
         // A frame can last more than half a counter cycle. Unwrap the
         // gap from the known PCM end projected into transport ticks.
-        Wide expected = last ? last->timestamp : media_clock->origin.timestamp;
+        Wide expected = last ? last->timestamp : calibration.front().origin.timestamp;
         if (pcm_end) expected = media_ticks(*pcm_end);
         const Wide cycle = Wide{1} << options.timestamp_bits;
         Wide wire_time = expected % cycle;
@@ -194,15 +204,15 @@ struct AdmSerialReceiver::Impl {
             return drop(AdmSerialDropReason::invalid);
         }
         Wide pcm = d.timestamp;
-        if (media_clock) {
-            const auto& clock = *media_clock;
+        if (!calibration.empty()) {
+            const auto& clock = interval(pcm, &AdmSerialClockPoint::timestamp);
             pcm = clock.origin.pcm_sample + rescale_delta(pcm - clock.origin.timestamp, clock.ticks, clock.samples);
-            // Several PCM samples can share one coarse tick. Preserve the
-            // flow's exact sample offset only when it predicts this tick
-            // and the sample has not already been consumed.
-            if (clock.ticks < clock.samples && last && last->flow == h.flow_id) {
+            // Several samples can share a tick, even across a change
+            // of rate. Check the continuous candidate on its own interval.
+            if (last && last->flow == h.flow_id) {
                 const Wide aligned = last->offset + *start;
-                if ((!pcm_end || aligned >= *pcm_end) && media_ticks(aligned) == d.timestamp) pcm = aligned;
+                if (aligned != pcm && (!pcm_end || aligned >= *pcm_end) && media_ticks(aligned) == d.timestamp)
+                    pcm = aligned;
             }
         }
         constexpr auto high = std::numeric_limits<std::int64_t>::max();
@@ -364,18 +374,33 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock(
     AdmSerialReceiverOptions options, AdmSerialMediaClock clock) {
     if (!clock.ticks_per_second) misuse("S-ADM media clock requires a positive tick rate");
     auto receiver = create(std::move(options));
-    receiver->impl_->media_clock = MediaClock{{clock.timestamp, clock.pcm_sample},
-                                             clock.ticks_per_second, receiver->impl_->options.sample_rate};
+    receiver->impl_->calibration.push_back({{clock.timestamp, clock.pcm_sample},
+                                            clock.ticks_per_second, receiver->impl_->options.sample_rate});
     return receiver;
 }
 
 std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_span(
     AdmSerialReceiverOptions options, AdmSerialClockPoint first, AdmSerialClockPoint last) {
-    if (first.timestamp >= last.timestamp || first.pcm_sample >= last.pcm_sample)
-        misuse("S-ADM media and PCM clocks must both advance between readings");
+    const AdmSerialClockPoint points[]{first, last};
+    return create_with_clock_points(std::move(options), points);
+}
+
+std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_points(
+    AdmSerialReceiverOptions options, std::span<const AdmSerialClockPoint> points) {
+    if (points.size() < 2) misuse("S-ADM media clock needs at least two readings");
+    const auto delta = [](std::int64_t first, std::int64_t last) {
+        if (first >= last) misuse("S-ADM media and PCM clocks must both advance between readings");
+        // A positive difference of two int64_t readings can span all 64 bits.
+        return static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first);
+    };
     auto receiver = create(std::move(options));
-    receiver->impl_->media_clock = MediaClock{first, Wide{last.timestamp} - first.timestamp,
-                                             Wide{last.pcm_sample} - first.pcm_sample};
+    auto& spans = receiver->impl_->calibration;
+    spans.reserve(points.size() - 1);
+    for (std::size_t i = 1; i < points.size(); ++i) {
+        const auto& a = points[i - 1];
+        const auto& b = points[i];
+        spans.push_back({a, delta(a.timestamp, b.timestamp), delta(a.pcm_sample, b.pcm_sample)});
+    }
     return receiver;
 }
 
