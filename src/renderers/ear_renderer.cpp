@@ -956,8 +956,8 @@ struct ObjectCalculator {
                 }
                 // Geometry and angular controls may change independently,
                 // including while a replacement matrix was active.
-                // Shared tracks mix four samples at a time. Their power
-                // lookahead can continue up to the next control boundary.
+                // Shared tracks mix in tiles. Their power lookahead
+                // can continue up to the next control boundary.
                 auto end = mixes.empty() ? origin + out.info.sample_count : stop;
                 const auto at_sample = [&](auto& spans, auto& value) {
                     const auto offset = static_cast<std::uint32_t>(begin - origin);
@@ -1024,41 +1024,45 @@ struct ObjectCalculator {
         });
     }
 
+    struct MotionTracks {
+        std::span<const SceneElement> elements;
+        unsigned distinct{}, prefetched{};
+        std::array<const MonoObject*, tracks> paths{};
+    };
+
 #if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
-    // Co-schedule short paths only for a single common control interval.
+    // Co-schedule paths only for a single common control interval.
     // Exclusions and smoothing are applied separately in render_tracks.
-    bool prefetch_tracks(const SceneElement& first, std::span<const MonoObject* const> paths, const FrameInfo& info) {
+    unsigned prefetch_tracks(const MotionTracks& group, const FrameInfo& info, unsigned offset) {
+        const auto& first = group.elements.front();
         PointPanning controls;
         controls.arc_cap = first.point_controls->arc_cap;
         controls.spread = first.point_controls->spreads.front();
-        if (controls.spread.begin || controls.spread.end != info.sample_count) return false;
+        if (controls.spread.begin || controls.spread.end != info.sample_count) return 0;
         if (const auto& geometry = first.point_geometry) {
             controls.reference = point_reference(*geometry);
             if (!geometry->radii.empty()) {
                 controls.radius = geometry->radii.front();
-                if (controls.radius.begin || controls.radius.end != info.sample_count) return false;
+                if (controls.radius.begin || controls.radius.end != info.sample_count) return 0;
             }
         }
-        return psr_motion->prefetch(static_cast<unsigned>(paths.size()), info.start_sample, info.sample_count,
+        return psr_motion->prefetch(group.distinct, info.start_sample + offset, info.sample_count - offset,
             controls.arc_cap, controls.spread, controls.radius, [&](unsigned t, std::int64_t at) {
-                return point_angles(*paths[t], controls, at);
+                return point_angles(*group.paths[t], controls, at);
             });
     }
 #endif
 
-    unsigned motion_tracks(std::span<const SceneElement> elements, const FrameInfo& info) {
-        if (!psr_motion || elements.size() < 2) return 0;
+    MotionTracks motion_tracks(std::span<const SceneElement> elements, const FrameInfo& info) {
+        if (!psr_motion || elements.size() < 2) return {};
         const auto same_path = [](const ObjectMotion& a, const ObjectMotion& b) {
             const auto& x = std::get<PhysicalRamp>(a);
             const auto& y = std::get<PhysicalRamp>(b);
             return x.begin_sample == y.begin_sample && x.end_sample == y.end_sample &&
                    same_position(x.first.position, y.first.position) && same_position(x.last.position, y.last.position);
         };
-        std::array<const MonoObject*, tracks> paths{};
-        // Each distinct path can also cover subsequent objects on that
-        // path or an earlier one. Keep those objects together when splitting.
-        std::array<unsigned, tracks> prefix{};
-        unsigned distinct = 0, shared = 0;
+        MotionTracks group;
+        unsigned shared = 0;
         for (unsigned i = 0; i < elements.size() && i < tracks; ++i) {
             const auto& element = elements[i];
             // Held positions and snapped sources already reuse the short
@@ -1070,31 +1074,31 @@ struct ObjectCalculator {
             if (object.updates.empty() && (ramp.end_sample <= info.start_sample ||
                 same_position(ramp.first.position, ramp.last.position))) break;
             if (i && !same_grid(elements.front(), element)) break;
-            if (std::ranges::any_of(std::span(paths).first(distinct), [&](const MonoObject* other) {
+            if (std::ranges::any_of(std::span(group.paths).first(group.distinct), [&](const MonoObject* other) {
                 return same_path(object.initial, other->initial) &&
                        std::ranges::equal(object.updates, other->updates, same_path);
             })) {
-                if (distinct <= 2) shared = i + 1;
-            } else paths[distinct++] = &object;
-            prefix[distinct - 1] = i + 1;
+                if (group.distinct <= 2) shared = i + 1;
+            } else group.paths[group.distinct++] = &object;
+            group.elements = elements.first(i + 1);
         }
 #if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
-        if (distinct > 1) {
-            const auto group = psr_motion->group_size(distinct, info.sample_count);
-            if (group && prefetch_tracks(elements.front(), std::span(paths).first(group), info))
-                return prefix[group - 1];
+        if (group.distinct > 1) {
+            group.prefetched = prefetch_tracks(group, info, 0);
+            if (group.prefetched) return group;
         }
 #endif
         // Interleaving unrelated paths can evict ray hints. The direction
         // ring accommodates two recurring paths at a time.
-        return shared;
+        return {elements.first(shared)};
     }
 
     // Visit neighbouring spread objects in short time slices. Their powers
     // can share the direction ring, while input, exclusions, gain smoothing
     // and the order of floating-point additions stay local to each object.
-    RenderResult render_tracks(std::span<const SceneElement> elements, const SceneFrame& frame,
-                               ObjectBuffer& buffer, RenderedAudio& out, const History& prior, History& next) {
+    RenderResult render_tracks(const MotionTracks& group, const SceneFrame& frame, ObjectBuffer& buffer,
+                               RenderedAudio& out, const History& prior, History& next) {
+        auto elements = group.elements;
         part = Part::direct;
         struct Track {
             Cursor cursor;
@@ -1115,7 +1119,15 @@ struct ObjectCalculator {
         }
         RenderResult failure{};
         for (unsigned offset = 0; offset < out.info.sample_count && !elements.empty();) {
-            const auto end = offset + std::min(tile, out.info.sample_count - offset);
+            auto end = offset + std::min(tile, out.info.sample_count - offset);
+#if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
+            if (group.prefetched) {
+                // A held or undefined direction can stop prefetch. Complete
+                // the remaining paths in order without interleaving misses.
+                const auto frames = offset ? prefetch_tracks(group, out.info, offset) : group.prefetched;
+                end = frames ? offset + frames : out.info.sample_count;
+            }
+#endif
             for (unsigned i = 0; i < elements.size(); ++i) {
                 auto& track = batch[i];
                 buffer.lambda = track.lambda;
@@ -1700,11 +1712,11 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
                 if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
                 auto& calculator = objects_->get();
-                if (const auto count = calculator.motion_tracks(pending, info)) {
-                    auto result = calculator.render_tracks(pending.first(count), frame, *buffer, out,
+                if (const auto group = calculator.motion_tracks(pending, info); !group.elements.empty()) {
+                    auto result = calculator.render_tracks(group, frame, *buffer, out,
                                                            previous.objects_->history, next_gains);
                     if (result.error != RenderError::none) return result;
-                    pending = pending.subspan(count);
+                    pending = pending.subspan(group.elements.size());
                     continue;
                 }
                 calculator.render(element, *object, frame, *buffer, out, diffuse ? &*diffuse : nullptr,

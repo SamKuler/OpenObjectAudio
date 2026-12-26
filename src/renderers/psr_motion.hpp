@@ -122,13 +122,13 @@ class Motion {
     const std::optional<PsrLayout> layout;
     Cache recent;
 #ifdef OOA_PSR_DISPATCH
-    // A window holds one long path or several short paths side by side.
+    // A window holds a time slice of one or more paths side by side.
     // Match exact keys even after a seek, retry or a change of object order.
     struct Window {
+        static constexpr unsigned capacity = 256;
+        Entry* entries;
         std::int64_t begin{};
         unsigned frames{}, count{};
-        static constexpr unsigned capacity = 256;
-        std::array<Entry, capacity> entries{};
 
         const PsrExtentPower* find(const Key& key, std::int64_t sample) const noexcept {
             const auto index = static_cast<std::uint64_t>(sample) - static_cast<std::uint64_t>(begin);
@@ -141,7 +141,9 @@ class Motion {
     struct Batch {
         // Amortize one worker hand-off over at least four sample pairs.
         static constexpr unsigned slice_size = 8;
-        std::array<Window, 2> paths;
+        static constexpr unsigned capacity = 2 * Window::capacity;
+        std::array<Entry, capacity> entries{};
+        std::array<Window, 2> paths{{{entries.data()}, {entries.data() + Window::capacity}}};
         unsigned next{};
         static constexpr std::size_t single_path_workers = 6;
 #if defined(__APPLE__) && defined(OOA_PSR_QUAD) && !defined(OOA_PSR_MOTION_GRID)
@@ -214,15 +216,20 @@ class Motion {
     };
     std::unique_ptr<Batch> batch;
 
-    unsigned collect(unsigned offset, unsigned limit, const Key& key, const auto& ahead) {
+    unsigned collect(unsigned track, unsigned tracks, unsigned limit, const Key& key, const auto& ahead) {
         const auto second = ahead(1);
         if (!second || *second == key) return 0;
         if (!batch) batch = std::make_unique<Batch>();
+        // A long group occupies both halves of the store starting at
+        // window zero. Invalidate both views before writing across that
+        // boundary or switching back to separate windows, even on failure.
+        if (!track && (tracks * limit > Window::capacity || batch->paths[0].count > Window::capacity)) {
+            batch->next = 0;
+            batch->paths[1].count = 0;
+        }
         auto& path = batch->paths[batch->next];
-        // Invalidate the window before overwriting any keys. An invalid
-        // direction may cut short this path or a later one in the group.
         path.count = 0;
-        auto* entries = path.entries.data() + offset;
+        auto* entries = path.entries + track * limit;
         entries[0].key = key;
         entries[1].key = *second;
         unsigned count = 2;
@@ -239,7 +246,7 @@ class Motion {
             for (const auto& path : batch->paths)
                 if (const auto* hit = path.find(key, sample)) return hit;
         if (remaining < 2 * Batch::slice_size) return nullptr;
-        const auto count = collect(0, Window::capacity, key, ahead);
+        const auto count = collect(0, 1, Window::capacity, key, ahead);
         if (count < 2 * Batch::slice_size) return nullptr;
         auto& path = batch->paths[batch->next];
         batch->integrate(layout, sample, count, 1);
@@ -389,21 +396,14 @@ public:
     explicit Motion(std::optional<PsrLayout> target) : layout(target) {}
 
 #if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
-    // Divide the paths evenly over the fewest windows. A lone remainder
-    // would require a separate, less parallel single-path dispatch.
-    static unsigned group_size(unsigned tracks, unsigned frames) noexcept {
-        const unsigned capacity = Window::capacity / frames;
-        if (capacity < 2) return 0;
-        const unsigned windows = (tracks + capacity - 1) / capacity;
-        return (tracks + windows - 1) / windows;
-    }
-
-    // Fill a single window with independent trajectories under the same
-    // controls. Mixing still requests each power by its actual projected key.
-    bool prefetch(unsigned tracks, std::int64_t begin, unsigned frames, bool arc, PointSpread spread,
-                  PointRadius radial, const auto& angles_at) {
-        if (frames < 2 * Batch::slice_size || frames > Window::capacity / tracks ||
-            !project_key(0, 0, arc, spread, radial).wide()) return false;
+    // Split time evenly across windows. Keeping all distinct paths together
+    // means later objects can reuse an earlier path even in a long frame.
+    unsigned prefetch(unsigned tracks, std::int64_t begin, unsigned remaining, bool arc, PointSpread spread,
+                      PointRadius radial, const auto& angles_at) {
+        if (remaining < 2 * Batch::slice_size || !project_key(0, 0, arc, spread, radial).wide()) return 0;
+        const unsigned capacity = Batch::capacity / tracks;
+        const auto windows = 1 + (remaining - 1) / capacity;
+        const auto frames = 1 + (remaining - 1) / windows;
         for (unsigned t = 0; t < tracks; ++t) {
             const auto key_at = [&](unsigned offset) -> std::optional<Key> {
                 const auto angles = angles_at(t, begin + offset);
@@ -411,10 +411,10 @@ public:
                 return project_key(angles->first, angles->second, arc, spread, radial);
             };
             const auto first = key_at(0);
-            if (!first || collect(t * frames, frames, *first, key_at) != frames) return false;
+            if (!first || collect(t, tracks, frames, *first, key_at) != frames) return 0;
         }
         batch->integrate(layout, begin, frames, tracks);
-        return true;
+        return frames;
     }
 #endif
 

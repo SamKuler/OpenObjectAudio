@@ -90,7 +90,7 @@ def check_mix(lib, layout, case):
     return peak_error
 
 
-def check_retry(lib, case, frames):
+def check_retry(lib, case, frames, *, deferred=False):
     import ctypes as C
     import ooa
     from ooa import scene as s
@@ -102,15 +102,26 @@ def check_retry(lib, case, frames):
             scene = replace(scene, elements=tuple(replace(e, gain_smoothing=.95) for e in scene.elements))
             n = scene.sample_count
             if scene.start_sample == n:
-                # Object order takes precedence: the first hits the listener at
-                # the block's final sample, the second at the very first one.
+                # The first object's error takes precedence even though it
+                # reaches the listener after the second one.
                 a, b, c, d = scene.updates
-                left, right = s.Endpoint((-1., 0., 0.), 1.), s.Endpoint((1., 0., 0.), 1.)
-                late = replace(a, first=left, last=right, begin_sample=n, end_sample=3 * n - 2)
-                early = replace(b, first=left, last=right, begin_sample=0, end_sample=2 * n)
-                for first, failed in ((late, a), (a, b)):
-                    updates = (first, early, replace(first, element_id=c.element_id),
-                               replace(early, element_id=d.element_id))
+                if deferred:
+                    # Four moving paths fill the first window. The second
+                    # window is partially collected before the first error.
+                    middle, last = n + n // 2, 2 * n - 1
+                    zero = s.Endpoint((0., 0., 0.), 1.)
+                    early = s.Update(b.element_id, "physical_linear", "update", middle, middle, zero, zero)
+                    late = replace(early, element_id=a.element_id, begin_sample=last, end_sample=last)
+                    rest = (replace(b, end_sample=middle), c, d, early)
+                    attempts = (((replace(a, end_sample=last), *rest, late), a), ((a, *rest), b))
+                else:
+                    left, right = s.Endpoint((-1., 0., 0.), 1.), s.Endpoint((1., 0., 0.), 1.)
+                    late = replace(a, first=left, last=right, begin_sample=n, end_sample=3 * n - 2)
+                    early = replace(b, first=left, last=right, begin_sample=0, end_sample=2 * n)
+                    attempts = [((first, early, replace(first, element_id=c.element_id),
+                                  replace(early, element_id=d.element_id)), failed)
+                                for first, failed in ((late, a), (a, b))]
+                for updates, failed in attempts:
                     try:
                         renderer.process(replace(scene, updates=updates))
                     except ooa.Error as exc:
@@ -183,6 +194,7 @@ def verify(lib):
     # A partially collected short window must leave no stale powers
     # when the same frame is retried with four distinct trajectories.
     check_retry(lib, "four-different", 63)
+    check_retry(lib, "four-different", 511, deferred=True)
 
 
 if __name__ == "__main__":
