@@ -26,7 +26,8 @@ cmake -S . -B "$build" -C "$work/full.cmake" -DCMAKE_BUILD_TYPE=Release -DCMAKE_
   -DOOA_MPEGH_FDP="$fdp" -DOOA_MPEGH_HOA_NODES="$nodes" \
   -DOOA_MPEGH_HOA_HUFFMAN="$huffman" -DOOA_MPEGH_HOA_CODEBOOK="$codebook"
 cmake --build "$build" --parallel "$jobs" --target ooa_cli ooa_streams ooa_shared ooa_io \
-  ooa_adm_shared ooa_iamf_shared ooa_dts_ace_host_tests ooa_dts_host_fixture ooa_io_render_host
+  ooa_adm_shared ooa_iamf_shared ooa_dts_ace_host_tests ooa_dts_host_fixture ooa_io_render_host \
+  ooa_cli_fixture ooa_adm_c_api_fixture
 
 # Require an actual pass for each case. A single CTest regex can lose a test silently.
 check_cases() {
@@ -45,7 +46,7 @@ record_ctest_results(Path(sys.argv[1]), cases)
 for case in cases:
     if case.get("skipped"):
         print(f"{case['name']}: {case['skipped']} unittest skips")
-required = {"ooa.io_render", "ooa.installed_io_render", "ooa.installed_mpegh_prediction",
+required = {"ooa.io_render", "ooa.installed_io_render", "ooa.installed_python", "ooa.installed_mpegh_prediction",
             "ooa.installed_mpegh_vectors", "ooa.installed_mpegh_codebook"}
 missing = [case["name"] for case in cases if case.get("result") != "passed" or
            ((case["name"] in required or case["name"].startswith("ooa.installed_ac4_")) and case.get("skipped"))]
@@ -62,6 +63,8 @@ check_cases "$build" ac4_asf_tables ac4_ajoc_tables ac4_surround_cli ac4_direct_
 install=$(mktemp -d "$work/install-XXXXXXXX")
 sdk="$install/extended SDK"
 consumer="$install/consumer"
+mkdir -p "$install/adm-fixtures"
+"$build/ooa_adm_c_api_fixture" "$install/adm-fixtures"
 cmake --install "$build" --prefix "$install/staging"
 mv "$install/staging" "$sdk"
 features=$("$python" -B - <<'PYTHON'
@@ -69,14 +72,15 @@ import sys
 sys.path.insert(0, "tools")
 from build_sdk import AC4_AJOC_EXTENSIONS, AC4_ASF_EXTENSIONS, CONFIG_FEATURES
 print(";".join((*CONFIG_FEATURES["full"], "ac4_asf", *AC4_ASF_EXTENSIONS, "ac4_ajoc_objects",
-                *AC4_AJOC_EXTENSIONS, "mpegh_fd_hoa_directions", "mpegh_fd_hoa_huffman",
+                *AC4_AJOC_EXTENSIONS, "mpegh_fd_fdp", "mpegh_fd_hoa_directions", "mpegh_fd_hoa_huffman",
                 "mpegh_fd_hoa_codebook", "mpegh_fd_hoa_spatial_prediction")))
 PYTHON
 )
 ajoc_tables=$(sed -n 's/^OOA_AC4_AJOC_TABLES_DIR:[^=]*=//p' "$build/CMakeCache.txt")
 cmake -S tests/installed -B "$consumer" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$sdk" \
-  -DOOA_EXPECTED_FEATURES="$features" -DOOA_EXPECT_IO=ON -DOOA_EXPECT_DTS_NATIVE=ON -DOOA_EXPECT_DTS_HRA=ON \
+  -DOOA_EXPECTED_FEATURES="$features" -DOOA_EXPECT_IO=ON -DOOA_EXPECT_DTS_NATIVE=ON -DOOA_EXPECT_DTS_HRA=ON -DOOA_EXPECT_DTS_LBR=ON \
   -DOOA_MPEGH_HOA_HUFFMAN="$huffman" -DOOA_MPEGH_HOA_CODEBOOK="$codebook" -DOOA_MPEGH_HOA_NODES="$nodes" \
+  -DOOA_TEST_FIXTURE="$build/ooa_cli_fixture" -DOOA_EXPECT_ADM_GZIP=ON -DOOA_ADM_FIXTURE_DIR="$install/adm-fixtures" \
   -DOOA_DTS_TEST_FIXTURE="$build/ooa_dts_host_fixture" \
   -DOOA_EXPECT_AC4_ASF=ON -DOOA_EXPECT_AC4_AJOC=ON -DOOA_EXPECT_DTS_ACE=ON -DOOA_EXPECT_MPEGH_FD=ON \
   -DOOA_EXPECT_STREAMS=ON -DOOA_AC4_AJOC_TABLES_DIR="$ajoc_tables"
@@ -84,7 +88,8 @@ cmake --build "$consumer" --parallel "$jobs"
 check_cases "$consumer" installed_ac4 installed_ac4_ajoc installed_ac4_python installed_ac4_objects \
   installed_ac4_embedded installed_ac4_grouped_channels installed_ac4_presentations installed_ac4_presentation_hfr \
   installed_ac4_hfr installed_ac4_hfr_ajoc installed_ac4_group_timing installed_ac4_precision \
-  installed_ac4_surround installed_dts_ace installed_mpegh installed_mpegh_python \
+  installed_ac4_surround installed_dts_ace installed_dts_express installed_mpegh installed_mpegh_python \
+  installed_python installed_adm_sxml \
   installed_mpegh_prediction installed_mpegh_vectors installed_mpegh_codebook \
   installed_io installed_file_io installed_io_render installed_ac4_scene installed_ac4_adaptive
 
