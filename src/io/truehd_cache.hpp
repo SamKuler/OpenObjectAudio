@@ -6,6 +6,7 @@
 #include "../audio_math.hpp"
 #include "../byte_order.hpp"
 #include "../cli/media.hpp"
+#include "../container/matroska_audio.hpp"
 #include "../cli/wave.hpp"
 
 namespace ooa::io::cache {
@@ -71,14 +72,20 @@ inline uint32_t source_checksum(const fs::path& path, uint64_t size, std::option
 }
 
 inline bool valid(const TruehdMap& m, uint64_t size) {
-    if (!m.bytes || m.bytes > size || !m.coded_frames || m.coded_frames > INT64_MAX ||
+    if (!m.bytes || !m.coded_frames || m.coded_frames > INT64_MAX ||
         m.frames > INT64_MAX || m.extents.empty() || m.extents.front().logical ||
         (m.runs.empty() ? m.frames != 0 : m.runs.front().first != 0)) return false;
+    // The first extent may be a shared Matroska prefix, stored once.
+    uint64_t stored = m.bytes;
     for (size_t i = 0; i < m.extents.size(); ++i) {
         const auto [logical, physical] = m.extents[i];
         const auto end = i + 1 == m.extents.size() ? m.bytes : m.extents[i+1].logical;
         if (end <= logical || physical > size || end - logical > size - physical) return false;
+        if (i && physical == m.extents.front().physical && end - logical == m.extents[1].logical &&
+            end - logical <= container::matroska::prefix_byte_limit)
+            stored -= end - logical;
     }
+    if (stored > size) return false;
     for (size_t i = 0; i < m.runs.size(); ++i) {
         const auto [first, coded] = m.runs[i];
         const auto end = i + 1 == m.runs.size() ? m.frames : m.runs[i+1].first;

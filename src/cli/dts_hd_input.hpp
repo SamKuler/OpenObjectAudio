@@ -164,7 +164,6 @@ class DtsHdInput {
     }
     std::span<const uint8_t> next();
     const TimedAudioInput &container() const { return input_; }
-    std::span<const uint8_t> packet() const { return packet_; }
     uint64_t packet_count() const { return packets_; }
     size_t packet_offset() const { return offset_; }
     uint64_t source_offset() const;

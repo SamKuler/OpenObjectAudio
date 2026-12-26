@@ -708,6 +708,6 @@ std::optional<uint64_t> DtsHdInput::map_byte(uint64_t byte) const {
 
 uint64_t DtsHdInput::source_offset() const {
     if (input_.matroska()) return elementary_ + offset_;
-    return input_.packet_file_offset() + offset_;
+    return static_cast<uint64_t>(input_.packet_position()) + offset_;
 }
 } // namespace cli

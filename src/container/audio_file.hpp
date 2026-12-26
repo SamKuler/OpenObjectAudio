@@ -45,6 +45,7 @@ struct AudioTrack : Result {
     bool fragmented{};
     std::string language, name, sample_entry;
     std::vector<std::uint8_t> decoder_config, packet_prefix;
+    std::uint64_t packet_prefix_offset{}; // Matroska ContentCompSettings payload
     std::vector<Packet> packets;
     std::vector<Edit> edits;
     bool is_default{}, encrypted{};

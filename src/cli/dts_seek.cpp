@@ -278,7 +278,8 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     for (;;) {
         const auto unit = hd->next();
         if (unit.empty()) break;
-        if (packets && !hd->packet_offset()) packets->add(hd->container().packet_file_offset(), hd->packet().size());
+        if (packets && !hd->packet_offset())
+            hd->container().map_packet([&](uint64_t at, size_t bytes) { packets->add(at, bytes); });
         if (leading) {
             index.preroll(hd->source_offset(), unit);
             --leading;

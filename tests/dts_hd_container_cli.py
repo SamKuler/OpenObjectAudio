@@ -244,19 +244,22 @@ class DtsHdContainerTests(unittest.TestCase):
             self.assertEqual(region["decoder_preroll_frames"], 4 * 512)
             self.assertEqual(region["bytes_read"], path.stat().st_size + third["access_unit_bytes"])
 
-    def test_stripped_syncword_requires_demux(self):
+    def test_stripped_syncword_ranges(self):
         if not (self.speakers and self.caps["dts_hd_seek"]):
             self.skipTest("7.1.4 seek unavailable")
-        # Matroska restores the four-byte prefix of each packet from the
-        # track's ContentCompSettings. It has no physical AU file extent.
         a, b = self.d4
         compression = ebml("5034", ebml("4254", b"\x03") + ebml("4255", a[:4]))
         track = dts_track() + ebml("6d80", ebml("6240", compression))
-        self.movie.write_bytes(matroska_tracks([track], [(1, 0, a[4:], 0), (1, 11, b[4:], 0)]))
-        self.assertEqual(self.render(self.movie)[0], self.render(self.work / "d4-mixed.dts")[0])
-        self.ranges.write_text("511 2\n", encoding="ascii")
-        self.invoke("render", self.movie, OBJECTS, "--target", "7.1.4", "--ranges", self.ranges,
-                    "--overwrite", "-o", self.wav, reject=True)
+        reference = self.render(self.work / "d4-mixed.dts")[0]
+        for blocks in ([(1, 0, a[4:], 0), (1, 11, b[4:], 0)],
+                       [(1, 0, [a[4:], b[4:]], 0, "xiph", 21)]):
+            with self.subTest(packets=len(blocks)):
+                self.movie.write_bytes(matroska_tracks([track], blocks))
+                self.assertEqual(self.render(self.movie)[0], reference)
+                self.ranges.write_text("512 512\n511 2\n0 10\n", encoding="ascii")
+                actual, _ = self.render(self.movie, "7.1.4", "--ranges", self.ranges, "--interval", "512")
+                self.assertEqual(actual, b"".join(clip(reference, a, b, 12)
+                                                  for a, b in ((512, 1024), (511, 513), (0, 10))))
 
     def test_invalid_tails_and_edited_range_rollback(self):
         self.edited()

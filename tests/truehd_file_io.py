@@ -134,14 +134,10 @@ class TruehdFileTests(unittest.TestCase):
         # An AU covers 40 samples. 1 ms at 48 kHz would remove 48.
         padded = matroska_tracks([track], [(1, 0, first, 1_000_000)])
         short = matroska_tracks([track], [(1, 0, first[:-1], 0)])
-        prefix = ebml("6d80", ebml("6240", ebml("5034",
-                      ebml("4254", b"\x03") + ebml("4255", first[:2]))))
-        stripped = matroska_tracks([track + prefix], [(1, 0, first[2:], 0)])
         past_end = mp4((self.units, 48000, 400, 80))
         for name, data, status, offset in (
                 ("padding", padded, "corrupt", padded.index(mkv_block(1, 0, first))),
                 ("short", short, "corrupt", short.index(first[:-1])),
-                ("prefix", stripped, "unsupported", stripped.index(first[2:])),
                 ("edit", past_end, "corrupt", None)):
             with self.subTest(name=name):
                 path = self.source(name, data)

@@ -253,7 +253,7 @@ std::span<const std::uint8_t> TruehdContainer::next(const PacketSink& sink) {
     for (;;) {
         const auto packet = TimedAudioInput::next();
         if (packet.empty()) return {};
-        if (sink) sink(packet_file_offset(), packet.size());
+        if (sink) map_packet(sink);
 
         // Framing already established the exact tail at each lace. An
         // aligned packet goes directly to the worker without a second scan.
@@ -337,11 +337,11 @@ std::optional<std::int64_t> TimedAudioInput::packet_pts() const {
     return state_->packet_pts(state_->next_packet - 1);
 }
 
-std::uint64_t TimedAudioInput::packet_file_offset() const {
-    if (!state_->track.packet_prefix.empty())
-        throw ReadError(Status::unsupported, "random access requires unmodified Matroska frame bytes",
-                        state_->current().offset);
-    return state_->current().offset;
+void TimedAudioInput::map_packet(const PacketSink& sink) const {
+    const auto& track = state_->track;
+    const auto& packet = state_->current();
+    if (!track.packet_prefix.empty()) sink(track.packet_prefix_offset, track.packet_prefix.size());
+    if (packet.size) sink(packet.offset, packet.size);
 }
 
 std::int64_t TimedAudioInput::packet_samples() const { return state_->packet_frames; }

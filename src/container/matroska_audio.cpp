@@ -163,8 +163,8 @@ class Index {
     std::size_t packets_{};
 
     // Only a single header stripping transform (ContentCompAlgo 3) has a
-    // byte-for-byte stored suffix for each frame. Keep the prefix separate
-    // so range consumers never seek to reconstructed bytes.
+    // byte-for-byte stored suffix for each frame. The shared prefix and
+    // each suffix have separate physical extents in the same file.
     bool header_stripping(Element encodings, AudioTrack& track) {
         Element transform;
         uint64_t count{};
@@ -183,7 +183,8 @@ class Index {
         auto compression = io_.fields(transform, {0x4254, 0x4255});
         if (io_.number(compression[0x4254]) != 3) return false;
         auto prefix = compression[0x4255];
-        if (prefix.begin == prefix.end || prefix.end - prefix.begin > 4096) return false;
+        if (prefix.begin == prefix.end || prefix.end - prefix.begin > mkv::prefix_byte_limit) return false;
+        track.packet_prefix_offset = prefix.begin;
         while (prefix.begin < prefix.end) track.packet_prefix.push_back(io_.byte(prefix.begin, prefix.end));
         return true;
     }

@@ -189,16 +189,15 @@ class ContainerSeekTests(SeekCase):
                                            '--interval', '2400')
                 self.assertLess(result['bytes_read'], len(raw) // 2)
 
-    def test_header_stripping_requires_demux(self):
-        # The demuxer can restore a common prefix that has no byte range
-        # in the stored Block. Such a track requires sequential decoding.
+    def test_header_stripping_seek(self):
+        # A random read of the first AU crosses two physical file ranges.
         raw = b''.join(self.units)
         encoding = ebml('6d80', ebml('6240', ebml('5034',
                         ebml('4254', b'\x03') + ebml('4255', raw[:2]))))
         data = matroska_tracks([mkv_audio(b'A_TRUEHD', channels=8) + encoding],
                                [(1, 0, raw[2:], 0)])
         self.assertEqual(self.render(data), self.references[1][0])
-        self.invoke(data, '1 10', '--target', '5.1', reject=True)
+        self.check(data, [(0, 353)], [(161, 101), (1, 10), (0, 353)])
 
     def test_selected_mp4_edit(self):
         short, u = [surround()], self.units

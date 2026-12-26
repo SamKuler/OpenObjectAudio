@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -51,8 +52,9 @@ class TimedAudioInput {
     // Laces share a Block position. Later timestamps require a declared duration.
     std::int64_t packet_position() const;
     std::optional<std::int64_t> packet_pts() const;
-    // Physical payload offset for byte-identical random reads.
-    std::uint64_t packet_file_offset() const;
+    // Physical file ranges in decoded packet byte order, once per lace.
+    using PacketSink = std::function<void(std::uint64_t file_offset, std::size_t bytes)>;
+    void map_packet(const PacketSink& sink) const;
     std::int64_t packet_samples() const;
 
     // Media frames demuxed so far, through the latest packet.

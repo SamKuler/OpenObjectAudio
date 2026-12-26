@@ -33,9 +33,8 @@ class TruehdContainer : private cli::TimedAudioInput {
 
     // Whole AUs only. An AU split across Matroska frames or MP4 samples is
     // reassembled, and the bytes remain valid until the next call. An empty
-    // span is EOF. The sink sees the file offset and size of each demuxed
-    // packet in order, for maps from elementary bytes to the file.
-    using PacketSink = std::function<void(std::uint64_t file_offset, std::size_t bytes)>;
+    // span is EOF. The sink receives each packet's physical ranges in order.
+    using TimedAudioInput::PacketSink;
     std::span<const std::uint8_t> next(const PacketSink& sink = {});
 
     // The demuxed packet that holds an AU's first byte. packet counts the

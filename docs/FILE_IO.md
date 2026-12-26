@@ -9,7 +9,7 @@
 
 CLI 和 `libooa_io` 共用原生 Matroska 与 MP4 索引。目录保留全局流号，未识别的编码名称留空。
 
-Matroska 的 `DiscardPadding` 按整个 Block 结算一次。带裁剪的 E-AC-3 Block 和 TrueHD Block 在还原帧头后最多 64 MiB。TrueHD 文件游标按原文件的字节区间跳转，使用帧头剥离压缩的音轨可通过 CLI 顺序解码。
+Matroska 的 `DiscardPadding` 按整个 Block 结算一次。带裁剪的 E-AC-3 Block 和 TrueHD Block 在还原帧头后最多 64 MiB。TrueHD 文件游标和 CLI 支持帧头剥离。每个 lace 先引用轨道中共用的帧头，再引用自己的载荷。跳转和索引重开沿用相同的字节映射。
 
 ## Python
 
