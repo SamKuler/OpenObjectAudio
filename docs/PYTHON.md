@@ -38,7 +38,7 @@ if library.io_abi >= (1, 4) and 96000 in library.capability_report()["truehd_spe
     library.render_file("scene.thd", "scene.wav", layout="5.1", native_rates=True)
 ```
 
-已知外层时基时，可在上述两个调用中同时指定 `evolution_clock="pcm"` 或 `"metadata-48k"`。这两个文件入口的双耳模式接收 48 kHz 输入。96 kHz 双耳输入使用下文的 `truehd_reader()`。若编码器省略零外层偏移，可为扬声器或双耳另选 `assume_au_offset=True`。其他格式保留这三个选项的默认值。使用旧文件库时，原有调用按对应 ABI 传递配置，启用新选项会抛出 `ooa.Error`（`abi_mismatch`）。
+已知外层时基时，可在上述两个调用中同时指定 `evolution_clock="pcm"` 或 `"metadata-48k"`。文件 ABI 1.5 配合核心 ABI 1.114 时，两个入口均可用 `layout="binaural", native_rates=True` 读取 96 kHz 第四呈现。范围和位置按 48 kHz 输出帧计。若编码器省略零外层偏移，可为扬声器或双耳另选 `assume_au_offset=True`。其他格式保留这三个选项的默认值。使用旧文件库时，原有调用按对应 ABI 传递配置，启用新选项会抛出 `ooa.Error`（`abi_mismatch`）。
 
 ### 文件混音与分支播放
 

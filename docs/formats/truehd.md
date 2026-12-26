@@ -66,7 +66,7 @@ Matroska 和 Dolby 的 ISO BMFF 说明都要求每个 frame 或 sample 恰为一
 
 选中轨的 `sidx` v0/v1 使用轨道时基，每项直接引用一个 `moof/mdat`，核对字节范围、标称时间与时长。伴随轨的导航偏移只描述自身序列，读取音轨时由共享数据区的实际边界确定分片位置。尾部若有 `mfra`，要求 `mfro` 完整，选中轨每片有一项 v0/v1 `tfra`，校验时钟和 `moof` 位置。三个序号各可占 1–4 字节，定位片内首 run 首样本。该样本可从前一片 AU 的续字节开始，随机读取使用完整 AU 边界上的解码状态。`traf` 号接受实际序号和 FFmpeg 在共享片中写入的 1。
 
-只有媒体段的 MP4 编辑列表按媒体时钟裁剪。每段保留区间为 `[ceil(t × R), ceil((t + d) × R))`，`t`、`d` 是按各自时基换算后的精确秒数，`R` 是音轨采样率。两段在同一 AU 内也能分别截取。编码时钟和滤波器历史贯穿被剪掉的样本，导出和定位使用拼接后的可听帧序号。TrueHD 按取整后的采样序号判断两段是否共用采样，只共用轨道时基上的刻度而没有共同采样时连续播放。DTS 的重叠检查仍使用原始有理时间，早于采样取整。读取到轨道末尾时校验编辑范围，允许时长向上取整产生的小于一个电影刻度的误差。
+只有媒体段的 MP4 编辑列表按媒体时钟裁剪。每段保留区间为 `[ceil(t × R), ceil((t + d) × R))`，`t`、`d` 是按各自时基换算后的精确秒数，`R` 是音轨采样率。两段在同一 AU 内也能分别截取。编码时钟和滤波器历史贯穿被剪掉的样本，导出和定位使用拼接后的可听帧序号。TrueHD 按取整后的采样序号判断两段是否共用采样，只共用轨道时基上的刻度而没有共同采样时连续播放。读取到轨道末尾时校验编辑范围，允许时长向上取整产生的小于一个电影刻度的误差。
 
 含空编辑时，所有定长段从列表首项起按电影时钟排布。设 `T_k` 为第 k 段在电影时间轴上的累计起点（秒），该段的标称区间为 `[ceil(T_k × R), ceil(T_{k+1} × R))`。相邻段共用同一取整边界。媒体段从 `ceil(t × R)` 起连续取帧。若取整让两个媒体段共用一个采样，该采样按编辑重放再解一次。
 
@@ -85,7 +85,7 @@ Matroska 和 Dolby 的 ISO BMFF 说明都要求每个 frame 或 sample 恰为一
 
 例如开头 2 帧空编辑、完全落在编码器填充内的媒体段、3 帧空编辑、6 帧有效媒体和 5 帧尾部空编辑依次排列时，标称开头为 2 帧，实际开头为 5 帧，编辑静音合计 10 帧，共导出 16 帧。`inspect` 只检查编码轨道，保留标称值，三个导出计数均为零。
 
-编辑重放只用于 TrueHD 的 MP4 编辑列表。编辑按列表顺序输出，切成若干轮，每轮内的采样区间严格递增。下一段起点早于前一段终点时开始新一轮，例如 A、B、A 分为 [A, B] 和 [A] 两轮，B、A 和倒序排列的 C、B、A 每段各成一轮。倒序排列编辑段指列表顺序倒置，段内仍按 1× 正向播放，现已支持。反向播放段指速率为负、段内采样倒着播放，与零速率停留和其他变速一样仍被拒绝。DTS 容器路径仍要求媒体段升序且互不重叠。
+TrueHD 按 MP4 编辑列表的顺序输出，将媒体段切成若干轮，每轮内的采样区间严格递增。下一段起点早于前一段终点时开始新一轮，例如 A、B、A 分为 [A, B] 和 [A] 两轮，B、A 和倒序排列的 C、B、A 每段各成一轮。倒序排列编辑段指列表顺序倒置，段内仍按 1× 正向播放，现已支持。反向播放段指速率为负、段内采样倒着播放，与零速率停留和其他变速一样仍被拒绝。[DTS 的重复区间](dts-independent.md#quicktime-选轨与剪辑)采用一次解码、多次定位写入。
 
 顺序解复用时，工具按媒体帧序号排列各轮重放起点并去重。最多选取 128 个起点，超过预算时从最早的起点开始，按排序后的位置等距取样。工具在送入起点所在的包前保存状态，同一包只保存一次。每轮从起点或其之前最近的保存点恢复，重读整 AU，隐藏起点前的预滚以及渲染器或双耳滤波器的延迟。采用稀疏保存点时，预滚可能跨越多个包。
 
@@ -125,7 +125,7 @@ build/ooa truehd seek --target 7.1.4 --stream 1 --interval 24000 --max-checkpoin
 
 [容器字节映射](../../src/cli/packet_seek_source.hpp)合并物理连续的包，按文件位置变化记录区间。MKV 的每个 lace 使用索引中的有效载荷偏移。采用 Header Stripping 的轨道把每个 lace 映射到两个文件区间，依次读取共享的 ContentCompSettings 帧头和该 lace 的有效载荷。顺序解码、索引跳转和缓存重开还原相同字节。相邻裁剪段连续解码。计入双耳前瞻后，裁剪区内的快照可跳过至少一个完整 AU 时，读取器直接恢复后段的解码与对象状态。索引占用包括受限的工作线程副本，以及随文件中物理断点和可听区间增长的映射表。索引只在本次打开期间有效。宿主边播放边建索引见 [C++20 读取接口](../HOST_API.md#truehd-随机读取)。
 
-双耳快照保留当前未满的输入块、待交付的两路输出和最近 `ceil(L/256)` 个完整输入块，其中 L 是所选滤波器长度。恢复时按时间顺序重建卷积历史，补偿 255 帧延迟，最后一个区间可取排空块的有效前缀。`ooa truehd seek --target binaural` 还可用 `--head-poses FILE` 预排头部轨迹。每行按 `frame w x y z` 给出编辑前的帧号和单位四元数。重复编辑沿用原帧的姿态。双耳快照较大，长文件可用 `--max-checkpoints` 限制内存占用，例如从 32 个开始。滤波器历史的恢复在宿主工作线程运行。
+双耳快照保留当前未满的输入块、待交付的两路输出和最近 `ceil(L/256)` 个完整输入块，其中 L 是所选滤波器长度。96 kHz 输入的快照另保留低通滤波历史和抽取相位。恢复时按时间顺序重建卷积历史，补偿 255 或 295 帧延迟，最后一个区间可取排空块的有效前缀。`ooa truehd seek --target binaural` 还可用 `--head-poses FILE` 预排头部轨迹。每行按 `frame w x y z` 给出编辑前的 48 kHz 帧号和单位四元数。重复编辑沿用原帧的姿态。双耳快照较大，长文件可用 `--max-checkpoints` 限制内存占用，例如从 32 个开始。滤波器历史的恢复在宿主工作线程运行。
 
 运行[乱序对照](../../tests/truehd_seek.py)的 `--measure` 模式可复现 40.96 秒自写信号的 24 个区间。该用例跨越重启点、时钟回绕和已排队的对象更新。它将每批 PCM 与连续渲染切片逐字节比较，打印不同快照预算的建表、回读时间和读取量。性能随机器和文件缓存状态变化。
 
@@ -221,7 +221,7 @@ ooa truehd seek --layout-file examples/layouts/22.2.json --ranges ranges.tsv mov
 
 ### 耳机输出
 
-在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，`ooa truehd render` 可将 48 kHz 输入渲染为 L、R 两列双耳 PCM。先按上述 profile 渲染至 7.1.4，再把各列按扬声器身份送入 liboar 的虚拟扬声器。双耳处理使用声道床的空间信息，逐对象耳机混音指令仍待支持。启用原生 IAMF AAC-LC 解码时还需 KISS FFT。
+在上述扬声器构建中配置 [liboar](../../third_party/oar/README.md) 和 [libiamf](../../third_party/iamf/README.md) 的固定前缀后，第四呈现的 48 和 96 kHz 输入都可输出 48 kHz 双耳 PCM，列序为 L、R。先按源采样率渲染至 7.1.4。96 kHz 路径在每列上应用 161 抽头的对称 Kaiser 窗低通滤波器，从首个 AU 的样本零开始保留偶数采样点。两档输入均按扬声器身份送入 liboar 的 48 kHz 虚拟扬声器。双耳处理使用声道床的空间信息，逐对象耳机混音指令仍待支持。启用原生 IAMF AAC-LC 解码时还需 KISS FFT。
 
 ```sh
 cmake -S . -B build -DOOA_OAR_PREFIX="$OAR" -DOOA_IAMF_PREFIX="$IAMF" \
@@ -230,7 +230,18 @@ cmake --build build --target ooa_cli --config Release
 build/ooa truehd render --target binaural --filters oar-direct objects.thd headphones.f32le
 ```
 
-`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具保留滤波历史，补偿 256 帧处理块产生的 255 采样延迟，末尾排空滤波器并裁至源音频的有效长度。截取范围使用补偿后的时钟。`ooa truehd render` 使用固定头位。ABI 1.106 的 C 读取器和 C++ 区间索引另接受[预排头部轨迹](../HOST_API.md#truehd-预排头部运动)，虚拟扬声器随头部转动保持在场景中的原位。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
+主命令按音轨采样率选择处理路径。独立工具使用 `--binaural-96k` 接收 96 kHz 输入，支持裸流、Matroska、普通及分片 MP4。以下示例的区间长度为 10 毫秒。
+
+```sh
+ooa render objects96.thd --target binaural -o headphones.wav
+ooa truehd render --target binaural --binaural-96k objects96.thd headphones96.f32le
+printf '0 480\n' > ranges.tsv
+ooa truehd seek --target binaural --binaural-96k --ranges ranges.tsv objects96.thd slices.f32le
+```
+
+源区间 $[a,b)$ 在 48 kHz 下原样保留，在 96 kHz 下投影为 $[\lceil a/2\rceil,\lceil b/2\rceil)$。电影空编辑用累计时刻在输出率下分别向上取整，再取端点差。即使相邻媒体段只选中一个被抽去的样本，空编辑仍保留对应时长。主命令的 `end.source_frames` 包含解码重放，`end.exported_samples` 统计实际交付的输出帧，含静音。外层有非零偏移或显式时长时，按编码来源选择 `--evolution-clock pcm` 或 `--evolution-clock metadata-48k`。
+
+`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具补偿双耳卷积的 255 帧延迟，96 kHz 输入再补偿低通的 40 帧前瞻。末尾排空滤波器。截取和姿态均使用 48 kHz 时钟。`ooa truehd render` 使用固定头位。ABI 1.106 的 C 读取器和 C++ 区间索引另接受[预排头部轨迹](../HOST_API.md#truehd-预排头部运动)，虚拟扬声器随头部转动保持在场景中的原位。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
 
 ### 事件与状态
 
@@ -269,7 +280,7 @@ build/ooa truehd render --target binaural --filters oar-direct objects.thd headp
 | 88.2、96 kHz | 80 | 128 |
 | 176.4、192 kHz | 160 | 256 |
 
-解码器按原采样率输出，`TruehdPcmResult::sample_rate` 给出 Hz。兼容呈现可通过 `ooa decode --base` 写入同采样率 WAVE。C 宿主使用 [`OOA_TRUEHD_NATIVE_RATES`](../HOST_API.md#truehd-的-c-接口) 启用兼容呈现的六档采样率。第四呈现的源信号用 `OOA_TRUEHD_FOURTH_96K`，扬声器输出从 ABI 1.111 起用 `OOA_TRUEHD_RENDER_96K`，均支持 48 和 96 kHz。双耳输出与未启用相应标志的第四呈现读取器限 48 kHz。
+解码器按原采样率输出，`TruehdPcmResult::sample_rate` 给出 Hz。兼容呈现可通过 `ooa decode --base` 写入同采样率 WAVE。C 宿主使用 [`OOA_TRUEHD_NATIVE_RATES`](../HOST_API.md#truehd-的-c-接口) 启用兼容呈现的六档采样率。第四呈现的源信号用 `OOA_TRUEHD_FOURTH_96K`，扬声器输出从 ABI 1.111 起用 `OOA_TRUEHD_RENDER_96K`，均支持 48 和 96 kHz。双耳输入从 ABI 1.114 起用 `OOA_TRUEHD_BINAURAL_96K` 选择这两档采样率，输出固定为 48 kHz。各类第四呈现读取器默认接受 48 kHz 输入。
 
 `--presentation 0`、`1`、`2` 分别请求标称 2、6、8 路呈现。C++ 构造参数对应 `TruehdPresentation::two_channel`、`six_channel`、`eight_channel`。`reset` 保留选择。呈现可以复用低阶音频，例如标称 8 路呈现复制 5.1 时实际交付 6 路。返回结果中的 `presentation` 是请求或自动选中的索引，`substream_mask` 是实际使用的物理子流，`speakers` 按 PCM 列给出静态存储的扬声器身份。
 
@@ -412,7 +423,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 [ISF 测试](../../tests/truehd_render_isf.py)按独立列序读取固定系数，验证三种环格式与七个标准目标、ID 4 的 9.1.6 投影、ID 5 的三种扩展布局、16 路床、双低频和混合节目。可选 `--ffmpeg` 对照使用 FFmpeg 编码部分信号块，自写第四呈现和 OAMD，按编码前整数与目标角色验证 7.1.4 和 9.1.6 的输出。这些向量检验 OOA 公开的增益与时序规则，商业编码器的活动 ISF 样本与逐扬声器渲染对照仍需配对素材。
 
-[双耳测试](../../tests/truehd_render_binaural.py)对 7.1.4 的 12 路分别激励，再同时送入带符号信号。三组滤波器逐样本对照场景 C 接口的一次性声道床输入，并核对左右侧冲激的能量分布、短于处理块的音频与跨重启截取。两条路径共用 liboar，对照范围为路由、分块和时间对齐。
+[双耳测试](../../tests/truehd_render_binaural.py)对 7.1.4 的 12 路分别激励，再同时送入带符号信号。三组滤波器逐样本对照场景 C 接口的一次性声道床输入，并核对左右侧冲激的能量分布、短于处理块的音频与跨重启截取。两条路径共用 liboar，对照范围为路由、分块和时间对齐。[96 kHz 区间读取](../../tests/truehd_seek_binaural.py)和[文件游标](../../tests/truehd_file_io.py)以连续输出为参照，覆盖奇偶边界、空编辑、重复媒体段及滤波排空。
 
 [第四呈现向量](../../tests/truehd_fourth.py)覆盖 3、12、14、16 列，验证四种子流组合、非自逆重排、两块插值、显式增量变化、旁路位、列 15 的负样本校验、内嵌 OAMD 和错误隔离。可选 `--ffmpeg` 在临时目录生成 9 路和 10 路组合码流。两组各 1,920 帧，共 36,480 个声道样本。10 路向量的第三子流在 7.1 矩阵处理前后具有不同数值，可检出将低阶混音当作第四呈现输入的错误。
 
