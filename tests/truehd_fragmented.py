@@ -12,8 +12,9 @@ from cli_tests import box, full, words
 from truehd_containers import access_units, audible, cut, edit_list, mp4
 from truehd_eight import pcm, surround
 from truehd_pcm import AU_FRAMES, FFMPEG, encode
-from truehd_render import FRAME_BYTES_51, timeline
-from truehd_render_clock import stream
+from truehd_fourth import THREE, audio_unit, evolution, fourth, plain_block
+from truehd_render import FRAME_BYTES_51, points, ramp, timeline
+from truehd_render_clock import levels, stream
 
 
 def initialization(data, tracks=1):
@@ -77,13 +78,13 @@ def index(entries, *, version=1, flags=0, widths=(1, 1, 1), sample=1):
     return box('mfra', table + full('mfro', words(8 + len(table) + 16)))
 
 
-def retimed(units, scale, *, rate=48000, channels=8, edits=None, movie_clock=48000, frames=None):
+def retimed(units, scale, *, rate=48000, channels=8, edits=None, movie_clock=48000, frames=None, origin=0):
     """Absolute sample boundaries in media ticks, with an independent movie clock."""
     if frames is None:
         frames = [AU_FRAMES[rate]] * len(units)
     init = initialization(mp4((units, scale, None, 0, frames), rate=rate, channels=channels,
                               elst=edits, movie_clock=movie_clock))
-    ticks = [n * scale // rate for n in accumulate(frames, initial=0)]
+    ticks = [origin + n * scale // rate for n in accumulate(frames, initial=0)]
     durations = [b - a for a, b in zip(ticks, ticks[1:])]
     entries, output = [], bytearray(init)
     # Split at non-integral boundaries. Use tfhd defaults for the first
@@ -98,6 +99,46 @@ def retimed(units, scale, *, rate=48000, channels=8, edits=None, movie_clock=480
         entries.append((ticks[a], len(output)))
         output += part
     return bytes(output) + index(entries)
+
+
+# Each media start rounds up after removing the 90 kHz origin. Clip the
+# fourth window at 3137, then retain even instants for headphones. Gaps
+# use cumulative movie intervals [0,5), [1321,1328) and [2104,2105).
+COVERED_RUNS = {
+    '5.1': [5, (2349, 3099), (14, 580), 7, (856, 1209), (2749, 3137), 1, (1335, 1652)],
+    'binaural': [3, (1175, 1550), (7, 290), 3, (428, 605), (1375, 1569), 1, (668, 826)],
+}
+
+
+def covered_movie96(clock, *, tail_delta=0):
+    """Two object swaps with finite coverage on a 96 kHz source and a 90 kHz track."""
+    # The three activations are 7, 893, 2249 or 14, 906, 2258. Each
+    # duration reaches the next activation, the last one reaches 3200.
+    first, second, last = (886, 1356, 951) if clock == 'pcm' else (446, 676, 471)
+    direct = points('L', 'R', lfe=True, snap=True, timing=ramp(64))
+    swapped = points('R', 'L', lfe=True, snap=True, timing=ramp(64))
+    events = {0: evolution(direct, 7, duration=first), 11: evolution(swapped, 13, duration=second),
+              28: evolution(direct, 9, duration=last + tail_delta)}
+    lower = [plain_block([0] * n, size=80) for n in (2, 6, 8)]
+    units = []
+    for au in range(40):
+        time = (65521 + au * 80) % 65536
+        extra = events.get(au, b'')
+        if au % 13 == 0:
+            units.append(fourth(THREE, 0, rate=1, time=time, values=levels(au), steps=(14,) * 3,
+                                extra=extra, pad=63 if au == 39 else 0))
+        else:
+            units.append(audio_unit(b'', lower + [plain_block(levels(au), size=80)], extra, time - 80, 0))
+    raw = b''.join(units)
+    # The first length word crosses a moof. Subsequent cuts split the
+    # activation AUs and a restart. The odd absolute tfdt exceeds 2**53.
+    offsets = list(accumulate(map(len, units), initial=0))
+    pieces, frames = cut(raw, 1, *(offsets[i] + 1 for i in (4, 11, 13, 28, 38)), rate=96000)
+    origin = (1 << 54) + 13
+    edits = edit_list((-1, 5), (origin + 2202, 750), (origin + 13, 566), (-1, 7),
+                      (origin + 802, 353), (origin + 2577, 423), (-1, 1), (origin + 1251, 317), version=1)
+    movie = retimed(pieces, 90000, rate=96000, edits=edits, movie_clock=96000, frames=frames, origin=origin)
+    return raw, movie
 
 
 def split_fragments(units, *, edits=None, movie_clock=48000, scale=48000):
@@ -127,6 +168,17 @@ class FragmentedTruehd(unittest.TestCase):
             if valid:
                 return output.read_bytes()
             self.assertFalse(output.exists())
+
+    def test_covered_movie_source_signals(self):
+        # The coded projection has the same three PCM columns under
+        # either timing convention. Rendering also validates coverage.
+        slots = pcm(tuple(v << 14 for v in levels(i // 80)) for i in range(3137))
+        expected = audible(slots, COVERED_RUNS['5.1'], 9)
+        for clock, other in [('pcm', 'metadata-48k'), ('metadata-48k', 'pcm')]:
+            _, movie = covered_movie96(clock)
+            self.assertEqual(self.run_tool(self.decode, movie), expected)
+            self.run_tool(self.render, movie, valid=False)
+            self.run_tool(self.render, movie, '--evolution-clock', other, valid=False)
 
     def test_segment_headers(self):
         # Local concatenation of init + (styp, sidx, moof, mdat) segments.

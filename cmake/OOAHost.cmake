@@ -763,8 +763,12 @@ if(OOA_CLI_BOOST_PREFIX)
             list(APPEND ooa_cli_test_args --adm-fixture "$<TARGET_FILE:ooa_adm_c_api_fixture>")
         endif()
         if(TARGET ooa_truehd_render)
+            if(NOT TARGET ooa_streams_command)
+                set(ooa_truehd_extract_test --no-extract)
+            endif()
             add_test(NAME ooa.truehd_cli COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/tests/truehd_cli.py"
-                $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test} ${ooa_truehd_isf_test})
+                $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_truehd_render> ${ooa_truehd_ear_test} ${ooa_truehd_isf_test}
+                ${ooa_truehd_extract_test})
         endif()
         if(TARGET ooa_dts_lbr)
             add_test(NAME ooa.dts_express_container COMMAND "${Python3_EXECUTABLE}" -B

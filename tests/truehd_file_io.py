@@ -17,7 +17,7 @@ from truehd_c_api import history96
 from truehd_containers import access_units, audible, clock, cut, edit_list, fourth_96k_cases, matroska, mp4
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
-from truehd_fragmented import fragment, initialization, split_fragments
+from truehd_fragmented import COVERED_RUNS, covered_movie96, fragment, initialization, split_fragments
 from truehd_native_rate import motion96
 from truehd_probe import SMPTE_TIMESTAMP
 from truehd_render import RAMP_64, points, timeline
@@ -273,6 +273,61 @@ class TruehdFileTests(unittest.TestCase):
             lib.open(movie, layout="5.1", native_rates=True, index_path=self.index)
         self.assertEqual(rejected.exception.status_name, "unsupported")
         self.assertEqual(rejected.exception.diagnostic["byte"], 0)
+
+    def test_fragmented_coverage_and_headphone_preroll(self):
+        self.require_native_rates()
+        headphones = lib.io_abi >= (1, 5) and lib.can_render_truehd_binaural_96k()
+        for clock in ("pcm", "metadata-48k"):
+            raw, movie = covered_movie96(clock)
+            path = self.source(f"{clock}.mp4", movie)
+            index = self.work / f"{clock}.idx"
+            for layout in (["5.1", "binaural"] if headphones else ["5.1"]):
+                with self.subTest(clock=clock, layout=layout):
+                    options = dict(layout=layout, native_rates=True, evolution_clock=clock)
+                    ears = layout == "binaural"
+                    if ears:
+                        linear = self.headphone_reference(raw, 3137, evolution_clock=clock)
+                    else:
+                        with lib.truehd_reader(**options) as reader:
+                            linear = concatenate(reader.decode([raw]))
+                    runs = COVERED_RUNS[layout]
+                    expected = splice(linear, runs)
+                    first, (coded, limit) = runs[:2]
+                    edge = first + limit - coded
+                    with lib.open(path, index_path=index, **options) as audio:
+                        self.assertEqual(audio.stats.index_reused, ears)
+                        # The first interval begins mid-ramp. Prepare its
+                        # source history independently of the empty edit.
+                        before = audio.stats.preroll_frames
+                        self.assertEqual(audio.seek(sample=first), first)
+                        self.assertEqual(audio.stats.preroll_frames - before, coded + (295 if ears else 0))
+                        self.consume(audio, expected, first, edge + 9)
+                        for pos in (len(expected[0]) - 1, edge - 1, 0):
+                            audio.seek(sample=pos)
+                            self.consume(audio, expected, pos, size=29)
+                    # Concatenating adjacent file exports across the first
+                    # backwards edit must reproduce a single uninterrupted WAVE.
+                    output = self.work / f"{clock}-{layout}.wav"
+                    subprocess.run([cli, "render", path, "--target", layout, "--evolution-clock", clock,
+                                    "-o", output], check=True, capture_output=True)
+                    self.assertEqual(wav_planes(output), expected)
+                    parts = []
+                    for start, count in ((0, edge), (edge, len(expected[0]) - edge)):
+                        part = self.work / f"{clock}-{layout}-{start}.wav"
+                        lib.render_file(path, part, start_sample=start, frame_count=count, index_path=index, **options)
+                        parts.append(wav_planes(part))
+                    self.assertEqual([a + b for a, b in zip(*parts)], expected)
+
+            # The movie ends in a replay, well before the coded tail.
+            # A one-tick overrun must still fail at the owning AU.
+            raw, invalid = covered_movie96(clock, tail_delta=1)
+            bad = self.source(f"late-{clock}.mp4", invalid)
+            dest = self.work / f"late-{clock}.wav"
+            with self.assertRaises(ooa.Error) as rejected:
+                lib.render_file(bad, dest, layout="5.1", native_rates=True, evolution_clock=clock)
+            self.assertEqual(rejected.exception.status_name, "unsupported")
+            self.assertEqual(rejected.exception.diagnostic["byte"], sum(map(len, access_units(raw)[:28])))
+            self.assertFalse(dest.exists())
 
     def test_native_rate_missing_offset_and_wrong_duration_clock(self):
         self.require_native_rates()

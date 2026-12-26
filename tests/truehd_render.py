@@ -51,21 +51,24 @@ def ramp(samples):
 FRAME_BYTES_51 = 6 * 4
 
 
-def objects(program, states, *, timing=INSTANT, disable_trim=False, divergence=None):
-    # One default object element, no alternate IDs. The optional second
-    # element disables trim so a snapped point sends exactly its source level.
-    body = '0' + timing + states
-    body += '0' * (-len(body) % 8)
-    high, low = divmod(len(body) // 8 - 1, 16)
-    size = (f'{high-1:04b}1' if high else '') + f'{low:04b}0'
-    count = 1 + disable_trim + (divergence is not None)
-    bits = '00' + program + '0' + f'{count:04b}'
-    bits += '0001' + size + body
+def objects(program, states, *, timing=INSTANT, disable_trim=False, divergence=None, trim=None):
+    # Default element IDs, discard_unknown=0 and byte-sized bodies.
+    def element(kind, payload):
+        body = '0' + payload
+        body += '0' * (-len(body) % 8)
+        high, low = divmod(len(body) // 8 - 1, 16)
+        size = (f'{high-1:04b}1' if high else '') + f'{low:04b}0'
+        return f'{kind:04b}' + size + body
+
+    elements = [element(1, timing + states)]
     if disable_trim:
-        bits += '0010' + '00000' + '00000010'
+        trim = '0000010'
+    if trim is not None:
+        elements.append(element(2, trim))
     if divergence is not None:
         # Element 5 with one active point, no precision update.
-        bits += '0101' + '00000' + ('01' + divergence + '0').ljust(8, '0')
+        elements.append(element(5, '1' + divergence + '0'))
+    bits = '00' + program + '0' + f'{len(elements):04b}' + ''.join(elements)
     return pack(bits)[:(len(bits) + 7) // 8]
 
 

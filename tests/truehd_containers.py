@@ -79,7 +79,7 @@ def mp4(*tracks, movie_clock=48000, elst=None, rate=48000, channels=8, group=1):
     return ftyp + box('mdat', payload) + box('moov', movie)
 
 
-def cut(raw, *offsets):
+def cut(raw, *offsets, rate=48000):
     """Split an elementary stream at byte offsets, irrespective of AUs. Also
     give the PCM frames counted for each piece: those of the AUs whose first
     byte it holds."""
@@ -89,7 +89,7 @@ def cut(raw, *offsets):
         starts.append(at)
         at += 2 * (int.from_bytes(raw[at:at + 2], 'big') & 0xfff)
     pieces = [raw[a:b] for a, b in zip(edges, edges[1:])]
-    frames = [AU_FRAMES[48000] * sum(a <= x < b for x in starts) for a, b in zip(edges, edges[1:])]
+    frames = [AU_FRAMES[rate] * sum(a <= x < b for x in starts) for a, b in zip(edges, edges[1:])]
     return pieces, frames
 
 

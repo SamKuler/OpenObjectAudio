@@ -12,7 +12,7 @@ import unittest
 from cli_tests import matroska_tracks, mkv_audio, wav_payload, wave_with_fact
 from truehd_containers import (access_units, audible, clock, cut, edit_list, fourth_96k_cases,
                                matroska, mp4, segmented_track)
-from truehd_fragmented import fragment, initialization
+from truehd_fragmented import covered_movie96, fragment, initialization
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
 from truehd_fourth import THREE, evolution, fourth, minor
@@ -615,6 +615,22 @@ class TruehdCliTests(RenderCase):
                                      [(k, 125 if k == 0 else None) for k in owner])
                     self.assertEqual(len({r['packet_position'] for r in rows}), 1)
 
+    def test_inspect_covered_movie_clocks(self):
+        # Inspection reports each coded AU once. Its absolute packet PTS
+        # and its unwrapped source position have different origins.
+        _, movie = covered_movie96('pcm')
+        source = self.source('coverage.mp4', movie)
+        rows = self.invoke('inspect', source)
+        self.assertEqual(rows[0]['time_base'], [1, 90000])
+        frames = [r for r in rows if r['type'] == 'frame']
+        self.assertEqual([(r['output_sample'], r['frames']) for r in frames],
+                         [(65521 + 80 * i, 17 if i == 39 else 80) for i in range(40)])
+        # The AU containing the swap and the one restoring the original
+        # routing each begin with one byte in the preceding packet.
+        self.assertEqual([(i, r['sample_offset'], r['packet_pts'] - (1 << 54) - 13)
+                          for i, r in enumerate(frames) if r['sample_offset'] is not None],
+                         [(0, 7, 0), (11, 13, 375), (28, 9, 1050)])
+
     def test_inspect_split_fragments(self):
         # A one-byte sample, two samples crossing a companion track's run,
         # then a second split length field at the last moof boundary.
@@ -640,9 +656,10 @@ class TruehdCliTests(RenderCase):
                          [(start, k, offsets[k], start - edges[k], pts[k]) for k, start in zip(owner, starts)])
         signals = b''.join(struct.pack('<3f', 64/512, -96/512, (32 + i//40)/512) for i in range(353))
         self.check_wave(self.invoke('decode', source, '--scene', '--stream', '0'), 3, signals)
-        coded = self.root / 'extracted.thd'
-        self.invoke('extract', source, '--stream', '0', '-o', coded)
-        self.assertEqual(coded.read_bytes(), self.raw)
+        if self.has_extract:
+            coded = self.root / 'extracted.thd'
+            self.invoke('extract', source, '--stream', '0', '-o', coded)
+            self.assertEqual(coded.read_bytes(), self.raw)
 
     def test_decode_selected_track(self):
         audio = mkv_audio(b'A_TRUEHD', channels=8)
@@ -707,6 +724,9 @@ class TruehdCliTests(RenderCase):
 if __name__ == '__main__':
     TruehdCliTests.cli = sys.argv.pop(1)
     TruehdCliTests.exe = sys.argv.pop(1)
+    TruehdCliTests.has_extract = '--no-extract' not in sys.argv
+    if not TruehdCliTests.has_extract:
+        sys.argv.remove('--no-extract')
     TruehdCliTests.has_isf = '--isf' in sys.argv
     if TruehdCliTests.has_isf:
         sys.argv.remove('--isf')

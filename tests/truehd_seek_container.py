@@ -11,10 +11,10 @@ from truehd_containers import (access_units, audible, clock, cut, edit_list, fou
                                matroska, mp4, segmented_track)
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth, minor
-from truehd_fragmented import fragment, initialization, retimed, split_fragments
+from truehd_fragmented import COVERED_RUNS, covered_movie96, fragment, initialization, retimed, split_fragments
 from truehd_pcm import encode
 from truehd_render import LAYOUTS, RAMP_64, points, timeline
-from truehd_render_clock import stream
+from truehd_render_clock import levels, stream
 from truehd_render_isf import EXPANDED, mixed_stimulus
 from truehd_seek import SeekCase
 
@@ -47,6 +47,50 @@ class ContainerSeekTests(SeekCase):
                 cuts = [(len(signals) - 1, 1), (61, 48), (0, len(signals)), (61, 48)]
                 stats = self.check_ranges(data, pcm, 6, cuts, '--target', '5.1', '--interval', '80')
                 self.assertEqual(stats['sample_rate'], 96000)
+
+    def test_covered_replays_across_nonzero_fragments(self):
+        for clock, times in [('pcm', (7, 893, 2249)), ('metadata-48k', (14, 906, 2258))]:
+            raw, movie = covered_movie96(clock)
+            options = ('--evolution-clock', clock)
+            linear = self.render(raw, '5.1', *options)
+            self.assertEqual(len(linear), 3137 * 24)
+            # A 64-tick ramp takes 129 source samples at 96 kHz. The
+            # middle event swaps L and R; the last restores direct routing.
+            def gain(i, start):
+                return min(1, max(0, i - start + 1) / 129)
+
+            for i, row in enumerate(struct.iter_unpack('<6f', linear)):
+                lfe, left, right = (v / 512 for v in levels(i // 80))
+                level = gain(i, times[0])
+                swap = gain(i, times[1]) - gain(i, times[2])
+                direct = level - swap
+                expected = (direct * left + swap * right, direct * right + swap * left, 0, level * lfe, 0, 0)
+                if any(abs(x - y) > 1e-7 for x, y in zip(row, expected)):
+                    self.fail(f'{clock} at {i}: {row} vs {expected}')
+            for layout in (['5.1', 'binaural'] if self.binaural else ['5.1']):
+                with self.subTest(clock=clock, layout=layout):
+                    flags = options
+                    channels = 6
+                    ref = linear
+                    if layout == 'binaural':
+                        flags += ('--binaural-96k',)
+                        channels = 2
+                        ref = self.render(raw, layout, *flags)
+                    runs = COVERED_RUNS[layout]
+                    pcm = audible(ref, runs, 4 * channels)
+                    self.assertEqual(self.render(movie, layout, *flags), pcm)
+                    length = len(pcm) // (4 * channels)
+                    cuts = [(length - 1, 1), (0, length)]
+                    edge = 0
+                    for run in runs[:-1]:
+                        edge += run if isinstance(run, int) else run[1] - run[0]
+                        cuts.append((edge - 1, 2))
+                    stats = self.check_ranges(movie, pcm, channels, cuts, '--target', layout, *flags,
+                                              '--interval', '40', '--max-checkpoints', '7')
+                    self.assertGreater(stats['preroll_frames'], 0)
+                    if layout == 'binaural':
+                        self.assertEqual((stats['source_first_sample'], stats['source_frames'],
+                                          stats['delay_samples']), (65521, 3137, 295))
 
     def test_laced_blocks(self):
         # Opposite cuts on adjacent Blocks remove [72, 216). A repeated
