@@ -6,6 +6,7 @@ import unittest
 
 from ac4_ajoc_cli import AjocFile, frame
 from ac4_direct_qmf import direct
+from ac4_mp4 import bits
 from fixtures.ac4_adaptive import packet, timing
 
 
@@ -21,6 +22,12 @@ def extension(codes):
     table = [(1, 2), (mask, 3)] + values + [(0, 1)]
     size = sum(width for _, width in table)
     return [(1, 1), ((size-1)//8, 4)] + table + [(0, 1)] * (-size % 8)
+
+
+def neutral_table(present):
+    # §§6.2.8.5, 6.2.8.10. No trim override or headphones. Only active
+    # points signal b_ext_prec_pos. Pad the remaining 5 or 6 bits with zero.
+    return [(1, 1), (0, 4), (0, 8)] if present else [(0, 1)]
 
 
 def point(x, y, z, codes=None):
@@ -53,6 +60,67 @@ class Precision(AjocFile):
             # Hand-computed numerators in 1/310 (horizontal) and 1/75 (vertical).
             for actual, target in zip((u.x, u.y, u.z), (x/310, y/310, z/75)):
                 self.assertAlmostEqual(actual, target, delta=1e-14, msg=str(u))
+
+    def check_neutral(self, plain, padded, **options):
+        reference = decode(plain, bind_slots=True, **options)
+        actual = decode(padded, bind_slots=True, **options)
+        self.assertEqual(len(actual), len(plain))
+        self.assertEqual(len(reference), len(actual))
+        for a, b in zip(reference, actual):
+            self.assertTrue(b.oamd_bound)
+            self.assertEqual((b.start_sample, b.frames, b.slots), (a.start_sample, a.frames, a.slots))
+            self.assertEqual(b.object_updates, a.object_updates)
+            self.assertEqual(b.pcm.tobytes(), a.pcm.tobytes())
+            self.assertTrue(all(any(b.pcm[i::b.channels]) for i in range(b.channels)))
+        return actual
+
+    def test_neutral_direct(self):
+        if not library.capabilities().get('ac4_direct_slots'):
+            self.skipTest('Requires direct assignments')
+        from fixtures.ac4_direct import DYNAMIC, assigned, bed_code
+
+        def stream(where=None):
+            # A -6 dB left speaker, right speaker and three points. The
+            # final point keeps its fifth-grid refinement across the AU.
+            first = timing(31, (63, 0)) + [(0, 4), (20, 6)] + neutral_table(where == 'bed') + [(2, 3)]
+            first += [(1, 1)] + neutral_table(where == 'inactive')
+            first += point(10, 14, 6)[:-1] + neutral_table(where == 'point')
+            first += point(21, 17, -6, (2, 1, 0))
+            second = timing(0, (0, 0)) + [(2, 3)] * 2 + [(2, 2)] + move(1, -1, 2)
+            second += [(3, 3)] + neutral_table(where == 'reuse')
+            return [assigned(i, (2, 3), (bed_code(0), DYNAMIC), slots=(3, 2),
+                             oamd=bits([(12, 4)] + md)) for i, md in enumerate((first, second))]
+
+        for where in ('bed', 'inactive', 'point', 'reuse'):
+            with self.subTest(table=where):
+                a, b = self.check_neutral(stream(), stream(where), direct_objects=True, bind_oamd=True)
+                self.assertEqual([s.kind for s in a.slots], [2, 2, 4, 4, 4])
+                self.assertEqual([u.active for u in a.object_updates], [True, True, False, True, True])
+                self.assertAlmostEqual(b.object_updates[0].gain, 10**(-6/20))
+                self.assertEqual([x.object_updates[-1].sample_offset for x in (a, b)], [2047, 0])
+                self.assertAlmostEqual(b.object_updates[3].x, 11/62)
+                self.assertAlmostEqual(b.object_updates[4].x, 104/310)
+
+    def test_neutral_adaptive(self):
+        if not library.capabilities().get('ac4_ajoc_slots'):
+            self.skipTest('Requires A-JOC assignments')
+
+        def unit(down=False, up=False):
+            # The downmix point ends immediately before the matrix syntax.
+            # The upmix inherits its schedule, with a table on its LFE only.
+            dmx = timing(7, (0, 1)) + [(2, 3)] + point(5, 3, 0)[:-1] + neutral_table(down)
+            umx = [(1, 2), (1, 2)] + neutral_table(up)
+            umx += point(25, 7, -4, (2, None, 0)) + point(14, 31, 8, (None, None, 3))
+            return packet(1, True, 0, wet=True, dmx=dmx, umx=umx)
+
+        for mode, down, up in (('adaptive_core', True, False), ('adaptive', True, False), ('adaptive', False, True)):
+            with self.subTest(ajoc=mode, downmix=down):
+                b, = self.check_neutral([unit()], [unit(down, up)], ajoc=mode)
+                expected = ([(1, 7, 512, 25, 15, 0)] if mode == 'adaptive_core' else
+                            [(1, 7, 512, 124, 35, -19), (2, 7, 512, 70, 155, 38)])
+                self.assertTrue(b.lfe_first)
+                self.assertEqual([s.kind for s in b.slots], [2] + [4] * len(expected))
+                self.check_points(b, expected)
 
     def test_direct_history(self):
         self.assertTrue(library.capabilities()['ac4_oamd_precision'])

@@ -197,9 +197,10 @@ struct Metadata {
         return position;
     }
 
-    // §§6.2.8.5, 6.2.8.10–11. The table can start between bytes and
-    // must contain its own flags, including the trailing b_headphone.
-    std::array<int, 3> precision(bool active_dynamic, bool position_updated) {
+    // §§6.2.8.5, 6.2.8.10–11. The byte-counted table can start between
+    // bytes. Only active dynamic objects signal b_ext_prec_pos. When
+    // absent or clear, no axis has a residual (§6.3.9.12.1).
+    std::array<int, 3> additional_metadata(bool active_dynamic, bool position_updated) {
         const auto length = 8 * (1 + read(4));
         auto table = bits;
         if (!table.limit(length)) throw "truncated AC-4 OAMD object extension"sv;
@@ -217,7 +218,6 @@ struct Metadata {
         if (headphone) (void)field.read(3);
         if (trim_disabled) throw "unsupported AC-4 OAMD object trim"sv;
         if (headphone) throw "unsupported AC-4 OAMD object headphone metadata"sv;
-        if (!extended) throw "unsupported AC-4 OAMD object extension"sv;
         if (mask && !position_updated) throw "unsupported AC-4 OAMD precision on reused position"sv;
         if (table.remaining_bits() >= 8 || field.read(static_cast<unsigned>(table.remaining_bits())))
             throw "unsupported AC-4 OAMD reserved object data"sv;
@@ -252,7 +252,7 @@ struct Metadata {
             u.screen_factor = u.depth_exponent = u.distance_factor = 0;
         }
         std::array<int, 3> fifths{};
-        if (read()) fifths = precision(dynamic && u.active, position.has_value());
+        if (read()) fifths = additional_metadata(dynamic && u.active, position.has_value());
         if (position) {
             u.x = coordinate(position->x, fifths[0], 0, 62);
             u.y = coordinate(position->y, fifths[1], 0, 62);

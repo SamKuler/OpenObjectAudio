@@ -129,6 +129,34 @@ void precision() {
     CHECK(next[0].x == 8.0 / 62 && next[0].y == 44.0 / 62 && next[0].z == -3.0 / 15);
 }
 
+void neutral_object_metadata() {
+    // §6.2.8.10. The LFE and inactive signal have no b_ext_prec_pos
+    // bit. The next two points omit and request refinement respectively.
+    const auto packet = pack(
+        "1 0 001 000001 01 "
+        "0 1 1 0000 0 0 000000 "
+        "1 1 0000 0 0 000000 "
+        "0 1 001011 101010 0 0100 1 1 1 0000 0 0 0 00000 "
+        "0 1 011111 011111 1 0000 1 1 1 0000 0 1 001 00 0 "
+        "0 10101");
+    ooa::BitReader bits(packet);
+    ooa::ac4::OamdSchedule schedule;
+    OamdState state;
+    const auto first = state.decode_downmix(bits, 4, true, 2048, true, 1, schedule);
+    CHECK(first.size() == 4 && first[0].gain == 1 && !first[0].elevation);
+    CHECK(!first[1].active && first[1].gain == 0);
+    CHECK(first[2].x == 11.0 / 62 && first[2].y == 42.0 / 62 && first[2].z == -4.0 / 15);
+    CHECK(first[3].x == 156.0 / 310);
+    std::uint64_t tail;
+    CHECK(bits.read(5, tail) && tail == 0b10101);
+
+    // A table without new coordinates preserves the refined position on reuse.
+    const auto reuse = pack("1 0 001 000000 00  0 1 0  1 0  0 1 1 0  0 1 1 1 0000 0 0 0 00000  0");
+    ooa::BitReader next(reuse);
+    const auto held = state.decode_downmix(next, 4, false, 2048, false, 1, schedule);
+    CHECK(held.size() == 4 && held[3].x == first[3].x);
+}
+
 void precision_boundaries() {
     OamdState state;
     // An absolute code of 63 saturates to 62 before the refinement.
@@ -146,7 +174,10 @@ void precision_boundaries() {
     reject(state, pack(update + "0001 0 1 111 00"), 1, false); // Two bytes declared.
     reject(state, pack(update + "0000 0 1 111 00 10 01 0 0000"), 1, false); // Values exceed table.
     reject(state, pack(update + "0000 0 1 001 00 1 011"), 1, false); // Headphone bits outside table.
-    for (const auto fields : {"0000 0 0 0 00000",                  // No precision.
+    for (const auto fields : {"0000 0 0 0 00001",                  // Reserved bit without precision.
+                              "0001 0 0 0 00000 00000000",         // Reserved byte without precision.
+                              "0000 0 0 1 101 00",                 // Headphone only.
+                              "0000 1 0 0 00000",                  // Trim disable without precision.
                               "0000 1 1 001 00 0",                 // Trim disable.
                               "0001 0 1 111 00 10 01 1 101 0",    // Headphone metadata.
                               "0001 0 1 111 00 10 01 0 0001",     // Reserved bit.
@@ -418,7 +449,7 @@ void boundaries() {
     reject(state, pack("0 1 0 001 000000 00 1 1 0001 00000000"), 1, true);
 
     for (const auto fields : {"0 0", "1 1 0 1 0 00000000",
-                              "0 1 0 001 000000 00 1 1 0000 00000000",
+                              "0 1 0 001 000000 00 1 1 0000 0 1 000 000", // Inactive, headphone metadata.
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 100 1 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 001 100 1 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 1 0 0001 0 11111 0"})
@@ -738,6 +769,7 @@ int main() try {
     direct_assignments();
     motion();
     precision();
+    neutral_object_metadata();
     precision_boundaries();
     zone_controls();
     width_controls();
