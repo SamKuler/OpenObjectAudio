@@ -40,8 +40,9 @@ class Motion {
 
         bool nearby(const Key& other) const noexcept {
             if (crosses(other)) return false;
-            const auto turn = std::remainder(other.azimuth - azimuth, 360.);
-            return std::abs(turn) + std::abs(elevation - other.elevation) <= cell_degrees / 8.;
+            auto turn = std::abs(other.azimuth - azimuth);
+            if (turn > 180.) turn = std::abs(std::remainder(turn, 360.));
+            return turn + std::abs(elevation - other.elevation) <= cell_degrees / 8.;
         }
 
         bool wide() const noexcept {
@@ -203,11 +204,13 @@ class Motion {
         // when both clusters fit. Entries stay at their original sample.
         static void regroup(std::span<Entry*, 8> pair) noexcept {
             std::array<Entry*, 8> grouped;
-            unsigned a = 0, b = 4;
-            for (auto* entry : pair) {
+            grouped[0] = pair.front();
+            unsigned a = 1, b = 4;
+            for (auto* entry : pair.subspan<1>()) {
                 if (pair.front()->key.nearby(entry->key)) {
                     if (a == 4) return;
                     grouped[a++] = entry;
+                    if (a == 4 && b == 4) return;
                 } else {
                     if (b == 8 || (b > 4 && !grouped[4]->key.nearby(entry->key))) return;
                     grouped[b++] = entry;

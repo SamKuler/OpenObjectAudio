@@ -372,7 +372,10 @@ void grouped_motion(Layout layout) {
     const auto lookaheads = [&](const std::array<double, count>& elevations) {
         Motion motion(layout);
         constexpr ooa::PointSpread ring{0, count, 150, ring_degrees};
-        const auto at = [&](std::int64_t i) { return std::pair{30. + .125 * i, elevations[i]}; };
+        // Nearby directions straddle the rear seam on the third sample.
+        const auto at = [&](std::int64_t i) {
+            return std::pair{std::remainder(179.875 + .125 * i, 360.), elevations[i]};
+        };
         std::array<bool, count> looked_ahead{};
         for (unsigned i = 0; i < elevations.size(); ++i) {
             const auto [az, el] = at(i);
