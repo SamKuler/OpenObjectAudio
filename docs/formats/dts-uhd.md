@@ -182,6 +182,8 @@ python3 tools/dts_ace_order.py ooa input.dtsx reference.wav --reference-order FL
 
 程序逐样本比较整段信号，保留与流分组和已知角色相符的顺序。只有唯一解会用 `--ace-source-order` 再次解码并核对所有输出平面。结果 `verified`（退出码 0）中的 `ace_source_order` 可用于同一段码流。多解为 `ambiguous`，无解为 `unmatched`（均为退出码 1），输入有误时退出码为 2。相同信号、静音和过宽的容差都可能产生多解。
 
+参考取自剪辑后的 MP4 时，给校准工具和 `ooa streams decode dts-ace` 传入 `--timeline movie`。两者按影片时间轴处理重排、重复和空编辑。默认的 `coded` 按码流顺序读取。非零 `--preroll` 只用于编码时间轴。文件命令的 `--dts-ace-order` 和码流命令的 `--ace-source-order` 都接受长名与短名。
+
 工具读取 RIFF/RF64 的浮点 32 位或整数 16/24/32 位 PCM。WAVE 的侧、后声道分别对应 Lss/Rss、Lsr/Rsr。含 ±110° Ls/Rs 的参考可使用无掩码 WAVE 并显式指定顺序。传入编码参数、`--coded-stream` 或 `--preroll` 时，两次解码使用相同的设置。
 
 ## 长时预测标志

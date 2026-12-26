@@ -6,20 +6,25 @@
 
 [文件 ABI 1.2](FILE_IO.md#文件混音与分支播放) 和 Python 支持 AC-4 解说混音、DTS ExSS 外部节目和 DTS-HD 分支播放。可选表的[联合验证](../packaging/check_extended.sh)覆盖构建树与迁移安装。0.3.0 开发预览的[发行验证](DISTRIBUTION.md)和[待核对的分发条件](DISTRIBUTION_AUDIT.md)分别记录。
 
-## 对象音频覆盖缺口
+## 对象音频功能与验收缺口
 
-| 优先级 | 路径 | 需要补全的实现 | 验收依据 |
+[支持矩阵](SUPPORT.md)列出每条路径的入口、布局和限制。下表按输出结果分组。[首个稳定版本](PROFILE.md)另列资源、兼容性和分发条件。
+
+| 优先级 | 功能 | 当前可用 | 下一步验收 |
 | --- | --- | --- | --- |
-| P0 | [DTS-HD](formats/dts.md) 与 [DTS-UHD](formats/dts-uhd.md) | 用独立 HRA 编码器核对 XBR 与 X96 的和差修正域、低带拆组编号。补足 ACE 多对立体声的码流绑定和掩蔽估算 | 比对独立编码器的非静音源、扬声器顺序、逐声道 PCM、延迟和随机访问 |
-| P0 | [PSR](formats/dts-uhd-objects.md#宽角运动的并行计算) | 控制多条轨迹同时运动时的短块计算量和调度等待 | 7.1.4 单对象每点预算与多对象整块 P99 分开报告，逐块复核方向、延迟和 PCM |
-| P0 | [IEC 61937](TRANSPORT_API.md) | 用外部 DTS-UHD 多突发载波核实 MBControl、预取、停送与设备重新同步 | 对齐第三方载波字节、MBControl、采集时钟与接收端解码边界 |
-| P1 | [JOC](formats/joc-scene-binding.md)、[TrueHD](formats/truehd.md) 与 [ISF](formats/isf.md) | 核实第二路 LFE 来源、ISF 角向控制及外层对象时序，按有证据的绑定扩展 | 对照同一源信号的逐对象与多声道参考，覆盖动态对象和声床混合、活动 ISF、分片跳转 |
-| P1 | [MPEG-H](formats/mpegh-main.md) | 时域核心、主动下混、均衡、更多矩阵模板和声床位置控制 | 用独立解码结果逐路核对声床、对象、HOA、预卷、控制事件和编辑后的时钟 |
-| P1 | [AC-4](formats/ac4.md) 与 [A-JOC](formats/ac4-ajoc.md) | 补齐声床和 ISF 绑定、额外编码工具及交互组合 | 核对外部节目电平、对象更新时间、主辅节目路由及普通与分片 MP4 的 PCM |
-| P1 | [ADM 与 S-ADM](formats/adm-bw64.md)、[IAMF 与 OAR](formats/iamf-oar.md) | 动态位置交互、异步元数据与实际网络流，扩充呈现和双耳对照 | 独立制作工具的编排和输出，覆盖换轨、时钟空档、重新同步和外部耳机滤波器 |
-| P2 | [MAT 与 HDMI](formats/hdmi.md) | 依据可核验的编码规则实现实时 MAT 2.0 对象编码，完善平台端点切换 | 使用实际源、独立编码参考及接收机，核对格式协商、连续时钟、中断恢复和扬声器输出 |
-
-[支持矩阵](SUPPORT.md)按格式列出可调用的入口、目标布局与限制。[首个稳定版本](PROFILE.md)另有资源、兼容性和分发条件。
+| P0 | [DTS Core、ES、96/24 与 HRA](formats/dts.md) | 和差切换、XXCH、XBR 与 X96 组合、外置高带多组编号、[低频对照](formats/dts-independent.md#hra-低频插值对照) | 独立编码器在同一帧启用和差矩阵与非零扩展，核对逐路 PCM、声道身份和低带跨组编号 |
+| P0 | [DTS-HD MA、DTS:X 与 Express](formats/dts.md) | XLL 跨帧残差、四分之一时钟 Core 分段、LBR 编辑与定位 | 扩大独立多资产参考，核对频率切换、预取、混音和对象顺序 |
+| P0 | [DTS-UHD Profile 2](formats/dts-uhd.md) | ACE、声床、点对象、声场、REM、具名参考校准和 MP4 剪辑 | 核准未提示的多对声道顺序、掩蔽估算、B 格式电平与厂商交互参数 |
+| P0 | [PSR](formats/dts-uhd-objects.md#宽角运动的并行计算) | 宽角扩散、跨轨分组与极点处理 | 在 48 kHz 下分别核对 7.1.4 单对象每点 20.83 µs 预算与四轨 64 帧整块 P99，区分计算和调度等待 |
+| P0 | [IEC 61937](TRANSPORT_API.md) | AC-3、E-AC-3/JOC、DTS、DTS-HD/UHD 与 TrueHD MAT 1.0 的封装、接收和恢复 | 比对外部 DTS-UHD 多突发载波的 MBControl、预取、停送及接收时钟 |
+| P1 | [E-AC-3/JOC](formats/eac3-joc.md)、[OAMD](formats/oamd.md) | 增强耦合、独立节目、信号重构及床与动态对象绑定 | 核对额外编码器、非 48 kHz 移相和第二路低频的实际来源 |
+| P1 | [TrueHD](formats/truehd.md) 与 [ISF](formats/isf.md) | 兼容呈现、48 kHz 第四呈现、显式覆盖区间与具名渲染算法 | 检查高采样率对象信号、外层事件、角向控制及非恒定增益的独立渲染参考 |
+| P1 | [MPEG-H](formats/mpegh-main.md) | MHAS、mhm1/mha1、频域解码、MAE、提示音、HOA 和灵活声床的被动矩阵 | 时域核心、主动下混、均衡、额外矩阵模板和声床位置控制 |
+| P1 | [AC-4](formats/ac4.md) 与 [A-JOC](formats/ac4-ajoc.md) | ASF、直接对象、A-JOC Full 的床与 ISF 下混输入，普通和分片 MP4 | 为 Core 和上混端核对静态输出身份、对象增益、ISF 配置与时序，补充编码工具和节目交互组合 |
+| P1 | [ADM、S-ADM 与 Ambisonics](formats/adm-bw64.md) | BW64、场景、HOA、矩阵、分片重排和独立媒体时基 | 动态位置交互、真实异步流、漂移与长时恢复 |
+| P1 | [IAMF 与 OAR](formats/iamf-oar.md) | LPCM、Opus、FLAC、AAC-LC、双耳直达与混合呈现 | 外部耳机滤波器、布局切换和独立多呈现输出对照 |
+| P1 | [空间渲染](rendering.md)与[文件读取](FILE_IO.md) | 按渲染器选择具名布局，JOC 与 TrueHD 支持 1–64 路自定义几何 | 逐布局核对分块、双耳跟踪、切轨、非连续编辑与预卷 |
+| P2 | [MAT 与 HDMI](formats/hdmi.md) | EDID、MAT 2.x 格式描述、CoreAudio 与 WASAPI 适配器 | 配对对象输入和实际载波，核实槽位、量化与校验后实现实时对象编码。独立验收端点协商、时钟恢复与接收机输出 |
 
 ## 1. 交付顺序与依赖
 
