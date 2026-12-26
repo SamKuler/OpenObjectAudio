@@ -311,9 +311,29 @@ inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr
     return visit(virtual7.pan(p, folds7, hint));
 }
 
+#ifdef OOA_PSR_PAIRED
+// An unspread point has no moving grid history. Use the direction bin
+// once, then normalize only the active slots in ascending speaker order.
+// Keep the ordered fallback outside the virtual-ring dispatcher.
+[[gnu::noinline]] inline auto upper_point(const auto& hull, Vector p) noexcept {
+    std::array<double, 12> out;
+    const auto emit = [&](const auto& face, const auto& values) {
+        out = normalized<12>(values, [&](unsigned i) { return pcm_plane(face.speakers[i]); });
+    };
+    if (hull.try_face(p, hull.seed(p), emit)) return out;
+    return normalized<12>(hull.pan(p));
+}
+#endif
+
 } // namespace psr
 
 [[nodiscard]] inline auto psr_gains(PsrLayout layout, psr::Vector p) noexcept {
+#ifdef OOA_PSR_PAIRED
+    if (p.z > 0.) {
+        if (layout == PsrLayout::surround_5_1_4) return psr::upper_point(psr::upper54, p);
+        if (layout == PsrLayout::surround_7_1_4) return psr::upper_point(psr::upper74, p);
+    }
+#endif
     return psr::pan(layout, p, [](const auto& gains) { return psr::normalized<12>(gains); });
 }
 

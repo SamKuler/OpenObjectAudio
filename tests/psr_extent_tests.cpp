@@ -456,6 +456,14 @@ void upper_motion(const auto& hull, const auto& speakers) {
     }();
     Accumulator second;
     RayHint paired_hint{};
+    // A point's direction bin may straddle this edge or a quad diagonal.
+    // Compare with the unhinted search on both sides of the equator.
+    const auto compare_point = [](Vector p) {
+        if constexpr (std::is_same_v<decltype(layout), PsrLayout>) {
+            const auto expected = pan(layout, p, [](const auto& gains) { return normalized<12>(gains); });
+            if (psr_gains(layout, p) != expected) throw std::runtime_error("indexed point changed PSR gains");
+        }
+    };
 #endif
     const auto cross_edge = [&](Vector a, Vector b, Vector c) {
         for (const double t : {.39, .38, .37, .17, 1e-9, 1e-13, 0., -1e-13, -1e-9}) {
@@ -467,6 +475,8 @@ void upper_motion(const auto& hull, const auto& speakers) {
             if (full.power != moving.power || full.total != moving.total)
                 throw std::runtime_error("upper face transition changed integrated power");
 #ifdef OOA_PSR_PAIRED
+            compare_point(p);
+            compare_point({p.x, p.y, -p.z});
             // The second ray leaves the face while the first can still
             // use its previous hint. Accumulate through the crossing.
             const Vector q{p.x - 1e-6 * c.x, p.y - 1e-6 * c.y, p.z - 1e-6 * c.z};

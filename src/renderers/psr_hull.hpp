@@ -212,7 +212,11 @@ struct Hull {
 
     template<class T>
     RayHint seed(Ray<T> p) const noexcept {
-        const double x = p.x[0], y = p.y[0], z = p.z[0];
+        return seed(Vector{p.x[0], p.y[0], p.z[0]});
+    }
+
+    RayHint seed(Vector p) const noexcept {
+        const auto [x, y, z] = p;
         const double scale = .5 * width / (std::abs(x) + std::abs(y) + z);
         const auto bin = [&](double d) {
             return std::min(width - 1, static_cast<unsigned>(d * scale + .5 * width));
@@ -247,30 +251,35 @@ struct Hull {
     }
 #endif
 
+    OOA_PSR_INLINE bool try_face(Vector p, RayHint hint, auto accept) const noexcept {
+        if (hint.first >= Faces || hint.second >= Faces) return false;
+        const auto& a = triangles[hint.first];
+        const auto g = a.solve(p);
+        if (!inside(g)) return false;
+        if (a.sole_triangle) {
+            accept(a, std::array{g[2], g[1], g[0]});
+        } else {
+            if (hint.first == hint.second) return false;
+            const auto& b = triangles[hint.second];
+            const auto f = b.solve(p);
+            if (!inside(f)) return false;
+            auto values = a.expand(g);
+            const auto other = b.expand(f);
+            for (unsigned i = 0; i < values.size(); ++i) values[i] += other[i];
+            accept(a, values);
+        }
+        return true;
+    }
+
     // ETSI TS 103 584 §6.5.3. On a quadrilateral the ray can meet both
     // diagonal splits. An edge and any triangle containing it represent
     // one solution, even when their third gains straddle the tolerance.
     OOA_PSR_INLINE std::array<double, Vertices> pan(Vector p, RayHint* hint = nullptr) const noexcept {
         std::array<double, Vertices> gains{};
-        if (hint && hint->first < Faces && hint->second < Faces) {
-            const auto& a = triangles[hint->first];
-            const auto g = a.solve(p);
-            if (inside(g)) {
-                if (a.sole_triangle) {
-                    for (unsigned i = 0; i < 3; ++i) gains[a.vertices[i]] = g[i];
-                    return gains;
-                }
-                if (hint->first != hint->second) {
-                    const auto& b = triangles[hint->second];
-                    const auto f = b.solve(p);
-                    if (inside(f)) {
-                        for (unsigned i = 0; i < 3; ++i) gains[a.vertices[i]] = g[i];
-                        for (unsigned i = 0; i < 3; ++i) gains[b.vertices[i]] += f[i];
-                        return gains;
-                    }
-                }
-            }
-        }
+        const auto store = [&](const auto& face, const auto& values) {
+            for (unsigned i = 0; i < values.size(); ++i) gains[face.speakers[i]] = values[i];
+        };
+        if (hint && try_face(p, *hint, store)) return gains;
 
         // On a miss or near any edge, keep the canonical search order.
         unsigned first = 0;
@@ -352,13 +361,13 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
     return result;
 }
 
-template<std::size_t Channels, std::size_t N>
-inline auto normalized(const std::array<double, N>& gains) noexcept {
+template<std::size_t Channels, std::size_t N, class Plane = decltype(&pcm_plane)>
+inline auto normalized(const std::array<double, N>& gains, Plane plane = pcm_plane) noexcept {
     double power = 0;
     for (const auto g : gains) power += g * g;
     const double scale = 1 / std::sqrt(power);
     std::array<double, Channels> out{};
-    for (unsigned i = 0; i < N; ++i) out[pcm_plane(i)] = gains[i] * scale;
+    for (unsigned i = 0; i < N; ++i) out[plane(i)] = gains[i] * scale;
     return out;
 }
 
