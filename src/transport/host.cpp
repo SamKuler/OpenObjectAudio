@@ -204,7 +204,11 @@ struct ooa_transport_receiver {
     }
 
     bool fill(ooa::iec::Bytes& input, std::size_t length) {
-        const auto available = candidate().size() - checked;
+        // A pause preamble can be part way through a carrier frame.
+        // Stamped input still has to be consumed in complete frames.
+        const auto stride = capture.stride;
+        length = (checked + length + stride - 1) / stride * stride;
+        const auto available = candidate().size();
         if (available >= length) return true;
         if (input.empty()) return false;
         const auto extra = input.first(std::min(input.size(), length - available));
@@ -290,9 +294,12 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             state = State::finished;
             return OOA_TRANSPORT_END;
         }
-        if (!header.period_bytes && fill(input, std::max(8u, capture.stride))) {
+        if (!header.period_bytes && fill(input, 8)) {
             const auto lanes = reader.pending() ? 0u : reader.channels;
-            if (const auto failure = header.parse(candidate().subspan(checked, 8), lanes); !failure.empty()) {
+            auto failure = header.parse(candidate().subspan(checked, 8), lanes);
+            if (failure.empty() && checked && !reader.pending() && !header.pause)
+                failure = "misaligned audio after DTS pause";
+            if (!failure.empty()) {
                 if (!sync) return reject(failure, offset + checked);
                 restart();
                 continue;
@@ -311,25 +318,33 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
                 continue;
             }
         }
-        if (!complete) {
-            if (!draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
-            if (!sync) {
-                if (candidate().size() == checked) return reject("truncated DTS-UHD sequence", offset);
-                return reject(header.period_bytes ? "truncated IEC period" : "truncated IEC preamble", offset + checked);
-            }
-            restart();
-            continue;
-        }
         if (header.pause) {
-            if (!header.valid_pause(period)) {
-                if (!sync) return reject("invalid DTS pause sequence", offset);
+            const auto length = header.pause_length(period, checked == 0, draining || boundary);
+            if (!length) return OOA_TRANSPORT_NEED_INPUT;
+            if (!*length) {
+                if (!sync) return reject("invalid DTS pause sequence", offset + checked);
                 restart();
                 continue;
             }
-            if (!pause_frames) gap_hint = ooa::iec::word(period, 8);
-            pause_frames += 3;
-            advance(period.size());
+            if (!pause_frames && !checked) gap_hint = ooa::iec::word(period, 8);
+            // Keep the origin aligned for resynchronisation. While no AU
+            // is pending, checked is the pause prefix in this carrier frame.
+            const auto stride = 2u * reader.channels;
+            checked += *length;
+            pause_frames += checked / stride;
+            advance(checked - checked % stride);
+            checked %= stride;
             header = {};
+            continue;
+        }
+        if (!complete) {
+            if (!draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
+            if (!sync) {
+                if (candidate().size() == checked)
+                    return reject(reader.pending() ? "truncated DTS-UHD sequence" : "misaligned DTS pause", offset);
+                return reject(header.period_bytes ? "truncated IEC period" : "truncated IEC preamble", offset + checked);
+            }
+            restart();
             continue;
         }
         checked += period.size();

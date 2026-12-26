@@ -546,6 +546,10 @@ static void timed_delivery(void) {
     CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
     CHECK(api.receive_dts(h, wire + used, period, &out.sync.unit) == OOA_TRANSPORT_OK);
     CHECK(api.receive_dts_timed(h, wire + used, &block, &out) == OOA_TRANSPORT_INVALID_STATE);
+    /* A bad reserved word is conclusive before any optional stuffing. */
+    const uint8_t bad_pause[] = {0x72,0xf8,0x1f,0x4e,3,0,32,0,73,0,1,0};
+    CHECK(api.receive_dts(h, bad_pause, sizeof(bad_pause), &out.sync.unit) == OOA_TRANSPORT_REJECTED);
+    CHECK(out.sync.unit.byte_offset == period);
     api.destroy_receiver(h);
     api.destroy(sender);
 }
@@ -818,8 +822,30 @@ static void sync_uhd(const uint8_t* wire) {
     CHECK(api.receive_dts_sync(h, NULL, 0, &out) == OOA_TRANSPORT_REJECTED && out.unit.error);
     CHECK(api.receive_dts_sync(h, wire, 1, &out) == OOA_TRANSPORT_INVALID_STATE);
     CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+    /* An eight-lane pause ends after one carrier frame. Split both the
+       stuffing and the following Pa/Pb, keeping the prediction live. */
+    const uint8_t pause[16] = {0x72,0xf8,0x1f,0x4e,3,0,32,0,73};
+    CHECK(api.receive_dts_sync(h, wire, uhd_au_bytes, &out) == OOA_TRANSPORT_OK);
+    for (unsigned i = 0; i < sizeof(pause); ++i)
+        CHECK(api.receive_dts_sync(h, pause + i, 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+    const uint8_t* next = wire + uhd_au_bytes;
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(api.receive_dts_sync(h, next + i, 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.receive_dts_sync(h, next + 4, uhd_au_bytes - 4, &out) == OOA_TRANSPORT_OK);
+    CHECK(out.unit.consumed_bytes == uhd_au_bytes - 4 && out.unit.first_carrier_frame == 4097);
+    CHECK(out.unit.pause_carrier_frames == 1 && out.unit.first_gap_samples == 73);
+    CHECK(!out.discarded_bytes && !out.segment_index && out.unit.byte_offset == uhd_au_bytes + sizeof(pause));
+    CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
     CHECK(api.receive_dts(h, wire, uhd_au_bytes, &out.unit) == OOA_TRANSPORT_OK);
     CHECK(api.receive_dts_sync(h, wire, 1, &out) == OOA_TRANSPORT_INVALID_STATE);
+    /* The corrupt second pause starts on the second stereo pair of
+       carrier frame 1. Report its Pa, not the start of that frame. */
+    uint8_t bad[48] = {0};
+    memcpy(bad, pause, 12);
+    memcpy(bad + 20, pause, 12);
+    bad[30] = 1;
+    CHECK(api.receive_dts(h, bad, sizeof(bad), &out.unit) == OOA_TRANSPORT_REJECTED);
+    CHECK(out.unit.byte_offset == uhd_au_bytes + 20);
     api.destroy_receiver(h);
 }
 

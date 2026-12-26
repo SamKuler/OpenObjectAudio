@@ -8,20 +8,28 @@
 
 namespace ooa::iec {
 
+static constexpr unsigned pair_bytes = 4; // One IEC 60958 stereo frame.
+static constexpr unsigned pause_bytes = 12; // Eight-byte preamble, Pd = 32 bits.
+static constexpr unsigned kodi_pause_bytes = 3 * 8 * 2; // Three eight-channel carrier frames.
+
+static bool has_sync(Bytes data) noexcept {
+    return word(data, 0) == 0xf872 && word(data, 2) == 0x4e1f;
+}
+
 static bool chunk_marker(Bytes wire) {
     return !word(wire, 10) && !word(wire, 12) && !word(wire, 14) && word(wire, 16) == 0xfefe;
 }
 
 std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noexcept {
-    if (word(preamble, 0) != 0xf872 || word(preamble, 2) != 0x4e1f) return "invalid IEC sync";
+    if (!has_sync(preamble)) return "invalid IEC sync";
     const auto pc = word(preamble, 4);
     pd = word(preamble, 6);
-    // Group pauses on physical frame boundaries. The preceding AU
-    // establishes the number of IEC 60958 pairs per carrier frame.
     pause = pc == 3;
     if (pause) {
         if (!pause_channels || pd != 32) return "unexpected DTS pause burst";
-        period_bytes = 3 * pause_channels * 2;
+        // A pause can extend by less than one further record. Eight
+        // lanes also allow a single Kodi pause over three carrier frames.
+        period_bytes = pause_channels == 8 ? kodi_pause_bytes : 2 * pause_bytes - pair_bytes;
         return {};
     }
     const auto code = (pc >> 8) & 7;
@@ -33,17 +41,20 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noe
     return {};
 }
 
-bool DtsIvHeader::valid_pause(Bytes period) noexcept {
-    // IEC 61937-5 §5.3.4 recommends three IEC 60958 frames (12 bytes).
-    // Eight lanes carry four such bursts or one zero-padded Kodi burst
-    // in three carrier frames. Each pause can have its own gap hint.
-    if (word(period, 10)) return false;
-    auto rest = period.subspan(12);
-    if (std::ranges::all_of(rest, [](auto b) { return b == 0; })) return true;
-    for (; !rest.empty(); rest = rest.subspan(12)) {
-        if (!std::ranges::equal(period.first<8>(), rest.first<8>()) || word(rest, 10)) return false;
+std::optional<std::size_t> DtsIvHeader::pause_length(Bytes wire, bool aligned, bool at_end) const noexcept {
+    if (wire.size() >= pause_bytes && word(wire, 10)) return 0;
+    if (wire.size() < period_bytes && !at_end) return std::nullopt;
+    if (wire.size() < pause_bytes) return 0;
+
+    // IEC 61937-5 §5.3.4. Each interval is measured in stereo pairs.
+    // Only the train as a whole must span complete carrier frames.
+    std::size_t n = pause_bytes;
+    while (n + pair_bytes <= wire.size() && !has_sync(wire.subspan(n))) {
+        if (word(wire, n) || word(wire, n + 2)) return 0;
+        n += pair_bytes;
     }
-    return true;
+    if (aligned && n == kodi_pause_bytes) return n;
+    return n < 2 * pause_bytes ? n : 0;
 }
 
 bool DtsIvHeader::nonzero_padding(Bytes wire, unsigned used) {

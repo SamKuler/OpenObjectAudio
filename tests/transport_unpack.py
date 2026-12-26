@@ -158,6 +158,38 @@ class TypeIV(unittest.TestCase):
                     self.receive(first + gap[:-1], reject=True)
                     self.receive(first + gap[:-1] + b'X' + second, reject=True)
 
+    def test_intermediate_pause_is_pair_aligned(self):
+        samples = pair()
+        a, b = (reference([au], 16384, 4, 2, False)[0] for au in samples)
+        pulse = pack('<6H', 0xf872, 0x4e1f, 3, 32, 73, 0)
+        gap = pulse + bytes(8) + pulse
+        data, (_, row, tail) = self.receive(a + gap + b + gap, stdin=True)
+        self.assertEqual(data, b''.join(samples))
+        self.assertEqual((row['first_carrier_frame'], row['pause_carrier_frames']), (4098, 2))
+        self.assertEqual(tail, dict(type='trailing_pause', pause_carrier_frames=2, first_gap_samples=73))
+        # The next audio AU and the final clock must still be carrier-aligned.
+        self.receive(a + gap[:20] + b, reject=True)
+        self.receive(a + gap[:20], reject=True)
+
+    def test_exact_pause_boundaries(self):
+        # Use as many complete 12-byte IEC pauses as fit, then finish on
+        # a carrier frame. The last gap has no following Pa to mark its end.
+        samples = pair()
+        pulse = pack('<6H', 0xf872, 0x4e1f, 3, 32, 73, 0)
+        for lanes, frames in ((2, 4), (2, 5), (8, 1), (8, 2)):
+            with self.subTest(lanes=lanes, frames=frames):
+                first, second = (reference([au], 2048 * lanes, 4, 2, False)[0] for au in samples)
+                n, padding = divmod(frames * 2 * lanes, len(pulse))
+                gap = pulse * n + bytes(padding)
+                data, (_, row, tail) = self.receive(first + gap + second + gap, stdin=True)
+                self.assertEqual(data, b''.join(samples))
+                self.assertEqual((row['byte_offset'], row['first_carrier_frame'], row['pause_carrier_frames']),
+                                 (len(first + gap), 4096 + frames, frames))
+                self.assertEqual(tail, dict(type='trailing_pause', pause_carrier_frames=frames, first_gap_samples=73))
+                self.receive(first + gap[:-1], reject=True)
+                self.receive(first + gap[:-1] + b'X' + second, reject=True)
+                self.receive(first[:2048 * lanes] + gap + first[2048 * lanes:], reject=True)
+
     @unittest.skipUnless(os.name == 'posix', 'POSIX broken pipe')
     def test_closed_report_pipe(self):
         dst = self.dest / 'interrupted.dts'

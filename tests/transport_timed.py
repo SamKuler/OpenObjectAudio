@@ -123,6 +123,37 @@ class TimedCapture(unittest.TestCase):
                    stamped(SYNC, 0, mapping='fefe', lanes=8, bursts=8),
                    stamped(SYNC, 2 * N + 3, 1, skipped=len(gap + b), mapping='fefe', lanes=8, bursts=8))
 
+    def test_pause_spacing_inside_eight_lane_frame(self):
+        # One IEC 60958 frame occupies four bytes, one carrier frame sixteen.
+        # Pa for an intermediate pause may fall on any stereo pair.
+        a, b = (reference([au], 16384, 4, 2, True)[0] for au in (SYNC, PRED))
+        for spans in ((5, 3), (3, 4, 5), (5,) + (4,) * 37 + (3,)):
+            gap = b''.join(pause(73 if i == 0 else 0) + bytes((n-3)*4) for i, n in enumerate(spans))
+            frames = len(gap) // 16
+            chunks = [(N + i, gap[16*i:16*i+16]) for i in range(frames)]
+            with self.subTest(spans=spans):
+                self.check([(0, a), *chunks, (N + frames, b + gap)],
+                           stamped(SYNC, 0, mapping='fefe', lanes=8),
+                           stamped(PRED, N + frames, mapping='fefe', lanes=8, pauses=frames, hint=73),
+                           tail=dict(type='trailing_pause', pause_carrier_frames=frames, first_gap_samples=73))
+
+    def test_partial_pause_groups_and_missing_preamble(self):
+        # A gap may end with a zero remainder shorter than an IEC pause.
+        # A whole missing pause loses history and orphans the prediction.
+        for lanes in (2, 8):
+            with self.subTest(lanes=lanes):
+                stride = lanes * 2
+                a, b = (reference([au], 2048 * lanes, 4, 2, True)[0] for au in (SYNC, PRED))
+                gap = pause(73) + bytes(4)
+                frames = len(gap) // stride
+                malformed = pause(73) + bytes(12 if lanes == 2 else 20)
+                recovery = 3 * N + frames + len(malformed) // stride
+                chunks = [(0, a + gap), (N + frames, b[:stride]),
+                          (N + frames + 1, b[stride:] + malformed + b + a)]
+                self.check(chunks, stamped(SYNC, 0, mapping='fefe', lanes=lanes),
+                           stamped(PRED, N + frames, mapping='fefe', lanes=lanes, pauses=frames, hint=73),
+                           stamped(SYNC, recovery, 1, mapping='fefe', lanes=lanes, skipped=len(malformed + b)))
+
     def test_pbr_switch_and_loss(self):
         # The first XLL header starts in AU 1 and is due at AU 3.
         # A pause preserves it, losing AU 2 invalidates it. After that
