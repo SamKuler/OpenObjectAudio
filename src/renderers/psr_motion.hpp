@@ -61,19 +61,37 @@ class Motion {
             const PointRadius radial{0, 0, key.radius, key.radius_aux};
 #ifdef OOA_PSR_PAIRED
             if (key.height > 0 && key.height < 360 && std::abs(key.elevation) < 90) {
-                // Try a neighbour on a continuous path or skip one interleaved sample.
+                // Take consecutive neighbours on a continuous path, or
+                // skip a single interleaved sample to form a pair.
+                const auto eligible = [&](const Key& other) {
+                    if (std::abs(other.elevation) == 90 || other == key) return false;
+                    const auto turn = std::remainder(other.azimuth - key.azimuth, 360.);
+                    return std::abs(turn) + std::abs(key.elevation - other.elevation) <= cell_degrees / 8. &&
+                           !find(other);
+                };
+                const auto solve = [&]<class T>(T, const auto&... neighbours) -> const PsrExtentPower& {
+                    const auto group = psr_extent_lanes(layout, T{key.azimuth, neighbours.azimuth...},
+                                                        T{key.elevation, neighbours.elevation...}, key.arc,
+                                                        spread, radial, scratch);
+                    unsigned i = 1;
+                    (remember(neighbours, group[i++]), ...);
+                    return remember(key, group[0]);
+                };
                 for (unsigned i = 1; i <= 2; ++i) {
                     const auto other = lookahead(i);
                     if (!other) break;
-                    if (std::abs(other->elevation) == 90 || *other == key) continue;
-                    const auto turn = std::remainder(other->azimuth - key.azimuth, 360.);
-                    if (std::abs(turn) + std::abs(key.elevation - other->elevation) > cell_degrees / 8. ||
-                        find(*other)) continue;
-                    const auto pair = psr_extent_pair(layout, Pair{key.azimuth, other->azimuth},
-                                                     Pair{key.elevation, other->elevation}, key.arc,
-                                                     spread, radial, scratch);
-                    remember(*other, pair[1]);
-                    return remember(key, pair[0]);
+                    if (!eligible(*other)) continue;
+#ifdef OOA_PSR_QUAD
+                    if (i == 1) {
+                        const auto third = lookahead(2);
+                        if (third && eligible(*third) && *third != *other) {
+                            const auto fourth = lookahead(3);
+                            if (fourth && eligible(*fourth) && *fourth != *third && *fourth != *other)
+                                return solve(Quad{}, *other, *third, *fourth);
+                        }
+                    }
+#endif
+                    return solve(Pair{}, *other);
                 }
             }
 #endif
@@ -135,10 +153,17 @@ class Motion {
             // Only the worker-thread renderer enters this synchronous loop.
             // Contiguous slices keep ray hints local and write disjoint powers.
             const std::size_t slices = std::min({workers.size(), lanes(), std::size_t(path.count / slice_size)});
+            unsigned step = 2;
+#ifdef OOA_PSR_QUAD
+            // Align the slice boundaries to groups of four when doing so
+            // leaves the longest slice unchanged.
+            const auto longest_pairs = (path.count / 2 + slices - 1) / slices;
+            if (path.count % 4 == 0 && longest_pairs % 2 == 0) step = 4;
+#endif
             auto run = [&](std::size_t i) noexcept {
                 auto& cache = workers[i];
                 // Split between sample pairs. Only the final slice can have a scalar tail.
-                const auto boundary = [&](std::size_t k) { return 2 * ((path.count / 2) * k / slices); };
+                const auto boundary = [&](std::size_t k) { return step * ((path.count / step) * k / slices); };
                 const auto first = boundary(i);
                 const auto end = (i + 1 == slices) ? path.count : boundary(i + 1);
                 for (auto j = first; j < end; ++j) {

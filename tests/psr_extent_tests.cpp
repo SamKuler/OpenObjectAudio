@@ -272,7 +272,7 @@ void ray_motion(Layout layout) {
 template<PsrLayout layout>
 void paired_folds(const auto& equator, const auto& hull) {
     using namespace ooa::detail::psr;
-    PairedSum<layout> paired;
+    LaneSum<layout> paired;
     Accumulator first, second;
     RayHint hint{};
     const auto compare = [&](Vector a, Vector b) {
@@ -311,24 +311,34 @@ void paired_folds(const auto& equator, const auto& hull) {
     }
 }
 
-void paired_motion(Layout layout) {
+void grouped_motion(Layout layout) {
     using namespace ooa::detail::psr;
     ExtentScratch scratch;
-    // Two nearby centres can send individual bearings to opposite
+    // Nearby centres can send individual bearings to opposite
     // hemispheres or across different faces. The equator uses only
     // one grid, and a near-pole latitude can round to unit sine.
-    const auto compare = [&](Pair az, Pair el, double width, double height) {
-        const ooa::PointSpread spread{0, 2, width, height};
-        const ooa::PointRadius radius{0, 2, .75, 2.};
+    const auto compare = [&]<class T>(T az, T el, double width, double height) {
+        const ooa::PointSpread spread{0, lanes<T>, width, height};
+        const ooa::PointRadius radius{0, lanes<T>, .75, 2.};
         for (const bool cap : {false, true}) {
-            const auto pair = ooa::detail::psr_extent_pair(layout, az, el, cap, spread, radius, scratch);
-            for (unsigned i = 0; i < 2; ++i) {
+            const auto group = ooa::detail::psr_extent_lanes(layout, az, el, cap, spread, radius, scratch);
+            for (unsigned i = 0; i < group.size(); ++i) {
                 const auto scalar = ooa::detail::psr_extent_power(layout, az[i], el[i], cap, spread, radius);
-                if (scalar.power != pair[i].power || scalar.scale_radius != pair[i].scale_radius)
-                    throw std::runtime_error("paired PSR changed individual powers");
+                if (scalar.power != group[i].power || scalar.scale_radius != group[i].scale_radius)
+                    throw std::runtime_error("grouped PSR changed individual powers");
             }
         }
     };
+#ifdef OOA_PSR_QUAD
+    // The first two centres stay level while the remaining centres
+    // cross the equator. Only a common latitude can reuse a half-grid.
+    const Quad wrap{179.9, 179.95, -180., -179.95};
+    compare(wrap, Quad{}, 354, 354);
+    compare(wrap, Quad{0., 0., .25, -.25}, 354, 354);
+    compare(wrap, Quad{0., 0., 0., .25}, 354, 354);
+    compare(Quad{29.9, 30., 30.1, 30.2}, Quad{44.8, 44.9, 45., 45.1}, 149., 89.);
+    compare(wrap, Quad{89.9, 89.95, 89.99, 89.9999999}, 360, 354);
+#endif
     // Alternate scalar tails and paired interior runs at the same latitude.
     // Moving off the equator must repopulate both cap orientations.
     for (const bool cap : {false, true}) {
@@ -342,7 +352,7 @@ void paired_motion(Layout layout) {
                         throw std::runtime_error("scalar tail after paired longitude grid");
                     continue;
                 }
-                const auto pair = ooa::detail::psr_extent_pair(layout, az, broadcast<Pair>(elevation), cap, spread, {}, scratch);
+                const auto pair = ooa::detail::psr_extent_lanes(layout, az, broadcast<Pair>(elevation), cap, spread, {}, scratch);
                 for (unsigned i = 0; i < 2; ++i)
                     if (pair[i].power != ooa::detail::psr_extent_power(layout, az[i], elevation, cap, spread, {}).power)
                         throw std::runtime_error("paired longitude grid changed scalar powers");
@@ -406,7 +416,7 @@ void upper_motion(const auto& hull, const auto& speakers) {
     Accumulator full, moving;
 #ifdef OOA_PSR_PAIRED
     auto paired = [] {
-        if constexpr (std::is_same_v<decltype(layout), PsrLayout>) return PairedSum<layout>{};
+        if constexpr (std::is_same_v<decltype(layout), PsrLayout>) return LaneSum<layout>{};
         else return Folded51Sum{};
     }();
     Accumulator second;
@@ -453,10 +463,10 @@ int main() {
         paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5);
         paired_folds<PsrLayout::surround_7_1>(equator7, virtual7);
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7);
-        paired_motion(std::nullopt);
-        paired_motion(PsrLayout::surround_5_1_4);
-        paired_motion(PsrLayout::surround_7_1);
-        paired_motion(PsrLayout::surround_7_1_4);
+        grouped_motion(std::nullopt);
+        grouped_motion(PsrLayout::surround_5_1_4);
+        grouped_motion(PsrLayout::surround_7_1);
+        grouped_motion(PsrLayout::surround_7_1_4);
 #endif
         virtual_sides(PsrLayout::surround_5_1_4, equator5, virtual5, folds5);
         virtual_sides(PsrLayout::surround_7_1_4, equator7, virtual7, folds7);

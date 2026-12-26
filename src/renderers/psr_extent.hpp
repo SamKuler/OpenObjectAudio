@@ -20,7 +20,8 @@ inline constexpr unsigned ring_degrees = 60;
 template<class T>
 inline T broadcast(double value) noexcept {
     if constexpr (std::is_same_v<T, double>) return value;
-    else return T{value, value};
+    else if constexpr (lanes<T> == 2) return T{value, value};
+    else return T{value, value, value, value};
 }
 
 template<class T, class Visit>
@@ -102,10 +103,15 @@ struct CapGrid {
     }
 
 #ifdef OOA_PSR_PAIRED
-    static Basis<Pair> basis(Pair az, Pair el) noexcept {
-        const auto a = basis(az[0], el[0]), b = basis(az[1], el[1]);
-        return {pack(a.p, b.p), pack(a.east, b.east), pack(a.north, b.north),
-                pack(a.rotated, b.rotated), pack(a.tangent, b.tangent)};
+    template<class T>
+    static Basis<T> basis(T az, T el) noexcept {
+        const auto zip = [](auto... b) {
+            return Basis<T>{pack<T>(b.p...), pack<T>(b.east...), pack<T>(b.north...),
+                            pack<T>(b.rotated...), pack<T>(b.tangent...)};
+        };
+        return [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return zip(basis(az[I], el[I])...);
+        }(std::make_index_sequence<lanes<T>>{});
     }
 #endif
 
@@ -118,9 +124,10 @@ struct CapGrid {
     }
 
 #ifdef OOA_PSR_PAIRED
-    static Pair coordinate(double x, double y, double z, Pair axis, Pair tangent, Pair normal) noexcept {
+    template<class T>
+    static T coordinate(double x, double y, double z, T axis, T tangent, T normal) noexcept {
 #ifdef FP_FAST_FMA
-        return __builtin_elementwise_fma(Pair(y), normal, __builtin_elementwise_fma(Pair(z), axis, x * tangent));
+        return __builtin_elementwise_fma(T(y), normal, __builtin_elementwise_fma(T(z), axis, x * tangent));
 #else
         return z * axis + x * tangent + y * normal;
 #endif
@@ -165,9 +172,9 @@ struct CapGrid {
         const T polar = p.z * p.z;
         hint = grid(east, north, 1 - polar, hint);
 #ifdef OOA_PSR_PAIRED
-        // At the equator neither centre needs the polar orientation.
-        // For a crossing, retain both lanes and their shared hint order.
-        if constexpr (std::is_same_v<T, Pair>)
+        // At the equator the polar orientation carries zero weight.
+        // For a crossing, retain all lanes and their shared hint order.
+        if constexpr (!std::is_same_v<T, double>)
             if (greatest(polar) == 0.) return hint;
 #endif
         return grid(rotated, tangent, polar, hint);
@@ -239,9 +246,9 @@ struct PowerSum {
             }
         }
 #ifdef OOA_PSR_PAIRED
-        if constexpr (Retry && std::is_same_v<T, Pair>) {
+        if constexpr (Retry && !std::is_same_v<T, double>) {
             // A seek can cross several faces. Test the first ray's bin
-            // against both lanes before falling back to scalar searches.
+            // against all lanes before falling back to scalar searches.
             auto next = hull.seed(p);
             if (add_face<Fold51, false>(hull, p, weight, &next)) {
                 *hint = next;
@@ -249,7 +256,7 @@ struct PowerSum {
             }
         }
 #endif
-        // A paired miss can leave one ray on the previous face.
+        // A miss can leave one ray on the previous face.
         // Let the scalar retry validate that face for the first ray.
         if constexpr (std::is_same_v<T, double>)
             hint->first = static_cast<std::uint8_t>(hull.triangles.size());
@@ -270,18 +277,22 @@ struct Accumulator : PowerSum<double> {
 };
 
 #ifdef OOA_PSR_PAIRED
-struct PairedAccumulator : PowerSum<Pair> {
-    // Accumulate each ray in order so the second inherits the first's
-    // hint and can use the scalar interior path on the newly reached face.
-    [[gnu::noinline]] void separate(std::optional<PsrLayout> layout, Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
-        auto first = lane(0), second = lane(1);
-        first.add(layout, {p.x[0], p.y[0], p.z[0]}, weight[0], hint);
-        second.add(layout, {p.x[1], p.y[1], p.z[1]}, weight[1], hint);
-        for (unsigned k = 0; k < power.size(); ++k) power[k] = Pair{first.power[k], second.power[k]};
-        total = Pair{first.total, second.total};
+template<class T>
+struct LaneAccumulator : PowerSum<T> {
+    using PowerSum<T>::power;
+    using PowerSum<T>::total;
+
+    // Preserve the scalar search and hint order when the rays straddle an edge.
+    [[gnu::noinline]] void separate(std::optional<PsrLayout> layout, Ray<T> p, T weight, RayHint* hint) noexcept {
+        for (unsigned i = 0; i < lanes<T>; ++i) {
+            auto sum = lane(i);
+            sum.add(layout, {p.x[i], p.y[i], p.z[i]}, weight[i], hint);
+            for (unsigned k = 0; k < power.size(); ++k) power[k][i] = sum.power[k];
+            total[i] = sum.total;
+        }
     }
 
-    Accumulator lane(int i) const noexcept {
+    Accumulator lane(unsigned i) const noexcept {
         Accumulator result;
         for (unsigned k = 0; k < power.size(); ++k) result.power[k] = power[k][i];
         result.total = total[i];
@@ -289,30 +300,32 @@ struct PairedAccumulator : PowerSum<Pair> {
     }
 };
 
-struct Folded51Sum : PairedAccumulator {
+template<class T = Pair>
+struct Folded51Sum : LaneAccumulator<T> {
     static constexpr std::optional<PsrLayout> layout = std::nullopt;
 
-    OOA_PSR_INLINE void add(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
+    OOA_PSR_INLINE void add(Ray<T> p, T weight, RayHint* hint) noexcept {
         p.z = magnitude(p.z);
-        if (!add_face<true>(hull51, p, weight, hint)) separate(layout, p, weight, hint);
+        if (!this->template add_face<true>(hull51, p, weight, hint)) this->separate(layout, p, weight, hint);
     }
 };
 
-template<PsrLayout Layout>
-struct PairedSum : PairedAccumulator {
+template<PsrLayout Layout, class T = Pair>
+struct LaneSum : LaneAccumulator<T> {
+    using PowerSum<T>::integrate;
     static constexpr auto layout = Layout;
 
     template<std::size_t N>
-    OOA_PSR_INLINE bool virtual_ring(const VirtualHull<N>& hull, const auto& folds, Ray<Pair> p, Pair weight,
+    OOA_PSR_INLINE bool virtual_ring(const VirtualHull<N>& hull, const auto& folds, Ray<T> p, T weight,
                                      RayHint* hint) noexcept {
         const auto project = [&](Vector r) {
 #ifdef FP_FAST_FMA
-            return __builtin_elementwise_fma(Pair(r.x), p.x, r.y * p.y);
+            return __builtin_elementwise_fma(T(r.x), p.x, r.y * p.y);
 #else
             return r.x * p.x + r.y * p.y;
 #endif
         };
-        Pair l, r;
+        T l, r;
         const auto hit = [&](unsigned index) {
             l = project(hull.arcs[index].left);
             r = project(hull.arcs[index].right);
@@ -325,7 +338,8 @@ struct PairedSum : PairedAccumulator {
         }
         p.z = magnitude(p.z);
         const auto side = p.z <= l + r + epsilon;
-        if (side[0] != side[1]) return false;
+        for (unsigned i = 1; i < lanes<T>; ++i)
+            if (side[i] != side[0]) return false;
         hint->second = hint->first;
         // Each arc fixes both the contributing speakers on its side
         // and the ordered list of diagonals on its polar sector.
@@ -344,21 +358,21 @@ struct PairedSum : PairedAccumulator {
         return true;
     }
 
-    OOA_PSR_INLINE void add(Ray<Pair> p, Pair weight, RayHint* hint) noexcept {
+    OOA_PSR_INLINE void add(Ray<T> p, T weight, RayHint* hint) noexcept {
         constexpr bool seven = Layout == PsrLayout::surround_7_1_4;
         if constexpr (Layout == PsrLayout::surround_7_1) {
             // The equatorial layout uses the virtual ring in both hemispheres.
             if (virtual_ring(virtual7, folds7, p, weight, hint)) return;
         } else if (least(p.z) > 0.) {
             if constexpr (seven) {
-                if (add_face(upper74, p, weight, hint)) return;
-            } else if (add_face(upper54, p, weight, hint)) return;
+                if (this->add_face(upper74, p, weight, hint)) return;
+            } else if (this->add_face(upper54, p, weight, hint)) return;
         } else if (greatest(p.z) <= 0.) {
             if constexpr (seven) {
                 if (virtual_ring(virtual7, folds7, p, weight, hint)) return;
             } else if (virtual_ring(virtual5, folds5, p, weight, hint)) return;
         }
-        separate(layout, p, weight, hint);
+        this->separate(layout, p, weight, hint);
     }
 };
 #endif
@@ -476,7 +490,14 @@ struct MeridianGrid {
     static Trig trig(T degrees) noexcept {
         const T a = degrees * std::numbers::pi / 180;
         if constexpr (std::is_same_v<T, double>) return {std::sin(a), std::cos(a)};
-        else return {T{std::sin(a[0]), std::sin(a[1])}, T{std::cos(a[0]), std::cos(a[1])}};
+        else {
+            Trig out{};
+            for (unsigned i = 0; i < lanes<T>; ++i) {
+                out.sine[i] = std::sin(a[i]);
+                out.cosine[i] = std::cos(a[i]);
+            }
+            return out;
+        }
     }
 
     MeridianGrid(T el, double height) noexcept {
@@ -517,29 +538,32 @@ inline void sweep_grid(T az, T el, PointSpread spread, double aperture, double f
 }
 
 #ifdef OOA_PSR_PAIRED
-template<class Sum>
-inline auto paired_power(Pair az, Pair el, bool arc_cap, PointSpread spread, ExtentScratch& scratch) noexcept {
+template<class Sum, class T>
+inline auto lane_power(T az, T el, bool arc_cap, PointSpread spread, ExtentScratch& scratch) noexcept {
     Sum sum, half;
     const double aperture = arc_cap ? spread.second : 0.;
     const double full = std::max(0., (aperture - 300) / 60);
-    // Both lanes see the same fixed longitudes at constant latitude.
+    // All lanes see the same fixed longitudes at constant latitude.
     // Share that half-grid with the scalar path, including at block ends.
-    const bool shared = spread.first > 330 && el[0] == el[1];
+    bool shared = spread.first > 330;
+    for (unsigned i = 1; i < lanes<T>; ++i) shared &= el[0] == el[i];
     const ExtentScratch::Key key{Sum::layout, el[0], spread.first, spread.second, arc_cap};
     const bool reuse = shared && scratch.key == key;
     sweep_grid(az, el, spread, aperture, full, scratch.resume(az[0], el[0]), reuse, sum, half,
                [](auto& dest) {
-                   return [&dest](Ray<Pair> p, Pair w, RayHint* cursor) { dest.add(p, w, cursor); };
+                   return [&dest](Ray<T> p, T w, RayHint* cursor) { dest.add(p, w, cursor); };
                });
     if (reuse) {
-        for (unsigned k = 0; k < half.power.size(); ++k) half.power[k] = broadcast<Pair>(scratch.half.power[k]);
-        half.total = broadcast<Pair>(scratch.half.total);
+        for (unsigned k = 0; k < half.power.size(); ++k) half.power[k] = broadcast<T>(scratch.half.power[k]);
+        half.total = broadcast<T>(scratch.half.total);
     } else if (shared) {
         scratch.key = key;
         scratch.half = half.lane(0);
     }
     finish(Sum::layout, sum, half, full, &scratch);
-    return std::array{sum.lane(0), sum.lane(1)};
+    std::array<Accumulator, lanes<T>> out;
+    for (unsigned i = 0; i < out.size(); ++i) out[i] = sum.lane(i);
+    return out;
 }
 #endif
 
@@ -640,21 +664,24 @@ inline PsrExtentPower radial_power(std::optional<PsrLayout> layout, PointRadius 
 }
 
 #ifdef OOA_PSR_PAIRED
-inline auto psr_extent_pair(std::optional<PsrLayout> layout, psr::Pair az, psr::Pair el, bool arc_cap, PointSpread spread,
+template<class T>
+inline auto psr_extent_lanes(std::optional<PsrLayout> layout, T az, T el, bool arc_cap, PointSpread spread,
                             PointRadius radial, psr::ExtentScratch& scratch) noexcept {
     using enum PsrLayout;
     const auto sums = [&] {
-        if (!layout) return psr::paired_power<psr::Folded51Sum>(az, el, arc_cap, spread, scratch);
+        if (!layout) return psr::lane_power<psr::Folded51Sum<T>>(az, el, arc_cap, spread, scratch);
         if (*layout == surround_7_1)
-            return psr::paired_power<psr::PairedSum<surround_7_1>>(az, el, arc_cap, spread, scratch);
+            return psr::lane_power<psr::LaneSum<surround_7_1, T>>(az, el, arc_cap, spread, scratch);
         if (*layout == surround_7_1_4)
-            return psr::paired_power<psr::PairedSum<surround_7_1_4>>(az, el, arc_cap, spread, scratch);
-        return psr::paired_power<psr::PairedSum<surround_5_1_4>>(az, el, arc_cap, spread, scratch);
+            return psr::lane_power<psr::LaneSum<surround_7_1_4, T>>(az, el, arc_cap, spread, scratch);
+        return psr::lane_power<psr::LaneSum<surround_5_1_4, T>>(az, el, arc_cap, spread, scratch);
     }();
     const auto lane = [&](unsigned i) {
         return radial_power(layout, radial, [&](auto& out, double directional) { out.integrate(sums[i], directional); });
     };
-    return std::array{lane(0), lane(1)};
+    std::array<PsrExtentPower, psr::lanes<T>> out;
+    for (unsigned i = 0; i < out.size(); ++i) out[i] = lane(i);
+    return out;
 }
 #endif
 

@@ -180,7 +180,7 @@ struct VirtualHull {
 #ifdef OOA_PSR_PAIRED
         // With the lanes occupied by different samples, address
         // the two direct speakers by index.
-        if constexpr (std::is_same_v<T, Pair>) {
+        if constexpr (!std::is_same_v<T, double>) {
             for (unsigned k = 0; k < N; ++k) {
                 if (active[i][k] && active[j][k]) gains[k] = first * folds[i][k] + second * folds[j][k];
                 else if (active[i][k]) gains[k] = first * folds[i][k];
@@ -239,7 +239,7 @@ struct VirtualHull {
             for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
         };
 #ifdef OOA_PSR_PAIRED
-        if constexpr (std::is_same_v<T, Pair>) {
+        if constexpr (!std::is_same_v<T, double>) {
             for (unsigned k = 0; k < edges.count; ++k) apply(diagonals[edges.indices[k]]);
         } else
 #endif
@@ -250,7 +250,7 @@ struct VirtualHull {
             const T contribution = cap[i] > epsilon ? cap[i] : T{};
             for (unsigned k = 0; k < N; ++k) {
 #ifdef OOA_PSR_PAIRED
-                if constexpr (std::is_same_v<T, Pair>) {
+                if constexpr (!std::is_same_v<T, double>) {
                     if (!active[i][k]) continue;
                 }
 #endif

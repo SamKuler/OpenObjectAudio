@@ -64,22 +64,35 @@ struct Ray {
 
 using Vector = Ray<double>;
 
+template<class T>
+inline constexpr unsigned lanes = sizeof(T) / sizeof(double);
+
 inline double positive(double value) noexcept { return std::max(0., value); }
 inline double minimum(double a, double b) noexcept { return std::min(a, b); }
 
-// Two nearby centres can share a face lookup when both rays stay in
+// Nearby centres can share a face lookup when all rays stay in
 // its strict interior. Each lane keeps its own power sum.
 #ifdef OOA_PSR_PAIRED
 #ifdef FP_FAST_FMA
 using Pair = double __attribute__((ext_vector_type(2)));
-inline double least(Pair v) noexcept { return __builtin_reduce_min(v); }
-inline double greatest(Pair v) noexcept { return __builtin_reduce_max(v); }
+// arm64 Clang lowers four doubles to two native vectors. The lanes
+// share one face lookup and keep independent full-precision sums.
+#define OOA_PSR_QUAD
+using Quad = double __attribute__((ext_vector_type(4)));
+template<class T>
+inline double least(T v) noexcept { return __builtin_reduce_min(v); }
+template<class T>
+inline double greatest(T v) noexcept { return __builtin_reduce_max(v); }
 #if __has_builtin(__builtin_elementwise_minnum) && __has_builtin(__builtin_elementwise_maxnum)
-inline Pair positive(Pair value) noexcept { return __builtin_elementwise_maxnum(Pair{}, value); }
-inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_minnum(a, b); }
+template<class T>
+inline T positive(T value) noexcept { return __builtin_elementwise_maxnum(T{}, value); }
+template<class T>
+inline T minimum(T a, T b) noexcept { return __builtin_elementwise_minnum(a, b); }
 #else
-inline Pair positive(Pair value) noexcept { return __builtin_elementwise_max(Pair{}, value); }
-inline Pair minimum(Pair a, Pair b) noexcept { return __builtin_elementwise_min(a, b); }
+template<class T>
+inline T positive(T value) noexcept { return __builtin_elementwise_max(T{}, value); }
+template<class T>
+inline T minimum(T a, T b) noexcept { return __builtin_elementwise_min(a, b); }
 #endif
 #else
 // GCC and Clang share these two-double operators on SSE2. As in the
@@ -90,10 +103,15 @@ inline Pair minimum(Pair a, Pair b) noexcept { return a < b ? a : b; }
 inline double least(Pair v) noexcept { return std::min(v[0], v[1]); }
 inline double greatest(Pair v) noexcept { return std::max(v[0], v[1]); }
 #endif
-inline Pair magnitude(Pair v) noexcept { return Pair{std::abs(v[0]), std::abs(v[1])}; }
+template<class T>
+inline T magnitude(T v) noexcept {
+    for (unsigned i = 0; i < lanes<T>; ++i) v[i] = std::abs(v[i]);
+    return v;
+}
 
-inline Ray<Pair> pack(Vector a, Vector b) noexcept {
-    return {Pair{a.x, b.x}, Pair{a.y, b.y}, Pair{a.z, b.z}};
+template<class T = Pair, class... Points>
+inline Ray<T> pack(Points... p) noexcept {
+    return {T{p.x...}, T{p.y...}, T{p.z...}};
 }
 #endif
 
@@ -175,7 +193,8 @@ inline bool inside(const std::array<double, 3>& g) noexcept {
 }
 
 #ifdef OOA_PSR_PAIRED
-inline bool inside(const std::array<Pair, 3>& g) noexcept {
+template<class T>
+inline bool inside(const std::array<T, 3>& g) noexcept {
     return least(minimum(minimum(g[0], g[1]), g[2])) > interior;
 }
 #endif
@@ -187,10 +206,11 @@ struct Hull {
     // Project the upper half of an octahedron onto a square. A bin
     // suggests one triangle or a pair of diagonal splits even after a
     // large jump. Only the exact solver can accept the proposed face.
-    static constexpr unsigned width = 24;
+    static constexpr unsigned width = 64;
     std::array<RayHint, width * width> seeds{};
 
-    RayHint seed(Ray<Pair> p) const noexcept {
+    template<class T>
+    RayHint seed(Ray<T> p) const noexcept {
         const double x = p.x[0], y = p.y[0], z = p.z[0];
         const double scale = .5 * width / (std::abs(x) + std::abs(y) + z);
         const auto bin = [&](double d) {
@@ -201,7 +221,9 @@ struct Hull {
 
     consteval void index_faces() {
         // Invert the projection at cell centres, using homogeneity of
-        // the solve to keep the direction in grid units.
+        // the solve to keep the direction in grid units. Short-circuit
+        // outside triangles to keep the larger table within constexpr limits.
+        const auto* faces = triangles.data();
         for (unsigned i = 0; i < width; ++i) {
             for (unsigned j = 0; j < width; ++j) {
                 const double x = i + j + 1. - width, y = static_cast<double>(i) - j;
@@ -209,9 +231,10 @@ struct Hull {
                 auto& slot = seeds[i * width + j];
                 slot = {Faces, Faces};
                 for (std::uint8_t index = 0; index < Faces; ++index) {
-                    const auto& tri = triangles[index];
-                    const auto g = tri.solve(p);
-                    if (g[0] < -epsilon || g[1] < -epsilon || g[2] < -epsilon) continue;
+                    const auto& tri = faces[index];
+                    const auto* rows = tri.inverse.data();
+                    if (dot(rows[0], p) < -epsilon || dot(rows[1], p) < -epsilon ||
+                        dot(rows[2], p) < -epsilon) continue;
                     if (slot.first == Faces) slot.first = index;
                     if (tri.sole_triangle || slot.first != index) {
                         slot.second = index;
