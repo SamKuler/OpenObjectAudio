@@ -259,8 +259,14 @@ struct VirtualHull {
         {
             for (const auto& edge : selection) apply(edge);
         }
+        // The vector caller requires z-l-r > interior on the polar face.
+        // A fan from each ring vertex gives that vertex a positive weight
+        // in at least one triangulation. Even the smallest summed weight
+        // exceeds 45*epsilon here. Scalar rays can still touch the rim.
         for (unsigned i = 0; i < N; ++i) {
-            const T contribution = cap[i] > epsilon ? cap[i] : T{};
+            T contribution = cap[i];
+            if constexpr (std::is_same_v<T, double>)
+                contribution = contribution > epsilon ? contribution : 0.;
             for (unsigned k = 0; k < N; ++k) {
 #ifdef OOA_PSR_PAIRED
                 if constexpr (!std::is_same_v<T, double>) {
