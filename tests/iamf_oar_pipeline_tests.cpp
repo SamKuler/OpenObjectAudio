@@ -322,6 +322,45 @@ void test_rates_render() {
     }
 }
 
+// IAMF layout 9 carries left and right ear signals. A zero-order scene
+// carries a single omnidirectional signal for both ears (OAR §4.2.2).
+void test_binaural_passthrough() {
+    for (const bool mono : {true, false}) {
+        auto bytes = ia_sequence_header();
+        append(bytes, lpcm_codec_config(1, frame));
+        append(bytes, mono ? ambisonics_element(20, 1, {0}, {0}) : channel_element(20, 1, {0}, 9, 1));
+        append(bytes, mix_presentation_obu(100, 48000, {{20, 31, -6 * 256, {}, {}}}, 32));
+        append(bytes, obu(temporal_delimiter, {}));
+        append(bytes, gain_block(32, {{frame, 1, 0, -12 * 256}}));
+        std::vector<std::int16_t> samples((mono ? 1 : 2) * frame);
+        samples.front() = samples.back() = 12345;
+        samples[mono ? 7 : 14] = 8192;
+        if (!mono) samples[201] = -16384;
+        append(bytes, lpcm_frame(0, samples, 3, 2));
+
+        std::vector<IamfElementInfo> elements;
+        const auto frames = decode(bytes, elements);
+        CHECK(frames.size() == 1 && elements.size() == 1);
+        CHECK(bool(frames.front().scene) == mono);
+        OarDiagnostic d;
+        for (unsigned mode : {0u, 1u, 2u}) {
+            elements.front().headphones_rendering_mode = mode;
+            auto ears = OarRenderer::create({OarTarget::binaural, 48000, frame}, elements, d, "oar-reverberant");
+            CHECK(ears && !ears->delay_samples() && !ears->tail_samples());
+            CHECK(ears->add_head_pose(0, {0, 0, 0, 1}) == OarStatus::ok);
+            const auto out = render_all(*ears, frames);
+            for (unsigned ear = 0; ear < 2; ++ear)
+                for (unsigned n = 0; n < frame; ++n) {
+                    const double gain = std::pow(10.0, (-6.0 - 12.0 * n / frame) / 20);
+                    const double source = n == 7 && (mono || !ear) ? 0.25 : n == 100 && !mono && ear ? -0.5 : 0;
+                    CHECK(std::abs(out[ear][n] - source * gain) < 1e-6);
+                }
+            std::vector<std::vector<float>> tail;
+            CHECK(ears->drain(tail) == OarStatus::ok && tail.size() == 2 && tail[0].empty() && tail[1].empty());
+        }
+    }
+}
+
 void test_stream_to_loudspeakers_and_ears() {
     std::vector<IamfElementInfo> elements;
     const auto frames = decode(stream({30, 30, -110, -110}), elements);
@@ -975,6 +1014,7 @@ void test_named_beds_route_with_gains() {
 
 int main() {
     try {
+        test_binaural_passthrough();
         test_stream_to_loudspeakers_and_ears();
         test_zero_ids_render();
         test_position_clock_steps_at_the_converted_sample();

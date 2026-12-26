@@ -77,3 +77,15 @@ diff --git a/code/src/iamf_dec/iamf_presentation.c b/code/src/iamf_dec/iamf_pres
        info("scalabel channels layer is %d", config->loudspeaker_layout);
        return config->loudspeaker_layout;
      }
+diff --git a/code/src/iamf_dec/iamf_layout.c b/code/src/iamf_dec/iamf_layout.c
+--- a/code/src/iamf_dec/iamf_layout.c
++++ b/code/src/iamf_dec/iamf_layout.c
+@@ -183,6 +183,8 @@
+         .lfe1 = def_lfe_none,
+         .lfe2 = def_lfe_none,
+         .layout = ck_iamf_loudspeaker_layout_binaural,
++        /* OpenObjectAudio: IAMF 3.6.1 orders the binaural pair L, R. */
++        .decoding_map = {0, 1},
+     },
+     {
+         .id = ck_iamf_layout_id_sound_system_e,

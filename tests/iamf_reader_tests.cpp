@@ -353,13 +353,14 @@ void test_named_beds() {
         for (const auto& f : result) {
             const auto& planes = element(f, 20).planes;
             CHECK(planes.size() == layout.coded.size());
-            if (layout.roles.empty()) {
-                CHECK(!f.scene && f.binding_error && f.binding_error->message.find("channel layout 9") != std::string::npos);
-                continue;
-            }
             for (std::size_t k = 0; k < planes.size(); ++k)
                 for (unsigned n = 0; n < frame; n += 7)
                     CHECK(planes[k].samples[n] == tone(unsigned(k), std::int64_t(f.unit) * frame + n) / 32768.0f);
+            if (layout.roles.empty()) {
+                CHECK(!f.scene && f.binding_error && f.binding_error->stage == IamfStage::binding &&
+                      f.binding_error->status == IamfStatus::unsupported && f.binding_error->element_id == 20);
+                continue;
+            }
             CHECK(f.scene && !f.binding_error);
             const auto& bed = std::get<DirectSpeakers>(f.scene->data().elements[0].content);
             CHECK(bed.layout.size() == layout.roles.size());
@@ -368,6 +369,24 @@ void test_named_beds() {
             CHECK(bed.iamf_gains.size() == 1 && bed.iamf_gains[0].size() == 1 &&
                   bed.iamf_gains[0][0].gain_db.shape == IamfCurveShape::step && bed.iamf_gains[0][0].gain_db.start == -6);
         }
+    }
+}
+
+// Two mono substreams can add up to two channels too. Neither that split
+// nor a binaural layer in a scalable stream represents a coupled ear pair.
+void test_binaural_layout_declarations() {
+    for (const auto& element : {channel_element(20, 1, {0, 1}, 9, 0),
+                                layered_channel_element(20, 1, {0, 1}, {{0, 1, 0}, {9, 1, 0}}),
+                                layered_channel_element(20, 1, {0, 1, 2, 3}, {{9, 1, 1}, {2, 3, 1}})}) {
+        auto bytes = ia_sequence_header();
+        append(bytes, lpcm_codec_config(1, frame));
+        const auto offset = bytes.size();
+        append(bytes, element);
+        append(bytes, mix_presentation_obu(100, 48000, {{20, 31, 0, {}, {}}}, 32));
+        IamfDescriptors descriptors;
+        IamfDiagnostic d;
+        CHECK(describe_iamf(bytes, true, descriptors, d) == IamfStatus::invalid_data);
+        CHECK(d.stage == IamfStage::obu && d.byte_offset == offset && d.element_id == 20);
     }
 }
 
@@ -1369,6 +1388,7 @@ int main() {
         test_parameter_times_and_scene_binding();
         test_parameter_clock_conversion();
         test_named_beds();
+        test_binaural_layout_declarations();
         test_expanded_layouts();
         test_substream_trims();
         test_ambisonics();

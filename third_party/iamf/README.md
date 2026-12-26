@@ -22,7 +22,7 @@ GIT_NO_LAZY_FETCH=1 git -c core.autocrlf=false -c core.eol=lf archive \
 | [observer.patch](observer.patch) | 为所选 mix presentation 提供渲染前的元素信号 |
 | [flac-bounds.patch](flac-bounds.patch) | 按回调缓冲区容量分批读取 FLAC |
 | [pending-frames.patch](pending-frames.patch) | 释放尚未收齐的时间单元及子流帧 |
-| [scalable-layers.patch](scalable-layers.patch) | 按布局分量选层并应用输出增益与重建增益 |
+| [scalable-layers.patch](scalable-layers.patch) | 按布局分量选层，应用输出增益与重建增益，按 L、R 顺序交付布局 9 的双耳信号 |
 | [aac-planar.patch](aac-planar.patch) | 直接接收浮点平面，补齐 7350 Hz 和 12000 Hz 两档采样率 |
 
 解码器启用 LPCM（`ipcm`）、Opus 与 FLAC，设置 `OOA_NATIVE_AAC=ON` 时另启用 AAC-LC。Opus 由 [libopus 1.5.2](https://opus-codec.org/) 的官方发布包构建（版本、来源与 SHA-256 记在 `pinned.json` 的 `dependencies.opus`，另见 Xiph 的 [SHA256SUMS](https://downloads.xiph.org/releases/opus/SHA256SUMS.txt)）：只构建静态库，不构建程序、测试与包配置文件，关闭 SIMD 内建函数，各机器运行同一份 C 代码。FLAC 由 [libFLAC 1.5.0](https://xiph.org/flac/) 的官方发布包构建（`dependencies.flac`，另见 Xiph 的 [SHA256SUMS](https://downloads.xiph.org/releases/flac/SHA256SUMS.txt)）：只构建 C 静态库，不带 Ogg、程序、测试、文档与包配置文件，单线程且不用汇编例程；libiamf 以 `CONFIG_FLAC_CODEC` 编译。

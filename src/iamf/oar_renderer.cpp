@@ -88,6 +88,16 @@ animation_type_t animation(IamfAnimation value) {
 // liboar's binaural renderer: the rate of its filters, their length per
 // profile, and the block lengths it accepts.
 constexpr std::uint32_t binaural_rate = 48000, binaural_min_block = 32, binaural_max_block = 16384;
+
+std::optional<OarDiagnostic> binaural_limits(std::uint32_t rate, std::uint32_t samples) {
+    // liboar's binaural renderer aborts the process on other block lengths.
+    if (samples < binaural_min_block || samples > binaural_max_block)
+        return OarDiagnostic{OarStatus::invalid_argument, {}, 0, "binaural rendering takes blocks of 32 to 16384 samples"};
+    if (rate != binaural_rate)
+        return OarDiagnostic{OarStatus::unsupported, {}, 0, "binaural rendering takes 48 kHz, the rate of its filters"};
+    return {};
+}
+
 std::uint32_t filter_length(std::uint32_t profile) {
     for (const auto& set : binaural_filter_sets())
         if (set.iamf_profile == profile) return set.length;
@@ -126,8 +136,17 @@ double value_at(const IamfSubblock& s, const IamfAnimatedValue& v, std::int64_t 
 
 } // namespace
 
-bool iamf_detail::oar_accepts_channel_layout(const IamfElementDescriptor& e) {
-    return channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout) != nullptr;
+std::optional<std::string> iamf_detail::oar_channel_refusal(const IamfElementDescriptor& e,
+                                                           const IamfCodecDescriptor& codec) {
+    if (e.loudspeaker_layout == binaural_layout) {
+        if (auto error = binaural_limits(*codec.sample_rate, codec.samples_per_frame)) return error->message;
+        return {};
+    }
+    if (channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout)) return {};
+    const auto layout = e.expanded_loudspeaker_layout
+                            ? "expanded loudspeaker layout " + std::to_string(*e.expanded_loudspeaker_layout)
+                            : "loudspeaker layout " + std::to_string(*e.loudspeaker_layout);
+    return "no OAR input for " + layout;
 }
 
 struct OarRenderer::State {
@@ -164,6 +183,7 @@ struct OarRenderer::State {
         diagnostic = {};
         destroy();
         groups.clear();
+        tail = 0;
         drained = broken = false;
         const auto target = layout(config.target);
         oar_config_t c{target.oar, config.block_samples, config.sample_rate};
@@ -182,6 +202,7 @@ struct OarRenderer::State {
                 groups[e.sub_mix] = gid;
             }
             oar_audio_element_config_t ec{};
+            bool filtered = true;
             if (e.type == IamfElementType::object_based) {
                 ec.type = ck_object_based;
                 ec.obc.num_objects = static_cast<int>(e.channels);
@@ -191,12 +212,23 @@ struct OarRenderer::State {
                 if ((order + 1) * (order + 1) != int(e.channels) || order > 4)
                     return fail(OarStatus::unsupported, "scene element channel count", 0, e.id);
                 ec.sbc.order = static_cast<oar_hoa_t>(order);
+                filtered = order != 0; // OAR §4.2.2 passes zero-order audio directly to both ears.
             } else {
-                const auto* in = iamf_detail::channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout);
-                if (!in) return fail(OarStatus::unsupported, "channel element layout", 0, e.id);
                 ec.type = ck_channel_based;
-                ec.cbc.layout = in->oar;
+                if (e.loudspeaker_layout == iamf_detail::binaural_layout) {
+                    if (config.target != OarTarget::binaural)
+                        return fail(OarStatus::unsupported, "binaural input requires a binaural target", 0, e.id);
+                    ec.cbc.layout = ck_oar_layout_binaural;
+                    filtered = false;
+                } else {
+                    const auto* in = iamf_detail::channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout);
+                    if (!in) return fail(OarStatus::unsupported, "channel element layout", 0, e.id);
+                    ec.cbc.layout = in->oar;
+                    filtered = e.headphones_rendering_mode != 0;
+                }
             }
+            if (config.target == OarTarget::binaural && filtered)
+                tail = std::max(tail, filter_length(e.binaural_filter_profile) - 1);
             ec.parameters.flags = def_parameter_set_flag_iamf_element_rendering_config;
             ec.parameters.element_rendering_config.headphones_rendering_mode =
                 static_cast<oar_headphones_rendering_mode_t>(e.headphones_rendering_mode);
@@ -429,11 +461,12 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
     if (!config.block_samples || !config.sample_rate || elements.empty() || state->channels.empty())
         return refuse(OarStatus::invalid_argument, "block length, sample rate and elements are required");
     const bool binaural = config.target == OarTarget::binaural;
-    // Checked here: liboar's binaural renderer aborts the process on other block lengths.
-    if (binaural && (config.block_samples < binaural_min_block || config.block_samples > binaural_max_block))
-        return refuse(OarStatus::invalid_argument, "binaural rendering takes blocks of 32 to 16384 samples");
-    if (binaural && config.sample_rate != binaural_rate)
-        return refuse(OarStatus::unsupported, "binaural rendering takes 48 kHz, the rate of its filters");
+    if (binaural) {
+        if (auto error = binaural_limits(config.sample_rate, config.block_samples)) {
+            diagnostic = std::move(*error);
+            return nullptr;
+        }
+    }
     if (binaural && config.position_unit_samples && config.position_unit_samples != config.block_samples)
         return refuse(OarStatus::unsupported, "binaural rendering updates positions once per block");
     if (config.position_unit_samples > config.block_samples)
@@ -453,8 +486,6 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
             return refuse(OarStatus::unsupported, "element sample rate differs from the renderer", e.id);
         if (e.type == IamfElementType::object_based && !e.position_parameter_id)
             return refuse(OarStatus::unsupported, "object element without a position parameter", e.id);
-        if (binaural && !(e.type == IamfElementType::channel_based && e.headphones_rendering_mode == 0))
-            state->tail = std::max(state->tail, filter_length(e.binaural_filter_profile) - 1);
     }
     state->choose_offset_ids();
     if (state->build() != OarStatus::ok) {

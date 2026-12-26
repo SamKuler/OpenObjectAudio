@@ -27,6 +27,7 @@ constexpr unsigned obu_audio_frame_id0 = 6; // 6..23 carry substream IDs 0..17.
 constexpr unsigned obu_audio_frame_id17 = 23;
 constexpr unsigned obu_sequence_header = 31;
 constexpr std::size_t obu_max_size = 2u << 20; // IAMF section 3.2: an OBU is at most 2 MB.
+constexpr unsigned binaural_layout = 9; // IAMF §3.6.1, already rendered left/right ears.
 constexpr std::uint32_t profile_advanced_2 = 5; // IAMF section 4: Simple 0 ... Advanced-2 5.
 
 inline bool audio_frame(unsigned type) { return type >= obu_audio_frame && type <= obu_audio_frame_id17; }
@@ -152,8 +153,8 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
 // drop the presentation; iamf_presentation_support() gives both answers.
 std::optional<IamfDiagnostic> presentation_precheck(const IamfDescriptors& descriptors, std::uint32_t id);
 
-// OAR's channel input mapping, also used for CLI catalogue queries.
-bool oar_accepts_channel_layout(const IamfElementDescriptor& element);
+// After reader configuration, is there an OAR target for this channel element?
+std::optional<std::string> oar_channel_refusal(const IamfElementDescriptor& element, const IamfCodecDescriptor& codec);
 
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload);
 std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload,

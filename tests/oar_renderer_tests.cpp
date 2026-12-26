@@ -8,6 +8,7 @@
 #include "ooa/oar_renderer.hpp"
 #include "../src/iamf_curve.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <iostream>
@@ -504,6 +505,54 @@ double band_level(const std::vector<float>& x, double low, double high) {
     return 10 * std::log10(e + 1e-30);
 }
 
+// Only the object's Direct filter contributes a tail. Changing the order
+// of the passthrough feeds must preserve the object's complete response.
+void test_binaural_mixed_tail() {
+    const auto object = object_info(1);
+    const auto reference = still(60, 0, impulse(block - 1));
+    auto source = renderer(OarTarget::binaural, object);
+    auto expected = render(*source, reference);
+    Planes reference_tail;
+    CHECK(source->drain(reference_tail) == OarStatus::ok && energy(reference_tail[0]) > 1e-6);
+    auto mixed = reference;
+    std::vector<IamfElementInfo> elements{object};
+    for (const bool mono : {true, false}) {
+        auto& info = elements.emplace_back();
+        info.id = mono ? 20 : 30;
+        info.type = mono ? IamfElementType::scene_based : IamfElementType::channel_based;
+        info.channels = mono ? 1 : 2;
+        if (!mono) info.loudspeaker_layout = 9;
+        info.sample_rate = rate;
+        info.samples_per_frame = block;
+        info.mix_gain_parameter_id = info.id + 40;
+        info.headphones_rendering_mode = 1;
+        auto& element = mixed.front().elements.emplace_back();
+        element.element_id = info.id;
+        element.mix_gain = reference.front().elements.front().mix_gain;
+        element.mix_gain.id = info.mix_gain_parameter_id;
+        for (unsigned c = 0; c < info.channels; ++c)
+            element.planes.push_back({iamf_signal_id(info.id, c), impulse(info.id + c)});
+    }
+    expected[0][20] += 1;
+    expected[1][20] += 1;
+    expected[0][30] += 1;
+    expected[1][31] += 1;
+    for (unsigned i = 0; i < elements.size(); ++i) {
+        OarDiagnostic d;
+        auto ears = OarRenderer::create({OarTarget::binaural, rate, block}, elements, d);
+        CHECK(ears && !ears->delay_samples() && ears->tail_samples() == 255);
+        const auto actual = render(*ears, mixed);
+        Planes tail;
+        CHECK(ears->drain(tail) == OarStatus::ok);
+        for (unsigned ear = 0; ear < 2; ++ear) {
+            for (unsigned n = 0; n < block; ++n) CHECK(std::abs(actual[ear][n] - expected[ear][n]) < 1e-6f);
+            CHECK(tail[ear].size() == 255);
+            for (unsigned n = 0; n < 255; ++n) CHECK(std::abs(tail[ear][n] - reference_tail[ear][n]) < 1e-6f);
+        }
+        std::rotate(elements.begin(), elements.begin() + 1, elements.end());
+    }
+}
+
 void test_binaural_cues_tail_and_reset() {
     for (std::uint32_t profile : {1u, 0u, 2u}) {
         auto r = renderer(OarTarget::binaural, object_info(profile));
@@ -723,6 +772,7 @@ int main() {
         test_output_gains_follow_their_sub_mix();
         test_refused_frame_leaves_no_trace();
         test_reset_and_drain();
+        test_binaural_mixed_tail();
         test_binaural_cues_tail_and_reset();
         test_binaural_moving_source_is_continuous();
         test_binaural_limits();

@@ -219,6 +219,10 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
             e.loudspeaker_layout = head >> 4;
             e.layer_layouts.push_back(head >> 4);
             e.channels += substreams + coupled;
+            // IAMF §3.6.1. Binaural L/R share a single coupled substream.
+            if (e.loudspeaker_layout == binaural_layout &&
+                (e.layers != 1 || count != 1 || substreams != 1 || coupled != 1))
+                return invalid("binaural layout requires one layer with one coupled substream");
             if (head & 0x08 && (!c.u8(ignored) || !c.skip(2))) return std::nullopt; // output_gain_flags, output_gain
             // expanded_loudspeaker_layout follows layout 15 in the first layer only.
             if (k > 0 || head >> 4 != 15) continue;

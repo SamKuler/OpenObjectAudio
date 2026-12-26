@@ -253,13 +253,11 @@ struct Catalogue {
             for (const auto &mix : sub.elements) {
                 // Reader configuration has already resolved the element IDs.
                 const auto &e = *std::ranges::find(descriptors.elements, mix.element_id, &IamfElementDescriptor::id);
-                if (e.type != IamfElementType::channel_based || iamf_detail::oar_accepts_channel_layout(e)) continue;
-                const auto layout = e.expanded_loudspeaker_layout
-                                        ? "expanded loudspeaker layout " + std::to_string(*e.expanded_loudspeaker_layout)
-                                        : "loudspeaker layout " + std::to_string(*e.loudspeaker_layout);
-                return IamfDiagnostic{IamfStage::binding, IamfStatus::unsupported,
-                                      placement.file_offset(descriptors.descriptor_bytes), e.id, 0,
-                                      "no OAR input for " + layout};
+                if (e.type != IamfElementType::channel_based) continue;
+                const auto &codec = *std::ranges::find(descriptors.codecs, e.codec_config_id, &IamfCodecDescriptor::id);
+                if (auto reason = iamf_detail::oar_channel_refusal(e, codec))
+                    return IamfDiagnostic{IamfStage::binding, IamfStatus::unsupported,
+                                          placement.file_offset(descriptors.descriptor_bytes), e.id, 0, *reason};
             }
         }
         return std::nullopt;
