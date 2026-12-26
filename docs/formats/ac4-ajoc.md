@@ -62,7 +62,7 @@ Full 的下混输入支持纯动态对象、声道床或 ISF，也支持床或 I
 
 ## 自适应 Core
 
-ABI 1.73 从第一段 OAMD 取得下混时间表和属性，交付 1–16 路全频动态对象与可选 LFE。参见 [Part 2 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44) 和 [§6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)。Core 校验上混控制头后按音频载荷边界跳过上混数据。上混的矩阵、去相关器和第二段属性由 Full 验证。自适应 Core 只交付纯动态全频对象与可选 LFE。下混含床或 ISF 时，该入口返回 `OOA_UNSUPPORTED`。旧入口 `ac4-ajoc-core` 继续接收静态 5.0 和 5.1。
+ABI 1.73 从第一段 OAMD 取得下混时间表和属性，交付 1–16 路全频动态对象与可选 LFE。参见 [Part 2 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44) 和 [§6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)。Core 校验上混控制头后按音频载荷边界跳过上混数据。上混的矩阵、去相关器和第二段属性由 Full 验证。默认接收动态全频对象与可选 LFE。含床或 ISF 的下混需显式请求[信号身份](#信号身份)。旧入口 `ac4-ajoc-core` 继续接收静态 5.0 和 5.1。
 
 | 全频下混 | 文件工具 | C 创建标志 | Python |
 | --- | --- | --- | --- |
@@ -73,6 +73,24 @@ ABI 1.73 从第一段 OAMD 取得下混时间表和属性，交付 1–16 路全
 
 Core 和 Full 从同一帧时刻开始，按 [§4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 与 [§§4.8.7–8](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=53) 经过 QMF 分析、合成及采样率转换。Core 将全频轨直接送到合成滤波器，旁通混合矩阵与去相关器。帧率索引 0–13 直接可用，和 Full 一样预读 1–3 个 AU，段尾反复排空至 `OOA_END`。文件摘要的 `profile` 为 `ac4_ajoc_adaptive_core`，`stage` 为 `ajoc_core_qmf` 或 `resampled_ajoc_core_qmf`，`downmix_order` 为 `qin`。`objects` 和 `channels` 是实际交付数，`object_count` 仍指目录声明的 Full 信号数。
 
+## 信号身份
+
+ABI 1.109 可按每个输出块的 `slots` 区分声床、ISF、动态对象和独立 LFE。向[宿主读取器](../HOST_API.md#ac-4-的对象信号和更新)传入 `OOA_AC4_AJOC_BIND_SLOTS`，或在 Python 中选择 `bind_slots=True`。
+
+| 读取方式 | 身份与时序来源 | 全频信号顺序 |
+| --- | --- | --- |
+| 自适应 Core | 下混分配、第一段 OAMD | 下混轨序，四路起显式选 Qin |
+| 干声、干湿声或自适应 Full | 上混分配、第二段 OAMD | 重构矩阵的行顺序 |
+
+每段可声明一组声床或 ISF，后接零个或多个动态对象。两段的分配相互独立。例如下混传输五路床信号，上混重构五个动态对象，二者路数相同，渲染方式不同。分布床、无法确定顺序的分配及超过 17 路全频输出的配置仍受限。
+
+```sh
+ooa streams decode ac4-ajoc-adaptive-core-qin input.ac4 downmix.f32le --assignment declared
+ooa streams decode ac4-ajoc-adaptive input.ac4 full.f32le --assignment declared
+```
+
+文件保留对象增益处理前的交错 PCM。`--assignment declared` 在 JSON 中按导出时间写入 `slot_ranges`。每段用 `first_frame` 和 `frames` 表示起点和长度，按实际 PCM 次序列出 `slots`。床用 `speaker` 和从零开始的 `instance`（零省略），ISF 用 `format`、`ring` 和从一开始的 `number`，动态对象用从零开始的 `ordinal`。编辑后相邻同身份区间合并，空白编辑保留间隔。默认 `--assignment dynamic` 沿用动态对象模式。静态 Core 输出 5.0 或 5.1 声道 PCM。
+
 ## 干声矩阵和内嵌 OAMD
 
 [矩阵解码](../../src/ac4/ajoc_matrix.cpp)对每个 QMF 时隙、每个子带计算各路全频复数输入与当前干声矩阵行的乘积之和。对象行按码流顺序保留，非活动行的目标系数为零。稀疏模式中省略的输入列也以零为目标。
@@ -82,7 +100,7 @@ Core 和 Full 从同一帧时刻开始，按 [§4.8.3.9](https://www.etsi.org/de
 - 每帧可传 0、1 或 2 个参数点。起始时隙必须落在当前帧内，两个点按起始时隙严格递增。渐变长度 1–64 个时隙，可以跨越多个访问单元。零点帧沿用上次曲线及对应的对象活动状态。OOA 按 [§6.3.6.4.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=176) 文字定义，将 `start_pos` 计为第一步。长度为 `L` 时，第 `k` 个参与时隙的进度为 `k/L`，其中 `k=1…L`。新的参数点从前一槽实际值重新起算。该约定明确了伪码 17 中先输出再修改增量所产生的首槽歧义。
 - [解码器](../../src/ac4/asf_decoder.cpp)继续读取 `ajoc_dmx_de_data`，按表 82 定界对白系数，再解析显式或继承的时序与 `oamd_dyndata_single`。支持 `b_dyn_objects_only=1` 的动态点对象，位置、增益、优先级、差分和复用沿用 [AC-4 OAMD](ac4-oamd.md) 的逐对象规则。属性独立性取自音频子流的 `b_audio_ndot`。每次更新的 `sample_offset` 等于起始偏移加 32 倍的 `block_offset_factor`。
 
-宿主按 `object_updates` 获取活动状态、增益和位置等属性，文件导出只写 PCM。对象重构的范围为静态或自适应下混、内嵌 OAMD 和动态全频对象，可选独立 LFE。动态对象可使用[逐对象位置精化](ac4-oamd.md#扩展精度位置)和[分区控制](ac4-oamd.md#扬声器分区)。独立 OAMD 子流提供组时序，动态属性由音频子流交付。Full 只将下混的床和 ISF 信号用于矩阵重构，第一段对象增益留给 Core。上混端只支持动态全频对象，MP4 的[表 E.15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=238)也按上混类型校验。床或 ISF 的扬声器渲染和下混的 `ajoc_bed_info` 扩展仍待支持。A-SPX、响度与对白增益处理、商业编码器对照另行验证。
+宿主按 `object_updates` 获取活动状态、增益和位置等属性，文件导出只写 PCM。动态对象可使用[逐对象位置精化](ac4-oamd.md#扩展精度位置)和[分区控制](ac4-oamd.md#扬声器分区)。独立 OAMD 子流提供组时序，动态属性由音频子流交付。Full 只将下混的床和 ISF 信号用于矩阵重构，第一段对象增益留给 Core。MP4 的[表 E.15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=238)按上混类型校验。床与 ISF 可按[扬声器布局](ac4-scene.md)渲染。A-SPX、响度与对白增益处理、商业编码器对照另行验证。
 
 ## 湿声矩阵与去相关
 
@@ -98,7 +116,7 @@ Core 和 Full 从同一帧时刻开始，按 [§4.8.3.9](https://www.etsi.org/de
 
 ## LFE 信号顺序
 
-仅含全频对象时，`channel_mode` 为 `OOA_AC4_OBJECT_SIGNALS`。带 LFE 的对象输出使用 `OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，文件摘要提供 `lfe_signal_index=0`。依据 [Part 2 §5.7.2 和伪码 15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=80)，LFE 经过同样的 QMF 分析与合成，以单位增益旁通矩阵和去相关器。伪码 15 按上混分配中的 L、R、C 床声道数量确定 LFE 序号。纯动态对象分配下这个数量为 0，LFE 占据第 0 路，动态对象从第 1 路开始。
+仅含全频对象时，`channel_mode` 为 `OOA_AC4_OBJECT_SIGNALS`。带 LFE 的对象输出使用 `OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，文件摘要提供 `lfe_signal_index=0`。依据 [Part 2 §5.7.2 和伪码 15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=80)，LFE 经过同样的 QMF 分析与合成，以单位增益旁通矩阵和去相关器。伪码 15 按上混分配中的 L、R、C 床声道数量确定 LFE 序号。导出时按 §6.2.3.4 的 OAMD 顺序将独立 LFE 统一置于第 0 路，PCM、身份和更新采用同一编号。
 
 [Part 2 §6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127) 的上混矩阵和对白增强参数只计全频信号。内嵌 OAMD 则包含 LFE 的活动状态、增益与优先级。宿主按时间应用该路的活动状态和增益并送往 LFE 输出，坐标只用于动态对象。
 

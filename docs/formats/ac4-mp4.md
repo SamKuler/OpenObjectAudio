@@ -31,6 +31,7 @@ ooa streams inspect ac4-toc movie.mp4 --coded-stream 1
 ```sh
 ooa streams inspect ac4-toc movie.mp4 --coded-stream 1
 ooa streams decode ac4-ajoc-adaptive movie.mp4 audio.f32le --coded-stream 1 --presentation-id 33 --timeline movie
+ooa streams decode ac4-objects movie.mp4 signals.f32le --coded-stream 1 --assignment declared --timeline movie
 ```
 
 `--coded-stream` 选择 MP4 轨，`--presentation-id` 或 `--presentation` 再选择轨内节目。详细检查的第一行报告 `dsi_version`。DSI v0 使用帧内 TOC 序号。DSI v1 的 `dsi_presentations` 为声明总数，`dsi_programs` 按容器顺序列出已识别条目，保留跳过未知版本后的原始 `index`。有唯一且相符的映射时，`toc_index` 指向首个样本的 `programs`。该映射只表示目录一致，实际解码能力取决于所选模式和载荷。
@@ -41,7 +42,19 @@ ooa streams decode ac4-ajoc-adaptive movie.mp4 audio.f32le --coded-stream 1 --pr
 
 高帧率主辅混音中，一个 MP4 样本对应一个传输 AU。两组共用一个分片数，按每 2 或 4 个样本组装一个编码帧。切换按传输 AU 定位，电影编辑从混音后的 PCM 取样。[混音回归](../../tests/ac4_associated_mix.py)在普通 MP4 和非零 `tfdt` 的分片 MP4 上核对四片输入的末帧剪辑，取出切换点前后各 10 个采样点，并检查 DSI 与 TOC 的分片数冲突。
 
-版本 1 单组单子流的解码还会校验 [DSI 采样率倍频与声道组](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236)。声道呈现的 `dsi_presentation_ch_mode` 须与 TOC 的声道模式一致。同为七个主声道的布局还要区分后方、前宽和顶部扬声器。模式 0–10 按表 A.27 和附录 E.10.3 对照呈现、子流的全频组掩码。E.10.3 的计算省略 LFE 组，含 LFE 的模式以声道模式确定低频通道。组内有多条子流时，`ac4_substream_group_dsi` 的每一项按声明次序与 TOC 中的同位子流对照采样率倍频、`b_ajoc` 及下混和上混数量。按[§6.3.3.1.27 伪代码 25](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=171)和[附录 E.10.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=232)，含对象的呈现要求 `b_presentation_channel_coded=0`，与子流数无关。直接对象子流还须标为仅含动态对象，床或 ISF 标志置位即视为不一致。详见[目录回归](../../tests/ac4_mp4.py)、[时钟与裁剪回归](../../tests/ac4_hfr_movie.py)和[多子流直接对象回归](../../tests/ac4_direct_substreams_mp4.py)。
+版本 1 单组单子流的解码还会校验 [DSI 采样率倍频与声道组](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236)。声道呈现的 `dsi_presentation_ch_mode` 须与 TOC 的声道模式一致。同为七个主声道的布局还要区分后方、前宽和顶部扬声器。模式 0–10 按表 A.27 和附录 E.10.3 对照呈现、子流的全频组掩码。E.10.3 的计算省略 LFE 组，含 LFE 的模式以声道模式确定低频通道。组内有多条子流时，`ac4_substream_group_dsi` 的每一项按声明次序与 TOC 中的同位子流对照采样率倍频和 `b_ajoc`。A-JOC 另核对下混与上混数量。按[§6.3.3.1.27 伪代码 25](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=171)和[附录 E.10.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=232)，含对象的呈现要求 `b_presentation_channel_coded=0`，与子流数无关。详见[目录回归](../../tests/ac4_mp4.py)、[时钟与裁剪回归](../../tests/ac4_hfr_movie.py)和[多子流直接对象回归](../../tests/ac4_direct_substreams_mp4.py)。
+
+### 直接对象的子流声明
+
+直接对象绑定范围为单个本地组，组内可有多条音频子流。DSI v1 的[表 E.15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=238)按组内声明次序描述各条子流。直接编码要求 `b_ajoc=0`，动态标志与 TOC 的 `b_dynamic_objects` 相符。动态子流的床和 ISF 标志都须为 0。启用 [`--assignment declared`](ac4.md#直接编码的床与-isf) 时，解码器还逐项核对静态子流的类别，续接子流与起始子流使用相同的类别标志。
+
+| TOC 中的子流 | `b_substream_contains_bed_objects` | `b_substream_contains_dynamic_objects` | `b_substream_contains_ISF_objects` |
+| --- | ---: | ---: | ---: |
+| 动态对象，含可选的独立 LFE | 0 | 1 | 0 |
+| 床起始或续接 | 1 | 0 | 0 |
+| ISF 起始或续接 | 0 | 0 | 1 |
+
+具体信号数、床掩码和 ISF 配置来自样本 TOC。物理载荷可以换序，DSI 对照仍按声明位置进行。类别冲突返回 `AC-4 substream coding disagrees with dac4`。目录中的 `toc_index` 只报告呈现匹配。完整的静态分配校验请使用 `decode` 和 `--assignment declared`。
 
 ## 按电影时间轴导出
 
@@ -62,9 +75,11 @@ ooa streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timel
 
 `frames` 是每声道输出点数，含静音和重复段。`access_units` 统计有 PCM 入选的源编码帧数，每个编码帧只计一次。`movie` 另报告 `decoded_access_units` 总解码数和 `empty_edit_frames` 空编辑点数。[测试](../../tests/ac4_movie_cli.py)逐字节核对单声道、立体声、5.1 与 7.1 的电影输出。
 
+启用 `--assignment declared` 时，JSON 的 `slot_ranges` 按输出 PCM 帧编号列出 `first_frame`、`frames` 和交错顺序的 `slots`。各路以 `kind` 区分床（`speaker` 和缺省为 0 的 `instance`）、ISF（`format`、`ring`、`number`）和动态点（`ordinal`）。相邻且身份完全相同的区间合并，床实例变化时另起区间。空编辑写入静音并留出身份区间的空隙。[直接对象测试](../../tests/ac4_objects_cli.py)逐字节核对跨帧选取、空编辑和重复片段，并检查同宽床更换实例后的区间边界。
+
 [直接对象 QMF](ac4.md#直接对象的-qmf-时钟)、自适应 Core 和 Full 都在 QMF 处理和重采样后执行电影时间轴编辑。[Core 验证](../../tests/ac4_adaptive_core.py)按下混信号宽度检查跨帧片段、重复片段和静音。
 
-[自适应 A-JOC 测试](../../tests/ac4_adaptive.py)按 [Part 2 附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236) 写入下混和上混全频计数，单独编码的 LFE 另计。逐帧绑定依据音频帧的 TOC。测试在普通和分片 MP4 上对照索引 3、11、13，检查大于 32 位的分片起点、跨帧重复剪辑和空编辑。直接编码的多组对象计数仍待验证。
+[自适应 A-JOC 测试](../../tests/ac4_adaptive.py)按 [Part 2 附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=236) 写入下混和上混全频计数，单独编码的 LFE 另计。逐帧绑定依据音频帧的 TOC。测试在普通和分片 MP4 上对照索引 3、11、13，检查大于 32 位的分片起点、跨帧重复剪辑和空编辑。
 
 [A-JOC](ac4-ajoc.md#qmf-时钟与边界)按原始输入顺序重构信号，在重采样后按电影时钟取样。一个编码帧对应一个交付块，包括末尾排空的所有区间。`--preroll` 按编码帧数量跳过输出，保留重叠、矩阵、去相关和滤波历史。[干湿声测试](../../tests/ac4_ajoc_wet_cli.py)覆盖索引 3、8、11 的非零分片起点、跨越末帧的区间、空编辑和重复选取。
 

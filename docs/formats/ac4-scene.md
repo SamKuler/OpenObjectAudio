@@ -1,6 +1,6 @@
-# AC-4 动态对象的扬声器渲染
+# AC-4 声床、ISF 与动态对象的扬声器渲染
 
-[`ooa.ac4_scene.render_objects`](../../python/ooa/ac4_scene.py) 把已绑定的 AC-4 房间点对象送入 libooa 的 Cartesian 场景渲染器。Python 负责划分时间区间和衔接对象状态，C++ 负责声像计算、扬声器增益插值与 PCM 混合。此路径在宿主工作线程上分配内存，适用于离线处理和预渲染。
+[`ooa.ac4_scene.render_objects`](../../python/ooa/ac4_scene.py) 将绑定了 OAMD 的直接编码信号或 A-JOC 信号混合到扬声器布局。声床按角色路由，ISF 使用带符号的矩阵系数，动态点对象按房间坐标定位。Python 负责划分时间区间和衔接对象状态，C++ 负责声像计算、扬声器增益插值与 PCM 混合。此路径在宿主工作线程上分配内存，适用于离线处理和预渲染。
 
 ## 使用
 
@@ -16,6 +16,14 @@
 | [自适应 A-JOC](ac4-ajoc.md#自适应下混) 重构对象 | 1.72 | `ac4_ajoc_adaptive` | `library.ac4_reader(ajoc="adaptive")` |
 | [自适应 Core](ac4-ajoc.md#自适应-core) 下混对象 | 1.73 | `ac4_ajoc_adaptive_core` | `library.ac4_reader(ajoc="adaptive_core", qin_order=True)` |
 
+ABI 1.109 起，以下读取器可交付[信号槽位](../PYTHON.md#ac-4-信号槽位)。默认 `bind_slots=False` 沿用动态点对象和可选独立 LFE 的输出范围。
+
+| 来源 | 附加能力 | 读取器 |
+| --- | --- | --- |
+| 直接编码，按子流声明顺序 | `ac4_direct_slots` | `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)`。含独立 LFE 时再加 `direct_lfe=True` |
+| 自适应 A-JOC Core，下混输入 | `ac4_ajoc_slots` | `library.ac4_reader(ajoc="adaptive_core", qin_order=True, bind_slots=True)`。四路及以上全频输入须显式选用 Qin 顺序 |
+| A-JOC Full，上混重构行 | `ac4_ajoc_slots` | `library.ac4_reader(ajoc="wet", bind_slots=True)`。`ajoc` 也可选 `"objects"` 或 `"adaptive"` |
+
 下例计算一段 A-JOC 同步帧文件在 5.1.4 布局上各路的峰值。
 
 ```python
@@ -25,7 +33,7 @@ from ooa.ac4_scene import render_objects
 
 def peaks(library, path):
     result = [0.0] * 10
-    with library.ac4_reader(ajoc="objects") as reader:
+    with library.ac4_reader(ajoc="objects", bind_slots=True) as reader:
         blocks = reader.decode(ooa.read_chunks(path))
         for audio in render_objects(library, blocks, layout="5.1.4"):
             for i, plane in enumerate(audio.planes):
@@ -35,9 +43,17 @@ def peaks(library, path):
 
 每个输入编码帧对应一个 `RenderedBlock`，保留每路起点和样本数。输出为自有的 float32 平面，渲染延迟和尾长均为零。解码器本身的预读由[直接对象的重采样](ac4.md#输出时钟)或[共用的 QMF 处理](ac4-ajoc.md#qmf-时钟与边界)决定。提前停止迭代时，可调用生成器的 `close()` 释放渲染器。
 
-可选布局为 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`5.1.6`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1`、`9.1.2`、`9.1.4` 和 `9.1.6`。输出顺序沿用对应的 [场景渲染器](../PYTHON.md)。例如 5.1.4 依次为左、右、中、LFE、左环绕、右环绕、左前上、右前上、左后上、右后上。动态点对象只送到全频扬声器。`block.lfe_first` 为真时，第 0 路随增益和活动状态更新，只送到 LFE 平面。立体声布局舍弃这一路。A-JOC 与[直接对象的独立 LFE](ac4.md#直接对象的独立-lfe)走同一条路径。直接对象的 LFE 更新不带坐标，全频对象从第 1 路起按声明顺序取位置。
+动态点对象和声床可选 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`5.1.6`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1`、`9.1.2`、`9.1.4` 和 `9.1.6`。输出顺序沿用对应的[场景渲染器](../PYTHON.md)。例如 5.1.4 依次为左、右、中、LFE、左环绕、右环绕、左前上、右前上、左后上、右后上。动态点对象只送到全频扬声器。`block.lfe_first` 为真时，第 0 路随增益和活动状态更新，只送到 LFE 平面。立体声布局舍弃这一路。A-JOC 与[直接对象的独立 LFE](ac4.md#直接对象的独立-lfe)走同一条路径。
 
 [直接对象测试](../../tests/ac4_direct_lfe.py)在 2.0、5.1 与 7.1.4 上逐样本核对一路 −6 dB 的 LFE 和分处前墙左右两角的两个对象。LFE 平面为第 0 路乘其增益，左右平面随对象互换，其余扬声器静音。全频平面与省去 LFE 的对照流逐值相同。5.1 的节目切换测试在播放另一节目期间将原节目 LFE 增益从 −6 dB 渐变到 0 dB。切回时已过 512 个采样点，`render_playback` 继续余下的渐变，输出与单独渲染该节目逐值相同。
+
+## 声床与 ISF 路由
+
+`render_objects` 和 `render_playback` 按 `block.slots` 区分静态信号和动态点。渲染静态槽位（含槽位表中的独立 LFE）需要 `oamd_render`。原生入口 [`ac4_slot_gains`](../../src/api/native.cpp) 接收完整槽位表，返回指定静态信号在各扬声器上的单位增益向量。声床折叠只考虑同一 `bed_instance` 的角色。例如折叠到 5.1 时，同一声床的环绕与后环绕各乘 1/√2。若两对信号分属不同声床，则环绕保持单位增益，后环绕乘 1/√2。
+
+ISF 另需 `isf` 能力，按格式、环和环内序号取 [TS 103 190-2 附录 A.2.1 矩阵](../../src/renderers/oamd_isf.cpp)的一行。与输出标签精确匹配的布局有 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2` 和 `7.1.4`。其中 `5.1.2` 和 `7.1.2` 的高度扬声器位于侧上方。矩阵的 LFE 输出为零。缺少匹配矩阵时（如 `5.1.2-top-front`、`9.1.6`），渲染器在输出该段首块前抛出 `ooa.Error`（`unsupported`），即使同块还含动态点。
+
+静态信号的目标向量为 `T = gain × 单位增益向量`，停用时为零。`sample_offset`、`ramp_samples` 与动态点共用[逐样本过渡](#样本时钟与打断)。负系数使用反相的源 PCM 和正幅度包络，同一路的负系数共用一份反相样本，保留大于 1 的系数和相消关系。以下坐标、锚定、分区、吸附、发散和宽度只作用于动态点。
 
 ## 坐标与增益
 
@@ -78,7 +94,7 @@ z′ = (1 − t) × z + t × (z × height_ratio + origin_z)
 
 ## 扬声器分区与吸附
 
-用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_zones=True)` 或 `library.ac4_reader(ajoc="adaptive", bind_zones=True)` 保留[分区属性](ac4-oamd.md#扬声器分区)。C 宿主可用 `ac4_point_gains` 单独计算目标向量。该入口随 ASF 提供，支持上述十一种具名布局。Python 的整段 PCM 渲染还需要场景渲染器。
+用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_zones=True)` 或 `library.ac4_reader(ajoc="adaptive", bind_zones=True)` 保留[分区属性](ac4-oamd.md#扬声器分区)。C 宿主可用 `ac4_point_gains` 单独计算目标向量。该入口随 ASF 提供，支持上述十四种扬声器布局。Python 的整段 PCM 渲染还需要场景渲染器。
 
 分区按 [TS 103 190-2 V1.3.1 附录 A.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=215)划分。立体声对所有区域码都保留 L、R。其余布局先按下表筛选，再由 `elevation=False` 排除全部高度扬声器。
 
@@ -131,9 +147,9 @@ G(n) = (1 − u(n)) A + u(n) T
 
 A-JOC Full 解码器已按[矩阵插值规则](ac4-ajoc.md#干声矩阵和内嵌-oamd)在 QMF 时隙内重构信号。此处的 `ramp_samples` 仅控制对象位置与增益在扬声器之间的过渡，单位是输出采样点。
 
-渲染分两步。支持分区的库使用 `ac4_point_gains` 计算单点目标向量，有发散时使用 `ac4_divergence_gains`，有宽度时用 `ac4_width_gains`，有屏幕锚定时用 `ac4_anchor_gains`。旧库在独立时间线上以 `adm_cartesian="allocentric"` 渲染单位样本，取得无约束点的目标向量。随后，场景渲染器按扬声器标签路由，用 DirectSpeakers 增益渐变把 AC-4 对象 PCM 混入输出。每个对象的历史仅含两个增益向量及其起止时刻。连续打断保持同样的状态规模。
+动态点的渲染分两步。支持分区的库使用 `ac4_point_gains` 计算单点目标向量，有发散时使用 `ac4_divergence_gains`，有宽度时用 `ac4_width_gains`，有屏幕锚定时用 `ac4_anchor_gains`。旧库在独立时间线上以 `adm_cartesian="allocentric"` 渲染单位样本，取得无约束点的目标向量。随后，场景渲染器按扬声器标签路由，用 DirectSpeakers 增益渐变把 AC-4 对象 PCM 混入输出。每个对象的历史仅含两个增益向量及其起止时刻。连续打断保持同样的状态规模。
 
-一次迭代使用采样时刻连续、epoch、采样率和对象数固定的已绑定块。纯信号块或时间线中断触发 `ValueError`。每次开始迭代和序号 0 的拼接点都从静音起步，首条更新前保留静音时长。普通独立帧以及序号 1020 回绕到 1 时延续历史。
+一次迭代使用采样时刻连续、epoch、采样率、信号数和 `channel_mode` 固定的已绑定块。纯信号块、时间线中断或连续片段内的节目 ID、槽位变化触发 `ValueError`。迭代开始和 `sequence_counter == 0` 的拼接点重新建立静态路由，从静音起步，首条更新前保留静音时长。普通独立帧以及序号 1020 回绕到 1 时延续历史。
 
 ### 对象更新对齐
 
@@ -158,12 +174,16 @@ with library.ac4_reader(ajoc="adaptive") as reader:
 
 ## 证据与范围
 
-[自写同步帧测试](../../tests/ac4_scene.py)从编码频谱和独立 OAMD 子流开始，在十一种布局上逐平面、逐样本核对角点、等功率分配和对象电平。30000/1001 fps 的不等长 AU 覆盖跨帧渐变、连续打断、停用和中途开始时的静音前缀。120 fps 的 40 个 AU 连续切换 280 个位置，每次指定 2048 点渐变，使用独立的三轴等功率公式和逐点递推核对 5.1.4 的十路 PCM。
+[自写同步帧测试](../../tests/ac4_scene.py)从编码频谱和独立 OAMD 子流开始，在十四种布局上逐平面、逐样本核对角点定位、等功率分配和动态点电平。30000/1001 fps 的不等长 AU 覆盖跨帧渐变、连续打断、停用和中途开始时的静音前缀。120 fps 的 40 个 AU 连续切换 280 个位置，每次指定 2048 点渐变，使用独立的三轴等功率公式和逐点递推核对 5.1.4 的十路 PCM。
 
 [A-JOC 宿主测试](../../tests/ac4_ajoc_host.py)在启用场景渲染的构建中将 17 个重构信号送入 5.1.4。第 0 个对象以 −6 dB 送至左前上，第 16 个以单位增益送至右环绕，中间 15 个对象停用。测试逐样本检查这两路的增益及其余八路的静音。
 
 [自适应测试](../../tests/ac4_adaptive.py)从 16 路全频输入和 LFE 重构 18 个信号，分别检查 5.1.4 左前上方的干湿声、右后方的纯湿声和低频输出。首帧继承下混时序，后两帧沿用上混属性，逐点核对增益和其余端口的静音。
 
-[发散测试](../../tests/ac4_divergence.py)覆盖居中、近墙限幅、吸附解除、分区、时间复用和上下混状态独立性。[分区测试](../../tests/ac4_zones.py)覆盖十一种布局、屏幕与环绕分配、等距吸附、单路静音边界和跨 AU 打断。另以同一组自适应 A-JOC 输入区分下混和上混的区域码，核对直接 LFE 通路。
+[发散测试](../../tests/ac4_divergence.py)覆盖居中、近墙限幅、吸附解除、分区、时间复用和上下混状态独立性。[分区测试](../../tests/ac4_zones.py)覆盖十四种布局、屏幕与环绕分配、等距吸附、单路静音边界和跨 AU 打断。另以同一组自适应 A-JOC 输入区分下混和上混的区域码，核对直接 LFE 通路。
 
-本路径接收[已绑定的动态对象](../PYTHON.md)以及 A-JOC 的独立 LFE。静态 A-JOC 核心下混属于声道 PCM。对象优先级仅供宿主读取。床与 ISF、双耳输出、对白增强、响度归一化和 DRC 均在此路径范围之外。房间映射与过渡曲线是 OOA 自有约定，商业渲染器等价性仍待独立参考验证。
+[混合场景测试](../../tests/ac4_scene.py)在 5.1 核对同床与跨床折叠，在 5.1.4 核对直接编码的点、床、LFE 交错排列和空更新帧，以及 A-JOC Full 的 17 路全频信号与独立 LFE。自适应 Core 另测等宽拼接时的路由重建和 QMF 预读。
+
+ISF 的逐样本对照使用 SR3100 到立体声，覆盖跨子流直接编码和 A-JOC 的 `adaptive_core`、`wet`、`adaptive`。测试在自写码流的解码块中插入单位脉冲，核对左声道 M2 系数大于 1、M3 系数为负、`−2M1 + M2 + M3` 相消和 512 点过渡，绝对误差限为 `2e-7`。[C 宿主测试](../../tests/ac4_host.c)另查 SR3100 到 5.1 的指定矩阵系数和 LFE 零列。
+
+`ajoc="core"` 返回静态下混声道 PCM。对象优先级仅供宿主读取。双耳输出、对白增强、响度归一化和 DRC 在此路径范围之外。房间映射与过渡曲线是 OOA 自有约定，商业渲染器等价性仍待独立参考验证。

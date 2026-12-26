@@ -178,7 +178,7 @@ EMDF 子流按 [Part 1 表 18](https://www.etsi.org/deliver/etsi_ts/103100_10319
 
 - 声道子流的 `channel_mode` 是 [Part 1 表 88](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=77) 或 [Part 2 表 56](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=160) 的 `ch_mode`。`channel_count` 为编码宽度，`original_channel_count` 按后环绕、中置和顶部存在标志折算原始宽度。例如 7.1.4 编码中的后环绕和两路顶部若标记为静音，原始宽度为 8。
 - 对象子流的 `object_count` 按 [Part 2 §6.3.2.8–10](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=161) 读取。直接编码按表 60 计数，码字 5–7 保留。A-JOC 的 `object_count` 对应完整模式，`ajoc_downmix_count` 对应核心下混，两者均计入显式 `b_lfe`。`lfe` 只反映该标志。床或 ISF 的分配描述可以跨子流，单个描述的扬声器数与当前子流的信号数有别。
-- 直接编码子流的 `dynamic_objects` 表示 `b_dynamic_objects`。呈现的 `independent` 和组的 `oamd_independent` 分别记录呈现与 OAMD 子流的独立解码标志。
+- 直接编码子流的 `dynamic_objects` 表示 `b_dynamic_objects`。C++ 目录的 [`Ac4Audio::direct_assignment`](../../include/ooa/ac4_probe.hpp) 保留床掩码、ISF 配置或续接类型。用 [`--assignment declared`](#直接编码的床与-isf) 查看解码后各路信号的身份。呈现的 `independent` 和组的 `oamd_independent` 分别记录呈现与 OAMD 子流的独立解码标志。
 
 目录检查限制每帧最多 65,536 项描述与索引引用，拒绝越界索引、矛盾的共享组帧率、互相冲突的子流类型及超出子流的音频长度。版本 2 要求每个组都能从引用它的呈现确定帧率。语言标签、OAMD 扩展和保留数据按语法定界。
 
@@ -206,22 +206,39 @@ ooa streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 文件工具的 `ac4_direct_objects_asf` 输出按采样点交错的 float32 小端对象信号。`channels` 和 `objects` 都表示每个采样点的信号数。第 `t` 个采样点的第 `i` 个对象位于 `pcm[t * objects + i]`，序号从 0 起算。文件只含增益和空间处理前的 PCM，时间轴、预卷和 `stage` 与下文的声道解码相同。
 
-[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流或[内嵌呈现](#内嵌呈现)中的一个已启用版本 1 呈现，要求一个本地组，组内一条音频子流或多条[直接对象子流](#多子流直接对象)，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`、`b_dynamic_objects=1`。`b_lfe=1` 的子流见[直接对象的独立 LFE](#直接对象的独立-lfe)。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
+[解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流或[内嵌呈现](#内嵌呈现)中的一个已启用版本 1 呈现，要求一个本地组，组内一条音频子流或多条[直接对象子流](#多子流直接对象)，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`。默认模式 `--assignment dynamic` 要求每条子流的 `b_dynamic_objects=1`。`b_lfe=1` 的子流见[直接对象的独立 LFE](#直接对象的独立-lfe)。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
 
-按 [Part 2 §6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126)，1、2、3、5 个对象分别采用单路、双路、3.0、5.0 元素的编码语法。SIMPLE/ASF 频谱经矩阵还原后按元素输出顺序合成，每个对象独立保留重叠历史。序号表示当前流内的信号位置，无扬声器标签。床和 ISF 另行处理。
+按 [Part 2 §6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126)，1、2、3、5 个对象分别采用单路、双路、3.0、5.0 元素的编码语法。SIMPLE/ASF 频谱经矩阵还原后按元素输出顺序合成，每个对象独立保留重叠历史。扬声器角色与 ISF 位置取自所选呈现的分配信息。
 
 按 [§4.8.5.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=51) 和 [§6.2.2.3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=123)，`input_dialnorm_dbfs` 和 DRC 来自呈现子流。对白增强与内嵌 EMDF 计数来自音频子流。这两处工具配置分别按 `b_pres_ndot` 和 `b_audio_ndot` 延续。DRC 支持压缩曲线和单增益，按声道分组的增益和指定扬声器的对白增强超出对象解码范围。
+
+### 直接编码的床与 ISF
+
+```sh
+ooa streams decode ac4-objects input.ac4 signals.f32le --assignment declared
+ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 --timeline movie --assignment declared
+```
+
+`declared` 要求同组的独立 OAMD 子流。一个组可同时包含床、ISF 和动态对象，各子流按 TOC 声明次序连接。`substream_index` 只定位物理载荷。例如组内依次声明一个动态对象、立体声床和一个带独立 LFE 的动态对象，物理索引依次为 4、2、3。输出次序为 LFE、动态 0、L、R、动态 1。
+
+[Part 2 §§6.3.2.10.6–8](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=163) 用 `b_bed_start` 和 `b_isf_start` 区分起始与续接。OOA 的[绑定器](../../src/ac4/direct_slots.hpp)将起始子流的声明展开为完整列表。从该子流开始，每条子流按自己的宽度取用连续条目，余下条目须由紧随其后的同类子流接齐。缺少起始声明、续接类型不同或总数不符时返回 `unsupported`。
+
+- 床按[表 62、64、65](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=164)读取预设码、17 位逐扬声器掩码或 10 位组掩码，按表中声道次序展开。每次新建床时分配独立的 `instance`，从 0 起算。当前支持预设码 0、1 及省略 LFE 和 LFE2 的掩码。预设码 2–7 含床内 LFE，超出此路径范围。
+- ISF 按表 61 的 M、U、L、Z 环顺序展开，环内从 1 编号。配置 0–4 分别有 4、8、10、14、15 路。配置 5 的 30 路超出组内 17 路全频上限。各配置仍受 [`md_compat` 限制](#多子流直接对象)。
+- 组内最多接受一条由动态子流的 `b_lfe` 声明的[独立 LFE](#直接对象的独立-lfe)。含全频床时，若组 OAMD 要求[将同一个床对象分配到多个声道](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184)（`b_bed_object_chan_distribute=1`），当前返回 `unsupported`。
+
+两个命令都导出增益前的 PCM。JSON 摘要中的 [`slot_ranges`](ac4-mp4.md#按电影时间轴导出) 按实际写出的区间列出各路身份。需要逐时刻的位置和增益时使用[宿主绑定接口](ac4-oamd.md#直接编码的信号身份)。
 
 ### 多子流直接对象
 
 [Part 2 §6.2.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=112) 的 `ac4_substream_group_info` 可以用 `n_lf_substreams` 在一个组内声明多条音频子流。每条子流有各自的 `ac4_substream_info_obj`、`b_audio_ndot` 和物理索引。[§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 规定组内对象按码流中的出现次序排列。libooa 按组内的声明次序交付信号，第 k 条子流的对象紧接在前面各子流之后，与物理索引的排列无关。组 OAMD 的 `oamd_dyndata_multi` 按同一次序绑定。
 
-- 组内每条音频子流使用独立的物理槽位，单独解码频谱并保留工具配置。同一组内重复引用一个槽位返回 `unsupported`。不同呈现仍可共享子流。对象的重叠窗、重采样和 QMF 历史按声明位置延续。独立帧可以重排物理槽位。相依子流须留在原槽位并保持语法，否则返回 `unsupported AC-4 dependent substream change`。
+- 组内每条音频子流使用独立的物理槽位，单独解码频谱并保留工具配置。同一组内重复引用一个槽位返回 `unsupported`。[不同呈现可共享音频子流](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=33)。普通直接编码共享同一段频谱时，音频宽度、独立性、时钟和独立 LFE 需一致。各组可用独立 OAMD 将相同信号分别绑定为床或动态对象。共用 OAMD 时，展开后的每路静态或动态属性须一致。内嵌替代呈现元数据沿用同类限制。对象的重叠窗、重采样和 QMF 历史按声明位置延续。独立帧可以重排物理槽位。相依子流须留在原槽位并保持语法，否则返回 `unsupported AC-4 dependent substream change`。
 - 对白增强和 EMDF 计数取各子流之和或并集。对话参考电平和 DRC 仍来自呈现子流。
 - 起始帧要求所有子流独立。所有子流和呈现、OAMD 都独立时须设置全局 I 帧标志。
 - 每条流固定子流数和每条子流的对象数。按[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)，兼容级别 1、2、3 分别允许 6、8、10 路全频对象。级别 7 在表中不限轨数，libooa 的对象解码范围为 1–17 路全频对象，可另带 1 路 LFE。
 - 分片传输时每条子流按自己的物理位置单独重组，各子流的片边界可以不同，允许空片。同组子流共享呈现的分片数，同一传输帧内收齐后一次解码。单元内子流换槽、漏片或错位返回错误，诊断位置为该编码帧首片的起点。
-- 验证范围为全频直接对象和任一条子流的单个[独立 LFE](#直接对象的独立-lfe)，`rate_fraction` 为 1、2、4。多个 LFE、A-JOC 与声道组的多子流组合分别返回明确的 `unsupported` 诊断。
+- 动态对象、床和 ISF 共用全频路数上限，`rate_fraction` 为 1、2、4。任一条动态子流可携带组内唯一的[独立 LFE](#直接对象的独立-lfe)。多个 LFE、A-JOC 与声道组的多子流组合分别返回明确的 `unsupported` 诊断。
 - ABI 1.103 起，宿主查询 `OOA_CAP_AC4_DIRECT_SUBSTREAMS`（Python 为 `ac4_direct_substreams`），按[三档能力](../HOST_API.md#ac-4-的-c-接口)区分未构建、单子流和同组多子流的库。该能力不增加创建标志，也不放开 LFE。同为 ABI 1.100，`b60ecd5` 之前构建的库拒绝多子流组，之后构建的库能解码，因此支持直接对象的旧库按单子流对待。
 
 [测试](../../tests/ac4_direct_substreams.py)用自写的两条单对象子流核对组合输出。每路 PCM 和更新与同一对象单独编码的流逐值相同，与独立余弦和的误差小于 2×10⁻⁸。覆盖子流物理换位、1+2、2+1 和 1+1+1 的对象次序、29.97 fps 重采样、第二路损坏后的定位与恢复、重置、短缓冲重试和节目切换。A-JOC 构建另以 `ooa.ac4_direct_substreams_qmf` 核对[QMF 时钟](#直接对象的-qmf-时钟)下的逐路输出。[分片与容器测试](../../tests/ac4_direct_substreams_mp4.py)沿用同一组信号和位置，覆盖表 18 的 11 种分片组合、普通 MP4、单段和两段分片 MP4、电影时间轴裁剪、拼接、单元内重置与缺片恢复，两路输出与整帧及单对象流逐值相同。[ICL Forge](../../tools/ac4_interop/README.md) 对同一组输入输出的对象次序和属性与 libooa 一致，两路 PCM 与其单流解码逐值相同。
@@ -240,8 +257,8 @@ libooa 采用 B。LFE 在元素前单独读取，固定整帧变换，不参与�
 
 - 组内任一条子流带 LFE 时输出模式为 `OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象按编码次序排在其后。仅含 LFE 的组返回 `unsupported AC-4 direct object group without full-band objects`。
 - [§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 规定 `oamd_dyndata_multi` 按各子流信号的出现次序排列，后续子流的 LFE 因此位于编码序号 p（前面各子流的对象数之和）。解码器在该位置按非动态对象读取，不读位置。表 101 的增益码 11 复制同一块内前一对象的增益。libooa 与全频多子流组一样按组列表取前一对象，因此先按编码次序解析，再把编码序号 p 映射为第 0 路，序号小于 p 的信号各加一，其余不变。PCM、变换历史、重采样和 QMF 都按输出序号保存，LFE 与全频对象经过相同的滤波器组，换位不改变延迟、预读和帧数。
-- 同一流内 LFE 所在子流固定。子流宽度相同而 LFE 换到另一条子流时，编码序号 p 改变，返回 `unsupported AC-4 output layout change`。物理槽位仍跟随声明次序，可在独立帧换位。
-- `b_lfe` 不区分 LFE 与 LFE2。床对象的分配码有 LFE2，但只用于床，按 §6.3.2.10.6 的注，两个 LFE 分在两条子流且首条为 LFE。直接对象没有对应的身份字段，现有输出模式也只有一个 LFE 位置。组内多条子流带 LFE 时返回 `unsupported AC-4 direct object group with several LFE signals`。
+- 同一流内 LFE 所在子流固定。即使子流宽度相同，换到另一条子流也会改变编码序号 p，读取器拒绝这种布局变化。物理槽位仍跟随声明次序，可在独立帧换位。
+- `b_lfe` 只声明一个独立低频信号。标准另用床掩码分别标识 LFE 与 LFE2。按 §6.3.2.10.6 的注，双低频床的前两条子流分别携带 LFE、LFE2。当前绑定入口保留单个独立 LFE 的输出位置，床内低频分配返回 `unsupported`。组内多条子流带 LFE 时返回 `unsupported AC-4 direct object group with several LFE signals`。
 - 文件工具 `ac4-objects` 与 `ac4-objects-qmf` 接受独立 LFE，摘要追加 `"lfe_signal_index":0`。QMF 输出中 LFE 与全频对象一样单独经过分析和合成滤波器组。
 - C 读取器先查询 `OOA_CAP_AC4_DIRECT_LFE`，再在 `OOA_AC4_DIRECT_OBJECTS` 上追加 `OOA_AC4_DIRECT_LFE`。ABI 1.102 只保证首条子流的 LFE。ABI 1.103 起，另有 `OOA_CAP_AC4_DIRECT_SUBSTREAMS` 时，组内任一条子流可带单个 LFE。Python 使用 `direct_lfe=True`，块的 `lfe_first` 为真。选项可与 OAMD 绑定、QMF 时钟、HFR 和呈现选择器组合，`reset` 保留选项。不带 LFE 的组仍交付 `OOA_AC4_OBJECT_SIGNALS`。
 - 未追加该选项的读取器保持原有全频布局。遇到 `b_lfe=1` 时返回 `OOA_UNSUPPORTED`，诊断位于基础解码阶段，调用 `reset` 后可从独立帧重新解码全频对象。旧库将能力 65 报为 `OOA_UNSUPPORTED`，创建时也拒绝新标志。
@@ -260,11 +277,11 @@ libooa 采用 B。LFE 在元素前单独读取，固定整帧变换，不参与�
 
 ### 对象与 OAMD 绑定
 
-[C 接口](../HOST_API.md#ac-4-的-c-接口)通过 `OOA_AC4_DIRECT_OBJECTS` 选择对象信号，此时 `channel_mode=OOA_AC4_OBJECT_SIGNALS`。叠加 `OOA_AC4_BIND_OAMD` 时，读取器要求独立的 OAMD 子流。[Python](../PYTHON.md#ac-4-asf-解码) 使用 `ac4_reader(direct_objects=True, bind_oamd=True)`。可另加 `OOA_AC4_DIRECT_QMF` 或 `direct_qmf=True`。两个文件命令均仅提取信号。
+[C 接口](../HOST_API.md#ac-4-的-c-接口)通过 `OOA_AC4_DIRECT_OBJECTS` 选择对象信号。全频组交付 `OOA_AC4_OBJECT_SIGNALS`，带独立 LFE 的组交付 `OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`。叠加 `OOA_AC4_BIND_OAMD` 时，读取器要求独立的 OAMD 子流。[Python](../PYTHON.md#ac-4-asf-解码) 使用 `ac4_reader(direct_objects=True, bind_oamd=True)`。可另加 `OOA_AC4_DIRECT_QMF` 或 `direct_qmf=True`。在 OAMD 绑定上追加 `OOA_AC4_DIRECT_BIND_SLOTS` 或 `bind_slots=True` 可绑定[床、ISF 和动态对象](ac4-oamd.md#直接编码的信号身份)。
 
 [OAMD 读取器](ac4-oamd.md)按 [§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 将 `oamd_dyndata_multi` 逐对象对应到信号序号。宿主收到的 `object_updates` 按采样时刻、信号序号依次排列。`signal_index` 索引本块交错 PCM。`sample_offset` 从本块首个输出采样点算起，`ramp_samples` 以输出采样点计。重采样的前瞻同时延后交付 PCM 与对应的属性。某帧没有更新时，沿用最近的属性。
 
-- 每个更新给出活动状态、线性增益、归一化优先级和房间坐标。X 从左到右、Y 从前到后，范围均为 0 到 1。Z 从下到上，范围为 −1 到 1，屏幕中心高度为 0。
+- 每个更新给出活动状态、线性增益和归一化优先级。动态对象另有房间坐标。X 从左到右、Y 从前到后，范围均为 0 到 1。Z 从下到上，范围为 −1 到 1，屏幕中心高度为 0。
 - 支持显式时序、标准及[扩展精度](ac4-oamd.md#扩展精度位置)的绝对和差分位置、属性复用及可选的[扬声器分区](ac4-oamd.md#扬声器分区)。首帧和拼接要求 `b_oamd_ndot=1`。[点对象渲染](ac4-scene.md)由 Python 调用库内扬声器渲染器完成。其他附加渲染参数和替代呈现另行处理。
 
 [文件测试](../../tests/ac4_objects_cli.py)用自写码流、手算频谱矩阵、余弦和与直接卷积核对各对象的 PCM，并验证普通及分片 MP4 的裁剪。[宿主测试](../../tests/ac4_objects_host.py)覆盖输出身份、分块、前瞻与重置。

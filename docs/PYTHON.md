@@ -194,6 +194,7 @@ def play_segments(library, init, segments, write_pcm):
 | 1.104 | [`truehd_segments`](#truehd-分段供给) |
 | 1.105 | `mpegh_fd_fdp` |
 | 1.108 | `mpegh_fd_bed_downmix` |
+| 1.109 | [`ac4_ajoc_slots`、`ac4_direct_slots`](#ac-4-信号槽位) |
 
 `truehd_render_profile` 与 `truehd_render_profiles` 单独报告 TrueHD 算法。[TrueHD 读取器](#truehd-解码与渲染)可直接交付源信号或渲染后的 PCM。本地文件的跳转与索引见[文件游标](FILE_IO.md)。解码与渲染可使用 [C 接口](HOST_API.md#truehd-的-c-接口)或文件 CLI。
 
@@ -228,7 +229,7 @@ def play_segments(library, init, segments, write_pcm):
 
 ## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, grouped_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, direct_qmf=False, bind_zones=False, bind_divergence=False, bind_width=False, bind_anchors=False, hfr=False, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码一个 [SIMPLE/ASF 音频子流](formats/ac4.md#simpleasf-解码)。用 `library.capabilities()` 查询所需的能力键。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, grouped_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, bind_slots=False, direct_qmf=False, direct_lfe=False, bind_zones=False, bind_divergence=False, bind_width=False, bind_anchors=False, hfr=False, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码所选呈现的 [SIMPLE/ASF 声道](formats/ac4.md#simpleasf-解码)、直接编码信号或 A-JOC 信号。所有参数均按关键字传入。用 `library.capabilities()` 查询所需的能力键。
 
 | 选项 | 最低 ABI | 能力键 | 接收的信号 |
 | --- | --- | --- | --- |
@@ -238,9 +239,10 @@ def play_segments(library, init, segments, write_pcm):
 | `grouped_channels=True` | 1.88 | `ac4_grouped_channels` | [Part 2 单组声道](formats/ac4.md#part-2-声道组)，可与以上声道宽度、`hfr=True`、呈现选择器合用 |
 | 沿用声道组或对象选项 | 1.89 | `ac4_embedded` | 接收码流版本 1 的[内嵌呈现](formats/ac4.md#内嵌呈现)，声道输入仍需 `grouped_channels=True` |
 | `direct_objects=True` | 1.64 | `ac4_direct_objects` | 同组[直接动态对象](formats/ac4.md#多子流直接对象)，每条子流 1、2、3 或 5 路。1.103 起 `ac4_direct_substreams` 表示一组可含多条子流 |
-| `direct_objects=True, direct_lfe=True` | 1.102 | `ac4_direct_lfe` | 首条子流的[独立 LFE](formats/ac4.md#直接对象的独立-lfe)，可叠加 `bind_oamd=True`、`direct_qmf=True` |
+| `direct_objects=True, direct_lfe=True` | 1.102 | `ac4_direct_lfe` | 组内一条子流的[独立 LFE](formats/ac4.md#直接对象的独立-lfe)，可叠加 `bind_oamd=True`、`direct_qmf=True` |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
+| `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
 | `bind_width=True` 配合绑定对象 | 1.90 | `ac4_oamd_width` | [对象宽度](formats/ac4-scene.md#对象宽度)，同时开启发散和分区 |
 | `bind_anchors=True` 配合绑定对象 | 1.91 | `ac4_oamd_anchors` | [屏幕锚定](formats/ac4-scene.md#屏幕锚定)和距离系数，同时开启宽度、发散和分区 |
 | `ajoc="core"` | 1.65 | `ac4_ajoc_core` | A-JOC 的 5.0 或 5.1 静态下混 |
@@ -248,6 +250,7 @@ def play_segments(library, init, segments, write_pcm):
 | `ajoc="wet"` | 1.66 | `ac4_ajoc_wet` | 静态 5.0 或 5.1 下混的干声与去相关湿声重构、独立 LFE 及内嵌 OAMD 更新 |
 | `ajoc="adaptive"` | 1.72 | `ac4_ajoc_adaptive` | 1–16 路全频自适应下混、可选独立 LFE、干湿声重构与内嵌 OAMD |
 | `ajoc="adaptive_core"` | 1.73 | `ac4_ajoc_adaptive_core` | 下混对象与第一段 OAMD。全频输入超过三路时需设 `qin_order=True` |
+| `bind_slots=True` 配合自适应 Core 或 Full | 1.109 | `ac4_ajoc_slots` | 所选下混或重构信号的[槽位](#ac-4-信号槽位)，含声床、ISF、动态点及可选独立 LFE |
 
 `library.ac4_direct_object_substreams()` 按 `ac4_direct_objects` 与 `ac4_direct_substreams` 返回 `"unavailable"`、`"single"` 或 `"multiple"`，同值见 `capability_report()["ac4_direct_object_substreams"]` 与 `ooa capabilities`。ABI 低于 1.64 或关闭 ASF 时返回 `"unavailable"`。支持直接对象的旧库（ABI 1.64–1.102）返回 `"single"`。其中部分版本可解码多子流组，宿主只能依赖单子流。独立 LFE 需另查 `ac4_direct_lfe` 并启用 `direct_lfe=True`。ABI 1.102 只保证首条子流的 LFE。1.103 起，返回 `"multiple"` 且 `ac4_direct_lfe` 为真时，任一条子流可承载组内唯一的 LFE，输出时统一置于第 0 路。
 
@@ -284,7 +287,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地动态对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频对象，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。任一条子流的独立 LFE 需要 `direct_lfe=True`，此时 `lfe_first` 为真，第 0 路是 LFE，未选择时返回 `unsupported`。
+直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频信号，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。任一条子流的独立 LFE 需要 `direct_lfe=True`，此时 `lfe_first` 为真，第 0 路是 LFE，未选择时返回 `unsupported`。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
@@ -294,16 +297,46 @@ def decode_samples(library, samples):
 - `ajoc="adaptive"` 使用[自适应重构](formats/ac4-ajoc.md#自适应下混)。更新按上混信号排列，时序可继承当前下混的时间表。`block.pcm` 交付对象增益处理前的重构信号。
 - `ajoc="adaptive_core"` 交付[下混对象](formats/ac4-ajoc.md#自适应-core)。`qin_order=True` 按矩阵输入顺序绑定下混属性。可直接使用索引 0–13。`block.object_count` 是实际交付的下混信号数，包含独立 LFE。
 
-三种 A-JOC Full 模式要求全频信号均为动态点对象。索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
+三种 A-JOC Full 模式在索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
 
-直接对象和 A-JOC 重构对象均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。信号顺序由 `block.lfe_first` 标识。
+直接对象、自适应 Core 和 A-JOC Full 均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。`block.lfe_first` 标识独立 LFE 的位置。
 
 | 对象块的 `channel_mode` | `lfe_first` | 信号顺序 |
 | --- | --- | --- |
-| `0xffffffff` | `False` | 从 0 开始依次为动态点对象 |
-| `0xfffffffe` | `True` | 0 为 LFE，1 起为动态点对象。`object_count` 包含 LFE，最多 18 路 |
+| `0xffffffff` | `False` | 从 0 开始依次为全频信号 |
+| `0xfffffffe` | `True` | 0 为 LFE，1 起为全频信号。`object_count` 包含 LFE，最多 18 路 |
 
-`direct_objects=True, bind_oamd=True` 从单独的 OAMD 子流提取更新。`ajoc="objects"`、`ajoc="wet"`、`ajoc="adaptive"` 和 `ajoc="adaptive_core"` 自动绑定音频子流内嵌的 OAMD。绑定支持显式时序的动态点对象。`library.capabilities()["ac4_oamd_precision"]` 为真时，坐标自动包含[五分格修正](formats/ac4-oamd.md#扩展精度位置)。启用 `bind_zones=True` 需要 `ac4_oamd_zones`。此时每次更新包含 `zone_mask`（0–6）、`elevation`（允许高度输出）和 `snap`（吸附）。[扬声器渲染](formats/ac4-scene.md#扬声器分区与吸附)自动应用这些值。指定 `bind_divergence=True` 需要 `ac4_oamd_divergence`，会同时启用分区。更新中的 `divergence` 为 0 至 1，表示左右间距占房间宽度的比例。[渲染器](formats/ac4-scene.md#水平发散)先限制墙边间距，再将两点合并并归一。指定 `bind_width=True` 时，`update.width` 是按左右、前后、垂直顺序排列的三元组。每项在 [0, 1] 内。开启吸附时按单点处理。`bind_anchors=True` 在每次更新中提供 `screen_factor`、`depth_exponent` 和 `distance_factor`。锚定对象关闭吸附。`render_objects` 和 `render_playback` 接受 `screen=Ac4Screen(...)`。默认读取器仅接受全区域、允许高度且关闭吸附的活动点。`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。只读 PCM 时该标志为 `False`，更新元组为空。
+### AC-4 信号槽位
+
+默认 `bind_slots=False` 沿用旧版对象输出，`block.slots == ()`。此时所选输出的全频信号须全部为动态点，遇到声床或 ISF 时返回 `unsupported`。ABI 1.109 起，`bind_slots=True` 可绑定静态信号，也可给原有动态信号增加身份，PCM 和更新保持原值。
+
+| 调用 | 全频信号顺序 |
+| --- | --- |
+| `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)` | 直接编码按组内子流声明排列。动态点可在声床或 ISF 前后，连续子流可分段承载同一声床或 ISF。独立 LFE 另加 `direct_lfe=True`，QMF 输出另加 `direct_qmf=True` |
+| `library.ac4_reader(ajoc="adaptive_core", qin_order=True, bind_slots=True)` | 自适应 Core 取下混声明，按矩阵输入 Qin 排列。四路及以上全频输入要求 `qin_order=True` |
+| `library.ac4_reader(ajoc="adaptive", bind_slots=True)` | Full 取上混声明，按重构行排列。`ajoc="objects"` 和 `ajoc="wet"` 也适用 |
+
+A-JOC 的下混与上混分别声明身份。各自的全频信号先列声床或 ISF，再列动态点。静态下混 `ajoc="core"` 只交付声道 PCM。给它或未绑定 OAMD 的直接对象指定 `bind_slots=True` 会抛出 `ValueError`。
+
+直接编码的声床声明须排除 LFE 和 LFE2。A-JOC 忽略声床掩码中的两个低频位。两条路径都只绑定单独编码的一路 LFE。声床分布和角色序号未严格递增的 A-JOC 声床列表超出绑定范围。
+
+启用 `bind_slots` 后，每块的 `block.slots` 都含 `block.channels` 个 [`ooa.scene.SignalSlot`](../python/ooa/scene.py)，即使本块没有更新也可读取。`block.slots[i]`、`block.pcm[i::block.channels]` 和 `update.signal_index == i` 指向同一路输出。用 `ooa.scene.ELEMENT_KINDS[slot.kind]` 识别类型。
+
+| `kind` | 字段 |
+| --- | --- |
+| 2，`oamd_bed` | `bed_instance` 从 0 计，`bed_role` 指定扬声器角色。独立 LFE 在第 0 路，角色为 3 |
+| 3，`oamd_isf` | `isf_format`、`isf_ring` 和从 1 计的环内序号 `isf_number` |
+| 4，`oamd_dynamic` | `dynamic_ordinal` 仅在动态点中从 0 计，取 PCM 时用 `signal_index` |
+
+### AC-4 对象更新
+
+`direct_objects=True, bind_oamd=True` 从单独的 OAMD 子流提取更新。`ajoc="objects"`、`ajoc="wet"`、`ajoc="adaptive"` 和 `ajoc="adaptive_core"` 自动绑定音频子流内嵌的 OAMD。
+
+下列空间属性仅适用于动态点。`library.capabilities()["ac4_oamd_precision"]` 为真时，坐标自动包含[五分格修正](formats/ac4-oamd.md#扩展精度位置)。启用 `bind_zones=True` 需要 `ac4_oamd_zones`。此时每次更新包含 `zone_mask`（0–6）、`elevation`（允许高度输出）和 `snap`（吸附）。[扬声器渲染](formats/ac4-scene.md#扬声器分区与吸附)自动应用这些值。
+
+指定 `bind_divergence=True` 需要 `ac4_oamd_divergence`，会同时启用分区。更新中的 `divergence` 为 0 至 1，表示左右间距占房间宽度的比例。[渲染器](formats/ac4-scene.md#水平发散)先限制墙边间距，再将两点合并并归一。指定 `bind_width=True` 时，`update.width` 是按左右、前后、垂直顺序排列的三元组。每项在 [0, 1] 内。开启吸附时按单点处理。`bind_anchors=True` 在每次更新中提供 `screen_factor`、`depth_exponent` 和 `distance_factor`。锚定对象关闭吸附。`render_objects` 和 `render_playback` 接受 `screen=Ac4Screen(...)`。默认读取器仅接受全区域、允许高度且关闭吸附的活动点。
+
+`block.object_updates` 是由 `ooa.ac4.Ac4ObjectUpdate` 构成的不可变元组，按采样点、信号序号排序，关闭读取器后仍有效。已绑定的块即使本帧没有更新也保留 `block.oamd_bound == True`。只读 PCM 时该标志为 `False`，更新元组为空。
 
 ```python
 with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
@@ -313,16 +346,16 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
             print(at, update.signal_index, update.active, update.x, update.y, update.z)
 ```
 
-每条更新的 `signal_index` 对应 `block.pcm[signal_index::block.channels]`。块内偏移 `sample_offset` 和过渡长度 `ramp_samples` 都按每路输出采样点计。`active` 为活动标志，`gain` 为线性增益，`priority` 为 0 到 1 的归一化优先级。点对象的 `x` 从左到右、`y` 从前到后均取 0 到 1，`z` 从下到上取 −1 到 1。当 `block.lfe_first and update.signal_index == 0` 时，该更新只含低频信号的基本属性，宿主应忽略三个坐标。
+每条更新的 `signal_index` 对应 `block.pcm[signal_index::block.channels]`。块内偏移 `sample_offset` 和过渡长度 `ramp_samples` 都按每路输出采样点计。`active` 为活动标志，`gain` 为线性增益，`priority` 为 0 到 1 的归一化优先级。点对象的 `x` 从左到右、`y` 从前到后均取 0 到 1，`z` 从下到上取 −1 到 1。声床、ISF 和独立 LFE 按固定路由应用 `active`、`gain` 和过渡时序，坐标仅用于动态点。
 
 宿主从每路信号的首个更新时刻开始应用对象状态，保留到下一次更新，包括更新元组为空的区间。`preroll=N` 会跳过前 N 块及其更新。若要精确复现连续渲染，从节目起点或最近的序号 0 拼接点开始，以 `preroll=0` 处理更新，再按目标时刻裁切。中途的独立 AU 可以恢复信号解码，连续打断的增益过渡仍可能依赖更早的历史。
 
-当 `library.can_render_adm_allocentric()` 为 `True` 时，启用 OAMD 绑定的读取器可将输出直接交给[点对象扬声器渲染器](formats/ac4-scene.md)。渲染器根据更新应用对象增益，逐 AU 返回 `RenderedBlock`。LFE 沿用相同的活动状态和增益过渡时钟，仅送至目标布局的 LFE 扬声器。立体声输出省略该信号。
+当 `library.can_render_adm_allocentric()` 为 `True` 时，启用 OAMD 绑定的读取器可将输出交给[扬声器渲染器](formats/ac4-scene.md)，逐 AU 返回 `RenderedBlock`。渲染静态槽位还需 `oamd_render`，ISF 另需 `isf` 和[匹配布局的带符号矩阵](formats/ac4-scene.md#声床与-isf-路由)。LFE 沿用相同的活动状态和增益过渡时钟，仅送至目标布局的 LFE 扬声器。立体声输出省略该信号。
 
 ```python
 from ooa.ac4_scene import render_objects
 
-with library.ac4_reader(ajoc="wet") as reader:
+with library.ac4_reader(ajoc="wet", bind_slots=True) as reader:
     blocks = reader.decode(ooa.read_chunks("ajoc.ac4"))
     for output in render_objects(library, blocks, layout="5.1.4"):
         print(output.start_sample, output.sample_count, len(output.planes))
@@ -344,7 +377,7 @@ with library.ac4_reader(ajoc="adaptive", presentation_id=33, hfr=True) as reader
 
 ### AC-4 多节目切换
 
-ABI 1.86 的 `library.ac4_playback(configs, *, input_mode="byte_stream", epoch=0)` 创建 `ooa.ac4.Ac4Playback`。配置表至少登记一个节目，键是码流中的显式 ID（含 0），值是该节目的 `ac4_reader` 信号选项。输入模式与 epoch 由会话统一指定。所有登记节目都连续解码，首个键指定初始选择，TOC 排序变化时仍按 ID 跟踪。
+ABI 1.86 的 `library.ac4_playback(configs, *, input_mode="byte_stream", epoch=0)` 创建 `ooa.ac4.Ac4Playback`。配置表至少登记一个节目，键是码流中的显式 ID（含 0），值是该节目的 `ac4_reader` 信号选项，可逐节目设置 `bind_slots=True`。输入模式与 epoch 由会话统一指定。所有登记节目都连续解码，首个键指定初始选择，TOC 排序变化时仍按 ID 跟踪。
 
 ```python
 library.require("ac4_playback")
@@ -364,7 +397,7 @@ with library.ac4_playback(configs) as playback:
 
 `select(id)` 从下一个尚未交付的公共区间生效，排空期间也能切换。`reset()` 保留当前选择，清空所有节目的解码历史和缓冲。手动输入时，`push(data)` 返回已消费字节数和一个区间或 `None`，按已消费字节数重投剩余输入。结束时反复调用 `finish()`，每次取出一个区间直至 `ooa.END`。`decode(chunks)` 自动处理重投和排空。
 
-`ooa.ac4.Ac4Interval` 的 `sample_rate`、`start_sample` 和 `frames` 定义全部节目共同覆盖的采样区间。每个 ID 对应 `interval.programs[id]` 中按时间排列的 `Ac4Block` 元组，`interval.selected` 取其中选中的一组。各节目可使用不同分片数，因此一个区间内每个节目有 1、2 或 4 个完整编码帧。对象更新偏移按所属块的起点计算。PCM 和更新均由 Python 持有，切换、重置和关闭后仍然有效。
+`ooa.ac4.Ac4Interval` 的 `sample_rate`、`start_sample` 和 `frames` 定义全部节目共同覆盖的采样区间。每个 ID 对应 `interval.programs[id]` 中按时间排列的 `Ac4Block` 元组，`interval.selected` 取其中选中的一组。各节目可使用不同分片数，因此一个区间内每个节目有 1、2 或 4 个完整编码帧。对象更新偏移按所属块的起点计算。PCM、槽位和更新均由 Python 持有，切换、重置和关闭后仍然有效。
 
 `interval.lookahead_access_units` 是从公共区间首个传输 AU 起算的稳态预读量，取所有块的 `access_unit + lookahead_access_units` 最大值减去公共首 AU 序号。单个块的预读量只描述本节目的解码需求。拼接或排空时可能提前交付。
 
@@ -1797,6 +1830,8 @@ with library.decoder(intent="scene", native=True) as decoder:
 [AC-4 多声道测试](../tests/ac4_surround_host.py)核对各模式的声道顺序、PCM 和重采样尾帧，覆盖同为 8 声道时后方与宽声道布局的切换。
 
 [AC-4 对象测试](../tests/ac4_objects_host.py)核对直接对象信号的排列、PCM、读取器选项与 OAMD 更新。[A-JOC 宿主测试](../tests/ac4_ajoc_host.py)核对静态下混。有对象重构能力的构建在两个宿主测试 `ac4_host.py` 和 `ac4_ajoc_host.py` 中使用 `--objects`，另核对干声兼容、湿声起点、独立 LFE 和绑定更新。有场景渲染能力时，测试还逐样本核对 17 路对象到 5.1.4 的路由、纯湿声对象在空更新帧的增益，以及立体声和多声道布局中 LFE 的去向与跨帧过渡。
+
+[自适应 Core 测试](../tests/ac4_adaptive_core.py)核对八种标准床、掩码、角色列表和五种 ISF 格式的槽位顺序。[Full 测试](../tests/ac4_adaptive.py)分别核对下混与上混的身份。带符号矩阵和拼接后的逐样本结果见[AC-4 渲染验证](formats/ac4-scene.md#证据与范围)。
 
 [MPEG-H 宿主测试](../tests/mpegh_host.py)用自写双频信号、[相依帧频谱](../tests/fixtures/mpegh_history.py)、[长短窗切换序列](../tests/fixtures/mpegh_windows.py)和 [KBD 与 TNS 序列](../tests/fixtures/mpegh_tns.py)逐点对照格型滤波、IMDCT 和重叠相加结果，覆盖逐字节 MHAS、整帧裁剪后的历史、裸帧、内嵌预卷、从独立长短窗跳转和异常恢复。[多声道向量](../tests/fixtures/mpegh_bed.py)为每路分配不同频率，逐样本核对交错顺序、相依帧与跳转后的 PCM。下混测试在同一份 5.1 输入中[编码两组矩阵](../tests/fixtures/mpegh_downmix.py)，核对原声床、去掉 LFE 的 5.0 和六路信号按不同增益混合的立体声。使用 `--disabled` 检查缺少 MPEG-H FD 的构建。
 

@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。应用可以读取每路 PCM、声道或对象身份、位置和增益，也可以把场景渲染到扬声器或耳机。
 
-**0.3.0 开发预览 · C++20 · 核心 C ABI 1.108 · 文件 C ABI 1.3 · 传输 C ABI 1.8**
+**0.3.0 开发预览 · C++20 · 核心 C ABI 1.109 · 文件 C ABI 1.3 · 传输 C ABI 1.8**
 
 [支持矩阵](docs/SUPPORT.md) · [SDK 构建](docs/SDK_BUILD.md) · [C 接口](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [示例](examples/README.md)
 
@@ -89,7 +89,7 @@ ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f3
 
 ## 格式支持
 
-[支持矩阵](docs/SUPPORT.md)列出声道解码、对象重构和空间渲染的范围。[路线图](docs/ROADMAP.md#对象音频覆盖缺口)列出待实现的功能和验收依据。[扬声器布局](docs/SUPPORT.md#扬声器布局)按渲染路径列出。JOC 和 TrueHD 第四呈现提供 14 种预设，另可用[自定义几何](docs/rendering-oamd.md#极坐标输出)输出 1–64 路。
+[支持矩阵](docs/SUPPORT.md)列出声道解码、对象重构和空间渲染的范围。[路线图](docs/ROADMAP.md#对象音频功能与验收缺口)列出待实现的功能和验收依据。[扬声器布局](docs/SUPPORT.md#扬声器布局)按渲染路径列出。JOC 和 TrueHD 第四呈现提供 14 种预设，另可用[自定义几何](docs/rendering-oamd.md#极坐标输出)输出 1–64 路。
 
 | 格式 | 可用路径与边界 |
 | --- | --- |
@@ -98,7 +98,7 @@ ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f3
 | [DTS / DTS-HD](docs/formats/dts.md) | Core、ES、96/24、Express、HRA、MA、[XLL Lo/Ro 下混](docs/formats/dts.md#xll-主声道-loro-下混)、多节目选择与[多资产混音](docs/formats/dts.md#exss-0-多资产混音)。CLI 支持[附加独立节目](docs/formats/dts.md#附加独立节目)和 DTS-HD [分支播放](docs/formats/dts.md#分支播放)。Full 和 Read 默认启用原生解码器 |
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 声道床、点对象、Ambisonics、交互控制及随机访问。[PSR](docs/formats/dts-uhd-objects.md#近场与扩散) 支持 5.1、7.1、5.1.4 和 7.1.4 |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | `--with-dts-ace` 启用实验性声道混合解码。多对立体声的声道归属仍需核对 |
-| [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道、[多子流直接对象](docs/formats/ac4.md#多子流直接对象)及[独立 LFE](docs/formats/ac4.md#直接对象的独立-lfe)。CLI、C 和 Python 可[混合主节目与解说](docs/formats/ac4.md#主节目与解说混合)。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md) |
+| [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道、[多子流的声床、ISF 与动态对象](docs/formats/ac4.md#多子流直接对象)及[独立 LFE](docs/formats/ac4.md#直接对象的独立-lfe)。CLI 支持[混合主节目与解说](docs/formats/ac4.md#主节目与解说混合)，C 和 Python 通过 `libooa_io`（文件 ABI 1.2 起）调用。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md)，可分别绑定下混与上混的[声床、ISF 和动态对象](docs/formats/ac4-ajoc.md#信号身份) |
 | [MPEG-H](docs/formats/mpegh-main.md) | 48 kHz LC 频域解码、[灵活声床](docs/formats/mpegh-main.md#灵活声床)、[被动下混](docs/formats/mpegh-main.md#声床下混矩阵)、对象和 HOA。相依长窗的[频域预测](docs/formats/mpegh-main.md#频域预测)需本地系数表，[空间预测](docs/formats/mpegh-main.md#全带空间预测)需方向表 |
 | [ADM / BW64 / S-ADM](docs/formats/adm-bw64.md) | 节目选择、对象与扬声器绑定、矩阵、HOA、分段和逐帧更新。C++ SDK 支持 [S-ADM 离线分片重排与 PCM 对齐](docs/formats/adm-bw64.md#离线接收) |
 | [IAMF / OAR](docs/formats/iamf-oar.md) | 从原始流或 MP4 选择混音呈现，交付元素 PCM、扬声器或双耳输出。支持[单层扩展码 0–19](docs/formats/iamf-oar.md#扩展扬声器布局) |
@@ -115,7 +115,7 @@ ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f3
 - [DTS-UHD 同步定位](docs/HOST_API.md#dts-uhd-裸流同步定位)使用 `ooa streams inspect dts-uhd-sync INPUT` 查找可重新接入的位置。
 - [ACE 位分配诊断](docs/formats/dts-uhd.md#向量分区与顶端频带)可在 `ooa streams decode dts-ace` 后加 `--ace-trace FILE`，将各编码流的分配和失败位点写入新的 JSONL 文件。
 - [文件混音与分支播放](docs/FILE_IO.md#文件混音与分支播放)支持 AC-4 解说、DTS ExSS 外部节目和 DTS-HD 分支路径。C 和 Python 均可按块接收 PCM。
-- [传输接口](docs/TRANSPORT_API.md)支持按帧读取载波及按采集时钟恢复 DTS Type IV。TrueHD 使用 MAT 1.0。[HDMI 设备互通](docs/formats/hdmi.md)仍需实机验证，实时 MAT 2.0 对象编码尚未实现。
+- [传输接口](docs/TRANSPORT_API.md)支持按帧读取载波及按采集时钟恢复 DTS Type IV。TrueHD 使用 MAT 1.0 载荷，[WASAPI](docs/formats/wasapi.md) 可显式选择驱动描述符。[HDMI 设备互通](docs/formats/hdmi.md)仍需实机验证，实时 MAT 2.0 对象编码尚未实现。
 
 ## 开发文档
 

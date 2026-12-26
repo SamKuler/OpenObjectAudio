@@ -1,11 +1,12 @@
 # AC-4 动态点对象与采样时序
 
-[C 宿主](../HOST_API.md#ac-4-的-c-接口)根据编码方式选择读取器。绑定入口的输出块须覆盖 `object_updates`。每个块同时交付增益处理前的对象 PCM 和本块发生的属性更新。宿主负责应用增益、平滑和空间渲染。
+[C 宿主](../HOST_API.md#ac-4-的-c-接口)根据编码方式选择读取器。绑定入口的输出块至少须覆盖 `object_updates`，请求信号身份时须覆盖 `slots`。每个块同时交付增益处理前的对象 PCM 和本块发生的属性更新。宿主负责应用增益、平滑和空间渲染。
 
 | 输入 | 最低 ABI | 能力查询 | 创建读取器时的 `required_flags` |
 | --- | --- | --- | --- |
 | [直接编码动态对象](ac4.md#直接编码的动态对象) | 1.64 | `OOA_CAP_AC4_OAMD` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_BIND_OAMD` |
 | [直接对象 QMF](ac4.md#直接对象的-qmf-时钟) | 1.75 | `OOA_CAP_AC4_DIRECT_QMF` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_DIRECT_QMF \| OOA_AC4_BIND_OAMD` |
+| [直接编码的床、ISF 与动态对象](ac4.md#直接编码的床与-isf) | 1.109 | `OOA_CAP_AC4_DIRECT_SLOTS` | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_BIND_OAMD \| OOA_AC4_DIRECT_BIND_SLOTS` |
 | [静态 5.0 下混的 A-JOC 干声重构](ac4-ajoc.md) | 1.65 | `OOA_CAP_AC4_AJOC_OBJECTS` | `OOA_AC4_AJOC_OBJECTS` |
 | [静态 5.0 或 5.1 的 A-JOC 干湿声重构](ac4-ajoc.md) | 1.66 | `OOA_CAP_AC4_AJOC_WET` | `OOA_AC4_AJOC_WET` |
 | [自适应下混重构](ac4-ajoc.md#自适应下混) | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` |
@@ -13,12 +14,12 @@
 
 ## 信号与时刻
 
-按 [ETSI TS 103 190-2 V1.3.1 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44)，单组动态对象的属性有两种来源。
+按 [ETSI TS 103 190-2 V1.3.1 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44)，单组对象的属性有两种来源。
 
-- 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。每条全频音频子流有 1、2、3 或 5 个对象，[多条子流](ac4.md#多子流直接对象)按声明次序连续编号。内部解码器在[独立 LFE](ac4.md#直接对象的独立-lfe) 的编码位置按非动态对象读取，再将其移到信号首位。任一条子流可单独承载 LFE。C 和 Python 的直接对象读取器在追加 LFE 选项后才交付 LFE。独立性由 `b_oamd_ndot` 指定。
+- 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。每条全频音频子流有 1、2、3 或 5 个对象，[多条子流](ac4.md#多子流直接对象)按声明次序连续编号。内部解码器在[独立 LFE](ac4.md#直接对象的独立-lfe) 的编码位置按非动态对象读取，再将其移到信号首位。组内任一条动态子流可单独承载这一路 LFE。C 和 Python 的直接对象读取器在追加 LFE 选项后才交付 LFE。独立性由 `b_oamd_ndot` 指定。
 - A-JOC 从音频子流的 `oamd_dyndata_single` 取得属性。自适应 Core 绑定下混信号，Full 绑定上混重构的 1–17 路全频对象，可另带 LFE，数量受[兼容级别](ac4-ajoc.md#码流选择与身份)限制。两段的独立性都由 `b_audio_ndot` 指定。位置、增益和活动状态各自预测，音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
 
-按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性顺序与对象信号顺序一致。直接编码采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC Full 全频对象采用重构矩阵行序。有独立 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于全频对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
+按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性顺序与对象信号顺序一致。直接编码采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC Full 全频对象采用重构矩阵行序。有独立 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于动态点对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
 
 码流依次存储每个对象的全部更新。[解析器](../../src/ac4/oamd.cpp)按更新时刻排序，同一时刻按 `signal_index` 递增。若本帧有 `n` 个更新时刻，`object_update_count = n × channels`，每个对象每次都给出完整的属性值。
 
@@ -28,7 +29,23 @@
 - `ramp_samples` 给出过渡长度，可跨帧。例如，共同偏移为 24，偏移因子依次为 0 和 3，两次更新分别始于第 24 和 120 点。第一次更新携带的 512 点过渡仍按原值交付。
 - 每条更新从标定时刻起生效。全局 I 帧要求至少一次更新。其他帧可以显式给出零次更新，此时宿主收到空数组并继续保存前值。对应子流的独立标志控制首个更新块能否引用前一个块的属性。
 
-[分片传输](ac4.md#分片对象解码)时，组 OAMD 和音频数据按各自的子流边界重组。更新以完整编码帧的首个输出样本为原点，可以落在后续传输片内。连续解码时，帧首到本帧第一次更新之前沿用上次状态。起播、重置和序号 0 的拼接点默认要求全局 I 帧和独立的 OAMD。[显式选择呈现](ac4.md#选择呈现)时，所选音频、呈现元数据和所需的 OAMD 分别满足独立条件即可。若第一条更新晚于该段起点，之前的 PCM 缺少已知位置。需要从任意采样点恢复属性时，应从同一段更早的独立帧预卷，保留更新历史，只丢弃预卷 PCM。
+[分片传输](ac4.md#分片对象解码)时，组 OAMD 和音频数据按各自的子流边界重组。更新以完整编码帧的首个输出样本为原点，可以落在后续传输片内。连续解码时，帧首到本帧第一次更新之前沿用上次状态。起播、重置和序号 0 的拼接点默认要求全局 I 帧和独立的 OAMD。[显式选择呈现](ac4.md#选择呈现)时，所选音频、呈现元数据和所需的 OAMD 分别满足独立条件即可。若第一条更新晚于该段起点，之前的动态对象 PCM 缺少已知位置。需要从任意采样点恢复属性时，应从同一段更早的独立帧预卷，保留更新历史，只丢弃预卷 PCM。
+
+## 直接编码的信号身份
+
+ABI 1.109 的 C 宿主先查询 `OOA_CAP_AC4_DIRECT_SLOTS`。Python 查询 `ac4_direct_slots`，再使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)`。含独立 LFE 时另加 `OOA_AC4_DIRECT_LFE` 或 `direct_lfe=True`。QMF 输出另加 `OOA_AC4_DIRECT_QMF`，分片输入另加 `OOA_AC4_HFR`。A-JOC 使用[独立的分配标志](ac4-ajoc.md#码流选择与身份)。
+
+`ooa_ac4_block.slots` 与 PCM 的有效期相同，包含 `channels` 个 `ooa_slot`。区间读取按 `blocks.stride` 定位各块。Python 在 `Ac4Block.slots` 中保留这些身份。每条更新的 `signal_index` 同时索引本块的信号和身份。
+
+| `kind` | 身份字段 | 编号规则 |
+| --- | --- | --- |
+| `OOA_OAMD_BED` | `bed_instance`、`bed_role` | 床实例从 0 开始，续接沿用同一实例。独立 LFE 使用 `OOA_BED_LFE` |
+| `OOA_OAMD_ISF` | `isf_format`、`isf_ring`、`isf_number` | 环内编号从 1 开始。例如配置 0 的两条双路子流依次为 M1、M2 和 M3、U1 |
+| `OOA_OAMD_DYNAMIC` | `dynamic_ordinal` | 只给动态点连续编号，从 0 开始 |
+
+[组 OAMD 解析器](../../src/ac4/oamd.cpp)在各信号的声明位置读取活动状态、增益、优先级和时序，仅为动态点读取空间属性。增益码 `11` 可引用同一时刻前一路静态信号。解析完成后，解码器将独立 LFE 移至第 0 路，同步调整 PCM、身份和更新索引。即使本块更新次数为零，身份仍随对应的 PCM 交付，预读和排空时也保持对应关系。
+
+[解码器](../../src/ac4/asf_decoder.cpp)在移动 LFE 前比较所选组的完整身份序列。即使路数相同，组装一个编码帧期间更换身份也会返回 `OOA_CORRUPT`，连续编码帧间更换身份返回 `OOA_UNSUPPORTED`。序号 0 的独立拼接帧可以重新声明身份并重建 OAMD 历史，仍须保持各子流宽度和独立 LFE 的编码位置。例见[分片与拼接测试](../../tests/ac4_objects_host.py)。
 
 ## A-JOC 组时序
 
@@ -117,6 +134,6 @@ ABI 1.91 提供 `OOA_CAP_AC4_OAMD_ANCHORS`。在分区、发散和宽度绑定�
 
 ## 支持边界与验证
 
-公共附加表和位置精化以外的逐对象附加数据超出当前范围，绑定时返回 `OOA_UNSUPPORTED`。绑定读取器遇到屏幕或距离字段且未启用 `OOA_AC4_BIND_ANCHORS` 时也返回 `OOA_UNSUPPORTED`。属性截断、时刻冲突和缺少预测值由 `OOA_STAGE_OAMD` 报告损坏。独立 OAMD 子流末尾仅允许字节对齐，内嵌 OAMD 之后允许音频元素填充。单独选择 `OOA_AC4_DIRECT_OBJECTS` 只读取直接编码对象信号。
+公共附加表和位置精化以外的逐对象附加数据超出当前范围，绑定时返回 `OOA_UNSUPPORTED`。绑定读取器遇到屏幕或距离字段且未启用 `OOA_AC4_BIND_ANCHORS` 时也返回 `OOA_UNSUPPORTED`。属性截断、时刻冲突和缺少预测值由 `OOA_STAGE_OAMD` 报告损坏。独立 OAMD 子流末尾仅允许字节对齐，内嵌 OAMD 之后允许音频元素填充。单独选择 `OOA_AC4_DIRECT_OBJECTS` 只读取动态子流的全频信号。
 
-[位流向量](../../tests/ac4_oamd_tests.cpp)覆盖跨对象增益、时间复用、三轴差分、边界时刻和截断。[直接对象](../../tests/ac4_objects_host.py)与 [A-JOC 宿主测试](../../tests/ac4_ajoc_host.py)用自写 AC-4 帧核对 PCM、更新次序、预读和排空。[组时序测试](../../tests/ac4_group_timing.py)比较内嵌与独立时序的对象 PCM 和属性，并核对 5.1.4 的逐样本增益。[点对象渲染](ac4-scene.md)由独立的工作线程入口处理。商业编码器参考另行验证。
+[位流向量](../../tests/ac4_oamd_tests.cpp)覆盖跨对象增益、时间复用、三轴差分、边界时刻和截断。[直接对象](../../tests/ac4_objects_host.py)与 [A-JOC 宿主测试](../../tests/ac4_ajoc_host.py)用自写 AC-4 帧核对 PCM、更新次序、预读和排空。[组时序测试](../../tests/ac4_group_timing.py)比较内嵌与独立时序的对象 PCM 和属性，并核对 5.1.4 的逐样本增益。[扬声器渲染](ac4-scene.md)按动态点位置和静态身份计算输出，ISF 需有对应布局的矩阵。[场景测试](../../tests/ac4_scene.py)覆盖同床和分床的后环绕折叠、带符号的 ISF 系数及缺少矩阵时的拒绝。商业编码器参考另行验证。

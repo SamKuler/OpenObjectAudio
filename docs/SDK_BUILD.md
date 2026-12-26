@@ -147,16 +147,18 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 
 四种配置均可构建 [A-JOC 读取器](formats/ac4-ajoc.md)。宿主按[所需输出](HOST_API.md#ac-4-的-c-接口)查询能力，在创建时从下表选择一种模式。`--with-ac4-ajoc` 包含 `--with-ac4-asf` 的全部能力。
 
-| 构建选项 | A-JOC 能力 | 创建标志 | 输出 |
+| 构建选项 | AC-4 能力 | 创建标志 | 输出 |
 | --- | --- | --- | --- |
 | `--with-ac4-asf` | `ac4_ajoc_core`（1.65） | `OOA_AC4_AJOC_CORE` | 静态 5.0 或 5.1 下混 |
+| `--with-ac4-asf` | `ac4_direct_slots`（1.109） | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_BIND_OAMD \| OOA_AC4_DIRECT_BIND_SLOTS` | [直接信号](formats/ac4.md#多子流直接对象)的声床、ISF 和动态身份 |
 | `--with-ac4-ajoc` | `ac4_ajoc_objects`（1.65） | `OOA_AC4_AJOC_OBJECTS` | 从静态 5.0 下混按干声矩阵重构的对象信号与 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_ajoc_wet`（1.66） | `OOA_AC4_AJOC_WET` | 从静态 5.0 或 5.1 下混按干湿声矩阵重构的对象信号与 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive`（1.72） | `OOA_AC4_AJOC_ADAPTIVE` | 从自适应下混按干湿声矩阵重构的对象信号与 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_direct_qmf`（1.75） | `OOA_AC4_DIRECT_OBJECTS \| OOA_AC4_DIRECT_QMF` | [直接对象 QMF 时钟](formats/ac4.md#直接对象的-qmf-时钟) |
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive_core`（1.73） | `OOA_AC4_AJOC_ADAPTIVE_CORE` | [下混对象](formats/ac4-ajoc.md#自适应-core)与第一段 OAMD 更新 |
+| `--with-ac4-ajoc` | `ac4_ajoc_slots`（1.109） | 对对象模式追加 `OOA_AC4_AJOC_BIND_SLOTS` | [床、ISF、动态与独立 LFE 的身份](formats/ac4-ajoc.md#信号身份) |
 
-自适应模式接收 1–16 路全频下混，最多重构 17 个全频动态对象，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa streams decode ac4-ajoc-adaptive`。
+自适应模式接收 1–16 路全频下混，最多重构 17 个全频信号，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa streams decode ac4-ajoc-adaptive`。
 
 ABI 1.86 起，`--with-ac4-asf` 提供 [`ac4_playback`](HOST_API.md#ac-4-多节目切换)，同一会话内不同节目的输出模式分别受构建能力约束。
 
