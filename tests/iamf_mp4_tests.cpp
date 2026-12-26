@@ -387,6 +387,76 @@ void a_track_beyond_a_limit_leaves_the_others() {
     }
 }
 
+// The second sample entry switches to a different data reference. Only
+// references a sample entry names need to be self-contained.
+void sample_data_references() {
+    const auto first = mp4::presentations(), second = mp4::bed_alone();
+    const auto local = mp4::full("url ", 0, 1, {});
+    const auto external = mp4::full("url ", 0, 0, {'a', 0});
+    auto file = mp4::write(first, {.then = {second}, .data_references = {local, external, local}});
+    const auto entry = std::ranges::search(file, mp4::audio_entry("iamf", mp4::iacb(second.descriptors, 1)));
+    CHECK(!entry.empty());
+    auto& index = entry.begin()[15]; // Low byte of data_reference_index.
+    index = 3;
+    const auto good = parse(file);
+    CHECK(good.status == IamfMp4Status::ok && good.tracks.size() == 1);
+    const auto start = first.units.size(), end = start + second.units.size();
+    CHECK(good.tracks[0].samples.size() == end);
+    const auto frames = decode(run_sequence(file, good.tracks[0], start, end), {});
+    const auto raw = decode(second.raw(), {});
+    CHECK(frames.size() == second.units.size());
+    for (std::size_t i = 0; i < frames.size(); ++i) same_frame(frames[i], raw.at(i));
+    index = 2;
+    const auto other = parse(file);
+    CHECK(other.status == IamfMp4Status::unsupported && other.tracks.empty());
+    CHECK(other.error_offset == std::size_t(std::ranges::search(file, external).begin() - file.begin()));
+    index = 4;
+    CHECK(parse(file).status == IamfMp4Status::invalid_data);
+}
+
+void sample_payloads_stay_in_media() {
+    const auto s = mp4::presentations();
+    // Last byte in moov, inside the file but outside the media.
+    const auto crossing = parse(mp4::write(s, {.chunk_offset_shift = 1}));
+    CHECK(crossing.status == IamfMp4Status::invalid_data && crossing.tracks.empty());
+    for (const bool fragmented : {false, true}) {
+        auto file = mp4::write(s, {.fragmented = fragmented, .fragments = 2});
+        const auto mdat = std::ranges::search(file, std::string_view("mdat"));
+        CHECK(!mdat.empty());
+        // A 'free' box may contain the very same decodable bytes.
+        std::ranges::copy(std::string_view("free"), mdat.begin());
+        const auto padding = parse(file);
+        CHECK(padding.status == IamfMp4Status::invalid_data && padding.tracks.empty());
+        CHECK(padding.error_offset == std::size_t(mdat.end() - file.begin()));
+    }
+    auto empty = s;
+    empty.units[1].clear();
+    CHECK(parse(mp4::write(empty)).status == IamfMp4Status::invalid_data);
+}
+
+// A conflict can be decided only after reading every fragment: an explicit
+// mapping anywhere supersedes distances inferred from unreferenced descriptions.
+void roll_conflict_is_local_to_one_track() {
+    const auto s = mp4::presentations();
+    const auto reference = decode(s.raw(), {});
+    for (auto placement : {mp4::RollPlacement::fragment, mp4::RollPlacement::fragment_described}) {
+        auto file = mp4::write(mp4::bed_alone(4), {.fragmented = true, .fragments = 2, .more_iamf = {s},
+                                                   .roll = -1, .roll_placement = placement});
+        const auto description = std::ranges::search(file, mp4::roll_description(-1, 1));
+        CHECK(!description.empty());
+        description.end()[-1] = 0xfe; // Only track 1 of fragment 1 has distance -2.
+        const auto result = parse(file);
+        CHECK(result.status == IamfMp4Status::ok && result.tracks.size() == 1 && result.all_tracks.size() == 2);
+        CHECK(result.all_tracks[0].status == IamfMp4Status::invalid_data && result.all_tracks[0].error_offset > 0);
+        const auto& kept = result.tracks.front();
+        CHECK(kept.index == 1 && kept.roll_distance == -1 && kept.roll_samples == s.units.size());
+        CHECK(kept.roll_implied == (placement == mp4::RollPlacement::fragment_described));
+        const auto actual = decode(sequence(file, kept, 0, kept.samples.size()), {});
+        CHECK(actual.size() == reference.size());
+        for (std::size_t i = 0; i < actual.size(); ++i) same_frame(actual[i], reference[i]);
+    }
+}
+
 void refusals() {
     const auto s = mp4::presentations();
     auto expect = [](const IamfMp4File& f, IamfMp4Status status, std::string_view text) {
@@ -467,6 +537,9 @@ int main() {
         sample_entries_start_sequences();
         every_track_is_summarised();
         a_track_beyond_a_limit_leaves_the_others();
+        sample_data_references();
+        sample_payloads_stay_in_media();
+        roll_conflict_is_local_to_one_track();
         refusals();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

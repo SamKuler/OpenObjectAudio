@@ -54,6 +54,12 @@ int main(int argc, char** argv) {
         fragmented.roll = -1;
         fragmented.roll_placement = mp4::RollPlacement::fragment;
         write(dir / "fragmented.mp4", mp4::write(sequence, fragmented));
+        // The stereo bed's fragments overlap by one tick. The second track
+        // follows its data and has a gap from 1272 to 1536.
+        fragmented.base_is_moof = false;
+        fragmented.more_iamf = {sequence};
+        fragmented.fragment_times = {1, 312, 960, 1536};
+        write(dir / "timeline.mp4", mp4::write(mp4::bed_alone(4), fragmented));
         // The sequence, then the same elements with the bed at -6 dB in a second sample entry.
         write(dir / "entries.mp4", mp4::write(sequence, {.then = {mp4::presentations(-6 * 256)}, .roll = -2}));
         // Stereo, 3.1.2, 5.1.2 and 7.1.4 layers of one element.

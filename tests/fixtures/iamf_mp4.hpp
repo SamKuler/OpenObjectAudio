@@ -162,6 +162,8 @@ struct Options {
     RollPlacement roll_placement = RollPlacement::movie;
     std::optional<std::uint32_t> roll_members; // An 'sbgp' that maps only the first samples.
     std::uint32_t timescale = 48000;
+    std::vector<Bytes> data_references; // IAMF 'dref' entries; default one self-contained 'url '.
+    std::vector<std::uint64_t> fragment_times; // Optional 'tfdt' values in file order.
 };
 
 inline void be64(Bytes& out, std::uint64_t value) {
@@ -221,7 +223,8 @@ inline Bytes iacb(const Bytes& descriptors, unsigned version) {
 }
 
 inline Bytes track_box(std::uint32_t id, std::uint32_t timescale, const Bytes& entries, std::uint32_t entry_count,
-                       const Bytes& tables, const Bytes& edts, std::string_view handler = "soun") {
+                       const Bytes& tables, const Bytes& edts, std::string_view handler = "soun",
+                       const std::vector<Bytes>& references = {}) {
     Bytes tkhd;
     be32(tkhd, 0);
     be32(tkhd, 0);
@@ -244,8 +247,9 @@ inline Bytes track_box(std::uint32_t id, std::uint32_t timescale, const Bytes& e
     Bytes stbl = full("stsd", 0, 0, stsd);
     append(stbl, tables);
     Bytes dref;
-    be32(dref, 1);
-    append(dref, full("url ", 0, 1, {}));
+    be32(dref, references.empty() ? 1 : static_cast<std::uint32_t>(references.size()));
+    if (references.empty()) append(dref, full("url ", 0, 1, {}));
+    for (const auto& reference : references) append(dref, reference);
     Bytes minf = handler == "vide" ? full("vmhd", 0, 1, Bytes(8, 0)) : full("smhd", 0, 0, Bytes(4, 0));
     append(minf, box("dinf", full("dref", 0, 0, dref)));
     append(minf, box("stbl", stbl));
@@ -399,7 +403,8 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
         for (std::size_t i = 0; i < tracks.size(); ++i) {
             const auto& track = tracks[i];
             if (track.iamf)
-                append(moov, track_box(track.id, o.timescale, entries_of(track), entry_count(track), tables[i], edts));
+                append(moov, track_box(track.id, o.timescale, entries_of(track), entry_count(track), tables[i], edts,
+                                       "soun", o.data_references));
             else
                 append(moov, track_box(track.id, video_timescale, entries_of(track), 1, tables[i], {}, "vide"));
         }
@@ -592,7 +597,8 @@ inline Bytes write(const Sequence& s, const Options& o = {}) {
                 const std::uint32_t description = track.iamf && first < end ? track.description[first] : 1;
                 if (description != 1) be32(tfhd, description);
                 Bytes tfdt;
-                be64(tfdt, decode[t]);
+                const auto index = f * tracks.size() + t;
+                be64(tfdt, index < o.fragment_times.size() ? o.fragment_times[index] : decode[t]);
                 const bool offsets = std::ranges::any_of(track.offsets, [](std::int32_t v) { return v != 0; });
                 // The legacy base of a later traf is the end of the previous one's data.
                 const bool data_offset = o.base_is_moof || t == 0;

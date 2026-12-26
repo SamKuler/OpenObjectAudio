@@ -448,13 +448,12 @@ ooa_status OOA_CALL iamf_mp4_locate(const ooa_iamf_mp4* m, uint32_t index, uint6
     const auto* t = track(m, index);
     if (!t) return OOA_INVALID_ARGUMENT;
     const auto& samples = t->samples;
-    if (samples.empty()) return OOA_NOT_FOUND;
-    const auto& last = samples.back();
-    if (decode_time >= last.decode_time + last.duration) return OOA_NOT_FOUND;
-    // The last sample that starts at or before decode_time; sample 0 for an earlier time.
+    // Fragment times may leave a gap before the first sample or between runs.
     const auto after = std::upper_bound(samples.begin(), samples.end(), decode_time,
                                         [](uint64_t time, const auto& s) { return time < s.decode_time; });
-    const auto at = static_cast<size_t>(after == samples.begin() ? 0 : after - samples.begin() - 1);
+    if (after == samples.begin()) return OOA_NOT_FOUND;
+    const auto at = static_cast<size_t>(after - samples.begin() - 1);
+    if (decode_time - samples[at].decode_time >= samples[at].duration) return OOA_NOT_FOUND;
     const auto start = ooa::iamf_mp4_preroll_start(*t, at);
     ooa_iamf_mp4_locate_view v{};
     v.sample = at;

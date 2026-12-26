@@ -166,7 +166,14 @@ inline std::vector<Box> rest(Cursor& c) {
     return children(c.take(c.remaining()), offset);
 }
 
-inline void local_media(const std::vector<Box>& info, unsigned index, std::uint64_t where, std::string_view format) {
+struct DataReferences {
+    std::uint64_t offset;
+    std::vector<Box> entries;
+};
+
+// Parse the track's table once. Only references selected by sample entries
+// need to point to the current file.
+inline DataReferences data_references(const std::vector<Box>& info, std::uint64_t where, std::string_view format) {
     const auto* dinf = unique_box(info, code("dinf"));
     if (!dinf) invalid(where, "missing " + std::string(format) + " data information");
     const auto data = children(dinf->body, dinf->body_offset);
@@ -175,12 +182,21 @@ inline void local_media(const std::vector<Box>& info, unsigned index, std::uint6
     auto c = dref->cursor();
     version_zero(c);
     const auto count = c.u32();
-    const auto refs = rest(c);
-    if (refs.size() != count || !index || index > count) invalid(dref->offset, "invalid " + std::string(format) + " data reference");
-    const auto& ref = refs[index - 1];
+    DataReferences refs{dref->offset, rest(c)};
+    if (refs.entries.size() != count) invalid(refs.offset, "invalid " + std::string(format) + " data reference");
+    return refs;
+}
+
+inline void local_media(const DataReferences& refs, unsigned index, std::string_view format) {
+    if (!index || index > refs.entries.size()) invalid(refs.offset, "invalid " + std::string(format) + " data reference");
+    const auto& ref = refs.entries[index - 1];
     auto body = ref.cursor();
     if (ref.type != code("url ") || body.u32() != 1 || body.remaining())
         fail(Issue::unsupported, ref.offset, "external " + std::string(format) + " media");
+}
+
+inline void local_media(const std::vector<Box>& info, unsigned index, std::uint64_t where, std::string_view format) {
+    local_media(data_references(info, where, format), index, format);
 }
 
 inline void apply_sync_samples(auto& track, const std::vector<Box>& table) {

@@ -288,6 +288,38 @@ static void test_mp4(const char* name, uint32_t track, uint32_t tracks, const by
     api.iamf_mp4_release(file);
 }
 
+/* A track with a nonzero origin and a gap between fragments. The other track
+   has overlapping fragments and cannot provide a unique sample for a time. */
+static void test_fragment_times(const decoded* whole) {
+    bytes source = load("timeline.mp4");
+    ooa_iamf_mp4* file = open_mp4(&source);
+    ooa_iamf_mp4_locate_view at = INIT(ooa_iamf_mp4_locate_view);
+    CHECK(api.iamf_mp4_locate(file, 1, 311, &at) == OOA_NOT_FOUND);
+    CHECK(api.iamf_mp4_locate(file, 1, 312, &at) == OOA_OK && at.sample == 0);
+    CHECK(api.iamf_mp4_locate(file, 1, 1271, &at) == OOA_OK && at.sample == 1);
+    CHECK(api.iamf_mp4_locate(file, 1, 1272, &at) == OOA_NOT_FOUND);
+    CHECK(api.iamf_mp4_locate(file, 1, 1535, &at) == OOA_NOT_FOUND);
+    CHECK(api.iamf_mp4_locate(file, 1, 1536, &at) == OOA_OK && at.sample == 2);
+    CHECK(api.iamf_mp4_locate(file, 1, 2416, &at) == OOA_NOT_FOUND);
+    CHECK(api.iamf_mp4_locate(file, 1, 2415, &at) == OOA_OK && at.sample == 3);
+    CHECK(at.preroll_sample == 2 && at.preroll_decode_time == 1536);
+    decoded seek = {0}, expected = *whole;
+    read_track(file, 1, &source, at.preroll_sample, (int64_t)at.preroll_decode_time, &seek);
+    CHECK(seek.count == 2);
+    expected.start[2] = 1536;
+    expected.start[3] = 1536 + frame;
+    same_frame(&seek, 0, &expected, 2);
+    same_frame(&seek, 1, &expected, 3);
+    free_decoded(&seek);
+
+    ooa_iamf_mp4_track_view bad = INIT(ooa_iamf_mp4_track_view);
+    CHECK(api.iamf_mp4_track(file, 0, &bad) == OOA_OK && !bad.readable && bad.status == OOA_CORRUPT);
+    CHECK(bad.error_offset > 0 && bad.error_offset < source.size);
+    CHECK(api.iamf_mp4_locate(file, 0, 960, &at) == OOA_INVALID_ARGUMENT);
+    api.iamf_mp4_release(file);
+    free(source.data);
+}
+
 /* A track of two IA sequences, the presentations of presentations.iamf and the same elements with the
    bed at -6 dB, each in its own sample entry: every sample view names its entry and gives that entry's
    descriptors as they lie in the file; the second run, read after its own descriptors from its decode
@@ -672,6 +704,7 @@ int main(int argc, char** argv) {
 
     test_mp4("plain.mp4", 1, 3, &raw, &whole);
     test_mp4("fragmented.mp4", 0, 1, &raw, &whole);
+    test_fragment_times(&whole);
     test_sample_entries(&whole);
     test_scalable_layers();
     test_expanded_layouts();

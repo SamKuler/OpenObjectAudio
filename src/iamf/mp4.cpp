@@ -118,6 +118,7 @@ struct IamfFormat {
     using Edit = IamfMp4Edit;
     using Limits = IamfMp4Limits;
     static constexpr auto composition_error = "composition offsets in an IAMF track";
+    std::vector<MediaExtent> media;
     std::map<std::uint32_t, TrackRoll> rolls;
 
     static bool selected(const File& file) { return file.iamf_entry_seen; }
@@ -128,11 +129,11 @@ struct IamfFormat {
     }
 
     // AudioSampleEntry('iamf') with its IAConfigurationBox (section 6.2.3, 6.2.4).
-    static IamfMp4SampleEntry sample_entry(const Box& entry) {
+    static IamfMp4SampleEntry sample_entry(const Box& entry, const DataReferences& refs) {
         IamfMp4SampleEntry out;
         auto c = entry.cursor();
         c.skip(6); // SampleEntry reserved
-        c.skip(2); // data_reference_index
+        local_media(refs, static_cast<unsigned>(c.uint(2)), "IAMF");
         const auto version = c.uint(2);
         if (version != 0)
             fail(Issue::unsupported, entry.offset, "IAMF sample entry is not a version 0 AudioSampleEntry");
@@ -153,15 +154,21 @@ struct IamfFormat {
         return out;
     }
 
-    static void configure(Track& out, const IamfMp4TrackSummary&, const std::vector<Box>&,
+    static void configure(Track& out, const IamfMp4TrackSummary&, const std::vector<Box>& info,
                           const std::vector<Box>& entries) {
+        const auto refs = data_references(info, entries.front().offset, "IAMF");
         for (const auto& entry : entries) {
             if (entry.type != code("iamf"))
                 fail(Issue::unsupported, entry.offset, "an IAMF track with sample entries of another type");
-            out.entries.push_back(sample_entry(entry));
+            out.entries.push_back(sample_entry(entry, refs));
         }
         out.descriptors = out.entries.front().descriptors;
         out.descriptors_offset = out.entries.front().descriptors_offset;
+    }
+
+    void validate(const Track&, const Sample& sample) const {
+        if (!sample.size) invalid(sample.offset, "empty IAMF sample");
+        media_extent(media, sample, "IAMF");
     }
 
     void initial(const Track& out, const std::vector<Box>& table, std::uint64_t offset) {
@@ -174,6 +181,13 @@ struct IamfFormat {
 
     void fragment(const Track& track, const std::vector<Box>& boxes, std::size_t first_sample,
                   std::uint64_t offset) {
+        // Each run advances by nonnegative durations. A new fragment may
+        // introduce a gap, but a time must still identify at most one sample.
+        if (first_sample && first_sample < track.samples.size()) {
+            const auto& previous = track.samples[first_sample - 1];
+            if (track.samples[first_sample].decode_time < previous.decode_time + previous.duration)
+                invalid(offset, "overlapping IAMF sample times");
+        }
         auto& roll = rolls[track.track_id];
         const auto local = roll_descriptions(boxes);
         const auto default_index = local && local->default_index ? 0x10000 + local->default_index
@@ -188,12 +202,17 @@ struct IamfFormat {
             const auto& roll = rolls.at(track.track_id);
             track.roll_implied = !roll.mapped && roll.implied_members;
             const auto& distances = track.roll_implied ? roll.implied_distances : roll.distances;
-            if (distances.size() > 1)
-                invalid(track.roll_implied ? roll.implied_conflict : roll.conflict,
-                        "an IAMF track with several roll distances");
+            if (distances.size() > 1) {
+                Failure{Issue::invalid_data, track.roll_implied ? roll.implied_conflict : roll.conflict,
+                        "an IAMF track with several roll distances"}.report(file.all_tracks[track.index]);
+                continue;
+            }
             if (!distances.empty()) track.roll_distance = *distances.begin();
             track.roll_samples = track.roll_implied ? roll.implied_members : roll.members;
         }
+        std::erase_if(file.tracks, [&](const Track& track) {
+            return file.all_tracks[track.index].status != IamfMp4Status::ok;
+        });
         if (!file.tracks.empty()) return;
         const auto first = std::ranges::find_if(file.all_tracks, &IamfMp4TrackSummary::iamf);
         if (first == file.all_tracks.end()) {
@@ -207,6 +226,14 @@ struct IamfFormat {
         file.message = first->message;
     }
 };
+
+// Seeking needs the entry boundary only inside the pre-roll window.
+std::size_t run_start(const IamfMp4Track& track, std::size_t sample, std::size_t earliest) noexcept {
+    const auto& samples = track.samples;
+    if (sample >= samples.size()) return sample;
+    while (sample > earliest && samples[sample - 1].entry == samples[sample].entry) --sample;
+    return sample;
+}
 } // namespace
 
 IamfMp4File read_iamf_mp4(std::uint64_t file_size, const IamfMp4ReadAt& read, const IamfMp4Limits& limits) {
@@ -219,14 +246,11 @@ std::size_t iamf_mp4_preroll_start(std::size_t target, std::int16_t roll_distanc
 }
 
 std::size_t iamf_mp4_run_start(const IamfMp4Track& track, std::size_t sample) noexcept {
-    const auto& samples = track.samples;
-    if (sample >= samples.size()) return sample;
-    while (sample > 0 && samples[sample - 1].entry == samples[sample].entry) --sample;
-    return sample;
+    return run_start(track, sample, 0);
 }
 
 std::size_t iamf_mp4_preroll_start(const IamfMp4Track& track, std::size_t target) noexcept {
-    return std::max(iamf_mp4_preroll_start(target, track.roll_distance.value_or(0)), iamf_mp4_run_start(track, target));
+    return run_start(track, target, iamf_mp4_preroll_start(target, track.roll_distance.value_or(0)));
 }
 
 } // namespace ooa
