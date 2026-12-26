@@ -112,6 +112,7 @@ MPEGH_FD_MIN_MINOR = {
     "mpegh_fd_prediction": 83,
     "mpegh_fd_hoa_variable": 86,
     "mpegh_fd_hoa_vectors": 87,
+    "mpegh_fd_bed_downmix": 108,
 }
 MPEGH_FD_FEATURES = tuple(MPEGH_FD_MIN_MINOR)
 AC4_ASF_EXTENSIONS = {

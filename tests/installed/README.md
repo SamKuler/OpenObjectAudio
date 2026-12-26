@@ -40,7 +40,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 
 安装目录含 `bin/ooa` 时，消费工程通过 `ooa inspect --help` 识别可用命令。两种 CLI 都逐字段核对其能力报告，并按可用模块逐样本比较 WAVE 输出。文件 CLI 还核对分段报告、信号身份、场景元数据与显式渲染算法。精简的 `stream-tools` 使用默认渲染算法。直接运行 `python_wrapper_tests.py` 测试精简 CLI 时加上 `--stream-cli`。
 
-`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。ABI 1.104 至 1.107 的默认核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;truehd_segments;dts_uhd_objects;dts_uhd_sync"`。ABI 1.99 至 1.103 省略 `truehd_segments`。ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
+`OOA_EXPECTED_FEATURES` 要求库报告的可用能力恰为所列各项。ABI 1.104 起，默认核心 SDK 使用 `"-DOOA_EXPECTED_FEATURES=truehd_decode;truehd_segments;dts_uhd_objects;dts_uhd_sync"`。ABI 1.99 至 1.103 省略 `truehd_segments`。ABI 1.71 的 `read` SDK 使用 `"-DOOA_EXPECTED_FEATURES=decode;joc;adm_read;truehd_decode;dts_decode;dts_fixed_heights;dts_uhd_objects;mpegh_fd;mpegh_fd_dependent;mpegh_fd_short;mpegh_fd_kbd;mpegh_fd_tns;mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects"`。验证 ABI 1.70 的 `read` SDK 时，列表保留到 `mpegh_fd_bed`。
 
 [`tools/build_sdk.py`](../../docs/SDK_BUILD.md) 在迁移安装目录后自动运行本工程，并传入构建树中可用的测试素材生成器。配置 `OOA_EXPECTED_FEATURES` 后，同一 [S-ADM C11 宿主](../adm_serial_host_tests.c)按 `adm_read` 的启用状态测试逐帧交付或功能缺席时的返回值。手工配置可选用以下参数。
 
@@ -49,6 +49,7 @@ Windows 通过 `PATH` 查找 DLL。各测试运行时把迁移后安装目录的
 - 提供 `OOA_DTS_TEST_FIXTURE` 且 `OOA_EXPECTED_FEATURES` 包含 `dts_uhd_objects` 时，`ooa.installed_dts_xll` 经安装的 C 接口读取独立 XLL。覆盖逐帧静音、淡入、跨包及预卷后的 PCM 和错误诊断。
 - `-DOOA_EXPECT_DTS_LBR=ON` 让 `ooa.installed_dts_express` 用安装的 C11 头文件和库验证 ABI 1.24 的节目选择。用自写立体声与 5.1 逐样本核对分块读取、快照和预卷。`OFF` 验证能力查询与创建结果。
 - `-DOOA_EXPECT_DTS_ACE=ON` 或 `OFF` 让 `ooa.installed_dts_ace` 用安装的 ABI 1.23 头文件与库校验原生 ACE 的能力查询和读取器配置。此项独立于 DTS Core、DCA 与测试素材生成器。
+- ABI 1.108 起，启用 MPEG-H FD 的 SDK 在 `OOA_EXPECTED_FEATURES` 中追加 `mpegh_fd_bed_downmix`。设置 `-DOOA_EXPECT_MPEGH_FD=ON` 后，[C11 宿主](../mpegh_host.c)以零标志查询 `OOA_CAP_MPEGH_FD_BED_DOWNMIX`，用 `OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX` 和目标 CICP 布局 `downmix_layout=2` 验证 5.1 声床下混后的立体声 PCM 与扬声器身份。[Python 宿主](../mpegh_host.py)用六路余弦信号和已知矩阵计算参考值，逐样本核对输出，并验证裁剪、重置和预卷。
 - ABI 1.102 起，`ac4_direct_lfe` 核对[直接对象 LFE](../ac4_direct_lfe.py)的信号顺序、绑定和渲染。ABI 1.103 起，`ac4_direct_substreams` 核对[同组多子流](../ac4_direct_substreams.py)的信号与元数据，含后置 LFE。
 - ABI 1.90 起，`ac4_oamd_width` 验证[对象宽度、分区、切换和重置](../ac4_width.py)。常规 SDK 使用[码本测试](../mpegh_codebook.py)核对缺表诊断与恢复。
 - ABI 1.91 起，`ac4_oamd_anchors` 验证[屏幕锚定、距离和节目切换](../ac4_anchors.py)。常规 SDK 关闭方向表及依赖它的空间预测。

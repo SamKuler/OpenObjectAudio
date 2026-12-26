@@ -729,7 +729,7 @@ directory.mkdir()
                  "mpegh_fd_separate;mpegh_fd_bed;mpegh_fd_objects;mpegh_fd_spread;"
                  "mpegh_fd_hoa;mpegh_fd_element_lengths;mpegh_fd_mae;"
                  "mpegh_fd_mae_position;mpegh_fd_mae_downmix;mpegh_fd_hoa_higher;mpegh_fd_prediction;"
-                 "mpegh_fd_hoa_variable;mpegh_fd_hoa_vectors")
+                 "mpegh_fd_hoa_variable;mpegh_fd_hoa_vectors;mpegh_fd_bed_downmix")
         expected = {"core": ([], "truehd_decode;truehd_segments;dts_uhd_objects;dts_uhd_sync"),
                     "read": (["kissfft", "libear", "adm", "zlib"],
                              f"decode;joc;adm_read;truehd_decode;truehd_segments;dts_decode;dts_fixed_heights;dts_uhd_objects;dts_uhd_sync;{mpegh}"),
@@ -1830,6 +1830,29 @@ class PackageTests(unittest.TestCase):
                     package()
             shutil.copyfile(source / name, path)
 
+    def test_mpegh_bed_downmix_tracks_the_installed_abi_and_reader(self):
+        manifest, dependencies, digest = self.aac_notices(iamf=False)
+        manifest.write_text(json.dumps(dependencies))
+        downmix = "mpegh_fd_bed_downmix"
+        previous = [name for name, minor in build_sdk.MPEGH_FD_MIN_MINOR.items() if minor < 108]
+        current = [*previous, downmix]
+
+        def package(minor, features):
+            (self.sdk / "include/ooa/ooa.h").write_text(f"#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR {minor}u\n")
+            self.write_report(features=features, materials={"kissfft": {"sha256": digest}})
+            return self.package("native")
+
+        package(107, previous)
+        package(108, current)
+        for minor, features in ((107, current), (108, previous), (108, [downmix])):
+            with self.subTest(minor=minor, features=features), self.assertRaisesRegex(build_sdk.BuildError, downmix):
+                package(minor, features)
+        # The verifier must catch a consistent archive made by a stale packager.
+        with mock.patch.object(sdk_package, "check_mpegh_fd"):
+            stale = package(108, previous)
+        with self.assertRaisesRegex(build_sdk.BuildError, downmix):
+            self.verify(stale, "verify-missing-downmix")
+
     def test_legacy_mpegh_fd_shared_components(self):
         notices = "share/OpenObjectAudio/licenses/"
         metadata = {"abi": {"major": 1, "minor": 63}, "features": ["mpegh_fd"],
@@ -1840,9 +1863,6 @@ class PackageTests(unittest.TestCase):
                                                              "ffmpeg/ooa-mpegh-aac.json", "ffmpeg/MPEGH.md",
                                                              "ffmpeg/COPYING.LGPLv2.1")]}
         sdk_package.check_mpegh_fd(self.sdk, metadata)
-        with self.assertRaises(build_sdk.BuildError):
-            sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": {"major": 1, "minor": 101},
-                                                   "features": list(build_sdk.MPEGH_FD_FEATURES)})
         abi64 = {"major": 1, "minor": 64}
         history = ["mpegh_fd", "mpegh_fd_dependent"]
         sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi64, "features": history})
@@ -1880,6 +1900,8 @@ class PackageTests(unittest.TestCase):
         variable = [*prediction, "mpegh_fd_hoa_variable"]
         abi87 = {"major": 1, "minor": 87}
         vector = [*variable, "mpegh_fd_hoa_vectors"]
+        with self.assertRaisesRegex(build_sdk.BuildError, "missing MPEGH_AAC table receipt"):
+            sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": {"major": 1, "minor": 101}, "features": vector})
         sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi87, "features": vector})
         sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi86, "features": variable})
         sdk_package.check_mpegh_fd(self.sdk, {**metadata, "abi": abi83, "features": prediction})
@@ -2382,6 +2404,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["dts_uhd_sync"])
         self.assertFalse(local["features"]["ac4_asf"])
         self.assertFalse(local["features"]["mpegh_fd_bed"])
+        self.assertFalse(local["features"]["mpegh_fd_bed_downmix"])
         self.assertFalse(local["features"]["mpegh_fd_objects"])
         self.assertFalse(local["features"]["mpegh_fd_spread"])
         self.assertFalse(local["features"]["mpegh_fd_hoa"])

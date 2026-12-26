@@ -161,8 +161,10 @@ def check_mpegh_fd(root: Path, metadata: dict) -> None:
     abi = metadata["abi"]
     version = abi["major"], abi["minor"]
     for feature, minor in build_sdk.MPEGH_FD_MIN_MINOR.items():
-        if (feature in metadata["features"]) != (enabled and version >= (1, minor)):
-            raise BuildError(f"{feature} capability disagrees with MPEG-H FD reader or ABI")
+        required = enabled and version >= (1, minor)
+        if (feature in metadata["features"]) != required:
+            raise BuildError(f"{'Missing' if required else 'Unexpected'} {feature} for ABI "
+                             f"{version[0]}.{version[1]} with MPEG-H FD {'enabled' if enabled else 'disabled'}")
     # Native IAMF AAC-LC uses the MPEG-H scalefactor table even without the FD reader.
     dependencies = metadata["dependencies"]
     iamf = dependencies.get("iamf", {})
