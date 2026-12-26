@@ -413,12 +413,12 @@ BS.2125-1 不规定 S-ADM 的传输、分包及元数据与音频的配对方式
 
 缺口后的首个分片到达满 `timeout` 个样本（零值取 0.2 秒）、保留数或字节数超限、或调用 `finish()` 时，接收器放弃缺口并报告 `lost`。到达时刻恰好等于截止时刻的补片计为 `late`。`advance()` 可在没有分片时推进接收时刻。开头按相同规则等待，首批分片可以乱序到达。重复分片报告 `duplicate`，已放弃的序号报告 `late`。接收器保留最近 `max(1024, 4 × max_reorder)` 个序号的记录，更早的分片统一报告 `late`。
 
-`AdmSerialReceiver::create(options)` 按 PCM 样本解释媒体时间，初值取首个交付文档的原始时间戳，64 位按有符号整数解释。宿主也可提供同一时刻的两个时钟读数。以下配置将 90 kHz 媒体时间戳 90000 对应到 48 kHz 录音的样本 7。
+`AdmSerialReceiver::create(options)` 按 PCM 样本解释媒体时间，初值取首个交付文档的原始时间戳，64 位按有符号整数解释。宿主可用 `AdmSerialReceiver::create_with_clock(options, clock)` 指定同一时刻的两个时钟读数。以下配置将 90 kHz 媒体时间戳 90000 对应到 48 kHz 录音的样本 7。
 
 ```cpp
 ooa::AdmSerialReceiverOptions options;
 options.sample_rate = 48'000;
-auto receiver = ooa::AdmSerialReceiver::create(options, ooa::AdmSerialMediaClock{
+auto receiver = ooa::AdmSerialReceiver::create_with_clock(options, ooa::AdmSerialMediaClock{
     .ticks_per_second = 90'000, .timestamp = 90'000, .pcm_sample = 7});
 ```
 

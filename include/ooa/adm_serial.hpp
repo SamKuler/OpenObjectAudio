@@ -285,7 +285,7 @@ public:
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create(AdmSerialReceiverOptions options);
     // Convert each timestamp relative to the fixed anchor, rounding once to
     // the nearest PCM sample (ties toward later time). No PCM resampling.
-    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create(
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock(
         AdmSerialReceiverOptions options, AdmSerialMediaClock clock);
     OOA_CPP_PUBLIC ~AdmSerialReceiver() noexcept;
     AdmSerialReceiver(const AdmSerialReceiver&) = delete;

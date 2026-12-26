@@ -193,7 +193,8 @@ void check_serial() {
     ooa::AdmSerialReceiverOptions receive_options;
     receive_options.sample_rate = options.sample_rate;
     receive_options.timeout = 2;
-    auto receiver = ooa::AdmSerialReceiver::create(receive_options);
+    const auto make_receiver = &ooa::AdmSerialReceiver::create;
+    auto receiver = make_receiver(receive_options);
     const auto xml = serial_frame(2, "00:00:01.00000", "full", afe.c_str());
     const std::string_view text(xml);
     check(receiver->receive({0, 7, 1, false, true, text.substr(50)}).empty() &&
@@ -242,7 +243,8 @@ void check_serial() {
     const auto statics = afe.substr(0, channel_at) + afe.substr(channel_end);
     // A 90 kHz transport tick of 90000 coincides with the first PCM
     // sample delivered above. Four ticks later the next two samples start.
-    auto timed = ooa::AdmSerialReceiver::create(receive_options, {90'000, 90'000, received[0].pcm_start});
+    auto timed = ooa::AdmSerialReceiver::create_with_clock(
+        receive_options, {90'000, 90'000, received[0].pcm_start});
     check(timed->receive({1, 90'004, 0, true, true, chunk(statics, 1)}).empty() &&
           timed->receive({2, 90'004, 1, true, true, chunk(channel, 2)}).empty(), "premature divided frame");
     const auto parts = timed->finish();

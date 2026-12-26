@@ -1634,7 +1634,7 @@ struct Host {
     template <class Where>
     Host(AdmSerialReceiverOptions options, Where where, std::optional<AdmSerialMediaClock> clock = {}) {
         options.sample_rate = rate;
-        receiver = clock ? AdmSerialReceiver::create(options, *clock) : AdmSerialReceiver::create(options);
+        receiver = clock ? AdmSerialReceiver::create_with_clock(options, *clock) : AdmSerialReceiver::create(options);
         media.assign(std::size_t{total + 4 * frame_samples} * 2, 0.0f);
         for (unsigned k = 0; k < frames; ++k)
             std::copy_n(pcm().begin() + std::size_t{k} * frame_samples * 2, frame_samples * 2,
@@ -1976,7 +1976,7 @@ void receiver_counter_edges() {
     const auto start = time(10, 1);
     following.replace(following.find(start), start.size(), "10:00:01.00000");
     for (const auto ticks : {0u, rate, 90'000u}) {
-        receiver = ticks ? AdmSerialReceiver::create(options, {ticks, 32000, 32000})
+        receiver = ticks ? AdmSerialReceiver::create_with_clock(options, {ticks, 32000, 32000})
                          : AdmSerialReceiver::create(options);
         const auto next = 32000 + (ticks ? ticks : rate);
         CHECK(receiver->receive({1, 32000, 0, true, true, long_frame}).empty());
@@ -2023,7 +2023,7 @@ void receiver_media_clock() {
     // 1024 samples at 44.1 kHz occupy 102400/49 ticks at 90 kHz. Summing
     // rounded durations would drift across this sequence of 16-bit wraps.
     AdmSerialReceiverOptions options{.sample_rate = 44'100, .timestamp_bits = 16, .max_reorder = 100};
-    auto receiver = AdmSerialReceiver::create(options, {90'000, 0, 0});
+    auto receiver = AdmSerialReceiver::create_with_clock(options, {90'000, 0, 0});
     for (unsigned k = 0; k < 100; ++k) {
         auto f = intermediate(0);
         f.counter = k + 1;
@@ -2045,11 +2045,12 @@ void receiver_media_clock() {
 
 void receiver_media_boundaries() {
     AdmSerialReceiverOptions options{.sample_rate = rate, .timestamp_bits = 64};
-    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { (void)AdmSerialReceiver::create(options, {}); });
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
+            [&] { (void)AdmSerialReceiver::create_with_clock(options, {}); });
     const auto first = frame(full(0)), second = frame(full(1));
     // Both timestamps are half a sample behind. A change of sign around
     // the anchor must not insert a one-sample gap into continuous PCM.
-    auto half = AdmSerialReceiver::create(options, {96'000, 0, 0});
+    auto half = AdmSerialReceiver::create_with_clock(options, {96'000, 0, 0});
     CHECK(half->receive({1, UINT64_MAX, 0, true, true, first}).empty());
     CHECK(half->receive({2, 1919, 0, true, true, second}).empty());
     const auto continuous = half->finish();
@@ -2059,7 +2060,7 @@ void receiver_media_boundaries() {
     // A slower media clock permits a gap larger than int64_t even when
     // both PCM endpoints fit. Keep the last valid anchor for a retry.
     constexpr auto low = std::numeric_limits<std::int64_t>::min();
-    auto gap = AdmSerialReceiver::create(options, {24'000, 0, low});
+    auto gap = AdmSerialReceiver::create_with_clock(options, {24'000, 0, low});
     CHECK(gap->receive({1, 0, 0, true, true, first}).empty());
     CHECK(gap->receive({2, (std::uint64_t{1} << 62) + 480, 0, true, true, second}).empty());
     CHECK(gap->receive({3, 480, 0, true, true, second}).empty());

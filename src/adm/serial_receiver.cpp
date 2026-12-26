@@ -351,8 +351,8 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create(AdmSerialReceiverOp
     return std::unique_ptr<AdmSerialReceiver>(new AdmSerialReceiver(std::make_unique<Impl>(std::move(options))));
 }
 
-std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create(AdmSerialReceiverOptions options,
-                                                            AdmSerialMediaClock clock) {
+std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock(
+    AdmSerialReceiverOptions options, AdmSerialMediaClock clock) {
     if (!clock.ticks_per_second) misuse("S-ADM media clock requires a positive tick rate");
     auto receiver = create(std::move(options));
     receiver->impl_->media_clock = clock;
