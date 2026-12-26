@@ -426,6 +426,8 @@ ooa streams decode ac4-mix input.ac4 mix.f32le --mix main --mix-switch 120:combi
 
 摘要中的 `main_group`、`associated_group`（呈现内位置）、`associated_channels` 和 `associated_classifier` 描述首帧。`mix` 记录初始模式，`mix_switches` 统计流内已执行的切换指令，`associated_metadata_frames` 统计携带 `b_associated` 的帧数。`associated_gain_db` 以数字报告用户增益，`--associated-gain -inf` 将附属音频静音并报告字符串 `"-inf"`。双组混音使用文件接口 `ac4_mix`，核心 `ac4_reader` 接收单组呈现。
 
+主节目和附属音频的增益乘积分别舍入到双精度后相加。等增益的反相信号精确抵消。零增益路由跳过取样，混音结果转换到 float32 后，零值统一写为正零。
+
 [混音测试](../../tests/ac4_associated_mix.py)将两个编码元素分别解码，再按扬声器名称和增益独立计算各输出采样值，允许绝对误差小于 1×10⁻⁸。覆盖单声道与立体声、立体声与 5.1、5.1 与三种 7.0 的双向组合，核对呈现级 LFE 参数、文件回调顺序和模式切换。整帧测试覆盖组增益、`b_keep`、缩放、静音、声像和拼接增益隔离。分片测试在表 18 的 11 种时钟组合上逐样本核对编码帧内切换、角色顺序与物理槽位变化。另测预卷后的 5.1 回调、拼接跳相、末块排空、跨切换点的电影剪辑、缺片和浮点溢出定位。商业编码器和解码器对照待验证。
 
 ### 输入元数据

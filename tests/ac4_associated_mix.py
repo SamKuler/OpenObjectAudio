@@ -441,6 +441,43 @@ class AssociatedMix(unittest.TestCase):
                 self.assertGreater(max(map(abs, expected)), 0)
                 self.assertEqual(actual, expected)
 
+    def test_opposite_groups_cancel_at_equal_gain(self):
+        # Opposite book 1 coefficients. Verify the decoded inputs before
+        # testing cancellation at a non-binary group gain (−6 dB).
+        def tone(code):
+            return bits([(0, 2), (1, 1), (1, 6), (1, 4), (0, 5), (code, 5), (112, 8), (0, 1)])
+
+        def pair(gains):
+            return frame(0, 0, 0, presentation=presentation_data(0, gains=gains),
+                         main_audio=tone(0b01100), associated_audio=tone(0b01011))
+
+        data = pair([24, 24])
+        _, main = self.run_tool(data, '--mix', 'main')
+        _, other = self.run_tool(data, '--mix', 'associated')
+        self.assertTrue(any(main))
+        self.assertEqual(main, [-x for x in other])
+        _, mixed = self.run_tool(data)
+        self.assertEqual(sum(x != 0 for x in mixed), 0)
+        _, offset = self.run_tool(pair([24, 25]))
+        self.assertTrue(any(offset))
+        self.assertClose(offset, [x * (1 - db(-0.25)) for x in main])
+
+    def test_inactive_routes_leave_positive_silence(self):
+        # Only stereo commentary reaches this 5.1 presentation. Switching
+        # its muted main group in and out must preserve even the zero bits.
+        data = frame(0, 4, 1, presentation=presentation_data(4, gains=[63, 0]))
+        for mode in ('combined', 'associated'):
+            with self.subTest(mode=mode):
+                _, samples = self.run_tool(data, '--mix', mode)
+                self.assertTrue(any(samples[::6]))
+                for ch in range(2, 6):
+                    silent = samples[ch::6]
+                    self.assertFalse(any(struct.pack(f'<{len(silent)}f', *silent)))
+        _, quiet = self.run_tool(data, '--associated-gain', -400)
+        self.assertTrue(0 < max(map(abs, quiet)) < 1e-20)
+        _, underflow = self.run_tool(data, '--associated-gain', -1000)
+        self.assertFalse(any(struct.pack(f'<{len(underflow)}f', *underflow)))
+
     def test_mix_overflow_reports_the_source_frame(self):
         # Sixteen short windows, 65 SNF deltas of +4. Either mono element
         # fits in float32, but summing both exceeds the sample range.

@@ -253,6 +253,11 @@ std::vector<float> AssociatedMix::mix(const Envelope& envelope, const std::vecto
                                       const std::vector<float>& associated) const {
     const auto main_width = main_.channels(), associated_width = associated_.channels();
     const auto frames = main.size() / main_width;
+    // Round both scaled inputs independently. Contracting just one product
+    // into the addition leaves a residue for equal, opposite signals.
+    const auto contribution = [](const Gains::Source& source, const float* input) {
+        return source.gain == 0 ? 0.0 : std::fma(source.gain, static_cast<double>(input[source.channel]), 0.0);
+    };
     std::vector<float> out(frames * channels());
     for (std::size_t s = 0; s < envelope.size(); ++s) {
         const auto& gains = envelope[s];
@@ -260,9 +265,10 @@ std::vector<float> AssociatedMix::mix(const Envelope& envelope, const std::vecto
         for (std::size_t i = gains.start; i < end; ++i) {
             for (unsigned ch = 0; ch < channels(); ++ch) {
                 const auto& [m, a] = gains.speakers[ch];
-                const double sum = m.gain * main[i * main_width + m.channel] +
-                                   a.gain * associated[i * associated_width + a.channel];
-                out[i * channels() + ch] = pcm_sample(sum, PcmOverflow::filter);
+                const double sum = contribution(m, main.data() + i * main_width) +
+                                   contribution(a, associated.data() + i * associated_width);
+                const auto sample = pcm_sample(sum, PcmOverflow::filter);
+                out[i * channels() + ch] = sample == 0 ? 0.0f : sample;
             }
         }
     }
