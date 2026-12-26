@@ -423,6 +423,11 @@ struct Accumulator : PowerSum<double> {
             if (*layout == PsrLayout::surround_7_1_4 && add_face<upper74>(p, weight, hint)) return;
             if (*layout == PsrLayout::surround_5_1_4 && add_face<upper54>(p, weight, hint)) return;
         }
+#ifdef OOA_PSR_PAIRED
+        // Both hemispheres of 5.1 use the same faces. Fold their
+        // amplitudes before normalization, as in the grouped solve.
+        if (!layout && add_face<hull51, true>({p.x, p.y, std::abs(p.z)}, weight, hint)) return;
+#endif
         if (layout) pan(*layout, p, accumulate, hint);
         else accumulate(psr_51_raw(p, hint));
     }

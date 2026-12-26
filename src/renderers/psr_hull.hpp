@@ -204,45 +204,65 @@ template<std::size_t Vertices, std::size_t Faces>
 struct Hull {
     std::array<Triangle, Faces> triangles{};
 #ifdef OOA_PSR_PAIRED
-    // Project the upper half of an octahedron onto a square. A bin
-    // suggests one triangle or a pair of diagonal splits even after a
-    // large jump. Only the exact solver can accept the proposed face.
-    static constexpr unsigned width = 64;
-    std::array<RayHint, width * width> seeds{};
+    // At z=1 the heights project to (fx, ±fy) and (rx, ±ry). Edges
+    // to equatorial speakers extend along their horizontal directions.
+    // Test these boundaries in homogeneous coordinates to avoid a divide.
+    struct Regions {
+        double fx, fy, rx, ry;
+        double front_slope, side_slope, back_slope, rim_slope, diagonal_slope;
+
+        OOA_PSR_INLINE constexpr unsigned key(Vector p) const noexcept {
+            const auto [x, y, z] = p;
+            const double side = y < 0 ? -y : y;
+            const double span = side - fy * z;
+            const double aft = rx * z - x;
+            const double back = back_slope * aft;
+            // Fold left/right to identify the supporting face. Use
+            // signed y for both diagonals of the rear or polar quad.
+            const double split = aft > 0 ? back - ry * z : diagonal_slope * (x - fx * z) + fy * z;
+            return (x > fx * z + side_slope * std::max(span, 0.)) | ((aft > 0) << 1) |
+                   ((span > 0) << 2) | ((x < fx * z + front_slope * span) << 3) |
+                   ((side > ry * z + back) << 4) | ((span > rim_slope * (x - fx * z)) << 5) |
+                   ((y > 0) << 6) | ((y > -split) << 7) | ((y < split) << 8);
+        }
+    } regions{};
+    std::array<RayHint, 1 << 9> seeds{};
 
     template<class T>
     RayHint seed(Ray<T> p) const noexcept {
         return seed(Vector{p.x[0], p.y[0], p.z[0]});
     }
 
-    RayHint seed(Vector p) const noexcept {
-        const auto [x, y, z] = p;
-        const double scale = .5 * width / (std::abs(x) + std::abs(y) + z);
-        const auto bin = [&](double d) {
-            return std::min(width - 1, static_cast<unsigned>(d * scale + .5 * width));
-        };
-        return seeds[bin(x + y) * width + bin(x - y)];
-    }
+    OOA_PSR_INLINE RayHint seed(Vector p) const noexcept { return seeds[regions.key(p)]; }
 
-    consteval void index_faces() {
-        // Invert the projection at cell centres, using homogeneity of
-        // the solve to keep the direction in grid units. Short-circuit
-        // outside triangles to keep the larger table within constexpr limits.
+    consteval void index_faces(const std::array<Vector, Vertices>& speakers) {
+        // Each hull has four heights after its equatorial speakers.
+        constexpr auto ring = Vertices - 4;
+        const auto front = speakers[ring], rear = speakers[ring + 2];
+        const auto side = speakers[3], back = speakers[ring - 2];
+        const double fx = front.x / front.z, fy = front.y / front.z;
+        const double rx = rear.x / rear.z, ry = rear.y / rear.z;
+        regions = {fx, fy, rx, ry, speakers[0].x / speakers[0].y, side.x / side.y,
+                   -back.y / back.x, (fy - ry) / (fx - rx), (fy + ry) / (fx - rx)};
+
+        // Use the octahedral grid only to identify a candidate for
+        // each region. A miss or an edge still takes the ordered search.
+        constexpr unsigned width = 64;
         const auto* faces = triangles.data();
         for (unsigned i = 0; i < width; ++i) {
             for (unsigned j = 0; j < width; ++j) {
                 const double x = i + j + 1. - width, y = static_cast<double>(i) - j;
                 const Vector p{x, y, width - (x < 0 ? -x : x) - (y < 0 ? -y : y)};
-                auto& slot = seeds[i * width + j];
-                slot = {Faces, Faces};
+                RayHint slot{Faces, Faces};
                 for (std::uint8_t index = 0; index < Faces; ++index) {
                     const auto& tri = faces[index];
                     const auto* rows = tri.inverse.data();
-                    if (dot(rows[0], p) < -epsilon || dot(rows[1], p) < -epsilon ||
-                        dot(rows[2], p) < -epsilon) continue;
+                    if (dot(rows[0], p) <= interior || dot(rows[1], p) <= interior ||
+                        dot(rows[2], p) <= interior) continue;
                     if (slot.first == Faces) slot.first = index;
                     if (tri.sole_triangle || slot.first != index) {
                         slot.second = index;
+                        seeds[regions.key(p)] = slot;
                         break;
                     }
                 }
@@ -357,7 +377,7 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
     }
     if (count != Faces) throw "unexpected PSR hull topology";
 #ifdef OOA_PSR_PAIRED
-    result.index_faces();
+    result.index_faces(speakers);
 #endif
     return result;
 }
