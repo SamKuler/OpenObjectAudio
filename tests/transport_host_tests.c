@@ -236,6 +236,50 @@ static void eac3_stream(void) {
     api.destroy(handle);
 }
 
+static void eac3_dependent_queue(void) {
+    /* Two groups at 32 kHz. A three-block 5.1 primary and a stereo
+       dependent vary in byte length between groups. */
+    uint8_t au[256] = {
+        0x0b, 0x77, 0, 0x1f, 0xaf, 0x80, 0x04,
+        [64] = 0x0b, 0x77, 0x40, 0x1f, 0xa4, 0x80, 0x10, 0x20, /* Lrs/Rrs */
+        [128] = 0x0b, 0x77, 0, 0x20, 0xaf, 0x80,
+        [194] = 0x0b, 0x77, 0x40, 0x1e, 0xa4, 0x80, 0x10, 0x20
+    };
+    ooa_transport* h;
+    ooa_transport_result r;
+    ooa_transport_period p;
+    ooa_transport_delivery d;
+    uint8_t bytes[6144 * 4];
+    CHECK(api.create(OOA_TRANSPORT_AC3, &h) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(h, 1) == OOA_TRANSPORT_OK);
+    CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_OK);
+    carrier(&r.bursts[0], 128000, 2, 6144, 21, sizeof(au));
+    payload(&r.bursts[0], 8, au, sizeof(au));
+    CHECK(api.read_output(h, bytes, 4, &d) == OOA_TRANSPORT_OK);
+
+    /* The next period replaces Ls/Rs. Back-pressure keeps the old
+       programme and its clock visible until the last frame is read. */
+    au[70] = au[200] = 0x11;
+    au[71] = au[201] = 0x80;
+    CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_OUTPUT_FULL);
+    CHECK(api.peek_output(h, &p) == OOA_TRANSPORT_OK);
+    CHECK(p.source_rate_hz == 32000 && p.source_channels == 8 && p.first_carrier_frame == 1);
+    CHECK(api.read_output(h, bytes, sizeof(bytes), &d) == OOA_TRANSPORT_OK && d.carrier_frames == 6143);
+    CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_OK);
+    CHECK(api.peek_output(h, &p) == OOA_TRANSPORT_OK && p.first_carrier_frame == 6144 && p.source_channels == 6);
+
+    CHECK(api.reset(h) == OOA_TRANSPORT_OK);
+    au[200] = 0x10;
+    au[201] = 0x20; /* Different maps in one AU. */
+    CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_OK);
+    CHECK(api.peek_output(h, &p) == OOA_TRANSPORT_OK && !p.first_carrier_frame && !p.source_channels);
+    CHECK(api.read_output(h, bytes, sizeof(bytes), &d) == OOA_TRANSPORT_OK);
+    au[201] = 0x00; /* Empty explicit map cannot describe two coded channels. */
+    CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_REJECTED);
+    CHECK(r.error_offset == sizeof(au) + 194 && !r.burst_count);
+    api.destroy(h);
+}
+
 static void hd_core_prefix(ooa_transport_receiver* receiver, const uint8_t* wire, const uint8_t* au) {
     /* The 16384-byte Core can hide a complete 8192-byte period. Only a
        contradictory declaration permits the receiver to relock there. */
@@ -1082,6 +1126,7 @@ int main(int argc, char** argv) {
     ac3(argv[1], 0);
     ac3(argv[2], 1);
     eac3_stream();
+    eac3_dependent_queue();
     peek_periods();
     dts();
     sync_replay();

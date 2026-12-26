@@ -68,21 +68,19 @@ bool enhanced_metadata(Bits& bits, Header& h) noexcept {
     }
     if (bits.read()) mixing_metadata(bits, h);
     if (bits.read()) { // infomdate
-        bits.skip(5); // bsmod, copyrightb, origbs
+        h.bsmod = bits.read(3);
+        bits.skip(2); // copyrightb, origbs
         if (h.acmod == 2) bits.skip(4);
         if (h.acmod >= 6) bits.skip(2);
         skip_optional(bits, 8); // audprodi
         if (h.acmod == 0) skip_optional(bits, 8);
         if (h.sr_shift == 0) bits.skip(1); // sourcefscod
     }
-    if (h.stream_type == Eac3StreamType::independent && h.num_blocks != 6)
-        bits.skip(1); // convsync
-    if (h.stream_type == Eac3StreamType::converted_from_ac3) {
-        // E.1.2.2: blkid is implicit for six blocks. Table 4.13 describes
-        // the original AC-3 size code; frmsiz delimits this E-AC-3 frame.
-        const bool first_block = h.num_blocks == 6 || bits.read();
-        if (first_block && bits.read(6) > 37) return false;
-    }
+    if (h.stream_type != Eac3StreamType::dependent)
+        h.conversion_sync = h.num_blocks == 6 || bits.read();
+    // Table 4.13 describes the original AC-3 size code. frmsiz delimits this E-AC-3 frame.
+    if (h.stream_type == Eac3StreamType::converted_from_ac3 && h.conversion_sync && bits.read(6) > 37)
+        return false;
     return bits.ok();
 }
 
@@ -145,9 +143,8 @@ bool parse_header(std::span<const std::uint8_t> normalized, Header& out) noexcep
     if (bits.read()) { // addbsie
         const unsigned extra = bits.read(6);
         const unsigned first = bits.read(8);
-        // TS 103 420 8.3. A type-A flag requires a following complexity index.
+        out.addbsi_bytes = extra + 1;
         out.eac3_extension_type_a = out.is_eac3 && (first & 1);
-        if (out.eac3_extension_type_a && extra == 0) return false;
         bits.skip(extra * 8);
     }
     out.bsi_end = bits.position();

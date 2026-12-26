@@ -490,6 +490,9 @@ if(OOA_EAC3_NATIVE AND NOT TARGET kissfft::kissfft-double)
     message(FATAL_ERROR "OOA_EAC3_NATIVE requires OOA_KISSFFT_PREFIX")
 endif()
 option(OOA_BUILD_STREAMS "Build elementary stream probes and the independent transport module" ON)
+if(OOA_BUILD_STREAMS OR OOA_EAC3_NATIVE)
+    target_sources(ooa PRIVATE src/backends/eac3_header.cpp)
+endif()
 if(OOA_BUILD_STREAMS OR OOA_EAC3_NATIVE OR BUILD_TESTING)
     add_library(ooa_wave STATIC src/cli/wave.cpp src/cli/wave_input.cpp)
     target_link_libraries(ooa_wave PUBLIC ooa)
@@ -533,7 +536,6 @@ endif()
 if(OOA_EAC3_NATIVE)
     add_library(ooa_eac3_backend STATIC
         src/backends/eac3_decoder.cpp
-        src/backends/eac3_header.cpp
         src/backends/eac3_allocation.cpp
         src/backends/eac3_regions.cpp
         src/backends/joc_payload_selection.cpp)

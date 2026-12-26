@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/iec61937.hpp>
 
-#include "fixtures/ffmpeg/mono_frame.hpp"
+#include "fixtures/ffmpeg/dependent_frame.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -78,10 +80,9 @@ void ac3() {
     verify(pack_iec61937_ac3(swapped(joc)), joc, 192000, 6144, 21, joc.size());
 }
 
-Bytes short_frame(int blocks, bool first, bool converted = false) {
+Bytes short_frame(int blocks, bool first) {
     auto frame = eac3_fixture::mono_frame(blocks, false, false).bytes;
-    if (converted) frame[2] |= 0x80;
-    eac3_fixture::write(frame, 53, 1, first); // convsync or blkid
+    eac3_fixture::write(frame, 53, 1, first); // convsync
     eac3_fixture::update_crc(frame);
     return frame;
 }
@@ -103,14 +104,12 @@ void eac3_groups() {
         reject(pack_iec61937_ac3(wire), canonical.size() - dependent.size());
     }
 
-    for (bool converted : {false, true}) {
-        auto pair = short_frame(3, true, converted);
-        reject(pack_iec61937_ac3(pair), pair.size());
-        append(pair, short_frame(3, false, converted));
-        verify(pack_iec61937_ac3(pair), pair, 192000, 6144, 21, pair.size());
-        eac3_fixture::write(pair, 53, 1, 0);
-        reject(pack_iec61937_ac3(pair));
-    }
+    auto pair = short_frame(3, true);
+    reject(pack_iec61937_ac3(pair), pair.size());
+    append(pair, short_frame(3, false));
+    verify(pack_iec61937_ac3(pair), pair, 192000, 6144, 21, pair.size());
+    eac3_fixture::write(pair, 53, 1, 0);
+    reject(pack_iec61937_ac3(pair));
     auto varying = short_frame(1, true);
     const auto second = varying.size();
     append(varying, short_frame(2, false));
@@ -130,6 +129,32 @@ void eac3_groups() {
         }
         if (last == 4080) verify(pack_iec61937_ac3(unit), unit, 192000, 6144, 21, 24560);
         else reject(pack_iec61937_ac3(unit));
+    }
+}
+
+void eac3_converted() {
+    using ooa::pack_iec61937_ac3;
+    // Type 2 has an implicit blkid in a six-block frame. Short continuations
+    // carry neither the original AC-3 size code nor a new sync boundary.
+    const std::array<std::optional<std::uint8_t>, 5> reuse{};
+    for (unsigned blocks : {3u, 6u}) {
+        const auto frame = [&](std::optional<unsigned> code) {
+            eac3_fixture::ChannelCoding coding{.later_dynrng = std::span(reuse).first(blocks - 1),
+                                               .ac3_source = eac3_fixture::Ac3Source{code}};
+            return eac3_fixture::channel_frame(1, false, 2048, false, {}, {}, coding);
+        };
+        auto unit = frame(37);
+        auto reserved = frame(38);
+        if (blocks == 3) {
+            const auto continuation = frame(std::nullopt);
+            append(unit, continuation);
+            append(reserved, continuation);
+            auto orphan = continuation;
+            append(orphan, continuation);
+            reject(pack_iec61937_ac3(orphan));
+        }
+        verify(pack_iec61937_ac3(swapped(unit)), unit, 192000, 6144, 21, unit.size());
+        reject(pack_iec61937_ac3(reserved));
     }
 }
 
@@ -157,6 +182,17 @@ Bytes dual_mono(unsigned mode, bool first) {
 
 void eac3_metadata() {
     using ooa::pack_iec61937_ac3;
+    // TS 102 366 §4.4.2.31: addbsi is opaque to the carrier, including a
+    // one-byte payload whose low bit would signal Type A in a JOC stream.
+    Bytes metadata{0x0b, 0x77, 0x00, 0x1f, 0x32, 0x85, 0x04};
+    metadata.resize(64);
+    for (const auto byte : {0xfe, 0xff}) {
+        eac3_fixture::write(metadata, 60, 8, byte);
+        verify(pack_iec61937_ac3(metadata), metadata, 192000, 6144, 21, metadata.size());
+    }
+    eac3_fixture::write(metadata, 54, 6, 63); // Claims 64 bytes inside a 64-byte frame.
+    reject(pack_iec61937_ac3(metadata));
+
     auto pair = dual_mono(4, true);
     const auto second = pair.size();
     append(pair, dual_mono(4, false));
@@ -169,6 +205,14 @@ void eac3_metadata() {
     short_bsi[3] = 5;
     append(short_bsi, dual_mono(4, false));
     reject(pack_iec61937_ac3(short_bsi));
+
+    // A later frame still needs the entire BSI before its own CRC.
+    pair = dual_mono(4, true);
+    auto truncated = dual_mono(4, false);
+    truncated.resize(20); // Contains bsmod, but production info runs into the trailer.
+    truncated[3] = 9;
+    append(pair, truncated);
+    reject(pack_iec61937_ac3(pair), second);
 }
 
 // ETSI TS 102 114 Table 5-1, normal core, stereo, 48 kHz.
@@ -220,6 +264,7 @@ int main() {
     try {
         ac3();
         eac3_groups();
+        eac3_converted();
         eac3_metadata();
         dts();
     } catch (const std::exception& error) {

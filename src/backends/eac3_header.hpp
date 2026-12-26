@@ -25,6 +25,9 @@ struct Header {
     std::uint16_t channel_map{}; // Effective locations in TS 102 366 Table E.1.4 order.
     std::array<int, 2> dialnorm{}; // Raw five-bit words, second programme only in dual mono.
     std::array<std::optional<std::uint8_t>, 2> compr{};
+    std::optional<unsigned> bsmod{}; // Present in E-AC-3 informational metadata.
+    bool conversion_sync{}; // convsync (type 0) or blkid (type 2), implicit for six blocks.
+    unsigned addbsi_bytes{};
     bool eac3_extension_type_a{};
     std::size_t bsi_end{}; // First bit of audfrm (E-AC-3) or audblk (AC-3), from syncword.
     int parser_detail{};

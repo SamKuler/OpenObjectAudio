@@ -1,86 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "iec61937_internal.hpp"
 #include "dts_compatible.hpp"
+#include "../backends/eac3_header.hpp"
 #include "../dts/hd_layout.hpp"
 
-#include <ooa/bit_reader.hpp>
 #include <ooa/dts_probe.hpp>
 #include <ooa/eac3_access_unit.hpp>
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <utility>
 
 namespace ooa {
 namespace {
 
-bool skip_optional(BitReader& bits, unsigned width) {
-    std::uint64_t present{};
-    return bits.read(1, present) && (!present || bits.skip(width));
-}
-
-// ETSI TS 102 366 E.1.2.2. The mixing fields precede bsmod and convsync.
-bool skip_mix_metadata(BitReader& bits, const Eac3SyncframeHeader& header) {
-    const auto mode = header.audio_coding_mode;
-    if (mode > 2 && !bits.skip(2)) return false;
-    if (mode > 2 && (mode & 1) && !bits.skip(6)) return false;
-    if ((mode & 4) && !bits.skip(6)) return false;
-    if (header.lfe_on && !skip_optional(bits, 5)) return false;
-    if (header.stream_type != Eac3StreamType::independent) return true;
-
-    if (!skip_optional(bits, 6) || (mode == 0 && !skip_optional(bits, 6))
-        || !skip_optional(bits, 6)) return false;
-    std::uint64_t mixdef{};
-    if (!bits.read(2, mixdef)) return false;
-    if (mixdef == 1 && !bits.skip(5)) return false;
-    if (mixdef == 2 && !bits.skip(12)) return false;
-    if (mixdef == 3) {
-        std::uint64_t length{};
-        if (!bits.read(5, length) || !bits.skip(8 * (length + 2))) return false;
+// TS 102 366 E.2.8.2. Dependent locations replace matching primary channels
+// and add the others. Only report a single, stable programme for the AU.
+unsigned programme_channels(std::uint16_t primary, const std::array<std::uint16_t, 8>& dependents) {
+    std::uint16_t dependent_map{};
+    for (const auto map : dependents) {
+        if (dependent_map & map) return 0;
+        dependent_map |= map;
     }
-    if (mode < 2 && !skip_optional(bits, 14)) return false;
-    if (mode == 0 && !skip_optional(bits, 14)) return false;
-    std::uint64_t frame_mix{};
-    if (!bits.read(1, frame_mix)) return false;
-    if (!frame_mix) return true;
-    if (header.audio_blocks == 1) return bits.skip(5);
-    for (unsigned block = 0; block < header.audio_blocks; ++block)
-        if (!skip_optional(bits, 5)) return false;
-    return true;
-}
-
-// Read the transport fields of independent substream zero. The trailing CRC
-// and any following syncframes are outside the BSI reader's bounds.
-std::string_view read_primary_bsi(std::span<const std::uint8_t> frame,
-                                  const Eac3SyncframeHeader& header, bool first,
-                                  std::optional<unsigned>& bsmod) {
-    constexpr std::string_view truncated = "truncated E-AC-3 transport metadata";
-    BitReader bits(frame.first(frame.size() - 2));
-    const auto mode = header.audio_coding_mode;
-    if (!bits.skip(50) || !skip_optional(bits, 8)) return truncated; // Through dialnorm and compr.
-    if (mode == 0 && (!bits.skip(5) || !skip_optional(bits, 8))) return truncated;
-    std::uint64_t present{};
-    if (!bits.read(1, present) || (present && !skip_mix_metadata(bits, header))) return truncated;
-    if (!bits.read(1, present)) return truncated;
-    if (present) {
-        std::uint64_t value{};
-        if (!bits.read(3, value)) return truncated;
-        if (bsmod && *bsmod != value) return "conflicting E-AC-3 bsmod in one burst";
-        bsmod = static_cast<unsigned>(value);
-    }
-    if (!first || header.audio_blocks == 6) return {};
-    if (present) {
-        if (!bits.skip(2) || (mode == 2 && !bits.skip(4)) || (mode >= 6 && !bits.skip(2)))
-            return truncated;
-        if (!skip_optional(bits, 8) || (mode == 0 && !skip_optional(bits, 8)) || !bits.skip(1))
-            return truncated;
-    }
-    // IEC 61937-3 §5.3.3 requires convsync (type 0) or blkid (type 2)
-    // at the start of a burst assembled from short syncframes.
-    std::uint64_t sync{};
-    if (!bits.read(1, sync)) return truncated;
-    if (!sync) return "E-AC-3 burst starts without convsync or blkid";
-    return {};
+    const auto count = eac3::mapped_channel_count(primary | dependent_map);
+    return count <= 16 ? count : 0;
 }
 
 std::string_view access_unit_error(Eac3Error error) {
@@ -112,7 +56,9 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
     std::vector<std::uint8_t> normalized;
     std::optional<unsigned> bsmod;
     std::uint8_t blocks{};
-    std::uint32_t source_channels{};
+    std::uint16_t primary{};
+    std::array<std::uint16_t, 8> dependents{};
+    bool known_layout = au.info.independent_substreams == 1;
     while (reader.position() < access_unit.size()) {
         const auto parsed = reader.next();
         const auto& header = parsed.frame.header;
@@ -125,29 +71,44 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
                 std::swap(words[i], words[i + 1]);
             frame = words;
         }
-        // A single independent stream repeats its configuration in each time group.
-        if (!offset && au.info.independent_substreams == 1 && !au.info.dependent_substreams)
-            source_channels = header.channel_count();
         if (header.stream_type == Eac3StreamType::ac3_core) {
             if (au.info.syncframe_count != 1)
                 return {"AC-3 requires one standalone syncframe", header.frame_bytes};
             const auto pc = static_cast<std::uint16_t>(1 | ((frame[5] & 7) << 8));
             return {{}, 0, detail::pack_iec61937_be(frame, header.sample_rate_hz, 2, 1536,
                                                    pc, static_cast<std::uint16_t>(frame.size() * 8)),
-                    header.sample_rate_hz, source_channels, header.audio_blocks};
+                    header.sample_rate_hz, header.channel_count(), header.audio_blocks};
         }
-        if (header.stream_type == Eac3StreamType::dependent || header.substream_id != 0) continue;
+        eac3::Header bsi;
+        if (!eac3::parse_header(frame, bsi))
+            return {"invalid E-AC-3 bitstream information", offset};
+        if (header.stream_type == Eac3StreamType::dependent) {
+            auto& map = dependents[header.substream_id];
+            if ((map && map != bsi.channel_map) ||
+                (bsi.acmod == 0 && (!bsi.channel_map_present || au.info.dependent_substreams > 1)))
+                known_layout = false;
+            map = bsi.channel_map;
+            continue;
+        }
+        if (header.substream_id != 0) continue;
+        primary = bsi.channel_map;
+        if (bsi.acmod == 0 && au.info.dependent_substreams) known_layout = false;
         if (blocks && blocks != header.audio_blocks)
             return {"varying E-AC-3 syncframe block count", offset};
         blocks = header.audio_blocks;
-        const auto error = read_primary_bsi(frame, header, offset == 0, bsmod);
-        if (!error.empty()) return {error, offset};
+        // IEC 61937-3 §5.3.3 requires a conversion boundary on the first short frame.
+        if (!offset && !bsi.conversion_sync)
+            return {"E-AC-3 burst starts without convsync or blkid", offset};
+        if (bsi.bsmod) {
+            if (bsmod && *bsmod != *bsi.bsmod) return {"conflicting E-AC-3 bsmod in one burst", offset};
+            bsmod = bsi.bsmod;
+        }
     }
     if (!normalized.empty()) access_unit = normalized;
     const auto pc = static_cast<std::uint16_t>(21 | (bsmod.value_or(0) << 8));
     return {{}, 0, detail::pack_iec61937_be(access_unit, au.info.sample_rate_hz * 4, 2,
                                            enhanced_frames, pc, static_cast<std::uint16_t>(access_unit.size())),
-            au.info.sample_rate_hz, source_channels, blocks};
+            au.info.sample_rate_hz, known_layout ? programme_channels(primary, dependents) : 0, blocks};
 }
 
 namespace {

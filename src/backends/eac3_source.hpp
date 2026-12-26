@@ -65,7 +65,10 @@ struct SelectedFrame {
             for (std::size_t i = 0; i < bytes.size(); ++i) normalized[i] = bytes[i ^ 1U];
             bytes = normalized;
         }
-        if (!eac3::parse_header(bytes, header))
+        // TS 103 420 §8.3 requires the complexity byte when decoding Type A.
+        // Generic E-AC-3 carriers leave the contents of addbsi opaque.
+        if (!eac3::parse_header(bytes, header) ||
+            (header.eac3_extension_type_a && header.addbsi_bytes < 2))
             fail(Status::corrupt_audio, Stage::bitstream_header, origin + byte_offset,
                  header.parser_detail ? header.parser_detail : invalid_audio);
     }

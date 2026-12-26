@@ -133,6 +133,30 @@ class Delivery(unittest.TestCase):
         for opts in ((), ('--eac3-atmos',)):
             self.run_tool(hdmi, '--wasapi-format', path, '32000', '0x3f', *opts, reject=True)
 
+    def test_eac3_dependent_locations(self):
+        primary = bytes.fromhex('0b77001f3f80') + bytes(58)  # 5.1
+        rear = bytes.fromhex('0b77401f34801020') + bytes(56)  # Lrs/Rrs
+        front = bytes.fromhex('0b77481f3480') + bytes(58)  # ID 1, implicit L/R
+        path, info = self.carrier('eac3', (primary + rear + front) * 2)
+        self.assertEqual(info['source_channels'], 8)
+        self.descriptor(path, '0000000a-0cea', 192000, 2, 48000, 0x63f, 8)
+        self.run_tool(hdmi, '--wasapi-format', path, '48000', '0x3f', reject=True)
+
+        overlap = bytes.fromhex('0b77481f34801020') + bytes(56)
+        other = bytes.fromhex('0b77081f3480') + bytes(58)  # Second programme
+        for suffix in (overlap, other):
+            _, info = self.carrier('eac3', primary + rear + suffix)
+            self.assertIsNone(info['source_channels'])
+
+        # TS 102 366 E.2.8.2 limits one programme to 16 channels.
+        ten = (bytes.fromhex('0b77401f3e801070') + bytes(56) +   # Lc/Rc, Lrs/Rrs, Cs
+               bytes.fromhex('0b77481f3e80100e') + bytes(56))    # Ts, Lsd/Rsd, Lw/Rw
+        height = bytes.fromhex('0b77501f3280100080') + bytes(55)  # Vhc
+        _, info = self.carrier('eac3', primary + ten)
+        self.assertEqual(info['source_channels'], 16)
+        _, info = self.carrier('eac3', primary + ten + height)
+        self.assertIsNone(info['source_channels'])
+
     def test_variable_dts_periods(self):
         core = bytearray.fromhex('7ffe8001fc3c3ff0b5e00138') + bytes(1012)
         data = bytearray()

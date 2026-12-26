@@ -363,7 +363,8 @@ void strict_extension_and_aht() {
     write(bytes, frame.addbsil_offset, 6, 0); // Type A requires the complexity byte.
     update_crc(bytes);
     Header h;
-    require(valid_crc(bytes) && !parse_header(bytes, h), "reject missing type-A complexity");
+    require(valid_crc(bytes) && parse_header(bytes, h) && h.addbsi_bytes == 1 && h.eac3_extension_type_a,
+            "generic BSI admits one opaque byte");
     require(reject(bytes, Status::corrupt_audio).stage == Stage::bitstream_header, "short type-A BSI");
 
     bytes = frame.bytes;
