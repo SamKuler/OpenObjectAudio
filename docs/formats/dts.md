@@ -693,7 +693,7 @@ ooa streams decode dts-xll-core-loro film.mkv stereo-ma.f32le --coded-stream 1
 
 [TS 102 114 表 8-8 与 §8.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=129) 以 `001` 表示 Lo/Ro。每个到期的 XLL 帧须有一张覆盖全部 3 至 8 路主声道的矩阵，可位于任一主集合中。`bDownmixCoeffCodeEmbedded` 表示矩阵存在，`bDownmixEmbedded` 描述编码时是否已经折叠。显式 Lo/Ro 命令按前者和矩阵类型选择，接受后者的两个取值。Lt/Rt、缺少矩阵、携带补充集合均返回不支持。补充集合与主矩阵联用仍需验证中间混音的缩放。
 
-[原生解码](../../src/dts/xll_bed.cpp)先恢复 Core 差值、低位和双频带波形，再取各集合原始声道顺序，按集合编号连接。第一组系数生成 Lo，第二组生成 Ro。按 [C.9 和 D.11](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=213) 读取带符号 Q15 系数。所有输入先对齐至主组内最高有效位宽，每项贡献为 `floor((样本 × 系数 + 16384) / 32768)`。逐项累加后按该位宽归一化，保留超出单位满幅的峰值。LFE 与其他输入同样按矩阵处理。
+[原生解码](../../src/dts/xll_bed.cpp)先恢复 Core 差值、低位和双频带波形，再取各集合原始声道顺序，按集合编号连接。第一组系数生成 Lo，第二组生成 Ro。OOA 从矩阵所属 XLL 帧的首个样本开始整帧使用该矩阵，左右输出均读取原始输入。按 [C.9 和 D.11](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=213) 读取带符号 Q15 系数。所有输入先对齐至主组内最高有效位宽，每项贡献为 `floor((样本 × 系数 + 16384) / 32768)`。逐项累加后按该位宽归一化，保留超出单位满幅的峰值。LFE 与其他输入同样按矩阵处理。
 
 独立 XLL 的等待、换流静音和淡入使用双声道时钟。带 Core 时，等待 AU 只允许用 `--preroll N` 预卷，避免把兼容 Core 当作矩阵输出。[缓冲测试](../../tests/dts_xll_buffer_tests.cpp)覆盖跨 AU 矩阵、缺失矩阵和两种等待行为。[主组测试](../../tests/dts_xll_bed_tests.cpp)和[双频带测试](../../tests/dts_xll_bands_tests.cpp)核对主组分拆、混合位宽、Lt/Rt 拒绝、重置和 192 kHz 合成顺序。
 
@@ -826,7 +826,7 @@ ooa render movie.mp4 --stream 1 --dts-hd-objects --target binaural \
 
 目录的 `probe=first_access_unit` 表示首个 AU 已经由 `dts_profile_option` 指示的读取器解码。声明 XLL 缓冲的对象轨优先试用原生对象读取器。若有起始等待，`probe=first_lossless_access_unit` 表示已解出首个完整 XLL 帧。对象轨的 `channels` 取该帧的兼容声道数，HRA 的 `channels` 来自解码后的声道床。实际场景的各条信号与点对象见 `inspect`，输出声道见渲染报告。完整扫描还会校验后续的时钟、绑定和扩展。[原生容器读取器](../../src/container/reader.hpp)索引本地文件，[播放时间线](../../src/cli/timed_audio.cpp)按所选节目的采样率核对 AU 时钟。
 
-- **MKV** 支持一个包内多个完整 AU，以及 Xiph、EBML 和定长分帧。恢复包头后的每个 Block 上限 64 MiB。`DiscardPadding` 按整块分配一次，保留范围与轨道 `CodecDelay` 之后的样本取交集。`source_byte` 按拼接后的编码流计数，`packet_position` 和 `packet_offset` 分别给出块位置和解封装包内偏移。`packet_pts` 使用块首时间戳和 `BlockDuration` 或 `DefaultDuration` 推算后续分帧的时间戳。缺少时长时，后续分帧记作 `null`。区间导出按每个 lace 的有效载荷偏移定位。采用去头压缩的轨道在顺序读取时逐包补回头部，仅支持顺序导出。
+- **MKV** 支持一个包内多个完整 AU，以及 Xiph、EBML 和定长分帧。恢复包头后的每个 Block 上限 64 MiB。`DiscardPadding` 按整块分配一次，保留范围与轨道 `CodecDelay` 之后的样本取交集。`source_byte` 按拼接后的编码流计数，`packet_position` 和 `packet_offset` 分别给出块位置和解封装包内偏移。`packet_pts` 使用块首时间戳和 `BlockDuration` 或 `DefaultDuration` 推算后续分帧的时间戳。缺少时长时，后续分帧记作 `null`。区间导出按每个 lace 的有效载荷偏移定位。采用去头压缩时，每个 lace 的索引先引用轨道的公共帧头，再引用包体，可按区间导出。
 - **MP4 和 MOV** 支持依次排列、互不重叠的 1 倍速媒体段。编辑起点用媒体时钟，时长用电影时钟。按两个绝对端点向上取整至 PCM 样本。末段允许小于一个电影刻度的时长取整。普通和分片文件都校验编辑范围。`source_byte` 为文件偏移。普通 MP4 还兼容[单个样本打包多个完整 AU](../../tests/dts_hd_mp4_cli.py)的文件，`ddts` 描述单个 AU，`stts` 记录整组时长。分片要求每个样本一个完整 AU。单个时长和累计解码时间都按轨道时基核对，允许小于一个刻度的取整差，跨片保持余量。48 kHz 下的 512 样本与 96 kHz 下的 1,024 样本在 90 kHz 时钟下均为 960 刻度。在 10 kHz 下可按 106、107、107 个刻度循环，每三个 AU 合计 320 刻度。
 
 `ooa capabilities` 对 HD Objects v1 报告 `dts_hd_seek` 和 `dts_hd_binaural_seek`，对 `--dts-native-objects` 报告 `dts_native_hd_seek` 和 `dts_native_hd_binaural_seek`，对独立 XLL 报告 `dts_native_xll_seek` 和 `dts_native_xll_binaural_seek`，对 HRA 报告 `dts_native_hra_seek` 和 `dts_native_hra_binaural_seek`，对 Express 报告 `dts_native_express_seek` 和 `dts_native_express_binaural_seek`。双耳目标限 48 kHz。区间文件每行给出起点和长度，以补偿延迟、拼接编辑后的 PCM 帧计，从 0 起，可乱序或重复读取。上例先导出第 1 秒起的 0.25 秒，再导出开头 0.5 秒。首次建表需顺序处理全轨。报告中的 `checkpoint_frame` 对应第一段的编码流采样位置，预卷和读量累计各段，含解码重试。详见 [宿主索引](../HOST_API.md#dts-hd-的-c20-索引)。

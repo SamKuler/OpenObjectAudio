@@ -2089,7 +2089,7 @@ typedef struct {
     uint32_t source_bytes;
     uint64_t label;
     uint32_t independent, preroll_count, trim_start, trim_end;
-    /* ABI 1.70. CICP layout ID, or zero for an explicit speaker list.
+    /* ABI 1.70. CICP layout ID, or zero for explicit, flexible or object-only input.
        Outside HOA mode each array has channels - object_count entries in PCM order. The first
        gives exact CICP indices, the second OOA_FRONT_LEFT etc. */
     uint32_t cicp_layout;

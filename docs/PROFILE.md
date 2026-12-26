@@ -11,7 +11,7 @@
 | 项目 | 纳入 | 边界 |
 | --- | --- | --- |
 | 载体 | AC-3/E-AC-3（ETSI TS 102 366）字节流或完整访问单元，48 kHz；宿主自行解复用 MOV/MP4、Matroska 或裸流 | 其他采样率的 JOC 移相路径；末尾不完整时按输入模式报告截断或损坏 |
-| 节目 | 独立节目 ID 0…7，所选节目至多 8 个 dependent，合并后最多 16 个具名基础声道 | dependent 争用同一位置、双单声道主流带 dependent、多 dependent 组含双单声道、双单声道 dependent 缺少声道映射、converted-from-AC-3 |
+| 节目 | 独立节目 ID 0…7，所选节目至多 8 个 dependent，合并后最多 16 个具名基础声道 | dependent 争用同一位置、双单声道主流带 dependent、多 dependent 组含双单声道、双单声道 dependent 缺少声道映射、Type 2 带 dependent |
 | 重构 | JOC（ETSI TS 103 420）配置 0/1/2 的未移相路径，配置 3/4 的 48 kHz 具名相位模型，每组 1536 样本，至多 16 条重构行另加 1 条 LFE 旁路 | 缺少矩阵行、基础声道身份不符 |
 | 对象属性与绑定 | OAMD v0 默认数据集，床、ISF 与动态对象槽位。JOC/OAMD 在所选节目的最后一个同步帧内唯一配对，位于同一容器且显式组号相同 | LFE2 与多 LFE 的来源绑定、未知必需属性与保留语义 |
 | 渲染 | `OOA_OAMD_PROFILE` 缺省算法 `native_room_s420_s448_v2`（ID 1），目标为 2.0、5.1、5.1.2 顶侧、7.1、7.1.2 顶侧、5.1.4、7.1.4，以及无活动 ISF 槽位的 7.1.6、9.1.4、9.1.6 | 自定义阵列、活动 ISF 到这三个目标、下述超出默认算法范围的控制。显式算法 `ooa_room_v1`（ID 2）、`ooa_isf_reference_v1`（ID 3）、`ooa_isf_916_approx_v1`（ID 4）、`ooa_isf_overlap_v1`（ID 5）均在本 profile 之外 |
@@ -43,7 +43,6 @@
 | 两个以上 dependent 争用同一位置 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `conflicting_dependent_channels` | C 会话（两路争用左声道） |
 | 双单声道主流带 dependent，或双单声道 dependent 缺少映射或属于多 dependent 组 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `dual_mono_with_dependent`、`dual_mono_with_multiple_dependents` 或 `dual_mono_dependent_without_channel_map` | C 会话（主流和 dependent 各两种组合） |
 | 多 dependent 合并后超过 16 个位置 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `channel_union_exceeds_limit` | C 会话（第 17 个位置）、`eac3_decoder_tests.cpp`（16 个位置的基础 PCM） |
-| 所选节目为 converted-from-AC-3 | `OOA_UNSUPPORTED` | `OOA_STAGE_BASE` | 后端 `converted_from_ac3` | C 会话 |
 | converted-from-AC-3 后跟 dependent | `OOA_CORRUPT` | `OOA_STAGE_BASE` | 分组次序非法，后端 `invalid_access_unit` | C 会话 |
 | 末尾缺少同步帧字节或不足六个音频块 | 字节流在 `decoder_finish` 后返回 `OOA_TRUNCATED`，完整访问单元模式返回 `OOA_CORRUPT` | 字节流为 `OOA_STAGE_FRAMING`，完整访问单元为 `OOA_STAGE_BASE` | 字节流为 `truncated_frame`、`truncated_header` 或 `invalid_block_count`，完整访问单元为后端 `invalid_access_unit` | C 会话（缺字节、缺音频块）、`decoder_session_tests.cpp` |
 | 缺少 JOC/OAMD 配对 | `OOA_BINDING_UNRESOLVED` | `OOA_STAGE_CARRIER` | `detail` 为载体关联状态，例如 `OOA_CARRIER_MISSING_BOTH` | C 会话 |

@@ -56,7 +56,7 @@ library.dts_branch("collection.dtshd", layout="5.1", profile="native_core_v1",
 
 `ac4_mix(path, *, stream=None, presentation_index=None, presentation_id=None, mode="combined", associated_gain_db=0.0, switches=(), preroll=0, movie_time=False, on_block=None)`
 
-裸流省略 `stream`，MP4 指定轨道索引。选择呈现时可按序号或 ID 二选一。[混合模式](formats/ac4.md#主节目与解说混合)可取 `"main"`、`"associated"` 或 `"combined"`。`switches` 中的 `(au, mode)` 按传输 AU 序号严格递增，序号从零开始，切换从指定 AU 起生效。附属增益上限为 0 dB，`float("-inf")` 将附属音频静音。`preroll` 按 AU 计，`movie_time=True` 要求 MP4 轨道、零预卷和前向无重叠编辑。
+裸流省略 `stream`，MP4 指定轨道索引。选择呈现时可按序号或 ID 二选一。[混合模式](formats/ac4.md#主节目与解说混合)可取 `"main"`、`"associated"` 或 `"combined"`。`switches` 中的 `(au, mode)` 按传输 AU 序号严格递增，序号从零开始，切换从指定 AU 起生效。附属增益上限为 0 dB，`float("-inf")` 将附属音频静音。分片时按传输 AU 的起点切换，`preroll` 按组装后的完整编码帧计。`movie_time=True` 要求 MP4 轨道、零预卷和前向无重叠编辑。
 
 #### DTS ExSS 混音
 
@@ -422,7 +422,7 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
 | `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽。`mpegh_fd_hoa_vectors` 允许[直传标量向量](formats/mpegh-main.md#标量量化向量)及无固定槽输入。`mpegh_fd_hoa_huffman` 另允许 [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，`mpegh_fd_hoa_codebook` 支持[码本量化向量](formats/mpegh-main.md#码本量化向量)。两项均需本地码表 |
 
-两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1），例如 9.1.6 的 16 路信号。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
+两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
 ABI 1.63 接收独立帧。ABI 1.64 的 `library.capabilities()["mpegh_fd_dependent"]` 为 `True` 时，同一读取器还可以连续解码相依帧。每个 epoch 从独立帧开始，首帧为相依帧时抛出 `ooa.Error`（`unsupported`），即使各路算术编码均声明复位也需要前一帧的重叠样本。MHAS 整帧裁剪只移除输出，该帧仍更新算术上下文与重叠历史。
 
@@ -496,8 +496,8 @@ with library.mpegh_reader(objects=True, spread=True) as reader, library.renderer
 | `label` | MHAS 主流标签。裸帧为 0 |
 | `bed_channels`、`object_count` | 两者之和等于 `channels`。对象从第 `bed_channels` 路开始，索引从零起算 |
 | `object_updates` | 按起点和 `signal_index` 排序的元组。`[begin_sample, end_sample)` 位于裁剪前的 AU 内。`first` 和 `last` 各有角度 `azimuth`、`elevation`，线性 `radius` 和 `gain` |
-| `cicp_layout` | CICP 布局索引。显式扬声器列表或纯对象取 0 |
-| `cicp_speakers`、`speakers` | 按 PCM 顺序排列的 CICP 扬声器索引元组和名称元组。两类布局都提供这两个字段，整帧裁去时仍保留全部声道身份 |
+| `cicp_layout` | CICP 布局索引。显式列表、灵活声床或纯对象取 0 |
+| `cicp_speakers`、`speakers` | 按 PCM 顺序排列的 CICP 扬声器索引元组和名称元组。三类声床都提供这两个字段，整帧裁去时仍保留全部声道身份 |
 | `sample_rate`、`channels`、`start_sample`、`frames` | 采样率、声道数、裁剪后连续时间线的起始采样点和每声道保留点数 |
 | `trim_start`、`trim_end` | 本帧头尾各已裁去的每声道采样点数。整帧裁去时仍交付空数组，下一帧沿用当前 `start_sample` |
 | `preroll_count` | 首帧内嵌的 AudioPreRoll 前置 AU 数，取 0 或 1。前置 AU 参与重叠相加，输出时钟从首个外层 AU 开始 |

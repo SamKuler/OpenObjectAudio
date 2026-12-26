@@ -197,7 +197,7 @@ class MpeghBlock:
     """One outer AU with trimmed PCM and effective object updates, even after a full trim.
 
     cicp_speakers and speakers identify the leading bed channels by CICP index and name.
-    cicp_layout is zero for an explicit speaker list or an object-only AU. Object
+    cicp_layout is zero for an explicit list, a flexible bed or an object-only AU. Object
     signals follow the bed in the interleaved PCM. In MAE mode, PCM already
     includes group gains and mutes. HOA mode has no bed or objects.
     Its (hoa_order + 1)**2 interleaved coefficients follow ACN order, starting with W, Y, Z, X.
