@@ -32,10 +32,10 @@ constexpr BedSpeaker bed_speakers[]{
     {41, 150, 0, rear_left},       {42, -150, 0, rear_right},
 };
 
-// Additional input directions of CICP 13. Its two low-frequency feeds
-// (LFE2, LFE3) occupy the same directions as the lower front pair.
-constexpr BedSpeaker matrix_speakers[]{
-    {26, 45, -15, lfe},               {36, -45, -15, lfe},
+// CICP 13 labels its first and second low-frequency feeds LFE2 and LFE3.
+// They share directions with the independent lower front pair.
+constexpr BedSpeaker speakers_22_2[]{
+    {26, 45, -15, lfe},               {36, -45, -15, lfe2},
     {27, 45, -15, bottom_front_left}, {28, -45, -15, bottom_front_right},
     {29, 0, -15, bottom_front_centre},
     {32, 45, 35, top_front_left},     {33, -45, 35, top_front_right},
@@ -86,13 +86,13 @@ std::vector<BedSpeaker> resolve_bed(std::span<const std::uint32_t> indices,
 BedSpeaker angular_speaker(int azimuth, int elevation, bool low_frequency) {
     if (!low_frequency) {
         for (const auto& s : bed_speakers)
-            if (s.role != lfe && s.azimuth == azimuth && s.elevation == elevation) return s;
+            if (!s.low_frequency() && s.azimuth == azimuth && s.elevation == elevation) return s;
     }
     return {std::nullopt, azimuth, elevation, low_frequency ? lfe : custom};
 }
 
-std::vector<BedSpeaker> resolve_bed(const MpeghLayout& layout, bool matrix_input) {
-    if (matrix_input && layout.cicp == 13) return resolve_bed(cicp_indices(13), matrix_speakers);
+std::vector<BedSpeaker> resolve_bed(const MpeghLayout& layout, bool allow_22_2) {
+    if (allow_22_2 && layout.cicp == 13) return resolve_bed(cicp_indices(13), speakers_22_2);
     if (layout.type == 1) return resolve_bed(layout.speakers);
     if (layout.type != 2) return resolve_bed(cicp_indices(layout.cicp.value_or(0)));
     std::vector<BedSpeaker> bed;
@@ -107,7 +107,7 @@ std::vector<BedSpeaker> resolve_bed(const MpeghLayout& layout, bool matrix_input
         }
         if (p.symmetric) {
             const auto& s = bed.back();
-            bed.push_back(angular_speaker(-s.azimuth, s.elevation, s.role == lfe));
+            bed.push_back(angular_speaker(-s.azimuth, s.elevation, s.low_frequency()));
         }
     }
     return bed;
@@ -143,10 +143,10 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 
     const auto& group_layout = c.groups.front().layout;
     const auto& source = group_layout ? *group_layout : c.reference_layout;
-    const bool matrix_input = downmix_layout_.has_value();
-    auto bed = has_bed ? resolve_bed(source, matrix_input) : std::vector<BedSpeaker>{};
+    const bool allow_22_2 = downmix_layout_ || (allow_22_2_ && mode_ == Mode::bed && !mae_);
+    auto bed = has_bed ? resolve_bed(source, allow_22_2) : std::vector<BedSpeaker>{};
     if (bed.size() != bed_count ||
-        (!objects && group_layout && resolve_bed(c.reference_layout, matrix_input) != bed))
+        (!objects && group_layout && resolve_bed(c.reference_layout, allow_22_2) != bed))
         return "unsupported MPEG-H speaker layout";
     // A coded matrix addresses source slots by geometry. Only a bed
     // delivered directly needs a unique named role for every channel.
@@ -196,9 +196,9 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
             binding.second = free[e.shift];
             free.erase(free.begin() + e.shift);
             if (in_bed && binding.second >= bed_count) return "unsupported MPEG-H pair across groups";
-            if (in_bed && (bed[binding.first].role == lfe || bed[binding.second].role == lfe))
+            if (in_bed && (bed[binding.first].low_frequency() || bed[binding.second].low_frequency()))
                 return "unsupported MPEG-H LFE in channel pair";
-        } else if (e.type == Kind::lfe && (!in_bed || bed[binding.first].role != lfe)) {
+        } else if (e.type == Kind::lfe && (!in_bed || !bed[binding.first].low_frequency())) {
             return "unsupported MPEG-H LFE assignment";
         }
         plan.push_back(binding);

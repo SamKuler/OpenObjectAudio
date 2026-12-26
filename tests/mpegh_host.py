@@ -23,7 +23,11 @@ GAINS = ((188, 184), (-184, 180), (184, -184), (-176, -180))
 class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
-        report = library.capability_report()['features']
+        report = library.capability_report()
+        if hasattr(ooa, 'MPEGH_FD_BED_22_2'):
+            enabled = not args.disabled and library.abi >= (1, 111)
+            self.assertEqual(library.can_decode_mpegh_bed_22_2(), enabled)
+            self.assertEqual(report['mpegh_fd_bed_22_2'], enabled)
         for feature, minor in (('mpegh_fd', 63), ('mpegh_fd_dependent', 64), ('mpegh_fd_short', 65),
                                ('mpegh_fd_kbd', 66), ('mpegh_fd_tns', 66),
                                ('mpegh_fd_separate', 69), ('mpegh_fd_bed', 70), ('mpegh_fd_objects', 71),
@@ -38,7 +42,7 @@ class Availability(unittest.TestCase):
             if library.abi >= (1, minor):
                 self.assertIn(feature, capabilities)
             self.assertEqual(capabilities.get(feature, False), enabled)
-            self.assertEqual(report.get(feature, False), enabled)
+            self.assertEqual(report['features'].get(feature, False), enabled)
         if args.disabled:
             with self.assertRaises(ooa.CapabilityError) as missing:
                 library.mpegh_reader()
@@ -381,15 +385,33 @@ class MpeghHost(unittest.TestCase):
         ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 6, [([0], matrix)])])))
         config = mpegh_explicit.config(src, preset=13, level=14, extensions=ext)
         options = dict(bed=True, input_mode='access_unit', raw_config=config)
-        with self.assertRaises(ooa.Error) as failed:
-            library.mpegh_reader(**options)
-        self.assertEqual(failed.exception.status_name, 'unsupported')
+        if library.abi < (1, 111):
+            # ABI 1.108 added passive matrices for smaller source beds.
+            for target in (None, 6):
+                with self.subTest(target=target), self.assertRaises(ooa.Error) as failed:
+                    library.mpegh_reader(downmix_layout=target, **options)
+                self.assertEqual(failed.exception.status_name, 'unsupported')
+            return
+
+        source = mpegh_explicit.reference(src)
+        if hasattr(ooa, 'MPEGH_FD_BED_22_2'):
+            # Keep the original bed when the caller leaves the target unset.
+            with library.mpegh_reader(**options) as reader:
+                direct = list(reader.decode(mpegh_explicit.au(src, i) for i in (0, 1)))
+            self.assertEqual(len(direct), 2)
+            for i, block in enumerate(direct):
+                self.assertEqual((block.cicp_layout, block.cicp_speakers), (13, src))
+                self.check_reference(block, source[i*N:(i+1)*N], mpegh_explicit.SPEAKERS_13)
+        else:
+            with self.assertRaises(ooa.Error) as failed:
+                library.mpegh_reader(**options)
+            self.assertEqual(failed.exception.status_name, 'unsupported')
 
         with library.mpegh_reader(downmix_layout=6, **options) as reader:
             blocks = list(reader.decode(mpegh_explicit.au(src, i) for i in (0, 1)))
         self.assertEqual(len(blocks), 2)
         rows = [(x[22], x[23], x[21], x[3]*10**(-3/20) + x[9]*10**(-6/20), 0., 0.)
-                for x in mpegh_explicit.reference(src)]
+                for x in source]
         for i, block in enumerate(blocks):
             self.assertEqual((block.cicp_layout, block.cicp_speakers, block.bed_channels), (6, FIVE_ONE, 6))
             self.check_reference(block, rows[i*N:(i+1)*N], mpegh_bed.LAYOUTS[6])
@@ -403,6 +425,44 @@ class MpeghHost(unittest.TestCase):
             with self.assertRaises(ooa.Error) as failed:
                 library.mpegh_reader(downmix_layout=6, **options)
             self.assertEqual(failed.exception.status_name, 'unsupported')
+
+    def test_22_2_bed_scene(self):
+        if library.abi < (1, 111) or not hasattr(ooa, 'MPEGH_FD_BED_22_2'):
+            self.skipTest('requires direct CICP 13 output')
+        src = mpegh_explicit.CICP_13
+        config = mpegh_explicit.config(src, preset=13, level=14)
+        stream = packet(1, config) + TRIM + packet(2, mpegh_explicit.au(src, 0))
+        with library.mpegh_reader(bed=True) as reader:
+            block, = reader.decode(stream[i:i+7] for i in range(0, len(stream), 7))
+        scene = block.scene()
+        bed, = scene.elements
+        self.assertEqual((block.bed_channels, scene.sample_count), (24, N-96))
+        self.assertEqual(bed.signal_ids, tuple(i+1 for i in src))
+        self.assertEqual(scene.planes, tuple(block.pcm[i::24] for i in range(24)))
+        # LFE2 and LFE3 share positions with the two lower full-band
+        # channels. The two pairs must retain distinct identities.
+        channels = {s.name: (signal_id-1, s.position) for s, signal_id in zip(bed.speakers, bed.signal_ids)}
+        for name, index, azimuth, elevation in (
+                ('lfe', 26, 45, -15), ('lfe2', 36, -45, -15),
+                ('bottom_front_centre', 29, 0, -15), ('bottom_front_left', 27, 45, -15),
+                ('bottom_front_right', 28, -45, -15), ('top_front_left', 32, 45, 35),
+                ('top_front_right', 33, -45, 35)):
+            self.assertEqual(channels[name], (index, (azimuth, elevation, 1.)))
+        if not library.capabilities()['scene_render']:
+            return
+        with library.renderer('9.1.6', sample_rate=RATE) as renderer:
+            with self.assertRaises(ooa.Error) as missing:
+                renderer.process(scene)
+            self.assertEqual(missing.exception.status_name, 'unsupported')
+        with library.renderer('9.1.6', sample_rate=RATE, adapt_bed=True) as renderer:
+            out = renderer.process(scene)
+        # The single LFE receives both low-frequency feeds at unity.
+        # At ±45° the bottom pair splits equally between front and wide.
+        for i, x in enumerate(zip(*scene.planes)):
+            left, right = x[22]/math.sqrt(2), x[23]/math.sqrt(2)
+            for ch, expected in ((0, x[6]+left), (1, x[7]+right), (2, x[2]+x[21]), (3, x[3]+x[9]),
+                                 (8, x[0]+left), (9, x[1]+right)):
+                self.assertAlmostEqual(out.planes[ch][i], expected, delta=1e-7)
 
     def test_downmixed_bed_scene(self):
         capabilities = library.capabilities()

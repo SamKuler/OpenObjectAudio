@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """48 kHz speaker beds with explicit indices, angular positions and distinct levels."""
 from .mpegh_bed import CODES
-from .mpegh_fd import align, reference as cosine
+from .mpegh_fd import N, align, reference as cosine
 
 
 # Front, centre, LFE, rear, side, wide, top front, top rear, top side.
@@ -41,24 +41,29 @@ def flexible(*entries, precise=False):
 
 # Table 184, CICP 13. LFE2 and LFE3 occupy separate nonadjacent slots.
 CICP_13 = (15, 16, 2, 26, 8, 9, 0, 1, 10, 36, 13, 14, 32, 33, 19, 25, 20, 21, 23, 24, 22, 29, 27, 28)
+SPEAKERS_13 = ('Lw', 'Rw', 'C', 'LFE2', 'Lb', 'Rb', 'L', 'R', 'BC', 'LFE3', 'Lss', 'Rss',
+               'Tfl', 'Tfr', 'Tfc', 'TC', 'Tbl', 'Tbr', 'Tsl', 'Tsr', 'Tbc', 'Bfc', 'Bfl', 'Bfr')
 LOW_FREQUENCY = (3, 26, 36)
 
 
-def config(indices, *, preset=None, level=13, layout=None, group=None, extensions=''):
+def config(indices, *, preset=None, level=13, layout=None, group=None, extensions='', preroll=False):
     count = len(indices) - 1
     if layout is None:
         layout = ('01' + f'{count:05b}' + ''.join(f'{s:07b}' for s in indices)
                   if preset is None else f'00{preset:06b}')
     override = '1' + group if group else '0'
     # One signal per element. At 16 elements the count overflows the first digit.
-    elements = f'{count:04b}' if count < 15 else '1111' + f'{count-15:08b}'
+    last = count + preroll
+    elements = f'{last:04b}' if last < 15 else '1111' + f'{last-15:08b}'
     ids = ''.join('10' if s in LOW_FREQUENCY else '000000' for s in indices)
+    if preroll:
+        ids = '11' '0011' '0000' '00' + ids  # AudioPreRoll precedes all channel elements.
     return align(f'{level:08b}' '00011' '001' '00' + layout + '00000' '000' +
                  f'{count:05b}' + override + elements + '0' + ids + ('1' + extensions if extensions else '0'))
 
 
-def au(indices, dependent, *, solo=None):
-    data = '0' if dependent else '1'
+def audio_bits(indices, dependent, *, solo=None):
+    data = ''
     for i, s in enumerate(indices):
         # Same two spectral bins as the LFE in mpegh_bed. Distinct gains
         # make a permutation within any one layer observable in the PCM.
@@ -69,11 +74,19 @@ def au(indices, dependent, *, solo=None):
             continue
         data += f'{164+i:08b}' + '000000001' + '000'
         data += ('0' if dependent else '') + CODES[1][dependent] + str(dependent) + '0'
-    return align(data)
+    return data
 
 
-def reference(indices=INDICES):
-    planes = [cosine([([(1, -2, 164 + i)],), ([(0, 1, 164 + i)],)]) for i in range(len(indices))]
+def au(indices, dependent, *, solo=None):
+    return align(('0' if dependent else '1') + audio_bits(indices, dependent, solo=solo))
+
+
+def reference(indices=INDICES, *, preroll=False):
+    planes = []
+    for i in range(len(indices)):
+        first = ([(1, -2, 164 + i)],)
+        second = ([(0, 1, 164 + i)],)
+        planes.append(cosine(([first] if preroll else []) + [first, second])[-2*N:])
     return [tuple(s for s, in row) for row in zip(*planes)]
 
 

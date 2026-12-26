@@ -9,7 +9,7 @@ import unittest
 
 from coded_mp4_fixture import box
 from fixtures import mpegh_explicit as explicit
-from fixtures import mpegh_separate
+from fixtures import mpegh_mae, mpegh_separate
 from fixtures.mpegh_bed import LAYOUTS, audio_bits, compare, config, frames, reference
 from fixtures.mpegh_fd import N, align, bits
 from mpegh_fd_cli import MOVIE, TRACK, roll_extension
@@ -21,27 +21,33 @@ def mhas(cfg, *aus):
 
 
 def track(cicp, bare, *, extensions=''):
+    if cicp == 13:
+        source = explicit.CICP_13
+        cfg = explicit.config(source, preset=13, level=14, preroll=bare, extensions=extensions)
+        first, second = (explicit.audio_bits(source, n) for n in (0, 1))
+        expected = explicit.reference(source, preroll=bare)
+    else:
+        cfg = config(cicp, preroll=bare, extensions=extensions)
+        first, second = (audio_bits(cicp, n) for n in (0, 1))
+        expected = reference(cicp, preroll=bare)
     if bare:
         # The hidden AU supplies a full overlap on each channel. mhaC
         # supplies the configuration, so the embedded copy can be omitted.
-        cfg = config(cicp, preroll=True, extensions=extensions)
         mhac = box(b'mhaC', bytes([1, cfg[0], cicp, 0, len(cfg)]) + cfg)
-        first = audio_bits(cicp, 0)
         roll = roll_extension(prior=align('10' + first))
-        samples = [align('1' + roll + first), align('00' + audio_bits(cicp, 1))]
-        return samples, [N, N], mhac, reference(cicp, preroll=True)
-    first, second = frames(cicp)
-    samples = [SYNC + packet(1, config(cicp, extensions=extensions)) + TRIM + packet(2, first),
-               packet(17, b'\x80\x4f') + packet(2, second)]
-    return samples, [N - 96, N - 79], b'', reference(cicp)[96:-79]
+        samples = [align('1' + roll + first), align('00' + second)]
+        return samples, [N, N], mhac, expected
+    samples = [SYNC + packet(1, cfg) + TRIM + packet(2, align('1' + first)),
+               packet(17, b'\x80\x4f') + packet(2, align('0' + second))]
+    return samples, [N - 96, N - 79], b'', expected[96:-79]
 
 
 class ChannelBeds(unittest.TestCase):
-    def decode(self, data, *options, reject=False):
+    def decode(self, data, *options, reject=False, mode='mpegh-fd'):
         with tempfile.TemporaryDirectory() as tmp:
             source, target = Path(tmp) / 'input', Path(tmp) / 'output.f32le'
             source.write_bytes(data)
-            result = subprocess.run([TOOL, 'decode', 'mpegh-fd', source, target, *options],
+            result = subprocess.run([TOOL, 'decode', mode, source, target, *options],
                                     capture_output=True)
             self.assertEqual(result.returncode, int(reject), result.stderr)
             if reject:
@@ -52,19 +58,44 @@ class ChannelBeds(unittest.TestCase):
 
     def check(self, cicp, data, expected, *options, embedded=0, units=2):
         info, pcm = self.decode(data, *options)
-        speakers = LAYOUTS[cicp]
+        speakers = explicit.SPEAKERS_13 if cicp == 13 else LAYOUTS[cicp]
         fields = dict(profile='mpegh_stereo_fd' if cicp == 2 else 'mpegh_bed_fd',
                       sample_rate=48000, channels=len(speakers), cicp_layout=cicp,
                       speakers=list(speakers), frames=len(expected), access_units=units,
                       dependent_access_units=1, embedded_preroll_units=embedded)
         self.assertEqual({k: info[k] for k in fields}, fields)
-        compare(cicp, pcm, expected)
+        if cicp == 13:
+            self.assertEqual(info['cicp_speakers'], list(explicit.CICP_13))
+        compare(cicp, pcm, expected, speakers=speakers)
         return info
 
     def test_mhas_beds(self):
         for cicp in LAYOUTS:
             with self.subTest(cicp=cicp):
                 self.check(cicp, mhas(config(cicp), *frames(cicp)), reference(cicp))
+
+    def test_direct_22_2(self):
+        source = explicit.CICP_13
+        cfg = explicit.config(source, preset=13, level=14)
+        first, second = (explicit.au(source, i) for i in (0, 1))
+        data = mhas(cfg, first, second)
+        self.check(13, data, explicit.reference(source))
+        # MAE has a complete signal group. Neither ignoring the scene
+        # nor opting into an interactive 24-channel bed is supported.
+        scene = mpegh_mae.scene([mpegh_mae.group(1, range(24), contiguous=True)], maximum=23)
+        interactive = mhas(cfg) + packet(3, scene) + packet(2, first)
+        self.decode(interactive, reject=True)
+        self.decode(interactive, mode='mpegh-mae', reject=True)
+        self.decode(data, mode='mpegh-oam', reject=True)
+        # A dedicated LFE element cannot move from LFE3 to the lower
+        # right full-band slot even though they share the same direction.
+        swapped = list(source)
+        swapped[9], swapped[23] = swapped[23], swapped[9]
+        wrong = explicit.config(swapped, preset=13, level=14)
+        self.decode(mhas(wrong, explicit.au(swapped, 0)), reject=True)
+        self.decode(mhas(explicit.config(source, preset=13, level=13), first), reject=True)
+        self.decode(mhas(explicit.config(source, level=14), first), reject=True)
+        self.decode(mhas(cfg, first, second[:-1]), reject=True)
 
     def test_explicit_speaker_order(self):
         for preset, (indices, names) in explicit.PRESETS.items():
@@ -163,12 +194,12 @@ class ChannelBeds(unittest.TestCase):
         self.decode(mhas(config(6), align(raw[:pos] + '01' + raw[pos+2:])), reject=True)
 
     def test_mp4_and_fragmented_edits(self):
-        for cicp in (6, 19):
+        for cicp in (6, 13, 19):
             for codec in (b'mhm1', b'mha1'):
                 bare = codec == b'mha1'
                 samples, ticks, boxes, expected = track(cicp, bare)
                 edge = ticks[0]
-                zeros = (0.,) * len(LAYOUTS[cicp])
+                zeros = (0.,) * len(expected[0])
                 repeat = expected[edge+10:edge+118]
                 edited = [zeros] * 11 + repeat + expected[edge-31:edge+67] + repeat + [zeros] * 16
                 for start in (None, 2**45 + 5):

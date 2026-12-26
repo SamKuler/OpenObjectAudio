@@ -1795,7 +1795,10 @@ std::int64_t mpegh_movie_samples(const mpegh::Mp4Track& track, const mpegh::Read
     return total;
 }
 
-const char* mpegh_speaker(SpeakerRole role) {
+const char* mpegh_speaker(SpeakerRole role, std::uint32_t index) {
+    // CICP 13 labels its first and second low-frequency signals LFE2 and LFE3.
+    if (index == 26) return "LFE2";
+    if (index == 36) return "LFE3";
     using enum SpeakerRole;
     switch (role) {
     case front_left: return "L";
@@ -1813,6 +1816,9 @@ const char* mpegh_speaker(SpeakerRole role) {
     case top_side_right: return "Tsr";
     case top_front_centre: return "Tfc";
     case top_rear_centre: return "Tbc";
+    case bottom_front_centre: return "Bfc";
+    case bottom_front_left: return "Bfl";
+    case bottom_front_right: return "Bfr";
     default: return cli::stream_speaker_name(role);
     }
 }
@@ -1821,7 +1827,8 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
                   mpegh::FdDecoder::Mode mode, std::optional<mpegh::InteractionOptions> mae,
                   std::optional<unsigned> downmix_layout, std::uint64_t preroll, bool movie_time,
                   std::ostream& summary) {
-    mpegh::FdDecoder decoder(mode, mae, downmix_layout);
+    const bool direct_bed = mode == mpegh::FdDecoder::Mode::bed && !mae && !downmix_layout;
+    mpegh::FdDecoder decoder(mode, mae, downmix_layout, direct_bed);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     const auto consume = [&](mpegh::FdResult result, std::uint64_t offset) {
@@ -1944,7 +1951,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
         summary << (i ? "," : "") << decoder.cicp_speakers()[i];
     summary << R"(],"speakers":[)";
     for (unsigned i = 0; i < decoder.speakers().size(); ++i)
-        summary << (i ? ",\"" : "\"") << mpegh_speaker(decoder.speakers()[i]) << '"';
+        summary << (i ? ",\"" : "\"") << mpegh_speaker(decoder.speakers()[i], decoder.cicp_speakers()[i]) << '"';
     summary << R"(],"embedded_preroll_units":)" << preframes
             << R"(,"dependent_access_units":)" << dependent;
     sink.finish(decoder.channels(), movie_time, summary);
@@ -2397,6 +2404,7 @@ constexpr const char* usage =
 #endif
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
     "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
+    "    mpegh-fd exports all 24 signals of a CICP 13 bed in table order, including LFE2 and LFE3.\n"
     "    mpegh-fd --downmix-layout CICP applies a coded passive bed matrix to a smaller speaker layout.\n"
 #endif
     "ooa streams inspect mpegh-earcon INPUT.mhas\n"

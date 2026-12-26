@@ -221,7 +221,7 @@ class WrapperTests(unittest.TestCase):
                 if abi >= (1, 110):
                     fields += ("truehd_fourth_rates",)
                 if abi >= (1, 111):
-                    fields += ("truehd_speaker_rates",)
+                    fields += ("truehd_speaker_rates", "mpegh_fd_bed_22_2")
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 self.assertEqual({key: reported[key] for key in report}, report)

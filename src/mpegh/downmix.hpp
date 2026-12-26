@@ -17,6 +17,7 @@ struct BedSpeaker {
     std::optional<unsigned> index; // Absent for an angle without a nominal CICP speaker.
     int azimuth, elevation;
     SpeakerRole role;
+    bool low_frequency() const noexcept { return role == SpeakerRole::lfe || role == SpeakerRole::lfe2; }
     bool operator==(const BedSpeaker&) const = default;
 };
 

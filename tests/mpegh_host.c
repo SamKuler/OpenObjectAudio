@@ -413,6 +413,81 @@ static void bed_matrix(unsigned enabled, const uint8_t* au, uint32_t size) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 111
+static void bed_22_2(unsigned enabled) {
+    /* fixtures/mpegh_explicit.py: CICP 13 at LC Level 4, au(CICP_13, 0).
+       Each slot has one signed coefficient in bin 1 at scale 164 + slot. */
+    static const uint8_t config[24] = {0x0e, 0x19, 0x03, 0x40, 0x2e, 0xf0, 0x80, 0, 1, 0, 0, 0, 1};
+    static const uint8_t au[] = {
+        0x94, 0x80, 0x10, 0x8c, 0x14, 0xa0, 0x10, 0x8c, 0x14, 0xc0, 0x10, 0x8c,
+        0x53, 0x80, 0x42, 0x30, 0x54, 0x00, 0x42, 0x30, 0x54, 0x80, 0x42, 0x30,
+        0x55, 0x00, 0x42, 0x30, 0x55, 0x80, 0x42, 0x30, 0x56, 0x00, 0x42, 0x31,
+        0x5a, 0x01, 0x08, 0xc1, 0x5c, 0x01, 0x08, 0xc1, 0x5e, 0x01, 0x08, 0xc1,
+        0x60, 0x01, 0x08, 0xc1, 0x62, 0x01, 0x08, 0xc1, 0x64, 0x01, 0x08, 0xc1,
+        0x66, 0x01, 0x08, 0xc1, 0x68, 0x01, 0x08, 0xc1, 0x6a, 0x01, 0x08, 0xc1,
+        0x6c, 0x01, 0x08, 0xc1, 0x6e, 0x01, 0x08, 0xc1, 0x70, 0x01, 0x08, 0xc1,
+        0x72, 0x01, 0x08, 0xc1, 0x74, 0x01, 0x08, 0xc1, 0x76, 0x01, 0x08, 0xc0
+    };
+    /* ISO/IEC 23008-3, table 184. LFE2 and LFE3 share the directions
+       of the lower front pair but occupy different PCM columns. */
+    static const struct { uint32_t index, role; } speakers[] = {
+        {15, OOA_WIDE_LEFT}, {16, OOA_WIDE_RIGHT}, {2, OOA_CENTRE}, {26, OOA_LFE},
+        {8, OOA_REAR_LEFT}, {9, OOA_REAR_RIGHT}, {0, OOA_FRONT_LEFT}, {1, OOA_FRONT_RIGHT},
+        {10, OOA_BACK_CENTRE}, {36, OOA_LFE2}, {13, OOA_SIDE_LEFT}, {14, OOA_SIDE_RIGHT},
+        {32, OOA_TOP_FRONT_LEFT}, {33, OOA_TOP_FRONT_RIGHT}, {19, OOA_TOP_FRONT_CENTRE}, {25, OOA_TOP_CENTRE},
+        {20, OOA_TOP_REAR_LEFT}, {21, OOA_TOP_REAR_RIGHT}, {23, OOA_TOP_SIDE_LEFT}, {24, OOA_TOP_SIDE_RIGHT},
+        {22, OOA_TOP_REAR_CENTRE}, {29, OOA_BOTTOM_FRONT_CENTRE}, {27, OOA_BOTTOM_FRONT_LEFT}, {28, OOA_BOTTOM_FRONT_RIGHT}
+    };
+    const uint32_t flags = OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_22_2;
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .required_flags = OOA_MPEGH_FD_BED,
+                          .input_mode = OOA_ACCESS_UNIT, .epoch = epoch,
+                          .raw_config = config, .raw_config_bytes = sizeof(config)};
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = flags;
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_BED,
+                              .required_flags = OOA_MPEGH_FD_BED_22_2};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 111) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.required_flags = flags;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    /* Test flag combinations before supplying any audio configuration. */
+    ooa_mpegh_config other = {.struct_size = sizeof(other), .input_mode = OOA_BYTE_STREAM,
+                              .required_flags = OOA_MPEGH_FD_BED_22_2};
+    create(other, OOA_UNSUPPORTED);
+    const uint32_t conflicts[] = {OOA_MPEGH_FD_MAE, OOA_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_HOA};
+    for (size_t i = 0; i < sizeof(conflicts) / sizeof(conflicts[0]); ++i) {
+        other.required_flags = flags | conflicts[i];
+        create(other, OOA_UNSUPPORTED);
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    push(reader, au, sizeof(au), &b, OOA_OK, sizeof(au));
+    CHECK(b.epoch == epoch && b.independent && !b.access_unit && !b.start_sample && b.frames == 1024);
+    CHECK(!b.source_byte_offset && b.source_bytes == sizeof(au) && b.sample_rate == 48000);
+    CHECK(b.cicp_layout == 13 && b.channels == 24 && !b.object_count && b.pcm && b.cicp_speakers && b.speaker_roles);
+    const double step = acos(-1.0) / 1024;
+    for (unsigned ch = 0; ch < b.channels; ++ch) {
+        CHECK(b.cicp_speakers[ch] == speakers[ch].index && b.speaker_roles[ch] == speakers[ch].role);
+        const double gain = -pow(2.0, 4.0 / 3.0) * exp2(ch / 4.0) / 512;
+        for (unsigned i = 0; i < b.frames; ++i) {
+            const double value = gain * cos(step * (i + 512.5) * 1.5) * sin(step * (i + 0.5) / 2);
+            CHECK(fabs(b.pcm[b.channels * i + ch] - value) < 1e-7);
+        }
+    }
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+#endif
+
 static void bed(unsigned enabled) {
     /* fixtures/mpegh_bed.py config(6), frames(6)[0]. */
     static const uint8_t config[] = {0x0c, 0x19, 0x01, 0x80, 0x0a, 0x32, 0x00, 0x04, 0x80, 0x00};
@@ -1398,6 +1473,9 @@ int main(int argc, char** argv) {
     CHECK(api.query_capability(&query, &info) == OOA_UNSUPPORTED);
 #if OOA_ABI_MINOR >= 70
     if (api.abi_minor >= 70) bed(enabled);
+#endif
+#if OOA_ABI_MINOR >= 111
+    bed_22_2(enabled);
 #endif
 #if OOA_ABI_MINOR >= 71
     objects(enabled);

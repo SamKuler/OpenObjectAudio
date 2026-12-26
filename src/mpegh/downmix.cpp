@@ -31,13 +31,13 @@ std::vector<Compact> compact(std::span<const BedSpeaker> speakers) {
         used[i] = true;
         const auto& a = speakers[i];
         if (a.azimuth == 0 || a.azimuth == 180 || a.azimuth == -180) {
-            entries.push_back({Compact::Kind::centre, i, i, a.role == SpeakerRole::lfe});
+            entries.push_back({Compact::Kind::centre, i, i, a.low_frequency()});
             continue;
         }
-        Compact entry{Compact::Kind::single, i, i, a.role == SpeakerRole::lfe};
+        Compact entry{Compact::Kind::single, i, i, a.low_frequency()};
         for (std::size_t j = i + 1; j < speakers.size(); ++j) {
             const auto& b = speakers[j];
-            if (used[j] || (b.role == SpeakerRole::lfe) != entry.lfe ||
+            if (used[j] || b.low_frequency() != entry.lfe ||
                 b.elevation != a.elevation || b.azimuth != -a.azimuth) continue;
             used[j] = true;
             entry.kind = Compact::Kind::pair;

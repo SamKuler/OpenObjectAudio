@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Iterable, Iterator
 
-from . import F64, FEATURES, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned
+from . import (F64, FEATURES, MPEGH_FD_BED_22_2, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64,
+               CapabilityError, Speaker, sized, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update
 
@@ -27,13 +28,17 @@ _NONE = 0xffffffff
 _SET_ON, _SET_MEMBER, _SET_GAIN, _SET_POSITION = 1, 2, 4, 8
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
 _OBJECT_ID_BASE = 0x100  # Bed signal IDs are CICP speaker indices plus one.
-_LABELS = {"front_left": "L", "front_right": "R", "centre": "C", "lfe": "LFE",
+_LABELS = {"front_left": "L", "front_right": "R", "centre": "C",
            "surround_left": "Ls", "surround_right": "Rs", "side_left": "Lss", "side_right": "Rss",
            "rear_left": "Lb", "rear_right": "Rb", "back_centre": "BC", "wide_left": "Lw", "wide_right": "Rw",
            "top_front_left": "Tfl", "top_front_right": "Tfr", "top_front_centre": "Tfc",
            "top_side_left": "Tsl", "top_side_right": "Tsr", "top_centre": "TC",
-           "top_rear_left": "Tbl", "top_rear_right": "Tbr", "top_rear_centre": "Tbc"}
+           "top_rear_left": "Tbl", "top_rear_right": "Tbr", "top_rear_centre": "Tbc",
+           "bottom_front_centre": "Bfc", "bottom_front_left": "Bfl", "bottom_front_right": "Bfr"}
+# CICP 13 carries LFE2 and LFE3 in the first and second OOA subwoofer slots.
+_LFE_LABELS = {(3, "lfe"): "LFE", (26, "lfe"): "LFE2", (36, "lfe2"): "LFE3"}
 _ROLES = {label: ROLES.index(name) for name, label in _LABELS.items()}
+_ROLES.update({label: ROLES.index(name) for (_, name), label in _LFE_LABELS.items()})
 
 # ISO/IEC 23008-3 Table 183. The role alone cannot distinguish U±110
 # from U±135 or M±135 from M±150 when adapting to another layout.
@@ -42,7 +47,9 @@ _ANGLES = {
     8: (135, 0), 9: (-135, 0), 10: (180, 0), 13: (90, 0), 14: (-90, 0),
     15: (60, 0), 16: (-60, 0), 17: (30, 35), 18: (-30, 35), 19: (0, 35),
     20: (135, 35), 21: (-135, 35), 22: (180, 35), 23: (90, 35), 24: (-90, 35),
-    25: (0, 90), 30: (110, 35), 31: (-110, 35), 41: (150, 0), 42: (-150, 0),
+    25: (0, 90), 26: (45, -15), 27: (45, -15), 28: (-45, -15), 29: (0, -15),
+    30: (110, 35), 31: (-110, 35), 32: (45, 35), 33: (-45, 35), 36: (-45, -15),
+    41: (150, 0), 42: (-150, 0),
 }
 
 
@@ -199,6 +206,7 @@ class MpeghBlock:
     """One outer AU with trimmed PCM and effective object updates, even after a full trim.
 
     cicp_speakers and speakers identify the leading bed channels by CICP index and name.
+    In CICP 13, LFE2 (26) and LFE3 (36) map to the scene roles lfe and lfe2.
     cicp_layout describes the output, including any selected bed downmix.
     It is zero for an unmixed explicit list, flexible bed or object-only AU. Object
     signals follow the bed in the interleaved PCM. In MAE mode, PCM already
@@ -368,7 +376,9 @@ def _copy(block: Block) -> MpeghBlock:
                         for i, u in enumerate(block.object_updates[:block.object_update_count]))
     bed = range(block.channels - objects)
     indices = tuple(block.cicp_speakers[i] for i in bed)
-    speakers = tuple(_LABELS[ROLES[block.speaker_roles[i]]] for i in bed)
+    roles = (ROLES[block.speaker_roles[i]] for i in bed)
+    speakers = tuple(_LABELS[role] if role in _LABELS else _LFE_LABELS[index, role]
+                     for index, role in zip(indices, roles))
     return MpeghBlock(*fields, block.cicp_layout, indices, speakers, objects, updates, uniform)
 
 
@@ -406,6 +416,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     mode and clears the scene in MHAS mode. Add positions=True for MAE offsets
     on objects. A downmix_id selects matching preset conditions or falls back
     to the base conditions. The decoded signals keep their original layout.
+    With bed=True alone, a library supporting the 22.2 extension (ABI 1.111)
+    also delivers all 24 channels of a CICP 13 bed in their coded order.
     With bed=True and mae=False, downmix_layout selects a coded passive
     matrix by target CICP layout (1..63, ABI 1.108). The target must have
     fewer channels than the source. Reset retains the target.
@@ -451,6 +463,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                     config.required_flags |= _MPEGH_FD_HOA_VECTORS
         elif bed:
             config.required_flags, feature = _MPEGH_FD_BED, "mpegh_fd_bed"
+            if not mae and library.can_decode_mpegh_bed_22_2():
+                config.required_flags |= MPEGH_FD_BED_22_2
         elif spread:
             config.required_flags, feature = _MPEGH_FD_OBJECTS | _MPEGH_FD_SPREAD, "mpegh_fd_spread"
         elif objects:

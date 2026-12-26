@@ -495,6 +495,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
+ABI 1.111 起，`library.can_decode_mpegh_bed_22_2()` 和 `library.capability_report()["mpegh_fd_bed_22_2"]` 单独报告 LC Level 4 的 CICP 13（22.2）直出能力。支持时，`library.mpegh_reader(bed=True)` 自动接收该预设的全部 24 路。此扩展仅用于原始声床。MAE、对象、HOA 和指定目标的被动下混分别沿用各自的选项。以 CICP 13 作为被动矩阵的输入也要求 ABI 1.111，输出仍按目标布局排列。
+
 ABI 1.63 接收独立帧。ABI 1.64 的 `library.capabilities()["mpegh_fd_dependent"]` 为 `True` 时，同一读取器还可以连续解码相依帧。每个 epoch 从独立帧开始，首帧为相依帧时抛出 `ooa.Error`（`unsupported`），即使各路算术编码均声明复位也需要前一帧的重叠样本。MHAS 整帧裁剪只移除输出，该帧仍更新算术上下文与重叠历史。
 
 ABI 1.65 的 `library.capabilities()["mpegh_fd_short"]` 为 `True` 时，读取器自动处理[长短窗切换](formats/mpegh-main.md)。八个 128 点短窗合成一个 AU，裁剪前仍按每路 1,024 点交付一个块。`preroll` 和 `access_unit` 继续按外层 AU 计数。仅支持长窗的旧库遇到短窗时抛出 `ooa.Error`（`unsupported`）。
@@ -509,9 +511,9 @@ ABI 1.69 起，用 `library.require("mpegh_fd_separate")` 确认[左右声道独
 with library.mpegh_reader(bed=True) as reader:
     for block in reader.decode(ooa.read_chunks("main.mhas")):
         print(block.start_sample, block.cicp_layout, block.cicp_speakers, block.speakers)
-        if "LFE" in block.speakers:
-            lfe = block.pcm[block.speakers.index("LFE")::block.channels]
-            print("LFE peak", max(map(abs, lfe), default=0.0))
+        for i, label in enumerate(block.speakers):
+            if label.startswith("LFE"):
+                print(label, "peak", max(map(abs, block.pcm[i::block.channels]), default=0.0))
 ```
 
 `downmix_layout` 在两种输入模式下都可用，要求 `bed=True, mae=False`。省略时保留原声床。传入 1–63 的整数时，读取器按目标 CICP 布局选择矩阵。当前支持 CICP 1–7、9–12、14 和 16–19，目标声道数须少于源声道数，均计入 LFE。输出 PCM 和扬声器顺序对应目标布局，采样时钟沿用源声床。
@@ -538,6 +540,10 @@ def decode_mha1(library, raw_config, samples, skip_aus=0, *, bed=False, objects=
 按 `speakers` 区分声道数相同的布局。例如 CICP 12 和 14 都有八路，前者末两路是后方的 `Lb/Rb`，后者为前上方的 `Tfl/Tfr`。CICP 19 的顺序为 `L, R, C, LFE, Lb, Rb, Lss, Rss, Tfl, Tfr, Tbl, Tbr`。其中 `Lb/Rb` 的方位角为 ±135°，`Lss/Rss` 为 ±90°，其他布局中的 `Ls/Rs` 为 ±110°。
 
 需要精确位置时读取 `cicp_speakers`。例如 CICP 16 和 19 的后上方声道都简称 `Tbl/Tbr`，对应的扬声器索引分别是 `(30, 31)` 和 `(20, 21)`。[9.1.6 示例](../tests/fixtures/mpegh_explicit.py)显式列出 16 个索引，`cicp_layout` 为 0，最后两路为侧上方的 `Tsl/Tsr`。
+
+CICP 13 的 PCM 顺序为 `Lw Rw C LFE2 Lb Rb L R BC LFE3 Lss Rss Tfl Tfr Tfc TC Tbl Tbr Tsl Tsr Tbc Bfc Bfl Bfr`。从 1 开始计数，第 4、10 路的标签 `LFE2`、`LFE3` 对应 CICP 索引 26、36，转换为场景后依次使用 `lfe`、`lfe2` 角色。两路低频与底层的 `Bfl`、`Bfr` 同向（方位 ±45°、仰角 −15°），各自保留独立信号 ID。底层中置 `Bfc` 为 0°、−15°，前上方 `Tfl`、`Tfr` 为 ±45°、+35°。
+
+需要将 22.2 场景送到较小的扬声器布局时，可用 `library.renderer("9.1.6", sample_rate=48000, adapt_bed=True)`。两路低频以单位增益相加，底层中置送往中置，底层左右分别送往同侧前置与前宽，每路增益为 $1/\sqrt{2}$。立体声目标省略低频。默认按身份直送，目标缺少所需声道时 `renderer.process()` 抛出 `ooa.Error`（`unsupported`）。[场景适配](rendering.md#声道床适配)与码流内的被动矩阵下混分开选择。
 
 `block.scene()` 将已裁剪的声道信号复制为 `DirectSpeakers`，将每路对象干声与增益轨迹绑定为一个点源，保留采样时钟、epoch 和 CICP 方向。整帧裁掉时返回 `None`。同一布局中同时有左右环绕和后环绕、且没有单独侧环绕时，左右环绕送到侧方端口。渲染到相同角色的布局时，每路保持原有增益。下例将 CICP 19 的 7.1.4 码流送到 OOA 的 7.1.4 端口顺序。
 

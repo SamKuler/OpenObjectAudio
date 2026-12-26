@@ -28,8 +28,8 @@ public:
                       hoa_vectors, hoa_directions_vectors };
     // downmix_layout selects a coded passive matrix by its CICP target.
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
-                       std::optional<unsigned> downmix_layout = {})
-        : mode_(mode), mae_(mae), downmix_layout_(downmix_layout) {}
+                       std::optional<unsigned> downmix_layout = {}, bool allow_22_2 = false)
+        : mode_(mode), mae_(mae), downmix_layout_(downmix_layout), allow_22_2_(allow_22_2) {}
     [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
@@ -72,7 +72,7 @@ private:
     std::optional<unsigned> downmix_layout_, downmix_id_;
     std::vector<BedSpeaker> sources_;
     std::vector<float> gains_, mixed_;
-    bool awaiting_scene_{};
+    bool allow_22_2_, awaiting_scene_{};
     unsigned profile_level_{};
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.

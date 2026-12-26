@@ -2112,7 +2112,14 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        OOA_MPEGH_FD_HOA_VECTORS = 1024u,
        /* ABI 1.108. Combine only with BED to apply one coded passive matrix.
           Output PCM, layout, speaker indices and roles describe the target. */
-       OOA_MPEGH_FD_BED_DOWNMIX = 2048u };
+       OOA_MPEGH_FD_BED_DOWNMIX = 2048u,
+       /* ABI 1.111. Query OOA_CAP_MPEGH_FD_BED with this flag alone.
+          Combine only with OOA_MPEGH_FD_BED on creation to accept CICP 13
+          (LC Level 4, 24 channels) in addition to the smaller layouts.
+          The two low-frequency feeds at CICP indices 26 and 36 have OOA
+          roles OOA_LFE and OOA_LFE2 in PCM order. Use cicp_speakers for
+          exact source identity, including feeds at identical angles. */
+       OOA_MPEGH_FD_BED_22_2 = 4096u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;

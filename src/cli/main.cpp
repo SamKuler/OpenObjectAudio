@@ -1161,6 +1161,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"truehd_fourth_rates", std::move(fourth_rates)},
                      {"truehd_speaker_rates", std::move(speaker_rates)},
+                     {"mpegh_fd_bed_22_2", api.abi_minor >= 111 &&
+                         supports(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},
                      {"psr_5_1", api.abi_minor >= psr_5_1.abi_minor && scene},
                      {"psr_auto", api.abi_minor >= psr_auto.abi_minor && scene},
