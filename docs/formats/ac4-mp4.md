@@ -51,10 +51,12 @@ ooa streams decode ac4-objects movie.mp4 signals.f32le --coded-stream 1 --assign
 | TOC 中的子流 | `b_substream_contains_bed_objects` | `b_substream_contains_dynamic_objects` | `b_substream_contains_ISF_objects` |
 | --- | ---: | ---: | ---: |
 | 动态对象，含可选的独立 LFE | 0 | 1 | 0 |
-| 床起始或续接 | 1 | 0 | 0 |
+| 床起始（可含单个 LFE）或续接 | 1 | 0 | 0 |
 | ISF 起始或续接 | 0 | 0 | 1 |
 
 具体信号数、床掩码和 ISF 配置来自样本 TOC。物理载荷可以换序，DSI 对照仍按声明位置进行。类别冲突返回 `AC-4 substream coding disagrees with dac4`。目录中的 `toc_index` 只报告呈现匹配。完整的静态分配校验请使用 `decode` 和 `--assignment declared`。
+
+例如，[直接编码的 5.1 床](ac4.md#直接声床中的单个-lfe)在 `dac4` 中只置床标志。[容器测试](../../tests/ac4_objects_cli.py)核对三种等价的 TOC 声床声明，均导出 LFE 在首位的六路 PCM。将 DSI 改为动态对象或同时置床和动态标志时，解码器拒绝该子流。
 
 ## 按电影时间轴导出
 

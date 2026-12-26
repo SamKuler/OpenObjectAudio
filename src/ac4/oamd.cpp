@@ -280,16 +280,13 @@ std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t>
 
 std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
                                             bool independent, unsigned frame_samples, bool iframe_global,
-                                            std::optional<unsigned> lfe, std::span<const OamdSlot> slots) {
+                                            std::optional<unsigned> lfe, std::span<const OamdSlot> slots,
+                                            bool bind_bed) {
     BitReader bits(data);
-    const bool bed = std::ranges::any_of(slots, [](const auto& slot) {
-        const auto* b = std::get_if<OamdBedSlot>(&slot);
-        return b && b->speaker != OamdSpeaker::lfe;
-    });
     const auto schedule = Metadata{bits}.substream_timing(frame_samples, iframe_global,
-                                                          bed ? "unsupported AC-4 direct bed distribution"sv : ""sv);
-    // §§6.2.1.11, 6.2.8.4. A direct LFE is listed first in its substream
-    // as a non-dynamic object, at its coded position in the group.
+                                                          bind_bed ? "unsupported AC-4 direct bed distribution"sv : ""sv);
+    // §§6.2.1.11, 6.2.8.4. Keep coded object order, including a bed's
+    // LFE in table order, until gain prediction is complete.
     return decode_blocks(bits, objects, independent, require_timing(schedule), Source::separate, lfe, 0, slots);
 }
 

@@ -51,10 +51,104 @@ class DirectObjectsHost(unittest.TestCase):
                                   if u.signal_index in (1, 4)], [(1, 45), (4, 44)])
                 quiet = 10**(-6/20)
                 self.assertEqual([u.gain for u in block.object_updates], [quiet, 1, quiet, 1, 1])
-        # Static LFE and LFE2 bits cannot be substituted for b_lfe.
+        # A lone full-band mono element carries no separate LFE audio.
         for role in (3, 16):
             unit = assigned(0, (1,), (bed_mask(1 << role, standard=False),))
             with library.ac4_reader(**direct, direct_lfe=True, bind_slots=True) as reader:
+                with self.assertRaises(ooa.Error) as failure:
+                    reader.push(unit)
+                self.assertEqual(failure.exception.status_name, 'unsupported')
+
+    def test_static_lfe_in_bed_order(self):
+        caps = library.capabilities()
+        if not caps.get('ac4_direct_slots'):
+            self.skipTest('requires direct assignments')
+        from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC, DYNAMIC_LFE, assigned, bed_code, bed_mask
+
+        # Tables 62, 64, 65. Each list gives the expected *output* order:
+        # (bed instance, speaker, attenuation in dB) or a dynamic ordinal.
+        # The fourth bed update describes the leading LFE audio signal.
+        five = [(0, 3, 4), (0, 0, 1), (0, 1, 2), (0, 2, 3), (0, 4, 5), (0, 5, 6)]
+        seven = five + [(0, 6, 7), (0, 7, 8)]
+        cases = [((5,), (a,), 0, five, 1) for a in (bed_code(2), bed_mask(15), bed_mask(63, standard=False))]
+        cases += [
+            ((3, 2), (bed_code(2), BED_CONTINUE), 0, five, 4),
+            ((5, 2), (bed_code(5), BED_CONTINUE), 0, seven, 2),
+            ((1, 3, 2, 1), (DYNAMIC, bed_code(2), BED_CONTINUE, DYNAMIC), 1,
+             [five[0], 0, *five[1:], 1], 4),
+            # An independent 5.1 bed starts after the first stereo bed.
+            ((2, 5), (bed_code(0), bed_code(2)), 1,
+             [(1, 3, 6), (0, 0, 1), (0, 1, 2), (1, 0, 3), (1, 1, 4), (1, 2, 5), (1, 4, 7), (1, 5, 8)], 1),
+            ((2, 1), (bed_mask(5), DYNAMIC), 0, [(0, 3, 3), (0, 0, 1), (0, 1, 2), 0], 1),
+            ((1,), (bed_mask(12, standard=False),), 0, [(0, 3, 2), (0, 2, 1)], 1),
+            ((1, 0), (DYNAMIC, bed_mask(8, standard=False)), 1, [(0, 3, 1), 0], 1),
+        ]
+        options = dict(direct_objects=True, bind_oamd=True, direct_lfe=True)
+        for counts, assignments, lane, expected, fraction in cases:
+            # Keep the same spectrally distinct full-band and LFE payloads.
+            # The reference has a dynamic assignment and explicit b_lfe.
+            dynamic = tuple(DYNAMIC_LFE if k == lane else DYNAMIC for k in range(len(counts)))
+            index = 13 if fraction == 1 else 11
+            clock = {1: 13, 2: 8, 4: 3}[fraction]
+            slots = tuple(range(len(counts)+1, 1, -1))
+            units = [assigned(i, counts, assignments, slots=slots, bed_lfe_lane=lane,
+                              index=index, fraction=fraction) for i in range(3)]
+            packets = units if fraction == 1 else [p for group in units for p in group]
+            plain = [assigned(i, counts, dynamic, index=clock) for i in range(3)]
+            for qmf in ((False, True) if caps['ac4_direct_qmf'] else (False,)):
+                with self.subTest(counts=counts, assignment=assignments, qmf=qmf):
+                    with library.ac4_reader(**options, direct_qmf=qmf) as reader:
+                        reference = list(reader.decode(plain))
+                    with library.ac4_reader(**options, bind_slots=True, direct_qmf=qmf, hfr=fraction > 1) as reader:
+                        blocks = list(reader.decode(packets))
+                    self.assertEqual((len(blocks), len(reference)), (3, 3))
+                    for i, (b, ref) in enumerate(zip(blocks, reference)):
+                        self.assertTrue(b.lfe_first)
+                        self.assertEqual((b.access_unit, b.start_sample, b.frames, b.channels),
+                                         (i*fraction, ref.start_sample, ref.frames, len(expected)))
+                        self.assertEqual(b.pcm.tobytes(), ref.pcm.tobytes())
+                        self.assertTrue(all(any(b.pcm[k::b.channels]) for k in range(b.channels)))
+                        self.assertEqual((len(b.slots), len(b.object_updates)), (b.channels, b.channels))
+                        for k, (s, u, row) in enumerate(zip(b.slots, b.object_updates, expected)):
+                            self.assertEqual((u.signal_index, u.sample_offset, u.active), (k, 7, True))
+                            if isinstance(row, int):
+                                self.assertEqual((s.kind, s.dynamic_ordinal, u.x, u.gain), (4, row, (45-row)/62, 1))
+                            else:
+                                instance, role, db = row
+                                self.assertEqual((s.kind, s.bed_instance, s.bed_role), (2, instance, role))
+                                self.assertAlmostEqual(u.gain, 10**(-db/20), delta=1e-14)
+
+    def test_static_lfe_selection_and_boundaries(self):
+        if not library.capabilities().get('ac4_direct_slots'):
+            self.skipTest('requires direct assignments')
+        from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC, DYNAMIC_LFE, assigned, bed_code, bed_mask, updates
+
+        valid = assigned(0, (5,), (bed_code(2),), bed_lfe_lane=0)
+        for flags in (dict(direct_lfe=True), dict(bind_slots=True)):
+            with library.ac4_reader(direct_objects=True, bind_oamd=True, **flags) as reader:
+                with self.assertRaises(ooa.Error) as failure:
+                    reader.push(valid)
+                self.assertEqual(failure.exception.status_name, 'unsupported')
+        # §6.3.2.10.6. The first substream of a 5.1 bed must contain
+        # its LFE. With just L/R plus one slot, LFE falls beyond it.
+        low_bed = (bed_mask(4), DYNAMIC)
+        invalid = [
+            assigned(0, (2, 3), (bed_code(2), BED_CONTINUE), bed_lfe_lane=0),
+            # The bed distribution flag still applies to a bed of just LFE.
+            assigned(0, (0, 1), low_bed, bed_lfe_lane=0,
+                     oamd=updates((0, 1), low_bed, True, distribute=True, bed_lfe_lane=0)),
+            assigned(0, (5, 1), (bed_code(2), DYNAMIC_LFE), bed_lfe_lane=0),
+            assigned(0, (2,), (bed_mask(0x10003, standard=False),), bed_lfe_lane=0),
+            assigned(0, (0,), (bed_mask(4),), bed_lfe_lane=0),
+        ]
+        # A dynamic group's separate LFE has the same slot kind but no bed assignment.
+        dynamic = (DYNAMIC_LFE, DYNAMIC)
+        control = assigned(0, (0, 1), dynamic, oamd=updates((0, 1), dynamic, True, distribute=True))
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, direct_lfe=True, bind_slots=True) as reader:
+            block, = reader.decode([control])
+            self.assertTrue(block.lfe_first)
+        for unit in invalid:
+            with library.ac4_reader(direct_objects=True, bind_oamd=True, direct_lfe=True, bind_slots=True) as reader:
                 with self.assertRaises(ooa.Error) as failure:
                     reader.push(unit)
                 self.assertEqual(failure.exception.status_name, 'unsupported')

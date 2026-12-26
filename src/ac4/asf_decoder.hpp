@@ -85,8 +85,8 @@ public:
         shape_ = Ac4Audio{.channel_mode = mode, .channel_count = channels};
     }
     // Direct objects in substream declaration order. With bound OAMD,
-    // bind_slots also accepts explicit beds and ISF. A single dynamic
-    // substream's optional LFE moves to output 0 (object_lfe_first).
+    // bind_slots also accepts explicit beds and ISF. The group's single
+    // LFE, dynamic or declared in a bed, moves to output 0 (object_lfe_first).
     // Select the IMDCT or shared object QMF clock for the whole stream.
     [[nodiscard]] Result decode_objects(const Input& input, bool bind_oamd = false, bool direct_qmf = false,
                                         bool bind_slots = false);
@@ -175,7 +175,7 @@ private:
     // DRC and the first substream stay in config_.
     std::vector<ToolConfig> lane_configs_;
     std::vector<unsigned> widths_; // Objects per substream, fixed per stream.
-    std::optional<unsigned> lfe_;  // Coded position of a direct LFE, fixed per stream.
+    std::optional<unsigned> lfe_;  // Direct LFE transform plane before reordering.
     std::vector<OamdSlot> bound_slots_; // Coded identities for one continuous segment.
     OamdState oamd_;
     std::optional<Resampler> resampler_;

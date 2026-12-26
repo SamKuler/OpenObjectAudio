@@ -16,10 +16,10 @@
 
 按 [ETSI TS 103 190-2 V1.3.1 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44)，单组对象的属性有两种来源。
 
-- 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。每条全频音频子流有 1、2、3 或 5 个对象，[多条子流](ac4.md#多子流直接对象)按声明次序连续编号。内部解码器在[独立 LFE](ac4.md#直接对象的独立-lfe) 的编码位置按非动态对象读取，再将其移到信号首位。组内任一条动态子流可单独承载这一路 LFE。C 和 Python 的直接对象读取器在追加 LFE 选项后才交付 LFE。独立性由 `b_oamd_ndot` 指定。
+- 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。每条全频音频子流有 1、2、3 或 5 个对象，[多条子流](ac4.md#多子流直接对象)按声明次序连续编号。动态子流的 LFE 在本子流的属性中排第一，[声床中的 LFE](ac4.md#直接声床中的单个-lfe)按声道表序排列。两者均按非动态对象读取。独立性由 `b_oamd_ndot` 指定。
 - A-JOC 从音频子流的 `oamd_dyndata_single` 取得属性。自适应 Core 绑定下混信号，Full 绑定上混重构的 1–17 路全频对象，可另带 LFE，数量受[兼容级别](ac4-ajoc.md#码流选择与身份)限制。两段的独立性都由 `b_audio_ndot` 指定。位置、增益和活动状态各自预测，音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
 
-按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性顺序与对象信号顺序一致。直接编码采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC Full 全频对象采用重构矩阵行序。有独立 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于动态点对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
+按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性按码流的对象顺序传输。直接编码的全频信号采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC Full 全频对象采用重构矩阵行序。输出含 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于动态点对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
 
 码流依次存储每个对象的全部更新。[解析器](../../src/ac4/oamd.cpp)按更新时刻排序，同一时刻按 `signal_index` 递增。若本帧有 `n` 个更新时刻，`object_update_count = n × channels`，每个对象每次都给出完整的属性值。
 
@@ -33,19 +33,19 @@
 
 ## 直接编码的信号身份
 
-ABI 1.109 的 C 宿主先查询 `OOA_CAP_AC4_DIRECT_SLOTS`。Python 查询 `ac4_direct_slots`，再使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)`。含独立 LFE 时另加 `OOA_AC4_DIRECT_LFE` 或 `direct_lfe=True`。QMF 输出另加 `OOA_AC4_DIRECT_QMF`，分片输入另加 `OOA_AC4_HFR`。A-JOC 使用[独立的分配标志](ac4-ajoc.md#码流选择与身份)。
+ABI 1.109 的 C 宿主先查询 `OOA_CAP_AC4_DIRECT_SLOTS`。Python 查询 `ac4_direct_slots`，再使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)`。无论 LFE 来自动态子流还是声床，均须另查 `OOA_CAP_AC4_DIRECT_LFE`（Python 为 `ac4_direct_lfe`）并追加 `OOA_AC4_DIRECT_LFE` 或 `direct_lfe=True`。QMF 输出另加 `OOA_AC4_DIRECT_QMF`，分片输入另加 `OOA_AC4_HFR`。A-JOC 使用[独立的分配标志](ac4-ajoc.md#码流选择与身份)。
 
 `ooa_ac4_block.slots` 与 PCM 的有效期相同，包含 `channels` 个 `ooa_slot`。区间读取按 `blocks.stride` 定位各块。Python 在 `Ac4Block.slots` 中保留这些身份。每条更新的 `signal_index` 同时索引本块的信号和身份。
 
 | `kind` | 身份字段 | 编号规则 |
 | --- | --- | --- |
-| `OOA_OAMD_BED` | `bed_instance`、`bed_role` | 床实例从 0 开始，续接沿用同一实例。独立 LFE 使用 `OOA_BED_LFE` |
+| `OOA_OAMD_BED` | `bed_instance`、`bed_role` | 床实例从 0 开始，续接沿用同一实例。LFE 使用 `OOA_BED_LFE`，床内 LFE 保留所属床的实例号 |
 | `OOA_OAMD_ISF` | `isf_format`、`isf_ring`、`isf_number` | 环内编号从 1 开始。例如配置 0 的两条双路子流依次为 M1、M2 和 M3、U1 |
 | `OOA_OAMD_DYNAMIC` | `dynamic_ordinal` | 只给动态点连续编号，从 0 开始 |
 
-[组 OAMD 解析器](../../src/ac4/oamd.cpp)在各信号的声明位置读取活动状态、增益、优先级和时序，仅为动态点读取空间属性。增益码 `11` 可引用同一时刻前一路静态信号。解析完成后，解码器将独立 LFE 移至第 0 路，同步调整 PCM、身份和更新索引。即使本块更新次数为零，身份仍随对应的 PCM 交付，预读和排空时也保持对应关系。
+[组 OAMD 解析器](../../src/ac4/oamd.cpp)在各信号的声明位置读取活动状态、增益、优先级和时序，仅为动态点读取空间属性。增益码 `11` 引用同一时刻声明次序中的前一路。例如 5.1 床的 LFE 可以引用 C 的增益。解析完成后，解码器将 LFE 移至第 0 路，同步调整 PCM、身份和更新索引。即使本块更新次数为零，身份仍随对应的 PCM 交付，预读和排空时也保持对应关系。
 
-[解码器](../../src/ac4/asf_decoder.cpp)在移动 LFE 前比较所选组的完整身份序列。即使路数相同，组装一个编码帧期间更换身份也会返回 `OOA_CORRUPT`，连续编码帧间更换身份返回 `OOA_UNSUPPORTED`。序号 0 的独立拼接帧可以重新声明身份并重建 OAMD 历史，仍须保持各子流宽度和独立 LFE 的编码位置。例见[分片与拼接测试](../../tests/ac4_objects_host.py)。
+[解码器](../../src/ac4/asf_decoder.cpp)在移动 LFE 前比较所选组的完整身份序列。即使路数相同，组装一个编码帧期间更换身份也会返回 `OOA_CORRUPT`，连续编码帧间更换身份返回 `OOA_UNSUPPORTED`。序号 0 的独立拼接帧可以重新声明身份并重建 OAMD 历史，仍须保持各子流宽度及承载 LFE 的音频子流。例见[分片与拼接测试](../../tests/ac4_objects_host.py)。
 
 ## A-JOC 组时序
 

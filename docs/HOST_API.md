@@ -77,7 +77,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.102 | `OOA_CAP_AC4_DIRECT_LFE` | 在直接对象选项上追加 `OOA_AC4_DIRECT_LFE` | 首条直接对象子流的[独立 LFE](formats/ac4.md#直接对象的独立-lfe)，第 0 路为 LFE |
 | 1.103 | `OOA_CAP_AC4_DIRECT_SUBSTREAMS` | 无新标志，沿用 `OOA_AC4_DIRECT_OBJECTS` 及其选项 | 一组可含[多条直接对象子流](formats/ac4.md#多子流直接对象)，全频信号按声明次序排列。与能力 65 合用时，任一条子流可带单个 LFE |
 | 1.109 | `OOA_CAP_AC4_AJOC_SLOTS` | `OOA_AC4_AJOC_BIND_SLOTS` | 自适应 Core 下混或 Full 上混的[信号身份](formats/ac4-ajoc.md#信号身份) |
-| 1.109 | `OOA_CAP_AC4_DIRECT_SLOTS` | `OOA_AC4_DIRECT_BIND_SLOTS` | 配合 `OOA_AC4_DIRECT_OBJECTS` 和 `OOA_AC4_BIND_OAMD`，按组内声明标识直接对象 |
+| 1.109 | `OOA_CAP_AC4_DIRECT_SLOTS` | `OOA_AC4_DIRECT_BIND_SLOTS` | 配合 `OOA_AC4_DIRECT_OBJECTS` 和 `OOA_AC4_BIND_OAMD` 读取信号身份，含 LFE 时追加 `OOA_AC4_DIRECT_LFE` |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD`、`OOA_AC4_DIRECT_QMF` 或 `OOA_AC4_DIRECT_LFE` 返回 `OOA_INVALID_ARGUMENT`。
 
@@ -91,7 +91,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 
 能力 66 只接受零标志查询，携带任何 `required_flags` 均返回 `OOA_UNSUPPORTED`。ABI 1.64 至 1.102 中支持直接对象的库归入单子流档。其中部分版本实际能解码多子流组，另一部分在 `ac4_push` 返回 `OOA_UNSUPPORTED`（`unsupported AC-4 group (requires one local audio substream)`），宿主无法从 ABI 号区分。
 
-LFE 需单独查询能力 65，并在创建时追加 `OOA_AC4_DIRECT_LFE`。ABI 1.102 只保证首条子流的 LFE。ABI 1.103 起，能力 65、66 同为 `supported=1` 时，组内任一条子流可承载唯一的 LFE。解码器将它移到第 0 路，全频信号从第 1 路起按声明次序排列。组内多个 LFE 或未追加标志时遇到 LFE，读取器返回 `OOA_UNSUPPORTED`。
+LFE 需单独查询能力 65，并在创建时追加 `OOA_AC4_DIRECT_LFE`。ABI 1.102 只保证首条子流的 LFE。ABI 1.103 起，能力 65、66 同为 `supported=1` 时，组内任一条动态子流可承载唯一的 LFE。解码器将它移到第 0 路，全频信号从第 1 路起按声明次序排列。组内多个 LFE 或未追加标志时遇到 LFE，读取器返回 `OOA_UNSUPPORTED`。
 
 1. 清零 `ooa_ac4_config`，设定 `struct_size`、`epoch`、`input_mode` 和上表中的 `required_flags`。用 `ac4_create` 创建读取器。选择 `OOA_BYTE_STREAM` 时输入任意大小的 AC40/AC41 分块，选择 `OOA_ACCESS_UNIT` 时每次提交一个完整的 MP4 音频样本，从 TOC 首字节开始。
 2. 为 `ooa_ac4_block` 设置 `struct_size`，启用锚定时须覆盖 `object_anchors`，启用宽度时须覆盖 `object_widths`，指定呈现时须覆盖 `presentation_id_present`，启用 HFR 时须覆盖 `audio_frame_rate_index`，启用发散时至少覆盖 `object_divergence`，启用分区时至少覆盖 `object_zones`，其余绑定至少覆盖 `object_updates`。直接信号、静态 A-JOC 下混和七主声道模式至少覆盖 `channel_mode`，其余选项至少覆盖 `pcm`。每次 `ac4_push` 最多接收一个访问单元，按 `consumed` 前移。即使返回 `OOA_NEED_INPUT`，也要保留当前分块中尚未提交的后缀。只有 `OOA_OK` 交付 PCM。
@@ -166,11 +166,13 @@ ooa_status status = api.ac4_playback_create(configs, &playback);
 
 ### AC-4 的对象信号和更新
 
-直接动态对象输出 `channel_mode=OOA_AC4_OBJECT_SIGNALS`。`channels` 是每个采样点的信号数，同宽的声道床需要单独选择。绑定时，`object_updates[0..object_update_count)` 按采样时刻和信号次序排列，与 PCM 同期借用。每条 `ooa_ac4_object_update` 描述一个对象的状态变化。
+全频直接对象组输出 `channel_mode=OOA_AC4_OBJECT_SIGNALS`，带单个 LFE 时输出 `OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`。`channels` 是每个采样点的信号数，同宽的声道床需要单独选择。绑定时，`object_updates[0..object_update_count)` 按采样时刻和信号次序排列，与 PCM 同期借用。每条 `ooa_ac4_object_update` 描述一个对象的状态变化。
 
 从 ABI 1.109 起，可以按读取方式请求 `OOA_AC4_DIRECT_BIND_SLOTS` 或 `OOA_AC4_AJOC_BIND_SLOTS`。输出结构须覆盖 `ooa_ac4_block.slots`。空间不足时返回 `OOA_ABI_MISMATCH`，可扩大结构后用原输入重试。未请求时该字段为 NULL。多节目读取按 `blocks.stride` 逐块寻址。
 
-启用后，`slots[0..channels)` 和 PCM 同期借用。`object_updates[i].signal_index` 指向该块中的交错信号。逐路保留活动状态和定时增益。仅动态对象使用坐标。声床按 `bed_instance` 与 `bed_role` 区分，ISF 按格式、环和环内编号区分。独立 LFE 固定在第 0 路，直接编码仍需 `OOA_AC4_DIRECT_LFE`。
+启用后，`slots[0..channels)` 和 PCM 同期借用。`object_updates[i].signal_index` 指向该块中的交错信号。逐路保留活动状态和定时增益。仅动态对象使用坐标。声床按 `bed_instance` 与 `bed_role` 区分，ISF 按格式、环和环内编号区分。
+
+[直接声床中的单个 LFE](formats/ac4.md#直接声床中的单个-lfe)要求能力 `OOA_CAP_AC4_DIRECT_SLOTS` 和 `OOA_CAP_AC4_DIRECT_LFE`。创建标志为 `OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_BIND_SLOTS | OOA_AC4_DIRECT_LFE`。宿主从 `slots[0]` 取得 `OOA_BED_LFE` 和所属床实例，按 `signal_index=0` 应用已重排的更新。
 
 在工作线程为床或 ISF 计算每路的有符号幅度系数，可用
 

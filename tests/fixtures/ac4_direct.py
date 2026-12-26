@@ -50,31 +50,39 @@ def audio(first, count, index, lfe):
     return bits(fields)
 
 
-def updates(counts, assignments, independent, *, offset=7, distribute=False):
+def updates(counts, assignments, independent, *, offset=7, distribute=False, bed_lfe_lane=None):
     from fixtures.ac4_adaptive import position, timing
 
     fields = [(1, 1), (1, 1), (int(distribute), 1), (0, 1)] + timing(offset, (0, 1))
     # -6 dB on the first static signal and the dedicated dynamic LFE.
     quiet = [(0, 4), (20, 6), (0, 1)] if independent else [(2, 3)]
     fixed = dynamic = 0
-    for count, assignment in zip(counts, assignments):
+    for lane, (count, assignment) in enumerate(zip(counts, assignments)):
         if assignment == DYNAMIC_LFE:
             fields += quiet
-        for _ in range(count):
+        for _ in range(count + (lane == bed_lfe_lane)):
             if assignment in (DYNAMIC, DYNAMIC_LFE):
                 fields += position(45-dynamic, 31) if independent else [(6, 4)]
                 dynamic += 1
             else:
-                fields += [(2, 3)] if fixed else quiet
+                # Tables 62, 64 and 65 keep a static LFE in speaker order.
+                # Give each bed signal its own gain (-1, -2, ... dB) to
+                # distinguish OAMD order from the leading mono_data(1).
+                if bed_lfe_lane is not None and independent:
+                    fields += [(0, 4), (15+fixed, 6), (0, 1)]
+                else:
+                    fields += [(2, 3)] if fixed else quiet
                 fixed += 1
     return bits(fields)
 
 
 def assigned(seq, counts, assignments, *, slots=None, index=13, fraction=1, independent=None, oamd=None,
-             oamd_independent=None, compat=None, **options):
+             oamd_independent=None, compat=None, bed_lfe_lane=None, **options):
     """One audio frame. For HFR, return the tuple of transmission packets.
 
-    counts excludes any explicit LFE. slots permutes physical payloads only.
+    counts specifies the full-band elements (Table 60). bed_lfe_lane
+    selects a leading mono_data(1) for a static assignment (§6.2.3.2).
+    slots permutes physical payloads only.
     """
     from ac4_direct_substreams_mp4 import transmissions
 
@@ -83,15 +91,16 @@ def assigned(seq, counts, assignments, *, slots=None, index=13, fraction=1, inde
     if oamd_independent is None:
         oamd_independent = independent
     if oamd is None:
-        oamd = updates(counts, assignments, oamd_independent)
+        oamd = updates(counts, assignments, oamd_independent, bed_lfe_lane=bed_lfe_lane)
     if compat is None:
         m = sum(counts)
         compat = 1 if m <= 6 else 2 if m <= 8 else 3 if m <= 10 else 7
     index_audio = index if fraction == 1 else RATES[index, fraction]
     lanes = []
     first = 1
-    for count, assignment in zip(counts, assignments):
-        lanes.append((audio(first, count, index_audio, assignment == DYNAMIC_LFE), count, independent))
+    for lane, (count, assignment) in enumerate(zip(counts, assignments)):
+        lfe = assignment == DYNAMIC_LFE or lane == bed_lfe_lane
+        lanes.append((audio(first, count, index_audio, lfe), count, independent))
         first += count
     parts = transmissions(seq*fraction, lanes, index, fraction, independent=independent, oamd=oamd,
                           oamd_independent=oamd_independent, slots=slots, compat=compat,

@@ -297,6 +297,37 @@ class Playback(unittest.TestCase):
             self.assertEqual([s.bed_role for s in interval.programs[0][0].slots], [0, 1])
             self.assertEqual(interval.programs[7][0].slots, ())
 
+    def test_shared_audio_with_different_lfe_update_order(self):
+        caps = library.capabilities()
+        if not caps.get('ac4_direct_slots'):
+            self.skipTest('requires direct assignments')
+        from fixtures.ac4_direct import DYNAMIC_LFE, assigned, bed_code
+        from fixtures.ac4_hfr import _source
+        from fixtures.ac4_presentations import multiplex
+
+        # Same mono_data(1) and 5.0 payload. The bed's LFE is update 3,
+        # while the dynamic presentation encodes it at update 0.
+        wanted = (7, 0, 7, 0)
+        units = []
+        for seq in range(len(wanted)):
+            bed = assigned(seq, (5,), (bed_code(2),), bed_lfe_lane=0)
+            points = assigned(seq, (5,), (DYNAMIC_LFE,))
+            sources = (_source(bed, 13, direct_assignment_bits=7), _source(points, 13))
+            units.append(multiplex(seq, 13, sources, shared_audio=True, order=(seq%2, 1-seq%2)))
+        mode = dict(**DIRECT, direct_lfe=True, direct_qmf=caps['ac4_direct_qmf'])
+        modes = {7: mode, 0: dict(**mode, bind_slots=True)}
+        with library.ac4_playback(modes) as playback:
+            intervals = switched(playback, units, wanted)
+        self.compare(intervals, wanted, modes, units)
+        for interval in intervals:
+            bed, = interval.programs[0]
+            points, = interval.programs[7]
+            self.assertTrue(bed.lfe_first and points.lfe_first)
+            self.assertEqual(bed.pcm, points.pcm)
+            self.assertEqual([s.bed_role for s in bed.slots], [3, 0, 1, 2, 4, 5])
+            self.assertAlmostEqual(bed.object_updates[0].gain, 10**(-4/20))
+            self.assertAlmostEqual(points.object_updates[0].gain, 10**(-6/20))
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

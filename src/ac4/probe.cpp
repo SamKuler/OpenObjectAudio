@@ -352,6 +352,9 @@ class Directory {
             else if (read()) a.direct_assignment = {Kind::standard_bed, bed_code()};
             else if (read()) a.direct_assignment = {Kind::individual_bed, read(17)};
             else a.direct_assignment = {Kind::standard_bed, read(10)};
+            // §6.3.2.10.4–6: a bed's single LFE belongs to the start
+            // substream, where its assignment replaces the dynamic flag.
+            a.lfe = a.direct_assignment.lfe_index().has_value();
         } else if (read()) {
             if (read()) a.direct_assignment = {Kind::isf, isf()};
             else a.direct_assignment = {Kind::isf_continuation};

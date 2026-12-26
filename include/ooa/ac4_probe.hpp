@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -74,6 +75,14 @@ struct Ac4DirectAssignment {
         return kind == Kind::standard_bed || kind == Kind::individual_bed || kind == Kind::bed_continuation;
     }
     bool is_isf() const noexcept { return kind == Kind::isf || kind == Kind::isf_continuation; }
+    // Tables 62, 64 and 65 list L, R and C before the first LFE.
+    std::optional<unsigned> lfe_index() const noexcept {
+        if (kind == Kind::standard_bed && (value & 4u))
+            return 2 * (value & 1u) + ((value >> 1) & 1u);
+        if (kind == Kind::individual_bed && (value & 8u))
+            return static_cast<unsigned>(std::popcount(value & 7u));
+        return std::nullopt;
+    }
     bool operator==(const Ac4DirectAssignment&) const = default;
 };
 
@@ -83,7 +92,7 @@ struct Ac4Audio {
     unsigned independent_mask{}; // Bit i describes substream_index + i.
     std::optional<unsigned> channel_mode{}; // ch_mode in Part 1 table 88 or Part 2 table 56.
     unsigned channel_count{}, original_channel_count{}; // Encoded width and signalled original width.
-    // Object counts include explicitly signalled LFE. A-JOC reports the full and core modes separately.
+    // Object counts include the LFE declared by b_lfe or by the direct bed. A-JOC reports the full and core modes separately.
     unsigned object_count{}, ajoc_downmix_count{};
     bool ajoc{}, lfe{}, dynamic_objects{}; // b_dynamic_objects for direct coding only.
     bool ajoc_static_downmix{}; // b_static_dmx. Five adaptive inputs need not form a 5.0 bed.

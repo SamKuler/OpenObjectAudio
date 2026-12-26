@@ -202,6 +202,34 @@ class DirectObjects(unittest.TestCase):
             self.assertEqual(edited['slot_ranges'], [dict(first_frame=0, frames=15, slots=slots),
                                                     dict(first_frame=22, frames=20, slots=slots)])
 
+    def test_declared_static_lfe_and_dsi(self):
+        from ac4_direct_substreams_mp4 import group_dsi
+        from fixtures.ac4_direct import DYNAMIC_LFE, assigned, bed_code, bed_mask
+
+        dynamic = b''.join(assigned(i, (5,), (DYNAMIC_LFE,), index=3) for i in range(3))
+        _, expected = self.run_file(dynamic)
+        # The three equivalent declarations keep the LFE after C in
+        # object metadata. The PCM export puts its signal at index zero.
+        units = [assigned(i, (5,), (a,), index=3, bed_lfe_lane=0)
+                 for i, a in enumerate((bed_code(2), bed_mask(15), bed_mask(63, standard=False)))]
+        raw = b''.join(units)
+        self.run_file(raw, reject=True)
+        report, pcm = self.run_file(raw, '--assignment', 'declared')
+        self.assertEqual(pcm, expected)
+        slots = [dict(kind='bed', speaker=r) for r in ('LFE', 'L', 'R', 'C', 'Ls', 'Rs')]
+        self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=4804, slots=slots)])
+        self.assertEqual(report['lfe_signal_index'], 0)
+        # Table E.15 identifies a bed. A static LFE does not add a dynamic object.
+        for flags in (8, 12, 4):
+            dsi = group_dsi(3, 1, [(0, None, flags)])
+            data, _ = movie([u[4:] for u in units], [8008]*3, scale=240000, movie_scale=48000,
+                            dsi=dsi, sync=[True, False, False])
+            args = ('--coded-stream', '1', '--assignment', 'declared')
+            if flags == 8:
+                self.assertEqual(self.run_file(data, *args)[1], expected)
+            else:
+                self.run_file(data, *args, reject=True)
+
     def test_bed_instance_splice(self):
         from fixtures.ac4_direct import BED_CONTINUE, assigned, bed_mask
 

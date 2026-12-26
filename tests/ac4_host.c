@@ -2371,6 +2371,17 @@ static void direct_slots(ooa_ac4_config config, unsigned enabled) {
         0x00, 0x00, 0x20, 0x00, 0x12, 0x08, 0x48, 0x42, 0x17, 0x5c, 0x02, 0x15,
         0x5b, 0x00, 0x00, 0x20
     };
+    /* fixtures.ac4_direct.assigned(0, (5,), (bed_code(2),), bed_lfe_lane=0).
+       Gains descend from -1 to -6 dB in Table 62 order. The fourth
+       OAMD update (LFE) belongs to the first PCM signal. */
+    static const uint8_t bed_51[] = {
+        0xac, 0x40, 0x00, 0x39, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56, 0xa3,
+        0xa3, 0x30, 0x06, 0x03, 0x00, 0xe0, 0x60, 0x04, 0x00, 0xce, 0x72, 0x02,
+        0x07, 0x81, 0x00, 0x22, 0x04, 0x80, 0x98, 0x14, 0x00, 0x00, 0x30, 0x22,
+        0x07, 0xbc, 0x00, 0x42, 0x84, 0x21, 0x75, 0xc0, 0x21, 0x55, 0xb0, 0x85,
+        0x08, 0x43, 0x43, 0x40, 0x43, 0x73, 0x21, 0x08, 0x42, 0xcb, 0xa0, 0x00,
+        0x20
+    };
     /* Sample 1500 from separate cosine sums, then Part 1 QMF
        analysis/synthesis. Spectrum bins 0..5 carry 32,8,-4,16,-2,1. */
     static const double sample[][6] = {
@@ -2432,6 +2443,19 @@ static void direct_slots(ooa_ac4_config config, unsigned enabled) {
                 CHECK(api.ac4_slot_gains(OOA_5_1, s, 6, 4, row, 6) == OOA_OK && row[4] == 1);
             }
             CHECK(api.ac4_finish(r, &b) == OOA_END);
+        }
+        CHECK(api.ac4_reset(r, epoch) == OOA_OK);
+        push(r, bed_51, sizeof(bed_51), &b, clock ? OOA_NEED_INPUT : OOA_OK, sizeof(bed_51));
+        if (clock) CHECK(api.ac4_finish(r, &b) == OOA_OK);
+        CHECK(b.channel_mode == OOA_AC4_OBJECT_SIGNALS_LFE_FIRST && b.channels == 6 && b.frames == 2048);
+        CHECK(b.slots && b.pcm && b.object_update_count == 6 && b.object_updates);
+        const unsigned roles[] = {OOA_BED_LFE, OOA_BED_LEFT, OOA_BED_RIGHT, OOA_BED_CENTRE,
+                                  OOA_BED_LEFT_SURROUND, OOA_BED_RIGHT_SURROUND};
+        for (unsigned i = 0; i < 6; ++i) {
+            CHECK(b.slots[i].kind == OOA_OAMD_BED && b.slots[i].bed_role == roles[i]);
+            const ooa_ac4_object_update* u = &b.object_updates[i];
+            CHECK(u->signal_index == i && fabs(u->gain - pow(10., -(1. + roles[i])/20)) < 1e-14);
+            CHECK(fabs(b.pcm[6*1500+i] - sample[clock][i]) < 3e-9);
         }
         api.ac4_destroy(r);
     }

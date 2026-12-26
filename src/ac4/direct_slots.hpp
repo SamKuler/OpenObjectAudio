@@ -25,6 +25,10 @@ namespace ooa::ac4 {
                 return "unsupported AC-4 direct assignment continuation";
         } else {
             if (consumed != result.size()) return "unsupported AC-4 incomplete direct assignment";
+            // A continuation may carry the remaining full-band objects.
+            // The LFE itself must fit in the first part of its bed.
+            if (auto i = a.lfe_index(); i && *i >= audio.object_count)
+                return "unsupported AC-4 direct bed LFE in continuation";
             isf = a.is_isf();
             if (audio.dynamic_objects) {
                 if (audio.lfe) result.emplace_back(OamdBedSlot{0, OamdSpeaker::lfe});
@@ -33,10 +37,10 @@ namespace ooa::ac4 {
             } else if (isf) {
                 detail::append_isf(result, a.value);
             } else if (a.kind == Kind::standard_bed) {
-                if (a.value & 0x204u) return "unsupported AC-4 direct bed LFE assignment";
+                if (a.value & 0x200u) return "unsupported AC-4 direct bed LFE2 assignment";
                 detail::append_standard_bed(result, bed++, a.value);
             } else if (a.kind == Kind::individual_bed) {
-                if (a.value & 0x10008u) return "unsupported AC-4 direct bed LFE assignment";
+                if (a.value & 0x10000u) return "unsupported AC-4 direct bed LFE2 assignment";
                 for (unsigned i = 0; i < 16; ++i)
                     if (a.value & (1u << i)) result.emplace_back(OamdBedSlot{bed, static_cast<OamdSpeaker>(i)});
                 ++bed;

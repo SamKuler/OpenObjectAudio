@@ -252,7 +252,7 @@ def play_segments(library, init, segments, write_pcm):
 | `ajoc="adaptive_core"` | 1.73 | `ac4_ajoc_adaptive_core` | 下混对象与第一段 OAMD。全频输入超过三路时需设 `qin_order=True` |
 | `bind_slots=True` 配合自适应 Core 或 Full | 1.109 | `ac4_ajoc_slots` | 所选下混或重构信号的[槽位](#ac-4-信号槽位)，含声床、ISF、动态点及可选独立 LFE |
 
-`library.ac4_direct_object_substreams()` 按 `ac4_direct_objects` 与 `ac4_direct_substreams` 返回 `"unavailable"`、`"single"` 或 `"multiple"`，同值见 `capability_report()["ac4_direct_object_substreams"]` 与 `ooa capabilities`。ABI 低于 1.64 或关闭 ASF 时返回 `"unavailable"`。支持直接对象的旧库（ABI 1.64–1.102）返回 `"single"`。其中部分版本可解码多子流组，宿主只能依赖单子流。独立 LFE 需另查 `ac4_direct_lfe` 并启用 `direct_lfe=True`。ABI 1.102 只保证首条子流的 LFE。1.103 起，返回 `"multiple"` 且 `ac4_direct_lfe` 为真时，任一条子流可承载组内唯一的 LFE，输出时统一置于第 0 路。
+`library.ac4_direct_object_substreams()` 按 `ac4_direct_objects` 与 `ac4_direct_substreams` 返回 `"unavailable"`、`"single"` 或 `"multiple"`，同值见 `capability_report()["ac4_direct_object_substreams"]` 与 `ooa capabilities`。ABI 低于 1.64 或关闭 ASF 时返回 `"unavailable"`。支持直接对象的旧库（ABI 1.64–1.102）返回 `"single"`。其中部分版本可解码多子流组，宿主只能依赖单子流。LFE 需另查 `ac4_direct_lfe` 并启用 `direct_lfe=True`。ABI 1.102 只保证首条子流的 LFE。1.103 起，返回 `"multiple"` 且 `ac4_direct_lfe` 为真时，任一条动态子流可承载组内唯一的 LFE。声床内的 LFE 还需 [ABI 1.109 的槽位绑定](#ac-4-信号槽位)。
 
 单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与 `multichannel=True`、`seven_channels=True`、`grouped_channels=True` 互斥，`bind_oamd=True`、`direct_qmf=True` 和 `direct_lfe=True` 都要求同时启用 `direct_objects=True`。选择任一 A-JOC 模式时，声道和直接对象选项均须为 `False`。`qin_order=True` 只适用于自适应 Core。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
 
@@ -287,7 +287,7 @@ def decode_samples(library, samples):
 
 成对列出的模式中，后一个模式在末尾追加 LFE。
 
-直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频信号，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。任一条子流的独立 LFE 需要 `direct_lfe=True`，此时 `lfe_first` 为真，第 0 路是 LFE，未选择时返回 `unsupported`。
+直接对象模式接收 `presentation_version=1` 的呈现，来源为 `bitstream_version=2` 或版本 1 的内嵌呈现。每个所选呈现使用一个本地对象组。组内可有多条音频子流，按声明顺序交付共 1–17 路全频信号，实际数量还受 `md_compat` 限制。替代呈现超出当前读取器的范围。遇到 LFE 且未启用 `direct_lfe=True` 时返回 `unsupported`。
 
 [A-JOC](formats/ac4-ajoc.md) 的五种模式分别协商。
 
@@ -299,7 +299,7 @@ def decode_samples(library, samples):
 
 三种 A-JOC Full 模式在索引 13 支持 44.1 或 48 kHz。ABI 1.68 起，封装查询 `ac4_ajoc_rates` 并在可用时自动接收索引 0–12，输出 48 kHz。可用 `library.require("ac4_ajoc_rates")` 在打开文件前确认支持。`md_compat` 等级 1、2 支持最多 15 路全频对象，等级 3、7 支持最多 17 路。预读时 `push()` 返回 `block=None`。流结束后反复调用 `finish()` 直至 `ooa.END`，每次最多交付一块。`decode()` 自动排空。
 
-直接对象、自适应 Core 和 A-JOC Full 均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。`block.lfe_first` 标识独立 LFE 的位置。
+直接对象、自适应 Core 和 A-JOC Full 均返回 `block.speakers == ()`、`block.object_count == block.channels`。样本按从 0 开始的信号序号交错，保留应用对象增益前的电平。`block.lfe_first` 表示第 0 路是否为 LFE。
 
 | 对象块的 `channel_mode` | `lfe_first` | 信号顺序 |
 | --- | --- | --- |
@@ -312,19 +312,21 @@ def decode_samples(library, samples):
 
 | 调用 | 全频信号顺序 |
 | --- | --- |
-| `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)` | 直接编码按组内子流声明排列。动态点可在声床或 ISF 前后，连续子流可分段承载同一声床或 ISF。独立 LFE 另加 `direct_lfe=True`，QMF 输出另加 `direct_qmf=True` |
+| `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)` | 直接编码按组内子流声明排列。动态点可在声床或 ISF 前后，连续子流可分段承载同一声床或 ISF。含 LFE 时另加 `direct_lfe=True`，QMF 输出另加 `direct_qmf=True` |
 | `library.ac4_reader(ajoc="adaptive_core", qin_order=True, bind_slots=True)` | 自适应 Core 取下混声明，按矩阵输入 Qin 排列。四路及以上全频输入要求 `qin_order=True` |
 | `library.ac4_reader(ajoc="adaptive", bind_slots=True)` | Full 取上混声明，按重构行排列。`ajoc="objects"` 和 `ajoc="wet"` 也适用 |
 
 A-JOC 的下混与上混分别声明身份。各自的全频信号先列声床或 ISF，再列动态点。静态下混 `ajoc="core"` 只交付声道 PCM。给它或未绑定 OAMD 的直接对象指定 `bind_slots=True` 会抛出 `ValueError`。
 
-直接编码的声床声明须排除 LFE 和 LFE2。A-JOC 忽略声床掩码中的两个低频位。两条路径都只绑定单独编码的一路 LFE。声床分布和角色序号未严格递增的 A-JOC 声床列表超出绑定范围。
+读取[直接声床中的单个 LFE](formats/ac4.md#直接声床中的单个-lfe)时，使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True)`。例如 5.1 床中排在 C 之后的 LFE 更新对应 `signal_index=0`，样本取 `block.pcm[0::block.channels]`。直接编码遇到 LFE2 或多路低频时返回 `unsupported`。
+
+A-JOC 忽略声床掩码中的两个低频位，只按 `b_lfe` 绑定独立 LFE。声床分布和角色序号未严格递增的 A-JOC 声床列表超出绑定范围。
 
 启用 `bind_slots` 后，每块的 `block.slots` 都含 `block.channels` 个 [`ooa.scene.SignalSlot`](../python/ooa/scene.py)，即使本块没有更新也可读取。`block.slots[i]`、`block.pcm[i::block.channels]` 和 `update.signal_index == i` 指向同一路输出。用 `ooa.scene.ELEMENT_KINDS[slot.kind]` 识别类型。
 
 | `kind` | 字段 |
 | --- | --- |
-| 2，`oamd_bed` | `bed_instance` 从 0 计，`bed_role` 指定扬声器角色。独立 LFE 在第 0 路，角色为 3 |
+| 2，`oamd_bed` | `bed_instance` 从 0 计，`bed_role` 指定扬声器角色。LFE 在第 0 路，角色为 3，床内 LFE 保留所属床的实例号 |
 | 3，`oamd_isf` | `isf_format`、`isf_ring` 和从 1 计的环内序号 `isf_number` |
 | 4，`oamd_dynamic` | `dynamic_ordinal` 仅在动态点中从 0 计，取 PCM 时用 `signal_index` |
 

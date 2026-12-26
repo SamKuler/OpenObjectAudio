@@ -48,13 +48,12 @@ public:
     void set_bind_divergence(bool enabled) noexcept { bind_divergence_ = enabled; }
     void set_bind_width(bool enabled) noexcept { bind_width_ = enabled; }
     void set_bind_anchors(bool enabled) noexcept { bind_anchors_ = enabled; }
-    // lfe marks the coded position of an explicit LFE (b_lfe, no render
-    // fields). Optional direct slots cover the complete group in this
-    // same order, before the host moves a dedicated LFE to signal 0.
+    // lfe and slots follow the group's OAMD order. The bed declaration
+    // distinguishes a static LFE from a dynamic group's dedicated LFE.
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global,
                                                    std::optional<unsigned> lfe = std::nullopt,
-                                                   std::span<const OamdSlot> slots = {});
+                                                   std::span<const OamdSlot> slots = {}, bool bind_bed = false);
     // The optional LFE and any bed/ISF inputs precede first_dynamic.
     // Only the timing of this AU can be shared with the full reconstruction.
     [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,

@@ -371,11 +371,12 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     as A-JOC, with or without separate OAMD (ABI 1.75).
     For direct signals, combine bind_oamd=True and bind_slots=True to
     identify beds, ISF and dynamic points in group declaration order
-    (ac4_direct_slots). A dedicated LFE still requires direct_lfe=True.
-    Add direct_lfe=True (ABI 1.102) to accept an LFE in the first direct
-    substream. With ac4_direct_substreams (ABI 1.103), any one substream
-    may carry it. Such blocks report lfe_first with the LFE as signal 0.
-    Without it these streams are refused as unsupported.
+    (ac4_direct_slots). Add direct_lfe=True to accept one LFE in the
+    group. A bed must include its LFE in the first substream of that bed.
+    ABI 1.102 accepts b_lfe in the first direct substream. With
+    ac4_direct_substreams (ABI 1.103), any dynamic substream may signal it.
+    Blocks with an LFE report lfe_first=True. PCM, slots and updates
+    use signal 0 for it, even when its bed metadata follows L, R and C.
     With ac4_oamd_precision (ABI 1.79), fine positions are applied
     automatically to bound OAMD coordinates, in the same room units.
     With bound objects, set bind_zones=True (ABI 1.80) to receive

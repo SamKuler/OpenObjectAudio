@@ -1879,11 +1879,11 @@ enum {
     OOA_AC4_BIND_ANCHORS = 1048576u,
     /* ABI 1.102. Query OOA_CAP_AC4_DIRECT_LFE with zero flags. Requires
        DIRECT_OBJECTS and combines with its options, HFR and the selectors.
-       ABI 1.102 covers an LFE in the first direct object substream.
-       With OOA_CAP_AC4_DIRECT_SUBSTREAMS (ABI 1.103), the group's one
-       LFE can occur in any substream (TS 103 190-2 table 60). Both use
-       OOA_AC4_OBJECT_SIGNALS_LFE_FIRST with the LFE as signal 0 and
-       the full-band objects in coded order.
+       ABI 1.102 covers b_lfe in the first direct substream. With
+       OOA_CAP_AC4_DIRECT_SUBSTREAMS (ABI 1.103), any dynamic substream
+       can signal it. For a bed LFE also set DIRECT_BIND_SLOTS (ABI 1.109).
+       OOA_AC4_OBJECT_SIGNALS_LFE_FIRST puts the LFE at signal 0 and
+       preserves the order of the full-band signals.
        Several LFEs in one group return OOA_UNSUPPORTED. Groups without an
        LFE keep OBJECT_SIGNALS. Without this flag a direct LFE returns
        OOA_UNSUPPORTED. */
@@ -1895,7 +1895,11 @@ enum {
     OOA_AC4_AJOC_BIND_SLOTS = 4194304u,
     /* ABI 1.109. Bind a direct group's declared signal identities.
        Requires DIRECT_OBJECTS and BIND_OAMD. Supply a block through slots.
-       Keep DIRECT_LFE for a separately coded low-frequency signal. */
+       A bed with one LFE also requires DIRECT_LFE. Its first substream
+       must carry the LFE and cover its position in the bed assignment
+       (TS 103 190-2 clauses 6.3.2.10.4 to 6.3.2.10.6). The LFE keeps
+       its bed instance at signal 0 in slots, updates and PCM. LFE2 is
+       unsupported. */
     OOA_AC4_DIRECT_BIND_SLOTS = 8388608u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
