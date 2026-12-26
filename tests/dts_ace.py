@@ -77,13 +77,13 @@ def payload_size(size):
 
 
 def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False, padding=0, mask=None,
-          metadata=None, set_code='0'):
+          metadata=None, set_code='0', bandwidth=0):
     # Tables 9-7 to 9-21. One stream set, de-emphasis disabled.
     marker = str(int(compact))
     ace = ('1101' + str(int(rate == 48000)) if sync else '0') + marker + str(int(padding > 0))
     ace += '1' if compact else set_code
     if sync:
-        ace += ('10' if stereo else '0') + '00'
+        ace += ('10' if stereo else '0') + f'{bandwidth:02b}'
     ace += payload_size(len(payload) + size_delta)
     if padding and not compact:
         ace += f'1{padding:07b}'
@@ -595,6 +595,59 @@ def check_refinement(tool):
     default, pcm = decode(tool, short)
     if default['first_refinement'] != 'per-band' or decode(tool, short, refinement='per-band') != (default, pcm):
         raise AssertionError('explicit per-band differs from the default')
+
+
+def check_single_side_refinement(tool):
+    # A 19-band stereo stream codes only L, then only R. Table 9-69,
+    # model 5 from zero with unit step and k=0, sends direct unary quotas.
+    def sequence(rate, quotas, residuals, shapes):
+        allocation = '11101' + '0' * 9 + ''.join('0' * q + '1' for q in quotas)
+        units = []
+        for side in ('001', '000'):
+            for pred in (0, 1):
+                bits = side + '0001'  # no LTS, long window, no SHF or boost
+                bits += residuals[pred] + ('1' * 18 if pred else '01' + '1' * 17)
+                bits += '000' + ('11' if pred else '00000000')  # fixed blocks, all coded, no MS-mono
+                payload = pack(bits + allocation + shapes[pred])
+                units.append(frame(payload, True, sync=not pred, rate=rate, bandwidth=1))
+        return b''.join(units)
+
+    def check(data, tones, mode):
+        _, pcm = decode(tool, data, refinement=mode)
+        silence = [(0, 0)] * 2
+        compare(pcm[::2], reference(tones + silence), 0)
+        compare(pcm[1::2], reference(silence + tones), 1)
+        return pcm
+
+    # Table 9-70 caps the high band's refinement at floor(quota/2).
+    # Only the active channel carries that index. The next four bits
+    # are a negative pulse in bin 3 or a positive pulse in bin 5.
+    for band, quota in ((16, 1), (17, 0), (17, 1), (17, 2), (18, 1)):
+        quotas = [4] + [0] * 18
+        quotas[band] = quota
+        index = '1' if quota == 2 else ''
+        # +7 or +9 at sync, +5 in prediction. Late zero bits lower the
+        # first norm by 1/4 except when the pulse ends the payload.
+        residuals = ('010001' if quota == 2 else '0100001', '100001')
+        first = (7 if quota == 2 else 9) - .25
+        second = math.floor(614 * first) / 1024 + 5 - (0 if quota == 2 else .25)
+        tones = [(3, -2**(8.85546875 + first)), (5, 2**(8.85546875 + second))]
+        for rate in (44100, 48000):
+            data = sequence(rate, quotas, residuals, (index + '0111', index + '1010'))
+            for mode in ('per-band', 'per-bin', 'per-bin-tail'):
+                check(data, tones, mode)
+
+    # A single coarse bit belongs to band 18. Band 17 draws two bits
+    # from the running balance. Its one pulse needs all eight remaining
+    # bits at sync (last of 80 indices, then sign). Using a second
+    # refinement bit leaves no room for that pulse.
+    for rate, line in ((44100, 447), (48000, 415)):
+        data = sequence(rate, [0] * 17 + [1, 4], ('0101', '01'), ('011111111', '011111110'))
+        # Band 0's +3 residual contributes 3*947 in Q10 to band 17.
+        # The next AU predicts half of that, rounded down.
+        tones = [(line, -2**(7.7236328125 + 2841/1024)), (line, 2**(7.7236328125 + 1420/1024))]
+        pcm = check(data, tones, 'per-band')
+        check_preroll(tool, data, pcm, 2, [1, 2, 3])
 
 
 def check_partition(tool):
@@ -1481,6 +1534,7 @@ if __name__ == '__main__':
     check_lts_flag(args.tool)
     check_lts_sync_history(args.tool)
     check_refinement(args.tool)
+    check_single_side_refinement(args.tool)
     check_partition(args.tool)
     check_empty_partition(args.tool)
     check_masking(args.tool)

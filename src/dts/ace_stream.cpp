@@ -82,18 +82,20 @@ void read_blocks(Bits& bits, Stream& s) {
 
 void first_budget(Stream& s) {
     const auto& config = tables::bands(s.rate);
-    const int channels = static_cast<int>(s.active);
+    const int active = static_cast<int>(s.active);
+    const int channels = static_cast<int>(s.channels);
     // Each allocation model has already capped its per-band quota.
     for (unsigned band = 0; band < s.effective_bands; ++band) {
         if (band >= s.coded_bands) {
-            s.refinement[band] = s.alloc[band] / channels;
+            s.refinement[band] = s.alloc[band] / active;
             s.alloc[band] = 0;
             continue;
         }
         const int quota = s.alloc[band];
-        // Table 9-70 measures density over the whole stream. Table
-        // 9-72 reads a refinement index only for each active channel.
-        const int bins = static_cast<int>(config.size[band] * s.channels);
+        // Table 9-70 uses all stream channels for both density and
+        // the per-channel cap. Tables 9-52 and 9-72 charge only the
+        // indices actually read, including left-only and right-only AUs.
+        const int bins = static_cast<int>(config.size[band]) * channels;
         double estimate = quota + bins * config.delta[band];
         if (estimate < 3 * bins) {
             const auto boost = std::round(tables::boost[band] * 1024.) / 1024.;
@@ -104,7 +106,7 @@ void first_budget(Stream& s) {
         }
         const int rounded = static_cast<int>((estimate + bins / 2) / bins);
         s.refinement[band] = std::clamp(rounded, 0, std::min(refinement_limit, quota / channels));
-        s.alloc[band] -= s.refinement[band] * channels;
+        s.alloc[band] -= s.refinement[band] * active;
     }
 }
 
