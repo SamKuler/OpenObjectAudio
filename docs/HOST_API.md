@@ -232,7 +232,7 @@ ABI 1.82 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HIGHER`。成功后用 `
 
 ABI 1.83 新增两个零标志查询。支持 `OOA_CAP_MPEGH_FD_PREDICTION` 时，声道对根据码流自动选择[预测立体声](formats/mpegh-main.md#预测立体声)。支持 `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` 时，可在上述两位上追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`，读取[方向与环境混合声场](formats/mpegh-main.md#方向与环境混合声场)。`channels` 始终为输出分量数。例如二阶声场即使只用两个传输槽，也应按九路分配输出。常规 SDK 关闭方向表，原有固定环境模式仍可用。
 
-ABI 1.105 起，以零标志查询 `OOA_CAP_MPEGH_FD_FDP`。可用时库已编入本地[频域预测](formats/mpegh-main.md#频域预测)系数表，各模式的相依长窗按码流应用预测，无需创建标志。不可用时，普通声道置位 `fdp_data_present` 的 AU 返回 `OOA_UNSUPPORTED`，诊断消息为 `unsupported MPEG-H FDP`。1.103 及更早的库对该查询返回 `OOA_UNSUPPORTED`，即使构建时启用了系数表，Python 也报告 `False`。常规 SDK 不含此能力。
+ABI 1.105 起，以零标志查询 `OOA_CAP_MPEGH_FD_FDP`。可用时库已编入本地[频域预测](formats/mpegh-main.md#频域预测)系数表，各模式的相依长窗按码流应用预测，无需创建标志。不可用时，普通声道置位 `fdp_data_present` 的 AU 返回 `OOA_UNSUPPORTED`，诊断消息为 `unsupported MPEG-H FDP`。ABI 1.104 及更早的库对该查询返回 `OOA_UNSUPPORTED`。此时 Python 的 `feature_support("mpegh_fd_fdp")` 返回 `None`，`capabilities()["mpegh_fd_fdp"]` 返回 `False`，系数表的实际状态取决于旧库构建选项。常规 SDK 不含此能力。
 
 ABI 1.86 的 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 表示在 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 下支持[额外环境分量的逐帧分配](formats/mpegh-main.md#可变环境分配)。仅含环境和空槽时可直接使用常规 SDK。方向型槽还需指定 `OOA_MPEGH_FD_HOA_DIRECTIONS` 和包含方向节点的构建。
 

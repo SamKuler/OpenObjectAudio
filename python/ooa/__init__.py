@@ -1146,7 +1146,7 @@ class Library:
         With mpegh_fd_hoa_codebook (ABI 1.90) it accepts supported NbitsQ=4 codebooks.
         Directional signals support full-band spatial prediction with
         mpegh_fd_hoa_spatial_prediction (ABI 1.91). Frequency-domain prediction
-        needs a build that reports mpegh_fd_fdp (ABI 1.105).
+        requires local tables, reported by mpegh_fd_fdp since ABI 1.105.
         Add mae=True to bed or objects mode for interactive groups, switches
         and presets (ABI 1.77). With MAE,
         positions=True enables object offsets and downmix_id selects the preset

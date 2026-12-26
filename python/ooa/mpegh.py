@@ -393,8 +393,9 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     With mpegh_fd_hoa_spatial_prediction (ABI 1.91), direction slots also
     support full-band spatial prediction.
     Libraries reporting mpegh_fd_fdp (ABI 1.105) carry the local FDP tables
-    and decode flagged dependent long windows in every mode. Other builds
-    raise unsupported at such an AU.
+    and decode flagged dependent long windows in every mode. For
+    feature_support("mpegh_fd_fdp"), False means this AU is unsupported.
+    None means the loaded library predates the query and may carry the tables.
     With mae=True, the bed or objects stream must carry
     a complete scene before the first AU.
     The initial selection uses the lowest preset ID, or the group defaults

@@ -46,6 +46,7 @@ class Capability(unittest.TestCase):
     def test_reports_the_local_tables(self):
         # The query follows OOA_MPEGH_FDP, the option that passes --rom here.
         features = library.capabilities()
+        self.assertIs(library.feature_support('mpegh_fd_fdp'), bool(ROM) if library.abi >= (1, 105) else None)
         self.assertIs(features['mpegh_fd_fdp'], library.abi >= (1, 105) and bool(ROM))
         self.assertTrue(features['mpegh_fd'])
 
