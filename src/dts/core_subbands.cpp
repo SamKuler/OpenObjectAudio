@@ -148,8 +148,9 @@ void read_channels(Fields& bits, std::span<Channel> all, unsigned first,
         const auto code = bits.read(3);
         if (!code) continue;
         if (previous.channel) {
-            const auto local = i ? core::JointSource{first + 1, channels.front().count} : core::JointSource{};
-            ch.source = core::rear_source(coding, code, ch.count, previous, local);
+            ch.source = core::set_source(coding, code, ch.count, previous, [&](unsigned id) {
+                return id <= i ? core::JointSource{first + id, channels[id - 1].count} : core::JointSource{};
+            });
         } else if (code <= first + i) {
             ch.source = {code, all[code - 1].count};
         }

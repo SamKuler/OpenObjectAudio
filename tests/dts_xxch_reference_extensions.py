@@ -2,6 +2,7 @@
 """Verify non-silent DTS extensions with FFmpeg and separately encoded mono signals."""
 import argparse
 from pathlib import Path
+from typing import NamedTuple
 import struct
 import subprocess
 import sys
@@ -129,32 +130,45 @@ def xbr(sets, au, bands=(1,)):
     return protected(frame.ljust(18 * 8, '0'), 4) + b''.join(data)
 
 
-def x96(sets, au, embedded):
-    # Tables 6-1..10. Revision 8, one active upper band per channel.
+class Join96(NamedTuple):
+    code: int
+
+
+def x96(sets, au, embedded, prediction=False):
+    # Tables 6-1..10. Revision 8. A channel sends a pulse in band 32
+    # or copies it from the source selected by its three-bit JOINX96.
     data = []
     for channels in sets:
         n = len(channels)
-        header = '0' + '100000' * n + '000' * n + '101' * n + '111' * n + '1' * (12 * n)
+        active = [ch for ch in channels if not isinstance(ch, Join96)]
+        header = '0' + ''.join('011111' if isinstance(ch, Join96) else '100000' for ch in channels)
+        header += ''.join(bits((3, ch.code if isinstance(ch, Join96) else 0)) for ch in channels)
+        header += '101' * n + '111' * n + '1' * (12 * n)
         audio = ''
         for g in (2 * au, 2 * au + 1):
-            audio += '0' * n + '011' * n + '101110' * n
-            audio += ''.join(block(pulse(ch, g, 32)) for ch in channels) + '1' * 16
+            # Predict the first subframe from the preceding AU's pulse.
+            predict = prediction and not g % 2
+            audio += (('1' * len(active) + '0' * (12 * len(active))) if predict else '0' * len(active))
+            audio += '011' * len(active) + '101110' * len(active)
+            audio += '101' * (n - len(active)) + '000000' * (n - len(active))  # Unity joint gain
+            audio += ''.join(block(pulse(ch, g, 32)) for ch in active) + '1' * 16
         if embedded:
             return byte_pack(bits((32, 0x1d95f262), (12, 127), (4, 8)) + header + audio, 128)
         data.append(set_header(header) + byte_pack(audio))
-    frame = bits((32, 0x1d95f262), (6, 13), (4, 8), (1, 1), (2, len(sets) - 1))
+    size = (45 + 15 * len(sets) + 7) // 8 + 2
+    frame = bits((32, 0x1d95f262), (6, size - 1), (4, 8), (1, 1), (2, len(sets) - 1))
     frame += ''.join(bits((12, len(part) - 1)) for part in data)
     frame += ''.join(bits((3, len(channels) - 1)) for channels in sets)
-    return protected(frame.ljust(12 * 8, '0'), 4) + b''.join(data)
+    return protected(frame, 4) + b''.join(data)
 
 
-def unit(au, count, layer, rate, *, external, es, split=False, wide=True):
+def unit(au, count, layer, rate, *, external, es, split=False, wide=True, high_sets=None, prediction=False):
     # Sections 6.3.1 and 6.3.8. XBR covers the channels in the Core substream.
     sets = (tuple(range(5, count)),) if count > 5 else ()
     if split:
         sets = ((6,), (5,)) if au % 2 else ((5,), (6,))
     rear = xxch(sets, au) if count == 7 else b''
-    high = x96((PRIMARY, *sets), au, count == 5 and not external) if 'x96' in layer else b''
+    high = x96(high_sets or (PRIMARY, *sets), au, count == 5 and not external, prediction) if 'x96' in layer else b''
     bands = (1, 32, 63) if high and wide else (1,)
     residual = xbr((PRIMARY,) if external else (PRIMARY, *sets), au, bands) if 'xbr' in layer else b''
     tail, ext_id, mask = b'', 0, 1
@@ -166,7 +180,7 @@ def unit(au, count, layer, rate, *, external, es, split=False, wide=True):
         tail, ext_id, mask, high = high, 2, 5, b''
     main = bits((32, 0x7ffe8001), (7, 126), (7, 15), (14, 191 + len(tail)),
                 (6, 9), (4, 13 if rate == 48000 else 8), (5, 29), (5, 0),
-                (3, ext_id), (1, bool(tail)), (1, 0), (2, 2), (2, 0), (4, 7),
+                (3, ext_id), (1, bool(tail)), (1, 0), (2, 2), (1, prediction), (1, 0), (4, 7),
                 (2, 0), (3, 5 if count == 6 and es else 6), (6, 0), (4, 1), (3, 4))
     core = byte_pack(main + coding(5) + low(PRIMARY, au), 192) + tail
     if not (residual or high or rear):
@@ -194,9 +208,10 @@ def planes(raw, roles, frames):
     return {role: tuple(sample * 2**23 for sample in plane) for role, plane in zip(roles, zip(*rows))}
 
 
-def native(tool, mode, stream, roles, rate, frames):
-    raw, info = worker(tool, mode, stream, 'decode')
-    profile = 'native_hra' if mode == 'dts-native-auto' else mode.replace('dts-', 'native_').replace('-', '_')
+def native(tool, mode, stream, roles, rate, frames, coding=None):
+    options = ('--joint-coding', coding) if coding else ()
+    raw, info = worker(tool, mode, stream, 'decode', options=options)
+    profile = {'dts-native-auto': 'native_hra', 'dts': 'hd_hra'}.get(mode, mode.replace('dts-', 'native_').replace('-', '_'))
     if (info['backend_profile'] != profile or info['access_units'] != UNITS or info['fallback_units'] or
             info['sample_rate'] != rate or info['frames'] != frames or
             info['channels'] != len(roles) or info['speakers'] != list(roles)):
@@ -313,6 +328,65 @@ def combined(tool, ffmpeg):
         print(f'XBR + X96: {fixed} fixed samples exact against FFmpeg with low-band XBR')
 
 
+def high_sets(tool, ffmpeg):
+    # Vary X96 partitioning at every AU while retaining prediction history.
+    # Split and reverse the low rear channels only in the last two AUs.
+    roles = ('FL', 'FR', 'FC', 'LFE', *LAYOUTS[7][3:])
+    frames = 1024 * UNITS
+    switched = (((0, 1, 2, 3, 4, 5, 6),), ((0, 1, 2), (3, 4, 5, 6)),
+                ((0, 1, 2, 3, 4), (5,), (6,)), ((0, 1), (2, 3, 4), (5,), (6,)))
+    full = 0
+    for rate in (44100, 48000):
+        for external in (False, True):
+            for layer in ('x96', 'xbr+x96'):
+                args = dict(external=external, es=False, prediction=True, wide=False)
+                plain = b''.join(unit(i, 7, layer, rate, **args) for i in range(UNITS))
+                varied = b''.join(unit(i, 7, layer, rate, high_sets=sets, **args)
+                                  for i, sets in enumerate(switched))
+                reversed_sets = (*switched[3][:2], (6,), (5,))
+                swapped = b''.join(unit(i, 7, layer, rate, split=i >= 2,
+                                         high_sets=reversed_sets if i == 3 else sets, **args)
+                                   for i, sets in enumerate(switched))
+                reference = native(tool, 'dts-hra', plain, roles, 2 * rate, frames)
+                check('X96 partition', native(tool, 'dts-hra', varied, roles, 2 * rate, frames), reference)
+                check('X96 rear order', native(tool, 'dts-hra', swapped, roles, 2 * rate, frames), reference)
+                if ffmpeg:
+                    check('X96 partition FFmpeg', external_decode(ffmpeg, varied, roles, 2 * rate, frames), reference)
+                full += len(roles) * frames
+    print(f'X96 1-4 sets with ADPCM: {full} samples exact per partition sequence')
+
+
+def high_joins(tool, ffmpeg):
+    # Channel 5 copies band 32. The directly encoded controls use the
+    # source pulse in that channel, keeping all low-band signals unchanged.
+    frames = 1024 * UNITS
+    full, local = 0, 0
+    for count in (5, 6, 7):
+        roles = ('FL', 'FR', 'FC', 'LFE', *LAYOUTS[count][3:])
+        rear = (tuple(range(5, count)),) if count > 5 else ()
+
+        def stream(main):
+            return b''.join(unit(i, count, 'x96', 48000, external=True, es=False,
+                                 high_sets=(*main, *rear)) for i in range(UNITS))
+
+        refs = [native(tool, 'dts-hra', stream(((*PRIMARY[:4], src),)), roles, 96000, frames)
+                for src in range(4)]
+        for boundary in range(1, 5):
+            for code in range(1, 6 - boundary):
+                coded = stream((PRIMARY[:boundary], (*PRIMARY[boundary:4], Join96(code))))
+                source = boundary + code - 2
+                label = f'{count} channels, split after {boundary}, JOINX96={code}'
+                check(label, native(tool, 'dts-hra', coded, roles, 96000, frames, 'dca'), refs[source])
+                check(label, native(tool, 'dts', coded, roles, 96000, frames), refs[source])
+                if ffmpeg:
+                    check(label, external_decode(ffmpeg, coded, roles, 96000, frames), refs[source])
+                full += len(roles) * frames
+                if source < 3:
+                    check(label, native(tool, 'dts-hra', coded, roles, 96000, frames, 'local'), refs[source + 1])
+                    local += len(roles) * frames
+    print(f'X96 split primary joins: {full} DCA and {local} set-local samples exact')
+
+
 def verify(tool, ffmpeg):
     # Independently exercise each extension with both base clocks. The
     # quantized symbols and synthesis filters are unchanged at 44.1 kHz.
@@ -367,3 +441,5 @@ if __name__ == '__main__':
     args = parser.parse_args()
     verify(args.tool.resolve(), args.ffmpeg)
     combined(args.tool.resolve(), args.ffmpeg)
+    high_sets(args.tool.resolve(), args.ffmpeg)
+    high_joins(args.tool.resolve(), args.ffmpeg)

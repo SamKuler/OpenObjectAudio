@@ -29,14 +29,17 @@ struct JointSource {
 // TS 102 114 Tables 6-9 and 6-24 index within the set. In the DCA
 // convention the preceding full-band channel occupies index 1 instead.
 // Only directly coded bands can supply a joint signal.
-inline JointSource rear_source(JointCoding coding, unsigned code, unsigned end,
-                               JointSource previous, JointSource local) {
-    if (coding == JointCoding::local) return code == 1 ? local : JointSource{};
-    if (code == 2) return local;
-    if (code != 1) return {};
-    if (coding == JointCoding::dca) return previous;
-    if (previous.end > end) throw std::string_view("unsupported_dts_xxch_joint");
-    return local;
+inline JointSource set_source(JointCoding coding, unsigned code, unsigned end,
+                              JointSource previous, auto in_set) {
+    const auto local = in_set(code);
+    if (coding == JointCoding::local || !previous.channel) return local;
+    const auto dca = code == 1 ? previous : in_set(code - 1);
+    if (coding == JointCoding::dca) return dca;
+    if (dca.end <= end) return local;
+    // Crossing the set boundary requires explicit DCA mode. Within
+    // the set either convention can identify the only available band.
+    if (code == 1 || local.end > end) throw std::string_view("unsupported_dts_joint_source");
+    return dca;
 }
 } // namespace core
 

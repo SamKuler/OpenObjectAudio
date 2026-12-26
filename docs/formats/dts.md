@@ -618,7 +618,7 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 
 - [XXCH](../../src/dts/core_xxch.cpp) 在 [AMODE 0、2 至 9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的一至五路全频声道和可选 LFE 上增加一至两路具名声道。两个声道可以合组或拆分，预测与滤波历史跟随扬声器身份。联合编码的编号约定见[后环绕联合编码](#后环绕联合编码)。
 - [XBR](../../src/dts/core_xbr.cpp) 沿用主层的尺度表和瞬态位置，按 D.2.2 量化步长解出残差。保存预测历史后，按编码顺序叠加修正。内嵌 XCh 的后中置可另带一组修正。
-- [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH。XXCH 的首个高频组覆盖 Core 的全部全频声道，LFE 独立插值。低带扩展合组时，高带可按同一顺序分为两个单声道组。低带拆分时，高带保留分组边界及传输顺序。
+- [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH。内嵌 X96 使用一组。外置 X96 按[表 6-3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=54)将全频声道分成一至四组，LFE 独立插值。XXCH 低带合组时，高带按 Core 和扩展声道的连续顺序分组，允许一组同时覆盖主声道和扩展声道。XXCH 低带分成两个单声道组时，高带末两组也各含一路，按低带传输顺序绑定。
 
 ### XBR 与 X96 组合
 
@@ -652,7 +652,11 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 
 [ETSI TS 102 114 表 6-24](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=87) 和[表 6-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=59) 在当前组内按索引减一选择源。联合编码从目标已编码频带的上界开始，读到源的直接编码上界。上带的增益、预测历史和联合信号都在合入低带前处理。
 
-后环绕成对时，Rsr 的源有两种编号惯例。下表同时适用于低带 `JOINX` 和上带 `JOINX96`。编号零表示独立编码。
+编号零表示独立编码。外置 X96 首组从 1 开始按组内顺序编号。后续组的 `JOINX96` 和 XXCH 的 `JOINX` 有两种编号惯例。`local` 始终从 1 起算本组声道。`dca` 将编号 1 留给上一组最后传输的全频声道，本组从 2 起算。两种约定都要求源在目标之前，并且能提供额外的直接编码子带。
+
+例如五路主声道按 C、L、R、Lss、Rss 的顺序分成 2+3 组。Rss 的 `JOINX96=2` 在 `local` 下取 Lss，在 `dca` 下取 R。自动模式在两种约定各有可用来源时报告不支持，跨组引用须选择 DCA 约定。仅一个组内来源可用时自动选用该路。
+
+下表以五路主声道之后的 Lsr、Rsr 合组为例，列出 Rsr 的低带和上带来源。
 
 | 模式 | 编号 1 | 编号 2 |
 |---|---|---|
@@ -660,7 +664,7 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 | `--joint-coding local` | 按组内顺序取 Lsr | 拒绝自引用 |
 | `--joint-coding dca` | 取此前一组的末路全频声道 Rss | 取 Lsr |
 
-兼容入口 `dts` 与 `dts-bed` 保留 DCA 编号约定。`dts-native-auto` 在两种编号都有有效来源且结果可能不同时返回不支持。两个显式选项仅用于 `ooa streams decode dts-hra`，摘要中的 `joint_coding` 记录所选约定。两种模式均由 OOA 解码。DCA 约定来自 FFmpeg 9.1 的输出对照。在该约定下，首个后环绕声道也可用编号 1 引用 Rss。拆成两个单声道组时，DCA 约定将第二组的编号 1 绑定到前一组的末路全频声道。两组可以交换传输顺序，预测历史仍按扬声器保存。
+兼容入口 `dts` 与 `dts-bed` 使用 DCA 约定。`dts-native-auto`、`dts-96-24` 和默认的 `dts-hra` 使用自动模式。两个显式选项仅用于 `ooa streams decode dts-hra`，摘要中的 `joint_coding` 记录所选约定。DCA 编号依据 FFmpeg 9.1 的输出对照。后环绕拆成两个单声道组时，第二组的编号 1 可按该约定引用第一组。两组可以交换传输顺序，预测历史仍按扬声器保存。
 
 [低带拆组测试](../../tests/dts_xxch_joint_tests.cpp)用直接编码的相同脉冲核对两种顺序、连续 AU 和同一 Core 的相邻窗口。FFmpeg 9.1 对这批拆组流只交付兼容 Core，外部对照使用等效合组信号。该跨组编号属于显式兼容规则，厂商码流的约定仍待核实。
 
@@ -1045,6 +1049,10 @@ python3 -B tests/streams_tracks.py build/ooa_streams "$work/vectors" --ffmpeg /p
 | XXCH 后环绕拆组 | 构造 3、5、8、9、12、13 将 Lsr、Rsr 分组并逐 AU 交换传输顺序，262,144 个样本与合组输出逐样本一致。FFmpeg 9.1 对这些拆组输入只交付六路，八路外部对照限合组输入 |
 
 按附录 D.1.1、D.2.1 和 D.2.2，尺度索引 46 对应 144544。量化分配为 2 时，Core 的步长为 1，XBR 为 1/2。在子带 1 上用两倍码值的 XBR 脉冲交替叠加和抵消 Core 脉冲。构造 8 的 XBR 覆盖两路内嵌后环绕，构造 9 的 XBR 只修正 Core 的五路全频声道。X96 在各路子带 32 单独激励。ES 按等功率系数扣除后中置，XXCH 的两个交叉下混系数分别为 +1 和 −1。表中各项覆盖同一批信号，单声道对照与多声道路径共用合成滤波器。
+
+外置 X96 的主声道拆组另测 5.1、6.1、7.1。将五路主声道拆成两组，由第五路引用子带 32。四个可选拆分位置与有效的 DCA 编号共形成十种组合。三种布局共 30 条流，兼容入口、显式 DCA 模式与 FFmpeg 9.1 定点输出的 860,160 个样本均与直接编码对照一致。其中 18 条也有可用的组内来源，显式 `local` 模式的 516,096 个样本与对应的直接编码对照一致。
+
+7.1 的四个连续 AU 依次使用一至四个高带组，第一子帧启用跨 AU 预测。44.1 和 48 kHz 两种 Core 时钟分别覆盖内嵌与外置 XXCH、启用与省略低带 XBR。XXCH 合组时，262,144 个样本与 FFmpeg 9.1 定点输出一致。将后两帧的 XXCH 改为拆组、最后一帧交换传输顺序，原生输出与合组结果逐样本一致。[联合编码与预卷测试](../../tests/streams_cli.py)另以 64 带 XBR 核对后环绕交替引用、预测历史和逐 AU 起播。
 
 ```sh
 python3 -B tests/dts_xxch_reference_extensions.py build-core/ooa_streams --ffmpeg ffmpeg

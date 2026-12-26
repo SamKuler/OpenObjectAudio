@@ -167,6 +167,45 @@ class RearJoint(DtsFiles):
             self.assertTrue(actual == reference)
             self.assertEqual(self.decode(codec='dts-core')[0]['channels'], 6)
 
+    def test_split_primary_numbering(self):
+        from dts_xxch_reference_extensions import Join96, unit
+
+        # With a 1+4 split, the fifth channel can pick a different active
+        # source under either numbering for all three interior indices.
+        for code in range(1, 5):
+            self.src.write_bytes(unit(0, 5, 'x96', 48000, external=True, es=False,
+                                      high_sets=((0,), (1, 2, 3, Join96(code)))))
+            dca = self.decode('--joint-coding', 'dca', codec='dts-hra')[1]
+            if code < 4:
+                local = self.decode('--joint-coding', 'local', codec='dts-hra')[1]
+                self.assertNotEqual(local, dca)
+                for mode in ('dts-native-auto', 'dts-hra', 'dts-96-24'):
+                    self.decode(codec=mode, code=1)
+            else:
+                # Index 4 would copy the target itself in local numbering.
+                self.decode('--joint-coding', 'local', codec='dts-hra', code=1)
+                self.assertTrue(self.decode(codec='dts-native-auto')[1] == dca)
+
+    def test_reordered_high_joint_history(self):
+        from dts_xxch_reference_extensions import Join96, PRIMARY, unit
+
+        # Move the copied high band between Lsr and Rsr on every AU.
+        # It becomes the independent predictor input on the next AU.
+        direct, joint = [], []
+        for i in range(4):
+            source = 5 + i % 2
+            args = dict(external=False, es=False, prediction=True)
+            direct.append(unit(i, 7, 'xbr+x96', 48000, high_sets=(PRIMARY, (source, source)), **args))
+            sets = (PRIMARY[:3], PRIMARY[3:], (source,), (Join96(1),))
+            joint.append(unit(i, 7, 'xbr+x96', 48000, high_sets=sets, split=True, **args))
+        self.src.write_bytes(b''.join(direct))
+        reference = self.decode(codec='dts-hra')[1]
+        self.src.write_bytes(b''.join(joint))
+        self.decode(codec='dts-native-auto', code=1)
+        for skip in (0, 1, 2, 3):
+            _, pcm = self.decode('--joint-coding', 'dca', '--preroll', str(skip), codec='dts-hra')
+            self.assertTrue(pcm == reference[skip * 1024 * 8 * 4:])
+
     def test_numbering_controls(self):
         from dts_xxch_reference import compare, WaveError
 

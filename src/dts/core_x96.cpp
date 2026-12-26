@@ -50,12 +50,9 @@ struct Set {
             auto& ch = channels[i];
             const auto code = bits.read(3);
             if (!code) continue;
-            if (previous.channel) {
-                const auto local = i ? core::JointSource{base + 1, channels.front().end} : core::JointSource{};
-                ch.source = core::rear_source(coding, code, ch.end, previous, local);
-            } else if (code <= i) {
-                ch.source = {base + code, channels[code - 1].end};
-            }
+            ch.source = core::set_source(coding, code, ch.end, previous, [&](unsigned id) {
+                return id <= i ? core::JointSource{base + id, channels[id - 1].end} : core::JointSource{};
+            });
             if (ch.source.end <= ch.end) throw "invalid_dts_x96_joint_source"sv;
         }
         for (auto& ch : channels) ch.scale_book = scale_book(bits);
@@ -191,13 +188,11 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
             !valid_crc(data.subspan(4, header_size - 4))) throw "invalid_dts_x96_header"sv;
         if (channels != output.channels.size()) throw "unsupported_dts_x96_channels"sv;
 #ifdef OOA_HAVE_DTS_HRA
-        if (!output.xxch.empty()) {
-            // The high band can split the rear pair into two single
-            // channels. Preserve any boundary already present in XXCH.
-            const auto first = std::ranges::min_element(output.xxch, {}, &XxchMix::first);
-            if (counts[0] != first->first || sets < 1 + output.xxch.size())
-                throw "unsupported_dts_x96_rear_partition"sv;
-        }
+        // Table 6-3 partitions the full-band feeds independently. When
+        // XXCH uses two separately ordered mono sets, retain both of
+        // their high-band boundaries to bind them by speaker.
+        if (output.xxch.size() == 2 && (sets < 3 || counts[sets - 2] != 1 || counts[sets - 1] != 1))
+            throw "unsupported_dts_x96_rear_partition"sv;
 #endif
         data = data.subspan(header_size);
     } else {
@@ -215,7 +210,8 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
 #ifdef OOA_HAVE_DTS_HRA
         // Keep high-band predictors with their speakers when the two
         // single-channel rear sets are transmitted in reverse order.
-        if (i && output.xxch.size() == 2) first_channel = output.xxch[i - 1].first;
+        if (output.xxch.size() == 2 && i >= sets - 2)
+            first_channel = output.xxch[i - (sets - 2)].first;
 #endif
         if (sizes[i] > data.size()) throw "invalid_dts_x96_set_size"sv;
         const auto payload = data.first(sizes[i]);
@@ -246,10 +242,8 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
             start += n * 8;
         }
         first_channel += counts[i];
-#ifdef OOA_HAVE_DTS_HRA
         // Keep the actual source plane even when wire order is Rsr, Lsr.
-        if (!output.xxch.empty()) previous = {first_channel, set.channels.back().end};
-#endif
+        previous = {first_channel, set.channels.back().end};
     }
     // §6.2.3. Retain the carry from adding the two signed Q23 signals.
     // The 64-band bank applies its own scaling to the combined input.

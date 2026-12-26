@@ -311,19 +311,19 @@ void boundaries() {
         const auto bad = CoreDecoder{CoreDecoder::Output::hra}.decode(bed.packet(true, false, XxchLayer::none));
         CHECK(!bad && bad.failure == DtsDecodeFailure::unsupported && bad.pcm.empty());
     }
-    // A 4+1 low band cannot use a 3+2 high band even though the total
-    // channel count matches. The first high set belongs to Core alone.
+    // The last high-band set spans Rss and Cs. The two opposite
+    // pulses follow their positions in the complete 4+1 low-band order.
     const auto quad = core_layout(8, 4, false, 192, 2);
     const auto frame = probe_dts_frame(quad, true).frame;
     const auto low = extension(group(0x40), {}, true, false, 0, 0x606);
     const auto direct = dts::CoreSubbands{}.decode(frame, dts::CoreExtension::none, {.xxch = low});
     CHECK(direct.channels.size() == 5 && direct.roles().back() == back_centre);
     const auto high = xxch_x96(false, {}, {1}, {-1}, false, 3);
-    try {
-        (void)dts::CoreSubbands{}.decode(frame, dts::CoreExtension::x96, {.x96 = high, .xxch = low});
-        throw std::runtime_error("accepted high-band set crossing the Core boundary");
-    } catch (std::string_view error) {
-        CHECK(error == "unsupported_dts_x96_rear_partition");
+    const auto combined = dts::CoreSubbands{}.decode(frame, dts::CoreExtension::x96, {.x96 = high, .xxch = low});
+    CHECK(combined.x96.size() == 5 && combined.roles()[3] == side_right && combined.roles()[4] == back_centre);
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto pulse = i == 0 ? 144544 : i == 8 ? -144544 : 0;
+        CHECK(combined.x96[3][i][32] == pulse && combined.x96[4][i][32] == -pulse);
     }
     const auto a = group(left), b = group(right);
     const auto valid = extension(a, b);
