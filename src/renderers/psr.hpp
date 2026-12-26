@@ -66,6 +66,19 @@ struct VirtualHull {
     std::array<Sector, N> sectors{};
     std::array<std::array<bool, N>, N> active{};
 
+    // Count the equatorial spokes crossed from the centre to the
+    // reflected azimuth in [0, pi]. Both layouts are symmetric, ordered
+    // from rear right to rear left with the last arc crossing the rear.
+    std::uint8_t sector_for(double x, double y) const noexcept {
+        unsigned index = N / 2;
+        for (unsigned i = N / 2 + 1; i < N; ++i) {
+            const auto edge = arcs[i].right;
+            index += x * edge.x + std::abs(y) * edge.y >= 0;
+        }
+        if (y < 0 && index != N - 1) index = N - 2 - index;
+        return static_cast<std::uint8_t>(index);
+    }
+
     constexpr bool contributes(const Arc& arc, unsigned k) const noexcept {
         return active[arc.i][k] || active[arc.j][k];
     }

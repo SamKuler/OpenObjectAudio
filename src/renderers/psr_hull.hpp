@@ -151,7 +151,7 @@ struct Triangle {
                           missing == 3 ? T{} : gains[0]};
     }
 
-    OOA_PSR_INLINE auto solve(auto p) const noexcept {
+    OOA_PSR_INLINE constexpr auto solve(auto p) const noexcept {
         return std::array{dot(inverse[0], p), dot(inverse[1], p), dot(inverse[2], p)};
     }
 };
@@ -184,26 +184,42 @@ template<std::size_t Vertices, std::size_t Faces>
 struct Hull {
     std::array<Triangle, Faces> triangles{};
 #ifdef OOA_PSR_PAIRED
-    // Across an edge the new face has one triangle or two diagonal splits.
-    // A single split on a quad replaces one triangle of the current pair.
-    std::array<std::array<RayHint, 3>, Faces> across{};
+    // Project the upper half of an octahedron onto a square. A bin
+    // suggests one triangle or a pair of diagonal splits even after a
+    // large jump. Only the exact solver can accept the proposed face.
+    static constexpr unsigned width = 24;
+    std::array<RayHint, width * width> seeds{};
 
-    RayHint adjacent(RayHint prior, Ray<Pair> p, std::array<Pair, 3> gains) const noexcept {
-        auto index = prior.first, other = prior.second;
-        if (inside(gains)) {
-            if (other == index || other >= Faces) return {Faces, Faces};
-            std::swap(index, other);
-            gains = triangles[index].solve(p);
+    RayHint seed(Ray<Pair> p) const noexcept {
+        const double x = p.x[0], y = p.y[0], z = p.z[0];
+        const double scale = .5 * width / (std::abs(x) + std::abs(y) + z);
+        const auto bin = [&](double d) {
+            return std::min(width - 1, static_cast<unsigned>(d * scale + .5 * width));
+        };
+        return seeds[bin(x + y) * width + bin(x - y)];
+    }
+
+    consteval void index_faces() {
+        // Invert the projection at cell centres, using homogeneity of
+        // the solve to keep the direction in grid units.
+        for (unsigned i = 0; i < width; ++i) {
+            for (unsigned j = 0; j < width; ++j) {
+                const double x = i + j + 1. - width, y = static_cast<double>(i) - j;
+                const Vector p{x, y, width - (x < 0 ? -x : x) - (y < 0 ? -y : y)};
+                auto& slot = seeds[i * width + j];
+                slot = {Faces, Faces};
+                for (std::uint8_t index = 0; index < Faces; ++index) {
+                    const auto& tri = triangles[index];
+                    const auto g = tri.solve(p);
+                    if (g[0] < -epsilon || g[1] < -epsilon || g[2] < -epsilon) continue;
+                    if (slot.first == Faces) slot.first = index;
+                    if (tri.sole_triangle || slot.first != index) {
+                        slot.second = index;
+                        break;
+                    }
+                }
+            }
         }
-        // Start with the edge opposite the most negative coordinate.
-        unsigned edge = gains[0][1] < gains[1][1] ? 0 : 1;
-        if (gains[2][1] < gains[edge][1]) edge = 2;
-        auto next = across[index][edge];
-        if (next.second == Faces && next.first != Faces) {
-            next.second = other;
-            if (next.second < next.first) std::swap(next.first, next.second);
-        }
-        return next;
     }
 #endif
 
@@ -307,26 +323,7 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
     }
     if (count != Faces) throw "unexpected PSR hull topology";
 #ifdef OOA_PSR_PAIRED
-    for (unsigned i = 0; i < Faces; ++i) {
-        const auto& a = result.triangles[i];
-        for (unsigned k = 0; k < 3; ++k) {
-            auto& next = result.across[i][k];
-            next = {Faces, Faces};
-            const auto u = a.vertices[(k + 1) % 3], v = a.vertices[(k + 2) % 3];
-            for (std::uint8_t j = 0; j < Faces; ++j) {
-                const auto& b = result.triangles[j];
-                unsigned shared = 0, tip = 0;
-                for (unsigned vertex : b.vertices) {
-                    if (vertex == u || vertex == v) ++shared;
-                    else tip = vertex;
-                }
-                // The third vertex must lie across the shared edge.
-                if (shared != 2 || dot(a.inverse[k], speakers[tip]) >= -epsilon) continue;
-                if (next.first == Faces) next.first = j;
-                if (b.sole_triangle || next.first != j) next.second = j;
-            }
-        }
-    }
+    result.index_faces();
 #endif
     return result;
 }

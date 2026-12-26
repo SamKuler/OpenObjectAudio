@@ -240,9 +240,9 @@ struct PowerSum {
         }
 #ifdef OOA_PSR_PAIRED
         if constexpr (Retry && std::is_same_v<T, Pair>) {
-            // An adjacent face can cover both rays. Accept only a strict
-            // interior hit in both lanes, leaving scalar retries in order.
-            auto next = hull.adjacent(*hint, p, g);
+            // A seek can cross several faces. Test the first ray's bin
+            // against both lanes before falling back to scalar searches.
+            auto next = hull.seed(p);
             if (add_face<Fold51, false>(hull, p, weight, &next)) {
                 *hint = next;
                 return true;
@@ -305,8 +305,6 @@ struct PairedSum : PairedAccumulator {
     template<std::size_t N>
     OOA_PSR_INLINE bool virtual_ring(const VirtualHull<N>& hull, const auto& folds, Ray<Pair> p, Pair weight,
                                      RayHint* hint) noexcept {
-        if (hint->first >= hull.arcs.size()) return false;
-        const auto& arc = hull.arcs[hint->first];
         const auto project = [&](Vector r) {
 #ifdef FP_FAST_FMA
             return __builtin_elementwise_fma(Pair(r.x), p.x, r.y * p.y);
@@ -314,14 +312,16 @@ struct PairedSum : PairedAccumulator {
             return r.x * p.x + r.y * p.y;
 #endif
         };
-        Pair l = project(arc.left), r = project(arc.right);
-        if (least(minimum(l, r)) <= interior) {
-            // A negative left coefficient places the ray past the right edge.
-            const auto next = static_cast<std::uint8_t>((hint->first + (l[1] < 0 ? 1 : N - 1)) % N);
-            l = project(hull.arcs[next].left);
-            r = project(hull.arcs[next].right);
-            if (least(minimum(l, r)) <= interior) return false;
-            hint->first = next;
+        Pair l, r;
+        const auto hit = [&](unsigned index) {
+            l = project(hull.arcs[index].left);
+            r = project(hull.arcs[index].right);
+            return least(minimum(l, r)) > interior;
+        };
+        if (hint->first >= N || !hit(hint->first)) {
+            const auto index = hull.sector_for(p.x[0], p.y[0]);
+            if (!hit(index)) return false;
+            hint->first = index;
         }
         p.z = magnitude(p.z);
         const auto side = p.z <= l + r + epsilon;
@@ -425,25 +425,25 @@ struct ExtentScratch {
     // Each hit still validates the current ray.
     struct History {
         Vector centre{};
+        std::uint64_t used{};
         std::array<RayHint, longitudes * std::max<std::size_t>(cap, rectangle)> hints{};
     };
     std::array<History, 4> histories{};
+    std::uint64_t clock{};
 
     RayHint* resume(double az, double el) noexcept {
         const auto centre = direction(az, el);
 
-        // Seed the unused history when a new direction lies more than
-        // one grid cell away. A zero score would force tracks less than
-        // 90 degrees apart to overwrite the same hints indefinitely.
-        const auto score = [&](const History& history) {
-            const auto& old = history.centre;
-            if (old.x == 0 && old.y == 0 && old.z == 0)
-                return std::cos(cell_degrees * std::numbers::pi / 180);
-            return dot(centre, old);
-        };
-        auto& closest = *std::ranges::max_element(histories, {}, score);
-        closest.centre = centre;
-        return closest.hints.data();
+        // After a seek two tracks can be nearer to one another than to
+        // any previous centre. Outside one cell reuse the oldest grid,
+        // keeping all of the new tracks live as they restart.
+        const auto score = [&](const History& h) { return dot(centre, h.centre); };
+        auto best = std::ranges::max_element(histories, {}, score);
+        if (score(*best) < std::cos(cell_degrees * std::numbers::pi / 180))
+            best = std::ranges::min_element(histories, {}, &History::used);
+        best->used = ++clock;
+        best->centre = centre;
+        return best->hints.data();
     }
 };
 

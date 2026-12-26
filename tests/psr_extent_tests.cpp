@@ -207,6 +207,24 @@ void longitude_motion() {
             move(target, 25., true, 327., height);
 }
 
+void restarted_grids() {
+    using namespace ooa::detail::psr;
+    ExtentScratch scratch;
+    // All four histories are occupied when the tracks jump to the rear.
+    // Each track is now closer to a neighbour than to any old centre.
+    for (double az : {-45., -15., 15., 45.}) scratch.resume(az, 0.);
+    constexpr std::array rear{-160., -110., 110., 160.};
+    std::array<RayHint*, rear.size()> grids{};
+    for (unsigned i = 0; i < rear.size(); ++i) {
+        grids[i] = scratch.resume(rear[i], 0.);
+        for (unsigned j = 0; j < i; ++j)
+            if (grids[j] == grids[i]) throw std::runtime_error("restarted PSR paths displaced each other");
+    }
+    for (unsigned i = 0; i < rear.size(); ++i)
+        if (scratch.resume(rear[i] + .5, .5) != grids[i])
+            throw std::runtime_error("lost PSR grid on the block after a restart");
+}
+
 void ray_motion(Layout layout) {
     using namespace ooa::detail::psr;
     RayHint hint;
@@ -264,7 +282,9 @@ void paired_folds(const auto& equator, const auto& hull) {
         if (first.power != paired.lane(0).power || second.power != paired.lane(1).power)
             throw std::runtime_error("paired virtual folds changed individual powers");
     };
-    for (const auto& arc : hull.arcs) {
+    // Visit every arc without stepping through adjacent sectors.
+    for (unsigned i = 0; i < hull.arcs.size(); ++i) {
+        const auto& arc = hull.arcs[(2 * i) % hull.arcs.size()];
         const auto a = equator[arc.i], b = equator[arc.j];
         const auto ray = [&](double z, double t = .375) -> Vector {
             return {(1 - t) * a.x + t * b.x, (1 - t) * a.y + t * b.y, z};
@@ -428,6 +448,7 @@ int main() {
     try {
         using namespace ooa::detail::psr;
         longitude_motion();
+        restarted_grids();
 #ifdef OOA_PSR_PAIRED
         paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5);
         paired_folds<PsrLayout::surround_7_1>(equator7, virtual7);
