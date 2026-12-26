@@ -239,7 +239,7 @@ printf '0 480\n' > ranges.tsv
 ooa truehd seek --target binaural --binaural-96k --ranges ranges.tsv objects96.thd slices.f32le
 ```
 
-源区间 $[a,b)$ 在 48 kHz 下原样保留，在 96 kHz 下投影为 $[\lceil a/2\rceil,\lceil b/2\rceil)$。电影空编辑用累计时刻在输出率下分别向上取整，再取端点差。即使相邻媒体段只选中一个被抽去的样本，空编辑仍保留对应时长。主命令的 `end.source_frames` 包含解码重放，`end.exported_samples` 统计实际交付的输出帧，含静音。外层有非零偏移或显式时长时，按编码来源选择 `--evolution-clock pcm` 或 `--evolution-clock metadata-48k`。
+源区间 $[a,b)$ 在 48 kHz 下原样保留，在 96 kHz 下投影为 $[\lceil a/2\rceil,\lceil b/2\rceil)$。电影空编辑用累计时刻在输出率下分别向上取整，再取端点差。即使相邻媒体段只选中一个被抽去的样本，空编辑仍保留对应时长。主命令仅在 96 kHz 转 48 kHz 的双耳模式下报告 `end.source_frames`，其中包含解码重放，`end.exported_samples` 统计实际交付的输出帧，含静音。外层有非零偏移或显式时长时，按编码来源选择 `--evolution-clock pcm` 或 `--evolution-clock metadata-48k`。
 
 `--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具补偿双耳卷积的 255 帧延迟，96 kHz 输入再补偿低通的 40 帧前瞻。末尾排空滤波器。截取和姿态均使用 48 kHz 时钟。`ooa truehd render` 使用固定头位。ABI 1.106 的 C 读取器和 C++ 区间索引另接受[预排头部轨迹](../HOST_API.md#truehd-预排头部运动)，虚拟扬声器随头部转动保持在场景中的原位。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
 

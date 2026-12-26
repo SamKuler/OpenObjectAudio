@@ -119,7 +119,7 @@ def read_fba(library, path, write_pcm, *, layout=None, native_rates=False):
 
 `decode(chunks)` 在输入迭代结束后排空。手动模式用 `push(data)` 取得已消费字节数与一个块或 `None`，按消费量继续提交余下字节。文件结束后反复调用 `finish()` 直到 `ooa.END`。`clone(epoch)` 复制当前解码历史和迭代器正在消费的块的余下输入，后续数据由宿主另行提供。`reset()` 清除旧时间线与错误。
 
-源信号按 `roles` 辨识声道，第四呈现用 `slots` 标明声床、ISF 或动态对象身份。`oamd` 保存当前 AU 的元数据载荷，`sample_offset` 按码流原单位返回可选偏移。双耳输出顺序为左耳、右耳。`start_sample` 等于 `output_sample - delay_samples`，按 `block.sample_rate` 计帧，预卷时可为负值。`filter_tail=True` 表示没有源 AU 的滤波尾音。
+兼容呈现的源信号和扬声器输出按 `roles` 辨识声道。读取第四呈现的源信号时，`slots` 标明声床、ISF 或动态对象身份，`oamd` 保存当前 AU 的元数据载荷，`sample_offset` 按码流原单位返回可选偏移。双耳输出顺序为左耳、右耳。`start_sample` 等于 `output_sample - delay_samples`，按 `block.sample_rate` 计帧，预卷时可为负值。`filter_tail=True` 表示没有源 AU 的滤波尾音。
 
 ### 源时钟与双耳输出
 
@@ -156,7 +156,7 @@ def read_segments(library, init, media_paths, write_unit):
 
 ### 直接输出 PCM
 
-连续播放可选 `play_feed`。它要求传入渲染布局，输出与文件游标相同的 `PcmBlock`，从零开始计帧。双耳模式会去掉起始延迟，并在每段连续时间线结束时补回尚未输出的正片样本。延迟由当前滤波器决定。一个读取器固定使用 `play_feed` 或 `decode_feed`，切换前先 `reset()` 并从完整的主同步重新开始。
+连续播放可选 `play_feed`。它要求传入渲染布局，输出与文件游标相同的 `PcmBlock`，从零开始计帧。双耳模式会去掉起始延迟，并在每段连续时间线结束时补回尚未输出的正片样本。`block.delay_samples` 按输出帧计。48 kHz 输入的延迟为 255 帧，96 kHz 输入的延迟为 295 帧。音频短于延迟时，`play_feed` 会跳过排空块内剩余的启动填充。一个读取器固定使用 `play_feed` 或 `decode_feed`，切换前先 `reset()` 并从完整的主同步重新开始。
 
 `decode_feed` 只读取当前可用的完整 AU。暂缺输入时保留解码历史，所有段结束后自动排空。声明时间线断点后，读取器先交付旧区间的滤波尾音，再从新 epoch 开始。每条独立时间线使用一个读取器。
 

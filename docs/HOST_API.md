@@ -980,7 +980,7 @@ ABI 1.7 通过 `required_flags` 协商可选行为，保持原有结构大小和
 
 1. 将 `ooa_truehd_config` 清零，按上表选择标志，设置 `struct_size`、`presentation`、`layout` 和 `epoch`。原始输出选 `OOA_TRUEHD_SIGNALS`。扬声器和双耳要求 `OOA_TRUEHD_FOURTH`。屏幕、冷启动、原生算法和滤波器采用现有 OAMD 约定。`assume_au_offset=1` 仅用于已知编码器省略零外偏的情况。用 `truehd_create` 创建工作线程读取器。
 2. 每次调用 `truehd_push` 传入字节、长度、消费计数指针和已设置容量的 `ooa_truehd_block`。输出容量至少覆盖 `planes`。按 `consumed_bytes` 前移并重新提交剩余部分。`OOA_NEED_INPUT` 时补数据，`OOA_OK` 时取得一个块。所有指针借用至下一次 push、finish、reset 或 destroy。跨线程交付前复制所需数据。
-3. `planes[ch][i]` 是归一化浮点采样，按 `block.sample_rate` 和当前 `block.frames` 读取。排空块的帧数可以超过 AU 上限。兼容呈现及扬声器输出的列名见 `speaker_roles`。第四呈现原始信号按 `slots` 标注床、环或动态对象。`oamd_bytes` 非零时，该 AU 携带新的原始 OAMD，`offset_known` 区分外偏零和缺省。列样本乘以 2²³ 可恢复有符号 24 位整数。双耳顺序为左、右。
+3. `planes[ch][i]` 是归一化浮点采样，按 `block.sample_rate` 和当前 `block.frames` 读取。排空块的帧数可以超过 AU 上限。兼容呈现及扬声器输出的列名见 `speaker_roles`。`OOA_TRUEHD_SIGNALS` 模式下，列样本乘以 2²³ 可恢复有符号 24 位整数。其中第四呈现按 `slots` 标注床、环或动态对象。`oamd_bytes` 非零时，该 AU 携带新的原始 OAMD，`offset_known` 区分外偏零和缺省。双耳顺序为左、右。
 4. `source_byte_offset` 从裸流首字节计算。`output_sample` 是以输出采样率计的展开重启时钟。媒体起点为有符号的 `output_sample - delay_samples`。源时钟从零开始时，双耳首块从 −255 或 −295 帧开始。EOF 后重复调用 `truehd_finish` 直至 `OOA_END`，以便发现截断、缺元数据或越尾事件。双耳会先交付一个 `filter_tail=1` 的块，其开头 `delay_samples` 帧补齐延迟，剩余帧是滤波器余响。等长导出取补偿后与源音频相交的部分。
 5. 码流错误由 `truehd_diagnostic` 给出阶段、原因及已知的 AU 字节位置。失败后可用 `truehd_reset` 清空时间线并给定新 epoch。源列和扬声器模式的活动读取器可用 `truehd_clone` 保存任意分块处的状态，恢复时从下一个未消费字节继续。启用历史的双耳读取器也能复制，首次处理到完整滤波块时恢复历史。每个句柄由创建它的库调用 `truehd_destroy` 释放。
 
@@ -1056,7 +1056,7 @@ index.finish();
 auto cost = index.read(48000, 512, 2, read_at, deliver_slice);
 ```
 
-- `append` 可接收任意分块，第二个参数可省略。`deliver_block(const ooa_truehd_block&)` 在顺序读取时收到完整块。每次 `append` 返回后，`sample_rate()` 给出输出采样率，`decoded_frames()` 是按输出采样率计的已解码帧数，`frames()` 是补偿延迟后可回读的前缀长度。双耳模式的可读长度起始为零，解码的输出帧数超过 `delay_samples` 后才增长。
+- `append` 可接收任意分块，第二个参数可省略。`deliver_block(const ooa_truehd_block&)` 在顺序读取时收到完整块。交付首个完整 AU 前，采样率和声道数均为零。此后 `sample_rate()` 给出输出采样率，`decoded_frames()` 是按输出采样率计的已解码帧数，`frames()` 是补偿延迟后可回读的前缀长度。双耳模式的可读长度起始为零，解码的输出帧数超过 `delay_samples` 后才增长。
 - 在流尾调用 `finish()` 核验最终状态，此后全部有效帧可回读。若还需顺序交付完整滤波余响，使用 `finish(deliver_block)` 接收排空块。
 - `read_at(uint64_t offset, std::span<uint8_t> dst)` 负责填满缓冲区，读取失败时抛出异常。`deliver_slice(const ooa_truehd_block& block, uint32_t first, uint32_t count)` 消费每路 `[first, first+count)`。切片首样本时钟为 `block.output_sample + first - block.delay_samples`。双耳回读可跨进 `filter_tail` 块，其有效前缀补齐最后的延迟帧。指针仅供回调内使用。
 - `read` 从前一个快照复制工作线程，保持顺序解码位置。`checkpoint_frame(frame)` 给出目标使用的恢复点，可用来跨越容器裁掉的长区间。两次调用之间索引可能因新的 `append` 而稀疏化。区间长度须为正，越界抛出 `std::out_of_range`。回读失败后可以重试。顺序输入或流尾校验失败时舍弃索引。
@@ -1069,7 +1069,7 @@ ABI 1.106 在函数表尾追加 `truehd_add_head_pose(reader, &pose)`。宿主�
 - C 读取器的 `pose.sample` 采用 48 kHz 声床时钟，即块的 `output_sample - delay_samples` 加块内偏移。96 kHz 输入沿用[双耳时钟](#truehd-双耳时钟)。姿态按时间顺序、在所涉及的音频之前给出。同一样本的姿态取代前一个，更早的返回 `OOA_INVALID_ARGUMENT`，轨迹保持不变。
 - 范围：只有 `OOA_BINAURAL` 读取器接受姿态，原始信号和扬声器读取器返回 `OOA_UNSUPPORTED`。`truehd_finish` 之后返回 `OOA_INVALID_STATE`，码流错误后返回该错误，直到 `truehd_reset`。`truehd_reset` 丢弃全部姿态。
 - 快照：`OOA_TRUEHD_CLONE_HEAD_POSES` 包含 `OOA_TRUEHD_CLONEABLE`。只用旧标志时，从首次提交姿态到下一次重置，`truehd_clone` 返回 `OOA_UNSUPPORTED`。副本保留当前插值区间、待生效姿态和滤波历史，可独立追加姿态。
-- 不提交姿态时，双耳输出与固定头位逐样本相同。全部为单位四元数的轨迹也得到相同输出。
+- 不提交姿态时，双耳输出与固定头位逐样本相同。所有关键帧均为恒等旋转 `(1, 0, 0, 0)` 的轨迹也得到相同输出。
 
 `ooa::TruehdSeekIndex` 在构造配置中接受同一标志，并要求 ABI 1.106。在首次 `append` 或 `read_next` 前调用 `index.add_head_pose(pose)` 提交完整轨迹。索引的 `pose.sample` 按索引帧计，与 `read(start, ...)` 的 `start` 同一坐标，起点为首个 AU 的第一帧，不含容器编辑。原因是重启时钟由编码器决定，在首个 AU 解码之前未知。索引先解出首个块取得时钟，再把整条轨迹换算到重启时钟。全部姿态换算成功后才更新原点检查点。`append` 仅暂存跨输入块的首个 AU 前缀，顺序读取器与检查点共享轨迹。`read_next` 从源读取首个 AU，取消后可用新游标重试同一轨迹。之后的检查点复制同一轨迹，跳转回读与顺序输出逐样本相同。非法姿态在提交时抛出 `std::invalid_argument`，开始建表后再提交或未设置标志时抛出 `std::logic_error`。这一索引时钟是 OOA 的约定。
 
