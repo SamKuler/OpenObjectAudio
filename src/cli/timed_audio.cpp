@@ -49,7 +49,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
     std::uint64_t source_begin{};
 
     State(const std::filesystem::path& path, std::optional<unsigned> stream, std::optional<unsigned> selection,
-          const ResolveClock& resolve = {}, CountPacket count = {})
+          bool binaural_96k, const ResolveClock& resolve = {}, CountPacket count = {})
         : input(path, std::ios::binary | std::ios::ate), reader(input, input_size(input)),
           track(std::move(reader.select(stream, {resolve ? Codec::dts : Codec::truehd}))),
           count_dts(std::move(count)) {
@@ -64,13 +64,14 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             audio_clock = {{1, static_cast<int>(au.rate)}, au.frames, "DTS-HD"};
         } else {
             const auto rate = static_cast<int>(track.sample_rate);
-            audio_clock = {{1, rate}, timing::truehd_rate(rate).frames_per_au, "TrueHD"};
+            audio_clock = {{1, rate}, timing::truehd_rate(rate).frames_per_au, "TrueHD", binaural_96k && rate == 96000};
         }
         if (tick_ns) {
             mkv.emplace(tick_ns, track.codec_delay_ns);
             clock = mkv->base();
             const auto delay = static_cast<std::int64_t>(track.codec_delay_ns);
-            timeline.windows.front().media.begin = ooa::time::samples_from_ns(delay, audio_clock.pcm.den);
+            timeline.windows.front().media.begin = audio_clock.output_frame(
+                ooa::time::samples_from_ns(delay, audio_clock.pcm.den));
             if (selection) segment.emplace(*selection);
         } else {
             if (selection) throw std::runtime_error("TrueHD segments require Matroska");
@@ -94,7 +95,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         const auto& first = track.edits.front();
         if (track.edits.size() == 1 && !first.segment_duration && !first.media_time) return;
         const bool truehd = track.codec == Codec::truehd;
-        timing::MovieEdits plan{timeline, clock, movie_clock, audio_clock.pcm, truehd};
+        timing::MovieEdits plan{timeline, clock, movie_clock, audio_clock, truehd};
         if (truehd && std::ranges::any_of(track.edits, [](auto& e) { return e.media_time == -1; }))
             plan.elapsed = 0;
         timeline.windows.clear();
@@ -110,7 +111,10 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             plan.add(start, edit.segment_duration, silent, open);
         }
         auto& windows = timeline.windows;
-        if (windows.empty()) throw std::runtime_error("MP4 edits select no PCM samples");
+        // A one-sample edit on an odd 96 kHz instant can disappear while
+        // the movie still has empty edits with a positive output length.
+        if (!plan.source_selected || (windows.empty() && !timeline.silence))
+            throw std::runtime_error("MP4 edits select no PCM samples");
         const auto backwards = [](const auto& a, const auto& b) { return a.media.end > b.media.begin; };
         if (truehd || std::ranges::adjacent_find(windows, backwards) == windows.end()) return;
 
@@ -231,9 +235,9 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             // that would otherwise round to zero on the PCM grid.
             if ((!frames && first.discard_padding_ns) || trim < -frames || trim > frames)
                 throw ReadError(Status::invalid_data, "Matroska DiscardPadding exceeds Block sample count", first.block_offset);
-            const auto begin = trim < 0 ? position - trim : position;
-            const auto last = trim > 0 ? end - trim : std::min(end, audible_end);
-            append(end - cover(position, begin, last), false);
+            const auto begin = audio_clock.output_frame(trim < 0 ? position - trim : position);
+            const auto last = std::min(audio_clock.output_frame(trim > 0 ? end - trim : end), audible_end);
+            append(audio_clock.output_frame(end) - cover(audio_clock.output_frame(position), begin, last), false);
         }
         return true;
     }
@@ -272,8 +276,8 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
 };
 
 TruehdContainer::TruehdContainer(const std::filesystem::path& path, std::optional<unsigned> stream,
-                                 std::optional<unsigned> segment)
-    : TimedAudioInput(std::make_unique<State>(path, stream, segment)) {}
+                                 std::optional<unsigned> segment, bool binaural_96k)
+    : TimedAudioInput(std::make_unique<State>(path, stream, segment, binaural_96k)) {}
 
 TruehdContainer::~TruehdContainer() = default;
 
@@ -305,7 +309,8 @@ std::span<const std::uint8_t> TruehdContainer::next(const PacketSink& sink) {
 }
 
 std::int64_t TruehdContainer::delivered_position() const {
-    return media_position() - (state_->carried ? state_->audio_clock.frames_per_au : 0);
+    const auto& clock = state_->audio_clock;
+    return media_position() - (state_->carried ? clock.output_frame(clock.frames_per_au) : 0);
 }
 
 std::optional<TruehdContainer::AuSource> TruehdContainer::source(std::uint64_t elementary) {
@@ -323,7 +328,10 @@ std::optional<TruehdContainer::AuSource> TruehdContainer::source(std::uint64_t e
     return {};
 }
 
-std::uint64_t TruehdContainer::leading_silence() const { return state_->timeline.windows.front().silence_before; }
+std::uint64_t TruehdContainer::leading_silence() const {
+    const auto& plan = state_->timeline;
+    return plan.windows.empty() ? plan.silence : plan.windows.front().silence_before;
+}
 
 std::uint64_t TruehdContainer::remaining_silence() const {
     return state_->timeline.silence - state_->silence_taken;
@@ -353,7 +361,7 @@ bool TimedAudioInput::recognizes(std::istream& input) { return Reader::recognize
 
 TimedAudioInput::TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream,
                                  const ResolveClock& resolve, CountPacket count)
-    : TimedAudioInput(std::make_unique<State>(path, stream, std::nullopt, resolve, std::move(count))) {}
+    : TimedAudioInput(std::make_unique<State>(path, stream, std::nullopt, false, resolve, std::move(count))) {}
 
 TimedAudioInput::TimedAudioInput(std::unique_ptr<State> state) : state_(std::move(state)) {}
 TimedAudioInput::~TimedAudioInput() = default;
@@ -379,7 +387,7 @@ void TimedAudioInput::map_packet(const PacketSink& sink) const {
 }
 
 std::int64_t TimedAudioInput::packet_samples() const { return state_->packet_frames; }
-std::int64_t TimedAudioInput::media_position() const { return state_->position; }
+std::int64_t TimedAudioInput::media_position() const { return state_->audio_clock.output_frame(state_->position); }
 bool TimedAudioInput::has_dts_placements() const { return !state_->dts_edits.empty(); }
 
 std::optional<ooa::mp4::PcmTimeline> TimedAudioInput::dts_placements(

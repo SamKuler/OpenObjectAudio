@@ -77,6 +77,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     std::ifstream file(request.input, std::ios::binary);
     TruehdRange range;
     range.segment = request.segment;
+    range.binaural_96k = request.config.layout == OOA_BINAURAL;
     if (request.command == "inspect") range.frames = 0;
     if (source == TruehdSource::container) range.stream = request.stream;
     else if (request.stream.value_or(0)) throw std::runtime_error("raw TrueHD has only stream 0");
@@ -130,9 +131,9 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     if (config.layout == OOA_BINAURAL) {
         if (clock && !downsample)
             throw boost::program_options::error("--evolution-clock requires 96 kHz input for TrueHD binaural rendering");
+        // An edit replay restores both the rate converter and the headphone filters.
+        if (input.replays()) config.required_flags |= OOA_TRUEHD_CLONEABLE;
         if (downsample) {
-            if (source != TruehdSource::raw)
-                throw std::runtime_error("96 kHz TrueHD binaural rendering requires a raw stream");
             config.required_flags |= OOA_TRUEHD_BINAURAL_96K;
             if (!supports(api, OOA_CAP_TRUEHD_BINAURAL, config.required_flags))
                 throw std::runtime_error("96 kHz TrueHD binaural rendering requires libooa ABI 1.114 with headphone support");
@@ -157,8 +158,6 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         config.required_flags = config.presentation == OOA_TRUEHD_FOURTH
                                     ? OOA_TRUEHD_FOURTH_96K : OOA_TRUEHD_NATIVE_RATES;
     }
-    // Binaural readers keep the pending filter response only on request.
-    if (input.replays() && config.layout == OOA_BINAURAL) config.required_flags |= OOA_TRUEHD_CLONEABLE;
     ooa_truehd_reader* handle{};
     require(api.truehd_create(&config, &handle), "truehd_create");
     reader.reset(handle);
@@ -307,7 +306,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
                      {"exported_leading_silence",leading_silence},{"exported_edit_silence",edit_silence}};
     if (downsample) end["source_frames"] = source_frames;
     if (input.replays()) {
-        // frames counts replayed AUs again.
+        // Both frames and source_frames count repeated decoding.
         end["replay_states"] = input.replay_points();
         end["replay_distance"] = input.replay_distance();
         end["replay_preroll"] = input.replay_preroll();

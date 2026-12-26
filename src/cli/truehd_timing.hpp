@@ -26,6 +26,13 @@ struct TrackClock {
     Base pcm;
     unsigned frames_per_au;
     std::string codec;
+    bool half_rate{};
+
+    // A 96 kHz headphone source retains frames 0, 2, 4, ... relative to
+    // the first AU. Project each endpoint after rounding on the source grid.
+    auto output_frame(auto sample) const {
+        return half_rate ? sample / 2 + sample % 2 : sample;
+    }
 };
 
 struct TruehdRate {
@@ -118,11 +125,13 @@ struct MovieEdits {
     Timeline& timeline;
     Base media;
     std::uint64_t clock;
-    Base pcm;
+    const TrackClock& audio;
     bool split_passes;
     std::optional<std::uint64_t> elapsed{};
+    bool source_selected{};
 
     void add(std::uint64_t start, std::uint64_t duration, bool silent, bool open) {
+        const auto pcm = audio.pcm;
         Window window;
         // The track must reach the furthest edit, which need not be the last.
         std::int64_t minimum = 0;
@@ -134,7 +143,10 @@ struct MovieEdits {
         } else {
             std::int64_t frames{};
             if (elapsed) {
-                frames = cli::movie_frames(*elapsed, duration, clock, pcm);
+                // Silence has no media address. Its endpoints stay on
+                // the cumulative movie clock at the delivery rate.
+                const Base rate{1, silent ? audio.output_frame(pcm.den) : pcm.den};
+                frames = cli::movie_frames(*elapsed, duration, clock, rate);
                 *elapsed += duration;
                 if (silent) {
                     timeline.silence += static_cast<std::uint64_t>(frames);
@@ -150,6 +162,8 @@ struct MovieEdits {
             }
         }
         timeline.minimum_frames = std::max(timeline.minimum_frames, minimum);
+        source_selected |= window.begin < window.end;
+        window = {audio.output_frame(window.begin), audio.output_frame(window.end)};
         if (window.begin < window.end) {
             // TrueHD resumes each backward edit from a decoder checkpoint.
             // DTS retains a flat list for placement on a seekable output.
@@ -235,7 +249,7 @@ struct Playback {
     void set_media_duration(std::int64_t duration, Base media, std::int64_t frames) {
         const auto pcm = audio_clock.pcm;
         if (duration > 0 && duration < rescale(frames, pcm, media, Round::down))
-            audible_end = rescale(duration, media, pcm, Round::up);
+            audible_end = audio_clock.output_frame(rescale(duration, media, pcm, Round::up));
     }
 
     // aligned: no TrueHD AU from earlier Blocks continues into this one.

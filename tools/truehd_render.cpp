@@ -46,7 +46,7 @@ void usage(std::ostream& out) {
     out << "\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
            "Headphones: --target binaural [--binaural-96k] [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
-           "--binaural-96k accepts 48 or 96 kHz raw FBA. Headphone ranges count 48 kHz output frames.\n"
+           "--binaural-96k accepts 48 or 96 kHz FBA. Headphone ranges count 48 kHz output frames.\n"
 #endif
            "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1, ooa-polar-v1.\n"
            "Ranges count from frame zero. The full stream is decoded and checked. Output must be a new file.\n";
@@ -68,7 +68,6 @@ struct Options {
     OamdRenderConfig config;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::optional<std::string_view> filters;
-    bool binaural_96k{};
 #endif
 };
 
@@ -84,8 +83,8 @@ bool parse(int argc, char** argv, Options& options) {
             continue;
         }
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if (key == "--binaural-96k" && !options.binaural_96k) {
-            options.binaural_96k = true;
+        if (key == "--binaural-96k" && !options.range.binaural_96k) {
+            options.range.binaural_96k = true;
             continue;
         }
 #endif
@@ -126,10 +125,10 @@ bool parse(int argc, char** argv, Options& options) {
         if (name == options.target) options.config.target = make_oamd_layout(id);
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if (options.target == "binaural") {
-        if (!options.binaural_96k && options.clock != TruehdEvolutionClock::unambiguous) return false;
+        if (!options.range.binaural_96k && options.clock != TruehdEvolutionClock::unambiguous) return false;
         options.config.target = make_oamd_layout(OamdLayout::surround_7_1_4);
         if (!options.filters) options.filters = default_binaural_filter_set;
-    } else if (options.filters || options.binaural_96k) return false;
+    } else if (options.filters || options.range.binaural_96k) return false;
 #endif
     if (options.config.target.empty()) return false;
     options.config.sample_rate = 48000;
@@ -186,8 +185,6 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     worker->renderer = std::move(renderer);
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if constexpr (mode != Output::speakers) {
-        if (options.binaural_96k && input.stream_index())
-            throw std::invalid_argument("--binaural-96k requires raw TrueHD input");
         SceneBinauralConfig config;
         config.rendered_bed = true;
         config.filters = *options.filters;
@@ -308,7 +305,8 @@ int ooa_truehd_render_main(int argc, char** argv) try {
     }
     return truehd_file(argv[argc - 2], argv[argc - 1], options.range, [&](TruehdInput& input, std::FILE* output) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if (options.binaural_96k) return render<Output::binaural_96k>(input, output, std::move(setup.renderer), options);
+        if (options.range.binaural_96k)
+            return render<Output::binaural_96k>(input, output, std::move(setup.renderer), options);
         if (options.filters) return render<Output::binaural>(input, output, std::move(setup.renderer), options);
 #endif
         return render<Output::speakers>(input, output, std::move(setup.renderer), options);

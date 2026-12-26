@@ -368,6 +368,49 @@ class ContainerTests(SeekCase):
         self.check_tool(earlier, [*command, '0'], None)
         self.check_tool(earlier, [*command, '1'], pcm([(1, 2, 3)] * 40 + [(11, 12, 13)] * 40))
 
+    @unittest.skipUnless('--binaural' in sys.argv, 'requires the headphone renderer')
+    def test_binaural_96k_container_grid(self):
+        from truehd_fragmented import fragment, initialization
+
+        # The last AU has a single valid sample, delivered during drain.
+        extra = evolution(points('L', 'R', lfe=True, snap=True), 0)
+        units = [fourth(THREE, 0, rate=1, values=(64, -96, 32), steps=(14,) * 3, extra=extra)]
+        units += [minor(i, (50 - i, -90 + i, 20 + i), size=80, pad=79 if i == 15 else 0)
+                  for i in range(1, 16)]
+        command = (self.exe, '--target', 'binaural', '--binaural-96k')
+        raw = self.render(b''.join(units), 'binaural', '--binaural-96k')
+        self.assertEqual(len(raw), 601 * 8)
+
+        def movie(*edits):
+            return mp4((units, 96000, None, sum(n for _, n in edits)), movie_clock=96000,
+                       elst=edit_list(*edits), rate=96000)
+
+        # A single even-indexed sample survives. The odd one disappears.
+        # On the cumulative movie clock the gaps yield 1, 1, 1 and 0 frames.
+        plain = movie((1, 2), (-1, 1), (80, 1), (-1, 1), (79, 1),
+                      (1200, 1), (-1, 3), (1200, 1), (1, 160), (-1, 1))
+        first = fragment(1, (1, 0, [units[0][:8]]), default_duration=80)
+        rest = fragment(2, (1, 80, [units[0][8:] + units[1], *units[2:]]), default_duration=80)
+        expected = audible(raw, [(1, 2), 1, (40, 41), 1, (600, 601), 1, (600, 601), (1, 81)], 8)
+        for data in (plain, initialization(plain) + first + rest):
+            self.check_tool(data, command, expected)
+            self.check_tool(data, [*command, '--start-sample', '4', '--frames', '4'], expected[32:64])
+        self.check_tool(movie((1, 1), (-1, 2)), command, bytes(8))
+        self.check_tool(movie((0, 1), (1279, 2)), command, None)
+
+        # mdhd ends inside the penultimate AU, after source frame 1196.
+        short = bytearray(movie((1175, 26), (1, 4), (1175, 26)))
+        struct.pack_into('>I', short, short.index(b'mdhd') + 20, 1197)
+        self.check_tool(short, command, audible(raw, [(588, 599), (1, 3), (588, 599)], 8))
+
+        # At 96 kHz CodecDelay rounds to one sample. Removing the last
+        # sample of the first Block keeps every even instant in that Block.
+        track = mkv_audio(b'A_TRUEHD', channels=8, rate=96000, codec_delay_ns=7000)
+        laced = matroska_tracks([track], [(1, 0, units[:6], 10417, 'xiph', None),
+                                          (1, 5, units[6:12], -31250, 'ebml', None),
+                                          (1, 10, b''.join(units[12:]), 0)])
+        self.check_tool(laced, command, audible(raw, [(1, 240), (242, 601)], 8))
+
     def test_fourth_96k(self):
         for name, data, samples, _ in fourth_96k_cases():
             with self.subTest(container=name):

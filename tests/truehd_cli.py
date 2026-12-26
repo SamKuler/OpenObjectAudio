@@ -15,7 +15,7 @@ from truehd_containers import (access_units, audible, clock, cut, edit_list, fou
 from truehd_fragmented import fragment, initialization
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
-from truehd_fourth import THREE, evolution, fourth
+from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_native_rate import motion96
 from truehd_probe import MIXED, SMPTE_TIMESTAMP
 from truehd_render import FRAME_BYTES_51, RAMP_64, RenderCase, points, timeline
@@ -303,20 +303,47 @@ class TruehdCliTests(RenderCase):
         self.invoke('render', unsupported, '--target', 'binaural', error=True)
         # The last AU has 63 valid samples. Its final even sample still
         # contributes to the output. All 112 frames arrive during drain.
-        for name, data, samples, clock_rate in fourth_96k_cases(extra=extra):
+        cases = fourth_96k_cases(extra=extra)
+        name, data, samples, _ = next(cases)
+        rows = self.invoke('render', self.source(name, data), '--target', 'binaural')
+        self.assertEqual((rows[0]['sample_rate'], rows[1]['delay_samples']), (96000, 295))
+        self.assertEqual((rows[-1]['frames'], rows[-1]['source_frames']), (3, len(samples)))
+        raw = self.render(data, 'binaural', '--binaural-96k')
+        self.assertTrue(any(raw))
+        self.assertEqual(len(raw), 112 * 8)
+        self.check_wave(rows, 2, raw)
+        for name, data, _, clock_rate in cases:
             with self.subTest(input=name):
-                src = self.source(name, data)
-                if clock_rate:
-                    # The container edits and padding are on the source clock.
-                    self.invoke('render', src, '--target', 'binaural', '--overwrite', error=True)
-                    continue
-                rows = self.invoke('render', src, '--target', 'binaural', '--overwrite')
-                self.assertEqual((rows[0]['sample_rate'], rows[1]['delay_samples']), (96000, 295))
-                self.assertEqual((rows[-1]['frames'], rows[-1]['source_frames']), (3, len(samples)))
-                expected = self.render(data, 'binaural', '--binaural-96k')
-                self.assertTrue(any(expected))
-                self.assertEqual(len(expected), 112 * 8)
-                self.check_wave(rows, 2, expected)
+                rows = self.invoke('render', self.source(name, data), '--target', 'binaural', '--overwrite')
+                # The MP4 replay decodes all three AUs twice. The Matroska
+                # lace is decoded once, including the hidden samples.
+                movie = clock_rate == 90000
+                spans = [(8, 52), 3, (88, 112), (32, 46)] if movie else [(6, 72)]
+                self.check_wave(rows, 2, audible(raw, spans, 8))
+                self.assertEqual(rows[-1]['exported_edit_silence'], 3 if movie else 0)
+                self.assertEqual(rows[-1]['source_frames'], len(samples) * (2 if movie else 1))
+
+    @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
+    def test_binaural_replays_96k(self):
+        # First jump back before the filter delay, play through the drain,
+        # then restore an interior checkpoint with both filters running.
+        units = [fourth(THREE, 0, rate=1, values=levels(0), steps=(14,) * 3,
+                        extra=evolution(points('L', 'R', snap=True), 0))]
+        units.extend(minor(i, levels(i), size=80) for i in range(1, 30))
+        raw = self.render(b''.join(units), 'binaural', '--binaural-96k')
+        edits = [(-1, 3), (1513, 272), (-1, 3), (61, 1000), (2373, 27), (451, 796), (-1, 5)]
+        duration = sum(n for _, n in edits)
+        data = mp4((units, 96000, None, duration), movie_clock=96000, elst=edit_list(*edits), rate=96000)
+        rows = self.invoke('render', self.source('replay.mp4', data), '--target', 'binaural')
+        # Project media endpoints independently. Equal three-tick empty edits
+        # yield two and one output frames at their respective movie positions.
+        spans = [2, (757, 893), 1, (31, 531), (1187, 1200), (226, 624), 2]
+        self.check_wave(rows, 2, audible(raw, spans, 8))
+        end = rows[-1]
+        self.assertEqual((rows[1]['leading_silence'], end['exported_leading_silence'],
+                          end['exported_edit_silence']), (2, 2, 5))
+        self.assertGreater(end['frames'], len(units))
+        self.assertEqual(end['source_frames'], end['frames'] * 80)
 
     @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
     def test_binaural_evolution_clock(self):

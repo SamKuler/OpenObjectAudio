@@ -17,6 +17,7 @@
 struct TruehdRange {
     std::optional<unsigned> stream, segment;
     std::optional<std::uint64_t> start, frames;
+    bool binaural_96k{};
 
     bool parse(std::string_view key, std::string_view value) {
         std::uint64_t n;
@@ -41,7 +42,7 @@ public:
     TruehdInput(std::ifstream& input, const char* path, const TruehdRange& range)
         : input_(input), skip_(range.start.value_or(0)), limit_(range.frames) {
         if (range.stream || range.segment || TruehdContainer::recognizes(input)) {
-            container_.emplace(path, range.stream, range.segment);
+            container_.emplace(path, range.stream, range.segment, range.binaural_96k);
             leading_ = container_->leading_silence();
             starts_ = container_->replay_starts();
             if (!starts_.empty()) {

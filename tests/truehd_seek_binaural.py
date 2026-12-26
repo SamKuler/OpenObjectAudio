@@ -144,16 +144,70 @@ class BinauralSeekTests(SeekCase):
                          (353, 48000, 255))
 
     def test_binaural_96k_input_selection(self):
-        from truehd_containers import fourth_96k_cases
-
         for mode in (('--target', '7.1.4'), ('--presentation', '3')):
             self.invoke(timeline(), '0 1', '--binaural-96k', *mode, reject=True)
-        extra = evolution(points('L', lfe=True, snap=True), 0)
-        for name, data, _, scale in fourth_96k_cases(extra=extra):
-            if scale is not None:
-                with self.subTest(container=name):
-                    self.invoke(data, '0 1', '--target', 'binaural', '--binaural-96k', reject=True)
-                    self.render(data, 'binaural', '--binaural-96k', error='raw TrueHD')
+
+    def test_binaural_96k_container_cuts(self):
+        from truehd_containers import audible, fourth_96k_cases
+
+        extra = evolution(points('L', 'R', lfe=True, snap=True), 0)
+        (_, data, _, _), *containers = fourth_96k_cases(extra=extra)
+        raw = self.render(data, 'binaural', '--binaural-96k')
+        # MKV CodecDelay and Block padding keep source samples [12,144).
+        # MP4 keeps [16,104), six silent samples, [176,223), [64,92).
+        for name, movie, _, _ in containers:
+            with self.subTest(container=name):
+                runs = [(6, 72)] if name.endswith('.mkv') else [(8, 52), 3, (88, 112), (32, 46)]
+                expected = audible(raw, runs, EARS.size)
+                self.assertEqual(self.render(movie, 'binaural', '--binaural-96k'), expected)
+                count = len(expected) // EARS.size
+                cuts = [(count - 1, 1), (42, 13), (0, count), (count - 18, 18)]
+                stats = self.check_ranges(movie, expected, 2, cuts, '--target', 'binaural',
+                                          '--binaural-96k', '--interval', '40')
+                self.assertEqual((stats['source_frames'], stats['delay_samples']), (223, 295))
+
+    def test_binaural_96k_replay_on_odd_boundaries(self):
+        from truehd_containers import access_units, audible, edit_list, mp4
+
+        data, _ = speaker_sweep(rate=1)
+        edits = ((697, 291), (-1, 9), (83, 502), (251, 777), (923, 153))
+        movie = mp4((access_units(data), 96000, None, sum(n for _, n in edits)),
+                    movie_clock=96000, rate=96000, elst=edit_list(*edits))
+        # Retain the even instants of each media window. The movie's empty
+        # edit spans [291,300), so its instants are 292, 294, 296 and 298.
+        runs = [(349, 494), 4, (42, 293), (126, 514), (462, 538)]
+        options = ('binaural', '--binaural-96k')
+        fixed = self.render(data, *options)
+        self.assertEqual(self.render(movie, *options), audible(fixed, runs, EARS.size))
+        with tempfile.TemporaryDirectory() as tmp:
+            poses = [(0, turn(0)), (200, turn(.9)), (320, turn(-.3)), (840, turn(.6))]
+            mode = ('--target', *options, '--head-poses', self.poses_file(tmp, poses))
+            moving, _ = self.invoke(data, '0 840', *mode, '--max-checkpoints', '1')
+            self.assertNotEqual(moving, fixed)
+            expected = audible(moving, runs, EARS.size)
+            cuts = [(863, 1), (142, 12), (397, 10), (782, 32), (0, 864), (142, 12)]
+            self.check_ranges(movie, expected, 2, cuts, *mode, '--interval', '40')
+
+    def test_binaural_96k_single_sample_edit(self):
+        from truehd_containers import access_units, edit_list, mp4
+        from truehd_native_rate import speaker96
+
+        # The empty edits contribute three and four frames. Only the
+        # even media instant survives on the 48 kHz grid.
+        data = speaker96()
+        mode = ('binaural', '--binaural-96k')
+        second = self.render(data, *mode)[EARS.size:2 * EARS.size]
+        for start, kept in ((1, b''), (2, second)):
+            with self.subTest(start=start):
+                edits = edit_list((-1, 5), (start, 1), (-1, 8))
+                movie = mp4((access_units(data), 96000, None, 14), movie_clock=96000, rate=96000, elst=edits)
+                expected = bytes(3 * EARS.size) + kept + bytes(4 * EARS.size)
+                self.assertEqual(self.render(movie, *mode), expected)
+                count = len(expected) // EARS.size
+                pcm, stats = self.invoke(movie, f'3 1\n0 {count}', '--target', *mode)
+                self.assertEqual(pcm, expected[3 * EARS.size:4 * EARS.size] + expected)
+                self.assertEqual(stats['frames'], count)
+                self.assertEqual(bool(stats['bytes_read']), bool(kept))
 
     def test_head_pose_options(self):
         data = timeline()

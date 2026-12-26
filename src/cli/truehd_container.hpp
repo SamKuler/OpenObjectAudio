@@ -9,7 +9,7 @@ class TruehdContainer : private cli::TimedAudioInput {
   public:
     using TimedAudioInput::recognizes;
     TruehdContainer(const std::filesystem::path& path, std::optional<unsigned> stream_index,
-                    std::optional<unsigned> segment = {});
+                    std::optional<unsigned> segment = {}, bool binaural_96k = false);
     ~TruehdContainer();
     // For an explicitly selected Matroska segment, available after the first next().
     std::optional<std::int64_t> segment_pts() const;
@@ -21,8 +21,8 @@ class TruehdContainer : private cli::TimedAudioInput {
     std::uint64_t leading_silence() const;
     // Total before the first take(), trailing silence after the final drain.
     std::uint64_t remaining_silence() const;
-    // Media frames of the AUs counted so far, including one whose first
-    // bytes are held until a later packet completes it.
+    // Positions, cuts and replays use the output clock. Count a split
+    // AU here even while its first bytes await the next packet.
     using TimedAudioInput::media_position;
     // Media position immediately after the last complete AU returned by next().
     std::int64_t delivered_position() const;

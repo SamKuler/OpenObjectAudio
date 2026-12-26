@@ -38,7 +38,7 @@ constexpr auto usage =
     "  [--profile NAME] [--assume-au-offset]\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
     "  --target binaural [--binaural-96k] [--filters oar-ambient|oar-direct|oar-reverberant]\n"
-    "  --binaural-96k accepts 48 or 96 kHz raw FBA. Headphone output is always 48 kHz.\n"
+    "  --binaural-96k accepts 48 or 96 kHz FBA. Headphone output is always 48 kHz.\n"
     "  --head-poses FILE: lines of 'frame w x y z', 48 kHz frames before container edits\n"
 #endif
 #endif
@@ -206,6 +206,18 @@ class Track {
         frames_ += frames;
     }
 
+    void append(std::span<const std::uint8_t> bytes) {
+        index_.append(bytes, [this](const ooa_truehd_block& block) {
+            if (!source_frames_) {
+                source_first_sample_ = block.source_sample;
+                source_rate_ = block.source_sample_rate;
+                delay_ = block.delay_samples;
+            }
+            source_frames_ += block.source_frames;
+            au_frames_ = std::max(au_frames_, block.frames);
+        });
+    }
+
     void map_packets(TruehdContainer& demux) {
         packets_.emplace(input_);
         const auto starts = demux.replay_starts();
@@ -215,10 +227,7 @@ class Track {
             });
             if (packet.empty()) break;
             auto coded = index_.decoded_frames();
-            index_.append(packet, [this](const ooa_truehd_block& block) {
-                delay_ = block.delay_samples;
-                au_frames_ = std::max(au_frames_, block.frames);
-            });
+            append(packet);
             // Container cuts change the audible clock only. The decoder
             // and any pending motion continue through the discarded AUs.
             take(demux, coded, index_.decoded_frames());
@@ -282,24 +291,14 @@ public:
         if (!input_) throw std::runtime_error("cannot open input");
         if (options.poses) queue_poses(options.poses);
         if (options.stream || options.segment || TruehdContainer::recognizes(input_)) {
-            if (options.binaural_96k) throw std::invalid_argument("--binaural-96k requires raw TrueHD input");
-            TruehdContainer demux(path, options.stream, options.segment);
+            TruehdContainer demux(path, options.stream, options.segment, options.binaural_96k);
             map_packets(demux);
             pts_ = demux.segment_pts();
             time_base_ = demux.time_base();
         } else
         {
             cli::TruehdRawInput raw;
-            while (input_) {
-                index_.append(raw.next(input_), [this](const ooa_truehd_block& block) {
-                    if (!source_frames_) {
-                        source_first_sample_ = block.source_sample;
-                        source_rate_ = block.source_sample_rate;
-                        delay_ = block.delay_samples;
-                    }
-                    source_frames_ += block.source_frames;
-                });
-            }
+            while (input_) append(raw.next(input_));
             prefix_ = raw.timestamp().size();
             if (input_.bad() || !input_.eof()) throw std::runtime_error("FBA read failed");
             input_.clear();
