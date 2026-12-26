@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from cli_tests import matroska_tracks, wav_payload
+from coded_mp4_fixture import movie as coded_movie
 from dts_express_container import mkv_entry, movie
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
@@ -32,6 +33,22 @@ def track(path, rate, channels, *, construction=14, count=512):
     flags = {512: 0, 1024: 1, 2048: 2}[count] << 30 | construction << 25 | lfe << 24 | layout << 18 | size << 4
     ddts = pack(">IIIBIHB", rate, 0, 0, 24, flags, {1: 1, 2: 2, 8: 0x84b}[channels], 0)
     return Track(units, 512, rate, ddts, rate * 512 // count, fourcc=b"dtsh", waveforms=channels)
+
+
+def quicktime(units, *, channels=8, rate=48000, frames=512, version=2, ticks=512, extra=b''):
+    # Packet-indexed QuickTime SoundDescription. The other track is PCM,
+    # and the default edit omits the first coded access unit.
+    if version == 1:
+        description = pack(">H6xHHhHIIIII", 1, channels, 16, -2, 0, rate << 16, frames, 0, 0, 2)
+    else:
+        description = pack(">H6xHHhHIIdIIIIII", 2, 3, 16, -2, 0, 65536, 72, rate, channels,
+                           0x7f000000, 0, 0, 0, frames)
+    data, _ = coded_movie(units, [ticks]*len(units), b"dtsc", bytes(len(description)-20) + extra, scale=48000)
+    mov = bytearray(data)
+    mov[8:12] = b"qt  "
+    at = mov.index(b"dtsc") + 12
+    mov[at:at+len(description)] = description
+    return mov
 
 
 class MasterAudio(unittest.TestCase):
@@ -252,6 +269,52 @@ class MasterAudio(unittest.TestCase):
                         base = self.reference(raw, "dts-core")
                         self.compare(path, CORE, 2, t.clock, clip(base, 32, 672, 2) + clip(base, 1024, 1344, 2),
                                      640, *opts)
+
+    def test_quicktime_dts_packets(self):
+        path = self.root / "selected.mov"
+        options = ("--stream", "1")
+        cases = [("ma-stereo", 1, 0, 48000, 2), ("ma-stereo", 1, 512, 48000, 2),
+                 ("fixed", 2, 512, 48000, 8)]
+        if self.caps["dts_native_xll_core_double_rate"]:
+            cases.append(("ma-96000", 2, 1024, 96000, 2))
+        for name, version, frames, rate, channels in cases:
+            with self.subTest(name=name, version=version, frames=frames):
+                raw = self.root / (name + ".dts")
+                units = hd(raw).samples
+                path.write_bytes(quicktime(units, version=version, rate=rate, frames=frames, channels=channels))
+                option, mode, out = ((HEIGHTS, "dts-fixed-heights", 12) if name == "fixed" else
+                                     (MA, "dts-xll-core", channels))
+                row = self.run_cli("tracks", path)[1]
+                self.assertEqual((row.get("dts_profile_option"), row["channels"], row["sample_rate"]),
+                                 (option, out, rate), row)
+                if not self.caps["dts_native_xll_core_seek"]:
+                    continue
+                count = 512 * rate // 48000
+                expected = self.reference(raw, mode)[count * out * 4:]
+                self.compare(path, option, out, rate, expected, count, *options)
+                if rate != 48000:
+                    core = self.reference(raw, "dts-core")
+                    self.compare(path, CORE, 2, 48000, core[512 * 2 * 4:], 512, *options)
+
+    def test_quicktime_description_conflicts(self):
+        path = self.root / "bad.mov"
+        units = hd(self.root / "fixed.dts").samples
+        mov = quicktime(units)
+        # A non-QuickTime major brand, invalid compression ID and a
+        # conflicting fixed byte count must not authorize bare dtsc.
+        at = mov.index(b"dtsc") - 4
+        bad = [quicktime(units, channels=12), quicktime(units, rate=96000, frames=1024),
+               quicktime(units, frames=1024), quicktime(units, extra=pack(">I4s", 8, b"ddts")),
+               quicktime([units[0] + units[1]], frames=1024, ticks=1024)]
+        for offset, field in [(8, b"isom"), (at + 28, bytes(2)), (at + 64, pack(">I", 4))]:
+            changed = mov.copy()
+            changed[offset:offset+len(field)] = field
+            bad.append(changed)
+        for index, data in enumerate(bad):
+            with self.subTest(index=index):
+                path.write_bytes(data)
+                self.assertFalse(self.run_cli("tracks", path)[1]["codec_supported"])
+                self.run_cli("inspect", path, HEIGHTS, "--stream", "1", reject=True)
 
     def test_exss_clock(self):
         first = hd(self.root / "ma-96000.dts").samples[0]

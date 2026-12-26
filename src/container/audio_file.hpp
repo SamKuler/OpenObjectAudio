@@ -53,6 +53,9 @@ struct AudioTrack : Result {
     std::uint32_t bit_depth{};
     std::optional<std::uint32_t> declared_channels;
     std::string codec_name, media_type{"audio"};
+    // Packet-indexed QuickTime DTS without an ISO ddts. Zero means
+    // variable duration. The sample table still counts one AU per packet.
+    std::optional<std::uint32_t> quicktime_frames_per_packet;
 };
 
 struct AudioFile : Result {

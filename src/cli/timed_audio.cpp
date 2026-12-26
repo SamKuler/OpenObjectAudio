@@ -182,7 +182,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         for (const auto& packet : packets) {
             const auto payload = rest.first(track.packet_prefix.size() + packet.size);
             rest = rest.subspan(payload.size());
-            const auto count = count_dts ? count_dts(payload, pos, au, track.fragmented)
+            const auto count = count_dts ? count_dts(payload, pos, au, track)
                                          : framer.count(payload, rate, packet.offset);
             laces[packet.lace_index] = {count, framer.pending_bytes()};
             frames += count;

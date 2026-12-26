@@ -157,11 +157,17 @@ std::uint32_t priming_ticks(const std::vector<Box>& movie) {
 struct Description {
     std::uint32_t rate{}, frames{};
     std::uint32_t minimum{};
+    std::optional<std::uint32_t> packet_bytes{};
+};
+
+struct QuickTimePacket {
+    std::uint32_t frames, bytes;
 };
 
 // QuickTime v1 appends four packet fields. Its v2 sound description
 // replaces the legacy rate and channel count with an extended record.
-std::vector<Box> sound_entry(const Box& entry, const std::vector<Box>& info, container::AudioTrack& out) {
+std::vector<Box> sound_entry(const Box& entry, const std::vector<Box>& info, container::AudioTrack& out,
+                             std::optional<QuickTimePacket>& packet) {
     auto c = entry.cursor();
     c.skip(6);
     local_media(info, static_cast<unsigned>(c.uint(2)), entry.offset, "audio");
@@ -169,23 +175,30 @@ std::vector<Box> sound_entry(const Box& entry, const std::vector<Box>& info, con
     c.skip(6);
     out.channels = static_cast<unsigned>(c.uint(2));
     out.bit_depth = static_cast<unsigned>(c.uint(2));
-    c.skip(4);
+    const bool packet_table = c.u32() == 0xfffe0000; // compressionID -2, packetSize zero
     const auto rate = c.u32();
     out.sample_rate = out.codec == Codec::truehd ? rate : rate >> 16;
     unsigned flags{};
     if (version == 1) {
-        c.skip(16);
+        const auto frames = c.u32();
+        // For compression ID -2, v1 reserves bytesPerPacket and
+        // bytesPerFrame. The sample table gives each packet's byte count.
+        c.skip(12);
+        if (packet_table && !(rate & 0xffff)) packet = QuickTimePacket{frames, 0};
     } else if (version == 2) {
+        const bool legacy = out.channels == 3 && out.bit_depth == 16 && packet_table && rate == 65536;
         if (c.u32() != 72) fail(Issue::unsupported, entry.offset, "unsupported QuickTime sound description");
         const auto frequency = std::bit_cast<double>(c.u64());
         if (!(frequency >= 1 && frequency <= INT32_MAX) || frequency != static_cast<unsigned>(frequency))
             invalid(entry.offset, "invalid QuickTime audio sample rate");
         out.sample_rate = static_cast<unsigned>(frequency);
         out.channels = c.u32();
-        c.skip(4);
+        const auto reserved = c.u32();
         out.bit_depth = c.u32();
         flags = c.u32();
-        c.skip(8);
+        const auto bytes = c.u32(), frames = c.u32();
+        if (legacy && reserved == 0x7f000000 && !out.bit_depth && !flags)
+            packet = QuickTimePacket{frames, bytes};
     } else if (version != 0) {
         fail(Issue::unsupported, entry.offset, "unsupported audio sample entry version");
     }
@@ -279,7 +292,8 @@ Description core_descriptor(const Box& esds, container::AudioTrack& out) {
     return {out.sample_rate, 0, 4};
 }
 
-Description describe(const Box& entry, const std::vector<Box>& boxes, container::AudioTrack& out) {
+Description describe(const Box& entry, const std::vector<Box>& boxes, container::AudioTrack& out,
+                     std::optional<QuickTimePacket> packet) {
     if (entry.type == code("mp4a")) {
         if (const auto* esds = unique_box(boxes, code("esds"))) return core_descriptor(*esds, out);
     }
@@ -287,6 +301,12 @@ Description describe(const Box& entry, const std::vector<Box>& boxes, container:
     const auto type = out.codec == Codec::ac3 ? code("dac3") : out.codec == Codec::eac3 ? code("dec3")
                     : out.codec == Codec::truehd ? code("dmlp") : code("ddts");
     const auto* config = unique_box(boxes, type);
+    // QuickTime SoundDescription v1/v2 can index compressed packets
+    // directly. The coded AU identifies its DTS presentation at playback.
+    if (!config && entry.type == code("dtsc") && packet && out.sample_rate && out.channels) {
+        out.quicktime_frames_per_packet = packet->frames;
+        return {out.sample_rate, packet->frames, 4, packet->bytes};
+    }
     if (!config && entry.type == code("dtse") && out.sample_rate)
         return {out.sample_rate, 0, 4}; // Legacy Express gets the AU duration from ExSS.
     if (!config) invalid(entry.offset, "missing MP4 audio configuration");
@@ -365,7 +385,7 @@ struct IsoFormat : CodedAudio {
     };
 
     static constexpr auto composition_error = "composition offsets in an audio track";
-    static constexpr bool quicktime = true;
+    std::optional<std::uint32_t> major_brand;
     IsoFragments fragments;
     std::uint32_t priming{};
     std::uint64_t samples{};
@@ -414,8 +434,9 @@ struct IsoFormat : CodedAudio {
         if (!out.track_id || !unique_box(info, code("smhd"))) invalid(entry.offset, "invalid MP4 sound track");
         if (entries.size() != 1) fail(Issue::unsupported, entry.offset, "multiple MP4 audio sample descriptions");
         if (track.timescale > INT32_MAX) fail(Issue::unsupported, entry.offset, "MP4 media timescale out of range");
-        const auto boxes = sound_entry(entry, info, out);
-        track.entries.front() = describe(entry, boxes, out);
+        std::optional<QuickTimePacket> packet;
+        const auto boxes = sound_entry(entry, info, out, packet);
+        track.entries.front() = describe(entry, boxes, out, major_brand == code("qt  ") ? packet : std::nullopt);
         track.codec = out.codec;
         out.initial_padding = static_cast<std::uint64_t>(time::rescale(priming, out.sample_rate, out.timescale,
                                                                        time::Round::nearest));
@@ -437,8 +458,10 @@ struct IsoFormat : CodedAudio {
             if (sample.offset < previous.offset + previous.size)
                 invalid(sample.offset, "overlapping or out-of-order MP4 audio samples");
         }
-        // Legacy DTS packets in a plain movie may also hold several AUs.
-        const bool packed_dts = !track.fragmented && track.codec == Codec::dts;
+        if (config.packet_bytes.value_or(0) && sample.size != *config.packet_bytes)
+            invalid(sample.offset, "QuickTime audio packet size disagrees with its description");
+        // Legacy DTS packets in a plain ISO movie may also hold several AUs.
+        const bool packed_dts = !track.fragmented && track.codec == Codec::dts && !config.packet_bytes;
         if (config.frames && !packed_dts) {
             const std::int64_t rate = config.rate;
             const auto exact = std::int64_t(config.frames) * track.timescale;

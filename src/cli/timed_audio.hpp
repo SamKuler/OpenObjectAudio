@@ -39,7 +39,7 @@ class TimedAudioInput {
     using ResolveClock = std::function<AuClock(std::span<const std::uint8_t>, const ooa::container::AudioTrack&,
                                                bool movie)>;
     using CountPacket = std::function<std::int64_t(std::span<const std::uint8_t>, std::int64_t position,
-                                                   AuClock, bool fragmented)>;
+                                                   AuClock, const ooa::container::AudioTrack&)>;
     TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
                     const ResolveClock& resolve, CountPacket count);
     ~TimedAudioInput();

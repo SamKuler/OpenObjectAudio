@@ -162,6 +162,24 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
     const auto assets = std::span(hd.assets).first(hd.asset_count);
     const auto presentations = hd.presentation_count;
     const bool directory = hd.requires_presentation();
+    if (track && track->quicktime_frames_per_packet) {
+        // QuickTime muxers use dtsc for a complete DTS packet, including
+        // extensions. Check the coded bed, before rendering any height objects.
+        const auto embedded = static_cast<unsigned>(ooa::DtsHdComponentKind::core);
+        if (directory || (unit.asset().component_mask & embedded))
+            throw std::runtime_error("unsupported QuickTime DTS asset directory or embedded Core");
+        auto channels = unit.asset().channels;
+        if (!unit.has_hd()) {
+            const auto &core = unit.core;
+            const auto roles = ooa::dts::core_primary_order(core.audio_mode);
+            if (roles.empty() || (core.extension_present && core.extension_id == 6))
+                throw std::runtime_error("unsupported QuickTime DTS Core channel layout");
+            channels = static_cast<unsigned>(roles.size()) + (core.lfe != 0) +
+                       (core.extension_present && core.extension_id == 0);
+        }
+        if (channels != track->channels)
+            throw std::runtime_error("QuickTime DTS channel count disagrees with the coded access unit");
+    }
     // Selecting a Core-only primary removes the supplemental descriptors
     // from the decoding view. Resolve the container description first.
     std::optional<DtsSampleEntry> entry;
@@ -233,8 +251,8 @@ DtsHdUnit inspect(std::span<const uint8_t> bytes, int64_t position, size_t offse
 // TS 102 114 E.2.2.3. The native index checks the ddts field lengths and
 // clock. Bind that description to the first physical asset and compare the
 // selected presentation's duration, which can use a different sample rate.
-void check_description(const ooa::container::AudioTrack &track, const DtsHdUnit &unit,
-                       TimedAudioInput::AuClock clock) {
+void check_iso_description(const ooa::container::AudioTrack &track, const DtsHdUnit &unit,
+                           TimedAudioInput::AuClock clock) {
     if (track.sample_entry == "mp4a") {
         if (!unit.core_clock || (unit.kind != DtsHdKind::core && unit.kind != DtsHdKind::dual_mono))
             throw std::runtime_error("expected DTS Core in MPEG-4 audio sample entry");
@@ -280,15 +298,24 @@ struct DtsHdInput::PacketCounter {
     ooa::dts::ExssStatics history{};
 
     int64_t operator()(std::span<const uint8_t> bytes, int64_t position,
-                       TimedAudioInput::AuClock clock, bool fragmented) {
+                       TimedAudioInput::AuClock clock, const ooa::container::AudioTrack &track) {
         const auto size = bytes.size();
         int64_t count = 0;
+        const auto packet = track.quicktime_frames_per_packet;
         while (!bytes.empty()) {
-            const auto unit = inspect(bytes, position, size - bytes.size(), {}, nullptr, &history);
+            const auto unit = inspect(bytes, position, size - bytes.size(), {}, packet ? &track : nullptr, &history);
             // Two short Core AUs can sum to the nominal duration.
-            if (fragmented && unit.bytes != size)
-                throw std::runtime_error("expected one DTS-HD AU per fragmented MP4 sample");
+            if ((track.fragmented || packet) && unit.bytes != size)
+                throw std::runtime_error("expected one DTS-HD AU per compressed audio packet");
             const auto frames = unit.samples_at(clock.rate, clock.frames);
+            if (packet) {
+                // Compare the declared packet on the full presentation clock,
+                // even when this reader produces only the lower-rate Core.
+                if (unit.rate && unit.rate != track.sample_rate)
+                    throw std::runtime_error("QuickTime DTS sample rate disagrees with the coded access unit");
+                if (*packet && uint64_t{*packet} * clock.rate != uint64_t{track.sample_rate} * frames)
+                    throw std::runtime_error("QuickTime DTS packet duration disagrees with the coded access unit");
+            }
             intervals.push_back({static_cast<unsigned>(unit.bytes), frames});
             count += frames;
             bytes = bytes.subspan(unit.bytes);
@@ -647,7 +674,7 @@ DtsHdInput::DtsHdInput(const std::filesystem::path &path, std::optional<unsigned
                  if (ticks % unit.rate) throw std::runtime_error("DTS-HD duration is not an integral number of samples");
                  const auto count = static_cast<unsigned>(ticks / unit.rate);
                  const TimedAudioInput::AuClock clock{hz, count};
-                 if (movie) check_description(track, unit, clock);
+                 if (movie && !track.quicktime_frames_per_packet) check_iso_description(track, unit, clock);
                  return clock;
              }, PacketCounter{intervals_}) {}
 

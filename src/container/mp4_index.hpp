@@ -721,8 +721,19 @@ typename Format::File read_index(std::uint64_t file_size, const ReadAt& read,
         std::size_t top_level = 0;
         for (std::uint64_t at = 0; at < file_size;) {
             if (++top_level > max_file_boxes) fail(Issue::unsupported, at, "too many top-level boxes");
-            const auto range = file_box(file_size, read, at, !requires { Format::quicktime; });
+            constexpr bool accepts_quicktime = requires { format.major_brand; };
+            const auto range = file_box(file_size, read, at, !accepts_quicktime);
             const auto type = range.type;
+            if constexpr (accepts_quicktime) {
+                if (type == code("ftyp")) {
+                    // A missing, malformed or ambiguous brand cannot authorize
+                    // a QuickTime-only interpretation of an ISO sample entry.
+                    if (format.major_brand || range.size < 8 || range.size % 4)
+                        format.major_brand = 0;
+                    else
+                        format.major_brand = Cursor(load(range.body_offset, 4), range.body_offset).u32();
+                }
+            }
             const auto end = range.body_offset + range.size;
             if (type == code("moov")) {
                 if (moov) invalid(at, "two moov boxes");
