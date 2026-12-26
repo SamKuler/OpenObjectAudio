@@ -16,8 +16,8 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noe
     if (word(preamble, 0) != 0xf872 || word(preamble, 2) != 0x4e1f) return "invalid IEC sync";
     const auto pc = word(preamble, 4);
     pd = word(preamble, 6);
-    // Kodi DTS pause trains repeat every three physical carrier frames.
-    // The receiver must already know the lane count from a complete AU.
+    // Group pauses on physical frame boundaries. The preceding AU
+    // establishes the number of IEC 60958 pairs per carrier frame.
     pause = pc == 3;
     if (pause) {
         if (!pause_channels || pd != 32) return "unexpected DTS pause burst";
@@ -31,6 +31,19 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noe
     period_bytes = 2048u << code;
     if (!pd || pd > period_bytes - detail::iec61937_overhead) return "invalid IEC length";
     return {};
+}
+
+bool DtsIvHeader::valid_pause(Bytes period) noexcept {
+    // IEC 61937-5 §5.3.4 recommends three IEC 60958 frames (12 bytes).
+    // Eight lanes carry four such bursts or one zero-padded Kodi burst
+    // in three carrier frames. Each pause can have its own gap hint.
+    if (word(period, 10)) return false;
+    auto rest = period.subspan(12);
+    if (std::ranges::all_of(rest, [](auto b) { return b == 0; })) return true;
+    for (; !rest.empty(); rest = rest.subspan(12)) {
+        if (!std::ranges::equal(period.first<8>(), rest.first<8>()) || word(rest, 10)) return false;
+    }
+    return true;
 }
 
 bool DtsIvHeader::nonzero_padding(Bytes wire, unsigned used) {

@@ -20,6 +20,8 @@ struct DtsIvHeader {
 
     // A complete eight-byte IEC preamble, before reserving payload space.
     std::string_view parse(Bytes preamble, unsigned pause_channels = 0) noexcept;
+    // A complete three-carrier-frame group starting at a parsed pause.
+    static bool valid_pause(Bytes period) noexcept;
     bool nonzero_padding(Bytes wire, unsigned used);
 
 private:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """DTS Type IV captures with independently stamped LE16 carrier buffers."""
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 import struct
@@ -13,6 +14,7 @@ import dts_express
 from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import track
 from dts_standalone_xll_cli import standalone
+from transport_receiver import xll_master
 from transport_resync import LARGE_AU, pause, unit
 from transport_uhd_receiver import reference
 from transport_unpack import uneven
@@ -104,6 +106,23 @@ class TimedCapture(unittest.TestCase):
                    stamped(SYNC, 2 * N + 12, 1, missing=6),
                    tail=dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=17))
 
+    def test_eight_lane_pause_train(self):
+        # Two of the four 12-byte pauses cross capture boundaries.
+        # Both compressed AUs occupy 4096 carrier frames.
+        a = reference([SYNC], 8192, 8, 2, True)[0]
+        b = reference([PRED], 65536, 1, 4, True)[0]
+        gap = pause(73) + pause(0) * 3
+        self.check([(0, a + gap[:16]), (N + 1, gap[16:32]), (N + 2, gap[32:] + b)],
+                   stamped(SYNC, 0, mapping='fefe', lanes=8, bursts=8),
+                   stamped(PRED, N + 3, mapping='fefe', lanes=8, bursts=1, factor=4, pauses=3, hint=73))
+        # A wrong Pd in the third pause breaks synchronization. The
+        # prediction cannot be used until an independent AU arrives.
+        damaged = bytearray(gap)
+        damaged[2 * 12 + 6] = 16
+        self.check([(0, a + damaged + b + a)],
+                   stamped(SYNC, 0, mapping='fefe', lanes=8, bursts=8),
+                   stamped(SYNC, 2 * N + 3, 1, skipped=len(gap + b), mapping='fefe', lanes=8, bursts=8))
+
     def test_pbr_switch_and_loss(self):
         # The first XLL header starts in AU 1 and is due at AU 3.
         # A pause preserves it, losing AU 2 invalidates it. After that
@@ -163,15 +182,56 @@ class TimedCapture(unittest.TestCase):
         self.check([(0, wire[:4]), (1, wire[4:8196]), (2049, wire[8196:])],
                    *(stamped(au, i * 2048, mapping='hd', clock=44100, frames=2048) for i, au in enumerate(samples)))
 
-    def restart_hd(self, samples, lanes, frames):
-        # Lose the initial declaration of the middle group. A receiver
-        # with stale history could consume the following continuations.
+    def hd_carrier(self, samples, lanes):
         source, dst = self.root / 'groups.dts', self.root / 'groups.iec'
         source.write_bytes(b''.join(samples))
         fmt = 'dts-hd' if lanes == 8 else 'dts-hd-2ch'
         subprocess.run([args.streams, 'pack', fmt, source, dst], check=True, stdout=subprocess.DEVNULL)
         wire = dst.read_bytes()
         dst.unlink()
+        return wire
+
+    def test_mixed_pause_restart_pcm(self):
+        # Both tracks use eight 192 kHz lanes. The first XLL header spans
+        # two AUs. Neither kind of pause should disturb this prefetch.
+        first = standalone(self.root / 'xll-delay.dts', 6)
+        second = standalone(self.root / 'xll-96.dts', 2, 96000)
+        wire = self.hd_carrier(first.samples, 8)
+        fresh = self.hd_carrier(second.samples, 8)
+        frames = 2048
+        period = frames * 16
+        padded = pause(0, 8)
+        packed = pause(73) + pause(41) + pause(0) * 2
+        # The first hint is zero even though later hints are nonzero.
+        prefix = wire[:period] + padded + packed + wire[period:2 * period]
+        before = prefix + padded + packed[:16]
+        after = packed[16:] + wire[2 * period:]
+        split = len(before) // 16
+        units = [stamped(first.samples[0], 0, mapping='hd', frames=frames, lanes=8),
+                 stamped(first.samples[1], frames + 6, mapping='hd', frames=frames, lanes=8, pauses=6)]
+        self.check([(0, before), (split, after)], *units,
+                   stamped(first.samples[2], 2 * frames + 12, mapping='hd', frames=frames, lanes=8, pauses=6))
+
+        # Same bytes, but a clock gap inside the packed group now orphans
+        # the inherited third AU. Only the next declaration can restart.
+        missing = 3
+        resume = 3 * frames + 12 + missing
+        skipped = len(padded + packed) + period
+        units += [stamped(au, resume + i * frames, 1, mapping='hd', frames=frames, lanes=8,
+                          missing=missing if not i else 0, skipped=skipped if not i else 0)
+                  for i, au in enumerate(second.samples)]
+        data, rows = self.check([(0, before), (split + missing, after + fresh)], *units)
+        cut = sum(row['byte_count'] for row in rows if row['segment_index'] == 0)
+        prefix_track = replace(first, samples=first.samples[:2])
+        for name, source, recovered in (('xll-delay', prefix_track, data[:cut]), ('xll-96', second, data[cut:])):
+            meta, pcm = dts_express.run(args.streams, recovered, 'dts-xll')
+            self.assertEqual((meta['sample_rate'], meta['channels']), (source.rate, source.waveforms))
+            self.assertTrue(pcm == xll_master(name, source), f'{name}: wrong XLL ramp after pause or restart')
+
+    def restart_hd(self, samples, lanes, frames):
+        # Lose the initial declaration of the middle group. A receiver
+        # with stale history could consume the following continuations.
+        wire = self.hd_carrier(samples, lanes)
         period = frames * 2 * lanes
         expected = [stamped(au, (2 * seg * len(samples) + i) * frames, seg,
                             mapping='hd', frames=frames, lanes=lanes,

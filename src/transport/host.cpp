@@ -321,8 +321,8 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             continue;
         }
         if (header.pause) {
-            if (std::ranges::any_of(period.subspan(10), [](auto b) { return b != 0; })) {
-                if (!sync) return reject("nonzero DTS pause stuffing", offset);
+            if (!header.valid_pause(period)) {
+                if (!sync) return reject("invalid DTS pause sequence", offset);
                 restart();
                 continue;
             }

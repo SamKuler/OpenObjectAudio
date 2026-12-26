@@ -133,19 +133,20 @@ class TypeIV(unittest.TestCase):
                     self.check(wire, samples, mapping, clock, lanes, [(ticks, count, 2)] * len(samples))
 
     def test_pause_clock(self):
-        # Kodi packs a three-frame train. The first gap hint counts
-        # decoded PCM samples, never the physical frames delivered.
+        # Four 12-byte IEC pauses span the same three eight-lane
+        # carrier frames as one 48-byte Kodi pause.
         samples = pair()
-        for lanes in (2, 8):
+        for lanes, spacing in ((2, 12), (8, 48), (8, 12)):
             period = 2048 * lanes
             for fefe in (False, True):
-                with self.subTest(lanes=lanes, fefe=fefe):
+                with self.subTest(lanes=lanes, spacing=spacing, fefe=fefe):
                     def pause(hint):
-                        return pack('<5H', 0xf872, 0x4e1f, 3, 32, hint).ljust(6 * lanes, b'\0')
+                        return pack('<5H', 0xf872, 0x4e1f, 3, 32, hint).ljust(spacing, b'\0')
 
                     first, second = (reference([au], period, 4, 2, fefe)[0] for au in samples)
-                    gap = pause(1104) + pause(0) * 1279
-                    capture = first + gap + second + pause(7)
+                    count = 6 * lanes // spacing
+                    gap = pause(1104) + pause(0) * (1280 * count - 1)
+                    capture = first + gap + second + pause(7) + pause(0) * (count - 1)
                     coded, (a, b, tail) = self.receive(capture)
                     self.assertEqual(coded, b''.join(samples))
                     self.assertEqual((a['pause_carrier_frames'], a['first_gap_samples']), (0, 0))
