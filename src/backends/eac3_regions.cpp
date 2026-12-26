@@ -495,21 +495,13 @@ ParseStatus AudioSyntax::block_header(unsigned i) noexcept {
 
 ParseStatus NativePcm::read(std::span<const std::uint8_t> normalized, const Header& header,
                             Regions& out, bool consistent_noise) noexcept {
-    // §§4.3.4–5, E.1.2.5–6. The final 18 bits always carry auxdatae,
-    // crcrsv and crc2. A declared 14-bit length excludes any leading stuffing.
-    const auto size = normalized.size();
-    const unsigned footer = (unsigned{normalized[size - 4]} << 8) | normalized[size - 3];
-    const bool auxiliary = footer & 2;
-    const unsigned length = auxiliary ? footer >> 2 : 0;
-    const std::size_t limit = size * 8 - (auxiliary ? 32 : 18);
-    if (length > limit) return ParseStatus::invalid;
-    const auto start = limit - length;
+    const auto aux = auxiliary_data(normalized, header);
     BitReader reader(normalized);
-    if (!reader.limit(start) || !reader.skip(header.bsi_end)) return ParseStatus::invalid;
+    if (!aux || !reader.limit(aux->start_bit) || !reader.skip(header.bsi_end)) return ParseStatus::invalid;
     Regions result;
     AudioSyntax syntax(reader, header, result);
     if (header.is_eac3) {
-        const auto status = syntax.audio_frame(size / 2);
+        const auto status = syntax.audio_frame(normalized.size() / 2);
         if (status != ParseStatus::ok) return status;
     }
     if (consistent_noise) noise_.seed(normalized);
@@ -521,7 +513,7 @@ ParseStatus NativePcm::read(std::span<const std::uint8_t> normalized, const Head
         if (status != ParseStatus::ok) return status;
     }
     result.audio_end = syntax.bits.position();
-    if (length) result.fields[result.count++] = {-1, start, length};
+    if (aux->bit_count) result.fields[result.count++] = {-1, aux->start_bit, aux->bit_count};
     out = result;
     return ParseStatus::ok;
 }

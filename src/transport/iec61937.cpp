@@ -6,6 +6,8 @@
 
 #include <ooa/dts_probe.hpp>
 #include <ooa/eac3_access_unit.hpp>
+#include <ooa/emdf.hpp>
+#include <ooa/oamd.hpp>
 
 #include <algorithm>
 #include <array>
@@ -17,14 +19,54 @@ namespace {
 
 // TS 102 366 E.2.8.2. Dependent locations replace matching primary channels
 // and add the others. Only report a single, stable programme for the AU.
-unsigned programme_channels(std::uint16_t primary, const std::array<std::uint16_t, 8>& dependents) {
+std::uint16_t programme_map(std::uint16_t primary, const std::array<std::uint16_t, 8>& dependents) {
     std::uint16_t dependent_map{};
     for (const auto map : dependents) {
         if (dependent_map & map) return 0;
         dependent_map |= map;
     }
-    const auto count = eac3::mapped_channel_count(primary | dependent_map);
-    return count <= 16 ? count : 0;
+    const auto map = static_cast<std::uint16_t>(primary | dependent_map);
+    return eac3::mapped_channel_count(map) <= 16 ? map : 0;
+}
+
+// TS 103 420 §8. Use only the owner's length-delimited auxiliary field.
+// Locating skip fields requires the audio block parser. Never scan the
+// compressed audio for EMDF signatures or infer JOC from addbsi alone.
+bool joc_auxiliary(std::span<const std::uint8_t> owner, const eac3::Header& header, unsigned map) {
+    const auto aux = eac3::auxiliary_data(owner, header);
+    if (!aux || !aux->bit_count) return false;
+    const auto emdf = parse_emdf(owner, aux->start_bit, aux->bit_count);
+    if (emdf.error != EmdfError::none || emdf.consumed_bits != aux->bit_count) return false;
+    const EmdfPayload *oamd{}, *joc{};
+    for (const auto& payload : emdf.container.payloads) {
+        if (payload.id != 11 && payload.id != 14) continue;
+        auto& selected = payload.id == 11 ? oamd : joc;
+        if (selected) return false;
+        selected = &payload;
+    }
+    if (!oamd || !joc || !joc->config.group_id || joc->config.group_id != oamd->config.group_id)
+        return false;
+
+    // Tables 47–48. The JOC header names five full-band inputs, or
+    // seven with the rear pair or the front height pair. LFE bypasses it.
+    constexpr unsigned expected[]{0xf800, 0xfa00, 0xf810, 0xf800, 0xf810};
+    auto bits = BitReader::from_range(joc->data);
+    std::uint64_t config{}, rows_minus_one{}, extension{};
+    if (!bits->read(3, config) || config >= std::size(expected) || expected[config] != (map & ~1u) ||
+        !bits->read(6, rows_minus_one) || rows_minus_one >= 16 || !bits->read(3, extension) || extension ||
+        bits->remaining_bits() < 18 + rows_minus_one + 1) return false;
+    const auto metadata = OamdDecoder{}.decode(oamd->data);
+    const auto& slots = metadata.frame.program.slots;
+    if (metadata.error != OamdError::none || slots.size() != header.type_a_complexity ||
+        slots.size() != rows_minus_one + 1 + (map & 1)) return false;
+    unsigned lfe{};
+    for (const auto& slot : slots) {
+        if (const auto* bed = std::get_if<OamdBedSlot>(&slot)) {
+            if (bed->speaker == OamdSpeaker::lfe2) return false;
+            if (bed->speaker == OamdSpeaker::lfe) ++lfe;
+        }
+    }
+    return lfe == (map & 1);
 }
 
 std::string_view access_unit_error(Eac3Error error) {
@@ -59,6 +101,11 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
     std::uint16_t primary{};
     std::array<std::uint16_t, 8> dependents{};
     bool known_layout = au.info.independent_substreams == 1;
+    bool dual_mono{};
+    bool type_a = known_layout && au.info.time_groups == 1 &&
+                  au.info.programmes[0].stream_type == Eac3StreamType::independent;
+    std::span<const std::uint8_t> owner;
+    eac3::Header bsi;
     while (reader.position() < access_unit.size()) {
         const auto parsed = reader.next();
         const auto& header = parsed.frame.header;
@@ -79,9 +126,14 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
                                                    pc, static_cast<std::uint16_t>(frame.size() * 8)),
                     header.sample_rate_hz, header.channel_count(), header.audio_blocks};
         }
-        eac3::Header bsi;
         if (!eac3::parse_header(frame, bsi))
             return {"invalid E-AC-3 bitstream information", offset};
+        if (reader.position() == access_unit.size()) {
+            owner = frame;
+            type_a = type_a && bsi.type_a_complexity && bsi.type_a_complexity <= 16 && eac3::valid_crc(frame);
+        } else {
+            type_a = type_a && !bsi.eac3_extension_type_a && eac3::valid_crc(frame);
+        }
         if (header.stream_type == Eac3StreamType::dependent) {
             auto& map = dependents[header.substream_id];
             if ((map && map != bsi.channel_map) ||
@@ -92,7 +144,8 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
         }
         if (header.substream_id != 0) continue;
         primary = bsi.channel_map;
-        if (bsi.acmod == 0 && au.info.dependent_substreams) known_layout = false;
+        dual_mono = bsi.acmod == 0;
+        if (dual_mono && au.info.dependent_substreams) known_layout = false;
         if (blocks && blocks != header.audio_blocks)
             return {"varying E-AC-3 syncframe block count", offset};
         blocks = header.audio_blocks;
@@ -106,9 +159,11 @@ Iec61937Result pack_iec61937_ac3(std::span<const std::uint8_t> access_unit) {
     }
     if (!normalized.empty()) access_unit = normalized;
     const auto pc = static_cast<std::uint16_t>(21 | (bsmod.value_or(0) << 8));
+    const auto map = known_layout ? programme_map(primary, dependents) : std::uint16_t{};
     return {{}, 0, detail::pack_iec61937_be(access_unit, au.info.sample_rate_hz * 4, 2,
                                            enhanced_frames, pc, static_cast<std::uint16_t>(access_unit.size())),
-            au.info.sample_rate_hz, known_layout ? programme_channels(primary, dependents) : 0, blocks};
+            au.info.sample_rate_hz, static_cast<unsigned>(eac3::mapped_channel_count(map)), blocks,
+            type_a, type_a && map && joc_auxiliary(owner, bsi, map), dual_mono ? std::uint16_t{} : map};
 }
 
 namespace {

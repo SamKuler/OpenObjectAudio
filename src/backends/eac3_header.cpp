@@ -145,10 +145,26 @@ bool parse_header(std::span<const std::uint8_t> normalized, Header& out) noexcep
         const unsigned first = bits.read(8);
         out.addbsi_bytes = extra + 1;
         out.eac3_extension_type_a = out.is_eac3 && (first & 1);
-        bits.skip(extra * 8);
+        if (extra) {
+            const auto second = bits.read(8);
+            if (out.is_eac3 && first == 1) out.type_a_complexity = second;
+            bits.skip((extra - 1) * 8);
+        }
     }
     out.bsi_end = bits.position();
     return bits.ok();
+}
+
+std::optional<BitRange> auxiliary_data(std::span<const std::uint8_t> normalized, const Header& header) noexcept {
+    // TS 102 366 §§4.3.4–5, E.1.2.5–6. The final 18 bits carry auxdatae,
+    // crcrsv and crc2. The optional 14-bit length excludes leading stuffing.
+    const auto size = normalized.size();
+    const unsigned footer = (unsigned{normalized[size - 4]} << 8) | normalized[size - 3];
+    const bool auxiliary = footer & 2;
+    const unsigned length = auxiliary ? footer >> 2 : 0;
+    const auto limit = size * 8 - (auxiliary ? 32 : 18);
+    if (length > limit || limit - length < header.bsi_end) return std::nullopt;
+    return BitRange{normalized, limit - length, length};
 }
 
 bool valid_crc(std::span<const std::uint8_t> normalized) noexcept {

@@ -25,13 +25,18 @@ namespace {
 enum class State { open, finished, failed };
 static_assert(std::atomic<State>::is_always_lock_free && std::atomic<std::uint32_t>::is_always_lock_free);
 
+struct Programme {
+    std::uint32_t rate{}, channels{}, flags{};
+    std::uint16_t eac3_channel_map{};
+};
+
 // One extra slot distinguishes full from empty. The producer moves complete
 // periods into free slots and reclaims their buffers on reuse. The consumer
 // never destroys a vector, even when a read crosses a period boundary.
 class OutputQueue {
     struct Period {
         ooa::Iec61937Burst burst;
-        std::uint32_t source_rate_hz{}, source_channels{};
+        Programme source;
     };
     std::vector<Period> slots_;
     std::atomic<std::uint32_t> write_{}, read_{};
@@ -57,23 +62,25 @@ public:
         return periods < distance;
     }
 
-    void publish(std::span<ooa::Iec61937Burst> bursts, std::uint32_t rate, std::uint32_t channels) noexcept {
+    void publish(std::span<ooa::Iec61937Burst> bursts, Programme source) noexcept {
         auto pos = write_.load(std::memory_order_relaxed);
         for (auto& burst : bursts) {
-            slots_[pos] = {std::move(burst), rate, channels};
+            slots_[pos] = {std::move(burst), source};
             pos = next(pos);
         }
         write_.store(pos, std::memory_order_release);
     }
 
-    ooa_transport_status peek(bool finished, ooa_transport_period& out) const noexcept {
+    ooa_transport_status peek(bool finished, ooa_transport_period_info& out) const noexcept {
         const auto pos = read_.load(std::memory_order_relaxed);
         if (pos == write_.load(std::memory_order_acquire))
             return finished ? OOA_TRANSPORT_END : OOA_TRANSPORT_NEED_INPUT;
         const auto& period = slots_[pos];
         const auto& b = period.burst;
-        out = {frames_, b.carrier_rate_hz, period.source_rate_hz, period.source_channels,
-               b.carrier_channels, b.carrier_frames, b.pc, b.pd};
+        out.period = {frames_, b.carrier_rate_hz, period.source.rate, period.source.channels,
+                      b.carrier_channels, b.carrier_frames, b.pc, b.pd};
+        out.flags = period.source.flags;
+        out.eac3_channel_map = period.source.eac3_channel_map;
         return OOA_TRANSPORT_OK;
     }
 
@@ -464,12 +471,12 @@ ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
             return OOA_TRANSPORT_REJECTED;
         };
         h.bursts.clear();
-        std::uint32_t source_rate{}, source_channels{};
+        Programme source;
         if (h.mat) {
             auto result = au.empty() ? h.mat->finish() : h.mat->push(au);
             if (!result.error.empty()) return reject(result.error, result.byte_offset);
             h.bursts = std::move(result.bursts);
-            source_rate = h.mat->source_rate();
+            source.rate = h.mat->source_rate();
         } else if (h.uhd) {
             auto& uhd = *h.uhd;
             if (au.empty()) {
@@ -482,7 +489,7 @@ ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
                     return reject("trailing data after DTS-UHD access unit", h.offset + frame.consumed_bytes);
                 const auto error = uhd.sequence.pack(frame, au, h.bursts);
                 if (!error.empty()) return reject(error, h.offset);
-                source_rate = frame.sample_rate;
+                source.rate = frame.sample_rate;
             }
         } else if (h.compatible) {
             if (au.empty()) {
@@ -490,8 +497,8 @@ ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
             } else {
                 auto result = h.compatible->push(au);
                 if (!result.error.empty()) return reject(result.error, h.offset + result.byte_offset);
-                source_rate = result.source_rate_hz;
-                source_channels = result.source_channels;
+                source.rate = result.source_rate_hz;
+                source.channels = result.source_channels;
                 if (!h.compatible->span.pending()) h.bursts.push_back(std::move(result.burst));
             }
         } else if (!au.empty()) {
@@ -501,8 +508,11 @@ ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
             if (h.ac3_blocks && h.ac3_blocks != result.blocks_per_syncframe)
                 return reject("E-AC-3 syncframe block count changed", h.offset);
             h.ac3_blocks = result.blocks_per_syncframe;
-            source_rate = result.source_rate_hz;
-            source_channels = result.source_channels;
+            source.rate = result.source_rate_hz;
+            source.channels = result.source_channels;
+            source.eac3_channel_map = result.eac3_channel_map;
+            if (result.eac3_type_a) source.flags |= OOA_TRANSPORT_EAC3_TYPE_A;
+            if (result.eac3_joc_aux) source.flags |= OOA_TRANSPORT_EAC3_JOC_AUX;
             h.bursts.push_back(std::move(result.burst));
         }
         for (const auto& burst : h.bursts) {
@@ -514,7 +524,7 @@ ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
                 burst.carrier_rate_hz, burst.carrier_channels, burst.carrier_frames, burst.pc, burst.pd};
         }
         h.offset += au.size();
-        if (h.output && !h.bursts.empty()) h.output->publish(h.bursts, source_rate, source_channels);
+        if (h.output && !h.bursts.empty()) h.output->publish(h.bursts, source);
         if (au.empty()) h.state.store(State::finished, std::memory_order_release);
         return OOA_TRANSPORT_OK;
     } catch (const std::bad_alloc&) {
@@ -592,13 +602,21 @@ ooa_transport_status OOA_TRANSPORT_CALL read_output(ooa_transport* handle, std::
     return handle->output->read(dst, capacity, state == State::finished, *out);
 }
 
-ooa_transport_status OOA_TRANSPORT_CALL peek_output(ooa_transport* handle, ooa_transport_period* out) noexcept {
+ooa_transport_status OOA_TRANSPORT_CALL peek_output_info(ooa_transport* handle, ooa_transport_period_info* out) noexcept {
     if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
     *out = {};
     if (!handle) return OOA_TRANSPORT_INVALID_ARGUMENT;
     const auto state = handle->state.load(std::memory_order_acquire);
     if (!handle->output || state == State::failed) return OOA_TRANSPORT_INVALID_STATE;
     return handle->output->peek(state == State::finished, *out);
+}
+
+ooa_transport_status OOA_TRANSPORT_CALL peek_output(ooa_transport* handle, ooa_transport_period* out) noexcept {
+    if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    ooa_transport_period_info info{};
+    const auto status = peek_output_info(handle, &info);
+    *out = info.period;
+    return status;
 }
 
 ooa_transport_status OOA_TRANSPORT_CALL create_dts_receiver(ooa_transport_receiver** out) noexcept {
@@ -681,7 +699,9 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
     constexpr std::uint32_t v1_5 = offsetof(ooa_transport_api_v1, create_dts_receiver);
     constexpr std::uint32_t v1_6 = offsetof(ooa_transport_api_v1, receive_dts_sync);
     constexpr std::uint32_t v1_7 = offsetof(ooa_transport_api_v1, receive_dts_timed);
-    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, v1_4, v1_5, v1_6, v1_7, sizeof(ooa_transport_api_v1)};
+    constexpr std::uint32_t v1_8 = offsetof(ooa_transport_api_v1, peek_output_info);
+    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, v1_4, v1_5, v1_6, v1_7, v1_8,
+                                    sizeof(ooa_transport_api_v1)};
     static_assert(std::size(sizes) == OOA_TRANSPORT_ABI_MINOR + 1);
     if (major != OOA_TRANSPORT_ABI_MAJOR || minor > OOA_TRANSPORT_ABI_MINOR || size < sizes[minor])
         return OOA_TRANSPORT_ABI_MISMATCH;
@@ -692,7 +712,7 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
                                    prepare_output, read_output, create_dts_uhd<false>, push_sequence,
                                    create_dts_compatible, create_dts_uhd<true>, peek_output,
                                    create_dts_receiver, receive_dts, reset_receiver, destroy_receiver,
-                                   receive_dts_sync, receive_dts_timed};
+                                   receive_dts_sync, receive_dts_timed, peek_output_info};
     std::memcpy(out, &api, api.written_size);
     return OOA_TRANSPORT_OK;
 }

@@ -23,6 +23,8 @@ using StartWithSubformat = Output::Status (Output::*)(const wchar_t*, ooa_transp
                                                      Output::Settings, Output::Subformat);
 static_assert(std::is_same_v<decltype(&Output::start), Start>);
 static_assert(std::is_same_v<decltype(&Output::start_with_subformat), StartWithSubformat>);
+static_assert(std::is_same_v<decltype(&Output::resume_programme), Start>);
+static_assert(std::is_same_v<decltype(&Output::resume_programme_with_subformat), StartWithSubformat>);
 
 constexpr Output::Settings mono{48000, 4};
 constexpr Output::Settings stereo{48000, 3};
@@ -415,6 +417,189 @@ void truehd_subformats() {
     CHECK(device.opens == opens);
     ooa_transport_period first{};
     CHECK(ddp.api.peek_output(ddp.queue, &first) == OOA_TRANSPORT_OK && !first.first_carrier_frame);
+}
+
+void ddplus_programmes() {
+    using enum Output::Subformat;
+    using eac3_fixture::five_channel_frame;
+    constexpr Output::Settings settings{48000, 0x37};
+    constexpr auto pair = OOA_TRANSPORT_EAC3_TYPE_A | OOA_TRANSPORT_EAC3_JOC_AUX;
+    // Identical carrier, Pc/Pd, rate and 5.0 layout across both changes.
+    // The first AU lacks the declaration, the last lacks the payloads.
+    Source source;
+    source.push(five_channel_frame(false, true));
+    for (unsigned sequence = 1; sequence <= 3; ++sequence) {
+        auto au = five_channel_frame(true, true, sequence);
+        if (sequence == 2)
+            for (std::size_t i = 0; i < au.size(); i += 2) std::swap(au[i], au[i + 1]);
+        source.push(au);
+    }
+    source.push(five_channel_frame(true, false));
+    source.finish();
+    const auto head = [&](unsigned index, unsigned flags) {
+        ooa_transport_period_info info{};
+        CHECK(source.api.peek_output_info(source.queue, &info) == OOA_TRANSPORT_OK);
+        CHECK(info.period.first_carrier_frame == 6144 * index && info.period.source_channels == 5);
+        CHECK(info.flags == flags && info.period.pc == 21 && info.period.pd == 128);
+    };
+    struct Route : Endpoint {
+        int start_error{};
+        int start() { return start_error ? start_error : Endpoint::start(); }
+    } device;
+    Session session(device);
+    device.frames = 6144;
+    CHECK(session.start(L"id", source.queue, settings, ddplus_atmos).state == State::unsupported_format);
+    CHECK(!device.opens);
+    head(0, 0);
+    CHECK(session.start(L"id", source.queue, settings, ddplus).state == State::running);
+    auto s = session.pump(1000);
+    CHECK(s.state == State::discontinuity && !s.trailing_frames && s.submitted_frames == 6144);
+    CHECK(s.clock_position == 6144 * 3 && ooa::iec::word(device.descriptor, 24) == 0x0a);
+    Bytes joined = device.received;
+    head(1, pair);
+
+    CHECK(session.resume_programme(L"id", source.queue, settings, ddplus).state == State::unsupported_format);
+    CHECK(session.probe(L"id", source.queue, settings, ddplus_atmos).result == Output::Probe::Result::supported);
+    const auto expected = device.descriptor;
+    CHECK(ooa::iec::word(expected, 24) == 0x10a && ooa::iec::word(expected, 28) == 0x0cea);
+    CHECK(ooa::iec::word(expected, 20) == 0x37 && ooa::iec::word(expected, 44) == 5);
+    const auto resume = [&] { return session.resume_programme(L"new", source.queue, settings, ddplus_atmos); };
+    device.open_error = Endpoint::unsupported;
+    CHECK(resume().state == State::unsupported_format);
+    device.open_error = 0;
+    device.get_error = Endpoint::disconnected;
+    CHECK(resume().state == State::interrupted);
+    head(1, pair);
+
+    // Lose Start after preloading all three JOC periods. The live head
+    // now belongs to ordinary DD+. A smaller retry must keep the JOC GUID.
+    device.get_error = 0;
+    device.frames = 18432;
+    device.start_error = Endpoint::disconnected;
+    s = resume();
+    CHECK(s.state == State::interrupted && session.can_retry_start() && s.submitted_frames == 18432);
+    head(4, OOA_TRANSPORT_EAC3_TYPE_A);
+    device.start_error = 0;
+    device.frames = 4608;
+    s = session.retry_start(L"replacement", source.queue);
+    CHECK(s.state == State::running && device.descriptor == expected);
+    while (s.state == State::running) s = session.pump(1000);
+    CHECK(s.state == State::discontinuity && !s.trailing_frames && s.submitted_frames == 18432);
+    CHECK(s.clock_position == 18432 * 3 && s.clock_frequency == 192000 * 3);
+    joined.insert(joined.end(), device.received.begin(), device.received.end());
+    head(4, OOA_TRANSPORT_EAC3_TYPE_A);
+    const auto opens = device.opens;
+    CHECK(resume().state == State::unsupported_format && device.opens == opens);
+    device.frames = 2048;
+    s = session.resume_programme(L"plain", source.queue, settings);
+    while (s.state == State::running) s = session.pump(1000);
+    CHECK(s.state == State::drained && s.submitted_frames == 6144 && s.clock_position == 6144 * 3);
+    CHECK(ooa::iec::word(device.descriptor, 24) == 0x0a);
+    joined.insert(joined.end(), device.received.begin(), device.received.end());
+    CHECK(joined.size() == 122880 && joined == source.wire);
+
+    // Standard DD+ remains a continuous stream regardless of declarations.
+    Source ordinary;
+    ordinary.push(five_channel_frame(false, false));
+    ordinary.push(five_channel_frame(true, true));
+    ordinary.push(five_channel_frame(true, false));
+    deliver(ordinary, settings, 4608);
+}
+
+void ddplus_boundaries() {
+    using enum Output::Subformat;
+    using eac3_fixture::five_channel_frame;
+    for (unsigned buffer : {4096u, 8192u}) {
+        Source source;
+        source.push(five_channel_frame(true, true, 1, 1));
+        source.push(five_channel_frame(false, false, 1, 1));
+        source.finish();
+        Endpoint device;
+        Session session(device);
+        device.frames = buffer;
+        constexpr Output::Settings settings{44100, 0x37};
+        auto s = session.start(L"id", source.queue, settings, ddplus_atmos);
+        if (s.state == State::running) s = session.pump(1000);
+        CHECK(s.state == State::discontinuity && s.carrier_rate_hz == 176400);
+        CHECK(s.submitted_frames + s.trailing_frames == 6144 && s.clock_position == s.submitted_frames * 3);
+        ooa_transport_period_info next{};
+        CHECK(source.api.peek_output_info(source.queue, &next) == OOA_TRANSPORT_OK);
+        CHECK(next.period.first_carrier_frame == 6144 && !next.flags);
+        if (buffer == 4096) {
+            CHECK(!session.can_retry_start() && s.trailing_frames == 2048);
+            CHECK(session.resume_programme(L"id", source.queue, settings).state == State::invalid_source);
+        } else {
+            CHECK(session.can_retry_start() && !s.submitted_frames && !device.starts);
+            device.frames = 2048;
+            s = session.retry_start(L"replacement", source.queue);
+            CHECK(s.state == State::running && ooa::iec::word(device.descriptor, 24) == 0x10a);
+            while (s.state == State::running) s = session.pump(1000);
+            CHECK(s.state == State::discontinuity && !s.trailing_frames && s.submitted_frames == 6144);
+        }
+        CHECK(device.received.size() == 4 * s.submitted_frames);
+        CHECK(std::equal(device.received.begin(), device.received.end(), source.wire.begin()));
+    }
+}
+
+void ddplus_speaker_changes() {
+    using enum Output::Subformat;
+    using eac3_fixture::seven_channel_frame;
+    constexpr Output::Settings rear{48000, 0x637}, height{48000, 0x5037}, height_side{48000, 0x5607};
+    for (const auto format : {ddplus, ddplus_atmos}) {
+        const bool paired = format == ddplus_atmos;
+        for (unsigned frames : {6144u, 12288u}) {
+            Source source;
+            source.push(seven_channel_frame(false, paired, 1));
+            source.push(seven_channel_frame(true, paired, 2));
+            source.finish();
+            const auto head = [&](unsigned position, unsigned locations) {
+                ooa_transport_period_info info{};
+                CHECK(source.api.peek_output_info(source.queue, &info) == OOA_TRANSPORT_OK);
+                CHECK(info.period.first_carrier_frame == position && info.eac3_channel_map == locations);
+                CHECK(info.period.source_channels == 7 && info.period.pd == 256 && info.flags == (paired ? 3u : 0u));
+            };
+            Endpoint device;
+            device.frames = frames;
+            Session session(device);
+            CHECK(session.probe(L"id", source.queue, height, format).result == Output::Probe::Result::invalid_request);
+            CHECK(session.start(L"id", source.queue, height, format).state == State::unsupported_format);
+            CHECK(!device.opens);
+            head(0, 0xfa00);
+            auto s = session.start(L"id", source.queue, rear, format);
+            if (frames > 6144) {
+                // Prefill stops before the new layout. The saved packet
+                // still has rear channels when the live head has heights.
+                CHECK(s.state == State::discontinuity && s.trailing_frames == 6144 && !s.submitted_frames);
+                CHECK(session.can_retry_start() && device.received.empty());
+                head(6144, 0xf810);
+                device.frames = 3072;
+                s = session.retry_start(L"new", source.queue);
+            }
+            CHECK(s.state == State::running && ooa::iec::word(device.descriptor, 20) == rear.speaker_mask);
+            while (s.state == State::running) s = session.pump(1000);
+            CHECK(s.state == State::discontinuity && !s.trailing_frames && s.submitted_frames == 6144);
+            CHECK(s.clock_position == 6144 * 3);
+            Bytes joined = device.received;
+            CHECK(session.resume_programme(L"id", source.queue, rear, format).state == State::unsupported_format);
+            head(6144, 0xf810);
+            const auto next = frames > 6144 ? height_side : height;
+            s = session.resume_programme(L"id", source.queue, next, format);
+            CHECK(s.state == State::running && ooa::iec::word(device.descriptor, 20) == next.speaker_mask);
+            while (s.state == State::running) s = session.pump(1000);
+            CHECK(s.state == State::drained && s.submitted_frames == 6144 && s.clock_position == 6144 * 3);
+            joined.insert(joined.end(), device.received.begin(), device.received.end());
+            CHECK(joined == source.wire);
+        }
+
+        // The two surround positions must use the same convention.
+        Source five;
+        five.push(eac3_fixture::five_channel_frame(paired, paired));
+        Endpoint device;
+        Session session(device);
+        CHECK(session.start(L"id", five.queue, {48000, 0x417}, format).state == State::unsupported_format);
+        CHECK(session.start(L"id", five.queue, {48000, 0x607}, format).state == State::running);
+        CHECK(session.stop().state == State::stopped);
+    }
 }
 
 void negotiation_and_restart() {
@@ -1298,6 +1483,9 @@ int main() {
     carriers();
     probe_formats();
     truehd_subformats();
+    ddplus_programmes();
+    ddplus_boundaries();
+    ddplus_speaker_changes();
     negotiation_and_restart();
     first_buffer_loss();
     prefill_retry();

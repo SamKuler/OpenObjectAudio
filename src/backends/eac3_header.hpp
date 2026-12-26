@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/bit_reader.hpp>
 #include <ooa/eac3_access_unit.hpp>
 
 #include <array>
@@ -29,6 +30,7 @@ struct Header {
     bool conversion_sync{}; // convsync (type 0) or blkid (type 2), implicit for six blocks.
     unsigned addbsi_bytes{};
     bool eac3_extension_type_a{};
+    unsigned type_a_complexity{}; // TS 103 420 §8.3 prefix 0x01 followed by the index.
     std::size_t bsi_end{}; // First bit of audfrm (E-AC-3) or audblk (AC-3), from syncword.
     int parser_detail{};
 };
@@ -40,6 +42,10 @@ struct Header {
 
 // One complete big-endian syncframe. On failure only parser_detail is meaningful.
 [[nodiscard]] bool parse_header(std::span<const std::uint8_t> normalized, Header& out) noexcept;
+// The declared auxiliary range of a parsed syncframe. A zero-length
+// range still marks the upper bound of the audio syntax.
+[[nodiscard]] std::optional<BitRange> auxiliary_data(std::span<const std::uint8_t> normalized,
+                                                     const Header& header) noexcept;
 // Check the original syncframe in standard byte order.
 [[nodiscard]] bool valid_crc(std::span<const std::uint8_t> normalized) noexcept;
 

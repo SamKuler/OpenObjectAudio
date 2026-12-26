@@ -57,7 +57,7 @@ build/ooa hdmi --edid display.bin room.iec
 
 格式子类型覆盖 AC-3、DTS Core、E-AC-3、DTS-HD 和 TrueHD。对象扩展随载波保留。32 kHz 的 E-AC-3 对应 128 kHz 载波，允许离线封装，生成 HDMI 描述符时拒绝。X96 可请求 Core 时钟或其两倍。DTS-HD 的 [HBR 描述符](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/subformat-guids-for-compressed-audio-formats)仅为八通道 176.4 或 192 kHz 载波生成。双通道 Type IV 和 128 kHz 载波限离线检查。节目采样率须使每个周期对应整数个样本，候选值限于 [ETSI TS 102 114 表 7-9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=106)，实际呈现由宿主选择。
 
-E-AC-3 输入可在 `--wasapi-format` 和 Windows `--check` 末尾加 `--eac3-atmos`，单独查询 DD+ Atmos 描述符。此选项只改变请求的子类型，WASAPI 输出适配器沿用默认 DD+。详见 [DD+ Atmos 与 MAT 子类型查询](wasapi.md#dd-atmos-与-mat-子类型查询)。
+E-AC-3 输入可在 `--wasapi-format` 和 Windows `--check` 末尾加 `--eac3-atmos`，单独查询 DD+ Atmos 描述符。此选项只改变查询请求的子类型。WASAPI 输出适配器默认使用普通 DD+，也可根据传输 ABI 1.9 的队首声明[显式选择 DD+ Atmos 播放](wasapi.md#选择-dd-播放描述符)。
 
 TrueHD 输入的 `--wasapi-format` 和 Windows `--check` 接受末尾参数 `--mat-version 1.0|2.0|2.1`。默认 1.0，节目掩码最多八个声道。按[微软的 TrueHD 示例](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions#dolby-truehd-mat)，三个独立的 WASAPI 子类型 GUID 的首字段分别为 `0000000c`、`0000010c` 和 `0000030c`。每个版本需单独查询。示例为 96 kHz 7.1 节目生成候选描述符。
 

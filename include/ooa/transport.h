@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 8u
+#define OOA_TRANSPORT_ABI_MINOR 9u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -102,6 +102,24 @@ typedef struct {
     uint32_t carrier_rate_hz, source_rate_hz, source_channels;
     uint16_t carrier_channels, carrier_frames, pc, pd;
 } ooa_transport_period;
+
+/* ABI 1.9. Evidence from this period only. Zero means unestablished.
+   Neither flag verifies JOC coefficients, rendering or sink support. */
+enum {
+    /* Single six-block E-AC-3 programme, valid syncframe CRCs. Only
+       the metadata owner declares Type A (0x01, complexity 1..16). */
+    OOA_TRANSPORT_EAC3_TYPE_A = 1u,
+    /* Also has one auxiliary EMDF container with grouped OAMD/JOC,
+       matching JOC downmix, declared rows, OAMD slots and LFE. */
+    OOA_TRANSPORT_EAC3_JOC_AUX = 2u
+};
+typedef struct {
+    ooa_transport_period period;
+    uint32_t flags;
+    /* Effective E-AC-3 programme locations, TS 102 366 Table E.1.4.
+       Zero for other formats, dual mono or an ambiguous presentation. */
+    uint16_t eac3_channel_map;
+} ooa_transport_period_info;
 
 /* ABI 1.6. Serial worker-thread receiver for little-endian IEC 61937
    DTS Type IV periods. Both multi-burst mappings are experimental. */
@@ -246,6 +264,11 @@ typedef struct {
        first END includes trailing discarded bytes and missing frames. */
     ooa_transport_status(OOA_TRANSPORT_CALL* receive_dts_timed)(ooa_transport_receiver*, const uint8_t* data,
         const ooa_transport_delivery* block, ooa_transport_timed_unit* out);
+
+    /* ABI 1.9. Same queue, cursor and thread rules as peek_output.
+       Copies the period and its flags together. A partial read updates
+       only the cursor within the period. On failure or empty, out is zero. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* peek_output_info)(ooa_transport*, ooa_transport_period_info* out);
 } ooa_transport_api_v1;
 
 /* Returns the largest complete table fitting table_size (at least the

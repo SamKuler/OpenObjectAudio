@@ -1,6 +1,6 @@
 # IEC 61937 封装与分帧交付
 
-`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.8 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
+`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.9 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
 
 发送时，宿主从媒体容器提取完整 AU 并选择输出路径。接收时，[DTS Type IV 接口](#接收-dts-type-iv)从载波中还原完整 AU。两端的压缩数据处理都在工作线程上运行，允许分配内存。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
 
@@ -56,7 +56,7 @@ cmake --install build --config Release --component stream-tools --prefix /path/t
 
 `source_channels` 按单个节目的声道位置并集计数。附属子流替换同一位置，补充新的位置。多节目、附属子流之间争用位置、同一附属子流切换映射、双单声道组合有歧义或结果超过 16 路时，声道数为零，表示未知。[HDMI 格式检查](formats/hdmi.md)按已知字段核对设备描述符。声道数与 JOC 对象数分别计算。
 
-封装器核对每帧 BSI 的边界、声道位图及转换帧的长度码。[通用附加信息](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=37)可占 1 至 64 字节，载波原样传递。[Type A 的复杂度字节](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=68)由原生解码器检查。
+封装器核对每帧 BSI 的边界、声道位图及转换帧的长度码。[通用附加信息](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=37)可占 1 至 64 字节，载波原样传递。[Type A 的复杂度字节](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=68)用于[队首声明](#e-ac-3-队首声明)。证据不足时仍可封装为普通 E-AC-3。
 
 ## 提取兼容 Core
 
@@ -246,7 +246,7 @@ build/ooa unpack dts-iv capture.iec recovered.dts --clock capture.txt > segments
 
 ## 调用和生命周期
 
-1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列读取时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`，1.5 依次追加 `create_dts_uhd_fefe` 和 `peek_output`，1.6 追加四个接收函数，1.7 追加 `receive_dts_sync`，1.8 追加 `receive_dts_timed`。协商失败时输出表保持原值。
+1. 将主版本、最低次版本、函数表容量和地址传入 `ooa_transport_get_api`。库写入容量允许的最高完整版本，`abi_minor` 与 `written_size` 描述实际写入的表。原有 1.0 宿主仍收到截至 `destroy` 的 1.0 表。使用队列读取时最低次版本为 1，使用新增的 DTS-HD 时钟、独立 ExSS 或双通道载波时为 2。1.2 与 1.1 共用相同的函数表布局。1.3 在表尾追加 `create_dts_uhd` 和 `push_sequence`，1.4 追加 `create_dts_compatible`，1.5 依次追加 `create_dts_uhd_fefe` 和 `peek_output`，1.6 追加四个接收函数，1.7 追加 `receive_dts_sync`，1.8 追加 `receive_dts_timed`，1.9 追加 `peek_output_info`。协商失败时输出表保持原值。
 2. 用对应的构造函数创建句柄。一个工作线程依次调用 `push` 和 `finish`。成功的 `push` 消费整个 AU。AC-3、E-AC-3、独立 DTS Core 和 DTS-HD Type IV 每次返回一个周期。提取兼容 Core 时每次返回零或一个周期，TrueHD MAT 每次返回零到两个周期。返回零个周期时继续提交下一个 AU。DTS-UHD 通过 `push_sequence` 提交，其他格式也可使用此函数。
 3. 按顺序消费 `bursts[0 .. burst_count)`。宿主持有结果结构，`bytes` 和 `error` 指向库内存，借用至同一句柄下一次 `push`、`push_sequence`、`finish`、`reset` 或 `destroy`。跨调用保存或异步交付前复制所需内容。
 4. 流结束时调用一次 `finish`。TrueHD MAT 会填充并返回尚未发出的最后一个周期，空的 TrueHD 流会被拒绝。成功后重复调用返回零个周期。此时继续 `push` 需要先 `reset`。
@@ -256,7 +256,7 @@ build/ooa unpack dts-iv capture.iec recovered.dts --clock capture.txt > segments
 
 默认只交付完整周期。首次 `push` 前或 `reset` 后，调用 `prepare_output(handle, capacity_periods)` 启用队列。容量按周期计，零关闭队列。单个 TrueHD AU 最多同时结束两个 MAT 周期，每次提交前须有两个空位，排空尾部最多需要一个。DTS-UHD 每次需为整组突发预留空位。其余格式每次提交需要一个空位。一个周期读完后才释放其位置。
 
-工作线程仍收到相同的借用视图。选择队列输出时，数据只从 `read_output` 交给下游，以免重复播放。单个消费线程可与工作线程并行。`peek_output` 和 `read_output` 共用这个消费线程，两者均无分配、无锁。缓冲分配和回收由工作线程负责。调用 `prepare_output`、`reset` 或 `destroy` 前先停止两端。
+工作线程仍收到相同的借用视图。选择队列输出时，数据只从 `read_output` 交给下游，以免重复播放。单个消费线程可与工作线程并行。`peek_output`、`peek_output_info` 和 `read_output` 共用这个消费线程，三者均无分配、无锁。缓冲分配和回收由工作线程负责。调用 `prepare_output`、`reset` 或 `destroy` 前先停止两端。
 
 ABI 1.5 提供可选的 `peek_output(handle, &period)`。[Windows WASAPI 适配器](formats/wasapi.md#启动和逐包交付)使用它在协商端点格式前取得队首周期的元数据。函数将快照复制到宿主持有的 `ooa_transport_period`，队列内容和读取位置保持原样。
 
@@ -270,6 +270,21 @@ ABI 1.5 提供可选的 `peek_output(handle, &period)`。[Windows WASAPI 适配�
 例如从首个 1,536 帧的 AC-3 周期读出 257 帧，再调用 `peek_output` 时，`first_carrier_frame` 为 257，`carrier_frames` 仍为 1,536。队列为空时，生产端仍在接收输入则返回 `OOA_TRANSPORT_NEED_INPUT`，成功结束且队列已排空则返回 `OOA_TRANSPORT_END`。失败或空队列时，传入的快照结构清零。
 
 `read_output(handle, dst, capacity_bytes, &delivery)` 按字节接收容量，只复制已发布的完整载波帧，可跨多个周期。有数据时至少应容纳一帧，多余的零散字节保留原值。成功时 `byte_count` 可能小于容量，尾部由宿主处理。每次只推进实际交付的 `carrier_frames`。本次首帧从建流或重置后的第零帧起算，时间为 `first_carrier_frame / (double)carrier_rate_hz`。该时钟包括前导与间隔，独立于解码后 PCM 的时钟。
+
+### E-AC-3 队首声明
+
+传输 ABI 1.9 的 `api.peek_output_info(handle, &info)` 返回宿主持有的 `ooa_transport_period_info`。`info.period` 与 `peek_output` 的结果相同。`info.flags`、`info.eac3_channel_map` 和周期数据由生产端一起发布，部分读取期间标志和位置表保持原值。失败或空队列时结构清零。需要按声明切换格式的宿主应在每个周期开始前重新查询，并把本次读取限制在本周期剩余帧数内。
+
+`eac3_channel_map` 使用 TS 102 366 表 E.1.4 的 16 位声道位置。独立子流的默认位置与各依赖子流的有效位置取并集。同为七声道，`0xfa00` 表示带后环绕的 7.0，`0xf810` 表示带前高的 5.0.2。非 E-AC-3、双单声道主流或位置不确定的节目返回零。该表描述编码声床，Windows 扬声器掩码需按位置另行转换。
+
+| `flags` 位 | 当前周期满足的条件 |
+| --- | --- |
+| `OOA_TRANSPORT_EAC3_TYPE_A`（1） | 一个独立 E-AC-3 节目，单个六块时间组，各同步帧 CRC 有效。仅末帧声明 Type A，`addbsi` 以 `0x01` 和 1 至 16 的复杂度字节开头。有依赖子流时由最后一个依赖子流承载。 |
+| `OOA_TRANSPORT_EAC3_JOC_AUX`（2） | 同时满足上项。末帧 `auxdata` 恰好容纳一个 EMDF v0 容器，各有一份同组的 OAMD（11）与 JOC（14）。JOC 头为配置 0 至 4、扩展值 0，声道位置与下混配置相符。OAMD 解析所得槽数与复杂度一致，也等于 JOC 行数加旁路 LFE 数。LFE 数与声床一致，排除 LFE2。 |
+
+以上是 OOA 交付路径的证据范围。标志为零表示当前周期缺少这组证据。工作线程从已声明的辅助区边界读取，`skipfld`、多个 EMDF 容器及多节目输入沿用普通载波。标志只用于选择[播放描述符](formats/wasapi.md#选择-dd-播放描述符)。JOC 熵码、音频块、EMDF 保护值、对象重构和接收端能力均需另验。
+
+### 传输状态
 
 `OOA_TRANSPORT_OK` 表示成功。失败时没有可消费的周期。
 

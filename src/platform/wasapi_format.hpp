@@ -19,6 +19,26 @@ struct Content {
     bool eac3_atmos{}; // Request the DD+ Atmos GUID independently of JOC detection.
 };
 
+// TS 102 366 Table E.1.4 in transmission order to WAVE speaker bits.
+// A single surround pair can use side or legacy back positions. When
+// Lrs/Rrs are present they own the back positions, leaving Ls/Rs at side.
+inline bool matches_eac3_mask(std::uint16_t locations, std::uint32_t requested) noexcept {
+    constexpr std::uint16_t wave[]{
+        0x0001, 0x0004, 0x0002, 0x0200, 0x0400, // L, C, R, Ls, Rs
+        0x00c0, 0x0030, 0x0100, 0x0800,         // Lc/Rc, Lrs/Rrs, Cs, Ts
+        0, 0, 0x5000, 0x2000, 0, 0, 0x0008     // Lsd/Rsd, Lw/Rw, Vhl/Vhr, Vhc, Lts/Rts, LFE2, LFE
+    };
+    unsigned mask{};
+    for (unsigned i = 0; i < std::size(wave); ++i) {
+        if (!(locations & (0x8000u >> i))) continue;
+        if (!wave[i]) return false;
+        mask |= wave[i];
+    }
+    if (mask == requested) return true;
+    const auto legacy = (mask & ~0x600u) | ((mask & 0x600u) >> 5);
+    return !(locations & 0x0200u) && legacy == requested;
+}
+
 // WAVEFORMATEXTENSIBLE_IEC61937, serialized independently of host packing.
 // https://learn.microsoft.com/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions
 inline std::array<std::uint8_t, 52> describe(const iec::Inspection& stream, Content content) {

@@ -34,8 +34,11 @@ public:
 
     // standard selects the default descriptor for the queued IEC stream.
     // MAT versions are independent WASAPI requests for the same TrueHD
-    // payload. ddplus_atmos is a driver query only (no JOC flag in the queue).
-    enum class Subformat { standard, ddplus_atmos, mat_1_0, mat_2_0, mat_2_1 };
+    // payload. The two explicit DD+ modes use transport 1.9 for playback.
+    // Both require a stable E-AC-3 map matching the speaker mask.
+    // ddplus_atmos requires JOC_AUX evidence on each period. ddplus
+    // stops at the first such period. standard sends both as ordinary DD+.
+    enum class Subformat { standard, ddplus_atmos, mat_1_0, mat_2_0, mat_2_1, ddplus };
 
     struct Probe {
         enum class Result { unavailable, busy, invalid_source, invalid_request, unsupported, supported };
@@ -62,9 +65,9 @@ public:
     // leaves an active run intact.
     [[nodiscard]] Status start(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings);
 
-    // Request one descriptor without conversion or fallback. MAT requires
-    // preloaded TrueHD and a TrueHD-capable sink. The host checks the sink
-    // independently. start() uses standard (MAT 1.0 for TrueHD).
+    // Request one descriptor without conversion or fallback. The host
+    // checks sink support independently, including JOC and TrueHD.
+    // start() uses standard (ordinary DD+ or MAT 1.0 for TrueHD).
     [[nodiscard]] Status start_with_subformat(const wchar_t* endpoint_id, ooa_transport* queue,
                                               Settings settings, Subformat format);
 
@@ -74,6 +77,8 @@ public:
     // The new run's submitted frames, device clock and optional total
     // start at zero. Returns invalid_source without a matching boundary.
     [[nodiscard]] Status resume_programme(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings);
+    [[nodiscard]] Status resume_programme_with_subformat(const wchar_t* endpoint_id, ooa_transport* queue,
+                                                        Settings settings, Subformat format);
 
     // A short prefill or failure of the first ReleaseBuffer or Start can
     // leave an unplayed prefix. Retry with the original settings and subtype

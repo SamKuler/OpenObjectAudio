@@ -139,7 +139,12 @@ Output::Status Output::start_with_subformat(const wchar_t* endpoint_id, ooa_tran
 }
 
 Output::Status Output::resume_programme(const wchar_t* endpoint_id, ooa_transport* queue, Settings settings) {
-    return run_->session.resume_programme(endpoint_id, queue, settings);
+    return resume_programme_with_subformat(endpoint_id, queue, settings, Subformat::standard);
+}
+
+Output::Status Output::resume_programme_with_subformat(const wchar_t* endpoint_id, ooa_transport* queue,
+                                                       Settings settings, Subformat format) {
+    return run_->session.resume_programme(endpoint_id, queue, settings, format);
 }
 
 bool Output::can_retry_start() const noexcept { return run_->session.can_retry_start(); }

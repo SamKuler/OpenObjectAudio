@@ -31,6 +31,7 @@ struct ChannelCoding {
     uint16_t second_mantissa{};
     std::optional<Ac3Source> ac3_source{};
     unsigned fscod{};
+    std::optional<uint8_t> type_a_complexity{};
 };
 
 // TS 102 366 E.1.2: Full-rate audio blocks with uncoupled channels.
@@ -80,7 +81,12 @@ inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned fir
         if (blocks < 6) put(1, code.has_value()); // blkid
         if (blocks == 6 || code) put(6, code.value());
     }
-    put(1, 0);                       // addbsie
+    put(1, coding.type_a_complexity.has_value());
+    if (coding.type_a_complexity) {
+        put(6, 1);                   // addbsil
+        put(8, 1);                   // flag_ec3_extension_type_a
+        put(8, *coding.type_a_complexity);
+    }
     if (blocks == 6) put(2, 2);      // AC-3 style exponents, AHT disabled
     put(10, coding.short_transform_mask ? 64 : 0); // blkswe
     if (acmod > 1) put(blocks, 0);   // cplinu then cplstre reuse
@@ -119,6 +125,44 @@ inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned fir
     }
     update_crc(bytes);
     return bytes;
+}
+
+// Six 5.0 blocks, cfg0 with two dynamic slots. Keep the same syncframe
+// size, speaker layout and clock when omitting the declaration or pair.
+inline std::vector<uint8_t> five_channel_frame(bool declared, bool paired, unsigned sequence = 1, unsigned fscod = 0) {
+    const std::array<std::optional<uint8_t>, 5> blocks{};
+    ChannelCoding coding{.later_dynrng = blocks, .dither_only = true, .fscod = fscod};
+    if (declared) coding.type_a_complexity = 2;
+    auto frame = channel_frame(7, false, 0, false, {}, {}, coding);
+    if (paired) {
+        std::vector<uint8_t> emdf(two_slot_emdf.begin(), two_slot_emdf.end());
+        write(emdf, 237 + 20, 10, sequence); // Sequence count within the cfg0 JOC header.
+        put_auxiliary_data(frame, emdf);
+    }
+    return frame;
+}
+
+// Add Lrs/Rrs (cfg1) or Vhl/Vhr (cfg2) to the same 5.0 primary.
+inline std::vector<uint8_t> seven_channel_frame(bool heights, bool paired, unsigned sequence) {
+    const std::array<std::optional<uint8_t>, 5> blocks{};
+    ChannelCoding coding{.later_dynrng = blocks, .dither_only = true};
+    if (paired) coding.type_a_complexity = 2;
+    auto pair = channel_frame(2, false, 0, true, heights ? 0x0010 : 0x0200, {}, coding);
+    if (paired) {
+        std::vector<uint8_t> emdf(two_slot_emdf.begin(), two_slot_emdf.end());
+        constexpr int joc = 237;
+        write(emdf, joc, 3, heights ? 2 : 1);
+        write(emdf, joc + 20, 10, sequence);
+        // Two 7-column dense rows with coarse +3 on Ls and Rs.
+        constexpr int matrix = joc + 30 + 2 * 8;
+        write(emdf, matrix, 26, 0);
+        write(emdf, matrix + 3, 7, 0b1010100);
+        write(emdf, matrix + 13 + 4, 7, 0b1010100);
+        put_auxiliary_data(pair, emdf);
+    }
+    auto frame = five_channel_frame(false, false);
+    frame.insert(frame.end(), pair.begin(), pair.end());
+    return frame;
 }
 
 } // namespace eac3_fixture

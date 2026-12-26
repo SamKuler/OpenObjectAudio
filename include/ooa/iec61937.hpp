@@ -27,10 +27,12 @@ struct Iec61937Result {
     // Zero when the requested presentation depends on an extension or asset.
     std::uint32_t source_rate_hz{}, source_channels{};
     std::uint8_t blocks_per_syncframe{}; // AC-3 / E-AC-3 primary.
+    bool eac3_type_a{}, eac3_joc_aux{}; // Declaration and paired auxiliary evidence, not decoded audio.
+    std::uint16_t eac3_channel_map{}; // TS 102 366 Table E.1.4, single programme.
 };
 
-// Offline packing checks framing and transport fields. The coded audio,
-// extensions (including JOC) and CRCs travel as opaque payloads.
+// Offline packing checks framing and transport fields. Optional E-AC-3
+// evidence never changes the payload or determines packing success.
 // Supply one AC-3 frame or one complete six-block E-AC-3 access unit at
 // 32, 44.1 or 48 kHz. E-AC-3 requires constant blocks per syncframe and
 // convsync or blkid on the first short frame. Word order is per syncframe.

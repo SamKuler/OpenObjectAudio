@@ -180,6 +180,71 @@ Bytes dual_mono(unsigned mode, bool first) {
     return frame;
 }
 
+void eac3_declarations() {
+    using namespace eac3_fixture;
+    const auto evidence = [](const Bytes& frame, bool declared, bool paired) {
+        for (bool reverse : {false, true}) {
+            const auto result = ooa::pack_iec61937_ac3(reverse ? swapped(frame) : frame);
+            verify(result, frame, 192000, 6144, 21, frame.size());
+            CHECK(result.eac3_type_a == declared && result.eac3_joc_aux == paired);
+        }
+    };
+    auto frame = five_channel_frame(true, true);
+    evidence(frame, true, true);
+    evidence(five_channel_frame(false, true), false, false);
+    evidence(five_channel_frame(true, false), true, false);
+    evidence(mono_with_joc_oamd(), true, false); // Wrong base for cfg0.
+    frame.back() ^= 1;
+    evidence(frame, false, false);
+    for (const auto [offset, width, value] : {std::array{54, 6, 0}, {60, 8, 3}, {68, 8, 0}, {68, 8, 17}}) {
+        auto incomplete = five_channel_frame(true, true);
+        write(incomplete, offset, width, value);
+        update_crc(incomplete);
+        evidence(incomplete, false, false);
+    }
+    auto conflict = five_channel_frame(true, true);
+    write(conflict, 68, 8, 1); // Complexity disagrees with the two slots.
+    update_crc(conflict);
+    evidence(conflict, true, false);
+
+    // Neither a signature outside auxdata nor an unrelated payload
+    // group establishes a pair. Preserve every byte as ordinary DD+.
+    auto misplaced = five_channel_frame(true, true);
+    write(misplaced, static_cast<int>(misplaced.size() * 8) - 18, 1, 0);
+    update_crc(misplaced);
+    evidence(misplaced, true, false);
+    for (const auto [offset, width, value] : {
+             std::array{197, 5, 11}, // Two OAMD payloads.
+             {205, 2, 1},            // JOC group 1, OAMD group 2.
+             {237, 3, 1},            // JOC requires a seven-channel base.
+             {240, 6, 2},            // Three matrix rows, two OAMD slots.
+             {77, 2, 1}}) {          // Unsupported OAMD version.
+        auto emdf = Bytes(two_slot_emdf.begin(), two_slot_emdf.end());
+        write(emdf, offset, width, value);
+        auto mismatched = five_channel_frame(true, false);
+        put_auxiliary_data(mismatched, emdf);
+        evidence(mismatched, true, false);
+    }
+
+    // The last dependent owns metadata. Here it replaces the centre.
+    const std::array<std::optional<uint8_t>, 5> blocks{};
+    auto centre = channel_frame(1, false, 128, true, 0x4000, {},
+                                {.later_dynrng = blocks, .type_a_complexity = 2});
+    put_auxiliary_data(centre, two_slot_emdf);
+    auto group = five_channel_frame(false, false);
+    append(group, centre);
+    evidence(group, true, true);
+    auto wrong = five_channel_frame(true, true);
+    append(wrong, channel_frame(1, false, 128, true, 0x4000, {}, {.later_dynrng = blocks}));
+    evidence(wrong, false, false);
+    auto multiple = five_channel_frame(false, false);
+    auto alternate = five_channel_frame(true, true);
+    write(alternate, 18, 3, 1);
+    update_crc(alternate);
+    append(multiple, alternate);
+    evidence(multiple, false, false);
+}
+
 void eac3_metadata() {
     using ooa::pack_iec61937_ac3;
     // TS 102 366 §4.4.2.31: addbsi is opaque to the carrier, including a
@@ -266,6 +331,7 @@ int main() {
         eac3_groups();
         eac3_converted();
         eac3_metadata();
+        eac3_declarations();
         dts();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

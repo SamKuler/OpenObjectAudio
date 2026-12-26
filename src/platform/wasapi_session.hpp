@@ -24,30 +24,46 @@ class Session {
     using Status = Output::Status;
     using Probe = Output::Probe;
     using Subformat = Output::Subformat;
+    using Snapshot = ooa_transport_period_info;
     Endpoint& device_;
     Status status_{};
     ooa_transport* queue_{};
-    decltype(ooa_transport_api_v1::peek_output) peek_{};
-    decltype(ooa_transport_api_v1::read_output) read_{};
+    ooa_transport_api_v1 api_{};
+    Subformat format_{};
     std::unique_ptr<std::uint8_t[]> packet_;
     std::uint32_t stride_{}, bytes_{}, period_bytes_left_{};
     std::uint32_t content_rate_{}, content_channels_{};
+    std::uint16_t eac3_map_{}; // Only explicit DD+ modes bind programme locations.
     std::uint64_t origin_{}, total_{};
     bool retry_packet_{};
     typename Clock::time_point last_progress_{};
+
+    static ooa_transport_status peek(const ooa_transport_api_v1& api, ooa_transport* queue, Snapshot& out) noexcept {
+        if (api.abi_minor >= 9) return api.peek_output_info(queue, &out);
+        return api.peek_output(queue, &out.period);
+    }
+
+    static bool matches_declaration(Subformat format, const Snapshot& head) noexcept {
+        const bool joc = head.flags & OOA_TRANSPORT_EAC3_JOC_AUX;
+        if (format == Subformat::ddplus_atmos) return joc;
+        if (format == Subformat::ddplus) return !joc;
+        return true;
+    }
 
     // ABI 1.5 reports a period's full length even partway through it.
     // Record only a boundary reached by this consumer on a drained run.
     struct Boundary {
         std::uintptr_t source{};
-        ooa_transport_period period{};
+        Snapshot head{};
 
-        bool matches(ooa_transport* queue, const ooa_transport_period& first) const noexcept {
+        bool matches(ooa_transport* queue, const Snapshot& first) const noexcept {
             const auto key = [](const ooa_transport_period& p) {
                 return std::tie(p.first_carrier_frame, p.carrier_rate_hz, p.source_rate_hz, p.source_channels,
                                 p.carrier_channels, p.carrier_frames, p.pc, p.pd);
             };
-            return source == reinterpret_cast<std::uintptr_t>(queue) && key(period) == key(first);
+            return source == reinterpret_cast<std::uintptr_t>(queue) && head.flags == first.flags &&
+                   head.eac3_channel_map == first.eac3_channel_map &&
+                   key(head.period) == key(first.period);
         }
     } boundary_;
 
@@ -99,8 +115,9 @@ class Session {
             // Device packets can straddle IEC periods. Inspect each new
             // period before consuming any of it under the active descriptor.
             if (!period_bytes_left_) {
-                ooa_transport_period period{};
-                const auto rc = peek_(queue_, &period);
+                Snapshot head{};
+                const auto rc = peek(api_, queue_, head);
+                const auto& period = head.period;
                 if (rc == OOA_TRANSPORT_NEED_INPUT) {
                     status_.trailing_frames = filled / stride_;
                     return State::underrun;
@@ -108,14 +125,15 @@ class Session {
                 if (rc != OOA_TRANSPORT_OK && rc != OOA_TRANSPORT_END) return State::invalid_source;
                 // The declared length belongs to this programme, including
                 // any prefix read into a packet that cannot be submitted.
-                if (rc == OOA_TRANSPORT_END ||
+                if (rc == OOA_TRANSPORT_END || !matches_declaration(format_, head) ||
+                    (eac3_map_ && head.eac3_channel_map != eac3_map_) ||
                     (period.source_rate_hz && period.source_rate_hz != content_rate_) ||
                     (period.source_channels && period.source_channels != content_channels_)) {
                     status_.trailing_frames = filled / stride_;
                     if (total_ && sent + status_.trailing_frames != total_) return State::invalid_source;
                     if (rc == OOA_TRANSPORT_END) return filled ? State::incomplete_packet : State::drained;
                     if (change && !late && !filled && period.first_carrier_frame == origin_ + sent)
-                        *change = {reinterpret_cast<std::uintptr_t>(queue_), period};
+                        *change = {reinterpret_cast<std::uintptr_t>(queue_), head};
                     return State::discontinuity;
                 }
                 period_bytes_left_ = stride_ * period.carrier_frames;
@@ -125,7 +143,7 @@ class Session {
             if (late) return State::discontinuity;
             ooa_transport_delivery next{};
             const auto count = std::min(bytes_ - filled, period_bytes_left_);
-            const auto rc = read_(queue_, packet_.get() + filled, count, &next);
+            const auto rc = api_.read_output(queue_, packet_.get() + filled, count, &next);
             if (rc != OOA_TRANSPORT_OK) return State::invalid_source;
             if (next.first_carrier_frame != origin_ + sent + filled / stride_) return State::discontinuity;
             filled += next.byte_count;
@@ -190,25 +208,26 @@ class Session {
     // Query and playback share the queue snapshot, content checks and
     // endpoint selection. Only playback keeps the client for Initialize.
     Probe negotiate(const wchar_t* id, ooa_transport* queue, Output::Settings settings, Subformat format,
-                    ooa_transport_api_v1& api, ooa_transport_period& first, Request request) {
+                    ooa_transport_api_v1& api, Snapshot& head, Request request) {
         using enum Probe::Result;
         if (!id || !*id) return {unavailable};
         if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK) return {invalid_source};
-        const auto rc = api.peek_output(queue, &first);
+        const auto rc = peek(api, queue, head);
+        const auto& first = head.period;
         if (request == Request::retry) {
             // The next period may already describe a different programme.
             // Empty queues are valid when the prefill held all available data.
-            const auto& original = prefill_.origin.period;
+            const auto& original = prefill_.origin.head.period;
             if (rc == OOA_TRANSPORT_OK) {
                 const auto consumed = prefill_.size / (2u * original.carrier_channels);
                 if (first.first_carrier_frame != original.first_carrier_frame + consumed) return {invalid_source};
             } else if (rc != OOA_TRANSPORT_NEED_INPUT && rc != OOA_TRANSPORT_END) return {invalid_source};
-            first = original;
+            head = prefill_.origin.head;
         } else {
             if (rc != OOA_TRANSPORT_OK) return {invalid_source};
             // A probe may inspect either valid playback origin without claiming it.
             if (first.first_carrier_frame) {
-                if (request == Request::start || !boundary_.matches(queue, first)) return {invalid_source};
+                if (request == Request::start || !boundary_.matches(queue, head)) return {invalid_source};
             } else if (request == Request::resume) return {invalid_source};
         }
         const auto stream = iec::identify(first);
@@ -216,7 +235,17 @@ class Session {
         Content content{settings.content_rate_hz, settings.speaker_mask, settings.average_bytes_per_sec};
         switch (format) {
         case Subformat::standard: break;
-        case Subformat::ddplus_atmos: content.eac3_atmos = true; break;
+        case Subformat::ddplus:
+        case Subformat::ddplus_atmos:
+            if (stream.format != iec::Format::eac3) return {invalid_request};
+            if (head.eac3_channel_map && !matches_eac3_mask(head.eac3_channel_map, settings.speaker_mask))
+                return {invalid_request};
+            // A probe only asks about the driver. Playback checks the
+            // retained unplayed prefix on retry, not the following period.
+            if (request != Request::probe && (!head.eac3_channel_map || !matches_declaration(format, head)))
+                return {invalid_request};
+            content.eac3_atmos = format == Subformat::ddplus_atmos;
+            break;
         case Subformat::mat_1_0: content.mat_version = "1.0"; break;
         case Subformat::mat_2_0: content.mat_version = "2.0"; break;
         case Subformat::mat_2_1: content.mat_version = "2.1"; break;
@@ -245,8 +274,8 @@ public:
                 Subformat format = Subformat::standard) {
         if (status_.state == State::running) return {Probe::Result::busy};
         ooa_transport_api_v1 api{};
-        ooa_transport_period first{};
-        const auto result = negotiate(id, queue, settings, format, api, first, Request::probe);
+        Snapshot head{};
+        const auto result = negotiate(id, queue, settings, format, api, head, Request::probe);
         device_.close(false);
         return result;
     }
@@ -256,8 +285,9 @@ public:
         return begin(id, queue, settings, format, Request::start);
     }
 
-    Status resume_programme(const wchar_t* id, ooa_transport* queue, Output::Settings settings) {
-        return begin(id, queue, settings, Subformat::standard, Request::resume);
+    Status resume_programme(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
+                            Subformat format = Subformat::standard) {
+        return begin(id, queue, settings, format, Request::resume);
     }
 
     bool can_retry_start() const noexcept { return status_.state != State::running && prefill_.data; }
@@ -276,10 +306,9 @@ private:
         status_ = {};
         retry_packet_ = false;
         ooa_transport_api_v1 api{};
-        ooa_transport_period first{};
-        // The transport identifies TrueHD, but its E-AC-3 snapshot cannot establish JOC.
-        if (format == Subformat::ddplus_atmos) return close(State::unsupported_format);
-        const auto check = negotiate(id, queue, settings, format, api, first, request);
+        Snapshot head{};
+        const auto check = negotiate(id, queue, settings, format, api, head, request);
+        const auto& first = head.period;
         if (check.result == Probe::Result::invalid_source) {
             if (request == Request::retry) prefill_ = {};
             return close(State::invalid_source);
@@ -314,11 +343,12 @@ private:
         period_bytes_left_ = request == Request::retry ? prefill_.period_left : stride_ * first.carrier_frames;
         content_rate_ = settings.content_rate_hz;
         content_channels_ = static_cast<unsigned>(std::popcount(settings.speaker_mask));
+        eac3_map_ = format == Subformat::ddplus || format == Subformat::ddplus_atmos ? head.eac3_channel_map : 0;
         packet_.reset(new (std::nothrow) std::uint8_t[bytes_]);
         if (!packet_) return close(State::unavailable);
         queue_ = queue;
-        peek_ = api.peek_output;
-        read_ = api.read_output;
+        api_ = api;
+        format_ = format;
         if (auto error = device_.connect(status_.clock_frequency)) return failed(error);
         if (!status_.clock_frequency) return close(State::unavailable);
         // A new endpoint can disappear after negotiation. Keep both the
@@ -339,7 +369,7 @@ private:
         // A larger one may have consumed additional bytes before failing.
         const auto retain = [&](std::uint32_t size) {
             if (prefill_.data) prefill_.offset = 0;
-            else prefill_ = {{reinterpret_cast<std::uintptr_t>(queue), first}, settings, format,
+            else prefill_ = {{reinterpret_cast<std::uintptr_t>(queue), head}, settings, format,
                              std::move(packet_), size, period_bytes_left_};
         };
         if (state != State::running) {

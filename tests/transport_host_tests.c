@@ -50,8 +50,10 @@ static void negotiate(void) {
     const uint32_t v15 = offsetof(ooa_transport_api_v1, create_dts_receiver);
     const uint32_t v16 = offsetof(ooa_transport_api_v1, receive_dts_sync);
     const uint32_t v17 = offsetof(ooa_transport_api_v1, receive_dts_timed);
+    const uint32_t v18 = offsetof(ooa_transport_api_v1, peek_output_info);
     memset(&api, 0xa5, sizeof(api));
-    CHECK(ooa_transport_get_api(1, 8, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 9, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 8, v18 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 7, v17 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 6, v16 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 5, v15 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
@@ -88,6 +90,9 @@ static void negotiate(void) {
     CHECK(ooa_transport_get_api(1, 7, v17, &api) == OOA_TRANSPORT_OK);
     CHECK(api.abi_minor == 7 && api.written_size == v17 && api.receive_dts_sync);
     for (size_t i = v17; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
+    CHECK(ooa_transport_get_api(1, 8, v18, &api) == OOA_TRANSPORT_OK);
+    CHECK(api.abi_minor == 8 && api.written_size == v18 && api.receive_dts_timed);
+    for (size_t i = v18; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
     CHECK(ooa_transport_get_api(1, 2, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.abi_minor >= 1);
@@ -97,12 +102,18 @@ static void negotiate(void) {
                                 sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.abi_major == 1 && api.abi_minor == OOA_TRANSPORT_ABI_MINOR);
     CHECK(api.create_dts_receiver && api.receive_dts && api.reset_receiver && api.destroy_receiver);
-    CHECK(api.receive_dts_sync && api.receive_dts_timed);
+    CHECK(api.receive_dts_sync && api.receive_dts_timed && api.peek_output_info);
 }
 
 static void no_output(ooa_transport* handle, uint32_t capacity, ooa_transport_status status) {
     uint8_t bytes[16];
     ooa_transport_delivery d;
+    if (status != OOA_TRANSPORT_INVALID_ARGUMENT) {
+        ooa_transport_period_info info;
+        memset(&info, 0xa5, sizeof(info));
+        CHECK(api.peek_output_info(handle, &info) == status && !info.flags && !info.period.carrier_frames);
+        CHECK(!info.eac3_channel_map);
+    }
     CHECK(capacity <= sizeof(bytes));
     memset(bytes, 0xa5, sizeof(bytes));
     memset(&d, 0xa5, sizeof(d));
@@ -163,6 +174,11 @@ static void ac3(const char* path, int enhanced) {
     for (unsigned i = 8 + size; i < b->byte_count; ++i) CHECK(b->bytes[i] == 0);
 
     read_frames(handle, 15, 0, 3, b->carrier_rate_hz, 2, b->bytes);
+    /* c_api_room.ec3 carries OAMD and JOC but omits the Type A declaration. */
+    ooa_transport_period_info info;
+    CHECK(api.peek_output_info(handle, &info) == OOA_TRANSPORT_OK && !info.flags);
+    CHECK(info.eac3_channel_map == (enhanced ? 0xf800 : 0));
+    CHECK(info.period.first_carrier_frame == 3 && info.period.carrier_frames == b->carrier_frames);
     CHECK(api.push(handle, au, size - 1, &result) == OOA_TRANSPORT_REJECTED);
     CHECK(!result.burst_count && !result.bursts[0].bytes && result.error && result.error_offset == size);
     no_output(handle, 16, OOA_TRANSPORT_INVALID_STATE);
@@ -263,16 +279,20 @@ static void eac3_dependent_queue(void) {
     au[71] = au[201] = 0x80;
     CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_OUTPUT_FULL);
     CHECK(api.peek_output(h, &p) == OOA_TRANSPORT_OK);
+    ooa_transport_period_info info;
+    CHECK(api.peek_output_info(h, &info) == OOA_TRANSPORT_OK && info.eac3_channel_map == 0xfa01);
     CHECK(p.source_rate_hz == 32000 && p.source_channels == 8 && p.first_carrier_frame == 1);
     CHECK(api.read_output(h, bytes, sizeof(bytes), &d) == OOA_TRANSPORT_OK && d.carrier_frames == 6143);
     CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_OK);
     CHECK(api.peek_output(h, &p) == OOA_TRANSPORT_OK && p.first_carrier_frame == 6144 && p.source_channels == 6);
+    CHECK(api.peek_output_info(h, &info) == OOA_TRANSPORT_OK && info.eac3_channel_map == 0xf801);
 
     CHECK(api.reset(h) == OOA_TRANSPORT_OK);
     au[200] = 0x10;
     au[201] = 0x20; /* Different maps in one AU. */
     CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_OK);
     CHECK(api.peek_output(h, &p) == OOA_TRANSPORT_OK && !p.first_carrier_frame && !p.source_channels);
+    CHECK(api.peek_output_info(h, &info) == OOA_TRANSPORT_OK && !info.eac3_channel_map);
     CHECK(api.read_output(h, bytes, sizeof(bytes), &d) == OOA_TRANSPORT_OK);
     au[201] = 0x00; /* Empty explicit map cannot describe two coded channels. */
     CHECK(api.push(h, au, sizeof(au), &r) == OOA_TRANSPORT_REJECTED);

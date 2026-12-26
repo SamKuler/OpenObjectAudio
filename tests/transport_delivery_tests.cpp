@@ -3,6 +3,7 @@
 #include <ooa/transport.h>
 #include "dts_uhd_directory_fixture.hpp"
 #include "fixtures/dts_audio.hpp"
+#include "fixtures/ffmpeg/dependent_frame.hpp"
 
 #include <array>
 #include <atomic>
@@ -143,6 +144,7 @@ struct Reference {
 struct Consumer {
     ooa_transport* handle;
     const Reference& reference;
+    std::span<const unsigned> eac3_flags{};
     std::size_t cursor{};
     std::array<std::uint8_t, 65537> buffer{};
 
@@ -151,12 +153,16 @@ struct Consumer {
         std::memset(buffer.data(), 0xa5, capacity + 1);
         ooa_transport_delivery d{1, 1, 1, 1, 1};
         ooa_transport_period period{};
+        ooa_transport_period_info info{};
         const auto a = allocations, r = releases;
         const auto peeked = api.peek_output(handle, &period);
+        const auto inspected = api.peek_output_info(handle, &info);
         const auto status = api.read_output(handle, buffer.data(), capacity, &d);
         CHECK(allocations == a && releases == r);
         // Only a previously empty queue can acquire data between these calls.
         if (peeked == OOA_TRANSPORT_OK) {
+            CHECK(inspected == peeked && info.period.first_carrier_frame == period.first_carrier_frame);
+            CHECK(info.flags == (eac3_flags.empty() ? 0 : eac3_flags[cursor / 24576]));
             CHECK(period.first_carrier_frame == cursor / (2 * reference.channels));
             CHECK(period.carrier_channels == reference.channels && period.carrier_rate_hz == reference.rate);
             CHECK(status == OOA_TRANSPORT_OK || status == OOA_TRANSPORT_INVALID_ARGUMENT);
@@ -268,12 +274,12 @@ void multi_capacity() {
     api.destroy(handle);
 }
 
-void transfer(unsigned format, Units units) {
+void transfer(unsigned format, Units units, std::span<const unsigned> eac3_flags = {}) {
     units.emplace_back(); // finish
     const Reference ref(format, units);
     auto* h = create(format);
     CHECK(api.prepare_output(h, format == uhd ? 11 : 3) == OOA_TRANSPORT_OK);
-    Consumer consumer{h, ref};
+    Consumer consumer{h, ref, eac3_flags};
     const auto stride = 2 * ref.channels;
     CHECK(consumer.read(stride) == OOA_TRANSPORT_NEED_INPUT);
 
@@ -330,9 +336,19 @@ void transfer(unsigned format, Units units) {
 } // namespace
 
 int main() {
-    CHECK(ooa_transport_get_api(1, 5, sizeof(api), &api) == OOA_TRANSPORT_OK);
+    CHECK(ooa_transport_get_api(1, 9, sizeof(api), &api) == OOA_TRANSPORT_OK);
     compatible_span();
     multi_capacity();
+    Units enhanced;
+    std::array<unsigned, 64> flags{};
+    for (unsigned i = 0; i < flags.size(); ++i) {
+        // Equal-size periods wrap the three slots. Only declaration and
+        // payload presence distinguish this sequence of four inputs.
+        enhanced.push_back(eac3_fixture::five_channel_frame(i & 1, i & 2));
+        if (i & 1) flags[i] = OOA_TRANSPORT_EAC3_TYPE_A;
+        if ((i & 3) == 3) flags[i] |= OOA_TRANSPORT_EAC3_JOC_AUX;
+    }
+    transfer(OOA_TRANSPORT_AC3, std::move(enhanced), flags);
     Units units;
     for (unsigned i = 0; i < 256; ++i) units.push_back(core(512u << (i % 3), i));
     transfer(OOA_TRANSPORT_DTS_CORE, std::move(units));
