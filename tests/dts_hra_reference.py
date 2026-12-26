@@ -8,11 +8,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from cli_tests import matroska_tracks, mkv_audio
 from dts_corpus import ALIASES
 from dts_core_alignment import single
 from dts_hd_mp4_cli import hd
 from dts_xxch_reference_extensions import pulse, unit
-from fixtures.dts_embedded import alignment_parts
+from fixtures.dts_embedded import alignment_parts, asset, multiplex, split
 from fixtures.dts_hd_file import aupr, programmes
 from streams_oracle import worker
 from verify_audio_tests import verify_audio, write_wave
@@ -128,6 +129,46 @@ class HraReference(unittest.TestCase):
             self.assertTrue(result['passed'])
             self.assertEqual(result['coverage']['matching_aus'], positions)
             self.assertTrue(all(ch['exact'] for ch in result['channels'].values()))
+
+    def test_selected_core_and_presentation_clock(self):
+        root = self.raw.parent
+        subprocess.run([FIXTURE, root], check=True)
+        companion = hd(root / 'ma-192000.dts').samples
+        packets, selected = [], []
+        # The outer Core belongs to asset 0. Presentation 0 selects a
+        # different, embedded Core. Rotate the HRA and MA descriptors.
+        for i, (other, ma) in enumerate(zip(hd(root / 'xxch-5.dts').samples, companion)):
+            outer, xxch = split(unit(i, 7, 'none', 48000, external=True, es=False))
+            outer = outer[:12] + bytes([outer[12] | 0x20]) + outer[13:]
+            data = bytearray(other)
+            if i:
+                data[12] |= 0x10
+            selected.append(data)
+            embedded, rear = split(data)
+            base, xll = split(ma)
+            parts = (asset(outer, kind=5, channels=8, extra=xxch),
+                     asset(base, kind=21, rate=192000, extra=xll),
+                     asset(embedded, kind=20, channels=8, extra=rear))
+            order = (i, (i + 1) % 3, (i + 2) % 3)
+            packets.append(outer + multiplex(parts, order=order, masks=(4, 1, 2), links=(2, 0, 1)))
+
+        headers = [aupr(2, 3, 192000, 2048, 0, 6144), aupr(1, 3, 48000, 512, 0, 1536, groups=0x84b),
+                   aupr(0, 3, 48000, 512, 512, 1024, groups=0x84b)]
+        self.wrapped.write_bytes(programmes(b''.join(packets), headers, before=1)[0])
+        self.references(b''.join(selected), 512)
+        source = root / 'two.mkv'
+        track = mkv_audio(b'A_DTS', channels=8)
+        source.write_bytes(matroska_tracks([track, track], [(1, 0, tuple(selected), 0, 'ebml', 32),
+                                                           (2, 0, tuple(packets), 0, 'ebml', 32)]))
+        for path, options in [(self.wrapped, []), (source, ['--coded-stream', '1', '--delay', '512'])]:
+            with self.subTest(path=path):
+                result = self.verify(path, ('xxch', 'sums'), '--presentation', '0', *options)
+                self.assertTrue(result['passed'])
+                self.assertEqual((result['presentation'], result['asset_index'], result['delay']), (0, 2, 512))
+                self.assertTrue(all(ch['exact'] for ch in result['channels'].values()))
+                self.assertEqual(result['coverage']['matching_aus'], [1, 2])
+                self.assertEqual(result['coverage']['flag_counts'], {'sums': 2})
+                self.assertEqual(result['coverage']['declared'], {'xxch': 3})
 
     def test_reference_layout_and_clock(self):
         self.mixed()

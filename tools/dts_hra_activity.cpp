@@ -7,6 +7,7 @@
 #include "../src/dts/speaker_masks.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -23,8 +24,6 @@ struct Activity {
 using Bytes = std::span<const std::uint8_t>;
 
 CoreExtensions extensions(const DtsAccessUnitResult& au, Bytes packet) {
-    if (au.hd.requires_presentation())
-        throw std::string_view("expected one HRA presentation");
     CoreExtensions parts;
     for (const auto& component : std::span(au.asset().components).first(au.asset().component_count)) {
         const auto bytes = packet.subspan(au.exss_offset + component.byte_offset, component.byte_count);
@@ -100,8 +99,8 @@ void report(std::uint64_t offset, Activity result, const DtsFrame* window = null
               << R"(,"active_primary":)" << result.active_primary
               << R"(,"xbr":)" << result.xbr << R"(,"x96":)" << result.x96 << R"(,"xxch":)" << result.xxch;
     if (window) {
-        // inspect only sees the original fragments. Read both raw flags
-        // from the reassembled header, including SUMF on AMODE 3.
+        // inspect sees the physical AU, which can carry a different outer
+        // Core. Use the selected embedded header, including raw SUMF on AMODE 3.
         const auto flags = core_pair_flags(*window);
         std::cout << R"(,"core_window":{"audio_mode":)" << window->audio_mode
                   << R"(,"core_samples":)" << window->samples / count
@@ -119,39 +118,58 @@ struct Interval {
 } // namespace
 
 int main(int argc, char** argv) try {
+    constexpr std::string_view usage = "usage: ooa_dts_hra_activity INPUT [--joint-coding local|dca] "
+                                       "[--presentation INDEX] [--coded-stream INDEX]";
+    if (argc < 2 || argc % 2) throw usage;
     auto coding = core::JointCoding::automatic;
-    if (argc == 4 && std::string_view(argv[2]) == "--joint-coding") {
-        const std::string_view name(argv[3]);
-        if (name == "local") coding = core::JointCoding::local;
-        if (name == "dca") coding = core::JointCoding::dca;
+    std::optional<unsigned> presentation, stream;
+    for (int i = 2; i < argc; i += 2) {
+        const std::string_view key(argv[i]), value(argv[i + 1]);
+        if (key == "--joint-coding" && coding == core::JointCoding::automatic) {
+            if (value == "local") coding = core::JointCoding::local;
+            else if (value == "dca") coding = core::JointCoding::dca;
+            else throw usage;
+        } else {
+            unsigned index;
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, index);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) throw usage;
+            if (key == "--presentation" && !presentation && index < 8) presentation = index;
+            else if (key == "--coded-stream" && !stream) stream = index;
+            else throw usage;
+        }
     }
-    if (argc != 2 && coding == core::JointCoding::automatic)
-        throw std::string_view("usage: ooa_dts_hra_activity INPUT [--joint-coding local|dca]");
-    std::ifstream file(argv[1], std::ios::binary);
-    if (!file) throw std::string_view("cannot open DTS input");
-    if (const auto header = read_hd_file(file)) {
-        if (header->count != 1) throw std::string_view("expected a single DTS-HD programme");
-        const auto& title = header->presentations[0];
+    CodedInput input(argv[1], stream);
+    std::optional<HdFile> header;
+    if (!stream) {
+        std::ifstream file(argv[1], std::ios::binary);
+        header = read_hd_file(file);
+    }
+    if (header) {
+        const auto index = presentation.value_or(0);
+        if (index >= header->count || (!presentation && header->count > 1))
+            throw std::string_view("expected a DTS-HD presentation index");
+        const auto& title = header->presentations[index];
         std::cout << R"({"sample_rate":)" << title.rate << R"(,"delay":)" << title.delay
                   << R"(,"samples":)" << title.samples << "}\n";
     } else {
         std::cout << "null\n";
     }
-    CodedInput input(argv[1]);
+    ExssSelection selection{input.core_selection(presentation)};
     CoreSubbands decoder(coding);
     CoreSpan span;
     std::vector<Interval> intervals;
-    ExssStatics statics;
     while (input.next()) {
-        auto unit = input.parse([&](auto b, bool end) { return inspect_exss_chain(b, end, statics); });
+        auto unit = input.parse([&](auto b, bool end) { return inspect_exss_chain(b, end, selection.statics); });
         const auto packet = input.view().first(unit.consumed_bytes);
+        if (const auto error = selection.apply(unit, packet); !error.empty()) throw error;
         const auto parts = extensions(unit, packet);
         const bool split = !unit.has_core();
         if (split && unit.asset().component_mask != 0x50)
             throw std::string_view("expected one Core or a fragmented Core with XXCH");
         if (const auto error = span.push(unit, packet); !error.empty()) throw error;
         if (!split) {
-            report(input.offset, complete(decoder, unit, parts));
+            report(input.offset, complete(decoder, unit, parts), unit.core.in_exss ? &unit.core : nullptr);
         } else {
             // Construction 20 carries a separate XXCH for each ExSS interval.
             // CoreSpan bounds the group and checks its clock before decoding.

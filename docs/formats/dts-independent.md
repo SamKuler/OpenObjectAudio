@@ -47,7 +47,13 @@ C 读取器经 Python 包装逐一选择预卷起点。从首个 XLL 同步位�
 
 [dcadec 公开测试集](https://github.com/foo86/dcadec-samples/blob/8665d5718888f2b9192516f86014cc3642ed653a/README)的 X96 + XXCH、XBR + XCh 和 XLL + XCh 三条流均在次解码器标志后结束描述符。19 条流的[复验](dts.md#其他参考信号)覆盖 18 条 Core、8 条有损扩展和 9 条 XLL，后者共 227,328 个有效声道样本与独立 WAV 一致。
 
-另一条 5.1 试验流使用同一编码器、24 位母带和 4 Mb/s 上限。AU 10（从 0 计）的 80 位描述符以 `nuDTSHDStreamID` 结束，缺少两个版本都要求的次解码器标志。读取器返回 `short_dts_hd_header`，该变体单列在成功对照范围之外。
+### 5.1 限峰续包的描述符边界
+
+用[制样程序](../../tests/fixtures/dts_reference.rs)的 `master(24, 6, 24, signal)`，将 `Config::reference(Layout::FivePointOne, 24)` 的 `peak.ceiling` 设为 `4_000_000`。[固定版本的编码器](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/master.rs#L1151-L1155)在无导航字时给出空尾部。[描述符写入器](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/exss.rs#L504-L509)把流 ID 结束位置加上尾部位数，再向上取整到整字节。若 ID 恰好在字节边界结束，描述符就缺失次解码器标志。
+
+从零计数的 AU 10、15、19、23 均命中该条件。首处位于字节偏移 31,228 的 ExSS。描述符从该帧第 106 位起，占 80 位，后续第 186 位已属于外层 `bBcCorePresent`。严格读取返回 `short_dts_hd_header`。
+
+对照组在制样器的 `header` 计算长度前，将空尾部设为两位零，显式写入次解码器和 Rev2 标志。两份码流长度均为 103,848 字节，相差 20 个头部字节。24 个 Core 与 XLL 载荷逐字节相同。修正声明后，12,288 帧、73,728 个声道样本与编码前的整数母带逐位一致，Core 回退次数为零。23 个预卷后缀和 6 个定位区间另核对 847,872 和 16,236 个声道样本，均与母带一致。上述对照用于定位描述符问题，原版编码器的互通通过数单列。
 
 ## dtshd 文件直接读取
 
@@ -81,7 +87,7 @@ C 读取器经 Python 包装逐一选择预卷起点。从首个 XLL 同步位�
 
 随附 WAV 的 38 路全频声道均通过，信噪比为 98.74–112.13 dB。差异集中在 LFE 插值。[dcadec 的命令行选项](https://github.com/foo86/dcadec/blob/v0.2.0/dcadec.c#L222-L245)中，`-b` 强制 Core 定点解码，这六条流的 `LFF=2` 选择[定点 FIR](https://github.com/foo86/dcadec/blob/v0.2.0/libdcadec/core_decoder.c#L1031-L1044)。在浮点模式切换 `-f` 与 `-i` 时，38 路全频 WAV 逐字节相同，仅 LFE 变化。`-i` 的 LFE 与随附 WAV 在四条 48 kHz 码流上逐位一致，两条 96 kHz 码流的最大绝对差分别为 1、2 个 Q23 单位。
 
-OOA 与 `-b` 在 44 路、120,832 个样本上逐位一致。OOA 的[定点响应测量](../../third_party/etsi/README.md#dts-core-响应测量)也使用 dcadec，这项结果验证同一滤波选择下的解码一致性。原编码器和随附 WAV 的生成设置待确认。和差编码另需含对应标志的输入。
+OOA 与 `-b` 在 44 路、120,832 个样本上逐位一致。OOA 的[定点响应测量](../../third_party/etsi/README.md#dts-core-响应测量)也使用 dcadec，这项结果验证同一滤波选择下的解码一致性。原编码器和随附 WAV 的生成设置待确认。
 
 复验时将 `DCADEC_SOURCE` 指向[固定版本源码](../../third_party/etsi/dts-pinned.json)的解压目录，`DCADEC_SAMPLES` 指向样本目录，`OOA_BUILD` 指向含 `ooa_streams` 和 `ooa_dts_hra_activity` 的 DTS VQ 测试构建。以下命令按原生声道分别导出 WAV。每份 JSON 的 `passed` 表示该条码流的核对结果。
 
@@ -112,6 +118,18 @@ do
     done
 done
 ```
+
+## HRA 节目与和差声道
+
+`verify_dts_hra.py check` 用 `--presentation N` 选择节目，每个 AU 按逻辑资产 ID 定位，允许目录换序。`.dtshd` 使用该节目的 `AUPR-HDR`。MP4 和 Matroska 另加 `--coded-stream K` 选择编辑、裁剪前的编码轨。两个编号均从 0 开始。裸流和容器编码轨用 `--delay` 指定参考 WAV 起点，单位为每声道的输出样本。
+
+[选轨测试](../../tests/dts_hra_reference.py)对同一份 48 kHz HRA 使用 `--presentation 0` 读取多节目文件，使用 `--coded-stream 1 --presentation 0 --delay 512` 读取 Matroska。节目 0 绑定资产 2，`--require xxch sums` 只命中 AU 1、2。外层 Core 的 SUMF 属于另一个节目。可运行 `ctest --test-dir "$OOA_BUILD" -R '^ooa\.dts_hra_reference$' --output-on-failure` 复验。
+
+**修正与和差的次序。** 上述测试集的 `xbr_xxch_71_24_48_3840.dtshd` 和 `x96_xxch_71_24_96_3840.dtshd` 各有 6 个 AU。用 dcadec 0.2.0 分别解出原件的 Core 子带 $B$ 和含修正的子带 $T$。X96 对照将 $B$ 的高 32 带置零。AU 1 至 5 的前置、环绕两对主声道均有非零修正 $T-B$。
+
+外部实验在 [dcadec 定点合成器入口](https://github.com/foo86/dcadec/blob/v0.2.0/libdcadec/core_decoder.c#L1009-L1023)按 [ETSI TS 102 114 C.3.5](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208) 独立施加 $A(M,S)=(M+S,M-S)$，保留预测历史。两份原件的 SUMF、SUMS 都为零。在送入 OOA 的副本中，将每个 Core 偏移 12 处的字节与掩码按位或（`20` 为 SUMF，`10` 为 SUMS）。每份分别测试恒定掩码 `00`、`20`、`10`、`30` 和逐 AU 切换 `00 30 20 10 30 00`（十六进制）。
+
+以 $A(T)$ 合成参考 PCM，按扬声器重排后，10 组完整输出的 368,640 个 Q23 声道值逐位一致，其中改标志的 8 组占 294,912 个。反例先变换 Core 再加修正，即 $A(B)+(T-B)$，共 72,239 个值不同，差异只在启用和差的声道对上。此实验验证运算次序，独立编码器原生置位且同帧带非零修正的样本仍待验证。
 
 ## 复验
 

@@ -67,7 +67,7 @@ def prepare(prefix, rate, layout):
     return {k: {'path': str(p), 'sha256': sha256(p)} for k, p in paths.items()}
 
 
-def coverage(rows, activity, required, rate, delay, length):
+def coverage(rows, activity, required, rate, delay, length, asset_index):
     """Count simultaneous raw flags and nonzero corrections on the requested coded pair."""
     pairs = []
     if required & {'sumf', 'amode3'}:
@@ -84,30 +84,34 @@ def coverage(rows, activity, required, rate, delay, length):
     for i, (row, masks) in enumerate(zip(rows, activity)):
         if row['offset'] != masks['offset']:
             raise ValueError(f'AU {i}: activity and inspect disagree on byte offset')
-        if 'core_window' in masks:
-            row.update(masks.pop('core_window'))
-        flags = {key for key in ('sumf', 'sums') if row[key]}
-        if row['audio_mode'] == 3:
+        core = masks.pop('core_window', row)
+        flags = {key for key in ('sumf', 'sums') if core[key]}
+        if core['audio_mode'] == 3:
             flags.add('amode3')
         flag_counts.update(flags)
         # Table 7-15 combines Core-substream and ExSS component flags.
-        mask = row['assets'][0]['component_mask'] if row.get('assets') else 0
+        mask = 0
+        if row.get('assets'):
+            asset = next((a for a in row['assets'] if a['index'] == asset_index), None)
+            if asset is None:
+                raise ValueError(f'AU {i}: expected selected asset {asset_index}')
+            mask = asset['component_mask']
         declared = set()
-        if mask & 0x042 or row.get('core_extension_id') == 6:
+        if mask & 0x042 or core.get('core_extension_id') == 6:
             declared.add('xxch')
         if mask & 0x020:
             declared.add('xbr')
-        if mask & 0x084 or row.get('core_extension_id') == 2:
+        if mask & 0x084 or core.get('core_extension_id') == 2:
             declared.add('x96')
         layers.update(declared)
         factor = 2 if 'x96' in declared else 1
-        if row['core_rate_hz'] * factor != rate:
+        if core['core_rate_hz'] * factor != rate:
             raise ValueError(f'AU {i}: decoded rate disagrees with Core and X96')
-        end = position + factor * row.get('core_output_samples', row['core_samples'])
+        end = position + factor * core.get('core_output_samples', core['core_samples'])
         # Keep trimmed preroll out of the coverage count even when it excites a layer.
         included = position >= delay and end <= delay + length
-        units.append(dict(audio_mode=row['audio_mode'], sumf=row['sumf'], sums=row['sums'],
-                          core_extension_id=row.get('core_extension_id'), component_mask=mask,
+        units.append(dict(audio_mode=core['audio_mode'], sumf=core['sumf'], sums=core['sums'],
+                          core_extension_id=core.get('core_extension_id'), component_mask=mask,
                           compared_in_full=included, **masks))
         if included and required <= flags | declared:
             active = all(masks[k] for k in required.intersection(LAYERS))
@@ -139,10 +143,15 @@ def compare(path, values, rate, threshold):
 def check(args):
     tool = args.streams.resolve()
     probe = tool.with_name('ooa_dts_hra_activity' + tool.suffix)
-    joint = ['--joint-coding', args.joint_coding] if args.joint_coding else []
+    track = ['--coded-stream', str(args.coded_stream)] if args.coded_stream is not None else []
+    options = track.copy()
+    if args.presentation is not None:
+        options.extend(['--presentation', str(args.presentation)])
+    if args.joint_coding:
+        options.extend(['--joint-coding', args.joint_coding])
     with tempfile.TemporaryDirectory() as work:
         out = Path(work) / 'bed.f32le'
-        meta = json.loads(subprocess.check_output([tool, 'decode', 'dts-hra', args.input, out, *joint]))
+        meta = json.loads(subprocess.check_output([tool, 'decode', 'dts-hra', args.input, out, *options]))
         if meta['backend_profile'] != 'native_hra' or meta['fallback_units']:
             raise ValueError('expected complete HRA decoding')
         pcm = floats(out.read_bytes())
@@ -154,21 +163,21 @@ def check(args):
     if expected != supplied:
         raise ValueError(f'WAV channel mismatch: missing {sorted(expected - supplied)}, '
                          f'unmapped {sorted(supplied - expected)}')
-    rows = [json.loads(row) for row in subprocess.check_output([tool, 'inspect', 'dts', args.input]).splitlines()]
-    timing, *activity = map(json.loads, subprocess.check_output([probe, args.input, *joint]).splitlines())
+    rows = [json.loads(row) for row in subprocess.check_output([tool, 'inspect', 'dts', args.input, *track]).splitlines()]
+    timing, *activity = map(json.loads, subprocess.check_output([probe, args.input, *options]).splitlines())
     if timing:
         delay, length = timing['delay'], timing['samples']
         if rate != timing['sample_rate'] or args.delay not in (None, delay):
             raise ValueError('sample rate or delay differs from AUPR-HDR')
     else:
         if args.delay is None:
-            raise ValueError('raw DTS requires --delay in decoded samples')
+            raise ValueError('raw DTS and coded tracks require --delay in decoded samples')
         delay = args.delay
         with FloatWave(wave_path(args.prefix, meta['speakers'][0])) as wav:
             length = wav.frames
     if delay < 0 or length <= 0 or delay + length > frames:
         raise ValueError('reference interval lies outside the decoded audio')
-    evidence = coverage(rows, activity, set(args.require), rate, delay, length)
+    evidence = coverage(rows, activity, set(args.require), rate, delay, length, meta.get('asset_index', 0))
     if len(rows) != meta['access_units'] or evidence['coded_frames'] != frames:
         raise ValueError('inspected units or output clock differ from decoded audio')
     results = {}
@@ -176,6 +185,7 @@ def check(args):
         values = pcm[delay*channels+i:(delay+length)*channels:channels]
         results[role] = compare(wave_path(args.prefix, role), values, rate, args.min_snr_db)
     return dict(source=args.source, reference_kind=args.reference_kind, input_sha256=sha256(args.input),
+                coded_stream=args.coded_stream, presentation=args.presentation, asset_index=meta.get('asset_index'),
                 joint_coding=meta.get('joint_coding', 'automatic'),
                 streams_sha256=sha256(tool), activity_probe_sha256=sha256(probe),
                 sample_rate=rate, delay=delay, delay_source='AUPR-HDR' if timing else 'supplied',
@@ -190,12 +200,14 @@ def main():
     make.add_argument('prefix', type=Path)
     make.add_argument('--rate', type=int, required=True, choices=(44100, 48000, 88200, 96000))
     make.add_argument('--layout', choices=LAYOUTS, required=True)
-    run = subs.add_parser('check', help='measure one raw or single-programme .dtshd HRA encode')
+    run = subs.add_parser('check', help='measure one HRA presentation in a file or coded track')
     run.add_argument('streams', type=Path, help='ooa_streams in the DTS VQ test build')
     run.add_argument('input', type=Path)
     run.add_argument('prefix', type=Path, help='mono reference stem, e.g. refs/probe for refs/probe_L.wav')
     run.add_argument('--source', required=True, help='reported encoder/version or corpus revision')
     run.add_argument('--reference-kind', choices=('master', 'decoder', 'self-test'), required=True)
+    run.add_argument('--coded-stream', type=int, help='MP4 or Matroska track index, before edits and trims')
+    run.add_argument('--presentation', type=int, choices=range(8), help='DTS-HD presentation index')
     run.add_argument('--joint-coding', choices=('local', 'dca'),
                      help='select the same joint source numbering for PCM and subband activity')
     run.add_argument('--delay', type=int, help='raw input delay at output rate, read from AUPR-HDR for .dtshd')
