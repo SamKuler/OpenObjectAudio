@@ -100,13 +100,13 @@ struct AdmSerialReceiver::Impl {
 
     // Frames delivered.
     std::optional<std::int64_t> pcm_end;
-    std::optional<Wide> offset;
     struct Last {
         std::optional<std::string> flow;
         std::uint64_t counter;
         std::optional<std::uint32_t> chunk;
         bool final;
         std::int64_t timestamp;
+        Wide offset; // Recording sample minus S-ADM frame start.
     };
     std::optional<Last> last;
 
@@ -128,17 +128,18 @@ struct AdmSerialReceiver::Impl {
         while (recent.size() > history) recent.pop_front();
     }
 
+    Wide media_ticks(const Wide& pcm) const {
+        if (!media_clock) return pcm;
+        return media_clock->timestamp + rescale_delta(pcm - media_clock->pcm_sample,
+                                                       options.sample_rate, media_clock->ticks_per_second);
+    }
+
     std::optional<std::int64_t> unwrap_time(std::uint64_t raw) const {
         if (!last && !media_clock) return static_cast<std::int64_t>(raw);
         // A frame can last more than half a counter cycle. Unwrap the
         // gap from the known PCM end projected into transport ticks.
         Wide expected = last ? last->timestamp : media_clock->timestamp;
-        if (pcm_end) {
-            expected = *pcm_end;
-            if (media_clock)
-                expected = media_clock->timestamp + rescale_delta(expected - media_clock->pcm_sample,
-                                                                  options.sample_rate, media_clock->ticks_per_second);
-        }
+        if (pcm_end) expected = media_ticks(*pcm_end);
         const Wide cycle = Wide{1} << options.timestamp_bits;
         Wide wire_time = expected % cycle;
         if (wire_time < 0) wire_time += cycle;
@@ -192,9 +193,17 @@ struct AdmSerialReceiver::Impl {
             return drop(AdmSerialDropReason::invalid);
         }
         Wide pcm = d.timestamp;
-        if (media_clock)
+        if (media_clock) {
             pcm = media_clock->pcm_sample + rescale_delta(pcm - media_clock->timestamp,
                                                           media_clock->ticks_per_second, options.sample_rate);
+            // Several PCM samples can share one coarse tick. Preserve the
+            // flow's exact sample offset only when it predicts this tick
+            // and the sample has not already been consumed.
+            if (media_clock->ticks_per_second < options.sample_rate && last && last->flow == h.flow_id) {
+                const Wide aligned = last->offset + *start;
+                if ((!pcm_end || aligned >= *pcm_end) && media_ticks(aligned) == d.timestamp) pcm = aligned;
+            }
+        }
         constexpr auto high = std::numeric_limits<std::int64_t>::max();
         if (!timestamp || pcm < std::numeric_limits<std::int64_t>::min() || pcm + *duration > high ||
             (pcm_end && pcm - *pcm_end > high)) {
@@ -236,9 +245,8 @@ struct AdmSerialReceiver::Impl {
             pcm_end = d.pcm_start + d.pcm_count;
         }
         const Wide shift = Wide{d.pcm_start} - d.frame_start;
-        d.realigned = offset && *offset != shift;
-        offset = shift;
-        last = Last{std::move(h.flow_id), h.counter, h.chunk, final, d.timestamp};
+        d.realigned = last && last->offset != shift;
+        last = Last{std::move(h.flow_id), h.counter, h.chunk, final, d.timestamp, shift};
         out.push_back(std::move(d));
     }
 

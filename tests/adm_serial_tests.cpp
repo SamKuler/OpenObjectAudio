@@ -2043,6 +2043,87 @@ void receiver_media_clock() {
     }
 }
 
+void receiver_coarse_media_clock() {
+    // 24000/1001 fps: each frame spans 3753.75 ticks at 90 kHz. At
+    // 192 kHz, converting the rounded starts back in isolation yields
+    // 8009, 16017 and 24023 samples instead of 8008, 16016 and 24024.
+    const auto video = [](std::string text, unsigned k) {
+        const auto stamp = time(10, k);
+        text.replace(text.find(stamp), stamp.size(), std::to_string(36'000 * 24'000 + k * 1001) + "S24000");
+        static const std::regex start(R"re( rtime="[^"]+")re"), duration(R"re( duration="[^"]+")re");
+        char rtime[48];
+        std::snprintf(rtime, sizeof rtime, " rtime=\"00:00:00.%05uS24000\"", k * 1001);
+        text = std::regex_replace(text, start, rtime);
+        return std::regex_replace(text, duration, " duration=\"00:00:00.01001S24000\"");
+    };
+
+    for (unsigned hz : {48'000u, 96'000u, 192'000u}) {
+        const auto count = hz / 24'000 * 1001;
+        constexpr std::int64_t anchor = (std::int64_t{1} << 33) - 5000;
+        auto receiver = AdmSerialReceiver::create_with_clock(
+            {.sample_rate = hz, .sequence_bits = 8, .timestamp_bits = 16}, {90'000, anchor, 0});
+        auto serial = AdmSerialReader::create({.sample_rate = hz, .channels = 2});
+        std::vector<float> audio(2 * frames * count);
+        unsigned seq = 252;
+        for (unsigned k = 0; k < frames; ++k) {
+            audio[2 * k * count + 1] = 0.5f;
+            const auto stamp = static_cast<std::uint64_t>(anchor + (k * 15015 + 2) / 4);
+            // Lose wire number 255, then recover with all four chunks of
+            // frame 3 after both sequence and timestamp have wrapped.
+            const auto docs = k == 2 ? divided(full(k), rotation(0)) : std::vector{frame(full(k))};
+            for (const auto& doc : docs) {
+                const auto text = video(doc, k);
+                const std::string_view bytes(text);
+                CHECK(receiver->receive({seq++, stamp, 0, true, false, bytes.substr(0, 100)}).empty());
+                if (k == 1) ++seq;
+                else CHECK(receiver->receive({seq++, stamp, 0, false, true, bytes.substr(100)}).empty());
+            }
+        }
+        unsigned delivered = 0;
+        for (const auto& d : receiver->finish()) {
+            if (d.kind != AdmSerialDeliveryKind::document) continue;
+            const auto k = d.counter - 1;
+            CHECK(k < frames && k != 1 && d.pcm_start == static_cast<std::int64_t>(k * count));
+            CHECK(!d.realigned && d.timestamp == anchor + static_cast<std::int64_t>((k * 15015 + 2) / 4));
+            const auto header = serial->push(d.document);
+            if (!d.pcm_count) continue;
+            CHECK(d.pcm_count == count && (!k || d.pcm_skip == (k == 2 ? count : 0)));
+            CHECK(header.status == (k == 2 ? AdmSerialStatus::resynchronised : AdmSerialStatus::presented));
+            const auto scene = serial->read(audio.data() + 2 * d.pcm_start, count);
+            CHECK(scene && scene->data().info.start_sample == d.pcm_start);
+            const auto* track = scene->plane(serial->metadata()->elements.at(0).signal);
+            CHECK(track && track->samples.front() == 0.5f);
+            if (k == 3) {
+                const auto& object = std::get<MonoObject>(scene->data().elements.front().content);
+                const auto& motion = std::get<AdmRamp<AdmPolarState>>(object.initial);
+                CHECK(motion.first.azimuth == -6 && motion.last.azimuth == 6);
+            }
+            ++delivered;
+        }
+        CHECK(delivered == frames - 1);
+    }
+
+    // A different flow cannot inherit the offset. A real tick change
+    // also overrides the predicted start, including a backwards jump.
+    const auto pair = [&](unsigned tick, bool new_flow, unsigned first_count = 8008) {
+        auto receiver = AdmSerialReceiver::create_with_clock({.sample_rate = 192'000}, {90'000, 0, 0});
+        const auto first = edit(full(0), time(0, 1), std::to_string(first_count) + "S192000");
+        auto second = video(frame(full(1)), 1);
+        if (new_flow) second.replace(second.find("0f3c2a7e"), 8, "1f3c2a7e");
+        CHECK(receiver->receive({0, 0, 0, true, true, first}).empty());
+        CHECK(receiver->receive({1, tick, 0, true, true, second}).empty());
+        return receiver->finish().at(1);
+    };
+    const auto changed = pair(3754, true), later = pair(3755, false);
+    CHECK(changed.pcm_start == 8009 && changed.realigned && changed.pcm_skip == 1);
+    CHECK(later.pcm_start == 8011 && later.realigned && later.pcm_skip == 3);
+    CHECK(pair(3753, false).drop == AdmSerialDropReason::overlap);
+    // Tick 3754 names both 8008 and 8009. If the previous frame used
+    // 8008 already, switch to 8009 instead of creating an overlap.
+    const auto used = pair(3754, false, 8009);
+    CHECK(used.pcm_start == 8009 && used.realigned && used.pcm_skip == 0);
+}
+
 void receiver_media_boundaries() {
     AdmSerialReceiverOptions options{.sample_rate = rate, .timestamp_bits = 64};
     REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
@@ -2285,6 +2366,7 @@ int main() {
         receiver_deadlines();
         receiver_counter_edges();
         receiver_media_clock();
+        receiver_coarse_media_clock();
         receiver_media_boundaries();
         receiver_alignment();
         receiver_resume_divided_clock();

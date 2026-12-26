@@ -283,8 +283,10 @@ struct AdmSerialDelivery {
 class AdmSerialReceiver final {
 public:
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create(AdmSerialReceiverOptions options);
-    // Convert each timestamp relative to the fixed anchor, rounding once to
-    // the nearest PCM sample (ties toward later time). No PCM resampling.
+    // Round from the fixed anchor to the nearest sample (ties go later).
+    // If several samples share a tick, prefer the same flow's previous
+    // PCM-to-frame offset when it matches the tick without overlap.
+    // No drift estimation or PCM resampling.
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock(
         AdmSerialReceiverOptions options, AdmSerialMediaClock clock);
     OOA_CPP_PUBLIC ~AdmSerialReceiver() noexcept;
