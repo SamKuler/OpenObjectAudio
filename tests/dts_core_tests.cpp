@@ -24,9 +24,15 @@ void history() {
     CHECK(warm && warm.pcm != cold.pcm);
     CHECK(decoder.decode(bytes).pcm == warm.pcm);
     // One 512-sample frame of silence flushes the bank.
-    const auto tail = decoder.decode(core(192, false, 0));
+    auto silence = core(192, false, 0);
+    const auto tail = decoder.decode(silence);
     CHECK(tail && std::ranges::any_of(tail.pcm, [](float x) { return x != 0; }));
     CHECK(decoder.decode(bytes).pcm == cold.pcm);
+
+    // libdcaenc flushes the filter bank with a full window marked FTYPE=0, SHORT=31.
+    silence[4] &= 0x7f;
+    const auto flush = decoder.decode(silence);
+    CHECK(flush && flush.frames == 512 && !flush.core_padding_samples && flush.pcm == tail.pcm);
     decoder.reset();
     for (std::size_t i = 0; i < bytes.size(); i += 2) std::swap(bytes[i], bytes[i + 1]);
     CHECK(decoder.decode(bytes).pcm == cold.pcm);

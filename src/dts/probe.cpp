@@ -79,8 +79,11 @@ std::string_view core_header(DtsFrame& frame, Bytes bytes) noexcept {
     frame.lfe = (h[10] >> 1) & 3;
     frame.encoder_version = (h[crc ? 13 : 11] >> 3) & 15;
 
-    if (frame.termination != (frame.short_code < 31)) return "invalid_dts_short";
-    if (frame.blocks < 6 || (!frame.termination && !std::has_single_bit(frame.blocks)))
+    // libdcaenc marks its final full window FTYPE=0 with the normal SHORT
+    // code. Keep the termination flag and require a normal window for 31.
+    const bool normal_window = frame.short_code == 31;
+    if (!frame.termination && !normal_window) return "invalid_dts_short";
+    if (frame.blocks < 6 || (normal_window && !std::has_single_bit(frame.blocks)))
         return "invalid_dts_blocks";
     if (frame.core_bytes < 96) return "invalid_dts_size";
     if (!frame.sample_rate) return "invalid_dts_sample_rate";

@@ -132,6 +132,14 @@ void declarations() {
         CHECK(frame.samples == 32 * blocks && frame.sample_rate == 44100 && frame.rate_code == 29);
         CHECK(frame.audio_mode == 9 && frame.lfe == 2 && frame.encoder_version == 8);
         CHECK(frame.extension_present && frame.extension_id == 6);
+
+        // An aligned termination retains FTYPE even though SHORT reports no deficit.
+        put(data, 32, 1, 0);
+        const auto aligned = probe_dts_frame(data);
+        CHECK(aligned.status == DtsProbeStatus::frame_ready && aligned.frame.termination);
+        CHECK(aligned.frame.short_code == 31 && aligned.frame.samples == frame.samples);
+        CHECK(aligned.frame.padding_samples() == 0);
+        put(data, 32, 1, 1);
     }
     put(data, 32, 6, 17); // Termination, SHORT=17.
     put(data, 39, 7, 5);
@@ -168,7 +176,10 @@ void malformed() {
         reject(Bytes(data).first(14));
     };
     field(33, 5, 30); // SHORT in normal frame.
-    field(32, 1, 0); // A termination frame needs a deficit code.
+    bad = core();
+    put(bad, 32, 1, 0);
+    put(bad, 39, 7, 23); // SHORT=31 requires a normal window, even for whole subsubframes.
+    reject(bad);
     field(39, 7, 4);
     field(39, 7, 16); // Non-power-of-two normal block count.
     field(66, 4, 15);
