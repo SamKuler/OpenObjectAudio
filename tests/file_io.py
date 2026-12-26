@@ -19,6 +19,7 @@ from cli_tests import (ROOM_44100, eac3_crc, ec3_specific_box, ebml, matroska, m
 from python_wrapper_tests import preload_sanitizer, wav_planes
 from truehd_containers import access_units
 from truehd_render import timeline
+from truehd_render_clock import stream as truehd_stream
 
 ROOM = Path(__file__).with_name("c_api_room.ec3")
 VP8 = ebml("83", b"\x01") + ebml("86", b"V_VP8") + ebml("e0", ebml("b0", b"\x10") + ebml("ba", b"\x10"))
@@ -369,6 +370,45 @@ class FileTests(unittest.TestCase):
             b.seek(sample=6103)
             self.drain(a, thd, 143)
             self.drain(b, joc, 6103)
+
+    def test_truehd_matroska_header_stripping_per_lace(self):
+        caps = lib.capabilities()
+        if not caps["truehd_render"]:
+            self.skipTest("requires TrueHD rendering")
+        # These four AU boundaries share their first byte. The first packet
+        # exceeds 64 KiB and the second Block packs three unequal laces.
+        starts = (0, 86, 103, 120, 137)
+        data = truehd_stream(starts[-1] * 40)
+        units = access_units(data)
+        packets = [b"".join(units[a:b])[1:] for a, b in zip(starts, starts[1:])]
+        compression = ebml("4254", b"\x03") + ebml("4255", data[:1])
+        encoding = ebml("6d80", ebml("6240", ebml("5034", compression)))
+        track = mkv_audio(b"A_TRUEHD", channels=8, codec_delay_ns=1_000_000) + encoding
+        path = self.work / "stripped.mka"
+        path.write_bytes(matroska_tracks([track], [
+            (1, 0, packets[0], 1_000_000),
+            (1, 72, packets[1:], -15_000_000, "ebml", 42)]))
+
+        raw = self.work / "clock.thd"
+        raw.write_bytes(data)
+        boundary = starts[1] * 40
+        layouts = ["5.1", "binaural"] if caps["truehd_binaural"] else ["5.1"]
+        for layout in layouts:
+            wave = self.work / f"clock-{layout}.wav"
+            subprocess.run([cli, "render", raw, "--target", layout, "-o", wave], check=True, stdout=subprocess.DEVNULL)
+            # CodecDelay and the first Block's tail each remove 48 frames.
+            # The second Block loses one whole 680-frame lace plus 40 frames.
+            expected = [p[48:boundary - 48] + p[boundary + 720:] for p in wav_planes(wave)]
+            index = self.work / f"clock-{layout}.idx"
+            for reused in (False, True):
+                with self.subTest(layout=layout, reused=reused), lib.open(
+                        path, layout=layout, index_path=index) as audio:
+                    self.assertEqual(audio.stats.index_reused, reused)
+                    self.assertEqual(audio.stats.scan_bytes, 0 if reused else len(data))
+                    self.assertEqual(audio.frame_count, 4664)
+                    for pos in (4600, boundary - 96 - 1, 0):
+                        audio.seek(sample=pos)
+                        self.drain(audio, expected, pos, 157)
 
     def test_laced_block_edges_and_codec_delay(self):
         _, ref = self.reference("5.1")
