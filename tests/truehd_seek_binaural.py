@@ -12,7 +12,7 @@ import unittest
 from truehd_eight import pack
 from truehd_fourth import THREE, evolution, fourth, minor, plain_block
 from truehd_probe import unit
-from truehd_render import points, timeline
+from truehd_render import points, ramp, timeline
 from truehd_render_binaural import EARS, FILTERS, speaker_sweep
 from truehd_render_clock import FRAMES, WRAP, stream
 from truehd_seek import SeekCase
@@ -139,6 +139,27 @@ class BinauralSeekTests(SeekCase):
         self.invoke(data, '0 1\n352 2', '--target', 'binaural', reject=True)
         late = timeline(last_extra=evolution(points('L'), 33))
         self.invoke(late, '0 1', '--target', 'binaural', reject=True)
+
+    def test_timed_objects_across_edited_fragments(self):
+        from truehd_containers import access_units, audible, edit_list
+        from truehd_fragmented import split_fragments
+
+        # The middle payload covers [87, 336), crossing a major sync.
+        # The last one reaches the final audible sample in a shortened AU.
+        last = points('L', timing=ramp(16))
+        raw = timeline(last_extra=evolution(last, 16))
+        edits = edit_list((300, 60), (-1, 5), (56, 80), (320, 40), version=1)
+        poses = [(0, turn(-.6)), (255, turn(.8)), (500, turn(0))]
+        with tempfile.TemporaryDirectory() as tmp:
+            options = ('--target', 'binaural', '--head-poses', self.poses_file(tmp, poses))
+            pcm, _ = self.invoke(raw, '0 353', *options)
+            expected = audible(pcm, [(300, 353), 5, (56, 136), (320, 353)], EARS.size)
+            for duration in (17, 24):
+                # The endpoint may include the encoder's seven padding samples.
+                data = timeline(last_extra=evolution(last, 16, duration=duration), second_duration=249)
+                movie = split_fragments(access_units(data), edits=edits)
+                self.check_ranges(movie, expected, 2, [(0, 171), (135, 36), (51, 12), (170, 1), (51, 12)],
+                                  *options, '--interval', '40')
 
     def test_partial_first_block_and_offset_opt_in(self):
         values = (0, 96, 0)

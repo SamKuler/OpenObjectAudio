@@ -292,6 +292,35 @@ class TruehdFileTests(unittest.TestCase):
                     lib.render_file(path, self.work / "short.wav", layout="7.1.4", start_sample=180, frame_count=6)
                 self.assertEqual(set(self.work.iterdir()), before)
 
+    def test_duration_checked_on_coded_clock_after_seek(self):
+        from ooa import render
+        if not hasattr(render, "POLAR_PROFILE") or lib.io_abi < (1, 3) or lib.abi < (1, 107):
+            self.skipTest("requires a custom TrueHD target")
+        speakers = polar_outputs(ooa.Speaker)
+        with lib.truehd_reader(layout=speakers) as reader:
+            ref = concatenate(reader.decode([timeline()]))
+        edits = edit_list((0, 98), (-1, 4), (300, 60), (55, 32))
+        expected = splice(ref, [(0, 98), 4, (300, 353), (55, 87)])
+        # The payload starts at 87. All 266 valid frames remain covered,
+        # independent of silence, skipped samples and repeated edits.
+        for duration in (266, 265, 274):
+            units = access_units(timeline(second_duration=duration))
+            path = self.source("interval.mp4", split_fragments(units, edits=edits))
+            with self.subTest(duration=duration), lib.open(path, layout=speakers) as audio:
+                self.consume(audio, expected, 0, 103, size=21)
+                if duration == 266:
+                    for start in (154, 54, 108):
+                        audio.seek(sample=start)
+                        self.consume(audio, expected, start, size=19)
+                else:
+                    # One sample short, or beyond the nominal end. Neither
+                    # the edit nor the final seek can conceal the failure.
+                    with self.assertRaises(ooa.Error) as failure:
+                        audio.seek(sample=audio.frame_count)
+                    self.assertEqual(failure.exception.status_name, "unsupported")
+                    self.assertEqual(failure.exception.diagnostic["byte"], sum(map(len, units[:2])))
+                    self.consume(audio, expected, 103, 112)
+
     def test_repeated_edits_share_coded_pcm(self):
         # These windows span the split length field and the shortened final AU.
         # The audible cursor advances through silence while both stay reusable.

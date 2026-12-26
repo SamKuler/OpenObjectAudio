@@ -125,7 +125,7 @@ build/ooa truehd seek --target 7.1.4 --stream 1 --interval 24000 --max-checkpoin
 
 [容器字节映射](../../src/cli/packet_seek_source.hpp)合并物理连续的包，按文件位置变化记录区间。MKV 的每个 lace 使用索引中的有效载荷偏移。采用 Header Stripping 的轨道把每个 lace 映射到两个文件区间，依次读取共享的 ContentCompSettings 帧头和该 lace 的有效载荷。顺序解码、索引跳转和缓存重开还原相同字节。相邻裁剪段连续解码。计入双耳前瞻后，裁剪区内的快照可跳过至少一个完整 AU 时，读取器直接恢复后段的解码与对象状态。索引占用包括受限的工作线程副本，以及随文件中物理断点和可听区间增长的映射表。索引只在本次打开期间有效。宿主边播放边建索引见 [C++20 读取接口](../HOST_API.md#truehd-随机读取)。
 
-双耳快照保留当前未满的输入块、待交付的两路输出和最近 `ceil(L/256)` 个完整输入块，其中 L 是所选滤波器长度。恢复时按时间顺序重建卷积历史。以 48 kHz、固定头位和同一滤波器读取，补偿 255 帧延迟，最后一个区间可取排空块的有效前缀。双耳快照较大，长文件可用 `--max-checkpoints` 限制内存占用，例如从 32 个开始。滤波器历史的恢复在宿主工作线程运行。
+双耳快照保留当前未满的输入块、待交付的两路输出和最近 `ceil(L/256)` 个完整输入块，其中 L 是所选滤波器长度。恢复时按时间顺序重建卷积历史，补偿 255 帧延迟，最后一个区间可取排空块的有效前缀。`ooa truehd seek --target binaural` 还可用 `--head-poses FILE` 预排头部轨迹。每行按 `frame w x y z` 给出编辑前的帧号和单位四元数。重复编辑沿用原帧的姿态。双耳快照较大，长文件可用 `--max-checkpoints` 限制内存占用，例如从 32 个开始。滤波器历史的恢复在宿主工作线程运行。
 
 运行[乱序对照](../../tests/truehd_seek.py)的 `--measure` 模式可复现 40.96 秒自写信号的 24 个区间。该用例跨越重启点、时钟回绕和已排队的对象更新。它将每批 PCM 与连续渲染切片逐字节比较，打印不同快照预算的建表、回读时间和读取量。性能随机器和文件缓存状态变化。
 
@@ -228,11 +228,11 @@ cmake --build build --target ooa_cli --config Release
 build/ooa truehd render --target binaural --filters oar-direct objects.thd headphones.f32le
 ```
 
-`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具保留滤波历史，补偿 256 帧处理块产生的 255 采样延迟，末尾排空滤波器并裁至源音频的有效长度。截取范围使用补偿后的时钟。文件工具使用固定头位。ABI 1.106 的 C 读取器和 C++ 区间索引另接受[预排头部轨迹](../HOST_API.md#truehd-预排头部运动)，虚拟扬声器随头部转动保持在场景中的原位。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
+`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具保留滤波历史，补偿 256 帧处理块产生的 255 采样延迟，末尾排空滤波器并裁至源音频的有效长度。截取范围使用补偿后的时钟。`ooa truehd render` 使用固定头位。ABI 1.106 的 C 读取器和 C++ 区间索引另接受[预排头部轨迹](../HOST_API.md#truehd-预排头部运动)，虚拟扬声器随头部转动保持在场景中的原位。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
 
 ### 事件与状态
 
-每个载荷使用唯一的默认对象元素和同载荷的控制参数。默认要求显式外层偏移、稳定槽位、严格递增的事件起点。外层持续时间、对象备选元素、多个候选对象元素和起点冲突会返回错误。扩展区须与 Evolution 声明相符。内层长度之后至奇偶校验字节之前仅接受零填充。
+每个载荷使用唯一的默认对象元素和同载荷的控制参数。默认要求显式外层偏移、稳定槽位、严格递增的事件起点。带 `duration` 的载荷按[显式覆盖区间](#显式覆盖区间)校验。对象备选元素、多个候选对象元素和起点冲突会返回错误。扩展区须与 Evolution 声明相符。内层长度之后至奇偶校验字节之前仅接受零填充。
 
 已知编码器将零外偏写成字段缺省时，可显式传 `--assume-au-offset`，对应 C 配置 `assume_au_offset=1` 和 C++ `TruehdRenderer::create(config, true)`。该约定以承载 AU 首样本为外层锚点，保留内层偏移和块因子。显式 `frame_aligned=false` 的无偏移载荷仍拒绝。原始输出和检查器始终保留缺省状态。此选择已用下文独立编码器验证，其他编码器需要各自核对。
 
@@ -329,8 +329,18 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 - 每 AU 接受一个可唯一识别的 OAMD。检查床实例和扬声器、ISF 格式与环内序号、动态对象序号。重复 ID、截断、未知列顺序或槽位不符会失败。选择兼容呈现时对第四呈现的载荷内容保持独立。
 - `embedded_oamd` 记录 AU、样本位置、载荷大小、密钥编号及保护码。保护字段的存在与认证结果分别报告，当前 `protection_verified` 为假。外层载荷配置按原码报告 `duration`、`group_id`、`codec_data`、`discard_unknown`、`frame_aligned`、`create_duplicate`、`remove_duplicate`、`priority` 与 `proc_allowed`，未编码的可选字段为 `null`。仅当 `frame_aligned=true` 时，两个重复标志才有布尔值。外层偏移和时长都显式时，`coverage_end_sample` 为声明时段后的第一个样本。按 [ETSI TS 103 190-1 V1.4.1 §4.3.15.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf) 的通用定义，时长是载荷适用的样本数，分组标记相关载荷，两个重复标志只约束转码。TrueHD 高层说明未定义 Evolution，这些字段都不改变更新起点和渐变终点。去重和密钥验证仍待实现。
 - 有显式外层偏移且默认对象元素唯一时输出 `embedded_oamd_update`，起点按本 AU 输出时钟、外层偏移、OAMD 偏移和块因子计算。偏移缺失时报告 `null` 并保留载荷。检查器按标称帧数在 EOF 核对更新范围，消费流式记录时须确认最终 `summary` 和退出状态。完整的渐变历史与实际流尾裁剪需在场景层处理。
-- 渲染器先检查外层偏移。缺少可用偏移时返回 `missing_oamd_offset`。偏移确定后，显式外层时长（含零）触发 `unsupported_oamd_duration`。时长短于渐变或不覆盖后续更新时，现有依据不能确定渐变是否截止。分组号单独存在时不影响渲染。同一 AU 出现两个 ID 11 载荷时，无论字节是否相同、分组是否不同，都返回 `ambiguous_oamd`。
+- 渲染器先检查外层偏移。缺少可用偏移时返回 `missing_oamd_offset`。分组号单独存在时不影响渲染。同一 AU 出现两个 ID 11 载荷时，无论字节是否相同、分组是否不同，都返回 `ambiguous_oamd`。
 - 位置相同的后续更新按一般规则从当时实际增益开始新渐变，终点只取决于自身起点和 `ramp_samples`。前一渐变未结束时，零时长更新立即到达目标，较长时长则推迟终点。前一渐变已结束时，输出不变。另一独立实现在导出元数据时省略时序全零且数值未变的重复载荷，因此前一渐变照常结束。两种读法在渐变期间的输出不同，需要商业编码器输出确认。
+
+### 显式覆盖区间
+
+[ETSI TS 102 366 V1.4.1 §H.2.2.3](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=207) 在通用 EMDF 语法中以 PCM 样本计偏移和时长，允许二者跨帧。TrueHD 高层说明未规定 Evolution 载荷到期时如何处理增益。OOA 在 48 kHz 第四呈现采用以下规则。
+
+- 令 `A = AU.output_sample + Evolution.sample_offset`，`E = A + duration`。载荷覆盖 `[A, E)`。每次更新及其渐变终点须在区间内，即 `update.start_sample + update.ramp_samples < duration`。时长为零时无法覆盖任何更新。
+- 后继载荷的首个实际更新须在 `E` 生效。当前载荷和后继载荷均须显式给出外层偏移。超出覆盖、衔接处有空隙或重叠、依赖推定偏移时返回 `unsupported_oamd_duration`。
+- 连续区结束时，`E` 须落在最后一个有效样本之后，最晚到末 AU 的标称终点。末 AU 从第 320 帧开始、含 33 个有效样本时，允许 `353 ≤ E ≤ 360`。每次 `push` 核对即将输出的有效样本，`finish` 核对最终截止点。分片间等待保留覆盖状态，快照复制该状态，`reset` 开始新的连续区。
+
+容器编辑和双耳延迟在源时钟校验之后处理。[逐样本测试](../../tests/truehd_render.py)核对两段连续覆盖的增益和渐变端点。[分段供给](../../tests/truehd_feed.py)、[双耳跳转](../../tests/truehd_seek_binaural.py)和[自定义阵列读取](../../tests/truehd_file_io.py)覆盖跨片重组、头姿、重复编辑、静音和流尾裁剪。验证采用自写信号，商业编码器和渲染器的对应输出待对照。
 
 ## 头部与外部元数据检查
 

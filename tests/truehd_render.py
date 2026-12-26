@@ -96,7 +96,7 @@ def centre(divergence):
     return objects('0001011', states, divergence=divergence)
 
 
-def timeline(*, last_extra=b''):
+def timeline(*, last_extra=b'', second_duration=None):
     """Clock wrap, delayed activation, interrupted ramp, restart and a short final AU."""
     # First event at 7 + 16 + 32 = 55. The next arrives in AU 2 at 80 + 7.
     # Both durations are 64 samples. Each AU has a distinct right-hand level.
@@ -107,7 +107,7 @@ def timeline(*, last_extra=b''):
     data = fourth(THREE, 0, time=start, values=(64, -96, 32), steps=steps, extra=evolution(left, 7))
     for i in range(1, 8):
         parts = [plain_block([0] * n) for n in (2, 6, 8)] + [plain_block((64, -96, 32 + i))]
-        extra = evolution(right, 7) if i == 2 else b''
+        extra = evolution(right, 7, duration=second_duration) if i == 2 else b''
         data += unit(b'', parts, extra, input_timing=(start + 40 * (i - 1)) % 65536)
 
     # Eight complete AUs of constant-per-AU signals give a zero restart check.
@@ -228,7 +228,7 @@ class RenderTests(RenderCase):
         payload = bytes.fromhex(object_payload([(0, '00', [1]), (1, '00', [2])], offset='00'))
         values = (64, 96, -32)
         data = fourth(THREE, 0, values=values, steps=(14, 14, 14))
-        data += minor(1, values, extra=evolution(payload, 9)) + minor(2, values)
+        data += minor(1, values, extra=evolution(payload, 9, duration=71)) + minor(2, values)
         for target, pair, limit in [('2.0', (0, 1), -4.5), ('5.1', (4, 5), -3), ('7.1.4', (4, 5), 0)]:
             with self.subTest(target=target):
                 # Equal-power X pan, S448 default trim at Y = 0.5, Z = 0.
@@ -332,13 +332,49 @@ class RenderTests(RenderCase):
         self.render(data + changed, error='uninterpreted_extra')
         self.render(data + restart + minor(9, values, extra=right), error='uninterpreted_extra')
 
+    def test_duration_covers_updates_and_ramp_endpoints(self):
+        values = (32, 96, -64)
+
+        def stream(first, second):
+            left = evolution(points('L', snap=True, timing=RAMP_64), 7, duration=first)
+            right = evolution(points(None, 'R', snap=True, timing=RAMP_64), 11, duration=second)
+            return (fourth(THREE, 0, values=values, steps=(14,) * 3, extra=left) + minor(1, values) +
+                    minor(2, values, extra=right) + minor(3, values))
+
+        # Coverage is [7, 91), [91, 160). The two ramps have 65 steps.
+        expected = []
+        for i in range(160):
+            left = min(1, max(0, i - 6) / 65)
+            right = min(1, max(0, i - 90) / 65)
+            expected.append((96 / 512 * left * (1 - right), -64 / 512 * right, 0, 0, 0, 0))
+        for duration in (69, None):
+            self.compare(self.render(stream(84, duration)), expected)
+        # A one-sample gap or overlap at the handover or at EOF.
+        for first, second in ((83, 69), (85, 69), (84, 68), (84, 70)):
+            with self.subTest(first=first, second=second):
+                self.render(stream(first, second), error='unsupported_oamd_duration')
+
+        # An inner offset and a block offset consume part of the declared duration.
+        for length in (24, 25):
+            timing = '0101' + '000' + '000001' + f'110{length:011b}' + '1'
+            timed = evolution(points('L', snap=True, timing=timing), 7, duration=73)
+            data = fourth(THREE, 0, values=values, steps=(14,) * 3, extra=timed) + minor(1, values)
+            if length == 24:
+                self.compare(self.render(data), [(0,) * 6] * 55 +
+                             [(96 / 512 * (i + 1) / 25, 0, 0, 0, 0, 0) for i in range(25)])
+            else:
+                self.render(data, error='unsupported_oamd_duration')
+
     def test_missing_timing_and_metadata(self):
         self.render(fourth(THREE, 0), error='missing_embedded_oamd')
         self.render(fourth(THREE, 0, extra=evolution(points('L'), None)), error='missing_oamd_offset')
         aligned = fourth(THREE, 0, extra=evolution(points('L'), None, frame_aligned=True, duration=40))
         self.render(aligned, error='missing_oamd_offset')
         self.render(aligned, '5.1', '--assume-au-offset', error='unsupported_oamd_duration')
-        for duration in (0, 40, 2048 + 5):
+        full = evolution(points('L'), 0, duration=40, group=1)
+        self.assertEqual(self.render(fourth(THREE, 0, extra=full)),
+                         self.render(fourth(THREE, 0, extra=evolution(points('L'), 0))))
+        for duration in (0, 39, 2048 + 5):
             with self.subTest(duration=duration):
                 timed = evolution(points('L'), 0, duration=duration, group=1)
                 self.render(fourth(THREE, 0, extra=timed), error='unsupported_oamd_duration')

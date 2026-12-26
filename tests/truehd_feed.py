@@ -268,6 +268,35 @@ class Host(unittest.TestCase):
                 self.assertEqual(blocks[0].channels, len(LAYOUTS[layout].split()))
                 self.assertTrue(any(any(plane) for b in blocks for plane in b.planes))
 
+    def test_duration_across_deliveries(self):
+        from truehd_render import timeline
+        if not library.capabilities()["truehd_render"]:
+            self.skipTest("requires TrueHD object rendering")
+        # The payload in AU 2 ends at 353. A split following AU spans
+        # deliveries. Only the end of the continuous stream closes the clock.
+        units = access_units(timeline(second_duration=266))
+        init = initialization(mp4((units, 48000, None, 0)))
+        first = fragment(1, (1, 0, [*units[:3], units[3][:1]]))
+        rest = fragment(2, (1, 160, [units[3][1:] + units[4], *units[5:]]))
+        with library.truehd_reader(layout="5.1") as reader, library.truehd_feed(init) as feed:
+            reference = concatenate(reader.decode([timeline()]))
+            reader.reset()
+            feed.schedule(1)
+            feed.schedule(2)
+            feed.finish()
+            feed.deliver(feed.next_request().ticket, first)
+            blocks = list(reader.decode_feed(feed))
+            self.assertEqual(sum(b.frames for b in blocks), 120)
+            with reader.clone(5) as branch:
+                with self.assertRaises(ooa.Error) as early:
+                    branch.finish()
+                self.assertEqual(early.exception.status_name, "unsupported")
+                branch.reset()
+                self.assertEqual(concatenate(branch.decode([timeline()])), reference)
+            feed.deliver(feed.next_request().ticket, rest)
+            blocks.extend(reader.decode_feed(feed))
+            self.assertEqual(concatenate(blocks), reference)
+
     def test_resume_across_restart(self):
         earbuds = library.capabilities()["truehd_binaural"]
         layout = "binaural" if earbuds else None
