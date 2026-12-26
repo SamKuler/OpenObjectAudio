@@ -16,7 +16,7 @@ from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import (RATE_FIELDS, alignment_parts, asset, bits, joined_core, low_rate_core,
+from fixtures.dts_embedded import (RATE_FIELDS, alignment_parts, asset, bits, core_parts, joined_core, low_rate_core,
                                    multiplex, omit_static, split)
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
                               mix_au, stereo_mix, xll_parts)
@@ -848,6 +848,51 @@ class MixedAudio(unittest.TestCase):
                 parts, pcm = self.core_ma_sources(clock, 1024)
                 pairs = (pair for pair in permutations(parts, 2) if clock // 4 in pair and pair[1] != 11025)
                 self.check_rate_pairs(clock, 1024, parts, pcm, pairs, (3,))
+
+    def test_half_group_drc(self):
+        # At 512 ticks, RANGE changes once per two AUs of the slow voice.
+        # A one-AU XLL delay ends halfway through the first such group.
+        levels = (-6, 3, -3)
+        matrix = Matrix(61, IDENTITY, limit=7)
+        for clock in (32000, 48000):
+            low, high = clock // 4, clock * 2
+            cores = tuple(low_rate_core(core_range(c, (127 + 4 * db, 127)), low)
+                          for c, db in zip(self.cores, levels))
+            slow = core_parts(joined_core(cores[:2]), 4, mix=True) + core_parts(cores[2], 2, mix=True)
+            ma = hd(self.root / f'ma-{high}.dts', repeat=2).samples
+            fast = alignment_parts(ma, 2, rate=high, buffered=True, mix=True)
+            _, decoded = self.decode(ma, mode='xll-core')
+            # The delayed high-rate asset has no compatible PCM on its
+            # declared clock during preroll. Core still primes its FIR.
+            source = {low: self.source(cores), high: ((0., 0.),) * 1024 + frames(decoded)[1024:]}
+            for main, extra, rate, other in ((slow, fast, low, high), (fast, slow, high, low)):
+                with self.subTest(primary=rate, secondary=other):
+                    units = tuple(mix_au(pair, (None, matrix), clock=clock, rates=(rate, other),
+                                         order=(i % 2, 1 - i % 2)) for i, pair in enumerate(zip(main, extra)))
+                    ticks = 512 * rate // clock
+                    converted = resample(source[other], other, rate)
+                    a, b = (source[rate], converted) if rate == low else (converted, source[rate])
+                    expected = [tuple(x * drc_gain(levels[i // (2 * ticks)]) + y for x, y in zip(u, v))
+                                for i, (u, v) in enumerate(zip(a, b))]
+                    report = self.compare(units, expected[ticks:], rate=rate, ticks=ticks, preroll=1,
+                                          lookahead=40 * (rate // low), relative=1e-6)
+                    self.check_drc(report, 1 if rate == low else 2)
+                    self.check_xll(report, 2 if rate == low else 1)
+                    self.decode(units[:-1], '--presentation', '0', '--preroll', '1', reject=True)
+
+    def test_half_group_lfe(self):
+        # Each 128-sample interval uses two successive LFF=2 samples.
+        # A 48 kHz stereo voice contributes only to the front pair.
+        core = low_rate_core(self.surround[0], 12000, subframes=2)
+        slow = core_parts(core, 4, mix=True)
+        ma = hd(self.root / 'ma-stereo.dts').samples
+        units = tuple(mix_au(pair, (None, Direct(61)), channels=(6, 2), layouts=(15,), rates=(12000, 48000))
+                      for pair in zip(slow, xll_parts(ma, buffered=False)))
+        main = self.source((core,))
+        aux = frames(self.decode(ma, mode='xll-core')[1])
+        expected = [(l + a, r + b, *rest) for (l, r, *rest), (a, b) in zip(main, resample(aux, 48000, 12000))]
+        self.assertTrue(any(sample[3] for sample in main))
+        self.compare(units, expected, ticks=128, rate=12000, lookahead=40, relative=1e-6)
 
     def test_resampled_express(self):
         if not (self.root / 'express.dts').exists():

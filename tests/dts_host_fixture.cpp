@@ -328,6 +328,13 @@ int main(int argc, char** argv) {
     for (const auto& packet : pbr::split(packets, 2, 4)) mode1::append(smoothed, packet);
     write("ma-stereo.dts", ordinary, 1);
     write("ma-split.dts", smoothed, 1);
+    // One 512-tick ExSS interval at a quarter of the reference clock.
+    // Only FL uses a residual. The test supplies a split Core and PBR timing.
+    for (const auto& [hz, code] : {std::pair{8000, 0u}, std::pair{12000, 10u}}) {
+        Bytes body;
+        append_sets(body, {{2, 0, 6, true}}, 24, false, {}, sample, code, 64);
+        write("ma-" + std::to_string(hz) + ".xll", xll_frame(body, 1, false, 6), 1);
+    }
     Bytes es_bed, x96_bed, x96_upper;
     const auto upper_pair = ma::high_rate_bed(13, 14, 2, true, false);
     for (unsigned i = 0; i < 3; ++i) {

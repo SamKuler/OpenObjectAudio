@@ -10,7 +10,7 @@ import unittest
 from cli_tests import wav_payload
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
-from fixtures.dts_embedded import aligned_units, alignment_parts, asset, joined_core, multiplex, split
+from fixtures.dts_embedded import aligned_units, alignment_parts, asset, joined_core, low_rate_core, multiplex, split
 from fixtures.dts_mix import Direct, core_range, mix_au
 
 
@@ -124,6 +124,40 @@ class Alignment(unittest.TestCase):
         for n in (0, 1, 2):
             report, _ = self.decode(single(parts), 'xll-core', preroll=n)
             self.assertEqual(report['fallback_units'], 2 - n)
+
+    def test_quarter_clock_residual(self):
+        # The first XLL sync and first four Core bytes share AU 0.
+        # The first residual is due halfway through a 256-sample Core group.
+        for rate, clock in ((8000, 0), (12000, 2)):
+            xll = (self.root / f'ma-{rate}.xll').read_bytes()
+            for distance in (2, 4, 8):
+                with self.subTest(rate=rate, distance=distance):
+                    original = tuple(low_rate_core(c, rate) for c in self.cores[:distance // 2])
+                    _, raw = self.decode(original, 'core')
+                    coded = joined_core(original)
+                    cuts = [0, 4, *(len(coded) * i // distance for i in range(2, distance + 1))]
+                    packets = []
+                    for i, (start, end) in enumerate(zip(cuts, cuts[1:])):
+                        payload = xll[:4] if i == 0 else xll[4:] if i == 1 else xll
+                        part = asset(coded[start:end], kind=21, rate=rate, extra=payload, delay=int(i == 0),
+                                     offset=None if i == 1 else 0, distance=distance, sync=not i, static=not i)
+                        packets.append(multiplex((part,), order=(0,), masks=(1,), links=(0,),
+                                                 clock=clock, static=not i))
+                    info, pcm = self.decode(packets, 'xll-core')
+                    self.assertEqual((info['sample_rate'], info['frames'], info['fallback_units']),
+                                     (rate, 128 * distance, 1))
+                    self.assertEqual(len(pcm), len(raw))
+                    self.assertEqual(pcm[:128 * 8], raw[:128 * 8])
+                    decoded = iter_unpack('<2f', pcm[128 * 8:])
+                    reference = iter_unpack('<2f', raw[128 * 8:])
+                    for i, ((left, right), (base, _)) in enumerate(zip(decoded, reference)):
+                        sign = -1 if i % 2 else 1
+                        self.assertEqual(left * 2**23, base * 2**23 + sign * (1301 + i % 128))
+                        self.assertEqual(right * 2**23, sign * (2602 + i % 128))
+                    primed, suffix = self.decode(packets, 'xll-core', preroll=1)
+                    self.assertEqual(primed['fallback_units'], 0)
+                    self.assertEqual(suffix, pcm[128 * 8:])
+                    self.decode(packets[:-1], 'xll-core', reject=True)
 
     def test_xxch(self):
         # Each rear pair has its own downmix scale. Its LFE reference

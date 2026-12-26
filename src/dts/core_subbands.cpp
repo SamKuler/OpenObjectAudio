@@ -346,8 +346,9 @@ CoreBands CoreSubbands::decode(const DtsFrame& frame, CoreExtension ext, CoreExt
 
 std::vector<CoreBands> CoreSubbands::decode_windows(const DtsFrame& frame, unsigned count,
         std::span<const std::span<const std::uint8_t>> xxch) {
-    // DRC and the decimated LFE stream share the 256-sample Core group clock.
-    if (frame.blocks % (count * 8)) throw "unsupported_dts_core_interval"sv;
+    // CoreSpan matched the full frame to the ExSS clock. Normal frames
+    // and sync distances are powers of two. The shortest interval is
+    // four 32-sample blocks, enough for a complete 128x LFE cycle.
     std::vector<CoreBands> windows(count);
     const auto output = decode_frame(frame, CoreExtension::none, {}, windows, xxch);
     const unsigned width = frame.blocks / count;
@@ -362,8 +363,10 @@ std::vector<CoreBands> CoreSubbands::decode_windows(const DtsFrame& frame, unsig
         window.es_downmix_index = output.es_downmix_index;
         window.drc.revision = output.drc.revision;
         if (output.drc.count) {
-            window.drc.count = width / 8;
-            std::copy_n(output.drc.codes.begin() + i * window.drc.count, window.drc.count, window.drc.codes.begin());
+            // RANGE and Rev2AUX have one code per eight blocks. At a
+            // quarter-rate clock two adjacent intervals share that code.
+            window.drc.count = std::max(1u, width / 8);
+            std::copy_n(output.drc.codes.begin() + i * width / 8, window.drc.count, window.drc.codes.begin());
         }
         window.channels.reserve(output.channels.size());
         for (const auto& channel : output.channels)

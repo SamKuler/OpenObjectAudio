@@ -15,7 +15,7 @@ from dts_hd_mp4_cli import hd
 from dts_mix_host_cli import THREE_CLOCK_ORDERS, mix_timing, quarter_rate_mix, three_clock_mix
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
-from fixtures.dts_embedded import CLOCKS, alignment_parts, low_rate_core, split
+from fixtures.dts_embedded import CLOCKS, alignment_parts, core_parts, joined_core, low_rate_core, split
 from fixtures.dts_mix import Direct, mix_au, xll_parts
 
 
@@ -153,6 +153,25 @@ class MixSeek(unittest.TestCase):
                 mkv.write_bytes(matroska_tracks([entry], [(1, 0, units, 3_000_000, 'ebml', 96)]))
                 self.compare(mkv, rate, decoded, ticks - first, lowest=8000,
                              expected=clip(full, first, decoded - 3 * rate // 1000, 2))
+
+    def test_half_group_preroll(self):
+        # The MA sync consumes one 512-tick AU. The first audible low
+        # sample belongs to the second half of the first Core group.
+        cores = tuple(low_rate_core(c, 12000) for c in self.low[:8])
+        slow = tuple(part for i in range(0, len(cores), 2)
+                     for part in core_parts(joined_core(cores[i:i + 2]), 4, mix=True))
+        ma = hd(self.root / 'ma-192000.dts', repeat=6).samples[:len(slow)]
+        fast = alignment_parts(ma, 2, rate=192000, buffered=True, mix=True)
+        for rates, voices, ticks in (((12000, 192000), (slow, fast), 128),
+                                     ((192000, 12000), (fast, slow), 2048)):
+            with self.subTest(primary=rates[0]):
+                units = tuple(mix_au(pair, (None, Direct(61)), rates=rates, order=(i % 2, 1 - i % 2))
+                              for i, pair in enumerate(zip(*voices)))
+                self.raw.write_bytes(b''.join(units))
+                _, last = self.compare(self.raw, rates[0], (len(slow) - 1) * ticks, 3 * ticks,
+                                       options=('--dts-start-at-xll',), lowest=12000)
+                self.assertGreaterEqual(last['checkpoint_frame'], 3 * ticks)
+                self.assertLess(last['bytes_read'], self.raw.stat().st_size)
 
     def test_external_quarter_rate_core(self):
         # Only asset 1 has an ExSS descriptor. The separate Core supplies

@@ -96,13 +96,13 @@ def packet(cores, *, order=None, links=None, kind=19, channels=2, rate=48000,
                      clock=RATE_FIELDS[rate][1], static=static)
 
 
-def core_parts(core, distance, *, cuts=None, inherit=False, channels=2, rate=48000, speaker_mask=True):
+def core_parts(core, distance, *, cuts=None, inherit=False, channels=2, rate=48000, speaker_mask=True, mix=False):
     """Construction 19 contributions. Cuts are cumulative byte offsets into the Core."""
     if cuts is None:
         cuts = tuple(len(core) * i // distance for i in range(1, distance))
     offsets = (0, *cuts, len(core))
     assert len(offsets) == distance + 1 and offsets[1] >= 4
-    return tuple(asset(core[a:b], sync=not a, distance=distance, static=not inherit or not a,
+    return tuple(asset(core[a:b], sync=not a, distance=distance, static=not mix and (not inherit or not a),
                        channels=channels, rate=rate, speaker_mask=speaker_mask)
                  for a, b in zip(offsets, offsets[1:]))
 
@@ -145,11 +145,11 @@ def embedded(units, kind, channels, rate=48000, buffered=False):
                  for i, (core, data, offset) in enumerate(layers(units, buffered)))
 
 
-def low_rate_core(core, rate):
-    """Keep one 256-sample stereo subframe, spanning 1024 ticks at quarter rate or 512 at half rate."""
+def low_rate_core(core, rate, *, subframes=1):
+    """Retain whole 256-sample subframes and set their Core clock."""
     # Table 5-5 uses different SFREQ codes from the ExSS asset descriptor.
     code = {8000: 1, 16000: 2, 11025: 6, 22050: 7, 12000: 11, 24000: 12}[rate]
-    short = bytearray(joined_core((core,), subframes=1))
+    short = bytearray(joined_core((core,), subframes=subframes))
     short[8] = (short[8] & 0xc3) | code << 2
     return bytes(short)
 
