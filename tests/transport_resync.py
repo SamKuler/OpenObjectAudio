@@ -221,6 +221,61 @@ class Resync(unittest.TestCase):
             self.receive(waiting + suffix, reject=True)
             self.receive(waiting + suffix, strict=True, reject=True)
 
+    def test_split_xll_needs_independent_pcm(self):
+        # The residual mask is in the channel-set header. A split before
+        # that header must not hide a dependency on a missing Core.
+        for residual in (False, True):
+            name = "xll-residual.dts" if residual else "xll-stereo.dts"
+            payload = split(standalone(self.root / name, 2).samples[0])[1]
+            packets = [multiplex([part], order=(0,), masks=(1,), links=(None,)) for part in
+                       (asset(b'', kind=17, extra=payload[:8], delay=1),
+                        asset(b'', kind=17, extra=payload[8:], offset=None))]
+            wire = self.hd_carrier(*packets, lanes=8)
+            for strict in (False, True):
+                with self.subTest(residual=residual, strict=strict):
+                    result = self.receive(wire, strict=strict, reject=residual)
+                    if not residual:
+                        self.assertEqual(result[0], b''.join(packets))
+
+    def test_prefetched_xll_dependency(self):
+        # A complete first frame hides the next frame's channel-set
+        # header from the per-packet inspector. At the next AU the decoder
+        # must validate the due frame, not the new leading header.
+        independent = split(standalone(self.root / 'xll-stereo.dts', 2).samples[0])[1]
+        residual = split((self.root / 'xll-residual.dts').read_bytes())[1]
+        for next_frame in (independent, residual):
+            packets = [multiplex([asset(b'', kind=17, extra=data)], order=(0,), masks=(1,), links=(None,))
+                       for data in (independent + next_frame, independent)]
+            wire = self.hd_carrier(*packets, lanes=8)
+            result = self.receive(wire, strict=True, reject=next_frame == residual)
+            if next_frame == independent:
+                self.assertEqual(result[0], b''.join(packets))
+
+    def test_independent_asset_cannot_borrow_other_programmes_core(self):
+        base = split((self.root / 'core.dts').read_bytes())[0]
+        residual = split((self.root / 'xll-residual.dts').read_bytes())[1]
+        linked = asset(b'', kind=14, extra=residual)
+        independent = split((self.root / 'xll-stereo.dts').read_bytes())[1]
+
+        def packet(part, order):
+            return base + multiplex([linked, part], order=order, masks=(1, 2), links=(0, None))
+
+        source, dest = self.root / 'unbound.dts', self.root / 'unbound.iec'
+        source.write_bytes(packet(asset(b'', kind=17, extra=residual), (0, 1)))
+        result = subprocess.run([args.streams, 'pack', 'dts-hd', source, dest], capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(dest.exists())
+
+        for payload, reject in ((independent, False), (residual, True)):
+            start = packet(asset(b'', kind=17, extra=payload[:8], delay=1), (0, 1))
+            end = packet(asset(b'', kind=17, extra=payload[8:], offset=None), (1, 0))
+            wire = self.hd_carrier(start, end, lanes=8)
+            for strict in (True, False):
+                with self.subTest(residual=reject, strict=strict):
+                    result = self.receive(wire, strict=strict, reject=reject)
+                    if not reject:
+                        self.assertEqual(result[0], start + end)
+
     def test_xll_reordered_prefetch(self):
         # Two independent presentations. Asset 0 is already playable
         # when asset 1 starts its first frame. Its tail moves to slot 0.

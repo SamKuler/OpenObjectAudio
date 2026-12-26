@@ -58,9 +58,10 @@ Iec61937Result DtsHdBurstPacker::push_inspected(std::span<const std::uint8_t> au
     unsigned lbr_assets{};
     for (const auto& asset : assets) {
         using enum DtsHdComponentKind;
+        if (dts::unbound_xll_residual(asset))
+            return {"DTS-HD XLL residual has no matching Core", parsed.exss_offset + asset.byte_offset};
         if (asset.component_mask != static_cast<unsigned>(lbr)) {
-            if (parsed.has_core()) continue;
-            if (asset.component_mask == static_cast<unsigned>(xll) && !asset.xll.has_core_residual) continue;
+            if (parsed.has_core() || asset.component_mask == static_cast<unsigned>(xll)) continue;
             return {"expected independent XLL or LBR", asset.byte_offset};
         }
         const auto& component = asset.components[0];

@@ -100,6 +100,12 @@ inline bool hra_uses_x96(const DtsHdAsset& asset) noexcept {
     return (asset.component_mask & (0x004u | static_cast<unsigned>(DtsHdComponentKind::x96))) != 0;
 }
 
+// An XLL-only asset cannot use the Core of another presentation in the
+// same AU. The channel-set header may arrive in a later fragment.
+inline bool unbound_xll_residual(const DtsHdAsset& asset) noexcept {
+    return asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::xll) && asset.xll.has_core_residual;
+}
+
 // Table 7-15. The low four bits belong to the separate Core substream.
 // An independent XLL asset can also be selected without that substream.
 inline bool matches_components(const DtsAccessUnitResult& unit, unsigned components) noexcept {

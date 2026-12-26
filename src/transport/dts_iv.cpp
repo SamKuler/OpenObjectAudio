@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dts_iv.hpp"
+#include "../dts/hd_layout.hpp"
 #include "iec61937_internal.hpp"
 
 #include <ooa/dts_access_unit.hpp>
@@ -74,6 +75,9 @@ std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed, bool resync
         if (!(xll_active_ & id)) buffer = {};
         const auto selection = buffer.select(asset, exss);
         if (!buffer.synced()) return "missing initial DTS-HD XLL sync";
+        // A split header or an earlier prefetch may first expose the
+        // selected frame's residual mask here, after AU inspection.
+        if (dts::unbound_xll_residual(asset)) return "DTS-HD XLL residual has no matching Core";
         if (!selection.frame.empty()) xll_ready_ |= id;
     }
     xll_active_ = active;
