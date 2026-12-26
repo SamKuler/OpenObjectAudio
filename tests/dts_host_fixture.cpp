@@ -443,6 +443,13 @@ int main(int argc, char** argv) {
         varying.insert(varying.end(), unit.begin(), unit.end());
     }
     write("core-varying.dts", varying, 1);
+    // Equal Q23 subbands after C.3.5. The signed 8-bit codes ±2 and
+    // ±4 dequantize exactly to ±98878 and ±197756 at scale index 110.
+    constexpr int lr[]{6, -2};
+    write("core-lr.dts", core_layout(2, 2, false, 192, 0, 13, {}, lr), 1);
+    write("core-ms.dts", core_layout(3, 2, false, 192, 2), 1);
+    write("core-ms-lfe.dts", core_layout(3, 2, true, 192, 2), 1);
+    write("core-ltrt.dts", core_layout(4, 2, false, 192, 2), 1);
     // Table 7-7: a Core coded frame can span 2, 4, or 8 ExSS intervals
     // of 512 samples each. Preserve the independent frame as the PCM oracle.
     for (unsigned samples : {1024u, 2048u, 4096u}) {

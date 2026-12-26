@@ -209,9 +209,9 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
             return {.error = error, .failure = Failure::unsupported};
         external = read_extensions(unit, exss, !hra);
     } else if (output_ == Output::matrix_input) {
-        // Table 7-11 type 000. Decode mono or L/R in coded order.
-        // The ExSS mixer assigns these signals to the output speakers.
-        if ((frame.audio_mode != 0 && frame.audio_mode != 2) || frame.lfe)
+        // Table 7-11 type 000. The matrix takes decoded mono or L/R
+        // after C.3.5 has restored any sum/difference pair.
+        if ((arrangement != 0 && arrangement != 2) || frame.lfe)
             throw std::string_view("unsupported_dts_mix_input_order");
         extension_layout_ = {unit.hd.reference_clock, unit.hd.duration_samples, asset.channels, 0,
                              asset.sample_rate, asset.pcm_bits};

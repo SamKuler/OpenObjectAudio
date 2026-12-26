@@ -193,6 +193,39 @@ class MixedAudio(unittest.TestCase):
         self.compare(units, [(r * gain(-6) / 32768, l) for l, r in self.source(self.alt)])
         self.decode(units, '--presentation', '2', mode='core', reject=True)
 
+    def test_unmapped_sum_difference(self):
+        # The matrix operates on restored L/R. Swap the signals at unity
+        # and mute the main asset so both routes can be checked exactly.
+        paired = (self.root / 'core-ms.dts').read_bytes()
+        direct = (self.root / 'core-lr.dts').read_bytes()
+        both = bytearray(paired)
+        both[12] |= 0x20  # AMODE 3 with SUMF still requires a single butterfly.
+        sumf = bytearray(both)
+        sumf[8] &= ~0x40  # AMODE 2 with SUMF
+        split_pair = core_parts(joined_core((both, both)), 2, cuts=(4,), mix=True)
+        a, b, _ = self.cores
+        parts = (paired, a, *split_pair, sumf, b)
+        control = Matrix(0, ((0, 61), (61, 0)))
+        units = [mix_au((main, part), (None, control if i == 0 else None), unmapped=(1,),
+                        order=(i % 2, 1 - i % 2))
+                 for i, (main, part) in enumerate(zip(self.cores * 2, parts))]
+        expected = [(r, l) for l, r in self.source((direct, a, direct, direct, direct, b))]
+        self.assertTrue(any(l * r < 0 for l, r in expected[:512]))
+        self.compare(units, expected, relative=0)
+        # The next Core sync alone cannot supply the missing initial matrix.
+        self.decode(units[2:], '--presentation', '0', reject=True)
+        self.decode(units, '--presentation', '2', mode='native-auto', reject=True)
+
+    def test_unmapped_core_boundaries(self):
+        # Keep each ExSS input count consistent with its payload, except
+        # for the final case where a stereo pair claims one matrix row.
+        for name, count in (('dual', 2), ('ltrt', 2), ('ms-lfe', 3), ('ms', 1)):
+            with self.subTest(name=name):
+                extra = hd(self.root / f'core-{name}.dts').samples[0]
+                matrix = Matrix(0, ((61, 0),) * count)
+                unit = mix_au((self.cores[0], extra), (None, matrix), channels=(2, count), unmapped=(1,))
+                self.decode([unit], '--presentation', '0', reject=True)
+
     @staticmethod
     def matrix_samples(count, pair_bits=24):
         # Same signed ramps as dts_fixture::sample, in XLL set order.
