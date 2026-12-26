@@ -311,9 +311,19 @@ ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-la
 ```
 
 - 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。LC Level 4 的 CICP 13（22.2）及其完整显式索引排列可用作矩阵输入。紧凑模板要求声道组声明对应的 CICP 预设。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
-- 执行被动矩阵，要求 `downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`、`equalizerPresent=0`。类型 1 缺少被动标志，Fraunhofer 解码器会启用主动下混，OOA 返回不支持。
-- 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{d_{ij}/20}$，$d_{ij}$ 为码流给出的分贝数。保留原始增益和浮点幅值，矩阵本身增加 0 点延迟。
+- 执行被动矩阵，要求 `downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`。可选的[输入均衡器](#输入均衡器)须具有平坦响应。类型 1 缺少被动标志，Fraunhofer 解码器会启用主动下混，OOA 返回不支持。
+- 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{(d_{ij}+s_i)/20}$。$d_{ij}$ 为矩阵增益，$s_i$ 为输入均衡器的整体增益，两者均以 dB 为单位。未分配均衡器时 $s_i=0$。矩阵本身增加 0 点延迟。
 - [紧凑矩阵](../../src/mpegh/downmix.cpp)先把同一仰角、方位互为镜像的左右扬声器组成一项，正中和未配对的扬声器各占一项。镜像对以左侧为首，增益展开后恢复 PCM 槽序。`mixLFEOnlyToLFE=1` 时省略 LFE 与全频之间的路径，LFE 到 LFE 的存在位单独读取。
+
+### 输入均衡器
+
+`equalizerPresent=1` 时，读取 [EqualizerConfig()](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=43) 中的峰值滤波器、整体增益和逐输入槽的选择。左右声道即使共用紧凑矩阵的一项，也能分别指定均衡器。多个输入可复用同一定义。按[编码端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_dmx_matrix_enc.c#L521-L559)和[解码端](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L198-L285)的字段顺序，整体增益只施加一次。峰段精度级 $p=0,1,2,3$ 分别对应 1、0.5、0.25、0.1 dB。整体增益取 $p'=\min(p+1,3)$，码宽为 $b=4+\mathrm{eqExtendedRange}+p'$，码值 $k$ 表示 $(k-2^{b-1})$ 个步长。
+
+按照 [libmpegh 的峰值响应](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L454-L480)，在中心频率和 Q 相同的条件下，两个等幅反号的分贝增益在每个频率上的幅度响应互为倒数。OOA 对每个选中的定义跳过 0 dB 峰段，并按频率、Q 原码和有符号增益步数精确配对。全部抵消后仅保留整体增益。仍有未配对的峰段时返回 `unsupported`。频变均衡需要单独的[分带下混处理](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_formatConverter.cpp#L561-L616)。本路径的增益固定在所选矩阵上，逐带均衡和动态范围控制仍待实现。
+
+[回归](../../tests/mpegh_downmix.py)从六路不同的余弦中恢复各路有效增益。另以 libmpeghe `603275b` 的均衡配置写入函数生成四种精度的配置，给 5.1 到立体声的被动矩阵配置三个均衡器。每种精度分别测试六路同时输入和逐路激励，共 28 例，每例 6,144 帧。相对直接余弦合成与增益公式，OOA 的最大绝对差小于 2.74×10⁻⁸，mpeghdec `4448b69` 小于 6.51×10⁻⁵。该组整体增益为 −10.2 至 +2.2 dB。
+
+**高增益边界**。OOA 沿用 [libmpegh 的浮点计算](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L973-L1005)。单独测试扩展范围 +15.75 dB 时，线性增益约为 6.130558。mpeghdec 的[定点表示](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/include/FDK_formatConverter_intern.h#L124-L137)在接近 4 处[饱和](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_formatConverter.cpp#L599-L604)，此时两者输出不同。
 
 ### 紧凑模板
 
@@ -348,7 +358,7 @@ CICP 13 的 [24 路输入顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob
 
 目标布局须匹配唯一的编码矩阵。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、同一组有多个矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
 
-文件工具的输出摘要中，`downmix_id` 标识所选矩阵，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引。源角度没有对应索引时，该项为 `null`，摘要同时给出等长的 `downmix_source_positions`。其中角度项含 `azimuth`、`elevation`（度）和 `lfe`（布尔值），已有索引的项为 `null`。`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出线性增益。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。
+文件工具的输出摘要中，`downmix_id` 标识所选矩阵，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引。源角度没有对应索引时，该项为 `null`，摘要同时给出等长的 `downmix_source_positions`。其中角度项含 `azimuth`、`elevation`（度）和 `lfe`（布尔值），已有索引的项为 `null`。`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出计入输入均衡器后的实际线性增益。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。
 
 宿主可通过 [C ABI 1.108](../HOST_API.md) 的 `OOA_MPEGH_FD_BED_DOWNMIX` 或 Python 的 `library.mpegh_reader(bed=True, downmix_layout=2)` 选择目标。矩阵明细由文件工具报告。Python 的 `block.scene()` 将目标方向绑定为 `DirectSpeakers`。同名输出按角色直送，例如 CICP 19 的后方对在侧方对之前，7.1.4 渲染器按侧方、后方顺序交付。
 

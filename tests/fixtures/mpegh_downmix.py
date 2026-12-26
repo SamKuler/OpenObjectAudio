@@ -111,9 +111,40 @@ def truncated(value, size):
     return uint(x >> 1, width) + str(x & 1)
 
 
+def equalizers(filters, mapping, *, precision=1, extended=False):
+    """(scaling dB, [(Hz, Q, centre dB), ...]) per EQ and a zero-based index or None per input."""
+    def gain(value, level):
+        width = 4 + int(extended) + level
+        step = (1, .5, .25, .1)[level]
+        code = round(value / step)
+        assert abs(value - step * code) < 1e-6
+        return uint(code + 2**(width - 1), width)
+
+    out = escaped(len(filters) - 1, (3, 5, 0)) + uint(precision, 2) + str(int(extended))
+    for scaling, peaks in filters:
+        out += escaped(len(peaks) - 1, (2, 4, 0))
+        decade, leading = 0, 10
+        for hz, quality, db in peaks:
+            exponent = len(str(hz)) - 2
+            digits = hz // 10**exponent
+            assert digits * 10**exponent == hz
+            out += truncated(exponent - decade, 4 - decade)
+            if exponent != decade:
+                leading = 10
+            out += truncated(digits - leading, (25 if exponent == 3 else 100) - leading)
+            decade, leading = exponent, digits
+            if quality <= 1:
+                out += uint(round(quality * 20) - 1, 5)
+            else:
+                out += uint(20 * 8 + round(quality * 10) - 11, 8)
+            out += gain(db, precision)
+        out += gain(scaling, min(3, precision + 1))
+    return out + ''.join('0' if i is None else '1' + truncated(i, len(filters)) for i in mapping)
+
+
 def matrix(inputs, gains, *, outputs=STEREO, precision=0, maximum=0, minimum=-8, raw_compact=False,
            lfe_only=True, raw_gains=False, param=1, run_param=1, separable=None, symmetric=None,
-           full_single=False, equalizer=False, template=()):
+           full_single=False, equalizer='', template=()):
     """gains[(input_slot, output_slot)] in dB. Missing entries are silent.
 
     separable and symmetric are per compact output, or None to send the
@@ -121,9 +152,7 @@ def matrix(inputs, gains, *, outputs=STEREO, precision=0, maximum=0, minimum=-8,
     matches the value the reader will copy into it."""
     ins, outs = compact(inputs), compact(outputs)
     db = lambda i, o: gains.get((i, o))
-    out = str(int(equalizer))
-    if equalizer:
-        return out + '0' * 64
+    out = '1' + equalizer if equalizer else '0'
     out += uint(precision, 2) + escaped(maximum, (3, 4, 0)) + escaped(-minimum - 1, (4, 5, 0))
     sep = separable if separable is not None else [e[0] == 'P' for e in outs]
     sym = symmetric if symmetric is not None else [True] * len(outs)

@@ -182,6 +182,64 @@ class Downmix(unittest.TestCase):
         # C is a centre input: asymmetric outputs need both of its gains.
         self.check(downmix_stream(bits), dmx.linear(gains, FIVE_ONE), FIVE_ONE, reference(6))
 
+    def test_flat_input_equalizers(self):
+        # The compact front pair has separate EQs. Centre shares the right
+        # channel's filter, the LFE has its own scale, and Ls bypasses EQ.
+        rows = reference(6)
+        mapping = (1, 0, 0, 2, None, 1)
+        for p, scales in enumerate(((-3.5, 2, -1), (-9.25, 1.75, 0), (1.7, -2.3, -10.2), (-3.1, 1.4, 2.2))):
+            with self.subTest(precision=p):
+                # Opposite, non-adjacent peaks cancel only for the same Q and frequency.
+                peaks = [(320, 1.1, 3), (320, 1.2, -2), (320, 1.2, 2), (320, 1.1, -3)]
+                filters = [(scales[0], peaks), (scales[1], [(10, .05, 0), (24000, 10.6, 0)]),
+                           (scales[2], [(1000, 1, 0)])]
+                eq = dmx.equalizers(filters, mapping, precision=p, extended=p in (1, 2))
+                bits = dmx.matrix(FIVE_ONE, ASYMMETRIC, equalizer=eq, **ASYMMETRIC_CODING)
+                gains = {(i, j): db + (0 if mapping[i] is None else scales[mapping[i]])
+                         for (i, j), db in ASYMMETRIC.items()}
+                matrix = dmx.linear(gains, FIVE_ONE)
+                out = self.check(downmix_stream(bits), matrix, FIVE_ONE, rows)
+                for actual, expected in zip(solve(rows, out), matrix):
+                    for a, b in zip(actual, expected):
+                        self.assertAlmostEqual(a, b, delta=1e-4)
+
+    def test_equalizer_range_at_mirrored_inputs(self):
+        # The two endpoints of the extended 0.25 dB scale use every bit
+        # of its code. The linear boost exceeds the Q29 range of mpeghdec.
+        eq = dmx.equalizers([(15.75, [(1000, 1, 0)]), (-16, [(1000, 1, 0)])],
+                            [0, 1, None, None, None, None], extended=True)
+        bits = dmx.matrix(FIVE_ONE, {(L, 0): -6, (R, 1): -6}, equalizer=eq)
+        expected = dmx.linear({(L, 0): 9.75, (R, 1): -22}, FIVE_ONE)
+        self.check(downmix_stream(bits), expected, FIVE_ONE, reference(6))
+
+    def test_equalizer_selection_and_nonflat_response(self):
+        eq = dmx.equalizers([(-1.25, [(500, 1, 0)])], [0, None, None, None, None, None])
+        flat = dmx.matrix(FIVE_ONE, FOLD, equalizer=eq)
+        expected = dmx.linear({**FOLD, (L, 0): -1.25}, FIVE_ONE)
+        rows = reference(6)
+        self.check(downmix_stream(flat), expected, FIVE_ONE, rows)
+        for different in ((510, 1.1, -3), (500, 1.2, -3), (500, 1.1, -2.9)):
+            with self.subTest(peak=different):
+                shape = [(0, [(500, 1.1, 3), different])]
+                eq = dmx.equalizers(shape, [0] * 6, precision=3)
+                colored = dmx.matrix(FIVE_ONE, FOLD, equalizer=eq)
+                self.reject(downmix_stream(colored), 'downmix equalizer', '--downmix-layout', '2')
+        # A frequency-selective definition only matters if the selected
+        # target assigns it. Unselected matrices retain their own bit ranges.
+        definitions = [(-1.25, [(500, .3, 0)]), (0, [(320, 1, 3)])]
+        eq = dmx.equalizers(definitions, [0, None, None, None, None, None])
+        chosen = dmx.matrix(FIVE_ONE, FOLD, equalizer=eq)
+        mono = dmx.matrix(FIVE_ONE, {(C, 0): 0}, outputs=OUTPUTS[1],
+                          equalizer=dmx.equalizers(definitions, [1] * 6))
+        two_targets = preset_stream(6, (2, chosen), (1, mono))
+        self.check(two_targets, expected, FIVE_ONE, rows)
+        self.reject(two_targets, 'downmix equalizer', '--downmix-layout', '1')
+        # Bound each read by the declared matrix length, including the
+        # final input's truncated-binary index and a section with extra Q bits.
+        payload = dmx.equalizers([(0, [(50, 1.1, 0)]), (0, [(1200, 2, 0)])], [1] * 6)
+        for partial in (payload[:23], payload[:-1]):
+            self.reject(downmix_stream('1' + partial), 'truncated MPEG-H downmix equalizer', '--downmix-layout', '2')
+
     def test_height_bed_multiple_targets(self):
         # 7.1.4 has rears before sides. 7.1 has surrounds before rears.
         # Send the front and rear heights to different pairs at different
@@ -454,7 +512,6 @@ class Downmix(unittest.TestCase):
             (downmix_stream(bits, kind=1), 'active downmix', {}),
             (downmix_stream(bits, immersive=True), 'immersive downmix', {}),
             (downmix_stream(bits, kind=0), 'rule-based downmix', {}),
-            (downmix_stream(dmx.matrix(FIVE_ONE, FOLD, equalizer=True)), 'downmix equalizer', {}),
             (downmix_stream(dmx.matrix(FIVE_ONE, FOLD, template={(0, 0)})), 'downmix compact template', {}),
             (downmix_stream(bits + '0'), 'invalid MPEG-H downmix matrix length', {}),
             (downmix_stream(bits[:-1]), 'truncated MPEG-H downmix', {}),

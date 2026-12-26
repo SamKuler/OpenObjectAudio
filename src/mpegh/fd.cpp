@@ -290,8 +290,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     return {};
 }
 
-// Passive matrices without equalizers act on the decoded channel group
-// as plain gains. The PCM keeps the core clock with no filterbank delay.
+// A passive matrix with flat input responses acts on the decoded channel
+// group as plain gains. The PCM keeps the core clock with no filterbank delay.
 std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::vector<BedSpeaker>& bed) {
     if (mode_ != Mode::bed)
         return "unsupported MPEG-H downmix for this programme";

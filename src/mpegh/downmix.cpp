@@ -3,6 +3,7 @@
 
 #include "fields.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -106,6 +107,74 @@ bool read_range(BitReader& bits, unsigned size, unsigned& value) noexcept {
     return true;
 }
 
+// EqualizerConfig() precedes the matrix and addresses original input slots.
+// Reciprocal peak sections cancel at every frequency. Compare the coded Q
+// and signed gain steps exactly, including at 0.1 dB precision.
+struct Peak {
+    unsigned frequency, q_code;
+    int steps;
+    bool operator==(const Peak&) const = default;
+};
+
+Error read_equalizers(BitReader& bits, std::span<double> offsets) {
+    constexpr auto truncated = "truncated MPEG-H downmix equalizer";
+    std::uint64_t count;
+    unsigned precision, extended;
+    if (!escaped_value(bits, {3, 5, 0}, count) || !read(bits, 2, precision) || !read(bits, 1, extended))
+        return truncated;
+    const auto scale_precision = std::min(precision + 1, 3u);
+    // Both gain fields bias 0 dB to the midpoint of the unsigned code range.
+    const auto gain_steps = [&](unsigned level, int& steps) {
+        const auto width = 4 + extended + level;
+        unsigned code;
+        if (!read(bits, width, code)) return false;
+        steps = static_cast<int>(code) - (1 << (width - 1));
+        return true;
+    };
+
+    // Keep each definition until the channel map selects it. Unassigned
+    // frequency-dependent filters do not change any input.
+    std::vector<std::optional<double>> scales(count + 1);
+    std::vector<Peak> unmatched;
+    for (auto& scale : scales) {
+        std::uint64_t sections;
+        if (!escaped_value(bits, {2, 4, 0}, sections)) return truncated;
+        unmatched.clear();
+        unsigned decade = 0, leading = 10;
+        for (unsigned i = 0; i <= sections; ++i) {
+            unsigned delta, q, extra = 0;
+            if (!read_range(bits, 4 - decade, delta)) return truncated;
+            if (delta) leading = 10;
+            decade += delta;
+            const unsigned last = decade == 3 ? 24 : 99;
+            int steps;
+            if (!read_range(bits, last - leading + 1, delta) || !read(bits, 5, q) ||
+                (q > 19 && !read(bits, 3, extra)) || !gain_steps(precision, steps))
+                return truncated;
+            leading += delta;
+            if (!steps) continue;
+            constexpr unsigned multipliers[]{1, 10, 100, 1000};
+            Peak peak{leading * multipliers[decade], q * 8 + extra, steps};
+            const auto inverse = std::ranges::find(unmatched, Peak{peak.frequency, peak.q_code, -steps});
+            if (inverse == unmatched.end()) unmatched.push_back(peak);
+            else unmatched.erase(inverse);
+        }
+        int steps;
+        if (!gain_steps(scale_precision, steps)) return truncated;
+        constexpr double db_step[]{1., .5, .25, .1};
+        if (unmatched.empty()) scale = steps * db_step[scale_precision];
+    }
+    for (auto& db : offsets) {
+        unsigned present, index;
+        if (!read(bits, 1, present)) return truncated;
+        if (!present) continue;
+        if (!read_range(bits, static_cast<unsigned>(scales.size()), index)) return truncated;
+        if (!scales[index]) return "unsupported MPEG-H downmix equalizer frequency response";
+        db = *scales[index];
+    }
+    return {};
+}
+
 // Limited Golomb-Rice code: a run of zeros (at most max_head) ends with a
 // one, then `param` low bits follow.
 bool read_rice(BitReader& bits, unsigned param, unsigned max_head, unsigned& value) noexcept {
@@ -175,7 +244,11 @@ Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout o
     const auto in = compact(inputs), out = compact(outputs);
     unsigned equalizer;
     if (!read(bits, 1, equalizer)) return "truncated MPEG-H downmix matrix";
-    if (equalizer) return "unsupported MPEG-H downmix equalizer";
+    std::vector<double> offsets;
+    if (equalizer) {
+        offsets.resize(inputs.size());
+        if (auto error = read_equalizers(bits, offsets); !error.empty()) return error;
+    }
     GainCoder coder;
     std::uint64_t maximum, minimum;
     if (!read(bits, 2, coder.precision) || !escaped_value(bits, {3, 4, 0}, maximum) ||
@@ -298,8 +371,10 @@ Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout o
     }
     if (bits.remaining_bits()) return "invalid MPEG-H downmix matrix length";
     gains.resize(db.size());
-    for (std::size_t k = 0; k < db.size(); ++k)
-        gains[k] = db[k] == silent ? 0.f : static_cast<float>(std::pow(10.0, db[k] / 20));
+    for (std::size_t k = 0; k < db.size(); ++k) {
+        const double scale = equalizer ? offsets[k / outputs_count] : 0.;
+        gains[k] = db[k] == silent ? 0.f : static_cast<float>(std::pow(10.0, (db[k] + scale) / 20));
+    }
     return {};
 }
 
