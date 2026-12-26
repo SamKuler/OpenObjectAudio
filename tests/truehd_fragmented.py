@@ -139,6 +139,25 @@ class FragmentedTruehd(unittest.TestCase):
                         self.init + box("styp", b"msdh" + words(0) + b"bad") + self.parts[0]):
             self.run_tool(self.decode, damaged, valid=False)
 
+    def test_fragment_origin_and_navigation(self):
+        origin = (1 << 33) + 9
+        times = [origin + i * 120 for i in range(3)]
+        parts = [fragment(i + 1, (1, ts, self.units[3*i:3*i+3])) for i, ts in enumerate(times)]
+        directory = sidx(parts, origin)
+        entries = [(ts, pos + len(directory)) for ts, (_, pos) in zip(times, self.entries)]
+        # Absolute tfdt, sidx and tfra coexist with a zero-based PCM cursor.
+        media = self.init + directory + b''.join(parts)
+        self.assertEqual(self.run_tool(self.decode, media + index(entries)), self.slots)
+        elst = edit_list((origin + 16, 187), version=1)
+        init = initialization(mp4((self.units, 48000, None, 187), elst=elst))
+        self.assertEqual(self.run_tool(self.decode, init + directory + b''.join(parts)),
+                         self.slots[16*9:203*9])
+        before = initialization(mp4((self.units, 48000, None, 40), elst=edit_list((origin - 1, 40), version=1)))
+        for invalid in (before + b''.join(parts), self.init + sidx(parts, origin + 1) + b''.join(parts),
+                        media + index([(ts - 1, pos) for ts, pos in entries]),
+                        self.init + fragment(1, (1, (1 << 63) - 1, self.units))):
+            self.run_tool(self.decode, invalid, valid=False)
+
     def test_media_timebase(self):
         for tool in (self.decode, self.render):
             raw = self.run_tool(tool, self.raw)

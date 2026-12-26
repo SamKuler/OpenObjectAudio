@@ -103,7 +103,10 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             const bool silent = edit.media_time == -1;
             if ((open || silent) && !plan.elapsed)
                 throw std::runtime_error("expected a positive-duration MP4 media edit");
-            const auto start = static_cast<std::uint64_t>(edit.media_time);
+            const auto origin = *track.packets.front().pts;
+            if (!silent && edit.media_time < origin)
+                throw std::runtime_error("MP4 edit precedes the first media sample");
+            const auto start = silent ? 0u : static_cast<std::uint64_t>(edit.media_time - origin);
             if (!truehd) {
                 // DTS plays forward once. Check overlap on the media grid,
                 // including intervals shorter than one decoded PCM sample.
@@ -147,7 +150,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
                 throw ReadError(Status::invalid_data, "invalid fragmented " + audio_clock.codec +
                                 " sample duration", packet.offset);
         }
-        const auto ticks = *packet.pts + static_cast<std::int64_t>(packet.duration);
+        const auto ticks = *packet.pts - *track.packets.front().pts + static_cast<std::int64_t>(packet.duration);
         const bool allow_short = !track.fragmented && next_packet + 1 == track.packets.size();
         if (ticks > rescale(end, pcm, clock, Round::up) ||
             (!allow_short && ticks < rescale(end, pcm, clock, Round::down)))

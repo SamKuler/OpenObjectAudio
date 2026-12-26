@@ -19,7 +19,8 @@ constexpr uint64_t max_bytes = 256ull << 20;
 
 // A fragmented MP4 stores its sample table outside moov. Hash the selected
 // track's resolved runs before releasing the directory. The MP4 reader has
-// already checked tfdt continuity, so durations determine all timestamps.
+// already checked tfdt continuity. The origin and durations determine all
+// timestamps, including which coded samples an absolute edit selects.
 inline std::optional<uint32_t> movie_index(const cli::InputContext& input, uint32_t stream) {
     if (!input) return {};
     const auto track = std::ranges::find(input.file().tracks, stream, &container::AudioTrack::index);
@@ -27,6 +28,9 @@ inline std::optional<uint32_t> movie_index(const cli::InputContext& input, uint3
     if (!input.mov()) return {};
     uint32_t crc{};
     if (track->fragmented) {
+        std::array<uint8_t, 8> origin;
+        write_le(origin.data(), static_cast<uint64_t>(*track->packets.front().pts));
+        crc = crc32_ieee_le(origin, crc);
         std::array<uint8_t, 16> sample;
         for (const auto& packet : track->packets) {
             write_le(sample.data(), packet.offset);

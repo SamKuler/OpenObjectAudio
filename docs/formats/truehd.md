@@ -60,7 +60,7 @@ Matroska 和 Dolby 的 ISO BMFF 说明都要求每个 frame 或 sample 恰为一
 
 工具只读取完整本地文件。DASH 用例覆盖 [ISO BMFF 媒体段](https://www.w3.org/TR/mse-byte-stream-format-isobmff/#media-segments)的分段头、片内索引和数据位置。播放清单解析、联网获取和码率切换由宿主负责。
 
-每个分片的 `mfhd` 序号从 1 连续递增。每轨在片内最多一个 `traf`。同轨的多个 `trun` 按物理位置递增，后续 run 提供显式 `data_offset`。所有轨的区间精确覆盖该片的 `mdat`，允许音频和视频交错。选中轨的 `tfdt` 从 0 连续递增，PTS 等于 DTS。每组时长按本组开始的 AU 数乘以单个 AU 的标称帧数（40、80 或 160）换算。末组仍按标称长度计时，解码器按最后一个 AU 的有效帧数裁剪。
+每个分片的 `mfhd` 序号从 1 连续递增。每轨在片内最多一个 `traf`。同轨的多个 `trun` 按物理位置递增，后续 run 提供显式 `data_offset`。所有轨的区间精确覆盖该片的 `mdat`，允许音频和视频交错。每轨首个 `tfdt` 定义媒体起点，同轨后续片的 `tfdt` 必须衔接上片终点，PTS 等于 DTS。编辑的媒体起点和导航索引使用绝对刻度，PCM 和跳转位置从首个可听采样点计数。每组时长按本组开始的 AU 数乘以单个 AU 的标称帧数（40、80 或 160）换算。末组仍按标称长度计时，解码器按最后一个 AU 的有效帧数裁剪。
 
 [Dolby 的封装规则 §2.1](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolby-truehd-mlp-bitstreams-within-the-iso-base-media-file-format.pdf#page=6)要求纯音频文件的媒体时钟等于编码采样率。读取器还兼容使用其他轨道时钟的分片。每个 AU 至少占一个刻度，每组的时长和从轨首累计的时间与精确值之差均须小于一个刻度。按轨道时钟核对 `tfdt`、`trun`、`sidx` 和 `tfra`，解码和编辑按原始 PCM 帧计数。例如 48 kHz 的 40 帧在 90 kHz 时钟下占 75 个刻度，在 10 kHz 时钟下可按 8、8、9 个刻度循环。余量跨 run 和分片连续累计。若前两个包各含两个 AU 起点，它们在 10 kHz 时钟下可分别占 16、17 个刻度。16、18 的累计终点也在允许范围内，但第二包的时长误差达到 1⅓ 个刻度，读取器会报错。
 

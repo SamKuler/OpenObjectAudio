@@ -242,14 +242,15 @@ class DtsHdMp4Tests(unittest.TestCase):
             self.skipTest("scene renderer unavailable")
         # 512 frames at 48 kHz span 106 2/3 ticks. A run of two samples
         # straddles the period where the three-AU phase repeats.
-        t = hd(self.small, channels=6, repeat=4, clock=10000, edits=((103, 2600),))
+        origin = 4999
+        t = hd(self.small, channels=6, repeat=4, clock=10000, edits=((origin + 103, 2600),))
         header, _ = movie(t, movie_clock=48000, fragmented=True)
         init = header[:header.index(b"moof") - 4]
         ticks = [i * 320 // 3 for i in range(len(t.samples) + 1)]
         body = bytes(init)
         for start in range(0, len(t.samples), 2):
             durations = [ticks[i+1] - ticks[i] for i in (start, start+1)]
-            body += fragment(start // 2 + 1, (1, ticks[start], t.samples[start:start+2]), durations=durations)
+            body += fragment(start // 2 + 1, (1, origin + ticks[start], t.samples[start:start+2]), durations=durations)
         self.source.write_bytes(body)
         raw = self.work / "clock.dts"
         raw.write_bytes(b"".join(t.samples))

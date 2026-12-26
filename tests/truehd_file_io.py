@@ -415,22 +415,27 @@ class TruehdFileTests(unittest.TestCase):
                 self.assertLess(audio.stats.preroll_frames - before.preroll_frames, 2 * 24000)
 
     def test_fragment_sample_table_invalidates_index(self):
-        init = initialization(mp4((self.units, 48000, None, 0)))
+        init = initialization(mp4((self.units, 48000, 60, 89)))
         part = fragment(1, (1, 0, self.units))
         gap = box("free", bytes(100))
         path = self.source("fragment.mp4", init + part + gap)
         _, ref = self.reference()
         with lib.open(path, layout="5.1", index_path=self.index) as audio:
-            self.consume(audio, ref)
+            self.consume(audio, interval(ref, 60, 149))
 
         # Model a filesystem where successive writes share the same timestamps.
         # Copy only those four words from a fresh v3 index and update its CRC.
         # First keep the fragment in place to prove this index still loads.
-        for data, hit in ((init + part + gap, True), (init + gap + part, False)):
+        # A new origin also changes which samples the same elst selects,
+        # without changing any payload offset, byte count or duration.
+        shifted = fragment(1, (1, 17, self.units))
+        for data, hit, start in ((init + part + gap, True, 60), (init + gap + part, False, 60),
+                                 (init + gap + shifted, False, 43)):
+            expected = interval(ref, start, start + 89)
             path.write_bytes(data)
             fresh = self.work / "fresh.idx"
             with lib.open(path, layout="5.1", index_path=fresh) as audio:
-                self.consume(audio, ref)
+                self.consume(audio, expected)
             old = bytearray(self.index.read_bytes())
             marker = 16
             stamps = slice(marker + 4 * 8, marker + 8 * 8)
@@ -441,7 +446,7 @@ class TruehdFileTests(unittest.TestCase):
             with lib.open(path, layout="5.1", index_path=self.index) as audio:
                 self.assertEqual(audio.stats.index_reused, hit)
                 self.assertEqual(audio.stats.scan_bytes, 0 if hit else len(self.data))
-                self.consume(audio, ref)
+                self.consume(audio, expected)
 
     def test_index_rebuild_and_file_ownership(self):
         def movie(start):

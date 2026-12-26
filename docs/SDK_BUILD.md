@@ -306,7 +306,7 @@ ooa decode concert.mp4 --stream 0 --base -o bed.wav
 
 - `tracks` 每条音轨输出一行 JSON。用 `stream` 选轨，编号从 0 开始，包含视频等轨道占用的序号。多个匹配项需要显式选轨。`declared_channels` 是封装声明值，PCM 声道排列以解码结果为准。
 - `extract` 支持 AC-3、E-AC-3、TrueHD 和 DTS，逐包恢复头部并按原顺序写入新文件。提取保留预卷和尾部，播放时的编辑列表、CodecDelay 和 DiscardPadding 留在原容器中。Full 也提供此命令。
-- TrueHD 支持直接探测、解码和跳转，带渲染器的构建还可直接渲染。普通和分片 MP4 均可[跨样本重组 AU](formats/truehd.md#文件工具与容器)。每个样本至少含一个 AU 起点。分片 MP4 逐轨 `tfdt` 从零连续，后续 `trun` 需显式数据偏移。Matroska 头部剥离支持顺序读取。
+- TrueHD 支持直接探测、解码和跳转，带渲染器的构建还可直接渲染。普通和分片 MP4 均可[跨样本重组 AU](formats/truehd.md#文件工具与容器)。每个样本须有正时长。含 AU 起点的样本可与后续纯续片分摊时长。分片 MP4 按各轨首个 `tfdt` 建立原点，同轨时间戳须连续，后续 `trun` 需显式数据偏移。Matroska 头部剥离支持顺序读取。
 - 最后一条命令需要原生 E-AC-3。MP4 使用编辑列表和媒体时钟裁剪。Matroska 支持 Xiph、EBML 和固定长度分帧，含 DiscardPadding 的轨道先按同步帧计算每块的 PCM 范围，再对整个 Block 裁剪一次。
 - Full 和 Read 默认安装文件库与 CLI。文件接口的 C 和 Python 入口按同一全局流号选轨。Full 的文件游标支持 MOV/MP4 中的 E-AC-3/JOC 和 TrueHD。`--without-io` 仅省去文件库，文件命令仍可用。
 

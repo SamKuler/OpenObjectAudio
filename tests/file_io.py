@@ -197,14 +197,15 @@ class FileTests(unittest.TestCase):
         size = sum(n for n, _ in edits)
         layouts = ["7.1.4", "binaural"] if self.binaural else ["7.1.4"]
         references = {layout: self.reference(layout)[1] for layout in layouts}
-        for fragmented in (False, True):
+        for origin in (None, 0, (1 << 33) + 73):
+            absolute = [(n, ticks + (origin or 0) if ticks >= 0 else ticks) for n, ticks in edits]
             data, _ = movie(self.units, [2880] * len(self.units), b"ec-3", ec3_specific_box(self.units),
-                            scale=90000, channels=5, movie_scale=48000, edits=edits,
-                            start=0 if fragmented else None)
-            src = self.work / f"replay-{fragmented}.mp4"
+                            scale=90000, channels=5, movie_scale=48000, edits=absolute,
+                            start=origin, edit_version=1)
+            src = self.work / f"replay-{origin}.mp4"
             src.write_bytes(data)
             for layout, planes in references.items():
-                with self.subTest(layout=layout, fragmented=fragmented):
+                with self.subTest(layout=layout, origin=origin):
                     expected = []
                     for plane in planes:
                         late = plane[LEAD + 4608:LEAD + 4608 + 2345]
@@ -220,7 +221,7 @@ class FileTests(unittest.TestCase):
                         with self.assertRaises(ooa.Error):
                             audio.seek(sample=size + 1)
                         self.drain(audio, expected, 2367)
-                    out = self.work / f"excerpt-{layout}-{fragmented}.wav"
+                    out = self.work / f"excerpt-{layout}-{origin}.wav"
                     lib.render_file(src, out, stream=1, layout=layout, start_sample=2331, frame_count=1071)
                     self.assertEqual(wav_planes(out), interval(expected, 2331, 3402))
 

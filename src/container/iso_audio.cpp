@@ -426,6 +426,9 @@ struct IsoFormat : CodedAudio {
     void validate(Track& track, const Sample& sample) {
         const auto& config = track.entries.front();
         if (sample.size < config.minimum || !sample.duration) invalid(sample.offset, "empty or short MP4 audio sample");
+        // Packet timestamps and the playable endpoint use signed ticks.
+        if (sample.decode_time > static_cast<std::uint64_t>(INT64_MAX) - sample.duration)
+            invalid(sample.offset, "MP4 audio timestamp exceeds media clock");
         if (sample.size > Limits::max_box_bytes)
             fail(Issue::unsupported, sample.offset, "MP4 audio sample exceeds packet limit");
         media_extent(media, sample, "audio");

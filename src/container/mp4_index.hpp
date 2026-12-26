@@ -577,7 +577,10 @@ struct Parser {
                 own([&] {
                     if (!track->fragmented && !track->samples.empty())
                         fail(Issue::unsupported, traf.offset, "mixed initial and fragmented audio");
-                    if (decode_time != next_time[id]) invalid(tfdt->offset, "discontinuous MP4 decode time");
+                    // The first tfdt establishes this track's media origin.
+                    // Subsequent fragments must start at the previous end.
+                    if (track->fragmented && decode_time != next_time[id])
+                        invalid(tfdt->offset, "discontinuous MP4 decode time");
                 });
             }
             const auto start = decode_time;
