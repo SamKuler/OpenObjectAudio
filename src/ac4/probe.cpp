@@ -585,7 +585,7 @@ class Directory {
                             a.ajoc, a.ajoc_downmix_count, a.ajoc_static_downmix,
                             a.ajoc_dynamic_only, a.ajoc_downmix_dynamic_only, a.ajoc_downmix_static_count);
         };
-        bool shared_roles{};
+        bool shared_roles{}, shared_oamd{};
         std::vector<Reference> refs(out.substreams.size());
         const auto bind = [&](std::optional<unsigned> i, Reference ref) {
             if (!i) return;
@@ -596,6 +596,7 @@ class Directory {
                     current.independent != ref.independent || current.alternative != ref.alternative ||
                     (ref.audio && syntax(*current.audio) != syntax(*ref.audio)))
                     throw "conflicting AC-4 substream references"sv;
+                if (ref.kind == Kind::oamd) shared_oamd = true;
                 if (ref.audio && ref.audio->dynamic_objects != current.audio->dynamic_objects)
                     shared_roles = current.shared_roles = true;
                 return;
@@ -637,15 +638,18 @@ class Directory {
                 }
             }
         }
-        if (!shared_roles) return;
+        if (!shared_roles && !shared_oamd) return;
 
-        // Part 2 §4.5.1, Table 7 and §6.2.7.1. Direct audio_data_objs
-        // uses only the width and dedicated LFE. Its object type affects
-        // the separate group OAMD, or inline metadata for alternatives.
-        std::vector<bool> alternative(out.groups.size());
-        for (const auto& p : out.programs)
-            if (p.alternative)
-                for (auto g : p.groups) alternative[g] = true;
+        // §6.2.2.4 carries oamd_dyndata_multi only for non-alternative
+        // presentations. A group can be referenced by both kinds.
+        struct Usage { bool alternative{}, group_oamd{}; };
+        std::vector<Usage> usage(out.groups.size());
+        for (const auto& p : out.programs) {
+            for (auto g : p.groups) {
+                if (p.alternative) usage[g].alternative = true;
+                else usage[g].group_oamd = true;
+            }
+        }
 
         // A shared oamd_dyndata_multi follows object order (§6.2.8.4),
         // independently of audio substream boundaries and speaker labels.
@@ -661,18 +665,19 @@ class Directory {
         std::vector<const Ac4Group*> owners(refs.size());
         for (unsigned i = 0; i < out.groups.size(); ++i) {
             const auto& group = out.groups[i];
-            bool uses_shared{};
+            // §6.2.7.1. A physical audio payload shared across roles
+            // requires separate group metadata rather than inline data.
             for (const auto& a : group.audio) {
                 if (!a.substream_index) continue;
                 for (unsigned j = 0; j < formats[i].factor; ++j) {
                     if (!refs[*a.substream_index + j].shared_roles) continue;
-                    if (alternative[i] || !group.oamd_substream ||
+                    if (usage[i].alternative || !group.oamd_substream ||
                         (!a.dynamic_objects && a.direct_assignment.kind == Ac4DirectAssignment::Kind::none))
                         throw "conflicting AC-4 substream references"sv;
-                    uses_shared = true;
                 }
             }
-            if (!uses_shared) continue;
+            // Distinct audio slots can still address a single OAMD payload.
+            if (!usage[i].group_oamd || !group.oamd_substream) continue;
             auto& owner = owners[*group.oamd_substream];
             if (owner && dynamic_mask(*owner) != dynamic_mask(group))
                 throw "conflicting AC-4 OAMD object types"sv;

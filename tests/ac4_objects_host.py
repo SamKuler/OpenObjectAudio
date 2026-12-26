@@ -118,6 +118,40 @@ class DirectObjectsHost(unittest.TestCase):
                                 self.assertEqual((s.kind, s.bed_instance, s.bed_role), (2, instance, role))
                                 self.assertAlmostEqual(u.gain, 10**(-db/20), delta=1e-14)
 
+    def test_shared_oamd_with_separate_audio(self):
+        if not library.capabilities().get('ac4_direct_slots'):
+            self.skipTest('requires direct assignments')
+        from fixtures.ac4_direct import shared_metadata
+
+        def decode(unit, identifier):
+            with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True,
+                                    direct_lfe=True, presentation_id=identifier) as reader:
+                block, = reader.decode([unit])
+                return block
+
+        for inactive in (False, True):
+            # C LFE | point and LFE | C | point carry the same static,
+            # static, dynamic syntax. LFE-first PCM matches but gain order differs.
+            good = shared_metadata(inactive=inactive)
+            first, second = (decode(good, n) for n in (0, 7))
+            self.assertEqual(first.pcm, second.pcm)
+            self.assertEqual(any(first.pcm), not inactive)
+            for block in (first, second):
+                self.assertEqual([u.active for u in block.object_updates], [not inactive] * 3)
+            if not inactive:
+                self.assertAlmostEqual(first.object_updates[0].gain, 10**(-2/20))
+                self.assertAlmostEqual(second.object_updates[0].gain, 10**(-1/20))
+
+            # Swap C and the point in just one group. A muted update has no
+            # render fields, so only the directory can reveal this mismatch.
+            bad = shared_metadata(conflict=True, inactive=inactive)
+            for identifier in (0, 7):
+                with self.subTest(inactive=inactive, identifier=identifier):
+                    with self.assertRaises(ooa.Error) as failed:
+                        decode(bad, identifier)
+                    self.assertEqual(failed.exception.status_name, 'corrupt')
+                    self.assertEqual(failed.exception.diagnostic['stage'], 'framing')
+
     def test_static_lfe_selection_and_boundaries(self):
         if not library.capabilities().get('ac4_direct_slots'):
             self.skipTest('requires direct assignments')

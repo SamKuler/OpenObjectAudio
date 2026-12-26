@@ -108,6 +108,42 @@ def assigned(seq, counts, assignments, *, slots=None, index=13, fraction=1, inde
     return parts[0] if fraction == 1 else parts
 
 
+def shared_metadata(*, conflict=False, inactive=False):
+    """Two independent audio groups referring to the same three OAMD updates."""
+    from struct import pack
+    from ac4_direct_lfe import audio as lane_audio
+    from ac4_direct_substreams import group_bits
+    from fixtures.ac4_adaptive import timing
+    from fixtures.ac4_presentations import _identifier, _packet
+
+    # Two presentations at 48 kHz, with presentation slots 0 and 1.
+    toc = [(2, 2), (0, 10), (0, 1), (1, 1), (13, 4), (1, 1), (1, 2), (0, 5)]
+    for i, identifier in enumerate((0, 7)):
+        toc += [(1, 1), (2, 2), (1, 3)] + _identifier(identifier)
+        toc += [(0, 10), (0, 1), (i, 3), (0, 3), (1, 1), (i, 2)]
+    first = (bed_mask(6), DYNAMIC)  # C LFE | point
+    if conflict:
+        second = (DYNAMIC_LFE, bed_mask(2))  # LFE point | C
+    else:
+        second = (bed_mask(4), bed_mask(2), DYNAMIC)  # LFE | C | point
+    pres = bits([(0, 1), (96, 7), (0, 1), (1, 5), (0, 4)])
+    md = (bits([(12, 4)] + timing(7, (0, 1)) + [(2, 2)] * 3) if inactive else
+          updates((1, 1), first, True, bed_lfe_lane=0))
+    payloads = [pres, pres, md]
+    for assignments in (first, second):
+        lanes = []
+        for index, role in enumerate(assignments):
+            count = int(role != bed_mask(4))
+            word = 'b' if role in (DYNAMIC, DYNAMIC_LFE) else 'a'
+            data = lane_audio(count, None if inactive else 'z', None if inactive else word, explicit=index == 0)
+            lanes.append((data, count, True))
+        slots = range(len(payloads), len(payloads) + len(lanes))
+        toc += group_bits(lanes, slots, 2, True, 1, assignments=assignments)
+        for data, _, _ in lanes:
+            payloads.append(pack('>H', 2 * len(data)) + data + bits([(0, 4), (1, 7), (0, 3)]))
+    return _packet(toc, payloads)
+
+
 def shared_pair():
     """Two half-rate presentations swap TOC order and retain separate OAMD."""
     from fixtures.ac4_hfr import _source

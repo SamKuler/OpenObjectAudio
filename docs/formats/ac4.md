@@ -225,7 +225,7 @@ ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 
 
 - 床按[表 62](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=164)与[表 64、65](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=165)读取预设码、17 位逐扬声器掩码或 10 位组掩码，按表中声道次序展开。每次新建床时分配独立的 `instance`，从 0 起算。预设码 2–7 和含 LFE 的掩码遵循下文的[单 LFE 规则](#直接声床中的单个-lfe)。
 - ISF 按表 61 的 M、U、L、Z 环顺序展开，环内从 1 编号。配置 0–4 分别有 4、8、10、14、15 路。配置 5 的 30 路超出组内 17 路全频上限。各配置仍受 [`md_compat` 限制](#多子流直接对象)。
-- 含全频床时，若组 OAMD 要求[将同一个床对象分配到多个声道](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184)（`b_bed_object_chan_distribute=1`），当前返回 `unsupported`。
+- 组内声明声床时（包括仅含 LFE 的声床），若组 OAMD 要求[将同一个床对象分配到多个声道](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184)（`b_bed_object_chan_distribute=1`），当前返回 `unsupported`。
 
 两个命令都导出增益前的 PCM。JSON 摘要中的 [`slot_ranges`](ac4-mp4.md#按电影时间轴导出) 按实际写出的区间列出各路身份。需要逐时刻的位置和增益时使用[宿主绑定接口](ac4-oamd.md#直接编码的信号身份)。
 
@@ -251,7 +251,7 @@ ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 
 
 [Part 2 §6.2.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=112) 的 `ac4_substream_group_info` 可以用 `n_lf_substreams` 在一个组内声明多条音频子流。每条子流有各自的 `ac4_substream_info_obj`、`b_audio_ndot` 和物理索引。[§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 规定组内对象按码流中的出现次序排列。组 OAMD 的 `oamd_dyndata_multi` 按声明次序绑定，与物理索引的排列无关。输出保留全频信号的相对次序，有 LFE 时将它移到第 0 路。
 
-- 组内每条音频子流使用独立的物理槽位，单独解码频谱并保留工具配置。同一组内重复引用一个槽位返回 `unsupported`。[不同呈现可共享音频子流](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=33)。普通直接编码共享同一段频谱时，音频宽度、独立性、时钟和 LFE 编码语法需一致。各组可用独立 OAMD 将相同信号分别绑定为床或动态对象。共用 OAMD 时，展开后的每路静态或动态属性须一致。内嵌替代呈现元数据沿用同类限制。对象的重叠窗、重采样和 QMF 历史按声明位置延续。独立帧可以重排物理槽位。相依子流须留在原槽位并保持语法，否则返回 `unsupported AC-4 dependent substream change`。
+- 组内每条音频子流使用独立的物理槽位，单独解码频谱并保留工具配置。同一组内重复引用一个槽位返回 `unsupported`。[不同呈现可共享音频子流](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=33)。普通直接编码共享同一段频谱时，音频宽度、独立性、时钟和 LFE 编码语法需一致。各组可用独立 OAMD 将相同信号分别绑定为床或动态对象。多个组共用同一 OAMD 时，即使各组音频独立编码，按信号顺序展开的静态或动态属性也须逐路一致。内嵌替代呈现元数据沿用同类限制。对象的重叠窗、重采样和 QMF 历史按声明位置延续。独立帧可以重排物理槽位。相依子流须留在原槽位并保持语法，否则返回 `unsupported AC-4 dependent substream change`。
 - 对白增强和 EMDF 计数取各子流之和或并集。对话参考电平和 DRC 仍来自呈现子流。
 - 起始帧要求所有子流独立。所有子流和呈现、OAMD 都独立时须设置全局 I 帧标志。
 - 每条流固定子流数和每条子流的对象数。按[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)，兼容级别 1、2、3 分别允许 6、8、10 路全频对象。级别 7 在表中不限轨数，libooa 的对象解码范围为 1–17 路全频对象，可另带 1 路 LFE。
