@@ -3,6 +3,7 @@
 
 #include "edit_window.hpp"
 
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,20 @@ struct PcmTimeline {
     };
     std::vector<Cut> cuts;
     std::int64_t frames{}, empty_frames{};
+
+    // Validated, unit-rate media edits on the PCM clock. Preroll and
+    // terminal packet padding fall outside the decoded interval. Each
+    // occurrence contributes just its intersection, in movie order.
+    PcmTimeline(std::span<const Window> edits, Window decoded) {
+        for (const auto& edit : edits) {
+            const auto first = std::max(decoded.begin, edit.begin);
+            const auto last = std::min(decoded.end, edit.end);
+            if (last <= first) continue;
+            if (last - first > INT64_MAX - frames) throw std::runtime_error("MP4 edit exceeds PCM sample clock");
+            cuts.push_back({{first - decoded.begin, last - decoded.begin}, frames});
+            frames += last - first;
+        }
+    }
 
     PcmTimeline(const auto& track, std::uint32_t clock, unsigned rate, std::int64_t available) {
         if (track.edits.empty()) {
@@ -117,11 +132,12 @@ class PcmEdits {
     std::vector<PcmTimeline::Cut> cuts_;
     std::size_t done_{};
     std::int64_t source_{}, frames_, silence_;
-    bool trailing_;
+    bool trailing_{};
 
 public:
     explicit PcmEdits(PcmTimeline plan)
         : cuts_(std::move(plan.cuts)), frames_(plan.frames), silence_(plan.empty_frames) {
+        if (cuts_.empty()) return; // Explicit XLL preroll can consume all requested samples.
         const auto& last = cuts_.back();
         trailing_ = last.destination + (last.media.end - last.media.begin) < frames_;
         std::ranges::sort(cuts_, {}, [](const auto& cut) { return cut.media.begin; });

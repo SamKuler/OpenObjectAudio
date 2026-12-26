@@ -234,6 +234,27 @@ class MasterAudio(unittest.TestCase):
         invalid = subprocess.run([cli, "inspect", self.root / "core.dts", CORE, START], capture_output=True)
         self.assertEqual(invalid.returncode, 2)
 
+    def test_replayed_lossless_start(self):
+        if not self.caps["dts_native_fixed_heights_seek"]:
+            self.skipTest("fixed heights seek unavailable")
+        coded = track(self.root / "fixed-split.dts", 48000, 8)
+        original = self.reference(self.root / "fixed.dts", "dts-fixed-heights")
+        src = self.root / "replayed.mp4"
+        for fragmented in (False, True):
+            # The first edit is lossless, the second selects one sample
+            # before XLL acquisition, and the third lies entirely in preroll.
+            edits = ((1040, 496), (511, 400), (32, 64), (1040, 496))
+            src.write_bytes(movie(replace(coded, edits=edits), movie_clock=48000, fragmented=fragmented)[0])
+            entry, = self.run_cli("tracks", src)
+            self.assertEqual(entry.get("dts_start_option"), START)
+            self.run_cli("inspect", src, HEIGHTS, reject=True)
+            tail = clip(original, 1040, 1536, 12)
+            self.compare(src, HEIGHTS, 12, 48000, tail + clip(original, 512, 911, 12) + tail, 496, START)
+            # Explicitly omitting the entire programme gives an empty WAVE.
+            hidden = replace(coded, edits=((32, 64), (32, 64)))
+            src.write_bytes(movie(hidden, movie_clock=48000, fragmented=fragmented)[0])
+            self.assertEqual(self.render(src, HEIGHTS, 12, 48000, START), b"")
+
     def test_ma_clocks_and_edits(self):
         cases = [("ma-stereo", 48000, 512, 14, 2), ("ma-xch", 48000, 512, 15, 8),
                  ("ma-x96", 96000, 1024, 16, 1), ("fixed", 48000, 512, 14, 8)]

@@ -30,6 +30,11 @@ PLANS = (
     ((267, 3168), (3872, 3808), (8187, 4329), (15557, 3899), (19743, 3284)),
 )
 
+# Start near the tail, revisit a complete interval, overlap only its
+# final portion, then return to the first packet.
+REPLAYS = tuple((last, second, second, (second[0] + second[1] - 513, 3409), first)
+                for first, second, _, _, last in PLANS)
+
 
 def windows(edits, movie_clock):
     for tick, duration in edits:
@@ -83,7 +88,8 @@ def check_track(cli, path, stream, positions, mode, channels, spans, master):
         wave = out.read_bytes()
         if unpack_from('<HI', wave, wave.index(b'fmt ') + 10) != (channels, 48000):
             raise AssertionError(f'{label}: unexpected WAVE format')
-        if options and (head['edited_samples'] * channels * 4 != len(expected) or segment['delay_samples']):
+        if options and (head['edited_samples'] * channels * 4 != len(expected)
+                        or head['decoded_samples'] * channels * 4 != len(master) or segment['delay_samples']):
             raise AssertionError(f'{label}: unexpected seek duration or delay')
         return wav_payload(out), events
 
@@ -93,8 +99,12 @@ def check_track(cli, path, stream, positions, mode, channels, spans, master):
             or any(f['compatibility_fallback'] or f['render']['delay_samples'] for f in frames)):
         raise AssertionError(f'{label}: unexpected AU coordinates, delay or fallback')
     # Silence in the isolated-channel signals can hide a one-sample edit error.
-    written = [w for f in frames for w in f.get('written', ())]
-    source = [i for w in written for i in range(w['source_sample'], w['source_sample'] + w['samples'])]
+    written = sorted((w for f in frames for w in f.get('written', ())), key=lambda w: w['output_sample'])
+    source = []
+    for w in written:
+        if w['output_sample'] != len(source):
+            raise AssertionError(f'{label}: missing or duplicate output positions')
+        source.extend(range(w['source_sample'], w['source_sample'] + w['samples']))
     if source != [i for a, b in spans for i in range(a, b)]:
         raise AssertionError(f'{label}: incorrect media sample positions')
     total = compare(label, pcm, expected, channels)
@@ -132,11 +142,12 @@ def verify_mov(cli, directory):
         for suffix in ('', '_smooth'):
             sources = [hd(directory / f'{stem}{suffix}.dts', clock=90000)
                        for stem in ('x_714_24', 'ma_71_24')]
-            # Match the edit lists in the final pair: both 8-channel
-            # presentations have identical timing but different signals.
-            for version, clock, size, shared in ((2, 90000, 3, False), (2, 48000, 5, False),
-                                                 (1, 90000, 4, False), (2, 90000, 1, True)):
-                tracks = [replace(t, edits=tuple((a, d * clock // 90000) for a, d in PLANS[0 if shared else i]),
+            # One pair uses identical timing but different 8-channel signals.
+            for version, clock, size, plans in ((2, 90000, 3, PLANS), (2, 48000, 5, PLANS),
+                                                 (1, 90000, 4, PLANS), (2, 90000, 1, (PLANS[0],) * 2),
+                                                 (2, 90000, 2, REPLAYS), (1, 48000, 5, REPLAYS)):
+                shared = plans[0] == plans[1]
+                tracks = [replace(t, edits=tuple((a, d * clock // 90000) for a, d in plans[i]),
                                   edit_version=i) for i, t in enumerate(sources)]
                 x_edits, ma_edits = (list(windows(t.edits, clock)) for t in tracks)
                 if shared and all(clip(folded, a, b) == clip(other, a, b) for a, b in x_edits):
@@ -154,9 +165,5 @@ def verify_mov(cli, directory):
                     if shared:
                         reject(cli, path, MA)
                         reject(cli, path, HEIGHTS, '--stream', str(second))
-                        # Range requests may repeat, but a DTS movie edit must advance.
-                        duplicate = replace(tracks[0], edits=tracks[0].edits[:1] + tracks[0].edits)
-                        path.write_bytes(movie([duplicate, tracks[1]], version, clock, step, reverse)[0])
-                        reject(cli, path, HEIGHTS, '--stream', str(first))
     print(f"MOV: {totals['full']} channel samples exact, {totals['reads']} ranges, "
           f"{totals['ranged']} range samples exact")

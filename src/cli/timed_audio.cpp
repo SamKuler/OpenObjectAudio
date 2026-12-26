@@ -31,6 +31,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
     Reader reader;
     ooa::container::AudioTrack track;
     CountPacket count_dts;
+    std::vector<Window> dts_edits;
     std::optional<MatroskaClock> mkv;
     Base clock{};
     std::int64_t media_ticks{};
@@ -97,7 +98,6 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         if (truehd && std::ranges::any_of(track.edits, [](auto& e) { return e.media_time == -1; }))
             plan.elapsed = 0;
         timeline.windows.clear();
-        std::uint64_t earliest_start{};
         for (const auto& edit : track.edits) {
             const bool open = !edit.segment_duration;
             const bool silent = edit.media_time == -1;
@@ -107,20 +107,54 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             if (!silent && edit.media_time < origin)
                 throw std::runtime_error("MP4 edit precedes the first media sample");
             const auto start = silent ? 0u : static_cast<std::uint64_t>(edit.media_time - origin);
-            if (!truehd) {
-                // DTS plays forward once. Check overlap on the media grid,
-                // including intervals shorter than one decoded PCM sample.
-                if (start < earliest_start) throw std::runtime_error("overlapping or out-of-order MP4 media edits");
-                if (&edit != &track.edits.back()) {
-                    const auto ticks = rescale(static_cast<std::int64_t>(edit.segment_duration),
-                                               clock.den, movie_clock, Round::up);
-                    if (ticks < 0) throw std::runtime_error("MP4 edit exceeds media clock");
-                    earliest_start = start + static_cast<std::uint64_t>(ticks);
-                }
-            }
             plan.add(start, edit.segment_duration, silent, open);
         }
-        if (timeline.windows.empty()) throw std::runtime_error("MP4 edits select no PCM samples");
+        auto& windows = timeline.windows;
+        if (windows.empty()) throw std::runtime_error("MP4 edits select no PCM samples");
+        const auto backwards = [](const auto& a, const auto& b) { return a.media.end > b.media.begin; };
+        if (truehd || std::ranges::adjacent_find(windows, backwards) == windows.end()) return;
+
+        // DTS decodes each AU once. Keep all destinations in movie order,
+        // and expose their union in media order to the XLL preroll probe.
+        dts_edits.reserve(windows.size());
+        for (const auto& run : windows) dts_edits.push_back(run.media);
+        std::ranges::sort(windows, {}, [](const auto& run) { return run.media.begin; });
+    }
+
+    // Reordered WAVE writes need the clipped length of every edit up front.
+    // Fragments and fixed-duration QuickTime packets each carry one full AU.
+    // Packed AUs and terminating Core frames can have variable durations.
+    std::int64_t dts_media_end() {
+        const auto pcm = audio_clock.pcm;
+        if (!track.fragmented) {
+            // Rounding a coded endpoint up by less than one media tick can
+            // affect only edits reaching that tick.
+            const auto before = rescale(media_ticks - 1, clock, pcm, Round::up);
+            if (clock.den % pcm.den == 0 ||
+                std::ranges::all_of(dts_edits, [before](auto edit) { return edit.end <= before; }))
+                return rescale(media_ticks, clock, pcm, Round::up);
+        }
+        const auto frames = audio_clock.frames_per_au;
+        std::int64_t coded{};
+        if (track.fragmented || track.quicktime_frames_per_packet.value_or(0)) {
+            coded = static_cast<std::int64_t>(track.packets.size()) * frames;
+        } else {
+            // A fractional media tick can straddle the last PCM sample.
+            // Count coded headers with independent ExSS history, keeping
+            // the first packet and the playback queue untouched.
+            auto scan = count_dts;
+            std::vector<std::uint8_t> bytes;
+            const AuClock au{static_cast<unsigned>(pcm.den), frames};
+            for (const auto& packet : track.packets) {
+                reader.packet(track, packet, bytes);
+                const auto n = scan(bytes, static_cast<std::int64_t>(packet.offset), au, track, false);
+                if (n > INT64_MAX - coded)
+                    throw ReadError(Status::unsupported, "DTS-HD sample clock overflow", packet.offset);
+                coded += n;
+            }
+        }
+        if (!track.fragmented) set_media_duration(media_ticks, clock, coded);
+        return std::min(coded, audible_end);
     }
 
     void check_movie_sample(const ooa::container::Packet& packet, std::int64_t frames, std::int64_t end) {
@@ -182,7 +216,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         for (const auto& packet : packets) {
             const auto payload = rest.first(track.packet_prefix.size() + packet.size);
             rest = rest.subspan(payload.size());
-            const auto count = count_dts ? count_dts(payload, pos, au, track)
+            const auto count = count_dts ? count_dts(payload, pos, au, track, true)
                                          : framer.count(payload, rate, packet.offset);
             laces[packet.lace_index] = {count, framer.pending_bytes()};
             frames += count;
@@ -346,6 +380,15 @@ void TimedAudioInput::map_packet(const PacketSink& sink) const {
 
 std::int64_t TimedAudioInput::packet_samples() const { return state_->packet_frames; }
 std::int64_t TimedAudioInput::media_position() const { return state_->position; }
+bool TimedAudioInput::has_dts_placements() const { return !state_->dts_edits.empty(); }
+
+std::optional<ooa::mp4::PcmTimeline> TimedAudioInput::dts_placements(
+        std::int64_t preroll, std::optional<std::int64_t> decoded) const {
+    if (!has_dts_placements()) return {};
+    const auto end = decoded ? std::min(preroll + *decoded, state_->audible_end) : state_->dts_media_end();
+    return ooa::mp4::PcmTimeline(state_->dts_edits, {preroll, end});
+}
+
 std::vector<std::int64_t> TimedAudioInput::replay_starts() const { return state_->replay_starts(); }
 bool TimedAudioInput::pass_done() const { return state_->pass_done(); }
 

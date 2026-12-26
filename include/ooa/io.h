@@ -143,7 +143,9 @@ typedef struct {
 } ooa_io_ac4_mix_config;
 
 typedef struct {
-    uint32_t struct_size, stream; /* OOA_IO_AUTO_STREAM for raw or .dtshd */
+    /* OOA_IO_AUTO_STREAM for raw or .dtshd. A container stream index
+       selects the coded sequence, before movie edits and packet trims. */
+    uint32_t struct_size, stream;
     uint32_t presentation, external_presentation;
     uint32_t drc_percent; /* 0..100 */
     uint64_t preroll; /* main access units */

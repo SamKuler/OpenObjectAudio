@@ -84,10 +84,10 @@ lib.render_file("film.mkv", "excerpt.wav", stream=2, layout="5.1",
 | 函数 | 配置与时钟 |
 | --- | --- |
 | [`ac4_mix`](formats/ac4.md#主节目与解说混合) | 启用 ASF。裸流用 `OOA_IO_AUTO_STREAM`，MP4 指定轨道索引。按呈现序号或 ID 选择，`switches` 按传输 AU 序号切换主节目、解说或混合。每 2 或 4 个传输 AU 组成一帧时，预卷按完整帧计，切换仍在指定传输 AU 起点生效。解说增益上限 0 dB。电影时间轴要求零预卷、前向无重叠编辑，可含静音段。 |
-| [`dts_mix`](formats/dts.md#附加独立节目) | 主输入为裸流、`.dtshd` 或指定流号的容器编码序列。可用 `external_path` 附加一路裸流或 `.dtshd`。两路分别选择节目号，`drc_percent` 为 0–100。输出跟随主节目采样率、长度和声道顺序，支持同速及 44.1 ↔ 48 kHz。 |
+| [`dts_mix`](formats/dts.md#附加独立节目) | 主输入为裸流、`.dtshd` 或指定流号的容器音轨。容器按完整编码顺序读取，`preroll` 按主节目 AU 计。需要应用 MOV/MP4 编辑列表或 Matroska 裁剪时，使用 [`ooa render --dts-native-mix`](formats/dts.md#exss-0-多资产混音)。可用 `external_path` 附加一路裸流或 `.dtshd`。两路分别选择节目号，`drc_percent` 为 0–100。输出跟随主节目采样率、长度和声道顺序，支持同速及 44.1 ↔ 48 kHz。 |
 | [`dts_branch`](formats/dts.md#分支播放) | 传入核心 `ooa_get_api`、`.dtshd` 文件和目标布局。配置的 `profile=0` 选用 `OOA_DTS_NATIVE_AUTO_V1`。区间端点是 `BRANCHPT` 表项序号或 `OOA_IO_BRANCH_START`、`OOA_IO_BRANCH_END`，左闭右开。按数组顺序拼接，允许重复与回跳。首块回调前会校验整条路径并建立全文件索引。 |
 
-`ooa_io_pcm` 提供交错 float 样本和按输出顺序排列的扬声器标识。每块有 `frames × channels` 个样本，`start_sample` 从零起按剪辑后的帧数累计。采样率和声道身份在一次调用内固定。回调返回前复制需要保留的数据。返回 `OOA_OK` 继续，`OOA_IO_CANCELLED` 取消，其他负状态码传回调用方。取消从首块回调起可用。出错时已交付的块仍由宿主管理。
+`ooa_io_pcm` 提供交错 float 样本和按输出顺序排列的扬声器标识。每块有 `frames × channels` 个样本，`start_sample` 从零起按已交付的帧数累计。采样率和声道身份在一次调用内固定。回调返回前复制需要保留的数据。返回 `OOA_OK` 继续，`OOA_IO_CANCELLED` 取消，其他负状态码传回调用方。取消从首块回调起可用。出错时已交付的块仍由宿主管理。
 
 示例见 [C11 消费者](../tests/io_render_host.c) 和 [Python](PYTHON.md#文件混音与分支播放)。
 

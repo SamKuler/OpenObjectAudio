@@ -297,17 +297,65 @@ class DtsHdMp4Tests(unittest.TestCase):
             self.source.write_bytes(movie(bad, fragmented=fragmented, fragment_size=1)[0])
             self.invoke("inspect", self.source, OBJECTS, reject=True)
 
+    def test_reordered_media_and_final_packet_trim(self):
+        # The first and last edits both use the end of the coded stream.
+        # A rounded movie tick or a shorter mdhd must shorten each copy
+        # before locating the following edit.
+        t = hd(self.small, channels=6)
+        edits = ((800, 5), (0, 11), (511, 4), (800, 5))
+        for fragmented, end in ((False, 993), (True, 1024)):
+            with self.subTest(fragmented=fragmented):
+                data, _ = movie(replace(t, edits=edits), movie_clock=1000, fragmented=fragmented, fragment_size=1)
+                if not fragmented:
+                    pack_into(">I", data, data.index(b"mdhd") + 20, end)
+                self.source.write_bytes(data)
+                info = self.invoke("inspect", self.source, OBJECTS)
+                self.assertEqual((info[-1]["frames"], info[-1]["packets"]), (2, 2))
+                if not self.caps["features"]["scene_render"]:
+                    continue
+                for target, channels, capability in (("5.1", 6, "dts_hd_seek"), ("binaural", 2, "dts_hd_binaural_seek")):
+                    if channels == 2 and not self.caps["features"]["scene_binaural"]:
+                        continue
+                    original, _ = self.render(self.small, target)
+                    expected = b"".join(clip(original, a, min(end, a + n * 48), channels) for a, n in edits)
+                    actual, report = self.render(self.source, target)
+                    self.assertTrue(actual == expected)
+                    length = len(expected) // (4 * channels)
+                    self.assertEqual(report[-1]["exported_samples"], length)
+                    if self.caps[capability]:
+                        cuts = [(length - 1, 1), (end - 801, 2), (0, length)]
+                        self.schedule.write_text("".join(f"{s} {n}\n" for s, n in cuts), encoding="ascii")
+                        actual, report = self.render(self.source, target, "--ranges", self.schedule)
+                        self.assertEqual((report[0]["decoded_samples"], report[0]["edited_samples"]), (1024, length))
+                        self.assertTrue(actual == b"".join(clip(expected, s, s+n, channels) for s, n in cuts))
+
+    def test_packed_replay_at_fractional_endpoint(self):
+        if not self.caps["features"]["scene_render"]:
+            self.skipTest("scene renderer unavailable")
+        # One packet holds two AUs. At 10 kHz both 213 and 214 ticks can
+        # represent 1024 frames, while 211 ticks is an actual cut.
+        source = hd(self.small, channels=6, clock=10000)
+        edits = ((208, 1), (0, 5), (208, 1))
+        original, _ = self.render(self.small, "5.1")
+        for ticks, end in ((213, 1024), (214, 1024), (211, 1013)):
+            with self.subTest(ticks=ticks):
+                track = replace(source, samples=(b"".join(source.samples),), ticks=ticks, edits=edits)
+                self.source.write_bytes(movie(track, movie_clock=1000)[0])
+                tail = clip(original, 999, end, 6)
+                expected = tail + clip(original, 0, 240, 6) + tail
+                pcm, _ = self.render(self.source, "5.1")
+                self.assertEqual(pcm, expected)
+                if self.caps["dts_hd_seek"]:
+                    self.schedule.write_text(f"0 {len(expected) // 24}\n", encoding="ascii")
+                    pcm, _ = self.render(self.source, "5.1", "--ranges", self.schedule)
+                    self.assertEqual(pcm, expected)
+
     def test_invalid_clocks(self):
         t = hd(self.small, channels=6)
-        self.source.write_bytes(movie(replace(t, edits=((0, 960), (511, 960))))[0])
+        # The first edit exceeds the stream by one whole movie tick.
+        self.source.write_bytes(movie(replace(t, edits=((512, 961), (0, 960))))[0])
         self.invoke("inspect", self.source, OBJECTS, reject=True)
-        # Repeated and reordered edits replay TrueHD only. DTS-HD keeps rejecting them.
-        for edits in (((0, 128), (256, 128), (0, 128)), ((256, 256), (0, 256))):
-            with self.subTest(edits=edits):
-                self.source.write_bytes(movie(replace(t, edits=edits))[0])
-                error = self.invoke("inspect", self.source, OBJECTS, reject=True)
-                self.assertIn("overlapping or out-of-order MP4 media edits", error)
-        # Leading empty edits are a TrueHD timeline feature. DTS-HD keeps rejecting them.
+        # DTS-HD accepts positive-duration media intervals.
         for edits in (((-1, 960), (0, 960)), ((-1, 960), (0, 0))):
             for fragmented in (False, True):
                 with self.subTest(edits=edits, fragmented=fragmented):

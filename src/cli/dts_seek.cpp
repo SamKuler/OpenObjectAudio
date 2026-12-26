@@ -264,6 +264,7 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     const auto delivered = [&](const ooa_frame_info &frame, const ooa_dts_info &dts) {
         if (!mix_lookahead) mix_lookahead = dts_mix_lookahead(api, dts);
         hd->deliver(frame, dts_group_aus(api, dts));
+        if (hd->container().has_dts_placements()) return;
         for (auto slice : hd->windows()) {
             // Container windows are absolute. The index starts at the
             // first delivered AU, even when edits cut into that AU.
@@ -290,7 +291,9 @@ void render_dts_ranges(const ooa_api_v1 &api, DtsHdInput *hd, const std::filesys
     }
     index.finish(discard_pcm, delivered);
     if (!index.decoded_frames()) throw std::runtime_error("DTS-HD input produced no frames");
+    const auto movie = hd->container().dts_placements(reader.start_sample,
+                                                      static_cast<int64_t>(index.decoded_frames()));
     export_ranges(index, source, schedule, packets ? &*packets : nullptr, windows, nullptr, hd, options, target,
-                  filters, wave, report, mix_lookahead);
+                  filters, wave, report, mix_lookahead, movie ? &*movie : nullptr);
 }
 } // namespace cli

@@ -1348,6 +1348,8 @@ class Consumer {
         if (track) {
             movie_.emplace(dts_timeline(*track, movie_clock));
             packets_ = track->samples.size();
+        } else if (hd && render_) {
+            movie_ = hd->container().dts_placements(options_.dts.xll_start.samples);
         }
         read_dts_scene(api_, options_.input, epoch_, track, options_.dts,
                        [&](const ooa_frame *frame, const ooa_frame_info &info, object row) {
@@ -1363,7 +1365,7 @@ class Consumer {
                 if (render_) configure_renderer(info.profile, info.sample_rate);
             }
             if (hd) {
-                cuts_.set(hd->windows());
+                if (!movie_ && !placements_) cuts_.set(hd->windows());
                 packets_ = hd->packet_count();
             }
             output(frame, info, std::move(row), {}, !track && !hd && !options_.dts.hd_file);
@@ -1475,9 +1477,10 @@ class Consumer {
     json::array write_pending(std::span<const Plane> planes, int64_t start, uint32_t count) {
         json::array slices;
         if (placements_) {
-            // The renderer's first block can begin before media time zero.
-            // The final drain completes the source before the filter tail.
-            const auto skip = static_cast<uint32_t>(std::clamp<int64_t>(-start, 0, count));
+            // Compensate delay relative to the first delivered AU, after
+            // any XLL preroll. Report source positions on the media clock.
+            const auto first = options_.dts.xll_start.samples;
+            const auto skip = static_cast<uint32_t>(std::clamp<int64_t>(first - start, 0, count));
             placements_->write(count - skip, [&](int64_t destination, int64_t offset, int64_t length) {
                 slices.push_back(object{{"source_sample", start + skip + offset}, {"output_sample", destination},
                                         {"samples", length}});
@@ -1511,7 +1514,7 @@ class Consumer {
         if (wave_) {
             if (placements_) {
                 const auto total = placements_->finish();
-                if (wave_->samples() != total) throw std::runtime_error("incomplete DTS-UHD movie timeline");
+                if (wave_->samples() != total) throw std::runtime_error("incomplete MP4 movie timeline");
                 wave_->position(total);
                 exported_ += total;
             }

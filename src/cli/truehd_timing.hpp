@@ -119,7 +119,7 @@ struct MovieEdits {
     Base media;
     std::uint64_t clock;
     Base pcm;
-    bool truehd_edits;
+    bool split_passes;
     std::optional<std::uint64_t> elapsed{};
 
     void add(std::uint64_t start, std::uint64_t duration, bool silent, bool open) {
@@ -151,14 +151,12 @@ struct MovieEdits {
         }
         timeline.minimum_frames = std::max(timeline.minimum_frames, minimum);
         if (window.begin < window.end) {
-            // A window that starts before the previous one ends (a repeat,
-            // an earlier edit, or movie rounding that gives an edit one more
-            // frame than its media span) needs a second decode, not a cut.
-            if (timeline.replays.empty() &&
-                (timeline.windows.empty() || window.begin >= timeline.windows.back().media.end)) {
+            // TrueHD resumes each backward edit from a decoder checkpoint.
+            // DTS retains a flat list for placement on a seekable output.
+            if (!split_passes || (timeline.replays.empty() &&
+                (timeline.windows.empty() || window.begin >= timeline.windows.back().media.end))) {
                 timeline.windows.push_back({window, timeline.silence});
             } else {
-                if (!truehd_edits) throw std::runtime_error("overlapping or out-of-order MP4 media edits");
                 if (timeline.replays.empty() || window.begin < timeline.replays.back().back().media.end)
                     timeline.replays.emplace_back();
                 timeline.replays.back().push_back({window, timeline.silence});
@@ -285,7 +283,7 @@ struct Playback {
         auto& windows = timeline.windows;
         while (!windows.empty() && windows.front().media.begin < last) {
             const auto& [window, silence] = windows.front();
-            const auto begin = std::max(first, window.begin);
+            const auto begin = std::max({cursor, first, window.begin});
             const auto end = std::min(last, window.end);
             if (begin < end) {
                 append(begin - cursor, false);

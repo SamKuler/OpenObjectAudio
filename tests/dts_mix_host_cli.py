@@ -382,16 +382,25 @@ class HostMix(unittest.TestCase):
         self.render(src, pcm, START)
         src = self.root / 'groups.mp4'
         for begin in (511, 543):
-            edits = ((begin, 900), (2179, 1843))
+            # Only the second edit can include the final sample of the
+            # preroll AU. The first and last edits share the same media.
+            late = (2179, 1843)
+            edits = (late, (begin, 900), late)
             data, offsets = mp4(units, edits, fragmented=True)
             src.write_bytes(data)
             programme = self.invoke('tracks', src)[1]['dts_presentations'][0]
             self.assertTrue(programme['codec_supported'], programme)
             self.assertEqual(programme.get('dts_start_option'), START if begin < 512 else None)
             opts = (START,) if begin < 512 else ()
+            if opts:
+                self.invoke('inspect', src, *MIX, reject=True)
             self.inspect(src, units, 48000, *opts, skip=1, groups=(1, 4, 2), offsets=offsets)
             expected = b''.join(clip(pcm, max(0, a - 512), a + n - 512, 2) for a, n in edits)
-            self.render(src, expected, *opts)
+            report = self.render(src, expected, *opts)
+            # Source coordinates retain the AU clock even after preroll.
+            starts = {w['output_sample']: w['source_sample'] for row in report for w in row.get('written', ())}
+            self.assertEqual((starts[0], starts[late[1]], starts[len(expected) // 8 - late[1]]),
+                             (late[0], max(512, begin), late[0]))
 
     def test_two_lossless_clocks(self):
         # Both XLL queues acquire their first frame at AU 1.

@@ -47,6 +47,12 @@ static ooa_status render(const ooa_io_api_v1* api, const char* kind, const char*
         return api->ac4_mix(path, &config, write_block, sink, error);
     }
     sink->roles = dts;
+    if (!strcmp(kind, "dts-track")) {
+        const ooa_io_dts_mix_config config = {
+            .struct_size = sizeof(config), .stream = 1, .preroll = 1, .drc_percent = 100};
+        sink->channels = 2;
+        return api->dts_mix(path, &config, write_block, sink, error);
+    }
     if (!strcmp(kind, "dts")) {
         const ooa_io_dts_mix_config config = {
             .struct_size = sizeof(config), .stream = OOA_IO_AUTO_STREAM, .preroll = 1,

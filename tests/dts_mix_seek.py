@@ -219,7 +219,10 @@ class MixSeek(unittest.TestCase):
 
     def test_container_edits(self):
         count = 12
-        edits = ((35, 660), (982, 534), (count * 512 - 1712, 1712))
+        tail = (count * 512 - 1712, 1712)
+        early = (35, 660)
+        forward = (early, (982, 534), tail)
+        replay = (tail, early, (613, 1781), (187, 205), early, tail)
         for rate in (48000, 96000):
             scale = rate // 48000
             decoded = (count - 1) * 512 * scale
@@ -237,17 +240,20 @@ class MixSeek(unittest.TestCase):
                 self.compare(mkv, rate, decoded, 1536 * scale, options=options,
                              expected=clip(full, 0, decoded - 240 * scale, 2))
             # MP4 media and movie clocks are 48 kHz for both programmes.
-            # Preroll removes the first 512 ticks, cutting into edit 1.
-            track = Track(units, 512, 48000, DDTS, 48000, edits, fourcc=b'dtsh')
-            spans = [clip(full, max(0, start - 512) * scale, (start + n - 512) * scale, 2)
-                     for start, n in edits]
-            for fragmented in (False, True):
-                with self.subTest(rate=rate, fragmented=fragmented):
-                    path = self.root / 'mix.mp4'
-                    path.write_bytes(movie(pcm_track(), track, movie_clock=48000, fragmented=fragmented,
-                                           fragment_size=3)[0])
-                    self.compare(path, rate, decoded, len(spans[0]) // 8, options=(*options, '--stream', '1'),
-                                 expected=b''.join(spans))
+            # On replay, preroll clips both visits to the early interval and removes
+            # [187, 392) entirely. Edits 2 and 3 both play [613, 695).
+            for edits in (forward, replay):
+                track = Track(units, 512, 48000, DDTS, 48000, edits, fourcc=b'dtsh')
+                spans = [clip(full, max(0, start - 512) * scale, (start + n - 512) * scale, 2)
+                         for start, n in edits if start + n > 512]
+                for fragmented in (False, True):
+                    with self.subTest(rate=rate, fragmented=fragmented, edits=edits):
+                        path = self.root / 'mix.mp4'
+                        path.write_bytes(movie(pcm_track(), track, movie_clock=48000, fragmented=fragmented,
+                                               fragment_size=3)[0])
+                        _, last = self.compare(path, rate, decoded, len(spans[0]) // 8,
+                                               options=(*options, '--stream', '1'), expected=b''.join(spans))
+                        self.assertGreater(last['checkpoint_frame'], 0)
 
     def test_binaural_tail(self):
         if not json.loads(subprocess.check_output([cli, 'capabilities']))['features']['scene_binaural']:
@@ -273,6 +279,19 @@ class MixSeek(unittest.TestCase):
         path.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, units, 2_000_000, 'ebml', 160)]))
         self.compare(path, 48000, 15 * 512, 14 * 512, target='binaural',
                      expected=clip(full, 0, 15 * 512 - 96, 2))
+        # After a one-AU XLL preroll the renderer starts at sample 512.
+        # Repeat part of its drain around the very first audible sample.
+        units = self.units(48000, 12, period=4, preroll=True)
+        self.raw.write_bytes(b''.join(units))
+        options = ('--dts-start-at-xll',)
+        full, _ = self.render(self.raw, 48000, 'binaural', options)
+        tail = (12 * 512 - 159, 159)
+        edits = (tail, (512, 1560), tail)
+        track = Track(units, 512, 48000, DDTS, edits=edits, fourcc=b'dtsh')
+        path = self.root / 'ears.mp4'
+        path.write_bytes(movie(track, movie_clock=48000)[0])
+        self.compare(path, 48000, 11 * 512, 159, target='binaural', options=options,
+                     expected=full[-159 * 8:] + full[:1560 * 8] + full[-159 * 8:])
 
     def test_failed_group_origin(self):
         # Scale 62 in the first fragment fails when the group closes.

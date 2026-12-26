@@ -16,9 +16,10 @@ from dts_exss_external_mix import at_rate, output_length
 from dts_hd_file import wrap
 from dts_hd_markers import branch_points
 from dts_hd_mp4_cli import hd
+from dts_mix_host_cli import mp4 as mix_movie
 from fixtures.ac4_associated import frame, mix_dsi
 from fixtures.dts_embedded import split
-from fixtures.dts_mix import Direct, mix_au
+from fixtures.dts_mix import Direct, mix_au, stereo_mix
 from python_wrapper_tests import preload_sanitizer
 
 
@@ -169,6 +170,20 @@ class FileRender(unittest.TestCase):
         with self.assertRaises(ooa.Error) as caught:
             combined(external_path=broken, on_block=blocks.append)
         self.assertEqual((caught.exception.status, caught.exception.diagnostic["byte"], blocks), (-7, 8, []))
+
+    def test_dts_coded_track(self):
+        if not args.fixture:
+            self.skipTest("needs DTS mix")
+        # File dts_mix selects the coded stream. An edit that replays the
+        # final AU and visits preroll must leave this sequence unchanged.
+        units = stereo_mix(hd(self.root / "core-varying.dts").samples)
+        source, track = self.root / "coded.dts", self.root / "coded.mp4"
+        source.write_bytes(b"".join(units))
+        track.write_bytes(mix_movie(units, ((1024, 512), (300, 400), (1024, 512)), fragmented=True)[0])
+        report, pcm = self.decode("dts-mix", source, "--presentation", "0", "--preroll", "1")
+        self.assertEqual(report["frames"], (len(units) - 1) * 512)
+        render = partial(lib.dts_mix, track, stream=1, preroll=1)
+        self.compare("dts-track", track, render, pcm, (0, 1))
 
     def test_dts_branch(self):
         if not (args.cli and args.fixture):

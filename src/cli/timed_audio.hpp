@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "../container/pcm_edits.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -39,7 +41,7 @@ class TimedAudioInput {
     using ResolveClock = std::function<AuClock(std::span<const std::uint8_t>, const ooa::container::AudioTrack&,
                                                bool movie)>;
     using CountPacket = std::function<std::int64_t(std::span<const std::uint8_t>, std::int64_t position,
-                                                   AuClock, const ooa::container::AudioTrack&)>;
+                                                   AuClock, const ooa::container::AudioTrack&, bool queue)>;
     TimedAudioInput(const std::filesystem::path& path, std::optional<unsigned> stream_index,
                     const ResolveClock& resolve, CountPacket count);
     ~TimedAudioInput();
@@ -59,6 +61,12 @@ class TimedAudioInput {
 
     // Media frames demuxed so far, through the latest packet.
     std::int64_t media_position() const;
+
+    // A DTS export can place the same decoded interval at multiple movie
+    // offsets. Seek indexes already know the decoded length after preroll.
+    bool has_dts_placements() const;
+    std::optional<ooa::mp4::PcmTimeline> dts_placements(std::int64_t preroll,
+                                                        std::optional<std::int64_t> decoded = {}) const;
 
     // MP4 edits that repeat or go back to earlier media, in output order.
     // replay_starts() gives the first media frame of each later pass. Once

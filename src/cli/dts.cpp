@@ -294,7 +294,7 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
         row["format"] = media.matroska() ? "matroska" : "mov";
         row["byte_coordinates"] = media.matroska() ? "elementary" : "file";
         row["time_base"] = json::array{num, den};
-        row["export_extent"] = "container_packet_intersections";
+        row["export_extent"] = media.has_dts_placements() ? "movie_edits" : "container_packet_intersections";
         if (options.exss_presentation) row["container_sample_rate"] = media.container_sample_rate();
     }
     if (options.ace) {

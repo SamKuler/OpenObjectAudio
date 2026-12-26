@@ -298,7 +298,7 @@ struct DtsHdInput::PacketCounter {
     ooa::dts::ExssStatics history{};
 
     int64_t operator()(std::span<const uint8_t> bytes, int64_t position,
-                       TimedAudioInput::AuClock clock, const ooa::container::AudioTrack &track) {
+                       TimedAudioInput::AuClock clock, const ooa::container::AudioTrack &track, bool queue) {
         const auto size = bytes.size();
         int64_t count = 0;
         const auto packet = track.quicktime_frames_per_packet;
@@ -316,7 +316,7 @@ struct DtsHdInput::PacketCounter {
                 if (*packet && uint64_t{*packet} * clock.rate != uint64_t{track.sample_rate} * frames)
                     throw std::runtime_error("QuickTime DTS packet duration disagrees with the coded access unit");
             }
-            intervals.push_back({static_cast<unsigned>(unit.bytes), frames});
+            if (queue) intervals.push_back({static_cast<unsigned>(unit.bytes), frames});
             count += frames;
             bytes = bytes.subspan(unit.bytes);
         }
