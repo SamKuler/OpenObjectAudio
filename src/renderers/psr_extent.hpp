@@ -214,9 +214,18 @@ struct PowerSum {
             // channel. Fold amplitudes before squaring or normalizing.
             std::array<T, N + 1> local{};
             std::copy(values.begin(), values.end(), local.begin());
-            std::array<T, 9> gains;
-            for (unsigned i = 0; i < gains.size(); ++i) gains[i] = local[slots51[index][i]];
-            integrate(fold51(gains), weight, pcm_plane);
+            // Each face has fixed slots. Dispatch once to keep the fold in
+            // registers and omit zero inputs outside the face.
+            const auto add = [&, this](const auto& slots) {
+                std::array<T, 9> gains;
+                for (unsigned i = 0; i < gains.size(); ++i) gains[i] = local[slots[i]];
+                this->integrate(fold51(gains), weight, pcm_plane);
+            };
+            const auto per_face = [&]<std::size_t... I>(std::index_sequence<I...>) {
+                OOA_PSR_INLINE_CALL ((hull51.triangles[I].sole_triangle == (N == 3) && index == I
+                                          ? add(slots51[I]) : void()), ...);
+            };
+            OOA_PSR_INLINE_CALL per_face(std::make_index_sequence<hull51.triangles.size()>{});
         } else {
             integrate(values, weight, [&](unsigned i) { return pcm_plane(hull.triangles[index].speakers[i]); });
         }
