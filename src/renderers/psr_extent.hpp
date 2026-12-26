@@ -60,19 +60,28 @@ inline const auto bearings = [] {
 template<class T>
 struct Trig { T sine, cosine; };
 
+// Keep scalar and grouped rays on the same libm path. Inlining into
+// a vector loop can split a paired sincos into separately rounded calls.
+#ifdef OOA_PSR_PAIRED
+[[gnu::noinline]]
+#endif
+inline Trig<double> trig(double degrees) noexcept {
+    const double a = degrees * std::numbers::pi / 180;
+    return {std::sin(a), std::cos(a)};
+}
+
+#ifdef OOA_PSR_PAIRED
 template<class T>
 inline Trig<T> trig(T degrees) noexcept {
-    const T a = degrees * std::numbers::pi / 180;
-    if constexpr (std::is_same_v<T, double>) return {std::sin(a), std::cos(a)};
-    else {
-        Trig<T> out{};
-        for (unsigned i = 0; i < lanes<T>; ++i) {
-            out.sine[i] = std::sin(a[i]);
-            out.cosine[i] = std::cos(a[i]);
-        }
-        return out;
+    Trig<T> out{};
+    for (unsigned i = 0; i < lanes<T>; ++i) {
+        const auto point = trig(degrees[i]);
+        out.sine[i] = point.sine;
+        out.cosine[i] = point.cosine;
     }
+    return out;
 }
+#endif
 
 // Each longitude and both polar orientations share the same local
 // cap coordinates. Rotate these offsets into each tangent frame.
