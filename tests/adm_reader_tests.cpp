@@ -296,6 +296,71 @@ void unassigned_tracks_and_versions() {
           frame->data().elements.empty() && frame->data().planes.empty());
 }
 
+void shared_position_offsets() {
+    // Two content paths share one object and one source on the second track.
+    // The first path overrides the azimuth. Both inherit the elevation offset.
+    const auto xml = R"(<audioFormatExtended version="ITU-R_BS.2076-3">
+<audioProgramme audioProgrammeID="APR_1001" audioProgrammeName="Both">
+  <audioContentIDRef>ACO_1001</audioContentIDRef><audioContentIDRef>ACO_1002</audioContentIDRef>
+</audioProgramme>
+<audioContent audioContentID="ACO_1001" audioContentName="Left">
+  <audioObjectIDRef>AO_1001</audioObjectIDRef><alternativeValueSetIDRef>AVS_1001_0001</alternativeValueSetIDRef>
+</audioContent>
+<audioContent audioContentID="ACO_1002" audioContentName="Right">
+  <audioObjectIDRef>AO_1001</audioObjectIDRef>
+</audioContent>
+<audioObject audioObjectID="AO_1001" audioObjectName="Shared" interact="1">
+  <audioPackFormatIDRef>AP_00031001</audioPackFormatIDRef><audioTrackUIDRef>ATU_00000002</audioTrackUIDRef>
+  <audioObjectInteraction onOffInteract="0" positionInteract="1">
+    <positionInteractionRange coordinate="azimuth" bound="min">-40</positionInteractionRange>
+    <positionInteractionRange coordinate="azimuth" bound="max">20</positionInteractionRange>
+  </audioObjectInteraction>
+  <positionOffset coordinate="azimuth">-60</positionOffset><positionOffset coordinate="elevation">-5</positionOffset>
+  <alternativeValueSet alternativeValueSetID="AVS_1001_0001">
+    <positionOffset coordinate="azimuth">50</positionOffset><gain>0.5</gain>
+  </alternativeValueSet>
+</audioObject>
+<audioPackFormat audioPackFormatID="AP_00031001" audioPackFormatName="Point">
+  <audioChannelFormatIDRef>AC_00031001</audioChannelFormatIDRef>
+</audioPackFormat>
+<audioChannelFormat audioChannelFormatID="AC_00031001" audioChannelFormatName="Point">
+  <audioBlockFormat>
+    <position coordinate="azimuth">10</position><position coordinate="elevation">5</position>
+  </audioBlockFormat>
+</audioChannelFormat>
+</audioFormatExtended>)"sv;
+    const auto data = pcm(stereo_words);
+    const auto metadata = authored_chna() + chunk("axml", xml);
+    auto reader = open(stereo_bw64_header(data.size(), metadata.size()) + data + metadata);
+    const auto check_read = [&](unsigned start, unsigned count) {
+        const auto scene = reader->read(count);
+        CHECK(scene && scene->data().elements.size() == 2 && scene->data().planes.size() == 1);
+        const auto samples = std::vector<float>(right.begin() + start, right.begin() + start + count);
+        CHECK(scene->plane(SignalId(2))->samples == samples);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& object = std::get<MonoObject>(scene->data().elements[i].content);
+            const auto& ramp = std::get<AdmPolarRamp>(object.initial);
+            CHECK(object.signal == SignalId(2) && ramp.first.azimuth == (i ? -30 : 30));
+            CHECK(ramp.first.elevation == 0 && ramp.last.elevation == 0 && ramp.first.azimuth == ramp.last.azimuth);
+        }
+#if OOA_TEST_ADM_RENDERER
+        auto setup = EarRenderer::create(make_layout(LayoutPreset::surround_5_1), 48000, scene->data().info.epoch);
+        CHECK(setup.renderer);
+        const auto result = setup.renderer->process(*scene);
+        CHECK(result.audio && result.audio->planes.size() == 6);
+        for (unsigned c = 0; c < 6; ++c)
+            for (unsigned i = 0; i < count; ++i) {
+                const auto expected = samples[i] * (c == 0 ? .5f : c == 1 ? 1.f : 0.f);
+                CHECK(std::abs(result.audio->planes[c][i] - expected) < 1e-6f);
+            }
+#endif
+    };
+    check_read(0, 4);
+    reader->seek(1, 2);
+    check_read(1, 1);
+    check_read(2, 2);
+}
+
 void programmes_and_fractional_activity() {
     const auto bytes = stereo_file(authored_chna() + chunk("axml", authored_axml) + chunk("sxml", "opaque"));
     auto reader = open(bytes, {.epoch = 101});
@@ -627,6 +692,7 @@ int main(int argc, char** argv) {
             CHECK(argc == 1);
             common_and_lifetime();
             unassigned_tracks_and_versions();
+            shared_position_offsets();
             programmes_and_fractional_activity();
             input_diagnostics_and_limits();
             transactional_reads();

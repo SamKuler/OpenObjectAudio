@@ -249,12 +249,17 @@ void processing() {
                           "</audioObjectInteraction>",
                       "interact='1'");
     };
-    check(posrange("-10", "10", true).items.front().gain == 1 && posrange("5", "10", false).items.size() == 1,
-          "inactive position ranges");
-    rejects(K::unsupported, [&] { posrange("5", "10", true); });
-    auto e =
-        rejects(K::unsupported, [&] { render("<positionOffset coordinate='azimuth'>5</positionOffset>"); });
-    check(e.path == "AO_1001.positionOffset", "nonneutral offset source");
+    check(posrange("-10", "10", true).items.front().offset.azimuth == 0 &&
+              posrange("5", "10", false).items.front().offset.azimuth == 0 &&
+              posrange("5", "10", true).items.front().offset.azimuth == 5 &&
+              posrange("-10", "-5", true).items.front().offset.azimuth == -5,
+          "only an enabled pair of bounds clamps a missing offset");
+    const auto partial = render(
+        "<positionOffset coordinate='azimuth'>5</positionOffset>"
+        "<audioObjectInteraction onOffInteract='0' positionInteract='1'>"
+        "<positionInteractionRange coordinate='azimuth' bound='min'>10</positionInteractionRange>"
+        "</audioObjectInteraction>", "interact='1'");
+    check(partial.items.front().offset.azimuth == 5, "a single position bound leaves the offset unchanged");
     rejects(K::unsupported,
             [&] { render("<future><positionOffset coordinate='azimuth'>0</positionOffset></future>"); });
     auto avs =
@@ -334,10 +339,10 @@ void alternative_values() {
           "selected path replaces nonneutral object defaults before binding and applies parent gain once");
     const auto inherited = rejects(K::unsupported, [&] { compile_xml(shared, rows, "APR_1001"); });
     check(inherited.path.starts_with("APR_1001/ACO_1002/"), "shared object inherits its defaults on the other path");
-    rejects(K::unsupported, [&] { compile_xml(doc(spatial_defaults, neutral, "interact='1'"), rows, "APR_1002"); });
-    rejects(K::unsupported, [&] {
-        compile_xml(doc("<positionOffset coordinate='elevation'>10</positionOffset>", neutral), rows, "APR_1002");
-    });
+    p = compile_xml(doc(spatial_defaults, neutral, "interact='1'"), rows, "APR_1002");
+    check(p.items[0].offset.azimuth == 5, "inherited interaction limits the AVS offset");
+    p = compile_xml(doc("<positionOffset coordinate='elevation'>10</positionOffset>", neutral), rows, "APR_1002");
+    check(p.items[0].offset.elevation == 10, "AVS inherits undeclared axes");
     const auto reversed = doc(
         "<audioObjectInteraction onOffInteract='0' positionInteract='1'>"
         "<positionInteractionRange coordinate='azimuth' bound='min'>15</positionInteractionRange>"
@@ -345,8 +350,30 @@ void alternative_values() {
         "</audioObjectInteraction>", interaction, "interact='1'");
     rejects(K::invalid, [&] { compile_xml(reversed, rows, "APR_1002"); });
     rejects(K::invalid, [&] { compile_xml(doc("", interaction), rows); });
-    rejects(K::unsupported,
-            [&] { compile_xml(doc("", "<positionOffset coordinate='azimuth'>5</positionOffset>"), rows); });
+    const std::string range = "<positionInteractionRange coordinate='azimuth' bound='min'>7</positionInteractionRange>";
+    const auto avs_range = [&](std::string limits) {
+        return compile_xml(doc("<positionOffset coordinate='azimuth'>-3</positionOffset>",
+                               "<audioObjectInteraction onOffInteract='0' positionInteract='1'>" + limits +
+                                   "</audioObjectInteraction>", "interact='1'"), rows);
+    };
+    p = avs_range(range + "<positionInteractionRange coordinate='azimuth' bound='max'>15</positionInteractionRange>");
+    check(p.items[0].offset.azimuth == 7 && p.items[1].offset.azimuth == -3, "AVS limits the inherited offset");
+    rejects(K::invalid, [&] { avs_range(range + range); });
+    rejects(K::invalid, [&] {
+        avs_range(range + "<positionInteractionRange coordinate='azimuth' bound='max'>4</positionInteractionRange>");
+    });
+    rejects(K::invalid, [&] { compile_xml(doc("", "<positionOffset coordinate='X'>NaN</positionOffset>"), rows); });
+    rejects(K::invalid, [&] {
+        compile_xml(doc("", "<audioObjectInteraction onOffInteract='0' positionInteract='2'/>", "interact='1'"), rows);
+    });
+    rejects(K::unsupported, [&] {
+        avs_range("<positionInteractionRange coordinate='azimuth' bound='min' unit='rad'>"
+                  "0.5</positionInteractionRange>");
+    });
+    p = compile_xml(doc("<positionOffset coordinate='azimuth'>15</positionOffset>",
+                        "<ext:positionOffset xmlns:ext='urn:other' coordinate='azimuth'>30</ext:positionOffset>"),
+                    rows);
+    check(p.items[0].offset.azimuth == 15, "foreign AVS properties leave the object position intact");
     rejects(K::unsupported, [&] { compile_xml(doc("", "<headLocked>1</headLocked>"), rows); });
     rejects(K::unsupported, [&] { compile_xml(doc("", "<future/>"), rows); });
     rejects(K::invalid, [&] { compile_xml(doc("", "<gain>0.5</gain><gain>1</gain>"), rows); });

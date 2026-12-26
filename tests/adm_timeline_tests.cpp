@@ -309,6 +309,51 @@ std::string xyz(std::string x, std::string y, std::string z = {}, bool flag = tr
 std::string cblock(std::string position, std::string body = {}, std::string attrs = {}) {
     return "<audioBlockFormat" + attrs + ">" + position + body + "</audioBlockFormat>";
 }
+void position_offsets() {
+    // The object and its parent shift both ends of a fractional ramp. The
+    // predecessor lasts zero samples. A seek must use the same original phase.
+    const auto motion = block({}, times(0, 0), 10) + block({}, times(0, 7, 96000), -50);
+    const auto graph =
+        defs(ac, pack, motion) +
+        object("AO_1001", ref("audioObjectIDRef", "AO_1002") +
+                              "<positionOffset coordinate='azimuth'>25</positionOffset>") +
+        object("AO_1002", track_refs() + "<positionOffset coordinate='azimuth'>-5</positionOffset>");
+    const auto shifted = compile_timeline(bind_source(graph), limits);
+    const auto pcm = render(shifted, 0, {4});
+    expect(pcm[0], {1, 5.f / 7, 3.f / 7, 1.f / 7});
+    expect(pcm[1], {0, 2.f / 7, 4.f / 7, 6.f / 7});
+    check(pcm == render(shifted, 0, {1, 2, 1}), "shifted fractional ramp segmentation");
+    expect(render(shifted, 2, {2})[1], {4.f / 7, 6.f / 7});
+
+    const auto wrapped = compile_timeline(source(block({}, {}, 170), {},
+        "<positionOffset coordinate='azimuth'>80</positionOffset>"), limits);
+    expect(render(wrapped, 0, {1})[5], {1});
+    const auto clamped = compile_timeline(source(block({}), {},
+        "<positionOffset coordinate='distance'>-1.5</positionOffset>"), limits);
+    const auto origin = compile_timeline(source(block("<position coordinate='distance'>0</position>")), limits);
+    check(render(clamped, 0, {1}) == render(origin, 0, {1}), "negative shifted distance floors at the origin");
+
+    const auto cart = compile_timeline(source(cblock(xyz("0.5", "0", "-0.25")), {},
+        "<positionOffset coordinate='X'>0.5</positionOffset><positionOffset coordinate='Y'>1</positionOffset>"
+        "<positionOffset coordinate='Z'>0.25</positionOffset>"), limits);
+    expect(render(cart, 0, {1})[1], {1});
+
+    const auto polar_offset = "<positionOffset coordinate='azimuth'>20</positionOffset>";
+    rejects(Kind::unsupported, [&] {
+        compile_timeline(source(block({}, times(0, 1)) + cblock(xyz("0", "1"), {}, times(2, 1)), {}, polar_offset),
+                         limits);
+    });
+    rejects(Kind::unsupported, [&] {
+        compile_timeline(source(block({}), {}, "<positionOffset coordinate='X'>1</positionOffset>"), limits);
+    });
+    rejects(Kind::unsupported, [&] {
+        compile_timeline(source(block({}), {}, "<positionOffset coordinate='elevation'>91</positionOffset>"), limits);
+    });
+    rejects(Kind::unsupported, [&] {
+        compile_timeline(bind_source(object("AO_1001", track_refs("AP_00010001") + polar_offset),
+                                     {{1, uid, "AC_00010003_00", "AP_00010001", 0}}), limits);
+    });
+}
 void coordinate_jumps() {
     const auto polar = block(gain(2), times(0, 5, 96000), 30);
     const auto right = xyz("1", "1", "0");
@@ -964,6 +1009,7 @@ int main() {
         shared_channel();
         direct();
         cartesian();
+        position_offsets();
         extent();
         distance();
         channel_lock();

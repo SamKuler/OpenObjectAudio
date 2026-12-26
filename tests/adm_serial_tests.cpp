@@ -52,8 +52,8 @@ std::string time(unsigned hours, unsigned frame) {
     return text;
 }
 
-std::string block(unsigned channel, unsigned k) {
-    const int azimuth = channel == 1 ? -30 + 12 * static_cast<int>(k) : 40 - 10 * static_cast<int>(k);
+std::string block(unsigned channel, unsigned k, int shift = 0) {
+    const int azimuth = (channel == 1 ? -30 + 12 * static_cast<int>(k) : 40 - 10 * static_cast<int>(k)) + shift;
     char id[32];
     std::snprintf(id, sizeof id, "AB_0003100%u_%08X", channel, k + 1);
     return "<audioBlockFormat audioBlockFormatID=\"" + std::string(id) + "\" rtime=\"" + time(0, k) +
@@ -88,14 +88,19 @@ std::string content(bool both = true) {
            (both ? "<audioObjectIDRef>AO_1002</audioObjectIDRef>" : "") + "</audioContent>";
 }
 
-std::string static_elements() {
+std::string point_object(const std::string& n, const std::string& controls = {}) {
+    return "<audioObject audioObjectID=\"AO_100" + n + "\" audioObjectName=\"o" + n +
+           "\"><audioPackFormatIDRef>AP_0003100" + n + "</audioPackFormatIDRef><audioTrackUIDRef>ATU_0000000" +
+           n + "</audioTrackUIDRef>" + controls + "</audioObject>";
+}
+
+std::string static_elements(const std::string& first_controls = {}) {
     std::string text = "<audioProgramme audioProgrammeID=\"APR_1001\" audioProgrammeName=\"p\" "
                        "start=\"10:00:00.00000\"><audioContentIDRef>ACO_1001</audioContentIDRef></audioProgramme>" +
                        content();
     for (const std::string n : {"1", "2"}) {
-        text += "<audioObject audioObjectID=\"AO_100" + n + "\" audioObjectName=\"o" + n +
-                "\"><audioPackFormatIDRef>AP_0003100" + n + "</audioPackFormatIDRef><audioTrackUIDRef>ATU_0000000" +
-                n + "</audioTrackUIDRef></audioObject><audioPackFormat audioPackFormatID=\"AP_0003100" + n +
+        text += point_object(n, n == "1" ? first_controls : "") +
+                "<audioPackFormat audioPackFormatID=\"AP_0003100" + n +
                 "\" audioPackFormatName=\"p" + n + "\" typeLabel=\"0003\" typeDefinition=\"Objects\">"
                 "<audioChannelFormatIDRef>AC_0003100" + n + "</audioChannelFormatIDRef></audioPackFormat>"
                 "<audioTrackUID UID=\"ATU_0000000" + n + "\"><audioChannelFormatIDRef>AC_0003100" + n +
@@ -356,6 +361,27 @@ void intermediate_flow() {
     for (unsigned k = 1; k < 3; ++k) sparse.push_back({k, "intermediate", "", false});
     for (unsigned k = 3; k < frames; ++k) sparse.push_back(intermediate(k));
     same(reference(), stream(*quiet, sparse));
+}
+
+void offset_updates() {
+    // Shift the authored positions in the opposite direction to the object
+    // offset. The combined scene must reproduce the unshifted file on both
+    // tracks, including ramps starting from a prior document's last block.
+    std::vector<FrameText> flow;
+    for (unsigned k = 0; k < frames; ++k) {
+        const int offset = k < 2 ? 30 : k < 4 ? -25 : 0;
+        const auto controls = "<positionOffset coordinate='azimuth'>" + std::to_string(offset) + "</positionOffset>";
+        const bool complete = k == 0 || k == 3 || k == 4;
+        FrameText f{k, complete ? "full" : "intermediate", {}, complete};
+        if (complete)
+            f.afe = static_elements(offset ? controls : "");
+        else if (k == 2)
+            f.afe = point_object("1", controls);
+        f.afe += channel(1, {}, block(1, k, -offset)) + channel(2, {k});
+        flow.push_back(std::move(f));
+    }
+    auto serial = reader();
+    same(reference(), stream(*serial, flow));
 }
 
 void namespaced_mixed_flow() {
@@ -2101,6 +2127,7 @@ int main() {
         full_flow();
         sample_count_clock();
         intermediate_flow();
+        offset_updates();
         namespaced_mixed_flow();
         joins_and_resynchronises();
         initialization_blocks();

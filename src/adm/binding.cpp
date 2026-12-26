@@ -7,6 +7,7 @@
 #include <adm/elements.hpp>
 
 #include <algorithm>
+#include <array>
 #include <boost/charconv/detail/fast_float/fast_float.hpp>
 #include <cmath>
 #include <set>
@@ -88,6 +89,47 @@ struct Selection {
     ExactSeconds origin;
     std::optional<ExactSeconds> duration;
     double gain{1.};
+    ObjectOffset offset;
+};
+
+struct PositionControls {
+    struct Axis {
+        std::string_view name;
+        double ObjectOffset::*member;
+    };
+    static constexpr Axis axes[] = {
+        {"azimuth", &ObjectOffset::azimuth}, {"elevation", &ObjectOffset::elevation},
+        {"distance", &ObjectOffset::distance}, {"X", &ObjectOffset::x}, {"Y", &ObjectOffset::y},
+        {"Z", &ObjectOffset::z}};
+    struct Coordinate {
+        std::optional<double> offset, lo, hi;
+    };
+    std::array<Coordinate, std::size(axes)> values{};
+
+    void read(const SourceProperty& field, const std::string& path, const std::string& axis,
+              std::string_view bound = {}) {
+        const auto value = xml_number(field.value);
+        const auto found = std::ranges::find(axes, axis, &Axis::name);
+        if (!value || found == std::end(axes))
+            throw BindingError(Kind::invalid, path + "." + field.local_name, field.where,
+                               "expected a position coordinate and finite value");
+        auto& coordinate = values[static_cast<std::size_t>(found - axes)];
+        if (field.local_name == "positionOffset") {
+            if (coordinate.offset)
+                throw BindingError(Kind::invalid, path + ".positionOffset", field.where,
+                                   "duplicate offset on " + axis);
+            coordinate.offset = *value;
+            return;
+        }
+        auto& limit = bound == "min" ? coordinate.lo : coordinate.hi;
+        if ((bound != "min" && bound != "max") || limit)
+            throw BindingError(Kind::invalid, path + ".positionInteractionRange", field.where,
+                               "invalid or duplicate bound on " + axis);
+        limit = *value;
+        if (coordinate.lo && coordinate.hi && *coordinate.lo > *coordinate.hi)
+            throw BindingError(Kind::invalid, path + ".positionInteractionRange", field.where,
+                               "reversed bounds on " + axis);
+    }
 };
 
 // The values an active alternativeValueSet gives its object (BS.2076
@@ -97,17 +139,10 @@ struct Alternative {
     std::optional<double> gain; // Linear.
     std::optional<bool> mute;
     bool head_locked_replaced{};
-    std::set<std::string> offset_axes;
-    // audioObjectInteraction: gainInteract, and the min and max gain bounds;
-    // positionInteract and whether a bounded axis excludes a zero offset.
-    bool interaction{}, gain_interact{}, position_interact{}, offset_moved{};
+    PositionControls position;
+    bool interaction{}, gain_interact{}, position_interact{};
     std::optional<double> gain_min, gain_max;
 };
-
-bool is_position_axis(std::string_view value) {
-    return value == "X" || value == "Y" || value == "Z" || value == "azimuth" ||
-           value == "elevation" || value == "distance";
-}
 
 // BS.2076-3 Table A1-25 uses sub-elements. libadm reads these
 // values as attributes, so read both spellings from the source projection.
@@ -217,11 +252,12 @@ class Compiler {
         return entry->second[field];
     }
 
-    void preflight(const std::string& id, const std::string& path, const Alternative& alternative = {},
-                   HoaPackParameters* hoa = nullptr, matrix::PackLinks* links = nullptr) {
+    PositionControls preflight(const std::string& id, const std::string& path,
+                               bool head_locked_replaced = false, HoaPackParameters* hoa = nullptr,
+                               matrix::PackLinks* links = nullptr) {
         const auto it = properties.find(id);
         if (it == properties.end())
-            return;
+            return {};
         bool object = id.starts_with("AO_");
         std::set<std::string> gain_bounds;
         std::map<const SourceProperty*, std::string> offsets;
@@ -271,14 +307,14 @@ class Compiler {
                         offsets.try_emplace(root);
                         continue;
                     }
-                    if (parent == root && p.attribute && name == "coordinate" && is_position_axis(p.value)) {
+                    if (parent == root && p.attribute && name == "coordinate") {
                         offsets.at(root) = p.value;
                         continue;
                     }
                 }
                 if (field == root && name == "headLocked") {
                     const auto value = xml_number(p.value);
-                    if (value == 0 || (alternative.head_locked_replaced && value == 1))
+                    if (value == 0 || (head_locked_replaced && value == 1))
                         continue;
                 }
                 if (root->local_name == "audioObjectInteraction") {
@@ -318,56 +354,16 @@ class Compiler {
             throw BindingError(Kind::unsupported, path + "." + name, p.where,
                                "unsupported selected ADM property");
         }
-        for (const auto& [offset, axis] : offsets) {
-            const auto value = xml_number(offset->value);
-            if (axis.empty() || !value)
-                throw BindingError(Kind::invalid, path + ".positionOffset", offset->where,
-                                   "positionOffset requires a coordinate and numeric value");
-            if (*value != 0 && !alternative.offset_axes.contains(axis))
-                throw BindingError(Kind::unsupported, path + ".positionOffset", offset->where,
-                                   "nonneutral positionOffset on " + axis);
-        }
-        if (!position_limits.empty()) {
-            auto ao = doc.definitions->lookup(adm::parseAudioObjectId(id));
-            const auto interaction = ao->get<adm::AudioObjectInteraction>();
-            bool enabled = ao->has<adm::Interact>() && ao->get<adm::Interact>().get() &&
-                           interaction.has<adm::PositionInteract>() &&
-                           interaction.get<adm::PositionInteract>().get();
-            struct Range {
-                std::optional<double> lo, hi;
-                XmlLocation where;
-            };
-            std::map<std::string, Range> ranges;
-            for (const auto& [p, coordinate] : position_limits) {
-                auto& range = ranges[coordinate.axis];
-                auto& bound = coordinate.bound == "min" ? range.lo : range.hi;
-                auto value = xml_number(p->value);
-                if (bound || !value)
-                    throw BindingError(Kind::invalid, path + ".positionInteractionRange", p->where,
-                                       "duplicate or invalid coordinate bound");
-                bound = *value;
-                range.where = p->where;
-            }
-            for (const auto& [axis, range] : ranges) {
-                // BS.2076 section 13 enables bounded interaction per axis only
-                // when both limits exist. The admitted initial offset is zero.
-                if (!range.lo || !range.hi)
-                    continue;
-                if (*range.lo > *range.hi)
-                    throw BindingError(Kind::invalid, path + ".positionInteractionRange", range.where,
-                                       "reversed bounds on " + axis);
-                if (!alternative.interaction && enabled && (*range.lo > 0 || *range.hi < 0))
-                    throw BindingError(Kind::unsupported, path + ".positionInteractionRange", range.where,
-                                       "initial position offset changes on " + axis);
-            }
-        }
+        PositionControls position;
+        for (const auto& [offset, axis] : offsets)
+            position.read(*offset, path, axis);
+        for (const auto& [field, coordinate] : position_limits)
+            position.read(*field, path, coordinate.axis, coordinate.bound);
+        return position;
     }
 
     Alternative alternative_values(const std::string& object, const std::string& avs, const std::string& path) {
-        std::vector<const SourceProperty*> props;
-        for (const auto& p : doc.properties)
-            if (p.owner_id == object && p.alternative_id == avs)
-                props.push_back(&p);
+        const auto& props = properties.at(avs);
         charge(path, origin(object), props.size());
         const auto index = [&](const SourceProperty* p) { return static_cast<std::size_t>(p - doc.properties.data()); };
         const auto children = [&](const SourceProperty* parent) {
@@ -415,29 +411,29 @@ class Compiler {
                 if (value != 0 && value != 1)
                     fail(Kind::invalid, *p, "mute requires 0 or 1");
                 out.mute = value == 1;
-            } else if (name == "positionOffset" || name == "headLocked") {
-                if (name == "positionOffset") {
-                    const auto axis = attribute(p, "coordinate");
-                    if (!axis || !is_position_axis(*axis) || !out.offset_axes.insert(*axis).second)
-                        fail(Kind::invalid, *p, "missing, unknown or duplicate positionOffset coordinate");
-                } else {
-                    out.head_locked_replaced = true;
-                }
+            } else if (name == "positionOffset") {
+                for (const auto* a : children(p))
+                    if (!a->attribute || a->local_name != "coordinate")
+                        fail(Kind::unsupported, *a, "unsupported positionOffset property");
+                out.position.read(*p, at, attribute(p, "coordinate").value_or(""));
+            } else if (name == "headLocked") {
+                out.head_locked_replaced = true;
                 if (xml_number(p->value) != 0)
                     fail(Kind::unsupported, *p, "nonneutral " + name + " in an alternativeValueSet");
             } else if (name == "audioObjectInteraction") {
                 out.interaction = true;
                 out.gain_interact = attribute(p, "gainInteract") == "1";
-                out.position_interact = attribute(p, "positionInteract") == "1";
-                std::map<std::string, std::pair<std::optional<double>, std::optional<double>>> axes;
+                const auto position = attribute(p, "positionInteract").value_or("0");
+                if (position != "0" && position != "1")
+                    fail(Kind::invalid, *p, "positionInteract requires 0 or 1");
+                out.position_interact = position == "1";
                 for (const auto* range : children(p)) {
                     if (!range->attribute && range->local_name == "positionInteractionRange") {
-                        const auto bound = attribute(range, "bound");
-                        const auto value = xml_number(range->value);
-                        if (!value || (bound != "min" && bound != "max"))
-                            fail(Kind::invalid, *range, "invalid position interaction bound");
-                        auto& axis = axes[attribute(range, "coordinate").value_or("")];
-                        (bound == "min" ? axis.first : axis.second) = *value;
+                        for (const auto* a : children(range))
+                            if (!a->attribute || (a->local_name != "coordinate" && a->local_name != "bound"))
+                                fail(Kind::unsupported, *a, "unsupported positionInteractionRange property");
+                        out.position.read(*range, at, attribute(range, "coordinate").value_or(""),
+                                          attribute(range, "bound").value_or(""));
                         continue;
                     }
                     if (range->attribute || range->local_name != "gainInteractionRange")
@@ -448,11 +444,6 @@ class Compiler {
                         fail(Kind::invalid, *range, "invalid gain interaction bound");
                     (bound == "min" ? out.gain_min : out.gain_max) = *value;
                 }
-                // BS.2076 section 13 bounds an axis only with both limits; the
-                // initial offset, zero here, must lie within them.
-                for (const auto& [axis, range] : axes)
-                    if (range.first && range.second && (*range.first > 0 || *range.second < 0))
-                        out.offset_moved = true;
             } else if (name != "audioObjectLabel") {
                 fail(Kind::unsupported, *p, "unsupported alternativeValueSet element");
             }
@@ -460,9 +451,9 @@ class Compiler {
         return out;
     }
 
-    // An object's linear gain after its initial interaction clamp, from its
-    // own values or those of its active alternativeValueSet; 0 when muted.
-    double object_gain(const PathOccurrence& object, const std::string& path, const Alternative& alternative) {
+    void apply_object_controls(Selection& selected, const Alternative& alternative, const PositionControls& position) {
+        const auto& object = selected.objects.back();
+        const auto& path = selected.path;
         const auto& id = object.id;
         const auto& avs = object.alternative;
         const auto obj = doc.definitions->lookup(adm::parseAudioObjectId(id));
@@ -474,15 +465,13 @@ class Compiler {
         if (alternative.mute)
             mute = *alternative.mute;
         double lo = 0, hi = std::numeric_limits<double>::infinity();
-        bool clamp = false, bounded_above = false;
+        bool clamp = false, bounded_above = false, position_interact = false;
         if (alternative.interaction) {
             // BS.2076-3 forbids it without interact=1; earlier versions ignore it then.
             if (!enabled && doc.explicit_version.value_or(0) >= 3)
                 throw BindingError(Kind::invalid, path + "." + avs + ".audioObjectInteraction", origin(id),
                                    "interaction requires interact=1");
-            if (enabled && alternative.position_interact && alternative.offset_moved)
-                throw BindingError(Kind::unsupported, path + "." + avs + ".positionInteractionRange", origin(id),
-                                   "initial position offset changes");
+            position_interact = enabled && alternative.position_interact;
             clamp = enabled && alternative.gain_interact && (alternative.gain_min || alternative.gain_max);
             lo = alternative.gain_min.value_or(0);
             hi = alternative.gain_max.value_or(hi);
@@ -492,6 +481,8 @@ class Compiler {
                 throw BindingError(Kind::invalid, path + ".audioObjectInteraction", origin(id),
                                    "interaction requires interact=1");
             auto interaction = obj->get<adm::AudioObjectInteraction>();
+            position_interact = enabled && interaction.has<adm::PositionInteract>() &&
+                                interaction.get<adm::PositionInteract>().get();
             if (enabled && interaction.has<adm::GainInteract>() &&
                 interaction.get<adm::GainInteract>().get() && interaction.has<adm::GainInteractionRange>()) {
                 auto range = interaction.get<adm::GainInteractionRange>();
@@ -515,7 +506,27 @@ class Compiler {
         if (gain < 0)
             throw BindingError(Kind::unsupported, path + ".gain", origin(id),
                                "negative effective gain outside the scene profile");
-        return mute ? 0. : gain;
+        selected.gain *= mute ? 0. : gain;
+        if (!std::isfinite(selected.gain))
+            throw BindingError(Kind::unsupported, path + ".gain", origin(id),
+                               "effective gain along the object path exceeds double");
+
+        // BS.2076-3 §§5.6.5, 13. Offsets override one coordinate at a time,
+        // while audioObjectInteraction replaces the complete set of bounds.
+        for (std::size_t i = 0; i < position.values.size(); ++i) {
+            const auto& axis = PositionControls::axes[i];
+            const auto& base = position.values[i];
+            const auto& av = alternative.position.values[i];
+            const auto& range = alternative.interaction ? av : base;
+            auto value = av.offset.value_or(base.offset.value_or(0.));
+            if (position_interact && range.lo && range.hi)
+                value = std::clamp(value, *range.lo, *range.hi);
+            auto& sum = selected.offset.*axis.member;
+            sum += value;
+            if (!std::isfinite(sum))
+                throw BindingError(Kind::unsupported, path + ".positionOffset", origin(id),
+                                   "effective offset exceeds double on " + std::string(axis.name));
+        }
     }
 
     // libadm keeps no screen values, so the reference screen comes from the
@@ -1071,6 +1082,7 @@ class Compiler {
                 item.start = selected.origin;
                 item.duration = selected.duration;
                 item.gain = selected.gain;
+                item.offset = selected.offset;
                 item.pack_path = slot.packs;
                 item.channel_index = channel->second;
                 item.pack_instance = instance_number;
@@ -1232,7 +1244,7 @@ class Compiler {
         const auto alternative = object.alternative.empty()
                                      ? Alternative{}
                                      : alternative_values(object.id, object.alternative, path);
-        preflight(edge.id, path, alternative);
+        const auto position = preflight(edge.id, path, alternative.head_locked_replaced);
         selected.origin = e.start ? e.start->seconds : ExactSeconds{};
         selected.duration = e.duration ? std::optional(e.duration->seconds) : std::nullopt;
         frames_ceil(selected.origin, result.source.sample_rate, path, e.where);
@@ -1261,13 +1273,7 @@ class Compiler {
             }
         }
         const auto& children = edges(edge.id, "audioObjectIDRef");
-        // Gains multiply along the actual path, so an object shared by two
-        // parents takes each parent's gain once on its own path; a mute anywhere
-        // on the path silences it.
-        selected.gain = parent.gain * object_gain(object, path, alternative);
-        if (!std::isfinite(selected.gain))
-            throw BindingError(Kind::unsupported, path + ".gain", origin(edge.id),
-                               "effective gain along the object path exceeds double");
+        apply_object_controls(selected, alternative, position);
         const auto& packs = edges(edge.id, "audioPackFormatIDRef");
         const auto& uids = edges(edge.id, "audioTrackUIDRef");
         if (!packs.empty() || !uids.empty())
@@ -1295,12 +1301,17 @@ class Compiler {
         }
         for (const auto& row : doc.chna)
             rows.emplace(adm::formatId(adm::parseAudioTrackUidId(row.uid)), &row);
-        for (const auto& p : doc.properties)
-            if (p.kind == PropertyKind::processing && p.alternative_id.empty() &&
-                (p.owner_id.starts_with("AC_0002") || !p.owner_id.starts_with("AC_"))) {
+        for (const auto& p : doc.properties) {
+            if (p.kind != PropertyKind::processing)
+                continue;
+            if (!p.alternative_id.empty()) {
+                // AVS IDs are unique and include the owning object's ID.
+                properties[p.alternative_id].push_back(&p);
+            } else if (p.owner_id.starts_with("AC_0002") || !p.owner_id.starts_with("AC_")) {
                 properties[p.owner_id].push_back(&p);
                 associations.index(p);
             }
+        }
     }
 
     BoundPresentation run(std::optional<std::string> requested) {

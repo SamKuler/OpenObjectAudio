@@ -43,6 +43,8 @@ struct Channel {
     std::vector<Block> blocks;
     std::size_t loudest{};
     bool ramps{}; // A DirectSpeakers block automates its gain from its predecessor.
+    bool all_polar{true}, all_cartesian{true};
+    double min_elevation{90}, max_elevation{-90};
     Samples untimed_jump_length; // Compared with each owning object's explicit duration.
 };
 
@@ -98,6 +100,26 @@ template <class Parameter, class Container> std::optional<double> parameter(cons
 
 double block_gain(const Target& target) {
     return std::visit([](const auto& state) { return state.gain; }, target);
+}
+
+// Project each endpoint onto its own object path. The channel (including
+// any inherited S-ADM predecessor) remains in the authored coordinates.
+template <class State> State object_target(const Target& target, const BoundItem& item) {
+    auto state = std::get<State>(target);
+    state.gain *= item.gain;
+    const auto& offset = item.offset;
+    if constexpr (std::is_same_v<State, AdmPolarState>) {
+        state.azimuth += offset.azimuth;
+        if (state.azimuth < -180 || state.azimuth > 180)
+            state.azimuth = std::remainder(state.azimuth, 360.);
+        state.elevation += offset.elevation;
+        state.distance = std::max(0., state.distance + offset.distance);
+    } else {
+        state.x += offset.x;
+        state.y += offset.y;
+        state.z += offset.z;
+    }
+    return state;
 }
 
 template <class Position> PolarPosition polar(const Position& pos) {
@@ -486,7 +508,11 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
                 std::get<HoaTarget>(block.target).nfc_ref_dist = radius;
             }
         }
+        result.all_polar &= std::holds_alternative<AdmPolarState>(block.target);
+        result.all_cartesian &= std::holds_alternative<AdmCartesianState>(block.target);
         if (auto* state = std::get_if<AdmPolarState>(&block.target)) {
+            result.min_elevation = std::min(result.min_elevation, state->elevation);
+            result.max_elevation = std::max(result.max_elevation, state->elevation);
             state->zone_exclusion = read_zones(*bound.document, properties, index, block_ctx);
             if constexpr (std::is_same_v<B, adm::AudioBlockFormatObjects>) {
                 // Without a reference screen the programme uses the default one.
@@ -794,6 +820,12 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
         const auto* source = authored(*bound.document, bound.channels[index].id);
         Context ctx{item_path(bound, item), source ? source->where : XmlLocation{}};
         const auto origin = item.start * rate;
+        if ((item.offset.polar() && !channel.all_polar) ||
+            (item.offset.cartesian() && !channel.all_cartesian))
+            ctx.fail(Kind::unsupported, "positionOffset", "offset requires matching Objects coordinates");
+        if (channel.min_elevation + item.offset.elevation < -90 ||
+            channel.max_elevation + item.offset.elevation > 90)
+            ctx.fail(Kind::unsupported, "positionOffset", "shifted elevation outside -90 to 90 degrees");
         if (item.matrix_end) {
             if (item.duration && *item.matrix_end > *item.duration)
                 ctx.fail(Kind::invalid, "duration", "matrix exceeds its object's authored end");
@@ -985,13 +1017,12 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
                 using State = std::decay_t<decltype(last)>;
                 if constexpr (object_state<State>) {
                     // A positive ramp may start from a predecessor with no integer samples.
-                    auto first = current->from_previous ? std::get<State>(std::prev(current)->target) : last;
-                    auto target = last;
-                    first.gain *= item.gain;
-                    target.gain *= item.gain;
+                    const auto* first = current->from_previous ? std::prev(current) : current;
                     plan.elements.push_back(
                         {item.element, MonoObject{item.signal,
-                                                  AdmRamp<State>{begin.sample, finish.sample, first, target,
+                                                  AdmRamp<State>{begin.sample, finish.sample,
+                                                                 object_target<State>(first->target, item),
+                                                                 object_target<State>(current->target, item),
                                                                  begin.fraction, finish.fraction},
                                                   {}}});
                 }

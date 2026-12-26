@@ -464,6 +464,37 @@ class AdmFileTests(unittest.TestCase):
                 reader.read(48)
             self.assertEqual((error.exception.status_name, reader.position), ("corrupt", 24))
 
+    def test_seek_restores_object_offset_and_source_pcm(self):
+        def shift_first_snapshot(xml):
+            if b'FF_00000001' in xml:
+                return xml.replace(b"</audioObject>", b'<positionOffset coordinate="azimuth">-60</positionOffset>'
+                                   b"</audioObject>", 1)
+            return xml
+
+        # Fixed programme on track 1, authored at +30 degrees. Frame 2
+        # inherits the shift and frame 3 withdraws it in a full snapshot.
+        data = wave(edit_xml=shift_first_snapshot)
+        render = self.library.capabilities()["scene_render"]
+        with self.library.adm_reader(data, programme="APR_1002") as reader:
+            for start in (100, 53, 7, 96, 95):
+                reader.seek(start)
+                frame = reader.read(13)
+                angle = -30 if start < 96 else 30
+                self.assertEqual(frame.updates[0].last.position, (angle, 0, 1))
+                count = min(13, 48 - start % 48)
+                samples = [sample(1, i) for i in range(start, start + count)]
+                self.assertEqual(list(frame.planes[0]), samples)
+                if not render:
+                    continue
+                active_channel = 1 if angle < 0 else 0
+                for layout in ("2.0", "5.1", "7.1", "7.1.2"):
+                    with self.library.renderer(layout, sample_rate=48000, epoch=frame.epoch) as renderer:
+                        output = renderer.process(frame)
+                    for ch, plane in enumerate(output.planes):
+                        self.assertEqual(len(plane), count)
+                        for actual, source in zip(plane, samples):
+                            self.assertAlmostEqual(actual, source if ch == active_channel else 0, delta=1e-6)
+
     def test_render_native_frames_after_reader_close(self):
         if not self.library.capabilities()["scene_render"]:
             self.skipTest("requires the scene renderer")

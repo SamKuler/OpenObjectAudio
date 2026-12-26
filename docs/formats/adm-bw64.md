@@ -12,7 +12,7 @@
 | XML | 明确的 EBUCore、ituADM 与裸 audioFormatExtended 入口；命名空间与有效字段按所在路径解释，原始 AXML 字节完整保留 |
 | 轨道关联 | UID → AC，以及 UID → AT → AS → AC；实际 PCM 轨号来自 CHNA 或 S-ADM 的 transportTrackFormat；允许跨 UID 复用物理轨 |
 | 呈现 | 显式 programme 或默认最小数值 ID；无 programme 时选择根对象；complementary 组默认选择组根，宿主可选择其他成员；programme／content 激活的 alternativeValueSet |
-| 点对象 | polar 或 Cartesian 位置，距离不限于 1；width/height/depth 尺寸；polar 块的 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock；diffuse（渲染器去相关）；对象/块增益、静音、分数时间、普通运动及 jump 插值 |
+| 点对象 | polar 或 Cartesian 位置、[对象初始偏移](#对象初始位置偏移)与 width/height/depth 尺寸，距离可大于 1。polar 块支持 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock。两种坐标均支持 diffuse（渲染器去相关）、对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | [Direct Matrix](#direct-matrix) | DirectSpeakers 输入和输出，逐输入延迟、定时增益或预混 PCM |
 | [编码与解码矩阵链](#编码与解码矩阵链) | 编码和解码可各自分段，按轨道引用选择执行级数 |
 | [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D 和 FuMa，可从多份同步 PCM 组合声场 |
@@ -182,9 +182,21 @@ ooa render field.wav --target 5.1.4 --hoa-playback-distance 2 -o stage.wav
 
 列出 `audioComplementaryObjectIDRef` 的对象是一组互斥对象的默认成员（BS.2076-3 §5.6.3），组内其他成员按原序排在其后。不作选择时呈现默认成员；打开时可为每组选择另一个成员（C 接口为 `ooa_adm_config.complementary_objects`，C++ 为 `AdmReaderOptions::complementary_objects`），组内其余成员连同其下的对象与音轨都不进入呈现。选择不在任何组内的对象、在同一组内选择两次、选中的成员不在所选呈现之内，以及一个对象属于两个组，打开时分别返回参数错误或 `invalid`。元数据列出呈现到达的每个组：成员（默认在前）与实际呈现的成员（C 接口为 `adm_complementary_group`）。
 
-programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径；同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`；被互补选择剪去的对象上的组保持未激活。每条路径先用激活组中写明的值替换对象值，再检查该路径是否可渲染。省略的参数沿用对象值。支持 `gain`（线性或 dB）、`mute` 和 `audioObjectInteraction`。初始增益按生效的 `gainInteractionRange` 限定。对象缺少 `interact=1` 时，第 3 版将显式交互元素判为 `invalid`，早期版本忽略该元素。`audioObjectLabel` 只作描述。生效的 `headLocked` 与各坐标的 `positionOffset` 须为零，启用的位置交互范围须允许初始偏移为零。例如，AVS 中的 `headLocked=0` 可以覆盖对象的 `headLocked=1`；同一对象在其他 content 路径上仍可继承原值并返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
+programme 或 content 以 `alternativeValueSetIDRef` 激活对象的 `alternativeValueSet`（BS.2076-3 §5.6.5，第 2 版起）。激活只作用于该 programme，或该 content 之下的路径。同一对象在一个呈现中被激活多于一组、引用不在所列对象之内的组，返回 `invalid`。被互补选择剪去的对象上的组保持未激活。每条路径先用激活组中写明的值替换对象值，再检查该路径是否可渲染。省略的参数沿用对象值。支持 `gain`（线性或 dB）、`mute`、`positionOffset` 和 `audioObjectInteraction`。初始增益按生效的 `gainInteractionRange` 限定。对象缺少 `interact=1` 时，第 3 版将显式交互元素判为 `invalid`，早期版本忽略该元素。`audioObjectLabel` 只作描述。生效的 `headLocked` 须为零。例如，AVS 中的 `headLocked=0` 可以覆盖对象的 `headLocked=1`。同一对象在其他 content 路径上仍可继承原值并返回 `unsupported`。元素的对象路径上记录各对象在该路径生效的组（C 接口为 `ooa_adm_path_view.alternative_value_set`）。
 
 多个元素可引用同一信号，每帧按信号 ID 交付一份 PCM 平面。逐帧输入中的非零参考半径声场按节目、内容、对象路径与 pack 实例保留元素身份，按 UID 标记信号，换轨时沿用该信号的滤波历史。物理轨号由绑定提供。静音槽可以共用零平面，各自保留槽位身份。`ElementId`、`SignalId` 和来源谱系在分块读取与 seek 中保持稳定。元数据采用规范化十六进制 ID；原始大小写仍可从 AXML 字节查阅。
+
+## 对象初始位置偏移
+
+Objects 按 [BS.2076-3 §5.6.5](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=38) 和 [§13](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=71) 计算播放初值。极坐标使用 `azimuth`、`elevation`（度）和 `distance`，Cartesian 使用 `X`、`Y`、`Z`。
+
+1. 每轴取激活的 AVS 中的 `positionOffset`，省略时取对象的同轴值，两处都省略时取 0。AVS 中的 `audioObjectInteraction` 整体替换对象的交互设置。
+2. 当对象 `interact="1"`、生效的交互设置 `positionInteract="1"` 且该轴的 `positionInteractionRange` 同时给出 min 和 max 时，将初值限制在这两个界限之间。其他轴沿用各自初值。
+3. OOA 对嵌套对象按所选路径逐级累加偏移，再加到块位置上。距离下限为 0，方位角按整周折回 −180°…180°。有效偏移非零时，路径下的每个块都须为同一坐标系的 Objects。跨坐标系、DirectSpeakers、Matrix、HOA 和偏移后仰角超出 ±90° 时返回 `unsupported`。
+
+场景帧交付偏移后的运动端点，原始块位置保留在 XML 中。S-ADM 按当前快照给渐变两端施加一次偏移，包括从上一帧继承的前驱。接口当前只消费元数据给出的初值，宿主运行时调节偏移属于后续范围。
+
+[BW64 用例](../../tests/adm_reader_tests.cpp)中，同一物理轨经两条 content 路径呈现。原方位为 10°，偏移范围为 −40°…20°。对象的 −60° 经限制后指向右前方 −30°，另一条路径的 AVS 给出 50°，经限制后指向左前方 30°。5.1 输出分别为原幅度和半幅度。[SXML 用例](../../tests/adm_sxml_file.py)对同一轨道在完整帧、增量帧和下一完整帧之间跳转，核对 2、6、8、10 路扬声器上的 PCM。
 
 ## 时间与增益
 

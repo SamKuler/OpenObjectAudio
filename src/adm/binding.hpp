@@ -85,6 +85,14 @@ struct HoaPackParameters {
 // number of terms per block than the authored row.
 using MatrixTimingKey = std::pair<std::string, std::optional<std::string>>;
 
+// Initial displacement on the selected object path, in the block's own coordinates.
+struct ObjectOffset {
+    double azimuth{}, elevation{}, distance{};
+    double x{}, y{}, z{};
+    bool polar() const { return azimuth != 0 || elevation != 0 || distance != 0; }
+    bool cartesian() const { return x != 0 || y != 0 || z != 0; }
+};
+
 struct BoundItem {
     ElementId element{}; // All slots of one allocated HOA stream share this ID.
     SignalId signal{};
@@ -100,6 +108,7 @@ struct BoundItem {
     std::optional<ExactSeconds> duration;
     std::vector<ObjectBound> ancestors; // Only authored finite ancestors.
     double gain{1.0};
+    ObjectOffset offset;
     std::optional<HoaPackParameters> hoa;
     std::optional<std::string> matrix_channel_id;
     std::optional<std::string> matrix_encode_pack_id;
