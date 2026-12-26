@@ -276,6 +276,39 @@ void ray_motion(Layout layout) {
 }
 
 #ifdef OOA_PSR_PAIRED
+// On a polar sector, (l, r, z-l-r) are all strictly positive. Reconstruct
+// each omitted diagonal in that basis from the actual projection rows.
+void polar_sectors(const auto& hull) {
+    using namespace ooa::detail::psr;
+    for (std::size_t i = 0; i < hull.arcs.size(); ++i) {
+        const auto& arc = hull.arcs[i];
+        const auto& sector = hull.sectors[i];
+        const auto det = cross(arc.left, arc.right).z;
+        unsigned kept = 0;
+        for (const auto& edge : hull.diagonals) {
+            const auto n = edge.normal;
+            if (kept < sector.count) {
+                const auto& next = sector.edges[kept];
+                if (n.x == next.normal.x && n.y == next.normal.y && n.z == next.normal.z &&
+                    edge.change == next.change) {
+                    ++kept;
+                    continue;
+                }
+            }
+            const auto a = cross(n, arc.right).z / det + n.z;
+            const auto b = cross(arc.left, n).z / det + n.z;
+            // The three coordinates sum to z. Even assigning the whole
+            // height bound to the largest positive coefficient must leave
+            // the dot product negative after projection and dot rounding.
+            const auto upper = 64 * std::max({0., a, b, n.z}) +
+                               (interior - epsilon) * std::min({0., a, b, n.z});
+            if (!(upper < -epsilon))
+                throw std::runtime_error("PSR omitted a diagonal that can contribute on its sector");
+        }
+        if (kept != sector.count) throw std::runtime_error("PSR polar coefficients changed order or value");
+    }
+}
+
 template<PsrLayout layout>
 void paired_folds(const auto& equator, const auto& hull) {
     using namespace ooa::detail::psr;
@@ -529,6 +562,8 @@ int main() {
         longitude_motion();
         restarted_grids();
 #ifdef OOA_PSR_PAIRED
+        polar_sectors(virtual5);
+        polar_sectors(virtual7);
         paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5);
         paired_folds<PsrLayout::surround_7_1>(equator7, virtual7);
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7);
