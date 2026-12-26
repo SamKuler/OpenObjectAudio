@@ -20,9 +20,11 @@ ABI 1.109 起，以下读取器可交付[信号槽位](../PYTHON.md#ac-4-信号�
 
 | 来源 | 附加能力 | 读取器 |
 | --- | --- | --- |
-| 直接编码，按子流声明顺序 | `ac4_direct_slots` | `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)`。含独立 LFE 时再加 `direct_lfe=True` |
+| 直接编码，按子流声明顺序 | `ac4_direct_slots` | `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)`。床内或独立 LFE 均需 `direct_lfe=True` |
 | 自适应 A-JOC Core，下混输入 | `ac4_ajoc_slots` | `library.ac4_reader(ajoc="adaptive_core", qin_order=True, bind_slots=True)`。四路及以上全频输入须显式选用 Qin 顺序 |
 | A-JOC Full，上混重构行 | `ac4_ajoc_slots` | `library.ac4_reader(ajoc="wet", bind_slots=True)`。`ajoc` 也可选 `"objects"` 或 `"adaptive"` |
+
+ABI 1.112 起，读取[分布床](ac4-oamd.md#分布床)还需 `ac4_distributed_beds` 能力。在上表的读取器或 `ac4_playback` 对应节目的配置中追加 `allow_distributed_beds=True`。
 
 下例计算一段 A-JOC 同步帧文件在 5.1.4 布局上各路的峰值。
 
@@ -50,6 +52,8 @@ def peaks(library, path):
 ## 声床与 ISF 路由
 
 `render_objects` 和 `render_playback` 按 `block.slots` 区分静态信号和动态点。渲染静态槽位（含槽位表中的独立 LFE）需要 `oamd_render`。原生入口 [`ac4_slot_gains`](../../src/api/native.cpp) 接收完整槽位表，返回指定静态信号在各扬声器上的单位增益向量。声床折叠只考虑同一 `bed_instance` 的角色。例如折叠到 5.1 时，同一声床的环绕与后环绕各乘 1/√2。若两对信号分属不同声床，则环绕保持单位增益，后环绕乘 1/√2。
+
+具名预设中，每个输出角色只有一只扬声器。`block.distribute_bed_channels` 为真时，声床沿用以 [TS 103 448 §5.2.5 表 6](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=30) 为基础的路由矩阵。例如立体声的左、右声道各接收 1/√2 的中置信号。5.1.4 的左前上、左后上声道各接收 1/√2 的 Tsl 信号（表中的 Tl）。同一角色接入多只物理扬声器时，由宿主决定阵列内的增益分配。
 
 ISF 另需 `isf` 能力，按格式、环和环内序号取 [TS 103 190-2 附录 A.2.1 矩阵](../../src/renderers/oamd_isf.cpp)的一行。与输出标签精确匹配的布局有 `2.0`、`5.1`、`5.1.2`、`5.1.4`、`7.1`、`7.1.2` 和 `7.1.4`。其中 `5.1.2` 和 `7.1.2` 的高度扬声器位于侧上方。矩阵的 LFE 输出为零。缺少匹配矩阵时（如 `5.1.2-top-front`、`9.1.6`），渲染器在输出该段首块前抛出 `ooa.Error`（`unsupported`），即使同块还含动态点。
 
@@ -182,7 +186,7 @@ with library.ac4_reader(ajoc="adaptive") as reader:
 
 [发散测试](../../tests/ac4_divergence.py)覆盖居中、近墙限幅、吸附解除、分区、时间复用和上下混状态独立性。[分区测试](../../tests/ac4_zones.py)覆盖十四种布局、屏幕与环绕分配、等距吸附、单路静音边界和跨 AU 打断。另以同一组自适应 A-JOC 输入区分下混和上混的区域码，核对直接 LFE 通路。
 
-[混合场景测试](../../tests/ac4_scene.py)在 5.1 核对同床与跨床折叠，在 5.1.4 核对直接编码的点、床、LFE 交错排列和空更新帧，以及 A-JOC Full 的 17 路全频信号与独立 LFE。自适应 Core 另测等宽拼接时的路由重建和 QMF 预读。
+[混合场景测试](../../tests/ac4_scene.py)在 5.1 核对同床与跨床折叠，在 5.1.4 核对直接编码的点、床、LFE 交错排列和空更新帧，以及 A-JOC Full 的 17 路全频信号与独立 LFE。自适应 Core 另测等宽拼接时的路由重建和 QMF 预读。分布床向量在直接编码和自适应 Full 下交替切换标志，核对 2.0 与 5.1.4 的逐样本增益、跨帧渐变以及与标志清零时的 PCM 一致性。
 
 ISF 的逐样本对照使用 SR3100 到立体声，覆盖跨子流直接编码和 A-JOC 的 `adaptive_core`、`wet`、`adaptive`。测试在自写码流的解码块中插入单位脉冲，核对左声道 M2 系数大于 1、M3 系数为负、`−2M1 + M2 + M3` 相消和 512 点过渡，绝对误差限为 `2e-7`。[C 宿主测试](../../tests/ac4_host.c)另查 SR3100 到 5.1 的指定矩阵系数和 LFE 零列。
 

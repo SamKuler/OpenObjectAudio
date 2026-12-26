@@ -205,6 +205,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     object mode with ajoc="objects", "wet", "adaptive" or "adaptive_core".
     In either case, bind_slots=True selects native bed and ISF routing
     for the chosen output signals. ISF requires the corresponding matrix.
+    With allow_distributed_beds=True, each logical speaker in a named
+    preset has one member, so the bed uses the same per-slot gains.
     Enable bind_divergence on the reader for horizontal divergence and
     speaker zones, or bind_width for extent as well. With bind_anchors,
     screen placement precedes panning and disables snap for screen-anchored
@@ -219,8 +221,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     this iterator and discard their rendered output. Each yielded block owns its
     planes in the selected loudspeaker layout's order.
     """
-    if layout == "binaural":
-        raise ValueError("AC-4 point rendering requires a loudspeaker layout")
+    if not isinstance(layout, str) or layout == "binaural":
+        raise ValueError("AC-4 rendering requires a named loudspeaker layout")
     advance = unsigned("oamd_advance_samples", oamd_advance_samples, 32)
     stream = _object_windows(blocks, advance)
     first = next(stream, None)

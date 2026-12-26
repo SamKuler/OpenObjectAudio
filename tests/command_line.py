@@ -108,6 +108,8 @@ class CommandLine(unittest.TestCase):
         self.assertIs(caps["features"]["ac4_direct_slots"], caps["abi_minor"] >= 109 and direct)
         self.assertIs(caps["features"]["ac4_ajoc_slots"],
                       caps["abi_minor"] >= 109 and caps["features"]["ac4_ajoc_objects"])
+        self.assertIs(caps["features"]["ac4_distributed_beds"], caps["abi_minor"] >= 112 and direct)
+        self.assertEqual("ac4_distributed_beds" in caps["unrecognized_features"], caps["abi_minor"] < 112)
         for feature in ("ac4_ajoc_slots", "ac4_direct_slots"):
             self.assertEqual(feature in caps["unrecognized_features"], caps["abi_minor"] < 109)
         self.assertEqual(caps["ac4_direct_object_substreams"],

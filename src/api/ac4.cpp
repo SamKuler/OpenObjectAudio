@@ -52,6 +52,7 @@ struct ooa_ac4_reader {
         decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
         decoder.set_bind_width((c.required_flags & OOA_AC4_BIND_WIDTH) != 0);
         decoder.set_bind_anchors((c.required_flags & OOA_AC4_BIND_ANCHORS) != 0);
+        decoder.set_allow_distributed_beds((c.required_flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS) != 0);
         decoder.set_allow_direct_lfe((c.required_flags & OOA_AC4_DIRECT_LFE) != 0);
 #endif
     }
@@ -90,7 +91,9 @@ constexpr uint32_t width_flags = OOA_AC4_ASF_MULTICHANNEL | OOA_AC4_ASF_SEVEN_CH
 constexpr uint32_t channel_flags = width_flags | OOA_AC4_GROUPED_CHANNELS;
 constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF |
                                     OOA_AC4_DIRECT_LFE | OOA_AC4_DIRECT_BIND_SLOTS;
-constexpr uint32_t spatial_options = OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE |
+constexpr uint32_t slot_options = OOA_AC4_AJOC_BIND_SLOTS | OOA_AC4_DIRECT_BIND_SLOTS;
+constexpr uint32_t spatial_options = OOA_AC4_ALLOW_DISTRIBUTED_BEDS |
+                                     OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE |
                                      OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
 constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE;
@@ -301,6 +304,7 @@ ooa_status decode_frame(ooa_ac4_reader& r, const Ac4Inspection& info, std::span<
     block.audio_frame_rate_index = r.decoder.frame_rate_index();
     block.channels = r.decoder.channels();
     block.channel_mode = r.decoder.channel_mode();
+    block.distribute_bed_channels = result.distribute_bed_channels;
     block.lookahead_access_units = (1 + r.decoder.lookahead()) * block.rate_fraction - 1;
     block.input_dialnorm_dbfs = result.input.dialnorm_dbfs;
     block.drc_present = result.input.drc;
@@ -325,7 +329,9 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & (OOA_AC4_AJOC_BIND_SLOTS | OOA_AC4_DIRECT_BIND_SLOTS))
+    if (flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS)
+        minimum = OOA_END_FIELD(ooa_ac4_block, distribute_bed_channels);
+    else if (flags & slot_options)
         minimum = OOA_END_FIELD(ooa_ac4_block, slots);
     else if (flags & OOA_AC4_BIND_ANCHORS)
         minimum = OOA_END_FIELD(ooa_ac4_block, object_anchors);
@@ -521,6 +527,7 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_BIND_SLOTS) && !(flags & ajoc_objects)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS) && !(flags & slot_options)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_ANCHORS) && !(flags & OOA_AC4_BIND_WIDTH)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_WIDTH) && !(flags & OOA_AC4_BIND_DIVERGENCE)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;

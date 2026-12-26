@@ -115,6 +115,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_DIRECT_LFE:
     case OOA_CAP_AC4_DIRECT_SUBSTREAMS:
     case OOA_CAP_AC4_DIRECT_SLOTS:
+    case OOA_CAP_AC4_DISTRIBUTED_BEDS:
 #endif
 #ifdef OOA_HAVE_AC4_AJOC
     case OOA_CAP_AC4_AJOC_OBJECTS:
@@ -232,7 +233,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_DIRECT_SLOTS)
+        if (q.feature > OOA_CAP_AC4_DISTRIBUTED_BEDS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

@@ -316,6 +316,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     if (!bind_slots) return submit(input, group, output);
 
     std::vector<OamdSlot> slots;
+    std::optional<bool> distribution;
     if (direct) {
         if (const auto error = direct_slots(group, slots); !error.empty()) return {error};
     }
@@ -326,21 +327,12 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
         const bool dynamic_only = full ? audio.ajoc_dynamic_only : audio.ajoc_downmix_dynamic_only;
         if (!dynamic_only && assignment.kind == Ac4AjocAssignment::Kind::none)
             return {"unsupported AC-4 A-JOC object assignment"};
-        if (assignment.is_bed() && audio.ajoc_distribute_bed)
-            return {.error = "unsupported AC-4 A-JOC bed distribution", .oamd_error = true};
+        if (assignment.is_bed() && audio.ajoc_oamd_common_present)
+            distribution = audio.ajoc_distribute_bed;
         slots = ajoc_slots(assignment, full ? audio.object_count : audio.ajoc_downmix_count, audio.lfe);
     }
 #endif
-    // Compare the selected presentation's coded identities before moving
-    // its LFE. In a fragmented unit the payload syntax alone is insufficient.
-    if (slots != bound_slots_) {
-        if (fragments_) return {direct ? "AC-4 direct assignment changed during assembly"sv
-                                       : "AC-4 A-JOC assignment changed during assembly"sv};
-        if (rate_ && info.frame.sequence_counter)
-            return {direct ? "unsupported AC-4 direct assignment change"sv : "unsupported AC-4 A-JOC assignment change"sv};
-        bound_slots_ = slots;
-    }
-    auto result = submit(input, group, output, slots);
+    auto result = submit(input, group, output, slots, distribution);
     if (result.error.empty() && !fragments_) {
         if (lfe && *lfe) std::rotate(slots.begin(), slots.begin() + *lfe, slots.begin() + *lfe + 1);
         result.slots = std::move(slots);
@@ -349,7 +341,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
 }
 
 AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group, Output output,
-                                      std::span<const OamdSlot> slots) {
+                                      const std::vector<OamdSlot>& slots, std::optional<bool> distribution) {
     const auto& info = input.info;
     if (auto result = check_independence(input); !result.error.empty()) return result;
     const auto bytes = input.bytes;
@@ -359,6 +351,18 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
     const bool changed_id = source_.id != program.id;
     if (input.selected && (rate_ || fragments_) && changed_id)
         return {"unsupported AC-4 presentation identity change"};
+
+    // Compare coded slots before moving the LFE, and only for the same
+    // presentation. A TOC index can refer to another ID on the next fragment.
+    if (distribution.value_or(false) && !allow_distributed_beds_)
+        return {.error = "unsupported AC-4 A-JOC bed distribution", .oamd_error = true};
+    if (!slots.empty() && slots != bound_slots_) {
+        if (fragments_) return {audio.ajoc ? "AC-4 A-JOC assignment changed during assembly"sv
+                                           : "AC-4 direct assignment changed during assembly"sv};
+        if (rate_ && info.frame.sequence_counter)
+            return {audio.ajoc ? "unsupported AC-4 A-JOC assignment change"sv : "unsupported AC-4 direct assignment change"sv};
+        bound_slots_ = slots;
+    }
     std::vector<Lane> lanes;
     lanes.reserve(group.audio.size());
     for (const auto& a : group.audio)
@@ -444,6 +448,14 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
             fragments_->group.oamd_substream != group.oamd_substream ||
             fragments_->audio.size() != group.audio.size())
             return {"AC-4 presentation changed during assembly"};
+        if (distribution) {
+            // §5.1.3 and Table 7. Absence leaves the prior explicit value intact.
+            auto& merged = fragments_->group.audio.front();
+            if (merged.ajoc_oamd_common_present && merged.ajoc_distribute_bed != *distribution)
+                return {.error = "AC-4 A-JOC bed distribution changed during assembly", .oamd_error = true};
+            merged.ajoc_oamd_common_present = true;
+            merged.ajoc_distribute_bed = *distribution;
+        }
     }
     auto& first = *fragments_;
     // All substreams of the group share the presentation's fraction, so
@@ -537,18 +549,28 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     const bool independent = audio.independent_mask != 0;
     AjocFrame control{};
     OamdSchedule downmix;
-    std::optional<OamdSchedule> group_timing;
+    OamdGroup group_oamd;
     try {
-        if ((adaptive || reconstructs(output)) && group.oamd_substream) {
+        if (adaptive || reconstructs(output)) {
+            // Table 7 allows either source. No precedence is defined for
+            // conflicting declarations. A separate b_lfe is never a bed.
             const auto& assignment = reconstructs(output) ? audio.ajoc_upmix_assignment : audio.ajoc_downmix_assignment;
-            group_timing = read_ajoc_group_timing(data.oamd, interval.samples, frame.iframe_global, assignment.is_bed());
+            if (group.oamd_substream)
+                group_oamd = read_ajoc_group(data.oamd, interval.samples, frame.iframe_global,
+                                             assignment.is_bed() && !allow_distributed_beds_);
+            if (assignment.is_bed()) {
+                const auto flag = group_oamd.distribute_bed_channels;
+                if (flag && audio.ajoc_oamd_common_present && *flag != audio.ajoc_distribute_bed)
+                    return {.error = "unsupported conflicting AC-4 A-JOC bed distribution", .oamd_error = true};
+                result.distribute_bed_channels = flag.value_or(audio.ajoc_distribute_bed);
+            }
         }
         if (adaptive) {
             // §§6.2.3.4, 6.3.2.8.1. An explicit LFE and the leading
             // bed/ISF objects carry basic properties only.
             const unsigned first_dynamic = audio.lfe + audio.ajoc_downmix_static_count;
             auto updates = downmix_oamd_.decode_downmix(tail, count, independent, interval.samples,
-                                                        frame.iframe_global, first_dynamic, downmix, group_timing);
+                                                        frame.iframe_global, first_dynamic, downmix, group_oamd.timing);
             if (output == Output::ajoc_core) result.updates = std::move(updates);
         }
     } catch (std::string_view error) {
@@ -599,7 +621,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
                 return lane.direct_assignment.is_bed();
             });
             result.updates = oamd_.decode(data.oamd, count, group.oamd_independent,
-                                          interval.samples, frame.iframe_global, lfe.metadata, slots, bed);
+                                          interval.samples, frame.iframe_global, lfe.metadata, slots, bed,
+                                          allow_distributed_beds_ ? &result.distribute_bed_channels : nullptr);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }
@@ -616,7 +639,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             const unsigned first_dynamic = audio.lfe + audio.ajoc_upmix_static_count;
             result.updates = oamd_.decode_upmix(tail, audio.object_count, independent, interval.samples,
                                                 frame.iframe_global, first_dynamic, adaptive ? &downmix : nullptr,
-                                                group_timing);
+                                                group_oamd.timing);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }

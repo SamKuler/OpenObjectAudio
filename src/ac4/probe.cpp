@@ -141,7 +141,7 @@ Ac4Audio audio_coding(Ac4Audio a) {
     // slots. Core skips the upmix payload after the control header.
     a.ajoc_downmix_assignment = a.ajoc_upmix_assignment = {};
     a.direct_assignment = {};
-    a.ajoc_distribute_bed = false;
+    a.ajoc_distribute_bed = a.ajoc_oamd_common_present = false;
     a.ajoc_upmix_static_count = 0;
     return a;
 }
@@ -320,7 +320,8 @@ class Directory {
                     a.ajoc_downmix_static_count =
                         static_cast<std::uint8_t>(ajoc_assignment(downmix, a.ajoc_downmix_assignment));
             }
-            if (read()) { // Bounded OAMD common data (§6.2.8.1).
+            a.ajoc_oamd_common_present = read();
+            if (a.ajoc_oamd_common_present) { // Bounded OAMD common data (§6.2.8.1).
                 if (!read()) (void)read(5);
                 a.ajoc_distribute_bed = read();
                 a.ajoc_oamd_extension = read();

@@ -39,6 +39,7 @@ public:
         bool oamd_error{};
         unsigned decorrelators{}; // Declared in this input AU before QMF lookahead.
         std::vector<OamdSlot> slots{}; // Bound assignments, per signal of this input AU, even without updates.
+        bool distribute_bed_channels{}; // Selected bed of the same input AU as slots, before PCM lookahead.
     };
 
     void set_allow_hfr(bool enabled) noexcept { allow_hfr_ = enabled; }
@@ -48,6 +49,9 @@ public:
     // order. Off by default, so existing direct-object hosts keep their
     // full-band layout.
     void set_allow_direct_lfe(bool enabled) noexcept { allow_direct_lfe_ = enabled; }
+    // With bind_slots, preserve the distribution flag for hosts using
+    // one speaker per logical role (TS 103 448 §5.2.5, Table 6).
+    void set_allow_distributed_beds(bool enabled) noexcept { allow_distributed_beds_ = enabled; }
     [[nodiscard]] bool assembling() const noexcept { return fragments_.has_value(); }
     [[nodiscard]] unsigned rate_fraction() const noexcept { return fraction_; }
     [[nodiscard]] unsigned transmission_index() const noexcept { return transmission_index_; }
@@ -146,7 +150,7 @@ private:
         std::vector<Ac4Assembler> audio;
     };
     Result submit(const Input& input, const Ac4Group& group, Output output,
-                  std::span<const OamdSlot> direct_slots = {});
+                  const std::vector<OamdSlot>& slots = {}, std::optional<bool> distribution = {});
     Result decode_audio(const Ac4Frame& transport, const Ac4Presentation& program,
                         const Ac4Group& group, Output output, Payload data, std::span<const OamdSlot> direct_slots);
     std::optional<Fragments> fragments_;
@@ -168,6 +172,7 @@ private:
     unsigned fraction_{1}, transmission_index_{};
     bool allow_hfr_{};
     bool allow_direct_lfe_{};
+    bool allow_distributed_beds_{};
     std::vector<Synthesis> transforms_;
     FrameClock clock_;
     ToolConfig config_;

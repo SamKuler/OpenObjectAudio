@@ -1512,42 +1512,51 @@ struct PcmExport {
 #endif
 
 #ifdef OOA_HAVE_AC4_ASF
+enum class Ac4Assignment { dynamic, declared, distributed };
+
 // Edits can repeat or reorder the same source. Keep a range only where
 // the assignment changes or where the movie leaves a gap between writes.
 struct Ac4Assignments {
     struct Range {
         std::uint64_t end;
         std::vector<OamdSlot> slots;
+        bool distribute_bed_channels;
     };
     std::map<std::uint64_t, Range> output;
 
-    void record(std::uint64_t first, std::uint64_t count, const std::vector<OamdSlot>& slots) {
+    void record(std::uint64_t first, std::uint64_t count, const std::vector<OamdSlot>& slots, bool distribute) {
         if (slots.empty()) return;
+        const auto same = [&](const Range& range) {
+            return range.distribute_bed_channels == distribute && range.slots == slots;
+        };
         auto after = output.lower_bound(first);
         auto end = first + count;
         // A reverse edit can place the following range before this one.
-        if (after != output.end() && after->first == end && after->second.slots == slots) {
+        if (after != output.end() && after->first == end && same(after->second)) {
             end = after->second.end;
             after = output.erase(after);
         }
         if (after != output.begin()) {
             auto& prev = std::prev(after)->second;
-            if (prev.end == first && prev.slots == slots) {
+            if (prev.end == first && same(prev)) {
                 prev.end = end;
                 return;
             }
         }
-        output.emplace_hint(after, first, Range{end, slots});
+        output.emplace_hint(after, first, Range{end, slots, distribute});
     }
 
-    void report(std::ostream& out) const {
+    void report(std::ostream& out, bool include_distribution) const {
         // TS 103 190-2 tables 64–66, in OamdSpeaker order.
         constexpr const char* names[]{"L", "R", "C", "LFE", "Ls", "Rs", "Lb", "Rb", "Tfl",
                                       "Tfr", "Tsl", "Tsr", "Tbl", "Tbr", "Lw", "Rw", "LFE2"};
         out << R"(,"slot_ranges":[)";
         for (const auto& [first, range] : output) {
             if (first != output.begin()->first) out << ',';
-            out << R"({"first_frame":)" << first << R"(,"frames":)" << range.end - first << R"(,"slots":[)";
+            out << R"({"first_frame":)" << first << R"(,"frames":)" << range.end - first;
+            if (include_distribution)
+                out << R"(,"distribute_bed_channels":)" << (range.distribute_bed_channels ? "true" : "false");
+            out << R"(,"slots":[)";
             for (std::size_t i = 0; i < range.slots.size(); ++i) {
                 if (i) out << ',';
                 const auto& slot = range.slots[i];
@@ -1570,10 +1579,13 @@ struct Ac4Assignments {
 
 void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* output, std::string_view format,
                 std::uint64_t preroll, bool movie_time, std::optional<unsigned> index,
-                std::optional<unsigned> id, bool bind_slots, std::ostream& summary) {
+                std::optional<unsigned> id, Ac4Assignment assignment, std::ostream& summary) {
+    const bool bind_slots = assignment != Ac4Assignment::dynamic;
+    const bool distributed = assignment == Ac4Assignment::distributed;
     ac4::AsfDecoder decoder;
     decoder.set_allow_hfr(true);
     decoder.set_allow_direct_lfe(true);
+    decoder.set_allow_distributed_beds(distributed);
     std::uint64_t group_offset{}, transmissions{};
     const bool core = format == "ac4-ajoc-core", adaptive = format == "ac4-ajoc-adaptive";
     const bool qin = format == "ac4-ajoc-adaptive-core-qin";
@@ -1588,12 +1600,13 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     struct Pending {
         std::uint64_t offset;
         std::vector<OamdSlot> slots;
+        bool distribute_bed_channels;
     };
     std::deque<Pending> pending;
     Ac4Assignments assignments;
     const auto emit = [&](std::span<float> pcm) {
         sink.emit(pcm, decoder.channels(), [&](std::uint64_t first, std::uint64_t count) {
-            assignments.record(first, count, pending.front().slots);
+            assignments.record(first, count, pending.front().slots, pending.front().distribute_bed_channels);
         });
         pending.pop_front();
     };
@@ -1631,7 +1644,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         if (core || adaptive_core || reconstruct)
             downmix_count = info.groups[input.program().groups.front()].audio.front().ajoc_downmix_count;
         if (wet) max_decorrelators = std::max(max_decorrelators, result.decorrelators);
-        pending.push_back({group_offset, std::move(result.slots)});
+        pending.push_back({group_offset, std::move(result.slots), result.distribute_bed_channels});
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
         max_level = std::max(max_level, result.input.dialnorm_dbfs);
         drc_frames += result.input.drc;
@@ -1695,7 +1708,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     }
     if (core || adaptive_core || reconstruct)
         summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
-    if (bind_slots) assignments.report(summary);
+    if (bind_slots) assignments.report(summary, distributed);
     if (wet) summary << R"(,"max_decorrelators":)" << max_decorrelators;
     if (adaptive_core) summary << R"(,"downmix_order":"qin")";
     if (decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
@@ -2379,7 +2392,8 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_AC4_AJOC
     "    ac4-ajoc-adaptive-core exports downmix objects. Select -qin for four or more full-band tracks.\n"
 #endif
-    "    [--assignment dynamic|declared] Use declared for signal ranges in AC-4 object modes.\n"
+    "    [--assignment dynamic|declared|distributed] Use declared for signal ranges in AC-4 object modes.\n"
+    "    distributed also accepts distributed beds and reports distribute_bed_channels per range.\n"
     "ooa streams decode ac4-mix INPUT NEW.f32le [--mix main|associated|combined] [--associated-gain DB]\n"
     "    [--mix-switch AU:MODE[,AU:MODE...]] with the ac4-asf options. Part 2 main and associated\n"
     "    channel groups in the presentation layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
@@ -2574,7 +2588,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || xll));
     std::optional<std::uint64_t> preroll;
     std::optional<unsigned> downmix_id, downmix_layout;
-    std::optional<bool> movie_time, bind_slots;
+    std::optional<bool> movie_time;
     const bool pack_uhd = packing && format == "dts-uhd";
     const bool pack_core = packing && format == "dts-compatible";
     std::optional<unsigned> delay_factor, burst_count, carrier_channels;
@@ -2583,6 +2597,7 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<unsigned> presentation, ac4_id, mix_drc, external_presentation;
     const char* external_path = nullptr;
 #ifdef OOA_HAVE_AC4_ASF
+    std::optional<Ac4Assignment> assignment;
     Ac4MixOptions mix_options;
     bool mix_mode_set{}, mix_gain_set{};
 #endif
@@ -2802,19 +2817,21 @@ int ooa_streams_main(int argc, char** argv) {
             std::cerr << "expected --mix-switch AU:MODE[,AU:MODE...] in increasing AU order\n";
             return 2;
         }
-#endif
         if (asf && (format == "ac4-objects" || format == "ac4-objects-qmf" ||
                     format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" ||
                     format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive") &&
-            !bind_slots && std::string_view(argv[i]) == "--assignment") {
+            !assignment && std::string_view(argv[i]) == "--assignment") {
             const std::string_view mode(argv[i + 1]);
-            if (mode != "declared" && mode != "dynamic") {
-                std::cerr << "expected --assignment dynamic or declared\n";
+            if (mode == "dynamic") assignment = Ac4Assignment::dynamic;
+            else if (mode == "declared") assignment = Ac4Assignment::declared;
+            else if (mode == "distributed") assignment = Ac4Assignment::distributed;
+            else {
+                std::cerr << "expected --assignment dynamic, declared or distributed\n";
                 return 2;
             }
-            bind_slots = mode == "declared";
             continue;
         }
+#endif
         if (asf && !presentation && !ac4_id &&
             (std::string_view(argv[i]) == "--presentation" || std::string_view(argv[i]) == "--presentation-id")) {
             auto& selector = std::string_view(argv[i]) == "--presentation" ? presentation : ac4_id;
@@ -2915,7 +2932,7 @@ int ooa_streams_main(int argc, char** argv) {
             decode_ac4_mix(argv[3], output, preroll.value_or(0), mix_options, summary);
         } else if (asf) {
             decode_asf(argv[3], stream, output, format, preroll.value_or(0), movie_time.value_or(false),
-                       presentation, ac4_id, bind_slots.value_or(false), summary);
+                       presentation, ac4_id, assignment.value_or(Ac4Assignment::dynamic), summary);
 #endif
         } else if (inspecting) {
             Input input(argv[3], format, stream);

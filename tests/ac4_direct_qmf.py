@@ -65,6 +65,32 @@ class DirectQmfCli(AjocFile):
         self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=400, slots=ring),
                                                 dict(first_frame=400, frames=800, slots=bed)])
 
+    def test_distribution_through_lookahead_and_drain(self):
+        from fixtures.ac4_direct import DYNAMIC_LFE, assigned, bed_code, updates
+
+        # A 400-frame output block can remain pending for several input AUs.
+        # Adjacent blocks in the final drain carry different flags.
+        roles = (bed_code(0),)
+        flags = (True, False, True, False)
+        data = b''.join(assigned(i, (2,), roles, index=12,
+                                 oamd=updates((2,), roles, i == 0, distribute=flag))
+                        for i, flag in enumerate(flags))
+        baseline = b''.join(assigned(i, (2,), roles, index=12) for i in range(len(flags)))
+        _, expected = self.run_file(baseline, '--assignment', 'declared')
+        report, pcm = self.run_file(data, '--assignment', 'distributed', '--preroll', '1')
+        self.assertEqual(pcm, expected[400*8:])
+        slots = [dict(kind='bed', speaker=s) for s in ('L', 'R')]
+        self.assertEqual(report['slot_ranges'], [
+            dict(first_frame=400*i, frames=400, slots=slots, distribute_bed_channels=flag)
+            for i, flag in enumerate(flags[1:])])
+
+        # An independent LFE precedes the dynamic signals but carries no distribution.
+        dynamic = (DYNAMIC_LFE,)
+        oamd = updates((2,), dynamic, True, distribute=True)
+        report, _ = self.run_file(assigned(0, (2,), dynamic, oamd=oamd), '--assignment', 'distributed')
+        self.assertEqual(report['lfe_signal_index'], 0)
+        self.assertIs(report['slot_ranges'][0]['distribute_bed_channels'], False)
+
     def test_synthesis(self):
         for count, index in ((1, 13), (5, 11)):
             units = [direct(count, i, index) for i in range(3)]

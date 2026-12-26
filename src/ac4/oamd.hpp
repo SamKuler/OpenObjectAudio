@@ -31,11 +31,15 @@ struct OamdSchedule {
     unsigned count{};
 };
 
-// In a group containing only A-JOC, the separate substream carries
-// common data and optional group timing. Both sets of properties are in-band.
-[[nodiscard]] std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t> data,
-                                                                unsigned frame_samples, bool iframe_global,
-                                                                bool bind_bed = false);
+// Table 7. Timing and common data may occur independently. In A-JOC,
+// only an explicit distribution bit can conflict with the TOC.
+struct OamdGroup {
+    std::optional<OamdSchedule> timing;
+    std::optional<bool> distribute_bed_channels;
+};
+
+[[nodiscard]] OamdGroup read_ajoc_group(std::span<const std::uint8_t> data, unsigned frame_samples,
+                                        bool iframe_global, bool reject_distribution);
 
 // One non-alternative object group. The clock
 // is the output PCM clock for this AU. Updates are ordered by sample,
@@ -50,10 +54,12 @@ public:
     void set_bind_anchors(bool enabled) noexcept { bind_anchors_ = enabled; }
     // lfe and slots follow the group's OAMD order. The bed declaration
     // distinguishes a static LFE from a dynamic group's dedicated LFE.
+    // Distributed beds require a consumer for the signalled flag.
     [[nodiscard]] std::vector<ObjectUpdate> decode(std::span<const std::uint8_t> data, unsigned objects,
                                                    bool independent, unsigned frame_samples, bool iframe_global,
                                                    std::optional<unsigned> lfe = std::nullopt,
-                                                   std::span<const OamdSlot> slots = {}, bool bind_bed = false);
+                                                   std::span<const OamdSlot> slots = {}, bool bind_bed = false,
+                                                   bool* distribute_bed_channels = nullptr);
     // The optional LFE and any bed/ISF inputs precede first_dynamic.
     // Only the timing of this AU can be shared with the full reconstruction.
     [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,

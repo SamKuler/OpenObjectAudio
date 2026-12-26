@@ -24,7 +24,7 @@ ooa streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timel
 | [Python 读取器](../PYTHON.md) | `ac4_reader(ajoc="core")` | `ac4_reader(ajoc="objects")` | `ac4_reader(ajoc="wet")` |
 | 静态 SIMPLE/ASF 输入 | 5.0、5.1 | 5.0 | 5.0、5.1 |
 | 去相关器数量 | 跳过上混数据 | 0 | 0–7 |
-| 输出顺序 | L、R、C、Ls、Rs，5.1 追加 LFE | 动态对象 | 可选 LFE 在前，随后为动态对象 |
+| 输出顺序 | L、R、C、Ls、Rs，5.1 追加 LFE | [全频重构行](#信号身份) | 可选 LFE 在前，随后为全频重构行 |
 
 静态核心下混在帧率索引 0–12 时以 48 kHz 输出，预读 1 个访问单元。索引 13 支持 44.1 或 48 kHz，核心下混直接交付。三种 Full 对象入口覆盖相同的帧率。C 宿主默认保留索引 13，在 ABI 1.68 上查询 `OOA_CAP_AC4_AJOC_RATES` 后，可在任一 Full 输出标志上按位或入 `OOA_AC4_AJOC_RATES` 扩展到索引 0–12。Python 读取器在库支持时自动启用该位。文件工具根据流头选择时钟。
 
@@ -69,27 +69,29 @@ ABI 1.73 从第一段 OAMD 取得下混时间表和属性，交付 1–16 路全
 | 1–3 路 | `ac4-ajoc-adaptive-core` | `OOA_AC4_AJOC_ADAPTIVE_CORE` | `ajoc="adaptive_core"` |
 | 1–16 路，显式选 Qin | `ac4-ajoc-adaptive-core-qin` | 上述标志按位或 `OOA_AC4_AJOC_QIN_ORDER` | `ajoc="adaptive_core", qin_order=True` |
 
-四路起，两种轨序出现差别。OOA 的 Qin 约定采用 [§5.8.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=96) 中 Core 对白处理的输入索引，按轮换后的顺序配对第一段 OAMD。LFE 单列在前。选择此约定后才能接收四路以上的全频输入。[独立解码器对照](../../tools/ac4_interop/README.md)覆盖两种奇数编组和十六路下混。厂商编码的独立定位参考仍待核对。
+四路起，两种轨序出现差别。OOA 的 Qin 约定采用 [§5.8.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=96) 中 Core 对白处理的输入索引，按轮换后的顺序配对第一段 OAMD。LFE 单列在前。四路及以上全频输入须显式选择此约定。[独立解码器对照](../../tools/ac4_interop/README.md)覆盖两种奇数编组和十六路下混。厂商编码的独立定位参考仍待核对。
 
 Core 和 Full 从同一帧时刻开始，按 [§4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 与 [§§4.8.7–8](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=53) 经过 QMF 分析、合成及采样率转换。Core 将全频轨直接送到合成滤波器，旁通混合矩阵与去相关器。帧率索引 0–13 直接可用，和 Full 一样预读 1–3 个 AU，段尾反复排空至 `OOA_END`。文件摘要的 `profile` 为 `ac4_ajoc_adaptive_core`，`stage` 为 `ajoc_core_qmf` 或 `resampled_ajoc_core_qmf`，`downmix_order` 为 `qin`。`objects` 和 `channels` 是实际交付数，`object_count` 仍指目录声明的 Full 信号数。
 
 ## 信号身份
 
-ABI 1.109 可按每个输出块的 `slots` 区分声床、ISF、动态对象和独立 LFE。向[宿主读取器](../HOST_API.md#ac-4-的对象信号和更新)传入 `OOA_AC4_AJOC_BIND_SLOTS`，或在 Python 中选择 `bind_slots=True`。
+ABI 1.109 可按每个输出块的 `slots` 区分声床、ISF、动态对象和独立 LFE。查询 `OOA_CAP_AC4_AJOC_SLOTS` 后向[宿主读取器](../HOST_API.md#ac-4-的对象信号和更新)传入 `OOA_AC4_AJOC_BIND_SLOTS`，或在 Python 中选择 `bind_slots=True`。
 
 | 读取方式 | 身份与时序来源 | 全频信号顺序 |
 | --- | --- | --- |
 | 自适应 Core | 下混分配、第一段 OAMD | 下混轨序，四路起显式选 Qin |
 | 干声、干湿声或自适应 Full | 上混分配、第二段 OAMD | 重构矩阵的行顺序 |
 
-每段可声明一组声床或 ISF，后接零个或多个动态对象。两段的分配相互独立。例如下混传输五路床信号，上混重构五个动态对象，二者路数相同，渲染方式不同。分布床、无法确定顺序的分配及超过 17 路全频输出的配置仍受限。
+每段可声明一组声床或 ISF，后接零个或多个动态对象。两段的分配相互独立。读取器按所选输出的声明判断是否含[分布床](ac4-oamd.md#分布床)。例如下混是立体声床，上混重构三个动态点，公共分布标志为 1 时只有自适应 Core 需要显式允许分布床。`b_lfe` 单独声明的 LFE 不计作声床。[表 66](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=166) 的逐路分配在绑定时要求角色序号严格递增。
 
 ```sh
-ooa streams decode ac4-ajoc-adaptive-core-qin input.ac4 downmix.f32le --assignment declared
+ooa streams decode ac4-ajoc-adaptive-core-qin input.ac4 downmix.f32le --assignment distributed
 ooa streams decode ac4-ajoc-adaptive input.ac4 full.f32le --assignment declared
 ```
 
-文件保留对象增益处理前的交错 PCM。`--assignment declared` 在 JSON 中按导出时间写入 `slot_ranges`。每段用 `first_frame` 和 `frames` 表示起点和长度，按实际 PCM 次序列出 `slots`。床用 `speaker` 和从零开始的 `instance`（零省略），ISF 用 `format`、`ring` 和从一开始的 `number`，动态对象用从零开始的 `ordinal`。编辑后相邻同身份区间合并，空白编辑保留间隔。默认 `--assignment dynamic` 沿用动态对象模式。静态 Core 输出 5.0 或 5.1 声道 PCM。
+默认 `--assignment dynamic` 交付动态点和可选独立 LFE。`declared` 可绑定声床与 ISF，`distributed` 还接受分布床。静态 Core 输出 5.0 或 5.1 声道 PCM，`--assignment` 仅用于对象入口。
+
+文件保留对象增益处理前的交错 PCM。`declared` 和 `distributed` 在 JSON 中按导出时间写入 `slot_ranges`。每段用 `first_frame` 和 `frames` 表示起点和长度，按实际 PCM 次序列出 `slots`。床用 `speaker` 和从零开始的 `instance`（零省略），ISF 用 `format`、`ring` 和从一开始的 `number`，动态对象用从零开始的 `ordinal`。`distributed` 另在每个区间写入布尔值 `distribute_bed_channels`。[电影时间轴](ac4-mp4.md#按电影时间轴导出)上，相邻区间的身份和分布标志均相同才合并，空白编辑保留间隔。
 
 ## 干声矩阵和内嵌 OAMD
 

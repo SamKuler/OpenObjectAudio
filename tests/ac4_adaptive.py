@@ -55,6 +55,45 @@ def reference(m, lfe, index, wet):
 class AdaptiveCli(AjocFile):
     kind = 'ac4-ajoc-adaptive'
 
+    def test_bed_distribution_by_output(self):
+        from fixtures.ac4_adaptive import assigned_full
+
+        declared = ('--assignment', 'declared')
+        distributed = ('--assignment', 'distributed')
+        for mode, count in (('objects', 5), ('wet', 5), ('adaptive', 5),
+                            ('adaptive-core', 2), ('adaptive-core-qin', 4)):
+            kind = 'ac4-ajoc-' + mode
+            core = mode.startswith('adaptive-core')
+            lfe = mode != 'objects'
+
+            def unit(seq, flag):
+                common = [(1, 1), (int(flag), 1), (0, 1)]
+                if core:
+                    return assigned_packet(count, lfe, seq, bed_code(0), 2, common=common)
+                return assigned_full(count, lfe, seq, bed_code(0), 2, mode=mode, common=common)
+
+            with self.subTest(mode=mode):
+                raw = unit(0, False) + unit(1, True)
+                self.run_file(raw, *declared, kind=kind, reject=True)
+                baseline = unit(0, False) + unit(1, False)
+                _, expected = self.run_file(baseline, *declared, kind=kind)
+                report, pcm = self.run_file(raw, *distributed, kind=kind)
+                self.assertEqual(pcm, expected)
+                slots = ([dict(kind='bed', speaker='LFE')] * lfe +
+                         [dict(kind='bed', speaker=s) for s in ('L', 'R')] +
+                         [dict(kind='dynamic', ordinal=i) for i in range(count-2)])
+                self.assertEqual(report['slot_ranges'], [
+                    dict(first_frame=2048*i, frames=2048, slots=slots, distribute_bed_channels=bool(i))
+                    for i in range(2)])
+                if mode in ('adaptive', 'adaptive-core-qin'):
+                    # The other side of the matrix has only points and an independent LFE.
+                    other = 'ac4-ajoc-adaptive' if core else 'ac4-ajoc-adaptive-core-qin'
+                    report, audio = self.run_file(raw, *distributed, kind=other)
+                    self.assertEqual(audio, self.run_file(baseline, *declared, kind=other)[1])
+                    result, = report['slot_ranges']
+                    self.assertEqual((result['first_frame'], result['frames']), (0, 4096))
+                    self.assertIs(result['distribute_bed_channels'], False)
+
     def test_full_output_ranges(self):
         from fixtures.ac4_adaptive import assigned_full
         args = ('--assignment', 'declared')

@@ -245,22 +245,29 @@ class Playback(unittest.TestCase):
                         self.compare(out, wanted, modes, units, span=max(fractions), **options)
 
     def test_independent_assignments(self):
-        if not library.capabilities().get('ac4_ajoc_slots'):
+        caps = library.capabilities()
+        if not caps.get('ac4_ajoc_slots'):
             self.skipTest('requires A-JOC assignments')
         from fixtures.ac4_adaptive import assigned_full, bed_code, bed_list, isf_config, metadata
         from fixtures.ac4_hfr import _source
         from fixtures.ac4_presentations import multiplex
         wanted = (7, 0, 7, 0)
+        # Both programs carry the same common data. Only the selected
+        # bed receives its flag, including when the ISF has a leading LFE.
+        distribute = caps.get('ac4_distributed_beds', False)
+        common = [(1, 1), (distribute, 1), (0, 1)]
         units = []
         for seq in range(len(wanted)):
             bed = assigned_full(5, True, seq, isf_config(0), 4, dmx_assignment=bed_list(4, 0, 2),
-                                dmx=metadata(4, True, seq, True, fixed=2))
+                                dmx=metadata(4, True, seq, True, fixed=2), common=common)
             isf = assigned_full(5, False, seq, bed_code(1), 3, dmx_assignment=isf_config(0),
-                                dmx=metadata(4, False, seq, True, fixed=4))
+                                dmx=metadata(4, False, seq, True, fixed=4), common=common)
             sources = (_source(bed, 13, 14, 5), _source(isf, 13, 5, 6))
             units.append(multiplex(seq, 13, sources, order=(seq%2, 1-seq%2)))
         core = dict(ajoc='adaptive_core', qin_order=True, bind_slots=True)
         full = dict(ajoc='adaptive', bind_slots=True)
+        if distribute:
+            core['allow_distributed_beds'] = full['allow_distributed_beds'] = True
         for modes, first, second in (({7: core, 0: core}, [2, 2, 2, 4, 4], [3]*4),
                                      ({7: full, 0: full}, [2, 3, 3, 3, 3, 4], [2, 2, 2, 4, 4])):
             with self.subTest(mode=modes[0]['ajoc']):
@@ -271,6 +278,9 @@ class Playback(unittest.TestCase):
                 for interval in intervals:
                     self.assertEqual([s.kind for s in interval.programs[0][0].slots], first)
                     self.assertEqual([s.kind for s in interval.programs[7][0].slots], second)
+                    if distribute:
+                        self.assertIs(interval.programs[0][0].distribute_bed_channels, modes[0]['ajoc'] == 'adaptive_core')
+                        self.assertIs(interval.programs[7][0].distribute_bed_channels, modes[7]['ajoc'] == 'adaptive')
 
     def test_declared_and_legacy_direct_programs(self):
         caps = library.capabilities()

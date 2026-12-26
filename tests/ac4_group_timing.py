@@ -36,9 +36,9 @@ def properties(xs, lfe=False, *, twice=False):
     return fields
 
 
-def decode(mode, *units):
+def decode(mode, *units, **options):
     raw = b''.join(units)
-    with library.ac4_reader(ajoc=mode) as reader:
+    with library.ac4_reader(ajoc=mode, **options) as reader:
         return list(reader.decode(raw[i:i+7] for i in range(0, len(raw), 7)))
 
 
@@ -148,9 +148,9 @@ class GroupTiming(AjocFile):
                     gain = max(0, min(1, (i-55)/74, (1345-i)/1002))
                     self.assertAlmostEqual(sample, gain*block.pcm[i*block.channels+routes[ch]], delta=2e-8)
 
-    def reject(self, mode, unit, status):
+    def reject(self, mode, unit, status, **options):
         with self.assertRaises(ooa.Error) as error:
-            decode(mode, unit)
+            decode(mode, unit, **options)
         self.assertEqual((error.exception.status_name, error.exception.diagnostic['stage']), (status, 'oamd'))
 
     def test_group_boundaries_even_with_explicit_timings(self):
@@ -190,6 +190,129 @@ class GroupTiming(AjocFile):
             self.assertEqual([s.bed_role for s in block.slots], [0, 1])
             self.assertEqual([u.sample_offset for u in block.object_updates], [49, 49])
         self.assertEqual(decode('adaptive', plain)[0].pcm, decode('adaptive', distributed)[0].pcm)
+        if library.capabilities().get('ac4_distributed_beds'):
+            bed, = decode('adaptive_core', distributed, bind_slots=True, allow_distributed_beds=True)
+            self.assertTrue(bed.distribute_bed_channels)
+            self.assertEqual((bed.slots, bed.object_updates, bed.pcm), (block.slots, block.object_updates, block.pcm))
+            self.assertTrue(all(any(bed.pcm[ch::2]) for ch in range(2)))
+
+            # Without opt-in, the unsupported flag precedes the truncated
+            # group timing. A reader accepting the flag must parse the rest.
+            short = packet(0, UMX_DMX + properties(UP), dmx=DMX_GROUP + [(2, 3)]*2,
+                           dmx_assignment=bed_code(0), oamd=b'\xe8')
+            for allow, status in ((False, 'unsupported'), (True, 'corrupt')):
+                with self.assertRaises(ooa.Error) as failure:
+                    decode('adaptive_core', short, bind_slots=True, allow_distributed_beds=allow)
+                self.assertEqual((failure.exception.status_name, failure.exception.diagnostic['stage']),
+                                 (status, 'oamd'))
+
+    def test_full_bed_distribution_sources(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_ajoc_slots') and caps.get('ac4_distributed_beds')):
+            self.skipTest('requires A-JOC bed distribution')
+
+        # Table 7. Core has a dedicated LFE and two points. Full has the
+        # same LFE, L/R bed and a point. Both inherit the group schedule.
+        def source(toc, external):
+            header = [(0, 1)] if external is None else [(1, 1), (1, 1), (external, 1), (0, 1)]
+            return packet(0, UMX_DMX + [(2, 3)]*3 + position(42), dmx=DMX_GROUP + properties(DOWN, True),
+                          lfe=True, assignment=bed_code(0), oamd=bits(header + CORE), toc_distribute=toc)
+
+        options = dict(bind_slots=True, allow_distributed_beds=True)
+        plain, = decode('adaptive', source(None, None), **options)
+        self.assertEqual([s.kind for s in plain.slots], [2, 2, 2, 4])
+        self.assertEqual([(u.signal_index, u.sample_offset) for u in plain.object_updates], [(i, 49) for i in range(4)])
+        for toc in (None, False, True):
+            for external in (None, False, True):
+                with self.subTest(toc=toc, external=external):
+                    unit = source(toc, external)
+                    core, = decode('adaptive_core', unit, **options)
+                    self.assertFalse(core.distribute_bed_channels)
+                    self.check_updates(core, DOWN, CORE_TIMES, True)
+                    if toc is not None and external is not None and toc != external:
+                        self.reject('adaptive', unit, 'unsupported', **options)
+                    else:
+                        full, = decode('adaptive', unit, **options)
+                        self.assertIs(full.distribute_bed_channels, bool(toc or external))
+                        self.assertEqual((full.slots, full.object_updates, full.pcm),
+                                         (plain.slots, plain.object_updates, plain.pcm))
+
+    def test_fragmented_bed_declarations(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_ajoc_slots') and caps.get('ac4_hfr')):
+            self.skipTest('requires adaptive Core assignments and HFR')
+        from fixtures.ac4_hfr import RATES, fragment
+
+        # One coded AU. The separate OAMD can be cut independently
+        # of the audio, and common data can occur in any TOC.
+        def source(tocs, external=None):
+            header = [(0, 1)] if external is None else [(1, 1), (1, 1), (external, 1), (0, 1)]
+            count = len(tocs)
+            parts = []
+            for i, toc in enumerate(tocs):
+                unit = packet(0, UMX_DMX + properties(UP), dmx=DMX_GROUP + [(2, 3)]*2,
+                              dmx_assignment=bed_code(0), oamd=bits(header + CORE),
+                              index=RATES[11, count], toc_distribute=toc)
+                parts.append(fragment(unit, 11, count, 0, dmx_assignment_bits=6)[i])
+            return b''.join(parts)
+
+        options = dict(bind_slots=True, hfr=True)
+        plain, = decode('adaptive_core', source([None, None], False), **options)
+        for flags in ([None, False], [False, None]):
+            block, = decode('adaptive_core', source(flags, False), **options)
+            self.assertEqual((block.pcm, block.slots, block.object_updates),
+                             (plain.pcm, plain.slots, plain.object_updates))
+        if not caps.get('ac4_distributed_beds'):
+            return
+
+        marked = source([None, True, None, None])
+        self.reject('adaptive_core', marked, 'unsupported', **options)
+        options['allow_distributed_beds'] = True
+        # A missing declaration leaves the last explicit value intact.
+        ref, = decode('adaptive_core', source([None]*4, True), **options)
+        self.assertTrue(ref.distribute_bed_channels and any(ref.pcm))
+        for data in (marked, source([True, None, True, None], True)):
+            block, = decode('adaptive_core', data, **options)
+            self.assertTrue(block.distribute_bed_channels)
+            self.assertEqual((block.pcm, block.slots, block.object_updates), (ref.pcm, ref.slots, ref.object_updates))
+        for flag in (False, True):
+            self.reject('adaptive_core', source([None, flag, None, None], not flag), 'unsupported', **options)
+            conflict = source([None, flag, None, not flag])
+            self.reject('adaptive_core', conflict, 'corrupt', **options)
+            # Full has only points. The Core bed does not change its binding.
+            full, = decode('adaptive', conflict, **options)
+            self.assertFalse(full.distribute_bed_channels)
+            self.check_updates(full, UP, CORE_TIMES)
+
+    def test_bed_flags_follow_presentation_across_fragments(self):
+        if not library.capabilities().get('ac4_distributed_beds'):
+            self.skipTest('requires distributed beds')
+        from fixtures.ac4_hfr import RATES, _source
+        from fixtures.ac4_presentations import multiplex
+
+        # Two IDs share audio but declare different flags. Swap their
+        # directory indices between the two halves of a single audio AU.
+        def part(flag, phase):
+            rate = RATES[11, 2]
+            unit = packet(0, UMX_DMX + properties(UP), dmx=DMX_GROUP + [(2, 3)]*2,
+                          dmx_assignment=bed_code(0), oamd=bits([(0, 1)] + CORE),
+                          index=rate, toc_distribute=flag)
+            sync, compat, pres, oamd, desc, audio, (p, m, a) = _source(unit, rate, dmx_assignment_bits=6)
+            if phase:
+                return 0, compat, 0, 0, desc, 0, (b'', m[1:], a[1:])
+            return sync, compat, pres, oamd, desc, audio, (p, m[:1], a[:1])
+
+        units = [multiplex(i, 11, (part(True, i), part(False, i)), order=(i, 1-i),
+                           fractions=(2, 2), shared_audio=True) for i in range(2)]
+        options = dict(bind_slots=True, hfr=True, allow_distributed_beds=True)
+        for identifier in (0, 7):
+            block, = decode('adaptive_core', *units, presentation_id=identifier, **options)
+            self.assertEqual(block.distribute_bed_channels, identifier == 0)
+        for index in (0, 1):
+            with self.assertRaises(ooa.Error) as caught:
+                decode('adaptive_core', *units, presentation_index=index, **options)
+            self.assertEqual((caught.exception.status_name, caught.exception.diagnostic['stage']),
+                             ('unsupported', 'base'))
 
     def test_full_without_source(self):
         # Static Core has no DMX schedule. Adaptive Core can finish

@@ -178,7 +178,7 @@ EMDF 子流按 [Part 1 表 18](https://www.etsi.org/deliver/etsi_ts/103100_10319
 
 - 声道子流的 `channel_mode` 是 [Part 1 表 88](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=77) 或 [Part 2 表 56](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=160) 的 `ch_mode`。`channel_count` 为编码宽度，`original_channel_count` 按后环绕、中置和顶部存在标志折算原始宽度。例如 7.1.4 编码中的后环绕和两路顶部若标记为静音，原始宽度为 8。
 - 对象子流的 `object_count` 按 [Part 2 §6.3.2.8–10](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=161) 读取。直接编码按表 60 计入全频信号和可选的单个 LFE，码字 5–7 保留。动态子流的 `lfe` 取自 `b_lfe`，床起始子流的 `lfe` 取自[声床声明](#直接声床中的单个-lfe)。A-JOC 的 `object_count` 对应完整模式，`ajoc_downmix_count` 对应核心下混，两者均计入显式 `b_lfe`。床或 ISF 的分配描述可以跨子流，单个描述的扬声器数与当前子流的信号数有别。
-- 直接编码子流的 `dynamic_objects` 表示 `b_dynamic_objects`。C++ 目录的 [`Ac4Audio::direct_assignment`](../../include/ooa/ac4_probe.hpp) 保留床掩码、ISF 配置或续接类型。用 [`--assignment declared`](#直接编码的床与-isf) 查看解码后各路信号的身份。呈现的 `independent` 和组的 `oamd_independent` 分别记录呈现与 OAMD 子流的独立解码标志。
+- 直接编码子流的 `dynamic_objects` 表示 `b_dynamic_objects`。C++ 目录的 [`Ac4Audio::direct_assignment`](../../include/ooa/ac4_probe.hpp) 保留床掩码、ISF 配置或续接类型。用 [`--assignment declared` 或 `--assignment distributed`](#直接编码的床与-isf) 查看解码后各路信号的身份。呈现的 `independent` 和组的 `oamd_independent` 分别记录呈现与 OAMD 子流的独立解码标志。
 
 目录检查限制每帧最多 65,536 项描述与索引引用，拒绝越界索引、矛盾的共享组帧率、互相冲突的子流类型及超出子流的音频长度。版本 2 要求每个组都能从引用它的呈现确定帧率。语言标签、OAMD 扩展和保留数据按语法定界。
 
@@ -195,7 +195,7 @@ EMDF 子流按 [Part 1 表 18](https://www.etsi.org/deliver/etsi_ts/103100_10319
 | `ooa streams decode ac4-ajoc-wet input.ac4 signals.f32le` | 同一帧率和时序，支持静态 5.0 或 5.1、0–7 个去相关器。带 LFE 时先交付该路，再交付 1–17 路全频对象 |
 | `ooa streams decode ac4-ajoc-adaptive input.ac4 signals.f32le` | 以 1–16 路自适应下混和可选 LFE 重构动态对象。两段均可使用组时序，上混还可继承本帧的下混时序 |
 
-自适应 Core 使用 `ooa streams decode ac4-ajoc-adaptive-core`，四路以上全频下混选用 `ac4-ajoc-adaptive-core-qin`。两个 Core 模式均按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。Full 在索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
+自适应 Core 和 Full 的[信号身份](ac4-ajoc.md#信号身份)可包含声床、ISF 和动态点。自适应 Core 使用 `ooa streams decode ac4-ajoc-adaptive-core`，四路及以上全频下混选用 `ac4-ajoc-adaptive-core-qin`。两个 Core 模式均按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。Full 在索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
 
 ## 直接编码的动态对象
 
@@ -216,22 +216,22 @@ ooa streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 ```sh
 ooa streams decode ac4-objects input.ac4 signals.f32le --assignment declared
-ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 --timeline movie --assignment declared
+ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 --timeline movie --assignment distributed
 ```
 
-`declared` 要求同组的独立 OAMD 子流。一个组可同时包含床、ISF 和动态对象，各子流按 TOC 声明次序连接。`substream_index` 只定位物理载荷。例如组内依次声明一个动态对象、立体声床和一个带独立 LFE 的动态对象，物理索引依次为 4、2、3。输出次序为 LFE、动态 0、L、R、动态 1。
+`declared` 和 `distributed` 都要求同组的独立 OAMD 子流。一个组可同时包含床、ISF 和动态对象，各子流按 TOC 声明次序连接。`substream_index` 只定位物理载荷。例如组内依次声明一个动态对象、立体声床和一个带独立 LFE 的动态对象，物理索引依次为 4、2、3。输出次序为 LFE、动态 0、L、R、动态 1。
 
 [Part 2 §§6.3.2.10.6–8](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=163) 用 `b_bed_start` 和 `b_isf_start` 区分起始与续接。OOA 的[绑定器](../../src/ac4/direct_slots.hpp)将起始子流的声明展开为完整列表。从该子流开始，每条子流按自己的宽度取用连续条目，余下条目须由紧随其后的同类子流接齐。缺少起始声明、续接类型不同或总数不符时返回 `unsupported`。
 
 - 床按[表 62](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=164)与[表 64、65](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=165)读取预设码、17 位逐扬声器掩码或 10 位组掩码，按表中声道次序展开。每次新建床时分配独立的 `instance`，从 0 起算。预设码 2–7 和含 LFE 的掩码遵循下文的[单 LFE 规则](#直接声床中的单个-lfe)。
 - ISF 按表 61 的 M、U、L、Z 环顺序展开，环内从 1 编号。配置 0–4 分别有 4、8、10、14、15 路。配置 5 的 30 路超出组内 17 路全频上限。各配置仍受 [`md_compat` 限制](#多子流直接对象)。
-- 组内声明声床时（包括仅含 LFE 的声床），若组 OAMD 要求[将同一个床对象分配到多个声道](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184)（`b_bed_object_chan_distribute=1`），当前返回 `unsupported`。
+- 组内有声床且组 OAMD 的 `b_bed_object_chan_distribute=1` 时，选用 `--assignment distributed` 接收[分布床](ac4-oamd.md#分布床)。此规则也适用于仅含 LFE 的声床与全频动态子流同组的情况。`declared` 遇到分布床返回 `unsupported`。
 
-两个命令都导出增益前的 PCM。JSON 摘要中的 [`slot_ranges`](ac4-mp4.md#按电影时间轴导出) 按实际写出的区间列出各路身份。需要逐时刻的位置和增益时使用[宿主绑定接口](ac4-oamd.md#直接编码的信号身份)。
+两个命令都导出增益前的 PCM。JSON 摘要中的 [`slot_ranges`](ac4-mp4.md#按电影时间轴导出) 按实际写出的区间列出各路身份。`distributed` 还为每段写入布尔值 `distribute_bed_channels`，标志变化时另起区间。普通声床和没有床的组均报告 `false`。需要逐时刻的位置和增益时使用[宿主绑定接口](ac4-oamd.md#直接编码的信号身份)。
 
 #### 直接声床中的单个 LFE
 
-[Part 2 §6.3.2.10.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=162) 允许用 `bed_chan_assign_code` 或两种声床掩码声明 LFE。文件工具显式选择 `--assignment declared`。[C 和 Python 读取器](ac4-oamd.md#直接编码的信号身份)同时启用直接对象、OAMD 绑定、信号身份和 LFE。
+[Part 2 §6.3.2.10.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=162) 允许用 `bed_chan_assign_code` 或两种声床掩码声明 LFE。文件工具选择 `--assignment declared` 或 `--assignment distributed`。[C 和 Python 读取器](ac4-oamd.md#直接编码的信号身份)同时启用直接对象、OAMD 绑定、信号身份和 LFE。
 
 按 [§6.3.2.10.6](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=163)，单个 LFE 由该床在 TOC 中的起始子流承载。其他声床或动态子流可以排在它之前，物理载荷位置由 `substream_index` 指定。起始子流的信号数须覆盖从床首到 LFE 的全部条目，余下的全频信号可由后续子流接齐。例如 5.1 床可在首条子流传输 3 路全频和 LFE，在第二条子流传输其余 2 路全频。若首条只有 2 路全频加 LFE，第四项 LFE 就落在续接段，读取器返回 `unsupported`。
 
@@ -295,9 +295,9 @@ libooa 采用 B。LFE 在元素前单独读取，固定整帧变换，不参与�
 
 ### 对象与 OAMD 绑定
 
-[C 接口](../HOST_API.md#ac-4-的-c-接口)通过 `OOA_AC4_DIRECT_OBJECTS` 选择对象信号。全频组交付 `OOA_AC4_OBJECT_SIGNALS`，带 LFE 的组交付 `OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`。叠加 `OOA_AC4_BIND_OAMD` 时，读取器要求独立的 OAMD 子流。[Python](../PYTHON.md#ac-4-asf-解码) 使用 `ac4_reader(direct_objects=True, bind_oamd=True)`。可另加 `OOA_AC4_DIRECT_QMF` 或 `direct_qmf=True`。在 OAMD 绑定上追加 `OOA_AC4_DIRECT_BIND_SLOTS` 或 `bind_slots=True` 可绑定[床、ISF 和动态对象](ac4-oamd.md#直接编码的信号身份)。
+[C 接口](../HOST_API.md#ac-4-的-c-接口)通过 `OOA_AC4_DIRECT_OBJECTS` 选择对象信号。全频组交付 `OOA_AC4_OBJECT_SIGNALS`，带 LFE 的组交付 `OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`。叠加 `OOA_AC4_BIND_OAMD` 时，读取器要求独立的 OAMD 子流。[Python](../PYTHON.md#ac-4-asf-解码) 使用 `ac4_reader(direct_objects=True, bind_oamd=True)`。可另加 `OOA_AC4_DIRECT_QMF` 或 `direct_qmf=True`。在 OAMD 绑定上追加 `OOA_AC4_DIRECT_BIND_SLOTS` 或 `bind_slots=True` 可绑定[床、ISF 和动态对象](ac4-oamd.md#直接编码的信号身份)。[分布床](ac4-oamd.md#分布床)另需 ABI 1.112 的显式选项。
 
-[OAMD 读取器](ac4-oamd.md)按 [§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 将 `oamd_dyndata_multi` 逐对象对应到信号序号。宿主收到的 `object_updates` 按采样时刻、信号序号依次排列。`signal_index` 索引本块交错 PCM。`sample_offset` 从本块首个输出采样点算起，`ramp_samples` 以输出采样点计。重采样的前瞻同时延后交付 PCM 与对应的属性。某帧没有更新时，沿用最近的属性。
+[OAMD 读取器](ac4-oamd.md)按 [§6.3.9.5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188) 将 `oamd_dyndata_multi` 逐对象对应到信号序号。宿主收到的 `object_updates` 按采样时刻、信号序号依次排列。`signal_index` 索引本块交错 PCM。`sample_offset` 从本块首个输出采样点算起，`ramp_samples` 以输出采样点计。重采样的前瞻同时延后交付 PCM 与对应的属性。某帧没有对象更新时，逐对象属性沿用前值，声床分布标志取本帧的公共数据。
 
 - 每个更新给出活动状态、线性增益和归一化优先级。动态对象另有房间坐标。X 从左到右、Y 从前到后，范围均为 0 到 1。Z 从下到上，范围为 −1 到 1，屏幕中心高度为 0。
 - 支持显式时序、标准及[扩展精度](ac4-oamd.md#扩展精度位置)的绝对和差分位置、属性复用及可选的[扬声器分区](ac4-oamd.md#扬声器分区)。首帧和拼接要求 `b_oamd_ndot=1`。[点对象渲染](ac4-scene.md)由 Python 调用库内扬声器渲染器完成。其他附加渲染参数和替代呈现另行处理。

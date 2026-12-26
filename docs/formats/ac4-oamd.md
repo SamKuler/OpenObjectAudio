@@ -1,6 +1,6 @@
 # AC-4 动态点对象与采样时序
 
-[C 宿主](../HOST_API.md#ac-4-的-c-接口)根据编码方式选择读取器。绑定入口的输出块至少须覆盖 `object_updates`，请求信号身份时须覆盖 `slots`。每个块同时交付增益处理前的对象 PCM 和本块发生的属性更新。宿主负责应用增益、平滑和空间渲染。
+[C 宿主](../HOST_API.md#ac-4-的-c-接口)根据编码方式选择读取器。绑定入口的输出块至少须覆盖 `object_updates`，请求信号身份时须覆盖 `slots`，允许[分布床](#分布床)时须覆盖 `distribute_bed_channels`。每个块同时交付增益处理前的对象 PCM 和本块发生的属性更新。宿主负责应用增益、平滑和空间渲染。
 
 | 输入 | 最低 ABI | 能力查询 | 创建读取器时的 `required_flags` |
 | --- | --- | --- | --- |
@@ -10,7 +10,7 @@
 | [静态 5.0 下混的 A-JOC 干声重构](ac4-ajoc.md) | 1.65 | `OOA_CAP_AC4_AJOC_OBJECTS` | `OOA_AC4_AJOC_OBJECTS` |
 | [静态 5.0 或 5.1 的 A-JOC 干湿声重构](ac4-ajoc.md) | 1.66 | `OOA_CAP_AC4_AJOC_WET` | `OOA_AC4_AJOC_WET` |
 | [自适应下混重构](ac4-ajoc.md#自适应下混) | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` |
-| [自适应 Core](ac4-ajoc.md#自适应-core) | 1.73 | `OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` | `OOA_AC4_AJOC_ADAPTIVE_CORE`，四路以上全频输入另加 `OOA_AC4_AJOC_QIN_ORDER` |
+| [自适应 Core](ac4-ajoc.md#自适应-core) | 1.73 | `OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` | `OOA_AC4_AJOC_ADAPTIVE_CORE`，四路及以上全频输入另加 `OOA_AC4_AJOC_QIN_ORDER` |
 
 ## 信号与时刻
 
@@ -33,7 +33,7 @@
 
 ## 直接编码的信号身份
 
-ABI 1.109 的 C 宿主先查询 `OOA_CAP_AC4_DIRECT_SLOTS`。Python 查询 `ac4_direct_slots`，再使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)`。无论 LFE 来自动态子流还是声床，均须另查 `OOA_CAP_AC4_DIRECT_LFE`（Python 为 `ac4_direct_lfe`）并追加 `OOA_AC4_DIRECT_LFE` 或 `direct_lfe=True`。QMF 输出另加 `OOA_AC4_DIRECT_QMF`，分片输入另加 `OOA_AC4_HFR`。A-JOC 使用[独立的分配标志](ac4-ajoc.md#码流选择与身份)。
+ABI 1.109 的 C 宿主先查询 `OOA_CAP_AC4_DIRECT_SLOTS`。Python 查询 `ac4_direct_slots`，再使用 `library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True)`。无论 LFE 来自动态子流还是声床，均须另查 `OOA_CAP_AC4_DIRECT_LFE`（Python 为 `ac4_direct_lfe`）并追加 `OOA_AC4_DIRECT_LFE` 或 `direct_lfe=True`。QMF 输出另加 `OOA_AC4_DIRECT_QMF`，分片输入另加 `OOA_AC4_HFR`。A-JOC 使用[独立的分配标志](ac4-ajoc.md#信号身份)。
 
 `ooa_ac4_block.slots` 与 PCM 的有效期相同，包含 `channels` 个 `ooa_slot`。区间读取按 `blocks.stride` 定位各块。Python 在 `Ac4Block.slots` 中保留这些身份。每条更新的 `signal_index` 同时索引本块的信号和身份。
 
@@ -47,9 +47,24 @@ ABI 1.109 的 C 宿主先查询 `OOA_CAP_AC4_DIRECT_SLOTS`。Python 查询 `ac4_
 
 [解码器](../../src/ac4/asf_decoder.cpp)在移动 LFE 前比较所选组的完整身份序列。即使路数相同，组装一个编码帧期间更换身份也会返回 `OOA_CORRUPT`，连续编码帧间更换身份返回 `OOA_UNSUPPORTED`。序号 0 的独立拼接帧可以重新声明身份并重建 OAMD 历史，仍须保持各子流宽度及承载 LFE 的音频子流。例见[分片与拼接测试](../../tests/ac4_objects_host.py)。
 
+## 分布床
+
+[Part 2 §6.3.9.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184) 的 `b_bed_object_chan_distribute=1` 允许将一个床对象分配到多个声道。libooa 沿用原有信号数、输出次序和逐路身份，渲染范围为[每个角色一只扬声器的预设布局](ac4-scene.md#声床与-isf-路由)。
+
+ABI 1.112 起，C 宿主用零标志查询 `OOA_CAP_AC4_DISTRIBUTED_BEDS`，并确认所选入口的槽位能力。在 `OOA_AC4_DIRECT_BIND_SLOTS` 或 `OOA_AC4_AJOC_BIND_SLOTS` 上追加 `OOA_AC4_ALLOW_DISTRIBUTED_BEDS`。Python 查询 `ac4_distributed_beds`，在 `bind_slots=True` 上追加 `allow_distributed_beds=True`。仅请求槽位时，选中的分布床仍返回 `OOA_UNSUPPORTED`。
+
+按[表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44)，公共数据有以下来源。
+
+- 直接编码从组 `oamd_substream` 读取。床内 LFE 适用该标志，动态子流单独声明的 LFE 不构成声床。
+- A-JOC 从组 `oamd_substream` 或 TOC 的 `ac4_substream_info_ajoc` 读取。自适应 Core 依据下混分配，Full 依据上混分配。
+
+当所选 A-JOC 输出含床时，读取器合并同一[分片编码帧](ac4.md#分片对象解码)各片 TOC 显式声明的分布标志。省略公共数据的分片沿用同帧其他分片的声明。各片显式值不同返回 `OOA_CORRUPT`。组 OAMD 和合并后的 TOC [显式值冲突](../../tests/ac4_group_timing.py)时返回 `OOA_UNSUPPORTED`。两类诊断均位于 `OOA_STAGE_OAMD`。
+
+`block.distribute_bed_channels` 表示当前编码帧所选输出的有效标志。缺少公共数据或输出中没有声床时取 0。连续编码帧间可单独切换该标志，槽位身份和增益历史保持连续。即使本帧没有对象更新，标志也随对应 PCM 块一起交付，包括预读与排空。
+
 ## A-JOC 组时序
 
-ABI 1.83 提供 `OOA_CAP_AC4_AJOC_GROUP_TIMING`。上表的 A-JOC 对象入口自动读取同组的独立 OAMD 子流，创建标志沿用原值。静态 Core 仅解码 5.0 或 5.1 声道。自适应 Core 读取下混段，Full 还会读取上混段。
+ABI 1.83 提供 `OOA_CAP_AC4_AJOC_GROUP_TIMING`。A-JOC 对象入口自动读取同组的独立 OAMD 子流，创建标志沿用原值。静态 Core 仅解码 5.0 或 5.1 声道。自适应 Core 读取下混段，Full 还会读取上混段。
 
 按 [§6.2.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=125) 和 [§6.2.8.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=142)，仅含 A-JOC 的组在 `oamd_dyndata_multi` 中跳过全部信号。独立子流只携带可选的公共数据与组时序，随后对齐至字节边界。全局 I 帧要求该子流的 `b_oamd_ndot=1`。其余帧中此位可以与音频独立标志不同。
 

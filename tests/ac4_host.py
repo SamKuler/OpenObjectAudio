@@ -56,7 +56,9 @@ class Availability(unittest.TestCase):
                                         ('ac4_direct_substreams', None, 103),
                                         ('ac4_ajoc_slots', dict(ajoc='adaptive_core', bind_slots=True), 109),
                                         ('ac4_direct_slots', dict(direct_objects=True, bind_oamd=True,
-                                                                  bind_slots=True), 109)):
+                                                                  bind_slots=True), 109),
+                                        ('ac4_distributed_beds', dict(direct_objects=True, bind_oamd=True,
+                                                                      bind_slots=True, allow_distributed_beds=True), 112)):
             if minor >= 72 and feature not in ooa.FEATURES:  # Installed pre-adaptive package.
                 continue
             backend = args.objects if feature in object_features else not args.disabled
@@ -86,6 +88,11 @@ class Availability(unittest.TestCase):
                 library.ac4_reader(direct_objects=True, direct_lfe=True, grouped_channels=True)
             with self.assertRaises(TypeError):
                 library.ac4_reader(direct_objects=True, direct_lfe=True, presentation_id='0')
+        if 'ac4_distributed_beds' in ooa.FEATURES:
+            with self.assertRaises(ValueError):
+                library.ac4_reader(direct_objects=True, bind_oamd=True, allow_distributed_beds=True)
+            with self.assertRaises(TypeError):
+                library.ac4_reader(ajoc='adaptive', bind_slots=True, allow_distributed_beds=1)
         if 'ac4_hfr' in ooa.FEATURES:
             with self.assertRaises(TypeError):
                 library.ac4_reader(direct_objects=True, hfr=1)

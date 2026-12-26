@@ -27,6 +27,7 @@ _AC4_BIND_WIDTH = 524288
 _AC4_BIND_ANCHORS = 1048576
 _AC4_DIRECT_LFE = 2097152
 _AC4_DIRECT_BIND_SLOTS = 8388608
+_AC4_ALLOW_DISTRIBUTED_BEDS = 16777216
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AC4_AJOC_BIND_SLOTS = 4194304
@@ -71,7 +72,8 @@ class Block(C.Structure):
         ("object_divergence", C.POINTER(F64)), ("rate_fraction", U32), ("audio_frame_rate_index", U32),
         ("presentation_index", U32), ("presentation_count", U32), ("presentation_id", U32),
         ("presentation_id_present", U32), ("object_widths", C.POINTER(Width)),
-        ("object_anchors", C.POINTER(Anchor)), ("slots", C.POINTER(SlotStruct))]
+        ("object_anchors", C.POINTER(Anchor)), ("slots", C.POINTER(SlotStruct)),
+        ("distribute_bed_channels", U32)]
 
 
 class Interval(C.Structure):
@@ -117,6 +119,8 @@ class Ac4Block:
     to the first AU's TOC. presentation_id is None for an anonymous entry
     or a library older than ABI 1.85. With bind_slots=True, slots[i]
     identifies PCM channel i, including a leading LFE when present.
+    distribute_bed_channels is the distribution flag of the selected
+    bed, False for other signals and for libraries before ABI 1.112.
     """
 
     epoch: int
@@ -145,6 +149,7 @@ class Ac4Block:
     presentation_count: int = 1
     presentation_id: int | None = None
     slots: tuple[SignalSlot, ...] = ()
+    distribute_bed_channels: bool = False
 
     def __post_init__(self):
         # Blocks constructed with the original positional arguments use one clock.
@@ -218,6 +223,7 @@ def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
     updates = tuple(_updates(block)) if oamd_bound else ()
     has_clocks = block.written_size >= Block.audio_frame_rate_index.offset + Block.audio_frame_rate_index.size
     has_presentation = block.written_size >= Block.presentation_id_present.offset + Block.presentation_id_present.size
+    distribution = Block.distribute_bed_channels
     return Ac4Block(block.epoch, block.access_unit, block.source_byte_offset, block.start_sample,
                     block.sample_rate, block.frames, block.channels, copy_pcm(block), block.source_bytes,
                     block.frame_rate_index, block.sequence_counter, bool(block.independent),
@@ -227,7 +233,8 @@ def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
                     block.presentation_index if has_presentation else 0,
                     block.presentation_count if has_presentation else 1,
                     block.presentation_id if has_presentation and block.presentation_id_present else None,
-                    copy_slots(block) if block.written_size >= Block.slots.offset + Block.slots.size else ())
+                    copy_slots(block) if block.written_size >= Block.slots.offset + Block.slots.size else (),
+                    block.written_size >= distribution.offset + distribution.size and bool(block.distribute_bed_channels))
 
 
 def _copy_interval(interval: Interval, *, bound: Mapping[int, bool]) -> Ac4Interval:
@@ -248,14 +255,15 @@ class Config(C.Structure):
     def make(cls, library, *, input_mode: str = "byte_stream", epoch: int = 0,
              multichannel: bool = False, seven_channels: bool = False, grouped_channels: bool = False,
              direct_objects: bool = False, bind_oamd: bool = False, ajoc: str | None = None,
-             qin_order: bool = False, bind_slots: bool = False, direct_qmf: bool = False,
-             direct_lfe: bool = False, bind_zones: bool = False,
+             qin_order: bool = False, bind_slots: bool = False, allow_distributed_beds: bool = False,
+             direct_qmf: bool = False, direct_lfe: bool = False, bind_zones: bool = False,
              bind_divergence: bool = False, bind_width: bool = False, bind_anchors: bool = False, hfr: bool = False,
              presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("grouped_channels", grouped_channels), ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
                             ("qin_order", qin_order), ("bind_slots", bind_slots),
+                            ("allow_distributed_beds", allow_distributed_beds),
                             ("direct_qmf", direct_qmf), ("direct_lfe", direct_lfe),
                             ("bind_zones", bind_zones),
                             ("bind_divergence", bind_divergence), ("bind_width", bind_width),
@@ -271,6 +279,8 @@ class Config(C.Structure):
         bound = bind_oamd or ajoc not in (None, "core")
         if bind_slots and not bound:
             raise ValueError("bind_slots requires bound direct objects, adaptive Core or Full A-JOC")
+        if allow_distributed_beds and not bind_slots:
+            raise ValueError("allow_distributed_beds requires bind_slots=True")
         feature = "ac4_asf"
         if ajoc is not None:
             if not isinstance(ajoc, str):
@@ -300,15 +310,18 @@ class Config(C.Structure):
             if direct_qmf:
                 config.required_flags |= _AC4_DIRECT_QMF
                 feature = "ac4_direct_qmf"
-            if bind_slots:
-                library.require("ac4_direct_slots")
-                config.required_flags |= _AC4_DIRECT_BIND_SLOTS
         elif seven_channels:
             config.required_flags = _AC4_ASF_SEVEN_CHANNELS
             feature = "ac4_asf_seven_channels"
         elif multichannel:
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
+        if allow_distributed_beds:
+            library.require("ac4_distributed_beds")
+            config.required_flags |= _AC4_ALLOW_DISTRIBUTED_BEDS
+        if direct_objects and bind_slots:
+            library.require("ac4_direct_slots")
+            config.required_flags |= _AC4_DIRECT_BIND_SLOTS
         if grouped_channels:
             if direct_objects or ajoc is not None:
                 raise ValueError("grouped_channels requires channel output")
@@ -367,6 +380,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     Add bind_slots=True (ABI 1.109) to identify each signal in Ac4Block.slots
     and accept a bed or ISF prefix. This follows the downmix assignment in
     'adaptive_core' and the reconstructed rows in 'objects', 'wet' and 'adaptive'.
+    For either A-JOC or direct beds, allow_distributed_beds=True requires
+    bind_slots=True and ABI 1.112. The default rejects distributed beds.
     With direct_objects=True, add direct_qmf=True for the same QMF clock
     as A-JOC, with or without separate OAMD (ABI 1.75).
     For direct signals, combine bind_oamd=True and bind_slots=True to

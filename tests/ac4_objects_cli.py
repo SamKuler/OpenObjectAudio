@@ -202,6 +202,51 @@ class DirectObjects(unittest.TestCase):
             self.assertEqual(edited['slot_ranges'], [dict(first_frame=0, frames=15, slots=slots),
                                                     dict(first_frame=22, frames=20, slots=slots)])
 
+    def test_distributed_bed_ranges_and_reverse_edits(self):
+        from ac4_direct_substreams_mp4 import group_dsi
+        from fixtures.ac4_adaptive import timing
+        from fixtures.ac4_direct import assigned, bed_code, updates
+
+        counts, roles = (2,), (bed_code(0),)
+        slots = [dict(kind='bed', speaker=s) for s in ('L', 'R')]
+
+        def packet(i, enabled):
+            if i == 1:
+                # Change only the common flag, with no per-object updates.
+                metadata = bits([(1, 1), (1, 1), (int(enabled), 1), (0, 1)] + timing(0))
+            else:
+                metadata = updates(counts, roles, i == 0, distribute=enabled)
+            return assigned(i, counts, roles, index=3, oamd=metadata)
+
+        def span(first, frames, enabled):
+            return dict(first_frame=first, frames=frames, slots=slots, distribute_bed_channels=enabled)
+
+        packets = [packet(i, enabled) for i, enabled in enumerate((False, True, True, False))]
+        raw = b''.join(packets)
+        declared = ('--assignment', 'declared')
+        distributed = ('--assignment', 'distributed')
+        self.run_file(raw, *declared, reject=True)
+        baseline = b''.join(packet(i, False) for i in range(4))
+        _, expected = self.run_file(baseline, *declared)
+        report, pcm = self.run_file(raw, *distributed)
+        self.assertEqual(pcm, expected)
+        self.assertEqual(report['slot_ranges'], [span(0, 1601, False), span(1601, 3203, True),
+                                                span(4804, 1602, False)])
+
+        # Write the last transition first. The earlier source samples join
+        # its right edge. Silence separates two ranges with identical flags.
+        origin = 2**35
+        encoded, _ = movie([p[4:] for p in packets], [8008]*4, start=origin,
+                           dsi=group_dsi(3, 1, [(0, None, 8)]), scale=240000, movie_scale=48000,
+                           edits=[(8, origin+4802*5), (4, origin+24*5), (5, -1),
+                                  (7, origin+1599*5), (6, origin+1608*5)],
+                           edit_version=1, sync=[True, False, False, False])
+        edited, audio = self.run_file(encoded, *distributed, '--coded-stream', '1', '--timeline', 'movie')
+        self.assertEqual(audio, pcm[4802*8:4810*8] + pcm[24*8:28*8] + bytes(5*8) +
+                         pcm[1599*8:1606*8] + pcm[1608*8:1614*8])
+        self.assertEqual(edited['slot_ranges'], [span(0, 2, True), span(2, 10, False),
+                                                span(17, 2, False), span(19, 11, True)])
+
     def test_declared_static_lfe_and_dsi(self):
         from ac4_direct_substreams_mp4 import group_dsi
         from fixtures.ac4_direct import DYNAMIC_LFE, assigned, bed_code, bed_mask

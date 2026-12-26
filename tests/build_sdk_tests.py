@@ -531,7 +531,7 @@ with zipfile.ZipFile(source) as data:
                                                           "ac4_oamd_divergence", "ac4_hfr", "ac4_presentation", "ac4_playback",
                                                           "ac4_grouped_channels", "ac4_embedded", "ac4_oamd_width",
                                                           "ac4_oamd_anchors", "ac4_direct_lfe", "ac4_direct_substreams",
-                                                          "ac4_direct_slots"])
+                                                          "ac4_direct_slots", "ac4_distributed_beds"])
                     self.assertIn("-DOOA_EXPECTED_FEATURES=" + ";".join(report["features"]), consumer)
             self.commands.clear()
             self.assertEqual(self.build("core"), 0)
@@ -2038,6 +2038,11 @@ class PackageTests(unittest.TestCase):
             sdk_package.check_ac4_asf({**asf_only, "abi": abi108}, {})
         with self.assertRaisesRegex(build_sdk.BuildError, "ac4_ajoc_slots"):
             sdk_package.check_ac4_asf({**asf_only, "features": [*slots, "ac4_ajoc_slots"]}, {})
+        distributed = {**asf_only, "features": [*slots, "ac4_distributed_beds"],
+                       "abi": {"major": 1, "minor": 112}}
+        sdk_package.check_ac4_asf(distributed, {})
+        with self.assertRaisesRegex(build_sdk.BuildError, "ac4_distributed_beds"):
+            sdk_package.check_ac4_asf({**distributed, "features": slots}, {})
         for changes in ({"features": []}, {"abi": {"major": 1, "minor": 60}},
                         {"abi": abi102, "features": substreams}, {"abi": abi103, "features": lfe},
                         {"abi": abi91, "features": lfe}, {"abi": abi102, "features": anchors},
@@ -2179,24 +2184,27 @@ class PackageTests(unittest.TestCase):
         previous = ["ac4_asf", "ac4_ajoc_objects",
                     *(key for group in (build_sdk.AC4_ASF_EXTENSIONS, build_sdk.AC4_AJOC_EXTENSIONS)
                       for key, minor in group.items() if minor <= 108)]
-        current = [*previous, "ac4_direct_slots", "ac4_ajoc_slots"]
 
-        def package(features):
+        def package(minor, features):
+            (self.sdk / "include/ooa/ooa.h").write_text(f"#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR {minor}u\n")
             self.write_report(features=features, materials=materials)
             return self.package("slots")
 
-        package(current)
-        with self.assertRaisesRegex(build_sdk.BuildError, "ac4_ajoc_slots"):
-            package(current[:-1])
-        with mock.patch.object(sdk_package, "check_ac4_asf"):
-            stale = package(current[:-1])
-        with self.assertRaisesRegex(build_sdk.BuildError, "ac4_ajoc_slots"):
-            self.verify(stale, "verify-stale")
-
-        (self.sdk / "include/ooa/ooa.h").write_text("#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR 108u\n")
-        package(previous)
-        with self.assertRaisesRegex(build_sdk.BuildError, "ac4_ajoc_slots"):
-            package([*previous, "ac4_ajoc_slots"])
+        for minor, additions in ((109, ["ac4_direct_slots", "ac4_ajoc_slots"]),
+                                 (112, ["ac4_distributed_beds"])):
+            with self.subTest(minor=minor):
+                package(minor - 1, previous)
+                with self.assertRaisesRegex(build_sdk.BuildError, additions[-1]):
+                    package(minor - 1, [*previous, additions[-1]])
+                current = [*previous, *additions]
+                package(minor, current)
+                with self.assertRaisesRegex(build_sdk.BuildError, additions[-1]):
+                    package(minor, current[:-1])
+                with mock.patch.object(sdk_package, "check_ac4_asf"):
+                    stale = package(minor, current[:-1])
+                with self.assertRaisesRegex(build_sdk.BuildError, additions[-1]):
+                    self.verify(stale, f"verify-stale-{minor}")
+                previous = current
 
     def test_zip_package_is_reproducible_and_unpacks_to_its_checksums(self):
         (self.sdk / "lib/libooa.so.0").unlink(missing_ok=True)
@@ -2464,6 +2472,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/paths-$<CONFIG>.txt" CONTENT "$<TARGET
         self.assertFalse(local["features"]["ac4_ajoc_adaptive_core"])
         self.assertFalse(local["features"]["ac4_ajoc_slots"])
         self.assertFalse(local["features"]["ac4_direct_slots"])
+        self.assertFalse(local["features"]["ac4_distributed_beds"])
         self.assertFalse(local["features"]["ac4_direct_qmf"])
         self.assertFalse(local["features"]["ac4_ajoc_group_timing"])
         self.assertFalse(local["features"]["ac4_oamd_precision"])

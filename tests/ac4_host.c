@@ -37,6 +37,9 @@ enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_s
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
 static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 112
+    if (api.abi_minor >= 112) return END_FIELD(ooa_ac4_block, distribute_bed_channels);
+#endif
 #if OOA_ABI_MINOR >= 109
     if (api.abi_minor >= 109) return END_FIELD(ooa_ac4_block, slots);
 #endif
@@ -2389,6 +2392,39 @@ static void direct_slots(ooa_ac4_config config, unsigned enabled) {
         {-0.013973428868, -0.001170614967, -0.000964939652, 0.007493180223, -0.000768091122, 0.000044481909}
     };
     ooa_ac4_block b = {.struct_size = sizeof(b)};
+#if OOA_ABI_MINOR >= 112
+    /* The 1.109 prefix must still deliver the complete ordinary bed. */
+    config.required_flags = base | OOA_AC4_DIRECT_BIND_SLOTS | OOA_AC4_DIRECT_LFE;
+    ooa_ac4_reader* legacy = create(config, OOA_OK);
+    memset(&b, 0xa5, sizeof(b));
+    b.struct_size = END_FIELD(ooa_ac4_block, slots);
+    push(legacy, bed, sizeof(bed), &b, OOA_OK, sizeof(bed));
+    guard(&b, END_FIELD(ooa_ac4_block, slots));
+    CHECK(b.slots && b.slots[3].bed_role == OOA_BED_CENTRE);
+    api.ac4_destroy(legacy);
+
+    config.required_flags |= OOA_AC4_ALLOW_DISTRIBUTED_BEDS;
+    if (api.abi_minor < 112) {
+        create(config, OOA_UNSUPPORTED);
+    } else {
+        uint8_t distributed[sizeof(bed)];
+        memcpy(distributed, bed, sizeof(bed));
+        distributed[30] |= 0x20; /* b_bed_object_chan_distribute in the group OAMD */
+        ooa_ac4_reader* reader = create(config, OOA_OK);
+        push(reader, distributed, sizeof(bed), &b, OOA_ABI_MISMATCH, 0);
+        guard(&b, END_FIELD(ooa_ac4_block, slots));
+        b.struct_size = END_FIELD(ooa_ac4_block, distribute_bed_channels);
+        push(reader, distributed, sizeof(bed), &b, OOA_OK, sizeof(bed));
+        CHECK(b.distribute_bed_channels == 1 && b.channels == 6 && b.slots);
+        CHECK(b.slots[3].bed_role == OOA_BED_CENTRE && fabs(b.pcm[6*1500+3] - sample[0][3]) < 3e-9);
+        CHECK(api.ac4_reset(reader, epoch+1) == OOA_OK);
+        push(reader, bed, sizeof(bed), &b, OOA_OK, sizeof(bed));
+        CHECK(!b.distribute_bed_channels && b.epoch == epoch+1);
+        api.ac4_destroy(reader);
+        config.required_flags = base | OOA_AC4_ALLOW_DISTRIBUTED_BEDS;
+        create(config, OOA_INVALID_ARGUMENT);
+    }
+#endif
     const uint32_t required[] = {OOA_AC4_DIRECT_LFE, OOA_AC4_DIRECT_BIND_SLOTS};
     for (unsigned i = 0; i < 2; ++i) {
         config.required_flags = base | required[i];

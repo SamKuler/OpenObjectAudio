@@ -166,11 +166,12 @@ class DirectObjectsHost(unittest.TestCase):
         # §6.3.2.10.6. The first substream of a 5.1 bed must contain
         # its LFE. With just L/R plus one slot, LFE falls beyond it.
         low_bed = (bed_mask(4), DYNAMIC)
+        distributed = assigned(0, (0, 1), low_bed, bed_lfe_lane=0,
+                               oamd=updates((0, 1), low_bed, True, distribute=True, bed_lfe_lane=0))
         invalid = [
             assigned(0, (2, 3), (bed_code(2), BED_CONTINUE), bed_lfe_lane=0),
             # The bed distribution flag still applies to a bed of just LFE.
-            assigned(0, (0, 1), low_bed, bed_lfe_lane=0,
-                     oamd=updates((0, 1), low_bed, True, distribute=True, bed_lfe_lane=0)),
+            distributed,
             assigned(0, (5, 1), (bed_code(2), DYNAMIC_LFE), bed_lfe_lane=0),
             assigned(0, (2,), (bed_mask(0x10003, standard=False),), bed_lfe_lane=0),
             assigned(0, (0,), (bed_mask(4),), bed_lfe_lane=0),
@@ -186,6 +187,17 @@ class DirectObjectsHost(unittest.TestCase):
                 with self.assertRaises(ooa.Error) as failure:
                     reader.push(unit)
                 self.assertEqual(failure.exception.status_name, 'unsupported')
+
+        if library.capabilities().get('ac4_distributed_beds'):
+            options = dict(direct_objects=True, bind_oamd=True, direct_lfe=True)
+            with library.ac4_reader(**options, bind_slots=True, allow_distributed_beds=True) as reader:
+                bed, = reader.decode([distributed])
+                reader.reset()
+                point, = reader.decode([control])
+            self.assertTrue(bed.distribute_bed_channels)
+            self.assertFalse(point.distribute_bed_channels)
+            self.assertEqual((bed.slots, bed.pcm), (point.slots, point.pcm))
+            self.assertTrue(any(bed.pcm[::2]))
 
     def test_split_direct_assignment_and_splice(self):
         if not library.capabilities().get('ac4_direct_slots'):

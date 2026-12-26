@@ -354,6 +354,72 @@ class Ac4Scene(unittest.TestCase):
                     phase = min(1, max(0, (b.start_sample+t-8)/513))
                     self.assertAlmostEqual(plane[t], level*x*phase, delta=2e-8)
 
+    def test_distributed_bed_presets(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_distributed_beds') and caps['oamd_render']):
+            self.skipTest('requires distributed beds and native bed rendering')
+        from ac4_precision import point
+        from fixtures.ac4_adaptive import assigned_full, bed_list, timing
+        from fixtures.ac4_direct import DYNAMIC, assigned, bed_mask
+
+        # C (-6 dB), LFE and Tsl in direct bed order. A-JOC puts its
+        # separate LFE first and uses a wet-only row for the point at R.
+        def unit(seq, distribute, direct):
+            common = [(1, 1), (distribute, 1), (0, 1)]
+            centre, lfe = [(0, 4), (20, 6), (0, 1)], [(2, 3)]
+            signals = (centre + lfe if direct else lfe + centre) + [(2, 3)] + point(62, 0, 0)
+            fields = timing(9, (0, 1)) + signals if not seq else timing(0)
+            if direct:
+                lanes = (bed_mask(0x40c, standard=False), DYNAMIC)
+                return assigned(seq, (2, 1), lanes, oamd=bits([(1, 1)] + common + fields),
+                                bed_lfe_lane=0, slots=(3, 2), index=12)
+            return assigned_full(3, True, seq, bed_list(3, 2, 10), wet=True, umx=fields, common=common, index=12)
+
+        # Alternate flags through lookahead and drain, including AUs
+        # without updates. The original 512-sample ramp crosses AU 1.
+        flags = (True, False, True, False, True)
+        for direct, feature in ((True, 'ac4_direct_slots'), (False, 'ac4_ajoc_slots')):
+            if not caps.get(feature):
+                continue
+            options = (dict(direct_objects=True, bind_oamd=True, direct_lfe=True) if direct else dict(ajoc='adaptive'))
+            units = [unit(i, flag, direct) for i, flag in enumerate(flags)]
+            with library.ac4_reader(**options, bind_slots=True) as reader:
+                with self.assertRaises(ooa.Error) as failure:
+                    reader.push(units[0])
+                self.assertEqual((failure.exception.status_name, failure.exception.diagnostic['stage']),
+                                 ('unsupported', 'oamd'))
+                reader.reset()
+                plain = list(reader.decode(unit(i, False, direct) for i in range(len(flags))))
+            with library.ac4_reader(**options, bind_slots=True, allow_distributed_beds=True) as reader:
+                blocks = list(reader.decode(units))
+            self.assertEqual([(b.start_sample, b.frames, b.distribute_bed_channels) for b in blocks],
+                             [(400*i, 400, flag) for i, flag in enumerate(flags)])
+            self.assertEqual([s.bed_role for s in blocks[0].slots[:3]], [3, 2, 10])
+            self.assertEqual([(u.signal_index, u.sample_offset, u.ramp_samples) for b in blocks for u in b.object_updates],
+                             [(i, 9, 512) for i in range(4)])
+            self.assertEqual(len(plain), len(blocks))
+            for b, ref in zip(blocks, plain):
+                self.assertEqual((b.slots, b.object_updates, b.pcm.tobytes()),
+                                 (ref.slots, ref.object_updates, ref.pcm.tobytes()))
+                self.assertTrue(all(any(b.pcm[ch::4]) for ch in range(4)))
+
+            # S448 table 6, configurations 0 and 5. Each speaker label
+            # has a single member. C folds to L/R and Tsl to Tfl/Tbl.
+            m, g = math.sqrt(.5), 10**(-6/20)
+            for layout in ('2.0', '5.1.4'):
+                out = list(render_objects(library, blocks, layout=layout))
+                self.assertEqual(out, list(render_objects(library, plain, layout=layout)))
+                self.assertEqual(len(out), len(blocks))
+                for b, rendered in zip(blocks, out):
+                    self.assertEqual((rendered.start_sample, rendered.sample_count, len(rendered.planes)),
+                                     (b.start_sample, b.frames, 2 if layout == '2.0' else 10))
+                    for i, (lfe, c, top, right) in enumerate(zip(*(b.pcm[ch::4] for ch in range(4)))):
+                        phase = min(1, max(0, (b.start_sample+i-8)/513))
+                        row = ((g*m*c + .5*top, g*m*c + right) if layout == '2.0' else
+                               (0, right, g*c, lfe, 0, 0, m*top, 0, m*top, 0))
+                        for plane, value in zip(rendered.planes, row):
+                            self.assertAlmostEqual(plane[i], phase*value, delta=2e-8)
+
     def test_direct_fold_uses_same_bed_only(self):
         caps = library.capabilities()
         if not (caps.get('ac4_direct_slots') and caps['oamd_render']):

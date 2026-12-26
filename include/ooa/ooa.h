@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 111u
+#define OOA_ABI_MINOR 112u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -291,7 +291,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        /* ABI 1.109. A-JOC Core and Full signal identities. Query with zero flags. */
        OOA_CAP_AC4_AJOC_SLOTS,
        /* ABI 1.109. Signal identities in direct AC-4 object groups. */
-       OOA_CAP_AC4_DIRECT_SLOTS };
+       OOA_CAP_AC4_DIRECT_SLOTS,
+       /* ABI 1.112. Zero flags. Also query the selected slot mode. */
+       OOA_CAP_AC4_DISTRIBUTED_BEDS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1914,7 +1916,13 @@ enum {
        (TS 103 190-2 clauses 6.3.2.10.4 to 6.3.2.10.6). The LFE keeps
        its bed instance at signal 0 in slots, updates and PCM. LFE2 is
        unsupported. */
-    OOA_AC4_DIRECT_BIND_SLOTS = 8388608u
+    OOA_AC4_DIRECT_BIND_SLOTS = 8388608u,
+    /* ABI 1.112. Allow a bed with channel distribution enabled. Requires
+       DIRECT_BIND_SLOTS or AJOC_BIND_SLOTS and an output block through
+       distribute_bed_channels. Each role in the named layouts has one
+       speaker, so ac4_slot_gains applies the usual bed matrix. The host
+       owns any distribution across multiple speakers for one role. */
+    OOA_AC4_ALLOW_DISTRIBUTED_BEDS = 16777216u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -2026,6 +2034,9 @@ typedef struct {
        slots carry positions. Apply activity and gain to all slot kinds.
        NULL unless requested. Read interval blocks using blocks.stride. */
     const ooa_slot* slots;
+    /* ABI 1.112. Effective distribution flag of the selected bed in this
+       audio block. Zero for presentations without a selected bed. */
+    uint32_t distribute_bed_channels;
 } ooa_ac4_block;
 
 /* ABI 1.86. A group of independently decoded presentations on a common

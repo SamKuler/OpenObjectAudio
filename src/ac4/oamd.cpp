@@ -31,9 +31,11 @@ struct Metadata {
 
     unsigned prefix() { return read() ? 2 + read() : 0; } // 0, 10, 11
 
-    void common_data(std::string_view bed_error) {
+    bool common_data(std::string_view distribution_error) {
         if (!read()) (void)read(5); // TS 103 448 §5.1.5 ignores master_screen_size_ratio.
-        if (read() && !bed_error.empty()) throw bed_error;
+        const bool distribute = read();
+        // Report the first unsupported tool before reading its successors.
+        if (distribute && !distribution_error.empty()) throw distribution_error;
         if (read()) {
             unsigned size = 1;
             if (read() && !variable_bits(bits, 2, 2, size))
@@ -41,6 +43,7 @@ struct Metadata {
             if (size > bits.remaining_bits() / 8) throw "truncated AC-4 OAMD common extension"sv;
             throw "unsupported AC-4 OAMD common extension"sv;
         }
+        return distribute;
     }
 
     unsigned ramp() {
@@ -70,11 +73,11 @@ struct Metadata {
         return schedule;
     }
 
-    std::optional<OamdSchedule> substream_timing(unsigned samples, bool iframe_global,
-                                                  std::string_view bed_error = {}) {
-        if (read()) common_data(bed_error);
-        if (!read()) return std::nullopt;
-        return timing(samples, iframe_global);
+    OamdGroup group_header(unsigned samples, bool iframe_global, std::string_view distribution_error) {
+        OamdGroup group;
+        if (read()) group.distribute_bed_channels = common_data(distribution_error);
+        if (read()) group.timing = timing(samples, iframe_global);
+        return group;
     }
 
     void end_substream() const {
@@ -267,27 +270,30 @@ OamdSchedule require_timing(const std::optional<OamdSchedule>& group) {
 }
 } // namespace
 
-std::optional<OamdSchedule> read_ajoc_group_timing(std::span<const std::uint8_t> data,
-                                                    unsigned frame_samples, bool iframe_global, bool bind_bed) {
+OamdGroup read_ajoc_group(std::span<const std::uint8_t> data, unsigned frame_samples,
+                           bool iframe_global, bool reject_distribution) {
     BitReader bits(data);
     Metadata md{bits};
-    const auto schedule = md.substream_timing(frame_samples, iframe_global,
-                                               bind_bed ? "unsupported AC-4 A-JOC bed distribution"sv : ""sv);
+    const auto group = md.group_header(frame_samples, iframe_global,
+                                       reject_distribution ? "unsupported AC-4 A-JOC bed distribution"sv : ""sv);
     // §6.2.8.4 skips every A-JOC signal in oamd_dyndata_multi.
     md.end_substream();
-    return schedule;
+    return group;
 }
 
 std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
                                             bool independent, unsigned frame_samples, bool iframe_global,
                                             std::optional<unsigned> lfe, std::span<const OamdSlot> slots,
-                                            bool bind_bed) {
+                                            bool bind_bed, bool* distribute_bed_channels) {
     BitReader bits(data);
-    const auto schedule = Metadata{bits}.substream_timing(frame_samples, iframe_global,
-                                                          bind_bed ? "unsupported AC-4 direct bed distribution"sv : ""sv);
+    const auto group = Metadata{bits}.group_header(frame_samples, iframe_global,
+        bind_bed && !distribute_bed_channels ? "unsupported AC-4 direct bed distribution"sv : ""sv);
     // §§6.2.1.11, 6.2.8.4. Keep coded object order, including a bed's
     // LFE in table order, until gain prediction is complete.
-    return decode_blocks(bits, objects, independent, require_timing(schedule), Source::separate, lfe, 0, slots);
+    auto updates = decode_blocks(bits, objects, independent, require_timing(group.timing), Source::separate, lfe, 0, slots);
+    if (distribute_bed_channels)
+        *distribute_bed_channels = bind_bed && group.distribute_bed_channels.value_or(false);
+    return updates;
 }
 
 std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,

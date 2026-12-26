@@ -134,6 +134,7 @@ AC4_ASF_EXTENSIONS = {
     "ac4_direct_lfe": 102,
     "ac4_direct_substreams": 103,
     "ac4_direct_slots": 109,
+    "ac4_distributed_beds": 112,
 }
 AC4_AJOC_EXTENSIONS = {
     "ac4_ajoc_wet": 66,

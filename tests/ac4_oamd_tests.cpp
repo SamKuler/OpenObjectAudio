@@ -540,6 +540,19 @@ void direct_assignments() {
     const auto failed = submit(rejected, distributed);
     CHECK(failed.oamd_error && failed.error.starts_with("unsupported ") && failed.slots.empty());
 
+    // Distribution applies to the L/R bed, independently of the
+    // dynamic substream's LFE. Neither the reorder nor the PCM changes.
+    Decoder named;
+    named.set_allow_direct_lfe(true);
+    named.set_allow_distributed_beds(true);
+    const auto plain = submit(named, first);
+    const auto enabled = submit(named, distributed);
+    CHECK(plain.error.empty() && !plain.distribute_bed_channels && plain.pcm == a.pcm);
+    CHECK(enabled.error.empty() && enabled.distribute_bed_channels && enabled.pcm == b.pcm);
+    CHECK(enabled.slots == expected && enabled.updates.size() == 5);
+    CHECK(enabled.updates[0].signal_index == 0 && enabled.updates[0].gain == b.updates[0].gain);
+    CHECK(enabled.updates[2].signal_index == 2 && enabled.updates[2].sample_offset == 13);
+
     // A change to the standard mask selects another pair while
     // leaving the number of static objects and the audio payload intact.
     const Data start{
@@ -622,6 +635,21 @@ void full_assignment() {
     CHECK(std::abs(c.pcm[6003] + .000206218299) < 3e-9);
     CHECK(std::abs(tail[6003] + .000051468947) < 3e-9);
 
+    // Common metadata on an AU without new per-object updates still
+    // belongs to that AU. The QMF output is one AU behind it.
+    auto distributed = hold;
+    distributed[13] |= 2;
+    Decoder named;
+    named.set_allow_distributed_beds(true);
+    const auto initial = submit(named, first);
+    const auto changed = submit(named, distributed);
+    const auto resumed = submit(named, reuse);
+    CHECK(initial.error.empty() && !initial.distribute_bed_channels);
+    CHECK(changed.error.empty() && changed.distribute_bed_channels && changed.updates.empty());
+    CHECK(resumed.error.empty() && !resumed.distribute_bed_channels && resumed.updates.size() == 4);
+    CHECK(changed.slots == expected && resumed.updates[3].x == a.updates[3].x);
+    CHECK(changed.pcm == b.pcm && resumed.pcm == c.pcm && named.finish() == tail);
+
     // §5.1.3. Switch only the Full mask in transmission 1 of a
     // four-part frame. The width and every audio payload byte agree.
     const Data start{
@@ -643,6 +671,18 @@ void full_assignment() {
     const auto mismatch = submit(fragments, next);
     CHECK(!mismatch.error.empty() && !mismatch.error.starts_with("unsupported "));
     CHECK(mismatch.slots.empty() && mismatch.pcm.empty());
+
+    // Even with identical row assignments, a single audio unit cannot
+    // select two distribution policies in different transmissions.
+    auto changed_flag = same;
+    changed_flag[14] |= 0x80;
+    Decoder hfr;
+    hfr.set_allow_hfr(true);
+    hfr.set_allow_distributed_beds(true);
+    CHECK(submit(hfr, start).error.empty());
+    const auto conflict = submit(hfr, changed_flag);
+    CHECK(conflict.oamd_error && !conflict.error.empty() && !conflict.error.starts_with("unsupported "));
+    CHECK(conflict.slots.empty() && conflict.pcm.empty());
 }
 
 void adaptive_core_slots() {
@@ -702,13 +742,20 @@ void adaptive_core_slots() {
         CHECK(std::abs(tail[3000+i] - expected[2][i]) < 3e-9);
     }
 
-    // §6.3.9.2.4 permits distribution across speakers. The one-slot
-    // projection cannot promise a direct bed assignment in that case.
+    // §6.3.9.2.4. Legacy readers require an explicit opt-in before
+    // handing a distributed bed to a named speaker configuration.
     auto distributed = first;
     distributed[13] |= 2;
     Decoder other;
     const auto rejected = submit(other, distributed);
     CHECK(rejected.oamd_error && rejected.error.starts_with("unsupported ") && rejected.slots.empty());
+    Decoder named;
+    named.set_allow_distributed_beds(true);
+    const auto marked = submit(named, distributed);
+    CHECK(marked.error.empty() && marked.distribute_bed_channels && marked.slots == lr);
+    CHECK(marked.updates.size() == 4 && marked.updates[0].gain == a.updates[0].gain);
+    const auto unmarked = submit(named, hold);
+    CHECK(unmarked.error.empty() && !unmarked.distribute_bed_channels && unmarked.pcm == b.pcm);
 }
 #endif
 

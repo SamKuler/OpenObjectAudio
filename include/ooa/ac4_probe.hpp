@@ -101,6 +101,7 @@ struct Ac4Audio {
     bool ajoc_downmix_dynamic_only{}; // Adaptive downmix assignment, excluding the separate LFE.
     std::uint8_t ajoc_downmix_static_count{}; // Bed or ISF prefix of the 1–16 full-band inputs.
     bool ajoc_distribute_bed{}; // Common OAMD, applies to the bed of the selected decode mode.
+    bool ajoc_oamd_common_present{}; // Distinguish an explicit zero from group-only signalling.
     unsigned ajoc_upmix_static_count{}; // Excludes the optional LFE, like the downmix count above.
     Ac4AjocAssignment ajoc_downmix_assignment{}, ajoc_upmix_assignment{};
     Ac4DirectAssignment direct_assignment{};

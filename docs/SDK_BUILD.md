@@ -158,6 +158,8 @@ ABI 1.61 起，宿主查询 `OOA_CAP_AC4_ASF`。1.62 起，接收 5.0 和 5.1 �
 | `--with-ac4-ajoc` | `ac4_ajoc_adaptive_core`（1.73） | `OOA_AC4_AJOC_ADAPTIVE_CORE` | [下混对象](formats/ac4-ajoc.md#自适应-core)与第一段 OAMD 更新 |
 | `--with-ac4-ajoc` | `ac4_ajoc_slots`（1.109） | 对对象模式追加 `OOA_AC4_AJOC_BIND_SLOTS` | [床、ISF、动态与独立 LFE 的身份](formats/ac4-ajoc.md#信号身份) |
 
+ABI 1.112 起，`--with-ac4-asf` 和 `--with-ac4-ajoc` 构建都提供 `ac4_distributed_beds`。宿主以零标志查询 `OOA_CAP_AC4_DISTRIBUTED_BEDS`。读取分布声床时，在直接对象或 A-JOC 的信号身份绑定选项上追加 `OOA_AC4_ALLOW_DISTRIBUTED_BEDS`，通过 `ooa_ac4_block.distribute_bed_channels` 读取所选声床的声明。AC-4 渲染限每个逻辑声道对应一个成员的具名扬声器预设。打包和验包按 SDK 的 ABI 检查此项，沿用原有 ASF 表和许可材料。
+
 自适应模式接收 1–16 路全频下混，最多重构 17 个全频信号，可另带 1 路独立 LFE。C 宿主以零标志查询 `OOA_CAP_AC4_AJOC_ADAPTIVE`。Python 读取器使用 `ac4_reader(ajoc="adaptive")`，文件工具使用 `ooa streams decode ac4-ajoc-adaptive`。
 
 ABI 1.86 起，`--with-ac4-asf` 提供 [`ac4_playback`](HOST_API.md#ac-4-多节目切换)，同一会话内不同节目的输出模式分别受构建能力约束。

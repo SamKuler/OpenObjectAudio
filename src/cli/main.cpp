@@ -1117,8 +1117,9 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "mpegh_fd_hoa_huffman", "ac4_oamd_width", "mpegh_fd_hoa_codebook",
                                   "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction", "dts_uhd_sync",
                                   "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments",
-                                  "mpegh_fd_fdp", "mpegh_fd_bed_downmix", "ac4_ajoc_slots", "ac4_direct_slots"};
-    static_assert(std::size(names) == OOA_CAP_AC4_DIRECT_SLOTS + 1);
+                                  "mpegh_fd_fdp", "mpegh_fd_bed_downmix", "ac4_ajoc_slots", "ac4_direct_slots",
+                                  "ac4_distributed_beds"};
+    static_assert(std::size(names) == OOA_CAP_AC4_DISTRIBUTED_BEDS + 1);
     object features;
     json::array unrecognized;
     value native_profile, truehd_profile;
