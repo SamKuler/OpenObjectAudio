@@ -182,4 +182,51 @@ private:
     std::optional<std::uint64_t> crc_label_{};
 };
 
+// Optional inspection of coded OAM (type 5) and HOA (type 7) payloads.
+// Index is zero-based within the extension type and configuration. A bit
+// offset addresses the first payload bit in this AU, after the segment flags.
+struct MpeghMetadataSegment {
+    unsigned type{}, index{};
+    std::size_t bit_offset{}, bytes{};
+    bool start{}, end{};
+};
+
+struct MpeghMetadataPayload {
+    unsigned type{}, index{};
+    std::uint64_t first_au{}, last_au{};
+    unsigned segments{};
+    std::vector<std::uint8_t> bytes{};
+};
+
+struct MpeghMetadataResult {
+    std::string_view error{};
+    std::uint64_t au{};
+    std::vector<MpeghMetadataSegment> fragments{};
+    std::vector<MpeghMetadataPayload> payloads{}; // Only blocks completed by this AU.
+};
+
+// Feed inspected configurations and outer frames in coded order. Use label
+// zero for bare mha1. AU numbers count outer frames from zero per coded
+// stream, before truncation and movie edits. Completion says nothing about
+// the samples to which an extension applies. No PCM state is retained.
+class MpeghMetadataAssembler {
+public:
+    MpeghMetadataAssembler();
+    ~MpeghMetadataAssembler();
+    MpeghMetadataAssembler(const MpeghMetadataAssembler&) = delete;
+    MpeghMetadataAssembler& operator=(const MpeghMetadataAssembler&) = delete;
+
+    [[nodiscard]] std::string_view configure(std::uint64_t label, const MpeghConfig& config,
+                                             std::span<const std::uint8_t> config_bytes);
+    [[nodiscard]] MpeghMetadataResult frame(std::uint64_t label, std::span<const std::uint8_t> payload,
+                                            const MpeghEvent& event);
+    [[nodiscard]] std::string_view finish() const noexcept;
+    void reset() noexcept;
+
+private:
+    struct Track;
+    std::vector<Track> tracks_;
+    std::size_t retained_{};
+};
+
 } // namespace ooa

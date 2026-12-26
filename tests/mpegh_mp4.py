@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-stream MPEG-H samples in ordinary and fragmented MP4."""
+import json
+from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 
-from coded_mp4_fixture import MovieTest, box, full, movie, words
+from coded_mp4_fixture import MovieTest, box, full, movie, streams_command, words
+from fixtures import mpegh_bed as bed, mpegh_hoa as hoa, mpegh_oam as oam
+from fixtures.mpegh_fd import align, bits
 
 
 def packet(kind, payload, label=1):
@@ -229,6 +235,164 @@ class MhmMovies(MovieTest):
         self.inspect(wrap(aux)[0], reject=True)
 
 
+class MetadataPayloads(MovieTest):
+    format_name = 'mpegh'
+
+    def metadata(self, data, *options, code=0, fmt='mpegh', value='hex'):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'stream'
+            source.write_bytes(data)
+            args = [*streams_command(self.tool), 'inspect', fmt, source, *options, '--metadata', value]
+            result = subprocess.run(args, capture_output=True)
+        self.assertEqual(result.returncode, code, result.stderr)
+        rows = list(map(json.loads, result.stdout.splitlines()))
+        return [r for r in rows if r.get('type', 2) == 2]
+
+    def test_metadata_segments(self):
+        for kind, codec, layout, whole in [(5, oam, 2, oam.metadata()[0]),
+                                            (7, hoa, 6, hoa.metadata(hoa.START, *hoa.FIRST))]:
+            # A complete payload inside AudioPreRoll belongs to the hidden
+            # AU. Only the three outer fragments contribute to this result.
+            cfg = codec.config(preroll=True, fragmented=True, default=1)
+            parts = [whole[:1], whole[1:-1], whole[-1:]]
+            prefix = 'roll' if codec is oam else 'prefix'
+            prior = codec.au(0, whole, segment='11', **{prefix: '0'})
+            frames = [codec.au(int(i != 0), part, segment=flags, use_default=i != 1,
+                               **{prefix: oam.roll(prior) if not i else '0'})
+                      for i, (part, flags) in enumerate(zip(parts, ('10', '00', '01')))]
+            samples = [packet(2, f) for f in frames]
+            samples[0] = SYNC + packet(1, cfg) + samples[0]
+            mhac = box(b'mhaC', bytes([1, cfg[0], layout, 0, len(cfg)]) + cfg)
+            sources = [('mhas', b''.join(samples), ())]
+            for entry, access, boxes in [(b'mha1', frames, mhac), (b'mhm1', samples, b'')]:
+                args = dict(codec=entry, boxes=boxes)
+                normal, _ = wrap(*access, sync=[True, False, False], **args)
+                head, _ = wrap(*access[:2], sync=[True, False], start=2**34, **args)
+                # Each moof begins with a sync sample. The same mhm1
+                # configuration can recur without losing pending bytes.
+                tail = codec.au(0, parts[-1], use_default=True, segment='01', **{prefix: oam.roll(prior)})
+                if entry == b'mhm1':
+                    tail = packet(1, cfg) + packet(2, tail)
+                partial = self.metadata(head, '--coded-stream', '1', code=1)
+                self.assertEqual([r['metadata_payloads'] for r in partial], [[], []])
+                split, _ = append_fragment(head, tail)
+                for data in (normal, split):
+                    sources.append((entry, data, ('--coded-stream', '1')))
+            for entry, data, options in sources:
+                with self.subTest(kind=kind, entry=entry, size=len(data)):
+                    rows = self.metadata(data, *options)
+                    self.assertEqual([r['metadata_au'] for r in rows], [0, 1, 2])
+                    completed = dict(type=kind, index=0, first_au=0, last_au=2, segments=3, hex=whole.hex())
+                    self.assertEqual([r['metadata_payloads'] for r in rows], [[], [], [completed]])
+                    for i, (row, part) in enumerate(zip(rows, parts)):
+                        fragment, = row['metadata_fragments']
+                        pos = fragment['bit_offset']
+                        self.assertEqual(fragment, dict(type=kind, index=0, bytes=len(part), bit_offset=pos,
+                                                        start=i == 0, end=i == 2))
+                        # Re-read the fragment from the physical file, including
+                        # non-byte-aligned spans and a moof between AUs 1 and 2.
+                        base = (row['mp4_offset'] if entry == b'mha1'
+                                else row.get('packet_file_offset', row['offset']) + row['header_bytes'])
+                        begin = base * 8 + pos
+                        self.assertNotEqual(begin % 8, 0)
+                        self.assertEqual(bits(data)[begin:begin + len(part)*8], bits(part))
+
+    def test_metadata_after_bed_and_fill(self):
+        from mpegh_lengths import element, lengths, surround
+
+        whole = oam.metadata()[0]
+        cfg = oam.config(bed_cicp=6, sequence='P', fill_before=hoa.fill_element())
+        # All four 5.1 bed elements are bit-counted. The escaped byte
+        # count belongs to FILL, not the unfragmented OAM that follows.
+        prefix = '1' + ''.join(map(element, surround(0)))
+        prefix += '10' '11111111' + f'{2:016b}' + bits(b'\xa5'*255)
+        prefix += '10' + f'{len(whole):08b}'
+        objects = element(bed.audio_bits(2, 0, sequence='P', frequencies=(6, 7)))
+        data = packet(1, lengths(cfg, objects=True)) + packet(2, align(prefix + bits(whole) + objects))
+        frame, = self.metadata(data)
+        self.metadata(packet(1, lengths(cfg, objects=True)) + packet(2, align('1' * 17)), code=1)
+        self.assertEqual(frame['metadata_fragments'][0]['bit_offset'], len(prefix))
+        self.assertEqual(frame['metadata_payloads'],
+                         [dict(type=5, index=0, first_au=0, last_au=0, segments=1, hex=whole.hex())])
+        # A normal header inspection also accepts an unsized leading CPE.
+        # Extraction must not scan its audio for a plausible extension tag.
+        data = packet(1, oam.config(True)) + packet(2, oam.au(0, whole, True))
+        self.assertNotIn('metadata_payloads', self.inspect(data, stream=None)[-1])
+        self.metadata(data, code=1)
+
+    def test_metadata_label_groups(self):
+        a, b = oam.metadata()[0], oam.metadata(1024)[0]
+        config = packet(1, oam.config(fragmented=True))
+        data = config + packet(2, oam.au(0, a[:5], segment='10'))
+        data += packet(1, oam.config(fragmented=True, step=1024), 17)
+        data += packet(2, oam.au(0, b, segment='11'), 17)
+        # An identical refresh in the first stream preserves its pending
+        # bytes and frame counter, independently of the other label group.
+        data += config + packet(2, oam.au(0, a[5:], segment='01'))
+        first, other, last = self.metadata(data)
+        self.assertEqual([(r['label'], r['metadata_au']) for r in (first, other, last)], [(1, 0), (17, 0), (1, 1)])
+        self.assertEqual(other['metadata_payloads'],
+                         [dict(type=5, index=0, first_au=0, last_au=0, segments=1, hex=b.hex())])
+        self.assertEqual(last['metadata_payloads'],
+                         [dict(type=5, index=0, first_au=0, last_au=1, segments=2, hex=a.hex())])
+
+    def test_parallel_metadata_elements(self):
+        # Two pairs of objects and four HOA transports. Both OAM
+        # declarations use one update per frame, with separate histories.
+        header = bits(oam.config())[:26]
+        groups = '00010' + '00100001'*2 + '01100011'
+        objects = '11' '0101' '0001' '01' + bits(align('11001'))
+        field = '11' '0111' + f'{len(hoa.descriptor()):04b}01' + bits(hoa.descriptor())
+        channels = ''.join(oam.ELEMENT[k] for k in 'PPPSS')
+        cfg = align(header + groups + '0111' '0' + objects*2 + field + channels + '0')
+        audio = bed.audio_bits(2, 0, sequence='P')*2 + bed.audio_bits(4, 0, sequence='PSS')
+
+        def segment(flags, data):
+            return '10' + f'{len(data):08b}' + flags + bits(data)
+
+        a, b = align(oam.intra(oam.START)), align(oam.intra(oam.END))
+        h = hoa.metadata(hoa.START, *hoa.FIRST)
+        # Neither an absent nor a zero-byte payload consumes segment flags.
+        frames = [segment('10', a[:3]) + '0' + segment('11', h),
+                  '10' '00000000' + segment('10', b[:4]) + '0',
+                  segment('01', a[3:]) + segment('01', b[4:]) + '0']
+        def au(fields):
+            return packet(2, align('1' + fields + audio))
+
+        head = packet(1, cfg) + au(frames[0]) + au(frames[1])
+        first, middle, last = self.metadata(head + au(frames[2]))
+        self.assertEqual(first['metadata_payloads'],
+                         [dict(type=7, index=0, first_au=0, last_au=0, segments=1, hex=h.hex())])
+        self.assertFalse(middle['metadata_payloads'])
+        self.assertEqual(last['metadata_payloads'], [
+            dict(type=5, index=0, first_au=0, last_au=2, segments=2, hex=a.hex()),
+            dict(type=5, index=1, first_au=1, last_au=2, segments=2, hex=b.hex())])
+
+        # The second element interrupts an open block. Neither completion
+        # from this AU may appear in the JSON stream.
+        broken = segment('01', a[3:]) + segment('11', b) + '0'
+        self.assertEqual(self.metadata(head + au(broken), code=1), [first, middle])
+
+    def test_metadata_failures(self):
+        cfg = oam.config(fragmented=True)
+        data = packet(1, cfg)
+        payload = oam.metadata()[0]
+        head = packet(2, oam.au(0, payload[:4], segment='10'))
+        tail = oam.au(0, payload[4:], segment='01')
+        invalid = [head, head + packet(1, oam.config(fragmented=True, step=256)) + packet(2, tail),
+                   head + packet(1, cfg, 2) + packet(2, tail, 2),
+                   packet(2, oam.au(0, payload, use_default=True, segment='11')),
+                   packet(2, align('110' + '11111111' + '0'*16 + '11' + bits(payload)))]
+        invalid += [packet(2, oam.au(0, payload, segment=f)) for f in ('00', '01')]
+        invalid += [head + packet(2, oam.au(1, payload, segment=f)) for f in ('10', '11')]
+        for suffix in invalid:
+            with self.subTest(suffix=suffix.hex()):
+                rows = self.metadata(data + suffix, code=1)
+                self.assertFalse(any(row['metadata_payloads'] for row in rows))
+        for fmt, opts, value in [('mhas', (), 'hex'), ('mpegh', (), 'pcm'), ('mpegh', ('--metadata', 'hex'), 'hex')]:
+            self.metadata(CFG + IFRAME, *opts, fmt=fmt, value=value, code=2)
+
+
 if __name__ == '__main__':
-    MhmMovies.tool = sys.argv.pop(1)
+    MhmMovies.tool = MetadataPayloads.tool = sys.argv.pop(1)
     unittest.main()

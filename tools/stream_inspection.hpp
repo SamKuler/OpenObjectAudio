@@ -175,6 +175,25 @@ inline void scene(const MpeghScene& s) {
     std::cout << '}';
 }
 
+inline void metadata(const std::optional<MpeghMetadataResult>& result) {
+    if (!result) return;
+    std::cout << R"(,"metadata_au":)" << result->au << R"(,"metadata_fragments":)";
+    list(result->fragments, [](const auto& part) {
+        std::cout << R"({"type":)" << part.type << R"(,"index":)" << part.index
+                  << R"(,"bit_offset":)" << part.bit_offset << R"(,"bytes":)" << part.bytes
+                  << R"(,"start":)" << part.start << R"(,"end":)" << part.end << '}';
+    });
+    std::cout << R"(,"metadata_payloads":)";
+    list(result->payloads, [](const auto& block) {
+        std::cout << R"({"type":)" << block.type << R"(,"index":)" << block.index
+                  << R"(,"first_au":)" << block.first_au << R"(,"last_au":)" << block.last_au
+                  << R"(,"segments":)" << block.segments << R"(,"hex":")";
+        constexpr char digits[] = "0123456789abcdef";
+        for (const auto byte : block.bytes) std::cout << digits[byte >> 4] << digits[byte & 15];
+        std::cout << R"("})";
+    });
+}
+
 inline void describe(const MpeghEvent& e, bool frame) {
     if (frame) std::cout << R"(,"independent":)" << e.independent;
     if (const auto& t = e.timing)

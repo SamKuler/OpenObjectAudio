@@ -5,7 +5,7 @@
 | 命令 | 适用输入 | 检查内容 |
 | --- | --- | --- |
 | `ooa streams inspect mhas INPUT` | 从已知包边界开始的任意片段 | 包头、声明长度、标签取值和部分控制字段 |
-| `ooa streams inspect mpegh INPUT` | 各音频流带初始配置的连续序列 | 分包检查、解码器配置目录、场景信息、帧与配置及裁剪的关联、预卷索引 |
+| `ooa streams inspect mpegh INPUT` | 各音频流带初始配置的连续序列 | 分包检查、解码器配置目录、场景信息、帧与配置及裁剪的关联、预卷索引。可加 [`--metadata hex`](#oam-与-hoa-原始载荷) 提取扩展载荷 |
 
 包数按传输包统计。配置包、音频帧包与场景信息包分别对应类型 1、2、3。一个访问单元可以同时带主流和多个子流的音频帧包，包数无法直接换算为 PCM 样本数或播放时长。同步包为可选项，包内的同步字节属于当前载荷。[ATSC A/342-3:2026-04 §5.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=12) 与 [Fraunhofer IIS 的 IEC 61937-13 说明](https://github.com/Fraunhofer-IIS/iec61937-13/wiki/Readers-guide-to-IEC61937%E2%80%9313) 分别说明了流封装与访问单元的组成。
 
@@ -96,6 +96,29 @@
 两类位偏移都相对于**当前音频帧包的载荷首位**，可从非字节边界开始。读取时先限制整个扩展的长度，再分别限制配置和前置访问单元。首个前置访问单元须独立，内层禁止递归预卷。LC 及其 Baseline 子集最多带一个前置访问单元。[ISO/IEC 23008-9:2023 §5.3.6、5.4.5、5.10 和 5.34.2.9](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=18)
 
 例如，测试向量中内嵌配置从第 15 位开始，长 9 字节，首个前置访问单元从第 107 位开始，长 2 字节。索引可用于截取前置码流。解码器启动延迟、交叉淡化和可听首样本仍需 PCM 验证。
+
+## OAM 与 HOA 原始载荷
+
+```sh
+ooa streams inspect mpegh program.mhas --metadata hex
+ooa streams inspect mpegh movie.mp4 --coded-stream 1 --metadata hex
+```
+
+`--metadata hex` 按编码顺序提取对象元数据（OAM，扩展类型 5）和高阶 Ambisonics 数据（HOA，类型 7）。支持裸 MHAS、[普通和分片 MP4](mpegh-mp4.md) 的单流 `mha1`、`mhm1` 轨。仅启用该选项时，音频帧的 JSON 行增加以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `metadata_au` | 每路流从 0 连续编号的外层 AU，按裁剪和电影编辑前的顺序计数。跳过 AudioPreRoll 内嵌帧 |
+| `metadata_fragments` | 当前 AU 的非空片段。每项含 `type`、`index`、载荷首位 `bit_offset`、字节数 `bytes` 及起止标志 `start`、`end` |
+| `metadata_payloads` | 当前 AU 收齐的数据块。每项含 `type`、`index`、首末帧号 `first_au`、`last_au`、非空片段数 `segments` 及拼接后的十六进制原始字节 `hex`。本帧无完成项时为空数组 |
+
+`index` 按当前配置中同类型扩展的声明顺序从 0 编号。每路流中的各元素分别拼接。同一路重发配置时，标签和配置字节都相同才能延续未收齐的块。分段标志 `10`、`00`、`01` 分别表示首片、中间片、末片，`11` 或未启用分段表示单片完整块。元素缺席或显式长度为零时，码流[省略起止位](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L2453-L2478)，保留待续片段。
+
+**从文件回读。** 从 `8 × B + bit_offset` 起按高位在前读取 `8 × bytes` 位，可跨字节边界。帧体字节起点 `B` 在裸 MHAS 为 `offset + header_bytes`，在 `mhm1` 为 `packet_file_offset + header_bytes`，在 `mha1` 为 `mp4_offset`。片段只含载荷，排除长度和起止位。见[原文件逐位对照](../../tests/mpegh_mp4.py)。
+
+**定位与失败。** [提取器](../../src/mpegh/stream.cpp)按配置读至最后一个 OAM 或 HOA，跳过前置的 AudioPreRoll 和 FILL。前置声道元素须带 16 位长度。遇到无法跳过的前置扩展、截断、缺少首片、重复起始、未完成时更换标签或配置、输入结束仍缺末片时，命令退出码为 1。保留此前输出的行，省略出错帧的整行。只有收齐的数据块才输出 `hex`。各路的配置、定位记录与待交付载荷合计上限为 64 MiB。
+
+**时序。** [ISO/IEC 23003-3:2020 §6.2.4](https://www.iso.org/standard/76385.html) 要求独立帧中的扩展可独立解码。检查器保留 `independent` 和容器的 `mp4_sync`，即使续片位于下一个 `moof` 的同步样本，也按输入顺序提取。收齐字节仅表示片段边界可追踪。载荷语法、随机接入能力和[对象或声场作用的 PCM 区间](mpegh-main.md#原生读取器)须另行验证。
 
 ## 分块与证据范围
 

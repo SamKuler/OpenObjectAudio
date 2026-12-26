@@ -981,7 +981,30 @@ void compare_mpegh_clock(mp4::AudioClock& clock, const mpegh::Mp4Sample& sample,
         clock = {};
 }
 
-void inspect_mha1(const mpegh::Mp4Track& track, const mpegh::ReadAt& read) {
+using MetadataInspection = std::optional<MpeghMetadataAssembler>;
+
+// Validate before starting the JSON row. MHAS offsets refer to packet
+// headers; a bare mha1 sample starts directly with the frame payload.
+std::optional<MpeghMetadataResult> assemble_metadata(MetadataInspection& inspector, std::uint64_t label,
+                                                    Bytes payload, const MpeghEvent& event, bool frame,
+                                                    std::uint64_t file_offset) {
+    if (!inspector) return {};
+    if (event.config) {
+        const auto error = inspector->configure(label, *event.config, payload);
+        if (!error.empty()) fail(file_offset, error);
+    }
+    if (!frame) return {};
+    auto result = inspector->frame(label, payload, event);
+    if (!result.error.empty()) fail(file_offset, result.error);
+    return result;
+}
+
+void finish_metadata(const MetadataInspection& inspector, std::uint64_t end) {
+    if (!inspector) return;
+    if (const auto error = inspector->finish(); !error.empty()) fail(end, error);
+}
+
+void inspect_mha1(const mpegh::Mp4Track& track, const mpegh::ReadAt& read, MetadataInspection& inspector) {
     const auto& entry = track.entries.front();
     std::vector<std::uint8_t> bytes(entry.raw_config_bytes);
     if (!read(entry.config_file_offset, bytes)) fail(entry.config_file_offset, "cannot read mhaC");
@@ -989,6 +1012,7 @@ void inspect_mha1(const mpegh::Mp4Track& track, const mpegh::ReadAt& read) {
     if (!config.error.empty()) fail(entry.config_file_offset, config.error);
     if (config.config->profile_level != entry.profile_level)
         fail(entry.config_file_offset, "mhaC profile differs from decoder configuration");
+    assemble_metadata(inspector, 0, bytes, config, false, entry.config_file_offset);
     std::uint64_t offset{};
     mp4::AudioClock clock;
     for (const auto& sample : track.samples) {
@@ -998,22 +1022,25 @@ void inspect_mha1(const mpegh::Mp4Track& track, const mpegh::ReadAt& read) {
         if (!frame.error.empty()) fail(sample.offset, frame.error);
         if (sample.sync && (!frame.independent || !frame.preroll))
             fail(sample.offset, "expected independent mha1 sync sample with AudioPreRoll");
+        const auto metadata = assemble_metadata(inspector, 0, bytes, frame, true, sample.offset);
         sample_header(sample, offset, track.timescale);
         std::cout << R"(,"sample_entry":"mha1","config_file_offset":)" << entry.config_file_offset;
         streams::field("mhac_profile_level", entry.profile_level);
         streams::field("mhac_reference_layout", entry.reference_layout);
         if (!offset) streams::describe(config, false);
         streams::describe(frame, true);
+        streams::metadata(metadata);
         compare_mpegh_clock(clock, sample, track.timescale, frame);
         std::cout << R"(,"bytes":)" << sample.size << "}\n";
         offset += sample.size;
     }
 }
 
-void inspect_mpegh_track(const mpegh::Mp4Track& track, const mpegh::ReadAt& read, bool detailed, unsigned) {
+void inspect_mpegh_track(const mpegh::Mp4Track& track, const mpegh::ReadAt& read, bool detailed,
+                         MetadataInspection& inspector) {
     if (track.entries.front().raw_config_bytes) {
         if (!detailed) throw std::runtime_error("mha1 contains bare frames, use inspect mpegh");
-        return inspect_mha1(track, read);
+        return inspect_mha1(track, read, inspector);
     }
     mpegh::SampleReader reader;
     mp4::AudioClock clock;
@@ -1022,13 +1049,17 @@ void inspect_mpegh_track(const mpegh::Mp4Track& track, const mpegh::ReadAt& read
         const auto result = reader.read_sample(sample, read, offset);
         if (result.status != mpegh::Mp4Result::Status::ok) fail(result.error_offset, result.message);
         for (const auto& item : reader.packets) {
+            const auto pos = sample.offset + (item.offset - offset);
+            const auto metadata = assemble_metadata(inspector, item.packet.label, item.packet.payload,
+                                                    item.event, item.packet.type == 2, pos);
             sample_header(sample, item.offset, track.timescale);
-            std::cout << R"(,"packet_file_offset":)" << sample.offset + (item.offset - offset);
+            std::cout << R"(,"packet_file_offset":)" << pos;
             streams::field("mhac_profile_level", track.entries.front().profile_level);
             streams::field("mhac_reference_layout", track.entries.front().reference_layout);
             print_packet(item.packet);
             if (detailed) {
                 streams::describe(item.packet, item.event);
+                streams::metadata(metadata);
                 if (item.packet.type == 2) compare_mpegh_clock(clock, sample, track.timescale, item.event);
             }
             std::cout << R"(,"bytes":)" << item.packet.header_bytes + item.packet.payload.size() << "}\n";
@@ -1058,7 +1089,7 @@ void visit_movie(const char* path, unsigned stream, bool detailed, auto index, a
     throw std::runtime_error("expected a track of the selected audio format");
 }
 
-void inspect(Input& input, std::string_view format) {
+void inspect(Input& input, std::string_view format, MetadataInspection& inspector) {
     DtsUhdProbe uhd;
     MpeghStream mpegh;
     ac4::FrameClock clock;
@@ -1104,9 +1135,12 @@ void inspect(Input& input, std::string_view format) {
                 event = mpegh.push(packet, input.offset);
                 if (!event.error.empty()) fail(input.offset, event.error);
             }
+            const auto metadata = assemble_metadata(inspector, packet.label, packet.payload, event,
+                                                    packet.type == 2, input.offset);
             std::cout << R"({"offset":)" << input.offset;
             print_packet(packet);
             if (format == "mpegh") streams::describe(packet, event);
+            streams::metadata(metadata);
         } else throw std::runtime_error("unknown inspection format");
         std::cout << R"(,"bytes":)" << bytes << "}\n";
         input.advance(bytes);
@@ -1115,6 +1149,7 @@ void inspect(Input& input, std::string_view format) {
         if (const auto error = assembler.finish(); !error.empty()) fail(input.offset, error);
     } else if (format == "mpegh") {
         if (const auto error = mpegh.finish(); !error.empty()) fail(input.offset, error);
+        finish_metadata(inspector, input.offset);
     }
 }
 
@@ -2380,7 +2415,9 @@ bool parse_mix_switches(std::string_view text, Ac4MixOptions& options) {
 constexpr const char* usage =
     "ooa streams inspect dts|dts-uhd INPUT\n"
     "ooa streams inspect dts-uhd-sync INPUT  (scan raw bytes for DTS-UHD sync access units)\n"
-    "ooa streams inspect ac4|ac4-toc|mhas|mpegh INPUT [--coded-stream N]\n"
+    "ooa streams inspect ac4|ac4-toc|mhas INPUT [--coded-stream N]\n"
+    "ooa streams inspect mpegh INPUT [--coded-stream N] [--metadata hex]\n"
+    "    Report OAM and HOA fragments and complete payloads in coded order. Bit offsets start at each frame payload.\n"
 #ifdef OOA_HAVE_AC4_ASF
     "ooa streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
 #ifdef OOA_HAVE_AC4_AJOC
@@ -2608,7 +2645,8 @@ int ooa_streams_main(int argc, char** argv) {
     const bool resync = unpacking && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
     if (resync) --argc; // All remaining options take a value.
     const auto is_option = [](std::string_view arg) {
-        return arg == "--assignment" || arg == "--timeline" || arg == "--downmix-id" || arg == "--downmix-layout" || arg == "--preroll" || arg == "--coded-stream" ||
+        return arg == "--metadata" || arg == "--assignment" || arg == "--timeline" || arg == "--downmix-id" ||
+               arg == "--downmix-layout" || arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--external" || arg == "--external-presentation" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
@@ -2635,7 +2673,16 @@ int ooa_streams_main(int argc, char** argv) {
     const bool ac4_movie = inspecting && (format == "ac4" || format == "ac4-toc");
     const bool mpegh_movie = inspecting && (format == "mhas" || format == "mpegh");
     const bool coded_track = format != "dts-uhd" || packing;
+    bool metadata_hex{};
     for (int i = first_option; i < argc; i += 2) {
+        if (inspecting && format == "mpegh" && !metadata_hex && std::string_view(argv[i]) == "--metadata") {
+            if (std::string_view(argv[i + 1]) != "hex") {
+                std::cerr << "expected --metadata hex\n";
+                return 2;
+            }
+            metadata_hex = true;
+            continue;
+        }
         if (inspecting && format == "dts-uhd-objects" && !presentation &&
             std::string_view(argv[i]) == "--dts-uhd-presentation") {
             if (parse_count(argv[i + 1], presentation) && *presentation < 32) continue;
@@ -2896,6 +2943,8 @@ int ooa_streams_main(int argc, char** argv) {
     std::FILE* output{};
     try {
         std::ostringstream summary;
+        MetadataInspection inspector;
+        if (metadata_hex) inspector.emplace();
         if (!inspecting) {
             output = std::fopen(argv[4], "wbx");
             if (!output) throw std::runtime_error("expected a new writable output file");
@@ -2906,7 +2955,11 @@ int ooa_streams_main(int argc, char** argv) {
             visit_movie(argv[3], *stream, format == "ac4-toc", ac4::read_mp4, &ac4::Mp4Summary::ac4, inspect_ac4_track);
         } else if (mpegh_movie && stream) {
             visit_movie(argv[3], *stream, format == "mpegh", mpegh::read_mp4, &mpegh::Mp4Summary::mpegh,
-                        inspect_mpegh_track);
+                        [&](const auto& track, const auto& read, bool detailed, unsigned) {
+                inspect_mpegh_track(track, read, detailed, inspector);
+                const auto& last = track.samples.back();
+                finish_metadata(inspector, last.offset + last.size);
+            });
 #ifdef OOA_HAVE_MPEGH_FD
         } else if (fd) {
             using Mode = mpegh::FdDecoder::Mode;
@@ -2945,7 +2998,7 @@ int ooa_streams_main(int argc, char** argv) {
             else if (format == "dts-uhd-objects")
                 inspect_uhd_objects(input, source_index.value_or(DtsUhdIndexWidth::automatic), presentation,
                                     new_points.value_or(DtsUhdNewPoints::strict), bed_order.value_or(DtsUhdBedOrder::strict));
-            else inspect(input, format);
+            else inspect(input, format, inspector);
         } else {
             Input input(argv[3], decoding && !ace ? "dts" : format, stream);
             if (extracting) earcons(input, output, summary);

@@ -298,6 +298,50 @@ void invalid_configuration() {
     CHECK(!MpeghStream{}.push({1, 1, 2, short_scene}, 0).error.empty());
 }
 
+void metadata_lifetime() {
+    // Two extensions before three CPEs. OAM and HOA have default
+    // lengths 1 and 2. The frame prefixes stop before the core audio.
+    constexpr std::uint8_t cfg[]{
+        0x0c, 0x19, 0x00, 0x82, 0x42, 0xc6, 0x8d, 0x46, 0x01, 0xc8, 0xdd,
+        0x60, 0x32, 0x2b, 0x30, 0x89, 0x80, 0x04, 0x01, 0x00, 0x40, 0x00,
+    };
+    constexpr std::uint8_t head[]{0xf7, 0x97, 0x3f, 0x48, 0x00};
+    constexpr std::uint8_t tail[]{0x68, 0xce, 0x84, 0xa4, 0x00};
+    constexpr std::uint8_t whole[]{0xff, 0xf0};
+    const auto config = inspect_mpegh_config(cfg);
+    CHECK(config.config.has_value());
+    MpeghMetadataAssembler reader;
+    const auto frame = [&](Bytes data) {
+        return reader.frame(0, data, inspect_mpegh_frame(data, *config.config));
+    };
+
+    auto header = std::to_array(cfg);
+    auto bytes = std::to_array(head);
+    CHECK(reader.configure(0, *config.config, header).empty());
+    const auto first = frame(bytes);
+    CHECK(first.error.empty() && first.fragments.size() == 2 && first.payloads.empty());
+    header.fill(0);
+    bytes.fill(0);
+    CHECK(reader.configure(0, *config.config, cfg).empty());
+    // The last bit of HOA is missing. Retrying the AU must still find
+    // both open blocks, without a duplicate OAM suffix or a clock jump.
+    const auto bad = frame(Bytes(tail).first(4));
+    CHECK(!bad.error.empty() && bad.payloads.empty());
+    const auto done = frame(tail);
+    CHECK(done.error.empty() && done.au == 1 && done.payloads.size() == 2 && reader.finish().empty());
+
+    CHECK(frame(head).error.empty() && !reader.finish().empty());
+    reader.reset();
+    CHECK(reader.finish().empty() && !frame(tail).error.empty());
+    CHECK(reader.configure(0, *config.config, cfg).empty());
+    CHECK(!frame(tail).error.empty());
+    const auto fresh = frame(whole);
+    CHECK(fresh.error.empty() && fresh.au == 0 && fresh.payloads.size() == 1);
+    CHECK(fresh.payloads[0].bytes == std::vector<std::uint8_t>{0xfe});
+    CHECK(done.payloads[0].type == 5 && done.payloads[0].bytes == std::vector<std::uint8_t>({0xf2, 0x19}));
+    CHECK(done.payloads[1].type == 7 && done.payloads[1].bytes == std::vector<std::uint8_t>({0x7e, 0x90, 0x09, 0x48}));
+}
+
 void associations() {
     MpeghStream stream;
     const auto push = [&](std::initializer_list<std::uint8_t> bytes, std::uint64_t offset) {
@@ -482,6 +526,7 @@ int main() try {
     signal_groups();
     loudspeakers();
     invalid_configuration();
+    metadata_lifetime();
     associations();
     scene_errors();
     switch_constraints();
