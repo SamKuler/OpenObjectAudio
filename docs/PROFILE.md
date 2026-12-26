@@ -103,7 +103,7 @@
 | 错误诊断 | C 接口验证合成输入的状态、阶段和故障位置，见[排除项与诊断](#排除项与诊断)。访问单元、EMDF、OAMD 与 JOC 四个解析入口在 Linux x64 上以 libFuzzer 与 ASan/UBSan 各运行 300 秒，无失败。各平台 CTest 重放种子与保存的回归输入，见[解析 fuzz](VALIDATION.md#解析-fuzz) | 满足 | fuzz 为手动触发的限时运行。组合错误的诊断顺序仍需更多编码链的语料 |
 | 可复现安装包 | `tools/build_sdk.py` 从固定材料在 Linux、macOS 与 Windows 的完整 SDK 工作流中构建、测试并验证迁移后的安装消费，重跑时复用全部依赖；`package` 把发布的 SDK 打成带源码提交、ABI、依赖许可与逐文件摘要的归档，两次打包字节相同，`verify-package` 在新目录中消费通过。见[联合 CI](VALIDATION.md#abi-14-admiamfoar-联合-ci) 与[SDK 候选包](VALIDATION.md#sdk-候选包) | 满足 | 包未发布；第三方组件与 ETSI 表的再分发条款尚未核对；Release 工作流要求[构建路径检查](SDK_BUILD.md#构建路径)通过 |
 | 支持平台清单 | Linux x64、macOS arm64 与 Windows x64 的完整 SDK 工作流，Linux 另有 ASan/UBSan；清单与各平台的编译器见[支持平台](#支持平台) | 满足 | Linux arm64 只在默认核心中持续验证 |
-| 稳定 C ABI | ABI 1.104 处于开发预览。旧宿主、输入边界、生命周期等 11 项已[逐项核对](ABI_ACCEPTANCE.md) | 未满足 | 流与渲染组合的语义查询定型、其他后端异常映射、同一候选版本的跨平台换库和实际宿主验证、正式冻结与稳定承诺 |
+| 稳定 C ABI | ABI 1.105 处于开发预览。旧宿主、输入边界、生命周期等 11 项已[逐项核对](ABI_ACCEPTANCE.md) | 未满足 | 流与渲染组合的语义查询定型、其他后端异常映射、同一候选版本的跨平台换库和实际宿主验证、正式冻结与稳定承诺 |
 
 ## 支持平台
 

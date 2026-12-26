@@ -386,7 +386,7 @@ ABI 1.83 的 `OOA_CAP_MPEGH_FD_PREDICTION` 覆盖共窗声道对的 `ms_mask_pre
 
 频域预测（FDP）按谐波栅格，用同一声道前两帧的整数重构预测相依长窗的低频谱线。它是逐声道工具，作用在传输域，与[预测立体声](#预测立体声)和 HOA 的[全带空间预测](#全带空间预测)互不相关。
 
-**构建。** 预测抽头 `fdp_s1`、`fdp_s2` 各 129 项，是标准数据表，保存在源码树外。确认使用条件后，按[系数表说明](../../third_party/mpegh-fdp/README.md)保存固定版 libmpegh 的 `ia_core_coder_rom.c`，直接配置 CMake 时指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。默认构建中，普通声道读到 `fdp_data_present=1` 即返回 `unsupported MPEG-H FDP`，包括窄带帧。常规 `build_sdk.py` 清空此选项。当前未分配能力编号。
+**构建。** 预测抽头 `fdp_s1`、`fdp_s2` 各 129 项，是标准数据表，保存在源码树外。确认使用条件后，按[系数表说明](../../third_party/mpegh-fdp/README.md)保存固定版 libmpegh 的 `ia_core_coder_rom.c`，直接配置 CMake 时指定 `-DOOA_MPEGH_FDP=/path/to/ia_core_coder_rom.c`。默认构建中，普通声道读到 `fdp_data_present=1` 即返回 `unsupported MPEG-H FDP`，包括窄带帧。ABI 1.105 起，以零标志查询 `OOA_CAP_MPEGH_FD_FDP` 确认系数表已编入，Python 与 `ooa capabilities` 对应 `mpegh_fd_fdp`。常规 `build_sdk.py` 清空此选项，打包工具拒绝报告该能力的库。
 
 **位流。** 相依 AU 中，非八短窗的每个 FD 声道在 LTPF 位后读 `fdp_data_present`，为 1 时再读 8 位 `fdp_spacing_index`，随后才是混叠对称位。独立 AU 和八短窗不含这两个字段。专用 LFE 置位时返回 `OOA_CORRUPT`，与 [Fraunhofer 解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/channel.cpp#L679-L691)一致。
 

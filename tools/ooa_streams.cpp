@@ -2327,6 +2327,9 @@ constexpr const char* usage =
     "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout 2] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
+#ifdef OOA_HAVE_MPEGH_FDP
+    "    Frequency-domain prediction enabled (local tables).\n"
+#endif
 #ifdef OOA_HAVE_MPEGH_HOA_CODEBOOK
     "    HOA vector codebooks enabled (NbitsQ=4).\n"
 #endif

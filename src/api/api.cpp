@@ -144,6 +144,9 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_MPEGH_FD_HOA_DIRECTIONS:
     case OOA_CAP_MPEGH_FD_HOA_SPATIAL_PREDICTION:
 #endif
+#ifdef OOA_HAVE_MPEGH_FDP
+    case OOA_CAP_MPEGH_FD_FDP:
+#endif
     case OOA_CAP_MPEGH_FD_PREDICTION:
     case OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS:
     case OOA_CAP_MPEGH_FD_MAE:
@@ -222,7 +225,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_TRUEHD_SEGMENTS)
+        if (q.feature > OOA_CAP_MPEGH_FD_FDP)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

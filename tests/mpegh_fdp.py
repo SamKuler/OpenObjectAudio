@@ -42,6 +42,15 @@ SIGNALS = {'OBJECTS': (oam.config(sequence='SSS', step=N), dict(objects=True)),
            'OBJECTS_BED': (oam.config(bed_cicp=1, step=N), dict(objects=True))}
 
 
+class Capability(unittest.TestCase):
+    def test_reports_the_local_tables(self):
+        # The query follows OOA_MPEGH_FDP, the option that passes --rom here.
+        features = library.capabilities()
+        self.assertIs(library.feature_support('mpegh_fd_fdp'), bool(ROM) if library.abi >= (1, 105) else None)
+        self.assertIs(features['mpegh_fd_fdp'], library.abi >= (1, 105) and bool(ROM))
+        self.assertTrue(features['mpegh_fd'])
+
+
 class Availability(unittest.TestCase):
     def test_flagged_dependent_long_window(self):
         # The disabled decoder stops at fdp_data_present even when the
@@ -352,5 +361,5 @@ if __name__ == '__main__':
     import ooa
     library = ooa.Library(args.library)
     TOOL, ROM = args.tool, args.rom
-    suites = ['Prediction', 'Signals'] + (['Files'] if TOOL else []) if ROM else ['Availability']
+    suites = ['Capability'] + (['Prediction', 'Signals'] + (['Files'] if TOOL else []) if ROM else ['Availability'])
     unittest.main(argv=sys.argv[:1], defaultTest=suites)

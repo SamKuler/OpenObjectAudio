@@ -322,6 +322,13 @@ class FileConsumerTests(unittest.TestCase):
         self.assertIs(caps["dts_uhd_seek"], seek and caps["features"]["scene_render"])
         self.assertIs(caps["dts_uhd_binaural_seek"], seek and caps["features"]["scene_binaural"])
 
+    def test_mpegh_fdp_capability(self):
+        # The JSON report and the C query agree with the OOA_MPEGH_FDP build option.
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        self.assertIs(caps["features"]["mpegh_fd_fdp"], caps["abi_minor"] >= 105 and args.mpegh_fdp)
+        if args.mpegh_fdp:
+            self.assertTrue(caps["features"]["mpegh_fd"])
+
     def test_truehd_capabilities(self):
         caps = json.loads(self.run_cli("capabilities").stdout)
         features = caps["features"]
@@ -3986,6 +3993,7 @@ if __name__ == "__main__":
     parser.add_argument("--dts-uhd", action="store_true", help="expect DTS-UHD XLL objects in ABI 1.8+")
     parser.add_argument("--dts-fixture", type=Path, help="ooa_dts_host_fixture for mixed IAMF and DTS-UHD tracks")
     parser.add_argument("--iamf-aac", action="store_true")
+    parser.add_argument("--mpegh-fdp", action="store_true", help="expect local MPEG-H FDP tables in ABI 1.105+")
     parser.add_argument("--adm-fixture", type=Path, help="ooa_adm_c_api_fixture, which writes the ADM test files")
     args = parser.parse_args()
     cli, fixture, adm_fixture = args.cli, args.fixture, args.adm_fixture

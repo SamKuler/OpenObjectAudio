@@ -154,7 +154,7 @@ def check_table_pin(root: Path, metadata: dict, component: str, directory: str) 
 
 def check_mpegh_fd(root: Path, metadata: dict) -> None:
     for feature in ("mpegh_fd_hoa_directions", "mpegh_fd_hoa_huffman", "mpegh_fd_hoa_codebook",
-                    "mpegh_fd_hoa_spatial_prediction"):
+                    "mpegh_fd_hoa_spatial_prediction", "mpegh_fd_fdp"):
         if feature in metadata["features"]:
             raise BuildError(f"{feature} uses local-only tables and cannot be packaged")
     enabled = "mpegh_fd" in metadata["features"]

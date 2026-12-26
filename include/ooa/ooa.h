@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 104u
+#define OOA_ABI_MINOR 105u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -277,7 +277,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
           OOA_UNSUPPORTED (before 1.103): rely on one substream per group.
           No new flag; an LFE still needs OOA_CAP_AC4_DIRECT_LFE. */
        OOA_CAP_AC4_DIRECT_SUBSTREAMS,
-       OOA_CAP_TRUEHD_SEGMENTS }; /* ABI 1.104, zero flags, independent of rendering. */
+       OOA_CAP_TRUEHD_SEGMENTS, /* ABI 1.104, zero flags, independent of rendering. */
+       /* ABI 1.105. Optional local tables for frequency-domain prediction. */
+       OOA_CAP_MPEGH_FD_FDP };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -2009,6 +2011,10 @@ typedef struct {
    transitions back to common windows with distinct previous slopes.
    OOA_CAP_MPEGH_FD_PREDICTION (1.83) covers bitstream-selected stereo
    prediction in channel pairs. Query with zero flags.
+   OOA_CAP_MPEGH_FD_FDP (1.105) reports a build with the local FDP
+   tables. Dependent long windows with fdp_data_present then decode in
+   every mode. Without it they fail with OOA_UNSUPPORTED. Query with zero
+   flags. Libraries before 1.105 do not report this.
    ABI 1.70. Query OOA_CAP_MPEGH_FD_BED with zero flags. Set
    OOA_MPEGH_FD_BED on creation for one CICP loudspeaker group with
    SCE, CPE and LFE elements. The default remains a single stereo pair.
