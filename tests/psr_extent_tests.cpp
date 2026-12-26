@@ -194,6 +194,12 @@ void longitude_motion() {
     Layout layout = surround_7_1_4;
     move(layout, 0, true, 354, 354);
     move(layout, 43, true, 354, 354);
+    // A cap collapses at the pole. Returning to a nearby latitude must
+    // recover the weighted half-turn, including after a scratch reset.
+    for (double el : {std::nextafter(90., 0.), 90., 43., std::nextafter(90., 0.)})
+        move(layout, el, true, 354, 354);
+    scratch = {};
+    move(layout, 43, true, 354, 354);
     move(layout, 43, true, 342, 354);
     move(layout, 43, true, 342, 72);
     move(layout, 43, false, 342, 72);
@@ -441,9 +447,14 @@ void grouped_motion(Layout layout) {
     for (double width : {330., std::nextafter(330., 360.), 343.125, 360.})
         for (double height : {360., 339.25, std::nextafter(330., 360.), 330.})
             compare(Pair{13., 13.125}, Pair{-17., -16.875}, width, height);
+    // Reorder two latitudes across a jump. Then change only the second
+    // lane so a partial hit must recompute both sums from zero.
+    compare(Pair{13., 13.125}, Pair{24., 24.5}, 354, 354);
+    compare(Pair{-154., -154.125}, Pair{24.5, 24.}, 354, 354);
+    compare(Pair{-155., -155.125}, Pair{24.5, 25.}, 354, 354);
 #ifdef OOA_PSR_QUAD
     // The first two centres stay level while the remaining centres
-    // cross the equator. Only a common latitude can reuse a half-grid.
+    // cross the equator. Each lane needs its own latitude's sum.
     const Quad wrap{179.9, 179.95, -180., -179.95};
     compare(wrap, Quad{}, 354, 354);
     compare(wrap, Quad{0., 0., .25, -.25}, 354, 354);
@@ -504,11 +515,12 @@ void virtual_sides(PsrLayout layout, const auto& equator, const auto& hull, cons
         actual.add(layout, p, 1.);
         check("mixed direct and virtual paths", actual.power, expected);
 
-        // Keep the horizontal projection inside one arc while crossing
-        // the rim of the virtual ring in both directions. Its two basis
-        // coefficients sum to one, so the polar face starts at z = 1.
+        // Keep the same arc while the virtual terms disappear near
+        // the equator and the direct terms disappear near the rim.
+        // The two basis coefficients sum to one, so the rim is at z = 1.
         RayHint hint{};
-        for (double z : {.25, 1. - 2 * epsilon, 1., 1. + 2 * epsilon, 1.5, 1., .75}) {
+        for (double z : {.25, 0., epsilon, 2 * interior, .375, .625, 1. - 2 * interior,
+                         1. - 2 * epsilon, 1. - epsilon, 1., 1. + 2 * epsilon, 1.5, 1., .75}) {
             const Vector ray{p.x, p.y, z};
             if (hull.pan(ray, folds, &hint) != hull.pan(ray, folds))
                 throw std::runtime_error("virtual arc history changed the polar transition");

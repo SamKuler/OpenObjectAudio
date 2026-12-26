@@ -579,8 +579,25 @@ struct ExtentScratch {
         bool arc_cap;
         bool operator==(const Key&) const = default;
     };
-    Key key{};
-    Accumulator half;
+    // The four lanes can follow distinct latitudes. Keep their exact
+    // partial sums available to subsequent groups and scalar tails.
+    struct HalfGrid {
+        Key key;
+        Accumulator sum;
+    };
+    std::array<HalfGrid, 4> halves{};
+    unsigned next_half{};
+
+    const Accumulator* find_half(const Key& key) const noexcept {
+        for (const auto& half : halves)
+            if (half.key == key) return &half.sum;
+        return nullptr;
+    }
+
+    void remember_half(const Key& key, const Accumulator& sum) noexcept {
+        halves[next_half] = {key, sum};
+        next_half = (next_half + 1) % halves.size();
+    }
 
     // One moving turn and half a reflected turn. At each longitude use
     // either two cap grids or two full latitude sweeps.
@@ -725,23 +742,30 @@ inline auto lane_power(T az, T el, bool arc_cap, PointSpread spread, ExtentScrat
     Sum sum, half;
     const double aperture = arc_cap ? spread.second : 0.;
     const double full = std::max(0., (aperture - 300) / 60);
-    // All lanes see the same fixed longitudes at constant latitude.
-    // Share that half-grid with the scalar path, including at block ends.
-    bool shared = spread.first > 330;
-    for (unsigned i = 1; i < lanes<T>; ++i) shared &= el[0] == el[i];
-    const ExtentScratch::Key key{Sum::layout, el[0], spread.first, spread.second, arc_cap};
-    const bool reuse = shared && scratch.key == key;
+    const auto key = [&](unsigned i) {
+        return ExtentScratch::Key{Sum::layout, el[i], spread.first, spread.second, arc_cap};
+    };
+    // The sweep visits all lanes together. A single miss requires a
+    // complete half-turn, so defer loading saved powers until all hit.
+    std::array<const Accumulator*, lanes<T>> saved{};
+    bool reuse = spread.first > 330;
+    for (unsigned i = 0; reuse && i < lanes<T>; ++i) {
+        saved[i] = scratch.find_half(key(i));
+        reuse = saved[i] != nullptr;
+    }
     auto hints = scratch.resume(az[0], el[0]);
     sweep_grid(Sum::layout, az, el, spread, aperture, full, hints, reuse, sum, half,
                [](auto& dest) {
                    return [&dest](Ray<T> p, T w, RayHint* cursor) { dest.add(p, w, cursor); };
                });
     if (reuse) {
-        for (unsigned k = 0; k < half.power.size(); ++k) half.power[k] = broadcast<T>(scratch.half.power[k]);
-        half.total = broadcast<T>(scratch.half.total);
-    } else if (shared) {
-        scratch.key = key;
-        scratch.half = half.lane(0);
+        for (unsigned i = 0; i < lanes<T>; ++i) {
+            for (unsigned k = 0; k < half.power.size(); ++k) half.power[k][i] = saved[i]->power[k];
+            half.total[i] = saved[i]->total;
+        }
+    } else if (spread.first > 330) {
+        for (unsigned i = 0; i < lanes<T>; ++i)
+            if (!scratch.find_half(key(i))) scratch.remember_half(key(i), half.lane(i));
     }
     finish(Sum::layout, sum, half, full, &scratch);
     std::array<Accumulator, lanes<T>> out;
@@ -763,12 +787,12 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
     }
     if (full < 1) {
         const ExtentScratch::Key key{layout, el, spread.first, spread.second, arc_cap};
-        const bool reuse = scratch && spread.first > 330 && scratch->key == key;
+        const auto* saved = scratch && spread.first > 330 ? scratch->find_half(key) : nullptr;
         auto hint = scratch ? scratch->resume(az, el) : GridStart{};
         // A specialized sweep only selects the hemisphere inside the ray loop.
         // Keep dense dispatch on targets where contraction changes rounding.
         const auto sweep = [&](auto target) {
-            sweep_grid(target, az, el, spread, aperture, full, hint, reuse, sum, half,
+            sweep_grid(target, az, el, spread, aperture, full, hint, saved != nullptr, sum, half,
                        [target](auto& dest) {
                            return [&dest, target](Vector p, double w, RayHint* cursor) { dest.add(target, p, w, cursor); };
                        });
@@ -779,11 +803,8 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         else if (*layout == surround_5_1_4) sweep(std::integral_constant<PsrLayout, surround_5_1_4>{});
         else if (*layout == surround_7_1_4) sweep(std::integral_constant<PsrLayout, surround_7_1_4>{});
         else sweep(std::integral_constant<PsrLayout, surround_7_1>{});
-        if (reuse) half = scratch->half;
-        else if (scratch && half.total > 0) {
-            scratch->key = key;
-            scratch->half = half;
-        }
+        if (saved) half = *saved;
+        else if (scratch && half.total > 0) scratch->remember_half(key, half);
     }
     finish(layout, sum, half, full, scratch);
     return sum;

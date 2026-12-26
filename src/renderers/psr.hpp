@@ -170,7 +170,7 @@ struct VirtualHull {
 #endif
     }
 
-    template<class T>
+    template<bool Strict = false, class T>
     OOA_PSR_INLINE auto side(const Folds& folds, const Arc& arc, T z, T l, T r) const noexcept {
         std::array<T, N> gains{};
         const auto i = arc.i, j = arc.j;
@@ -180,10 +180,10 @@ struct VirtualHull {
         // adding folded and direct amplitudes.
         const T u = .5 * (positive(z - r) + minimum(l, z));
         const T v = z - u;
-        // The vector caller tests all four edge distances together.
-        // The scalar path applies the cutoffs even on the boundary.
+        // The vector caller and strict scalar path check all four margins.
+        // The ordered search still clips each contribution at the boundary.
         const auto clip = [](T value, double cutoff) {
-            if constexpr (std::is_same_v<T, double>) return value > cutoff ? value : 0.;
+            if constexpr (std::is_same_v<T, double> && !Strict) return value > cutoff ? value : 0.;
             else return value;
         };
         const T left_direct = clip(l - u, epsilon);
@@ -233,6 +233,9 @@ struct VirtualHull {
                 // are strictly positive. The same sector as for grouped
                 // rays contains every diagonal with a positive projection.
                 if (p.z - (a + b) > interior) return pole(p, folds, sectors[hint->first]);
+                // Averaging both splits bounds u, v, a-u and b-v below
+                // by half of min(a, b, z, a+b-z), clear of both cutoffs.
+                if (p.z > interior && a + b - p.z > interior) return side<true>(folds, arc, p.z, a, b);
 #endif
                 if (p.z > a + b + epsilon) return pole(p, folds, diagonals);
                 return side(folds, arc, p.z, a, b);
