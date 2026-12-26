@@ -32,6 +32,18 @@ class Motion {
         bool arc;
         bool operator==(const Key&) const = default;
 
+        // For full cap rings the polar grid turns in opposite directions
+        // across the equator. Keep each vector group on one side.
+        bool crosses(const Key& other) const noexcept {
+            return arc && height >= ring_degrees && (elevation < 0) != (other.elevation < 0);
+        }
+
+        bool nearby(const Key& other) const noexcept {
+            if (crosses(other)) return false;
+            const auto turn = std::remainder(other.azimuth - azimuth, 360.);
+            return std::abs(turn) + std::abs(elevation - other.elevation) <= cell_degrees / 8.;
+        }
+
         bool wide() const noexcept {
             const double rows = arc ? height * bearings.size() / ring_degrees : height / cell_degrees;
             return width * rows >= 512 * cell_degrees;
@@ -81,18 +93,11 @@ class Motion {
             const PointRadius radial{0, 0, key.radius, key.radius_aux};
 #ifdef OOA_PSR_PAIRED
             if (key.height > 0 && key.height < 360 && std::abs(key.elevation) < 90) {
-                // The rotated cap grid turns in opposite directions across
-                // the equator. Keep full rings on one side per SIMD group.
-                const auto crosses = [&](const Key& other) {
-                    return key.arc && key.height >= ring_degrees && (key.elevation < 0) != (other.elevation < 0);
-                };
                 // Take consecutive neighbours on a continuous path, or
                 // skip a single interleaved sample to form a pair.
                 const auto eligible = [&](const Key& other) {
-                    if (std::abs(other.elevation) == 90 || other == key || crosses(other)) return false;
-                    const auto turn = std::remainder(other.azimuth - key.azimuth, 360.);
-                    return std::abs(turn) + std::abs(key.elevation - other.elevation) <= cell_degrees / 8. &&
-                           !find(other);
+                    if (std::abs(other.elevation) == 90 || other == key) return false;
+                    return key.nearby(other) && !find(other);
                 };
                 const auto solve = [&]<class T>(T, const auto&... neighbours) -> const PsrExtentPower& {
                     T az{key.azimuth, neighbours.azimuth...};
@@ -117,7 +122,7 @@ class Motion {
                         const auto third = lookahead(2);
                         if (third && eligible(*third) && *third != *other) {
                             const auto fourth = lookahead(3);
-                            if (!fourth || crosses(*fourth)) return solve(Quad{}, *other, *third);
+                            if (!fourth || key.crosses(*fourth)) return solve(Quad{}, *other, *third);
                             if (eligible(*fourth) && *fourth != *third && *fourth != *other)
                                 return solve(Quad{}, *other, *third, *fourth);
                         }
@@ -193,6 +198,25 @@ class Motion {
 #endif
         }
 
+#ifdef OOA_PSR_QUAD
+        // For interleaved motion, partition two adjacent quads by direction
+        // when both clusters fit. Entries stay at their original sample.
+        static void regroup(std::span<Entry*, 8> pair) noexcept {
+            std::array<Entry*, 8> grouped;
+            unsigned a = 0, b = 4;
+            for (auto* entry : pair) {
+                if (pair.front()->key.nearby(entry->key)) {
+                    if (a == 4) return;
+                    grouped[a++] = entry;
+                } else {
+                    if (b == 8 || (b > 4 && !grouped[4]->key.nearby(entry->key))) return;
+                    grouped[b++] = entry;
+                }
+            }
+            std::copy(grouped.begin(), grouped.end(), pair.begin());
+        }
+#endif
+
         void integrate(std::optional<PsrLayout> layout, std::int64_t begin, unsigned frames, unsigned tracks) noexcept {
             auto& path = paths[next];
             path.begin = begin;
@@ -207,15 +231,26 @@ class Motion {
             const auto per_track = (frames + group_size - 1) / group_size;
             const auto groups = per_track * tracks;
             const auto boundary = [&](std::size_t i) { return groups * i / slices; };
+#ifdef OOA_PSR_QUAD
+            std::array<Entry*, capacity> order;
+            for (unsigned j = 0; j < path.count; ++j) order[j] = path.entries + j;
+            for (unsigned t = 0; t < tracks; ++t) {
+                auto track = std::span(order).subspan(t * frames, frames);
+                for (; track.size() >= 8; track = track.subspan(8)) regroup(track.first<8>());
+            }
+            const auto at = [&](std::size_t j) -> Entry& { return *order[j]; };
+#else
+            const auto at = [&](std::size_t j) -> Entry& { return path.entries[j]; };
+#endif
             const auto solve = [&](Cache& cache, std::size_t group) {
                 const auto base = (group / per_track) * frames;
                 const auto first = base + (group % per_track) * group_size;
                 const auto end = std::min(first + group_size, base + frames);
                 for (auto j = first; j < end; ++j) {
-                    auto& entry = path.entries[j];
+                    auto& entry = at(j);
                     const auto* hit = cache.find(entry.key);
                     entry.power = hit ? *hit : cache.compute(layout, entry.key, [&](unsigned distance) -> const Key* {
-                        return j + distance < end ? &path.entries[j + distance].key : nullptr;
+                        return j + distance < end ? &at(j + distance).key : nullptr;
                     });
                 }
             };

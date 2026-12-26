@@ -168,6 +168,10 @@ def verify(lib):
             # Seek across the small-block dispatch boundary on independent paths.
             size = 17 if case in psr.MULTI else 15
             compare(layout, case, 255, 255, ((1, 0), (size, 3 * size)))
+    # Interleaved trajectories stay close enough for two distinct quads
+    # per eight samples. Odd block sizes change grouping, tails and phase.
+    for case in ("alternating", "paired"):
+        compare("7.1.4", case, 2040, 1, ((17, 0), (255, 255)))
     # Exercise partial groups of one, two and three on each path. Compare
     # both the full run and a restart against one-sample serial processing.
     for case in ("wide-arc-cap", "three-different"):
