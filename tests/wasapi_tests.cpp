@@ -123,6 +123,11 @@ struct Endpoint {
         received.insert(received.end(), packet.begin(), packet.end());
         return 0;
     }
+    int cancel_prefill(unsigned count) {
+        CHECK(count == frames && acquired && !active && received.empty());
+        acquired = false;
+        return release_error;
+    }
     int start() {
         CHECK(!active && received == packet && !acquired);
         ++starts;
@@ -437,6 +442,48 @@ void negotiation_and_restart() {
     CHECK(status.state == State::running && !status.hresult && !status.clock_position);
     CHECK(device.opens == 2 && device.id == L"new route" && device.starts == 2);
     CHECK(session.stop().state == State::stopped && device.stops == 2);
+}
+
+void first_buffer_loss() {
+    // Lose the endpoint before its first writable buffer. Retry the same
+    // programme on a replacement without resetting the transport clock.
+    for (bool resume : {false, true}) {
+        for (unsigned frames : {256u, 1024u}) { // Inside one period or spanning two.
+            Source source(OOA_TRANSPORT_DTS_CORE);
+            if (resume) source.push(dts_fixture::core(384, true));
+            source.push(dts_fixture::core());
+            source.push(dts_fixture::core(384, false, 16, 13, false, {32, 0}));
+            source.finish();
+            Endpoint device;
+            Session session(device);
+            if (resume) {
+                CHECK(session.start(L"5.1", source.queue, {48000, 0x60f}).state == State::running);
+                CHECK(session.pump(1000).state == State::discontinuity);
+            }
+            const auto run = [&](const wchar_t* id) {
+                return resume ? session.resume_programme(id, source.queue, stereo)
+                              : session.start(id, source.queue, stereo);
+            };
+            const auto origin = resume ? 512u : 0u;
+            device.frames = frames;
+            for (const auto fault : {Endpoint::disconnected, Endpoint::buffer_error}) {
+                device.get_error = fault;
+                const auto lost = run(L"lost");
+                CHECK(lost.state == Endpoint::failure(fault) && lost.hresult == fault);
+                CHECK(!lost.submitted_frames && device.received.empty());
+                ooa_transport_period head{};
+                CHECK(source.api.peek_output(source.queue, &head) == OOA_TRANSPORT_OK);
+                CHECK(head.first_carrier_frame == origin);
+            }
+            device.get_error = 0;
+            device.frames = 512;
+            auto status = run(L"replacement");
+            while (status.state == State::running) status = session.pump(1000);
+            CHECK(status.state == State::drained && status.submitted_frames == 1536);
+            CHECK(std::equal(device.received.begin(), device.received.end(),
+                             source.wire.begin() + 4 * origin, source.wire.end()));
+        }
+    }
 }
 
 void programme_switch() {
@@ -1127,6 +1174,7 @@ int main() {
     probe_formats();
     truehd_subformats();
     negotiation_and_restart();
+    first_buffer_loss();
     programme_switch();
     programme_chain();
     programme_length();

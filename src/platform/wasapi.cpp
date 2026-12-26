@@ -82,6 +82,11 @@ public:
     }
 
     HRESULT release_buffer(UINT32 frames) noexcept { return render_->ReleaseBuffer(frames, 0); }
+    // Exclusive event mode requires a full release even on prefill failure.
+    // Close this client before Start so the abandoned packet cannot play.
+    HRESULT cancel_prefill(UINT32 frames) noexcept {
+        return render_->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
+    }
     HRESULT start() noexcept { return client_->Start(); }
 
     HRESULT wait(DWORD timeout_ms) noexcept {

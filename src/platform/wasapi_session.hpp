@@ -110,20 +110,24 @@ class Session {
         return State::running;
     }
 
+    std::int32_t release_packet(std::uint8_t* buffer) noexcept {
+        std::memcpy(buffer, packet_.get(), bytes_);
+        const auto hr = device_.release_buffer(status_.buffer_frames);
+        if (!hr) status_.submitted_frames += status_.buffer_frames;
+        return hr;
+    }
+
     std::int32_t submit() noexcept {
         std::uint8_t* buffer{};
         if (auto hr = device_.get_buffer(status_.buffer_frames, buffer)) {
             // An exclusive client can receive a notification with no
             // writable packet. Retain this packet for the next event.
-            if (hr != Endpoint::buffer_error || retry_ || status_.state != State::running) return hr;
+            if (hr != Endpoint::buffer_error || retry_) return hr;
             retry_ = true;
             return 0;
         }
         retry_ = false;
-        std::memcpy(buffer, packet_.get(), bytes_);
-        const auto hr = device_.release_buffer(status_.buffer_frames);
-        if (!hr) status_.submitted_frames += status_.buffer_frames;
-        return hr;
+        return release_packet(buffer);
     }
 
     bool sample_clock(typename Clock::time_point pump_start, std::chrono::milliseconds timeout) noexcept {
@@ -269,16 +273,21 @@ private:
         read_ = api.read_output;
         if (auto error = device_.connect(status_.clock_frequency)) return failed(error);
         if (!status_.clock_frequency) return close(State::unavailable);
+        // A new endpoint can disappear after negotiation. Keep both the
+        // queue and any programme boundary intact until it grants a buffer.
+        std::uint8_t* first_buffer{};
+        if (auto error = device_.get_buffer(status_.buffer_frames, first_buffer)) return failed(error);
         boundary_ = {};
-        if (auto state = prepare(); state != State::running) return close(state);
-        if (resume) {
+        auto state = prepare();
+        if (state == State::running && resume) {
             // Confirm the retained head before submitting any bytes to the new endpoint.
             const std::span<const std::uint8_t> packet(packet_.get(), bytes_);
             if (iec::word(packet, 0) != 0xf872 || iec::word(packet, 2) != 0x4e1f ||
                 iec::word(packet, 4) != first.pc || iec::word(packet, 6) != first.pd)
-                return close(State::invalid_source);
+                state = State::invalid_source;
         }
-        if (auto error = submit()) return failed(error);
+        if (state != State::running) return close(state, device_.cancel_prefill(status_.buffer_frames));
+        if (auto error = release_packet(first_buffer)) return failed(error);
         if (auto error = device_.start()) return failed(error);
         status_.state = State::running;
         last_progress_ = Clock::now();
