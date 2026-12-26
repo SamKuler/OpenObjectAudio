@@ -54,12 +54,41 @@ def controlled(scene):
     return replace(scene, elements=(a, b, c, d))
 
 
+def paused(scene):
+    """Stagger four short excursions around a block of gain-only updates."""
+    begin, n = scene.start_sample, scene.sample_count
+    updates = []
+    for i, path in enumerate(scene.updates):
+        x, y, z = path.first.position
+        held = replace(path.first, gain=.75)
+        # The start and end positions agree even when an interior update moves.
+        peak = replace(held, position=(x + (.002 if begin != n else 0.), y, z), gain=.4)
+        rise, turn, fall = begin + 3 + i * 4, begin + n // 3, begin + 2 * n // 3 + i
+        updates.append(replace(path, begin_sample=begin, end_sample=rise, last=held))
+        updates.append(replace(path, activation="update", begin_sample=rise, end_sample=turn,
+                               first=held, last=peak))
+        updates.append(replace(path, activation="update", begin_sample=turn, end_sample=fall,
+                               first=peak, last=path.first))
+    return replace(scene, updates=tuple(updates),
+                   elements=tuple(replace(e, gain_smoothing=.93) for e in scene.elements))
+
+
+def uneven(scene):
+    """Rotate the longest excursion across tracks with partial final quads."""
+    start, n = scene.start_sample, scene.sample_count
+    runs = ((n, 2, 2, 2), (3, n-1, 7, 5), (10, 9, 6, n-3))[start // n]
+    return replace(scene, updates=tuple(replace(path, begin_sample=start, end_sample=start + length - 1)
+                                        for path, length in zip(scene.updates, runs)))
+
+
 def check_mix(lib, layout, case):
     # Compare every sample to a sum of independently rendered stems. Keep
     # a separate renderer for each stem so their gain histories stay live.
     panner = "psr-5.1" if layout == "5.1" else "psr-auto"
-    cfg = SimpleNamespace(frames=129, blocks=3)
-    base = "four-interleaved" if case == "controlled" else case
+    cfg = SimpleNamespace(frames=64 if case == "uneven" else 129, blocks=3)
+    variants = {"controlled": ("four-interleaved", controlled), "paused": ("four-different", paused),
+                "uneven": ("four-different", uneven)}
+    base, transform = variants.get(case, (case, None))
     with ExitStack() as stack:
         def renderer():
             return stack.enter_context(lib.renderer(layout, sample_rate=psr.RATE, point_panner=panner))
@@ -68,8 +97,8 @@ def check_mix(lib, layout, case):
         stems = [renderer() for _ in psr.MULTI[base]]
         peak_error = 0.
         for scene in psr.synthetic_cycle(base, cfg, 0):
-            if case == "controlled":
-                scene = controlled(scene)
+            if transform:
+                scene = transform(scene)
             actual = mix.process(scene)
             outputs = []
             for stem, element in zip(stems, scene.elements):
@@ -197,7 +226,8 @@ def verify(lib):
             samples += len(plane)
         checks += 1
     print(f"{checks} PSR motion comparisons, {samples} identical channel samples")
-    errors = [check_mix(lib, layout, case) for layout in psr.CHANNELS for case in (*psr.MULTI, "controlled")]
+    errors = [check_mix(lib, layout, case) for layout in psr.CHANNELS
+              for case in (*psr.MULTI, "controlled", "paused", "uneven")]
     print(f"{len(errors)} independent stem comparisons, maximum absolute mix error {max(errors):.9g}")
     check_retry(lib, "four-interleaved", 257)
     # A partially collected short window must leave no stale powers

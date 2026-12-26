@@ -1071,8 +1071,13 @@ struct ObjectCalculator {
                 element.point_controls->snap_angle || !element.layout_mixes.empty()) break;
             const auto& object = std::get<MonoObject>(element.content);
             const auto& ramp = std::get<PhysicalRamp>(object.initial);
-            if (object.updates.empty() && (ramp.end_sample <= info.start_sample ||
-                same_position(ramp.first.position, ramp.last.position))) break;
+            const auto fixed = [&](const ObjectMotion& update) {
+                const auto& next = std::get<PhysicalRamp>(update);
+                return same_position(next.first.position, ramp.last.position) &&
+                       same_position(next.last.position, ramp.last.position);
+            };
+            if ((ramp.end_sample <= info.start_sample || same_position(ramp.first.position, ramp.last.position)) &&
+                std::ranges::all_of(object.updates, fixed)) break;
             if (i && !same_grid(elements.front(), element)) break;
             if (std::ranges::any_of(std::span(group.paths).first(group.distinct), [&](const MonoObject* other) {
                 return same_path(object.initial, other->initial) &&
@@ -1122,7 +1127,7 @@ struct ObjectCalculator {
             auto end = offset + std::min(tile, out.info.sample_count - offset);
 #if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
             if (group.prefetched) {
-                // A held or undefined direction can stop prefetch. Complete
+                // An undefined direction can stop prefetch. Complete
                 // the remaining paths in order without interleaving misses.
                 const auto frames = offset ? prefetch_tracks(group, out.info, offset) : group.prefetched;
                 end = frames ? offset + frames : out.info.sample_count;

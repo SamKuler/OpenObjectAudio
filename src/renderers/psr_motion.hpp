@@ -225,35 +225,36 @@ class Motion {
             path.begin = begin;
             path.frames = frames;
             path.count = tracks * frames;
+            // Consecutive equal keys share one solve. Keep each path's first
+            // sample of every run so the output can still be read by time.
+            constexpr unsigned group_size = 4; // One quad or two pairs.
+            std::array<Entry*, capacity> order;
+            std::array<unsigned, capacity + 1> cuts;
+            unsigned active = 0, groups = 0;
+            for (unsigned base = 0; base < path.count; base += frames) {
+                auto* entries = path.entries + base;
+                const auto first = active;
+                for (unsigned j = 0; j < frames; ++j)
+                    if (!j || entries[j].key != entries[j - 1].key) order[active++] = entries + j;
+#ifdef OOA_PSR_QUAD
+                auto track = std::span(order).subspan(first, active - first);
+                for (; track.size() >= 8; track = track.subspan(8)) regroup(track.first<8>());
+#endif
+                // Each path starts a new group even after a partial quad.
+                for (auto j = first; j < active; j += group_size) cuts[groups++] = j;
+            }
+            cuts[groups] = active;
             // Only the worker-thread renderer enters this synchronous loop.
             const auto limit = tracks > 1 ? workers.size() : single_path_workers;
-            const auto slices = std::min({limit, lanes(), std::size_t(path.count / slice_size)});
-            // Schedule whole groups on each track. A short last group
-            // ends at the track boundary, even when the next path is close.
-            constexpr unsigned group_size = 4; // One quad or two pairs.
-            const auto per_track = (frames + group_size - 1) / group_size;
-            const auto groups = per_track * tracks;
+            const auto slices = std::min({limit, lanes(), std::size_t(std::max(1u, active / slice_size))});
             const auto boundary = [&](std::size_t i) { return groups * i / slices; };
-#ifdef OOA_PSR_QUAD
-            std::array<Entry*, capacity> order;
-            for (unsigned j = 0; j < path.count; ++j) order[j] = path.entries + j;
-            for (unsigned t = 0; t < tracks; ++t) {
-                auto track = std::span(order).subspan(t * frames, frames);
-                for (; track.size() >= 8; track = track.subspan(8)) regroup(track.first<8>());
-            }
-            const auto at = [&](std::size_t j) -> Entry& { return *order[j]; };
-#else
-            const auto at = [&](std::size_t j) -> Entry& { return path.entries[j]; };
-#endif
             const auto solve = [&](Cache& cache, std::size_t group) {
-                const auto base = (group / per_track) * frames;
-                const auto first = base + (group % per_track) * group_size;
-                const auto end = std::min(first + group_size, base + frames);
-                for (auto j = first; j < end; ++j) {
-                    auto& entry = at(j);
+                const auto end = cuts[group + 1];
+                for (auto j = cuts[group]; j < end; ++j) {
+                    auto& entry = *order[j];
                     const auto* hit = cache.find(entry.key);
                     entry.power = hit ? *hit : cache.compute(layout, entry.key, [&](unsigned distance) -> const Key* {
-                        return j + distance < end ? &at(j + distance).key : nullptr;
+                        return j + distance < end ? &order[j + distance]->key : nullptr;
                     });
                 }
             };
@@ -275,7 +276,16 @@ class Motion {
                     }
                 }
             };
-            spread(slices, run);
+            if (slices > 1) spread(slices, run);
+            else run(0);
+            // Fill held samples in time order only after all run heads are ready.
+            if (active < path.count) {
+                for (unsigned base = 0; base < path.count; base += frames) {
+                    auto* entries = path.entries + base;
+                    for (unsigned j = 1; j < frames; ++j)
+                        if (entries[j].key == entries[j - 1].key) entries[j].power = entries[j - 1].power;
+                }
+            }
             next = (next + 1) % paths.size();
         }
     };
@@ -283,7 +293,8 @@ class Motion {
 
     unsigned collect(unsigned track, unsigned tracks, unsigned limit, const Key& key, const auto& ahead) {
         const auto second = ahead(1);
-        if (!second || *second == key) return 0;
+        // A held prefix on one track can precede motion on any of them.
+        if (!second || (tracks == 1 && *second == key)) return 0;
         if (!batch) batch = std::make_unique<Batch>();
         // A long group occupies both halves of the store starting at
         // window zero. Invalidate both views before writing across that
