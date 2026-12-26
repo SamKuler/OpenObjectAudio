@@ -50,6 +50,7 @@ constexpr uint64_t epoch = (uint64_t{1} << 32) + 7;
 constexpr uint32_t au_samples = 1536, decoder_tail = 1152;
 constexpr int64_t first_sample = -577;
 constexpr float untouched = 43.f;
+constexpr uint32_t max_outputs = 64;
 
 bool supports(uint32_t feature) {
     auto query = view<ooa_capability_query>();
@@ -90,20 +91,20 @@ Frames decode(const char* path) {
 }
 
 void check_result(const ooa_render_result& result, const ooa_frame_info& info, uint32_t committed,
-                  uint32_t delay = 0) {
+                  uint32_t profile, uint32_t delay = 0) {
     CHECK(result.required_frames == info.sample_count && result.output_frames == committed &&
           result.committed_frames == committed);
     CHECK(result.start_sample == info.start_sample && result.epoch == epoch && result.filter_tail == info.filter_tail);
     CHECK(result.codec_valid.begin_known && result.codec_valid.end_known &&
           result.codec_valid.begin == info.codec_valid.begin && result.codec_valid.end == info.codec_valid.end);
-    CHECK(result.native_profile_known && result.native_profile == OOA_NATIVE_RENDER_OOA_ROOM_V1 &&
+    CHECK(result.native_profile_known && result.native_profile == profile &&
           result.delay_samples == delay);
 }
 
 struct Block {
     ooa_render_plan* plan{};
     ooa_frame_info info = view<ooa_frame_info>();
-    uint32_t channels{};
+    uint32_t channels{}, profile{OOA_NATIVE_RENDER_OOA_ROOM_V1};
     std::vector<float> reference, pcm;
 
     void prepare(ooa_renderer* serial, ooa_renderer* ahead, const ooa_frame* frame, bool tail) {
@@ -113,25 +114,25 @@ struct Block {
         CHECK(info.sample_count == (tail ? decoder_tail : au_samples));
         pcm.resize((channels + 1) * info.sample_count);
         reference.resize(channels * info.sample_count, std::numeric_limits<float>::quiet_NaN());
-        float* planes[16];
+        float* planes[max_outputs];
         for (uint32_t c = 0; c < channels; ++c) planes[c] = reference.data() + c * info.sample_count;
         ooa_audio_buffer buffer{sizeof(buffer), channels, info.sample_count, planes, nullptr};
         auto result = view<ooa_render_result>();
         CHECK(api.renderer_process(serial, frame, &buffer, &result) == OOA_OK);
-        check_result(result, info, info.sample_count);
+        check_result(result, info, info.sample_count, profile);
         CHECK(std::ranges::all_of(reference, [](float x) { return std::isfinite(x); }));
         CHECK(std::ranges::any_of(reference, [](float x) { return std::abs(x) > 1e-6f; }));
         if (!plan) CHECK(api.render_plan_create(&plan) == OOA_OK && plan);
         CHECK(api.renderer_prepare(ahead, frame, plan, &result) == OOA_OK);
-        check_result(result, info, 0);
+        check_result(result, info, 0, profile);
     }
 
     void execute(bool interleaved) {
         const auto n = info.sample_count;
         const uint32_t stride = interleaved ? channels + 1 : 1;
         std::ranges::fill(pcm, untouched);
-        float* planes[16];
-        uint32_t strides[16];
+        float* planes[max_outputs];
+        uint32_t strides[max_outputs];
         for (uint32_t c = 0; c < channels; ++c) {
             planes[c] = pcm.data() + (interleaved ? c : c * n);
             strides[c] = stride;
@@ -155,7 +156,7 @@ struct Block {
         }
         CHECK(std::ranges::all_of(pcm, [](float x) { return x == untouched; }));
         CHECK(run() == OOA_OK);
-        check_result(result, info, n);
+        check_result(result, info, n, profile);
         for (uint32_t i = 0; i < n; ++i) {
             for (uint32_t c = 0; c < channels; ++c)
                 CHECK(std::bit_cast<uint32_t>(planes[c][stride * i]) == std::bit_cast<uint32_t>(reference[c * n + i]));
@@ -238,7 +239,7 @@ void binaural(ooa_render_config config, ooa_render_plan* plan, const Frames& fra
         std::ranges::fill(pcm, std::numeric_limits<float>::quiet_NaN());
         lifetime::short_output(api, renderer, frame, buffer, info.sample_count);
         CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK);
-        check_result(result, info, info.sample_count, delay);
+        check_result(result, info, info.sample_count, config.native_profile, delay);
         for (auto* plane : planes) {
             const std::span samples(plane, info.sample_count);
             CHECK(std::ranges::all_of(samples, [](float x) { return std::isfinite(x); }));
@@ -286,26 +287,40 @@ int main(int argc, char** argv) {
     config.epoch = epoch;
     config.native_profile_known = 1;
     config.native_profile = OOA_NATIVE_RENDER_OOA_ROOM_V1;
-    struct Layout { uint32_t preset, channels; };
-    constexpr Layout layouts[]{{OOA_STEREO, 2}, {OOA_5_1, 6}, {OOA_5_1_2_TOP_SIDE, 8},
-                               {OOA_5_1_4, 10}, {OOA_7_1, 8}, {OOA_7_1_2_TOP_SIDE, 10}, {OOA_7_1_4, 12},
-                               {OOA_7_1_6, 14}, {OOA_9_1_4, 14}, {OOA_9_1_6, 16}};
     std::vector<Block> blocks;
-    for (const auto [layout, channels] : layouts) {
-        config.layout = layout;
+    const auto prepare = [&](uint32_t channels) {
         ooa_renderer *serial{}, *ahead{};
         CHECK(api.renderer_create(&config, &serial) == OOA_OK);
         CHECK(api.renderer_create(&config, &ahead) == OOA_OK);
-        if (layout == OOA_STEREO) invalidation(ahead, plan, frames, config);
+        if (config.layout == OOA_STEREO) invalidation(ahead, plan, frames, config);
         for (auto* frame : frames) {
             auto& block = blocks.emplace_back();
             block.channels = channels;
+            block.profile = config.native_profile;
             block.prepare(serial, ahead, frame, frame == frames.back());
         }
         api.renderer_destroy(ahead);
         api.renderer_destroy(serial);
+    };
+    struct Layout { uint32_t preset, channels; };
+    constexpr Layout layouts[]{{OOA_STEREO, 2}, {OOA_5_1, 6}, {OOA_5_1_2_TOP_SIDE, 8}, {OOA_5_1_2_TOP_FRONT, 8},
+                               {OOA_5_1_4, 10}, {OOA_5_1_6, 12}, {OOA_7_1, 8}, {OOA_7_1_2_TOP_SIDE, 10},
+                               {OOA_7_1_4, 12}, {OOA_7_1_6, 14}, {OOA_9_1, 10}, {OOA_9_1_2_TOP_SIDE, 12},
+                               {OOA_9_1_4, 14}, {OOA_9_1_6, 16}};
+    for (const auto [layout, channels] : layouts) {
+        config.layout = layout;
+        prepare(channels);
     }
     binaural(config, plan, frames);
+    {
+        std::array<ooa_speaker, max_outputs> speakers{};
+        for (uint32_t i = 0; i < speakers.size(); ++i)
+            speakers[i] = {sizeof(ooa_speaker), OOA_CUSTOM, i + 1, 1, 360. * i / max_outputs - 180, 0, 1};
+        config.layout = OOA_LAYOUT_CUSTOM;
+        config.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+        config.speakers = {speakers.data(), max_outputs, sizeof(ooa_speaker)};
+        prepare(max_outputs);
+    }
     api.render_plan_destroy(plan);
     for (auto* frame : frames) api.frame_release(frame);
 

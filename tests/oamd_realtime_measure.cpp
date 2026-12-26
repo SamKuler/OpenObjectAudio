@@ -127,7 +127,7 @@ std::optional<Options> parse(int argc, char** argv) {
         }
     }
     if (!o.period || o.period > 8192 || !o.seconds || o.seconds > 3600 || o.queue < 2 || o.queue > 64 ||
-        !preset(o.layout))
+        (o.layout != "polar-64" && !preset(o.layout)))
         return {};
     return o;
 }
@@ -208,13 +208,25 @@ std::string summary(std::vector<double> values) {
 
 int run(const Options& o) {
     constexpr std::uint32_t rate = 48000;
-    const auto layout = make_oamd_layout(*preset(o.layout));
-    auto setup = OamdRenderer::create({layout, rate, 7, {}, OamdColdStart::first_target});
+    OamdRenderConfig config{.sample_rate = rate, .epoch = 7, .cold_start = OamdColdStart::first_target};
+    if (const auto layout = preset(o.layout)) {
+        config.target = make_oamd_layout(*layout);
+    } else {
+        // Three horizontal rings plus the bed's dedicated LFE output.
+        config.profile = OamdRenderProfile::ooa_polar_v1;
+        for (unsigned i = 0; i < 63; ++i) {
+            const PolarPosition position{360. * (i % 21) / 21 - 180, 45. * (i / 21) - 45, 1};
+            config.target.push_back({SpeakerRole::custom, position, i + 1});
+        }
+        config.target.push_back({SpeakerRole::lfe});
+    }
+    const auto outputs = config.target.size();
+    auto setup = OamdRenderer::create(std::move(config));
     if (!setup.renderer) throw std::runtime_error("renderer creation failed");
     auto& renderer = *setup.renderer;
     const std::size_t callbacks = std::size_t{o.seconds} * rate / o.period;
 
-    std::vector<std::vector<float>> planes(layout.size(), std::vector<float>(o.period));
+    std::vector<std::vector<float>> planes(outputs, std::vector<float>(o.period));
     std::vector<float*> pointers;
     for (auto& p : planes) pointers.push_back(p.data());
     std::vector<ooa::test::PreparedPeriod> slots(o.queue);
@@ -307,7 +319,7 @@ int run(const Options& o) {
 #else
                 "debug",
 #endif
-                o.layout.c_str(), layout.size(), o.period, rate, callbacks, budget, summary(execute_us).c_str(),
+                o.layout.c_str(), outputs, o.period, rate, callbacks, budget, summary(execute_us).c_str(),
                 summary(late_us).c_str(), summary(prepare_us).c_str(), misses, underruns, callback_allocations,
                 granted.c_str());
     if (callback_allocations || error != OamdRenderError::none) {
@@ -323,7 +335,7 @@ int main(int argc, char** argv) {
     const auto options = parse(argc, argv);
     if (!options) {
         std::fprintf(stderr, "usage: %s [--period samples] [--seconds n] [--queue periods] "
-                             "[--layout 2.0|5.1|7.1.4|7.1.6|9.1.4|9.1.6]\n", argv[0]);
+                             "[--layout 2.0|5.1|7.1.4|7.1.6|9.1.4|9.1.6|polar-64]\n", argv[0]);
         return 2;
     }
     try {
