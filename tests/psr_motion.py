@@ -168,6 +168,11 @@ def verify(lib):
             # Seek across the small-block dispatch boundary on independent paths.
             size = 17 if case in psr.MULTI else 15
             compare(layout, case, 255, 255, ((1, 0), (size, 3 * size)))
+    # Exercise partial groups of one, two and three on each path. Compare
+    # both the full run and a restart against one-sample serial processing.
+    for case in ("wide-arc-cap", "three-different"):
+        for size in (29, 30, 31):
+            compare("7.1", case, size * 4, 1, ((size, 0), (size, size * 2)))
     # Cross two full power windows and a short tail in one frame. A
     # seven-sample reference forces serial integration on the same path.
     for case in ("alternating", "four-interleaved", "four-different"):

@@ -201,17 +201,16 @@ class Motion {
             // Only the worker-thread renderer enters this synchronous loop.
             const auto limit = tracks > 1 ? workers.size() : single_path_workers;
             const auto slices = std::min({limit, lanes(), std::size_t(path.count / slice_size)});
-            unsigned step = 2;
-#ifdef OOA_PSR_QUAD
-            // Align the slice boundaries to groups of four when doing so
-            // leaves the longest slice unchanged.
-            const auto longest_pairs = (path.count / 2 + slices - 1) / slices;
-            if (path.count % 4 == 0 && longest_pairs % 2 == 0) step = 4;
-#endif
-            const auto boundary = [&](std::size_t i) {
-                return i == slices ? path.count : step * ((path.count / step) * i / slices);
-            };
-            const auto solve = [&](Cache& cache, std::size_t first, std::size_t end) {
+            // Schedule whole groups on each track. A short last group
+            // ends at the track boundary, even when the next path is close.
+            constexpr unsigned group_size = 4; // One quad or two pairs.
+            const auto per_track = (frames + group_size - 1) / group_size;
+            const auto groups = per_track * tracks;
+            const auto boundary = [&](std::size_t i) { return groups * i / slices; };
+            const auto solve = [&](Cache& cache, std::size_t group) {
+                const auto base = (group / per_track) * frames;
+                const auto first = base + (group % per_track) * group_size;
+                const auto end = std::min(first + group_size, base + frames);
                 for (auto j = first; j < end; ++j) {
                     auto& entry = path.entries[j];
                     const auto* hit = cache.find(entry.key);
@@ -223,20 +222,18 @@ class Motion {
             std::array<std::atomic<unsigned>, std::tuple_size_v<decltype(workers)>> cursors{};
             auto run = [&](std::size_t worker) noexcept {
                 auto& cache = workers[worker];
-                if (tracks == 1) return solve(cache, boundary(worker), boundary(worker + 1));
 
                 // Start on the same slice across windows to reuse ray hints.
                 // Early finishers can take unclaimed groups from slower slices.
                 // The counters assign disjoint ranges. spread joins all writes.
-                constexpr unsigned group = 4; // One quad or two pairs.
                 for (std::size_t n = 0; n < slices; ++n) {
                     const auto i = (worker + n) % slices;
                     const auto first = boundary(i), end = boundary(i + 1);
                     auto& cursor = cursors[i];
                     while (cursor.load(std::memory_order_relaxed) < end - first) {
-                        const auto j = first + cursor.fetch_add(group, std::memory_order_relaxed);
+                        const auto j = first + cursor.fetch_add(1, std::memory_order_relaxed);
                         if (j >= end) break;
-                        solve(cache, j, std::min(j + group, end));
+                        solve(cache, j);
                     }
                 }
             };
