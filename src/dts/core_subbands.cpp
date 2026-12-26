@@ -558,19 +558,6 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             }
         }
     }
-    if (covered) {
-        // Only the residual follows transmitted set order. QMF and
-        // prediction history are indexed by speaker across frames.
-        const bool reversed = embedded_xxch && output.xxch.front().first != count;
-        if (reversed) {
-            std::swap(output.channels[count], output.channels[count + 1]);
-            std::swap(links[count], links[count + 1]);
-        }
-        const auto active = embedded_xxch ? output.channels.size() : covered;
-        apply_xbr(external.xbr, std::span(output.channels).first(active), std::span(links).first(active),
-                  group_counts, sync_each);
-        if (reversed) std::swap(output.channels[count], output.channels[count + 1]);
-    }
 #endif
     if (ext == CoreExtension::x96) {
 #ifdef OOA_HAVE_DTS_X96
@@ -586,6 +573,24 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
     } else {
         history96_.clear();
     }
+#ifdef OOA_HAVE_DTS_HRA
+    if (covered) {
+        // Table 6-16 adds XBR to the reconstructed 32- or 64-band signal
+        // after both predictors have saved their own layer's history.
+        const bool reversed = embedded_xxch && output.xxch.front().first != count;
+        if (reversed) std::swap(links[count], links[count + 1]);
+        const auto active = embedded_xxch ? output.channels.size() : covered;
+        const auto correct = [&](auto& target) {
+            // Only the residual follows transmitted XXCH set order.
+            if (reversed) std::swap(target[count], target[count + 1]);
+            apply_xbr(external.xbr, std::span(target).first(active), std::span(links).first(active),
+                      group_counts, sync_each);
+            if (reversed) std::swap(target[count], target[count + 1]);
+        };
+        if (output.x96.empty()) correct(output.channels);
+        else correct(output.x96);
+    }
+#endif
     if (coded_blocks != frame.blocks) {
         for (auto& channel : output.channels) channel.resize(frame.blocks);
         for (auto& channel : output.x96) channel.resize(frame.blocks);

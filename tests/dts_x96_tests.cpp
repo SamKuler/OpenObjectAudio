@@ -110,7 +110,8 @@ Bytes x96_over_xch() {
 
 // Core followed by one external X96 component. The active asset and
 // speaker groups are inherited when static fields are omitted.
-Bytes access_unit(unsigned groups = 2, unsigned rate = 13, bool active = true, bool inherit = false) {
+Bytes access_unit(unsigned groups = 2, unsigned rate = 13, bool active = true, bool inherit = false,
+                  bool duplicate = false) {
     const bool es = groups == 0x1f;
     const auto payload = es ? x96_over_xch() : external();
     const auto size = static_cast<unsigned>(payload.size());
@@ -129,12 +130,12 @@ Bytes access_unit(unsigned groups = 2, unsigned rate = 13, bool active = true, b
         else { h.put(2, 3); h.put(2, 0); h.put(4, groups); }
         h.put(3, 0);
     }
-    h.put(4, 0); h.put(12, es ? 0x089 : 0x081); h.put(12, size - 1);
+    h.put(4, 0); h.put(12, es ? 0x089 : duplicate ? 0x085 : 0x081); h.put(12, size - 1);
     while (h.count < end) h.put(1, 0);
     h.put(1, 1); h.put(5, 0);
     h.data.resize(34);
     h.crc(5);
-    auto bytes = es ? xch(0) : core();
+    auto bytes = es ? xch(0) : duplicate ? embedded(8) : core();
     bytes.insert(bytes.end(), h.data.begin(), h.data.end());
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
@@ -160,6 +161,13 @@ void presentation() {
         CHECK(!result && result.pcm.empty());
     }
     CHECK(CoreDecoder(mode).decode(embedded(9)).failure == DtsDecodeFailure::unsupported);
+#ifdef OOA_HAVE_DTS_HRA
+    // A matching descriptor cannot make two X96 sources a single layer.
+    const auto duplicate = access_unit(2, 13, true, false, true);
+    CHECK(inspect_dts_access_unit(duplicate, true).status == DtsProbeStatus::frame_ready);
+    const auto conflict = CoreDecoder(CoreDecoder::Output::hra).decode(duplicate);
+    CHECK(conflict.failure == DtsDecodeFailure::unsupported && conflict.pcm.empty());
+#endif
 }
 
 void sample_clocks() {

@@ -14,7 +14,8 @@ struct XbrLink {
 
 // The complete XBR component and its covered full-band planes in
 // transmission order. Apply after saving prediction history, before QMF.
-void apply_xbr(std::span<const std::uint8_t> bytes, std::span<std::vector<CoreBlock>> pcm,
+template<class Block>
+void apply_xbr(std::span<const std::uint8_t> bytes, std::span<std::vector<Block>> pcm,
                std::span<const XbrLink> links, std::span<const unsigned> groups, bool sync_each);
 
 } // namespace ooa::dts

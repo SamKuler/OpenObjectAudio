@@ -4,6 +4,8 @@
 
 #include <ooa_dts_tables.hpp>
 
+#include <tuple>
+
 namespace ooa::dts {
 namespace {
 using namespace std::string_view_literals;
@@ -16,7 +18,7 @@ struct Band {
 
 struct Channel {
     unsigned count{}, allocation_bits{}, scale_bits{};
-    std::array<Band, 32> bands{};
+    std::array<Band, std::tuple_size_v<CoreBlock96>> bands{};
 };
 
 // Table 6-14. Widths are transmitted for the entire set before the
@@ -39,10 +41,12 @@ void side_info(Fields& bits, std::span<Channel> channels, std::span<const XbrLin
         const auto& link = links[i];
         const auto scales = link.seven ? std::span<const int>(tables::scale7)
                                        : std::span<const int>(tables::scale6);
+        const auto& modes = link.transient[sf];
         for (unsigned n = 0; n < ch.count; ++n) {
             auto& band = ch.bands[n];
             if (!band.allocation) continue;
-            band.transition = use_transients ? link.transient[sf][n] : 0;
+            // §6.3.5 inherits TMODE from Core, XCh and XXCH only.
+            band.transition = use_transients && n < modes.size() ? modes[n] : 0;
             for (unsigned k = 0; k < (band.transition ? 2u : 1u); ++k) {
                 const auto index = bits.read(ch.scale_bits);
                 if (index >= scales.size()) throw "invalid_dts_xbr_scale"sv;
@@ -53,8 +57,9 @@ void side_info(Fields& bits, std::span<Channel> channels, std::span<const XbrLin
 }
 
 // Tables 6-15/16. One residual code group covers eight QMF blocks.
-// Saturation applies to the correction before addition to the Core.
-void add_group(Fields& bits, const Channel& ch, unsigned group, std::span<CoreBlock> blocks) {
+// Saturate the correction before adding it to the reconstructed sample.
+template<class Block>
+void add_group(Fields& bits, const Channel& ch, unsigned group, std::span<Block> blocks) {
     for (unsigned n = 0; n < ch.count; ++n) {
         const auto& band = ch.bands[n];
         if (!band.allocation) continue;
@@ -65,7 +70,8 @@ void add_group(Fields& bits, const Channel& ch, unsigned group, std::span<CoreBl
 }
 } // namespace
 
-void apply_xbr(std::span<const std::uint8_t> bytes, std::span<std::vector<CoreBlock>> pcm,
+template<class Block>
+void apply_xbr(std::span<const std::uint8_t> bytes, std::span<std::vector<Block>> pcm,
                std::span<const XbrLink> links, std::span<const unsigned> groups, bool sync_each) {
     // Tables 6-12/13. Even one channel requires 65 header bits plus CRC.
     Fields prefix{BitReader(bytes)};
@@ -87,7 +93,7 @@ void apply_xbr(std::span<const std::uint8_t> bytes, std::span<std::vector<CoreBl
         auto channels = std::span(storage).first(count);
         for (auto& ch : channels) {
             ch.count = header.read(width) + 1;
-            if (ch.count > ch.bands.size()) throw "unsupported_dts_xbr_bands"sv;
+            if (ch.count > std::tuple_size_v<Block>) throw "unsupported_dts_xbr_bands"sv;
         }
 
         if (sizes[s] > bytes.size()) throw "invalid_dts_xbr_set_size"sv;
@@ -109,5 +115,10 @@ void apply_xbr(std::span<const std::uint8_t> bytes, std::span<std::vector<CoreBl
     }
     if (!pcm.empty()) throw "unsupported_dts_xbr_channels"sv;
 }
+
+template void apply_xbr(std::span<const std::uint8_t>, std::span<std::vector<CoreBlock>>,
+                        std::span<const XbrLink>, std::span<const unsigned>, bool);
+template void apply_xbr(std::span<const std::uint8_t>, std::span<std::vector<CoreBlock96>>,
+                        std::span<const XbrLink>, std::span<const unsigned>, bool);
 
 } // namespace ooa::dts

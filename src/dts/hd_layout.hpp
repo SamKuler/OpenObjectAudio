@@ -111,13 +111,15 @@ inline bool matches_components(const DtsAccessUnitResult& unit, unsigned compone
         switch (unit.core.extension_id) {
         case 0: base |= 0x008; break; // XCh
         case 2: base |= 0x004; break; // X96
-        case 6:
-            // Table E-2, constructions 8 and 12. An embedded XXCH can
-            // accompany external XBR or X96, but is not an XLL reference.
-            if (components != static_cast<unsigned>(DtsHdComponentKind::xbr) &&
-                components != static_cast<unsigned>(DtsHdComponentKind::x96)) return false;
+        case 6: {
+            // §6.3.8 and Table 7-15. Embedded XXCH allows either or
+            // both of the resolution and frequency corrections in ExSS.
+            constexpr auto corrections = static_cast<unsigned>(DtsHdComponentKind::xbr) |
+                                         static_cast<unsigned>(DtsHdComponentKind::x96);
+            if (!components || (components & ~corrections)) return false;
             base |= 0x002;
             break;
+        }
         default: return false;
         }
     }

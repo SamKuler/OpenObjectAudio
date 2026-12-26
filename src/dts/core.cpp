@@ -69,8 +69,8 @@ CoreExtensions read_extensions(const DtsAccessUnitResult& unit, std::span<const 
     }
     if (!mask || !matches_components(unit, mask) ||
         (x96_only && mask != static_cast<unsigned>(DtsHdComponentKind::x96)) ||
-        (!streams.x96.empty() && !streams.xbr.empty()) ||
-        (unit.core.extension_present && (unit.core.extension_id == 2 || !streams.xxch.empty() ||
+        (unit.core.extension_present && (!streams.xxch.empty() ||
+                                         (unit.core.extension_id == 2 && !streams.x96.empty()) ||
                                          (x96_only && unit.core.extension_id != 0))))
         throw std::string_view("unsupported_dts_hra_combination");
     return streams;
@@ -234,7 +234,8 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
         if (!frame.termination) hra_blocks_ = frame.blocks;
     }
     CoreExtension extension = CoreExtension::none;
-    if (output_ == Output::x96 || !external.x96.empty()) extension = CoreExtension::x96;
+    if (output_ == Output::x96 || !external.x96.empty() || (hra && (asset.component_mask & 0x004)))
+        extension = CoreExtension::x96;
     else if (embedded_xxch) extension = CoreExtension::xxch;
     else if (output_ == Output::es || ((bed || hra) && (asset.component_mask & 0x008)))
         extension = CoreExtension::xch;
