@@ -83,6 +83,12 @@ inline Trig<T> trig(T degrees) noexcept {
 }
 #endif
 
+// Crossing the equator only reverses the polar orientation.
+struct GridStart {
+    RayHint* hints{};
+    bool seed_base{}, seed_polar{};
+};
+
 // Each longitude and both polar orientations share the same local
 // cap coordinates. Rotate these offsets into each tangent frame.
 template<class T>
@@ -148,9 +154,9 @@ struct CapGrid {
     }
 
     template<class Sum = void>
-    RayHint* samples(T az, double weight, RayHint* hint, auto visit, bool restart = false) const noexcept {
+    RayHint* samples(T az, double weight, GridStart initial, auto visit) const noexcept {
         const auto [p, east, north, rotated, tangent] = basis(az);
-        const auto grid = [=, this](Ray<T> u, Ray<T> v, T fraction, RayHint* cursor) {
+        const auto grid = [=, this](Ray<T> u, Ray<T> v, T fraction, RayHint* cursor, [[maybe_unused]] bool restart) {
             if constexpr (std::is_same_v<T, double>) {
                 if (fraction == 0) return cursor;
             }
@@ -172,9 +178,8 @@ struct CapGrid {
                     // Rotate the ring together, then visit in bearing order.
                     std::array<Ray<T>, bearings.size()> rays;
                     std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(), make_ray);
-                    // After a seek, locate the first lane of each bearing
-                    // together. Each solve still checks all lanes and falls
-                    // back to the ordered search at boundaries.
+                    // Locate all first-lane candidates together. Each solve
+                    // still checks all lanes and searches boundaries in order.
                     if (restart) [[unlikely]]
                         std::transform(rays.begin(), rays.end(), cursor, Sum::seed);
                     for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
@@ -185,17 +190,17 @@ struct CapGrid {
         // At the pole only one orientation contributes. This also
         // fixes the size of the full-sphere grid independently of libm.
         if constexpr (std::is_same_v<T, double>) {
-            if (pole) return grid(rotated, tangent, 1., hint);
+            if (pole) return grid(rotated, tangent, 1., initial.hints, initial.seed_polar);
         }
         const T polar = p.z * p.z;
-        hint = grid(east, north, 1 - polar, hint);
+        auto* hint = grid(east, north, 1 - polar, initial.hints, initial.seed_base);
 #ifdef OOA_PSR_PAIRED
         // At the equator the polar orientation carries zero weight.
         // For a crossing, retain all lanes and their shared hint order.
         if constexpr (!std::is_same_v<T, double>)
             if (greatest(polar) == 0.) return hint;
 #endif
-        return grid(rotated, tangent, polar, hint);
+        return grid(rotated, tangent, polar, hint, initial.seed_polar);
     }
 };
 
@@ -451,7 +456,7 @@ struct Sphere {
 
     explicit Sphere(std::optional<PsrLayout> target) noexcept : layout(target) {
         unsigned i = 0;
-        CapGrid(90., 360).samples(0., 1., nullptr, [&](Vector p, double, RayHint*) {
+        CapGrid(90., 360).samples(0., 1., {}, [&](Vector p, double, RayHint*) {
             auto& node = nodes[i++];
             const auto store = [&](auto gains) {
                 for (unsigned k = 0; k < gains.size(); ++k) {
@@ -506,7 +511,7 @@ struct ExtentScratch {
     std::array<History, 4> histories{};
     std::uint64_t clock{};
 
-    RayHint* resume(double az, double el, bool* restart = nullptr) noexcept {
+    GridStart resume(double az, double el) noexcept {
         const auto centre = direction(az, el);
 
         // After a seek two tracks can be nearer to one another than to
@@ -516,10 +521,10 @@ struct ExtentScratch {
         auto best = std::ranges::max_element(histories, {}, score);
         const bool seek = score(*best) < std::cos(cell_degrees * std::numbers::pi / 180);
         if (seek) best = std::ranges::min_element(histories, {}, &History::used);
-        if (restart) *restart = seek;
+        const bool crossed = (best->centre.z < 0) != (centre.z < 0);
         best->used = ++clock;
         best->centre = centre;
-        return best->hints.data();
+        return {best->hints.data(), seek, seek || crossed};
     }
 };
 
@@ -531,7 +536,7 @@ inline void finish(std::optional<PsrLayout> layout, Sum& sum, const Sum& half, d
         scratch->sphere->add(sum, full);
     } else if constexpr (std::is_same_v<Sum, Accumulator>) {
         if (full > 0)
-            CapGrid(90., 360).samples(0., full, nullptr, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
+            CapGrid(90., 360).samples(0., full, {}, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });
     }
     for (unsigned i = 0; i < sum.power.size(); ++i) {
         const unsigned partner = i == 2 || i == 3 ? i : (i ^ 1); // Keep centre and LFE.
@@ -569,16 +574,16 @@ struct MeridianGrid {
 // The fixed grid needs only one half turn. Reflection exchanges each
 // left/right pair and preserves the cap bearings, including at the poles.
 template<class T, class Sum>
-inline void sweep_grid(T az, T el, PointSpread spread, double aperture, double full, RayHint* hint,
-                       bool reuse, Sum& sum, Sum& half, auto accumulate, bool restart = false) noexcept {
+inline void sweep_grid(T az, T el, PointSpread spread, double aperture, double full, GridStart start,
+                       bool reuse, Sum& sum, Sum& half, auto accumulate) noexcept {
     const auto sweep = [&]<class Grid>(const Grid& grid) {
         spread_axis(az, spread.first, true, [&](T longitude, double weight, bool reflect) {
             if (reflect && reuse) return;
             const auto visit = accumulate(reflect ? half : sum);
             if constexpr (std::is_same_v<Grid, CapGrid<T>>)
-                hint = grid.template samples<Sum>(longitude, (1 - full) * weight, hint, visit, restart);
+                start.hints = grid.template samples<Sum>(longitude, (1 - full) * weight, start, visit);
             else
-                hint = grid.samples(longitude, weight, hint, visit);
+                start.hints = grid.samples(longitude, weight, start.hints, visit);
         });
     };
     if (aperture > 0) sweep(CapGrid(el, aperture));
@@ -597,12 +602,11 @@ inline auto lane_power(T az, T el, bool arc_cap, PointSpread spread, ExtentScrat
     for (unsigned i = 1; i < lanes<T>; ++i) shared &= el[0] == el[i];
     const ExtentScratch::Key key{Sum::layout, el[0], spread.first, spread.second, arc_cap};
     const bool reuse = shared && scratch.key == key;
-    bool restart;
-    auto* hints = scratch.resume(az[0], el[0], &restart);
+    auto hints = scratch.resume(az[0], el[0]);
     sweep_grid(az, el, spread, aperture, full, hints, reuse, sum, half,
                [](auto& dest) {
                    return [&dest](Ray<T> p, T w, RayHint* cursor) { dest.add(p, w, cursor); };
-               }, restart);
+               });
     if (reuse) {
         for (unsigned k = 0; k < half.power.size(); ++k) half.power[k] = broadcast<T>(scratch.half.power[k]);
         half.total = broadcast<T>(scratch.half.total);
@@ -631,7 +635,7 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
     if (full < 1) {
         const ExtentScratch::Key key{layout, el, spread.first, spread.second, arc_cap};
         const bool reuse = scratch && spread.first > 330 && scratch->key == key;
-        RayHint* hint = scratch ? scratch->resume(az, el) : nullptr;
+        auto hint = scratch ? scratch->resume(az, el) : GridStart{};
         // A specialized sweep only selects the hemisphere inside the ray loop.
         // Keep dense dispatch on targets where contraction changes rounding.
         const auto sweep = [&](auto target) {

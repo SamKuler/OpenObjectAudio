@@ -216,16 +216,19 @@ void restarted_grids() {
     constexpr std::array rear{-160., -110., 110., 160.};
     std::array<RayHint*, rear.size()> grids{};
     for (unsigned i = 0; i < rear.size(); ++i) {
-        bool restart;
-        grids[i] = scratch.resume(rear[i], 0., &restart);
-        if (!restart) throw std::runtime_error("distant PSR path reused stale ray hints");
+        const auto start = scratch.resume(rear[i], 0.);
+        grids[i] = start.hints;
+        if (!start.seed_base || !start.seed_polar) throw std::runtime_error("distant PSR path reused stale ray hints");
         for (unsigned j = 0; j < i; ++j)
             if (grids[j] == grids[i]) throw std::runtime_error("restarted PSR paths displaced each other");
     }
     for (unsigned i = 0; i < rear.size(); ++i) {
-        bool restart;
-        if (scratch.resume(rear[i] + .5, .5, &restart) != grids[i] || restart)
+        const auto above = scratch.resume(rear[i] + .5, .5);
+        if (above.hints != grids[i] || above.seed_base || above.seed_polar)
             throw std::runtime_error("lost PSR grid on the block after a restart");
+        const auto below = scratch.resume(rear[i] + .5, -.5);
+        if (below.hints != grids[i] || below.seed_base || !below.seed_polar)
+            throw std::runtime_error("crossing should refresh only the rotated PSR grid");
     }
 }
 
