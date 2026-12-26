@@ -187,13 +187,22 @@ ooa render surround.dtsx --target 5.1 --output surround.wav \
 
 ### 用参考波形校准声道顺序
 
-已有相同时间轴、增益处理前的具名参考 WAVE 时，[离线工具](../../tools/dts_ace_order.py)可以核对未知的编码顺序。参考可只含部分声道，采样率、起点和帧数须与解码结果一致。以下命令使用三条已知信号校准 5.1.4 测试流。
+已有增益处理前的具名参考 WAVE 时，[离线工具](../../tools/dts_ace_order.py)可以核对未知的编码顺序。参考可只含部分声道，采样率须与解码结果一致。默认要求参考覆盖整段解码输出。以下命令使用三条已知信号校准 5.1.4 测试流。
 
 ```sh
 python3 tools/dts_ace_order.py ooa input.dtsx reference.wav --reference-order FL,TFR,TBL --atol 1e-6
 ```
 
-程序逐样本比较整段信号，保留与流分组和已知角色相符的顺序。工具把所有候选共有的位置回传解码器，复核各个 PCM 平面。
+只有片段时，用 `--reference-start` 给出第一份 WAVE 在解码输出中的起始采样。可以重复 `--reference-window 起始采样 顺序 文件` 增加参考，顺序填逗号分隔的角色短名，或填 `mask` 使用 WAVE 自带的声道掩码。起点均从零开始，按所选时间轴的采样帧计数，已扣除指定的预卷。每个片段须非空并完整落在输出内。
+
+```sh
+python3 tools/dts_ace_order.py ooa input.dtsx first.wav --reference-start 0 \
+    --reference-window 1536 FL,TFL,TBL last.wav --atol 1e-6
+```
+
+在[自写的 5.1.4 样例](../../tests/dts_ace.py)中，`first.wav` 用掩码标出 FL、TFL、TBL。两个片段各有 512 帧，分别覆盖 0–511 和 1,536–2,047。每段中有两组相同的立体声信号，单独比较均留下四种合法顺序，只能确认 LFE 和中置。两段中信号相同的组别不同，联合后只剩下 `LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR`。
+
+工具逐样本比较所有参考。同一角色在多份片段中出现时，候选位置须满足每一份参考的误差限。结合流分组和已知角色后，工具把所有候选共有的位置回传解码器，复核整段输出各个 PCM 平面的重排。片段模式下 `reference_windows` 逐项记录 `start_sample`、`frames` 与 `reference_order`。顶层 `frames` 为完整解码长度，`max_abs` 为各角色在所给片段上的最大绝对误差。校准假设这段码流中的编码角色顺序固定，参考证据仅覆盖提供的采样区间。
 
 | 结果 | 退出码 | 可用信息 |
 | --- | ---: | --- |
@@ -202,7 +211,7 @@ python3 tools/dts_ace_order.py ooa input.dtsx reference.wav --reference-order FL
 | `unmatched` | 1 | 当前参考与声道约束没有共同的解 |
 | 输入错误 | 2 | 检查声道名、采样率、对齐和输入格式 |
 
-校准时可以用 `--ace-source-order` 传入已有提示。跨次传递的提示仅保留已知槽位。需要联合检查多路约束时，将这些参考声道放进同一份 WAVE。解码工具返回角色编号时，报告的 `ace_source_roles` 可直接用于 Python 的 `ace_source_order`。C 宿主将其中的 `null` 换成 `OOA_DTS_ACE_UNKNOWN_ROLE`，保留数组长度。部分绑定可读取编码顺序的 PCM，渲染需要完整绑定。
+校准时可以用 `--ace-source-order` 传入已有提示。跨次传递的提示仅保留已知槽位。需要联合检查多路约束时，在同一次调用中提供全部参考。解码工具返回角色编号时，报告的 `ace_source_roles` 可直接用于 Python 的 `ace_source_order`。C 宿主将其中的 `null` 换成 `OOA_DTS_ACE_UNKNOWN_ROLE`，保留数组长度。部分绑定可读取编码顺序的 PCM，渲染需要完整绑定。
 
 参考取自剪辑后的 MP4 时，给校准工具和 `ooa streams decode dts-ace` 传入 `--timeline movie`。两者按影片时间轴处理重排、重复和空编辑。默认的 `coded` 按码流顺序读取。非零 `--preroll` 只用于编码时间轴。文件命令的 `--dts-ace-order` 和码流命令的 `--ace-source-order` 都接受长名与短名。
 

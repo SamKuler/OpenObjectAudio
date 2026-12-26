@@ -374,6 +374,14 @@ class AceFileTests(unittest.TestCase):
         self.reject_render(self.movie, "--stream", "1", *partial, target="5.1.4")
         combined = self.calibrate(edited[1:], 0xc000, *movie_options, "--ace-source-order", partial[1])
         self.assertEqual(combined, order)
+        # The second excerpt starts at the edit boundary in output samples,
+        # even though its first coded sample is 3,691.
+        from verify_audio_tests import write_wave
+        last = self.raw.with_name("last.wav")
+        write_wave(last, 48000, [edited[2][102:]], extensible=True, mask=0x8000)
+        excerpts = self.calibrate([p[:102] for p in edited[:2]], 0x4001, *movie_options,
+                                  "--reference-start", "0", "--reference-window", "102", "mask", last)
+        self.assertEqual(excerpts, order)
         opts = "--stream", "1", *combined
         _, frames = self.inspect(self.movie, units, offsets[1], *opts, binding="external", roles=TEST_ORDER_514)
 

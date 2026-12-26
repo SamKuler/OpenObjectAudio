@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Recover an ACE source order from a time-aligned, pre-gain reference WAVE.
 
-The WAVE can contain a subset of the declared speakers. For edited MP4
-references, select --coded-stream N --timeline movie. Compare all selected
-samples. Replay the shared slots of all matching orders through the decoder.
+Each WAVE can cover a subset of declared speakers and a known sample range.
+For edited MP4 references, select --coded-stream N --timeline movie. Compare
+all supplied samples. Replay shared slots of all matching orders through the decoder.
 Use ace_source_roles with the host API, keeping null positions unknown.
 Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input errors.
 """
@@ -29,13 +29,17 @@ WAVE_NAMES = {
 }
 
 
-def reference_roles(wave, order, info):
-    if (wave.sample_rate, wave.frames) != (info['sample_rate'], info['frames']):
+def reference_roles(wave, order, info, start):
+    if wave.sample_rate != info['sample_rate']:
+        raise ValueError(f"reference must use {info['sample_rate']} Hz")
+    if start is None and wave.frames != info['frames']:
         raise ValueError(f"reference must contain {info['frames']} frames at {info['sample_rate']} Hz")
+    if not wave.frames or (start is not None and not 0 <= start <= info['frames'] - wave.frames):
+        raise ValueError('reference window must be nonempty and fit in the decoded timeline')
     names = [WAVE_NAMES[name] for name in mask_layout(wave)['speakers'] or []]
     if wave.channel_mask and not names:
         raise ValueError('unrecognized reference speaker mask')
-    if order is not None:
+    if order is not None and order != 'mask':
         roles = order.split(',')
         if roles[:len(names)] != names:
             raise ValueError('reference order disagrees with the WAVE speaker mask')
@@ -47,27 +51,27 @@ def reference_roles(wave, order, info):
     return names
 
 
-def match_planes(pcm, wave, roles, known, slots, atol):
-    """Keep each reference role's maximum error for all still compatible slots."""
-    peaks = {role: {i: 0.0 for i, name in enumerate(known) if name in (None, role)} for role in roles}
-    with pcm.open('rb') as raw:
-        while wave.remaining:
-            reference = floats(wave.read(CHUNK_FRAMES))
-            if not all(map(math.isfinite, reference)):
-                raise ValueError('non-finite reference sample')
-            count = len(reference) // wave.channels * len(known)
-            actual = floats(raw.read(4 * count))
-            if len(actual) != count:
-                raise ValueError('incomplete decoder output')
-            for j, role in enumerate(roles):
-                plane = reference[j::wave.channels]
-                for i in list(peaks[role]):
-                    error = max(abs(x - y) for x, y in zip(plane, actual[slots[i]::len(known)]))
-                    if error > atol:
-                        del peaks[role][i]
-                    else:
-                        peaks[role][i] = max(peaks[role][i], error)
-    return peaks
+def match_planes(raw, wave, roles, known, slots, atol, peaks):
+    """Intersect compatible coded slots and retain each surviving slot's worst error."""
+    for role in roles:
+        if role not in peaks:
+            peaks[role] = {i: 0.0 for i, name in enumerate(known) if name in (None, role)}
+    while wave.remaining:
+        reference = floats(wave.read(CHUNK_FRAMES))
+        if not all(map(math.isfinite, reference)):
+            raise ValueError('non-finite reference sample')
+        count = len(reference) // wave.channels * len(known)
+        actual = floats(raw.read(4 * count))
+        if len(actual) != count:
+            raise ValueError('incomplete decoder output')
+        for j, role in enumerate(roles):
+            plane = reference[j::wave.channels]
+            for i in list(peaks[role]):
+                error = max(abs(x - y) for x, y in zip(plane, actual[slots[i]::len(known)]))
+                if error > atol:
+                    del peaks[role][i]
+                else:
+                    peaks[role][i] = max(peaks[role][i], error)
 
 
 def assignments(info, peaks):
@@ -118,11 +122,24 @@ def calibrate(args, folder):
     # declared order, while the constraints still refer to coded slots.
     slots = ([info['speakers'].index(name) for name in known] if info['binding'] == 'external'
              else range(len(known)))
-    with FloatWave(args.reference) as wave:
-        roles = reference_roles(wave, args.reference_order, info)
-        peaks = match_planes(coded, wave, roles, known, slots, args.atol)
-    report = dict(frames=info['frames'], sample_rate=info['sample_rate'], reference_order=roles,
-                  atol=args.atol, decode_options=extra)
+    # Even two ambiguous excerpts can identify every pair. Keep their
+    # candidate sets until all the constraints have been applied.
+    references = [(args.reference_start, args.reference_order, args.reference)]
+    references.extend((int(start), order, Path(path)) for start, order, path in args.reference_window)
+    peaks = {}
+    windows = []
+    with coded.open('rb') as raw:
+        for start, order, path in references:
+            with FloatWave(path) as wave:
+                roles = reference_roles(wave, order, info, start)
+                offset = start or 0
+                raw.seek(4 * offset * len(known))
+                match_planes(raw, wave, roles, known, slots, args.atol, peaks)
+                windows.append(dict(start_sample=offset, frames=wave.frames, reference_order=roles))
+    report = dict(frames=info['frames'], sample_rate=info['sample_rate'],
+                  reference_order=windows[0]['reference_order'], atol=args.atol, decode_options=extra)
+    if args.reference_start is not None or args.reference_window:
+        report['reference_windows'] = windows
     if hints:
         report['input_source_order'] = args.ace_source_order
     orders = assignments(info, peaks)
@@ -158,7 +175,7 @@ def calibrate(args, folder):
         report['ace_source_roles'] = result['coded_role_ids']
     if partial:
         return dict(report, status='ambiguous', ace_source_hints=names)
-    errors = {role: peaks[role][common.index(role)] for role in roles}
+    errors = {role: scores[common.index(role)] for role, scores in peaks.items()}
     return dict(report, status='verified', ace_source_order=names, max_abs=errors)
 
 
@@ -168,6 +185,10 @@ def main():
     parser.add_argument('input', type=Path)
     parser.add_argument('reference', type=Path)
     parser.add_argument('--reference-order', help='reference channels in WAVE order, e.g. TBL,TFR,Ls')
+    parser.add_argument('--reference-start', type=int, metavar='SAMPLE',
+                        help='first sample of the reference in decoded PCM (default: require a full-length WAVE)')
+    parser.add_argument('--reference-window', nargs=3, action='append', default=[], metavar=('SAMPLE', 'ORDER', 'WAVE'),
+                        help='additional reference at a decoded sample offset; use mask or a comma-separated order. Repeatable')
     parser.add_argument('--ace-source-order', help='known coded slots from an earlier calibration, _ for unknown')
     parser.add_argument('--atol', type=float, default=0, help='absolute error allowed per sample (default 0)')
     for name in DECODE_OPTIONS:

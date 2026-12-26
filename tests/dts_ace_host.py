@@ -112,9 +112,9 @@ def check_calibration(host, tool, library, units, pcm):
         source.write_bytes(b''.join(units))
         reference = Path(tmp) / 'reference.wav'
 
-        def match(mask, plane, expected, hints=None):
+        def match(mask, plane, expected, hints=None, *options):
             write_wave(reference, 48000, [plane], extensible=True, mask=mask)
-            command = [sys.executable, '-B', script, tool, source, reference, '--atol', '1e-6']
+            command = [sys.executable, '-B', script, tool, source, reference, '--atol', '1e-6', *options]
             if hints:
                 command.extend(['--ace-source-order', hints])
             result = subprocess.run(command, capture_output=True)
@@ -146,6 +146,15 @@ def check_calibration(host, tool, library, units, pcm):
         # Complete hints make the first decode emit declared order.
         match(0x1, front, complete, verified)
         match(0x1, rear, None, first)
+
+        # Independent excerpts cross an AU boundary and include the drained tail.
+        # Confirm the resulting role IDs through both C and Python consumers.
+        top, back = Path(tmp) / 'top.wav', Path(tmp) / 'back.wav'
+        write_wave(top, 48000, [high[997:1060]])
+        write_wave(back, 48000, [rear[-240:]], extensible=True, mask=0x8000)
+        match(0x1, front[768:910], complete, None, '--reference-start', '768',
+              '--reference-window', '997', 'TFR', top,
+              '--reference-window', str(len(rear) - 240), 'mask', back)
 
 
 def check_hints(library, units, pcm):

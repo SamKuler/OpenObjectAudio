@@ -1095,8 +1095,8 @@ def check_reference_order(tool):
         source = Path(folder) / 'source.dtsx'
         wave = Path(folder) / 'reference.wav'
 
-        def run(expected_status, *options):
-            result = subprocess.run([sys.executable, '-B', script, tool, source, wave, '--atol', '1e-6', *options],
+        def run(expected_status, *options, reference_file=wave):
+            result = subprocess.run([sys.executable, '-B', script, tool, source, reference_file, '--atol', '1e-6', *options],
                                     capture_output=True)
             if expected_status == 'invalid':
                 if result.returncode != 2 or result.stdout:
@@ -1168,6 +1168,42 @@ def check_reference_order(tool):
             source.write_bytes(surround_frame([spectral(False, False), payload, payload], False))
             write_wave(wave, 48000, signals * 2)
             run('ambiguous', '--reference-order', 'Ls,Rs,FL,FR')
+
+        # The first and last half-windows have no overlap from the other AU.
+        # Each leaves two pairs of identical stereo signals. Their partitions
+        # cross, so the two sets of constraints have exactly one common order.
+        patterns = ((0, 0, 1, 1), (2, 3, 2, 3))
+        source.write_bytes(b''.join(surround_frame([spectral(False, False),
+                                                    *(spectral(True, False, i) for i in pattern)], False)
+                                    for pattern in patterns))
+        left = [expected(True, 1, i)[0] for i in range(4)]
+        half = N // 2
+        head = [left[patterns[0][i]][:half] for i in (3, 1, 0)]
+        tail = [left[patterns[1][i]][half:] for i in (3, 1, 0)]
+        head[0][-1] += 5e-7
+        other = Path(folder) / 'later.wav'
+        write_wave(wave, 48000, head, extensible=True, mask=0x9001)
+        write_wave(other, 48000, tail)
+        first = run('ambiguous', '--reference-start', '0')
+        last = run('ambiguous', '--reference-start', str(3 * half), '--reference-order', 'FL,TFL,TBL',
+                   reference_file=other)
+        if any(r['ace_source_hints'].split(',') != ['LFE', 'FC'] + ['_'] * 8 for r in (first, last)):
+            raise AssertionError((first, last))
+        options = ('--reference-start', '0', '--reference-window', str(3 * half), 'FL,TFL,TBL', other)
+        report = run('verified', *options)
+        if (report['ace_source_order'] != order or report['frames'] != 2 * N
+                or not 4e-7 < report['max_abs']['FL'] <= 1e-6
+                or [(w['start_sample'], w['frames']) for w in report['reference_windows']] != [(0, half), (3 * half, half)]):
+            raise AssertionError(report)
+        reverse = run('verified', '--reference-start', str(3 * half), '--reference-order', 'FL,TFL,TBL',
+                      '--reference-window', '0', 'mask', wave, reference_file=other)
+        if reverse['ace_source_order'] != order or reverse['max_abs'] != report['max_abs']:
+            raise AssertionError(reverse)
+        run('invalid')  # A short primary WAVE needs an explicit offset.
+        run('invalid', '--reference-start', '-1')
+        run('invalid', '--reference-start', '0', '--reference-window', str(3 * half + 1), 'FL,TFL,TBL', other)
+        write_wave(other, 48000, [head[1]])
+        run('unmatched', '--reference-start', '0', '--reference-window', '0', 'FL', other)
 
 
 def check_streamset_ids(tool):
