@@ -1994,7 +1994,13 @@ enum {
        Accept a single bed declaring LFE and LFE2 in its first and
        second direct substreams (TS 103 190-2 clause 6.3.2.10.6).
        Ordinary single-LFE and full-band groups keep their layouts. */
-    OOA_AC4_DIRECT_DUAL_LFE = 33554432u
+    OOA_AC4_DIRECT_DUAL_LFE = 33554432u,
+    /* ABI 1.119. Query OOA_CAP_AC4_DIRECT_SLOTS or OOA_CAP_AC4_AJOC_SLOTS
+       with this flag alone. For ac4_create, add it to DIRECT_BIND_SLOTS
+       or to AJOC_BIND_SLOTS with a Full mode. At md_compat 7 the selected
+       group may then deliver up to 30 full-band signals, including the
+       complete SR15.9.5.1 ISF. Existing LFE options and ordering apply. */
+    OOA_AC4_WIDE_OBJECTS = 67108864u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -2075,7 +2081,8 @@ typedef struct {
        ABI 1.102: also direct objects with OOA_AC4_DIRECT_LFE.
        OOA_AC4_OBJECT_SIGNALS_DUAL_LFE_FIRST (1.115): signals 0 and 1
        are LFE and LFE2 of the same bed, followed by 1 to 17 full-band
-       signals. PCM, slots and updates share this order. */
+       signals. With OOA_AC4_WIDE_OBJECTS the full-band limit rises to
+       30 for direct and Full outputs. PCM, slots and updates share this order. */
     uint32_t reserved_after_emdf, channel_mode;
     /* ABI 1.64. Preserve 1.63 tail padding. Updates are in time order
        then signal order. With bound or reconstructed objects, retain values until

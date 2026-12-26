@@ -290,6 +290,28 @@ class Ac4Scene(unittest.TestCase):
                     phase = min(1, max(0, (2048*(i%2)+t-44)/513))
                     self.assertAlmostEqual(plane[t], gain*x*phase, delta=2e-8)
 
+    def test_wide_isf_zenith_render(self):
+        caps = library.capability_report()
+        if not (caps.get("ac4_ajoc_wide_objects") and caps["features"]["isf"]):
+            self.skipTest("requires wide A-JOC and ISF matrices")
+        from fixtures.ac4_wide import full
+
+        # Only Z1 and the dedicated LFE are active. TS 103 190-2 A.2.1
+        # sends Z1 equally to the four upper speakers in a 5.1.4 room.
+        units = [full(i, mode="wet", index=12, zenith_only=True) for i in range(3)]
+        with library.ac4_reader(ajoc="wet", bind_slots=True, wide_objects=True) as reader:
+            blocks = list(reader.decode(units))
+        outputs = list(render_objects(library, blocks, layout="5.1.4"))
+        self.assertEqual(len(outputs), 3)
+        for b, out in zip(blocks, outputs):
+            self.assertEqual((b.channels, b.frames, out.start_sample), (31, 400, b.start_sample))
+            self.assertTrue(any(out.planes[3]) and any(out.planes[6]))
+            for t, (lfe, zenith) in enumerate(zip(b.pcm[::31], b.pcm[30::31])):
+                phase = min(1, max(0, (b.start_sample+t-6)/513))
+                expected = (0, 0, 0, lfe, 0, 0) + (.375159*zenith,) * 4
+                for plane, gain in zip(out.planes, expected):
+                    self.assertAlmostEqual(plane[t], phase*gain, delta=2e-8)
+
     def test_signed_isf_and_points(self):
         caps = library.capabilities()
         if not caps.get('ac4_ajoc_slots'):

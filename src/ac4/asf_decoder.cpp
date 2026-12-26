@@ -304,6 +304,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     if (program.md_compat == 0 || (program.md_compat >= 4 && program.md_compat < 7))
         return {"invalid AC-4 object presentation compatibility level"};
     constexpr unsigned tracks[]{0, 6, 8, 10};
+    const auto limit = allow_wide_objects_ && bind_slots ? max_wide_fullband_objects : max_fullband_objects;
     if (!ajoc) {
         const auto fullband = total_objects(group) - lfe.metadata.has_value() - lfe.second.has_value();
         if (!fullband) return {"unsupported AC-4 direct object group without full-band objects"};
@@ -311,7 +312,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
             return {"AC-4 object substreams exceed md_compat level"};
         // Level 7 has no syntax limit. Bound the output profile before
         // retaining fragments or allocating per-signal transform banks.
-        if (fullband > max_fullband_objects) return {"unsupported AC-4 direct object count"};
+        if (fullband > limit) return {"unsupported AC-4 direct object count"};
     } else if (program.md_compat != 7) {
         if (adaptive && audio.ajoc_downmix_count - audio.lfe > tracks[*program.md_compat])
             return {"AC-4 A-JOC downmix exceeds md_compat level"};
@@ -320,7 +321,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     }
     if (reconstructs(output)) {
         if ((!adaptive && audio.lfe && output != Output::ajoc_wet) || (!audio.ajoc_dynamic_only && !bind_slots) ||
-            audio.object_count > max_fullband_objects + audio.lfe)
+            audio.object_count > limit + audio.lfe)
             return {"unsupported AC-4 A-JOC reconstruction profile"};
     }
     const bool binds_ajoc = adaptive || reconstructs(output);

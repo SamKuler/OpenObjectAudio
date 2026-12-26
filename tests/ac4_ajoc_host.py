@@ -69,6 +69,42 @@ class AjocCore(unittest.TestCase):
 
 
 class AjocObjects(unittest.TestCase):
+    def test_full_wide_isf(self):
+        if not library.capability_report().get('ac4_ajoc_wide_objects'):
+            self.skipTest('requires wide A-JOC reconstruction')
+        from fixtures.ac4_hfr import fragment
+        from fixtures.ac4_wide import full, isf_slots
+
+        for mode in ('objects', 'wet', 'adaptive'):
+            opts = dict(ajoc=mode, bind_slots=True)
+            low = int(mode != 'objects')
+            units = [full(i, mode=mode, index=3) for i in range(3)]
+            with self.subTest(mode=mode), library.ac4_reader(**opts) as reader:
+                with self.assertRaises(ooa.Error) as old:
+                    reader.push(units[0])
+                self.assertEqual(old.exception.status_name, 'unsupported')
+            with library.ac4_reader(**opts, wide_objects=True) as reader:
+                for invalid, expected in ((full(0, mode=mode, extra=True), 'unsupported'),
+                                          (full(0, mode=mode, compat=3), 'corrupt')):
+                    with self.assertRaises(ooa.Error) as failed:
+                        reader.push(invalid)
+                    self.assertEqual(failed.exception.status_name, expected)
+                    reader.reset()
+                regular = list(reader.decode(units))
+            packets = [p for i, unit in enumerate(units) for p in fragment(unit, 11, 4, 4*i, umx_assignment_bits=5)]
+            with library.ac4_reader(**opts, wide_objects=True, hfr=True) as reader:
+                split = list(reader.decode(packets))
+            self.assertEqual((len(regular), len(split)), (3, 3))
+            for i, (block, ref) in enumerate(zip(split, regular)):
+                self.assertEqual((block.channels, block.lfe_count, block.start_sample, block.frames),
+                                 (30+low, low, ref.start_sample, ref.frames))
+                self.assertEqual([(s.kind, s.isf_format, s.isf_ring, s.isf_number) for s in block.slots[low:]],
+                                 [(3, 5, ring, k) for ring, k in isf_slots()])
+                self.assertEqual([u.signal_index for u in block.object_updates],
+                                 list(range(30+low)) if not i else [])
+                self.assertEqual((block.pcm, block.object_updates, block.slots), (ref.pcm, ref.object_updates, ref.slots))
+                self.assertTrue(all(any(block.pcm[ch::block.channels]) for ch in range(block.channels)))
+
     def test_full_assignment_selection(self):
         if not library.capabilities().get('ac4_ajoc_slots'):
             self.skipTest('requires A-JOC assignments')

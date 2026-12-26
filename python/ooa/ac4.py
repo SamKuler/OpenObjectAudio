@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Iterable, Iterator, Mapping
 
-from . import AC4_DIRECT_DUAL_LFE, Array, CapabilityError, F64, FEATURES, I64, OK, OUT_HEADER, P, U32, unsigned
+from . import (AC4_DIRECT_DUAL_LFE, AC4_WIDE_OBJECTS, Array, CapabilityError, F64, FEATURES,
+               I64, OK, OUT_HEADER, P, U32, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 from .scene import SignalSlot, SlotStruct, copy_slots
 
@@ -262,13 +263,13 @@ class Config(C.Structure):
              qin_order: bool = False, bind_slots: bool = False, allow_distributed_beds: bool = False,
              direct_qmf: bool = False, direct_lfe: bool = False, direct_dual_lfe: bool = False,
              bind_zones: bool = False, bind_divergence: bool = False, bind_width: bool = False,
-             bind_anchors: bool = False, hfr: bool = False,
+             bind_anchors: bool = False, hfr: bool = False, wide_objects: bool = False,
              presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
                             ("grouped_channels", grouped_channels), ("direct_objects", direct_objects), ("bind_oamd", bind_oamd),
                             ("qin_order", qin_order), ("bind_slots", bind_slots),
-                            ("allow_distributed_beds", allow_distributed_beds),
+                            ("allow_distributed_beds", allow_distributed_beds), ("wide_objects", wide_objects),
                             ("direct_qmf", direct_qmf), ("direct_lfe", direct_lfe),
                             ("direct_dual_lfe", direct_dual_lfe), ("bind_zones", bind_zones),
                             ("bind_divergence", bind_divergence), ("bind_width", bind_width),
@@ -286,6 +287,8 @@ class Config(C.Structure):
         bound = bind_oamd or ajoc not in (None, "core")
         if bind_slots and not bound:
             raise ValueError("bind_slots requires bound direct objects, adaptive Core or Full A-JOC")
+        if wide_objects and (not bind_slots or ajoc == "adaptive_core"):
+            raise ValueError("wide_objects requires bind_slots=True with direct objects or Full A-JOC")
         if allow_distributed_beds and not bind_slots:
             raise ValueError("allow_distributed_beds requires bind_slots=True")
         feature = "ac4_asf"
@@ -323,6 +326,12 @@ class Config(C.Structure):
         elif multichannel:
             config.required_flags = _AC4_ASF_MULTICHANNEL
             feature = "ac4_asf_multichannel"
+        if wide_objects:
+            if direct_objects and not library.can_decode_ac4_direct_wide_objects():
+                raise CapabilityError("ac4_direct_wide_objects", recognized=library.abi >= (1, 119))
+            if ajoc and not library.can_decode_ac4_ajoc_wide_objects():
+                raise CapabilityError("ac4_ajoc_wide_objects", recognized=library.abi >= (1, 119))
+            config.required_flags |= AC4_WIDE_OBJECTS
         if direct_dual_lfe:
             if not library.can_decode_ac4_direct_dual_lfe():
                 raise CapabilityError("ac4_direct_dual_lfe", recognized=library.abi >= (1, 115))
@@ -397,7 +406,10 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     as A-JOC, with or without separate OAMD (ABI 1.75).
     For direct signals, combine bind_oamd=True and bind_slots=True to
     identify beds, ISF and dynamic points in group declaration order
-    (ac4_direct_slots). Add direct_lfe=True to accept one LFE in the
+    (ac4_direct_slots). With bind_slots=True, wide_objects=True supports
+    direct or Full A-JOC groups with up to 30 full-band signals, including
+    SR15.9.5.1, at md_compat 7 (ABI 1.119).
+    Add direct_lfe=True to accept one LFE in the
     group. A bed must include its LFE in the first substream of that bed.
     ABI 1.102 accepts b_lfe in the first direct substream. With
     ac4_direct_substreams (ABI 1.103), any dynamic substream may signal it.

@@ -100,13 +100,13 @@ def flat(groups):
     return [p for g in groups for p in g]
 
 
-def group_dsi(index, fraction, entries=((0, None, 0b0100),) * 2, count=None, stereo=False):
+def group_dsi(index, fraction, entries=((0, None, 0b0100),) * 2, count=None, stereo=False, compat=1):
     """Part 2 E.10.1/E.11.1 for one object-coded group.
 
     entries: (dsi_sf_multiplier, upmix objects for A-JOC or None, object
     composition bits bed/dynamic/ISF/reserved) per substream.
     """
-    fields = [(31, 5), (1, 3), (0, 1), (0, 2), (fraction // 2, 2), (0, 15), (int(stereo), 1)]
+    fields = [(31, 5), (compat, 3), (0, 1), (0, 2), (fraction // 2, 2), (0, 15), (int(stereo), 1)]
     if stereo:
         fields += [(1, 5), (1, 24)]  # L/R presentation with two object-coded substreams.
     fields += [(0, 2)]  # b_presentation_core_differs, b_presentation_filter
@@ -299,6 +299,26 @@ class ContainerLanes(Base):
 
 class QmfLanes(Base):
     kind = 'ac4-objects-qmf'
+
+    def test_wide_isf_group_across_movie_fragments(self):
+        from fixtures.ac4_wide import direct, isf_slots
+
+        # Six full-band substreams plus presentation and OAMD. Each
+        # audio frame crosses four transmissions. Start a new fragment
+        # on the independent AU with the changed physical slot order.
+        parts = flat(direct(i, index=11, fraction=4) for i in range(3))
+        dsi = group_dsi(11, 4, entries=((0, None, 0b0010),)*6, compat=7)
+        declared = ('--assignment', 'declared')
+        raw = b''.join(direct(i, index=3) for i in range(3))
+        report, pcm = self.decode(raw, *declared)
+        self.assertEqual((report['channels'], report['frames'], report['wide_objects']), (30, 4804, True))
+        slots = [dict(kind='isf', format=5, ring='MULZ'[ring], number=k) for ring, k in isf_slots()]
+        self.assertEqual(report['slot_ranges'], [dict(first_frame=0, frames=4804, slots=slots)])
+        for data in (track(parts, 11, 4, dsi=dsi),
+                     fragmented(parts, 11, 4, splits=[8], origin=2**37+88, dsi=dsi)):
+            info, actual = self.decode(data, *declared, *MOVIE)
+            self.assertEqual(info['slot_ranges'], report['slot_ranges'])
+            self.assertEqual(actual, pcm)
 
     def test_qmf_fractions(self):
         for index, fraction in ((8, 2), (11, 4), (12, 2)):

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ac4_mp4 import bits
+from ac4_mp4 import bits, variable_bits
 from ac4_objects_cli import audio_data
 import ac4_rate_cli as rates
 import ac4_switch_cli as switching
@@ -58,17 +58,7 @@ def index_bits(value):
     # index(2): 0..2 directly, 3 + variable_bits(2) above that.
     if value < 3:
         return [(value, 2)]
-    rest, groups = value - 3, []
-    while True:
-        groups.append(rest & 3)
-        rest >>= 2
-        if not rest:
-            break
-        rest -= 1
-    out = []
-    for i, g in enumerate(reversed(groups)):
-        out += [(g, 2), (int(i + 1 < len(groups)), 1)]
-    return [(3, 2)] + out
+    return [(3, 2)] + variable_bits(value - 3)
 
 
 def group_frame(seq, lanes, *, independent=True, oamd=None, oamd_independent=None, slots=None,
@@ -125,7 +115,7 @@ def group_bits(lanes, slots, oamd_slot, oamd_independent, fs, lfe=(), assignment
 
 def packet(toc, payloads):
     total = len(payloads)
-    toc += [(total, 2)] if total < 4 else [(0, 2), ((total - 4) << 1, 3)]  # count() up to 7
+    toc += [(total, 2)] if total < 4 else [(0, 2)] + variable_bits(total - 4)
     raw = bits(toc + [(len(p), 11) for p in payloads]) + b''.join(payloads)
     return b'\xac\x40' + struct.pack('>H', len(raw)) + raw
 

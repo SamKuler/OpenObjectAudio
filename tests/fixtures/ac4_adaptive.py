@@ -98,8 +98,8 @@ def matrix(m, wet, *, hold=False, delta=False):
 
 
 def packet(m, lfe, seq, *, index=13, triple=False, wet=False, silence=False, spx=False,
-           dmx=None, umx=None, control=None, extension=False, counter=None, **options):
-    u = m + 1
+           dmx=None, umx=None, control=None, extension=False, counter=None, upmix=None, **options):
+    u = m + 1 if upmix is None else upmix
     options.setdefault('compat', 1 if m <= 6 else 2 if m <= 8 else 3 if m <= 10 else 7)
     fields = signals(m, lfe, seq, transform_length(index), triple, silence, spx)
     fields += dmx if dmx is not None else metadata(m, lfe, seq, True)

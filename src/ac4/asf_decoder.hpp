@@ -51,6 +51,7 @@ public:
     void set_allow_direct_lfe(bool enabled) noexcept { allow_direct_lfe_ = enabled; }
     // §6.3.2.10.6 permits a second named LFE in the same direct bed.
     void set_allow_direct_dual_lfe(bool enabled) noexcept { allow_direct_dual_lfe_ = enabled; }
+    void set_allow_wide_objects(bool enabled) noexcept { allow_wide_objects_ = enabled; }
     // With bind_slots, preserve the distribution flag for hosts using
     // one speaker per logical role (TS 103 448 §5.2.5, Table 6).
     void set_allow_distributed_beds(bool enabled) noexcept { allow_distributed_beds_ = enabled; }
@@ -175,6 +176,7 @@ private:
     bool allow_hfr_{};
     bool allow_direct_lfe_{};
     bool allow_direct_dual_lfe_{};
+    bool allow_wide_objects_{};
     bool allow_distributed_beds_{};
     std::vector<Synthesis> transforms_;
     FrameClock clock_;

@@ -202,6 +202,25 @@ def expected_pcm(index, phases, wide=False):
 class WetObjects(AjocFile):
     kind = 'ac4-ajoc-wet'
 
+    def test_wide_wet_zenith_and_lfe(self):
+        from fixtures.ac4_wide import full
+        units = [full(i, mode='wet') for i in range(3)]
+        report, data = self.run_file(b''.join(units), '--assignment', 'declared')
+        self.assertEqual((report['channels'], report['lfe_signal_index'], report['max_decorrelators']),
+                         (31, 0, 1))
+        pcm = struct.unpack('<190464f', data)
+        # Row 0 drives the decorrelator. Row 29 receives only its return.
+        # Use direct convolution and the Annex A F0 levels, including the
+        # two dependent AUs with no new matrix or metadata points.
+        dry, wet = 205/1024, 820/1024
+        x = list(analyze(2048, (1,), [8]*3))
+        y = decorrelate([[dry*wet*v for v in slot] for slot in x], 0)
+        m1 = [[dry*a + wet*b for a, b in zip(xi, yi)] for xi, yi in zip(x, y)]
+        z1 = [[wet*b for b in yi] for yi in y]
+        for ch, slots in ((0, analyze(2048, (0,), [32]*3)), (1, m1), (30, z1)):
+            expected = synthesize(slots, 2048, 3)
+            self.assertLess(max(abs(x-y) for x, y in zip(pcm[ch::31], expected)), 4e-9)
+
     def check_pcm(self, data, index, phases=range(5), wide=False):
         self.check_planes(data, list(expected_pcm(index, phases, wide)))
 

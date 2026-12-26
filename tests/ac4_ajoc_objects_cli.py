@@ -43,6 +43,22 @@ def basis(channel, spectra, n=2048):
 class DryObjects(AjocFile):
     kind = 'ac4-ajoc-objects'
 
+    def test_wide_isf_dry_rows(self):
+        from fixtures.ac4_wide import full
+        raw = b''.join(full(i) for i in range(3))
+        self.run_file(raw, reject=True)
+        report, data = self.run_file(raw, '--assignment', 'declared')
+        self.assertEqual((report['channels'], report['frames'], report['wide_objects']), (30, 6144, True))
+        pcm = struct.unpack('<184320f', data)
+        # Five independent IMDCT and QMF references. Six successive
+        # groups of rows select the same inputs with increasing gains.
+        for ch in range(5):
+            ref = qmf_uniform(basis(ch, [surround.SPECTRA[0]]*3), lambda t: 205/1024)
+            for group in range(6):
+                actual = pcm[5*group+ch::30]
+                error = max(abs(x - y*(group+1)) for x, y in zip(actual, ref))
+                self.assertLess(error, 4e-9, (group, ch))
+
     def test_signal_order_and_boundaries(self):
         packets = program(3)
         raw = b''.join(packets)

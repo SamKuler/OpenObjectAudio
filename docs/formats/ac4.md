@@ -191,11 +191,11 @@ EMDF 子流按 [Part 1 表 18](https://www.etsi.org/deliver/etsi_ts/103100_10319
 | 命令 | 交付内容 |
 | --- | --- |
 | `ooa streams decode ac4-ajoc-core input.ac4 bed.f32le` | 静态 5.0 或 5.1 下混，顺序为 L、R、C、Ls、Rs 和可选 LFE，采用下文的 IMDCT 输出时钟 |
-| `ooa streams decode ac4-ajoc-objects input.ac4 signals.f32le` | 由静态 5.0 重构 1–17 路动态对象，使用干声矩阵和段内或[组时序](ac4-oamd.md#a-joc-组时序)。支持帧率索引 0–13 |
-| `ooa streams decode ac4-ajoc-wet input.ac4 signals.f32le` | 同一帧率和时序，支持静态 5.0 或 5.1、0–7 个去相关器。带 LFE 时先交付该路，再交付 1–17 路全频对象 |
+| `ooa streams decode ac4-ajoc-objects input.ac4 signals.f32le` | 由静态 5.0 默认重构 1–17 路动态对象，使用干声矩阵和段内或[组时序](ac4-oamd.md#a-joc-组时序)。支持帧率索引 0–13 |
+| `ooa streams decode ac4-ajoc-wet input.ac4 signals.f32le` | 同一帧率和时序，支持静态 5.0 或 5.1、0–7 个去相关器。带 LFE 时先交付该路，再交付全频对象，默认上限为 17 路 |
 | `ooa streams decode ac4-ajoc-adaptive input.ac4 signals.f32le` | 以 1–16 路自适应下混和可选 LFE 重构动态对象。两段均可使用组时序，上混还可继承本帧的下混时序 |
 
-自适应 Core 和 Full 的[信号身份](ac4-ajoc.md#信号身份)可包含声床、ISF 和动态点。自适应 Core 使用 `ooa streams decode ac4-ajoc-adaptive-core`，四路及以上全频下混选用 `ac4-ajoc-adaptive-core-qin`。两个 Core 模式均按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。Full 在索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
+兼容级别 7 的 Full 可用 `--assignment declared` 或 `--assignment distributed` 选择[最多 30 路全频信号](ac4-oamd.md#全频信号上限)。自适应 Core 和 Full 的[信号身份](ac4-ajoc.md#信号身份)可包含声床、ISF 和动态点。自适应 Core 使用 `ooa streams decode ac4-ajoc-adaptive-core`，四路及以上全频下混选用 `ac4-ajoc-adaptive-core-qin`。两个 Core 模式均按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。Full 在索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
 
 ## 直接编码的动态对象
 
@@ -224,7 +224,7 @@ ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 
 [Part 2 §§6.3.2.10.6–8](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=163) 用 `b_bed_start` 和 `b_isf_start` 区分起始与续接。OOA 的[绑定器](../../src/ac4/direct_slots.hpp)将起始子流的声明展开为完整列表。从该子流开始，每条子流按自己的宽度取用连续条目，余下条目须由紧随其后的同类子流接齐。缺少起始声明、续接类型不同或总数不符时返回 `unsupported`。
 
 - 床按[表 62](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=164)与[表 64、65](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=165)读取预设码、17 位逐扬声器掩码或 10 位组掩码，按表中声道次序展开。每次新建床时分配独立的 `instance`，从 0 起算。低频按[单路](#直接声床中的单个-lfe)或[同床双路](#直接声床中的双低频)规则绑定。
-- ISF 按表 61 的 M、U、L、Z 环顺序展开，环内从 1 编号。配置 0–4 分别有 4、8、10、14、15 路。配置 5 的 30 路超出组内 17 路全频上限。各配置仍受 [`md_compat` 限制](#多子流直接对象)。
+- ISF 按表 61 的 M、U、L、Z 环顺序展开，环内从 1 编号。配置 0–4 分别有 4、8、10、14、15 路。配置 5 对应 [SR15.9.5.1 的 30 路全频信号](ac4-oamd.md#全频信号上限)，可由六条各含 5 路的直接子流承载。各配置仍受 [`md_compat` 限制](#多子流直接对象)。
 - 组内有声床且组 OAMD 的 `b_bed_object_chan_distribute=1` 时，选用 `--assignment distributed` 接收[分布床](ac4-oamd.md#分布床)。此规则也适用于仅含 LFE 的声床与全频动态子流同组的情况。`declared` 遇到分布床返回 `unsupported`。
 
 两个命令都导出增益前的 PCM。JSON 摘要中的 [`slot_ranges`](ac4-mp4.md#按电影时间轴导出) 按实际写出的区间列出各路身份。`distributed` 还为每段写入布尔值 `distribute_bed_channels`，标志变化时另起区间。普通声床和没有床的组均报告 `false`。需要逐时刻的位置和增益时使用[宿主绑定接口](ac4-oamd.md#直接编码的信号身份)。
@@ -260,10 +260,12 @@ ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 
 - 组内每条音频子流使用独立的物理槽位，单独解码频谱并保留工具配置。同一组内重复引用一个槽位返回 `unsupported`。[不同呈现可共享音频子流](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=33)。普通直接编码共享同一段频谱时，音频宽度、独立性、时钟和 LFE 编码语法需一致。各组可用独立 OAMD 将相同信号分别绑定为床或动态对象。多个组共用同一 OAMD 时，即使各组音频独立编码，按信号顺序展开的静态或动态属性也须逐路一致。内嵌替代呈现元数据沿用同类限制。对象的重叠窗、重采样和 QMF 历史按声明位置延续。独立帧可以重排物理槽位。相依子流须留在原槽位并保持语法，否则返回 `unsupported AC-4 dependent substream change`。
 - 对白增强和 EMDF 计数取各子流之和或并集。对话参考电平和 DRC 仍来自呈现子流。
 - 起始帧要求所有子流独立。所有子流和呈现、OAMD 都独立时须设置全局 I 帧标志。
-- 每条流固定子流数和每条子流的对象数。按[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)，兼容级别 1、2、3 分别允许 6、8、10 路全频对象。级别 7 在表中不限轨数，libooa 的对象解码范围为 1–17 路全频对象，可另带 1 路 LFE 或同床的 LFE 与 LFE2。
+- 每条流固定子流数和每条子流的对象数。按[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)，兼容级别 1、2、3 分别允许 6、8、10 路全频对象。级别 7 在表中不限轨数，libooa 默认接收 1–17 路全频对象，绑定身份时可[显式扩展至 30 路](ac4-oamd.md#全频信号上限)，可另带 1 路 LFE 或同床的 LFE 与 LFE2。
 - 分片传输时每条子流按自己的物理位置单独重组，各子流的片边界可以不同，允许空片。同组子流共享呈现的分片数，同一传输帧内收齐后一次解码。单元内子流换槽、漏片或错位返回错误，诊断位置为该编码帧首片的起点。
 - 动态对象、床和 ISF 共用全频路数上限，`rate_fraction` 为 1、2、4。单路低频可由[动态子流](#直接对象的独立-lfe)或[声床](#直接声床中的单个-lfe)声明，双路低频须由[同一声床](#直接声床中的双低频)声明。A-JOC 与声道组的多子流组合返回 `unsupported`。
 - ABI 1.103 起，宿主查询 `OOA_CAP_AC4_DIRECT_SUBSTREAMS`（Python 为 `ac4_direct_substreams`），按[三档能力](../HOST_API.md#ac-4-的-c-接口)区分未构建、单子流和同组多子流的库。该能力不增加创建标志，也不放开 LFE。同为 ABI 1.100，`b60ecd5` 之前构建的库拒绝多子流组，之后构建的库能解码，因此支持直接对象的旧库按单子流对待。
+
+[30 路向量](../../tests/ac4_objects_host.py)将六个独立的 5.0 元素接成 SR15.9.5.1。在独立帧交换物理槽位，逐信号核对余弦合成结果。另以同床双低频和五条动态子流组成 32 路，核对分布标志、低频信号和四片传输下的重采样、预卷及排空。[容器测试](../../tests/ac4_direct_substreams_mp4.py)将六条 ISF 子流的同一段编码音频分别放入普通和分片 MP4，逐字节与整帧 QMF 输出比较。
 
 [测试](../../tests/ac4_direct_substreams.py)用自写的两条单对象子流核对组合输出。每路 PCM 和更新与同一对象单独编码的流逐值相同，与独立余弦和的误差小于 2×10⁻⁸。覆盖子流物理换位、1+2、2+1 和 1+1+1 的对象次序、29.97 fps 重采样、第二路损坏后的定位与恢复、重置、短缓冲重试和节目切换。A-JOC 构建另以 `ooa.ac4_direct_substreams_qmf` 核对[QMF 时钟](#直接对象的-qmf-时钟)下的逐路输出。[分片与容器测试](../../tests/ac4_direct_substreams_mp4.py)沿用同一组信号和位置，覆盖表 18 的 11 种分片组合、普通 MP4、单段和两段分片 MP4、电影时间轴裁剪、拼接、单元内重置与缺片恢复，两路输出与整帧及单对象流逐值相同。[ICL Forge](../../tools/ac4_interop/README.md) 对同一组输入输出的对象次序和属性与 libooa 一致，两路 PCM 与其单流解码逐值相同。
 
@@ -287,7 +289,7 @@ libooa 采用 B。LFE 在元素前单独读取，固定整帧变换，不参与�
 - C 读取器先查询 `OOA_CAP_AC4_DIRECT_LFE`，再在 `OOA_AC4_DIRECT_OBJECTS` 上追加 `OOA_AC4_DIRECT_LFE`。ABI 1.102 只保证首条子流的 LFE。ABI 1.103 起，另有 `OOA_CAP_AC4_DIRECT_SUBSTREAMS` 时，组内任一条动态子流可带单个 LFE。Python 使用 `direct_lfe=True`，块的 `lfe_first` 为真。选项可与 OAMD 绑定、QMF 时钟、HFR 和呈现选择器组合，`reset` 保留选项。不带 LFE 的组仍交付 `OOA_AC4_OBJECT_SIGNALS`。
 - 未追加该选项的读取器保持原有全频布局。遇到 `b_lfe=1` 时返回 `OOA_UNSUPPORTED`，诊断位于基础解码阶段，调用 `reset` 后可从独立帧重新解码全频对象。旧库将能力 65 报为 `OOA_UNSUPPORTED`，创建时也拒绝新标志。
 
-[测试](../../tests/ac4_direct_lfe.py)使用自写码流。LFE 与余弦和的最大误差为 4.7×10⁻¹⁰，与 Part 1 5.1 元素中同一组 `mono_data(1)` 位的 LFE 逐值相同。同一频谱分别作为 LFE 和全频对象编码时，IMDCT 与 QMF 输出逐值相同，增益和延迟一致。码字 1–4 的全频对象与不带 LFE 的同一元素逐值相同。按 A、C 读法写出的载荷在 B 下分别报告 `truncated AC-4 ASF field` 和 `unsupported AC-4 stereo A-SPX`。测试另覆盖物理换位、两子流组合、17 路全频上限、2 片和 4 片分片及普通 MP4。LFE 在第二条子流时，IMDCT、29.97 fps 重采样、QMF、分片、MP4、绑定 OAMD 和相依帧更新均与 LFE 在首条子流的同一组信号逐值相同。LFE 在中间子流且与双路元素同组、或以码字 0 单独位于末条子流时，各路分别与余弦和一致。增益码 11 按编码次序在全频对象、LFE、全频对象之间传递。ICL Forge 只在同一子流内取前一对象，子流首个对象取 0 dB，因此跨子流复制增益时两者不同，与有无 LFE 无关，仍需外部编码器裁定。[C 宿主](../../tests/ac4_host.c)与 [Python](../../tests/ac4_direct_lfe.py) 经公开接口核对 LFE 与余弦和、全频信号与不带 LFE 的码流逐值相同、绑定增益与位置、QMF、短输出结构的重试、重置后的首帧、损坏 AU 的诊断及恢复。[Python 场景测试](ac4-scene.md#使用)另核对 LFE 增益渐变、左右声像、扬声器顺序和节目切换。[内部解码器回归](../../tests/ac4_oamd_tests.cpp)将同组两条子流与 OAMD 绑定，检查 LFE 增益、全频位置、相依帧预测及两种输出时钟下的信号次序。
+[测试](../../tests/ac4_direct_lfe.py)使用自写码流。LFE 与余弦和的最大误差为 4.7×10⁻¹⁰，与 Part 1 5.1 元素中同一组 `mono_data(1)` 位的 LFE 逐值相同。同一频谱分别作为 LFE 和全频对象编码时，IMDCT 与 QMF 输出逐值相同，增益和延迟一致。码字 1–4 的全频对象与不带 LFE 的同一元素逐值相同。按 A、C 读法写出的载荷在 B 下分别报告 `truncated AC-4 ASF field` 和 `unsupported AC-4 stereo A-SPX`。测试另覆盖物理换位、两子流组合、默认的 17 路全频上限、2 片和 4 片分片及普通 MP4。LFE 在第二条子流时，IMDCT、29.97 fps 重采样、QMF、分片、MP4、绑定 OAMD 和相依帧更新均与 LFE 在首条子流的同一组信号逐值相同。LFE 在中间子流且与双路元素同组、或以码字 0 单独位于末条子流时，各路分别与余弦和一致。增益码 11 按编码次序在全频对象、LFE、全频对象之间传递。ICL Forge 只在同一子流内取前一对象，子流首个对象取 0 dB，因此跨子流复制增益时两者不同，与有无 LFE 无关，仍需外部编码器裁定。[C 宿主](../../tests/ac4_host.c)与 [Python](../../tests/ac4_direct_lfe.py) 经公开接口核对 LFE 与余弦和、全频信号与不带 LFE 的码流逐值相同、绑定增益与位置、QMF、短输出结构的重试、重置后的首帧、损坏 AU 的诊断及恢复。[Python 场景测试](ac4-scene.md#使用)另核对 LFE 增益渐变、左右声像、扬声器顺序和节目切换。[内部解码器回归](../../tests/ac4_oamd_tests.cpp)将同组两条子流与 OAMD 绑定，检查 LFE 增益、全频位置、相依帧预测及两种输出时钟下的信号次序。
 
 [ICL Forge](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/ERRATA.md#L622-L641) 采用同一读法。其解码器对上述 A、C 载荷同样拒绝。其编码器输出的“3.0 加 LFE、单路”两子流流和“5.0 加 LFE”单子流流，在 libooa QMF 输出中与其解码 PCM 相差 2,337 点，起始 352 点之后的每路相对误差不超过 1.2×10⁻⁷，LFE 标记、增益、优先级和全频位置一致。对 LFE 位于第二条子流、以及位于中间子流并与双路元素同组的自写码流，ICL Forge 把 LFE 列在编码序号 1。按上述映射后，其 PCM 与 libooa QMF 输出相差 2,337 点，起始 352 点之后的每路相对误差不超过 1.2×10⁻⁷（ICL Forge 输出按 1/32768 标度），LFE 标记、增益和全频位置一致。ICL Forge 拒绝码字 0 单独承载 LFE 的子流，与其位置无关。ICL Forge 与 libooa 依据同一份规范文本，不能替代商业编码器或解码器的对照。
 

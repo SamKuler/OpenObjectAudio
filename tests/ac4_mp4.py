@@ -12,6 +12,16 @@ def bits(fields):
     return int(s + '0' * (-len(s) % 8), 2).to_bytes((len(s) + 7) // 8, 'big')
 
 
+def variable_bits(value, width=2):
+    # Part 1 §4.2.2. Each continuation starts beyond all shorter words.
+    base = 1 << width
+    fields = [(value % base, width), (0, 1)]
+    while value >= base:
+        value = value // base - 1
+        fields[:0] = [(value % base, width), (1, 1)]
+    return fields
+
+
 def mono(seq, sync=True):
     # Self-authored mono presentation from ac4_probe_tests.cpp, 30000/1001 fps.
     return pack('>HB', seq << 4 | 4, 0xd4 | sync << 5) + bytes.fromhex('000020c0400006200000b80100')

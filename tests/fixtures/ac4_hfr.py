@@ -31,7 +31,12 @@ def _source(unit, index, dmx_assignment_bits=1, umx_assignment_bits=1, direct_as
         # b_ajoc, b_lfe, b_static_dmx, optional downmix count and assignment.
         pos += 3 + (4+dmx_assignment_bits)*(stream[pos+2] == '0')
         pos += 1 + 3*int(stream[pos])  # Common OAMD in the audio descriptor.
-        pos += 4 + 4*(stream[pos:pos+4] == '1111') + umx_assignment_bits
+        pos += 4
+        if stream[pos-4:pos] == '1111':
+            while stream[pos+3] == '1':
+                pos += 4
+            pos += 4
+        pos += umx_assignment_bits
     else:
         pos += 4 + direct_assignment_bits  # b_ajoc, n_objects_code, assignment.
     pos += 2  # b_sf_multiplier, b_bitrate_info

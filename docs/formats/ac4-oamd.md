@@ -18,7 +18,7 @@
 按 [ETSI TS 103 190-2 V1.3.1 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44)，单组对象的属性有两种来源。
 
 - 直接编码从同组的 `oamd_substream` 取得时序和 `oamd_dyndata_multi`。每条全频音频子流有 1、2、3 或 5 个对象，[多条子流](ac4.md#多子流直接对象)按声明次序连续编号。动态子流的 LFE 在本子流的属性中排第一，[声床中的 LFE](ac4.md#直接声床中的单个-lfe)按声道表序排列。两者均按非动态对象读取。独立性由 `b_oamd_ndot` 指定。
-- A-JOC 从音频子流的 `oamd_dyndata_single` 取得属性。自适应 Core 绑定下混信号，Full 绑定上混重构的 1–17 路全频对象，可另带 LFE，数量受[兼容级别](ac4-ajoc.md#码流选择与身份)限制。两段的独立性都由 `b_audio_ndot` 指定。位置、增益和活动状态各自预测，音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
+- A-JOC 从音频子流的 `oamd_dyndata_single` 取得属性。自适应 Core 绑定下混信号，Full 绑定上混重构的全频对象，默认最多 17 路，[显式选择](#全频信号上限)时可到 30 路，另可带一路 LFE，数量受[兼容级别](ac4-ajoc.md#码流选择与身份)限制。两段的独立性都由 `b_audio_ndot` 指定。位置、增益和活动状态各自预测，音频和更新按 [QMF 时钟](ac4-ajoc.md#qmf-时钟与边界)一同交付。
 
 按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性按码流的对象顺序传输。直接编码的全频信号采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC Full 全频对象采用重构矩阵行序。输出含 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于动态点对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
 
@@ -31,6 +31,27 @@
 - 每条更新从标定时刻起生效。全局 I 帧要求至少一次更新。其他帧可以显式给出零次更新，此时宿主收到空数组并继续保存前值。对应子流的独立标志控制首个更新块能否引用前一个块的属性。
 
 [分片传输](ac4.md#分片对象解码)时，组 OAMD 和音频数据按各自的子流边界重组。更新以完整编码帧的首个输出样本为原点，可以落在后续传输片内。连续解码时，帧首到本帧第一次更新之前沿用上次状态。起播、重置和序号 0 的拼接点默认要求全局 I 帧和独立的 OAMD。[显式选择呈现](ac4.md#选择呈现)时，所选音频、呈现元数据和所需的 OAMD 分别满足独立条件即可。若第一条更新晚于该段起点，之前的动态对象 PCM 缺少已知位置。需要从任意采样点恢复属性时，应从同一段更早的独立帧预卷，保留更新历史，只丢弃预卷 PCM。
+
+## 全频信号上限
+
+[Part 2 表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157) 将声床、ISF 和动态对象合计为全频路数，单独编码的低频另计。级别 1、2、3 的直接对象上限分别为 6、8、10 路，A-JOC 重构上限分别为 15、15、17 路。级别 7 解除表中的数量限制。libooa 默认接收至多 17 路全频信号。ABI 1.119 允许绑定信号身份的宿主在级别 7 选择 30 路上限，以容纳[表 61](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=163)中最大的完整 ISF。
+
+C 宿主按下表选择查询项，将 `required_flags` 单独设为 `OOA_AC4_WIDE_OBJECTS`。创建读取器时，把同一标志加入原有的绑定选项。Python 使用 `bind_slots=True, wide_objects=True`，也适用于 `ac4_playback` 的逐节目配置。
+
+| 路径 | C 能力查询项 | 创建所需的绑定选项 | Python 能力报告键 |
+| --- | --- | --- | --- |
+| 直接编码 | `OOA_CAP_AC4_DIRECT_SLOTS` | `DIRECT_OBJECTS`、`BIND_OAMD`、`DIRECT_BIND_SLOTS` | `ac4_direct_wide_objects` |
+| A-JOC Full | `OOA_CAP_AC4_AJOC_SLOTS` | 一种 Full 模式和 `AJOC_BIND_SLOTS` | `ac4_ajoc_wide_objects` |
+
+```python
+with library.ac4_reader(ajoc="wet", bind_slots=True, wide_objects=True) as reader:
+    for block in reader.decode(chunks):
+        consume(block.start_sample, block.frames, block.channels, block.slots, block.pcm)
+```
+
+上表的创建选项均带 `OOA_AC4_` 前缀。直接编码沿用 `DIRECT_LFE` 与 `DIRECT_DUAL_LFE` 的要求，最多交付 32 路。A-JOC Full 含独立 LFE 时最多交付 31 路。自适应 Core 仍受 4 位下混数量字段限制，最多 16 路全频信号。按实际 `channels` 读取每个采样点，按 `object_update_count` 读取更新。最多 7 个更新时刻的 32 路编码帧可交付 224 条更新。超过 30 路全频的级别 7 输入返回 `unsupported`，超出较低兼容级别声明的码流返回 `corrupt`。
+
+文件工具用 `--assignment declared` 或 `--assignment distributed` 选择该范围。实际交付超过 17 路全频信号时，摘要附加 `wide_objects=true`。SR15.9.5.1 的 30 个槽位按 M1–M15、U1–U9、L1–L5、Z1 排列，若有独立低频，则从低频之后开始编号。扬声器混音另需[对应的 ISF 矩阵](ac4-scene.md#声床与-isf-路由)。
 
 ## 直接编码的信号身份
 

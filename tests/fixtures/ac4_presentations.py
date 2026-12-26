@@ -4,18 +4,9 @@ from struct import pack
 
 import ac4_mono_cli as mono
 import ac4_objects_cli as direct
-from ac4_mp4 import bits
+from ac4_mp4 import bits, variable_bits as _variable
 from ac4_stereo_cli import X, Y, pair
 from fixtures.ac4_adaptive import position, timing
-
-
-def _variable(value):
-    # variable_bits(2): each continuation starts beyond all shorter words.
-    fields = [(value % 4, 2), (0, 1)]
-    while value >= 4:
-        value = value // 4 - 1
-        fields[:0] = [(value % 4, 2), (1, 1)]
-    return fields
 
 
 def _identifier(value):

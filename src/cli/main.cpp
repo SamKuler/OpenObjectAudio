@@ -1234,6 +1234,10 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"psr_extent", api.abi_minor >= 56 && scene},
                      {"ac4_direct_dual_lfe", api.abi_minor >= 115 &&
                          supports(api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE)},
+                     {"ac4_direct_wide_objects", api.abi_minor >= 119 &&
+                         supports(api, OOA_CAP_AC4_DIRECT_SLOTS, OOA_AC4_WIDE_OBJECTS)},
+                     {"ac4_ajoc_wide_objects", api.abi_minor >= 119 &&
+                         supports(api, OOA_CAP_AC4_AJOC_SLOTS, OOA_AC4_WIDE_OBJECTS)},
                      {"ac4_direct_object_substreams",
                       !features.at("ac4_direct_objects").as_bool()    ? "unavailable"
                       : features.at("ac4_direct_substreams").as_bool() ? "multiple"

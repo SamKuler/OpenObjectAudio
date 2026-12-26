@@ -161,6 +161,10 @@ int main(void) {
     const _Bool dual_lfe = api.abi_minor >= 115 &&
         supports(&api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE);
     printf(",\"ac4_direct_dual_lfe\":%s", dual_lfe ? "true" : "false");
+    printf(",\"ac4_direct_wide_objects\":%s", api.abi_minor >= 119 &&
+        supports(&api, OOA_CAP_AC4_DIRECT_SLOTS, OOA_AC4_WIDE_OBJECTS) ? "true" : "false");
+    printf(",\"ac4_ajoc_wide_objects\":%s", api.abi_minor >= 119 &&
+        supports(&api, OOA_CAP_AC4_AJOC_SLOTS, OOA_AC4_WIDE_OBJECTS) ? "true" : "false");
     fputs(",\"ac4_direct_object_substreams\":", stdout);
     print_string(!supported[OOA_CAP_AC4_DIRECT_OBJECTS] ? "unavailable"
                  : supported[OOA_CAP_AC4_DIRECT_SUBSTREAMS] ? "multiple" : "single");

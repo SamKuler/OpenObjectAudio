@@ -10,6 +10,62 @@ from ac4_surround_cli import frame as channel_frame
 
 
 class DirectObjectsHost(unittest.TestCase):
+    def test_wide_direct_isf_and_dual_lfe(self):
+        if not library.capability_report().get('ac4_direct_wide_objects'):
+            self.skipTest('requires wide direct groups')
+        from ac4_switch_cli import reference
+        from fixtures.ac4_direct import dual_bed
+        from fixtures.ac4_wide import direct, isf_slots
+
+        base = dict(direct_objects=True, bind_oamd=True, bind_slots=True)
+        with library.ac4_reader(**base) as reader:
+            with self.assertRaises(ooa.Error) as old:
+                reader.push(direct(0))
+            self.assertEqual(old.exception.status_name, 'unsupported')
+        with library.ac4_reader(**base, wide_objects=True) as reader:
+            for invalid, expected in ((direct(0, extra=True), 'unsupported'), (direct(0, compat=3), 'corrupt')):
+                with self.assertRaises(ooa.Error) as failed:
+                    reader.push(invalid)
+                self.assertEqual(failed.exception.status_name, expected)
+                reader.reset()
+            raw = b''.join(direct(i) for i in range(3))
+            blocks = list(reader.decode(raw[i:i+7] for i in range(0, len(raw), 7)))
+        self.assertEqual(len(blocks), 3)
+        # Six independent five-channel elements. Repeat the signed
+        # spectral bins at half amplitude every seven tracks.
+        for n, block in enumerate(blocks):
+            self.assertEqual((block.channels, block.frames, block.start_sample), (30, 2048, n*2048))
+            self.assertEqual([(s.kind, s.isf_format, s.isf_ring, s.isf_number) for s in block.slots],
+                             [(3, 5, ring, k) for ring, k in isf_slots()])
+            self.assertEqual([u.signal_index for u in block.object_updates], list(range(30)))
+        for ch in range(30):
+            level = (8, -4, 16, -2, 1, -.25, .125)[ch % 7] / 2**(ch // 7)
+            expected = reference([(2048, [(ch % 7 + 1, level)])] * 3)
+            actual = [v for block in blocks for v in block.pcm[ch::30]]
+            self.assertLess(max(abs(x-y) for x, y in zip(expected, actual)), 2e-9)
+
+        # 30 full-band signals plus two LFEs. The upper bound includes
+        # the two separate low-frequency lanes, resampling and final drain.
+        options = dict(**base, direct_lfe=True, direct_dual_lfe=True, allow_distributed_beds=True)
+        for qmf in ((False, True) if library.feature_support('ac4_direct_qmf') else (False,)):
+            with library.ac4_reader(**options, direct_qmf=qmf) as reader:
+                narrow = list(reader.decode(dual_bed(i, index=3) for i in range(3)))
+            with library.ac4_reader(**options, direct_qmf=qmf, wide_objects=True, hfr=True) as reader:
+                packets = [p for i in range(3) for p in dual_bed(i, index=11, fraction=4, extra=(5,)*5,
+                                                                   distribute=i != 1)]
+                wide = list(reader.decode(packets))
+                reader.reset(epoch=0)
+                self.assertEqual(list(reader.decode(packets, preroll=1)), wide[1:])
+            self.assertEqual(len(wide), 3)
+            for i, (block, ref) in enumerate(zip(wide, narrow)):
+                self.assertEqual((block.start_sample, block.frames, block.channels, block.distribute_bed_channels),
+                                 (ref.start_sample, ref.frames, 32, i != 1))
+                self.assertEqual([s.bed_role for s in block.slots[:2]], [3, 16])
+                self.assertEqual([s.dynamic_ordinal for s in block.slots[7:]], list(range(25)))
+                self.assertTrue(all(any(block.pcm[ch::32]) for ch in range(32)))
+                for ch in range(7):
+                    self.assertEqual(block.pcm[ch::32], ref.pcm[ch::7])
+
     def test_direct_assignments_and_lfe(self):
         caps = library.capabilities()
         if not caps.get('ac4_direct_slots'):

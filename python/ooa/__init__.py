@@ -114,6 +114,7 @@ OAR_EXTENDED_TARGETS = 1  # OOA_CAP_OAR_RENDER query only.
 ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
 AC4_DIRECT_DUAL_LFE = 33554432
+AC4_WIDE_OBJECTS = 67108864
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -934,6 +935,16 @@ class Library:
         return self.abi >= (1, 115) and bool(self._capability(
             FEATURES.index("ac4_direct_lfe"), required_flags=AC4_DIRECT_DUAL_LFE).supported)
 
+    def can_decode_ac4_direct_wide_objects(self) -> bool:
+        """Whether bound direct AC-4 groups can deliver up to 30 full-band signals."""
+        return self.abi >= (1, 119) and bool(self._capability(
+            FEATURES.index("ac4_direct_slots"), required_flags=AC4_WIDE_OBJECTS).supported)
+
+    def can_decode_ac4_ajoc_wide_objects(self) -> bool:
+        """Whether Full A-JOC reconstruction can deliver up to 30 full-band signals."""
+        return self.abi >= (1, 119) and bool(self._capability(
+            FEATURES.index("ac4_ajoc_slots"), required_flags=AC4_WIDE_OBJECTS).supported)
+
     def can_render_psr_extent(self) -> bool:
         """Whether PSR panning handles near-field points and spread."""
         return self._scene_capability("scene_render", 56, 0)
@@ -1126,6 +1137,8 @@ class Library:
                 "psr_extent": self.can_render_psr_extent(),
                 "ac4_direct_object_substreams": self.ac4_direct_object_substreams(),
                 "ac4_direct_dual_lfe": self.can_decode_ac4_direct_dual_lfe(),
+                "ac4_direct_wide_objects": self.can_decode_ac4_direct_wide_objects(),
+                "ac4_ajoc_wide_objects": self.can_decode_ac4_ajoc_wide_objects(),
                 "dts_clone": self.can_clone("dts_decode"),
                 "dts_hd_mode1_v1": self.can_decode_dts_mode1(),
                 "dts_hd_objects_v1": self.can_decode_dts_hd_objects(),
@@ -1236,7 +1249,8 @@ class Library:
                    direct_objects: bool = False, bind_oamd: bool = False,
                    ajoc: str | None = None, qin_order: bool = False, bind_slots: bool = False,
                    allow_distributed_beds: bool = False, direct_qmf: bool = False, direct_lfe: bool = False,
-                   direct_dual_lfe: bool = False, bind_zones: bool = False, bind_divergence: bool = False,
+                   direct_dual_lfe: bool = False, wide_objects: bool = False,
+                   bind_zones: bool = False, bind_divergence: bool = False,
                    bind_width: bool = False, bind_anchors: bool = False, hfr: bool = False,
                    presentation_index: int | None = None, presentation_id: int | None = None) -> Ac4Reader:
         """Read AC-4 channels or objects. A-JOC modes include static or adaptive Core and Full outputs.
@@ -1246,6 +1260,8 @@ class Library:
         signals in upmix order, with the separate LFE first when present.
         For direct_objects=True, use bind_oamd=True and bind_slots=True
         together to identify static and dynamic signals (ac4_direct_slots).
+        For direct or Full A-JOC signals, add wide_objects=True to bind_slots=True
+        for up to 30 full-band outputs at md_compat 7 (ABI 1.119).
         For direct or A-JOC signals, add allow_distributed_beds=True to
         bind_slots=True to accept the bed distribution flag (ABI 1.112).
         Ac4Block.distribute_bed_channels reports the selected bed's declaration.
@@ -1267,7 +1283,7 @@ class Library:
                          seven_channels=seven_channels, grouped_channels=grouped_channels,
                          direct_objects=direct_objects, bind_oamd=bind_oamd,
                          ajoc=ajoc, qin_order=qin_order, bind_slots=bind_slots,
-                         allow_distributed_beds=allow_distributed_beds,
+                         allow_distributed_beds=allow_distributed_beds, wide_objects=wide_objects,
                          direct_qmf=direct_qmf, direct_lfe=direct_lfe, direct_dual_lfe=direct_dual_lfe,
                          bind_zones=bind_zones, bind_divergence=bind_divergence, bind_width=bind_width,
                          bind_anchors=bind_anchors, hfr=hfr, presentation_index=presentation_index,

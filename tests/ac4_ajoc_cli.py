@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from ac4_mp4 import bits, dsi_v1, movie
+from ac4_mp4 import bits, dsi_v1, movie, variable_bits
 import ac4_objects_cli as direct
 from ac4_rate_cli import LENGTHS, TICKS
 import ac4_surround_cli as surround
@@ -100,7 +100,7 @@ def frame(mode, seq, config=0, *, index=13, rate=48000, independent=True, object
         toc += [(dmx_count - 1, 4)] + list(dmx_assignment)
     toc += [(1, 1)] + list(common) + [(min(objects-1, 15), 4)]
     if objects >= 16:
-        toc += [(objects - 16, 3), (0, 1)]
+        toc += variable_bits(objects - 16, 3)
     toc += list(assignment) + [(0, fs + 1), sync, (1, 2), (0, 1)]
     raw = bits(toc + [(2, 2), (len(presentation), 11), (len(payload), 11)]) + presentation + payload
     return b'\xac\x40' + struct.pack('>H', len(raw)) + raw

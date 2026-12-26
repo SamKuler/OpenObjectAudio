@@ -1647,6 +1647,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     decoder.set_allow_hfr(true);
     decoder.set_allow_direct_lfe(true);
     decoder.set_allow_direct_dual_lfe(direct && bind_slots);
+    decoder.set_allow_wide_objects(bind_slots && (direct || reconstruct));
     decoder.set_allow_distributed_beds(distributed);
     unsigned downmix_count{}, max_decorrelators{};
     PcmExport sink{output, preroll};
@@ -1766,8 +1767,9 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     if (wet) summary << R"(,"max_decorrelators":)" << max_decorrelators;
     if (adaptive_core) summary << R"(,"downmix_order":"qin")";
     const bool dual_lfe = decoder.channel_mode() == ac4::AsfDecoder::object_dual_lfe_first;
-    if (dual_lfe || decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first)
-        summary << R"(,"lfe_signal_index":0)";
+    const auto lows = dual_lfe ? 2u : decoder.channel_mode() == ac4::AsfDecoder::object_lfe_first ? 1u : 0u;
+    if (decoder.channels() > ac4::max_fullband_objects + lows) summary << R"(,"wide_objects":true)";
+    if (lows) summary << R"(,"lfe_signal_index":0)";
     if (dual_lfe) summary << R"(,"lfe2_signal_index":1)";
     const auto stage = direct_qmf ? "direct_qmf" : adaptive_core ? "ajoc_core_qmf"
                      : wet ? "ajoc_wet_qmf" : reconstruct ? "ajoc_dry_qmf" : "imdct";
@@ -2620,6 +2622,7 @@ constexpr const char* usage =
     "    ac4-ajoc-adaptive-core exports downmix objects. Select -qin for four or more full-band tracks.\n"
 #endif
     "    [--assignment dynamic|declared|distributed] Use declared for signal ranges in AC-4 object modes.\n"
+    "    declared and distributed accept up to 30 full-band direct or Full A-JOC signals at md_compat 7.\n"
     "    distributed also accepts distributed beds and reports distribute_bed_channels per range.\n"
     "    For direct beds with LFE and LFE2, declared and distributed put them at signal indices 0 and 1.\n"
     "ooa streams decode ac4-mix INPUT NEW.f32le [--mix main|associated|combined] [--associated-gain DB]\n"

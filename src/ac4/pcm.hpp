@@ -8,7 +8,10 @@ namespace ooa::ac4 {
 
 // A direct bed may carry both LFE and LFE2 in addition to the full-band signals.
 inline constexpr unsigned max_fullband_objects = 17;
-inline constexpr unsigned max_object_signals = max_fullband_objects + 2;
+// At md_compat 7 (Part 2 table 55) bound the opt-in profile by the
+// largest complete ISF in table 61, including its zenith component.
+inline constexpr unsigned max_wide_fullband_objects = 15 + 9 + 5 + 1;
+inline constexpr unsigned max_object_signals = max_wide_fullband_objects + 2;
 
 struct PcmOverflow {
     enum Origin { synthesis, filter } origin;

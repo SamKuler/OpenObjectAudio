@@ -298,6 +298,12 @@ static void capabilities(const ooa_api_v1* api) {
 #if OOA_ABI_MINOR >= 116
     const char* phase = flag_query(api, OOA_CAP_JOC, OOA_JOC_PHASE_RATES, 116, supported[OOA_CAP_JOC]);
 #endif
+#if OOA_ABI_MINOR >= 119
+    const char* wide_direct = flag_query(api, OOA_CAP_AC4_DIRECT_SLOTS, OOA_AC4_WIDE_OBJECTS,
+                                         119, supported[OOA_CAP_AC4_DIRECT_SLOTS]);
+    const char* wide_ajoc = flag_query(api, OOA_CAP_AC4_AJOC_SLOTS, OOA_AC4_WIDE_OBJECTS,
+                                       119, supported[OOA_CAP_AC4_AJOC_SLOTS]);
+#endif
     printf("{\"fact\":\"capabilities\",\"version\":");
     json_string(version);
 #if OOA_ABI_MINOR >= 113
@@ -307,6 +313,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 115
     printf(",\"mpegh_fd_oam_priority\":%s,\"ac4_direct_dual_lfe\":%s", priority, dual);
+#endif
+#if OOA_ABI_MINOR >= 119
+    printf(",\"ac4_direct_wide_objects\":%s,\"ac4_ajoc_wide_objects\":%s", wide_direct, wide_ajoc);
 #endif
 #if OOA_ABI_MINOR >= 116
     printf(",\"joc_phase_rates\":%s", phase);

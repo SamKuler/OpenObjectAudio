@@ -208,6 +208,10 @@ class WrapperTests(unittest.TestCase):
         if abi >= (1, 117):
             for key, enabled in controls.items():
                 self.assertIs(report[key], enabled)
+        wide = {"ac4_direct_wide_objects": "ac4_direct_slots", "ac4_ajoc_wide_objects": "ac4_ajoc_slots"}
+        if abi >= (1, 119):
+            for key, feature in wide.items():
+                self.assertIs(report[key], features[feature])
         if abi >= (1, 118):
             self.assertIs(report["mpegh_fd_group_spread"], features["mpegh_fd_spread"])
         extensions = ("ac4_direct_dual_lfe", "mpegh_fd_oam_priority")
@@ -229,8 +233,9 @@ class WrapperTests(unittest.TestCase):
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             if abi < (1, 119):
-                self.assertIs(reported.pop("oar_extended_targets", False), False)
-                self.assertIs(report.pop("oar_extended_targets", False), False)
+                for key in ("oar_extended_targets", *wide):
+                    self.assertIs(reported.pop(key, False), False)
+                    self.assertIs(report.pop(key, False), False)
             if abi < (1, 118):
                 self.assertIs(reported.pop("mpegh_fd_group_spread", False), False)
                 self.assertIs(report.pop("mpegh_fd_group_spread", False), False)
@@ -277,7 +282,7 @@ class WrapperTests(unittest.TestCase):
                 if abi >= (1, 118):
                     fields += ("mpegh_fd_group_spread",)
                 if abi >= (1, 119):
-                    fields += ("oar_extended_targets",)
+                    fields += ("oar_extended_targets", *wide)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):
@@ -330,6 +335,28 @@ class WrapperTests(unittest.TestCase):
                     blocks = list(reader.decode(aus))
                 self.assertEqual([b.object_uniform_spreads for b in blocks], [modes] * len(aus))
                 self.assertTrue(all(b.uniform_spread is (modes[0] if modes else None) for b in blocks))
+
+    def test_wide_ac4_negotiation(self):
+        lib = self.library
+        if not hasattr(lib, "can_decode_ac4_ajoc_wide_objects"):
+            self.skipTest("Python package predates the wide AC-4 queries")
+        for opts in (dict(ajoc="wet"), dict(ajoc="adaptive_core", bind_slots=True),
+                     dict(direct_objects=True, bind_oamd=True)):
+            with self.subTest(options=opts), self.assertRaises(ValueError):
+                lib.ac4_reader(**opts, wide_objects=True)
+        for family, opts in (("direct", dict(direct_objects=True, bind_oamd=True)), ("ajoc", dict(ajoc="wet"))):
+            key = f"ac4_{family}_wide_objects"
+            opts.update(bind_slots=True, wide_objects=True)
+            with patch.object(lib, "abi", min(lib.abi, (1, 118))):
+                with self.assertRaises(ooa.CapabilityError) as old:
+                    lib.ac4_reader(**opts)
+                self.assertEqual(old.exception.feature, key)
+                self.assertFalse(old.exception.recognized)
+            if lib.abi >= (1, 119) and not lib.feature_support(f"ac4_{family}_slots"):
+                with self.assertRaises(ooa.CapabilityError) as disabled:
+                    lib.ac4_reader(**opts)
+                self.assertEqual(disabled.exception.feature, key)
+                self.assertTrue(disabled.exception.recognized)
 
     def test_dual_lfe_and_priority_negotiation(self):
         lib = self.library

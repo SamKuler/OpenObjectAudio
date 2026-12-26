@@ -2929,6 +2929,39 @@ static void direct_dual_lfe(ooa_ac4_config config, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 119
+static void wide_objects(ooa_ac4_config config) {
+    const uint32_t direct = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    const uint32_t wide = OOA_AC4_WIDE_OBJECTS;
+    const struct { uint32_t feature, mode; } modes[] = {
+        {OOA_CAP_AC4_DIRECT_SLOTS, direct | OOA_AC4_DIRECT_BIND_SLOTS},
+        {OOA_CAP_AC4_AJOC_SLOTS, OOA_AC4_AJOC_WET | OOA_AC4_AJOC_BIND_SLOTS}
+    };
+    ooa_capability_query q = {.struct_size = sizeof(q), .required_flags = wide};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    for (unsigned i = 0; i < 2; ++i) {
+        q.feature = modes[i].feature;
+        config.required_flags = wide | modes[i].mode;
+        if (api.abi_minor < 119) {
+            CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+            create(config, OOA_UNSUPPORTED);
+            continue;
+        }
+        const int enabled = capability(q.feature);
+        CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == (uint32_t)enabled);
+        ooa_ac4_reader* reader = create(config, enabled ? OOA_OK : OOA_UNSUPPORTED);
+        if (reader) api.ac4_destroy(reader);
+    }
+    if (api.abi_minor < 119) return;
+    q.feature = OOA_CAP_AC4_DIRECT_LFE;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    config.required_flags = wide | direct;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags = wide | OOA_AC4_AJOC_BIND_SLOTS | OOA_AC4_AJOC_ADAPTIVE_CORE;
+    create(config, OOA_INVALID_ARGUMENT);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -2990,6 +3023,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 115
     direct_dual_lfe(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 119
+    wide_objects(config);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;

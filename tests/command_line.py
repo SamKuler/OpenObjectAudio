@@ -109,6 +109,9 @@ class CommandLine(unittest.TestCase):
         self.assertIs(caps["ac4_direct_dual_lfe"], caps["abi_minor"] >= 115 and direct)
         self.assertIs(caps["features"]["ac4_ajoc_slots"],
                       caps["abi_minor"] >= 109 and caps["features"]["ac4_ajoc_objects"])
+        for family in ("direct", "ajoc"):
+            self.assertIs(caps[f"ac4_{family}_wide_objects"],
+                          caps["abi_minor"] >= 119 and caps["features"][f"ac4_{family}_slots"])
         self.assertIs(caps["features"]["ac4_distributed_beds"], caps["abi_minor"] >= 112 and direct)
         self.assertEqual("ac4_distributed_beds" in caps["unrecognized_features"], caps["abi_minor"] < 112)
         for feature in ("ac4_ajoc_slots", "ac4_direct_slots"):
