@@ -148,6 +148,9 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     const auto& frame = unit.core;
     if (!unit.has_core() || frame.encoder_version > 7)
         return {.error = "expected a supported DTS Core frame", .failure = Failure::unsupported};
+    // Table 5-4: AMODE 3 signals the same L/R pair as AMODE 2 with
+    // SUMF set. Matrixed Lt/Rt (4) remains a distinct presentation.
+    const unsigned arrangement = frame.audio_mode == 3 ? 2u : frame.audio_mode;
     const bool dual = output_ == Output::mono_a || output_ == Output::mono_b;
     if (dual != (frame.audio_mode == 1))
         throw dual ? std::string_view("unsupported_dts_core_missing_dual_mono")
@@ -249,7 +252,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
 #endif
     const auto rate = frame.sample_rate * (double_rate ? 2 : 1);
     const auto frames = frame.samples * (double_rate ? 2 : 1);
-    if (rate_ && (mode_ != frame.audio_mode || rate_ != rate || lff_ != frame.lfe || extension_ != extension))
+    if (rate_ && (arrangement_ != arrangement || rate_ != rate || lff_ != frame.lfe || extension_ != extension))
         return {.error = "DTS Core configuration changed, reset required", .failure = Failure::unsupported};
     if (!split) bands = subbands_.decode(frame, extension, external);
     drc_ = bands.drc;
@@ -264,7 +267,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     if (!rate_) {
         rate_ = rate;
         extension_ = extension;
-        mode_ = frame.audio_mode;
+        arrangement_ = arrangement;
         lff_ = frame.lfe;
         if (double_rate) filters96_.resize(roles.size());
         else filters_.resize(roles.size());

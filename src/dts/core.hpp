@@ -67,7 +67,7 @@ private:
     HdLayout extension_layout_;
     XllBedDecoder bed_;
     HdUnfold unfold_;
-    unsigned rate_{}, mode_{}, lff_{};
+    unsigned rate_{}, arrangement_{}, lff_{};
     unsigned hra_components_{}, hra_blocks_{};
     CoreExtension extension_{};
     bool failed_{}, delivered_xll_{};

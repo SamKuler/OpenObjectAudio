@@ -70,6 +70,25 @@ void pair_history() {
     }
 }
 
+// AMODE 3 and stereo with SUMF carry the same pair. Move between
+// representations without losing the preceding frame's filter history.
+void stereo_coding_switch() {
+    dts::CoreDecoder stream, reference;
+    for (const bool matrix : {true, false, false, true, false}) {
+        auto coded = dts_fixture::core(192, false, matrix ? 2 : 7);
+        auto stereo = coded;
+        if (matrix) {
+            coded[8] |= 0x40;
+            stereo[12] |= 0x20;
+        }
+        const auto actual = stream.decode(coded);
+        const auto expected = reference.decode(stereo);
+        CHECK(actual && expected && actual.pcm == expected.pcm);
+    }
+    const auto changed = stream.decode(dts_fixture::core_layout(4, 2, false, 192, 2));
+    CHECK(!changed && changed.failure == DtsDecodeFailure::unsupported);
+}
+
 void pairs(bool surround) {
     auto bytes = dts_fixture::core(192, surround, 25);
     const auto coded = dts::CoreDecoder{}.decode(bytes);
@@ -378,6 +397,7 @@ void vector_codebooks() {
 int main() {
     linear();
     pair_history();
+    stereo_coding_switch();
     pairs(false);
     pairs(true);
     huffman_and_blocks();
