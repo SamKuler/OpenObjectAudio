@@ -13,6 +13,7 @@ import ac4_objects_cli as direct
 from ac4_rate_cli import LENGTHS, TICKS
 import ac4_surround_cli as surround
 from ac4_surround_cli import check_pcm
+from coded_mp4_fixture import streams_command
 
 
 def transform_length(index):
@@ -141,7 +142,7 @@ class AjocFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source, output = Path(directory) / 'input', Path(directory) / 'audio.f32le'
             source.write_bytes(data)
-            result = subprocess.run([self.tool, 'decode', kind or self.kind, source, output, *args],
+            result = subprocess.run([*streams_command(self.tool), 'decode', kind or self.kind, source, output, *args],
                                     capture_output=True)
             if reject:
                 self.assertEqual(result.returncode, 1, result.stderr)

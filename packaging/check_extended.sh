@@ -48,7 +48,7 @@ for case in cases:
 required = {"ooa.io_render", "ooa.installed_io_render", "ooa.installed_mpegh_prediction",
             "ooa.installed_mpegh_vectors", "ooa.installed_mpegh_codebook"}
 missing = [case["name"] for case in cases if case.get("result") != "passed" or
-           (case["name"] in required and case.get("skipped"))]
+           ((case["name"] in required or case["name"].startswith("ooa.installed_ac4_")) and case.get("skipped"))]
 if missing:
     sys.exit("Missing or skipped tests: " + ", ".join(missing))
 PY
@@ -73,13 +73,17 @@ print(";".join((*CONFIG_FEATURES["full"], "ac4_asf", *AC4_ASF_EXTENSIONS, "ac4_a
                 "mpegh_fd_hoa_codebook", "mpegh_fd_hoa_spatial_prediction")))
 PYTHON
 )
+ajoc_tables=$(sed -n 's/^OOA_AC4_AJOC_TABLES_DIR:[^=]*=//p' "$build/CMakeCache.txt")
 cmake -S tests/installed -B "$consumer" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$sdk" \
   -DOOA_EXPECTED_FEATURES="$features" -DOOA_EXPECT_IO=ON -DOOA_EXPECT_DTS_NATIVE=ON -DOOA_EXPECT_DTS_HRA=ON \
   -DOOA_MPEGH_HOA_HUFFMAN="$huffman" -DOOA_MPEGH_HOA_CODEBOOK="$codebook" -DOOA_MPEGH_HOA_NODES="$nodes" \
   -DOOA_DTS_TEST_FIXTURE="$build/ooa_dts_host_fixture" \
-  -DOOA_EXPECT_AC4_ASF=ON -DOOA_EXPECT_AC4_AJOC=ON -DOOA_EXPECT_DTS_ACE=ON -DOOA_EXPECT_MPEGH_FD=ON -DOOA_EXPECT_MPEGH_STREAMS=ON
+  -DOOA_EXPECT_AC4_ASF=ON -DOOA_EXPECT_AC4_AJOC=ON -DOOA_EXPECT_DTS_ACE=ON -DOOA_EXPECT_MPEGH_FD=ON \
+  -DOOA_EXPECT_STREAMS=ON -DOOA_AC4_AJOC_TABLES_DIR="$ajoc_tables"
 cmake --build "$consumer" --parallel "$jobs"
 check_cases "$consumer" installed_ac4 installed_ac4_ajoc installed_ac4_python installed_ac4_objects \
+  installed_ac4_embedded installed_ac4_grouped_channels installed_ac4_presentations installed_ac4_presentation_hfr \
+  installed_ac4_hfr installed_ac4_hfr_ajoc installed_ac4_group_timing installed_ac4_precision \
   installed_ac4_surround installed_dts_ace installed_mpegh installed_mpegh_python \
   installed_mpegh_prediction installed_mpegh_vectors installed_mpegh_codebook \
   installed_io installed_file_io installed_io_render installed_ac4_scene installed_ac4_adaptive

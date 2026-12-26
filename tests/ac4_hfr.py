@@ -344,5 +344,5 @@ if __name__ == '__main__':
     import ooa
     library = ooa.Library(sys.argv[1])
     qmf_modes = (False, True) if library.capabilities()['ac4_direct_qmf'] else (False,)
-    DirectHfr.tool = sys.argv[3] if len(sys.argv) > 3 else None
+    DirectHfr.tool = sys.argv[3:]
     unittest.main(argv=sys.argv[:1])

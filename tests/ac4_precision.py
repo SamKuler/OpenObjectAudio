@@ -191,5 +191,5 @@ if __name__ == '__main__':
     sys.path.insert(0, sys.argv[2])
     import ooa
     library = ooa.Library(sys.argv[1])
-    Precision.tool = sys.argv[3] if len(sys.argv) > 3 else None
+    Precision.tool = sys.argv[3:]
     unittest.main(argv=sys.argv[:1])

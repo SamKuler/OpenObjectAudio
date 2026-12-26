@@ -279,7 +279,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('library')
     parser.add_argument('python_dir')
-    parser.add_argument('tool', nargs='?')
+    parser.add_argument('tool', nargs='*', help='ooa_streams or ooa streams')
     parser.add_argument('--ajoc-header')
     args = parser.parse_args()
     from python_wrapper_tests import preload_sanitizer

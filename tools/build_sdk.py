@@ -977,7 +977,10 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
     if status:
         write_report(build_dir, report, log)
         return status
-    io_enabled = "-DOOA_BUILD_IO=ON" in options
+    definitions = dict(option.removeprefix("-D").split("=", 1) for option in options if option.startswith("-DOOA_"))
+    io_enabled = definitions["OOA_BUILD_IO"] == "ON"
+    # Only the file CLI is in the default install, even with --without-io.
+    streams = definitions["OOA_CLI_BOOST_PREFIX"] and definitions["OOA_BUILD_STREAMS"] == "ON"
     env = variant_environment(args.variant)
     if args.variant == "sanitize":
         # Keep Debug assertions and sanitizer coverage while inlining the
@@ -1055,7 +1058,8 @@ def build_steps(args, build_dir: Path, final: Path, cache_root: Path, report: di
                 f"-DOOA_EXPECT_IO={'ON' if io_enabled else 'OFF'}",
                 f"-DOOA_EXPECT_ADM_GZIP={'ON' if 'adm_read' in features else 'OFF'}",
                 f"-DOOA_EXPECT_MPEGH_FD={'ON' if 'mpegh_fd' in features else 'OFF'}",
-                f"-DOOA_EXPECT_MPEGH_STREAMS={'ON' if io_enabled and 'mpegh_fd' in features else 'OFF'}",
+                f"-DOOA_EXPECT_STREAMS={'ON' if streams else 'OFF'}",
+                f"-DOOA_AC4_AJOC_TABLES_DIR={definitions['OOA_AC4_AJOC_TABLES_DIR']}",
                 f"-DOOA_EXPECT_AC4_ASF={'ON' if 'ac4_asf' in features else 'OFF'}",
                 f"-DOOA_EXPECT_AC4_AJOC={'ON' if 'ac4_ajoc_objects' in features else 'OFF'}",
                 f"-DOOA_DTS_TEST_FIXTURE={dts_fixture or ''}",

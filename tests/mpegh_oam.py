@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from coded_mp4_fixture import box
+from coded_mp4_fixture import box, streams_command
 from fixtures import mpegh_oam as oam
 from fixtures.mpegh_bed import compare
 from fixtures.mpegh_fd import N, align, bits
@@ -21,8 +21,8 @@ class ObjectFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source, target = Path(tmp) / 'input', Path(tmp) / 'out.f32le'
             source.write_bytes(data)
-            command = self.tool if isinstance(self.tool, list) else [self.tool]
-            result = subprocess.run([*command, 'decode', profile, source, target, *options], capture_output=True)
+            result = subprocess.run([*streams_command(self.tool), 'decode', profile, source, target, *options],
+                                    capture_output=True)
             self.assertEqual(result.returncode, int(reject), result.stderr)
             if reject:
                 self.assertFalse(target.exists())

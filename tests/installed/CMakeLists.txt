@@ -116,6 +116,11 @@ set(OOA_TEST_FIXTURE "" CACHE FILEPATH "Optional build-tree ooa_cli_fixture that
 # The capabilities the SDK must report: a list of ooa_capability_query feature
 # names, or "none" for an SDK without backends. Empty skips the comparison.
 set(OOA_EXPECTED_FEATURES "" CACHE STRING "Capabilities the installed libooa must report")
+set(OOA_AC4_AJOC_TABLES_DIR "" CACHE PATH "Local extract_ac4_ajoc.py output for the wet QMF reference")
+option(OOA_EXPECT_STREAMS "Exercise installed ooa streams with AC-4 and MPEG-H inputs" OFF)
+if(OOA_EXPECT_STREAMS)
+    set(ooa_streams_command "${ooa_installed_cli}" streams)
+endif()
 set(ooa_python_args --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}")
 # Both CLI variants use bin/ooa. Only the file CLI provides inspect and segment reports.
 if(EXISTS "${ooa_installed_cli}")
@@ -128,6 +133,8 @@ if(EXISTS "${ooa_installed_cli}")
     else()
         message(FATAL_ERROR "Cannot query ${ooa_installed_cli} inspect --help: ${ooa_inspect_status}")
     endif()
+elseif(OOA_EXPECT_IO OR OOA_EXPECT_STREAMS)
+    message(FATAL_ERROR "The requested SDK tests require the installed CLI at ${ooa_installed_cli}")
 endif()
 if(TARGET OOA::ooa_io)
     add_executable(ooa_installed_io_host ../io_host.c)
@@ -142,9 +149,6 @@ if(TARGET OOA::ooa_io)
     endif()
     add_test(NAME ooa.installed_io COMMAND ooa_installed_io_host
         "${CMAKE_CURRENT_SOURCE_DIR}/../c_api_room.ec3" ${ooa_io_render})
-    if(OOA_EXPECT_IO AND NOT EXISTS "${ooa_installed_cli}")
-        message(FATAL_ERROR "The SDK file tests require the installed CLI at ${ooa_installed_cli}")
-    endif()
     if(ooa_file_cli AND (OOA_EXPECT_AC4_ASF OR (OOA_EXPECT_DTS_NATIVE AND OOA_DTS_TEST_FIXTURE)))
         add_executable(ooa_installed_io_render ../io_render_host.c)
         target_compile_features(ooa_installed_io_render PRIVATE c_std_11)
@@ -198,11 +202,13 @@ function(ooa_installed_pcm_host format enabled)
         endif()
         if("ac4_embedded" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_embedded COMMAND "${Python3_EXECUTABLE}" -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_embedded.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_embedded.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
+                ${ooa_streams_command})
         endif()
         if("ac4_grouped_channels" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_grouped_channels COMMAND "${Python3_EXECUTABLE}" -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_grouped_channels.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_grouped_channels.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
+                ${ooa_streams_command})
         endif()
         if("ac4_playback" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_playback COMMAND "${Python3_EXECUTABLE}" -B
@@ -210,23 +216,31 @@ function(ooa_installed_pcm_host format enabled)
         endif()
         if("ac4_presentation" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_presentations COMMAND "${Python3_EXECUTABLE}" -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_presentations.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_presentations.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
+                ${ooa_streams_command})
             if(OOA_EXPECT_AC4_AJOC)
                 add_test(NAME ooa.installed_ac4_presentation_hfr COMMAND "${Python3_EXECUTABLE}" -B
-                    "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_presentation_hfr.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_presentation_hfr.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
+                    ${ooa_streams_command})
             endif()
         endif()
         if("ac4_hfr" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_hfr COMMAND "${Python3_EXECUTABLE}" -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_hfr.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_hfr.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
+                ${ooa_streams_command})
             if(OOA_EXPECT_AC4_AJOC)
+                if(OOA_AC4_AJOC_TABLES_DIR)
+                    set(ajoc_args --ajoc-header "${OOA_AC4_AJOC_TABLES_DIR}/ooa_ac4_ajoc.hpp")
+                endif()
                 add_test(NAME ooa.installed_ac4_hfr_ajoc COMMAND "${Python3_EXECUTABLE}" -B
-                    "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_hfr_ajoc.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+                    "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_hfr_ajoc.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
+                    ${ooa_streams_command} ${ajoc_args})
             endif()
         endif()
         if("ac4_ajoc_group_timing" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_group_timing COMMAND "${Python3_EXECUTABLE}" -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_group_timing.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_group_timing.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
+                ${ooa_streams_command})
         endif()
         if("ac4_oamd_divergence" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_divergence COMMAND "${Python3_EXECUTABLE}" -B
@@ -238,7 +252,8 @@ function(ooa_installed_pcm_host format enabled)
         endif()
         if("ac4_oamd_precision" IN_LIST OOA_EXPECTED_FEATURES)
             add_test(NAME ooa.installed_ac4_precision COMMAND "${Python3_EXECUTABLE}" -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_precision.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
+                "${CMAKE_CURRENT_SOURCE_DIR}/../ac4_precision.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
+                ${ooa_streams_command})
         endif()
         foreach(feature IN ITEMS ac4_direct_qmf ac4_direct_lfe ac4_direct_substreams)
             if(feature IN_LIST OOA_EXPECTED_FEATURES)
@@ -262,11 +277,6 @@ function(ooa_installed_pcm_host format enabled)
 endfunction()
 if(DEFINED OOA_EXPECT_MPEGH_FD)
     ooa_installed_pcm_host(mpegh "${OOA_EXPECT_MPEGH_FD}")
-    option(OOA_EXPECT_MPEGH_STREAMS "Exercise installed ooa streams with MPEG-H file inputs" OFF)
-    set(mpegh_command)
-    if(OOA_EXPECT_MPEGH_STREAMS)
-        set(mpegh_command "${ooa_installed_cli}" streams)
-    endif()
     if("mpegh_fd_mae_position" IN_LIST OOA_EXPECTED_FEATURES AND "mpegh_fd_mae_downmix" IN_LIST OOA_EXPECTED_FEATURES)
         add_test(NAME ooa.installed_mpegh_mae_position COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_mae_position.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}")
@@ -278,13 +288,13 @@ if(DEFINED OOA_EXPECT_MPEGH_FD)
     if("mpegh_fd_prediction" IN_LIST OOA_EXPECTED_FEATURES)
         add_test(NAME ooa.installed_mpegh_prediction COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/../mpegh_prediction.py" "$<TARGET_FILE:OOA::ooa>" "${OpenObjectAudio_PYTHON_DIR}"
-            ${mpegh_command})
+            ${ooa_streams_command})
     endif()
     if("mpegh_fd_hoa_vectors" IN_LIST OOA_EXPECTED_FEATURES)
         set(OOA_MPEGH_HOA_HUFFMAN "" CACHE FILEPATH "Local impeghd_hoa_rom.c for installed Huffman tests")
         set(OOA_MPEGH_HOA_CODEBOOK "" CACHE FILEPATH "Local impeghd_hoa_rom.c for installed vector codebook tests")
         set(OOA_MPEGH_HOA_NODES "" CACHE FILEPATH "Local Fliege 900.txt for installed vector codebook tests")
-        set(vector_args ${mpegh_command})
+        set(vector_args ${ooa_streams_command})
         if("mpegh_fd_hoa_huffman" IN_LIST OOA_EXPECTED_FEATURES AND OOA_MPEGH_HOA_HUFFMAN)
             list(APPEND vector_args --huffman "${OOA_MPEGH_HOA_HUFFMAN}")
         endif()

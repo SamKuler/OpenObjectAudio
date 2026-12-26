@@ -282,7 +282,7 @@ class Presentations(AjocFile):
             for flags in (('--presentation', '0', '--presentation-id', '7'),
                           ('--presentation-id', '7', '--presentation-id', '0'),
                           ('--presentation', '-1'), ('--presentation-id', str(2**32))):
-                result = subprocess.run([self.tool, 'decode', self.kind, source, output, *flags],
+                result = subprocess.run([*self.tool, 'decode', self.kind, source, output, *flags],
                                         capture_output=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse(result.stdout)
@@ -295,5 +295,5 @@ if __name__ == '__main__':
     sys.path.insert(0, sys.argv[2])
     import ooa
     library = ooa.Library(sys.argv[1])
-    Presentations.tool = sys.argv[3] if len(sys.argv) > 3 else None
+    Presentations.tool = sys.argv[3:]
     unittest.main(argv=sys.argv[:1])

@@ -96,12 +96,17 @@ def movie(frames, deltas, codec, boxes, *, scale, sync=None, start=None,
     return FTYP + moov + moof(offset + offset_delta) + data, len(FTYP) + len(moov) + offset
 
 
+def streams_command(tool):
+    """Build-tree ooa_streams or the installed ooa streams command."""
+    return tool if isinstance(tool, list) else [tool]
+
+
 class MovieTest(unittest.TestCase):
     def inspect(self, data, *, stream=1, fmt=None, reject=False):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'audio'
             path.write_bytes(data)
-            args = [self.tool, 'inspect', fmt or self.format_name, path]
+            args = [*streams_command(self.tool), 'inspect', fmt or self.format_name, path]
             if stream is not None:
                 args += ['--coded-stream', str(stream)]
             result = subprocess.run(args, capture_output=True)
