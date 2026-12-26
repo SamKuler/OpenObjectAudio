@@ -62,19 +62,59 @@ void schedule() {
     }
 }
 
+// A delayed residual needs the coded Q23 history, while the listener
+// hears the same speaker-domain tail as a standalone Core decoder.
+void pair_schedule() {
+    const auto data = stereo(1, true);
+    for (bool initial_pair : {false, true}) {
+        CoreDecoder reader(lossless), playback, predictor;
+        const bool paired[]{initial_pair, !initial_pair, true};
+        for (unsigned i = 0; i < 3; ++i) {
+            auto carrier = core(192, false, 2 + i);
+            const auto coded = predictor.decode(carrier);
+            if (paired[i]) carrier[12] |= 0x20;
+            const auto audible = playback.decode(carrier);
+            const auto slice = i < 2 ? View(data).subspan(i * 8, 8) : View(data).subspan(16);
+            const auto packet = pbr::packet(carrier, slice, {.channels=2, .sync=!i, .delay=2});
+            const auto actual = reader.decode(packet);
+            CHECK(coded && audible && actual && actual.compatibility_fallback == (i < 2));
+            if (i < 2) {
+                CHECK(actual.pcm == audible.pcm);
+                continue;
+            }
+            for (unsigned n = 0; n < 512; ++n) {
+                const auto sum = coded.pcm[2*n] * 0x1p23f;
+                const auto diff = coded.pcm[2*n+1] * 0x1p23f;
+                CHECK(actual.pcm[2*n] * 0x1p23f == sum + diff + static_cast<float>(10000 + n));
+                // Only the first channel carries a residual in this set.
+                CHECK(actual.pcm[2*n+1] * 0x1p23f == static_cast<float>(11024 + n));
+            }
+        }
+        // Changing stream IDs exposes the tail of the last paired AU.
+        const auto silent = core(192, false, 0);
+        const auto fallback = reader.decode(pbr::packet(silent, data, {.channels=2, .id=1}));
+        const auto tail = playback.decode(silent);
+        CHECK(fallback && fallback.compatibility_fallback && tail && fallback.pcm == tail.pcm);
+    }
+}
+
 // An XCh reference contains Cs both as a coded channel and folded into
 // the two surrounds. The ES compatibility mix removes the second copy.
 void es_recovery() {
     const auto data = xll(8, 24, Heights::none);
-    const auto lead = pbr::packet(xch(0), View(data).first(32), {.delay=1});
-    const auto next = pbr::packet(xch(1), View(data).subspan(32), {.sync=false});
-    CoreDecoder reader(lossless);
-    const auto fallback = reader.decode(lead);
-    const auto expected = CoreDecoder{CoreDecoder::Output::es}.decode(xch(0));
-    CHECK(fallback && fallback.compatibility_fallback && fallback.profile == DtsPcmProfile::es);
-    CHECK(fallback.speakers == expected.speakers && fallback.pcm == expected.pcm);
-    const auto full = reader.decode(next);
-    CHECK(full && !full.compatibility_fallback && full.channels == 8);
+    for (const auto flags : {0, 0x10, 0x30}) {
+        auto primary = xch(0);
+        primary[12] |= flags;
+        const auto lead = pbr::packet(primary, View(data).first(32), {.delay=1});
+        const auto next = pbr::packet(xch(1), View(data).subspan(32), {.sync=false});
+        CoreDecoder reader(lossless);
+        const auto fallback = reader.decode(lead);
+        const auto expected = CoreDecoder{CoreDecoder::Output::es}.decode(primary);
+        CHECK(fallback && fallback.compatibility_fallback && fallback.profile == DtsPcmProfile::es);
+        CHECK(fallback.speakers == expected.speakers && fallback.pcm == expected.pcm);
+        const auto full = reader.decode(next);
+        CHECK(full && !full.compatibility_fallback && full.channels == 8);
+    }
 }
 
 void independent() {
@@ -223,6 +263,7 @@ void boundaries() {
 
 int main() {
     schedule();
+    pair_schedule();
     es_recovery();
     independent();
     loro_delay();

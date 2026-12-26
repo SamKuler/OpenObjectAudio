@@ -110,8 +110,8 @@ struct X96Band {
 };
 
 inline Bytes xxch_x96(bool split, X96Band rss, X96Band first, X96Band second, bool prediction = false,
-                      unsigned primary = 5) {
-    const X96Band inputs[]{{}, {}, {}, {}, rss, first, second};
+                      unsigned primary = 5, X96Band preceding = {}) {
+    const X96Band inputs[]{{}, {}, {}, preceding, rss, first, second};
     const auto count = split ? 3u : 2u;
     Bits sets[3];
     unsigned offset = 5 - primary;
@@ -168,17 +168,18 @@ inline Bytes xxch_x96(RearCoding coding = RearCoding::joint) {
     return xxch_x96(coding != RearCoding::pair, {}, {first}, {-first}, true);
 }
 
-// Tables 6-12..6-16. The first set corrects the first Core channel. Rear
+// Tables 6-12..6-16. The first set corrects the leading Core channels. Rear
 // sets cover Lsr/Rsr only when XXCH is in the Core substream. The first
 // base-five digit of block 313 is +1, and that of 311 is -1.
-inline Bytes xxch_xbr(bool in_core, bool correct_rears, RearCoding coding, unsigned primary = 5) {
+inline Bytes xxch_xbr(bool in_core, bool correct_rears, RearCoding coding, unsigned primary = 5,
+                      unsigned corrected = 1) {
     Bits sets[3];
     const bool split = coding == RearCoding::split || coding == RearCoding::reversed;
     const auto count = !in_core ? 1u : split ? 3u : 2u;
     for (unsigned s = 0; s < count; ++s) {
         auto& set = sets[s];
         const unsigned channels = !s ? primary : split ? 1 : 2;
-        const unsigned active = !s ? 1 : correct_rears ? channels : 0;
+        const unsigned active = !s ? corrected : correct_rears ? channels : 0;
         for (unsigned sf = 0; sf < 2; ++sf) {
             set.put(2 * channels, 0);
             for (unsigned c = 0; c < channels; ++c) set.put(2, c < active ? 2 : 0);
@@ -252,6 +253,9 @@ inline Bytes xxch_exss(bool in_core, Bytes rear, XxchLayer layer, bool correct_r
 // declarations independent so mismatched assignments can be exercised.
 struct XxchPrimary {
     unsigned mode, count, mask, groups;
+    std::span<const int> levels{};
+    unsigned corrected{1};
+    X96Band high_left{}, high_right{};
 
     Bytes packet(bool in_core, bool sub, XxchLayer layer, RearCoding coding = RearCoding::pair) const {
         using namespace xxch_sets;
@@ -262,7 +266,8 @@ struct XxchPrimary {
         const auto b = group(right, {61, r, {125}});
         auto rear = pair ? xxch({true, 61, 125, l, r}, mask | (sub ? 0x20 : 0))
                          : extension(reverse ? b : a, reverse ? a : b, true, sub, 0, mask);
-        auto data = core_layout(mode, count, sub, 196 + (in_core ? static_cast<unsigned>(rear.size()) : 0), 2);
+        const unsigned size = 196 + (in_core ? static_cast<unsigned>(rear.size()) : 0);
+        auto data = core_layout(mode, count, sub, size, 2, 13, {}, levels);
         if (in_core) {
             data[10] |= 0xd0;
             std::ranges::copy(rear, data.begin() + 196);
@@ -272,8 +277,8 @@ struct XxchPrimary {
         }
         const int pulse = reverse ? -1 : 1;
         auto extra = xxch_components(in_core, std::move(rear),
-            layer == XxchLayer::xbr ? xxch_xbr(in_core, true, coding, count) : Bytes{},
-            layer == XxchLayer::x96 ? xxch_x96(!pair, {}, {pulse}, {-pulse}, false, count) : Bytes{},
+            layer == XxchLayer::xbr ? xxch_xbr(in_core, true, coding, count, corrected) : Bytes{},
+            layer == XxchLayer::x96 ? xxch_x96(!pair, high_right, {pulse}, {-pulse}, false, count, high_left) : Bytes{},
             sub, count, groups);
         data.insert(data.end(), extra.begin(), extra.end());
         return data;

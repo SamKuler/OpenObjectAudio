@@ -60,6 +60,8 @@ private:
     std::optional<unsigned> es_downmix_index_;
     CoreSubbands subbands_;
     std::vector<CoreSynthesis> filters_;
+    // Only pairs whose speaker history differs from the XLL predictor.
+    std::vector<CoreSynthesis> compatible_front_, compatible_surround_;
     std::vector<CoreSynthesis96> filters96_;
     CoreLfe lfe_;
     HdLayout extension_layout_;

@@ -38,6 +38,8 @@ void presentation() {
     auto pairs = packet(xxch());
     pairs[12] |= 0x30; // C.3.5: SUMF and SUMS on the primary pairs
     const auto sums = hra(pairs);
+    const auto compatible = CoreDecoder{}.decode(pairs);
+    CHECK(compatible && compatible.channels == 6);
     const auto cross = hra(packet(xxch({.scale = 41, .coefficient = 61, .left = 0x400, .right = 0x200})));
     const std::vector<SpeakerRole> order{front_left, front_right, centre, lfe, side_left, side_right,
                                          rear_left, rear_right};
@@ -55,9 +57,10 @@ void presentation() {
                 CHECK(pcm(folded, i, ch) == source && pcm(sums, i, ch) == source);
                 continue;
             }
-            auto pair = source;
-            if (ch == 0 || ch == 4) pair += pcm(plain, i, ch + 1);
-            if (ch == 1 || ch == 5) pair = pcm(plain, i, ch - 1) - source;
+            // XXCH unmixes the compatible speaker feeds after synthesis.
+            // The HRA LFE has its own interpolation filter.
+            const auto pair = ch == 3 ? source :
+                static_cast<std::int64_t>(compatible.pcm.at(6 * i + ch) * 0x1p23f);
             const auto removal = ch < 4 ? 0 : (pcm(plain, i, ch + 2) * 32767 + 16384) >> 15;
             CHECK(pcm(folded, i, ch) == ((source * 92682 + 32768) >> 16) - removal);
             CHECK(pcm(sums, i, ch) == ((pair * 92682 + 32768) >> 16) - removal);

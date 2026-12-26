@@ -136,13 +136,29 @@ void speaker_masks() {
     CHECK(!decode(extension(group(0x40))));
 }
 
-void compare_primary(const XxchPrimary& bed, const std::vector<SpeakerRole>& speakers, bool sub,
+void compare_primary(XxchPrimary bed, const std::vector<SpeakerRole>& speakers, bool sub,
                      bool embedded, XxchLayer layer) {
     // Each Core encodes the same first N signals. Recover them from the
     // existing 7.1 presentation by adding back the two unit rear feeds.
     constexpr XxchPrimary full{9, 5, 0x607, 0x803};
+    // In AMODE 3, ±2 and ±4 dequantize to ±98878 and ±197756.
+    // Encode their exact sum and difference directly in AMODE 2.
+    // A correction on M goes to both outputs; a high band on S goes
+    // to the outputs with opposite signs.
+    constexpr int levels[]{6, -2};
+    const XxchPrimary stereo{2, 2, 0x006, 0x002, levels, 2, {5}, {-5}};
+    if (bed.mode == 3) bed.high_right = {5};
     CoreDecoder reference{CoreDecoder::Output::hra}, stream{CoreDecoder::Output::hra};
     for (auto coding : {RearCoding::pair, RearCoding::reversed, RearCoding::split}) {
+        if (bed.mode == 3) {
+            const auto direct = reference.decode(stereo.packet(embedded, sub, layer, coding));
+            const auto paired = stream.decode(bed.packet(embedded, sub, layer, coding));
+            CHECK(direct && paired && paired.speakers == speakers && paired.speakers == direct.speakers);
+            CHECK(paired.profile == DtsPcmProfile::hd_hra && !paired.compatibility_fallback);
+            CHECK(paired.sample_rate == direct.sample_rate && paired.frames == direct.frames);
+            CHECK(paired.pcm == direct.pcm);
+            continue;
+        }
         const auto seven = reference.decode(full.packet(embedded, true, layer));
         const auto got = stream.decode(bed.packet(embedded, sub, layer, coding));
         CHECK(seven && got && got.speakers == speakers && got.channels == speakers.size());
@@ -152,10 +168,6 @@ void compare_primary(const XxchPrimary& bed, const std::vector<SpeakerRole>& spe
             const auto raw = [&](unsigned c) { return q23(seven, i, c); };
             const int rl = raw(6), rr = raw(7);
             int input[]{raw(2), raw(0) + rl, raw(1) + rr, raw(4)};
-            if (bed.mode == 3) {
-                input[0] += input[1];
-                input[1] = raw(2) - input[1];
-            }
             const unsigned front = bed.mask & 1;
             if (bed.mode == 0) input[0] -= rl + rr;
             else {

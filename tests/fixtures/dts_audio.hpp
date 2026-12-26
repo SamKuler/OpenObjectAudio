@@ -43,7 +43,7 @@ struct CoreWindow {
 // TS 102 114 §5. One group per subframe, one active subband per
 // primary channel. Signed 8-bit samples, no predictors or Huffman coding.
 inline Bytes core_layout(unsigned mode, unsigned channels, bool subwoofer, unsigned size, unsigned amplitude,
-                         unsigned frequency_code = 13, CoreWindow window = {}) {
+                         unsigned frequency_code = 13, CoreWindow window = {}, std::span<const int> levels = {}) {
     const unsigned groups = (window.blocks + 7) / 8;
     Bits b;
     b.put(32, 0x7ffe8001);
@@ -69,7 +69,7 @@ inline Bytes core_layout(unsigned mode, unsigned channels, bool subwoofer, unsig
         }
         for (unsigned c = 0; c < channels; ++c)
             for (unsigned i = 0; i < 8; ++i) {
-                const unsigned value = amplitude * (c + 1);
+                const unsigned value = levels.empty() ? amplitude * (c + 1) : static_cast<unsigned>(levels[c]);
                 b.put(8, i % 2 ? 256 - value : value);
             }
         b.put(16, 0xffff);

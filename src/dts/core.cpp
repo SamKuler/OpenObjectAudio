@@ -10,9 +10,24 @@ namespace {
 using enum SpeakerRole;
 using Failure = DtsDecodeFailure;
 
-// C.3.5 pair algebra on the synthesized Q23 samples. This preserves
-// each filter's rounding before the Core signal is added to XLL residuals.
-void sum_difference(std::span<CorePlane> planes, std::size_t left) {
+// C.3.5 precedes synthesis. Keep the carry from XBR or X96 and the
+// butterfly until the filter bank selects its own headroom.
+template<class Block>
+void restore_pair(std::vector<std::vector<Block>>& signals, std::size_t left) {
+    auto& a = signals[left];
+    auto& b = signals[left + 1];
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        for (std::size_t band = 0; band < a[i].size(); ++band) {
+            const auto sum = a[i][band], difference = b[i][band];
+            a[i][band] = sum + difference;
+            b[i][band] = sum - difference;
+        }
+    }
+}
+
+// Preserve the established Q23 predictor for XLL residuals, including
+// preroll and independent AUs that prime a later residual.
+void restore_xll_pair(std::span<CorePlane> planes, std::size_t left) {
     auto& a = planes[left].samples;
     auto& b = planes[left + 1].samples;
     for (std::size_t i = 0; i < a.size(); ++i) {
@@ -253,6 +268,22 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
         if (double_rate) filters96_.resize(roles.size());
         else filters_.resize(roles.size());
     }
+    // Prediction and joint coding keep their coded histories. The lossy
+    // QMF history stays in speaker order across SUMF/SUMS changes.
+    const unsigned front = roles.front() == centre ? 1 : 0;
+    const unsigned surround = frame.audio_mode == 9 ? 3 : 2;
+    const auto prepare_pair = [&](unsigned left, auto& compatible) {
+        if (!bed) {
+            if (bands.x96.empty()) restore_pair(bands.channels, left);
+            else restore_pair(bands.x96, left);
+        } else if (!double_rate && compatible.empty()) {
+            // Only same-rate XLL can switch to audible Core. The histories
+            // agree until this pair's first matrix-coded AU.
+            compatible = {filters_[left], filters_[left + 1]};
+        }
+    };
+    if (bands.sum_front) prepare_pair(front, compatible_front_);
+    if (bands.sum_surround) prepare_pair(surround, compatible_surround_);
     std::vector<CorePlane> planes;
     planes.reserve(roles.size() + (lff_ != 0));
     for (std::size_t ch = 0; ch < roles.size(); ++ch) {
@@ -280,12 +311,30 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
             pcm = pcm.subspan(32);
         }
     }
-    if (bands.sum_front) sum_difference(planes, roles.front() == centre ? 1 : 0);
+    if (bed) {
+        const auto finish_pair = [&](unsigned left, bool paired, auto& compatible) {
+            if (paired && (!waiting || double_rate)) restore_xll_pair(planes, left);
+            if (compatible.empty()) return;
+            // Keep the speaker pair warm during XLL delivery too. A later
+            // gap can start on a direct-coded AU with a matrix-coded tail.
+            if (paired) restore_pair(bands.channels, left);
+            CoreBlock scratch{};
+            for (unsigned side : {0u, 1u}) {
+                auto pcm = std::span(planes[left + side].samples);
+                for (const auto& block : bands.channels[left + side]) {
+                    compatible[side].synthesize(block, bands.perfect,
+                        waiting ? pcm.first<32>() : std::span(scratch));
+                    pcm = pcm.subspan(32);
+                }
+            }
+        };
+        finish_pair(front, bands.sum_front, compatible_front_);
+        finish_pair(surround, bands.sum_surround, compatible_surround_);
+    }
     // A Cs carried by XXCH has its own matrix. Only XCh uses the
     // default ES fold into both compatible surrounds.
     const bool xch = extension == CoreExtension::xch ||
         (extension == CoreExtension::x96 && frame.extension_present && frame.extension_id == 0);
-    if (bands.sum_surround) sum_difference(planes, frame.audio_mode == 9 ? 3 : 2);
     if ((!bed || waiting) && xch && bands.es) remove_back_centre(std::span(planes).last<3>());
     // XLL needs a matching fixed reference. Lossy HRA can also use
     // the 128x Core FIR, with a further 2x stage for X96.

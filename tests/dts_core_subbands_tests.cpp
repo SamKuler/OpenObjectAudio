@@ -46,6 +46,30 @@ void linear() {
     CHECK(decode(dts_fixture::core(192, false, 127)).channels[0][1][0] == -6278746);
 }
 
+// A silent AU in a different coding basis must not remix the preceding
+// signal still present in the synthesis bank.
+void pair_history() {
+    for (const unsigned flags : {0x20u, 0x10u, 0x30u}) {
+        for (const bool initial_pair : {false, true}) {
+            auto active = dts_fixture::core(192, true, 2, 13, false);
+            auto silence = dts_fixture::core(192, true, 0, 13, false);
+            if (initial_pair) {
+                active[12] |= flags;
+                silence[12] |= flags;
+            }
+            dts::CoreDecoder fixed;
+            CHECK(fixed.decode(active));
+            auto changed = fixed;
+            const auto reference = fixed.decode(silence);
+            silence[12] ^= flags;
+            const auto next = changed.decode(silence);
+            CHECK(reference && next);
+            CHECK(std::ranges::any_of(reference.pcm, [](float v) { return v != 0; }));
+            CHECK(next.pcm == reference.pcm);
+        }
+    }
+}
+
 void pairs(bool surround) {
     auto bytes = dts_fixture::core(192, surround, 25);
     const auto coded = dts::CoreDecoder{}.decode(bytes);
@@ -54,14 +78,24 @@ void pairs(bool surround) {
     const auto output = dts::CoreDecoder{}.decode(bytes);
     CHECK(coded && output && coded.channels == (surround ? 6u : 2u));
     CHECK(coded.channels == output.channels && output.frames == coded.frames);
+    // Feed the reconstructed subbands through independent filter banks.
+    // The surround case crosses the Q23 limit before synthesis.
+    const auto bands = decode(bytes);
     auto expected = coded.pcm;
     bool clipped{};
-    for (unsigned i = 0; i < expected.size(); i += coded.channels) {
-        for (unsigned j = i; j < i + coded.channels; j += 4) {
-            const auto sum = coded.pcm[j], difference = coded.pcm[j + 1];
-            expected[j] = std::clamp(sum + difference, -1.0f, 1.0f - 0x1p-23f);
-            expected[j + 1] = std::clamp(sum - difference, -1.0f, 1.0f - 0x1p-23f);
-            clipped |= expected[j] != sum + difference;
+    for (unsigned dest = 0; dest < coded.channels; dest += 4) {
+        const unsigned left = !surround ? 0 : dest == 0 ? 1 : 3;
+        for (unsigned side : {0u, 1u}) {
+            dts::CoreSynthesis filter;
+            for (unsigned i = 0; i < bands.channels[left].size(); ++i) {
+                dts::CoreBlock signal{}, pcm{};
+                const auto delta = bands.channels[left + 1][i][0];
+                signal[0] = bands.channels[left][i][0] + (side ? -delta : delta);
+                clipped |= signal[0] < -8388608 || signal[0] > 8388607;
+                filter.synthesize(signal, bands.perfect, pcm);
+                for (unsigned j = 0; j < pcm.size(); ++j)
+                    expected[(32 * i + j) * coded.channels + dest + side] = static_cast<float>(pcm[j]) * 0x1p-23f;
+            }
         }
     }
     CHECK(output.pcm == expected);
@@ -343,6 +377,7 @@ void vector_codebooks() {
 
 int main() {
     linear();
+    pair_history();
     pairs(false);
     pairs(true);
     huffman_and_blocks();
