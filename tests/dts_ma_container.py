@@ -35,14 +35,17 @@ def track(path, rate, channels, *, construction=14, count=512):
     return Track(units, 512, rate, ddts, rate * 512 // count, fourcc=b"dtsh", waveforms=channels)
 
 
-def quicktime(units, *, channels=8, rate=48000, frames=512, version=2, ticks=512, extra=b''):
-    # Packet-indexed QuickTime SoundDescription. The other track is PCM,
-    # and the default edit omits the first coded access unit.
+def quicktime_description(version, rate, channels, frames):
+    # Packet-indexed QuickTime SoundDescription after the data reference.
     if version == 1:
-        description = pack(">H6xHHhHIIIII", 1, channels, 16, -2, 0, rate << 16, frames, 0, 0, 2)
-    else:
-        description = pack(">H6xHHhHIIdIIIIII", 2, 3, 16, -2, 0, 65536, 72, rate, channels,
-                           0x7f000000, 0, 0, 0, frames)
+        return pack(">H6xHHhHIIIII", 1, channels, 16, -2, 0, rate << 16, frames, 0, 0, 2)
+    return pack(">H6xHHhHIIdIIIIII", 2, 3, 16, -2, 0, 65536, 72, rate, channels,
+                0x7f000000, 0, 0, 0, frames)
+
+
+def quicktime(units, *, channels=8, rate=48000, frames=512, version=2, ticks=512, extra=b''):
+    # The other track is PCM and the default edit omits the first coded access unit.
+    description = quicktime_description(version, rate, channels, frames)
     data, _ = coded_movie(units, [ticks]*len(units), b"dtsc", bytes(len(description)-20) + extra, scale=48000)
     mov = bytearray(data)
     mov[8:12] = b"qt  "

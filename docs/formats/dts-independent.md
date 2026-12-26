@@ -20,6 +20,20 @@
 
 [FFmpeg 9.0.2 的 MOV 解复用器](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavformat/mov.c#L1207-L1218)对大于 `0xff` 的 `ddts` 声道掩码发出警告。分片样例中 7.1 兼容床的掩码为 `0x084b`。原生解码按码流中的声道身份输出，测试另核对扬声器顺序、WAVE 声道数及采样率。此对照限于上述编码器和呈现。商业发行流、动态对象和设备输出须分别验证。
 
+## QuickTime 选轨与剪辑
+
+[QuickTime 验证](../../tests/dts_reference_mov.py)将 4 条常规和预取码流封装为 8 份普通 MOV 与 8 份分片 MOV。每份在 PCM 轨后交错写入两条 DTS 音轨，交换轨道顺序。两轨的 [QuickTime v1 或 v2 压缩包表](dts.md#quicktime-的-dts-压缩包)均声明 8 路。固定高度轨分别输出 7.1.4 和折叠后的 7.1，另一条 MA 轨输出 7.1。三种呈现按扬声器身份与各自的编码前整数母带逐位比较。
+
+媒体时钟为 90 kHz，每个 AU 占 960 刻度。每轨选取五段互不重叠的区间。起点按媒体时钟、长度按 48 或 90 kHz 影片时钟换算，以有理数计算起止时刻，再分别向上取整到 48 kHz 的样本位置。顺序输出核对物理包偏移、PTS 和实际写出的源样本区间。每种呈现再用 `--ranges` 读取 20 个区间，包括单个样本、跨接缝、逆序和重复读取。
+
+| 呈现 | 顺序输出声道样本 | 区间读取次数 | 区间输出声道样本 |
+| --- | ---: | ---: | ---: |
+| 固定 7.1.4 | 2,004,912 | 320 | 2,991,408 |
+| 同轨折叠 7.1 | 1,336,608 | 320 | 1,994,272 |
+| 独立 MA 7.1 | 1,280,576 | 320 | 1,938,240 |
+
+样本数按每次读取累计。四份文件让两轨采用完全相同的时间表，每份的两种 7.1 参考仍有 21,767 个样本不同，可识别误选轨道。省略选轨、在普通 MA 轨请求四路高度、在 DTS 电影编辑列表中重复源段时，导出均失败且不保留部分输出。
+
 ## 固定 7.1.4 的冷启动
 
 [制样程序](../../tests/fixtures/dts_reference.rs)为无预取的 `x_714_24.dts` 另存 `x_714_24_delta.q23le`。该流每 AU 有 512 个采样帧。[编码器](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/master.rs#L10-L21)先用第一个输入块建立分析历史，AU $n$ 的 Core 来自输入块 $n+1$，最后用静音排空。Core 合成延迟已由此抵消，按相同的 AU 编号对齐 XLL 和母带。
@@ -156,12 +170,12 @@ python3 -B tests/dts_hra_reference.py "$OOA_BUILD/ooa_streams" "$OOA_BUILD/ooa_d
 
 ## 复验
 
-按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。`dts_reference.py` 使用当前构建的通用 DTS 接口，`--library` 指向对应平台的共享库。以下命令从仓库根目录运行，以 macOS 为例。
+按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。`dts_reference.py` 使用当前构建的通用 DTS 接口，`--library` 指向对应平台的共享库，`--cli` 启用 QuickTime 对照。以下命令从仓库根目录运行，以 macOS 为例。
 
 ```sh
 python3 -B tools/verify_dts_pcm.py build-core/ooa_streams "$work/vectors"
 python3 -B tools/verify_dts_pcm.py build-full/ooa_streams "$work/vectors" --cli build-full/ooa
-python3 -B tests/dts_reference.py build-full/ooa_streams "$work/vectors" --library build-full/libooa.dylib
+python3 -B tests/dts_reference.py build-full/ooa_streams "$work/vectors" --library build-full/libooa.dylib --cli build-full/ooa
 python3 -B tests/dts_corpus.py build-core/ooa_streams /path/to/dcadec-samples --native --ffmpeg ffmpeg
 python3 -B tests/dts_corpus.py build-full/ooa_streams /path/to/dcadec-samples --cli build-full/ooa --ffmpeg ffmpeg
 ```

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify the DTS decoder against pre-encode PCM from fixtures/dts_reference.rs.
 
-python3 -B tests/dts_reference.py build/ooa_streams /path/to/vectors
+python3 -B tests/dts_reference.py build/ooa_streams /path/to/vectors [--cli build/ooa]
 """
 
 import argparse
@@ -168,6 +168,7 @@ if __name__ == '__main__':
     parser.add_argument('tool', type=Path)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--library', type=Path, help='also test automatic heights via the C reader and Python')
+    parser.add_argument('--cli', type=Path, help='also compare QuickTime edits and range reads with the masters')
     args = parser.parse_args()
     tool = args.tool.resolve()
     for layout, roles in [('51', WAV_51), ('71', WAV_71)]:
@@ -192,3 +193,7 @@ if __name__ == '__main__':
     ma, _ = indexed_units(tool, args.directory / 'ma_71_24.dts')
     cold_starts(tool, args.directory, x)
     reject(tool, 'missing-heights', x[:12] + [ma[12]] + x[13:])
+
+    if args.cli:
+        from dts_reference_mov import verify_mov
+        verify_mov(args.cli.resolve(), args.directory)
