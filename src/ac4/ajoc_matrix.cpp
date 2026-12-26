@@ -32,16 +32,29 @@ struct Control {
     std::array<bool, max_ajoc_inputs + max_ajoc_decorr> columns{};
 };
 
+int wet_levels(bool coarse) { return coarse ? 21 : 41; }
+
+// A disabled column must target zero. This also applies to targets
+// inherited by a frame with no new data points, even during a ramp.
+void check_disabled(const AjocState::Predictor& row, unsigned inputs, std::span<const bool> enabled) {
+    for (unsigned d = 0; d < enabled.size(); ++d) {
+        if (enabled[d]) continue;
+        for (unsigned b = 0; b < row.bands; ++b)
+            if (row.values[inputs + d][b] != wet_levels(row.coarse) / 2)
+                throw "unsupported AC-4 A-JOC nonzero gain on disabled decorrelator"sv;
+    }
+}
+
 // Part 2 §§5.7.3.2–3, Tables A.1–12. DF wraps within the quantizer.
 // DT uses a signed difference from the previous target on the same grid.
-void decode_row(BitReader& bits, const AjocLayout& layout, const Control& control,
+void decode_row(BitReader& bits, std::span<const bool> enabled, const Control& control,
                 bool frequency_only, AjocState::Predictor& previous, AjocMatrix& matrix, unsigned o) {
     const auto inputs = matrix.dry.columns;
     const double step = control.coarse ? 205. / 1024 : 205. / 2048;
     const auto starts = band_starts(control.bands);
-    for (unsigned ch = 0; ch < inputs + layout.count; ++ch) {
+    for (unsigned ch = 0; ch < inputs + enabled.size(); ++ch) {
         const bool wet = ch >= inputs;
-        const int levels = wet ? (control.coarse ? 21 : 41) : (control.coarse ? 51 : 101);
+        const int levels = wet ? wet_levels(control.coarse) : (control.coarse ? 51 : 101);
         const unsigned book = (wet ? 6u : 0u) + !control.coarse;
         auto& q = previous.values[ch];
         if (!control.columns[ch]) {
@@ -60,21 +73,20 @@ void decode_row(BitReader& bits, const AjocLayout& layout, const Control& contro
             for (unsigned b = 1; b < control.bands; ++b)
                 q[b] = static_cast<std::int16_t>((q[b - 1] + symbol(bits, 2 + book)) % levels);
         }
-        auto& gains = wet ? matrix.wet[o * layout.count + ch - inputs] : matrix.dry[o][ch];
+        auto& gains = wet ? matrix.wet[o * enabled.size() + ch - inputs] : matrix.dry[o][ch];
         for (unsigned b = 0; b < control.bands; ++b) {
-            if (wet && !layout.enabled[ch - inputs] && q[b] != levels / 2)
-                throw "unsupported AC-4 A-JOC nonzero gain on disabled decorrelator"sv;
             const int end = b + 1 < control.bands ? starts[b + 1] : 64;
             std::fill(gains.begin() + starts[b], gains.begin() + end, (q[b] - levels / 2) * step);
         }
     }
     previous.bands = control.bands;
     previous.coarse = control.coarse;
+    check_disabled(previous, inputs, enabled);
 
     // Pseudocode 18: accumulate |wet|^T dry at each target, before
     // interpolation. Expand each object's own band grid onto the shared QMF grid.
-    for (unsigned d = 0; d < layout.count; ++d) {
-        const auto& wet = matrix.wet[o * layout.count + d];
+    for (unsigned d = 0; d < enabled.size(); ++d) {
+        const auto& wet = matrix.wet[o * enabled.size() + d];
         for (unsigned ch = 0; ch < inputs; ++ch)
             for (unsigned sb = 0; sb < wet.size(); ++sb)
                 matrix.pre[d][ch][sb] += std::abs(wet[sb]) * matrix.dry[o][ch][sb];
@@ -85,12 +97,13 @@ void decode_row(BitReader& bits, const AjocLayout& layout, const Control& contro
 AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state, bool allow_wet,
                            unsigned slots, unsigned inputs) {
     AjocFrame frame;
-    auto& layout = frame.layout;
-    layout.count = field(bits, 3);
-    if (layout.count && !allow_wet) throw "unsupported AC-4 A-JOC decorrelators"sv;
-    for (unsigned d = 0; d < layout.count; ++d) layout.enabled[d] = field(bits);
-    if (state.layout && *state.layout != layout)
-        throw "unsupported AC-4 A-JOC decorrelator layout change"sv;
+    frame.decorrelators = field(bits, 3);
+    if (frame.decorrelators && !allow_wet) throw "unsupported AC-4 A-JOC decorrelators"sv;
+    if (state.decorrelators && *state.decorrelators != frame.decorrelators)
+        throw "unsupported AC-4 A-JOC decorrelator count change"sv;
+    std::array<bool, max_ajoc_decorr> mask{};
+    auto enabled = std::span(mask).first(frame.decorrelators);
+    for (auto& active : enabled) active = field(bits);
     std::vector<Control> controls(upmix);
     for (auto& c : controls) c.present = field(bits);
     const auto count = field(bits, 2);
@@ -103,8 +116,8 @@ AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state, bo
         if (point.start >= slots || (i && point.start <= frame.points[i - 1].start))
             throw "invalid AC-4 A-JOC data point position"sv;
         point.matrix.dry.resize(upmix, inputs);
-        point.matrix.wet.resize(upmix * layout.count);
-        point.matrix.pre.resize(layout.count, inputs);
+        point.matrix.wet.resize(upmix * frame.decorrelators);
+        point.matrix.pre.resize(frame.decorrelators, inputs);
     }
 
     for (auto& c : controls) {
@@ -116,8 +129,8 @@ AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state, bo
         for (unsigned ch = 0; ch < inputs; ++ch) c.columns[ch] = !sparse || field(bits);
         // §6.2.5.3 sends every wet column in dense mode. Only sparse
         // masks omit the bits for disabled decorrelators.
-        for (unsigned d = 0; d < layout.count; ++d)
-            c.columns[inputs + d] = !sparse || (layout.enabled[d] && field(bits));
+        for (unsigned d = 0; d < enabled.size(); ++d)
+            c.columns[inputs + d] = !sparse || (enabled[d] && field(bits));
     }
 
     // §6.2.5.3 carries this bit even with no new data points.
@@ -127,6 +140,7 @@ AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state, bo
                 return c.present == (previous.bands != 0);
             }))
             throw "unsupported AC-4 A-JOC continuation without matching controls"sv;
+        for (const auto& row : state.previous) check_disabled(row, inputs, enabled);
         return frame;
     }
     auto next = state.previous;
@@ -137,10 +151,10 @@ AjocFrame read_ajoc_matrix(BitReader& bits, unsigned upmix, AjocState& state, bo
             next[o] = {}; // Inactive targets have zero gain on every input.
         } else {
             for (unsigned dp = 0; dp < count; ++dp)
-                decode_row(bits, layout, c, !dp && no_dt, next[o], frame.points[dp].matrix, o);
+                decode_row(bits, enabled, c, !dp && no_dt, next[o], frame.points[dp].matrix, o);
         }
     }
-    state.layout = layout;
+    state.decorrelators = frame.decorrelators;
     state.previous = std::move(next);
     return frame;
 }

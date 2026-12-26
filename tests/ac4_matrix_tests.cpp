@@ -131,8 +131,9 @@ void wet_matrices() {
     CHECK(wet[0] == 2 * step && wet[3] == -2 * step && wet[14] == 0);
     state.reset_prediction();
     reject(dt, 3, state, true);
-    reject("011" "111" "000" "01" "00000" "000000" "1", 3, state, true);
     reject("000" "000" "01" "00000" "000000" "1", 3, state, true);
+    const auto inactive = parse("011" "111" "000" "01" "00000" "000000" "1", 3, state, true);
+    CHECK(zero_row(inactive.points.front().matrix.pre[2]));
 
     // Dense rows code even the disabled column. Invalid DT must leave
     // the preceding target intact for subsequent prediction.
@@ -145,6 +146,16 @@ void wet_matrices() {
     reject(delta + "11", 1, state, true);
     const auto lower = parse(delta + "100", 1, state, true);
     CHECK(lower.points.front().matrix.wet[1][0] == 18 * step);
+
+    // A zero-point AU cannot turn a nonzero target into a zero one.
+    reject("010" "00" "1" "00" "0", 1, state, true);
+    const auto fade = parse("010" "00" "1" "01" "00000" "111111" "11111" "00000" "1", 1, state, true);
+    CHECK(fade.points.front().matrix.wet[1] == AjocGains{});
+    (void)parse("010" "01" "1" "00" "0", 1, state, true);
+    (void)parse("010" "00" "1" "00" "0", 1, state, true);
+    // DT +1 starts from the omitted target, independent of the remaining ramp.
+    const auto restarted = parse(delta + "11", 1, state, true);
+    CHECK(restarted.points.front().matrix.wet[1][0] == 2 * step);
 }
 
 void wet_signals() {

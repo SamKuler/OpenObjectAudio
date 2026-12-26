@@ -161,3 +161,30 @@ def assigned_full(m, lfe, seq, assignment, fixed=0, *, mode='adaptive', umx=None
 
 def program(m, lfe, **options):
     return [packet(m, lfe, seq, **options) for seq in range(3)]
+
+
+def switching_wet_program(index, adaptive, *, explicit=False):
+    # One mixed and one wet-only output share d0 and d2. The dense
+    # version keeps all three filters enabled and codes every zero.
+    inputs = 1 if adaptive else 5
+    units = []
+    for seq, (mask, start, length) in enumerate(((4, 0, 1), (1, 0, 8), (0, 2, 2), (1, 1, 1), (4, 0, 12))):
+        fields = [(3, 3), (7 if explicit else mask, 3), (3, 2), (1, 2), (start, 5), (length-1, 6)]
+        words = [(1, 1)]
+        for mixed in (True, False):
+            fields += [(30 if explicit else 31, 5)]  # One coarse band.
+            if explicit:
+                words += [(15, 4) if mixed else (0, 1)] + [(0, 1)]*(inputs-1)
+                words += [(0xd4, 8) if mask & bit else (0, 1) for bit in (4, 2, 1)]
+            else:
+                fields += [(int(mixed) << (inputs-1), inputs)]
+                if mixed:
+                    words += [(15, 4)]  # Dry +5.
+                if mask:
+                    fields += [(1, 1)]
+                    words += [(0xd4, 8)]  # Wet +4.
+        if adaptive:
+            units.append(packet(1, True, seq, index=index, control=fields + words))
+        else:
+            units.append(frame(4, seq, index=index, objects=2, independent=seq % 2 == 0, matrix=fields + words))
+    return units

@@ -40,13 +40,8 @@ struct AjocPoint {
     unsigned start{}, length{}; // First participating slot and ramp duration.
     AjocMatrix matrix;
 };
-struct AjocLayout {
-    unsigned count{};
-    std::array<bool, max_ajoc_decorr> enabled{};
-    bool operator==(const AjocLayout&) const = default;
-};
 struct AjocFrame {
-    AjocLayout layout;
+    unsigned decorrelators{};
     std::vector<AjocPoint> points; // Zero points continues the previous ramp.
 };
 
@@ -59,7 +54,7 @@ struct AjocState {
         // The largest grid has 101 levels. DT adds at most ±100 before range validation.
         std::array<std::array<std::int16_t, 23>, max_ajoc_inputs + max_ajoc_decorr> values{};
     };
-    std::optional<AjocLayout> layout;
+    std::optional<unsigned> decorrelators; // Fixed until the next splice.
     std::vector<Predictor> previous;
 
     void reset_prediction() { previous.clear(); }

@@ -395,6 +395,24 @@ class AjocRates(unittest.TestCase):
         self.assertIs(reader.finish(), ooa.END)
         return blocks
 
+    def test_short_wet_switches(self):
+        from fixtures.ac4_adaptive import switching_wet_program
+        if library.abi < (1, 113) or not library.capabilities().get('ac4_ajoc_wet'):
+            self.skipTest('per-frame decorrelator masks require A-JOC wet in ABI 1.113')
+        for mode in ('wet', 'adaptive'):
+            adaptive = mode == 'adaptive'
+            units = switching_wet_program(11, adaptive)
+            with self.subTest(mode=mode), library.ac4_reader(ajoc=mode) as reader:
+                # The 9-slot QMF preview reaches into the next 6-slot
+                # frame. The final three blocks come from finish().
+                blocks = self.push_and_drain(reader, units, (None, None, None, 0, 1))
+                reader.reset()
+                dense = list(reader.decode(switching_wet_program(11, adaptive, explicit=True)))
+                self.assertEqual([b.frames for b in blocks], [400, 400, 401, 400, 401])
+                self.assertEqual([b.pcm for b in blocks], [b.pcm for b in dense])
+                reader.reset()
+                self.assertEqual([b.pcm for b in reader.decode(units, preroll=3)], [b.pcm for b in dense[3:]])
+
     def test_wrapped_clocks_and_drain(self):
         # Table 47. Start at phase 4, then cross 1020 -> 1 with both
         # independent and dependent frames. Use the last legal update.

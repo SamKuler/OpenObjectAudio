@@ -15,7 +15,7 @@ from ac4_host import protected
 from ac4_precision import move
 from ac4_rate_cli import LENGTHS, TICKS, filtered_at
 from ac4_surround_cli import SPEAKERS
-from fixtures.ac4_adaptive import assigned_packet, bed_mask, program as adaptive_program, timing
+from fixtures.ac4_adaptive import assigned_packet, bed_mask, program as adaptive_program, switching_wet_program, timing
 from fixtures.ac4_group_timing import group, packet
 from fixtures.ac4_hfr import RATES, fragment
 from fixtures.ac4_wet import matrix, wet_program
@@ -158,6 +158,15 @@ class HighRateAjoc(AjocFile):
                     self.assertEqual(down.pcm[ch+1::6], rotated[i].pcm[ch::5])
                 self.assertEqual([u.sample_offset for u in down.object_updates], [7+32*i]*6)
                 self.assertEqual([u.sample_offset for u in up.object_updates], [(53, 39, 117)[i]]*7)
+
+    def test_fragmented_wet_switches(self):
+        if library.abi < (1, 113) or not library.capabilities().get('ac4_ajoc_wet'):
+            self.skipTest('per-frame decorrelator masks require A-JOC wet in ABI 1.113')
+        for fraction in (2, 4):
+            for mode in ('wet', 'adaptive'):
+                with self.subTest(fraction=fraction, mode=mode):
+                    units = switching_wet_program(RATES[11, fraction], mode == 'adaptive')
+                    self.compare(mode, units, 11, fraction, order=(1, 0))
 
     def test_fragmented_group_timing(self):
         for fraction, last in ((2, 800), (4, 1600)):

@@ -588,7 +588,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             const auto fullband = audio.object_count - audio.lfe;
             control = read_ajoc_matrix(tail, fullband, matrix_, output == Output::ajoc_wet,
                                        static_cast<unsigned>(n / 64), inputs);
-            result.decorrelators = control.layout.count;
+            result.decorrelators = control.decorrelators;
             dialogue_objects_ = dialogue_data(tail, independent, fullband, inputs, dialogue_objects_);
         }
 #endif

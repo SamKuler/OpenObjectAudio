@@ -12,6 +12,7 @@ import unittest
 from ac4_ajoc_cli import AjocFile, frame, mp4, program, transform_length
 import ac4_rate_cli as rates
 from ac4_switch_cli import reference
+from fixtures.ac4_adaptive import switching_wet_program
 from fixtures.ac4_wet import lines, matrix, prediction_packet, wet_program
 
 
@@ -155,6 +156,36 @@ def synthesized_pcm(index, count, wide=False):
             yield synthesize(row, n, count)
 
 
+def switching_pcm(index, adaptive):
+    # The static L and the adaptive mono input use bin 1. Only the
+    # adaptive spectra fall by a factor of two at each frame boundary.
+    n = transform_length(index)
+    slots = n//64
+    levels = [8/2**i if adaptive else 8 for i in range(5)]
+    source = list(analyze(n, (1,), levels))
+    dry = [[1025/1024*x for x in row] for row in source]
+    wet = [[0j]*64 for _ in source]
+    # Closed-form weights at absolute QMF slots. d0 feeds D0 and
+    # d2 feeds D1. Include the zero-input gap in both convolutions.
+    def ramp(t, duration):
+        return max(0, min(1, (t+1)/duration))
+
+    for filter_id in (0, 1):
+        gains = []
+        for t in range(len(source)):
+            switch = ramp(t-slots, 8) - ramp(t-4*slots, 12)
+            off = ramp(t-2*slots-2, 2) - ramp(t-3*slots-1, 1)
+            gains.append(820/1024 * (switch-off if filter_id else 1-switch))
+        filtered = decorrelate([[g*x for x in row] for g, row in zip(gains, dry)], filter_id)
+        for out, g, row in zip(wet, gains, filtered):
+            for sb, y in enumerate(row):
+                out[sb] += g*y
+    lfe = analyze(n, (0,), [4*v for v in levels])
+    mixed = ([x+y for x, y in zip(a, b)] for a, b in zip(dry, wet))
+    for row in (lfe, mixed, wet):
+        yield resample(array('f', synthesize(row, n, 5)), index, range(5))
+
+
 def expected_pcm(index, phases, wide=False):
     planes = (resample(row, index, phases) for row in synthesized_pcm(index, len(phases), wide))
     for _ in range(4):
@@ -172,7 +203,9 @@ class WetObjects(AjocFile):
     kind = 'ac4-ajoc-wet'
 
     def check_pcm(self, data, index, phases=range(5), wide=False):
-        planes = list(expected_pcm(index, phases, wide))
+        self.check_planes(data, list(expected_pcm(index, phases, wide)))
+
+    def check_planes(self, data, planes):
         samples = len(planes[0])
         actual = struct.unpack(f'<{len(planes)*samples}f', data)
         for ch, expected in enumerate(planes):
@@ -181,6 +214,17 @@ class WetObjects(AjocFile):
             # float32. Keep the 4e-9 floor for low-level signals.
             tolerance = max(4e-9, max(map(abs, expected)) * 2**-23)
             self.assertLess(error, tolerance, f'signal {ch}, sample {i}')
+
+    def test_decorrelator_switches(self):
+        for index in (13, 11, 8, 3):
+            for adaptive in (False, True):
+                with self.subTest(index=index, adaptive=adaptive):
+                    kind = 'ac4-ajoc-adaptive' if adaptive else self.kind
+                    dense = switching_wet_program(index, adaptive, explicit=True)
+                    reference = self.run_file(b''.join(dense), kind=kind)
+                    self.check_planes(reference[1], list(switching_pcm(index, adaptive)))
+                    sparse = switching_wet_program(index, adaptive)
+                    self.assertEqual(self.run_file(b''.join(sparse), kind=kind), reference)
 
     def decode_wet(self, index, lfe):
         packets = wet_program(lfe=lfe, index=index)

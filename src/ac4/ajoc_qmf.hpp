@@ -28,7 +28,6 @@ public:
 
 private:
     struct WetSignal {
-        unsigned index{}; // Signalled d, including gaps in the enable mask.
         AjocDecorr filter;
         std::array<std::complex<double>, 64> bands;
     };

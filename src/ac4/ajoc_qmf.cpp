@@ -127,18 +127,19 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
         const auto frame = slot / slots - priming_;
         advance(frame < pending_.size() ? pending_[frame].control : hold, slot % slots);
 
-        // Part 2 §5.7.3.6. Each enabled decorrelator filters one shared
-        // input per slot, including slots with a zero target gain.
-        for (auto& signal : wet_) {
-            signal.bands = apply_row(current_.pre[signal.index], downmix_);
-            signal.filter.process(signal.index, signal.bands);
+        // Part 2 §5.7.3.6, pseudocode 18. Every index keeps filtering
+        // across changes of the sparse mask, including zero-input slots.
+        for (unsigned d = 0; d < wet_.size(); ++d) {
+            auto& signal = wet_[d];
+            signal.bands = apply_row(current_.pre[d], downmix_);
+            signal.filter.process(d, signal.bands);
         }
         for (unsigned o = 0; o < current_.dry.rows; ++o) {
             auto mixed = apply_row(current_.dry[o], downmix_);
-            for (const auto& signal : wet_) {
-                const auto& gains = current_.wet[o * current_.pre.rows + signal.index];
+            for (unsigned d = 0; d < wet_.size(); ++d) {
+                const auto& gains = current_.wet[o * wet_.size() + d];
                 for (unsigned sb = 0; sb < hop; ++sb)
-                    mixed[sb] += gains[sb] * signal.bands[sb];
+                    mixed[sb] += gains[sb] * wet_[d].bands[sb];
             }
             synthesize(o + lfe, mixed);
         }
@@ -165,12 +166,10 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
 
 std::vector<float> AjocQmf::push(std::span<const float> input, AjocFrame frame, FrameClock::Interval interval) {
     if (current_.dry.rows && pending_.empty()) {
-        const auto count = frame.layout.count;
+        const auto count = frame.decorrelators;
         current_.wet.resize(current_.dry.rows * count);
         current_.pre.resize(count, current_.dry.columns);
-        wet_.reserve(count);
-        for (unsigned d = 0; d < count; ++d)
-            if (frame.layout.enabled[d]) wet_.emplace_back().index = d;
+        wet_.resize(count);
     }
     pending_.push_back({std::move(frame), interval});
     return emit(input);
