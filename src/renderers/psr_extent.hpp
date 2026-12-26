@@ -357,7 +357,10 @@ struct LaneSum : LaneAccumulator<T> {
             if (!hit(index)) return false;
             hint->first = index;
         }
-        p.z = magnitude(p.z);
+        // For height layouts keep rays on the wrong side negative.
+        // A polar hit needs z > l+r and both l and r are positive.
+        if constexpr (Layout == PsrLayout::surround_7_1) p.z = magnitude(p.z);
+        else p.z = -p.z;
         // On a side the two splits give u, v, l-u and r-v at least
         // half of min(l, r, z, l+r-z). The arc hit already tested l,r.
         // At z=0 both virtual terms vanish exactly. Keep every other
@@ -365,7 +368,11 @@ struct LaneSum : LaneAccumulator<T> {
         const T gap = l + r - p.z;
         const auto side = gap > interior;
         if (side[0]) {
-            if (least(gap) <= interior || (least(p.z) <= interior && greatest(p.z) != 0.)) return false;
+            if constexpr (Layout == PsrLayout::surround_7_1) {
+                if (least(gap) <= interior || (least(p.z) <= interior && greatest(p.z) != 0.)) return false;
+            } else if (least(minimum(gap, p.z)) <= interior && greatest(magnitude(p.z)) != 0.) {
+                return false;
+            }
         } else if (greatest(gap) >= -interior) return false;
         hint->second = hint->first;
         // Each arc fixes both the contributing speakers on its side
@@ -386,15 +393,17 @@ struct LaneSum : LaneAccumulator<T> {
     }
 
     OOA_PSR_INLINE void add(Ray<T> p, T weight, RayHint* hint) noexcept {
+        // Route by the first ray. Every upper triangle has a height
+        // speaker, so a strict interior hit implies positive z in every lane.
         constexpr bool seven = Layout == PsrLayout::surround_7_1_4;
         if constexpr (Layout == PsrLayout::surround_7_1) {
             // The equatorial layout uses the virtual ring in both hemispheres.
             if (virtual_ring(virtual7, folds7, p, weight, hint)) return;
-        } else if (least(p.z) > 0.) {
+        } else if (p.z[0] > 0.) {
             if constexpr (seven) {
                 if (this->add_face(upper74, p, weight, hint)) return;
             } else if (this->add_face(upper54, p, weight, hint)) return;
-        } else if (greatest(p.z) <= 0.) {
+        } else {
             if constexpr (seven) {
                 if (virtual_ring(virtual7, folds7, p, weight, hint)) return;
             } else if (virtual_ring(virtual5, folds5, p, weight, hint)) return;

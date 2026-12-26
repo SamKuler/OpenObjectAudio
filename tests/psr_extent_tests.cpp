@@ -309,6 +309,14 @@ void paired_folds(const auto& equator, const auto& hull) {
                 compare(ray(z, t), ray(z, 1 - t));
         }
         compare(ray(-.001), ray(.001));
+        // Start above and below the equator with an interior arc hint.
+        // A nonzero lane must not inherit the zero-height exception.
+        compare(ray(.25), ray(-.25));
+        compare(ray(-.25), ray(.25));
+        compare(ray(-0.), ray(.25));
+        compare(ray(.25), ray(0.));
+        compare(ray(-1.5), ray(1.5));
+        compare(ray(1.5), ray(-1.5));
         if constexpr (layout == PsrLayout::surround_7_1) {
             compare(ray(.25), ray(.24));
             compare(ray(1.02), ray(-1.04));
