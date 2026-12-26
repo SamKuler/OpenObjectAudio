@@ -204,6 +204,8 @@ class WrapperTests(unittest.TestCase):
         if abi >= (1, 117):
             for key, enabled in controls.items():
                 self.assertIs(report[key], enabled)
+        if abi >= (1, 118):
+            self.assertIs(report["mpegh_fd_group_spread"], features["mpegh_fd_spread"])
         extensions = ("ac4_direct_dual_lfe", "mpegh_fd_oam_priority")
         if abi >= (1, 115):
             self.assertIs(report["ac4_direct_dual_lfe"], features["ac4_direct_lfe"])
@@ -222,6 +224,9 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 118):
+                self.assertIs(reported.pop("mpegh_fd_group_spread", False), False)
+                self.assertIs(report.pop("mpegh_fd_group_spread", False), False)
             if abi < (1, 117):
                 for key in controls:
                     self.assertIs(reported.pop(key, False), False)
@@ -262,6 +267,8 @@ class WrapperTests(unittest.TestCase):
                     fields += ("joc_phase_rates",)
                 if abi >= (1, 117):
                     fields += tuple(controls)
+                if abi >= (1, 118):
+                    fields += ("mpegh_fd_group_spread",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):
@@ -280,6 +287,40 @@ class WrapperTests(unittest.TestCase):
             with self.assertRaises(ooa.CapabilityError) as raised:
                 self.library.decoder()
             self.assertEqual(raised.exception.feature, "decode")
+
+    def test_mpegh_object_spread(self):
+        lib = self.library
+        if not hasattr(lib, "can_decode_mpegh_group_spread"):
+            self.skipTest("Python package predates per-group MPEG-H spread")
+        from ooa.mpegh import MpeghBlock, MpeghObjectPoint, MpeghObjectUpdate
+        from fixtures import mpegh_spread
+
+        # Older constructors supplied one positional flag for the block.
+        # Equal raw widths can map to different vertical extents.
+        point = MpeghObjectPoint(30., 0., 1., 1., (60., 0., 0.))
+        updates = tuple(MpeghObjectUpdate(i, 0, 1, point, point) for i in (2, 3))
+        block = MpeghBlock(0, 0, 0, 0, 48000, 1, 4, array.array("f", [0., 0., .25, -.5]), 0, 0, True, 0, 0, 0,
+                           2, (0, 1), ("L", "R"), 2, updates, True)
+        self.assertEqual(block.object_uniform_spreads, (True, True))
+        self.assertEqual([m.last.extent for m in block.scene().updates], [(120., 120., 0.)] * 2)
+        mixed = replace(block, object_uniform_spreads=(False, True))
+        self.assertIsNone(mixed.uniform_spread)
+        self.assertEqual([m.last.extent for m in mixed.scene().updates], [(120., 0., 0.), (120., 120., 0.)])
+        with self.assertRaises(ValueError):
+            replace(block, object_uniform_spreads=(True,))
+
+        with patch.object(lib, "abi", min(lib.abi, (1, 117))):
+            self.assertFalse(lib.can_decode_mpegh_group_spread())
+            if not lib.feature_support("mpegh_fd_spread"):
+                return
+            for vector, enabled, modes in ((mpegh_spread.single(0), False, ()),
+                                            (mpegh_spread.single(40), True, (True,)),
+                                            (mpegh_spread.pair(), True, (False, False))):
+                config, *aus = vector
+                with lib.mpegh_reader(objects=True, spread=enabled, input_mode="access_unit", raw_config=config) as reader:
+                    blocks = list(reader.decode(aus))
+                self.assertEqual([b.object_uniform_spreads for b in blocks], [modes] * len(aus))
+                self.assertTrue(all(b.uniform_spread is (modes[0] if modes else None) for b in blocks))
 
     def test_dual_lfe_and_priority_negotiation(self):
         lib = self.library

@@ -59,11 +59,10 @@ std::string_view ObjectMetadata::add_group(std::span<const std::uint8_t> bytes,
     const bool priority = read(bits, 1);
     const bool uniform = read(bits, 1);
     if (!uniform && !allow_spread_) return "unsupported MPEG-H nonuniform spread";
-    // ooa_mpegh_block declares one width interpretation for all its updates.
-    if (!groups_.empty() && uniform != uniform_spread_) return "unsupported mixed MPEG-H spread modes";
     padding(bits);
-    uniform_spread_ = uniform;
-    groups_.push_back({count_, object_count, step, priority});
+    static_assert(max_objects < 32); // LC level limits bound both shifts.
+    if (uniform) uniform_mask_ |= ((1u << object_count) - 1) << count_;
+    groups_.push_back({count_, object_count, step, priority, uniform});
     count_ += object_count;
     max_updates_ += object_count * (1024 / step);
     ramps_.reserve(max_updates_);
@@ -101,7 +100,7 @@ void ObjectMetadata::decode_group(BitReader bits, bool independent, const Group&
     // ISO/IEC 23008-3, object_metadata_low_delay. Intra frames group
     // values by field. Dynamic frames update selected objects one by one.
     unsigned begin = 0;
-    const unsigned fields = uniform_spread_ ? spread + 1 : depth + 1;
+    const unsigned fields = group.uniform ? spread + 1 : depth + 1;
     const auto shared = [&](bool& fixed) {
         fixed = group.count > 1 && read(bits, 1);
         return fixed || (group.count > 1 && read(bits, 1));
@@ -131,7 +130,7 @@ void ObjectMetadata::decode_group(BitReader bits, bool independent, const Group&
             if (!read(bits, 1)) continue;
             // Fraunhofer and the Ittiam writer disagree on the order
             // and widths of absolute nonuniform spread with priority.
-            if (absolute && group.priority && !uniform_spread_ && !flags.fixed[spread])
+            if (absolute && group.priority && !group.uniform && !flags.fixed[spread])
                 throw "unsupported MPEG-H absolute nonuniform spread with priority"sv;
             auto& q = values[i];
             const auto width = absolute ? 0 : read(bits, 3) + 2;

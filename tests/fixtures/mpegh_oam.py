@@ -155,23 +155,26 @@ def reference(bed=False, *, preroll=False, bed_cicp=0):
     return [direct + pair for direct, pair in zip(bed_reference(cicp, preroll=preroll), objects)]
 
 
-def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat_pair=True, z_elevation_code=0):
+def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat_pair=True,
+            z_elevation_code=0, z_nonuniform=None, uniform_width=0):
     """A 256-sample X/Y group and a 1024-sample Z group with priority."""
     # X and Y trade sides between samples 255 and 767. Only the second
     # group's first header uses the default length. Each group has its own
     # fixed fields, omitted targets, and independent history of updates.
     left, right = ((20, 0, 3, 32), (-20, 0, 3, 20)), ((-20, 0, 3, 32), (20, 0, 3, 20))
+    if z_nonuniform is None:
+        z_nonuniform = nonuniform
     extra = '00011' '0001' if nonuniform else ''
-    first = '1' + intra(left, spread=17 if nonuniform else 0) + extra
-    swap = '1' + intra(right, spread=17 if nonuniform else 0) + extra
+    first = '1' + intra(left, spread=17 if nonuniform else uniform_width) + extra
+    swap = '1' + intra(right, spread=17 if nonuniform else uniform_width) + extra
     xy = align(first + '0' + swap + '0')
-    z = align(intra(((-20, z_elevation_code, 3, 32),)) + ('10100' '0110' if nonuniform else '') + '101')
+    z = align(intra(((-20, z_elevation_code, 3, 32),), spread=0 if z_nonuniform else uniform_width)
+              + ('10100' '0110' if z_nonuniform else '') + '101')
     # Z moves +40 azimuth codes, priority changes by -2. The pair
     # omits its second OAM, or moves X by -5, +3, 0, -4 in its last slot.
-    delta = '00' '1' '101' '1' + word(40, 7) + '0000' + ('00' if nonuniform else '') + '11110'
-    uniform = str(int(not nonuniform))
-    pair = align('10' '000011' '00' + uniform)
-    single = align('1101' + uniform)
+    delta = '00' '1' '101' '1' + word(40, 7) + '0000' + ('00' if z_nonuniform else '') + '11110'
+    pair = align('10' '000011' '00' + str(int(not nonuniform)))
+    single = align('1101' + str(int(not z_nonuniform)))
     header = word(12, 8) + '00011' '001' '01' '00' '000010'
     groups = word(1 + bed, 5) + ('000' '00001' '0' if bed else '') + '001' '00001' '001' '00000'
     entries = [('11' '0011' '0000' '00' if preroll else ''), ELEMENT['P'] if bed else '',

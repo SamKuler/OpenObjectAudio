@@ -37,6 +37,17 @@ class SpreadCli(ObjectFile):
                 compare('spread', pcm, expected, speakers=signals)
                 self.decode(data, reject=True)
 
+    def test_mixed_spread_modes(self):
+        # A front bed precedes two objects on a short clock and one on
+        # the AU clock. JSON reports object order, independent of the bed.
+        for pair in (True, False):
+            with self.subTest(pair=pair):
+                data = oam.grouped(bed=True, nonuniform=not pair, z_nonuniform=pair, uniform_width=18)
+                report, pcm = self.decode(mhas(*data), profile=PROFILE)
+                self.assertIsNone(report['uniform_spread'])
+                self.assertEqual(report['object_uniform_spreads'], [pair, pair, not pair])
+                compare('mixed', pcm, oam.grouped_reference(True), speakers=['L', 'R', 'X', 'Y', 'Z'])
+
     def test_point_compatibility_and_late_error(self):
         data = mhas(*spread.single(0))
         old, pcm = self.decode(data)
@@ -145,6 +156,42 @@ class SpreadHost(unittest.TestCase):
         self.assertAlmostEqual(x.last.gain, 10**(-2/20))
         self.assertEqual((x.last.spread, y.last.spread), (PARTIAL, PARTIAL))
         self.assertEqual((z.first.spread, z.last.spread), ((0., 60., 1.5),) * 2)
+
+    def test_mixed_modes_follow_dry_signals(self):
+        # A 1.5-degree width code can be wider than the nonuniform height
+        # range. Keep the authored W,H,D tuple until projecting the scene.
+        for pair, bed in ((True, False), (False, True)):
+            with self.subTest(pair=pair, bed=bed):
+                cfg, a, b = oam.grouped(bed=bed, nonuniform=not pair, z_nonuniform=pair, uniform_width=81)
+                if not library.can_decode_mpegh_group_spread():
+                    with self.assertRaises(ooa.Error) as failed:
+                        decode(cfg, a, b)
+                    self.assertEqual(failed.exception.status_name, 'unsupported')
+                    continue
+                # Trim into a subframe. The two short-clock objects reuse
+                # their schedule across B, while Z uses a differential update.
+                stream = SYNC + packet(1, cfg) + packet(17, (0xa000 + 307).to_bytes(2, 'big'))
+                stream += packet(2, a) + packet(2, b)
+                with library.mpegh_reader(objects=True, spread=True) as reader:
+                    blocks = list(reader.decode(stream[i:i+3] for i in range(0, len(stream), 3)))
+                self.assertEqual([u.frames for u in blocks], [N-307, N])
+                modes = (pair, pair, not pair)
+                raw = tuple((121.5, 0., 0.) if u else PARTIAL if i < 2 else (0., 60., 1.5)
+                            for i, u in enumerate(modes))
+                for block in blocks:
+                    self.assertIsNone(block.uniform_spread)
+                    self.assertEqual(block.object_uniform_spreads, modes)
+                    for update in block.object_updates:
+                        i = update.signal_index - block.bed_channels
+                        self.assertEqual((update.first.spread, update.last.spread), (raw[i], raw[i]))
+                    scene = block.scene()
+                    objects = {e.id: i for i, e in enumerate(scene.elements[-3:])}
+                    self.assertEqual({u.element_id for u in scene.updates}, set(objects))
+                    for u in scene.updates:
+                        i = objects[u.element_id]
+                        w, h, d = raw[i]
+                        target = (2*w, 2*(w if modes[i] else h), d)
+                        self.assertEqual((u.first.extent, u.last.extent), (target, target))
 
     def test_common_and_fixed(self):
         cfg = oam.config(oam=b'\xc0')

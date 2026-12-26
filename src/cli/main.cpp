@@ -1204,6 +1204,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_binaural_input_rates", std::move(binaural_input_rates)},
                      {"mpegh_fd_oam_reuse", api.abi_minor >= 112 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE)},
+                     {"mpegh_fd_group_spread", api.abi_minor >= 118 &&
+                         supports(api, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_GROUP_SPREAD)},
                      {"mpegh_fd_oam_groups", api.abi_minor >= 117 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_GROUPS)},
                      {"mpegh_fd_oam_priority", api.abi_minor >= 115 &&

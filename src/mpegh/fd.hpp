@@ -25,7 +25,7 @@ struct FdResult {
 // out-of-band configuration. MHAS carries its configuration in packets.
 class FdDecoder {
 public:
-    enum class Mode { stereo, bed, objects, spread, hoa, hoa_first_order, hoa_directions,
+    enum class Mode { stereo, bed, objects, spread, group_spread, hoa, hoa_first_order, hoa_directions,
                       hoa_vectors, hoa_directions_vectors };
     // downmix_layout selects a coded passive matrix by its CICP target.
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
@@ -40,6 +40,8 @@ public:
     }
     [[nodiscard]] unsigned hoa_order() const noexcept { return hoa_ ? hoa_->order() : 0; }
     [[nodiscard]] unsigned object_count() const noexcept { return oam_ ? oam_->count() : 0; }
+    [[nodiscard]] bool accepts_spread() const noexcept { return mode_ == Mode::spread || mode_ == Mode::group_spread; }
+    [[nodiscard]] std::uint32_t uniform_spread_mask() const noexcept { return oam_ ? oam_->uniform_spread_mask() : 0; }
     [[nodiscard]] bool uniform_spread() const noexcept { return oam_ && oam_->uniform_spread(); }
     [[nodiscard]] std::span<const ObjectRamp> object_updates() const noexcept {
         return oam_ ? oam_->ramps() : std::span<const ObjectRamp>{};

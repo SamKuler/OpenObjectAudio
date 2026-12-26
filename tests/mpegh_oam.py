@@ -141,7 +141,8 @@ class ObjectAudio(ObjectFile):
         missing = align(raw[:47] + '0010' + raw[51:second] + raw[second+28:])
         for config in (crossed, misplaced, missing):
             self.decode(mhas(config, a, b), reject=True)
-        # uniform_spread is a single block-wide field in the host ABI.
+        # Declaring the second group nonuniform adds height and depth.
+        # The original single-object payload is now too short.
         nonuniform = bits(oam.grouped(nonuniform=True)[0])
         mixed = align(raw[:second] + nonuniform[second:])
         self.decode(mhas(mixed, a, b), profile='mpegh-oam-spread', reject=True)

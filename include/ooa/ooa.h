@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 117u
+#define OOA_ABI_MINOR 118u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2219,9 +2219,13 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        OOA_MPEGH_FD_OAM_PRIORITY = 65536u,
        /* ABI 1.117. Query OOA_CAP_MPEGH_FD_OBJECTS with this flag alone
           for consecutive object groups with independent update clocks.
-          Updates use the global signal index. The spread encoding mode
-          must agree across groups. Query only. */
-       OOA_MPEGH_FD_OAM_GROUPS = 131072u };
+          Updates use the global signal index. Query only. */
+       OOA_MPEGH_FD_OAM_GROUPS = 131072u,
+       /* ABI 1.118. Query OOA_CAP_MPEGH_FD_SPREAD with this flag alone.
+          On creation add it to OBJECTS | SPREAD for independent group
+          modes. Requires output through uniform_spread_mask. Without it
+          all groups must use the same spread encoding. */
+       OOA_MPEGH_FD_GROUP_SPREAD = 262144u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -2286,6 +2290,11 @@ typedef struct {
        when HOA_DIRECTIONS reconstructs them from fewer transport slots.
        Order 0 for other modes. */
     uint32_t hoa_order, hoa_normalization;
+    /* ABI 1.118. With GROUP_SPREAD bit i is 1 for width-only coding
+       on object i (signal_index - (channels - object_count)), otherwise
+       W, H and D are independent. uniform_spread is 1 iff all objects
+       use width-only coding. The mask is zero unless requested. */
+    uint32_t uniform_spread_mask;
 } ooa_mpegh_block;
 
 /* ABI 1.77. Opt in with OOA_MPEGH_FD_MAE plus BED or OBJECTS

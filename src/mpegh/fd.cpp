@@ -152,7 +152,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     // The object path exposes synchronous dry stems and OAM on the
     // core clock. It has no STFT format-converter delay to compensate.
     const bool hoa = accepts_hoa();
-    const bool spread = mode_ == Mode::spread;
+    const bool spread = accepts_spread();
     const bool objects = mode_ == Mode::objects || spread;
     const auto signal_limit = fd_signal_limit(c);
     if (!signal_limit || (!objects && c.receiver_delay_compensation))
@@ -244,6 +244,9 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
             if (auto error = oam.add_group(bytes, metadata, object_groups[i].signals); !error.empty())
                 return error;
         }
+        // A legacy host has only one width interpretation for the whole block.
+        if (mode_ == Mode::spread && oam.uniform_spread_mask() && !oam.uniform_spread())
+            return "unsupported mixed MPEG-H spread modes";
     }
     if (hoa) {
         const auto& metadata = c.hoa_metadata.front();

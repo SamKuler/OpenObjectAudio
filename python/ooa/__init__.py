@@ -106,6 +106,7 @@ MPEGH_FD_BED_22_2_INDEXED = 16384
 MPEGH_FD_EARCON = 32768
 MPEGH_FD_OAM_PRIORITY = 65536
 MPEGH_FD_OAM_GROUPS = 131072
+MPEGH_FD_GROUP_SPREAD = 262144
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
@@ -652,6 +653,11 @@ class Library:
         return self.abi >= (1, 117) and bool(self._capability(
             FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_GROUPS).supported)
 
+    def can_decode_mpegh_group_spread(self) -> bool:
+        """Whether OAM groups can mix uniform and three-axis spread in one scene."""
+        return self.abi >= (1, 118) and bool(self._capability(
+            FEATURES.index("mpegh_fd_spread"), required_flags=MPEGH_FD_GROUP_SPREAD).supported)
+
     def can_decode_mpegh_oam_priority(self) -> bool:
         """Whether the MPEG-H FD object reader accepts dynamic priority while retaining all objects."""
         return self.abi >= (1, 115) and bool(self._capability(
@@ -1170,6 +1176,7 @@ class Library:
                 "mpegh_fd_oam_reuse": self.can_reuse_mpegh_oam(),
                 "mpegh_fd_oam_priority": self.can_decode_mpegh_oam_priority(),
                 "mpegh_fd_oam_groups": self.can_decode_mpegh_oam_groups(),
+                "mpegh_fd_group_spread": self.can_decode_mpegh_group_spread(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
@@ -1273,7 +1280,8 @@ class Library:
                      downmix_layout: int | None = None) -> MpeghReader:
         """Read MPEG-H LC FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
         with an optional preceding bed (objects=True, ABI 1.71). For object spread,
-        use objects=True, spread=True (ABI 1.74). Use hoa=True alone for an ACN/N3D
+        use objects=True, spread=True (ABI 1.74). This also enables per-group
+        spread modes when available (ABI 1.118). Use hoa=True alone for an ACN/N3D
         sound field (first order in ABI 1.76, up to third order in ABI 1.82).
         This also enables directional synthesis when mpegh_fd_hoa_directions
         is available (ABI 1.83), and direct scalar vectors and layouts

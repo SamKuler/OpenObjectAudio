@@ -525,6 +525,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
+ABI 1.118 的 `library.can_decode_mpegh_group_spread()` 对应 `library.capability_report()["mpegh_fd_group_spread"]`。具备这项能力时，`objects=True, spread=True` 自动接收同一场景内采用不同扩散模式的对象组。较早的扩散读取器要求各组使用同一模式。
+
 ABI 1.117 的 `library.can_decode_mpegh_oam_groups()` 对应 `capability_report()["mpegh_fd_oam_groups"]`。`objects=True` 可接收[多组 OAM](formats/mpegh-main.md#多对象组)。各组按自己的周期更新，`signal_index` 与整帧 PCM 槽号一致。
 
 ABI 1.115 的 `library.can_decode_mpegh_oam_priority()` 对应 `capability_report()["mpegh_fd_oam_priority"]`。`objects=True` 读取带[动态优先级](formats/mpegh-main.md#低延迟对象元数据)的信号，保留全部对象、轨迹和增益。
@@ -596,13 +598,18 @@ with library.mpegh_reader(bed=True) as reader, library.renderer("7.1.4", sample_
             print(audio.start_sample, len(audio.planes))
 ```
 
-对象场景按单位距离的极坐标端点计算扬声器增益。每段在最后一个采样点到达目标。原始半径保存在 `object_updates`，可由宿主单独处理。开启 `spread=True` 后，端点的 `spread` 元组按宽度、垂直角度和线性深度排列。`uniform_spread` 为 `True` 时只有第一项携带角度，为 `False` 时三项独立，关闭选项时为 `None`。`scene()` 自动投影扩散尺寸。下例读取位置和扩散并渲染到 7.1.4。
+对象场景按单位距离的极坐标端点计算扬声器增益。每段在最后一个采样点到达目标。原始半径保存在 `object_updates`，可由宿主单独处理。开启 `spread=True` 后，端点的 `spread` 元组按水平半角、垂直半角和线性深度排列。
+
+`block.object_uniform_spreads` 依照 PCM 中的对象顺序给出每个对象的扩散模式，跳过前置声床。对任意一条更新，用 `update.signal_index - block.bed_channels` 取下标。`True` 表示均匀扩散，`scene()` 把水平半角的两倍同时用作宽度和高度。`False` 表示三轴独立，两个半角分别加倍，深度沿用原值。
+
+各对象模式相同时，`block.uniform_spread` 保留共同的布尔值。混合模式时该值为 `None`。关闭扩散时，`object_uniform_spreads` 为空元组，`uniform_spread` 为 `None`。旧库提供的共同标志会自动展开到各对象。下例读取位置和扩散并渲染到 7.1.4。
 
 ```python
 with library.mpegh_reader(objects=True, spread=True) as reader, library.renderer("7.1.4", sample_rate=48000) as renderer:
     for block in reader.decode(ooa.read_chunks("objects.mhas")):
         for update in block.object_updates:
-            print(update.signal_index, update.end_sample, update.last.azimuth, update.last.radius, update.last.spread)
+            uniform = block.object_uniform_spreads[update.signal_index - block.bed_channels]
+            print(update.signal_index, update.end_sample, update.last.azimuth, uniform, update.last.spread)
         scene = block.scene()
         if scene is not None:
             audio = renderer.process(scene)

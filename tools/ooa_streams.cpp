@@ -2059,8 +2059,18 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     }
     if (decoder.accepts_hoa())
         summary << R"(,"hoa_order":)" << decoder.hoa_order() << R"(,"hoa_normalization":"n3d")";
-    if (mode == mpegh::FdDecoder::Mode::spread)
-        summary << R"(,"uniform_spread":)" << (decoder.uniform_spread() ? "true" : "false");
+    if (decoder.accepts_spread()) {
+        const auto mask = decoder.uniform_spread_mask();
+        summary << R"(,"uniform_spread":)";
+        if (mask && !decoder.uniform_spread()) {
+            summary << R"(null,"object_uniform_spreads":[)";
+            for (unsigned i = 0; i < decoder.object_count(); ++i)
+                summary << (i ? "," : "") << ((mask >> i) & 1u ? "true" : "false");
+            summary << ']';
+        } else {
+            summary << (decoder.uniform_spread() ? "true" : "false");
+        }
+    }
     summary << R"(,"cicp_layout":)" << decoder.cicp_layout() << R"(,"cicp_speakers":[)";
     for (unsigned i = 0; i < decoder.cicp_speakers().size(); ++i)
         summary << (i ? "," : "") << decoder.cicp_speakers()[i];
@@ -3216,7 +3226,7 @@ int ooa_streams_main(int argc, char** argv) {
             constexpr auto hoa = Mode::hoa_vectors;
 #endif
             const auto mode = format == "mpegh-hoa" ? hoa
-                            : format == "mpegh-oam-spread" ? Mode::spread
+                            : format == "mpegh-oam-spread" ? Mode::group_spread
                             : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
             decode_mpegh(argv[3], stream, output, mode, mae, downmix_layout, preroll.value_or(0),
                          movie_time.value_or(false), mix_earcons, summary);

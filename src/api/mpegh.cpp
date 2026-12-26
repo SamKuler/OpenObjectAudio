@@ -116,7 +116,7 @@ ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& u
             });
             block.object_update_count = static_cast<uint32_t>(r.updates.size());
             block.object_updates = r.updates.data();
-            if (r.decoder.mode() == mpegh::FdDecoder::Mode::spread) {
+            if (r.decoder.accepts_spread()) {
                 const auto extent = [](const mpegh::ObjectSpread& s) {
                     return ooa_extent{s.width, s.height, s.depth};
                 };
@@ -125,6 +125,8 @@ ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& u
                     return ooa_mpegh_object_spread{extent(ramp.first.spread), extent(ramp.last.spread)};
                 });
                 block.uniform_spread = r.decoder.uniform_spread();
+                if (r.decoder.mode() == mpegh::FdDecoder::Mode::group_spread)
+                    block.uniform_spread_mask = r.decoder.uniform_spread_mask();
                 block.object_spreads = r.spreads.data();
             }
         }
@@ -157,6 +159,7 @@ ooa_status validate(ooa_mpegh_reader* reader, ooa_mpegh_block* out) noexcept {
     if ((mode == Mode::bed && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, speaker_roles)) ||
         (mode == Mode::objects && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_updates)) ||
         (mode == Mode::spread && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_spreads)) ||
+        (mode == Mode::group_spread && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, uniform_spread_mask)) ||
         (reader->decoder.accepts_hoa() && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, hoa_normalization)))
         return OOA_ABI_MISMATCH;
 #endif
@@ -170,6 +173,7 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     ooa_mpegh_config c{};
     if (const auto s = input(config, c, OOA_END_FIELD(ooa_mpegh_config, input_mode)); s != OOA_OK) return s;
     constexpr uint32_t spread_flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD;
+    constexpr uint32_t group_spread_flags = spread_flags | OOA_MPEGH_FD_GROUP_SPREAD;
     constexpr uint32_t hoa_flags = OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER;
     constexpr uint32_t hoa_options = hoa_flags | OOA_MPEGH_FD_HOA_DIRECTIONS | OOA_MPEGH_FD_HOA_VECTORS;
     if (c.required_flags == OOA_MPEGH_FD_SPREAD) return OOA_INVALID_ARGUMENT;
@@ -194,7 +198,8 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
 #ifndef OOA_HAVE_MPEGH_HOA_DIRECTIONS
         if (directions) return OOA_UNSUPPORTED;
 #endif
-    } else if ((mae || flags) && flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS && flags != spread_flags)
+    } else if ((mae || flags) && flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS &&
+               flags != spread_flags && flags != group_spread_flags)
         return OOA_UNSUPPORTED;
     if ((positions || downmix) && !mae) return OOA_UNSUPPORTED;
     if (positions && !(flags & OOA_MPEGH_FD_OBJECTS)) return OOA_UNSUPPORTED;
@@ -218,6 +223,7 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
                         : directions ? Mode::hoa_directions
                         : flags == hoa_flags ? Mode::hoa
                         : flags == OOA_MPEGH_FD_HOA ? Mode::hoa_first_order
+                        : flags == group_spread_flags ? Mode::group_spread
                         : flags == spread_flags ? Mode::spread
                         : flags == OOA_MPEGH_FD_OBJECTS ? Mode::objects
                         : flags == OOA_MPEGH_FD_BED ? Mode::bed : Mode::stereo;

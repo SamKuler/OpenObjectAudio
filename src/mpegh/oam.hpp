@@ -35,7 +35,8 @@ public:
     [[nodiscard]] std::string_view add_group(std::span<const std::uint8_t> bytes,
         const MpeghObjectMetadata&, unsigned object_count);
     [[nodiscard]] unsigned count() const noexcept { return count_; }
-    [[nodiscard]] bool uniform_spread() const noexcept { return uniform_spread_; }
+    [[nodiscard]] std::uint32_t uniform_spread_mask() const noexcept { return uniform_mask_; }
+    [[nodiscard]] bool uniform_spread() const noexcept { return uniform_mask_ == (1u << count_) - 1; }
     [[nodiscard]] std::span<const ObjectRamp> ramps() const noexcept { return ramps_; }
 
     // Called within the FD parser's bit-error boundary. Defer history
@@ -50,7 +51,7 @@ private:
     using Codes = std::array<int, 7>;
     struct Group {
         unsigned first{}, count{}, step{};
-        bool priority{};
+        bool priority{}, uniform{};
     };
     struct Flags {
         std::array<bool, 5> fixed{};
@@ -64,7 +65,8 @@ private:
     void decode_group(BitReader, bool independent, const Group&, Flags&, std::span<Codes>);
     void repeat(const Group&);
     unsigned first_signal_{}, count_{}, max_updates_{};
-    bool uniform_spread_{}, allow_spread_{};
+    std::uint32_t uniform_mask_{}; // One bit per dry object, excluding bed channels.
+    bool allow_spread_{};
     std::vector<Group> groups_;
     Predictor history_;
     std::vector<ObjectRamp> ramps_, authored_;

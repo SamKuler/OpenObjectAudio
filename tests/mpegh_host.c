@@ -53,6 +53,9 @@ static void push(ooa_mpegh_reader* reader, const uint8_t* data, uint32_t size, o
 /* The host and the loaded library can know different block revisions. */
 static void check_view(const ooa_mpegh_block* b, size_t capacity) {
     size_t full_size = sizeof(*b);
+#if OOA_ABI_MINOR >= 118
+    if (api.abi_minor < 118) full_size = END_FIELD(ooa_mpegh_block, hoa_normalization);
+#endif
 #if OOA_ABI_MINOR >= 76
     if (api.abi_minor < 76) full_size = END_FIELD(ooa_mpegh_block, object_spreads);
 #endif
@@ -839,6 +842,115 @@ static void spread(unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 118
+static void grouped_spread_block(const ooa_mpegh_block* b, unsigned au) {
+    /* XY repeats its schedule from its previous endpoint. Z moves independently. */
+    static const struct {
+        unsigned signal, begin, end;
+        int first[2], last[2];
+    } ramps[] = {
+        {2,   0,  256, { 30, -30}, { 30,  30}},
+        {3,   0,  256, {-30,  30}, {-30, -30}},
+        {4,   0, 1024, {-30, -30}, {-30,  30}},
+        {2, 256,  768, { 30,  30}, {-30, -30}},
+        {3, 256,  768, {-30, -30}, { 30,  30}},
+        {2, 768, 1024, {-30, -30}, {-30, -30}},
+        {3, 768, 1024, { 30,  30}, { 30,  30}},
+    };
+    const ooa_extent xy = {25.5, 9, 0.1299605249474366}, z = {27, 0, 0};
+    CHECK(b->epoch == epoch && b->access_unit == au && b->independent == !au && b->start_sample == 1024 * au);
+    CHECK(b->frames == 1024 && b->pcm && b->channels == 5 && b->cicp_layout == 2 && b->object_count == 3);
+    CHECK(!b->uniform_spread && b->uniform_spread_mask == 4); /* Z is object 2, PCM signal 4. */
+    CHECK(b->object_update_count == sizeof(ramps) / sizeof(ramps[0]) && b->object_updates && b->object_spreads);
+    for (unsigned i = 0; i < b->object_update_count; ++i) {
+        const ooa_mpegh_object_update* u = &b->object_updates[i];
+        CHECK(u->signal_index == ramps[i].signal && u->begin_sample == ramps[i].begin && u->end_sample == ramps[i].end);
+        const double gain = u->signal_index == 3 ? pow(10., -6. / 20.) : 1.;
+        point(u->first, (ooa_mpegh_object_point){ramps[i].first[au], 0, 1, gain});
+        point(u->last, (ooa_mpegh_object_point){ramps[i].last[au], 0, 1, gain});
+        const ooa_extent expected = u->signal_index == 4 ? z : xy;
+        extent(b->object_spreads[i].first, expected);
+        extent(b->object_spreads[i].last, expected);
+    }
+    for (unsigned ch = 0; ch < b->channels; ++ch) cosine_signal(b, ch, 4 + ch);
+}
+
+static void grouped_spread(unsigned enabled) {
+    /* fixtures/mpegh_oam.py grouped(bed=True, nonuniform=True, z_nonuniform=False, uniform_width=18). */
+    static const uint8_t config[] = {
+        0x0c, 0x19, 0x40, 0x84, 0x02, 0x21, 0x20, 0x42, 0x01, 0xa9, 0x30, 0x60, 0x08, 0x06,
+        0xa3, 0x04, 0x6c, 0x00
+    };
+    static const uint8_t first[] = {
+        0x88, 0x12, 0x2d, 0x00, 0xd9, 0xd6, 0x80, 0x5d, 0x9c, 0x42, 0x3e, 0x0a, 0x76, 0x20,
+        0x26, 0x20, 0x29, 0x22, 0x31, 0x67, 0x60, 0xa2, 0x02, 0x62, 0x02, 0x92, 0x23, 0x10,
+        0x81, 0x22, 0xd0, 0x0e, 0xba, 0xd0, 0x0d, 0xbf, 0xcf, 0xd8, 0x01, 0xa0, 0x25, 0x40,
+        0xb4, 0x02, 0x01, 0xe0, 0xc0
+    };
+    static const uint8_t next[] = {
+        0x08, 0x12, 0x2e, 0x00, 0x56, 0x5c, 0x00, 0xd2, 0x08, 0x12, 0x2e, 0x00, 0x5e, 0x5c,
+        0x00, 0xdb, 0x40, 0x66, 0xd4, 0x07, 0x85, 0xc0, 0x10, 0x06, 0x20
+    };
+    const uint32_t flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD;
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_SPREAD,
+                              .required_flags = OOA_MPEGH_FD_GROUP_SPREAD};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT, .epoch = epoch,
+                          .raw_config = config, .raw_config_bytes = sizeof(config), .required_flags = flags};
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_GROUP_SPREAD;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = flags | OOA_MPEGH_FD_GROUP_SPREAD;
+    if (api.abi_minor < 118) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.feature = OOA_CAP_MPEGH_FD_OBJECTS;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    q.feature = OOA_CAP_MPEGH_FD_SPREAD;
+    q.required_flags = c.required_flags;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    const uint32_t minimum = END_FIELD(ooa_mpegh_block, uniform_spread_mask);
+    for (unsigned au = 0; au < 2; ++au) {
+        const uint8_t* data = au ? next : first;
+        const uint32_t bytes = au ? sizeof(next) : sizeof(first);
+        const uint32_t short_size = au ? minimum - 1 : END_FIELD(ooa_mpegh_block, hoa_normalization);
+        const uint32_t capacity = au ? minimum : sizeof(ooa_mpegh_block);
+        ooa_mpegh_block b;
+        memset(&b, 0xa5, sizeof(b));
+        b.struct_size = short_size;
+        push(reader, data, bytes, &b, OOA_ABI_MISMATCH, 0);
+        CHECK(api.mpegh_finish(reader, &b) == OOA_ABI_MISMATCH);
+        CHECK(((const unsigned char*)&b)[short_size] == 0xa5);
+        b.struct_size = capacity;
+        push(reader, data, bytes, &b, OOA_OK, bytes);
+        check_view(&b, capacity);
+        CHECK(b.source_byte_offset == (au ? sizeof(first) : 0) && b.source_bytes == bytes);
+        grouped_spread_block(&b, au);
+    }
+    api.mpegh_destroy(reader);
+
+    /* Two uniform objects after a stereo bed. Only opted-in readers get a mask. */
+    c.raw_config = mixed_config;
+    c.raw_config_bytes = sizeof(mixed_config);
+    for (unsigned opt = 0; opt < 2; ++opt) {
+        c.required_flags = flags | (opt ? OOA_MPEGH_FD_GROUP_SPREAD : 0);
+        reader = create(c, OOA_OK);
+        ooa_mpegh_block b = {.struct_size = sizeof(b)};
+        push(reader, mixed_first, sizeof(mixed_first), &b, OOA_OK, sizeof(mixed_first));
+        CHECK(b.written_size >= minimum && b.uniform_spread == 1 && b.uniform_spread_mask == (opt ? 3u : 0u));
+        api.mpegh_destroy(reader);
+    }
+}
+#endif
+
 #if OOA_ABI_MINOR >= 76
 /* fixtures/mpegh_hoa.py config(), frames() and reference(). The dependent
    AU uses both the spectral overlap and the previous HOA gain exponents. */
@@ -1506,6 +1618,9 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 115
     query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PRIORITY, 115);
 #endif
+#if OOA_ABI_MINOR >= 117
+    query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_GROUPS, 117);
+#endif
 #if OOA_ABI_MINOR >= 111
     bed_22_2(enabled);
 #endif
@@ -1514,6 +1629,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 74
     spread(enabled);
+#endif
+#if OOA_ABI_MINOR >= 118
+    grouped_spread(enabled);
 #endif
 #if OOA_ABI_MINOR >= 76
     hoa(enabled);

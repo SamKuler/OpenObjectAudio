@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Iterable, Iterator
 
-from . import (F64, FEATURES, MPEGH_FD_BED_22_2, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64,
+from . import (F64, FEATURES, MPEGH_FD_BED_22_2, MPEGH_FD_GROUP_SPREAD, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64,
                CapabilityError, Speaker, sized, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
-from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update
+from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update, _has_field
 
 _MPEGH_FD_BED = 2
 _MPEGH_FD_OBJECTS = 4
@@ -108,7 +108,7 @@ class Block(C.Structure):
         ("cicp_layout", U32), ("cicp_speakers", C.POINTER(U32)), ("speaker_roles", C.POINTER(U32)),
         ("object_count", U32), ("object_update_count", U32), ("object_updates", C.POINTER(ObjectUpdate)),
         ("uniform_spread", U32), ("reserved_after_spread", U32), ("object_spreads", C.POINTER(ObjectSpread)),
-        ("hoa_order", U32), ("hoa_normalization", U32)]
+        ("hoa_order", U32), ("hoa_normalization", U32), ("uniform_spread_mask", U32)]
 
 
 @dataclass(frozen=True)
@@ -210,7 +210,10 @@ class MpeghBlock:
     cicp_layout describes the output, including any selected bed downmix.
     It is zero for an unmixed explicit list, flexible bed or object-only AU. Object
     signals follow the bed in the interleaved PCM. In MAE mode, PCM already
-    includes group gains and mutes. HOA mode has no bed or objects.
+    includes group gains and mutes. In spread mode, object_uniform_spreads
+    holds one flag per object in PCM order, excluding the bed. uniform_spread
+    is the common flag or None for mixed or absent spread.
+    HOA mode has no bed or objects.
     Its (hoa_order + 1)**2 interleaved coefficients follow ACN order, starting with W, Y, Z, X.
     """
 
@@ -236,6 +239,18 @@ class MpeghBlock:
     uniform_spread: bool | None = None
     hoa_order: int = 0
     hoa_normalization: str | None = None
+    object_uniform_spreads: tuple[bool, ...] = ()
+
+    def __post_init__(self):
+        modes = self.object_uniform_spreads
+        if modes:
+            if len(modes) != self.object_count:
+                raise ValueError("object_uniform_spreads requires one flag per object")
+            common = modes[0] if modes.count(modes[0]) == self.object_count else None
+            object.__setattr__(self, "uniform_spread", common)
+        elif self.uniform_spread is not None:
+            # Legacy callers supplied one flag for the whole block.
+            object.__setattr__(self, "object_uniform_spreads", (self.uniform_spread,) * self.object_count)
 
     @property
     def bed_channels(self) -> int:
@@ -257,15 +272,17 @@ class MpeghBlock:
         # OAM reaches the target on the final sample of each interval. Anchor
         # both ends one sample earlier to retain that phase through a trim.
         origin = self.start_sample - self.trim_start - 1
+        modes, bed = self.object_uniform_spreads, self.bed_channels
         initial, updates = {}, []
         for u in self.object_updates:
             begin, end = origin + u.begin_sample, origin + u.end_sample
             if begin >= self.start_sample + self.frames:
                 break
             element = ids[u.signal_index]
+            uniform = modes[u.signal_index - bed] if modes else None
             at_start = begin <= self.start_sample
             motion = Update(element, "adm_polar", "initial" if at_start else "update", begin, end,
-                            u.first._endpoint(self.uniform_spread), u.last._endpoint(self.uniform_spread), begin, end)
+                            u.first._endpoint(uniform), u.last._endpoint(uniform), begin, end)
             if at_start:
                 initial[element] = motion
             else:
@@ -360,26 +377,31 @@ def _copy(block: Block) -> MpeghBlock:
     fields = (block.epoch, block.access_unit, block.source_byte_offset, block.start_sample,
               block.sample_rate, block.frames, block.channels, copy_pcm(block), block.source_bytes,
               block.label, bool(block.independent), block.preroll_count, block.trim_start, block.trim_end)
-    if block.written_size < Block.speaker_roles.offset + Block.speaker_roles.size:
+    if not _has_field(block, "speaker_roles"):
         return MpeghBlock(*fields)  # ABI 1.63–1.69 deliver only CICP 2.
-    if block.written_size >= Block.hoa_normalization.offset + Block.hoa_normalization.size and block.hoa_order:
+    if _has_field(block, "hoa_normalization") and block.hoa_order:
         return MpeghBlock(*fields, 0, (), (), hoa_order=block.hoa_order,
                           hoa_normalization=HOA_NORMALIZATIONS[block.hoa_normalization])
-    objects, updates, uniform = 0, (), None
-    if block.written_size >= Block.object_updates.offset + Block.object_updates.size and block.object_count:
+    objects, updates, modes = 0, (), ()
+    if _has_field(block, "object_updates") and block.object_count:
         objects = block.object_count
-        if block.written_size >= Block.object_spreads.offset + Block.object_spreads.size and block.object_spreads:
-            uniform = bool(block.uniform_spread)
+        spreads = block.object_spreads if _has_field(block, "object_spreads") else None
+        if spreads:
+            # ABI 1.74 supplies a common flag. ABI 1.118 adds bits in
+            # object order, independent of the number of subframe updates.
+            mask = block.uniform_spread_mask if _has_field(block, "uniform_spread_mask") else 0
+            modes = tuple(bool(block.uniform_spread or (mask & (1 << i))) for i in range(objects))
         updates = tuple(MpeghObjectUpdate(u.signal_index, u.begin_sample, u.end_sample,
-                                          _point(u.first, block.object_spreads[i].first if uniform is not None else None),
-                                          _point(u.last, block.object_spreads[i].last if uniform is not None else None))
+                                          _point(u.first, spreads[i].first if spreads else None),
+                                          _point(u.last, spreads[i].last if spreads else None))
                         for i, u in enumerate(block.object_updates[:block.object_update_count]))
     bed = range(block.channels - objects)
     indices = tuple(block.cicp_speakers[i] for i in bed)
     roles = (ROLES[block.speaker_roles[i]] for i in bed)
     speakers = tuple(_LABELS[role] if role in _LABELS else _LFE_LABELS[index, role]
                      for index, role in zip(indices, roles))
-    return MpeghBlock(*fields, block.cicp_layout, indices, speakers, objects, updates, uniform)
+    return MpeghBlock(*fields, block.cicp_layout, indices, speakers, objects, updates,
+                      object_uniform_spreads=modes)
 
 
 class MpeghReader(_PcmReader[MpeghBlock]):
@@ -394,7 +416,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     The default accepts one stereo pair. Use bed=True
     for a coded speaker bed or objects=True for low-delay point objects with
     an optional preceding speaker bed. Add spread=True to decode OAM spread
-    and project it onto the polar extents of the output scene. Use hoa=True
+    and project it onto the polar extents of the output scene. ABI 1.118
+    can use a different spread mode for each group. Use hoa=True
     alone for an ACN/N3D sound field. Read hoa_order on each block (1 in
     ABI 1.76, 1 to 3 in ABI 1.82). With mpegh_fd_hoa_directions (ABI 1.83),
     the reader also synthesizes directional signals into the same interleaved
@@ -469,6 +492,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 config.required_flags |= MPEGH_FD_BED_22_2
         elif spread:
             config.required_flags, feature = _MPEGH_FD_OBJECTS | _MPEGH_FD_SPREAD, "mpegh_fd_spread"
+            if library.can_decode_mpegh_group_spread():
+                config.required_flags |= MPEGH_FD_GROUP_SPREAD
         elif objects:
             config.required_flags, feature = _MPEGH_FD_OBJECTS, "mpegh_fd_objects"
         if mae:

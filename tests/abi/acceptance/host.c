@@ -281,6 +281,10 @@ static void capabilities(const ooa_api_v1* api) {
     const char* dual = flag_query(api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE,
                                   115, supported[OOA_CAP_AC4_DIRECT_LFE]);
 #endif
+#if OOA_ABI_MINOR >= 118
+    const char* group_spread = flag_query(api, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_GROUP_SPREAD,
+                                          118, supported[OOA_CAP_MPEGH_FD_SPREAD]);
+#endif
 #if OOA_ABI_MINOR >= 117
     const char* groups = flag_query(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_GROUPS,
                                     117, supported[OOA_CAP_MPEGH_FD_OBJECTS]);
@@ -305,6 +309,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 118
+    printf(",\"mpegh_fd_group_spread\":%s", group_spread);
 #endif
     putchar('}');
 #endif

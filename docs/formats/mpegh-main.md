@@ -402,7 +402,7 @@ ABI 1.117 起，使用 `OOA_CAP_MPEGH_FD_OBJECTS` 和查询标志 `OOA_MPEGH_FD_
 
 - **信号编号**。每个类型 1 信号组对应一个 OAM 扩展，位置由该组首个声道元素确定。对象数取自[组配置](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asc.cpp#L615-L635)，按[信号顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L2486-L2526)绑定。例如双声道床、双对象组、单对象组依次占用槽 0–1、2–3、4。`object_count` 为各组对象数之和。MAE 成员 ID 仍对应这些全局槽号。
 - **更新时钟**。各组可独立选用 256、512 或 1,024 点步长、动态优先级和载荷缺省长度。每组分别保存固定字段、差分历史和上一次轨迹。独立 AU 需给出每组的完整载荷。相依 AU 的省略或显式零长度只复用对应组。所有组均解码成功后提交本次历史，按起始样本、信号编号依次排列更新。每个信号的轨迹覆盖完整 1,024 点，随后执行裁剪。
-- **扩散**。`uniform_spread` 适用于整个输出块。开启扩散时，各组须同为均匀扩散或同为非均匀扩散，混用时配置返回 `unsupported`。
+- **扩散**。每个 OAM 配置独立给出 `hasUniformSpread`。ABI 1.118 的[按组扩散](#按组扩散)允许宽度编码和三轴编码出现在同一节目中。
 
 [自写码流](../../tests/fixtures/mpegh_oam.py)的 `grouped()` 将 X、Y 编入一个声道对，在样本编号 255 和 767（从零起）给出目标，另一组 Z 使用整帧步长并携带优先级。[渲染测试](../../tests/mpegh_oam_render.py)按左右扬声器增益计算裁剪后的每个样本。[交互测试](../../tests/mpegh_mae_position.py)让首个 AU 全部裁去，再改变组开关和位置偏移。[文件测试](../../tests/mpegh_oam.py)覆盖普通与分片 MP4 中的 `mha1`、`mhm1` 及跨 AU 重播。另将声床、预卷、元素位长度、扩散模式、复用哪一组分别取两种状态，共 32 组。外置配置加裸 AU 与按 7 字节分块的 MHAS 得到相同的 PCM 和更新。262,144 个干声值与直接余弦计算的最大绝对差小于 3.73×10⁻⁹。
 
@@ -435,6 +435,14 @@ ABI 1.74 以 `OOA_CAP_MPEGH_FD_SPREAD` 单独报告扩散。C 创建标志为 `O
 均匀扩散只发送 W，端点中 H 和 D 为零。非均匀扩散逐对象发送 W、H、D。帧内编码中三项共享固定或公共属性标志。差分编码中三项分别选择是否改变，按有符号码更新。参考 [ISO/IEC 23008-9 §5.14](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=29)、[帧内字段](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L185-L289)与[反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L685-L703)。重建码超出表内范围时返回 `unsupported`。
 
 非均匀扩散的动态绝对刷新采用 [Fraunhofer 的 7、5、4 位顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L328-L345)。所查 [Ittiam 解码端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L435-L455)读取 7、5、5 位，[编码端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_oam_enc_ld.c#L490-L516)写出 7、7、7 位。末尾零填充可能掩盖宽度差异，读取器按单一语法解码。固定非零属性涉及绝对刷新时，沿用基本模式的限制。
+
+### 按组扩散
+
+[ISO/IEC 23008-9:2023 第 5.13 节](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=26)列出对象元数据的配置字段。[Fraunhofer 参考读取器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L2519-L2526)按组处理扩散模式。OOA 分别保存每组的编码方式及历史。均匀端点与只在水平展开的三轴端点都可能给出 `(W, 0, 0)`，渲染时须读取模式才能区分二者。
+
+[宿主](../HOST_API.md#按组读取对象扩散)以对象在 PCM 中的顺序取模式，跳过声床。`mpegh-oam-spread` 遇到混合输入时输出 `"uniform_spread": null`，并给出 `object_uniform_spreads` 数组。三路对象中前两路采用均匀扩散，末路独立传递宽、高和深度时，数组为 `[true, true, false]`。同一模式的节目沿用原有布尔字段。
+
+[测试](../../tests/mpegh_spread.py)覆盖两种排列、声床、裁剪与帧间复用。另用两个独立单对象组、256 与 1,024 点步长，自写六帧 MHAS。交换两组模式，以差分或绝对方式更新，分别输出到 CICP 2 和 19。mpeghdec `4448b69` 普通 VBAP 共交付 49,152 帧，掩盖计数为零。逐组核对 240 个目标的扩散参数。单独清零 H 时参考输出仅在 7.1.4 发生变化。单独清零 D 时参考的两种输出均保持原值。OOA 将 D 交给 ADM 尺寸模型，深度可改变扬声器增益。
 
 ### 扬声器投影
 
