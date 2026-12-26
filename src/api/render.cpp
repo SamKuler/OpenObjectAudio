@@ -85,6 +85,15 @@ ooa_status render_target(const ooa_render_config& c, SpeakerLayout& result) {
     case OOA_9_1_4:
         result = make_oamd_layout(OamdLayout::surround_9_1_4);
         break;
+    case OOA_9_1:
+        result = make_oamd_layout(OamdLayout::surround_9_1);
+        break;
+    case OOA_9_1_2_TOP_SIDE:
+        result = make_oamd_layout(OamdLayout::surround_9_1_2_top_side);
+        break;
+    case OOA_5_1_6:
+        result = make_oamd_layout(OamdLayout::surround_5_1_6);
+        break;
     case OOA_9_1_6:
         result = make_oamd_layout(OamdLayout::surround_9_1_6);
         break;

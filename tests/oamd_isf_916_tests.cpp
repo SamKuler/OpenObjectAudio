@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Extended ISF targets: signed 704 coefficients, per-pair power and
+// Extended ISF targets: signed base coefficients, per-pair power and
 // first moments, and reference controls against a closed-form S448 projection.
 #include "../src/renderers/oamd_gains.hpp"
 #include OOA_TEST_ISF_HEADER
@@ -34,7 +34,7 @@ constexpr auto reference_v1 = OamdRenderProfile::ooa_isf_reference_v1;
 constexpr std::array presets{Layout::stereo, Layout::surround_5_1, Layout::surround_7_1,
                              Layout::surround_5_1_2_top_side, Layout::surround_5_1_4,
                              Layout::surround_7_1_2_top_side, Layout::surround_7_1_4};
-constexpr unsigned mode_704 = 7, mode_504 = 5;
+constexpr unsigned mode_7 = 2, mode_504 = 5, mode_702 = 6, mode_704 = 7;
 
 const OamdIsfMatrixView& table(unsigned format, unsigned mode) { return isf_matrices[10 * format + mode]; }
 
@@ -134,10 +134,8 @@ void refusals() {
         std::vector<OamdIsfMatrixView> tables;
         for (std::size_t k = 0; k < std::size(isf_matrices); ++k)
             if (k % 10 != omitted) tables.push_back(isf_matrices[k]);
-        for (auto profile : {approx, overlap}) {
-            const auto target = prepared(layout, profile, tables);
-            CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
-        }
+        const auto target = prepared(layout, approx, tables);
+        CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
     }
     CHECK(!OamdRenderer::supports_profile(static_cast<OamdRenderProfile>(6)));
     CHECK(OamdRenderer::supports_profile(overlap));
@@ -180,11 +178,30 @@ void reference_elsewhere() {
 void overlap_rows() {
     double worst{};
     std::size_t rows{};
-    for (auto preset : {Layout::surround_7_1_6, Layout::surround_9_1_4, Layout::surround_9_1_6}) {
+    const struct { Layout preset; unsigned mode; bool wides, top_sides; } cases[]{
+        {Layout::surround_7_1_6, mode_704, false, true},
+        {Layout::surround_9_1_4, mode_704, true, false},
+        {Layout::surround_9_1_6, mode_704, true, true},
+        {Layout::surround_9_1, mode_7, true, false},
+        {Layout::surround_9_1_2_top_side, mode_702, true, false},
+        {Layout::surround_5_1_6, mode_504, false, true},
+    };
+    for (const auto& [preset, mode, wides, top_sides] : cases) {
+        // Alternate modes of the same width cannot replace either the
+        // neutral matrix or the 504 control reference.
+        for (unsigned omitted : std::set<unsigned>{mode, mode_504}) {
+            std::vector<OamdIsfMatrixView> partial;
+            for (std::size_t i = 0; i < std::size(isf_matrices); ++i)
+                if (i % 10 != omitted) partial.push_back(isf_matrices[i]);
+            const auto target = prepared(make_oamd_layout(preset), overlap, partial);
+            std::vector<double> gains;
+            const auto slot = table(0, mode).inputs.front();
+            CHECK(oamd_render::isf_control_row(target, slot, {}, false, gains) == Error::missing_isf_matrix);
+        }
         for (const auto& layout : orders(preset)) {
             const auto target = prepared(layout, overlap);
             for (unsigned fmt = 0; fmt < 6; ++fmt) {
-                const auto& t = table(fmt, mode_704);
+                const auto& t = table(fmt, mode);
                 std::set<Role> driven;
                 for (std::size_t i = 0; i < t.inputs.size(); ++i) {
                     std::vector<double> gains;
@@ -192,17 +209,23 @@ void overlap_rows() {
                     std::map<Role, double> row;
                     for (std::size_t j = 0; j < layout.size(); ++j) row[layout[j].role] = gains[j];
                     CHECK(row.at(Role::lfe) == 0);
-                    const auto original = [&](Role role) { return coefficient(t, i, shared.at(role)); };
-                    for (auto role : {Role::centre, Role::rear_left, Role::rear_right})
-                        CHECK(row.at(role) == original(role));
+                    const auto original = [&](Role role) {
+                        if (role == Role::surround_left) return coefficient(t, i, Label::left_surround);
+                        if (role == Role::surround_right) return coefficient(t, i, Label::right_surround);
+                        if (role == Role::top_side_left) return coefficient(t, i, Label::top_left);
+                        if (role == Role::top_side_right) return coefficient(t, i, Label::top_right);
+                        return coefficient(t, i, shared.at(role));
+                    };
                     const auto pair = [&](Role first, Role mid, Role last, double y) {
                         const double a = original(first), b = original(last);
-                        const double l = row.at(first), r = row.at(last);
-                        if (!row.contains(mid) || a * b <= 0) {
-                            CHECK(l == a && r == b && (!row.contains(mid) || row.at(mid) == 0));
+                        const double l = row.at(first), r = row.at(last), m = row.at(mid);
+                        row.erase(first);
+                        row.erase(last);
+                        row.erase(mid);
+                        if (a * b <= 0) {
+                            CHECK(l == a && r == b && m == 0);
                             return;
                         }
-                        const double m = row.at(mid);
                         CHECK(a * l > 0 && a * m > 0 && b * r > 0);
                         const double energy = 1 / ((1 - y) / (a * a) + y / (b * b));
                         worst = std::max({worst, std::abs(m * m - energy),
@@ -211,13 +234,21 @@ void overlap_rows() {
                         CHECK(worst < 2e-7);
                         driven.insert(mid);
                     };
-                    pair(Role::front_left, Role::wide_left, Role::side_left, .2929 / .5);
-                    pair(Role::front_right, Role::wide_right, Role::side_right, .2929 / .5);
-                    pair(Role::top_front_left, Role::top_side_left, Role::top_rear_left, .5);
-                    pair(Role::top_front_right, Role::top_side_right, Role::top_rear_right, .5);
+                    if (wides) {
+                        pair(Role::front_left, Role::wide_left, Role::side_left, .2929 / .5);
+                        pair(Role::front_right, Role::wide_right, Role::side_right, .2929 / .5);
+                    }
+                    if (top_sides) {
+                        pair(Role::top_front_left, Role::top_side_left, Role::top_rear_left, .5);
+                        pair(Role::top_front_right, Role::top_side_right, Role::top_rear_right, .5);
+                    }
+                    // Every original column outside the redistributed pairs,
+                    // including Tl/Tr in a 9.1.2 room, must remain bit exact.
+                    for (auto [role, gain] : row)
+                        if (role != Role::lfe) CHECK(gain == original(role));
                     ++rows;
                 }
-                CHECK(driven.size() == layout.size() - 12);
+                CHECK(driven.size() == layout.size() - t.outputs.size() - 1);
             }
         }
     }

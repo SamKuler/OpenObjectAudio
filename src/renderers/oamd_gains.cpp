@@ -34,6 +34,10 @@ std::optional<Target> qualify(SpeakerLayout layout) {
         {Layout::surround_7_1_6, 4, 6},
         {Layout::surround_9_1_4, 6, 4},
         {Layout::surround_9_1_6, 6, 6},
+        {Layout::surround_9_1, 6, 0},
+        {Layout::surround_9_1_2_top_side, 6, 2},
+        {Layout::surround_5_1_6, 2, 6},
+        {Layout::surround_5_1_2_top_front, 2, 2},
     };
     for (auto [preset, mid, top] : presets) {
         if (!make_channel_permutation(make_oamd_layout(preset), layout)) continue;
@@ -355,20 +359,23 @@ Gains bed_gains(const Target& target, const OamdBedSlot& bed, const std::vector<
         break;
     default: {
         const bool side = label == Label::top_side_left || label == Label::top_side_right;
+        const bool forward = label == Label::top_front_left || label == Label::top_front_right;
+        const auto source = side ? top_side : forward ? top_front : top_rear;
         if (!target.mid)
             send(front, .5);
         else if (!target.top)
             send(surround, m);
-        else if (target.top == 2)
-            send(top_side, side ? 1 : m);
-        else if (target.top == 6) { // Configuration 7 (22.2): each upper bed to its own speaker.
-            const bool back = label == Label::top_back_left || label == Label::top_back_right;
-            send(side ? top_side : back ? top_rear : top_front, 1);
-        } else if (side) {
+        else if (target.top == 2) {
+            // A single upper pair can be U±030 or U±090. Only a
+            // matching source label reaches the pair at unity.
+            const auto pair = std::ranges::find(target.layout, top_front, &Speaker::role) != target.layout.end()
+                                  ? top_front : top_side;
+            send(pair, source == pair ? 1 : m);
+        } else if (target.top == 4 && side) {
             send(top_front, m);
             send(top_rear, m);
         } else
-            send(label == Label::top_front_left || label == Label::top_front_right ? top_front : top_rear, 1);
+            send(source, 1);
     }
     }
     return gains;
@@ -545,7 +552,7 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
                 const OamdFrame& native, const OamdUpdate& update, const OamdFrame& control_frame,
                 Matrix& gains, OamdRenderDiagnostic& diagnostic) {
     const auto* controls = controls_of(control_frame);
-    // The OOA native profiles apply warp to 5.1.X. Stereo and 7.1.X bypass this stage.
+    // The OOA native profiles apply warp to 5.1.X only.
     const bool warp = target.mid == 2 && controls && controls->warp_mode == 1;
     const bool room_controls = uses_ooa_room_controls(target);
     const auto& objects = update.objects;

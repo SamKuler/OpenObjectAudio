@@ -159,25 +159,23 @@ void target_warp() {
     }
 }
 
-void extended_room_trim(Layout preset) {
+void extended_room_trim(Layout preset, unsigned trim_index = 8) {
     const auto layout = make_oamd_layout(preset);
-    // S448 Table 7 selects configuration 8 for four or more mid and top
-    // speakers. The next speaker after L on the left wall is Lw or Lss.
-    const bool wide = preset == Layout::surround_9_1_4 || preset == Layout::surround_9_1_6;
-    constexpr double y = 15. / 62;
-    const double amplitude = std::pow(10., -6 * (2 * y) / 20);
-    const double angle = std::numbers::pi / 2 * y / (wide ? .2929 : .5);
-    std::vector<double> expected(layout.size());
-    expected[0] = amplitude * std::cos(angle);
-    expected[wide ? 8 : 4] = amplitude * std::sin(angle);
-    // Identical left-wall points at Y=15/62, with the warp bit off and on.
+    const bool wide = std::ranges::find(layout, Role::wide_left, &Speaker::role) != layout.end();
+    const bool five = layout[4].role == Role::surround_left;
+    // The same point at Y=15/62, with the warp bit off and on.
     for (const auto* packet : {"0108540004403e01004002", "0108540004403e01004022"}) {
         auto native = decode(packet);
         auto& trim = std::get<OamdTrim>(native.elements.at(1).data);
         trim.mode = OamdTrimMode::custom;
         trim.configs.assign(9, {OamdTrimMode::custom});
-        trim.configs[7].surround_db = -12;
-        trim.configs[8].surround_db = -6;
+        trim.configs[trim_index].surround_db = -6;
+        const double y = five && trim.warp_mode == 1 ? 30. / 62 : 15. / 62;
+        const double amplitude = std::pow(10., -6 * (2 * y) / 20);
+        const double angle = std::numbers::pi / 2 * y / (wide ? .2929 : .5);
+        std::vector<double> expected(layout.size());
+        expected[0] = amplitude * std::cos(angle);
+        expected[wide ? 8 : 4] = amplitude * std::sin(angle);
         Stream stream;
         stream.submit(native);
         const auto frame = stream.take(1536);
@@ -458,8 +456,13 @@ void spatial() {
     auto frame = stream.take(1536);
     for (std::size_t i = 0; i < presets.size(); ++i)
         compare_planes(*frame, make_oamd_layout(presets[i]), point_gains[i]);
-    CHECK(OamdRenderer::create({make_layout(LayoutPreset::itu_2_5_0), 48000, 7}).error ==
-          Error::invalid_layout);
+    const auto front = make_layout(LayoutPreset::itu_2_5_0);
+    CHECK(make_channel_permutation(front, make_oamd_layout(Layout::surround_5_1_2_top_front)));
+    compare_planes(*frame, front, point_gains[3]);
+    auto mislabeled = make_oamd_layout(Layout::surround_5_1_2_top_side);
+    mislabeled[6].role = Role::top_front_left;
+    mislabeled[7].role = Role::top_front_right;
+    CHECK(OamdRenderer::create({mislabeled, 48000, 7}).error == Error::invalid_layout);
     auto geometry = make_oamd_layout(Layout::surround_5_1_4);
     geometry.back().position->azimuth = -110;
     CHECK(OamdRenderer::create({geometry, 48000, 7}).error == Error::invalid_layout);
@@ -826,6 +829,9 @@ void supplied_isf_matrix() {
     const auto side = OamdRenderer::create({make_oamd_layout(Layout::surround_5_1_2_top_side), 48000, 7,
                                             screen, OamdColdStart::first_target, front_table});
     CHECK(side.renderer && side.renderer->process(*frame).error == Error::missing_isf_matrix);
+    const auto front = OamdRenderer::create({make_oamd_layout(Layout::surround_5_1_2_top_front), 48000, 7,
+                                             screen, OamdColdStart::first_target, front_table});
+    CHECK(front.error == Error::invalid_isf_matrix);
 
     const auto result = owned->process(*frame);
     CHECK(result.audio);
@@ -1066,6 +1072,49 @@ void surround_7_1_4_bed_endpoints() {
     }
 }
 
+void additional_room_beds() {
+    // One sixteen-slot bed, with an isolated signed impulse pair in
+    // each column. The two 12-plane rooms have different ground layers.
+    const auto native = decode("1e197fc436000221084210842108421084200100");
+    const struct {
+        Layout preset;
+        std::vector<Role> roles;
+        std::array<unsigned, 16> output;
+        std::vector<unsigned> folded;
+    } cases[]{
+        {Layout::surround_9_1,
+         {Role::front_left, Role::front_right, Role::centre, Role::lfe, Role::side_left, Role::side_right,
+          Role::rear_left, Role::rear_right, Role::wide_left, Role::wide_right},
+         {0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 4, 5, 4, 5, 8, 9}, {8, 9, 10, 11, 12, 13}},
+        {Layout::surround_9_1_2_top_side,
+         {Role::front_left, Role::front_right, Role::centre, Role::lfe, Role::side_left, Role::side_right,
+          Role::rear_left, Role::rear_right, Role::wide_left, Role::wide_right, Role::top_side_left, Role::top_side_right},
+         {0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 10, 11, 10, 11, 8, 9}, {8, 9, 12, 13}},
+        {Layout::surround_5_1_6,
+         {Role::front_left, Role::front_right, Role::centre, Role::lfe, Role::surround_left, Role::surround_right,
+          Role::top_front_left, Role::top_front_right, Role::top_side_left, Role::top_side_right,
+          Role::top_rear_left, Role::top_rear_right},
+         {0, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1}, {4, 5, 6, 7, 14, 15}},
+        {Layout::surround_5_1_2_top_front,
+         {Role::front_left, Role::front_right, Role::centre, Role::lfe, Role::surround_left, Role::surround_right,
+          Role::top_front_left, Role::top_front_right},
+         {0, 1, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 0, 1}, {4, 5, 6, 7, 10, 11, 12, 13, 14, 15}},
+    };
+    for (const auto& [preset, roles, output, folded] : cases) {
+        const auto layout = make_oamd_layout(preset);
+        CHECK(std::ranges::equal(layout, roles, {}, &Speaker::role));
+        for (std::size_t slot = 0; slot < output.size(); ++slot) {
+            Stream stream;
+            stream.submit(native, 0, 0, 0, {}, JocSignalStatus::ok, slot);
+            const auto frame = stream.take(1536);
+            std::vector<double> expected(layout.size());
+            const bool fold = std::ranges::find(folded, slot) != folded.end();
+            expected.at(output[slot]) = fold ? std::numbers::sqrt2 / 2 : 1;
+            for (const auto profile : profiles) compare_planes(*frame, layout, expected, 0, profile, slot);
+        }
+    }
+}
+
 void fourteen_channel_rooms() {
     const auto native = decode("1e197fc436000221084210842108421084200100");
     constexpr double half = std::numbers::sqrt2 / 2;
@@ -1237,16 +1286,29 @@ void extended_room_isf() {
     Stream isf;
     isf.submit(decode("0620214000110842010008"));
     const auto isf_frame = isf.take(1536);
-    for (auto preset : {Layout::surround_7_1_6, Layout::surround_9_1_4, Layout::surround_9_1_6}) {
+    for (auto preset : {Layout::surround_7_1_6, Layout::surround_9_1_4, Layout::surround_9_1_6,
+                        Layout::surround_9_1, Layout::surround_9_1_2_top_side,
+                        Layout::surround_5_1_6, Layout::surround_5_1_2_top_front}) {
         for (auto profile : {OamdRenderer::profile, room_v1, OamdRenderProfile::ooa_isf_reference_v1,
                              OamdRenderProfile::ooa_isf_916_approx_v1, OamdRenderProfile::ooa_isf_overlap_v1}) {
-            const bool derived = profile == OamdRenderProfile::ooa_isf_overlap_v1 ||
+            const bool derived = (profile == OamdRenderProfile::ooa_isf_overlap_v1 &&
+                                  preset != Layout::surround_5_1_2_top_front) ||
                 (preset == Layout::surround_9_1_6 && profile == OamdRenderProfile::ooa_isf_916_approx_v1);
-            if (derived && !matrices.empty()) continue; // Covered in oamd_isf_916_tests.
             auto setup = OamdRenderer::create({make_oamd_layout(preset), 48000, 7, screen,
                                                 OamdColdStart::first_target, matrices, profile});
             CHECK(setup.renderer);
             const auto result = setup.renderer->process(*isf_frame);
+            if (derived && !matrices.empty()) {
+                CHECK(result.audio && result.error == Error::none);
+                if (profile == OamdRenderProfile::ooa_isf_overlap_v1) {
+                    for (std::size_t i = 0; i < result.audio->planes.size(); ++i) {
+                        const auto active = std::ranges::any_of(result.audio->planes[i],
+                                                                [](float x) { return std::abs(x) > 1e-6f; });
+                        CHECK(active == (result.audio->layout[i].role != Role::lfe));
+                    }
+                }
+                continue;
+            }
             CHECK(result.error == Error::missing_isf_matrix && !result.audio && result.diagnostic);
             CHECK(result.diagnostic->slot_index == 0);
         }
@@ -1323,6 +1385,11 @@ int main() {
         surround_7_1_4_bed_endpoints();
         surround_9_1_6();
         fourteen_channel_rooms();
+        additional_room_beds();
+        extended_room_trim(Layout::surround_9_1, 2);
+        extended_room_trim(Layout::surround_9_1_2_top_side, 5);
+        extended_room_trim(Layout::surround_5_1_6, 7);
+        extended_room_trim(Layout::surround_5_1_2_top_front, 4);
         extended_room_isf();
         overlapping_controls();
         unknown_coverage_splits();

@@ -71,7 +71,7 @@ Options parse(int argc, char** argv) {
             selected = true;
         } else if (key == "--target" && !selected) {
             const auto it = cli::targets.find(argv[i]);
-            if (it == cli::targets.end() || it->second.first == OOA_5_1_2_TOP_FRONT)
+            if (it == cli::targets.end())
                 throw std::invalid_argument("expected a TrueHD speaker layout or binaural");
             config.layout = it->second.first;
             config.presentation = OOA_TRUEHD_FOURTH;

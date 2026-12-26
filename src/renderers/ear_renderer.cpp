@@ -86,7 +86,7 @@ std::optional<detail::PsrLayout> auto_layout(const SpeakerLayout& target) {
 struct PannerProfile {
     const char* name;
     const char* base;
-    std::array<const char*, 4> upper; // Channels taken from 9+10+3; null entries end the list.
+    std::array<const char*, 4> extra; // Channels taken from 9+10+3; null entries end the list.
     bool system_j_tops;
 };
 
@@ -100,18 +100,21 @@ std::optional<PannerLayout> panner_layout(const SpeakerLayout& target) {
         {"ooa-512-side", "0+5+0", {"U+090", "U-090"}, false},
         {"ooa-712-side", "0+7+0", {"U+090", "U-090"}, false},
         {"4+7+0", "4+7+0", {}, true},
-        // Extend 7.1.4 by speaker identity, even when the channel counts match.
+        // Extend each base by speaker identity, even when the channel counts match.
         {"ooa-716", "4+7+0", {"U+090", "U-090"}, true},
         {"ooa-914", "4+7+0", {"M+060", "M-060"}, true},
         {"ooa-916", "4+7+0", {"M+060", "M-060", "U+090", "U-090"}, true},
+        {"ooa-516", "4+5+0", {"U+090", "U-090"}, false},
+        {"ooa-91", "0+7+0", {"M+060", "M-060"}, false},
+        {"ooa-912-side", "0+7+0", {"M+060", "M-060", "U+090", "U-090"}, false},
     };
     for (const auto& profile : profiles) {
         auto layout = ear::getLayout(profile.base);
-        if (profile.upper[0]) {
-            auto upper = ear::getLayout("9+10+3");
+        if (profile.extra[0]) {
+            auto extended = ear::getLayout("9+10+3");
             layout.name(profile.name);
-            for (const auto* name : profile.upper)
-                if (name) layout.channels().push_back(upper.channelWithName(name));
+            for (const auto* name : profile.extra)
+                if (name) layout.channels().push_back(extended.channelWithName(name));
         }
         if (layout.channels().size() != target.size()) continue;
         std::vector<std::size_t> indices;

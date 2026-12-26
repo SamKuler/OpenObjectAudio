@@ -105,7 +105,8 @@ class FileTests(unittest.TestCase):
     def test_raw_read_sizes_and_owned_blocks(self):
         for layout, size in (("2.0", 73), ("5.1", 509), ("5.1.2", 1536), ("5.1.4", 2047),
                              ("7.1", 1024), ("7.1.2", 127), ("7.1.4", 1024), ("7.1.6", 1025),
-                             ("9.1.4", 511), ("9.1.6", 32768)):
+                             ("9.1.4", 511), ("9.1.6", 32768), ("5.1.2-top-front", 256),
+                             ("5.1.6", 2048), ("9.1", 1023), ("9.1.2", 3072)):
             with self.subTest(layout=layout):
                 names, ref = self.reference(layout)
                 self.assertEqual(len(ref[0]), LEAD + AU * len(self.units) + TAIL)

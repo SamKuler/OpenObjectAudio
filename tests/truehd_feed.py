@@ -10,6 +10,7 @@ from python_wrapper_tests import preload_sanitizer
 from truehd_containers import access_units, mp4
 from truehd_fragmented import fragment, initialization
 from truehd_matrix import rate_vector
+from truehd_render import LAYOUTS
 from truehd_render_clock import stream
 
 
@@ -188,7 +189,7 @@ class Host(unittest.TestCase):
         capabilities = library.capabilities()
         layouts = [None]
         if capabilities["truehd_render"]:
-            layouts += ["2.0", "5.1", "5.1.2", "7.1.2", "7.1.4", "9.1.6"]
+            layouts.extend(LAYOUTS)
         if capabilities["truehd_binaural"]:
             layouts.append("binaural")
         for layout in layouts:
@@ -218,7 +219,7 @@ class Host(unittest.TestCase):
                 self.assertIsNone(blocks[-1].origin)
                 self.assertIsNone(blocks[-1].source_byte_offset)
             elif layout:
-                self.assertEqual(blocks[0].channels, sum(map(int, layout.split("."))))
+                self.assertEqual(blocks[0].channels, len(LAYOUTS[layout].split()))
                 self.assertTrue(any(any(plane) for b in blocks for plane in b.planes))
 
     def test_resume_across_restart(self):

@@ -198,7 +198,13 @@ void usage() {
                  "ooa render ADM.wav [--programme APR_ID] [--complementary AO_ID]... --target LAYOUT --output FILE.wav "
                  "[--adm-cartesian polar|allocentric|direct|all] [--hoa-playback-distance METRES] [--overwrite]\n"
                  "ooa render INPUT [--stream N] [--programme N | --presentation ID] "
-                 "--target {2.0,5.1,5.1.2,5.1.2-top-front,5.1.4,7.1,7.1.2,7.1.4,7.1.6,9.1.4,9.1.6,binaural} "
+                 "--target {";
+    const char *separator = "";
+    for (const auto &[name, target] : targets) {
+        std::cout << separator << name;
+        separator = ",";
+    }
+    std::cout << "} "
                  "[--base | --native-profile {s420-s448-v2,ooa-room-v1,ooa-isf-reference-v1,ooa-isf-916-approx-v1,ooa-isf-overlap-v1}] "
                  "[--binaural-filters NAME] --output FILE.wav [--overwrite]\n"
                  "--stream N selects the container stream by index.\n"

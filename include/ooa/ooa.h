@@ -165,7 +165,10 @@ enum {
     /* ABI 1.92. Fourteen channels with either top sides or front wides.
        Supported by scene and native OAMD renderers. OAR targets are separate. */
     OOA_7_1_6,
-    OOA_9_1_4
+    OOA_9_1_4,
+    OOA_9_1,
+    OOA_9_1_2_TOP_SIDE,
+    OOA_5_1_6
 };
 enum {
     OOA_FRONT_LEFT,

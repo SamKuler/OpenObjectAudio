@@ -1146,6 +1146,19 @@ class FileConsumerTests(unittest.TestCase):
         self.check_bed_pairs("9.1.4", base + ["wide_left", "wide_right"] + fronts + rears,
                              ((5, (8, 9), (10, 11)), (7, (12, 13), (12, 13)), (8, (14, 15), (8, 9))))
 
+    def test_render_wide_and_height_bed_pairs(self):
+        front = ["front_left", "front_right", "centre", "lfe"]
+        surround = front + ["surround_left", "surround_right"]
+        wide = front + ["side_left", "side_right", "rear_left", "rear_right", "wide_left", "wide_right"]
+        top_front = ["top_front_left", "top_front_right"]
+        top_side = ["top_side_left", "top_side_right"]
+        top_rear = ["top_rear_left", "top_rear_right"]
+        self.check_bed_pairs("5.1.2-top-front", surround + top_front, ((5, (8, 9), (6, 7)),))
+        self.check_bed_pairs("5.1.6", surround + top_front + top_side + top_rear,
+                             ((5, (8, 9), (6, 7)), (6, (10, 11), (8, 9)), (7, (12, 13), (10, 11))))
+        self.check_bed_pairs("9.1", wide, ((8, (14, 15), (8, 9)),))
+        self.check_bed_pairs("9.1.2", wide + top_side, ((8, (14, 15), (8, 9)), (6, (10, 11), (10, 11))))
+
     def test_render_9_1_6_feeds_every_bed_pair_its_own_speakers(self):
         names = ["front_left", "front_right", "centre", "lfe", "side_left", "side_right", "rear_left",
                  "rear_right", "wide_left", "wide_right", "top_front_left", "top_front_right", "top_side_left",
@@ -1198,7 +1211,7 @@ class FileConsumerTests(unittest.TestCase):
 
                 wav = self.work / f"bed-{bit}-{target}.wav"
                 self.run_cli("render", source, "--target", target, "-o", wav)
-                # Side speakers precede rear ones, an order WAVE channel masks cannot express.
+                # Preserve target order even when WAVE has no matching channel mask.
                 self.assertEqual(self.assert_wave(wav, len(names), 2688), 0)
                 rows = self.rows(wav)
                 segment, = (r for r in rows if r["type"] == "segment")
@@ -1210,8 +1223,7 @@ class FileConsumerTests(unittest.TestCase):
                     if ch not in speakers:
                         self.assertFalse(any(channel), name)
                         continue
-                    # S448 Table 6 routes each bed channel directly to its speaker:
-                    # its own row fits at unit gain, the other row does not.
+                    # A direct send must match its own row at unit gain.
                     own = speakers.index(ch)
                     gain, rest = residual(channel, signals[own])
                     self.assertAlmostEqual(gain, 1, delta=1e-3, msg=name)
@@ -2588,7 +2600,8 @@ class IamfFileTests(unittest.TestCase):
         self.assertIn("the stream has 1, 2", diagnostic["message"])
         self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
         self.run_cli("inspect", self.iamf, "--presentation", 9, code=1)
-        for args in (("--programme", 1, "--target", "5.1"), ("--target", "5.1.2"), ("--stream", 1, "--target", "5.1"),
+        for args in (("--programme", 1, "--target", "5.1"), ("--target", "5.1.2"), ("--target", "9.1.2"),
+                     ("--stream", 1, "--target", "5.1"),
                      ("--target", "5.1", "--base"), ("--target", "5.1", "--native-profile", "ooa-room-v1")):
             with self.subTest(args=args):
                 self.run_cli("render", self.iamf, *args, "-o", output, code=2)

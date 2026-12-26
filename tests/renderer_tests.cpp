@@ -168,6 +168,23 @@ SpeakerLayout five_one_four_target() {
     layout.push_back({SpeakerRole::top_rear_right, PolarPosition{-135, 30, 1}, 0});
     return layout;
 }
+SpeakerLayout five_one_six_target() {
+    auto layout = five_one_four_target();
+    const auto sides = make_layout(LayoutPreset::surround_5_1_2_top_side);
+    layout.insert(layout.end() - 2, sides.end() - 2, sides.end());
+    return layout;
+}
+SpeakerLayout nine_one_target() {
+    auto layout = nine_one_six_target();
+    layout.resize(10);
+    return layout;
+}
+SpeakerLayout nine_one_two_target() {
+    auto layout = nine_one_target();
+    const auto sides = make_layout(LayoutPreset::surround_5_1_2_top_side);
+    layout.insert(layout.end(), sides.end() - 2, sides.end());
+    return layout;
+}
 
 void wide_and_height_targets_ear_reference() {
     // 7.1.4: Python EAR 5bb17b4 object gains, in the target's channel order.
@@ -232,13 +249,42 @@ void wide_and_height_targets_ear_reference() {
             const auto out = render(*session, point(0, 1, AdmPolarRamp{0, 0, {},
                                                                        {position.azimuth, position.elevation, 1, 1}}));
             for (std::size_t c = 0; c < target.size(); ++c)
-                close(out.planes[c][0], gains[target.size() - 1 - c], 1e-6, "Python EAR point object gains");
+                close(out.planes[c][0], gains[target.size() - 1 - c], 1e-6, "point object reference gains");
         }
     };
     check_points(seven_one_four_target(), seven_one_four_objects);
     check_points(nine_one_six_target(), nine_one_six_objects);
     check_points(seven_one_six);
     check_points(nine_one_four);
+    // The bisector of two adjacent unit vectors feeds each at equal power.
+    // At elevation 30 degrees and azimuths 30 and 90, the bisector rises
+    // above the horizontal arc, to atan(tan(30 degrees) / cos(30 degrees)).
+    const auto half = std::sqrt(.5);
+    const auto elevation = std::atan(2. / 3.) * 180 / std::numbers::pi;
+    using References = std::vector<std::pair<PolarPosition, std::vector<double>>>;
+    check_points(nine_one_target(), References{{{45, 0, 1}, {half, 0, 0, 0, 0, 0, 0, 0, half, 0}}});
+    check_points(nine_one_two_target(), References{{{90, 15, 1}, {0, 0, 0, 0, half, 0, 0, 0, 0, 0, half, 0}}});
+    check_points(five_one_six_target(), References{{{60, elevation, 1}, {0, 0, 0, 0, 0, 0, half, 0, half, 0, 0, 0}}});
+    // Deliberately place each direct source away from its labelled speaker.
+    const auto labelled_channels = [](const SpeakerLayout& layout, const std::vector<const char*>& labels) {
+        auto session = renderer(layout);
+        for (std::size_t i = 0; i < labels.size(); ++i) {
+            AdmDirectSpeaker speaker;
+            speaker.position = {180, 0, 1};
+            speaker.speaker_labels = {labels[i]};
+            if (layout[i].role == SpeakerRole::lfe) speaker.low_pass = 120;
+            std::vector<double> expected(layout.size());
+            expected[i] = 1;
+            check_direct_pcm(*session, speaker, expected, "extended room DirectSpeakers identity");
+        }
+    };
+    std::vector<const char*> wide_labels{"M+030", "M-030", "M+000", "LFE1", "M+090", "M-090",
+                                         "M+135", "M-135", "M+060", "M-060"};
+    labelled_channels(nine_one_target(), wide_labels);
+    wide_labels.insert(wide_labels.end(), {"U+090", "U-090"});
+    labelled_channels(nine_one_two_target(), wide_labels);
+    labelled_channels(five_one_six_target(), {"M+030", "M-030", "M+000", "LFE1", "M+110", "M-110",
+                                              "U+030", "U-030", "U+090", "U-090", "U+110", "U-110"});
     // A 9.1.6 bed: on 9.1.6 every labelled channel keeps its speaker; on 7.1.4
     // and 5.1.4 the channels those targets lack are panned as Python EAR pans them.
     const std::tuple<const char*, double, double> bed[]{
@@ -2794,15 +2840,28 @@ void hoa_vertical_projection() {
     components.front() = hoa_acn_component(components.front().signal, 2);
     auto seven = make_layout(LayoutPreset::surround_7_1_2_top_side);
     seven.resize(8);
-    for (const auto& layout : {make_layout(LayoutPreset::stereo), make_layout(LayoutPreset::surround_5_1), seven}) {
+    for (const auto& layout : {make_layout(LayoutPreset::stereo), make_layout(LayoutPreset::surround_5_1),
+                               seven, nine_one_target()}) {
         auto session = renderer(layout);
         const auto flat = render(*session, vertical);
         for (const auto& plane : flat.planes)
             check(plane[0] == 0, "flat layout must not amplify a vertical null");
     }
-    auto raised = renderer(five_one_four_target());
-    const auto pcm = render(*raised, vertical);
-    check(pcm.planes[0][0] < 0 && pcm.planes.back()[0] > 0, "height speakers resolve vertical HOA");
+    // Compare the two layers at the same azimuth. With only top sides,
+    // the vertical dipole can also project onto the front pair.
+    for (const auto& layout : {five_one_four_target(), five_one_six_target(), nine_one_two_target()}) {
+        auto raised = renderer(layout);
+        const auto pcm = render(*raised, vertical);
+        for (std::size_t i = 0; i < layout.size(); ++i) {
+            if (!layout[i].position || layout[i].position->elevation <= 0) continue;
+            check(pcm.planes[i][0] > 0, "upper speakers resolve vertical HOA");
+            for (std::size_t j = 0; j < layout.size(); ++j) {
+                const auto p = layout[j].position;
+                if (p && p->elevation == 0 && p->azimuth == layout[i].position->azimuth)
+                    check(pcm.planes[j][0] < 0, "lower speakers resolve opposite vertical HOA polarity");
+            }
+        }
+    }
 }
 
 void hoa_directions_and_polarity() {

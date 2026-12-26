@@ -7119,6 +7119,7 @@ class SceneTests(unittest.TestCase):
         if cli is None:
             self.skipTest("the SDK has no ooa CLI")
         targets = [("5.1.4", None), ("5.1.4", "ooa-room-v1")]
+        targets.extend((layout, None) for layout in ("5.1.2-top-front", "5.1.6", "9.1", "9.1.2"))
         if self.library.abi >= (1, 92):
             targets.extend((("7.1.6", "ooa-room-v1"), ("9.1.4", "ooa-room-v1")))
         if self.library.abi >= (1, 93):

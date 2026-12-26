@@ -233,9 +233,9 @@ class SeekTests(SeekCase):
         payload = points('L', timing=RAMP_64)
         data = timeline(last_extra=evolution(payload, 32))
         cuts = [(352, 1), (54, 66), (39, 49), (86, 75), (319, 34), (352, 1)]
-        for target in ('2.0', '7.1.4', '7.1.6', '9.1.4', '9.1.6'):
+        for target, speakers in LAYOUTS.items():
             with self.subTest(target=target):
-                self.check_ranges(data, self.render(data, target), len(LAYOUTS[target].split()), cuts,
+                self.check_ranges(data, self.render(data, target), len(speakers.split()), cuts,
                                   '--target', target, '--interval', '40')
         # The last AU carries 33 valid samples. Even a request at the
         # beginning must reject a metadata update one sample past EOF.

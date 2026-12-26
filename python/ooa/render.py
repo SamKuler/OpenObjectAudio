@@ -46,7 +46,7 @@ DTS_DRC_STATUSES = ("disabled", "missing", "pending", "default", "none", "preset
 # Named layouts by the names the CLI uses: (ooa_layout value, channels).
 LAYOUTS = {"2.0": (1, 2), "5.1": (2, 6), "5.1.2-top-front": (3, 8), "5.1.2": (4, 8), "7.1.2": (5, 10),
            "7.1": (6, 8), "5.1.4": (7, 10), "7.1.4": (8, 12), "9.1.6": (9, 16), "binaural": (10, 2),
-           "7.1.6": (11, 14), "9.1.4": (12, 14)}
+           "7.1.6": (11, 14), "9.1.4": (12, 14), "9.1": (13, 10), "9.1.2": (14, 12), "5.1.6": (15, 12)}
 PROFILES = {"scene": 0, "oamd": 1}
 
 
@@ -596,9 +596,13 @@ class Renderer:
     A diffuse object with decorrelation disabled raises ooa.Error.
 
     ABI 1.92 adds 7.1.6 (top sides) and 9.1.4 (front wides). Both deliver
-    14 planes. Use speakers to identify each plane in the selected layout.
-    For active ISF on those layouts or 9.1.6, ooa-isf-overlap-v1 (ABI 1.93)
-    uses an OOA approximation with the optional ISF tables.
+    14 planes. For active ISF on those layouts or 9.1.6, ooa-isf-overlap-v1
+    (ABI 1.93) uses an OOA approximation with the optional ISF tables.
+
+    9.1 adds front wides to 7.1. The two extra speakers in 9.1.2 are top
+    sides. 5.1.6 has top front, side and rear pairs. Use speakers to identify
+    each plane, including the top front pair in 5.1.2-top-front and top
+    side pair in 5.1.2.
 
     For scene loudspeakers, adapt_bed=True (ABI 1.22) routes unmatched bed
     channels by direction and omits LFE when the target has no LFE. By

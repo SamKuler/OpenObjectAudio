@@ -11,6 +11,7 @@
 #include "../ac4/presentation.hpp"
 #include "../renderers/allocentric.hpp"
 #include "../renderers/speaker_label.hpp"
+#include <algorithm>
 #include <array>
 #include <utility>
 #endif
@@ -397,7 +398,9 @@ ooa_status OOA_CALL ac4_anchor_gains(uint32_t layout, const ooa_ac4_object_updat
         // The playback screen is independent of the mastering screen.
         double x = p->x, z = p->z;
         const bool anchored = anchor->screen_factor > 0;
-        const bool has_height = layout != OOA_STEREO && layout != OOA_5_1 && layout != OOA_7_1;
+        const bool has_height = std::ranges::any_of(target, [](const Speaker& speaker) {
+            return speaker.position && speaker.position->elevation > 0;
+        });
         if (anchored && screen) {
             const double blend = anchor->screen_factor * (1 - std::pow(p->y, anchor->depth_exponent));
             const double sx = (x - .5) * screen->width_ratio + screen->origin_x;

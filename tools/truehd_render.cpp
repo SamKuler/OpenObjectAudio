@@ -20,24 +20,30 @@
 namespace {
 using namespace ooa;
 
-constexpr auto usage =
-    "ooa truehd render --target LAYOUT [--profile NAME] [--start-sample N] [--frames N] input output.f32le\n"
-    "Render the fourth presentation of aligned 48 kHz FBA to interleaved float32 in OOA speaker order.\n"
-    "Use --assume-au-offset only for encoders omitting a zero outer offset.\n"
-    "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
-    "Layouts: 2.0, 5.1, 7.1, 5.1.2, 5.1.4, 7.1.2, 7.1.4, 7.1.6, 9.1.4, 9.1.6.\n"
-#ifdef OOA_HAVE_SCENE_BINAURAL
-    "Headphones: --target binaural [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
-#endif
-    "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1.\n"
-    "Ranges count from frame zero. The full stream is decoded and checked. Output must be a new file.\n";
-
 constexpr std::pair<std::string_view, OamdLayout> layouts[]{
-    {"2.0", OamdLayout::stereo}, {"5.1", OamdLayout::surround_5_1}, {"7.1", OamdLayout::surround_7_1},
-    {"5.1.2", OamdLayout::surround_5_1_2_top_side}, {"5.1.4", OamdLayout::surround_5_1_4},
-    {"7.1.2", OamdLayout::surround_7_1_2_top_side}, {"7.1.4", OamdLayout::surround_7_1_4},
-    {"7.1.6", OamdLayout::surround_7_1_6}, {"9.1.4", OamdLayout::surround_9_1_4},
-    {"9.1.6", OamdLayout::surround_9_1_6}};
+    {"2.0", OamdLayout::stereo}, {"5.1", OamdLayout::surround_5_1},
+    {"5.1.2", OamdLayout::surround_5_1_2_top_side}, {"5.1.2-top-front", OamdLayout::surround_5_1_2_top_front},
+    {"5.1.4", OamdLayout::surround_5_1_4}, {"5.1.6", OamdLayout::surround_5_1_6},
+    {"7.1", OamdLayout::surround_7_1}, {"7.1.2", OamdLayout::surround_7_1_2_top_side},
+    {"7.1.4", OamdLayout::surround_7_1_4}, {"7.1.6", OamdLayout::surround_7_1_6},
+    {"9.1", OamdLayout::surround_9_1}, {"9.1.2", OamdLayout::surround_9_1_2_top_side},
+    {"9.1.4", OamdLayout::surround_9_1_4}, {"9.1.6", OamdLayout::surround_9_1_6}};
+
+void usage(std::ostream& out) {
+    out << "ooa truehd render --target LAYOUT [--profile NAME] [--start-sample N] [--frames N] input output.f32le\n"
+           "Render the fourth presentation of aligned 48 kHz FBA to interleaved float32 in OOA speaker order.\n"
+           "Use --assume-au-offset only for encoders omitting a zero outer offset.\n"
+           "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
+           "Layouts:";
+    for (auto [name, id] : layouts) out << ' ' << name;
+    out << "\n"
+#ifdef OOA_HAVE_SCENE_BINAURAL
+           "Headphones: --target binaural [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
+#endif
+           "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1.\n"
+           "Ranges count from frame zero. The full stream is decoded and checked. Output must be a new file.\n";
+}
+
 constexpr std::pair<std::string_view, OamdRenderProfile> profiles[]{
     {"native-room-s420-s448-v2", OamdRenderProfile::native_room_s420_s448_v2},
     {"ooa-room-v1", OamdRenderProfile::ooa_room_v1},
@@ -221,12 +227,12 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
 
 int ooa_truehd_render_main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << usage;
+        usage(std::cout);
         return 0;
     }
     Options options;
     if (!parse(argc, argv, options)) {
-        std::cerr << usage;
+        usage(std::cerr);
         return 2;
     }
     auto setup = ooa::TruehdRenderer::create(options.config, options.assume_au_offset);

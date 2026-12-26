@@ -163,7 +163,8 @@ class Anchors(unittest.TestCase):
 
         flat, elevated, screen_linked = source(0, None), source(12, None), source(0, (7, 2))
         screen = Ac4Screen(.5, .5, 1, .5)
-        for layout in ('5.1.2-top-front', '5.1.2', '5.1.4', '7.1.2', '7.1.4', '7.1.6', '9.1.4', '9.1.6'):
+        for layout in ('5.1.2-top-front', '5.1.2', '5.1.4', '5.1.6', '7.1.2', '7.1.4',
+                       '7.1.6', '9.1.2', '9.1.4', '9.1.6'):
             with self.subTest(layout=layout):
                 ref, = render_objects(library, [flat], layout=layout)
                 self.assertTrue(any(ref.planes[0]))
