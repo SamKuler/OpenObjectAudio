@@ -215,9 +215,15 @@ struct AdmSerialReceiver::Impl {
                 return drop(AdmSerialDropReason::repeated);
             }
         }
-        if (divided && (damaged_time == a.timestamp ||
-                        (damaged_frame && damaged_frame->flow == h.flow_id && damaged_frame->counter == h.counter)))
-            return drop(AdmSerialDropReason::damaged_frame);
+        if (divided) {
+            // Chunks arrive in increasing order. A complete chunk 1 puts a
+            // preceding sequence gap outside this frame. An identified
+            // damaged frame stays damaged even when its timestamp changes.
+            const bool missing_prefix = *h.chunk > 1 && damaged_time == a.timestamp;
+            if (missing_prefix ||
+                (damaged_frame && damaged_frame->flow == h.flow_id && damaged_frame->counter == h.counter))
+                return drop(AdmSerialDropReason::damaged_frame);
+        }
         if (pcm_end && d.pcm_start < *pcm_end) return drop(AdmSerialDropReason::overlap);
 
         damaged_frame.reset();

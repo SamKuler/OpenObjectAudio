@@ -2111,6 +2111,48 @@ void receiver_alignment() {
     }
 }
 
+void receiver_resume_divided_clock() {
+    // Start three PCM samples before the 90 kHz anchor. Lose the second
+    // document (481 samples), then resume with an entire divided snapshot.
+    Host host({.timestamp_bits = 16, .timeout = 2}, [](unsigned k) { return k * frame_samples; },
+              AdmSerialMediaClock{90'000, 0, media_origin + 3});
+    std::uint64_t sequence = 65534;
+    const auto send = [&](const std::string& document, std::int64_t ticks) {
+        host.send({sequence++, static_cast<std::uint64_t>(ticks), true, true, document}, host.now + 10);
+    };
+    const auto duration = [](const FrameText& f, unsigned count) {
+        return edit(f, time(0, 1), std::to_string(count) + "S48000");
+    };
+    send(duration(full(0), 479), -6);
+    ++sequence;
+    auto restart = full(1);
+    restart.counter = 3;
+    restart.afe = static_elements() + channel(1, {1}, initial_block(1, 0)) + channel(2, {1}, initial_block(2, 0));
+    for (const auto& doc : divided(restart, rotation(0))) send(doc, 1794);
+
+    // Double the frame duration, then restart only the reader. The
+    // transport clock and its track positions continue through the reset.
+    for (unsigned k : {2u, 4u}) {
+        if (k == 4) host.serial->reset();
+        auto f = full(k);
+        f.counter = k / 2 + 3;
+        f.afe = static_elements() + channel(1, {k, k + 1}) + channel(2, {k, k + 1});
+        send(duration(f, 1920), k * 1800 - 6);
+    }
+    host.finish();
+    const auto lost = host.of(AdmSerialDeliveryKind::lost);
+    CHECK(lost.size() == 1 && lost[0]->sequence == 65535 && lost[0]->count == 1);
+    const auto delivered = host.of(AdmSerialDeliveryKind::document);
+    CHECK(delivered.size() == 7 && host.of(AdmSerialDeliveryKind::dropped).empty());
+    CHECK(delivered[0]->timestamp == -6 && delivered[0]->pcm_count == 479);
+    CHECK(delivered[4]->pcm_skip == 481 &&
+          delivered[4]->pcm_start == static_cast<std::int64_t>(media_origin) + frame_samples);
+    CHECK(host.headers[4].status == AdmSerialStatus::resynchronised && host.headers[4].epoch == 8);
+    CHECK(host.headers[5].status == AdmSerialStatus::presented && host.headers[5].epoch == 8);
+    CHECK(host.headers[6].status == AdmSerialStatus::resynchronised && host.headers[6].epoch == 9);
+    same(reference(frame_samples), host.render.out, frame_samples);
+}
+
 void receiver_divided() {
     // A2.3's chunks over the wire. Losing frame 3's static chunk 3 whole
     // marks the frame: its last chunk would otherwise combine with the copy
@@ -2244,6 +2286,7 @@ int main() {
         receiver_media_clock();
         receiver_media_boundaries();
         receiver_alignment();
+        receiver_resume_divided_clock();
         receiver_divided();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

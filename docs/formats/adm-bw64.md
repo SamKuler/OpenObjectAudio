@@ -441,9 +441,9 @@ $$
 | 文档超过 `max_axml_bytes`，或帧头无法读取、帧时间不落在采样点上、PCM 区间超出范围 | `dropped`，`oversized` 或 `invalid`，后者用 `message` 给出原因 |
 | 同一 flow 中帧计数不大于已交付帧，或同帧的段号不递增 | `dropped`，`repeated` |
 | PCM 起点早于上一帧 PCM 的终点 | `dropped`，`overlap` |
-| 缺口之后首个分片所属的分段帧，或有段被丢弃的分段帧 | 其余各段 `dropped`，`damaged_frame` |
+| 缺口后从第 2 段或更晚的段继续，或帧头已确认同帧内有段损坏 | 同帧剩余各段 `dropped`，`damaged_frame` |
 
-接收器根据分片序号缺口和缺口后的媒体时间标记受损分段帧，适用于省略 `countToSameChunk` 的传输。帧头可读时按 flow 和帧计数识别后续各段，即使首片时间戳有误也会丢弃同帧的末段。读取器看到帧计数跳跃，丢弃保留的静态段，直到静态段重新收齐。非分段帧只丢弃不完整的那份文档。随后的 `intermediate` 帧在读取器中进入 `waiting`，下一个 `header`、`full`、`all` 帧或静态段收齐的分段帧末段恢复为 `resynchronised`。
+接收器根据分片序号缺口和媒体时间标记受损分段帧，适用于省略 `countToSameChunk` 的传输。同一帧内的段号递增，因此缺口后完整收到第 1 段时，缺口属于先前的帧。帧头已经明确损坏段的 flow 和帧计数时，即使时间戳有误，也会丢弃同帧的后续各段。读取器看到帧计数跳跃，丢弃保留的静态段，直到静态段重新收齐。非分段帧只丢弃不完整的那份文档。随后的 `intermediate` 帧在读取器中进入 `waiting`，下一个 `header`、`full`、`all` 帧或静态段收齐的分段帧末段恢复为 `resynchronised`。
 
 ### 未支持
 
