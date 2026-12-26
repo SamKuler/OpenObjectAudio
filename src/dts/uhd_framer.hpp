@@ -25,6 +25,9 @@ struct UhdExtent {
     struct MetadataCrc { std::size_t offset, size; };
     std::vector<MetadataCrc> metadata{};
     std::size_t checked{};
+    // Physical PBR bytes can complete a previous XLL header before the
+    // first new SYNCXLL signalled by this directory.
+    std::size_t pbr_start{}, pbr_sync{}, xll_required{};
     bool valid_metadata(std::span<const std::uint8_t> bytes) noexcept;
     std::size_t verified_prefix() const noexcept {
         if (!checked) return 0;
@@ -43,6 +46,7 @@ public:
     // extent, including the transmitted PBR contribution. A header-only
     // frame can complete here, so keep prediction and buffer state private.
     UhdExtent inspect_extent(std::span<const std::uint8_t> bytes) const;
+    std::string_view check_pbr_header(UhdExtent& extent, std::span<const std::uint8_t> bytes) const noexcept;
 
     UhdUnit probe(std::span<const std::uint8_t> bytes, bool end, const UhdExtent* prefix = nullptr) {
         if (!mix_) {

@@ -97,8 +97,9 @@ inline void read_common(auto& header, DtsXllFrame& xll) {
 }
 
 // TS 103 491 Table 4-2. One 0x40 common header. With a prefix of a
-// smoothed payload, return no value until its CRC is available.
-std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact);
+// smoothed payload, report the next useful byte count on incomplete input.
+inline constexpr unsigned max_uhd_header = 1u << 8; // Header size minus one.
+std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact, std::size_t* required = nullptr);
 
 struct Predictor {
     unsigned adaptive{}, fixed{};

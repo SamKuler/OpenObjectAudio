@@ -184,32 +184,46 @@ class Resync(unittest.TestCase):
                 second = reference([large], 32768, 2, 2, fefe)[0][32768:32768 + 48]
                 self.pipe_relock(sync, uneven(sync, fefe), first + second)
 
-    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
-    def test_pipe_relock_on_metadata_crc(self):
-        # The protected metadata finishes at AU byte 44. The intact
-        # 4096-tick directory still declares 51184 physical bytes.
+    def check_protected_prefix(self, samples, damage):
         sync = pair()[0]
         embedded = reference([sync], 2048, 8, 4, True)[0]
-        large = track(self.root / 'objects-192000-long.dtsuhd').samples[0]
-        self.assertEqual(crc_hqx(large[:18], 0xffff), 0)
-        self.assertEqual(crc_hqx(large[18:44], 0xffff), 0)
         for fefe in (False, True):
             with self.subTest(fefe=fefe):
                 # A complete second sequence fits inside the first
-                # fragment. With a valid CRC it remains opaque audio.
-                outer = bytearray(large)
+                # fragment. A valid header keeps it opaque.
+                outer = bytearray(samples[-1])
                 start = 128 - (20 if fefe else 9)
                 outer[start:start + len(embedded):2] = embedded[1::2]
                 outer[start + 1:start + len(embedded):2] = embedded[::2]
-                intact = bytes(outer)
-                valid = reference([outer], 32768, 2, 4, fefe)[0]
-                self.assertTrue(valid[128:128 + len(embedded)] == embedded)
-                self.check(valid, unit(outer, 'fefe' if fefe else 'raw', frames=16384, bursts=2, factor=4))
+                units = [*samples[:-1], bytes(outer)]
+                valid = reference(units, 32768, 2, 4, fefe)[0]
+                nested = len(valid) - 65536 + 128
+                self.assertTrue(valid[nested:nested + len(embedded)] == embedded)
+                self.check(valid, *(unit(au, 'fefe' if fefe else 'raw', frames=16384, bursts=2, factor=4)
+                                    for au in units))
+                for at in damage:
+                    outer[at] ^= 1
+                    broken = reference([outer], 32768, 2, 4, fefe)[0]
+                    outer[at] ^= 1
+                    self.pipe_relock(sync, valid[:65536], broken[:128], initial_au=units[0])
 
-                outer[43] ^= 1  # Change only the CRC trailer.
-                self.assertNotEqual(crc_hqx(outer[18:44], 0xffff), 0)
-                damaged = reference([outer], 32768, 2, 4, fefe)[0]
-                self.pipe_relock(sync, valid, damaged[:128], initial_au=intact)
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_metadata_crc(self):
+        large = track(self.root / 'objects-192000-long.dtsuhd').samples[0]
+        self.assertEqual(crc_hqx(large[:18], 0xffff), 0)
+        self.assertEqual(crc_hqx(large[18:44], 0xffff), 0)
+        self.check_protected_prefix([large], [43])
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_pbr_common_header(self):
+        # FTOC and metadata CRCs remain intact. Damage the XLL sync
+        # or header CRC, including one split across two physical AUs.
+        whole, = track(self.root / 'objects-192000-long-pbr.dtsuhd').samples
+        lead, rest = track(self.root / 'objects-192000-long-lead.dtsuhd').samples
+        self.assertEqual(whole[52:68], lead[-8:] + rest[20:28])
+        self.assertEqual(crc_hqx(whole[56:68], 0xffff), 0)
+        self.check_protected_prefix([whole], [52, 67])
+        self.check_protected_prefix([lead, rest], [27])
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_on_impossible_extent(self):

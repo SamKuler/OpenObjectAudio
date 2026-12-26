@@ -310,6 +310,38 @@ void receive_scene(const std::vector<fixture::Bytes>& packets, unsigned rate, un
         CHECK(api.receive_dts(receiver, nullptr, 0, &au) == OOA_TRANSPORT_END);
     }
 
+    // AU 6 carries the complete current XLL frame and all but the
+    // final DWORD of AU 7. The second common header ends in burst 2
+    // or 3 depending on the coding rate. Check its last complete LE16 word.
+    const auto prefetched = DtsUhdDirectoryProbe{}.probe_frame(packets[6], true);
+    CHECK(prefetched.frame.pbr && prefetched.frame.pbr->buffered_bytes >= 16);
+    const auto second = packets[6].size() - prefetched.frame.pbr->buffered_bytes;
+    const auto part = packets[6].size() / 4;
+    CHECK(packets[6].size() % 4 == 0);
+    const auto crc = second + 15;
+    const auto index = crc / part * (bytes / 4) + 8 + ((crc % part + (fefe ? 12 : 1)) ^ 1);
+    const auto at = static_cast<std::uint32_t>((index | 1) + 1);
+    auto* block = wire.data() + 6 * bytes;
+    for (bool damaged : {true, false}) {
+        CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+        if (damaged) block[index] ^= 1;
+        CHECK(api.receive_dts(receiver, block, at - 1, &au) == OOA_TRANSPORT_NEED_INPUT);
+        const auto status = api.receive_dts(receiver, block + at - 1, 1, &au);
+        CHECK(!au.bytes && !au.byte_count && au.consumed_bytes == 1);
+        if (damaged) {
+            CHECK(status == OOA_TRANSPORT_REJECTED && au.byte_offset == 0);
+            block[index] ^= 1;
+            continue;
+        }
+        CHECK(status == OOA_TRANSPORT_NEED_INPUT);
+        DtsUhdDirectoryProbe probe;
+        DtsUhdSceneDecoder decoder;
+        CHECK(api.receive_dts(receiver, block + at, bytes - at, &au) == OOA_TRANSPORT_OK);
+        check_packet(au, 6, 6, probe, decoder);
+        CHECK(api.receive_dts(receiver, block + bytes, bytes, &au) == OOA_TRANSPORT_OK);
+        check_packet(au, 6, 7, probe, decoder);
+    }
+
     // Enter in the last two bursts of a preceding AU 6, followed by
     // predictive AU 7. Lose 17 bytes inside the next run's second burst
     // of AU 2 or 4. The following prediction cannot restart the decoder.

@@ -188,6 +188,8 @@ int main(int argc, char** argv) {
         write(name, stream, 1);
     }
     write("objects-192000-long.dtsuhd", dts_uhd_fixture::frame(4096, false, {2, 2, 14}), 1);
+    write("objects-192000-long-pbr.dtsuhd", dts_uhd_fixture::pbr::long_frame(false), 1);
+    write("objects-192000-long-lead.dtsuhd", dts_uhd_fixture::pbr::long_frame(true), 1);
     write("objects-pbr.dtsuhd", dts_uhd_fixture::pbr::stream(), 1);
     write("objects-pbr-reference.dtsuhd", dts_uhd_fixture::pbr::stream({}, true), 1);
     write("objects-pbr-silence.dtsuhd", dts_uhd_fixture::pbr::silence_reference(), 1);

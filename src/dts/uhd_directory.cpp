@@ -4,6 +4,7 @@
 #include "uhd_framer.hpp"
 #include "xll.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <utility>
 
@@ -127,6 +128,45 @@ dts::UhdExtent dts::UhdFramer::inspect_extent(Bytes bytes) const {
     extent.error = r.error;
     extent.frame_bytes = r.required_bytes ? r.required_bytes : r.consumed_bytes;
     return extent;
+}
+
+// The carrier may stop inside a long burst. Check just the exposed
+// common headers, without advancing the PBR queue or its initial delay.
+std::string_view dts::UhdFramer::check_pbr_header(UhdExtent& extent, Bytes bytes) const noexcept try {
+    if (!extent.xll_required || bytes.size() < extent.xll_required) return {};
+    std::size_t need{};
+    if (extent.pbr_start && general_.pbr_) {
+        const auto& pbr = *general_.pbr_;
+        const auto tail = Bytes(pbr.bytes).subspan(pbr.partial);
+        if (!tail.empty() && tail.size() < xll::max_uhd_header) {
+            std::array<std::uint8_t, xll::max_uhd_header> header;
+            auto next = std::ranges::copy(tail, header.begin()).out;
+            const auto size = std::min(bytes.size() - extent.pbr_start, header.size() - tail.size());
+            std::ranges::copy(bytes.subspan(extent.pbr_start, size), next);
+            if (!xll::read_uhd_header(Bytes(header).first(tail.size() + size), false, &need)) {
+                extent.xll_required = extent.pbr_start + need - tail.size();
+                return {};
+            }
+        }
+        extent.pbr_start = 0;
+    }
+    // The directory marks only the first new XLL frame. Follow each
+    // protected length as in supply(), retaining the next header offset
+    // across carrier fragments. Residual bytes remain opaque.
+    while (extent.pbr_sync) {
+        const auto available = bytes.subspan(std::min(bytes.size(), extent.pbr_sync));
+        const auto header = xll::read_uhd_header(available, false, &need);
+        if (!header) {
+            extent.xll_required = extent.pbr_sync + need;
+            return {};
+        }
+        if (header->byte_count >= extent.frame_bytes - extent.pbr_sync) break;
+        extent.pbr_sync += static_cast<std::size_t>(header->byte_count);
+    }
+    extent.xll_required = 0;
+    return {};
+} catch (std::string_view error) {
+    return error;
 }
 
 // Physical payloads run ahead of the audio clock. The current directory
@@ -292,6 +332,11 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::inspect(Bytes bytes, bool at_end, dt
         // §6.4.16.7: DWORD offsets originate at the first aligned byte
         // after metadata, not necessarily at the metadata end.
         frame.frame_bytes = (frame.frame_bytes + 3) & ~std::size_t{3};
+        if (extent) {
+            extent->pbr_start = extent->xll_required = frame.frame_bytes;
+            if (frame.pbr->sync_present)
+                extent->pbr_sync = frame.frame_bytes + frame.pbr->sync_offset_bytes;
+        }
     }
     auto audio = payload(smoothing ? frame.pbr->payload_bytes : logical);
     if (bytes.size() < frame.frame_bytes) return incomplete(frame.frame_bytes);

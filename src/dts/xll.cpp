@@ -306,16 +306,20 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, MappingP
     return result;
 }
 
-std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact) {
-    if (data.size() < 4) return {};
+std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact, std::size_t* required) {
+    const auto incomplete = [&](unsigned size) {
+        if (required) *required = size;
+        return std::nullopt;
+    };
+    if (data.size() < 4) return incomplete(4);
     Fields prefix{BitReader(data)};
     if (prefix.read(32) != 0x41a29547) throw std::string_view("invalid_dts_uhd_xll_sync");
-    if (data.size() < 6) return {};
+    if (data.size() < 6) return incomplete(6);
     prefix.read(4);
     const auto size = prefix.read(8) + 1;
     if (size < 7 || (exact && data.size() != size))
         throw std::string_view("invalid_dts_uhd_xll_header_size");
-    if (data.size() < size) return {};
+    if (data.size() < size) return incomplete(size);
     if (!valid_crc(data.subspan(4, size - 4))) throw std::string_view("dts_uhd_xll_header_crc");
     Fields header{BitReader(data.subspan(4, size - 6))};
     DtsXllFrame frame;

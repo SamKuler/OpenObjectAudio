@@ -110,6 +110,24 @@ inline Bytes stream(Rate rate = {}, bool reference = false) {
     return bytes;
 }
 
+// 4096 ticks at 48 kHz, with a 192 kHz XLL frame. In the delayed
+// variant the first physical AU supplies half of its common header.
+inline Bytes long_frame(bool delayed) {
+    auto [common, set] = xll(16384, 0, 14);
+    Bytes payload = common;
+    payload.insert(payload.end(), set.begin(), set.end());
+    const std::vector<uhd_fixture::Audio> chunks{{2, 0x40, std::move(common)}, {3, 0x41, std::move(set)}};
+    const auto cut = delayed ? 8 : payload.size();
+    auto first = uhd_fixture::frame(true, {metadata(4096)}, chunks, true, 4096, 2, 2,
+        {uhd_fixture::Presentation{}}, false, false, Pbr{Bytes(payload.begin(), payload.begin() + cut), 0, delayed});
+    if (delayed) {
+        const auto next = uhd_fixture::frame(false, {}, chunks, false, 4096, 2, 2,
+            {uhd_fixture::Presentation{}}, false, false, Pbr{Bytes(payload.begin() + cut, payload.end())});
+        first.insert(first.end(), next.begin(), next.end());
+    }
+    return first;
+}
+
 // A continuous non-PBR stream with three coded silence frames exercises
 // the same filter history as the buffered stream's acquisition interval.
 inline Bytes silence_reference() {
