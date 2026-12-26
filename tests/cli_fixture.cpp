@@ -323,6 +323,38 @@ Bytes build(const Bytes &source, std::optional<int> balance) {
     return frame;
 }
 } // namespace isf_scene
+
+// Keep c_api_room's two active top-back bed feeds. Each JOC row selects one
+// phase-compensated surround using a dense one-band matrix (TS 103 420 §6).
+static void write_phase_scene(std::ostream &out, const std::vector<uint8_t> &room, unsigned config, unsigned fscod) {
+    const auto parsed = isf_scene::container(room);
+    const auto &joc = parsed.container.payloads.at(1).data;
+    const auto start = room.size() * 8 - 32 - parsed.consumed_bits;
+    std::vector<uint8_t> aux(room.begin() + start / 8, room.end() - 4);
+    const int offset = static_cast<int>(joc.start_bit - start);
+    eac3_fixture::write(aux, offset, 3, config);
+    constexpr int header = 30 + 2 * 8; // header and two one-point row descriptors
+    int matrix = offset + header;
+    eac3_fixture::write(aux, matrix, 72 - header, 0); // coarse zeros and padding in the nine-byte JOC
+    for (int column : {3, 4}) {
+        eac3_fixture::write(aux, matrix + column, 7, 0b1010100); // coarse +3
+        matrix += (config == 3 ? 5 : 7) + 6;
+    }
+
+    // I0 carries L/C/R. D0 adds Ls/Rs and, for configuration 4, Tfl/Tfr.
+    // Split the full-precision mantissas across two legal six-block syncframes.
+    const std::array<std::optional<uint8_t>, 5> extra{};
+    for (unsigned seq = 1; seq <= 4; ++seq) {
+        eac3_fixture::write(aux, offset + 20, 10, seq);
+        const eac3_fixture::ChannelCoding coding{
+            .later_dynrng = extra, .second_mantissa = static_cast<uint16_t>(seq * 960), .fscod = fscod};
+        write_frame(out, eac3_fixture::channel_frame(3, false, 4800, false, {}, {}, coding));
+        auto dep = eac3_fixture::channel_frame(config == 3 ? 2 : 6, false, seq * 1500, true,
+                                                config == 3 ? 0x1800 : 0x1810, {}, coding);
+        eac3_fixture::put_auxiliary_data(dep, aux);
+        write_frame(out, dep);
+    }
+}
 #endif
 
 // The C API's answer for every native render profile ID 0…255, one supported ID per line.
@@ -500,6 +532,19 @@ int main(int argc, char **argv) {
         write_multi_dependent(out, static_cast<unsigned>(argv[3][0] - '0'));
         return out ? 0 : 1;
     }
+#ifdef OOA_TEST_ETSI_HEADER
+    if (mode == "phase-scene") {
+        // phase-scene OUT c_api_room.ec3 DOWNMIX FSCOD
+        if (argc != 6) return 2;
+        const auto config = std::stoul(argv[4]);
+        const auto fscod = std::stoul(argv[5]);
+        if ((config != 3 && config != 4) || fscod > 2) return 2;
+        std::ifstream source(argv[3], std::ios::binary);
+        std::ofstream out(argv[2], std::ios::binary);
+        write_phase_scene(out, {std::istreambuf_iterator<char>(source), {}}, config, fscod);
+        return out ? 0 : 1;
+    }
+#endif
     if (mode == "isf-scene") {
 #ifdef OOA_TEST_ETSI_HEADER
         // isf-scene OUT SOURCE {neutral | BALANCE}: BALANCE is ±1…16, in sixteenths.

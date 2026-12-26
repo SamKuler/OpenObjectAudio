@@ -30,9 +30,10 @@ struct ChannelCoding {
     bool last_dependent = true;
     uint16_t second_mantissa{};
     std::optional<Ac3Source> ac3_source{};
+    unsigned fscod{};
 };
 
-// TS 102 366 E.1.2: 48 kHz audio blocks with uncoupled channels.
+// TS 102 366 E.1.2: Full-rate audio blocks with uncoupled channels.
 // At maximum SNR and exponent zero, each coefficient has a 16-bit mantissa.
 inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned first_mantissa,
                                           bool dependent = false,
@@ -58,7 +59,8 @@ inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned fir
     put(2, type);
     put(3, coding.substream_id);
     put(11, bytes.size() / 2 - 1);
-    put(4, blocks == 6 ? 3 : blocks - 1);              // fscod and numblkscod
+    put(2, coding.fscod);
+    put(2, blocks == 6 ? 3 : blocks - 1); // numblkscod
     put(3, acmod);
     put(1, lfe);
     put(5, 16);                      // bsid

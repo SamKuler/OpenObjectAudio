@@ -281,6 +281,9 @@ static void capabilities(const ooa_api_v1* api) {
     const char* dual = flag_query(api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE,
                                   115, supported[OOA_CAP_AC4_DIRECT_LFE]);
 #endif
+#if OOA_ABI_MINOR >= 116
+    const char* phase = flag_query(api, OOA_CAP_JOC, OOA_JOC_PHASE_RATES, 116, supported[OOA_CAP_JOC]);
+#endif
     printf("{\"fact\":\"capabilities\",\"version\":");
     json_string(version);
 #if OOA_ABI_MINOR >= 113
@@ -290,6 +293,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 115
     printf(",\"mpegh_fd_oam_priority\":%s,\"ac4_direct_dual_lfe\":%s", priority, dual);
+#endif
+#if OOA_ABI_MINOR >= 116
+    printf(",\"joc_phase_rates\":%s", phase);
 #endif
     putchar('}');
 #endif

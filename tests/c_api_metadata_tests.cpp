@@ -228,10 +228,10 @@ enum class Lfe { none, primary, second };
 // Six blocks of 5.0 or 5.1, plus the dependent pair required by each seven-column
 // downmix. Metadata belongs to the final syncframe of the selected programme.
 Bytes scene_unit(const Bytes& native, unsigned sequence, unsigned config = 0, unsigned rows = 2,
-                 Lfe lfe = Lfe::none) {
+                 Lfe lfe = Lfe::none, unsigned fscod = 0) {
     const auto emdf = scene_emdf(native, sequence, config, rows);
     const std::array<std::optional<uint8_t>, 5> later{};
-    const eac3_fixture::ChannelCoding coding{.later_dynrng = later, .dither_only = true};
+    const eac3_fixture::ChannelCoding coding{.later_dynrng = later, .dither_only = true, .fscod = fscod};
     auto unit = eac3_fixture::channel_frame(7, lfe == Lfe::primary, 0, false, {}, {}, coding);
     const bool lfe2 = lfe == Lfe::second;
     if (seven_columns(config) || lfe2) {
@@ -755,10 +755,6 @@ void scene_diagnostics(const ooa_api_v1& a) {
     const Bytes absent_rows{0x00, 0x80, 0x00, 0x04};
     eac3_fixture::put_auxiliary_data(missing, container(11, stereo, {}, {}, absent_rows));
     reject(missing, OOA_UNSUPPORTED, OOA_STAGE_RECONSTRUCTION, int(ooa::JocSignalStatus::missing_matrix));
-    auto shifted = scene_unit(stereo, 1, 3);
-    eac3_fixture::write(shifted, 32, 2, 1); // fscod = 44.1 kHz
-    eac3_fixture::update_crc(shifted);
-    reject(shifted, OOA_UNSUPPORTED, OOA_STAGE_RECONSTRUCTION, int(ooa::JocSignalStatus::unsupported_phase_shift));
 
     auto version = stereo;
     eac3_fixture::write(version, 0, 2, 1);
@@ -805,18 +801,21 @@ void scene_diagnostics(const ooa_api_v1& a) {
     reject(short_groups, OOA_UNSUPPORTED, OOA_STAGE_CARRIER, OOA_CARRIER_SHORT_FRAME);
 }
 
-void scene_timing(const ooa_api_v1& a) {
+void scene_timing(const ooa_api_v1& a, unsigned code, unsigned rate) {
     ooa_decoder_config cfg{sizeof(cfg)};
     cfg.intent = OOA_COMPLETE_SCENE;
     const auto stereo = metadata(2, lr, 19);
     for (unsigned downmix = 0; downmix < 5; ++downmix) {
         const unsigned delay = downmix >= 3 ? 1217 : 577;
         const unsigned tail = downmix >= 3 ? 2432 : 1152;
-        const unsigned profile = downmix >= 3 ? OOA_SIGNAL_PHASE_48K_V1 : OOA_SIGNAL_UNSHIFTED;
+        const unsigned profile = downmix < 3 ? OOA_SIGNAL_UNSHIFTED :
+                                 code == 0 ? OOA_SIGNAL_PHASE_48K_V1 : OOA_SIGNAL_PHASE_HZ_V1;
         ooa_decoder* decoder{};
         CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
         ooa_stream_config config{sizeof(config)};
-        auto* frame = first_scene(a, decoder, scene_unit(stereo, 1, downmix), config);
+        const auto input = scene_unit(stereo, 1, downmix, 2, Lfe::none, code);
+        auto* frame = first_scene(a, decoder, input, config);
+        CHECK(config.sample_rate == rate);
         CHECK(config.downmix_known && config.downmix_config == downmix && config.signal_profile_known &&
               config.signal_profile == profile && config.delay_samples == delay && config.tail_samples == tail);
         CHECK(a.decoder_finish(decoder) == OOA_OK);
@@ -825,6 +824,7 @@ void scene_timing(const ooa_api_v1& a) {
         while (frame) {
             ooa_frame_info info{sizeof(info)};
             CHECK(a.frame_info(frame, &info) == OOA_OK && info.scene_bound && info.signal_profile == profile);
+            CHECK(info.sample_rate == rate);
             CHECK(info.start_sample == start && info.delay_samples == delay && info.tail_samples == tail);
             CHECK(info.filter_tail == (start >= 0) && info.codec_valid.begin_known && info.codec_valid.end_known);
             // The final phase-shift tail block starts past the end of the source.
@@ -864,7 +864,11 @@ int main() {
     if (cap.supported) {
         programme_diagnostics(a);
         scene_diagnostics(a);
-        scene_timing(a);
+        scene_timing(a, 0, 48000);
+        if (a.abi_minor >= 116) {
+            scene_timing(a, 1, 44100);
+            scene_timing(a, 2, 32000);
+        }
     }
     CHECK(a.frame_info(frame, &info) == OOA_OK && info.joc_decoded == cap.supported && !info.oamd_decoded &&
           !info.inspect_oamd_source.known && !info.inspect_joc_source.error_bit_known &&

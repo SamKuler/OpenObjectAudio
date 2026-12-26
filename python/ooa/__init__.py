@@ -107,6 +107,7 @@ MPEGH_FD_EARCON = 32768
 MPEGH_FD_OAM_PRIORITY = 65536
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
+JOC_PHASE_RATES = 1
 TRUEHD_BINAURAL_96K = 128
 AC4_DIRECT_DUAL_LFE = 33554432
 DTS_MODE1_SCENE = 8
@@ -1061,11 +1062,17 @@ class Library:
                 return []
             return [48000, 96000] if self._truehd_96k(feature, flag) else [48000]
 
+        joc_rates = []
+        if features["joc"]:
+            extended = self.abi >= (1, 116) and self._capability(
+                FEATURES.index("joc"), required_flags=JOC_PHASE_RATES).supported
+            joc_rates = [32000, 44100, 48000] if extended else [48000]
         native, native_profiles = profiles(OAMD_RENDER)
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
         uhd = self.can_clone("dts_uhd_objects")
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
                 "unrecognized_features": unrecognized,
+                "joc_phase_rates": joc_rates,
                 "adm_serial_read": self.can_read_adm_serial(),
                 "adm_sxml": self.can_read_adm_sxml(),
                 "adm_transports": self.can_read_adm_transports(),

@@ -238,7 +238,7 @@ struct DecoderSession::State {
         }
         p.format.slots = m.frame.program.slots;
         p.format.downmix_config = j.frame.downmix_config;
-        const auto profile = *joc_signal_format(j.frame.downmix_config);
+        const auto profile = *joc_signal_format(j.frame.downmix_config, info.sample_rate);
         p.format.signal_profile = profile.name;
         p.format.signal_timing = profile.timing;
         p.format.signal_count = p.format.element_count = static_cast<std::uint32_t>(p.format.slots.size());

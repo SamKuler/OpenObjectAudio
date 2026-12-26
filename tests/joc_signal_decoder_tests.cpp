@@ -383,7 +383,7 @@ void validation_and_ownership(unsigned config) {
     check(worker.submit(bad, *next_base) == Status::invalid_parameters, "malformed gain");
     for (unsigned config : {3, 4}) {
         bad = parameters(config, 1, 1);
-        auto other_rate = base(signal(bad.channels, 1), roles(config), frame, 8, 44100);
+        auto other_rate = base(signal(bad.channels, 1), roles(config), frame, 8, 96000);
         check(worker.submit(bad, *other_rate) == Status::unsupported_phase_shift, "phase sample rate");
     }
     bad.downmix_config = 5;
@@ -513,16 +513,17 @@ void aligned_impulses() {
     }
 }
 
-void compare_new_history(unsigned previous_config, unsigned config, Boundary boundary) {
+void compare_new_history(unsigned previous_config, unsigned config, Boundary boundary,
+                         unsigned old_rate = 48000, unsigned rate = 48000) {
     auto p = parameters(previous_config, 3, 0);
     auto q = parameters(config, 4, 1);
     q.reset_history = boundary == Boundary::discontinuity;
     JocSignalDecoder worker(prot64), fresh(prot64);
-    check(worker.submit(p, *base(signal(p.channels + 1, 0), roles(previous_config), 0)) == Status::ok,
+    check(worker.submit(p, *base(signal(p.channels + 1, 0), roles(previous_config), 0, 8, old_rate)) == Status::ok,
           "previous base configuration accepted");
     check(worker.receive(frame).status == Status::ok, "regular output before change");
     if (boundary == Boundary::stream_start) worker.reset();
-    auto input = base(signal(q.channels + 1, 1), roles(config), frame);
+    auto input = base(signal(q.channels + 1, 1), roles(config), frame, 8, rate);
     check(worker.submit(q, *input) == Status::ok && fresh.submit(q, *input) == Status::ok,
           "new base configuration accepted");
     compare(full_output(worker, boundary), full_output(fresh, Boundary::stream_start));
@@ -564,8 +565,9 @@ void numerical_failure(unsigned config) {
           worker.receive(1).status == Status::numerical_failure, "overflow in buffered tail requires reset");
 }
 
-void low_frequency_transfer() {
-    constexpr double f = 20, omega = 2 * std::numbers::pi * f / 48000;
+void low_frequency_transfer(unsigned rate) {
+    constexpr double f = 20;
+    const double omega = 2 * std::numbers::pi * f / rate;
     constexpr int frames = 24;
     JocSignalDecoder worker(prot64);
     auto p = parameters(3, 1, 0, 1);
@@ -579,18 +581,22 @@ void low_frequency_transfer() {
         for (int n = 0; n < frame; ++n)
             x[3][n] = static_cast<float>(.4 * std::sin(omega * (n + part * frame)));
         p.sequence_count = part + 1;
-        check(worker.submit(p, *base(x, roles(3), part * frame)) == Status::ok, "20 Hz known tone");
+        check(worker.submit(p, *base(x, roles(3), part * frame, 8, rate)) == Status::ok, "20 Hz known tone");
         append(out, worker.receive(frame).block);
     }
     // Ten complete periods in the settled region, relative to the media clock.
     std::complex<double> coefficient{};
-    constexpr int count = 24000;
+    const int count = static_cast<int>(rate / 2);
     for (int n = 4800; n < 4800 + count; ++n)
         coefficient += double(out[0][n + 1217]) * std::polar(1.0, -omega * n);
     const auto transfer = coefficient * std::complex<double>(0, 2) / (count * .4 * 5 * 820 / 4096);
-    check(std::abs(std::abs(transfer) - .99957) < .001 &&
-          std::abs(std::arg(transfer) * 180 / std::numbers::pi + 36.46) < .1,
-          "measured lowband gain and signed phase at 20 Hz");
+    const double phase = std::arg(transfer) * 180 / std::numbers::pi;
+    const double model = -90 * std::sin(std::numbers::pi / 2 * f / 75.28);
+    check(std::abs(std::abs(transfer) - 1) < .0031 && std::abs(phase - model) < .52,
+          "physical-frequency phase compensation at 20 Hz");
+    if (rate == 48000)
+        check(std::abs(std::abs(transfer) - .99957) < .001 && std::abs(phase + 36.46) < .1,
+              "measured 48 kHz lowband gain and signed phase");
 }
 
 } // namespace
@@ -608,7 +614,10 @@ int main() {
             compare_new_history(pair.first, pair.second, Boundary::configuration_change);
         compare_new_history(3, 3, Boundary::discontinuity);
         compare_new_history(4, 4, Boundary::stream_start);
-        low_frequency_transfer();
+        compare_new_history(3, 3, Boundary::configuration_change, 48000, 44100);
+        compare_new_history(4, 4, Boundary::configuration_change, 44100, 32000);
+        compare_new_history(3, 3, Boundary::configuration_change, 32000, 48000);
+        for (unsigned rate : {32000, 44100, 48000}) low_frequency_transfer(rate);
         std::cout << samples_compared << " PCM comparisons, maximum absolute error " << worst_error << '\n';
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

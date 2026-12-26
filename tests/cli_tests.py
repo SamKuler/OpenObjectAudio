@@ -274,10 +274,10 @@ class FileConsumerTests(unittest.TestCase):
     def rows(self, path):
         return [json.loads(row) for row in Path(str(path) + ".jsonl").read_text().splitlines()]
 
-    def assert_wave(self, path, channels, count):
+    def assert_wave(self, path, channels, count, rate=48000):
         with FloatWave(path) as wave:
             self.assertEqual((wave.sample_format, wave.sample_rate, wave.channels, wave.frames),
-                             ("float32", 48000, channels, count))
+                             ("float32", rate, channels, count))
             self.assertEqual(len(wave.read(count)), channels * count * 4)
             return wave.channel_mask or 0
 
@@ -1197,6 +1197,57 @@ class FileConsumerTests(unittest.TestCase):
         diagnostic, = (json.loads(row) for row in call.stderr.splitlines() if row.startswith(b"{"))
         self.assertEqual((diagnostic["status"], diagnostic["byte"], diagnostic["au"]), (-6, 0, 0))
         self.assertFalse(output.exists() or output.with_suffix(".wav.jsonl").exists())
+
+    def test_phase_compensated_surrounds_follow_the_source_clock(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if not caps["features"]["joc"]:
+            self.skipTest("native JOC unavailable")
+        room = Path(__file__).with_name("c_api_room.ec3")
+        lead, content, tail = 1217, 4 * 1536, 2432
+        reference = {}
+        for downmix in (3, 4):
+            for fscod, rate in enumerate((48000, 44100, 32000)):
+                with self.subTest(downmix=downmix, rate=rate):
+                    subprocess.run([fixture, "phase-scene", self.raw, room, str(downmix), str(fscod)], check=True)
+                    scene = self.work / f"scene-{downmix}-{rate}.wav"
+                    if rate != 48000 and caps["abi_minor"] < 116:
+                        self.run_cli("decode", self.raw, "--scene", "-o", scene, ok=False)
+                        self.assertFalse(scene.exists())
+                        continue
+                    self.run_cli("decode", self.raw, "--scene", "-o", scene)
+                    self.assert_wave(scene, 2, content + tail, rate)
+                    rows = self.rows(scene)
+                    config, = (r for r in rows if r["type"] == "configuration")
+                    self.assertEqual((config["downmix_config"], config["signal_profile"],
+                                      config["delay_samples"], config["tail_samples"]),
+                                     (downmix, 1 if rate == 48000 else 2, lead, tail))
+                    position = 0
+                    for frame in (r for r in rows if r["type"] == "frame"):
+                        valid = frame["codec_valid"]
+                        if valid["end"] > valid["begin"]:
+                            self.assertEqual(frame["start_sample"] + valid["begin"], position)
+                            position = frame["start_sample"] + valid["end"]
+                    self.assertEqual(position, content)
+                    pcm = memoryview(wav_payload(scene)).cast("f")[2 * lead:2 * (lead + content)]
+                    for side in (0, 1):
+                        self.assertGreater(max(map(abs, pcm[side::2])), 0.01)
+                    self.assertGreater(max(abs(a - b) for a, b in zip(pcm[::2], pcm[1::2])), 1e-3)
+                    # Both downmixes carry identical Ls/Rs. The two extra height
+                    # columns have zero gain. Only the rate-specific phase response varies.
+                    if downmix == 3:
+                        for other in reference.values():
+                            self.assertGreater(max(abs(a - b) for a, b in zip(pcm, other)), 1e-3)
+                        reference[rate] = pcm
+                    else:
+                        self.assertEqual(pcm, reference[rate])
+                    if caps["features"]["oamd_render"]:
+                        render = self.work / f"render-{downmix}-{rate}.wav"
+                        self.run_cli("render", self.raw, "--target", "7.1.4", "-o", render)
+                        self.assert_wave(render, 12, content + tail, rate)
+                        bed = memoryview(wav_payload(render)).cast("f")[12 * lead:12 * (lead + content)]
+                        self.assertEqual([i for i in range(12) if any(bed[i::12])], [10, 11])
+                        self.assertEqual(bed[10::12], pcm[::2])
+                        self.assertEqual(bed[11::12], pcm[1::2])
 
     def test_joc_binaural_filters_and_configuration_boundaries(self):
         caps = json.loads(self.run_cli("capabilities").stdout)

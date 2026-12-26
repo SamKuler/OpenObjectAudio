@@ -21,12 +21,13 @@ static_assert(JocReconstructor::frame_slots * hop == JocSignalDecoder::frame_sam
 static_assert(2 * (640 / hop - 1) * hop == JocSignalDecoder::tail_samples);
 
 using SignalProfile = JocSignalFormat;
-constexpr std::uint32_t phase_delay = detail::JocPhase48k::center * hop;
-constexpr SignalProfile phase_48k{JocSignalProfile::ooa_phase_48k_v1,
-    {JocSignalTiming{}.delay_samples + phase_delay, JocSignalTiming{}.tail_samples + 2 * phase_delay}};
+constexpr std::uint32_t phase_delay = detail::JocPhase::center * hop;
+constexpr JocSignalTiming phase_timing{JocSignalTiming{}.delay_samples + phase_delay,
+                                       JocSignalTiming{}.tail_samples + 2 * phase_delay};
 
-constexpr SignalProfile profile_for(unsigned config) {
-    return config >= 3 ? phase_48k : SignalProfile{JocSignalProfile::unshifted, {}};
+constexpr SignalProfile profile_for(unsigned config, std::uint32_t rate) {
+    if (config < 3) return {JocSignalProfile::unshifted, {}};
+    return {rate == 48000 ? JocSignalProfile::ooa_phase_48k_v1 : JocSignalProfile::ooa_phase_hz_v1, phase_timing};
 }
 
 struct BasePlanes {
@@ -118,7 +119,7 @@ Status validate_profile(const JocDecodedFrame& joc, std::uint32_t rate) {
     const double printed = 1.0 + std::ldexp(joc.clip_gain_y / 32.0,
                                            static_cast<int>(joc.clip_gain_x) - 4);
     if (joc.clip_gain != printed) return Status::invalid_parameters;
-    if (profile_for(joc.downmix_config).name == phase_48k.name && rate != 48000)
+    if (!joc_signal_format(joc.downmix_config, rate))
         return Status::unsupported_phase_shift;
     return Status::ok;
 }
@@ -127,7 +128,7 @@ Status prepare_input(const JocDecodedFrame& joc, const SceneFrame& base, std::op
                      std::array<JocObjectMatrix, max_rows>& rows) {
     const auto& info = base.data().info;
     if (auto status = validate_profile(joc, info.sample_rate); status != Status::ok) return status;
-    const auto profile = profile_for(joc.downmix_config);
+    const auto profile = profile_for(joc.downmix_config, info.sample_rate);
     if (info.sample_count != JocSignalDecoder::frame_samples ||
         info.start_sample < std::numeric_limits<std::int64_t>::min() + profile.timing.delay_samples ||
         info.start_sample > std::numeric_limits<std::int64_t>::max() -
@@ -148,9 +149,13 @@ Status prepare_input(const JocDecodedFrame& joc, const SceneFrame& base, std::op
 
 } // namespace
 
+std::optional<JocSignalFormat> joc_signal_format(unsigned config, std::uint32_t rate) noexcept {
+    if (config > 4 || (config >= 3 && !detail::JocPhase::coefficients(rate))) return {};
+    return profile_for(config, rate);
+}
+
 std::optional<JocSignalFormat> joc_signal_format(unsigned config) noexcept {
-    if (config > 4) return {};
-    return profile_for(config);
+    return joc_signal_format(config, 48000);
 }
 
 struct JocSignalBlock::Planes {
@@ -184,12 +189,12 @@ struct JocSignalDecoder::State {
     ClipGainRamp gain;
     std::vector<QmfAnalysis> analysis;
     std::vector<QmfSynthesis> synthesis;
-    std::optional<detail::JocPhase48k> phase;
+    std::optional<detail::JocPhase> phase;
     JocReconstructor matrix;
     // Each coded endpoint uses at most seven columns × 23 bands (Tables 48, 50).
     std::array<std::array<std::uint8_t, max_channels * 23>, max_rows> end_coefficients;
     std::array<JocObjectMatrix, max_rows> endpoints; // Views into end_coefficients.
-    std::array<float, phase_48k.timing.delay_samples> lfe_history{};
+    std::array<float, phase_timing.delay_samples> lfe_history{};
     std::optional<Continuity> last;
     JocSignalBlock pending;
     bool closed{}, failed{};
@@ -252,7 +257,7 @@ struct JocSignalDecoder::State {
 
     Status enqueue(const BasePlanes& source, std::shared_ptr<JocSignalBlock::Planes> pcm,
                    std::int64_t input_start, Boundary boundary, bool tail) {
-        const auto profile = profile_for(last->config);
+        const auto profile = profile_for(last->config, last->rate);
         if (!reconstruct(source, *pcm, profile.timing, tail)) {
             failed = true;
             return Status::numerical_failure;
@@ -273,7 +278,7 @@ struct JocSignalDecoder::State {
 
     Status drain_tail() {
         auto pcm = std::make_shared<JocSignalBlock::Planes>(
-            last->rows, profile_for(last->config).timing.tail_samples, last->lfe);
+            last->rows, profile_for(last->config, last->rate).timing.tail_samples, last->lfe);
         auto result = enqueue({}, std::move(pcm), last->next_input, Boundary::continuous, true);
         last.reset();
         return result;
@@ -300,7 +305,7 @@ Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& ba
     if (const auto status = prepare_input(joc, base, source, rows); status != Status::ok) return status;
     const auto count = joc.objects.size();
     const auto& info = base.data().info;
-    const auto profile = profile_for(joc.downmix_config);
+    const auto profile = profile_for(joc.downmix_config, info.sample_rate);
     const bool has_lfe = !source->lfe.empty();
     const auto boundary = boundary_for(st.last, joc, info, has_lfe);
     auto pcm = std::make_shared<JocSignalBlock::Planes>(count, frame_samples, has_lfe);
@@ -308,9 +313,9 @@ Status JocSignalDecoder::submit(const JocDecodedFrame& joc, const SceneFrame& ba
                     make_banks<QmfAnalysis>(joc.channels, st.window);
     auto synthesis = st.synthesis.size() == count ? std::vector<QmfSynthesis>{} :
                      make_banks<QmfSynthesis>(count, st.window);
-    std::optional<detail::JocPhase48k> fresh_phase;
-    if (boundary != Boundary::continuous && profile.name == phase_48k.name)
-        fresh_phase.emplace(joc.channels);
+    std::optional<detail::JocPhase> fresh_phase;
+    if (boundary != Boundary::continuous && profile.name != JocSignalProfile::unshifted)
+        fresh_phase.emplace(joc.channels, *detail::JocPhase::coefficients(info.sample_rate));
 
     JocReconstructor fresh;
     auto& next = boundary == Boundary::continuous ? st.matrix : fresh;

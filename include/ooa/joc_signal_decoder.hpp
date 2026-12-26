@@ -20,7 +20,7 @@ enum class JocSignalStatus {
 
 enum class JocSignalBoundary { continuous, stream_start, discontinuity, configuration_change };
 
-enum class JocSignalProfile { unshifted, ooa_phase_48k_v1 };
+enum class JocSignalProfile { unshifted, ooa_phase_48k_v1, ooa_phase_hz_v1 };
 
 struct JocSignalTiming {
     std::uint32_t delay_samples{577};
@@ -32,7 +32,10 @@ struct JocSignalFormat {
     JocSignalProfile name;
     JocSignalTiming timing;
 };
-// Reconstruction profile of a decoded downmix configuration (0 through 4).
+// Configurations 3 and 4 use coefficients fitted at the source rate.
+// The one-argument overload describes 48 kHz streams.
+[[nodiscard]] std::optional<JocSignalFormat> joc_signal_format(unsigned downmix_config,
+                                                               std::uint32_t sample_rate) noexcept;
 [[nodiscard]] std::optional<JocSignalFormat> joc_signal_format(unsigned downmix_config) noexcept;
 
 enum class JocClipGainInterpretation {
@@ -101,8 +104,8 @@ public:
 
     // One complete parameter frame and one decoded base bed, identified by
     // speaker roles and signal IDs. Drain the previous block before submitting.
-    // Configs 0/1/2 use unshifted QMF. Configs 3/4 use the measured
-    // ooa_phase_48k_v1 approximation at 48 kHz. Gain fields x, y and
+    // Configs 0/1/2 use unshifted QMF. Configs 3/4 use the OOA phase
+    // model at 32, 44.1 or 48 kHz. Gain fields x, y and
     // the printed scalar must agree as supplied by JocDecoder. Object inputs,
     // including LFE, use the selected scale. A continuous change ramps from the
     // previous scale at input sample 0 to the new scale at sample 256.

@@ -5,17 +5,28 @@
 
 namespace ooa::detail {
 
-// OOA 48 kHz phase profile. Band-zero coefficients fit the OOA QMF impulse
+// The band-zero coefficients fit the OOA QMF impulse
 // bases to exp(-i theta), theta = pi/2 * sin(pi/2 * min(f/75.28 Hz, 1)).
 // The transition frequency comes from ICLForge's known-stem 7.1.4 fixture.
-// tools/design_joc_phase.py reproduces the symmetric 21-slot fit. The
-// original own_taps.tsv SHA-256 is
+// tools/design_joc_phase.py --rate reproduces the symmetric 21-slot fit.
+// The SHA-256 of the original 48 kHz coefficients is
 // 5f2d7c076ff7dc0454830bb863353b4b189734cbb4e9861649428b1b0e24f96d.
-class JocPhase48k {
+class JocPhase {
 public:
     static constexpr std::size_t center = 10;
 
-    explicit JocPhase48k(std::size_t channels) : delayed_(channels) {}
+    using Taps = std::array<std::complex<double>, center + 1>;
+
+    static constexpr const Taps* coefficients(std::uint32_t rate) noexcept {
+        switch (rate) {
+        case 48000: return &hz48000;
+        case 44100: return &hz44100;
+        case 32000: return &hz32000;
+        default: return nullptr;
+        }
+    }
+
+    JocPhase(std::size_t channels, const Taps& taps) : delayed_(channels), taps_(&taps) {}
 
     // At physical hop t all columns are centered on k=t-10, before M[t].
     // Value-initialized delay lines supply zero analysis before the epoch.
@@ -30,9 +41,9 @@ public:
                 const auto sample = [&](std::size_t age) {
                     return history[(low_index_ + history.size() - age) % history.size()];
                 };
-                slot[0] = taps_[0] * sample(center);
+                slot[0] = (*taps_)[0] * sample(center);
                 for (std::size_t d = 1; d <= center; ++d)
-                    slot[0] += taps_[d] * (sample(center - d) + sample(center + d));
+                    slot[0] += (*taps_)[d] * (sample(center - d) + sample(center + d));
                 for (auto& band : std::span(slot).subspan(1))
                     band = {band.imag(), -band.real()};
             }
@@ -43,7 +54,7 @@ public:
 
 private:
     using Complex = std::complex<double>;
-    static constexpr std::array<Complex, center + 1> taps_{{
+    static constexpr Taps hz48000{{
         {0.09475029361238192, -1.196151944176414},
         {0.09247481049233799, -0.1835491307736825},
         {0.08592314165631697, -0.1511781304107111},
@@ -56,7 +67,34 @@ private:
         {0.007468491148489557, -0.004102009831742002},
         {0.00271025295612905, -0.001625664210271}
     }};
+    static constexpr Taps hz44100{{
+        {0.1031275380601742, -1.179048786831663},
+        {0.1002033808652078, -0.1668106385415391},
+        {0.09182762298573226, -0.1354891248930865},
+        {0.07916189071046771, -0.09724741155079752},
+        {0.06384581835870132, -0.06304040944626201},
+        {0.04778471516067694, -0.03780597711287043},
+        {0.03266073957520643, -0.02126198375400638},
+        {0.01992133315840794, -0.01111166874356115},
+        {0.01016788723799896, -0.00522681862904833},
+        {0.003820504597492975, -0.002060115979087525},
+        {0.0001797382937974483, -0.0005819528815256476}
+    }};
+    static constexpr Taps hz32000{{
+        {0.1421346866427537, -1.112179716864082},
+        {0.1345526525586923, -0.1021037307458898},
+        {0.1137884669753054, -0.07690279082038291},
+        {0.0850294646308839, -0.04773556884310011},
+        {0.05488898941452792, -0.02415589554063895},
+        {0.0291515364821434, -0.00963125929698746},
+        {0.01127245488433098, -0.002640116044949607},
+        {0.001628584582463835, -9.704961456657943e-05},
+        {-0.001498116122575582, 0.0004143887730058348},
+        {-0.001211141845519736, 0.0002638824911681373},
+        {0.0001845304424547707, 4.886424971647641e-05}
+    }};
     std::vector<std::array<JocQmfSlot, center>> delayed_;
+    const Taps* taps_;
     std::array<std::array<Complex, 2 * center + 1>, 2> surround_low_{};
     std::size_t slot_index_{}, low_index_{};
 };

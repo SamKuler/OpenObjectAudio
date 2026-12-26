@@ -197,6 +197,9 @@ class WrapperTests(unittest.TestCase):
         fd_queries = ("mpegh_fd_bed_22_2_indexed", "mpegh_fd_earcon") if abi >= (1, 113) else ()
         for key in fd_queries:
             self.assertIs(report[key], features["mpegh_fd"])
+        phase_rates = ([32000, 44100, 48000] if abi >= (1, 116) else [48000]) if features["joc"] else []
+        if "joc_phase_rates" in report:
+            self.assertEqual(report["joc_phase_rates"], phase_rates)
         extensions = ("ac4_direct_dual_lfe", "mpegh_fd_oam_priority")
         if abi >= (1, 115):
             self.assertIs(report["ac4_direct_dual_lfe"], features["ac4_direct_lfe"])
@@ -215,6 +218,11 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 116):
+                self.assertEqual(reported.pop("joc_phase_rates", phase_rates), phase_rates)
+                report.pop("joc_phase_rates", None)
+            else:
+                self.assertEqual(reported["joc_phase_rates"], phase_rates)
             if abi < (1, 115):
                 # A newer client can load an older library. Legacy clients
                 # omit these keys and newer clients must report them disabled.
@@ -242,6 +250,8 @@ class WrapperTests(unittest.TestCase):
                     fields += ("truehd_binaural_input_rates",)
                 if abi >= (1, 115):
                     fields += extensions
+                if abi >= (1, 116):
+                    fields += ("joc_phase_rates",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):
@@ -7602,6 +7612,48 @@ class SceneTests(unittest.TestCase):
                     segment, = [r for r in rows if r["type"] == "segment"]
                     self.assertEqual(speakers, [s["name"] for s in segment["speakers"]])
                 self.assertEqual([p.tobytes() for p in planes], [p.tobytes() for p in wav_planes(out)])
+
+    def test_phase_scene_cursor_and_export_match_native_rendering(self):
+        self.require("decode", "joc", "oamd_render")
+        if fixture is None or self.library.abi < (1, 116):
+            self.skipTest("requires the full-rate JOC fixture and core ABI 1.116")
+        try:
+            self.library.io_abi
+        except FileNotFoundError:
+            self.skipTest("no file component installed")
+        # Raw E-AC-3 includes the complete filter response. Export precisely
+        # the codec-valid interval, including the audio delivered during drain.
+        layout = "7.1.4"
+        for downmix, fscod, rate in ((3, 1, 44100), (4, 2, 32000)):
+            with self.subTest(downmix=downmix, rate=rate):
+                source = self.work / f"phase-{rate}.ec3"
+                subprocess.run([fixture, "phase-scene", source, self.room, str(downmix), str(fscod)], check=True)
+                with self.library.decoder(intent="scene", native=True) as decoder:
+                    events = decoder.decode(ooa.read_chunks(source, 179))
+                    config = next(events)
+                    self.assertEqual((config.sample_rate, config.delay_samples, config.tail_samples), (rate, 1217, 2432))
+                    with self.library.renderer(layout, sample_rate=rate, epoch=config.epoch, profile="oamd") as renderer:
+                        blocks = []
+                        for frame in events:
+                            with frame:
+                                blocks.append(renderer.process(frame))
+                audible = [array.array("f") for _ in range(12)]
+                for block in blocks:
+                    first, end = block.codec_valid
+                    for dest, plane in zip(audible, block.planes):
+                        dest.extend(plane[first:end])
+                self.assertEqual(len(audible[0]), 4 * 1536)
+                self.assertEqual([i for i, p in enumerate(audible) if any(p)], [10, 11])
+                with self.library.open(source, layout=layout) as audio:
+                    self.assertEqual(audio.sample_rate, rate)
+                    self.assertEqual(audio.seek(sample=config.delay_samples), config.delay_samples)
+                    read = concatenate(iter(lambda: audio.read(317), None))
+                    self.assertEqual(read, [p[config.delay_samples:] for p in concatenate(blocks)])
+                out = self.work / f"valid-{rate}.wav"
+                info = self.library.render_file(source, out, layout=layout, start_sample=config.delay_samples,
+                                                frame_count=len(audible[0]))
+                self.assertEqual((info.sample_rate, info.frame_count), (rate, 4 * 1536))
+                self.assertEqual(wav_planes(out), audible)
 
     def test_native_binaural_rendering(self):
         available = self.library.capabilities()

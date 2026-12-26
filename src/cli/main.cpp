@@ -1148,6 +1148,12 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
             supported_truehd = render_profiles(api, i);
         }
     }
+    json::array joc_phase_rates;
+    if (features.at("joc").as_bool()) {
+        if (api.abi_minor >= 116 && supports(api, OOA_CAP_JOC, OOA_JOC_PHASE_RATES))
+            joc_phase_rates = {32000, 44100};
+        joc_phase_rates.emplace_back(48000);
+    }
     json::array rates, fourth_rates, speaker_rates, binaural_input_rates;
     for (const int rate : truehd_fourth_rates) {
         if (truehd_fourth_rate_supported(api, rate)) fourth_rates.emplace_back(rate);
@@ -1163,6 +1169,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     const bool scene_binaural = features.at("scene_binaural").as_bool();
     const bool matrix_timing = has_adm_matrix_timing(api) && features.at("adm_read").as_bool();
     object report = {{"type", "capabilities"},
+                     {"joc_phase_rates", std::move(joc_phase_rates)},
                      {"truehd_compatibility_rates", std::move(rates)},
                      {"truehd_fourth_rates", std::move(fourth_rates)},
                      {"truehd_speaker_rates", std::move(speaker_rates)},

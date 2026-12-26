@@ -110,7 +110,12 @@ int main(void) {
            api.abi_minor >= 101 && supports(&api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_AUTO) ? "true" : "false",
            api.abi_minor >= 101 && clone && supports(&api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_AUTO | OOA_SCENE_CLONEABLE)
                ? "true" : "false");
-    fputs(",\"truehd_fourth_rates\":[", stdout);
+    fputs(",\"joc_phase_rates\":[", stdout);
+    if (supported[OOA_CAP_JOC]) {
+        if (api.abi_minor >= 116 && supports(&api, OOA_CAP_JOC, OOA_JOC_PHASE_RATES)) fputs("32000,44100,", stdout);
+        fputs("48000", stdout);
+    }
+    fputs("],\"truehd_fourth_rates\":[", stdout);
     if (supported[OOA_CAP_TRUEHD_DECODE]) {
         fputs("48000", stdout);
         if (supports(&api, OOA_CAP_TRUEHD_DECODE, OOA_TRUEHD_FOURTH_96K)) fputs(",96000", stdout);

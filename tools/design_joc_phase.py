@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Reproduce ooa_phase_48k_v1 taps from extract_etsi_tables.py's tables.json.
+"""Reproduce the OOA JOC phase taps from extract_etsi_tables.py's tables.json.
 
 Numerical reference environment: NumPy 2.3.5 (BSD-3-Clause).
 """
@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 
-def coherent_responses(window):
+def coherent_responses(window, rate):
     """Average the four QMF impulse responses over all 64 input sample phases."""
     # TS 103 420 sections 7.2 / 7.3, dense modulation matrices.
     bands = np.arange(64) + 0.5
@@ -34,17 +34,17 @@ def coherent_responses(window):
             pcm = (basis @ synthesis[:, half:half + 64]).real * window[offset:offset + 64]
             start = 63 - phase + offset
             responses[:, start:start + 640] += pcm.reshape(4, 640) / 64
-    return np.fft.rfft(responses, n=48000, axis=1)[:, :1501]
+    return np.fft.rfft(responses, n=rate, axis=1)[:, :1501]
 
 
-def design(window):
-    unity, upper, low_real, low_imag = coherent_responses(window)
+def design(window, rate=48000):
+    unity, upper, low_real, low_imag = coherent_responses(window, rate)
     frequency = np.arange(1501)
     # 75.28 Hz transition measured on the ICLForge 7.1.4 known-stem fixture.
     theta = np.pi / 2 * np.sin(np.pi / 2 * np.minimum(frequency / 75.28, 1))
     target = unity * np.exp(-1j * theta) - upper
-    # A real and an imaginary coefficient per symmetric lag at 750 slots/s.
-    symmetric = np.cos(2 * np.pi / 750 * np.outer(frequency, np.arange(11)))
+    # The transition stays in Hz. Each symmetric lag is one 64-sample slot.
+    symmetric = np.cos(2 * np.pi / (rate / 64) * np.outer(frequency, np.arange(11)))
     symmetric[:, 1:] *= 2
     columns = np.column_stack([symmetric * low_real[:, None], symmetric * low_imag[:, None]])
     weights = np.linalg.lstsq(np.vstack([columns.real, columns.imag]),
@@ -55,8 +55,9 @@ def design(window):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tables", type=Path)
+    parser.add_argument("--rate", type=int, default=48000, choices=(32000, 44100, 48000))
     args = parser.parse_args()
-    taps = design(np.array(json.loads(args.tables.read_text())["prot64"], dtype=float))
+    taps = design(np.array(json.loads(args.tables.read_text())["prot64"], dtype=float), args.rate)
     print("# slot\treal\timag")
     for d in range(-10, 11):
         value = taps[abs(d)]
