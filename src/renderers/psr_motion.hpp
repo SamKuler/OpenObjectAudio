@@ -141,6 +141,7 @@ class Motion {
     const std::optional<PsrLayout> layout;
     Cache recent;
 #ifdef OOA_PSR_DISPATCH
+public:
     // A window holds a time slice of one or more paths side by side.
     // Match exact keys even after a seek, retry or a change of object order.
     struct Window {
@@ -148,6 +149,11 @@ class Motion {
         Entry* entries;
         std::int64_t begin{};
         unsigned frames{}, count{};
+
+        // Direct access is limited to the current, fully prefetched tracks.
+        const PsrExtentPower& at(unsigned track, std::int64_t sample) const noexcept {
+            return entries[track * frames + (sample - begin)].power;
+        }
 
         const PsrExtentPower* find(const Key& key, std::int64_t sample) const noexcept {
             const auto index = static_cast<std::uint64_t>(sample) - static_cast<std::uint64_t>(begin);
@@ -157,6 +163,8 @@ class Motion {
             return nullptr;
         }
     };
+
+private:
     struct Batch {
         // Amortize one worker hand-off over at least four sample pairs.
         static constexpr unsigned slice_size = 8;
@@ -507,9 +515,10 @@ public:
 #if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
     // Split time evenly across windows. Keeping all distinct paths together
     // means later objects can reuse an earlier path even in a long frame.
-    unsigned prefetch(unsigned tracks, std::int64_t begin, unsigned remaining, bool arc, PointSpread spread,
-                      PointRadius radial, const auto& angles_at) {
-        if (remaining < 2 * Batch::slice_size || !project_key(0, 0, arc, spread, radial).wide()) return 0;
+    // The next prefetch or get may reuse this storage.
+    const Window* prefetch(unsigned tracks, std::int64_t begin, unsigned remaining, bool arc, PointSpread spread,
+                           PointRadius radial, const auto& angles_at) {
+        if (remaining < 2 * Batch::slice_size || !project_key(0, 0, arc, spread, radial).wide()) return nullptr;
         const unsigned capacity = Batch::capacity / tracks;
         const auto windows = 1 + (remaining - 1) / capacity;
         const auto frames = 1 + (remaining - 1) / windows;
@@ -520,10 +529,11 @@ public:
                 return project_key(angles->first, angles->second, arc, spread, radial);
             };
             const auto first = key_at(0);
-            if (!first || collect(t, tracks, frames, *first, key_at) != frames) return 0;
+            if (!first || collect(t, tracks, frames, *first, key_at) != frames) return nullptr;
         }
+        const auto& path = batch->paths[batch->next];
         batch->integrate(layout, begin, frames, tracks);
-        return frames;
+        return &path;
     }
 #endif
 

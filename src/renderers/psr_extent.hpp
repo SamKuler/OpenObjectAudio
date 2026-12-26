@@ -549,12 +549,16 @@ struct ExtentScratch {
         // keeping all of the new tracks live as they restart.
         const auto score = [&](const History& h) { return dot(centre, h.centre); };
         auto best = std::ranges::max_element(histories, {}, score);
-        const bool seek = score(*best) < std::cos(cell_degrees * std::numbers::pi / 180);
-        if (seek) best = std::ranges::min_element(histories, {}, &History::used);
+        const double nearest = score(*best);
+        if (nearest < std::cos(cell_degrees * std::numbers::pi / 180))
+            best = std::ranges::min_element(histories, {}, &History::used);
+        // A quarter-cell turn can move many cap rays across face edges.
+        // Refresh the candidates while retaining the track's history slot.
+        const bool refresh = nearest < std::cos((cell_degrees / 4.) * std::numbers::pi / 180);
         const bool crossed = (best->centre.z < 0) != (centre.z < 0);
         best->used = ++clock;
         best->centre = centre;
-        return {best->hints.data(), seek, seek || crossed};
+        return {best->hints.data(), refresh, refresh || crossed};
     }
 };
 

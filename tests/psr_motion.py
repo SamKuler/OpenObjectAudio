@@ -136,6 +136,32 @@ def check_mix(lib, layout, case):
     return peak_error
 
 
+def check_rear_seam(lib):
+    """A shared window must preserve the sign used to project each rear azimuth."""
+    from ooa import scene as s
+
+    n = 64
+    scene = next(psr.synthetic_cycle("three-different", SimpleNamespace(frames=n, blocks=1), 0))
+    a, b, c = scene.updates
+    # These ramps start at -180 and +180 degrees. Set the first right gain
+    # near a binary32 midpoint so a swapped projection can change the PCM.
+    gain = 3.7658221625944668
+    a = replace(a, first=s.Endpoint((0., -1., 0.), gain), last=s.Endpoint((.05, -1., .08), gain))
+    b = replace(a, element_id=b.element_id, first=s.Endpoint((-0., -1., 0.), gain))
+    controls = s.PointControls(True, spreads=(s.PointSpread(0, n, 354, 288),))
+    elements = tuple(replace(e, point_controls=controls) for e in scene.elements)
+    silence, signal = array("f", [0]) * n, array("f", [1]) * n
+    mix = replace(scene, elements=elements, updates=(a, b, c), planes=(silence, signal, silence))
+    solo = replace(scene, elements=(elements[1],), signal_ids=elements[1].signal_ids, updates=(b,), planes=(signal,))
+
+    def render(frame):
+        with lib.renderer("7.1.4", sample_rate=psr.RATE, point_panner="psr-auto") as renderer:
+            return renderer.process(frame).planes
+
+    if render(mix) != render(solo):
+        raise ValueError("rear seam changed the audible track in a shared window")
+
+
 def check_retry(lib, case, frames, *, deferred=False):
     import ctypes as C
     import ooa
@@ -246,6 +272,7 @@ def verify(lib):
     errors = [check_mix(lib, layout, case) for layout in psr.CHANNELS
               for case in (*psr.MULTI, "controlled", "paused", "uneven", "stepped")]
     print(f"{len(errors)} independent stem comparisons, maximum absolute mix error {max(errors):.9g}")
+    check_rear_seam(lib)
     check_retry(lib, "four-interleaved", 257)
     # A partially collected short window must leave no stale powers
     # when the same frame is retried with four distinct trajectories.

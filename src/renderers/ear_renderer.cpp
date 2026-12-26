@@ -626,6 +626,10 @@ struct ObjectCalculator {
         PointSpread spread{};
         PointRadius radius{};
         std::optional<detail::AdmScreenEdges> reference{};
+#if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
+        const detail::psr::Motion::Window* window{};
+        unsigned track{};
+#endif
     };
 
     // OOA screen mapping is local to the authored rectangle. Positions
@@ -684,6 +688,15 @@ struct ObjectCalculator {
             std::fill(out.begin(), out.end(), 0.0f);
             return;
         }
+        const auto apply_psr = [&](const detail::PsrExtentPower& result) {
+            power.resize(targets.size());
+            for (std::size_t c = 0; c < targets.size(); ++c) power[c] = result.power[targets[c]];
+            if (!controls.excluded.empty()) redistribute(controls.excluded);
+            power_gains(state.gain / result.scale_radius, out);
+        };
+#if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
+        if (controls.window) return apply_psr(controls.window->at(controls.track, sample));
+#endif
         const auto angles = point_angles(state, controls, path);
         if (!angles) throw RenderError::undefined_physical_direction;
         const auto [az, el] = *angles;
@@ -695,11 +708,7 @@ struct ObjectCalculator {
         if (psr_motion) {
             const auto& result = psr_motion->get(az, el, controls.arc_cap, spread, radial, sample, span.end,
                 [&](std::int64_t at) { return point_angles(span.object, controls, at); });
-            power.resize(targets.size());
-            for (std::size_t c = 0; c < targets.size(); ++c) power[c] = result.power[targets[c]];
-            if (!controls.excluded.empty()) redistribute(controls.excluded);
-            power_gains(state.gain / result.scale_radius, out);
-            return;
+            return apply_psr(result);
         }
         // OOA radial rule: EAR distance-dependent width inside the unit
         // sphere, inverse-distance pressure outside. Average endpoint
@@ -1026,24 +1035,28 @@ struct ObjectCalculator {
 
     struct MotionTracks {
         std::span<const SceneElement> elements;
-        unsigned distinct{}, prefetched{};
+        unsigned distinct{};
         std::array<const MonoObject*, tracks> paths{};
+        std::array<unsigned, tracks> indices{};
+#if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
+        const detail::psr::Motion::Window* prefetched{};
+#endif
     };
 
 #if defined(OOA_PSR_DISPATCH) && !defined(OOA_PSR_MOTION_GRID)
     // Co-schedule paths only for a single common control interval.
     // Exclusions and smoothing are applied separately in render_tracks.
-    unsigned prefetch_tracks(const MotionTracks& group, const FrameInfo& info, unsigned offset) {
+    const detail::psr::Motion::Window* prefetch_tracks(const MotionTracks& group, const FrameInfo& info, unsigned offset) {
         const auto& first = group.elements.front();
         PointPanning controls;
         controls.arc_cap = first.point_controls->arc_cap;
         controls.spread = first.point_controls->spreads.front();
-        if (controls.spread.begin || controls.spread.end != info.sample_count) return 0;
+        if (controls.spread.begin || controls.spread.end != info.sample_count) return nullptr;
         if (const auto& geometry = first.point_geometry) {
             controls.reference = point_reference(*geometry);
             if (!geometry->radii.empty()) {
                 controls.radius = geometry->radii.front();
-                if (controls.radius.begin || controls.radius.end != info.sample_count) return 0;
+                if (controls.radius.begin || controls.radius.end != info.sample_count) return nullptr;
             }
         }
         return psr_motion->prefetch(group.distinct, info.start_sample + offset, info.sample_count - offset,
@@ -1058,8 +1071,13 @@ struct ObjectCalculator {
         const auto same_path = [](const ObjectMotion& a, const ObjectMotion& b) {
             const auto& x = std::get<PhysicalRamp>(a);
             const auto& y = std::get<PhysicalRamp>(b);
+            // At the rear seam atan2 distinguishes the signs of zero.
+            const auto bits = [](CartesianPosition p) {
+                return std::array{std::bit_cast<std::uint64_t>(p.x), std::bit_cast<std::uint64_t>(p.y),
+                                  std::bit_cast<std::uint64_t>(p.z)};
+            };
             return x.begin_sample == y.begin_sample && x.end_sample == y.end_sample &&
-                   same_position(x.first.position, y.first.position) && same_position(x.last.position, y.last.position);
+                   bits(x.first.position) == bits(y.first.position) && bits(x.last.position) == bits(y.last.position);
         };
         MotionTracks group;
         unsigned shared = 0;
@@ -1079,10 +1097,13 @@ struct ObjectCalculator {
             if ((ramp.end_sample <= info.start_sample || same_position(ramp.first.position, ramp.last.position)) &&
                 std::ranges::all_of(object.updates, fixed)) break;
             if (i && !same_grid(elements.front(), element)) break;
-            if (std::ranges::any_of(std::span(group.paths).first(group.distinct), [&](const MonoObject* other) {
+            const auto paths = std::span(group.paths).first(group.distinct);
+            const auto match = std::ranges::find_if(paths, [&](const MonoObject* other) {
                 return same_path(object.initial, other->initial) &&
                        std::ranges::equal(object.updates, other->updates, same_path);
-            })) {
+            });
+            group.indices[i] = static_cast<unsigned>(match - paths.begin());
+            if (match != paths.end()) {
                 if (group.distinct <= 2) shared = i + 1;
             } else group.paths[group.distinct++] = &object;
             group.elements = elements.first(i + 1);
@@ -1129,8 +1150,13 @@ struct ObjectCalculator {
             if (group.prefetched) {
                 // An undefined direction can stop prefetch. Complete
                 // the remaining paths in order without interleaving misses.
-                const auto frames = offset ? prefetch_tracks(group, out.info, offset) : group.prefetched;
-                end = frames ? offset + frames : out.info.sample_count;
+                const auto* window = offset ? prefetch_tracks(group, out.info, offset) : group.prefetched;
+                end = window ? offset + window->frames : out.info.sample_count;
+                for (unsigned i = 0; i < elements.size(); ++i) {
+                    auto& panning = batch[i].cursor.panning;
+                    panning.window = window;
+                    panning.track = group.indices[i];
+                }
             }
 #endif
             for (unsigned i = 0; i < elements.size(); ++i) {
