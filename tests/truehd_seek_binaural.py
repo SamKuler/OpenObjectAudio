@@ -113,6 +113,7 @@ class BinauralSeekTests(SeekCase):
                         expected = b''.join(EARS.pack(*row) for row in zip(
                             *((a + b)[255:255 + count] for a, b in zip(block.planes, tail.planes))))
                     options = ('--target', 'binaural', '--filters', name, '--head-poses', path, *rate_options)
+                    self.assertEqual(self.render(sweep, *options[1:]), expected)
                     self.check_ranges(sweep, expected, 2, [(0, count), (517, 300), (40, 1), (839, 1)],
                                       *options, '--interval', '200')
 
@@ -185,6 +186,9 @@ class BinauralSeekTests(SeekCase):
             moving, _ = self.invoke(data, '0 840', *mode, '--max-checkpoints', '1')
             self.assertNotEqual(moving, fixed)
             expected = audible(moving, runs, EARS.size)
+            self.assertEqual(self.render(movie, *mode[1:]), expected)
+            sliced = self.render(movie, *mode[1:], '--start-sample', '142', '--frames', '260')
+            self.assertEqual(sliced, expected[142 * EARS.size:402 * EARS.size])
             cuts = [(863, 1), (142, 12), (397, 10), (782, 32), (0, 864), (142, 12)]
             self.check_ranges(movie, expected, 2, cuts, *mode, '--interval', '40')
 
@@ -222,7 +226,7 @@ class BinauralSeekTests(SeekCase):
                     self.invoke(data, '0 1', '--target', 'binaural', '--head-poses', self.poses_file(tmp, poses),
                                 reject=True)
             broken = Path(tmp) / 'broken.txt'
-            for row in ('0 1 0 0', 'invalid 1 0 0 0', '9223372036854775808 1 0 0 0'):
+            for row in ('0 1 0 0', '0 1-0-0-0', 'invalid 1 0 0 0', '9223372036854775808 1 0 0 0'):
                 with self.subTest(row=row):
                     broken.write_text(f'0 1 0 0 0\n{row}\n', encoding='ascii')
                     self.invoke(data, '0 1', '--target', 'binaural', '--head-poses', str(broken), reject=True)
@@ -262,6 +266,7 @@ class BinauralSeekTests(SeekCase):
                 # The endpoint may include the encoder's seven padding samples.
                 data = timeline(last_extra=evolution(last, 16, duration=duration), second_duration=249)
                 movie = split_fragments(access_units(data), edits=edits)
+                self.assertEqual(self.render(movie, *options[1:]), expected)
                 self.check_ranges(movie, expected, 2, [(0, 171), (135, 36), (51, 12), (170, 1), (51, 12)],
                                   *options, '--interval', '40')
 

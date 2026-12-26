@@ -96,6 +96,7 @@ struct Options {
     std::optional<uint32_t> native_profile;
     bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
     uint32_t evolution_clock{};
+    std::string truehd_head_poses;
     ooa::dts::UhdTrackType uhd_type{ooa::dts::UhdTrackType::automatic};
     std::vector<std::string> complementary; // ADM audioObjectIDs chosen in complementary groups.
     uint32_t adm_xml{};
@@ -109,10 +110,11 @@ struct Options {
 void usage() {
     std::cout << "ooa capabilities [--library-path]\n"
                  "ooa render TrueHD.thd|INPUT.mkv|INPUT.mp4 [--stream N] (--target LAYOUT | --layout-file FILE.json) "
-                 "[--assume-au-offset] [--evolution-clock pcm|metadata-48k] --output FILE.wav [--overwrite]\n"
+                 "[--assume-au-offset] [--evolution-clock pcm|metadata-48k] [--head-poses FILE] --output FILE.wav [--overwrite]\n"
                  "TrueHD decode --base selects presentation 2, --scene exports presentation 3 signals.\n"
                  "--assume-au-offset treats omitted TrueHD outer offsets as zero for known encoders.\n"
                  "TrueHD binaural output is 48 kHz stereo. The renderer converts 96 kHz input automatically.\n"
+                 "--head-poses FILE supplies frame w x y z on the 48 kHz TrueHD clock before edits.\n"
                  "For this conversion, end.source_frames counts decoded 96 kHz frames including replays.\n"
                  "end.exported_samples counts 48 kHz frames written to WAVE including edit silence.\n"
                  "For TrueHD speakers or 96 kHz binaural input, --evolution-clock interprets outer offsets and\n"
@@ -423,6 +425,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("assume-au-offset", po::bool_switch(&o.assume_au_offset),
                             "allow omitted zero outer offset in TrueHD")(
             "evolution-clock", po::value<std::string>(), "TrueHD outer timing for known encoders")(
+            "head-poses", po::value(&o.truehd_head_poses), "TrueHD headphone trajectory before edits")(
             "target", po::value(&o.target), "target layout")(
             "layout-file", po::value(&o.layout_file), "custom JOC or TrueHD speaker layout in JSON")(
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
@@ -712,6 +715,8 @@ Options parse(int argc, char **argv) {
         throw po::error("--adapt-bed requires a speaker target");
     if (vars.count("binaural-filters") && (o.target != "binaural" || o.binaural_filters.empty()))
         throw po::error("--binaural-filters names a filter set for --target binaural");
+    if (vars.count("head-poses") && (o.target != "binaural" || o.truehd_head_poses.empty()))
+        throw po::error("--head-poses requires a trajectory file and --target binaural");
     if (vars.count("native-profile")) {
         if (o.base) throw po::error("--native-profile requires native OAMD rendering");
         const auto it = native_profiles.find(vars["native-profile"].as<std::string>());
@@ -1782,6 +1787,7 @@ void reject_dts_options(const DtsOptions &options) {
 void reject_truehd_timing(const Options &options) {
     if (options.assume_au_offset) throw po::error("--assume-au-offset applies to TrueHD rendering");
     if (options.evolution_clock) throw po::error("--evolution-clock requires TrueHD rendering");
+    if (!options.truehd_head_poses.empty()) throw po::error("--head-poses requires TrueHD binaural rendering");
 }
 int run_iamf(const Options &options) {
     reject_dts_options(options.dts);
@@ -2189,7 +2195,7 @@ int run_truehd(const ooa_api_v1& api, const Options& options, TruehdSource sourc
         config.required_flags = options.evolution_clock;
     }
     truehd_consume(api, {options.command, options.input, options.output, options.target, options.layout_file,
-                         options.stream, options.segment, options.overwrite, config}, source);
+                         options.truehd_head_poses, options.stream, options.segment, options.overwrite, config}, source);
     return 0;
 }
 int run_adm(const ooa_api_v1 &api, const Options &options) {

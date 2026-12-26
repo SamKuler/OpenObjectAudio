@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "truehd.hpp"
 #include "truehd_input.hpp"
+#include "truehd_poses.hpp"
 
 #include <boost/program_options/errors.hpp>
 #include <fstream>
@@ -85,24 +86,28 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     // inspect reports the coded track once and exports no samples.
     if (request.command == "inspect" || request.command == "tracks" || request.command == "programmes")
         input.skip_replays();
-    // MP4 edits that replay media restore copies of the reader. A copy
-    // taken before the reader exists is a fresh reader.
+    // The first MP4 packet can be a replay checkpoint. Defer its copy
+    // until the first header has established the clock for the poses.
     using Reader = std::unique_ptr<ooa_truehd_reader, decltype(api.truehd_destroy)>;
     Reader reader(nullptr, api.truehd_destroy);
     std::vector<Reader> saved;
+    std::optional<unsigned> first_checkpoint;
     ooa_truehd_config config{};
     const auto save = [&](unsigned id) {
+        if (!reader) {
+            first_checkpoint = id;
+            return;
+        }
         while (saved.size() <= id) saved.emplace_back(nullptr, api.truehd_destroy);
         ooa_truehd_reader* copy{};
-        if (reader) require(api.truehd_clone(reader.get(), 0, &copy), "truehd_clone");
+        require(api.truehd_clone(reader.get(), 0, &copy), "truehd_clone");
         saved[id].reset(copy);
     };
     // Slot 0 parks the reader that reached the furthest packet. It resumes once.
     const auto restore = [&](unsigned id) {
         ooa_truehd_reader* copy{};
         if (!id) copy = saved.at(0).release();
-        else if (saved.at(id)) require(api.truehd_clone(saved[id].get(), 0, &copy), "truehd_clone");
-        else require(api.truehd_create(&config, &copy), "truehd_create");
+        else require(api.truehd_clone(saved.at(id).get(), 0, &copy), "truehd_clone");
         reader.reset(copy);
     };
     auto bytes = input.next(save, restore);
@@ -132,7 +137,13 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         if (clock && !downsample)
             throw boost::program_options::error("--evolution-clock requires 96 kHz input for TrueHD binaural rendering");
         // An edit replay restores both the rate converter and the headphone filters.
-        if (input.replays()) config.required_flags |= OOA_TRUEHD_CLONEABLE;
+        if (input.replays())
+            config.required_flags |= request.head_poses.empty() ? OOA_TRUEHD_CLONEABLE : OOA_TRUEHD_CLONE_HEAD_POSES;
+        if (!request.head_poses.empty() &&
+            (api.abi_minor < 106 ||
+             api.written_size < offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose) ||
+             !api.truehd_add_head_pose || !supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONE_HEAD_POSES)))
+            throw std::runtime_error("TrueHD head poses require libooa ABI 1.106 with headphone support");
         if (downsample) {
             config.required_flags |= OOA_TRUEHD_BINAURAL_96K;
             if (!supports(api, OOA_CAP_TRUEHD_BINAURAL, config.required_flags))
@@ -161,11 +172,23 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     ooa_truehd_reader* handle{};
     require(api.truehd_create(&config, &handle), "truehd_create");
     reader.reset(handle);
+    const auto pose_origin = static_cast<std::int64_t>(header.unit.output_sample / (downsample ? 2 : 1));
+    std::uint64_t pose_rows{};
+    if (!request.head_poses.empty()) {
+        pose_rows = read_truehd_poses(request.head_poses.c_str(), [&](ooa_head_pose pose) {
+            if (pose.sample > INT64_MAX - pose_origin) throw std::out_of_range("TrueHD head pose beyond the sample clock");
+            pose.sample += pose_origin;
+            require(api.truehd_add_head_pose(reader.get(), &pose), "truehd_add_head_pose");
+        });
+        if (!pose_rows) throw std::invalid_argument("empty head pose file");
+    }
+    if (first_checkpoint) save(*first_checkpoint);
     std::unique_ptr<Outputs> outputs;
     std::ofstream sidecar;
     std::ostream* report = &std::cout;
     const auto stage = [&](const fs::path& path) {
         if (fs::exists(path) && (fs::equivalent(path, request.input) ||
+                               (!request.head_poses.empty() && fs::equivalent(path, request.head_poses)) ||
                                (!request.layout_file.empty() && fs::equivalent(path, request.layout_file))))
             throw std::runtime_error("output aliases input");
         return outputs->stage(path);
@@ -201,6 +224,11 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     if (config.layout == OOA_BINAURAL) {
         origin["virtual_layout"] = "7.1.4";
         origin["binaural_filters"] = config.binaural_filters ? config.binaural_filters : "oar-ambient";
+        if (pose_rows) {
+            origin["head_pose_rows"] = pose_rows;
+            origin["head_pose_origin"] = pose_origin;
+            origin["head_pose_rate"] = 48000;
+        }
     }
     emit(*report, std::move(origin));
     std::unique_ptr<WaveFile> wave;

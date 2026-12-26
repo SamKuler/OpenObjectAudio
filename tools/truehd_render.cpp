@@ -5,6 +5,7 @@
 #include "../src/cli/polar_layout.hpp"
 #endif
 #ifdef OOA_HAVE_SCENE_BINAURAL
+#include "../src/cli/truehd_poses.hpp"
 #include "../src/renderers/scene_binaural.hpp"
 #include "../src/renderers/truehd_bed.hpp"
 #endif
@@ -47,6 +48,7 @@ void usage(std::ostream& out) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
            "Headphones: --target binaural [--binaural-96k] [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
            "--binaural-96k accepts 48 or 96 kHz FBA. Headphone ranges count 48 kHz output frames.\n"
+           "--head-poses FILE: lines of 'frame w x y z', 48 kHz frames before container edits.\n"
 #endif
            "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1, ooa-polar-v1.\n"
            "Ranges count from frame zero. The full stream is decoded and checked. Output must be a new file.\n";
@@ -68,6 +70,7 @@ struct Options {
     OamdRenderConfig config;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::optional<std::string_view> filters;
+    const char* poses{};
 #endif
 };
 
@@ -103,6 +106,7 @@ bool parse(int argc, char** argv, Options& options) {
 #endif
 #ifdef OOA_HAVE_SCENE_BINAURAL
         else if (key == "--filters") options.filters = value;
+        else if (key == "--head-poses" && !options.poses) options.poses = argv[i];
 #endif
         else if (!options.range.parse(key, value)) return false;
     }
@@ -128,7 +132,7 @@ bool parse(int argc, char** argv, Options& options) {
         if (!options.range.binaural_96k && options.clock != TruehdEvolutionClock::unambiguous) return false;
         options.config.target = make_oamd_layout(OamdLayout::surround_7_1_4);
         if (!options.filters) options.filters = default_binaural_filter_set;
-    } else if (options.filters || options.range.binaural_96k) return false;
+    } else if (options.filters || options.range.binaural_96k || options.poses) return false;
 #endif
     if (options.config.target.empty()) return false;
     options.config.sample_rate = 48000;
@@ -150,14 +154,26 @@ enum class Output { speakers, binaural, binaural_96k };
 template<Output mode>
 struct Worker {
     std::unique_ptr<TruehdRenderer> renderer;
+    std::uint64_t source_origin{};
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::unique_ptr<SceneBinauralRenderer> ears;
     ooa::detail::TruehdBinauralBed bed;
 #endif
     auto push(std::span<const std::uint8_t> bytes) {
         // The default headphone mode requires a 48 kHz source.
-        if constexpr (mode == Output::binaural) return renderer->push(bytes);
-        else return renderer->push_native(bytes);
+        auto block = [&] {
+            if constexpr (mode == Output::binaural) return renderer->push(bytes);
+            else return renderer->push_native(bytes);
+        }();
+        if constexpr (mode != Output::speakers) {
+            // Put the already rendered bed on the trajectory's zero-based
+            // clock before decimation, including an odd first restart.
+            if (block.status == TruehdStatus::unit_ready) {
+                if (!block.byte_offset) source_origin = block.output_sample;
+                block.output_sample -= source_origin;
+            }
+        }
+        return block;
     }
     TruehdRenderResult finish() { return renderer->finish(); }
 };
@@ -166,6 +182,7 @@ template<Output mode>
 std::unique_ptr<Worker<mode>> copy_worker(const Worker<mode>& from) {
     auto to = std::make_unique<Worker<mode>>();
     to->renderer = from.renderer->clone(0);
+    to->source_origin = from.source_origin;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     if constexpr (mode != Output::speakers) {
         to->bed = from.bed;
@@ -184,12 +201,14 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     auto worker = std::make_unique<Worker<mode>>();
     worker->renderer = std::move(renderer);
 #ifdef OOA_HAVE_SCENE_BINAURAL
+    std::int64_t last_pose{};
     if constexpr (mode != Output::speakers) {
         SceneBinauralConfig config;
         config.rendered_bed = true;
         config.filters = *options.filters;
         // Replayed edits restore saved filter states.
         config.retain_bed_history = input.replays();
+        config.retain_head_poses = input.replays() && options.poses;
         auto setup = SceneBinauralRenderer::create(config);
         if (!setup.renderer) {
             std::cerr << (setup.error == RenderError::unknown_binaural_filters ?
@@ -197,6 +216,14 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
             return false;
         }
         worker->ears = std::move(setup.renderer);
+        if (options.poses) {
+            const auto count = cli::read_truehd_poses(options.poses, [&](const auto& p) {
+                if (worker->ears->add_head_pose(p.sample, {p.w, p.x, p.y, p.z}) != RenderError::none)
+                    throw std::invalid_argument("invalid TrueHD head pose");
+                last_pose = p.sample;
+            });
+            if (!count) throw std::invalid_argument("empty head pose file");
+        }
         channels = 2;
     } else
 #endif
@@ -239,6 +266,13 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     const auto consume = [&](const auto& block) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
         if constexpr (mode != Output::speakers) {
+            // The C reader and seek index express poses on the restart
+            // clock. The last keyframe must fit that clock too.
+            if (!sample_rate && options.poses) {
+                auto origin = static_cast<std::int64_t>(worker->source_origin);
+                if constexpr (mode == Output::binaural_96k) origin /= block.sample_rate / 48000;
+                if (last_pose > INT64_MAX - origin) throw std::out_of_range("TrueHD head pose beyond the sample clock");
+            }
             const auto result = worker->bed.process(*worker->ears, block, options.config.target);
             if (!result.audio) {
                 std::cerr << "Binaural rendering failed at byte " << input.timestamp().size() + block.byte_offset << '\n';

@@ -3,6 +3,7 @@
 #include "../src/cli/native_options.hpp"
 #include "../src/cli/truehd_raw.hpp"
 #include "../src/cli/truehd_container.hpp"
+#include "../src/cli/truehd_poses.hpp"
 #include "../src/cli/packet_seek_source.hpp"
 #ifdef OOA_HAVE_LAYOUT_FILE
 #include "../src/cli/polar_layout.hpp"
@@ -268,28 +269,12 @@ class Track {
             throw std::runtime_error("FBA random read failed");
     }
 
-    // The whole trajectory precedes the first AU, on the decoded frame clock.
-    void queue_poses(const char* path) {
-        std::ifstream lines(path);
-        if (!lines) throw std::runtime_error("cannot open head poses");
-        for (std::string line; std::getline(lines, line);) {
-            std::istringstream row(line);
-            ooa_head_pose pose{sizeof(pose)};
-            std::string frame, extra;
-            if (!(row >> frame)) continue;
-            pose.sample = number<std::int64_t>(frame);
-            if (!(row >> pose.w >> pose.x >> pose.y >> pose.z) || row >> extra)
-                throw std::invalid_argument("expected frame w x y z");
-            index_.add_head_pose(pose);
-        }
-        if (lines.bad()) throw std::runtime_error("head pose read failed");
-    }
-
 public:
     Track(const char* path, const Options& options)
         : input_(path, std::ios::binary), index_(open_index(options)) {
         if (!input_) throw std::runtime_error("cannot open input");
-        if (options.poses) queue_poses(options.poses);
+        if (options.poses)
+            cli::read_truehd_poses(options.poses, [&](const auto& pose) { index_.add_head_pose(pose); });
         if (options.stream || options.segment || TruehdContainer::recognizes(input_)) {
             TruehdContainer demux(path, options.stream, options.segment, options.binaural_96k);
             map_packets(demux);

@@ -241,7 +241,21 @@ ooa truehd seek --target binaural --binaural-96k --ranges ranges.tsv objects96.t
 
 源区间 $[a,b)$ 在 48 kHz 下原样保留，在 96 kHz 下投影为 $[\lceil a/2\rceil,\lceil b/2\rceil)$。电影空编辑用累计时刻在输出率下分别向上取整，再取端点差。即使相邻媒体段只选中一个被抽去的样本，空编辑仍保留对应时长。主命令仅在 96 kHz 转 48 kHz 的双耳模式下报告 `end.source_frames`，其中包含解码重放，`end.exported_samples` 统计实际交付的输出帧，含静音。外层有非零偏移或显式时长时，按编码来源选择 `--evolution-clock pcm` 或 `--evolution-clock metadata-48k`。
 
-`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具补偿双耳卷积的 255 帧延迟，96 kHz 输入再补偿低通的 40 帧前瞻。末尾排空滤波器。截取和姿态均使用 48 kHz 时钟。`ooa truehd render` 使用固定头位。ABI 1.106 的 C 读取器和 C++ 区间索引另接受[预排头部轨迹](../HOST_API.md#truehd-预排头部运动)，虚拟扬声器随头部转动保持在场景中的原位。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用现有场景后端完成。
+`--filters` 可选 `oar-ambient`（默认）、`oar-direct` 或 `oar-reverberant`。文件工具补偿双耳卷积的 255 帧延迟，96 kHz 输入再补偿低通的 40 帧前瞻。末尾排空滤波器。C++ 的 `TruehdRenderer` 交付扬声器 PCM，双耳处理由文件工具调用场景后端完成。
+
+#### 预排头部轨迹
+
+`ooa render`、`ooa truehd render` 和 `ooa truehd seek` 渲染 TrueHD 双耳时均接受 `--head-poses FILE`。省略时头朝正前方。例如让听者用一秒向左转 60°，虚拟扬声器保持在场景中的原位。
+
+```sh
+printf '0 1 0 0 0\n48000 0.866025403784 0 0 0.5\n' > poses.tsv
+ooa render objects96.thd --target binaural --head-poses poses.tsv -o turning.wav
+ooa truehd render --target binaural --binaural-96k --head-poses poses.tsv objects96.thd turning.f32le
+```
+
+轨迹每行以空白分隔 `frame w x y z`，空行跳过。两条渲染命令要求至少一个关键帧。`frame` 是有符号整数，按时间递增，同一帧号以最后一行为准。单位四元数的坐标、插值和 256 帧处理块的更新规则见[头部姿态](../rendering.md#头部姿态)。
+
+第 0 帧对应所选音轨或分段的首个 AU 起点。轨迹始终按 48 kHz 计，先作用于完整媒体，再做容器编辑和用户截取。被裁掉的音频仍参与滤波，重复片段恢复同一段转动，电影空编辑只交付静音。主命令将帧号加上[首个重启时钟](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=32)的 48 kHz 起点，交给 [C 读取器](../HOST_API.md#truehd-预排头部运动)。例如 96 kHz 输入的首个重启值为 65521 时，轨迹第 0 帧对应 32760。WAVE 配套 JSONL 的 `input` 行记录该起点 `head_pose_origin`、时钟 `head_pose_rate` 及非空行数 `head_pose_rows`。
 
 ### 事件与状态
 

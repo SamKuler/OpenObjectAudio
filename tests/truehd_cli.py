@@ -12,7 +12,7 @@ import unittest
 from cli_tests import matroska_tracks, mkv_audio, wav_payload, wave_with_fact
 from truehd_containers import (access_units, audible, clock, cut, edit_list, fourth_96k_cases,
                                matroska, mp4, segmented_track)
-from truehd_fragmented import covered_movie96, fragment, initialization
+from truehd_fragmented import COVERED_RUNS, covered_movie96, fragment, initialization
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
 from truehd_fourth import THREE, evolution, fourth, minor
@@ -295,6 +295,74 @@ class TruehdCliTests(RenderCase):
                     if code:
                         other = 'pcm' if factor == 2 else 'metadata-48k'
                         self.invoke('render', src, *opts, other, error=True)
+
+    @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
+    def test_head_poses_before_edits(self):
+        # A repeated frame replaces the preceding pose. Frame zero follows
+        # the first restart, even with a non-zero tfdt and an odd 96 kHz origin.
+        path = self.source('turn.tsv', b'0 1 0 0 0\n256 0 1 0 0\n256 0 0 0 1\n  \n1107 1 0 0 0\n')
+        final = self.source('final.tsv', b'0 1 0 0 0\n256 0 0 0 1\n1107 1 0 0 0\n')
+        poses = ('--head-poses', path)
+        args = ('--target', 'binaural', '--binaural-filters', 'oar-direct', '--overwrite', *poses)
+        for clock in (None, 'pcm', 'metadata-48k'):
+            if clock:
+                raw, movie = covered_movie96(clock)
+                spans = COVERED_RUNS['binaural']
+                rate = ('--binaural-96k',)
+                timing = ('--evolution-clock', clock)
+            else:
+                raw, rate, timing = self.raw, (), ()
+                spans = [(233, 342), 11, (0, 353), (233, 342)]
+                edits = edit_list((233, 109), (-1, 11), (0, 353), (233, 109))
+                movie = mp4((self.units, 48000, None, 582), elst=edits)
+            with self.subTest(clock=clock):
+                base = ('binaural', '--filters', 'oar-direct', *rate, *timing)
+                moving = self.render(raw, *base, *poses)
+                self.assertNotEqual(moving, self.render(raw, *base))
+                self.assertEqual(moving, self.render(raw, *base, '--head-poses', final))
+                expected = audible(moving, spans, 8)
+                self.assertEqual(self.render(movie, *base, *poses), expected)
+                rows = self.invoke('render', self.source('turn.mp4', movie), *args, *timing)
+                self.check_wave(rows, 2, expected)
+                self.assertEqual((rows[0]['head_pose_rows'], rows[0]['head_pose_rate'], rows[0]['head_pose_origin']),
+                                 (4, 48000, 65521 // 2 if clock else 65520))
+
+    @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
+    def test_head_poses_on_selected_track(self):
+        # Track zero has a different origin and no fourth presentation.
+        # The second track's leading discard applies after head tracking.
+        audio = mkv_audio(b'A_TRUEHD', channels=8)
+        blocks = [(1, 0, surround(), 0), (2, 0, self.units[:6], -2_000_000, 'ebml', 5),
+                  (2, 5, b''.join(self.units[6:]), 0)]
+        data = matroska_tracks([audio, audio], blocks)
+        source = self.source('tracks.mkv', data)
+        pose = self.source('turn.tsv', b'-120 1 0 0 0\n400 0 0 0 1\n')
+        args = ('--head-poses', pose)
+        expected = self.render(self.raw, 'binaural', *args)[96 * 8:]
+        self.assertEqual(self.render(data, 'binaural', '--stream', '1', *args), expected)
+        rows = self.invoke('render', source, '--target', 'binaural', '--stream', '1', *args)
+        self.assertEqual((rows[0]['stream'], rows[0]['head_pose_origin']), (1, 65520))
+        self.check_wave(rows, 2, expected)
+
+    @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
+    def test_head_pose_input_errors(self):
+        source = self.source('turn.thd', self.raw)
+        args = ('--target', 'binaural', '--overwrite', '--head-poses')
+        self.wav.write_bytes(b'previous wav')
+        self.sidecar.write_bytes(b'previous report')
+        raw = self.root / 'rejected.f32le'
+        for row in (b'', b'0 2 0 0 0', b'10 1 0 0 0\n9 1 0 0 0', b'0 1 0 0 0 extra', b'0 1-0-0-0',
+                    b'9223372036854775807 1 0 0 0'):
+            with self.subTest(row=row):
+                path = self.source('invalid.tsv', row)
+                self.invoke('render', source, *args, path, error=True)
+                result = subprocess.run([self.exe, '--target', 'binaural', '--head-poses', path, source, raw],
+                                        capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(raw.exists())
+        for path in (self.wav, self.sidecar):
+            path.write_bytes(b'0 1 0 0 0\n')
+            self.invoke('render', source, *args, path, error=True)
 
     @unittest.skipUnless('--binaural' in sys.argv, 'needs the scene binaural backend')
     def test_binaural_96k(self):
