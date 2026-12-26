@@ -173,10 +173,16 @@ struct VirtualHull {
         // adding folded and direct amplitudes.
         const T u = .5 * (positive(z - r) + minimum(l, z));
         const T v = z - u;
-        const T left_direct = l - u > epsilon ? l - u : T{};
-        const T right_direct = r - v > epsilon ? r - v : T{};
-        const T first = u > h * epsilon ? u / h : T{};
-        const T second = v > h * epsilon ? v / h : T{};
+        // The vector caller tests all four edge distances together.
+        // The scalar path applies the cutoffs even on the boundary.
+        const auto clip = [](T value, double cutoff) {
+            if constexpr (std::is_same_v<T, double>) return value > cutoff ? value : 0.;
+            else return value;
+        };
+        const T left_direct = clip(l - u, epsilon);
+        const T right_direct = clip(r - v, epsilon);
+        const T first = clip(u, h * epsilon) / h;
+        const T second = clip(v, h * epsilon) / h;
 #ifdef OOA_PSR_PAIRED
         // With the lanes occupied by different samples, address
         // the two direct speakers by index.

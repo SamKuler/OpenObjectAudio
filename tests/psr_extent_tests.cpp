@@ -291,6 +291,12 @@ void paired_folds(const auto& equator, const auto& hull) {
         };
         // Warm each arc, then move both lanes onto the polar face at
         // different times. The last pair straddles the equator.
+        // At the equator both virtual terms are zero. The virtual
+        // gains switch on at z=2h*epsilon. Near the rim the two direct
+        // gains each get half of the remaining horizontal amplitude.
+        compare(ray(0.), ray(0., .625));
+        compare(ray(-h * epsilon), ray(-3 * h * epsilon));
+        compare(ray(-1. + epsilon), ray(-1. + 3 * epsilon));
         compare(ray(-.25), ray(-.24));
         compare(ray(-.49), ray(-.5));
         compare(ray(-1.), ray(-1. - 2 * epsilon));

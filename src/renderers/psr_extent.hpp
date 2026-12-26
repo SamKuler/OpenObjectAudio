@@ -337,9 +337,15 @@ struct LaneSum : LaneAccumulator<T> {
             hint->first = index;
         }
         p.z = magnitude(p.z);
-        const auto side = p.z <= l + r + epsilon;
-        for (unsigned i = 1; i < lanes<T>; ++i)
-            if (side[i] != side[0]) return false;
+        // On a side the two splits give u, v, l-u and r-v at least
+        // half of min(l, r, z, l+r-z). The arc hit already tested l,r.
+        // At z=0 both virtual terms vanish exactly. Keep every other
+        // boundary in the scalar solver with its individual cutoffs.
+        const T gap = l + r - p.z;
+        const auto side = gap > interior;
+        if (side[0]) {
+            if (least(gap) <= interior || (least(p.z) <= interior && greatest(p.z) != 0.)) return false;
+        } else if (greatest(gap) >= -interior) return false;
         hint->second = hint->first;
         // Each arc fixes both the contributing speakers on its side
         // and the ordered list of diagonals on its polar sector.
