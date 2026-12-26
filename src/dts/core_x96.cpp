@@ -5,6 +5,8 @@
 
 #include <ooa_dts_vq.hpp>
 
+#include <algorithm>
+
 namespace ooa::dts {
 namespace {
 using namespace std::string_view_literals;
