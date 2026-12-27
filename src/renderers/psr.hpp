@@ -290,6 +290,10 @@ struct VirtualHull {
     }
 
 #ifdef OOA_PSR_QUAD
+    template<class T>
+    OOA_PSR_INLINE std::array<T, N> polar_basis(Ray<T> p) const noexcept
+        requires (N == equator7.size());
+
     OOA_PSR_INLINE Gains single_pole(Vector p, const Folds& folds, const Sector& sector) const noexcept
         requires (N == equator7.size());
 #endif
@@ -311,6 +315,8 @@ struct VirtualHull {
             const auto rear_pair = dot(p, pack(base[5], base[6]));
             cap = {left_pair[0], right_pair[0], dot(base[2], p), left_pair[1], right_pair[1],
                    rear_pair[0], rear_pair[1]};
+        } else if constexpr (strict && N == equator7.size()) {
+            cap = polar_basis(p);
         } else
 #endif
             for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
@@ -319,7 +325,21 @@ struct VirtualHull {
         };
         const auto apply = [&](const Diagonal& edge) { update(edge, positive(dot(edge.normal, p))); };
         if constexpr (strict) {
-            for (unsigned k = 0; k < selection.count; ++k) apply(selection.edges[k]);
+            for (unsigned k = 0; k < selection.count; ++k) {
+#ifdef OOA_PSR_QUAD
+                if constexpr (N == equator7.size() && !std::is_same_v<T, double>) {
+                    // The three normal components and seven corrections fill
+                    // five aligned pairs. Broadcast each coefficient to the
+                    // rays directly from the lane that holds it.
+                    const auto row = std::bit_cast<std::array<Pair, 5>>(selection.edges[k]);
+                    const Vector normal{row[0][0], row[0][1], row[1][0]};
+                    const T distance = positive(dot(normal, p));
+                    for (unsigned i = 0; i < N; ++i)
+                        cap[i] += distance * row[(i + 3) / 2][(i + 3) % 2];
+                } else
+#endif
+                    apply(selection.edges[k]);
+            }
         } else {
             for (const auto& edge : selection) apply(edge);
         }
@@ -390,6 +410,30 @@ struct PolarProjection7 {
 };
 
 alignas(std::bit_ceil(sizeof(PolarProjection7))) inline const PolarProjection7 polar7{virtual7.base, folds7};
+
+template<std::size_t N>
+template<class T>
+OOA_PSR_INLINE auto VirtualHull<N>::polar_basis(Ray<T> p) const noexcept
+    -> std::array<T, N> requires (N == equator7.size()) {
+    if (this != &virtual7) {
+        std::array<T, N> cap;
+        for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
+        return cap;
+    }
+    // Reuse the single-ray basis with one ray in each lane. The front,
+    // side and centre rows have zero y. Round x before adding z.
+    const auto project = [&](double x, double z) {
+        const T first = p.x * x;
+        return first + p.z * z;
+    };
+    const T front = project(polar7.base_x[0], polar7.base_z[0]);
+    const T sides = project(polar7.base_x[1], polar7.base_z[1]);
+    const auto rear = [&](unsigned i) {
+        const auto& row = polar7.base_back;
+        return dot(Vector{row.x[i], row.y[i], row.z[i]}, p);
+    };
+    return {front, front, project(polar7.centre_x, polar7.centre_z), sides, sides, rear(0), rear(1)};
+}
 
 template<std::size_t N>
 OOA_PSR_INLINE auto VirtualHull<N>::single_pole(Vector p, const Folds& folds, const Sector& sector) const noexcept

@@ -453,6 +453,35 @@ void polar_crossings() {
     }
 }
 
+void polar_lane_gains() {
+    using namespace ooa::detail::psr;
+    // Check the unnormalized amplitudes before integration can mask
+    // differences. Vary the fold to exercise each virtual speaker alone.
+    for (unsigned i = 0; i < virtual7.arcs.size(); ++i) {
+        const auto& arc = virtual7.arcs[i];
+        const auto a = equator7[arc.i], b = equator7[arc.j];
+        const auto ray = [&](double l, double z) -> Vector {
+            return {l * a.x + (1 - l) * b.x, l * a.y + (1 - l) * b.y, z};
+        };
+        const auto p = ray(.125, 1. + 2 * interior), q = ray(.875, 1.75);
+        const auto r = ray(.375, 3.125), t = ray(.625, 1.25);
+        VirtualHull<7>::Folds identity{};
+        for (unsigned k = 0; k < identity.size(); ++k) identity[k][k] = 1.;
+        for (const auto& folds : {identity, folds7}) {
+            const auto pair = virtual7.pole(pack(p, q), folds, virtual7.sectors[i]);
+            const auto quad = virtual7.pole(pack<Quad>(p, q, r, t), folds, virtual7.sectors[i]);
+            const std::array rays{p, q, r, t};
+            for (unsigned j = 0; j < rays.size(); ++j) {
+                const auto dense = virtual7.pole(rays[j], folds, virtual7.diagonals);
+                for (unsigned k = 0; k < dense.size(); ++k) {
+                    if ((j < 2 && pair[k][j] != dense[k]) || quad[k][j] != dense[k])
+                        throw std::runtime_error("polar projection changed a speaker amplitude");
+                }
+            }
+        }
+    }
+}
+
 void cap_candidate_interiors() {
     using namespace ooa::detail::psr;
     constexpr auto layout = PsrLayout::surround_7_1_4;
@@ -845,6 +874,7 @@ int main() {
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
 #ifdef OOA_PSR_QUAD
         polar_crossings();
+        polar_lane_gains();
         cap_candidate_interiors();
         cap_candidate_boundaries();
         cap_column_weights(std::nullopt);
