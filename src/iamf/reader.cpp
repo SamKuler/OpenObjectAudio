@@ -2,6 +2,7 @@
 #include "ooa/iamf_reader.hpp"
 
 #include "channel_layout.hpp"
+#include "oar_backend.hpp"
 #include "obu.hpp"
 #include "../iamf_curve.hpp"
 
@@ -48,6 +49,7 @@ std::pair<std::uint64_t, std::uint64_t> scale(std::uint64_t a, std::uint32_t b, 
 
 struct IamfReader::State {
     IamfReaderConfig config;
+    IamfPlayback playback;
     IAMF_DecoderHandle decoder{};
     bool configured{}, finished{}, failed{};
     std::vector<std::uint8_t> buffer;
@@ -84,7 +86,7 @@ struct IamfReader::State {
     std::optional<AudioTrim> unit_trim; // Set by the first selected substream in this unit.
     enum class TrimPhase { priming, audio, ended } trim_phase{TrimPhase::priming};
 
-    explicit State(IamfReaderConfig c) : config(c), next_sample(c.start_sample) { open(); }
+    State(IamfReaderConfig c, IamfPlayback p) : config(c), playback(p), next_sample(c.start_sample) { open(); }
     ~State() { close(); }
 
     void open() {
@@ -162,11 +164,13 @@ struct IamfReader::State {
         else if (channels > config.max_channels)
             observer_fail(IamfStage::element, IamfStatus::resource_limit, "too many element channels");
         for (const auto& e : elements) {
-            // The layer a scalable element gives (select()): its highest without a playback layout.
+            // Spatial headphone elements and untargeted reads use the highest layer.
             const auto d = std::ranges::find(descriptors.elements, e.id, &IamfElementDescriptor::id);
             if (d != descriptors.elements.end() && d->layers > 1 && e.loudspeaker_layout) {
                 const auto& layouts = d->layer_layouts;
-                if (!config.playback_sound_system && *e.loudspeaker_layout != layouts.back())
+                const bool highest = playback == IamfPlayback::headphones ? e.headphones_rendering_mode != 0
+                                                                         : !config.playback_sound_system;
+                if (highest && *e.loudspeaker_layout != layouts.back())
                     observer_fail(IamfStage::element, IamfStatus::unsupported,
                                   "libiamf reconstructs layout " + std::to_string(*e.loudspeaker_layout) +
                                       ", not the highest layer's layout " + std::to_string(layouts.back()),
@@ -492,17 +496,47 @@ struct IamfReader::State {
         if (IAMF_decoder_set_sampling_rate(decoder, rate) != IAMF_OK)
             return fail(IamfStage::codec, IamfStatus::unsupported, consumed,
                         "libiamf does not output " + std::to_string(rate) + " Hz", 0, e.id);
-        // libiamf chooses the scalable layer against the playback layout.
-        // The default 9.1.6 exceeds the channel coverage of every scalable
-        // layer, so selection falls back to the highest layer.
-        const bool scalable = std::ranges::any_of(p.sub_mixes, [&](const IamfSubMixDescriptor& sub) {
-            return std::ranges::any_of(sub.elements, [&](const IamfMixElement& m) {
-                const auto d = std::ranges::find(descriptors.elements, m.element_id, &IamfElementDescriptor::id);
-                return d->layers > 1;
-            });
-        });
-        if (scalable) {
-            const auto system = config.playback_sound_system.value_or(SOUND_SYSTEM_EXT_916);
+        if (const auto status = select_layers(p); status != IamfStatus::ok) return status;
+        for (const auto& e : descriptors.elements) {
+            substreams[e.id] = std::vector<std::uint64_t>(e.substreams.begin(), e.substreams.end());
+            stream_count += e.substreams.size();
+        }
+        return IamfStatus::ok;
+    }
+
+    IamfStatus select_layers(const IamfPresentationDescriptor& p) {
+        // IAMF §§3.7.1, 7.2. A single playback layout suffices unless two
+        // scalable elements need different headphone policies. In that case
+        // libiamf's headphone layout selects the layers independently.
+        const auto descriptor = [&](const IamfMixElement& mix) -> const IamfElementDescriptor& {
+            return *std::ranges::find(descriptors.elements, mix.element_id, &IamfElementDescriptor::id);
+        };
+        bool stereo = false, spatial = false;
+        for (const auto& sub : p.sub_mixes) {
+            for (const auto& mix : sub.elements) {
+                if (descriptor(mix).layers <= 1) continue;
+                if (mix.headphones_rendering_mode == 0) stereo = true;
+                else spatial = true;
+            }
+        }
+        if (playback == IamfPlayback::headphones && stereo && spatial) {
+            // libiamf uses one selected element's codec to initialise OBR.
+            for (const auto& sub : p.sub_mixes) {
+                for (const auto& mix : sub.elements) {
+                    const auto& d = descriptor(mix);
+                    const auto c = std::ranges::find(descriptors.codecs, d.codec_config_id, &IamfCodecDescriptor::id);
+                    if (auto error = binaural_limits(*c->sample_rate, c->samples_per_frame))
+                        return fail(IamfStage::element, IamfStatus::unsupported, consumed, error->message, 0, d.id);
+                }
+            }
+            quiet_backend_logs();
+            if (IAMF_decoder_output_layout_set_binaural(decoder) != IAMF_OK)
+                return fail(IamfStage::element, IamfStatus::unsupported, consumed, "libiamf cannot select headphone layers");
+        } else if (stereo || spatial) {
+            // 9.1.6 exceeds every scalable layout, selecting the highest layer.
+            const auto system = playback == IamfPlayback::headphones
+                                    ? (stereo ? SOUND_SYSTEM_A : SOUND_SYSTEM_EXT_916)
+                                    : config.playback_sound_system.value_or(SOUND_SYSTEM_EXT_916);
             if (system >= SOUND_SYSTEM_END)
                 return fail(IamfStage::obu, IamfStatus::unsupported, consumed,
                             "playback sound_system " + std::to_string(system) + " is not an IAMF sound system");
@@ -511,10 +545,6 @@ struct IamfReader::State {
                 return fail(IamfStage::obu, IamfStatus::unsupported, consumed,
                             "libiamf does not output sound_system " + std::to_string(system));
             output_channels = static_cast<std::uint32_t>(std::max(IAMF_layout_sound_system_channels_count(ss), 2));
-        }
-        for (const auto& e : descriptors.elements) {
-            substreams[e.id] = std::vector<std::uint64_t>(e.substreams.begin(), e.substreams.end());
-            stream_count += e.substreams.size();
         }
         return IamfStatus::ok;
     }
@@ -738,7 +768,8 @@ struct IamfReader::State {
     }
 };
 
-IamfReader::IamfReader(IamfReaderConfig config) : state_(std::make_unique<State>(config)) {}
+IamfReader::IamfReader(IamfReaderConfig config) : IamfReader(config, IamfPlayback::speakers) {}
+IamfReader::IamfReader(IamfReaderConfig config, IamfPlayback playback) : state_(std::make_unique<State>(config, playback)) {}
 IamfReader::~IamfReader() = default;
 
 IamfStatus IamfReader::push(std::span<const std::uint8_t> bytes) {
@@ -797,13 +828,16 @@ std::optional<IamfFrame> IamfReader::pop() {
 }
 
 void IamfReader::reset() {
-    auto config = state_->config;
-    state_.reset();
-    state_ = std::make_unique<State>(config);
+    state_ = std::make_unique<State>(state_->config, state_->playback);
 }
 
 std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uint8_t> bytes, const IamfReaderConfig& config) {
-    IamfReader reader(config);
+    return iamf_presentation_support(bytes, config, IamfPlayback::speakers);
+}
+
+std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uint8_t> bytes, const IamfReaderConfig& config,
+                                                        IamfPlayback playback) {
+    IamfReader reader(config, playback);
     const auto going = [](IamfStatus s) { return s == IamfStatus::ok || s == IamfStatus::need_input; };
     // In pieces, so that the reader refuses a malformed stream before buffering the rest.
     const auto feed = [&](std::span<const std::uint8_t> part) {

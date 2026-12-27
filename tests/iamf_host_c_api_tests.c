@@ -411,6 +411,12 @@ static void test_scalable_layers(void) {
     bad.playback_sound_system_known = 2;
     ooa_iamf_reader* reader = NULL;
     CHECK(api.iamf_reader_create(&bad, &reader) == OOA_INVALID_ARGUMENT && !reader);
+    bad.playback_sound_system_known = 1;
+    bad.playback_sound_system = UINT32_MAX;
+    CHECK(api.iamf_reader_create(&bad, &reader) == OOA_OK);
+    uint32_t consumed = 0;
+    CHECK(api.iamf_reader_push(reader, source.data, (uint32_t)source.size, &consumed) == OOA_UNSUPPORTED);
+    api.iamf_reader_destroy(reader);
     free(source.data);
 }
 

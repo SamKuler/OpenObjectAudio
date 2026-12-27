@@ -143,6 +143,11 @@ struct IamfReaderConfig {
     std::uint32_t max_buffered_bytes{2u << 20}; // One maximal OBU.
 };
 
+// On headphones, each scalable channel element selects its own layer:
+// stereo playback for headphones_rendering_mode 0, highest layer for 1/2.
+// playback_sound_system applies only to speakers.
+enum class IamfPlayback : std::uint8_t { speakers, headphones };
+
 // The descriptor OBUs of an IA sequence as written, whatever their codecs:
 // what a stream offers before anything is decoded.
 struct IamfCodecDescriptor {
@@ -233,6 +238,9 @@ struct IamfDescriptors {
 // invalid. Scene binding and OAR input support are separate from decoding.
 [[nodiscard]] OOA_CPP_PUBLIC std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uint8_t> bytes,
                                                                                     const IamfReaderConfig& config = {});
+[[nodiscard]] OOA_CPP_PUBLIC std::optional<IamfDiagnostic> iamf_presentation_support(std::span<const std::uint8_t> bytes,
+                                                                                    const IamfReaderConfig& config,
+                                                                                    IamfPlayback playback);
 
 // Serial worker. push() buffers bytes and decodes every complete temporal unit;
 // pop() returns them in order. reset() discards all state; the next push starts
@@ -240,6 +248,7 @@ struct IamfDescriptors {
 class IamfReader final {
 public:
     OOA_CPP_PUBLIC explicit IamfReader(IamfReaderConfig config = {});
+    OOA_CPP_PUBLIC IamfReader(IamfReaderConfig config, IamfPlayback playback);
     OOA_CPP_PUBLIC ~IamfReader();
     IamfReader(const IamfReader&) = delete;
     IamfReader& operator=(const IamfReader&) = delete;

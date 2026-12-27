@@ -512,6 +512,119 @@ void test_rates_render() {
     }
 }
 
+// Two stereo/5.1 elements. A presentation can carry one or both, with
+// different headphone policies even for the same element ID.
+Bytes headphone_layers(unsigned block = frame) {
+    auto bytes = ia_sequence_header();
+    append(bytes, lpcm_codec_config(1, block));
+    for (unsigned i : {0u, 1u}) {
+        const auto s = i * 4;
+        append(bytes, layered_channel_element(10 + i, 1, {s, s + 1, s + 2, s + 3},
+                                             {{1, 1, 1, 0x30, 3 * 256}, {2, 3, 1}},
+                                             ScalableParameters{50 + i, 48000, block, 0, 0, 52 + i}));
+    }
+    MixElement direct{10, 30, -6 * 256}, locked{11, 31}, world{10, 32};
+    locked.headphones_rendering_mode = 2;
+    world.headphones_rendering_mode = 1;
+    append(bytes, mix_presentation_obu(100, 48000, {direct}, 40, {}, {0, 1}));
+    append(bytes, mix_presentation_obu(200, 48000, {locked, direct}, 41, {}, {0, 1}));
+    append(bytes, mix_presentation_obu(300, 48000, {locked}, 42, {}, {0, 1}));
+    append(bytes, mix_presentation_obu(400, 48000, {world}, 43, {}, {0, 1}));
+    for (unsigned u = 0; u < 3; ++u) {
+        append(bytes, obu(temporal_delimiter, {}));
+        for (unsigned i : {0u, 1u}) append(bytes, demixing_block(50 + i, 0));
+        for (unsigned i : {0u, 1u}) {
+            std::vector<std::int16_t> stereo(2 * block), fronts(2 * block), zero(block);
+            for (unsigned n = 0; n < block; ++n)
+                for (unsigned c : {0u, 1u}) {
+                    const auto t = u * block + n;
+                    stereo[2 * n + c] = tone(4 * i + c, t) / 4;
+                    fronts[2 * n + c] = tone(4 * i + c + 2, t) / 4;
+                }
+            append(bytes, lpcm_frame(4 * i, stereo));
+            append(bytes, lpcm_frame(4 * i + 1, fronts));
+            append(bytes, lpcm_frame(4 * i + 2, zero));
+            append(bytes, lpcm_frame(4 * i + 3, zero));
+        }
+    }
+    return bytes;
+}
+
+void test_headphone_layer_selection() {
+    const auto bytes = headphone_layers();
+    const IamfReaderConfig limited{.mix_presentation_id = 100, .max_channels = 2};
+    const auto full = iamf_presentation_support(bytes, limited);
+    CHECK(full && full->status == IamfStatus::resource_limit);
+    CHECK(!iamf_presentation_support(bytes, limited, IamfPlayback::headphones));
+    // Mixed policies select the backend's binaural layout, which needs
+    // complete OBR blocks even though the reader exposes pre-render PCM.
+    const auto small = iamf_presentation_support(headphone_layers(16), {.mix_presentation_id = 200},
+                                                 IamfPlayback::headphones);
+    CHECK(small && small->status == IamfStatus::unsupported);
+
+    auto play = [&](unsigned id) {
+        IamfReader reader({.mix_presentation_id = id, .epoch = 9, .start_sample = -17}, IamfPlayback::headphones);
+        CHECK(reader.push(bytes) == IamfStatus::ok);
+        reader.reset();
+        for (auto rest = std::span(bytes); !rest.empty();) {
+            const auto part = rest.first(std::min<std::size_t>(337, rest.size()));
+            const auto status = reader.push(part);
+            CHECK(status == IamfStatus::ok || status == IamfStatus::need_input);
+            rest = rest.subspan(part.size());
+        }
+        CHECK(reader.finish() == IamfStatus::ok && reader.mix_presentation_id() == id);
+        const auto& elements = reader.elements();
+        CHECK(elements.size() == (id == 200 ? 2u : 1u));
+        CHECK(elements.front().id == (id == 300 ? 11u : 10u));
+        CHECK(elements.back().id == (id == 200 || id == 300 ? 11u : 10u));
+        OarDiagnostic d;
+        auto ears = OarRenderer::create({OarTarget::binaural, 48000, frame}, elements, d, "oar-direct");
+        CHECK(ears && !ears->delay_samples() && ears->tail_samples() == (id == 100 ? 0u : 255u));
+        std::vector<IamfFrame> frames;
+        while (auto f = reader.pop()) {
+            CHECK(f->unit == frames.size() && f->info.epoch == 9 && f->scene);
+            CHECK(f->info.start_sample == std::int64_t(frame * f->unit) - 17);
+            for (const auto& e : f->elements) {
+                const bool direct = e.element_id == 10 && id != 400;
+                CHECK(e.planes.size() == (direct ? 2u : 6u));
+                const unsigned signal = 4 * (e.element_id - 10);
+                for (unsigned c : {0u, 1u}) {
+                    for (unsigned n = 0; n < frame; ++n) {
+                        const auto t = std::int64_t(frame * f->unit + n);
+                        const double base = (tone(signal + c, t) / 4) / 32768.0;
+                        const double front = (tone(signal + c + 2, t) / 4) / 32768.0;
+                        CHECK(e.planes[c].samples[n] == (direct ? base : front));
+                        if (!direct) {
+                            const double surround = (base * std::pow(10.0, 3.0 / 20) - front) / 0.707;
+                            CHECK(std::abs(e.planes[c + 4].samples[n] - surround) < 1e-6);
+                        }
+                    }
+                }
+            }
+            frames.push_back(std::move(*f));
+        }
+        CHECK(frames.size() == 3);
+        auto out = render_all(*ears, frames);
+        std::vector<std::vector<float>> tail;
+        CHECK(ears->drain(tail) == OarStatus::ok);
+        for (unsigned c : {0u, 1u}) out[c].insert(out[c].end(), tail[c].begin(), tail[c].end());
+        return out;
+    };
+    const auto stereo = play(100), mix = play(200), locked = play(300), world = play(400);
+    for (unsigned c : {0u, 1u}) {
+        CHECK(stereo[c].size() == 3 * frame && mix[c].size() == 3 * frame + 255);
+        for (const auto* filtered : {&locked[c], &world[c]}) {
+            CHECK(filtered->size() == mix[c].size());
+            CHECK(std::any_of(filtered->begin() + 3 * frame, filtered->end(), [](float x) { return std::abs(x) > 1e-5; }));
+        }
+        for (unsigned n = 0; n < mix[c].size(); ++n) {
+            const double base = n < 3 * frame ? (tone(c, n) / 4) / 32768.0 * std::pow(10.0, -6.0 / 20) : 0;
+            if (n < 3 * frame) CHECK(std::abs(stereo[c][n] - base) < 1e-6);
+            CHECK(std::abs(mix[c][n] - locked[c][n] - base) < 2e-6);
+        }
+    }
+}
+
 // IAMF layout 9 carries left and right ear signals. A zero-order scene
 // carries a single omnidirectional signal for both ears (OAR §4.2.2).
 void test_binaural_passthrough() {
@@ -1204,6 +1317,7 @@ void test_named_beds_route_with_gains() {
 
 int main() {
     try {
+        test_headphone_layer_selection();
         test_binaural_passthrough();
         test_stream_to_loudspeakers_and_ears();
         test_zero_ids_render();

@@ -3,12 +3,11 @@
 
 #include "binaural_mix.hpp"
 #include "channel_layout.hpp"
+#include "oar_backend.hpp"
 #include "obu.hpp"
 #include "../iamf_curve.hpp"
 #include "../renderers/head_trajectory.hpp"
 
-#include <absl/base/log_severity.h>
-#include <absl/log/globals.h>
 #include <internal/obr/common/constants.h>
 
 #include <algorithm>
@@ -17,7 +16,6 @@
 #include <deque>
 #include <limits>
 #include <map>
-#include <mutex>
 #include <set>
 #include <string>
 
@@ -91,19 +89,6 @@ animation_type_t animation(IamfAnimation value) {
     return value == IamfAnimation::linear ? ck_animation_type_linear : ck_animation_type_step;
 }
 
-// liboar's binaural renderer: the rate of its filters, their length per
-// profile, and the block lengths it accepts.
-constexpr std::uint32_t binaural_rate = 48000, binaural_min_block = 32, binaural_max_block = 16384;
-
-std::optional<OarDiagnostic> binaural_limits(std::uint32_t rate, std::uint32_t samples) {
-    // liboar's binaural renderer aborts the process on other block lengths.
-    if (samples < binaural_min_block || samples > binaural_max_block)
-        return OarDiagnostic{OarStatus::invalid_argument, {}, 0, "binaural rendering takes blocks of 32 to 16384 samples"};
-    if (rate != binaural_rate)
-        return OarDiagnostic{OarStatus::unsupported, {}, 0, "binaural rendering takes 48 kHz, the rate of its filters"};
-    return {};
-}
-
 bool uses_filter(const IamfElementInfo& e) {
     if (e.type == IamfElementType::scene_based) return e.channels != 1; // OAR §4.2.2 passes order zero to both ears.
     if (e.type == IamfElementType::channel_based)
@@ -115,14 +100,6 @@ std::uint32_t filter_length(std::uint32_t profile) {
     for (const auto& set : binaural_filter_sets())
         if (set.iamf_profile == profile) return set.length;
     return 8192;
-}
-
-// liboar's binaural renderer logs every element it adds through Abseil at
-// INFO level; the host's stderr is not the place for that. Warnings and errors
-// still reach it.
-void quiet_backend_logs() {
-    static std::once_flag once;
-    std::call_once(once, [] { absl::SetMinLogLevel(absl::LogSeverityAtLeast::kWarning); });
 }
 
 // A polar position at interpolation factor a: azimuth and elevation along the
@@ -552,7 +529,7 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
 std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config,
                                                  std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic,
                                                  std::string_view binaural_filters) {
-    quiet_backend_logs();
+    iamf_detail::quiet_backend_logs();
     auto state = std::make_unique<State>();
     state->config = config;
     state->elements.assign(elements.begin(), elements.end());
@@ -568,7 +545,7 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
         return refuse(OarStatus::invalid_argument, "block length, sample rate and elements are required");
     const bool binaural = config.target == OarTarget::binaural;
     if (binaural) {
-        if (auto error = binaural_limits(config.sample_rate, config.block_samples)) {
+        if (auto error = iamf_detail::binaural_limits(config.sample_rate, config.block_samples)) {
             diagnostic = std::move(*error);
             return nullptr;
         }

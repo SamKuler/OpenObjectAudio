@@ -2658,7 +2658,11 @@ class IamfFileTests(unittest.TestCase):
         subprocess.run([fixture, "iamf-scalable", layers], check=True)
         source, output = self.work / "layers-chain.iamf", self.work / "layers.wav"
         source.write_bytes(bed.read_bytes() + layers.read_bytes() + bed.read_bytes())
-        for target, layout, channels in (("2.0", 1, 2), ("3.1.2", 8, 6), ("5.1.2", 3, 8), ("7.1.4", 7, 12)):
+        # Substream 0 carries the authored stereo pair before the output gain
+        # used when reconstructing higher layers. Headphone mode 0 uses it too.
+        base = b"".join(obu[-480 * 6:] for obu in self.raw_obus(layers.read_bytes()) if obu[0] >> 3 == 6)
+        for target, layout, channels in (("2.0", 1, 2), ("binaural", 1, 2), ("3.1.2", 8, 6),
+                                         ("5.1.2", 3, 8), ("7.1.4", 7, 12)):
             with self.subTest(target=target):
                 self.run_cli("render", source, "--target", target, "--presentation", 100, "-o", output, "--overwrite")
                 rows = self.rows(output)
@@ -2670,6 +2674,10 @@ class IamfFileTests(unittest.TestCase):
                 for c, samples in enumerate(planes):
                     self.assertEqual(len(samples), 5760)
                     self.assertEqual(samples[:1440], samples[4320:])
+                    if layout == 1:
+                        expected = tuple(int.from_bytes(base[i:i + 3], "little", signed=True) / 2**23
+                                         for i in range(c * 3, len(base), 6))
+                        self.assertEqual(samples[1440:4320], expected)
                     if layout == 7:
                         # The upper layer reconstructs all 12 original signals
                         # from the transmitted 24-bit channel groups.

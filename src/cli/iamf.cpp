@@ -22,7 +22,7 @@ using namespace ooa;
 
 namespace {
 // IAMF section 3.7.6. Select the scalable input layer for the actual
-// playback system. Binaural starts with the highest available layer.
+// playback system. Headphones use each element's rendering mode.
 struct Target {
     OarTarget output;
     std::optional<std::uint32_t> sound_system;
@@ -1052,8 +1052,10 @@ void iamf_consume(const IamfRequest &request) {
             select(id, next, inspect);
             emit_catalogue(*report, next);
         }
+        const auto *target = inspect ? nullptr : &targets.at(request.target);
         reader.emplace(IamfReaderConfig{.mix_presentation_id = id, .epoch = 1, .start_sample = next_sample,
-                                        .playback_sound_system = inspect ? std::nullopt : targets.at(request.target).sound_system});
+                                        .playback_sound_system = target ? target->sound_system : std::nullopt},
+                       target && target->output == OarTarget::binaural ? IamfPlayback::headphones : IamfPlayback::speakers);
         configured = false;
         for (;;) {
             const auto chunk = source.read();
