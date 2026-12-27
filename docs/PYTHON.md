@@ -289,6 +289,7 @@ def play_segments(library, init, segments, write_pcm):
 | `direct_dual_lfe=True` | 1.115 | `ac4_direct_dual_lfe` | 追加到直接对象、`direct_lfe=True`、`bind_oamd=True` 和 `bind_slots=True`。读取同床两路低频 |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
+| `library.can_decode_ac4_oamd_warp()` | 1.123 | `ac4_oamd_warp` | 关闭 trim 的动态对象[前后坐标变换](formats/ac4-oamd.md#前后坐标变换)。绑定选项保持不变 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
 | `allow_distributed_beds=True, bind_slots=True` | 1.112 | `ac4_distributed_beds` | 直接对象或 A-JOC 的[分布床](formats/ac4-oamd.md#分布床) |
 | `bind_width=True` 配合绑定对象 | 1.90 | `ac4_oamd_width` | [对象宽度](formats/ac4-scene.md#对象宽度)，同时开启发散和分区 |
@@ -529,6 +530,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 ABI 1.121 的 `library.can_decode_mpegh_spread_priority()` 对应 `capability_report()["mpegh_fd_spread_priority"]`。使用 `objects=True, spread=True` 读取带动态优先级的三轴绝对更新。所有对象保留各自的轨迹、扩散与增益。
 
 ABI 1.122 的 `library.can_decode_mpegh_fixed_spread_refresh()` 对应 `mpegh_fd_fixed_spread_refresh`。开启 `objects=True, spread=True` 后，[固定扩散的绝对更新](formats/mpegh-main.md#固定扩散的绝对更新)仅归零选中对象的宽度。
+
+ABI 1.123 起，`library.can_decode_mpegh_oam_at_end()` 与 `library.can_decode_mpegh_hoa_at_end()` 分别报告[末片时钟](formats/mpegh-main.md#跨-au-元数据时钟)支持。对使用该时序的来源，可在 `library.mpegh_reader(objects=True, metadata_at_end=True)` 或 `library.mpegh_reader(hoa=True, metadata_at_end=True)` 中启用。未收齐分段时 `finish()` 报 `OOA_TRUNCATED`。HOA 仅限固定环境信号。
 
 ABI 1.118 的 `library.can_decode_mpegh_group_spread()` 对应 `library.capability_report()["mpegh_fd_group_spread"]`。具备这项能力时，`objects=True, spread=True` 自动接收同一场景内采用不同扩散模式的对象组。较早的扩散读取器要求各组使用同一模式。
 
@@ -902,7 +905,7 @@ if library.can_decode_dts_native_exss_mix():
 
 #### ExSS 异频混音
 
-ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。ABI 1.50 通过同一开关增加 44.1 与 88.2 kHz 的组合。ABI 1.94 支持同一时钟族内多路同时转换，例如 12、48 和 192 kHz。下例检查支持扩展组合所需的版本与能力。各路 AU 时长须一致，输出采样率取最低活动逻辑 ID 对应资产的采样率。重采样先于动态范围压缩和声道路由。持续同频的节目即时交付。若[分段切换补充资产](formats/dts.md#分段切换补充资产)引入异频转换，读取器会保留一组输入到排空。恢复同频时，本组 FIR 前瞻归零。
+ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。ABI 1.50 通过同一开关增加 44.1 与 88.2 kHz 的组合。ABI 1.94 支持同一时钟族内多路同时转换，例如 12、48 和 192 kHz。下例检查支持扩展组合所需的版本与能力。各路 AU 时长须一致，输出采样率取最低活动逻辑 ID 对应资产的采样率。重采样先于动态范围压缩和声道路由。持续同频的节目即时交付。若[分段切换混音资产](formats/dts.md#分段切换混音资产)引入异频转换，读取器会保留一组输入到排空。恢复同频时，本组 FIR 前瞻归零。
 
 ```python
 if library.abi >= (1, 94) and library.can_decode_dts_exss_mix_resample():
