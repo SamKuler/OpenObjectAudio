@@ -104,11 +104,17 @@ struct AdmSerialReceiver::Impl {
 
     // Frames delivered.
     std::optional<std::int64_t> pcm_end;
+    struct FrameFormat {
+        std::int64_t start;
+        std::uint32_t samples, chunk_count;
+        AdmSerialTimeReference reference;
+        bool operator==(const FrameFormat&) const = default;
+    };
     struct Last {
         std::optional<std::string> flow;
         std::uint64_t counter;
-        std::optional<std::uint32_t> chunk;
-        bool final;
+        std::optional<std::uint32_t> pending_chunk; // Last static chunk until the frame closes.
+        FrameFormat format;
         std::int64_t timestamp;
         Wide offset; // Recording sample minus S-ADM frame start.
     };
@@ -206,7 +212,7 @@ struct AdmSerialReceiver::Impl {
         const bool same_flow = last && last->flow == h.flow_id;
         const bool new_frame = !same_flow || h.counter > last->counter;
         const bool divided = h.type == AdmSerialFrameType::divided;
-        const bool next_chunk = same_flow && h.counter == last->counter && divided && !last->final;
+        const bool next_chunk = same_flow && h.counter == last->counter && divided && last->pending_chunk;
         // The frame clock advances through missing documents, even across
         // several wire wraps and changes of measured rate. All chunks of
         // one frame keep the wrap chosen for its first accepted chunk.
@@ -254,11 +260,17 @@ struct AdmSerialReceiver::Impl {
         }
         d.pcm_start = pcm.convert_to<std::int64_t>();
         const bool final = !divided || *h.chunk == h.chunk_count;
+        const FrameFormat format{d.frame_start, d.frame_samples, h.chunk_count, h.time_reference};
 
         if (same_flow) {
             if (next_chunk) {
-                if (*h.chunk <= *last->chunk) return drop(AdmSerialDropReason::repeated);
+                if (*h.chunk <= *last->pending_chunk) return drop(AdmSerialDropReason::repeated);
                 if (last->timestamp != d.timestamp) return drop(AdmSerialDropReason::timestamp);
+                // Validate the shared interval before committing the final chunk's PCM end.
+                if (format != last->format) {
+                    d.message = "chunks of one divided frame disagree on start, duration, chunk count or time reference";
+                    return drop(AdmSerialDropReason::invalid);
+                }
             } else if (h.counter <= last->counter) {
                 return drop(AdmSerialDropReason::repeated);
             }
@@ -286,7 +298,7 @@ struct AdmSerialReceiver::Impl {
         const Wide shift = Wide{d.pcm_start} - d.frame_start;
         d.realigned = last && last->offset != shift;
         if (new_frame) next_frame_offset.reset();
-        last = Last{std::move(h.flow_id), h.counter, h.chunk, final, d.timestamp, shift};
+        last = Last{std::move(h.flow_id), h.counter, final ? std::nullopt : h.chunk, format, d.timestamp, shift};
         out.push_back(std::move(d));
     }
 

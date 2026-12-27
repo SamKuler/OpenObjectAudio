@@ -2661,6 +2661,55 @@ void receiver_resume_divided_clock() {
     same(reference(frame_samples), host.render.out, frame_samples);
 }
 
+void receiver_divided_header_conflict() {
+    // A 24 kHz tick covers two recording samples. A conflicting chunk can
+    // keep the same wire timestamp even when its frame moves by one sample.
+    constexpr std::uint64_t base = 65'535;
+    constexpr auto origin = 36'000LL * rate;
+    std::vector<Sent> capture{{frame(full(0)), base}};
+    for (const auto& text : divided(full(1), {1, 2}, 3)) capture.push_back({text, base + 480});
+    auto recovery = divided(full(2), {1}, 2);
+    // Decimal and sample-count forms of the same times must agree.
+    auto& tail = recovery.back();
+    tail.replace(tail.find(time(10, 2)), time(10, 2).size(), std::to_string(origin + 2 * frame_samples) + "S48000");
+    tail.replace(tail.find(time(0, 1)), time(0, 1).size(), "960S48000");
+    for (const auto& text : recovery) capture.push_back({text, base + 960});
+    std::vector<std::pair<std::string, unsigned>> clean{{frame(full(0)), 0}, {frame(full(2)), 2}};
+    for (unsigned k = 3; k < frames; ++k) {
+        clean.emplace_back(frame(intermediate(k)), k);
+        capture.push_back({clean.back().first, base + k * 480});
+    }
+    const auto scenes = direct(clean);
+    const auto expected = reference(2 * frame_samples);
+    const auto conflict = [&](unsigned part, std::string_view from, std::string_view to) {
+        auto docs = capture;
+        auto& bad = docs.at(part).document;
+        bad.replace(bad.find(from), from.size(), to);
+        Host host({.timestamp_bits = 16}, [](unsigned k) { return k * frame_samples; },
+                  AdmSerialMediaClock{24'000, base, media_origin});
+        host.receiver->set_frame_clock_anchor(origin, media_origin, 0);
+        host.play(pieces(docs, 65'534, 700));
+        host.finish();
+
+        const auto rejected = host.of(AdmSerialDeliveryKind::dropped);
+        CHECK(rejected.size() == 4 - part && rejected.front()->drop == AdmSerialDropReason::invalid);
+        CHECK(rejected.front()->chunk == part && !rejected.front()->pcm_count);
+        if (part == 2) CHECK(rejected.back()->drop == AdmSerialDropReason::damaged_frame);
+        const auto resumed = std::ranges::find_if(host.events,
+            [](const auto& d) { return d.counter == 3 && d.pcm_count; });
+        CHECK(resumed != host.events.end() && resumed->pcm_skip == frame_samples);
+        CHECK(!resumed->realigned && resumed->pcm_start == media_origin + 2 * frame_samples);
+        const auto sync = std::ranges::find(host.headers, AdmSerialStatus::resynchronised, &AdmSerialFrame::status);
+        CHECK(sync != host.headers.end() && sync->header.counter == 3);
+        CHECK(host.scenes == scenes);
+        same(expected, host.render.out, 2 * frame_samples);
+    };
+    conflict(3, time(0, 1), "01:00:00.00000");
+    conflict(3, time(10, 1), std::to_string(origin + frame_samples - 1) + "S48000");
+    conflict(2, R"(numMetadataChunks="3")", R"(numMetadataChunks="2")");
+    conflict(2, R"(type="divided")", R"(type="divided" timeReference="local")");
+}
+
 void receiver_divided() {
     // A2.3's chunks over the wire. Losing frame 3's static chunk 3 whole
     // marks the frame: its last chunk would otherwise combine with the copy
@@ -2803,6 +2852,7 @@ int main() {
         receiver_media_boundaries();
         receiver_alignment();
         receiver_resume_divided_clock();
+        receiver_divided_header_conflict();
         receiver_divided();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
