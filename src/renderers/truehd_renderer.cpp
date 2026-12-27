@@ -77,12 +77,13 @@ struct TruehdRenderer::State {
         if (!outer) return "unsupported_oamd_clock";
         if (!config.sample_offset && (!assume_au_offset || config.frame_aligned == false))
             return "missing_oamd_offset";
-        if ((config.duration || coverage) && !config.sample_offset) return "unsupported_oamd_duration";
         OamdRenderDiagnostic diagnostic;
         render_error = oamd_render::check_source(frame, diagnostic);
         if (render_error != Error::none) return truehd_render_error(render_error);
         const auto [objects, error] = detail::truehd_objects(frame);
         if (!objects) return error;
+        // Coverage and updates share the resolved anchor, including an
+        // omitted zero. The first update may still have an inner delay.
         const auto anchor = au.output_sample + outer->offset;
         if (coverage && anchor + timing.pcm_samples(objects->updates.front().start_sample) != coverage->end)
             return "unsupported_oamd_duration";

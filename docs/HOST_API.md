@@ -1053,6 +1053,8 @@ ABI 1.7 通过 `required_flags` 协商可选行为，保持原有结构大小和
 
 两种追加标志互斥。在 96 kHz 下，若外偏为 7、内偏为 16、块因子为 1，则两种时钟的激活点相对 AU 首样本分别为 103 和 110。外层时钟未指定时，该载荷返回 `OOA_UNSUPPORTED`，诊断阶段为 `OOA_STAGE_CARRIER`，原因为 `unsupported_oamd_clock`。编码器及独立渲染器的时间解释见 [TrueHD 内嵌元数据](formats/truehd.md#内嵌-oamd)。采样率能力查询只确认库的处理能力，无法判定码流采用哪种外层单位。
 
+若编码器[省略零外偏](formats/truehd.md#显式时长与省略的零外偏)，`assume_au_offset=1` 对带显式时长的载荷和接续该时段的载荷均适用。缺省外偏以承载 AU 的首样本为锚点，`frame_aligned=false` 时仍要求显式偏移。96 kHz 下的显式时长仍须选择外层时钟。后继的首个实际更新须与前段截止点对齐，详见[覆盖区间](formats/truehd.md#显式覆盖区间)。
+
 ### TrueHD 双耳时钟
 
 核心 ABI 1.114 在 `ooa_truehd_block` 尾部追加 `source_sample_rate`、`source_frames` 和 `source_sample`，分别给出原始 AU 的采样率、有效帧数和展开后的起点。排空块的这三个字段均为零。读取 `planes` 时始终使用 `frames` 和 `sample_rate`。

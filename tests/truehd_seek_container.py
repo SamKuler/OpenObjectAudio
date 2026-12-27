@@ -13,7 +13,7 @@ from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_fragmented import COVERED_RUNS, covered_movie96, fragment, initialization, retimed, split_fragments
 from truehd_pcm import encode
-from truehd_render import LAYOUTS, RAMP_64, points, timeline
+from truehd_render import INSTANT, LAYOUTS, RAMP_64, points, timeline
 from truehd_render_clock import levels, stream
 from truehd_render_isf import EXPANDED, mixed_stimulus
 from truehd_seek import SeekCase
@@ -47,6 +47,38 @@ class ContainerSeekTests(SeekCase):
                 cuts = [(len(signals) - 1, 1), (61, 48), (0, len(signals)), (61, 48)]
                 stats = self.check_ranges(data, pcm, 6, cuts, '--target', '5.1', '--interval', '80')
                 self.assertEqual(stats['sample_rate'], 96000)
+
+    def test_duration_with_omitted_zero_offsets(self):
+        # AU 1 swaps at source sample 94. AU 2 omits its zero outer offset,
+        # then waits 8 inner ticks to switch back at the last valid sample, 176.
+        values = (32, 96, -64)
+        direct = points('L', 'R', lfe=True, snap=True)
+        swapped = points('R', 'L', lfe=True, snap=True)
+        delayed = points('L', 'R', lfe=True, snap=True, timing='0100' + INSTANT[2:])
+        a = struct.pack('<6f', 96/512, -64/512, 0, 32/512, 0, 0)
+        b = struct.pack('<6f', -64/512, 96/512, 0, 32/512, 0, 0)
+        edits = edit_list((155, 25), (-1, 3), (89, 88))
+        expected = b*21 + a + bytes(3*24) + a*5 + b*82 + a
+        for clock, scale in [('pcm', 1), ('metadata-48k', 2)]:
+            def movie(delta=0):
+                first = evolution(direct, None, duration=94//scale)
+                second = evolution(swapped, 14//scale, duration=82//scale + delta)
+                last = evolution(delayed, None)
+                units = [fourth(THREE, 0, rate=1, values=values, steps=(14,)*3, extra=first),
+                         minor(1, values, size=80, extra=second), minor(2, values, size=80, extra=last, pad=63)]
+                return mp4((units, 96000, None, 116), rate=96000, movie_clock=96000, elst=edits)
+
+            with self.subTest(clock=clock):
+                options = ('--evolution-clock', clock)
+                data = movie()
+                self.render(data, '5.1', *options, error='missing_oamd_offset')
+                self.render(data, '5.1', '--assume-au-offset', error='unsupported_oamd_clock')
+                options += ('--assume-au-offset',)
+                self.assertEqual(self.render(data, '5.1', *options), expected)
+                self.check_ranges(data, expected, 6, [(110, 3), (19, 14), (0, 113), (19, 14)],
+                                  '--target', '5.1', '--interval', '80', *options)
+                for delta in (-1, 1):
+                    self.render(movie(delta), '5.1', *options, error='unsupported_oamd_duration')
 
     def test_covered_replays_across_nonzero_fragments(self):
         for clock, times in [('pcm', (7, 893, 2249)), ('metadata-48k', (14, 906, 2258))]:

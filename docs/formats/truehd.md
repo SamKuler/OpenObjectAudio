@@ -290,7 +290,7 @@ ooa truehd render --target binaural --binaural-96k --head-poses poses.tsv object
 | `pcm` | `pcm` | 源 PCM 样本，`k = 1`，保留奇数偏移 |
 | `metadata-48k` | `metadata_48k` | 48 kHz 刻度，`k = 2` |
 
-时基选择与缺省偏移分开处理。已知编码器会省略零外偏时，可传 `--assume-au-offset`，对应 C 配置 `assume_au_offset=1` 和 C++ 构造参数 `assume_au_offset=true`。此时缺省的 `m` 按 0 处理，锚点为承载 AU 的首样本。显式 `frame_aligned=false` 的无偏移载荷仍返回 `missing_oamd_offset`。声明覆盖区间及接续该区间的载荷均要求显式偏移。
+时基选择与缺省偏移分开处理。已知编码器会省略零外偏时，可传 `--assume-au-offset`，对应 C 配置 `assume_au_offset=1` 和 C++ 构造参数 `assume_au_offset=true`。此时缺省的 `m` 按 0 处理，锚点为承载 AU 的首样本。[显式时长与后继更新](#显式覆盖区间)沿用同一个锚点规则。若省略偏移的载荷明确给出 `frame_aligned=false`，渲染器返回 `missing_oamd_offset`。
 
 1. 外层锚点为 `A = U + k × m`。内层偏移 `I = update.start_sample = OAMD.sample_offset + 32 × block_offset_factor` 和渐变时长 `d = update.ramp_samples` 始终使用 48 kHz 时基。事件在 `S = A + s × I` 生效，渐变时长为 `D = s × d`。96 kHz 默认模式也支持非零内层偏移和渐变。`U` 已在输出时钟上，直接参与相加。
 2. 首事件前保持静音。新事件沿用[原生增益插值](../rendering-oamd.md#时序与生命周期)，从前一采样实际应用的增益矩阵向新目标线性渐变。在 `t ≥ S` 时，进度为 `min(1, (t − S + 1) / (D + 1))`。零时长立即切换。96 kHz 下，64 个内层刻度从 `S` 开始走 129 步，在 `S + 128` 到达目标。无新载荷的重启点保留渐变、待生效更新和对象历史。
@@ -403,7 +403,7 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 [ETSI TS 102 366 V1.4.1 §H.2.2.3](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=207) 在通用 EMDF 语法中以 PCM 样本计偏移和时长，允许二者跨帧。TrueHD 高层说明未规定 Evolution 载荷到期时如何处理增益。OOA 第四呈现渲染器按[所选外层时基](#事件与状态)换算覆盖时长。
 
 - 令 `E = A + k × duration`。载荷覆盖 `[A, E)`。每次更新及其渐变终点须在区间内，即 `S + D < E`。时长为零时无法覆盖任何更新。
-- 后继载荷的首个实际更新须在 `E` 生效。当前载荷和后继载荷均须显式给出外层偏移。超出覆盖、衔接处有空隙或重叠、依赖推定偏移时返回 `unsupported_oamd_duration`。
+- 后继载荷的首个实际更新须在 `E` 生效，计算时包含后继的内层偏移和块因子。启用 `--assume-au-offset` 时，当前载荷、后继载荷或两者都可以按[编码器约定](#显式时长与省略的零外偏)省略零外偏。超出覆盖、衔接处有空隙或重叠时返回 `unsupported_oamd_duration`。
 - 连续区结束时，`E` 须落在最后一个有效样本之后，最晚到末 AU 的标称终点。48 kHz 末 AU 从第 320 帧开始、含 33 个有效样本时，允许 `353 ≤ E ≤ 360`。渲染器在交付每个 AU 时核对有效样本，在流尾核对最终截止点。分片间等待保留覆盖状态，快照复制该状态，`reset` 开始新的连续区。
 
 [96 kHz 双 AU 用例](../../tests/truehd_renderer_tests.cpp)的外偏均为 7，首个更新的内偏为 8、渐变为 7。`pcm` 下首段声明时长 80，更新从 23 渐变到 37，后继在 87 接管。`metadata-48k` 下首段声明时长 40，更新从 30 渐变到 44，后继在 94 接管。末 AU 仅保留 17 帧，两例的覆盖均可到达标称终点 160，有效 PCM 均为 97 帧。
@@ -581,6 +581,18 @@ oadec 在 96 kHz 下把外偏向下取整到偶数，再将内偏、[块偏移�
 仅改变 96 kHz 载荷的外层 `duration`，分别取缺省、0、1、80、160、2047、2048 和 4,196,351，oadec 的流式 PCM 和两套 DAMF 的事件保持不变。这组结果无法判定覆盖时长的单位。
 
 对照覆盖 48 和 96 kHz，共 196 条单更新码流和 24 条渐变中从左移至右的双更新码流。其中 harlettizer 编码 158 条，手写 62 条。每条分别用三种时基策略读取，660 组中 476 组输出 5.1 PCM，117 组因时基未确定、67 组因覆盖区间不合要求被拒绝。OOA 按配置累计输出 438,500 帧，与上述增益公式逐样本比较，最大绝对误差低于 `4.66 × 10⁻⁹`。oadec 的 PCM 单独按其时基和插值公式核对。以上结果适用于自写信号和指定实现，商业编码器的时基与商业渲染器的输出仍待配对验证。
+
+#### 显式时长与省略的零外偏
+
+[harlettizer 5b3c22e 的 Evolution 写入器](https://github.com/harletty/harlettizer/blob/5b3c22e25f66f057eec46632d207d3718f6a8967/crates/hz-meta/src/emdf.rs#L196-L241)在外偏为零时省略该字段，独立写入可选的 `duration`。[离线测试](../../tests/truehd_reference_clock.py)用它写入七次对象控制，由 [ICL Forge b2621749](https://github.com/iainchesworthlabs/iclforge/blob/b262174995ca3c0236a47945003f197ab141f1ca/libs/truehd/src/encoder/layout_oamd.cpp#L22-L50)独立计算每次控制所在的 AU 和帧内位置、[读回外偏和时长](https://github.com/iainchesworthlabs/iclforge/blob/b262174995ca3c0236a47945003f197ab141f1ca/libs/truehd/src/io/evolution.cpp#L76-L90)，再用 `kBedMatrices` 编码并回解 12 列源信号。两项依赖均为 GPL-3.0-or-later，仅链接独立制样工具。复验使用上述版本的本地源码、Rust 2024、C++23 和 FFmpeg 9.1。
+
+```sh
+python3 -B tests/truehd_reference_clock.py build /path/to/harlettizer /path/to/iclforge
+```
+
+测试信号含一路 LFE 和两个左右换位的点声源，均为 96 kHz 的整数斜坡。每个时段为 3072 个源采样或 1536 个 48 kHz 刻度。按源采样计，七个外偏为 0、32、64、16、48、0、32。第 0 和第 192 个 AU 省略零外偏，后者恰在第 15360 个源采样接续前一段。末段截止于 21504，位于有效帧数 21489 和标称终点 21520 之间。渲染两条码流时均须指定 `--assume-au-offset` 和对应的 `--evolution-clock`。两种时基均由制样程序指定，商业编码器采用的单位仍需独立确认。
+
+两条码流共 515,736 个 24 位源样本与编码前一致。裸流、首包 PTS 为 137 ms 的 MKV、带 ±137 ms 时间偏移的两种 MP4 和分片 MP4 共交付 214,890 帧 5.1 PCM，逐样本与原始列的目标路由一致，另核对 84 个乱序区间。普通 MP4 的正偏移生成 13,152 帧开头静音，负偏移从媒体起点裁掉同样的帧数。MKV 的首包时间保留在容器坐标中。八个容器共 2,152 个包的 `packet_pts` 与 FFprobe 一致，MP4 使用 `-ignore_editlist 1` 读取编辑前的媒体时钟。
 
 ## 语料与最小验收
 

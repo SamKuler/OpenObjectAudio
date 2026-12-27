@@ -383,10 +383,12 @@ class RenderTests(RenderCase):
         self.render(fourth(THREE, 0, extra=evolution(points('L'), None)), error='missing_oamd_offset')
         aligned = fourth(THREE, 0, extra=evolution(points('L'), None, frame_aligned=True, duration=40))
         self.render(aligned, error='missing_oamd_offset')
-        self.render(aligned, '5.1', '--assume-au-offset', error='unsupported_oamd_duration')
+        unaligned = fourth(THREE, 0, extra=evolution(points('L'), None, frame_aligned=False, duration=40))
+        self.render(unaligned, '5.1', '--assume-au-offset', error='missing_oamd_offset')
         full = evolution(points('L'), 0, duration=40, group=1)
-        self.assertEqual(self.render(fourth(THREE, 0, extra=full)),
-                         self.render(fourth(THREE, 0, extra=evolution(points('L'), 0))))
+        reference = self.render(fourth(THREE, 0, extra=evolution(points('L'), 0)))
+        self.assertEqual(self.render(fourth(THREE, 0, extra=full)), reference)
+        self.assertEqual(self.render(aligned, '5.1', '--assume-au-offset'), reference)
         for duration in (0, 39, 2048 + 5):
             with self.subTest(duration=duration):
                 timed = evolution(points('L'), 0, duration=duration, group=1)
