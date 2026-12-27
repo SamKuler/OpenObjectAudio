@@ -770,7 +770,7 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 | 内嵌于 Core | 3 | 8，修正全部全频声道 | 12 |
 | 外置于 ExSS | 5 | 9，只修正 Core 全频声道 | 13 |
 
-- [XXCH](../../src/dts/core_xxch.cpp) 在 [AMODE 0、2 至 9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的一至五路全频声道和可选 LFE 上增加[一至四组具名声道](dts-independent.md#一至四组-xxch-与多级逆下混)。Core、LFE 和扩展合计至多八路。组间位置可以交错，预测与滤波历史跟随扬声器身份。联合编码的编号约定见[后环绕联合编码](#后环绕联合编码)。
+- [XXCH](../../src/dts/core_xxch.cpp) 在 [AMODE 0、2 至 9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的一至五路全频声道和可选 LFE 上增加[一至四组具名声道](dts-independent.md#一至四组-xxch-与多级逆下混)。每组最多八路。内嵌于 Core 时总计至多八路，外置于 ExSS 时可解出[最多 25 路具名信号](dts-independent.md#外置-xxch-的-12-至-25-路声道床)，两者均计入 LFE。组间位置可以交错，预测与滤波历史跟随扬声器身份。联合编码的编号约定见[后环绕联合编码](#后环绕联合编码)。
 - [XBR](../../src/dts/core_xbr.cpp) 沿用主层的尺度表和瞬态位置，按 D.2.2 量化步长解出残差。保存预测历史后，按编码顺序叠加修正。内嵌 XCh 的后中置可另带一组修正。
 - [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH。内嵌 X96 使用一组。外置 X96 按[表 6-3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=54)将全频声道分成一至四组，LFE 独立插值。高带按 Core 和 XXCH 的全频声道传输顺序独立分组。即使 XXCH 拆成两个单声道组，同一 X96 组也可覆盖主声道和两路扩展。XXCH 各组换序时，预测历史随扬声器保留。见[拆组对照](dts-independent.md#xxch-拆组与-x96-顺序)。
 
@@ -796,14 +796,18 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 | `0x03f` | `0xa000` | FL、FR、FC、LFE、Ls、Rs、TFL、TFR |
 | `0x03f` | `0x300000` | FL、FR、FC、LFE、Ls、Rs、TML、TMR |
 | `0x03f` | `0x4040` | FL、FR、FC、LFE、Ls、Rs、BC、TFC |
+| `0x627` | `0x180a180` | FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr、TFL、TFR、TBL、TBR |
+| `0x627` | `0x1b6a180` | 同上十二路，再加 WL、WR、TML、TMR |
 
-扩展位置须能组成表 7-10 的完整扬声器组。左右声道可分两组按相反顺序传输。掩码重叠、单边缺失或与 ExSS 声明冲突时停止解码。下层扬声器仍待验证。高度位置随声道床交付，`height_units` 只统计独立四高度扩展。
+扩展位置须能组成表 7-10 的完整扬声器组。左右声道可分两组按相反顺序传输。掩码重叠、单边缺失或与 ExSS 声明冲突时停止解码。下层三个位置 Cl、Ll、Rl 仅见于表 6-22，当前返回不支持。高度位置随声道床交付，`height_units` 只统计独立四高度扩展。
 
 [表 6-22](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82) 的 `0x10000` 指定 XXCH 中独立编码的 LFE2，对应 [ExSS 表 7-10](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=108) 的 `0x1000`。LFE2 与同组信号共用子带编码和合成规则。Core 的 `LFF` 单独控制 LFE1 的低速样本和插值。若 LFE2 折入 LFE1，解码器在两路均达到输出采样率后按 XXCH 矩阵还原。声道床保留两条信号及各自的扬声器身份。
 
 渲染目标按扬声器位置匹配。例如 `0x027` 加 `0x180` 的六路包含后环绕 Lsr、Rsr。导出标准 5.1 的 Ls、Rs 时需启用 [`--adapt-bed`](#适配扬声器布局)。`0x626` 加 `0x180` 可直接输出到 7.1，此时中置保持静音。[索引测试](../../tests/dts_hra_seek_tests.cpp)在 48 和 96 kHz 逐帧切换后环绕合组与反序拆组，核对七条信号及八路渲染的区间读取。
 
-启用 XXCH 下混时，按[表 6-23](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=83)的目标掩码从低位到高位读取系数，先还原第一组折入 Core 的信号，再还原第二组折入 Core 和第一组的信号。每一级用 Q16 逆增益缩放此前各组，含已声明的 LFE，再扣除当前组贡献并限制到 Q23。每项带符号的 Q15 系数先乘 Q16 逆增益再舍入。XXCH 后中置使用本组矩阵，XCh 后中置沿用 ES 的等功率规则。
+外置 XXCH 的 12 路示例可以直接渲染到 `7.1.4`。16 路示例中的 TML、TMR 与 `9.1.6` 预设的顶侧角色不同，CLI 使用 `--adapt-bed` 按方向分配。保留全部源信号时，可用 `ooa streams decode dts-hra` 导出，或在 C 接口用 `OOA_SCENE_PROFILE` 和 `OOA_LAYOUT_CUSTOM` 指定对应的扬声器角色、位置和输出顺序。
+
+启用 XXCH 下混时，按[表 6-23](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=83)的目标掩码从低位到高位读取系数，按组号从小到大，依次还原各组折入 Core 和此前各组的信号。每一级用 Q16 逆增益缩放此前各组，含已声明的 LFE，再扣除当前组贡献并限制到 Q23。每项带符号的 Q15 系数先乘 Q16 逆增益再舍入。XXCH 后中置使用本组矩阵，XCh 后中置沿用 ES 的等功率规则。
 
 #### 后环绕联合编码
 

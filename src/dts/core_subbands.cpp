@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <numeric>
 
 namespace ooa::dts {
 namespace {
@@ -128,6 +129,8 @@ struct Channel {
 
 // Tables 5-21 and 6-18. XCh carries a separate header for Cs, while
 // JOINX still numbers its source in the preceding Core channels.
+// For XXCH the local fields start at zero in each set. The preceding
+// source's one-based number is the offset into the transmitted planes.
 void read_channels(Fields& bits, std::span<Channel> all, unsigned first,
                    core::JointSource previous = {},
                    core::JointCoding coding = core::JointCoding::automatic) {
@@ -149,7 +152,7 @@ void read_channels(Fields& bits, std::span<Channel> all, unsigned first,
         if (!code) continue;
         if (previous.channel) {
             ch.source = core::set_source(coding, code, ch.count, previous, [&](unsigned id) {
-                return id <= i ? core::JointSource{first + id, channels[id - 1].count} : core::JointSource{};
+                return id <= i ? core::JointSource{previous.channel + id, channels[id - 1].count} : core::JointSource{};
             });
         } else if (code <= first + i) {
             ch.source = {code, all[code - 1].count};
@@ -308,14 +311,14 @@ void predict(const Channel& ch, std::span<CoreBlock> blocks, const std::array<Co
 
 // C.3.4. The source still contains coded sum/difference at this stage.
 void copy_joint(CoreBands& output, std::span<const Channel> channels, unsigned first, unsigned begin, unsigned end) {
-    for (unsigned i = first; i < channels.size(); ++i) {
+    for (unsigned i = 0; i < channels.size(); ++i) {
         const auto& ch = channels[i];
         if (!ch.source.channel) continue;
         const auto src = ch.source.channel - 1;
         for (unsigned block = begin; block < end; ++block) {
             for (unsigned n = ch.count; n < ch.source.end; ++n) {
                 const auto value = std::int64_t{output.channels[src][block][n]} * ch.joint[n];
-                output.channels[i][block][n] = clip((value + (1 << 16)) >> 17);
+                output.channels[first + i][block][n] = clip((value + (1 << 16)) >> 17);
             }
         }
     }
@@ -342,8 +345,9 @@ void order_planes(CoreBands& bands) {
 
 } // namespace
 
-std::array<unsigned, 8> CoreBands::plane_indices() const noexcept {
-    std::array<unsigned, 8> indices{0, 1, 2, 3, 4, 5, 6, 7};
+CoreBands::PlaneIndices CoreBands::plane_indices() const noexcept {
+    PlaneIndices indices;
+    std::iota(indices.begin(), indices.end(), 0u);
 #ifdef OOA_HAVE_DTS_HRA
     auto end = indices.begin() + channels.size();
     for (auto it = xxch.rbegin(); it != xxch.rend(); ++it) {
@@ -481,13 +485,13 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
 
     // Tables 6-19/20 and 6-24/25 reuse the Core subframe partition.
     // Only the primary stream carries RANGE and LFE samples.
-    const auto read_subframes = [&](Fields& input, unsigned first, unsigned limit,
+    const auto read_subframes = [&](Fields& input, unsigned first, std::span<Channel> channels,
                                     unsigned start, std::span<unsigned> partition,
                                     [[maybe_unused]] std::span<const unsigned> speakers = {}) {
-        const auto channels = std::span(storage).first(limit);
+        const auto signals = std::span(output.channels).subspan(first, channels.size());
 #ifdef OOA_HAVE_DTS_VQ
         const auto history = [&](unsigned i) -> auto& {
-            return history_[speakers.empty() ? i : speakers[i - first]];
+            return history_[speakers.empty() ? first + i : speakers[i]];
         };
 #endif
         for (unsigned sf = 0; sf < partition.size(); ++sf) {
@@ -500,13 +504,14 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             }
             const auto groups = partition[sf];
             const auto end = start + groups * 8;
-            read_side_info(input, channels.subspan(first), groups);
+            read_side_info(input, channels, groups);
 #ifdef OOA_HAVE_DTS_HRA
             if (!external.xbr.empty() && (!first || external.xxch.empty())) {
-                for (unsigned i = first; i < limit; ++i) {
-                    links[i].seven = channels[i].scale_book == 6;
+                for (unsigned i = 0; i < channels.size(); ++i) {
+                    auto& link = links[first + i];
+                    link.seven = channels[i].scale_book == 6;
                     for (unsigned n = 0; n < channels[i].vq_start; ++n)
-                        links[i].transient[sf][n] = static_cast<std::uint8_t>(channels[i].data[n].transition);
+                        link.transient[sf][n] = static_cast<std::uint8_t>(channels[i].data[n].transition);
                 }
             }
 #endif
@@ -517,8 +522,8 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             }
             if (crc) input.read(16);
 #ifdef OOA_HAVE_DTS_VQ
-            for (unsigned i = first; i < limit; ++i)
-                read_vectors(input, channels[i], std::span(output.channels[i]).subspan(start, groups * 8));
+            for (unsigned i = 0; i < channels.size(); ++i)
+                read_vectors(input, channels[i], std::span(signals[i]).subspan(start, groups * 8));
 #endif
             if (!first && frame.lfe) {
                 const auto offset = start * frame.lfe / 4;
@@ -526,28 +531,29 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             }
             for (unsigned group = 0; group < groups; ++group) {
                 const auto offset = start + 8 * group;
-                for (unsigned i = first; i < limit; ++i)
-                    read_group(input, channels[i], group, std::span(output.channels[i]).subspan(offset, 8));
+                for (unsigned i = 0; i < channels.size(); ++i)
+                    read_group(input, channels[i], group, std::span(signals[i]).subspan(offset, 8));
                 if ((sync_each || group + 1 == groups) && input.read(16) != 0xffff)
                     throw "invalid_dts_core_dsync"sv;
             }
 #ifdef OOA_HAVE_DTS_VQ
-            for (unsigned i = first; i < limit; ++i)
-                predict(channels[i], std::span(output.channels[i]).subspan(start, groups * 8), history(i));
+            for (unsigned i = 0; i < channels.size(); ++i)
+                predict(channels[i], std::span(signals[i]).subspan(start, groups * 8), history(i));
 #endif
             copy_joint(output, channels, first, start, end);
 #ifdef OOA_HAVE_DTS_VQ
             // A jointly coded band can become independently predicted in the next frame.
-            for (unsigned i = first; i < limit; ++i)
-                std::copy_n(output.channels[i].begin() + std::min(end, frame.blocks) - 4, 4, history(i).begin());
+            for (unsigned i = 0; i < channels.size(); ++i)
+                std::copy_n(signals[i].begin() + std::min(end, frame.blocks) - 4, 4, history(i).begin());
 #endif
             start = end;
         }
         return start;
     };
-    read_channels(bits, std::span(storage).first(count), 0);
+    const auto primary = std::span(storage).first(count);
+    read_channels(bits, primary, 0);
     if (crc) bits.read(16);
-    if (read_subframes(bits, 0, count, 0, group_counts) != coded_blocks) throw "invalid_dts_core_block_count"sv;
+    if (read_subframes(bits, 0, primary, 0, group_counts) != coded_blocks) throw "invalid_dts_core_block_count"sv;
     std::span<const std::uint8_t> embedded;
     const auto primary_bits = offset_bytes * 8 + bits.bits.position();
     if (frame.extension_present)
@@ -560,7 +566,7 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
         if (cs.read(4) != 1 || cs.read(3) != 0) throw "invalid_dts_xch_arrangement"sv;
         read_channels(cs, std::span(storage).first(count + 1), count);
         if (crc) cs.read(16);
-        read_subframes(cs, count, count + 1, 0, group_counts);
+        read_subframes(cs, count, std::span(storage).subspan(count, 1), 0, group_counts);
     }
 #ifdef OOA_HAVE_DTS_HRA
     if (xxch) {
@@ -572,6 +578,9 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             xxch_parts = {&single, 1};
         }
         const unsigned width = coded_blocks / static_cast<unsigned>(windows.size());
+        // Preserve the last primary as a possible source for each window.
+        // Reuse the coding fields for the current set (Table 6-23).
+        const core::JointSource last_primary{count, primary.back().count};
         unsigned sf = 0;
         for (unsigned i = 0; i < windows.size(); ++i) {
             const unsigned first_sf = sf;
@@ -579,7 +588,7 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             while (blocks < width) blocks += group_counts[sf++] * 8;
             if (blocks != width) throw "unsupported_dts_xxch_partition"sv;
             const auto partition = group_counts.subspan(first_sf, sf - first_sf);
-            const auto layout = read_xxch(xxch_parts[i], roles, frame.lfe != 0);
+            const auto layout = read_xxch(xxch_parts[i], roles, frame.lfe != 0, embedded_xxch);
             if (xxch_mask_ && xxch_mask_ != layout.mask) throw "unsupported_dts_xxch_layout_change"sv;
             xxch_mask_ = layout.mask;
             output.order = layout.order;
@@ -593,16 +602,15 @@ CoreBands CoreSubbands::decode_frame(const DtsFrame& frame, CoreExtension ext, C
             mixes.reserve(layout.sets.size());
             // JOINX selects a coded channel. Only ADPCM history follows
             // that channel's speaker through changes of order or grouping.
-            core::JointSource previous{count, storage[count - 1].count};
+            auto previous = last_primary;
             for (const auto& set : layout.sets) {
-                const auto first = previous.channel;
-                const auto limit = first + set.mix.count;
+                const auto channels = std::span(storage).first(set.mix.count);
+                std::ranges::fill(channels, Channel{});
                 Fields header{set.channels};
-                if (i) std::fill(storage.begin() + first, storage.begin() + limit, Channel{});
-                read_channels(header, std::span(storage).first(limit), first, previous, coding_);
+                read_channels(header, channels, 0, previous, coding_);
                 Fields audio{BitReader(set.audio)};
-                read_subframes(audio, first, limit, i * width, partition, set.mix.source);
-                previous = {limit, storage[limit - 1].count};
+                read_subframes(audio, previous.channel, channels, i * width, partition, set.mix.source);
+                previous = {previous.channel + set.mix.count, channels.back().count};
                 mixes.push_back(set.mix);
             }
         }

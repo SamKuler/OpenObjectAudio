@@ -14,7 +14,7 @@ from cli_tests import ebml, matroska_tracks, mkv_audio, wav_payload
 from dts_hd_container_cli import dts_track
 from dts_hd_mp4_cli import hd, movie
 from dts_mp4_cli import clip, rows
-from dts_xxch_reference_extensions import unit
+from dts_xxch_reference_extensions import UNITS, WIDE, unit, wide_unit
 
 
 OPTION = "--dts-native-hra"
@@ -53,6 +53,8 @@ def hra_movie(paths, fragmented, base=48000, movie_clock=48000, *, channels=8, d
         pack_into(">I", data, cursor + 13, flags)
         if channels == 7:
             pack_into(">H", data, cursor + 17, 0x1f)  # 5.1 plus rear centre.
+        elif channels in WIDE:
+            pack_into(">H", data, cursor + 17, WIDE[channels][1])
     return data
 
 
@@ -169,6 +171,35 @@ class HraContainers(unittest.TestCase):
 
     def test_carriers_44100(self):
         self.check_carriers(44100, "44100-", 90000)
+
+    def test_external_xxch_height_bed(self):
+        # In a 7.1.4 target all twelve named feeds have a direct destination.
+        # Check an MP4 edit spanning a change of XXCH partition, then seek
+        # across the edit with predictor and filter history restored.
+        raw, movie, wave = (self.work / f"height-bed.{ext}" for ext in ("dts", "mp4", "wav"))
+        schedule = raw.with_suffix(".tsv")
+        for doubled in (False, True):
+            scale, code = (2, 0) if doubled else (1, 9)
+            rate = 48000 * scale
+            raw.write_bytes(b"".join(wide_unit(12, i, doubled) for i in range(UNITS)))
+            info, pcm = self.decode("dts-hra", raw)
+            self.assertEqual(info["speakers"], HRA + ["TFL", "TFR", "TBL", "TBR"])
+            self.assertEqual((info["height_units"], info["fallback_units"]), (0, 0))
+            expected = b"".join(clip(pcm, a * scale, (a + n) * scale, 12) for a, n in EDITS)
+            boundary = EDITS[0][1] * scale
+            cuts = [(boundary + 1, 49), (boundary - 8, 16), (0, 1), (boundary + 1, 49)]
+            schedule.write_text("".join(f"{a} {n}\n" for a, n in cuts), encoding="ascii")
+            for fragmented in (False, True):
+                with self.subTest(rate=rate, fragmented=fragmented):
+                    movie.write_bytes(hra_movie({code: raw}, fragmented, channels=12, decoded_rate=rate))
+                    track, = rows(self.invoke(cli, "tracks", movie))
+                    self.assertEqual((track["channels"], track["sample_rate"], track["dts_profile_option"]),
+                                     (12, rate, OPTION))
+                    args = (cli, "render", movie, OPTION, "--target", "7.1.4", "--overwrite", "-o", wave)
+                    self.invoke(*args)
+                    self.assertTrue(wav_payload(wave) == expected)
+                    self.invoke(*args, "--ranges", schedule, "--interval", str(512 * scale))
+                    self.assertTrue(wav_payload(wave) == b"".join(clip(expected, a, a + n, 12) for a, n in cuts))
 
     def test_baseband_clocks(self):
         # A 512-sample AU spans 2,048 ExSS ticks at 8 kHz. At 11.025 kHz

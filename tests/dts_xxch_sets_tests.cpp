@@ -336,8 +336,8 @@ void boundaries() {
     const auto valid = extension(a, b);
     const auto missing = decode(extension(a));
     CHECK(!missing && missing.failure == DtsDecodeFailure::unsupported && missing.pcm.empty());
-    // Five primary channels, Cs and Lsr/Rsr already fill all eight
-    // output positions. Include the separately coded LFE1 in the limit.
+    // Inside Core, Cs and Lsr/Rsr already bring five primary channels
+    // to eight. The separately coded LFE1 would be the ninth feed.
     const auto pair = xxch({.embedded = false});
     const auto header_bytes = (pair[4] >> 2) + 1u;
     const Bytes rears(pair.begin() + header_bytes, pair.end());

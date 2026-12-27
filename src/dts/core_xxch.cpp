@@ -54,7 +54,8 @@ void read_mix(Fields& bits, unsigned width, unsigned preceding, XxchMix& mix) {
 // TS 102 114 Tables 6-21 and 6-23. A channel set's declared length
 // includes its header. Subsequent sets start at the declared end even
 // when a preceding audio payload contains reserved bytes.
-XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerRole> core, bool has_lfe) {
+XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerRole> core,
+                     bool has_lfe, bool embedded) {
     Fields header{BitReader(data)};
     if (header.read(32) != 0x47004a03) throw "invalid_dts_xxch_sync"sv;
     const auto size = header.read(6) + 1;
@@ -77,6 +78,9 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerR
     data = data.subspan(size);
 
     XxchFrame result;
+    // §4.1 limits the extension inside Core to 7.1. In ExSS, §6.5.1
+    // permits four sets of eight, subject to the available speaker masks.
+    const auto capacity = embedded ? 8u : result.order.size();
     result.sets.reserve(sets);
     unsigned extra{}, masks[4]{};
     for (unsigned i = 0; i < sets; ++i) {
@@ -95,7 +99,7 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerR
         if ((mask & preceding) || std::popcount(mask) != static_cast<int>(count))
             throw "invalid_dts_xxch_set_layout"sv;
         extra |= mask;
-        if (static_cast<unsigned>(std::popcount(primary | extra)) > result.order.size())
+        if (static_cast<unsigned>(std::popcount(primary | extra)) > capacity)
             throw "unsupported_dts_xxch_layout"sv;
         XxchMix mix{.count = count};
         if (bits.read(1)) read_mix(bits, width, preceding, mix);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "speaker_masks.hpp"
 #ifdef OOA_HAVE_DTS_HRA
 #include "core_xxch.hpp"
 #endif
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -60,7 +62,7 @@ struct CoreBands {
     bool perfect{}, sum_front{}, sum_surround{}, es{};
     DtsDrc drc{}; // One code per 256 Core samples, including replicated subframe RANGE.
     std::optional<unsigned> es_downmix_index;
-    std::array<SpeakerRole, 8> order{};
+    std::array<SpeakerRole, std::size(hd_speakers)> order{};
     std::span<const SpeakerRole> roles() const { return std::span(order).first(channels.size()); }
     // Core followed by XXCH in speaker mask order, then by 32-sample block and band.
     std::vector<std::vector<CoreBlock>> channels;
@@ -71,7 +73,8 @@ struct CoreBands {
 
     // Tables 6-23 and 7-10. Extension coders follow channel-set order,
     // whereas synthesis and predictor state follow the speaker mask.
-    std::array<unsigned, 8> plane_indices() const noexcept;
+    using PlaneIndices = std::array<unsigned, std::size(hd_speakers)>;
+    PlaneIndices plane_indices() const noexcept;
 };
 
 class CoreSubbands {

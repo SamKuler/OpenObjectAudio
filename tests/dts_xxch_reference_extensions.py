@@ -52,7 +52,7 @@ def byte_pack(text, size=None):
 def pulse(ch, group, band):
     # The residual can reinforce or cancel a low-band pulse. Each
     # speaker has a different arrival time, including the two rears.
-    position = (ch + 3 * group + (5 if band == 32 else band)) % 8
+    position = (ch + 3 * group + (5 if band == 32 else band) + (ch // 8 if band == 1 else 0)) % 8
     sign = 1 if (ch + group + band) % 2 else -1
     return tuple(sign if i == position else 0 for i in range(8))
 
@@ -170,13 +170,13 @@ def x96(sets, au, embedded, prediction=False):
     return protected(frame, 4) + b''.join(data)
 
 
-def core_frame(au, channels, mode, rate=48000, *, tail=b'', ext_id=0, es=False, sum_front=False,
+def core_frame(au, channels, mode, rate=48000, *, tail=b'', ext_id=0, es=False, sum_front=False, sum_surround=False,
                history=False, prediction=False, lfe=True):
     n = len(channels)
     main = bits((32, 0x7ffe8001), (7, 126), (7, 15), (14, 191 + len(tail)),
                 (6, mode), (4, SFREQ[rate]), (5, 29), (5, 0),
                 (3, ext_id), (1, bool(tail)), (1, 0), (2, 2 * lfe), (1, history or prediction), (1, 0), (4, 7),
-                (2, 0), (3, 5 if es else 6), (1, sum_front), (5, 0), (4, 1), (3, n - 1))
+                (2, 0), (3, 5 if es else 6), (1, sum_front), (1, sum_surround), (4, 0), (4, 1), (3, n - 1))
     audio = low(channels, au, primary=True, lfe=lfe, prediction=prediction)
     return byte_pack(main + coding(n) + audio, 192) + tail
 
@@ -217,7 +217,8 @@ def components(core, mask, count, rate, groups, residual, rear, high):
             payload += part
     code, clock = RATE_FIELDS[rate * (2 if mask & 0x84 else 1)]
     descriptor = bits((3, 0), (5, 23), (4, code), (8, count - 1), (1, 1), (1, 0))
-    descriptor += '0' * (count > 6) + bits((1, 1), (2, 2), (12, groups), (7, 0), (12, mask)) + sizes
+    width = 16 if groups > 0xfff else 12
+    descriptor += '0' * (count > 6) + bits((1, 1), (2, width // 4 - 1), (width, groups), (7, 0), (12, mask)) + sizes
     return core + bytes(-len(core) % 4) + multiplex([(descriptor, payload)], order=[0], masks=[1],
                                                    links=[0], clock=clock, ticks=512 * CLOCKS[clock] // rate)
 
@@ -256,18 +257,21 @@ def external_decode(ffmpeg, stream, roles, rate, frames, floating=False):
     return {role: pcm[ALIASES.get(role, role)] for role in roles}
 
 
-def mono(tool, ch, layer, ffmpeg=None, *, sum_front=False):
+def mono(tool, ch, layer, ffmpeg=None, *, sum_front=False, sum_surround=False, band2=None):
     # Encode the final subband values directly, without any XBR, XCh
     # or XXCH. Tables D.1.1, D.2.1 and D.2.2 give 144544 in Q23 for
     # Core +1 and XBR +2 at scale 46. Alternate addition and cancellation.
     stream = bytearray()
     for au in range(UNITS):
-        def sample(t, band, start=au * 2, pair=sum_front and au % 2):
-            g = start + t // 8
+        def sample(t, band, i=au):
+            g = 2 * i + t // 8
+            if band == 2 and band2:
+                return pulse(band2[i], g, band)[t % 8]
             value = pulse(ch, g, band)[t % 8]
-            if pair:
-                mid, side = (pulse(channel, g, band)[t % 8] for channel in (1, 2))
-                value = mid + side if ch == 1 else mid - side
+            if (sum_front and i % 2) or (sum_surround and i // 2):
+                pair = (1, 2) if sum_front else (3, 4)
+                mid, side = (pulse(channel, g, band)[t % 8] for channel in pair)
+                value = mid + side if ch == pair[0] else mid - side
             if layer == 'xbr+x96' and band == 63:
                 return -value if g % 2 else value  # XBR alone in the top band.
             if band not in (0, 1, 32):
@@ -546,6 +550,98 @@ def predicted_sets(tool, ffmpeg):
     print(f'XXCH eight predicted channels: {samples} samples exact')
 
 
+# Table 6-22 bit numbers. LFE1 is separate from the subband planes.
+SPEAKERS = ('FC', 'FL', 'FR', 'Ls', 'Rs', 'LFE', 'BC', 'Lsr', 'Rsr', 'Lss', 'Rss', 'FLC', 'FRC',
+            'TFL', 'TFC', 'TFR', 'LFE2', 'WL', 'WR', 'TC', 'TML', 'TMR', 'TBC', 'TBL', 'TBR')
+PLAYBACK = (1, 2, 0, 5, 3, 4, 6, 9, 10, 7, 8, 11, 12, 13, 15, 14, 19, 23, 24, 22, 16, 17, 18, 20, 21)
+# Core speaker mask, ExSS speaker groups and the additional feeds.
+WIDE = {
+    12: (0x627, 0x886b, (7, 8, 13, 15, 23, 24)),
+    16: (0x627, 0xac6b, (7, 8, 13, 15, 17, 18, 20, 21, 23, 24)),
+    25: (0x03f, 0xffff, tuple(range(6, 25))),
+}
+
+
+def wide_groups(extra, i):
+    if not i:
+        return [extra[j:j + 8] for j in range(0, len(extra), 8)]
+    # Interleave positions in different sets. Put singletons last so
+    # every local JOINX has exactly one possible source of band 2.
+    n = min(4, (len(extra) + 7) // 8 + i)
+    return [extra[j::n] for j in range(n)]
+
+
+def wide_set(group, target, i):
+    # The last channel in each multi-channel set takes band 2 from
+    # the first with unity gain. Fold the last signal into an earlier feed.
+    n = len(group)
+    join = int(n > 1)
+    direct = n - join
+    mask = sum(1 << ch for ch in group)
+    header = bits((3, n - 1), (19, mask >> 6), (2, 3), (6, 61))
+    header += '0' * (25 * (n - 1)) + bits((25, 1 << target), (7, 125))
+    for start in (1, 2):
+        header += bits((5, start)) * direct + bits((5, start - 1)) * join
+    header += '000' * direct + '001' * join + '00' * n + '101' * n + '110' * n + '1' * (24 * n)
+    audio = ''
+    for g in (2 * i, 2 * i + 1):
+        total = 3 * n - join
+        audio += '0' * total + '00010' * total + '101110' * total + '101000000' * join
+        for j, ch in enumerate(group):
+            for b in range(3 if j < direct else 2):
+                audio += block(pulse(ch, g, b))
+        audio += '1' * 16
+    return set_header(header) + byte_pack(audio)
+
+
+def wide_unit(count, i, doubled):
+    primary, groups, extra = WIDE[count]
+    sets = wide_groups(extra, i)
+    data = [wide_set(group, sets[j - 1][-1] if j else 1, i) for j, group in enumerate(sets)]
+    rear = xxch_frame(data, 25, primary)
+    core = core_frame(i, PRIMARY, 9, sum_front=i % 2, sum_surround=i // 2)
+    wire = PRIMARY + sum(sets, ())
+    high = x96([wire[j:j + 8] for j in range(0, len(wire), 8)], i, False) if doubled else b''
+    residual = xbr((PRIMARY,), i, (1, 32, 63) if doubled else (1,))
+    return components(core, 1, count, 48000, groups, residual, rear, high)
+
+
+def wide_speakers(tool, ffmpeg):
+    # Encode each result separately, including the subband butterflies.
+    # Undo the unit-gain folds in PCM after continuous synthesis.
+    samples = 0
+    for doubled in (False, True):
+        width, rate = (1024, 96000) if doubled else (512, 48000)
+        frames = width * UNITS
+        layer = 'x96' if doubled else 'xbr'
+        baseline = b''.join(unit(i, 5, layer, 48000, external=True, es=False) for i in range(UNITS))
+        roles = ('FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs')
+        bass = (external_decode(ffmpeg, baseline, roles, rate, frames) if ffmpeg else
+                native(tool, 'dts-hra', baseline, roles, rate, frames))['LFE']
+        main = [mono(tool, ch, 'xbr+x96' if doubled else 'xbr', ffmpeg, sum_front=ch in (1, 2),
+                     sum_surround=ch in (3, 4)) for ch in PRIMARY]
+        for count, (primary, _, extra) in WIDE.items():
+            groups = [wide_groups(extra, i) for i in range(UNITS)]
+            ref = dict(zip((0, 1, 2, 9, 10) if primary == 0x627 else PRIMARY, main))
+            ref[5] = bass
+            for ch in extra:
+                source = [next(g[0] if ch == g[-1] else ch for g in sets if ch in g) for sets in groups]
+                ref[ch] = mono(tool, ch, 'x96' if doubled else 'none', ffmpeg, band2=source)
+            ref = {ch: list(plane) for ch, plane in ref.items()}
+            for i, sets in enumerate(groups):
+                for target, group in zip([1] + [s[-1] for s in sets[:-1]], sets):
+                    for t in range(i * width, (i + 1) * width):
+                        ref[target][t] -= ref[group[-1]][t]
+            expected = {SPEAKERS[ch]: tuple(ref[ch]) for ch in PLAYBACK if ch in ref}
+            if len(set(expected.values())) != count or not all(map(any, expected.values())):
+                raise AssertionError('wide reference contains duplicate or silent channels')
+            stream = b''.join(wide_unit(count, i, doubled) for i in range(UNITS))
+            actual = native(tool, 'dts-native-auto', stream, tuple(expected), rate, frames)
+            check(f'{rate} Hz {count} speakers', actual, expected)
+            samples += count * frames
+    print(f'External XXCH 12, 16 and 25 speakers with SUMF/SUMS and JOINX: {samples} samples exact')
+
+
 def second_lfe(tool, monos, ffmpeg):
     # Tables 6-22 and 7-10. The additional subband signal is labelled
     # LFE2 in a 17-bit XXCH mask, and folded into the decimated Core LFE.
@@ -643,5 +739,6 @@ if __name__ == '__main__':
     combined(args.tool.resolve(), args.ffmpeg)
     surround_sets(args.tool.resolve(), args.ffmpeg)
     predicted_sets(args.tool.resolve(), args.ffmpeg)
+    wide_speakers(args.tool.resolve(), args.ffmpeg)
     high_sets(args.tool.resolve(), args.ffmpeg)
     high_joins(args.tool.resolve(), args.ffmpeg)
