@@ -1,6 +1,6 @@
-# C11 宿主示例
+# 宿主示例
 
-这些示例只使用安装后的 `ooa/ooa.h` 和 `OOA::ooa` 共享库目标。构建仅启用 C 编译器，程序通过标准输入输出文件接口读取数据、打印统计，全程无声执行。
+这些示例只使用安装后的 `ooa/ooa.h` 和 `OOA::ooa` 共享库目标。默认仅启用 C 编译器，程序通过标准输入输出文件接口读取数据、打印统计，全程无声执行。
 
 ## 构建
 
@@ -53,6 +53,18 @@ ABI 1.43 起，`ooa_c_dts input.dts mix 0` 按第一个节目的[多资产混音
 /tmp/ooa-examples/ooa_c_dts input.dtsuhd objects
 /tmp/ooa-examples/ooa_c_dts input.dtsx ace
 ```
+
+## DTS-UHD 对象播放队列
+
+[无声播放示例](dts_playout.cpp)使用 Full SDK 的 C 接口。配置示例工程时加 `-DOOA_BUILD_PLAYOUT_EXAMPLE=ON`，启用 C++20 和线程库。
+
+```sh
+ooa_dts_psr_playout input.dtsuhd 7.1.4 2880000 64 2 --paced
+```
+
+参数依次为 48 kHz DTS-UHD XLL 对象裸流、输出布局、预期总帧数、回调周期帧数与预存周期数。示例中音频长 60 秒。省略 `--paced` 时按最快速度读取。`--compare reference.f32` 可逐位核对交错 float32 参考数据，字节序与宿主一致。
+
+工作线程读取、解码和渲染。[播放队列](pcm_periods.hpp)一次发布当前访问单元内所有完整周期，回调每次取一个周期。读空时输出静音并保留原进度。`primed` 是启动门槛，`ready_at_start` 是开钟时观察到的可用周期数。`underruns` 计读空，`missed_periods` 计回调跨期。独立构建未装载测试分配探针，`allocations_in_callback` 为 `null`。
 
 ## TrueHD 兼容呈现与第四呈现
 

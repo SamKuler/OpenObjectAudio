@@ -454,10 +454,16 @@ if(BUILD_TESTING)
         add_test(NAME ooa.dts_uhd_host COMMAND ooa_dts_uhd_host_tests "${dts_fixture_dir}")
         set_tests_properties(ooa.dts_uhd_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
         if(TARGET ooa_renderer)
-            add_executable(ooa_dts_psr_playout tests/dts_psr_playout.cpp)
+            add_executable(ooa_dts_psr_playout examples/dts_playout.cpp)
+            target_include_directories(ooa_dts_psr_playout PRIVATE tests)
+            target_compile_definitions(ooa_dts_psr_playout PRIVATE OOA_PLAYOUT_CHECK_ALLOCATIONS=1)
             target_compile_features(ooa_dts_psr_playout PRIVATE cxx_std_20)
             set_target_properties(ooa_dts_psr_playout PROPERTIES CXX_EXTENSIONS OFF)
             target_link_libraries(ooa_dts_psr_playout PRIVATE ooa_shared Threads::Threads)
+            add_executable(ooa_pcm_periods_tests tests/pcm_periods_tests.cpp)
+            target_compile_features(ooa_pcm_periods_tests PRIVATE cxx_std_20)
+            set_target_properties(ooa_pcm_periods_tests PROPERTIES CXX_EXTENSIONS OFF)
+            add_test(NAME ooa.pcm_periods COMMAND ooa_pcm_periods_tests)
             add_executable(ooa_dts_uhd_seek_host tests/dts_uhd_seek_host.cpp)
             target_compile_features(ooa_dts_uhd_seek_host PRIVATE cxx_std_20)
             set_target_properties(ooa_dts_uhd_seek_host PROPERTIES CXX_EXTENSIONS OFF)
@@ -978,9 +984,10 @@ install(FILES include/ooa/ooa.h include/ooa/truehd_seek.hpp include/ooa/dts_seek
     include/ooa/dts_uhd_seek.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"
     FILES_MATCHING PATTERN "*.py")
-# The C host examples and their CMake project, built against the installed SDK.
+# Host examples and their standalone CMake project.
 install(FILES examples/CMakeLists.txt examples/README.md examples/c_capabilities.c examples/loaded_library.h examples/c_decode.c
     examples/c_render.c examples/c_iamf_player.c examples/c_truehd.c examples/c_dts.c examples/python_decode.py
+    examples/dts_playout.cpp examples/pcm_periods.hpp examples/playout_timing.hpp
     DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/examples")
 if(OOA_CLI_BOOST_PREFIX AND TARGET ooa_oamd_renderer)
     install(FILES examples/layouts/22.2.json

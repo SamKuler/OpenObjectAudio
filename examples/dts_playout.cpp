@@ -2,7 +2,12 @@
 // The worker decodes and renders whole AUs. The simulated device only reads
 // precomputed periods. Timing is diagnostic, never a CI pass criterion.
 #include <ooa/ooa.h>
+#include "pcm_periods.hpp"
+#include "playout_timing.hpp"
+
+#ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
 #include "fixtures/playout_measure.hpp"
+#endif
 
 #include <array>
 #include <cstdint>
@@ -141,10 +146,9 @@ void measure(const char* path, Target target, unsigned frames, unsigned period, 
     const std::size_t periods = (frames - 1) / period + 1;
     const std::size_t width = period * target.channels;
     const std::size_t samples = static_cast<std::size_t>(frames) * target.channels;
-    Ring ready(depth), spare(depth);
-    std::vector<float> slots(width * depth), buffer(width);
-    std::vector<Clock::time_point> published(depth);
-    for (unsigned i = 0; i < depth; ++i) spare.push(i);
+    // At 48 kHz one DTS-UHD AU spans at most eight 512-sample intervals.
+    playout::PcmPeriods queue(width, depth, 8 * 512 * target.channels);
+    std::vector<float> buffer(width);
     std::vector<double> copy_us(periods), wake_us(periods);
     double worst_wake{};
     std::vector<float> expected;
@@ -162,25 +166,14 @@ void measure(const char* path, Target target, unsigned frames, unsigned period, 
     const auto start = Clock::now();
     std::thread producer([&] {
         try {
-            std::size_t written{}, slot{};
+            std::size_t written{};
             worker.run(path, [&](std::span<const float> pcm) {
                 if (pcm.size() > samples - written) throw std::runtime_error("Unexpected extra frames");
-                while (!pcm.empty()) {
-                    const auto offset = written % width;
-                    if (!offset) {
-                        while (!spare.pop(slot)) {
-                            if (paced) std::this_thread::sleep_for(std::chrono::microseconds(50));
-                            else std::this_thread::yield();
-                        }
-                    }
-                    const auto n = std::min(width - offset, pcm.size());
-                    std::copy_n(pcm.data(), n, &slots[slot * width + offset]);
-                    pcm = pcm.subspan(n);
-                    written += n;
-                    if (written % width == 0 || written == samples) {
-                        published[slot] = Clock::now();
-                        ready.push(slot);
-                    }
+                written += pcm.size();
+                queue.publish(pcm, written == samples);
+                while (written != samples && queue.above_limit()) {
+                    if (paced) std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    else std::this_thread::yield();
                 }
             });
             if (written != samples) throw std::runtime_error("Stream ended before the expected frame count");
@@ -191,35 +184,37 @@ void measure(const char* path, Target target, unsigned frames, unsigned period, 
     });
 
     const auto primed = std::min<std::size_t>(periods, depth);
-    while (ready.size() < primed && !failed.load()) std::this_thread::yield();
+    while (queue.available() < primed && !failed.load()) std::this_thread::yield();
+    const auto ready_at_start = queue.available();
     const auto origin = Clock::now();
     const auto due = [&](std::size_t tick) { return origin + offset(tick, period, rate); };
-    std::size_t delivered{}, underruns{}, late_supply{}, missed{}, callback_allocations{};
+    std::size_t delivered{}, underruns{}, late_supply{}, missed{};
+#ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
+    std::size_t callback_allocations{};
+#else
+    constexpr auto callback_allocations = "null";
+#endif
     double energy{};
     while (delivered < periods && !failed.load()) {
         const auto tick = delivered + underruns;
         if (paced) std::this_thread::sleep_until(due(tick));
-        else if (!ready.size()) {
+        else if (!queue.available()) {
             std::this_thread::yield();
             continue;
         }
         const auto n = std::min(width, samples - delivered * width);
         const auto woke = Clock::now();
+#ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
         counting = true;
-        std::size_t slot;
+#endif
         Clock::time_point supplied;
-        const bool audio = ready.pop(slot);
-        if (audio) {
-            supplied = published[slot];
-            std::copy_n(&slots[slot * width], n, buffer.data());
-            spare.push(slot);
-        } else {
-            std::fill_n(buffer.data(), n, 0.f);
-        }
-        counting = false;
+        const bool audio = queue.pull(std::span(buffer).first(n), supplied);
         const auto end = Clock::now();
+#ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
+        counting = false;
         callback_allocations += allocations;
         allocations = 0;
+#endif
         if (paced) {
             wake_us[delivered] = Micros(woke - due(tick)).count();
             worst_wake = std::max(worst_wake, wake_us[delivered]);
@@ -239,12 +234,15 @@ void measure(const char* path, Target target, unsigned frames, unsigned period, 
     producer.join();
     const auto elapsed = Clock::now() - start;
     if (error) std::rethrow_exception(error);
+#ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
     if (callback_allocations) throw std::runtime_error("Allocation in callback");
+#endif
     if (mismatch) throw std::runtime_error("Queued PCM differs from reference");
     std::cout.precision(17);
     std::cout << "{\"layout\":\"" << target.name << "\",\"frames\":" << frames
               << ",\"access_units\":" << worker.decode_us.size() << ",\"period_frames\":" << period
               << ",\"periods\":" << delivered << ",\"primed\":" << primed
+              << ",\"ready_at_start\":" << ready_at_start
               << ",\"paced\":" << std::boolalpha << paced << ",\"energy\":" << energy
               << ",\"startup_us\":" << Micros(origin - start).count()
               << ",\"elapsed_us\":" << Micros(elapsed).count()

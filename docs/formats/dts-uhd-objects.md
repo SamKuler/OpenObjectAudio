@@ -660,17 +660,19 @@ build/ooa render build/psr-input/psr-long.dtsuhd --target 7.1.4 --dts-panner psr
 
 #### 按输出周期交付 PCM
 
-[无声测试宿主](../../tests/dts_psr_playout.cpp)从文件分块读取压缩字节，调用 C 接口解码和渲染，再把交错 PCM 分装到固定容量的队列。下例使用 7.1.4、2,880,000 个采样帧、每周期 64 帧和 8 个队列槽。
+[无声示例宿主](../../examples/dts_playout.cpp)从文件分块读取压缩字节，调用 C 接口解码和渲染，再把交错 PCM 分装到固定容量的队列。下例使用 7.1.4、2,880,000 个采样帧、每周期 64 帧和 8 个预存周期。
 
 ```sh
 build/ooa_dts_psr_playout build/psr-input/psr-long.dtsuhd 7.1.4 2880000 64 8 --paced
 ```
 
+[队列](../../examples/pcm_periods.hpp)按预存量加一个最大 AU 分配，48 kHz 下每个 AU 至多 4,096 帧。工作线程在剩余 PCM 回到预存量以内时才开始下一次解码。已渲染的 AU 一次发布全部完整周期，末尾不足一个周期的样本接到下个 AU，流结束时按剩余长度交付。即使工作线程尚未再次运行，回调也可以连续读完所有就绪周期。以 512 帧 AU、64 帧回调和预存 2 个周期为例，首个 AU 就能交付 8 个周期。
+
 48 kHz 下每帧 20.83 µs 是整条链路的平均时间份额。一帧含全部声道在同一时刻的采样值。64 帧覆盖 1.333 ms 的音频，512 帧 AU 覆盖 10.667 ms。队列可吸收短时延迟。每点耗时用于比较连续改变方向的积分成本，码流的实际工作量还取决于对象数和元数据更新频率。
 
 | 统计 | 口径 |
 | --- | --- |
-| `startup_us` | 创建工作线程到队列预存完成的墙钟时间。`primed` 计预存周期数 |
+| `startup_us` | 创建工作线程到队列预存完成的墙钟时间。`primed` 为启动门槛，`ready_at_start` 计开钟前已就绪的周期数 |
 | `decode_us`、`render_us`、`work_us` | 每个 AU 的读文件与解码、渲染及两者合计。释放帧、填充队列和等待空槽另占时间。`over_au_duration` 计合计耗时超过该 AU 音频时长的次数 |
 | `thread_cpu_us`、`slowest_au_cpu_us` | 提交线程的每 AU CPU 时间分布，以及墙钟最长 AU 对应的线程 CPU 时间。其他线程的计算和调度等待均在计时范围外，平台缺少该时钟时返回 `null` |
 | `delivered_wake_us`、`copy_us` | 成功交付时的唤醒迟到量、回调耗时。`max_wake_us` 覆盖所有周期 |

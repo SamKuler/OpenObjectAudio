@@ -136,8 +136,12 @@ def check_playout(host, root):
             cmd = [host, root / "psr-extent.dtsuhd", target, str(frames), str(period), str(depth)]
             stats = json.loads(subprocess.check_output([*cmd, "--compare", reference], timeout=30))
             count = math.ceil(frames / period)
-            if (stats["periods"] != count or stats["primed"] != min(depth, count)
-                    or stats["underruns"] or stats["allocations_in_callback"]):
+            # Each 512-frame AU is published in full. Even with depth=1
+            # the consumer can use every complete period in that first AU.
+            primed = min(depth, count)
+            if (stats["periods"] != count or stats["primed"] != primed
+                    or not max(primed, 512 // period) <= stats["ready_at_start"] <= min(count, depth + math.ceil(512 / period))
+                    or stats["underruns"] or stats["allocations_in_callback"] != 0):
                 raise SystemExit(f"PSR queue mismatch: {stats}")
 
 

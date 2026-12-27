@@ -44,22 +44,6 @@ void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
 void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
 
 namespace {
-using Clock = std::chrono::steady_clock;
-using Micros = std::chrono::duration<double, std::micro>;
-
-unsigned number(std::string_view s, unsigned limit) {
-    unsigned n;
-    const auto [end, err] = std::from_chars(s.data(), s.data() + s.size(), n);
-    if (err != std::errc{} || end != s.data() + s.size() || !n || n > limit)
-        throw std::runtime_error("Invalid count: " + std::string(s));
-    return n;
-}
-
-Clock::duration offset(std::size_t tick, unsigned period, unsigned rate) {
-    // Derive each boundary from the sample clock to avoid cumulative rounding.
-    return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(double(tick) * period / rate));
-}
-
 // Single producer, single consumer ring of period slot indices.
 struct Ring {
     std::vector<std::size_t> items;
@@ -83,20 +67,6 @@ struct Ring {
         return true;
     }
 };
-
-double percentile(std::vector<double>& values, double p) {
-    if (values.empty()) return 0;
-    const auto index = static_cast<std::size_t>(p * static_cast<double>(values.size() - 1) + .5);
-    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(index), values.end());
-    return values[index];
-}
-
-std::string summary(std::vector<double> values) {
-    char text[160];
-    const double max = values.empty() ? 0 : *std::ranges::max_element(values);
-    std::snprintf(text, sizeof text, "{\"p50\":%.2f,\"p90\":%.2f,\"p99\":%.2f,\"p999\":%.2f,\"max\":%.2f}",
-                  percentile(values, .5), percentile(values, .9), percentile(values, .99),
-                  percentile(values, .999), max);
-    return text;
-}
 } // namespace
+
+#include "../../examples/playout_timing.hpp"
