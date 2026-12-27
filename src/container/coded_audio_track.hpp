@@ -11,6 +11,7 @@ struct AudioSample {
     std::uint64_t decode_time;
     std::uint32_t entry;
     bool sync{true};
+    bool fragment_start{};
 };
 
 // Compare container duration with the cumulative coded sample count. Carry
@@ -101,9 +102,11 @@ struct CodedAudio {
         apply_sync_samples(track, table);
     }
 
-    static void fragment(const auto& track, const std::vector<Box>&, std::size_t first, std::uint64_t) {
-        if (first < track.samples.size() && !track.samples[first].sync)
-            invalid(track.samples[first].offset, "audio fragment must start with a sync sample");
+    static void fragment(auto& track, const std::vector<Box>&, std::size_t first, std::uint64_t) {
+        if (first == track.samples.size()) return;
+        auto& sample = track.samples[first];
+        if (!sample.sync) invalid(sample.offset, "audio fragment must start with a sync sample");
+        sample.fragment_start = true;
     }
 };
 

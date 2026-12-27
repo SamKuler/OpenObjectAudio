@@ -86,7 +86,7 @@ Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read,
     earcon_frames = {};
     bytes_.resize(sample.size);
     if (!read(sample.offset, bytes_)) return {Status::read_error, sample.offset, "cannot read mhm1 sample"};
-    bool config{}, frame{};
+    bool config{}, frame{}, trim_pending{};
     for (std::size_t at = 0; at < bytes_.size();) {
         const auto where = sample.offset + at;
         // Bound the event directory even for runs of two-byte fill packets.
@@ -100,6 +100,12 @@ Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read,
         if (packet.label > 16 && !earcon && !application_packet(packet.type))
             return {Status::unsupported, where, "unsupported auxiliary MHAS packet in mhm1"};
         // ISO/IEC 23008-3, 20.6.1. Each sample closes exactly one frame.
+        // A label-2049 cue has its own frame and trim sequence.
+        if (!earcon) {
+            if (trim_pending && packet.type != 2)
+                return {Status::invalid_data, where, "mhm1 truncation must precede its audio frame"};
+            trim_pending = packet.type == 17;
+        }
         switch (packet.type) {
         case 1:
             if (!sample.sync || config || frame) return {Status::invalid_data, where, "misplaced mhm1 configuration"};
@@ -107,8 +113,15 @@ Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read,
             break;
         case 2:
             if (frame) return {Status::invalid_data, where, "multiple frames in mhm1 sample"};
-            if (sample.sync && !config)
-                return {Status::unsupported, where, "mhm1 sync sample without in-band configuration"};
+            // ISO/IEC 23008-3 §20.6.1. The movie and each fragment start
+            // with a configuration. Once repeated it is required at every RAP.
+            if ((!offset || sample.fragment_start) && !config)
+                return {Status::invalid_data, where, "missing initial mhm1 configuration"};
+            if (sample.sync && offset) {
+                if (repeat_config_ && *repeat_config_ != config)
+                    return {Status::invalid_data, where, "inconsistent mhm1 sync sample configurations"};
+                repeat_config_ = config;
+            }
             frame = true;
             break;
         case 3:
@@ -125,6 +138,8 @@ Mp4Result SampleReader::read_sample(const Mp4Sample& sample, const ReadAt& read,
         if (!event.error.empty()) return {Status::invalid_data, where, std::string(event.error)};
         if (packet.type == 2 && sample.sync && !event.independent)
             return {Status::invalid_data, where, "dependent frame in mhm1 sync sample"};
+        if (packet.type == 2 && sample.sync && !config && !event.preroll)
+            return {Status::unsupported, where, "expected AudioPreRoll for mhm1 sync sample reusing configuration"};
         if (earcon || packet.type == 2) {
             auto side = earcons_.push(packet, where, extract_earcons_);
             if (!side.error.empty()) return {Status::invalid_data, where, std::string(side.error)};

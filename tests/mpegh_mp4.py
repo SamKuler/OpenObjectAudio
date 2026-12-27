@@ -435,6 +435,35 @@ class MhmMovies(MovieTest):
                                  ([good], [False]), ([good, good], [True, False])]:
                 self.inspect(wrap(*frames, sync=sync, boxes=MHAC, start=start)[0], reject=True)
 
+    def test_single_config_sync_points(self):
+        cfg, frame = packet(1, ROLL_CONFIG), packet(2, ROLL_AU)
+        head = cfg + frame
+        for start in (None, (1 << 33) + 81):
+            data, pos = wrap(head, frame, frame, start=start)
+            rows = self.inspect(data)
+            self.assertEqual([s['type'] for s in rows], [1, 2, 2, 2])
+            for i, row in enumerate(rows[1:]):
+                self.assertEqual((row['mp4_sync'], row['independent'], row['config_offset']), (True, True, 0))
+                self.assertEqual(row['packet_file_offset'], pos + len(cfg) + i * len(frame))
+                self.assertEqual(row['decode_time'], (start or 0) + 1024 * i)
+                self.assertEqual(row['preroll'], rows[1]['preroll'])
+            for invalid in ((head, frame, head), (head, head, frame), (head, NEXT), (CFG + IFRAME, IFRAME)):
+                self.inspect(wrap(*invalid, start=start)[0], reject=True)
+        part, _ = wrap(head, start=1)
+        self.inspect(append_fragment(part, frame)[0], reject=True)
+
+    def test_truncation_order_at_sync_points(self):
+        cfg = packet(1, ROLL_CONFIG)
+        au = packet(2, ROLL_AU)
+        for extra in (packet(0, b'00', 0), BUFFER, packet(128, b'01', 1)):
+            for prefix in (cfg, b''):
+                # Control packets may precede the main-stream truncation.
+                frames = (cfg + au, prefix + extra + TRIM + au)
+                rows = self.inspect(wrap(*frames, ticks=[1024, 928])[0])
+                self.assertEqual(rows[-1]['clock_delta_ticks'], 0)
+                invalid = wrap(frames[0], prefix + TRIM + extra + au, ticks=[1024, 928])[0]
+                self.inspect(invalid, reject=True)
+
     def test_entry_and_stream_scope(self):
         good = CFG + IFRAME
         self.inspect(wrap(good)[0], stream=0, reject=True)

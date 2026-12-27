@@ -359,6 +359,27 @@ class StereoFD(unittest.TestCase):
                     self.assertEqual(info['decoded_access_units'], 3)
                     self.assertEqual(info['empty_edit_frames'], 96)
 
+    def test_single_config_preroll_sync_points(self):
+        # Sequential decoding must use its own overlap. A distinct embedded
+        # pre-roll signal would change the second AU if applied on re-entry.
+        cfg = packet(1, ROLL_CONFIG)
+        first = cfg + packet(2, initial())
+        prior = frame(GAINS[2], '0')
+        second = TRIM + packet(2, frame(GAINS[1], roll_extension(prior=prior)))
+        third = packet(2, frame(GAINS[2], '0'))
+        pcm = reference([VARIABLE[0][1], *map(tones, GAINS)])[N:]
+        expected = pcm[:N] + pcm[N+96:]
+        for start in (None, 10081):
+            origin = start or 0
+            data, _ = wrap(first, second, third, start=start, sync=[True, True, False],
+                           ticks=[N, N-96, N], edits=[(N, origin + N-1), (128, origin)])
+            info = self.check(data, expected, 3, *TRACK)
+            self.assertEqual(info['embedded_preroll_units'], 2)
+            self.check(data, expected[N-1:2*N-1] + expected[:128], 3, *MOVIE)
+            self.check(data, expected[N:], 2, *TRACK, '--preroll', '1')
+            mixed, _ = wrap(first, second, first, start=start)
+            self.run_file(mixed, *TRACK, error=1)
+
     def test_rounded_end_does_not_advance_replay(self):
         # An AU ends at 21 1/3 ms. The muxer rounded its duration to 22 ms.
         data, _ = movie([CFG + packet(2, frame(GAINS[0]))], [N], b'mhm1', b'', scale=48000,

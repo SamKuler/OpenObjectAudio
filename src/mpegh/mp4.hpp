@@ -39,6 +39,7 @@ class SampleReader {
     MpeghStream stream_;
     MpeghEarcons earcons_;
     bool extract_earcons_;
+    std::optional<bool> repeat_config_; // Configuration policy of sync samples after the first.
 
 public:
     explicit SampleReader(bool extract_earcons = false) : extract_earcons_(extract_earcons) {}
