@@ -743,10 +743,9 @@ struct FixedRay {
 
 // Every cap wider than 300 degrees blends towards the same sphere.
 struct Sphere {
-    std::optional<PsrLayout> layout;
     std::array<FixedRay, (360 / ring_degrees) * bearings.size()> nodes{};
 
-    explicit Sphere(std::optional<PsrLayout> target) noexcept : layout(target) {
+    explicit Sphere(std::optional<PsrLayout> target) noexcept {
         unsigned i = 0;
         CapGrid(90., 360).samples(0., 1., {}, [&](Vector p, double, RayHint*) {
             nodes[i++] = FixedRay(target, p);
@@ -760,8 +759,22 @@ struct Sphere {
     }
 };
 
+// All workers use the same 72 fixed rays per layout. Build them alongside
+// the bearing and fold tables, keeping each sample's weight in Sphere::add.
+struct FixedSpheres {
+    Sphere surround51{std::nullopt}, surround71{PsrLayout::surround_7_1},
+           surround54{PsrLayout::surround_5_1_4}, surround74{PsrLayout::surround_7_1_4};
+
+    const Sphere& operator[](std::optional<PsrLayout> layout) const noexcept {
+        if (!layout) return surround51;
+        if (*layout == PsrLayout::surround_7_1) return surround71;
+        if (*layout == PsrLayout::surround_5_1_4) return surround54;
+        return surround74;
+    }
+};
+inline const FixedSpheres fixed_spheres;
+
 struct ExtentScratch {
-    std::optional<Sphere> sphere;
     // Above 330° the fixed longitude contribution depends on latitude and
     // spread, but not on the moving centre's longitude. Keep the weighted
     // half-grid intact so the summation order is unchanged on a cache hit.
@@ -833,8 +846,7 @@ template<class Sum>
 inline void finish(std::optional<PsrLayout> layout, Sum& sum, const Sum& half, double full,
                    ExtentScratch* scratch) noexcept {
     if (full > 0 && scratch) {
-        if (!scratch->sphere || scratch->sphere->layout != layout) scratch->sphere.emplace(layout);
-        scratch->sphere->add(sum, full);
+        fixed_spheres[layout].add(sum, full);
     } else if constexpr (std::is_same_v<Sum, Accumulator>) {
         if (full > 0)
             CapGrid(90., 360).samples(0., full, {}, [&](Vector p, double w, RayHint*) { sum.add(layout, p, w); });

@@ -223,9 +223,19 @@ struct Hull {
             // Fold left/right to identify the supporting face. Use
             // signed y for both diagonals of the rear or polar quad.
             const double split = aft > 0 ? back - ry * z : diagonal_slope * (x - fx * z) + fy * z;
-            return (x > fx * z + side_slope * std::max(span, 0.)) | ((aft > 0) << 1) |
-                   ((span > 0) << 2) | ((x < fx * z + front_slope * span) << 3) |
-                   ((side > ry * z + back) << 4) | ((span > rim_slope * (x - fx * z)) << 5) |
+            // A height speaker on the same azimuth as its base speaker
+            // gives a radial edge. The front projection can differ by one
+            // rounding step. The selected face still needs an interior hit.
+            const double offset = fx - front_slope * fy;
+            // Include the radial line so its intersection with the rear
+            // boundary at the pole retains the overhead face.
+            const bool past_front = -epsilon < offset && offset < epsilon
+                                      ? x <= front_slope * side : x < fx * z + front_slope * span;
+            const double rear_edge = ry == -back_slope * rx ? -back_slope * x : ry * z + back;
+            const double side_edge = side_slope == 0. ? fx * z : fx * z + side_slope * std::max(span, 0.);
+            return (x > side_edge) | ((aft > 0) << 1) |
+                   ((span > 0) << 2) | (past_front << 3) |
+                   ((side > rear_edge) << 4) | ((span > rim_slope * (x - fx * z)) << 5) |
                    ((y > 0) << 6) | ((y > -split) << 7) | ((y < split) << 8);
         }
     } regions{};
