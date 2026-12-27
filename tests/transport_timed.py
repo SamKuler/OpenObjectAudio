@@ -309,6 +309,75 @@ class TimedCapture(unittest.TestCase):
                     for i in (0, 1, 2, 4, 5, 6, 7)]
         self.check([(0, before), (len(before) // 16, after)], *expected, pipe=True)
 
+    def test_pbr_loss_keeps_nested_preambles_inside_their_periods(self):
+        # The prediction completes an XLL header begun in the sync AU.
+        # Embed an entire shorter IEC sequence in each half of its audio.
+        lead, tail = track(self.root / 'objects-192000-long-lead.dtsuhd').samples
+        short = track(self.root / 'objects-pbr-reference.dtsuhd').samples[0]
+        restart = track(self.root / 'objects-pbr.dtsuhd').samples[4:]
+        stop = pause(93) + pause(0, stop=True)
+        period = 32768
+        for mapping in ('raw', 'fefe'):
+            with self.subTest(mapping=mapping):
+                fefe = mapping == 'fefe'
+                nested = reference([short], 2048, 4, 1, fefe)[0]
+                data = bytearray(tail)
+                for i in range(2):
+                    pos = i * (len(data) // 2) + 512 - (20 if fefe else 9)
+                    data[pos:pos + len(nested):2] = nested[1::2]
+                    data[pos + 1:pos + len(nested):2] = nested[::2]
+                first, both = (reference([au], period, 2, 2, fefe)[0] for au in (lead, data))
+                recovered = reference(restart, 2048, 4, 2, fefe)[0]
+                initial = stamped(lead, 0, mapping=mapping, frames=16384, bursts=2)
+                self.check([(0, first + both)], initial,
+                           stamped(data, 16384, mapping=mapping, frames=16384, bursts=2))
+                # Either the first or the second period survives. The same
+                # sync AU follows a STOP on the original capture clock.
+                for i in range(2):
+                    part = both[i * period:(i + 1) * period]
+                    at = 16384 + i * 8192
+                    chunks = [(0, first), (at, part[:8]), (at + 2, part[8:512]),
+                              (at + 128, part[512:]), (32768, stop + recovered)]
+                    self.check(chunks, initial,
+                               stamped(restart[0], 32774, 1, mapping=mapping, frames=2048,
+                                       skipped=period, missing=8192, pauses=6, hint=93),
+                               *(stamped(au, 32774 + j * 2048, 1, mapping=mapping, frames=2048)
+                                 for j, au in enumerate(restart[1:], 1)))
+                # At cold entry Pa can follow a partial carrier period.
+                # A cut or broken stuffing reopens the tentative payload.
+                final = both[period:]
+                self.check([(0, bytes(12) + final + nested)],
+                           stamped(short, 8195, skipped=period + 12, mapping=mapping, frames=2048, factor=1))
+                trailing = dict(type='trailing_discard', discarded_bytes=period - 512 - len(nested),
+                                missing_carrier_frames=0)
+                for candidate in (final[:512 + len(nested)], final[:-1] + b'X'):
+                    self.check([(0, candidate)],
+                               stamped(short, 128, skipped=512, mapping=mapping, frames=2048, factor=1),
+                               tail=trailing if len(candidate) == period else None)
+                # One fewer missing frame places the claimed first Pa
+                # inside the previous AU. Its interval rules out that claim.
+                resume = 2048 + 8191
+                self.check([(0, nested), (resume, final)],
+                           stamped(short, 0, mapping=mapping, frames=2048, factor=1),
+                           stamped(short, resume + 128, 1, mapping=mapping, frames=2048, factor=1,
+                                   skipped=512, missing=8191), tail=trailing)
+
+    def test_capture_continuation_requires_aligned_associated_pa(self):
+        # Burst 1 of 4. Without burst 0 the 01 byte can be raw audio.
+        short = track(self.root / 'objects-pbr-reference.dtsuhd').samples[0]
+        nested = reference([short], 8192, 4, 2, False)[0]
+        prefix = struct.pack('<5H', 0xf872, 0x4e1f, 0x0d11, 8 + len(nested), 0x4601) + bytes(6)
+        part = (prefix + nested).ljust(65536, b'\0')
+        at = len(prefix + nested) + 16
+        auxiliary = reference([short], 4096, 8, 2, False)[0]
+        aligned = interleave(part, (2, at, 4096, auxiliary))
+        self.check([(0, aligned + nested)], stamped(short, 4096, lanes=8, frames=2048, skipped=len(part)))
+        # Moving an associated Pa by one stereo pair contradicts the
+        # captured eight-lane carrier. Search can recover the inner AU.
+        shifted = interleave(part, (2, at + 4, 4096, auxiliary))
+        self.check([(0, shifted + nested)], stamped(short, 1, lanes=8, frames=2048, skipped=16),
+                   stamped(short, 4096, 1, lanes=8, frames=2048, skipped=len(part) - len(prefix + nested)))
+
     def test_gap_drains_earlier_candidates(self):
         # A false 65536-byte period conceals two valid sequences. Both
         # must be delivered on the old clock before applying the gap.

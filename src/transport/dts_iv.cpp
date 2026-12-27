@@ -120,6 +120,19 @@ bool DtsIvHeader::invalid_associated_payload(Bytes wire) {
     return prefix == Prefix::invalid || (prefix == Prefix::ready && invalid_spacing(wire, false));
 }
 
+bool DtsIvHeader::capture_continuation(Bytes wire, unsigned stride, std::uint64_t contiguous, std::uint64_t elapsed) {
+    if (!uhd || wire.size() < 10) return false;
+    const MbControl control{wire[9]};
+    const auto preceding = control.index() * period_bytes / stride;
+    if (!control.valid() || preceding <= contiguous || preceding > elapsed) return false;
+    // Without the first fragment, Pc and MaxBursts still fix the AU
+    // duration on a stamped carrier. Of the TS 103 491 §6.4.6 clocks,
+    // only 512 × (1, 2, 4, 8) ticks fit a power-of-two burst period.
+    const auto ticks = period_bytes * control.count() / (4 * stride);
+    if (ticks < 512 || ticks > 4096) return false;
+    return !invalid_spacing(wire, true) && !(stride == 16 && stereo_only);
+}
+
 bool DtsIvHeader::invalid_spacing(Bytes wire, bool allow_associated) {
     // IEC 61937-1 §§6.1.6, 6.3. The period ends at the next Pa of
     // the same stream. Other services can occupy its unused space.

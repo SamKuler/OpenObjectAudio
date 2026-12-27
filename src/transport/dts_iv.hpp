@@ -26,6 +26,8 @@ struct DtsIvHeader {
     std::string_view read_hd_wrapper(Bytes wire) noexcept;
     // Search can begin inside another service. Bytes extend only to its last word.
     bool invalid_associated_payload(Bytes wire);
+    // The first Pa predates the continuous capture and follows any delivered AU.
+    bool capture_continuation(Bytes wire, unsigned stride, std::uint64_t contiguous, std::uint64_t elapsed);
     // One pause interval in bytes. The lookahead may include further
     // preambles. Nullopt requests more input, zero indicates bad framing.
     std::optional<std::size_t> pause_length(Bytes wire, bool aligned, bool at_end) const noexcept;

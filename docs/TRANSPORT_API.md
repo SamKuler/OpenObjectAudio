@@ -285,6 +285,10 @@ build/ooa unpack dts-iv capture.iec recovered.dts --clock capture.txt > segments
 - 音频突发和一段暂停的首个前导从载波帧的第一通道开始。段内的暂停记录按 IEC 60958 立体声对齐。时钟跳变时，接收器先交付此前已收齐的 AU，再清除解析历史。新段从下一个可独立初始化的 AU 开始。跳过的残片和续帧计入 `discarded_bytes`。
 - 宿主根据 `segment_index` 重置解码器。`capture_first_carrier_frame` 定位该 AU 在录制中的起点，实际声音起点还取决于解码预取。接收器按原样交付压缩 AU，补偿缺失时长由宿主决定。首个 `END` 的剩余缺帧和丢弃字节由 `trailing_discard` 报告。
 
+**中断的 DTS-UHD 序列。** 定时接收遇到分片中断时，已经逐片通过校验的完整周期计入丢弃字节，搜索从尚待确认的周期继续。若整个序列的目录或音频校验失败，接收器仍会回查缓存。
+
+从采集开头或时钟缺口后读到[续片](formats/dts-transport-reference.md#采集边界的续片)时，接收器用当前 Pa 的帧号减去 `BurstIndex × 每周期载波帧数`，推算首片的位置。首片落在本次连续采集之前，且与此前交付的 AU 时间区间相容时，接收器等待这个续片的完整周期。周期、控制字和填充均通过检查后，整片计入 `discarded_bytes`，载荷中的 Pa、Pb 保持为压缩数据。周期截断或声明与时钟矛盾时，继续在实收字节中搜索。
+
 ### 载波与暂停时钟
 
 `first_carrier_frame / carrier_rate_hz` 为起点秒数，`carrier_frames` 覆盖当前 AU 的全部突发。profile 1 的 `nominal_delay_frames` 为帧时长加上时长除以 `delay_factor` 的结果，单位为载波帧。profile 0 的两个延迟字段置零，表示该计算不适用。设备和扬声器的实际延迟另测。

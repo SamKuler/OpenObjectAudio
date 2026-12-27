@@ -209,6 +209,7 @@ struct ooa_transport_receiver {
     struct Capture {
         std::uint64_t next{}, missing{};
         unsigned rate{}, stride{1};
+        std::uint64_t start_offset{}; // First byte after the last clock gap.
 
         bool accepts(const ooa_transport_delivery& b, const Periods* periods) const {
             const auto hz = b.carrier_rate_hz;
@@ -298,11 +299,16 @@ struct ooa_transport_receiver {
         return available + extra.size() == length;
     }
 
-    void restart() {
-        // A clean change of mapping or carrier can start at exactly this
-        // Pa. Retry it once without history. A failed cold candidate must
-        // instead advance, even when its period is incomplete at EOF.
-        if (!reader.carrier_rate) advance(capture.stride);
+    void restart(bool sequence_error = false) {
+        if (capture.rate && reader.pending() && !sequence_error) {
+            // A later interruption leaves the earlier, validated periods
+            // intact. Resume at the first unverified Pa.
+            advance(checked);
+        } else if (!reader.carrier_rate) {
+            // A locked receiver retries the same Pa without history for a
+            // clean format change. A failed cold candidate must advance.
+            advance(capture.stride);
+        }
         clear_history();
     }
 
@@ -552,12 +558,26 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
         auto period = candidate().subspan(checked);
         if (complete) period = period.first(header.period_bytes);
         if (header.period_bytes && !header.pause) {
+            if (acquiring && capture.rate && !reader.pending()) {
+                const auto contiguous = (offset - capture.start_offset) / capture.stride;
+                const auto elapsed = last_end ? (offset - last_end) / capture.stride + capture.missing : UINT64_MAX;
+                if (header.capture_continuation(period, capture.stride, contiguous, elapsed)) {
+                    // Keep an orphan's payload opaque only if the entire
+                    // period arrives. A truncated candidate remains searchable.
+                    if (complete) {
+                        advance(period.size());
+                        clear_history();
+                        continue;
+                    }
+                    if (!draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
+                }
+            }
             // A false long period can already contain the next complete
             // AU. Check the available prefix before waiting for more data.
             const auto result = reader.push(header, period, sync != nullptr);
             if (!result.error.empty()) {
                 if (!sync) return reject(result.error, result.sequence_error ? offset : offset + checked);
-                restart();
+                restart(result.sequence_error);
                 continue;
             }
         }
@@ -627,6 +647,7 @@ ooa_transport_status ooa_transport_receiver::read_timed(ooa::iec::Bytes& input, 
         clear_history();
         capture.missing += block->first_carrier_frame - capture.next;
         capture.next = block->first_carrier_frame;
+        capture.start_offset = offset;
     }
     const auto size = input.size();
     const auto status = read(input, unit, &out.sync);
