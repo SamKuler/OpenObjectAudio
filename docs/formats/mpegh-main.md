@@ -304,9 +304,9 @@ ABI 1.70 的 `OOA_CAP_MPEGH_FD_BED` 对应单个声道组。C 宿主以 `OOA_MPE
 | CICP 17、18 | 在 6 后附加 Tfl Tfr Tfc Tbl Tbr TC。18 在 Ls Rs 后插入 Lb Rb |
 | CICP 19 | L R C LFE Lb Rb Lss Rss Tfl Tfr Tbl Tbr |
 | 显式列表（类型 1） | 逐路保留扬声器索引，`cicp_layout=0`。例如[自写 9.1.6](../../tests/fixtures/mpegh_explicit.py)的索引依次为 0、1、2、3、8、9、13、14、15、16、17、18、20、21、23、24 |
-| [灵活布局（类型 2）](#灵活声床) | 原样输出时按展开顺序交付精确匹配的 CICP 扬声器索引。选取被动矩阵时按源角度展开，输出目标布局 |
+| [灵活布局（类型 2）](#灵活声床) | 原样输出时按展开顺序交付精确匹配的 CICP 扬声器索引。选取编码矩阵时按源角度展开，输出目标布局 |
 
-LC Level 4 的 CICP 13 可以交付 24 路原始声道，或按码流提供的[被动矩阵](#声床下混矩阵)输出较小布局。直接输出时，C 宿主先用 `OOA_CAP_MPEGH_FD_BED` 和 `OOA_MPEGH_FD_BED_22_2` 查询能力，再将该标志与 `OOA_MPEGH_FD_BED` 组合创建读取器。该组合适用于单个普通声道组。选择对象、MAE、HOA 或下混矩阵时使用各自的标志。工具和 Python 自动为普通声床启用已协商的 24 路输出。
+LC Level 4 的 CICP 13 可以交付 24 路原始声道，或按码流提供的[编码矩阵](#声床下混矩阵)输出较小布局。直接输出时，C 宿主先用 `OOA_CAP_MPEGH_FD_BED` 和 `OOA_MPEGH_FD_BED_22_2` 查询能力，再将该标志与 `OOA_MPEGH_FD_BED` 组合创建读取器。该组合适用于单个普通声道组。选择对象、MAE、HOA 或下混矩阵时使用各自的标志。工具和 Python 自动为普通声床启用已协商的 24 路输出。
 
 CICP 13 的两路低频依次标为 LFE2、LFE3。其 CICP 索引 26、36 对应 `OOA_LFE` 和 `OOA_LFE2`。同方向的两个全频声道使用索引 27、28，分别是 Bfl、Bfr。Bfc 使用索引 29。通道排列取自 `cicp_speakers`，不能只依据角度合并。见 [C11 逐路 PCM 验证](../../tests/mpegh_host.c)。
 
@@ -324,7 +324,7 @@ ABI 1.113 起，`OOA_CAP_MPEGH_FD_BED` 的 `OOA_MPEGH_FD_BED_22_2_INDEXED` 子�
 
 - 索引沿用类型 1 的支持范围。角度按 1° 或 5° 精度解码，方位正值向左，仰角正值向上。镜像标志在当前声道之后添加方位相反、仰角相同、低频属性相同的一路。例如 (−110°, 35°) 加镜像按 31、30 展开。
 - 原样交付要求各路 OOA 角色互异。全频声道的方位与仰角须同时匹配[扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts#loudspeaker-geometry-table)中的标称值。LFE1 使用显式索引 3。角度偏离标称值、以角度描述 LFE 或角色重复时返回 `OOA_UNSUPPORTED`。屏幕专用索引保留在检查器。
-- 选择[被动矩阵](#声床下混矩阵)时，矩阵按展开后的源顺序使用实际角度和低频属性，允许非标角度、以角度描述的 LFE 和同一角色下的不同方向。每个源扬声器只占一路。例如 20、30 可以各自用不同的增益送往同一目标。此时 `cicp_layout`、`cicp_speakers` 和 `block.scene()` 均描述目标声床。
+- 选择[编码矩阵](#声床下混矩阵)时，矩阵按展开后的源顺序使用实际角度和低频属性，允许非标角度、以角度描述的 LFE 和同一角色下的不同方向。每个源扬声器只占一路。例如 20、30 可以各自用不同的增益送往同一目标。此时 `cicp_layout`、`cicp_speakers` 和 `block.scene()` 均描述目标声床。
 - 仅含一个声道组的节目要求参考布局和独立组布局展开后位置及顺序相同。原样交付时按参考布局报告 `cicp_layout`。含对象的节目按声床自身布局报告，前 B 路为展开后的声床，对象从槽 B 开始。类型 2 原样交付的布局编号为 0。声床位置在配置时确定，[MAE 位置偏移](#对象位置和下混条件)仍限动态对象。
 
 ## 声床下混矩阵
@@ -332,20 +332,20 @@ ABI 1.113 起，`OOA_CAP_MPEGH_FD_BED` 的 `OOA_MPEGH_FD_BED_22_2_INDEXED` 子�
 配置扩展 1（`downmixConfig()`）按 CICP 目标布局携带矩阵。`mpegh-fd --downmix-layout` 选择码流中对应的 `downmixId`，输出按目标扬声器顺序交错的 PCM。省略选项时，读取器检查扩展结构，保留源声床。以下命令分别选择立体声和 5.1，输入须带对应目标。
 
 ```sh
-ooa streams decode mpegh-fd bed.mhas stereo.f32le --downmix-layout 2 --downmix-eq
+ooa streams decode mpegh-fd bed.mhas stereo.f32le --downmix-layout 2 --downmix-eq --active-downmix
 ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-layout 6 --timeline movie
 ```
 
 - 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。LC Level 4 的 CICP 13（22.2）及其完整显式索引排列可用作矩阵输入。紧凑模板要求声道组声明对应的 CICP 预设。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
-- 执行被动矩阵，要求 `downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`。默认处理[输入均衡器](#输入均衡器)的平坦响应。指定 `--downmix-eq` 时也可处理频率相关的峰段。类型 1 缺少被动标志，Fraunhofer 解码器会启用主动下混，OOA 返回不支持。
-- 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。以均衡后的输入为 $x_i$，输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{(d_{ij}+s_i)/20}$。$d_{ij}$ 为矩阵增益，$s_i$ 为输入均衡器的整体增益，两者均以 dB 为单位。未分配均衡器时 $s_i=0$。整体增益仅在矩阵中计入。
+- 默认接收被动矩阵（`downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`）和平坦的[输入均衡器](#输入均衡器)响应。`--active-downmix` 另允许[主动下混](#主动下混)。两种模式中，频率相关的输入峰段均须指定 `--downmix-eq`。
+- 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。以均衡后的输入为 $x_i$，被动输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{(d_{ij}+s_i)/20}$。$d_{ij}$ 为矩阵增益，$s_i$ 为输入均衡器的整体增益，两者均以 dB 为单位。未分配均衡器时 $s_i=0$。整体增益仅在矩阵中计入。
 - [紧凑矩阵](../../src/mpegh/downmix.cpp)先把同一仰角、方位互为镜像的左右扬声器组成一项，正中和未配对的扬声器各占一项。镜像对以左侧为首，增益展开后恢复 PCM 槽序。`mixLFEOnlyToLFE=1` 时省略 LFE 与全频之间的路径，LFE 到 LFE 的存在位单独读取。
 
 ### 输入均衡器
 
 `equalizerPresent=1` 时，读取 [EqualizerConfig()](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=43) 中的峰值滤波器、整体增益和逐输入槽的选择。左右声道即使共用紧凑矩阵的一项，也能分别指定均衡器。多个输入可复用同一定义。按[编码端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_dmx_matrix_enc.c#L521-L559)和[解码端](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L198-L285)的字段顺序，整体增益只施加一次。峰段精度级 $p=0,1,2,3$ 分别对应 1、0.5、0.25、0.1 dB。整体增益取 $p'=\min(p+1,3)$，码宽为 $b=4+\mathrm{eqExtendedRange}+p'$，码值 $k$ 表示 $(k-2^{b-1})$ 个步长。
 
-按照 [libmpegh 的峰值响应](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L454-L480)，在中心频率和 Q 相同的条件下，两个等幅反号的分贝增益在每个频率上的幅度响应互为倒数。OOA 对每个选中的定义跳过 0 dB 峰段，并按频率、Q 原码和有符号增益步数精确配对。全部抵消后仅保留整体增益。其余峰段由 `--downmix-eq` 启用[分带下混](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_formatConverter.cpp#L561-L616)。主动下混与动态范围控制另行处理。
+按照 [libmpegh 的峰值响应](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L454-L480)，在中心频率和 Q 相同的条件下，两个等幅反号的分贝增益在每个频率上的幅度响应互为倒数。OOA 对每个选中的定义跳过 0 dB 峰段，并按频率、Q 原码和有符号增益步数精确配对。全部抵消后仅保留整体增益。其余峰段由 `--downmix-eq` 启用[分带下混](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_formatConverter.cpp#L561-L616)。
 
 给定频率 $f$、峰段中心 $f_c$、品质因数 $Q$ 和增益 $g$ dB，令 $A=(f^2-f_c^2)^2$，$B=f^2f_c^2/Q^2$。单段幅度为
 
@@ -357,7 +357,7 @@ $$
 
 **窗口与时钟**
 
-- 每次前进 256 点，取相邻两段 PCM 作 512 点实数变换。分析和合成都乘 $w[n]=\sin(\pi(n+1/2)/512)$，逆变换缩放 $1/512$，重叠相加后再按矩阵混合。平坦行只延迟相同的步长。整张矩阵均为平坦响应时保留直接混合和即时交付。
+- 每次前进 256 点，取相邻两段 PCM 作 512 点实数变换。分析和合成都乘 $w[n]=\sin(\pi(n+1/2)/512)$，逆变换缩放 $1/512$，被动下混在重叠相加后按矩阵混合，平坦行只延迟相同的步长。被动矩阵全部为平坦响应时直接混合并即时交付。
 - 每个 AU 含 1,024 点。最后 256 点需要下一帧的首个窗口。读取器先预读一帧，再按原始 AU 交付，结束时用最后一帧的 IMDCT 重叠尾部补全末窗。冷入口的内嵌预卷也经过均衡器。连续播放遇到相同配置保留历史。跳转若要逐样本复现原输出，需从更早的入口恢复完整的前一窗口。
 - 首尾裁剪在滤波之后执行。整帧裁掉仍推进历史。提示音跟随对应的主帧，电影剪辑和重复区间只引用已交付的有效样本。C 宿主在结束时[取出最后一帧](../HOST_API.md#mpeg-h-被动下混均衡)。
 
@@ -366,6 +366,32 @@ $$
 [回归](../../tests/mpegh_downmix.py)从六路不同的余弦中恢复各路有效增益。另以 libmpeghe `603275b` 的均衡配置写入函数生成四种精度的配置，给 5.1 到立体声的被动矩阵配置三个均衡器。每种精度分别测试六路同时输入和逐路激励，共 28 例，每例 6,144 帧。相对直接余弦合成与增益公式，OOA 的最大绝对差小于 2.74×10⁻⁸，mpeghdec `4448b69` 小于 6.51×10⁻⁵。该组整体增益为 −10.2 至 +2.2 dB。
 
 **高增益边界**。OOA 沿用 [libmpegh 的浮点计算](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L973-L1005)。单独测试扩展范围 +15.75 dB 时，线性增益约为 6.130558。mpeghdec 的[定点表示](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/include/FDK_formatConverter_intern.h#L124-L137)在接近 4 处[饱和](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_formatConverter.cpp#L599-L604)，此时两者输出不同。
+
+### 主动下混
+
+ABI 1.124 起，以 `OOA_CAP_MPEGH_FD_BED_DOWNMIX` 和单个标志 `OOA_MPEGH_FD_ACTIVE_DOWNMIX` 查询能力。创建读取器时使用 `OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX | OOA_MPEGH_FD_ACTIVE_DOWNMIX`，并填写目标布局。Python 对应 `library.can_decode_mpegh_active_downmix()` 和 `library.mpegh_reader(bed=True, downmix_layout=2, active_downmix=True)`。频率相关的输入均衡器还需 `OOA_MPEGH_FD_DOWNMIX_EQ` 或 `downmix_eq=True`。
+
+- `downmixConfigType=1` 按 [Fraunhofer 的缺省值](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asc.cpp#L301-L321)采用主动下混。`downmixConfigType=2` 要求 `immersiveDownmixFlag=0`，以 `passiveDownmixFlag=0` 选择主动下混。LC 的 [phaseAlignStrength](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=54) 须为零。主动模式按[自适应均衡强度 7](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L799-L810)处理。
+- 文件工具仅在实际执行主动矩阵时报告 `active_downmix=true`。`--active-downmix` 保留码流指定的被动模式。未启用主动模式却选中主动矩阵、非零相位对齐和沉浸式下混均返回不支持。
+
+[频带能量控制](../../src/mpegh/downmix.cpp)与输入均衡共用 512 点正弦窗和 58 个频带。对每个目标声道 $j$，设第 $i$ 路的输入频谱为 $X_i[k]$，输入峰段幅度为 $H_i[k]$。每步先计算路径频谱 $P_{ij}[k]=g_{ij}H_i[k]X_i[k]$ 以及混合频谱 $Y_j[k]=\sum_i P_{ij}[k]$。对频带 $b$ 分别计算目标能量和实际能量。
+
+$$
+T_{jb}=\sum_{k\in b}\sum_i |P_{ij}[k]|^2,\qquad
+R_{jb}=\sum_{k\in b}|Y_j[k]|^2.
+$$
+
+两者从零开始独立平滑，$\bar E_t=0.9565\bar E_{t-1}+0.0435E_t$。将该带内的 $Y_j[k]$ 乘以下列实数增益，再逆变换、加窗和重叠相加。
+
+$$
+a_{jb}=\operatorname{clip}\left(\sqrt{\frac{\bar T_{jb}}{10^{-35}+\bar R_{jb}}},10^{-10/20},10^{8/20}\right).
+$$
+
+计算次序及限幅取自 libmpegh 的[主动下混函数](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_process.c#L127-L258)和[常量](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_format_conv_defines.h#L38-L59)。例如两路相同信号等增益叠加时，能量比为 1/2，修正增益约 −3.01 dB。[逐样本测试](../../tests/mpegh_downmix.py)还核对部分反相抵消时的 +8 dB 上限和十二路同相时的 −10 dB 下限。
+
+**时钟**。主动模式始终需要后续 256 点。读取器在下一个外层 AU 到来后交付前一个 AU，保持原始起点和帧数。结束时用核心合成的重叠尾部补全末窗，宿主调用 `mpegh_finish` 直至 `OOA_END`。冷启动时参与解码的内嵌预卷、整帧裁剪和连续播放中的独立 AU 均推进能量历史。重置会清空历史。跳转要逐样本复现连续输出，须从同一冷入口开始计算。输入均衡与主动下混只产生一次预读。
+
+**独立对照**。55 组自写信号含 36 组 5.1 到立体声、22.2 到 16 个目标布局，以及三组带高频峰段的立体声到单声道长短窗切换。CLI 的 MHAS 与 C 接口的裸 AU 共 699,392 个输出值逐字节相同。直接余弦合成后用独立 FFT 按上式计算，最大绝对差小于 3.92×10⁻⁸。另把相同的合成输入和逐频点路径系数送入 [libmpegh 的格式转换器](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_process.c#L641-L761)，补偿 256 点后，最大绝对差小于 1.20×10⁻⁷。该外部对照范围为格式转换层，完整第三方解码链仍待验证。
 
 ### 紧凑模板
 
@@ -398,9 +424,9 @@ CICP 13 的 [24 路输入顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob
 - 稀疏矩阵的零游程码中，Fraunhofer 以 0 计头部、以 1 结束（[DecodeFlatCompactMatrix](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L351-L376)），与两者的增益码一致。libmpegh 在[此处](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L292-L323)以 1 计头部。OOA 采用 Fraunhofer 的读法。
 - 直接编码的增益中，libmpegh 取 `maxGain − index / 2^precisionLevel` dB（[解码增益](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L113-L147)）。Fraunhofer 的[对应分支](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L378-L404)舍去小数部分，也没有换到其定点 dB 格式。OOA 采用 libmpegh 的值。
 
-目标布局须匹配唯一的编码矩阵。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、同一组有多个矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
+执行矩阵时，按 [ISO/IEC 23008-9 §5.29.2](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=41) 检查集合内所有 `downmixId`，取值为 1–126 且互异。目标布局须匹配唯一的编码矩阵。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、同一组有多个矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
 
-文件工具的输出摘要中，`downmix_id` 标识所选矩阵，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引。源角度没有对应索引时，该项为 `null`，摘要同时给出等长的 `downmix_source_positions`。其中角度项含 `azimuth`、`elevation`（度）和 `lfe`（布尔值），已有索引的项为 `null`。`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出计入输入均衡器后的实际线性增益。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。
+文件工具的输出摘要中，`downmix_id` 标识所选矩阵，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引。源角度没有对应索引时，该项为 `null`，摘要同时给出等长的 `downmix_source_positions`。其中角度项含 `azimuth`、`elevation`（度）和 `lfe`（布尔值），已有索引的项为 `null`。`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出含输入均衡器整体增益的固定线性系数。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。
 
 宿主可通过 [C ABI 1.108](../HOST_API.md) 的 `OOA_MPEGH_FD_BED_DOWNMIX` 或 Python 的 `library.mpegh_reader(bed=True, downmix_layout=2)` 选择目标。矩阵明细由文件工具报告。Python 的 `block.scene()` 将目标方向绑定为 `DirectSpeakers`。同名输出按角色直送，例如 CICP 19 的后方对在侧方对之前，7.1.4 渲染器按侧方、后方顺序交付。
 
@@ -421,7 +447,7 @@ CICP 13 的 [24 路输入顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob
 | 逐项存在位和直接增益，libmpegh f7ff0ac | 114 + 1 | 5,117 | 6.01×10⁻⁸ |
 | 稀疏游程和 Rice 增益，Fraunhofer 4448b69 的 16 位定点输出 | 114 + 6 | 5,181 | 3.06×10⁻⁵ |
 
-235 份配置均恰好消费声明的矩阵位数。每份解码两个 1,024 点 AU，共 2,097,152 个输出样本值，与直接余弦合成后按上式混合的最大绝对差小于 4.59×10⁻⁸。上述外部对照覆盖矩阵解析和增益。外部 STFT 格式转换器的端到端 PCM 与延迟仍待验证。
+235 份配置均恰好消费声明的矩阵位数。每份解码两个 1,024 点 AU，共 2,097,152 个输出样本值，与直接余弦合成后按上式混合的最大绝对差小于 4.59×10⁻⁸。该组外部对照覆盖矩阵解析和增益。[主动下混](#主动下混)另有独立的 STFT 格式转换器对照。
 
 ## 低延迟对象元数据
 

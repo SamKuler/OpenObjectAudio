@@ -669,8 +669,10 @@ class DtsReader:
     accepts all combinations within a single family (kHz):
     8/16/32/64/128, 22.05/44.1/88.2/176.4 or 12/24/48/96/192.
     An external primary Core also permits 11.025 kHz output.
-    The lowest active ID sets the output rate. The reader reports the
-    longest filter lookahead across converted voices in output samples.
+    The lowest active ID in the first AU (including preroll) sets the
+    output rate. With ABI 1.124 a later primary may have another rate.
+    The reader reports the longest filter lookahead among the converted
+    voices of each output group, in output samples.
     Each frame waits for the next complete group. Drain the last frame
     with finish() or decode(). The filter lookahead in DtsInfo is already
     accounted for in the delivered timeline.

@@ -124,7 +124,7 @@ struct Peak {
 
 using Response = DownmixResponses::value_type;
 
-// 48 kHz passive downmix. Group widths measured from the windowed
+// 48 kHz downmix. Group widths measured from the windowed
 // impulse response of mpeghdec 4448b69. Bins 0..32 stand alone and
 // the last group includes Nyquist.
 constexpr auto edges = [] {
@@ -135,7 +135,7 @@ constexpr auto edges = [] {
         limits[i + 1] = limits[i] + (i < 33 ? 1 : widths[i - 33]);
     return limits;
 }();
-static_assert(edges.back() == DownmixEqualizer::hop + 1);
+static_assert(edges.back() == DownmixStft::hop + 1);
 
 // Evaluate the cascade in power, using reciprocal responses for cuts.
 // Each band's centre is its mean bin index times 24 kHz / 257.
@@ -440,7 +440,21 @@ Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout o
     return {};
 }
 
-struct DownmixEqualizer::Impl {
+void mix_pcm(std::span<const float> source, std::size_t inputs, std::span<const float> gains,
+             std::span<float> target) noexcept {
+    const auto outputs = gains.size() / inputs;
+    for (std::size_t n = 0; n < source.size() / inputs; ++n) {
+        const auto* x = &source[n * inputs];
+        auto* y = &target[n * outputs];
+        for (std::size_t o = 0; o < outputs; ++o) {
+            float sum = 0;
+            for (std::size_t i = 0; i < inputs; ++i) sum += x[i] * gains[i * outputs + o];
+            y[o] = sum;
+        }
+    }
+}
+
+struct DownmixStft::Impl {
     static_assert(std::is_same_v<kiss_fft_scalar, double>);
     struct FreePlan {
         void operator()(kiss_fftr_cfg plan) const noexcept { kiss_fftr_free(plan); }
@@ -450,40 +464,105 @@ struct DownmixEqualizer::Impl {
     Plan inverse{kiss_fftr_alloc(2 * hop, 1, nullptr, nullptr)};
     std::array<double, hop> rise;
     std::array<double, 2 * hop> windowed;
-    std::array<kiss_fft_cpx, hop + 1> spectrum;
+    using Spectrum = std::array<kiss_fft_cpx, hop + 1>;
+    using Energy = std::array<double, Response{}.size()>;
+    Spectrum spectrum;
 
     struct Filter {
         std::size_t channel;
         std::array<float, hop + 1> amplitude;
-        std::array<double, hop> tail{};
+    };
+    struct Bus {
+        Spectrum sum;
+        Energy power, target{}, realized{};
     };
     std::vector<Filter> filters;
+    std::vector<Bus> buses;
+    std::vector<std::array<double, hop>> tails;
     std::vector<float> previous;
 
-    explicit Impl(const DownmixResponses& responses) : previous(hop * responses.size()) {
+    Impl(std::size_t inputs, std::size_t active_outputs, const DownmixResponses& responses)
+        : buses(active_outputs), previous(hop * inputs) {
         if (!forward || !inverse) throw std::bad_alloc();
         for (std::size_t i = 0; i < hop; ++i)
             rise[i] = std::sin(std::numbers::pi * (i + .5) / (2 * hop));
-        for (std::size_t ch = 0; ch < responses.size(); ++ch) {
-            const auto& row = responses[ch];
-            if (flat(row)) continue;
+        for (std::size_t ch = 0; ch < inputs; ++ch) {
+            if (!active_outputs && flat(responses[ch])) continue;
             auto& filter = filters.emplace_back();
             filter.channel = ch;
+            if (responses.empty()) {
+                filter.amplitude.fill(1.f);
+                continue;
+            }
+            const auto& row = responses[ch];
             for (std::size_t b = 0; b < row.size(); ++b)
                 std::fill(filter.amplitude.begin() + edges[b], filter.amplitude.begin() + edges[b + 1], row[b]);
         }
+        tails.resize(active_outputs ? active_outputs : filters.size());
     }
 
-    void process(std::span<const float> in, std::span<float> out) noexcept {
-        // Keep one interleaved hop. The delayed samples are already
-        // final for flat rows and form the left half of every other window.
+    // Sum each path's power before mixing. The power of the complex sum
+    // also accounts for reinforcement and cancellation across paths.
+    void accumulate(Bus& bus, double gain) const noexcept {
+        for (std::size_t b = 0; b < bus.power.size(); ++b) {
+            double power = 0;
+            for (auto k = edges[b]; k < edges[b + 1]; ++k) {
+                const double r = spectrum[k].r * gain, i = spectrum[k].i * gain;
+                bus.sum[k].r += r;
+                bus.sum[k].i += i;
+                power += r * r + i * i;
+            }
+            bus.power[b] += power;
+        }
+    }
+
+    static void normalize(Bus& bus) noexcept {
+        // libmpegh f7ff0ac, active downmix: full adaptive EQ, no phase
+        // alignment. Each target channel has its own 58 pairs of histories.
+        constexpr double alpha = .0435;
+        for (std::size_t b = 0; b < bus.power.size(); ++b) {
+            double actual = 0;
+            for (auto k = edges[b]; k < edges[b + 1]; ++k) {
+                const auto [r, i] = bus.sum[k];
+                actual += r * r + i * i;
+            }
+            bus.target[b] = (1 - alpha) * bus.target[b] + alpha * bus.power[b];
+            bus.realized[b] = (1 - alpha) * bus.realized[b] + alpha * actual;
+            const auto gain = std::clamp(std::sqrt(bus.target[b] / (1e-35 + bus.realized[b])),
+                                         .31622776601683794, 2.51188643150958); // -10 to +8 dB
+            for (auto k = edges[b]; k < edges[b + 1]; ++k) {
+                bus.sum[k].r *= gain;
+                bus.sum[k].i *= gain;
+            }
+        }
+    }
+
+    void synthesize(Spectrum& bins, std::array<double, hop>& tail, std::span<float> out,
+                    std::size_t stride) noexcept {
+        kiss_fftri(inverse.get(), bins.data(), windowed.data());
+        // Both KISS transforms are unscaled. Apply the synthesis
+        // window and overlap the two contributions to this hop.
+        for (std::size_t i = 0; i < hop; ++i) {
+            const double head = rise[i] * windowed[i] / (2 * hop);
+            out[i * stride] = static_cast<float>(tail[i] + head);
+            tail[i] = rise[hop - 1 - i] * windowed[i + hop] / (2 * hop);
+        }
+    }
+
+    void process(std::span<float> source, std::span<const float> gains, std::span<float> target) noexcept {
+        // Delay all inputs together. Only passive flat inputs bypass the FFT.
         for (std::size_t i = 0; i < previous.size(); ++i)
-            out[i] = std::exchange(previous[i], in[i]);
+            std::swap(previous[i], source[i]);
         const auto channels = previous.size() / hop;
-        for (auto& filter : filters) {
+        for (auto& bus : buses) {
+            bus.sum = {};
+            bus.power = {};
+        }
+        for (std::size_t f = 0; f < filters.size(); ++f) {
+            const auto& filter = filters[f];
             for (std::size_t i = 0; i < hop; ++i) {
                 const auto index = i * channels + filter.channel;
-                windowed[i] = rise[i] * out[index];
+                windowed[i] = rise[i] * source[index];
                 windowed[i + hop] = rise[hop - 1 - i] * previous[index];
             }
             kiss_fftr(forward.get(), windowed.data(), spectrum.data());
@@ -491,30 +570,41 @@ struct DownmixEqualizer::Impl {
                 spectrum[k].r *= filter.amplitude[k];
                 spectrum[k].i *= filter.amplitude[k];
             }
-            kiss_fftri(inverse.get(), spectrum.data(), windowed.data());
-            // Both KISS transforms are unscaled. Apply the synthesis
-            // window and overlap the two contributions to this hop.
-            for (std::size_t i = 0; i < hop; ++i) {
-                const double head = rise[i] * windowed[i] / (2 * hop);
-                out[i * channels + filter.channel] = static_cast<float>(filter.tail[i] + head);
-                filter.tail[i] = rise[hop - 1 - i] * windowed[i + hop] / (2 * hop);
+            if (buses.empty()) {
+                synthesize(spectrum, tails[f], source.subspan(filter.channel), channels);
+            } else {
+                for (std::size_t o = 0; o < buses.size(); ++o) {
+                    const auto gain = gains[filter.channel * buses.size() + o];
+                    if (gain != 0) accumulate(buses[o], gain);
+                }
             }
+        }
+        if (buses.empty()) return mix_pcm(source, channels, gains, target);
+        for (std::size_t o = 0; o < buses.size(); ++o) {
+            normalize(buses[o]);
+            synthesize(buses[o].sum, tails[o], target.subspan(o), buses.size());
         }
     }
 };
 
-DownmixEqualizer::DownmixEqualizer(const DownmixResponses& responses) : impl_(std::make_unique<Impl>(responses)) {}
-DownmixEqualizer::DownmixEqualizer(DownmixEqualizer&&) noexcept = default;
-DownmixEqualizer& DownmixEqualizer::operator=(DownmixEqualizer&&) noexcept = default;
-DownmixEqualizer::~DownmixEqualizer() = default;
+DownmixStft::DownmixStft(std::size_t inputs, std::size_t active_outputs, const DownmixResponses& responses)
+    : impl_(std::make_unique<Impl>(inputs, active_outputs, responses)) {}
+DownmixStft::DownmixStft(DownmixStft&&) noexcept = default;
+DownmixStft& DownmixStft::operator=(DownmixStft&&) noexcept = default;
+DownmixStft::~DownmixStft() = default;
 
-void DownmixEqualizer::process(std::span<const float> in, std::span<float> out) noexcept {
-    impl_->process(in, out);
+void DownmixStft::process(std::span<float> source, std::span<const float> gains,
+                          std::span<float> target) noexcept {
+    impl_->process(source, gains, target);
 }
 
-void DownmixEqualizer::reset() noexcept {
+void DownmixStft::reset() noexcept {
     std::ranges::fill(impl_->previous, 0.f);
-    for (auto& filter : impl_->filters) filter.tail.fill(0.);
+    for (auto& tail : impl_->tails) tail = {};
+    for (auto& bus : impl_->buses) {
+        bus.target = {};
+        bus.realized = {};
+    }
 }
 
 } // namespace ooa::mpegh

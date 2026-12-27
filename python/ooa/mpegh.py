@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Iterable, Iterator
 
-from . import (F64, FEATURES, MPEGH_FD_BED_22_2, MPEGH_FD_DOWNMIX_EQ, MPEGH_FD_GROUP_SPREAD,
-               MPEGH_FD_METADATA_AT_END, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, CapabilityError,
-               Speaker, sized, unsigned)
+from . import (F64, FEATURES, MPEGH_FD_ACTIVE_DOWNMIX, MPEGH_FD_BED_22_2, MPEGH_FD_DOWNMIX_EQ,
+               MPEGH_FD_GROUP_SPREAD, MPEGH_FD_METADATA_AT_END, NEED_INPUT, OK, OUT_HEADER,
+               ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update, _has_field
 
@@ -444,11 +444,13 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     channels of a CICP 13 bed. With can_decode_mpegh_bed_22_2_indexed()
     (ABI 1.113), an explicit list of those indices keeps its declared order,
     including mirrored pairs. Its cicp_layout is zero.
-    With bed=True and mae=False, downmix_layout selects a coded passive
+    With bed=True and mae=False, downmix_layout selects a coded
     matrix by target CICP layout (1..63, ABI 1.108). The target must have
     fewer channels than the source. Reset retains the target.
-    With downmix_eq=True (ABI 1.120), a frequency-dependent matrix holds
-    one AU for lookahead. Call finish() until END to collect the last AU,
+    Frequency-dependent input EQ (downmix_eq=True, ABI 1.120) and
+    active processing (active_downmix=True, ABI 1.124) each require
+    explicit selection when signalled. They share one AU of lookahead.
+    Call finish() until END to collect the last AU,
     or use decode() for automatic draining. Reset drops the pending AU.
     For sources authored with completion-AU timing, metadata_at_end=True
     applies dependent OAM or fixed ambient HOA fragments on their last AU.
@@ -460,11 +462,11 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                  bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
                  mae: bool = False, positions: bool = False, downmix_id: int | None = None,
                  downmix_layout: int | None = None, downmix_eq: bool = False,
-                 metadata_at_end: bool = False):
+                 active_downmix: bool = False, metadata_at_end: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa),
                             ("mae", mae), ("positions", positions), ("downmix_eq", downmix_eq),
-                            ("metadata_at_end", metadata_at_end)):
+                            ("active_downmix", active_downmix), ("metadata_at_end", metadata_at_end)):
             _boolean(name, value)
         if bed + objects + hoa > 1:
             raise ValueError("bed, objects and hoa are mutually exclusive")
@@ -482,6 +484,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 raise ValueError("downmix_id requires mae=True")
         if downmix_eq and downmix_layout is None:
             raise ValueError("downmix_eq requires downmix_layout")
+        if active_downmix and downmix_layout is None:
+            raise ValueError("active_downmix requires downmix_layout")
         feature = "mpegh_fd"
         if downmix_layout is not None:
             if not bed or mae:
@@ -495,6 +499,10 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 if not library.can_decode_mpegh_downmix_eq():
                     raise CapabilityError("mpegh_fd_downmix_eq", recognized=library.abi >= (1, 120))
                 config.required_flags |= MPEGH_FD_DOWNMIX_EQ
+            if active_downmix:
+                if not library.can_decode_mpegh_active_downmix():
+                    raise CapabilityError("mpegh_fd_active_downmix", recognized=library.abi >= (1, 124))
+                config.required_flags |= MPEGH_FD_ACTIVE_DOWNMIX
         elif hoa:
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
             if library._capability(FEATURES.index("mpegh_fd_hoa_higher")).supported:

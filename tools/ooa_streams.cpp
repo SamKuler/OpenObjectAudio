@@ -1938,9 +1938,10 @@ const char* mpegh_speaker(SpeakerRole role, std::uint32_t index) {
 void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
                   mpegh::FdDecoder::Mode mode, std::optional<mpegh::InteractionOptions> mae,
                   std::optional<unsigned> downmix_layout, std::uint64_t preroll, bool movie_time,
-                  bool mix_earcons, bool downmix_eq, bool metadata_at_end, std::ostream& summary) {
+                  bool mix_earcons, bool downmix_eq, bool active_downmix, bool metadata_at_end,
+                  std::ostream& summary) {
     const bool direct_bed = mode == mpegh::FdDecoder::Mode::bed && !mae && !downmix_layout;
-    mpegh::FdDecoder decoder(mode, mae, downmix_layout, direct_bed, downmix_eq, metadata_at_end);
+    mpegh::FdDecoder decoder(mode, mae, downmix_layout, direct_bed, downmix_eq, metadata_at_end, active_downmix);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     mpegh::EarconMix mixer;
@@ -1966,7 +1967,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     const auto consume = [&](mpegh::FdResult result, std::uint64_t offset, const MpeghEarconPcm* cue = nullptr) {
         if (!result.error.empty()) fail(offset, result.error);
         if (!result.input_frames) return;
-        if (decoder.downmix_responses().empty()) {
+        if (!decoder.delayed_downmix()) {
             deliver(result, offset, cue);
         } else {
             if (result.ready) deliver(result, queued_offset, queued_cue ? &*queued_cue : nullptr);
@@ -2091,6 +2092,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
             summary << ']';
         }
         summary << ']';
+        if (decoder.active_downmix()) summary << R"(,"active_downmix":true)";
         const auto& responses = decoder.downmix_responses();
         if (!responses.empty()) {
             summary << R"(,"downmix_eq_bands":[)";
@@ -2676,7 +2678,7 @@ constexpr const char* usage =
     "    channel groups in the presentation layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP [--downmix-eq]] [--metadata-timing ooa-end] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP [--downmix-eq] [--active-downmix]] [--metadata-timing ooa-end] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
 #ifdef OOA_HAVE_MPEGH_FDP
@@ -2697,9 +2699,10 @@ constexpr const char* usage =
     "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
     "    mpegh-fd exports 22.2 in CICP 13 table order or the declared order of its 24 indices.\n"
     "    LFE2 (26) and LFE3 (36) keep their identities in either order.\n"
-    "    mpegh-fd --downmix-layout CICP applies a coded passive bed matrix to a smaller speaker layout.\n"
+    "    mpegh-fd --downmix-layout CICP applies a coded bed matrix to a smaller speaker layout.\n"
     "    --metadata-timing ooa-end applies dependent OAM or fixed ambient HOA updates on their last fragment.\n"
     "    --downmix-eq enables frequency-selective input EQ and compensates the filter delay.\n"
+    "    --active-downmix allows authored active matrices with a one-AU lookahead.\n"
     "    mpegh-fd and mpegh-mae accept --earcon-mix ooa-v1 for timed MHAS or mhm1 cues on speaker beds.\n"
 #endif
     "ooa streams inspect mpegh-earcon INPUT [--coded-stream MP4_TRACK] [--timeline programme|movie]\n"
@@ -2889,7 +2892,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || xll));
     std::optional<std::uint64_t> preroll;
     std::optional<unsigned> downmix_id, downmix_layout;
-    bool downmix_eq{}, metadata_at_end{};
+    bool downmix_eq{}, active_downmix{}, metadata_at_end{};
     std::optional<bool> movie_time;
     const bool pack_uhd = packing && format == "dts-uhd";
     const bool pack_core = packing && format == "dts-compatible";
@@ -2912,7 +2915,7 @@ int ooa_streams_main(int argc, char** argv) {
     const auto is_option = [](std::string_view arg) {
         return arg == "--metadata" || arg == "--metadata-timing" || arg == "--assignment" ||
                arg == "--timeline" || arg == "--downmix-id" ||
-               arg == "--earcon-mix" || arg == "--downmix-layout" || arg == "--downmix-eq" ||
+               arg == "--earcon-mix" || arg == "--downmix-layout" || arg == "--downmix-eq" || arg == "--active-downmix" ||
                arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--external" || arg == "--external-presentation" ||
@@ -2946,6 +2949,10 @@ int ooa_streams_main(int argc, char** argv) {
         const int i = next++;
         if (fd && format == "mpegh-fd" && !downmix_eq && std::string_view(argv[i]) == "--downmix-eq") {
             downmix_eq = true;
+            continue;
+        }
+        if (fd && format == "mpegh-fd" && !active_downmix && std::string_view(argv[i]) == "--active-downmix") {
+            active_downmix = true;
             continue;
         }
         if (next == argc) {
@@ -3235,8 +3242,8 @@ int ooa_streams_main(int argc, char** argv) {
         std::cerr << usage;
         return 2;
     }
-    if (downmix_eq && !downmix_layout) {
-        std::cerr << "--downmix-eq requires --downmix-layout\n";
+    if ((downmix_eq || active_downmix) && !downmix_layout) {
+        std::cerr << (downmix_eq ? "--downmix-eq" : "--active-downmix") << " requires --downmix-layout\n";
         return 2;
     }
     if (earcon_time == "movie" && !stream) {
@@ -3306,7 +3313,7 @@ int ooa_streams_main(int argc, char** argv) {
                             : format == "mpegh-oam-spread" ? Mode::group_spread
                             : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
             decode_mpegh(argv[3], stream, output, mode, mae, downmix_layout, preroll.value_or(0),
-                         movie_time.value_or(false), mix_earcons, downmix_eq, metadata_at_end, summary);
+                         movie_time.value_or(false), mix_earcons, downmix_eq, active_downmix, metadata_at_end, summary);
 #endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf && format == "ac4-mix") {

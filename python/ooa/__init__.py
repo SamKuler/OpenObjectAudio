@@ -108,6 +108,7 @@ MPEGH_FD_OAM_PRIORITY = 65536
 MPEGH_FD_OAM_GROUPS = 131072
 MPEGH_FD_GROUP_SPREAD = 262144
 MPEGH_FD_DOWNMIX_EQ = 524288
+MPEGH_FD_ACTIVE_DOWNMIX = 4194304
 MPEGH_FD_FIXED_SPREAD_REFRESH = 1048576
 MPEGH_FD_METADATA_AT_END = 2097152
 TRUEHD_EVOLUTION_PCM = 32
@@ -119,6 +120,7 @@ TRUEHD_BINAURAL_96K = 128
 AC4_DIRECT_DUAL_LFE = 33554432
 AC4_WIDE_OBJECTS = 67108864
 AC4_OAMD_WARP = 134217728
+AC4_OAMD_TRIM = 268435456
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -691,9 +693,14 @@ class Library:
             FEATURES.index("mpegh_fd_spread"), required_flags=MPEGH_FD_GROUP_SPREAD).supported)
 
     def can_decode_mpegh_downmix_eq(self) -> bool:
-        """Whether a coded passive bed matrix can apply frequency-dependent input EQ."""
+        """Whether a coded bed matrix can apply frequency-dependent input EQ."""
         return self.abi >= (1, 120) and bool(self._capability(
             FEATURES.index("mpegh_fd_bed_downmix"), required_flags=MPEGH_FD_DOWNMIX_EQ).supported)
+
+    def can_decode_mpegh_active_downmix(self) -> bool:
+        """Accept authored active speaker-bed matrices (ABI 1.124)."""
+        return self.abi >= (1, 124) and bool(self._capability(
+            FEATURES.index("mpegh_fd_bed_downmix"), required_flags=MPEGH_FD_ACTIVE_DOWNMIX).supported)
 
     def can_decode_mpegh_oam_priority(self) -> bool:
         """Whether the MPEG-H FD object reader accepts dynamic priority while retaining all objects."""
@@ -969,6 +976,11 @@ class Library:
         return self.abi >= (1, 123) and bool(self._capability(
             FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_WARP).supported)
 
+    def can_decode_ac4_oamd_trim(self) -> bool:
+        """Apply layout-independent OAMD surround and height trim (ABI 1.124)."""
+        return self.abi >= (1, 124) and bool(self._capability(
+            FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_TRIM).supported)
+
     def can_decode_ac4_direct_wide_objects(self) -> bool:
         """Whether bound direct AC-4 groups can deliver up to 30 full-band signals."""
         return self.abi >= (1, 119) and bool(self._capability(
@@ -1172,6 +1184,7 @@ class Library:
                 "ac4_direct_object_substreams": self.ac4_direct_object_substreams(),
                 "ac4_direct_dual_lfe": self.can_decode_ac4_direct_dual_lfe(),
                 "ac4_oamd_warp": self.can_decode_ac4_oamd_warp(),
+                "ac4_oamd_trim": self.can_decode_ac4_oamd_trim(),
                 "ac4_direct_wide_objects": self.can_decode_ac4_direct_wide_objects(),
                 "ac4_ajoc_wide_objects": self.can_decode_ac4_ajoc_wide_objects(),
                 "dts_clone": self.can_clone("dts_decode"),
@@ -1238,6 +1251,7 @@ class Library:
                 "mpegh_fd_hoa_at_end": self.can_decode_mpegh_hoa_at_end(),
                 "mpegh_fd_fixed_spread_refresh": self.can_decode_mpegh_fixed_spread_refresh(),
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
+                "mpegh_fd_active_downmix": self.can_decode_mpegh_active_downmix(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
@@ -1342,7 +1356,7 @@ class Library:
                      bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
                      mae: bool = False, positions: bool = False, downmix_id: int | None = None,
                      downmix_layout: int | None = None, downmix_eq: bool = False,
-                     metadata_at_end: bool = False) -> MpeghReader:
+                     active_downmix: bool = False, metadata_at_end: bool = False) -> MpeghReader:
         """Read MPEG-H LC FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
         with an optional preceding bed (objects=True, ABI 1.71). For object spread,
         use objects=True, spread=True (ABI 1.74). This also enables per-group
@@ -1362,15 +1376,16 @@ class Library:
         and presets (ABI 1.77). With MAE,
         positions=True enables object offsets and downmix_id selects the preset
         conditions for an ID in 0..127 (ABI 1.78). MAE retains the signal order.
-        With bed=True and mae=False, downmix_layout selects a coded passive
+        With bed=True and mae=False, downmix_layout selects a coded
         matrix by target CICP layout, e.g. 2 for stereo (ABI 1.108). Add
         downmix_eq=True for frequency-dependent input EQ (ABI 1.120).
-        A frequency-dependent matrix requires one AU of lookahead."""
+        active_downmix=True allows active processing when signalled (ABI 1.124).
+        Active processing and frequency-dependent EQ share one AU of lookahead."""
         from .mpegh import MpeghReader
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config,
                            bed=bed, objects=objects, spread=spread, hoa=hoa, mae=mae,
                            positions=positions, downmix_id=downmix_id, downmix_layout=downmix_layout,
-                           downmix_eq=downmix_eq, metadata_at_end=metadata_at_end)
+                           downmix_eq=downmix_eq, active_downmix=active_downmix, metadata_at_end=metadata_at_end)
 
     def renderer(self, layout: str | Sequence[Speaker], *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",

@@ -34,7 +34,7 @@ struct DownmixLayout {
 
 // Input-major linear gains include the global scale of each assigned EQ.
 // With responses enabled, each input gets its relative 58-band amplitude
-// response. An empty result means all inputs use the scalar matrix alone.
+// response. An empty result means all input EQ responses are flat.
 using DownmixResponses = std::vector<std::array<float, 58>>;
 
 // The reader spans exactly DownmixMatrixLenBits.
@@ -42,17 +42,21 @@ using DownmixResponses = std::vector<std::array<float, 58>>;
                                                      DownmixLayout output, std::vector<float>& gains,
                                                      DownmixResponses* responses = nullptr);
 
-class DownmixEqualizer {
+void mix_pcm(std::span<const float> source, std::size_t inputs, std::span<const float> gains,
+             std::span<float> target) noexcept;
+
+class DownmixStft {
 public:
     static constexpr std::size_t hop = 256;
-    explicit DownmixEqualizer(const DownmixResponses& responses);
-    DownmixEqualizer(DownmixEqualizer&&) noexcept;
-    DownmixEqualizer& operator=(DownmixEqualizer&&) noexcept;
-    ~DownmixEqualizer();
+    // Zero active outputs selects passive mixing with frequency-dependent EQ.
+    DownmixStft(std::size_t inputs, std::size_t active_outputs, const DownmixResponses& responses);
+    DownmixStft(DownmixStft&&) noexcept;
+    DownmixStft& operator=(DownmixStft&&) noexcept;
+    ~DownmixStft();
 
-    // One interleaved source hop in, the previous hop out. Supports
-    // in-place processing. Discard the first output after construction or reset.
-    void process(std::span<const float> in, std::span<float> out) noexcept;
+    // Consume one interleaved input hop as scratch and return the previous
+    // output hop. Discard the first output after construction or reset.
+    void process(std::span<float> source, std::span<const float> gains, std::span<float> target) noexcept;
     void reset() noexcept;
 
 private:

@@ -18,8 +18,8 @@ struct FdResult {
     bool ready{}, independent{};
     std::span<float> pcm{}; // Speaker feeds then dry objects, or ACN/N3D. Valid until the next frame.
     unsigned preroll_count{}, trim_start{}, trim_end{};
-    // Input timing belongs to the AU just accepted. A frequency-selective
-    // matrix can deliver the previous AU or accept a fully trimmed AU.
+    // Input timing belongs to the AU just accepted. STFT processing can
+    // deliver the previous AU or accept a fully trimmed AU.
     std::optional<unsigned> input_frames{};
     bool has_preroll_extension{}; // Input AudioPreRoll may carry zero access units.
 };
@@ -30,12 +30,13 @@ class FdDecoder {
 public:
     enum class Mode { stereo, bed, objects, spread, group_spread, hoa, hoa_first_order, hoa_directions,
                       hoa_vectors, hoa_directions_vectors };
-    // downmix_layout selects a coded passive matrix by its CICP target.
+    // downmix_layout selects a coded matrix by its CICP target.
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
                        std::optional<unsigned> downmix_layout = {}, bool allow_22_2 = false,
-                       bool downmix_eq = false, bool metadata_at_end = false)
+                       bool downmix_eq = false, bool metadata_at_end = false, bool active_downmix = false)
         : mode_(mode), mae_(mae), downmix_layout_(downmix_layout),
-          allow_22_2_(allow_22_2), allow_eq_(downmix_eq), metadata_at_end_(metadata_at_end) {}
+          allow_22_2_(allow_22_2), allow_eq_(downmix_eq), metadata_at_end_(metadata_at_end),
+          allow_active_(active_downmix) {}
     [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
@@ -57,6 +58,8 @@ public:
     [[nodiscard]] std::span<const BedSpeaker> downmix_sources() const noexcept { return sources_; }
     [[nodiscard]] std::span<const float> downmix_gains() const noexcept { return gains_; }
     [[nodiscard]] const DownmixResponses& downmix_responses() const noexcept { return responses_; }
+    [[nodiscard]] bool active_downmix() const noexcept { return active_; }
+    [[nodiscard]] bool delayed_downmix() const noexcept { return stft_.has_value(); }
     [[nodiscard]] std::span<const std::uint32_t> cicp_speakers() const noexcept { return indices_; }
     [[nodiscard]] std::span<const SpeakerRole> speakers() const noexcept { return speakers_; }
     [[nodiscard]] unsigned channels() const noexcept {
@@ -76,9 +79,7 @@ private:
     std::string_view set_config(Bytes bytes, const MpeghEvent&);
     std::string_view set_downmix(Bytes bytes, const MpeghConfig&, std::vector<BedSpeaker>& bed);
     FdResult frame(Bytes bytes, const MpeghEvent&);
-    void mix(std::span<const float> source, std::span<float> target) const noexcept;
-    void filter_hops();
-    FdResult complete_downmix();
+    FdResult filter_hops(std::span<float> input);
     MpeghStream stream_;
     MpeghEarcons earcons_;
     Mode mode_;
@@ -87,10 +88,10 @@ private:
     std::vector<BedSpeaker> sources_;
     std::vector<float> gains_, mixed_;
     DownmixResponses responses_;
-    std::optional<DownmixEqualizer> equalizer_;
+    std::optional<DownmixStft> stft_;
     std::vector<float> partial_mix_;
     FdResult pending_;
-    bool allow_22_2_, allow_eq_, metadata_at_end_, awaiting_scene_{};
+    bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, active_{}, awaiting_scene_{};
     unsigned profile_level_{};
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.

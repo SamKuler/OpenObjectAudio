@@ -570,6 +570,43 @@ static void bed_equalizer(unsigned enabled) {
         CHECK(api.mpegh_finish(reader, &b) == OOA_END);
     }
     api.mpegh_destroy(reader);
+#if OOA_ABI_MINOR >= 124
+    /* Same coded AUs. An active 5.1 fold adds centre and the matching
+       surround at -3 dB. Probes at 0, 321 and 1023 from direct cosine
+       synthesis and a 512-point DFT, including the embedded pre-roll. */
+    if (api.abi_minor >= 124) {
+        static const uint8_t active[] = {
+            0x0c, 0x19, 0x01, 0x80, 0x0a, 0x46, 0x60, 0x20, 0x00, 0x48, 0x04,
+            0x1a, 0x80, 0x11, 0x28, 0x40, 0x08, 0xc0, 0x7e, 0x1a, 0x83, 0x78
+        };
+        static const double expected[][3][2] = {
+            {{-.024430732200, -.071130884852}, {.026801341785, -.039693049592}, {-.022363722265, -.077795010168}},
+            {{-.022721865312, -.075386478207}, {.001342436195, -.040031208723}, {-.046938317333, -.042398344953}},
+            {{-.045897672069, -.044383048743}, {-.049990387151, .001137731442}, {-.022074989181, -.079482015375}},
+            {{-.022411659823, -.077060560195}, {-.000528870451, -.041244730453}, {-.045951662794, -.042826921839}}
+        };
+        c.input_mode = OOA_ACCESS_UNIT;
+        c.raw_config = active;
+        c.raw_config_bytes = sizeof(active);
+        c.required_flags = matrix | OOA_MPEGH_FD_ACTIVE_DOWNMIX;
+        reader = create(c, OOA_OK);
+        b.struct_size = sizeof(b);
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint8_t* data = (i & 1) ? second : first;
+            const uint32_t bytes = ((i & 1) ? sizeof(second) : sizeof(first)) - 3;
+            push(reader, data + 3, bytes, &b, i ? OOA_OK : OOA_NEED_INPUT, bytes);
+            if (i) {
+                CHECK(b.frames == 1024 && b.access_unit == i - 1 && b.start_sample == 1024 * (i - 1));
+                samples(&b, expected[i - 1]);
+            }
+        }
+        CHECK(api.mpegh_finish(reader, &b) == OOA_OK);
+        CHECK(b.frames == 1024 && b.access_unit == 3 && b.start_sample == 3072);
+        samples(&b, expected[3]);
+        CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+        api.mpegh_destroy(reader);
+    }
+#endif
 }
 #endif
 

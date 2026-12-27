@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Execute coded MPEG-H passive bed downmix matrices.
+"""Execute coded MPEG-H bed downmix matrices.
 
 Each source slot carries its own cosine, so the PCM identifies which
 source reaches which output, at which gain."""
@@ -13,8 +13,8 @@ import unittest
 
 from fixtures import mpegh_explicit as explicit
 from fixtures import mpegh_downmix as dmx, mpegh_windows
-from fixtures.mpegh_bed import LAYOUTS, compare, config, frames, reference
-from fixtures.mpegh_fd import N, reference as cosine
+from fixtures.mpegh_bed import LAYOUTS, audio_bits, compare, config, frames, reference
+from fixtures.mpegh_fd import N, align, reference as cosine
 from mpegh_bed import track
 from mpegh_fd_cli import MIX, MOVIE, TRACK
 from mpegh_mp4 import EARCON_CONFIG, EARCON_INFO, EARCON_LAST, SYNC, TRIM, earcon_pcm, packet, wrap
@@ -260,6 +260,48 @@ class Downmix(unittest.TestCase):
         self.check_gains(info['downmix_eq_bands'], dmx.frequency_bands())
         compare(2, pcm, expected)
 
+    def test_active_coherent_sources(self):
+        # All input paths carry one shared waveform. The ratio of summed
+        # powers to mixed power is constant at every bin of every window.
+        # Two matched channels reduce by 3 dB. Partial cancellation and
+        # twelve matched channels reach opposite sides of the gain limiter.
+        dry = reference(2)
+        for layout, invert, last_db, correction in (
+                (2, False, 0, 2**-.5), (2, True, -3, 10**.4), (19, False, 0, 10**-.5)):
+            inputs = dmx.STEREO if layout == 2 else SEVEN_ONE_FOUR
+            count = len(inputs)
+            routes = {(i, 0): 0 for i in range(count)}
+            routes[count-1, 0] = last_db
+            bits = dmx.matrix(inputs, routes, outputs=(2,), symmetric=[False], lfe_only=False)
+            aus = []
+            for i in range(2):
+                tone = audio_bits(2, i, sequence='S', frequencies=(4,))
+                other = tone[:-2] + str(int(tone[-2]) ^ invert) + tone[-1]
+                aus.append(align(str(1-i) + tone * (count-1) + other))
+            uncorrected = count-1 + (-1 if invert else 1)*10**(last_db/20)
+            reference_rows = [(x * uncorrected * correction,) for x, _ in dry]
+            for kind in (1, 2):
+                with self.subTest(layout=layout, invert=invert, kind=kind):
+                    config_bits = dmx.downmix_config([(9, 1, 1, [([0], bits)])], kind=kind, passive=False)
+                    cfg = config(layout, sequence='S' * count, extensions=dmx.extensions((1, config_bits)))
+                    info, pcm = self.decode(mhas(cfg, aus), '--active-downmix', '--downmix-layout', '1')
+                    self.assertTrue(info['active_downmix'])
+                    self.check_gains(info['downmix_matrix'], dmx.linear(routes, inputs, (2,)))
+                    compare(1, pcm, reference_rows)
+
+    def test_active_tool_boundaries(self):
+        matrix = dmx.matrix(FIVE_ONE, FOLD)
+        active = (*STEREO, '--active-downmix')
+        self.reject(downmix_stream(matrix, passive=False, phase_align=1), 'phase alignment', *active)
+        self.reject(downmix_stream(matrix, passive=False, immersive=True), 'immersive downmix', *active)
+        self.reject(bed(dmx.frequency_eq(active=True)), 'downmix equalizer', *active)
+
+    def test_downmix_matrix_set_ids(self):
+        matrices = [([0], dmx.matrix(FIVE_ONE, FOLD))]
+        for targets in ([(0, 1, 2, matrices)], [(127, 1, 2, matrices)],
+                        [(9, 0, 1, []), (9, 1, 2, matrices)]):
+            self.reject(downmix_stream(None, targets=targets), 'invalid MPEG-H downmix ID', *STEREO)
+
     def test_frequency_eq_startup_and_drain(self):
         # One AU drains from its own MDCT overlap. With a successor, the
         # last hop of that same AU also depends on the next spectrum.
@@ -332,6 +374,27 @@ class Downmix(unittest.TestCase):
         # AU 2 is dependent. The delayed output's sync status belongs to AU 1.
         bad, _ = wrap(*samples, codec=b'mha1', boxes=boxes, sync=[True, True])
         self.reject(bad, 'independent mha1 sync sample', *EQ, *TRACK)
+
+    def test_active_earcon_drain_without_eq(self):
+        # One input per output makes the active energy ratio unity. Only
+        # the last AU has a cue, so its offset identifies the delayed block.
+        bits = dmx.matrix(FIVE_ONE, {(L, 0): 0, (R, 1): 0})
+        matrix = dmx.downmix_config([(9, 1, 2, [([0], bits)])], passive=False)
+        cfg = packet(1, config(6, extensions=dmx.extensions((1, matrix))))
+        first, last = (packet(2, au) for au in frames(6))
+        cue = EARCON_INFO + EARCON_CONFIG + EARCON_LAST + earcon_pcm(7, 0, '1000f800')
+        movie, _ = wrap(cfg + first, TRIM + cue + last, ticks=[N, N-96],
+                        sync=[True, False], start=91, edits=[])
+        info, pcm = self.decode(movie, *STEREO, '--active-downmix', *MOVIE, *MIX)
+        self.assertTrue(info['active_downmix'])
+        self.assertNotIn('downmix_eq_bands', info)
+        self.assertEqual((info['earcon_packets'], info['earcon_source_frames']), (1, 7))
+        dry = reference(6)
+        expected = [row[:2] for row in dry[:N] + dry[N+96:]]
+        for i in range(N, N+7):
+            l, r = expected[i]
+            expected[i] = l + 1/8, r - 1/16
+        compare(2, pcm, expected)
 
     def test_frequency_eq_earcon_timing(self):
         # A fully trimmed AU feeds the filter but consumes no cue or gain

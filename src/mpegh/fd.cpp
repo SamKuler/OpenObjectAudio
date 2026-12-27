@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <bitset>
 #include <iterator>
 #include <numeric>
 #include <utility>
@@ -287,8 +288,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     }
     samples_.resize(1024 * (hoa ? channels() : signal_count));
     mixed_.resize(downmix_layout_ ? 1024 * channels() : 0);
-    if (!responses_.empty()) {
-        equalizer_.emplace(responses_);
+    if (active_ || !responses_.empty()) {
+        stft_.emplace(sources_.size(), active_ ? channels() : 0, responses_);
         partial_mix_.resize(mixed_.size());
     }
     config_.assign(bytes.begin(), bytes.end());
@@ -305,13 +306,16 @@ std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::
     if (!c.downmix) return "unsupported MPEG-H downmix without downmix configuration";
     const auto& config = *c.downmix;
     if (config.type == 0) return "unsupported MPEG-H rule-based downmix";
-    // Fraunhofer's decoder ignores coded matrices in immersive mode. A
-    // missing passive flag (type 1) or a clear one selects its adaptive
-    // equalization, which a static gain matrix does not reproduce.
+    // Fraunhofer's decoder ignores coded matrices in immersive mode.
+    // A missing passive flag (type 1) defaults to active equalization.
     if (config.type == 2 && config.immersive) return "unsupported MPEG-H immersive downmix";
-    if (config.type == 1 || !config.passive) return "unsupported MPEG-H active downmix";
+    if (!config.passive && !allow_active_) return "unsupported MPEG-H active downmix";
+    if (config.phase_align) return "unsupported MPEG-H downmix phase alignment";
     const MpeghDownmixTarget* target = nullptr;
+    std::bitset<128> ids;
     for (const auto& t : config.targets) {
+        if (!t.id || t.id == 127 || ids.test(t.id)) return "invalid MPEG-H downmix ID";
+        ids.set(t.id);
         if (t.cicp != *downmix_layout_) continue;
         if (target) return "unsupported ambiguous MPEG-H downmix target layout";
         target = &t;
@@ -330,6 +334,7 @@ std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::
                                            gains_, allow_eq_ ? &responses_ : nullptr);
         !error.empty()) return error;
     downmix_id_ = target->id;
+    active_ = !config.passive;
     sources_ = std::move(bed);
     bed = std::move(output);
     return {};
@@ -412,7 +417,7 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     };
     if (prior) {
         if (auto err = decode_au(*prior, true); !err.empty()) return {err};
-        if (equalizer_) filter_hops(); // Prime analysis and synthesis without delivering pre-roll PCM.
+        if (stft_) filter_hops(samples_); // Prime the overlap and energy histories.
     }
     BitReader current(bytes);
     (void)current.skip(event.audio_bit_offset);
@@ -427,18 +432,14 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
                     .preroll_count = event.preroll ? static_cast<unsigned>(event.preroll->frames.size()) : 0u,
                     .trim_start = t.first_sample,
                     .trim_end = t.frame_samples - t.first_sample - t.samples};
-    if (equalizer_) {
-        // Four hops return the last hop of the previous AU followed by
-        // the first three of this AU. Trim only after the fourth is ready.
-        filter_hops();
-        auto previous = complete_downmix();
-        mix(std::span(samples_).subspan(DownmixEqualizer::hop * sources_.size()), partial_mix_);
+    if (stft_) {
+        auto previous = filter_hops(samples_);
         pending_ = result;
         result = previous;
     } else {
         std::span<float> pcm = samples_;
         if (!gains_.empty()) {
-            mix(samples_, mixed_);
+            mix_pcm(samples_, sources_.size(), gains_, mixed_);
             pcm = mixed_;
         }
         result.pcm = pcm.subspan(t.first_sample * channels(), t.samples * channels());
@@ -448,35 +449,20 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     return result;
 }
 
-void FdDecoder::mix(std::span<const float> source, std::span<float> target) const noexcept {
-    const auto inputs = sources_.size(), outputs = std::size_t{channels()};
-    for (std::size_t n = 0; n < source.size() / inputs; ++n) {
-        const auto* x = &source[n * inputs];
-        auto* y = &target[n * outputs];
-        for (std::size_t o = 0; o < outputs; ++o) {
-            float sum = 0;
-            for (std::size_t i = 0; i < inputs; ++i) sum += x[i] * gains_[i * outputs + o];
-            y[o] = sum;
-        }
-    }
-}
-
-void FdDecoder::filter_hops() {
-    const auto step = DownmixEqualizer::hop * sources_.size();
-    for (std::size_t offset = 0; offset < samples_.size(); offset += step) {
-        auto hop = std::span(samples_).subspan(offset, step);
-        equalizer_->process(hop, hop);
-    }
-}
-
-FdResult FdDecoder::complete_downmix() {
-    if (!pending_.ready) return {};
-    const auto tail = DownmixEqualizer::hop;
-    mix(std::span(samples_).first(tail * sources_.size()), std::span(partial_mix_).last(tail * channels()));
-    mixed_.swap(partial_mix_);
+FdResult FdDecoder::filter_hops(std::span<float> input) {
+    // The first hop completes the preceding AU, including at EOF.
+    // Remaining hops start the new AU. Apply trims only to a complete block.
+    const auto src = DownmixStft::hop * sources_.size();
+    const auto dst = DownmixStft::hop * channels();
+    stft_->process(input.first(src), gains_, std::span(partial_mix_).last(dst));
     auto out = std::exchange(pending_, {});
-    out.pcm = std::span(mixed_).subspan(out.trim_start * channels(),
-                                        mixed_.size() - (out.trim_start + out.trim_end) * channels());
+    if (out.ready) {
+        mixed_.swap(partial_mix_);
+        out.pcm = std::span(mixed_).subspan(out.trim_start * channels(),
+                                            mixed_.size() - (out.trim_start + out.trim_end) * channels());
+    }
+    for (std::size_t i = 1; i * src < input.size(); ++i)
+        stft_->process(input.subspan(i * src, src), gains_, std::span(partial_mix_).subspan((i - 1) * dst, dst));
     return out;
 }
 
@@ -484,10 +470,9 @@ FdResult FdDecoder::drain() {
     if (!pending_.ready) return {};
     // One hop of the core's synthesis tail completes the last window.
     // It contributes to the final AU without extending the source clock.
-    auto tail = std::span(samples_).first(DownmixEqualizer::hop * sources_.size());
+    auto tail = std::span(samples_).first(DownmixStft::hop * sources_.size());
     core_->copy_overlap(tail);
-    equalizer_->process(tail, tail);
-    return complete_downmix();
+    return filter_hops(tail);
 }
 
 std::string_view FdDecoder::finish() const noexcept {
@@ -501,7 +486,7 @@ void FdDecoder::reset() noexcept {
     earcons_ = {};
     pending_ = {};
     if (raw_) {
-        if (equalizer_) equalizer_->reset();
+        if (stft_) stft_->reset();
         core_->reset();
         if (oam_) oam_->reset();
         if (hoa_) hoa_->reset();
@@ -517,10 +502,11 @@ void FdDecoder::reset() noexcept {
         speakers_.clear();
         layout_ = 0;
         downmix_id_.reset();
+        active_ = false;
         sources_.clear();
         gains_.clear();
         mixed_.clear();
-        equalizer_.reset();
+        stft_.reset();
         responses_.clear();
         partial_mix_.clear();
     }

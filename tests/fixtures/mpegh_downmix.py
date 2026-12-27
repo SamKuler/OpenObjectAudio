@@ -252,12 +252,12 @@ _ROUTES = {(0, 0): 0, (0, 1): -6, (1, 0): -3, (1, 1): -2, (2, 0): -5, (2, 1): -4
            (3, 0): -3, (3, 1): -6, (4, 0): 0, (5, 1): 0}
 
 
-def frequency_eq():
-    """CICP 6 to 2, passive downmix ID 9, quarter-dB offsets and multiple peak sections."""
+def frequency_eq(*, active=False):
+    """CICP 6 to 2, downmix ID 9, quarter-dB offsets and multiple peak sections."""
     eq = equalizers(_FILTERS, _MAPPING)
     bits = matrix(range(6), _ROUTES, raw_compact=True,
                   separable=[False], symmetric=[False], lfe_only=False, equalizer=eq)
-    return extensions((1, downmix_config([(9, 1, 2, [([0], bits)])])))
+    return extensions((1, downmix_config([(9, 1, 2, [([0], bits)])], passive=not active)))
 
 
 def frequency_matrix():

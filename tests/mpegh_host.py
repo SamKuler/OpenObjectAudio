@@ -126,6 +126,21 @@ class Availability(unittest.TestCase):
             self.assertEqual((missing.exception.feature, missing.exception.recognized),
                              ('mpegh_fd_downmix_eq', library.abi >= (1, 120)))
 
+    def test_active_downmix_options(self):
+        if not hasattr(library, 'can_decode_mpegh_active_downmix'):
+            self.skipTest('older installed Python package')
+        enabled = not args.disabled and library.abi >= (1, 124)
+        self.assertIs(library.can_decode_mpegh_active_downmix(), enabled)
+        with self.assertRaises(TypeError):
+            library.mpegh_reader(bed=True, downmix_layout=2, active_downmix=1)
+        with self.assertRaises(ValueError):
+            library.mpegh_reader(bed=True, active_downmix=True)
+        if not enabled:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                library.mpegh_reader(bed=True, downmix_layout=2, active_downmix=True)
+            self.assertEqual((missing.exception.feature, missing.exception.recognized),
+                             ('mpegh_fd_active_downmix', library.abi >= (1, 124)))
+
 
 class MpeghHost(unittest.TestCase):
     def check_pcm(self, block, gains, previous=None):
@@ -404,9 +419,13 @@ class MpeghHost(unittest.TestCase):
             self.assertEqual((block.access_unit, block.start_sample), (i, i*N))
             self.check_reference(block, expected[i*N:(i+1)*N])
 
-        if hasattr(library, 'can_decode_mpegh_downmix_eq') and library.can_decode_mpegh_downmix_eq():
-            # A flat matrix still returns each AU immediately.
-            with library.mpegh_reader(downmix_layout=2, downmix_eq=True, **options) as reader:
+        # A flat passive matrix still delivers immediately with either or both options.
+        allowed = [{}]
+        for flag in ('downmix_eq', 'active_downmix'):
+            if getattr(library, 'can_decode_mpegh_' + flag, lambda: False)():
+                allowed += [{**v, flag: True} for v in allowed]
+        for flags in allowed[1:]:
+            with library.mpegh_reader(downmix_layout=2, **flags, **options) as reader:
                 self.assertEqual(reader.push(raw[0]), (len(raw[0]), first))
                 self.assertEqual(reader.push(raw[1]), (len(raw[1]), second))
                 self.assertIs(reader.finish(), ooa.END)
@@ -424,6 +443,38 @@ class MpeghHost(unittest.TestCase):
         self.assertEqual((trimmed.epoch, trimmed.trim_start, tail.start_sample), (1, 96, N - 96))
         self.assertEqual(trimmed.pcm, first.pcm[96*2:])
         self.assertEqual(tail.pcm, second.pcm)
+
+    def test_active_downmix_clocks(self):
+        if library.abi < (1, 124) or not hasattr(library, 'can_decode_mpegh_active_downmix'):
+            self.skipTest('active downmix requires ABI 1.124 and matching Python bindings')
+        cfg = mpegh_bed.config(6, extensions=dmx.frequency_eq(active=True))
+        raw = mpegh_bed.frames(6) * 2
+        options = dict(bed=True, downmix_layout=2, active_downmix=True, downmix_eq=True)
+        with library.mpegh_reader(**options, input_mode='access_unit', raw_config=cfg) as reader:
+            reader.push(raw[0])
+            reader.push(raw[1])
+            reader.reset(epoch=4)
+            full = list(reader.decode(raw))
+        self.assertEqual(len(full), 4)
+        # Six distinct MDCT lines and frequency-dependent EQ. Sample 321
+        # of each AU from a direct IMDCT and an independent STFT. Equal
+        # spectra in AUs 1 and 3 have different energy histories.
+        probes = [(0.008900332068, -0.004867220447), (-0.014290376562, -0.002299491508),
+                  (0.020917013705, -0.002581395692), (-0.018710135548, -0.003896305513)]
+        for block, expected in zip(full, probes):
+            for channel, value in enumerate(expected):
+                self.assertAlmostEqual(block.pcm[2*321 + channel], value, delta=1e-7)
+        cuts = ((96, 0), (0, N), (0, 0), (0, 79))
+        stream, offsets = trimmed_mhas(cfg, raw, cuts)
+        with library.mpegh_reader(**options) as reader:
+            blocks = list(reader.decode(stream[i:i+7] for i in range(0, len(stream), 7)))
+        self.assertEqual(len(blocks), len(cuts))
+        start = 0
+        for i, (block, (head, tail)) in enumerate(zip(blocks, cuts)):
+            self.assertEqual((block.source_byte_offset, block.source_bytes), offsets[i])
+            self.assertEqual((block.access_unit, block.start_sample, block.frames), (i, start, N-head-tail))
+            self.assertEqual(block.pcm, full[i].pcm[2*head:2*(N-tail)])
+            start += block.frames
 
     def test_downmix_eq_raw(self):
         if library.abi < (1, 120) or not hasattr(library, 'can_decode_mpegh_downmix_eq'):

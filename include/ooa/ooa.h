@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 123u
+#define OOA_ABI_MINOR 124u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -292,8 +292,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_TRUEHD_SEGMENTS, /* ABI 1.104, zero flags, independent of rendering. */
        /* ABI 1.105. Optional local tables for frequency-domain prediction. */
        OOA_CAP_MPEGH_FD_FDP,
-       /* ABI 1.108. Coded passive speaker-bed downmix. Query with zero
-          flags for flat responses, or OOA_MPEGH_FD_DOWNMIX_EQ for ABI 1.120. */
+       /* ABI 1.108. Coded speaker-bed downmix. Query with zero flags for
+          passive flat matrices. Query DOWNMIX_EQ and ACTIVE_DOWNMIX separately. */
        OOA_CAP_MPEGH_FD_BED_DOWNMIX,
        /* ABI 1.109. A-JOC Core and Full signal identities. Query with zero flags. */
        OOA_CAP_AC4_AJOC_SLOTS,
@@ -2006,7 +2006,11 @@ enum {
        front-to-back scaling of dynamic points with trim disabled. The
        scaled positions must stay within the room. Query the selected
        direct or A-JOC decoder separately. Query only. */
-    OOA_AC4_OAMD_WARP = 134217728u
+    OOA_AC4_OAMD_WARP = 134217728u,
+    /* ABI 1.124. Query OOA_CAP_AC4_OAMD with this flag alone for
+       layout-independent surround and height trim on dynamic points.
+       Query only. The OAMD binding applies supported trim automatically. */
+    OOA_AC4_OAMD_TRIM = 268435456u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -2210,7 +2214,7 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           need HOA_DIRECTIONS. Transport count may
           be smaller than the number of reconstructed ACN components. */
        OOA_MPEGH_FD_HOA_VECTORS = 1024u,
-       /* ABI 1.108. Combine with BED to apply one coded passive matrix.
+       /* ABI 1.108. Combine with BED to apply one coded matrix.
           Output PCM, layout, speaker indices and roles describe the target. */
        OOA_MPEGH_FD_BED_DOWNMIX = 2048u,
        /* ABI 1.111. Query OOA_CAP_MPEGH_FD_BED with this flag alone.
@@ -2228,7 +2232,7 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        /* ABI 1.113. Query OOA_CAP_MPEGH_FD_BED with this flag alone for
           a full set of 24 explicit CICP speaker indices equivalent to
           layout 13. Use BED | BED_22_2 for direct output, or BED |
-          BED_DOWNMIX for a coded passive matrix. Query only. */
+          BED_DOWNMIX for a coded matrix. Query only. */
        OOA_MPEGH_FD_BED_22_2_INDEXED = 16384u,
        /* ABI 1.113. Query OOA_CAP_MPEGH_FD with this flag alone for raw
           MHAS main programme decoding alongside label 2049 earcons.
@@ -2253,7 +2257,7 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        /* ABI 1.120. Query OOA_CAP_MPEGH_FD_BED_DOWNMIX with this flag
           alone. On creation add it to BED | BED_DOWNMIX to allow frequency-
           dependent input equalizers. Such a matrix delays delivery by one
-          outer AU. Flat matrices still deliver each AU immediately. */
+          outer AU. Flat passive matrices still deliver each AU immediately. */
        OOA_MPEGH_FD_DOWNMIX_EQ = 524288u,
        /* ABI 1.122. Query OOA_CAP_MPEGH_FD_SPREAD with this flag alone.
           Absolute updates of fixed spread reset the width of updated
@@ -2264,7 +2268,12 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           OOA's completion-AU timing for consecutive dependent fragments.
           Earlier AUs repeat authored OAM targets or hold the last gain
           exponents of a fully fixed ambient field. */
-       OOA_MPEGH_FD_METADATA_AT_END = 2097152u };
+       OOA_MPEGH_FD_METADATA_AT_END = 2097152u,
+       /* ABI 1.124. Query OOA_CAP_MPEGH_FD_BED_DOWNMIX with this flag
+          alone. Add to BED | BED_DOWNMIX to allow authored active matrices
+          with one AU of lookahead. Passive input keeps its original timing.
+          Frequency-selective input EQ still requires DOWNMIX_EQ. */
+       OOA_MPEGH_FD_ACTIVE_DOWNMIX = 4194304u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -2536,7 +2545,9 @@ typedef struct {
    Capability queries keep the OOA_LAYOUT_MIX_SMOOTHING meaning. */
 #define OOA_DTS_EXSS_MIX_DRC_PERCENT UINT32_C(0x20000000)
 /* ABI 1.49. Reader configuration only. Allow 48/96 kHz ExSS assets
-   sharing a frame duration to mix at the lowest active asset ID's rate.
+   sharing a frame duration to mix at the first AU's primary rate.
+   From ABI 1.124 a later primary can have a different asset rate.
+   Output stays on the initial clock, including when primed by preroll.
    ABI 1.50 also supports 44.1/88.2 kHz within that clock family.
    ABI 1.94 supports all pairs or combinations within one of these
    families (kHz): 8/16/32/64/128, 22.05/44.1/88.2/176.4, 12/24/48/96/192.
@@ -3143,8 +3154,8 @@ typedef struct {
     /* ABI 1.63. Worker-serial. Push consumes up to one MHAS packet or
        one bare AU. Advance by *consumed on OOA_OK or OOA_NEED_INPUT.
        Supply an output prefix through pcm. OOA_OK includes fully trimmed
-       AUs (zero frames). With DOWNMIX_EQ and a frequency-dependent matrix
-       the first AU returns OOA_NEED_INPUT. Each later AU returns its
+       AUs (zero frames). With an active matrix or frequency-dependent input
+       EQ the first AU returns OOA_NEED_INPUT. Each later AU returns its
        predecessor's PCM, timing and source information. Finish checks for
        incomplete input, then returns OOA_OK for any pending final AU and
        OOA_END when empty. Reset discards pending audio and starts a new
