@@ -30,22 +30,19 @@ template<std::size_t N>
 struct VirtualHull {
     using Gains = std::array<double, N>;
     using Folds = std::array<Gains, N>;
-    // Give the direct paths the same row layout as the virtual folds.
-    // The side solve can then combine consecutive channels in registers.
-    static constexpr Folds direct = [] {
-        Folds identity{};
-        for (unsigned i = 0; i < N; ++i) identity[i][i] = 1;
-        return identity;
-    }();
 
     static constexpr auto outer(Vector p) noexcept {
         return std::array{Vector{h * (p.x + p.y), h * (p.y - p.x), 0},
                           Vector{h * (p.x - p.y), h * (p.y + p.x), 0}};
     }
 
-    struct Arc {
+    // Both rings use a 256-byte stride for a shift-based lookup by hint.
+    struct alignas(128) Arc {
         Vector left, right; // Rows of the inverse horizontal basis.
         unsigned i, j;
+        // The scalar side solve loads both direct rows at fixed offsets
+        // from the same arc as the horizontal projection.
+        Gains direct_left{}, direct_right{};
     };
     // Keep each pair of doubles naturally aligned for the polar sum.
     // A load spanning a page can stall every ray in the same sector.
@@ -110,6 +107,7 @@ struct VirtualHull {
             const auto x = equator[i], y = equator[next];
             const auto det = cross(x, y).z;
             arcs[a] = {{y.y / det, -y.x / det, 0}, {-x.y / det, x.x / det, 0}, i, next};
+            arcs[a].direct_left[i] = arcs[a].direct_right[next] = 1.;
 
             // For each complete triangulation start in the triangle on
             // edge (0,N-1) and walk to the ray. Crossing a diagonal adds
@@ -214,7 +212,7 @@ struct VirtualHull {
         }
 #endif
         for (unsigned k = 0; k < N; ++k) {
-            gains[k] = left_direct * direct[i][k] + right_direct * direct[j][k];
+            gains[k] = left_direct * arc.direct_left[k] + right_direct * arc.direct_right[k];
             gains[k] += first * folds[i][k] + second * folds[j][k];
         }
         return gains;
