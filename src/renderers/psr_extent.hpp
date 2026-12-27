@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <limits>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -314,21 +315,35 @@ inline constexpr auto projections = [] {
     return faces;
 }();
 
-// The rear and overhead quadrilaterals each occupy two consecutive
-// left/right pairs. Both faces end in the same rear height channels.
-consteval unsigned rear_height_pair(const auto& hull) {
-    unsigned rear = 0;
-    for (const auto& t : hull.triangles) {
+// The rear and overhead faces share a rear height pair. Their other
+// pair is the rear bed pair or the front height pair.
+consteval auto quad_channels(const auto& hull) {
+    struct Channels { unsigned rear, overhead_mask; };
+    Channels out{};
+    for (unsigned i = 0; i < hull.triangles.size(); ++i) {
+        const auto& t = hull.triangles[i];
         if (t.sole_triangle) continue;
         const auto& s = t.speakers;
-        const auto last = pcm_plane(s[2]);
-        if (pcm_plane(s[1]) != pcm_plane(s[0]) + 1 || pcm_plane(s[3]) != last + 1 || (rear && rear != last))
+        const auto first = pcm_plane(s[0]), last = pcm_plane(s[2]);
+        if (pcm_plane(s[1]) != first + 1 || pcm_plane(s[3]) != last + 1 || (out.rear && out.rear != last))
             throw "unexpected PSR quadrilateral channel order";
-        rear = last;
+        if (first + 2 == last) out.overhead_mask |= 1u << i;
+        else if (first + 4 != last) throw "unexpected PSR quadrilateral channel pair";
+        out.rear = last;
     }
-    return rear;
+    return out;
 }
 #endif
+
+// Select the projection directly from the hint before loading any rows.
+template<const auto& hull>
+inline constexpr unsigned single_face_mask = [] {
+    static_assert(hull.triangles.size() <= std::numeric_limits<unsigned>::digits);
+    unsigned mask = 0;
+    for (unsigned i = 0; i < hull.triangles.size(); ++i)
+        if (hull.triangles[i].sole_triangle) mask |= 1u << i;
+    return mask;
+}();
 
 template<class T>
 struct PowerSum {
@@ -383,6 +398,8 @@ struct PowerSum {
                                           ? add(slots51[I]) : void()), ...);
             };
             OOA_PSR_INLINE_CALL per_face(std::make_index_sequence<hull51.triangles.size()>{});
+        } else if constexpr (N == 3) {
+            integrate(values, weight, [&](unsigned i) { return hull.triangles[index].pcm_planes[i]; });
         } else {
             integrate(values, weight, [&](unsigned i) { return pcm_plane(hull.triangles[index].speakers[i]); });
         }
@@ -392,7 +409,7 @@ struct PowerSum {
     OOA_PSR_INLINE bool add_face(Ray<T> p, T weight, RayHint* hint) noexcept {
         if (!hint || hint->first >= hull.triangles.size()) return false;
         const auto& a = hull.triangles[hint->first];
-        if (a.sole_triangle) {
+        if ((single_face_mask<hull> >> hint->first) & 1u) {
             const auto g = a.solve(p);
             if (inside(g)) {
                 integrate_face<Fold51>(hull, hint->first, std::array{g[2], g[1], g[0]}, weight);
@@ -409,8 +426,10 @@ struct PowerSum {
                 if (least(minimum(first.margin(x), second.margin(y))) > interior) {
                     // Square both pairs together, then sum in the same
                     // ascending channel order as the dense calculation.
-                    const auto start = pcm_plane(a.speakers[0]);
-                    constexpr auto rear = rear_height_pair(hull);
+                    constexpr auto channels = quad_channels(hull);
+                    constexpr auto rear = channels.rear;
+                    const auto pair = (channels.overhead_mask >> hint->first) & 1u;
+                    const auto start = rear - 4 + 2 * pair;
                     const auto gains = x + y;
                     const auto squared = gains * gains;
                     const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);

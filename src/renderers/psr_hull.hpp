@@ -151,8 +151,11 @@ constexpr unsigned pcm_plane(unsigned i) noexcept {
     return i < 3 ? i : i + 1;
 }
 
-struct Triangle {
+// Keep the inverse and channel indices together in one aligned block.
+// A power-of-two stride lets the ray loop index this table with a shift.
+struct alignas(128) Triangle {
     std::array<unsigned, 3> vertices;
+    std::array<std::uint8_t, 3> pcm_planes{}; // Ascending output planes of a sole triangle.
     bool sole_triangle; // Exactly three speakers on this supporting plane.
     std::array<Vector, 3> inverse;
     // Full-band indices in ascending speaker order. Each diagonal split
@@ -366,10 +369,12 @@ consteval auto make_hull(const std::array<Vector, N>& speakers) {
                 }
                 if (!face) continue;
                 auto& triangle = result.triangles[count++];
-                triangle = {{i, j, k}, coplanar == 3, rows};
+                triangle = {{i, j, k}, {}, coplanar == 3, rows};
                 if (coplanar != 3 && coplanar != 4) throw "unexpected PSR supporting plane";
                 for (std::uint8_t slot = 0; slot < coplanar; ++slot) {
                     triangle.speakers[slot] = plane[slot];
+                    if (triangle.sole_triangle)
+                        triangle.pcm_planes[slot] = static_cast<std::uint8_t>(pcm_plane(plane[slot]));
                     if (plane[slot] != i && plane[slot] != j && plane[slot] != k) triangle.missing = slot;
                 }
             }
