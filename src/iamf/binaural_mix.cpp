@@ -149,13 +149,21 @@ struct BinauralMix::State {
     // those two output spectra now keeps just two channels of history per
     // ID, regardless of the number of ACN channels or filter sets it uses.
     void convolve(const Filters& bank, Stem& stem) {
-        for (std::size_t c = 0; c < bank.field.num_channels(); ++c) {
-            fft.FreqFromTimeDomain(bank.field[c], &work[0]);
+        // Reuse the inverse FFT workspace. Adjacent ACN components
+        // contribute to the same ear slot before moving to the next one.
+        const auto channels = bank.field.num_channels();
+        for (std::size_t first = 0; first < channels; first += work.num_channels()) {
+            const auto count = std::min(work.num_channels(), channels - first);
+            for (std::size_t j = 0; j < count; ++j)
+                fft.FreqFromTimeDomain(bank.field[first + j], &work[j]);
             for (std::size_t p = 0; p < bank.parts; ++p) {
                 const auto slot = (next + p) % slots;
-                for (std::size_t ear = 0; ear < 2; ++ear)
-                    fft.FreqDomainConvolution(work[0], bank.spectra[2 * (c * bank.parts + p) + ear],
-                                              &stem.future[2 * slot + ear]);
+                for (std::size_t ear = 0; ear < 2; ++ear) {
+                    auto& target = stem.future[2 * slot + ear];
+                    for (std::size_t j = 0; j < count; ++j)
+                        fft.FreqDomainConvolution(work[j], bank.spectra[2 * ((first + j) * bank.parts + p) + ear],
+                                                  &target);
+                }
             }
         }
     }
