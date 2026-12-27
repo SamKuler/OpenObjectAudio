@@ -12,6 +12,21 @@
 
 namespace ooa {
 
+std::string_view detail::dts_lbr_interval(std::span<const std::uint8_t> header, DtsInterval expected,
+                                          DtsInterval inherited) {
+    if (header.size() == 16) {
+        const auto init = dts::lbr::read_initialization(header.first<16>());
+        const auto samples = dts::lbr_clock(init.rate, init.flags).frames;
+        if (!init.rate || !samples) return "unsupported DTS LBR timing";
+        inherited = {samples, init.rate};
+    } else if (!inherited.clock) {
+        return "DTS LBR requires initialization";
+    }
+    if (inherited.ticks * expected.clock != expected.ticks * inherited.clock)
+        return "dts_substream_duration_mismatch";
+    return {};
+}
+
 Iec61937Result pack_iec61937_dts_hd(std::span<const std::uint8_t> au) {
     return DtsHdBurstPacker{}.push(au);
 }
@@ -67,17 +82,10 @@ Iec61937Result DtsHdBurstPacker::push_inspected(std::span<const std::uint8_t> au
         if (component == components.end()) continue;
         const auto offset = parsed.exss_offset + component->byte_offset;
         const auto id = 1u << asset.index;
-        unsigned samples = lbr_ticks_, rate = lbr_clock_;
-        if (component->header_bytes == 16) {
-            const auto init = dts::lbr::read_initialization(au.subspan(offset).first<16>());
-            rate = init.rate;
-            samples = dts::lbr_clock(rate, init.flags).frames;
-            if (!rate || !samples) return {"unsupported DTS LBR timing", offset};
-        } else if (!(lbr_assets_ & id)) {
-            return {"DTS LBR requires initialization", offset};
-        }
-        if (samples * clock != ticks * rate)
-            return {"dts_substream_duration_mismatch", offset};
+        const auto header = au.subspan(offset, component->header_bytes);
+        const auto error = detail::dts_lbr_interval(header, {ticks, clock},
+                                                    {lbr_ticks_, lbr_assets_ & id ? lbr_clock_ : 0});
+        if (!error.empty()) return {error, offset};
         lbr_assets |= id;
     }
 

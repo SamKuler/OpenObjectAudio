@@ -442,6 +442,15 @@ static void dts(void) {
         aligned[20 + 1024 + (5 ^ 1)] &= 0x3f;
     }
     hd_core_prefix(receiver, wire, au);
+    /* The ExSS directory becomes conclusive at its CRC, well before
+       the remaining component and the end of the carrier period. */
+    const size_t header_end = 20 + 1024 + sizeof(exss);
+    memcpy(aligned, wire, header_end);
+    aligned[header_end - 2] ^= 1;
+    CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts(receiver, aligned, header_end - 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.receive_dts(receiver, aligned + header_end - 1, 1, &out) == OOA_TRANSPORT_REJECTED);
+    CHECK(out.consumed_bytes == 1 && !out.byte_offset && out.error && !out.bytes);
     /* An empty HD payload cannot establish the carrier clock. */
     uint8_t empty[8192] = {0};
     memcpy(empty, wire, 18);

@@ -219,6 +219,10 @@ DtsProbeResult dts::probe_frame(Bytes bytes, bool at_end, HdWrapper* wrapper, st
             return invalid(error);
         if (wrapper && offset + frame.frame_bytes != wrapper->au_bytes)
             return invalid("DTS-HD ExSS length disagrees with wrapper");
+        if (wrapper && bytes.size() < frame.frame_bytes) {
+            wrapper->exss = frame;
+            wrapper->exss.bytes = bytes;
+        }
     } else {
         if (wrapper && offset) return invalid("expected_exss");
         if (wrapper && frame.packing != DtsPacking::be16) return invalid("unsupported_dts_hd_packing");

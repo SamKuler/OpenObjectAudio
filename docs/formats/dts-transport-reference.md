@@ -50,6 +50,21 @@
 
 复现时按[软件接收测试](../TRANSPORT_API.md#复现软件接收)准备三个接收器源文件、Media3 1.11.1、Guava 和 Android SDK Platform 36，运行带 `--android-jar` 与 `--ffprobe` 的命令。报告中 `dtse` 下的 `media3_inherited_intervals`、`media3_resumed_aus` 和 `media3_cold_unconfigured_aus` 分别对应续帧间隔、跳转恢复和冷启动时缺少格式的 AU。
 
+### VLC 的独立 LBR 分包时钟
+
+另用[自写双声道信号](../../tests/dts_express.py)逐帧改变幅度，每组 8 个 AU。常规帧覆盖 8 至 48 kHz 的八种采样率。延长帧覆盖带宽码 `0x04` 的 12、24、48 kHz 和 `0x0c` 的 24、48 kHz。每种配置分别逐帧初始化，或在 AU 0、4 初始化，LBR 同步字间隔取 1、2、4 帧。bitstream-decoders 的 DTS 解包器从连续载波还原全部 416 个 AU。另在 AU 4 前插入 3 个载波帧的暂停，通用 IEC 扫描器测得的停送时间和 Pa 位置经换算后，逐包起止时间和压缩字节摘要均与 FFprobe 9.1 读取的分片 MP4 一致。
+
+将连续载波还原的 AU 拼接，仅给首块零时刻。分别按 517 和 65,536 字节分块，调用固定版本的 [VLC DTS 分包器](https://github.com/videolan/vlc/blob/50b3cea25a87a0bace392dca832a262862324463/modules/packetizer/dts.c#L228-L265)和[时钟累加器](https://github.com/videolan/vlc/blob/50b3cea25a87a0bace392dca832a262862324463/src/misc/mtime.c#L88-L108)。两次结果逐包相同，表中只计一轮。起点按 MP4 绝对 PTS 向下取整至微秒，时长按返回的样本数除以采样率核对。
+
+| 输入 | 组数 | 输入 AU | VLC 交付 | 起点吻合 | 时长吻合 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 常规帧，逐帧初始化 | 8 | 64 | 64 | 64 | 64 |
+| 常规帧，含续帧 | 24 | 192 | 48 | 24 | 48 |
+| 延长帧，逐帧初始化 | 5 | 40 | 40 | 5 | 0 |
+| 延长帧，含续帧 | 15 | 120 | 30 | 15 | 0 |
+
+该版本的 [LBR 头解析](https://github.com/videolan/vlc/blob/50b3cea25a87a0bace392dca832a262862324463/modules/packetizer/dts_header.c#L307-L344)要求格式码 2，按采样率选择 1,024、2,048 或 4,096 个样本。含续帧时只交付 AU 0、4，后者的时间戳只前进一个常规帧。48 kHz 延长帧每帧实际占 6,144 个节目样本。VLC 这一项核对的是解包后裸流的分帧与时钟，PCM、DTS-UHD 多突发控制字和设备接收另测。
+
 ## 独立 ExSS 的 Karbon 解码对照
 
 复用[软件接收测试](../../tests/transport_receiver.py)的自写信号与 `transmit`、`receive`，先核对 Type IV profile 0 的 Pa 时间和恢复的 AU 字节。将每条流的 AU 顺序拼接，由 [Karbon Audio 0.3.9 的 ExssParser](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_exss.rs#L79-L159) 重新分帧，按资产偏移调用 [LBR](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_lbr.rs#L319-L340) 或 [XLL](https://github.com/larevuegeek/karbon-audio/blob/dece580dd630d4b7361f06721e5993a12086b84f/src/decoder/dts/dts_xll.rs#L94-L131) 的 `parse` 和 `filter`。每条流保留解码历史，按扬声器编号对齐原始 PCM。拒绝和等待均单列，跳过播放器的错误掩蔽。范围限于软件解码组件，DTS-UHD 多突发控制字和设备时序另测。
@@ -180,6 +195,8 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 [C11 宿主测试](../../tests/transport_host_tests.c)在一个 16,384 字节的完整周期之前插入 20 字节的残片，残片的 Pc 声明 65,536 字节。四组输入分别包含失序的 MBControl、长度冲突的 FEFE 块头、与 Pd 对齐长度冲突的 DTS-HD 包装头，以及在零填充区出现的下一处 Pa。严格模式均在前 21 字节内拒绝残片。按字节搜索时，宿主逐字节提交残片，再把有效周期的最后一字节单独提交。四组均在最后一字节到达时交付原始 AU。带时钟接收时，双通道载波起点为第 71 帧，四组均跳过 20 字节，在第 76 帧恢复。
 
 [POSIX 管道测试](../../tests/transport_resync.py)让 `ooa unpack dts-iv` 连续接收四突发 raw 和八突发 FEFE。中间一个 AU 的第二个突发突然改变周期，随后还有一个依赖旧历史的预测帧。`--resync` 与 `--clock` 都在输入管道保持打开时跳过 20,492 字节，从字节位置 36,876 交付下一同步 AU。段内时钟从零开始，名义延迟为 5,120 帧。`--clock` 的采集帧号为 9,290，缺帧数为零。测试核对了压缩字节与软件时钟，接收机锁定时间另测。
+
+**ExSS 目录与 LBR 时长。** 双通道周期为 65,536 字节。将 48 kHz LBR 初始化头从 4,096 样本改为 6,144 样本，保留原目录、长度和 CRC。三个资产按 ID 1、0、2 排列时，第二个资产的初始化头在字节 384 结束。单个资产继承目录时，该位置为字节 72。管道分别只送到这两个位置，另测 STOP 后仅有同步字的 128 字节前缀，以及周期与目录冲突的 56 字节前缀。两种模式均在管道仍打开时交付后续八突发同步帧和双突发预测帧，段内起点依次为 0 和 4,096。相同续帧在保留初始化历史时可直接交付。
 
 同一测试另取双通道的两个 32,768 字节周期作为首个 AU。后续 AU 缺少应由前一包预取的 8 字节时，只提交 64 字节载波前缀。XLL 公共头声明的帧长比目录多 4 字节、CRC 正确时，只提交 96 字节。两组随后都交付完整的八突发同步帧和双突发预测帧。raw 和 FEFE 在两种接收模式下均在管道关闭前恢复，跳过字节数恰好为 64 或 96。补齐最初的 8 字节预取后，严格模式可以直接交付原始两帧。
 

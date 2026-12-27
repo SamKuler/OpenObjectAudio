@@ -211,14 +211,6 @@ void check_sync(DtsHdComponent& component, Bytes data, unsigned expected, DtsXll
     Fields fields{BitReader(data)};
     if (fields.read(32) != expected) throw Failure{"exss_component_sync"};
     if (component.kind == Kind::core) return;
-    if (component.kind == Kind::lbr) {
-        const unsigned format = fields.read(8);
-        if (format == 2) fields.skip(11 * 8); // Decoder initialization, Table 9-1.
-        else if (format != 1) throw Failure{"exss_lbr_header_type"};
-        component.header_bytes = fields.bits.position() / 8;
-        return;
-    }
-
     const bool xll = component.kind == Kind::xll;
     if (xll) {
         // An XLL frame may straddle ExSS frames in the smoothing buffer.
@@ -236,10 +228,11 @@ void check_sync(DtsHdComponent& component, Bytes data, unsigned expected, DtsXll
 }
 
 // Tables 7-1, 7-7 and 7-15. Low mask bits describe the separate core substream.
+constexpr unsigned lbr_sync = 0x0a801921;
 constexpr struct { Kind kind; unsigned sync, width; } navigation[] = {
     {Kind::core, 0x02b09261, 14}, {Kind::xbr, 0x655e315e, 14},
     {Kind::xxch, 0x47004a03, 14}, {Kind::x96, 0x1d95f262, 12},
-    {Kind::lbr, 0x0a801921, 14}, {Kind::xll, 0x41a29547, 0}
+    {Kind::lbr, lbr_sync, 14}, {Kind::xll, 0x41a29547, 0}
 };
 
 void read_navigation(Fields& fields, unsigned size_bits, DtsHdAsset& asset) {
@@ -508,6 +501,22 @@ void inspect(const DtsFrame& source, DtsHdFrame& frame, const dts::ExssStatics::
 }
 } // namespace
 
+// Tables 7-7 and 9-1. A raw continuation starts with an audio chunk.
+// An undeclared initialization could silently change its clock.
+std::string_view dts::inspect_lbr_header(DtsHdComponent& component, Bytes data) noexcept try {
+    Fields fields{BitReader(data)};
+    if (!component.sync_present && data.size() < 4) return {};
+    if ((fields.read(32) == lbr_sync) != component.sync_present) return "exss_component_sync";
+    if (!component.sync_present) return {};
+    const auto format = fields.read(8);
+    if (format == 2) fields.skip(11 * 8);
+    else if (format != 1) return "exss_lbr_header_type";
+    component.header_bytes = fields.bits.position() / 8;
+    return {};
+} catch (const Failure& failure) {
+    return failure.reason;
+}
+
 std::string_view dts::inspect_components(DtsHdAsset& asset, Bytes exss) noexcept try {
     if (!asset.mix.tail_error.empty()) return asset.mix.tail_error;
     // Components follow the mask order used by read_navigation.
@@ -516,12 +525,10 @@ std::string_view dts::inspect_components(DtsHdAsset& asset, Bytes exss) noexcept
         if (!(asset.component_mask & static_cast<unsigned>(nav.kind))) continue;
         auto& component = asset.components[index++];
         const auto data = exss.subspan(component.byte_offset, component.byte_count);
-        if (component.sync_present) {
+        if (component.kind == Kind::lbr) {
+            if (auto error = inspect_lbr_header(component, data); !error.empty()) return error;
+        } else if (component.sync_present) {
             check_sync(component, data, nav.sync, asset.xll, !asset.channels || asset.one_to_one);
-        } else if (nav.kind == Kind::lbr && data.size() >= 4 && Fields{BitReader(data)}.read(32) == nav.sync) {
-            // §7.5.3.4. A raw continuation starts with an audio chunk.
-            // An undeclared initialization could silently change its clock.
-            return "exss_component_sync";
         }
     }
     return {};

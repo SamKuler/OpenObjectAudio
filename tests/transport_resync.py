@@ -13,6 +13,7 @@ import unittest
 
 from dts_ace_mp4 import pair
 from dts_express import run as decode, tonal, wrap
+from dts_express_presentations import multiplex as lbr_programmes
 from dts_hd_mp4_cli import hd
 from dts_standalone_xll_cli import standalone
 from dts_mp4_fixture import track
@@ -202,6 +203,41 @@ class Resync(unittest.TestCase):
                 prefix[6:8] = pack('<H', 30024)
                 prefix[18:20] = pack('<H', 30000)
                 self.pipe_relock(pair()[0], initial, pause(22) + pause(0) + prefix, initial_au=init)
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_lbr_interval(self):
+        # The second physical asset starts well before the end of the
+        # 65536-byte period. Its 16-byte LBR initialization alone can
+        # contradict the protected 4096-tick ExSS clock.
+        first = wrap(tonal(2), groups=2, component_bytes=256)
+        long = wrap(tonal(2), groups=2, component_bytes=16384)
+        multi = lbr_programmes((long, first, long), masks=(1, 2, 4), order=(1, 0, 2))
+        inherited = wrap(tonal(2), groups=2, component_bytes=16384, static=False)
+        sync, prediction = pair()
+        for packet, start in ((multi, 92 + 256), (inherited, 36)):
+            with self.subTest(offset=start):
+                original = self.hd_carrier(first, packet)
+                initial, tail = original[:65536], original[65536:]
+                self.assertEqual(self.receive(original, strict=True)[0], first + packet)
+                damaged = bytearray(tail[:20 + start + 16])
+                damaged[20 + ((start + 10) ^ 1)] ^= 0x10  # 4096 -> 6144 LBR samples.
+                self.pipe_relock(sync, initial, pause(22) + damaged, initial_au=first, follow=prediction)
+
+        # A cold receiver can reject a sync-only component even when
+        # the wrapper and all component sizes are internally consistent.
+        second = lbr_programmes((wrap(tonal(2), groups=2, init=1, component_bytes=16384),
+                                 long, long), masks=(1, 2, 4), order=(0, 1, 2))
+        original = self.hd_carrier(multi, second)
+        self.assertEqual(self.receive(original, strict=True)[0], multi + second)
+        self.pipe_relock(sync, original[:65536], pause(0, stop=True) + original[65536:65536 + 128],
+                         initial_au=multi, follow=prediction)
+
+        # The AU fits in 32768 bytes, but neither carrier can fit its
+        # 4096 ticks in that period. Only the ExSS directory is available.
+        period = self.hd_carrier(long)
+        prefix = bytearray(period[:20 + 36])
+        prefix[5] = 4
+        self.pipe_relock(sync, period, prefix, initial_au=long, follow=prediction)
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_after_split_ftoc(self):

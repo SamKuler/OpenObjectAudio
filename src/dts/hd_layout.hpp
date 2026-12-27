@@ -39,6 +39,7 @@ constexpr std::size_t core_padding(std::size_t size) noexcept { return (4 - size
 struct HdWrapper {
     std::size_t au_bytes;
     DtsFrame core{};
+    DtsFrame exss{}; // A bounded, incomplete ExSS prefix for the Type IV receiver.
 };
 DtsProbeResult probe_frame(std::span<const std::uint8_t> bytes, bool at_end, HdWrapper* wrapper,
                            std::size_t offset = 0) noexcept;
@@ -57,6 +58,7 @@ DtsAccessUnitResult inspect_exss_chain(std::span<const std::uint8_t> bytes, bool
 DtsAccessUnitResult inspect_exss_chain(std::span<const std::uint8_t> bytes, bool at_end,
                                        ExssStatics& statics) noexcept;
 std::string_view inspect_components(DtsHdAsset& asset, std::span<const std::uint8_t> exss) noexcept;
+std::string_view inspect_lbr_header(DtsHdComponent& component, std::span<const std::uint8_t> data) noexcept;
 
 struct CorePairFlags { bool sumf, sums; };
 // Read the raw header bits of a complete, successfully probed Core.

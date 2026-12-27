@@ -114,6 +114,58 @@ std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed, bool resync
     return error;
 }
 
+// Pc counts stereo pairs. A two-lane period lasts four pairs per tick.
+static unsigned initial_hd_channels(unsigned period, unsigned ticks) {
+    return period == ticks * 4 ? 2 : 8;
+}
+
+// The protected directory and LBR initialization can disprove a long
+// period while a shorter, complete replacement is already in the pipe.
+std::string_view DtsIvReader::check_hd_interval(const DtsHdFrame& hd, Bytes exss, const DtsFrame& core,
+                                               unsigned period, bool resync) {
+    if (!carrier_rate && resync && !hd.static_fields) return "missing initial DTS-HD declaration";
+    const auto assets = std::span(hd.assets).first(hd.asset_count);
+    const bool incomplete = exss.size() < hd.byte_count;
+    detail::DtsInterval interval{hd.duration_samples, hd.reference_clock};
+    if (core.frame_bytes) {
+        // A complete AU has already passed this check in inspect_au.
+        if (incomplete && hd.static_fields && core.samples * interval.clock != interval.ticks * core.sample_rate)
+            return "dts_substream_duration_mismatch";
+        interval = {core.samples, core.sample_rate};
+    } else {
+        // An embedded Core can set a different base clock over the same interval.
+        const auto embedded = [](const auto& a) { return a.components[0].kind == DtsHdComponentKind::core; };
+        if (!interval.clock) return {};
+        if (std::ranges::none_of(assets, embedded)) {
+            const auto lanes = channels ? channels : initial_hd_channels(period, interval.ticks);
+            const auto expected = detail::dts_hd_period(interval.ticks, lanes);
+            if (!expected) return "unsupported DTS-HD burst period";
+            if (period != expected) return "DTS-HD period disagrees with payload";
+        }
+    }
+    for (const auto& asset : assets) {
+        const auto parts = std::span(asset.components).first(asset.component_count);
+        const auto part = std::ranges::find(parts, DtsHdComponentKind::lbr, &DtsHdComponent::kind);
+        if (part == parts.end()) continue;
+        auto component = *part;
+        if (incomplete) {
+            const auto bytes = std::min<std::size_t>(component.byte_count, component.sync_present ? 16 : 4);
+            const auto end = component.byte_offset + bytes;
+            if (exss.size() < end) {
+                prefix_required_ = au_.size() - exss.size() + end;
+                return {};
+            }
+            const auto data = exss.subspan(component.byte_offset, bytes);
+            if (const auto error = dts::inspect_lbr_header(component, data); !error.empty()) return error;
+        }
+        const auto header = exss.subspan(component.byte_offset, component.header_bytes);
+        const auto known = hd_.lbr_assets_ & (1u << asset.index);
+        const auto error = detail::dts_lbr_interval(header, interval, {hd_.lbr_ticks_, known ? hd_.lbr_clock_ : 0});
+        if (!error.empty()) return error;
+    }
+    return {};
+}
+
 DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool resync) {
     if (header.pd < 12) return {"short DTS-HD wrapper"};
     if (wire.size() < 20) return {};
@@ -140,12 +192,23 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
                     return {"DTS-HD period disagrees with payload"};
             }
             prefix_required_ = prefix.required_bytes;
+            if (const auto& exss = wrapper.exss; exss.frame_bytes) {
+                if (exss.bytes.size() < exss.header_bytes) {
+                    prefix_required_ = size - exss.frame_bytes + exss.header_bytes;
+                    return {};
+                }
+                const auto directory = dts::parse_exss_directory(exss, declaration.declared ? &declaration : nullptr);
+                if (!directory.error.empty()) return {directory.error};
+                return {check_hd_interval(directory.frame, exss.bytes, wrapper.core, header.period_bytes / 4, resync)};
+            }
+            if (prefix.has_hd()) {
+                const auto data = Bytes(au_).subspan(prefix.exss_offset);
+                return {check_hd_interval(prefix.hd, data, prefix.core, header.period_bytes / 4, resync)};
+            }
         }
         return {};
     }
     if (!carrier_rate) {
-        // Pc counts two-word frames. The coded duration distinguishes
-        // two- and eight-lane carriers even for the same value of Pc.
         DtsHdDeclaration declaration{};
         dts::HdWrapper wrapper{size};
         const auto first = dts::inspect_hd_transport(au_, true, declaration, &wrapper);
@@ -153,7 +216,8 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
         // The separate Core clock alone cannot initialize an inherited ExSS.
         if (resync && !first.hd.static_fields) return {"missing initial DTS-HD declaration"};
         const auto ticks = first.has_core() ? first.core.samples : first.hd.duration_samples;
-        if (wire.size() == ticks * 4 * 4) hd_ = DtsHdBurstPacker(DtsHdBurstPacker::Carrier::two_channel);
+        if (initial_hd_channels(header.period_bytes / 4, ticks) == 2)
+            hd_ = DtsHdBurstPacker(DtsHdBurstPacker::Carrier::two_channel);
     }
     // Reuse the sender's ExSS and LBR history, including continuation AUs.
     DtsAccessUnitResult parsed;

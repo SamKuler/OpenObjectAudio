@@ -24,6 +24,10 @@ inline unsigned dts_hd_period(unsigned ticks, unsigned channels) {
     return ticks >= 512 && std::has_single_bit(period) && period <= 16384 ? period : 0;
 }
 
+struct DtsInterval { unsigned ticks, clock; };
+std::string_view dts_lbr_interval(std::span<const std::uint8_t> header, DtsInterval expected,
+                                  DtsInterval inherited);
+
 // Type IV profile 0 aligns the preamble, wrapper and AU together.
 // Pd counts the wrapper, AU and alignment padding on both carriers.
 inline constexpr std::size_t dts_hd_pd(std::size_t wrapped_bytes) {

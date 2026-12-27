@@ -63,6 +63,8 @@ private:
     dts::UhdExtent extent_;
     void unpack(DtsIvHeader& header, Bytes wire, unsigned start, unsigned end);
     unsigned next_{}, first_size_{}, previous_size_{}, period_bytes_{};
+    std::string_view check_hd_interval(const DtsHdFrame& hd, Bytes exss, const DtsFrame& core,
+                                       unsigned period, bool resync);
     Result read_hd(DtsIvHeader& header, Bytes wire, bool resync);
 };
 
