@@ -526,6 +526,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
+ABI 1.121 的 `library.can_decode_mpegh_spread_priority()` 对应 `capability_report()["mpegh_fd_spread_priority"]`。使用 `objects=True, spread=True` 读取带动态优先级的三轴绝对更新。所有对象保留各自的轨迹、扩散与增益。
+
 ABI 1.118 的 `library.can_decode_mpegh_group_spread()` 对应 `library.capability_report()["mpegh_fd_group_spread"]`。具备这项能力时，`objects=True, spread=True` 自动接收同一场景内采用不同扩散模式的对象组。较早的扩散读取器要求各组使用同一模式。
 
 ABI 1.117 的 `library.can_decode_mpegh_oam_groups()` 对应 `capability_report()["mpegh_fd_oam_groups"]`。`objects=True` 可接收[多组 OAM](formats/mpegh-main.md#多对象组)。各组按自己的周期更新，`signal_index` 与整帧 PCM 槽号一致。
