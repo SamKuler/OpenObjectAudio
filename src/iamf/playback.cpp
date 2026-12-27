@@ -220,7 +220,8 @@ IamfPlaybackResult IamfPlaybackCursor::drain(Planes& output) {
     auto& s = *state_;
     if (s.terminal.status != Status::end_of_stream)
         return {Status::invalid_state, 0, "read to the end of the IAMF mix before draining"};
-    if (s.drained || !s.info.tail_samples) return {Status::end_of_stream};
+    // At EOF the position is the total valid length, including after a seek.
+    if (s.drained || !s.info.tail_samples || !position()) return {Status::end_of_stream};
     Planes tail;
     if (s.renderer->drain(tail) != OarStatus::ok)
         return s.terminal = render_error(s.renderer->diagnostic(), s.current);

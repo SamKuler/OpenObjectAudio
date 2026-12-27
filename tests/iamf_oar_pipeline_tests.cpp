@@ -737,6 +737,30 @@ void test_playback_incomplete_destination() {
     read_matching(*player, reference, frame);
 }
 
+// A fully trimmed sequence has no response of its own. One valid impulse
+// still has a response even when seeking directly to the valid endpoint.
+void test_playback_priming_tail() {
+    using Status = IamfPlaybackStatus;
+    for (const unsigned valid : {0u, 1u}) {
+        auto bytes = ia_sequence_header();
+        append(bytes, lpcm_codec_config(1, frame));
+        append(bytes, object_element(10, 1, {0}));
+        append(bytes, mix_presentation_obu(100, 48000, {{10, 30, 0, 40, {{110, 0, 127}}}}, 32));
+        append(bytes, lpcm_frame(0, std::vector<std::int16_t>(frame, 8192), 0, frame - valid));
+        auto player = playback(bytes, {OarTarget::binaural});
+        CHECK(player && player->info().tail_samples == 8191);
+        CHECK(player->seek(valid).status == Status::ok && player->position() == valid);
+        PlaybackPlanes out;
+        CHECK(player->read(1, out).status == Status::end_of_stream);
+        if (valid) {
+            CHECK(player->drain(out).status == Status::ok && out.size() == 2);
+            for (const auto& ear : out)
+                CHECK(ear.size() == 8191 && std::any_of(ear.begin(), ear.end(), [](float x) { return x != 0; }));
+        }
+        CHECK(player->drain(out).status == Status::end_of_stream && out.empty());
+    }
+}
+
 void test_headphone_layer_selection() {
     const auto bytes = headphone_layers();
     const IamfReaderConfig limited{.mix_presentation_id = 100, .max_channels = 2};
@@ -1508,6 +1532,7 @@ int main() {
         test_playback_presentations();
         test_playback_speaker_history();
         test_playback_incomplete_destination();
+        test_playback_priming_tail();
         test_headphone_layer_selection();
         test_binaural_passthrough();
         test_stream_to_loudspeakers_and_ears();
