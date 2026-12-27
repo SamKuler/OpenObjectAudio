@@ -1059,6 +1059,44 @@ class ContainerTests(SeekCase):
                 data = matroska(*[(t, piece, 0) for t, piece in zip(ticks, pieces)]).replace(*scale)
                 self.check(data, spans, '--frames', '1' if spans is None else '353')
 
+    def test_segment_continuation_clock(self):
+        # At 10 us per tick, each AU advances by 83 1/3 ticks. All the
+        # Blocks continuing it describe the same nominal endpoint.
+        scale = ebml('2ad7b1', bytes.fromhex('0f4240')), ebml('2ad7b1', (10_000).to_bytes(3, 'big'))
+        command = [self.decoder, '--presentation', '3', '--segment']
+        a, b, c = (3, 7, 1), (1, 2, 3), (11, 12, 13)
+        head, middle, tail = fourth(THREE, 0, values=a), minor(1, b), minor(2, c)
+        last = minor(3, a)
+        expected = pcm([a] * 40 + [b] * 40 + [c] * 40 + [a] * 40)
+
+        def programme(prefix, split, suffix, ticks):
+            x, y, z = (5100 + t for t in ticks)
+            # The Block finishing the split also starts one or two AUs.
+            # Its own clock governs the following Block.
+            end = z + (84 if prefix else 167)
+            return matroska((0, head, 0), (5100, prefix + split[:1], 0),
+                            (x, [split[1:2], split[2:8]], 0, 'xiph', None),
+                            (y, split[8:31], 0), (z, split[31:] + suffix, 0), (end, last, 0)).replace(*scale)
+
+        # The previous programme also probes the new restart. A later
+        # split is checked by playback after the first AU was accepted.
+        for prefix, split, suffix, low in ((b'', head, middle + tail, 83), (head, middle, tail, 166)):
+            with self.subTest(ticks=low):
+                good = programme(prefix, split, suffix, (low + 1, low, low + 1))
+                self.check_tool(good, [*command, '1'], expected)
+                for ticks in ((low, low + 1, low + 2), (low + 1, low, low - 1)):
+                    bad = programme(prefix, split, suffix, ticks)
+                    self.check_tool(bad, [*command, '1'], None)
+                    self.check_tool(bad, [*command, '0'], pcm([a] * 40) if prefix else None)
+
+        # A continuation-only Block completes a restart at sample 65536-40.
+        # A lost AU can then explain a zero clock at tick 166 from the
+        # original Block, or at 168 from the last continuation at tick 84.
+        restart = fourth(THREE, 0, time=65536 - 80, values=a)
+        for tick in (166, 168, 169):
+            data = matroska((0, restart[:1], 0), (84, restart[1:], 0), (tick, head, 0)).replace(*scale)
+            self.check_tool(data, [*command, '1'], pcm([a] * 40) if tick == 169 else None)
+
     def test_split_access_unit_ends(self):
         o = self.starts()
         pieces, frames = cut(self.raw, o[8] + 500)

@@ -199,20 +199,19 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
     // At a programme boundary the first AU may extend beyond this Block.
     // Probe only that AU without moving the packet cursor, decoding later
     // AUs or consuming their padding. Normal delivery still maps every lace.
-    ooa::TruehdResult read_restart(ooa::TruehdProbe& probe, const ooa::container::Packet& first) {
+    ooa::TruehdResult read_restart(ooa::TruehdProbe& probe, const ooa::container::Packet& first,
+                                   std::int64_t stamp) {
         auto head = probe.push(buffer);
-        auto stamp = mkv->pts(*first.pts);
-        auto frames = audio_clock.frames_per_au;
+        BlockAnchor restart{stamp};
         std::vector<std::uint8_t> suffix;
         auto i = next_packet + first.lace_count;
         while (head.status == ooa::TruehdStatus::need_input && i < track.packets.size()) {
             auto packet = track.packets[i++];
             if (!packet.lace_index) {
                 const auto pts = mkv->pts(*packet.pts);
-                block_gap(static_cast<std::int64_t>(packet.block_offset), ooa::time::saturating_sub(pts, stamp),
-                          frames, clock, false);
-                stamp = pts;
-                frames = 0; // Until the restart is complete, no further AU begins.
+                block_gap(restart, static_cast<std::int64_t>(packet.block_offset), pts,
+                          audio_clock.frames_per_au, clock, false);
+                restart.continuation = pts;
             }
             // A 12-bit length counts 16-bit words. Avoid copying a whole
             // packed audio packet to finish the probe.
@@ -238,8 +237,9 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
             if (next_packet || packet.lace_index || !count_dts)
                 reader.packet(track, packet, buffer, packet.lace_index != 0);
         }
-        if (mkv && !check_block_clock(pos, mkv->pts(*first.pts), clock, !framer.pending_bytes(),
-                                      [&](auto& probe) { return read_restart(probe, first); }))
+        const auto pts = mkv ? mkv->pts(*first.pts) : 0;
+        if (mkv && !check_block_clock(pos, pts, clock, !framer.pending_bytes(),
+                                      [&](auto& probe) { return read_restart(probe, first, pts); }))
             return false;
         const auto rate = audio_clock.pcm.den;
         const AuClock au{static_cast<unsigned>(rate), audio_clock.frames_per_au};
@@ -254,7 +254,15 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         }
         if (position > INT64_MAX - frames) throw ReadError(Status::unsupported, audio_clock.codec + " sample clock overflow", first.offset);
         const auto end = position + frames;
-        if (!mkv) check_movie_sample(first, frames, end);
+        if (!mkv) {
+            check_movie_sample(first, frames, end);
+        } else if (anchor.pts == INT64_MIN || (segment && frames)) {
+            // Ordinary reads retain the track origin. Explicit segments
+            // advance their anchor only when this Block starts an AU.
+            anchor = {pts, position};
+        } else if (segment) {
+            anchor.continuation = pts;
+        }
         if (segment) segment->next_clock = static_cast<std::uint16_t>(segment->next_clock + frames);
         if (!segment || !segment->skip) {
             const auto trim = ooa::time::samples_from_ns(first.discard_padding_ns, audio_clock.pcm.den);
@@ -320,7 +328,7 @@ bool TruehdContainer::next_segment() {
     s.pending.clear();
     s.source_packet = s.next_packet;
     s.source_begin = 0;
-    s.anchor_pts = INT64_MIN;
+    s.anchor = {};
     s.segment.emplace(0);
     s.ended = false;
     return true;
