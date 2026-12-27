@@ -1,6 +1,6 @@
 # 本地文件读取与导出
 
-`libooa_io` 提供文件接口 ABI 1.5。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
+`libooa_io` 提供文件接口 ABI 1.6。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
 
 | 输入 | 文件 | 渲染选择 |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ print(result.path, result.frame_count)
 
 `open` 在返回前复制布局，重放、跨编辑跳转及解码器重建沿用该副本。TrueHD 文件索引记录码流位置，同一文件可在不同输出布局间复用。文件导出的浮点 WAV 按数组顺序交织，通道详情由 `ooa_io_info.speakers` 给出。
 
-`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2 至 1.5 的函数表大小相同，按库报告的次版本区分。
+`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2 至 1.6 的函数表大小相同，按库报告的次版本区分。
 
 ## JOC 电影时间线
 
@@ -83,6 +83,20 @@ lib.render_file("film.mkv", "excerpt.wav", stream=2, layout="binaural",
 
 - 媒体以第一个 AU 的首个样本为零点。先在源时钟上扣除终止填充、应用 Matroska 的 Block 裁剪或电影编辑，再将每段有效区间 $[a,b)$ 映射到 $[\lceil a/2\rceil,\lceil b/2\rceil)$。每次重复引用独立计算。区间 $[1,2)$ 在输出网格上为空。所有媒体和静音区间的投影均为空时，游标总长度为零，首次读取返回 `OOA_END`。
 - 空编辑使用累计电影时间。电影时钟为 $R$ 时，空白 $[u,v)$ 贡献 $\lceil 48000v/R\rceil-\lceil 48000u/R\rceil$ 帧静音。例如 $R=96000$ 时，$[7,10)$ 贡献一帧，$[15,16)$ 贡献零帧。
+
+### Matroska 中的独立节目
+
+TrueHD 第四呈现的 MKV、MKA 文件可按[编码节目边界](formats/truehd.md#跨节目读取-mkv)读取。`open` 和 `render_file` 使用同一选择。C 宿主选段前须协商文件 ABI 1.6。
+
+| Python `segment` | `ooa_io_config.truehd_segment_mode` | 时间线 |
+| --- | --- | --- |
+| `None` 或省略 | `OOA_IO_TRUEHD_CONTINUOUS` | 要求连续编码时钟，沿用版本 3 索引 |
+| 从 0 起的整数 | `OOA_IO_TRUEHD_SEGMENT` | 读取 `truehd_segment` 指定的单段，首个可听帧编号为 0 |
+| `"all"` | `OOA_IO_TRUEHD_ALL_SEGMENTS` | 按文件顺序连接可听区间，省略段间时间戳空隙 |
+
+仅单段模式填写 `truehd_segment`，其余模式置零。`programme` 仍选呈现，第四呈现编号为 3。各段分别结算填充与裁剪，重置解码器、滤波历史和 96 kHz 到 48 kHz 的抽取相位。跳转、长度和导出范围按拼接后的输出帧计。导出从起点所在段准备渲染，恰好结束在接缝时会验证上一段的完整编码尾部。
+
+显式选段和拼接使用版本 4 索引，模式和段号参与匹配。相同选择可在不同输出布局间复用，切换选择时重建。`scan_bytes` 按选中节目的压缩字节计。
 
 ### 索引复用与预卷
 
@@ -124,7 +138,7 @@ find_package(OpenObjectAudio CONFIG REQUIRED COMPONENTS io)
 target_link_libraries(player PRIVATE OOA::ooa OOA::ooa_io)
 ```
 
-包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 5, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 需要 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。
+包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 6, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 需要 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。
 
 文件 ABI 1.4 在 `ooa_io_config` 末尾增加 `truehd_render_flags` 和 `truehd_assume_au_offset`。后者取 0 或 1，沿用核心的缺省外偏策略。其他编码保留两个零值。文件 ABI 1.5 复用这两个字段，保持结构大小和偏移。
 

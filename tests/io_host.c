@@ -33,7 +33,7 @@ static void negotiate(void) {
     CHECK(io.written_size == prefix && io.render_file);
     for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     const uint32_t v11 = offsetof(ooa_io_api_v1, ac4_mix);
-    // ABIs 1.2 through 1.5 share a table size. Older hosts negotiate
+    // ABIs 1.2 through 1.6 share a table size. Older hosts negotiate
     // their own minimum even when newer render flags are available.
     for (uint32_t minor = 2; minor <= OOA_IO_ABI_MINOR; ++minor) {
         CHECK(ooa_io_get_api(1, minor, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
@@ -293,6 +293,18 @@ static void legacy_info(const char* path) {
     cfg.speakers.count = 0;
     cfg.truehd_render_flags = OOA_TRUEHD_RENDER_96K;
     cfg.truehd_assume_au_offset = 1;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_OK);
+    read_range(cursor, 0, 1536, 1);
+    io.close(cursor);
+    cfg.struct_size = sizeof(cfg);
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+#endif
+#if OOA_IO_ABI_MINOR >= 6
+    // A 1.5 host owns only the prefix, even when a later caller reuses the buffer.
+    cfg.struct_size = offsetof(ooa_io_config, truehd_segment_mode);
+    cfg.truehd_render_flags = cfg.truehd_assume_au_offset = 0;
+    cfg.truehd_segment_mode = OOA_IO_TRUEHD_SEGMENT;
+    cfg.truehd_segment = 1;
     CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_OK);
     read_range(cursor, 0, 1536, 1);
     io.close(cursor);

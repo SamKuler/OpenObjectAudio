@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define OOA_IO_ABI_MAJOR 1u
-#define OOA_IO_ABI_MINOR 5u
+#define OOA_IO_ABI_MINOR 6u
 #define OOA_IO_AUTO_STREAM UINT32_MAX
 #define OOA_IO_ALL_FRAMES UINT64_MAX
 #define OOA_IO_CANCELLED (-1000)
@@ -64,6 +64,8 @@ typedef struct {
     ooa_io_programme_fn on_programme;
 } ooa_io_probe_config;
 
+enum { OOA_IO_TRUEHD_CONTINUOUS, OOA_IO_TRUEHD_SEGMENT, OOA_IO_TRUEHD_ALL_SEGMENTS };
+
 typedef struct {
     uint32_t struct_size, stream, programme, layout; /* TrueHD: 0 (auto) or OOA_TRUEHD_FOURTH */
     /* ABI 1.1. Optional caller-selected local TrueHD index, borrowed for
@@ -87,6 +89,14 @@ typedef struct {
     /* Same 0/1 convention as ooa_truehd_config.assume_au_offset.
        Leave both TrueHD fields zero for other codecs. */
     uint32_t truehd_assume_au_offset;
+    /* Request file ABI 1.6 for independent TrueHD programmes in Matroska.
+       OOA_IO_TRUEHD_CONTINUOUS (zero): require the original continuous track.
+       OOA_IO_TRUEHD_SEGMENT: select truehd_segment, numbered from zero.
+       OOA_IO_TRUEHD_ALL_SEGMENTS: join audible PCM without timestamp gaps.
+       Leave truehd_segment zero except for OOA_IO_TRUEHD_SEGMENT. Each
+       programme has its own decoder, decimation phase and filter history.
+       The programme field above continues to select the presentation. */
+    uint32_t truehd_segment_mode, truehd_segment;
 } ooa_io_config;
 
 typedef struct {

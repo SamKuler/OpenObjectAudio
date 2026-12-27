@@ -558,28 +558,30 @@ class Library:
     def open(self, path: str | os.PathLike, *, layout: str | Sequence[Speaker], stream: int | None = None,
              programme: int | None = None, index_path: str | os.PathLike | None = None,
              native_rates: bool = False, evolution_clock: str | None = None,
-             assume_au_offset: bool = False) -> PcmCursor:
+             assume_au_offset: bool = False, segment: int | str | None = None) -> PcmCursor:
         """Open a worker-serial PCM cursor for one programme and output layout.
         An ordered speaker sequence selects polar rendering (libooa_io ABI 1.3).
         For TrueHD, the default and programme=3 select the fourth presentation.
         Pass index_path to persist a TrueHD seek index (libooa_io ABI 1.1).
+        For Matroska TrueHD, pass a zero-based segment number or "all" to
+        concatenate the audible ranges (file ABI 1.6). None keeps a continuous clock.
         native_rates=True enables TrueHD 96 kHz speaker output (file ABI 1.4, core
         ABI 1.111) or 96 kHz input for 48 kHz binaural output (file ABI 1.5, core
         ABI 1.114). evolution_clock and assume_au_offset follow truehd_reader()."""
         from .io import PcmCursor
         return PcmCursor(self._file_io, path, layout, stream, programme, index_path,
-                         native_rates, evolution_clock, assume_au_offset)
+                         native_rates, evolution_clock, assume_au_offset, segment)
 
     def render_file(self, src: str | os.PathLike, dst: str | os.PathLike, *, layout: str | Sequence[Speaker],
                     stream: int | None = None, programme: int | None = None, start_sample: int = 0,
                     frame_count: int | None = None, index_path: str | os.PathLike | None = None,
                     native_rates: bool = False, evolution_clock: str | None = None,
-                    assume_au_offset: bool = False) -> RenderedFile:
+                    assume_au_offset: bool = False, segment: int | str | None = None) -> RenderedFile:
         """Export a range of the output timeline to a new float32 WAVE file.
-        Programme selection, TrueHD timing, native rates and index_path follow open().
+        Programme selection, TrueHD timing, native rates, segment and index_path follow open().
         start_sample and frame_count use the output sample rate."""
         return self._file_io.render_file(src, dst, layout, stream, programme, start_sample, frame_count, index_path,
-                                         native_rates, evolution_clock, assume_au_offset)
+                                         native_rates, evolution_clock, assume_au_offset, segment)
 
     def ac4_mix(self, path: str | os.PathLike, *, stream: int | None = None,
                 presentation_index: int | None = None, presentation_id: int | None = None,

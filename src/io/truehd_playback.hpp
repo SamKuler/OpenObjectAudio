@@ -9,15 +9,15 @@
 
 namespace ooa::io {
 
-class TruehdPlayback {
+// Only the active programme owns checkpoints and rendered PCM. A seek
+// into a different one prepares a fresh worker before replacing it.
+class TruehdProgramme {
     using Cursor = TruehdSeekIndex::Cursor;
-    ooa_io_info info_ = sized<ooa_io_info>();
-    ooa_io_stats stats_ = sized<ooa_io_stats>();
     TruehdSeekIndex index_;
-    TruehdMap map_;
-    TruehdSource source_;
-    uint64_t position_{};
-    std::exception_ptr failure_;
+    const TruehdMap& map_;
+    TruehdSource& source_;
+    const ooa_io_info& info_;
+    ooa_io_stats& stats_;
     static constexpr uint32_t capacity = 2048;
 
     // Keep one previous worker for transactional seeks. Each holds a small
@@ -30,24 +30,6 @@ class TruehdPlayback {
     };
     Window active_, spare_;
 
-    static ooa_truehd_config settings(const ooa_io_config& options) {
-        if (options.programme && options.programme != OOA_TRUEHD_FOURTH)
-            fail(OOA_UNSUPPORTED, "select_programme", "file rendering requires the fourth TrueHD presentation");
-        auto config = sized<ooa_truehd_config>();
-        config.presentation = OOA_TRUEHD_FOURTH;
-        config.required_flags = options.truehd_render_flags;
-        config.assume_au_offset = options.truehd_assume_au_offset;
-        config.layout = options.layout;
-        if (options.layout == OOA_LAYOUT_CUSTOM) {
-            config.layout = OOA_TRUEHD_CUSTOM;
-            config.speakers = options.speakers;
-            config.native_profile_known = 1;
-            config.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
-        }
-        config.epoch = 1;
-        return config;
-    }
-
     template<class Visit>
     void decode(Cursor& cursor, uint64_t start, uint64_t count, Visit visit,
                 ooa_io_cancel cancel = nullptr, void* user = nullptr) {
@@ -55,7 +37,7 @@ class TruehdPlayback {
         try {
             n = index_.read_next(cursor, start, count, 1, map_.bytes,
                 [&](uint64_t offset, std::span<uint8_t> bytes) {
-                    source_.read_at(offset, bytes);
+                    source_.read_at(map_, offset, bytes);
                     stats_.read_bytes += bytes.size();
                 }, visit, [&] { check_cancel(cancel, user); });
         } catch (...) {
@@ -69,6 +51,8 @@ class TruehdPlayback {
     // Upper bound on audible positions distinguishes repeated edits that
     // reference the same coded frames. Silence consumes no decoder samples.
     std::pair<uint64_t, uint64_t> interval(uint64_t position) const {
+        if (map_.missing_oamd)
+            fail(OOA_BINDING_UNRESOLVED, "truehd_read", "missing_embedded_oamd", map_.bytes);
         if (position == map_.frames) return {map_.coded_frames, 0};
         const auto end = std::ranges::upper_bound(map_.runs, position, {}, &TruehdMap::Run::first);
         const auto& run = *std::prev(end);
@@ -115,26 +99,131 @@ class TruehdPlayback {
     }
 
 public:
+    TruehdProgramme(TruehdSeekIndex index, const TruehdMap& map, TruehdSource& source,
+                    const ooa_io_info& info, ooa_io_stats& stats)
+        : index_(std::move(index)), map_(map), source_(source), info_(info), stats_(stats) {}
+
+    const TruehdMap& map() const { return map_; }
+    size_t checkpoints() const { return index_.checkpoints(); }
+
+    const ooa_truehd_block& first_block() {
+        prepare(active_.cursor, 0);
+        return active_.cursor.block();
+    }
+
+    void finish() { prepare(active_.cursor, map_.coded_frames); }
+
+    template<class Verify>
+    void seek(uint64_t target, ooa_io_cancel cancel, void* user, Verify verify) {
+        const auto start = interval(target).first;
+        const bool change = start != TruehdMap::silence && !active_.contains(start);
+        Window candidate;
+        if (change) candidate = seek_window(start, cancel, user);
+        check_cancel(cancel, user);
+        verify();
+        if (change) {
+            spare_ = std::move(active_);
+            active_ = std::move(candidate);
+        }
+    }
+
+    template<class Accept>
+    uint32_t take(uint64_t position, uint64_t limit, Accept accept) {
+        const auto [start, length] = interval(position);
+        auto n = static_cast<uint32_t>(std::min<uint64_t>({limit, length, capacity}));
+        std::array<cli::Plane, std::size(ooa_io_info{}.speakers)> planes;
+        if (start == TruehdMap::silence) {
+            static constexpr float silence[capacity]{};
+            std::fill_n(planes.begin(), info_.channels, cli::Plane{silence, 1});
+        } else {
+            if (start < active_.first || (!active_.contains(start) && spare_.contains(start)))
+                std::swap(active_, spare_);
+            if (!active_.contains(start)) collect(active_, start, n);
+            const auto offset = start - active_.first;
+            n = static_cast<uint32_t>(std::min<uint64_t>(n, active_.end - start));
+            for (uint32_t i = 0; i < info_.channels; ++i)
+                planes[i] = {active_.samples.data() + i * capacity + offset, 1};
+        }
+        accept(std::span<const cli::Plane>(planes).first(info_.channels), 0, n);
+        return n;
+    }
+};
+
+class TruehdPlayback {
+    const ooa_api_v1& api_;
+    ooa_truehd_config config_;
+    ooa_io_info info_ = sized<ooa_io_info>();
+    ooa_io_stats stats_ = sized<ooa_io_stats>();
+    std::vector<TruehdMap> maps_;
+    TruehdSource source_;
+    std::unique_ptr<TruehdProgramme> current_;
+    uint64_t position_{};
+    std::exception_ptr failure_;
+
+    static ooa_truehd_config settings(const ooa_io_config& options) {
+        if (options.programme && options.programme != OOA_TRUEHD_FOURTH)
+            fail(OOA_UNSUPPORTED, "select_programme", "file rendering requires the fourth TrueHD presentation");
+        auto config = sized<ooa_truehd_config>();
+        config.presentation = OOA_TRUEHD_FOURTH;
+        config.required_flags = options.truehd_render_flags;
+        config.assume_au_offset = options.truehd_assume_au_offset;
+        config.layout = options.layout;
+        if (options.layout == OOA_LAYOUT_CUSTOM) {
+            config.layout = OOA_TRUEHD_CUSTOM;
+            config.speakers = options.speakers;
+            config.native_profile_known = 1;
+            config.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+        }
+        config.epoch = 1;
+        return config;
+    }
+
+    const TruehdMap& locate(uint64_t target) const {
+        if (!info_.frame_count) return current_->map(); // EOF on the format source
+        return *std::prev(std::ranges::upper_bound(maps_, target, {}, &TruehdMap::first_frame));
+    }
+
+    auto worker(const TruehdMap& map, TruehdSeekIndex index) {
+        return std::make_unique<TruehdProgramme>(std::move(index), map, source_, info_, stats_);
+    }
+
+public:
     TruehdPlayback(const ooa_api_v1& api, const std::filesystem::path& path, const FileIdentity& id,
                    const ooa_io_config& options, const std::filesystem::path& cache_path,
-                   std::optional<uint32_t> movie, std::span<const TruehdMap::Gap> gaps, cli::Outputs* batch)
-        : index_(api, settings(options)),
-          map_(cache::get(path, id, options.stream, cache_path, movie, api,
-                          options.truehd_render_flags != 0, stats_, batch)),
-          source_(path, map_) {
-        // The persistent index always uses source samples. TruehdSeekIndex
-        // reads delay-compensated output frames, including the final AU.
-        if (options.layout == OOA_BINAURAL && map_.rate == 96000) map_.to_headphone_clock(gaps);
-        prepare(active_.cursor, 0);
-        const auto& first = active_.cursor.block();
-        if (!first.channels || first.channels > std::size(info_.speakers) || first.sample_rate != map_.rate)
+                   std::optional<uint32_t> movie, std::span<const TruehdMap::Gap> gaps, cli::Outputs* batch,
+                   uint64_t start)
+        : api_(api), config_(settings(options)), source_(path) {
+        TruehdSeekIndex index(api, config_);
+        maps_ = cache::get(path, id, options, cache_path, movie, api, stats_, batch);
+        for (auto& map : maps_) {
+            // Each programme restarts its own decimator, even after an odd
+            // number of valid source samples. Disk maps retain source rates.
+            if (options.layout == OOA_BINAURAL && map.rate == 96000) map.to_headphone_clock(gaps);
+            map.first_frame = info_.frame_count;
+            if (map.frames > uint64_t{INT64_MAX} - map.first_frame)
+                fail(OOA_CORRUPT, "index", "TrueHD playback clock overflow");
+            info_.frame_count += map.frames;
+        }
+        // A fully trimmed programme contributes no filter state. When
+        // every programme vanishes, keep the candidates for format discovery.
+        if (info_.frame_count) std::erase_if(maps_, [](const auto& m) { return !m.frames; });
+        // A host may seek directly to a later programme. Derive the output
+        // order from a bound one, even when the first has signals only.
+        const auto format = std::ranges::find(maps_, false, &TruehdMap::missing_oamd);
+        if (format == maps_.end())
+            fail(OOA_BINDING_UNRESOLVED, "truehd_open", "missing_embedded_oamd", maps_.front().bytes);
+        // A range export can discover its layout in the requested
+        // programme without applying controls from an earlier one.
+        const auto& initial = start && start < info_.frame_count ? locate(start) : *format;
+        current_ = worker(initial, std::move(index));
+        const auto& first = current_->first_block();
+        if (!first.channels || first.channels > std::size(info_.speakers) || first.sample_rate != maps_.front().rate)
             fail(OOA_CORRUPT, "truehd_open", "inconsistent TrueHD render format");
-        info_.stream = map_.stream;
+        info_.stream = maps_.front().stream;
         info_.programme = OOA_TRUEHD_FOURTH;
         info_.layout = options.layout;
         info_.sample_rate = first.sample_rate;
         info_.frame_count_known = 1;
-        info_.frame_count = map_.frames;
         info_.channels = first.channels;
         if (options.layout == OOA_LAYOUT_CUSTOM) {
             if (first.channels != options.speakers.count)
@@ -155,24 +244,28 @@ public:
     ooa_io_stats stats() const {
         auto out = stats_;
         out.written_size = out.required_size = sizeof(out);
-        out.checkpoints = index_.checkpoints();
+        out.checkpoints = current_->checkpoints();
         return out;
     }
 
-    void finish() { prepare(active_.cursor, map_.coded_frames); }
+    // Ending an export at a splice and reading through the same splice
+    // both drain the previous programme, including a hidden terminal AU.
+    void finish_if_complete() {
+        const auto& map = current_->map();
+        if (position_ == map.first_frame + map.frames) current_->finish();
+    }
 
     template<class Verify>
     void seek(uint64_t target, ooa_io_cancel cancel, void* user, Verify verify) {
-        if (target > map_.frames) fail(OOA_INVALID_ARGUMENT, "seek", "sample beyond end of file");
-        const auto start = interval(target).first;
-        const bool change = start != TruehdMap::silence && !active_.contains(start);
-        Window candidate;
-        if (change) candidate = seek_window(start, cancel, user);
-        check_cancel(cancel, user);
-        verify();
-        if (change) {
-            spare_ = std::move(active_);
-            active_ = std::move(candidate);
+        if (target > info_.frame_count) fail(OOA_INVALID_ARGUMENT, "seek", "sample beyond end of file");
+        const auto& map = locate(target);
+        const auto local = target - map.first_frame;
+        if (&current_->map() == &map && !failure_) {
+            current_->seek(local, cancel, user, verify);
+        } else {
+            auto candidate = worker(map, TruehdSeekIndex(api_, config_));
+            candidate->seek(local, cancel, user, verify);
+            current_ = std::move(candidate);
         }
         position_ = target;
         failure_ = {};
@@ -182,32 +275,14 @@ public:
     uint32_t take(uint64_t limit, Accept accept) {
         if (failure_) std::rethrow_exception(failure_);
         try {
-            const auto [start, length] = interval(position_);
-            auto n = static_cast<uint32_t>(std::min<uint64_t>({limit, length, capacity}));
-            if (!n) {
-                // Edits can hide the last coded AU or replay an earlier range.
-                // A clean EOF includes validation of the original media tail.
-                finish();
-                return 0;
-            }
-            std::array<cli::Plane, std::size(ooa_io_info{}.speakers)> planes;
-            if (start == TruehdMap::silence) {
-                static constexpr float silence[capacity]{};
-                std::fill_n(planes.begin(), info_.channels, cli::Plane{silence, 1});
-            } else {
-                if (start < active_.first || (!active_.contains(start) && spare_.contains(start)))
-                    std::swap(active_, spare_);
-                if (!active_.contains(start)) collect(active_, start, n);
-                const auto offset = start - active_.first;
-                n = static_cast<uint32_t>(std::min<uint64_t>(n, active_.end - start));
-                for (uint32_t i = 0; i < info_.channels; ++i)
-                    planes[i] = {active_.samples.data() + i * capacity + offset, 1};
-            }
-            accept(std::span<const cli::Plane>(planes).first(info_.channels), 0, n);
+            finish_if_complete();
+            if (position_ == info_.frame_count) return 0;
+            const auto& map = locate(position_);
+            if (&map != &current_->map()) current_ = worker(map, TruehdSeekIndex(api_, config_));
+            const auto n = current_->take(position_ - map.first_frame, limit, accept);
             position_ += n;
             return n;
         } catch (...) {
-            active_ = {};
             failure_ = std::current_exception();
             throw;
         }

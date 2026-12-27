@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
@@ -15,9 +16,9 @@ from file_io import interval
 from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, wav_planes
 from truehd_c_api import history96
 from truehd_containers import (access_units, audible, clock, cut, edit_list, fourth_96k_cases,
-                               interleave_ac3, matroska, mp4)
+                               interleave_ac3, matroska, mp4, segmented_track)
 from truehd_eight import surround
-from truehd_fourth import THREE, evolution, fourth
+from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_fragmented import COVERED_RUNS, covered_movie96, fragment, initialization, split_fragments
 from truehd_native_rate import motion96
 from truehd_probe import SMPTE_TIMESTAMP
@@ -155,6 +156,207 @@ class TruehdFileTests(unittest.TestCase):
                 with FloatWave(dst) as wave:
                     self.assertEqual((wave.sample_rate, wave.channels, wave.frames), (48000, 2, 27))
                 self.assertEqual(wav_planes(dst), interval(expected, 37, 64))
+
+    def test_matroska_programme_selection_and_index(self):
+        data, other = segmented_track(self.units)
+        path = self.source("joined.mka", data)
+        with lib.truehd_reader(layout="5.1") as reader:
+            first = interval(concatenate(reader.decode([self.data])), 96, 353)
+        with lib.truehd_reader(layout="5.1") as reader:
+            second = splice(concatenate(reader.decode([other])), [(48, 304), (400, 560)])
+        joined = [a + b for a, b in zip(first, second)]
+        settings = dict(layout="5.1", index_path=self.index)
+        for segment, expected, scanned in ((0, first, len(self.data)), (1, second, len(other)),
+                                           ("all", joined, len(self.data) + len(other)), ("all", joined, 0)):
+            with self.subTest(segment=segment, scan=scanned), lib.open(path, segment=segment, **settings) as audio:
+                self.assertEqual((audio.programme, audio.stats.index_reused, audio.stats.scan_bytes),
+                                 (3, not scanned, scanned))
+                self.consume(audio, expected)
+                for start in (len(expected[0]) - 1, 256, 0):
+                    audio.seek(sample=start)
+                    self.consume(audio, expected, start, min(start + 17, len(expected[0])))
+        # A warm joined index must not opt a continuous caller into splicing.
+        for segment, reason in ((None, "corrupt"), (2, "not_found")):
+            with self.assertRaises(ooa.Error) as rejected:
+                lib.open(path, segment=segment, **settings)
+            self.assertEqual(rejected.exception.status_name, reason)
+        with lib.open(path, segment=0, **settings) as audio:
+            self.assertFalse(audio.stats.index_reused)
+            self.consume(audio, first)
+        dest = self.work / "join.wav"
+        result = lib.render_file(path, dest, segment="all", start_sample=251, frame_count=14, **settings)
+        self.assertEqual(result.frame_count, 14)
+        self.assertEqual(wav_planes(dest), interval(joined, 251, 265))
+
+    def test_matroska_segment_options(self):
+        path = self.source("single.mka", matroska((0, self.data, 0)))
+        out = self.work / "legacy.wav"
+        with patch.object(lib._file_io, "abi", (1, 5)):
+            with lib.open(path, layout="5.1") as audio:
+                self.assertEqual(audio.frame_count, 353)
+            with self.assertRaises(ooa.Error) as opening:
+                lib.open(path, layout="5.1", segment=0)
+            with self.assertRaises(ooa.Error) as export:
+                lib.render_file(path, out, layout="5.1", segment="all")
+            self.assertEqual((opening.exception.status, export.exception.status), (-10, -10))
+            self.assertFalse(out.exists())
+        for segment in (-1, True, 2**32, "first"):
+            with self.assertRaises((TypeError, ValueError)):
+                lib.open(path, layout="5.1", segment=segment)
+        movie = self.source("single.mp4", mp4((self.units, 48000, None, 353)))
+        for source in (self.raw, movie):
+            with self.assertRaises(ooa.Error) as failure:
+                lib.open(source, layout="5.1", segment=0)
+            self.assertEqual(failure.exception.status_name, "invalid_argument")
+
+    def test_matroska_segment_96k_projection(self):
+        # The first programme starts before a clock wrap. Its short tail
+        # precedes a fully discarded AU and a fresh zero-origin restart
+        # whose length field and sync bytes span three Blocks.
+        first = motion96((7, 11))
+        extra = evolution(points("L", "R", lfe=True, snap=True), 9)
+        _, last, _, _ = next(fourth_96k_cases(extra=extra))
+        middle = fourth(THREE, 0, rate=1)
+        track = mkv_audio(b"A_TRUEHD", channels=8, rate=96000, codec_delay_ns=31_250)
+        path = self.source("odd.mkv", matroska_tracks([track], [
+            (1, 0, access_units(first), 0, "ebml", None),
+            (1, 40, middle, 833_333),
+            (1, 90, last[:1], -72_917),
+            (1, 91, [last[1:5], last[5:8]], 0, "xiph", None),
+            (1, 91, last[8:], 0)]))
+        for clock in ("pcm", "metadata-48k"):
+            settings = dict(native_rates=True, evolution_clock=clock)
+            with lib.truehd_reader(layout="5.1", **settings) as reader:
+                a = concatenate(reader.decode([first]))
+            with lib.truehd_reader(layout="5.1", **settings) as reader:
+                b = concatenate(reader.decode([last]))
+            room = [x[3:] + y[7:] for x, y in zip(a, b)]
+            options = dict(segment="all", index_path=self.index, **settings)
+            with lib.open(path, layout="5.1", **options) as audio:
+                self.assertEqual((audio.sample_rate, audio.frame_count), (96000, 390))
+                self.consume(audio, room, size=29)
+            if not lib.can_render_truehd_binaural_96k():
+                continue
+            # Two independent 295-frame delays. Start the even grid again
+            # after 177 valid samples, then trim to [2,89) and [4,112).
+            a = self.headphone_reference(first, 177, evolution_clock=clock)
+            b = self.headphone_reference(last, 223, evolution_clock=clock)
+            ears = [x[2:] + y[4:] for x, y in zip(a, b)]
+            with lib.open(path, layout="binaural", **options) as audio:
+                self.assertTrue(audio.stats.index_reused)
+                self.assertEqual((audio.sample_rate, audio.frame_count), (48000, 195))
+                self.consume(audio, ears, size=3)
+                self.assertEqual(audio.stats.preroll_frames, 2 * 295 + 2 + 4)
+                for start in (86, 87, 194, 0, 195, 83):
+                    audio.seek(sample=start)
+                    self.consume(audio, ears, start, min(195, start + 13), size=7)
+            dest = self.work / f"{clock}.wav"
+            lib.render_file(path, dest, layout="binaural", start_sample=79, frame_count=32, **options)
+            self.assertEqual(wav_planes(dest), interval(ears, 79, 111))
+
+    def test_matroska_cross_programme_transaction(self):
+        # Cancel after the next worker has read part of the second
+        # programme, then continue past the first worker's input window.
+        first = stream(3200)
+        _, other = segmented_track(self.units)
+        path = self.source("switch.mka", matroska((0, first, 0), (140, other, 0)))
+        with lib.truehd_reader(layout="5.1") as reader:
+            a = concatenate(reader.decode([first]))
+        with lib.truehd_reader(layout="5.1") as reader:
+            b = concatenate(reader.decode([other]))
+        expected = [x + y for x, y in zip(a, b)]
+        with lib.open(path, layout="5.1", segment="all") as audio:
+            self.consume(audio, expected, 0, 29)
+            before = audio.stats.read_bytes
+            calls = 0
+
+            def stop():
+                nonlocal calls
+                calls += 1
+                return calls == 5
+
+            with self.assertRaises(ooa.Error) as failure:
+                audio.seek(sample=len(a[0]) + 500, cancel=stop)
+            self.assertEqual(failure.exception.status, -1000)
+            self.assertGreater(audio.stats.read_bytes, before)
+            self.consume(audio, expected, 29)
+        # Missing bindings in a different programme cannot be hidden by
+        # exporting only a few samples, or replace a ready cursor on seek.
+        unbound = fourth(THREE, 0) + minor(1, (1, 2, 3))
+        path = self.source("unbound.mka", matroska((0, first, 0), (140, unbound, 0)))
+        options = dict(layout="5.1", segment="all", index_path=self.index)
+        with lib.open(path, **options) as audio:
+            with self.assertRaises(ooa.Error) as failure:
+                audio.seek(sample=len(a[0]))
+            self.assertEqual(failure.exception.status_name, "binding_unresolved")
+            block = audio.read(83)
+            self.assertEqual(block.start_sample, 0)
+            self.assertEqual(list(block.planes), interval(a, 0, block.sample_count))
+        with self.assertRaises(ooa.Error) as failure:
+            lib.render_file(path, self.work / "partial.wav", start_sample=len(a[0]), frame_count=1, **options)
+        self.assertEqual(failure.exception.status_name, "binding_unresolved")
+        self.assertFalse((self.work / "partial.wav").exists())
+        # An earlier signals-only programme may be skipped in full. Even a
+        # one-AU prefix must not force a render during format discovery.
+        prefix = fourth(THREE, 0)
+        path = self.source("prefix.mka", matroska((0, prefix, 0), (140, other, 0)))
+        with lib.open(path, **options) as audio:
+            with self.assertRaises(ooa.Error) as failure:
+                audio.read(1)
+            self.assertEqual(failure.exception.status_name, "binding_unresolved")
+            audio.seek(sample=40)
+            block = audio.read(97)
+            self.assertEqual(block.start_sample, 40)
+            self.assertEqual(list(block.planes), interval(b, 0, block.sample_count))
+
+    def test_matroska_programme_tail_validation(self):
+        # 80 samples of Block padding hide an invalid update in the final
+        # AU. Exporting exactly the first programme reaches its own EOF.
+        bad = timeline(last_extra=evolution(points("L"), 33))
+        _, other = segmented_track(self.units)
+        path = self.source("trim.mka", matroska((0, bad, 1_666_667), (90, other, 0)))
+        for selection, count in ((0, 280), ("all", 280), ("all", 281)):
+            with self.subTest(selection=selection, count=count):
+                out = self.work / f"trim-{selection}-{count}.wav"
+                with self.assertRaises(ooa.Error) as hidden:
+                    lib.render_file(path, out, layout="5.1", segment=selection, frame_count=count)
+                self.assertEqual(hidden.exception.status_name, "corrupt")
+                self.assertFalse(out.exists())
+        # A direct seek into the second programme starts a separate worker.
+        with lib.open(path, segment="all", layout="5.1") as audio:
+            self.assertEqual(audio.seek(sample=280), 280)
+            block = audio.read(80)
+            with lib.truehd_reader(layout="5.1") as reader:
+                expected = concatenate(reader.decode([other]))
+            self.assertEqual(list(block.planes), interval(expected, 0, block.sample_count))
+
+    def test_matroska_export_starts_in_later_programme(self):
+        # The first programme has objects with an unresolved activation
+        # time. A range wholly in the second needs only its renderer.
+        untimed = fourth(THREE, 0, extra=evolution(points("L"), None))
+        _, other = segmented_track(self.units)
+        path = self.source("untimed.mka", matroska((0, untimed, 0), (140, other, 0)))
+        out = self.work / "second.wav"
+        with self.assertRaises(ooa.Error) as rejected:
+            lib.render_file(path, out, layout="5.1", segment="all", start_sample=39, frame_count=2)
+        self.assertEqual(rejected.exception.status_name, "binding_unresolved")
+        lib.render_file(path, out, layout="5.1", segment="all", start_sample=40, frame_count=77)
+        with lib.truehd_reader(layout="5.1") as reader:
+            expected = concatenate(reader.decode([other]))
+        self.assertEqual(wav_planes(out), interval(expected, 0, 77))
+
+    def test_matroska_empty_programme_order(self):
+        # Both 40-frame programmes vanish. The bound one supplies the
+        # speaker order regardless of its position in the source file.
+        signals = fourth(THREE, 0)
+        bound = fourth(THREE, 0, extra=evolution(points("R", "L", lfe=True, snap=True), 0))
+        for first, second in ((signals, bound), (bound, signals)):
+            path = self.source("empty.mka", matroska((0, first, 833_333), (140, second, 833_333)))
+            with self.subTest(first_bound=first == bound), lib.open(path, layout="5.1", segment="all") as audio:
+                self.assertEqual((audio.frame_count, audio.sample_rate, len(audio.speakers)), (0, 48000, 6))
+                self.assertIsNone(audio.read(1))
+                self.assertEqual(audio.seek(sample=0), 0)
+                self.assertIsNone(audio.read(1))
 
     def test_interleaved_file_index(self):
         self.require_native_rates()

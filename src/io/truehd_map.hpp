@@ -34,6 +34,9 @@ struct TruehdMap {
 
     uint32_t stream{}, rate{}, au_frames{};
     uint64_t bytes{}, coded_frames{}, frames{};
+    // Assigned after projecting each independent programme to output frames.
+    uint64_t first_frame{};
+    bool missing_oamd{};
     std::vector<Run> runs;
     std::vector<Extent> extents;
 
@@ -91,18 +94,24 @@ struct TruehdMap {
 
 class TruehdSource {
     std::ifstream input_;
-    cli::PacketSeekSource packets_;
+    const TruehdMap* current_{};
+    std::optional<cli::PacketSeekSource> packets_;
 
 public:
-    TruehdSource(const std::filesystem::path& path, const TruehdMap& map)
-        : input_(path, std::ios::binary), packets_(input_, map.extents, map.bytes) {
+    explicit TruehdSource(const std::filesystem::path& path) : input_(path, std::ios::binary) {
         if (!input_) fail(OOA_IO_ERROR, "open_input", "cannot reopen TrueHD input");
     }
     TruehdSource(const TruehdSource&) = delete;
     TruehdSource& operator=(const TruehdSource&) = delete;
 
-    void read_at(uint64_t offset, std::span<uint8_t> destination) {
-        packets_.read_at(offset, destination);
+    void read_at(const TruehdMap& map, uint64_t offset, std::span<uint8_t> destination) {
+        // One file descriptor for the lifetime of the cursor. Recreate the
+        // cached physical position after a switch, including cancelled seeks.
+        if (current_ != &map) {
+            packets_.emplace(input_, map.extents, map.bytes);
+            current_ = &map;
+        }
+        packets_->read_at(offset, destination);
     }
 };
 
@@ -258,22 +267,35 @@ inline TruehdMap scan(std::ifstream& input, TruehdContainer* demux, const ooa_ap
 
 } // namespace truehd_map
 
-inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t stream, const ooa_api_v1& api,
-                                  bool allow_96k) {
+inline std::vector<TruehdMap> build_truehd_maps(const std::filesystem::path& path, const ooa_io_config& options,
+                                                const ooa_api_v1& api) try {
+    const auto stream = options.stream;
     std::ifstream input(path, std::ios::binary);
     if (!input) fail(OOA_IO_ERROR, "open_input", "cannot open TrueHD input");
     std::optional<TruehdContainer> demux;
     // Match directory selection even when a long MP4 prefix precedes ftyp.
-    if (cli::TruehdRawInput::recognizes(input)) {
+    if (!options.truehd_segment_mode && cli::TruehdRawInput::recognizes(input)) {
         if (stream != OOA_IO_AUTO_STREAM && stream != 0)
             fail(OOA_NOT_FOUND, "select_stream", "raw TrueHD has only stream 0");
         input.clear();
         if (!input.seekg(0)) fail(OOA_IO_ERROR, "read", "cannot rewind TrueHD input");
     } else {
-        demux.emplace(path, stream == OOA_IO_AUTO_STREAM ? std::nullopt : std::optional<unsigned>(stream));
+        std::optional<unsigned> segment;
+        if (options.truehd_segment_mode) segment = options.truehd_segment;
+        demux.emplace(path, stream, segment);
     }
 
-    return truehd_map::scan(input, demux ? &*demux : nullptr, api, allow_96k, OOA_TRUEHD_FOURTH);
+    std::vector<TruehdMap> maps;
+    do {
+        bool has_oamd{};
+        maps.push_back(truehd_map::scan(input, demux ? &*demux : nullptr, api,
+                                        options.truehd_render_flags != 0, OOA_TRUEHD_FOURTH,
+                                        options.truehd_segment_mode ? &has_oamd : nullptr));
+        maps.back().missing_oamd = options.truehd_segment_mode && !has_oamd;
+    } while (options.truehd_segment_mode == OOA_IO_TRUEHD_ALL_SEGMENTS && demux->next_segment());
+    return maps;
+} catch (const TruehdContainer::SegmentNotFound& e) {
+    fail(OOA_NOT_FOUND, "select_segment", e.what());
 }
 
 } // namespace ooa::io

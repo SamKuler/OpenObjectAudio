@@ -211,8 +211,8 @@ struct TruehdSegment {
         if (head.status != ooa::TruehdStatus::unit_ready || probe.presentations().sample_rate != rate ||
             (!first && (head.unit.output_sample ||
                 std::ranges::any_of(head.unit.restart, [](const auto& r) { return r.previous_check != 0; }))))
-            throw std::runtime_error("expected independent TrueHD restart at byte " +
-                                     std::to_string(pos));
+            throw ooa::container::ReadError({ooa::container::Status::invalid_data, static_cast<std::uint64_t>(pos),
+                                             "expected independent TrueHD restart"});
         if (!first) {
             if (!skip) return false;
             --skip;

@@ -110,6 +110,15 @@ ooa_io_config validate(const ooa_io_config* config, ooa_io_info* info) {
         options.truehd_render_flags = config->truehd_render_flags;
     if (config->struct_size >= OOA_END_FIELD(ooa_io_config, truehd_assume_au_offset))
         options.truehd_assume_au_offset = config->truehd_assume_au_offset;
+    if (config->struct_size >= OOA_END_FIELD(ooa_io_config, truehd_segment_mode)) {
+        if (config->struct_size < OOA_END_FIELD(ooa_io_config, truehd_segment))
+            fail(OOA_INVALID_ARGUMENT, "configure", "incomplete TrueHD segment selection");
+        options.truehd_segment_mode = config->truehd_segment_mode;
+        options.truehd_segment = config->truehd_segment;
+        if (options.truehd_segment_mode > OOA_IO_TRUEHD_ALL_SEGMENTS ||
+            (options.truehd_segment && options.truehd_segment_mode != OOA_IO_TRUEHD_SEGMENT))
+            fail(OOA_INVALID_ARGUMENT, "configure", "invalid TrueHD segment selection");
+    }
     const auto flags = options.truehd_render_flags;
     const auto rate = options.layout == OOA_BINAURAL ? OOA_TRUEHD_BINAURAL_96K : OOA_TRUEHD_RENDER_96K;
     if (options.truehd_assume_au_offset > 1 || (flags && !host::truehd_render_rate(flags, rate)))
@@ -187,7 +196,8 @@ struct ooa_pcm_cursor {
         return truehd ? truehd->take(limit, accept) : playback->take(limit, accept);
     }
 
-    ooa_pcm_cursor(ooa_io_core core, const char* source, ooa_io_config options, cli::Outputs* batch = nullptr)
+    ooa_pcm_cursor(ooa_io_core core, const char* source, ooa_io_config options,
+                   cli::Outputs* batch = nullptr, uint64_t start = 0)
         : api(ooa::io::bind_core(core)), path(ooa::io::local_path(source)), config(options),
           speakers(ooa::io::copy_speakers(options.speakers)) {
         using namespace ooa::io;
@@ -195,6 +205,8 @@ struct ooa_pcm_cursor {
         auto input = open_directory(path);
         config.stream = select_audio(input, config.stream);
         if (is_truehd(input, config.stream)) {
+            if (config.truehd_segment_mode && (!input || !input.matroska()))
+                fail(OOA_INVALID_ARGUMENT, "select_segment", "TrueHD segments require Matroska");
             if (!speakers.empty() && api.abi_minor < 107)
                 fail(OOA_ABI_MISMATCH, "layout", "custom TrueHD rendering requires core ABI 1.107");
             if (config.truehd_render_flags && config.layout == OOA_BINAURAL) {
@@ -227,11 +239,11 @@ struct ooa_pcm_cursor {
                 index = absolute_path(config.index_path);
                 config.index_path = nullptr;
             }
-            truehd = std::make_unique<TruehdPlayback>(api, path, source_id, config, index, movie, gaps, batch);
+            truehd = std::make_unique<TruehdPlayback>(api, path, source_id, config, index, movie, gaps, batch, start);
             source_id.verify(path);
             return;
         }
-        if (config.truehd_render_flags || config.truehd_assume_au_offset)
+        if (config.truehd_render_flags || config.truehd_assume_au_offset || config.truehd_segment_mode)
             fail(OOA_INVALID_ARGUMENT, "configure", "TrueHD options require a TrueHD track");
         if (config.index_path) fail(OOA_UNSUPPORTED, "index", "file index requires TrueHD");
         require_feature(api, OOA_CAP_JOC, "JOC decoder unavailable");
@@ -349,7 +361,7 @@ ooa_status OOA_CALL render_file(ooa_io_core core, const char* path, const char* 
         const bool adjacent = options.index_path && *options.index_path &&
             fs::equivalent(dst.parent_path(), absolute_path(options.index_path).parent_path());
         const auto stage = outputs.stage(dst);
-        ooa_pcm_cursor player(core, path, options, adjacent ? &outputs : nullptr);
+        ooa_pcm_cursor player(core, path, options, adjacent ? &outputs : nullptr, start);
         const auto& format = player.info();
         if (format.frame_count_known &&
             (start > format.frame_count || (count != OOA_IO_ALL_FRAMES && count > format.frame_count - start)))
@@ -370,9 +382,9 @@ ooa_status OOA_CALL render_file(ooa_io_core core, const char* path, const char* 
             }
             if (count != OOA_IO_ALL_FRAMES) count -= n;
         }
-        if (!count && format.frame_count_known && player.position() == format.frame_count) {
-            if (player.truehd) player.truehd->finish();
-            else player.playback->finish();
+        if (!count) {
+            if (player.truehd) player.truehd->finish_if_complete();
+            else if (format.frame_count_known && player.position() == format.frame_count) player.playback->finish();
         }
         wave.close();
         outputs.publish();
@@ -467,7 +479,7 @@ extern "C" OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint
     // Write only complete ABI revisions, even for intermediate capacities.
     constexpr uint32_t sizes[]{offsetof(ooa_io_api_v1, stats), offsetof(ooa_io_api_v1, ac4_mix),
                                sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1),
-                               sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1)};
+                               sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1)};
     static_assert(std::size(sizes) == OOA_IO_ABI_MINOR + 1);
     if (capacity < sizes[minor]) return OOA_BUFFER_TOO_SMALL;
     const auto size = *std::prev(std::ranges::upper_bound(sizes, capacity));

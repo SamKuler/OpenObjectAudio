@@ -121,7 +121,8 @@ class _ProbeConfig(C.Structure):
 class _Config(C.Structure):
     _fields_ = [("struct_size", U32), ("stream", U32), ("programme", U32), ("layout", U32),
                 ("index_path", C.c_char_p), ("speakers", Array),
-                ("truehd_render_flags", U32), ("truehd_assume_au_offset", U32)]
+                ("truehd_render_flags", U32), ("truehd_assume_au_offset", U32),
+                ("truehd_segment_mode", U32), ("truehd_segment", U32)]
 
 
 class _Info(C.Structure):
@@ -295,8 +296,19 @@ class _FileIO:
             raise Error(feature, -10, {"stage": "ooa_io_get_api",
                                        "message": f"{feature} requires libooa_io ABI 1.{minor}"})
 
-    def _config(self, layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset):
+    def _config(self, layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset, segment):
         config = sized(_Config)
+        if segment is not None:
+            self._require_minor("TrueHD Matroska segments", 6)
+            if isinstance(segment, str):
+                if segment != "all":
+                    raise ValueError("expected a segment number or 'all'")
+                config.truehd_segment_mode = 2
+            else:
+                config.truehd_segment_mode = 1
+                config.truehd_segment = unsigned("segment", segment, 32)
+        elif self.abi < (1, 6):
+            config.struct_size = _Config.truehd_segment_mode.offset
         config.truehd_render_flags = _render_flags(layout, _flag("native_rates", native_rates), evolution_clock)
         config.truehd_assume_au_offset = _flag("assume_au_offset", assume_au_offset)
         if config.truehd_render_flags & TRUEHD_BINAURAL_96K:
@@ -359,8 +371,8 @@ class _FileIO:
         return FileInfo(tuple(streams), tuple(programmes))
 
     def render_file(self, src, dst, layout, stream, programme, start_sample, frame_count, index_path,
-                    native_rates, evolution_clock, assume_au_offset) -> RenderedFile:
-        config = self._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset)
+                    native_rates, evolution_clock, assume_au_offset, segment=None) -> RenderedFile:
+        config = self._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset, segment)
         info, error = sized(_Info), sized(_Error)
         output = _path(dst)
         first = unsigned("start_sample", start_sample, 64)
@@ -480,9 +492,10 @@ class PcmCursor:
 
     def __init__(self, io: _FileIO, path, layout: str | Sequence[Speaker], stream: int | None, programme: int | None,
                  index_path: str | os.PathLike | None = None, native_rates: bool = False,
-                 evolution_clock: str | None = None, assume_au_offset: bool = False):
+                 evolution_clock: str | None = None, assume_au_offset: bool = False,
+                 segment: int | str | None = None):
         self._io, self._handle, self._lock = io, P(), Lock()
-        config = io._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset)
+        config = io._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset, segment)
         info, error = sized(_Info), sized(_Error)
         status = io.api.open(io.core.ooa_get_api, _path(path), C.byref(config), C.byref(self._handle),
                              C.byref(info), C.byref(error))

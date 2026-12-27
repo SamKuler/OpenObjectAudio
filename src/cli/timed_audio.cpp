@@ -296,7 +296,7 @@ struct cli::TimedAudioInput::State : cli::timing::Playback {
         ended = true;
         framer.finish();
         if (position < timeline.minimum_frames) throw ReadError(Status::invalid_data, "MP4 edit extends past the audio track");
-        if (segment && !segment->pts) throw std::runtime_error("TrueHD segment not found");
+        if (segment && !segment->pts) throw TruehdContainer::SegmentNotFound();
         return {};
     }
 

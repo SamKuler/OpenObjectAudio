@@ -2,11 +2,15 @@
 #pragma once
 
 #include "timed_audio.hpp"
+#include <stdexcept>
 
 using TruehdSlice = cli::AudioSlice;
 
 class TruehdContainer : private cli::TimedAudioInput {
   public:
+    struct SegmentNotFound : std::runtime_error {
+        SegmentNotFound() : std::runtime_error("TrueHD segment not found") {}
+    };
     using TimedAudioInput::recognizes;
     TruehdContainer(const std::filesystem::path& path, std::optional<unsigned> stream_index,
                     std::optional<unsigned> segment = {}, bool binaural_96k = false);
