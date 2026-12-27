@@ -447,6 +447,10 @@ if(BUILD_TESTING)
         add_test(NAME ooa.dts_uhd_host COMMAND ooa_dts_uhd_host_tests "${dts_fixture_dir}")
         set_tests_properties(ooa.dts_uhd_host PROPERTIES FIXTURES_REQUIRED dts_fixture)
         if(TARGET ooa_renderer)
+            add_executable(ooa_dts_psr_playout tests/dts_psr_playout.cpp)
+            target_compile_features(ooa_dts_psr_playout PRIVATE cxx_std_20)
+            set_target_properties(ooa_dts_psr_playout PROPERTIES CXX_EXTENSIONS OFF)
+            target_link_libraries(ooa_dts_psr_playout PRIVATE ooa_shared Threads::Threads)
             add_executable(ooa_dts_uhd_seek_host tests/dts_uhd_seek_host.cpp)
             target_compile_features(ooa_dts_uhd_seek_host PRIVATE cxx_std_20)
             set_target_properties(ooa_dts_uhd_seek_host PROPERTIES CXX_EXTENSIONS OFF)
@@ -808,7 +812,8 @@ if(OOA_CLI_BOOST_PREFIX)
             add_test(NAME ooa.dts_psr_51_virtual COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-51 --virtual)
             add_test(NAME ooa.dts_psr_extent COMMAND "${Python3_EXECUTABLE}" -B
-                "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --extent)
+                "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --extent
+                --playout $<TARGET_FILE:ooa_dts_psr_playout>)
             add_test(NAME ooa.dts_psr_auto COMMAND "${Python3_EXECUTABLE}" -B
                 "${PROJECT_SOURCE_DIR}/tests/dts_uhd_psr.py" $<TARGET_FILE:ooa_cli> $<TARGET_FILE:ooa_dts_host_fixture> --psr-auto)
         endif()

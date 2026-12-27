@@ -17,49 +17,14 @@
 #include <sched.h>
 #endif
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <iostream>
-#include <new>
-#include <string>
 #include <thread>
 
-namespace {
-thread_local bool counting{};
-thread_local std::size_t allocations{};
-
-void* allocate(std::size_t size) {
-    if (counting) ++allocations;
-    if (auto* p = std::malloc(size ? size : 1)) return p;
-    throw std::bad_alloc();
-}
-} // namespace
-
-void* operator new(std::size_t size) { return allocate(size); }
-void* operator new[](std::size_t size) { return allocate(size); }
-void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
-    try {
-        return allocate(size);
-    } catch (const std::bad_alloc&) {
-        return nullptr;
-    }
-}
-void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept { return ::operator new(size, tag); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
-void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+#include "fixtures/playout_measure.hpp"
 
 namespace {
 using namespace ooa;
-using Clock = std::chrono::steady_clock;
-using Micros = std::chrono::duration<double, std::micro>;
 
 OamdFrame decode(std::string_view hex) {
     std::vector<std::uint8_t> bytes;
@@ -117,41 +82,18 @@ std::optional<Options> parse(int argc, char** argv) {
         if (i + 1 == argc) return {};
         const std::string value = argv[++i];
         try {
-            if (arg == "--period") o.period = static_cast<unsigned>(std::stoul(value));
-            else if (arg == "--seconds") o.seconds = static_cast<unsigned>(std::stoul(value));
-            else if (arg == "--queue") o.queue = static_cast<unsigned>(std::stoul(value));
+            if (arg == "--period") o.period = number(value, 8192);
+            else if (arg == "--seconds") o.seconds = number(value, 3600);
+            else if (arg == "--queue") o.queue = number(value, 64);
             else if (arg == "--layout") o.layout = value;
             else return {};
         } catch (const std::exception&) {
             return {};
         }
     }
-    if (!o.period || o.period > 8192 || !o.seconds || o.seconds > 3600 || o.queue < 2 || o.queue > 64 ||
-        (o.layout != "polar-64" && !preset(o.layout)))
-        return {};
+    if (o.queue < 2 || (o.layout != "polar-64" && !preset(o.layout))) return {};
     return o;
 }
-
-// Single producer, single consumer ring of period slot indices.
-struct Ring {
-    std::vector<std::size_t> items;
-    std::atomic<std::size_t> head{}, tail{};
-    explicit Ring(std::size_t capacity) : items(capacity + 1) {}
-    bool push(std::size_t v) {
-        const auto t = tail.load(std::memory_order_relaxed), n = (t + 1) % items.size();
-        if (n == head.load(std::memory_order_acquire)) return false;
-        items[t] = v;
-        tail.store(n, std::memory_order_release);
-        return true;
-    }
-    bool pop(std::size_t& v) {
-        const auto h = head.load(std::memory_order_relaxed);
-        if (h == tail.load(std::memory_order_acquire)) return false;
-        v = items[h];
-        head.store((h + 1) % items.size(), std::memory_order_release);
-        return true;
-    }
-};
 
 std::string priority() {
 #if defined(_WIN32)
@@ -190,22 +132,6 @@ std::string compiler() {
 #endif
 }
 
-double percentile(std::vector<double>& values, double p) {
-    if (values.empty()) return 0;
-    const auto index = static_cast<std::size_t>(p * static_cast<double>(values.size() - 1) + .5);
-    std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(index), values.end());
-    return values[index];
-}
-
-std::string summary(std::vector<double> values) {
-    char text[160];
-    const double max = values.empty() ? 0 : *std::ranges::max_element(values);
-    std::snprintf(text, sizeof text, "{\"p50\":%.2f,\"p90\":%.2f,\"p99\":%.2f,\"p999\":%.2f,\"max\":%.2f}",
-                  percentile(values, .5), percentile(values, .9), percentile(values, .99),
-                  percentile(values, .999), max);
-    return text;
-}
-
 int run(const Options& o) {
     constexpr std::uint32_t rate = 48000;
     OamdRenderConfig config{.sample_rate = rate, .epoch = 7, .cold_start = OamdColdStart::first_target};
@@ -232,16 +158,17 @@ int run(const Options& o) {
     std::vector<ooa::test::PreparedPeriod> slots(o.queue);
     Ring ready(o.queue), spare(o.queue);
     for (std::size_t i = 0; i < slots.size(); ++i) spare.push(i);
+    std::vector<double> execute_us(callbacks), late_us(callbacks);
     std::vector<double> prepare_us;
     prepare_us.reserve(callbacks);
-    std::atomic<bool> stop{}, failed{};
+    std::atomic<bool> failed{};
     std::string failure;
 
-    std::thread worker([&] {
+    std::jthread worker([&](std::stop_token stop) {
         try {
             ooa::test::PeriodSource source;
             std::size_t prepared{};
-            while (prepared < callbacks && !stop.load(std::memory_order_relaxed)) {
+            while (prepared < callbacks && !stop.stop_requested()) {
                 std::size_t slot;
                 if (!spare.pop(slot)) {
                     std::this_thread::yield();
@@ -265,21 +192,17 @@ int run(const Options& o) {
 
     // Fill the queue before the clock starts, as a host primes its buffers.
     const auto primed = std::min<std::size_t>(o.queue, callbacks);
-    while (!failed && (ready.tail.load() + ready.items.size() - ready.head.load()) % ready.items.size() < primed)
+    while (!failed && ready.size() < primed)
         std::this_thread::yield();
 
-    std::vector<double> execute_us(callbacks), late_us(callbacks);
     std::size_t misses{}, underruns{}, executed{}, callback_allocations{};
     OamdRenderError error{};
     std::string granted;
-    const auto period = std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<double>(static_cast<double>(o.period) / rate));
-
     std::thread audio([&] {
         granted = priority();
         const auto origin = Clock::now() + std::chrono::milliseconds(20);
         for (std::size_t k = 0; k < callbacks && !failed; ++k) {
-            const auto due = origin + period * static_cast<Clock::rep>(k);
+            const auto due = origin + offset(k, o.period, rate);
             // Sleeping overshoots by scheduler ticks or timer slack; wait actively.
             while (Clock::now() < due) std::this_thread::yield();
             const auto woke = Clock::now();
@@ -299,11 +222,11 @@ int run(const Options& o) {
             callback_allocations += allocations;
             const auto end = Clock::now();
             late_us[k] = Micros(woke - due).count();
-            if (end > due + period) ++misses;
+            if (end > origin + offset(k + 1, o.period, rate)) ++misses;
         }
     });
     audio.join();
-    stop = true;
+    worker.request_stop();
     worker.join();
     if (failed) throw std::runtime_error(failure);
     execute_us.resize(executed);

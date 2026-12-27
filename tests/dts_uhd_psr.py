@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from cli_tests import wave_with_fact
+from cli_tests import wav_payload, wave_with_fact
 from fixtures.psr_reference import LAYOUTS, extent_gains, point_panner
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -124,6 +124,23 @@ def references(args):
         yield "5.1", SPEAKERS, "psr.dtsuhd", trajectories(positions, 6, sync=24)
 
 
+def check_playout(host, root):
+    # The CLI rendered the entire mix above. Verify every queued sample,
+    # including periods spanning two AUs and a final partial period.
+    for target, layout in LAYOUTS.items():
+        pcm = wav_payload(root / "actual" / f"{target}-mix" / "output.wav")
+        frames = len(pcm) // (4 * len(layout))
+        reference = root / f"{target}.f32"
+        reference.write_bytes(pcm)
+        for period, depth in ((64, 1), (127, 3), (961, 16)):
+            cmd = [host, root / "psr-extent.dtsuhd", target, str(frames), str(period), str(depth)]
+            stats = json.loads(subprocess.check_output([*cmd, "--compare", reference], timeout=30))
+            count = math.ceil(frames / period)
+            if (stats["periods"] != count or stats["primed"] != min(depth, count)
+                    or stats["underruns"] or stats["allocations_in_callback"]):
+                raise SystemExit(f"PSR queue mismatch: {stats}")
+
+
 def check(args, root):
     subprocess.run([args.fixture, root, "--psr"], check=True)
     cases = []
@@ -159,6 +176,8 @@ def check(args, root):
     (root / "report.json").write_text(text, encoding="utf-8")
     if not report["ok"]:
         raise SystemExit(text)
+    if args.playout:
+        check_playout(args.playout, root)
     for case in report["cases"]:
         stats = case["segments"][0]["pcm"]
         print(case["id"], stats["compared_frames"], "frames, peak error", stats["max_abs_error"])
@@ -168,6 +187,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     parser.add_argument("fixture", type=Path)
+    parser.add_argument("--playout", type=Path, help="compare the period queue with --extent output")
     parser.add_argument("--keep", type=Path, help="new directory for streams, references and reports")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--psr-51", dest="panner", action="store_const", const="psr-5.1",
@@ -179,6 +199,8 @@ if __name__ == "__main__":
     parser.add_argument("--virtual", action="store_true",
                         help="probe the predefined virtual speakers instead of the horizontal grid")
     options = parser.parse_args()
+    if options.playout and not options.extent:
+        parser.error("--playout requires --extent")
     options.psr_auto = options.panner == "psr-auto"
     if (options.psr_auto or options.extent) and options.virtual:
         parser.error("--virtual selects the 5.1 probes")
