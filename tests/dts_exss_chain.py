@@ -186,6 +186,164 @@ class Substreams(unittest.TestCase):
                                     pcm.extend(pack('<ff', *pair))
                         self.assertTrue(pcm == expected)
 
+    def test_standalone_xll_activation(self):
+        # Local ID 0 in each layer. Leave a complete prefetched frame
+        # behind in ExSS 0 and split a new frame in ExSS 1 at byte 8.
+        a, b, residual, c = (split(u)[1] for u in self.ma[:4])
+
+        def packet(lower, upper, active, offset=0):
+            base = multiplex((asset(b'', kind=17, extra=lower),), order=(0,), masks=(1,), links=(None,))
+            other = asset(b'', kind=17, extra=upper, static=False, offset=offset)
+            top = substream((other,), (None,), (1 - active, active))
+            return base + (omit_static(top) if offset is None else top)
+
+        units = [packet(a + b, c, 0), packet(c, c + a[:8], 1), packet(a, a[8:], 1, None),
+                 packet(b, residual, 0), packet(a, c, 1)]
+        ids = (0, 8, 8, 0, 8)
+        # The ramps in dts_fixture::standalone::waveform are signed Q23.
+        expected = b''.join(pack('<f', (-1 if n % 2 else 1) * (1301 * ch + 10000 * number + n) / (1 << 23))
+                            for number in (0, 3, 0, 1, 3) for n in range(512) for ch in (1, 2))
+        if args.library:
+            library = ooa.Library(args.library)
+            for mode in ('native_xll_v1', 'native_auto_v1'):
+                # Clone both before changing assets and with a split
+                # header owned by the new asset. Drop the original reader.
+                for skip in (0, 1, 2):
+                    with library.dts_reader(presentation=mode, exss_presentation=0) as reader:
+                        for u in units[:skip]:
+                            reader.preroll(u)
+                        tail = b''.join(units[skip:])
+                        self.assertEqual(reader.push(tail[:147]), (147, None))
+                        clone = reader.clone(19)
+                    with clone:
+                        pcm = bytearray()
+                        for i, f in enumerate(clone.decode(tail[j:j+97] for j in range(147, len(tail), 97)), skip):
+                            with f:
+                                d, info, scene = f.dts_info(), f.info(), f.copy()
+                                self.assertEqual((d.exss_presentation, d.exss_asset), (0, ids[i]))
+                                self.assertEqual((info.epoch, info.access_unit, info.start_sample, info.source_byte_offset),
+                                                 (19, i - skip, 512 * (i - skip), sum(map(len, units[skip:i]))))
+                                for pair in zip(*scene.planes):
+                                    pcm.extend(pack('<ff', *pair))
+                        self.assertTrue(pcm == expected[skip * 512 * 8:])
+        if args.cli:
+            src, dest = self.root / 'activation.dts', self.root / 'activation.wav'
+            src.write_bytes(b''.join(units))
+            schedule = self.root / 'ranges.txt'
+            cuts = ((2042, 31), (510, 57), (1022, 83), (0, 15), (510, 57))
+            schedule.write_text(''.join(f'{at} {n}\n' for at, n in cuts), encoding='ascii')
+            p = subprocess.run([args.cli, 'render', src, '--dts-native-xll', '--presentation', '0',
+                                '--target', '2.0', '--ranges', schedule, '--interval', '256', '-o', dest],
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(wav_payload(dest), b''.join(clip(expected, at, at+n, 2) for at, n in cuts))
+
+    def test_xll_activation_boundaries(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        library = ooa.Library(args.library)
+        a, b, residual = (split(u)[1] for u in self.ma[:3])
+
+        def raw(name, channels, rate=48000):
+            from dts_standalone_xll_cli import standalone
+            return split(standalone(self.root / name, channels, rate).samples[0])[1]
+
+        def pair(first, second, ticks=512):
+            return tuple(multiplex((first, second), order=(0, 1), masks=(mask,), links=(None,), ticks=n)
+                         for mask, n in ((1, 512), (2, ticks)))
+
+        full = asset(b'', kind=17, extra=a)
+        wide = asset(b'', kind=17, channels=8, extra=raw('xll-switch.dts', 8))
+        high = asset(b'', kind=17, rate=96000, extra=raw('xll-96.dts', 2, 96000))
+        longer = asset(b'', kind=17, rate=96000, extra=split(hd(self.root / 'ma-96000-ticks-1024.dts').samples[0])[1])
+        # Eight feeds in both assets, but the front height pair replaces
+        # the rear pair. Use the XLL masks when ExSS omits speaker groups.
+        top = raw('xll-top-front.dts', 8)
+        heights = asset(b'', kind=17, channels=8, extra=top, speaker_mask=False)
+        wrong_mute = asset(b'', kind=17, channels=8, extra=top, stream_id=1)
+        for case, (first, changed) in {
+                'continuation': pair(full, asset(b'', kind=17, extra=b[8:], offset=None)),
+                'short header': pair(full, asset(b'', kind=17, extra=b[:8])),
+                'not due': pair(full, asset(b'', kind=17, extra=b, delay=1)),
+                'residual': pair(full, asset(b'', kind=17, extra=residual)),
+                'Core dependent': pair(full, asset(self.cores[0], kind=21, extra=b)),
+                'sample rate': pair(full, high),
+                'AU duration': pair(high, longer, ticks=1024),
+                'speakers': pair(wide, heights),
+                '7.1 mute for 5.1.2': pair(heights, wrong_mute),
+        }.items():
+            with self.subTest(case=case), library.dts_reader(
+                    input_mode='access_unit', presentation='native_auto_v1', exss_presentation=0) as reader:
+                reader.preroll(first)
+                with self.assertRaises(ooa.Error) as rejected:
+                    reader.push(changed)
+                self.assertEqual(rejected.exception.status_name, 'unsupported')
+                if case in ('speakers', 'sample rate', 'AU duration'):
+                    reader.reset(epoch=7)
+                    _, frame = reader.push(changed)
+                    with frame:
+                        self.assertEqual((frame.info().epoch, frame.dts_info().exss_asset), (7, 1))
+
+        # Only the next XLL header reveals its residual, after a valid
+        # activation. An adjacent Core belongs to another programme.
+        first, changed = pair(full, asset(b'', kind=17, extra=b + residual[:8]))
+        _, tail = pair(full, asset(b'', kind=17, extra=residual[8:], offset=None))
+        with library.dts_reader(input_mode='access_unit', presentation='native_xll_v1', exss_presentation=0) as reader:
+            reader.preroll(first)
+            _, frame = reader.push(changed)
+            with frame:
+                self.assertEqual(frame.dts_info().exss_asset, 1)
+            with self.assertRaises(ooa.Error) as rejected:
+                reader.push(self.cores[0] + tail)
+            diagnostic = rejected.exception.diagnostic
+            self.assertEqual((rejected.exception.status_name, diagnostic['byte'], diagnostic['sample']),
+                             ('unsupported', len(changed), 512))
+
+        # A returning top layer cannot select its earlier programme
+        # by silently inheriting the directory across an absence.
+        base = multiplex((full,), order=(0,), masks=(1,), links=(None,))
+        upper = substream((asset(b'', kind=17, extra=b, static=False),), (None,), (0, 1))
+        with library.dts_reader(input_mode='access_unit', presentation='native_xll_v1', exss_presentation=0) as reader:
+            reader.preroll(base + upper)
+            reader.preroll(base)
+            with self.assertRaises(ooa.Error) as rejected:
+                reader.push(base + omit_static(upper))
+            self.assertEqual(rejected.exception.status_name, 'unsupported')
+
+    def test_xll_activation_closes_previous_output(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        library = ooa.Library(args.library)
+        a, b = (split(u)[1] for u in self.ma[:2])
+
+        def packet(selected, stream=0, delay=0):
+            parts = (asset(b'', kind=17, extra=a[:8] if delay else a, delay=delay, stream_id=stream),
+                     asset(b'', kind=17, extra=b, stream_id=stream))
+            return multiplex(parts, order=(0, 1), masks=(1 << selected,), links=(None,))
+
+        waiting, ready = packet(0, delay=1), packet(1)
+        with library.dts_reader(input_mode='access_unit', presentation='native_xll_v1', exss_presentation=0) as reader:
+            # Emitting a mute commits an interval to this particular
+            # asset. Another asset's complete frame cannot satisfy it.
+            _, frame = reader.push(waiting)
+            with frame:
+                self.assertTrue(frame.dts_info().xll_muted)
+            with self.assertRaises(ooa.Error) as cut:
+                reader.push(ready)
+            self.assertEqual((cut.exception.status_name, cut.exception.diagnostic['byte']), ('truncated', len(waiting)))
+            reader.reset()
+            reader.preroll(waiting)
+            _, frame = reader.push(ready)
+            with frame:
+                self.assertEqual(frame.copy().planes[0][0] * (1 << 23), 11301)
+            # The new stream has only emitted its transition mute.
+            _, frame = reader.push(packet(0, stream=1))
+            with frame:
+                self.assertTrue(frame.dts_info().xll_muted)
+            with self.assertRaises(ooa.Error) as end:
+                reader.finish()
+            self.assertEqual((end.exception.status_name, end.exception.diagnostic['sample']), ('truncated', 1024))
+
     def test_component_scope(self):
         a, b, c = self.cores[:3]
         lower = mix_au((a,), (None,), masks=(1,))

@@ -7,7 +7,8 @@ using xll::Bytes;
 
 // A checkpoint never needs the AU already returned to the caller.
 XllBuffer::XllBuffer(const XllBuffer& source)
-    : stream_(source.stream_), synced_(source.synced_), delay_(source.delay_), capacity_(source.capacity_),
+    : stream_(source.stream_), asset_id_(source.asset_id_), synced_(source.synced_),
+      delay_(source.delay_), capacity_(source.capacity_),
       queue_(source.queue_.begin() + source.consumed_, source.queue_.end()),
       partial_(source.partial_ - source.consumed_) {}
 
@@ -17,9 +18,12 @@ XllBuffer::Selection XllBuffer::select(DtsHdAsset& asset, Bytes exss) {
     auto& component = asset.components[index];
     if (asset.component_count != index + 1 || component.kind != DtsHdComponentKind::xll)
         throw "unsupported_dts_xll_components"sv;
+    // Assets in one stream share nuDTSHDStreamID, but each has its own
+    // smoothing buffer. Only a stream change schedules a transition AU.
     const bool transition = stream_ && *stream_ != asset.xll_stream_id;
-    if (transition) *this = {};
+    if (transition || changes_asset(asset.index)) *this = {};
     stream_ = asset.xll_stream_id;
+    asset_id_ = asset.index;
 
     auto incoming = exss.subspan(component.byte_offset, component.byte_count);
     auto offset = component.sync_offset;

@@ -407,13 +407,14 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
             if (output_ == Output::loro) stereo_layout(interval);
             interval.pcm.resize(interval.frames * interval.channels);
             interval.xll_muted = true;
+            if (delivery_ == Delivery::none) delivery_ = Delivery::muted_only;
             return interval;
         }
         return {.error = "initial XLL delay requires Core playback or preroll", .failure = Failure::unsupported};
     }
     auto result = decode_selected(unit, exss, {}, presentation);
     if (!result) return result;
-    delivered_ |= !preroll;
+    if (!preroll) delivery_ = Delivery::decoded;
     // The first due AU after a standalone stream change ramps from
     // zero to unity. A cold start has no transition to fade.
     if (fade_pending_) {
@@ -433,13 +434,29 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
 
 std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& exss) {
     if (!unit.has_hd()) return "expected an XLL extension substream";
-    if (const auto error = configure_hd(unit, layout_, output_ == Output::matrix); !error.empty()) return error;
     auto& asset = unit.asset();
+    if (buffer_.changes_asset(asset.index)) {
+        // Close each audible segment as at EOF. Preroll alone has no
+        // delivered interval to account for.
+        if (delivery_ == Delivery::muted_only) throw std::string_view("truncated_dts_xll_initial_delay");
+        if (unit.hd.reference_clock != layout_.clock || unit.hd.duration_samples != layout_.duration ||
+            asset.sample_rate != layout_.rate)
+            return "unsupported_dts_exss_asset_clock";
+        if (!layout_.groups || (asset.channel_mask && layout_.groups != asset.channel_mask) ||
+            layout_.groups != xll_speaker_groups(asset.xll.direct_speaker_mask))
+            return "unsupported_dts_exss_asset_layout";
+        delivery_ = Delivery::none;
+    }
+    if (const auto error = configure_hd(unit, layout_, output_ == Output::matrix); !error.empty()) return error;
     const auto selection = buffer_.select(asset, exss);
     exss = selection.frame;
     if (!matches_components(unit, static_cast<unsigned>(DtsHdComponentKind::xll)))
         return "unsupported_dts_xll_components";
     interval_ = selection.switched ? Interval::transition : exss.empty() ? Interval::waiting : Interval::due;
+    // For an independent bed with no declared groups, remember the
+    // speaker positions of the due frame for the next activation.
+    if (!layout_.groups && !waiting() && !unit.has_core() && asset.one_to_one)
+        layout_.groups = xll_speaker_groups(asset.xll.direct_speaker_mask);
     fade_in_ = false;
     fade_pending_ = !unit.has_core() && (selection.switched || fade_pending_);
     return {};

@@ -92,17 +92,26 @@ inline bool xll_matrix_input(const DtsHdAsset& asset) noexcept {
            asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::xll);
 }
 
+// TS 102 114 §§7.5.3.4 and 8.5. XLL prediction starts within the
+// frame. A parsed NAVI at the declared sync identifies a complete
+// frame, which can be followed by bytes for later intervals.
+inline bool independent_xll_start(const DtsHdAsset& asset) noexcept {
+    return asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::xll) &&
+           !asset.xll_delay_frames && asset.xll.navi_bytes && !asset.xll.has_core_residual;
+}
+
 std::string_view configure_hd(const DtsAccessUnitResult& unit, HdLayout& hd, bool mixing = false) noexcept;
 
 // On an XLL wait, the compatible Core must fit the full bed's clock
 // and speaker map. Otherwise the AU can only prime the reader.
 bool xll_requires_preroll(const DtsAccessUnitResult& part) noexcept;
 
-// Follow one independent asset by logical ID across descriptor reordering.
+// Resolve one programme by logical ID across descriptor reordering.
 // A clone retains the binding, a reset retains only the requested programme.
 struct ExssSelection {
     std::optional<unsigned> presentation{}, asset_id{};
     ExssStatics statics{};
+    bool standalone_xll{};
 
     // Byte-stream lookahead uses the decoder's last complete AU, including
     // packet preroll. Only read() advances the directory history.

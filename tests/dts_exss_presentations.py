@@ -287,9 +287,41 @@ class Presentations(unittest.TestCase):
                 bad, good = track['dts_presentations']
                 self.assertFalse(bad['codec_supported'])
                 self.assertTrue(good['codec_supported'] and track['codec_supported'])
-        # Equivalent layouts do not permit a jump to another logical asset.
+        # Equivalent layouts cannot supply the new Core's synthesis history.
         source.write_bytes(make(b) + make(b, (1, 2)))
         self.decode(source, 'core', '--presentation', '0', '--preroll', '1', status=1)
+
+    def test_xll_asset_and_stream_ids(self):
+        a, b, _, c = (split(u)[1] for u in hd(self.root / 'ma-stereo.dts').samples)
+
+        def packet(selected, data, stream, order, offset=0, mapped=False):
+            parts = [asset(b'', kind=17, extra=a, stream_id=stream)] * 2
+            parts[selected] = asset(b'', kind=17, extra=data, stream_id=stream, offset=offset, speaker_mask=mapped)
+            return multiplex(parts, order=order, masks=(1 << selected,), links=(None,))
+
+        # The new ID takes the old descriptor slot. Its first sync skips
+        # a preceding tail. A simultaneous stream-ID change later on
+        # still requires the ordinary one-AU mute and next-frame fade.
+        first = packet(1, a + b[:8], 0, (1, 0))
+        second = packet(0, a[-16:] + c + b[:8], 0, (0, 1), 16)
+        third = packet(0, b[8:], 0, (1, 0), None)
+        # A transition mute needs the incoming ExSS speaker map.
+        fourth = packet(1, c, 3, (0, 1), mapped=True)
+        fifth = packet(1, b, 3, (1, 0))
+        sixth = packet(0, a, 3, (0, 1))
+        source = self.root / 'xll-activation.dts'
+        source.write_bytes(first + second + third + fourth + fifth + sixth)
+        plain = self.root / 'xll-reference.dts'
+        plain.write_bytes(b''.join(multiplex([asset(b'', kind=17, extra=x, stream_id=s)],
+                                             order=(0,), masks=(1,), links=(None,))
+                                   for x, s in ((a, 0), (c, 0), (b, 0), (c, 3), (b, 3), (a, 3))))
+        _, expected = self.decode(plain, 'xll')
+        for mode in ('xll', 'native-auto'):
+            info, got = self.decode(source, mode, '--presentation', '0')
+            self.assertEqual((info['asset_index'], info['xll_muted_units'], info['xll_fade_in_units']), (0, 1, 1))
+            self.assertTrue(got == expected)
+            _, resumed = self.decode(source, mode, '--presentation', '0', '--preroll', '4')
+            self.assertTrue(resumed == expected[4 * 512 * 8:])
 
     def test_separate_core(self):
         # The separate Core supplies a residual only to asset 0. Selecting

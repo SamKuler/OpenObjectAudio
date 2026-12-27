@@ -53,7 +53,7 @@ public:
     bool switched() const noexcept { return interval_ == Interval::transition; }
     bool muted() const noexcept { return waiting(); }
     bool fade_in() const noexcept { return fade_in_; }
-    bool missing_xll() const noexcept { return waiting() && !delivered_; }
+    bool missing_xll() const noexcept { return waiting() && delivery_ != Delivery::decoded; }
     void reset() noexcept { *this = XllBedDecoder(selection_.presentation, output_); }
 
 private:
@@ -63,7 +63,9 @@ private:
     HdLayout layout_;
     enum class Interval { due, waiting, transition };
     Interval interval_{};
-    bool fade_pending_{}, fade_in_{}, delivered_{};
+    enum class Delivery { none, muted_only, decoded };
+    Delivery delivery_{};
+    bool fade_pending_{}, fade_in_{};
     XllBuffer buffer_;
 };
 

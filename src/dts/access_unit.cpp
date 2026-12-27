@@ -265,9 +265,18 @@ std::string_view ExssSelection::apply(DtsAccessUnitResult& unit, Bytes au) noexc
     const auto mask = hd.static_fields ? hd.presentations[index].asset_masks[0] : 1u;
     if (!std::has_single_bit(mask)) return "unsupported_dts_exss_active_assets";
     const auto id = static_cast<unsigned>(std::countr_zero(mask));
-    if (asset_id && *asset_id != id) return "unsupported_dts_exss_asset_change";
+    const bool changed = asset_id && *asset_id != id;
+    // A segment boundary needs a fresh directory. A returning layer can
+    // otherwise name a programme from before it left the chain. Core
+    // and LBR also require synthesis history beyond the sync header.
+    if (changed && (!standalone_xll || hd.inherited_static)) return "unsupported_dts_exss_asset_change";
     if (const auto error = select_asset(unit, au, id); !error.empty()) return error;
-    if (presentation) asset_id = id;
+    if (presentation) {
+        const auto& asset = unit.asset();
+        if (changed && !independent_xll_start(asset)) return "unsupported_dts_exss_asset_change";
+        standalone_xll = asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::xll);
+        asset_id = id;
+    }
     return {};
 }
 

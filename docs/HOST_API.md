@@ -423,7 +423,7 @@ ooa_dts_config cfg = {
 ```
 
 - 节目编号为 0 至 7。多节目或多资产输入需显式选择，首个节目也要设置标志。选择适用于原生 Core 系列、独立 XLL 和 Express，`object_count` 保持为零。Express 同时保留 [ABI 1.24 入口](#原生-dts-express)，两种标志互斥。
-- `dts_preroll` 与 `dts_push` 使用同一节目。`dts_clone` 保留逻辑资产及解码历史，`dts_reset` 保留节目编号并重新绑定资产。单资产读取期间，资产改变、节目缺失或启用多个资产时返回 `OOA_UNSUPPORTED`。
+- `dts_preroll` 与 `dts_push` 使用同一节目。`dts_clone` 保留逻辑资产及解码历史，`dts_reset` 保留节目编号并重新绑定资产。单资产节目可在时钟和扬声器位置相同的[独立 XLL 解码起点换号](formats/dts.md#独立-xll-跨段换号)。其他资产切换、节目缺失或同时启用多个资产时返回 `OOA_UNSUPPORTED`。
 - `dts_frame_info` 的 `written_size` 覆盖整个 `exss` 后，若 `exss.present` 为 1，`exss.presentation` 和 `exss.asset` 分别为所选节目与逻辑资产 ID。默认读取时 `present` 为零。帧的字节区间覆盖整个 AU，时间轴采用所选输出的 PCM 采样率。
 
 ### ExSS 0 多资产混音
@@ -484,7 +484,7 @@ ABI 1.25 支持[无 Core 的 DTS-HD MA 声道床](formats/dts.md#原生-xll-主�
 | `OOA_DTS_HD_XLL_FADE_IN` | 换流后首个有效 AU 已执行线性淡入，`base_decoded=1`，可直接播放 |
 | 两位均为零 | 正常解码，`base_decoded=1`，包括信号本身为零的帧 |
 
-`dts_preroll` 推进缓冲和切流状态，预卷帧不占用正式输出时间。`dts_clone` 复制当前待用数据和剩余延迟，`dts_reset` 清空这些状态。如果正式输出只有等待或切换静音，`dts_finish` 返回 `OOA_TRUNCATED`。到期帧缺少后续字节时同样返回 `OOA_TRUNCATED`，诊断指向当前物理 AU。详见 [C11 示例](../examples/c_dts.c) 和[宿主测试](../tests/dts_standalone_xll_host_tests.c)。
+`dts_preroll` 推进缓冲和切流状态，预卷帧不占用正式输出时间。`dts_clone` 复制当前待用数据和剩余延迟，`dts_reset` 清空这些状态。如果当前资产段的正式输出只有等待或切换静音，改选另一份资产的 `dts_push` 或结束读取的 `dts_finish` 返回 `OOA_TRUNCATED`。到期帧缺少后续字节时同样返回 `OOA_TRUNCATED`，诊断指向当前物理 AU。详见 [C11 示例](../examples/c_dts.c) 和[宿主测试](../tests/dts_standalone_xll_host_tests.c)。
 
 ### 原生 DTS Express
 

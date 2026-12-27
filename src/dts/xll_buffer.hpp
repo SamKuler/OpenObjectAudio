@@ -26,9 +26,11 @@ public:
     };
     Selection select(DtsHdAsset& asset, std::span<const std::uint8_t> exss);
     bool synced() const noexcept { return synced_; }
+    bool changes_asset(unsigned id) const noexcept { return stream_ && asset_id_ != id; }
 
 private:
     std::optional<unsigned> stream_;
+    unsigned asset_id_{};
     bool synced_{};
     unsigned delay_{}, capacity_{};
     std::vector<std::uint8_t> queue_;
