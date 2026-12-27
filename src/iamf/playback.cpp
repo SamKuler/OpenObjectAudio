@@ -45,8 +45,8 @@ struct Target {
     IamfFrame previous, current;
     Planes pcm;
 
-    // The selected reader finds the unit boundary. Its peer receives
-    // exactly that prefix. An empty input marks EOF for both.
+    // The reader with a byte count stops at its next frame. Its peer
+    // receives that exact prefix. An empty input marks EOF for both.
     Result feed(std::span<const std::uint8_t> bytes, std::size_t* used = nullptr) {
         const auto status = bytes.empty() ? reader.finish()
                             : used        ? reader.push_until_frame(bytes, *used)
@@ -116,22 +116,11 @@ struct IamfPlaybackCursor::State::Pipeline {
         return {};
     }
 
-    Result decode(const IamfPlaybackCursor& source) {
+    Result read_frame(const IamfPlaybackCursor& source, Target& target, Target* peer) {
         for (;;) {
-            if (auto frame = selected->reader.pop()) {
-                if (alternate) {
-                    auto other = alternate->reader.pop();
-                    if (!other)
-                        return {Status::decode_error, frame->source_byte_offset, "missing alternate IAMF frame"};
-                    alternate->current = std::move(*other);
-                } else {
-                    selected->previous = std::move(selected->current);
-                }
-                selected->current = std::move(*frame);
-                const auto& info = selected->current.info;
-                first += end - begin;
-                at = begin = info.codec_valid.begin.value_or(0);
-                end = info.codec_valid.end.value_or(info.sample_count);
+            if (auto frame = target.reader.pop()) {
+                if (!peer) target.previous = std::move(target.current);
+                target.current = std::move(*frame);
                 return {};
             }
             if (finished) return {Status::end_of_stream};
@@ -140,14 +129,33 @@ struct IamfPlaybackCursor::State::Pipeline {
             }
             finished = unread.empty();
             std::size_t used{};
-            if (auto r = selected->feed(unread, &used); r.status != Status::ok) return r;
-            // Layer selection changes reconstruction, but the selected
-            // elements collect the same substreams and share the trim window.
-            if (alternate) {
-                if (auto r = alternate->feed(unread.first(used)); r.status != Status::ok) return r;
+            if (auto r = target.feed(unread, &used); r.status != Status::ok) return r;
+            if (peer) {
+                if (auto r = peer->feed(unread.first(used)); r.status != Status::ok) return r;
             }
             unread = unread.subspan(used);
         }
+    }
+
+    Result decode(const IamfPlaybackCursor& source) {
+        if (auto r = read_frame(source, *selected, alternate.get()); r.status != Status::ok) return r;
+        const auto& info = selected->current.info;
+        if (alternate) {
+            // A presentation is ready as soon as its own substreams arrive.
+            // Its peer either already has this unit or needs the rest of it.
+            if (auto r = read_frame(source, *alternate, selected.get()); r.status != Status::ok) return r;
+            const auto& other = alternate->current.info;
+            if (info.sample_rate != other.sample_rate || info.sample_count != other.sample_count)
+                return {Status::unsupported, selected->current.source_byte_offset,
+                        "IAMF stream presentations differ in sample rate or frame length"};
+            if (info.codec_valid.begin != other.codec_valid.begin || info.codec_valid.end != other.codec_valid.end)
+                return {Status::unsupported, selected->current.source_byte_offset,
+                        "IAMF stream presentations differ in codec trim"};
+        }
+        first += end - begin;
+        at = begin = info.codec_valid.begin.value_or(0);
+        end = info.codec_valid.end.value_or(info.sample_count);
+        return {};
     }
 
     Result start(const IamfPlaybackCursor& source) {
@@ -213,16 +221,24 @@ std::unique_ptr<IamfPlaybackCursor> IamfPlaybackCursor::open(
 
 std::unique_ptr<IamfPlaybackCursor> IamfPlaybackCursor::open_stream(
     ReadNext read_next, IamfPlaybackSelection selection, OarTarget alternate, IamfPlaybackResult& result) {
-    if (!read_next || selection.target == alternate) {
-        result = {Status::invalid_argument, 0, "a sequential IAMF source and two different targets are required"};
+    return open_stream(std::move(read_next), selection, IamfPlaybackSelection{alternate}, result);
+}
+
+std::unique_ptr<IamfPlaybackCursor> IamfPlaybackCursor::open_stream(
+    ReadNext read_next, IamfPlaybackSelection selection, IamfPlaybackSelection alternate, IamfPlaybackResult& result) {
+    if (!alternate.mix_presentation_id) alternate.mix_presentation_id = selection.mix_presentation_id;
+    if (!read_next || (selection.target == alternate.target &&
+                       selection.mix_presentation_id == alternate.mix_presentation_id)) {
+        result = {Status::invalid_argument, 0, "a sequential IAMF source and two distinct selections are required"};
         return {};
     }
     std::unique_ptr<IamfPlaybackCursor> cursor(new IamfPlaybackCursor(0, {}));
     auto active = std::make_unique<State::Pipeline>(selection);
     active->read_next = std::move(read_next);
-    selection.target = alternate;
-    active->alternate = std::make_unique<Target>(selection);
+    active->alternate = std::make_unique<Target>(alternate);
     result = active->start(*cursor);
+    if (result.status == Status::ok && !selection.mix_presentation_id && active->selected->matches(alternate))
+        result = {Status::invalid_argument, 0, "the alternate duplicates the first IAMF presentation and target"};
     if (result.status == Status::ok) result = active->render();
     if (result.status == Status::ok) result = active->advance_to(*cursor, 0);
     if (result.status != Status::ok) return {};
@@ -244,7 +260,7 @@ IamfPlaybackResult IamfPlaybackCursor::select(IamfPlaybackSelection selection) {
     if (!selection.mix_presentation_id) selection.mix_presentation_id = info().mix_presentation_id;
     if (s.selected->matches(selection)) return {};
     if (!s.alternate->matches(selection))
-        return {Status::unsupported, 0, "select one of the two configured IAMF stream targets"};
+        return {Status::unsupported, 0, "select one of the configured IAMF presentation and target pairs"};
     s.selected.swap(s.alternate);
     return {};
 }

@@ -111,12 +111,52 @@ void stream_playback() {
     check(player->read(1, out).status == Status::end_of_stream && at == input.bytes.size(), "stream end");
 }
 
+// Presentation 1 carries the first stereo pair, presentation 4 the second
+// in the base layer of a 5.1 bed. The output layout stays stereo.
+void stream_presentations() {
+    using enum ooa::OarTarget;
+    using Status = ooa::IamfPlaybackStatus;
+    const auto input = mixed_presentations();
+    std::size_t at = 0;
+    auto next = [&](std::span<std::uint8_t> chunk) {
+        const auto count = std::min<std::size_t>({97, chunk.size(), input.bytes.size() - at});
+        std::copy_n(input.bytes.begin() + at, count, chunk.begin());
+        at += count;
+        return count;
+    };
+    ooa::IamfPlaybackResult result;
+    auto player = ooa::IamfPlaybackCursor::open_stream(next, {stereo}, {stereo, 4}, result);
+    check(player && player->info().mix_presentation_id == 1, "open first presentation");
+    std::vector<std::vector<float>> out;
+    unsigned sample = 0;
+    const auto verify = [&](unsigned id, unsigned first_signal, unsigned end) {
+        const auto bytes = at;
+        check(player->select({stereo, id}).status == Status::ok && at == bytes, "select without reading");
+        check(player->info().elements.at(0).id == 10 * id && player->position() == sample, "element and sample");
+        while (sample < end) {
+            check(player->read(end - sample, out).status == Status::ok && out.size() == 2, "read selected mix");
+            const unsigned count = std::min(end - sample, frame - sample % frame);
+            for (unsigned c : {0u, 1u}) {
+                check(out[c].size() == count, "mix slice length");
+                for (unsigned n = 0; n < count; ++n)
+                    check(out[c][n] == tone(first_signal + c, sample + n) / 32768.0f, "presentation signal");
+            }
+            sample += count;
+        }
+    };
+    verify(1, 0, 113);
+    verify(4, 2, 2 * frame + 7);
+    verify(1, 0, 3 * frame);
+    check(player->read(1, out).status == Status::end_of_stream && at == input.bytes.size(), "mix stream end");
+}
+
 } // namespace
 
 int main() {
     try {
         scalable_playback();
         stream_playback();
+        stream_presentations();
         ooa::IamfReader reader;
         const auto bytes = stream();
         check(reader.push(bytes) == ooa::IamfStatus::ok, "push");

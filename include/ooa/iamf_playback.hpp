@@ -10,7 +10,8 @@ namespace ooa {
 
 struct IamfPlaybackSelection {
     OarTarget target{OarTarget::stereo};
-    // Omit on open for the first mix, on select or seek to keep the current mix.
+    // Omit for the first mix on open, the initial mix for a stream
+    // alternate, or the current mix on select or seek.
     std::optional<std::uint32_t> mix_presentation_id;
 };
 
@@ -48,9 +49,12 @@ public:
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<IamfPlaybackCursor> open(
         std::uint64_t size, ReadAt read_at, IamfPlaybackSelection selection, IamfPlaybackResult& result);
     // Forward-only source. read_next returns the number of bytes written,
-    // zero at EOF or nullopt on failure. Both targets of the same mix run
-    // from the first unit. select() switches between them without reading.
-    // seek() and changes of mix are unsupported.
+    // zero at EOF or nullopt on failure. Both (target, mix) pairs run from
+    // the first unit and must share a sample rate, frame length and trims.
+    // select() switches between them without reading. seek() is unsupported.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<IamfPlaybackCursor> open_stream(
+        ReadNext read_next, IamfPlaybackSelection selection, IamfPlaybackSelection alternate, IamfPlaybackResult& result);
+    // A second target for the initial mix.
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<IamfPlaybackCursor> open_stream(
         ReadNext read_next, IamfPlaybackSelection selection, OarTarget alternate, IamfPlaybackResult& result);
     OOA_CPP_PUBLIC ~IamfPlaybackCursor();
