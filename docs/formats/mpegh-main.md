@@ -11,6 +11,7 @@ ooa streams decode mpegh-fd stereo.mhas stereo.f32le
 ooa streams decode mpegh-oam objects.mhas signals.f32le
 ooa streams decode mpegh-oam-spread spread.mhas wide.f32le
 ooa streams decode mpegh-hoa field.mhas acn.f32le
+ooa streams decode mpegh-bed-hoa programme.mhas bed-and-acn.f32le
 ooa streams decode mpegh-mae bed.mhas selected.f32le
 ooa streams decode mpegh-oam-mae scene.mhas selected-objects.f32le
 ooa streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
@@ -146,6 +147,13 @@ ABI 1.130 起，使用 `OOA_CAP_MPEGH_FD_BED_DOWNMIX` 和单个查询标志 `OOA
 ## 声床与 HOA 联合输出
 
 ABI 1.131 起，C 宿主以 `OOA_MPEGH_FD_BED` 单独查询 `OOA_CAP_MPEGH_FD_HOA`，创建时组合 `OOA_MPEGH_FD_BED | OOA_MPEGH_FD_HOA`。Python 使用 `library.can_decode_mpegh_bed_hoa()` 和 `library.mpegh_reader(bed=True, hoa=True)`。该模式要求 LC 节目以一个或多个声道组开始，最后一组是单层 HOA。单独使用 `hoa=True` 或文件工具的 `mpegh-hoa` 仍读取纯声场。
+
+```sh
+ooa streams decode mpegh-bed-hoa programme.mp4 bed-and-acn.f32le --coded-stream 1 --timeline movie
+ooa streams decode mpegh-bed-hoa segmented.mhas field.f32le --metadata-timing ooa-end
+```
+
+文件工具的 `mpegh-bed-hoa` 在每个采样点先按组写入扬声器信号，再写入声场分量。JSON 摘要以 `profile=mpegh_bed_hoa_fd` 标识该文件布局。`channels` 是完整步长，`bed_channels` 是声床宽度，`speakers` 和 `cicp_speakers` 给出前缀顺序。`bed_group_starts` 保留各组从零计的起点，跨组的同名扬声器分别占用一个通道。末尾分量按 `hoa_channel_order=acn` 排列，阶次和归一化见 `hoa_order` 和 `hoa_normalization`。例如两个单声道中置组之间夹着立体声组，再接一阶声场，组起点为 `[0,1,3]`，每个采样点共八路，顺序为 `C,L,R,C,W,Y,Z,X`。
 
 **帧布局。** [ISO/IEC 23008-9 表 16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=58)给出了混合节目的信号组和核心元素次序，其中 M1 还含对象组。当前范围只含声道组和 HOA。按配置顺序读取唯一的 HOA 扩展，它须先于首个 HOA 传输元素，也可像 [libmpeghe 的写入顺序](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_enc_main.c#L2493-L2564)一样位于声床之前。各声道对的两路须在同一组内。接收端延迟补偿、MAE、22.2 扩展和编码下混另行验收。
 

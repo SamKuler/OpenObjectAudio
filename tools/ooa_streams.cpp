@@ -1996,12 +1996,26 @@ const char* mpegh_speaker(SpeakerRole role, std::uint32_t index) {
 }
 
 void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
-                  mpegh::FdDecoder::Mode mode, std::optional<mpegh::InteractionOptions> mae,
+                  std::string_view format, std::optional<unsigned> downmix_id,
                   std::optional<unsigned> downmix_layout, std::uint64_t preroll, bool movie_time,
                   bool mix_earcons, bool downmix_eq, bool active_downmix, bool metadata_at_end,
                   std::ostream& summary) {
-    const bool direct_bed = mode == mpegh::FdDecoder::Mode::bed && !mae && !downmix_layout;
-    mpegh::FdDecoder decoder(mode, mae, downmix_layout, direct_bed, downmix_eq, metadata_at_end, active_downmix);
+    using Mode = mpegh::FdDecoder::Mode;
+#ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
+    constexpr auto hoa = Mode::hoa_directions_vectors;
+#else
+    constexpr auto hoa = Mode::hoa_vectors;
+#endif
+    const bool bed_hoa = format == "mpegh-bed-hoa";
+    const auto mode = bed_hoa || format == "mpegh-hoa" ? hoa
+                    : format == "mpegh-oam-spread" ? Mode::group_spread
+                    : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
+    std::optional<mpegh::InteractionOptions> mae;
+    if (format == "mpegh-mae" || format == "mpegh-oam-mae") mae.emplace().downmix_id = downmix_id;
+    const bool direct_bed = mode == Mode::bed && !mae && !downmix_layout;
+    // Mixed exports retain the source groups, including duplicate speakers.
+    mpegh::FdDecoder decoder(mode, mae, downmix_layout, direct_bed, downmix_eq, metadata_at_end, active_downmix,
+                             /* separate_beds */ bed_hoa, bed_hoa);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     mpegh::EarconMix mixer;
@@ -2106,7 +2120,8 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     }
     if (const auto last = decoder.drain(); last.ready)
         deliver(last, queued_offset, queued_cue ? &*queued_cue : nullptr);
-    const auto profile = decoder.accepts_hoa() ? "mpegh_hoa_fd"
+    const auto profile = bed_hoa ? "mpegh_bed_hoa_fd"
+                       : decoder.accepts_hoa() ? "mpegh_hoa_fd"
                        : decoder.object_count() ? "mpegh_oam_fd"
                        : decoder.cicp_layout() == 2 && !decoder.downmix_id() ? "mpegh_stereo_fd" : "mpegh_bed_fd";
     summary << R"({"profile":")" << profile << R"(","sample_rate":48000,"channels":)" << decoder.channels();
@@ -2114,9 +2129,14 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     if (mix_earcons)
         summary << R"(,"earcon_mix":"ooa-v1","earcon_packets":)" << packets
                 << R"(,"earcon_sequences":)" << sequences << R"(,"earcon_source_frames":)" << cue_frames;
-    if (decoder.object_count())
-        summary << R"(,"bed_channels":)" << decoder.speakers().size()
-                << R"(,"object_count":)" << decoder.object_count();
+    if (decoder.object_count() || bed_hoa) summary << R"(,"bed_channels":)" << decoder.speakers().size();
+    if (decoder.object_count()) summary << R"(,"object_count":)" << decoder.object_count();
+    if (bed_hoa) {
+        summary << R"(,"hoa_channel_order":"acn","bed_group_starts":[)";
+        for (unsigned i = 0; i < decoder.speakers().size(); ++i)
+            if (decoder.bed_group_start_mask() & (1u << i)) summary << (i ? "," : "") << i;
+        summary << ']';
+    }
     if (mae) {
         if (!decoder.interaction()) throw std::runtime_error("missing MPEG-H interaction scene");
         const auto preset = decoder.interaction()->preset_id();
@@ -2760,9 +2780,10 @@ constexpr const char* usage =
     "    channel groups in the presentation layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP [--downmix-eq] [--active-downmix]] [--metadata-timing ooa-end] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
-    "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
+    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-bed-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP [--downmix-eq] [--active-downmix]] [--metadata-timing ooa-end] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "    48 kHz MPEG-H FD. LC and Baseline support beds and dry objects. HOA requires LC.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
+    "    mpegh-bed-hoa interleaves bed groups in speaker order followed by one ACN/N3D field per sample.\n"
 #ifdef OOA_HAVE_MPEGH_FDP
     "    Frequency-domain prediction enabled (local tables).\n"
 #endif
@@ -2782,7 +2803,7 @@ constexpr const char* usage =
     "    mpegh-fd exports 22.2 in CICP 13 table order or the declared order of its 24 indices.\n"
     "    LFE2 (26) and LFE3 (36) keep their identities in either order.\n"
     "    mpegh-fd and mpegh-mae accept --downmix-layout CICP to apply a coded bed matrix.\n"
-    "    --metadata-timing ooa-end applies dependent OAM or fixed ambient HOA updates on their last fragment.\n"
+    "    --metadata-timing ooa-end applies dependent OAM or HOA updates on their last fragment.\n"
     "    --downmix-eq enables frequency-selective input EQ and compensates the filter delay.\n"
     "    --active-downmix allows authored active matrices with a one-AU lookahead.\n"
     "    mpegh-fd and mpegh-mae accept --earcon-mix ooa-v1 for timed MHAS or mhm1 cues on speaker beds.\n"
@@ -2972,8 +2993,9 @@ int ooa_streams_main(int argc, char** argv) {
 #ifdef OOA_HAVE_MPEGH_FD
     bool mix_earcons = false;
     const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam" ||
-                                               format == "mpegh-oam-spread" || format == "mpegh-hoa" ||
-                                               format == "mpegh-mae" || format == "mpegh-oam-mae");
+                                           format == "mpegh-oam-spread" || format == "mpegh-hoa" ||
+                                           format == "mpegh-bed-hoa" || format == "mpegh-mae" ||
+                                           format == "mpegh-oam-mae");
 #else
     constexpr bool fd = false;
 #endif
@@ -3408,18 +3430,7 @@ int ooa_streams_main(int argc, char** argv) {
             });
 #ifdef OOA_HAVE_MPEGH_FD
         } else if (fd) {
-            using Mode = mpegh::FdDecoder::Mode;
-            std::optional<mpegh::InteractionOptions> mae;
-            if (format == "mpegh-mae" || format == "mpegh-oam-mae") mae.emplace().downmix_id = downmix_id;
-#ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
-            constexpr auto hoa = Mode::hoa_directions_vectors;
-#else
-            constexpr auto hoa = Mode::hoa_vectors;
-#endif
-            const auto mode = format == "mpegh-hoa" ? hoa
-                            : format == "mpegh-oam-spread" ? Mode::group_spread
-                            : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
-            decode_mpegh(argv[3], stream, output, mode, mae, downmix_layout, preroll.value_or(0),
+            decode_mpegh(argv[3], stream, output, format, downmix_id, downmix_layout, preroll.value_or(0),
                          movie_time.value_or(false), mix_earcons, downmix_eq, active_downmix, metadata_at_end, summary);
 #endif
 #ifdef OOA_HAVE_AC4_ASF

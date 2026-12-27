@@ -309,7 +309,7 @@ class StereoFD(unittest.TestCase):
         self.run_file(wrap(initial(), codec=b'mha1', boxes=ROLL_MHAC)[0], *TRACK, *MIX, error=1)
         self.run_file(plain, '--earcon-mix', 'other', error=2)
         self.run_file(plain, *MIX, *MIX, error=2)
-        for mode in ('mpegh-oam', 'mpegh-oam-mae', 'mpegh-hoa'):
+        for mode in ('mpegh-oam', 'mpegh-oam-mae', 'mpegh-hoa', 'mpegh-bed-hoa'):
             self.run_file(plain, *MIX, mode=mode, error=2)
 
     def test_earcon_errors_after_audio(self):

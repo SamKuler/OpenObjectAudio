@@ -21,6 +21,7 @@ from mpegh_oam import ObjectFile
 
 
 PROFILE = 'mpegh-hoa'
+MIXED = 'mpegh-bed-hoa'
 FIRST = hoa.metadata(hoa.START, *hoa.FIRST)
 DELTA = hoa.metadata(None, *hoa.SECOND)
 
@@ -769,6 +770,72 @@ class HoaCli(ObjectFile):
         self.assertEqual({k: report[k] for k in fields}, fields)
         bed.compare('HOA', pcm, expected, speakers=[f'ACN {i}' for i in range(count)])
         return report
+
+    def check_mixed(self, data, expected, order, layout, labels, indices, *options, starts=(0,)):
+        report, pcm = self.decode(data, *options, profile=MIXED)
+        channels = list(labels) + [f'ACN {i}' for i in range((order+1)**2)]
+        fields = dict(profile='mpegh_bed_hoa_fd', sample_rate=48000, frames=len(expected), channels=len(channels),
+                      cicp_layout=layout, cicp_speakers=list(indices), speakers=list(labels),
+                      bed_channels=len(labels), bed_group_starts=list(starts),
+                      hoa_order=order, hoa_normalization='n3d', hoa_channel_order='acn')
+        self.assertEqual({k: report[k] for k in fields}, fields)
+        bed.compare('bed+HOA', pcm, expected, speakers=channels)
+        return report
+
+    def test_mixed_groups(self):
+        # Two distinct centre signals surround a stereo pair. Preserve
+        # each group in the PCM and in the zero-based channel directory.
+        cfg = hoa.config(beds=(1, 2, 1), reference=2)
+        units = [hoa.au(i, md, prefix=bed.audio_bits(2, i, sequence='SPS', frequencies=(8, 9, 10, 11)))
+                 for i, md in enumerate((FIRST, DELTA))]
+        data = mhas(cfg, *units)
+        expected = [s[4:]+h for s, h in zip(bed.reference(12), hoa.reference())]
+        report = self.check_mixed(data, expected[N:], 1, 0, ('C', 'L', 'R', 'C'), (2, 0, 1, 2),
+                                  '--preroll', '1', starts=(0, 1, 3))
+        self.assertEqual((report['preroll'], report['access_units']), (1, 1))
+        for profile in (PROFILE, 'mpegh-fd'):
+            self.decode(data, profile=profile, reject=True)
+        for option in ('--downmix-layout', '--downmix-id'):
+            self.decode(data, option, '2', profile=MIXED, reject=2)
+        self.decode(mhas(hoa.config(), *hoa.frames()), profile=MIXED, reject=True)
+        self.decode(mhas(bed.config(6), *bed.frames(6)), profile=MIXED, reject=True)
+        self.decode(mhas(cfg, units[0], units[1][:-1]), profile=MIXED, reject=True)
+
+    def test_mixed_movie(self):
+        # A 7.1.4 bed and all 16 ACNs exercise the maximum LC4 transport
+        # count. Repeat a cut straddling two AUs and end with silence.
+        indices = (0, 1, 2, 3, 8, 9, 13, 14, 17, 18, 20, 21)
+        for codec in (b'mhm1', b'mha1'):
+            bare = codec == b'mha1'
+            cfg, units, speakers, field = mixed_fixed(19, 3, preroll=bare)
+            if bare:
+                boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg)
+            else:
+                boxes = b''
+                units = mhas(cfg, units[0]), packet(2, units[1])
+            expected = [s+h for s, h in zip(speakers, field)]
+            cut = expected[N-32:N+49]
+            edited = cut + [(0.,)*28]*9 + cut + [(0.,)*28]*5
+            for start in (None, 2**37 + 1):
+                with self.subTest(codec=codec, start=start):
+                    read = (81, (start or 0) + 1920 - 60)
+                    data, _ = movie(units, [1920, 1920], codec, boxes, scale=90000, movie_scale=48000,
+                                    sync=[True, False], start=start, edit_version=1,
+                                    edits=[read, (9, -1), read, (5, -1)])
+                    report = self.check_mixed(data, edited, 3, 19, bed.LAYOUTS[19], indices, *MOVIE)
+                    self.assertEqual((report['decoded_access_units'], report['empty_edit_frames'],
+                                      report['embedded_preroll_units']), (2, 14, int(bare)))
+
+    def test_mixed_completion(self):
+        cfg, units, speakers, field = mixed_vectors(3)
+        data = mhas(cfg, *units)
+        option = ('--metadata-timing', 'ooa-end')
+        self.decode(data, profile=MIXED, reject=True)
+        self.decode(mhas(cfg, *units[:-1]), *option, profile=MIXED, reject=True)
+        # A single transport slot expands into all 16 field components.
+        expected = [s+h for s, h in zip(speakers, field)]
+        report = self.check_mixed(data, expected, 3, 2, ('L', 'R'), (0, 1), *option)
+        self.assertEqual(report['metadata_timing'], 'ooa-end')
 
     def test_variable_ambient_export(self):
         for order in (2, 3):
