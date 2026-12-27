@@ -6,6 +6,7 @@
 #include "oar_backend.hpp"
 #include "obu.hpp"
 #include "../iamf_curve.hpp"
+#include "../renderers/external_hrtf.hpp"
 #include "../renderers/head_trajectory.hpp"
 
 #include <internal/obr/common/constants.h>
@@ -96,12 +97,6 @@ bool uses_filter(const IamfElementInfo& e) {
     return true;
 }
 
-std::uint32_t filter_length(std::uint32_t profile) {
-    for (const auto& set : binaural_filter_sets())
-        if (set.iamf_profile == profile) return set.length;
-    return 8192;
-}
-
 // A polar position at interpolation factor a: azimuth and elevation along the
 // shortest great circle, distance linearly (IAMF section 7.5.2).
 std::array<double, 3> polar_at(const std::array<IamfAnimatedValue, 3>& v, double a) {
@@ -143,6 +138,7 @@ struct OarRenderer::State {
     OarRendererConfig config;
     std::vector<IamfElementInfo> elements;
     std::vector<OarChannel> channels;
+    detail::ShFilterBank external;
     oar_layout_t target{};
     oar_t* oar{};
     struct Group {
@@ -164,6 +160,18 @@ struct OarRenderer::State {
     std::vector<float> input, output;
     detail::HeadTrajectory head;
     std::int64_t next_sample{}; // After the last block, on the frames' clock.
+
+    static std::unique_ptr<OarRenderer> create(const OarRendererConfig& config,
+                                               std::span<const IamfElementInfo> elements,
+                                               OarDiagnostic& diagnostic, std::string_view binaural_filters,
+                                               detail::ShFilterBank external);
+
+    std::uint32_t filter_length(std::uint32_t profile) const {
+        if (external.length) return external.length;
+        for (const auto& set : binaural_filter_sets())
+            if (set.iamf_profile == profile) return set.length;
+        return 8192;
+    }
 
     ~State() { destroy(); }
     void destroy() {
@@ -248,15 +256,17 @@ struct OarRenderer::State {
                     ec.cbc.layout = bed->oar;
                 }
             }
-            // liboar combines all filtered elements before exposing the ears.
-            // Separate histories are needed as soon as their clocks differ,
-            // even if the first several frames happen to use the same gains.
-            if (group.filter_length && group.gains.size() > 1 && uses_filter(e)) {
-                if (!group.mix)
-                    group.mix = std::make_unique<iamf_detail::BinauralMix>(config.block_samples, group.filter_length);
+            // liboar uses embedded filters and combines elements before
+            // exposing the ears. Use the partitioned mixer for an external
+            // bank or when the elements have different gain clocks.
+            if (group.filter_length && (external.length || group.gains.size() > 1) && uses_filter(e)) {
                 const int order = ec.type == ck_scene_based ? static_cast<int>(ec.sbc.order)
                                                             : obr::kDefaultBinauralFiltersAmbisonicOrder;
-                group.mix->add(e, bed, order, filter_length(e.binaural_filter_profile));
+                if (external.length && order > static_cast<int>(detail::sh_order))
+                    return fail(OarStatus::unsupported, "external filters cover up to third order", 0, e.id);
+                if (!group.mix)
+                    group.mix = std::make_unique<iamf_detail::BinauralMix>(config.block_samples, group.filter_length);
+                group.mix->add(e, bed, order, filter_length(e.binaural_filter_profile), external);
                 continue;
             }
             if (!group.oar_id) {
@@ -464,8 +474,8 @@ struct OarRenderer::State {
             }
             if (!group.oar_id) continue;
             rotate_oar |= !group.mix;
-            // With a common ID the whole group uses the combined gain.
-            // Otherwise liboar handles only the unfiltered, direct feeds.
+            // When the mixer convolves the filtered inputs, liboar handles
+            // only direct feeds and applies their element gains separately.
             auto& db = group.mix ? group.output.db : group.gains.begin()->second.db;
             oar_metadata_t m{};
             m.type = ck_metadata_gain;
@@ -529,9 +539,34 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
 std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config,
                                                  std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic,
                                                  std::string_view binaural_filters) {
+    return State::create(config, elements, diagnostic, binaural_filters, {});
+}
+
+std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config,
+                                                 std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic,
+                                                 std::span<const float> left_acn, std::span<const float> right_acn) {
+    const auto length = left_acn.size() / detail::sh_components;
+    if (config.target != OarTarget::binaural) {
+        diagnostic = {OarStatus::invalid_argument, {}, 0, "binaural filters for a loudspeaker target"};
+        return {};
+    }
+    if (!ExternalBinauralFilters::valid_bank(length, left_acn, right_acn)) {
+        diagnostic = {OarStatus::invalid_argument, {}, 0, "expected 16 finite FIRs of 16 to 2048 taps per ear"};
+        return {};
+    }
+    return State::create(config, elements, diagnostic, {},
+                         {static_cast<std::uint32_t>(length), {left_acn.begin(), left_acn.end()},
+                          {right_acn.begin(), right_acn.end()}});
+}
+
+std::unique_ptr<OarRenderer> OarRenderer::State::create(const OarRendererConfig& config,
+                                                        std::span<const IamfElementInfo> elements,
+                                                        OarDiagnostic& diagnostic, std::string_view binaural_filters,
+                                                        detail::ShFilterBank external) {
     iamf_detail::quiet_backend_logs();
     auto state = std::make_unique<State>();
     state->config = config;
+    state->external = std::move(external);
     state->elements.assign(elements.begin(), elements.end());
     auto destination = layout(config.target);
     state->target = destination.oar;

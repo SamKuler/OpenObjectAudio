@@ -41,12 +41,7 @@ ExternalBinauralFilters::ExternalBinauralFilters(std::string name, detail::ShFil
                         detail::sh_order, no_iamf_profile} {}
 
 bool ExternalBinauralFilters::valid() const noexcept {
-    if (name_.empty() || name_.size() > 64 || bank_.length < min_length || bank_.length > max_length) return false;
-    const auto valid_ear = [&](const std::vector<float>& samples) {
-        return samples.size() == components * bank_.length &&
-               std::ranges::all_of(samples, [](float x) { return std::isfinite(x); });
-    };
-    return valid_ear(bank_.left) && valid_ear(bank_.right);
+    return !name_.empty() && name_.size() <= 64 && valid_bank(bank_.length, bank_.left, bank_.right);
 }
 
 ExternalFiltersResult fit_external_filters(std::string name, std::uint32_t sample_rate, std::uint32_t length,

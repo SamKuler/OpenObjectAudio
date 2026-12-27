@@ -12,6 +12,10 @@ extern "C" {
 #include <optional>
 #include <span>
 
+namespace ooa::detail {
+struct ShFilterBank;
+}
+
 namespace ooa::iamf_detail {
 
 struct ChannelLayout;
@@ -29,7 +33,8 @@ class BinauralMix {
 public:
     BinauralMix(std::uint32_t block, std::uint32_t longest_filter);
     ~BinauralMix();
-    void add(const IamfElementInfo& info, const ChannelLayout* bed, int order, std::uint32_t length);
+    void add(const IamfElementInfo& info, const ChannelLayout* bed, int order, std::uint32_t length,
+             const detail::ShFilterBank& external);
     void feed(std::uint32_t element, const float* input, const oar_metadata_t* position);
     void render(const std::optional<quaternion_t>& pose, const std::map<std::uint32_t, BinauralGain>& gains,
                 std::span<float> output);

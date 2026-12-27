@@ -80,6 +80,15 @@ public:
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<OarRenderer> create(
         const OarRendererConfig& config, std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic,
         std::string_view binaural_filters);
+    // Binaural only. Each ear supplies 16 consecutive real FIR responses in
+    // ACN order, SN3D, at 48 kHz. All 32 responses have equal length
+    // (16 to 2048 taps) and finite coefficients. Creation copies the
+    // coefficients and reset() retains them.
+    // Objects and beds use order 3, scenes of order 1 to 3 use their own
+    // ACN components. Order 4 is unsupported. Direct feeds bypass the bank.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<OarRenderer> create(
+        const OarRendererConfig& config, std::span<const IamfElementInfo> elements, OarDiagnostic& diagnostic,
+        std::span<const float> left_acn, std::span<const float> right_acn);
     OOA_CPP_PUBLIC ~OarRenderer();
     OarRenderer(const OarRenderer&) = delete;
     OarRenderer& operator=(const OarRenderer&) = delete;

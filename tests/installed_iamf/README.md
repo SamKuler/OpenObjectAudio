@@ -11,6 +11,8 @@ target_link_libraries(my_iamf_client PRIVATE OpenObjectAudioIamf::iamf)
 
 本工程在迁移后的安装目录中运行 `ooa.installed_iamf`：用仓库的[码流写出器](../fixtures/iamf_stream.hpp)生成 LPCM IAMF 流，经安装的 `IamfReader` 解出元素 PCM 与场景帧，再由安装的 `OarRenderer` 渲染到 5.1 与双耳，核对信号身份、+110° 声源落在左环绕、左耳更响、输出有限，以及双耳尾部的长度。Windows 上测试把安装目录的 `bin` 加到 `PATH` 前端（需要 CMake 3.22）。
 
+[外部双耳滤波器](../../docs/formats/iamf-oar.md#外部双耳滤波器)用独立的合成 FIR 验收。左耳直通 ACN 0，右耳延迟 15 个样本并乘以 −0.5。创建后释放系数，再执行 `reset()`，逐样本核对解码出的对象信号与两耳 PCM，包含跨帧历史和尾部。
+
 ```sh
 cmake -S tests/installed_iamf -B /tmp/iamf-consumer -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="/path/to/relocated SDK"

@@ -8,6 +8,7 @@
 // and snapshot restore.
 #include "../src/renderers/scene_binaural.hpp"
 #include "../src/renderers/sofa_hrtf.hpp"
+#include "ooa/oar_renderer.hpp"
 
 #include <absl/types/span.h>
 
@@ -389,6 +390,32 @@ Field field(std::size_t count, std::uint32_t length,
     return f;
 }
 
+// A point impulse in the last sample of an IAMF block puts the bank's
+// first tap in that block and all the remaining taps in drain().
+Ears iamf_response(const detail::ShFilterBank& bank, double azimuth) {
+    constexpr unsigned block = 64;
+    IamfElementInfo info{.id = 10, .type = IamfElementType::object_based, .channels = 1,
+                         .sample_rate = rate, .samples_per_frame = block, .headphones_rendering_mode = 1,
+                         .mix_gain_parameter_id = 30, .position_parameter_id = 40};
+    OarDiagnostic d;
+    auto ears = OarRenderer::create({OarTarget::binaural, rate, block}, std::span(&info, 1), d, bank.left, bank.right);
+    CHECK(ears && !ears->delay_samples() && ears->tail_samples() == bank.length - 1);
+    IamfFrame f;
+    f.info = {epoch, rate, 0, block, {}};
+    auto& object = f.elements.emplace_back();
+    object.element_id = info.id;
+    object.planes.push_back({iamf_signal_id(info.id, 0), impulse(block, block - 1)});
+    IamfSubblock step{.end_sample = block, .duration_ticks = block, .count = 1};
+    object.mix_gain = {30, rate, IamfParameterType::mix_gain, false, {step}};
+    step.values[0][0].start = azimuth;
+    step.values[0][2].start = 1;
+    object.position = IamfParameter{40, rate, IamfParameterType::polar, false, {step}};
+    Ears out, tail;
+    CHECK(ears->render(f, out) == OarStatus::ok && ears->drain(tail) == OarStatus::ok);
+    for (unsigned ear = 0; ear < 2; ++ear) tail[ear].insert(tail[ear].begin(), out[ear].back());
+    return tail;
+}
+
 void fit() {
     // An order-1 field with one phase is fitted exactly at every frequency:
     // an omnidirectional part and a left-right dipole, mirrored at the ears.
@@ -416,6 +443,14 @@ void fit() {
         }
     std::cout << "fit of an order-1 field: max |error| " << worst << "\n";
     CHECK(worst < 1e-5);
+
+    // At +90 degrees the dipole adds at the left ear and cancels at the right.
+    const auto ears = iamf_response(bank, 90);
+    CHECK(ears[0].size() == length && ears[1].size() == length);
+    for (unsigned t = 0; t < length; ++t) {
+        CHECK(std::abs(ears[0][t] - (t == 20 ? gain : 0.0)) < 1e-5);
+        CHECK(std::abs(ears[1][t]) < 1e-5);
+    }
 
     // Refusals.
     const auto refused = [&](std::string name, std::uint32_t sample_rate, std::uint32_t n,
@@ -613,6 +648,7 @@ void sadie(const std::vector<std::byte>& file) {
         const auto ours = response(c.az);
         const auto direct = expected(c.az, 0);
         CHECK(max_difference(ours, direct) < 1e-5);
+        CHECK(max_difference(iamf_response(set.bank(), c.az), direct) < 1e-5);
         const auto truth = data.at(std::remainder(c.az + 360, 360.0) < 0 ? c.az + 360 : std::fmod(c.az + 360, 360.0), 0);
         // Gain-matched comparison against the measured responses.
         std::array<std::vector<float>, 2> scaled{ours[0], ours[1]};

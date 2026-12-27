@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "binaural_mix.hpp"
 #include "channel_layout.hpp"
+#include "../renderers/external_hrtf.hpp"
 
 extern "C" {
 #include <audio_renderer_base.h>
@@ -103,23 +104,35 @@ struct Filters {
     obr::AudioBuffer spectra;
     obr::AudioBuffer field, scratch; // Reused by all IDs, on the same serial worker.
 
-    Filters(int order, std::uint32_t profile, std::size_t length, std::size_t block, obr::FftManager& fft)
+    Filters(int order, std::uint32_t profile, std::size_t length, std::size_t block, obr::FftManager& fft,
+            const detail::ShFilterBank& external)
         : parts((length + block - 1) / block),
           spectra(2 * parts * obr::GetNumPeriphonicComponents(order), fft.GetFftSize()),
           field(obr::GetNumPeriphonicComponents(order), block), scratch(field.num_channels(), block) {
+        obr::AudioBuffer chunk(1, block);
+        const auto partition = [&](std::size_t ear, std::size_t c, const float* response) {
+            for (std::size_t p = 0; p < parts; ++p) {
+                const auto size = std::min(block, length - p * block);
+                std::copy_n(response + p * block, size, chunk[0].begin());
+                std::fill(chunk[0].begin() + size, chunk[0].end(), 0.f);
+                fft.FreqFromTimeDomain(chunk[0], &spectra[2 * (p * field.num_channels() + c) + ear]);
+            }
+        };
+        if (external.length) {
+            // ACN orders are nested. A lower-order scene occupies the
+            // first (order + 1)^2 rows of the supplied third-order bank.
+            for (std::size_t c = 0; c < field.num_channels(); ++c) {
+                partition(0, c, external.left.data() + c * length);
+                partition(1, c, external.right.data() + c * length);
+            }
+            return;
+        }
         const auto name = std::to_string(order) + "OA" +
                           (profile == ck_direct ? "Direct" : profile == ck_reverberant ? "Reverberant" : "Ambient");
         obr::Resampler resampler;
-        obr::AudioBuffer chunk(1, block);
         for (std::size_t ear = 0; ear < 2; ++ear) {
             const auto h = obr::CreateShHrirsFromAssets(name + (ear ? "R" : "L"), 48000, &resampler);
-            for (std::size_t c = 0; c < field.num_channels(); ++c)
-                for (std::size_t p = 0; p < parts; ++p) {
-                    const auto size = std::min(block, h->num_frames() - p * block);
-                    std::copy_n((*h)[c].begin() + p * block, size, chunk[0].begin());
-                    std::fill(chunk[0].begin() + size, chunk[0].end(), 0.f);
-                    fft.FreqFromTimeDomain(chunk[0], &spectra[2 * (p * field.num_channels() + c) + ear]);
-                }
+            for (std::size_t c = 0; c < field.num_channels(); ++c) partition(ear, c, (*h)[c].begin());
         }
     }
 };
@@ -232,10 +245,11 @@ BinauralMix::BinauralMix(std::uint32_t block, std::uint32_t longest_filter)
 
 BinauralMix::~BinauralMix() = default;
 
-void BinauralMix::add(const IamfElementInfo& info, const ChannelLayout* bed, int order, std::uint32_t length) {
+void BinauralMix::add(const IamfElementInfo& info, const ChannelLayout* bed, int order, std::uint32_t length,
+                      const detail::ShFilterBank& external) {
     auto& s = *state_;
-    const Key key{order, info.binaural_filter_profile};
-    auto& filters = s.filters.try_emplace(key, order, key.second, length, s.block, s.fft).first->second;
+    const Key key{order, external.length ? ExternalBinauralFilters::no_iamf_profile : info.binaural_filter_profile};
+    auto& filters = s.filters.try_emplace(key, order, key.second, length, s.block, s.fft, external).first->second;
     auto& stem = s.stems.try_emplace(info.mix_gain_parameter_id, s.slots, s.fft.GetFftSize(), s.block).first->second;
     auto& field = stem.fields.try_emplace(key, filters, order).first->second;
     auto& sources = info.headphones_rendering_mode == ck_head_locked ? field.locked : field.world;

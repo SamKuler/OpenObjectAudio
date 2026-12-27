@@ -54,7 +54,17 @@ int main() {
         auto speakers = ooa::OarRenderer::create({ooa::OarTarget::surround_5_1, 48000, frame}, reader.elements(), d);
         auto ears = ooa::OarRenderer::create({ooa::OarTarget::binaural, 48000, frame}, reader.elements(), d);
         check(speakers && ears && speakers->channels().size() == 6 && ears->channels().size() == 2, "renderers");
+        // ACN 0 of a point source has unity weight. Give the right ear a
+        // 15-sample delay and opposite polarity, then release the input bank.
+        const auto custom = [&] {
+            std::vector<float> left(16 * 16), right(16 * 16);
+            left[0] = 1;
+            right[15] = -0.5f;
+            return ooa::OarRenderer::create({ooa::OarTarget::binaural, 48000, frame}, reader.elements(), d, left, right);
+        }();
+        check(custom && custom->tail_samples() == 15 && custom->reset() == ooa::OarStatus::ok, "external filters");
         std::vector<double> energy(6), ear(2);
+        std::vector<float> delayed(15);
         for (const auto& f : frames) {
             std::vector<std::vector<float>> out;
             check(speakers->render(f, out) == ooa::OarStatus::ok, "render speakers");
@@ -66,6 +76,14 @@ int main() {
                     check(std::isfinite(v), "finite binaural output");
                     ear[c] += double(v) * v;
                 }
+            check(custom->render(f, out) == ooa::OarStatus::ok, "render external filters");
+            const auto& input = f.elements[0].planes[0].samples;
+            const auto first = delayed.size() - 15;
+            delayed.insert(delayed.end(), input.begin(), input.end());
+            for (unsigned n = 0; n < frame; ++n) {
+                check(std::abs(out[0][n] - input[n]) < 1e-6, "external left ear");
+                check(std::abs(out[1][n] + 0.5f * delayed[first + n]) < 1e-6, "external right ear");
+            }
         }
         // A source at +110 degrees: the left surround speaker and the left ear.
         double total = 0;
@@ -74,6 +92,9 @@ int main() {
         check(ear[0] > ear[1], "left ear level");
         std::vector<std::vector<float>> tail;
         check(ears->drain(tail) == ooa::OarStatus::ok && tail[0].size() == ears->tail_samples(), "binaural tail");
+        check(custom->drain(tail) == ooa::OarStatus::ok && tail[1].size() == 15, "external filter tail");
+        for (unsigned n = 0; n < 15; ++n)
+            check(std::abs(tail[1][n] + 0.5f * delayed[delayed.size() - 15 + n]) < 1e-6, "right ear tail");
     } catch (const std::exception& error) {
         std::cerr << "installed IAMF SDK test failed: " << error.what() << '\n';
         return 1;

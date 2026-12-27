@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -377,6 +378,107 @@ void filtered_mix_gains() {
     }
 }
 
+// Six impulses: a world-locked object, the head-locked left speaker,
+// ACN probes at three orders and a direct, omnidirectional signal.
+void external_filters() {
+    constexpr unsigned pulse[]{block - 1, 123, 255, 0, 510, 84};
+    constexpr unsigned channels[]{1, 2, 4, 9, 16, 1};
+    std::array<std::array<double, 16>, 5> weights{harmonics(68 - 40, 25), harmonics(30, 0)};
+    weights[2][3] = weights[3][8] = weights[4][15] = 1;
+    std::vector<IamfElementInfo> elements;
+    IamfFrame frame;
+    frame.info = {0, rate, 0, block, {}};
+    for (unsigned i = 0; i < std::size(pulse); ++i) {
+        auto& info = elements.emplace_back();
+        info.id = i + 10;
+        info.type = i == 0 ? IamfElementType::object_based
+                           : i == 1 ? IamfElementType::channel_based : IamfElementType::scene_based;
+        info.channels = channels[i];
+        info.sample_rate = rate;
+        info.samples_per_frame = block;
+        info.headphones_rendering_mode = i == 0 ? 1 : 2;
+        info.binaural_filter_profile = i % 3;
+        info.mix_gain_parameter_id = 30 + i % 2;
+        auto& f = frame.elements.emplace_back();
+        f.element_id = info.id;
+        if (i == 0) {
+            info.position_parameter_id = 40;
+            f.position = constant(40, IamfParameterType::polar, 0, {68, 25, 1});
+        }
+        if (i == 1) info.loudspeaker_layout = 1;
+        for (unsigned c = 0; c < info.channels; ++c)
+            f.planes.push_back({iamf_signal_id(info.id, c), std::vector<float>(block)});
+        f.planes[i < 2 ? 0 : info.channels - 1].samples[pulse[i]] = 1;
+        f.mix_gain = constant(info.mix_gain_parameter_id, IamfParameterType::mix_gain, 0, {});
+        auto& gain = f.mix_gain.subblocks.front();
+        gain.animation = IamfAnimation::linear;
+        gain.values[0][0].end = i % 2 ? -12 : -6;
+    }
+    frame.output_mix_gains.push_back(constant(41, IamfParameterType::mix_gain, 0, {-3}));
+    OarRendererConfig config{OarTarget::binaural, rate, block};
+    OarDiagnostic d;
+    for (const auto length : {16u, 1031u, 2048u}) {
+        std::array<std::vector<float>, 2> h;
+        std::uint32_t seed = 731;
+        for (auto& ear : h) {
+            ear.resize(16 * length);
+            for (auto& x : ear) {
+                seed = seed * 1664525u + 1013904223u;
+                x = (static_cast<float>(seed >> 24) - 127.5f) / 2048;
+            }
+        }
+        auto renderer = OarRenderer::create(config, elements, d, h[0], h[1]);
+        CHECK(renderer && !renderer->delay_samples() && renderer->tail_samples() == length - 1);
+        const auto half = 20 * std::numbers::pi / 180;
+        CHECK(renderer->add_head_pose(0, {std::cos(half), 0, 0, std::sin(half)}) == OarStatus::ok);
+        std::vector<std::vector<float>> out, tail;
+        CHECK(renderer->render(frame, out) == OarStatus::ok && renderer->drain(tail) == OarStatus::ok);
+        double worst = 0;
+        for (unsigned ear = 0; ear < 2; ++ear) {
+            out[ear].insert(out[ear].end(), tail[ear].begin(), tail[ear].end());
+            CHECK(out[ear].size() == block + length - 1);
+            for (unsigned n = 0; n < out[ear].size(); ++n) {
+                const double t = double(std::min(n, block - 1)) / block;
+                double expected = 0;
+                for (unsigned i = 0; i < std::size(pulse); ++i) {
+                    if (n < pulse[i] || n - pulse[i] >= length) continue;
+                    double response = 0;
+                    if (i == weights.size()) {
+                        response = n == pulse[i];
+                    } else {
+                        for (unsigned k = 0; k < 16; ++k)
+                            response += weights[i][k] * h[ear][k * length + n - pulse[i]];
+                    }
+                    expected += response * std::pow(10., (-3 - (i % 2 ? 12 : 6) * t) / 20.);
+                }
+                CHECK(std::isfinite(out[ear][n]));
+                worst = std::max(worst, std::abs(out[ear][n] - expected));
+            }
+        }
+        std::cout << "External " << length << " taps, max error " << worst << '\n';
+        CHECK(worst < 1e-6);
+    }
+
+    std::vector<float> valid(16 * 16, .01f);
+    auto rejected = [&](std::span<const float> left, std::span<const float> right) {
+        CHECK(!OarRenderer::create(config, elements, d, left, right) && d.status == OarStatus::invalid_argument);
+    };
+    rejected({}, {});
+    rejected(valid, std::span(valid).first(valid.size() - 1));
+    const std::vector<float> short_bank(16 * 15), long_bank(16 * 2049), partial(16 * 16 + 1);
+    for (const auto* bank : {&short_bank, &long_bank, &partial}) rejected(*bank, *bank);
+    auto invalid = valid;
+    invalid.back() = std::numeric_limits<float>::quiet_NaN();
+    rejected(valid, invalid);
+    const auto direct = OarRenderer::create(config, std::span(elements).last(1), d, valid, valid);
+    CHECK(direct && direct->tail_samples() == 0);
+    elements.back().channels = 25;
+    CHECK(!OarRenderer::create(config, elements, d, valid, valid));
+    CHECK(d.status == OarStatus::unsupported && d.element_id == elements.back().id);
+    config.target = OarTarget::stereo;
+    rejected(valid, valid);
+}
+
 // Without a name each element keeps the set its own profile names.
 void selection() {
     IamfElementInfo info;
@@ -409,6 +511,7 @@ int main(int argc, char** argv) {
         registry(argv[1]);
         impulse_responses();
         filtered_mix_gains();
+        external_filters();
         selection();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

@@ -8,6 +8,9 @@
 #include "ooa/binaural_filters.hpp"
 #include "sh_binaural.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -56,6 +59,14 @@ public:
     ExternalBinauralFilters& operator=(const ExternalBinauralFilters&) = delete;
 
     [[nodiscard]] bool valid() const noexcept;
+    // Shared by the scene renderer and IAMF's precomputed filter input.
+    [[nodiscard]] static bool valid_bank(std::size_t length, std::span<const float> left,
+                                         std::span<const float> right) noexcept {
+        if (length < min_length || length > max_length || left.size() != detail::sh_components * length ||
+            right.size() != left.size()) return false;
+        const auto finite = [](float x) { return std::isfinite(x); };
+        return std::ranges::all_of(left, finite) && std::ranges::all_of(right, finite);
+    }
     [[nodiscard]] const BinauralFilterSet& set() const noexcept { return set_; }
     [[nodiscard]] const detail::ShFilterBank& bank() const noexcept { return bank_; }
     [[nodiscard]] const HrtfProvenance& provenance() const noexcept { return provenance_; }
