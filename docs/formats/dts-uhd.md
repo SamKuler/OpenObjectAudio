@@ -18,7 +18,7 @@ ooa streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 
 `inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。非同步帧沿用最近的布局，[流集切换](#流集切换)时读取新组成和带宽。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的 PCM 文件，保留已写入的[逐流诊断](#向量分区与顶端频带)。
 
-普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对样本条目、`udts`、本地媒体范围与连续解码时间。接受单呈现主流、表示类型 0、一个类型 1 的 ACE 音频块和每样本 1,024 个采样点。Profile 2 的 `dtsx` 限 48 kHz，Profile 3 的 `dtsy` 支持 44.1 和 48 kHz。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点。输出保留全部编码样本，含编辑列表以外的预卷。
+普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对样本条目、`udts`、本地媒体范围与连续解码时间。接受单呈现主流、表示类型 0、一个类型 1 的 ACE 音频块和每样本 1,024 个采样点。Profile 2 的 `dtsx` 限 48 kHz，Profile 3 的 `dtsy` 支持 44.1 和 48 kHz。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点。MP4 的帧目录、掩码和音频载荷错误按发生错误的样本在文件内的起点报告。输出保留全部编码样本，含编辑列表以外的预卷。
 
 `decode` 生成小端交织 float32 PCM，摘要标记为 `native_ace_experimental`。每 AU 交付每声道 1,024 个样本。同一流集的下一帧为前一帧提供窗重叠与低频插值所需的样本，首帧只建立历史，末帧按相同窗长零延拓后交付一次。`--preroll N` 解码并丢弃前 N 个 AU 的输出，保留滤波和预测历史。时间按编码流计，容器裁剪与编辑另行处理。全频输出按 2⁻¹⁵ 换算，低频按其量化步长还原。样本保留浮点峰值，绝对电平仍待独立参考验证。
 
@@ -260,35 +260,20 @@ python3 tools/dts_ace_order.py ooa programme.dtsx front.wav --reference-order FL
 | 0 | 484 | 159 | 6144 | 2048 | `LFE,FC,FL,FR,Ls,Rs,TBL,TBR,TFL,TFR` |
 | 65576 | 643 | 124 | 8192 | 2048 | `LFE,FC,Ls,Rs,FL,FR` |
 
-宿主按顺序为每段创建读取器，传入该段的 `ace_source_roles`、起始字节与起始采样。下例使用同一份裸流、默认[频谱配置](#宿主频谱配置)和固定 5.1.4 目标。`lib` 为 [Python Library](../PYTHON.md) 实例。每个 `decode` 迭代结束时排空该段最后一个 AU，渲染器在连续采样时钟上处理所有帧。
+宿主按顺序为每段创建读取器，传入该段的 `ace_source_roles`、起始字节与起始采样。下例使用同一份裸流和固定 5.1.4 目标。`lib` 为 [Python Library](../PYTHON.md) 实例。将源码树的 `tools` 目录加入 `PYTHONPATH` 后即可导入[分段渲染函数](../../tools/dts_ace_order.py)。它沿用校准时的分配预测规则和[宿主频谱配置](#宿主频谱配置)，超出宿主配置的实验组合会报错。
 
 ```python
 import json
 from pathlib import Path
-
-def chunks(raw, remaining):
-    while remaining:
-        data = raw.read(min(65536, remaining))
-        if not data:
-            raise EOFError("truncated ACE segment")
-        remaining -= len(data)
-        yield data
+from dts_ace_order import render_segments
 
 def render_programme(lib):
     report = json.loads(Path("orders.json").read_text())
-    if report["status"] != "verified":
-        raise ValueError("incomplete ACE binding")
     with open("programme.dtsx", "rb") as raw, lib.renderer("5.1.4", sample_rate=report["sample_rate"]) as output:
-        for part in report["segments"]:
-            raw.seek(part["source_byte_offset"])
-            with lib.dts_reader(presentation="native_ace_v1", ace_source_order=part["ace_source_roles"],
-                                start_sample=part["start_sample"], source_byte_offset=raw.tell()) as reader:
-                for frame in reader.decode(chunks(raw, part["source_bytes"])):
-                    with frame:
-                        yield output.process(frame)
+        yield from render_segments(lib, output, raw, report)
 ```
 
-每段的 `access_unit` 从零开始，`start_sample` 和 `source_byte_offset` 保留全局坐标。样例覆盖直接声道床。例外矩阵的行序与跨读取器平滑历史需由宿主另行管理。
+每段单独排空最后一个 AU。`access_unit` 从零开始，`start_sample` 和 `source_byte_offset` 保留全局坐标。渲染器在连续采样时钟上处理所有帧。各段的首个交付帧按掩码顺序提供实际角色和坐标。角色或坐标变化且该帧带有[例外矩阵](#渲染例外矩阵)平滑时，函数为该帧的声道床设置 `reset_gain_history`，后续帧从新系数继续。仅编码槽位或流集 ID 改变时，保留原有平滑历史。已确认矩阵行序与活动掩码一致时，可传入 `uhd_bed_order="mask"`。
 
 ## 长时预测标志
 

@@ -187,21 +187,28 @@ public:
         return {track, movie_clock_, track.entries.front().sample_rate, frames};
     }
 
-    auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format, dts::ace::LayoutHint hint) {
-        // One complete AU per sample. A short sample cannot borrow bytes
-        // from its neighbour, even when the file stores them back to back.
+    [[noreturn]] void fail_ace(std::string_view error) const {
         const auto* sample = uhd_sample();
-        const auto frame = parse([&](Bytes b, bool end) {
-            return probe.probe_frame(b, end || sample != nullptr);
-        }).frame;
-        if (sample) hint.channel_mask = uhd_track_->entries.front().channel_mask;
-        auto packet = dts::ace::parse_packet(frame, view().first(frame.frame_bytes), format, hint);
-        if (sample) {
+        throw dts::FileError(sample ? sample->offset : offset, error, dts::framing_kind(error));
+    }
+
+    auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format, dts::ace::LayoutHint hint) {
+        DtsUhdFrame frame;
+        if (const auto* sample = uhd_sample()) {
+            // The whole MP4 sample is available. Keep framing, metadata and
+            // payload failures on the same physical AU, even with lookahead.
+            const auto unit = probe.probe_frame(view(), true);
+            if (!unit.error.empty()) fail_ace(unit.error);
+            frame = unit.frame;
             const auto& config = uhd_track_->entries.front();
             if (frame.frame_bytes != sample->size || frame.sync_frame != sample->sync ||
                 frame.sample_rate != config.sample_rate)
-                fail(sample->offset, "ACE access unit disagrees with MP4 sample or udts");
+                fail_ace("ACE access unit disagrees with MP4 sample or udts");
+            hint.channel_mask = config.channel_mask;
+        } else {
+            frame = parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); }).frame;
         }
+        auto packet = dts::ace::parse_packet(frame, view().first(frame.frame_bytes), format, hint);
         format = packet.format;
         return std::pair{frame, std::move(packet)};
     }
@@ -2355,7 +2362,7 @@ void inspect_ace(Input& input, std::optional<std::string_view> source, bool cali
         input.advance(frame.frame_bytes);
     }
 } catch (std::string_view error) {
-    fail(input.offset, error);
+    input.fail_ace(error);
 }
 
 void print_ace_allocation(std::ostream& row, const dts::ace::Stream& s, const dts::ace::StreamTrace& trace) {
@@ -2498,7 +2505,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     print_ace_layout(summary, format, layout, order, pair_counts);
     summary << "}\n";
 } catch (std::string_view error) {
-    fail(input.offset, error);
+    input.fail_ace(error);
 }
 #endif
 

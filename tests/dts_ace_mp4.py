@@ -51,7 +51,7 @@ class AceMovies(unittest.TestCase):
         self.assertEqual(result.returncode, int(reject), (action, stream, result.stderr))
         if reject:
             self.assertFalse(self.audio.exists())
-            return
+            return result.stderr.decode()
         return list(map(json.loads, result.stdout.splitlines()))
 
     def reject(self, movie, stream=0):
@@ -273,6 +273,27 @@ class AceMovies(unittest.TestCase):
             # Two valid AUs yield PCM before the changed sync header. The
             # worker must roll back an already partially written output.
             self.reject(mp4(replace(good, samples=(unit, unit, other)), fragmented=True)[0])
+
+    def test_diagnostics_identify_physical_sample(self):
+        # The first two AUs prime synthesis and deliver PCM. The third
+        # starts at byte 44 in the track, elsewhere in each container.
+        sync, pred = pair()
+        bad_crc = bytearray(sync)
+        bad_crc[10] ^= 1
+        actions = ('inspect', 'decode')
+        cases = ((bytes(bad_crc), 'dts_uhd_ftoc_crc', actions),
+                 (ace.frame(ace.spectral(True, False), True, mask=4, set_code='10'),
+                  'invalid_ace_channel_mask_mismatch', actions),
+                 (ace.frame(b'\x80', True, set_code='10'), 'short_ace_payload', ('decode',)))
+        for fragmented in (False, True):
+            for broken, code, commands in cases:
+                data, offsets = mp4(pcm_track(), track((sync, pred, broken), 6),
+                                    fragmented=fragmented, fragment_size=2)
+                self.movie.write_bytes(data)
+                for action in commands:
+                    with self.subTest(fragmented=fragmented, action=action, code=code):
+                        error = self.invoke(action, 1, reject=True)
+                        self.assertEqual(error.splitlines()[-1], f'byte {offsets[1][2]}: {code}')
 
     def test_conflicts(self):
         sync, pred = pair()

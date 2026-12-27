@@ -12,6 +12,7 @@ Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input error
 """
 import argparse
 from contextlib import ExitStack
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -236,14 +237,53 @@ def streamsets(args):
     return segments, samples
 
 
-def copy_segment(raw, source, remaining):
-    with source.open('wb') as part:
-        while remaining:
-            data = raw.read(min(remaining, 1 << 20))
-            if not data:
-                raise ValueError('raw stream ended inside a stream set')
-            part.write(data)
-            remaining -= len(data)
+def segment_chunks(raw, remaining):
+    while remaining:
+        data = raw.read(min(remaining, 65536))
+        if not data:
+            raise ValueError('raw stream ended inside a stream set')
+        remaining -= len(data)
+        yield data
+
+
+def host_decoder_options(options):
+    # Stream experiments can combine settings outside the two host profiles.
+    args = dict(zip(options[::2], options[1::2]))
+    spectral = (args.get('--ace-masking', 'peak'), args.get('--ace-refinement', 'per-band'),
+                args.get('--ace-partition', 'joint'), args.get('--ace-lts-flag', 'reuse'))
+    profiles = {('peak', 'per-band', 'joint', 'reuse'): 'default',
+                ('envelope', 'per-bin-tail', 'centered', 'reuse'): 'envelope_v1'}
+    if spectral not in profiles:
+        raise ValueError('ACE spectral settings unavailable in the host API')
+    return dict(ace_prediction=args.get('--ace-prediction'), ace_spectral_profile=profiles[spectral])
+
+
+def render_segments(library, output, raw, report, *, uhd_bed_order='strict'):
+    """Yield rendered blocks from a verified raw-stream calibration on one output clock."""
+    if report['status'] != 'verified':
+        raise ValueError('incomplete ACE binding')
+    previous = None
+    for part in report['segments']:
+        raw.seek(part['source_byte_offset'])
+        with library.dts_reader(presentation='native_ace_v1', ace_source_order=part['ace_source_roles'],
+                                start_sample=part['start_sample'], source_byte_offset=part['source_byte_offset'],
+                                uhd_bed_order=uhd_bed_order, **host_decoder_options(part['decode_options'])) as reader:
+            chunks = segment_chunks(raw, part['source_bytes'])
+            for index, frame in enumerate(reader.decode(chunks)):
+                with frame:
+                    source = frame
+                    if index == 0:
+                        # A fresh reader has no prior bed. Compare the actual
+                        # declaration, including heights, in mask order.
+                        current = frame.ace_info().declared
+                        if previous is not None and previous != current:
+                            scene = frame.copy()
+                            bed, = scene.elements
+                            if bed.gain_smoothing:
+                                source = replace(scene, elements=(replace(bed, reset_gain_history=True),))
+                        previous = current
+                    block = output.process(source)
+                yield block
 
 
 def run(args):
@@ -263,7 +303,8 @@ def run(args):
             for segment in segments:
                 with tempfile.TemporaryDirectory() as tmp:
                     source = Path(tmp) / 'segment.dtsx'
-                    copy_segment(raw, source, segment['source_bytes'])
+                    with source.open('wb') as part:
+                        part.writelines(segment_chunks(raw, segment['source_bytes']))
                     results.append(calibrate(args, source, Path(tmp), references, segment=segment, total=frames))
         states = {result['status'] for result in results}
         status = 'unmatched' if 'unmatched' in states else 'ambiguous' if 'ambiguous' in states else 'verified'

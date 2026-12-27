@@ -13,6 +13,10 @@ from unittest.mock import patch
 
 import dts_ace as ace
 
+TOOLS = Path(__file__).resolve().parents[1] / 'tools'
+sys.path.insert(0, str(TOOLS))
+from dts_ace_order import render_segments  # noqa: E402
+
 
 ENVELOPE = dict(refinement='per-bin-tail', partition='centered', masking='envelope')
 
@@ -148,7 +152,7 @@ def check_streamset_calibration(library, tool):
     signals = [paired(2), split, full, full[:5]]
     beds = [dict(zip(order[1:], planes)) for order, planes in zip(orders, signals)]
     encoded = [b''.join(units) for units in sets]
-    script = Path(__file__).resolve().parents[1] / 'tools/dts_ace_order.py'
+    script = TOOLS / 'dts_ace_order.py'
     output = library.renderer('5.1.4', sample_rate=48000) if library.capabilities()['scene_render'] else nullcontext()
     with tempfile.TemporaryDirectory() as tmp, output as renderer:
         source, front, high = (Path(tmp) / name for name in ('mix.dtsx', 'front.wav', 'high.wav'))
@@ -163,6 +167,11 @@ def check_streamset_calibration(library, tool):
         report = json.loads(subprocess.check_output(command))
         if report['status'] != 'verified' or report['frames'] != 10 * ace.N or len(report['segments']) != 4:
             raise AssertionError(report)
+        if renderer:
+            with source.open('rb') as raw:
+                rendered = list(render_segments(library, renderer, raw, report))
+            if len(rendered) != 10:
+                raise AssertionError('missing rendered ACE blocks')
         sample = offset = 0
         ids = [0, 1, 0, 65576]
         for i, part in enumerate(report['segments']):
@@ -189,7 +198,7 @@ def check_streamset_calibration(library, tool):
                         for role, plane in zip(roles, scene.planes):
                             ace.compare(plane, beds[i][role][au * ace.N:(au + 1) * ace.N], role)
                         if renderer:
-                            block = renderer.process(frame)
+                            block = rendered[sample // ace.N]
                             if block.start_sample != sample or len(block.planes) != 10:
                                 raise AssertionError('rendered timeline lost a segment boundary')
                             for speaker, plane in zip(renderer.speakers, block.planes):
@@ -203,6 +212,56 @@ def check_streamset_calibration(library, tool):
                         offset += len(sets[i][au])
         if sample != report['frames'] or offset != source.stat().st_size:
             raise AssertionError('segmented playback lost the final AU')
+
+
+def check_calibrated_matrices(library, tool):
+    """A new set preserves matrix history until the bed changes, including height."""
+    from fixtures import dts_ace_rem as rem
+    from verify_audio_tests import write_wave
+
+    # Four sets with alternating signs, all sharing TFL and TFR. The last
+    # has only one AU, delivered entirely by drain. Only AU 4 changes beds.
+    units = []
+    for i, mask in enumerate((0x20, 0x20, 0x40000, 0x40000)):
+        code, level = ('10', -60) if i % 2 else ('0', 60)
+        matrix = rem.metadata('1111' + f'{mask:032b}', ((level, -level),) * 2,
+                              smoothing=31 if i else 0, extend=True)
+        units.append(ace.frame(ace.spectral(True, False), True, metadata=matrix, set_code=code))
+        if i < 3:
+            units.append(ace.frame(ace.spectral(True, True), True, sync=False, set_code=code))
+    signals = [p * 3 + q for p, q in zip(ace.expected(True, 2), ace.expected(True, 1))]
+    script = TOOLS / 'dts_ace_order.py'
+    with tempfile.TemporaryDirectory() as tmp:
+        source, wave = Path(tmp) / 'sets.dtsx', Path(tmp) / 'left.wav'
+        source.write_bytes(b''.join(units))
+        write_wave(wave, 48000, signals[:1], extensible=True, mask=0x1000)
+        command = [sys.executable, '-B', script, tool, source, wave, '--atol', '1e-6', '--per-streamset']
+        report = json.loads(subprocess.check_output(command))
+        with source.open('rb') as raw, library.renderer('5.1.4', sample_rate=48000) as output:
+            rendered = list(render_segments(library, output, raw, report))
+
+    if len(rendered) != len(units):
+        raise AssertionError('missing matrix output at drain')
+    with library.dts_reader(presentation='native_ace_v1') as continuous, \
+            library.renderer('5.1.4', sample_rate=48000) as output:
+        for au, frame in enumerate(continuous.decode(units)):
+            with frame:
+                if output.process(frame) != rendered[au]:
+                    raise AssertionError(f'segmented matrix output differs at AU {au}')
+
+    # Direct sum into the left bus, inverted into the right bus.
+    gain = 1.
+    left = []
+    for n, (a, b) in enumerate(zip(*signals)):
+        if n == 4 * ace.N:
+            gain = 0.
+        if n >= 2 * ace.N:
+            target = -1 if n // (2 * ace.N) % 2 else 1
+            gain = .9999 * gain + (1 - .9999) * target
+        left.append(gain * (a + b))
+    for channel, sign in enumerate((1, -1)):
+        plane = [value for block in rendered for value in block.planes[channel]]
+        ace.compare(plane, [sign * value for value in left], channel)
 
 
 def check_envelope(host, tool):
@@ -266,7 +325,7 @@ def check_calibration(host, tool, library, units, pcm):
     from verify_audio_tests import write_wave
     declared = (2, 0, 1, 4, 5, 3, 10, 11, 16, 17)
     complete = (3, 2, 16, 17, 10, 11, 4, 5, 0, 1)
-    script = Path(__file__).resolve().parents[1] / 'tools/dts_ace_order.py'
+    script = TOOLS / 'dts_ace_order.py'
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / 'source.dtsx'
         source.write_bytes(b''.join(units))
@@ -552,6 +611,8 @@ def main():
         library = ooa.Library(args.library)
         check_replacement_layouts(library, args.tool)
         check_streamset_calibration(library, args.tool)
+        if library.can_render_layout_mix_smoothing('scene_render'):
+            check_calibrated_matrices(library, args.tool)
         if library.abi >= (1, 100):
             check_lfe_recovery(library, args.tool)
 
