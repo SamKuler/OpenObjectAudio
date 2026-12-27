@@ -1068,8 +1068,7 @@ class ContainerTests(SeekCase):
             with self.subTest(case=name):
                 self.check(matroska(*[(t, piece, 0) for t, piece in zip(ms, stream)]), None, '--frames', '1')
                 self.check(mp4((stream, 48000, 0, 80, frames[:len(stream)])), None, '--frames', '1')
-        # Each programme starts with a whole restart AU in one Block and
-        # ends with its last AU. The AUs between them may be split.
+        # Programme boundaries must be between complete AUs.
         first = fourth(THREE, 0, values=(3, 7, 1)) + minor(1, (5, 6, 7))
         head = fourth(THREE, 0, values=(1, 2, 3))
         tail = minor(1, (11, 12, 13))
@@ -1081,8 +1080,20 @@ class ContainerTests(SeekCase):
         # a restart AU split between its laces.
         laced = matroska((0, first, 0), (51, [head[:1], head[1:] + tail], 0, 'xiph', None))
         self.check_tool(laced, [*command, '1'], pcm([(1, 2, 3)] * 40 + [(11, 12, 13)] * 40))
+        # Split the length of the initial restart and the major sync of the
+        # next. Only the Block containing each AU start owns its padding.
+        split = matroska((0, first[:1], -20833), (1, first[1:], 0), (51, head[:5], 20833),
+                         (52, [head[5:7], head[7:11]], 0, 'xiph', None), (52, head[11:]+tail, -41667))
+        self.check_tool(split, [*command, '0'], pcm([(3, 7, 1)] * 39 + [(5, 6, 7)] * 40))
+        self.check_tool(split, [*command, '1'], pcm([(1, 2, 3)] * 39 + [(11, 12, 13)] * 38))
+        # The final substream's previous-check byte is only visible
+        # after reading past the Block containing the major sync.
+        chained = fourth(THREE, 0, check=1)
         for name, blocks in (('unfinished programme', [(0, first[:-100], 0), (51, head, 0)]),
-                             ('split restart', [(0, first, 0), (51, head[:100], 0), (52, head[100:], 0)])):
+                             ('previous check', [(0, first, 0), (51, chained[:100], 0), (52, chained[100:], 0)]),
+                             ('incomplete restart', [(0, first, 0), (51, head[:100], 0), (52, head[100:-1], 0)]),
+                             ('gap inside restart', [(0, first, 0), (51, head[:100], 0), (92, head[100:], 0)]),
+                             ('reversed timestamp', [(0, first, 0), (51, head[:100], 0), (42, head[100:], 0)])):
             with self.subTest(case=name):
                 for segment in ('0', '1'):
                     self.check_tool(matroska(*blocks), [*command, segment], None)

@@ -30,10 +30,11 @@ def impulse(role, units=24):
     return data + b''.join(minor(i, silence) for i in range(2, units))
 
 
-def speaker_sweep(*, rate=0):
+def speaker_sweep(*, rate=0, start=None):
     """One AU on each 7.1.4 role, then a simultaneous signed mix."""
     size = 40 << rate
-    start = 65520 if rate else 0
+    if start is None:
+        start = 65520 if rate else 0
     names = LAYOUTS['7.1.4'].split()
     roles = ['LFE'] + [name for name in reversed(names) if name != 'LFE']
     payload = dynamic_payload(roles, has_lfe=True, snap=True)

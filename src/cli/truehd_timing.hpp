@@ -203,12 +203,11 @@ struct TruehdSegment {
         return false;
     }
 
-    // A fresh probe requires a complete major sync and matching restart
-    // clocks across every substream in the first AU of the Block.
-    bool begin(std::span<const std::uint8_t> bytes, std::int64_t pos, std::int64_t stamp,
-               bool first, unsigned rate) {
+    // A fresh probe checks the complete first AU, including the restart
+    // clocks in each substream, before accepting a programme boundary.
+    bool begin(const auto& read_restart, std::int64_t pos, std::int64_t stamp, bool first, unsigned rate) {
         ooa::TruehdProbe probe;
-        const auto head = probe.push(bytes);
+        const auto head = read_restart(probe);
         if (head.status != ooa::TruehdStatus::unit_ready || probe.presentations().sample_rate != rate ||
             (!first && (head.unit.output_sample ||
                 std::ranges::any_of(head.unit.restart, [](const auto& r) { return r.previous_check != 0; }))))
@@ -252,28 +251,28 @@ struct Playback {
             audible_end = audio_clock.output_frame(rescale(duration, media, pcm, Round::up));
     }
 
-    // aligned: no TrueHD AU from earlier Blocks continues into this one.
-    bool check_block_clock(std::span<const std::uint8_t> bytes, std::int64_t pos,
-                           std::int64_t pts, Base clock, bool aligned) {
-        // A Block timestamp applies to the first lace. Two quantized
-        // timestamps can differ by one tick from the coded sample interval.
-        const bool first = anchor_pts == INT64_MIN;
-        bool gap = false;
-        if (!first) {
-            const auto elapsed = saturating_sub(pts, anchor_pts);
-            const auto samples = position - anchor_sample;
-            const auto pcm = audio_clock.pcm;
-            gap = compare_samples(saturating_sub(elapsed, 1), clock, samples, pcm) > 0;
-            if ((gap && (!segment || segment->possible_wrap(elapsed, samples, clock, audio_clock))) ||
-                compare_samples(saturating_add(elapsed, 1), clock, samples, pcm) < 0)
-                throw ooa::container::ReadError({ooa::container::Status::invalid_data, static_cast<std::uint64_t>(pos),
-                                                 "discontinuous Matroska " + audio_clock.codec + " timeline"});
-        }
-        if (segment && gap && !aligned)
+    // A Block timestamp applies to the first lace. Two quantized
+    // timestamps can differ by one tick from the coded sample interval.
+    bool block_gap(std::int64_t pos, std::int64_t elapsed, std::int64_t samples,
+                   Base clock, bool aligned) const {
+        const auto pcm = audio_clock.pcm;
+        const bool gap = compare_samples(saturating_sub(elapsed, 1), clock, samples, pcm) > 0;
+        if ((gap && (!segment || segment->possible_wrap(elapsed, samples, clock, audio_clock))) ||
+            compare_samples(saturating_add(elapsed, 1), clock, samples, pcm) < 0)
+            throw ooa::container::ReadError({ooa::container::Status::invalid_data, static_cast<std::uint64_t>(pos),
+                                             "discontinuous Matroska " + audio_clock.codec + " timeline"});
+        if (gap && !aligned)
             throw ooa::container::ReadError({ooa::container::Status::invalid_data, static_cast<std::uint64_t>(pos),
                                              "TrueHD AU continues across a programme boundary"});
+        return gap;
+    }
+
+    bool check_block_clock(std::int64_t pos, std::int64_t pts, Base clock, bool aligned, const auto& read_restart) {
+        const bool first = anchor_pts == INT64_MIN;
+        const bool gap = !first && block_gap(pos, saturating_sub(pts, anchor_pts), position - anchor_sample,
+                                            clock, aligned);
         if (segment && (first || gap) &&
-            !segment->begin(bytes, pos, pts, first, static_cast<unsigned>(audio_clock.pcm.den)))
+            !segment->begin(read_restart, pos, pts, first, static_cast<unsigned>(audio_clock.pcm.den)))
             return false;
         // Explicit segments run on their own coded clock. Check neighboring
         // Blocks for jumps, retaining the track-wide anchor for ordinary reads.

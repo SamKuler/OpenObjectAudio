@@ -54,7 +54,7 @@ Matroska 和 Dolby 的 ISO BMFF 说明都要求每个 frame 或 sample 恰为一
 
 普通 MP4 在没有纯续片时沿用累计时钟，末样本可按媒体时长缩短。以 10 kHz 时钟、48 kHz 音频为例，首个 AU 占 9 个刻度，第二个 AU 的前缀占 7 个刻度。若下一样本只装第二个 AU 的余下字节，须再占 1 个刻度，使第二组达到 8 个刻度。若下一样本还含第三个 AU 的起点，普通 MP4 可以沿用刻度 16 作为该起点。分片 MP4 和宿主分段供给还校验每组时长，第二组单独占 7 个刻度时会报错。
 
-读取器跨包核对 major sync 采样率，向解码器交付完整 AU。随机读取和编辑重放的保存点均落在 AU 边界。轨道或节目结束时仍有残缺 AU 会触发错误。用 `--segment` 分段时，新节目的首个 AU 须完整位于一个 Block 内，可跨该块的多个 lace。
+读取器跨包核对 major sync 采样率，向解码器交付完整 AU。随机读取和编辑重放的保存点均落在 AU 边界。轨道或节目结束时仍有残缺 AU 会触发错误。用 `--segment` 分段时，新节目的首个 AU 从 Block 的音频载荷开头起算，可跨多个 lace 和后续 Block。读取器先按相邻 Block 的时钟核对续片，取得完整的首个 AU 并校验所有子流的重启信息后确认边界。
 
 `ooa inspect` 读取 MKV 或 MP4 时，`input.time_base` 给出每刻度的秒数（分子、分母）。每个 `frame` 行记录 AU 首字节所在的包。`packet` 是从零起算的音轨包号，选择节目后仍沿用全轨编号。`packet_position` 是包在文件中的位置（MKV 为 Block 位置），`packet_offset` 是 AU 在解封装包内的字节偏移，`packet_pts` 是按上述时基表示的包时间戳。同一 Block 的各 lace 共用 Block 位置。缺少时长信息时，后续 lace 的时间戳为 `null`。
 
@@ -180,6 +180,8 @@ ooa truehd seek --stream 0 --segment all --target 5.1 --ranges ranges.tsv joined
 JSON 的 `segments` 按段号列出起始输出帧 `first`、有效长度 `frames` 和原始起点 `segment_pts`。整段裁空时长度为零。各段共用 `time_base`。顶层 `frames` 为总有效长度，`checkpoints` 为单段快照峰值，`bytes_read` 只计查询阶段的读取量。`--binaural-96k` 另报告全轨有效源帧合计、源率和滤波延迟。
 
 [跨段测试](../../tests/truehd_seek_container.py)覆盖六档兼容采样率、两种 96 kHz 外层时钟、跨 lace 的起始 AU、整段裁剪、同宽异序的槽位以及倒序和重复读取。三段 96 kHz 自写向量的扬声器输出分别有 300、0、312 帧，双耳输出分别有 150、0、156 帧。
+
+[头姿测试](../../tests/truehd_seek_binaural.py)把两个 96 kHz 节目的首个 AU 分别拆到两个和三个 Block 中，首段的长度字段也跨越了 Block 边界。两段都逐路激励 7.1.4，首段保留源区间 `[3,1667)`，次段保留 `[7,1680)`，双耳输出分别为 832 和 836 帧。参考值从编码前的 12 列信号开始，用[离线卷积](../../tests/fixtures/mix_resample.py)取偶数采样点，给场景接口一次送入完整声道床和同一条头姿轨迹，再按节目裁剪。跨段、倒序与重复读取的 PCM 均与参考值逐字节一致。两条路径共用 liboar。
 
 ## 宿主分段供给
 

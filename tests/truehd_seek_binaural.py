@@ -93,29 +93,66 @@ class BinauralSeekTests(SeekCase):
         planes = tuple(array.array('f', ch) for ch in zip(*rows))
         self.check_head_motion_scene(sweep, planes, '--binaural-96k')
 
-    def check_head_motion_scene(self, sweep, planes, *rate_options):
+    def motion_scene(self, planes):
         count = len(planes[0])
-        poses = [(f, turn(1.2 * math.sin(f / 97), 0.5 * math.sin(f / 151))) for f in range(0, count + 400, 96)]
         with self.library.renderer('7.1.4', sample_rate=48000) as bed:
             speakers = bed.speakers
         ids = tuple(range(1, len(speakers) + 1))
         element = ooa.scene.Element(1, 'direct_speakers', ids, speakers)
-        scene = ooa.scene.SceneFrame(0, 48000, 0, count, (None, None), ids, planes, (element,))
+        return ooa.scene.SceneFrame(0, 48000, 0, count, (None, None), ids, planes, (element,))
+
+    def motion_reference(self, scene, poses, name):
+        with self.library.renderer('binaural', sample_rate=48000, binaural_filters=name) as renderer:
+            for f, pose in poses:
+                renderer.add_head_pose(f, pose)
+            block = renderer.process(scene)
+            tail = renderer.drain()
+            return b''.join(EARS.pack(*row) for row in zip(
+                *((a + b)[255:255 + scene.sample_count] for a, b in zip(block.planes, tail.planes))))
+
+    def check_head_motion_scene(self, sweep, planes, *rate_options):
+        scene = self.motion_scene(planes)
+        count = scene.sample_count
+        poses = [(f, turn(1.2 * math.sin(f / 97), 0.5 * math.sin(f / 151))) for f in range(0, count + 400, 96)]
         with tempfile.TemporaryDirectory() as tmp:
             path = self.poses_file(tmp, poses)
             for name in FILTERS:
                 with self.subTest(filters=name, rate_options=rate_options):
-                    with self.library.renderer('binaural', sample_rate=48000, binaural_filters=name) as renderer:
-                        for f, pose in poses:
-                            renderer.add_head_pose(f, pose)
-                        block = renderer.process(scene)
-                        tail = renderer.drain()
-                        expected = b''.join(EARS.pack(*row) for row in zip(
-                            *((a + b)[255:255 + count] for a, b in zip(block.planes, tail.planes))))
+                    expected = self.motion_reference(scene, poses, name)
                     options = ('--target', 'binaural', '--filters', name, '--head-poses', path, *rate_options)
                     self.assertEqual(self.render(sweep, *options[1:]), expected)
                     self.check_ranges(sweep, expected, 2, [(0, count), (517, 300), (40, 1), (839, 1)],
                                       *options, '--interval', '200')
+
+    def test_split_programme_head_pose_clock(self):
+        if self.library is None:
+            self.skipTest('scene API reference needs --library')
+        from cli_tests import matroska_tracks, mkv_audio
+        from fixtures.mix_resample import resample
+        from truehd_containers import audible
+
+        # The first restart splits inside its length field, the second
+        # across three Blocks. The programmes share the same authored
+        # speaker feeds, with distinct restart clocks and cuts.
+        first, high = speaker_sweep(rate=1)
+        second, _ = speaker_sweep(rate=1, start=0)
+        track = mkv_audio(b'A_TRUEHD', channels=8, rate=96000, codec_delay_ns=31_250)
+        data = matroska_tracks([track], [(1, 0, first[:1], 0), (1, 1, first[1:], 135_417),
+            (1, 57, [second[:3], second[3:61]], -72_917, 'xiph', None),
+            (1, 58, second[61:112], 0), (1, 58, second[112:], 0)])
+        poses = [(0, turn(-.75)), (300, turn(.9, .2)), (700, turn(-.6))]
+        rows = resample(zip(*high), 96000, 48000)
+        scene = self.motion_scene(tuple(array.array('f', ch) for ch in zip(*rows)))
+        pcm = self.motion_reference(scene, poses, 'oar-ambient')
+        # Source ranges [3,1667) and [7,1680) keep each programme's
+        # even instants, after rendering the complete unedited scene.
+        expected = audible(pcm, [(2, 834), (4, 840)], EARS.size)
+        cuts = [(831, 3), (1667, 1), (832, 271), (0, 1668), (831, 3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            stats = self.check_ranges(data, expected, 2, cuts, '--segment', 'all', '--target', 'binaural',
+                                      '--binaural-96k', '--head-poses', self.poses_file(tmp, poses),
+                                      '--interval', '80', '--max-checkpoints', '4')
+        self.assertEqual([s['frames'] for s in stats['segments']], [832, 836])
 
     def test_binaural_96k_clocks_and_tail(self):
         from truehd_native_rate import motion96

@@ -467,6 +467,19 @@ class TruehdCliTests(RenderCase):
         self.check_wave(rows, 6, pcm[48*stride:304*stride] + pcm[400*stride:])
         self.invoke('decode', mkv, '--segment', '2', '--scene', '--overwrite', error=True)
 
+    def test_split_programme_packet_coordinates(self):
+        _, second = segmented_track(self.units)
+        # The restart length spans two Blocks. The initial AU and the
+        # next one begin in packets 1 and 3 of the full track.
+        data = matroska((0, self.raw, 0), (51, second[:1], 0), (52, second[1:8], 0), (52, second[8:], 0))
+        rows = self.invoke('inspect', self.source('split.mkv', data), '--segment', '1')
+        first, following = [row for row in rows if row['type'] == 'frame'][:2]
+        size = len(access_units(second)[0])
+        self.assertEqual((rows[0]['segment_pts'], first['packet_pts'], first['packet'], first['packet_offset']),
+                         (176, 176, 1, 0))
+        self.assertEqual((following['packet_pts'], following['packet'], following['packet_offset'],
+                          following['source_byte_offset']), (177, 3, size - 8, size))
+
     def test_leading_empty_edit(self):
         # Media sample 72 follows 109 frames of silence on the 44.1 kHz movie clock.
         movie = self.source('delayed.mp4', mp4((self.units, 90000, None, 350), movie_clock=44100,
