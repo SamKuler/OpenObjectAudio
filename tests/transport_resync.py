@@ -117,13 +117,14 @@ class Resync(unittest.TestCase):
         self.check(prefix + wire + tail, unit(sync, 'fefe', 0, len(prefix)), unit(predicted, 'fefe'),
                    tail=dict(type='trailing_discard', discarded_bytes=len(tail)))
 
-    def pipe_relock(self, sync, initial, lost, *, initial_au=None):
+    def pipe_relock(self, sync, initial, lost, *, initial_au=None, follow=None):
         if initial_au is None:
             initial_au = sync
         recovered = reference([sync], 2048, 8, 4, True)[0]
+        continuation = reference([follow], 8192, 2, 8, True)[0] if follow else b''
         offset = len(initial + lost)
         clock = self.root / 'live.clock'
-        clock.write_text(f'71 192000 2 {(offset + len(recovered)) // 4}\n', encoding='ascii')
+        clock.write_text(f'71 192000 2 {(offset + len(recovered + continuation)) // 4}\n', encoding='ascii')
         for options in (('--resync',), ('--clock', clock)):
             with self.subTest(mode=options[0]):
                 dst = self.root / 'live.dts'
@@ -142,6 +143,17 @@ class Resync(unittest.TestCase):
                     if options[0] == '--clock':
                         self.assertEqual(row['capture_first_carrier_frame'], 71 + offset // 4)
                         self.assertEqual(row['missing_carrier_frames'], 0)
+                    if follow:
+                        proc.stdin.write(continuation)
+                        proc.stdin.flush()
+                        self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'prediction blocked')
+                        row = json.loads(proc.stdout.readline())
+                        self.assertEqual((row['segment_index'], row['first_carrier_frame']), (1, 4096))
+                        self.assertEqual((row['bursts_per_au'], row['delay_factor']), (2, 8))
+                        self.assertEqual((row['byte_offset'], row['discarded_bytes']), (offset + len(recovered), 0))
+                        if options[0] == '--clock':
+                            self.assertEqual(row['capture_first_carrier_frame'], 71 + offset // 4 + 4096)
+                        self.assertEqual(dst.read_bytes(), initial_au + sync + follow)
                     self.assertEqual(proc.communicate(timeout=5)[0], b'')
                     self.assertEqual(proc.returncode, 0)
                 dst.unlink()
@@ -224,6 +236,29 @@ class Resync(unittest.TestCase):
         self.assertEqual(crc_hqx(whole[56:68], 0xffff), 0)
         self.check_protected_prefix([whole], [52, 67])
         self.check_protected_prefix([lead, rest], [27])
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_missing_prefetch(self):
+        sync, prediction = pair()
+        steady, = track(self.root / 'objects-192000-long-pbr.dtsuhd').samples
+        lead, tail = track(self.root / 'objects-192000-long-lead.dtsuhd').samples
+        # The protected XLL frame length exceeds the logical audio by
+        # four bytes. This fixture uses a 16-bit field at bit 49.
+        longer = bytearray(steady)
+        field = int.from_bytes(steady[58:61], 'big') + (4 << 7)
+        longer[58:61] = field.to_bytes(3, 'big')
+        longer[66:68] = pack('>H', crc_hqx(longer[56:66], 0xffff))
+        for fefe in (False, True):
+            with self.subTest(fefe=fefe):
+                # The same tail is exactly on time after eight prefetched
+                # bytes. A full preceding frame leaves no such credit.
+                complete = reference([lead, tail], 32768, 2, 2, fefe)[0]
+                self.assertEqual(self.receive(complete, strict=True)[0], lead + tail)
+                initial = reference([steady], 32768, 2, 2, fefe)[0]
+                self.pipe_relock(sync, initial, complete[len(initial):len(initial) + 64],
+                                 initial_au=steady, follow=prediction)
+                bad = reference([longer], 32768, 2, 2, fefe)[0]
+                self.pipe_relock(sync, initial, bad[:96], initial_au=steady, follow=prediction)
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_on_impossible_extent(self):

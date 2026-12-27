@@ -28,6 +28,7 @@ struct UhdExtent {
     // Physical PBR bytes can complete a previous XLL header before the
     // first new SYNCXLL signalled by this directory.
     std::size_t pbr_start{}, pbr_sync{}, xll_required{};
+    unsigned pbr_due{}, pbr_capacity{}, pbr_delay{};
     bool valid_metadata(std::span<const std::uint8_t> bytes) noexcept;
     std::size_t verified_prefix() const noexcept {
         if (!checked) return 0;

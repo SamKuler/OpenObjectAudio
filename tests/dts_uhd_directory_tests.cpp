@@ -2,6 +2,7 @@
 #include <ooa/dts_uhd_directory.hpp>
 #include <ooa/dts_uhd_probe.hpp>
 
+#include "../src/dts/uhd_framer.hpp"
 #include "dts_uhd_directory_fixture.hpp"
 #include "fixtures/dts_uhd_pbr.hpp"
 #include <algorithm>
@@ -337,13 +338,18 @@ void pbr_bounds() {
     const auto full = probe.probe_frame(current);
     CHECK(full.status == Status::frame_ready && full.frame.pbr->buffered_bytes == 131072);
     CHECK(full.frame.pbr->payload_bytes == now + 131072);
+    CHECK(ooa::dts::UhdFramer{}.inspect_extent(current).error.empty());
+    CHECK(ooa::dts::UhdFramer{}.inspect_extent(pbr::packet(0, Pbr{repeated(131072), 0, 1})).error.empty());
     const auto reject = [](Pbr data, std::string_view reason) {
         const auto bytes = pbr::packet(0, std::move(data));
         const auto parsed = DtsUhdDirectoryProbe{}.probe_frame(bytes, true);
         CHECK(parsed.status == Status::error && parsed.error == reason);
     };
-    reject({repeated(now + 131076), 0}, "dts_uhd_pbr_capacity");
-    reject({repeated(131076), 0, 1}, "dts_uhd_pbr_capacity");
+    for (unsigned delay : {0u, 1u}) {
+        Pbr over{repeated((delay ? 0 : now) + 131076), 0, delay};
+        CHECK(ooa::dts::UhdFramer{}.inspect_extent(pbr::packet(0, over)).error == "dts_uhd_pbr_capacity");
+        reject(std::move(over), "dts_uhd_pbr_capacity");
+    }
     reject({source, 0, 0, 64}, "unsupported_dts_uhd_pbr_capacity");
     reject({source, now}, "invalid_dts_uhd_pbr_offset");
     reject({repeated(now - 4), 0}, "truncated_dts_uhd_pbr_audio");
@@ -361,6 +367,94 @@ void pbr_bounds() {
     CHECK(probe.probe_frame(pbr::packet(1, Pbr{rest, 100})).error == "invalid_dts_uhd_pbr_offset");
     CHECK(!probe.waiting_for_xll());
     CHECK(probe.probe_frame(pbr::packet(1, Pbr{rest})).status == Status::error);
+}
+
+void pbr_due_time() {
+    // Two presentations share the frame's audio directory. The logical
+    // size counts the header and channel set once, plus a null chunk.
+    const auto xll = pbr::audio(2);
+    const auto packet = [&](bool sync, Pbr data) {
+        return frame(sync, {}, {{2, 0x40, Bytes(xll.begin(), xll.begin() + 16), sync},
+                                {3, 0x41, Bytes(xll.begin() + 16, xll.end()), sync},
+                                {7, 0, {}, sync}}, false, 512, 2, 0,
+                     {Presentation{}, Presentation{true, 1}}, false, false, std::move(data));
+    };
+    ooa::dts::UhdFramer reader;
+    const auto accept = [&](const Bytes& bytes) {
+        const auto extent = reader.inspect_extent(bytes);
+        CHECK(extent.error.empty() && extent.frame_bytes == bytes.size());
+        const auto result = reader.probe(bytes, true);
+        CHECK(result.error.empty() && result.consumed_bytes == bytes.size());
+    };
+    // Eight bytes preceding the first sync are discarded on acquisition.
+    Bytes lead(8);
+    lead.insert(lead.end(), xll.begin(), xll.begin() + 8);
+    const auto first = packet(true, {lead, 8, 2});
+    accept(first);
+    accept(packet(false, {Bytes(xll.begin() + 8, xll.begin() + 512)}));
+    CHECK(reader.finish() == "truncated_dts_uhd_initial_delay");
+    const auto short_tail = packet(false, {Bytes(xll.begin() + 512, xll.end() - 4)});
+    CHECK(reader.inspect_extent(short_tail).error == "truncated_dts_uhd_pbr_audio");
+    // Looking at the incomplete candidate must leave the exact fill usable.
+    accept(packet(false, {Bytes(xll.begin() + 512, xll.end())}));
+    CHECK(reader.finish().empty());
+    // The advertised two-frame delay is for a fresh acquisition. The
+    // continuous reader already owes a whole frame on this sync AU.
+    CHECK(reader.inspect_extent(first).error == "truncated_dts_uhd_pbr_audio");
+    CHECK(ooa::dts::UhdFramer{}.inspect_extent(first).error.empty());
+    accept(packet(true, {xll, 0}));
+}
+
+void pbr_oldest_header() {
+    auto [common, set] = dts_uhd_fixture::xll(512);
+    const auto current = pbr::audio(0);
+    auto [future, long_set] = dts_uhd_fixture::xll(4096);
+    future.insert(future.end(), long_set.begin(), long_set.end());
+    const auto packet = [&](Pbr data, unsigned size) {
+        std::vector<Audio> chunks{{7, 0, {}}};
+        if (size) {
+            chunks.push_back({2, 0x40, common});
+            chunks.push_back({3, 0x41, Bytes(size - common.size())});
+        }
+        return frame(true, {}, chunks, false, 512, 2, 0, {Presentation{}}, false, false, std::move(data));
+    };
+    const auto examine = [](ooa::dts::UhdFramer reader, const Bytes& data, std::string_view expected) {
+        auto extent = reader.inspect_extent(std::span(data).first(64));
+        auto error = extent.error;
+        for (std::size_t n = 1; error.empty() && n <= data.size(); ++n) {
+            error = reader.check_pbr_header(extent, std::span(data).first(n));
+            if (!error.empty()) CHECK(n <= 64);
+        }
+        CHECK(error == expected);
+        const auto full = reader.probe(data, true);
+        CHECK(full.error == expected);
+        if (expected.empty()) CHECK(full.consumed_bytes == data.size());
+    };
+    const auto size = static_cast<unsigned>(common.size() + set.size());
+    const auto mismatch = "invalid_dts_uhd_xll_extent";
+    for (const unsigned held : {0u, 4u, 8u, 16u, 512u, size}) {
+        // The marker points at the 4096-tick frame when the 512-tick
+        // frame already started in the previous AU.
+        ooa::dts::UhdFramer reader;
+        if (held) {
+            Bytes lead = current;
+            lead.insert(lead.end(), current.begin(), current.begin() + held);
+            CHECK(reader.probe(packet({lead, 0}, size), true).error.empty());
+        }
+        Bytes body(current.begin() + held, current.end());
+        body.insert(body.end(), future.begin(), future.end());
+        const Pbr payload{body, held ? size - held : 0, held ? 1u : 0u};
+        examine(reader, packet(payload, size), {});
+        examine(reader, packet(payload, size - 4), mismatch);
+        examine(reader, packet(payload, size + 4), mismatch);
+    }
+    examine({}, packet({current, 0}, 0), "truncated_dts_uhd_pbr_audio");
+    examine({}, packet({current, 0, 1}, 0), {});
+    examine({}, packet({current, 0, 1}, size - 4), {});
+    ooa::dts::UhdFramer active;
+    CHECK(active.probe(packet({current, 0}, size), true).error.empty());
+    examine(active, packet({current}, size), "invalid_dts_uhd_pbr_offset");
+    examine({}, packet({current}, size), {}); // Waiting for the first marker.
 }
 
 void maximum_fields() {
@@ -391,6 +485,8 @@ int main() try {
     buffered_sync_search();
     buffered_payloads();
     pbr_bounds();
+    pbr_due_time();
+    pbr_oldest_header();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
