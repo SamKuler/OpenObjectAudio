@@ -28,7 +28,7 @@ struct Format {
     unsigned streams() const { return mono + stereo; } // Spectral payloads only.
     unsigned full_band_channels() const { return mono + 2 * stereo; }
     unsigned channels() const { return lfe + full_band_channels(); }
-    bool compatible_grouping(const Format& previous, std::span<const SpeakerRole> source) const;
+    bool compatible_grouping(const Format& previous, LayoutHint hint) const;
 };
 
 struct Packet {

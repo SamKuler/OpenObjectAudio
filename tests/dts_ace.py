@@ -296,12 +296,14 @@ def inspect(tool, data, *, reject=False, source_order=None):
 
 
 def decode(tool, data, *, preroll=0, reject=False, prediction=None, refinement=None, partition=None,
-           source_order=None, lts=None, masking=None, trace=None):
+           source_order=None, lts=None, masking=None, trace=None, calibration=False):
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'in.dtsx'
         target = Path(folder) / 'out.f32le'
         source.write_bytes(data)
         command = [tool, 'decode', 'dts-ace', source, target]
+        if calibration:
+            command.append('--ace-calibration')
         if trace is not None:
             command.extend(['--ace-trace', trace])
         if masking:
@@ -1167,6 +1169,30 @@ def check_reference_order(tool):
         if tail['ace_source_order'] != order or tail['frames'] != N:
             raise AssertionError(tail)
 
+        # The strongest grouping occurs only in the middle. Its first
+        # pair determines which split mono slot belongs to the centre.
+        units = regrouped(4, sync=True)
+        source.write_bytes(b''.join(units[2:] + units[2:4]))
+        split = [pairs[2][0], pairs[0][1], expected(False, 2)[0]]
+        fixed = [a + b + a for a, b in zip(split, planes)]
+        write_wave(wave, 48000, fixed, extensible=True, mask=0xc001)
+        report = run('verified', '--fixed-slots')
+        if report['ace_source_order'] != order or report['stereo_stream_counts'] != [3, 4]:
+            raise AssertionError(report)
+        write_wave(wave, 48000, fixed[:2], extensible=True, mask=0x4001)
+        partial = run('ambiguous', '--fixed-slots')
+        if partial['ace_source_hints'] != 'LFE,FC,_,_,TFL,TFR,_,_,FL,FR':
+            raise AssertionError(partial)
+        write_wave(wave, 48000, [fixed[2]], extensible=True, mask=0x8000)
+        combined = run('verified', '--fixed-slots', '--ace-source-order', partial['ace_source_hints'])
+        if combined['ace_source_order'] != order:
+            raise AssertionError(combined)
+        write_wave(wave, 48000, [p[:-1] for p in fixed], extensible=True, mask=0xc001)
+        run('unmatched', '--fixed-slots', '--reference-start', '1')
+        # The middle segment puts FL in a different pair than both ends.
+        write_wave(wave, 48000, [split[0] + pairs[0][0] + split[0]], extensible=True, mask=1)
+        run('unmatched', '--fixed-slots')
+
         # One pair is split into two mono streams in reverse order, with
         # the centre in between. The unreferenced left is fixed by exclusion.
         source.write_bytes(split_pair(3, False) + split_pair(3, True))
@@ -1301,28 +1327,34 @@ def regrouped(pairs, *, sync=False):
     return (*original, *single, *original)
 
 
-def check_regrouping(tool):
+def regrouped_reference(pairs):
+    """Analytic full-band PCM in the fixed slot order, excluding LFE."""
     # Each stream set starts with absolute pulses. The following AU uses
     # the preceding lognorms, then the set ends with its own IMDCT tail.
     first = 2 ** (8.85546875 + 9)
     second = 2 ** (8.85546875 + 614 * 9 / 1024)
     mono = [reference([(7, -first), (2, second)]), *expected(False, 2),
             reference([(1, first), (6, -second)])]
+    stereo = [ch for i in range(pairs) for ch in expected(True, 2, i)]
+    if pairs == 1:
+        full, split = stereo, mono[::2]
+    else:
+        full, split = [*expected(False, 2), *stereo], mono + stereo[:-2]
+    return [a + b + a for a, b in zip(full, split)]
+
+
+def check_regrouping(tool):
     for pairs, source in [(1, 'FL,FR'), (2, 'LFE,FC,Ls,Rs,FL,FR'), (3, 'LFE,FC,Lss,Rss,Lsr,Rsr,FL,FR'),
                           (4, 'LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR')]:
         data = b''.join(regrouped(pairs))
-        stereo = [ch for i in range(pairs) for ch in expected(True, 2, i)]
-        if pairs == 1:
-            full, split = stereo, mono[::2]
-        else:
-            full, split = [*expected(False, 2), *stereo], mono + stereo[:-2]
+        signals = regrouped_reference(pairs)
         info, pcm = decode(tool, data, source_order=source)
         order = source.split(',')
         if info['coded_speakers'] != order or info['frames'] != 6 * N:
             raise AssertionError(info)
         for i, name in enumerate(order if pairs == 1 else order[1:]):
             index = info['speakers'].index(name)
-            compare(pcm[index::len(order)], full[i] + split[i] + full[i], name)
+            compare(pcm[index::len(order)], signals[i], name)
         checked = b''.join(regrouped(pairs, sync=True))
         if decode(tool, checked, source_order=source)[1] != pcm:
             raise AssertionError('stream set restart depends on the FTOC sync flag')
@@ -1342,6 +1374,13 @@ def check_regrouping(tool):
     for order in (None, '_,_,Ls,_,_,_'):
         inspect(tool, data, source_order=order, reject=True)
         decode(tool, data, source_order=order, reject=True)
+    isolated = regrouped(2, sync=True)
+    coded = [decode(tool, b''.join(isolated[i:i + 2]))[1] for i in (0, 2, 4)]
+    for order in (None, '_,_,Ls,_,_,_', 'LFE,FC,Ls,Rs,FL,FR'):
+        slots, raw = decode(tool, data, source_order=order, calibration=True)
+        if (slots['binding'] != 'calibration' or slots['speakers'] is not None
+                or slots['stereo_stream_counts'] != [1, 2] or raw != coded[0] + coded[1] + coded[2]):
+            raise AssertionError(slots)
     # The mono slots can be in right-left order in isolation. Combining
     # them would reverse a stereo pair. ID 0 cannot change groups in place.
     reversed_pair = split_pair(1, False, set_code='10') + units[4]
@@ -1352,6 +1391,9 @@ def check_regrouping(tool):
     raised = bytes([1, 0]) + pack('01111' + f'{0xc000f:032b}' + '00')
     split = split_pair(3, False, set_code='10', metadata=raised)
     decode(tool, surround(4, False) + split, source_order='LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR', reject=True)
+    decode(tool, reversed_pair, source_order='LFE,FC,Rs,Ls,FL,FR', calibration=True, reject=True)
+    decode(tool, units[0] + split_pair(1, False), calibration=True, reject=True)
+    decode(tool, surround(4, False) + split, calibration=True, reject=True)
 
 
 def check_trace(tool):

@@ -187,15 +187,15 @@ public:
         return {track, movie_clock_, track.entries.front().sample_rate, frames};
     }
 
-    auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format, std::span<const SpeakerRole> source = {}) {
+    auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format, dts::ace::LayoutHint hint) {
         // One complete AU per sample. A short sample cannot borrow bytes
         // from its neighbour, even when the file stores them back to back.
         const auto* sample = uhd_sample();
         const auto frame = parse([&](Bytes b, bool end) {
             return probe.probe_frame(b, end || sample != nullptr);
         }).frame;
-        const auto mask = sample ? uhd_track_->entries.front().channel_mask : 0u;
-        auto packet = dts::ace::parse_packet(frame, view().first(frame.frame_bytes), format, {mask, source});
+        if (sample) hint.channel_mask = uhd_track_->entries.front().channel_mask;
+        auto packet = dts::ace::parse_packet(frame, view().first(frame.frame_bytes), format, hint);
         if (sample) {
             const auto& config = uhd_track_->entries.front();
             if (frame.frame_bytes != sample->size || frame.sync_frame != sample->sync ||
@@ -2258,9 +2258,10 @@ void earcons(const char* path, std::optional<unsigned> stream, std::FILE* output
 #ifdef OOA_HAVE_DTS_ACE
 constexpr std::string_view ace_refinements[]{"per-band", "per-bin", "per-bin-tail"};
 constexpr std::string_view ace_partitions[]{"joint", "component", "centered", "slot"};
+using AcePairCounts = std::bitset<5>; // Zero to four stereo streams within nine full-band slots.
 
 void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, const SpeakerLayout& layout,
-                      const dts::ace::ChannelOrder& order) {
+                      const dts::ace::ChannelOrder& order, AcePairCounts calibration = {}) {
     summary << R"(,"declared_speakers":[)";
     for (std::size_t i = 0; i < layout.size(); ++i)
         summary << (i ? ",\"" : "\"") << cli::stream_speaker_name(layout[i].role) << '"';
@@ -2268,8 +2269,8 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
     print_speaker_positions(summary, layout);
     const bool supplied = !order.source_for_output.empty();
     const bool complete = std::ranges::all_of(order.coded_roles, [](auto r) { return r.has_value(); });
-    summary << R"(,"binding":")" << (supplied ? "external" : complete ? "unique" : "partial")
-            << R"(","coded_speakers":[)";
+    const auto binding = calibration.any() ? "calibration" : supplied ? "external" : complete ? "unique" : "partial";
+    summary << R"(,"binding":")" << binding << R"(","coded_speakers":[)";
     for (std::size_t i = 0; i < order.coded_roles.size(); ++i) {
         if (i) summary << ',';
         if (const auto role = order.coded_roles[i]) summary << '"' << cli::stream_speaker_name(*role) << '"';
@@ -2282,7 +2283,16 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
         else summary << "null";
     }
     summary << R"(],"speakers":)";
-    if (complete) {
+    if (calibration.any()) {
+        summary << R"(null,"stereo_stream_counts":[)";
+        bool first = true;
+        for (unsigned i = 0; i < calibration.size(); ++i) {
+            if (!calibration[i]) continue;
+            summary << (first ? "" : ",") << i;
+            first = false;
+        }
+        summary << ']';
+    } else if (complete) {
         summary << '[';
         for (std::size_t i = 0; i < layout.size(); ++i)
             summary << (i ? ",\"" : "\"") << cli::stream_speaker_name(supplied ? layout[i].role : *order.coded_roles[i]) << '"';
@@ -2306,7 +2316,7 @@ void inspect_ace(Input& input, std::optional<std::string_view> source) try {
     dts::ace::Format previous;
     std::cout << std::setprecision(17);
     while (input.next()) {
-        const auto [frame, packet] = input.parse_ace(probe, previous, roles);
+        const auto [frame, packet] = input.parse_ace(probe, previous, {.source = roles});
         dts::ace::ChannelOrder order;
         if (frame.sync_frame) order = dts::ace::channel_order(packet, roles);
         std::cout << R"({"offset":)" << input.offset;
@@ -2372,7 +2382,7 @@ void print_ace_allocation(std::ostream& row, const dts::ace::Stream& s, const dt
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll, bool movie_time,
                 dts::ace::DecodeOptions options, std::optional<std::string_view> source,
-                const char* trace_path, std::ostream& summary) try {
+                bool calibration, const char* trace_path, std::ostream& summary) try {
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(options);
     PcmExport sink{output, preroll.value_or(0)};
@@ -2405,6 +2415,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     dts::ace::Format format;
     SpeakerLayout layout;
     dts::ace::ChannelOrder order;
+    AcePairCounts pair_counts;
     std::vector<float> interleaved;
     const auto emit = [&](std::span<const dts::ace::Plane> block) {
         if (block.empty()) return;
@@ -2417,10 +2428,18 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
         sink.emit(interleaved, format.channels());
     };
     while (input.next()) {
-        const auto [frame, packet] = input.parse_ace(probe, format, roles);
+        const auto [frame, packet] = input.parse_ace(probe, format, {.source = roles, .calibration = calibration});
+        if (calibration) pair_counts.set(format.stereo);
         if (layout.empty()) {
             layout = packet.layout;
             order = dts::ace::channel_order(packet, roles);
+            if (calibration) {
+                // A later grouping can split the first AU's pairs. Preserve
+                // only the LFE and supplied hints, always in encoded order.
+                order.source_for_output.clear();
+                for (auto i = format.lfe; i < format.channels(); ++i)
+                    if (roles.empty() || roles[i] == SpeakerRole::custom) order.coded_roles[i].reset();
+            }
         }
         trace_sync = frame.sync_frame;
         try {
@@ -2468,7 +2487,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
             << R"(,"max_spare_bits":)" << stats.max_spare_bits
             << R"(,"over_budget_streams":)" << stats.over_budget_streams
             << R"(,"max_deficit_bits":)" << stats.max_deficit_bits;
-    print_ace_layout(summary, format, layout, order);
+    print_ace_layout(summary, format, layout, order, pair_counts);
     summary << "}\n";
 } catch (std::string_view error) {
     fail(input.offset, error);
@@ -2784,6 +2803,7 @@ constexpr const char* usage =
     "Use --ace-partition joint (default), component, centered or slot (experimental) for vector splits.\n"
     "Use --ace-source-order NAME,NAME,... with short or full speaker names and _ for unknown slots.\n"
     "Complete bindings export in declared order. Partial bindings keep coded order.\n"
+    "Use --ace-calibration to export unbound coded slots across stream-set regrouping for PCM matching.\n"
     "Use --ace-trace FILE to write per-stream allocation diagnostics to a new JSON Lines file.\n"
 #endif
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
@@ -2864,6 +2884,7 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<dts::ace::Refinement> refinement;
     std::optional<dts::ace::Partition> partition;
     std::optional<std::string_view> ace_source;
+    bool ace_calibration{};
     const char* ace_trace = nullptr;
 #else
     constexpr bool ace = false;
@@ -2922,7 +2943,7 @@ int ooa_streams_main(int argc, char** argv) {
                arg == "--lbr-source-order" || arg == "--lbr-contributors" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
                arg == "--ace-lts-flag" || arg == "--ace-masking" || arg == "--ace-source-order" ||
-               arg == "--ace-trace" || arg == "--chunk-frames" ||
+               arg == "--ace-trace" || arg == "--ace-calibration" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels" || arg == "--uhd-payload" || arg == "--resync" || arg == "--clock" ||
@@ -2947,6 +2968,12 @@ int ooa_streams_main(int argc, char** argv) {
     bool metadata_hex{};
     for (int next = first_option; next < argc;) {
         const int i = next++;
+#ifdef OOA_HAVE_DTS_ACE
+        if (ace && decoding && !ace_calibration && std::string_view(argv[i]) == "--ace-calibration") {
+            ace_calibration = true;
+            continue;
+        }
+#endif
         if (fd && format == "mpegh-fd" && !downmix_eq && std::string_view(argv[i]) == "--downmix-eq") {
             downmix_eq = true;
             continue;
@@ -3348,7 +3375,8 @@ int ooa_streams_main(int argc, char** argv) {
                 if (refinement) options.refinement = *refinement;
                 if (partition) options.partition = *partition;
                 if (masking) options.masking = *masking;
-                decode_ace(input, output, preroll, movie_time.value_or(false), options, ace_source, ace_trace, summary);
+                decode_ace(input, output, preroll, movie_time.value_or(false), options, ace_source,
+                           ace_calibration, ace_trace, summary);
             }
 #endif
 #ifdef OOA_HAVE_DTS_CORE

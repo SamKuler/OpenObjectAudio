@@ -382,6 +382,28 @@ class AceFileTests(unittest.TestCase):
         self.assertEqual(order[1], "LFE,FC,Ls,Rs,FL,FR")
         self.calibrate([left[-ace.N:]], 0x1, "--coded-stream", "0", "--timeline", "movie", ambiguous=True)
 
+    def test_calibration_across_regrouping(self):
+        units = ace.regrouped(4)
+        # Include both sides of each regrouping in a different movie order.
+        edits = ((3982, 260), (1981, 220), (6077, 67))
+        source = replace(track(units, 0x0180a03f), edits=edits)
+        movie, offsets = mp4(pcm_track(), source, movie_clock=48000, fragmented=True, fragment_size=4)
+        self.movie.write_bytes(movie)
+        signals = ace.regrouped_reference(4)
+        edited = [[v for start, count in edits for v in p[start:start + count]] for p in signals]
+        # FL, TFR and TBL in WAVE mask order. signals excludes the LFE.
+        order = self.calibrate([edited[i] for i in (7, 4, 1)], 0xc001,
+                               "--coded-stream", "1", "--timeline", "movie", "--fixed-slots")
+        self.assertEqual(order[1], "LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR")
+        opts = "--stream", "1", *order
+        self.inspect(self.movie, units, offsets[1], *opts, binding="external", roles=TEST_ORDER_514)
+        pcm, report = self.render(self.movie, *opts, target="5.1.4")
+        segment, = (r for r in report if r["type"] == "segment")
+        planes = {s["name"]: p for s, p in zip(segment["speakers"], wave_planes(self.wav))}
+        for role, signal in zip(TEST_ORDER_514[1:], edited):
+            ace.compare(planes[role], signal, role)
+        self.check_ranges(self.movie, pcm, [(546, 1), (250, 20), (0, 547), (250, 20)], *opts, target="5.1.4")
+
     def test_calibrated_order_across_cli_and_edits(self):
         # Calibrate both timelines. Rendering follows the edit list, including
         # the last drained sample, then seeks across the splice.

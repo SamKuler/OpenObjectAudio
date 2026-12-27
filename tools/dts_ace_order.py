@@ -5,6 +5,7 @@
 Each WAVE can cover a subset of declared speakers and a known sample range.
 For edited MP4 references, select --coded-stream N --timeline movie. Compare
 all supplied samples. Replay shared slots of all matching orders through the decoder.
+Use --fixed-slots for regrouped stream sets known to keep their flattened order.
 Use ace_source_roles with the host API, keeping null positions unknown.
 Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input errors.
 """
@@ -82,14 +83,20 @@ def assignments(info, peaks):
              if a and b and a['azimuth'] == -b['azimuth'] > 0 and a['elevation'] == b['elevation']]
     single = [(role,) for role in declared]
     known = info['coded_speakers']
-    slots = info.get('stream_order', [''] * len(known))
+    if info['binding'] == 'calibration':
+        # Each grouping ends in stereo pairs. With fixed slots, the
+        # longest paired suffix imposes all the other groups' constraints.
+        pair_start = len(known) - 2 * max(info['stereo_stream_counts'])
+    else:
+        slots = info.get('stream_order', [])
+        pair_start = next((i for i, slot in enumerate(slots) if slot.startswith('pair_')), len(known))
 
     def visit(order):
         i = len(order)
         if i == len(known):
             yield order
             return
-        groups = pairs if slots[i].startswith('pair_') else single
+        groups = pairs if i >= pair_start else single
         for group in groups:
             if all(role not in order and known[j] in (None, role) and (role not in peaks or j in peaks[role])
                    for j, role in enumerate(group, i)):
@@ -116,7 +123,8 @@ def calibrate(args, folder):
 
     coded = folder / 'coded.f32le'
     hints = ['--ace-source-order', args.ace_source_order] if args.ace_source_order is not None else []
-    info = decode(coded, *hints)
+    calibration = ['--ace-calibration'] if args.fixed_slots else []
+    info = decode(coded, *hints, *calibration)
     known = info['coded_speakers']
     # A supplied order may already resolve the mix. The decoder then writes
     # declared order, while the constraints still refer to coded slots.
@@ -138,6 +146,8 @@ def calibrate(args, folder):
                 windows.append(dict(start_sample=offset, frames=wave.frames, reference_order=roles))
     report = dict(frames=info['frames'], sample_rate=info['sample_rate'],
                   reference_order=windows[0]['reference_order'], atol=args.atol, decode_options=extra)
+    if args.fixed_slots:
+        report['stereo_stream_counts'] = info['stereo_stream_counts']
     if args.reference_start is not None or args.reference_window:
         report['reference_windows'] = windows
     if hints:
@@ -157,9 +167,13 @@ def calibrate(args, folder):
     names = ','.join(name or '_' for name in common)
     partial = None in common
     mapped = folder / 'mapped.f32le'
-    result = decode(mapped, '--ace-source-order', names)
+    # A complete assignment must pass normal playback checks at every
+    # regrouping. Only partial hints can still require unbound slots.
+    replay_options = calibration if partial else []
+    result = decode(mapped, '--ace-source-order', names, *replay_options)
     speakers = None if partial else info['declared_speakers']
-    if (result['binding'] != ('partial' if partial else 'external') or result['coded_speakers'] != common
+    binding = 'calibration' if replay_options else 'partial' if partial else 'external'
+    if (result['binding'] != binding or result['coded_speakers'] != common
             or result['speakers'] != speakers or result['frames'] != info['frames']
             or result['sample_rate'] != info['sample_rate']):
         raise ValueError('decoder did not confirm the assignment')
@@ -190,6 +204,8 @@ def main():
     parser.add_argument('--reference-window', nargs=3, action='append', default=[], metavar=('SAMPLE', 'ORDER', 'WAVE'),
                         help='additional reference at a decoded sample offset; use mask or a comma-separated order. Repeatable')
     parser.add_argument('--ace-source-order', help='known coded slots from an earlier calibration, _ for unknown')
+    parser.add_argument('--fixed-slots', action='store_true',
+                        help='assume each coded position keeps the same speaker when stream sets regroup')
     parser.add_argument('--atol', type=float, default=0, help='absolute error allowed per sample (default 0)')
     for name in DECODE_OPTIONS:
         parser.add_argument('--' + name, dest=name, metavar='VALUE', help='pass to both ACE decodes')

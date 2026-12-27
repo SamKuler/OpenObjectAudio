@@ -26,8 +26,8 @@ ooa streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 |---|---|
 | `declared_speakers`、`declared_positions` | 按掩码从低位到高位列出角色、方位角和仰角，左正右负，LFE 位置为空 |
 | `speakers` | PCM 交织顺序对应的完整角色列表。存在未绑定的流时为 `null` |
-| `binding`、`coded_speakers` | `unique` 为结构唯一，`partial` 为部分已知，`external` 为外部指定。列表按原始编码顺序记录角色，待确认的位置为 `null` |
-| `stream_order` | 角色未完全确定时，按低频、各单声道、各双声道流的先后顺序交付。每对内部保留编码索引 0、1。多对信号与具体扬声器对的绑定待独立测量 |
+| `binding`、`coded_speakers` | `unique` 为结构唯一，`partial` 为部分已知，`external` 为外部指定，`calibration` 为[校准用的未绑定槽位](#跨流集校准)。列表按原始编码顺序记录角色，待确认的位置为 `null` |
+| `stream_order` | `partial` 时按低频、各单声道、各双声道流的先后顺序交付。每对内部保留编码索引 0、1。多对信号与具体扬声器对的绑定待独立测量 |
 | `allocation_prediction` | 预测帧中位分配曲线参数的读取规则，整条流使用同一规则 |
 | `lts_flag` | [长时预测标志](#长时预测标志)中值 1 的含义。`reuse` 复用滤波器，`change` 读取新索引 |
 | `first_refinement` | [首轮精化](#首轮精化)的增量单位与未编码频带配额。默认 `per-band`，实验选项为 `per-bin`、`per-bin-tail` |
@@ -220,6 +220,23 @@ python3 tools/dts_ace_order.py ooa input.dtsx first.wav --reference-start 0 \
 参考取自剪辑后的 MP4 时，给校准工具和 `ooa streams decode dts-ace` 传入 `--timeline movie`。两者按影片时间轴处理重排、重复和空编辑。默认的 `coded` 按码流顺序读取。非零 `--preroll` 只用于编码时间轴。文件命令的 `--dts-ace-order` 和码流命令的 `--ace-source-order` 都接受长名与短名。
 
 工具读取 RIFF/RF64 的浮点 32 位或整数 16/24/32 位 PCM。WAVE 的侧、后声道分别对应 Lss/Rss、Lsr/Rsr。含 ±110° Ls/Rs 的参考可使用无掩码 WAVE 并显式指定顺序。传入编码参数、`--coded-stream` 或 `--preroll` 时，两次解码使用相同的设置。
+
+### 跨流集校准
+
+[流集切换](#流集切换)时，编码器可以把一对立体声拆成两条独立单声道。制作记录确认每个编码槽位始终对应同一声道时，可用 `--fixed-slots` 联合校准各组。下例按剪辑后的影片时间轴比较前左、前上右和后上左三条参考。
+
+```sh
+python3 tools/dts_ace_order.py ooa input.mp4 reference.wav --fixed-slots \
+  --coded-stream 1 --timeline movie --reference-order FL,TFR,TBL --atol 1e-6
+```
+
+[表 9-23](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=149)将立体声流排在所有单声道流之后。若一帧有 $p$ 条立体声流，末尾 $2p$ 个槽位就依次成对。槽位顺序固定时，最大 $p$ 的配对要求包含其余各组的约束。例如 5.1.4 在三对、四对、三对之间切换，四对所在帧要求末八路成对。其余两组的最后六路对应其中后三对。参考波形与来源提示决定各对扬声器的身份。
+
+第一遍调用 `ooa streams decode dts-ace --ace-calibration`，逐槽交付原始 PCM。`binding=calibration`、`speakers=null`，即使给出完整提示也保持编码顺序。`coded_speakers` 只列低频及外部提示。`stereo_stream_counts` 列出整条编码流中出现过的立体声流数，含预卷和影片剪辑区间外的 AU。声道布局、分组与提示仍须相容。
+
+得到唯一解后，工具按该顺序进行常规解码，逐位核对整段 PCM 的重排。多解时返回共同提示供下一轮校准使用，参考互相冲突时返回 `unmatched`。普通解码与宿主仍要求每次换组都能独立确定同一完整排列。
+
+校准结论以固定槽位为前提。立体声流数量与声道掩码只约束分组，参考只验证所覆盖的时间和声道。各段编码顺序有变化时，应从各自的同步帧起分段校准并分别创建读取器。
 
 ## 长时预测标志
 

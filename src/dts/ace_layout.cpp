@@ -231,7 +231,7 @@ SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt, L
     return extended.commit(fmt);
 }
 
-bool Format::compatible_grouping(const Format& previous, std::span<const SpeakerRole> source) const {
+bool Format::compatible_grouping(const Format& previous, LayoutHint hint) const {
     if (lfe != previous.lfe || channels() != previous.channels()) return false;
     if (mono == previous.mono) return true;
     // §3.1 fixes composition within one streamset. Table 9-15 lets a new
@@ -240,8 +240,11 @@ bool Format::compatible_grouping(const Format& previous, std::span<const Speaker
     if (streamset_id == previous.streamset_id || activity_mask != previous.activity_mask) return false;
     const auto layout = uhd_layout_detail::expand(activity_mask).layout;
     try {
-        const auto before = resolve(previous, layout, source).source_for_output;
-        return !before.empty() && before == resolve(*this, layout, source).source_for_output;
+        const auto before = resolve(previous, layout, hint.source).source_for_output;
+        const auto after = resolve(*this, layout, hint.source).source_for_output;
+        // Calibration requires feasible assignments for both groups.
+        // Playback additionally needs one complete, identical assignment.
+        return hint.calibration || (!before.empty() && before == after);
     } catch (std::string_view) {
         return false;
     }

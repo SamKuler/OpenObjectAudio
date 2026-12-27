@@ -12,6 +12,8 @@ struct Format;
 struct LayoutHint {
     std::uint32_t channel_mask{};
     std::span<const SpeakerRole> source{};
+    // Offline calibration exports the encoded slots for waveform matching.
+    bool calibration{};
 };
 
 // The declared presentation in activity-mask order, with each left channel

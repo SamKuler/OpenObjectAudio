@@ -80,7 +80,7 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
         composition(bits, fmt);
         if (frame.sync_frame)
             p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt, hint);
-        if (previous.rate && !fmt.compatible_grouping(previous, hint.source))
+        if (previous.rate && !fmt.compatible_grouping(previous, hint))
             throw "unsupported_ace_format_change"sv;
     }
 
