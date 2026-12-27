@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "exss_mix.hpp"
 
+#include "clock_resampler.hpp"
 #include "native_auto.hpp"
 #include "hd_gain.hpp"
 #include "../mix_resampler.hpp"
@@ -14,6 +15,7 @@
 #include <optional>
 #include <queue>
 #include <utility>
+#include <variant>
 
 namespace ooa::dts {
 namespace {
@@ -299,8 +301,12 @@ struct Voice {
     std::optional<MixTrack> track;
     // A switch can change the number of matrix inputs while earlier
     // intervals still await delivery. Drain each width in decode order.
-    std::queue<MixResampler> resamplers;
+    std::queue<std::variant<MixResampler, ClockResampler>> resamplers;
     explicit Voice(Source k) : kind(k), decoder(make_decoder(k)) {}
+
+    void end_filter() {
+        if (!resamplers.empty()) std::visit([](auto& filter) { filter.end(); }, resamplers.back());
+    }
 
     bool missing_xll() const noexcept {
         return std::visit([](const auto& input) {
@@ -458,7 +464,7 @@ struct ExssMixDecoder::State {
                 if (active & (1u << id)) continue;
                 if (started && (mask & (1u << id)) && voice.missing_xll()) throw "truncated_dts_xll_initial_delay"sv;
                 // The old mix may still need this voice's last FIR window.
-                if (!voice.resamplers.empty()) voice.resamplers.back().end();
+                voice.end_filter();
             }
         }
         mask = active;
@@ -476,17 +482,25 @@ struct ExssMixDecoder::State {
         if (!convert || std::uint64_t{pcm.frames} * rate != std::uint64_t{frames} * voice.rate)
             throw "unsupported_dts_mix_clock"sv;
         auto& filters = voice.resamplers;
-        if (filters.empty() || filters.back().channels() != pcm.channels) {
-            if (!filters.empty()) filters.back().end();
-            filters.emplace(voice.rate, rate, pcm.channels);
+        if (filters.empty() || voice.channels != pcm.channels) {
+            voice.end_filter();
+            if (MixResampler::supported(voice.rate, rate))
+                filters.emplace(std::in_place_type<MixResampler>, voice.rate, rate, pcm.channels);
+            // An extended LBR frame (§E.2.2.3.2) and an ordinary 32 kHz
+            // family frame can both span 4096 reference ticks (128 ms).
+            else if (clock == 32000 && duration == 4096)
+                filters.emplace(ClockResampler::extended(voice.rate, rate, pcm.channels));
+            else throw "unsupported_dts_mix_clock"sv;
         }
         // Layout-only XLL preroll advances the input clock in silence.
         auto input = std::move(pcm.pcm);
         if (waiting) input.resize(pcm.frames * pcm.channels);
-        filters.back().push(input);
         pcm.sample_rate = rate;
         pcm.frames = frames;
-        return filters.back().output_lookahead();
+        return std::visit([&](auto& filter) {
+            filter.push(input);
+            return filter.output_lookahead();
+        }, filters.back());
     }
 
     // Decode every active asset of one AU and resolve its controls. The
@@ -571,12 +585,12 @@ struct ExssMixDecoder::State {
             const bool new_matrix = bed && bed->switched() && kind == Source::matrix_xll && mix.matrix;
             if (pcm.speakers != roles || (resize && !new_matrix))
                 throw "unsupported_dts_mix_layout_change"sv;
-            voice.channels = pcm.channels;
             if (!voice.rate) voice.rate = pcm.sample_rate;
             if (voice.rate != pcm.sample_rate) throw "unsupported_dts_mix_clock"sv;
             if (!rate) rate = pcm.sample_rate; // First primary, including preroll.
             const auto frames = primary ? exss_samples(duration, clock, rate).value_or(0) : output.frames;
             batch.lookahead = std::max(batch.lookahead, align(voice, pcm, frames, convert, waiting_layout != nullptr));
+            voice.channels = pcm.channels;
             // Asset metadata describes the decoded presentation. Only use
             // Core coefficients when the asset has no DRC of its own.
             auto codes = asset.drc;
@@ -665,9 +679,11 @@ struct ExssMixDecoder::State {
         const auto receive = [&](unsigned id, DtsPcmResult& pcm) {
             auto& filters = voices.at(id).resamplers;
             if (filters.empty()) return;
-            auto& filter = filters.front();
-            pcm.pcm = filter.read(pcm.frames);
-            if (filter.ended() && !filter.available()) filters.pop();
+            const bool drained = std::visit([&](auto& filter) {
+                pcm.pcm = filter.read(pcm.frames);
+                return filter.ended() && !filter.available();
+            }, filters.front());
+            if (drained) filters.pop();
             // FIR support straddles AU boundaries. Preserve an explicit XLL
             // mute even when the neighbouring intervals are audible.
             if (pending.xll.muted_mask & (1u << id)) std::ranges::fill(pcm.pcm, 0.0f);
@@ -815,8 +831,7 @@ DtsPcmResult ExssMixDecoder::finish() try {
     }
     if (!holding()) return {};
     state.failed = true;
-    for (auto& [id, voice] : state.voices)
-        if (!voice.resamplers.empty()) voice.resamplers.back().end();
+    for (auto& [id, voice] : state.voices) voice.end_filter();
     auto ready = std::exchange(state.held, {});
     auto pcm = deliver(ready);
     state.failed = false;

@@ -5,20 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <numeric>
 #include <string_view>
+#include <utility>
 
 namespace ooa::dts {
 namespace {
 using namespace std::string_view_literals;
-
-// 44.1 and 48 kHz frames on the common 7,056 kHz clock.
-constexpr std::int64_t tick_441 = 160, tick_48 = 147;
-constexpr std::int64_t common_clock = 44100 * tick_441;
-// The support spans 72 frames at 44.1 kHz on each side, as the narrow
-// filters of the 44.1 kHz family. The pass band ends at 20 kHz and the
-// stop band starts at the 44.1 kHz Nyquist frequency.
-constexpr std::int64_t half_width = 72 * tick_441;
-constexpr double cutoff_hz = 21025.0, beta = 10.5;
 
 // Floor and ceiling of a / b for b > 0 and any sign of a.
 std::int64_t floor_div(std::int64_t a, std::int64_t b) noexcept { return a >= 0 ? a / b : -((-a + b - 1) / b); }
@@ -28,12 +21,17 @@ std::int64_t ceil_div(std::int64_t a, std::int64_t b) noexcept { return -floor_d
 // One kernel per output phase. Output n lies (B n) mod A ticks after
 // input q = floor(B n / A) and reads inputs q + first .. q + first + size - 1.
 struct ClockResampler::Bank {
-    std::int64_t input_ticks, output_ticks;
+    std::int64_t input_ticks, output_ticks, half_width;
     std::vector<std::int64_t> first;
     std::vector<std::vector<double>> kernels;
 
-    Bank(std::int64_t input, std::int64_t output)
-        : input_ticks(input), output_ticks(output), first(input), kernels(input) {
+    Bank(unsigned in_rate, unsigned out_rate, unsigned radius, double cutoff_hz, double beta) {
+        const auto common_clock = std::lcm(in_rate, out_rate);
+        input_ticks = common_clock / in_rate;
+        output_ticks = common_clock / out_rate;
+        half_width = radius * std::max(input_ticks, output_ticks);
+        first.resize(input_ticks);
+        kernels.resize(input_ticks);
         const auto i0 = bessel_i0(beta);
         const auto tap = [&](std::int64_t k) {
             const double x = 2 * cutoff_hz * static_cast<double>(k) / common_clock;
@@ -41,12 +39,13 @@ struct ClockResampler::Bank {
             const double r = static_cast<double>(k) / half_width;
             return sinc * bessel_i0(beta * std::sqrt(std::max(0.0, 1 - r * r))) / i0;
         };
-        for (std::int64_t phase = 0; phase < input; ++phase) {
-            const auto low = ceil_div(phase - half_width, input), high = floor_div(phase + half_width, input);
+        for (std::int64_t phase = 0; phase < input_ticks; ++phase) {
+            const auto low = ceil_div(phase - half_width, input_ticks);
+            const auto high = floor_div(phase + half_width, input_ticks);
             first[phase] = low;
             auto& kernel = kernels[phase];
             double sum = 0;
-            for (auto o = low; o <= high; ++o) sum += kernel.emplace_back(tap(phase - input * o));
+            for (auto o = low; o <= high; ++o) sum += kernel.emplace_back(tap(phase - input_ticks * o));
             // Unit DC gain for every phase, as for the power-of-two filters.
             for (auto& value : kernel) value /= sum;
         }
@@ -62,23 +61,32 @@ ClockResampler::ClockResampler(unsigned input_rate, unsigned output_rate, unsign
     : channels_(channels), produced_(first_output) {
     if (!supported(input_rate, output_rate) || !channels) throw "unsupported_dts_external_mix_clock"sv;
     if (input_rate == 44100) {
-        static const Bank up{tick_441, tick_48};
-        bank_ = &up;
+        static const auto up = std::make_shared<const Bank>(44100, 48000, 72, 21025.0, 10.5);
+        bank_ = up;
     } else {
-        static const Bank down{tick_48, tick_441};
-        bank_ = &down;
+        static const auto down = std::make_shared<const Bank>(48000, 44100, 72, 21025.0, 10.5);
+        bank_ = down;
     }
-    const auto start = ceil_div(bank_->output_ticks * static_cast<std::int64_t>(first_output) - half_width,
+    const auto start = ceil_div(bank_->output_ticks * static_cast<std::int64_t>(first_output) - bank_->half_width,
                                 bank_->input_ticks);
     first_input_ = base_ = pushed_ = static_cast<std::uint64_t>(std::max<std::int64_t>(0, start));
 }
 
+ClockResampler::ClockResampler(std::shared_ptr<const Bank> bank, unsigned channels)
+    : bank_(std::move(bank)), channels_(channels) {}
+
+ClockResampler ClockResampler::extended(unsigned input_rate, unsigned output_rate, unsigned channels) {
+    // Same passband and support as the 32 and 48 kHz power-of-two filters.
+    const auto cutoff = std::min(input_rate, output_rate) * (11.0 / 24.0);
+    return {std::make_shared<const Bank>(input_rate, output_rate, 40, cutoff, 10.06), channels};
+}
+
 unsigned ClockResampler::lookahead() const noexcept {
-    return static_cast<unsigned>(floor_div(bank_->input_ticks - 1 + half_width, bank_->input_ticks));
+    return static_cast<unsigned>(ceil_div(bank_->half_width, bank_->input_ticks));
 }
 
 unsigned ClockResampler::output_lookahead() const noexcept {
-    return static_cast<unsigned>(ceil_div(half_width, bank_->output_ticks));
+    return static_cast<unsigned>(ceil_div(bank_->half_width, bank_->output_ticks));
 }
 
 std::uint64_t ClockResampler::output_length(std::uint64_t input_frames, unsigned input_rate,
@@ -98,7 +106,8 @@ std::uint64_t ClockResampler::available() const noexcept {
     const auto a = bank_->input_ticks, b = bank_->output_ticks;
     const auto pushed = static_cast<std::int64_t>(pushed_);
     // Output n reads input floor((B n + W) / A) at most.
-    const auto limit = ended_ ? ceil_div(a * pushed, b) : std::max<std::int64_t>(0, ceil_div(a * pushed - half_width, b));
+    const auto limit = ended_ ? ceil_div(a * pushed, b)
+                              : std::max<std::int64_t>(0, ceil_div(a * pushed - bank_->half_width, b));
     const auto done = static_cast<std::int64_t>(produced_);
     return limit > done ? static_cast<std::uint64_t>(limit - done) : 0;
 }
@@ -127,7 +136,7 @@ std::vector<float> ClockResampler::read(unsigned frames) {
         }
     }
     produced_ += frames;
-    const auto oldest = ceil_div(b * static_cast<std::int64_t>(produced_) - half_width, a);
+    const auto oldest = ceil_div(b * static_cast<std::int64_t>(produced_) - bank.half_width, a);
     if (oldest > base + 4096) {
         const auto drop = std::min(oldest, pushed) - base;
         input_.erase(input_.begin(), input_.begin() + static_cast<std::ptrdiff_t>(drop * channels_));

@@ -12,7 +12,7 @@ import unittest
 
 import dts_xxch_reference_extensions as extensions
 from cli_tests import get_bits, matroska_tracks, put_bits, wav_payload
-from dts_express import tonal, wrap
+from dts_express import content, tonal, wrap
 from dts_express_container import mkv_entry, movie
 from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
@@ -48,12 +48,12 @@ def ramp(a, b, i):
     return ((512 - i) * a + i * b + 256) // 512
 
 
-def lbr(unit):
+def lbr(unit, distance=1):
     # Table 7-7 coding mode 2. Each input has a 36-byte outer header.
     payload = unit[36:]
     sync = payload.startswith(bytes.fromhex('0a801921'))
     nav = bits((2, 0), (2, 2), (14, len(payload) - 1), (1, int(sync)))
-    return nav + ('00' if sync else ''), payload
+    return nav + (bits((2, (1, 2, 4, 8).index(distance))) if sync else ''), payload
 
 
 def direct_mix(cores, external=False, descriptor=False):
@@ -1293,6 +1293,36 @@ class MixedAudio(unittest.TestCase):
                 parts[clock] = xll_parts(ma, buffered=False)
                 pcm[clock] = self.stereo_reference(ma, 'xll-core', clock, 4096)
                 self.check_rate_pairs(clock, 4096, parts, pcm, ((48000, 12000), (24000, 48000)), (2,))
+
+    def test_extended_express(self):
+        if not (self.root / 'express.dts').exists():
+            self.skipTest('requires native LBR tables')
+        # On a 32 kHz reference clock both 32 kHz ordinary and 24 kHz
+        # extended frames span 4096 ticks. Isolate the converted stereo pair
+        # and then send it to C and LFE of a 5.1 mix in Table 7-10 order.
+        def parts(hz, flags):
+            return [lbr(wrap(tonal(2), groups=2, flags=flags, sample_code=RATE_FIELDS[hz][0], init=init),
+                        distance=2) for init in (2, 0, 1)]
+
+        regular = parts(32000, 0x14)
+        extended = parts(24000, 0x0c)
+
+        def programme(aux):
+            return [mix_au(pair, (None, Matrix(0, IDENTITY)), clock=32000, rates=(32000, 24000), ticks=4096)
+                    for pair in zip(regular, aux)]
+
+        direct = frames(self.decode(programme(extended), '--presentation', '0')[1])
+        self.assertTrue(any(l != r for l, r in direct))
+        bed = wrap(content(), sample_code=RATE_FIELDS[32000][0])
+        main = frames(self.decode([bed] * 3, mode='express')[1], 6)
+        matrix = Matrix(61, ((61, 0, 0, 0, 0, 0), (0, 0, 0, 0, 0, 61)))
+        units = [mix_au((lbr(bed), aux), (None, matrix), clock=32000, rates=(32000, 24000),
+                        channels=(6, 2), layouts=(15,), ticks=4096) for aux in extended]
+        expected = [(l, r, c + a, lfe + b, ls, rs) for (l, r, c, lfe, ls, rs), (a, b) in zip(main, direct)]
+        self.compare(units, expected, rate=32000, ticks=4096, lookahead=54)
+        # A regular 24 kHz frame spans only 2048 samples. Conversion may
+        # never stretch it to match the duration of an extended frame.
+        self.decode(programme(parts(24000, 0x14)), '--presentation', '0', reject=True)
 
     def test_resampled_invalid_clocks(self):
         # A valid conversion may not change the same voice's clock between AUs.

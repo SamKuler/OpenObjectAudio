@@ -299,9 +299,11 @@ ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 11.025 kHz 由前置 Core 头声明。它可作为 44.1 kHz 族的隐式主资产，其他四档转到 11.025 kHz。ExSS 资产描述符缺少该频率的编码。各编码器与解码器的帧长、声道及残差约束仍然适用。例如 8 kHz Core 的 256 个样本和 128 kHz MA 的 4,096 个样本均占 1,024 个 32 kHz 时钟周期。
 
-[C 接口](../HOST_API.md#exss-0-多资产混音)和 [Python](../PYTHON.md#exss-异频混音) 需显式启用转换。`ooa streams decode dts-mix` 及 `ooa inspect`、`ooa render` 的 `--dts-native-mix` 自动启用。`exss_mix_lookahead_samples` 按**输出**样本报告各路最大前瞻。设两路采样率之比为 R（高除以低），降采样前瞻为 L，升采样为 R × L。例如同时将 44.1 和 88.2 kHz 转到 176.4 kHz，前瞻分别为 288 和 144，报告 288。
+**128 ms 的 Express 节目。** 32 kHz 参考时钟的 4,096 个刻度可同时容纳 8、16、32 kHz 的常规帧和 12、24、48 kHz 的[延长帧](#express-采样率与带宽)。例如常规 32 kHz 的 4,096 个样本可与延长 24 kHz 的 3,072 个样本混合。常规 24 kHz 的 2,048 个样本时长较短，读取器拒绝该组合。两族之间的[转换器](../../src/dts/clock_resampler.cpp)在采样率的最小公倍数上定位样本，按低采样率两侧各取 40 个周期的 Kaiser 窗，β 为 10.06，截止频率为低采样率的 11/24。各输出相位分别归一为单位直流增益。详见[独立变换与混音对照](dts-independent.md#express-的-128-ms-多资产节目)。
 
-[转换器](../../src/mix_resampler.cpp)在高采样率端使用 2RL + 1 个抽头的对称 Kaiser 窗 sinc 滤波器。阻带从低采样率端的奈奎斯特频率开始，截止频率位于通带上限与阻带起点的中点。升采样的 R 个相位各自归一为单位直流增益，低采样率端第 k 个样本与高采样率端第 Rk 个样本对齐。每路直接转换一次，混音器补偿滤波前瞻，保持音频起点和总时长。
+[C 接口](../HOST_API.md#exss-0-多资产混音)和 [Python](../PYTHON.md#exss-异频混音) 需显式启用转换。`ooa streams decode dts-mix` 及 `ooa inspect`、`ooa render` 的 `--dts-native-mix` 自动启用。`exss_mix_lookahead_samples` 按**输出**样本报告各路最大前瞻。设两路采样率之比为 R（高除以低），降采样前瞻为 L，升采样为 ⌈R × L⌉。例如 24 kHz 转到 32 kHz 需 54 个输出样本。同时将 44.1 和 88.2 kHz 转到 176.4 kHz，前瞻分别为 288 和 144，报告 288。
+
+[同族转换器](../../src/mix_resampler.cpp)在高采样率端使用 2RL + 1 个抽头的对称 Kaiser 窗 sinc 滤波器。阻带从低采样率端的奈奎斯特频率开始，截止频率位于通带上限与阻带起点的中点。升采样的 R 个相位各自归一为单位直流增益，低采样率端第 k 个样本与高采样率端第 Rk 个样本对齐。每路直接转换一次，混音器补偿滤波前瞻，保持音频起点和总时长。
 
 - 转换在[混音前压缩](#混音前动态范围压缩)、声道缩放和矩阵之前进行。DRC 系数、C.7 线性过渡和后级增益都按输出采样率的 PCM 计算，与同频资产一致。
 - 异频混音保留一组音频，收齐下一组时交付。普通节目每组一个 AU，[分片 Core](#内嵌-core-分片) 在各路共同边界分组。结尾按静音延拓滤波窗口，排出最后一组。
@@ -313,7 +315,7 @@ ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 ### 附加独立节目
 
-同一条流的各资产共用 [ExSS 帧时长](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=286)。例如 48 kHz 参考时钟的 512 个周期对应 44.1 kHz 下的 470.4 个样本。OOA 将跨时钟族转换放在两个独立节目的 PCM 输出端。
+同一条流的各资产共用 [ExSS 帧时长](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=286)。例如 48 kHz 参考时钟的 512 个周期对应 44.1 kHz 下的 470.4 个样本。OOA 在两个独立节目的 PCM 输出端提供 44.1 与 48 kHz 之间的转换。
 
 ```sh
 ooa streams decode dts-mix main.dts mix.f32le --presentation 0 --external second.dtshd --external-presentation 1

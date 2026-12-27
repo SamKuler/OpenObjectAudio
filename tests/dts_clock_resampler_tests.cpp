@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// 44.1 <-> 48 kHz conversion for external ExSS programmes, checked against
-// an independent continuous-time evaluation and against analytic tones.
+// Conversion for independent programmes and 128 ms ExSS assets, checked
+// against a continuous-time evaluation and analytic tones.
 #include "../src/dts/clock_resampler.hpp"
 
 #include <algorithm>
@@ -236,6 +236,35 @@ void test_tones() {
     check(peak < 1e-5, "alias");
 }
 
+void test_extended_express() {
+    double pass_error = 0, alias_peak = 0;
+    for (auto regular : {8000u, 16000u, 32000u}) {
+        for (auto extended : {12000u, 24000u, 48000u}) {
+            for (auto [in, out] : {std::pair{regular, extended}, std::pair{extended, regular}}) {
+                const auto low = std::min(in, out);
+                const auto lead = (40 * out + low - 1) / low;
+                auto filter = ClockResampler::extended(in, out, 2);
+                check(filter.output_lookahead() == lead, "extended frame lookahead");
+                Signal source;
+                for (unsigned n = 0; n < in * 128 / 1000; ++n) {
+                    source.push_back(static_cast<float>(tone(low * 5.0 / 12, in, n)));
+                    source.push_back(in > out ? static_cast<float>(tone(low * 0.53, in, n)) : 1.0f);
+                }
+                const auto pcm = convert(filter, source, {1, 191, 513});
+                check(pcm.size() == out * 128 / 1000 * 2, "128 ms conversion length");
+                for (unsigned n = lead; n + lead < pcm.size() / 2; ++n) {
+                    const auto expected = tone(low * 5.0 / 12, out, n);
+                    pass_error = std::max(pass_error, std::abs(pcm[2 * n] - expected));
+                    if (in > out) alias_peak = std::max(alias_peak, std::abs(double(pcm[2 * n + 1])));
+                    else check(pcm[2 * n + 1] == 1.0f, "interpolation phase DC gain");
+                }
+            }
+        }
+    }
+    std::printf("128 ms: passband peak error %.3g, alias peak %.3g\n", pass_error, alias_peak);
+    check(pass_error < 3e-5 && alias_peak < 1e-5, "128 ms frequency response");
+}
+
 void test_lookahead() {
     ClockResampler up(44100, 48000, 1), down(48000, 44100, 1);
     check(up.lookahead() == 72 && up.output_lookahead() == 79, "up lookahead");
@@ -263,7 +292,7 @@ void test_lookahead() {
     }
     check(threw, "push after end");
     for (const auto [in, out] : {std::pair{48000u, 48000u}, std::pair{44100u, 96000u}, std::pair{32000u, 44100u},
-                                 std::pair{88200u, 48000u}, std::pair{44100u, 44100u}}) {
+                                 std::pair{88200u, 48000u}, std::pair{44100u, 44100u}, std::pair{32000u, 48000u}}) {
         check(!ClockResampler::supported(in, out), "unsupported pair");
         threw = false;
         try {
@@ -283,6 +312,7 @@ int main() {
         test_chunks();
         test_ranges();
         test_tones();
+        test_extended_express();
         test_lookahead();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
