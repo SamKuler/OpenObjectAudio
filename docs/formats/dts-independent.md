@@ -70,7 +70,25 @@ rustc --edition=2024 -O --crate-name hz_dca --crate-type rlib "$encoder/crates/h
 rustc --edition=2024 -O tests/fixtures/dts_reference_clock.rs --extern hz_dca="$work/libhz_dca.rlib" -L dependency="$work" -o "$work/generate"
 "$work/generate" "$work/clock"
 python3 -B tests/dts_reference_clock.py build-full/ooa "$work/clock" --library build-full/libooa.dylib
+python3 -B tests/dts_reference_programmes.py build-full/ooa "$work/clock" --ffmpeg ffmpeg
 ```
+
+### 双节目选轨与重新同步
+
+[制样程序](../../tests/fixtures/dts_reference_clock.rs)保留 [harlettizer 14894ce 的单资产编码器](https://github.com/harletty/harlettizer/blob/14894ce38e7c2229b3f88ec92ef608c82f1ab942/crates/hz-dca/src/master.rs#L627-L706)写出的两条 48 kHz 原始流，每条 24 个 AU。固定 7.1.4 启用 Core ADPCM、全残差和 11 Mb/s 限峰。5.1 选 `CoreResidual::Never`，六路 XLL 可独立解码。
+
+双节目文件由制样程序指定节目关系并调用[同版本 ExSS 写入器](https://github.com/harletty/harlettizer/blob/14894ce38e7c2229b3f88ec92ef608c82f1ab942/crates/hz-dca/src/exss.rs#L415-L533)计算描述符长度、写头和 CRC。节目 0 选择资产 1 的独立 5.1 XLL，节目 1 选择资产 0 的固定 7.1.4。后者保留原始 Core，两路 XLL 载荷逐字节保留。每个 AU 交换两项资产的物理顺序。此项验证覆盖第三方编码组件与目录写入器，节目组合由测试指定。
+
+[区间验证](../../tests/dts_reference_programmes.py)从每个 AU 边界分别起读。起点和首个可交付的 XLL 帧由编码器目录给出。按零起始编号，AU 11 只有固定高度节目的续包，AU 12 的同步信息指向 AU 14。仅保留最后的 AU 23 时，固定高度节目缺少后续同步，导出失败。同一 AU 的 5.1 节目仍完整交付。
+
+XLL 重新同步后，Core 的跨帧 ADPCM 仍可能缺少预测历史。FFmpeg 9.1 用 `-flags +bitexact -core_only 1` 分别解码完整原件和每个起点后的原件。两次 Core 重构按下节的 Q16 逆增益分别舍入、限幅，将冷启动与连续解码之差加到母带的前六路。固定 7.1.4 的 23 个可用起点合计有 130,589 个非零差值，最长延续 11 个 AU。该长度取决于输入。精确还原连续母带时可从流首建立解码历史，或恢复先前保存的解码器快照。
+
+| 对照 | 可用起点 | 整段逐位一致的声道样值 | 乱序及重复读取逐位一致的声道样值 |
+| --- | ---: | ---: | ---: |
+| 固定 7.1.4 原件与双节目中的对应资产 | 23 × 2 | 3,256,320 | 107,088 |
+| 5.1 原件与双节目中的对应资产 | 24 × 2 | 1,843,200 | 55,872 |
+
+每个起点均从首个可交付 AU 读到末尾，再用 512 帧的检查点间隔读四段，共 376 个区间。整段对照显式传入预卷长度，区间导出用 `--dts-start-at-xll` 恢复固定高度节目的起点。表中按读取次数累计。
 
 ## 固定 7.1.4 的冷启动
 

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Offline DTS vectors for tests/dts_reference_clock.py. Build with
+//! Independent DTS clocks and programme selection vectors. Build with
 //! harlettizer 14894ce38e7c2229b3f88ec92ef608c82f1ab942, edition 2024.
 use hz_dca::{
+    bits::Bits,
     core_decode::CoreDecoder,
     encoder,
-    exss::ExssHeader,
+    exss::{Coding, ExssHeader, Presentation},
     lossless::{CoreResidual, Layout},
     master::{Config, Encoder},
     navigation::Navigation,
@@ -65,7 +66,18 @@ fn stereo(dir: &Path, rate: u32) {
     save(dir, &format!("core_{rate}"), &decoded);
 }
 
-fn encode(dir: &Path, name: &str, layout: Layout, ceilings: &[Option<u32>]) {
+fn master(config: Config, pcm: &[i32]) -> (Encoder, Vec<u8>) {
+    let block = 512 * config.lossless.layout.channels();
+    let mut writer = Encoder::new(config).unwrap();
+    let mut data = Vec::new();
+    for au in pcm.chunks_exact(block) {
+        writer.encode(au, &mut data).unwrap();
+    }
+    writer.finish(&mut data).unwrap();
+    (writer, data)
+}
+
+fn encode(dir: &Path, name: &str, layout: Layout, ceilings: &[Option<u32>]) -> Vec<i32> {
     let pcm = stimulus(AUS * 512, layout.channels(), 17041);
     save(dir, name, &pcm);
     for &limit in ceilings {
@@ -75,12 +87,7 @@ fn encode(dir: &Path, name: &str, layout: Layout, ceilings: &[Option<u32>]) {
         if let Some(rate) = limit {
             config.peak.ceiling = rate;
         }
-        let mut writer = Encoder::new(config).unwrap();
-        let mut data = Vec::new();
-        for au in pcm.chunks_exact(512 * layout.channels()) {
-            writer.encode(au, &mut data).unwrap();
-        }
-        writer.finish(&mut data).unwrap();
+        let (writer, data) = master(config, &pcm);
         let suffix = if limit.is_some() { "_smooth" } else { "" };
         fs::write(dir.join(format!("{name}{suffix}.dts")), &data).unwrap();
         let fixed = layout == Layout::SevenPointOneFour;
@@ -116,6 +123,74 @@ fn encode(dir: &Path, name: &str, layout: Layout, ceilings: &[Option<u32>]) {
             eprintln!("{wide} AUs use both the twelfth offset bit and the eleventh size bit");
         }
     }
+    pcm
+}
+
+// Only asset 0 uses the separate Core. Asset 1's six channels
+// travel in a self-contained XLL component. The encoder writes the two
+// original streams and its ExSS writer describes their unchanged payloads.
+fn programmes(dir: &Path, five: &[i32]) {
+    let fixed = fs::read(dir.join("fixed_714_smooth.dts")).unwrap();
+    let mut config = Config::reference(Layout::FivePointOne, 24);
+    config.lossless.residual = CoreResidual::Never;
+    let (writer, independent) = master(config, five);
+    assert_eq!(writer.against_core(), 0);
+    fs::write(dir.join("independent.dts"), &independent).unwrap();
+
+    let mut stream = Vec::new();
+    let mut index = String::new();
+    let pairs = split::frames(&fixed).zip(split::frames(&independent));
+    for (i, (a, b)) in pairs.enumerate() {
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (left, right) = (a.exss.unwrap(), b.exss.unwrap());
+        let mut header = ExssHeader::read(left).unwrap();
+        let other = ExssHeader::read(right).unwrap();
+        let mut data = [
+            &left[header.header_size as usize..],
+            &right[other.header_size as usize..],
+        ];
+        let xll = header.assets[0].coding.xll().unwrap();
+        let due = xll
+            .sync
+            .as_ref()
+            .map_or(-1, |s| (i + s.delay_frames as usize) as i32);
+        index.push_str(&format!("{} {} {} {due}\n", a.at, b.at, stream.len()));
+
+        let mut second = other.assets.into_iter().next().unwrap();
+        second.index = 1;
+        second.coding = Coding::Lossless(second.coding.xll().unwrap().clone());
+        let fields = header.statics.as_mut().unwrap();
+        fields.asset_count = 2;
+        fields.presentations.insert(
+            0,
+            Presentation {
+                active_substreams: 1,
+                active_assets: vec![2],
+            },
+        );
+        header.backward_core.insert(0, None);
+        header.assets.push(second);
+        header.asset_sizes.push(other.asset_sizes[0]);
+        if i % 2 == 1 {
+            header.assets.reverse();
+            header.asset_sizes.reverse();
+            data.reverse();
+        }
+        header.reserved = Bits::new();
+        header.fit().unwrap();
+        header
+            .reserved
+            .pad(8 * ((4 - header.header_size % 4) % 4) as usize);
+        header.fit().unwrap();
+        header.size = header.header_size + header.asset_sizes.iter().sum::<u32>();
+        stream.extend(a.core.unwrap());
+        stream.extend(header.write().unwrap());
+        for payload in data {
+            stream.extend(payload);
+        }
+    }
+    fs::write(dir.join("programmes.dts"), stream).unwrap();
+    fs::write(dir.join("programmes.txt"), index).unwrap();
 }
 
 fn main() {
@@ -124,11 +199,12 @@ fn main() {
     fs::create_dir(dir).unwrap();
     stereo(dir, 12000);
     stereo(dir, 24000);
-    encode(dir, "ma_51", Layout::FivePointOne, &[None]);
+    let five = encode(dir, "ma_51", Layout::FivePointOne, &[None]);
     encode(
         dir,
         "fixed_714",
         Layout::SevenPointOneFour,
         &[None, Some(11_000_000)],
     );
+    programmes(dir, &five);
 }
