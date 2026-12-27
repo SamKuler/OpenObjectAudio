@@ -5,21 +5,21 @@
 #include <ooa/ac4_probe.hpp>
 
 #include <algorithm>
-#include <utility>
+#include <span>
 
 namespace ooa::ac4 {
 
-// TS 103 190-2 §§6.3.2.10.6–8, 6.3.9.5. Bind a selected direct group
+// TS 103 190-2 §§6.3.2.10.6–8, 6.3.9.5. Bind consecutive direct substreams
 // in OAMD order, before moving a dedicated LFE to the first PCM plane.
 // A start declares the entire static layout. Each consecutive substream
 // consumes its own width from the layout, including the starting one.
-[[nodiscard]] inline std::string_view direct_slots(const Ac4Group& group, std::vector<OamdSlot>& slots) {
+[[nodiscard]] inline std::string_view append_direct_slots(std::span<const Ac4Audio> lanes,
+                                                           std::vector<OamdSlot>& result,
+                                                           unsigned& bed, unsigned& dynamic) {
     using Kind = Ac4DirectAssignment::Kind;
-    std::vector<OamdSlot> result;
-    std::size_t consumed{};
-    unsigned bed{}, dynamic{};
+    auto consumed = result.size();
     bool isf{};
-    for (const auto& audio : group.audio) {
+    for (const auto& audio : lanes) {
         const auto& a = audio.direct_assignment;
         if (a.kind == Kind::bed_continuation || a.kind == Kind::isf_continuation) {
             if (consumed == result.size() || isf != a.is_isf())
@@ -57,7 +57,6 @@ namespace ooa::ac4 {
         consumed = end;
     }
     if (consumed != result.size()) return "unsupported AC-4 incomplete direct assignment";
-    slots = std::move(result);
     return {};
 }
 

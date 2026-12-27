@@ -189,7 +189,7 @@ private:
         std::optional<unsigned> substream;
         unsigned version{};
         std::uint8_t downmix_static_count{}; // Selects the Core OAMD prediction syntax.
-        bool static_downmix{}; // Five adaptive inputs and a 5.0 bed have different transform orders.
+        std::optional<bool> static_downmix; // Absent for direct and channel substreams.
         bool operator==(const Lane&) const = default;
     };
     struct Source {
@@ -234,8 +234,8 @@ private:
         unsigned dialogue_objects{};
     };
     std::vector<AjocLane> ajoc_;
-    // Direct objects share one bypass bank. A-JOC needs one matrix,
-    // set of decorrelators and pair of OAMD histories per substream.
+    // Each A-JOC lane owns a matrix and wet filters. Direct lanes
+    // bypass the matrix and share one bank in direct-only groups.
     std::vector<AjocQmf> qmf_;
     std::vector<float> filter(std::span<const float> input, std::span<AjocFrame> controls = {},
                               const FrameClock::Interval* interval = nullptr);

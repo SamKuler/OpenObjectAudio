@@ -50,7 +50,7 @@ struct OamdGroup {
     Ac4OamdControl control{};
 };
 
-[[nodiscard]] OamdGroup read_ajoc_group(std::span<const std::uint8_t> data, unsigned frame_samples,
+[[nodiscard]] OamdGroup read_ajoc_group(BitReader& bits, unsigned frame_samples,
                                         bool iframe_global, bool reject_distribution);
 
 // One non-alternative object group. The clock
@@ -73,6 +73,10 @@ public:
                                                    std::optional<unsigned> lfe = std::nullopt,
                                                    std::span<const OamdSlot> slots = {}, bool bind_bed = false,
                                                    bool* distribute_bed_channels = nullptr);
+    // §6.2.8.4. After merging the group header with A-JOC common
+    // data, only directly coded objects have blocks in this substream.
+    [[nodiscard]] std::vector<ObjectUpdate> decode_group_objects(BitReader& bits, const OamdGroup& common,
+                                                                const Ac4Group& group, std::span<const OamdSlot> slots);
     // The optional LFE and any bed/ISF inputs precede first_dynamic.
     // A Full decode parses this portion for timing and syntax only.
     [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,
@@ -93,7 +97,8 @@ private:
     std::vector<ObjectUpdate> decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                            const OamdSchedule& schedule, Source source,
                                            Ac4OamdControl control, std::optional<unsigned> lfe, unsigned first_dynamic,
-                                           std::span<const OamdSlot> slots = {});
+                                           std::span<const OamdSlot> slots = {},
+                                           std::span<const unsigned> positions = {});
     std::vector<ObjectUpdate> previous_;
     std::optional<TrimTarget> trim_target_;
     bool bind_zones_{};

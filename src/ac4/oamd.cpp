@@ -110,7 +110,11 @@ struct Metadata {
             }
             case 2: u.gain = 0; break;
             case 3:
-                if (!neighbor) throw "AC-4 OAMD gain lacks preceding object"sv;
+                // Table 101 names the previous object. An intervening
+                // A-JOC row has its own schedule and no group block.
+                if (!u.signal_index) throw "AC-4 OAMD gain lacks preceding object"sv;
+                if (!neighbor || neighbor->signal_index + 1 != u.signal_index)
+                    throw "unsupported AC-4 OAMD gain across A-JOC rows"sv;
                 u.gain = neighbor->gain;
                 break;
             }
@@ -349,15 +353,29 @@ Trim select_trim(const Ac4OamdControl& control, const std::optional<TrimTarget>&
 }
 } // namespace
 
-OamdGroup read_ajoc_group(std::span<const std::uint8_t> data, unsigned frame_samples,
-                           bool iframe_global, bool reject_distribution) {
-    BitReader bits(data);
-    Metadata md{bits};
-    const auto group = md.group_header(frame_samples, iframe_global,
-                                       reject_distribution ? "unsupported AC-4 A-JOC bed distribution"sv : ""sv);
-    // §6.2.8.4 skips every A-JOC signal in oamd_dyndata_multi.
-    md.end_substream();
-    return group;
+OamdGroup read_ajoc_group(BitReader& bits, unsigned frame_samples, bool iframe_global, bool reject_distribution) {
+    return Metadata{bits}.group_header(frame_samples, iframe_global,
+        reject_distribution ? "unsupported AC-4 A-JOC bed distribution"sv : ""sv);
+}
+
+std::vector<ObjectUpdate> OamdState::decode_group_objects(BitReader& bits, const OamdGroup& common,
+                                                          const Ac4Group& group, std::span<const OamdSlot> slots) {
+    // §6.2.8.4 skips A-JOC rows. Prediction follows the compact list
+    // of direct objects, while slots and signal indices cover all rows.
+    std::vector<unsigned> positions;
+    unsigned base{};
+    for (const auto& a : group.audio) {
+        if (!a.ajoc)
+            for (unsigned i = 0; i < a.object_count; ++i) positions.push_back(base + i);
+        base += a.object_count;
+    }
+    if (positions.empty()) {
+        Metadata{bits}.end_substream();
+        return {};
+    }
+    return decode_blocks(bits, static_cast<unsigned>(positions.size()), group.oamd_independent,
+                         require_timing(common.timing), Source::separate, common.control, std::nullopt, 0,
+                         slots, positions);
 }
 
 std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, unsigned objects,
@@ -404,7 +422,8 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, Source source,
                                                    Ac4OamdControl control, std::optional<unsigned> lfe, unsigned first_dynamic,
-                                                   std::span<const OamdSlot> slots) {
+                                                   std::span<const OamdSlot> slots,
+                                                   std::span<const unsigned> positions) {
     Metadata md{bits, bind_zones_, bind_divergence_, bind_width_, bind_anchors_};
     const auto& times = schedule.times;
     const auto blocks = schedule.count;
@@ -424,8 +443,8 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
     };
     for (unsigned i = 0; i < objects; ++i) {
         auto state = independent ? ObjectUpdate{} : previous_[i];
-        state.signal_index = i;
-        const bool dynamic = is_dynamic(i);
+        state.signal_index = positions.empty() ? i : positions[i];
+        const bool dynamic = is_dynamic(state.signal_index);
         for (unsigned b = 0; b < blocks; ++b) {
             const auto index = b * objects + i;
             // Part 2 §§6.2.8.3–5. A non-dynamic signal can still provide

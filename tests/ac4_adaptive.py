@@ -103,6 +103,66 @@ class AdaptiveCli(AjocFile):
                         expected.append([x * (gain if n < cut else int(not cas)) for n, x in enumerate(row)])
                     check_pcm(self, struct.unpack(f'<{len(pcm)//4}f', pcm), expected)
 
+    def test_main_direct_and_ajoc_in_one_group(self):
+        from ac4_adaptive_core import check_pcm, plane
+        from ac4_direct_qmf import direct
+        from ac4_surround_cli import SPECTRA
+        from fixtures.ac4_main import channels, elements, unit
+
+        # A direct stereo element bypasses both the static matrix and
+        # the adaptive wet return. All three elements share one sg_gain.
+        for index in (11, 13):
+            low, *wet = reference(2, True, index, True)
+            dry = [channel_plane(index, (0, *row), 1025/1024) for row in SPECTRA[0][:3]]
+            points = [plane(k, index, (0, 1, 2)) for k in (1, 2)]
+            cut = 4096 if index == 13 else 2*TICKS[index]//5
+            for position in (0, 1, 2):
+                packets = []
+                for i, gains in enumerate(((24, 12), 'keep', (0, 63))):
+                    group = elements(direct(2, i, index), index=index)
+                    lanes = elements(*mixed_downmix(i, index), index=index).lanes
+                    lanes.insert(position, group.lanes[0])
+                    group.lanes = lanes
+                    packets.append(unit(i, (group, channels(i, 0, index=index)), index=index,
+                                        gains=gains, reverse=True, compat=3))
+                report, pcm = self.run_file(b''.join(packets), kind='ac4-main')
+                self.assertEqual((report['channels'], report['channel_signal_mask'], report['direct_object_count'],
+                                  report['ajoc_downmix_count'], report['max_decorrelators']), (10, 512, 2, 8, 1))
+                rows = [dry, wet]
+                rows.insert(position, points)
+                expected = [[x * (10**(-6/20) if n < cut else 1) for n, x in enumerate(row)]
+                            for row in (low, *rows[0], *rows[1], *rows[2])]
+                expected.append([x * 10**(-3/20) if n < cut else 0 for n, x in enumerate(points[0])])
+                check_pcm(self, struct.unpack(f'<{len(pcm)//4}f', pcm), expected)
+
+    def test_main_direct_and_ajoc_movie(self):
+        from ac4_direct_qmf import direct
+        from ac4_direct_substreams_mp4 import fragmented
+        from ac4_hfr_movie import track
+        from fixtures.ac4_adaptive import group_fragments
+        from fixtures.ac4_main import dsi
+
+        parts = [p for i in (0, 1, 0) for p in group_fragments(
+            4*i, [direct(2, i, 3), *mixed_downmix(i, 3)], index=11, fraction=4, slots=(4, 2, 3), identifier=7)]
+        entries = ((0, 0, 4), (0, 3, 4), (2, 3, 4))
+        record = dsi(11, 4, (entries,))
+        raw = b''.join(parts)
+        kind = 'ac4-ajoc-main'
+        report, pcm = self.run_file(raw, kind=kind)
+        self.assertEqual((report['channels'], report['main_groups'], report['direct_object_count']), (9, 1, 2))
+        for typed in ('ac4-objects-qmf', 'ac4-ajoc-wet', 'ac4-ajoc-adaptive'):
+            self.run_file(raw, kind=typed, reject=True)
+        options = ('--coded-stream', '1', '--presentation-id', '7')
+        for origin in (0, 2**54+9):
+            edits = [(90, origin+3197*5), (10, -1), (55, origin+30)]
+            data = (fragmented(parts, 11, 4, origin=origin, splits=(8,), edits=edits, dsi=record) if origin else
+                    track(parts, 11, 4, movie_scale=240000, edits=edits, dsi=record))
+            self.assertEqual(self.run_file(data, *options, kind=kind)[1], pcm)
+            _, clip = self.run_file(data, *options, '--timeline', 'movie', kind=kind)
+            self.assertEqual(clip, pcm[3197*36:3215*36] + bytes(72) + pcm[6*36:17*36])
+        wrong = dsi(11, 4, ((entries[1], entries[0], entries[2]),))
+        self.run_file(track(parts, 11, 4, dsi=wrong), *options, kind=kind, reject=True)
+
     def test_main_single_mixed_group_movie(self):
         from ac4_direct_substreams_mp4 import CONTAINERS, fragmented
         from ac4_hfr_movie import track
@@ -687,6 +747,128 @@ class AdaptiveCli(AjocFile):
 
 
 class AdaptiveHost(unittest.TestCase):
+    def test_main_direct_bed_with_interleaved_matrices(self):
+        from dataclasses import replace
+        from ac4_group_timing import UMX_GROUP, UP, properties
+        from fixtures.ac4_adaptive import assigned_full
+        from fixtures.ac4_direct import DYNAMIC, assigned, bed_mask
+        from fixtures.ac4_group_timing import group, packet as shared
+        from fixtures.ac4_main import channels, direct, elements, fragments
+
+        # Adaptive L/R + point, direct 5.1, static matrix, direct point.
+        # The direct bed carries LFE at metadata index 3 and ASF plane 5.
+        # The second matrix shares the direct group's time, the first
+        # uses its own, then borrows the downmix's time in frame 1.
+        counts, roles = (5, 1), (bed_mask(15), DYNAMIC)
+        packets, left, bed, right = [], [], [], []
+        for i in range(3):
+            left.append(assigned_full(3, False, i, bed_code(0), 2, index=3, wet=True))
+            # No group updates in frame 1. In frame 2 direct ASF
+            # restarts while its separate metadata reuses frame 0.
+            schedule = timing(7) if i == 1 else timing(7, (0, 1))
+            empty = group(schedule) if i == 1 else None
+            bed.append(assigned(i, counts, roles, index=3, bed_lfe_lane=0, oamd=empty))
+            values = (properties(UP), [], [(6, 4)]*3)[i]
+            right.append(shared(i, UMX_GROUP + values, index=3, oamd=group(schedule)))
+            source = direct(i, counts, roles, index=3, bed_lfe_lane=0, oamd=empty)
+            if i == 2:
+                source.lanes = [(descriptor, True, data) for descriptor, _, data in source.lanes]
+            source.lanes.insert(0, elements(left[-1], index=3, umx_assignment_bits=6).lanes[0])
+            source.lanes.insert(2, elements(right[-1], index=3).lanes[0])
+            packets.extend(fragments(i, (source, channels(i, 0, index=3)), index=11, fraction=4, reverse=True))
+        with library.ac4_reader(ajoc='adaptive', bind_slots=True) as r:
+            adaptive = list(r.decode(left))
+        with library.ac4_reader(direct_objects=True, direct_qmf=True, direct_lfe=True,
+                                bind_oamd=True, bind_slots=True) as r:
+            direct_blocks = list(r.decode(bed))
+        with library.ac4_reader(ajoc='wet', bind_slots=True) as r:
+            static = list(r.decode(right))
+        with library.ac4_reader(ajoc='main', grouped_channels=True, hfr=True, bind_slots=True) as r:
+            data = b''.join(packets)
+            blocks = list(r.decode(data[i:i+3] for i in range(0, len(data), 3)))
+            r.reset(epoch=0)
+            self.assertEqual(list(r.decode(packets, preroll=1)), blocks[1:])
+        for i, (b, x, y, z) in enumerate(zip(blocks, adaptive, direct_blocks, static, strict=True)):
+            self.assertEqual((b.access_unit, b.frames, b.channels, b.channel_signal_mask), (4*i, x.frames, 14, 1<<13))
+            self.assertEqual([s.bed_instance for s in b.slots if s.kind == 2], [1, 0, 0, 1, 1, 1, 1, 1, 2])
+            self.assertEqual([s.dynamic_ordinal for s in b.slots if s.kind == 4], list(range(5)))
+            expected = []
+            for src, dest in ((x, (1, 2, 3)), (y, (0, 4, 5, 6, 7, 8, 12)), (z, (9, 10, 11))):
+                for k, ch in enumerate(dest):
+                    self.assertEqual(b.pcm[ch::14], src.pcm[k::src.channels])
+                expected.extend(replace(u, signal_index=dest[u.signal_index]) for u in src.object_updates)
+            self.assertEqual(list(b.object_updates[1:]), sorted(expected, key=lambda u: (u.sample_offset, u.signal_index)))
+
+    def test_main_mixed_oamd_sources_and_reset(self):
+        from ac4_direct_qmf import direct
+        from fixtures.ac4_adaptive import common_trim
+        from fixtures.ac4_direct import DYNAMIC
+        from fixtures.ac4_main import channels, direct as points, elements, unit
+
+        # Equal widths and static flags cannot identify a direct lane:
+        # its predictor, matrix and signal source are different.
+        def source(seq, mixed, *, trim=(), damaged=False):
+            count = 1 if mixed else 2
+            group = points(0, (2,)*count, (DYNAMIC,)*count, index=12)
+            if damaged:
+                group.oamd = group.oamd[:-1]
+            if mixed:
+                group.lanes.extend(elements(routed_packet(2, False, 0, (1, 0), index=12,
+                                                          common=trim or [(1, 1), (0, 2)]),
+                                            index=12, common_bits=sum(n for _, n in trim) or 3).lanes)
+            group.lanes.extend(elements(packet(1, False, 0, index=12), index=12).lanes)
+            return unit(seq, (group, channels(0, 0, index=12)), index=12)
+
+        common = common_trim(height=8)
+        first = source(0, True, trim=common)
+        splice = source(0, False)
+        missing = combine(0, [packet(2, False, 0, index=12), direct(2, 0, 12)], index=12)
+        with library.ac4_reader(ajoc='main', grouped_channels=True, bind_slots=True) as r:
+            for packets, status, stage in (([first, source(1, False)], 'unsupported', 'base'),
+                                           ([source(0, True, damaged=True)], 'corrupt', 'oamd'),
+                                           ([missing], 'unsupported', 'oamd')):
+                with self.assertRaises(ooa.Error) as error:
+                    list(r.decode(packets))
+                self.assertEqual((error.exception.status_name, error.exception.diagnostic['stage']), (status, stage))
+                r.reset()
+            x, y = r.decode([first, splice])
+            r.reset()
+            fresh, = r.decode([splice])
+        self.assertEqual((y.pcm, y.object_updates), (fresh.pcm, fresh.object_updates))
+        self.assertNotEqual(x.pcm, y.pcm)
+        for u in x.object_updates:
+            self.assertAlmostEqual(u.gain, 10**(-1.2/20) if u.signal_index < 6 else 1.)
+
+    def test_main_direct_group_inheritance(self):
+        from ac4_mp4 import bits
+        from fixtures.ac4_direct import DYNAMIC, bed_mask
+        from fixtures.ac4_main import direct, elements, unit
+
+        # Two directly coded mono beds. The first gives -6 dB and
+        # the second copies the preceding object's gain (Table 101).
+        def signal(position, distribute):
+            fields = [(1, 1), (1, 1), (distribute, 1), (0, 1)] + timing(7, (0, 1))
+            fields += [(0, 4), (20, 6), (0, 1), (3, 5), (0, 1)]
+            group = direct(0, (1, 1), (bed_mask(2), bed_mask(2)), oamd=bits(fields))
+            common = [(1, 1), (distribute, 1), (0, 1)]
+            group.lanes.insert(position, elements(packet(1, False, 0, common=common)).lanes[0])
+            return unit(0, (group, direct(0, (1,), (DYNAMIC,))))
+
+        with library.ac4_reader(ajoc='main', bind_slots=True) as r:
+            for position, distribute in ((1, False), (2, True)):
+                with self.assertRaises(ooa.Error) as error:
+                    r.push(signal(position, distribute))
+                self.assertEqual((error.exception.status_name, error.exception.diagnostic['stage']),
+                                 ('unsupported', 'oamd'))
+                r.reset()
+        with library.ac4_reader(ajoc='main', bind_slots=True, allow_distributed_beds=True) as r:
+            block, = r.decode([signal(0, True)])
+        self.assertTrue(block.distribute_bed_channels)
+        gains = [u.gain for u in block.object_updates if u.signal_index in (2, 3)]
+        self.assertEqual(len(gains), 2)
+        for gain in gains:
+            self.assertAlmostEqual(gain, 10**(-6/20))
+
     def test_main_mixed_group_timing_and_preroll(self):
         from dataclasses import replace
         from ac4_group_timing import CORE, DOWN, UP, UMX_DMX, UMX_GROUP, properties
