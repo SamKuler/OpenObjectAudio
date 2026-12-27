@@ -67,34 +67,26 @@ class Session {
         return true;
     }
 
-    // ABI 1.5 reports a period's full length even partway through it.
-    // Record only a boundary reached by this consumer on a drained run.
+    // A drained queue can be temporarily empty. Bind the first period
+    // published at this exact frame before opening a replacement endpoint.
     struct Boundary {
         std::uintptr_t source{};
-        Snapshot head{};
-
-        bool matches(ooa_transport* queue, const Snapshot& first) const noexcept {
-            const auto key = [](const ooa_transport_period& p) {
-                return std::tie(p.first_carrier_frame, p.carrier_rate_hz, p.source_rate_hz, p.source_channels,
-                                p.carrier_channels, p.carrier_frames, p.pc, p.pd);
-            };
-            return source == reinterpret_cast<std::uintptr_t>(queue) && head.flags == first.flags &&
-                   head.eac3_channel_map == first.eac3_channel_map &&
-                   key(head.period) == key(first.period);
-        }
+        std::uint64_t frame{};
+        std::optional<Snapshot> head;
     } boundary_;
 
     // Before Start succeeds the endpoint has played nothing. The first
     // packet can span several IEC periods already consumed from the queue.
     struct Prefill {
-        Boundary origin;
+        std::uintptr_t source{};
+        Snapshot head{};
         Output::Settings settings;
         Subformat format{};
         std::unique_ptr<std::uint8_t[]> data;
         std::uint32_t size{}, period_left{}, offset{};
 
         bool belongs_to(ooa_transport* queue) const noexcept {
-            return data && origin.source == reinterpret_cast<std::uintptr_t>(queue);
+            return data && source == reinterpret_cast<std::uintptr_t>(queue);
         }
     } prefill_;
 
@@ -145,9 +137,41 @@ class Session {
 
     // A pending packet, partial tail or unplayed prefill advances the queue
     // beyond the submitted frames. None can establish a playback boundary.
-    Boundary next_programme(const Snapshot& head) const noexcept {
-        if (head.period.first_carrier_frame != origin_ + status_.submitted_frames) return {};
-        return {reinterpret_cast<std::uintptr_t>(queue_), head};
+    Boundary next_programme(std::optional<Snapshot> head = {}) const noexcept {
+        const auto frame = origin_ + status_.submitted_frames;
+        if (head && head->period.first_carrier_frame != frame) return {};
+        return {reinterpret_cast<std::uintptr_t>(queue_), frame, head};
+    }
+
+    bool matches_boundary(ooa_transport* queue, const Snapshot& first) noexcept {
+        if (boundary_.source != reinterpret_cast<std::uintptr_t>(queue) ||
+            boundary_.frame != first.period.first_carrier_frame) return false;
+        if (!boundary_.head) {
+            if (!programme_changed(first)) return false;
+            boundary_.head = first;
+            return true;
+        }
+        const auto key = [](const ooa_transport_period& p) {
+            return std::tie(p.carrier_rate_hz, p.source_rate_hz, p.source_channels,
+                            p.carrier_channels, p.carrier_frames, p.pc, p.pd);
+        };
+        const auto& head = *boundary_.head;
+        return head.flags == first.flags && head.eac3_channel_map == first.eac3_channel_map &&
+               key(head.period) == key(first.period);
+    }
+
+    // Recheck the queue at the confirmed end without reading another frame.
+    State capture_end(Boundary& change) const noexcept {
+        Snapshot head{};
+        const auto rc = peek(api_, queue_, head);
+        if (rc == OOA_TRANSPORT_END) return State::drained;
+        if (rc == OOA_TRANSPORT_NEED_INPUT) {
+            change = next_programme();
+            return State::underrun;
+        }
+        if (rc != OOA_TRANSPORT_OK || !programme_changed(head)) return State::invalid_source;
+        change = next_programme(head);
+        return State::discontinuity;
     }
 
     Status close(State result, std::int32_t error = 0, FinalClock clock = FinalClock::sample) noexcept {
@@ -167,9 +191,7 @@ class Session {
                            (!total_ || status_.submitted_frames == total_)) {
                     // The event may never arrive, or the producer may publish
                     // the next programme during Stop. Keep the original error.
-                    Snapshot head{};
-                    if (peek(api_, queue_, head) == OOA_TRANSPORT_OK && programme_changed(head))
-                        boundary_ = next_programme(head);
+                    capture_end(boundary_);
                 }
             }
             if (cleanup && !error) {
@@ -281,17 +303,17 @@ class Session {
         if (request == Request::retry) {
             // The next period may already describe a different programme.
             // Empty queues are valid when the prefill held all available data.
-            const auto& original = prefill_.origin.head.period;
+            const auto& original = prefill_.head.period;
             if (rc == OOA_TRANSPORT_OK) {
                 const auto consumed = prefill_.size / (2u * original.carrier_channels);
                 if (first.first_carrier_frame != original.first_carrier_frame + consumed) return {invalid_source};
             } else if (rc != OOA_TRANSPORT_NEED_INPUT && rc != OOA_TRANSPORT_END) return {invalid_source};
-            head = prefill_.origin.head;
+            head = prefill_.head;
         } else {
             if (rc != OOA_TRANSPORT_OK) return {invalid_source};
             // A probe may inspect either valid playback origin without claiming it.
             if (first.first_carrier_frame) {
-                if (request == Request::start || !boundary_.matches(queue, head)) return {invalid_source};
+                if (request == Request::start || !matches_boundary(queue, head)) return {invalid_source};
             } else if (request == Request::resume) return {invalid_source};
         }
         const auto stream = iec::identify(first);
@@ -425,16 +447,8 @@ private:
         bytes_ = stride_ * status_.buffer_frames;
         const bool resume = request == Request::resume;
         if (resume && bytes_ < 8) return close(State::unavailable);
-        origin_ = first.first_carrier_frame;
-        period_bytes_left_ = request == Request::retry ? prefill_.period_left : stride_ * first.carrier_frames;
-        content_rate_ = settings.content_rate_hz;
-        content_channels_ = static_cast<unsigned>(std::popcount(settings.speaker_mask));
-        eac3_map_ = format == Subformat::ddplus || format == Subformat::ddplus_atmos ? head.eac3_channel_map : 0;
         packet_.reset(new (std::nothrow) std::uint8_t[bytes_]);
         if (!packet_) return close(State::unavailable);
-        queue_ = queue;
-        api_ = api;
-        format_ = format;
         if (auto error = device_.connect(status_.clock_frequency)) return failed(error);
         if (!status_.clock_frequency) return close(State::unavailable);
         // A new endpoint can disappear after negotiation. Keep both the
@@ -442,6 +456,14 @@ private:
         std::uint8_t* first_buffer{};
         if (auto error = device_.get_buffer(status_.buffer_frames, first_buffer)) return failed(error);
         boundary_ = {};
+        queue_ = queue;
+        api_ = api;
+        format_ = format;
+        origin_ = first.first_carrier_frame;
+        period_bytes_left_ = request == Request::retry ? prefill_.period_left : stride_ * first.carrier_frames;
+        content_rate_ = settings.content_rate_hz;
+        content_channels_ = static_cast<unsigned>(std::popcount(settings.speaker_mask));
+        eac3_map_ = format == Subformat::ddplus || format == Subformat::ddplus_atmos ? head.eac3_channel_map : 0;
         if (request != Request::retry) prefill_ = {};
         auto state = prepare();
         if (resume && (state == State::running || status_.trailing_frames)) {
@@ -455,7 +477,7 @@ private:
         // A larger one may have consumed additional bytes before failing.
         const auto retain = [&](std::uint32_t size) {
             if (prefill_.data) prefill_.offset = 0;
-            else prefill_ = {{reinterpret_cast<std::uintptr_t>(queue), head}, settings, format,
+            else prefill_ = {reinterpret_cast<std::uintptr_t>(queue), head, settings, format,
                              std::move(packet_), size, period_bytes_left_};
         };
         if (state != State::running) {
@@ -488,15 +510,19 @@ public:
         if (auto hr = device_.wait(static_cast<std::uint32_t>(remaining.count()))) return failed(hr);
         if (!sample_clock(pump_start, timeout)) return status_;
         Boundary change;
-        const auto state = prepare(clock_order(status_) > 0, &change);
-        if (state == State::drained || state == State::incomplete_packet || state == State::discontinuity) {
+        auto state = prepare(clock_order(status_) > 0, &change);
+        const bool declared_end = state == State::underrun && status_.submitted_frames == total_;
+        if (declared_end || state == State::drained || state == State::incomplete_packet ||
+            state == State::discontinuity) {
             // The wakeup means a packet is writable, not that the previous
             // one has played. Stop only once the device clock catches up.
             while (clock_order(status_) < 0) {
                 device_.wait_for_clock();
                 if (!sample_clock(pump_start, timeout)) return status_;
             }
-            // The measured position already covers all submitted frames.
+            // The producer may finish or publish the next programme while
+            // the last declared packet is still playing.
+            if (declared_end) state = capture_end(change);
             auto result = close(state, 0, FinalClock::retain);
             if (!result.hresult) boundary_ = change;
             return result;
