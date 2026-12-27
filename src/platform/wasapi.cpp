@@ -103,15 +103,18 @@ public:
         return clock_->GetPosition(&value, &qpc);
     }
 
-    HRESULT close(bool started) noexcept {
-        const auto hr = started ? client_->Stop() : S_OK;
+    HRESULT stop() noexcept {
+        const auto hr = client_->Stop();
+        return FAILED(hr) ? hr : S_OK; // S_FALSE means already stopped.
+    }
+
+    void close() noexcept {
         clock_.Reset();
         render_.Reset();
         client_.Reset();
         if (ready_) CloseHandle(ready_);
         ready_ = nullptr;
         device_.Reset();
-        return FAILED(hr) ? hr : S_OK; // Stop also succeeds on an already stopped stream.
     }
 };
 } // namespace

@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace {
 using namespace ooa::wasapi;
@@ -150,12 +151,13 @@ struct Endpoint {
         return position_error;
     }
     void wait_for_clock() { ++polls; ticks = 3 * received.size() / stride; }
-    int close(bool started) {
-        CHECK(active == started && !acquired);
-        if (started) ++stops;
+    int stop() {
+        CHECK(active && !acquired);
+        ++stops;
         active = false;
         return stop_error;
     }
+    void close() { CHECK(!active && !acquired); }
 };
 
 void deliver(Source& source, Output::Settings settings, unsigned frames) {
@@ -265,9 +267,9 @@ void probe_formats() {
             Endpoint::minimum_period(value);
             return period_error;
         }
-        int close(bool started) {
+        void close() {
             opened = false;
-            return Endpoint::close(started);
+            Endpoint::close();
         }
     } device;
     Session session(device);
@@ -1377,6 +1379,110 @@ void stalled_event_wait() {
     }
 }
 
+// Stop freezes the endpoint after the last event, before the clock is released.
+void stopped_clock() {
+    struct Freezing : Endpoint {
+        std::uint64_t stop_at{};
+        int stop() {
+            const auto hr = Endpoint::stop();
+            ticks = stop_at;
+            return hr;
+        }
+        void close() {
+            ticks = 0;
+            Endpoint::close();
+        }
+    };
+    const auto units = eac3_fixture::numbered_ac3_mono(4);
+    // At three ticks per carrier frame, tick 4608 ends the first AC-3 AU.
+    for (unsigned tick : {4607u, 4608u, 4609u}) {
+        Source source;
+        for (const auto& unit : units) source.push(unit);
+        source.finish();
+        const auto wire = std::move(source.wire);
+        Freezing device;
+        device.frames = 1152;
+        Session session(device);
+        CHECK(session.start(L"old", source.queue, mono).state == State::running);
+        const auto before = session.pump(1000);
+        CHECK(before.state == State::running && !before.clock_position && before.submitted_frames == 2304);
+        device.stop_at = tick;
+        device.imprecise = 2;
+        const auto stopped = session.stop();
+        CHECK(stopped.state == State::stopped && !stopped.hresult && stopped.clock_position == tick);
+        CHECK(stopped.qpc_100ns == before.qpc_100ns + 2 && stopped.clock_frequency == 144000);
+        CHECK(stopped.submitted_frames == 2304 && device.received.size() == 2304 * 4);
+        CHECK(session.stop().qpc_100ns == stopped.qpc_100ns && device.stops == 1);
+        const auto elapsed = stopped.clock_position * stopped.carrier_rate_hz / stopped.clock_frequency;
+        const auto resume = elapsed / 1536;
+        CHECK(resume == (tick < 4608 ? 0u : 1u));
+        Bytes played(device.received.begin(), device.received.begin() + resume * 6144);
+        CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
+        for (auto i = resume; i < units.size(); ++i) source.push(units[i]);
+        source.finish();
+        device.frames = 512;
+        auto status = session.start(L"new", source.queue, mono);
+        while (status.state == State::running) status = session.pump(1000);
+        CHECK(status.state == State::drained);
+        played.insert(played.end(), device.received.begin(), device.received.end());
+        CHECK(played == wire);
+    }
+
+    // A temporary GetBuffer failure leaves the third 12 ms packet in the
+    // adapter. A stopped clock beyond the second packet cannot confirm it.
+    for (unsigned tick : {11520u, 13824u, 13825u}) {
+        Source mat(OOA_TRANSPORT_TRUEHD_MAT);
+        for (const auto& unit : hdmi_fixture::surround96()) mat.push(unit);
+        mat.finish();
+        Freezing device;
+        device.frames = 2304;
+        Session session(device);
+        CHECK(session.start(L"mat", mat.queue, {96000, 0x63f}, Output::Subformat::mat_2_1).state == State::running);
+        CHECK(session.pump(1000).state == State::running);
+        device.get_error = Endpoint::buffer_error;
+        const auto before = session.pump(1000);
+        CHECK(before.state == State::running && before.clock_position == 6912 && before.submitted_frames == 4608);
+        device.stop_at = tick;
+        const auto stopped = session.stop();
+        CHECK(stopped.state == (tick > 13824 ? State::discontinuity : State::stopped));
+        CHECK(stopped.clock_position == tick && stopped.clock_frequency == 576000);
+        CHECK(stopped.carrier_rate_hz == 192000 && stopped.submitted_frames == 4608);
+        CHECK(!session.can_retry_start() && device.received.size() == 4608 * 16);
+        CHECK(std::equal(device.received.begin(), device.received.end(), mat.wire.begin()));
+        ooa_transport_period head{};
+        CHECK(mat.api.peek_output(mat.queue, &head) == OOA_TRANSPORT_OK && head.first_carrier_frame == 6912);
+    }
+}
+
+void stopped_clock_failures() {
+    enum Fault { stop_failed, read_failed, backwards, qpc_backwards };
+    for (const auto fault : {stop_failed, read_failed, backwards, qpc_backwards}) {
+        Source source;
+        source.push(eac3_fixture::ac3_mono());
+        source.finish();
+        Endpoint device;
+        Session session(device);
+        CHECK(session.start(L"old", source.queue, mono).state == State::running);
+        CHECK(session.pump(1000).state == State::running);
+        const auto before = session.pump(1000);
+        CHECK(before.state == State::running && before.clock_position == 1536);
+        if (fault == stop_failed) device.stop_error = Endpoint::disconnected;
+        if (fault == read_failed) {
+            device.imprecise = 1;
+            device.position_error = Endpoint::disconnected;
+        }
+        device.ticks = fault == backwards ? 1535 : 3072;
+        if (fault == qpc_backwards) device.qpc = 0;
+        const auto stopped = session.stop();
+        const bool lost = fault == stop_failed || fault == read_failed;
+        CHECK(stopped.state == (lost ? State::interrupted : State::discontinuity));
+        CHECK(stopped.hresult == (lost ? Endpoint::disconnected : 0));
+        CHECK(stopped.clock_position == before.clock_position && stopped.qpc_100ns == before.qpc_100ns);
+        CHECK(stopped.submitted_frames == before.submitted_frames && !device.active);
+        if (fault == stop_failed) CHECK(device.reads == 2);
+    }
+}
+
 void imprecise_clock() {
     // Three MAT periods span five device packets. Both readings on every
     // event and on the final drain poll report reduced precision.
@@ -1584,6 +1690,8 @@ int main() {
     drain_deadline();
     stalled_drain();
     stalled_event_wait();
+    stopped_clock();
+    stopped_clock_failures();
     imprecise_clock();
     failures();
     dropout_recovery();

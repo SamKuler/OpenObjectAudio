@@ -82,13 +82,42 @@ class Session {
         }
     } prefill_;
 
+    struct Reading {
+        std::uint64_t position{}, qpc{};
+    };
+
+    std::int32_t read_clock(Reading& sample) noexcept {
+        auto hr = device_.position(sample.position, sample.qpc);
+        // S_FALSE still supplies both values. Retry once for better precision.
+        if (hr == 1) hr = device_.position(sample.position, sample.qpc);
+        return hr < 0 ? hr : 0;
+    }
+
+    bool record_clock(Reading sample) noexcept {
+        if (sample.position < status_.clock_position || sample.qpc < status_.qpc_100ns) return false;
+        status_.clock_position = sample.position;
+        status_.qpc_100ns = sample.qpc;
+        return true;
+    }
+
     Status close(State result, std::int32_t error = 0) noexcept {
-        if (status_.state == State::running) prefill_ = {};
-        const auto cleanup = device_.close(status_.state == State::running);
-        if (cleanup && !error) {
-            error = cleanup;
-            if (result == State::drained || result == State::stopped) result = Endpoint::failure(error);
+        if (status_.state == State::running) {
+            prefill_ = {};
+            auto cleanup = device_.stop();
+            // Stop freezes the device clock. On a host-initiated switch, take
+            // the final reading before releasing the old endpoint's services.
+            if (!cleanup && result == State::stopped) {
+                Reading frozen;
+                cleanup = read_clock(frozen);
+                if (!cleanup && (!record_clock(frozen) || played_seconds() > submitted_seconds()))
+                    result = State::discontinuity;
+            }
+            if (cleanup && !error) {
+                error = cleanup;
+                if (result == State::drained || result == State::stopped) result = Endpoint::failure(error);
+            }
         }
+        device_.close();
         status_.state = result;
         status_.hresult = error;
         queue_ = nullptr;
@@ -178,12 +207,8 @@ class Session {
     }
 
     bool sample_clock(typename Clock::time_point pump_start, std::chrono::milliseconds timeout) noexcept {
-        std::uint64_t position{}, qpc{};
-        auto hr = device_.position(position, qpc);
-        // S_FALSE still supplies a position/QPC pair. Retry once for
-        // better precision, then validate the latest successful reading.
-        if (hr == 1) hr = device_.position(position, qpc);
-        if (hr < 0) {
+        Reading sample;
+        if (const auto hr = read_clock(sample)) {
             failed(hr);
             return false;
         }
@@ -194,18 +219,21 @@ class Session {
             close(State::timeout);
             return false;
         }
-        if (position < status_.clock_position || qpc < status_.qpc_100ns) {
+        const auto previous = status_.clock_position;
+        if (!record_clock(sample)) {
             close(State::discontinuity);
             return false;
         }
-        if (position > status_.clock_position) last_progress_ = now;
-        status_.clock_position = position;
-        status_.qpc_100ns = qpc;
+        if (sample.position > previous) last_progress_ = now;
         return true;
     }
 
     double played_seconds() const noexcept {
         return static_cast<double>(status_.clock_position) / static_cast<double>(status_.clock_frequency);
+    }
+
+    double submitted_seconds() const noexcept {
+        return static_cast<double>(status_.submitted_frames) / status_.carrier_rate_hz;
     }
 
     enum class Request { probe, start, resume, retry };
@@ -276,7 +304,7 @@ class Session {
         ooa_transport_api_v1 api{};
         Snapshot head{};
         const auto result = negotiate(id, queue, settings, format, api, head, request);
-        device_.close(false);
+        device_.close();
         return result;
     }
 
@@ -421,7 +449,7 @@ public:
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(timeout - stalled);
         if (auto hr = device_.wait(static_cast<std::uint32_t>(remaining.count()))) return failed(hr);
         if (!sample_clock(pump_start, timeout)) return status_;
-        const auto end = static_cast<double>(status_.submitted_frames) / status_.carrier_rate_hz;
+        const auto end = submitted_seconds();
         Boundary change;
         const auto state = prepare(played_seconds() > end, &change);
         if (state == State::drained || state == State::incomplete_packet || state == State::discontinuity) {
