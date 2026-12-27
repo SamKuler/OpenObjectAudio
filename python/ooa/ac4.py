@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Callable, Iterable, Iterator, Mapping
 
-from . import (AC4_DIRECT_DUAL_LFE, AC4_OAMD_LAYOUT_TRIM, AC4_WIDE_OBJECTS, Array, CapabilityError, F64, FEATURES,
-               I64, OK, OUT_HEADER, P, U32, unsigned)
+from . import (AC4_BIND_ZONES, AC4_DIRECT_DUAL_LFE, AC4_OAMD_LAYOUT_TRIM, AC4_WIDE_OBJECTS, Array, CapabilityError,
+               F64, FEATURES, I64, OK, OUT_HEADER, P, U32, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 from .scene import SignalSlot, SlotStruct, copy_slots
 
@@ -18,7 +18,6 @@ _AC4_ASF_SEVEN_CHANNELS = 4
 _AC4_DIRECT_OBJECTS = 8
 _AC4_BIND_OAMD = 16
 _AC4_DIRECT_QMF = 4096
-_AC4_BIND_ZONES = 8192
 _AC4_BIND_DIVERGENCE = 16384
 _AC4_HFR = 32768
 _AC4_PRESENTATION_INDEX = 65536
@@ -391,7 +390,7 @@ class Config(C.Structure):
                 library.require("ac4_oamd_divergence")
                 config.required_flags |= _AC4_BIND_DIVERGENCE
             library.require("ac4_oamd_zones")
-            config.required_flags |= _AC4_BIND_ZONES
+            config.required_flags |= AC4_BIND_ZONES
         if direct_lfe:
             library.require("ac4_direct_lfe")
             config.required_flags |= _AC4_DIRECT_LFE

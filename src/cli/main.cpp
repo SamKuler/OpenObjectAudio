@@ -1224,10 +1224,14 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                          supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_DOWNMIX_EQ)},
                      {"mpegh_fd_active_downmix", api.abi_minor >= 124 &&
                          supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_ACTIVE_DOWNMIX)},
+                     {"mpegh_fd_group_downmix", api.abi_minor >= 127 &&
+                         supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX)},
                      {"mpegh_fd_oam_preroll", api.abi_minor >= 125 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PREROLL)},
                      {"ac4_oamd_layout_trim", api.abi_minor >= 125 &&
                          supports(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_LAYOUT_TRIM)},
+                     {"ac4_oamd_snap_trim", api.abi_minor >= 127 &&
+                         supports(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_LAYOUT_TRIM | OOA_AC4_BIND_ZONES)},
                      {"ac4_oamd_trim", api.abi_minor >= 124 &&
                          supports(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_TRIM)},
                      {"ac4_oamd_warp", api.abi_minor >= 123 &&

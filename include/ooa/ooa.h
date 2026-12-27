@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 126u
+#define OOA_ABI_MINOR 127u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2018,7 +2018,9 @@ enum {
        bound direct or A-JOC objects, set this flag and trim_layout
        to include the selected layout's trim in object_updates[].gain.
        Without an explicit trim declaration this applies default trim.
-       Use the same layout for speaker gains. PCM stays pre-gain. */
+       Use the same layout for speaker gains. PCM stays pre-gain.
+       ABI 1.127: combine with OOA_AC4_BIND_ZONES in the capability
+       query to check trim evaluated at the snapped speaker position. */
     OOA_AC4_OAMD_LAYOUT_TRIM = 536870912u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
@@ -2294,7 +2296,11 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        /* ABI 1.126. Query OOA_CAP_MPEGH_FD with this flag alone for the
           48 kHz Baseline Levels 1-4 FD subset (beds and objects), including
           compatible LC signalling. The configuration selects the profile. */
-       OOA_MPEGH_FD_BASELINE = 16777216u };
+       OOA_MPEGH_FD_BASELINE = 16777216u,
+       /* ABI 1.127. Query OOA_CAP_MPEGH_FD_BED_DOWNMIX with this flag
+          alone for authored matrices addressing multiple channel groups.
+          Query only. Use the existing bed downmix options for playback. */
+       OOA_MPEGH_FD_GROUP_DOWNMIX = 33554432u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;

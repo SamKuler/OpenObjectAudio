@@ -34,7 +34,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
           (q.required_flags == OOA_ADM_XML_GZIP || q.required_flags == OOA_ADM_OBJECT_CONTROLS)) &&
         !(q.feature == OOA_CAP_AC4_OAMD &&
           (q.required_flags == OOA_AC4_OAMD_WARP || q.required_flags == OOA_AC4_OAMD_TRIM ||
-           q.required_flags == OOA_AC4_OAMD_LAYOUT_TRIM)) &&
+           q.required_flags == OOA_AC4_OAMD_LAYOUT_TRIM ||
+           q.required_flags == (OOA_AC4_OAMD_LAYOUT_TRIM | OOA_AC4_BIND_ZONES))) &&
         !(q.feature == OOA_CAP_AC4_DIRECT_LFE && q.required_flags == OOA_AC4_DIRECT_DUAL_LFE) &&
         !((q.feature == OOA_CAP_AC4_DIRECT_SLOTS || q.feature == OOA_CAP_AC4_AJOC_SLOTS) &&
           q.required_flags == OOA_AC4_WIDE_OBJECTS) &&
@@ -47,7 +48,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
           (q.required_flags == OOA_MPEGH_FD_GROUP_SPREAD || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY ||
            q.required_flags == OOA_MPEGH_FD_FIXED_SPREAD_REFRESH)) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED_DOWNMIX &&
-          (q.required_flags == OOA_MPEGH_FD_DOWNMIX_EQ || q.required_flags == OOA_MPEGH_FD_ACTIVE_DOWNMIX)) &&
+          (q.required_flags == OOA_MPEGH_FD_DOWNMIX_EQ || q.required_flags == OOA_MPEGH_FD_ACTIVE_DOWNMIX ||
+           q.required_flags == OOA_MPEGH_FD_GROUP_DOWNMIX)) &&
         !(q.feature == OOA_CAP_MPEGH_FD &&
           (q.required_flags == OOA_MPEGH_FD_EARCON || q.required_flags == OOA_MPEGH_FD_BASELINE)) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED && (q.required_flags == OOA_MPEGH_FD_BED_22_2 ||

@@ -113,6 +113,7 @@ MPEGH_FD_FIXED_SPREAD_REFRESH = 1048576
 MPEGH_FD_METADATA_AT_END = 2097152
 MPEGH_FD_OAM_PREROLL = 8388608
 MPEGH_FD_BASELINE = 16777216
+MPEGH_FD_GROUP_DOWNMIX = 33554432
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
@@ -120,6 +121,7 @@ JOC_PHASE_HALF_RATES = 2
 OAR_EXTENDED_TARGETS = 1  # OOA_CAP_OAR_RENDER query only.
 ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
+AC4_BIND_ZONES = 8192
 AC4_DIRECT_DUAL_LFE = 33554432
 AC4_WIDE_OBJECTS = 67108864
 AC4_OAMD_WARP = 134217728
@@ -711,6 +713,11 @@ class Library:
         return self.abi >= (1, 124) and bool(self._capability(
             FEATURES.index("mpegh_fd_bed_downmix"), required_flags=MPEGH_FD_ACTIVE_DOWNMIX).supported)
 
+    def can_decode_mpegh_group_downmix(self) -> bool:
+        """Decode an authored downmix from multiple channel groups (ABI 1.127)."""
+        return self.abi >= (1, 127) and bool(self._capability(
+            FEATURES.index("mpegh_fd_bed_downmix"), required_flags=MPEGH_FD_GROUP_DOWNMIX).supported)
+
     def can_decode_mpegh_oam_priority(self) -> bool:
         """Whether the MPEG-H FD object reader accepts dynamic priority while retaining all objects."""
         return self.abi >= (1, 115) and bool(self._capability(
@@ -1000,6 +1007,11 @@ class Library:
         return self.abi >= (1, 125) and bool(self._capability(
             FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_LAYOUT_TRIM).supported)
 
+    def can_decode_ac4_oamd_snap_trim(self) -> bool:
+        """Apply AC-4 trim at the snapped speaker position (ABI 1.127)."""
+        return self.abi >= (1, 127) and bool(self._capability(
+            FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_LAYOUT_TRIM | AC4_BIND_ZONES).supported)
+
     def can_decode_ac4_direct_wide_objects(self) -> bool:
         """Whether bound direct AC-4 groups can deliver up to 30 full-band signals."""
         return self.abi >= (1, 119) and bool(self._capability(
@@ -1208,6 +1220,7 @@ class Library:
                 "ac4_oamd_warp": self.can_decode_ac4_oamd_warp(),
                 "ac4_oamd_trim": self.can_decode_ac4_oamd_trim(),
                 "ac4_oamd_layout_trim": self.can_decode_ac4_oamd_layout_trim(),
+                "ac4_oamd_snap_trim": self.can_decode_ac4_oamd_snap_trim(),
                 "ac4_direct_wide_objects": self.can_decode_ac4_direct_wide_objects(),
                 "ac4_ajoc_wide_objects": self.can_decode_ac4_ajoc_wide_objects(),
                 "dts_clone": self.can_clone("dts_decode"),
@@ -1276,6 +1289,7 @@ class Library:
                 "mpegh_fd_fixed_spread_refresh": self.can_decode_mpegh_fixed_spread_refresh(),
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_active_downmix": self.can_decode_mpegh_active_downmix(),
+                "mpegh_fd_group_downmix": self.can_decode_mpegh_group_downmix(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_baseline": self.can_decode_mpegh_fd_baseline(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),

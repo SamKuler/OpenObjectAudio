@@ -2981,6 +2981,15 @@ static void layout_trim(ooa_ac4_config config, unsigned enabled) {
     ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_OAMD,
                               .required_flags = OOA_AC4_OAMD_LAYOUT_TRIM};
     ooa_capability_info info = {.struct_size = sizeof(info)};
+#if OOA_ABI_MINOR >= 127
+    q.required_flags |= OOA_AC4_BIND_ZONES;
+    if (api.abi_minor >= 127) {
+        CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    } else {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    }
+    q.required_flags = OOA_AC4_OAMD_LAYOUT_TRIM;
+#endif
     config.required_flags = direct | OOA_AC4_OAMD_LAYOUT_TRIM;
     config.trim_layout = OOA_STEREO;
     if (api.abi_minor < 125) {

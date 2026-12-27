@@ -320,6 +320,12 @@ static void capabilities(const ooa_api_v1* api) {
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
 #endif
+#if OOA_ABI_MINOR >= 127
+    const char* group_downmix = flag_query(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX,
+                                           127, supported[OOA_CAP_MPEGH_FD_BED_DOWNMIX]);
+    const char* snap_trim = flag_query(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_LAYOUT_TRIM | OOA_AC4_BIND_ZONES,
+                                       127, supported[OOA_CAP_AC4_OAMD]);
+#endif
 #if OOA_ABI_MINOR >= 126
     const char* baseline = flag_query(api, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_BASELINE, 126, fd);
 #endif
@@ -396,6 +402,10 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 127
+    printf(",\"mpegh_fd_group_downmix\":%s", group_downmix);
+    printf(",\"ac4_oamd_snap_trim\":%s", snap_trim);
 #endif
 #if OOA_ABI_MINOR >= 126
     printf(",\"mpegh_fd_baseline\":%s", baseline);
