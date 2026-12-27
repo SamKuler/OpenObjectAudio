@@ -273,10 +273,14 @@ class MpeghBlock:
             role = _ROLES[label]
             position = None if index == 3 else (*_ANGLES[index], 1.)
             channels.append(Speaker(role, ROLES[role], 0, position))
-        # In 7.1 with ±110° and a separate rear pair the surround feeds
-        # occupy the side ports. Retain their actual source directions.
-        labels = set(speakers)
-        sides = {"Ls", "Rs", "Lb", "Rb"} <= labels and labels.isdisjoint(("Lss", "Rss"))
+        # A single 7.1 layout may split the ±110° pair and rear pair
+        # across groups. With multiple candidate pairs use only this
+        # group's labels to resolve the reference.
+        sides = False
+        if "Ls" in speakers or "Rs" in speakers:
+            surround = {"Ls", "Rs", "Lb", "Rb"}
+            labels = speakers if any(self.speakers.count(s) > 1 for s in surround) else self.speakers
+            sides = surround.issubset(labels) and {"Lss", "Rss"}.isdisjoint(labels)
         return Element(number + 1, "direct_speakers", ids, tuple(channels), surround_side_pair=sides)
 
     def _motions(self, ids: tuple[int, ...]) -> tuple[Update, ...]:

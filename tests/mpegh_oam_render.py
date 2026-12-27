@@ -286,6 +286,26 @@ class MixedObjects(unittest.TestCase):
                                         for v, row in zip(plane, expected))
                             self.assertLess(error, 1e-6, (code, preroll, block.start_sample, i))
 
+    def test_surround_reference_across_groups(self):
+        if library.abi < (1, 129):
+            self.skipTest("multiple independent beds require ABI 1.129")
+        # The ±110° pair and the rear pair can occupy different groups.
+        # Reversing the rear pair on the wire must still feed the right ports.
+        rear = (flexible((9, True)), (('P', (13, 12)),))
+        groups = (*oam.SPLIT_BED, rear)
+        cfg, *units = oam.grouped(channel_groups=groups, lengths=True)
+        cfg = bytes([0x0d]) + cfg[1:]  # LC Level 3 for eleven source signals.
+
+        def rendered(separate):
+            with library.mpegh_reader(input_mode='access_unit', raw_config=cfg, objects=True,
+                                      separate_beds=separate) as reader:
+                frames = [b.scene() for b in reader.decode(units)]
+            self.assertEqual(len(frames), 2)
+            with library.renderer('7.1', sample_rate=48000) as renderer:
+                return [renderer.process(scene).planes for scene in frames]
+
+        self.assertEqual(rendered(True), rendered(False))
+
     def test_separate_beds_before_objects(self):
         if library.abi < (1, 129):
             self.skipTest("multiple independent beds require ABI 1.129")
