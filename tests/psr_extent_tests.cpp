@@ -420,6 +420,39 @@ void paired_folds(const auto& equator, const auto& hull, const auto& folds) {
 }
 
 #ifdef OOA_PSR_QUAD
+void polar_crossings() {
+    using namespace ooa::detail::psr;
+    constexpr auto layout = PsrLayout::surround_7_1_4;
+    constexpr ooa::PointSpread spread{0, 1, 347., 319.};
+    ExtentScratch scratch;
+    const auto visit = [&](double az, double el, std::optional<bool> reuse = {}) {
+        if (reuse) {
+            auto copy = scratch;
+            const ExtentScratch::Key key{layout, el, spread.first, spread.second, true};
+            const auto start = copy.resume(az, el, &key);
+            if (start.seed_base || *reuse == (start.seed_polar || start.missing_polar))
+                throw std::runtime_error("unexpected PSR candidate refresh at a crossing");
+        }
+        const auto expected = angular_power(layout, az, el, true, spread, nullptr);
+        const auto actual = angular_power(layout, az, el, true, spread, &scratch);
+        if (actual.power != expected.power || actual.total != expected.total)
+            throw std::runtime_error("polar history changed PSR power");
+    };
+    // Interleave four tracks, one crossing the longitude seam. Reverse
+    // immediately, then turn far enough to require fresh polar guesses.
+    constexpr std::array centres{-135., -60., 45., 180.};
+    for (int i = 12; i >= 0; --i) {
+        for (double centre : centres) {
+            const auto az = std::remainder(centre - (i - .5) * .125, 360.);
+            visit(az, (i - .5) * .0625, i ? std::nullopt : std::optional{true});
+        }
+    }
+    for (double centre : centres) {
+        visit(centre - .0625, .03125, true);
+        visit(std::remainder(centre + 1., 360.), -.03125, false);
+    }
+}
+
 void cap_candidate_interiors() {
     using namespace ooa::detail::psr;
     constexpr auto layout = PsrLayout::surround_7_1_4;
@@ -811,6 +844,7 @@ int main() {
         paired_folds<PsrLayout::surround_7_1>(equator7, virtual7, folds7);
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
 #ifdef OOA_PSR_QUAD
+        polar_crossings();
         cap_candidate_interiors();
         cap_candidate_boundaries();
         cap_column_weights(std::nullopt);

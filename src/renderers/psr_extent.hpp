@@ -245,6 +245,27 @@ struct CapGrid {
 #endif
     }
 
+#ifdef OOA_PSR_QUAD
+    template<class Slot>
+    OOA_PSR_INLINE static void stage(const Ring& ring, Vector p, Vector u, Vector v, Slot* out) noexcept {
+        constexpr unsigned n = bearings.size();
+        const auto z = ring.z;
+        // Two adjacent rays fill three vectors in XYZ order.
+        // The middle vector spans the bearing boundary.
+        static_assert(n % 2 == 0 && sizeof(Slot) * 2 == sizeof(Pair) * 3);
+        for (unsigned j = 0; j < n; j += 2) {
+            Pair x, y;
+            std::memcpy(&x, ring.offsets.x.data() + j, sizeof(x));
+            std::memcpy(&y, ring.offsets.y.data() + j, sizeof(y));
+            const auto xy = CapGrid<Pair>::coordinate(x[0], y[0], z, Pair{p.x, p.y}, Pair{u.x, u.y}, Pair{v.x, v.y});
+            const auto zx = CapGrid<Pair>::coordinate(x, y, z, Pair{p.z, p.x}, Pair{u.z, u.x}, Pair{v.z, v.x});
+            const auto yz = CapGrid<Pair>::coordinate(x[1], y[1], z, Pair{p.y, p.z}, Pair{u.y, u.z}, Pair{v.y, v.z});
+            const std::array packed{xy, zx, yz};
+            std::memcpy(out + j, packed.data(), sizeof(packed));
+        }
+    }
+#endif
+
     template<class Layout = std::nullopt_t>
     RayHint* samples(T az, double weight, GridStart initial, auto visit,
                      [[maybe_unused]] Layout layout = std::nullopt) const noexcept {
@@ -298,19 +319,7 @@ struct CapGrid {
                 if constexpr (adjacent) {
                     if (cursor) {
 #ifdef OOA_PSR_QUAD
-                        // Two adjacent rays fill three vectors in XYZ order.
-                        // The middle vector spans the bearing boundary.
-                        static_assert(n % 2 == 0 && sizeof(Slot) * 2 == sizeof(Pair) * 3);
-                        for (unsigned j = 0; j < n; j += 2) {
-                            Pair x, y;
-                            std::memcpy(&x, ring.offsets.x.data() + j, sizeof(x));
-                            std::memcpy(&y, ring.offsets.y.data() + j, sizeof(y));
-                            const auto xy = CapGrid<Pair>::coordinate(x[0], y[0], z, Pair{p.x, p.y}, Pair{u.x, u.y}, Pair{v.x, v.y});
-                            const auto zx = CapGrid<Pair>::coordinate(x, y, z, Pair{p.z, p.x}, Pair{u.z, u.x}, Pair{v.z, v.x});
-                            const auto yz = CapGrid<Pair>::coordinate(x[1], y[1], z, Pair{p.y, p.z}, Pair{u.y, u.z}, Pair{v.y, v.z});
-                            const std::array packed{xy, zx, yz};
-                            std::memcpy(rays.data() + i * n + j, packed.data(), sizeof(packed));
-                        }
+                        stage(ring, p, u, v, rays.data() + i * n);
 #else
                         for (unsigned j = 0; j < n; ++j) rays[i * n + j] = Slot{make_ray(ring.offset(j))};
 #endif
@@ -1002,7 +1011,82 @@ struct ExtentScratch {
     std::array<History, 4> histories{};
     std::uint64_t clock{};
 
-    GridStart resume(double az, double el) noexcept {
+#ifdef OOA_PSR_QUAD
+    // The widest caps sweep a full moving turn and a fixed half turn.
+    // Near the equator, keep the other polar orientation for each track.
+    // These are guesses only. Every ray still passes the same strict
+    // projection, correction and ordered fallback at its actual position.
+    struct PolarHints {
+        static constexpr unsigned size = cap / 2;
+        static constexpr unsigned passes = 6;
+        std::array<std::array<RayHint, size>, longitudes> hints{};
+        unsigned ready{};
+        double azimuth{}, elevation{}, width{}, aperture{};
+        double last_azimuth{}, last_elevation{};
+
+        // Spread the opposite orientation's initial selection over several
+        // visits. Each visit prepares at most one sixth of the polar rays.
+        void advance() noexcept {
+            const CapGrid grid(elevation, aperture);
+            const auto end = ready + longitudes / passes;
+            unsigned column = 0;
+            spread_axis(azimuth, width, true, [&](double longitude, double, bool) {
+                if (column++ != ready || ready == end) return;
+                const auto [p, east, north, u, v] = grid.basis(longitude);
+                struct Slot { Vector ray; };
+                std::array<Slot, size> rays;
+                for (unsigned row = 0; row < grid.count; ++row)
+                    grid.stage(grid.rings[row], p, u, v, rays.data() + row * bearings.size());
+                seed_column74(rays.data(), size, hints[ready++].data());
+            });
+        }
+
+        [[gnu::noinline]] bool prepare(const Key& key, double az, bool crossed, RayHint* dest) noexcept {
+            const auto previous = std::exchange(last_azimuth, az);
+            const auto before = std::exchange(last_elevation, key.elevation);
+            if (width != key.width || aperture != key.height) {
+                width = key.width;
+                aperture = key.height;
+                ready = 0;
+                return false;
+            }
+            if (crossed) {
+                // Keep the departing side for a quick reversal. A partial
+                // or distant prediction costs more retries than reseeding.
+                const bool use = ready == longitudes &&
+                    std::abs(std::remainder(az - azimuth, 360.)) + std::abs(key.elevation - elevation) < .5;
+                for (unsigned i = 0; i < longitudes; ++i) {
+                    auto* original = dest + (2 * i + 1) * size;
+                    if (use) {
+                        const auto incoming = hints[i];
+                        std::copy_n(original, size, hints[i].begin());
+                        std::copy_n(incoming.begin(), size, original);
+                    } else std::copy_n(original, size, hints[i].begin());
+                }
+                azimuth = previous;
+                elevation = before;
+                ready = before == 0 ? 0 : longitudes;
+                return use;
+            }
+            if (ready == longitudes || std::abs(key.elevation) >= std::abs(before)) return false;
+            if (!ready) {
+                // Estimate the first centre on the far side, half a step
+                // beyond zero. Allow variable spacing between visits.
+                const double step = before - key.elevation;
+                if (std::abs(key.elevation) > 2 * passes * std::abs(step) ||
+                    std::abs(key.elevation) < (passes / 2) * std::abs(step)) return false;
+                const auto ahead = key.elevation / step + .5;
+                azimuth = az + ahead * std::remainder(az - previous, 360.);
+                elevation = -.5 * step;
+            }
+            advance();
+            return false;
+        }
+    };
+    std::array<PolarHints, 4> opposite{};
+#endif
+
+    GridStart resume(double az, double el, [[maybe_unused]] const Key* key = nullptr) noexcept {
         const auto current = direction(az, el);
 
         // After a seek two tracks can be nearer to one another than to
@@ -1018,9 +1102,23 @@ struct ExtentScratch {
         const bool refresh = nearest < std::cos((cell_degrees / 4.) * std::numbers::pi / 180);
         const bool crossed = (best->centre.z < 0) != (current.z < 0);
         const double previous_polar = best->centre.z * best->centre.z;
+        GridStart start{best->hints.data(), refresh, refresh || crossed, previous_polar == 1., previous_polar == 0.};
+#ifdef OOA_PSR_QUAD
+        auto& other = opposite[best - histories.begin()];
+        if (refresh) other.width = 0.;
+        // Both moving and fixed longitudes are present above 330 degrees.
+        // Above 300 degrees each column has all six rings.
+        if (key && key->arc_cap && key->layout == PsrLayout::surround_7_1_4 &&
+            key->width > 330. && key->width < 360. && key->height > 300. && std::abs(el) < 1.) {
+            if (other.prepare(*key, az, crossed, start.hints)) {
+                start.seed_polar = false;
+                start.missing_polar = false;
+            }
+        } else other.width = 0.;
+#endif
         best->used = ++clock;
         best->centre = current;
-        return {best->hints.data(), refresh, refresh || crossed, previous_polar == 1., previous_polar == 0.};
+        return start;
     }
 };
 
@@ -1194,7 +1292,7 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         const ExtentScratch::Key key{layout, el, spread.first, spread.second, arc_cap};
         const auto* saved = scratch && spread.first > 330 ? scratch->find_half(key) : nullptr;
         // A collapsed pole has one fixed longitude. Keep the moving grid intact.
-        auto hint = scratch && !collapsed ? scratch->resume(az, el) : GridStart{};
+        auto hint = scratch && !collapsed ? scratch->resume(az, el, &key) : GridStart{};
         // A specialized sweep only selects the hemisphere inside the ray loop.
         // Keep dense dispatch on targets where contraction changes rounding.
         const auto sweep = [&](auto target) {
