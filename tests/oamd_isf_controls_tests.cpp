@@ -151,12 +151,12 @@ void matrix_only_30_tracks() {
     for (const auto& [packet, db] : {std::pair{height_packet, -12.}, {constant_packet, -12.}, {equal_packet, -6.}}) {
         const auto config_frame = decode(packet);
         const auto& config = std::get<OamdTrim>(config_frame.elements.at(1).data).configs.at(7);
+        oamd_render::IsfProjections projections(*target, config, false);
         for (std::size_t r = 0; r < table.inputs.size(); ++r) {
             const auto slot = table.inputs[r];
-            auto selected = config;
-            if (slot.ring == OamdRing::middle && config.surround_db) selected.mode = OamdTrimMode::disabled;
+            const bool exempt = slot.ring == OamdRing::middle && config.surround_db;
             std::vector<double> row;
-            CHECK(oamd_render::isf_control_row(*target, slot, selected, false, row) == Error::none);
+            CHECK(projections.row(slot, row, exempt) == Error::none);
             CHECK(row.size() == 10 && row[3] == 0);
             for (std::size_t col = 0; col < table.outputs.size(); ++col) {
                 const auto factor = slot.ring == OamdRing::middle ? 1. : std::pow(10., db / 20);
@@ -591,12 +591,13 @@ void reference_matrix_oracle() {
             const ReversedTable reversed_target(table), reversed_ref(ref);
             const std::array bank{reversed_ref.view(), reversed_target.view()};
             CHECK(oamd_render::prepare_isf(*target, std::span(bank).first(p == 4 ? 1 : 2)) == Error::none);
+            const bool warp = p == 1 || p == 3 || p == 4;
+            oamd_render::IsfProjections ordered(*original, trim, warp), reversed(*target, trim, warp);
             for (std::size_t i = 0; i < table.inputs.size(); ++i) {
-                const bool warp = p == 1 || p == 3 || p == 4;
                 const auto expected = reference_row(fmt, p, i, trim, warp);
                 std::vector<double> actual, normal_order;
-                CHECK(oamd_render::isf_control_row(*target, table.inputs[i], trim, warp, actual) == Error::none);
-                CHECK(oamd_render::isf_control_row(*original, table.inputs[i], trim, warp, normal_order) == Error::none);
+                CHECK(reversed.row(table.inputs[i], actual) == Error::none);
+                CHECK(ordered.row(table.inputs[i], normal_order) == Error::none);
                 CHECK(actual.size() == layout.size());
                 CHECK(std::ranges::equal(actual, std::views::reverse(normal_order)));
                 double row_energy{};

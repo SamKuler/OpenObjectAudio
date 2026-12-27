@@ -157,12 +157,13 @@ Gains polar_bed(const Target& target, OamdSpeaker label, double depth_shift) {
     return distribute(target, direction, all, 0, false);
 }
 
-Error polar_isf(const Target& target, OamdIsfSlot slot, const OamdTrimConfig& trim, bool warp, Gains& row) {
-    const auto& geometry = *target.polar;
+Error IsfProjections::row(OamdIsfSlot slot, Gains& row, bool exempt) {
+    if (!target_.polar) return project(target_, slot, row, exempt);
+    const auto& geometry = *target_.polar;
     Gains sends;
-    const auto status = isf_control_row(geometry.isf_room, slot, trim, warp, sends);
+    const auto status = project(geometry.isf_room, slot, sends, exempt);
     if (status != Error::none) return status;
-    row.assign(target.layout.size(), 0);
+    row.assign(target_.layout.size(), 0);
     for (std::size_t i = 0; i < sends.size(); ++i) {
         const auto& weights = geometry.projection[i];
         for (std::size_t ch = 0; ch < weights.size(); ++ch)

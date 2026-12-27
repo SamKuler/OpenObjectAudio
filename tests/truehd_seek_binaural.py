@@ -154,6 +154,44 @@ class BinauralSeekTests(SeekCase):
                                       '--interval', '80', '--max-checkpoints', '4')
         self.assertEqual([s['frames'] for s in stats['segments']], [832, 836])
 
+    def test_angular_isf_with_head_motion_and_edit_replay(self):
+        if self.library is None or not self.library.feature_support('truehd_isf'):
+            self.skipTest('scene API and ISF coefficients required')
+        from fixtures.mix_resample import resample
+        from truehd_containers import access_units, audible, edit_list
+        from truehd_fragmented import retimed
+        from truehd_render_isf import shared_angular_stream
+
+        # Replay the second transition twice, including the restart.
+        # Window one extends into encoder padding. Its following empty
+        # edit covers movie frames [620,629) and contributes five samples.
+        edits = edit_list((1291, 620), (-1, 9), (621, 242), (7, 410), (661, 202))
+        spans = [(646, 947), 5, (311, 432), (4, 209), (331, 432)]
+        poses = [(0, turn(.7)), (257, turn(-1, .2)), (740, turn(.8)), (980, turn(-.3))]
+        cuts = [(732, 1), (295, 16), (10, 62), (335, 47), (0, 733), (10, 62)]
+        for clock in ('pcm', 'metadata-48k'):
+            stream, sources = shared_angular_stream(clock)
+            raw = b''.join(struct.pack('<15f', *row) for row in sources)
+            self.check_ranges(stream, raw, 15, [(1279, 82), (0, 1893), (636, 91)],
+                              '--presentation', '3', '--interval', '80')
+            movie = retimed(access_units(stream), 96000, rate=96000, movie_clock=96000, edits=edits)
+            options = ('--profile', 'ooa-isf-reference-v1', '--evolution-clock', clock)
+            # The speaker test checks this 7.1.4 bed against signed matrix
+            # arithmetic. Filter all 1893 frames at once on the scene API.
+            bed = self.render(stream, '7.1.4', *options)
+            rows = list(struct.iter_unpack('<12f', bed))
+            filtered = resample(rows + [(0.,) * 12], 96000, 48000)
+            scene = self.motion_scene(tuple(array.array('f', column) for column in zip(*filtered)))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = self.poses_file(tmp, poses)
+                for name in FILTERS:
+                    with self.subTest(clock=clock, filters=name):
+                        args = ('binaural', '--binaural-96k', *options, '--head-poses', path, '--filters', name)
+                        pcm = self.motion_reference(scene, poses, name)
+                        expected = audible(pcm, spans, EARS.size)
+                        self.assertEqual(self.render(movie, *args), expected)
+                        self.check_ranges(movie, expected, 2, cuts, '--target', *args, '--interval', '80')
+
     def test_binaural_96k_clocks_and_tail(self):
         from truehd_native_rate import motion96
         from truehd_probe import SMPTE_TIMESTAMP

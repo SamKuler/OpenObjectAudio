@@ -48,7 +48,6 @@ struct Target {
 [[nodiscard]] OamdRenderError prepare_polar(Target&, std::span<const OamdIsfMatrixView>);
 [[nodiscard]] Gains polar_gains(const Target&, XYZ, OamdZones, bool snap, const XYZ& size, double divergence);
 [[nodiscard]] Gains polar_bed(const Target&, OamdSpeaker, double depth_shift);
-[[nodiscard]] OamdRenderError polar_isf(const Target&, OamdIsfSlot, const OamdTrimConfig&, bool warp, Gains&);
 [[nodiscard]] std::optional<Target> qualify(SpeakerLayout layout);
 [[nodiscard]] Gains bed_gains(const Target&, const OamdBedSlot&, std::span<const OamdSlot>);
 
@@ -68,9 +67,27 @@ struct Target {
 }
 [[nodiscard]] OamdRenderError prepare_isf(Target& target, std::span<const OamdIsfMatrixView> tables);
 [[nodiscard]] const std::vector<float>* isf_row(const IsfMatrices& matrices, OamdIsfSlot slot);
-[[nodiscard]] OamdRenderError isf_control_row(const Target& target, OamdIsfSlot slot,
-                                              const OamdTrimConfig& trim, bool warp,
-                                              std::vector<double>& row);
+
+// One gain endpoint selects one layout, warp and trim config. M and U/L/Z
+// have separate controls. Exempt slots share only the global warp.
+class IsfProjections {
+public:
+    IsfProjections(const Target& target, const OamdTrimConfig& trim, bool warp)
+        : target_(target), trim_(trim), warp_(warp) {}
+    [[nodiscard]] OamdRenderError row(OamdIsfSlot slot, Gains& result, bool exempt = false);
+
+private:
+    const Target& target_;
+    OamdTrimConfig trim_;
+    bool warp_;
+    struct Send {
+        double gain;
+        Gains moved; // Empty at the original reference direction.
+    };
+    using Layer = std::array<std::optional<Send>, isf_reference_roles.size()>;
+    std::optional<Layer> listener_, vertical_, untrimmed_;
+    [[nodiscard]] OamdRenderError project(const Target&, OamdIsfSlot, Gains&, bool exempt);
+};
 
 [[nodiscard]] std::pair<OamdRenderError, std::optional<Target>> setup(OamdRenderConfig& config);
 [[nodiscard]] const OamdTrim* controls_of(const OamdFrame& native);

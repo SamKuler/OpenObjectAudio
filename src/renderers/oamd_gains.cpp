@@ -471,17 +471,11 @@ const OamdTrim* controls_of(const OamdFrame& native) {
 }
 
 namespace {
-OamdTrimConfig select_trim(const OamdTrim* trim, const Target& target, std::size_t slot) {
-    OamdTrimConfig result{};
-    if (trim) {
-        if (!trim->disable_for_object.empty() && trim->disable_for_object[slot]) {
-            result.mode = OamdTrimMode::disabled;
-        } else if (trim->mode == OamdTrimMode::custom) {
-            result = trim->configs[detail::TrimLayout{target.mid, target.top}.config()];
-        } else
-            result.mode = trim->mode;
-    }
-    return result;
+OamdTrimConfig select_trim(const OamdTrim* trim, const Target& target) {
+    if (!trim) return {};
+    if (trim->mode == OamdTrimMode::custom)
+        return trim->configs[detail::TrimLayout{target.mid, target.top}.config()];
+    return {.mode = trim->mode};
 }
 } // namespace
 
@@ -557,6 +551,9 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
     // The OOA native profiles apply warp to 5.1.X only.
     const bool warp = target.mid == 2 && controls && controls->warp_mode == 1;
     const bool room_controls = uses_ooa_room_controls(target);
+    const auto configured = select_trim(controls, target);
+    const OamdTrimConfig disabled{.mode = OamdTrimMode::disabled};
+    IsfProjections projections(target, configured, warp);
     const auto& objects = update.objects;
     gains.assign(objects.size(), std::vector<float>(target.layout.size()));
     for (std::size_t i = 0; i < objects.size(); ++i) {
@@ -565,7 +562,8 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
         if (!state.active) continue;
         if (state.additional_table_data.bit_count) return Error::unsupported_element;
         if (!state.gain_db.value) return unavailable(state.gain_db.origin, diagnostic);
-        const auto selected = select_trim(controls, target, i);
+        const bool exempt = controls && !controls->disable_for_object.empty() && controls->disable_for_object[i];
+        const auto& selected = exempt ? disabled : configured;
         if (!room_controls && (selected.balance_listener || selected.balance_top_bottom))
             return Error::unsupported_balance;
         const auto& slot = native.program.slots[i];
@@ -594,9 +592,7 @@ Error calculate(const Target& target, const std::optional<OamdTargetScreen>& scr
                 }
             }
         } else if (const auto* isf = std::get_if<OamdIsfSlot>(&slot)) {
-            const auto calculate_isf = target.polar ? polar_isf : isf_control_row;
-            if (const auto error = calculate_isf(target, *isf, selected, warp, row); error != Error::none)
-                return error;
+            if (const auto error = projections.row(*isf, row, exempt); error != Error::none) return error;
         } else if (const auto err =
                        dynamic_gains(target, screen, state, slot, selected, warp, row, diagnostic);
                    err != Error::none) {

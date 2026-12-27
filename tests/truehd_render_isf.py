@@ -6,7 +6,8 @@ import sys
 from typing import NamedTuple
 import unittest
 
-from truehd_fourth import evolution, fourth, minor
+from truehd_fourth import audio_unit, evolution, fourth, header, matrix as fourth_matrix, minor, plain_block
+from truehd_matrix import segment
 from truehd_probe import BED, ISF, MIXED
 from truehd_render import LAYOUTS, RenderCase, objects
 
@@ -142,16 +143,18 @@ class Control(NamedTuple):
     listener: float = 0
     upper: float = 0
 
-    def bits(self, count, *, config=None):
+    def bits(self, count, *, config=None, exempt=None):
         # TS 103 420 §5.5.12: presence bits run from listener to centre,
-        # while the values follow in the reverse order. Exempt the last slot.
+        # while the values follow in the reverse order.
         levels = {6: 0, -3: 6, -6: 8, -12: 12, -16: 14, -36: 15}
         fields = (self.centre, self.surround, self.height, self.upper, self.listener)
         entry = '00' + ''.join('1' if v else '0' for v in reversed(fields))
         entry += ''.join(f'{levels[v]:04b}' for v in fields[:3] if v)
         entry += ''.join(f'{int(v > 0)}{int(abs(v)*16)-1:04b}' for v in fields[3:] if v)
         entries = entry * 9 if config is None else '1' * config + entry + '1' * (8 - config)
-        return f'{int(self.warp):02b}0010' + entries + '1' + '0' * (count - 1) + '1'
+        if exempt is None:
+            exempt = {count - 1}
+        return f'{int(self.warp):02b}0010' + entries + '1' + ''.join(str(int(i in exempt)) for i in range(count))
 
 
 ANGULAR = (Control(True, 6, -16, -3, .125, -.375),
@@ -192,16 +195,18 @@ def pan(outputs, role, y):
     return result
 
 
-def angular_rows(code, target, profile, control, *, playback=None):
+def angular_rows(code, target, profile, control, *, playback=None, exempt=None):
     playback = playback or target
     outputs = LAYOUTS[target].split()
     base = (overlap_rows if profile == 5 else isf_rows)(code, target)
+    if exempt is None:
+        exempt = {len(base) - 1}
     sends = isf_rows(code, '5.1.4')
     roles = LAYOUTS['5.1.4'].split()
     result = []
     for i, (row, ref) in enumerate(zip(base, sends)):
         # Exemption bypasses trim and balance, leaving warp independent.
-        applied = Control() if profile == 1 or i == len(base)-1 else control
+        applied = Control() if profile == 1 or i in exempt else control
         middle = i < int(code[0])
         balance = applied.listener if middle else applied.upper
         height = 0 if middle else applied.height
@@ -311,7 +316,97 @@ def changing_reference(fmt, stream, controls, scale, clock, target, profile):
     return pcm
 
 
+# Exempt interleaved M, U and L slots. The mask changes with the endpoint.
+EXEMPT = ({0, 3, 7, 11, 13}, {1, 5, 8, 12}, {2, 4, 9, 14})
+
+
+def shared_angular_stream(clock):
+    """96 kHz SR7530. FBA masks 15, 14 and 12 share a changing prefix."""
+    # Each declaration has two blocks. At the second, every third slot
+    # switches off, the next moves to -6 dB, the last reuses its gain.
+    timing = '0101001' + '0000001110001' + '0000011110000' + '1'
+    events = {}
+    scale = 1 if clock == 'pcm' else 2
+    for phase, (anchor, end) in enumerate(((0, 685), (653, 1319), (1287, 1920))):
+        second = ('10', '001' + '10010100' + '10', '0100')
+        states = ''.join('00010' + second[(i + phase) % 3] for i in range(15))
+        trim = ANGULAR[phase].bits(15, exempt=EXEMPT[phase])
+        payload = objects('01110' + '0' + '0010' + '100', states, timing=timing, trim=trim)
+        # Odd PCM instants round up when authored on the metadata clock.
+        start = (anchor + scale - 1) // scale
+        duration = (end + scale - 1) // scale - start
+        for au in ((0,), (7, 8), (15, 16))[phase]:
+            events[au] = evolution(payload, start - au * 80 // scale, duration=duration)
+
+    data, sources = bytearray(), []
+    change = fourth_matrix([(3, 5, 0, 0, {3: -16, 12: 40})], [1, -1], channels=15)
+    check = 0
+    for au in range(24):
+        phase, local = divmod(au, 8)
+        # Rotate the matrix output from M4 to U2 to L2.
+        rotate = 5 * phase
+        order = [(i + rotate) % 15 for i in range(15)]
+        time = (65521 + au * 80) % 65536
+        values = [(-1)**(au+i) * (11 + (7*i + 19*au) % 45) for i in range(15)]
+        first = ((0, 2, 6, 8), (0, 0, 6, 8), (0, 0, 0, 8))[phase]
+        parts = []
+        for lo, hi, sync in zip(first, (2, 6, 8, 15), (0x31ea, 0x31ea, 0x31eb, 0x31ec)):
+            if local:
+                part = plain_block(values[lo:hi], size=80)
+            elif hi == 15:
+                part = segment(lo, values[lo:], sync=sync, time=time, check=check, assignment=order,
+                               lengths=(80,), steps=[0]*8 + [14]*7, controls=change)
+                check = 0
+            else:
+                part = segment(lo, values[lo:hi], sync=sync, time=time, lengths=(80,), steps=[14]*hi)
+            parts.append(part)
+        head = b'' if local else header(FORMATS[4][0], 3-phase, rate=1)
+        data += audio_unit(head, parts, events.get(au, b''), time - 80, 27 if au == 23 else 0)
+
+        # 31EC overwrites shared column 3 using the fourth substream's
+        # column 12 before ch_assign. The other columns cancel in the XOR.
+        # Steps of 2^14, five fractional bits and a Q16 tick leave
+        # a denominator of 2^(5+16-14) before the integer floor.
+        base = (local - 16) * values[3] + (40 - local) * values[12]
+        for n in range(80):
+            x = (base * 65536 + 819 * n * (values[3] - values[12])) // 128
+            for byte in ((x & 0xffffff) << 3).to_bytes(4, 'big'):
+                check ^= byte
+            row = [v / 512 for v in values]
+            row[3] = x / 2**23
+            sources.append(row[-rotate:] + row[:-rotate])
+    return data, sources[:-27]
+
+
+def shared_reference(sources, clock, target, profile):
+    # Render the two endpoint responses separately. The second block
+    # interrupts the first after exactly 64 of its 129 steps.
+    starts = (32, 685, 1319) if clock == 'pcm' else (32, 686, 1320)
+    old = [[0.] * len(LAYOUTS[target].split())] * 15
+    pcm = [tuple(old[0])] * starts[0]
+    for phase, (start, end) in enumerate(zip(starts, (*starts[1:], len(sources)))):
+        full = angular_rows('7530', target, profile, ANGULAR[phase], exempt=EXEMPT[phase])
+        updated = [[x * (0., 10**(-6/20), 1.)[(i+phase) % 3] for x in row] for i, row in enumerate(full)]
+        endpoints = (reference(sources[start:end], matrix) for matrix in (old, full, updated))
+        for n, rows in enumerate(zip(*endpoints)):
+            p, q = min(64, n+1) / 129, min(65, max(0, n-63)) / 65
+            pcm.append(tuple((a*(1-p) + b*p)*(1-q) + c*q for a, b, c in zip(*rows)))
+        old = updated
+    return pcm
+
+
 class TruehdRenderIsfTests(RenderCase):
+    def test_angular_controls_after_shared_matrix_reassignment(self):
+        for clock in ('pcm', 'metadata-48k'):
+            data, sources = shared_angular_stream(clock)
+            for target, profile, name in (('2.0', 3, 'ooa-isf-reference-v1'),
+                                          ('7.1.4', 3, 'ooa-isf-reference-v1'),
+                                          ('9.1.6', 4, 'ooa-isf-916-approx-v1'),
+                                          ('5.1.6', 5, 'ooa-isf-overlap-v1')):
+                with self.subTest(target=target, clock=clock):
+                    raw = self.render(data, target, '--profile', name, '--evolution-clock', clock)
+                    self.compare(raw, shared_reference(sources, clock, target, profile), delta=2e-7)
+
     def test_polar_trim_reannounced_across_restart(self):
         # M1, M4 and U1 stay constant. Only the control transition can
         # reverse the polarity of R (stereo) or Tfr (top-front pair).

@@ -104,7 +104,7 @@ void neutral_rows() {
             for (std::size_t i = 0; i < t.inputs.size(); ++i) {
                 for (const auto& trim : {OamdTrimConfig{}, disabled_trim()}) {
                     std::vector<double> row;
-                    CHECK(oamd_render::isf_control_row(target, t.inputs[i], trim, false, row) == Error::none);
+                    CHECK(oamd_render::IsfProjections(target, trim, false).row(t.inputs[i], row) == Error::none);
                     CHECK(row.size() == layout.size());
                     for (std::size_t out = 0; out < layout.size(); ++out) {
                         const auto it = shared.find(layout[out].role);
@@ -128,14 +128,14 @@ void refusals() {
     std::vector<double> row;
     for (auto profile : {OamdRenderProfile::native_room_s420_s448_v2, OamdRenderProfile::ooa_room_v1, reference_v1}) {
         const auto target = prepared(layout, profile);
-        CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
+        CHECK(oamd_render::IsfProjections(target, {}, false).row(slot, row) == Error::missing_isf_matrix);
     }
     for (const auto omitted : {mode_704, mode_504}) {
         std::vector<OamdIsfMatrixView> tables;
         for (std::size_t k = 0; k < std::size(isf_matrices); ++k)
             if (k % 10 != omitted) tables.push_back(isf_matrices[k]);
         const auto target = prepared(layout, approx, tables);
-        CHECK(oamd_render::isf_control_row(target, slot, {}, false, row) == Error::missing_isf_matrix);
+        CHECK(oamd_render::IsfProjections(target, {}, false).row(slot, row) == Error::missing_isf_matrix);
     }
     CHECK(!OamdRenderer::supports_profile(static_cast<OamdRenderProfile>(7)));
     CHECK(OamdRenderer::supports_profile(overlap));
@@ -161,10 +161,10 @@ void reference_elsewhere() {
                     for (bool w : {false, true}) {
                         if (w && !supports_warp) continue;
                         std::vector<double> a, b;
-                        CHECK(oamd_render::isf_control_row(ours, slot, trim, w, a) == Error::none);
-                        CHECK(oamd_render::isf_control_row(theirs, slot, trim, w, b) == Error::none);
+                        CHECK(oamd_render::IsfProjections(ours, trim, w).row(slot, a) == Error::none);
+                        CHECK(oamd_render::IsfProjections(theirs, trim, w).row(slot, b) == Error::none);
                         CHECK(a == b);
-                        CHECK(oamd_render::isf_control_row(extended, slot, trim, w, a) == Error::none);
+                        CHECK(oamd_render::IsfProjections(extended, trim, w).row(slot, a) == Error::none);
                         CHECK(a == b);
                         ++rows;
                     }
@@ -196,7 +196,7 @@ void overlap_rows() {
             const auto target = prepared(make_oamd_layout(preset), overlap, partial);
             std::vector<double> gains;
             const auto slot = table(0, mode).inputs.front();
-            CHECK(oamd_render::isf_control_row(target, slot, {}, false, gains) == Error::missing_isf_matrix);
+            CHECK(oamd_render::IsfProjections(target, {}, false).row(slot, gains) == Error::missing_isf_matrix);
         }
         for (const auto& layout : orders(preset)) {
             const auto target = prepared(layout, overlap);
@@ -205,7 +205,7 @@ void overlap_rows() {
                 std::set<Role> driven;
                 for (std::size_t i = 0; i < t.inputs.size(); ++i) {
                     std::vector<double> gains;
-                    CHECK(oamd_render::isf_control_row(target, t.inputs[i], {}, false, gains) == Error::none);
+                    CHECK(oamd_render::IsfProjections(target, {}, false).row(t.inputs[i], gains) == Error::none);
                     std::map<Role, double> row;
                     for (std::size_t j = 0; j < layout.size(); ++j) row[layout[j].role] = gains[j];
                     CHECK(row.at(Role::lfe) == 0);
@@ -367,11 +367,12 @@ void controlled_rows() {
         const auto target = prepared(layout, approx);
         for (unsigned fmt = 0; fmt < 6; ++fmt) {
             const auto& t = table(fmt, mode_704);
-            for (std::size_t i = 0; i < t.inputs.size(); ++i)
-                for (const auto& trim : trims) {
+            for (const auto& trim : trims) {
+                oamd_render::IsfProjections projections(target, trim, false);
+                for (std::size_t i = 0; i < t.inputs.size(); ++i) {
                     const auto expected = oracle_row(fmt, i, trim);
                     std::vector<double> row;
-                    CHECK(oamd_render::isf_control_row(target, t.inputs[i], trim, false, row) == Error::none);
+                    CHECK(projections.row(t.inputs[i], row) == Error::none);
                     for (std::size_t out = 0; out < layout.size(); ++out) {
                         const auto role = layout[out].role;
                         const double want = role == Role::lfe ? 0. : expected.at(role);
@@ -384,6 +385,7 @@ void controlled_rows() {
                     }
                     ++rows;
                 }
+            }
         }
     }
     CHECK(wide > .1 && top_side > .1);
