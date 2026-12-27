@@ -233,6 +233,7 @@ struct VirtualHull {
         return gains;
     }
 
+    template<bool Point = false>
     OOA_PSR_INLINE Gains pan(Vector p, const Folds& folds, RayHint* hint = nullptr) const noexcept {
         // Pin which product is rounded first. Loop unrolling can otherwise
         // contract opposite products on a hint hit and an ordered search.
@@ -270,6 +271,13 @@ struct VirtualHull {
             if (hint) *hint = {index, index};
             const double l = std::max(0., a), r = std::max(0., b);
             if (p.z <= l + r + epsilon) return side(folds, arc, p.z, l, r);
+#ifdef OOA_PSR_PAIRED
+            // An unspread point always starts with the ordered search.
+            // The moving grid already has an indexed sector in its hot loop.
+            if constexpr (Point)
+                if (l > interior && r > interior && p.z - (l + r) > interior)
+                    return pole(p, folds, sectors[index]);
+#endif
         }
         return pole(p, folds, diagonals);
     }
@@ -363,7 +371,7 @@ alignas(std::bit_ceil(sizeof(VirtualHull<7>::Folds))) inline const auto folds7 =
 // point and extent consumers work on exactly the contributing channels.
 // Keep the per-ray dispatch inline in both rectangle and cap sweeps.
 // GCC otherwise calls it for each rectangle sample on the dense path.
-template<class Visit>
+template<bool Point = false, class Visit>
 #if defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) && __has_cpp_attribute(gnu::always_inline)
 [[gnu::always_inline]]
 #endif
@@ -371,9 +379,9 @@ inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr
     const bool upper = p.z > 0;
     p.z = std::abs(p.z);
     if (layout == PsrLayout::surround_5_1_4)
-        return upper ? visit(upper54.pan(p, hint)) : visit(virtual5.pan(p, folds5, hint));
+        return upper ? visit(upper54.pan(p, hint)) : visit(virtual5.pan<Point>(p, folds5, hint));
     if (layout == PsrLayout::surround_7_1_4 && upper) return visit(upper74.pan(p, hint));
-    return visit(virtual7.pan(p, folds7, hint));
+    return visit(virtual7.pan<Point>(p, folds7, hint));
 }
 
 #ifdef OOA_PSR_PAIRED
@@ -406,7 +414,7 @@ inline auto pan(PsrLayout layout, Vector p, Visit visit, RayHint* hint = nullptr
         if (layout == PsrLayout::surround_7_1_4) return psr::upper_point(psr::upper74, p);
     }
 #endif
-    return psr::pan(layout, p, [](const auto& gains) { return psr::normalized<12>(gains); });
+    return psr::pan<true>(layout, p, [](const auto& gains) { return psr::normalized<12>(gains); });
 }
 
 [[nodiscard]] inline auto psr_gains(PsrLayout layout, double azimuth_deg, double elevation_deg) noexcept {

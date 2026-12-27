@@ -253,6 +253,26 @@ void virtual_cap(PsrLayout layout) {
     }
 }
 
+// Just above the virtual rim, the full polar solve can still clip small
+// contributions. Compare the point path with that solve across every arc.
+void polar_points(PsrLayout layout, const auto& hull, const auto& ring, const auto& folds) {
+    using namespace ooa::detail::psr;
+    for (const auto& arc : hull.arcs) {
+        const auto a = ring[arc.i], b = ring[arc.j];
+        for (double l : {0., .125, .375}) {
+            const double r = .5 - l;
+            for (double lift : {1.25 * epsilon, .25}) {
+                const Vector p{a.x * l + b.x * r, a.y * l + b.y * r, .5 + lift};
+                const auto full = normalized<12>(hull.pole(p, folds, hull.diagonals));
+                const auto point = psr_gains(layout, Vector{p.x, p.y, -p.z});
+                for (unsigned k = 0; k < point.size(); ++k)
+                    if (!(std::abs(point[k] - full[k]) < 1e-14))
+                        throw std::runtime_error("polar point changed folded gains");
+            }
+        }
+    }
+}
+
 void cap_edges(PsrLayout layout) {
     // Cross every diagonal and perimeter edge of the virtual cap in both
     // coordinates, including the boundary to the vertical quadrilaterals.
@@ -281,6 +301,9 @@ int main() {
     try {
         horizontal();
         virtual_speakers();
+        using namespace ooa::detail::psr;
+        polar_points(PsrLayout::surround_5_1_4, virtual5, equator5, folds5);
+        polar_points(PsrLayout::surround_7_1_4, virtual7, equator7, folds7);
         triangular_faces();
         for (bool rear : {false, true}) {
             quadrilateral(rear, 1, 3);
