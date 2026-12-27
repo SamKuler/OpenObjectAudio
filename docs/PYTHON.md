@@ -1096,7 +1096,7 @@ if library.can_decode_dts_native_ace_partial_order():
         reader.push(first_au)
 ```
 
-从 ABI 1.67 起，使用 `library.can_decode_dts_native_ace_rem()` 确认可选的 [ACE 矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。已知矩阵各行按源掩码的全频声道排列时，传入 `uhd_bed_order="mask"`。这一选项与 `ace_source_order` 分别指定矩阵行序和编码顺序。默认 `"strict"` 遇到矩阵时报告 `unsupported`。解码与渲染共用的场景副本含 `scene.elements[0].layout_mixes` 和 `gain_smoothing`，读取前先确认 `scene.binding_unresolved` 为假。
+从 ABI 1.67 起，使用 `library.can_decode_dts_native_ace_rem()` 确认可选的 [ACE 矩阵绑定](formats/dts-uhd.md#渲染例外矩阵)。已知矩阵各行按源掩码的全频声道排列时，传入 `uhd_bed_order="mask"`。这一选项与 `ace_source_order` 分别指定矩阵行序和编码顺序。默认 `"strict"` 接受零行、单行和所有输入行相同的矩阵，任一候选需要区分输入行时报告 `unsupported`。解码与渲染共用的场景副本含 `scene.elements[0].layout_mixes` 和 `gain_smoothing`，读取前先确认 `scene.binding_unresolved` 为假。
 
 `ace_prediction` 默认为 `"uniform11"`，可显式选择实验性的 `"unary21"`。`meta.prediction` 和 `meta.lookahead_samples` 给出实际模式与前瞻长度。`sync_frame` 标记同步帧。`allocation_models` 按模型 0 至 5 统计本 AU 的全频编码流。`streams_with_spare_bytes`、`nonzero_spare_streams` 和 `max_spare_bits` 记录剩余整字节的流数、含非零余位的流数及最大剩余位数。`over_budget_streams` 和 `max_deficit_bits` 记录超预算流数及最大缺口位数。
 

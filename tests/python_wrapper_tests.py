@@ -2242,6 +2242,78 @@ class DtsAceTests(unittest.TestCase):
                                              for s in surround.speakers)
                             self.assertEqual(surround.process(scene).planes, expected)
 
+    def test_ace_rem_single_full_band_input_excludes_lfe(self):
+        from fixtures import dts_ace_rem as rem
+        self.require_rem()
+        with self.reader() as reader:
+            frame, = reader.decode([rem.mono_lfe()])
+        with frame:
+            scene = frame.copy()
+            _, centre = scene.signal_ids  # Coded LFE precedes the only REM input.
+            mix, = scene.elements[0].layout_mixes
+            self.assertEqual([term.signal_id for term in mix.terms], [centre, centre])
+            if self.library.can_render_layout_mixes():
+                with self.library.renderer("5.1", sample_rate=48000) as renderer:
+                    left, right, mid, bass, ls, rs = renderer.process(frame).planes
+                self.assertTrue(any(left) and any(bass))
+                self.assertEqual((left, bass), (scene.planes[1], scene.planes[0]))
+                self.assertEqual(right, array.array("f", (-23170 / 32768 * x for x in left)))
+                self.assertFalse(any(mid) or any(ls) or any(rs))
+
+    def test_ace_rem_interchangeable_rows_across_sync(self):
+        from fixtures import dts_ace_rem as rem
+        self.require_rem()
+        if not self.library.can_render_layout_mix_smoothing():
+            self.skipTest("requires layout mix smoothing")
+        # The second candidate uses both omitted and transmitted zeros.
+        first = rem.sync(((54, -54),) * 5, extend=True, centre=(None, 0, None, 0, None))
+        second = rem.sync(((-54, 54),) * 5, extend=True, smoothing=31)
+        predicted = ace.split_pair(1, True)
+        units = (ace.split_pair(1, False), first, predicted, second, predicted)
+        for names in (rem.FRONTS_SPLIT, rem.SURROUNDS_SPLIT):
+            roles = tuple(map(ooa.ROLES.index, names))
+            with self.subTest(names=names), self.reader(ace_source_order=roles) as reader, \
+                    self.library.renderer("5.1", sample_rate=48000) as renderer:
+                frames = list(reader.decode(units))
+                self.assertEqual(len(frames), len(units))
+                for au, frame in enumerate(frames):
+                    with frame:
+                        scene = frame.copy()
+                        left, right, mid, bass, ls, rs = renderer.process(frame).planes
+                    self.assertEqual(bass, scene.planes[-1])
+                    if not au:
+                        self.assertEqual((mid, left, right, ls, rs), scene.planes[:5])
+                        continue
+                    self.assertFalse(any(mid) or any(ls) or any(rs))
+                    for n, samples in enumerate(zip(*scene.planes[:5])):
+                        prior = 1 if au < 3 else .9999 ** ((au - 3) * ace.N + n + 1)
+                        expected = (23170 / 32768) * (2 * prior - 1) * sum(samples)
+                        self.assertAlmostEqual(left[n], expected, delta=1e-7)
+                        self.assertAlmostEqual(right[n], -expected, delta=1e-7)
+
+    def test_ace_rem_checks_every_candidate_on_every_sync(self):
+        from fixtures import dts_ace_rem as rem
+        self.require_rem()
+        rows = ((54, -54),) * 5
+        valid = rem.sync(rows)
+        with self.reader() as partial:
+            frame, = partial.decode([valid])
+            with frame:
+                self.assertEqual(frame.ace_info().binding, "partial")
+                self.assertTrue(frame.copy().binding_unresolved)
+        # A sign change, a missing send, or a different second matrix
+        # introduces an unresolved permutation even with known source roles.
+        roles = tuple(map(ooa.ROLES.index, rem.FRONTS_SPLIT))
+        for changed in (rem.sync((*rows[:-1], (54, 54))), rem.sync((*rows[:-1], (54, 0))),
+                        rem.sync(rows, centre=(0, 0, 0, 0, 1))):
+            with self.reader(ace_source_order=roles) as reader:
+                self.assertEqual(reader.push(valid), (len(valid), None))
+                with self.assertRaises(ooa.Error) as refused:
+                    reader.push(changed)
+                d = refused.exception.diagnostic
+                self.assertEqual((refused.exception.status_name, d["stage"], d["byte"], d["sample"]),
+                                 ("unsupported", "binding", len(valid), ace.N))
+
     def test_ace_rem_smoothing_precedes_object_gain_across_sync(self):
         from fixtures import dts_ace_rem as rem
         self.require_rem()

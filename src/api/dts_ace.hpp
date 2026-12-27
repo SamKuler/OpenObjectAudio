@@ -32,6 +32,7 @@ struct AceStream {
     std::shared_ptr<const ooa::DtsUhdStaticMetadata> pending_static;
 
     void bind(const ooa::dts::ace::Packet& packet);
+    bool bind_rem(const ooa::dts::ace::Packet& sync);
     void remember(const ooa::DtsUhdFrame& header);
     ooa::SceneFrameResult scene(std::span<const ooa::dts::ace::Plane> pcm,
                                 uint64_t epoch, int64_t sample) const;

@@ -4,11 +4,34 @@
 #include "../dts/ace_layout.hpp"
 #include "../dts/uhd_rem_mix.hpp"
 
+#include <array>
+#include <limits>
+
 namespace host {
 using namespace ooa;
 
 namespace {
 SignalId bed_signal(SpeakerRole role) { return SignalId{uint64_t(role) + 1}; }
+
+// Table 7-36 uses one unsigned output mask per full-band input.
+// Every row permutation gives the same mix exactly when each column is constant.
+// An omitted coefficient and a transmitted zero both mean silence.
+bool interchangeable_rows(const DtsUhdRem& rem, unsigned inputs) {
+    struct Column { double gain{}; unsigned nonzero{}; };
+    for (const auto& matrix : rem.matrices) {
+        std::array<Column, std::numeric_limits<unsigned>::digits> columns{};
+        for (const auto& term : matrix.terms) {
+            if (term.coefficient == 0) continue;
+            auto& column = columns[term.output];
+            if (column.nonzero && column.gain != term.coefficient) return false;
+            column.gain = term.coefficient;
+            ++column.nonzero;
+        }
+        for (const auto& column : columns)
+            if (column.nonzero && column.nonzero != inputs) return false;
+    }
+    return true;
+}
 
 dts::ace::DecodeOptions decode_options(uint32_t prediction, uint32_t flags) {
     dts::ace::DecodeOptions options;
@@ -52,13 +75,21 @@ void AceStream::bind(const dts::ace::Packet& packet) {
         for (auto role : order.coded_roles)
             output_layout.push_back(*std::ranges::find(layout, *role, &Speaker::role));
     }
-    // The host confirms the row order separately from the coded plane
-    // order. Use speaker identities even when LFE precedes all other PCM.
-    if ((flags & OOA_DTS_UHD_BED_MASK_ORDER) && !output_layout.empty()) {
-        for (const auto& speaker : layout)
+}
+
+bool AceStream::bind_rem(const dts::ace::Packet& sync) {
+    const auto& format = sync.format;
+    if (!format.rem) return true;
+    if (!(flags & OOA_DTS_UHD_BED_MASK_ORDER) && !interchangeable_rows(*format.rem, format.full_band_channels()))
+        return false;
+    // The matrix can change on every sync. Keep the same input identities
+    // across updates, including the AU still pending for lookahead.
+    if (rem_inputs.empty() && !output_layout.empty()) {
+        for (const auto& speaker : sync.layout)
             if (speaker.role != SpeakerRole::lfe && speaker.role != SpeakerRole::lfe2)
                 rem_inputs.push_back(bed_signal(speaker.role));
     }
+    return true;
 }
 
 void AceStream::remember(const DtsUhdFrame& header) {

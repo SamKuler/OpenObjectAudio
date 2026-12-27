@@ -549,7 +549,7 @@ config.ace.source_roles[3] = OOA_SURROUND_RIGHT;
 
 ABI 1.66 起，[ACE 完整混音对象增益](formats/dts-uhd.md#完整混音对象增益)随实际交付的 PCM 更新。`frame_signal` 保留增益前样本。非单位增益写入 `output_gains` 的一个表项，`full_band_channels=UINT32_MAX` 适用于所有输出布局。绑定完成后，渲染器对含 LFE 的整组输出应用一次增益，再处理响度和 DRC。`ooa streams inspect dts-ace` 逐 AU 报告 `object_gain`。
 
-ABI 1.67 起，向 `OOA_CAP_DTS_DECODE` 查询 `OOA_DTS_NATIVE_ACE | OOA_DTS_UHD_REM`，可另加 `OOA_SCENE_CLONEABLE`。确认 [REM 行序](formats/dts-uhd.md#渲染例外矩阵)后，创建读取器时只设置 `required_flags=OOA_DTS_UHD_BED_MASK_ORDER`。有全频输入行时，缺少显式平滑码会在载体阶段返回 `OOA_UNSUPPORTED`，有显式码但未确认行序时在 `OOA_STAGE_BINDING` 返回 `OOA_UNSUPPORTED`。仅含 LFE 或 LFE2 的混音没有矩阵输入行，可省略行序和显式平滑码。
+ABI 1.67 起，向 `OOA_CAP_DTS_DECODE` 查询 `OOA_DTS_NATIVE_ACE | OOA_DTS_UHD_REM`，可另加 `OOA_SCENE_CLONEABLE`。确认 [REM 行序](formats/dts-uhd.md#渲染例外矩阵)后，创建读取器时在 `required_flags` 中加入 `OOA_DTS_UHD_BED_MASK_ORDER`。单行矩阵或各输入行完全相同的矩阵可省略行序。任一候选需要区分输入行且缺少该标志时，读取器在 `OOA_STAGE_BINDING` 返回 `OOA_UNSUPPORTED`。有全频输入行时，缺少显式平滑码会在载体阶段返回 `OOA_UNSUPPORTED`。仅含 LFE 或 LFE2 的混音没有矩阵输入行，可省略行序和显式平滑码。
 
 绑定完整时，`frame_element` 在声道床的 `layout_mixes` 交付矩阵，`gain_smoothing` 取传输码对应系数。宿主自行复制时需保留混音、平滑参数和帧级 `output_gains`。扬声器渲染能力另向 `OOA_CAP_SCENE_RENDER` 查询 `OOA_FRAME_LAYOUT_MIXES | OOA_LAYOUT_MIX_SMOOTHING | OOA_FRAME_OUTPUT_GAINS`。
 
