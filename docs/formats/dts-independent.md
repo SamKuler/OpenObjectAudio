@@ -90,6 +90,43 @@ XLL 重新同步后，Core 的跨帧 ADPCM 仍可能缺少预测历史。FFmpeg 
 
 每个起点均从首个可交付 AU 读到末尾，再用 512 帧的检查点间隔读四段，共 376 个区间。整段对照显式传入预卷长度，区间导出用 `--dts-start-at-xll` 恢复固定高度节目的起点。表中按读取次数累计。
 
+### 三路 MA 的限峰预取与主副切换
+
+[离线制样器](../../tests/fixtures/dts_ma_switch.rs)调用 [harlettizer 14894ce](https://github.com/harletty/harlettizer/tree/14894ce38e7c2229b3f88ec92ef608c82f1ab942/crates/hz-dca/src) 的 Master Audio 编码器。输入为三组 24 位、48 kHz 的三角波和错时宽带噪声，每组 60 个 AU，每个 AU 512 个样本。ID 0、1 各为 7.1，ID 2 为固定 7.1.4。混音使用后者已折入高度的 7.1 床。
+
+**编码器的选择。** 启用 Core ADPCM，保留编码器[逐路比较独立编码与差分编码开销](https://github.com/harletty/harlettizer/blob/14894ce38e7c2229b3f88ec92ef608c82f1ab942/crates/hz-dca/src/lossless.rs#L1117-L1166)的默认设置。与 24.5 Mb/s 的逐帧版本相比，限峰版保留每个 Core 和顺序拼接的全部 XLL 字节。[逐声道对照](../../tests/dts_ma_switch.py)按两版的载荷长度独立推导每个 XLL 同步字的偏移和到期帧，逐项核对原件目录。三份限峰原件的 737,280 个声道样值与编码前母带或折叠床逐位一致。
+
+| 资产 ID | 限峰 Mb/s | 首组使用 Core 残差的声道次数 / 总次数 | 残差掩码变化次数 | 最大预取 AU | 无同步字的续包 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 7 | 279 / 360 | 13 | 2 | 9 |
+| 1 | 7 | 314 / 360 | 13 | 3 | 9 |
+| 2 | 11 | 290 / 360 | 13 | 2 | 6 |
+
+**节目控制。** 测试指定逐段活动掩码、六种资产排列和增益矩阵，[外部 ExSS 写入器](https://github.com/harletty/harlettizer/blob/14894ce38e7c2229b3f88ec92ef608c82f1ab942/crates/hz-dca/src/exss.rs#L415-L533)生成各段目录、长度和 CRC。每段一个 AU，时间码在 AU 17（从零计数）跨过午夜。按 `03 07 06 05 06 03 05 07` 循环，两组分别从第一项、第二项开始。每组比较全部内嵌 Core 与 ID 0 逐 AU 交替使用前置和内嵌 Core。内嵌时替换四字节同步字，各资产的 XLL 载荷和预取声明沿用原件。
+
+输出按表 7-10 换算声道顺序。主轨按 AU 和资产 ID 选择缩放，补充轨逐帧改变映射位置和增益。连续角色按 C.7 计算 Q15 过渡，加入或变更角色时从新系数起算。四条流共 176 次资产加入或切回，其中 66 次的到期帧首字节在该资产停用时收到。每次加入前克隆读取器，覆盖已交付包的输入缓冲并关闭旧读取器。逐 AU 核对样本、物理包位置、逻辑资产掩码和 XLL 状态。
+
+**冷启动。** 每条流从全部 60 个边界分别起读。首个输出 AU 由当期活动资产共同就绪的时刻决定。各轨分别由 FFmpeg 9.1 定点解码完整原件和切点后的 Core。分别乘 Q16 逆增益 92682，舍入并限幅到 24 位。用冷启动减连续解码，只将差值加在当期采用 Core 残差的声道上。保留相同的初始增益和矩阵过渡，省略这项预测修正时，236 个中途起点中有 168 个产生差异，共 3,308,668 个输出值改变。
+
+| 对照范围 | 逐位相同的声道样值 |
+| --- | ---: |
+| 四条流从头解码 | 983,040 |
+| 四条流的 236 个中途起点 | 27,648,000 |
+| 宿主连续交付，含 176 次克隆和每条流的首个 AU | 983,040 |
+| 28 个起点各作四次乱序和重复区间读取 | 427,392 |
+
+上述分段遵循[混音资产切换约定](dts.md#分段切换混音资产)。编码器的 Core 编码和定点重建与 FFmpeg 有共同来源。原件中 JOINX、SUMF、SUMS 均为零。厂商编码器自主选择这些控制的案例仍待核对。
+
+使用上文固定版本的 [GPL-3.0-or-later](https://github.com/harletty/harlettizer/blob/14894ce38e7c2229b3f88ec92ef608c82f1ab942/Cargo.toml#L33) 外部库及 NumPy。解码验证只需 `ooa_streams` 和 FFmpeg。可选参数 `--library` 和 `--cli` 分别启用克隆与文件读取。
+
+```sh
+rustc --edition=2024 -O tests/fixtures/dts_ma_switch.rs \
+    --extern hz_dca="$work/libhz_dca.rlib" --extern hz_core="$work/libhz_core.rlib" \
+    -L dependency="$work" -o "$work/ma_switch"
+python3 -B tests/dts_ma_switch.py "$OOA_BUILD/ooa_streams" "$work/ma_switch" \
+    --library "$OOA_BUILD/libooa.dylib" --cli "$OOA_BUILD/ooa" --ffmpeg ffmpeg
+```
+
 ## 固定 7.1.4 的冷启动
 
 [制样程序](../../tests/fixtures/dts_reference.rs)为无预取的 `x_714_24.dts` 另存 `x_714_24_delta.q23le`。该流每 AU 有 512 个采样帧。[编码器](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/master.rs#L10-L21)先用第一个输入块建立分析历史，AU $n$ 的 Core 来自输入块 $n+1$，最后用静音排空。Core 合成延迟已由此抵消，按相同的 AU 编号对齐 XLL 和母带。
