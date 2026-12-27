@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -45,6 +46,10 @@ class CoreAudioDelivery {
     struct Write { std::uint64_t start; double output; };
     std::vector<Write> history_;
     std::uint64_t runs_{};
+    // Retain writes that finish IEC periods separately. Even one-frame
+    // callbacks with changing phases leave at least 64 full boundaries.
+    std::array<Write, 64> boundaries_{};
+    std::uint64_t boundary_writes_{};
     CoreAudioAc3::Clock clock_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
@@ -76,6 +81,18 @@ class CoreAudioDelivery {
         return cursor_ == filled_ && peek_(queue_, &next) == OOA_TRANSPORT_END;
     }
 
+    static const Write* write_at(std::span<const Write> history, std::uint64_t entries,
+                                 std::uint64_t frame) noexcept {
+        const auto oldest = entries > history.size() ? entries - history.size() : 0;
+        auto first = oldest, end = entries;
+        while (first < end) {
+            const auto mid = first + (end - first) / 2;
+            if (history[mid % history.size()].start <= frame) first = mid + 1;
+            else end = mid;
+        }
+        return first == oldest ? nullptr : &history[(first - 1) % history.size()];
+    }
+
     void advance_clock(double now, std::uint64_t count) noexcept {
         // All phases lie strictly within half a frame of the first.
         // Only the next frame after this lower bound can also have ended.
@@ -83,19 +100,11 @@ class CoreAudioDelivery {
         done = std::max(done, std::min(count, elapsed(latest_origin_, now)));
         if (done == count || runs_ == 1) return;
 
-        // Locate the write that scheduled frame 'done' (zero based).
-        // If it has aged out, keep the conservative progress estimate.
-        const auto capacity = history_.size();
-        const auto oldest = runs_ > capacity ? runs_ - capacity : 0;
-        auto first = oldest, end = runs_;
-        while (first < end) {
-            const auto mid = first + (end - first) / 2;
-            if (history_[mid % capacity].start <= done) first = mid + 1;
-            else end = mid;
-        }
-        if (first == oldest) return;
-        const auto write = history_[(first - 1) % capacity];
-        if (origin(now, done + 1) >= origin(write.output, write.start)) ++done;
+        // The sparse history covers only the last frame of each period.
+        const auto* write = write_at(history_, runs_, done);
+        if (!write && (done + 1) % packet_.frames == 0)
+            write = write_at(boundaries_, boundary_writes_, done);
+        if (write && origin(now, done + 1) >= origin(write->output, write->start)) ++done;
     }
 
 protected:
@@ -172,7 +181,11 @@ protected:
                 history_[runs_++ % history_.size()] = {start, output};
             last_origin_ = output_origin;
             latest_origin_ = start ? std::max(latest_origin_, last_origin_) : last_origin_;
-            submitted_.store(start + copied / stride);
+            const auto count = start + copied / stride;
+            // One write can cover several period ends on the same clock.
+            if (start / packet_.frames != count / packet_.frames)
+                boundaries_[boundary_writes_++ % boundaries_.size()] = {start, output};
+            submitted_.store(count);
         }
         // An exact fill can finish the last period without another read.
         if (copied == bytes) at_end = queue_ended();

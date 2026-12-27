@@ -745,6 +745,39 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         verify_resume(sink, received, *clock);
     }
 
+    // Schedule three AUs with a different output phase on each frame.
+    // The first AU has left the write history when the device reaches it.
+    const auto early_end = origin + period - 0.25;
+    for (bool unplug : {false, true}) {
+        for (double sample : {std::nextafter(early_end, 0.), early_end, std::nextafter(early_end, early_end + 1)}) {
+            CoreAudioAc3 sink;
+            refill(0, nullptr);
+            CHECK(sink.start(device, stream, handle).state == State::running);
+            // On unplug only the last wakeup supplies a clock. A manual
+            // stop samples the device one frame after the last wakeup.
+            const auto last = 3 * period - (unplug ? 1u : 0u);
+            Bytes received(3 * period * 4);
+            for (unsigned i = 0; i < 3 * period; ++i) {
+                AudioBufferList output{1, {{2, 4, received.data() + 4 * i}}};
+                now.mSampleTime = sample - (last - i);
+                out.mSampleTime = origin + i + (!i ? 0. : i % 2 ? -0.25 : 0.25);
+                hal.cycle(&now, &input, &now, &output, &out);
+            }
+            CHECK(std::equal(received.begin(), received.end(), full.begin()));
+            if (unplug) remove_output(true);
+            else {
+                hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+                hal.current.mSampleTime = sample;
+            }
+            const auto [status, clock] = sink.stop_with_clock();
+            CHECK(status.state == (unplug ? State::interrupted : State::stopped));
+            CHECK(status.submitted_frames == 3 * period && clock && clock->wakeup_sample == now.mSampleTime);
+            CHECK(clock->elapsed_frames == (sample < early_end ? period - 1 : period));
+            hal.current = {};
+            verify_resume(sink, received, *clock);
+        }
+    }
+
     enum Fault { halted, during_query, failed, invalid, unavailable };
     for (const auto fault : {halted, during_query, failed, invalid, unavailable}) {
         CoreAudioAc3 sink;

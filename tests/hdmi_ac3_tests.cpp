@@ -306,7 +306,8 @@ void period_clock() {
         CHECK(clock && clock->elapsed_frames == frame);
     }
     // One frame per callback, a distinct phase on every write. After
-    // wrapping twice, the oldest retained write ends the second AU.
+    // wrapping twice, the second AU ends at the oldest retained
+    // write or immediately before it.
     constexpr unsigned period = 1536;
     for (const unsigned extra : {0u, 1u}) {
         Source source;
@@ -321,7 +322,28 @@ void period_clock() {
         }
         CHECK(std::equal(wire.begin(), wire.end(), source.wire.begin()));
         const auto clock = out.stop(2 * period - 0.25);
-        CHECK(clock && clock->elapsed_frames <= 2 * period && clock->elapsed_frames >= 2 * period - extra);
+        CHECK(clock && clock->elapsed_frames == 2 * period);
+    }
+    // AU 65 reuses the first AU's slot with an earlier phase.
+    // AU 2 still has its own boundary after the write history wraps.
+    for (const unsigned boundary : {1u, 2u}) {
+        Source source;
+        CHECK(source.api.prepare_output(source.queue, 66) == OOA_TRANSPORT_OK);
+        for (const auto& frame : eac3_fixture::numbered_ac3_mono(66)) source.push(frame);
+        source.finish();
+        CoreAudioDelivery out;
+        CHECK(out.prime(source.queue));
+        Bytes wire(4 * (65 * period + 1));
+        const auto write = [&](unsigned start, unsigned length, double phase) {
+            out.render(wire.data() + 4 * start, 4 * length, start - 66. * period, start + phase);
+        };
+        write(0, 1, 0.);
+        write(1, period - 1, 0.25);
+        for (unsigned i = 1; i < 64; ++i) write(i * period, period, i % 2 ? -0.25 : 0.25);
+        for (unsigned i = 64 * period; i <= 65 * period; ++i) write(i, 1, i % 2 ? -0.25 : 0.25);
+        CHECK(std::equal(wire.begin(), wire.end(), source.wire.begin()));
+        const auto clock = out.stop(boundary * period - 0.25);
+        CHECK(clock && clock->elapsed_frames == (boundary == 1 ? period - 1 : 2 * period));
     }
     // Measuring back from the end of the write would round the instant
     // just before the second AU up to its boundary.
