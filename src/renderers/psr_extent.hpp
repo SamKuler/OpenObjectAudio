@@ -288,51 +288,79 @@ struct CapGrid {
 };
 
 #ifdef OOA_PSR_QUAD
-// A scalar ray has all four lanes available for a quadrilateral. Expand
-// each triangle's inverse into speaker slots once, before projecting rays.
+// In ascending speaker order the diagonals join slots 0 and 3, and
+// slots 1 and 2. Overlapping triangles share one corner per diagonal.
+// Store four rows in speaker order and the two extra rows by diagonal.
 struct alignas(16) FaceProjection {
     Ray<std::array<double, 4>> axes{};
-    std::array<double, 4> omitted{};
+    Ray<std::array<double, 2>> overlap{};
+    std::array<double, 4> shared{};
+    std::uint8_t start{};
 
-    Quad solve(Vector p) const noexcept { return dot(p, std::bit_cast<Ray<Quad>>(axes)); }
-    Quad margin(Quad gains) const noexcept { return gains + std::bit_cast<Quad>(omitted); }
+    static constexpr unsigned diagonal(unsigned i) noexcept { return i == 1 || i == 2; }
+
+    constexpr void set(const Triangle& first, const Triangle& second) {
+        const auto a = first.expand(first.inverse), b = second.expand(second.inverse);
+        start = static_cast<std::uint8_t>(pcm_plane(first.speakers[0]));
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto& row = i == first.missing ? b[i] : a[i];
+            axes.x[i] = row.x;
+            axes.y[i] = row.y;
+            axes.z[i] = row.z;
+            if (i == first.missing || i == second.missing) continue;
+            const auto slot = diagonal(i);
+            overlap.x[slot] = b[i].x;
+            overlap.y[slot] = b[i].y;
+            overlap.z[slot] = b[i].z;
+            shared[i] = 1.;
+        }
+    }
+
+    OOA_PSR_INLINE bool solve(Vector p, Quad& gains) const noexcept {
+        const auto a = dot(p, std::bit_cast<Ray<Quad>>(axes));
+        const auto b = dot(p, std::bit_cast<Ray<Pair>>(overlap));
+        const auto edge = minimum(Pair{a[0], a[1]}, Pair{a[2], a[3]});
+        if (least(minimum(edge, b)) > interior) {
+            gains = a + std::bit_cast<Quad>(shared) * Quad{b[0], b[1], b[1], b[0]};
+            return true;
+        }
+        return false;
+    }
 };
 
 template<const auto& hull>
 inline constexpr auto projections = [] {
-    std::array<FaceProjection, hull.triangles.size()> faces{};
-    for (unsigned i = 0; i < faces.size(); ++i) {
-        const auto& t = hull.triangles[i];
-        if (t.sole_triangle) continue;
-        const auto rows = t.expand(t.inverse);
-        for (unsigned j = 0; j < rows.size(); ++j) {
-            faces[i].axes.x[j] = rows[j].x;
-            faces[i].axes.y[j] = rows[j].y;
-            faces[i].axes.z[j] = rows[j].z;
-        }
-        faces[i].omitted[t.missing] = 1.;
-    }
-    return faces;
-}();
-
-// The rear and overhead faces share a rear height pair. Their other
-// pair is the rear bed pair or the front height pair.
-consteval auto quad_channels(const auto& hull) {
-    struct Channels { unsigned rear, overhead_mask; };
-    Channels out{};
-    for (unsigned i = 0; i < hull.triangles.size(); ++i) {
-        const auto& t = hull.triangles[i];
-        if (t.sole_triangle) continue;
-        const auto& s = t.speakers;
-        const auto first = pcm_plane(s[0]), last = pcm_plane(s[2]);
-        if (pcm_plane(s[1]) != first + 1 || pcm_plane(s[3]) != last + 1 || (out.rear && out.rear != last))
+    constexpr auto n = hull.triangles.size();
+    // Index both hints directly, skipping the initial run of single triangles.
+    constexpr auto first = std::find_if(hull.triangles.begin(), hull.triangles.end(),
+                                        [](const auto& t) { return !t.sole_triangle; });
+    constexpr unsigned offset = static_cast<unsigned>(first - hull.triangles.begin());
+    struct Table {
+        std::array<std::array<FaceProjection, n - offset>, n - offset> faces{};
+        unsigned rear{}, begin{offset};
+    } out;
+    for (unsigned i = 0; i < n; ++i) {
+        const auto& a = hull.triangles[i];
+        if (a.sole_triangle) continue;
+        // The rear and overhead faces share the same rear height pair.
+        const auto& s = a.speakers;
+        const auto initial = pcm_plane(s[0]), last = pcm_plane(s[2]);
+        if (pcm_plane(s[1]) != initial + 1 || pcm_plane(s[3]) != last + 1 || (out.rear && out.rear != last))
             throw "unexpected PSR quadrilateral channel order";
-        if (first + 2 == last) out.overhead_mask |= 1u << i;
-        else if (first + 4 != last) throw "unexpected PSR quadrilateral channel pair";
         out.rear = last;
+        for (unsigned j = i + 1; j < n; ++j) {
+            const auto& b = hull.triangles[j];
+            // A strict overlap requires both diagonals on the same face.
+            // Other pairs keep zero rows and fail the interior test.
+            if (a.speakers != b.speakers ||
+                FaceProjection::diagonal(a.missing) == FaceProjection::diagonal(b.missing)) continue;
+            auto& face = out.faces[i - offset][j - offset];
+            face.set(a, b);
+            out.faces[j - offset][i - offset] = face;
+        }
     }
     return out;
-}
+}();
 #endif
 
 // Select the projection directly from the hint before loading any rows.
@@ -415,34 +443,31 @@ struct PowerSum {
                 integrate_face<Fold51>(hull, hint->first, std::array{g[2], g[1], g[0]}, weight);
                 return true;
             }
-        } else if (hint->second < hull.triangles.size() && hint->first != hint->second) {
+        } else {
 #ifdef OOA_PSR_QUAD
             if constexpr (std::is_same_v<T, double> && !Fold51) {
-                const auto& first = projections<hull>[hint->first];
-                const auto& second = projections<hull>[hint->second];
-                const auto x = first.solve(p), y = second.solve(p);
-                // Each split omits one zero row. Ignore that row only for
-                // the strict interior test, retaining zero in the sum.
-                if (least(minimum(first.margin(x), second.margin(y))) > interior) {
-                    // Square both pairs together, then sum in the same
-                    // ascending channel order as the dense calculation.
-                    constexpr auto channels = quad_channels(hull);
-                    constexpr auto rear = channels.rear;
-                    const auto pair = (channels.overhead_mask >> hint->first) & 1u;
-                    const auto start = rear - 4 + 2 * pair;
-                    const auto gains = x + y;
-                    const auto squared = gains * gains;
-                    const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);
-                    power[start] += scale * squared[0];
-                    power[start + 1] += scale * squared[1];
-                    power[rear] += scale * squared[2];
-                    power[rear + 1] += scale * squared[3];
-                    total += weight;
-                    return true;
+                constexpr auto& table = projections<hull>;
+                const auto other = hint->second - table.begin;
+                if (other < table.faces.size()) {
+                    const auto& face = table.faces[hint->first - table.begin][other];
+                    Quad gains;
+                    if (face.solve(p, gains)) {
+                        const auto start = face.start;
+                        constexpr auto rear = table.rear;
+                        // Preserve the dense solver's ascending summation order.
+                        const auto squared = gains * gains;
+                        const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);
+                        power[start] += scale * squared[0];
+                        power[start + 1] += scale * squared[1];
+                        power[rear] += scale * squared[2];
+                        power[rear + 1] += scale * squared[3];
+                        total += weight;
+                        return true;
+                    }
                 }
             } else
 #endif
-            {
+            if (hint->second < hull.triangles.size() && hint->first != hint->second) {
                 const auto& b = hull.triangles[hint->second];
                 const auto g = a.solve(p), f = b.solve(p);
                 // Test both splits together. All six gains must be strictly
