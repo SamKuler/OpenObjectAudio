@@ -34,7 +34,7 @@ StreamFormat current(const AudioStreamBasicDescription& f) {
 
 struct CoreAudioAc3::Run {
     struct Delivery : CoreAudioDelivery {
-        std::atomic_flag service_restarted{};
+        std::atomic_flag service_restarted{}, closing{};
         std::atomic<bool> running_changed{};
     };
 
@@ -45,6 +45,7 @@ struct CoreAudioAc3::Run {
     AudioObjectPropertyListenerBlock listener{}, restart_listener{}, running_listener{};
     bool watching_service{}, started{};
     OSStatus error{};
+    std::optional<double> device_sample;
 
     const Property service{kAudioObjectSystemObject, kAudioHardwarePropertyServiceRestarted};
     const Property inputs{device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput};
@@ -104,12 +105,35 @@ struct CoreAudioAc3::Run {
         return p.address.mSelector == kAudioDevicePropertyDeviceIsRunning ? running_listener : listener;
     }
 
-    Status poll() noexcept {
+    void check_running() noexcept {
         if (output->running_changed.exchange(false) && output->status().state == State::running) {
             UInt32 running{};
             if (!get({device, kAudioDevicePropertyDeviceIsRunning}, running) || !running)
                 output->interrupt();
         }
+    }
+
+    void sample_device(bool stopping) noexcept {
+        check_running();
+        const auto status = output->status();
+        if (status.state != State::running || !status.submitted_frames ||
+            (!stopping && !output->waiting_for_drain())) return;
+
+        // AudioDeviceGetCurrentTime requires a running device. A notification
+        // during the query can invalidate the clock before it is accepted.
+        AudioTimeStamp time{};
+        time.mFlags = kAudioTimeStampSampleTimeValid;
+        if (!ok(AudioDeviceGetCurrentTime(device, &time))) return output->interrupt();
+        check_running();
+        if (output->status().state != State::running || !(time.mFlags & kAudioTimeStampSampleTimeValid)) return;
+        if (!std::isfinite(time.mSampleTime) || (device_sample && time.mSampleTime < *device_sample))
+            return output->interrupt(State::discontinuity);
+        device_sample = time.mSampleTime;
+        output->confirm_drain(*device_sample);
+    }
+
+    Status poll() noexcept {
+        sample_device(false);
         auto result = output->status();
         result.os_status = error;
         return result;
@@ -152,6 +176,7 @@ struct CoreAudioAc3::Run {
                                          [[clang::nonblocking]]
 #endif
         {
+            if (delivery->closing.test()) return;
             if (buffers->mNumberBuffers != 1 || buffers->mBuffers[0].mNumberChannels != 2)
                 return delivery->interrupt();
             if (!(now->mFlags & time->mFlags & kAudioTimeStampSampleTimeValid))
@@ -166,7 +191,11 @@ struct CoreAudioAc3::Run {
     }
 
     Result close() noexcept {
-        const auto clock = output->stop();
+        // Suppress new IOProcs while the last clock query is in progress.
+        // Keep the listeners live to catch route changes during this call.
+        output->closing.test_and_set();
+        sample_device(true);
+        const auto clock = output->stop(device_sample);
         // A restart notice may arrive after registrations on the new service.
         // Attempt each removal even when a reset has been reported.
         std::optional<bool> device_gone, stream_gone;

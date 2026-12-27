@@ -12,9 +12,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -54,6 +57,10 @@ struct {
     unsigned stops{}, starts{}, destroys{}, fail_listener{}, stale_removals{};
     UInt32 running{}, running_reads{};
     OSStatus running_error{};
+    AudioTimeStamp current{};
+    unsigned clock_reads{};
+    OSStatus clock_error{};
+    std::function<void()> on_clock;
     OSStatus start_error{}, stop_error{}, destroy_error{}, remove_error{};
 } hal;
 
@@ -227,10 +234,20 @@ OSStatus AudioDeviceStart(AudioObjectID id, AudioDeviceIOProcID proc) {
     return hal.start_error;
 }
 
+OSStatus AudioDeviceGetCurrentTime(AudioObjectID id, AudioTimeStamp* timestamp) {
+    CHECK(id == device && hal.running && hal.cycle);
+    CHECK(timestamp->mFlags == kAudioTimeStampSampleTimeValid);
+    ++hal.clock_reads;
+    if (hal.on_clock) hal.on_clock();
+    *timestamp = hal.current;
+    return hal.clock_error;
+}
+
 OSStatus AudioDeviceStop(AudioObjectID id, AudioDeviceIOProcID proc) {
     CHECK(id == device && proc);
     ++hal.stops;
     if (!hal.cycle) return kAudioHardwareBadDeviceError;
+    if (!hal.stop_error) hal.running = 0;
     return hal.stop_error;
 }
 
@@ -502,6 +519,28 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
         if (shift > 0) CHECK(transfer(257, nominal + 257, nominal + 385) == State::drained);
         CHECK(sent == wire.size() && sink.stop().state == State::drained);
     }
+    // No further IOProc after the final data buffer. The device clock
+    // must cross the actual end of the prefix, including a fractional shift.
+    for (const UInt32 extra : {0u, 128u}) {
+        CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+        preload();
+        CHECK(start().state == State::running);
+        sent = 0;
+        const auto total = static_cast<UInt32>(wire.size() / 4);
+        const auto end = origin + total + (extra ? -0.25 : 0.25);
+        const auto last_wake = end - 257 - 128;
+        CHECK(transfer(total - 257, origin - 128, origin) == State::running);
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = std::nextafter(end, 0.);
+        CHECK(transfer(257 + extra, last_wake, end - 257) == State::running);
+        hal.current.mSampleTime = end;
+        CHECK(sink.status().state == State::drained);
+        const auto [stopped, clock] = sink.stop_with_clock();
+        CHECK(stopped.state == State::drained && !stopped.os_status);
+        CHECK(stopped.submitted_frames == total && sent == wire.size());
+        CHECK(clock && clock->wakeup_sample == last_wake && clock->elapsed_frames == total);
+        hal.current = {};
+    }
     api.destroy(handle);
     worker_timeouts(type, units, id, wire);
 }
@@ -547,6 +586,131 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         CHECK(status.submitted_frames == received.size() / 4);
         CHECK(status.state == (n * block_frames >= total + latency ? State::drained : State::running));
     };
+    // Stop between callbacks after scheduling part of AU 2. The queue has
+    // already supplied two AUs. The last callback only confirmed 1408 frames.
+    constexpr double origin = 4096.5;
+    const auto submit = [&](CoreAudioAc3& sink) {
+        refill(0, nullptr);
+        hal.device_gone = hal.stream_gone = false;
+        CHECK(sink.start(device, stream, handle).state == State::running);
+        Bytes received;
+        for (unsigned n = 0; n < 4; ++n) cycle(sink, n, origin, units * period, received);
+        CHECK(received.size() == 2048 * 4);
+        CHECK(std::equal(received.begin(), received.end(), full.begin()));
+        ooa_transport_period head{};
+        CHECK(api.peek_output(handle, &head) == OOA_TRANSPORT_OK && head.first_carrier_frame == 3072);
+        return received;
+    };
+
+    for (const double offset : {-0.25, 0., 0.25}) {
+        CoreAudioAc3 sink;
+        auto received = submit(sink);
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = origin + latency + period + offset;
+        // A callback arriving during the final HAL query must leave AU 2 alone.
+        hal.on_clock = [&] {
+            AudioTimeStamp wake = now, next = out;
+            wake.mSampleTime += block_frames;
+            next.mSampleTime += block_frames;
+            Bytes block(4 * block_frames, 0xcc);
+            AudioBufferList buffers{1, {{2, 4 * block_frames, block.data()}}};
+            hal.cycle(&wake, &input, &wake, &buffers, &next);
+            CHECK(std::all_of(block.begin(), block.end(), [](auto b) { return b == 0xcc; }));
+        };
+        hal.destroy_error = -21;
+        const auto [stopped, clock] = sink.stop_with_clock();
+        hal.on_clock = {};
+        CHECK(stopped.state == State::stopped && stopped.cleanup_pending && stopped.os_status == -21);
+        CHECK(clock && clock->wakeup_sample == origin + 1536 && stopped.submitted_frames == 2048);
+        CHECK(clock->elapsed_frames == (offset < 0 ? 1535 : 1536));
+        hal.destroy_error = noErr;
+        const auto reads = hal.clock_reads;
+        hal.current.mSampleTime += period;
+        const auto retry = sink.stop_with_clock();
+        CHECK(!retry.status.cleanup_pending && retry.clock && hal.clock_reads == reads);
+        CHECK(retry.clock->elapsed_frames == clock->elapsed_frames);
+        hal.current = {};
+
+        const auto resume = static_cast<unsigned>(clock->elapsed_frames / period);
+        received.resize(4 * resume * period);
+        refill(resume, nullptr);
+        CHECK(sink.start(device, stream, handle).state == State::running);
+        Bytes resumed;
+        for (unsigned n = 0; sink.status().state == State::running; ++n)
+            cycle(sink, n, 0, (units - resume) * period, resumed);
+        CHECK(sink.stop().state == State::drained);
+        received.insert(received.end(), resumed.begin(), resumed.end());
+        CHECK(received == full);
+    }
+
+    enum Fault { halted, during_query, failed, invalid, unavailable };
+    for (const auto fault : {halted, during_query, failed, invalid, unavailable}) {
+        CoreAudioAc3 sink;
+        submit(sink);
+        hal.current.mFlags = fault == unavailable ? 0 : kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = fault == invalid ? std::numeric_limits<double>::quiet_NaN() : origin + 2048;
+        hal.clock_error = fault == failed ? OSStatus{kAudioHardwareNotRunningError} : noErr;
+        if (fault == during_query) hal.on_clock = [] { running_changed(0); };
+        if (fault == halted) running_changed(0);
+        const auto reads = hal.clock_reads;
+        const auto [stopped, clock] = sink.stop_with_clock();
+        CHECK(stopped.state == (fault == invalid ? State::discontinuity :
+                                fault == unavailable ? State::stopped : State::interrupted));
+        CHECK(stopped.os_status == hal.clock_error && !stopped.cleanup_pending);
+        CHECK(hal.clock_reads == reads + (fault == halted ? 0 : 1));
+        CHECK(clock && clock->elapsed_frames == 1408 && clock->wakeup_sample == origin + 1536);
+        hal.current = {};
+        hal.clock_error = noErr;
+        hal.on_clock = {};
+    }
+
+    // Polling can confirm more frames than the last IOProc wakeup.
+    // Keep that progress if a later device reading fails or moves back.
+    for (bool failed_read : {false, true}) {
+        CoreAudioAc3 sink;
+        auto received = submit(sink);
+        for (unsigned n = 4; n < units * period / block_frames; ++n)
+            cycle(sink, n, origin, units * period, received);
+        CHECK(received == full);
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = origin + latency + units * period - 0.25;
+        CHECK(sink.status().state == State::running);
+        if (failed_read) hal.clock_error = kAudioHardwareNotRunningError;
+        else hal.current.mSampleTime -= 128;
+        CHECK(sink.status().state == (failed_read ? State::interrupted : State::discontinuity));
+        const auto [stopped, clock] = sink.stop_with_clock();
+        CHECK(stopped.os_status == hal.clock_error && clock && clock->elapsed_frames == units * period - 1);
+        CHECK(clock->wakeup_sample == now.mSampleTime);
+        hal.current = {};
+        hal.clock_error = noErr;
+    }
+
+    // A late END confirms an exact fill. An open queue or an unsubmitted
+    // suffix in the prefetch buffer still requires a manual stop.
+    enum Tail { open_queue, buffered, finished };
+    for (auto tail : {open_queue, buffered, finished}) {
+        CoreAudioAc3 sink;
+        CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+        ooa_transport_result r{};
+        CHECK(api.push(handle, frames[0].data(), static_cast<UInt32>(frames[0].size()), &r) == OOA_TRANSPORT_OK);
+        CHECK(sink.start(device, stream, handle).state == State::running);
+        Bytes received;
+        const unsigned blocks = tail == buffered ? 2 : 3;
+        for (unsigned n = 0; n < blocks; ++n) cycle(sink, n, origin, period, received);
+        if (tail != open_queue) CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK);
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = origin + latency + period;
+        hal.destroy_error = -21;
+        const auto [stopped, clock] = sink.stop_with_clock();
+        CHECK(stopped.state == (tail == finished ? State::drained : State::stopped));
+        CHECK(clock && clock->elapsed_frames == blocks * block_frames);
+        CHECK(stopped.submitted_frames == clock->elapsed_frames && stopped.cleanup_pending);
+        if (tail == open_queue) CHECK(api.finish(handle, &r) == OOA_TRANSPORT_OK);
+        hal.destroy_error = noErr;
+        CHECK(sink.stop().state == stopped.state);
+        hal.current = {};
+    }
+
     for (const unsigned before : {1u, 6u, 11u}) {
         CoreAudioAc3 sink;
         refill(0, nullptr);

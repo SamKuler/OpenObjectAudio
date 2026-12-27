@@ -22,17 +22,20 @@ class CoreAudioDelivery {
     static constexpr unsigned stride = 4;
     std::array<std::uint8_t, 1536 * stride> buffer_{}; // One AC-3 period, 1/4 E-AC-3 or 1/10 MAT.
     ooa_transport* queue_{};
-    // read_output has a nonblocking contract in the C ABI. Preserve that
-    // contract across the indirect call for Clang's callback analysis.
+    // Preserve the transport ABI's nonblocking consumer contract across
+    // indirect calls for Clang's callback analysis.
 #if __has_cpp_attribute(clang::nonblocking)
     using Read = decltype(ooa_transport_api_v1::read_output) [[clang::nonblocking]];
+    using Peek = decltype(ooa_transport_api_v1::peek_output) [[clang::nonblocking]];
 #else
     using Read = decltype(ooa_transport_api_v1::read_output);
+    using Peek = decltype(ooa_transport_api_v1::peek_output);
 #endif
     Read read_{};
+    Peek peek_{};
     PacketView packet_{};
     std::uint32_t format_id_{}, hal_frames_per_queue_frame_{}, cursor_{}, filled_{};
-    bool at_end_{};
+    std::atomic<bool> at_end_{};
     double first_sample_{}, next_sample_{};
     using Origin = std::pair<double, double>;
     Origin latest_origin_{}, last_origin_{};
@@ -59,6 +62,20 @@ class CoreAudioDelivery {
         return n + (origin(now, n + 1) >= start);
     }
 
+    bool queue_ended() const noexcept {
+        ooa_transport_period next{};
+        return cursor_ == filled_ && peek_(queue_, &next) == OOA_TRANSPORT_END;
+    }
+
+    void advance_clock(double now, std::uint64_t count) noexcept {
+        // Inside the last write the preceding write is over once one
+        // whole frame has elapsed (each shift is below half a frame).
+        // Further back, bound the elapsed prefix by the latest origin.
+        const auto n = elapsed(last_origin_, now);
+        clock_.elapsed_frames = n > last_start_ ? std::min(n, count)
+            : std::max(clock_.elapsed_frames, elapsed(latest_origin_, now));
+    }
+
     void transfer(std::uint8_t* dst, unsigned bytes, double now, double output) noexcept {
         if (!dst || !bytes || bytes % stride) return interrupt();
         const auto start = submitted_.load();
@@ -71,23 +88,19 @@ class CoreAudioDelivery {
         if (!start) {
             first_sample_ = next_sample_ = output;
         } else {
-            // Inside the last write the preceding write is over once one
-            // whole frame has elapsed (each shift is below half a frame).
-            // Further back, bound the elapsed prefix by the latest origin.
-            const auto n = elapsed(last_origin_, now);
-            clock_.elapsed_frames = n > last_start_ ? std::min(n, start)
-                : std::max(clock_.elapsed_frames, elapsed(latest_origin_, now));
+            advance_clock(now, start);
         }
         next_sample_ += bytes / stride;
 
         unsigned copied = 0;
         State result = State::running;
-        while (!at_end_ && copied < bytes) {
+        bool at_end = at_end_.load(std::memory_order_relaxed);
+        while (!at_end && copied < bytes) {
             if (cursor_ == filled_) {
                 ooa_transport_delivery block{};
                 const auto status = read_(queue_, buffer_.data(), buffer_.size(), &block);
                 if (status == OOA_TRANSPORT_END) {
-                    at_end_ = true;
+                    at_end = true;
                     break;
                 }
                 if (status != OOA_TRANSPORT_OK) {
@@ -119,7 +132,13 @@ class CoreAudioDelivery {
             last_start_ = start;
             submitted_.store(start + copied / stride);
         }
-        if (at_end_ && !copied && clock_.elapsed_frames == start) result = State::drained;
+        // An exact fill can finish the last period without another read.
+        if (copied == bytes) at_end = queue_ended();
+        if (at_end) {
+            // No more writes to last_origin_ or submitted_ after publication.
+            at_end_.store(true, std::memory_order_release);
+            if (!copied && clock_.elapsed_frames == start) result = State::drained;
+        }
         if (result != State::running) interrupt(result);
     }
 
@@ -144,6 +163,7 @@ public:
         hal_frames_per_queue_frame_ = first.carrier_channels / 2;
         queue_ = queue;
         read_ = static_cast<Read>(api.read_output);
+        peek_ = static_cast<Peek>(api.peek_output);
         return true;
     }
 
@@ -172,12 +192,27 @@ public:
         active_.clear();
     }
 
-    std::optional<CoreAudioAc3::Clock> stop() noexcept {
-        interrupt(State::stopped);
+    bool waiting_for_drain() const noexcept { return at_end_.load(std::memory_order_acquire); }
+
+    void confirm_drain(double now) noexcept {
+        if (waiting_for_drain() && origin(now, submitted_.load()) >= last_origin_) interrupt(State::drained);
+    }
+
+    std::optional<CoreAudioAc3::Clock> stop(std::optional<double> device_sample = {}) noexcept {
+        auto expected = State::running;
+        const bool cancelled = state_.compare_exchange_strong(expected, State::stopped);
         // After cancellation no new callback may read the borrowed queue.
         // Wait on the control thread for a callback already inside transfer.
         while (active_.test()) std::this_thread::yield();
-        if (!submitted_.load()) return std::nullopt;
+        const auto count = submitted_.load();
+        if (!count) return std::nullopt;
+        if (device_sample && *device_sample > clock_.wakeup_sample) {
+            if (origin(*device_sample, count) >= last_origin_) clock_.elapsed_frames = count;
+            else advance_clock(*device_sample, count);
+        }
+        // The producer can finish after an exact fill. This first stop now
+        // owns the consumer. Cleanup retries may outlive the borrowed queue.
+        if (cancelled && clock_.elapsed_frames == count && queue_ended()) state_.store(State::drained);
         return clock_;
     }
 };

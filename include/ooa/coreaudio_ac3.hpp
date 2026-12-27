@@ -28,7 +28,8 @@ public:
         bool cleanup_pending{};           // Call stop again to finish unregistering.
     };
 
-    // Snapshot of the last valid callback, in two-word HAL frames.
+    // Stop snapshot in two-word HAL frames. The device clock can advance
+    // the elapsed prefix beyond the last IOProc wakeup.
     struct Clock {
         double wakeup_sample{};         // Absolute inNow.mSampleTime.
         std::uint64_t elapsed_frames{}; // Conservative prefix elapsed on the HAL clock.
