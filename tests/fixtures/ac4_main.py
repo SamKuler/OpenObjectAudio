@@ -154,17 +154,19 @@ def regrouped(index, fraction, widths=(1, 1, 2)):
 
 
 def dsi(index, fraction, groups, *, classifiers=None, compat=7, stereo=False, core=None,
-        multi_pid=False, differs=True):
+        multi_pid=False, differs=True, version=2):
     """E.10–11. Each group is a channel mask or (adaptive inputs, A-JOC rows, composition) tuples."""
-    config = 5 if classifiers else 0
+    config = 31 if len(groups) == 1 else 5 if classifiers else 0
     fields = [(config, 5), (compat, 3), (1, 1), (7, 5), (0, 2), (fraction // 2, 2), (0, 15), (stereo, 1)]
     if stereo:
         fields += [(1, 5), (1, 24)]
     fields += [(differs, 1)]
     if differs:
         fields += [(0, 1)] if core is None else [(1, 1), (core-3, 2)]
-    fields += [(0, 1), (multi_pid, 1)]
-    if classifiers:
+    fields += [(0, 1)]
+    if config != 31:
+        fields += [(multi_pid, 1)]
+    if config == 5:
         fields += [(len(groups)-2, 3)]
     for i, entries in enumerate(groups):
         if isinstance(entries, int):
@@ -182,4 +184,4 @@ def dsi(index, fraction, groups, *, classifiers=None, compat=7, stereo=False, co
             fields += [(flags, 4)]
         fields += [(1, 1), (classifiers[i], 3), (0, 1)] if classifiers else [(0, 1)]
     body = bits(fields + [(0, 4)])
-    return dsi_v1(index, presentations=[bytes([1, len(body)]) + body])
+    return dsi_v1(index, version=version, presentations=[bytes([1, len(body)]) + body])

@@ -309,10 +309,12 @@ def combine(seq, units, **options):
     return b''.join(group_fragments(seq, units, **options))
 
 
-def group_fragments(seq, units, *, index=13, fraction=1, slots=None, compat=7, assignments=None, common_bits=None):
+def group_fragments(seq, units, *, index=13, fraction=1, slots=None, compat=7, assignments=None, common_bits=None,
+                    identifier=None, embedded=False):
     """Place existing self-authored elements in one group (§6.2.1.6), then fragment per lane."""
     from ac4_direct_substreams import index_bits, packet as sync_frame
     from fixtures.ac4_hfr import RATES, _source
+    from fixtures.ac4_presentations import _identifier
 
     codec = index if fraction == 1 else RATES[index, fraction]
     lengths = assignments or [(1, 1)] * len(units)
@@ -330,24 +332,30 @@ def group_fragments(seq, units, *, index=13, fraction=1, slots=None, compat=7, a
     result = []
     for phase in range(fraction):
         first = phase == 0
-        toc = [(2, 2), (seq, 10), (0, 1), (1, 1), (index, 4), (first*sync, 1), (1, 1), (0, 2)]
-        toc += [(1, 1), (2, 2), (compat, 3), (0, 1)]
-        if index <= 4 or 7 <= index <= 9:
-            toc += [(0, 1)]
-        if 5 <= index <= 12:
-            toc += [(fraction > 1, 1)]
-            if fraction > 1 and index >= 10:
-                toc += [(fraction == 4, 1)]
-        toc += [(0, 10), (0, 1), (0, 3), (0, 3), (first*pres, 1), (0, 2)]
-        toc += [(0b100, 3)] + index_bits(len(sources)-2) + [(0, 1), (len(header) == 2, 1)]
+        group = [(0b100, 3)] + index_bits(len(sources)-2) + [(0, 1), (len(header) == 2, 1)]
         if len(header) == 2:
-            toc += [(first*oamd, 1), (1, 2)]
+            group += [(first*oamd, 1), (1, 2)]
         for source, slot in zip(sources, slots):
-            toc += [source[4], (first*source[5], 1)] + index_bits(slot)
+            group += [source[4], (first*source[5], 1)] + index_bits(slot)
+        group += [(0, 1)]
         # The first fragment carries all presentation metadata. Other
         # streams have independent cuts and may contain empty pieces.
         slices = [payloads[0] if first else b'']
         slices += [p[phase*len(p)//fraction:(phase+1)*len(p)//fraction] for p in payloads[1:]]
-        result.append(sync_frame(toc + [(0, 1)], slices))
+        if embedded:
+            from fixtures.ac4_embedded import _frame, _presentation
+            program = _presentation(index, fraction, group, 0, first*pres, compat, identifier=identifier)
+            result.append(_frame(seq, index, first*sync, [program], slices))
+        else:
+            toc = [(2, 2), (seq, 10), (0, 1), (1, 1), (index, 4), (first*sync, 1), (1, 1), (0, 2)]
+            toc += [(1, 1), (2, 2), (compat, 3)] + _identifier(identifier)
+            if index <= 4 or 7 <= index <= 9:
+                toc += [(0, 1)]
+            if 5 <= index <= 12:
+                toc += [(fraction > 1, 1)]
+                if fraction > 1 and index >= 10:
+                    toc += [(fraction == 4, 1)]
+            toc += [(0, 10), (0, 1), (0, 3), (0, 3), (first*pres, 1), (0, 2)]
+            result.append(sync_frame(toc + group, slices))
         seq = seq % 1020 + 1
     return result

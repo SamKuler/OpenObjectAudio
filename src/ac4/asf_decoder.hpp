@@ -155,8 +155,9 @@ private:
     static bool reconstructs(Output output) {
         return output == Output::ajoc_objects || output == Output::ajoc_wet;
     }
-    Result decode_part2(const Input& input, Output output,
-                        bool adaptive = false, bool qin_order = false, bool bind_slots = false);
+    enum class Downmix { fixed, adaptive, signalled };
+    Result decode_part2(const Input& input, Output output, bool bind_slots = false,
+                        Downmix downmix = Downmix::fixed, bool qin_order = false);
     // One coded element and its trailing metadata per audio substream,
     // in the group's declaration order (Part 2 §6.3.9.5).
     struct Coded {
@@ -188,6 +189,7 @@ private:
         std::optional<unsigned> substream;
         unsigned version{};
         std::uint8_t downmix_static_count{}; // Selects the Core OAMD prediction syntax.
+        bool static_downmix{}; // Five adaptive inputs and a 5.0 bed have different transform orders.
         bool operator==(const Lane&) const = default;
     };
     struct Source {
@@ -219,11 +221,11 @@ private:
 #ifdef OOA_HAVE_AC4_AJOC
     // In a main programme, each group owns its assemblers and predictors.
     // Only the first group reads the presentation and its gain list.
-    enum class Coding { channels, direct, adaptive, fixed };
+    enum class Coding { channels, direct, ajoc };
     std::vector<AsfDecoder> main_groups_;
     std::vector<Coding> main_coding_;
     std::deque<std::vector<double>> main_gains_;
-    std::vector<float> join_main(std::span<const std::vector<float>> groups);
+    std::vector<float> join_main(std::span<std::vector<float>> groups);
     void close_main_segment();
     OamdState downmix_oamd_;
     struct AjocLane {
