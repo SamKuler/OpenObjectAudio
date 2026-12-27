@@ -131,6 +131,10 @@ $$
 
 ABI 1.125 增加显式选项。C 宿主以 `OOA_AC4_OAMD_LAYOUT_TRIM` 单独查询 `OOA_CAP_AC4_OAMD`。确认所选直接对象或 A-JOC 入口支持对象绑定后，在 `ooa_ac4_config.required_flags` 中追加同一标志，并将 `trim_layout` 设为具名扬声器布局。Python 使用 `library.can_decode_ac4_oamd_layout_trim()` 查询，在读取器或每个节目的配置中传入 `trim_layout="5.1.4"` 等布局名。重置保留布局。更换布局需新建读取器并预卷。
 
+**宿主输入。** C 和 Python 读取器都接受任意分块的 AC40、AC41 同步流（`OOA_BYTE_STREAM`、`input_mode="byte_stream"`）。对于[普通或分片 MP4](ac4-mp4.md#样本位置与时间)，宿主先选轨并解封装，再按编码顺序每次提交一个完整的 `raw_ac4_frame`（`OOA_ACCESS_UNIT`、`input_mode="access_unit"`）。两种输入都将所选布局的 trim 计入动态对象更新的 `gain`，供[同布局扬声器渲染](ac4-scene.md#坐标与增益)使用。
+
+**文件工具。** `ooa streams decode` 的对象模式导出增益处理前的 PCM。`--assignment declared` 和 `--assignment distributed` 指定信号身份的绑定方式。直接对象在这两种模式下绑定 OAMD，A-JOC 对象解码始终绑定所选段的 OAMD。文件工具采用[布局无关的绑定规则](#布局无关的自定义-trim)，遇到显式默认 trim、中置参数或逐布局变化的系数时会报告需要输出布局。此类输入可通过上述宿主接口指定 `trim_layout`。
+
 读取器按[表 A.1](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=34)取输出布局的环绕层路数 $M$ 和上层路数 $T$，再依[表 7](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=31)选择配置。中层只计环绕、后环绕和前宽声道。对象分区、低频和分布床的阵列成员保持配置索引不变。OOA 的前上方 5.1.2、六只上层扬声器及带前宽声道的扩展布局按同一计数规则选取。
 
 | 目标 | $M$ | $T$ | trim 配置下标 | 默认最大衰减（dB） |

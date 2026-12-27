@@ -79,6 +79,8 @@ ooa streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timel
 
 `--assignment distributed` 沿用 `--assignment declared` 的身份校验，为每段追加 `distribute_bed_channels`。标志变化会切分区间，重复编辑按实际输出顺序保留该值。
 
+两种模式均导出对象干声，`--timeline movie` 按编辑列表选取、重排、重复片段或插入静音。需要[按扬声器布局选择 trim](ac4-oamd.md#按扬声器布局选择-trim)时，使用 C 或 Python 对象读取器逐个提交解封装后的 MP4 样本。宿主按编码时钟渲染对象，再按电影时间轴取样。
+
 这两种模式下，JSON 的 `slot_ranges` 按输出 PCM 帧编号列出 `first_frame`、`frames` 和交错顺序的 `slots`。各路以 `kind` 区分床（`speaker` 和缺省为 0 的 `instance`）、ISF（`format`、`ring`、`number`）和动态点（`ordinal`）。相邻且身份完全相同的区间合并，床实例变化时另起区间。空编辑写入静音并留出身份区间的空隙。[直接对象测试](../../tests/ac4_objects_cli.py)逐字节核对跨帧选取、空编辑和重复片段，并检查同宽床更换实例后的区间边界。
 
 [直接对象 QMF](ac4.md#直接对象的-qmf-时钟)、自适应 Core 和 Full 都在 QMF 处理和重采样后执行电影时间轴编辑。[Core 验证](../../tests/ac4_adaptive_core.py)按下混信号宽度检查跨帧片段、重复片段和静音。

@@ -206,6 +206,8 @@ ooa streams decode ac4-objects movie.mp4 objects.f32le --coded-stream 1 --timeli
 
 文件工具的 `ac4_direct_objects_asf` 输出按采样点交错的 float32 小端对象信号。`channels` 和 `objects` 都表示每个采样点的信号数。第 `t` 个采样点的第 `i` 个对象位于 `pcm[t * objects + i]`，序号从 0 起算。文件只含增益和空间处理前的 PCM，时间轴、预卷和 `stage` 与下文的声道解码相同。
 
+默认的 `ac4-objects` 与 `ac4-objects-qmf` 直接导出动态对象信号，跳过 OAMD 绑定。`--assignment declared` 和 `--assignment distributed` 还会校验对象元数据。要取得特定播放布局的逐对象增益，可用 [C 或 Python 读取器的 `trim_layout`](ac4-oamd.md#按扬声器布局选择-trim)。
+
 [解码器](../../src/ac4/asf_decoder.cpp)接收版本 2 码流或[内嵌呈现](#内嵌呈现)中的一个已启用版本 1 呈现，要求一个本地组，组内一条音频子流或多条[直接对象子流](#多子流直接对象)，`md_compat` 为 1、2、3 或 7，`b_alternative=0`、`b_ajoc=0`。默认模式 `--assignment dynamic` 要求每条子流的 `b_dynamic_objects=1`。`b_lfe=1` 的子流见[直接对象的独立 LFE](#直接对象的独立-lfe)。每条流固定采样率、帧率和对象数，起始帧与序号 0 的拼接帧须能独立解码。
 
 按 [Part 2 §6.2.3.2–3](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=126)，1、2、3、5 个对象分别采用单路、双路、3.0、5.0 元素的编码语法。SIMPLE/ASF 频谱经矩阵还原后按元素输出顺序合成，每个对象独立保留重叠历史。扬声器角色与 ISF 位置取自所选呈现的分配信息。
