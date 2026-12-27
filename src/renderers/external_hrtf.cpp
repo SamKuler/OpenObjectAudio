@@ -13,7 +13,6 @@
 namespace ooa {
 namespace {
 
-constexpr std::uint32_t fit_rate = 48000;
 constexpr double magnitude_from_hz = 2000, density_radius_degrees = 10;
 constexpr std::size_t components = detail::sh_components;
 
@@ -48,7 +47,7 @@ ExternalFiltersResult fit_external_filters(std::string name, std::uint32_t sampl
                                            std::span<const HrtfMeasurement> measurements,
                                            HrtfProvenance provenance) {
     if (name.empty() || name.size() > 64) return {HrtfError::invalid_name, {}};
-    if (sample_rate != fit_rate) return {HrtfError::unsupported_sample_rate, {}};
+    if (!ExternalBinauralFilters::supports_rate(sample_rate)) return {HrtfError::unsupported_sample_rate, {}};
     if (length < ExternalBinauralFilters::min_length || length > ExternalBinauralFilters::max_length)
         return {HrtfError::unsupported_length, {}};
     if (measurements.size() < ExternalBinauralFilters::min_measurements) return {HrtfError::too_few_measurements, {}};
@@ -111,6 +110,8 @@ ExternalFiltersResult fit_external_filters(std::string name, std::uint32_t sampl
         if (!(std::abs(normal(k, k)) > 1e-6)) return {HrtfError::insufficient_coverage, {}};
 
     const std::size_t size = std::bit_ceil(std::size_t{2} * length), bins = size / 2 + 1;
+    const auto first_magnitude = static_cast<std::size_t>(
+        std::ceil(magnitude_from_hz * static_cast<double>(size) / sample_rate));
     detail::ShFilterBank bank{length, std::vector<float>(components * length), std::vector<float>(components * length)};
     const auto fft = ear::get_fft_kiss<double>().plan(size);
     const auto work = fft->alloc_workbuf();
@@ -129,8 +130,6 @@ ExternalFiltersResult fit_external_filters(std::string name, std::uint32_t sampl
             fft->transform_forward(buffer.data(), spectrum.data(), *work);
             for (std::size_t b = 0; b < bins; ++b) spectra[j * bins + b] = std::complex<float>(spectrum[b]);
         }
-        const auto first_magnitude = static_cast<std::size_t>(
-            std::ceil(magnitude_from_hz * static_cast<double>(size) / fit_rate));
         for (std::size_t b = 0; b < bins; ++b) {
             ublas::bounded_vector<Complex, components> right_side;
             right_side.clear();
@@ -169,7 +168,8 @@ ExternalFiltersResult fit_external_filters(std::string name, std::uint32_t sampl
         for (auto& x : *ear) x = static_cast<float>(x * gain);
     return {HrtfError::none,
             std::make_shared<const ExternalBinauralFilters>(std::move(name), std::move(bank), std::move(provenance),
-                                                            onset, gain / scale, static_cast<std::uint32_t>(count))};
+                                                            onset, gain / scale, static_cast<std::uint32_t>(count),
+                                                            sample_rate)};
 }
 
 } // namespace ooa

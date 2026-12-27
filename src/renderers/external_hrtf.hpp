@@ -26,7 +26,7 @@ enum class HrtfError {
     unavailable,             // Built without the SOFA reader.
     invalid_file,            // The SOFA reader refused the file.
     unsupported_conventions, // Not SOFA SimpleFreeFieldHRIR with FIR data.
-    unsupported_sample_rate, // Measured responses for the fitter must be 48 kHz.
+    unsupported_sample_rate, // The fitter requires one clock at 48 or 96 kHz.
     unsupported_receivers,   // Not two cartesian ears, left and right.
     unsupported_orientation, // A listener view or up other than SOFA's x front, z up.
     unsupported_delay,       // Nonzero Data.Delay.
@@ -60,6 +60,8 @@ public:
     ExternalBinauralFilters& operator=(const ExternalBinauralFilters&) = delete;
 
     [[nodiscard]] bool valid() const noexcept;
+    [[nodiscard]] static constexpr bool supports_rate(double hz) noexcept { return hz == 48000 || hz == 96000; }
+
     [[nodiscard]] static bool valid_size(std::size_t length, std::size_t values) noexcept {
         return length >= min_length && length <= max_length && values == detail::sh_components * length;
     }
@@ -100,9 +102,10 @@ struct ExternalFiltersResult {
 };
 
 // Order-3 ear filters of `length` samples (the measured length) from far-field
-// measurements at 48 kHz. All responses are first advanced by the common
-// onset. Below 2 kHz the components are the weighted least-squares fit of the
-// complex responses; from 2 kHz up the fit matches magnitudes and takes each
+// measurements at 48 or 96 kHz, preserving their sample rate. The common
+// onset is removed before fitting. Below 2 kHz the components are a weighted
+// least-squares fit of the complex responses. At 2 kHz and above the fit
+// matches magnitudes and takes each
 // direction's phase from the fit one frequency bin lower (MagLS). Each
 // direction weighs the inverse of the number of measurements within 10
 // degrees of it. The fit is then delayed by the onset again and scaled to unit

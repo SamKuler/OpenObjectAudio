@@ -26,7 +26,7 @@ ExternalFiltersResult load_sofa_hrtf(std::span<const std::byte>, std::string) {
 
 namespace {
 
-constexpr std::size_t max_file = std::size_t{256} << 20, max_text = 512;
+constexpr std::size_t max_text = 512;
 
 struct Free {
     void operator()(MYSOFA_HRTF* hrtf) const noexcept { mysofa_free(hrtf); }
@@ -83,7 +83,7 @@ bool along(const std::array<double, 3>& v, double x, double y, double z) {
 
 ExternalFiltersResult load_sofa_hrtf(std::span<const std::byte> file, std::string name) {
     if (name.empty() || name.size() > 64) return {HrtfError::invalid_name, {}};
-    if (file.empty() || file.size() > max_file) return {HrtfError::invalid_file, {}};
+    if (file.empty() || file.size() > max_sofa_bytes) return {HrtfError::invalid_file, {}};
     int error = MYSOFA_OK;
     const std::unique_ptr<MYSOFA_HRTF, Free> hrtf(
         mysofa_load_data(reinterpret_cast<const char*>(file.data()), file.size(), &error));
@@ -113,9 +113,11 @@ ExternalFiltersResult load_sofa_hrtf(std::span<const std::byte> file, std::strin
     if (!h.DataIR.values || h.DataIR.elements != h.M * h.R * h.N || !h.SourcePosition.values ||
         h.SourcePosition.elements != 3 * h.M)
         return {HrtfError::invalid_file, {}};
+    // Check the floating-point file value before converting it to an integer clock.
     if (!h.DataSamplingRate.values || h.DataSamplingRate.elements != 1 ||
-        h.DataSamplingRate.values[0] != 48000.0f)
+        !ExternalBinauralFilters::supports_rate(h.DataSamplingRate.values[0]))
         return {HrtfError::unsupported_sample_rate, {}};
+    const auto sample_rate = static_cast<std::uint32_t>(h.DataSamplingRate.values[0]);
     if (h.DataDelay.values)
         for (unsigned i = 0; i < h.DataDelay.elements; ++i)
             if (h.DataDelay.values[i] != 0.0f) return {HrtfError::unsupported_delay, {}};
@@ -165,7 +167,7 @@ ExternalFiltersResult load_sofa_hrtf(std::span<const std::byte> file, std::strin
                               text(attributes, "Organization"),
                               text(attributes, "License"),
                               text(attributes, "References")};
-    return fit_external_filters(std::move(name), 48000, h.N, measurements, std::move(provenance));
+    return fit_external_filters(std::move(name), sample_rate, h.N, measurements, std::move(provenance));
 }
 
 #endif

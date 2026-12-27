@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ear filters from one AES69 (SOFA) file: SimpleFreeFieldHRIR, FIR data at
-// 48 kHz, two receivers, the listener looking along x with z up, and no
+// 48 or 96 kHz, two receivers, the listener looking along x with z up, and no
 // Data.Delay. The file is read from memory with libmysofa's reader
 // (third_party/mysofa); a build without it returns HrtfError::unavailable.
 #pragma once
@@ -12,6 +12,8 @@
 #include <string>
 
 namespace ooa {
+
+inline constexpr std::size_t max_sofa_bytes = std::size_t{256} << 20;
 
 // Files above 256 MiB return invalid_file. Directions come from the
 // SourcePosition (spherical in degrees, or cartesian); distances are not

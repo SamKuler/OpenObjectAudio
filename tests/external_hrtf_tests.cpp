@@ -502,6 +502,51 @@ void fit() {
     CHECK(refused("x", rate, length, flat) == HrtfError::insufficient_coverage);
 }
 
+// Omnidirectional responses with a five-sample interaural lag. The low
+// bins retain its phase slope, while MagLS propagates the phase of the
+// last bin below 2 kHz. A single-phase field cannot distinguish the clocks.
+void fit_clocks() {
+    constexpr int length = 65, size = 256, onset = 11, lag = 5;
+    const auto f = field(64, length, [](double, double, auto& left, auto& right) {
+        left[onset] = right[onset + lag] = 1;
+    });
+    for (const auto hz : {48000u, 96000u}) {
+        // Both clocks place the last complex-fit bin at 1875 Hz. Direct
+        // inverse DFT including the real Nyquist term and common onset.
+        const int last = hz == 48000 ? 10 : 5;
+        std::array<double, length> delayed{};
+        double power = 1; // Left impulse.
+        for (int t = 0; t < length; ++t) {
+            for (int k = 1 - size / 2; k <= size / 2; ++k) {
+                const auto phase = k * (t - onset) - std::clamp(k, -last, last) * lag;
+                delayed[t] += std::cos(2 * std::numbers::pi * phase / size) / size;
+            }
+            power += delayed[t] * delayed[t];
+        }
+        const double gain = std::sqrt(2 / power);
+        const auto result = fit_external_filters("lag", hz, length, f.measurements, {});
+        CHECK(result.filters && result.filters->set().sample_rate == hz && result.filters->onset() == onset);
+        CHECK(std::abs(result.filters->gain() - gain) < 1e-6);
+
+        auto bed = SceneBinauralRenderer::create({.sample_rate = hz, .block_samples = 32, .filters = "lag",
+                                                  .rendered_bed = true, .external_filters = {result.filters}}).renderer;
+        CHECK(bed);
+        Ears ears;
+        const SpeakerLayout layout{{SpeakerRole::centre, {}, 0}};
+        append(ears, bed->process_bed({{0, hz, 7, 1, {}}, layout, {{1}}}));
+        append(ears, bed->flush());
+        const auto delay = bed->delay_samples();
+        CHECK(ears[0].size() == delay + length && ears[1].size() == delay + length);
+        double worst = 0;
+        for (int t = 0; t < length; ++t) {
+            worst = std::max(worst, std::abs(ears[0][delay + t] - (t == onset ? gain : 0.0)));
+            worst = std::max(worst, std::abs(ears[1][delay + t] - gain * delayed[t]));
+        }
+        std::cout << hz << " Hz fit and binaural response vs direct inverse DFT: max |error| " << worst << "\n";
+        CHECK(worst < 1e-6);
+    }
+}
+
 std::vector<std::byte> read_file(const char* path) {
     std::ifstream input(path, std::ios::binary);
     CHECK(input);
@@ -747,6 +792,7 @@ int main(int argc, char** argv) {
         engine_against_liboar();
         snapshots(copy_of_direct(), "oar-reverberant");
         fit();
+        fit_clocks();
         std::vector<std::byte> file;
         if (argc > 1) file = read_file(argv[1]);
         sofa_refusals(argc > 1 ? &file : nullptr);
