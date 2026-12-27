@@ -496,6 +496,17 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 可选八路对照使用 FFmpeg 9.1 分别编码 5.1 和立体声，再把立体声压缩块移到第 6、7 列，沿用原有 FIR 参数和残差，重写第三子流的重启头、矩阵寻址和校验字段。噪声、定频、扫频三组各 1,920 帧。OOA 和 FFmpeg 分别读取组合后的 7.1 码流，46,080 个声道样本与原始信号一致。显式选择 0 和 1 另外核对前两路和前六路。商业编码器的兼容呈现另见下文合成场景。
 
+[兼容呈现矩阵测试](../../tests/truehd_subwoofa.py)用 [Subwoofa f87f512](https://github.com/callumcomplains/subwoofa/tree/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-truehd) 独立编码 24 位整数母带。六档采样率各测 5.1 和 7.1，分别直接编码、带可逆下混矩阵编码、带矩阵和低位旁路编码。直接编码跨两次重启。该版本的[区间校验](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-truehd/src/lib.rs#L175-L213)取母带前几列，低阶呈现经过下混后可与该校验值不同，因此两组下混各限一个重启区间。每条码流的末 AU 保留 17 帧。
+
+| 母带 | 送入 OOA 的码流 | 码流数 | 每条的呈现宽度 | 每条验证路径的整数样本总数 |
+| --- | --- | ---: | --- | ---: |
+| 5.1 | 编码器原流 | 18 | 2、6、6 | 482,524 |
+| 7.1 | 修正呈现掩码及 major sync CRC | 18 | 2、6、8 | 551,456 |
+
+编码器的[三子流头](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-truehd/src/sync.rs#L71-L94)将 `substream_info` 写为 `0x3c`，声明呈现 2 复制呈现 1，与八路布局冲突。测试仅将该字节改为 `0x7c` 并更新头部 CRC，保留所有压缩音频与子流校验。FFmpeg 9.1 直接解码修正前的 36 条原流，最高阶呈现的 482,524 个整数样本与母带一致。
+
+OOA 裸流工具和 C 接口分段读取器分别核对 108 个呈现，按各自的列序与母带及下混公式逐样本一致。分段路径使用 90 kHz 时钟，初始时间超过 2⁵⁴，乱序交付三段并核对每个 AU 的时间和时长。这些结果覆盖合成兼容呈现。测试从本地源码和已有 Cargo 缓存离线构建[独立编码进程](../../tests/truehd_subwoofa.rs)，GPL 编码器仅链接到该进程。
+
 ABI 1.54 的离线复测使用 [oadec 9592dc1 测试素材](https://github.com/blast1see/oadec/blob/9592dc198e078647ff8e9ea0c5ed90c45185571d/crates/oadec-cli/tests/fixtures/README.md)中的六份合成码流，以及 [Netflix Open Content](https://opencontent.netflix.com/) 的 *Sol Levante*（2020，Netflix / Production I.G，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。从 48 kHz、24 位 IMF 立体声和 5.1 音轨各取第 119 秒起的 96,017 帧，用 FFmpeg 9.1 编码，按 193 字节分块读入 libooa，覆盖时钟回绕及 17 帧短尾。两个片段共 768,136 个整数样本与源 PCM 逐字节相同。八条流的十二组兼容呈现按角色对齐后与 FFmpeg 逐字节相同。两个第四呈现另与已有独立解码器摘要比较。商用编码器合成向量与本地编码的节目片段分别验证码流语法和无损往返，原生发行版节目仍待核对。
 
 可选[逐样本对照](../../tests/truehd_pcm.py)用 FFmpeg 9.1 编码自写 PCM，再用 FFmpeg 和 OOA 分别解码，与原始信号逐字节比较。六档采样率分别覆盖单声道、立体声、2.1、3.0、3.1、4.0、4.1、5.0(side)、5.1(side)。每种组合测试静音、满幅脉冲、分声道正弦、相关 16 位信号、末 AU 仅 1 帧有效、长流时钟回绕。另从每条长流的第 61,440 帧重新起读。324 条完整流与 54 条重启片段共 17,481,354 个声道样本（含重复检查的尾段），全部一致。
@@ -510,6 +521,7 @@ ABI 1.54 的离线复测使用 [oadec 9592dc1 测试素材](https://github.com/b
 python3 -B tests/truehd_probe.py build/ooa_truehd_probe --ffmpeg
 python3 -B tests/truehd_pcm.py build/ooa_truehd_decode --channels 1 2 3 4 5 6
 python3 -B tests/truehd_eight.py build/ooa_truehd_decode --ffmpeg --sweep
+python3 -B tests/truehd_subwoofa.py build/ooa_truehd_decode build/libooa.dylib /path/to/subwoofa --ffmpeg
 python3 -B tests/truehd_fourth.py build/ooa_truehd_decode build/ooa_truehd_probe --ffmpeg --sweep
 python3 -B tests/truehd_render.py build/ooa_truehd_render --ffmpeg
 python3 -B tests/truehd_fragmented.py build/ooa_truehd_render build/ooa_truehd_decode --ffmpeg
