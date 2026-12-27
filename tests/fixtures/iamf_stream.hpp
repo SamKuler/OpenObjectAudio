@@ -288,6 +288,7 @@ struct MixElement {
     // defaults instead of the polar one.
     unsigned cartesian_width{};
     std::vector<Cartesian> default_cartesians;
+    unsigned headphones_rendering_mode{}, binaural_filter_profile{};
 };
 
 inline void string(Bytes& out, std::string_view text) {
@@ -316,8 +317,8 @@ inline Bytes mix_presentation_obu(unsigned id, unsigned rate, const std::vector<
         for (const auto& e : elements) {
             leb128(p, e.element_id);
             for (std::size_t k = 0; k < labels.size(); ++k) string(p, "element " + std::to_string(e.element_id));
-            // headphones_rendering_mode 0, element_gain_offset_flag, binaural profile 0
-            p.push_back(e.gain_offset_q78 ? 0x20 : 0);
+            p.push_back(static_cast<std::uint8_t>((e.headphones_rendering_mode << 6) |
+                                                   (e.gain_offset_q78 ? 0x20 : 0) | (e.binaural_filter_profile << 3)));
             Bytes extension;
             if (e.position_id || e.gain_offset_q78) {
                 leb128(extension, e.position_id ? 1 : 0); // num_parameters

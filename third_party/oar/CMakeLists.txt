@@ -95,6 +95,23 @@ install(TARGETS oar obr_capi obr pffft ARCHIVE DESTINATION lib)
 install(DIRECTORY "${oar_SOURCE_DIR}/include/" DESTINATION include/oar FILES_MATCHING PATTERN "*.h")
 install(DIRECTORY "${oar_SOURCE_DIR}/src/common/" "${oar_SOURCE_DIR}/src/limiter/"
     DESTINATION include/oar/internal FILES_MATCHING PATTERN "*.h")
+# The IAMF mixer reuses the pinned OBR encoder, rotator, filters and FFT.
+# These headers stay in the private build prefix, with the same Eigen as OBR.
+set(obr_headers "${oar_SOURCE_DIR}/src/renderer/obr/obr_capi/obr/obr")
+install(DIRECTORY "${obr_headers}/ambisonic_encoder" "${obr_headers}/ambisonic_rotator"
+    "${obr_headers}/audio_buffer" "${obr_headers}/common"
+    DESTINATION include/oar/internal/obr FILES_MATCHING PATTERN "*.h")
+install(FILES "${obr_headers}/renderer/audio_element_config.h" "${obr_headers}/renderer/audio_element_type.h"
+    "${obr_headers}/renderer/input_channel_config.h" "${obr_headers}/renderer/loudspeaker_layouts.h"
+    DESTINATION include/oar/internal/obr/renderer)
+install(FILES "${obr_headers}/ambisonic_binaural_decoder/fft_manager.h"
+    "${obr_headers}/ambisonic_binaural_decoder/resampler.h" "${obr_headers}/ambisonic_binaural_decoder/wav.h"
+    "${obr_headers}/ambisonic_binaural_decoder/sh_hrir_creator.h"
+    DESTINATION include/oar/internal/obr/ambisonic_binaural_decoder)
+install(FILES "${oar_SOURCE_DIR}/src/renderer/audio_renderer_api.h"
+    "${oar_SOURCE_DIR}/src/renderer/audio_renderer_base.h" "${oar_SOURCE_DIR}/src/renderer/renderer_library_api.h"
+    "${oar_SOURCE_DIR}/src/oar_utils.h" "${pffft_SOURCE_DIR}/pffft.h" DESTINATION include/oar/internal)
+install(DIRECTORY "${eigen_SOURCE_DIR}/Eigen" DESTINATION include/oar/internal)
 install(FILES "${oar_SOURCE_DIR}/LICENSE" "${oar_SOURCE_DIR}/PATENTS" DESTINATION share/licenses/oar)
 install(FILES "${absl_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/abseil)
 install(FILES "${pffft_SOURCE_DIR}/pffft.h" DESTINATION share/licenses/pffft RENAME LICENSE-header.h)

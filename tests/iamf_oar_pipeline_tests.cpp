@@ -220,6 +220,117 @@ void test_shared_parameter_clocks() {
     }
 }
 
+// Separate element renderings at unity keep liboar's original convolution.
+// Evaluate the two gain stages at the output sample, including old response
+// under a new level and late peaks from the last valid input samples.
+void test_independent_binaural_gains() {
+    constexpr unsigned units = 21; // Wrap the 18 partitions of an 8192-tap filter at 480 samples.
+    Bytes bytes = ia_sequence_header();
+    append(bytes, lpcm_codec_config(1, frame));
+    append(bytes, object_element(10, 1, {0, 1}));
+    append(bytes, object_element(20, 1, {2}));
+    append(bytes, channel_element(30, 1, {3}, 1, 1));
+    MixElement pair{10, 40, 0, 50, {{30, 0, 127}, {-30, 0, 127}}};
+    MixElement locked{20, 41, 0, 51};
+    locked.cartesian_width = 8;
+    locked.default_cartesians = {{0, 127, 0}};
+    locked.headphones_rendering_mode = 2;
+    MixElement bed{30, 40};
+    bed.headphones_rendering_mode = 1;
+    bed.binaural_filter_profile = 2;
+    bed.gain_offset_q78 = -3 * 256;
+    append(bytes, mix_presentation_obu(100, 32000, {pair, locked, bed}, 42));
+    for (unsigned u = 0; u < units; ++u) {
+        append(bytes, obu(temporal_delimiter, {}));
+        // Two common blocks, then distinct ramps with a return to unity.
+        if (u >= 2 && u != 7) {
+            append(bytes, gain_block(40, {{320, 1, 0, -12 * 256}}));
+            append(bytes, gain_block(41, {{320, 1, -18 * 256, -3 * 256}}));
+        }
+        append(bytes, gain_block(42, {{320, 1, -3 * 256, -6 * 256}}));
+        const int direction = u % 2 ? 1 : -1;
+        append(bytes, polar_block(50, {{320, 0, {{85 * direction, 20, 127}, {-55 * direction, -15, 6}}}}));
+        append(bytes, cartesian_block(51, 8, {{320, 0, {{80 * direction, 30, 12}}}}));
+        for (unsigned stream = 0; stream < 4; ++stream) {
+            const unsigned width = stream == 3 ? 2 : 1;
+            std::vector<std::int16_t> pcm(frame * width);
+            for (unsigned n = 0; n < frame; ++n)
+                for (unsigned c = 0; c < width; ++c) pcm[width * n + c] = tone(stream + c, u * frame + n) / 8;
+            append(bytes, lpcm_frame(stream, pcm));
+        }
+    }
+    std::vector<IamfElementInfo> elements;
+    auto frames = decode(bytes, elements);
+    CHECK(frames.size() == units && elements.size() == 3);
+    CHECK(elements[1].headphones_rendering_mode == 2 && elements[2].binaural_filter_profile == 2);
+    // Exercise the renderer's valid intervals independently of decoder trimming.
+    frames[4].info.codec_valid = {frame / 2, frame / 2};
+    frames.back().info.codec_valid = {27, frame - 11};
+    using Planes = std::vector<std::vector<float>>;
+    auto run = [](const std::vector<IamfElementInfo>& inputs, const std::vector<IamfFrame>& blocks) {
+        OarDiagnostic d;
+        auto r = OarRenderer::create({OarTarget::binaural, 48000, frame}, inputs, d);
+        CHECK(r && !r->delay_samples() && r->tail_samples() == 8191);
+        Planes all(2), out;
+        auto collect = [&] {
+            for (unsigned ear = 0; ear < 2; ++ear) all[ear].insert(all[ear].end(), out[ear].begin(), out[ear].end());
+        };
+        if (inputs.size() > 1) {
+            CHECK(r->add_head_pose(units * frame, {0, 1, 0, 0}) == OarStatus::ok);
+            CHECK(r->render(blocks.back(), out) == OarStatus::ok);
+            CHECK(r->reset() == OarStatus::ok); // Seek back before the response has decayed.
+        }
+        for (unsigned u = 0; u < units; ++u) {
+            if (u) {
+                const double z = .52 * std::sin(.27 * u), x = .17 * std::cos(.48 * u);
+                const HeadPose pose{std::sqrt(1 - z * z - x * x), x, 0, z};
+                CHECK(r->add_head_pose((u + 1) * frame, pose) == OarStatus::ok);
+            }
+            if (inputs.size() > 1 && u == 9) {
+                auto conflict = blocks[u];
+                conflict.elements.back().mix_gain.subblocks.front().values[0][0].start = -8;
+                CHECK(r->render(conflict, out) == OarStatus::invalid_argument);
+            }
+            CHECK(r->render(blocks[u], out) == OarStatus::ok);
+            collect();
+        }
+        CHECK(r->drain(out) == OarStatus::ok);
+        collect();
+        return all;
+    };
+
+    const auto actual = run(elements, frames);
+    std::vector<Planes> neutral;
+    for (std::size_t i = 0; i < elements.size(); ++i) {
+        auto single = frames;
+        for (auto& f : single) {
+            f.elements = {f.elements[i]};
+            f.elements.front().mix_gain.subblocks.front().values[0][0] = {};
+            f.output_mix_gains.clear();
+        }
+        auto info = elements[i];
+        info.gain_offset_db.reset();
+        neutral.push_back(run({info}, single));
+    }
+    unsigned held = 0;
+    for (unsigned n = 0; n < units * frame + 8191; ++n) {
+        if (n < units * frame) {
+            const auto& valid = frames[n / frame].info.codec_valid;
+            if (n % frame >= valid.begin.value_or(0) && n % frame < valid.end.value_or(frame)) held = n;
+        }
+        const double t = double(held % frame) / frame;
+        const bool separate = held / frame >= 2 && held / frame != 7;
+        const double a = separate ? -12 * t : 0, b = separate ? -18 + 15 * t : 0;
+        const double db[]{a, b, a - 3};
+        for (unsigned ear = 0; ear < 2; ++ear) {
+            double expected = 0;
+            for (unsigned i = 0; i < 3; ++i)
+                expected += neutral[i][ear].at(n) * std::pow(10., (db[i] - 3 - 3 * t) / 20.);
+            CHECK(std::abs(actual[ear].at(n) - expected) < 2e-6);
+        }
+    }
+}
+
 // IAMF section 7.5.3 evaluated independently of the library: the sample time
 // of the curve is a quadratic Bezier through n0, nc and n2, inverted here by
 // bisection, and the value follows the same parameter.
@@ -1098,6 +1209,7 @@ int main() {
         test_zero_ids_render();
         test_position_clock_steps_at_the_converted_sample();
         test_shared_parameter_clocks();
+        test_independent_binaural_gains();
         test_bezier_gain_and_cartesian_path();
         test_rates_render();
         test_expanded_916_renders_to_its_loudspeakers();

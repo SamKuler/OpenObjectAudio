@@ -17,7 +17,7 @@ target_compile_definitions(ooa_iamf_shared PRIVATE OOA_IAMF_CPP_BUILD INTERFACE 
 target_include_directories(ooa_iamf_shared PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-target_link_libraries(ooa_iamf_shared PRIVATE ooa_iamf_dependencies)
+target_link_libraries(ooa_iamf_shared PRIVATE ooa_iamf_dependencies ooa_binaural_mix)
 set_target_properties(ooa_iamf_shared PROPERTIES
     OUTPUT_NAME ooa_iamf
     EXPORT_NAME iamf

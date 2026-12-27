@@ -309,7 +309,7 @@ void impulse_responses() {
 
 // Four ACN 0 impulses in two sub-mixes. The first sub-mix uses one
 // linear parameter for both elements and its output. The second has
-// independent constant element levels and a Bezier output gain.
+// independent element ramps and a Bezier output gain.
 void filtered_mix_gains() {
     const auto files = linked_files();
     constexpr unsigned valid = block - 17;
@@ -342,7 +342,11 @@ void filtered_mix_gains() {
                 gain.animation = IamfAnimation::linear;
                 gain.values[0][0].end = -12;
             } else if (i == 2) {
-                gain.values[0][0].start = -6;
+                gain.animation = IamfAnimation::linear;
+                gain.values[0][0] = {-12, 0};
+            } else {
+                gain.animation = IamfAnimation::bezier;
+                gain.values[0][0] = {0, -6, -15, .5, block / 2};
             }
         }
         f.output_mix_gains.push_back(f.elements[0].mix_gain);
@@ -362,7 +366,7 @@ void filtered_mix_gains() {
             for (unsigned n = 0; n < out[ear].size(); ++n) {
                 const double t = double(std::min(n, valid - 1)) / block;
                 const double a = -24 * t, b = -3 - 24 * t * (1 - t);
-                const double db[]{a, a - 6, b - 6, b};
+                const double db[]{a, a - 6, b - 12 * (1 - t), b - 30 * t * (1 - t) - 6 * t * t};
                 double expected = 0;
                 for (unsigned i = 0; i < 4; ++i)
                     if (n >= pulse[i] && n - pulse[i] < h.size())

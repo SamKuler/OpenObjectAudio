@@ -33,6 +33,10 @@ foreach(component IN ITEMS oar iamf)
     endforeach()
     set(ooa_${component}_receipt "${receipt}")
 endforeach()
+if(NOT EXISTS "${OOA_OAR_PREFIX}/include/oar/internal/obr/ambisonic_encoder/ambisonic_encoder.h")
+    message(FATAL_ERROR "OOA_OAR_PREFIX predates the private OBR headers. Rebuild third_party/oar, "
+        "then rebuild third_party/iamf against the new prefix.")
+endif()
 file(SHA256 "${OOA_OAR_PREFIX}/ooa-oar.json" ooa_oar_receipt_sha)
 string(JSON ooa_iamf_oar GET "${ooa_iamf_receipt}" oar_receipt_sha256)
 if(NOT ooa_iamf_oar STREQUAL ooa_oar_receipt_sha)
@@ -185,8 +189,17 @@ if(BUILD_TESTING)
 endif()
 
 # OAR rendering of IAMF frames to named loudspeakers or two ears.
+# Both SDKs use the same private OBR mixer. It needs the exact Eigen
+# headers and compile definition used by the pinned encoder and rotator.
+add_library(ooa_binaural_mix OBJECT src/iamf/binaural_mix.cpp)
+target_link_libraries(ooa_binaural_mix PRIVATE ooa ooa_iamf_dependencies)
+target_include_directories(ooa_binaural_mix SYSTEM PRIVATE "${OOA_OAR_PREFIX}/include/oar/internal")
+target_compile_definitions(ooa_binaural_mix PRIVATE EIGEN_MPL2_ONLY)
+set_target_properties(ooa_binaural_mix PROPERTIES CXX_EXTENSIONS OFF CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+
 add_library(ooa_oar_renderer STATIC src/iamf/oar_renderer.cpp src/iamf/binaural_filters.cpp)
-target_link_libraries(ooa_oar_renderer PUBLIC ooa PRIVATE ooa_iamf_dependencies)
+target_link_libraries(ooa_oar_renderer PUBLIC ooa PRIVATE ooa_iamf_dependencies ooa_binaural_mix)
 set_target_properties(ooa_oar_renderer PROPERTIES CXX_EXTENSIONS OFF)
 
 if(BUILD_TESTING)

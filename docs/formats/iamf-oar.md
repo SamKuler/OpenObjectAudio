@@ -279,16 +279,20 @@ IAMF 按编码规定采样率（3.13 节）：LPCM 为 16、32、44.1、48、96 
 
 ### 双耳混音与尾部增益
 
-[IAMF 7.4.3 节](https://aomediacodec.github.io/iamf/v2.0.0.html#processing-mixpresentation-mixing)引用的 [OAR 第 5 节](https://aomedia.org/specifications/oar/1.0.0/#mixing_audio_elements)规定，元素渲染到目标布局后应用各自的增益和偏移，组内求和后再应用输出增益。[固定版本 liboar](https://github.com/AOMediaCodec/oar/blob/a7a5cc890ee088e71ff6dc13628e6e7fe74a1481/src/oar.c#L580-L624)的双耳路径先施加元素增益，再合并输入做卷积。固定增益可与线性卷积交换顺序，随时间变化的增益会影响前面样本的余响。
+[IAMF 7.4.3 节](https://aomediacodec.github.io/iamf/v2.0.0.html#processing-mixpresentation-mixing)引用的 [OAR 第 5 节](https://aomedia.org/specifications/oar/1.0.0/#mixing_audio_elements)规定，元素渲染到目标布局后应用各自的增益和偏移，组内求和后再应用输出增益。令 $z_{i,e}[n]$ 表示元素 $i$ 在耳 $e$ 的单位增益渲染结果，$g_i[n]$、$d_i$ 和 $G[n]$ 依次为元素增益、固定偏移和子混音输出增益，单位为 dB。该子混音在样本 $n$ 的输出为
 
-对含卷积的组，`OarRenderer` 在创建时按元素的 `mix_gain_parameter_id` 确定处理顺序。
+$$
+y_e[n] = \sum_i z_{i,e}[n] \, 10^{(g_i[n]+d_i+G[n])/20}.
+$$
 
-- 单元素或所有元素共用一个 ID 时，公共增益可提到组内求和之后。每个输出样本的公共增益与组输出增益按 dB 相加，在卷积后生效。两级引用同一 ID 时各应用一次。各元素固定偏移保留在输入端。宿主手工构造的帧若为同一组内的公共元素增益提供互相矛盾的值，返回 `invalid_argument`。
-- 组内含多个独立元素增益 ID 时，输出增益仍在卷积后生效。元素增益沿用 liboar 的卷积前处理，即使若干帧的曲线恰好相同也维持此顺序。这类节目中变化的元素增益与 OAR 第 5 节的逐元素渲染结果可能有差异。
+[固定版本 liboar](https://github.com/AOMediaCodec/oar/blob/a7a5cc890ee088e71ff6dc13628e6e7fe74a1481/src/oar.c#L580-L624)的双耳路径在合并输入、卷积之前处理元素增益。`OarRenderer` 对含卷积的子混音按元素的 `mix_gain_parameter_id` 保留独立的输出增益。固定偏移与线性卷积可交换顺序，在输入端应用。元素和组输出引用同一参数时，两级增益各应用一次。宿主手工构造的帧若为同组内同一元素增益 ID 提供互相矛盾的值，返回 `invalid_argument`。
 
-本库对滤波尾部采用保持策略。卷积后的增益取最近一个有效样本的值，覆盖帧内裁剪区间、整帧裁剪与 `drain()` 的余响。有效区间为 `[begin, end)` 时，尾部沿用 `end - 1` 处的值。首个有效样本之前按 0 dB 处理。
+- 全组使用同一 ID 时，liboar 完成双耳渲染，公共增益与组输出增益在卷积后一起生效。
+- 多个 ID 共存时，[混音器](../../src/iamf/binaural_mix.cpp)复用固定版 OBR 的布局、对象编码、头部旋转、滤波响应与 FFT。每个 ID 从首块起独立累积两耳的未来输出频谱，即使各条曲线暂时重合也保留各自的历史。相同阶数和滤波配置共用滤波器频谱。每个 ID 的当期频谱经逆变换，与前块的重叠部分相加后，才应用当前样本的元素和组输出增益。直达信号继续由 liboar 混音。
 
-[滤波器测试](../../tests/binaural_filters_tests.cpp)以四个 ACN 0 脉冲分别乘以嵌入滤波器系数和逐样本增益，核对三个滤波器配置下两组叠加的左右耳响应，覆盖线性、二次贝塞尔、固定偏移、末帧裁剪与完整尾部。[管线测试](../../tests/iamf_oar_pipeline_tests.cpp)用自写 IAMF 流把两个对象与声道床的双耳输出和单位增益参考逐样本对照，覆盖 32 kHz 参数时钟下的跨帧渐变、阶跃与恢复默认值。
+位置和头姿在输入时刻生效。滤波后的两级增益在有效区间内逐样本更新。有效区间为 `[begin, end)` 时，尾部沿用 `end - 1` 处的值，整帧裁剪、下一帧的前置裁剪与 `drain()` 均保持最近的有效电平。首个有效样本之前按 0 dB 处理。`reset()` 清空卷积历史、保持电平与头姿轨迹。
+
+[滤波器测试](../../tests/binaural_filters_tests.cpp)用四个 ACN 0 脉冲和嵌入的响应系数核对三种滤波器、两个子混音的左右耳输出，覆盖共享和独立的线性、二次贝塞尔增益、固定偏移、末帧裁剪与完整尾部。[管线测试](../../tests/iamf_oar_pipeline_tests.cpp)将自写 IAMF 流与逐元素单位增益渲染后按公式求和的结果对照。21 个 480 样本块覆盖 32 kHz 参数时钟、双对象近场运动、头锁笛卡尔对象、声道床、两种滤波配置、头姿变化、增益分离与重合、重置和拒绝后的重试。
 
 ### 扬声器目标切换
 

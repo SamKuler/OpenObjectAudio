@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ooa/oar_renderer.hpp"
 
+#include "binaural_mix.hpp"
 #include "channel_layout.hpp"
 #include "obu.hpp"
 #include "../iamf_curve.hpp"
@@ -8,6 +9,7 @@
 
 #include <absl/base/log_severity.h>
 #include <absl/log/globals.h>
+#include <internal/obr/common/constants.h>
 
 #include <algorithm>
 #include <array>
@@ -102,6 +104,13 @@ std::optional<OarDiagnostic> binaural_limits(std::uint32_t rate, std::uint32_t s
     return {};
 }
 
+bool uses_filter(const IamfElementInfo& e) {
+    if (e.type == IamfElementType::scene_based) return e.channels != 1; // OAR §4.2.2 passes order zero to both ears.
+    if (e.type == IamfElementType::channel_based)
+        return e.loudspeaker_layout != iamf_detail::binaural_layout && e.headphones_rendering_mode != 0;
+    return true;
+}
+
 std::uint32_t filter_length(std::uint32_t profile) {
     for (const auto& set : binaural_filter_sets())
         if (set.iamf_profile == profile) return set.length;
@@ -160,11 +169,14 @@ struct OarRenderer::State {
     oar_layout_t target{};
     oar_t* oar{};
     struct Group {
-        std::uint32_t id{};
-        bool filtered{};
-        std::optional<std::uint32_t> shared_gain;
-        std::vector<float> output_db;
-        float held_db{};
+        std::optional<std::uint32_t> oar_id;
+        std::uint32_t filter_length{};
+        std::size_t obr_channels{};
+        std::map<std::uint32_t, iamf_detail::BinauralGain> gains;
+        iamf_detail::BinauralGain output;
+        std::unique_ptr<iamf_detail::BinauralMix> mix;
+
+        bool separate(const IamfElementInfo& e) const { return mix && uses_filter(e); }
     };
     std::map<std::uint32_t, Group> groups; // IAMF sub-mix -> OAR group.
     std::map<std::uint32_t, std::uint32_t> offset_ids; // Element -> gain ID of its gain offset.
@@ -197,7 +209,8 @@ struct OarRenderer::State {
         destroy();
         groups.clear();
         tail = 0;
-        drained = broken = false;
+        drained = false;
+        broken = true;
         rendered_epoch.reset();
         oar_config_t c{target, config.block_samples, config.sample_rate};
         oar = oar_create(&c);
@@ -208,59 +221,83 @@ struct OarRenderer::State {
             const int r = oar_set_metadata_unit_to_process(oar, ck_metadata_object_positions, position_unit);
             if (r != ck_oar_ok) return fail(OarStatus::invalid_argument, "position unit", r);
         }
+        std::set<std::uint32_t> ids;
         for (const auto& e : elements) {
-            const auto [it, inserted] = groups.try_emplace(e.sub_mix);
-            auto& group = it->second;
-            if (inserted) {
-                const int gid = oar_add_audio_group(oar);
-                if (gid < 0) return fail(OarStatus::unsupported, "OAR accepts at most two sub-mixes", gid, e.id);
-                group.id = static_cast<std::uint32_t>(gid);
-                group.shared_gain = e.mix_gain_parameter_id;
-            } else if (group.shared_gain != e.mix_gain_parameter_id) {
-                group.shared_gain.reset();
+            if (!ids.insert(e.id).second)
+                return fail(OarStatus::unsupported, "duplicate audio element", ck_oar_error_busy, e.id);
+            auto& group = groups[e.sub_mix];
+            if (groups.size() > 2)
+                return fail(OarStatus::unsupported, "OAR accepts at most two sub-mixes", ck_oar_error_busy, e.id);
+            if (config.target != OarTarget::binaural) continue;
+            group.gains.try_emplace(e.mix_gain_parameter_id);
+            if (e.type != IamfElementType::channel_based || e.headphones_rendering_mode != 0) {
+                group.obr_channels += e.channels;
+                if (group.obr_channels > obr::kMaxSupportedNumInputChannels)
+                    return fail(OarStatus::unsupported, "too many OBR input channels", 0, e.id);
             }
+            if (uses_filter(e)) {
+                group.filter_length = std::max(group.filter_length, filter_length(e.binaural_filter_profile));
+                tail = std::max(tail, group.filter_length - 1);
+            }
+        }
+        for (const auto& e : elements) {
+            auto& group = groups.at(e.sub_mix);
             oar_audio_element_config_t ec{};
-            bool filtered = true;
+            const iamf_detail::ChannelLayout* bed = nullptr;
             if (e.type == IamfElementType::object_based) {
+                if (e.channels != 1 && e.channels != 2)
+                    return fail(OarStatus::unsupported, "object element channel count", 0, e.id);
                 ec.type = ck_object_based;
                 ec.obc.num_objects = static_cast<int>(e.channels);
             } else if (e.type == IamfElementType::scene_based) {
                 ec.type = ck_scene_based;
                 const auto order = static_cast<int>(std::lround(std::sqrt(double(e.channels)))) - 1;
-                if ((order + 1) * (order + 1) != int(e.channels) || order > 4)
+                if (order < 0 || order > 4 || (order + 1) * (order + 1) != int(e.channels))
                     return fail(OarStatus::unsupported, "scene element channel count", 0, e.id);
                 ec.sbc.order = static_cast<oar_hoa_t>(order);
-                filtered = order != 0; // OAR §4.2.2 passes zero-order audio directly to both ears.
             } else {
                 ec.type = ck_channel_based;
                 if (e.loudspeaker_layout == iamf_detail::binaural_layout) {
                     if (config.target != OarTarget::binaural)
                         return fail(OarStatus::unsupported, "binaural input requires a binaural target", 0, e.id);
+                    if (e.channels != 2)
+                        return fail(OarStatus::invalid_argument, "binaural input requires two channels", 0, e.id);
                     ec.cbc.layout = ck_oar_layout_binaural;
-                    filtered = false;
                 } else {
-                    const auto* in = iamf_detail::channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout);
-                    if (!in) return fail(OarStatus::unsupported, "channel element layout", 0, e.id);
-                    ec.cbc.layout = in->oar;
-                    filtered = e.headphones_rendering_mode != 0;
+                    bed = iamf_detail::channel_layout(e.loudspeaker_layout, e.expanded_loudspeaker_layout);
+                    if (!bed) return fail(OarStatus::unsupported, "channel element layout", 0, e.id);
+                    if (bed->speakers.size() != e.channels)
+                        return fail(OarStatus::invalid_argument, "channel count differs from the layout", 0, e.id);
+                    ec.cbc.layout = bed->oar;
                 }
             }
-            if (config.target == OarTarget::binaural && filtered) {
-                group.filtered = true;
-                tail = std::max(tail, filter_length(e.binaural_filter_profile) - 1);
+            // liboar combines all filtered elements before exposing the ears.
+            // Separate histories are needed as soon as their clocks differ,
+            // even if the first several frames happen to use the same gains.
+            if (group.filter_length && group.gains.size() > 1 && uses_filter(e)) {
+                if (!group.mix)
+                    group.mix = std::make_unique<iamf_detail::BinauralMix>(config.block_samples, group.filter_length);
+                const int order = ec.type == ck_scene_based ? static_cast<int>(ec.sbc.order)
+                                                            : obr::kDefaultBinauralFiltersAmbisonicOrder;
+                group.mix->add(e, bed, order, filter_length(e.binaural_filter_profile));
+                continue;
+            }
+            if (!group.oar_id) {
+                const int gid = oar_add_audio_group(oar);
+                if (gid < 0) return fail(OarStatus::renderer_failure, "oar_add_audio_group", gid, e.id);
+                group.oar_id = static_cast<std::uint32_t>(gid);
             }
             ec.parameters.flags = def_parameter_set_flag_iamf_element_rendering_config;
             ec.parameters.element_rendering_config.headphones_rendering_mode =
                 static_cast<oar_headphones_rendering_mode_t>(e.headphones_rendering_mode);
             ec.parameters.element_rendering_config.binaural_filter_profile =
                 static_cast<oar_binaural_filter_profile_t>(e.binaural_filter_profile);
-            const int r = oar_add_audio_element(oar, group.id, e.id, &ec);
+            const int r = oar_add_audio_element(oar, *group.oar_id, e.id, &ec);
             if (r != ck_oar_ok) return fail(OarStatus::unsupported, "oar_add_audio_element", r, e.id);
-            if (e.type == IamfElementType::channel_based && e.channels != oar_get_number_of_audio_element_channels(oar, e.id))
-                return fail(OarStatus::invalid_argument, "channel count differs from the layout", 0, e.id);
         }
         if (oar_get_number_of_output_channels(oar) != channels.size())
             return fail(OarStatus::renderer_failure, "unexpected OAR output channel count");
+        broken = false;
         return OarStatus::ok;
     }
 
@@ -274,7 +311,7 @@ struct OarRenderer::State {
         }
         std::uint32_t next = 0xffffffffu;
         for (const auto& e : elements) {
-            if (!e.gain_offset_db) continue;
+            if (!e.gain_offset_db || groups.at(e.sub_mix).separate(e)) continue;
             while (used.contains(next)) --next;
             offset_ids[e.id] = next;
             used.insert(next--);
@@ -439,38 +476,51 @@ struct OarRenderer::State {
         const auto n = config.block_samples;
         // Group metadata expires after each block. Hold the last valid level
         // through codec padding, fully trimmed blocks and the filter tail.
+        bool uses_oar = false, rotate_oar = false;
         for (auto& [sub_mix, group] : groups) {
-            if (!group.filtered) continue;
-            auto& db = group.output_db;
-            db.resize(n);
-            std::fill_n(db.begin(), begin, group.held_db);
-            if (begin < end) group.held_db = db[end - 1];
-            std::fill(db.begin() + end, db.end(), group.held_db);
+            uses_oar |= group.oar_id.has_value();
+            if (!group.filter_length) continue;
+            group.output.hold(n, begin, end);
+            for (auto& [id, gain] : group.gains) {
+                gain.hold(n, begin, end);
+                for (std::uint32_t i = 0; i < n; ++i) gain.db[i] += group.output.db[i];
+            }
+            if (!group.oar_id) continue;
+            rotate_oar |= !group.mix;
+            // With a common ID the whole group uses the combined gain.
+            // Otherwise liboar handles only the unfiltered, direct feeds.
+            auto& db = group.mix ? group.output.db : group.gains.begin()->second.db;
             oar_metadata_t m{};
             m.type = ck_metadata_gain;
             m.duration = static_cast<int>(n);
             m.gain.param_type = ck_param_multiple;
             m.gain.gain_array = db.data();
-            const int r = oar_update_metadata(oar, group.id, &m);
+            const int r = oar_update_metadata(oar, *group.oar_id, &m);
             if (r != ck_oar_ok) return fail_backend("binaural output mix gain", r);
         }
         next_sample = detail::sample_after(next_sample, n);
+        std::optional<quaternion_t> rotation;
         if (!head.empty()) {
             const auto pose = head.advance(next_sample);
             oar_metadata_t m{};
             m.type = ck_metadata_head_rotation;
             m.head_rotation = quaternion_t{static_cast<float>(pose.w), static_cast<float>(pose.x),
                                            static_cast<float>(pose.y), static_cast<float>(pose.z)};
+            rotation = m.head_rotation;
             m.duration = static_cast<int>(n);
-            int r = oar_enable_head_tracking(oar, 1);
+            int r = rotate_oar ? oar_enable_head_tracking(oar, 1) : ck_oar_ok;
             for (const auto& [sub_mix, group] : groups)
-                if (r == ck_oar_ok) r = oar_update_metadata(oar, group.id, &m);
+                if (group.filter_length && !group.mix && r == ck_oar_ok) r = oar_update_metadata(oar, *group.oar_id, &m);
             if (r != ck_oar_ok) return fail_backend("head rotation", r);
         }
         output.assign(std::size_t(n) * channels.size(), 0.0f);
-        oar_audio_block_t out{output.data(), static_cast<std::uint32_t>(channels.size()), n};
-        const int r = oar_render(oar, &out);
-        if (r != ck_oar_ok) return fail_backend("oar_render", r);
+        if (uses_oar) {
+            oar_audio_block_t out{output.data(), static_cast<std::uint32_t>(channels.size()), n};
+            const int r = oar_render(oar, &out);
+            if (r != ck_oar_ok) return fail_backend("oar_render", r);
+        }
+        for (auto& [sub_mix, group] : groups)
+            if (group.mix) group.mix->render(rotation, group.gains, output);
         planes.assign(channels.size(), {});
         for (std::size_t c = 0; c < channels.size(); ++c)
             planes[c].assign(output.begin() + std::ptrdiff_t(c * n), output.begin() + std::ptrdiff_t((c + 1) * n));
@@ -543,11 +593,11 @@ std::unique_ptr<OarRenderer> OarRenderer::create(const OarRendererConfig& config
         if (e.type == IamfElementType::object_based && !e.position_parameter_id)
             return refuse(OarStatus::unsupported, "object element without a position parameter", e.id);
     }
-    state->choose_offset_ids();
     if (state->build() != OarStatus::ok) {
         diagnostic = state->diagnostic;
         return nullptr;
     }
+    state->choose_offset_ids();
     return std::unique_ptr<OarRenderer>(new OarRenderer(std::move(state)));
 }
 
@@ -577,7 +627,10 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         std::vector<oar_metadata_t> metadata;
     };
     std::vector<Prepared> prepared;
-    for (auto& [sub_mix, group] : s.groups) group.output_db.clear();
+    for (auto& [sub_mix, group] : s.groups) {
+        group.output.db.clear();
+        for (auto& [id, gain] : group.gains) gain.db.clear();
+    }
     std::deque<std::vector<State::Segment>> parts_in_use; // Per-sample gains stay put until liboar copies them.
     for (const auto& info : s.elements) {
         const auto it = std::ranges::find(frame.elements, info.id, &IamfElementFrame::element_id);
@@ -588,19 +641,18 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         Prepared p{&info, &*it, {}};
         auto gain = State::segments(it->mix_gain, first, n);
         if (!gain) return s.fail(OarStatus::unsupported, "gain parameter outside the rendered subset", 0, info.id);
-        // liboar applies element gains before binaural convolution. A
-        // parameter common to the entire sub-mix can be applied after it,
-        // as specified in OAR §5, without splitting the shared filter.
         auto& group = s.groups.at(info.sub_mix);
-        if (group.filtered && group.shared_gain) {
+        if (group.filter_length) {
+            auto& level = group.gains.at(info.mix_gain_parameter_id).db;
             auto db = State::gain_samples(*gain, n);
-            if (group.output_db.empty()) group.output_db = std::move(db);
-            else if (group.output_db != db)
+            if (level.empty()) level = std::move(db);
+            else if (level != db)
                 return s.fail(OarStatus::invalid_argument, "conflicting shared element gain", 0, info.id);
-        } else {
+        }
+        if (!group.filter_length || (group.mix && !uses_filter(info))) {
             p.metadata = State::gain_metadata(info.mix_gain_parameter_id, parts_in_use.emplace_back(std::move(*gain)));
         }
-        if (info.gain_offset_db) {
+        if (info.gain_offset_db && !group.separate(info)) {
             oar_metadata_t m{};
             m.type = ck_metadata_gain;
             m.gain.id = s.offset_ids.at(info.id);
@@ -630,25 +682,15 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
             return s.fail(OarStatus::invalid_argument, "output mix gain for a sub-mix without elements");
         auto parts = State::segments(g, first, n);
         if (!parts) return s.fail(OarStatus::unsupported, "output mix gain outside the rendered subset");
-        if (group->second.filtered) {
-            auto& db = group->second.output_db;
-            auto level = State::gain_samples(*parts, n);
-            if (db.empty()) {
-                db = std::move(level);
-            } else {
-                for (std::uint32_t i = 0; i < n; ++i) db[i] += level[i];
-            }
+        if (group->second.filter_length) {
+            group->second.output.db = State::gain_samples(*parts, n);
         } else {
             auto& segments = parts_in_use.emplace_back(std::move(*parts));
-            group_gains.emplace_back(group->second.id, State::gain_metadata(g.id, segments));
+            group_gains.emplace_back(*group->second.oar_id, State::gain_metadata(g.id, segments));
         }
     }
 
     for (const auto& p : prepared) {
-        for (auto m : p.metadata) {
-            const int r = oar_update_audio_element_metadata(s.oar, p.info->id, &m);
-            if (r != ck_oar_ok) return s.fail_backend("element metadata", r, p.info->id);
-        }
         s.input.resize(std::size_t(n) * p.info->channels);
         for (std::size_t c = 0; c < p.info->channels; ++c) {
             // Exclude codec padding before any binaural filter can spread its
@@ -658,6 +700,17 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
             std::fill_n(dst, begin, 0.0f);
             std::copy(src.begin() + begin, src.begin() + end, dst + begin);
             std::fill(dst + end, dst + n, 0.0f);
+        }
+        auto& group = s.groups.at(p.info->sub_mix);
+        if (group.separate(*p.info)) {
+            // OBR samples object position only at the block start. Element
+            // levels and the fixed offset are already routed separately.
+            group.mix->feed(p.info->id, s.input.data(), p.metadata.empty() ? nullptr : &p.metadata.front());
+            continue;
+        }
+        for (auto m : p.metadata) {
+            const int r = oar_update_audio_element_metadata(s.oar, p.info->id, &m);
+            if (r != ck_oar_ok) return s.fail_backend("element metadata", r, p.info->id);
         }
         if (const auto r = s.feed(*p.info, s.input.data()); r != OarStatus::ok) return r;
     }
@@ -706,6 +759,7 @@ OarStatus OarRenderer::drain(std::vector<std::vector<float>>& output) {
     std::vector<std::vector<float>> block;
     while (output[0].size() < s.tail) {
         for (const auto& e : s.elements) {
+            if (s.groups.at(e.sub_mix).separate(e)) continue;
             silence.assign(std::size_t(n) * e.channels, 0.0f);
             if (const auto r = s.feed(e, silence.data()); r != OarStatus::ok) return r;
         }
