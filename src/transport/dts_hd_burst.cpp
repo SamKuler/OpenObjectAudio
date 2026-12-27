@@ -51,29 +51,30 @@ Iec61937Result DtsHdBurstPacker::push_inspected(std::span<const std::uint8_t> au
             return {"missing DTS-HD Core presentation"};
     }
 
-    // TS 102 114 §§7.3.1, 9.3, 9.6.1 and E.2.2.3.2. An independent
-    // LBR asset may accompany a separate Core. Its initialization sets
-    // the duration until reinitialization, regardless of the PCM rate.
+    // TS 102 114 §§7.3.1, 9.3, 9.6.1 and E.2.2.3.2.
+    // Check each LBR component, including one that follows another
+    // component within a coding-mode-0 asset (Table 7-15).
     unsigned lbr_assets{};
     for (const auto& asset : assets) {
         using enum DtsHdComponentKind;
         if (dts::unbound_xll_residual(asset))
             return {"DTS-HD XLL residual has no matching Core", parsed.exss_offset + asset.byte_offset};
-        if (asset.component_mask != static_cast<unsigned>(lbr)) {
-            if (parsed.has_core() || asset.component_mask == static_cast<unsigned>(xll)) continue;
+        if (!parsed.has_core() && asset.component_mask != static_cast<unsigned>(lbr) &&
+            asset.component_mask != static_cast<unsigned>(xll))
             return {"expected independent XLL or LBR", asset.byte_offset};
-        }
-        const auto& component = asset.components[0];
-        const auto offset = parsed.exss_offset + component.byte_offset;
+        const auto components = std::span(asset.components).first(asset.component_count);
+        const auto component = std::ranges::find(components, lbr, &DtsHdComponent::kind);
+        if (component == components.end()) continue;
+        const auto offset = parsed.exss_offset + component->byte_offset;
         const auto id = 1u << asset.index;
         unsigned samples = lbr_ticks_, rate = lbr_clock_;
-        if (component.header_bytes == 16) {
+        if (component->header_bytes == 16) {
             const auto init = dts::lbr::read_initialization(au.subspan(offset).first<16>());
             rate = init.rate;
             samples = dts::lbr_clock(rate, init.flags).frames;
             if (!rate || !samples) return {"unsupported DTS LBR timing", offset};
         } else if (!(lbr_assets_ & id)) {
-            return {"standalone DTS LBR requires initialization", offset};
+            return {"DTS LBR requires initialization", offset};
         }
         if (samples * clock != ticks * rate)
             return {"dts_substream_duration_mismatch", offset};

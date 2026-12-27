@@ -515,9 +515,14 @@ std::string_view dts::inspect_components(DtsHdAsset& asset, Bytes exss) noexcept
     for (const auto& nav : navigation) {
         if (!(asset.component_mask & static_cast<unsigned>(nav.kind))) continue;
         auto& component = asset.components[index++];
-        if (component.sync_present)
-            check_sync(component, exss.subspan(component.byte_offset, component.byte_count), nav.sync, asset.xll,
-                       !asset.channels || asset.one_to_one);
+        const auto data = exss.subspan(component.byte_offset, component.byte_count);
+        if (component.sync_present) {
+            check_sync(component, data, nav.sync, asset.xll, !asset.channels || asset.one_to_one);
+        } else if (nav.kind == Kind::lbr && data.size() >= 4 && Fields{BitReader(data)}.read(32) == nav.sync) {
+            // `7.5.3.4. A raw continuation starts with an audio chunk.
+            // An undeclared initialization could silently change its clock.
+            return "exss_component_sync";
+        }
     }
     return {};
 } catch (const Failure& failure) {

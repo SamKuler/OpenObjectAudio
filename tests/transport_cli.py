@@ -508,6 +508,43 @@ class Delivery(unittest.TestCase):
         xll = (self.root / 'xll-stereo.dts').read_bytes()
         self.reject_pack('dts-hd-2ch', short + xll + sync)
 
+    def test_lbr_component_clock(self):
+        # Table 7-15, coding mode 0. LBR follows either the separate
+        # Core (bit 0) or a complete Core inside the same asset (bit 4).
+        core = joined_core([core_track(self.root / 'core.dts').samples[0]] * 8)
+
+        def unit(embedded_core, init=2, flags=0x14, hide_sync=False):
+            lbr = wrap(tonal(2), groups=2, flags=flags, init=init)[36:]
+            prefix = b'' if embedded_core else core
+            body = SYNC + core[4:] if embedded_core else b''
+            nav = bits((4, 0), (12, 0x110 if embedded_core else 0x101))
+            if embedded_core:
+                nav += bits((14, len(body) - 1), (1, 1), (2, 0))
+            sync = bool(init) and not hide_sync
+            nav += bits((14, len(lbr) - 1), (1, sync))
+            if sync:
+                nav += bits((2, 1 if init == 1 else 0))  # The sync-only header precedes a raw AU.
+            return prefix + mix_au(((nav, body + lbr),), (None,), masks=(1,), links=(0,), ticks=4096)
+
+        for embedded_core in (False, True):
+            with self.subTest(embedded_core=embedded_core):
+                start = unit(embedded_core)
+                sync, raw = (unit(embedded_core, n) for n in (1, 0))
+                extended = unit(embedded_core, flags=4)
+                self.reject_pack('dts-hd-2ch', start + unit(embedded_core, flags=4, hide_sync=True))
+                path, _ = self.carrier('dts-hd-2ch', start + sync + raw)
+                self.check_type_iv(path, start + sync + raw, 5, 3)
+                wire = path.read_bytes()
+                position = start.index(bytes.fromhex('0a801921'))
+                self.host(None, (wire, [start, sync, raw]), (b'', [sync], 0, position),
+                          (wire[:65536], [start, extended], 1, len(start) + position))
+                # An otherwise intact period now signals 6144 LBR samples
+                # while the Core and the static ExSS still declare 4096.
+                bad = bytearray(wire[:65536])
+                bad[20 + ((position + 10) ^ 1)] = extended[position + 10]
+                path.write_bytes(bad)
+                self.run_tool(hdmi, '--inspect', path, reject=True)
+
     def test_lbr_with_external_core(self):
         # Asset 0 is the separate 4096-sample Core. Only the secondary
         # Express asset has a descriptor and payload in ExSS 0.
