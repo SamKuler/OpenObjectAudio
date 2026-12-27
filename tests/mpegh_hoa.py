@@ -130,8 +130,6 @@ def require_variable_completion():
 
 
 def variable_ambience(order):
-    if not library.capabilities().get('mpegh_fd_hoa_variable'):
-        raise unittest.SkipTest('requires variable ambient transports')
     field = VariableField(order, 0, 3)
     last = '10' if order == 2 else '111'
     zero = '0' * len(last)
@@ -475,6 +473,8 @@ class HoaHost(unittest.TestCase):
                 self.check_block(b, expected[N:], 3)
 
     def test_variable_ambient_without_direction_nodes(self):
+        if not library.capabilities().get('mpegh_fd_hoa_variable'):
+            self.skipTest('requires variable ambient transports')
         for order in (2, 3):
             field, cfg, frames, expected = variable_ambience(order)
             with self.subTest(order=order), raw(cfg) as reader:
@@ -1019,12 +1019,11 @@ class HoaCli(ObjectFile):
         for order in (2, 3):
             field, cfg, frames, expected = variable_ambience(order)
             self.check(trimmed(212, 58, cfg, frames[:2]), expected[212:2*N-58], order=order)
-            if not library.capabilities().get('mpegh_fd_hoa_directions'):
+            if not self.directions:
                 late = field.frame(False, (direction(7), EMPTY))
                 self.decode(mhas(cfg, frames[0], late), profile=PROFILE, reject=True)
 
     def test_higher_order_export(self):
-        require_higher()
         for order in (2, 3):
             with self.subTest(order=order):
                 data = trimmed(227, 79, higher.config(order), higher.frames(order))
@@ -1095,11 +1094,20 @@ class HoaCli(ObjectFile):
 
 
 if __name__ == '__main__':
-    from python_wrapper_tests import preload_sanitizer
-    preload_sanitizer(sys.argv[1])
-    sys.path.insert(0, sys.argv[2])
-    import ooa
-    library = ooa.Library(sys.argv[1])
-    if len(sys.argv) == 4:
-        ObjectFile.tool = sys.argv[3]
-    unittest.main(argv=sys.argv[:1], defaultTest='HoaCli' if len(sys.argv) == 4 else 'HoaHost')
+    if sys.argv[1] == '--cli':
+        import argparse
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--cli', required=True)
+        parser.add_argument('--directions', type=int, choices=(0, 1), required=True)
+        args = parser.parse_args()
+        ObjectFile.tool = args.cli
+        HoaCli.directions = bool(args.directions)
+        suite = 'HoaCli'
+    else:
+        from python_wrapper_tests import preload_sanitizer
+        preload_sanitizer(sys.argv[1])
+        sys.path.insert(0, sys.argv[2])
+        import ooa
+        library = ooa.Library(sys.argv[1])
+        suite = 'HoaHost'
+    unittest.main(argv=sys.argv[:1], defaultTest=suite)
