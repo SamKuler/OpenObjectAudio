@@ -8,7 +8,7 @@ from itertools import islice
 from typing import Iterable, Iterator
 
 from . import (ACCESS_UNIT, BYTE_STREAM, DTS_ACE_CHANNEL_MASK, DTS_ACE_ENVELOPE_V1,
-               DTS_EXSS_MIX_DRC_PERCENT, DTS_EXSS_MIX_RESAMPLE,
+               DTS_EXPRESS_LFE16, DTS_EXPRESS_LFE24, DTS_EXSS_MIX_DRC_PERCENT, DTS_EXSS_MIX_RESAMPLE,
                DTS_HD_EXPANDED_SOURCES, DTS_SELECT_EXPRESS_PRESENTATION, DTS_SELECT_EXSS_PRESENTATION,
                DTS_SELECT_UHD_PRESENTATION, DTS_UHD_BED_MASK_ORDER, DTS_UHD_NEW_POINTS, DTS_UHD_SCALES,
                DTS_UHD_SOURCE_INDICES, END, F64, I64, NEED_INPUT, OK, OUT_HEADER, P, U32, U64,
@@ -685,7 +685,9 @@ class DtsReader:
     bed. By default it requires one presentation and one LBR asset. With ABI
     1.24, express_presentation selects index 0..7 in the presentation table.
     The selection survives reset and clone. Start with decoder initialization,
-    either in preroll or the first regular unit.
+    either in preroll or the first regular unit. For a known LFE ADPCM
+    predictor width, express_lfe_bits=16 or 24 (ABI 1.128) overrides the
+    LBR declaration for this reader. The ExSS precision limit still applies.
     native_express_stereo_v1 (ABI 1.40) selects the same programme's embedded
     FL/FR mix. An asset without the stereo downmix flag returns unsupported.
     native_ace_v1 (ABI 1.23) decodes experimental DTS-UHD ACE with one AU
@@ -713,7 +715,7 @@ class DtsReader:
                  source_byte_offset: int = 0, ace_prediction: str | None = None,
                  ace_spectral_profile: str | None = None,
                  ace_source_order: Iterable[int | None] | None = None, ace_channel_mask: int | None = None,
-                 express_presentation: int | None = None,
+                 express_presentation: int | None = None, express_lfe_bits: int | None = None,
                  exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
                  exss_mix_resample: bool = False,
                  uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
@@ -743,6 +745,12 @@ class DtsReader:
                 raise ValueError("express_presentation requires a native Express presentation")
             config.express_presentation = unsigned("express_presentation", express_presentation, 3)
             config.required_flags = DTS_SELECT_EXPRESS_PRESENTATION
+        if express_lfe_bits is not None:
+            if presentation != "native_express_v1":
+                raise ValueError("express_lfe_bits requires presentation='native_express_v1'")
+            if unsigned("express_lfe_bits", express_lfe_bits, 32) not in (16, 24):
+                raise ValueError("express_lfe_bits must be 16 or 24")
+            config.required_flags |= DTS_EXPRESS_LFE16 if express_lfe_bits == 16 else DTS_EXPRESS_LFE24
         if exss_mix_drc_percent is not None:
             if presentation != "native_exss_mix_v1":
                 raise ValueError("exss_mix_drc_percent requires presentation='native_exss_mix_v1'")
@@ -830,9 +838,13 @@ class DtsReader:
             if not library.can_decode_dts_native_xll():
                 raise CapabilityError(presentation)
         elif presentation in EXPRESS_PRESENTATIONS:
-            enabled = (library.can_decode_dts_native_express_stereo() if presentation == "native_express_stereo_v1"
-                       else library.can_decode_dts_native_express())
-            if not enabled:
+            if express_lfe_bits is not None:
+                if not library.can_override_dts_express_lfe_bits():
+                    raise CapabilityError("dts_express_lfe_bits")
+            elif presentation == "native_express_stereo_v1":
+                if not library.can_decode_dts_native_express_stereo():
+                    raise CapabilityError(presentation)
+            elif not library.can_decode_dts_native_express():
                 raise CapabilityError(presentation)
             if express_presentation is not None and not library.can_select_dts_express_presentation():
                 raise CapabilityError("dts_express_presentation_selection")

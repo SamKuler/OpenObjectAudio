@@ -42,7 +42,7 @@ struct ooa_dts_reader {
         : packets(c.input_mode == OOA_ACCESS_UNIT), epoch(c.epoch), origin(c.source_byte_offset), sample(c.start_sample) {
         std::optional<unsigned> programme;
         if (c.required_flags & OOA_DTS_SELECT_EXSS_PRESENTATION) programme = c.exss_presentation;
-        if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) programme = c.express_presentation;
+        if (c.required_flags & OOA_DTS_SELECT_EXPRESS_PRESENTATION) programme = c.express_presentation;
 #ifdef OOA_HAVE_DTS_CORE
         const auto select_auto = [&](std::optional<ooa::DtsPresentation> presentation = {}) {
             automatic = std::make_unique<ooa::dts::NativeAutoDecoder>(programme, presentation);
@@ -81,8 +81,11 @@ struct ooa_dts_reader {
         case OOA_DTS_NATIVE_EXPRESS_V1:
         case OOA_DTS_NATIVE_EXPRESS_STEREO_V1: {
             using Mix = ooa::dts::lbr::Mix;
-            express.emplace(programme, c.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1
-                                           ? Mix::embedded_stereo : Mix::original);
+            const auto mix = c.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1 ? Mix::embedded_stereo : Mix::original;
+            std::optional<unsigned> lfe_bits;
+            if (c.required_flags & OOA_DTS_EXPRESS_LFE16) lfe_bits = 16;
+            if (c.required_flags & OOA_DTS_EXPRESS_LFE24) lfe_bits = 24;
+            express.emplace(programme, mix, ooa::dts::LbrOrder{}, lfe_bits);
             break;
         }
 #endif
@@ -712,6 +715,12 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     if (auto status = input(config, c, sizeof(uint32_t)); status != OOA_OK) return status;
     const bool express = c.presentation == OOA_DTS_NATIVE_EXPRESS_V1 ||
                          c.presentation == OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
+    auto selection = c.required_flags;
+    if (c.presentation == OOA_DTS_NATIVE_EXPRESS_V1) {
+        constexpr uint32_t precision = OOA_DTS_EXPRESS_LFE16 | OOA_DTS_EXPRESS_LFE24;
+        if ((selection & precision) == precision) return OOA_UNSUPPORTED;
+        selection &= ~precision;
+    }
     if (c.presentation == OOA_DTS_UHD_OBJECTS) {
         if (!dts_uhd_flags(c.required_flags & ~OOA_DTS_UHD_ADJUSTMENTS)) return OOA_UNSUPPORTED;
         if (c.required_flags & OOA_DTS_SELECT_UHD_PRESENTATION) {
@@ -721,7 +730,7 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
     } else if (c.presentation == OOA_DTS_NATIVE_ACE_V1) {
         if (c.required_flags & ~(OOA_DTS_UHD_BED_MASK_ORDER | OOA_DTS_ACE_CHANNEL_MASK | OOA_DTS_ACE_ENVELOPE_V1))
             return OOA_UNSUPPORTED;
-    } else if (c.required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION ||
+    } else if (selection == OOA_DTS_SELECT_EXSS_PRESENTATION ||
                (c.presentation == OOA_DTS_NATIVE_EXSS_MIX_V1 &&
                 (c.required_flags & ~(OOA_DTS_EXSS_MIX_DRC_PERCENT | OOA_DTS_EXSS_MIX_RESAMPLE)) ==
                     OOA_DTS_SELECT_EXSS_PRESENTATION)) {
@@ -732,12 +741,12 @@ ooa_status OOA_CALL dts_create(const ooa_dts_config* config, ooa_dts_reader** ou
             if (c.struct_size < OOA_END_FIELD(ooa_dts_config, exss_mix_drc_percent)) return OOA_ABI_MISMATCH;
             if (c.exss_mix_drc_percent > 100) return OOA_INVALID_ARGUMENT;
         }
-    } else if (c.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) {
+    } else if (selection == OOA_DTS_SELECT_EXPRESS_PRESENTATION) {
         if (!express) return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_dts_config, express_presentation)) return OOA_ABI_MISMATCH;
         if (c.express_presentation >= 8) return OOA_INVALID_ARGUMENT;
-    } else if (c.required_flags &&
-               !(c.required_flags == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1)) {
+    } else if (selection &&
+               !(selection == OOA_DTS_HD_EXPANDED_SOURCES && c.presentation == OOA_DTS_HD_OBJECTS_V1)) {
         return OOA_UNSUPPORTED;
     }
     if (c.input_mode > OOA_BYTE_STREAM || c.presentation > OOA_DTS_NATIVE_AUTO_V1)

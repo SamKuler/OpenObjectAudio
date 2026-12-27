@@ -140,6 +140,8 @@ SCENE_ADAPT_BED = 4096
 DTS_ACE_ENVELOPE_V1 = 4096  # ACE decoding and its capability query.
 DTS_NATIVE_ACE = 8192
 DTS_SELECT_EXPRESS_PRESENTATION = 16384
+DTS_EXPRESS_LFE16 = 1  # ooa_dts_config only.
+DTS_EXPRESS_LFE24 = 2  # ooa_dts_config only.
 DTS_SELECT_EXSS_PRESENTATION = 0x40000000  # ooa_dts_config only.
 DTS_EXSS_MIX_DRC_PERCENT = 0x20000000  # ooa_dts_config only.
 DTS_EXSS_MIX_RESAMPLE = 0x10000000  # ooa_dts_config only.
@@ -811,6 +813,10 @@ class Library:
         """Whether native_express_v1 can decode DTS Express (LBR) channel beds."""
         return self._dts_capability(21, DTS_NATIVE_EXPRESS)
 
+    def can_override_dts_express_lfe_bits(self) -> bool:
+        """Whether native_express_v1 accepts a known LFE ADPCM predictor width."""
+        return self._dts_capability(128, DTS_NATIVE_EXPRESS)
+
     def can_decode_dts_native_express_stereo(self) -> bool:
         """Whether the reader can select an embedded LBR stereo mix."""
         return self._dts_capability(40, DTS_NATIVE_EXPRESS)
@@ -1240,6 +1246,7 @@ class Library:
                 "dts_native_xch": self.can_decode_dts_native_xch(),
                 "dts_native_hra": self.can_decode_dts_native_hra(),
                 "dts_native_express": self.can_decode_dts_native_express(),
+                "dts_express_lfe_bits": self.can_override_dts_express_lfe_bits(),
                 "dts_native_express_stereo": self.can_decode_dts_native_express_stereo(),
                 "dts_express_presentation_selection": self.can_select_dts_express_presentation(),
                 "dts_exss_presentation_selection": self.can_select_dts_exss_presentation(),
@@ -1482,7 +1489,7 @@ class Library:
                    source_byte_offset: int = 0, ace_prediction: str | None = None,
                    ace_spectral_profile: str | None = None,
                    ace_source_order: Iterable[int | None] | None = None, ace_channel_mask: int | None = None,
-                   express_presentation: int | None = None,
+                   express_presentation: int | None = None, express_lfe_bits: int | None = None,
                    exss_presentation: int | None = None, exss_mix_drc_percent: int | None = None,
                    exss_mix_resample: bool = False,
                    uhd_source_index: str = "auto", uhd_scale: str = "strict", uhd_presentation: int | None = None,
@@ -1513,6 +1520,7 @@ class Library:
         ABI 1.95 accepts None for unknown roles in a full-length ace_source_order.
         ABI 1.98 adds ace_spectral_profile="envelope_v1" independently of ace_prediction.
         ABI 1.101 adds presentation="native_auto_v1" for automatic native channel decoding.
+        ABI 1.128 accepts express_lfe_bits=16 or 24 for native_express_v1.
         """
         from .dts import DtsReader
         return DtsReader(self, input_mode=input_mode, presentation=presentation, object_ids=object_ids, epoch=epoch,
@@ -1520,7 +1528,7 @@ class Library:
                          ace_prediction=ace_prediction, ace_spectral_profile=ace_spectral_profile,
                          ace_source_order=ace_source_order,
                          ace_channel_mask=ace_channel_mask, express_presentation=express_presentation,
-                         exss_presentation=exss_presentation,
+                         express_lfe_bits=express_lfe_bits, exss_presentation=exss_presentation,
                          exss_mix_drc_percent=exss_mix_drc_percent, exss_mix_resample=exss_mix_resample,
                          uhd_source_index=uhd_source_index,
                          uhd_scale=uhd_scale, uhd_presentation=uhd_presentation, uhd_new_points=uhd_new_points,

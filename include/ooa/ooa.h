@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 127u
+#define OOA_ABI_MINOR 128u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2566,6 +2566,14 @@ typedef struct {
    programme selection check abi_minor >= 42 and the requested native
    decoder capability. In queries this bit retains OOA_POINT_LAYOUT_MIXES. */
 #define OOA_DTS_SELECT_EXSS_PRESENTATION UINT32_C(0x40000000)
+/* ABI 1.128. Scoped to ooa_dts_config.required_flags for
+   OOA_DTS_NATIVE_EXPRESS_V1. Check abi_minor >= 128 and query
+   OOA_CAP_DTS_DECODE with OOA_DTS_NATIVE_EXPRESS alone. For a known
+   LFE ADPCM predictor width, set one flag. The default uses the LBR
+   declaration. Either programme selector may accompany the override.
+   Reset and clone preserve it. The ExSS precision limit still applies. */
+#define OOA_DTS_EXPRESS_LFE16 UINT32_C(0x00000001)
+#define OOA_DTS_EXPRESS_LFE24 UINT32_C(0x00000002)
 /* ABI 1.44. Reader configuration only. Combine with
    OOA_DTS_SELECT_EXSS_PRESENTATION for OOA_DTS_NATIVE_EXSS_MIX_V1.
    Check abi_minor >= 44 and the native Core decoder capability.

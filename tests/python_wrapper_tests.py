@@ -255,6 +255,9 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 128):
+                self.assertIs(reported.pop("dts_express_lfe_bits", False), False)
+                self.assertIs(report.pop("dts_express_lfe_bits", False), False)
             if abi < (1, 127):
                 for field in ("mpegh_fd_group_downmix", "ac4_oamd_snap_trim"):
                     self.assertIs(reported.pop(field, False), False)
@@ -350,6 +353,8 @@ class WrapperTests(unittest.TestCase):
                     fields += ("mpegh_fd_baseline",)
                 if abi >= (1, 127):
                     fields += ("ac4_oamd_snap_trim", "mpegh_fd_group_downmix")
+                if abi >= (1, 128):
+                    fields += ("dts_express_lfe_bits",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):
@@ -1496,6 +1501,52 @@ class WrapperTests(unittest.TestCase):
                 frame, = reader.decode([express.access_unit()])
                 with frame:
                     self.assertEqual(len(frame.copy().planes), 6)
+
+    def test_dts_express_lfe_bits(self):
+        if not hasattr(self.library, "can_override_dts_express_lfe_bits"):
+            self.skipTest("Python package predates Express LFE precision selection")
+        mode, feature = "native_express_v1", "dts_express_lfe_bits"
+        available = self.library.abi >= (1, 128) and self.library.can_decode_dts_native_express()
+        self.assertIs(self.library.capability_report()[feature], available)
+        for value, error in ((True, TypeError), (16.0, TypeError), (20, ValueError)):
+            with self.assertRaises(error):
+                self.library.dts_reader(presentation=mode, express_lfe_bits=value)
+        for other in ("native_express_stereo_v1", "native_auto_v1"):
+            with self.assertRaises(ValueError):
+                self.library.dts_reader(presentation=other, express_lfe_bits=16)
+        with patch.object(self.library, "abi", (1, 127)):
+            self.assertFalse(self.library.can_override_dts_express_lfe_bits())
+            with self.assertRaises(ooa.CapabilityError) as old:
+                self.library.dts_reader(presentation=mode, express_lfe_bits=16)
+            self.assertEqual(old.exception.feature, feature)
+        if not available:
+            with self.assertRaises(ooa.CapabilityError):
+                self.library.dts_reader(presentation=mode, express_lfe_bits=24)
+            return
+
+        # Same LFE and full-band data, with the opposite width in the LBR
+        # initialization. ExSS permits both widths. The checksum starts later.
+        narrow = bytes((10, 35, 0, 16, 52)) + bytes(32)
+        for bits, bass in ((16, narrow), (24, express.subwoofer())):
+            canonical = express.wrap(bass + express.tonal(5), depth=bits)
+            changed = bytearray(express.wrap(bass + express.tonal(5)))
+            if bits == 24:
+                changed[36 + 10] &= ~1
+            with self.library.dts_reader(presentation=mode) as reader:
+                frame, = reader.decode([canonical])
+                with frame:
+                    reference = frame.copy()
+                self.assertTrue(any(reference.planes[3]))
+                reader.reset()
+                with self.assertRaises(ooa.Error) as rejected:
+                    next(reader.decode([changed]))
+                self.assertEqual(rejected.exception.status_name, "corrupt")
+            pair = multiplex((changed, express.wrap(express.tonal(2), groups=2)))
+            for selector in ({}, {"express_presentation": 1}, {"exss_presentation": 1}):
+                with self.library.dts_reader(presentation=mode, express_lfe_bits=bits, **selector) as reader:
+                    frame, = reader.decode([pair if selector else changed])
+                    with frame:
+                        self.assertEqual(frame.copy(), reference)
 
     def test_dts_express_embedded_pair(self):
         if not hasattr(self.library, "can_decode_dts_native_express_stereo"):
