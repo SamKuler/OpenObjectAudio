@@ -2429,6 +2429,64 @@ void receiver_reanchor_divided() {
     CHECK(plain.pcm_start == second + 65536 + 3 * frame_samples + 2 && plain.pcm_skip == 0);
 }
 
+void receiver_recording_boundaries() {
+    const AdmSerialReceiverOptions options{.sample_rate = rate, .timestamp_bits = 16};
+    auto first = AdmSerialReceiver::create(options);
+    const auto cut = divided(full(1), {1}, 2);
+    CHECK(first->receive({42, 0, 600, true, true, frame(full(0))}).empty());
+    CHECK(first->receive({43, frame_samples, 601, true, true, cut[0]}).empty());
+
+    // The new 90 kHz clock starts one second after the first PCM end.
+    // The unfinished static chunk and subsequent replay carry the same
+    // wire timestamp on both captures.
+    constexpr auto begin = rate + frame_samples;
+    auto second = AdmSerialReceiver::create_with_clock(options, {90'000, frame_samples, begin});
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { second->resume_recording(*first); });
+    const auto old = first->finish();
+    CHECK(old.size() == 2 && old[0].pcm_count == frame_samples && !old[1].pcm_count);
+    auto other_rate = AdmSerialReceiver::create({.sample_rate = 96'000});
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { other_rate->resume_recording(*first); });
+    const auto partial = divided(full(2), {1}, 2);
+    // Rejecting the old tail still leaves the first new frame exposed
+    // to a cut through its own static metadata.
+    auto tails = AdmSerialReceiver::create_with_clock(options, {90'000, frame_samples, begin});
+    tails->resume_recording(*first);
+    CHECK(tails->receive({43, frame_samples, 0, true, true, cut[1]}).empty());
+    CHECK(tails->receive({44, frame_samples + 1800, 1, true, true, partial[1]}).empty());
+    const auto skipped = tails->finish();
+    CHECK(skipped.size() == 2 && skipped[0].drop == AdmSerialDropReason::damaged_frame &&
+          skipped[1].drop == AdmSerialDropReason::damaged_frame);
+    CHECK(tails->receive({45, frame_samples + 3600, 2, true, true, frame(full(3))}).at(0).pcm_skip ==
+          rate + 2 * frame_samples);
+
+    second->resume_recording(*first);
+    CHECK(second->receive({43, frame_samples, 0, true, true, cut[1]}).empty());
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader, [&] { second->resume_recording(*first); });
+    first.reset();
+    CHECK(second->receive({44, frame_samples + 1800, 1, true, true, partial[0]}).empty());
+    // The missing final chunk leaves this segment without a completed
+    // interval. Only its own static chunk can locate the next timestamp.
+    CHECK(second->receive({46, frame_samples + 3600, 2, true, true, frame(full(3))}).empty());
+    const auto joined = second->finish();
+    CHECK(joined.size() == 4 && joined[0].drop == AdmSerialDropReason::damaged_frame);
+    CHECK(joined[1].document == partial[0] && joined[1].pcm_start == begin + frame_samples && joined[1].realigned);
+    CHECK(joined[2].kind == AdmSerialDeliveryKind::lost && joined[2].sequence == 45);
+    CHECK(joined[3].counter == 4 && joined[3].pcm_start == begin + 2 * frame_samples &&
+          joined[3].pcm_skip == rate + 2 * frame_samples && !joined[3].realigned);
+
+    // A coarse tick covers the last sample of this interval and the
+    // first of its successor. The measured cue chooses the former.
+    constexpr auto end = begin + 3 * frame_samples;
+    auto third = AdmSerialReceiver::create_with_clock(options, {24'000, 0, end});
+    third->set_frame_clock_anchor(36'000LL * rate + 4 * frame_samples, end - 1, 0);
+    third->resume_recording(*second);
+    CHECK(third->receive({0, 0, 0, true, true, frame(full(4))}).empty());
+    const auto rejected = third->finish().at(0);
+    CHECK(rejected.drop == AdmSerialDropReason::overlap && rejected.pcm_start == end - 1);
+    const auto retry = third->receive({1, 480, 1, true, true, frame(full(5))}).at(0);
+    CHECK(retry.pcm_skip == frame_samples - 1 && retry.pcm_start == end + frame_samples - 1 && retry.realigned);
+}
+
 void receiver_long_gap() {
     // Keep just the first 20 ms and three frames nine hours later. Resume
     // with both chunks of a local snapshot on the same programme clock.
@@ -2821,7 +2879,10 @@ void receiver_replay_after_gap() {
     // on fresh sequence numbers between the handoff and the dynamic chunk.
     const auto first = divided(full(0), {1}, 2);
     const auto expected = reference();
-    for (bool lost : {false, true}) {
+    enum class Fault { none, missing, unreadable };
+    for (const auto [fault, restart] : {std::pair{Fault::none, false}, {Fault::missing, false},
+                                         {Fault::unreadable, false}, {Fault::none, true}, {Fault::missing, true}}) {
+        const bool lost = fault != Fault::none;
         Host host({.sequence_bits = 8, .timestamp_bits = 16, .timeout = 4},
                   [](unsigned k) { return k * frame_samples; }, AdmSerialMediaClock{90'000, 65'535, media_origin});
         host.receiver->set_frame_clock_tolerance(0);
@@ -2834,23 +2895,45 @@ void receiver_replay_after_gap() {
                 for (auto i = k * frame_samples * 2; i < (k + 1) * frame_samples * 2; i += 2)
                     std::swap(host.media[i], host.media[i + 1]);
             }
-            const auto stamp = 65'535ull + k * 1800;
-            if (k == 1 && lost) ++sequence;
+            if (restart && k == 1) {
+                // The recorder restarted. Its first sequence number may
+                // repeat, so a lost static chunk leaves no numeric gap.
+                host.finish();
+                auto next = AdmSerialReceiver::create_with_clock(
+                    {.sample_rate = rate, .sequence_bits = 8, .timestamp_bits = 16, .timeout = 4},
+                    {96'000, 0, media_origin + frame_samples});
+                next->resume_recording(*host.receiver);
+                host.receiver = std::move(next);
+                host.now = -10;
+                sequence = 253;
+            }
+            const auto stamp = restart && k ? (k - 1) * 1920ull : 65'535ull + k * 1800;
+            if (k == 1 && fault == Fault::missing) ++sequence;
+            else if (k == 1 && fault == Fault::unreadable)
+                host.send({sequence++, stamp, true, true, "<frame"}, host.now + 10);
             else host.send({sequence++, stamp, true, true, docs.front()}, host.now + 10);
             if (k == 1) {
                 host.send({sequence++, 65'535, true, true, first.back()}, host.now + 10);
                 host.send({sequence++, 65'535, true, false, first.front().substr(0, 128)}, host.now + 10);
                 host.send({sequence++, 0, false, true, first.front().substr(128)}, host.now + 10);
+                // An unreadable replay cannot identify the missing frame.
+                if (lost) host.send({sequence++, 65'535, true, true, "<frame"}, host.now + 10);
             }
             host.send({sequence++, stamp, true, true, docs.back()}, host.now + 10);
         }
         host.finish();
         const auto drops = host.of(AdmSerialDeliveryKind::dropped);
-        CHECK(drops.size() == (lost ? 3 : 2));
-        CHECK(drops[0]->drop == AdmSerialDropReason::repeated && drops[1]->drop == AdmSerialDropReason::repeated);
-        if (lost) CHECK(drops[2]->drop == AdmSerialDropReason::damaged_frame && drops[2]->counter == 2);
-        const auto resume = std::ranges::find_if(host.events, [](const auto& d) { return d.counter == 3 && d.pcm_count; });
-        CHECK(resume != host.events.end() && resume->pcm_skip == (lost ? frame_samples : 0));
+        const unsigned replay = fault == Fault::unreadable;
+        CHECK(drops.size() == replay + (lost ? 4 : 2));
+        CHECK(drops[replay]->drop == AdmSerialDropReason::repeated &&
+              drops[replay + 1]->drop == AdmSerialDropReason::repeated);
+        if (lost) CHECK(drops[replay + 2]->drop == AdmSerialDropReason::invalid &&
+                        drops.back()->drop == AdmSerialDropReason::damaged_frame && drops.back()->counter == 2);
+        CHECK(host.of(AdmSerialDeliveryKind::lost).size() == (fault == Fault::missing && !restart ? 1 : 0));
+        const auto& resumed = *host.of(AdmSerialDeliveryKind::document).at(3);
+        CHECK(resumed.counter == (lost ? 3 : 2) && resumed.pcm_skip == (lost ? frame_samples : 0) &&
+              !resumed.realigned);
+        if (restart) CHECK(resumed.timestamp == (lost ? 1920 : 0));
         CHECK(host.headers.back().epoch == (lost ? 8 : 7));
         CHECK(host.serial->metadata()->elements.at(0).physical_track == 1);
         for (unsigned i = frame_samples; i < 2 * frame_samples; ++i) CHECK(host.render.out.written[i] == !lost);
@@ -2998,6 +3081,7 @@ int main() {
         receiver_frame_clock_anchor();
         receiver_anchor_overlap();
         receiver_reanchor_divided();
+        receiver_recording_boundaries();
         receiver_long_gap();
         receiver_media_boundaries();
         receiver_alignment();

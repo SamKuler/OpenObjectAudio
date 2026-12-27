@@ -245,11 +245,14 @@ void check_serial() {
     // sample delivered above. Four ticks later the next two samples start.
     auto timed = ooa::AdmSerialReceiver::create_with_clock(
         receive_options, {90'000, 90'000, received[0].pcm_start});
+    timed->resume_recording(*receiver);
+    receiver.reset();
     check(timed->receive({1, 90'004, 0, true, true, chunk(statics, 1)}).empty() &&
           timed->receive({2, 90'004, 1, true, true, chunk(channel, 2)}).empty(), "premature divided frame");
     const auto parts = timed->finish();
     check(parts.size() == 2 && parts[0].pcm_start == 9 && parts[0].pcm_count == 0 &&
-          parts[1].pcm_start == 9 && parts[1].pcm_count == 2, "incorrect independent media clock");
+          parts[1].pcm_start == 9 && parts[1].pcm_count == 2 && parts[1].pcm_skip == 0 && !parts[0].realigned,
+          "incorrect recording position after the clock restart");
     // A minute of measured ticks at -50 ppm. After an hour the nominal
     // clock would place the same frame 8640 samples early.
     auto measured = ooa::AdmSerialReceiver::create_with_clock_span(

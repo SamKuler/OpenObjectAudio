@@ -352,6 +352,16 @@ public:
     OOA_CPP_PUBLIC void set_frame_clock_anchor(std::int64_t frame_sample, std::int64_t pcm_sample,
                                                std::uint64_t max_tick_error);
 
+    // Start a new capture segment on the same recording sample timeline.
+    // Call on a fresh receiver after draining previous with finish(). Copies
+    // the last delivery and PCM end for replay, overlap, skip and realignment
+    // checks. Sequences, arrival times, calibration and frame-clock cues are
+    // local to each receiver. The first document takes its PCM position
+    // from the new calibration; use set_frame_clock_anchor to resolve a
+    // coarse tick. A cut may hide metadata, so a divided frame at entry
+    // must start at chunk 1. Keep the same AdmSerialReader.
+    OOA_CPP_PUBLIC void resume_recording(const AdmSerialReceiver& previous);
+
     // Deliveries in transport order, including gaps the arrival time expires.
     [[nodiscard]] OOA_CPP_PUBLIC std::vector<AdmSerialDelivery> receive(const AdmSerialFragment& fragment);
     // Expires gaps at an arrival time without a fragment.

@@ -147,6 +147,11 @@ struct AdmSerialReceiver::Impl {
     };
     std::optional<Last> last;
 
+    // Frame identity and the PCM end survive a recorder restart. Only
+    // observations in this capture can select its timestamp cycle.
+    enum class ClockReference { initial, static_chunk, pcm_end };
+    ClockReference reference_clock = ClockReference::initial;
+
     explicit Impl(AdmSerialReceiverOptions o)
         : options(std::move(o)),
           xml_limits{options.limits.max_axml_bytes, options.limits.max_xml_depth, options.limits.max_xml_nodes,
@@ -182,10 +187,11 @@ struct AdmSerialReceiver::Impl {
 
     std::optional<Wide> unwrap_time(std::uint64_t raw, std::optional<Wide> reference = {}) const {
         if (!reference) {
-            if (!last && calibration.empty()) return static_cast<std::int64_t>(raw);
             // A frame can last more than half a cycle. Predict from its end.
-            if (pcm_end) reference = media_ticks(*pcm_end);
-            else reference = last ? last->timestamp : calibration.front().origin.timestamp;
+            if (reference_clock == ClockReference::pcm_end) reference = media_ticks(*pcm_end);
+            else if (reference_clock == ClockReference::static_chunk) reference = last->timestamp;
+            else if (!calibration.empty()) reference = calibration.front().origin.timestamp;
+            else return static_cast<std::int64_t>(raw);
         }
         return nearest_tick(raw, *reference, options.timestamp_bits);
     }
@@ -204,8 +210,11 @@ struct AdmSerialReceiver::Impl {
             } else if (d.type == AdmSerialFrameType::divided) {
                 damaged_frame = FrameId{d.flow_id, d.counter};
             } else if (!d.counter) {
-                if (a.mixed) gap_marks_next = true;
-                else {
+                // An unreadable header may also be an old replay. Its
+                // timestamp alone cannot resolve an earlier sequence gap.
+                if (a.mixed || a.follows_gap || (damaged_time && *damaged_time != a.timestamp))
+                    gap_marks_next = true;
+                if (!a.mixed) {
                     if (const auto tick = unwrap_time(a.timestamp); tick && tick_in_range(*tick))
                         d.timestamp = tick->convert_to<std::int64_t>();
                     damaged_time = a.timestamp;
@@ -243,6 +252,10 @@ struct AdmSerialReceiver::Impl {
             d.message = std::move(message);
             return drop(reason);
         };
+        // Never complete a frame with chunks from different captures.
+        const bool at_cut = last && reference_clock == ClockReference::initial;
+        if (next_chunk && at_cut)
+            return clock_error(AdmSerialDropReason::damaged_frame);
         if (a.mixed) return clock_error(AdmSerialDropReason::timestamp);
         const auto start = samples(frame.start, options.sample_rate);
         const auto duration = samples(frame.duration, options.sample_rate);
@@ -253,7 +266,7 @@ struct AdmSerialReceiver::Impl {
         std::optional<Wide> aligned;
         if (start) {
             if (anchored) aligned = *next_frame_offset + *start;
-            else if (same_flow) aligned = last->offset + *start;
+            else if (same_flow && !at_cut) aligned = last->offset + *start;
         }
         std::optional<Wide> prediction;
         if (frame_clock_tolerance && new_frame && aligned) prediction = media_ticks(*aligned);
@@ -303,7 +316,7 @@ struct AdmSerialReceiver::Impl {
             // Chunks arrive in increasing order. A complete chunk 1 puts a
             // preceding sequence gap outside this frame. An identified
             // damaged frame stays damaged even when its timestamp changes.
-            const bool missing_prefix = *h.chunk > 1 && (a.follows_gap || damaged_time == a.timestamp);
+            const bool missing_prefix = *h.chunk > 1 && (at_cut || a.follows_gap || damaged_time == a.timestamp);
             if (missing_prefix ||
                 (damaged_frame && damaged_frame->counter == h.counter && same_serial_flow(damaged_frame->flow, h.flow_id)))
                 return drop(AdmSerialDropReason::damaged_frame);
@@ -318,6 +331,9 @@ struct AdmSerialReceiver::Impl {
             d.pcm_count = d.frame_samples;
             if (pcm_end) d.pcm_skip = d.pcm_start - *pcm_end;
             pcm_end = d.pcm_start + d.pcm_count;
+            reference_clock = ClockReference::pcm_end;
+        } else if (reference_clock != ClockReference::pcm_end) {
+            reference_clock = ClockReference::static_chunk;
         }
         const Wide shift = Wide{d.pcm_start} - d.frame_start;
         d.realigned = last && last->offset != shift;
@@ -497,6 +513,19 @@ void AdmSerialReceiver::set_frame_clock_anchor(std::int64_t frame_sample, std::i
                                                std::uint64_t max_tick_error) {
     set_frame_clock_tolerance(max_tick_error);
     impl_->next_frame_offset = Wide{pcm_sample} - frame_sample;
+}
+
+void AdmSerialReceiver::resume_recording(const AdmSerialReceiver& previous) {
+    auto& s = *impl_;
+    const auto& prior = *previous.impl_;
+    if (s.first_arrival || s.last)
+        misuse("resume an S-ADM recording on a fresh receiver");
+    if (!prior.held.empty() || prior.assembly)
+        misuse("finish pending S-ADM fragments before resuming a recording");
+    if (s.options.sample_rate != prior.options.sample_rate)
+        misuse("S-ADM recording segments must share a PCM sample rate");
+    s.last = prior.last;
+    s.pcm_end = prior.pcm_end;
 }
 
 std::vector<AdmSerialDelivery> AdmSerialReceiver::receive(const AdmSerialFragment& fragment) {
