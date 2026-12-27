@@ -51,6 +51,8 @@ build/ooa hdmi --edid display.bin room.iec
 
 提供 `INPUT.iec` 时，`sad_match` 使用同一条 SAD 的节目采样率和声道上限。例如 48 kHz TrueHD 使用 192 kHz 八通道载波，检查的是 48 kHz。结果为 `format_rate_channels`、`format_rate` 或 `format_only`，依次表示可核对到声道、采样率或仅格式。节目采样率未知时才使用 `format_only`。例如 DTS Core 已确认是 16 kHz，接收端声明了 DTS，SAD 的七档采样率从 32 kHz 起，此时返回 `rate_mismatch`。其余结果包括 `not_declared`、`channels_mismatch`、`mat_pcm_only`。顶层 CTA 和内嵌 CTA 的计数均为零，或输入为实验性 DTS-UHD 时，返回 `unknown`。比对范围限于上述三个字段，码率、对象扩展、驱动及 HDMI 链路需独立确认。
 
+对 DD+ Atmos，宿主还需逐条核对 JOC 声明。例如一条 SAD 为 `57 06 00`，另一条为 `51 06 01`。两者都含 44.1 和 48 kHz。前者支持最多八声道，后者声明 JOC 但仅支持两声道。5.0 节目的 `sad_match` 可以是 `format_rate_channels`，此时仍缺少满足相同条件的 JOC 声明。[WASAPI 子类型查询](wasapi.md#选择-dd-播放描述符)仅反映驱动侧的答复。
+
 ## Windows 描述符与端点查询
 
 按[微软的 IEC 61937 格式定义](https://learn.microsoft.com/en-us/windows/win32/coreaudio/representing-formats-for-iec-61937-transmissions)，`--wasapi-format INPUT.iec CONTENT_HZ SPEAKER_MASK [CONTENT_BYTES_PER_SEC]` 在 `ooa.wasapi.v1` 的 `requested.wave_format_hex` 中给出 52 字节的小端 `WAVEFORMATEXTENSIBLE_IEC61937`。前三个数字参数依次表示节目采样率、[扬声器掩码](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/channel-mask)和可选的每秒平均字节数（默认 0）。示例的 5.0 节目使用 `0x37`，载波为 192 kHz、双通道。掩码的置位数须与已知节目声道数相符，具体扬声器身份由宿主确认。码流中未确认的项目按请求值填写。

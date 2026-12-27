@@ -163,11 +163,6 @@ class Session {
 
     Status failed(std::int32_t hr) noexcept { return close(Endpoint::failure(hr), hr); }
 
-    std::int64_t duration(std::uint32_t frames) const noexcept {
-        const auto rate = status_.carrier_rate_hz;
-        return (10000000LL * frames + rate / 2) / rate;
-    }
-
     State prepare(bool late = false, Boundary* change = nullptr) noexcept {
         if (retry_packet_) return late ? State::discontinuity : State::running;
         const auto sent = status_.submitted_frames;
@@ -202,14 +197,17 @@ class Session {
                     status_.trailing_frames = filled / stride_;
                     if (total_ && sent + status_.trailing_frames != total_) return State::invalid_source;
                     if (rc == OOA_TRANSPORT_END) return filled ? State::incomplete_packet : State::drained;
-                    if (change && !late && !filled && period.first_carrier_frame == origin_ + sent)
+                    // Once all frames of this programme have been submitted,
+                    // a late event can confirm drain just like a later poll.
+                    // The next programme starts on a newly negotiated clock.
+                    if (change && !filled && period.first_carrier_frame == origin_ + sent)
                         *change = {reinterpret_cast<std::uintptr_t>(queue_), head};
                     return State::discontinuity;
                 }
                 period_bytes_left_ = stride_ * period.carrier_frames;
             }
             if (total_ && sent >= total_) return State::invalid_source;
-            // A late wakeup can confirm EOF, but must never consume a new packet.
+            // A late wakeup must never consume another packet on this clock.
             if (late) return State::discontinuity;
             ooa_transport_delivery next{};
             const auto count = std::min(bytes_ - filled, period_bytes_left_);
@@ -379,13 +377,20 @@ private:
         // programme settings intact even when a failed retry grew the prefix.
         const auto requested = retry_frames.value_or(settings.requested_frames);
         const auto frames = requested ? requested : first.carrier_frames;
-        auto hr = device_.initialize(std::max(check.minimum_period_100ns, duration(frames)));
+        // Initialize rounds fractional buffers up to a whole frame. Keep the
+        // request at or just below the frame boundary before applying the minimum.
+        constexpr std::int64_t ticks_per_second = 10'000'000;
+        const auto rate = first.carrier_rate_hz;
+        const auto duration = ticks_per_second * frames / rate;
+        auto hr = device_.initialize(std::max(check.minimum_period_100ns, duration));
         if (hr == Endpoint::not_aligned) {
             std::uint32_t aligned{};
             if (auto error = device_.size(aligned)) return failed(error);
             if (!aligned) return close(State::unavailable);
             if (auto error = device_.reactivate()) return failed(error);
-            hr = device_.initialize(duration(aligned));
+            // For AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, WASAPI specifies
+            // nearest-tick conversion of the driver's suggested frame count.
+            hr = device_.initialize((ticks_per_second * aligned + rate / 2) / rate);
         }
         if (hr) return failed(hr);
         if (auto error = device_.size(status_.buffer_frames)) return failed(error);

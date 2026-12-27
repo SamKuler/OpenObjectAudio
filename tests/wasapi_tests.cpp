@@ -609,10 +609,10 @@ void negotiation_and_restart() {
     Session session(device);
     Source source;
     source.push(eac3_fixture::ac3_mono());
-    device.aligned = 256;
+    device.aligned = 224; // Driver alignment uses nearest 100 ns (46666 + 2/3 ticks).
     auto status = session.start(L"id", source.queue, {48000, 4, 0, 128});
     CHECK(status.state == State::running && device.reactivations == 1);
-    CHECK(device.periods == std::vector<std::int64_t>({40000, 53333}));
+    CHECK(device.periods == std::vector<std::int64_t>({40000, 46667}));
     CHECK(status.buffer_frames == 512 && status.submitted_frames == 512);
     device.release_error = Endpoint::disconnected;
     device.stop_error = -5;
@@ -789,22 +789,23 @@ void short_prefill_retry() {
     CHECK(session.retry_start(L"played", source.queue).state == State::invalid_source);
 }
 
+// IAudioClient::Initialize rounds a fractional buffer up to a whole frame.
+struct WholeFrames : Endpoint {
+    int initialize(std::int64_t period) {
+        const auto hz = ooa::iec::word(descriptor, 4) | (ooa::iec::word(descriptor, 6) << 16);
+        frames = static_cast<unsigned>((period * hz + 9'999'999) / 10'000'000);
+        return Endpoint::initialize(period);
+    }
+};
+
 void retry_packet_size() {
     using enum Output::Subformat;
     using Result = Output::Probe::Result;
-    // The endpoint takes its packet size from Initialize, including the
-    // minimum period. Reopening with the same duration repeats a short prefill.
-    struct Requested : Endpoint {
-        int initialize(std::int64_t period) {
-            const auto hz = ooa::iec::word(descriptor, 4) | (ooa::iec::word(descriptor, 6) << 16);
-            frames = static_cast<unsigned>((period * hz + 5000000) / 10000000);
-            return Endpoint::initialize(period);
-        }
-    };
+    // Reopening with the same duration repeats a short prefill.
     const auto run = [](Source& source, Output::Settings settings, Output::Subformat format,
                         unsigned prefix, unsigned request, unsigned actual, Output::Settings next = {}) {
         source.finish();
-        Requested device;
+        WholeFrames device;
         Session session(device);
         Source other;
         const auto short_state = next.content_rate_hz ? State::discontinuity : State::incomplete_packet;
@@ -869,6 +870,81 @@ void retry_packet_size() {
     Source mat(OOA_TRANSPORT_TRUEHD_MAT);
     for (const auto& unit : hdmi_fixture::surround96()) mat.push(unit);
     run(mat, {96000, 0x63f, 0, 15360}, mat_1_0, 11520, 0, 3840);
+}
+
+void requested_packet_frames() {
+    // Rounding the initial duration to the nearest tick would request
+    // slightly more than one DTS period, allocating 513 frames.
+    WholeFrames device;
+    Session session(device);
+    for (const auto rate : {44100u, 48000u}) {
+        Source source(OOA_TRANSPORT_DTS_CORE);
+        source.push(dts_fixture::core(192, false, 16, rate == 44100 ? 8 : 13));
+        source.finish();
+        auto status = session.start(L"core", source.queue, {rate, 3, 0, 0, 512});
+        CHECK(status.state == State::running && status.buffer_frames == 512);
+        CHECK(session.pump(1000).state == State::drained && device.received == source.wire);
+    }
+
+    Source ac3;
+    ac3.push(eac3_fixture::ac3_mono());
+    ac3.finish();
+    device.release_error = Endpoint::disconnected;
+    CHECK(session.start(L"old", ac3.queue, {48000, 4, 0, 0, 1536}).state == State::interrupted);
+    device.release_error = 0;
+    auto status = session.retry_start_with_frames(L"new", ac3.queue, 512);
+    CHECK(status.state == State::running && status.buffer_frames == 512);
+    while (status.state == State::running) status = session.pump(1000);
+    CHECK(status.state == State::drained && device.received == ac3.wire);
+}
+
+void fractional_programme_end() {
+    using enum Output::Subformat;
+    // At 176.4 kHz a 6144-frame DD+ period ends between ticks 348299
+    // and 348300. Observe the latter on a poll, at wakeup or on a retry.
+    enum Reading { poll, wakeup, retry };
+    struct Switching : Endpoint {
+        Reading reading{};
+        int connect(std::uint64_t& frequency) {
+            const auto hr = Endpoint::connect(frequency);
+            frequency = 10000000;
+            return hr;
+        }
+        int wait(unsigned timeout) {
+            const auto hr = Endpoint::wait(timeout);
+            ticks = reading == wakeup ? 348300 : 348299;
+            imprecise = reading == retry;
+            return hr;
+        }
+        int position(std::uint64_t& value, std::uint64_t& stamp) {
+            const auto hr = Endpoint::position(value, stamp);
+            if (hr == 1) ++ticks;
+            return hr;
+        }
+        void wait_for_clock() { ++polls; ++ticks; }
+    };
+    for (const auto reading : {poll, wakeup, retry}) {
+        Source source;
+        source.push(eac3_fixture::five_channel_frame(true, true, 1, 1));
+        source.push(eac3_fixture::five_channel_frame(false, false, 1, 1));
+        source.finish();
+        Switching device;
+        device.frames = 6144;
+        device.reading = reading;
+        Session session(device);
+        constexpr Output::Settings settings{44100, 0x37, 0, 0, 6144};
+        CHECK(session.start(L"A", source.queue, settings, ddplus_atmos).state == State::running);
+        const auto first = session.pump(1000);
+        CHECK(first.state == State::discontinuity && !first.hresult && !first.trailing_frames);
+        CHECK(first.submitted_frames == 6144 && first.clock_position == 348300 && device.polls == (reading == poll));
+        auto joined = device.received;
+        CHECK(session.probe(L"B", source.queue, settings, ddplus).result == Output::Probe::Result::supported);
+        CHECK(session.resume_programme(L"B", source.queue, settings, ddplus).state == State::running);
+        CHECK(ooa::iec::word(device.descriptor, 24) == 0x0a);
+        CHECK(session.pump(1000).state == State::drained);
+        joined.insert(joined.end(), device.received.begin(), device.received.end());
+        CHECK(joined == source.wire);
+    }
 }
 
 void programme_switch() {
@@ -1274,6 +1350,7 @@ void clock_overrun() {
         ooa_transport_period next{};
         CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK);
         CHECK(next.first_carrier_frame == frames);
+        CHECK(session.probe(L"new", source.queue, mono).result == Output::Probe::Result::invalid_source);
 
         CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
         preload();
@@ -1882,6 +1959,8 @@ int main() {
     prefill_retry();
     short_prefill_retry();
     retry_packet_size();
+    fractional_programme_end();
+    requested_packet_frames();
     programme_switch();
     programme_chain();
     programme_length();
