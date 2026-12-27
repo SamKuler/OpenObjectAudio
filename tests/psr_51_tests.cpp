@@ -253,6 +253,38 @@ void virtual_cap(PsrLayout layout) {
     }
 }
 
+// At zero height the two direct terms reach the endpoints unchanged.
+// Check the raw amplitudes before normalization, including the cutoff.
+template<std::size_t N>
+void side_endpoints(const ooa::detail::psr::VirtualHull<N>& hull, const auto& folds) {
+    using namespace ooa::detail::psr;
+    for (const auto& arc : hull.arcs) {
+        const auto check = [&](double l, double r) {
+            std::array<double, N> expected{};
+            if (l > epsilon) expected[arc.i] = l;
+            if (r > epsilon) expected[arc.j] = r;
+            if (hull.side(folds, arc, 0., l, r) != expected)
+                throw std::runtime_error("virtual arc changed a direct amplitude");
+        };
+        check(std::numbers::pi / 8, std::numbers::sqrt2 / 4);
+        check(epsilon, std::nextafter(epsilon, 1.));
+    }
+}
+
+#ifdef OOA_PSR_PAIRED
+// The spoke at 90 degrees belongs to the arc towards the rear, on
+// both sides of the listener. Check the closest representable rays.
+void lateral_sectors() {
+    using namespace ooa::detail::psr;
+    const auto step = std::nextafter(0., 1.);
+    for (double x : {-step, -0., 0., step}) {
+        if (virtual7.sector_for(x, 1.) != (x > 0. ? 4 : 5) ||
+            virtual7.sector_for(x, -1.) != (x > 0. ? 1 : 0))
+            throw std::runtime_error("virtual arc changed at the lateral spoke");
+    }
+}
+#endif
+
 // Just above the virtual rim, the full polar solve can still clip small
 // contributions. Compare the point path with that solve across every arc.
 void polar_points(PsrLayout layout, const auto& hull, const auto& ring, const auto& folds) {
@@ -328,6 +360,11 @@ int main() {
         horizontal();
         virtual_speakers();
         using namespace ooa::detail::psr;
+        side_endpoints(virtual5, folds5);
+        side_endpoints(virtual7, folds7);
+#ifdef OOA_PSR_PAIRED
+        lateral_sectors();
+#endif
         polar_points(PsrLayout::surround_5_1_4, virtual5, equator5, folds5);
         polar_points(PsrLayout::surround_7_1_4, virtual7, equator7, folds7);
 #ifdef OOA_PSR_QUAD

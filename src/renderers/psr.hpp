@@ -3,6 +3,10 @@
 
 #include "psr_51.hpp"
 
+#if defined(OOA_PSR_QUAD) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <utility>
@@ -40,9 +44,14 @@ struct VirtualHull {
     struct alignas(128) Arc {
         Vector left, right; // Rows of the inverse horizontal basis.
         unsigned i, j;
-        // The scalar side solve loads both direct rows at fixed offsets
-        // from the same arc as the horizontal projection.
+#if defined(OOA_PSR_QUAD) && defined(__ARM_NEON)
+        // Project a single bearing onto both horizontal rows together.
+        alignas(16) std::array<double, 2> x{}, y{};
+        // Byte indices into the two direct amplitudes, in PCM plane order.
+        std::array<std::array<std::uint8_t, sizeof(Pair)>, (N + 1) / 2> direct{};
+#else
         Gains direct_left{}, direct_right{};
+#endif
     };
     // Keep each pair of doubles naturally aligned for the polar sum.
     // A load spanning a page can stall every ray in the same sector.
@@ -84,7 +93,11 @@ struct VirtualHull {
         unsigned index = N / 2;
         for (unsigned i = N / 2 + 1; i < N; ++i) {
             const auto edge = arcs[i].right;
-            index += x * edge.x + std::abs(y) * edge.y >= 0;
+            // A rearward normal on the x-axis tests the sign of x.
+            // With magnitude at least one its product cannot round a
+            // nonzero x to zero, even for subnormal coordinates.
+            if (edge.y == 0. && edge.x <= -1.) index += x <= 0.;
+            else index += x * edge.x + std::abs(y) * edge.y >= 0;
         }
         if (y < 0 && index != N - 1) index = N - 2 - index;
         return static_cast<std::uint8_t>(index);
@@ -113,7 +126,21 @@ struct VirtualHull {
             const auto x = equator[i], y = equator[next];
             const auto det = cross(x, y).z;
             arcs[a] = {{y.y / det, -y.x / det, 0}, {-x.y / det, x.x / det, 0}, i, next};
+#if defined(OOA_PSR_QUAD) && defined(__ARM_NEON)
+            auto& arc = arcs[a];
+            arc.x = {arc.left.x, arc.right.x};
+            arc.y = {arc.left.y, arc.right.y};
+            // An out-of-range table index supplies a zero byte.
+            for (auto& row : arc.direct) row.fill(UINT8_MAX);
+            for (unsigned slot = 0; slot < 2; ++slot) {
+                const auto plane = pcm_plane(slot == 0 ? i : next);
+                for (unsigned byte = 0; byte < sizeof(double); ++byte)
+                    arc.direct[plane / 2][(plane % 2) * sizeof(double) + byte] =
+                        static_cast<std::uint8_t>(slot * sizeof(double) + byte);
+            }
+#else
             arcs[a].direct_left[i] = arcs[a].direct_right[next] = 1.;
+#endif
 
             // For each complete triangulation start in the triangle on
             // edge (0,N-1) and walk to the ray. Crossing a diagonal adds
@@ -231,13 +258,29 @@ struct VirtualHull {
             gains[i] += left_direct;
             gains[j] += right_direct;
             return gains;
-        }
+        } else
 #endif
-        for (unsigned k = 0; k < N; ++k) {
-            gains[k] = left_direct * arc.direct_left[k] + right_direct * arc.direct_right[k];
-            gains[k] += first * folds[i][k] + second * folds[j][k];
+        {
+#if defined(OOA_PSR_QUAD) && defined(__ARM_NEON)
+            // Route each complete double to its endpoint. Other lanes
+            // receive zero, like the two unit columns in the scalar loop.
+            const auto bytes = std::bit_cast<uint8x16_t>(Pair{left_direct, right_direct});
+            std::array<Pair, (N + 1) / 2> direct;
+            for (unsigned k = 0; k < direct.size(); ++k) {
+                const auto indices = std::bit_cast<uint8x16_t>(arc.direct[k]);
+                direct[k] = std::bit_cast<Pair>(vqtbl1q_u8(bytes, indices));
+            }
+#endif
+            for (unsigned k = 0; k < N; ++k) {
+#if defined(OOA_PSR_QUAD) && defined(__ARM_NEON)
+                gains[k] = direct[pcm_plane(k) / 2][pcm_plane(k) % 2];
+#else
+                gains[k] = left_direct * arc.direct_left[k] + right_direct * arc.direct_right[k];
+#endif
+                gains[k] += first * folds[i][k] + second * folds[j][k];
+            }
+            return gains;
         }
-        return gains;
     }
 
     template<bool Point = false>
@@ -255,8 +298,15 @@ struct VirtualHull {
         // still move from its side onto the polar face or back again.
         if (hint && hint->first < N) {
             const auto& arc = arcs[hint->first];
+#if defined(OOA_PSR_QUAD) && defined(__ARM_NEON)
+            const Pair xy = __builtin_elementwise_fma(std::bit_cast<Pair>(arc.x), Pair(p.x),
+                                                      std::bit_cast<Pair>(arc.y) * p.y);
+            const double a = xy[0], b = xy[1];
+            if (least(xy) > interior) {
+#else
             const double a = project(arc.left), b = project(arc.right);
             if (a > interior && b > interior) {
+#endif
                 hint->second = hint->first;
 #ifdef OOA_PSR_PAIRED
                 // Both arc coordinates and the distance above the rim
