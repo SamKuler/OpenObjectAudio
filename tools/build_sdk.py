@@ -69,7 +69,7 @@ PREFIX_VARIABLES = ("OOA_KISSFFT_PREFIX", "OOA_LIBEAR_PREFIX", "OOA_ETSI_TABLES_
                     "OOA_EAC3_AHT_TABLES_DIR", "OOA_DTS_CORE_TABLES_DIR", "OOA_DTS_ACE_TABLES_DIR", "OOA_ETSI_ISF_TABLES_DIR",
                     "OOA_AC4_ASF_TABLES_DIR", "OOA_AC4_AJOC_TABLES_DIR",
                     "OOA_CLI_BOOST_PREFIX", "OOA_ADM_PREFIX", "OOA_BW64_PREFIX", "OOA_ZLIB_PREFIX",
-                    "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX", "OOA_OPUS_REFERENCE_PREFIX")
+                    "OOA_OAR_PREFIX", "OOA_IAMF_PREFIX", "OOA_MYSOFA_PREFIX", "OOA_OPUS_REFERENCE_PREFIX")
 
 
 class BuildError(RuntimeError):
@@ -739,8 +739,17 @@ def run(command: list[str], log, **kwargs) -> None:
 
 
 def recipes(with_dts_core, with_dts_vq=False, with_dts_ace=False, with_ac4_asf=False, with_ac4_ajoc=False,
-            with_eac3_aht=False, with_codec_reference=False):
+            with_eac3_aht=False, with_codec_reference=False, with_mysofa=False):
     pins, parts = material_pins(), components()
+    if with_mysofa:
+        source = "third_party/mysofa/pinned.json"
+        pins["libmysofa"] = material_row("libmysofa", load_json(source))
+        parts.append(Component("mysofa", ["libmysofa"],
+                               [source, "third_party/mysofa/CMakeLists.txt", "third_party/mysofa/receipt.cmake.in",
+                                "third_party/zlib/import.cmake", "third_party/OOAReleasePaths.cmake"],
+                               cmake_recipe("third_party/mysofa", "-DOOA_MYSOFA_ARCHIVE={libmysofa}",
+                                            "-DOOA_ZLIB_PREFIX={zlib_prefix}"),
+                               cmake="OOA_MYSOFA_PREFIX", depends=["zlib"]))
     if with_codec_reference:
         # Independent AAC and Opus comparisons for IAMF tests only.
         pins["ffmpeg"] = material_row("ffmpeg", ffmpeg_pin())
@@ -851,7 +860,7 @@ def build(args, build_dir: Path, final: Path, cache_root: Path) -> int:
 def selected_recipes(args):
     """Use the same component selection for materials, prepare and build."""
     pins, every = recipes(args.with_dts_core, args.with_dts_vq, args.with_dts_ace, args.with_ac4_asf,
-                          args.with_ac4_ajoc, args.with_eac3_aht, args.with_codec_reference)
+                          args.with_ac4_ajoc, args.with_eac3_aht, args.with_codec_reference, args.with_mysofa)
     passed, selected = select_components(args.config, args.with_dts_core, args.with_dts_ace, every,
                                          args.with_ac4_asf, args.with_ac4_ajoc, args.native_eac3,
                                          args.with_eac3_aht, args.with_mpegh_fd, args.with_iamf, args.with_codec_reference)
@@ -915,8 +924,9 @@ def dependency_options(args, cache_root, report, log, machine, *, require_reuse=
                f"-DOOA_EAC3_NATIVE={'ON' if args.native_eac3 else 'OFF'}",
                f"-DOOA_BUILD_MPEGH_FD={'ON' if args.with_mpegh_fd else 'OFF'}",
                f"-DOOA_BUILD_IO={'ON' if io_enabled else 'OFF'}",
-               # A reused tree may still point to local-only HOA or FDP tables.
+               # A reused tree may still point to local-only tables or a SOFA test file.
                "-DOOA_MPEGH_HOA_NODES=", "-DOOA_MPEGH_HOA_HUFFMAN=", "-DOOA_MPEGH_HOA_CODEBOOK=", "-DOOA_MPEGH_FDP=",
+               "-DOOA_TEST_SOFA=",
                f"-DOOA_BUILD_JOC_SIGNAL={'ON' if joc_signal else 'OFF'}",
                f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
     options += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
@@ -1227,6 +1237,8 @@ def main(argv: list[str] | None = None) -> int:
                           "read: core plus E-AC-3/JOC, DTS channel decoding, MPEG-H FD and ADM reading; "
                           "adm-read: core plus ADM reading; full: every backend")
     for command in (listing, sdk, prep):
+        command.add_argument("--with-mysofa", action="store_true",
+                             help="include the pinned libmysofa reader for SOFA files in the CLI (full only)")
         command.add_argument("--with-iamf", action="store_true",
                              help="enable IAMF decoding and OAR rendering with native AAC-LC and KISS FFT "
                                   "(included in full)")
@@ -1276,6 +1288,8 @@ def main(argv: list[str] | None = None) -> int:
     sdk_package.add_commands(commands)
     args = parser.parse_args(argv)
     if args.command in ("build", "materials", "prepare"):
+        if args.with_mysofa and args.config != "full":
+            parser.error("--with-mysofa requires --config full")
         if args.with_codec_reference and args.config != "full" and not args.with_iamf:
             parser.error("--with-codec-reference requires --config full or --with-iamf")
         if args.config in ("read", "full"):

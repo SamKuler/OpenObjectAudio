@@ -32,6 +32,22 @@ Homebrew 配方、Debian 包和签名仓库制作见[发行指南](DISTRIBUTION.
 
 `share/OpenObjectAudio/licenses/manifest.json` 的 `zlib` 项记录版本、来源归档及实际静态库和头文件的 SHA-256。独立安装 `OpenObjectAudioAdm` 时，相同记录和上游许可位于 `share/OpenObjectAudioAdm/licenses/zlib/`。
 
+### 为 TrueHD 双耳渲染启用 SOFA 读取器
+
+`--with-mysofa` 仅适用于 `full`。启用后，`ooa render`、`ooa truehd render` 和 `ooa truehd seek` 可以用 `--target binaural --binaural-sofa FILE` 读取 [SOFA 文件](rendering.md#外部-hrtf)。`ooa capabilities` 的 `cli_truehd_sofa` 表示当前 CLI 与所加载的核心能否配合完成这项渲染。`truehd_external_filters` 表示核心能否使用宿主提供的滤波器系数，默认 `full` 已具备此能力。
+
+在默认材料目录中加入 [libmysofa 1.3.5 源码归档](../third_party/mysofa/pinned.json)，使用相同的选项核验材料和构建。SOFA 测量文件由调用方在渲染时提供。
+
+```sh
+python3 -B tools/build_sdk.py materials --config full --with-mysofa --check ../ooa-materials
+python3 -B tools/build_sdk.py build --config full --with-mysofa \
+  --materials ../ooa-materials --cache ../ooa-cache \
+  --build ../ooa-build --install ../ooa-install
+../ooa-install/full-release/bin/ooa capabilities
+```
+
+`prepare --with-mysofa` 和 `build --with-mysofa` 都使用 [reader-only-v1 配方](../third_party/mysofa/README.md)。`mysofa` 组件与 BW64 读取器共用同一变体的 `OOA_ZLIB_PREFIX`。构建脚本通过 `OOA_MYSOFA_PREFIX` 将读取器传给顶层 CMake。安装后，`share/OpenObjectAudio/cli-licenses/` 下的 `libmysofa/` 和 `zlib/` 各自保存许可及构建记录。省略选项后重新配置时，构建脚本会清除先前的读取器前缀和本地测试文件路径。
+
 ### 原生 DTS Core
 
 `--with-dts-core` 可用于四种配置。准备 [ETSI TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 的本地 PDF 并将 Poppler 的 `pdftotext` 加入 `PATH`。下例构建仅使用原生编解码器的 SDK，并额外安装码流工具。
@@ -355,6 +371,7 @@ python3 tools/build_sdk.py materials --check /path/to/materials
 | libadm 0.14.0、Expat 2.11.0 | [adm/pinned.json](../third_party/adm/pinned.json) |
 | libbw64 0.10.0 | [bw64/pinned.json](../third_party/bw64/pinned.json) |
 | zlib 1.4 | [zlib/pinned.json](../third_party/zlib/pinned.json) |
+| libmysofa 1.3.5（仅 `full --with-mysofa`） | [mysofa/pinned.json](../third_party/mysofa/pinned.json) |
 | ETSI TS 103 420 V1.2.1 与 TS 103 190-2 V1.2.1 电子附件 | [JOC 与 ISF 表](../third_party/etsi/README.md) |
 | ETSI TS 102 366 V1.4.1、TS 102 114 V1.6.1 PDF | [AHT 矢量表](../third_party/etsi/eac3-aht-pinned.json)和 [DTS Core 表](../third_party/etsi/dts-pinned.json) |
 | DTS 测量文件 | [`core-vq.bin`](#adpcm高频-vq-和-xll-低频参考)，按固定摘要复用。材料清单的 `measurement_source` 指定缺表时使用的 [dcadec 源码包](../third_party/etsi/dts-pinned.json) |

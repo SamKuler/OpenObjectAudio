@@ -357,11 +357,11 @@ class BuildCommandTests(unittest.TestCase):
         self.c_consumer = None
         self.c_ctest_runs = 0
         # The scripted SDK uses a single dependency in place of the release
-        # libraries and tables. Keep optional ACE and AC-4 fixture recipes.
+        # libraries and tables. Keep the optional fixture recipes.
         recipes = build_sdk.recipes
 
-        def fixture_recipes(core, vq, ace, asf, ajoc, aht, reference):
-            return recipes(False, False, ace, asf, ajoc, False, reference)
+        def fixture_recipes(core, vq, ace, asf, ajoc, aht, reference, mysofa):
+            return recipes(False, False, ace, asf, ajoc, False, reference, mysofa)
 
         for target, value in (("ROOT", self.repo), ("components", lambda: [component]), ("recipes", fixture_recipes),
                               ("material_pins", lambda: pins.copy()), ("toolchain", lambda: {"tools": {"cc": "fixed"}}),
@@ -919,6 +919,57 @@ option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
             self.assertEqual(report["features"], list(build_sdk.CONFIG_FEATURES["core"]))
             self.assertEqual(report["installed_consumers"], ["tests/installed", "tests/abi/1.4/clients"])
 
+    def test_mysofa_shares_zlib_and_clears_on_reconfigure(self):
+        (self.repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\nproject(sdk NONE)\n")
+        recipe = self.repo / "third_party/mysofa"
+        recipe.mkdir(parents=True)
+        archive = self.materials / "renamed-reader"
+        archive.write_bytes(b"SOFA reader")
+        pin = dict(archive_url="https://example.invalid/sofa.tar.gz", archive_sha256=build_sdk.digest_file(archive))
+        (recipe / "pinned.json").write_text(json.dumps(pin))
+        # Retain the actual inputs selected by the SDK in the fixture prefix.
+        (recipe / "CMakeLists.txt").write_text("""
+cmake_minimum_required(VERSION 3.20)
+project(reader NONE)
+install(FILES "${OOA_MYSOFA_ARCHIVE}" DESTINATION . RENAME reader)
+install(FILES "${OOA_ZLIB_PREFIX}/lib.a" DESTINATION .)
+""")
+        (recipe / "receipt.cmake.in").touch()
+        (recipe.parent / "OOAReleasePaths.cmake").touch()
+        (recipe.parent / "zlib").mkdir()
+        (recipe.parent / "zlib/import.cmake").touch()
+        zlib = self.component("zlib", "OOA_ZLIB_PREFIX")
+        initial, tree = self.base / "initial.cmake", self.trees / "full-release"
+        with mock.patch.object(build_sdk, "components", lambda: [zlib]), \
+                mock.patch.object(build_sdk, "run", self.configure_sdk), mock.patch("sys.stdout"):
+            self.assertEqual(build_sdk.main(["prepare", "--with-mysofa", "--materials", str(self.materials),
+                                             "--cache", str(self.cache), "--output", str(initial)]), 0)
+            subprocess.run(["cmake", "-C", initial, "-S", self.repo, "-B", self.base / "prepared"],
+                           capture_output=True, check=True)
+            prepared = build_sdk.cmake_cache(self.base / "prepared")
+            self.assertEqual(self.build(options=["--with-mysofa", "--without-io"]), 0)
+            enabled = self.report()
+            self.assertTrue(all(item["reused"] for item in enabled["components"]))
+            cache = build_sdk.cmake_cache(tree)
+            reader = Path(cache["OOA_MYSOFA_PREFIX"])
+            self.assertEqual(cache["OOA_MYSOFA_PREFIX"], prepared["OOA_MYSOFA_PREFIX"])
+            self.assertEqual((reader / "reader").read_bytes(), archive.read_bytes())
+            self.assertEqual((reader / "lib.a").read_bytes(), (Path(cache["OOA_ZLIB_PREFIX"]) / "lib.a").read_bytes())
+            archive.unlink()
+            subprocess.run(["cmake", "-S", self.repo, "-B", tree, "-DOOA_TEST_SOFA=local.sofa"],
+                           capture_output=True, check=True)
+            self.assertEqual(self.build(), 0)
+            default = self.report()
+            self.assertEqual(default["build_tree"], "reused")
+            self.assertEqual(default["features"], enabled["features"])
+            self.assertNotIn("libmysofa", default["materials"])
+            reset = build_sdk.cmake_cache(tree)
+            self.assertFalse(reset["OOA_MYSOFA_PREFIX"])
+            self.assertFalse(reset["OOA_TEST_SOFA"])
+            self.assertEqual(reset["OOA_ZLIB_PREFIX"], cache["OOA_ZLIB_PREFIX"])
+            self.assertEqual(self.build(options=["--with-mysofa"]), 3)
+            self.assertEqual([row["name"] for row in self.report()["missing_materials"]], ["libmysofa"])
+
     def test_codec_reference_is_opt_in_and_clears_on_reconfigure(self):
         (self.repo / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\nproject(reference NONE)\n")
         (self.repo / "tools").mkdir()
@@ -1338,7 +1389,7 @@ class TreeTests(unittest.TestCase):
 class PinTests(unittest.TestCase):
     def test_release_mapping_changes_invalidate_cached_native_dependencies(self):
         # Simulate an update in place, with the same materials, toolchain and cache.
-        pins, components = build_sdk.recipes(False, with_codec_reference=True)
+        pins, components = build_sdk.recipes(False, with_codec_reference=True, with_mysofa=True)
         cache = build_sdk.Cache(Path("cache"), lambda message: None, {})
 
         def keys():
@@ -1358,14 +1409,36 @@ class PinTests(unittest.TestCase):
                 before = keys()
                 (repo / "third_party/OOAReleasePaths.cmake").write_text("# revised mapping\n")
                 after = keys()
-                for name in ("adm", "zlib", "oar", "iamf"):
+                for name in ("adm", "zlib", "oar", "iamf", "mysofa"):
                     self.assertNotEqual(before[name], after[name], name)
                 self.assertEqual(before["opus-reference"], after["opus-reference"])
                 (repo / "tools/build_ffmpeg_backend.py").write_text("# revised configuration\n")
                 updated = keys()
                 self.assertEqual({name for name in after if after[name] != updated[name]}, {"opus-reference"})
                 (repo / "third_party/iamf/aac-planar.patch").write_text("revised AAC adapter\n")
-                self.assertNotEqual(updated["iamf"], keys()["iamf"])
+                original = keys()
+                self.assertNotEqual(updated["iamf"], original["iamf"])
+                (repo / "third_party/zlib/import.cmake").write_text("# revised importer\n")
+                imported = keys()
+                self.assertEqual({name for name in original if original[name] != imported[name]}, {"mysofa"})
+                (repo / "third_party/zlib/CMakeLists.txt").write_text("# revised zlib recipe\n")
+                rebuilt = keys()
+                self.assertEqual({name for name in imported if imported[name] != rebuilt[name]}, {"zlib", "mysofa"})
+
+    def test_only_full_accepts_mysofa_as_an_extra_material(self):
+        def materials(*options):
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(build_sdk.main(["materials", *options]), 0)
+                return {row["name"]: row for row in json.loads(output.getvalue())}
+
+        extra = materials("--with-mysofa")
+        reader = extra.pop("libmysofa")
+        self.assertEqual(reader["needed_by"], ["mysofa"])
+        self.assertEqual(reader["sha256"], build_sdk.load_json("third_party/mysofa/pinned.json")["archive_sha256"])
+        self.assertEqual(extra, materials())
+        for config in ("core", "read", "adm-read"):
+            with self.subTest(config=config), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                materials("--config", config, "--with-iamf", "--with-mysofa")
 
     def test_every_full_component_material_is_pinned(self):
         pins, components = build_sdk.recipes(with_dts_core=True, with_dts_vq=True, with_dts_ace=True, with_ac4_ajoc=True)
