@@ -154,6 +154,21 @@ class TypeIV(unittest.TestCase):
         odd = bytearray(interleave(other, (4, 128, 16384, main)))
         odd[128 + 46] = 1
         self.receive(odd, reject=True)
+        for unknown in (b'\x72', b'\x72\xf8\x1f\x4e', b'\x01\x02\x03\x04'):
+            damaged = bytearray(main)
+            damaged[128:128 + len(unknown)] = unknown
+            self.receive(damaged, reject=True)
+
+    def test_associated_alignment_before_ftoc(self):
+        # Only the first fragment has an associated Pa off the eight-lane
+        # grid. At that point only the compressed sync word is available.
+        sync = pair()[0]
+        main = reference([sync], 8192, 8, 4, False)[0]
+        extra = reference([sync], 8192, 8, 8, True)[0]
+        wire = interleave(main, (2, 128, 8192, extra))
+        self.check(wire, [sync], 'raw', 48000, 8, [(1024, 8, 4)])
+        shifted = interleave(main[:8192], (2, 132, 8192, extra[:8192]))
+        self.receive(shifted + wire[8192:], reject=True)
 
     def test_uhd_boundaries(self):
         # Independent Profile 2 full mixes. Exercise all MBControl settings
