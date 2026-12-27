@@ -48,8 +48,8 @@ def signal(pair):
 
 
 def encode(codec, pcm, rate, bitrate, filts, joint, scales):
-    return subprocess.check_output([codec, 'encode', str(rate), str(bitrate), str(filts), str(joint), scales],
-                                   input=pcm.tobytes())
+    command = [codec, 'encode', str(rate), str(bitrate), str(filts), str(joint), scales, str(pcm.shape[1])]
+    return subprocess.check_output(command, input=pcm.tobytes())
 
 
 class Channel(NamedTuple):
@@ -176,15 +176,15 @@ def low_bands(codec, data, frames, adpcm):
     return residual, coeff, joins
 
 
-def high_bands(scales, adpcm, vectors):
+def high_bands(scales, adpcm, vectors, count=4):
     # Table 6-10. Here each X96 band contains 16 samples. Change bandwidth
     # independently by speaker and include transitions from no high band.
-    residual = np.zeros((AUS, 16, 4, 32))
-    coeff = np.zeros((AUS, 4, 32, 4))
+    residual = np.zeros((AUS, 16, count, 32))
+    coeff = np.zeros((AUS, count, 32, 4))
     frames = []
     for i in range(AUS):
         channels = []
-        for ch in range(4):
+        for ch in range(count):
             end = (32, 33, 40, 49, 64, 64, 57, 64, 63)[(i + 3 * ch) % 9]
             fields = [''] * 7  # PMODE, PVQ, ABITS, SCALES, HFREQ, two scalar groups
             for b in range(32, end):
@@ -236,8 +236,8 @@ def pad(data):
     return data + bytes(-len(data) % 4)
 
 
-def packet(core, rate, xx=b'', hi=b'', embedded=False):
-    # ExSS 0 with a single stereo or four-channel asset.
+def packet(core, rate, xx=b'', hi=b'', embedded=False, primaries=2):
+    # ExSS 0. Core Ls/Rs become Lss/Rss when rear surrounds are added.
     mask = 1
     if embedded:
         core = embed_xxch(pad(core), pad(xx))
@@ -252,13 +252,18 @@ def packet(core, rate, xx=b'', hi=b'', embedded=False):
             payload += part
             sizes += bits((width, len(part)-1))
     code, clock = RATE_FIELDS[rate * (2 if hi else 1)]
-    desc = bits((3, 0), (5, 23), (4, code), (8, 3 if xx else 1), (1, 1)) + '0' * bool(xx)
-    desc += bits((1, 1), (2, 2), (12, 0x42 if xx else 2), (7, 0), (12, mask)) + sizes
+    channels = primaries + 2 * bool(xx)
+    groups = {2: 2, 4: 6, 5: 7}[primaries]
+    if xx:
+        groups = (groups & 3) | 0x40 | (0x800 if primaries >= 4 else 0)
+    desc = bits((3, 0), (5, 23), (4, code), (8, channels-1), (1, 1))
+    desc += '0' * ((channels > 2) + (channels > 6))
+    desc += bits((1, 1), (2, 2), (12, groups), (7, 0), (12, mask)) + sizes
     return pad(core) + multiplex([(desc, payload)], order=[0], masks=[1], links=[0],
                                  clock=clock, ticks=512 * CLOCKS[clock] // rate)
 
 
-def extensions(channels, groups, fold):
+def extensions(rears, groups, fold, primary_mask=6):
     # Table 6-23. A second set contributes to both front channels and the
     # first set. Its target order follows the speaker bits.
     payload, stages = [], []
@@ -277,9 +282,9 @@ def extensions(channels, groups, fold):
             header += ''.join(bits((11, sum(MASKS[k] for k, _ in row))) for row in rows)
             header += ''.join(bits((7, c)) for row in rows for _, c in row)
             stages.append((scale, group, rows))
-        config, audio = coded([channels[c] for c in group])
+        config, audio = coded([rears[c - 2] for c in group])
         payload.append(set_header(header + config) + byte_pack(audio))
-    return xxch_frame(payload, 11, 6), stages
+    return xxch_frame(payload, 11, primary_mask), stages
 
 
 def inverse(samples, stages):
@@ -309,10 +314,10 @@ def snr(ref, actual):
     return 10 * np.log10(np.sum(ref**2, axis=0) / np.sum((ref - actual)**2, axis=0))
 
 
-def fixed(ffmpeg, data):
+def fixed(ffmpeg, data, count=2):
     raw = subprocess.check_output([ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-flags', '+bitexact',
                                    '-f', 'dts', '-i', 'pipe:0', '-f', 's32le', 'pipe:1'], input=data)
-    return np.frombuffer(raw, '<i4').reshape(-1, 2) / 256
+    return np.frombuffer(raw, '<i4').reshape(-1, count) / 256
 
 
 def decode(args, data, rate, roles, joint=None, skip=0):
@@ -378,7 +383,7 @@ def compare(args, front, rear, variant, rate, high, fixed_pcm, direct, embedded,
         if contrary is not None:
             core = core[:8] + bytes([core[8] | 0x40]) + core[9:]  # AMODE 2 to 3
         groups = groups_for(variant, channels, i)
-        xx, stages = extensions(channels, groups, i % 3 != 0)
+        xx, stages = extensions(channels[2:], groups, i % 3 != 0)
         hi = b''
         if high:
             wire = [0, 1] + [c for group in groups for c in group]

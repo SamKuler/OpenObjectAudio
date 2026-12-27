@@ -36,6 +36,27 @@ static void write_changes(struct core_decoder *base, struct core_decoder *hd, in
     fwrite(changes, sizeof(int), 2 * count, stdout);
 }
 
+// Restore each primary pair before synthesis, including its X96 layer.
+// Clearing the flags prevents a second transform on plain Core outputs.
+static int filter_pairs(struct core_decoder *hd, int flags) {
+    const int first = hd->audio_mode == 9;
+    const int blocks = hd->npcmblocks;
+    const int pairs = hd->audio_mode == 2 ? 1 : 2;
+    for (int i = 0; i < pairs; ++i) {
+        if (!(i ? hd->sumdiff_surround : hd->sumdiff_front)) continue;
+        const int ch = first + i * 2;
+        restore(hd->subband_samples[ch], hd->subband_samples[ch + 1], 32, blocks);
+        if (hd->ext_audio_mask & EXSS_X96)
+            restore(hd->x96_subband_samples[ch], hd->x96_subband_samples[ch + 1], 64, blocks);
+    }
+    hd->sumdiff_front = hd->sumdiff_surround = false;
+    if (core_filter(hd, flags)) return 13;
+    for (int spkr = 0; spkr < SPEAKER_COUNT; ++spkr)
+        if (hd->ch_mask & (1u << spkr))
+            fwrite(hd->output_samples[spkr], sizeof(int), hd->npcmsamples, stdout);
+    return 0;
+}
+
 // AMODE 9 with an embedded 7.1 -> 5.1 fold. dcadec skips both
 // sum/difference flags when XXCH is present. Keep its synthesis and
 // inverse downmix unchanged, including the LFE and both rear channels.
@@ -46,29 +67,46 @@ static int mix_reference(struct core_decoder *base, struct core_decoder *hd,
         core_parse_exss(hd, packet + offset, flags, hra->assets) ||
         !(hd->ext_audio_mask & EXSS_XXCH) || !hd->xxch_dmix_embedded)
         return 12;
-    const int blocks = hd->npcmblocks;
     const int full = hd->xxch_core_mask & ~SPEAKER_MASK_LFE1;
     const int targets = hd->xxch_dmix_mask[0];
     if (hd->xxch_dmix_mask[1] != targets || (targets != full && targets != hd->xxch_core_mask)) return 14;
     fwrite(&hd->xxch_dmix_scale_inv, sizeof(int), 1, stdout);
     fwrite(hd->xxch_dmix_coeff, sizeof(int), targets == full ? 10 : 12, stdout);
     write_changes(base, hd, 1, 4);
-    for (int ch = 1; ch <= 3; ch += 2) {
-        if (ch == 1 ? hd->sumdiff_front : hd->sumdiff_surround) {
-            restore(hd->subband_samples[ch], hd->subband_samples[ch + 1], 32, blocks);
-            if (hd->ext_audio_mask & EXSS_X96)
-                restore(hd->x96_subband_samples[ch], hd->x96_subband_samples[ch + 1], 64, blocks);
-        }
-    }
-    if (core_filter(hd, flags)) return 13;
-    for (int spkr = 0; spkr < SPEAKER_COUNT; ++spkr)
-        if (hd->ch_mask & (1u << spkr))
-            fwrite(hd->output_samples[spkr], sizeof(int), hd->npcmsamples, stdout);
-    return 0;
+    return filter_pairs(hd, flags);
 }
 
+// Decode an original Core independently of the later XXCH regrouping.
+// Report imported samples before X96 reuses the joint coding fields.
+static int coupled_reference(struct core_decoder *core, struct exss_parser *hra,
+                             uint8_t *packet, size_t bytes, int flags) {
+    if (core->audio_mode != 2 && core->audio_mode != 8 && core->audio_mode != 9) return 15;
+    const int first = core->audio_mode == 9;
+    int imported[2] = {0};
+    for (int left = first; left < core->nchannels; left += 2) {
+        const int right = left + 1;
+        if (!core->joint_intensity_index[right]) {
+            imported[left / 2] = -1;
+            continue;
+        }
+        if (core->joint_intensity_index[right] != left + 1) return 16;
+        for (int band = core->nsubbands[right]; band < core->nsubbands[left]; ++band)
+            for (int i = 0; i < core->npcmblocks; ++i)
+                imported[left / 2] += core->subband_samples[right][band][i] != 0;
+    }
+    fwrite(imported, sizeof(int), 2, stdout);
+    const size_t offset = (core->frame_size + 3) & ~3;
+    if (offset < bytes && (exss_parse(hra, packet + offset, bytes - offset) ||
+        core_parse_exss(core, packet + offset, flags, hra->assets) ||
+        core->x96_nchannels != core->nchannels)) return 17;
+    return filter_pairs(core, flags);
+}
+
+enum mode { CORE, HIGH, STEREO, MIX, COUPLED };
+
 static int compare(struct core_decoder *original, struct core_decoder *before,
-                   int flags, struct exss_parser *hra, bool stereo, bool mix) {
+                   int flags, struct exss_parser *hra, enum mode mode) {
+    const bool stereo = mode == STEREO;
     uint32_t size;
     while (fread(&size, sizeof(size), 1, stdin)) {
         _Alignas(16) uint8_t packet[16384 + DCADEC_BUFFER_PADDING] = {0};
@@ -76,9 +114,14 @@ static int compare(struct core_decoder *original, struct core_decoder *before,
         if (size > 16384 || fread(packet, 1, size, stdin) != size ||
             dcadec_frame_convert_bitstream(packet, &bytes, packet, size) < 0)
             return 1;
-        if (core_parse(original, packet, bytes, flags, NULL) || core_parse(before, packet, bytes, flags, NULL))
-            return 2;
-        if (mix) {
+        if (core_parse(before, packet, bytes, flags, NULL)) return 2;
+        if (mode == COUPLED) {
+            int result = coupled_reference(before, hra, packet, bytes, flags);
+            if (result) return result;
+            continue;
+        }
+        if (core_parse(original, packet, bytes, flags, NULL)) return 2;
+        if (mode == MIX) {
             int result = mix_reference(original, before, hra, packet, bytes, flags);
             if (result) return result;
             continue;
@@ -140,18 +183,20 @@ static int compare(struct core_decoder *original, struct core_decoder *before,
 }
 
 int main(int argc, char **argv) {
-    const bool high = argc == 2 && !strcmp(argv[1], "--hra");
-    const bool stereo = argc == 2 && !strcmp(argv[1], "--stereo-hd");
-    const bool mix = argc == 2 && !strcmp(argv[1], "--xxch-mix");
+    enum mode mode = CORE;
     int flags = DCADEC_FLAG_STRICT | DCADEC_FLAG_CORE_BIT_EXACT;
-    if (argc == 2 && !strcmp(argv[1], "--double-rate")) flags |= DCADEC_FLAG_CORE_SYNTH_X96;
-    else if (argc != 1 && !high && !stereo && !mix) return 7;
+    if (argc == 2 && !strcmp(argv[1], "--hra")) mode = HIGH;
+    else if (argc == 2 && !strcmp(argv[1], "--stereo-hd")) mode = STEREO;
+    else if (argc == 2 && !strcmp(argv[1], "--xxch-mix")) mode = MIX;
+    else if (argc == 2 && !strcmp(argv[1], "--coupled")) mode = COUPLED;
+    else if (argc == 2 && !strcmp(argv[1], "--double-rate")) flags |= DCADEC_FLAG_CORE_SYNTH_X96;
+    else if (argc != 1) return 7;
     struct core_decoder *original = ta_znew(NULL, struct core_decoder);
     struct core_decoder *before = ta_znew(NULL, struct core_decoder);
-    const bool extension = high || stereo || mix;
+    const bool extension = mode != CORE;
     struct exss_parser *hra = extension ? ta_znew(NULL, struct exss_parser) : NULL;
     int result = original && before && (!extension || hra)
-        ? compare(original, before, flags, hra, stereo, mix) : 8;
+        ? compare(original, before, flags, hra, mode) : 8;
     ta_free(hra);
     ta_free(before);
     ta_free(original);

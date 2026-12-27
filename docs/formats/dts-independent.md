@@ -430,6 +430,34 @@ rustc --edition=2024 -O tests/fixtures/dts_subband_reference.rs \
 python3 -B tests/dts_xxch_quantized.py "$OOA_BUILD/ooa_streams" "$work/dts_subband_reference" "$DTS_PDF"
 ```
 
+### 三对联合编码与九档采样率
+
+[逐声道对照](../../tests/dts_joint_pairs.py)使用上节的 OxideAV 制样器。九档 Core 采样率各取两种 FILTS 和 AMODE 2、8、9。每条流连续编码 18 个 512 帧窗口，允许从子带 15 起联合编码。四路和五路的码率在 8–12、16–24、32–48 kHz 分别取 96、192、384 kb/s，立体声取其一半。前置、环绕、后环绕三对信号分别从第 2、6、10 个窗口起改用低频单音，各持续七个窗口，序号从零算起。编码器按[实际编码的带宽选择 JOINX](https://github.com/OxideAV/oxideav-dts/blob/b37b11bde808704684e4740bc9269e772f6e40c2/src/encoder.rs#L1549-L1559)。
+
+**外部原件。** 54 条 Core 共 972 个 AU，使用 22,705 次 ADPCM 预测。FILTS 为 0 时，18 条四路或五路流均出现前置和环绕同时联合编码、仅前置、仅环绕、两对均独立四种状态。FILTS 为 1 时，两对始终联合编码。连同立体声原件，按 AU 和声道对累计，联合编码命中 1,350 次。[离线参考](../../tests/fixtures/dts_core_pairs.c)在 dcadec 0.2.0 解出联合信号后逐带计数，每次均有非零值，合计 136,172 个。全部原件的 1,824,768 个 PCM 声道样值与 dcadec 和 FFmpeg 9.1 定点输出逐位相同。
+
+**受控扩展。** 在四路和五路原件副本上按十六进制掩码 `00 20 30 10 30 00` 循环设置 SUMF 与 SUMS。参考在合成前按 [C.3.5](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208) 还原两对信号。ES 将独立立体声原件的第一路码字放入 XCh，按 Q15 系数 23170 从两个环绕声道扣除后中置。XXCH 将两路码字分置于两个单声道组，分别以 Lsr 或 Rsr 为第一组。第二组保留立体声原件的 JOINX 和增益。X96 用自写高带激励，按传输顺序拆成一至四组。各路参考在原始 Core 分组下分别解码，再按扬声器身份组合。
+
+| 受控输入 | 流数 | 逐位相同的声道样值 |
+| --- | ---: | ---: |
+| 四路、五路 Core | 36 | 1,492,992 |
+| 六路 ES | 18 | 995,328 |
+| 88.2、96 kHz 的 96/24 | 8 | 663,552 |
+| 32 带 HRA | 136 | 8,146,944 |
+| 64 带 HRA | 32 | 3,833,856 |
+
+四路和五路受控 Core 与原版 OxideAV 解码的逐声道信噪比至少为 92.77 dB，与原版 FFmpeg 定点输出有 926,499 个值不同。
+
+HRA 使用内嵌和外置 XXCH，11.025 kHz 仅用内嵌。3,024 个 AU 中有 2,520 个按 `--joint-coding dca` 跨组复制低带信号，其中 1,848 个同时有前置和环绕联合编码，588 个还同时开启 SUMF 与 SUMS。兼容入口 `dts` 预卷七个 AU 后又核对了 7,321,600 个后缀样值。
+
+**编码器边界。** [OxideAV](https://github.com/OxideAV/oxideav-dts/blob/b37b11bde808704684e4740bc9269e772f6e40c2/src/encoder.rs#L2024-L2025)、[FFmpeg](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/dcaenc.c#L1094-L1098)、[libdcaenc](https://gitlab.com/patrakov/dcaenc/-/blob/v3/dcaenc.c#L767-771)、[harlettizer](https://github.com/harletty/harlettizer/blob/950031efb9947a265a89a97a26a9d54f9e2d718e/crates/hz-dca/src/encoder.rs#L668-L669) 和 [Subwoofa](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/encoder/pack.rs#L105-L106) 的这些版本均将 SUMF、SUMS 写为零。此次观察到的编码器自主切换限于 Core 的 JOINX。和差标志与跨组映射由测试指定，厂商 HRA 编码器的选择仍待核对。
+
+复验沿用上节的制样器和[定点参考程序](#十种-amode独立低频与物理帧长)。
+
+```sh
+python3 -B tests/dts_joint_pairs.py "$OOA_BUILD/ooa_streams" "$work/dts_subband_reference" "$work/pairs" "$DTS_PDF"
+```
+
 ### 原生和差 Core 与 HRA、MA
 
 [独立对照程序](../../tests/dts_pairs_hd.py)使用 libdcaenc v3 编码 `stereo_noise(4096, 1409)` 的和、差，各乘二分之一。AMODE 2 和 3 的输出逐字节核对，两次编码仅模式位有别。另按 `3 2 2 3 3 2 2 3 3` 从两者选取完整 AU。码率为采样率的 24 倍，单位 bit/s。每条流的九个 AU 保留全部 Core 字节，最后一个窗口送入全零以排出滤波尾音。各时钟均验证两种 FILTS。ExSS 目录和扩展信号由测试程序写入。

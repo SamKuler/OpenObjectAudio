@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Offline OxideAV Core codec and bit ranges for dts_xxch_quantized.py.
+// Offline OxideAV Core codec and bit ranges for joint-coding comparisons.
 // Compile separately against oxideav-dts b37b11b (MIT).
 use oxideav_dts as dts;
 use std::io::{self, Read, Write};
@@ -138,7 +138,8 @@ fn main() {
             let bitrate = args[3].parse().unwrap();
             let filts = args[4].parse().unwrap();
             let joint = (args[5] != "off").then(|| args[5].parse().unwrap());
-            let mut cfg = dts::EncoderConfig::new(rate, 2)
+            let channels = args.get(7).map_or(2, |s| s.parse().unwrap());
+            let mut cfg = dts::EncoderConfig::new(rate, channels)
                 .unwrap()
                 .with_bit_rate(bitrate)
                 .unwrap()
@@ -148,18 +149,21 @@ fn main() {
                 cfg = cfg.with_huffman_scales(dts::HuffmanScales::WhenCheaper);
             }
             let mut codec = dts::CoreEncoder::new(cfg).unwrap();
-            let mut pcm = [Vec::new(), Vec::new()];
+            let mut pcm = vec![Vec::new(); channels];
             for (i, s) in bytes.chunks_exact(4).enumerate() {
-                pcm[i % 2].push(i32::from_le_bytes(s.try_into().unwrap()) as f64 / 2147483648.);
+                pcm[i % channels]
+                    .push(i32::from_le_bytes(s.try_into().unwrap()) as f64 / 2147483648.);
             }
-            let mut frames = codec.push(&[&pcm[0], &pcm[1]]).unwrap();
+            let inputs: Vec<_> = pcm.iter().map(Vec::as_slice).collect();
+            let mut frames = codec.push(&inputs).unwrap();
             frames.extend(codec.flush());
             for f in frames {
                 out.write_all(&f).unwrap();
             }
         }
         "decode" => {
-            let mut decoder = dts::CoreStreamDecoder::new(2);
+            let channels = args.get(2).map_or(2, |s| s.parse().unwrap());
+            let mut decoder = dts::CoreStreamDecoder::new(channels);
             for item in dts::iter_frames(&bytes) {
                 let f = item.unwrap();
                 let pcm = decoder.decode_frame(f.data, &f.header).unwrap();
