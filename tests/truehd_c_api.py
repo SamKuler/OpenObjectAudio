@@ -7,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 
+from truehd_eight import pack
 from truehd_fourth import THREE, audio_unit, evolution, fourth, minor, plain_block
 from truehd_probe import MIXED
 from truehd_matrix import rate_vector
 from truehd_native_rate import motion96, speaker96, speaker96_rows
 from truehd_render import points, timeline
-from truehd_render_clock import levels, stream as clock_stream
+from truehd_render_clock import levels, restated96, stream as clock_stream
 from truehd_render_isf import oamd
 
 
@@ -27,6 +28,21 @@ def history96():
         parts = lower + [plain_block(levels(au), size=80)]
         data += audio_unit(b'', parts, b'', origin + (au-1)*80, 1 if au == 220 else 0)
     return data
+
+
+def high_band96():
+    # One silent AU, then a 32 kHz cosine on the left. Every third sample
+    # is a peak, including the last valid sample of the shortened final AU.
+    data = bytearray(fourth(THREE, 0, rate=1, values=(0,)*3, steps=(14,)*3,
+                            extra=evolution(points('L', snap=True), 0)))
+    lower = [plain_block([0]*n, size=80) for n in (2, 6, 8)]
+    signal = [0] * 80
+    for start in range(0, 800, 80):
+        block = [(96, -48, -48)[i % 3] for i in range(start, start + 80)]
+        signal.extend(block)
+        raw = ''.join(f'{x+128:08b}' for value in block for x in (0, value, 0))
+        data += audio_unit(b'', lower + [pack('0' + raw + '1')], b'', start, int(start == 720))
+    return data, [(v/512,) + (0.,)*11 for v in signal[:-1]]
 
 
 def fixtures():
@@ -61,6 +77,9 @@ def fixtures():
     yield 'high.thd', rate_vector(2, 160)[0]
     yield 'history.thd', clock_stream(8840)
     yield 'history96.thd', history96()
+    yield 'external-pcm.thd', restated96('pcm')[0]
+    yield 'external-metadata.thd', restated96('metadata-48k')[0]
+    yield 'high-band96.thd', high_band96()[0]
     for rate, start in ((0, 5), (1, 11)):
         yield f'one{48 << rate}.thd', fourth(THREE, 0, rate=rate, time=start, pad=(40 << rate)-1,
                                             values=(0, 84, -44), steps=(14,)*3,
@@ -83,12 +102,59 @@ def check_speakers(raw, *, frames=353, au=40, first=55, second=87, steps=65):
             raise AssertionError(f'frame {i}: {row} != {expected}')
 
 
+def check_external(root):
+    """Convolve the authored 7.1.4 samples directly, including the final FIR tap."""
+    from fixtures.mix_resample import resample
+    from fixtures.mpegh_directions import n3d
+
+    directions = ((30, 0), (-30, 0), (0, 0), (0, -30), (90, 0), (-90, 0), (135, 0), (-135, 0),
+                  (45, 45), (-45, 45), (135, 45), (-135, 45))
+
+    def weights(azimuth, elevation, turn):
+        # Cartesian harmonics in head coordinates, converted from N3D to SN3D.
+        a, e = math.radians(azimuth - turn), math.radians(elevation)
+        basis = n3d(math.cos(a)*math.cos(e), math.sin(a)*math.cos(e), math.sin(e))
+        return [x / math.sqrt(2*math.isqrt(k) + 1) for k, x in enumerate(basis)]
+
+    def compare(name, bed, delay=255):
+        taps = 517
+        expected = [[0., 0.] for _ in range(len(bed) + delay + taps - 1)]
+        for t, row in enumerate(bed):
+            if t % 32 == 0:
+                # A 90-degree yaw in six 256-sample blocks, stepped every 32 frames.
+                angle = 90 * min(1., (t + 32) / 1536)
+                components = tuple(zip(*(weights(a, e, angle) for a, e in directions)))
+            for k, column in enumerate(components):
+                sample = sum(x*g for x, g in zip(row, column))
+                expected[delay + t + (43*k) % taps][0] += sample * (k+1) / 32
+                expected[delay + t + taps-1 - 31*k][1] -= sample * (k+1) / 64
+        raw = (root / (name + '.pcm')).read_bytes()
+        if len(raw) != 8 * len(expected):
+            raise AssertionError(f'{name}: expected {len(expected)} stereo frames')
+        error = max(abs(x - y) for pair, row in zip(struct.iter_unpack('=2f', raw), expected)
+                    for x, y in zip(pair, row))
+        print(f'{name}: {len(expected)} frames including delay and tail, max |difference| {error:.4g}')
+        if not error < 1e-6:
+            raise AssertionError(f'{name}: FIR mismatch {error}')
+
+    compare('external48', [(84/512, -44/512) + (0.,) * 10])
+    if (root / 'external48-auto.pcm').read_bytes() != (root / 'external48.pcm').read_bytes():
+        raise AssertionError('48 kHz source changed when enabling optional 96 kHz decimation')
+    compare('external-high-band96', high_band96()[1])
+    pcm = restated96('pcm')[1]
+    compare('external96', pcm)
+    compare('external96-meta', restated96('metadata-48k')[1])
+    compare('external-down', resample(pcm + [(0.,)*12], 96000, 48000), 295)
+
+
 def run(host, renderer=None, *, example=None):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         for name, data in fixtures():
             (root / name).write_bytes(data)
         subprocess.run([Path(host).resolve()], cwd=root, check=True)
+        if (root / 'external48.pcm').exists():
+            check_external(root)
         if example:
             # The installed sample must negotiate each rate extension independently.
             subprocess.run([example, root / 'fourth96.thd', 'signals'], check=True)

@@ -29,8 +29,8 @@ ooa_head_pose turn(std::int64_t sample, double yaw, double pitch) {
 struct Ears {
     std::vector<float> pcm;
     std::int64_t first{};
-    void add(const ooa_truehd_block& b, unsigned delay) {
-        require(b.channels == 2 && b.sample_rate == 48000 && b.delay_samples == delay);
+    void add(const ooa_truehd_block& b, unsigned rate, unsigned delay) {
+        require(b.channels == 2 && b.sample_rate == rate && b.delay_samples == delay);
         if (pcm.empty()) first = b.output_sample;
         require(b.output_sample == first + static_cast<std::int64_t>(pcm.size() / 2));
         for (unsigned i = 0; i < b.frames; ++i) pcm.insert(pcm.end(), {b.planes[0][i], b.planes[1][i]});
@@ -38,11 +38,10 @@ struct Ears {
 };
 
 // Index frames f carry the poses for the bed sample origin + f, where the
-// origin is the first AU's restart time at 48 kHz. A C reader on that clock
+// origin is the first AU's restart time at the FIR rate. A C reader on that clock
 // gives the reference; checkpoints every 1000 frames restore the rotations.
 int head_motion(std::uint32_t rate_flag = 0) {
     const auto data = file(rate_flag ? "history96.thd" : "history.thd");
-    const auto delay = rate_flag ? 295u : 255u;
     ooa_api_v1 api{};
     require(ooa_get_api(1, 106, sizeof(api), &api) == OOA_OK);
     ooa_truehd_config config{};
@@ -52,9 +51,30 @@ int head_motion(std::uint32_t rate_flag = 0) {
     config.binaural_filters = "oar-reverberant";
     config.required_flags = rate_flag;
     config.epoch = 4;
-    const auto keyframes = [](auto&& add, std::int64_t origin) {
+    unsigned rate = 48000, taps = 8192;
+#if OOA_ABI_MINOR >= 134
+    std::vector<float> left, right;
+    if (rate_flag == OOA_TRUEHD_EXTERNAL_FILTERS) {
+        rate = 96000;
+        taps = 773;
+        left.resize(16 * taps);
+        right.resize(16 * taps);
+        left[taps + 50] = right[3 * taps + 31] = 0.5f;
+        left[8 * taps - 1] = right[3 * taps - 1] = -0.25f;
+        config.binaural_filters = nullptr;
+        config.binaural_left_acn = left.data();
+        config.binaural_right_acn = right.data();
+        config.binaural_values_per_ear = 16 * taps;
+        config.binaural_sample_rate = rate;
+    }
+#endif
+    const auto frames = rate == 96000 ? 17679u : 8840u;
+    const auto ratio = (rate_flag ? 96000u : 48000u) / rate;
+    const auto delay = ratio == 2 ? 295u : 255u;
+    const auto keyframes = [&](auto&& add, std::int64_t origin) {
         // Yaw and pitch at 150 Hz keyframes, with the last pose beyond the stream.
-        for (int f = 0; f <= 9600; f += 320) add(turn(origin + f, 1.3 * std::sin(f * 3e-4), 0.4 * std::sin(f * 7e-4)));
+        for (unsigned f = 0; f <= 9600; f += 320)
+            add(turn(origin + f * (rate / 48000), 1.3 * std::sin(f * 3e-4), 0.4 * std::sin(f * 7e-4)));
     };
     const auto sequential = [&](ooa_truehd_config c, bool poses, std::int64_t origin) {
         ooa_truehd_reader* raw{};
@@ -72,13 +92,13 @@ int head_motion(std::uint32_t rate_flag = 0) {
             if (status == OOA_OK) {
 #if OOA_ABI_MINOR >= 114
                 if (rate_flag) {
-                    // Two source samples per output frame, except at the odd end.
-                    const auto offset = 2 * (b.output_sample - 65531 / 2);
+                    const auto offset = ratio * (b.output_sample - 65531 / ratio);
                     require(b.source_sample_rate == 96000 && b.source_sample == 65531 + offset);
                     require(b.source_frames == (offset == 17600 ? 79u : 80u));
+                    require(b.frames == (b.source_frames + ratio - 1) / ratio);
                 }
 #endif
-                out.add(b, delay);
+                out.add(b, rate, delay);
             }
         }
         for (ooa_status status; (status = api.truehd_finish(raw, &b)) != OOA_END;) {
@@ -86,13 +106,14 @@ int head_motion(std::uint32_t rate_flag = 0) {
 #if OOA_ABI_MINOR >= 114
             if (rate_flag) require(!b.source_sample_rate && !b.source_frames && !b.source_sample);
 #endif
-            out.add(b, delay);
+            require(b.frames == delay + taps - 1);
+            out.add(b, rate, delay);
         }
         return out;
     };
     const auto fixed = sequential(config, false, 0);
-    if (rate_flag) require(fixed.first == 65531 / 2);
-    require(fixed.pcm.size() == 2 * (8840 + delay + 8191));
+    if (rate_flag) require(fixed.first == 65531 / ratio);
+    require(fixed.pcm.size() == 2 * (frames + delay + taps - 1));
     config.required_flags |= OOA_TRUEHD_CLONE_HEAD_POSES;
     const auto expected = sequential(config, true, fixed.first);
     require(expected.pcm.size() == fixed.pcm.size() && expected.pcm != fixed.pcm);
@@ -101,16 +122,16 @@ int head_motion(std::uint32_t rate_flag = 0) {
         auto index = std::make_unique<ooa::TruehdSeekIndex>(c, 1000, limit);
         if (poses) keyframes([&](const ooa_head_pose& p) { index->add_head_pose(p); }, 0);
         Ears out;
-        const auto collect = [&](const ooa_truehd_block& b) { out.add(b, delay); };
+        const auto collect = [&](const ooa_truehd_block& b) { out.add(b, rate, delay); };
         // Byte by byte through the first AUs, which the index holds back
         // until its probe has the clock, then in 4 KiB chunks.
         std::size_t pos = 0;
         for (; pos < 3000; ++pos) index->append({data.data() + pos, 1}, collect);
         for (; pos < data.size(); pos += 4096)
             index->append(std::span(data).subspan(pos, std::min<std::size_t>(4096, data.size() - pos)), collect);
-        require(index->decoded_frames() == 8840 && index->frames() == 8840 - delay);
+        require(index->decoded_frames() == frames && index->frames() == frames - delay);
         index->finish(collect);
-        require(index->frames() == 8840 && index->sample_rate() == 48000);
+        require(index->frames() == frames && index->sample_rate() == rate);
         return std::pair{std::move(index), out};
     };
     const auto load = [&](std::uint64_t offset, std::span<std::uint8_t> dst) {
@@ -137,7 +158,8 @@ int head_motion(std::uint32_t rate_flag = 0) {
         // and past the last keyframe into the filter tail.
         std::uint64_t epoch = 40;
         for (const auto& [start, count] : std::initializer_list<std::pair<std::uint64_t, std::uint64_t>>{
-                 {8839, 1}, {4999, 700}, {1000, 1}, {319, 642}, {0, 8840}, {7999, 841}, {2560, 257}, {4999, 700}})
+                 {frames-1, 1}, {4999, 700}, {1000, 1}, {319, 642}, {0, frames}, {frames-841, 841},
+                 {2560, 257}, {4999, 700}})
             check(*index, expected, start, count, ++epoch);
         try {
             index->add_head_pose(turn(0, 0, 0));
@@ -165,7 +187,7 @@ int head_motion(std::uint32_t rate_flag = 0) {
         } catch (const std::logic_error&) {}
         std::uint64_t epoch = 70;
         for (const auto& [start, count] : std::initializer_list<std::pair<std::uint64_t, std::uint64_t>>{
-                 {0, 2000}, {4999, 700}, {1000, 1}, {7999, 841}, {319, 642}}) {
+                 {0, 2000}, {4999, 700}, {1000, 1}, {frames-841, 841}, {319, 642}}) {
             ooa::TruehdSeekIndex::Cursor cursor;
             auto at = start;
             ++epoch;
@@ -179,7 +201,7 @@ int head_motion(std::uint32_t rate_flag = 0) {
                 }, [] {});
             require(n == count && at == start + count);
         }
-        require(lazy.checkpoints() > 1 && lazy.frames() == 8840 && lazy.sample_rate() == 48000);
+        require(lazy.checkpoints() > 1 && lazy.frames() == frames && lazy.sample_rate() == rate);
         try {
             lazy.add_head_pose(turn(0, 0, 0));
             return 1;
@@ -223,7 +245,7 @@ int head_motion(std::uint32_t rate_flag = 0) {
         invalid.add_head_pose(turn(9, 0.2, 0));
         return 1;
     } catch (const std::invalid_argument&) {}
-    config.required_flags = 0;
+    config.required_flags = rate_flag;
     ooa::TruehdSeekIndex untracked(config, 1000, 4);
     try {
         untracked.add_head_pose(turn(0, 0, 0));
@@ -457,6 +479,13 @@ int main() try {
         query.required_flags |= OOA_TRUEHD_BINAURAL_96K;
         require(api.query_capability(&query, &info) == OOA_OK && info.supported);
         if (head_motion(OOA_TRUEHD_BINAURAL_96K)) return 1;
+    }
+#endif
+#if OOA_ABI_MINOR >= 134
+    if (api.abi_minor >= 134) {
+        query.required_flags = OOA_TRUEHD_EXTERNAL_FILTERS | OOA_TRUEHD_CLONE_HEAD_POSES;
+        require(api.query_capability(&query, &info) == OOA_OK && info.supported);
+        if (head_motion(OOA_TRUEHD_EXTERNAL_FILTERS)) return 1;
     }
 #endif
     return head_motion();

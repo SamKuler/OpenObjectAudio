@@ -617,6 +617,18 @@ def filter_set(sets, name: str) -> BinauralFilterSet:
     raise ValueError(f"binaural filters must be one of {', '.join(s.name for s in sets)}")
 
 
+def _set_external_filters(config, filters: tuple[Sequence[float], Sequence[float]]) -> None:
+    """Keep both ACN/SN3D arrays on the ctypes config until the native call copies them."""
+    left, right = filters
+    count = len(left)
+    if len(right) != count or count % 16 or not 16 <= count // 16 <= 2048:
+        raise ValueError("each ear requires 16 responses of the same length, 16 to 2048 taps")
+    ear = C.c_float * count
+    config.binaural_left_acn = ear(*left)
+    config.binaural_right_acn = ear(*right)
+    config.binaural_values_per_ear = count
+
+
 class Renderer:
     """A scene renderer (profile "scene", libear) or the native OAMD renderer
     (profile "oamd", optionally with a native_profile name) for one layout.

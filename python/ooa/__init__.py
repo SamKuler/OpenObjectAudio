@@ -129,6 +129,7 @@ OAR_EXTERNAL_FILTERS = 2
 OAR_EXTENDED_TARGETS = 1  # OOA_CAP_OAR_RENDER query only.
 ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
+TRUEHD_EXTERNAL_FILTERS = 256
 AC4_BIND_ZONES = 8192
 AC4_DIRECT_DUAL_LFE = 33554432
 AC4_WIDE_OBJECTS = 67108864
@@ -560,7 +561,9 @@ class Library:
     def open(self, path: str | os.PathLike, *, layout: str | Sequence[Speaker], stream: int | None = None,
              programme: int | None = None, index_path: str | os.PathLike | None = None,
              native_rates: bool = False, evolution_clock: str | None = None,
-             assume_au_offset: bool = False, segment: int | str | None = None) -> PcmCursor:
+             assume_au_offset: bool = False, segment: int | str | None = None,
+             external_filters: tuple[Sequence[float], Sequence[float]] | None = None,
+             binaural_sample_rate: int | None = None) -> PcmCursor:
         """Open a worker-serial PCM cursor for one programme and output layout.
         An ordered speaker sequence selects polar rendering (libooa_io ABI 1.3).
         For TrueHD, the default and programme=3 select the fourth presentation.
@@ -569,21 +572,28 @@ class Library:
         concatenate the audible ranges (file ABI 1.6). None keeps a continuous clock.
         native_rates=True enables TrueHD 96 kHz speaker output (file ABI 1.4, core
         ABI 1.111) or 96 kHz input for 48 kHz binaural output (file ABI 1.5, core
-        ABI 1.114). evolution_clock and assume_au_offset follow truehd_reader()."""
+        ABI 1.114). External binaural filters and their sample rate require file
+        ABI 1.7 and core ABI 1.134. A 96000 Hz bank takes 96 kHz input at its
+        original rate. Filter format, evolution_clock and assume_au_offset
+        follow truehd_reader()."""
         from .io import PcmCursor
         return PcmCursor(self._file_io, path, layout, stream, programme, index_path,
-                         native_rates, evolution_clock, assume_au_offset, segment)
+                         native_rates, evolution_clock, assume_au_offset, segment, external_filters,
+                         binaural_sample_rate)
 
     def render_file(self, src: str | os.PathLike, dst: str | os.PathLike, *, layout: str | Sequence[Speaker],
                     stream: int | None = None, programme: int | None = None, start_sample: int = 0,
                     frame_count: int | None = None, index_path: str | os.PathLike | None = None,
                     native_rates: bool = False, evolution_clock: str | None = None,
-                    assume_au_offset: bool = False, segment: int | str | None = None) -> RenderedFile:
+                    assume_au_offset: bool = False, segment: int | str | None = None,
+                    external_filters: tuple[Sequence[float], Sequence[float]] | None = None,
+                    binaural_sample_rate: int | None = None) -> RenderedFile:
         """Export a range of the output timeline to a new float32 WAVE file.
-        Programme selection, TrueHD timing, native rates, segment and index_path follow open().
+        Programme selection, timing, filter settings, segment and index_path follow open().
         start_sample and frame_count use the output sample rate."""
         return self._file_io.render_file(src, dst, layout, stream, programme, start_sample, frame_count, index_path,
-                                         native_rates, evolution_clock, assume_au_offset, segment)
+                                         native_rates, evolution_clock, assume_au_offset, segment, external_filters,
+                                         binaural_sample_rate)
 
     def ac4_mix(self, path: str | os.PathLike, *, stream: int | None = None,
                 presentation_index: int | None = None, presentation_id: int | None = None,
@@ -1217,6 +1227,11 @@ class Library:
         info = self._probe(FEATURES.index(feature), required_flags=flags)
         return bool(info.supported) if info is not None else None
 
+    def can_render_truehd_external_filters(self) -> bool:
+        """Use host-supplied TrueHD binaural filters at 48 or 96 kHz (ABI 1.134)."""
+        return self.abi >= (1, 134) and bool(self._capability(
+            FEATURES.index("truehd_binaural"), required_flags=TRUEHD_EXTERNAL_FILTERS).supported)
+
     def can_render_truehd_binaural_96k(self) -> bool:
         """Whether a 96 kHz fourth presentation can feed 48 kHz binaural output."""
         return bool(self._truehd_96k("truehd_binaural", TRUEHD_BINAURAL_96K))
@@ -1380,6 +1395,7 @@ class Library:
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
                 "truehd_speaker_rates": truehd_rates("truehd_render", TRUEHD_RENDER_96K),
+                "truehd_external_filters": self.can_render_truehd_external_filters(),
                 "truehd_binaural_input_rates": truehd_rates("truehd_binaural", TRUEHD_BINAURAL_96K),
                 "truehd_binaural_head_poses": self.can_clone_truehd_head_poses(),
                 "truehd_render_profile": truehd, "truehd_render_profiles": truehd_profiles, "features": features}
@@ -1397,7 +1413,9 @@ class Library:
                       epoch: int = 0, native_rates: bool = False, cloneable: bool = False,
                       native_profile: str | None = None, binaural_filters: str | None = None,
                       cold_start_first_target: bool = False, assume_au_offset: bool = False,
-                      evolution_clock: str | None = None, clone_head_poses: bool = False) -> "TruehdReader":
+                      evolution_clock: str | None = None, clone_head_poses: bool = False,
+                      external_filters: tuple[Sequence[float], Sequence[float]] | None = None,
+                      binaural_sample_rate: int | None = None) -> "TruehdReader":
         """Read raw TrueHD chunks or a media-segment feed into owned planar PCM blocks.
         Select two, six, eight, fourth or auto. A target layout selects fourth by default.
         A speaker sequence selects ooa-polar-v1 and requires ABI 1.107.
@@ -1405,6 +1423,8 @@ class Library:
         With native_rates=True, compatibility presentations accept their native rates.
         Fourth-presentation 96 kHz requires ABI 1.110 for source signals or ABI 1.111
         for speakers. ABI 1.114 also accepts a 96 kHz source for 48 kHz binaural output.
+        For external_filters, set binaural_sample_rate to 48000 or 96000 (ABI 1.134).
+        A 96 kHz bank takes a 96 kHz fourth presentation and retains its sample rate.
         At 96 kHz the bed uses the 48 kHz OAMD clock for updates and ramps.
         The default accepts a zero Evolution offset and no explicit duration.
         For a known source, set evolution_clock to "pcm" or "metadata-48k" to
@@ -1413,7 +1433,7 @@ class Library:
         from .truehd import TruehdReader
         return TruehdReader(self, presentation, layout, epoch, native_rates, cloneable,
                             native_profile, binaural_filters, cold_start_first_target, assume_au_offset,
-                            evolution_clock, clone_head_poses)
+                            evolution_clock, clone_head_poses, external_filters, binaural_sample_rate)
 
     def truehd_feed(self, init, *, track_id: int = 0, window: int = 4, max_attempts: int = 3,
                     max_segment_bytes: int = 16 << 20) -> "SegmentFeed":

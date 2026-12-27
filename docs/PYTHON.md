@@ -92,11 +92,12 @@ library.dts_branch("collection.dtshd", layout="5.1", profile="native_core_v1",
 | 参数 | 用法 |
 | --- | --- |
 | `presentation` | 兼容呈现用 `"two"`、`"six"`、`"eight"`。省略布局时默认 `"auto"`。四子流输入须明确选择呈现，原始第四呈现用 `"fourth"`。 |
-| `native_rates` | 默认 `False`，只接收 48 kHz。设为 `True` 时，兼容呈现接收 44.1、48、88.2、96、176.4、192 kHz。第四呈现的 96 kHz 输入按目标查询，源信号要求 ABI 1.110，扬声器要求 ABI 1.111，双耳要求 ABI 1.114。 |
-| `evolution_clock` | 默认 `None`。扬声器或双耳输出启用 `native_rates=True` 后，可按已知来源选择 `"pcm"` 或 `"metadata-48k"` 解释外层偏移和覆盖时长。 |
-| `layout` | 留空输出源信号。传入 `"5.1"`、`"7.1.4"` 等[原生布局](formats/truehd.md#第四呈现渲染)、自定义扬声器序列或 `"binaural"` 时默认选择第四呈现，需要对应的渲染后端。双耳输出固定为 48 kHz 立体声。 |
+| `native_rates` | 默认 `False`，双耳输入与滤波器同速，其他模式只接收 48 kHz。设为 `True` 时，兼容呈现接收 44.1、48、88.2、96、176.4、192 kHz。第四呈现的 96 kHz 输入按目标查询，源信号要求 ABI 1.110，扬声器要求 ABI 1.111，双耳要求 ABI 1.114。 |
+| `evolution_clock` | 默认 `None`。扬声器或双耳输出启用 `native_rates=True` 或指定 96 kHz 外部响应后，可按已知来源选择 `"pcm"` 或 `"metadata-48k"` 解释外层偏移和覆盖时长。 |
+| `layout` | 留空输出源信号。传入 `"5.1"`、`"7.1.4"` 等[原生布局](formats/truehd.md#第四呈现渲染)、自定义扬声器序列或 `"binaural"` 时默认选择第四呈现，需要对应的渲染后端。内置滤波器的双耳输出为 48 kHz 立体声。 |
 | `native_profile` | 选择原生算法，例如 `"ooa-room-v1"`。省略时使用库默认值。`cold_start_first_target` 与 `assume_au_offset` 沿用 [C 读取器](HOST_API.md#truehd-的-c-接口)的约定。 |
 | `binaural_filters`、`cloneable`、`clone_head_poses` | 双耳滤波器名称见 `library.binaural_filters()`。固定头位的快照用 `cloneable=True`。含头姿轨迹的快照用 `clone_head_poses=True`，已包含前者。 |
+| `external_filters`、`binaural_sample_rate` | 指定一对外部滤波器和采样率，与具名滤波器互斥。原生 96 kHz 输出保持 `native_rates=False`。 |
 | `epoch` | 初始时间线编号，默认 0。重置或进入下一个连续区间时递增。 |
 
 ```python
@@ -129,9 +130,11 @@ def read_fba(library, path, write_pcm, *, layout=None, native_rates=False):
 
 ABI 1.114 的 `TruehdBlock` 用 `source_sample_rate`、`source_frames` 和 `source_sample` 记录源 AU 的采样率、有效帧数和展开后的起始采样位置。三个字段在滤波尾音中均为 0，在旧库返回的块中均为 `None`。
 
-双耳读取器将 96 kHz 的 7.1.4 声床低通并降至 48 kHz，再送入耳机滤波器。首块 `output_sample` 为首个 `source_sample // 2`，后续按实际交付的 `frames` 累加。例如，源起点为 65,520，三个 AU 分别有 80、80、17 帧，则输出起点依次为 32,760、32,800、32,840，帧数为 40、40、9。96 kHz 输入的 `delay_samples` 为 295，48 kHz 输入为 255，单位均为 48 kHz 输出帧。
+启用 `native_rates=True` 后，双耳读取器将 96 kHz 的 7.1.4 声床低通并降至 48 kHz，再送入耳机滤波器。首块 `output_sample` 为首个 `source_sample // 2`，后续按实际交付的 `frames` 累加。例如，源起点为 65,520，三个 AU 分别有 80、80、17 帧，则输出起点依次为 32,760、32,800、32,840，帧数为 40、40、9。96 kHz 输入的 `delay_samples` 为 295，48 kHz 输入为 255，单位均为 48 kHz 输出帧。
 
-[预排头姿](HOST_API.md#truehd-预排头部运动)使用 `reader.add_head_pose(sample, pose)`。在解码相应音频之前按时间顺序提交单位四元数 `(w, x, y, z)`。位置使用 48 kHz 的节目时钟，即块的 `start_sample` 加块内偏移。以示例中的首个有效采样为起点，向后 10 毫秒对应位置 `32760 + 480`。调用 `reader.reset()` 会清空轨迹。`library.can_clone_truehd_head_poses()` 查询 ABI 1.106 起的轨迹快照能力。
+原生 96 kHz 双耳输出可通过 `library.can_render_truehd_external_filters()` 查询。核心 ABI 1.134 起，`library.truehd_reader(layout="binaural", external_filters=(left, right), binaural_sample_rate=96000)` 保留 96 kHz 输入时钟，延迟 255 个输出帧。`left` 和 `right` 各为按 ACN 顺序展开的 16 条 SN3D 响应，每条长度相同，范围为 16–2048 个抽头。设为 48000 时，默认只接收 48 kHz，另选 `native_rates=True` 可接收 96 kHz 并降到 48 kHz。`open` 和 `render_file` 另需[文件 ABI 1.7](FILE_IO.md#truehd-外部双耳滤波器)。
+
+[预排头姿](HOST_API.md#truehd-预排头部运动)使用 `reader.add_head_pose(sample, pose)`。在解码相应音频之前按时间顺序提交单位四元数 `(w, x, y, z)`。位置使用双耳输出时钟，即块的 `start_sample` 加块内偏移。从示例中的首个有效采样起算，10 毫秒后的位置在 48 kHz 下是 `32760 + 480`，在 96 kHz 下是 `65520 + 960`。调用 `reader.reset()` 会清空轨迹。`library.can_clone_truehd_head_poses()` 查询 ABI 1.106 起的轨迹快照能力。
 
 ## TrueHD 分段供给
 

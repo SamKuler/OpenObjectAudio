@@ -26,7 +26,7 @@ enum class HrtfError {
     unavailable,             // Built without the SOFA reader.
     invalid_file,            // The SOFA reader refused the file.
     unsupported_conventions, // Not SOFA SimpleFreeFieldHRIR with FIR data.
-    unsupported_sample_rate, // Anything but 48 kHz.
+    unsupported_sample_rate, // Measured responses for the fitter must be 48 kHz.
     unsupported_receivers,   // Not two cartesian ears, left and right.
     unsupported_orientation, // A listener view or up other than SOFA's x front, z up.
     unsupported_delay,       // Nonzero Data.Delay.
@@ -51,19 +51,22 @@ public:
     static constexpr std::uint32_t min_length = 16, max_length = 2048;
     static constexpr std::uint32_t min_measurements = 16, max_measurements = 16384;
     static constexpr std::uint32_t no_iamf_profile = std::numeric_limits<std::uint32_t>::max();
-    // Direct construction also accepts precomputed banks. The renderer
-    // checks the name, length and both component arrays before accepting one.
+    // Precomputed banks carry their native FIR clock. The renderer checks
+    // that the selected bank matches the input, including after a switch.
     ExternalBinauralFilters(std::string name, detail::ShFilterBank bank, HrtfProvenance provenance,
-                            std::uint32_t onset, double gain, std::uint32_t measurements);
+                            std::uint32_t onset, double gain, std::uint32_t measurements,
+                            std::uint32_t sample_rate = 48000);
     ExternalBinauralFilters(const ExternalBinauralFilters&) = delete;
     ExternalBinauralFilters& operator=(const ExternalBinauralFilters&) = delete;
 
     [[nodiscard]] bool valid() const noexcept;
+    [[nodiscard]] static bool valid_size(std::size_t length, std::size_t values) noexcept {
+        return length >= min_length && length <= max_length && values == detail::sh_components * length;
+    }
     // Shared by the scene renderer and IAMF's precomputed filter input.
     [[nodiscard]] static bool valid_bank(std::size_t length, std::span<const float> left,
                                          std::span<const float> right) noexcept {
-        if (length < min_length || length > max_length || left.size() != detail::sh_components * length ||
-            right.size() != left.size()) return false;
+        if (!valid_size(length, left.size()) || right.size() != left.size()) return false;
         const auto finite = [](float x) { return std::isfinite(x); };
         return std::ranges::all_of(left, finite) && std::ranges::all_of(right, finite);
     }

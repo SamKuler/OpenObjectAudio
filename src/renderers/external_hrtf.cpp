@@ -33,11 +33,11 @@ std::string describe(const HrtfProvenance& p, std::size_t measurements) {
 
 ExternalBinauralFilters::ExternalBinauralFilters(std::string name, detail::ShFilterBank bank,
                                                  HrtfProvenance provenance, std::uint32_t onset, double gain,
-                                                 std::uint32_t measurements)
+                                                 std::uint32_t measurements, std::uint32_t sample_rate)
     : name_(std::move(name)), description_(describe(provenance, measurements)),
       source_(provenance.organization.empty() ? provenance.database : provenance.organization),
       bank_(std::move(bank)), provenance_(std::move(provenance)), onset_(onset), measurements_(measurements),
-      gain_(gain), set_{name_, description_, source_, provenance_.sha256, fit_rate, bank_.length,
+      gain_(gain), set_{name_, description_, source_, provenance_.sha256, sample_rate, bank_.length,
                         detail::sh_order, no_iamf_profile} {}
 
 bool ExternalBinauralFilters::valid() const noexcept {

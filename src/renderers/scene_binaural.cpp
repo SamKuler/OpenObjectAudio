@@ -28,7 +28,7 @@ using Planes = std::vector<std::vector<float>>;
 
 // liboar's binaural renderer: the rate of its filters and the block lengths it
 // accepts.
-constexpr std::uint32_t binaural_rate = 48000, min_block = 32, max_block = 16384;
+constexpr std::uint32_t oar_rate = 48000, min_block = 32, max_block = 16384;
 constexpr std::size_t lfe_feed = 3, feeds = 16;
 constexpr std::uint32_t bed_id = 1, lfe_id = 2;
 
@@ -186,7 +186,8 @@ struct Instance {
             engine = std::make_unique<detail::ShBinauralEngine>(*bank, directions, block);
             return true;
         }
-        oar_config_t config{ck_oar_layout_binaural, block, binaural_rate};
+        quiet_backend_logs();
+        oar_config_t config{ck_oar_layout_binaural, block, oar_rate};
         oar = oar_create(&config);
         if (!oar) return false;
         oar_enable_limiter(oar, 0);
@@ -527,7 +528,7 @@ std::unique_ptr<SceneBinauralRenderer> SceneBinauralRenderer::clone(std::uint64_
     const auto& source = *backend_;
     if (!source.retain_bed_history || drained_ || broken_) return {};
     if (!source.head.empty() && !source.retain_head_poses) return {};
-    SceneBinauralConfig config{.block_samples = source.block, .epoch = new_epoch,
+    SceneBinauralConfig config{.sample_rate = filters().sample_rate, .block_samples = source.block, .epoch = new_epoch,
                                .options = options_.value_or(EarRendererOptions{}), .filters = std::string(filters().name),
                                .rendered_bed = !options_, .retain_bed_history = true,
                                .retain_head_poses = source.retain_head_poses, .external_filters = source.externals};
@@ -573,7 +574,8 @@ SpeakerLayout SceneBinauralRenderer::virtual_layout() {
 }
 
 SceneBinauralSetup SceneBinauralRenderer::create(const SceneBinauralConfig& config) {
-    if (config.sample_rate != binaural_rate) return {RenderError::invalid_sample_rate, {}};
+    if (config.sample_rate != oar_rate && !(config.rendered_bed && config.sample_rate == 96000))
+        return {RenderError::invalid_sample_rate, {}};
     if (config.block_samples < min_block || config.block_samples > max_block)
         return {RenderError::invalid_block_length, {}};
     for (std::size_t i = 0; i < config.external_filters.size(); ++i) {
@@ -586,6 +588,7 @@ SceneBinauralSetup SceneBinauralRenderer::create(const SceneBinauralConfig& conf
     }
     auto renderer = std::unique_ptr<SceneBinauralRenderer>(new SceneBinauralRenderer(config));
     if (!renderer->backend_->selected) return {RenderError::unknown_binaural_filters, {}};
+    if (renderer->filters().sample_rate != config.sample_rate) return {RenderError::invalid_sample_rate, {}};
     if (auto error = renderer->prepare_filters(); error != RenderError::none) return {error, {}};
     return {RenderError::none, std::move(renderer)};
 }
@@ -594,14 +597,13 @@ RenderError SceneBinauralRenderer::prepare_filters() {
     if (backend_->find(filters())) return RenderError::none;
     std::unique_ptr<EarRenderer> scene;
     if (options_) {
-        auto setup = EarRenderer::create(layout_, binaural_rate, epoch_, *options_);
+        auto setup = EarRenderer::create(layout_, oar_rate, epoch_, *options_);
         if (!setup.renderer) return setup.error;
         if (!setup.renderer->supports_objects()) return RenderError::unsupported_object_layout;
         scene = std::move(setup.renderer);
         scene_delay_ = scene->delay_samples();
         scene_tail_ = scene->tail_samples();
     }
-    quiet_backend_logs();
     return backend_->prepare(filters(), std::move(scene)) ? RenderError::none : RenderError::backend_failure;
 }
 
@@ -609,7 +611,7 @@ RenderError SceneBinauralRenderer::check_frame(const FrameInfo& info) const noex
     if (broken_) return RenderError::backend_failure;
     if (drained_) return RenderError::drained;
     if (info.epoch != epoch_) return RenderError::epoch_mismatch;
-    if (info.sample_rate != binaural_rate) return RenderError::sample_rate_mismatch;
+    if (info.sample_rate != filters().sample_rate) return RenderError::sample_rate_mismatch;
     if (rendered_ && info.start_sample != next_sample_) return RenderError::discontinuity;
     if (info.start_sample > std::numeric_limits<std::int64_t>::max() - info.sample_count - tail_samples())
         return RenderError::invalid_block_length;
@@ -714,6 +716,7 @@ const BinauralFilterSet& SceneBinauralRenderer::filters() const noexcept { retur
 RenderError SceneBinauralRenderer::select_filters(std::string_view name) {
     const auto* set = backend_->lookup(name);
     if (!set) return RenderError::unknown_binaural_filters;
+    if (set->sample_rate != filters().sample_rate) return RenderError::invalid_sample_rate;
     if (!rendered_ && set != backend_->selected) backend_->clear();
     backend_->selected = set;
     return RenderError::none;
@@ -749,7 +752,7 @@ RenderResult SceneBinauralRenderer::flush() {
         return {error, {}};
     broken_ = false;
     drain();
-    return {RenderError::none, RenderedAudio{{epoch_, binaural_rate, next_sample_, tail, {}}, {}, std::move(ears)}};
+    return {RenderError::none, RenderedAudio{{epoch_, filters().sample_rate, next_sample_, tail, {}}, {}, std::move(ears)}};
 }
 
 void SceneBinauralRenderer::reset(std::uint64_t new_epoch) noexcept {

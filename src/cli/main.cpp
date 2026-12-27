@@ -1224,6 +1224,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_fourth_rates", std::move(fourth_rates)},
                      {"truehd_speaker_rates", std::move(speaker_rates)},
                      {"truehd_binaural_input_rates", std::move(binaural_input_rates)},
+                     {"truehd_external_filters", api.abi_minor >= 134 &&
+                          supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_EXTERNAL_FILTERS)},
                      {"mpegh_fd_oam_reuse", api.abi_minor >= 112 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE)},
                      {"iamf_headphone_layers", api.abi_minor >= 130 &&

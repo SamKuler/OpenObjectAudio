@@ -33,7 +33,7 @@ static void negotiate(void) {
     CHECK(io.written_size == prefix && io.render_file);
     for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     const uint32_t v11 = offsetof(ooa_io_api_v1, ac4_mix);
-    // ABIs 1.2 through 1.6 share a table size. Older hosts negotiate
+    // ABIs 1.2 through 1.7 share a table size. Older hosts negotiate
     // their own minimum even when newer render flags are available.
     for (uint32_t minor = 2; minor <= OOA_IO_ABI_MINOR; ++minor) {
         CHECK(ooa_io_get_api(1, minor, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
@@ -310,6 +310,22 @@ static void legacy_info(const char* path) {
     io.close(cursor);
     cfg.struct_size = sizeof(cfg);
     CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+#endif
+#if OOA_IO_ABI_MINOR >= 7
+    // A 1.6 prefix ends before the bank. Extending the prefix without
+    // the opt-in flag must reject the now-visible filter settings.
+    cfg.struct_size = offsetof(ooa_io_config, binaural_left_acn);
+    cfg.truehd_segment_mode = cfg.truehd_segment = 0;
+    cfg.binaural_sample_rate = 96000;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_OK);
+    read_range(cursor, 0, 1536, 1);
+    io.close(cursor);
+    cfg.struct_size = sizeof(cfg);
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+    cfg.struct_size = offsetof(ooa_io_config, binaural_sample_rate);
+    cfg.layout = OOA_BINAURAL;
+    cfg.truehd_render_flags = OOA_TRUEHD_EXTERNAL_FILTERS;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_ABI_MISMATCH && !cursor);
 #endif
 }
 

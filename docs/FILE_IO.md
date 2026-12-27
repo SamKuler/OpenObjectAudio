@@ -1,11 +1,11 @@
 # 本地文件读取与导出
 
-`libooa_io` 提供文件接口 ABI 1.6。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
+`libooa_io` 提供文件接口 ABI 1.7。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
 
 | 输入 | 文件 | 渲染选择 |
 | --- | --- | --- |
 | E-AC-3/JOC | 裸流、MKV、MKA、MOV、普通及分片 MP4 | 可重建、绑定和渲染的节目，ID 0–7，默认 0 |
-| TrueHD | FBA 裸流（可带 16 字节时间戳）、MKV、MKA、MOV、普通及分片 MP4 | 第四呈现接受 48 和 96 kHz 输入，扬声器按源采样率输出，双耳输出 48 kHz，布局见[支持矩阵](SUPPORT.md)。其他呈现的信号解码见[底层接口](formats/truehd.md) |
+| TrueHD | FBA 裸流（可带 16 字节时间戳）、MKV、MKA、MOV、普通及分片 MP4 | 第四呈现接受 48 和 96 kHz 输入，扬声器按源采样率输出，双耳默认输出 48 kHz，外部滤波器可保持 96 kHz，布局见[支持矩阵](SUPPORT.md)。其他呈现的信号解码见[底层接口](formats/truehd.md) |
 
 CLI 和 `libooa_io` 共用原生 Matroska 与 MP4 索引。目录保留全局流号，未识别的编码名称留空。
 
@@ -36,7 +36,7 @@ print(result.path, result.frame_count)
 
 - `stream` 与 CLI 的 `--stream` 相同，视频也占编号。只有一条可用的未加密音轨时可省略。多条候选时，错误中列出可选流号。TrueHD 省略 `programme`，读取器报告 `audio.programme == 3`。
 - `probe(path)` 读取目录，未知值为 `None`。E-AC-3 指定 `stream` 或 `programme` 才探测首个完整访问单元。TrueHD 指定 `stream` 时 `programmes` 为空。目录采样率是容器声明值，输出以 `audio.sample_rate` 为准。后续帧仍需逐帧验证。
-- `layout` 使用[原生 JOC 布局](SUPPORT.md#扬声器布局)或 `binaural`。双耳输出为 48 kHz，需要对应的 `oamd_binaural` 或 `truehd_binaural` 能力。文件接口采用核心默认渲染规则，遇到缺失的对象绑定或无法处理的控制会报告错误。
+- `layout` 使用[原生 JOC 布局](SUPPORT.md#扬声器布局)或 `binaural`。双耳输出需要对应的 `oamd_binaural` 或 `truehd_binaural` 能力。文件接口采用核心默认渲染规则，遇到缺失的对象绑定或无法处理的控制会报告错误。
 - `read(n)` 返回 1 到 n 帧，允许短读。每个声道是一份 Python 持有的 `array('f')`，关闭后仍可使用。正常排空时返回 `None`，此时 `audio.frame_count` 为最终长度。此前长度可为 `None`。
 
 ## 自定义输出
@@ -45,7 +45,7 @@ print(result.path, result.frame_count)
 
 `open` 在返回前复制布局，重放、跨编辑跳转及解码器重建沿用该副本。TrueHD 文件索引记录码流位置，同一文件可在不同输出布局间复用。文件导出的浮点 WAV 按数组顺序交织，通道详情由 `ooa_io_info.speakers` 给出。
 
-`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2 至 1.6 的函数表大小相同，按库报告的次版本区分。
+`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2 至 1.7 的函数表大小相同，按库报告的次版本区分。
 
 ## JOC 电影时间线
 
@@ -57,14 +57,16 @@ CLI 的 `packet` 行保留容器时钟，单段编辑沿用剪辑起点偏移。
 
 ## TrueHD 时间线与索引
 
-默认仅接受 48 kHz 的第四呈现。使用 96 kHz 音源时，向 Python 的 `lib.open` 或 `lib.render_file` 传入 `native_rates=True`。若外层元数据带非零外偏或显式覆盖时长，还需按制作时钟选择 `evolution_clock="pcm"` 或 `"metadata-48k"`。单位约定和诊断见[核心接口](HOST_API.md#truehd-扬声器时钟)。
+默认读取 48 kHz 的第四呈现。使用 96 kHz 音源时，扬声器和 48 kHz 双耳输出向 Python 的 `lib.open` 或 `lib.render_file` 传入 `native_rates=True`。96 kHz 双耳输出使用同采样率的外部滤波器。若 96 kHz 码流的外层元数据带非零外偏或显式覆盖时长，还需按制作时钟选择 `evolution_clock="pcm"` 或 `"metadata-48k"`。单位约定和诊断见[核心接口](HOST_API.md#truehd-扬声器时钟)。
 
 | 输出 | 文件 ABI 最低版本 | 核心 ABI 最低版本 | `truehd_render_flags` 的采样率标志 |
 | --- | --- | --- | --- |
 | 扬声器，保持源采样率 | 1.4 | 1.111 | `OOA_TRUEHD_RENDER_96K` |
-| 双耳，48 kHz 立体声 | 1.5 | 1.114 | `OOA_TRUEHD_BINAURAL_96K` |
+| 内置双耳滤波器，48 或 96 kHz 输入，48 kHz 输出 | 1.5 | 1.114 | `OOA_TRUEHD_BINAURAL_96K` |
+| 外部双耳滤波器，输入和输出均与滤波器采样率一致 | 1.7 | 1.134 | `OOA_TRUEHD_EXTERNAL_FILTERS` |
+| 48 kHz 外部双耳滤波器，48 或 96 kHz 输入，48 kHz 输出 | 1.7 | 1.134 | `OOA_TRUEHD_EXTERNAL_FILTERS` 与 `OOA_TRUEHD_BINAURAL_96K` |
 
-双耳模式先将 96 kHz 的 7.1.4 声道床低通滤波并降至 48 kHz。文件游标补偿采样率转换的 40 帧前瞻及双耳滤波的 255 帧延迟。默认滤波器下，177 帧有效源信号对应 89 帧可听输出，末尾用排空块补齐。
+文件游标在输出时钟上补偿双耳处理的 255 帧延迟。96 kHz 输入转 48 kHz 输出时，先对 7.1.4 声道床低通滤波并抽取，另补偿 40 帧前瞻。177 帧有效源信号在 96 kHz 输出时保留 177 帧，在 48 kHz 输出时对应 89 帧，末尾从排空块补齐。
 
 ```python
 with lib.open("film.mkv", stream=2, layout="binaural", native_rates=True,
@@ -79,7 +81,15 @@ lib.render_file("film.mkv", "excerpt.wav", stream=2, layout="binaural",
                 index_path="film-2.idx")
 ```
 
-打开时可取得剪辑后的总帧数。双耳的 `frame_count`、`start_sample`、跳转和导出范围均按 48 kHz 输出计。96 kHz 音轨的剪辑规则如下。
+### TrueHD 外部双耳滤波器
+
+Python 的 `open` 和 `render_file` 接受 `layout="binaural"`、`external_filters=(left, right)` 和 `binaural_sample_rate=48000` 或 `96000`。每耳提供一组三阶 Ambisonics 滤波器，按 ACN 顺序连续排列 16 个 SN3D 分量的脉冲响应。每条响应含相同的 $L$ 个有限浮点数，$16 \le L \le 2048$，最早的抽头在前。96 kHz 滤波器要求 96 kHz 输入，保留 `native_rates=False`。48 kHz 滤波器默认要求 48 kHz 输入，加 `native_rates=True` 可同时接受 96 kHz。
+
+C 宿主协商文件 ABI 1.7 和核心 ABI 1.134，使用 `OOA_BINAURAL` 和表中的标志。将两个数组填入 `ooa_io_config.binaural_left_acn`、`binaural_right_acn`，并设置 `binaural_values_per_ear=16*L` 和 `binaural_sample_rate`。游标在 `open` 返回前复制系数，跨节目重建时沿用该副本。磁盘索引使用源时间线，可在同一音轨的两种输出采样率之间复用。
+
+### 双耳剪辑和导出
+
+打开时可取得剪辑后的总帧数。`frame_count`、`start_sample`、跳转和导出范围均按 `audio.sample_rate` 计。同采样率输出按源帧保留媒体和静音区间。96 kHz 降至 48 kHz 时按以下规则投影。
 
 - 媒体以第一个 AU 的首个样本为零点。先在源时钟上扣除终止填充、应用 Matroska 的 Block 裁剪或电影编辑，再将每段有效区间 $[a,b)$ 映射到 $[\lceil a/2\rceil,\lceil b/2\rceil)$。每次重复引用独立计算。区间 $[1,2)$ 在输出网格上为空。所有媒体和静音区间的投影均为空时，游标总长度为零，首次读取返回 `OOA_END`。
 - 空编辑使用累计电影时间。电影时钟为 $R$ 时，空白 $[u,v)$ 贡献 $\lceil 48000v/R\rceil-\lceil 48000u/R\rceil$ 帧静音。例如 $R=96000$ 时，$[7,10)$ 贡献一帧，$[15,16)$ 贡献零帧。
@@ -138,11 +148,11 @@ find_package(OpenObjectAudio CONFIG REQUIRED COMPONENTS io)
 target_link_libraries(player PRIVATE OOA::ooa OOA::ooa_io)
 ```
 
-包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 6, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 需要 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。
+包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 7, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 基础读取需要核心 ABI 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。
 
 文件 ABI 1.4 在 `ooa_io_config` 末尾增加 `truehd_render_flags` 和 `truehd_assume_au_offset`。后者取 0 或 1，沿用核心的缺省外偏策略。其他编码保留两个零值。文件 ABI 1.5 复用这两个字段，保持结构大小和偏移。
 
-启用 96 kHz 输入时，按[输出类型](#truehd-时间线与索引)请求对应最低 ABI，选择一个采样率标志。可以再加 `OOA_TRUEHD_EVOLUTION_PCM`、`OOA_TRUEHD_EVOLUTION_48K` 中的一个。双耳需指定 `layout = OOA_BINAURAL`。游标查询核心的 `OOA_CAP_TRUEHD_BINAURAL` 能力时，自动在这些标志上加 `OOA_TRUEHD_CLONEABLE`。文件库或核心版本过低返回 `OOA_ABI_MISMATCH`，缺少渲染能力返回 `OOA_UNSUPPORTED`，采样率标志与布局冲突返回 `OOA_INVALID_ARGUMENT`。
+启用 96 kHz 输入时，按[输出类型](#truehd-时间线与索引)请求对应最低 ABI 并组合采样率和滤波器标志。可以再加 `OOA_TRUEHD_EVOLUTION_PCM`、`OOA_TRUEHD_EVOLUTION_48K` 中的一个。双耳需指定 `layout = OOA_BINAURAL`。游标查询核心的 `OOA_CAP_TRUEHD_BINAURAL` 能力时，自动在这些标志上加 `OOA_TRUEHD_CLONEABLE`。文件库或核心版本过低返回 `OOA_ABI_MISMATCH`，缺少渲染能力返回 `OOA_UNSUPPORTED`，采样率标志与布局冲突返回 `OOA_INVALID_ARGUMENT`。
 
 索引保存编码位置与媒体时钟，48 kHz 每 AU 标称 40 帧，96 kHz 为 80 帧。扬声器、双耳和不同外层时钟可共用同一个版本 3 索引。游标从电影编辑列表恢复静音段的相位，磁盘上的媒体区间始终采用源采样率。即使命中 96 kHz 索引，打开时仍需启用对应的渲染能力。独立索引可在首个 AU 的渲染验证前写入。两个库均应保留到所有游标关闭。
 

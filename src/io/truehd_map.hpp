@@ -26,8 +26,12 @@ namespace ooa::io {
 // padding. Only the audible clock includes edits, repeats and empty edits.
 struct TruehdMap {
     static constexpr uint64_t silence = UINT64_MAX;
-    static constexpr bool supports(uint64_t rate, uint64_t frames_per_au, bool allow_96k) {
-        return (rate == 48000 && frames_per_au == 40) || (allow_96k && rate == 96000 && frames_per_au == 80);
+    static constexpr bool both_rates(const ooa_io_config& options) {
+        return options.truehd_render_flags & (OOA_TRUEHD_RENDER_96K | OOA_TRUEHD_BINAURAL_96K);
+    }
+    static constexpr bool supports(uint64_t rate, uint64_t frames_per_au, bool both, uint32_t filter_rate) {
+        if (!both && rate != (filter_rate ? filter_rate : 48000u)) return false;
+        return (rate == 48000 && frames_per_au == 40) || (rate == 96000 && frames_per_au == 80);
     }
     struct Run { uint64_t first, coded; };
     using Extent = cli::PacketSeekSource::Extent;
@@ -187,7 +191,7 @@ inline void take(TruehdMap& map, TruehdContainer& demux, uint64_t from, uint64_t
 
 // The caller can reuse a Matroska packet directory across independent programmes.
 inline TruehdMap scan(std::ifstream& input, TruehdContainer* demux, const ooa_api_v1& api,
-                      bool allow_96k, uint32_t presentation, bool* has_oamd = nullptr) {
+                      bool both_rates, uint32_t presentation, bool* has_oamd = nullptr, uint32_t filter_rate = 0) {
     TruehdMap map;
     if (demux) map.stream = demux->stream_index();
     TruehdProbe probe;
@@ -207,8 +211,9 @@ inline TruehdMap scan(std::ifstream& input, TruehdContainer* demux, const ooa_ap
                 if (presentation == OOA_TRUEHD_FOURTH && !format.masks[3])
                     fail(OOA_NOT_FOUND, "truehd_probe", "missing_fourth_presentation", restart);
                 if (presentation == OOA_TRUEHD_FOURTH &&
-                    !TruehdMap::supports(format.sample_rate, format.samples_per_unit, allow_96k))
-                    fail(OOA_UNSUPPORTED, "truehd_probe", allow_96k ? "requires_48_or_96khz" : "requires_48khz", restart);
+                    !TruehdMap::supports(format.sample_rate, format.samples_per_unit, both_rates, filter_rate))
+                    fail(OOA_UNSUPPORTED, "truehd_probe", both_rates ? "requires_48_or_96khz" :
+                         filter_rate == 96000 ? "requires_96khz" : "requires_48khz", restart);
                 map.rate = format.sample_rate;
                 map.au_frames = format.samples_per_unit;
             }
@@ -289,8 +294,8 @@ inline std::vector<TruehdMap> build_truehd_maps(const std::filesystem::path& pat
     do {
         bool has_oamd{};
         maps.push_back(truehd_map::scan(input, demux ? &*demux : nullptr, api,
-                                        options.truehd_render_flags != 0, OOA_TRUEHD_FOURTH,
-                                        options.truehd_segment_mode ? &has_oamd : nullptr));
+                                        TruehdMap::both_rates(options), OOA_TRUEHD_FOURTH,
+                                        options.truehd_segment_mode ? &has_oamd : nullptr, options.binaural_sample_rate));
         maps.back().missing_oamd = options.truehd_segment_mode && !has_oamd;
     } while (options.truehd_segment_mode == OOA_IO_TRUEHD_ALL_SEGMENTS && demux->next_segment());
     return maps;

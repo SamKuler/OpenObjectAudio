@@ -120,9 +120,24 @@ ooa_io_config validate(const ooa_io_config* config, ooa_io_info* info) {
             fail(OOA_INVALID_ARGUMENT, "configure", "invalid TrueHD segment selection");
     }
     const auto flags = options.truehd_render_flags;
-    const auto rate = options.layout == OOA_BINAURAL ? OOA_TRUEHD_BINAURAL_96K : OOA_TRUEHD_RENDER_96K;
-    if (options.truehd_assume_au_offset > 1 || (flags && !host::truehd_render_rate(flags, rate)))
+    // The cursor selects its own snapshot policy.
+    const bool valid_flags = options.layout == OOA_BINAURAL
+        ? !(flags & (OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES)) && host::truehd_binaural_flags(flags)
+        : !flags || host::truehd_speaker_rates(flags);
+    if (options.truehd_assume_au_offset > 1 || !valid_flags)
         fail(OOA_INVALID_ARGUMENT, "configure", "invalid TrueHD render rate, clock or offset policy");
+    if (config->struct_size >= OOA_END_FIELD(ooa_io_config, binaural_sample_rate)) {
+        options.binaural_left_acn = config->binaural_left_acn;
+        options.binaural_right_acn = config->binaural_right_acn;
+        options.binaural_values_per_ear = config->binaural_values_per_ear;
+        options.binaural_sample_rate = config->binaural_sample_rate;
+        if (!(flags & OOA_TRUEHD_EXTERNAL_FILTERS) && (options.binaural_left_acn || options.binaural_right_acn ||
+            options.binaural_values_per_ear || options.binaural_sample_rate))
+            fail(OOA_INVALID_ARGUMENT, "configure", "external filters require OOA_TRUEHD_EXTERNAL_FILTERS");
+    } else if ((flags & OOA_TRUEHD_EXTERNAL_FILTERS) ||
+               config->struct_size >= OOA_END_FIELD(ooa_io_config, binaural_left_acn)) {
+        fail(OOA_ABI_MISMATCH, "configure", "incomplete TrueHD binaural filter configuration");
+    }
     const auto count = options.speakers.count;
     if ((options.layout == OOA_LAYOUT_CUSTOM) != (count != 0) || count > std::size(ooa_io_info{}.speakers))
         fail(OOA_INVALID_ARGUMENT, "layout", "custom layouts require 1..64 speakers, named layouts take none");
@@ -183,7 +198,7 @@ struct ooa_pcm_cursor {
     ooa_api_v1 api;
     fs::path path;
     ooa::io::FileIdentity source_id = ooa::io::FileIdentity::read(path);
-    ooa_io_config config;
+    ooa_io_config joc_config{};
     std::vector<ooa_speaker> speakers;
     std::unique_ptr<ooa::io::Playback> playback;
     std::unique_ptr<ooa::io::TruehdPlayback> truehd;
@@ -196,12 +211,12 @@ struct ooa_pcm_cursor {
         return truehd ? truehd->take(limit, accept) : playback->take(limit, accept);
     }
 
-    ooa_pcm_cursor(ooa_io_core core, const char* source, ooa_io_config options,
+    ooa_pcm_cursor(ooa_io_core core, const char* source, ooa_io_config config,
                    cli::Outputs* batch = nullptr, uint64_t start = 0)
-        : api(ooa::io::bind_core(core)), path(ooa::io::local_path(source)), config(options),
-          speakers(ooa::io::copy_speakers(options.speakers)) {
+        : api(ooa::io::bind_core(core)), path(ooa::io::local_path(source)),
+          speakers(ooa::io::copy_speakers(config.speakers)) {
         using namespace ooa::io;
-        if (!speakers.empty()) config.speakers = {speakers.data(), options.speakers.count, sizeof(ooa_speaker)};
+        if (!speakers.empty()) config.speakers = {speakers.data(), config.speakers.count, sizeof(ooa_speaker)};
         auto input = open_directory(path);
         config.stream = select_audio(input, config.stream);
         if (is_truehd(input, config.stream)) {
@@ -210,6 +225,8 @@ struct ooa_pcm_cursor {
             if (!speakers.empty() && api.abi_minor < 107)
                 fail(OOA_ABI_MISMATCH, "layout", "custom TrueHD rendering requires core ABI 1.107");
             if (config.truehd_render_flags && config.layout == OOA_BINAURAL) {
+                if ((config.truehd_render_flags & OOA_TRUEHD_EXTERNAL_FILTERS) && api.abi_minor < 134)
+                    fail(OOA_ABI_MISMATCH, "configure", "external TrueHD filters require core ABI 1.134");
                 if (api.abi_minor < 114)
                     fail(OOA_ABI_MISMATCH, "configure", "96 kHz TrueHD binaural input requires core ABI 1.114");
                 require_feature(api, OOA_CAP_TRUEHD_BINAURAL, "TrueHD binaural mode unavailable", false,
@@ -222,14 +239,14 @@ struct ooa_pcm_cursor {
             }
             std::optional<uint32_t> movie;
             std::vector<TruehdMap::Gap> gaps;
-            const bool headphones = config.truehd_render_flags & OOA_TRUEHD_BINAURAL_96K;
-            if (input && (config.index_path || headphones)) {
+            const bool decimate = config.truehd_render_flags & OOA_TRUEHD_BINAURAL_96K;
+            if (input && (config.index_path || decimate)) {
                 const auto& file = input.file();
                 const auto track = std::ranges::find(file.tracks, config.stream, &ooa::container::AudioTrack::index);
                 if (track->status != ooa::container::Status::ok) throw ooa::container::ReadError(*track);
                 if (input.mov()) {
                     if (config.index_path) movie = cache::movie_index(*track);
-                    if (headphones) gaps = TruehdMap::movie_gaps(*track, file.movie_timescale);
+                    if (decimate) gaps = TruehdMap::movie_gaps(*track, file.movie_timescale);
                 }
             }
             input.reset();
@@ -251,6 +268,7 @@ struct ooa_pcm_cursor {
             require_feature(api, OOA_CAP_OAMD_BINAURAL, "OAMD headphone renderer unavailable");
         else
             require_feature(api, OOA_CAP_OAMD_RENDER, "OAMD renderer unavailable", !speakers.empty());
+        joc_config = config;
         playback = std::make_unique<Playback>(api, eac3_audio(std::move(input), config.stream), config);
         source_id.verify(path);
     }
@@ -328,10 +346,10 @@ ooa_status OOA_CALL seek(ooa_pcm_cursor* cursor, uint64_t sample, ooa_io_cancel 
         // JOC has no public decoder snapshot. Replay from the first AU to
         // reconstruct both predictor and filter history before swapping.
         auto input = open_directory(cursor->path);
-        const auto stream = select_audio(input, cursor->config.stream);
+        const auto stream = select_audio(input, cursor->joc_config.stream);
         if (is_truehd(input, stream)) fail(OOA_IO_ERROR, "source", "source file changed");
         auto candidate = std::make_unique<Playback>(cursor->api, eac3_audio(std::move(input), stream),
-                                                    cursor->config, cancel, user);
+                                                    cursor->joc_config, cancel, user);
         candidate->skip_to(sample, cancel, user);
         check_cancel(cancel, user);
         cursor->source_id.verify(cursor->path);
@@ -477,11 +495,9 @@ extern "C" OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint
     if (major != OOA_IO_ABI_MAJOR || minor > OOA_IO_ABI_MINOR) return OOA_ABI_MISMATCH;
     // An older caller can request its own minor with a larger buffer.
     // Write only complete ABI revisions, even for intermediate capacities.
-    constexpr uint32_t sizes[]{offsetof(ooa_io_api_v1, stats), offsetof(ooa_io_api_v1, ac4_mix),
-                               sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1),
-                               sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1), sizeof(ooa_io_api_v1)};
-    static_assert(std::size(sizes) == OOA_IO_ABI_MINOR + 1);
-    if (capacity < sizes[minor]) return OOA_BUFFER_TOO_SMALL;
+    // ABI 1.2 through 1.7 share one function table.
+    constexpr uint32_t sizes[]{offsetof(ooa_io_api_v1, stats), offsetof(ooa_io_api_v1, ac4_mix), sizeof(ooa_io_api_v1)};
+    if (capacity < sizes[std::min<size_t>(minor, std::size(sizes) - 1)]) return OOA_BUFFER_TOO_SMALL;
     const auto size = *std::prev(std::ranges::upper_bound(sizes, capacity));
     const ooa_io_api_v1 api{OOA_IO_ABI_MAJOR, OOA_IO_ABI_MINOR, size, inspect, open_cursor,
                              ooa::io::read, seek, close_cursor, render_file, stats,

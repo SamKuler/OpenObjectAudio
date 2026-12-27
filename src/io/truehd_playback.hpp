@@ -152,6 +152,7 @@ public:
 class TruehdPlayback {
     const ooa_api_v1& api_;
     ooa_truehd_config config_;
+    std::vector<float> left_filters_, right_filters_;
     ooa_io_info info_ = sized<ooa_io_info>();
     ooa_io_stats stats_ = sized<ooa_io_stats>();
     std::vector<TruehdMap> maps_;
@@ -167,6 +168,10 @@ class TruehdPlayback {
         config.presentation = OOA_TRUEHD_FOURTH;
         config.required_flags = options.truehd_render_flags;
         config.assume_au_offset = options.truehd_assume_au_offset;
+        config.binaural_left_acn = options.binaural_left_acn;
+        config.binaural_right_acn = options.binaural_right_acn;
+        config.binaural_values_per_ear = options.binaural_values_per_ear;
+        config.binaural_sample_rate = options.binaural_sample_rate;
         config.layout = options.layout;
         if (options.layout == OOA_LAYOUT_CUSTOM) {
             config.layout = OOA_TRUEHD_CUSTOM;
@@ -194,11 +199,20 @@ public:
                    uint64_t start)
         : api_(api), config_(settings(options)), source_(path) {
         TruehdSeekIndex index(api, config_);
+        // truehd_create has validated both banks. Later programmes and
+        // recovery after a failed read need a fresh index after open returns.
+        if (const auto count = config_.binaural_values_per_ear) {
+            left_filters_.assign(config_.binaural_left_acn, config_.binaural_left_acn + count);
+            right_filters_.assign(config_.binaural_right_acn, config_.binaural_right_acn + count);
+            config_.binaural_left_acn = left_filters_.data();
+            config_.binaural_right_acn = right_filters_.data();
+        }
         maps_ = cache::get(path, id, options, cache_path, movie, api, stats_, batch);
         for (auto& map : maps_) {
             // Each programme restarts its own decimator, even after an odd
             // number of valid source samples. Disk maps retain source rates.
-            if (options.layout == OOA_BINAURAL && map.rate == 96000) map.to_headphone_clock(gaps);
+            if ((options.truehd_render_flags & OOA_TRUEHD_BINAURAL_96K) && map.rate == 96000)
+                map.to_headphone_clock(gaps);
             map.first_frame = info_.frame_count;
             if (map.frames > uint64_t{INT64_MAX} - map.first_frame)
                 fail(OOA_CORRUPT, "index", "TrueHD playback clock overflow");

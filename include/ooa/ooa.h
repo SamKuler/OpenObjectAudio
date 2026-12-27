@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 133u
+#define OOA_ABI_MINOR 134u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1781,7 +1781,8 @@ typedef struct {
    OOA_TRUEHD_SIGNALS returns the selected presentation's PCM. Only the
    fourth presentation accepts a named native speaker layout, OOA_TRUEHD_CUSTOM
    or OOA_BINAURAL.
-   A null binaural_filters selects the default. create copies the name. */
+   A null binaural_filters selects the default unless external filters
+   are requested. create copies the name or both sets of coefficients. */
 typedef struct ooa_truehd_reader ooa_truehd_reader;
 enum { OOA_TRUEHD_TWO, OOA_TRUEHD_SIX, OOA_TRUEHD_EIGHT, OOA_TRUEHD_FOURTH, OOA_TRUEHD_AUTO };
 enum { OOA_TRUEHD_SIGNALS = 0, OOA_TRUEHD_CUSTOM = 16 };
@@ -1805,7 +1806,15 @@ enum { OOA_TRUEHD_SIGNALS = 0, OOA_TRUEHD_CUSTOM = 16 };
    rendered 7.1.4 bed is low-pass filtered and decimated before headphone
    processing. Delay includes 40 extra output frames. Pose times and
    output_sample use the 48 kHz clock starting at floor(first restart / 2).
-   Without a rate flag, rendered audio still requires a 48 kHz source.
+   ABI 1.134: OOA_TRUEHD_EXTERNAL_FILTERS on OOA_CAP_TRUEHD_BINAURAL
+   and truehd_create selects host-supplied third-order filters. Alone,
+   this requires a source at binaural_sample_rate (48000 or 96000 Hz).
+   A 96 kHz bank runs on the original 96 kHz clock, including head poses,
+   restart time, output timestamps and the 255-sample block delay.
+   Add OOA_TRUEHD_BINAURAL_96K only with a 48 kHz bank to accept 48 or
+   96 kHz sources and deliver 48 kHz as above. Both modes accepting
+   96 kHz sources allow one explicit Evolution clock.
+   Without a rate or external-filter flag rendering requires 48 kHz.
    Set OOA_TRUEHD_CLONEABLE on OOA_CAP_TRUEHD_BINAURAL and truehd_create
    to retain filter history for state recovery. Older libraries return
    OOA_UNSUPPORTED for these flags. ABI 1.106: OOA_TRUEHD_CLONE_HEAD_POSES
@@ -1814,7 +1823,7 @@ enum { OOA_TRUEHD_SIGNALS = 0, OOA_TRUEHD_CUSTOM = 16 };
 enum { OOA_TRUEHD_NATIVE_RATES = 1u, OOA_TRUEHD_CLONEABLE = 2u, OOA_TRUEHD_CLONE_HEAD_POSES = 4u,
        OOA_TRUEHD_FOURTH_96K = 8u, OOA_TRUEHD_RENDER_96K = 16u,
        OOA_TRUEHD_EVOLUTION_PCM = 32u, OOA_TRUEHD_EVOLUTION_48K = 64u,
-       OOA_TRUEHD_BINAURAL_96K = 128u };
+       OOA_TRUEHD_BINAURAL_96K = 128u, OOA_TRUEHD_EXTERNAL_FILTERS = 256u };
 enum { OOA_TRUEHD_MAX_AU_FRAMES = 160 };
 typedef struct {
     uint32_t struct_size, required_flags, presentation, layout;
@@ -1830,6 +1839,14 @@ typedef struct {
        OOA_NATIVE_RENDER_OOA_POLAR_V1. Supply 1..64 ooa_speaker entries in
        output plane order. create copies them. Leave empty for other layouts. */
     ooa_array speakers;
+    /* ABI 1.134. With OOA_TRUEHD_EXTERNAL_FILTERS use OOA_BINAURAL and
+       leave binaural_filters NULL. Each ear supplies 16 consecutive
+       ACN/SN3D impulse responses of equal length L (16..2048 finite
+       floats, earliest tap first). Set binaural_values_per_ear = 16*L
+       and binaural_sample_rate to the filter rate in Hz. The tail has
+       delay_samples + L - 1 output frames. Otherwise leave all four zero. */
+    const float *binaural_left_acn, *binaural_right_acn;
+    uint32_t binaural_values_per_ear, binaural_sample_rate;
 } ooa_truehd_config;
 /* All pointers borrow from the reader until its next push, finish, reset
    or destroy. Each plane contains frames contiguous floats. Unrendered
@@ -3380,7 +3397,8 @@ typedef struct {
     ooa_status(OOA_CALL* truehd_feed_info)(const ooa_truehd_feed*, ooa_truehd_feed_info*);
     /* ABI 1.106. Worker-serial. Adds a head pose to a TrueHD reader for
        OOA_BINAURAL, with the semantics of renderer_add_head_pose. sample is
-       on the 48 kHz bed clock at the headphone input. Schedule each pose
+       on the bed clock at the headphone input (48 kHz, or 96 kHz with
+       a 96 kHz external bank since ABI 1.134). Schedule each pose
        at its audible position without adding filter or resampler latency.
        Subtract delay_samples from output_sample to locate delivered audio.
        truehd_reset discards the poses and

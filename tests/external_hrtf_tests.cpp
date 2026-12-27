@@ -364,6 +364,25 @@ void configuration() {
     CHECK(r->select_filters("direct-copy") == RenderError::none && r->filters().name == "direct-copy");
     CHECK(r->tail_samples() == 255 + 255 && r->delay_samples() == 255);
     CHECK(r->select_filters("missing") == RenderError::unknown_binaural_filters && r->filters().name == "direct-copy");
+
+    // A 96 kHz rendered bed must keep its FIR clock through selection and drain.
+    detail::ShFilterBank high{16, std::vector<float>(16 * 16), std::vector<float>(16 * 16)};
+    high.left.front() = high.right.front() = 1;
+    const auto bank = std::make_shared<const ExternalBinauralFilters>(
+        "unit96", std::move(high), HrtfProvenance{}, 0, 1., 0, 96000);
+    SceneBinauralConfig config{.sample_rate = 96000, .filters = "unit96", .external_filters = {bank}};
+    CHECK(create(config) == RenderError::invalid_sample_rate);
+    config.rendered_bed = true;
+    auto bed = SceneBinauralRenderer::create(config).renderer;
+    CHECK(bed && bed->select_filters("oar-direct") == RenderError::invalid_sample_rate);
+    const SpeakerLayout layout{{SpeakerRole::centre, {}, 0}};
+    CHECK(bed->process_bed({{0, 48000, 0, 1, {}}, layout, {{1}}}).error == RenderError::sample_rate_mismatch);
+    CHECK(bed->process_bed({{0, 96000, 7, 1, {}}, layout, {{1}}}).audio);
+    const auto tail = bed->flush().audio;
+    CHECK(tail && tail->info.start_sample == 8 && tail->info.sample_rate == 96000);
+    CHECK(std::abs(tail->planes[0][254] - 1) < 1e-6);
+    config.filters = "oar-direct";
+    CHECK(create(config) == RenderError::invalid_sample_rate);
 }
 
 // Fibonacci directions with given responses.

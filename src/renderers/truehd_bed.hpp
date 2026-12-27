@@ -14,9 +14,9 @@
 #include <vector>
 
 namespace ooa::detail {
-// Preserve the 7.1.4 roles when handing a decoded 48 kHz AU to the headphone filters.
-inline RenderedAudio truehd_bed(const auto& block, const SpeakerLayout& layout) {
-    RenderedAudio bed{{block.epoch, 48000, static_cast<std::int64_t>(block.output_sample), block.frames, {}},
+// Equal-rate beds preserve the 7.1.4 roles and unwrapped restart clock.
+inline RenderedAudio truehd_bed(const auto& block, const SpeakerLayout& layout, std::uint32_t rate) {
+    RenderedAudio bed{{block.epoch, rate, static_cast<std::int64_t>(block.output_sample), block.frames, {}},
                       layout, {}};
     bed.planes.reserve(block.channels);
     for (unsigned i = 0; i < block.channels; ++i) {
@@ -32,11 +32,12 @@ inline RenderedAudio truehd_bed(const auto& block, const SpeakerLayout& layout) 
 class TruehdBinauralBed {
 public:
     RenderResult process(SceneBinauralRenderer& ears, const TruehdRenderResult& au, const SpeakerLayout& layout) {
-        return ears.process_bed(truehd_bed(au, layout));
+        return ears.process_bed(truehd_bed(au, layout, 48000));
     }
 
     RenderResult process(SceneBinauralRenderer& ears, const TruehdNativeRenderResult& au, const SpeakerLayout& layout) {
-        if (au.sample_rate == 48000) return ears.process_bed(truehd_bed(au, layout));
+        if (au.sample_rate == ears.filters().sample_rate)
+            return ears.process_bed(truehd_bed(au, layout, au.sample_rate));
 
         // All AUs before the terminator contain 80 samples. A final odd
         // sample still owns a 48 kHz instant relative to the stream start.

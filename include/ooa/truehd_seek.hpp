@@ -29,6 +29,9 @@ namespace ooa {
 // OOA_TRUEHD_BINAURAL_96K (ABI 1.114) accepts 48 or 96 kHz input. Its
 // poses, seeks and delays use 48 kHz output frames. Each non-tail block
 // also reports source_sample_rate, source_sample and source_frames.
+// OOA_TRUEHD_EXTERNAL_FILTERS (ABI 1.134) copies both banks at creation.
+// For a 96 kHz bank, use this flag without OOA_TRUEHD_BINAURAL_96K:
+// poses, seeks and delays then count native 96 kHz samples.
 // Include the selected Evolution clock in both the render capability
 // query and config.required_flags when the encoder's convention is known.
 class TruehdSeekIndex {

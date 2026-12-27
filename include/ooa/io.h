@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define OOA_IO_ABI_MAJOR 1u
-#define OOA_IO_ABI_MINOR 6u
+#define OOA_IO_ABI_MINOR 7u
 #define OOA_IO_AUTO_STREAM UINT32_MAX
 #define OOA_IO_ALL_FRAMES UINT64_MAX
 #define OOA_IO_CANCELLED (-1000)
@@ -97,6 +97,14 @@ typedef struct {
        programme has its own decoder, decimation phase and filter history.
        The programme field above continues to select the presentation. */
     uint32_t truehd_segment_mode, truehd_segment;
+    /* File ABI 1.7 and core ABI 1.134. Set OOA_TRUEHD_EXTERNAL_FILTERS
+       in truehd_render_flags for OOA_BINAURAL. Supply the two ACN/SN3D
+       arrays described by ooa_truehd_config. open copies them. The filter
+       rate selects the source and output rate (48000 or 96000 Hz).
+       With 48000, add OOA_TRUEHD_BINAURAL_96K to also accept 96 kHz
+       sources. Leave all four fields zero for other modes. */
+    const float *binaural_left_acn, *binaural_right_acn;
+    uint32_t binaural_values_per_ear, binaural_sample_rate;
 } ooa_io_config;
 
 typedef struct {

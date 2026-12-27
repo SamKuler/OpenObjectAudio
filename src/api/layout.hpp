@@ -428,7 +428,8 @@ OOA_LAYOUT(ooa_truehd_config,
     OOA_FIELD_END(epoch), OOA_FIELD_END(native_profile_known), OOA_FIELD_END(native_profile),
     OOA_FIELD_END(cold_start_first_target), OOA_FIELD_END(screen_known), OOA_FIELD_END(screen_bottom_left),
     OOA_FIELD_END(screen_width), OOA_FIELD_END(screen_height), OOA_FIELD_END(binaural_filters),
-    OOA_FIELD_END(assume_au_offset), OOA_FIELD_END(speakers))
+    OOA_FIELD_END(assume_au_offset), OOA_FIELD_END(speakers), OOA_FIELD_END(binaural_left_acn),
+    OOA_FIELD_END(binaural_right_acn), OOA_FIELD_END(binaural_values_per_ear), OOA_FIELD_END(binaural_sample_rate))
 OOA_LAYOUT(ooa_truehd_block,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(epoch),
     OOA_FIELD_END(source_byte_offset), OOA_FIELD_END(output_sample), OOA_FIELD_END(sample_rate),
@@ -686,7 +687,9 @@ constexpr bool truehd_speaker_rates(uint32_t flags) {
     return truehd_render_rate(flags, OOA_TRUEHD_RENDER_96K);
 }
 
-constexpr bool truehd_binaural_rates(uint32_t flags) {
-    return truehd_render_rate(flags, OOA_TRUEHD_BINAURAL_96K);
+constexpr bool truehd_binaural_flags(uint32_t flags) {
+    flags &= ~(OOA_TRUEHD_CLONEABLE | OOA_TRUEHD_CLONE_HEAD_POSES);
+    const auto rate = flags & (OOA_TRUEHD_BINAURAL_96K | OOA_TRUEHD_EXTERNAL_FILTERS);
+    return !flags || (rate && truehd_render_rate(flags, rate));
 }
 } // namespace host

@@ -157,6 +157,122 @@ class TruehdFileTests(unittest.TestCase):
                     self.assertEqual((wave.sample_rate, wave.channels, wave.frames), (48000, 2, 27))
                 self.assertEqual(wav_planes(dst), interval(expected, 37, 64))
 
+    def external_bank(self):
+        if lib.io_abi < (1, 7) or lib.abi < (1, 134) or not self.binaural:
+            self.skipTest("requires TrueHD external binaural file rendering")
+        # Include taps on both sides of a filter block boundary. The right
+        # impulse is a signed copy so the samples identify both ear banks.
+        left = [0.0] * (16 * 257)
+        left[0], left[256], left[-1] = 1, .125, -.25
+        return left, [-.25 * tap for tap in left]
+
+    def external_reference(self, raw, frames, delay, **options):
+        with lib.truehd_reader(**options) as reader:
+            linear = interval(concatenate(reader.decode([raw])), delay, delay + frames)
+        self.assertGreater(max(map(abs, linear[0])), 1e-4)
+        self.assertLess(max(abs(.25 * l + r) for l, r in zip(*linear)), 1e-6)
+        return linear
+
+    def test_external_filter_movie_clocks(self):
+        bank = self.external_bank()
+        raw, _ = covered_movie96("pcm")
+        _, movie = covered_movie96("pcm", repeat=True)
+        path = self.source("external.mp4", movie)
+        # The same indexed movie has odd media cuts, three empty edits
+        # and an AU with 17 valid samples. Only the 48 kHz bank decimates.
+        for rate, frames, delay, runs in ((96000, 3137, 255, COVERED_RUNS["5.1"]),
+                                          (48000, 1569, 295, COVERED_RUNS["binaural"])):
+            options = dict(layout="binaural", external_filters=bank, binaural_sample_rate=rate,
+                           native_rates=rate == 48000, evolution_clock="pcm")
+            expected = splice(self.external_reference(raw, frames, delay, **options), runs)
+            edge = runs[0] + runs[1][1] - runs[1][0]
+            with self.subTest(rate=rate), lib.open(path, index_path=self.index, **options) as audio:
+                self.assertEqual((audio.sample_rate, audio.stats.preroll_frames, audio.stats.index_reused),
+                                 (rate, delay, rate == 48000))
+                self.assertEqual([s.name for s in audio.speakers], ["left_ear", "right_ear"])
+                self.consume(audio, expected, size=103)
+                for pos in (edge - 3, 1, len(expected[0]) - 5):
+                    self.assertEqual(audio.seek(seconds=(pos + .5) / rate), pos)
+                    self.consume(audio, expected, pos, min(pos + 47, len(expected[0])), size=7)
+            out = self.work / f"external-{rate}.wav"
+            result = lib.render_file(path, out, index_path=self.index, start_sample=edge - 11,
+                                     frame_count=59, **options)
+            self.assertEqual((result.sample_rate, result.frame_count), (rate, 59))
+            with FloatWave(out) as wave:
+                self.assertEqual((wave.sample_rate, wave.channels, wave.frames), (rate, 2, 59))
+            self.assertEqual(wav_planes(out), interval(expected, edge - 11, edge + 48))
+
+    def test_external_filter_ownership_across_programmes(self):
+        bank = self.external_bank()
+        one = stream(24960)
+        _, two = segmented_track(self.units)
+        path = self.source("joined.mkv", matroska((0, one, 0), (700, two, 0)))
+        options = dict(layout="binaural", external_filters=bank, binaural_sample_rate=48000)
+        first = self.external_reference(one, 24960, 255, **options)
+        second = self.external_reference(two, 560, 255, **options)
+        expected = [a + b for a, b in zip(first, second)]
+        # Keep the exact ctypes arrays alive and poison the caller's memory
+        # after open. A new worker at the splice must use the cursor's copy.
+        from ooa import io
+        with patch.object(io, "_set_external_filters", wraps=io._set_external_filters) as bind, \
+                lib.open(path, segment="all", **options) as audio:
+            config = bind.call_args.args[0]
+            config.binaural_left_acn[0] = config.binaural_right_acn[0] = float("nan")
+            audio.seek(sample=24819)
+            self.consume(audio, expected, 24819, 24900)
+            self.assertGreater(audio.stats.checkpoints, 1)
+            audio.seek(sample=24013)
+            self.consume(audio, expected, 24013, 24090)
+            audio.seek(sample=24935)
+            self.consume(audio, expected, 24935, 25050)
+            before = audio.stats.read_bytes
+            polls = 0
+
+            def stop():
+                nonlocal polls
+                polls += 1
+                return polls == 5
+
+            with self.assertRaises(ooa.Error) as cancelled:
+                audio.seek(sample=1000, cancel=stop)
+            self.assertEqual(cancelled.exception.status, -1000)
+            self.assertGreater(audio.stats.read_bytes, before)
+            self.consume(audio, expected, 25050)
+            audio.seek(sample=24955)
+            self.consume(audio, expected, 24955, 24980, size=3)
+
+    def test_external_filter_requires_rate_and_abi(self):
+        bank = self.external_bank()
+        extra = evolution(points("L", "R", lfe=True, snap=True), 0)
+        _, raw, _, _ = next(fourth_96k_cases(extra=extra))
+        high = self.source("high.thd", raw)
+        out = self.work / "external.wav"
+        for path, rate, wrong, frames in ((self.raw, 48000, 96000, 353), (high, 96000, 48000, 223)):
+            options = dict(layout="binaural", external_filters=bank, binaural_sample_rate=wrong,
+                           index_path=self.work / f"{rate}.idx")
+            with self.assertRaises(ooa.Error) as mismatch:
+                lib.render_file(path, out, **options)
+            self.assertEqual(mismatch.exception.status_name, "unsupported")
+            self.assertFalse(out.exists())
+            self.assertFalse(options["index_path"].exists())
+            # The 96 kHz source is shorter than the filter delay. All its
+            # valid samples come from the drain block on the native clock.
+            valid = dict(layout="binaural", external_filters=bank, binaural_sample_rate=rate)
+            linear = self.external_reference(path.read_bytes(), frames, 255, **valid)
+            with lib.open(path, index_path=options["index_path"], **valid) as audio:
+                self.assertEqual(audio.sample_rate, rate)
+                self.consume(audio, linear)
+            with self.assertRaises(ooa.Error) as mismatch:
+                lib.open(path, **options)
+            self.assertEqual(mismatch.exception.status_name, "unsupported")
+        for field, version in (("abi", (1, 6)), ("core_abi", (1, 133))):
+            with patch.object(lib._file_io, field, version):
+                with self.assertRaises(ooa.Error) as refusal:
+                    lib.render_file(self.raw, out, layout="binaural", external_filters=bank,
+                                    binaural_sample_rate=48000)
+                self.assertEqual(refusal.exception.status, -10)
+                self.assertFalse(out.exists())
+
     def test_matroska_programme_selection_and_index(self):
         data, other = segmented_track(self.units)
         path = self.source("joined.mka", data)

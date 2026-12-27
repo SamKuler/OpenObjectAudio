@@ -16,7 +16,7 @@ from typing import Callable, Sequence
 from . import (END, F64, I32, OK, OUT_HEADER, P, STATUS_NAMES, TRUEHD_BINAURAL_96K, U32, U64, Array,
                ClosedError, Error, Speaker, SpeakerStruct, sized, speaker, unsigned)
 from ._pcm import copy_pcm
-from .render import AudioBuffer, LAYOUT_CUSTOM, LAYOUTS, _set_custom_layout
+from .render import AudioBuffer, LAYOUT_CUSTOM, LAYOUTS, _set_custom_layout, _set_external_filters
 from .truehd import _render_flags
 
 
@@ -122,7 +122,9 @@ class _Config(C.Structure):
     _fields_ = [("struct_size", U32), ("stream", U32), ("programme", U32), ("layout", U32),
                 ("index_path", C.c_char_p), ("speakers", Array),
                 ("truehd_render_flags", U32), ("truehd_assume_au_offset", U32),
-                ("truehd_segment_mode", U32), ("truehd_segment", U32)]
+                ("truehd_segment_mode", U32), ("truehd_segment", U32),
+                ("binaural_left_acn", C.POINTER(C.c_float)), ("binaural_right_acn", C.POINTER(C.c_float)),
+                ("binaural_values_per_ear", U32), ("binaural_sample_rate", U32)]
 
 
 class _Info(C.Structure):
@@ -291,13 +293,19 @@ class _FileIO:
             raise Error("ooa_io_get_api", -10)
         self.abi = (api.abi_major, api.abi_minor)
 
-    def _require_minor(self, feature: str, minor: int) -> None:
+    def _require_minor(self, feature: str, minor: int, *, core_minor: int | None = None) -> None:
         if self.abi < (1, minor):
             raise Error(feature, -10, {"stage": "ooa_io_get_api",
                                        "message": f"{feature} requires libooa_io ABI 1.{minor}"})
+        if core_minor is not None and self.core_abi < (1, core_minor):
+            raise Error(feature, -10, {"stage": "ooa_get_api",
+                                       "message": f"{feature} requires libooa ABI 1.{core_minor}"})
 
-    def _config(self, layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset, segment):
+    def _config(self, layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset, segment,
+                external_filters=None, binaural_sample_rate=None):
         config = sized(_Config)
+        if self.abi < (1, 7):
+            config.struct_size = _Config.binaural_left_acn.offset
         if segment is not None:
             self._require_minor("TrueHD Matroska segments", 6)
             if isinstance(segment, str):
@@ -309,13 +317,15 @@ class _FileIO:
                 config.truehd_segment = unsigned("segment", segment, 32)
         elif self.abi < (1, 6):
             config.struct_size = _Config.truehd_segment_mode.offset
-        config.truehd_render_flags = _render_flags(layout, _flag("native_rates", native_rates), evolution_clock)
+        config.truehd_render_flags = _render_flags(layout, _flag("native_rates", native_rates), evolution_clock,
+                                                   external_filters, binaural_sample_rate)
         config.truehd_assume_au_offset = _flag("assume_au_offset", assume_au_offset)
-        if config.truehd_render_flags & TRUEHD_BINAURAL_96K:
-            feature = "96 kHz TrueHD binaural input"
-            self._require_minor(feature, 5)
-            if self.core_abi < (1, 114):
-                raise Error(feature, -10, {"stage": "ooa_get_api", "message": f"{feature} requires libooa ABI 1.114"})
+        if external_filters is not None:
+            self._require_minor("TrueHD external binaural filters", 7, core_minor=134)
+            _set_external_filters(config, external_filters)
+            config.binaural_sample_rate = binaural_sample_rate
+        elif config.truehd_render_flags & TRUEHD_BINAURAL_96K:
+            self._require_minor("96 kHz TrueHD binaural input", 5, core_minor=114)
         elif config.truehd_render_flags or config.truehd_assume_au_offset:
             self._require_minor("TrueHD file options", 4)
         elif self.abi < (1, 4):
@@ -371,8 +381,10 @@ class _FileIO:
         return FileInfo(tuple(streams), tuple(programmes))
 
     def render_file(self, src, dst, layout, stream, programme, start_sample, frame_count, index_path,
-                    native_rates, evolution_clock, assume_au_offset, segment=None) -> RenderedFile:
-        config = self._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset, segment)
+                    native_rates, evolution_clock, assume_au_offset, segment=None,
+                    external_filters=None, binaural_sample_rate=None) -> RenderedFile:
+        config = self._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset,
+                              segment, external_filters, binaural_sample_rate)
         info, error = sized(_Info), sized(_Error)
         output = _path(dst)
         first = unsigned("start_sample", start_sample, 64)
@@ -493,9 +505,12 @@ class PcmCursor:
     def __init__(self, io: _FileIO, path, layout: str | Sequence[Speaker], stream: int | None, programme: int | None,
                  index_path: str | os.PathLike | None = None, native_rates: bool = False,
                  evolution_clock: str | None = None, assume_au_offset: bool = False,
-                 segment: int | str | None = None):
+                 segment: int | str | None = None,
+                 external_filters: tuple[Sequence[float], Sequence[float]] | None = None,
+                 binaural_sample_rate: int | None = None):
         self._io, self._handle, self._lock = io, P(), Lock()
-        config = io._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset, segment)
+        config = io._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset,
+                            segment, external_filters, binaural_sample_rate)
         info, error = sized(_Info), sized(_Error)
         status = io.api.open(io.core.ooa_get_api, _path(path), C.byref(config), C.byref(self._handle),
                              C.byref(info), C.byref(error))

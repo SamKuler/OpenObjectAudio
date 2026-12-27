@@ -843,6 +843,7 @@ typedef struct {
     float* pcm; /* Interleaved ears, including the delay and the filter tail. */
     size_t frames;
     int64_t first;
+    uint32_t rate, latency, tail;
 } ears;
 
 static uint8_t* load_all(const char* name, size_t* size) {
@@ -857,9 +858,18 @@ static uint8_t* load_all(const char* name, size_t* size) {
 }
 
 static void append_ears(ears* out, const ooa_truehd_block* b) {
-    CHECK(b->channels == 2 && b->delay_samples == delay);
-    if (!out->frames) out->first = b->output_sample;
+    if (!out->frames) {
+        out->first = b->output_sample;
+        out->rate = b->sample_rate;
+        out->latency = b->delay_samples;
+    }
+    CHECK(b->channels == 2 && b->sample_rate == out->rate && b->delay_samples == out->latency);
     CHECK(b->output_sample == out->first + (int64_t)out->frames);
+    CHECK(!out->tail);
+    if (b->filter_tail) {
+        out->tail = b->frames;
+        source_clock(b, 0, 0, 0);
+    }
     out->pcm = realloc(out->pcm, (out->frames + b->frames) * 2 * sizeof(float));
     CHECK(out->pcm);
     for (uint32_t i = 0; i < b->frames; ++i)
@@ -910,6 +920,7 @@ static void headphone_motion(void) {
     ooa_truehd_reader* fixed = create(c, OOA_OK);
     const ears reference = drive(fixed, data, size, 0, NULL, NULL);
     api.truehd_destroy(fixed);
+    CHECK(reference.rate == 48000 && reference.latency == delay);
     const int64_t origin = reference.first;
 
     /* Keyframes every 1001 samples on the bed clock, turning up to 80 degrees. */
@@ -999,6 +1010,125 @@ static void headphone_motion(void) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 134
+static void external_render(const char* path, const char* output, uint32_t rate, uint32_t flags,
+                            uint32_t source_rate, int64_t source_first, uint32_t source_length) {
+    const unsigned ratio = source_rate / rate;
+    const int64_t first = source_first / ratio;
+    const unsigned length = (source_length + ratio - 1) / ratio;
+    // Separate ACN taps on both sides of the 256 and 512 sample boundaries.
+    enum { taps = 517, count = 16 * taps };
+    float left[count] = {0}, right[count] = {0};
+    for (int k = 0; k < 16; ++k) {
+        left[k*taps + (43*k)%taps] = (k+1) / 32.f;
+        right[k*taps + taps-1 - 31*k] = -(k+1) / 64.f;
+    }
+    ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_BINAURAL);
+    c.required_flags = OOA_TRUEHD_EXTERNAL_FILTERS | flags;
+    c.binaural_left_acn = left;
+    c.binaural_right_acn = right;
+    c.binaural_values_per_ear = count;
+    c.binaural_sample_rate = rate;
+    ooa_truehd_reader* reader = create(c, OOA_OK);
+    // Force the renderer to build a fresh convolution plan after the
+    // caller has reused its storage. A retained pointer loses the response.
+    memset(left, 0, sizeof(left));
+    memset(right, 0, sizeof(right));
+    CHECK(api.truehd_reset(reader, 17) == OOA_OK);
+    const ooa_head_pose start = yaw(first, 0), end = yaw(first + 1536, acos(0.));
+    CHECK(api.truehd_add_head_pose(reader, &start) == OOA_OK);
+    CHECK(api.truehd_add_head_pose(reader, &end) == OOA_OK);
+    size_t size;
+    uint8_t* data = load_all(path, &size);
+    const ears rendered = drive(reader, data, size, 0, NULL, NULL);
+    const unsigned latency = delay + (ratio == 2 ? 40 : 0);
+    CHECK(rendered.first == first && rendered.rate == rate && rendered.latency == latency);
+    CHECK(rendered.tail == latency + taps - 1 && rendered.frames == length + rendered.tail);
+    save(output, rendered.pcm, 2 * rendered.frames);
+    free(rendered.pcm);
+    free(data);
+    api.truehd_destroy(reader);
+}
+
+static void external_filters(unsigned available) {
+    const uint32_t ext = OOA_TRUEHD_EXTERNAL_FILTERS, down = OOA_TRUEHD_BINAURAL_96K;
+    const uint32_t pcm = OOA_TRUEHD_EVOLUTION_PCM, metadata = OOA_TRUEHD_EVOLUTION_48K;
+    ooa_capability_query q = INIT(ooa_capability_query);
+    ooa_capability_info info = INIT(ooa_capability_info);
+    ooa_truehd_config c = config(OOA_TRUEHD_FOURTH, OOA_BINAURAL);
+    q.feature = OOA_CAP_TRUEHD_BINAURAL;
+    q.required_flags = c.required_flags = ext;
+    float bank[16 * 16] = {1};
+    c.binaural_left_acn = c.binaural_right_acn = bank;
+    c.binaural_values_per_ear = 16 * 16;
+    c.binaural_sample_rate = 96000;
+    if (api.abi_minor < 134) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(supported(q.feature, ext) == available);
+    CHECK(supported(q.feature, ext | pcm | OOA_TRUEHD_CLONE_HEAD_POSES) == available);
+    CHECK(supported(q.feature, ext | down | metadata | OOA_TRUEHD_CLONEABLE) == available);
+    q.required_flags = ext | pcm | metadata;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    q.feature = OOA_CAP_TRUEHD_RENDER;
+    q.required_flags = ext;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!available) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_truehd_config bad = c;
+    bad.struct_size = offsetof(ooa_truehd_config, binaural_sample_rate) + 3;
+    create(bad, OOA_ABI_MISMATCH);
+    bad = c;
+    bad.layout = OOA_7_1_4;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad = c;
+    bad.binaural_filters = "oar-direct";
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad = c;
+    bad.binaural_right_acn = NULL;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad = c;
+    bad.binaural_sample_rate = 44100;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad = c;
+    bad.required_flags = 0;
+    create(bad, OOA_INVALID_ARGUMENT);
+    // The same backing storage under the previous ABI ends at speakers.
+    bad.struct_size = offsetof(ooa_truehd_config, binaural_left_acn);
+    api.truehd_destroy(create(bad, OOA_OK));
+    bad = c;
+    bad.required_flags |= down;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad = c;
+    bad.required_flags |= pcm | metadata;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad = c;
+    bad.binaural_values_per_ear++;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad.binaural_values_per_ear = UINT32_MAX;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bank[255] = NAN;
+    create(c, OOA_INVALID_ARGUMENT);
+    bank[255] = 0;
+    reject_clock(c, "one48.thd", 0, OOA_STAGE_OAR_RENDER);
+    reject_clock(c, "offset96.thd", 0, OOA_STAGE_CARRIER);
+    c.binaural_sample_rate = 48000;
+    reject_clock(c, "one96.thd", 0, OOA_STAGE_OAR_RENDER);
+    c.required_flags |= pcm;
+    create(c, OOA_INVALID_ARGUMENT);
+    external_render("one48.thd", "external48.pcm", 48000, 0, 48000, 5, 1);
+    external_render("one48.thd", "external48-auto.pcm", 48000, down, 48000, 5, 1);
+    external_render("high-band96.thd", "external-high-band96.pcm", 96000, 0, 96000, 0, 879);
+    external_render("external-pcm.thd", "external96.pcm", 96000, pcm, 96000, 65521, 1903);
+    external_render("external-metadata.thd", "external96-meta.pcm", 96000, metadata, 96000, 65521, 1903);
+    external_render("external-pcm.thd", "external-down.pcm", 48000, pcm | down, 96000, 65521, 1903);
+}
+#endif
+
 int main(void) {
     CHECK(ooa_get_api(1, 7, sizeof(api), &api) == OOA_OK && api.written_size >= sizeof(api));
     CHECK(api.truehd_create && api.truehd_destroy && api.truehd_push && api.truehd_finish &&
@@ -1016,6 +1146,9 @@ int main(void) {
 #endif
 #if OOA_ABI_MINOR >= 114
     binaural_rates(ears);
+#endif
+#if OOA_ABI_MINOR >= 134
+    external_filters(ears);
 #endif
     CHECK(!isf || render);
     CHECK(ears == (render && supported(OOA_CAP_SCENE_BINAURAL, 0)));

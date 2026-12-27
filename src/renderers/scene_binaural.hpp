@@ -15,8 +15,8 @@
 namespace ooa {
 
 struct SceneBinauralConfig {
-    // liboar's binaural filters are sampled at 48 kHz; other rates return
-    // invalid_sample_rate.
+    // liboar and scene frames use 48 kHz. A rendered bed may also use a
+    // precomputed 96 kHz filter bank on a matching 96 kHz clock.
     std::uint32_t sample_rate{48000};
     // liboar filters blocks of this many samples, 32 to 16384; other lengths
     // return invalid_block_length. Frames may have any length: the renderer

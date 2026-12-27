@@ -120,6 +120,8 @@ class CommandLine(unittest.TestCase):
         self.assertIs(caps["features"]["ac4_main_groups"],
                       caps["abi_minor"] >= 133 and caps["features"]["ac4_ajoc_main"])
         self.assertEqual("ac4_main_groups" in caps["unrecognized_features"], caps["abi_minor"] < 133)
+        self.assertIs(caps["truehd_external_filters"],
+                      caps["abi_minor"] >= 134 and caps["features"]["truehd_binaural"])
         self.assertIs(caps["mpegh_fd_mae_hoa"], caps["abi_minor"] >= 133 and caps["features"]["mpegh_fd_hoa"])
         self.assertIs(caps["features"]["ac4_ajoc_main"],
                       caps["abi_minor"] >= 132 and caps["features"]["ac4_ajoc_substreams"])

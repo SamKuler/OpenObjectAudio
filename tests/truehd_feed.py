@@ -330,6 +330,89 @@ class Host(unittest.TestCase):
                                      [(start, 65520, 32760), (start + 40, 65600, 32800),
                                       (start + 80, 65680, 32840)] * 2)
 
+    def test_binaural_external_options(self):
+        if not hasattr(ooa, "TRUEHD_EXTERNAL_FILTERS"):
+            self.skipTest("installed Python package predates external TrueHD filters")
+        left, right = [0.] * 256, [0.] * 256
+        options = dict(layout="binaural", external_filters=(left, right), binaural_sample_rate=48000)
+        for override in (dict(external_filters=None), dict(binaural_sample_rate=None),
+                         dict(binaural_sample_rate=44100), dict(layout="2.0"), dict(binaural_filters="oar-direct"),
+                         dict(binaural_sample_rate=96000, native_rates=True), dict(evolution_clock="pcm")):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                library.truehd_reader(**(options | override))
+        binaural = library.capabilities()["truehd_binaural"]
+        if not binaural or library.abi < (1, 134):
+            with self.assertRaises(ooa.CapabilityError) as unavailable:
+                library.truehd_reader(**options)
+            if binaural:
+                self.assertEqual(unavailable.exception.feature, "truehd_external_filters")
+                self.assertFalse(unavailable.exception.recognized)
+            return
+        with self.assertRaises(ValueError):
+            library.truehd_reader(**(options | dict(external_filters=(left, right[:-1]))))
+        right[-1] = float("inf")
+        with self.assertRaises(ooa.Error) as invalid:
+            library.truehd_reader(**options)
+        self.assertEqual(invalid.exception.status_name, "invalid_argument")
+
+    def test_binaural_external_pcm(self):
+        if not hasattr(ooa, "TRUEHD_EXTERNAL_FILTERS") or not library.can_render_truehd_external_filters():
+            self.skipTest("requires external TrueHD filters")
+        from fixtures.mix_resample import resample
+        from truehd_fourth import THREE, evolution, fourth
+        from truehd_render import points
+
+        # Front left is at +30 degrees. ACN 0 carries the source and ACN 1
+        # carries half of it. Invert and delay the latter to the final tap.
+        taps, start = 19, 65521
+        for source, output, native, clock in ((48000, 48000, False, None), (48000, 48000, True, None),
+                                              (96000, 48000, True, "pcm"), (96000, 96000, False, "pcm"),
+                                              (96000, 96000, False, "metadata-48k")):
+            rate = source // 48000 - 1
+            raw = fourth(THREE, 0, time=start, rate=rate, pad=5, values=(0, 64, 0), steps=(14,) * 3,
+                         extra=evolution(points("L", snap=True), 7))
+            frames = (40 << rate) - 5
+            offset = 14 if clock == "metadata-48k" else 7
+            signal = [0.] * offset + [0.125] * (frames - offset)
+            delay, first = 255, start
+            if source != output:
+                signal = [v for v, in resample([(x,) for x in signal] + [(0.,)], source, output)]
+                delay, first = 295, start // 2
+            expected = ([0.] * delay + signal + [0.] * (taps - 1),
+                        [0.] * (delay + taps - 1) + [-0.5 * v for v in signal])
+            left, right = [0.] * (16 * taps), [0.] * (16 * taps)
+            left[0], right[2 * taps - 1] = 1., -1.
+            init = initialization(mp4(([raw], 48000, None, 0), rate=source))
+            with self.subTest(source=source, output=output, native=native, clock=clock), \
+                    library.truehd_feed(init) as feed, library.truehd_reader(
+                        layout="binaural", native_rates=native, evolution_clock=clock,
+                        external_filters=(left, right), binaural_sample_rate=output, cloneable=True) as reader:
+                left.clear()
+                right.clear()
+                decoded = reader.decode([raw[:1], raw[1:]])
+                block = next(decoded)
+                with reader.clone(5) as branch:
+                    copy, = branch.decode([])
+                tail, = decoded
+                self.assertEqual(copy.planes, tail.planes)
+                self.assertEqual((block.source_sample_rate, block.source_sample, block.source_frames),
+                                 (source, start, frames))
+                self.assertEqual((block.sample_rate, block.output_sample, block.frames, block.delay_samples),
+                                 (output, first, len(signal), delay))
+                self.assertTrue(tail.filter_tail)
+                self.assertEqual((block.channels, tail.channels), (2, 2))
+                self.assertEqual((tail.sample_rate, tail.output_sample, tail.frames),
+                                 (output, first + len(signal), delay + taps - 1))
+                pcm = concatenate((block, tail))
+                for actual, reference in zip(pcm, expected):
+                    self.assertLess(max(abs(a - b) for a, b in zip(actual, reference)), 2e-7)
+                reader.reset()
+                feed.schedule(1)
+                feed.finish()
+                feed.deliver(feed.next_request().ticket, fragment(1, (1, 0, [raw])))
+                played, = reader.play_feed(feed)
+                self.assertEqual(played.planes, tuple(p[delay:delay + len(signal)] for p in pcm))
+
     def test_binaural_96k_head_pose_clone(self):
         if library.abi < (1, 114) or not library.can_render_truehd_binaural_96k():
             self.skipTest("requires TrueHD 96 kHz binaural input")

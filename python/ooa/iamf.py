@@ -17,7 +17,7 @@ from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, S
                IAMF_HEADPHONE_LAYERS, OAR_EXTERNAL_FILTERS, CapabilityError, ClosedError, DiagnosticStruct,
                Error, SpeakerStruct, Speaker,
                signed, sized, speaker, unsigned)
-from .render import RenderedBlock, add_head_pose, render_call
+from .render import RenderedBlock, _set_external_filters, add_head_pose, render_call
 from .scene import NativeFrame, SceneFrame
 
 ELEMENT_TYPES = ["channel", "scene", "object"]
@@ -460,15 +460,8 @@ class OarRenderer:
                 raise ValueError("external_filters requires binaural output without a named filter set")
             if not library.can_render_oar_external_filters():
                 raise CapabilityError("oar_external_filters", recognized=library.abi >= (1, 131))
-            left, right = external_filters
-            count = len(left)
-            if len(right) != count or count % 16 or not 16 <= count // 16 <= 2048:
-                raise ValueError("each ear requires 16 responses of the same length, 16 to 2048 taps")
-            ear = C.c_float * count
             config.required_flags = OAR_EXTERNAL_FILTERS
-            config.binaural_left_acn = ear(*left)
-            config.binaural_right_acn = ear(*right)
-            config.binaural_values_per_ear = count
+            _set_external_filters(config, external_filters)
         elif binaural_filters is not None:
             from .render import filter_set
             if target != "binaural":

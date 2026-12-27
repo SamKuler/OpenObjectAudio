@@ -132,7 +132,7 @@ inline std::optional<std::vector<TruehdMap>> load(const fs::path& path, const Fi
         m.stream = options.stream;
         if (options.truehd_segment_mode) m.missing_oamd = word() != 0;
         const auto rate = word(), au = word();
-        if (!TruehdMap::supports(rate, au, options.truehd_render_flags != 0) ||
+        if (!TruehdMap::supports(rate, au, TruehdMap::both_rates(options), options.binaural_sample_rate) ||
             (n && rate != maps.front().rate)) return {};
         m.rate = static_cast<uint32_t>(rate);
         m.au_frames = static_cast<uint32_t>(au);

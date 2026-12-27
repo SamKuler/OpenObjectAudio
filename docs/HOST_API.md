@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.3.0，开发函数表 ABI 1.133。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.3.0，开发函数表 ABI 1.134。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 [文件接口](FILE_IO.md)支持 E-AC-3/JOC 与 TrueHD 的裸流、Matroska、普通及分片 MP4。独立组件 `libooa_io` 提供音轨选择、PCM 读取、精确定位、TrueHD 索引复用和 WAV 导出。文件 ABI 1.2 增加 [AC-4、DTS ExSS 混音和 DTS-HD 分支播放](FILE_IO.md#文件混音与分支播放)。
 
@@ -1078,6 +1078,7 @@ ABI 1.7 通过 `required_flags` 协商可选行为，保持原有结构大小和
 | `OOA_CAP_TRUEHD_DECODE` | `OOA_TRUEHD_FOURTH_96K`（ABI 1.110） | 仅用于 `OOA_TRUEHD_FOURTH` 和 `OOA_TRUEHD_SIGNALS`，每个 AU 在 48 kHz 下至多 40 帧，在 96 kHz 下至多 80 帧。与上一行的兼容声道标志互斥。 |
 | `OOA_CAP_TRUEHD_RENDER` | `OOA_TRUEHD_RENDER_96K`（ABI 1.111） | 第四呈现扬声器输出，含自定义极坐标阵列。最高 96 kHz，每个 AU 至多 80 帧。外层时钟选项见[扬声器时钟](#truehd-扬声器时钟)。 |
 | `OOA_CAP_TRUEHD_BINAURAL` | `OOA_TRUEHD_BINAURAL_96K`（ABI 1.114） | 第四呈现 48 或 96 kHz 输入，固定 48 kHz 双耳输出。见[双耳时钟](#truehd-双耳时钟)。 |
+| `OOA_CAP_TRUEHD_BINAURAL` | `OOA_TRUEHD_EXTERNAL_FILTERS`（ABI 1.134） | [外部 ACN/SN3D 响应](formats/truehd.md#外部双耳滤波器)，保留 48 或 96 kHz 输入时钟。48 kHz 滤波器可另选 96→48 kHz。 |
 | `OOA_CAP_TRUEHD_BINAURAL` | `OOA_TRUEHD_CLONEABLE` | 为双耳读取器保存分块相位、滤波历史与待输出样本，允许 `truehd_clone`。默认双耳读取器节省这部分内存，复制请求返回 `OOA_UNSUPPORTED`。源列与扬声器可直接复制。 |
 | `OOA_CAP_TRUEHD_BINAURAL` | `OOA_TRUEHD_CLONE_HEAD_POSES`（ABI 1.106） | 含上一行的历史，另外保存各块的有效转动和待生效姿态，带姿态的读取器也能复制。见 [TrueHD 预排头部运动](#truehd-预排头部运动)。 |
 
@@ -1111,9 +1112,13 @@ ABI 1.7 通过 `required_flags` 协商可选行为，保持原有结构大小和
 
 核心 ABI 1.114 在 `ooa_truehd_block` 尾部追加 `source_sample_rate`、`source_frames` 和 `source_sample`，分别给出原始 AU 的采样率、有效帧数和展开后的起点。排空块的这三个字段均为零。读取 `planes` 时始终使用 `frames` 和 `sample_rate`。
 
-对 `OOA_CAP_TRUEHD_BINAURAL` 查询和 `truehd_create` 使用相同的 `OOA_TRUEHD_BINAURAL_96K` 标志。按需追加[外层时钟](#truehd-扬声器时钟)和快照标志。96 kHz 输入先按源时钟渲染至 7.1.4，再低通抽取至 48 kHz。首个 `output_sample` 等于首个 `source_sample` 除以二再向下取整。后续按交付的输出帧数递增。
+目标输出为 48 kHz 且需要接收 96 kHz 时，对 `OOA_CAP_TRUEHD_BINAURAL` 查询和 `truehd_create` 使用相同的 `OOA_TRUEHD_BINAURAL_96K` 标志。按需追加[外层时钟](#truehd-扬声器时钟)和快照标志。96 kHz 输入先按源时钟渲染至 7.1.4，再低通抽取至 48 kHz。首个 `output_sample` 等于首个 `source_sample` 除以二再向下取整。后续按交付的输出帧数递增。
 
-双耳延迟在 48 kHz 输入下为 255 帧，在 96 kHz 输入下另含 40 帧抽取前瞻，共 295 帧。姿态和随机读取均以 48 kHz 计。文件游标已补偿延迟，位置从编辑后的可听时间线起点算起，详见[文件时钟与索引](FILE_IO.md#truehd-时间线与索引)。
+48 kHz 输出的延迟在 48 kHz 输入下为 255 帧，在 96 kHz 输入下另含 40 帧抽取前瞻，共 295 帧。姿态和随机读取均以 48 kHz 计。文件游标已补偿延迟，位置从编辑后的可听时间线起点算起，详见[文件时钟与索引](FILE_IO.md#truehd-时间线与索引)。
+
+核心 ABI 1.134 起，查询 `OOA_TRUEHD_EXTERNAL_FILTERS` 后，将同一标志写入 `required_flags`。双耳配置中 `binaural_filters` 留空，`binaural_left_acn` 和 `binaural_right_acn` 各给出 16 个按 ACN 排列的 SN3D 响应，最早抽头在前。每个响应含 L 个有限浮点数，16 ≤ L ≤ 2048。`binaural_values_per_ear` 设为 16L。`truehd_create` 复制输入。
+
+`binaural_sample_rate` 设为 48000 或 96000，默认要求输入与滤波器同速，延迟 255 帧，排空共 255 + L − 1 帧。96000 保留原重启时钟、姿态、PCM 和跳转位置。只有 48000 可与 `OOA_TRUEHD_BINAURAL_96K` 组合进行上述抽取。两条接收 96 kHz 的路径均可指定一种外层时钟。文件入口见[文件 ABI 1.7](FILE_IO.md#truehd-外部双耳滤波器)。
 
 ### TrueHD 自定义输出
 
@@ -1175,7 +1180,7 @@ auto cost = index.read(48000, 512, 2, read_at, deliver_slice);
 
 ABI 1.106 在函数表尾追加 `truehd_add_head_pose(reader, &pose)`。宿主核对 `abi_minor >= 106`、`written_size` 覆盖该入口，再用 `OOA_TRUEHD_CLONE_HEAD_POSES` 查询 `OOA_CAP_TRUEHD_BINAURAL`。姿态的坐标、插值、块粒度和 1° 门限与[场景双耳渲染器](rendering.md#头部姿态)相同，作用于 7.1.4 声床的全部虚拟扬声器。
 
-- C 读取器的 `pose.sample` 采用 48 kHz 声床时钟，即块的 `output_sample - delay_samples` 加块内偏移。96 kHz 输入沿用[双耳时钟](#truehd-双耳时钟)。姿态按时间顺序、在所涉及的音频之前给出。同一样本的姿态取代前一个，更早的返回 `OOA_INVALID_ARGUMENT`，轨迹保持不变。
+- C 读取器的 `pose.sample` 采用双耳输出时钟，即块的 `output_sample - delay_samples` 加块内偏移。96 kHz 输入沿用[双耳时钟](#truehd-双耳时钟)。姿态按时间顺序、在所涉及的音频之前给出。同一样本的姿态取代前一个，更早的返回 `OOA_INVALID_ARGUMENT`，轨迹保持不变。
 - 范围：只有 `OOA_BINAURAL` 读取器接受姿态，原始信号和扬声器读取器返回 `OOA_UNSUPPORTED`。`truehd_finish` 之后返回 `OOA_INVALID_STATE`，码流错误后返回该错误，直到 `truehd_reset`。`truehd_reset` 丢弃全部姿态。
 - 快照：`OOA_TRUEHD_CLONE_HEAD_POSES` 包含 `OOA_TRUEHD_CLONEABLE`。只用旧标志时，从首次提交姿态到下一次重置，`truehd_clone` 返回 `OOA_UNSUPPORTED`。副本保留当前插值区间、待生效姿态和滤波历史，可独立追加姿态。
 - 不提交姿态时，双耳输出与固定头位逐样本相同。所有关键帧均为恒等旋转 `(1, 0, 0, 0)` 的轨迹也得到相同输出。
