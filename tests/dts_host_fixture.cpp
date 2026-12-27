@@ -62,6 +62,29 @@ static Bytes loro(unsigned bits, unsigned au, bool residual) {
     return pbr::packet(carrier, xll_frame(body, 1), {.channels=6, .bits=bits});
 }
 
+// Lo/Ro over L R LFE C₁ C₂ Lsr Rsr Lss Rss. The shorter eight-input
+// reading of the first set stops at the sign of the right Lss gain.
+// 449 would claim two speakers of the final set. 217 would need one
+// more bit than the subheader has, with or without the low words.
+static Bytes replacement_loro(unsigned au, bool residual) {
+    const bool second = au == 1 || au == 2;
+    const bool split = au >= 2;
+    const unsigned matrix[]{497, 0, 449, 473, 217, 497, 0, 0, 497,
+                            0, 497, 241, 217, 473, 0, 497, au % 2 ? 449u : 217u, 0};
+    Bytes body;
+    append_sets(body, {{.channels = 3, .first_channel = 0, .mask = 0x26, .matrix = matrix, .embedded = false},
+                       {.channels = 1, .first_channel = 3, .mask = 1, .primary = true,
+                        .replacement = 1, .active = !second},
+                       {.channels = 1, .first_channel = 4, .mask = 1, .residual = residual, .primary = true,
+                        .replacement = 1, .active = second},
+                       {.channels = 4, .first_channel = 5, .mask = 0x780, .primary = true}},
+                24, split, {0, split ? 4u : 0u}, [au](unsigned ch, unsigned i) {
+                    return sample(ch, 1000 * au + i);
+                });
+    while ((14 + body.size()) % 4) body.push_back(0);
+    return pbr::packet(residual ? core(192, true, au + 3) : Bytes{}, xll_frame(body, 4, split));
+}
+
 // Two bands per channel. The low band has a four-tap predictor, the
 // high band uses a new eight-sample prefix of a VQ row in each subframe.
 static Bytes predicted_core(unsigned frame, bool surround) {
@@ -475,6 +498,11 @@ int main(int argc, char** argv) {
     Bytes ma_loro;
     for (unsigned i = 0; i < 4; ++i) mode1::append(ma_loro, loro(24, i, true));
     write("ma-loro.dts", ma_loro, 1);
+    for (bool residual : {false, true}) {
+        Bytes stream;
+        for (unsigned i = 0; i < 4; ++i) mode1::append(stream, replacement_loro(i, residual));
+        write(residual ? "ma-replacement-loro.dts" : "xll-replacement-loro.dts", stream, 1);
+    }
     write("xll-residual.dts", pbr::packet({}, standalone::waveform(2, 0, true), {.channels=2}), 1);
     Bytes xll_delay, xll_switch, xll_96;
     for (const auto& au : standalone::delayed()) mode1::append(xll_delay, au);

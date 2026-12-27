@@ -24,6 +24,17 @@ def ramp(channel, t):
     return -value if t % 2 else value
 
 
+def replacement_bed(au, i, core=None):
+    # Each physical channel has a distinct ramp. Only the second C
+    # version can be a residual. The last two AUs split four low bits.
+    t = 1000 * au + i
+    centre = ramp(4 if au in (1, 2) else 3, t)
+    if core is not None and au in (1, 2):
+        quantum = 16 if au == 2 else 1
+        centre += (core[512 * au + i] + quantum // 2) // quantum * quantum
+    return ramp(0, t), ramp(1, t), centre, *(ramp(ch, t) for ch in (2, 7, 8, 5, 6))
+
+
 def check_loro(test, path, bits, residual=False):
     # Reconstruct the inputs from the fixture recipe. Only the MA case
     # needs a Core reference, decoded separately at its original precision.
@@ -71,6 +82,26 @@ def check_loro(test, path, bits, residual=False):
 
 
 class StandaloneMatrices(unittest.TestCase):
+    def test_replacement_loro(self):
+        # A B B A changes the C polarity independently of the right
+        # surround tap. The tap also changes the short matrix interpretation.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([args.fixture, root], check=True)
+            path, dst = root / 'xll-replacement-loro.dts', root / 'out.f32'
+            subprocess.run([args.streams, 'decode', 'dts-xll-loro', path, dst], check=True, capture_output=True)
+            expected = bytearray()
+            for au in range(4):
+                for i in range(512):
+                    l, r, c, sub, ls, rs, lr, rr = replacement_bed(au, i)
+                    if au in (1, 2):
+                        c = -c
+                    lo = l + (16423 * sub + 16384) // 32768 + (23170 * c + 16384) // 32768 + lr + rs
+                    ro = r - sub + (-23170 * c + 16384) // 32768 + rr
+                    ro += ((16423 if au % 2 else -23170) * ls + 16384) // 32768
+                    expected.extend(pack('<2f', lo / (1 << 23), ro / (1 << 23)))
+            self.assertTrue(dst.read_bytes() == expected)
+
     def test_loro(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -166,6 +197,37 @@ class StandaloneMatrices(unittest.TestCase):
 
 
 class MixSets(unittest.TestCase):
+    def test_replacement_surround_mix(self):
+        # MA uses the current Core C. The independent XLL asset arrives
+        # one AU early and selects the opposite centre on alternate AUs.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([args.fixture, root], check=True)
+            ma = root / 'ma-replacement-loro.dts'
+            src, dst = root / 'mix.dts', root / 'out.f32'
+            subprocess.run([args.streams, 'decode', 'dts-core', ma, dst], check=True, capture_output=True)
+            core = [int(c * (1 << 23)) for _, _, c, *_ in iter_unpack('<6f', dst.read_bytes())]
+            dst.unlink()
+            primary = xll_parts(hd(ma).samples, buffered=False)
+            source = standalone(root / 'xll-replacement-loro.dts', 8).samples
+            extra = xll_parts(source[1:] + source[:1], kind=17)
+            src.write_bytes(b''.join(mix_au(pair, (None, Direct(61)), channels=(8, 8),
+                                            layouts=(0x84b,), order=(i % 2, 1 - i % 2))
+                                     for i, pair in enumerate(zip(primary, extra))))
+            command = [args.streams, 'decode', 'dts-mix', src, dst, '--presentation', '0']
+            report, = rows(subprocess.check_output(command, text=True))
+            self.assertEqual((report['asset_mask'], report['frames'], report['exss_xll']['muted_mask']),
+                             (3, 2048, 2))
+            self.assertEqual(report['speakers'], ['FL', 'FR', 'FC', 'LFE', 'Lss', 'Rss', 'Lsr', 'Rsr'])
+            expected = bytearray()
+            for au in range(4):
+                for i in range(512):
+                    bed = replacement_bed(au, i, core)
+                    if au:
+                        bed = tuple(a + b for a, b in zip(bed, replacement_bed((au + 1) % 4, i)))
+                    expected.extend(pack('<8f', *(x / (1 << 23) for x in bed)))
+            self.assertTrue(dst.read_bytes() == expected)
+
     def test_loro_with_core(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

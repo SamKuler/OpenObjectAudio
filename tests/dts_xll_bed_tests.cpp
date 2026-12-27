@@ -701,6 +701,19 @@ void replacement_matrices() {
     }
     pair_slots[6] = 320; // +64 then zero: one set bit at the intermediate boundary.
     rejected(with_pair());
+    // The three-target reading claims Lss (0x200). A later independent
+    // pair occupies Lss/Rss, so the C fold must have four target slots.
+    const Set sides{.channels = 2, .first_channel = 3, .mask = 0x600};
+    for (bool parallel : {true, false}) {
+        auto row = pair_fold;
+        row.parallel = parallel;
+        const auto bed = dts::XllBedDecoder{}.decode(custom({pair(7, false), pair(0, true), row, sides}, 5, 0x803));
+        CHECK(bed && bed.frames == 512 && bed.channels == 5);
+        for (unsigned i = 0; i < bed.frames; ++i) {
+            CHECK(bed.pcm[5 * i] * 0x1p23 == sample(0, i) - sample(2, i));
+            for (unsigned ch = 1; ch < 5; ++ch) CHECK(bed.pcm[5 * i + ch] * 0x1p23 == sample(ch, i));
+        }
+    }
     pair_slots[6] = 497;
     pair_fold.replacement = 2;
     pair_fold.active = true;
@@ -765,6 +778,22 @@ void replacement_matrices() {
     // Without the matrix, the same primary versions remain direct.
     const Set plain{.channels = 1, .first_channel = 2, .mask = 1};
     CHECK(dts::XllBedDecoder{}.decode(custom({pair(0, true), pair(7, false), plain}, 3, 3)));
+
+    // A mono reduction over nine inputs. At the seven-input boundary,
+    // code 217 leaves exactly 75 coordinate bits and 19 prediction bits.
+    // With a positive sign the alternative has too many speaker bits.
+    unsigned mono[]{497, 497, 497, 0, 0, 0, 0, 217, 497};
+    const auto seven = [&] {
+        return custom({{.channels = 3, .first_channel = 0, .mask = 0x26, .matrix = mono,
+                        .embedded = false, .downmix_type = 0},
+                       {.channels = 2, .first_channel = 3, .mask = 0x18, .primary = true, .replacement = 1, .active = true},
+                       {.channels = 2, .first_channel = 5, .mask = 0x18, .primary = true, .replacement = 1},
+                       {.channels = 2, .first_channel = 7, .mask = 0x41, .primary = true}}, 7, 0x1f);
+    };
+    rejected(seven());
+    mono[7] = 473;
+    verify(dts::XllBedDecoder{}.decode(seven()), {{front_left, 0}, {front_right, 1}, {centre, 7},
+           {lfe, 2}, {surround_left, 3}, {surround_right, 4}, {back_centre, 8}}, 24);
 
     // A six-input reading sees a polar flag at code 217, with only
     // 95 bits left for five 25-bit positions before the subheader CRC.

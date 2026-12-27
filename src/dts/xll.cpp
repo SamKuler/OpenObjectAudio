@@ -229,10 +229,11 @@ Bytes verify(Bytes part, std::string_view error) {
     return part.first(part.size() - 2);
 }
 
-// Table 8-4. The length and primary flag precede the variable matrix.
-// Follow those lengths to count the remaining primary inputs. The normal
-// pass verifies every CRC, including the sets visited here.
-bool following_primary(Bytes data, unsigned sets, MatrixColumns& columns) {
+// Table 8-4. Subheader lengths locate later sets independently of the
+// current matrix. Count the remaining primary inputs and reserve explicit
+// speaker positions whose offset does not depend on another matrix.
+// The normal pass verifies all CRCs and mappings.
+bool following_sets(Bytes data, unsigned sets, MatrixColumns* primaries, unsigned mask_bits, unsigned& occupied) {
     for (unsigned i = 0; i < sets; ++i) {
         BitReader prefix(data);
         std::uint64_t size, count, replacement, active{1}, primary;
@@ -243,35 +244,45 @@ bool following_primary(Bytes data, unsigned sets, MatrixColumns& columns) {
         ++count;
         if (!prefix.skip(count + 5 + 5 + 4 + 2) || !prefix.read(2, replacement) ||
             (replacement && !prefix.read(1, active)) || !prefix.read(1, primary)) return false;
-        if (primary) columns.add(static_cast<unsigned>(count), active != 0);
         data = data.subspan(size);
+        if (primary && primaries) primaries->add(static_cast<unsigned>(count), active != 0);
+        if (!active) continue;
+        std::uint64_t coefficients, enabled, mask;
+        if (!prefix.read(1, coefficients)) return false;
+        if (coefficients) continue;
+        if (!prefix.skip(1) || !prefix.read(1, enabled)) return false; // bHierChSet, mask flag.
+        if (!enabled) continue;
+        if (!prefix.read(mask_bits, mask)) return false;
+        occupied |= static_cast<unsigned>(mask);
     }
     return true;
 }
 
 // Table 8-4. A direct map needs one distinct position per channel.
-// Only earlier active sets have already occupied speaker positions.
 bool direct_mask(std::uint64_t mask, unsigned channels, unsigned occupied) {
     return !(mask & occupied) && static_cast<unsigned>(std::popcount(mask)) == channels;
 }
 
 // §8.3.2 counts the channels of the physical target sets. Accept that
 // width only when no shorter matrix, down to the selected count, can
-// lead to a one-to-one map. A polar interpretation needs 25 bits per
-// channel before the subheader CRC (Table 8-4). Do not infer a width
-// from the contents of any reserved tail or alignment bits.
+// lead to a one-to-one map. Table 8-4 puts at least the base band
+// after the coordinates. Its shortest form has one decorrelation flag,
+// four adaptive and two fixed order bits per channel. A nonzero order
+// needs at least one eight-bit coefficient instead of the fixed order.
 bool read_matrix(BitReader& bits, const MatrixColumns& columns, unsigned channels,
-                 unsigned outputs, unsigned mask_bits, unsigned occupied) {
+                 unsigned outputs, const DtsXllFrame& frame, unsigned occupied) {
     const auto stride = outputs ? outputs : channels + 1;
     const auto selected = columns.count - columns.inactive.count();
+    const auto split = frame.scalable_lsb ? frame.segment_size_bits + 8 * channels : 0;
+    const auto polar_bits = 25 * channels + 1 + 6 * channels + split;
     for (unsigned i = 0; i < columns.count * stride; ++i) {
         if (i >= selected * stride && i % stride == 0) {
             auto shorter = bits;
             std::uint64_t enabled, mask;
             if (!shorter.read(1, enabled)) return false;
             if (enabled) {
-                if (!shorter.read(mask_bits, mask) || direct_mask(mask, channels, occupied)) return false;
-            } else if (shorter.remaining_bits() >= 25 * channels) return false;
+                if (!shorter.read(frame.mask_bits, mask) || direct_mask(mask, channels, occupied)) return false;
+            } else if (shorter.remaining_bits() >= polar_bits) return false;
         }
         // C.9 applies to every transmitted field, including gains for
         // unselected versions. Only supplementary columns have scales.
@@ -310,14 +321,13 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, const Ma
     }
     Mapping result{.primary = primary != 0, .hierarchical = hierarchy != 0, .embedded = embedded != 0,
                    .loro = type == 1, .first = previous.total, .matrix = {}};
-    const auto occupied = active ? previous.speakers : 0u;
+    auto occupied = active ? previous.speakers : 0u;
     if (coefficients) {
         auto columns = hierarchy && !primary ? previous.hierarchy_columns : previous.primary_columns;
         if (primary) {
             // §8.3.2, p. 130. N covers the whole primary group regardless
             // of which set carries the reduction matrix.
             columns.add(channels, active);
-            if (!following_primary(following, frame.channel_sets - previous.wire_sets - 1, columns)) return {};
         } else {
             // §8.6.2.3–4. Parallel rows reach all primaries. A hierarchy
             // reaches its earlier members and must lead to a primary set.
@@ -325,8 +335,11 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, const Ma
             result.target_mask = hierarchy ? previous.hierarchy_mask : primaries;
             if (!(result.target_mask & primaries)) return {};
         }
+        if ((primary || (active && columns.inactive.any())) &&
+            !following_sets(following, frame.channel_sets - previous.wire_sets - 1,
+                            primary ? &columns : nullptr, frame.mask_bits, occupied)) return {};
         result.matrix = Matrix{Fields{bits}, columns};
-        if (!read_matrix(bits, columns, channels, primary ? outputs[type] : 0, frame.mask_bits, occupied)) return {};
+        if (!read_matrix(bits, columns, channels, primary ? outputs[type] : 0, frame, occupied)) return {};
     }
     if (!bits.read(1, enabled) || !enabled || !bits.read(frame.mask_bits, mask) ||
         !direct_mask(mask, channels, occupied)) return {};
