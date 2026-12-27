@@ -2605,6 +2605,193 @@ class IamfFileTests(unittest.TestCase):
                 call = self.run_cli("programmes", path, code=1)
                 self.assertNotIn(b'"format":"iamf"', call.stderr)
                 self.assertIn(b"open input", call.stderr)
+
+    def test_raw_sequences_keep_the_mix_across_trim_and_layout_changes(self):
+        middle = self.work / "middle.iamf"
+        subprocess.run([fixture, "iamf-movie", middle, "raw", "48000", "surround"], check=True)
+        a, b = self.iamf.read_bytes(), middle.read_bytes()
+        source, output = self.work / "chain.iamf", self.work / "chain.wav"
+        source.write_bytes(a + b + a)
+        self.assertEqual(self.lines(self.run_cli("programmes", source)), self.lines(self.run_cli("programmes", self.iamf)))
+        for presentation in (1, 2):
+            # The middle sequence lists ID 2 first. Its 64-sample units
+            # trim eight samples at either end of the sequence.
+            choice = () if presentation == 1 else ("--presentation", 2)
+            inspect = self.lines(self.run_cli("inspect", source, *choice))
+            for target in ("5.1", "binaural"):
+                with self.subTest(presentation=presentation, target=target):
+                    opts = ("--presentation", presentation, "--target", target, "-o", output, "--overwrite")
+                    self.run_cli("render", self.iamf, *opts)
+                    x = wav_payload(output)
+                    self.run_cli("render", middle, *opts)
+                    y = wav_payload(output)
+                    self.run_cli("render", source, *choice, "--target", target, "-o", output, "--overwrite")
+                    expected = x + y + x if target == "5.1" else self.overlap_binaural((1840, x), (240, y), (1840, x))
+                    self.assertEqual(wav_payload(output), expected)
+                    rendered = self.rows(output)
+                    for rows in (inspect, rendered):
+                        self.assertEqual([r["descriptor_offset"] for r in rows if r["type"] == "sequence"],
+                                         [0, len(a), len(a + b)])
+                        self.assertEqual([r["presentation"] for r in rows if r["type"] == "presentation"],
+                                         [1, 2, 2, 1, 1, 2])
+                        self.assertEqual([r["presentation"] for r in rows if r["type"] == "configuration"],
+                                         [presentation] * 3)
+                        changes = [r["type"] for r in rows if r["type"] in ("sequence", "configuration", "unit")]
+                        self.assertEqual(changes, (["sequence", "configuration"] + ["unit"] * 4) * 3)
+                        units = [r for r in rows if r["type"] == "unit"]
+                        self.assertEqual([r["unit"] for r in units], list(range(4)) * 3)
+                        self.assertEqual([r["start_sample"] for r in units],
+                                         [0, 480, 960, 1440, 1840, 1904, 1968, 2032, 2088, 2568, 3048, 3528])
+                        self.assertEqual(rows[-1]["units"], 12)
+                        self.assertEqual([r["source_byte_offset"] for r in units[8:]],
+                                         [len(a + b) + r["source_byte_offset"] for r in units[:4]])
+                        if presentation == 1:
+                            position = units[8]["elements"][0]["position"]["subblocks"][0]
+                            self.assertEqual((position["begin_sample"], position["values"][0][0][0]), (2088, 30))
+                    written = [r["written"] for r in rendered if r["type"] == "unit"]
+                    self.assertEqual(written[4], [{"source_sample": 1848, "output_sample": 1840, "samples": 56}])
+                    self.assertEqual(written[8][0]["output_sample"], 2080)
+
+    def test_raw_sequence_selects_the_target_layer_after_a_stereo_bed(self):
+        bed, layers = self.work / "bed.iamf", self.work / "layers.iamf"
+        subprocess.run([fixture, "iamf-rate", bed, "48000"], check=True)
+        subprocess.run([fixture, "iamf-scalable", layers], check=True)
+        source, output = self.work / "layers-chain.iamf", self.work / "layers.wav"
+        source.write_bytes(bed.read_bytes() + layers.read_bytes() + bed.read_bytes())
+        for target, layout, channels in (("2.0", 1, 2), ("3.1.2", 8, 6), ("5.1.2", 3, 8), ("7.1.4", 7, 12)):
+            with self.subTest(target=target):
+                self.run_cli("render", source, "--target", target, "--presentation", 100, "-o", output, "--overwrite")
+                rows = self.rows(output)
+                self.assertEqual([r["layer_layouts"] for r in rows if r["type"] == "audio_element"],
+                                 [[1], [1, 8, 3, 7], [1]])
+                self.assertEqual([r["elements"][0]["loudspeaker_layout"] for r in rows if r["type"] == "configuration"],
+                                 [1, layout, 1])
+                planes = self.planes(output, channels)
+                for c, samples in enumerate(planes):
+                    self.assertEqual(len(samples), 5760)
+                    self.assertEqual(samples[:1440], samples[4320:])
+                    if layout == 7:
+                        # The upper layer reconstructs all 12 original signals
+                        # from the transmitted 24-bit channel groups.
+                        freq = 50 if c == 3 else 220 + 97 * c
+                        error = max(abs(x - .2 * math.sin(2 * math.pi * freq * n / 48000 + .3 * c))
+                                    for n, x in enumerate(samples[1440:4320]))
+                        self.assertLess(error, 1e-6)
+
+    @staticmethod
+    def raw_obus(data):
+        # Split authored fixtures by OBU lengths for reassembly.
+        i = 0
+        while i < len(data):
+            start, size = i, 0
+            i += 1
+            while True:
+                size |= (data[i] & 127) << (7 * (i - start - 1))
+                i += 1
+                if data[i - 1] < 128:
+                    break
+            i += size
+            yield data[start:i]
+
+    def test_raw_sequence_boundary_straddles_reads_and_ignores_copies_and_payloads(self):
+        obus = list(self.raw_obus(self.iamf.read_bytes()))
+        # An impulse on the very first object sample distinguishes a new
+        # sequence from continued panning at the old sequence's last angle.
+        index = next(i for i, obu in enumerate(obus) if obu[0] >> 3 == 6)
+        signal = bytearray(obus[index])
+        struct.pack_into("<h", signal, len(signal) - 480 * 2, 12345)
+        obus[index] = bytes(signal)
+        original = b"".join(obus)
+        self.iamf.write_bytes(original)
+        starts = [i for i, obu in enumerate(obus) if obu[0] >> 3 == 4]
+        copy = b"".join(bytes([obu[0] | 4]) + obu[1:] for obu in obus[:starts[0]])
+        first = b"".join(obus[:starts[2]]) + copy + b"".join(obus[starts[2]:])
+        # A reserved OBU carries an entire false sequence. Only one byte
+        # of the genuine extended header fits in the first 1 MiB read.
+        payload = original.ljust((1 << 20) - 1 - len(first) - 4, b"\0")
+        first += bytes([25 << 3]) + self.leb128(len(payload)) + payload
+        header = self.leb128(200) + bytes(200) + obus[0][2:]
+        second = bytes([0xf9]) + self.leb128(len(header)) + header
+        second += b"".join(obu for obu in obus[1:] if obu[0] >> 3 != 4)
+        source, output = self.work / "extended.iamf", self.work / "extended.wav"
+        source.write_bytes(first + second)
+        raw, rows = self.render(1, "5.1")
+        self.run_cli("render", source, "--target", "5.1", "-o", output)
+        self.assertEqual(wav_payload(output), wav_payload(raw) * 2)
+        chain = self.rows(output)
+        self.assertEqual([r["descriptor_offset"] for r in chain if r["type"] == "sequence"], [0, (1 << 20) - 1])
+        offsets = [r["source_byte_offset"] for r in rows if r["type"] == "unit"]
+        shift = len(first) + len(header) + 1 + len(self.leb128(len(header))) - len(obus[0])
+        self.assertEqual([r["source_byte_offset"] for r in chain if r["type"] == "unit"],
+                         offsets[:2] + [x + len(copy) for x in offsets[2:]] +
+                         [x + shift - 2 * i for i, x in enumerate(offsets)])
+
+    def test_raw_sequence_failures_keep_file_coordinates_and_retract_output(self):
+        a = self.iamf.read_bytes()
+        obus = list(self.raw_obus(a))
+        source, output = self.work / "bad.iamf", self.work / "bad.wav"
+        selected = self.work / "rate.iamf"
+
+        def bed(rate):
+            subprocess.run([fixture, "iamf-rate", selected, str(rate)], check=True)
+            return selected.read_bytes()
+
+        rate48 = bed(48000)
+        last = next(i for i in reversed(range(len(obus))) if obus[i][0] >> 3 == 4)
+        bad_config = obus[0] + bytes([obus[1][0] | 4]) + a[len(obus[0]) + 1:]
+        for status, data, offset in (
+            ("invalid_data", a + obus[0][:3], len(a)),
+            ("invalid_data", a + b"\xf8\x06!amf\x04\x04" + a[8:], len(a)),
+            ("invalid_data", a + bad_config, len(a) + len(obus[0])),
+            ("invalid_data", a + b"".join(obus[:-1]) + a, len(a) + len(b"".join(obus[:last]))),
+            ("invalid_data", a + obus[last] + a, len(a)),
+            ("not_found", a + rate48, len(a)),
+            ("unsupported", rate48 + bed(44100), len(rate48)),
+        ):
+            source.write_bytes(data)
+            for command, options in (("inspect", ()), ("render", ("--target", "5.1"))):
+                with self.subTest(status=status, offset=offset, size=len(data), command=command):
+                    call = self.run_cli(command, source, *options, "-o", output, code=1)
+                    d = json.loads(call.stderr.splitlines()[0])
+                    self.assertEqual((d["status"], d["byte_offset"]), (status, offset))
+                    self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+
+    def test_raw_sequence_requires_one_delimiter_per_selected_unit_when_present(self):
+        original = self.iamf.read_bytes()
+        obus = list(self.raw_obus(original))
+        markers = [i for i, obu in enumerate(obus) if obu[0] >> 3 == 4]
+        source, output = self.work / "units.iamf", self.work / "units.wav"
+        second = markers[1]
+        boundary = len(b"".join(obus[:second]))
+        implicit = [obu for obu in obus if obu[0] >> 3 != 4]
+        tail = len(b"".join(implicit[:-3]))
+        # The first two edits preserve the total delimiter count. The
+        # others leave a parameter or unselected audio in an implicit TU.
+        for parts, offset in (
+            (obus[:second] + obus[second + 1:] + [obus[second]], boundary),
+            (obus[:second] + [obus[second + 1], obus[second]] + obus[second + 2:], boundary),
+            (implicit[:-2], tail),
+            (implicit[:-2] + implicit[-1:], tail),
+        ):
+            source.write_bytes(original + b"".join(parts) + original)
+            for command, opts in (("inspect", ()), ("render", ("--target", "5.1"))):
+                with self.subTest(command=command, offset=offset, count=len(parts)):
+                    call = self.run_cli(command, source, "--presentation", 2, *opts, "-o", output, code=1)
+                    d = json.loads(call.stderr.splitlines()[0])
+                    self.assertEqual((d["status"], d["byte_offset"]), ("invalid_data", len(original) + offset))
+                    self.assertFalse(output.exists() or Path(str(output) + ".jsonl").exists())
+
+        # ID 2 needs the object alone. The last bed frame is either
+        # absent or carries a different end trim. ID 1 requires both.
+        expected = wav_payload(self.render(2, "5.1")[0]) * 2
+        for parts in (obus, implicit):
+            for bed in (b"", obus[second - 1]):
+                source.write_bytes(b"".join(parts[:-1]) + bed + original)
+                self.run_cli("render", source, "--presentation", 2, "--target", "5.1", "-o", output, "--overwrite")
+                self.assertEqual(wav_payload(output), expected)
+                call = self.run_cli("inspect", source, "--presentation", 1, code=1)
+                self.assertEqual(json.loads(call.stderr.splitlines()[0])["status"], "invalid_data")
+
     def test_mp4_tracks_render_like_the_raw_file(self):
         raw, raw_rows = self.render(1, "5.1.4")
         raw_units = [r for r in raw_rows if r["type"] == "unit"]

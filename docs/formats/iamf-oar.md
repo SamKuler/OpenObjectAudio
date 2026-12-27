@@ -94,7 +94,7 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 | 范围 | 首个子集 | 明确不支持（返回确定的 unsupported 诊断） |
 | --- | --- | --- |
 | Profile | IA 序列头的 primary/additional profile 在 libiamf 2.0.1 支持范围内（启用 Opus 后其能力串为 `iamf.005.005.ipcm;iamf.005.005.Opus`，即至 Advanced-2） | 更高或保留的 profile 值 |
-| 载体 | 原始 IAMF OBU 序列，任意分块输入；ISO 基础媒体文件中的 IAMF 轨（普通与分片，多个样本项，`stsz` 或 `stz2` 样本大小，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中 `iamf` 以外的样本项、速率不为 1 的 edit、其他容器（Matroska 等） |
+| 载体 | 原始 IAMF OBU 序列，任意分块输入，CLI 可读取[连续 IA 序列](#原始文件中的连续-ia-序列)；ISO 基础媒体文件中的 IAMF 轨（普通与分片，多个样本项，`stsz` 或 `stz2` 样本大小，见 [MP4 中的 IAMF](#mp4-中的-iamf)） | 一条轨中 `iamf` 以外的样本项、速率不为 1 的 edit、其他容器（Matroska 等） |
 | 编码 | LPCM（`ipcm`）、Opus（见 [Opus](#opus)）、FLAC（见 [FLAC](#flac)）与原生 AAC-LC（见 [AAC](#aac)），各取 IAMF 允许的采样率（见[采样率](#采样率)） | IAMF 未定义的编码；IAMF 不允许该编码的采样率或 AAC-LC 解码器配置 |
 | 元素 | 对象元素（1 或 2 个对象）；[预制双耳信号](#双耳直达信号)；单层与可伸缩多层声道元素（按回放布局选层，见[可伸缩声道元素](#可伸缩声道元素)）；场景元素按 ACN 身份交付 PCM，并绑定为场景模型的 HOA 元素 | 双耳声道元素的扬声器输出及场景绑定；可伸缩元素中的扩展布局；IAMF v2.0.0 保留的扩展码（见[扩展扬声器布局](#扩展扬声器布局)） |
 | 参数 | 对象位置（极坐标、笛卡尔）、mix gain、element gain offset，子块边界与贝塞尔控制点按 IAMF 7.5 节换算到样本；OAR 渲染 STEP、线性与贝塞尔动画；可伸缩声道元素的 demixing、output gain 与 recon gain 由 libiamf 在重建中应用 | demixing 与 recon gain 参数不随帧导出 |
@@ -357,6 +357,22 @@ libiamf 2.0.1 的 FLAC 封装把整个音频帧复制进 libFLAC 每次请求的
 完整配置的 CLI 读取原始 IAMF 文件与 MP4 中的 IAMF 轨：`programmes` 列出全部 mix presentation，`inspect` 输出描述符与所选 presentation 每个时间单元的参数，`render --presentation ID --target LAYOUT` 经 OAR 渲染输出 WAVE 与 sidecar，命令与字段见[宿主接口](../HOST_API.md#iamf-原始文件)。被裁剪的输入样本先置零再渲染。默认导出每帧的有效样本和轨道结束后剩余的滤波响应。MP4 输入按 `--stream` 选择轨，报告另含容器时间线的核对。
 
 `ooa.cli` 以自写的两节目文件验证：两个 mix presentation 共用对象元素 10 与立体声元素 20，presentation 1 在第 3 个单元把对象从 +30° 移到 +110°（参数更新），presentation 2 只含对象、位置取定义的缺省值 −30°，最后一个单元裁去 80 个样本。测试核对目录与 inspect 各行、两个 presentation 的 5.1 输出逐样本等于各自预期（对象与床落在各自扬声器，参数更新后对象转到左环绕）、9.1.6 输出的 16 路身份（对象与床落在 ±30° 一对，+110° 的对象在侧左与后左之间保持功率，其余输出为零）、导出长度为有效样本数、双耳输出在裁剪后的终点之后带 8191 个样本的尾部，以及不存在的 presentation、对 IAMF 使用 `--programme`、`decode`、`--base`、`--native-profile`、非 OAR 目标或流 1，对 E-AC-3 使用 `--presentation` 或 `binaural` 时的退出码。同一文件写成普通 MP4、分片 MP4 与前面多一条非 IAMF 轨的 MP4 后，渲染出的 WAVE 与原始文件逐字节相同，各单元的时间、裁剪与写出区间相同，`unit` 行的容器样本序号、解码时间与时长一致，`source_byte_offset` 指向文件中该单元的第一个 OBU；`--stream` 指向非 IAMF 轨或不存在的轨时报参数错误。
+
+### 原始文件中的连续 IA 序列
+
+按 [IAMF §3.4](https://aomediacodec.github.io/iamf/v2.0.0.html#obu-iasequenceheader) 和 [§5.2](https://aomediacodec.github.io/iamf/v2.0.0.html#standalone-iamf-configuration-changes)，后续非冗余序列头开启新序列，首套描述符须完整并标为非冗余。原序列的[冗余描述符](https://aomediacodec.github.io/iamf/v2.0.0.html#standalone-ia-sequence)保持已有状态。CLI 按 OBU 长度定位边界，跳过载荷内与序列头相同的字节。C 和 C++ 读取器每次处理一个序列，宿主在下一序列开始时重置或新建读取器。
+
+`programmes` 和 `tracks` 读取首段目录。`inspect` 和 `render` 在首段选定呈现 ID，缺省取首个呈现，后续按该 ID 读取。各段可重排呈现、改变元素、编码配置和帧长，保持选中呈现的采样率一致。每段重新按输出布局选择声道层。`inspect` 取最高层。缺少选定 ID、采样率改变或所选呈现的时间单元残缺时报告文件字节位置，撤销暂存文件。
+
+按 [IAMF §4](https://aomediacodec.github.io/iamf/v2.0.0.html#profiles) 与 [§5.1.2](https://aomediacodec.github.io/iamf/v2.0.0.html#standalone-iadata-obus)，同一序列中使用时间分隔符时，每个时间单元都以分隔符开头。读取器逐单元核对。省略分隔符时，音频帧之后出现的新参数、元数据或再次出现的音频子流 ID 标示下一单元的起点。保留 OBU 和冗余描述符沿用当前状态。
+
+读取器按所选呈现检查音频子流的完整性和一致的首尾裁剪。只有参数或只有其他呈现音频的末单元会触发缺帧诊断。所选呈现音频完整时，末单元缺少未选子流或未选子流裁剪量不同，仍可交付所选 PCM。此结果只验证所选呈现。
+
+- 每段输出一组 `sequence`、编码、元素、呈现和 `configuration` 行。`sequence.descriptor_offset` 和 `unit.source_byte_offset` 以文件开头为原点。`unit.unit` 在各段从 0 开始，`end.units` 是整份文件的时间单元数。
+- OOA 沿用[样本项切换](#样本项切换)的媒体时钟。下一段的 `start_sample` 接在前段末帧的 `start_sample + codec_valid.end`，其中 `end` 为空时取帧长。首裁占用媒体时间，末裁从时长扣除。WAVE 只连接有效区间，`written` 分别给出媒体与输出样本位置。
+- 每段独立初始化解码器、参数时钟和 OAR，元素 ID、参数 ID 相同也从本段的初始值开始。扬声器 PCM 依次拼接，双耳余响从下一段首个有效样本开始叠加，文件末尾写出剩余响应。
+
+[CLI 测试](../../tests/cli_tests.py)将对象和立体声床、首尾各裁 8 个样本的 5.1 声床、原对象序列依次拼接。两种呈现均交付 12 个时间单元、3920 个有效样本，分别与独立分段的 5.1 输出和双耳响应叠加结果逐样本比较。另以 [24 位四层声床](../../tests/fixtures/iamf_scalable.hpp)验证 2.0、3.1.2、5.1.2、7.1.4 选层，并按源信号公式核对 7.1.4 全部十二路。
 
 ### 样本项切换
 

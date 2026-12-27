@@ -809,6 +809,31 @@ void test_offsets_without_delimiters(unsigned profile) {
         }
 }
 
+void test_implicit_units_with_omitted_unselected_audio() {
+    auto bytes = ia_sequence_header();
+    append(bytes, lpcm_codec_config(1, frame));
+    append(bytes, channel_element(10, 1, {40}, 0, 0));
+    append(bytes, channel_element(20, 1, {1}, 0, 0));
+    append(bytes, mix_presentation_obu(100, 48000, {{10, 30, 0, {}, {}}}, 32));
+    append(bytes, mix_presentation_obu(200, 48000, {{20, 31, 0, {}, {}}}, 33));
+    std::vector<std::size_t> offsets;
+    for (unsigned u = 0; u < 3; ++u) {
+        offsets.push_back(bytes.size());
+        if (u == 2) append(bytes, gain_block(30, {{frame, 0, -3 * 256}}));
+        append(bytes, lpcm_frame(40, std::vector<std::int16_t>(frame, 100 + u)));
+    }
+    // A repeated explicit substream ID and a parameter after the audio
+    // each open a new unit even if ID 1 of the other mix never arrived.
+    for (auto chunk : {std::size_t{1}, bytes.size()}) {
+        const auto decoded = decode(bytes, chunk, {.mix_presentation_id = 100});
+        CHECK(decoded.size() == offsets.size());
+        for (unsigned u = 0; u < decoded.size(); ++u) {
+            CHECK(decoded[u].source_byte_offset == offsets[u]);
+            CHECK(decoded[u].elements[0].planes[0].samples[0] == (100 + u) / 32768.0f);
+        }
+    }
+}
+
 void test_negative_media_origin() {
     // A preroll starting two units before media time zero crosses zero
     // during decoding. Parameter endpoints move by the same exact offset.
@@ -1459,6 +1484,7 @@ int main() {
         test_negative_media_origin();
         test_sample_clock_failure_offset();
         for (const unsigned profile : {2u, 4u}) test_offsets_without_delimiters(profile);
+        test_implicit_units_with_omitted_unselected_audio();
         test_obu_extension_headers();
         test_sequence_start();
         test_presentations_are_judged_alone();

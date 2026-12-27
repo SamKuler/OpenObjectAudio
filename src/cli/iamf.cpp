@@ -93,13 +93,13 @@ const char *name(IamfMp4Status status) {
     return names[static_cast<int>(status)];
 }
 
-// Map the initial IA sequence to the file: its 'iacb' configOBUs followed
-// by the track's first sample in MP4, or the start of a raw file.
+// Map descriptor diagnostics into the file: 'iacb' followed by the first
+// sample in MP4, or the current sequence's header in a raw file.
 struct DescriptorPlacement {
     bool mp4{};
     std::uint64_t offset{}, size{}, first_sample{};
     std::uint64_t file_offset(std::uint64_t at) const {
-        if (!mp4) return at;
+        if (!mp4) return offset + at;
         return at < size ? offset + at : first_sample + (at - size);
     }
 };
@@ -112,10 +112,10 @@ DescriptorPlacement placement_of(const IamfMp4Track &track, const IamfMp4SampleE
             track.samples.empty() ? end : track.samples.front().offset};
 }
 
-// The IA sequences of an input: a raw IAMF file as it is, or an IAMF track of
-// an ISO base media file (IAMF section 6), one sequence for each run of
-// consecutive samples of one sample entry, its 'iacb' descriptors followed by
-// those samples (section 6.2.3). Offsets in a sequence map back to file offsets.
+struct Catalogue;
+
+// A new IA sequence starts at a non-redundant sequence header in a raw
+// stream (§3.4) or a change of sample entry on an IAMF track (§6.2.2).
 class Input {
   public:
     Input(const fs::path &path, std::optional<unsigned> stream, const char *operation)
@@ -153,8 +153,11 @@ class Input {
 
     // Starts the next IA sequence; false after the last.
     bool next_sequence() {
-        if (sequences_++ && (!track_ || run_end_ >= track_->samples.size())) return false;
-        if (!track_) return true;
+        if (!track_) {
+            raw_start_ = buffer_offset_ + cursor_;
+            return !unread().empty() || !file_.eof();
+        }
+        if (sequences_++ && run_end_ >= track_->samples.size()) return false;
         const auto &samples = track_->samples;
         run_first_ = next_ = run_end_;
         if (!samples.empty()) entry_ = samples[run_first_].entry;
@@ -171,31 +174,24 @@ class Input {
     // The sample entry of the current sequence.
     std::uint32_t entry() const { return entry_; }
 
-    // The next bytes of the current IA sequence; false at its end.
-    bool read(std::vector<std::uint8_t> &chunk) {
-        if (!track_) {
-            chunk.resize(chunk_bytes);
-            file_.read(reinterpret_cast<char *>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
-            chunk.resize(static_cast<std::size_t>(file_.gcount()));
-            if (file_.bad()) throw std::runtime_error("IAMF read failed");
-            return !chunk.empty();
-        }
-        chunk.clear();
+    Catalogue catalogue();
+
+    // Valid until the next read. An empty view ends this sequence.
+    std::span<const std::uint8_t> read() {
+        if (!track_) return raw_chunk();
+        buffer_.clear();
         if (!descriptors_sent_) {
-            chunk = descriptors();
+            buffer_ = descriptors();
             descriptors_sent_ = true;
         }
         // Submit exactly one MP4 sample per push. The selected unit must
         // complete before any bytes from the next sample reach the reader.
-        if (next_ < run_end_) append_sample(track_->samples[next_++], chunk);
-        return !chunk.empty();
+        if (next_ < run_end_) append_sample(track_->samples[next_++], buffer_);
+        return buffer_;
     }
 
     std::size_t samples_read() const { return next_; }
     const IamfMp4Track *track() const { return track_ ? &*track_ : nullptr; }
-    DescriptorPlacement initial_descriptor_placement() const {
-        return track_ ? placement_of(*track_, track_->entries[initial_entry_index(*track_)]) : DescriptorPlacement{};
-    }
     unsigned stream() const { return track_ ? track_->index : 0; }
     std::uint32_t movie_timescale() const { return movie_timescale_; }
 
@@ -223,7 +219,7 @@ class Input {
 
     // The file offset of a byte of the current IA sequence.
     std::uint64_t file_offset(std::uint64_t at) const {
-        if (!track_) return at;
+        if (!track_) return raw_start_ + at;
         if (at < descriptors().size() || starts_.empty()) return track_->entries[entry_].descriptors_offset + at;
         const auto i = sample_at(at);
         return track_->samples[i].offset + (at - starts_[i - run_first_]);
@@ -236,6 +232,54 @@ class Input {
 
   private:
     const std::vector<std::uint8_t> &descriptors() const { return track_->entries[entry_].descriptors; }
+
+    std::span<const std::uint8_t> unread() const { return std::span(buffer_).subspan(cursor_); }
+    void refill() {
+        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(cursor_));
+        buffer_offset_ += cursor_;
+        cursor_ = 0;
+        const auto at = buffer_.size();
+        // Apply the same prefix limit regardless of the file alignment of
+        // the current sequence. Complete a partial chunk before growing it.
+        const auto count = chunk_bytes - at % chunk_bytes;
+        buffer_.resize(at + count);
+        file_.read(reinterpret_cast<char *>(buffer_.data() + at), static_cast<std::streamsize>(count));
+        if (file_.bad()) throw std::runtime_error("IAMF read failed");
+        buffer_.resize(at + static_cast<std::size_t>(file_.gcount()));
+    }
+    std::span<const std::uint8_t> raw_chunk() {
+        // Scan only OBU boundaries. Retain a split OBU or the next header
+        // for the following read, even if many sequences share one buffer.
+        for (;;) {
+            const auto bytes = unread();
+            std::size_t length = 0;
+            while (length < bytes.size()) {
+                iamf_detail::Obu obu;
+                const auto framing = iamf_detail::frame_obu(bytes.subspan(length), obu);
+                if (framing == iamf_detail::Framing::need_more && !file_.eof()) break;
+                if (framing != iamf_detail::Framing::complete) {
+                    length = bytes.size(); // IamfReader diagnoses malformed or truncated OBUs.
+                    break;
+                }
+                const auto offset = buffer_offset_ + cursor_ + length;
+                if (obu.type == iamf_detail::obu_sequence_header && !(obu.flags & 4) && offset != raw_start_) {
+                    if (!length) return {};
+                    break;
+                }
+                // §5.1 permits a redundant first set on joining a stream.
+                // §5.2 requires explicit descriptors at a change of configuration.
+                if (raw_start_ && offset < descriptors_end_ && (obu.flags & 4))
+                    fail({IamfStage::obu, IamfStatus::invalid_data, offset, {}, 0,
+                          "redundant descriptor in a new IA configuration"}, operation_);
+                length += obu.size();
+            }
+            if (length || file_.eof()) {
+                cursor_ += length;
+                return bytes.first(length);
+            }
+            refill();
+        }
+    }
 
     static std::uint32_t frame_size(const IamfMp4SampleEntry &entry, std::uint32_t presentation) {
         IamfDescriptors d;
@@ -288,6 +332,9 @@ class Input {
     }
     std::ifstream file_;
     const char *operation_;
+    std::vector<std::uint8_t> buffer_;
+    std::size_t cursor_{};
+    std::uint64_t buffer_offset_{}, raw_start_{}, descriptors_end_{};
     std::optional<IamfMp4Track> track_;
     std::vector<std::uint64_t> starts_; // Sequence offset of each sample of the run.
     std::uint32_t movie_timescale_{};
@@ -351,35 +398,38 @@ struct Catalogue {
 
 // The catalogue of an IA sequence's leading bytes; the descriptor diagnostic
 // when they are malformed or end inside the descriptors.
-std::variant<Catalogue, IamfDiagnostic> catalogue_of(std::vector<std::uint8_t> bytes, bool at_end,
+std::variant<Catalogue, IamfDiagnostic> catalogue_of(std::span<const std::uint8_t> bytes, bool at_end,
                                                      const DescriptorPlacement &placement) {
     Catalogue catalogue;
     IamfDiagnostic d;
     const auto status = describe_iamf(bytes, at_end, catalogue.descriptors, d);
     if (status != IamfStatus::ok) {
+        d.status = status;
         d.byte_offset = placement.file_offset(d.byte_offset);
         return d;
     }
-    bytes.resize(catalogue.descriptors.descriptor_bytes);
-    catalogue.head = std::move(bytes);
+    const auto head = bytes.first(catalogue.descriptors.descriptor_bytes);
+    catalogue.head.assign(head.begin(), head.end());
     catalogue.placement = placement;
     for (const auto &p : catalogue.descriptors.presentations) catalogue.refusals[p.id] = catalogue.render_refusal(p);
     return catalogue;
 }
 
-Catalogue describe(const fs::path &path, std::optional<unsigned> stream, const char *operation) {
-    Input source(path, stream, operation);
-    std::vector<std::uint8_t> bytes, chunk;
-    IamfDescriptors descriptors;
-    IamfDiagnostic d;
+Catalogue Input::catalogue() {
+    // Leave the descriptor prefix in place for the single-sequence reader.
     for (;;) {
-        const bool more = source.read(chunk);
-        bytes.insert(bytes.end(), chunk.begin(), chunk.end());
-        const auto status = describe_iamf(bytes, !more, descriptors, d);
-        if (status == IamfStatus::need_input) continue;
-        auto result = catalogue_of(std::move(bytes), !more, source.initial_descriptor_placement());
-        if (auto *refused = std::get_if<IamfDiagnostic>(&result)) fail(*refused, operation);
-        return std::get<Catalogue>(std::move(result));
+        auto result = track_ ? catalogue_of(descriptors(), true, placement_of(*track_, track_->entries[entry_]))
+                             : catalogue_of(unread(), file_.eof(), {false, raw_start_});
+        if (auto *catalogue = std::get_if<Catalogue>(&result)) {
+            descriptors_end_ = raw_start_ + catalogue->descriptors.descriptor_bytes;
+            return std::move(*catalogue);
+        }
+        const auto &d = std::get<IamfDiagnostic>(result);
+        if (d.status != IamfStatus::need_input) fail(d, operation_);
+        if (unread().size() > IamfReaderConfig{}.max_buffered_bytes)
+            fail({IamfStage::obu, IamfStatus::resource_limit, raw_start_, {}, 0,
+                  "incomplete descriptors beyond the buffer limit"}, operation_);
+        refill();
     }
 }
 
@@ -442,6 +492,16 @@ object presentation_row(const IamfPresentationDescriptor &p, const Catalogue &ca
             {"sub_mixes", std::move(sub_mixes)},
             {"renderable", !reason},
             {"reason", reason ? value(reason->message) : value(nullptr)}};
+}
+void emit_catalogue(std::ostream &report, const Catalogue &catalogue) {
+    const auto &d = catalogue.descriptors;
+    object sequence{{"type", "sequence"}, {"primary_profile", d.primary_profile},
+                    {"additional_profile", d.additional_profile}, {"descriptor_bytes", d.descriptor_bytes}};
+    if (!catalogue.placement.mp4) sequence["descriptor_offset"] = catalogue.placement.offset;
+    emit(report, std::move(sequence));
+    for (const auto &c : d.codecs) emit(report, codec_row(c));
+    for (const auto &e : d.elements) emit(report, element_row(e, d));
+    for (const auto &p : d.presentations) emit(report, presentation_row(p, catalogue));
 }
 object parameter_row(const IamfParameter &p) {
     array subblocks;
@@ -515,6 +575,11 @@ class Render {
     Render(const IamfRequest &r, Input &source, Outputs &outputs, std::ostream &report)
         : request_(r), source_(source), outputs_(outputs), report_(report) {}
 
+    void end_sequence(bool rebuild) {
+        write_frame(*pending_, rebuild ? End::renderer : End::none);
+        pending_.reset();
+        if (rebuild) renderer_.reset();
+    }
     void configure(const IamfFrame &first, const IamfReader &reader, object row) {
         const auto &elements = reader.elements();
         if (pending_) {
@@ -527,10 +592,7 @@ class Render {
             const bool joined = previous.codec_valid.end.value_or(previous.sample_count) == previous.sample_count &&
                                 first.info.codec_valid.begin.value_or(0) == 0 &&
                                 first.info.codec_valid.end.value_or(first.info.sample_count) > 0;
-            const bool rebuild = !same_elements(elements_, elements) || (renderer_->tail_samples() && !joined);
-            write_frame(*pending_, rebuild ? End::renderer : End::none);
-            pending_.reset();
-            if (rebuild) renderer_.reset();
+            end_sequence(!same_elements(elements_, elements) || (renderer_->tail_samples() && !joined));
         }
         if (!renderer_) {
             create(first, elements);
@@ -708,14 +770,15 @@ class Render {
     std::int64_t silence_{};
 };
 
-std::uint32_t select(const IamfRequest &request, const Catalogue &catalogue, const char *operation) {
+std::uint32_t select(std::optional<std::uint32_t> presentation, const Catalogue &catalogue, bool inspect) {
+    const char *operation = inspect ? "inspect" : "render";
     const auto &d = catalogue.descriptors;
     if (d.presentations.empty()) fail(catalogue.missing_presentation(), operation);
     // Without a choice, the first mix presentation in the stream.
-    const auto id = request.presentation.value_or(d.presentations.front().id);
+    const auto id = presentation.value_or(d.presentations.front().id);
     if (auto reason = catalogue.refusal(id)) {
         // PCM and parameters remain available for a layout with no OAR input.
-        if (request.command == "inspect" && reason->stage == IamfStage::binding) return id;
+        if (inspect && reason->stage == IamfStage::binding) return id;
         if (reason->status == IamfStatus::not_found) {
             std::string available;
             for (const auto &p : d.presentations) available += (available.empty() ? "" : ", ") + std::to_string(p.id);
@@ -771,7 +834,7 @@ const char *media_type(const std::string &handler) {
 
 std::vector<object> iamf_tracks(const fs::path &input) {
     if (is_iamf(input)) {
-        return {iamf_track_row(0, describe(input, 0, "tracks"), true)};
+        return {iamf_track_row(0, Input(input, 0, "tracks").catalogue(), true)};
     }
     // Every track of an MP4 file, by its index in 'moov'; --stream selects the IAMF ones.
     std::ifstream file(input, std::ios::binary);
@@ -822,7 +885,7 @@ std::vector<object> iamf_tracks(const fs::path &input) {
 }
 
 void iamf_presentations(const IamfRequest &request) {
-    const auto catalogue = describe(request.input, request.stream, "programmes");
+    const auto catalogue = Input(request.input, request.stream, "programmes").catalogue();
     for (const auto &p : catalogue.descriptors.presentations) emit(std::cout, presentation_row(p, catalogue));
 }
 
@@ -831,10 +894,9 @@ void iamf_presentations(const IamfRequest &request) {
 void iamf_consume(const IamfRequest &request) {
     const bool inspect = request.command == "inspect";
     const char *operation = inspect ? "inspect" : "render";
-    const auto catalogue = describe(request.input, request.stream, operation);
-    const auto &d = catalogue.descriptors;
-    const auto id = select(request, catalogue, operation);
     Input source(request.input, request.stream, operation);
+    const auto catalogue = source.catalogue();
+    const auto id = select(request.presentation, catalogue, inspect);
     const auto *track = source.track();
     if (request.movie && !source.movie_timescale()) throw std::runtime_error("missing IAMF movie timescale");
     std::unique_ptr<Outputs> outputs;
@@ -876,14 +938,10 @@ void iamf_consume(const IamfRequest &request) {
                        {"sample_entries", track->entries.size()},
                        {"descriptor_offset", track->descriptors_offset}});
     }
-    emit(*report, {{"type", "sequence"}, {"primary_profile", d.primary_profile}, {"additional_profile", d.additional_profile},
-                   {"descriptor_bytes", d.descriptor_bytes}});
-    for (const auto &c : d.codecs) emit(*report, codec_row(c));
-    for (const auto &e : d.elements) emit(*report, element_row(e, d));
-    for (const auto &p : d.presentations) emit(*report, presentation_row(p, catalogue));
+    emit_catalogue(*report, catalogue);
 
     // Each IA sequence has its own reader. Keep the selected presentation ID
-    // across sample entries, even when the presentation changes its elements.
+    // across sequences, even when the presentation changes its elements.
     std::optional<IamfReader> reader;
     std::int64_t next_sample = 0;
     std::optional<Render> render;
@@ -908,6 +966,9 @@ void iamf_consume(const IamfRequest &request) {
                 }
                 valid_samples += end - begin;
             }
+            if (!track && sample_rate && sample_rate != f->info.sample_rate)
+                fail({IamfStage::element, IamfStatus::unsupported, source.file_offset(0), {}, 0,
+                      "IA sequence changes the sample rate"}, operation);
             sample_rate = f->info.sample_rate;
             // A sequence after this one starts where its valid samples end: samples trimmed at the
             // end take no time on the track (IAMF section 6.2.2).
@@ -982,12 +1043,21 @@ void iamf_consume(const IamfRequest &request) {
             }
         }
     };
-    std::vector<std::uint8_t> chunk;
     while (source.next_sequence()) {
+        if (!track && units) {
+            // ID namespaces restart even when the descriptors are identical.
+            // Finish the previous unit before reporting the new catalogue.
+            if (render) render->end_sequence(true);
+            const auto next = source.catalogue();
+            select(id, next, inspect);
+            emit_catalogue(*report, next);
+        }
         reader.emplace(IamfReaderConfig{.mix_presentation_id = id, .epoch = 1, .start_sample = next_sample,
                                         .playback_sound_system = inspect ? std::nullopt : targets.at(request.target).sound_system});
         configured = false;
-        while (source.read(chunk)) {
+        for (;;) {
+            const auto chunk = source.read();
+            if (chunk.empty()) break;
             const auto status = reader->push(chunk);
             if (status != IamfStatus::ok && status != IamfStatus::need_input) {
                 auto d = reader->diagnostic();
@@ -1006,6 +1076,9 @@ void iamf_consume(const IamfRequest &request) {
             fail(d, operation);
         }
         take();
+        if (!track && !configured)
+            fail({IamfStage::obu, IamfStatus::invalid_data, source.file_offset(0), {}, 0,
+                  "IA sequence without a complete temporal unit"}, operation);
     }
     if (!units) throw std::runtime_error("input produced no frames");
     if (render) render->finish();

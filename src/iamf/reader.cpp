@@ -52,7 +52,8 @@ struct IamfReader::State {
     bool configured{}, finished{}, failed{};
     std::vector<std::uint8_t> buffer;
     std::uint64_t consumed{};        // Stream bytes handed to libiamf.
-    std::size_t stream_count{}, remaining_streams{}; // Physical TU includes unselected audio substreams.
+    std::size_t stream_count{};
+    std::optional<bool> delimited; // The first temporal unit sets the convention for this sequence.
     std::uint64_t unit_offset{};     // First byte of the unit being decoded.
     bool unit_delivered{};           // libiamf delivered a unit during the current call.
     std::uint64_t units{};
@@ -77,7 +78,8 @@ struct IamfReader::State {
     std::uint32_t selected_id{}, rate{}; // The selected presentation and its sample rate.
     std::uint32_t output_channels{2};    // Of libiamf's own output, which the reader discards.
     std::map<std::uint64_t, std::vector<std::uint64_t>> substreams; // Audio element -> substream IDs.
-    // Data OBUs libiamf took since it last completed a temporal unit.
+    // A physical unit may still have unselected audio after libiamf
+    // delivers the selected frame. Keep the IDs until the next unit.
     std::set<std::uint64_t> unit_substreams;
     std::optional<AudioTrim> unit_trim; // Set by the first selected substream in this unit.
     enum class TrimPhase { priming, audio, ended } trim_phase{TrimPhase::priming};
@@ -576,25 +578,38 @@ struct IamfReader::State {
     IamfStatus check_data_obu(const Obu& obu, std::span<const std::uint8_t> bytes) {
         // Reserved OBUs can trail the preceding TU. Only a delimiter or
         // recognized IA data establishes the beginning of the next one.
+        const bool delimiter = obu.type == obu_temporal_delimiter;
+        const bool audio = audio_frame(obu.type);
         const bool metadata = obu.type == obu_metadata && descriptors.additional_profile >= profile_base_advanced;
-        const bool data = obu.type == obu_parameter_block || metadata || audio_frame(obu.type);
-        if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && data)) {
-            if (unit_trim) return missing_substreams(false);
-            unit_offset = consumed;
-            remaining_streams = stream_count;
-        }
-        if (!audio_frame(obu.type)) return IamfStatus::ok;
-        if (remaining_streams && !(obu.flags & 4)) --remaining_streams;
-        std::uint64_t id;
+        if (!delimiter && !audio && (obu.flags & 4 || (obu.type != obu_parameter_block && !metadata)))
+            return IamfStatus::ok;
+        std::uint64_t id{};
         if (obu.type == obu_audio_frame) {
             auto at = obu.body;
             const auto explicit_id = read_leb128(bytes, at);
             if (!explicit_id || *explicit_id > UINT32_MAX)
                 return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "invalid audio substream ID");
             id = *explicit_id;
-        } else {
+        } else if (audio) {
             id = obu.type - obu_audio_frame_id0;
         }
+        // IAMF §§4, 5.1.2. Metadata and parameters precede the audio,
+        // and each substream contributes one frame per temporal unit.
+        // Check the marker at each boundary, including when an unselected
+        // substream was omitted from the preceding unit.
+        const bool next = !unit_substreams.empty() && (!audio || unit_substreams.contains(id) ||
+                                                       unit_substreams.size() == stream_count);
+        if (!delimited || delimiter || next) {
+            if (delimited && !unit_complete()) return missing_substreams(false);
+            if (delimited && *delimited != delimiter)
+                return fail(IamfStage::obu, IamfStatus::invalid_data, consumed,
+                            delimiter ? "unexpected temporal delimiter" : "missing temporal delimiter");
+            delimited = delimiter;
+            unit_offset = consumed;
+            unit_substreams.clear();
+        }
+        if (!audio) return IamfStatus::ok;
+        unit_substreams.insert(id);
         const auto* e = selected_element(id);
         if (!e) return IamfStatus::ok;
 
@@ -619,7 +634,6 @@ struct IamfReader::State {
             else if (obu.trim.start < e->samples_per_frame) trim_phase = TrimPhase::audio;
             unit_trim = obu.trim;
         }
-        unit_substreams.insert(id);
         return IamfStatus::ok;
     }
 
@@ -695,7 +709,6 @@ struct IamfReader::State {
             if (result > 0 || unit_delivered) {
                 unit_delivered = false;
                 unit_trim.reset();
-                unit_substreams.clear();
                 if (stop_at_frame) break;
             } else if (unit_trim && unit_complete()) {
                 return fail(IamfStage::element, IamfStatus::invalid_data, unit_offset,
@@ -714,9 +727,11 @@ struct IamfReader::State {
                 if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
                 if (result <= 0) break;
                 unit_trim.reset();
-                unit_substreams.clear();
             }
-            if (unit_trim) return missing_substreams(true);
+            // Configuration-only probes end at their first delimiter.
+            // After playback begins, even a last unit containing only
+            // metadata or unselected frames needs its selected audio.
+            if ((units || !unit_substreams.empty()) && !unit_complete()) return missing_substreams(true);
             finished = true;
         }
         return IamfStatus::ok;

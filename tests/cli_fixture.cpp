@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fixtures/ffmpeg/dependent_frame.hpp"
 #include "fixtures/iamf_mp4.hpp"
+#include "fixtures/iamf_scalable.hpp"
 #include "../src/cli/metadata.hpp"
 #ifdef OOA_TEST_ETSI_HEADER
 #include <ooa/emdf.hpp>
@@ -379,6 +380,11 @@ int main(int argc, char **argv) {
     if (mode == "iamf-mixed") {
         std::ofstream out(argv[2], std::ios::binary);
         write_frame(out, iamf_fixture::mixed_presentations().bytes);
+        return out ? 0 : 1;
+    }
+    if (mode == "iamf-scalable") {
+        std::ofstream out(argv[2], std::ios::binary);
+        write_frame(out, iamf_scalable::chain({.stereo_gain_q78 = 3 * 256, .top_gain_q78 = 2 * 256}).bytes);
         return out ? 0 : 1;
     }
     if (mode == "iamf-rate") {
