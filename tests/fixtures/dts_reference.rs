@@ -149,12 +149,14 @@ fn main() {
         save(dir.join(format!("{name}.s32le")), &pcm);
         // Force the simultaneous signals into earlier, quieter AUs.
         // The decoded frames keep the same timestamps and PCM.
-        if bits == 24 && matches!(layout, Layout::SevenPointOne | Layout::SevenPointOneFour) {
+        if bits == 24 {
             let mut config = Config::reference(layout, bits);
-            config.peak.ceiling = if layout == Layout::SevenPointOne {
-                5_000_000
-            } else {
-                7_000_000
+            // The 5.1 continuation descriptors lack a secondary flag.
+            // dts_hra_ma_mix.py takes the Core and XLL payloads only.
+            config.peak.ceiling = match layout {
+                Layout::FivePointOne => 4_000_000,
+                Layout::SevenPointOne => 5_000_000,
+                _ => 7_000_000,
             };
             encode(&dir, &format!("{name}_smooth"), config, &pcm);
         }

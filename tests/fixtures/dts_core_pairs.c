@@ -5,6 +5,7 @@
 #include <libdcadec/core_decoder.h>
 #include <libdcadec/dca_frame.h>
 #include <libdcadec/exss_parser.h>
+#include <libdcadec/interpolator.h>
 
 // TS 102 114 C.3.5. Change only the current decoded subbands.
 static int restore(int **left, int **right, int bands, int blocks) {
@@ -102,7 +103,7 @@ static int coupled_reference(struct core_decoder *core, struct exss_parser *hra,
     return filter_pairs(core, flags);
 }
 
-enum mode { CORE, HIGH, STEREO, MIX, COUPLED };
+enum mode { CORE, HIGH, STEREO, MIX, COUPLED, LFE };
 
 static int compare(struct core_decoder *original, struct core_decoder *before,
                    int flags, struct exss_parser *hra, enum mode mode) {
@@ -115,6 +116,12 @@ static int compare(struct core_decoder *original, struct core_decoder *before,
             dcadec_frame_convert_bitstream(packet, &bytes, packet, size) < 0)
             return 1;
         if (core_parse(before, packet, bytes, flags, NULL)) return 2;
+        if (mode == LFE) {
+            // Read the eight decimated samples before LFE interpolation.
+            if (before->lfe_present != 2 || before->npcmblocks != 16) return 18;
+            fwrite(before->lfe_samples + MAX_LFE_HISTORY, sizeof(int), 8, stdout);
+            continue;
+        }
         if (mode == COUPLED) {
             int result = coupled_reference(before, hra, packet, bytes, flags);
             if (result) return result;
@@ -188,12 +195,13 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--hra")) mode = HIGH;
     else if (argc == 2 && !strcmp(argv[1], "--stereo-hd")) mode = STEREO;
     else if (argc == 2 && !strcmp(argv[1], "--xxch-mix")) mode = MIX;
+    else if (argc == 2 && !strcmp(argv[1], "--lfe")) mode = LFE;
     else if (argc == 2 && !strcmp(argv[1], "--coupled")) mode = COUPLED;
     else if (argc == 2 && !strcmp(argv[1], "--double-rate")) flags |= DCADEC_FLAG_CORE_SYNTH_X96;
     else if (argc != 1) return 7;
     struct core_decoder *original = ta_znew(NULL, struct core_decoder);
     struct core_decoder *before = ta_znew(NULL, struct core_decoder);
-    const bool extension = mode != CORE;
+    const bool extension = mode != CORE && mode != LFE;
     struct exss_parser *hra = extension ? ta_znew(NULL, struct exss_parser) : NULL;
     int result = original && before && (!extension || hra)
         ? compare(original, before, flags, hra, mode) : 8;

@@ -159,9 +159,10 @@ def convert(bed, rate, output):
     ratio = high // low
     taps = np.asarray(prototype(low, high))
     radius = len(taps)//2
-    x = bed.reshape(-1, 8)
+    channels = bed.shape[-1]
+    x = bed.reshape(-1, channels)
     if rate == low:
-        up = np.zeros((len(x)*ratio, 8))
+        up = np.zeros((len(x)*ratio, channels))
         up[::ratio] = x
         x = up
     y = np.stack([np.convolve(ch, taps)[radius:radius+len(x)] for ch in x.T], axis=1)
@@ -170,8 +171,8 @@ def convert(bed, rate, output):
     else:
         phases = taps[:-1].reshape(-1, ratio).sum(axis=0)
         phases[0] += taps[-1]
-        y.reshape(-1, ratio, 8)[:] /= phases[:, None]
-    return y.astype(np.float32).reshape(len(bed), -1, 8)
+        y.reshape(-1, ratio, channels)[:] /= phases[:, None]
+    return y.astype(np.float32).reshape(len(bed), -1, channels)
 
 
 def reference(tracks, rates, masks, begin, delta):
