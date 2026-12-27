@@ -10,7 +10,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <span>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -42,14 +42,11 @@ class CoreAudioDelivery {
     std::uint64_t scheduled_{}; // All HAL frames, including any silent tail.
     using Origin = std::pair<double, double>;
     Origin latest_origin_{}, last_origin_{};
-    // Each entry starts a run of writes with the same output phase.
-    struct Write { std::uint64_t start; double output; };
-    std::vector<Write> history_;
-    std::uint64_t runs_{};
-    // Retain writes that finish IEC periods separately. Even one-frame
-    // callbacks with changing phases leave at least 64 full boundaries.
-    std::array<Write, 64> boundaries_{};
-    std::uint64_t boundary_writes_{};
+    // Two independently indexed rings share one allocation. Each stores
+    // the original HAL output time, including any sub-frame phase.
+    struct Times { double change, boundary; };
+    std::vector<Times> history_;
+    std::uint64_t runs_{}, boundary_writes_{};
     CoreAudioAc3::Clock clock_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
@@ -81,16 +78,24 @@ class CoreAudioDelivery {
         return cursor_ == filled_ && peek_(queue_, &next) == OOA_TRANSPORT_END;
     }
 
-    static const Write* write_at(std::span<const Write> history, std::uint64_t entries,
-                                 std::uint64_t frame) noexcept {
-        const auto oldest = entries > history.size() ? entries - history.size() : 0;
+    std::optional<Origin> phase_at(double Times::*field, std::uint64_t entries,
+                                   std::uint64_t frame) const noexcept {
+        const auto time = [&](std::uint64_t i) { return history_[i % history_.size()].*field; };
+        // Each accepted output t has one integer start s with
+        // |t - first_sample_ - s| < 0.5. Thus s <= frame exactly when
+        // t - frame < first_sample_ + 0.5, even across time zero.
+        const auto limit = exact_sum(first_sample_, 0.5);
+        const auto oldest = entries > history_.size() ? entries - history_.size() : 0;
         auto first = oldest, end = entries;
         while (first < end) {
             const auto mid = first + (end - first) / 2;
-            if (history[mid % history.size()].start <= frame) first = mid + 1;
+            if (origin(time(mid), frame) < limit) first = mid + 1;
             else end = mid;
         }
-        return first == oldest ? nullptr : &history[(first - 1) % history.size()];
+        if (first == oldest) return std::nullopt;
+        const auto output = time(first - 1);
+        // Recover s without rounding the difference to a half-frame.
+        return origin(output, elapsed(exact_sum(first_sample_, -0.5), output));
     }
 
     void advance_clock(double now, std::uint64_t count) noexcept {
@@ -101,10 +106,10 @@ class CoreAudioDelivery {
         if (done == count || runs_ == 1) return;
 
         // The sparse history covers only the last frame of each period.
-        const auto* write = write_at(history_, runs_, done);
-        if (!write && (done + 1) % packet_.frames == 0)
-            write = write_at(boundaries_, boundary_writes_, done);
-        if (write && origin(now, done + 1) >= origin(write->output, write->start)) ++done;
+        auto phase = phase_at(&Times::change, runs_, done);
+        if (!phase && (done + 1) % packet_.frames == 0)
+            phase = phase_at(&Times::boundary, boundary_writes_, done);
+        if (phase && origin(now, done + 1) >= *phase) ++done;
     }
 
 protected:
@@ -178,13 +183,13 @@ protected:
         // may arrive in a later callback containing only HAL silence.
         if (copied) {
             if (!start || output_origin != last_origin_)
-                history_[runs_++ % history_.size()] = {start, output};
+                history_[runs_++ % history_.size()].change = output;
             last_origin_ = output_origin;
             latest_origin_ = start ? std::max(latest_origin_, last_origin_) : last_origin_;
             const auto count = start + copied / stride;
             // One write can cover several period ends on the same clock.
             if (start / packet_.frames != count / packet_.frames)
-                boundaries_[boundary_writes_++ % boundaries_.size()] = {start, output};
+                history_[boundary_writes_++ % history_.size()].boundary = output;
             submitted_.store(count);
         }
         // An exact fill can finish the last period without another read.
@@ -214,8 +219,8 @@ public:
         const auto evidence = match(stream, requested);
         if (evidence != Evidence::documented && evidence != Evidence::experimental) return false;
         packet_ = *packet;
-        // Retain a whole IEC period before the latest write, even with
-        // one HAL frame per callback and a new phase on every callback.
+        // Keep a full IEC period before the latest phase change and
+        // the same number of timestamps for writes ending periods.
         history_.resize(packet_.frames + 1);
         format_id_ = format_id;
         hal_frames_per_queue_frame_ = first.carrier_channels / 2;

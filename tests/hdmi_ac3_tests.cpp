@@ -324,26 +324,44 @@ void period_clock() {
         const auto clock = out.stop(2 * period - 0.25);
         CHECK(clock && clock->elapsed_frames == 2 * period);
     }
-    // AU 65 reuses the first AU's slot with an earlier phase.
-    // AU 2 still has its own boundary after the write history wraps.
+    // The last period uses one frame per callback. The first AU's
+    // boundary has been overwritten with an earlier phase. The second
+    // still has its own boundary after the per-write records wrap.
+    constexpr unsigned completed = period + 2;
     for (const unsigned boundary : {1u, 2u}) {
         Source source;
-        CHECK(source.api.prepare_output(source.queue, 66) == OOA_TRANSPORT_OK);
-        for (const auto& frame : eac3_fixture::numbered_ac3_mono(66)) source.push(frame);
+        CHECK(source.api.prepare_output(source.queue, completed + 1) == OOA_TRANSPORT_OK);
+        for (const auto& frame : eac3_fixture::numbered_ac3_mono(completed + 1)) source.push(frame);
         source.finish();
         CoreAudioDelivery out;
         CHECK(out.prime(source.queue));
-        Bytes wire(4 * (65 * period + 1));
+        Bytes wire(4 * (completed * period + 1));
         const auto write = [&](unsigned start, unsigned length, double phase) {
-            out.render(wire.data() + 4 * start, 4 * length, start - 66. * period, start + phase);
+            out.render(wire.data() + 4 * start, 4 * length, start - (completed + 1.) * period, start + phase);
         };
         write(0, 1, 0.);
         write(1, period - 1, 0.25);
-        for (unsigned i = 1; i < 64; ++i) write(i * period, period, i % 2 ? -0.25 : 0.25);
-        for (unsigned i = 64 * period; i <= 65 * period; ++i) write(i, 1, i % 2 ? -0.25 : 0.25);
+        for (unsigned i = 1; i < completed - 1; ++i) write(i * period, period, i % 2 ? -0.25 : 0.25);
+        for (unsigned i = (completed - 1) * period; i <= completed * period; ++i)
+            write(i, 1, i % 2 ? -0.25 : 0.25);
         CHECK(std::equal(wire.begin(), wire.end(), source.wire.begin()));
         const auto clock = out.stop(boundary * period - 0.25);
         CHECK(clock && clock->elapsed_frames == (boundary == 1 ? period - 1 : 2 * period));
+    }
+    // Output minus the first sample rounds to an exact half-frame in
+    // either direction. The sign of the low part determines the start
+    // of the write that completed AU 2, even after crossing zero.
+    for (const double edge : {-0.5, 0.5}) {
+        Source source;
+        for (const auto& frame : eac3_fixture::numbered_ac3_mono(3)) source.push(frame);
+        CoreAudioDelivery out;
+        CHECK(out.prime(source.queue));
+        Bytes block(2 * period * 4);
+        out.render(block.data(), (2 * period - 1) * 4, -4000, 1. - 2 * period);
+        out.render(block.data(), 4, -128, std::nextafter(edge, 0.));
+        out.render(block.data(), 4, -64, 1.25);
+        const auto clock = out.stop(std::nextafter(1. + edge, 1.));
+        CHECK(clock && clock->elapsed_frames == (edge < 0 ? 3072 : 3071));
     }
     // Measuring back from the end of the write would round the instant
     // just before the second AU up to its boundary.

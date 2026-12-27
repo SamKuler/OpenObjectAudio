@@ -600,7 +600,7 @@ void stop_during_validation(const ooa_transport_api_v1& api, ooa_transport* queu
 // equal the uninterrupted carrier. Each AC-3 frame is independent.
 void unplug_recovery(const ooa_transport_api_v1& api) {
     constexpr unsigned units = 4, period = 1536, block_frames = 512, latency = 128;
-    const auto frames = eac3_fixture::numbered_ac3_mono(units);
+    auto frames = eac3_fixture::numbered_ac3_mono(units);
     ooa_transport* handle{};
     CHECK(api.create(OOA_TRANSPORT_AC3, &handle) == OOA_TRANSPORT_OK);
     CHECK(api.prepare_output(handle, units) == OOA_TRANSPORT_OK);
@@ -608,7 +608,7 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
     const auto refill = [&](unsigned from, Bytes* wire) {
         CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
         ooa_transport_result r{};
-        for (unsigned i = from; i < units; ++i) {
+        for (unsigned i = from; i < frames.size(); ++i) {
             CHECK(api.push(handle, frames[i].data(), static_cast<UInt32>(frames[i].size()), &r) == OOA_TRANSPORT_OK);
             for (unsigned b = 0; wire && b < r.burst_count; ++b)
                 wire->insert(wire->end(), r.bursts[b].bytes, r.bursts[b].bytes + r.bursts[b].byte_count);
@@ -643,11 +643,12 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         refill(resume, nullptr);
         hal.device_gone = hal.stream_gone = false; // Reconnected, reusing both IDs.
         CHECK(sink.start(device, stream, handle).state == State::running);
+        const auto remaining = (static_cast<unsigned>(frames.size()) - resume) * period;
         Bytes resumed;
         for (unsigned n = 0; sink.status().state == State::running; ++n)
-            cycle(sink, n, 0, (units - resume) * period, resumed);
+            cycle(sink, n, 0, remaining, resumed);
         const auto [drained, end] = sink.stop_with_clock();
-        CHECK(drained.state == State::drained && drained.submitted_frames == (units - resume) * period);
+        CHECK(drained.state == State::drained && drained.submitted_frames == remaining);
         CHECK(end && end->elapsed_frames == drained.submitted_frames && end->wakeup_sample == now.mSampleTime);
         CHECK(drained.first_output_sample == latency && !drained.cleanup_pending && hal.listeners.empty());
         received.insert(received.end(), resumed.begin(), resumed.end());
@@ -743,39 +744,6 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         CHECK(clock && clock->elapsed_frames == (sample < first_end ? period - 1 : period));
         hal.current = {};
         verify_resume(sink, received, *clock);
-    }
-
-    // Schedule three AUs with a different output phase on each frame.
-    // The first AU has left the write history when the device reaches it.
-    const auto early_end = origin + period - 0.25;
-    for (bool unplug : {false, true}) {
-        for (double sample : {std::nextafter(early_end, 0.), early_end, std::nextafter(early_end, early_end + 1)}) {
-            CoreAudioAc3 sink;
-            refill(0, nullptr);
-            CHECK(sink.start(device, stream, handle).state == State::running);
-            // On unplug only the last wakeup supplies a clock. A manual
-            // stop samples the device one frame after the last wakeup.
-            const auto last = 3 * period - (unplug ? 1u : 0u);
-            Bytes received(3 * period * 4);
-            for (unsigned i = 0; i < 3 * period; ++i) {
-                AudioBufferList output{1, {{2, 4, received.data() + 4 * i}}};
-                now.mSampleTime = sample - (last - i);
-                out.mSampleTime = origin + i + (!i ? 0. : i % 2 ? -0.25 : 0.25);
-                hal.cycle(&now, &input, &now, &output, &out);
-            }
-            CHECK(std::equal(received.begin(), received.end(), full.begin()));
-            if (unplug) remove_output(true);
-            else {
-                hal.current.mFlags = kAudioTimeStampSampleTimeValid;
-                hal.current.mSampleTime = sample;
-            }
-            const auto [status, clock] = sink.stop_with_clock();
-            CHECK(status.state == (unplug ? State::interrupted : State::stopped));
-            CHECK(status.submitted_frames == 3 * period && clock && clock->wakeup_sample == now.mSampleTime);
-            CHECK(clock->elapsed_frames == (sample < early_end ? period - 1 : period));
-            hal.current = {};
-            verify_resume(sink, received, *clock);
-        }
     }
 
     enum Fault { halted, during_query, failed, invalid, unavailable };
@@ -940,6 +908,47 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         const auto confirmed = before > 1 ? (before - 1) * block_frames - latency : 0;
         CHECK(clock->elapsed_frames == confirmed);
         verify_resume(sink, received, *clock);
+    }
+
+    // The final AU changes phase every frame, evicting the first AU
+    // from the write history. Also span more than 64 IEC boundaries.
+    const auto early_end = origin + period - 0.25;
+    for (const unsigned queued : {3u, 129u}) {
+        frames = eac3_fixture::numbered_ac3_mono(queued + 1);
+        CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+        CHECK(api.prepare_output(handle, queued + 1) == OOA_TRANSPORT_OK);
+        full.clear();
+        for (bool unplug : {false, true}) {
+            for (double sample : {std::nextafter(early_end, 0.), early_end, std::nextafter(early_end, early_end + 1)}) {
+                CoreAudioAc3 sink;
+                refill(0, full.empty() ? &full : nullptr);
+                CHECK(sink.start(device, stream, handle).state == State::running);
+                // On unplug only the last wakeup supplies a clock. A manual
+                // stop samples the device one frame after the last wakeup.
+                const auto last = queued * period - (unplug ? 1u : 0u);
+                Bytes received(queued * period * 4);
+                for (unsigned i = 0, index = 0; i < queued * period; ++index) {
+                    const unsigned length = i < 2 * period || i >= (queued - 1) * period ? 1 : period;
+                    AudioBufferList output{1, {{2, 4 * length, received.data() + 4 * i}}};
+                    now.mSampleTime = sample - (last - i);
+                    out.mSampleTime = origin + i + (!index ? 0. : index % 2 ? -0.25 : 0.25);
+                    hal.cycle(&now, &input, &now, &output, &out);
+                    i += length;
+                }
+                CHECK(std::equal(received.begin(), received.end(), full.begin()));
+                if (unplug) remove_output(true);
+                else {
+                    hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+                    hal.current.mSampleTime = sample;
+                }
+                const auto [status, clock] = sink.stop_with_clock();
+                CHECK(status.state == (unplug ? State::interrupted : State::stopped));
+                CHECK(status.submitted_frames == queued * period && clock && clock->wakeup_sample == now.mSampleTime);
+                CHECK(clock->elapsed_frames == (sample < early_end ? period - 1 : period));
+                hal.current = {};
+                verify_resume(sink, received, *clock);
+            }
+        }
     }
     api.destroy(handle);
 }
