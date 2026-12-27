@@ -14,6 +14,7 @@ from cli_tests import box, ebml, matroska_tracks, mkv_audio, wav_payload
 from dts_express import bitrate_units, content, ecs_signals, embedded_unit, run, subwoofer, tonal, wide_mix, wrap
 from dts_express_presentations import multiplex, programme_units, reordered
 from dts_lbr_short_grid import envelope
+from fixtures.dts_hd_file import aupr, programmes
 from fixtures.dts_lbr_downmix import coefficients, stereo_pairs
 from fixtures.dts_lbr_residual import chunk, le
 from dts_mp4_cli import clip, rows
@@ -24,10 +25,12 @@ OPTION = "--dts-native-express"
 STEREO = "--dts-native-express-stereo"
 
 
-def selection(stream, presentation):
+def selection(stream, presentation, lfe_bits=None):
     args = ["--stream", str(stream)]
     if presentation is not None:
         args += ["--presentation", str(presentation)]
+    if lfe_bits is not None:
+        args += ["--lbr-lfe-bits", str(lfe_bits)]
     return args
 
 
@@ -81,8 +84,9 @@ class ExpressContainers(unittest.TestCase):
         self.assertEqual(out.returncode, 0, (args, out.stderr))
         return rows(out.stdout)
 
-    def inspect(self, path, track, stream, offsets, *, presentation=None):
-        report = self.invoke(cli, "inspect", path, OPTION, *selection(stream, presentation))
+    def inspect(self, path, track, stream, offsets, *, presentation=None, lfe_bits=None):
+        report = self.invoke(cli, "inspect", path, OPTION, *selection(stream, presentation, lfe_bits))
+        self.assertEqual(report[0].get("lbr_lfe_bits_override"), lfe_bits)
         self.assertEqual((report[0]["stream"], report[0]["sample_rate"]), (stream, track.rate))
         self.assertEqual(report[0]["codec"], "dts_native_express_v1")
         frames = [row for row in report if row["type"] == "frame"]
@@ -103,7 +107,8 @@ class ExpressContainers(unittest.TestCase):
         self.assertEqual(unpack_from("<HI", data, data.index(b"fmt ") + 10), (channels, rate))
         return wav_payload(wave)
 
-    def compare(self, path, track, stream, windows, binaural=False, *, presentation=None, profile=OPTION):
+    def compare(self, path, track, stream, windows, binaural=False, *, presentation=None, profile=OPTION,
+                lfe_bits=None):
         raw = self.work / "source.dts"
         raw.write_bytes(b"".join(track.samples))
         channels = 2 if binaural else track.waveforms
@@ -118,7 +123,7 @@ class ExpressContainers(unittest.TestCase):
         self.assertTrue(any(array("f", full)))
         self.assertEqual(len(full), len(track.samples) * track.ticks * track.rate // track.clock * 4 * channels)
         expected = b"".join(clip(full, a, b, channels) for a, b in windows)
-        selected = selection(stream, presentation)
+        selected = selection(stream, presentation, lfe_bits)
         rendered = self.render(path, target, track.rate, channels, *selected, profile=profile)
         # An identity speaker mix can turn -0 into +0. Check every float,
         # then use the exact rendered bytes for random access.
@@ -133,6 +138,88 @@ class ExpressContainers(unittest.TestCase):
         slices = self.render(path, target, track.rate, channels, *selected,
                              "--ranges", schedule, "--interval", "1024", profile=profile)
         self.assertEqual(slices, b"".join(clip(rendered, a, a + n, channels) for a, n in cuts))
+
+    def test_lfe_precision(self):
+        # The two assets have opposite declaration errors. A programme
+        # selects one logical asset even as the ExSS descriptors swap.
+        base = express(channels=6)
+        payloads = [chunk(10, le(4096 | ((i % 2) << 15), 16) + le(52, 8) + le(4, 4) * 64) + tonal(5)
+                    for i in range(6)]
+        narrow = tuple(wrap(payload) for payload in payloads)
+        frame = bytearray(wrap(content()))
+        frame[36 + 10] &= ~1  # LBR 16, ExSS ceiling 24.
+        wide = (bytes(frame),) * len(payloads)
+        correct = (replace(base, samples=(wrap(content()),) * len(payloads)),
+                   replace(base, samples=tuple(wrap(payload, depth=16) for payload in payloads)))
+
+        def verify(path, index, stream, offsets, windows, *, binaural=False):
+            bits = 16 if index == 1 else 24
+            reference = correct[index or 0]
+            self.reject_selection(path, stream, index)
+            self.inspect(path, reference, stream, offsets, presentation=index, lfe_bits=bits)
+            if self.caps["features"]["scene_render"]:
+                self.compare(path, reference, stream, windows, presentation=index, lfe_bits=bits)
+                if binaural and self.caps["dts_native_express_binaural_seek"]:
+                    self.compare(path, reference, stream, windows, True, presentation=index, lfe_bits=bits)
+
+        raw = self.work / "precision.dts"
+        raw.write_bytes(b"".join(wide))
+        verify(raw, None, 0, [i * len(wide[0]) for i in range(6)], [(0, 4096), (4096, 24576)])
+
+        frames = tuple(multiplex(pair, order=(0, 1) if i % 2 else (1, 0))
+                       for i, pair in enumerate(zip(narrow, wide)))
+        offsets = [i * len(frames[0]) for i in range(6)]
+        hd = self.work / "precision.dtshd"
+        data, origin = programmes(b"".join(frames), [aupr(i, 6, 48000, 4096, 97, 23000, 15) for i in range(2)])
+        hd.write_bytes(data)
+        verify(hd, 1, 0, [origin + i for i in offsets], [(97, 4096), (4096, 23097)])
+
+        mkv = self.work / "precision.mkv"
+        mkv.write_bytes(matroska_tracks(
+            [mkv_entry(1), mkv_entry(6, codec_delay_ns=125000)],
+            [(1, 0, wrap(tonal(1), groups=1), 0),
+             (2, 0, frames[:3], 120000000, "fixed", 256),
+             (2, 256, frames[3:], -130000000, "ebml", 256)]))
+        for index in (0, 1):
+            verify(mkv, index, 1, offsets, [(6, 6528), (18528, 24576)])
+
+        multi = replace(base, samples=frames, fourcc=b"dtsh", udts=base.udts[:-1] + b"\x80",
+                        clock=90000, ticks=7680, edits=((361, 7201), (21304, 9803)))
+        mp4 = self.work / "precision.mp4"
+        for fragmented in (False, True):
+            data, positions = movie(pcm_track(), multi, movie_clock=48000, fragmented=fragmented, fragment_size=2)
+            mp4.write_bytes(data)
+            verify(mp4, 1, 1, positions[1], [(193, 7394), (11363, 21166)], binaural=fragmented)
+
+    def test_lfe_precision_scope(self):
+        raw = self.work / "lfe-errors.dts"
+        frame = wrap(content())
+        raw.write_bytes(frame)
+        for mode in ((), (STEREO,), ("--dts-native-auto",), (OPTION, "--segment", "0"),
+                     (OPTION, "--segment", "all")):
+            result = subprocess.run([cli, "inspect", raw, *mode, "--lbr-lfe-bits", "24"], capture_output=True)
+            self.assertEqual(result.returncode, 2, (mode, result.stderr))
+        self.reject_selection(raw, 0, None, 2, lfe_bits=20)
+        self.reject_selection(raw, 0, None, lfe_bits=16)
+
+        # A fixed width must survive a continuation without a sync header.
+        # Even a range before a malformed AU requires a valid seek index.
+        bad = bytes((10, 35, 0, 16, 52)) + bytes(32)
+        first = bytearray(frame)
+        first[36 + 10] &= ~1
+        raw.write_bytes(first + wrap(bad + tonal(5), init=0, static=False))
+        result = subprocess.run([cli, "inspect", raw, OPTION, "--lbr-lfe-bits", "24"], capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        diagnostic = json.loads(result.stderr.splitlines()[0])
+        self.assertEqual((diagnostic["au"], diagnostic["sample"], diagnostic["byte"]), (1, 4096, len(first) + 36))
+        if self.caps["features"]["scene_render"]:
+            schedule = self.work / "before-error.txt"
+            schedule.write_text("0 10\n", encoding="ascii")
+            dest = self.work / "before-error.wav"
+            result = subprocess.run([cli, "render", raw, OPTION, "--lbr-lfe-bits", "24",
+                                     "--target", "5.1", "--ranges", schedule, "-o", dest], capture_output=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(dest.exists())
 
     def test_elementary_clocks(self):
         path = self.work / "stereo.dts"
@@ -412,8 +499,8 @@ class ExpressContainers(unittest.TestCase):
             self.assertEqual(report["speakers"], ref["speakers"])
             self.assertEqual(output.read_bytes(), pcm)
 
-    def reject_selection(self, path, stream, index, status=1):
-        args = [path, OPTION, *selection(stream, index)]
+    def reject_selection(self, path, stream, index, status=1, *, lfe_bits=None):
+        args = [path, OPTION, *selection(stream, index, lfe_bits)]
         result = subprocess.run([cli, "inspect", *args], capture_output=True)
         self.assertEqual(result.returncode, status, (args, result.stderr))
         if self.caps["features"]["scene_render"]:
@@ -538,6 +625,7 @@ class ExpressContainers(unittest.TestCase):
         pair = (surround, surround)
         raw.write_bytes(multiplex(pair) + multiplex(pair, masks=(1, 2), order=(0, 1)))
         self.reject_selection(raw, 0, 0)
+        self.reject_selection(raw, 0, 0, lfe_bits=24)
 
     def test_rejects_misdeclared_tracks(self):
         track = express()

@@ -201,6 +201,8 @@ protected:
                 } else if (express || xll || ma || mix || automatic) {
                     minor = automatic ? 101 : mix ? 43 : ma ? 18 : xll ? 25 : 21;
                     if (embedded) minor = 40;
+                    else if (express && (input.required_flags & (OOA_DTS_EXPRESS_LFE16 | OOA_DTS_EXPRESS_LFE24)))
+                        minor = 128;
                     else if (express && input.required_flags == OOA_DTS_SELECT_EXPRESS_PRESENTATION) minor = 24;
                     constexpr std::array rates{8000u, 12000u, 16000u, 22050u, 24000u, 32000u, 44100u, 48000u,
                                                64000u, 88200u, 96000u, 128000u, 176400u, 192000u};

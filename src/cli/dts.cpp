@@ -309,6 +309,7 @@ json::object dts_input(const DtsTrack *track, const DtsOptions &options, uint32_
     }
     if (options.exss_presentation || options.hd_file)
         row["presentation"] = options.exss_presentation.value_or(0);
+    if (options.lbr_lfe_bits) row["lbr_lfe_bits_override"] = options.lbr_lfe_bits;
     if (options.uhd_presentation) row["dts_uhd_presentation"] = *options.uhd_presentation;
     if (options.panner) row["dts_panner"] = options.panner->name;
     if (options.playback_enabled()) {
@@ -637,6 +638,10 @@ ooa_dts_config dts_reader_config(const ooa_api_v1 &api, const DtsOptions &option
             throw std::runtime_error("--dts-mix-drc requires libooa ABI 1.44");
         const bool resample = options.hd->kind == DtsHdKind::mix && dts_exss_mix_resample(api);
         config = options.hd_reader(options.hd->presentation, resample);
+        if (options.lbr_lfe_bits) {
+            if (api.abi_minor < 128) throw std::runtime_error("--lbr-lfe-bits requires libooa ABI 1.128");
+            config.required_flags |= options.lbr_lfe_bits == 16 ? OOA_DTS_EXPRESS_LFE16 : OOA_DTS_EXPRESS_LFE24;
+        }
         if (config.presentation == OOA_DTS_HD_OBJECTS_V1 && dts_hd_expanded_sources(api))
             config.required_flags |= OOA_DTS_HD_EXPANDED_SOURCES;
     } else if (options.ace) {

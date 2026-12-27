@@ -34,6 +34,7 @@ struct DtsPanner {
 
 struct DtsOptions : DtsHdPlayback {
     const DtsHdProfile *hd{}; // Null selects DTS-UHD.
+    unsigned lbr_lfe_bits{}; // Zero follows the LBR initialization.
     std::optional<ooa_dts_ace_options> ace; // Full-channel mix.
     uint32_t ace_spectral_profile{};
     std::optional<uint32_t> uhd_presentation; // Ordinal among selectable presentations.

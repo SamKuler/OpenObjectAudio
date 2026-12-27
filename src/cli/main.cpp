@@ -156,6 +156,7 @@ void usage() {
                  "--dts-native-fixed-heights requires the verified four-channel height extension for 7.1.4.\n"
                  "--dts-start-at-xll starts when every active XLL asset has a complete frame.\n"
                  "--dts-native-express [--presentation N] selects a DTS Express channel bed.\n"
+                 "With --dts-native-express, --lbr-lfe-bits 16|24 specifies a known LFE ADPCM predictor width.\n"
                  "--dts-native-express-stereo [--presentation N] selects the asset's embedded stereo pair.\n"
                  "For native DTS-HD readers, --presentation 0..7 selects a programme in the highest ExSS directory.\n"
                  "--dts-native-mix --presentation N combines the programme's active assets using its mix metadata.\n"
@@ -394,6 +395,7 @@ Options parse(int argc, char **argv) {
         flags.add_options()("presentation", po::value<int64_t>(), "IAMF mix_presentation_id or native DTS-HD presentation")(
             "dts-start-at-xll", po::bool_switch(&o.dts.start_at_xll), "preroll until all active XLL assets are ready")(
             "dts-mix-drc", po::value<int>(), "DTS-HD pre-mix DRC percentage")(
+            "lbr-lfe-bits", po::value<int>(), "DTS Express LFE predictor width")(
             "dts-uhd", "read DTS-UHD XLL scenes")(
             "dts-native-ace", "read a DTS-UHD full-channel ACE mix")(
             "dts-ace-order", po::value<std::string>(), "speaker roles in encoded order")(
@@ -568,6 +570,12 @@ Options parse(int argc, char **argv) {
             throw po::error(std::string("--") + profile.option + " is incompatible with DTS-UHD options");
         o.dts.hd = &profile;
         o.dts_scene = true;
+    }
+    if (vars.count("lbr-lfe-bits")) {
+        if (!vars.count(native_express.option)) throw po::error("--lbr-lfe-bits requires --dts-native-express");
+        const auto bits = vars["lbr-lfe-bits"].as<int>();
+        if (bits != 16 && bits != 24) throw po::error("--lbr-lfe-bits expects 16 or 24");
+        o.dts.lbr_lfe_bits = static_cast<unsigned>(bits);
     }
     if (vars.count("dts-uhd-presentation")) {
         if (vars.count("dts-object"))
