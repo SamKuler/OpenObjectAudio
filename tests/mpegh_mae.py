@@ -220,6 +220,32 @@ class MaeHost(unittest.TestCase):
             reader.select(controls=(Control(77, on=True),))
             self.check_pcm(next(output), dry[N:])
 
+    def test_switch_after_multiple_channel_groups(self):
+        if library.abi < (1, 129):
+            self.skipTest('multiple channel groups before objects require ABI 1.129')
+        # Group 48 owns the front pair. Switch 7 replaces it with
+        # objects X and Y. C/LFE and Rs/Ls keep their physical outputs.
+        cfg, a, b = oam.grouped(channel_groups=oam.SPLIT_BED, lengths=True)
+        scene = mae.scene([mae.group(24, (8,)), mae.group(48, (5, 4), position=True),
+                           mae.group(77, (6, 7), position=True), mae.group(19, (1, 3, 0, 2))],
+                          maximum=8, switches=[mae.SWITCH])
+        dry = oam.split_reference()
+        with library.mpegh_reader(objects=True, mae=True, positions=True) as reader:
+            data = mhas(cfg, scene, a, b)
+            output = reader.decode(data[i:i+3] for i in range(0, len(data), 3))
+            first = next(output)
+            self.assertEqual((first.bed_channels, first.cicp_layout, first.cicp_speakers), (6, 0, (2, 3, 5, 4, 0, 1)))
+            self.check_pcm(first, scaled(dry[:N], 0, 0, 0, 0, 0, 0, None, None, 0))
+            reader.select(controls=[Control(7, switch_group=True, member=77, gain_db=-3, position=(15, 0, 2)),
+                                    Control(24, on=False)])
+            second, = output
+            self.check_pcm(second, scaled(dry[N:], 0, 0, 0, 0, None, None, -3, -3, None))
+            self.assertEqual([(u.signal_index, u.first.azimuth, u.last.azimuth, u.last.radius)
+                              for u in second.object_updates[:3]],
+                             [(6, -30, 45, 2), (7, 30, -15, 2), (8, -30, 30, 1)])
+            reader.reset()
+            self.assertEqual(next(reader.decode([data])).pcm, first.pcm)
+
     def test_zero_gain_code(self):
         # The preset's code zero is finite (-95.5 dB). The group's zero
         # lower-limit code instead permits finite gains below -63 dB.

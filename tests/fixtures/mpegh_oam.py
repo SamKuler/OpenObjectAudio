@@ -2,6 +2,7 @@
 """MPEG-H LC and Baseline point objects with an optional channel bed."""
 from .mpegh_bed import ELEMENTS, LAYOUTS, audio_bits, reference as bed_reference
 from .mpegh_downmix import escaped
+from .mpegh_explicit import flexible
 from .mpegh_fd import N, align, bits, reference as cosine
 
 
@@ -184,7 +185,14 @@ def reference(bed=False, *, preroll=False, bed_cicp=0):
     return [direct + pair for direct, pair in zip(bed_reference(cicp, preroll=preroll), objects)]
 
 
-def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat_pair=True,
+# C/LFE by index, right-first surrounds by angle, L/R from the reference.
+# Each pair names the grouping of the spectral bins on the wire.
+SPLIT_BED = (('01' '00001' '0000010' '0000011', (('S', (9,)), ('F', (1,)))),
+             (flexible(((-110, 0), True)), (('P', (11, 10)),)),
+             ('', (('P', (4, 5)),)))
+
+
+def grouped(*, bed=False, channel_groups=(), preroll=False, lengths=False, nonuniform=False, repeat_pair=True,
             z_elevation_code=0, z_nonuniform=None, uniform_width=0, pair_update=DELTA, reuse_preroll_pair=False):
     """A 256-sample X/Y group and a 1024-sample Z group with priority."""
     # X and Y trade sides between samples 255 and 767. Only the second
@@ -205,17 +213,25 @@ def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat
     pair = align('10' '000011' '00' + str(int(not nonuniform)))
     single = align('1101' + str(int(not z_nonuniform)))
     header = word(12, 8) + '00011' '001' '01' '00' '000010'
-    groups = word(1 + bed, 5) + ('000' '00001' '0' if bed else '') + '001' '00001' '001' '00000'
-    entries = [('11' '0011' '0000' '00' if preroll else ''), ELEMENT['P'] if bed else '',
+    if bed:
+        channel_groups = (('', (('P', (4, 5)),)),)
+    groups = word(1 + len(channel_groups), 5)
+    speakers = []
+    for layout, elements in channel_groups:
+        count = sum(len(bins) for _, bins in elements)
+        groups += '000' + word(count - 1, 5) + ('1' + layout if layout else '0')
+        speakers.extend(elements)
+    groups += '001' '00001' '001' '00000'
+    entries = [('11' '0011' '0000' '00' if preroll else ''), *(ELEMENT[k] for k, _ in speakers),
                '11' '0101' '0010' '01' + bits(pair), ELEMENT['P'],
                '11' '0101' '0001' '1' + word(len(z) - 1, 8) + '0' + bits(single), ELEMENT['S']]
-    config = align(header + groups + word(3 + bed + preroll, 4) + str(int(lengths)) + ''.join(entries) + '0')
+    config = align(header + groups + word(3 + len(speakers) + preroll, 4) + str(int(lengths)) + ''.join(entries) + '0')
 
     def unit(i, p, s, roll_bits):
         def audio(kind, bins):
             value = audio_bits(2, i, sequence=kind, frequencies=bins)
             return (word(len(value), 16) if lengths else '') + value
-        return align(str(1-i) + roll_bits + (audio('P', (4, 5)) if bed else '') +
+        return align(str(1-i) + roll_bits + ''.join(audio(k, bins) for k, bins in speakers) +
                      extension(p, segment='11' if p else '') + audio('P', (6, 7)) +
                      extension(s, use_default=not i) + audio('S', (8,)))
 
@@ -230,3 +246,11 @@ def grouped_reference(bed=False, preroll=False):
     first, second = ([(8, 1, 180)],), ([(9, -1, 184)],)
     z = cosine([first] * (1 + preroll) + [second])[-2*N:]
     return [(*row, sample) for row, (sample,) in zip(reference(bed, preroll=preroll), z)]
+
+
+def split_reference(preroll=False):
+    # Reorder the independent CICP 19 cosine reference into C, LFE,
+    # Rs, Ls, L, R, then append the three objects in both OAM groups.
+    source = bed_reference(19, preroll=preroll)
+    return [tuple(row[i] for i in (5, 3, 7, 6, 0, 1)) + xyz
+            for row, xyz in zip(source, grouped_reference(preroll=preroll))]

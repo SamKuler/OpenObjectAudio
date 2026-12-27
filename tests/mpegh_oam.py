@@ -147,6 +147,34 @@ class ObjectAudio(ObjectFile):
         mixed = align(raw[:second] + nonuniform[second:])
         self.decode(mhas(mixed, a, b), profile='mpegh-oam-spread', reject=True)
 
+    def test_multiple_channel_groups(self):
+        names = ['C', 'LFE', 'Rs', 'Ls', 'L', 'R']
+        for bare in (True, False):
+            cfg, a, b = oam.grouped(channel_groups=oam.SPLIT_BED, lengths=True, preroll=bare)
+            dry = oam.split_reference(bare)
+            report, pcm = self.decode(mhas(cfg, a, b))
+            self.assertEqual((report['profile'], report['cicp_layout'], report['speakers'], report['cicp_speakers']),
+                             ('mpegh_oam_fd', 0, names, [2, 3, 5, 4, 0, 1]))
+            self.assertEqual((report['bed_channels'], report['object_count'], report['channels']), (6, 3, 9))
+            compare('OAM', pcm, dry, speakers=names + ['X', 'Y', 'Z'])
+            units = [a, b] if bare else [mhas(cfg, a), packet(2, b)]
+            boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg) if bare else b''
+            for origin in (None, 2**36):
+                data, _ = wrap(*units, codec=b'mha1' if bare else b'mhm1', boxes=boxes, start=origin,
+                               sync=[True, False], edits=[(111, (origin or 0)+N-47)], edit_version=1)
+                _, cut = self.decode(data, *MOVIE)
+                stride = 4 * report['channels']
+                self.assertEqual(cut, pcm[stride*(N-47):stride*(N+64)])
+
+        # Keep the same payloads. Move the dedicated LFE onto C, alias
+        # the front pair in two groups or use two rear pairs with one role.
+        centre, surround, front = oam.SPLIT_BED
+        from fixtures.mpegh_explicit import flexible
+        for groups in (((flexible((3, False), (2, False)), centre[1]), surround, front),
+                       (centre, ('', surround[1]), front),
+                       (centre, (flexible((8, True)), surround[1]), (flexible((41, True)), front[1]))):
+            self.decode(mhas(*oam.grouped(channel_groups=groups)), reject=True)
+
     def test_single_object(self):
         # One object omits all fixed/common bits and keeps spread mutable.
         cfg = oam.config(sequence='S', step=N)

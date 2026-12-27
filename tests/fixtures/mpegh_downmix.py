@@ -68,7 +68,7 @@ def downmix_config(targets, *, kind=2, passive=True, immersive=False, phase_alig
     return out
 
 
-def grouped_config(layouts, matrices, *, active=False, level=0x0c, reference=2, target=2,
+def grouped_config(layouts, matrices=None, *, active=False, level=0x0c, reference=2, target=2,
                    preroll=False, lengths=False, sequence=None):
     """Groups inherit the reference layout or carry their own CICP override."""
     from .mpegh_oam import ELEMENT
@@ -83,6 +83,8 @@ def grouped_config(layouts, matrices, *, active=False, level=0x0c, reference=2, 
     if preroll:
         elements += '110011000000'
     elements += ''.join(ELEMENT[k] for k in sequence)
+    if matrices is None:
+        return align(header + directory + elements + '0')
     ext = downmix_config([(9, 1, target, matrices)], passive=not active)
     return align(header + directory + elements + '1' + extensions((1, ext)))
 

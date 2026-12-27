@@ -17,7 +17,7 @@ ooa streams decode mpegh-fd movie.mp4 original.f32le --coded-stream 1
 ooa streams decode mpegh-fd movie.mp4 edited.f32le --coded-stream 1 --timeline movie
 ```
 
-- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4 和 [Baseline Level 1–4](#baseline-profile) 的频域子集。`mpegh-fd` 默认交付单个声道组，须继承参考布局或指定完全相同的扬声器序列。选择[编码下混矩阵](#多个声道组的下混)时还可合并多个声道组。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)，`mpegh-oam-spread` 还接收[对象扩散](#对象扩散)。使用 AudioPreRoll 时须将其声明为首个元素。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。裸 MHAS 与[单轨 `mhm1`](mpegh-mp4.md#mhm1-支持范围)可携带[标签 2049 的提示音](mpegh-earcon.md)。默认按提示音自己的配置校验，主节目保持原来的采样时钟和增益。文件工具的 `mpegh-fd` 和 `mpegh-mae` 可用 `--earcon-mix ooa-v1` 显式选择[声床混音](mpegh-earcon.md#声床混音)。
+- [解码器](../../src/mpegh/fd.cpp)接收 LC Level 1–4 和 [Baseline Level 1–4](#baseline-profile) 的频域子集。`mpegh-fd` 按组顺序交付[一个或多个声道组](#多组声道的原样输出)。选择[编码下混矩阵](#多个声道组的下混)时还可合并多个声道组。`mpegh-oam` 读取[含点对象的节目](#低延迟对象元数据)，`mpegh-oam-spread` 还接收[对象扩散](#对象扩散)。使用 AudioPreRoll 时须将其声明为首个元素。主流可重复相同配置，当前序列须保持标签和配置不变。控制包包括同步、同步间隙、填充、缓冲信息和逐帧裁剪。按 [ISO/IEC 23008-3:2026/FDAM 1 表 226](https://standards.iteh.ai/catalog/standards/iso/18520d32-7c8b-4c00-a56c-4203e4477872/iso-iec-23008-3-2026-amd-1) 跳过应用自定义类型 128–261、390–517。裸 MHAS 与[单轨 `mhm1`](mpegh-mp4.md#mhm1-支持范围)可携带[标签 2049 的提示音](mpegh-earcon.md)。默认按提示音自己的配置校验，主节目保持原来的采样时钟和增益。文件工具的 `mpegh-fd` 和 `mpegh-mae` 可用 `--earcon-mix ooa-v1` 显式选择[声床混音](mpegh-earcon.md#声床混音)。
 - **帧内填充**。`ID_EXT_ELE_FILL`（[类型 0](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)）可位于首个声道元素之前、声道元素之间或帧尾。[ISO/IEC 23008-9 表 3](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=18)要求 FILL 的配置长度与分片标志均为 0。主帧和内嵌预卷均按[配置顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asc.cpp#L613-L672)读取扩展，保留填充与 OAM、HOA 的先后次序。每个填充可省略载荷、显式给出字节数（含零）或使用该元素声明的缺省长度。声道元素的位长度和帧尾对齐位单独校验。测试覆盖[预卷后的立体声对](../../tests/mpegh_fd_cli.py)、[声床与对象](../../tests/mpegh_lengths.py)和 [HOA 传输](../../tests/mpegh_hoa.py)。
 - **元数据分段标志**。默认按 AU 读取完整的[对象元数据或 HOA 数据块](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)。相依帧可[复用上一帧的对象轨迹](#相依帧复用)。启用分段且长度非零时，默认要求起止两位均为 1。按末片时刻编排的音源可选择[跨 AU 元数据时钟](#跨-au-元数据时钟)。检查工具另提供[原始字节提取](mpegh.md#oam-与-hoa-原始载荷)。
 - [频域声道对](../../src/mpegh/cpe.cpp)可共用窗序列与窗形，也可[逐声道独立选窗](#左右声道独立选窗)。共窗时可应用全带和逐带 M/S。LC 还支持共窗时左右独立的频带数。基础能力覆盖独立长正弦窗帧。[相依帧](#相依帧与随机进入)、[长短窗切换](#长短窗切换)、[KBD 窗与 TNS](#kbd-窗与-tns)分别查询对应能力。ABI 1.83 起还支持[预测立体声](#预测立体声)。[频域预测](#频域预测)需要本地系数表。当前频域解码要求关闭 LTPF、混叠对称和 FAC。纯声道和声场模式还要求关闭接收端延迟补偿。
@@ -99,7 +99,7 @@ ABI 1.128 起，以 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 和单个标志 `OOA_MPEGH_F
 
 ## 场景交互
 
-`mpegh-mae` 读取单个声道组，`mpegh-oam-mae` 读取一组或[多组点对象](#多对象组)及可选的前置声床。两者导出应用初始选择后的信号，保留所有原始 PCM 槽。初始预设取最小 ID，文件摘要中的 `mae_preset_id` 给出该值。没有预设时采用组默认值并报告 `null`。C 和 Python 读取器还能在帧间切换选择，支持带扩散的对象。
+`mpegh-mae` 读取一个或多个声道组，`mpegh-oam-mae` 读取一组或[多组点对象](#多对象组)及可选的前置声床。两者导出应用初始选择后的信号，保留所有原始 PCM 槽。初始预设取最小 ID，文件摘要中的 `mae_preset_id` 给出该值。没有预设时采用组默认值并报告 `null`。C 和 Python 读取器还能在帧间切换选择，支持带扩散的对象。
 
 - **场景来源**。在第一个 AU 前，从 MHAS 类型 3 包或配置扩展 3 取得[场景目录](mpegh.md#场景与帧)。裸 AU 必须带内嵌场景配置。重复相同的无场景配置后，独立场景须重新出现。等待期间暂停交互，收到同一场景后沿用原选择。切换到不同场景需重置读取器。
 - **信号与组**。当前单流子集要求组覆盖所有逻辑信号。元数据元素 ID 从 0 开始，先列声床，再列对象。移位声道对先恢复顺序，组内成员的列举顺序不改变 PCM。每个切换组接管成员的开关。开启时只播放当前成员，关闭时保留所选 ID。成员须覆盖完整信号组，且只属于一个切换组。参见 [ISO/IEC 23008-9 §5.31](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=44) 和 [ATSC A/342-3 §4.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=9)。
@@ -365,6 +365,14 @@ ABI 1.113 起，`OOA_CAP_MPEGH_FD_BED` 的 `OOA_MPEGH_FD_BED_22_2_INDEXED` 子�
 
 文件工具保留 CICP 2 的 `mpegh_stereo_fd` 名称，其余声道组报告 `mpegh_bed_fd`。`speakers` 与 `cicp_speakers` 的顺序均与 PCM 一致。[Python 场景接口](../PYTHON.md#mpeg-h-lc-主节目)可按扬声器角色重排到输出布局。
 
+### 多组声道的原样输出
+
+ABI 1.129 起，用 `OOA_MPEGH_FD_BED_GROUPS` 单独查询 `OOA_CAP_MPEGH_FD_BED` 或 `OOA_CAP_MPEGH_FD_OBJECTS`。创建读取器时沿用声床或对象模式。按 [Signals3d() 表 14](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=5)，每个声道组可继承参考布局或声明自己的布局。[信号编号](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asc.cpp#L882-L946)依次覆盖每组展开后的扬声器，再接各对象组。多个声道组按显式序列交付，`cicp_layout=0`，用 `cicp_speakers` 和 `speaker_roles` 识别各路。声床路数为 `channels − object_count`。
+
+原样输出默认要求同一节目中所有扬声器角色互异。[矩阵下混](#多个声道组的下混)按组寻址，允许不同组内的扬声器重合。声道对的两个槽必须在同一组，专用低频元素须落在低频位置。例如[自写的 5.1 声床](../../tests/fixtures/mpegh_oam.py)由 C/LFE、Rs/Ls、L/R 三组组成。前两组分别按索引和角度展开，末组继承立体声参考布局。两组点对象接在槽 6–7 和 8。MAE 可以在[前置对与双对象之间切换](../../tests/mpegh_mae.py)，各组即使静音也保留声道和对象历史。
+
+**验证。** 对立体声、5.1、7.1、5.1.4、7.1.4 五种输出分别编排 2–6 个声道组及两组低延迟对象，变换分组次序、预卷及声道元素长度，共 68 例。裸 AU、每 5 字节分块的 MHAS 和文件工具逐字节相同。1,482,752 个干声样本值与独立余弦合成的最大绝对差小于 3.73×10⁻⁹。1,064,960 个扬声器样本值相对[对象插值公式](../../tests/mpegh_oam_render.py)的最大绝对差小于 1.27×10⁻⁸，相对 [Fraunhofer mpeghdec 4448b69](https://github.com/Fraunhofer-IIS/mpeghdec/tree/4448b69738da2fa5f2f2f2b0ce29eea32509e046) 的最大绝对差小于 6.24×10⁻⁵，参考解码器未报告错误掩盖。[文件测试](../../tests/mpegh_oam.py)另核对普通和分片 MP4 两种轨道的跨 AU 剪辑。
+
 ### 灵活声床
 
 [类型 2 布局](mpegh.md#配置与信号组)可混用 CICP 扬声器索引和角度描述，见 [ISO/IEC 23008-9:2023 §5.2.4–6](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=16)。[FD 解码器](../../src/mpegh/fd.cpp)按下列规则展开声床。
@@ -372,11 +380,11 @@ ABI 1.113 起，`OOA_CAP_MPEGH_FD_BED` 的 `OOA_MPEGH_FD_BED_22_2_INDEXED` 子�
 - 索引沿用类型 1 的支持范围。角度按 1° 或 5° 精度解码，方位正值向左，仰角正值向上。镜像标志在当前声道之后添加方位相反、仰角相同、低频属性相同的一路。例如 (−110°, 35°) 加镜像按 31、30 展开。
 - 原样交付要求各路 OOA 角色互异。全频声道的方位与仰角须同时匹配[扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts#loudspeaker-geometry-table)中的标称值。LFE1 使用显式索引 3。角度偏离标称值、以角度描述 LFE 或角色重复时返回 `OOA_UNSUPPORTED`。屏幕专用索引保留在检查器。
 - 选择[编码矩阵](#声床下混矩阵)时，矩阵按展开后的源顺序使用实际角度和低频属性，允许非标角度、以角度描述的 LFE 和同一角色下的不同方向。同一组内每个源扬声器只占一路。例如 20、30 可以各自用不同的增益送往同一目标。此时 `cicp_layout`、`cicp_speakers` 和 `block.scene()` 均描述目标声床。
-- 仅含一个声道组的节目要求参考布局和独立组布局展开后位置及顺序相同。原样交付时按参考布局报告 `cicp_layout`。含对象的节目按声床自身布局报告，前 B 路为展开后的声床，对象从槽 B 开始。类型 2 原样交付的布局编号为 0。声床位置在配置时确定，[MAE 位置偏移](#对象位置和下混条件)仍限动态对象。
+- 仅含一个声道组的节目要求参考布局和独立组布局展开后位置及顺序相同。原样交付时按参考布局报告 `cicp_layout`。含对象且只有一个声道组的节目按声床自身布局报告，前 B 路为展开后的声床，对象从槽 B 开始。类型 2 原样交付的布局编号为 0。声床位置在配置时确定，[MAE 位置偏移](#对象位置和下混条件)仍限动态对象。
 
 ## 声床下混矩阵
 
-配置扩展 1（`downmixConfig()`）按 CICP 目标布局携带矩阵。`mpegh-fd --downmix-layout` 选择码流中对应的 `downmixId`，输出按目标扬声器顺序交错的 PCM。省略选项时，读取器检查扩展结构并保留单组声床，多个声道组须指定目标布局。以下命令分别选择立体声和 5.1，输入须带对应目标。
+配置扩展 1（`downmixConfig()`）按 CICP 目标布局携带矩阵。`mpegh-fd --downmix-layout` 选择码流中对应的 `downmixId`，输出按目标扬声器顺序交错的 PCM。省略选项时，读取器检查扩展结构并[原样交付声床](#多组声道的原样输出)。以下命令分别选择立体声和 5.1，输入须带对应目标。
 
 ```sh
 ooa streams decode mpegh-fd bed.mhas stereo.f32le --downmix-layout 2 --downmix-eq --active-downmix
@@ -519,7 +527,7 @@ CICP 13 的 [24 路输入顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob
 
 ABI 1.71 提供 `OOA_CAP_MPEGH_FD_OBJECTS`。C 宿主单独选用 `OOA_MPEGH_FD_OBJECTS`，Python 使用 `objects=True`。文件工具的 `mpegh-oam` 模式输出干声，摘要中 `profile=mpegh_oam_fd`，`channels` 为 `bed_channels` 与 `object_count` 之和。动态位置和增益由 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)或 [Python 场景](../PYTHON.md#mpeg-h-lc-主节目)读取。
 
-接收一个或多个连续对象组，前面可有一个声道组。声道组可指定自己的布局。LC Level 1–4 的总信号上限分别为 5、9、16、28，参考布局上限为 5、9、16、24。[Baseline](#baseline-profile) 在第 3 级另有纯对象的 24 路模式。可选的 AudioPreRoll 位于最前面，其后是声道组信号（如有）。每个对象组由自己的 ObjectMetadata 扩展引入。扩展编号见 [ISO/IEC 23008-3 修订表 75、76](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)。移位声道对的两路都须在所属组内。复原后，声床占前 B 路，编号从零开始的对象 j 绑定到第 B+j 路。
+接收一个或多个连续对象组，前面可有[一个或多个声道组](#多组声道的原样输出)。各声道组可指定自己的布局。LC Level 1–4 的总信号上限分别为 5、9、16、28，参考布局上限为 5、9、16、24。[Baseline](#baseline-profile) 在第 3 级另有纯对象的 24 路模式。可选的 AudioPreRoll 位于最前面，其后是声道组信号（如有）。每个对象组由自己的 ObjectMetadata 扩展引入。扩展编号见 [ISO/IEC 23008-3 修订表 75、76](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=8)。移位声道对的两路都须在所属组内。复原后，声床占前 B 路，编号从零开始的对象 j 绑定到第 B+j 路。
 
 [低延迟 OAM 解析器](../../src/mpegh/oam.cpp)按 256、512 或 1,024 点读入子帧。每个非空 OAM 载荷至少传一个目标。独立 AU 的每个已传子帧均使用帧内编码，见 [ISO/IEC 23008-9 §5.14.7](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=29) 和 [§5.34.2.13](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=52)。独立 AU 可用完整载荷或[预卷中的对象轨迹](#预卷中的对象轨迹)建立历史。后续相依 AU 可逐对象绝对更新或带符号差分更新。固定标志保留到下一次帧内编码。
 

@@ -392,7 +392,7 @@ class Downmix(unittest.TestCase):
                 ([([0], pair), ([1], pair + '0')], 'invalid MPEG-H downmix matrix length')):
             self.reject(mhas(dmx.grouped_config((2, 2), routes), units), message, *STEREO)
         valid = mhas(dmx.grouped_config((2, 2), [([1, 0], pair)], active=True), units)
-        self.reject(valid, 'signal groups')
+        self.reject(valid, 'loudspeaker assignment')
         self.reject(valid, 'active downmix', *STEREO)
         # The first pair straddles two nominal one-channel groups.
         mono = dmx.matrix((2,), {(0, 0): -3, (0, 1): -3})

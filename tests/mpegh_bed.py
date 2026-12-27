@@ -83,6 +83,22 @@ class ChannelBeds(unittest.TestCase):
             with self.subTest(cicp=cicp):
                 self.check(cicp, mhas(config(cicp), *frames(cicp)), reference(cicp))
 
+    def test_discrete_channel_groups(self):
+        # L/R inherits the reference layout. The centre has its own one,
+        # and can precede or follow the stereo group.
+        dry = reference(3)
+        for layouts, elements, ids in (((2, 1), 'PS', (0, 1, 2)), ((1, 2), 'SP', (2, 0, 1))):
+            cfg = dmx.grouped_config(layouts)
+            units = frames(3, sequence=elements, frequencies=tuple(4+i for i in ids))
+            report, pcm = self.decode(mhas(cfg, *units))
+            names = [LAYOUTS[3][i] for i in ids]
+            self.assertEqual((report['profile'], report['cicp_layout'], report['cicp_speakers'], report['speakers']),
+                             ('mpegh_bed_fd', 0, list(ids), names))
+            compare(0, pcm, [tuple(row[i] for i in ids) for row in dry], speakers=names)
+        # A CPE may not join C and L across the group boundary.
+        crossed = dmx.grouped_config((1, 2), sequence='PS')
+        self.decode(mhas(crossed, *frames(3)), reject=True)
+
     def test_earcon_mix_uses_output_speakers(self):
         # A single C cue with constant programme attenuation, then an
         # unrelated L/R sequence. The bed keeps its own overlap throughout.

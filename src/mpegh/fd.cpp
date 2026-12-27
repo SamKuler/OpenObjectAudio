@@ -159,12 +159,11 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     const auto limits = fd_limits(c);
     if (!limits.signals || (!objects && c.receiver_delay_compensation))
         return "unsupported MPEG-H frame profile";
-    const bool has_bed = c.groups.front().type == 0;
     const bool matrix = mode_ == Mode::bed && downmix_layout_;
-    const auto object_groups = objects ? std::span(c.groups).subspan(has_bed) : std::span<const MpeghSignalGroup>{};
-    const bool valid_groups = objects
-        ? !object_groups.empty() && std::ranges::all_of(object_groups, [](const auto& g) { return g.type == 1; })
-        : matrix ? std::ranges::all_of(c.groups, [](const auto& g) { return g.type == 0; })
+    // read_groups() enforces nondecreasing types. A programme ending in
+    // type 1 therefore has a channel prefix followed by all object groups.
+    const bool valid_groups = objects ? c.groups.back().type == 1
+        : mode_ == Mode::bed ? c.groups.back().type == 0
         : c.groups.size() == 1 && c.groups.front().type == (hoa ? 3u : 0u);
     if (c.reference_layout.speaker_count > limits.reference || !valid_groups)
         return "unsupported MPEG-H signal groups";
@@ -174,25 +173,31 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 
     const bool allow_22_2 = matrix || (allow_22_2_ && mode_ == Mode::bed && !mae_);
     std::vector<BedSpeaker> bed;
+    std::size_t bed_groups{};
     for (const auto& group : c.groups) {
         if (group.type != 0) break;
+        ++bed_groups;
         const auto& layout = group.layout ? *group.layout : c.reference_layout;
         auto speakers = resolve_bed(layout, allow_22_2);
         if (speakers.size() != group.signals ||
             (c.groups.size() == 1 && group.layout && resolve_bed(c.reference_layout, allow_22_2) != speakers))
             return "unsupported MPEG-H speaker layout";
-        // Matrices address source slots within one group. Two different
-        // groups can each have their own signal at the same direction.
-        for (auto i = speakers.begin(); i != speakers.end(); ++i) {
-            if (matrix) {
+        // Matrices address source slots within one group. Direct output
+        // has one set of speaker identities across the entire programme.
+        if (matrix) {
+            for (auto i = speakers.begin(); i != speakers.end(); ++i)
                 if (std::find(speakers.begin(), i, *i) != i) return "unsupported MPEG-H repeated source speaker";
-            } else if (!i->index || std::ranges::find(speakers.begin(), i, i->role, &BedSpeaker::role) != i)
-                return "unsupported MPEG-H loudspeaker assignment";
         }
         if (bed.empty()) bed = std::move(speakers);
         else bed.insert(bed.end(), speakers.begin(), speakers.end());
     }
+    if (!matrix) {
+        for (auto i = bed.begin(); i != bed.end(); ++i)
+            if (!i->index || std::ranges::find(bed.begin(), i, i->role, &BedSpeaker::role) != i)
+                return "unsupported MPEG-H loudspeaker assignment";
+    }
     const auto bed_count = static_cast<unsigned>(bed.size());
+    const auto object_groups = objects ? std::span(c.groups).subspan(bed_groups) : std::span<const MpeghSignalGroup>{};
     // A bed may carry downmix instructions that the decoder only needs
     // when a target layout was requested. Repeats were rejected on parsing.
     const auto known_extension = [&](unsigned id) {
@@ -287,7 +292,9 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     std::ranges::transform(bed, speakers_.begin(), &BedSpeaker::role);
     const auto& group_layout = c.groups.front().layout;
     const auto& layout = objects && group_layout ? *group_layout : c.reference_layout;
-    layout_ = downmix_layout_ ? *downmix_layout_ : has_bed ? layout.cicp.value_or(0) : 0;
+    // A concatenated bed is an explicit list, even if its size matches
+    // the reference layout or its first group inherits a CICP preset.
+    layout_ = downmix_layout_.value_or(bed_groups == 1 ? layout.cicp.value_or(0) : 0);
     level_ = limits.level;
     if (mae_ && event.scene) {
         if (auto error = interaction_.emplace().configure(level_, channels(),

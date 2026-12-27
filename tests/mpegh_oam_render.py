@@ -178,25 +178,29 @@ class MixedObjects(unittest.TestCase):
     def test_group_clocks_and_rendered_samples(self):
         # The pair reaches one endpoint at sample 255 and trades sides
         # by 767. Z holds on R, then traverses the full second AU to L.
-        for direct, preroll in ((False, False), (True, True)):
-            cfg, a, b = oam.grouped(bed=direct, preroll=preroll, lengths=direct)
-            dry = oam.grouped_reference(direct, preroll)
+        cases = [(False, False, (), '2.0'), (True, True, (), '2.0')]
+        if library.abi >= (1, 129):
+            cases.append((False, True, oam.SPLIT_BED, '5.1'))
+        for direct, preroll, groups, layout in cases:
+            cfg, a, b = oam.grouped(bed=direct, channel_groups=groups, preroll=preroll, lengths=preroll)
+            dry = oam.split_reference(preroll) if groups else oam.grouped_reference(direct, preroll)
             lead, tail = 319, 281
             stream = (SYNC + packet(1, cfg) + packet(17, (0xa000 + lead).to_bytes(2, 'big')) + packet(2, a)
                       + packet(17, (0x8000 + tail).to_bytes(2, 'big')) + packet(2, b))
             with library.mpegh_reader(objects=True) as reader:
                 blocks = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
             self.assertEqual([block.frames for block in blocks], [N-lead, N-tail])
-            first = 2 if direct else 0
+            first = len(dry[0])-3
             schedule = [(0, 0, 256), (1, 0, 256), (2, 0, N),
                         (0, 256, 768), (1, 256, 768), (0, 768, N), (1, 768, N)]
-            with library.renderer('2.0', sample_rate=48000) as renderer:
+            with library.renderer(layout, sample_rate=48000) as renderer:
                 for i, block in enumerate(blocks):
                     self.assertEqual([(u.signal_index-first, u.begin_sample, u.end_sample)
                                       for u in block.object_updates], schedule)
                     rendered = renderer.process(block.scene())
                     self.assertEqual(rendered.start_sample, 0 if not i else N-lead)
-                    for j, (left, right) in enumerate(zip(*rendered.planes)):
+                    self.assertEqual(len(rendered.planes), 6 if groups else 2)
+                    for j, (left, right, *other) in enumerate(zip(*rendered.planes)):
                         n = block.trim_start + j
                         source = dry[i*N + n]
                         x, y, z = source[-3:]
@@ -205,7 +209,12 @@ class MixedObjects(unittest.TestCase):
                         if n < 256 and (i or preroll):
                             t = 1 - (n+1)/256
                         u = (n+1)/N if i else 0
-                        l, r = source[:2] if direct else (0., 0.)
+                        if groups:
+                            c, lfe, rs, ls, l, r = source[:6]
+                            for actual, wanted in zip(other, (c, lfe, ls, rs)):
+                                self.assertAlmostEqual(actual, wanted, delta=2e-8)
+                        else:
+                            l, r = source[:2] if direct else (0., 0.)
                         self.assertAlmostEqual(left, l + x*(1-t) + y*t + z*u, delta=1e-7)
                         self.assertAlmostEqual(right, r + y*(1-t) + x*t + z*(1-u), delta=1e-7)
 
