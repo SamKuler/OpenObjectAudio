@@ -20,6 +20,39 @@ extern "C" {
 namespace ooa::iamf_detail {
 namespace {
 
+// OBR interpolates each encoding column linearly over the block. For
+// mono, evaluate the column on a two-sample unit signal and apply the
+// ramp across each plane. OBR chooses the start, including its motion
+// thresholds, near-field attenuation and initial position.
+struct MonoEncoding {
+    obr::AudioBuffer unity{1, 2};
+    obr::AudioBuffer start{obr::GetNumPeriphonicComponents(obr::kDefaultBinauralFiltersAmbisonicOrder), 2};
+    obr::AudioBuffer target{start.num_channels(), 2};
+    std::vector<float> fraction;
+
+    explicit MonoEncoding(std::size_t block) : fraction(block) {
+        unity[0][0] = unity[0][1] = 1.f;
+        for (std::size_t i = 0; i < block; ++i)
+            fraction[i] = static_cast<float>(i) / static_cast<float>(block - 1);
+    }
+
+    void add(obr::AmbisonicEncoder& encoder, const float* input, obr::AudioBuffer& field) {
+        encoder.ProcessPlanarAudioData(unity, &start);
+        // The first call advances the encoder. Its final sample rounds
+        // start + (target - start), so read the settled target directly.
+        encoder.ProcessPlanarAudioData(unity, &target);
+        for (std::size_t c = 0; c < field.num_channels(); ++c) {
+            const float from = start[c][0], delta = target[c][0] - from;
+            float* out = field[c].begin();
+            for (std::size_t i = 0; i < fraction.size(); ++i) {
+                const float step = fraction[i] * delta;
+                const float sample = (from + step) * input[i];
+                out[i] += sample;
+            }
+        }
+    }
+};
+
 struct Source {
     obr::AudioBuffer samples;
     std::optional<obr::AmbisonicEncoder> encoder;
@@ -51,12 +84,14 @@ struct Source {
         }
     }
 
-    void accumulate(obr::AudioBuffer& field, obr::AudioBuffer& scratch) {
-        if (encoder) {
+    void accumulate(obr::AudioBuffer& field, obr::AudioBuffer& scratch, MonoEncoding& mono) {
+        if (!encoder) {
+            field += samples;
+        } else if (samples.num_channels() == 1) {
+            mono.add(*encoder, samples[0].begin(), field);
+        } else {
             encoder->ProcessPlanarAudioData(samples, &scratch);
             field += scratch;
-        } else {
-            field += samples;
         }
     }
 };
@@ -83,7 +118,7 @@ struct Filters {
                     const auto size = std::min(block, h->num_frames() - p * block);
                     std::copy_n((*h)[c].begin() + p * block, size, chunk[0].begin());
                     std::fill(chunk[0].begin() + size, chunk[0].end(), 0.f);
-                    fft.FreqFromTimeDomain(chunk[0], &spectra[2 * (c * parts + p) + ear]);
+                    fft.FreqFromTimeDomain(chunk[0], &spectra[2 * (p * field.num_channels() + c) + ear]);
                 }
         }
     }
@@ -96,17 +131,17 @@ struct Field {
 
     Field(Filters& bank, int order) : filters(bank), rotator(order) {}
 
-    void encode(const std::optional<quaternion_t>& pose) {
+    void encode(const std::optional<quaternion_t>& pose, MonoEncoding& mono) {
         auto& field = filters.field;
         field.Clear();
-        for (auto* s : world) s->accumulate(field, filters.scratch);
+        for (auto* s : world) s->accumulate(field, filters.scratch, mono);
         if (pose && !world.empty()) {
             const auto& q = *pose;
             rotator.Process(obr::WorldRotation(q.w, -q.x, -q.y, -q.z), field, &field);
         } else {
             rotator.MarkAudioRendered();
         }
-        for (auto* s : locked) s->accumulate(field, filters.scratch);
+        for (auto* s : locked) s->accumulate(field, filters.scratch, mono);
     }
 };
 
@@ -136,6 +171,7 @@ struct BinauralMix::State {
     const std::size_t block, slots;
     obr::FftManager fft;
     obr::AudioBuffer work;
+    MonoEncoding mono;
     std::map<Key, Filters> filters;
     std::map<std::uint32_t, Source> sources;
     std::map<std::uint32_t, Stem> stems;
@@ -143,26 +179,32 @@ struct BinauralMix::State {
     bool fed{};
 
     State(std::size_t samples, std::size_t longest_filter)
-        : block(samples), slots((longest_filter + samples - 1) / samples), fft(samples), work(2, fft.GetFftSize()) {}
+        : block(samples), slots((longest_filter + samples - 1) / samples), fft(samples),
+          // Batch up to one spectrum per partition to bound the scratch
+          // space by one ear's history. The inverse always needs both ears.
+          work(std::clamp<std::size_t>(slots, 2, obr::GetNumPeriphonicComponents(obr::kMaxSupportedAmbisonicOrder)),
+               fft.GetFftSize()),
+          mono(samples) {}
 
     // Input block q through partition p reaches block q+p. Accumulating
     // those two output spectra now keeps just two channels of history per
     // ID, regardless of the number of ACN channels or filter sets it uses.
     void convolve(const Filters& bank, Stem& stem) {
-        // Reuse the inverse FFT workspace. Adjacent ACN components
-        // contribute to the same ear slot before moving to the next one.
         const auto channels = bank.field.num_channels();
+        // Consecutive ACN components update the same pair of output
+        // spectra, with adjacent filters stored in that order.
         for (std::size_t first = 0; first < channels; first += work.num_channels()) {
             const auto count = std::min(work.num_channels(), channels - first);
             for (std::size_t j = 0; j < count; ++j)
                 fft.FreqFromTimeDomain(bank.field[first + j], &work[j]);
             for (std::size_t p = 0; p < bank.parts; ++p) {
                 const auto slot = (next + p) % slots;
-                for (std::size_t ear = 0; ear < 2; ++ear) {
-                    auto& target = stem.future[2 * slot + ear];
-                    for (std::size_t j = 0; j < count; ++j)
-                        fft.FreqDomainConvolution(work[j], bank.spectra[2 * ((first + j) * bank.parts + p) + ear],
-                                                  &target);
+                auto& left = stem.future[2 * slot];
+                auto& right = stem.future[2 * slot + 1];
+                for (std::size_t j = 0; j < count; ++j) {
+                    const auto k = 2 * (p * channels + first + j);
+                    fft.FreqDomainConvolution(work[j], bank.spectra[k], &left);
+                    fft.FreqDomainConvolution(work[j], bank.spectra[k + 1], &right);
                 }
             }
         }
@@ -211,7 +253,7 @@ void BinauralMix::render(const std::optional<quaternion_t>& pose, const std::map
     for (auto& [id, stem] : s.stems) {
         if (s.fed) {
             for (auto& [key, field] : stem.fields) {
-                field.encode(pose);
+                field.encode(pose, s.mono);
                 s.convolve(field.filters, stem);
             }
         }
