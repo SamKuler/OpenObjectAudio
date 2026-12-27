@@ -142,6 +142,7 @@ Ac4Audio audio_coding(Ac4Audio a) {
     a.ajoc_downmix_assignment = a.ajoc_upmix_assignment = {};
     a.direct_assignment = {};
     a.ajoc_distribute_bed = a.ajoc_oamd_common_present = false;
+    a.ajoc_oamd_extension = a.ajoc_empty_oamd_extension = false;
     a.ajoc_upmix_static_count = 0;
     return a;
 }
@@ -325,7 +326,7 @@ class Directory {
                 if (!read()) (void)read(5);
                 a.ajoc_distribute_bed = read();
                 a.ajoc_oamd_extension = read();
-                if (a.ajoc_oamd_extension) skip_bytes(read() ? variable(2, 2) : 1);
+                if (a.ajoc_oamd_extension) a.ajoc_empty_oamd_extension = ac4::read_empty_common_extension(bits);
             }
             auto upmix = read(4) + 1;
             if (upmix == 16) upmix = variable(3, 16);

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Self-authored A-JOC Core and Full assignments. TS 103 190-2 §§6.2.3.4, 6.2.5 and 6.2.8."""
 from ac4_ajoc_cli import frame, transform_length
-from ac4_mp4 import bits
+from ac4_mp4 import bits, variable_bits
 from fixtures.ac4_wet import matrix as wet_matrix
 
 
@@ -98,12 +98,14 @@ def matrix(m, wet, *, hold=False, delta=False):
 
 
 def packet(m, lfe, seq, *, index=13, triple=False, wet=False, silence=False, spx=False,
-           dmx=None, umx=None, control=None, extension=False, counter=None, upmix=None, **options):
+           dmx=None, umx=None, control=None, extension=b'', counter=None, upmix=None, **options):
     u = m + 1 if upmix is None else upmix
     options.setdefault('compat', 1 if m <= 6 else 2 if m <= 8 else 3 if m <= 10 else 7)
     fields = signals(m, lfe, seq, transform_length(index), triple, silence, spx)
     fields += dmx if dmx is not None else metadata(m, lfe, seq, True)
-    fields += [(int(extension), 1)]
+    fields += [(bool(extension), 1)]
+    if extension:
+        fields += variable_bits(len(extension)-1, 3) + [(byte, 8) for byte in extension]
     fields += control if control is not None else matrix(m, wet, hold=seq != 0)
     # One main dialogue object, m variable-length coefficients then reuse.
     if seq == 0:

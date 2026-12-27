@@ -84,6 +84,12 @@ ABI 1.112 起，C 宿主用零标志查询 `OOA_CAP_AC4_DISTRIBUTED_BEDS`，并�
 
 `block.distribute_bed_channels` 表示当前编码帧所选输出的有效标志。缺少公共数据或输出中没有声床时取 0。连续编码帧间可单独切换该标志，槽位身份和增益历史保持连续。即使本帧没有对象更新，标志也随对应 PCM 块一起交付，包括预读与排空。
 
+### 公共附加表
+
+独立 OAMD 子流和 A-JOC 的 TOC 都可在分布标志之后发送 [`oamd_common_data` 附加表](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=141)。读取器按位消费一个字节的空表。此时 `b_trim_present`、`b_headphone` 和尾部填充均为 0。若 `b_bed_render_info=1`，[床渲染信息](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=145)中的立体声与沉浸式混音存在位也须为 0。两种空表与省略表的输出相同，分布标志仍单独生效。[分片传输](../../tests/ac4_group_timing.py)允许在同一编码帧中交替使用这三种写法。
+
+[自适应 A-JOC 下混后的声床信息](ac4-ajoc.md#下混对象的声床信息)位于音频载荷内，使用独立的长度码和对象计数。
+
 ## A-JOC 组时序
 
 ABI 1.83 提供 `OOA_CAP_AC4_AJOC_GROUP_TIMING`。A-JOC 对象入口自动读取同组的独立 OAMD 子流，创建标志沿用原值。静态 Core 仅解码 5.0 或 5.1 声道。自适应 Core 读取下混段，Full 还会读取上混段。
@@ -179,7 +185,7 @@ ABI 1.91 提供 `OOA_CAP_AC4_OAMD_ANCHORS`。在分区、发散和宽度绑定�
 
 ## 支持边界与验证
 
-OOA 在逐对象附加表末尾仅接受 0–7 位零填充。额外保留字节、非零尾位、[逐对象 trim 禁用标志或耳机参数](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=203)（`b_obj_trim_disable=1` 或 `b_headphone=1`）和公共附加表均返回 `OOA_UNSUPPORTED`。表长超过剩余输入或字段越过表界时返回 `OOA_CORRUPT`，包括耳机标志置位后缺少两位渲染模式或一位头部跟踪开关的情况。
+OOA 在逐对象附加表末尾仅接受 0–7 位零填充。额外保留字节、非零尾位、[逐对象 trim 禁用标志或耳机参数](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=203)（`b_obj_trim_disable=1` 或 `b_headphone=1`）以及带有控制参数、额外字节或非零填充的[公共附加表](#公共附加表)均返回 `OOA_UNSUPPORTED`。表长超过剩余输入或字段越过表界时返回 `OOA_CORRUPT`，包括耳机标志置位后缺少两位渲染模式或一位头部跟踪开关的情况。
 
 绑定读取器遇到屏幕或距离字段且未启用 `OOA_AC4_BIND_ANCHORS` 时返回 `OOA_UNSUPPORTED`。属性截断、时刻冲突和缺少预测值由 `OOA_STAGE_OAMD` 报告损坏。独立 OAMD 子流末尾仅允许字节对齐，内嵌 OAMD 之后允许音频元素填充。单独选择 `OOA_AC4_DIRECT_OBJECTS` 只读取动态子流的全频信号。
 

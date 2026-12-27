@@ -166,8 +166,32 @@ class GroupTiming(AjocFile):
                 with self.subTest(mode=mode, oamd=invalid):
                     self.reject(mode, packet(0, u, dmx=d, oamd=invalid), 'corrupt')
             self.reject(mode, packet(0, u, dmx=d, oamd=group(GROUP), oamd_independent=False), 'corrupt')
-            self.reject(mode, packet(0, u, dmx=d, oamd=extra), 'unsupported')
+            self.check_pcm(mode, packet(0, u, dmx=d, oamd=extra), good)
             self.reject(mode, packet(0, u, dmx=DMX_GROUP + properties(DOWN), oamd=common_only), 'unsupported')
+
+    def test_empty_common_table(self):
+        # §6.2.8.1. Each source declares the distribution bit before the
+        # table. OAMD follows it with the timing, TOC with the upmix count.
+        if not library.capabilities().get('ac4_distributed_beds'):
+            self.skipTest('requires distributed beds')
+        from fixtures.ac4_adaptive import assigned_packet
+        from fixtures.ac4_hfr import fragment
+
+        def parts(table):
+            common = [(1, 1), (1, 1), (table is not None, 1)]
+            if table is not None:
+                common += [(0, 1), (table, 8)]
+            unit = assigned_packet(2, False, 0, bed_code(0), 2, index=3, common=common)
+            return fragment(unit, 11, 4, 0, dmx_assignment_bits=6, common_bits=sum(w for _, w in common))
+
+        options = dict(bind_slots=True, allow_distributed_beds=True, hfr=True)
+        for mode in ('adaptive_core', 'adaptive'):
+            plain, = decode(mode, *parts(None), **options)
+            empty, = decode(mode, *(parts(x)[i] for i, x in enumerate((None, 0, 0x40, None))), **options)
+            self.assertEqual((empty.pcm, empty.slots, empty.object_updates),
+                             (plain.pcm, plain.slots, plain.object_updates))
+            self.assertEqual(empty.distribute_bed_channels, mode == 'adaptive_core')
+            self.reject(mode, parts(None)[0] + parts(0x20)[1], 'unsupported', **options)
 
     def test_core_bed_distribution_in_group(self):
         if not library.capabilities().get('ac4_ajoc_slots'):

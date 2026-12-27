@@ -254,13 +254,40 @@ class AdaptiveCli(AjocFile):
                     packet(5, False, 0, dmx_assignment=bed), packet(5, False, 0, assignment=bed),
                     packet(7, True, 0, compat=1), packet(9, False, 0, compat=2), packet(11, True, 0, compat=3),
                     packet(2, False, 0, control=matrix(2, False, hold=True)),
-                    packet(2, False, 0, spx=True), packet(2, False, 0, extension=True),
+                    packet(2, False, 0, spx=True), packet(2, False, 0, extension=b'\xf0'),
                     packet(2, False, 0, dmx=[(0, 1)]), packet(2, False, 0, dmx=timing(0)),
                     packet(2, False, 0, umx=timing(0)), packet(2, False, 0, umx=[(0, 2)])):
             self.run_file(bad, reject=True)
 
 
 class AdaptiveHost(unittest.TestCase):
+    def test_downmix_bed_info(self):
+        # §6.2.3.4. The extension sits between Core OAMD and the matrix.
+        # Cover both ajoc_bed_info forms and take a second length digit.
+        if not library.capabilities().get('ac4_ajoc_slots'):
+            self.skipTest('requires A-JOC assignments')
+        for count, extensions in ((5, (b'\x7f', b'', b'\x00')),
+                                  (6, (b'\xd5', b'\xdf' * 9, b''))):
+            def encode(seq, extra=b''):
+                return assigned_packet(count, True, seq, BED_50, 5, index=3, wet=True, extension=extra)
+
+            plain = [encode(i) for i in range(3)]
+            parts = [part for i, extra in enumerate(extensions)
+                     for part in fragment(encode(i, extra), 11, 4, 4*i, dmx_assignment_bits=6)]
+            for mode in ('adaptive_core', 'adaptive'):
+                core = mode == 'adaptive_core'
+                with self.subTest(mode=mode, count=count), library.ac4_reader(
+                        ajoc=mode, qin_order=core, bind_slots=True, hfr=True) as reader:
+                    reference = list(reader.decode(plain))
+                    reader.reset()
+                    decoded = list(reader.decode(parts))
+                    self.assertEqual(len(decoded), 3)
+                    for expected, block in zip(reference, decoded):
+                        self.assertEqual((block.slots, block.object_updates, block.start_sample, block.pcm),
+                                         (expected.slots, expected.object_updates, expected.start_sample, expected.pcm))
+                    self.assertTrue(all(any(decoded[0].pcm[i::decoded[0].channels])
+                                        for i in range(decoded[0].channels)))
+
     def test_distinct_downmix_and_upmix_slots(self):
         if not library.capabilities().get('ac4_ajoc_slots'):
             self.skipTest('requires A-JOC assignments')

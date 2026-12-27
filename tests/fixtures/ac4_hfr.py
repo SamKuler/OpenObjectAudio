@@ -12,7 +12,7 @@ RATES = {
 }
 
 
-def _source(unit, index, dmx_assignment_bits=1, umx_assignment_bits=1, direct_assignment_bits=2):
+def _source(unit, index, dmx_assignment_bits=1, umx_assignment_bits=1, direct_assignment_bits=2, common_bits=3):
     # ac4_objects_cli.frame, ac4_ajoc_cli.frame and ac4_group_timing.packet
     # use one presentation and short, explicit sizes.
     data = unit[4:]
@@ -30,7 +30,7 @@ def _source(unit, index, dmx_assignment_bits=1, umx_assignment_bits=1, direct_as
     if stream[pos] == '1':
         # b_ajoc, b_lfe, b_static_dmx, optional downmix count and assignment.
         pos += 3 + (4+dmx_assignment_bits)*(stream[pos+2] == '0')
-        pos += 1 + 3*int(stream[pos])  # Common OAMD in the audio descriptor.
+        pos += 1 + common_bits*int(stream[pos])  # Common OAMD in the audio descriptor.
         pos += 4
         if stream[pos-4:pos] == '1111':
             while stream[pos+3] == '1':
@@ -58,14 +58,15 @@ def _source(unit, index, dmx_assignment_bits=1, umx_assignment_bits=1, direct_as
 
 
 def fragment(unit, index, fraction, seq, *, order=None, cuts=None, next_seq=None,
-             dmx_assignment_bits=1, umx_assignment_bits=1, direct_assignment_bits=2):
+             dmx_assignment_bits=1, umx_assignment_bits=1, direct_assignment_bits=2, common_bits=3):
     """Return F AC40 packets for an ordinary object sync frame at RATES[index, fraction].
 
     order lists original substream indices in transmission order. cuts maps
     original indices to F-1 byte positions, repeated positions give empty slices.
     At a splice, next_seq selects the first nonzero counter after zero.
     """
-    source = _source(unit, RATES[index, fraction], dmx_assignment_bits, umx_assignment_bits, direct_assignment_bits)
+    source = _source(unit, RATES[index, fraction], dmx_assignment_bits, umx_assignment_bits,
+                     direct_assignment_bits, common_bits)
     sync, compat, pres, oamd, descriptor, audio, payloads = source
     count = len(payloads)
     if order is None:

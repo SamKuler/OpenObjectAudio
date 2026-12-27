@@ -325,7 +325,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
             return {"unsupported AC-4 A-JOC reconstruction profile"};
     }
     const bool binds_ajoc = adaptive || reconstructs(output);
-    if (binds_ajoc && audio.ajoc_oamd_extension)
+    if (binds_ajoc && audio.ajoc_oamd_extension && !audio.ajoc_empty_oamd_extension)
         return {.error = "unsupported AC-4 A-JOC common OAMD extension", .oamd_error = true};
     // OAMD signals its own random-access points.
     if (binds_direct(output) && !group.oamd_substream)

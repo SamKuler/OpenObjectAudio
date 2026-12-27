@@ -233,6 +233,7 @@ void embedded_and_fragmented() {
     CHECK(fragment.programs.at(0).rate_fraction == 4 && fragment.programs[0].version == 2);
     const auto& a = fragment.groups.at(0).audio.at(0);
     CHECK(a.ajoc && a.lfe && a.ajoc_downmix_count == 4 && a.object_count == 18);
+    CHECK(a.ajoc_oamd_extension && a.ajoc_empty_oamd_extension && a.ajoc_distribute_bed);
     CHECK(fragment.substreams.at(1).byte_count == 0 && !fragment.substreams[1].audio_offset);
     reject_toc(packet(prefix + "0011 " + suffix, {1, 2})); // Five static signals in four tracks.
 }

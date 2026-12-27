@@ -36,14 +36,21 @@ struct Metadata {
         const bool distribute = read();
         // Report the first unsupported tool before reading its successors.
         if (distribute && !distribution_error.empty()) throw distribution_error;
-        if (read()) {
-            unsigned size = 1;
-            if (read() && !variable_bits(bits, 2, 2, size))
-                throw "invalid AC-4 OAMD common extension size"sv;
-            if (size > bits.remaining_bits() / 8) throw "truncated AC-4 OAMD common extension"sv;
+        if (read() && !read_empty_common_extension(bits))
             throw "unsupported AC-4 OAMD common extension"sv;
-        }
         return distribute;
+    }
+
+    // §§6.2.3.4, 6.2.3.6. The byte budget includes ajoc_bed_info
+    // (one or four bits) and skip_data, with no alignment before ajoc().
+    // The count describes render information. Speaker IDs come from the TOC.
+    void downmix_extension(unsigned objects) {
+        unsigned bytes;
+        if (!variable_bits(bits, 3, 1, bytes)) throw "invalid AC-4 A-JOC downmix extension size"sv;
+        if (bytes > bits.remaining_bits() / 8) throw "truncated AC-4 A-JOC downmix extension"sv;
+        const auto start = bits.position();
+        if (read() && read(3) > objects) throw "invalid AC-4 A-JOC bed render count"sv;
+        (void)bits.skip(static_cast<std::size_t>(bytes) * 8 - (bits.position() - start));
     }
 
     unsigned ramp() {
@@ -352,7 +359,7 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
         }
     }
     if (source == Source::separate) md.end_substream();
-    if (source == Source::downmix && md.read()) throw "unsupported AC-4 A-JOC downmix extension"sv;
+    if (source == Source::downmix && md.read()) md.downmix_extension(objects);
     if (blocks) previous_.assign(result.end() - objects, result.end());
     return result;
 }

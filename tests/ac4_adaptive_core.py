@@ -163,7 +163,7 @@ class AdaptiveCoreCli(AjocFile):
         bed = [(0, 2), (1, 1), (2, 3)]
         for bad in (frame(3, 0), packet(5, False, 0, dmx_assignment=bed),
                     packet(7, True, 0, compat=1), packet(9, False, 0, compat=2), packet(11, True, 0, compat=3),
-                    packet(2, False, 0, spx=True), packet(2, False, 0, extension=True),
+                    packet(2, False, 0, spx=True), packet(2, False, 0, extension=b'\xf0'),
                     packet(2, False, 0, dmx=timing(0)), packet(2, False, 0, dmx=[(0, 1)]),
                     packet(2, False, 0, control=[(0, 3), (7, 3), (3, 2)]),
                     packet(2, False, 0, control=[(0, 3), (7, 3), (2, 2)], umx=[]),

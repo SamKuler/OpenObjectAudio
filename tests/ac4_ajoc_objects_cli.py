@@ -156,7 +156,7 @@ class DryObjects(AjocFile):
         bed = [(0, 2), (1, 1), (2, 3)]
         short = bits(core_element(3, 0, 13) + dry_matrix(6)[:-3])
         no_blocks = [(1, 1), (0, 4)]
-        extension = [(1, 1), (0, 1), (1, 1), (0, 1), (0, 8)]
+        extension = [(1, 1), (0, 1), (1, 1), (0, 1), (0x20, 8)]  # Headphone metadata.
         for packet in (frame(4, 0), frame(3, 0, adaptive=True),
                        frame(3, 0, objects=18, compat=7), frame(3, 0, assignment=bed),
                        frame(3, 0, audio=short), frame(3, 0, matrix=[(1, 3)]),

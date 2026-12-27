@@ -411,6 +411,22 @@ void ajoc_static_prefix() {
     CHECK(!d[0].elevation && !d[1].elevation && d[2].elevation && d[2].x == 1);
     std::uint64_t next;
     CHECK(bits.read(5, next) && next == 0b10101);
+
+    // Disable all signals, then give an incomplete size, a short body
+    // or a count larger than the whole downmix. Reject the entire update.
+    for (const auto* bad : {"0001", "0010 1 010 1111", "0000 1 100 0000"}) {
+        const auto malformed = pack(std::string("1 0 001 000000 00 1 0 1 0 1 0 1 ") + bad);
+        ooa::BitReader input(malformed);
+        try {
+            (void)downmix.decode_downmix(input, 3, false, 2048, false, 2, schedule);
+            CHECK(false);
+        } catch (std::string_view) {}
+    }
+    const auto reuse = pack("1 0 001 000000 00 0 1 0 0 1 0 0 1 1 0 1 0000 1 010 1101 10101");
+    ooa::BitReader bound(reuse);
+    const auto held = downmix.decode_downmix(bound, 3, false, 2048, false, 2, schedule);
+    CHECK(held.size() == 3 && held[0].gain == d[0].gain && held[1].gain == d[1].gain && held[2].x == 1);
+    CHECK(bound.read(5, next) && next == 0b10101);
 }
 
 void levels_and_clock() {
@@ -448,7 +464,24 @@ void boundaries() {
     reject(state, pack("1 1 0 1 1 000 00000000"), 1, true); // Two common bytes declared.
     reject(state, pack("0 1 0 001 000000 00 1 1 0001 00000000"), 1, true);
 
-    for (const auto fields : {"0 0", "1 1 0 1 0 00000000",
+    // Keep a complete timing block and point after each table. A
+    // missing schedule would also fail even if a control went unnoticed.
+    const auto common = [](const char* table) {
+        return pack(std::string("1 1 0 1 ") + table + " 1 0 001 000011 01 0 1 011111 000000 1 0000 1 1 0");
+    };
+    for (const auto* table : {"0 00000000", "0 01000000"}) {
+        const auto updates = state.decode(common(table), 1, true, 2048, true);
+        CHECK(updates.size() == 1 && updates[0].sample_offset == 96 && updates[0].x == .5);
+    }
+    for (const auto* table : {"0 00000001",           // Reserved bit.
+                              "1 000 00000000 00000000", // Extra byte.
+                              "0 10000000",           // Trim.
+                              "0 01100000",           // Stereo mix.
+                              "0 01010000",           // Immersive mix.
+                              "0 00100000",           // Headphone.
+                              "0 01001000"})          // Headphone after empty bed info.
+        reject(state, common(table), 1, true, 2048, true);
+    for (const auto fields : {"0 0",
                               "0 1 0 001 000000 00 1 1 0000 0 1 000 000", // Inactive, headphone metadata.
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 100 1 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 001 100 1 0",
