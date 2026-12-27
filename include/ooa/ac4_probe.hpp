@@ -88,7 +88,14 @@ struct Ac4DirectAssignment {
 
 // Part 2 §6.2.8.1. Only explicit trim declarations set a warp mode.
 // Headphone settings alone leave the loudspeaker controls unspecified.
-enum class Ac4OamdControl : std::uint8_t { none, trim_disabled, warp_y, unsupported };
+struct Ac4OamdControl {
+    enum Mode : std::uint8_t { none, unwarped, warp_y, unsupported };
+    Mode mode{};
+    // Tables 117–118. Codes 4–15 apply to all nine configurations.
+    // Zero represents an omitted coefficient, not a transmitted code.
+    std::uint8_t surround{}, height{};
+    bool operator==(const Ac4OamdControl&) const = default;
+};
 
 struct Ac4Audio {
     std::optional<unsigned> substream_index{}, hsf_substream{}; // Absent for external groups.

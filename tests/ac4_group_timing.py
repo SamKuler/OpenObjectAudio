@@ -229,6 +229,38 @@ class GroupTiming(AjocFile):
         self.reject('adaptive_core', outside, 'unsupported')
         self.assertEqual(decode('adaptive', outside)[0].pcm, decode('adaptive', unit(warp, None))[0].pcm)
 
+    def test_trim_declared_in_toc_or_group(self):
+        from fixtures.ac4_adaptive import common_trim, packet as adaptive
+        from fixtures.ac4_hfr import fragment
+
+        # Core and Full use different positions and the same LFE. Full's
+        # second point opts out without changing the first point's gain.
+        d = timing(7, (1, 0)) + [(2, 3)] + point(0, 31, 0)
+        u = UMX_DMX + [(2, 3)] + point(0, 0, -15) + point(62, 31, 15)[:-1] + [(1, 1), (0, 4), (0x80, 8)]
+
+        def parts(height):
+            common = common_trim(surround=8, height=height)
+            packet = adaptive(1, True, 0, index=3, wet=True, common=common, dmx=d, umx=u)
+            return fragment(packet, 11, 4, 0, common_bits=sum(w for _, w in common))
+
+        for mode, levels in (('adaptive_core', (0, -6)), ('adaptive', (0, -15, 0))):
+            baseline, = decode(mode, adaptive(1, True, 0, index=3, wet=True, dmx=d, umx=u))
+            block, = decode(mode, *parts(14), hfr=True)
+            self.assertEqual(block.pcm, baseline.pcm)
+            self.assertEqual(len(block.object_updates), len(levels))
+            for update, db in zip(block.object_updates, levels):
+                self.assertAlmostEqual(update.gain, 10**(db/20), delta=1e-15)
+            self.reject(mode, parts(14)[0] + parts(15)[1], 'corrupt', hfr=True)
+
+        # The independent group can supply the same controls instead
+        # of the TOC. Opposite explicit warp declarations conflict.
+        header = [(1, 1)] + common_trim(surround=8, height=14)
+        data = bits(header + CORE)
+        fields = UMX_GROUP + point(0, 31, 15)*3
+        full, = decode('objects', packet(0, fields, oamd=data))
+        self.assertAlmostEqual(full.object_updates[0].gain, 10**(-21/20), delta=1e-15)
+        self.reject('objects', packet(0, fields, oamd=data, toc_table=0xa2), 'unsupported')
+
     def test_core_bed_distribution_in_group(self):
         if not library.capabilities().get('ac4_ajoc_slots'):
             self.skipTest('requires adaptive Core assignments')

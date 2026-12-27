@@ -20,6 +20,7 @@ struct ObjectUpdate {
     double x{}, y{}, z{}; // Left to right, front to back, floor to ceiling.
     unsigned zone_mask{}; // Table 104 zone constraint code.
     bool elevation{true}, snap{};
+    bool trim_disabled{}; // Per-update override in add_per_object_md.
     double divergence{}; // Tables 109–111, before snap or room-boundary limiting.
     std::array<double, 3> width{}; // Normalized X, Y, Z. Radial width sets all three.
     double screen_factor{}, depth_exponent{}, distance_factor{}; // Zero when absent, +inf for infinite distance.
@@ -68,20 +69,20 @@ public:
                                                           unsigned frame_samples, bool iframe_global,
                                                           unsigned first_dynamic, OamdSchedule& schedule,
                                                           const std::optional<OamdSchedule>& group = std::nullopt,
-                                                          bool warp_y = false);
+                                                          Ac4OamdControl control = {});
     // Start at b_umx_timing in the full decode portion of audio_data_ajoc().
     [[nodiscard]] std::vector<ObjectUpdate> decode_upmix(BitReader& bits, unsigned objects,
                                                         bool independent, unsigned frame_samples,
                                                         bool iframe_global, unsigned first_dynamic,
                                                         const OamdSchedule* downmix = nullptr,
                                                         const std::optional<OamdSchedule>& group = std::nullopt,
-                                                        bool warp_y = false);
+                                                        Ac4OamdControl control = {});
 
 private:
     enum class Source { separate, downmix, upmix };
     std::vector<ObjectUpdate> decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                            const OamdSchedule& schedule, Source source,
-                                           bool warp_y, std::optional<unsigned> lfe, unsigned first_dynamic,
+                                           Ac4OamdControl control, std::optional<unsigned> lfe, unsigned first_dynamic,
                                            std::span<const OamdSlot> slots = {});
     std::vector<ObjectUpdate> previous_;
     bool bind_zones_{};

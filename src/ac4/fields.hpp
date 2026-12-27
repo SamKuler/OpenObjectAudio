@@ -48,26 +48,48 @@ inline CommonExtension read_common_extension(BitReader& bits) {
         if (!table.read(width, value)) throw "truncated AC-4 OAMD common control"sv;
         return value;
     };
+    constexpr CommonExtension unsupported{{Control::unsupported}};
     CommonExtension extension;
     if (read()) {
-        // Tables 113–114. A disabled trim leaves only the room Y adjustment.
+        // Tables 113–115. The object reader has no output layout.
+        // Only one common surround/height pair can be folded into gain.
         const auto warp = read(2);
         const auto reserved = read(2);
         const auto trim = read(2);
-        if (warp > 1 || reserved || trim != 1) return {Control::unsupported};
-        extension.control = warp ? Control::warp_y : Control::trim_disabled;
+        if (warp > 1 || reserved || (trim != 1 && trim != 2)) return unsupported;
+        extension.control.mode = warp ? Control::warp_y : Control::unwarped;
+        if (trim == 2) {
+            for (unsigned i = 0; i < 9; ++i) {
+                if (read()) return unsupported; // Default trim depends on the loudspeaker count.
+                Ac4OamdControl current{extension.control.mode};
+                if (!read()) {
+                    // §3.4: [0] arrives first. [3] is surround, [2] height.
+                    const auto flags = read(5);
+                    if (flags & 0b11001) return unsupported; // Balance or centre.
+                    if (flags & 2) {
+                        current.surround = static_cast<std::uint8_t>(read(4));
+                        if (current.surround < 4) return unsupported;
+                    }
+                    if (flags & 4) {
+                        current.height = static_cast<std::uint8_t>(read(4));
+                        if (current.height < 4) return unsupported;
+                    }
+                }
+                if (i && current != extension.control) return unsupported;
+                extension.control = current;
+            }
+        }
     }
-    // The supported trim headers consume one or seven bits. An empty
-    // bed header carries neither stereo nor immersive mix coefficients.
-    if (read() && (read() || read())) return {Control::unsupported};
+    // Each following tool is present only while its byte budget remains.
+    if (table.remaining_bits() && read() && (read() || read())) return unsupported;
     if (table.remaining_bits() && read()) {
         extension.headphone = true;
         const auto mode = read(3);
-        if (mode > 3) return {Control::unsupported};
+        if (mode > 3) return unsupported;
         if (mode == 1 || mode == 2) (void)read(); // Table 120b, head tracking.
     }
     if (table.remaining_bits() >= 8 || read(static_cast<unsigned>(table.remaining_bits())))
-        return {Control::unsupported};
+        return unsupported;
     return extension;
 }
 

@@ -244,7 +244,7 @@ void embedded_and_fragmented() {
     const auto manual = inspect(build("01001011"));
     const auto& hp = manual.groups.at(0).audio.at(0);
     CHECK(hp.object_count == 18 && hp.ajoc_oamd_extension && !hp.ajoc_empty_oamd_extension);
-    CHECK(hp.ajoc_oamd_control == Ac4OamdControl::none);
+    CHECK(hp.ajoc_oamd_control.mode == Ac4OamdControl::none);
     reject_toc(build("01001001"));
 }
 

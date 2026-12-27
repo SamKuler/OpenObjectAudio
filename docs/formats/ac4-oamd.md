@@ -94,7 +94,7 @@ ABI 1.112 起，C 宿主用零标志查询 `OOA_CAP_AC4_DISTRIBUTED_BEDS`，并�
 
 ABI 1.123 起，C 宿主以 `OOA_AC4_OAMD_WARP` 单独查询 `OOA_CAP_AC4_OAMD`。Python 使用 `library.can_decode_ac4_oamd_warp()`。另查所选直接对象或 A-JOC 解码能力，创建读取器时沿用对应的绑定标志。
 
-按 [Part 2 表 113–114](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=200)，当 `b_trim_present=1`、两位保留位为 0 且 `global_trim_mode=01` 时，所有目标布局关闭 trim 和 balance。读取器按当前帧的 `warp_mode` 向 `object_updates[i].y` 交付下表的值。$y$ 是叠加差分及[扩展精度](#扩展精度位置)后的房间坐标。
+按 [Part 2 表 113–114](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=200)，当 `b_trim_present=1` 且两位保留位为 0 时，读取器按当前帧的 `warp_mode` 向 `object_updates[i].y` 交付下表的值。$y$ 是叠加差分及[扩展精度](#扩展精度位置)后的房间坐标。表中示例使用 `global_trim_mode=01`，所有目标布局关闭 trim 和 balance。[自定义 trim](#布局无关的自定义-trim) 使用相同的坐标变换。
 
 | `warp_mode` | 活动动态点输出 | 单字节表（十六进制） |
 | --- | --- | --- |
@@ -105,7 +105,25 @@ ABI 1.123 起，C 宿主以 `OOA_AC4_OAMD_WARP` 单独查询 `OOA_CAP_AC4_OAMD`�
 
 变换作用于本编码帧中所选输出的活动点。直接对象按声明次序区分动态点和静态信号。自适应 Core 使用下混段，Full 使用上混段。声床、ISF 和 LFE 仍按身份路由。空更新帧沿用此前的扬声器目标。下一帧省略 trim 时，该帧的更新直接使用 $y$。
 
-在同一[分片编码帧](../../tests/ac4_group_timing.py)中，显式的 trim 声明合并一次。仅含耳机参数的表沿用该帧其他分片的声明。TOC 各片显式 `warp_mode` 冲突返回 `OOA_CORRUPT`，独立组 OAMD 与 TOC 的显式值冲突返回 `OOA_UNSUPPORTED`。
+在同一[分片编码帧](../../tests/ac4_group_timing.py)中，显式的 trim 声明合并一次。仅含耳机参数的表沿用该帧其他分片的声明。TOC 各片显式声明的 `warp_mode`、环绕或高度衰减冲突返回 `OOA_CORRUPT`，独立组 OAMD 与 TOC 的显式值冲突返回 `OOA_UNSUPPORTED`。
+
+### 布局无关的自定义 trim
+
+以 `OOA_AC4_OAMD_TRIM` 单独查询 `OOA_CAP_AC4_OAMD`，另查所选解码入口。创建选项与普通对象绑定相同。读取器交付的 `object_updates[i].gain` 已包含本次更新的衰减。对象 PCM 保持增益处理前的值。
+
+当 `global_trim_mode=10` 时，[Part 2 §§6.2.8.9、6.3.9.10](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=146) 给出九组配置。读取器在选择扬声器布局之前工作，要求九组配置的环绕、高度衰减各自相同。[§3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=28) 规定数组先发下标 0。[表 115–118](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=201) 中，`trim_balance_presence[]` 的 `00010` 仅传环绕，`00100` 仅传高度，`00110` 先传环绕再传高度。两项的码值 4–15 依次为 −0.75、−1.5、−3、−4.5、−6、−7.5、−9、−10.5、−12、−13.5、−15、−36 dB。libooa 将省略的分量按 0 dB 处理，`b_disable_trim=1` 时两项均为 0 dB。
+
+设 $S,H$ 分别为环绕和高度的分贝值，$y'$ 为[前后坐标变换](#前后坐标变换)后的纵深，$z$ 为高度，$g$ 为码流中的线性增益。按 [TS 103 448 §§5.3–5.4](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=31) 的自定义 trim 和增益混合公式，活动动态点的输出增益为
+
+$$
+g_{\mathrm{out}}=g\,10^{(S\min(2y',1)+H|z|)/20}.
+$$
+
+伪码 17 的循环上界省略了最后一次更新。libooa 依照紧接的伪码 18、19 为每次更新计算目标，包括单次更新和末次更新。[逐对象标志](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=203) `b_obj_trim_disable=1` 只将当前更新的衰减设为 0 dB，前后位置变换仍生效。下次更新即使复用属性，也重新读取豁免标志。跨对象增益引用和跨帧预测都使用 $g$。声床、ISF 与 LFE 沿用各自的信号增益。
+
+若计算结果依赖播放端几何，绑定时返回 `OOA_UNSUPPORTED`。例如实际吸附会改变坐标，屏幕缩放或关闭高度输出可能改变高度衰减所用的 Z。只传环绕衰减时，屏幕锚定取消吸附并保持纵深，可直接计算。详见[扬声器增益对照](../../tests/ac4_anchors.py)及[分片测试](../../tests/ac4_group_timing.py)。
+
+[ICL Forge 的数组读取约定](https://github.com/iainchesworthlabs/iclforge/blob/ab43041f4aff21daaeb1b44b99961d639a3be79a/libs/ac4/ERRATA.md#arrays-read-as-one-field)对这五位采用下标 4 先发。两种位序对仅含高度的 `00100` 给出相同结果，对 `00010` 和 `00110` 的解释有差异。libooa 遵循 Part 2 V1.3.1 §3.4。带环绕衰减的输入以[自写位流](../../tests/fixtures/ac4_adaptive.py)和逐样本公式核对，厂商编码器互操作另行验证。
 
 ### 耳机参数
 
@@ -138,7 +156,7 @@ ABI 1.83 提供 `OOA_CAP_AC4_AJOC_GROUP_TIMING`。A-JOC 对象入口自动读取
 | 属性 | 换算和方向 |
 | --- | --- |
 | `active` | 来自对象活动标志。非活动时增益和优先级为 0，位置为 (0.5, 0.5, 0)。活动对象也能显式给出静音增益。 |
-| `gain` | 线性幅度。默认 1，静音为 0。显式六位码值 `v` 的分贝值为 `15 − v`（0–14）或 `14 − v`（15–63），幅度为 `10^(dB/20)`。 |
+| `gain` | 原始线性幅度默认 1，静音为 0。显式六位码值 `v` 的分贝值为 `15 − v`（0–14）或 `14 − v`（15–63），幅度为 `10^(dB/20)`。输出含[自定义 trim](#布局无关的自定义-trim)。 |
 | `priority` | 默认 1，显式五位码值除以 31。 |
 | `x`、`y` | 左壁到右壁、前壁到后壁，范围均为 [0, 1]。六位码值封顶到 62 后除以 62。 |
 | `z` | 地板 −1，屏幕中心高度 0，天花板 1。符号位 1 为正、0 为负，幅度为四位码值除以 15。 |
@@ -208,7 +226,7 @@ ABI 1.91 提供 `OOA_CAP_AC4_OAMD_ANCHORS`。在分区、发散和宽度绑定�
 
 ## 支持边界与验证
 
-公共和逐对象附加表末尾均仅接受 0–7 位零填充。额外字节、非零尾位、逐对象 `b_obj_trim_disable=1`、显式默认或自定义 trim、保留的 warp 或耳机操作模式、非零 trim 保留位及床混音参数均返回 `OOA_UNSUPPORTED`。表长超过剩余输入或已支持的字段越过表界时返回 `OOA_CORRUPT`，包括近场、远场公共模式或逐对象耳机模式缺失头部跟踪开关的情况。
+公共和逐对象附加表末尾均仅接受 0–7 位零填充。所选绑定路径遇到额外字节、非零尾位、显式默认 trim、随布局变化的衰减、中心 trim、balance、保留的 warp 或耳机操作模式、保留的衰减码、非零 trim 保留位及床混音参数时返回 `OOA_UNSUPPORTED`。表长超过剩余输入或已支持的字段越过表界时返回 `OOA_CORRUPT`。TOC 中的表越界定位到 `OOA_STAGE_FRAMING`，独立 OAMD 子流或音频子流中的对象表越界定位到 `OOA_STAGE_OAMD`。
 
 绑定读取器遇到屏幕或距离字段且未启用 `OOA_AC4_BIND_ANCHORS` 时返回 `OOA_UNSUPPORTED`。属性截断、时刻冲突和缺少预测值由 `OOA_STAGE_OAMD` 报告损坏。独立 OAMD 子流末尾仅允许字节对齐，内嵌 OAMD 之后允许音频元素填充。单独选择 `OOA_AC4_DIRECT_OBJECTS` 只读取动态子流的全频信号。
 

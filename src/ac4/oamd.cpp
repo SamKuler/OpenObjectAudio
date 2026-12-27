@@ -39,7 +39,7 @@ struct Metadata {
         group.distribute_bed_channels = distribute;
         if (read()) {
             group.control = read_common_extension(bits).control;
-            if (group.control == Ac4OamdControl::unsupported)
+            if (group.control.mode == Ac4OamdControl::unsupported)
                 throw "unsupported AC-4 OAMD common extension"sv;
         }
     }
@@ -213,12 +213,12 @@ struct Metadata {
     // §§6.2.8.5, 6.2.8.10–11. The byte-counted table can start between
     // bytes. Only active dynamic objects signal b_ext_prec_pos. When
     // absent or clear, no axis has a residual (§6.3.9.12.1).
-    std::array<int, 3> additional_metadata(bool active_dynamic, bool position_updated) {
+    std::array<int, 3> additional_metadata(bool active_dynamic, bool position_updated, bool& trim_disabled) {
         const auto length = 8 * (1 + read(4));
         auto table = bits;
         if (!table.limit(length)) throw "truncated AC-4 OAMD object extension"sv;
         Metadata field{table};
-        const bool trim_disabled = field.read();
+        trim_disabled = field.read();
         const bool extended = active_dynamic && field.read();
         const auto mask = extended ? field.read(3) : 0;
         // §3.4 and tables 122–125. Flags arrive Z, Y, X (index 0
@@ -230,7 +230,6 @@ struct Metadata {
         // Table 121 defines all four headphone modes. Neither the mode
         // nor the tracking flag changes the loudspeaker position or gain.
         if (field.read()) (void)field.read(3);
-        if (trim_disabled) throw "unsupported AC-4 OAMD object trim"sv;
         if (mask && !position_updated) throw "unsupported AC-4 OAMD precision on reused position"sv;
         if (table.remaining_bits() >= 8 || field.read(static_cast<unsigned>(table.remaining_bits())))
             throw "unsupported AC-4 OAMD reserved object data"sv;
@@ -265,7 +264,8 @@ struct Metadata {
             u.screen_factor = u.depth_exponent = u.distance_factor = 0;
         }
         std::array<int, 3> fifths{};
-        if (read()) fifths = additional_metadata(dynamic && u.active, position.has_value());
+        u.trim_disabled = false;
+        if (read()) fifths = additional_metadata(dynamic && u.active, position.has_value(), u.trim_disabled);
         if (position) {
             u.x = coordinate(position->x, fifths[0], 0, 62);
             u.y = coordinate(position->y, fifths[1], 0, 62);
@@ -301,7 +301,7 @@ std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, 
     // §§6.2.1.11, 6.2.8.4. Keep coded object order, including a bed's
     // LFE in table order, until gain prediction is complete.
     auto updates = decode_blocks(bits, objects, independent, require_timing(group.timing), Source::separate,
-                                 group.control == Ac4OamdControl::warp_y, lfe, 0, slots);
+                                 group.control, lfe, 0, slots);
     if (distribute_bed_channels)
         *distribute_bed_channels = bind_bed && group.distribute_bed_channels.value_or(false);
     return updates;
@@ -310,16 +310,16 @@ std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, 
 std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,
                                                     unsigned frame_samples, bool iframe_global, unsigned first_dynamic,
                                                     OamdSchedule& schedule,
-                                                    const std::optional<OamdSchedule>& group, bool warp_y) {
+                                                    const std::optional<OamdSchedule>& group, Ac4OamdControl control) {
     Metadata md{bits};
     schedule = md.read() ? md.timing(frame_samples, iframe_global) : require_timing(group);
-    return decode_blocks(bits, objects, independent, schedule, Source::downmix, warp_y, std::nullopt, first_dynamic);
+    return decode_blocks(bits, objects, independent, schedule, Source::downmix, control, std::nullopt, first_dynamic);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned objects, bool independent,
                                                   unsigned frame_samples, bool iframe_global, unsigned first_dynamic,
                                                   const OamdSchedule* downmix,
-                                                  const std::optional<OamdSchedule>& group, bool warp_y) {
+                                                  const std::optional<OamdSchedule>& group, Ac4OamdControl control) {
     // §6.2.3.4. When b_umx_timing is clear the derive bit is present
     // even for a static downmix, which has no Core object schedule.
     Metadata md{bits};
@@ -329,12 +329,12 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
         if (!downmix) throw "AC-4 OAMD timing references absent downmix"sv;
         schedule = *downmix;
     } else schedule = require_timing(group);
-    return decode_blocks(bits, objects, independent, schedule, Source::upmix, warp_y, std::nullopt, first_dynamic);
+    return decode_blocks(bits, objects, independent, schedule, Source::upmix, control, std::nullopt, first_dynamic);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, Source source,
-                                                   bool warp_y, std::optional<unsigned> lfe, unsigned first_dynamic,
+                                                   Ac4OamdControl control, std::optional<unsigned> lfe, unsigned first_dynamic,
                                                    std::span<const OamdSlot> slots) {
     Metadata md{bits, bind_zones_, bind_divergence_, bind_width_, bind_anchors_};
     const auto& times = schedule.times;
@@ -345,6 +345,8 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
     // §§6.2.8.3–4. For dynamic objects with one data set both syntaxes
     // are object-major. Deliver all signals at each instant together.
     std::vector<ObjectUpdate> result(blocks * objects);
+    const bool warp_y = control.mode == Ac4OamdControl::warp_y;
+    const bool trim = control.surround || control.height;
     // Direct groups can interleave static and dynamic substreams.
     // A-JOC instead has a single static prefix in each portion.
     const auto is_dynamic = [&](unsigned i) {
@@ -364,6 +366,15 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
             // bounds the renderer input to [0,1] without a clipping rule.
             if (warp_y && dynamic && state.active && state.y > .5)
                 throw "unsupported AC-4 OAMD warp beyond the rear wall"sv;
+            if (trim && dynamic && state.active && state.gain && !state.trim_disabled) {
+                // TS 103 448 §§5.1–5.3. Screen scaling cancels snap and
+                // preserves Y. Height trim needs Z after preprocessing.
+                const bool snap = state.snap && !state.screen_factor;
+                const bool scale_z = state.elevation ? state.screen_factor && state.y < (warp_y ? .5 : 1.)
+                                                     : state.z != 0;
+                if (snap || (control.height && scale_z))
+                    throw "unsupported AC-4 OAMD trim requires playback coordinates"sv;
+            }
             state.sample_offset = times[b].sample;
             state.ramp_samples = times[b].ramp;
             result[index] = state;
@@ -372,10 +383,22 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
     if (source == Source::separate) md.end_substream();
     if (source == Source::downmix && md.read()) md.downmix_extension(objects);
     if (blocks) previous_.assign(result.end() - objects, result.end());
-    // Keep both reuse and delta predictors on the original room grid.
-    if (warp_y)
-        for (auto& u : result)
-            if (u.active && is_dynamic(u.signal_index)) u.y *= 2;
+    // Save raw predictors before adjusting any position or gain. Gain
+    // inheritance from a neighbouring signal also uses its coded level.
+    if (warp_y || trim) {
+        // Part 2 tables 117–118. Zero denotes an absent term. Explicit
+        // codes 0–3 are reserved and rejected at the table boundary.
+        constexpr double db[]{0, 0, 0, 0, -.75, -1.5, -3, -4.5, -6, -7.5, -9, -10.5, -12, -13.5, -15, -36};
+        for (auto& u : result) {
+            if (!u.active || !is_dynamic(u.signal_index)) continue;
+            if (warp_y) u.y *= 2;
+            if (trim && !u.trim_disabled) {
+                // TS 103 448 pseudocodes 17–18, per update.
+                const double level = db[control.surround] * std::min(1., 2 * u.y) + db[control.height] * std::abs(u.z);
+                u.gain *= std::pow(10., level / 20.);
+            }
+        }
+    }
     return result;
 }
 } // namespace ooa::ac4

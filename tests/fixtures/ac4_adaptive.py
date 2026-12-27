@@ -53,6 +53,16 @@ def position(x, y=34):
     return [(1, 2), (x, 6), (y, 6), (19, 5), (3, 2), (0, 1)]
 
 
+def common_trim(*, surround=None, height=None, warp=False):
+    # Part 2 §§3.4, 6.2.8.9. Configurations send presence in array
+    # index order (listener, top/bottom, height, surround, centre).
+    flags = [(0, 2), (height is not None, 1), (surround is not None, 1), (0, 1)]
+    values = [(code, 4) for code in (surround, height) if code is not None]
+    table = [(1, 1), (warp, 2), (0, 2), (2, 2)] + ([(0, 2)] + flags + values)*9
+    data = bits(table + [(0, 2)])  # No bed mix or headphone settings.
+    return [(0b1011, 4)] + variable_bits(len(data)-2) + [(v, 8) for v in data]
+
+
 def metadata(count, lfe, seq, downmix, *, fixed=0, derive=True):
     # Only AU 1 derives timing. Each side keeps its own position history.
     if downmix:

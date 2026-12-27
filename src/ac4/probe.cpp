@@ -330,7 +330,7 @@ class Directory {
                 if (a.ajoc_oamd_extension) {
                     const auto extension = ac4::read_common_extension(bits);
                     a.ajoc_oamd_control = extension.control;
-                    a.ajoc_empty_oamd_extension = extension.control == Ac4OamdControl::none && !extension.headphone;
+                    a.ajoc_empty_oamd_extension = extension.control.mode == Ac4OamdControl::none && !extension.headphone;
                 }
             }
             auto upmix = read(4) + 1;

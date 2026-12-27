@@ -11,7 +11,7 @@ from ac4_divergence import point
 from ac4_objects_cli import check_pcm
 from ac4_precision import move
 from ac4_zones import point as zone_point
-from fixtures.ac4_adaptive import packet, timing
+from fixtures.ac4_adaptive import common_trim, packet, timing
 from fixtures.ac4_anchors import anchor_frame, anchors
 from fixtures.ac4_hfr import RATES
 from fixtures.ac4_presentation_hfr import IDS, INDEX, packets
@@ -133,6 +133,48 @@ class Anchors(unittest.TestCase):
         sx = x + (1-y)*.5*(1-x)
         sz = z + (1-y)*.625*(1-z)
         self.render(block, routes(sx, y, sz), screen=Ac4Screen(.75, .625, .5, .375))
+
+    def test_custom_trim_before_speaker_mix(self):
+        from ac4_mp4 import bits
+        from ac4_objects_cli import frame as direct_frame
+
+        # Gain -6 dB. Warp doubles Y before the -6 dB surround and
+        # -15 dB height terms of TS 103 448 pseudocode 17.
+        update = timing(0, (0, 0)) + point([(2, 2)], x=0, y=7, z=6, gain=20)
+        common = common_trim(surround=8, height=14, warp=True)
+        unit = direct_frame(1, 0, oamd=bits([(1, 1)] + common + update))
+        block, = decode(unit)
+        original, = decode(direct_frame(1, 0, oamd=bits([(0, 1)] + update)))
+        self.assertEqual(block.pcm, original.pcm)
+        gain = 10**((-6 - 6*28/62 - 15*6/15)/20)
+        self.assertAlmostEqual(block.object_updates[0].gain, gain, delta=1e-15)
+        self.render(block, tuple(gain*s for s in routes(0, 14/62, 6/15)))
+        self.render(block, (gain, 0), layout='2.0')
+
+    def test_trim_needs_playback_coordinates(self):
+        from ac4_mp4 import bits
+        from ac4_objects_cli import frame as direct_frame
+
+        def signal(data, **controls):
+            header = [(1, 1)] + common_trim(**controls)
+            return direct_frame(1, 0, oamd=bits(header + timing(0, (0, 0)) + data))
+
+        # Leave b_add_table_data for each case to choose. zone_point
+        # packs it together with the default-other-properties flag.
+        anchored = point(anchors((7, 2))[:-1], x=13, y=17, z=4, mask=0, snap=True)
+        snapped = zone_point(13, 17, 4, 0, snap=True)[:-1] + [(1, 1)]
+        flat = zone_point(13, 17, 4, 0, height=False)[:-1] + [(1, 1)]
+        for data in (anchored, snapped, flat):
+            with self.assertRaises(ooa.Error) as error:
+                decode(signal(data + [(0, 1)], height=8))
+            self.assertEqual((error.exception.status_name, error.exception.diagnostic['stage']), ('unsupported', 'oamd'))
+            exempt = data + [(1, 1), (0, 4), (0x80, 8)]
+            block, = decode(signal(exempt, height=8))
+            self.assertEqual(block.object_updates[0].gain, 1)
+        # Screen anchoring cancels snap and preserves Y. With a surround
+        # coefficient alone, no speaker geometry enters the gain.
+        block, = decode(signal(anchored + [(0, 1)], surround=8))
+        self.assertAlmostEqual(block.object_updates[0].gain, 10**(-6*34/62/20), delta=1e-15)
 
     def test_distance_and_snap(self):
         # A distance by itself preserves snap even with custom geometry.

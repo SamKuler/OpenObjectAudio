@@ -177,8 +177,7 @@ void precision_boundaries() {
     for (const auto fields : {"0000 0 0 0 00001",                  // Reserved bit without precision.
                               "0001 0 0 0 00000 00000000",         // Reserved byte without precision.
                               "0000 0 0 1 101 01",                 // Nonzero tail after headphone data.
-                              "0000 1 0 0 00000",                  // Trim disable without precision.
-                              "0000 1 1 001 00 0",                 // Trim disable.
+                              "0000 1 0 0 00001",                  // Nonzero tail after trim override.
                               "0001 0 1 111 00 10 01 1 101 1",    // Nonzero tail after both tools.
                               "0001 0 1 111 00 10 01 0 0001",     // Reserved bit.
                               "0001 0 1 001 00 0 00000000"})      // Reserved byte.
@@ -216,6 +215,41 @@ void warp_history() {
     const auto inactive = state.decode(pack(warp + "1 0 001 000000 00 1 1 0000 0 1 000 000"),
                                        1, false, 2048, false);
     CHECK(!inactive[0].active && inactive[0].y == .5);
+}
+
+void trim_history() {
+    // 18 bytes. All nine configurations use surround -6 dB and height
+    // -15 dB. The first point reaches the upper rear corner after warp.
+    const std::string prefix = "1 1 0 1 1 111 000 1 01 00 10 ";
+    const std::string cfg = "00 00110 1000 1110 ";
+    std::string table = prefix;
+    for (int i = 0; i < 8; ++i) table += cfg;
+    const std::string data =
+        "0 0 1 0 011 000000 00 000001 00 000010 00 "
+        "0 1 000000 011111 1 1111 1 1 0 "
+        "0 1 1 1 0000 10000000 "              // Exempt only the second update.
+        "0 1 1 0 "
+        "0 0 0 11 111111 000000 1 0000 1 1 0 " // Copy the first object's coded gain.
+        "0 1 1 0 0 1 1 0";
+    OamdState state;
+    const auto result = state.decode(pack(table + cfg + data), 2, true, 2048, true);
+    CHECK(result.size() == 6);
+    CHECK(std::abs(result[0].gain - std::pow(10., -21. / 20)) < 1e-14);
+    CHECK(result[2].gain == 1 && result[4].gain == result[0].gain);
+    for (unsigned i = 0; i < 6; i += 2)
+        CHECK(result[i].y == 1 && result[i + 1].gain == 1);
+
+    // Reject the ninth configuration independently of reserved codes.
+    reject(state, pack(table + "00 00110 1000 1111 " + data), 2, true, 2048, true);
+    for (const auto* row : {"00 00110 0011 1110 ", "00 00110 1000 0000 ", "00 00101 0100 1110 "}) {
+        // Uniform but reserved surround, reserved height, or stereo centre.
+        std::string invalid = prefix;
+        for (int i = 0; i < 9; ++i) invalid += row;
+        reject(state, pack(invalid + data), 2, true, 2048, true);
+    }
+    // The next frame reuses the original gain and position.
+    const auto held = state.decode(pack("0 1 0 001 000000 00 0 1 1 0 0 1 1 0"), 2, false, 2048, false);
+    CHECK(held[0].y == .5 && held[0].gain == 1 && held[1].gain == 1);
 }
 
 void zone_controls() {
@@ -504,7 +538,7 @@ void boundaries() {
     for (const auto* table : {"0 00000001",           // Reserved bit.
                               "1 000 00000000 00000000", // Extra byte.
                               "0 10000000",           // Default trim.
-                              "0 10100100",           // Custom trim.
+                              "0 10100101",           // Layout-dependent default trim in configuration 0.
                               "0 11000010",           // Reserved warp.
                               "0 10001010",           // Reserved bit inside trim.
                               "0 01100000",           // Stereo mix.
@@ -514,6 +548,7 @@ void boundaries() {
         reject(state, common(table), 1, true, 2048, true);
     reject(state, common("0 01001001"), 1, true); // Missing tracking bit after NEAR.
     reject(state, common("0 10100011"), 1, true); // Missing bed mix flags.
+    reject(state, common("0 10100100"), 1, true); // Missing first custom trim entry.
     for (const auto fields : {"0 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 100 1 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 001 100 1 0",
@@ -884,6 +919,7 @@ int main() try {
     neutral_object_metadata();
     precision_boundaries();
     warp_history();
+    trim_history();
     zone_controls();
     width_controls();
     anchor_controls();
