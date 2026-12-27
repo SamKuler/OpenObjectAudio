@@ -497,6 +497,32 @@ void polar_lane_gains() {
     }
 }
 
+// A ray on an edge can leave only one triangle in the history. Its
+// repeated index may address a valid overlap on a different face.
+template<const auto& hull>
+void quadrilateral_history(Layout layout) {
+    using namespace ooa::detail::psr;
+    for (double az : {-171., -121., -53., 19., 73., 143.}) {
+        for (double el : {13., 49., 77.}) {
+            const auto p = direction(az, el);
+            RayHint canonical{UINT8_MAX, UINT8_MAX};
+            hull.pan(p, &canonical);
+            if (canonical.first == canonical.second) continue;
+            Accumulator ordered;
+            ordered.add(layout, p, .375);
+            for (std::uint8_t i = 0; i < hull.triangles.size(); ++i) {
+                if (hull.triangles[i].sole_triangle) continue;
+                RayHint edge{i, i};
+                Accumulator moving;
+                moving.add(layout, p, .375, &edge);
+                if (moving.power != ordered.power || moving.total != ordered.total ||
+                    edge.first != canonical.first || edge.second != canonical.second)
+                    throw std::runtime_error("stale quadrilateral changed the overlap or channel powers");
+            }
+        }
+    }
+}
+
 void cap_candidate_interiors() {
     using namespace ooa::detail::psr;
     constexpr auto layout = PsrLayout::surround_7_1_4;
@@ -890,6 +916,9 @@ int main() {
 #ifdef OOA_PSR_QUAD
         polar_crossings();
         polar_lane_gains();
+        quadrilateral_history<hull51>(std::nullopt);
+        quadrilateral_history<upper54>(PsrLayout::surround_5_1_4);
+        quadrilateral_history<upper74>(PsrLayout::surround_7_1_4);
         cap_candidate_interiors();
         cap_candidate_boundaries();
         cap_column_weights(std::nullopt);

@@ -164,6 +164,9 @@ inline constexpr auto cap_hints74 = [] {
 struct GridStart {
     RayHint* hints{};
     bool seed_base{}, seed_polar{}, missing_base{}, missing_polar{};
+#ifdef OOA_PSR_QUAD
+    RayHint* south{};
+#endif
 };
 
 // Each longitude and both polar orientations share the same local
@@ -416,6 +419,9 @@ struct CapGrid {
         if constexpr (!std::is_same_v<T, double>)
             if (greatest(polar) == 0.) return hint;
 #endif
+#ifdef OOA_PSR_QUAD
+        if (initial.south) hint = initial.south;
+#endif
         return grid(rotated, tangent, polar, hint, initial.seed_polar);
     }
 };
@@ -424,11 +430,12 @@ struct CapGrid {
 // In ascending speaker order the diagonals join slots 0 and 3, and
 // slots 1 and 2. Overlapping triangles share one corner per diagonal.
 // Store four rows in speaker order and the two extra rows by diagonal.
-struct alignas(16) FaceProjection {
+struct alignas(128) FaceProjection {
     Ray<std::array<double, 4>> axes{};
     Ray<std::array<double, 2>> overlap{};
     std::array<double, 4> shared{};
     std::uint8_t start{};
+    RayHint hint{};
 
     static constexpr unsigned diagonal(unsigned i) noexcept { return i == 1 || i == 2; }
 
@@ -464,14 +471,21 @@ struct alignas(16) FaceProjection {
 template<const auto& hull>
 inline constexpr auto projections = [] {
     constexpr auto n = hull.triangles.size();
-    // Index both hints directly, skipping the initial run of single triangles.
-    constexpr auto first = std::find_if(hull.triangles.begin(), hull.triangles.end(),
-                                        [](const auto& t) { return !t.sole_triangle; });
-    constexpr unsigned offset = static_cast<unsigned>(first - hull.triangles.begin());
+    // There are four overlaps per quadrilateral. The sum of the two
+    // indices maps both orders to the same slot. Where sums collide,
+    // include the upper bits common to both indices.
     struct Table {
-        std::array<std::array<FaceProjection, n - offset>, n - offset> faces{};
-        unsigned rear{}, begin{offset};
+        std::array<FaceProjection, 16> faces{};
+        unsigned rear{};
+        bool fold{};
+
+        constexpr unsigned slot(RayHint hint) const noexcept {
+            const unsigned a = hint.first, b = hint.second;
+            return (a + b + (fold ? (a & b) >> 2 : 0)) % faces.size();
+        }
     } out;
+    std::array<RayHint, 8> overlaps{};
+    unsigned count{}, slots{};
     for (unsigned i = 0; i < n; ++i) {
         const auto& a = hull.triangles[i];
         if (a.sole_triangle) continue;
@@ -484,13 +498,20 @@ inline constexpr auto projections = [] {
         for (unsigned j = i + 1; j < n; ++j) {
             const auto& b = hull.triangles[j];
             // A strict overlap requires both diagonals on the same face.
-            // Other pairs keep zero rows and fail the interior test.
             if (a.speakers != b.speakers ||
                 FaceProjection::diagonal(a.missing) == FaceProjection::diagonal(b.missing)) continue;
-            auto& face = out.faces[i - offset][j - offset];
-            face.set(a, b);
-            out.faces[j - offset][i - offset] = face;
+            const RayHint hint{static_cast<std::uint8_t>(i), static_cast<std::uint8_t>(j)};
+            overlaps[count++] = hint;
+            slots |= 1u << ((i + j) % out.faces.size());
         }
+    }
+    out.fold = static_cast<unsigned>(std::popcount(slots)) != count;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto hint = overlaps[i];
+        auto& face = out.faces[out.slot(hint)];
+        if (face.hint.second) throw "overlapping PSR projection slots";
+        face.hint = hint;
+        face.set(hull.triangles[hint.first], hull.triangles[hint.second]);
     }
     return out;
 }();
@@ -612,30 +633,40 @@ struct PowerSum {
 #ifdef OOA_PSR_QUAD
             if constexpr (std::is_same_v<T, double>) {
                 constexpr auto& table = projections<hull>;
-                const auto other = hint->second - table.begin;
-                if (other < table.faces.size()) {
-                    const auto& face = table.faces[hint->first - table.begin][other];
-                    Quad gains;
-                    if (face.solve(p, gains)) [[likely]] {
-                        if constexpr (Fold51) {
-                            // Rear and polar faces share the same two rear
-                            // heights. Fold their amplitudes before squaring.
-                            integrate_face<true>(hull, hint->first,
-                                                 std::array{gains[0], gains[1], gains[2], gains[3]}, weight);
+                const auto& face = table.faces[table.slot(*hint)];
+                Quad gains;
+                if (face.solve(p, gains)) [[likely]] {
+                    // A stale hint can select this slot. Both triangles
+                    // passed the strict test, so keep their actual indices.
+                    *hint = face.hint;
+                    if constexpr (Fold51) {
+                        // Both quads use the rear height pair. The other
+                        // two vertices are the surrounds or front heights.
+                        std::array<double, 9> local{};
+                        local[7] = gains[2];
+                        local[8] = gains[3];
+                        if (face.start == pcm_plane(3)) {
+                            local[3] = gains[0];
+                            local[4] = gains[1];
+                            integrate(fold51(local), weight, pcm_plane, [](unsigned i) { return i >= 3; });
                         } else {
-                            const auto start = face.start;
-                            constexpr auto rear_index = table.rear;
-                            // Preserve the dense solver's ascending summation order.
-                            const auto squared = gains * gains;
-                            const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);
-                            power[start] += scale * squared[0];
-                            power[start + 1] += scale * squared[1];
-                            power[rear_index] += scale * squared[2];
-                            power[rear_index + 1] += scale * squared[3];
-                            total += weight;
+                            local[5] = gains[0];
+                            local[6] = gains[1];
+                            integrate(fold51(local), weight, pcm_plane, [](unsigned i) { return i != 2; });
                         }
-                        return true;
+                    } else {
+                        const auto start = face.start;
+                        constexpr auto rear_index = table.rear;
+                        // Preserve the dense solver's ascending summation order.
+                        const auto squared = gains * gains;
+                        const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);
+                        power[start] += scale * squared[0];
+                        power[start + 1] += scale * squared[1];
+                        power[rear_index] += scale * squared[2];
+                        power[rear_index + 1] += scale * squared[3];
+                        total += weight;
                     }
+                    return true;
                 }
             } else
 #endif
@@ -934,19 +965,35 @@ struct FixedRay {
 
 // Every cap wider than 300 degrees blends towards the same sphere.
 struct Sphere {
-    std::array<FixedRay, (360 / ring_degrees) * bearings.size()> nodes{};
+    // Expand the fixed rays once in PCM order. Consecutive planes can
+    // accumulate in vector registers without a scatter for every ray.
+    struct alignas(16) Node {
+        std::array<double, 12> squared{};
+        double norm{};
+    };
+    std::array<Node, (360 / ring_degrees) * bearings.size()> nodes{};
 
     explicit Sphere(std::optional<PsrLayout> target) noexcept {
         unsigned i = 0;
         CapGrid(90., 360).samples(0., 1., {}, [&](Vector p, double, RayHint*) {
-            nodes[i++] = FixedRay(target, p);
+            const FixedRay ray(target, p);
+            auto& node = nodes[i++];
+            node.norm = ray.norm;
+            for (unsigned k = 0; k < ray.count; ++k) node.squared[ray.planes[k]] = ray.squared[k];
         });
     }
 
     template<class T>
     void add(PowerSum<T>& sum, double full) const noexcept {
         const double weight = full * (ring_degrees / 360.) / bearings.size();
-        for (const auto& node : nodes) node.add(sum, weight);
+        auto local = sum;
+        for (const auto& node : nodes) {
+            const auto scale = broadcast<T>(weight / node.norm);
+            for (unsigned k = 0; k < local.power.size(); ++k)
+                local.power[k] += scale * broadcast<T>(node.squared[k]);
+            local.total += broadcast<T>(weight);
+        }
+        sum = local;
     }
 };
 
@@ -1019,14 +1066,16 @@ struct ExtentScratch {
     struct PolarHints {
         static constexpr unsigned size = cap / 2;
         static constexpr unsigned passes = 6;
-        std::array<std::array<RayHint, size>, longitudes> hints{};
+        // The regular column holds the northern orientation after its
+        // base grid. The southern one has a separate contiguous bank.
+        std::array<RayHint, size * longitudes> south{};
         unsigned ready{}, limit{};
         double azimuth{}, elevation{}, width{}, aperture{};
         double last_azimuth{}, last_elevation{};
 
         // Spread the opposite orientation's initial selection over several
         // visits. Each visit prepares at most one sixth of the polar rays.
-        void advance() noexcept {
+        void advance(RayHint* columns) noexcept {
             const CapGrid grid(elevation, aperture);
             const auto end = std::min(limit, ready + longitudes / passes);
             unsigned column = 0;
@@ -1037,7 +1086,9 @@ struct ExtentScratch {
                 std::array<Slot, size> rays;
                 for (unsigned row = 0; row < grid.count; ++row)
                     grid.stage(grid.rings[row], p, u, v, rays.data() + row * bearings.size());
-                seed_column74(rays.data(), size, hints[ready++].data());
+                auto* polar = elevation < 0. ? south.data() + ready * size : columns + (2 * ready + 1) * size;
+                seed_column74(rays.data(), size, polar);
+                ++ready;
             });
             if (ready == limit) ready = longitudes;
         }
@@ -1046,7 +1097,7 @@ struct ExtentScratch {
             return std::abs(std::remainder(a - other_a, 360.)) + std::abs(e - other_e) < .5;
         }
 
-        [[gnu::noinline]] bool prepare(const Key& key, double az, bool missing, RayHint* dest) noexcept {
+        [[gnu::noinline]] bool prepare(const Key& key, double az, bool missing, RayHint* columns) noexcept {
             const auto previous = std::exchange(last_azimuth, az);
             const auto before = std::exchange(last_elevation, key.elevation);
             if (width != key.width || aperture != key.height) {
@@ -1059,14 +1110,6 @@ struct ExtentScratch {
                 // Keep the departing side for a quick reversal. A partial
                 // or distant prediction costs more retries than reseeding.
                 const bool use = ready == longitudes && nearby(az, key.elevation, azimuth, elevation);
-                for (unsigned i = 0; i < longitudes; ++i) {
-                    auto* original = dest + (2 * i + 1) * size;
-                    if (use) {
-                        const auto incoming = hints[i];
-                        std::copy_n(original, size, hints[i].begin());
-                        std::copy_n(incoming.begin(), size, original);
-                    } else std::copy_n(original, size, hints[i].begin());
-                }
                 azimuth = previous;
                 elevation = before;
                 ready = longitudes;
@@ -1092,7 +1135,7 @@ struct ExtentScratch {
                 elevation = next_el;
                 ready = 0;
             }
-            advance();
+            advance(columns);
             return false;
         }
     };
@@ -1122,10 +1165,12 @@ struct ExtentScratch {
         // Both moving and fixed longitudes are present above 330 degrees.
         // Above 300 degrees each column has all six rings.
         if (key && key->arc_cap && key->layout == PsrLayout::surround_7_1_4 &&
-            key->width > 330. && key->width < 360. && key->height > 300. && std::abs(el) < 1.) {
+            key->width > 330. && key->width < 360. && key->height > 300.) {
+            if (el < 0.) start.south = other.south.data();
             // The zero-weight grid leaves its slots intact. Keep the last
             // contributing centre until the polar orientation returns.
-            if (current.z * current.z != 0. && other.prepare(*key, az, start.missing_polar, start.hints)) {
+            if (std::abs(el) >= 1.) other.width = 0.;
+            else if (current.z * current.z != 0. && other.prepare(*key, az, start.missing_polar, start.hints)) {
                 start.seed_polar = false;
                 start.missing_polar = false;
             }
@@ -1231,6 +1276,9 @@ inline void sweep_grid(auto layout, T az, T el, PointSpread spread, double apert
                 if (start.hints) {
                     origin.hints += skipped;
                     start.hints += 2 * grid.count * bearings.size();
+#ifdef OOA_PSR_QUAD
+                    if (start.south) start.south += grid.count * bearings.size();
+#endif
                 }
                 grid.samples(longitude, (1 - full) * weight, origin, visit, layout);
             } else {
