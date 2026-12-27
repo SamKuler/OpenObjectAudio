@@ -304,7 +304,7 @@ AMODE 3 加 XBR 的 16 条流中，$A(B)+(T-B)$ 产生 154,536 个不同值。FF
 
 [分析对照程序](../../tests/dts_hra_analysis.py)保留 libdcaenc v3 写出的每个 Core 字节。前置输入为 `stereo_noise(6144, 225)`，分别直接编码 L、R（AMODE 2），或编码 $M=(L+R)/2$、$S=(L-R)/2$（AMODE 3）。两者的 SUMF 和 SUMS 均为零。Core LFE1 使用 43 Hz 正弦。独立的 89 Hz 变幅正弦用同版本编码器编码为单声道，保留声道编码字段与子带数据，按[表 6-22](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)放入外置 XXCH 的 LFE2。每条流含 12 个输入窗口和一个用于排空的零输入窗口。
 
-[制样辅助程序](../../tests/fixtures/dts_core_analysis.c)从[编码器](https://gitlab.com/patrakov/dcaenc/-/blob/v3/dcaenc.c#L626-691)读取量化前的分析子带及实际的分配、尺度和量化码。分析值除以 128 得到 Q23 单位的 $U$。码值按 D.1.2 和 D.2.1 反量化得到 $B$。测试程序按 [§6.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=65) 取 $U-B$，每路每带选能容纳 16 个残差的最小尺度，用分配 13 写入十位有符号数，再按[表 6-16](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=70)及 D.2.2 还原为 $E$。XBR、XXCH 及 ExSS 的封装由测试程序生成。独立编码器同时生成原生和差与活动扩展的原件仍待验证。
+[制样辅助程序](../../tests/fixtures/dts_core_analysis.c)从[编码器](https://gitlab.com/patrakov/dcaenc/-/blob/v3/dcaenc.c#L626-691)读取量化前的分析子带及实际的分配、尺度和量化码。分析值除以 128 得到 Q23 单位的 $U$。码值按 D.1.2 和 D.2.1 反量化得到 $B$。测试程序按 [§6.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=65) 取 $U-B$，每路每带选能容纳 16 个残差的最小尺度，用分配 13 写入十位有符号数，再按[表 6-16](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=70)及 D.2.2 还原为 $E$。XBR、XXCH 及 ExSS 的封装由测试程序生成。由外部编码器直接生成的对照见 [Subwoofa 原生和差与有损扩展](#subwoofa-原生和差与有损扩展)。
 
 设 $A(M,S)=(M+S,M-S)$，直达声道取恒等变换。按 [C.3.5–6](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208)，参考合成 $F$ 用双精度矩阵 $D_{kn}=\frac14\cos(\pi(k+\frac12)(n+\frac12)/32)$ 直接变换，再用 D.8 的 512 个系数在连续信号上卷积。Core 和 HRA 分别与 $F(A(B))$、$F(A(B+E))$ 对照。比较原始母带时扣除 512 帧编解码延迟。单独比较量化误差时使用 $F(A(U))$，以保留相同的分析和合成滤波响应。
 
@@ -354,7 +354,7 @@ X96 按[表 6-4 至 6-10](https://www.etsi.org/deliver/etsi_ts/102100_102199/102
 
 **受控和差。** 对 16 条交替流，另将 A 左路与 B 左路作为 $M,S$，由测试写入 AMODE 3。两种载体和两种合成带数共 64 条。Lsr 联合引用 $S$ 时，信噪比至少 96.88 dB。假设引用还原后的 $M-S$，信噪比降至 8.82–11.23 dB。带 X96 时，前置两路对 64 带一起还原和差的参考至少 97.96 dB。先还原低带和差，再把高带加入前置，保持后路与逆下混不变，结果为 38.11–45.02 dB。
 
-共 832 条流。内嵌 XXCH 预卷 7 个 AU，外置预卷 13 个 AU，20,447,232 个后缀样值与连续解码逐位一致。以上数据衡量解码器与参考模型的一致性。外部编码器提供 Core 码字，XXCH、X96、矩阵和和差组合由测试生成。独立 HRA 编码器实际采用的跨组编号与原生和差组合仍待核对。
+共 832 条流。内嵌 XXCH 预卷 7 个 AU，外置预卷 13 个 AU，20,447,232 个后缀样值与连续解码逐位一致。以上数据衡量解码器与参考模型的一致性。外部编码器提供 Core 码字，XXCH、X96、矩阵和和差组合由测试生成。独立 HRA 编码器实际采用的低带联合编码跨组编号仍待核对。
 
 复验使用 Rust 2024、NumPy、FFmpeg 9.1、Poppler 的 `pdftotext` 和上述固定版本的标准 PDF。`oxide` 指向固定提交的本地源码。OxideAV 采用 [MIT 许可](https://github.com/OxideAV/oxideav-dts/blob/b37b11bde808704684e4740bc9269e772f6e40c2/LICENSE)，仅链接离线制样器。
 
@@ -408,7 +408,54 @@ $$
 \sum_{k=1}^{10} A_k(F_k - F_{k-1})
 $$
 
-估计先变换、后合成的 PCM。含后中置折叠时另加 PCMR 开关的控制差。定点舍入限制此估算的精度。72 组的前置和环绕四路共 1,474,560 个样值，峰值绝对差 84 Q23，逐声道信噪比最低 109.25 dB。对 12 组含 XBR 的信号，$A(T)$ 各路峰差为 36–84 Q23，$A(B)+(T-B)$ 为 646–1,551 Q23。独立编码器同时生成和差与非零扩展修正的完整码流仍待验证。
+估计先变换、后合成的 PCM。含后中置折叠时另加 PCMR 开关的控制差。定点舍入限制此估算的精度。72 组的前置和环绕四路共 1,474,560 个样值，峰值绝对差 84 Q23，逐声道信噪比最低 109.25 dB。对 12 组含 XBR 的信号，$A(T)$ 各路峰差为 36–84 Q23，$A(B)+(T-B)$ 为 646–1,551 Q23。下节另验独立编码器生成的 AMODE 3 与非零扩展。
+
+### Subwoofa 原生和差与有损扩展
+
+[离线驱动](../../tests/fixtures/dts_subwoofa.rs)调用 [Subwoofa f87f512](https://github.com/callumcomplains/subwoofa/tree/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts) 的 Rust 接口。对两路自写正弦和噪声，先将 Q23 输入取为偶数，再计算 $M=(L+R)/2$ 和 $S=(L-R)/2$。把相同的 $M,S$ 分别送入 AMODE 2 和 3。[编码器](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/encoder/pack.rs#L60-L106)写入模式和扩展标志。[逐 AU 对照](../../tests/dts_subwoofa.py)确认每对原件只相差一个 AMODE 位，SUMF 与 SUMS 均为零。
+
+- [XBR](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/hra/stage.rs)用编码器的分析值减去 Core 重建值，分别选双声道一组和单声道两组。Core 用 32、44.1、48 kHz，码率取采样率的 8 或 16 倍，单位 bit/s。带 XBR 的立体声总码率设为 2,500 kb/s。
+- [XXCH](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/encoder/extension_pack.rs#L13-L31)增加 Lsr、Rsr 两路独立正弦。驱动指定掩码与字节预算，同时带 XBR 时按[上游的固定槽位约定](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/native_xxch.rs#L264-L282)在 XBR 尾部填充至预算，再调用[上游 ExSS 写入器](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/container/exss.rs#L149-L170)。布局、扩展组合和前置和差由驱动选择，音频分析、量化、码字和各层头部由外部库生成。
+- [X96](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/dts96.rs)输入为 88.2 或 96 kHz，另在左右声道加入 29,117 和 31,791 Hz 正弦。内嵌 X96 的 Core 子流分别为 1,411.2 和 1,509 kb/s。每个 Core 块给 X96 分配 50 字节。另用 `set_hra` 同时编码 XBR。
+
+每组分别取 16、32 个 Core 块。每条输入 24 个窗口，X96 编码器另交付一个排空 AU。下表计 AMODE 3。[定点参考](../../tests/fixtures/dts_core_pairs.c)先用 dcadec 0.2.0 解码各层，在合成前按 [C.3.5](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208)还原左右。活动窗口要求两路 M、S 同时有非零子带值。若有 XBR，须在两路都观测到修正前后的子带差异。若有 X96，须在两路的子带 32–63 都观测到非零样点。若有 XXCH，须在两路后环绕都有非零 PCM。
+
+| 扩展 | 流数 | 活动窗口 / 总 AU | 与合成前和差参考逐位一致的声道样值 |
+| --- | ---: | ---: | ---: |
+| XBR 单组、双组 | 24 | 576 / 576 | 884,736 |
+| XXCH | 12 | 288 / 288 | 884,736 |
+| XXCH 与 XBR | 12 | 288 / 288 | 884,736 |
+| X96 | 4 | 96 / 100 | 307,200 |
+| X96 与 XBR | 4 | 96 / 100 | 307,200 |
+| 合计 | 56 | 1,344 / 1,352 | 3,268,608 |
+
+预卷 7 个 AU 后，2,322,432 个后缀样值与连续解码一致。56 条 AMODE 2 对照的 3,268,608 个值与原版 FFmpeg 9.1 定点输出一致。原版 FFmpeg 和 dcadec 的 AMODE 3 前置也彼此相同。带 XXCH 时两者保留 M、S，共 875,110 / 884,736 个前置样值与 OOA 不同，峰差 2,487,075 Q23。其余流在合成后处理和差，1,328,198 / 1,499,136 个值不同，峰差 185 Q23。
+
+**对照原始母带。** 32 带路径按编码器返回的 480 帧延迟对齐。X96 编码器已在分析时补偿延迟。首尾各排除 2,048 帧。36 条仅在 32 带上应用 XBR 的流，前置各路信噪比从 22.87–48.70 dB 提升至 68.09–76.04 dB，逐路提高 19.49–53.17 dB。若先做和差再把修正加入左右声道，只有 18.86–51.67 dB。后环绕各路为 66.45–78.07 dB。X96 的两路高频投影为输入幅度的 100.07%–100.50%。
+
+在 X96 与 XBR 同时启用时，上半带的有损量化也影响对母带的误差。令 $D$ 为 AMODE 2 下启用 XBR 前后的 PCM 差，$P$ 为 AMODE 3 下只启用 X96 的输出。将 $P+(D_M+D_S,D_M-D_S)$ 和 $P+D$ 分别与完整输出比较，前者逐路高 23.13–34.02 dB。两项估算都包含定点滤波的舍入差。
+
+**完整文件。** 另用同一提交的命令行编码器 `--engine native` 直接读取每声道一份 24 位 WAV。测试期间清空该子进程的程序搜索路径。27 份 HRA 文件覆盖 5.1、离散 6.1 和七种 7.1 布局。48 kHz 用 2,046 和 4,000 kb/s，96 kHz 用 4,224 kb/s。完整文件与提取的 STRMDATA 共核对 6,994,944 个值，按扬声器重排后与 FFmpeg 定点输出逐位一致。另有 5.1 的 96/24 全部 294,912 个值和离散 ES 的 144,384 个全频值相同。ES 的 24,064 个 LFE 样值采用 D.8，和定点参考峰差 83,087 Q23，和标量浮点参考峰差 1.0625 Q23。53 Hz 的 LFE 投影在 HRA 中约为输入的 1.17 倍，见[低频滤波差异](#hra-低频插值对照)。
+
+将 48 kHz 的逐帧变相探针与 96 kHz 的整周期探针对调时，29 项中 27 项生成文件并通过。两项 `7.1-height-side` 在[上游 XXCH 编码阶段](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/encoder/extension_pack.rs#L44-L90)超出预算，48 kHz 的 4,000 kb/s 为 1,141 / 1,140 字节，96 kHz 的 4,224 kb/s 为 513 / 512 字节。两项均未进入 OOA 解码。该布局的 22 位扬声器掩码需要 [13 字节的帧头](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/encoder/extension_pack.rs#L209-L224)，码率搜索为帧头预留 88 位，另有 8 位余量。
+
+上述结果验证了调用方指定的 AMODE 3 和有损扩展，以及命令行编码的离散声道文件。该版本[固定关闭 JOINX](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/encoder/pack.rs#L118-L130)。编码器自主选择和差的行为、SUMF/SUMS、低带联合编码跨组编号和商业编码器输出仍待独立核对。
+
+**复验。** Subwoofa 采用 [GPL-3.0-or-later](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/Cargo.toml#L5-L9)。在单独工作目录编译外部程序，OOA 与 SDK 均不链接该编码器。使用 Rust 1.100.1、NumPy、FFmpeg 9.1 和上文的 [dcadec 0.2.0](#十种-amode独立低频与物理帧长)。`subwoofa` 指向本地 Git 源码，`work` 为独立临时目录，`decoder` 指向已构建静态库的 dcadec 目录。
+
+```sh
+mkdir -p "$work/source"
+git -C "$subwoofa" archive f87f512b73fec9cb81198f9ec4ac057280474fd1 \
+    Cargo.toml Cargo.lock LICENSE crates app/src-tauri/Cargo.toml app/src-tauri/src | tar -x -C "$work/source"
+mkdir -p "$work/source/crates/sw-codec-dts/examples"
+cp tests/fixtures/dts_subwoofa.rs "$work/source/crates/sw-codec-dts/examples/"
+export CARGO_TARGET_DIR="$work/build"
+cargo build --release -j1 --locked --manifest-path "$work/source/Cargo.toml" -p sw-codec-dts --example dts_subwoofa
+cargo build --release -j1 --locked --manifest-path "$work/source/Cargo.toml" -p sw-cli
+cc -std=c11 -O2 -I"$decoder" tests/fixtures/dts_core_pairs.c "$decoder/libdcadec/libdcadec.a" -lm -o "$work/pairs"
+python3 -B tests/dts_subwoofa.py "$OOA_BUILD/ooa_streams" \
+    "$work/build/release/examples/dts_subwoofa" "$work/pairs" --cli "$work/build/release/subwoofa"
+```
 
 ## 复验
 

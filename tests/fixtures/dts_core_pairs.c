@@ -7,10 +7,10 @@
 #include <libdcadec/exss_parser.h>
 
 // TS 102 114 C.3.5. Change only the current decoded subbands.
-static int restore(int **left, int **right, int bands) {
+static int restore(int **left, int **right, int bands, int blocks) {
     int active = 0;
     for (int band = 0; band < bands; ++band) {
-        for (int n = 0; n < 16; ++n) {
+        for (int n = 0; n < blocks; ++n) {
             const int m = left[band][n], s = right[band][n];
             left[band][n] = m + s;
             right[band][n] = m - s;
@@ -21,20 +21,46 @@ static int restore(int **left, int **right, int bands) {
 }
 
 static int compare(struct core_decoder *original, struct core_decoder *before,
-                   int flags, struct exss_parser *hra) {
+                   int flags, struct exss_parser *hra, bool stereo) {
     uint32_t size;
     while (fread(&size, sizeof(size), 1, stdin)) {
-        _Alignas(16) uint8_t packet[4096 + DCADEC_BUFFER_PADDING] = {0};
+        _Alignas(16) uint8_t packet[16384 + DCADEC_BUFFER_PADDING] = {0};
         size_t bytes;
-        if (size > 4096 || fread(packet, 1, size, stdin) != size ||
+        if (size > 16384 || fread(packet, 1, size, stdin) != size ||
             dcadec_frame_convert_bitstream(packet, &bytes, packet, size) < 0)
             return 1;
         if (core_parse(original, packet, bytes, flags, NULL) || core_parse(before, packet, bytes, flags, NULL))
             return 2;
-        if (before->npcmblocks != 16 || (before->audio_mode != 2 && before->audio_mode != 3) ||
+        const int blocks = before->npcmblocks;
+        if ((blocks != 16 && !(stereo && blocks == 32)) || (before->audio_mode != 2 && before->audio_mode != 3) ||
             before->sumdiff_front || before->sumdiff_surround)
             return 3;
-        if (hra) {
+        if (stereo) {
+            // Count actual XBR changes before synthesis. Decode the first
+            // copy's extensions while the second still holds the Core alone.
+            const size_t offset = (before->frame_size + 3) & ~3;
+            struct exss_asset *asset = NULL;
+            if (offset < bytes) {
+                if (exss_parse(hra, packet + offset, bytes - offset) || hra->nassets != 1) return 9;
+                asset = hra->assets;
+            }
+            if (core_parse_exss(original, packet + offset, flags, asset) ||
+                (original->ch_mask != (SPEAKER_MASK_L | SPEAKER_MASK_R) &&
+                 original->ch_mask != (SPEAKER_MASK_L | SPEAKER_MASK_R | SPEAKER_MASK_Lsr | SPEAKER_MASK_Rsr)))
+                return 10;
+            int counts[4] = {0};
+            for (int ch = 0; ch < 2; ++ch) {
+                for (int band = 0; band < 32; ++band) {
+                    for (int n = 0; n < blocks; ++n) {
+                        counts[ch] += original->subband_samples[ch][band][n] != before->subband_samples[ch][band][n];
+                        if (original->ext_audio_mask & CSS_X96)
+                            counts[ch + 2] += original->x96_subband_samples[ch][band + 32][n] != 0;
+                    }
+                }
+            }
+            fwrite(counts, sizeof(int), 4, stdout);
+            if (core_parse_exss(before, packet + offset, flags, asset)) return 11;
+        } else if (hra) {
             const size_t offset = (before->frame_size + 3) & ~3;
             if (offset >= bytes || exss_parse(hra, packet + offset, bytes - offset) ||
                 core_parse_exss(original, packet + offset, flags, hra->assets) ||
@@ -51,8 +77,9 @@ static int compare(struct core_decoder *original, struct core_decoder *before,
         }
         int active = 0;
         if (before->audio_mode == 3) {
-            active = restore(before->subband_samples[0], before->subband_samples[1], 32);
-            if (hra) restore(before->x96_subband_samples[0], before->x96_subband_samples[1], 64);
+            active = restore(before->subband_samples[0], before->subband_samples[1], 32, blocks);
+            if (before->ext_audio_mask & (CSS_X96 | EXSS_X96))
+                restore(before->x96_subband_samples[0], before->x96_subband_samples[1], 64, blocks);
             before->audio_mode = 2;  // Skip the stock post-synthesis transform.
         }
         if (core_filter(original, flags) || core_filter(before, flags)) return 4;
@@ -62,7 +89,7 @@ static int compare(struct core_decoder *original, struct core_decoder *before,
         fwrite(original->output_samples[SPEAKER_R], sizeof(int), count, stdout);
         fwrite(before->output_samples[SPEAKER_L], sizeof(int), count, stdout);
         fwrite(before->output_samples[SPEAKER_R], sizeof(int), count, stdout);
-        if (hra) {
+        if (hra && (before->ch_mask & SPEAKER_MASK_Lsr)) {
             fwrite(before->output_samples[SPEAKER_Lsr], sizeof(int), count, stdout);
             fwrite(before->output_samples[SPEAKER_Rsr], sizeof(int), count, stdout);
         }
@@ -72,13 +99,14 @@ static int compare(struct core_decoder *original, struct core_decoder *before,
 
 int main(int argc, char **argv) {
     const bool high = argc == 2 && !strcmp(argv[1], "--hra");
+    const bool stereo = argc == 2 && !strcmp(argv[1], "--stereo-hd");
     int flags = DCADEC_FLAG_STRICT | DCADEC_FLAG_CORE_BIT_EXACT;
     if (argc == 2 && !strcmp(argv[1], "--double-rate")) flags |= DCADEC_FLAG_CORE_SYNTH_X96;
-    else if (argc != 1 && !high) return 7;
+    else if (argc != 1 && !high && !stereo) return 7;
     struct core_decoder *original = ta_znew(NULL, struct core_decoder);
     struct core_decoder *before = ta_znew(NULL, struct core_decoder);
-    struct exss_parser *hra = high ? ta_znew(NULL, struct exss_parser) : NULL;
-    int result = original && before && (!high || hra) ? compare(original, before, flags, hra) : 8;
+    struct exss_parser *hra = (high || stereo) ? ta_znew(NULL, struct exss_parser) : NULL;
+    int result = original && before && (!(high || stereo) || hra) ? compare(original, before, flags, hra, stereo) : 8;
     ta_free(hra);
     ta_free(before);
     ta_free(original);
