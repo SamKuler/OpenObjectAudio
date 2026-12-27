@@ -573,7 +573,8 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
     AudioTimeStamp now{}, out{};
     now.mFlags = out.mFlags = kAudioTimeStampSampleTimeValid;
     AudioBufferList input{};
-    const auto cycle = [&](CoreAudioAc3& sink, unsigned n, double start, unsigned total, Bytes& received) {
+    const auto cycle = [&](CoreAudioAc3& sink, unsigned n, double start, unsigned total, Bytes& received,
+                           State expected = State::running) {
         Bytes block(4 * block_frames, 0xcc);
         AudioBufferList output{1, {{2, static_cast<UInt32>(block.size()), block.data()}}};
         now.mSampleTime = start + n * block_frames;
@@ -584,8 +585,25 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         CHECK(std::all_of(block.begin() + copied, block.end(), [](auto b) { return b == 0xcc; }));
         const auto status = sink.status();
         CHECK(status.submitted_frames == received.size() / 4);
-        CHECK(status.state == (n * block_frames >= total + latency ? State::drained : State::running));
+        CHECK(status.state == (n * block_frames >= total + latency ? State::drained : expected));
     };
+    const auto verify_resume = [&](CoreAudioAc3& sink, Bytes& received, CoreAudioAc3::Clock clock) {
+        const auto resume = static_cast<unsigned>(clock.elapsed_frames / period);
+        received.resize(4 * resume * period);
+        refill(resume, nullptr);
+        hal.device_gone = hal.stream_gone = false; // Reconnected, reusing both IDs.
+        CHECK(sink.start(device, stream, handle).state == State::running);
+        Bytes resumed;
+        for (unsigned n = 0; sink.status().state == State::running; ++n)
+            cycle(sink, n, 0, (units - resume) * period, resumed);
+        const auto [drained, end] = sink.stop_with_clock();
+        CHECK(drained.state == State::drained && drained.submitted_frames == (units - resume) * period);
+        CHECK(end && end->elapsed_frames == drained.submitted_frames && end->wakeup_sample == now.mSampleTime);
+        CHECK(drained.first_output_sample == latency && !drained.cleanup_pending && hal.listeners.empty());
+        received.insert(received.end(), resumed.begin(), resumed.end());
+        CHECK(received == full);
+    };
+
     // Stop between callbacks after scheduling part of AU 2. The queue has
     // already supplied two AUs. The last callback only confirmed 1408 frames.
     constexpr double origin = 4096.5;
@@ -631,16 +649,7 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         CHECK(retry.clock->elapsed_frames == clock->elapsed_frames);
         hal.current = {};
 
-        const auto resume = static_cast<unsigned>(clock->elapsed_frames / period);
-        received.resize(4 * resume * period);
-        refill(resume, nullptr);
-        CHECK(sink.start(device, stream, handle).state == State::running);
-        Bytes resumed;
-        for (unsigned n = 0; sink.status().state == State::running; ++n)
-            cycle(sink, n, 0, (units - resume) * period, resumed);
-        CHECK(sink.stop().state == State::drained);
-        received.insert(received.end(), resumed.begin(), resumed.end());
-        CHECK(received == full);
+        verify_resume(sink, received, *clock);
     }
 
     enum Fault { halted, during_query, failed, invalid, unavailable };
@@ -683,6 +692,48 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         CHECK(clock->wakeup_sample == now.mSampleTime);
         hal.current = {};
         hal.clock_error = noErr;
+    }
+
+    // An empty callback leaves the final 128 frames of AU 1 still in flight.
+    // A replacement route's clock cannot confirm them.
+    enum class Route { live, stopped, replaced, during_query, failed };
+    for (const auto route : {Route::live, Route::stopped, Route::replaced, Route::during_query, Route::failed}) {
+        CoreAudioAc3 sink;
+        CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+        ooa_transport_result r{};
+        CHECK(api.push(handle, frames[0].data(), static_cast<UInt32>(frames[0].size()), &r) == OOA_TRANSPORT_OK);
+        CHECK(sink.start(device, stream, handle).state == State::running);
+        Bytes received;
+        for (unsigned n = 0; n < 3; ++n) cycle(sink, n, origin, period, received);
+        cycle(sink, 3, origin, period, received, State::underrun);
+        CHECK(received.size() == 4 * period && std::equal(received.begin(), received.end(), full.begin()));
+
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = origin + latency + period;
+        if (route == Route::stopped) running_changed(0);
+        if (route == Route::replaced) remove_output(false);
+        if (route == Route::during_query) hal.on_clock = [] { remove_output(false); };
+        if (route == Route::failed) hal.clock_error = kAudioHardwareNotRunningError;
+        // Keep the live device running across a cleanup retry.
+        if (route == Route::live) hal.stop_error = hal.destroy_error = -21;
+        const auto reads = hal.clock_reads;
+        const auto [stopped, clock] = sink.stop_with_clock();
+        CHECK(stopped.state == State::underrun && stopped.submitted_frames == period);
+        CHECK(clock && clock->wakeup_sample == origin + period);
+        CHECK(clock->elapsed_frames == (route == Route::live ? period : period - latency));
+        CHECK(hal.clock_reads == reads + (route != Route::stopped && route != Route::replaced));
+        if (route == Route::failed) CHECK(stopped.os_status == hal.clock_error);
+        if (route == Route::live) {
+            CHECK(stopped.cleanup_pending);
+            hal.stop_error = hal.destroy_error = noErr;
+            const auto retry = sink.stop_with_clock();
+            CHECK(!retry.status.cleanup_pending && retry.clock && retry.clock->elapsed_frames == period);
+            CHECK(hal.clock_reads == reads + 1);
+        }
+        hal.current = {};
+        hal.clock_error = noErr;
+        hal.on_clock = {};
+        verify_resume(sink, received, *clock);
     }
 
     // A late END confirms an exact fill. An open queue or an unsubmitted
@@ -731,22 +782,9 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         CHECK(!hal.cycle && hal.listeners.empty() && !hal.restart);
 
         CHECK(stopped.first_output_sample == start + latency);
-        const auto resume = static_cast<unsigned>(clock->elapsed_frames / period);
         const auto confirmed = before > 1 ? (before - 1) * block_frames - latency : 0;
         CHECK(clock->elapsed_frames == confirmed);
-        received.resize(4 * resume * period);
-        refill(resume, nullptr);
-        hal.device_gone = hal.stream_gone = false; // Reconnected, reusing both IDs.
-        CHECK(sink.start(device, stream, handle).state == State::running);
-        Bytes resumed;
-        for (unsigned n = 0; sink.status().state == State::running; ++n)
-            cycle(sink, n, 0, (units - resume) * period, resumed);
-        const auto [drained, end] = sink.stop_with_clock();
-        CHECK(drained.state == State::drained && drained.submitted_frames == (units - resume) * period);
-        CHECK(end && end->elapsed_frames == drained.submitted_frames && end->wakeup_sample == now.mSampleTime);
-        CHECK(drained.first_output_sample == latency && !drained.cleanup_pending && hal.listeners.empty());
-        received.insert(received.end(), resumed.begin(), resumed.end());
-        CHECK(received == full);
+        verify_resume(sink, received, *clock);
     }
     api.destroy(handle);
 }

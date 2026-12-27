@@ -106,7 +106,7 @@ struct CoreAudioAc3::Run {
     }
 
     void check_running() noexcept {
-        if (output->running_changed.exchange(false) && output->status().state == State::running) {
+        if (output->running_changed.exchange(false) && output->can_sample_clock()) {
             UInt32 running{};
             if (!get({device, kAudioDevicePropertyDeviceIsRunning}, running) || !running)
                 output->interrupt();
@@ -115,8 +115,7 @@ struct CoreAudioAc3::Run {
 
     void sample_device(bool stopping) noexcept {
         check_running();
-        const auto status = output->status();
-        if (status.state != State::running || !status.submitted_frames ||
+        if (!output->can_sample_clock() || !output->status().submitted_frames ||
             (!stopping && !output->waiting_for_drain())) return;
 
         // AudioDeviceGetCurrentTime requires a running device. A notification
@@ -125,7 +124,7 @@ struct CoreAudioAc3::Run {
         time.mFlags = kAudioTimeStampSampleTimeValid;
         if (!ok(AudioDeviceGetCurrentTime(device, &time))) return output->interrupt();
         check_running();
-        if (output->status().state != State::running || !(time.mFlags & kAudioTimeStampSampleTimeValid)) return;
+        if (!output->can_sample_clock() || !(time.mFlags & kAudioTimeStampSampleTimeValid)) return;
         if (!std::isfinite(time.mSampleTime) || (device_sample && time.mSampleTime < *device_sample))
             return output->interrupt(State::discontinuity);
         device_sample = time.mSampleTime;
@@ -193,8 +192,7 @@ struct CoreAudioAc3::Run {
     Result close() noexcept {
         // Suppress new IOProcs while the last clock query is in progress.
         // Keep the listeners live to catch route changes during this call.
-        output->closing.test_and_set();
-        sample_device(true);
+        if (!output->closing.test_and_set() && started) sample_device(true);
         const auto clock = output->stop(device_sample);
         // A restart notice may arrive after registrations on the new service.
         // Attempt each removal even when a reset has been reported.

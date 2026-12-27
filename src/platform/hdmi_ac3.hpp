@@ -43,7 +43,7 @@ class CoreAudioDelivery {
     CoreAudioAc3::Clock clock_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
-    std::atomic_flag active_{};
+    std::atomic_flag active_{}, clock_lost_{};
 
     static Origin origin(double time, std::uint64_t frame) noexcept {
         // FastTwoSum keeps the low part of time - frame. A clock starting
@@ -182,8 +182,16 @@ public:
     }
 
     void interrupt(State reason = State::interrupted) noexcept {
+        // A route or clock change can follow an underrun. Keep the first
+        // terminal state while retiring the clock of the old route.
+        if (reason == State::interrupted || reason == State::discontinuity) clock_lost_.test_and_set();
         auto expected = State::running;
         state_.compare_exchange_strong(expected, reason);
+    }
+
+    bool can_sample_clock() const noexcept {
+        const auto state = state_.load();
+        return (state == State::running || state == State::underrun) && !clock_lost_.test();
     }
 
     void render(void* dst, unsigned bytes, double now, double output) noexcept {
