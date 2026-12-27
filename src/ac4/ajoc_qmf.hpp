@@ -18,6 +18,11 @@ public:
     // Direct objects and adaptive Core bypass the upmix.
     explicit AjocQmf(std::optional<unsigned> fullband_upmix, bool lfe = false,
                      unsigned index = 13, unsigned inputs = 5);
+    // Each analysis/synthesis bank owns the history of a single stream.
+    AjocQmf(const AjocQmf&) = delete;
+    AjocQmf& operator=(const AjocQmf&) = delete;
+    AjocQmf(AjocQmf&&) = default;
+    AjocQmf& operator=(AjocQmf&&) = default;
 
     [[nodiscard]] unsigned lookahead() const noexcept { return lookahead_; }
     [[nodiscard]] unsigned outputs() const noexcept { return static_cast<unsigned>(synthesis_.size()); }
