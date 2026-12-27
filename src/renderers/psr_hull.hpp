@@ -217,10 +217,9 @@ struct Hull {
         // These four boundary bits also select the equatorial arc at z=0.
         static constexpr int side_bit = 0, front_bit = 3, back_bit = 4, left_bit = 6;
 
-        template<class T = double>
-        OOA_PSR_INLINE constexpr auto key(Ray<T> p) const noexcept {
+        template<class T, class Pack>
+        OOA_PSR_INLINE constexpr auto project(Ray<T> p, T side, Pack pack) const noexcept {
             const auto [x, y, z] = p;
-            const T side = y < 0 ? -y : y;
             const T span = side - T(fy) * z;
             const T aft = T(rx) * z - x;
             const T back = T(back_slope) * aft;
@@ -237,15 +236,21 @@ struct Hull {
                                       ? x <= T(front_slope) * side : x < T(fx) * z + T(front_slope) * span;
             const T rear_edge = ry == -back_slope * rx ? -T(back_slope) * x : T(ry) * z + back;
             const T side_edge = side_slope == 0. ? T(fx) * z : T(fx) * z + T(side_slope) * (span < 0 ? T{} : span);
-            // Each true vector comparison sets every bit in its lane.
-            const auto bit = [](auto test, int shift) {
-                if constexpr (std::is_same_v<T, double>) return static_cast<unsigned>(test) << shift;
-                else return test & (1 << shift);
-            };
-            return bit(x > side_edge, side_bit) | bit(aft > 0, 1) | bit(span > 0, 2) |
-                   bit(past_front, front_bit) | bit(side > rear_edge, back_bit) |
-                   bit(span > T(rim_slope) * (x - T(fx) * z), 5) | bit(y > 0, left_bit) |
-                   bit(y > -split, 7) | bit(y < split, 8);
+            return pack(x > side_edge, aft > 0, span > 0, past_front, side > rear_edge,
+                        span > T(rim_slope) * (x - T(fx) * z), y > 0, y > -split, y < split);
+        }
+
+        template<class T = double>
+        OOA_PSR_INLINE constexpr auto key(Ray<T> p) const noexcept {
+            return project(p, p.y < 0 ? -p.y : p.y, [](auto... signs) {
+                const auto bits = std::array{signs...};
+                const auto bit = [&](unsigned shift) {
+                    if constexpr (std::is_same_v<T, double>) return static_cast<unsigned>(bits[shift]) << shift;
+                    else return bits[shift] & (1 << shift);
+                };
+                return bit(side_bit) | bit(1) | bit(2) | bit(front_bit) | bit(back_bit) | bit(5) |
+                       bit(left_bit) | bit(7) | bit(8);
+            });
         }
     } regions{};
     std::array<RayHint, 1 << 9> seeds{};

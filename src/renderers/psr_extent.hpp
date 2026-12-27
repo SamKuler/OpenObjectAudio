@@ -4,6 +4,10 @@
 #include "ooa/scene_frame.hpp"
 #include "psr.hpp"
 
+#if defined(OOA_PSR_QUAD) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <limits>
@@ -132,7 +136,20 @@ inline constexpr auto cap_hints74 = [] {
             p.y[j] = static_cast<float>(ray.y);
             p.z[j] = static_cast<float>(ray.z);
         }
-        const auto key = upper74.regions.key(Ray<Batch>{p.x, p.y, positive(p.z)}) | ((p.z <= 0) & lower);
+        const Ray<Batch> projected{p.x, p.y, positive(p.z)};
+#ifdef __ARM_NEON
+        // Each comparison fills one lane. SLI keeps the low bits of the
+        // first input and shifts the next group of signs in above them.
+        const auto key = upper74.regions.project<Batch>(projected, vabsq_f32(p.y), [&](auto... signs) {
+            const auto bits = std::array{signs...};
+            const auto pair = [&](unsigned i) { return vsliq_n_s32(bits[i], bits[i + 1], 1); };
+            const auto low = vsliq_n_s32(vsliq_n_s32(pair(0), pair(2), 2), pair(4), 4);
+            const auto high = vsliq_n_s32(pair(6), vsliq_n_s32(bits[8], p.z <= 0, 1), 2);
+            return vsliq_n_s32(low, high, 6) & (2 * lower - 1);
+        });
+#else
+        const auto key = upper74.regions.key(projected) | ((p.z <= 0) & lower);
+#endif
         for (unsigned j = 0; j < 4; ++j) hints[i + j] = cap_hints74[key[j]];
     }
 }

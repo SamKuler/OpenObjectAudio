@@ -420,6 +420,29 @@ void paired_folds(const auto& equator, const auto& hull, const auto& folds) {
 }
 
 #ifdef OOA_PSR_QUAD
+void cap_candidate_interiors() {
+    using namespace ooa::detail::psr;
+    constexpr auto layout = PsrLayout::surround_7_1_4;
+    // Mix hemispheres and include the equator in each group. The two
+    // elevated sweeps visit every upper triangle and both diagonal splits.
+    struct Slot { Vector ray; };
+    for (int az = -172; az < 180; az += 15) {
+        const std::array slots{Slot{direction(az, 18)}, Slot{direction(az + 90, 0)},
+                               Slot{direction(az - 180, 48)}, Slot{direction(az - 90, -20)}};
+        std::array<RayHint, 4> hints;
+        seed_column74(slots.data(), slots.size(), hints.data());
+        for (unsigned i = 0; i < slots.size(); ++i) {
+            // Compare the initial choice before a retry can hide a miss.
+            const auto p = slots[i].ray;
+            Accumulator ordered;
+            RayHint face{UINT8_MAX, UINT8_MAX};
+            ordered.add(layout, p, .25, &face);
+            if (hints[i].first != face.first || (p.z > 0 && hints[i].second != face.second))
+                throw std::runtime_error("cap interior selected the wrong face or arc");
+        }
+    }
+}
+
 void cap_candidate_boundaries() {
     using namespace ooa::detail::psr;
     constexpr auto layout = PsrLayout::surround_7_1_4;
@@ -781,6 +804,7 @@ int main() {
         paired_folds<PsrLayout::surround_7_1>(equator7, virtual7, folds7);
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
 #ifdef OOA_PSR_QUAD
+        cap_candidate_interiors();
         cap_candidate_boundaries();
         cap_column_weights<PsrLayout::surround_7_1>();
         cap_column_weights<PsrLayout::surround_7_1_4>();
