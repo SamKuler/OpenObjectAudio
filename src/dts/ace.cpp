@@ -11,6 +11,24 @@ namespace {
 using namespace std::string_view_literals;
 constexpr std::initializer_list<unsigned> frame_widths{1,1,2,2,2,4,4,16}; // Table 8-16.
 
+std::string_view frame_prefix(Bits& bits, const DtsUhdFrame& frame, Format& fmt, bool& padded) {
+    if (frame.sync_frame) {
+        fmt.deemphasis = !bits.flag();
+        if (!fmt.deemphasis && bits.flag()) return "unsupported_ace_deemphasis";
+        if (!bits.flag()) return "unsupported_ace_frame_duration";
+        fmt.rate = bits.flag() ? 48000 : 44100;
+        if (fmt.rate != frame.sample_rate) return "ace_sample_rate_mismatch";
+    }
+    // Table 9-12 signals one set with zero. Compact TS instead surrounds
+    // the padding flag with two one-bit markers.
+    const auto compact = bits.flag();
+    padded = bits.flag();
+    if ((compact && !bits.flag()) || (!frame.sync_frame && fmt.compact != compact))
+        return "unsupported_ace_stream_sets";
+    fmt.compact = compact;
+    return {};
+}
+
 void composition(Bits& bits, Format& fmt) {
     // Table 9-17. Each preset describes groups of streams, not speaker assignments.
     constexpr unsigned counts[][3]{
@@ -55,22 +73,18 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
     if (bits.flag() != frame.sync_frame) throw "ace_sync_mismatch"sv;
     Packet p;
     auto& fmt = p.format;
-    if (frame.sync_frame) {
-        fmt.deemphasis = !bits.flag();
-        if (!fmt.deemphasis && bits.flag()) throw "unsupported_ace_deemphasis"sv;
-        if (!bits.flag()) throw "unsupported_ace_frame_duration"sv;
-        fmt.rate = bits.flag() ? 48000 : 44100;
-        if (fmt.rate != frame.sample_rate) throw "ace_sample_rate_mismatch"sv;
-    } else {
-        fmt = previous;
+    if (!frame.sync_frame) fmt = previous;
+    auto alternate = bits;
+    bool padded{};
+    if (const auto error = frame_prefix(bits, frame, fmt, padded); !error.empty()) {
+        // §9.4.3.1 describes a reserved zero omitted in Table 9-8. With
+        // one explicit set its prefix is 1001R0 or 10101R0 (R = rate).
+        // Table 9-8 would see a reserved duration or a missing TS marker.
+        if (!frame.sync_frame || alternate.flag()) throw error;
+        if (!frame_prefix(alternate, frame, fmt, padded).empty() || fmt.compact) throw error;
+        bits = alternate;
     }
-    // Tables 9-12 and 9-16. One set has count code 0 and a separate
-    // variable-length ID. Compact TS uses two one-bit markers instead.
-    const auto compact = bits.flag();
-    const auto padded = bits.flag();
-    if ((compact && !bits.flag()) || (!frame.sync_frame && fmt.compact != compact))
-        throw "unsupported_ace_stream_sets"sv;
-    fmt.compact = compact;
+    const auto compact = fmt.compact;
     fmt.streamset_id = compact ? 0 : bits.limits(frame_widths);
     // Table 9-15. Only a matching set inherits its grouping and bandwidth.
     // The compact form has no explicit ID to signal a set replacement.

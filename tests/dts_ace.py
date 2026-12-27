@@ -78,11 +78,16 @@ def payload_size(size):
     return f'01{size-4:07b}' if size < 132 else f'001{size-132:09b}'
 
 
+def sync_header(rate, deemphasis, reserved):
+    # §9.4.3.1 includes a reserved zero which Table 9-8 omits.
+    return ('10' if reserved else '1') + ('0' if deemphasis else '10') + '1' + str(int(rate == 48000))
+
+
 def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False, padding=0, mask=None,
-          metadata=None, set_code='0', bandwidth=0, time_code=None):
-    # Tables 9-7 to 9-21. One stream set, de-emphasis disabled.
+          metadata=None, set_code='0', bandwidth=0, time_code=None, deemphasis=False, reserved=False):
+    # Tables 9-7 to 9-21. One stream set.
     marker = str(int(compact))
-    ace = ('1101' + str(int(rate == 48000)) if sync else '0') + marker + str(int(padding > 0))
+    ace = (sync_header(rate, deemphasis, reserved) if sync else '0') + marker + str(int(padding > 0))
     ace += '1' if compact else set_code
     if sync:
         ace += ('10' if stereo else '0') + f'{bandwidth:02b}'
@@ -132,7 +137,7 @@ def surround(pairs, predicted, **options):
 
 
 def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0', sync=None,
-                   stereo_bandwidth=0):
+                   stereo_bandwidth=0, rate=48000, deemphasis=False, reserved=False):
     # Configurations 5.1, 7.1 and 5.1.4. The LFE sends index +1 at
     # the decimated rate (8-bit resolution, 0 dB, Rice parameter 7).
     pairs = len(streams) - 1
@@ -141,14 +146,14 @@ def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0'
     # A new set can send its composition in a non-sync frame.
     if sync is None:
         sync = not predicted
-    header = ('1101100' if sync else '000') + set_code
+    header = (sync_header(rate, deemphasis, reserved) if sync else '0') + '00' + set_code
     if not predicted:
         header += code + '000' + f'{stereo_bandwidth:02b}'
     header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
     audio = pack(header) + lfe + b''.join(streams)
     if metadata is None:
         metadata = bytes([1, 0]) + pack(f'0{preset:04b}0' + gain_bits(gain))
-    return wrap(audio, metadata if sync else b'')
+    return wrap(audio, metadata if sync else b'', rate)
 
 
 def lfe_only(mask=8, *, rate=48000, rem_smoothing=(None, None)):
@@ -377,6 +382,42 @@ def check_tones(tool):
                 raise AssertionError(report)
             if decode(tool, stamped + more + quiet)[1] != pcm:
                 raise AssertionError('FTOC timestamp changed ACE synthesis')
+
+
+def deemphasize(values, count):
+    # Table 9-130. Feedback crosses the AU boundary.
+    for i in range(1, count):
+        values[i] += .85 * values[i - 1]
+
+
+def check_sync_headers(tool):
+    payload = spectral(True, False)
+    for rate in (44100, 48000):
+        for enabled in (False, True):
+            reference_pcm = expected(True, 2)
+            if enabled:
+                for values in reference_pcm:
+                    deemphasize(values, len(values))
+            for compact, reserved in ((False, False), (True, False), (False, True)):
+                for padding in (0, 3):
+                    # ID 2 puts the ordinary header exactly on a byte
+                    # boundary with the filter off. The extra bit shifts the payload.
+                    first = frame(payload, True, rate=rate, compact=compact, padding=padding,
+                                  reserved=reserved, deemphasis=enabled, set_code='1100')
+                    more = frame(spectral(True, True), True, sync=False, compact=compact, set_code='1100')
+                    info, pcm = decode(tool, first + more)
+                    if info['sample_rate'] != rate:
+                        raise AssertionError(info)
+                    for ch, values in enumerate(reference_pcm):
+                        compare(pcm[ch::2], values, ch)
+
+            # Contradict the FTOC while leaving a complete ACE header and payload.
+            header = sync_header(48000 if rate == 44100 else 44100, enabled, True)
+            audio = pack(header + '0001000' + payload_size(len(payload))) + payload
+            inspect(tool, wrap(audio, bytes([1, 0, 8]), rate), reject=True)
+            for delta in (-1, 1):
+                broken = frame(payload, True, rate=rate, reserved=True, deemphasis=enabled, size_delta=delta)
+                decode(tool, broken, reject=True)
 
 
 def check_static_metadata(tool):
@@ -1907,6 +1948,7 @@ if __name__ == '__main__':
     parser.add_argument('--androidx', type=Path, help='optional demuxed AndroidX DTS-UHD sample')
     args = parser.parse_args()
     check_tones(args.tool)
+    check_sync_headers(args.tool)
     check_static_metadata(args.tool)
     check_ambiguous_layouts(args.tool)
     check_prediction(args.tool)

@@ -163,6 +163,30 @@ class AceFileTests(unittest.TestCase):
                     cuts.append((ace.N - 1, 2))
                 self.check_ranges(self.raw, pcm, cuts, *options, rate=rate)
 
+    def test_reserved_sync_and_deemphasis(self):
+        # Same stream set, with de-emphasis switched off at the second sync.
+        # The old AU keeps its own filter through lookahead and seek replay.
+        for rate, profile, fragmented in ((48000, 2, False), (44100, 3, True)):
+            units = tuple(ace.surround(4, predicted, rate=rate, reserved=True, deemphasis=enabled)
+                          for enabled in (True, False) for predicted in (False, True))
+            entry = track(units, 0x0180a03f, rate=rate, profile=profile)
+            movie, offsets = mp4(entry, fragmented=fragmented, fragment_size=2)
+            self.movie.write_bytes(movie)
+            hint = "--dts-ace-order", HINTS_514
+            self.inspect(self.movie, units, offsets[0], *hint, rate=rate, binding="external", roles=TEST_ORDER_514)
+            pcm, rows = self.render(self.movie, *hint, target="5.1.4", rate=rate)
+            speakers = next(row["speakers"] for row in rows if row["type"] == "segment")
+            planes = {s["name"]: p for s, p in zip(speakers, wave_planes(self.wav))}
+            channels = ace.expected(False, 2, repeat=2)
+            for pair_id in range(4):
+                channels.extend(ace.expected(True, 2, pair_id, repeat=2))
+            for role, signal in zip(TEST_ORDER_514[1:], channels):
+                ace.deemphasize(signal, 2 * ace.N)
+                ace.compare(planes[role], signal, role)
+            self.assertAlmostEqual(sum(planes["lfe"][:ace.N]) / ace.N, .035, delta=1e-7)
+            cuts = [(2045, 8), (0, 1), (4095, 1), (1023, 3)]
+            self.check_ranges(self.movie, pcm, cuts, *hint, rate=rate, target="5.1.4")
+
     def test_lfe_only(self):
         # A standard 5.1 target has LFE1. LFE2 needs explicit bed adaptation.
         second = ace.lfe_only(0x1000)
