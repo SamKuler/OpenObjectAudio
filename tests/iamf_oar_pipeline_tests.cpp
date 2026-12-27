@@ -673,6 +673,108 @@ void test_playback_layer_changes() {
     // A point before the saved stereo unit still needs the stream prefix.
     CHECK(player->seek(2 * frame, IamfPlaybackSelection{stereo}).status == Status::ok);
     read_matching(*player, base, frame);
+
+    // A late first switch on a one-pass source needs the accumulated
+    // downmix weights and the preceding reconstruction gains.
+    std::size_t offset = 0;
+    auto next = [&](std::span<std::uint8_t> chunk) {
+        const auto count = std::min(chunk.size(), bytes.size() - offset);
+        std::copy_n(bytes.begin() + offset, count, chunk.begin());
+        offset += count;
+        return count;
+    };
+    player = IamfPlaybackCursor::open_stream(next, {stereo}, surround_7_1_4, result);
+    CHECK(player && result.status == Status::ok);
+    read_matching(*player, base, 3 * frame + 7);
+    CHECK(player->select({surround_7_1_4}).status == Status::ok);
+    CHECK(player->info().elements.at(0).channels == 12);
+    read_matching(*player, highest, 2 * frame - 7);
+    CHECK(player->select({stereo}).status == Status::ok);
+    read_matching(*player, base, frame);
+    CHECK(player->read(1, out).status == Status::end_of_stream && offset == bytes.size());
+}
+
+// The reader delivers short chunks crossing OBU, frame and page boundaries.
+// A direct and a filtered element use different layers on headphones. The
+// filtered path must include audio played while the speakers were active.
+void test_stream_headphone_switch() {
+    using enum OarTarget;
+    using Status = IamfPlaybackStatus;
+    constexpr unsigned units = 28, skip = frame + 17, valid = units * frame - skip - 23;
+    const auto bytes = headphone_layers(frame, units, true);
+    const auto speakers = continuous(bytes, surround_5_1, 1, 200);
+    const auto ears = continuous(bytes, binaural, 0, 200);
+    std::size_t offset = 0, calls = 0;
+    auto next = [&](std::span<std::uint8_t> chunk) {
+        constexpr std::array<std::size_t, 5> sizes{1, 2, 79, 523, 16931};
+        const auto count = std::min({chunk.size(), bytes.size() - offset, sizes[calls++ % sizes.size()]});
+        std::copy_n(bytes.begin() + offset, count, chunk.begin());
+        offset += count;
+        return count;
+    };
+    IamfPlaybackResult result;
+    auto player = IamfPlaybackCursor::open_stream(next, {surround_5_1, 200}, binaural, result);
+    CHECK(player && player->info().elements.at(0).channels == 6);
+    read_matching(*player, speakers, 20 * frame - skip, skip);
+    const auto before = calls;
+    CHECK(player->select({binaural}).status == Status::ok && calls == before);
+    CHECK(player->info().elements.at(0).channels == 2 && player->info().elements.at(1).channels == 6);
+    read_matching(*player, ears, 107, skip);
+    CHECK(player->select({surround_5_1, 100}).status == Status::unsupported);
+    CHECK(player->select({stereo}).status == Status::unsupported);
+    CHECK(player->seek(0).status == Status::unsupported);
+    CHECK(player->position() == 20 * frame - skip + 107 && player->info().target == binaural);
+    read_matching(*player, ears, 63, skip);
+    CHECK(player->select({surround_5_1, 200}).status == Status::ok);
+    read_matching(*player, speakers, 7 * frame - 170 + 41, skip);
+    CHECK(player->select({binaural}).status == Status::ok);
+    read_matching(*player, ears, frame - 23 - 41, skip);
+    PlaybackPlanes out;
+    CHECK(player->position() == valid && player->read(1, out).status == Status::end_of_stream);
+    CHECK(offset == bytes.size() && player->select({surround_5_1}).status == Status::invalid_state);
+    CHECK(player->drain(out).status == Status::ok && out.size() == 2);
+    for (unsigned c : {0u, 1u}) {
+        CHECK(out[c].size() == 8191);
+        CHECK(std::equal(out[c].begin(), out[c].end(), ears[c].begin() + skip + valid));
+    }
+    CHECK(player->drain(out).status == Status::end_of_stream && out.empty());
+}
+
+void test_stream_input_errors() {
+    using enum OarTarget;
+    using Status = IamfPlaybackStatus;
+    // The alternate's mixed headphone modes require complete OBR blocks.
+    const auto small = headphone_layers(16);
+    const auto source = [&](std::span<std::uint8_t> chunk) {
+        CHECK(small.size() <= chunk.size());
+        std::copy(small.begin(), small.end(), chunk.begin());
+        return small.size();
+    };
+    IamfPlaybackResult result;
+    CHECK(!IamfPlaybackCursor::open_stream(source, {stereo, 200}, binaural, result));
+    CHECK(result.status == Status::unsupported);
+
+    const auto bytes = headphone_layers();
+    const auto reference = continuous(bytes, surround_5_1, 1, 300);
+    for (const bool failed : {false, true}) {
+        std::size_t offset = 0;
+        auto next = [&](std::span<std::uint8_t> chunk) -> std::optional<std::size_t> {
+            const auto count = std::min(chunk.size(), bytes.size() - 1 - offset);
+            if (!count && failed) return std::nullopt;
+            std::copy_n(bytes.begin() + offset, count, chunk.begin());
+            offset += count;
+            return count;
+        };
+        auto player = IamfPlaybackCursor::open_stream(next, {stereo, 300}, surround_5_1, result);
+        CHECK(player && player->select({surround_5_1}).status == Status::ok);
+        read_matching(*player, reference, 2 * frame);
+        PlaybackPlanes out;
+        const auto error = player->read(1, out);
+        CHECK(error.status == (failed ? Status::read_error : Status::decode_error));
+        if (failed) CHECK(error.byte_offset == bytes.size() - 1);
+        CHECK(player->position() == 2 * frame && out.empty());
+        CHECK(player->read(1, out).status == error.status);
+    }
 }
 
 // Mixed headphone modes, presentation-specific substreams and a whole
@@ -1601,6 +1703,8 @@ void test_named_beds_route_with_gains() {
 int main() {
     try {
         test_playback_layer_changes();
+        test_stream_headphone_switch();
+        test_stream_input_errors();
         test_playback_presentations();
         test_playback_checkpoints();
         test_playback_speaker_history();

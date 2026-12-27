@@ -3,6 +3,7 @@
 
 #include "ooa/oar_renderer.hpp"
 
+#include <cstddef>
 #include <functional>
 
 namespace ooa {
@@ -33,17 +34,25 @@ struct IamfPlaybackResult {
     std::string message;
 };
 
-// Serial worker for one seekable IA sequence. read_at fills the requested
-// range of the same immutable sequence on every call, or returns false.
-// The cursor owns the callable. Its referenced storage must outlive it.
-// Changes can replay from byte zero. Up to two decoder/renderer pairs can
-// be resident. Only the selected pair advances during read().
+// Serial worker for one IA sequence. The cursor owns the callable. Its
+// referenced storage must outlive it. Up to two decoder/renderer pairs
+// can be resident.
 class IamfPlaybackCursor final {
 public:
     using ReadAt = std::function<bool(std::uint64_t, std::span<std::uint8_t>)>;
+    using ReadNext = std::function<std::optional<std::size_t>(std::span<std::uint8_t>)>;
 
+    // read_at fills the requested range of the same immutable sequence on
+    // every call, or returns false. Changes can replay from byte zero.
+    // Only the selected pair advances during read().
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<IamfPlaybackCursor> open(
         std::uint64_t size, ReadAt read_at, IamfPlaybackSelection selection, IamfPlaybackResult& result);
+    // Forward-only source. read_next returns the number of bytes written,
+    // zero at EOF or nullopt on failure. Both targets of the same mix run
+    // from the first unit. select() switches between them without reading.
+    // seek() and changes of mix are unsupported.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<IamfPlaybackCursor> open_stream(
+        ReadNext read_next, IamfPlaybackSelection selection, OarTarget alternate, IamfPlaybackResult& result);
     OOA_CPP_PUBLIC ~IamfPlaybackCursor();
     IamfPlaybackCursor(const IamfPlaybackCursor&) = delete;
     IamfPlaybackCursor& operator=(const IamfPlaybackCursor&) = delete;

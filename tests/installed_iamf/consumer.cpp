@@ -75,11 +75,48 @@ void scalable_playback() {
     check(player->drain(out).status == Status::end_of_stream && out.empty(), "direct signal has no tail");
 }
 
+// Only the enhancement layer carries the four height signals. The input
+// hands out each byte once, including across an intra-frame change.
+void stream_playback() {
+    using enum ooa::OarTarget;
+    using Status = ooa::IamfPlaybackStatus;
+    const auto input = iamf_scalable::selection_stream(iamf_scalable::SelectionSignal::height);
+    std::size_t at = 0;
+    auto next = [&](std::span<std::uint8_t> chunk) {
+        const auto count = std::min<std::size_t>({257, chunk.size(), input.bytes.size() - at});
+        std::copy_n(input.bytes.begin() + at, count, chunk.begin());
+        at += count;
+        return count;
+    };
+    ooa::IamfPlaybackResult result;
+    auto player = ooa::IamfPlaybackCursor::open_stream(next, {surround_7_1}, surround_7_1_4, result);
+    check(player && player->info().elements.at(0).channels == 8, "open 7.1 stream");
+    std::vector<std::vector<float>> out;
+    check(player->read(frame, out).status == Status::ok && out.size() == 8, "7.1 base layer");
+    for (const auto& plane : out)
+        check(plane.size() == frame && std::all_of(plane.begin(), plane.end(), [](float x) { return x == 0; }),
+              "base layer silence");
+    check(player->read(71, out).status == Status::ok, "partial base frame");
+    check(player->select({surround_7_1_4}).status == Status::ok && player->position() == frame + 71,
+          "switch to height layer");
+    for (unsigned u = 1; u < input.source.size(); ++u) {
+        check(player->read(frame, out).status == Status::ok && out.size() == 12, "height layer");
+        const unsigned begin = u == 1 ? 71 : 0;
+        for (unsigned c = 0; c < 12; ++c) {
+            check(out[c].size() == frame - begin, "height frame length");
+            for (unsigned n = begin; n < frame; ++n)
+                check(std::abs(out[c][n - begin] - input.source[u][c][n]) < 1e-6, "height source channel");
+        }
+    }
+    check(player->read(1, out).status == Status::end_of_stream && at == input.bytes.size(), "stream end");
+}
+
 } // namespace
 
 int main() {
     try {
         scalable_playback();
+        stream_playback();
         ooa::IamfReader reader;
         const auto bytes = stream();
         check(reader.push(bytes) == ooa::IamfStatus::ok, "push");

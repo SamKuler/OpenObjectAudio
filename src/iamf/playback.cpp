@@ -29,15 +29,10 @@ bool same_layers(const IamfPlaybackInfo& a, const IamfPlaybackInfo& b) {
            });
 }
 
-} // namespace
-
-struct IamfPlaybackCursor::State {
-    struct Pipeline;
-    std::unique_ptr<Pipeline> active, checkpoint;
-};
-
-struct IamfPlaybackCursor::State::Pipeline {
-    explicit Pipeline(IamfPlaybackSelection selection)
+// Each target has its own codec and renderer history, including when
+// the same presentation is decoded at two different scalable layers.
+struct Target {
+    explicit Target(IamfPlaybackSelection selection)
         : reader({.mix_presentation_id = selection.mix_presentation_id,
                   .playback_sound_system = iamf_detail::sound_system(selection.target)},
                  selection.target == OarTarget::binaural ? IamfPlayback::headphones : IamfPlayback::speakers) {
@@ -47,51 +42,21 @@ struct IamfPlaybackCursor::State::Pipeline {
     IamfReader reader;
     std::unique_ptr<OarRenderer> renderer;
     IamfPlaybackInfo info;
-    std::array<std::uint8_t, 64u << 10> buffer;
-    std::uint64_t bytes_read{};
-    std::span<const std::uint8_t> unread;
-    bool finished{}, drained{};
-    Result terminal;
-
     IamfFrame previous, current;
     Planes pcm;
-    std::uint64_t first{}; // Valid samples preceding the current unit.
-    std::uint32_t begin{}, end{}, at{};
 
-    Result decode(const IamfPlaybackCursor& source) {
-        for (;;) {
-            if (auto frame = reader.pop()) {
-                previous = std::move(current);
-                current = std::move(*frame);
-                first += end - begin;
-                at = begin = current.info.codec_valid.begin.value_or(0);
-                end = current.info.codec_valid.end.value_or(current.info.sample_count);
-                return {};
-            }
-            if (finished) return {Status::end_of_stream};
-            if (unread.empty() && bytes_read < source.size_) {
-                auto chunk = std::span(buffer).first(std::min<std::uint64_t>(buffer.size(), source.size_ - bytes_read));
-                if (!source.read_at_(bytes_read, chunk))
-                    return {Status::read_error, bytes_read, "IAMF source read failed"};
-                bytes_read += chunk.size();
-                unread = chunk;
-            }
-            IamfStatus status;
-            if (unread.empty()) {
-                finished = true;
-                status = reader.finish();
-            } else {
-                std::size_t used{};
-                status = reader.push_until_frame(unread, used);
-                unread = unread.subspan(used);
-            }
-            if (status != IamfStatus::ok && status != IamfStatus::need_input && status != IamfStatus::end_of_stream) {
-                const auto& error = reader.diagnostic();
-                const auto code = status == IamfStatus::not_found ? Status::not_found
-                                  : status == IamfStatus::unsupported ? Status::unsupported : Status::decode_error;
-                return {code, error.byte_offset, error.message};
-            }
-        }
+    // The selected reader finds the unit boundary. Its peer receives
+    // exactly that prefix. An empty input marks EOF for both.
+    Result feed(std::span<const std::uint8_t> bytes, std::size_t* used = nullptr) {
+        const auto status = bytes.empty() ? reader.finish()
+                            : used        ? reader.push_until_frame(bytes, *used)
+                                          : reader.push(bytes);
+        if (status == IamfStatus::ok || status == IamfStatus::need_input || status == IamfStatus::end_of_stream)
+            return {};
+        const auto& error = reader.diagnostic();
+        const auto code = status == IamfStatus::not_found ? Status::not_found
+                          : status == IamfStatus::unsupported ? Status::unsupported : Status::decode_error;
+        return {code, error.byte_offset, error.message};
     }
 
     Result configure() {
@@ -109,19 +74,123 @@ struct IamfPlaybackCursor::State::Pipeline {
         return {};
     }
 
-    Result advance(const IamfPlaybackCursor& source) {
-        if (auto r = decode(source); r.status != Status::ok) return r;
-        return render(current);
-    }
-
     bool matches(IamfPlaybackSelection selection) const {
         return info.target == selection.target && info.mix_presentation_id == selection.mix_presentation_id;
+    }
+};
+
+} // namespace
+
+struct IamfPlaybackCursor::State {
+    struct Pipeline;
+    std::unique_ptr<Pipeline> active, checkpoint;
+};
+
+struct IamfPlaybackCursor::State::Pipeline {
+    explicit Pipeline(IamfPlaybackSelection selection) : selected(std::make_unique<Target>(selection)) {}
+
+    std::unique_ptr<Target> selected, alternate;
+    ReadNext read_next;
+    std::array<std::uint8_t, 64u << 10> buffer;
+    std::uint64_t bytes_read{};
+    std::span<const std::uint8_t> unread;
+    bool finished{}, drained{};
+    Result terminal;
+
+    std::uint64_t first{}; // Valid samples preceding the current unit.
+    std::uint32_t begin{}, end{}, at{};
+
+    Result refill(const IamfPlaybackCursor& source) {
+        if (read_next) {
+            const auto count = read_next(buffer);
+            if (!count || *count > buffer.size())
+                return {Status::read_error, bytes_read, "invalid IAMF stream read"};
+            unread = std::span(buffer).first(*count);
+        } else if (bytes_read < source.size_) {
+            auto chunk = std::span(buffer).first(std::min<std::uint64_t>(buffer.size(), source.size_ - bytes_read));
+            if (!source.read_at_(bytes_read, chunk))
+                return {Status::read_error, bytes_read, "IAMF source read failed"};
+            unread = chunk;
+        }
+        bytes_read += unread.size();
+        return {};
+    }
+
+    Result decode(const IamfPlaybackCursor& source) {
+        for (;;) {
+            if (auto frame = selected->reader.pop()) {
+                if (alternate) {
+                    auto other = alternate->reader.pop();
+                    if (!other)
+                        return {Status::decode_error, frame->source_byte_offset, "missing alternate IAMF frame"};
+                    alternate->current = std::move(*other);
+                } else {
+                    selected->previous = std::move(selected->current);
+                }
+                selected->current = std::move(*frame);
+                const auto& info = selected->current.info;
+                first += end - begin;
+                at = begin = info.codec_valid.begin.value_or(0);
+                end = info.codec_valid.end.value_or(info.sample_count);
+                return {};
+            }
+            if (finished) return {Status::end_of_stream};
+            if (unread.empty()) {
+                if (auto r = refill(source); r.status != Status::ok) return r;
+            }
+            finished = unread.empty();
+            std::size_t used{};
+            if (auto r = selected->feed(unread, &used); r.status != Status::ok) return r;
+            // Layer selection changes reconstruction, but the selected
+            // elements collect the same substreams and share the trim window.
+            if (alternate) {
+                if (auto r = alternate->feed(unread.first(used)); r.status != Status::ok) return r;
+            }
+            unread = unread.subspan(used);
+        }
+    }
+
+    Result start(const IamfPlaybackCursor& source) {
+        if (auto r = decode(source); r.status != Status::ok) {
+            if (r.status == Status::end_of_stream) return {Status::not_found, 0, "no IAMF temporal units"};
+            return r;
+        }
+        if (source.state_->active && selected->current.info.sample_rate != source.info().sample_rate)
+            return {Status::unsupported, selected->current.source_byte_offset, "the new mix has a different sample rate"};
+        if (auto r = selected->configure(); r.status != Status::ok) return r;
+        return alternate ? alternate->configure() : Result{};
+    }
+
+    Result render() {
+        if (auto r = selected->render(selected->current); r.status != Status::ok) return r;
+        return alternate ? alternate->render(alternate->current) : Result{};
+    }
+
+    Result advance(const IamfPlaybackCursor& source) {
+        if (auto r = decode(source); r.status != Status::ok) return r;
+        return render();
     }
 
     std::uint64_t next() const { return first + end - begin; }
 
     void move_to(std::uint64_t sample) {
         at = begin + static_cast<std::uint32_t>(sample - first);
+    }
+
+    // At a boundary the requested sample belongs to the next unit. This
+    // also renders any completely trimmed leading units before sample zero.
+    Result advance_to(const IamfPlaybackCursor& source, std::uint64_t sample) {
+        while (sample >= next()) {
+            if (auto r = advance(source); r.status != Status::ok) {
+                if (r.status != Status::end_of_stream) return r;
+                if (sample > next())
+                    return {Status::not_found, source.size_, "sample beyond the end of the IAMF mix"};
+                terminal = std::move(r);
+                break;
+            }
+        }
+        move_to(sample);
+        return {};
     }
 };
 
@@ -142,25 +211,55 @@ std::unique_ptr<IamfPlaybackCursor> IamfPlaybackCursor::open(
     return cursor;
 }
 
-const IamfPlaybackInfo& IamfPlaybackCursor::info() const noexcept { return state_->active->info; }
+std::unique_ptr<IamfPlaybackCursor> IamfPlaybackCursor::open_stream(
+    ReadNext read_next, IamfPlaybackSelection selection, OarTarget alternate, IamfPlaybackResult& result) {
+    if (!read_next || selection.target == alternate) {
+        result = {Status::invalid_argument, 0, "a sequential IAMF source and two different targets are required"};
+        return {};
+    }
+    std::unique_ptr<IamfPlaybackCursor> cursor(new IamfPlaybackCursor(0, {}));
+    auto active = std::make_unique<State::Pipeline>(selection);
+    active->read_next = std::move(read_next);
+    selection.target = alternate;
+    active->alternate = std::make_unique<Target>(selection);
+    result = active->start(*cursor);
+    if (result.status == Status::ok) result = active->render();
+    if (result.status == Status::ok) result = active->advance_to(*cursor, 0);
+    if (result.status != Status::ok) return {};
+    cursor->state_->active = std::move(active);
+    return cursor;
+}
+
+const IamfPlaybackInfo& IamfPlaybackCursor::info() const noexcept { return state_->active->selected->info; }
 std::uint64_t IamfPlaybackCursor::position() const noexcept {
     const auto& s = *state_->active;
     return s.first + s.at - s.begin;
 }
 
 IamfPlaybackResult IamfPlaybackCursor::select(IamfPlaybackSelection selection) {
-    return seek(position(), selection);
+    auto& s = *state_->active;
+    if (!s.read_next) return seek(position(), selection);
+    if (s.terminal.status != Status::ok)
+        return {Status::invalid_state, 0, "IAMF playback has ended"};
+    if (!selection.mix_presentation_id) selection.mix_presentation_id = info().mix_presentation_id;
+    if (s.selected->matches(selection)) return {};
+    if (!s.alternate->matches(selection))
+        return {Status::unsupported, 0, "select one of the two configured IAMF stream targets"};
+    s.selected.swap(s.alternate);
+    return {};
 }
 
 IamfPlaybackResult IamfPlaybackCursor::seek(std::uint64_t sample, std::optional<IamfPlaybackSelection> selection) {
     auto& active = state_->active;
+    if (active && active->read_next)
+        return {Status::unsupported, 0, "a sequential IAMF source cannot seek"};
     auto destination = selection.value_or(IamfPlaybackSelection{});
     const bool local = active && active->terminal.status == Status::ok &&
                        (sample == position() || (sample >= active->first && sample < active->next()));
     if (active) {
         if (!selection) destination.target = info().target;
         if (!destination.mix_presentation_id) destination.mix_presentation_id = info().mix_presentation_id;
-        if (local && active->matches(destination)) {
+        if (local && active->selected->matches(destination)) {
             active->move_to(sample);
             return {};
         }
@@ -168,54 +267,39 @@ IamfPlaybackResult IamfPlaybackCursor::seek(std::uint64_t sample, std::optional<
     // The checkpoint owns its unread source bytes, renderer history and the
     // already rendered current unit. Retire a miss before allocating a replacement.
     auto candidate = std::move(state_->checkpoint);
-    const bool resume = candidate && candidate->matches(destination) && sample >= candidate->first;
+    const bool resume = candidate && candidate->selected->matches(destination) && sample >= candidate->first;
     if (!resume) {
         candidate.reset();
         candidate = std::make_unique<State::Pipeline>(destination);
-        if (auto r = candidate->decode(*this); r.status != Status::ok) {
-            if (r.status == Status::end_of_stream) return {Status::not_found, 0, "no IAMF temporal units"};
-            return r;
-        }
-        if (active && candidate->current.info.sample_rate != info().sample_rate)
-            return {Status::unsupported, candidate->current.source_byte_offset, "the new mix has a different sample rate"};
-        if (auto r = candidate->configure(); r.status != Status::ok) return r;
+        if (auto r = candidate->start(*this); r.status != Status::ok) return r;
     }
 
-    if (local && destination.target != OarTarget::binaural && same_layers(info(), candidate->info)) {
+    auto& target = *candidate->selected;
+    if (local && destination.target != OarTarget::binaural && same_layers(info(), target.info)) {
         // Preserve the active decoder and its byte cursor. A speaker layout
         // needs the last panning gains, plus the whole current block to allow
         // another change part-way through that block.
-        if (resume && candidate->renderer->reset() != OarStatus::ok)
-            return render_error(candidate->renderer->diagnostic(), active->current);
-        if (active->current.unit) {
-            if (auto r = candidate->render(active->previous); r.status != Status::ok) return r;
+        auto& playing = *active->selected;
+        if (resume && target.renderer->reset() != OarStatus::ok)
+            return render_error(target.renderer->diagnostic(), playing.current);
+        if (playing.current.unit) {
+            if (auto r = target.render(playing.previous); r.status != Status::ok) return r;
         }
-        if (auto r = candidate->render(active->current); r.status != Status::ok) return r;
-        active->renderer = std::move(candidate->renderer);
-        active->info = std::move(candidate->info);
-        active->pcm = std::move(candidate->pcm);
+        if (auto r = target.render(playing.current); r.status != Status::ok) return r;
+        playing.renderer = std::move(target.renderer);
+        playing.info = std::move(target.info);
+        playing.pcm = std::move(target.pcm);
         active->move_to(sample);
         return {};
     }
 
     if (!resume) {
-        if (auto r = candidate->render(candidate->current); r.status != Status::ok) return r;
+        if (auto r = candidate->render(); r.status != Status::ok) return r;
     }
-    // At a boundary the requested sample belongs to the next unit. Advance
-    // only the candidate, leaving the playing sequence intact on failure.
-    while (sample >= candidate->next()) {
-        if (auto r = candidate->advance(*this); r.status != Status::ok) {
-            if (r.status != Status::end_of_stream) return r;
-            if (sample > candidate->next())
-                return {Status::not_found, size_, "sample beyond the end of the IAMF mix"};
-            candidate->terminal = std::move(r);
-            break;
-        }
-    }
-    candidate->move_to(sample);
+    if (auto r = candidate->advance_to(*this, sample); r.status != Status::ok) return r;
     // Retain history only between playable states, and only once the
     // previous decoder has advanced beyond the first unit.
-    if (active && active->current.unit && active->terminal.status == Status::ok &&
+    if (active && active->selected->current.unit && active->terminal.status == Status::ok &&
         candidate->terminal.status == Status::ok)
         state_->checkpoint = std::move(active);
     active = std::move(candidate);
@@ -232,13 +316,15 @@ IamfPlaybackResult IamfPlaybackCursor::read(std::uint32_t max_samples, Planes& o
         s.terminal = s.advance(*this);
     if (s.terminal.status != Status::ok) {
         state_->checkpoint.reset();
+        s.alternate.reset();
         output.clear();
         return s.terminal;
     }
     const auto count = std::min(max_samples, s.end - s.at);
-    output.resize(s.pcm.size());
-    for (std::size_t c = 0; c < s.pcm.size(); ++c) {
-        const auto from = s.pcm[c].begin() + s.at;
+    const auto& pcm = s.selected->pcm;
+    output.resize(pcm.size());
+    for (std::size_t c = 0; c < pcm.size(); ++c) {
+        const auto from = pcm[c].begin() + s.at;
         output[c].assign(from, from + count);
     }
     s.at += count;
@@ -251,14 +337,15 @@ IamfPlaybackResult IamfPlaybackCursor::drain(Planes& output) {
     if (s.terminal.status != Status::end_of_stream)
         return {Status::invalid_state, 0, "read to the end of the IAMF mix before draining"};
     // At EOF the position is the total valid length, including after a seek.
-    if (s.drained || !s.info.tail_samples || !position()) return {Status::end_of_stream};
+    const auto& target = *s.selected;
+    if (s.drained || !target.info.tail_samples || !position()) return {Status::end_of_stream};
     Planes tail;
-    if (s.renderer->drain(tail) != OarStatus::ok)
-        return s.terminal = render_error(s.renderer->diagnostic(), s.current);
+    if (target.renderer->drain(tail) != OarStatus::ok)
+        return s.terminal = render_error(target.renderer->diagnostic(), target.current);
     // The final block's codec padding already contains part of the response.
-    const auto in_block = std::min(s.info.tail_samples, s.current.info.sample_count - s.end);
+    const auto in_block = std::min(target.info.tail_samples, target.current.info.sample_count - s.end);
     for (std::size_t c = 0; c < tail.size(); ++c) {
-        const auto from = s.pcm[c].begin() + s.end;
+        const auto from = target.pcm[c].begin() + s.end;
         auto& plane = output.emplace_back(from, from + in_block);
         plane.insert(plane.end(), tail[c].begin(), tail[c].end() - in_block);
     }
