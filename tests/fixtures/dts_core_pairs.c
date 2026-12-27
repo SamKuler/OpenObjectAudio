@@ -1,17 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
-// Offline reference for dts_core_layouts.py, linked with dcadec 0.2.0.
-// Feed untouched 2.1 AUs to two decoders. Keep the first path unchanged.
+// Offline Core and HRA reference linked with dcadec 0.2.0. Keep the
+// first decoder unchanged and restore the second pair before synthesis.
 #include <libdcadec/common.h>
 #include <libdcadec/core_decoder.h>
 #include <libdcadec/dca_frame.h>
+#include <libdcadec/exss_parser.h>
 
-static int compare(struct core_decoder *original, struct core_decoder *before) {
-    const int flags = DCADEC_FLAG_STRICT | DCADEC_FLAG_CORE_BIT_EXACT;
+// TS 102 114 C.3.5. Change only the current decoded subbands.
+static int restore(int **left, int **right, int bands) {
+    int active = 0;
+    for (int band = 0; band < bands; ++band) {
+        for (int n = 0; n < 16; ++n) {
+            const int m = left[band][n], s = right[band][n];
+            left[band][n] = m + s;
+            right[band][n] = m - s;
+            active += m != 0 && s != 0;
+        }
+    }
+    return active;
+}
+
+static int compare(struct core_decoder *original, struct core_decoder *before,
+                   int flags, struct exss_parser *hra) {
     uint32_t size;
     while (fread(&size, sizeof(size), 1, stdin)) {
-        _Alignas(16) uint8_t packet[2048 + DCADEC_BUFFER_PADDING] = {0};
+        _Alignas(16) uint8_t packet[4096 + DCADEC_BUFFER_PADDING] = {0};
         size_t bytes;
-        if (size > 2048 || fread(packet, 1, size, stdin) != size ||
+        if (size > 4096 || fread(packet, 1, size, stdin) != size ||
             dcadec_frame_convert_bitstream(packet, &bytes, packet, size) < 0)
             return 1;
         if (core_parse(original, packet, bytes, flags, NULL) || core_parse(before, packet, bytes, flags, NULL))
@@ -19,35 +34,52 @@ static int compare(struct core_decoder *original, struct core_decoder *before) {
         if (before->npcmblocks != 16 || (before->audio_mode != 2 && before->audio_mode != 3) ||
             before->sumdiff_front || before->sumdiff_surround)
             return 3;
-
+        if (hra) {
+            const size_t offset = (before->frame_size + 3) & ~3;
+            if (offset >= bytes || exss_parse(hra, packet + offset, bytes - offset) ||
+                core_parse_exss(original, packet + offset, flags, hra->assets) ||
+                core_parse_exss(before, packet + offset, flags, hra->assets) ||
+                before->x96_nchannels != 4 ||
+                before->ch_mask != (SPEAKER_MASK_L | SPEAKER_MASK_R | SPEAKER_MASK_Lsr | SPEAKER_MASK_Rsr))
+                return 5;
+            // Each speaker has an active residual above the Core range.
+            for (int ch = 0; ch < 4; ++ch) {
+                int nonzero = 0;
+                for (int n = 0; n < 16; ++n) nonzero += before->x96_subband_samples[ch][32][n] != 0;
+                if (!nonzero) return 6;
+            }
+        }
         int active = 0;
         if (before->audio_mode == 3) {
-            // TS 102 114 C.3.5. Change only the current decoded subbands.
-            for (int band = 0; band < 32; ++band) {
-                for (int n = 0; n < 16; ++n) {
-                    const int m = before->subband_samples[0][band][n];
-                    const int s = before->subband_samples[1][band][n];
-                    before->subband_samples[0][band][n] = m + s;
-                    before->subband_samples[1][band][n] = m - s;
-                    active += m != 0 && s != 0;
-                }
-            }
+            active = restore(before->subband_samples[0], before->subband_samples[1], 32);
+            if (hra) restore(before->x96_subband_samples[0], before->x96_subband_samples[1], 64);
             before->audio_mode = 2;  // Skip the stock post-synthesis transform.
         }
         if (core_filter(original, flags) || core_filter(before, flags)) return 4;
+        const size_t count = before->npcmsamples;
         fwrite(&active, sizeof(int), 1, stdout);
-        fwrite(original->output_samples[SPEAKER_L], sizeof(int), 512, stdout);
-        fwrite(original->output_samples[SPEAKER_R], sizeof(int), 512, stdout);
-        fwrite(before->output_samples[SPEAKER_L], sizeof(int), 512, stdout);
-        fwrite(before->output_samples[SPEAKER_R], sizeof(int), 512, stdout);
+        fwrite(original->output_samples[SPEAKER_L], sizeof(int), count, stdout);
+        fwrite(original->output_samples[SPEAKER_R], sizeof(int), count, stdout);
+        fwrite(before->output_samples[SPEAKER_L], sizeof(int), count, stdout);
+        fwrite(before->output_samples[SPEAKER_R], sizeof(int), count, stdout);
+        if (hra) {
+            fwrite(before->output_samples[SPEAKER_Lsr], sizeof(int), count, stdout);
+            fwrite(before->output_samples[SPEAKER_Rsr], sizeof(int), count, stdout);
+        }
     }
     return ferror(stdin) || ferror(stdout);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    const bool high = argc == 2 && !strcmp(argv[1], "--hra");
+    int flags = DCADEC_FLAG_STRICT | DCADEC_FLAG_CORE_BIT_EXACT;
+    if (argc == 2 && !strcmp(argv[1], "--double-rate")) flags |= DCADEC_FLAG_CORE_SYNTH_X96;
+    else if (argc != 1 && !high) return 7;
     struct core_decoder *original = ta_znew(NULL, struct core_decoder);
     struct core_decoder *before = ta_znew(NULL, struct core_decoder);
-    int result = original && before ? compare(original, before) : 5;
+    struct exss_parser *hra = high ? ta_znew(NULL, struct exss_parser) : NULL;
+    int result = original && before && (!high || hra) ? compare(original, before, flags, hra) : 8;
+    ta_free(hra);
     ta_free(before);
     ta_free(original);
     return result;

@@ -187,13 +187,6 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
         if (header_size > data.size() || header_size * 8 < header.bits.position() + 16 ||
             !valid_crc(data.subspan(4, header_size - 4))) throw "invalid_dts_x96_header"sv;
         if (channels != output.channels.size()) throw "unsupported_dts_x96_channels"sv;
-#ifdef OOA_HAVE_DTS_HRA
-        // Table 6-3 partitions the full-band feeds independently. When
-        // XXCH uses two separately ordered mono sets, retain both of
-        // their high-band boundaries to bind them by speaker.
-        if (output.xxch.size() == 2 && (sets < 3 || counts[sets - 2] != 1 || counts[sets - 1] != 1))
-            throw "unsupported_dts_x96_rear_partition"sv;
-#endif
         data = data.subspan(header_size);
     } else {
         // Table 6-1. The Core sync search has already checked FSIZE96.
@@ -204,15 +197,19 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
 
     output.x96.resize(output.channels.size());
     for (auto& plane : output.x96) plane.resize(output.channels.front().size());
+#ifdef OOA_HAVE_DTS_HRA
+    // Table 6-3 partitions the transmitted channels independently of
+    // XXCH. Decode JOINX96 in wire order, but retain each speaker's own
+    // residual history across changes to either partition.
+    const auto reorder = [&](auto& planes) {
+        if (output.xxch.size() == 2 && output.xxch[0].first > output.xxch[1].first)
+            std::swap(planes[output.xxch[0].first], planes[output.xxch[1].first]);
+    };
+    reorder(history96_);
+#endif
     unsigned first_channel{};
     core::JointSource previous{};
     for (unsigned i = 0; i < sets; ++i) {
-#ifdef OOA_HAVE_DTS_HRA
-        // Keep high-band predictors with their speakers when the two
-        // single-channel rear sets are transmitted in reverse order.
-        if (output.xxch.size() == 2 && i >= sets - 2)
-            first_channel = output.xxch[i - (sets - 2)].first;
-#endif
         if (sizes[i] > data.size()) throw "invalid_dts_x96_set_size"sv;
         const auto payload = data.first(sizes[i]);
         data = data.subspan(sizes[i]);
@@ -242,9 +239,12 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
             start += n * 8;
         }
         first_channel += counts[i];
-        // Keep the actual source plane even when wire order is Rsr, Lsr.
         previous = {first_channel, set.channels.back().end};
     }
+#ifdef OOA_HAVE_DTS_HRA
+    reorder(history96_);
+    reorder(output.x96);
+#endif
     // §6.2.3. Retain the carry from adding the two signed Q23 signals.
     // The 64-band bank applies its own scaling to the combined input.
     for (unsigned ch = 0; ch < output.channels.size(); ++ch)

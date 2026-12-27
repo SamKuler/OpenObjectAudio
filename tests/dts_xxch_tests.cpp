@@ -212,11 +212,14 @@ void split_corrections() {
                     for (unsigned c = 0; c < 2; ++c)
                         CHECK(direct.pcm.at(8 * 500 + 6 + c) == static_cast<float>(ref[c]) * 0x1p-23f);
                 }
-                // X96 may split the rear pair, but cannot remove the
-                // boundary between two independently assigned low sets.
-                CHECK(!hra(partitioned(layer, in_core, reversed, pair)));
-                const auto divided = hra(partitioned(layer, in_core, pair, split));
-                CHECK(divided && divided.pcm == hra(paired).pcm);
+                // Set boundaries may move without moving the signals.
+                // Inverting just one layer swaps the two high-band pulses.
+                const auto direct = hra(paired);
+                CHECK(hra(partitioned(layer, in_core, pair, split)).pcm == direct.pcm);
+                CHECK(hra(partitioned(layer, in_core, split, pair)).pcm == direct.pcm);
+                const auto inverted = hra(partitioned(layer, in_core, reversed, pair));
+                CHECK(inverted && inverted.pcm != direct.pcm);
+                CHECK(inverted.pcm == hra(partitioned(layer, in_core, pair, reversed)).pcm);
             }
         }
     }

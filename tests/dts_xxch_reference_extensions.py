@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Verify non-silent DTS extensions with FFmpeg and separately encoded mono signals."""
 import argparse
+from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple
 import struct
@@ -333,12 +334,13 @@ def combined(tool, ffmpeg):
 
 def high_sets(tool, ffmpeg):
     # Vary X96 partitioning at every AU while retaining prediction history.
-    # Split and reverse the low rear channels only in the last two AUs.
+    # Switch between paired and split low bands. The second AU reverses
+    # the rears within a high-band set that also carries primary signals.
     roles = ('FL', 'FR', 'FC', 'LFE', *LAYOUTS[7][3:])
     frames = 1024 * UNITS
     switched = (((0, 1, 2, 3, 4, 5, 6),), ((0, 1, 2), (3, 4, 5, 6)),
                 ((0, 1, 2, 3, 4), (5,), (6,)), ((0, 1), (2, 3, 4), (5,), (6,)))
-    full = 0
+    full = split_samples = 0
     for rate in (44100, 48000):
         for external in (False, True):
             for layer in ('x96', 'xbr+x96'):
@@ -346,17 +348,35 @@ def high_sets(tool, ffmpeg):
                 plain = b''.join(unit(i, 7, layer, rate, **args) for i in range(UNITS))
                 varied = b''.join(unit(i, 7, layer, rate, high_sets=sets, **args)
                                   for i, sets in enumerate(switched))
-                reversed_sets = (*switched[3][:2], (6,), (5,))
-                swapped = b''.join(unit(i, 7, layer, rate, split=i >= 2,
-                                         high_sets=reversed_sets if i == 3 else sets, **args)
-                                   for i, sets in enumerate(switched))
+
+                def split_au(i, sets, split=True):
+                    # Set numbers follow transmission order. The signal and
+                    # its ADPCM history belong to the same speaker throughout.
+                    if split and i % 2:
+                        order = (*PRIMARY, 6, 5)
+                        sets = tuple(tuple(order[ch] for ch in group) for group in sets)
+                    return unit(i, 7, layer, rate, high_sets=sets, split=split, **args)
+
+                swapped = b''.join(split_au(i, sets, split=i > 0) for i, sets in enumerate(switched))
                 reference = native(tool, 'dts-hra', plain, roles, 2 * rate, frames)
                 check('X96 partition', native(tool, 'dts-hra', varied, roles, 2 * rate, frames), reference)
                 check('X96 rear order', native(tool, 'dts-hra', swapped, roles, 2 * rate, frames), reference)
                 if ffmpeg:
-                    check('X96 partition FFmpeg', external_decode(ffmpeg, varied, roles, 2 * rate, frames), reference)
+                    independent = external_decode(ffmpeg, varied, roles, 2 * rate, frames)
+                    check('X96 partition FFmpeg', reference, independent)
+                    # FFmpeg handles a paired XXCH set. Compare its output
+                    # with every contiguous X96 partition over split XXCH.
+                    for cuts in range(4):
+                        for boundary in combinations(range(1, 7), cuts):
+                            partition = tuple(tuple(range(a, b)) for a, b in zip((0, *boundary), (*boundary, 7)))
+                            stream = b''.join(split_au(i, partition) for i in range(UNITS))
+                            actual = native(tool, 'dts-hra', stream, roles, 2 * rate, frames)
+                            check(f'X96 boundaries {boundary}', actual, independent)
+                            split_samples += len(roles) * frames
                 full += len(roles) * frames
     print(f'X96 1-4 sets with ADPCM: {full} samples exact per partition sequence')
+    if ffmpeg:
+        print(f'X96 over split XXCH: {split_samples} samples exact vs FFmpeg paired XXCH')
 
 
 def high_joins(tool, ffmpeg):

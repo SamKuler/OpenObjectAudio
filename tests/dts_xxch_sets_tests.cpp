@@ -274,6 +274,13 @@ void joint_x96() {
     CHECK(bands(pair, xxch_x96(false, rss, join, rsr), dca) == reference(rss, rss, rsr));
     CHECK(bands(pair, second, dca) == reference(rss, lsr, lsr));
 
+    // With split XXCH, one X96 set may still cover both extra feeds.
+    // Its first channel follows the first transmitted low-band set.
+    CHECK(bands(split, both, dca) == reference(rss, lsr, rss));
+    CHECK(bands(reversed, both, dca) == reference(rss, rss, lsr));
+    CHECK(bands(reversed, both, local) == reference(rss, lsr, lsr));
+    CHECK(bands(reversed, xxch_x96(false, rss, join, rsr), dca) == reference(rss, rsr, rss));
+
     // 5+1+1. The previous set follows transmission order. Only the
     // combined low-band pair is supported by the external reference.
     for (const auto* low : {&pair, &split}) {

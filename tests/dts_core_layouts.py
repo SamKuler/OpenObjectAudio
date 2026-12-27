@@ -67,17 +67,23 @@ def lfe_reference(packets, channels, scales, fir):
     return np.clip(samples, -8388608, 8388607).astype(np.int32) / 2**23
 
 
-def pair_reference(program, packets, ffmpeg):
+def pair_planes(program, packets, mode=None):
     # The fixture reports native int32 values in Q23 and counts simultaneous
     # nonzero M and S at the input to C.3.5.
     data = b''.join(struct.pack('=I', len(p)) + p for p in packets)
-    raw = subprocess.check_output([program], input=data)
-    rows = np.frombuffer(raw, np.int32).reshape(len(packets), 1 + 4*512)
+    raw = subprocess.check_output([program, mode] if mode else [program], input=data)
+    frames = 1024 if mode else 512
+    channels = 6 if mode == '--hra' else 4
+    rows = np.frombuffer(raw, np.int32).reshape(len(packets), 1 + channels * frames)
     active = rows[:, 0]
     matrix = np.array([get_bits(logical(p), 60, 6) == 3 for p in packets])
     np.testing.assert_array_equal(active > 0, matrix)
-    values = rows[:, 1:].reshape(-1, 4, 512).transpose(0, 2, 1).reshape(-1, 4)
-    stock, before = values[:, :2], values[:, 2:]
+    values = rows[:, 1:].reshape(-1, channels, frames).transpose(0, 2, 1).reshape(-1, channels)
+    return values[:, :2], values[:, 2:], active, matrix
+
+
+def pair_reference(program, packets, ffmpeg):
+    stock, before, active, matrix = pair_planes(program, packets)
     np.testing.assert_array_equal(stock, ffmpeg[:, :2] * 2**23)
     diff = np.abs(before - stock).reshape(-1, 512, 2)
     # When returning to direct L/R, the previous matrix can affect only

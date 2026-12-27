@@ -300,6 +300,44 @@ AMODE 3 加 XBR 的 16 条流中，$A(B)+(T-B)$ 产生 154,536 个不同值。FF
 
 另取[各时钟的 FFmpeg 5.1 Core](../../tests/dts_core_reference.py)，启用 ADPCM，在八种可用的 ExSS 资产时钟下给五路全频声道附加同一规则的 XBR。比较 dcadec 的连续子带与单 AU 冷启动子带，72 个跨帧边界共 1,338 个预测子带受历史影响。每条流分别预卷 1 至 9 个 AU，所有后缀共 1,105,920 个声道值与 FFmpeg 连续定点解码的对应区间逐位相同。
 
+### XXCH 拆组与 X96 顺序
+
+[表 6-3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=54)逐组给出 X96 的字节数与声道数。[XXCH 组头](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=83)另有扬声器位置掩码。OOA 沿用[解码声道重映射的顺序](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=108)，先按组号、再按组内声道顺序排列全频输入，按 X96 各组路数依次分配。X96 和 XXCH 的组边界可以不同。例如 5.1 Core 后依次传 Rsr、Lsr 两组，X96 采用 3+4 分组时，第二组依次为 Lss、Rss、Rsr、Lsr。联合编码按传输顺序找源，跨 AU 预测历史跟随扬声器。
+
+[分组对照](../../tests/dts_xxch_reference_extensions.py)让七路全频信号在六个间隙中取零至三个分界，共 42 种。每条流有四个 AU，后环绕每个 AU 交换传输顺序，子带 32 跨 AU 预测。44.1 和 48 kHz Core 各取内嵌或外置 XXCH，分别启用和省略低带 XBR。336 条流的 11,010,048 个声道样值与 FFmpeg 9.1 解码的等价合组输入逐位一致，包含独立 LFE。FFmpeg 对这批拆组流每条交付 4,096 帧、六路兼容声道。此对照验证 OOA 的顺序约定，厂商拆组码流仍待核对。
+
+### 原生和差 Core 与 HRA、MA
+
+[独立对照程序](../../tests/dts_pairs_hd.py)使用 libdcaenc v3 编码 `stereo_noise(4096, 1409)` 的和、差，各乘二分之一。AMODE 2 和 3 的输出逐字节核对，两次编码仅模式位有别。另按 `3 2 2 3 3 2 2 3 3` 从两者选取完整 AU。码率为采样率的 24 倍，单位 bit/s。每条流的九个 AU 保留全部 Core 字节，最后一个窗口送入全零以排出滤波尾音。各时钟均验证两种 FILTS。ExSS 目录和扩展信号由测试程序写入。
+
+**HRA。** 44.1 和 48 kHz 的两路 Core 增加 Lsr、Rsr，X96 将四路合为一组。后环绕在低带使用独立脉冲，另以四路各自的脉冲激励子带 32，逐 AU 开启 ADPCM。[离线参考](../../tests/fixtures/dts_core_pairs.c)检查 dcadec 解出的四路高带每个 AU 都有信号，再对 AMODE 3 的前置子带按 C.3.5 做和差变换并调用定点合成器。未修改的 dcadec 和 FFmpeg 9.1 对合组 XXCH 都保留原编码的前置两路，两者的合组输出逐样本一致。
+
+| 四声道对照 | 与合成前和差参考相同的声道样值 |
+| --- | ---: |
+| 12 条 XXCH 合组流 | 442,368 |
+| 相同信号拆成两个 XXCH 组，逐 AU 交换顺序 | 442,368 |
+| 拆组流预卷 3 个 AU 后的 6 个 AU | 294,912 |
+
+在 12 条合组流上，合成前和差参考与原版 FFmpeg 的前置声道有 124,960 个值不同，均来自 AMODE 3 和切换组。两个后环绕声道均逐位一致。
+
+**MA。** XLL 左右两路均传非零残差，采用 24 位线性码，每 AU 两段。母带在开头保留 512 帧编码延迟。以 [dcadec 0.2.0 的定点 Core 合成](https://github.com/foo86/dcadec/blob/v0.2.0/libdcadec/core_decoder.c#L1135-L1150)为参考，AMODE 3 在合成后恢复左右两路。每路用母带减去这份参考得到残差。32、44.1、48 kHz 三档原速之外，48 kHz Core 另验 96 kHz XLL，母带在相邻样值之间插入均值，预测使用 64 带合成。
+
+| 输入 | 整段与母带逐位一致 | XLL 跨包与预期逐位一致 | FFmpeg 9.1 整段偏离母带 |
+| --- | ---: | ---: | ---: |
+| 8 条 AMODE 2 | 92,160 | 88,064 | 0 |
+| 8 条 AMODE 3 | 92,160 | 88,064 | 88,480 |
+| 8 条切换组 | 92,160 | 88,064 | 47,520 |
+
+整段比较中，OOA 和原版 `dcadec -b` 各自还原母带的全部 276,480 个值。FFmpeg 9.1 的结果等于 AMODE 2 对照的合成值加上同一残差。若将 HRA 的合成前和差用作预测，另有 143,011 个值偏离母带。跨包测试把每个后续 XLL 帧的前四字节提前一个 AU 传输，原速时首个 AU 对照合成前和差的兼容输出，倍频时先预卷一个 AU。其余窗口直接与母带比较。该组残差按 dcadec 的预测约定制作，商业编码器的选择仍待核实。
+
+在上文[十种 AMODE 的制样环境](#十种-amode独立低频与物理帧长)编译更新后的 `pairs`，并使用同一版本的 dcadec 命令行工具。以下命令分别运行七路全频分组和独立和差对照。
+
+```sh
+make -C "$decoder" dcadec -j1
+python3 -B tests/dts_xxch_reference_extensions.py "$OOA_BUILD/ooa_streams" --ffmpeg ffmpeg
+python3 -B tests/dts_pairs_hd.py "$OOA_BUILD/ooa_streams" "$work/libdcaenc.so" "$work/pairs" "$decoder/dcadec"
+```
+
 ### 逐帧和差与滤波历史
 
 在 44.1 和 48 kHz 上使用 5.1 声床，总码率分别为采样率的 16、24 和 30 倍，单位 bit/s，分别开关 ADPCM。保留原 Core，另行添加自制 XBR，或调整帧长和扩展头后添加 XCh。12 组 XBR 的 368,640 个值与 FFmpeg 定点输出相同。24 组 XCh 后再添加 XBR 的 860,160 个值也相同。独立编码的范围限于 Core。
