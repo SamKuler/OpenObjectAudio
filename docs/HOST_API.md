@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.3.0，开发函数表 ABI 1.131。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.3.0，开发函数表 ABI 1.132。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 [文件接口](FILE_IO.md)支持 E-AC-3/JOC 与 TrueHD 的裸流、Matroska、普通及分片 MP4。独立组件 `libooa_io` 提供音轨选择、PCM 读取、精确定位、TrueHD 索引复用和 WAV 导出。文件 ABI 1.2 增加 [AC-4、DTS ExSS 混音和 DTS-HD 分支播放](FILE_IO.md#文件混音与分支播放)。
 
@@ -95,6 +95,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.109 | `OOA_CAP_AC4_DIRECT_SLOTS` | `OOA_AC4_DIRECT_BIND_SLOTS` | 配合 `OOA_AC4_DIRECT_OBJECTS` 和 `OOA_AC4_BIND_OAMD` 读取信号身份，含 LFE 时追加 `OOA_AC4_DIRECT_LFE` |
 | 1.112 | `OOA_CAP_AC4_DISTRIBUTED_BEDS` | 在直接对象或 A-JOC 槽位选项上追加 `OOA_AC4_ALLOW_DISTRIBUTED_BEDS` | [分布床](formats/ac4-oamd.md#分布床)的生效标志与具名布局路由 |
 | 1.131 | `OOA_CAP_AC4_AJOC_SUBSTREAMS` | 零标志查询。另查所选的 Full 或自适应 Core 模式 | [同组多条 A-JOC 子流](formats/ac4-ajoc.md#多条-a-joc-子流)共享时钟。全组最多 16 路全频下混和一个 LFE。静态 Core 限单条 |
+| 1.132 | `OOA_CAP_AC4_AJOC_MAIN` | `OOA_AC4_AJOC_MAIN` 加 `OOA_AC4_AJOC_BIND_SLOTS` | [主节目对象组](formats/ac4-ajoc.md#多组主节目)按呈现引用顺序输出，至少一组 A-JOC Full。对齐直接对象与重构信号，组增益已应用于 PCM，对象增益在更新中交付 |
 | 1.115 | `OOA_CAP_AC4_DIRECT_LFE` 加 `OOA_AC4_DIRECT_DUAL_LFE` | 在已启用直接声床与 LFE 的选项上追加 `OOA_AC4_DIRECT_DUAL_LFE` | [同一床的 LFE 与 LFE2](formats/ac4.md#直接声床中的双低频)，前两路独立交付 |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD`、`OOA_AC4_DIRECT_QMF` 或 `OOA_AC4_DIRECT_LFE` 返回 `OOA_INVALID_ARGUMENT`。
@@ -160,7 +161,7 @@ ooa_status status = api.ac4_playback_create(configs, &playback);
 
 ### AC-4 的传输帧与编码帧
 
-`OOA_AC4_HFR` 适用于单个本地对象组，ABI 1.88 起也可与 `OOA_AC4_GROUPED_CHANNELS` 合用。A-JOC Full 同时需要 `OOA_AC4_AJOC_RATES`。每次 `ac4_push` 仍至多接受一个传输帧，收齐一组后解码一次。一个 epoch 保持传输索引和分片数固定，切换时用 `ac4_reset`。主动跳转须从独立组的首片开始。
+`OOA_AC4_HFR` 适用于单个本地对象组和 1.132 的多组主节目，ABI 1.88 起也可与 `OOA_AC4_GROUPED_CHANNELS` 合用。单组 A-JOC Full 同时需要 `OOA_AC4_AJOC_RATES`，`OOA_AC4_AJOC_MAIN` 直接接受帧率索引 0–13。每次 `ac4_push` 仍至多接受一个传输帧，收齐一组后解码一次。一个 epoch 保持传输索引和分片数固定，切换时用 `ac4_reset`。主动跳转须从独立组的首片开始。
 
 - `rate_fraction` 为每个编码帧的传输帧数 F，取 1、2 或 4。`frame_rate_index` 为传输索引，`audio_frame_rate_index` 决定变换与 QMF 帧长。
 - `access_unit`、`source_byte_offset`、`sequence_counter` 和 `independent` 指向组首，`source_bytes` 覆盖整组。若第一个输出块因预读而延后，仍按第 0 个传输帧定位。
@@ -315,6 +316,8 @@ ABI 1.76 可用零标志查询 `OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS`。各模式按
 ABI 1.82 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HIGHER`。成功后用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 创建，可读一至三阶固定环境声场，分别有 4、9、16 个分量。纯声场逐块取 `channels` 作为 PCM 步长，`pcm[i * channels + k]` 是采样点 i 的第 k 个 ACN 分量。两种模式都要求输出覆盖 `hoa_normalization`。单独传入 `OOA_MPEGH_FD_HOA_HIGHER` 返回 `OOA_INVALID_ARGUMENT`。
 
 ABI 1.131 起，用 `OOA_MPEGH_FD_BED` 单独查询 `OOA_CAP_MPEGH_FD_HOA`。使用 `OOA_MPEGH_FD_BED | OOA_MPEGH_FD_HOA` 创建[联合读取器](formats/mpegh-main.md#声床与-hoa-联合输出)。令 `H = (hoa_order + 1)²`，每帧的前 `channels - H` 路为扬声器，最后 `H` 路为 ACN/N3D 分量。扬声器数组仅覆盖前缀。分组掩码和高阶选项各自查询。
+
+ABI 1.132 起，用 `OOA_MPEGH_FD_OBJECTS` 单独查询 `OOA_CAP_MPEGH_FD_HOA`。以 `OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_HOA` 创建[对象与声场联合读取器](formats/mpegh-main.md#对象与-hoa-联合输出)。可选声床占前 `channels - object_count - H` 路，其后依次为对象干声和 H 路 ACN。对象更新的 `signal_index` 是交织 PCM 帧中的通道序号，`uniform_spread_mask` 的第 0 位始终对应第一个对象。
 
 ABI 1.83 新增两个零标志查询。支持 `OOA_CAP_MPEGH_FD_PREDICTION` 时，声道对根据码流自动选择[预测立体声](formats/mpegh-main.md#预测立体声)。支持 `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` 时，可在上述两位上追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`，读取[方向与环境混合声场](formats/mpegh-main.md#方向与环境混合声场)。`channels` 始终为输出分量数。例如二阶声场即使只用两个传输槽，也应按九路分配输出。常规 SDK 关闭方向表，原有固定环境模式仍可用。
 
