@@ -108,27 +108,34 @@ inline RayHint seed_ray(std::optional<PsrLayout> layout, Ray<T> p) noexcept {
 #endif
 
 #ifdef OOA_PSR_QUAD
-// Clamping negative elevations to the equator lets all four rays use the
-// same projections. On the lower hemisphere count the crossed spokes at
-// 30, 90 and 135 degrees, then reflect the right-hand arcs.
-inline constexpr auto cap_hints74 = [] {
-    std::array<RayHint, 2 * upper74.seeds.size()> hints{};
-    std::ranges::copy(upper74.seeds, hints.begin());
-    for (unsigned i = 0; i < upper74.seeds.size(); ++i) {
+// Below the equator a height layout uses a virtual ring. At z=0 the
+// front and rear bits test its two outer spokes on either side. Only
+// the seven-speaker ring has an additional lateral spoke.
+template<const auto& hull, unsigned Ring>
+inline constexpr auto cap_hints = [] {
+    std::array<RayHint, 2 * hull.seeds.size()> hints{};
+    std::ranges::copy(hull.seeds, hints.begin());
+    for (unsigned i = 0; i < hull.seeds.size(); ++i) {
         const auto test = [i](int bit) { return (i & (1u << bit)) != 0; };
-        constexpr auto& g = upper74.regions;
-        unsigned arc = 3 + test(g.front_bit) + !test(g.side_bit) + !test(g.back_bit);
-        if (!test(g.left_bit) && arc != 6) arc = 5 - arc;
-        hints[upper74.seeds.size() + i] = {static_cast<std::uint8_t>(arc), 0};
+        constexpr auto& g = hull.regions;
+        unsigned arc = Ring / 2 + test(g.front_bit) + !test(g.back_bit);
+        if constexpr (Ring == equator7.size()) arc += !test(g.side_bit);
+        if (!test(g.left_bit) && arc != Ring - 1) arc = Ring - 2 - arc;
+        hints[hull.seeds.size() + i] = {static_cast<std::uint8_t>(arc), 0};
     }
     return hints;
 }();
 
 // Only the initial guesses use single precision. The strict face and arc
 // tests, ordered fallback and integration consume the original double rays.
-[[gnu::noinline]] inline void seed_column74(const auto* slots, unsigned count, RayHint* hints) noexcept {
+template<const auto& hull, unsigned Ring = 0>
+OOA_PSR_INLINE inline void seed_column(const auto* slots, unsigned count, RayHint* hints) noexcept {
     using Batch = float __attribute__((ext_vector_type(4)));
-    constexpr int lower = upper74.seeds.size();
+    // Folded 5.1 reflects both hemispheres onto a single hull.
+    constexpr auto& table = []() -> const auto& {
+        if constexpr (Ring == 0) return hull.seeds;
+        else return cap_hints<hull, Ring>;
+    }();
     for (unsigned i = 0; i < count; i += 4) {
         // Narrow adjacent x/y pairs together before separating their axes.
         const auto horizontal = [&](unsigned j) {
@@ -141,22 +148,27 @@ inline constexpr auto cap_hints74 = [] {
         p.x = __builtin_shufflevector(first, last, 0, 2, 4, 6);
         p.y = __builtin_shufflevector(first, last, 1, 3, 5, 7);
         for (unsigned j = 0; j < 4; ++j) p.z[j] = static_cast<float>(slots[i + j].ray.z);
-        const Ray<Batch> projected{p.x, p.y, positive(p.z)};
+        const Ray<Batch> projected{p.x, p.y, Ring == 0 ? (p.z < 0 ? -p.z : p.z) : positive(p.z)};
 #ifdef __ARM_NEON
         // Each comparison fills one lane. SLI keeps the low bits of the
         // first input and shifts the next group of signs in above them.
-        const auto key = upper74.regions.project<Batch>(projected, vabsq_f32(p.y), [&](auto... signs) {
+        const auto key = hull.regions.template project<Batch>(projected, vabsq_f32(p.y), [&](auto... signs) {
             const auto bits = std::array{signs...};
             const auto pair = [&](unsigned i) { return vsliq_n_s32(bits[i], bits[i + 1], 1); };
             const auto low = vsliq_n_s32(vsliq_n_s32(pair(0), pair(2), 2), pair(4), 4);
             const auto high = vsliq_n_s32(pair(6), vsliq_n_s32(bits[8], p.z <= 0, 1), 2);
-            return vsliq_n_s32(low, high, 6) & (2 * lower - 1);
+            return vsliq_n_s32(low, high, 6) & static_cast<int>(table.size() - 1);
         });
 #else
-        const auto key = upper74.regions.key(projected) | ((p.z <= 0) & lower);
+        constexpr int lower = Ring == 0 ? 0 : hull.seeds.size();
+        const auto key = hull.regions.key(projected) | ((p.z <= 0) & lower);
 #endif
-        for (unsigned j = 0; j < 4; ++j) hints[i + j] = cap_hints74[key[j]];
+        for (unsigned j = 0; j < 4; ++j) hints[i + j] = table[key[j]];
     }
+}
+
+[[gnu::noinline]] inline void seed_column74(const auto* slots, unsigned count, RayHint* hints) noexcept {
+    seed_column<upper74, equator7.size()>(slots, count, hints);
 }
 #endif
 
@@ -336,9 +348,18 @@ struct CapGrid {
                                        [&](auto offset) { return Slot{make_ray(offset)}; });
                     }
                     // Seed a whole ring after a jump, then validate in bearing order.
-                    if (restart)
-                        std::transform(rays.begin(), rays.end(), cursor,
-                                       [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
+                    if (restart) {
+#ifdef OOA_PSR_QUAD
+                        using Height5 = std::integral_constant<PsrLayout, PsrLayout::surround_5_1_4>;
+                        if constexpr (std::is_same_v<T, double> && std::is_same_v<Layout, std::nullopt_t>)
+                            seed_column<hull51>(rays.data(), n, cursor);
+                        else if constexpr (std::is_same_v<T, double> && std::is_same_v<Layout, Height5>)
+                            seed_column<upper54, equator5.size()>(rays.data(), n, cursor);
+                        else
+#endif
+                            std::transform(rays.begin(), rays.end(), cursor,
+                                           [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
+                    }
                     // Keep the running weight in a register for this ring
                     // only, freeing it during the next candidate search.
                     if constexpr (local_weight) emit.sum.total = visit.sum.total;

@@ -525,50 +525,69 @@ void quadrilateral_history(Layout layout) {
 
 void cap_candidate_interiors() {
     using namespace ooa::detail::psr;
-    constexpr auto layout = PsrLayout::surround_7_1_4;
-    // Mix hemispheres and include the equator in each group. The two
-    // elevated sweeps visit every upper triangle and both diagonal splits.
+    // Visit both hemispheres and the equatorial arcs of the height layouts.
     struct Slot { Vector ray; };
-    for (int az = -172; az < 180; az += 15) {
-        const std::array slots{Slot{direction(az, 18)}, Slot{direction(az + 90, 0)},
-                               Slot{direction(az - 180, 48)}, Slot{direction(az - 90, -20)}};
-        std::array<RayHint, 4> hints;
-        seed_column74(slots.data(), slots.size(), hints.data());
+    std::array<RayHint, 4> hints;
+    const auto check = [&](Layout layout, const std::array<Slot, 4>& slots) {
         for (unsigned i = 0; i < slots.size(); ++i) {
             // Compare the initial choice before a retry can hide a miss.
             const auto p = slots[i].ray;
             Accumulator ordered;
             RayHint face{UINT8_MAX, UINT8_MAX};
             ordered.add(layout, p, .25, &face);
-            if (hints[i].first != face.first || (p.z > 0 && hints[i].second != face.second))
+            if (hints[i].first != face.first || ((!layout || p.z > 0) && hints[i].second != face.second))
                 throw std::runtime_error("cap interior selected the wrong face or arc");
         }
+    };
+    for (int az = -172; az < 180; az += 15) {
+        std::array slots{Slot{direction(az, 18)}, Slot{direction(az + 90, 0)},
+                         Slot{direction(az - 180, 48)}, Slot{direction(az - 90, -20)}};
+        seed_column74(slots.data(), slots.size(), hints.data());
+        check(PsrLayout::surround_7_1_4, slots);
+        seed_column<upper54, equator5.size()>(slots.data(), slots.size(), hints.data());
+        check(PsrLayout::surround_5_1_4, slots);
+        slots[1].ray = direction(az + 90, -58);
+        seed_column<hull51>(slots.data(), slots.size(), hints.data());
+        check(std::nullopt, slots);
     }
 }
 
 void cap_candidate_boundaries() {
     using namespace ooa::detail::psr;
-    constexpr auto layout = PsrLayout::surround_7_1_4;
     // Each pair rounds to one float direction but straddles the 30-degree
     // radial boundary in double precision, above and below the equator.
     constexpr double d = 1e-8;
     struct Slot { Vector ray; };
-    const std::array slots{Slot{{left.x, left.y - d, .2}}, Slot{{left.x, left.y + d, .2}},
-                           Slot{{left.x, left.y - d, -.2}}, Slot{{left.x, left.y + d, -.2}}};
+    std::array slots{Slot{{left.x, left.y - d, .2}}, Slot{{left.x, left.y + d, .2}},
+                     Slot{{left.x, left.y - d, -.2}}, Slot{{left.x, left.y + d, -.2}}};
     std::array<RayHint, 4> hints;
+    Accumulator actual;
+    const auto check = [&](Layout layout, auto visit) {
+        Accumulator ordered;
+        for (unsigned i = 0; i < slots.size(); ++i) {
+            RayHint reference{UINT8_MAX, UINT8_MAX};
+            ordered.add(layout, slots[i].ray, .25, &reference);
+            visit(slots[i].ray, .25, &hints[i]);
+            if (actual.power != ordered.power || actual.total != ordered.total ||
+                hints[i].first != reference.first || hints[i].second != reference.second)
+                throw std::runtime_error("cap candidate changed the face or power at an edge");
+        }
+        actual = {};
+    };
+    constexpr auto layout = PsrLayout::surround_7_1_4;
     seed_column74(slots.data(), slots.size(), hints.data());
-    Accumulator actual, ordered;
     AdjacentRays<layout> visit{actual};
     if (visit.try_pair(slots[2].ray, slots[3].ray, .25, hints.data() + 2))
         throw std::runtime_error("paired rays across a virtual arc boundary");
-    for (unsigned i = 0; i < slots.size(); ++i) {
-        RayHint reference{UINT8_MAX, UINT8_MAX};
-        ordered.add(layout, slots[i].ray, .25, &reference);
-        visit(slots[i].ray, .25, &hints[i]);
-        if (actual.power != ordered.power || actual.total != ordered.total ||
-            hints[i].first != reference.first || hints[i].second != reference.second)
-            throw std::runtime_error("cap candidate changed the face or power at a radial edge");
-    }
+    check(layout, visit);
+    seed_column<upper54, equator5.size()>(slots.data(), slots.size(), hints.data());
+    check(PsrLayout::surround_5_1_4, SingleRays<PsrLayout>{actual, PsrLayout::surround_5_1_4});
+
+    // In folded 5.1 both pairs cross a diagonal of the same polar face.
+    slots = {Slot{{.375, .375 - d, .8}}, Slot{{.375, .375 + d, .8}},
+             Slot{{.375, .375 - d, -.8}}, Slot{{.375, .375 + d, -.8}}};
+    seed_column<hull51>(slots.data(), slots.size(), hints.data());
+    check(std::nullopt, SingleRays<std::nullopt_t>{actual, std::nullopt});
 }
 
 template<class Tag>
