@@ -70,7 +70,9 @@ public:
         audio.fbw = fbw;
         audio.channels = channels;
         allocation.fscod = static_cast<unsigned>(h.fscod);
-        allocation.sr_shift = static_cast<unsigned>(h.sr_shift);
+        // For E-AC-3 fscod2 selects its parent rate's hearing thresholds
+        // with unchanged band indices and decays. Only legacy AC-3 shifts them.
+        if (!h.is_eac3) allocation.sr_shift = static_cast<unsigned>(h.sr_shift);
         if (h.lfeon) channel[channels].end = 7;
     }
 
@@ -110,7 +112,6 @@ private:
 };
 
 ParseStatus AudioSyntax::audio_frame(std::size_t words) noexcept {
-    if (h.sr_shift) return ParseStatus::unsupported;
     const bool per_block = blocks != 6 || bits.read();
     const bool enable_aht = blocks == 6 && bits.read();
     snr_strategy = bits.read(2);

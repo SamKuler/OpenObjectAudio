@@ -465,21 +465,32 @@ void transient_audio() {
             "pre-noise synthesis follows the untrimmed PCM clock across syncframes");
 }
 
-void unsupported_tools() {
-    const auto frame = mono_frame(6, true, false);
-    auto reduced = frame.bytes;
-    write(reduced, 32, 4, 0b1100); // Reduced sampling rate, 24 kHz.
-    update_crc(reduced);
-    const auto h = header(reduced);
-    Regions fields;
-    require(h.sample_rate == 24000 && NativePcm{}.read(reduced, h, fields, true) == ParseStatus::unsupported,
-            "reduced-rate E-AC-3 tool boundary");
-    reject(reduced, Status::unsupported_audio_tool);
-
-    auto reserved = frame.bytes;
-    write(reserved, static_cast<int>(header(reserved).bsi_end) + 2, 2, 3); // reserved snroffststr
-    update_crc(reserved);
-    invalid_regions(reserved, 6);
+void half_rates() {
+    constexpr unsigned rates[]{24000, 22050, 16000};
+    std::array<float, 256> spectrum{};
+    spectrum[2] = (2.f / 3.f) * 0x1p-14f;
+    for (unsigned code = 0; code < 3; ++code) {
+        const auto frame = eac3_fixture::half_rate_frame(code);
+        check_regions(frame);
+        Decoder decoder;
+        Imdct reference;
+        for (int au = 0; au < 2; ++au) {
+            const auto input = au ? swap_words(frame.bytes) : frame.bytes;
+            const auto result = decode_au(decoder, input, au);
+            const auto& decoded = result.frames.at(0);
+            check_fields(decoded, 0, frame, 0, au != 0);
+            const auto& data = decoded.scene->data();
+            require(data.info.sample_rate == rates[code] && data.info.start_sample == 1536 * au &&
+                    data.info.sample_count == 1536, "fscod2 retains the six-block source clock");
+            const auto& samples = data.planes.at(0).samples;
+            for (int block = 0; block < 6; ++block) {
+                std::array<float, 256> expected;
+                reference.process(spectrum, false, expected);
+                require(std::equal(expected.begin(), expected.end(), samples.begin() + 256 * block),
+                        "parent-band allocation preserves bin 2 and overlap at half rate");
+            }
+        }
+    }
 }
 
 void packet_byte_order() {
@@ -504,6 +515,11 @@ void packet_byte_order() {
 }
 
 void failures() {
+    auto reserved = mono_frame(6, true, false).bytes;
+    write(reserved, static_cast<int>(header(reserved).bsi_end) + 2, 2, 3); // reserved snroffststr
+    update_crc(reserved);
+    invalid_regions(reserved, 6);
+
     const auto frame = mono_frame(1, true, true);
     auto bytes = frame.bytes;
     bytes.pop_back();
@@ -562,7 +578,7 @@ int main() {
         strict_extension_and_aht();
         coding_history();
         transient_audio();
-        unsupported_tools();
+        half_rates();
         packet_byte_order();
         failures();
     } catch (const std::exception& e) {

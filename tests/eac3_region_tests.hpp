@@ -7,6 +7,56 @@
 
 namespace eac3_fixture {
 
+// A/52:2018 Table E2.3, mono with informational metadata (no sourcefscod).
+// At SNR +96 and exponents 15,15,15,15,17,19,21,23,24,... the parent
+// hearing thresholds yield BAPs 1112, 0012 and 0011 respectively, then
+// zeroes. Only bin 2 is nonzero. A shifted threshold index loses framing.
+inline Frame half_rate_frame(unsigned fscod2) {
+    Frame frame;
+    int pos = 0;
+    const auto put = [&](int width, unsigned value) {
+        write(frame.bytes, pos, width, value);
+        pos += width;
+    };
+    put(16, 0x0b77);
+    put(16, frame.bytes.size() / 2 - 1);
+    put(2, 3);
+    put(2, fscod2);
+    put(4, 2);             // mono, no LFE
+    put(5, 16);
+    put(5, 31);
+    put(3, 1);             // compre, mixmdate, infomdate
+    put(7, 0);             // bsmod, copyrightb, origbs, audprodie, addbsie
+    put(4, 8);             // per-block exponents, no AHT, frame SNR
+    put(8, 0x22);          // dithflage and skipflde
+    put(12, 1 << 10);      // D15, then reuse
+    put(5, 0);
+    put(10, 264);
+    put(1, 0);
+    for (int block = 0; block < 6; ++block) {
+        put(3, 0);         // no dither, dynrng or SPX
+        if (!block) {
+            put(6, 0);     // 73 bins
+            put(4, 15);
+            put(7, 62);
+            put(7, 124);
+            put(7, 117);
+            for (int i = 3; i < 24; ++i) put(7, 62);
+            put(2, 0);
+        }
+        put(1, 0);         // convsnroffste
+        put(10, 513);      // one skip byte
+        frame.skips.push_back({pos, 8, 0xa0u + static_cast<unsigned>(block)});
+        put(8, frame.skips.back().value);
+        // Base-3 group with bin 2 at the lowest or highest digit.
+        put(5, fscod2 == 0 ? 14 : 22);
+        if (fscod2 != 2) put(7, 62); // neutral base-5 group for bin 3
+    }
+    frame.audio_end = pos;
+    update_crc(frame.bytes);
+    return frame;
+}
+
 // TS 102 366 Table E.1.9, in block order. Digits 0..3 are reuse, D15,
 // D25 and D45. The encoder writes the transmitted groups directly.
 inline Frame spx_frame(unsigned code, bool explicit_first = false,

@@ -6,6 +6,7 @@
 
 - [ETSI TS 102 366 V1.4.1（2017）](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf)：E.1.2 定义同步帧语法，E.1.3.1 定义字段语义，F.1/F.2 定义 ISO BMFF 中的字节序与 sample 组合。
 - [ETSI TS 102 366 V1.2.1（2008）](https://www.etsi.org/deliver/etsi_TS/102300_102399/102366/01.02.01_60/ts_102366v010201p.pdf)：E.1.3.1.4、E.1.3.1.5 定义历史低采样率语法。
+- [ATSC A/52:2018 附录 E，表 E2.2、E2.3](https://www.atsc.org/wp-content/uploads/2021/04/A52-2018.pdf#page=161) 也定义了 `fscod2` 及每帧六块的约束。
 - [Dolby：Dolby Digital Plus in Transport Streams](https://dolby.my.site.com/professionalsupport/s/article/An-overview-of-Dolby-Digital-Plus-in-Transport-Streams)：说明同步字与 AC-3 / E-AC-3 的 `bsid` 区分。
 - [FFmpeg 8.0 的官方解析器文档](https://www.ffmpeg.org/doxygen/8.0/ac3__parser_8c_source.html)：用作历史采样率字段的兼容性核对；实现来自上述公开规范。
 
@@ -66,7 +67,11 @@ Full 和 Read 启用 [OOA 原生解码器](../../src/backends/native_eac3.cpp)�
 
 ### 解码边界
 
-E-AC-3 基础 PCM 支持 32、44.1 和 48 kHz。历史半采样率仅支持分帧检查，保留值 `snroffststr=3` 按损坏输入处理。
+E-AC-3 基础 PCM 支持 32、44.1 和 48 kHz，以及 `fscod2` 指示的 16、22.05 和 24 kHz。保留值 `snroffststr=3` 按损坏输入处理。
+
+半采样率的每个同步帧含 1536 个样本，信息元数据省略 `sourcefscod`。OOA 的[位分配](../../src/backends/eac3_regions.cpp)按 `fscod2` 的 0、1、2 分别读取 48、44.1、32 kHz 的听阈列，保留原临界带索引和快慢衰减值。这条规则依据[独立编码器互通结果](#半采样率互通)选取。历史 AC-3 的 `bsid` 9、10 另有移位规则。
+
+JOC 配置 0、1、2 按源时钟执行未移相重构。半采样率的外部对象证据限配置 0。配置 3、4 的[相位模型](../algorithms/joc-phase.md)仅覆盖 32、44.1、48 kHz，半采样率在重构阶段返回 `OOA_UNSUPPORTED`。首个稳定候选和 Core CMAF 范围仍为 48 kHz。
 
 按 TS 102 366 §E.1.3.1.1–2，`converted_from_ac3`（Type 2）是曾以 AC-3 编码的独立 E-AC-3 节目，可选 ID 0…7，禁止附带依赖子流。音频块按 E-AC-3 语法直接解码为 PCM，`convexpstr` 与 `convsnroffst` 只在 Type 0 中读取。IEC 61937 封装另行检查首帧同步，CMAF 的 §J.1.5.2.1 排除 Type 2。
 
@@ -108,7 +113,7 @@ AC-3 的部分声道采用全零 SNR 偏移码时，OOA 按 §6.2.2.1 在整个�
 
 ffprobe 的裸流时长使用 `1/90000` 时间基。验证使用整数时间基和 `nb_samples`，保留量化差异。
 
-历史低采样率的证据来自构造的头字段和改写前缀的分帧探针，覆盖字段和帧边界。
+历史低采样率的分帧探针覆盖头字段和帧边界。音频验证见[半采样率互通](#半采样率互通)。
 
 复现基础测试：
 
@@ -160,6 +165,37 @@ macOS arm64 与 FFmpeg 9.1 对照共 53 组、265 个访问单元。33 组逐样
 [Type 2 波形测试](../../tests/eac3_dependent_tests.cpp)以两条谱线直接计算长短窗、逐块增益与重叠相加，逐样本核对六个单块同步帧。[节目选择测试](../../tests/eac3_decoder_tests.cpp)连续送入六块和 1 + 2 + 3 块两种分组，比较 ID 1 转换节目与同频谱的 Type 0 立体声，核对换字序、元数据归属及 CRC 错误位置。[C 接口测试](../../tests/c_api_metadata_tests.cpp)分别验证节目探测、基础 PCM、缺少对象载荷、非法原帧长度码及违规依赖子流。
 
 另用[自写同步帧](../../tests/fixtures/ffmpeg/dependent_frame.hpp)与 FFmpeg 9.1 离线对照。32、44.1、48 kHz 各测单声道、立体声、5.1，分别按每帧 1、2、3 块及混合 1 + 2 + 3 块分组。单声道和立体声另测每帧六块。42 组各含三个访问单元，共 396 帧、539,136 个 float32 值，最大绝对差约 5.96 × 10⁻⁸。该证据覆盖合成的 Type 2 解码输入，商业转码器输出仍待实测。
+
+### 半采样率互通
+
+[合成同步帧](../../tests/eac3_region_tests.hpp)将前四个系数的指数设为 15，SNR 偏移设为 96。24、22.05、16 kHz 的位分配指针依次为 `1 1 1 2`、`0 0 1 2`、`0 0 1 1`。三组仅在系数 2 编入相同非零值。[解码测试](../../tests/eac3_regions_tests.cpp)核对每块的 skip 位范围、跨帧窗口重叠和两种字节序下的 PCM。
+
+在 macOS arm64 上用 [ICL Forge b2621749](https://github.com/iainchesworthlabs/iclforge/tree/b262174995ca3c0236a47945003f197ab141f1ca/libs/ac3) 独立编码自写信号，参考端以直接 IMDCT 解码。三档半采样率各含单声道、立体声和 5.1，另测信息元数据和普通耦合。18 组关闭抖动的输入共 288 个访问单元、1,400,832 个 float32 值，最大绝对差小于 $2.99 \times 10^{-8}$。另测三组 AHT 与三组 SPX，最大绝对差分别小于 $3.02 \times 10^{-6}$ 和 0.046。三组携带额外增强耦合数据的输入仍返回不支持。
+
+#### SPX 随机噪声对照
+
+[TS 102 366 §E.2.6.4.2.4](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=166)规定噪声为零均值、单位方差，具体序列由实现选择。关闭零比特尾数抖动后，SPX 仍会把噪声混入扩展频带。OOA [按同步帧内容播种](../../src/backends/native_eac3.cpp)，ICL Forge 每帧从相同初值生成 [SpxNoise](https://github.com/iainchesworthlabs/iclforge/blob/b262174995ca3c0236a47945003f197ab141f1ca/libs/ac3/include/iclforge/ac3/core/eac3_tools.hpp#L196-L230)。
+
+复算使用该版本 ICL Forge 的 `eac3::AccessUnitEncoder`，立体声 96 kbit/s、六块一帧，设 `spx=true`、`dither=false`，其余编码参数取默认值。参考端 `Eac3Decoder` 设 `fast_imdct=false`。每路连续输入 $N=16\times1536$ 个 float32 样本。令 $c=0,1$，$n=0,\ldots,N-1$，$t=2\pi n/F_s$。
+
+$$
+x_c[n]=0.17\sin((211+131c)t)+0.083\sin((317+117c+0.18F_s n/N)t)
++0.36\,\mathbf{1}_{(n+47c)\bmod1579=37}.
+$$
+
+| 采样率 | 两端原始 PCM 峰差 | 两端 SPX 随机项置零 | OOA 使用参考端的随机序列 |
+| --- | ---: | ---: | ---: |
+| 24 kHz | 0.02427 | $5.96\times10^{-8}$ | $5.96\times10^{-8}$ |
+| 22.05 kHz | 0.03257 | $2.98\times10^{-8}$ | $2.98\times10^{-8}$ |
+| 16 kHz | 0.04599 | $2.98\times10^{-8}$ | $2.98\times10^{-8}$ |
+
+三列解码同一批压缩字节。后两列仅在测量构建中改变噪声输入，保留原信号混合权重、频带边界衰减及坐标增益。同步序列时，按块、声道、频带和系数顺序记录参考端的单位方差噪声 $u$，在 [OOA 混合处](../../src/backends/eac3_spx.cpp)用 $-2^{31}u/\sqrt{3}$ 四舍五入到有符号 32 位范围，替换该次随机数。结果将上述差异定位到噪声序列。两套原始解码器的扩展频带保留各自的波形。
+
+#### 未移相对象对照
+
+同一编码器的 JOC 配置 0 覆盖 5.1 固定床与两个移动对象加 LFE。三档半采样率共 96 个访问单元。完整单元、173 字节分块及跨采样率连续输入在 2.0、5.1、5.1.2 顶侧、5.1.4、7.1.4 下的重构和渲染 PCM 与各段独立解码逐值一致，逐段核对 PTS、排空和有效区间。
+
+该编码器写入的 clip gain 码字为 (0,0)。要匹配其解码电平，C 宿主将 `clip_policy` 设为 `OOA_CLIP_ETSI_103420`，得到增益 1。默认解释给出 1/16，见[对象分支的 clip gain](#对象分支的-clip-gain)。按两端声明的 QMF 延迟 577 与 576 样本对齐并扣除首个访问单元后，显式 ETSI 模式下各重构行的最低相关系数为 0.99956。两端的逐样本波形有差异。独立编码器互通、商业解码器对照和硬件符合性分别验收。
 
 ### 原版 FFmpeg 与旧后端的 PCM 对照
 

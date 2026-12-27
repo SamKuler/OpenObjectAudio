@@ -791,6 +791,11 @@ void scene_diagnostics(const ooa_api_v1& a) {
     auto shifted_carrier = eac3_fixture::mono_frame(6, false, false).bytes;
     eac3_fixture::put_auxiliary_data(shifted_carrier, container(11, stereo, 1, {}, two_row_joc));
     reject(shifted_carrier, OOA_UNSUPPORTED, OOA_STAGE_CARRIER, OOA_CARRIER_SHIFTED_JOC);
+    // A 24 kHz base decodes, but configuration 3 has no 24 kHz phase operator.
+    auto half_rate = scene_unit(stereo, 1, 3);
+    eac3_fixture::write(half_rate, 32, 4, 0b1100);
+    eac3_fixture::update_crc(half_rate);
+    reject(half_rate, OOA_UNSUPPORTED, OOA_STAGE_RECONSTRUCTION, int(ooa::JocSignalStatus::unsupported_phase_shift));
     auto partial = eac3_fixture::mono_frame(6, false, false).bytes;
     eac3_fixture::put_auxiliary_data(partial, container(11, stereo, {}, 64, two_row_joc));
     reject(partial, OOA_UNSUPPORTED, OOA_STAGE_CARRIER, OOA_CARRIER_PARTIAL_JOC);
