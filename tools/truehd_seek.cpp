@@ -5,11 +5,13 @@
 #include "../src/cli/truehd_container.hpp"
 #include "../src/cli/truehd_poses.hpp"
 #include "../src/cli/packet_seek_source.hpp"
+#include "../src/io/truehd_map.hpp"
 #ifdef OOA_HAVE_LAYOUT_FILE
 #include "../src/cli/polar_layout.hpp"
 #include "../src/cli/speaker_json.hpp"
 #endif
 
+#include <array>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -19,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <string_view>
+#include <vector>
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -44,7 +47,8 @@ constexpr auto usage =
 #endif
 #endif
     "  [--interval FRAMES] [--max-checkpoints N]\n"
-    "  [--stream N] [--segment N]  (zero-based stream, independent MKV clock segment)\n"
+    "  [--stream N] [--segment N|all]  (zero-based stream, independent MKV clock segment)\n"
+    "  --segment all joins trimmed MKV programmes in order, omitting timestamp gaps.\n"
     "  input output.f32le\n"
     "Ranges and checkpoint intervals count output frames. Each line gives a zero-based start and a positive count.\n"
     "The new output file contains the requested slices in order, interleaved in C API order.\n";
@@ -64,9 +68,9 @@ struct Options {
     std::size_t limit{128};
     std::optional<unsigned> stream, segment;
     std::uint32_t evolution_clock{};
-    bool binaural_96k{};
+    bool binaural_96k{}, all_segments{};
     const char* ranges{};
-    const char* poses{};
+    std::vector<ooa_head_pose> poses;
 #ifdef OOA_HAVE_LAYOUT_FILE
     const char* layout_file{};
 #endif
@@ -74,6 +78,7 @@ struct Options {
 
 Options parse(int argc, char** argv) {
     Options opt;
+    const char* poses = nullptr;
     auto& config = opt.config;
     config.struct_size = sizeof(config);
     bool selected = false;
@@ -121,11 +126,14 @@ Options parse(int argc, char** argv) {
         } else if (key == "--interval") opt.interval = number<u64>(value);
         else if (key == "--max-checkpoints") opt.limit = number<std::size_t>(value);
         else if (key == "--ranges" && !opt.ranges) opt.ranges = argv[i];
-        else if (key == "--head-poses" && !opt.poses) {
-            opt.poses = argv[i];
+        else if (key == "--head-poses" && !poses) {
+            poses = argv[i];
             config.required_flags |= OOA_TRUEHD_CLONE_HEAD_POSES;
         }
-        else if (key == "--segment" && !opt.segment) opt.segment = number<unsigned>(value);
+        else if (key == "--segment" && !opt.segment && !opt.all_segments) {
+            if (value == "all") opt.all_segments = true;
+            else opt.segment = number<unsigned>(value);
+        }
         else if (key == "--stream" && !opt.stream) opt.stream = number<unsigned>(value);
         else throw std::invalid_argument(usage);
     }
@@ -135,7 +143,8 @@ Options parse(int argc, char** argv) {
     if (opt.evolution_clock &&
         (config.layout == OOA_TRUEHD_SIGNALS || (config.layout == OOA_BINAURAL && !opt.binaural_96k)))
         throw std::invalid_argument("--evolution-clock requires a speaker target or --binaural-96k");
-    if (opt.poses && config.layout != OOA_BINAURAL) throw std::invalid_argument("--head-poses requires --target binaural");
+    if (poses && config.layout != OOA_BINAURAL) throw std::invalid_argument("--head-poses requires --target binaural");
+    if (poses) cli::read_truehd_poses(poses, [&](const auto& pose) { opt.poses.push_back(pose); });
     if (config.binaural_filters && config.layout != OOA_BINAURAL)
         throw std::invalid_argument("--filters requires --target binaural");
 #ifdef OOA_HAVE_LAYOUT_FILE
@@ -149,10 +158,15 @@ Options parse(int argc, char** argv) {
     return opt;
 }
 
-Index open_index(const Options& options) {
+ooa_api_v1 linked_api() {
     ooa_api_v1 api{};
     if (const auto status = ooa_get_api(1, 7, sizeof(api), &api); status != OOA_OK)
         throw Index::Error(status);
+    return api;
+}
+
+Index open_index(const Options& options) {
+    const auto api = linked_api();
     auto config = options.config;
     if (config.layout != OOA_BINAURAL || options.binaural_96k) {
         // Each output mode negotiates its own rates. A worker without
@@ -181,11 +195,22 @@ Index open_index(const Options& options) {
         else if (options.binaural_96k) throw std::runtime_error("loaded libooa cannot apply --binaural-96k");
         else if (options.evolution_clock) throw std::runtime_error("loaded libooa cannot apply --evolution-clock");
     }
-    return Index(api, config, options.interval, options.limit);
+    Index index(api, config, options.interval, options.limit);
+    for (const auto& pose : options.poses) index.add_head_pose(pose);
+    return index;
+}
+
+void encode_frame(auto& dst, const ooa_truehd_block& block, u64 frame) {
+    for (unsigned ch = 0; ch < block.channels; ++ch) {
+        auto bits = std::bit_cast<std::uint32_t>(block.planes[ch][frame]);
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            *dst++ = static_cast<std::uint8_t>(bits >> shift);
+    }
 }
 
 class Track {
     std::ifstream input_;
+    const Options& options_;
     Index index_;
     // A silent run occupies output frames without a coded frame address.
     static constexpr u64 silence = UINT64_MAX;
@@ -200,6 +225,106 @@ class Track {
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
     cli::PacketSeekSource packets_{input_};
+
+    struct Programme {
+        u64 first;
+        std::int64_t pts;
+        bool has_oamd;
+        ooa::io::TruehdMap map;
+    };
+    std::vector<Programme> programmes_;
+    const Programme* active_{};
+    std::vector<std::array<std::uint32_t, 7>> order_;
+    std::size_t peak_checkpoints_{};
+
+    void map_programmes(const char* path) try {
+        const auto api = linked_api();
+        TruehdContainer demux(path, options_.stream, 0);
+        time_base_ = demux.time_base();
+        const bool native = options_.config.layout != OOA_BINAURAL || options_.binaural_96k;
+        do {
+            bool has_oamd = false;
+            auto map = ooa::io::truehd_map::scan(input_, &demux, api, native, options_.config.presentation,
+                options_.config.layout == OOA_TRUEHD_SIGNALS ? nullptr : &has_oamd);
+            source_frames_ += map.coded_frames;
+            source_rate_ = map.rate;
+            if (options_.binaural_96k && map.rate == 96000) map.to_headphone_clock({});
+            programmes_.push_back({frames_, demux.segment_pts().value(), has_oamd, std::move(map)});
+            frames_ += programmes_.back().map.frames;
+        } while (demux.next_segment());
+    } catch (const ooa::io::Failure& e) {
+        throw std::runtime_error(e.message);
+    }
+
+    // A speaker target fixes the output identities. For decoded signals
+    // require the same roles or fourth-presentation slots across splices.
+    void check_order(const ooa_truehd_block& block) {
+        if (options_.config.layout != OOA_TRUEHD_SIGNALS) return;
+        decltype(order_) order;
+        for (unsigned i = 0; i < block.channels; ++i) {
+            if (block.slots) {
+                const auto& s = block.slots[i];
+                order.push_back({s.kind, s.bed_instance, s.bed_role, s.isf_format, s.isf_ring,
+                                 s.isf_number, s.dynamic_ordinal});
+            } else order.push_back({block.speaker_roles[i]});
+        }
+        if (order_.empty()) order_ = std::move(order);
+        else if (order_ != order) throw std::runtime_error("TrueHD signal order differs between programmes");
+    }
+
+    Index::Cost write_programmes(u64 start, u64 count, u64 epoch, std::FILE* out) {
+        auto part = std::prev(std::ranges::upper_bound(programmes_, start, {}, &Programme::first));
+        Index::Cost cost{};
+        while (count) {
+            const auto& map = part->map;
+            if (!map.frames) {
+                ++part;
+                continue;
+            }
+            if (options_.config.layout != OOA_TRUEHD_SIGNALS && !part->has_oamd)
+                throw std::runtime_error("missing_embedded_oamd");
+            // Only the current programme owns checkpoints. Each restart
+            // has independent predictors, object updates and filter tails.
+            if (active_ && active_ != &*part) index_ = open_index(options_);
+            active_ = &*part;
+            cli::PacketSeekSource source(input_, map.extents, map.bytes);
+            Index::Cursor cursor;
+            const auto load = [&](u64 offset, auto bytes) {
+                source.read_at(offset, bytes);
+                cost.bytes_read += bytes.size();
+            };
+            bool first_block = true;
+            const auto emit = [&](const ooa_truehd_block& block, unsigned first, unsigned n) {
+                if (first_block) {
+                    check_order(block);
+                    delay_ = block.delay_samples;
+                    first_block = false;
+                }
+                bytes_.resize(n * block.channels * 4);
+                auto dst = bytes_.begin();
+                for (unsigned i = 0; i < n; ++i) encode_frame(dst, block, first + i);
+                if (std::fwrite(bytes_.data(), 1, bytes_.size(), out) != bytes_.size())
+                    throw std::runtime_error("PCM write failed");
+            };
+            auto at = start - part->first;
+            auto run = std::prev(std::ranges::upper_bound(map.runs, at, {}, &ooa::io::TruehdMap::Run::first));
+            while (count && run != map.runs.end()) {
+                const auto end = std::next(run) == map.runs.end() ? map.frames : std::next(run)->first;
+                const auto n = std::min(count, end - at);
+                const auto coded = run->coded + (at - run->first);
+                if (index_.read_next(cursor, coded, n, epoch, map.bytes, load, emit, [] {}) != n)
+                    throw std::runtime_error("short TrueHD programme");
+                cost.preroll_frames += cursor.last_preroll();
+                peak_checkpoints_ = std::max(peak_checkpoints_, index_.checkpoints());
+                count -= n;
+                start += n;
+                at += n;
+                ++run;
+            }
+            ++part;
+        }
+        return cost;
+    }
 
     void add_silence(u64 frames) {
         if (!frames) return;
@@ -263,10 +388,12 @@ class Track {
 
 public:
     Track(const char* path, const Options& options)
-        : input_(path, std::ios::binary), index_(open_index(options)) {
+        : input_(path, std::ios::binary), options_(options), index_(open_index(options)) {
         if (!input_) throw std::runtime_error("cannot open input");
-        if (options.poses)
-            cli::read_truehd_poses(options.poses, [&](const auto& pose) { index_.add_head_pose(pose); });
+        if (options.all_segments) {
+            map_programmes(path);
+            return;
+        }
         if (options.stream.value_or(0) || options.segment || TruehdContainer::recognizes(input_)) {
             TruehdContainer demux(path, options.stream, options.segment, options.binaural_96k);
             map_packets(demux);
@@ -285,17 +412,30 @@ public:
                   << R"(,"time_base":[)" << time_base_.first << ',' << time_base_.second << ']';
     }
 
+    void report_programmes() const {
+        std::cout << R"(,"time_base":[)" << time_base_.first << ',' << time_base_.second << R"(],"segments":[)";
+        for (const auto& p : programmes_) {
+            if (&p != &programmes_.front()) std::cout << ',';
+            std::cout << R"({"first":)" << p.first << R"(,"frames":)" << p.map.frames
+                      << R"(,"segment_pts":)" << p.pts << '}';
+        }
+        std::cout << ']';
+    }
+
     void report_source() const {
-        std::cout << R"(,"source_sample_rate":)" << source_rate_ << R"(,"source_frames":)" << source_frames_
-                  << R"(,"source_first_sample":)" << source_first_sample_ << R"(,"delay_samples":)" << delay_;
+        std::cout << R"(,"source_sample_rate":)" << source_rate_ << R"(,"source_frames":)" << source_frames_;
+        if (programmes_.empty()) std::cout << R"(,"source_first_sample":)" << source_first_sample_;
+        std::cout << R"(,"delay_samples":)" << delay_;
     }
 
     u64 frames() const { return frames_; }
     const Index& index() const { return index_; }
+    std::size_t checkpoints() const { return programmes_.empty() ? index_.checkpoints() : peak_checkpoints_; }
 
     Index::Cost write(u64 start, u64 count, u64 epoch, std::FILE* out) {
         if (!count || start >= frames_ || count > frames_ - start)
             throw std::out_of_range("range_out_of_bounds");
+        if (!programmes_.empty()) return write_programmes(start, count, epoch, out);
         const auto stride = index_.channels() * 4;
         if (count > static_cast<u64>(INT64_MAX) / stride) throw std::overflow_error("PCM range exceeds byte clock");
         const auto locate = [&](u64 at) {
@@ -343,11 +483,7 @@ public:
                         const auto run_end = run == last ? end : run->coded + (std::next(run)->first - run->first);
                         for (auto i = std::max(position, run->coded); i < std::min(limit, run_end); ++i) {
                             const auto frame = first + (i - position);
-                            for (unsigned ch = 0; ch < block.channels; ++ch) {
-                                auto bits = std::bit_cast<std::uint32_t>(block.planes[ch][frame]);
-                                for (unsigned shift = 0; shift < 32; shift += 8)
-                                    *dst++ = static_cast<std::uint8_t>(bits >> shift);
-                            }
+                            encode_frame(dst, block, frame);
                         }
                         if (run_end > limit) break;
                         ++run;
@@ -409,6 +545,7 @@ int ooa_truehd_seek_main(int argc, char** argv) {
         std::cout << "{\"frames\":" << track.frames() << ",\"channels\":" << track.index().channels()
                   << ",\"sample_rate\":" << track.index().sample_rate();
         if (options.segment) track.report_segment(*options.segment);
+        if (options.all_segments) track.report_programmes();
         if (options.binaural_96k) track.report_source();
 #ifdef OOA_HAVE_LAYOUT_FILE
         if (options.layout_file) {
@@ -418,7 +555,7 @@ int ooa_truehd_seek_main(int argc, char** argv) {
                       << R"(,"channel_order":)" << order;
         }
 #endif
-        std::cout << ",\"ranges\":" << ranges << ",\"checkpoints\":" << track.index().checkpoints()
+        std::cout << ",\"ranges\":" << ranges << ",\"checkpoints\":" << track.checkpoints()
                   << ",\"preroll_frames\":" << total.preroll_frames << ",\"bytes_read\":" << total.bytes_read
                   << ",\"indexing_ms\":" << Millis(ready - begin).count()
                   << ",\"ranges_ms\":" << Millis(Clock::now() - ready).count() << "}\n";

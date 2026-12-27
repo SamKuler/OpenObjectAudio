@@ -12,6 +12,7 @@ from truehd_containers import (access_units, audible, clock, cut, edit_list, fou
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth, minor
 from truehd_fragmented import COVERED_RUNS, covered_movie96, fragment, initialization, retimed, split_fragments
+from truehd_matrix import rate_vector
 from truehd_pcm import encode
 from truehd_render import INSTANT, LAYOUTS, RAMP_64, points, timeline
 from truehd_render_clock import levels, stream
@@ -158,7 +159,7 @@ class ContainerSeekTests(SeekCase):
         self.check(data, [(96, 353)], [(256, 1), (0, 257), (100, 97)], '--segment', '0')
         # Segment-local frame 256 resumes at source frame 400. The first
         # four AUs share one packet, then six laces share a Block position.
-        for _, channels, mode, target in self.references:
+        for first, channels, mode, target in self.references:
             with self.subTest(mode=mode, target=target):
                 if mode == '--target':
                     raw = self.render(second, target)
@@ -170,8 +171,91 @@ class ContainerSeekTests(SeekCase):
                                            mode, target, '--stream', '0', '--segment', '1', '--interval', '80')
                 self.assertEqual((result['segment'], result['segment_pts'], result['time_base']),
                                  (1, 171, [1, 1000]))
+                joined = first[96*stride:] + audible
+                ranges = [(672, 1), (251, 10), (0, 673), (256, 2), (251, 10)]
+                result = self.check_ranges(data, joined, channels, ranges, mode, target, '--segment', 'all',
+                                           '--interval', '40', '--max-checkpoints', '2')
+                self.assertEqual(result['segments'], [dict(first=0, frames=257, segment_pts=123),
+                                                      dict(first=257, frames=416, segment_pts=171)])
+                self.assertLessEqual(result['checkpoints'], 2)
         self.invoke(data, '0 1\n415 2', '--target', '5.1', '--segment', '1', reject=True)
         self.invoke(data, '0 1', '--target', '5.1', '--segment', '2', reject=True)
+
+    def test_joined_96k_clock_and_empty_programme(self):
+        # The output clock restarts before each decimation. The first
+        # programme has 303 source samples, the last has 319.
+        def programme(values, swap, offset, pad):
+            positions = ('R', 'L') if swap else ('L', 'R')
+            extra = evolution(points(*positions, lfe=True, snap=True), offset)
+            return [fourth(THREE, 0, rate=1, values=values, steps=(14,)*3, extra=extra),
+                    minor(1, values, size=80), minor(2, values, size=80), minor(3, values, size=80, pad=pad)]
+
+        first = programme((32, 96, -64), False, 7, 17)
+        last = programme((-48, -16, 80), True, 9, 1)
+        middle = [fourth(THREE, 0, rate=1)] + [minor(i, (1, 2, 3), size=80) for i in range(1, 6)]
+        track = mkv_audio(b'A_TRUEHD', channels=8, rate=96000, codec_delay_ns=31_250)
+        # Three samples of track delay, six fully trimmed AUs, then a
+        # seven-sample leading cut. Split the final restart across laces.
+        data = matroska_tracks([track], [(1, 0, first, 0, 'ebml', None),
+            (1, 40, b''.join(middle), 5_000_000),
+            (1, 90, [last[0][:9], last[0][9:], *last[1:]], -72_917, 'xiph', None)])
+        for name, factor in [('pcm', 1), ('metadata-48k', 2)]:
+            flags = ('--evolution-clock', name)
+            a = struct.pack('<6f', 96/512, -64/512, 0, 32/512, 0, 0)
+            b = struct.pack('<6f', 80/512, -16/512, 0, -48/512, 0, 0)
+            room = bytes(24 * (7*factor-3)) + a * (303-7*factor)
+            room += bytes(24 * (9*factor-7)) + b * (319-9*factor)
+            for target in (['5.1', 'binaural'] if self.binaural else ['5.1']):
+                with self.subTest(target=target, clock=name):
+                    options = flags
+                    channels, boundary, total, pcm = 6, 300, 612, room
+                    if target == 'binaural':
+                        options += ('--binaural-96k',)
+                        channels, boundary, total = 2, 150, 306
+                        pcm = self.render(b''.join(first), target, *options)[2*8:]
+                        pcm += self.render(b''.join(last), target, *options)[4*8:]
+                    cuts = [(boundary, 21), (boundary-1, 17), (total-1, 1), (0, total), (boundary-1, 17)]
+                    result = self.check_ranges(data, pcm, channels, cuts, '--segment', 'all',
+                                               '--target', target, *options)
+                    self.assertEqual([s['frames'] for s in result['segments']], [boundary, 0, total-boundary])
+                    if target == 'binaural':
+                        self.assertEqual((result['source_frames'], result['sample_rate']), (1102, 48000))
+
+    def test_joined_programme_scope(self):
+        # A distant request needs only the selected programme's object
+        # renderer. The preceding programme has source signals but no OAMD.
+        earlier = fourth(THREE, 0) + b''.join(minor(i, (1, 2, 3)) for i in range(1, 120))
+        final = fourth(THREE, 0, values=(32, 96, -64), steps=(14,)*3,
+                       extra=evolution(points('L', 'R', lfe=True, snap=True), 0))
+        data = matroska((0, earlier, 0), (170, final, 0))
+        flags = ('--target', '5.1', '--segment', 'all')
+        raw, stats = self.invoke(data, '4800 1', *flags)
+        self.assertEqual(raw, struct.pack('<6f', 96/512, -64/512, 0, 32/512, 0, 0))
+        self.assertEqual(stats['bytes_read'], len(final))
+        self.invoke(data, '4800 1\n0 1', *flags, reject=True)
+        self.invoke(data, '4800 41', *flags, reject=True)
+        self.invoke(data, '0 1', *flags, '--segment', '1', reject=True)
+        self.invoke(mp4(([final], 48000, None, 40)), '0 1', *flags, reject=True)
+        # Equal width, different slot zero: LFE vs the first dynamic signal.
+        changed = matroska((0, final, 0), (40, fourth('1f9e2800', 0), 0))
+        raw, _ = self.invoke(changed, '40 1', '--segment', 'all', '--presentation', '3')
+        self.assertEqual(raw, struct.pack('<3f', 1/2**23, 2/2**23, 3/2**23))
+        self.invoke(changed, '39 2', '--segment', 'all', '--presentation', '3', reject=True)
+
+    def test_joined_compatibility_clocks(self):
+        # The last minor AU has just one valid sample. The predictor
+        # starts over at the next programme on both rate families.
+        for code, hz in [(0, 48000), (8, 44100)]:
+            for shift in range(3):
+                rate, length = hz << shift, 40 << shift
+                with self.subTest(rate=rate):
+                    raw, rows = rate_vector(code + shift, length)
+                    track = mkv_audio(b'A_TRUEHD', channels=6, rate=rate)
+                    data = matroska_tracks([track], [(1, 0, raw, 0), (1, 42, raw, 0)])
+                    pcm = b''.join(struct.pack('<6f', *(v / 2**23 for v in row)) for row in rows)
+                    cuts = [(length, 2), (0, 2 * len(rows)), (length, 2)]
+                    result = self.check_ranges(data, pcm * 2, 6, cuts, '--presentation', '1', '--segment', 'all')
+                    self.assertEqual(result['sample_rate'], rate)
 
     def test_fragment_media_timebase(self):
         # Media ticks run at 10 kHz. The two output splices revisit the

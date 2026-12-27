@@ -285,6 +285,20 @@ std::optional<std::int64_t> TruehdContainer::segment_pts() const {
     return state_->segment ? state_->segment->pts : std::nullopt;
 }
 
+bool TruehdContainer::next_segment() {
+    auto& s = *state_;
+    if (!s.segment || !s.ended || s.next_packet == s.track.packets.size()) return false;
+    // check_block_clock verified the next restart before stopping. Discard
+    // the old encoder padding but keep the track position for CodecDelay.
+    s.pending.clear();
+    s.source_packet = s.next_packet;
+    s.source_begin = 0;
+    s.anchor_pts = INT64_MIN;
+    s.segment.emplace(0);
+    s.ended = false;
+    return true;
+}
+
 std::span<const std::uint8_t> TruehdContainer::next(const PacketSink& sink) {
     auto& s = *state_;
     s.units.erase(s.units.begin(), s.units.end() - static_cast<std::ptrdiff_t>(s.carried));

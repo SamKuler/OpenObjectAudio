@@ -111,11 +111,12 @@ namespace truehd_map {
 // A terminator is valid only at a verified residual block boundary. Decode
 // the last restart interval as source signals, without a renderer or filters.
 inline uint32_t tail_frames(cli::PacketSeekSource& packets, uint64_t first, uint64_t end,
-                            uint32_t rate, const ooa_api_v1& api) {
+                            uint32_t rate, uint32_t presentation, const ooa_api_v1& api) {
     ooa_truehd_config config{};
     config.struct_size = sizeof(config);
-    config.presentation = OOA_TRUEHD_FOURTH;
-    if (rate == 96000) config.required_flags = OOA_TRUEHD_FOURTH_96K;
+    config.presentation = presentation;
+    if (rate != 48000)
+        config.required_flags = presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K : OOA_TRUEHD_NATIVE_RATES;
     ooa_truehd_reader* reader{};
     const auto status = api.truehd_create(&config, &reader);
     if (status != OOA_OK) fail(status, "truehd_create", "cannot inspect TrueHD final interval");
@@ -175,13 +176,11 @@ inline void take(TruehdMap& map, TruehdContainer& demux, uint64_t from, uint64_t
     }
 }
 
-} // namespace truehd_map
-
-inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t stream, const ooa_api_v1& api,
-                                  bool allow_96k) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) fail(OOA_IO_ERROR, "open_input", "cannot open TrueHD input");
+// The caller can reuse a Matroska packet directory across independent programmes.
+inline TruehdMap scan(std::ifstream& input, TruehdContainer* demux, const ooa_api_v1& api,
+                      bool allow_96k, uint32_t presentation, bool* has_oamd = nullptr) {
     TruehdMap map;
+    if (demux) map.stream = demux->stream_index();
     TruehdProbe probe;
     uint64_t restart{};
     const auto append = [&](std::span<const uint8_t> bytes) {
@@ -196,11 +195,19 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
             if (result.unit.major) {
                 restart = result.byte_offset;
                 const auto& format = probe.presentations();
-                if (!format.masks[3]) fail(OOA_NOT_FOUND, "truehd_probe", "missing_fourth_presentation", restart);
-                if (!TruehdMap::supports(format.sample_rate, format.samples_per_unit, allow_96k))
+                if (presentation == OOA_TRUEHD_FOURTH && !format.masks[3])
+                    fail(OOA_NOT_FOUND, "truehd_probe", "missing_fourth_presentation", restart);
+                if (presentation == OOA_TRUEHD_FOURTH &&
+                    !TruehdMap::supports(format.sample_rate, format.samples_per_unit, allow_96k))
                     fail(OOA_UNSUPPORTED, "truehd_probe", allow_96k ? "requires_48_or_96khz" : "requires_48khz", restart);
                 map.rate = format.sample_rate;
                 map.au_frames = format.samples_per_unit;
+            }
+            // A partial render can stop before finish() would diagnose a
+            // programme with no OAMD. Check the first binding at scan time.
+            if (has_oamd && !*has_oamd && !result.unit.extra_data.empty()) {
+                OamdDecoder decoder;
+                *has_oamd = read_truehd_metadata(probe.presentations(), result.unit, decoder).oamd.has_value();
             }
             if (map.coded_frames > uint64_t{INT64_MAX} - map.au_frames)
                 fail(OOA_CORRUPT, "truehd_probe", "TrueHD sample clock overflow", result.byte_offset);
@@ -208,18 +215,6 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
             bytes = bytes.subspan(result.consumed_bytes);
         }
     };
-
-    std::optional<TruehdContainer> demux;
-    // Match directory selection even when a long MP4 prefix precedes ftyp.
-    if (cli::TruehdRawInput::recognizes(input)) {
-        if (stream != OOA_IO_AUTO_STREAM && stream != 0)
-            fail(OOA_NOT_FOUND, "select_stream", "raw TrueHD has only stream 0");
-        input.clear();
-        if (!input.seekg(0)) fail(OOA_IO_ERROR, "read", "cannot rewind TrueHD input");
-    } else {
-        demux.emplace(path, stream == OOA_IO_AUTO_STREAM ? std::nullopt : std::optional<unsigned>(stream));
-        map.stream = demux->stream_index();
-    }
 
     cli::PacketSeekSource packets(input);
     uint64_t mapped{};
@@ -242,7 +237,7 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
     const auto end = probe.finish();
     if (end.status != TruehdStatus::end)
         fail(OOA_TRUNCATED, "truehd_probe", std::string(end.error), end.byte_offset);
-    const auto last = truehd_map::tail_frames(packets, restart, map.bytes, map.rate, api);
+    const auto last = tail_frames(packets, restart, map.bytes, map.rate, presentation, api);
     map.coded_frames -= map.au_frames - last;
     map.extents = packets.extents();
     if (demux) {
@@ -259,6 +254,26 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
         map.runs.push_back({0, 0});
     }
     return map;
+}
+
+} // namespace truehd_map
+
+inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t stream, const ooa_api_v1& api,
+                                  bool allow_96k) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) fail(OOA_IO_ERROR, "open_input", "cannot open TrueHD input");
+    std::optional<TruehdContainer> demux;
+    // Match directory selection even when a long MP4 prefix precedes ftyp.
+    if (cli::TruehdRawInput::recognizes(input)) {
+        if (stream != OOA_IO_AUTO_STREAM && stream != 0)
+            fail(OOA_NOT_FOUND, "select_stream", "raw TrueHD has only stream 0");
+        input.clear();
+        if (!input.seekg(0)) fail(OOA_IO_ERROR, "read", "cannot rewind TrueHD input");
+    } else {
+        demux.emplace(path, stream == OOA_IO_AUTO_STREAM ? std::nullopt : std::optional<unsigned>(stream));
+    }
+
+    return truehd_map::scan(input, demux ? &*demux : nullptr, api, allow_96k, OOA_TRUEHD_FOURTH);
 }
 
 } // namespace ooa::io

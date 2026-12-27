@@ -13,6 +13,8 @@ class TruehdContainer : private cli::TimedAudioInput {
     ~TruehdContainer();
     // For an explicitly selected Matroska segment, available after the first next().
     std::optional<std::int64_t> segment_pts() const;
+    // Continue from a verified Matroska programme boundary after next() returned EOF.
+    bool next_segment();
 
     using TimedAudioInput::stream_index;
     using TimedAudioInput::matroska;
