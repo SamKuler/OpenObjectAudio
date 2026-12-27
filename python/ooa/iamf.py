@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""IAMF decoding and OAR rendering through libooa's C interface (ABI 1.3, 1.5 and 1.119).
+"""IAMF decoding and OAR rendering through libooa's C interface (ABI 1.3 and later).
 
 IamfReader takes raw IAMF bytes (descriptor OBUs, then temporal units) and
 delivers IamfFrame objects. An IamfFrame holds one native frame reference,
@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import ctypes as C
 from dataclasses import dataclass
-from typing import Iterable, Iterator, Optional, Tuple
+from typing import Iterable, Iterator, Optional, Sequence, Tuple
 
 from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64,
-               IAMF_HEADPHONE_LAYERS, CapabilityError, ClosedError, DiagnosticStruct, Error, SpeakerStruct, Speaker,
+               IAMF_HEADPHONE_LAYERS, OAR_EXTERNAL_FILTERS, CapabilityError, ClosedError, DiagnosticStruct,
+               Error, SpeakerStruct, Speaker,
                signed, sized, speaker, unsigned)
 from .render import RenderedBlock, add_head_pose, render_call
 from .scene import NativeFrame, SceneFrame
@@ -70,7 +71,8 @@ class SubblockView(C.Structure):
 
 class OarConfig(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("target", U32), ("position_unit_samples", U32),
-                ("binaural_filters", C.c_char_p)]
+                ("binaural_filters", C.c_char_p), ("binaural_left_acn", C.POINTER(C.c_float)),
+                ("binaural_right_acn", C.POINTER(C.c_float)), ("binaural_values_per_ear", U32)]
 
 
 class OarInfo(C.Structure):
@@ -438,25 +440,42 @@ class OarRenderer:
     process() returns the whole block and its codec_valid range. drain()
     returns the pending filter tail once, then None. With target binaural,
     binaural_filters names the filter set (Library.binaural_filters())
-    to use in place of each element's own.
+    to use in place of each element's own. Alternatively, external_filters
+    takes (left, right), each a flat sequence of 16 ACN/SN3D responses
+    at 48 kHz with 16 to 2048 taps each (ABI 1.131). The renderer owns
+    a copy across reset. Direct headphone feeds bypass these responses.
     """
 
     def __init__(self, library, frame: IamfFrame, target: str, *, position_unit_samples: int = 0,
-                 binaural_filters: Optional[str] = None):
-        handle = frame.handle(library)
+                 binaural_filters: Optional[str] = None,
+                 external_filters: Optional[Tuple[Sequence[float], Sequence[float]]] = None):
         library.require("oar_render")
         self.library = library
         self._handle = P()
         config = sized(OarConfig)
         config.target = _target_id(library, target)
         config.position_unit_samples = unsigned("position_unit_samples", position_unit_samples, 32)
-        if binaural_filters is not None:
+        if external_filters is not None:
+            if target != "binaural" or binaural_filters is not None:
+                raise ValueError("external_filters requires binaural output without a named filter set")
+            if not library.can_render_oar_external_filters():
+                raise CapabilityError("oar_external_filters", recognized=library.abi >= (1, 131))
+            left, right = external_filters
+            count = len(left)
+            if len(right) != count or count % 16 or not 16 <= count // 16 <= 2048:
+                raise ValueError("each ear requires 16 responses of the same length, 16 to 2048 taps")
+            ear = C.c_float * count
+            config.required_flags = OAR_EXTERNAL_FILTERS
+            config.binaural_left_acn = ear(*left)
+            config.binaural_right_acn = ear(*right)
+            config.binaural_values_per_ear = count
+        elif binaural_filters is not None:
             from .render import filter_set
             if target != "binaural":
                 raise ValueError("binaural_filters needs target binaural")
             config.binaural_filters = filter_set(library.binaural_filters(), binaural_filters).name.encode()
         d = sized(DiagnosticStruct)
-        status = _call(library, "oar_create", C.addressof(config), handle, C.byref(self._handle),
+        status = _call(library, "oar_create", C.addressof(config), frame.handle(library), C.byref(self._handle),
                        C.addressof(d))
         if status != OK:
             raise Error("oar_create", status, diagnostic_dict(d))

@@ -2,6 +2,7 @@
 #include <ooa/ooa.h>
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -458,6 +459,50 @@ static void check_trim_source(frame_list raw, frame_list masked) {
     }
 }
 
+#if OOA_ABI_MINOR >= 131
+static void test_external_filters(frame_list list) {
+    enum { taps = 31, values = 16 * taps, tail = taps - 1, stride = units * block + tail };
+    float left[values] = {1}, right[values] = {-0.5f};
+    left[tail] = 0.25f;
+    right[tail] = -0.125f;
+    ooa_oar_config config = {.struct_size = sizeof(config), .required_flags = OOA_OAR_EXTERNAL_FILTERS,
+                             .target = OOA_BINAURAL, .binaural_left_acn = left, .binaural_right_acn = right,
+                             .binaural_values_per_ear = values};
+    ooa_renderer* r = NULL;
+    if (api.abi_minor < 131) {
+        CHECK(api.oar_create(&config, list.frames[0], &r, NULL) == OOA_UNSUPPORTED && !r);
+        return;
+    }
+    config.struct_size = offsetof(ooa_oar_config, binaural_values_per_ear);
+    CHECK(api.oar_create(&config, list.frames[0], &r, NULL) == OOA_ABI_MISMATCH && !r);
+    config.struct_size = sizeof(config);
+    config.binaural_filters = "oar-direct";
+    CHECK(api.oar_create(&config, list.frames[0], &r, NULL) == OOA_INVALID_ARGUMENT && !r);
+    config.binaural_filters = NULL;
+    config.required_flags = 0;
+    CHECK(api.oar_create(&config, list.frames[0], &r, NULL) == OOA_INVALID_ARGUMENT && !r);
+    config.required_flags = OOA_OAR_EXTERNAL_FILTERS;
+    config.binaural_values_per_ear = values - 1;
+    CHECK(api.oar_create(&config, list.frames[0], &r, NULL) == OOA_INVALID_ARGUMENT && !r);
+    config.binaural_values_per_ear = values;
+    CHECK(api.oar_create(&config, list.frames[0], &r, NULL) == OOA_OK);
+    memset(left, 0, sizeof(left));
+    memset(right, 0, sizeof(right));
+    ooa_oar_info info = INIT(ooa_oar_info);
+    CHECK(api.oar_info(r, &info) == OOA_OK && info.channel_count == 2 && info.tail_samples == tail);
+    float pcm[2 * stride] = {0}, replay[2 * stride] = {0};
+    CHECK(list.count == units);
+    read_binaural(r, list, tail, pcm, 0);
+    CHECK(energy(pcm, units * block) > 1e-4 && energy(pcm + units * block, tail) > 1e-8);
+    for (unsigned i = 0; i < stride; ++i)
+        CHECK(fabsf(pcm[stride + i] + 0.5f * pcm[i]) < 1e-6f);
+    CHECK(api.renderer_reset(r, frame_info(list.frames[0]).epoch) == OOA_OK);
+    read_binaural(r, list, tail, replay, 1);
+    for (unsigned i = 0; i < 2 * stride; ++i) CHECK(fabsf(replay[i] - pcm[i]) < 1e-7f);
+    api.renderer_destroy(r);
+}
+#endif
+
 static void test_binaural(frame_list list, frame_list masked) {
     /* Force a valid target's unsupported update cadence and keep the diagnostic
        through later renderer calls, after the failing call's native object died. */
@@ -700,6 +745,9 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 119
     test_extended_targets(whole, 0, masked.frames[0]);
     test_extended_targets(bed, 1, whole.frames[0]);
+#endif
+#if OOA_ABI_MINOR >= 131
+    test_external_filters(whole);
 #endif
     test_binaural(whole, masked);
     test_seek(seek);

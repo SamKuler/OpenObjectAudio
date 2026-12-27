@@ -140,6 +140,8 @@ int main(void) {
         supports(&api, OOA_CAP_ADM_READ, OOA_ADM_OBJECT_CONTROLS) ? "true" : "false");
     printf(",\"iamf_headphone_layers\":%s", api.abi_minor >= 130 &&
         supports(&api, OOA_CAP_IAMF_DECODE, OOA_IAMF_HEADPHONE_LAYERS) ? "true" : "false");
+    printf(",\"oar_external_filters\":%s", api.abi_minor >= 131 &&
+        supports(&api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTERNAL_FILTERS) ? "true" : "false");
     printf(",\"oar_extended_targets\":%s", api.abi_minor >= 119 &&
         supports(&api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS) ? "true" : "false");
     printf(",\"mpegh_fd_downmix_eq\":%s", api.abi_minor >= 120 &&

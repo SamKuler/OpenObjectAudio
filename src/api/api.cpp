@@ -30,7 +30,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !(q.feature == OOA_CAP_JOC &&
           (q.required_flags == OOA_JOC_PHASE_RATES || q.required_flags == OOA_JOC_PHASE_HALF_RATES)) &&
         !(q.feature == OOA_CAP_IAMF_DECODE && q.required_flags == OOA_IAMF_HEADPHONE_LAYERS) &&
-        !(q.feature == OOA_CAP_OAR_RENDER && q.required_flags == OOA_OAR_EXTENDED_TARGETS) &&
+        !(q.feature == OOA_CAP_OAR_RENDER &&
+          (q.required_flags == OOA_OAR_EXTENDED_TARGETS || q.required_flags == OOA_OAR_EXTERNAL_FILTERS)) &&
         !(q.feature == OOA_CAP_ADM_READ &&
           (q.required_flags == OOA_ADM_XML_GZIP || q.required_flags == OOA_ADM_OBJECT_CONTROLS)) &&
         !(q.feature == OOA_CAP_AC4_OAMD &&

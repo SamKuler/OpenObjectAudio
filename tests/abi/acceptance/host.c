@@ -355,6 +355,10 @@ static void capabilities(const ooa_api_v1* api) {
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
 #endif
+#if OOA_ABI_MINOR >= 131
+    const char* oar_filters = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTERNAL_FILTERS,
+                                         131, supported[OOA_CAP_OAR_RENDER]);
+#endif
 #if OOA_ABI_MINOR >= 130
     const char* iamf_layers = flag_query(api, OOA_CAP_IAMF_DECODE, OOA_IAMF_HEADPHONE_LAYERS,
                                           130, supported[OOA_CAP_IAMF_DECODE]);
@@ -458,6 +462,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 131
+    printf(",\"oar_external_filters\":%s", oar_filters);
 #endif
 #if OOA_ABI_MINOR >= 130
     printf(",\"iamf_headphone_layers\":%s", iamf_layers);

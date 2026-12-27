@@ -219,6 +219,8 @@ class WrapperTests(unittest.TestCase):
         if abi >= (1, 125):
             self.assertIs(report["ac4_oamd_layout_trim"], features["ac4_oamd"])
             self.assertIs(report["mpegh_fd_oam_preroll"], features["mpegh_fd_objects"])
+        if abi >= (1, 131):
+            self.assertIs(report["oar_external_filters"], features["oar_render"])
         if abi >= (1, 130):
             self.assertIs(report["iamf_headphone_layers"], features["iamf_decode"])
             self.assertIs(report["ac4_oamd_balance"], features["ac4_oamd"])
@@ -265,6 +267,10 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 131):
+                for field in ("oar_external_filters",):
+                    self.assertIs(reported.pop(field, False), False)
+                    self.assertIs(report.pop(field, False), False)
             if abi < (1, 130):
                 for field in ("iamf_headphone_layers", "ac4_oamd_balance", "mpegh_fd_mae_downmix_matrix"):
                     self.assertIs(reported.pop(field, False), False)
@@ -378,6 +384,8 @@ class WrapperTests(unittest.TestCase):
                     fields += ("mpegh_fd_bed_groups", "mpegh_fd_object_bed_groups", "ac4_oamd_screen_trim")
                 if abi >= (1, 130):
                     fields += ("iamf_headphone_layers", "ac4_oamd_balance", "mpegh_fd_mae_downmix_matrix")
+                if abi >= (1, 131):
+                    fields += ("oar_external_filters",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):

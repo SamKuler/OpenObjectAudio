@@ -1228,6 +1228,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE)},
                      {"iamf_headphone_layers", api.abi_minor >= 130 &&
                          supports(api, OOA_CAP_IAMF_DECODE, OOA_IAMF_HEADPHONE_LAYERS)},
+                     {"oar_external_filters", api.abi_minor >= 131 &&
+                         supports(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTERNAL_FILTERS)},
                      {"oar_extended_targets", api.abi_minor >= 119 &&
                          supports(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS)},
                      {"mpegh_fd_downmix_eq", api.abi_minor >= 120 &&

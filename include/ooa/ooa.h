@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 130u
+#define OOA_ABI_MINOR 131u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1241,6 +1241,9 @@ typedef struct {
    flags. Channels follow OAR output order, including the low-frequency
    planes. These target IDs are specific to ooa_oar_config. */
 #define OOA_OAR_EXTENDED_TARGETS 1u
+/* ABI 1.131. Query OOA_CAP_OAR_RENDER with this flag alone. Pass it
+   to oar_create with OOA_BINAURAL and the two ACN arrays below. */
+#define OOA_OAR_EXTERNAL_FILTERS 2u
 enum {
     OOA_OAR_MONO = 256, OOA_OAR_3_1_2, OOA_OAR_7_1_2, OOA_OAR_7_1_5_4,
     OOA_OAR_10_2_9_3, OOA_OAR_SYSTEM_E, OOA_OAR_SYSTEM_F, OOA_OAR_SYSTEM_G
@@ -1256,6 +1259,12 @@ enum {
 typedef struct {
     uint32_t struct_size, required_flags, target, position_unit_samples;
     const char* binaural_filters;
+    /* OOA_OAR_EXTERNAL_FILTERS. Leave binaural_filters NULL. Each ear
+       supplies 16 consecutive ACN/SN3D impulse responses at 48 kHz.
+       Count all float values in one ear (16 times 16..2048 taps).
+       oar_create copies both arrays. Order 4 is unsupported. */
+    const float *binaural_left_acn, *binaural_right_acn;
+    uint32_t binaural_values_per_ear;
 } ooa_oar_config;
 typedef struct {
     OOA_OUT_HEADER;

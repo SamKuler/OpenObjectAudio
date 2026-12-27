@@ -469,7 +469,8 @@ OOA_LAYOUT(ooa_iamf_subblock_view,
     OOA_FIELD_END(count), OOA_FIELD_END(values), OOA_FIELD_END(control_samples))
 OOA_LAYOUT(ooa_oar_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(target),
-    OOA_FIELD_END(position_unit_samples), OOA_FIELD_END(binaural_filters))
+    OOA_FIELD_END(position_unit_samples), OOA_FIELD_END(binaural_filters),
+    OOA_FIELD_END(binaural_left_acn), OOA_FIELD_END(binaural_right_acn), OOA_FIELD_END(binaural_values_per_ear))
 OOA_LAYOUT(ooa_binaural_filters_view,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size), OOA_FIELD_END(name),
     OOA_FIELD_END(description), OOA_FIELD_END(source), OOA_FIELD_END(sha256), OOA_FIELD_END(sample_rate),

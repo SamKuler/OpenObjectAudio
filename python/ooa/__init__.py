@@ -122,6 +122,7 @@ TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
 JOC_PHASE_HALF_RATES = 2
 IAMF_HEADPHONE_LAYERS = 1
+OAR_EXTERNAL_FILTERS = 2
 OAR_EXTENDED_TARGETS = 1  # OOA_CAP_OAR_RENDER query only.
 ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
@@ -670,6 +671,11 @@ class Library:
         """Select scalable layers per element for headphone playback (ABI 1.130)."""
         return self.abi >= (1, 130) and bool(self._capability(
             FEATURES.index("iamf_decode"), required_flags=IAMF_HEADPHONE_LAYERS).supported)
+
+    def can_render_oar_external_filters(self) -> bool:
+        """Use host-supplied ACN/SN3D ear filters with OarRenderer (ABI 1.131)."""
+        return self.abi >= (1, 131) and bool(self._capability(
+            FEATURES.index("oar_render"), required_flags=OAR_EXTERNAL_FILTERS).supported)
 
     def can_render_oar_extended_targets(self) -> bool:
         """Whether OarRenderer accepts the additional IAMF loudspeaker targets of ABI 1.119."""
@@ -1238,6 +1244,7 @@ class Library:
                 "unrecognized_features": unrecognized,
                 "joc_phase_rates": joc_rates,
                 "iamf_headphone_layers": self.can_decode_iamf_headphone_layers(),
+                "oar_external_filters": self.can_render_oar_external_filters(),
                 "oar_extended_targets": self.can_render_oar_extended_targets(),
                 "adm_serial_read": self.can_read_adm_serial(),
                 "adm_sxml": self.can_read_adm_sxml(),

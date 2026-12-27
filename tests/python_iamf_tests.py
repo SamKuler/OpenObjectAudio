@@ -343,6 +343,35 @@ class IamfTests(unittest.TestCase):
             renderer.add_head_pose(0, (1, 0, 0, 0))
         self.assertEqual(refused.exception.status_name, "unsupported")
 
+    def test_external_filters(self):
+        frame = self.decode(full.read_bytes())[0]
+        left = [0.0] * (16 * 37)
+        right = [0.0] * len(left)
+        left[0], right[0] = 1.0, -0.25
+
+        def create(filters, **options):
+            return ooa.iamf.OarRenderer(self.library, frame, "binaural", external_filters=filters, **options)
+
+        if self.library.abi < (1, 131):
+            with self.assertRaises(ooa.CapabilityError):
+                create((left, right))
+            return
+        with self.assertRaises(ValueError):
+            create((left, right[:-1]))
+        with self.assertRaises(ValueError):
+            create((left, right), binaural_filters="oar-direct")
+        with self.assertRaises(ooa.Error) as error:
+            create((left, [float("nan"), *right[1:]]))
+        self.assertEqual(error.exception.status_name, "invalid_argument")
+        with create((left, right)) as renderer:
+            left[0] = right[0] = 0.0
+            self.assertEqual(renderer.tail_samples, 36)
+            l, r = renderer.process(frame).planes
+            self.assertGreater(max(map(abs, l)), 1e-4)
+            self.assertLess(max(abs(a * 0.25 + b) for a, b in zip(l, r)), 1e-6)
+            renderer.reset(frame.info().epoch)
+            self.assertEqual(renderer.process(frame).planes, (l, r))
+
     def test_refused_block_and_renderer_recovery(self):
         frames = self.decode(seek.read_bytes(), start_sample=-block - 12, epoch=4)
         self.assertEqual([f.info().start_sample for f in frames], [-block - 12, -12])

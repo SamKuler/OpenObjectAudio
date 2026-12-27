@@ -387,15 +387,28 @@ ooa_status OOA_CALL oar_create(const ooa_oar_config* config, const ooa_frame* fr
         auto status = input(config, c, OOA_END_FIELD(ooa_oar_config, target));
         if (status != OOA_OK) return status;
         const auto target = oar_target(c.target);
-        if (c.required_flags || !target) return OOA_UNSUPPORTED;
+        if (!target || (c.required_flags && c.required_flags != OOA_OAR_EXTERNAL_FILTERS)) return OOA_UNSUPPORTED;
+        const bool external = c.required_flags == OOA_OAR_EXTERNAL_FILTERS;
+        if (external) {
+            if (c.struct_size < OOA_END_FIELD(ooa_oar_config, binaural_values_per_ear)) return OOA_ABI_MISMATCH;
+            if (!c.binaural_left_acn || !c.binaural_right_acn || c.binaural_filters) return OOA_INVALID_ARGUMENT;
+        } else if (c.binaural_left_acn || c.binaural_right_acn || c.binaural_values_per_ear ||
+                   (c.binaural_filters && !*c.binaural_filters)) {
+            return OOA_INVALID_ARGUMENT;
+        }
         auto r = std::make_unique<ooa_renderer>();
         r->profile = OOA_IAMF_PROFILE;
         r->epoch = frame->info.epoch;
         r->iamf_elements = frame->iamf_elements;
         OarDiagnostic native;
-        if (c.binaural_filters && !*c.binaural_filters) return OOA_INVALID_ARGUMENT;
-        r->oar = OarRenderer::create({*target, frame->info.sample_rate, frame->info.sample_count, c.position_unit_samples},
-                                     *r->iamf_elements, native, c.binaural_filters ? c.binaural_filters : "");
+        const OarRendererConfig setup{*target, frame->info.sample_rate, frame->info.sample_count, c.position_unit_samples};
+        if (external) {
+            r->oar = OarRenderer::create(setup, *r->iamf_elements, native,
+                                         {c.binaural_left_acn, c.binaural_values_per_ear},
+                                         {c.binaural_right_acn, c.binaural_values_per_ear});
+        } else {
+            r->oar = OarRenderer::create(setup, *r->iamf_elements, native, c.binaural_filters ? c.binaural_filters : "");
+        }
         if (!r->oar) {
             d = oar_diagnostic(native, r->epoch, "OAR rejected renderer setup");
             return d.status;
