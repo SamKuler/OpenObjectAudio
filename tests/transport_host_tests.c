@@ -912,6 +912,28 @@ static void receive_uhd(const uint8_t* wire, int fefe, const uint8_t* next, uint
     api.destroy_receiver(receiver);
 }
 
+static void uhd_associated_alignment(const uint8_t* wire, int fefe) {
+    /* The 11-byte FTOC spans fragments of 4, 4 and 3 bytes. Pc and
+       MBControl then require eight lanes. Byte 132 is only pair-aligned.
+       Test both arrival orders with the last decisive byte held back. */
+    uint8_t capture[uhd_au_bytes];
+    ooa_transport_receiver* h;
+    ooa_transport_access_unit out;
+    CHECK(api.create_dts_receiver(&h) == OOA_TRANSPORT_OK);
+    for (unsigned late = 0; late <= 1; ++late) {
+        memcpy(capture, wire, sizeof(capture));
+        const unsigned pa = (late ? 3 * uhd_period : 0) + 132;
+        const unsigned end = late ? pa + 1 : 2 * uhd_period + (fefe ? 24 : 12);
+        memcpy(capture + pa, wire, 24);
+        capture[pa + 5] |= 0x20;
+        CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+        CHECK(api.receive_dts(h, capture, end - 1, &out) == OOA_TRANSPORT_NEED_INPUT);
+        CHECK(api.receive_dts(h, capture + end - 1, 1, &out) == OOA_TRANSPORT_REJECTED);
+        CHECK(out.consumed_bytes == 1 && !out.byte_offset && out.error && !out.bytes);
+    }
+    api.destroy_receiver(h);
+}
+
 static void sync_uhd(const uint8_t* wire) {
     ooa_transport_receiver* h;
     ooa_transport_sync_unit out;
@@ -1062,6 +1084,7 @@ static void uhd(int fefe) {
         memcpy(wire + uhd_au_bytes + i * uhd_period, result.bursts[i].bytes, uhd_period);
     }
     receive_uhd(wire, fefe, next, sizeof(next));
+    uhd_associated_alignment(wire, fefe);
     sync_uhd(wire);
     timed_gaps(wire);
     CHECK(api.finish(handle, &old) == OOA_TRANSPORT_OK && !old.burst_count);

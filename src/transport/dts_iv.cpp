@@ -140,6 +140,8 @@ bool DtsIvHeader::invalid_spacing(Bytes wire, bool allow_associated) {
         // zero subframes between bursts and before the next primary Pa.
         if (!allow_associated || checked_ % pair_bytes || checked_ < next_pa_ ||
             checked_ + detail::iec61937_overhead >= period_bytes) return true;
+        // Even a partial preamble must begin on a carrier frame.
+        stereo_only |= (checked_ % 16) != 0;
         const auto preamble = wire.subspan(checked_);
         if (preamble.size() < 8) {
             // Pa/Pb alone could belong to another service. Pc is
@@ -156,7 +158,6 @@ bool DtsIvHeader::invalid_spacing(Bytes wire, bool allow_associated) {
             const auto prefix = associated_header(other, preamble);
             if (prefix != Prefix::ready) return prefix == Prefix::invalid;
         }
-        stereo_only |= (checked_ % 16) != 0;
         next_pa_ = next;
         payload_end_ = checked_ + 8 + other.used_bytes();
         checked_ = payload_end_;
@@ -359,6 +360,9 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     }
     if (header.invalid_spacing(wire, mode_ == Mode::receive)) return {"nonzero DTS-UHD padding"};
     unpack(header, wire, chunked ? 12 : 1, pd);
+    // Either the associated Pa or the FTOC can arrive first. Carry
+    // alignment across fragments, but start each AU with its own prefix.
+    stereo_only_ = header.stereo_only || (pending() && stereo_only_);
     // Pc and MaxBursts fix the bytes per AU. A complete FTOC fixes
     // its duration, even if most of the audio has yet to arrive.
     unsigned lanes{};
@@ -367,6 +371,7 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
         if (words == duration * 2) lanes = 2;
         else if (words == duration * 8) lanes = 8;
         else return "DTS-UHD carrier duration mismatch";
+        if (lanes == 8 && stereo_only_) return "misaligned associated DTS burst";
         if (carrier_rate && channels != lanes) return "DTS-UHD carrier changed";
         return {};
     };
@@ -375,9 +380,9 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
             extent_ = framer_.inspect_extent(au_);
             if (!extent_.error.empty()) return {extent_.error, true};
             prefix_required_ = extent_.required;
-            if (extent_.frame_bytes) {
-                if (const auto error = check_duration(extent_.ticks * 4); !error.empty()) return {error, true};
-            }
+        }
+        if (extent_.frame_bytes) {
+            if (const auto error = check_duration(extent_.ticks * 4); !error.empty()) return {error, true};
         }
         if (const auto error = extent_.check_headers(au_); !error.empty()) return {error, true};
         // Pd fixes this fragment's end before its last byte arrives.
@@ -398,10 +403,7 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
         delay_factor = factor;
         period_bytes_ = header.period_bytes;
         first_size_ = pd;
-        stereo_only_ = false;
     }
-    // The FTOC can straddle several bursts before we learn the lane count.
-    stereo_only_ |= header.stereo_only;
     previous_size_ = pd;
     if (++next_ != bursts) return {};
 
@@ -412,7 +414,6 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     if (frame.consumed_bytes != au_.size()) return {"multiple AUs in DTS-UHD sequence", true};
     frames = frame.ticks * 4;
     if (const auto error = check_duration(frames); !error.empty()) return {error, true};
-    if (lanes == 8 && stereo_only_) return {"misaligned associated DTS burst", true};
     if (carrier_rate && carrier_rate != frame.clock * 4) return {"DTS-UHD carrier changed", true};
     source_rate = frame.sample_rate;
     carrier_rate = frame.clock * 4;

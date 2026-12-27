@@ -20,7 +20,7 @@ from dts_mp4_fixture import track
 from fixtures.dts_embedded import asset, multiplex, omit_static, split
 from transport_receiver import xll_master
 from transport_uhd_receiver import reference
-from transport_unpack import uneven
+from transport_unpack import interleave, uneven
 
 
 # 12-byte sync FTOC, three metadata bytes and one opaque 65,504-byte
@@ -330,6 +330,20 @@ class Resync(unittest.TestCase):
         prefix = bytearray(period[:20 + 36])
         prefix[5] = 4
         self.pipe_relock(sync, period, prefix, initial_au=long, follow=prediction)
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_associated_alignment(self):
+        # The 18-byte FTOC straddles two 65536-byte periods. The second
+        # fragment alone could hide both following AUs in its payload.
+        long, = track(self.root / 'objects-192000-long.dtsuhd').samples
+        sync, prediction = pair()
+        auxiliary = reference([sync], 65536, 1, 1, True)[0]
+        for fefe in (False, True):
+            main = uneven(long, fefe, (9, len(long) - 2, len(long) - 1), period=65536)
+            valid = interleave(main, (1, 128, 65536, auxiliary))
+            self.assertEqual(self.receive(valid, strict=True)[0], long)
+            shifted = interleave(main, (1, 132, 65536, auxiliary))
+            self.pipe_relock(sync, uneven(sync, fefe), shifted[:65536 + 256], follow=prediction)
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_after_split_ftoc(self):

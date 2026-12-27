@@ -20,8 +20,8 @@ from transport_uhd_receiver import reference
 
 
 def uneven(au, fefe, cuts=(1, 11, 13), *, period=4096):
-    # Four periods on two lanes. Allow a split inside a protected header.
-    pc = 0x811 + 256 * (2048, 4096).index(period)
+    # Four periods with independent cuts, including inside a protected header.
+    pc = 0x811 + 256 * (2048, 4096, 8192, 16384, 32768, 65536).index(period)
     wire = bytearray()
     for i, (first, end) in enumerate(zip((0, *cuts), (*cuts, len(au)))):
         data = au[first:end]
