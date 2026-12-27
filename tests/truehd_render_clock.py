@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Sparse OAMD over four 16-bit output-clock wraps in a 4.32 s FBA stream."""
+"""TrueHD object updates, interrupted ramps and output-clock wraps at 48 and 96 kHz."""
 import struct
 import sys
 import unittest
 
-from truehd_fourth import THREE, evolution, fourth, plain_block
-from truehd_probe import unit
-from truehd_render import RenderCase, points
+from truehd_fourth import THREE, audio_unit, evolution, fourth, plain_block
+from truehd_probe import DYNAMIC, unit
+from truehd_render import LAYOUTS, RenderCase, dynamic_payload, points
 
 
 PERIOD = 1536
@@ -62,7 +62,64 @@ def reference(sample):
             0, lfe * gain / 512, 0, 0)
 
 
+def restated96(clock, reverse=False, tail_delta=0):
+    """Three interrupted crossfades with 12 signed signals, across restarts and one clock wrap."""
+    k = 1 if clock == 'pcm' else 2
+    outputs = LAYOUTS['7.1.4'].split()
+    order = ['LFE'] + [name for name in outputs if name != 'LFE']
+    swapped = ['LFE'] + order[:0:-1]
+    if reverse:
+        order, swapped = swapped, order
+    routes = [(order.index(name), swapped.index(name)) for name in outputs]
+    # Inner offset 16, block factor 1, duration 128 ticks. All six
+    # activations start 96 source samples after their outer anchors.
+    timing = '0101' + '000' + '000001' + '1110010' + '1'
+    a, b = (dynamic_payload(roles, has_lfe=True, snap=True, timing=timing) for roles in (order, swapped))
+    anchors = (7*k, 80 + 11*k, 560 + 13*k, 640 + 9*k, 1120 + 5*k, 1280 + 3*k)
+    starts = [at + 96 for at in anchors]
+    events = {}
+    for au, event in ((0, 0), (1, 1), (2, 2), (3, 3), (8, 3), (9, 4), (16, 5)):
+        # AU 8 repeats AU 3's exact anchor, with a shorter outer offset.
+        # The second and fourth durations end at the next actual activation.
+        end = {1: starts[2], 3: starts[4], 5: 1920 + tail_delta*k}.get(event)
+        duration = (end - anchors[event]) // k if end else None
+        events[au] = evolution(b if event in (2, 3) else a, (anchors[event] - 80*au) // k, duration=duration)
+
+    def phase(sample, first, again):
+        # Hold the last gain reached before the new ramp, then approach
+        # the same target over another 257 samples.
+        held = min(again - first, max(0, sample - first + 1)) / 257
+        progress = min(1, max(0, sample - again + 1) / 257)
+        return held + (1 - held) * progress
+
+    data, expected = bytearray(), []
+    pad = 5 if reverse else 17
+    lower = [plain_block([0] * n, size=80) for n in (2, 6, 8)]
+    for au in range(24):
+        values = [(-1)**i * (14 + (7*i + 5*au) % 97) for i in range(12)]
+        time = ((0 if reverse else 65521) + au*80) % 65536
+        extra = events.get(au, b'')
+        if au % 7 == 0:
+            data += fourth(DYNAMIC, 0, values=values, steps=(14,)*12, extra=extra, time=time, rate=1)
+        else:
+            data += audio_unit(b'', lower + [plain_block(values, size=80)], extra, time-80, pad if au == 23 else 0)
+        for i in range(au*80, min(au*80 + 80, 1920 - pad)):
+            gain, change, back = (phase(i, *starts[n:n+2]) for n in (0, 2, 4))
+            blend = change - back
+            expected.append(tuple(((gain - blend) * values[x] + blend * values[y]) / 512 for x, y in routes))
+    return bytes(data), expected
+
+
 class RenderClockTests(RenderCase):
+    def test_restated_targets(self):
+        for clock in ('pcm', 'metadata-48k'):
+            with self.subTest(clock=clock):
+                data, expected = restated96(clock)
+                options = ('7.1.4', '--evolution-clock', clock)
+                self.compare(self.render(data, *options), expected)
+                invalid, _ = restated96(clock, tail_delta=1)
+                self.render(invalid, *options, error='unsupported_oamd_duration')
+
     def test_sparse_updates_and_seek(self):
         data = stream()
         pcm = self.render(data)

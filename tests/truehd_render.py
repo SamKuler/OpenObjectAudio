@@ -321,6 +321,10 @@ class RenderTests(RenderCase):
 
         expected = [(0,)*6]*88 + [(0, 0, 0, 64/512, 0, 0)]*32 + [(0,)*6]*40
         self.compare(self.render(stream(0)), expected, delta=0)
+        # A new anchor for the same two-block payload reactivates the
+        # LFE at 168 before switching it off again at 200.
+        again = stream(0) + minor(4, values, extra=evolution(payload, 0, group=1)) + minor(5, values)
+        self.compare(self.render(again), expected + expected[80:], delta=0)
         self.compare(self.render(stream(None), '5.1', '--assume-au-offset'), expected, delta=0)
         self.render(stream(None), error='missing_oamd_offset')
         self.render(stream(0, group=2), error='conflicting_oamd_time')

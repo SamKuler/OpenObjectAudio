@@ -15,7 +15,7 @@ from truehd_fourth import THREE, evolution, fourth, minor, plain_block
 from truehd_probe import unit
 from truehd_render import points, ramp, timeline
 from truehd_render_binaural import EARS, FILTERS, speaker_sweep
-from truehd_render_clock import FRAMES, WRAP, stream
+from truehd_render_clock import FRAMES, WRAP, restated96, stream
 from truehd_seek import SeekCase
 
 
@@ -153,6 +153,38 @@ class BinauralSeekTests(SeekCase):
                                       '--binaural-96k', '--head-poses', self.poses_file(tmp, poses),
                                       '--interval', '80', '--max-checkpoints', '4')
         self.assertEqual([s['frames'] for s in stats['segments']], [832, 836])
+
+    def test_restated_targets_between_programmes(self):
+        if self.library is None:
+            self.skipTest('scene API reference needs --library')
+        from cli_tests import matroska_tracks, mkv_audio
+        from fixtures.mix_resample import resample
+
+        # Each programme restarts the FIR grid and head pose clock. The
+        # first keeps [3,1903), the second [7,1915) on the 96 kHz clock.
+        track = mkv_audio(b'A_TRUEHD', channels=8, rate=96000, codec_delay_ns=31_250)
+        poses = [(0, turn(.6)), (311, turn(-.7, .2)), (809, turn(.4))]
+        # After reaching the tail, restore from inside the pending
+        # reversal, then from the middle of the return ramp.
+        cuts = [(949, 3), (1903, 1), (950 + 327, 76), (950 + 686, 90), (301, 231), (0, 1904), (949, 3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            options = ('--segment', 'all', '--target', 'binaural', '--binaural-96k',
+                       '--head-poses', self.poses_file(tmp, poses), '--interval', '80', '--max-checkpoints', '6')
+            for clock in ('pcm', 'metadata-48k'):
+                with self.subTest(clock=clock):
+                    first, a = restated96(clock)
+                    second, b = restated96(clock, reverse=True)
+                    data = matroska_tracks([track], [(1, 0, first, 0), (1, 57, second, -72_917)])
+                    expected = b''
+                    for bed, begin in ((a, 2), (b, 4)):
+                        filtered = resample(bed + [(0.,)*12], 96000, 48000)
+                        scene = self.motion_scene(tuple(array.array('f', ch) for ch in zip(*filtered)))
+                        expected += self.motion_reference(scene, poses, 'oar-ambient')[begin*EARS.size:]
+                    pcm, stats = self.invoke(data, '\n'.join(f'{s} {n}' for s, n in cuts),
+                                             *options, '--evolution-clock', clock)
+                    self.assertEqual([s['frames'] for s in stats['segments']], [950, 954])
+                    wanted = b''.join(expected[s*EARS.size:(s+n)*EARS.size] for s, n in cuts)
+                    self.compare(pcm, list(EARS.iter_unpack(wanted)), delta=4e-7)
 
     def test_angular_isf_with_head_motion_and_edit_replay(self):
         if self.library is None or not self.library.feature_support('truehd_isf'):

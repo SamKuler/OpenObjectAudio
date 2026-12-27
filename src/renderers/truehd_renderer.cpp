@@ -99,17 +99,17 @@ struct TruehdRenderer::State {
         // omitted zero. The first update may still have an inner delay.
         const auto anchor = au.output_sample + outer->offset;
         const auto& first = objects->updates.front();
-        const bool future = anchor >= au.output_sample + au.frames;
-        if (future || announced) {
-            Announcement current{anchor, metadata.key_id, metadata.primary_code, metadata.secondary_code,
-                                 config, frame.payload};
-            current.config.sample_offset.reset(); // Compared on the absolute clock.
-            std::ranges::transform(first.objects, current.divergence.begin(), &OamdObjectState::divergence);
-            const bool repeat = announced == current;
-            if (future) announced = std::move(current);
-            else announced.reset();
-            if (repeat) return {};
-        }
+        Announcement current{anchor, metadata.key_id, metadata.primary_code, metadata.secondary_code,
+                             config, frame.payload};
+        current.config.sample_offset.reset(); // Compared on the absolute clock.
+        std::ranges::transform(first.objects, current.divergence.begin(), &OamdObjectState::divergence);
+        if (announced == current) return {};
+        // A restatement at a new time still starts a ramp. For a single
+        // update the last scheduled matrix is its target, even if the
+        // previous activation is pending or its ramp is incomplete.
+        const bool same_target = objects->updates.size() == 1 && announced &&
+                                 announced->payload == current.payload && announced->divergence == current.divergence;
+        announced = std::move(current);
         if (coverage && anchor + timing.pcm_samples(first.start_sample) != coverage->end)
             return "unsupported_oamd_duration";
 
@@ -125,8 +125,12 @@ struct TruehdRenderer::State {
             const auto start = anchor + offset;
             if (!pending.empty() && start <= pending.back().start) return "conflicting_oamd_time";
             oamd_render::Matrix gains;
-            render_error = oamd_render::calculate(*target, screen, frame, update, frame, gains, diagnostic);
-            if (render_error != Error::none) return truehd_render_error(render_error);
+            if (same_target) {
+                gains = pending.empty() ? ramp.target : pending.back().gains;
+            } else {
+                render_error = oamd_render::calculate(*target, screen, frame, update, frame, gains, diagnostic);
+                if (render_error != Error::none) return truehd_render_error(render_error);
+            }
             pending.push_back({start, au.byte_offset, duration, std::move(gains)});
         }
         if (config.duration) coverage = Coverage{anchor + outer->duration, au.byte_offset};
