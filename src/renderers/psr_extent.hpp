@@ -197,7 +197,6 @@ struct CapGrid {
             constexpr std::size_t alignment = !adjacent && std::is_same_v<T, double> ? 16 : alignof(Ray<T>);
             struct alignas(alignment) Slot { Ray<T> ray; };
             alignas(16) std::array<Slot, n * rows> rays;
-            std::array<T, rows> weights;
 #endif
             for (unsigned i = 0; i < count; ++i) {
                 const auto& ring = rings[i];
@@ -220,7 +219,6 @@ struct CapGrid {
 #ifdef OOA_PSR_PAIRED
                 if constexpr (adjacent) {
                     if (cursor) {
-                        weights[i] = share;
                         std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin() + i * n,
                                        [&](auto offset) { return Slot{make_ray(offset)}; });
                         continue;
@@ -245,17 +243,22 @@ struct CapGrid {
                     if (restart)
                         std::transform(rays.begin(), rays.begin() + count * n, cursor,
                                        [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
-                    // Successive complete rings have the same per-ray
-                    // weight. Pair across their seams in the original order.
-                    for (unsigned i = 0; i < count;) {
-                        const auto* ring = rays.data() + i * n;
-                        const auto share = weights[i++];
-                        const auto* end = ring + n;
-                        while (i < count && weights[i] == share) {
-                            ++i;
-                            end += n;
-                        }
+                    // Only the final ring can be partial. Compare the rounded
+                    // per-ray weights to retain pairing across equal seams.
+                    const Pair shares = broadcast<Pair>(weight * fraction) *
+                                        Pair{rings.front().share, rings[count - 1].share} / double(n);
+                    const auto* const last = rays.data() + count * n;
+                    const auto* ring = rays.data();
+                    const auto* end = last - (shares[0] == shares[1] ? 0 : n);
+                    auto share = shares[0];
+                    for (;;) {
                         while (ring != end) {
+                            // Upper hull rays go straight to the single-ray solver.
+                            if (layout == PsrLayout::surround_7_1_4 && ring->ray.z > 0.) {
+                                OOA_PSR_INLINE_CALL visit(ring->ray, share, cursor++);
+                                ++ring;
+                                continue;
+                            }
                             if (ring + 1 != end && visit.try_pair(ring[0].ray, ring[1].ray, share, cursor)) {
                                 ring += 2;
                                 cursor += 2;
@@ -264,6 +267,9 @@ struct CapGrid {
                                 ++ring;
                             }
                         }
+                        if (end == last) break;
+                        end = last;
+                        share = shares[1];
                     }
                 }
             }
