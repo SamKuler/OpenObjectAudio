@@ -556,7 +556,7 @@ ABI 1.125 起，`library.can_reuse_mpegh_oam_preroll()` 与 `library.capability_
 
 ABI 1.112 起，`library.can_reuse_mpegh_oam()` 和 `library.capability_report()["mpegh_fd_oam_reuse"]` 报告对象模式能否在相依帧中[复用前一帧轨迹](formats/mpegh-main.md#相依帧复用)。沿用 `objects=True` 即可。
 
-ABI 1.111 起，`library.can_decode_mpegh_bed_22_2()` 和 `library.capability_report()["mpegh_fd_bed_22_2"]` 单独报告 LC Level 4 的 CICP 13（22.2）直出能力。支持时，`library.mpegh_reader(bed=True)` 自动接收该预设的全部 24 路。此扩展仅用于原始声床。MAE、对象、HOA 和指定目标的被动下混分别沿用各自的选项。以 CICP 13 作为被动矩阵的输入也要求 ABI 1.111，输出仍按目标布局排列。
+ABI 1.111 起，`library.can_decode_mpegh_bed_22_2()` 和 `library.capability_report()["mpegh_fd_bed_22_2"]` 单独报告 LC Level 4 的 CICP 13（22.2）直出能力。Baseline Level 4 还需确认 `can_decode_mpegh_fd_baseline()`。支持时，`library.mpegh_reader(bed=True)` 自动接收该预设的全部 24 路。此扩展仅用于原始声床。MAE、对象、HOA 和指定目标的被动下混分别沿用各自的选项。以 CICP 13 作为被动矩阵的输入也要求 ABI 1.111，输出仍按目标布局排列。
 
 ABI 1.63 接收独立帧。ABI 1.64 的 `library.capabilities()["mpegh_fd_dependent"]` 为 `True` 时，同一读取器还可以连续解码相依帧。每个 epoch 从独立帧开始，首帧为相依帧时抛出 `ooa.Error`（`unsupported`），即使各路算术编码均声明复位也需要前一帧的重叠样本。MHAS 整帧裁剪只移除输出，该帧仍更新算术上下文与重叠历史。
 
