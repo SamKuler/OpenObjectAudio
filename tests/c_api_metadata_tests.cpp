@@ -228,10 +228,11 @@ enum class Lfe { none, primary, second };
 // Six blocks of 5.0 or 5.1, plus the dependent pair required by each seven-column
 // downmix. Metadata belongs to the final syncframe of the selected programme.
 Bytes scene_unit(const Bytes& native, unsigned sequence, unsigned config = 0, unsigned rows = 2,
-                 Lfe lfe = Lfe::none, unsigned fscod = 0) {
+                 Lfe lfe = Lfe::none, unsigned fscod = 0, bool half_rate = false) {
     const auto emdf = scene_emdf(native, sequence, config, rows);
     const std::array<std::optional<uint8_t>, 5> later{};
-    const eac3_fixture::ChannelCoding coding{.later_dynrng = later, .dither_only = true, .fscod = fscod};
+    const eac3_fixture::ChannelCoding coding{.later_dynrng = later, .dither_only = true, .fscod = fscod,
+                                               .half_rate = half_rate};
     auto unit = eac3_fixture::channel_frame(7, lfe == Lfe::primary, 0, false, {}, {}, coding);
     const bool lfe2 = lfe == Lfe::second;
     if (seven_columns(config) || lfe2) {
@@ -791,11 +792,6 @@ void scene_diagnostics(const ooa_api_v1& a) {
     auto shifted_carrier = eac3_fixture::mono_frame(6, false, false).bytes;
     eac3_fixture::put_auxiliary_data(shifted_carrier, container(11, stereo, 1, {}, two_row_joc));
     reject(shifted_carrier, OOA_UNSUPPORTED, OOA_STAGE_CARRIER, OOA_CARRIER_SHIFTED_JOC);
-    // A 24 kHz base decodes, but configuration 3 has no 24 kHz phase operator.
-    auto half_rate = scene_unit(stereo, 1, 3);
-    eac3_fixture::write(half_rate, 32, 4, 0b1100);
-    eac3_fixture::update_crc(half_rate);
-    reject(half_rate, OOA_UNSUPPORTED, OOA_STAGE_RECONSTRUCTION, int(ooa::JocSignalStatus::unsupported_phase_shift));
     auto partial = eac3_fixture::mono_frame(6, false, false).bytes;
     eac3_fixture::put_auxiliary_data(partial, container(11, stereo, {}, 64, two_row_joc));
     reject(partial, OOA_UNSUPPORTED, OOA_STAGE_CARRIER, OOA_CARRIER_PARTIAL_JOC);
@@ -814,11 +810,11 @@ void scene_timing(const ooa_api_v1& a, unsigned code, unsigned rate) {
         const unsigned delay = downmix >= 3 ? 1217 : 577;
         const unsigned tail = downmix >= 3 ? 2432 : 1152;
         const unsigned profile = downmix < 3 ? OOA_SIGNAL_UNSHIFTED :
-                                 code == 0 ? OOA_SIGNAL_PHASE_48K_V1 : OOA_SIGNAL_PHASE_HZ_V1;
+                                 rate == 48000 ? OOA_SIGNAL_PHASE_48K_V1 : OOA_SIGNAL_PHASE_HZ_V1;
         ooa_decoder* decoder{};
         CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
         ooa_stream_config config{sizeof(config)};
-        const auto input = scene_unit(stereo, 1, downmix, 2, Lfe::none, code);
+        const auto input = scene_unit(stereo, 1, downmix, 2, Lfe::none, code, rate <= 24000);
         auto* frame = first_scene(a, decoder, input, config);
         CHECK(config.sample_rate == rate);
         CHECK(config.downmix_known && config.downmix_config == downmix && config.signal_profile_known &&
@@ -869,6 +865,11 @@ int main() {
     if (cap.supported) {
         programme_diagnostics(a);
         scene_diagnostics(a);
+        if (a.abi_minor >= 125) {
+            scene_timing(a, 0, 24000);
+            scene_timing(a, 1, 22050);
+            scene_timing(a, 2, 16000);
+        }
         scene_timing(a, 0, 48000);
         if (a.abi_minor >= 116) {
             scene_timing(a, 1, 44100);

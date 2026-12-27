@@ -319,6 +319,9 @@ static void capabilities(const ooa_api_v1* api) {
     const char* adm_controls = flag_query(api, OOA_CAP_ADM_READ, OOA_ADM_OBJECT_CONTROLS,
                                            117, supported[OOA_CAP_ADM_READ]);
 #endif
+#if OOA_ABI_MINOR >= 125
+    const char* half_phase = flag_query(api, OOA_CAP_JOC, OOA_JOC_PHASE_HALF_RATES, 125, supported[OOA_CAP_JOC]);
+#endif
 #if OOA_ABI_MINOR >= 116
     const char* phase = flag_query(api, OOA_CAP_JOC, OOA_JOC_PHASE_RATES, 116, supported[OOA_CAP_JOC]);
 #endif
@@ -340,6 +343,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 119
     printf(",\"ac4_direct_wide_objects\":%s,\"ac4_ajoc_wide_objects\":%s", wide_direct, wide_ajoc);
+#endif
+#if OOA_ABI_MINOR >= 125
+    printf(",\"joc_phase_half_rates\":%s", half_phase);
 #endif
 #if OOA_ABI_MINOR >= 116
     printf(",\"joc_phase_rates\":%s", phase);

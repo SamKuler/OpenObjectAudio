@@ -1188,8 +1188,12 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
     }
     json::array joc_phase_rates;
     if (features.at("joc").as_bool()) {
-        if (api.abi_minor >= 116 && supports(api, OOA_CAP_JOC, OOA_JOC_PHASE_RATES))
-            joc_phase_rates = {32000, 44100};
+        if (api.abi_minor >= 125 && supports(api, OOA_CAP_JOC, OOA_JOC_PHASE_HALF_RATES))
+            joc_phase_rates = {16000, 22050, 24000};
+        if (api.abi_minor >= 116 && supports(api, OOA_CAP_JOC, OOA_JOC_PHASE_RATES)) {
+            joc_phase_rates.emplace_back(32000);
+            joc_phase_rates.emplace_back(44100);
+        }
         joc_phase_rates.emplace_back(48000);
     }
     json::array rates, fourth_rates, speaker_rates, binaural_input_rates;

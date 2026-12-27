@@ -617,7 +617,10 @@ int main() {
         compare_new_history(3, 3, Boundary::configuration_change, 48000, 44100);
         compare_new_history(4, 4, Boundary::configuration_change, 44100, 32000);
         compare_new_history(3, 3, Boundary::configuration_change, 32000, 48000);
-        for (unsigned rate : {32000, 44100, 48000}) low_frequency_transfer(rate);
+        compare_new_history(3, 3, Boundary::configuration_change, 48000, 24000);
+        compare_new_history(4, 4, Boundary::configuration_change, 24000, 22050);
+        compare_new_history(3, 3, Boundary::configuration_change, 16000, 32000);
+        for (unsigned rate : {16000, 22050, 24000, 32000, 44100, 48000}) low_frequency_transfer(rate);
         std::cout << samples_compared << " PCM comparisons, maximum absolute error " << worst_error << '\n';
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

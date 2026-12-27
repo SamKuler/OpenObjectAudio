@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 124u
+#define OOA_ABI_MINOR 125u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -116,7 +116,10 @@ enum {
 enum { OOA_SIGNAL_UNSHIFTED, OOA_SIGNAL_PHASE_48K_V1, OOA_SIGNAL_PHASE_HZ_V1 };
 /* ABI 1.116. Query OOA_CAP_JOC with this flag alone for phase-shifted
    configurations 3 and 4 at 32, 44.1 and 48 kHz. Query only. */
-enum { OOA_JOC_PHASE_RATES = 1u };
+enum { OOA_JOC_PHASE_RATES = 1u,
+       /* ABI 1.125. Query alone for the same physical-frequency model
+          at 16, 22.05 and 24 kHz. No resampling. Query only. */
+       OOA_JOC_PHASE_HALF_RATES = 2u };
 enum {
     OOA_CARRIER_OK,
     OOA_CARRIER_MISSING_BOTH,

@@ -202,6 +202,8 @@ class WrapperTests(unittest.TestCase):
         for key in fd_queries:
             self.assertIs(report[key], features["mpegh_fd"])
         phase_rates = ([32000, 44100, 48000] if abi >= (1, 116) else [48000]) if features["joc"] else []
+        if features["joc"] and abi >= (1, 125):
+            phase_rates = [16000, 22050, 24000, *phase_rates]
         if "joc_phase_rates" in report:
             self.assertEqual(report["joc_phase_rates"], phase_rates)
         controls = {"adm_object_controls": features["adm_read"], "mpegh_fd_oam_groups": features["mpegh_fd_objects"]}

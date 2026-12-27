@@ -114,6 +114,7 @@ MPEGH_FD_METADATA_AT_END = 2097152
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
+JOC_PHASE_HALF_RATES = 2
 OAR_EXTENDED_TARGETS = 1  # OOA_CAP_OAR_RENDER query only.
 ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
@@ -1147,9 +1148,12 @@ class Library:
 
         joc_rates = []
         if features["joc"]:
-            extended = self.abi >= (1, 116) and self._capability(
-                FEATURES.index("joc"), required_flags=JOC_PHASE_RATES).supported
-            joc_rates = [32000, 44100, 48000] if extended else [48000]
+            joc = FEATURES.index("joc")
+            if self.abi >= (1, 125) and self._capability(joc, required_flags=JOC_PHASE_HALF_RATES).supported:
+                joc_rates.extend((16000, 22050, 24000))
+            if self.abi >= (1, 116) and self._capability(joc, required_flags=JOC_PHASE_RATES).supported:
+                joc_rates.extend((32000, 44100))
+            joc_rates.append(48000)
         native, native_profiles = profiles(OAMD_RENDER)
         truehd, truehd_profiles = profiles(TRUEHD_RENDER)
         uhd = self.can_clone("dts_uhd_objects")

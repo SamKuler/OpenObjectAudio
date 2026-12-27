@@ -32,9 +32,10 @@ struct ChannelCoding {
     std::optional<Ac3Source> ac3_source{};
     unsigned fscod{};
     std::optional<uint8_t> type_a_complexity{};
+    bool half_rate{};
 };
 
-// TS 102 366 E.1.2: Full-rate audio blocks with uncoupled channels.
+// TS 102 366 E.1.2: Uncoupled channels. Half-rate frames always contain six blocks.
 // At maximum SNR and exponent zero, each coefficient has a 16-bit mantissa.
 inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned first_mantissa,
                                           bool dependent = false,
@@ -60,8 +61,9 @@ inline std::vector<uint8_t> channel_frame(unsigned acmod, bool lfe, unsigned fir
     put(2, type);
     put(3, coding.substream_id);
     put(11, bytes.size() / 2 - 1);
-    put(2, coding.fscod);
-    put(2, blocks == 6 ? 3 : blocks - 1); // numblkscod
+    if (coding.half_rate && blocks != 6) throw std::invalid_argument("half-rate block count");
+    put(2, coding.half_rate ? 3 : coding.fscod);
+    put(2, coding.half_rate ? coding.fscod : blocks == 6 ? 3 : blocks - 1); // fscod2 or numblkscod
     put(3, acmod);
     put(1, lfe);
     put(5, 16);                      // bsid

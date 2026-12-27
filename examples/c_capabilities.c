@@ -112,6 +112,8 @@ int main(void) {
                ? "true" : "false");
     fputs(",\"joc_phase_rates\":[", stdout);
     if (supported[OOA_CAP_JOC]) {
+        if (api.abi_minor >= 125 && supports(&api, OOA_CAP_JOC, OOA_JOC_PHASE_HALF_RATES))
+            fputs("16000,22050,24000,", stdout);
         if (api.abi_minor >= 116 && supports(&api, OOA_CAP_JOC, OOA_JOC_PHASE_RATES)) fputs("32000,44100,", stdout);
         fputs("48000", stdout);
     }

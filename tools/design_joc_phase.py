@@ -55,7 +55,7 @@ def design(window, rate=48000):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tables", type=Path)
-    parser.add_argument("--rate", type=int, default=48000, choices=(32000, 44100, 48000))
+    parser.add_argument("--rate", type=int, default=48000, choices=(16000, 22050, 24000, 32000, 44100, 48000))
     args = parser.parse_args()
     taps = design(np.array(json.loads(args.tables.read_text())["prot64"], dtype=float), args.rate)
     print("# slot\treal\timag")
