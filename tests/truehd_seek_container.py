@@ -242,6 +242,39 @@ class ContainerSeekTests(SeekCase):
         self.assertEqual(raw, struct.pack('<3f', 1/2**23, 2/2**23, 3/2**23))
         self.invoke(changed, '39 2', '--segment', 'all', '--presentation', '3', reject=True)
 
+    def test_joined_partial_last_au(self):
+        flags = ('--target', '5.1', '--segment', 'all')
+        values = (32, 96, -64)
+        active = struct.pack('<6f', 96/512, -64/512, 0, 32/512, 0, 0)
+        payload = points('L', 'R', lfe=True, snap=True)
+
+        def unit(offset, duration=None):
+            return fourth(THREE, 0, values=values, steps=(14,)*3, extra=evolution(payload, offset, duration=duration))
+
+        # Matroska hides the last sample, but the update there is valid.
+        self.check_ranges(matroska((0, unit(39), 0)), bytes(39*24) + active, 6,
+                          [(0, 1), (39, 1), (0, 40)], *flags)
+        self.check_ranges(matroska((0, unit(39), 20_833)), bytes(39*24), 6, [(0, 39)], *flags)
+        self.check_ranges(matroska((0, unit(0, 40), 20_833)), active * 39, 6, [(0, 39)], *flags)
+        for invalid, reason in [(unit(40), 'oamd_update_out_of_range'), (unit(41), 'oamd_update_out_of_range'),
+                                (unit(0, 41), 'unsupported_oamd_duration')]:
+            for trim, count in [(0, 1), (20_833, 39)]:
+                data = matroska((0, invalid, trim))
+                self.assertIn(reason, self.invoke(data, f'0 {count}', *flags, reject=True))
+
+        # The final AU straddles two laces and the 16 KiB input window.
+        # Its update falls in encoder padding. Prefetch alone must not
+        # reject the preceding sample. Headphone playback adds lookahead.
+        prefix = unit(0) + b''.join(minor(i, values) for i in range(1, 20))
+        last = minor(20, values, extra=evolution(payload, 33), pad=7)
+        data = matroska((0, [prefix, last[:9], last[9:]], 0, 'xiph', None))
+        self.assertEqual(self.invoke(data, '799 1', *flags)[0], active)
+        self.assertIn('oamd_update_out_of_range', self.invoke(data, '799 1\n800 1', *flags, reject=True))
+        if self.binaural:
+            ears = ('--target', 'binaural', '--segment', 'all')
+            self.invoke(data, '544 1', *ears)
+            self.assertIn('oamd_update_out_of_range', self.invoke(data, '545 1', *ears, reject=True))
+
     def test_joined_compatibility_clocks(self):
         # The last minor AU has just one valid sample. The predictor
         # starts over at the next programme on both rate families.

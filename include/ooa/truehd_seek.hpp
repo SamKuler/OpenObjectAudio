@@ -160,14 +160,7 @@ public:
     template<class Visit>
     void finish(Visit&& visit) {
         if (!building_) throw std::logic_error("TrueHD index closed");
-        for (;;) {
-            ooa_truehd_block block{};
-            block.struct_size = sizeof(block);
-            const auto status = api_.truehd_finish(building_.get(), &block);
-            if (status == OOA_END) break;
-            check(status, building_.get());
-            visit(static_cast<const ooa_truehd_block&>(block));
-        }
+        drain(building_.get(), visit);
         building_.reset();
         total_bytes_ = size_;
         complete_ = true;
@@ -246,13 +239,21 @@ public:
             if (cursor.ended_ || cursor.block_.filter_tail) {
                 complete_ = true;
             } else if (cursor.decoded_ > frames_) {
+                // The last AU can be only partly audible or requested. Finish
+                // validates pending OAMD, but invalidates the borrowed block.
+                // Check a snapshot once, before exposing any of its samples.
+                if (cursor.byte_ == total_bytes && cursor.block_.layout != OOA_TRUEHD_SIGNALS) {
+                    auto terminal = clone(cursor.reader_.get(), epoch);
+                    drain(terminal.get(), [](const ooa_truehd_block&) {});
+                    complete_ = true;
+                }
                 size_ = cursor.byte_;
                 record(cursor.decoded_, cursor.block_);
                 if (size_ < total_bytes) save(cursor.reader_.get());
             }
         };
         const auto delivered = pull(cursor, start, count, epoch, next, visit);
-        // Validate a fully consumed stream even for an exact-size read.
+        // Move the cursor to its own tail or EOF after an exact-size read.
         if (!cursor.ended_ && cursor.first_ == cursor.limit_ && cursor.byte_ == total_bytes) next();
         return delivered;
     }
@@ -326,6 +327,18 @@ private:
         ooa_truehd_reader* copy{};
         check(api_.truehd_clone(from, epoch, &copy));
         return Reader(copy, api_.truehd_destroy);
+    }
+
+    template<class Visit>
+    void drain(ooa_truehd_reader* reader, Visit&& visit) const {
+        for (;;) {
+            ooa_truehd_block block{};
+            block.struct_size = sizeof(block);
+            const auto status = api_.truehd_finish(reader, &block);
+            if (status == OOA_END) return;
+            check(status, reader);
+            visit(static_cast<const ooa_truehd_block&>(block));
+        }
     }
 
     void record(std::uint64_t frames, const ooa_truehd_block& block) {

@@ -679,6 +679,28 @@ class TruehdFileTests(unittest.TestCase):
         self.assertEqual(failure.exception.diagnostic["byte"], sum(map(len, self.units[:-1])))
         self.assertEqual(set(self.work.iterdir()), before)
 
+    def test_partial_terminal_seek_checks_pending_updates(self):
+        self.raw.write_bytes(timeline(last_extra=evolution(points("L", snap=True), 32)))
+        _, ref = self.reference()
+        bad = self.source("late.thd", timeline(last_extra=evolution(points("L"), 33)))
+        with lib.open(bad, layout="5.1") as audio:
+            self.consume(audio, ref, 0, 97)
+            # A zero-count prepare at the start of the 33-sample final AU
+            # must fail before replacing the active cursor. Retrying it on
+            # the same index must not reuse an unverified terminal block.
+            for _ in range(2):
+                with self.assertRaises(ooa.Error) as failure:
+                    audio.seek(sample=320)
+                self.assertEqual(failure.exception.status_name, "corrupt")
+                self.assertEqual(failure.exception.diagnostic["byte"], sum(map(len, self.units[:-1])))
+            self.consume(audio, ref, 97, 320)
+
+        with lib.open(self.raw, layout="5.1") as audio:
+            audio.seek(sample=320)
+            self.consume(audio, ref, 320, 352, size=1)
+            self.assertEqual(audio.read(1).planes[0][0], -96/512)
+            self.assertIsNone(audio.read(1))
+
     def test_edits_cannot_hide_an_error_at_final_drain(self):
         units = access_units(timeline(last_extra=evolution(points("L"), 33)))
         for edits, length in (([(-1, 4), (15, 6)], 10), ([(80, 2), (-1, 3), (81, 2)], 7)):
