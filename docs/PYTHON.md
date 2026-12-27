@@ -1,6 +1,6 @@
 # Python 封装
 
-`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 ASF 声道、直接对象与 A-JOC 解码、MPEG-H LC 声道床、对象与一至三阶环境声场解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
+`python/ooa` 通过版本化 C 函数表提供离线解码、场景检查与渲染，依赖 Python 3.9+ 标准库的 `ctypes`。SDK 将包安装在 `share/OpenObjectAudio/python/ooa`。CMake 变量 `OpenObjectAudio_PYTHON_DIR` 指向可加入 `sys.path` 的父目录。可用功能随 libooa 构建配置而定，涵盖 AC-3/E-AC-3 基础解码、E-AC-3 JOC 场景解码、AC-4 ASF 声道、直接对象与 A-JOC 解码、MPEG-H LC 和 Baseline 声床与对象、LC 一至三阶环境声场解码、DTS 声道、实验性 DTS-HD 对象场景、DTS-UHD 声道床、点对象、Ambisonics 声场与实验性 ACE 声道混音、ADM/BW64 文件和 S-ADM 帧读取、IAMF 解码以及通用场景、原生 OAMD 与 OAR 渲染。
 
 ```python
 import sys
@@ -514,9 +514,13 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 同一 epoch 的采样率、帧率索引及声道布局或对象路数固定。码流错误会抛出 `ooa.Error`，`diagnostic` 记录阶段、字节位置与 AU 序号。出错、跳转或换流后，调用 `reset(epoch=…)` 清空缓冲和滤波历史，从独立帧重新开始。重置保留输入模式与信号选项。省略 epoch 时按 uint64 递增，AU、字节和采样时钟从零计数。
 
-## MPEG-H LC 主节目
+<a id="mpeg-h-lc-主节目"></a>
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None, downmix_layout=None, downmix_eq=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。按模式输出主节目的声床、对象或一至三阶环境声场。提示音混合另行处理。
+## MPEG-H LC 与 Baseline 主节目
+
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None, downmix_layout=None, downmix_eq=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC](formats/mpegh-main.md) 和 [Baseline Level 1–4](formats/mpegh-main.md#baseline-profile) 的部分频域工具，采样率为 48 kHz，裁剪前每帧每路 1,024 点。两种配置均可交付声床和低延迟对象，LC 另支持一至三阶环境声场。提示音混合另行处理。
+
+用 `library.can_decode_mpegh_fd_baseline()` 或 `library.capability_report()["mpegh_fd_baseline"]` 查询。ABI 1.125 及之前的库返回 `False`。读取器按码流主标记与兼容声明自动选择解码范围。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |

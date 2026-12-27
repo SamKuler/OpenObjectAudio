@@ -1386,11 +1386,12 @@ class Library:
                      mae: bool = False, positions: bool = False, downmix_id: int | None = None,
                      downmix_layout: int | None = None, downmix_eq: bool = False,
                      active_downmix: bool = False, metadata_at_end: bool = False) -> MpeghReader:
-        """Read MPEG-H LC FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
-        with an optional preceding bed (objects=True, ABI 1.71). From ABI 1.125
+        """Read MPEG-H FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
+        with an optional preceding bed (objects=True, ABI 1.71). LC and Baseline
+        (ABI 1.126) are selected by the stream configuration. From ABI 1.125
         an access point may reuse matching OAM from its embedded AU. For object spread,
         use objects=True, spread=True (ABI 1.74). This also enables per-group
-        spread modes when available (ABI 1.118). Use hoa=True alone for an ACN/N3D
+        spread modes when available (ABI 1.118). Use hoa=True alone for an LC ACN/N3D
         sound field (first order in ABI 1.76, up to third order in ABI 1.82).
         Enable metadata_at_end only for sources that apply fragmented OAM
         or fixed ambient HOA updates on the completing AU (OOA, ABI 1.123).
