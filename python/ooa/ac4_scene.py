@@ -392,6 +392,12 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
     advance must fit in every audio frame of its program. Any positive
     advance reads one common interval ahead. Its selection is already
     fixed when the preceding interval starts rendering.
+
+    With read-ahead, playback.decode() reaches END before the first
+    output block of the final interval. Calling playback.select() then
+    raises ooa.Error with status_name "invalid_state". After catching
+    it, keep iterating to receive the remaining blocks of that interval
+    with their original selection.
     """
     if isinstance(oamd_advance_samples, Mapping):
         advances = {unsigned("presentation_id", key, 32): unsigned("oamd_advance_samples", value, 32)

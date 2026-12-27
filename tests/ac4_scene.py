@@ -769,6 +769,39 @@ class Ac4Scene(unittest.TestCase):
             with self.subTest(advance=bad), self.assertRaises(error):
                 next(render_playback(library, seen, layout='2.0', oamd_advance_samples=bad))
 
+    def test_select_while_rendering_the_final_interval(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_playback') and caps.get('ac4_ajoc_adaptive') and caps.get('ac4_hfr')):
+            self.skipTest('requires fragmented adaptive A-JOC playback')
+        from fixtures.ac4_presentation_hfr import packets, programs
+        from ooa.ac4_scene import render_playback
+
+        # A single common interval contains one A-JOC frame and four
+        # direct frames. Even an advance on just the unselected bus
+        # makes the reader reach END before the first output block.
+        fractions = (4, 1)
+        units = packets(programs(fractions), fractions)[:4]
+        modes = {33: dict(ajoc='adaptive', hfr=True),
+                 1: dict(direct_objects=True, bind_oamd=True, hfr=True)}
+        with library.ac4_reader(presentation_id=1, **modes[1]) as reader:
+            blocks = list(reader.decode(units))
+        self.assertEqual([b.frames for b in blocks], [400, 400, 401, 400])
+        for ajoc_advance, direct_advance in ((0, 0), (1601, 0), (0, 400)):
+            advances = {33: ajoc_advance, 1: direct_advance}
+            expected = list(render_objects(library, blocks, layout='2.0', oamd_advance_samples=direct_advance))
+            with self.subTest(advances=advances), library.ac4_playback(modes) as playback:
+                playback.select(1)
+                audio = render_playback(library, playback.decode(units), layout='2.0', oamd_advance_samples=advances)
+                first = next(audio)
+                if ajoc_advance or direct_advance:
+                    with self.assertRaises(ooa.Error) as failed:
+                        playback.select(33)
+                    self.assertEqual(failed.exception.status_name, 'invalid_state')
+                else:
+                    playback.select(33)
+                self.assertEqual([first, *audio], expected)
+                self.assertIs(playback.finish(), ooa.END)
+
     def test_advance_keeps_bed_distribution_on_the_pcm_clock(self):
         if not (library.capabilities().get('ac4_distributed_beds') and library.feature_support('oamd_render')
                 and library.can_decode_ac4_direct_dual_lfe()):
