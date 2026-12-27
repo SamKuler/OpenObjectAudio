@@ -100,7 +100,10 @@ public:
     // Ends the input. drain() discards any tail; flush() returns it, as
     // tail_samples() samples after the last processed frame, when a frame was
     // processed and the renderer has a tail, and otherwise no audio.
-    void drain() noexcept { drained_ = true; }
+    void drain() noexcept {
+        reset(epoch_);
+        drained_ = true;
+    }
     [[nodiscard]] OOA_CPP_PUBLIC RenderResult flush();
     // The samples flush() would return now: tail_samples() once a frame was
     // processed, until flush, drain or reset; otherwise 0.
@@ -110,6 +113,7 @@ public:
 
 private:
     friend class SceneBinauralRenderer;
+    friend void recycle_output(EarRenderer&, RenderedAudio&&) noexcept;
     friend struct detail::MixLevels;
     RenderResult process_with_levels(const SceneFrame&, detail::MixLevels*);
     // Filter changes preserve panning on the same virtual speaker layout.

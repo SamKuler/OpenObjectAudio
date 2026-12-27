@@ -325,6 +325,30 @@ static void test_gain_smoothing(void) {
         memcpy(expected, out, sizeof(expected));
         CHECK(expected[0][0] > 0 && expected[1][0] > 0);
 
+        /* The zero target began one block ago. Its decay continues
+           across both the shorter blocks and the return to full size. */
+        double history[] = {gains[0][samples - 1] * pow(0.75, samples),
+                            gains[1][samples - 1] * pow(0.75, samples)};
+        ooa_frame_desc resized = next;
+        const uint32_t lengths[] = {1, 1, samples};
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(*lengths); ++i) {
+            resized.start_sample += resized.sample_count;
+            resized.sample_count = lengths[i];
+            CHECK(api.frame_create(&resized, &frame) == OOA_OK);
+            for (int c = 0; c < 2; ++c)
+                for (int n = 0; n < samples; ++n) out[c][n] = -2;
+            CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK &&
+                  result.start_sample == resized.start_sample && result.output_frames == lengths[i]);
+            api.frame_release(frame);
+            for (int c = 0; c < 2; ++c) {
+                for (uint32_t n = 0; n < lengths[i]; ++n) {
+                    history[c] *= 0.75;
+                    CHECK(fabs(out[c][n] - pcm[0][n] * history[c]) < 1e-6);
+                }
+                for (uint32_t n = lengths[i]; n < samples; ++n) CHECK(out[c][n] == -2);
+            }
+        }
+
         /* Starting at the second frame after reset gives zero prior gains. */
         CHECK(api.renderer_reset(renderer, desc.epoch) == OOA_OK);
         CHECK(api.renderer_process(renderer, second, &buffer, &result) == OOA_OK);

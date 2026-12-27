@@ -194,13 +194,6 @@ ooa_diagnostic render_diagnostic(const ooa_renderer& r, const ooa_frame_info& in
     d.sample = info.start_sample;
     return d;
 }
-ooa_status record_render(ooa_renderer& r, ooa_diagnostic d, ooa_status status) {
-    d.status = status;
-    d.message = status == OOA_OK ? "OK" : "Renderer could not process this frame";
-    r.diagnostic = d;
-    r.failed = status == OOA_DEPENDENCY_ERROR || status == OOA_OUT_OF_MEMORY;
-    return status;
-}
 ooa_status audio_destination(const ooa_audio_buffer* buffer, size_t channels, uint32_t frames, ooa_audio_buffer& b) {
     auto s = input(buffer, b, OOA_END_FIELD(ooa_audio_buffer, planes));
     if (s != OOA_OK)
@@ -246,6 +239,19 @@ template <class F> bool visit_scene(ooa_renderer& r, F&& f) {
     (void)r;
     (void)f;
     return false;
+}
+void update_failure(ooa_renderer& r, ooa_status status) noexcept {
+    r.failed = status == OOA_DEPENDENCY_ERROR || status == OOA_OUT_OF_MEMORY;
+    // A failed scene needs a reset before it can use any of its buffers again.
+    if (r.failed && r.profile == OOA_SCENE_PROFILE)
+        visit_scene(r, [](auto& scene) { scene.drain(); });
+}
+ooa_status record_render(ooa_renderer& r, ooa_diagnostic d, ooa_status status) {
+    d.status = status;
+    d.message = status == OOA_OK ? "OK" : "Renderer could not process this frame";
+    r.diagnostic = d;
+    update_failure(r, status);
+    return status;
 }
 // Output channels: the target's speakers, or the two ears.
 size_t output_channels(const ooa_renderer& r) {
@@ -350,7 +356,7 @@ ooa_status oar_audio(ooa_renderer& r, const ooa_frame* frame, const ooa_audio_bu
     r.diagnostic.status = s;
     r.diagnostic.sample_known = 1;
     r.diagnostic.sample = result.start_sample;
-    r.failed = s == OOA_DEPENDENCY_ERROR || s == OOA_OUT_OF_MEMORY;
+    update_failure(r, s);
     if (s != OOA_OK) return s;
     if (frame)
         r.next_sample = result.start_sample + result.required_frames;
@@ -508,7 +514,7 @@ ooa_status OOA_CALL renderer_drain_audio(ooa_renderer* r, const ooa_audio_buffer
         if (s == OOA_OUT_OF_MEMORY)
             diagnostic.message = "Scene renderer tail allocation failed";
         r->diagnostic = diagnostic;
-        r->failed = s == OOA_DEPENDENCY_ERROR || s == OOA_OUT_OF_MEMORY;
+        update_failure(*r, s);
         if (s != OOA_OK) {
             tail = s;
             return;
@@ -829,6 +835,9 @@ ooa_status OOA_CALL renderer_process(ooa_renderer* r, const ooa_frame* f, const 
         if (!audio)
             return OOA_UNSUPPORTED;
         copy_audio(audio->planes, b);
+#ifdef OOA_HAVE_RENDERER
+        if (r->scene) recycle_output(*r->scene, std::move(*audio));
+#endif
         result.committed_frames = result.output_frames = result.required_frames;
         frame_interval(result, f->info);
         return output(out, result);

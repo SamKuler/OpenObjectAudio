@@ -1604,7 +1604,15 @@ struct Panner {
 
 struct EarRenderer::ObjectPanner : Panner<ObjectCalculator> {
     using Panner::Panner;
+    ObjectPanner(const ObjectPanner& source) : Panner(source), history(source.history) {}
     ObjectCalculator::History history;
+
+    // Keep only the current block size. Clones carry the committed gains.
+    struct Buffers {
+        std::uint32_t samples{};
+        std::optional<ObjectBuffer> object;
+        RenderedAudio output{};
+    } buffers;
 };
 struct EarRenderer::AdmDirectPanner : Panner<AdmDirectCalculator> {
     using Panner::Panner;
@@ -1697,6 +1705,11 @@ bool EarRenderer::supports_objects() const noexcept { return objects_ != nullptr
 bool EarRenderer::supports_hoa() const noexcept { return hoa_ != nullptr; }
 bool EarRenderer::supports_adm_direct_speakers() const noexcept { return adm_direct_ != nullptr; }
 
+// The C host owns a copy of every sample before returning these planes.
+void recycle_output(EarRenderer& renderer, RenderedAudio&& audio) noexcept {
+    if (renderer.objects_) renderer.objects_->buffers.output = std::move(audio);
+}
+
 RenderResult EarRenderer::process(const SceneFrame& frame) {
     return process_with_levels(frame, nullptr);
 }
@@ -1724,10 +1737,18 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
     if (epoch_ != info.epoch) return {RenderError::epoch_mismatch, {}};
     if (sample_rate_ != info.sample_rate) return {RenderError::sample_rate_mismatch, {}};
     if (next_sample_ && *next_sample_ != info.start_sample) return {RenderError::discontinuity, {}};
-    RenderedAudio out{info, target_, Planes(target_.size(), std::vector<float>(info.sample_count))};
+    RenderedAudio out{};
+    if (objects_) {
+        auto& buffers = objects_->buffers;
+        if (buffers.samples != info.sample_count) buffers = {info.sample_count};
+        out = std::move(buffers.output);
+    }
+    out.info = info;
+    out.layout = target_;
+    out.planes.resize(target_.size());
+    for (auto& plane : out.planes) plane.assign(info.sample_count, 0.0f);
     std::optional<Planes> diffuse;
     if (decorrelator_) diffuse.emplace(target_.size(), std::vector<float>(info.sample_count));
-    std::optional<ObjectBuffer> buffer;
     // Commit only after all elements and the decorrelator have succeeded.
     // Objects absent from this frame release their history at the same point.
     ObjectCalculator::History next_gains;
@@ -1738,8 +1759,10 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
         try {
             if (const auto* object = std::get_if<MonoObject>(&element.content)) {
                 if (!objects_) return {RenderError::unsupported_object_layout, {}, element.id};
-                if (!buffer) buffer.emplace(target_.size(), info.sample_count);
                 auto& calculator = objects_->get();
+                auto& buffer = objects_->buffers.object;
+                if (!buffer) buffer.emplace(target_.size(), info.sample_count);
+                buffer->previous.clear();
                 if (const auto group = calculator.motion_tracks(pending, info); !group.elements.empty()) {
                     auto result = calculator.render_tracks(group, frame, *buffer, out,
                                                            previous.objects_->history, next_gains);
@@ -1804,16 +1827,15 @@ std::uint32_t EarRenderer::pending_tail_samples() const noexcept {
 RenderResult EarRenderer::flush() {
     if (drained_) return {RenderError::drained, {}};
     if (!decorrelator_ || !next_sample_) {
-        drained_ = true;
+        drain();
         return {RenderError::none, {}};
     }
     const auto tail = tail_samples();
     FrameInfo info{epoch_, sample_rate_, *next_sample_, tail, {}};
     RenderedAudio out{info, target_, Planes(target_.size(), std::vector<float>(tail))};
-    auto history = decorrelator_->apply(out.planes, Planes(target_.size(), std::vector<float>(tail)));
-    if (!history) return {RenderError::numeric_overflow, {}};
-    decorrelator_->history = std::move(*history);
-    drained_ = true;
+    if (!decorrelator_->apply(out.planes, Planes(target_.size(), std::vector<float>(tail))))
+        return {RenderError::numeric_overflow, {}};
+    drain();
     return {RenderError::none, std::move(out)};
 }
 
@@ -1822,7 +1844,10 @@ void EarRenderer::reset(std::uint64_t epoch) noexcept {
     next_sample_.reset();
     drained_ = false;
     mix_history_.reset();
-    if (objects_) objects_->history.clear();
+    if (objects_) {
+        objects_->history.clear();
+        objects_->buffers = {};
+    }
     if (hoa_) hoa_->history.clear();
     if (decorrelator_) decorrelator_->clear();
 }
