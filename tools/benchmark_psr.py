@@ -4,7 +4,7 @@
 
 python3 -B tools/benchmark_psr.py --library build/libooa.so --reference old-sdk
 python3 -B tools/benchmark_psr.py --library sdk --native --case alternating paired
-python3 -B tools/benchmark_psr.py --library sdk --native --case four-different four-equator --frames 64 --blocks 32
+python3 -B tools/benchmark_psr.py --library sdk --native --case four-different four-equator four-jump --frames 64 --blocks 32
 
 Each case runs in a fresh process. A separate renderer warms up the first block.
 Timings exclude setup, warm-up, frame creation and DTS decoding. Peak RSS includes
@@ -40,7 +40,7 @@ PATHS = {"A": SWEEP, "B": SWEEP[::-1],
 # four-return share a path but carry distinct signals and gain ramps.
 MULTI = {"two-shared": "AA", "two-crossing": "AB", "three-different": "ACD",
          "four-interleaved": "ABAB", "four-return": "ACDA", "four-different": "ACDE",
-         "four-equator": "ACDE"}
+         "four-equator": "ACDE", "four-jump": "ACDE"}
 # Arc/cap mode, horizontal width, vertical height or aperture (degrees).
 CASES = {
     "point": (False, 0, 0),
@@ -96,6 +96,20 @@ def equator_updates(paths, origin, start, count):
                            origin + t, origin + t + step, endpoint(t), endpoint(t + step))
 
 
+def jump_updates(paths, origin, start, count):
+    """Move each source by a golden angle per sample, independent of the block boundaries."""
+    from ooa import scene as s
+
+    for track, path in enumerate(paths):
+        for i in range(start, start + count):
+            # Keep the orbit duration fixed across all block sizes and seeks.
+            t = (i + track * 217) % 2048
+            az = t * math.pi * (3 - math.sqrt(5))
+            point = s.Endpoint((-math.sin(az), math.cos(az), .52 * math.sin((t + .125) * .47)), 1.)
+            yield s.Update(path.element_id, "physical_linear", "initial" if i == start else "update",
+                           origin + i, origin + i, point, point)
+
+
 def synthetic_cycle(case, args, origin):
     from ooa import scene as s
 
@@ -144,6 +158,8 @@ def synthetic_cycle(case, args, origin):
         frame_motions = motions
         if case == "four-equator":
             frame_motions = tuple(equator_updates(motions, origin, start, n))
+        elif case == "four-jump":
+            frame_motions = tuple(jump_updates(motions, origin, start, n))
         elif case == "steps":
             t = math.tau * (start // n) / args.blocks
             point = s.Endpoint((math.cos(t), math.sin(t), math.sin(3 * t)), 1.)
