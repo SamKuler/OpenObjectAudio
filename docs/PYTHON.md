@@ -290,6 +290,7 @@ def play_segments(library, init, segments, write_pcm):
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
 | `trim_layout="5.1.4"` 等具名布局 | 1.125 | `ac4_oamd_layout_trim` | 用 `library.can_decode_ac4_oamd_layout_trim()` 查询。直接对象绑定及 A-JOC 对象的增益含[所选布局的默认或自定义 trim](formats/ac4-oamd.md#按扬声器布局选择-trim) |
+| `trim_layout="5.1.4", bind_zones=True` | 1.127 | `ac4_oamd_snap_trim` | 用 `library.can_decode_ac4_oamd_snap_trim()` 查询。在所选布局中，吸附点使用[目标扬声器位置计算 trim](formats/ac4-oamd.md#按吸附目标计算-trim) |
 | `library.can_decode_ac4_oamd_trim()` | 1.124 | `ac4_oamd_trim` | 绑定时对动态对象应用[九个配置共用的环绕与高度衰减](formats/ac4-oamd.md#布局无关的自定义-trim) |
 | `library.can_decode_ac4_oamd_warp()` | 1.123 | `ac4_oamd_warp` | 关闭 trim 的动态对象[前后坐标变换](formats/ac4-oamd.md#前后坐标变换)。绑定选项保持不变 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
@@ -527,6 +528,7 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `bed=False, objects=False`（默认） | `mpegh_fd`，ABI 1.63 | CICP 2 的单个立体声对（CPE），输出顺序为 `("L", "R")` |
 | `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个 CICP 声道组，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
 | `bed=True, downmix_layout=2` | `mpegh_fd_bed_downmix`，ABI 1.108 | 按码流中的[被动下混矩阵](formats/mpegh-main.md#声床下混矩阵)输出目标声床，例中为立体声 |
+| `bed=True, downmix_layout=2`，多个声道组 | `can_decode_mpegh_group_downmix()`，ABI 1.127 | [每个组按各自布局解析编码矩阵](formats/mpegh-main.md#多个声道组的下混)，显式选择共同目标 |
 | `bed=True, downmix_layout=2, active_downmix=True` | `can_decode_mpegh_active_downmix()`，ABI 1.124 | 允许所选矩阵执行[主动下混](formats/mpegh-main.md#主动下混) |
 | `bed=True, downmix_layout=2, downmix_eq=True` | `can_decode_mpegh_downmix_eq()`，ABI 1.120 | 为所选矩阵启用[逐输入声道的频变均衡](formats/mpegh-main.md#输入均衡器) |
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
@@ -577,7 +579,7 @@ with library.mpegh_reader(bed=True) as reader:
                 print(label, "peak", max(map(abs, block.pcm[i::block.channels]), default=0.0))
 ```
 
-`downmix_layout` 在两种输入模式下都可用，要求 `bed=True, mae=False`。省略时保留原声床。传入 1–63 的整数时，读取器按目标 CICP 布局选择矩阵。当前支持 CICP 1–7、9–12、14 和 16–19，目标声道数须少于源声道数，均计入 LFE。输出 PCM 和扬声器顺序对应目标布局，采样时钟沿用源声床。
+`downmix_layout` 在两种输入模式下都可用，要求 `bed=True, mae=False`。单组输入省略目标布局时保留原声床。多组输入须显式指定共同目标，使用 `library.can_decode_mpegh_group_downmix()` 查询，能力键为 `mpegh_fd_group_downmix`。传入 1–63 的整数时，读取器按目标 CICP 布局选择矩阵。当前支持 CICP 1–7、9–12、14 和 16–19，目标声道数须少于源声道数，均计入 LFE。输出 PCM 和扬声器顺序对应目标布局，采样时钟沿用源声床。
 
 `downmix_eq=True` 需要显式指定 `downmix_layout`。用 `library.can_decode_mpegh_downmix_eq()` 或 `library.capability_report()["mpegh_fd_downmix_eq"]` 查询支持情况。默认的 `downmix_eq=False` 接收平坦响应，所选矩阵需要频变均衡时返回 `unsupported`。
 
@@ -937,6 +939,8 @@ if library.abi >= (1, 94) and library.can_decode_dts_exss_mix_resample():
 若最后一组 Core 缺片，排空会报告 `truncated`。例如每组 4 个 AU，预卷首包后再提交 6 个正式 AU，读取器持有首组的 3 个正式 AU 和下一组的 3 片。此时排空，诊断的 `access_unit` 为 6，`byte` 指向已提交数据末尾，`sample` 指向第二组起点。
 
 默认值 `False` 沿用原有行为，遇到异频资产时报告 `unsupported`。显式启用时，其他采样率组合或中途改变资产采样率也会报告 `unsupported`。参数须为布尔值，其他类型触发 `TypeError`。在其他呈现上启用会触发 `ValueError`。库缺少该能力时，`ooa.CapabilityError.feature` 为 `"dts_exss_mix_resample"`。
+
+独立 XLL 声床与类型 `000` 的矩阵输入可以在停用期间继续预取。选择这些资产时，读取器优先使用本地完整帧，跨包接续须满足[同一资产、时钟和声道配置](formats/dts.md#混音资产的停用预卷)。随机访问时，预卷应从覆盖所需前缀的 AU 开始。
 
 #### ExSS 混音前动态范围压缩
 

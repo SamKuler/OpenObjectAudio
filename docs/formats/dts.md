@@ -345,6 +345,8 @@ ooa streams decode dts-mix main.dts mix.f32le --presentation 0 --external second
 
 ## 原生 DTS Express
 
+[残差层边界](dts-express-residual.md)说明 Grid1 和 TS2 的三字节零前瞻、重排编号与独立编码器的逐路对照。
+
 `ooa streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
 
 ### Express 内嵌立体声
@@ -1259,7 +1261,7 @@ python3 -B tests/dts_xxch_reference_extensions.py build-core/ooa_streams --ffmpe
 
 [X96](../../tests/dts_x96_tests.cpp) 和 [XXCH](../../tests/dts_xxch_sets_tests.cpp) 的 44.1 与 48 kHz 系列测试使用相同的非静音码字，覆盖时钟继承和重置。12 对自写码流通过 15 条解码路径对照 FFmpeg 9.1 定点输出，604,160 个 Q23 比对点相同。[LFF=1](../../tests/dts_core_lfe_tests.cpp) 单独对照浮点输出，26 份码流的 92,160 个低频样本最大绝对差为 2.53 个 Q23 单位。零分配子带按随机分布验证，归一化 RMS 实测 0.2900，外部输出 0.2884，均匀分布理论值约 0.2887。
 
-[libdcaenc 对照](../../tests/dts_core_reference.py)预先计算 M、S，并分别以 AMODE 2、3 编码。32、44.1、48 kHz 各选两种合成滤波器，按 512 点延迟对齐原始信号，逐路信噪比均超过 40 dB。结束调用交付的尾音与显式补送一个静音窗口逐样本一致。按测试时序拼接两种模式的原始 AU，输出与固定 AMODE 2、切换 SUMF 的对照相同。[原始 AMODE 3 与自写 XBR](dts-independent.md#原生和差-core-与自写-xbr)另验八种 ExSS 资产时钟。含和差及非零修正的完整独立编码样本仍待验证。
+[libdcaenc 对照](../../tests/dts_core_reference.py)预先计算 M、S，并分别以 AMODE 2、3 编码。32、44.1、48 kHz 各选两种合成滤波器，按 512 点延迟对齐原始信号，逐路信噪比均超过 40 dB。结束调用交付的尾音与显式补送一个静音窗口逐样本一致。按测试时序拼接两种模式的原始 AU，输出与固定 AMODE 2、切换 SUMF 的对照相同。[原始 AMODE 3 与自写 XBR](dts-independent.md#原生和差-core-与自写-xbr)另验八种 ExSS 资产时钟。[Subwoofa 原生编码](dts-independent.md#subwoofa-原生和差与有损扩展)覆盖由调用方指定 AMODE 3 且带非零 XBR、X96 或 XXCH 的组合。由编码器自主选择的 SUMF、SUMS 以及跨 XXCH 组的联合编码仍需独立原件。
 
 [自写 XXCH 码流](../../tests/fixtures/dts_xxch.hpp)覆盖表 E-2 的六种组合。各取三个连续 AU，合组后环绕的 98,304 个 Q23 声道样本按扬声器身份重排后与 FFmpeg 9.1 定点输出逐样本一致。[分组测试](../../tests/dts_xxch_sets_tests.cpp)用等价合组信号与独立逆混公式验收两组的顺序、交换和级联。[联合编码测试](../../tests/dts_xxch_joint_tests.cpp)单独核对低带引用。[容器测试](../../tests/dts_hra_container.py)比较裸流、普通和分片 MP4、Matroska 的采样率、各声道 PCM、编辑与重复区间导出。
 
