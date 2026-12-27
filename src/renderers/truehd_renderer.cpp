@@ -48,18 +48,19 @@ struct TruehdRenderer::State {
     };
     // Both coded offsets are bounded by 2047 samples.
     std::deque<Event> pending;
-    // A later AU can announce the same future payload with a shorter
-    // outer offset. Keep only the last declaration and the one attribute
-    // the first block can inherit from an earlier payload.
+    // Divergence is the only object attribute inherited across payloads.
+    using Divergence = std::array<OamdValue<double>, TruehdPcmResult::max_channels>;
     struct Announcement {
         std::uint64_t anchor, key;
         std::uint8_t primary_code, secondary_code;
         EmdfPayloadConfig config;
         std::vector<std::uint8_t> payload;
-        std::array<OamdValue<double>, TruehdPcmResult::max_channels> divergence{};
+        Divergence divergence{};
         bool operator==(const Announcement&) const = default;
     };
     std::optional<Announcement> announced;
+    Divergence last_divergence{};
+    std::vector<Announcement> earlier_announcements;
     oamd_render::Ramp ramp;
     // A finite Evolution payload covers [anchor, end) on the unwrapped
     // source clock. Its successor must take over at exactly end.
@@ -81,6 +82,9 @@ struct TruehdRenderer::State {
 
     std::string_view schedule(const TruehdPcmResult& au) {
         if (au.uninterpreted_extra) return "uninterpreted_extra";
+        // Outer offsets are nonnegative. Only anchors still reachable from
+        // this AU can recur, even if inner delays put the anchors out of order.
+        std::erase_if(earlier_announcements, [&](const auto& a) { return a.anchor < au.output_sample; });
         if (!au.oamd) return {};
         const auto& metadata = *au.oamd;
         const auto& frame = metadata.frame;
@@ -104,12 +108,22 @@ struct TruehdRenderer::State {
         current.config.sample_offset.reset(); // Compared on the absolute clock.
         std::ranges::transform(first.objects, current.divergence.begin(), &OamdObjectState::divergence);
         if (announced == current) return {};
+        // The decoder reads A, B, A in coded order. The replay of A must
+        // leave B's final divergence intact for the next payload to inherit.
+        const auto& last = objects->updates.back().objects;
+        if (std::ranges::find(earlier_announcements, current) != earlier_announcements.end() &&
+            std::ranges::equal(last, std::span{last_divergence}.first(au.channels),
+                               {}, &OamdObjectState::divergence))
+            return {};
         // A restatement at a new time still starts a ramp. For a single
         // update the last scheduled matrix is its target, even if the
         // previous activation is pending or its ramp is incomplete.
         const bool same_target = objects->updates.size() == 1 && announced &&
                                  announced->payload == current.payload && announced->divergence == current.divergence;
+        if (announced && announced->anchor >= au.output_sample + au.frames)
+            earlier_announcements.push_back(std::move(*announced));
         announced = std::move(current);
+        std::ranges::transform(last, last_divergence.begin(), &OamdObjectState::divergence);
         if (coverage && anchor + timing.pcm_samples(first.start_sample) != coverage->end)
             return "unsupported_oamd_duration";
 
@@ -264,6 +278,7 @@ void TruehdRenderer::reset(std::uint64_t epoch) noexcept {
     st.decoder.reset();
     st.pending.clear();
     st.announced.reset();
+    st.earlier_announcements.clear();
     st.ramp = {};
     st.coverage.reset();
     st.failure = {};

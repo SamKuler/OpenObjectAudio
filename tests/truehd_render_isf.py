@@ -320,12 +320,15 @@ def changing_reference(fmt, stream, controls, scale, clock, target, profile):
 EXEMPT = ({0, 3, 7, 11, 13}, {1, 5, 8, 12}, {2, 4, 9, 14})
 
 
-def shared_angular_stream(clock):
+def shared_angular_stream(clock, *, interleaved=False):
     """96 kHz SR7530. FBA masks 15, 14 and 12 share a changing prefix."""
     # Each declaration has two blocks. At the second, every third slot
     # switches off, the next moves to -6 dB, the last reuses its gain.
     timing = '0101001' + '0000001110001' + '0000011110000' + '1'
     events = {}
+    # AU 1 and AU 2 optionally queue both transitions. AU 7 and AU 8 then
+    # restate the earlier one while its successor is already pending.
+    announcements = ((0,), (1, 7, 8), (2, 15, 16)) if interleaved else ((0,), (7, 8), (15, 16))
     scale = 1 if clock == 'pcm' else 2
     for phase, (anchor, end) in enumerate(((0, 685), (653, 1319), (1287, 1920))):
         second = ('10', '001' + '10010100' + '10', '0100')
@@ -335,7 +338,7 @@ def shared_angular_stream(clock):
         # Odd PCM instants round up when authored on the metadata clock.
         start = (anchor + scale - 1) // scale
         duration = (end + scale - 1) // scale - start
-        for au in ((0,), (7, 8), (15, 16))[phase]:
+        for au in announcements[phase]:
             events[au] = evolution(payload, start - au * 80 // scale, duration=duration)
 
     data, sources = bytearray(), []
@@ -398,7 +401,7 @@ def shared_reference(sources, clock, target, profile):
 class TruehdRenderIsfTests(RenderCase):
     def test_angular_controls_after_shared_matrix_reassignment(self):
         for clock in ('pcm', 'metadata-48k'):
-            data, sources = shared_angular_stream(clock)
+            data, sources = shared_angular_stream(clock, interleaved=True)
             for target, profile, name in (('2.0', 3, 'ooa-isf-reference-v1'),
                                           ('7.1.4', 3, 'ooa-isf-reference-v1'),
                                           ('9.1.6', 4, 'ooa-isf-916-approx-v1'),

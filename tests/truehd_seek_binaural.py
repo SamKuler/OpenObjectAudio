@@ -202,15 +202,16 @@ class BinauralSeekTests(SeekCase):
         poses = [(0, turn(.7)), (257, turn(-1, .2)), (740, turn(.8)), (980, turn(-.3))]
         cuts = [(732, 1), (295, 16), (10, 62), (335, 47), (0, 733), (10, 62)]
         for clock in ('pcm', 'metadata-48k'):
-            stream, sources = shared_angular_stream(clock)
+            stream, sources = shared_angular_stream(clock, interleaved=True)
             raw = b''.join(struct.pack('<15f', *row) for row in sources)
             self.check_ranges(stream, raw, 15, [(1279, 82), (0, 1893), (636, 91)],
                               '--presentation', '3', '--interval', '80')
             movie = retimed(access_units(stream), 96000, rate=96000, movie_clock=96000, edits=edits)
             options = ('--profile', 'ooa-isf-reference-v1', '--evolution-clock', clock)
-            # The speaker test checks this 7.1.4 bed against signed matrix
-            # arithmetic. Filter all 1893 frames at once on the scene API.
-            bed = self.render(stream, '7.1.4', *options)
+            # Render the same transitions in announcement order for the
+            # reference. Filter all 1893 frames at once on the scene API.
+            ordered, _ = shared_angular_stream(clock)
+            bed = self.render(ordered, '7.1.4', *options)
             rows = list(struct.iter_unpack('<12f', bed))
             filtered = resample(rows + [(0.,) * 12], 96000, 48000)
             scene = self.motion_scene(tuple(array.array('f', column) for column in zip(*filtered)))

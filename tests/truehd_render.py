@@ -93,10 +93,13 @@ def points(first=None, second=None, *, lfe=False, snap=False, timing=INSTANT):
     return dynamic_payload(roles, has_lfe=True, snap=snap, timing=timing)
 
 
-def centre(divergence):
+def centre(divergence, *, switch_off=False):
     # Only the first dynamic slot is active, at the front centre.
-    states = '10' + '0001' + '011111000000100000' + '000100000' + '10'
-    return objects('0001011', states, divergence=divergence)
+    point = '0001' + '011111000000100000' + '000100000'
+    if switch_off:
+        timing = '00' + '001' + '00000000' + '00000100' + '1'
+        return objects('0001011', '1010' + point + '10' + '1010', timing=timing, divergence=divergence)
+    return objects('0001011', '10' + point + '10', divergence=divergence)
 
 
 def timeline(*, last_extra=b'', second_duration=None):
@@ -330,12 +333,53 @@ class RenderTests(RenderCase):
         self.render(stream(0, group=2), error='conflicting_oamd_time')
         self.render(stream(1), error='conflicting_oamd_time')
 
+    def test_interleaved_announcements(self):
+        # The anchors are 120 and 64. The three-block delay puts the
+        # second activation at 160. AU 2 replays the first declaration.
+        values = (0, 96, 0)
+        left = points('L')
+        right = points('R', timing='00' + '000' + '000011' + '1110001' + '1')
+        head = fourth(THREE, 0, values=values, steps=(14,)*3, extra=evolution(left, 120, group=1))
+        head += minor(1, values, extra=evolution(right, 24))
+        tail = minor(3, values, extra=evolution(left, 80, group=1)) + minor(4, values) + minor(5, values)
+
+        def stream(offset=40, group=1):
+            return head + minor(2, values, extra=evolution(left, offset, group=group)) + tail
+
+        # Repeating left at a new anchor must switch back at 200.
+        # Reusing the last pending matrix here would keep playing right.
+        expected = [(0,) * 6] * 120
+        for i in range(120, 240):
+            p = (i - 159) / 65 if 160 <= i < 200 else 0
+            expected.append((96/512 * (1-p), 96/512 * p, 0, 0, 0, 0))
+        self.compare(self.render(stream()), expected)
+        self.render(stream(offset=41), error='conflicting_oamd_time')
+        self.render(stream(group=2), error='conflicting_oamd_time')
+
+    def test_repeat_must_preserve_next_divergence_predecessor(self):
+        # A, B, A, C. C inherits A in coded order and B in presentation
+        # order. B begins at full spread, then switches off after 32 samples.
+        values = (0, 96, 0)
+        b = centre('10011', switch_off=True)
+
+        def stream(a):
+            data = fourth(THREE, 0, values=values, steps=(14,)*3, extra=evolution(a, 120))
+            data += minor(1, values, extra=evolution(b, 120))
+            data += minor(2, values, extra=evolution(a, 40))
+            data += minor(3, values, extra=evolution(centre('101'), 80))
+            return data + minor(4, values) + minor(5, values)
+
+        # Only A with zero divergence preserves the last block of B.
+        silent = [(0,)*6]
+        direct = [(0, 0, 96/512, 0, 0, 0)]
+        spread = [(96/512/math.sqrt(2),)*2 + (0,)*4]
+        self.compare(self.render(stream(centre('0'))), silent*120 + direct*40 + spread*32 + silent*8 + direct*40)
+        self.render(stream(centre('10011')), error='conflicting_oamd_time')
+
     def test_repeated_payload_with_different_predecessor(self):
         # Block one inherits divergence. Turning off the point in block
         # two sets the predecessor to zero for the next copy.
-        timing = '00' + '001' + '00000000' + '00000100' + '1'
-        point = '0001' + '011111000000100000' + '000100000'
-        payload = objects('0001011', '1010' + point + '10' + '1010', timing=timing, divergence='101')
+        payload = centre('101', switch_off=True)
         values = (32, 96, -64)
         data = fourth(THREE, 0, values=values, steps=(14,)*3, extra=evolution(centre('10011'), 0))
         data += minor(1, values, extra=evolution(payload, 80))
