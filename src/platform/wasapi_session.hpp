@@ -90,12 +90,12 @@ class Session {
         }
     } prefill_;
 
-    enum class FinalClock { sample, retain };
+    enum class FinalClock { sample, use_last, skip };
 
     struct ClockResult {
         State state;
         std::int32_t error{};
-        FinalClock at_stop{FinalClock::retain};
+        FinalClock at_stop{FinalClock::use_last};
     };
 
     // S_FALSE supplies a valid position and QPC pair. Keep it before the
@@ -118,10 +118,10 @@ class Session {
                 const auto now = Clock::now();
                 // A regression at the deadline still retires the clock.
                 if (now - pump_start >= timeout || now - last_progress_ >= timeout)
-                    return {State::timeout, 0, monotonic ? FinalClock::sample : FinalClock::retain};
+                    return {State::timeout, 0, monotonic ? FinalClock::sample : FinalClock::skip};
                 if (monotonic && position > previous) last_progress_ = now;
             }
-            if (!monotonic) return {State::discontinuity, 0};
+            if (!monotonic) return {State::discontinuity, 0, FinalClock::skip};
             if (hr != 1) break;
         }
         return {State::running, 0};
@@ -177,23 +177,24 @@ class Session {
     Status close(State result, std::int32_t error = 0, FinalClock clock = FinalClock::sample) noexcept {
         if (status_.state == State::running) {
             prefill_ = {};
-            auto cleanup = device_.stop();
+            const auto stop_error = device_.stop();
+            auto cleanup = stop_error;
             // A failed packet can leave previously released frames playing.
             // Stop freezes their position while the original clock is valid.
-            if (!cleanup && result != State::interrupted && clock == FinalClock::sample) {
+            if (!stop_error && result != State::interrupted && clock == FinalClock::sample) {
                 const auto frozen = read_clock();
                 cleanup = frozen.error;
                 if (result == State::stopped) {
                     // Explicit stop releases the queue even at a programme boundary.
                     if (!cleanup && (frozen.state == State::discontinuity || clock_order(status_) > 0))
                         result = State::discontinuity;
-                } else if (frozen.state == State::running && clock_order(status_) >= 0 &&
-                           (!total_ || status_.submitted_frames == total_)) {
-                    // The event may never arrive, or the producer may publish
-                    // the next programme during Stop. Keep the original error.
-                    capture_end(boundary_);
-                }
+                } else clock = frozen.at_stop;
             }
+            // The last valid position may already cover the programme
+            // when GetPosition fails on a precision retry or after Stop.
+            if (!stop_error && clock == FinalClock::use_last && clock_order(status_) >= 0 &&
+                (!total_ || status_.submitted_frames == total_))
+                capture_end(boundary_);
             if (cleanup && !error) {
                 error = cleanup;
                 if (result == State::drained || result == State::stopped) result = Endpoint::failure(error);
@@ -523,7 +524,7 @@ public:
             // The producer may finish or publish the next programme while
             // the last declared packet is still playing.
             if (declared_end) state = capture_end(change);
-            auto result = close(state, 0, FinalClock::retain);
+            auto result = close(state, 0, FinalClock::skip);
             if (!result.hresult) boundary_ = change;
             return result;
         }

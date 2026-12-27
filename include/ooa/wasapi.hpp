@@ -73,8 +73,9 @@ public:
     [[nodiscard]] Status start_with_subformat(const wchar_t* endpoint_id, ooa_transport* queue,
                                               Settings settings, Subformat format);
 
-    // After a clean programme change, renegotiate at the preserved IEC
-    // boundary. Keep the same live queue under exclusive consumption,
+    // Renegotiate at a drained IEC boundary after a successful Stop.
+    // A failed clock reread can leave this boundary intact. Use probe()
+    // to check. Keep the same live queue under exclusive consumption,
     // without a reset or another reader. Release that claim with stop().
     // The new run's submitted frames, device clock and optional total
     // start at zero. Returns invalid_source without a matching boundary.
@@ -102,8 +103,8 @@ public:
 
     // Service one event, or drain the last packet. A temporary GetBuffer
     // failure can defer submission to the next event. Supply a positive,
-    // finite timeout shared by event wait and drain. Reopen from a fresh
-    // AU boundary after failure.
+    // finite timeout shared by event wait and drain. To continue the
+    // same programme after failure, reopen from a fresh AU boundary.
     [[nodiscard]] Status pump(std::uint32_t timeout_ms = 2000) noexcept;
     [[nodiscard]] Status stop() noexcept;
 

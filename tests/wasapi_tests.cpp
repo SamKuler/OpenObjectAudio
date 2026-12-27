@@ -1383,6 +1383,33 @@ struct ManualClock {
     static time_point now() { return time; }
 };
 
+void check_ddplus_resume(auto& session, Endpoint& device, Source& source, const wchar_t* id,
+                         State prior, bool eligible) {
+    using enum Output::Subformat;
+    using Result = Output::Probe::Result;
+    constexpr Output::Settings settings{44100, 0x37, 0, 0, 6144};
+    Bytes joined = device.received;
+    const auto probe = session.probe(id, source.queue, settings, ddplus);
+    ooa_transport_period next{};
+    CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 6144);
+    CHECK(session.pump(80).state == prior);
+    if (!eligible) {
+        CHECK(probe.result == Result::invalid_source);
+        CHECK(session.resume_programme(id, source.queue, settings, ddplus).state == State::invalid_source);
+        return;
+    }
+    CHECK(probe.result == Result::supported);
+    device.wait_error = device.position_error = 0;
+    device.frames = 2048;
+    auto resumed = session.resume_programme(id, source.queue, settings, ddplus);
+    CHECK(resumed.state == State::running && resumed.clock_frequency == 3 * 176400);
+    CHECK(!resumed.clock_position && !resumed.qpc_100ns && ooa::iec::word(device.descriptor, 24) == 0x0a);
+    while (resumed.state == State::running) resumed = session.pump(80);
+    CHECK(resumed.state == State::drained && resumed.submitted_frames == 6144 && resumed.clock_position == 3 * 6144);
+    joined.insert(joined.end(), device.received.begin(), device.received.end());
+    CHECK(joined == source.wire);
+}
+
 // A missing event and a timeout while draining can both leave a whole
 // programme confirmed by Stop. At 176.4 kHz the first DD+ period ends
 // between 10 MHz ticks 348299 and 348300.
@@ -1454,31 +1481,12 @@ void frozen_programme_boundary() {
             CHECK(old.state == (reason == wait_failure ? State::unavailable : expected));
             CHECK(old.hresult == device.wait_error && old.clock_position == frozen);
             CHECK(old.submitted_frames == 6144 && !old.trailing_frames && device.stops == 1);
-            Bytes joined = device.received;
             if (reason == after_stop) {
                 CHECK(session.probe(L"id", source.queue, settings, ddplus).result == Result::invalid_source);
                 source.push(eac3_fixture::five_channel_frame(false, false, 2, 1));
                 source.finish();
             }
-            const auto probe = session.probe(L"id", source.queue, settings, ddplus);
-            ooa_transport_period next{};
-            CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 6144);
-            if (frozen < 348300 || regress) {
-                CHECK(probe.result == Result::invalid_source);
-                CHECK(session.resume_programme(L"id", source.queue, settings, ddplus).state == State::invalid_source);
-                continue;
-            }
-            CHECK(probe.result == Result::supported);
-            CHECK(session.pump(80).state == old.state);
-            device.wait_error = 0;
-            device.frames = 2048;
-            auto resumed = session.resume_programme(L"id", source.queue, settings, ddplus);
-            CHECK(resumed.state == State::running && resumed.clock_frequency == 3 * 176400);
-            CHECK(!resumed.clock_position && !resumed.qpc_100ns && ooa::iec::word(device.descriptor, 24) == 0x0a);
-            while (resumed.state == State::running) resumed = session.pump(80);
-            CHECK(resumed.state == State::drained && resumed.submitted_frames == 6144);
-            joined.insert(joined.end(), device.received.begin(), device.received.end());
-            CHECK(joined == source.wire);
+            check_ddplus_resume(session, device, source, L"id", old.state, frozen >= 348300 && !regress);
         }
     }
 
@@ -1518,6 +1526,59 @@ void frozen_programme_boundary() {
         CHECK(source.api.peek_output(source.queue, &head) == OOA_TRANSPORT_OK);
         CHECK(head.first_carrier_frame == (pending == deferred || pending == split_prefill ? 12288u : 6144u));
         CHECK(session.probe(L"id", source.queue, settings, ddplus).result == Result::invalid_source);
+    }
+}
+
+// Lose the clock during the optional precision retry, or during the
+// frozen read after an accurate event and a temporarily empty queue.
+void lost_programme_clock() {
+    using enum Output::Subformat;
+    enum Loss { event_retry, poll_retry, frozen_retry, frozen_read, failed_stop };
+    struct Disappearing : Endpoint {
+        Loss loss{};
+        std::uint64_t last{};
+
+        int connect(std::uint64_t& frequency) {
+            const auto hr = Endpoint::connect(frequency);
+            if (!starts) frequency = 10'000'000;
+            return hr;
+        }
+        int position(std::uint64_t& value, std::uint64_t& stamp) {
+            const auto hr = Endpoint::position(value, stamp);
+            if (starts != 1 || hr || (loss == poll_retry && !polls)) return hr;
+            value = last;
+            position_error = disconnected;
+            return loss == frozen_read ? 0 : 1;
+        }
+    };
+    constexpr Output::Settings settings{44100, 0x37};
+    for (auto loss : {event_retry, poll_retry, frozen_retry, frozen_read, failed_stop}) {
+        for (auto tick : {348299u, 348300u}) {
+            Source source;
+            source.push(eac3_fixture::five_channel_frame(true, true, 1, 1));
+            const auto publish = [&] {
+                source.push(eac3_fixture::five_channel_frame(false, false, 2, 1));
+                source.finish();
+            };
+            if (loss != frozen_read) publish();
+            Disappearing device;
+            device.frames = 6144;
+            device.loss = loss;
+            device.last = tick;
+            if (loss == frozen_retry) device.wait_error = Endpoint::timed_out;
+            if (loss == failed_stop) device.stop_error = Endpoint::wait_failed;
+            Session session(device);
+            CHECK(session.start(L"old", source.queue, settings, ddplus_atmos).state == State::running);
+            const auto old = session.pump(1000);
+            const auto expected = loss == frozen_read ? State::underrun : State::interrupted;
+            CHECK(old.state == (loss == frozen_retry ? State::timeout : expected));
+            CHECK(old.hresult == (loss == frozen_retry ? Endpoint::timed_out : Endpoint::disconnected));
+            CHECK(old.submitted_frames == 6144 && old.clock_position == tick && old.clock_frequency == 10'000'000);
+            CHECK(old.qpc_100ns == (loss == poll_retry ? 2u : 1u) && device.reads == old.qpc_100ns + 1);
+            CHECK(device.stops == 1 && !device.active);
+            if (loss == frozen_read) publish();
+            check_ddplus_resume(session, device, source, L"new", old.state, tick == 348300 && loss != failed_stop);
+        }
     }
 }
 
@@ -2175,6 +2236,7 @@ int main() {
     clock_overrun();
     clock_tick_boundary();
     frozen_programme_boundary();
+    lost_programme_clock();
     declared_programme_tail();
     drain_deadline();
     stalled_drain();
