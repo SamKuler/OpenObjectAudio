@@ -83,7 +83,9 @@ ooa streams decode ac4-ajoc-wet movie.mp4 objects.f32le --coded-stream 1 --timel
 
 两种模式均导出对象干声，`--timeline movie` 按编辑列表选取、重排、重复片段或插入静音。需要[按扬声器布局选择 trim](ac4-oamd.md#按扬声器布局选择-trim)时，使用 C 或 Python 对象读取器逐个提交解封装后的 MP4 样本。宿主按编码时钟渲染对象，再按电影时间轴取样。
 
-这两种模式下，JSON 的 `slot_ranges` 按输出 PCM 帧编号列出 `first_frame`、`frames` 和交错顺序的 `slots`。各路以 `kind` 区分床（`speaker` 和缺省为 0 的 `instance`）、ISF（`format`、`ring`、`number`）和动态点（`ordinal`）。相邻且身份完全相同的区间合并，床实例变化时另起区间。空编辑写入静音并留出身份区间的空隙。[直接对象测试](../../tests/ac4_objects_cli.py)逐字节核对跨帧选取、空编辑和重复片段，并检查同宽床更换实例后的区间边界。
+这两种模式下，JSON 的 `slot_ranges` 按输出 PCM 帧编号列出 `first_frame`、`frames` 和交错顺序的 `slots`。各路以 `kind` 区分床（`speaker` 和缺省为 0 的 `instance`）、ISF（`format`、`ring`、`number`）和动态点（`ordinal`）。相邻且身份与来源完全相同的区间合并，床实例变化时另起区间。空编辑写入静音并留出身份区间的空隙。[直接对象测试](../../tests/ac4_objects_cli.py)逐字节核对跨帧选取、空编辑和重复片段，并检查同宽床更换实例后的区间边界。
+
+[`ac4-main` 的来源字段](ac4-ajoc.md#声道组与信号来源)跟随输出片段。表 E.15 的直接动态子流声明描述对象类别，各组的实际路数由 TOC 给出。例如，两个对象组之间夹一个立体声组，两侧共有三个动态点和一路独立低频。序号 0 拼接时，前组从一个动态点变为两个，后组从两个变为一个，独立低频从前组移至后组。输出保持六路，低频仍排首位，立体声掩码由 `0x0c` 变为 `0x18`。跨拼接重复剪辑时，每个 `slot_ranges` 区间标明对应掩码。若后段剪辑的起止时刻向上取整后落在同一 PCM 边界，输出只含前段，顶层掩码为 `0x0c`。[普通和分片 MP4 回归](../../tests/ac4_adaptive.py)覆盖整帧、两片、四片传输和非零 `tfdt`。
 
 [直接对象 QMF](ac4.md#直接对象的-qmf-时钟)、自适应 Core 和 Full 都在 QMF 处理和重采样后执行电影时间轴编辑。[Core 验证](../../tests/ac4_adaptive_core.py)按下混信号宽度检查跨帧片段、重复片段和静音。
 

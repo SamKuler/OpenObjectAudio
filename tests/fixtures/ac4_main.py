@@ -134,6 +134,25 @@ def unit(seq, groups, **options):
     return b''.join(fragments(seq, groups, **options))
 
 
+def regrouped(index, fraction, widths=(1, 1, 2)):
+    """Two programmes with opposite group orders. Move a point and the LFE across a stereo pair."""
+    from fixtures.ac4_direct import DYNAMIC
+    from fixtures.ac4_hfr import RATES
+
+    audio = RATES.get((index, fraction), index)
+    packets = []
+    for i, (seq, left) in enumerate(zip((0, 1, 0), widths, strict=True)):
+        def points(count, offset):
+            role = DYNAMIC_LFE if count == 1 else DYNAMIC
+            return direct(seq, (count,), (role,), index=audio, offset=offset)
+
+        groups = (points(left, 7), channels(seq, 1, index=audio), points(3-left, 23))
+        packets.extend(fragments(seq, groups, index=index, fraction=fraction, reverse=True,
+                                 config=5, classifiers=(1, 4, 1), other_refs=(2, 1, 0),
+                                 gains=(12, 24, 0) if not i else 'keep'))
+    return packets
+
+
 def dsi(index, fraction, groups, *, classifiers=None, compat=7, stereo=False, core=None,
         multi_pid=False, differs=True):
     """E.10–11. Each group is a channel mask or (adaptive inputs, A-JOC rows, composition) tuples."""

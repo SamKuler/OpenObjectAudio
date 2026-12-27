@@ -1648,17 +1648,24 @@ bool ac4_main_format(std::string_view format) {
 // Edits can repeat or reorder the same source. Keep a range only where
 // the assignment changes or where the movie leaves a gap between writes.
 struct Ac4Assignments {
+    struct Sources {
+        unsigned groups{}, direct{};
+        std::uint64_t channel_mask{};
+        bool operator==(const Sources&) const = default;
+    };
     struct Range {
         std::uint64_t end;
         std::vector<OamdSlot> slots;
         bool distribute_bed_channels;
+        Sources sources;
     };
     std::map<std::uint64_t, Range> output;
 
-    void record(std::uint64_t first, std::uint64_t count, const std::vector<OamdSlot>& slots, bool distribute) {
+    void record(std::uint64_t first, std::uint64_t count, const std::vector<OamdSlot>& slots, bool distribute,
+                Sources sources) {
         if (slots.empty()) return;
         const auto same = [&](const Range& range) {
-            return range.distribute_bed_channels == distribute && range.slots == slots;
+            return range.sources == sources && range.distribute_bed_channels == distribute && range.slots == slots;
         };
         auto after = output.lower_bound(first);
         auto end = first + count;
@@ -1674,10 +1681,25 @@ struct Ac4Assignments {
                 return;
             }
         }
-        output.emplace_hint(after, first, Range{end, slots, distribute});
+        output.emplace_hint(after, first, Range{end, slots, distribute, sources});
     }
 
-    void report(std::ostream& out, bool include_distribution) const {
+    void report(std::ostream& out, bool include_distribution, bool grouped) const {
+        // Two identical L/R beds can exchange their channel and object
+        // sources at a splice. Describe only the ranges actually exported.
+        const auto describe = [&](const Range& range) {
+            const auto& [groups, direct, mask] = range.sources;
+            if (grouped) {
+                const auto count = std::popcount(mask);
+                out << R"(,"channel_signal_mask":)" << mask << R"(,"channel_signal_count":)" << count
+                    << R"(,"object_signal_count":)" << range.slots.size() - count;
+            }
+            if (groups) out << R"(,"main_groups":)" << groups << R"(,"direct_object_count":)" << direct;
+        };
+        const bool varying = std::ranges::any_of(output, [&](const auto& item) {
+            return item.second.sources != output.begin()->second.sources;
+        });
+        if (!varying && !output.empty()) describe(output.begin()->second);
         // TS 103 190-2 tables 64–66, in OamdSpeaker order.
         constexpr const char* names[]{"L", "R", "C", "LFE", "Ls", "Rs", "Lb", "Rb", "Tfl",
                                       "Tfr", "Tsl", "Tsr", "Tbl", "Tbr", "Lw", "Rw", "LFE2"};
@@ -1685,6 +1707,7 @@ struct Ac4Assignments {
         for (const auto& [first, range] : output) {
             if (first != output.begin()->first) out << ',';
             out << R"({"first_frame":)" << first << R"(,"frames":)" << range.end - first;
+            if (varying) describe(range);
             if (include_distribution)
                 out << R"(,"distribute_bed_channels":)" << (range.distribute_bed_channels ? "true" : "false");
             out << R"(,"slots":[)";
@@ -1728,7 +1751,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     decoder.set_allow_direct_dual_lfe(direct && bind_slots);
     decoder.set_allow_wide_objects(bind_slots && (direct || reconstruct));
     decoder.set_allow_distributed_beds(distributed);
-    unsigned downmix_count{}, max_decorrelators{}, main_groups{}, direct_count{};
+    unsigned downmix_count{}, max_decorrelators{};
     unsigned min_downmix = std::numeric_limits<unsigned>::max(), max_downmix{};
     PcmExport sink{output, preroll};
     std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
@@ -1736,12 +1759,14 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         std::uint64_t offset;
         std::vector<OamdSlot> slots;
         bool distribute_bed_channels;
+        Ac4Assignments::Sources sources;
     };
     std::deque<Pending> pending;
     Ac4Assignments assignments;
     const auto emit = [&](std::span<float> pcm) {
         sink.emit(pcm, decoder.channels(), [&](std::uint64_t first, std::uint64_t count) {
-            assignments.record(first, count, pending.front().slots, pending.front().distribute_bed_channels);
+            const auto& source = pending.front();
+            assignments.record(first, count, source.slots, source.distribute_bed_channels, source.sources);
         });
         pending.pop_front();
     };
@@ -1777,20 +1802,23 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         }
         if (!result.error.empty()) fail(group_offset, result.error);
         if (decoder.assembling()) return;
+        Ac4Assignments::Sources sources;
         if (core || adaptive_core || reconstruct) {
             downmix_count = 0;
-            main_groups = static_cast<unsigned>(input.program().groups.size());
-            direct_count = 0;
+            if (main) {
+                sources.groups = static_cast<unsigned>(input.program().groups.size());
+                sources.channel_mask = decoder.channel_signal_mask();
+            }
             for (const auto group : input.program().groups)
                 for (const auto& audio : info.groups[group].audio) {
                     if (audio.ajoc) downmix_count += audio.ajoc_downmix_count;
-                    else direct_count += audio.object_count;
+                    else sources.direct += audio.object_count;
                 }
             min_downmix = std::min(min_downmix, downmix_count);
             max_downmix = std::max(max_downmix, downmix_count);
         }
         if (wet) max_decorrelators = std::max(max_decorrelators, result.decorrelators);
-        pending.push_back({group_offset, std::move(result.slots), result.distribute_bed_channels});
+        pending.push_back({group_offset, std::move(result.slots), result.distribute_bed_channels, sources});
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
         max_level = std::max(max_level, result.input.dialnorm_dbfs);
         drc_frames += result.input.drc;
@@ -1856,18 +1884,10 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     }
     if (core || adaptive_core || reconstruct)
         summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
-    if (grouped) {
-        const auto mask = decoder.channel_signal_mask();
-        const auto count = std::popcount(mask);
-        summary << R"(,"channel_signal_mask":)" << mask << R"(,"channel_signal_count":)" << count
-                << R"(,"object_signal_count":)" << decoder.channels() - count;
-    }
-    if (main)
-        summary << R"(,"main_groups":)" << main_groups << R"(,"direct_object_count":)" << direct_count
-                << R"(,"group_gains_applied":true)";
+    if (main) summary << R"(,"group_gains_applied":true)";
     if (min_downmix < max_downmix)
         summary << R"(,"min_ajoc_downmix_count":)" << min_downmix << R"(,"max_ajoc_downmix_count":)" << max_downmix;
-    if (bind_slots) assignments.report(summary, distributed);
+    if (bind_slots) assignments.report(summary, distributed, grouped);
     if (wet) summary << R"(,"max_decorrelators":)" << max_decorrelators;
     if (adaptive_core) summary << R"(,"downmix_order":"qin")";
     const bool dual_lfe = decoder.channel_mode() == ac4::AsfDecoder::object_dual_lfe_first;

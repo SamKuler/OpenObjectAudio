@@ -363,7 +363,25 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
     if (signals.downmix > 16 || signals.rows + pass_through > limit)
         return {"unsupported AC-4 main object presentation width"};
 
-    if (main_groups_.empty()) {
+    const auto& frame = input.info.frame;
+    if (main_groups_.empty() || (!frame.sequence_counter && !assembling())) {
+        // Part 1 §6.2.19. A splice can repartition the same host bus.
+        // Complete the previous groups with their own gains and LFE order
+        // before replacing them. Only the transmission phase carries over.
+        FrameClock phase;
+        if (!main_groups_.empty()) {
+            const auto& previous = main_groups_.front();
+            if (input.selected && previous.source_.id != p.id)
+                return {"unsupported AC-4 presentation identity change"};
+            if (rate_ != frame.sample_rate || transmission_index_ != frame.frame_rate_index ||
+                fraction_ != p.rate_fraction)
+                return {"unsupported AC-4 main programme clock change"};
+            if (signals.rows + pass_through != channels_ - lfe_.has_value() ||
+                signals.lfe + signals.channel_lfe != lfe_.has_value())
+                return {"unsupported AC-4 output layout change"};
+            phase = previous.clock_;
+            close_main_segment();
+        }
         main_coding_ = std::move(coding);
         main_groups_ = std::vector<AsfDecoder>(p.groups.size());
         // Pseudocodes 25–26. Any direct or adaptive group suppresses
@@ -371,6 +389,7 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
         for (unsigned i = 0; i < main_groups_.size(); ++i) {
             auto& decoder = main_groups_[i];
             decoder.group_ = i;
+            decoder.clock_ = phase;
             decoder.shape_ = Ac4Audio{.lfe = signals.lfe != 0, .ajoc_static_downmix = signals.fixed};
             decoder.allow_hfr_ = allow_hfr_;
             decoder.allow_direct_lfe_ = true;
@@ -458,7 +477,21 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
     result.distribute_bed_channels = distribution.value_or(false);
     main_gains_.push_back(result.input.group_gains_db);
     result.pcm = join_main(pcm);
+    if (result.pcm.empty()) result.pcm = take_closing();
     return result;
+}
+
+void AsfDecoder::close_main_segment() {
+    try {
+        while (!main_gains_.empty()) {
+            std::vector<std::vector<float>> pcm;
+            for (auto& group : main_groups_) pcm.push_back(group.finish());
+            closing_.push_back(join_main(pcm));
+        }
+    } catch (const PcmOverflow& error) {
+        // Earlier short segments can still be waiting for delivery.
+        throw PcmOverflow{PcmOverflow::filter, static_cast<unsigned>(closing_.size()) + error.preceding};
+    }
 }
 
 // §4.8.4. A group gain scales its whole output interval. Each group
@@ -1070,7 +1103,7 @@ std::vector<float> AsfDecoder::take_closing() {
 }
 #endif
 
-// Codec and width are fixed per main group. Apply the same permutation
+// Codec and width are fixed within a segment. Apply the same permutation
 // as join_main so a bed in OAMD never counts as a channel-coded signal.
 std::uint64_t AsfDecoder::channel_signal_mask() const noexcept {
     std::uint64_t mask{};
@@ -1089,11 +1122,7 @@ std::uint64_t AsfDecoder::channel_signal_mask() const noexcept {
 
 std::vector<float> AsfDecoder::finish() {
 #ifdef OOA_HAVE_AC4_AJOC
-    if (!main_groups_.empty()) {
-        std::vector<std::vector<float>> pcm;
-        for (auto& group : main_groups_) pcm.push_back(group.finish());
-        return join_main(pcm);
-    }
+    if (!main_groups_.empty()) close_main_segment();
     if (!qmf_.empty()) close_segment();
     if (!closing_.empty()) return take_closing();
 #endif

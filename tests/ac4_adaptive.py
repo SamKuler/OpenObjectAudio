@@ -147,6 +147,83 @@ class AdaptiveCli(AjocFile):
                     self.run_file(track(frames, 11, 4, dsi=wrong), '--coded-stream', '1',
                                   kind='ac4-main', reject=True)
 
+    def test_regrouped_main_movie(self):
+        from ac4_direct_substreams_mp4 import CONTAINERS, fragmented
+        from ac4_hfr_movie import track
+        from fixtures.ac4_main import dsi, regrouped
+
+        # DSI E.15 identifies direct dynamic substreams, not their
+        # individual widths. Both sides have three points, stereo and LFE.
+        options = ('--presentation-id', '7')
+        cut, stride = 3203, 6*4
+        for index, fraction in CONTAINERS:
+            parts = regrouped(index, fraction)
+            fixed = [self.run_file(b''.join(regrouped(index, fraction, (n,)*3)), *options, kind='ac4-main')
+                     for n in (1, 2)]
+            before, after = [pcm for _, pcm in fixed]
+            expected = before[:cut*stride] + after[cut*stride:]
+            slots = {r['channel_signal_mask']: r['slot_ranges'][0]['slots'] for r, _ in fixed}
+            self.assertNotEqual(slots[12], slots[24])
+            record = dsi(index, fraction, (((0, 0, 4),), 1, ((0, 0, 4),)), classifiers=(1, 4, 1))
+            for origin in (0, 2**55+7):
+                def movie(edits):
+                    absolute = [(duration, origin+t if t >= 0 else t) for duration, t in edits]
+                    if origin:
+                        return fragmented(parts, index, fraction, dsi=record, origin=origin, edits=absolute,
+                                          splits=(2*fraction,))
+                    return track(parts, index, fraction, dsi=record, movie_scale=240000, edits=absolute)
+
+                def export(data, *args):
+                    return self.run_file(data, *options, '--coded-stream', '1', *args, kind='ac4-main')
+
+                with self.subTest(index=index, fraction=fraction, origin=origin):
+                    # Replay a splice, with an empty edit and a media
+                    # interval shorter than a sample between the cuts.
+                    cross = (50, 5*(cut-4))
+                    data = movie([(35, 5*(cut+3)), cross, (6, -1), (1, 5*(cut+7)+1), (38, 5*(cut-10)), cross])
+                    report, coded = export(data, '--preroll', '2')
+                    self.assertEqual(coded, expected[cut*stride:])
+                    self.assertEqual((report['channel_signal_mask'], report['access_units']), (24, 1))
+                    result, pcm = export(data, '--timeline', 'movie')
+                    excerpt = expected[(cut-4)*stride:(cut+6)*stride]
+                    samples = struct.unpack('<60f', excerpt)
+                    self.assertTrue(all(any(samples[ch::6]) for ch in range(6)))
+                    self.assertEqual(pcm, expected[(cut+3)*stride:(cut+10)*stride] + excerpt + bytes(2*stride)
+                                     + expected[(cut-10)*stride:(cut-3)*stride] + excerpt)
+                    self.assertEqual((result['decoded_access_units'], result['access_units'],
+                                      result['empty_edit_frames']), (3, 2, 2))
+                    self.assertNotIn('channel_signal_mask', result)
+                    ranges = [(0, 7, 24), (7, 4, 12), (11, 6, 24), (19, 11, 12), (30, 6, 24)]
+                    self.assertEqual(result['slot_ranges'], [
+                        dict(first_frame=start, frames=n, channel_signal_mask=mask, channel_signal_count=2,
+                             object_signal_count=4, main_groups=3, direct_object_count=4, slots=slots[mask])
+                        for start, n, mask in ranges])
+                    # The last decoded source contributes no PCM here.
+                    tiny = movie([(1, 5*(cut+3)+1), (50, 0)])
+                    report, pcm = export(tiny, '--timeline', 'movie')
+                    self.assertEqual((report['channel_signal_mask'], report['access_units'], pcm),
+                                     (12, 1, before[:10*stride]))
+
+    def test_main_lfe_moves_between_channel_and_object_coding(self):
+        from ac4_hfr_movie import track
+        from fixtures.ac4_direct import DYNAMIC, DYNAMIC_LFE
+        from fixtures.ac4_main import channels, direct, dsi, fragments
+
+        # E.10.3 permits the same full-band mask for 5.0 and 5.1.
+        # The slot identities agree, but the LFE changes source and gain.
+        before, after = [fragments(0, (channels(0, mode, index=3), direct(0, (1,), (role,), index=3)),
+                                   index=11, fraction=4, gains=(0, 12))
+                         for mode, role in ((4, DYNAMIC), (3, DYNAMIC_LFE))]
+        record = dsi(11, 4, (7, ((0, 0, 4),)))
+        data = track(before + after, 11, 4, dsi=record, movie_scale=240000, edits=[(60, 1595*5)])
+        report, pcm = self.run_file(data, '--coded-stream', '1', '--timeline', 'movie', kind='ac4-main')
+        a, b = report['slot_ranges']
+        self.assertEqual(a['slots'], b['slots'])
+        self.assertEqual([(r['first_frame'], r['frames'], r['channel_signal_mask'], r['direct_object_count'])
+                          for r in (a, b)], [(0, 6, 63, 1), (6, 6, 62, 2)])
+        x, y = [self.run_file(b''.join(u*2), kind='ac4-main')[1] for u in (before, after)]
+        self.assertEqual(pcm, x[1595*28:1601*28] + y[1601*28:1607*28])
+
     def test_main_group_signals(self):
         from ac4_adaptive_core import check_pcm, plane
         from ac4_direct_qmf import direct
@@ -617,6 +694,82 @@ class AdaptiveHost(unittest.TestCase):
             self.assertNotEqual(a.object_updates, b.object_updates)
             for i, j in enumerate((0, 3, 4, 1, 2, 5)):
                 self.assertEqual(a.pcm[i::6], b.pcm[j::6])
+
+    def test_regrouped_main_playback(self):
+        from fixtures.ac4_main import regrouped
+
+        options = dict(ajoc='main', grouped_channels=True, bind_slots=True, hfr=True)
+        for fraction, lengths in ((1, [400, 400, 401]), (2, [800, 801, 801]), (4, [1601, 1602, 1601])):
+            units = regrouped(11, fraction)
+            stream = b''.join(units)
+            with library.ac4_playback({7: options, 8: options}) as playback:
+                intervals = []
+                for item in playback.decode(stream[i:i+3] for i in range(0, len(stream), 3)):
+                    intervals.append(item)
+                    playback.select(8 if len(intervals) == 1 else 7)
+                self.assertEqual([x.selected_id for x in intervals], [7, 8, 7])
+                self.assertEqual([x.frames for x in intervals], lengths)
+                playback.reset(epoch=0)
+                self.assertEqual([x.programs for x in playback.decode(units)], [x.programs for x in intervals])
+            for identifier, masks in ((7, (12, 12, 24)), (8, (24, 24, 12))):
+                with library.ac4_reader(presentation_id=identifier, **options) as reader:
+                    first = list(reader.decode(regrouped(11, fraction, (1, 1, 1))))
+                    reader.reset()
+                    last = list(reader.decode(regrouped(11, fraction, (2, 2, 2)), preroll=2))
+                for i, ref in enumerate(first[:2] + last):
+                    b, = intervals[i].programs[identifier]
+                    self.assertEqual((b.pcm, b.slots, b.object_updates), (ref.pcm, ref.slots, ref.object_updates))
+                    self.assertEqual((b.start_sample, b.access_unit, b.source_byte_offset, b.source_bytes),
+                                     (sum(lengths[:i]), i*fraction, sum(map(len, units[:i*fraction])),
+                                      sum(map(len, units[i*fraction:(i+1)*fraction]))))
+                    self.assertEqual(b.channel_signal_mask, masks[i])
+                    low, = (u for u in b.object_updates if not u.signal_index)
+                    self.assertEqual((low.sample_offset, low.ramp_samples), (7 if i < 2 else 23, 512))
+                    self.assertAlmostEqual(low.gain, 10**(-6/20))
+
+    def test_main_rebuilds_groups_only_at_a_compatible_splice(self):
+        from fixtures.ac4_direct import DYNAMIC, DYNAMIC_LFE, bed_code
+        from fixtures.ac4_main import channels, direct, elements, unit
+
+        # Three pending QMF intervals at 120 fps. The two L/R beds
+        # exchange sources, then an A-JOC group takes over all OAS.
+        def groups(i):
+            return (channels(i, 1, index=12), direct(i, (2,), (bed_code(0),), index=12),
+                    direct(i, (1,), (DYNAMIC_LFE,), index=12))
+
+        cas, bed, point = groups(0)
+        a = b''.join(unit(i, groups(i), config=5, classifiers=(1, 1, 4),
+                          gains=(12, 0, 24) if i == 0 else 'keep', index=12) for i in range(3))
+        b = unit(0, (bed, cas, point), config=5, classifiers=(1, 1, 4), gains='keep', index=12)
+        wet = elements(packet(2, True, 0, wet=True, index=12), index=12)
+        c = unit(0, (wet, cas), index=12)
+        options = dict(ajoc='main', grouped_channels=True, bind_slots=True, hfr=True)
+        with library.ac4_reader(**options) as r:
+            chunks = (a, b, c, b)
+            blocks = list(r.decode(chunks))
+            self.assertEqual([x.start_sample for x in blocks], list(range(0, 2400, 400)))
+            self.assertEqual([x.channel_signal_mask for x in blocks], [6, 6, 6, 24, 48, 24])
+            self.assertEqual(blocks[2].slots, blocks[3].slots)
+            independent = []
+            for chunk in chunks:
+                r.reset()
+                independent.extend(r.decode([chunk]))
+            for block, fresh in zip(blocks, independent, strict=True):
+                self.assertEqual((block.pcm, block.slots, block.object_updates),
+                                 (fresh.pcm, fresh.slots, fresh.object_updates))
+            # Preserve the bus width, low-frequency convention and clock.
+            # A new configuration also needs an actual splice marker.
+            plain = direct(0, (2,), (DYNAMIC,), index=12)
+            pair = elements(packet(2, True, 0, wet=True, index=9), index=9), channels(0, 1, index=9)
+            for other in (unit(0, (cas, point), index=12),
+                          unit(0, (cas, bed, plain), config=5, classifiers=(1, 1, 4), index=12),
+                          unit(0, pair, index=12, fraction=2),
+                          unit(3, (wet, cas), index=12)):
+                r.reset()
+                with self.assertRaises(ooa.Error) as error:
+                    list(r.decode([a, other]))
+                self.assertEqual((error.exception.status_name, error.exception.diagnostic['access_unit']),
+                                 ('unsupported', 3))
 
     def test_main_group_boundaries_and_fragments(self):
         from fixtures.ac4_direct import DYNAMIC, DYNAMIC_LFE, bed_code

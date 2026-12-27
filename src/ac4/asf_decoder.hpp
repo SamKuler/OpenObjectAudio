@@ -224,6 +224,7 @@ private:
     std::vector<Coding> main_coding_;
     std::deque<std::vector<double>> main_gains_;
     std::vector<float> join_main(std::span<const std::vector<float>> groups);
+    void close_main_segment();
     OamdState downmix_oamd_;
     struct AjocLane {
         OamdState downmix, upmix;
