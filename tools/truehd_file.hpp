@@ -44,9 +44,14 @@ inline void report_replays(const TruehdInput& input) {
 // Workers are held by pointer so that an MP4 edit list can replay earlier
 // media with a copy of a saved worker. copy(worker) returns an independent
 // copy. drain(worker) runs after each finish, for filters with a tail.
-template<class Worker, class Copy, class Consume, class Failed, class Drain>
-bool truehd_blocks(TruehdInput& input, std::unique_ptr<Worker>& worker, Copy copy, Consume consume,
-                   Failed failed, Drain drain) {
+template<class Worker, class Copy, class Consume, class Drain>
+bool truehd_blocks(TruehdInput& input, std::unique_ptr<Worker>& worker, Copy copy, Consume consume, Drain drain) {
+    const auto failed = [&](const auto& result) {
+        // A deferred error can refer to an AU before the latest companion.
+        std::cerr << (input.companion_frames() ? "TrueHD AU at elementary byte " : "TrueHD AU at byte ")
+                  << input.timestamp().size() + result.byte_offset << ": " << result.error << '\n';
+        return false;
+    };
     std::vector<std::unique_ptr<Worker>> saved;
     const auto save = [&](unsigned id) {
         if (saved.size() <= id) saved.resize(id + 1);

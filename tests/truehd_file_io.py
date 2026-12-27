@@ -14,7 +14,8 @@ from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, wo
 from file_io import interval
 from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, wav_planes
 from truehd_c_api import history96
-from truehd_containers import access_units, audible, clock, cut, edit_list, fourth_96k_cases, matroska, mp4
+from truehd_containers import (access_units, audible, clock, cut, edit_list, fourth_96k_cases,
+                               interleave_ac3, matroska, mp4)
 from truehd_eight import surround
 from truehd_fourth import THREE, evolution, fourth
 from truehd_fragmented import COVERED_RUNS, covered_movie96, fragment, initialization, split_fragments
@@ -154,6 +155,41 @@ class TruehdFileTests(unittest.TestCase):
                 with FloatWave(dst) as wave:
                     self.assertEqual((wave.sample_rate, wave.channels, wave.frames), (48000, 2, 27))
                 self.assertEqual(wav_planes(dst), interval(expected, 37, 64))
+
+    def test_interleaved_file_index(self):
+        self.require_native_rates()
+        raw, _ = covered_movie96("metadata-48k")
+        data = interleave_ac3(raw)
+        path = self.source("pair.thd+ac3", data)
+        options = dict(native_rates=True, evolution_clock="metadata-48k")
+        with lib.truehd_reader(layout="5.1", **options) as reader:
+            expected = concatenate(reader.decode([raw]))
+        with lib.open(path, layout="5.1", index_path=self.index, **options) as audio:
+            self.assertEqual(audio.stats.scan_bytes, len(raw))
+            self.consume(audio, expected)
+        if self.binaural:
+            ears = self.headphone_reference(raw, 3137, evolution_clock="metadata-48k")
+            with lib.open(path, layout="binaural", index_path=self.index, **options) as audio:
+                self.assertTrue(audio.stats.index_reused)
+                for start in (1555, 3, 1568):
+                    self.assertEqual(audio.seek(sample=start), start)
+                    self.consume(audio, ears, start, min(start + 31, len(ears[0])), size=7)
+
+    def test_ac3_companion_format_change(self):
+        self.require_native_rates()
+        raw, _ = covered_movie96("pcm")
+        units = access_units(raw)
+        first = interleave_ac3(b"".join(units[:39]))
+        stereo = (Path(__file__).parent / "fixtures/ffmpeg/coupled_core.ac3").read_bytes()[:384]
+        for replacement, status in ((stereo, "unsupported"), (b"", "corrupt")):
+            with self.subTest(status=status):
+                path = self.source("pair.thd+ac3", first + replacement + units[-1])
+                with self.assertRaises(ooa.Error) as failure:
+                    lib.open(path, layout="5.1", native_rates=True, evolution_clock="pcm", index_path=self.index)
+                diagnostic = failure.exception.diagnostic
+                self.assertEqual((failure.exception.status_name, diagnostic["stage"], diagnostic["byte"]),
+                                 (status, "demux", len(first)))
+                self.assertFalse(self.index.exists())
 
     def test_binaural_odd_movie_edits(self):
         raw = motion96((7, 11))

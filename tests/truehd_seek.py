@@ -112,6 +112,18 @@ class SeekTests(SeekCase):
         self.check_ranges(SMPTE_TIMESTAMP + data, pcm, 3, [(3111, 89), (0, 66), (1239, 120), (3111, 89)],
                           '--presentation', '3', '--interval', '120')
 
+    def test_interleaved_ac3_checkpoint_positions(self):
+        from truehd_containers import interleave_ac3
+
+        # Exercise a full cadence cycle, all five discontinuities, a short
+        # last group, restores in both directions and an AU clock wrap.
+        count = 201
+        pcm = b''.join(struct.pack('<3f', *(x / 512 for x in levels(i))) * 40 for i in range(count))
+        cuts = [(i * 40 - 11, 33) for i in (192, 77, 39, 116, 154, 77)]
+        cuts += [(0, 1), (40 * count - 1, 1)]
+        data = interleave_ac3(stream(count * 40))
+        self.check_ranges(data, pcm, 3, cuts, '--stream', '0', '--presentation', '3', '--interval', '80')
+
     def test_copied_surround_bed_across_wrap(self):
         # Four restart intervals, starting 320 samples before clock wrap.
         data = bytearray()

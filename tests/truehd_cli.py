@@ -11,7 +11,7 @@ import unittest
 
 from cli_tests import matroska_tracks, mkv_audio, wav_payload, wave_with_fact
 from truehd_containers import (access_units, audible, clock, cut, edit_list, fourth_96k_cases,
-                               matroska, mp4, segmented_track)
+                               interleave_ac3, matroska, mp4, segmented_track)
 from truehd_fragmented import COVERED_RUNS, covered_movie96, fragment, initialization
 from truehd_matrix import rate_vector, six_channel
 from truehd_eight import independent_bed, pcm as encode_pcm24, surround
@@ -71,6 +71,22 @@ class TruehdCliTests(RenderCase):
         self.assertEqual((segment['channels'], segment['rate'], segment['wave_mask']), (count, rate, mask))
         self.assertEqual(wav_payload(self.wav), expected)
         self.assertEqual((rows[-1]['type'], rows[-1]['exported_samples']), ('end', len(expected) // stride))
+
+    def test_ac3_interleaved_offsets(self):
+        raw, _ = covered_movie96('pcm')
+        paired = interleave_ac3(raw)
+        path = self.source('pair.thd+ac3', paired)
+        rows = self.invoke('inspect', path)
+        self.assertEqual((rows[0]['codec'], rows[0]['presentation'], rows[0]['interleaved_ac3']),
+                         ('truehd', 3, True))
+        frames = [r for r in rows if r['type'] == 'frame']
+        self.assertEqual([r['output_sample'] for r in frames], [65521 + i * 80 for i in range(40)])
+        self.assertEqual((rows[-1]['companion_frames'], rows[-1]['companion_bytes']), (2, len(paired) - len(raw)))
+        for frame, au in zip(frames, access_units(raw)):
+            for offset, data in ((frame['source_byte_offset'], raw), (frame['file_position'], paired)):
+                self.assertEqual(data[offset:offset + len(au)], au)
+        rows = self.invoke('render', path, '--target', '5.1', '--evolution-clock', 'pcm')
+        self.check_wave(rows, 6, self.render(raw, '5.1', '--evolution-clock', 'pcm'), 96000)
 
     def test_six_channel_wave_roles(self):
         names = ('front_left', 'front_right', 'centre', 'lfe', 'surround_left', 'surround_right',

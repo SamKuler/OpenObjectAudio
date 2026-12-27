@@ -48,11 +48,6 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
     std::span<const ooa::SpeakerRole> speakers;
     std::vector<ooa::OamdSlot> slots;
     unsigned index = 0, rate = 0;
-    const auto failed = [&](const ooa::TruehdPcmResult& result) {
-        std::cerr << "TrueHD AU at byte " << input.timestamp().size() + result.byte_offset
-                  << ": " << result.error << '\n';
-        return false;
-    };
     const auto fill = [&](unsigned count) {
         packed.fill(0);
         const auto channels = slots.empty() ? speakers.size() : slots.size();
@@ -102,7 +97,7 @@ bool decode(TruehdInput& input, std::FILE* output, ooa::TruehdPresentation prese
         }, fill);
     };
     const auto copy = [](const ooa::TruehdDecoder& from) { return std::make_unique<ooa::TruehdDecoder>(from); };
-    if (!truehd_blocks(input, decoder, copy, consume, failed, [](auto&) { return true; })) return false;
+    if (!truehd_blocks(input, decoder, copy, consume, [](auto&) { return true; })) return false;
     if (!input.finish_silence(fill)) return false;
     const auto frames = input.written();
     std::cout << rate << " Hz, " << (slots.empty() ? speakers.size() : slots.size()) << " channels, " << frames

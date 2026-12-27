@@ -285,7 +285,7 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
     for (; !bytes.empty(); bytes = source.next()) {
         while (!bytes.empty()) {
             auto result = probe.push(bytes);
-            result.byte_offset += prefix;
+            result.byte_offset += prefix + source.companion_bytes();
             if (result.status == TruehdStatus::error) return fail(result.error, result.byte_offset);
             bytes = bytes.subspan(result.consumed_bytes);
             if (result.status == TruehdStatus::need_input) break;
@@ -341,19 +341,23 @@ int ooa_truehd_probe_main(int argc, char** argv) try {
         }
     }
     const auto end = probe.finish();
-    if (end.status == TruehdStatus::error) return fail(end.error, prefix + end.byte_offset);
+    const auto file_end = prefix + source.companion_bytes() + end.byte_offset;
+    if (end.status == TruehdStatus::error) return fail(end.error, file_end);
     const auto& map = probe.presentations();
-    if (embedded && !payloads) return fail("missing_embedded_oamd", prefix + end.byte_offset);
-    if (embedded && last_target >= units) return fail("oamd_update_out_of_range", prefix + end.byte_offset);
+    if (embedded && !payloads) return fail("missing_embedded_oamd", file_end);
+    if (embedded && last_target >= units) return fail("oamd_update_out_of_range", file_end);
     if (objects) {
-        if (!anchor) return fail("missing_anchor_au", prefix + end.byte_offset);
+        if (!anchor) return fail("missing_anchor_au", file_end);
         const auto error = report_updates(*objects, *anchor, map, units, last_target);
-        if (!error.empty()) return fail(error, prefix + end.byte_offset);
+        if (!error.empty()) return fail(error, file_end);
     }
     std::cout << R"({"type":"summary","scope":"headers","sample_rate":)" << map.sample_rate
-              << R"(,"bytes":)" << prefix + end.byte_offset
+              << R"(,"bytes":)" << file_end
               << R"(,"access_units":)" << units << R"(,"major_syncs":)" << majors
               << R"(,"nominal_samples":)" << units * map.samples_per_unit;
+    if (source.companion_frames())
+        std::cout << R"(,"companion_frames":)" << source.companion_frames()
+                  << R"(,"elementary_bytes":)" << end.byte_offset;
     if (stream) std::cout << R"(,"stream":)" << *stream << R"(,"byte_coordinates":"elementary")";
     if (selection.segment) {
         const auto& container = source.container();

@@ -228,11 +228,6 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     } else
 #endif
         input.output_format(channels * 4);
-    const auto failed = [&](const auto& result) {
-        std::cerr << "TrueHD AU at byte " << input.timestamp().size() + result.byte_offset
-                  << ": " << result.error << '\n';
-        return false;
-    };
     const auto fill = [&](unsigned count) {
         packed.assign(static_cast<std::size_t>(count) * channels * 4, 0);
         if (std::fwrite(packed.data(), 1, packed.size(), output) != packed.size()) {
@@ -275,7 +270,8 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
             }
             const auto result = worker->bed.process(*worker->ears, block, options.config.target);
             if (!result.audio) {
-                std::cerr << "Binaural rendering failed at byte " << input.timestamp().size() + block.byte_offset << '\n';
+                std::cerr << "Binaural rendering failed at byte "
+                          << input.timestamp().size() + input.companion_bytes() + block.byte_offset << '\n';
                 return false;
             }
             if (!sample_rate) {
@@ -307,7 +303,7 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
 #endif
         return true;
     };
-    if (!truehd_blocks(input, worker, copy_worker<mode>, consume, failed, drain)) return false;
+    if (!truehd_blocks(input, worker, copy_worker<mode>, consume, drain)) return false;
     if (!input.finish_silence(fill)) return false;
     const auto written = input.written();
     std::cout << sample_rate << " Hz, " << options.target;

@@ -202,6 +202,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     json::object origin{{"type", "input"}, {"codec", "truehd"}, {"sample_rate", map.sample_rate},
                         {"stream", input.stream_index().value_or(0)}, {"byte_coordinates", "elementary"},
                         {"presentation", config.presentation}, {"assume_au_offset", bool(config.assume_au_offset)}};
+    if (input.companion_frames()) origin["interleaved_ac3"] = true;
     if (request.segment || (inspect && input.stream_index())) {
         const auto [num, den] = input.container().time_base();
         origin["time_base"] = json::array{num, den};
@@ -305,6 +306,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
                     row["packet_offset"] = first->offset;
                     row["packet_pts"] = first->pts ? json::value(*first->pts) : json::value(nullptr);
                 }
+                if (input.companion_frames()) row["file_position"] = input.companion_bytes() + block.source_byte_offset;
                 emit(*report, std::move(row));
             }
         }
@@ -332,6 +334,10 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     }
     json::object end{{"type","end"},{"frames",units},{"exported_samples",inspect ? 0 : input.written()},
                      {"exported_leading_silence",leading_silence},{"exported_edit_silence",edit_silence}};
+    if (input.companion_frames()) {
+        end["companion_frames"] = input.companion_frames();
+        end["companion_bytes"] = input.companion_bytes();
+    }
     if (downsample) end["source_frames"] = source_frames;
     if (input.replays()) {
         // Both frames and source_frames count repeated decoding.

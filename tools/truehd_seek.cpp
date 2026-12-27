@@ -192,14 +192,14 @@ class Track {
     struct Run { u64 first, coded; };
     std::vector<Run> runs_;
     std::vector<std::uint8_t> bytes_;
-    u64 frames_{}, prefix_{};
+    u64 frames_{};
     unsigned au_frames_{}, delay_{};
     unsigned source_rate_{};
     u64 source_frames_{};
     std::int64_t source_first_sample_{};
     std::optional<std::int64_t> pts_;
     std::pair<int, int> time_base_{};
-    std::optional<cli::PacketSeekSource> packets_;
+    cli::PacketSeekSource packets_{input_};
 
     void add_silence(u64 frames) {
         if (!frames) return;
@@ -220,11 +220,10 @@ class Track {
     }
 
     void map_packets(TruehdContainer& demux) {
-        packets_.emplace(input_);
         const auto starts = demux.replay_starts();
         for (;;) {
             const auto packet = demux.next([this](std::uint64_t offset, std::size_t size) {
-                packets_->add(offset, size);
+                packets_.add(offset, size);
             });
             if (packet.empty()) break;
             auto coded = index_.decoded_frames();
@@ -262,31 +261,19 @@ class Track {
         }
     }
 
-    void load(u64 offset, std::span<std::uint8_t> bytes) {
-        if (packets_) return packets_->read_at(offset, bytes);
-        if (!input_.seekg(static_cast<std::streamoff>(prefix_ + offset)).read(
-                reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())))
-            throw std::runtime_error("FBA random read failed");
-    }
-
 public:
     Track(const char* path, const Options& options)
         : input_(path, std::ios::binary), index_(open_index(options)) {
         if (!input_) throw std::runtime_error("cannot open input");
         if (options.poses)
             cli::read_truehd_poses(options.poses, [&](const auto& pose) { index_.add_head_pose(pose); });
-        if (options.stream || options.segment || TruehdContainer::recognizes(input_)) {
+        if (options.stream.value_or(0) || options.segment || TruehdContainer::recognizes(input_)) {
             TruehdContainer demux(path, options.stream, options.segment, options.binaural_96k);
             map_packets(demux);
             pts_ = demux.segment_pts();
             time_base_ = demux.time_base();
-        } else
-        {
-            cli::TruehdRawInput raw;
-            while (input_) append(raw.next(input_));
-            prefix_ = raw.timestamp().size();
-            if (input_.bad() || !input_.eof()) throw std::runtime_error("FBA read failed");
-            input_.clear();
+        } else {
+            cli::TruehdRawInput::index(input_, packets_, [this](auto bytes) { append(bytes); });
             frames_ = index_.decoded_frames();
             runs_.push_back({0, 0});
         }
@@ -347,7 +334,7 @@ public:
             const auto until = last == final ? start + count : std::next(last)->first;
             const auto end = last->coded + (until - last->first);
             const auto cost = index_.read(position, end - position, epoch,
-                [this](u64 offset, auto bytes) { load(offset, bytes); },
+                [this](u64 offset, auto bytes) { packets_.read_at(offset, bytes); },
                 [&](const ooa_truehd_block& block, unsigned first, unsigned n) {
                     bytes_.resize(n * block.channels * 4);
                     auto dst = bytes_.begin();

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <ooa/bit_reader.hpp>
+#include "../eac3_crc.hpp"
 #include <ooa/eac3_access_unit.hpp>
 
 #include <array>
@@ -46,7 +47,5 @@ struct Header {
 // range still marks the upper bound of the audio syntax.
 [[nodiscard]] std::optional<BitRange> auxiliary_data(std::span<const std::uint8_t> normalized,
                                                      const Header& header) noexcept;
-// Check the original syncframe in standard byte order.
-[[nodiscard]] bool valid_crc(std::span<const std::uint8_t> normalized) noexcept;
 
 } // namespace ooa::eac3

@@ -41,7 +41,7 @@ class TruehdInput {
 public:
     TruehdInput(std::ifstream& input, const char* path, const TruehdRange& range)
         : input_(input), skip_(range.start.value_or(0)), limit_(range.frames) {
-        if (range.stream || range.segment || TruehdContainer::recognizes(input)) {
+        if (range.stream.value_or(0) || range.segment || TruehdContainer::recognizes(input)) {
             container_.emplace(path, range.stream, range.segment, range.binaural_96k);
             leading_ = container_->leading_silence();
             starts_ = container_->replay_starts();
@@ -75,6 +75,9 @@ public:
     std::uint64_t leading_silence() const { return leading_; }
 
     std::span<const std::uint8_t> timestamp() const { return raw_.timestamp(); }
+
+    std::uint64_t companion_bytes() const { return raw_.companion_bytes(); }
+    std::uint64_t companion_frames() const { return raw_.companion_frames(); }
 
     std::optional<unsigned> stream_index() const {
         if (container_) return container_->stream_index();

@@ -236,15 +236,7 @@ inline TruehdMap build_truehd_map(const std::filesystem::path& path, uint32_t st
             mapped = until;
         }
     } else {
-        cli::TruehdRawInput raw;
-        while (input) {
-            const auto bytes = raw.next(input);
-            if (bytes.empty()) break;
-            packets.add(raw.timestamp().size() + map.bytes, bytes.size());
-            append(bytes);
-        }
-        if (!input.eof()) fail(OOA_IO_ERROR, "read", "TrueHD read failed");
-        input.clear();
+        cli::TruehdRawInput::index(input, packets, append);
     }
 
     const auto end = probe.finish();

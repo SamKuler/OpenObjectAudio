@@ -29,6 +29,13 @@ def access_units(data):
     return units
 
 
+def interleave_ac3(data):
+    """AC-3 first, five 32 ms intervals per 192 FBA AUs."""
+    companion = Path(__file__).with_name('c_api_mono.ac3').read_bytes()
+    return b''.join((companion if i % 192 in (0, 39, 77, 116, 154) else b'') + au
+                    for i, au in enumerate(access_units(data)))
+
+
 def edit_list(*edits, version=0):
     """Pairs of media start ticks and movie duration ticks, at unit speed."""
     fmt = '>QqI' if version else '>IiI'
@@ -213,6 +220,106 @@ class ContainerTests(SeekCase):
         self.check(matroska((0, data, 0)), None)
         for invalid in (SMPTE_TIMESTAMP[:13], SMPTE_TIMESTAMP * 2 + self.raw, data[:-1]):
             self.check(invalid, None)
+
+    def test_ac3_companion(self):
+        from truehd_fragmented import covered_movie96
+        from truehd_render_clock import levels
+
+        raw, _ = covered_movie96('pcm')
+        paired = interleave_ac3(raw)
+        # The second AC-3 frame precedes a restarting AU that still
+        # belongs to the previous Evolution interval. Only 17 samples remain.
+        self.check_tool(paired, [self.decoder, '--presentation', '3'],
+                        pcm([tuple(v << 14 for v in levels(i // 80)) for i in range(3137)]))
+        if self.exe:
+            self.check_tool(paired, [self.exe, '--target', '5.1', '--evolution-clock', 'pcm'],
+                            self.render(raw, '5.1', '--evolution-clock', 'pcm'))
+            # A duration error from AU 28 surfaces only when the final
+            # companion has already been consumed. Point to its original AU.
+            invalid, _ = covered_movie96('pcm', tail_delta=1)
+            offset = sum(map(len, access_units(invalid)[:28]))
+            self.render(interleave_ac3(invalid), '5.1', '--evolution-clock', 'pcm',
+                        error=f'elementary byte {offset}: unsupported_oamd_duration')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'paired.bin'
+            source.write_bytes(paired)
+            lines = subprocess.check_output([self.probe, '--units', '--embedded-oamd',
+                                             '--evolution-clock', 'pcm', source])
+            rows = [json.loads(line) for line in lines.splitlines()]
+            summary = rows[-1]
+            self.assertEqual((summary['bytes'], summary['elementary_bytes'], summary['companion_frames']),
+                             (len(paired), len(raw), 2))
+            self.assertEqual([r['begin_sample'] for r in rows if r['type'] == 'embedded_oamd_update'],
+                             [65521 + i for i in (7, 893, 2249)])
+            units = [r for r in rows if r['type'] in ('major', 'minor')]
+            self.assertEqual([paired[r['offset']:r['offset'] + r['bytes']] for r in units], access_units(raw))
+
+    def test_ac3_syncword_as_truehd_length(self):
+        # 0x0b77 words is also a valid FBA length. At AU 38 the
+        # interleaver could be expecting either FBA or AC-3.
+        values = (3, 7, 1)
+        prefix = fourth(THREE, 0, values=values) + b''.join(minor(i, values) for i in range(1, 38))
+        for head, make in ((b'', lambda extra: fourth(THREE, 0, values=values, extra=extra)),
+                           (prefix, lambda extra: minor(38, values, extra=extra))):
+            au = bytearray(make(bytes(2 * 0xb77 - len(make(b'')))))
+            # Adjust the FIFO timing nibble to get a zero check nibble.
+            au[3] ^= au[0] >> 4
+            au[0] &= 15
+            self.assertEqual(au[:2], bytes.fromhex('0b77'))
+            raw = head + au
+            expected = pcm([values] * (40 * len(access_units(raw))))
+            for data in (raw, interleave_ac3(raw)):
+                self.check_tool(data, [self.decoder, '--stream', '0', '--presentation', '3'], expected)
+
+    def test_companion_restart_phase(self):
+        from truehd_render_clock import levels
+
+        # At a cut the AC-3 frame and the FBA major can both be present
+        # even when the cut falls partway through a 192-AU cadence.
+        starts = (0, 39, 77, 116, 154, 192, 231, 269, 308, 346, 384)
+        units = []
+        for i in range(385):
+            if i in starts:
+                units.append(fourth(THREE, 0, rate=1, time=(65520 + 80*i) % 65536,
+                                    values=levels(i), steps=(14,) * 3, pad=63 if i == 384 else 0))
+            else:
+                units.append(minor(65520//80 + i, levels(i), size=80))
+        companion = Path(__file__).with_name('c_api_mono.ac3').read_bytes()
+        paired = interleave_ac3(b''.join(units))
+        expected = b''.join(pcm([tuple(v << 14 for v in levels(i))]) * 80 for i in range(385))[:-63*9]
+        command = [self.decoder, '--presentation', '3']
+        for group, start in enumerate(starts[:5]):
+            cut = sum(map(len, units[:start])) + group * len(companion)
+            with self.subTest(first=start):
+                self.check_tool(paired[cut:], command, expected[start*80*9:])
+
+        # Each interval is individually plausible. A run of two 39s,
+        # three 38s or six alternating lengths rules out every phase.
+        for invalid in ((0, 39, 78), (0, 38, 76, 114), (0, 38, 77, 115, 154, 192, 231)):
+            stream = b''.join((companion if i in invalid else b'') + unit
+                              for i, unit in enumerate(units[:invalid[-1]+1]))
+            self.check_tool(stream, command, None)
+
+    def test_companion_corruption(self):
+        from truehd_render_clock import stream
+
+        companion = Path(__file__).with_name('c_api_mono.ac3').read_bytes()
+        first = companion + stream(39 * 40)
+        last = minor(39, (1, 2, 3))
+        # Even a short export validates every companion and the final AU.
+        command = [self.decoder, '--presentation', '3', '--frames', '1']
+        self.check_tool(first + companion + last, command, pcm([(16 << 14, -32 << 14, 16 << 14)]))
+        for name, data in [('missing', first + last), ('orphan', first + companion),
+                           ('truncated', first + companion[:-1]), ('partial AU', first + companion + last[:-1]),
+                           ('extra', first + companion * 2 + last),
+                           ('enhanced', first + Path(__file__).with_name('c_api_room.ec3').read_bytes() + last),
+                           ('44.1 kHz', companion + rate_vector(8, 40)[0])]:
+            with self.subTest(case=name):
+                self.check_tool(data, command, None)
+        for byte in (12, 100, len(first) + 12, len(first) + 100):
+            damaged = bytearray(first + companion + last)
+            damaged[byte] ^= 1
+            self.check_tool(damaged, command, None)
 
     def test_probe_stream_coordinates(self):
         both = mp4((self.aus, 48000, 0, 353), (self.aus, 90000, 72, 264))
