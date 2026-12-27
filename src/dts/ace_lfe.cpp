@@ -52,8 +52,7 @@ void decode_lfe(Bits& bits, LfeState& state, std::span<float, 1024> output, bool
     // Table 9-137 uses the cube root of two per level.
     const auto scale = std::exp2(-static_cast<double>(norm) / 3.);
     Samples next;
-    // A sync frame starts a fresh noise sequence but still completes the
-    // preceding output in a continuous decode.
+    // A non-predictive payload starts a fresh noise sequence.
     auto noise = predictive ? state.noise : std::minstd_rand{};
     if (!savings && norm > 60) {
         // Informative §9.11.4.3. Retain the generator across frame boundaries.
@@ -82,9 +81,10 @@ void decode_lfe(Bits& bits, LfeState& state, std::span<float, 1024> output, bool
         }
     }
     if (bits.left() >= 8) throw "invalid_ace_lfe_size"sv;
-    interpolate(state.pending, next, output);
+    if (state.primed) interpolate(state.pending, next, output);
     state.pending = next;
     state.noise = noise;
+    state.primed = true;
 }
 
 void flush_lfe(const LfeState& state, std::span<float, 1024> output) {

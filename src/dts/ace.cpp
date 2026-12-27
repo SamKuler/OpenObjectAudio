@@ -71,13 +71,17 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
         throw "unsupported_ace_stream_sets"sv;
     fmt.compact = compact;
     fmt.streamset_id = compact ? 0 : bits.limits(frame_widths);
-    // Tables 9-15 and 9-23 link history by ID. A replacement set has
-    // no established connection to the pending IMDCT or LFE samples.
-    if (previous.rate && previous.streamset_id != fmt.streamset_id)
+    // Table 9-15. Only a matching set inherits its grouping and bandwidth.
+    // The compact form has no explicit ID to signal a set replacement.
+    const bool replacement = previous.rate && previous.streamset_id != fmt.streamset_id;
+    if (replacement && (compact || previous.compact))
         throw "unsupported_ace_streamset_change"sv;
-    if (frame.sync_frame) {
+    if (frame.sync_frame || replacement) {
         composition(bits, fmt);
-        p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt, hint);
+        if (frame.sync_frame)
+            p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt, hint);
+        else if (!fmt.same_composition(previous))
+            throw "unsupported_ace_format_change"sv;
     }
 
     const auto lfe_bytes = fmt.lfe ? low_size(bits) : 0;
@@ -124,18 +128,24 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync, const Observe
     const bool ready = !layout_.empty();
     if (!ready) {
         if (!sync) throw "ace_sync_required"sv;
-        lanes_.resize(fmt.streams());
         output_.resize(fmt.channels());
         layout_ = p.layout;
-    } else if (sync && (fmt.rate != format_.rate || fmt.lfe != format_.lfe ||
-                        fmt.mono != format_.mono || fmt.stereo != format_.stereo ||
+    } else if (sync && (fmt.rate != format_.rate || !fmt.same_composition(format_) ||
                         !make_channel_permutation(layout_, p.layout))) {
         throw "unsupported_ace_format_change"sv;
     }
+    // Tables 9-15 and 9-23 link stream history by ID, independently of
+    // the presentation clock. Close the old set with the normal end window.
+    const bool continuing = ready && fmt.streamset_id == format_.streamset_id;
+    if (!continuing) {
+        if (ready) finish_set();
+        lanes_.resize(fmt.streams());
+    }
+    const bool predictive = continuing && !sync;
     format_ = fmt;
     if (fmt.lfe) {
         Bits bits(p.lfe);
-        decode_lfe(bits, bass_, output_[0], !sync);
+        decode_lfe(bits, bass_, output_[0], predictive);
     }
     auto dest = std::span(output_).subspan(fmt.lfe);
     for (unsigned i = 0; i < fmt.streams(); ++i) {
@@ -145,15 +155,15 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync, const Observe
         s.rate = fmt.rate;
         s.effective_bands = fmt.bands[i];
         s.deemphasis = fmt.deemphasis;
-        s.predictive = !sync;
+        s.predictive = predictive;
         s.options = options_;
-        if (sync) s.seed ^= 0x9e3779b9u * (i + 1);
-        else s.seed = lane.previous.seed;
+        if (predictive) s.seed = lane.previous.seed;
+        else s.seed ^= 0x9e3779b9u * (i + 1);
         Bits bits(p.payloads[i]);
         std::optional<StreamTrace> trace;
         if (observe) trace.emplace();
         try {
-            decode_stream(bits, s, sync ? nullptr : &lane.previous, trace ? &*trace : nullptr);
+            decode_stream(bits, s, predictive ? &lane.previous : nullptr, trace ? &*trace : nullptr);
         } catch (std::string_view) {
             failure_ = StreamFailure{i, bits.used()};
             throw;
@@ -178,8 +188,7 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync, const Observe
     return ready ? pcm() : std::span<const Plane>{};
 }
 
-std::span<const Plane> Decoder::finish() {
-    if (layout_.empty()) return {};
+void Decoder::finish_set() {
     if (format_.lfe) flush_lfe(bass_, output_[0]);
     auto dest = std::span(output_).subspan(format_.lfe);
     for (auto& lane : lanes_) {
@@ -191,6 +200,12 @@ std::span<const Plane> Decoder::finish() {
         dest = dest.subspan(tail.channels);
     }
     lanes_.clear();
+    bass_ = {};
+}
+
+std::span<const Plane> Decoder::finish() {
+    if (layout_.empty()) return {};
+    finish_set();
     layout_.clear();
     return pcm();
 }

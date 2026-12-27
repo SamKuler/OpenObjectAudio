@@ -40,7 +40,7 @@ dts_fixture::Bytes packet(unsigned width, unsigned norm, const Codes& codes = {}
 
 Pcm decode(LfeState& state, const dts_fixture::Bytes& payload, bool predictive = false) {
     Bits bits(payload);
-    Pcm out;
+    Pcm out{};
     decode_lfe(bits, state, out, predictive);
     return out;
 }
@@ -99,10 +99,11 @@ void prediction() {
     // One LFE waveform, no spectral streams. Its history alone supplies
     // the previous AU on a prediction, a new sync, or the final drain.
     Decoder decoder;
-    const auto feed = [&](const dts_fixture::Bytes& bytes, bool sync) {
+    const auto feed = [&](const dts_fixture::Bytes& bytes, bool sync, unsigned set_id = 0) {
         Packet p;
         p.format.rate = 48000;
         p.format.lfe = 1;
+        p.format.streamset_id = set_id;
         if (sync) p.layout = {{ooa::SpeakerRole::lfe}};
         p.lfe = bytes;
         return decoder.decode(p, sync);
@@ -139,9 +140,13 @@ void prediction() {
     const Low restart{.070, -.035, .175};
     CHECK(block.size() == 1);
     convolution(block.front(), previous, restart);
+    // A new set cannot supply interpolation samples for its predecessor.
+    const auto boundary = feed(packet(8, 0, {-5, 2}), false, 1);
+    CHECK(boundary.size() == 1);
+    convolution(boundary.front(), restart, {});
     const auto last = decoder.finish();
     CHECK(last.size() == 1);
-    convolution(last.front(), restart, {});
+    convolution(last.front(), {-.175, .070}, {});
     CHECK(decoder.finish().empty());
 }
 

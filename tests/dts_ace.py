@@ -123,24 +123,29 @@ def static_frames(*, compat=False, gains=(None, None)):
     return sync(first, gains[0]), following, sync(second, gains[1]), following, frame(payload, True)
 
 
-def surround(pairs, predicted, *, gain=None, metadata=None, set_code='0'):
+def surround(pairs, predicted, **options):
     streams = [spectral(False, predicted)]
     streams.extend(spectral(True, predicted, i) for i in range(pairs))
-    return surround_frame(streams, predicted, gain=gain, metadata=metadata, set_code=set_code)
+    return surround_frame(streams, predicted, **options)
 
 
-def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0'):
+def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0', sync=None):
     # Configurations 5.1, 7.1 and 5.1.4. The LFE is a constant 1 at
     # the native rate (8-bit resolution, 0 dB, Rice parameter 7).
     pairs = len(streams) - 1
     lfe = pack('0' * 9 + '111' + '00000010' * 16)
     code, preset = {2: ('1100', 3), 3: ('1101', 5), 4: ('111110', 7)}[pairs]
-    header = '000' + set_code if predicted else '1101100' + set_code + code + '00000'
+    # A new set can send its composition in a non-sync frame.
+    if sync is None:
+        sync = not predicted
+    header = ('1101100' if sync else '000') + set_code
+    if not predicted:
+        header += code + '00000'
     header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
     audio = pack(header) + lfe + b''.join(streams)
     if metadata is None:
         metadata = bytes([1, 0]) + pack(f'0{preset:04b}0' + gain_bits(gain))
-    return wrap(audio, b'' if predicted else metadata)
+    return wrap(audio, metadata if sync else b'')
 
 
 def lfe_only(mask=8, *, rate=48000, rem_smoothing=(None, None)):
@@ -541,8 +546,8 @@ def check_lts_sync_history(tool):
     # lag 150 and filter 16, also repeated. Tables 9-38 and 9-122 run the
     # synthesis on the previous frame without a sync condition, so the
     # sync frame predicts from the samples before it.
-    def silent(lts, sync=False):
-        return frame(pack('01' + lts), False, sync=sync)
+    def silent(lts, sync=False, set_code='0'):
+        return frame(pack('01' + lts), False, sync=sync, set_code=set_code)
 
     head = frame(spectral(False, False), False) + silent('1' + '0011001001' + '11011')
     head += silent('1000011')
@@ -563,6 +568,12 @@ def check_lts_sync_history(tool):
     if (warm != pcm[3*N:] or any(cut) or not all(any(pcm[k*N:(k+1)*N]) for k in range(3, 6))
             or cut[3*N:] != pcm[6*N:]):
         raise AssertionError('LTS history across the sync frame')
+    # The same absolute predictor in a different set has no input history.
+    changed = silent('1' + '0010010111' + '10011', sync=True, set_code='10')
+    changed += silent('1000011', set_code='10')
+    _, switched = decode(tool, head + changed)
+    if switched[:3*N] != decode(tool, head)[1] or any(switched[3*N:]):
+        raise AssertionError('LTS prediction crossed a stream set boundary')
 
 
 def refinement_header():
@@ -859,6 +870,14 @@ def check_lfe_only(tool):
         decode(tool, lfe_only(mask)[0], reject=True)
     decode(tool, lfe_only()[0], source_order='LFE2', reject=True)
     decode(tool, lfe_only()[0] + lfe_only(0x1000)[0], reject=True)
+    # Table 9-27. Six-bit residuals with two zero predictor coefficients
+    # need a matching set, even when the replacement AU is not a sync.
+    residuals = pack('001' + '0' * (6 + 14) + '111' + '0' * 96)
+    size = f'{len(residuals):05b}'
+    original = lfe_only()[0]
+    decode(tool, original + wrap(pack('0000' + size) + residuals))
+    changed = '00010' + '11111110' + '100001'
+    decode(tool, original + wrap(pack(changed + size) + residuals), reject=True)
 
 
 def check_rem(tool):
@@ -1209,8 +1228,8 @@ def check_reference_order(tool):
 def check_streamset_ids(tool):
     first, next_au = spectral(True, False), spectral(True, True)
 
-    def pair(code):
-        return (frame(first, True, set_code=code, padding=3) +
+    def pair(code, rate=48000):
+        return (frame(first, True, set_code=code, padding=3, rate=rate) +
                 frame(next_au, True, sync=False, set_code=code))
 
     # Table 8-16. The final 16-bit field starts at 41. The two largest
@@ -1227,14 +1246,31 @@ def check_streamset_ids(tool):
             raise AssertionError('stream set ID changed prediction or window overlap')
         check_preroll(tool, data, plain, 2, [1, 2, 3])
 
-    # A replacement set sends its own composition even outside a sync AU.
-    # The relationship between its samples and the old tail is unspecified.
+    # Table 9-15. A new set sends its own composition and absolute
+    # spectrum even outside a sync AU. Reappearing IDs start afresh too.
     replacement = '1' * 31 + '0'
     header = '000' + replacement + '1000' + payload_size(len(first))
     changed = wrap(pack(header) + first)
+    for rate in (44100, 48000):
+        stream = pair(largest, rate) + changed + frame(next_au, True, sync=False, set_code=replacement)
+        stream += pair(largest, rate) + pair(wide, rate) + pair('0', rate)
+        rows = inspect(tool, stream)
+        if [r['sync'] for r in rows] != [1, 0, 0, 0, 1, 0, 1, 0, 1, 0]:
+            raise AssertionError(rows)
+        _, pcm = decode(tool, stream)
+        # Each set ends at the middle of its last 2N IMDCT window.
+        for ch, samples in enumerate(expected(True, 2)):
+            compare(pcm[ch::2], samples * 5, ch)
+        check_preroll(tool, stream, pcm, 2, [1, 2, 3, 4, 9])
+
+    # Two independent monos occupy the same number of planes as a stereo
+    # stream but no longer bind its left and right members by position.
+    mono = spectral(False, False)
+    two_mono = '11111110' + '0' + '1100' + '0' + '00000'
+    other = wrap(pack('000' + replacement + two_mono + payload_size(len(mono)) * 2) + mono * 2)
+    compact = frame(first, True, compact=True)
     truncated = wrap(pack('1101100' + '1' * 17), bytes([1, 0, 8]))
-    for stream in (pair(largest) + changed, pair(largest) + pair(replacement),
-                   pair('0') + pair(wide), truncated):
+    for stream in (pair(largest) + other, pair(largest) + compact, compact + pair(largest), truncated):
         inspect(tool, stream, reject=True)
         decode(tool, stream, reject=True)
 

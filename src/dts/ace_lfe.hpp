@@ -11,11 +11,11 @@ namespace ooa::dts::ace {
 struct LfeState {
     std::array<double, 16> pending{};
     std::minstd_rand noise{};
+    bool primed{};
 };
 
-// One Profile 2 LFE payload. The following frame supplies lookahead for the
-// preceding frame, just as for the full-band channels. The caller discards
-// the first output and flushes the final pending frame once at end of input.
+// The first payload of a set only primes the interpolator. Its output
+// buffer may still hold the preceding set's last frame.
 void decode_lfe(Bits& bits, LfeState& state, std::span<float, 1024> output, bool predictive);
 void flush_lfe(const LfeState& state, std::span<float, 1024> output);
 

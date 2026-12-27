@@ -27,6 +27,9 @@ struct Format {
     unsigned streams() const { return mono + stereo; } // Spectral payloads only.
     unsigned full_band_channels() const { return mono + 2 * stereo; }
     unsigned channels() const { return lfe + full_band_channels(); }
+    bool same_composition(const Format& other) const {
+        return lfe == other.lfe && mono == other.mono && stereo == other.stereo;
+    }
 };
 
 struct Packet {
@@ -72,6 +75,7 @@ private:
     DecodeOptions options_;
     AllocationStats stats_;
     std::optional<StreamFailure> failure_;
+    void finish_set();
     std::span<const Plane> pcm();
 public:
     explicit Decoder(DecodeOptions options = {}) : options_(options) {}

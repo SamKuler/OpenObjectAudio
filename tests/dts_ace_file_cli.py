@@ -476,23 +476,27 @@ class AceFileTests(unittest.TestCase):
             self.reject_render(path, target="binaural")
 
     def test_rem_row_order_and_source_order(self):
-        units = ace.rem_frames()[:2]
-        self.movie.write_bytes(mp4(track(units, 0x3f), fragmented=True)[0])
+        units = ace.rem_frames()[:2] + (ace.surround(2, False, sync=False, set_code="10"),
+                                       ace.surround(2, True, set_code="10"))
+        movie, offsets = mp4(track(units, 0x3f), fragmented=True)
+        self.movie.write_bytes(movie)
         mask = "--dts-bed-order", "mask"
-        order = self.calibrate([ace.expected(True, 2, 1)[0]], 0x1, "--coded-stream", "0")
+        order = self.calibrate([ace.expected(True, 2, 1)[0] * 2], 0x1, "--coded-stream", "0")
         self.reject_render(self.movie, *order)
         self.reject_render(self.movie, *mask)
+        self.inspect(self.movie, units, offsets[0], *order, *mask, binding="external", roles=SURROUND)
         pcm, _ = self.render(self.movie, *order, *mask)
-        # The matrix sends centre with opposite signs. Its coefficients
-        # rise from zero across both AUs, before the global gain applies.
+        # Both sets have independent windows. The presentation inherits
+        # its gain and signed matrix, whose coefficients rise across all four AUs.
         q = 23170 / 32768
         centre, = ace.expected(False, 2)
         fronts = ace.expected(True, 2, 1)
         for sign, front, plane in zip((1, -1), fronts, wave_planes(self.wav)):
             expected = [q * (x + sign * q * c) * (1 - .9978 ** (n + 1))
-                        for n, (x, c) in enumerate(zip(front, centre))]
+                        for n, (x, c) in enumerate(zip(front * 2, centre * 2))]
             ace.compare(plane, expected, sign)
-        self.check_ranges(self.movie, pcm, [(1023, 2), (0, 1), (2047, 1)], *order, *mask)
+        cuts = [(2047, 2), (1023, 2), (0, 1), (4095, 1)]
+        self.check_snapshot_reads(units, self.check_ranges(self.movie, pcm, cuts, *order, *mask))
 
     def test_single_sample_mask_conflict(self):
         # A surround pair in udts has the same channel count as the front pair.
