@@ -15,6 +15,7 @@ ooa streams decode dts-ace input.dtsx tail.f32le --preroll 93
 ooa streams inspect dts-ace input.mp4 --coded-stream 1
 ooa streams decode dts-ace input.mp4 track.f32le --coded-stream 1
 ooa streams inspect dts-ace input.mkv --coded-stream 1
+ooa streams inspect dts-ace input.mkv --coded-stream 1 --timeline movie
 ```
 
 `inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。非同步帧沿用最近的布局，[流集切换](#流集切换)时读取新组成和带宽。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的 PCM 文件，保留已写入的[逐流诊断](#向量分区与顶端频带)。
@@ -22,6 +23,8 @@ ooa streams inspect dts-ace input.mkv --coded-stream 1
 普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对样本条目、`udts`、本地媒体范围与连续解码时间。接受单呈现主流、表示类型 0、一个类型 1 的 ACE 音频块和每样本 1,024 个采样点。Profile 2 的 `dtsx` 限 48 kHz，Profile 3 的 `dtsy` 支持 44.1 和 48 kHz。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点，`udts_channel_mask` 为同步帧对应的轨道掩码。MP4 的帧目录、掩码和音频载荷错误按发生错误的样本在文件内的起点报告。输出保留全部编码样本，含编辑列表以外的预卷。
 
 Matroska 的 `A_DTS` 轨也用 `--coded-stream N` 选择。码流命令按编码顺序读取全部 AU，包含 `CodecDelay` 和 `DiscardPadding` 隐藏的样本。`inspect` 首行给出 `track_sample_rate` 和 `timestamp_scale_ns`。每个 AU 的 `source_ranges` 依次列出文件内的 `source_byte` 和 `bytes`，覆盖跨包的 AU、一个包内的多个 AU 以及头压缩引用的共享前缀。每个 Block 的首个音频区间还给出扣除 `CodecDelay` 的 `block_pts_ns`。时间戳连续性由[分段校准](#按同步流集分段校准)检查。
+
+`inspect dts-ace --coded-stream N --timeline movie` 按编码顺序输出每个 AU，再追加一行[影片时间轴](#影片剪辑与分段校准)。`movie_frames` 为剪辑后的采样帧数，`movie_cuts` 按播放顺序列出 `[影片起点, 编码起点, 采样帧数]`。固定声道顺序的 `decode dts-ace --timeline movie` 只处理 MP4 编辑。分段校准和 `AceRangeReader` 还支持 Matroska 裁剪。
 
 从有轨道声明的来源抽取裸流时，`inspect` 和 `decode` 可用 `--ace-channel-mask N` 传入[表 B-5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=253)的十进制掩码。同步帧按该掩码检查角色和仰角。直接读取容器时，显式掩码须与 MP4 的 `udts` 一致，在 Matroska 中须符合轨道声道数。编码槽位与扬声器的对应关系仍按[声道顺序](#声道顺序)求解。
 
@@ -252,7 +255,7 @@ python3 tools/dts_ace_order.py ooa programme.dtsx front.wav --reference-order FL
   --per-streamset --reference-window 0 FC,TFR,TBL high.wav --atol 1e-6 > orders.json
 ```
 
-工具先用 `ooa streams inspect dts-ace --ace-calibration` 读取每个 AU 的 `streamset_id`。此检查允许不同流集各自声明分组，逐帧检查组成、布局和已知提示的相容性。相邻 ID 不同时新段须从同步 AU 起读。同一 ID 内的同步帧延续窗重叠和低频插值。一个 ID 隔段再现时，按新段独立求解。紧凑头沿用隐含 ID 0。全程使用同一采样率，首个 AU 的编码采样位置为零。影片剪辑时间轴、非零预卷和非同步改组使用前述固定顺序模式。
+工具先用 `ooa streams inspect dts-ace --ace-calibration` 读取每个 AU 的 `streamset_id`。此检查允许不同流集各自声明分组，逐帧检查组成、布局和已知提示的相容性。相邻 ID 不同时新段须从同步 AU 起读。同一 ID 内的同步帧延续窗重叠和低频插值。一个 ID 隔段再现时，按新段独立求解。紧凑头沿用隐含 ID 0。全程使用同一采样率，首个 AU 的编码采样位置为零。手动指定非零预卷和非同步改组使用前述固定顺序模式。
 
 容器输入另加 `--coded-stream N`，普通和分片 MP4 均可使用。以下命令的参考 WAVE 对应第二轨的完整编码时间轴。
 
@@ -264,7 +267,7 @@ python3 tools/dts_ace_order.py ooa programme.mkv anchors.wav --coded-stream 1 \
 - MP4 按样本表或分片的连续解码时间校验每个 AU。各段的首次解码、声道重排复核与宿主回放都保留同步帧的 `udts_channel_mask`，包括能区分两种元数据前缀的轨道声明。
 - Matroska 以 AU 首字节所在的 Block 计时。以跨包 AU 的续段开头时，时间戳对应续段之后的下一个 AU 起点。只有续段的 Block 也按这个位置校验。设采样率为 $f$，Block 时间戳为 $t$ 纳秒，编码采样位置为 $s$。各 Block 的 $tf - 10^9s$ 最大值和最小值之差须在一个时间戳刻度乘以 $f$ 以内。轨道采样率冲突或时间戳超差时，分段校准报错。小于时间戳分辨率的缺口仍需外部包序验证。
 
-校准报告用 `coded_stream` 记录所选轨道，`timeline` 为 `coded`。各段的 `source_byte_offset` 和 `source_bytes` 按所选轨道的裸流计。每段另存合并物理相邻字节后的 `source_ranges`，每一项为 `[文件字节起点, 字节数]`。按顺序读取这些区间即得到本段的完整载荷。共享前缀可以在不同位置重复引用。
+校准报告用 `coded_stream` 记录所选轨道，`timeline` 默认为 `coded`。各段的 `source_byte_offset` 和 `source_bytes` 按所选轨道的裸流计。每段另存合并物理相邻字节后的 `source_ranges`，每一项为 `[文件字节起点, 字节数]`。按顺序读取这些区间即得到本段的完整载荷。共享前缀可以在不同位置重复引用。
 
 每段至少需要一份有重叠的参考。窗口按整条流的采样位置给出，跨段部分分别比较，所列角色须在重叠的各段均有声明。`--ace-source-order` 的提示适用于所有段。各段编码顺序在段内固定，参考只证明覆盖区间的波形。每段求解后用常规解码器复核 PCM 排列。顶层 `status` 仅在各段均有唯一解时为 `verified`。任一段无法匹配时为 `unmatched`，其余有多解的情况为 `ambiguous`。各段的结论和参考覆盖范围保存在 `segments` 中。
 
@@ -292,6 +295,35 @@ def render_programme(lib):
 
 每段单独排空最后一个 AU。`access_unit` 从零开始，`start_sample` 和 `source_byte_offset` 保留全局坐标。渲染器在连续采样时钟上处理所有帧。各段的首个交付帧按掩码顺序提供实际角色和坐标。角色或坐标变化且该帧带有[例外矩阵](#渲染例外矩阵)平滑时，函数为该帧的声道床设置 `reset_gain_history`，后续帧从新系数继续。仅编码槽位或流集 ID 改变时，保留原有平滑历史。已确认矩阵行序与活动掩码一致时，可传入 `uhd_bed_order="mask"`。
 
+### 影片剪辑与分段校准
+
+`--per-streamset --timeline movie` 按剪辑后的采样位置接收具名参考，仍按编码先后为每个流集分别求解。两个时间轴都从零开始。参考在渲染增益、声床适配与双耳滤波之前取得。下例中首个 WAVE 覆盖完整影片，第二个 WAVE 为影片中被整段剪去的流集提供编码位置 4,160 起的参考。
+
+```sh
+python3 tools/dts_ace_order.py ooa programme.mp4 movie.wav --coded-stream 1 \
+  --per-streamset --timeline movie --reference-order FL,FC,TFR,TBL \
+  --coded-reference-window 4160 mask middle.wav --atol 1e-6 > movie.json
+```
+
+- 普通及分片 MP4 沿用[原生 PCM 编辑表](../../src/container/pcm_edits.hpp)，可重复、交叠、重排和插入空段。每次引用同一段编码采样时，共用该段的角色顺序，所有参考都参与比对。参考覆盖空段时，`gap_max_abs` 记录对应样本的最大绝对值，超过 `--atol` 时整份报告为 `unmatched`。空段只检验静音。
+- Matroska 的 `CodecDelay` 从编码起点裁去。`DiscardPadding` 为正时裁 Block 尾部，为负时裁头部。两项分别按采样率换算到最近的整数样本，半点向远离零的方向取整，重叠部分只裁一次。每个 Block 以其中起始的全部 AU 计算采样数，含所有 lace。仅含续段的 Block 带有非零裁剪量、裁剪超过 Block 长度或整轨裁空时，影片时间轴报错。
+- `--reference-start` 和 `--reference-window` 均按影片时钟计。`--coded-reference-window` 可重复填写，按编码时钟补充独立片段。每个流集都需要参考，包括可能影响滤波历史的隐藏段。报告的 `frames` 为影片长度，`coded_frames` 为完整编码长度，`movie_cuts` 沿用检查命令的区间表。`segments` 和 `reference_windows` 内的 `start_sample` 始终为编码位置，影片参考另记 `movie_start`。
+
+已有同轨的 `coded` 分段校准报告时，`movie_report` 可重新读取容器索引，复用各段的具名顺序。宿主负责确认编码载荷与校准时一致。函数核对流集、布局、掩码、采样和物理字节范围，允许在原位更新编辑表。重封装改变物理范围后须重新校准。已有 `movie.json` 时可直接交给 `AceRangeReader`。
+
+```python
+import json
+from pathlib import Path
+from dts_ace_order import AceRangeReader, movie_report
+
+def render_movie(lib):
+    source = Path("programme.mp4")
+    coded = json.loads(Path("coded.json").read_text())
+    movie = movie_report("ooa", source, coded)
+    with source.open("rb") as raw, AceRangeReader(lib, "5.1.4", raw, movie) as audio:
+        yield from audio.read(0, audio.frames)
+```
+
 ### 从校准结果读取区间
 
 同一工具中的 `AceRangeReader` 按需读取已校准的裸流或容器轨道。它和 `render_segments` 都接收校准时使用的原始文件，容器输入直接打开 MP4 或 Matroska 文件。宿主保管校准报告及其对应的原始文件，读取期间保持两者内容固定。报告和各段都须为 `verified`，每个槽位都有具名角色。下例先读节目的最后 137 个采样，再读跨越首个切点的 200 个采样，最后返回开头。
@@ -309,7 +341,7 @@ def extract(lib):
             yield from audio.read(start, count)
 ```
 
-`read(start, count)` 使用从零起算的编码采样时钟，区间为 `[start, start + count)`，须非空且落在节目内。每次读完或关闭迭代器后再提交下一个区间。返回的 `RenderedBlock` 已裁到所需长度，`start_sample` 保留节目坐标，`planes` 按 `audio.speakers` 排列。扬声器目标可传 `adapt_bed=True`，已确认的矩阵行序可用 `uhd_bed_order="mask"`。48 kHz 的 `"binaural"` 目标按左耳、右耳交付，已补偿滤波延迟，末段从排空输出中取足请求的样本。
+`read(start, count)` 使用报告选定的时间轴，区间为 `[start, start + count)`，须非空且落在节目内。`render_segments` 用于完整编码时间轴。读取影片区间时，读取器先按编码时钟建立合成和滤波历史，补偿延迟后再裁取并重排。空段按需输出静音。每次读完或关闭迭代器后再提交下一个区间。返回的 `RenderedBlock` 已裁到所需长度，`start_sample` 保留所选时间轴的坐标，`planes` 按 `audio.speakers` 排列。扬声器目标可传 `adapt_bed=True`，已确认的矩阵行序可用 `uhd_bed_order="mask"`。48 kHz 的 `"binaural"` 目标按左耳、右耳交付，末段从排空输出中取足请求的样本。
 
 扬声器渲染可从目标段的同步 AU 直接进入。若上段末帧含候选矩阵、本段首帧启用矩阵平滑且声道声明相同，校准工具记录 `rem_continuation=true`。读取器沿这些相邻段回溯到可独立进入的位置，再逐 AU 解码并渲染预卷。具体矩阵由目标布局决定。同一 ID 内的同步帧保留合成历史。双耳滤波可跨越换床，因此双耳目标及缺少该字段的旧报告从节目起点建立历史。
 

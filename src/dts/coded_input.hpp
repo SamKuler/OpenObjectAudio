@@ -86,8 +86,8 @@ public:
                 const auto end = prefix + packet.size;
                 const auto count = std::min(bytes, (within < prefix ? prefix : end) - within);
                 const auto pos = within < prefix ? track.packet_prefix_offset + within : packet.offset + (within - prefix);
-                // Only the first byte of the first lace carries a Block PTS.
-                emit(pos, count, within ? std::nullopt : packet.pts);
+                // The first byte of the first lace owns both PTS and padding.
+                emit(pos, count, !within && !packet.lace_index ? &packet : nullptr);
                 bytes -= count;
                 within += count;
                 if (within == end) {

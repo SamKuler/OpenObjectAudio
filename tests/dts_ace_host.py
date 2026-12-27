@@ -16,7 +16,7 @@ import dts_ace as ace
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
-from dts_ace_order import AceRangeReader, render_segments  # noqa: E402
+from dts_ace_order import AceRangeReader, movie_report, render_segments  # noqa: E402
 
 
 ENVELOPE = dict(refinement='per-bin-tail', partition='centered', masking='envelope')
@@ -197,13 +197,13 @@ def check_calibrated_tracks(library, tool, folder, sets, beds, orders, rendered)
     from cli_tests import ebml, matroska_tracks, mkv_audio
     from dts_ace_mp4 import track
     from dts_mp4_fixture import mp4, pcm_track
-    from verify_audio_tests import write_wave
+    from verify_audio_tests import write_pcm_wave, write_wave
 
     source = folder / 'interleaved.bin'
     reference = folder / 'reference.wav'
     units = tuple(unit for group in sets for unit in group)
-    write_wave(reference, 48000, [[v for bed in beds for v in bed[role]] for role in (0, 2, 11, 16)],
-               extensible=True, mask=0xc005)
+    anchors = [[v for bed in beds for v in bed[role]] for role in (0, 2, 11, 16)]
+    write_wave(reference, 48000, anchors, extensible=True, mask=0xc005)
     args = [sys.executable, '-B', TOOLS / 'dts_ace_order.py', tool, source, reference, '--atol', '1e-6',
             '--per-streamset', '--coded-stream', '1', '--timeline', 'coded']
 
@@ -225,6 +225,54 @@ def check_calibrated_tracks(library, tool, folder, sets, beds, orders, rendered)
             if list(render_segments(library, output, raw, report)) != rendered:
                 raise AssertionError('container playback differs from the calibrated elementary stream')
         check_segment_ranges(library, source, report, rendered, last_entry=len(sets) - 1, checkpoints=len(units))
+        return report
+
+    edited = folder / 'edited.wav'
+    movie_args = [*args[:5], edited, '--per-streamset', '--coded-stream', '1', '--timeline', 'movie',
+                  '--atol', '1e-6', '--reference-order', 'FL,FC,TFR,TBL']
+
+    def check_movie(coded, intervals, *, ears=False):
+        # Each interval is a half-open coded slice. None marks an empty edit.
+        def splice(plane, gap):
+            return [x for start, end in intervals for x in (gap * end if start is None else plane[start:end])]
+
+        expected = [splice(plane, [0.]) for plane in anchors]
+        # The first reference in movie order is often the last stream set
+        # in coding order. Seek the 24-bit WAVE payload in both directions.
+        write_pcm_wave(edited, 48000, [[round(x * 2**23) for x in p] for p in expected], 24)
+        direct = json.loads(subprocess.check_output(movie_args))
+        reused = movie_report(tool, source, coded)
+        if (direct['movie_cuts'] != reused['movie_cuts'] or direct['coded_frames'] != len(units) * ace.N
+                or [tuple(p['ace_source_roles']) for p in direct['segments']] != orders):
+            raise AssertionError((direct, reused))
+
+        def compare(layout, blocks, report):
+            size = len(expected[0])
+            delay = blocks[0].delay_samples
+            planes = [splice([x for p in channel for x in p][delay:], [0.])
+                      for channel in zip(*(block.planes for block in blocks))]
+            with source.open('rb') as raw, AceRangeReader(library, layout, raw, report, max_checkpoints=8) as access:
+                if access.frames != size:
+                    raise AssertionError((size, access.frames))
+                for start, count in ((size - 91, 91), (0, size), (95, size - 125), (size - 1, 1), (0, 1)):
+                    cursor = start
+                    for block in access.read(start, count):
+                        if block.start_sample != cursor or block.delay_samples or len(block.planes) != len(planes):
+                            raise AssertionError((layout, cursor, block.start_sample))
+                        for ch, plane in enumerate(block.planes):
+                            if list(plane) != planes[ch][cursor:cursor + block.sample_count]:
+                                raise AssertionError((layout, cursor, ch))
+                        cursor += block.sample_count
+                    if cursor != start + count:
+                        raise AssertionError((layout, start, count, cursor))
+
+        compare('5.1.4', rendered, direct)
+        if ears and library.can_clone('scene_binaural'):
+            with source.open('rb') as raw, library.renderer('binaural', sample_rate=48000) as output:
+                binaural = list(render_segments(library, output, raw, coded))
+                binaural.append(output.drain())
+            compare('binaural', binaural, reused)
+        return expected
 
     def reject(data, *options):
         source.write_bytes(data)
@@ -233,12 +281,50 @@ def check_calibrated_tracks(library, tool, folder, sets, beds, orders, rendered)
             raise AssertionError(result)
 
     other = replace(pcm_track(), samples=pcm_track().samples * 4)
-    mix = replace(track(units, 0x0180a03f, clock=96000), edits=((-1, 7), (512, 1013)))
+    mix = replace(track(units, 0x0180a03f, clock=96000),
+                  edits=((-1, 9), (11845, 2269), (7521, 569), (11845, 2269), (-1, 5)))
     for fragmented in (False, True):
-        movie, locations = mp4(other, mix, co64=True, fragmented=fragmented, fragment_size=2)
-        validate(movie, locations[1])
+        movie, locations = mp4(other, mix, movie_clock=48000, co64=True, fragmented=fragmented, fragment_size=2)
+        coded = validate(movie, locations[1])
+        if not fragmented:
+            ordinary = coded
+        slices = ((None, 9), (5923, 8192), (3761, 4330), (5923, 8192), (None, 5))
+        expected = check_movie(coded, slices, ears=fragmented)
+    # Check both occurrences of repeated media and the silent interval.
+    for index in (-6, 4):
+        expected[0][index] += .25
+        write_wave(edited, 48000, expected)
+        result = subprocess.run(movie_args, capture_output=True)
+        if result.returncode != 1 or json.loads(result.stdout)['status'] != 'unmatched':
+            raise AssertionError(result)
+        expected[0][index] -= .25
     struct.pack_into('>Q', movie, movie.rindex(b'tfdt') + 8, 6 * mix.ticks + 1)
     reject(movie)
+
+    # A wholly omitted set can still contribute filter history. Require
+    # its own evidence even when both neighbours share a stream-set ID.
+    hidden = replace(mix, edits=((12288, 2048), (0, 1600)))
+    source.write_bytes(mp4(other, hidden, movie_clock=48000)[0])
+    write_wave(edited, 48000, [p[6144:] + p[:1600] for p in anchors])
+    if subprocess.run(movie_args, capture_output=True).returncode != 2:
+        raise AssertionError('hidden set accepted without evidence')
+    middle = folder / 'middle.wav'
+    write_wave(middle, 48000, [p[4160:4672] for p in anchors], extensible=True, mask=0xc005)
+    supplied = [*movie_args, '--coded-reference-window', '4160', 'mask', middle]
+    mapped = json.loads(subprocess.check_output(supplied))
+    if [tuple(p['ace_source_roles']) for p in mapped['segments']] != orders:
+        raise AssertionError(mapped)
+    # A trailing moov can change its edits without moving the coded media.
+    # The same bytes in fragments have a different physical range map.
+    reused = movie_report(tool, source, ordinary)
+    if reused['movie_cuts'] != mapped['movie_cuts'] or reused['frames'] != 3648:
+        raise AssertionError(reused)
+    try:
+        movie_report(tool, source, coded)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('accepted a range map for a different interleaving')
 
     # AU 0, AU 2 and AU 5 cross Blocks. The last Block starts with
     # the continuation of AU 5. Its timestamp points to AU 6.
@@ -251,7 +337,18 @@ def check_calibrated_tracks(library, tool, folder, sets, beds, orders, rendered)
               (1, 21, b''.join(units[:2]), None),
               (2, 64, (units[2][13:], units[3], units[4], units[5][:3]), 0, 'ebml', 64),
               (2, 128, (tail[:split], tail[split:]), 3_000_000, 'fixed', 43)]
-    validate(matroska_tracks([pcm, dts], blocks))
+    coded = validate(matroska_tracks([pcm, dts], blocks))
+    check_movie(coded, ((6, 8048),))
+    # Negative head padding overlaps CodecDelay. Both signs can trim
+    # across lace boundaries and a split AU only counts in its first Block.
+    cropped = [(2, 0, units[0][:7], -250000),
+               (2, 21, blocks[1][2], 30000000, 'xiph', 43),
+               blocks[2], (2, 64, blocks[3][2], -22000000, 'ebml', 64), blocks[4]]
+    source.write_bytes(matroska_tracks([pcm, dts], cropped))
+    check_movie(json.loads(subprocess.check_output(args)), ((12, 1632), (4128, 8048)))
+    for invalid in ([(2, 0, units[0][:4], 0), (2, 21, units[0][4:7], 1), *blocks[1:]],
+                    [(2, 0, units[0][:7], -22000000), *blocks[1:]]):
+        reject(matroska_tracks([pcm, dts], invalid), '--timeline', 'movie')
     # A whole-AU overlap or hole is far outside one timestamp tick.
     for changed in (107, 149):
         shifted = [*blocks[:-1], (2, changed, *blocks[-1][2:])]
@@ -300,6 +397,30 @@ def check_calibrated_tracks(library, tool, folder, sets, beds, orders, rendered)
                 for c, plane in enumerate(planes):
                     ace.compare([x for b in audio for x in b.planes[c]], plane[start:start + count], c)
     reject(matroska_tracks([pcm, mkv_audio(b'A_DTS', rate=rate, channels=6)], blocks), '--ace-channel-mask', '6')
+
+    # A 5 ms delay and a 5 ms tail crop each round from 220.5 to 221.
+    delayed = mkv_audio(b'A_DTS', rate=rate, channels=2, codec_delay_ns=5000000)
+    source.write_bytes(matroska_tracks([pcm, delayed], [*blocks[:-1], (2, blocks[-1][1], units[-1], 5000000)]))
+    report = movie_report(tool, source, json.loads(subprocess.check_output(args)))
+    with source.open('rb') as raw, AceRangeReader(library, '2.0', raw, report) as reader:
+        audio = list(reader.read(0, reader.frames))
+        for c, plane in enumerate(planes):
+            ace.compare([x for b in audio for x in b.planes[c]], plane[221:-221], c)
+
+    # A 1 Hz movie clock puts the audio beyond the 32-bit sample range.
+    # Seek across the gap without reading the track or expanding the silence.
+    late = replace(track(units, 6, profile=3, rate=rate), edits=((-1, 100000), (0, 1)))
+    source.write_bytes(mp4(other, late, movie_clock=1)[0])
+    origin = 100000 * rate
+    report = json.loads(subprocess.check_output([*args, '--timeline', 'movie', '--reference-start', str(origin)]))
+    with source.open('rb') as raw, AceRangeReader(library, '2.0', raw, report) as reader:
+        with patch.object(raw, 'read', side_effect=AssertionError('media read during empty edit')):
+            gap, = reader.read(origin - 33, 33)
+            if gap.start_sample != origin - 33 or gap.sample_count != 33 or any(map(any, gap.planes)):
+                raise AssertionError(gap)
+        audio = list(reader.read(origin - 7, 7 + len(planes[0])))
+        for c, plane in enumerate(planes):
+            ace.compare([x for b in audio for x in b.planes[c]], [0.] * 7 + plane, c)
 
 
 def check_streamset_calibration(library, tool):

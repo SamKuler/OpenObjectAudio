@@ -129,6 +129,15 @@ class FloatWave:
             raise WaveError("data chunk ends inside a sample frame")
         self.frames = self.data_bytes // block_align
         self.remaining = self.data_bytes
+        self.data_start = self.file.tell()
+
+    def seek(self, frame: int) -> None:
+        """Seek to a sample frame within the WAVE data chunk."""
+        if not 0 <= frame <= self.frames:
+            raise WaveError("seek outside WAVE data")
+        offset = frame * self.channels * self.sample_bytes
+        self.file.seek(self.data_start + offset)
+        self.remaining = self.data_bytes - offset
 
     def read(self, frames: int) -> bytes:
         """Up to frames frames as little-endian float32 bytes."""

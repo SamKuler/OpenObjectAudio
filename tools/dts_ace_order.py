@@ -3,15 +3,16 @@
 """Recover an ACE source order from a time-aligned, pre-gain reference WAVE.
 
 Each WAVE can cover a subset of declared speakers and a known sample range.
-For edited MP4 references, select --coded-stream N --timeline movie. Compare
+For edited references, select --coded-stream N --timeline movie. Compare
 all supplied samples. Replay shared slots of all matching orders through the decoder.
 Use --fixed-slots for regrouped stream sets known to keep their flattened order.
-Use --per-streamset for synchronous set replacements on the coded timeline.
+Use --per-streamset for synchronous set replacements in raw, MP4 or Matroska inputs.
 Select a Matroska or MP4 track with --coded-stream N.
 Use ace_source_roles with the host API, keeping null positions unknown.
 Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input errors.
 """
 import argparse
+from array import array
 from bisect import bisect_right
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
@@ -20,6 +21,7 @@ import math
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import Optional
 
 from verify_audio import CHUNK_FRAMES, FloatWave, floats, mask_layout
 
@@ -114,16 +116,95 @@ ACE_OPTIONS = ('ace-prediction', 'ace-masking', 'ace-partition', 'ace-refinement
 DECODE_OPTIONS = ('coded-stream', 'timeline', 'preroll', *ACE_OPTIONS)
 
 
-def command(args, action, source):
-    streams = ['streams'] if Path(args.tool).stem.lower() == 'ooa' else []
-    return [args.tool, *streams, action, 'dts-ace', source]
+def command(tool, action, source):
+    streams = ['streams'] if Path(tool).stem.lower() == 'ooa' else []
+    return [tool, *streams, action, 'dts-ace', source]
 
 
-def source_hints(args):
-    return ['--ace-source-order', args.ace_source_order] if args.ace_source_order is not None else []
+def source_hints(order):
+    return ['--ace-source-order', order] if order is not None else []
 
 
-def calibrate(args, source, folder, references, *, segment=None, total=None):
+class _Timeline:
+    """Map presentation intervals to decoded PCM. Only explicit gaps yield silence."""
+
+    def __init__(self, report):
+        self.frames = report['frames']
+        self.movie = report.get('timeline') == 'movie'
+        coded = report['coded_frames'] if self.movie else self.frames
+        cuts = report['movie_cuts'] if self.movie else [(0, 0, coded)]
+        self.starts, self.sources = [], []
+        cursor = 0
+        for dest, source, count in cuts:
+            if not (cursor <= dest <= self.frames - count and 0 <= source <= coded - count and count > 0):
+                raise ValueError('invalid ACE movie cut')
+            if dest > cursor:
+                self.starts.append(cursor)
+                self.sources.append(None)
+            self.starts.append(dest)
+            self.sources.append(source)
+            cursor = dest + count
+        if not cuts:
+            raise ValueError('expected at least one ACE media cut')
+        if cursor < self.frames:
+            self.starts.append(cursor)
+            self.sources.append(None)
+        self.starts.append(self.frames)
+
+    def slices(self, start, count):
+        i = bisect_right(self.starts, start) - 1
+        stop = start + count
+        while start < stop:
+            source = self.sources[i]
+            if source is not None:
+                source += start - self.starts[i]
+            end = min(stop, self.starts[i + 1])
+            yield start, source, end - start
+            i += 1
+            start = end
+
+
+@dataclass
+class _Window:
+    wave: FloatWave
+    roles: list
+    start: int
+    frames: int
+    offset: int = 0
+    movie_start: Optional[int] = None
+
+
+def segment_windows(segments, references, timeline, rate):
+    """Group all occurrences by coded stream set, without copying reference PCM."""
+    starts = [part['start_sample'] for part in segments]
+    groups = [[] for part in segments]
+    gap_peak = None
+    for start, order, wave in references:
+        roles = reference_roles(wave, order, rate, timeline.frames, start)
+        origin = start or 0
+        for at, source, count in timeline.slices(origin, wave.frames):
+            if source is None:
+                wave.seek(at - origin)
+                while count:
+                    take = min(count, CHUNK_FRAMES)
+                    samples = floats(wave.read(take))
+                    if not all(map(math.isfinite, samples)):
+                        raise ValueError('non-finite reference sample')
+                    gap_peak = max(gap_peak or 0., max(map(abs, samples)))
+                    count -= take
+                continue
+            i = bisect_right(starts, source) - 1
+            while count:
+                size = min(count, starts[i] + segments[i]['frames'] - source)
+                groups[i].append(_Window(wave, roles, source, size, at - origin, at if timeline.movie else None))
+                at += size
+                source += size
+                count -= size
+                i += 1
+    return groups, gap_peak
+
+
+def calibrate(args, source, folder, references, *, segment=None):
     # Segments are already demultiplexed. Preserve the track declaration
     # through both isolated decodes, even when a raw prefix is ambiguous.
     keys = ACE_OPTIONS if segment else DECODE_OPTIONS
@@ -132,17 +213,17 @@ def calibrate(args, source, folder, references, *, segment=None, total=None):
         extra.extend(('--ace-channel-mask', str(segment['udts_channel_mask'])))
 
     def decode(destination, *options):
-        invocation = [*command(args, 'decode', source), destination, *extra, *options]
+        invocation = [*command(args.tool, 'decode', source), destination, *extra, *options]
         return json.loads(subprocess.check_output(invocation))
 
     coded = folder / 'coded.f32le'
-    hints = source_hints(args)
+    hints = source_hints(args.ace_source_order)
     calibration = ['--ace-calibration'] if args.fixed_slots else []
     info = decode(coded, *hints, *calibration)
     known = info['coded_speakers']
     start_sample = segment['start_sample'] if segment else 0
-    if segment and info['frames'] != segment['frames']:
-        raise ValueError('decoded segment length differs from the inspected access units')
+    if segment and (info['frames'] != segment['frames'] or info['sample_rate'] != segment['sample_rate']):
+        raise ValueError('decoded segment timing differs from the inspected access units')
     # A supplied order may already resolve the mix. The decoder then writes
     # declared order, while the constraints still refer to coded slots.
     slots = ([info['speakers'].index(name) for name in known] if info['binding'] == 'external'
@@ -151,22 +232,19 @@ def calibrate(args, source, folder, references, *, segment=None, total=None):
     # candidate sets until all the constraints have been applied.
     peaks = {}
     windows = []
+    if not segment:
+        references = [_Window(wave, reference_roles(wave, order, info['sample_rate'], info['frames'], start),
+                              start or 0, wave.frames) for start, order, wave in references]
     with coded.open('rb') as raw:
-        for start, order, wave in references:
-            roles = reference_roles(wave, order, info['sample_rate'], total or info['frames'], start)
-            # Each WAVE advances monotonically, even when its window crosses
-            # a set replacement or the windows were supplied out of order.
-            first = max(start_sample, start or 0)
-            end = min(start_sample + info['frames'], (start or 0) + wave.frames)
-            if first >= end:
-                continue
-            if not set(roles).issubset(info['declared_speakers']):
-                raise ValueError(f"reference roles at sample {first} must be drawn from {info['declared_speakers']}")
-            raw.seek(4 * (first - start_sample) * len(known))
-            match_planes(raw, wave, end - first, roles, known, slots, args.atol, peaks)
-            windows.append(dict(start_sample=first, frames=end - first, reference_order=roles))
-    if not windows:
-        raise ValueError(f'stream set at sample {start_sample} requires a reference window')
+        for ref in references:
+            if not set(ref.roles).issubset(info['declared_speakers']):
+                raise ValueError(f"reference roles at sample {ref.start} must be drawn from {info['declared_speakers']}")
+            raw.seek(4 * (ref.start - start_sample) * len(known))
+            ref.wave.seek(ref.offset)
+            match_planes(raw, ref.wave, ref.frames, ref.roles, known, slots, args.atol, peaks)
+            windows.append(dict(start_sample=ref.start, frames=ref.frames, reference_order=ref.roles))
+            if ref.movie_start is not None:
+                windows[-1]['movie_start'] = ref.movie_start
     report = dict(frames=info['frames'], sample_rate=info['sample_rate'],
                   reference_order=windows[0]['reference_order'], atol=args.atol, decode_options=extra)
     if args.fixed_slots:
@@ -248,21 +326,26 @@ def _append_range(segment, offset, count):
         ranges.append([offset, count])
 
 
-def streamsets(args):
+def streamsets(tool, source, stream, mask, order, *, movie):
     """Use the native packet parser. Same-ID sync AUs still share overlap history."""
     segments = []
     samples = 0
     previous_rem = False
     declaration = None
-    stream = getattr(args, 'coded-stream')
-    clock = None
-    invocation = [*command(args, 'inspect', args.input), '--ace-calibration', *source_hints(args)]
-    for key in ('coded-stream', 'ace-channel-mask'):
-        if getattr(args, key) is not None:
-            invocation.extend(('--' + key, getattr(args, key)))
+    clock = plan = None
+    invocation = [*command(tool, 'inspect', source), '--ace-calibration', *source_hints(order)]
+    if stream is not None:
+        invocation.extend(('--coded-stream', str(stream)))
+    if mask is not None:
+        invocation.extend(('--ace-channel-mask', str(mask)))
+    if movie:
+        invocation.extend(('--timeline', 'movie'))
     with subprocess.Popen(invocation, stdout=subprocess.PIPE) as inspector:
         for line in inspector.stdout:
             row = json.loads(line)
+            if 'movie_cuts' in row:
+                plan = row
+                continue
             if 'streamset_id' not in row:
                 raise ValueError('ACE inspection requires streamset_id support')
             if not segments or row['streamset_id'] != segments[-1]['streamset_id']:
@@ -272,7 +355,9 @@ def streamsets(args):
                 # Selection depends on the target layout, so retain all candidates.
                 current = row['declared_speakers'], row['declared_positions']
                 carry = previous_rem and bool(row.get('smoothing_code')) and current == declaration
-                segments.append(dict(streamset_id=row['streamset_id'], source_byte_offset=row['offset'],
+                segments.append(dict(streamset_id=row['streamset_id'], sample_rate=row['sample_rate'],
+                                     declared_speakers=current[0], declared_positions=current[1],
+                                     source_byte_offset=row['offset'],
                                      source_bytes=0, start_sample=samples, frames=0, rem_continuation=carry))
                 if 'udts_channel_mask' in row:
                     segments[-1]['udts_channel_mask'] = row['udts_channel_mask']
@@ -298,7 +383,14 @@ def streamsets(args):
             raise subprocess.CalledProcessError(inspector.returncode, invocation)
     if not segments:
         raise ValueError('expected an ACE stream')
-    return segments, samples
+    report = dict(frames=samples, sample_rate=segments[0]['sample_rate'])
+    if stream is not None:
+        report.update(coded_stream=int(stream), timeline='coded')
+    if movie:
+        if plan is None:
+            raise ValueError('ACE inspection requires movie timeline support')
+        report.update(timeline='movie', frames=plan['movie_frames'], coded_frames=samples, movie_cuts=plan['movie_cuts'])
+    return segments, report
 
 
 class _CodedSource:
@@ -372,9 +464,24 @@ def _verified_segments(report):
             raise ValueError(f'inconsistent ACE segment at sample {sample}')
         sample += part['frames']
         offset += part['source_bytes']
-    if sample != report['frames']:
+    if sample != report.get('coded_frames', report['frames']):
         raise ValueError('inconsistent ACE programme length')
     return report['segments']
+
+
+def movie_report(tool, source, report):
+    """Apply the original track's edit map to its verified coded calibration."""
+    if report.get('timeline') != 'coded' or 'coded_stream' not in report:
+        raise ValueError('expected a coded ACE container calibration')
+    parts = _verified_segments(report)
+    first = parts[0]
+    options = first['decode_options']
+    mask = dict(zip(options[::2], options[1::2])).get('--ace-channel-mask')
+    segments, movie = streamsets(tool, source, report['coded_stream'], mask, first.get('input_source_order'), movie=True)
+    if (len(parts) != len(segments) or first.get('udts_channel_mask') != segments[0].get('udts_channel_mask')
+            or any(part.get(k) != v for part, index in zip(parts, segments) for k, v in index.items())):
+        raise ValueError('ACE container index differs from the calibrated track')
+    return {**report, **movie}
 
 
 @dataclass
@@ -426,6 +533,8 @@ def _play(library, output, coded, parts, first, bed_order, point=None, save=None
 
 def render_segments(library, output, raw, report, *, uhd_bed_order='strict'):
     """Yield rendered blocks from a verified calibration on one coded output clock."""
+    if report.get('timeline') == 'movie':
+        raise ValueError('use AceRangeReader for edited ACE playback')
     parts = _verified_segments(report)
     yield from _play(library, output, _CodedSource(raw, parts), parts, 0, uhd_bed_order)
 
@@ -444,7 +553,9 @@ class AceRangeReader:
         self._parts = _verified_segments(report)
         self._library, self._bed_order = library, uhd_bed_order
         self._coded = _CodedSource(raw, self._parts)
-        self.frames, self.sample_rate = report['frames'], report['sample_rate']
+        self._timeline = _Timeline(report)
+        self.frames, self.sample_rate = self._timeline.frames, report['sample_rate']
+        self._coded_frames = report.get('coded_frames', self.frames)
         self._starts = [part['start_sample'] for part in self._parts]
         self._entries = []
         entry = 0
@@ -455,12 +566,13 @@ class AceRangeReader:
                 entry = part['start_sample']
             self._entries.append(entry)
         # ACE always delivers 1024 samples per AU. Exclude the end point.
-        self._stride = ((self.frames - 1) // (max_checkpoints + 1) // 1024 + 1) * 1024
+        self._stride = ((self._coded_frames - 1) // (max_checkpoints + 1) // 1024 + 1) * 1024
         self._points = {}
         self._resources = ExitStack()
         self._base = self._resources.enter_context(
             library.renderer(layout, sample_rate=self.sample_rate, adapt_bed=adapt_bed, cloneable=True))
         self.speakers = self._base.speakers
+        self._channels = 2 if layout == 'binaural' else len(self.speakers)
 
     def __enter__(self):
         return self
@@ -478,7 +590,7 @@ class AceRangeReader:
         return self._entries[bisect_right(self._starts, sample) - 1]
 
     def _save(self, sample, reader, output, declared):
-        if sample >= self.frames or sample % self._stride or sample in self._points or self._entry(sample) == sample:
+        if sample >= self._coded_frames or sample % self._stride or sample in self._points or self._entry(sample) == sample:
             return
         # The reader owns the pending lookahead AU and any unconsumed
         # chunk suffix. Resume the file after that chunk, even at EOF.
@@ -495,11 +607,24 @@ class AceRangeReader:
             yield output.drain()
 
     def read(self, start, count):
-        """Yield clipped RenderedBlocks on the coded clock, with filter delay compensated."""
+        """Yield delay-compensated RenderedBlocks on the report's presentation clock."""
         if self._resources is None:
             raise ValueError('ACE range reader is closed')
         if not (isinstance(start, int) and isinstance(count, int) and 0 <= start and 0 < count <= self.frames - start):
             raise ValueError('range outside ACE programme')
+        for dest, source, frames in self._timeline.slices(start, count):
+            if source is None:
+                from ooa.render import RenderedBlock
+                while frames:
+                    take = min(frames, CHUNK_FRAMES)
+                    planes = tuple(array('f', [0.]) * take for _ in range(self._channels))
+                    yield RenderedBlock(dest, (None, None), planes)
+                    frames -= take
+                    dest += take
+            else:
+                yield from self._read_coded(source, frames, dest)
+
+    def _read_coded(self, start, count, destination):
         entry = self._entry(start)
         at = max((sample for sample in self._points if entry < sample <= start), default=entry)
         point = self._points.get(at)
@@ -515,6 +640,8 @@ class AceRangeReader:
                 if lo or hi < block.sample_count or output.delay_samples:
                     block = replace(block, start_sample=origin + lo, delay_samples=0, codec_valid=(None, None),
                                     planes=tuple(p[lo:hi] for p in block.planes))
+                if start != destination:
+                    block = replace(block, start_sample=block.start_sample + destination - start)
                 yield block
                 if origin + hi == stop:
                     return
@@ -532,21 +659,35 @@ def run(args):
             with tempfile.TemporaryDirectory() as tmp:
                 return calibrate(args, args.input, Path(tmp), references)
 
-        segments, frames = streamsets(args)
+        segments, report = streamsets(args.tool, args.input, getattr(args, 'coded-stream'),
+                                      getattr(args, 'ace-channel-mask'), args.ace_source_order,
+                                      movie=args.timeline == 'movie')
+        windows, gap_peak = segment_windows(segments, references, _Timeline(report), report['sample_rate'])
+        if args.coded_reference_window:
+            extra = [(int(start), order, reference(Path(path))) for start, order, path in args.coded_reference_window]
+            coded_windows, _ = segment_windows(segments, extra, _Timeline(dict(frames=report['coded_frames'])),
+                                              report['sample_rate'])
+            for group, more in zip(windows, coded_windows):
+                group.extend(more)
+        for segment, group in zip(segments, windows):
+            if not group:
+                raise ValueError(f"stream set at sample {segment['start_sample']} requires a reference window")
         results = []
         with args.input.open('rb') as raw:
             coded = _CodedSource(raw, segments)
-            for segment in segments:
+            for segment, group in zip(segments, windows):
                 with tempfile.TemporaryDirectory() as tmp:
                     source = Path(tmp) / 'segment.dtsx'
                     with source.open('wb') as part:
                         part.writelines(coded.chunks(segment, segment['source_byte_offset']))
-                    results.append(calibrate(args, source, Path(tmp), references, segment=segment, total=frames))
+                    results.append(calibrate(args, source, Path(tmp), group, segment=segment))
         states = {result['status'] for result in results}
+        if gap_peak is not None:
+            report['gap_max_abs'] = gap_peak
+            if gap_peak > args.atol:
+                states.add('unmatched')
         status = 'unmatched' if 'unmatched' in states else 'ambiguous' if 'ambiguous' in states else 'verified'
-        report = dict(status=status, frames=frames, sample_rate=results[0]['sample_rate'], segments=results)
-        if getattr(args, 'coded-stream') is not None:
-            report.update(coded_stream=int(getattr(args, 'coded-stream')), timeline='coded')
+        report.update(status=status, segments=results)
         return report
 
 
@@ -560,15 +701,17 @@ def main():
                         help='first sample of the reference in decoded PCM (default: require a full-length WAVE)')
     parser.add_argument('--reference-window', nargs=3, action='append', default=[], metavar=('SAMPLE', 'ORDER', 'WAVE'),
                         help='additional reference at a decoded sample offset; use mask or a comma-separated order. Repeatable')
+    parser.add_argument('--coded-reference-window', nargs=3, action='append', default=[], metavar=('SAMPLE', 'ORDER', 'WAVE'),
+                        help='supplement movie calibration with a coded reference, e.g. for a hidden set. Repeatable')
     parser.add_argument('--ace-source-order', help='known coded slots from an earlier calibration, _ for unknown')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--fixed-slots', action='store_true',
                       help='assume each coded position keeps the same speaker when stream sets regroup')
     mode.add_argument('--per-streamset', action='store_true',
-                      help='calibrate each synchronous set replacement independently on the coded timeline')
+                      help='calibrate each synchronous set replacement independently')
     parser.add_argument('--atol', type=float, default=0, help='absolute error allowed per sample (default 0)')
     hints = {'coded-stream': 'zero-based MP4 or Matroska track index',
-             'timeline': 'coded (default) or movie (MP4, fixed order)',
+             'timeline': 'coded (default) or movie (MP4, also Matroska with --per-streamset)',
              'preroll': 'discard the first N AUs (fixed order)',
              'ace-channel-mask': 'decimal Table B-5 mask, matching udts if present'}
     for name in DECODE_OPTIONS:
@@ -576,8 +719,10 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.atol) or args.atol < 0:
         parser.error('--atol must be finite and non-negative')
-    if args.per_streamset and (args.timeline not in (None, 'coded') or args.preroll not in (None, '0')):
-        parser.error('--per-streamset requires the coded timeline from the first AU')
+    if args.per_streamset and (args.timeline not in (None, 'coded', 'movie') or args.preroll not in (None, '0')):
+        parser.error('--per-streamset requires coded or movie time without manual preroll')
+    if args.coded_reference_window and not (args.per_streamset and args.timeline == 'movie'):
+        parser.error('--coded-reference-window requires --per-streamset --timeline movie')
     try:
         result = run(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

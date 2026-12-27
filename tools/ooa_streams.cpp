@@ -27,6 +27,7 @@
 #include "../src/dts/lbr_clock.hpp"
 #include "../src/dts/lbr_frame.hpp"
 #ifdef OOA_HAVE_DTS_ACE
+#include "../src/container/sample_time.hpp"
 #include "../src/dts/ace.hpp"
 #endif
 #include "../src/dts/uhd_mp4.hpp"
@@ -178,7 +179,7 @@ public:
     }
 
 #ifdef OOA_HAVE_DTS_ACE
-    mp4::PcmEdits ace_movie_edits() const {
+    mp4::PcmTimeline ace_movie_timeline() const {
         if (!uhd_track_) throw std::runtime_error("ACE movie edits require a DTS-UHD MP4 track");
         const auto& track = *uhd_track_;
         // Each validated ACE sample carries one AU, including the one
@@ -2420,11 +2421,45 @@ struct AceInputOptions {
     bool calibration{};
 };
 
-void inspect_ace(Input& input, const AceInputOptions& options) try {
+// Account for an entire Matroska Block at its next boundary. Each AU
+// belongs to the Block containing its first byte, including split AUs.
+struct AceBlockEdits {
+    std::vector<mp4::Window> windows;
+    std::int64_t sample{}, begin{}, padding_ns{};
+
+    void boundary(std::int64_t end, std::int64_t next_padding, const container::AudioTrack& track) {
+        const auto rate = static_cast<int>(track.sample_rate);
+        const auto trim = time::samples_from_ns(padding_ns, rate);
+        if ((begin == end && padding_ns) || trim < begin - end || trim > end - begin)
+            throw std::runtime_error("Matroska DiscardPadding exceeds ACE Block sample count");
+        const auto delay = time::samples_from_ns(static_cast<std::int64_t>(track.codec_delay_ns), rate);
+        const auto first = std::max(delay, trim < 0 ? begin - trim : begin);
+        const auto last = trim > 0 ? end - trim : end;
+        if (first < last) {
+            if (!windows.empty() && windows.back().end == first) windows.back().end = last;
+            else windows.push_back({first, last});
+        }
+        begin = end;
+        padding_ns = next_padding;
+    }
+};
+
+void print_ace_timeline(const mp4::PcmTimeline& plan) {
+    if (plan.cuts.empty()) throw std::runtime_error("no ACE samples after trimming");
+    std::cout << R"({"movie_frames":)" << plan.frames << R"(,"movie_cuts":)";
+    streams::list(plan.cuts, [](const auto& cut) {
+        const auto& [media, destination] = cut;
+        std::cout << '[' << destination << ',' << media.begin << ',' << media.end - media.begin << ']';
+    });
+    std::cout << "}\n";
+}
+
+void inspect_ace(Input& input, const AceInputOptions& options, bool movie_time) try {
     const auto& [source, mask, calibration] = options;
     const auto channel_mask = input.ace_mask(mask);
     const auto roles = source ? cli::ace_source_order(*source) : std::vector<SpeakerRole>{};
     auto mkv = input.matroska_map();
+    AceBlockEdits blocks;
     DtsUhdProbe probe;
     dts::ace::Format previous;
     std::cout << std::setprecision(17);
@@ -2442,13 +2477,18 @@ void inspect_ace(Input& input, const AceInputOptions& options) try {
                           << R"(,"track_sample_rate":)" << mkv->track.sample_rate;
             std::cout << R"(,"source_ranges":[)";
             bool first = true;
-            mkv->consume(frame.frame_bytes, [&](auto offset, auto size, auto pts) {
+            if (movie_time && frame.sample_rate != mkv->track.sample_rate)
+                throw std::runtime_error("Matroska sample rate disagrees with ACE");
+            mkv->consume(frame.frame_bytes, [&](auto offset, auto size, const auto* block) {
+                if (block && movie_time)
+                    blocks.boundary(blocks.sample + (first ? 0 : frame.samples), block->discard_padding_ns, mkv->track);
                 if (!first) std::cout << ',';
                 first = false;
                 std::cout << R"({"source_byte":)" << offset << R"(,"bytes":)" << size;
-                if (pts) std::cout << R"(,"block_pts_ns":)" << *pts;
+                if (block) std::cout << R"(,"block_pts_ns":)" << *block->pts;
                 std::cout << '}';
             });
+            blocks.sample += frame.samples;
             std::cout << ']';
         }
         print_uhd_time_code(frame.time_code);
@@ -2476,6 +2516,12 @@ void inspect_ace(Input& input, const AceInputOptions& options) try {
         if (frame.sync_frame) print_ace_layout(std::cout, previous, packet.layout, order);
         std::cout << "}\n";
         input.advance(frame.frame_bytes);
+    }
+    if (movie_time) {
+        if (mkv) {
+            blocks.boundary(blocks.sample, 0, mkv->track);
+            print_ace_timeline(mp4::PcmTimeline(blocks.windows, {0, blocks.sample}));
+        } else print_ace_timeline(input.ace_movie_timeline());
     }
 } catch (std::string_view error) {
     input.fail_ace(error);
@@ -2519,7 +2565,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(options);
     PcmExport sink{output, preroll.value_or(0)};
-    if (movie_time) sink.edits = input.ace_movie_edits();
+    if (movie_time) sink.edits.emplace(input.ace_movie_timeline());
     const auto roles = source ? cli::ace_source_order(*source) : std::vector<SpeakerRole>{};
     std::unique_ptr<std::FILE, decltype(&std::fclose)> trace(nullptr, std::fclose);
     dts::ace::Decoder::Observer observe;
@@ -2869,7 +2915,7 @@ constexpr const char* usage =
     "ooa streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
     "    [--dts-new-points strict|object-defaults|point-start] [--dts-bed-order strict|mask]\n"
 #ifdef OOA_HAVE_DTS_ACE
-    "ooa streams inspect dts-ace INPUT [--coded-stream N] [--ace-channel-mask N]\n"
+    "ooa streams inspect dts-ace INPUT [--coded-stream N [--timeline coded|movie]] [--ace-channel-mask N]\n"
     "    [--ace-source-order NAME,NAME,...] [--ace-calibration]\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
@@ -2938,7 +2984,8 @@ constexpr const char* usage =
 #endif
 #ifdef OOA_HAVE_DTS_ACE
     "For dts-ace, --coded-stream N selects MP4 or Matroska track N on the coded timeline.\n"
-    "Use --timeline movie for MP4 edits. --ace-channel-mask N supplies a decimal Table B-5 mask\n"
+    "inspect --timeline movie appends the MP4 edit or Matroska trim map after the last AU.\n"
+    "decode --timeline movie applies MP4 edits. --ace-channel-mask N supplies a decimal Table B-5 mask\n"
     "    for inspect or decode. It must match udts when present.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
@@ -3388,7 +3435,7 @@ int ooa_streams_main(int argc, char** argv) {
             }
             continue;
         }
-        if ((asf || fd || (decoding && ace)) && !movie_time && std::string_view(argv[i]) == "--timeline") {
+        if ((asf || fd || ((decoding || inspecting) && ace)) && !movie_time && std::string_view(argv[i]) == "--timeline") {
             const std::string_view value(argv[i + 1]);
             if (value != "coded" && value != "movie") {
                 std::cerr << "expected --timeline coded or movie\n";
@@ -3512,7 +3559,7 @@ int ooa_streams_main(int argc, char** argv) {
         } else if (inspecting) {
             Input input(argv[3], format, stream);
 #ifdef OOA_HAVE_DTS_ACE
-            if (ace) inspect_ace(input, ace_input);
+            if (ace) inspect_ace(input, ace_input, movie_time.value_or(false));
             else
 #endif
             if (format == "dts-uhd-sync") inspect_uhd_sync(input);
