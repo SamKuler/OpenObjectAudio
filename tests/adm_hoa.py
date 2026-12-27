@@ -202,10 +202,91 @@ class HoaTests(unittest.TestCase):
                                 self.assertAlmostEqual(value, expected * (.75 + .125) / 4, delta=1e-7)
                     self.assertEqual(reader.position, len(gains))
 
+    def test_independent_component_clocks(self):
+        # Neither the gain of 4 between 2.25 and 2.75 nor a switch of
+        # another component may change the static X or the raw planes.
+        def levels(n):
+            return (1 if n < 3 else .25, .5 if n < 5 else 2 if n < 9 else .125,
+                    1 if n < 2 else .25, 1)
+
+        for rate in (44100, 48000, 96000, 192000):
+            root = hoa.independent_gains(rate)
+            y = root.findall("audioChannelFormat")[1]
+            ET.SubElement(y[1], "jumpPosition").text = "1"
+            ET.SubElement(y[2], "jumpPosition", interpolationLength="0S48000").text = "1"
+            with self.subTest(rate=rate), library.adm_reader(hoa.wave(root, rate=rate)) as reader:
+                for start, count in ((0, 2), (2, 1), (3, 2), (5, 4), (9, 4), (6, 3), (4, 1), (1, 1)):
+                    if reader.position != start:
+                        reader.seek(start)
+                    frame = reader.read()
+                    self.assertEqual((frame.start_sample, frame.sample_count), (start, count))
+                    self.check_frame(frame, reader.metadata)
+                    for component in frame.elements[0].hoa_components:
+                        self.assertEqual(component.gain, levels(start)[component.acn])
+                if not library.capabilities()["scene_render"]:
+                    continue
+                reader.seek(0)
+                with library.renderer("5.1.4", sample_rate=rate, epoch=reader.epoch) as renderer:
+                    while (frame := reader.read_native(3)) is not None:
+                        with frame:
+                            audio = renderer.process(frame)
+                        self.assertEqual(len(audio.planes), len(DECODE))
+                        for plane, column in zip(audio.planes, DECODE):
+                            for n, value in enumerate(plane, reader.position - audio.sample_count):
+                                ref = sum(x * d * g for x, d, g in zip(hoa.SAMPLES[n], column, levels(n)))
+                                self.assertAlmostEqual(value, ref / 4, delta=1e-7)
+                    self.assertEqual(reader.position, len(hoa.SAMPLES))
+
+    def test_component_coverage(self):
+        # The programme ends at 11.5 samples. The other components have
+        # lookahead, and X is untimed. All of them cover the programme.
+        root = hoa.independent_gains(48000)
+        root.find("audioProgramme").set("end", "00:00:00.00023S96000")
+        root.find("audioChannelFormat")[2].set("duration", "00:00:00.000035S192000")
+        with library.adm_reader(hoa.wave(root)) as reader:
+            reader.seek(11)
+            frame = reader.read()
+            self.assertEqual((frame.start_sample, frame.sample_count, len(frame.elements)), (11, 1, 1))
+            self.assertIsNone(reader.read())
+        # A sub-sample hole is still missing metadata. The complete block
+        # set must also respect the object end on every slot, including W.
+        root = hoa.independent_gains(48000)
+        w = root.find("audioChannelFormat")
+        w[1].set("duration", "00:00:00.000001S192000")
+        self.reject(root)
+        root = hoa.independent_gains(48000)
+        root.find("audioObject").set("duration", "00:00:00.00013S48000")
+        root.find("audioChannelFormat")[2].set("duration", "00:00:00.000042S192000")
+        self.reject(root, "corrupt")
+        root = hoa.independent_gains(48000)
+        ET.SubElement(root.find("audioChannelFormat")[2], "jumpPosition", interpolationLength="1S48000").text = "1"
+        self.reject(root)
+
+    def test_common_gap_and_object_origin(self):
+        root = hoa.document()
+        root.find("audioObject").set("start", "00:00:00.00001S96000")
+        for k, channel in enumerate(root.findall("audioChannelFormat")):
+            # Equal coverage in object time [0, 4) and [6, 12). The W
+            # gain switches only in the first interval, X only in the last.
+            a = ((0, 2, 1), (2, 8, .5)) if k == 0 else ((0, 8, 1),)
+            b = ((12, 17, .25), (17, 24, 2)) if k == 3 else ((12, 24, 1),)
+            hoa.set_gains(channel, 96000, a + b)
+        with library.adm_reader(hoa.wave(root)) as reader:
+            for start, count, wx in ((0, 1, None), (1, 1, (1, 1)), (2, 3, (.5, 1)),
+                                     (5, 2, None), (7, 2, (1, .25)), (9, 4, (1, 2))):
+                frame = reader.read()
+                self.assertEqual((frame.start_sample, frame.sample_count), (start, count))
+                if wx is None:
+                    self.assertEqual((frame.elements, frame.planes), ((), ()))
+                else:
+                    self.check_frame(frame, reader.metadata)
+                    by_acn = {c.acn: c.gain for c in frame.elements[0].hoa_components}
+                    self.assertEqual((by_acn[0], by_acn[3]), wx)
+
     def test_gain_block_consistency(self):
         for field, value, status in (("order", None, "corrupt"), ("degree", None, "corrupt"),
                                      ("order", "2", "unsupported"), ("normalization", "N3D", "unsupported"),
-                                     ("jumpPosition", "1", "unsupported"), ("screenRef", "1", "unsupported")):
+                                     ("jumpPosition", "0", "unsupported"), ("screenRef", "1", "unsupported")):
             root = hoa.gain_blocks(48000)
             second = root.find("audioChannelFormat").findall("audioBlockFormat")[1]
             if value is None:
@@ -291,17 +372,22 @@ class HoaTests(unittest.TestCase):
             second = hoa.timed_frame(1, clock, extend=True)
             interactive_gain(first.find(".//audioObject"))
             ET.SubElement(first.find(".//audioPackFormat"), "nfcRefDist").text = "0.5"
-            for block in first.iter("audioBlockFormat"):
+            # Only Y needs an extension. The other three channels already
+            # span both snapshots and keep their original timing.
+            for k, block in enumerate(first.iter("audioBlockFormat")):
+                ticks = 35 if k == 1 else 52
                 if clock == "local":
-                    block.set("lduration", "35S96000")
+                    block.set("lduration", f"{ticks}S96000")
                 else:
-                    block.set("duration", "00:00:00.00035S96000")
-            for block in second.iter("audioBlockFormat"):
-                if clock == "local":
-                    block.attrib.update(lstart="9S96000", lduration="17S96000")
-                else:
-                    block.attrib.update(rtime="00:00:00.00035S96000", duration="00:00:00.00017S96000")
-            ET.SubElement(second.findall(".//audioBlockFormat")[1], "gain").text = "0.5"
+                    block.set("duration", f"00:00:00.{ticks:05}S96000")
+            for parent in (second.find(".//changedIDs"), second.find("audioFormatExtended")):
+                parent[:] = [parent[1]]
+            block = second.find(".//audioBlockFormat")
+            if clock == "local":
+                block.attrib.update(lstart="9S96000", lduration="17S96000")
+            else:
+                block.attrib.update(rtime="00:00:00.00035S96000", duration="00:00:00.00017S96000")
+            ET.SubElement(block, "gain").text = "0.5"
             with library.adm_reader(hoa.wave(first, following=[second])) as reader:
                 for start, count, gain in ((18, 8, .25), (12, 1, .5), (13, 5, .5), (17, 1, .5)):
                     reader.seek(start)
@@ -338,6 +424,63 @@ class HoaTests(unittest.TestCase):
                                 self.assertAlmostEqual(plane[i], expected[n] * column[1], delta=1e-7)
                             n += 1
                 self.assertEqual(n, len(signal))
+
+    def test_full_snapshot_replaces_lookahead(self):
+        first = hoa.timed_frame(0, "total")
+        for block in first.iter("audioBlockFormat"):
+            block.set("duration", "00:00:00.00026S48000")
+        second = hoa.timed_frame(1, "total")
+        y = second.findall(".//audioChannelFormat")[1]
+        hoa.set_gains(y, 48000, ((13, 18, .25), (18, 26, .5)))
+        with library.adm_reader(hoa.wave(first, following=[second])) as reader:
+            for start, count, level in ((13, 5, .25), (12, 1, 1), (18, 8, .5)):
+                reader.seek(start)
+                frame = reader.read()
+                y = next(c for c in frame.elements[0].hoa_components if c.acn == 1)
+                self.assertEqual((frame.start_sample, frame.sample_count, y.gain), (start, count, level))
+
+    def test_snapshot_coverage_and_reset(self):
+        first = hoa.timed_frame(0, "total")
+        channels = first.findall(".//audioChannelFormat")
+        # W has an early gain change, so its first block can be pruned.
+        # Z and X are already valid for three frames. Y needs more time.
+        hoa.set_gains(channels[0], 48000, ((0, 5, .25), (5, 39, 1)))
+        for k in (2, 3):
+            channels[k][0].set("duration", "00:00:00.00039S48000")
+        second = hoa.timed_frame(1, "total", extend=True)
+        second.find(".//frameFormat").set("countToFull", "2")
+        changes = second.find(".//changedIDs")
+        changes[:] = [changes[1]]
+        changes[0].set("status", "extended")
+        scene = second.find("audioFormatExtended")
+        scene[:] = [deepcopy(channels[1])]
+        scene[0][0].set("duration", "00:00:00.00026S48000")
+        # An empty update reuses the document. Y has now expired.
+        third = hoa.timed_frame(2, "total", extend=True)
+        third.remove(third.find("audioFormatExtended"))
+        fmt = third.find(".//frameFormat")
+        fmt.remove(fmt.find("changedIDs"))
+        with library.adm_serial_reader(sample_rate=48000, channels=4) as reader:
+            pcm = array("f", (row[k] / 4 for row in hoa.SAMPLES for k in hoa.TRACKS))
+            for start, xml in ((0, first), (13, second)):
+                packet = reader.push(ET.tostring(xml))
+                while reader.remaining:
+                    frame = reader.read(pcm[4 * (13 - reader.remaining):])
+                    self.assertEqual(frame.start_sample, start)
+                    start += frame.sample_count
+                self.assertEqual(start, packet.header.start_sample + 13)
+            with self.assertRaises(ooa.Error) as error:
+                reader.push(ET.tostring(third))
+            self.assertEqual((error.exception.status_name, error.exception.diagnostic["stage"]),
+                             ("unsupported", "timeline"))
+            reader.reset()
+            restart = reader.push(ET.tostring(first))
+            self.assertGreater(restart.epoch, packet.epoch)
+            frame = reader.read(pcm)
+            self.assertEqual((frame.start_sample, frame.sample_count), (0, 5))
+            self.check_frame(frame, reader.metadata)
+            w = next(c for c in frame.elements[0].hoa_components if c.acn == 0)
+            self.assertEqual(w.gain, .25)
 
     def test_fractional_interval_and_seek(self):
         with library.adm_reader(hoa.wave(hoa.document(timed=True))) as reader:

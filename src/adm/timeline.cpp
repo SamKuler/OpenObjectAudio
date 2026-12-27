@@ -319,10 +319,12 @@ bool consumed(const SourceProperty& p, const adm::AudioBlockFormatDirectSpeakers
     return false;
 }
 
-bool consumed(const SourceProperty& p, const adm::AudioBlockFormatHoa&, const SourceBlock&) {
-    return !p.attribute && !p.parent_property && p.path == "audioBlockFormat" &&
-           (p.local_name == "order" || p.local_name == "degree" || p.local_name == "normalization" ||
-            p.local_name == "nfcRefDist" || p.local_name == "screenRef");
+bool consumed(const SourceProperty& p, const adm::AudioBlockFormatHoa&, const SourceBlock& source) {
+    if (p.attribute || p.parent_property || p.path != "audioBlockFormat") return false;
+    if (p.local_name == "jumpPosition")
+        return p.value == "1" && (!source.interpolation_length || source.interpolation_length->seconds == Samples{});
+    return p.local_name == "order" || p.local_name == "degree" || p.local_name == "normalization" ||
+           p.local_name == "nfcRefDist" || p.local_name == "screenRef";
 }
 
 // The zoneExclusion element of a block that p is, or lies within.
@@ -627,12 +629,32 @@ HoaNormalization hoa_normalization(const HoaPackParameters& pack, const HoaTarge
     ctx.fail(Kind::unsupported, "normalization", "unknown HOA normalization");
 }
 
-// BS.2127-1 section 5.2.7.3 groups all channels of an allocated HOA pack.
-// Binding emits its slots consecutively with a common object origin and duration.
+void check_block_end(const BoundItem& item, const std::vector<Block>& blocks, const Samples& rate,
+                     const Context& ctx, const SourceElement* source) {
+    // Ordered, non-overlapping relative intervals make the last end the maximum.
+    if (!blocks.back().end) return;
+    const auto& end = *blocks.back().end;
+    if (item.duration && end > *item.duration * rate)
+        block_context(ctx, source, blocks.size() - 1)
+            .fail(Kind::invalid, "duration", "block exceeds its object's authored end");
+    for (const auto& ancestor : item.ancestors)
+        if (end > (ancestor.end - item.start) * rate)
+            block_context(ctx, source, blocks.size() - 1)
+                .fail(Kind::invalid, "duration", "block exceeds explicit ancestor " + ancestor.id);
+}
+
+// BS.2127-1 section 5.2.7.3 groups one static block per channel. OOA
+// permits distinct gain changes within the same exact field coverage.
 HoaScene read_hoa_scene(const BoundPresentation& bound, const std::vector<Channel>& channels,
-                        std::size_t first, std::size_t& checks) {
+                        std::size_t first, std::size_t& checks, TimelineWindow window) {
     const auto& root = bound.items[first];
-    const auto& intervals = channels[root.channel_index].blocks;
+    const Samples rate(bound.source.sample_rate);
+    const auto origin = root.start * rate;
+    const auto begin = Samples(window.begin) - origin;
+    auto end = Samples(window.end) - origin;
+    if (bound.declared_duration) end = std::min(end, *bound.declared_duration * rate - origin);
+    if (root.duration) end = std::min(end, *root.duration * rate);
+    std::vector<std::pair<Samples, Samples>> reference, coverage;
     HoaScene scene;
     std::bitset<32 * 32> harmonics;
     for (auto i = first; i < bound.items.size() && bound.items[i].element == root.element; ++i) {
@@ -640,18 +662,26 @@ HoaScene read_hoa_scene(const BoundPresentation& bound, const std::vector<Channe
         const auto* source = authored(*bound.document, bound.channels[item.channel_index].id);
         const Context channel{item_path(bound, item), source ? source->where : XmlLocation{}};
         const auto& blocks = channels[item.channel_index].blocks;
-        if (blocks.size() != intervals.size())
-            channel.fail(Kind::unsupported, "audioBlockFormat", "HOA components have different block counts");
+        check_block_end(item, blocks, rate, channel, source);
         // Shared channels may occur on many paths. Bound the additional
         // interval comparisons without expanding a scene per path and block.
         if (!charge(checks, blocks.size() - 1))
             channel.fail(Kind::resource_limit, {}, "HOA interval check limit");
+        coverage.clear();
         const auto& target = std::get<HoaTarget>(blocks.front().target);
         for (std::size_t j = 0; j < blocks.size(); ++j) {
             const auto ctx = block_context(channel, source, j);
             const auto& block = blocks[j];
-            if (i != first && (block.begin != intervals[j].begin || block.end != intervals[j].end))
-                ctx.fail(Kind::unsupported, "rtime/duration", "HOA components have different block intervals");
+            // Compare active intervals before sample rounding. A block of
+            // zero duration contributes no coverage, a fractional gap does.
+            const auto& from = std::max(block.begin, begin);
+            const auto& to = block.end ? std::min(*block.end, end) : end;
+            if (from < to) {
+                if (!coverage.empty() && coverage.back().second == from)
+                    coverage.back().second = to;
+                else
+                    coverage.emplace_back(from, to);
+            }
             const auto& part = std::get<HoaTarget>(block.target);
             if (!std::isfinite(part.gain * item.gain))
                 ctx.fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
@@ -668,6 +698,10 @@ HoaScene read_hoa_scene(const BoundPresentation& bound, const std::vector<Channe
             else if (scene.normalization != normalization)
                 ctx.fail(Kind::unsupported, "normalization", "HOA blocks have different normalizations");
         }
+        if (i == first)
+            reference.swap(coverage);
+        else if (coverage != reference)
+            channel.fail(Kind::unsupported, "rtime/duration", "HOA components have different active intervals");
         const auto ctx = block_context(channel, source, 0);
         if (scene.normalization == HoaNormalization::fuma && target.order > 3)
             ctx.fail(Kind::unsupported, "order", "FuMa order exceeds 3");
@@ -746,6 +780,7 @@ void compile_matrix_blocks(const BoundPresentation& bound, const BoundItem& item
 
 struct CompiledTimeline::Data {
     BoundPresentation bound;
+    TimelineWindow window;
     std::size_t frame_metadata_limit{};
     std::vector<Channel> channels;
     std::vector<ElementTime> times;
@@ -765,7 +800,8 @@ bool CompiledTimeline::diffuse() const noexcept {
     return false;
 }
 
-CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits, LiveHoaIds* live) {
+CompiledTimeline compile_timeline(BoundPresentation&& presentation, const TimelineLimits& limits,
+                                  LiveHoaIds* live, TimelineWindow window) {
     auto data = std::make_shared<CompiledTimeline::Data>();
     data->bound = std::move(presentation);
     data->frame_metadata_limit = limits.max_frame_metadata_bytes;
@@ -820,6 +856,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
 
     const Samples rate(bound.source.sample_rate);
     const auto eof = static_cast<std::int64_t>(bound.readable_frames);
+    data->window = {std::min(window.begin, eof), std::min(window.end, eof)};
     // Same channel and origin produce the same absolute ramp endpoints. Check
     // the union of readable intervals once; all such intervals share a start.
     struct Window {
@@ -857,23 +894,14 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
                                           matrix_windows, bus.matrix_blocks);
             }
         }
-        if (blocks.back().end) {
-            // Ordered, non-overlapping relative intervals make the last end the maximum.
-            const auto end = origin + *blocks.back().end;
-            const auto last = block_context(ctx, source, blocks.size() - 1);
-            if (item.duration && *blocks.back().end > *item.duration * rate)
-                last.fail(Kind::invalid, "duration", "block exceeds its object's authored end");
-            for (const auto& ancestor : item.ancestors)
-                if (end > ancestor.end * rate)
-                    last.fail(Kind::invalid, "duration", "block exceeds explicit ancestor " + ancestor.id);
-        }
+        if (!item.hoa) check_block_end(item, blocks, rate, ctx, source);
         if (item.duration && channel.untimed_jump_length > *item.duration * rate)
             block_context(ctx, source, 0)
                 .fail(Kind::invalid, "jumpPosition/interpolationLength",
                       "jump length exceeds the untimed block's object duration");
         std::optional<HoaScene> hoa;
         if (item.hoa)
-            hoa = read_hoa_scene(bound, data->channels, i, checks);
+            hoa = read_hoa_scene(bound, data->channels, i, checks, data->window);
         else if (!std::isfinite(block_gain(blocks[channel.loudest].target) * item.gain))
             block_context(ctx, source, channel.loudest)
                 .fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
@@ -970,8 +998,8 @@ std::int64_t CompiledTimeline::first_active_sample(const BoundItem& item, std::i
 
 PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_frames) const {
     const auto& bound = data_->bound;
-    const auto eof = static_cast<std::int64_t>(bound.readable_frames);
-    if (start < 0 || start > eof || max_frames == 0)
+    const auto eof = data_->window.end;
+    if (start < data_->window.begin || start > eof || max_frames == 0)
         throw std::invalid_argument("invalid ADM frame interval");
     PlannedFrame plan;
     struct ActiveBlock {
@@ -989,8 +1017,7 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
             continue;
         const auto& blocks = data_->channels[item.channel_index].blocks;
         const auto relative = Samples(start) - time.origin;
-        auto next = std::upper_bound(blocks.begin(), blocks.end(), relative,
-                                     [](const Samples& t, const Block& b) { return t < b.begin; });
+        auto next = std::ranges::upper_bound(blocks, relative, {}, &Block::begin);
         if (next != blocks.end() && time.origin + next->begin < Samples(time.end))
             end = clipped_ceiling(time.origin + next->begin, end);
         if (next == blocks.begin())
@@ -1026,16 +1053,18 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
         const auto& time = *slot;
         const auto& item = bound.items[time.item];
         if (time.hoa) {
-            // Matching intervals let one lookup select all the components.
-            // Keep gains local to the object path, including shared PCM.
+            // Equal coverage guarantees an active block for every slot.
+            // Keep the basis intact and split at the earliest gain change.
             auto scene = *time.hoa;
-            const auto index = current - data_->channels[item.channel_index].blocks.data();
-            if (index) {
-                for (std::size_t j = 0; j < scene.components.size(); ++j) {
-                    const auto& part = bound.items[time.item + j];
-                    const auto& block = data_->channels[part.channel_index].blocks[index];
-                    scene.components[j].gain = std::get<HoaTarget>(block.target).gain * part.gain;
-                }
+            const auto relative = Samples(start) - time.origin;
+            for (std::size_t j = 0; j < scene.components.size(); ++j) {
+                const auto& part = bound.items[time.item + j];
+                const auto& blocks = data_->channels[part.channel_index].blocks;
+                if (blocks.size() == 1) continue; // The compiled scene already holds this gain.
+                const auto& block = j ? *std::prev(std::ranges::upper_bound(blocks, relative, {}, &Block::begin))
+                                      : *current;
+                if (j) end = clipped_ceiling(time.origin + *block.end, end);
+                scene.components[j].gain = std::get<HoaTarget>(block.target).gain * part.gain;
             }
             plan.elements.push_back({item.element, std::move(scene)});
         } else if (!std::holds_alternative<AdmDirectSpeaker>(current->target)) {

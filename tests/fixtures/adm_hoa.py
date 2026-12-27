@@ -93,7 +93,7 @@ def timed_frame(index, clock, *, extend=False, offset=0):
         scene = root.find("audioFormatExtended")
         for node in list(scene):
             if node.tag == "audioChannelFormat":
-                ET.SubElement(changes, "audioChannelFormatIDRef", status="extended").text = node.get("audioChannelFormatID")
+                ET.SubElement(changes, "audioChannelFormatIDRef", status="changed").text = node.get("audioChannelFormatID")
             else:
                 scene.remove(node)
     for block in root.iter("audioBlockFormat"):
@@ -105,26 +105,39 @@ def timed_frame(index, clock, *, extend=False, offset=0):
     return root
 
 
-def gain_blocks(rate):
-    """Two instances of the same components. Endpoints are in half samples."""
-    root = document(shared=True, rate=rate)
-    clock = 2 * rate
-
+def set_gains(channel, clock, intervals):
+    """Set (begin, end, gain) tuples in ticks of the given clock."""
     def time(n):
         return f"00:00:00.{n:0{len(str(clock))}}S{clock}"
 
+    base = channel.find("audioBlockFormat")
+    channel.remove(base)
+    first = int(base.get("audioBlockFormatID")[-8:], 16)
+    for i, (begin, end, level) in enumerate(intervals, first):
+        block = deepcopy(base)
+        block.attrib.update(audioBlockFormatID=f"AB_{channel.get('audioChannelFormatID')[3:]}_{i:08X}",
+                            rtime=time(begin), duration=time(end - begin))
+        ET.SubElement(block, "gain").text = str(level)
+        channel.append(block)
+
+
+def gain_blocks(rate):
+    """Two instances of the same components. Endpoints are in half samples."""
+    root = document(shared=True, rate=rate)
     for k, channel in enumerate(root.findall("audioChannelFormat")):
-        base = channel.find("audioBlockFormat")
-        channel.remove(base)
-        for i, (begin, end, levels) in enumerate((
-                (0, 9, (1, 2, .25, .5)),
-                (9, 17, (.5, .25, 0, 1)),
-                (19, 26, (.25, 1, 2, 0))), 1):
-            block = deepcopy(base)
-            block.attrib.update(audioBlockFormatID=f"AB_{AUTHORED[k]}_{i:08X}",
-                                rtime=time(begin), duration=time(end - begin))
-            ET.SubElement(block, "gain").text = str(levels[k])
-            channel.append(block)
+        set_gains(channel, 2 * rate, ((0, 9, (1, 2, .25, .5)[k]),
+                                      (9, 17, (.5, .25, 0, 1)[k]),
+                                      (19, 26, (.25, 1, 2, 0)[k])))
+    return root
+
+
+def independent_gains(rate):
+    """Quarter-sample boundaries. X is untimed and occupies the first pack slot."""
+    root = document(rate=rate)
+    w, y, z, _ = root.findall("audioChannelFormat")
+    set_gains(w, 4 * rate, ((0, 9, 1), (9, 11, 4), (11, 52, .25)))
+    set_gains(y, 4 * rate, ((0, 17, .5), (17, 35, 2), (35, 52, .125)))
+    set_gains(z, 4 * rate, ((0, 8, 1), (8, 52, .25)))
     return root
 
 

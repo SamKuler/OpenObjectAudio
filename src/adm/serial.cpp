@@ -1003,6 +1003,10 @@ bool carry_predecessors(State& state, const State& previous, const Clocks& clock
                         const ExactSeconds& position, const XmlLimits& limits) {
     bool changed = false;
     for (auto& [id, channel] : state.channels) {
+        // HOA gains have no ramp predecessor. The full snapshot replaces
+        // earlier lookahead, even if a previous block covered this frame.
+        if (id.starts_with("AC_0004"))
+            continue;
         const auto usage = clocks.find(id);
         const auto prior = old_clocks.find(id);
         const auto known = previous.channels.find(id);
@@ -1034,10 +1038,6 @@ bool carry_predecessors(State& state, const State& previous, const Clocks& clock
         if (*before->rtime + *duration > *first.rtime)
             fail(AdmErrorKind::invalid_data, AdmStage::timeline, "authored block overlaps its predecessor",
                  first.node.where);
-        // HOA describes a static basis. Objects, DirectSpeakers and Matrix
-        // channels can all interpolate from a preceding endpoint.
-        if (id.starts_with("AC_0004"))
-            continue;
         // Carry the endpoint alone. Replaying the old interval would make
         // it audible on a second object using the same channel at a delay.
         channel.initial = before->node;
@@ -1270,7 +1270,8 @@ struct AdmSerialReader::Impl {
             timeline = compile_timeline(std::move(presentation),
                                         {limits.max_compiled_blocks, limits.max_compiled_items,
                                          limits.max_endpoint_checks, limits.max_frame_metadata_bytes},
-                                        file_format ? nullptr : &live_hoa);
+                                        file_format ? nullptr : &live_hoa,
+                                        {static_cast<std::int64_t>(start), static_cast<std::int64_t>(start + count)});
         } catch (const BindingError& error) {
             fail(public_kind(error.kind), AdmStage::timeline, error.what(), source_location(error.where));
         }

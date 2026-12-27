@@ -15,7 +15,7 @@
 | 点对象 | polar 或 Cartesian 位置、[对象初始偏移](#对象初始位置偏移)与 width/height/depth 尺寸，距离可大于 1。polar 块支持 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock。两种坐标均支持 diffuse（渲染器去相关）、对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | [Direct Matrix](#direct-matrix) | DirectSpeakers 输入和输出，逐输入延迟、定时增益或预混 PCM |
 | [编码与解码矩阵链](#编码与解码矩阵链) | 编码和解码可各自分段，按轨道引用选择执行级数 |
-| [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D、FuMa 与[分段增益](#hoa-分段增益)，可从多份同步 PCM 组合声场 |
+| [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D、FuMa 和[各分量独立定时的增益](#hoa-分段增益)，可从多份同步 PCM 组合声场 |
 | DirectSpeakers | polar 或 [Cartesian 位置](#cartesian-坐标)，支持各轴范围与 screenEdgeLock；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
@@ -174,11 +174,18 @@ ooa render field.wav --target 5.1.4 --hoa-playback-distance 2 -o stage.wav
 
 ### HOA 分段增益
 
-同步的分量增益块是 OOA 对静态声场的扩展。每个分量可给出一个省略起点和时长的块，或按顺序给出带起点和时长的块。组内各分量的块数及各块精确起止时间须相同。按[节目时间](#时间与增益)在块首切换增益，间隙内该元素退出场景。`jumpPosition` 和分量各自独立的切换时间返回 `unsupported`。
+[BS.2127-1 §5.2.7.3、表 1](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-1-202311-I%21%21PDF-E.pdf#page=21) 的参考渲染器要求每个 HOA 声道只有一个块，整组共用起点和时长。OOA 在固定谐波基上扩展了分量增益。每个声道按自己的块时钟切换，场景帧在最早的切换点结束。分量顺序、ACN、信号身份和 AllRAD 归一化保持不变。
 
-分量增益等于[对象路径](#对象交互)上的有效增益乘以当前块增益。静音将分量输入置零。共享轨道的各个对象按自己的起点和增益取值，原始 PCM 和 AllRAD 归一化保持不变。连续块只改变增益时，先调节输入，再用延续的滤波器状态做近场补偿。时间线共享通道块，每个绑定槽从第二块起逐块计入 `max_endpoint_checks`。
+- 按 [BS.2076-3 §5.4](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=15)，`rtime` 相对所属对象起点。可给出一个省略起点和时长的块，或按顺序给出带起点和时长的块。共享轨道的对象各自计算起点。每个绑定槽从第二块起逐块计入 `max_endpoint_checks`。
+- 每个分量先核对对象及祖先的显式时限。然后在可读节目与对象的交集内合并首尾相接的区间，S-ADM 仅比较当前帧覆盖的部分。各分量合并后的区间须精确相同。公共间隙内整个元素退出场景。单个分量的缺口即使短于一个样本也返回 `unsupported`。同一声道内重叠的块返回 `corrupt`。
+- [BS.2076-3 表 A1-11 与 §9.3](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=17) 定义了增益插值，`jumpPosition` 的标准默认值为 0。OOA 的 HOA 多块扩展沿用块内固定增益规则，省略该字段时在块首切换。显式即时切换取 `jumpPosition=1`，省略 `interpolationLength` 或设为零。显式 `jumpPosition=0` 或正插值时长返回 `unsupported`。
+- 按 [BS.2076-3 §12](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2076-3-202502-I%21%21PDF-E.pdf#page=71)，分量增益等于[对象路径](#对象交互)有效增益乘以当前块增益。静音将分量输入置零，原始 PCM 保留源幅度。连续块和快照只改变增益时，先调节输入，再用延续的滤波器状态做近场补偿。
 
-S-ADM 的 `intermediate` 可用 `extended` 在当前块结束前追加后续块。全部使用者读完旧块后，读取器可移除该块。重叠块返回 `corrupt`。[逐样本测试](../../tests/adm_hoa.py)在样本 13 处接收下一帧并改变对象增益。分量增益的分界点为 17.5 个样本，样本 18 首次使用新块。同步读取与缓冲读取的 5.1.4 输出均用四个脉冲的近场响应核对。文件测试另在 44.1、48、96、192 kHz 下核对间隙、跳转和共享轨道的扬声器输出。
+S-ADM 完整帧接管当前时段和后续预告。增量帧可只更新一个分量。[BS.2125-1 表 14、§A1.4.9](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2125-1-202205-I%21%21PDF-E.pdf#page=21) 中，追加增益块使用 `changed`，仅延长原块时使用 `extended`。读取器按通道和块 ID 合并，逐帧核对有效区间。一个分量已声明下一帧的块时，其余分量可在下一帧补齐。
+
+文件跳转恢复目标样本的增益和源 PCM。近场滤波历史由渲染器持有。跳转后以新的 epoch 重置渲染器，滤波器从零状态开始。需要与连续播放相同的近场响应时，从本段声场起点重放，或从宿主保存的渲染器快照继续处理到目标样本。
+
+[逐样本测试](../../tests/adm_hoa.py)在样本 13 处应用新的对象增益，并单独追加 Y 分量的增益块。分界点为 17.5 个样本，样本 18 首次使用新块。同步与缓冲读取的 5.1.4 输出分别用四个脉冲的近场响应核对。文件测试在 44.1、48、96、192 kHz 下组合未定时的 X 分量和三个独立定时的分量，核对分数边界、跳转和扬声器输出。
 
 ## 源身份与呈现选择
 
