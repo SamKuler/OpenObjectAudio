@@ -105,7 +105,7 @@ inline RayHint seed_ray(std::optional<PsrLayout> layout, Ray<T> p) noexcept {
 // Crossing the equator only reverses the polar orientation.
 struct GridStart {
     RayHint* hints{};
-    bool seed_base{}, seed_polar{};
+    bool seed_base{}, seed_polar{}, missing_base{}, missing_polar{};
 };
 
 // Each longitude and both polar orientations share the same local
@@ -821,9 +821,10 @@ struct ExtentScratch {
         // Refresh the candidates while retaining the track's history slot.
         const bool refresh = nearest < std::cos((cell_degrees / 4.) * std::numbers::pi / 180);
         const bool crossed = (best->centre.z < 0) != (centre.z < 0);
+        const double previous_polar = best->centre.z * best->centre.z;
         best->used = ++clock;
         best->centre = centre;
-        return {best->hints.data(), refresh, refresh || crossed};
+        return {best->hints.data(), refresh, refresh || crossed, previous_polar == 1., previous_polar == 0.};
     }
 };
 
@@ -901,13 +902,28 @@ template<class T, class Sum>
 inline void sweep_grid(auto layout, T az, T el, PointSpread spread, double aperture, double full,
                        GridStart start, bool reuse, Sum& sum, Sum& half, auto accumulate) noexcept {
     const auto sweep = [&]<class Grid>(const Grid& grid) {
+        // A zero-weight orientation had no candidates on the previous sweep.
+        [[maybe_unused]] unsigned skipped = 0;
+        if constexpr (std::is_same_v<Grid, CapGrid<T>>) {
+            start.seed_base = start.seed_base || start.missing_base;
+            start.seed_polar = start.seed_polar || start.missing_polar;
+            if constexpr (std::is_same_v<T, double>)
+                if (grid.latitude.sine * grid.latitude.sine == 1.) skipped = grid.count * bearings.size();
+        }
         [[maybe_unused]] unsigned column = 0;
         spread_axis(az, spread.first, true, [&](T longitude, double weight, bool reflect) {
             if (reflect && reuse) return;
             const auto visit = accumulate(reflect ? half : sum);
-            if constexpr (std::is_same_v<Grid, CapGrid<T>>)
-                start.hints = grid.samples(longitude, (1 - full) * weight, start, visit, layout);
-            else {
+            if constexpr (std::is_same_v<Grid, CapGrid<T>>) {
+                // Reserve both orientations per longitude. samples() consumes
+                // only active rays, beginning at the first active orientation.
+                auto origin = start;
+                if (start.hints) {
+                    origin.hints += skipped;
+                    start.hints += 2 * grid.count * bearings.size();
+                }
+                grid.samples(longitude, (1 - full) * weight, origin, visit, layout);
+            } else {
 #ifdef OOA_PSR_PAIRED
                 if constexpr (!std::is_same_v<T, double>) {
                     const bool fixed = reflect && spread.second > 330;
@@ -972,14 +988,16 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
     // A latitude arc collapses at either pole. A complete sphere has no
     // preferred axis, so blend in one north-pole grid over the last ring.
     const double full = std::max(0., (aperture - 300) / 60);
-    if (aperture > 0 && std::abs(el) == 90) {
+    const bool collapsed = aperture > 0 && std::abs(el) == 90;
+    if (collapsed) {
         az = 0;
         spread.first = 0;
     }
     if (full < 1) {
         const ExtentScratch::Key key{layout, el, spread.first, spread.second, arc_cap};
         const auto* saved = scratch && spread.first > 330 ? scratch->find_half(key) : nullptr;
-        auto hint = scratch ? scratch->resume(az, el) : GridStart{};
+        // A collapsed pole has one fixed longitude. Keep the moving grid intact.
+        auto hint = scratch && !collapsed ? scratch->resume(az, el) : GridStart{};
         // A specialized sweep only selects the hemisphere inside the ray loop.
         // Keep dense dispatch on targets where contraction changes rounding.
         const auto sweep = [&](auto target) {

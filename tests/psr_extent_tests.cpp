@@ -213,6 +213,42 @@ void longitude_motion() {
             move(target, 25., true, 327., height);
 }
 
+#ifdef OOA_PSR_PAIRED
+void inactive_cap_grids() {
+    using namespace ooa::detail::psr;
+    constexpr auto target = PsrLayout::surround_7_1_4;
+    constexpr unsigned n = ExtentScratch::cap / 2;
+    constexpr ooa::PointSpread spread{0, 1, 354, 354};
+    const double near_pole = std::nextafter(90., 0.);
+    for (double first : {0., -0., near_pole, -near_pole}) {
+        ExtentScratch scratch;
+        Accumulator sum, half;
+        const bool polar_only = first != 0.;
+        for (double el : {first, polar_only ? std::copysign(89.99, first) : .5}) {
+            const auto start = scratch.resume(0., el);
+            const bool one_grid = el == first;
+            unsigned seen = 0;
+            bool valid = true;
+            const auto inspect = [&](Vector ray, double, RayHint* hint) {
+                // The surviving orientation keeps its half of every longitude.
+                const auto offset = one_grid ? seen + (seen / n + polar_only) * n : seen;
+                valid &= hint == start.hints + offset;
+                const bool polar = (offset / n) % 2;
+                if (!one_grid && polar != polar_only) {
+                    const auto seed = seed_ray(target, ray);
+                    valid &= hint->first == seed.first && hint->second == seed.second;
+                }
+                ++seen;
+            };
+            sweep_grid(target, 0., el, spread, spread.second, .9, start, false, sum, half,
+                       [&](auto&) { return inspect; });
+            if (!valid || seen != (one_grid ? 1 : 2) * n * ExtentScratch::longitudes)
+                throw std::runtime_error("cap lost longitude slots or newly active candidates");
+        }
+    }
+}
+#endif
+
 void restarted_grids() {
     using namespace ooa::detail::psr;
     ExtentScratch scratch;
@@ -641,6 +677,7 @@ int main() {
         longitude_motion();
         restarted_grids();
 #ifdef OOA_PSR_PAIRED
+        inactive_cap_grids();
         polar_sectors(virtual5);
         polar_sectors(virtual7);
         paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5, folds5);
