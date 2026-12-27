@@ -94,6 +94,7 @@ bool AceStream::bind_rem(const dts::ace::Packet& sync) {
 
 void AceStream::remember(const DtsUhdFrame& header) {
     pending_bytes = static_cast<uint32_t>(header.frame_bytes);
+    pending_time_code = header.time_code;
     pending_gain = decoder.format().object_gain;
     pending_rem = decoder.format().rem;
     pending_smoothing = decoder.format().smoothing_code.value_or(0);

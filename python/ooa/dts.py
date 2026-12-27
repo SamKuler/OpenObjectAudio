@@ -60,10 +60,32 @@ class Config(C.Structure):
                 ("exss_presentation", U32), ("exss_mix_drc_percent", U32), ("ace_channel_mask", U32)]
 
 
+class UhdClockStruct(C.Structure):
+    _fields_ = [(name, U32) for name in ("rate_hz", "duration_ticks", "sync_frame",
+                                         "time_code_present", "time_code_hi", "time_code_lo")]
+
+
+@dataclass(frozen=True)
+class DtsUhdClock:
+    """Physical AU timing. The raw optional 36-bit time code is separate from start_sample."""
+    rate_hz: int
+    duration_ticks: int
+    sync_frame: bool
+    time_code: int | None
+
+
+def _uhd_clock(view) -> DtsUhdClock | None:
+    if not _has_field(view, "uhd_clock") or not view.uhd_clock.rate_hz:
+        return None
+    c = view.uhd_clock
+    stamp = (c.time_code_hi << 32) | c.time_code_lo if c.time_code_present else None
+    return DtsUhdClock(c.rate_hz, c.duration_ticks, bool(c.sync_frame), stamp)
+
+
 class UhdSyncStruct(C.Structure):
     _fields_ = OUT_HEADER + [("offset", U32), ("required_bytes", U32), ("frame_bytes", U32),
                              ("ftoc_bytes", U32), ("full_channel", U32), ("sample_rate", U32),
-                             ("sample_count", U32)]
+                             ("sample_count", U32), ("uhd_clock", UhdClockStruct)]
 
 
 @dataclass(frozen=True)
@@ -84,6 +106,7 @@ class DtsUhdSync:
     full_channel: bool
     sample_rate: int
     sample_count: int
+    uhd_clock: DtsUhdClock | None = None
 
 
 class UhdStudio(C.Structure):
@@ -147,7 +170,8 @@ class Info(C.Structure):
                              ("uhd_objects", Array), ("uhd_static_metadata", Array), ("uhd_pbr", UhdPbrStruct),
                              ("core_padding_samples", U32), ("reserved_after_padding", U32), ("exss", ExssSelection),
                              ("exss_asset_mask", U32), ("exss_drc", ExssDrcStruct), ("exss_xll", ExssXllStruct),
-                             ("exss_core_aus", U32), ("exss_mix_lookahead_samples", U32)]
+                             ("exss_core_aus", U32), ("exss_mix_lookahead_samples", U32),
+                             ("uhd_clock", UhdClockStruct)]
 
 
 class AceInfo(C.Structure):
@@ -327,6 +351,7 @@ class DtsInfo:
     exss_xll: DtsExssXll | None = None
     exss_core_aus: int = 0  # Physical AUs in an embedded Core frame. Zero when absent or unavailable.
     exss_mix_lookahead_samples: int = 0  # Filter lookahead at the output rate, already time-aligned.
+    uhd_clock: DtsUhdClock | None = None  # ABI 1.122. Includes ACE lookahead and XLL PBR startup.
 
 
 def _drc_profile(p: UhdDrcProfileStruct) -> DtsUhdDrcProfile:
@@ -465,7 +490,7 @@ class DtsFrame(NativeFrame):
                        exss_asset=exss.asset if exss is not None else None, exss_asset_mask=asset_mask,
                        exss_drc=drc, exss_xll=xll, exss_core_aus=info.exss_core_aus
                        if self.library.abi >= (1, 46) and _has_field(info, "exss_core_aus") else 0,
-                       exss_mix_lookahead_samples=lookahead)
+                       exss_mix_lookahead_samples=lookahead, uhd_clock=_uhd_clock(info))
 
     def ace_info(self) -> DtsAceInfo:
         """Copy the ACE channel mapping and allocation statistics (ABI 1.23).
@@ -500,7 +525,7 @@ def _sync_result(status, out, start=0):
     if status not in (OK, NEED_INPUT, END):
         raise Error("dts_uhd_find_sync", status)
     return DtsUhdSync(status, start + out.offset, out.required_bytes, out.frame_bytes, out.ftoc_bytes,
-                      bool(out.full_channel), out.sample_rate, out.sample_count)
+                      bool(out.full_channel), out.sample_rate, out.sample_count, _uhd_clock(out))
 
 
 def _scan_uhd(library, buffer, size, start, at_end):

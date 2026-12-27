@@ -2676,6 +2676,15 @@ typedef struct {
     uint32_t enabled, sync_present, sync_offset_bytes, initial_delay_frames;
     uint32_t buffer_bytes, payload_bytes, buffered_bytes, muted;
 } ooa_dts_uhd_pbr;
+/* ABI 1.122. DTS-UHD decoder clock for this physical AU, TS 103 491
+   §6.4.6.4-9. Duration in seconds is duration_ticks / rate_hz. The PCM
+   clock may run faster. Only explicit updates have time_code_present.
+   The raw 36-bit timestamp is ((uint64_t) time_code_hi << 32) | time_code_lo.
+   Retain the four-byte alignment of the original sync locator. */
+typedef struct {
+    uint32_t rate_hz, duration_ticks, sync_frame, time_code_present;
+    uint32_t time_code_hi, time_code_lo;
+} ooa_dts_uhd_clock;
 /* profile identifies the channel decoder label or native UHD XLL. standard_heights confirms four
    reconstructed height signals on this frame. compatibility_fallback reports
    known profile fallback or initial residual recovery, not sample accuracy. */
@@ -2766,6 +2775,10 @@ typedef struct {
        Already compensated in the PCM timeline. Check abi_minor and
        written_size before reading. */
     uint32_t exss_mix_lookahead_samples;
+    /* ABI 1.122. Check written_size for the entire group. Follows
+       the delivered ACE or XLL frame, including muted PBR intervals.
+       Zero for other formats. start_sample stays on the PCM clock. */
+    ooa_dts_uhd_clock uhd_clock;
 } ooa_dts_info;
 
 /* ABI 1.23. One record per output AU, including the last drained AU.
@@ -2795,6 +2808,9 @@ typedef struct {
     OOA_OUT_HEADER;
     uint32_t offset, required_bytes, frame_bytes, ftoc_bytes;
     uint32_t full_channel, sample_rate, sample_count;
+    /* ABI 1.122. Check written_size for the entire group. Populated
+       on OOA_OK, zero on OOA_NEED_INPUT and OOA_END. */
+    ooa_dts_uhd_clock uhd_clock;
 } ooa_dts_uhd_sync;
 
 /* create/receive clear the output handle before validation. Frame getters,

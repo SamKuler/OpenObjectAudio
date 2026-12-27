@@ -2242,6 +2242,8 @@ class DtsCliTests(unittest.TestCase):
             position = 0
             for i, row in enumerate(frames):
                 muted = i < 3
+                if self.caps["abi_minor"] >= 122:
+                    self.assertEqual(row["uhd_clock"], {"rate_hz": 48000, "duration_ticks": 512, "sync_frame": i % 2 == 0})
                 self.assertEqual((row["au"], row["source_byte"], row["access_unit_bytes"]),
                                  (i, position, len(packets[i])))
                 position += len(packets[i])

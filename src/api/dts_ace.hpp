@@ -6,6 +6,7 @@
 #include <ooa/scene_frame.hpp>
 #include <array>
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace host {
@@ -26,6 +27,7 @@ struct AceStream {
     std::vector<ooa::SignalId> rem_inputs;
     ooa_dts_ace_info info{};
     uint32_t pending_bytes{};
+    std::optional<uint64_t> pending_time_code;
     double pending_gain{1.0};
     std::shared_ptr<const ooa::DtsUhdRem> pending_rem;
     unsigned pending_smoothing{};

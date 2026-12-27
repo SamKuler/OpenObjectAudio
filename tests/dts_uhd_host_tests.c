@@ -512,6 +512,10 @@ static void selection(const char* dir, uint8_t* data) {
         const size_t xll = offsetof(ooa_dts_info, exss_xll);
         if (room > xll && room < xll + sizeof(view.exss_xll)) room = xll;
 #endif
+#if OOA_ABI_MINOR >= 122
+        const size_t clock = offsetof(ooa_dts_info, uhd_clock);
+        if (room > clock && room < clock + sizeof(view.uhd_clock)) room = clock;
+#endif
         CHECK(view.written_size == (n < active ? old : n < ids_end ? active : room - room % sizeof(uint32_t)));
         CHECK(view.required_size == info.required_size);
         CHECK(view.profile == OOA_DTS_UHD_XLL && view.access_unit_bytes > 0);
@@ -2105,6 +2109,10 @@ static void sync_incomplete(const ooa_dts_uhd_sync* result, uint32_t offset, uin
     CHECK(result->offset == offset && result->required_bytes == required);
     CHECK(!result->frame_bytes && !result->ftoc_bytes && !result->full_channel);
     CHECK(!result->sample_rate && !result->sample_count);
+#if OOA_ABI_MINOR >= 122
+    if (api.abi_minor >= 122)
+        CHECK(!result->uhd_clock.rate_hz && !result->uhd_clock.time_code_present && !result->uhd_clock.sync_frame);
+#endif
 }
 
 static void sync_search(const char* dir, uint8_t* data) {
@@ -2143,7 +2151,11 @@ static void sync_search(const char* dir, uint8_t* data) {
     ++result.struct_size;
     result.frame_bytes = UINT32_MAX;
     CHECK(api.dts_uhd_find_sync(data, lead + 3, 0, &result) == OOA_NEED_INPUT);
-    CHECK(result.written_size == result.struct_size && result.required_size >= sizeof(result));
+    size_t capacity_needed = sizeof(result);
+#if OOA_ABI_MINOR >= 122
+    if (api.abi_minor < 122) capacity_needed = offsetof(ooa_dts_uhd_sync, uhd_clock);
+#endif
+    CHECK(result.written_size == result.struct_size && result.required_size >= capacity_needed);
     CHECK(result.offset == lead && result.required_bytes == 4 && result.frame_bytes == UINT32_MAX);
 
     // Retain exactly the suffix and extend it to each requested size.
@@ -2155,9 +2167,26 @@ static void sync_search(const char* dir, uint8_t* data) {
         CHECK(!result.offset && result.required_bytes > available && result.required_bytes <= split);
     }
     CHECK(api.dts_uhd_find_sync(unit, split, 0, &result) == OOA_OK);
-    CHECK(result.written_size == sizeof(result) && !result.offset && !result.required_bytes);
+    CHECK(result.written_size == capacity_needed && !result.offset && !result.required_bytes);
     CHECK(result.frame_bytes == split && result.ftoc_bytes == ftoc && !result.full_channel);
     CHECK(result.sample_rate == 48000 && result.sample_count == tick);
+#if OOA_ABI_MINOR >= 122
+    if (api.abi_minor >= 122) {
+        CHECK(result.uhd_clock.rate_hz == 48000 && result.uhd_clock.duration_ticks == tick);
+        CHECK(result.uhd_clock.sync_frame && !result.uhd_clock.time_code_present);
+        // A short caller gets the complete 1.121 prefix and no partial clock.
+        for (size_t size = offsetof(ooa_dts_uhd_sync, uhd_clock); size < sizeof(result); ++size) {
+            ooa_dts_uhd_sync short_out;
+            memset(&short_out, 0xcc, sizeof(short_out));
+            short_out.struct_size = (uint32_t)size;
+            CHECK(api.dts_uhd_find_sync(unit, split, 0, &short_out) == OOA_OK);
+            CHECK(short_out.written_size == offsetof(ooa_dts_uhd_sync, uhd_clock));
+            CHECK(short_out.sample_count == tick && short_out.frame_bytes == split);
+            for (size_t j = short_out.written_size; j < sizeof(short_out); ++j)
+                CHECK(((const unsigned char*)&short_out)[j] == 0xcc);
+        }
+    }
+#endif
     CHECK(api.dts_uhd_find_sync(data, lead + split - 1, 0, &result) == OOA_NEED_INPUT);
     sync_incomplete(&result, lead, split);
     CHECK(api.dts_uhd_find_sync(data, lead + split - 1, 1, &result) == OOA_END);
@@ -2211,6 +2240,13 @@ static void pbr_frame(const ooa_frame* frame, unsigned au, unsigned first, unsig
     d.struct_size = sizeof(d);
     CHECK(api.dts_frame_info(frame, &d) == OOA_OK &&
           d.written_size >= offsetof(ooa_dts_info, uhd_pbr) + sizeof(d.uhd_pbr));
+#if OOA_ABI_MINOR >= 122
+    if (api.abi_minor >= 122) {
+        CHECK(d.written_size >= offsetof(ooa_dts_info, uhd_clock) + sizeof(d.uhd_clock));
+        CHECK(d.uhd_clock.rate_hz == 48000 && d.uhd_clock.duration_ticks == tick);
+        CHECK(d.uhd_clock.sync_frame == (au % 2 == 0) && !d.uhd_clock.time_code_present);
+    }
+#endif
     const ooa_dts_uhd_pbr* p = &d.uhd_pbr;
     /* AU 6 carries all but the last four bytes of AU 7's audio. */
     const unsigned payload[][8] = {

@@ -2493,7 +2493,10 @@ class DtsAceTests(unittest.TestCase):
             for i, frame in enumerate((first, second, last)):
                 with frame:
                     info, meta, scene = frame.info(), frame.ace_info(), frame.copy()
-                    self.assertEqual(frame.dts_info(), ooa.dts.DtsInfo("uhd_ace", False, False, len(units[i])))
+                    expected = ooa.dts.DtsInfo("uhd_ace", False, False, len(units[i]))
+                    if self.library.abi >= (1, 122) and hasattr(ooa.dts, "DtsUhdClock"):
+                        expected = replace(expected, uhd_clock=ooa.dts.DtsUhdClock(rate, ace.N, i == 0, None))
+                    self.assertEqual(frame.dts_info(), expected)
                 with self.assertRaises(ooa.ClosedError):
                     frame.ace_info()
                 self.assertEqual((info.access_unit, info.source_byte_offset), (i, 2**36 + sum(map(len, units[:i]))))
@@ -2686,6 +2689,30 @@ class DtsAceTests(unittest.TestCase):
                 wrong.push(units[0])
             self.assertEqual((mismatch.exception.status_name, mismatch.exception.diagnostic["stage"]),
                              ("binding_unresolved", "binding"))
+
+    def test_ace_clock_follows_pcm_through_clone_and_drain(self):
+        from ooa import dts
+        if self.library.abi < (1, 122) or not hasattr(dts, "DtsUhdClock"):
+            self.skipTest("DTS-UHD clocks require ABI 1.122 and matching bindings")
+        for rate in (44100, 48000):
+            frames = (ace.frame(ace.spectral(True, False), True, rate=rate, time_code=0),
+                      ace.frame(ace.spectral(True, True), True, sync=False),
+                      ace.frame(ace.spectral(True, False), True, rate=rate, time_code=(1 << 36) - 1))
+            clocks = [dts.DtsUhdClock(rate, ace.N, True, 0), dts.DtsUhdClock(rate, ace.N, False, None),
+                      dts.DtsUhdClock(rate, ace.N, True, (1 << 36) - 1)]
+            stream = b"".join(frames)
+            self.assertEqual(self.library.dts_uhd_find_sync(stream).uhd_clock, clocks[0])
+            recovered = self.library.dts_uhd_find_sync(stream, expected_offset=len(frames[0]))
+            self.assertEqual((recovered.offset, recovered.uhd_clock), (len(stream) - len(frames[2]), clocks[2]))
+            with self.reader(start_sample=-87) as reader:
+                self.assertEqual(reader.push(frames[0]), (len(frames[0]), None))
+                with reader.clone(17) as second:
+                    for branch in (second, reader):
+                        observed = []
+                        for block in branch.decode(frames[1:]):
+                            with block:
+                                observed.append((block.info().start_sample, block.dts_info().uhd_clock))
+                        self.assertEqual(observed, [(i * ace.N - 87, clock) for i, clock in enumerate(clocks)])
 
     def test_ace_sync_loss_with_pending_lookahead(self):
         require_uhd_boundary(self.library)
@@ -5259,6 +5286,8 @@ class DtsReaderTests(unittest.TestCase):
                 self.assertEqual(packet.copy(), scene)
                 ids = (7, 11) if self.library.abi >= (1, 11) else None
                 expected_info = ooa.dts.DtsInfo("uhd_xll", False, False, size, ids, ids)
+                if self.library.abi >= (1, 122) and hasattr(ooa.dts, "DtsUhdClock"):
+                    expected_info = replace(expected_info, uhd_clock=ooa.dts.DtsUhdClock(48000, 1024, True, None))
                 if self.library.abi >= (1, 28):
                     expected_info = replace(expected_info, uhd_presentation_count=1, uhd_selectable_indices=(0,),
                                             uhd_presentation_indices=(0,), uhd_presentation_index=0,
@@ -5342,6 +5371,9 @@ class DtsReaderTests(unittest.TestCase):
                     with frame:
                         info, meta, scene = frame.info(), frame.dts_info(), frame.copy()
                     self.assertIsNone(ref.uhd_pbr)
+                    if self.library.abi >= (1, 122) and hasattr(ooa.dts, "DtsUhdClock"):
+                        self.assertEqual(meta.uhd_clock, ooa.dts.DtsUhdClock(48000, 512, i % 2 == 0, None))
+                        self.assertEqual(meta.uhd_clock, ref.uhd_clock)
                     self.assertEqual(meta.uhd_pbr, DtsUhdPbr(offsets[i] is not None, offsets[i], delays[i],
                                                              131072 if i else None, sent[i], buffered[i], i < 3))
                     self.assertEqual((info.access_unit, info.source_byte_offset), (i, position))

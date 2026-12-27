@@ -473,6 +473,14 @@ json::object scene_frame(const ooa_api_v1 &api, const ooa_frame *frame, const oo
                      {"signal_ids", std::move(scene.at("signal_ids"))},
                      {"elements", std::move(elements)},
                      {"updates", std::move(scene.at("updates"))}};
+    if (dts.written_size >= offsetof(ooa_dts_info, uhd_clock) + sizeof(dts.uhd_clock) && dts.uhd_clock.rate_hz) {
+        const auto &clock = dts.uhd_clock;
+        json::object timing{{"rate_hz", clock.rate_hz}, {"duration_ticks", clock.duration_ticks},
+                            {"sync_frame", bool(clock.sync_frame)}};
+        if (clock.time_code_present)
+            timing["time_code"] = (uint64_t{clock.time_code_hi} << 32) | clock.time_code_lo;
+        row["uhd_clock"] = std::move(timing);
+    }
     if (dts.profile == OOA_DTS_UHD_ACE) {
         auto ace = sized<ooa_dts_ace_info>();
         require(api.dts_ace_frame_info(frame, &ace), "dts_ace_frame_info");

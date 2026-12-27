@@ -144,13 +144,18 @@ class AceFileTests(unittest.TestCase):
     def test_raw_lookahead_and_drain(self):
         for rate, count, prediction in ((48000, 1, None), (48000, 2, "uniform11"), (44100, 2, "unary21")):
             with self.subTest(rate=rate, count=count):
-                first = ace.frame(ace.spectral(True, False), True, rate=rate)
+                stamp = 0 if count == 1 else 0x876543210
+                first = ace.frame(ace.spectral(True, False), True, rate=rate, time_code=stamp)
                 delta = "001" if prediction == "unary21" else "000"
                 second = ace.frame(ace.spectral(True, True, delta=delta), True, sync=False)
                 units = (first, second)[:count]
                 self.raw.write_bytes(b"".join(units))
                 options = ("--dts-ace-prediction", prediction) if prediction else ()
-                self.inspect(self.raw, units, [0, len(first)], *options, rate=rate)
+                _, frames = self.inspect(self.raw, units, [0, len(first)], *options, rate=rate)
+                if self.caps["abi_minor"] >= 122:
+                    expected = [dict(rate_hz=rate, duration_ticks=ace.N, sync_frame=True, time_code=stamp),
+                                dict(rate_hz=rate, duration_ticks=ace.N, sync_frame=False)]
+                    self.assertEqual([f["uhd_clock"] for f in frames], expected[:count])
                 pcm, _ = self.render(self.raw, *options, rate=rate)
                 self.check_stereo_tones(count)
                 cuts = [(count * ace.N - 1, 1), (0, 1)]

@@ -107,7 +107,15 @@ DtsUhdSyncResult sync_candidate(Bytes bytes, bool at_end) {
     const auto locate = [&](const auto& probe) -> DtsUhdSyncResult {
         if (probe.status != Status::frame_ready) return {probe.status, 0, probe.required_bytes};
         const auto& f = probe.frame;
-        return {Status::frame_ready, 0, 0, f.frame_bytes, f.ftoc_bytes, full, f.sample_rate, f.samples};
+        // ACE uses the unscaled base clock. The general mix can carry
+        // multiple PCM samples per tick, even during PBR startup.
+        DtsUhdSyncResult result{Status::frame_ready, 0, 0, f.frame_bytes, f.ftoc_bytes, full,
+                                f.sample_rate, f.samples, f.sample_rate, f.samples, f.time_code};
+        if constexpr (requires { f.clock_rate; }) {
+            result.clock_rate = f.clock_rate;
+            result.frame_duration = f.frame_duration;
+        }
+        return result;
     };
     return full ? locate(probe_dts_uhd_frame(bytes, at_end))
                 : locate(DtsUhdDirectoryProbe{}.probe_frame(bytes, at_end));

@@ -48,6 +48,8 @@ struct DtsUhdSyncResult {
     std::size_t offset{}, required_bytes{}, frame_bytes{}, ftoc_bytes{};
     bool full_channel{};
     unsigned sample_rate{}, samples{};
+    unsigned clock_rate{}, frame_duration{};
+    std::optional<std::uint64_t> time_code{};
 };
 
 [[nodiscard]] DtsUhdSyncResult find_dts_uhd_sync(std::span<const std::uint8_t> bytes,

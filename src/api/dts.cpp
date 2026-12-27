@@ -10,6 +10,7 @@
 #include <ooa/dts_uhd_scene.hpp>
 #include <algorithm>
 #include <bitset>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #ifdef OOA_HAVE_DTS_ACE
@@ -226,6 +227,11 @@ namespace host {
 namespace {
 using Phase = ooa_dts_reader::Phase;
 
+ooa_dts_uhd_clock uhd_clock(unsigned rate, unsigned ticks, bool sync, std::optional<uint64_t> code) noexcept {
+    const auto value = code.value_or(0);
+    return {rate, ticks, sync, code.has_value(), static_cast<uint32_t>(value >> 32), static_cast<uint32_t>(value)};
+}
+
 // Decoder diagnostics are null-terminated literals with static lifetime.
 ooa_status fail(ooa_dts_reader& r, ooa_status status, uint32_t stage,
                 const char* message, uint64_t offset, DtsQueued ahead = {}) noexcept {
@@ -403,6 +409,8 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
         auto scene = r.uhd->decoder.decode(directory, r.epoch, r.sample);
         if (!scene) return uhd_error(r, scene);
         metadata.profile = OOA_DTS_UHD_XLL;
+        metadata.uhd_clock = uhd_clock(directory.clock_rate, directory.frame_duration,
+                                       directory.sync_frame, directory.time_code);
         if (const auto& p = directory.pbr)
             metadata.uhd_pbr = {1, p->sync_present, p->sync_offset_bytes, p->initial_delay_frames,
                                 p->buffer_bytes, p->payload_bytes, p->buffered_bytes, p->muted};
@@ -573,6 +581,9 @@ ooa_status emit_ace(ooa_dts_reader& r, std::span<const ooa::dts::ace::Plane> blo
         return fail(r, OOA_BINDING_UNRESOLVED, OOA_STAGE_BINDING, "ACE scene binding failed", r.bytes);
     ooa_dts_info metadata{};
     metadata.profile = OOA_DTS_UHD_ACE;
+    const auto& timing = scene.frame->data().info;
+    metadata.uhd_clock = uhd_clock(timing.sample_rate, timing.sample_count,
+                                   ace.info.sync_frame, ace.pending_time_code);
     metadata.access_unit_bytes = ace.pending_bytes;
     ace.pending_bytes = 0;
     return deliver(r, std::move(scene.frame), metadata, OOA_BASE_AUDIO, out, &ace.info,
@@ -947,6 +958,8 @@ ooa_status OOA_CALL dts_uhd_recover_sync(const uint8_t* data, uint32_t count, ui
         info.full_channel = found.full_channel;
         info.sample_rate = found.sample_rate;
         info.sample_count = found.samples;
+        info.uhd_clock = uhd_clock(found.clock_rate, found.frame_duration,
+                                   found.status == ooa::DtsProbeStatus::frame_ready, found.time_code);
         const auto status = output(out, info);
         if (status != OOA_OK) return status;
         if (found.status == ooa::DtsProbeStatus::need_more) return OOA_NEED_INPUT;
