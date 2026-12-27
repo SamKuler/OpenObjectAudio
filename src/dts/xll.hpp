@@ -135,6 +135,15 @@ inline void read_common(auto& header, DtsXllFrame& xll) {
 inline constexpr unsigned max_uhd_header = 1u << 8; // Header size minus one.
 std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact, std::size_t* required = nullptr);
 
+// Table 8-4. The protected prefix includes the encoded sample rate.
+// Leave the bit cursor on nFsInterpolate for the waveform decoder.
+struct SetHeader {
+    Fields fields;
+    unsigned channels{}, residual_mask{}, bits{}, storage_bits{}, rate{};
+};
+unsigned set_header_size(Bytes prefix);
+SetHeader read_set_header(Bytes& data, bool allow_residuals);
+
 struct Predictor {
     unsigned adaptive{}, fixed{};
     std::array<std::int32_t, 15> coefficients{};

@@ -41,6 +41,17 @@ def change_xll_segments(lead, tail, start, *, same_duration=False):
     return bytes(changed)
 
 
+def change_set_rate(au, start, code):
+    # TS 102 114 Table 8-4, the two original waveforms in the ramp
+    # fixtures put sFreqIndex at bit 26 of the channel-set subheader.
+    end = start + 1 + (int.from_bytes(au[start:start + 2], 'big') >> 6)
+    assert au[start + 1] & 63 == 7 and crc_hqx(au[start:end], 0xffff) == 0
+    changed = bytearray(au)
+    changed[start + 3] = (changed[start + 3] & 0xc3) | code << 2
+    changed[end - 2:end] = pack('>H', crc_hqx(changed[start:end - 2], 0xffff))
+    return bytes(changed)
+
+
 def unit(payload, mapping, segment=0, skipped=0, *, lanes=2, clock=48000, frames=4096, pauses=0, hint=0,
          bursts=4, factor=2):
     multi = mapping != 'hd'
@@ -250,6 +261,23 @@ class Resync(unittest.TestCase):
         self.check_protected_prefix([whole], [52, 67])
         self.check_protected_prefix([lead, rest], [27])
 
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_xll_set_clock(self):
+        sync, prediction = pair()
+        direct, = track(self.root / 'objects-192000-long.dtsuhd').samples
+        whole, = track(self.root / 'objects-192000-long-pbr.dtsuhd').samples
+        lead, rest = track(self.root / 'objects-192000-long-lead.dtsuhd').samples
+        # All three variants contain the same 192 kHz waveform. Change
+        # only the protected set clock to 176.4 kHz. The next eight-burst
+        # AU fits entirely in the abandoned 65536-byte period.
+        for fefe in (False, True):
+            for first, candidate, offset in ((direct, direct, 60), (whole, whole, 68), (lead, rest, 28)):
+                with self.subTest(fefe=fefe, offset=offset):
+                    prefix = reference([first], 32768, 2, 2, fefe)[0]
+                    broken = change_set_rate(candidate, offset, 8)
+                    wire = reference([broken], 65536, 1, 2, fefe)[0]
+                    self.pipe_relock(sync, prefix, wire[:112], initial_au=first, follow=prediction)
+
     def test_direct_xll_split_header(self):
         # The second AU inherits both chunk IDs. Split the sync word and
         # the protected header CRC across three IEC periods of that AU.
@@ -268,6 +296,21 @@ class Resync(unittest.TestCase):
                 self.check(good + broken + update + good + update, unit(sync, mapping, frames=2048),
                            unit(sync, mapping, 1, len(broken + update), frames=2048),
                            unit(prediction, mapping, 1, frames=2048))
+
+    def test_set_header_across_bursts(self):
+        sync, prediction = track(self.root / 'objects-pbr-reference.dtsuhd').samples[:2]
+        start = prediction.index(bytes.fromhex('41a29547')) + 16
+        # Split inside the 10-bit length and the CRC. The valid control
+        # has identical FTOC, common header and segment count.
+        cuts = (start + 1, start + 7, 1024)
+        bad_crc = bytearray(prediction)
+        bad_crc[start + 7] ^= 1
+        for fefe in (False, True):
+            good, update, wrong, corrupt = (uneven(au, fefe, cuts, period=2048)
+                                            for au in (sync, prediction, change_set_rate(prediction, start, 6), bad_crc))
+            self.assertEqual(self.receive(good + update, strict=True)[0], sync + prediction)
+            for invalid in (wrong, corrupt):
+                self.receive(good + invalid, strict=True, reject=True)
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_on_missing_prefetch(self):

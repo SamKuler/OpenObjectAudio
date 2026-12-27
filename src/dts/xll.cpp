@@ -358,34 +358,45 @@ std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact, std::size_t* 
     return frame;
 }
 
-// TS 102 114 Table 8-4. The input cursor advances by the protected header.
-static Fields read_set_header(Bytes& data) {
+// TS 102 114 Table 8-4. The size includes the 10-bit length and the CRC.
+unsigned set_header_size(Bytes data) {
     Fields prefix{BitReader(data)};
     const auto bytes = prefix.read(10) + 1;
-    if (bytes < 4 || bytes > data.size()) throw std::string_view("invalid_dts_xll_set_size");
+    if (bytes < 4) throw std::string_view("invalid_dts_xll_set_size");
+    return bytes;
+}
+
+SetHeader read_set_header(Bytes& data, bool allow_residuals) {
+    const auto bytes = set_header_size(data);
+    if (bytes > data.size()) throw std::string_view("invalid_dts_xll_set_size");
     const auto header = data.first(bytes);
     if (!valid_crc(header)) throw std::string_view("dts_xll_set_crc");
     data = data.subspan(bytes);
-    Fields fields{BitReader(header.first(bytes - 2))};
+    SetHeader set{{BitReader(header.first(bytes - 2))}};
+    auto& fields = set.fields;
     fields.read(10);
-    return fields;
+    set.channels = fields.read(4) + 1;
+    set.residual_mask = fields.read(set.channels) ^ ((1U << set.channels) - 1);
+    if (set.residual_mask && !allow_residuals)
+        throw std::string_view("unsupported_dts_xll_residuals");
+    set.bits = fields.read(5) + 1;
+    set.storage_bits = fields.read(5) + 1;
+    set.rate = dts_hd_sample_rates[fields.read(4)];
+    return set;
 }
 
 ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate, Carrier carrier,
                     const MappingPrefix& previous) {
-    auto fields = read_set_header(data);
+    auto header = read_set_header(data, carrier == Carrier::bed);
+    auto& fields = header.fields;
     ChannelSet set;
-    set.channels = fields.read(4) + 1;
-    set.residual_mask = fields.read(set.channels) ^ ((1U << set.channels) - 1);
-    if (set.residual_mask && carrier != Carrier::bed)
-        throw std::string_view("unsupported_dts_xll_residuals");
-    set.bits = fields.read(5) + 1;
-    set.storage_bits = fields.read(5) + 1;
-    const auto frequency = fields.read(4);
+    set.channels = header.channels;
+    set.residual_mask = header.residual_mask;
+    set.bits = header.bits;
+    set.storage_bits = header.storage_bits;
     // Table 8-5. A set must match the clock directly.
     if ((set.storage_bits != 16 && set.storage_bits != 24) || set.bits < 16 || set.bits > set.storage_bits ||
-        dts_hd_sample_rates[frequency] != sample_rate ||
-        sample_rate > 192000 || fields.read(2))
+        header.rate != sample_rate || sample_rate > 192000 || fields.read(2))
         throw std::string_view("unsupported_dts_xll_set");
     set.replacement = fields.read(2);
     if (set.replacement) {

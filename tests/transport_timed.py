@@ -15,7 +15,7 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import track
 from dts_standalone_xll_cli import standalone
 from transport_receiver import xll_master
-from transport_resync import LARGE_AU, change_xll_segments, pause, unit
+from transport_resync import LARGE_AU, change_set_rate, change_xll_segments, pause, unit
 from transport_uhd_receiver import reference
 from transport_unpack import uneven
 
@@ -225,15 +225,19 @@ class TimedCapture(unittest.TestCase):
 
     def test_pbr_clock_after_pause(self):
         # The header spanning AUs 1 and 2 describes the audio due at AU 3.
-        # At 48 kHz both the total and the per-segment limit matter.
-        for same_duration in (False, True):
-            with self.subTest(same_duration=same_duration):
-                self.check_pbr_clock_after_pause(same_duration)
+        # AU 2 carries the complete set header, but its 44.1 kHz clock
+        # conflicts with the 48 kHz directory only when the frame is due.
+        for fault in ('duration', 'segment', 'rate'):
+            with self.subTest(fault=fault):
+                self.check_pbr_clock_after_pause(fault)
 
-    def check_pbr_clock_after_pause(self, same_duration):
+    def check_pbr_clock_after_pause(self, fault):
         samples = list(track(self.root / 'objects-pbr.dtsuhd').samples)
-        samples[2] = change_xll_segments(samples[1], samples[2], len(samples[2]) - (512 - 8),
-                                         same_duration=same_duration)
+        tail = len(samples[2]) - (512 - 8)
+        if fault == 'rate':
+            samples[2] = change_set_rate(samples[2], tail + 8, 6)
+        else:
+            samples[2] = change_xll_segments(samples[1], samples[2], tail, same_duration=fault == 'segment')
         counts = (8, 1, 4, 2, 8, 2, 1, 4)
         wire = [reference([au], 32768 // n, n, 2, True)[0] for au, n in zip(samples, counts)]
         gap = pause(73) + pause(0) * 3

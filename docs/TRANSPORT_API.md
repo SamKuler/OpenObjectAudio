@@ -164,6 +164,7 @@ DTS-UHD 的 [PBR 预取](https://www.etsi.org/deliver/etsi_ts/103400_103499/1034
 
 - 各逻辑音频块的长度合计须大于零，且等于 XLL 帧长。按[表 4-2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=32)，`0x40` 从首个逻辑音频字节开始，占用完整的公共头。`0x41` 和 `0x42` 分别计一组和两组声道，NULL 空块计零组。总组数须与公共头一致。
 - [XLL 段数乘以每段单带样本数](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=122)须等于[目录样本数](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=56)除以频带数。采样率在 48 kHz 及以下时每段每带最多 256 个样本，更高时最多 512 个。每带的最高采样率为 96 kHz，传输校验按采样率使用一、二或四带。实际 PCM 解码范围见 [XLL 波形重构](formats/dts-uhd-objects.md#双频带波形重构)。
+- 对上述完整 XLL 帧，收发端还逐组核对[声道组头的长度、CRC 和采样率](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=128)。每个头须落在所属块内，`0x42` 块的两个头各自校验。`sFreqIndex` 给出编码端插值后的采样率，应与 FTOC 的节目采样率一致。冲突时报告 `invalid_dts_uhd_xll_set_rate`。[预取的声道组头](formats/dts-transport-reference.md#声道组采样率与预取)在相应逻辑帧到期时校验。独立目录探测仍按块定位，波形解码另行检查精度、映射和残差。
 
 后续预取帧按各自的帧长定位，接收器据此核对本包首个新同步字的位置。每帧的块划分与时长在该帧到期时校验。最后一个完整周期收齐后才更新队列、延迟计数并交付物理 AU。[组内切换测试](formats/dts-transport-reference.md#预取组内逐帧切换)核对了不同突发数和延迟因子下的压缩字节和软件时钟。
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/dts_uhd_scene.hpp>
 #include <ooa/dts_uhd_xll.hpp>
+#include "../src/dts/uhd_framer.hpp"
 #include "../src/dts/xll_bed.hpp"
 
 #include "fixtures/dts_uhd_psr.hpp"
@@ -120,7 +121,7 @@ void split_planes() {
 // A mono 24-bit Rice signal, optionally preceded by sixteen 16-bit
 // first differences in reversed channel order. Each set reuses its
 // own coding parameters at the boundary between the two segments.
-Bytes channel_sets(bool pair) {
+Bytes channel_sets(bool pair, unsigned mono_rate_code = 12) {
     Bytes data;
     const auto append = [&](const Bits& bits) {
         data.insert(data.end(), bits.data.begin(), bits.data.end());
@@ -139,7 +140,7 @@ Bytes channel_sets(bool pair) {
     }
     Bits b;
     b.put(10, 7); b.put(4, 0); b.put(1, 1);
-    b.put(5, 23); b.put(5, 23); b.put(4, 12);
+    b.put(5, 23); b.put(5, 23); b.put(4, mono_rate_code);
     b.put(12, 0); // Independent mono with no prediction.
     b.crc();
     append(b);
@@ -283,6 +284,25 @@ void multi_set_navigation() {
             }
         }
     }
+
+    const auto packet = uhd_fixture::frame(true, {}, chunks);
+    CHECK(dts::UhdFramer{}.probe(packet, true).consumed_bytes == packet.size());
+    // Only the final set in the 0x42 chunk switches to 44.1 kHz.
+    // Its CRC and the two earlier 48 kHz sets remain valid.
+    auto wrong = chunks;
+    wrong.back().bytes = channel_sets(true, 6);
+    const auto changed = uhd_fixture::frame(true, {}, wrong);
+    CHECK(dts::UhdFramer{}.probe(changed, true).error == "invalid_dts_uhd_xll_set_rate");
+    const auto decoded = decode_frame(changed);
+    CHECK(!decoded && decoded.error == "unsupported_dts_xll_set" && decoded.signals.empty());
+
+    // Keep all audio bytes in place. The last CRC byte of the first
+    // subheader now belongs to the next chunk, so it cannot be borrowed.
+    auto short_set = chunks;
+    short_set[1].bytes.resize(7);
+    short_set.back().bytes.insert(short_set.back().bytes.begin(), one.begin() + 7, one.end());
+    const auto split = uhd_fixture::frame(true, {}, short_set);
+    CHECK(dts::UhdFramer{}.probe(split, true).error == "invalid_dts_xll_set_size");
 
     // A failure in the final channel set also invalidates earlier signals.
     two[31] ^= 1; // Second sub-header.

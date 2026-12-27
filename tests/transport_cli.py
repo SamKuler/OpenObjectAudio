@@ -21,6 +21,7 @@ from dts_mp4_fixture import Track, mp4, pcm_track, track
 from fixtures.dts_embedded import (asset, bits, core_parts, embedded, joined_core, multiplex, omit_static,
                                    packet, split, split_core)
 from fixtures.dts_mix import Direct, Matrix, mix_au
+from transport_resync import change_set_rate
 from truehd_containers import access_units, interleave_ac3, matroska as truehd_mkv
 from truehd_eight import surround
 from truehd_probe import SMPTE_TIMESTAMP, stereo
@@ -409,10 +410,10 @@ class Delivery(unittest.TestCase):
         movie, _ = mp4(ace_track((general,), 6))
         self.reject_pack('dts-uhd', movie, *opts)
 
-    def test_multi_xll_header_crc(self):
+    def test_multi_xll_headers(self):
         opts = ('--delay-factor', '2')
-        # The prediction inherits valid XLL chunk IDs but has a corrupt
-        # common header CRC. Neither raw nor MP4 packing can publish it.
+        # The prediction inherits valid XLL chunk IDs. Exercise a bad
+        # common CRC and a valid subheader on the wrong sampling clock.
         plain = track(self.root / 'objects-pbr-reference.dtsuhd')
         sync, prediction = plain.samples[:2]
         movie, offsets = mp4(plain)
@@ -420,9 +421,11 @@ class Delivery(unittest.TestCase):
         crc = prediction.index(bytes.fromhex('41a29547')) + 15
         bad = bytearray(prediction)
         bad[crc] ^= 1
-        movie[offsets[0][1] + crc] ^= 1
-        self.reject_pack('dts-uhd', sync + bad, *opts)
-        self.reject_pack('dts-uhd', movie, *opts, '--coded-stream', '0')
+        start = offsets[0][1]
+        for fault in (bad, change_set_rate(prediction, crc + 1, 6)):
+            movie[start:start + len(prediction)] = fault
+            self.reject_pack('dts-uhd', sync + fault, *opts)
+            self.reject_pack('dts-uhd', movie, *opts, '--coded-stream', '0')
 
     def test_multi_reject(self):
         opts = ('--delay-factor', '2')

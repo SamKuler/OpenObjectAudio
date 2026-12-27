@@ -121,6 +121,40 @@ void check_due(const dts::UhdPbrDue& due, const DtsXllFrame& header, std::size_t
 
 } // namespace
 
+// TS 103 491 Table 4-2 and TS 102 114 Tables 8-4/5. Equal segment
+// counts do not distinguish a 44.1 kHz set from one at 48 kHz.
+std::string_view dts::UhdSetClocks::check(Bytes queued, Bytes incoming) noexcept try {
+    const auto available = queued.size() + incoming.size();
+    const auto byte = [&](unsigned i) { return i < queued.size() ? queued[i] : incoming[i - queued.size()]; };
+    while (next < chunks.size()) {
+        auto& chunk = chunks[next];
+        const auto pos = chunk.offset;
+        if (pos + 2 > chunk.end) return "invalid_dts_xll_set_size";
+        if (pos + 2 > available) break;
+        const std::array prefix{byte(pos), byte(pos + 1)};
+        const auto size = xll::set_header_size(prefix);
+        if (pos + size > chunk.end) return "invalid_dts_xll_set_size";
+        if (pos + size > available) break;
+        // Join only a subheader that straddles the physical AU boundary.
+        std::array<std::uint8_t, 1u << 10> joined;
+        Bytes header;
+        if (pos >= queued.size()) header = incoming.subspan(pos - queued.size(), size);
+        else if (pos + size <= queued.size()) header = queued.subspan(pos, size);
+        else {
+            const auto tail = queued.subspan(pos);
+            const auto out = std::ranges::copy(tail, joined.begin()).out;
+            std::ranges::copy(incoming.first(size - tail.size()), out);
+            header = Bytes(joined).first(size);
+        }
+        if (xll::read_set_header(header, true).rate != rate) return "invalid_dts_uhd_xll_set_rate";
+        chunk.offset += size;
+        if (!--chunk.sets) ++next;
+    }
+    return {};
+} catch (std::string_view error) {
+    return error;
+}
+
 std::string_view dts::UhdExtent::check_headers(Bytes bytes) noexcept try {
     while (checked < metadata.size()) {
         const auto [offset, size] = metadata[checked];
@@ -161,6 +195,7 @@ dts::UhdExtent dts::UhdFramer::inspect_extent(Bytes bytes) const {
     const auto r = probe.inspect(directory, false, &extent);
     extent.error = r.error;
     extent.frame_bytes = r.required_bytes ? r.required_bytes : r.consumed_bytes;
+    extent.clock_start = extent.direct_xll;
     // A sync directory also describes how a new receiver would start.
     // Keep the live queue and countdown until a real loss of lock.
     if (extent.error.empty() && extent.pbr_start) {
@@ -168,13 +203,26 @@ dts::UhdExtent dts::UhdFramer::inspect_extent(Bytes bytes) const {
             const auto available = held->bytes.size() + extent.frame_bytes - extent.pbr_start;
             extent.error = pbr_size(available, held->capacity, held->delay, extent.xll_due.bytes);
             if (held->delay) extent.xll_due = {};
+            else {
+                extent.clock_start = extent.pbr_start;
+                extent.use_queue = true;
+            }
         } else if (extent.pbr_sync) {
             extent.error = pbr_size(extent.frame_bytes - extent.pbr_sync, extent.pbr_capacity,
                                     extent.pbr_delay, extent.xll_due.bytes);
             if (extent.pbr_delay) extent.xll_due = {};
+            else extent.clock_start = extent.pbr_sync;
         }
     }
     return extent;
+}
+
+std::string_view dts::UhdFramer::check_set_clocks(UhdExtent& extent, Bytes bytes) const noexcept {
+    if (!extent.clock_start) return {};
+    // A queued subheader can already prove the mismatch at the FTOC,
+    // before any of this AU's metadata or new audio has arrived.
+    const Bytes queued = extent.use_queue ? Bytes(general_.pbr_->bytes) : Bytes{};
+    return extent.clocks.check(queued, bytes.subspan(std::min(bytes.size(), extent.clock_start)));
 }
 
 // The carrier may stop inside a long burst. Check just the exposed
@@ -409,7 +457,20 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::inspect(Bytes bytes, bool at_end, dt
     if (ftoc.sync && !bits.read(1, smoothing)) return invalid(short_ftoc);
     // Type IV also carries a complete, unsmoothed XLL frame. The
     // directory-only API leaves ordinary payloads to the chunk decoder.
-    const bool direct = extent && !smoothing && only_xll && logical.header_bytes && logical.channel_sets;
+    const bool check_sets = extent && only_xll && logical.header_bytes && logical.channel_sets;
+    const bool direct = check_sets && !smoothing;
+    if (check_sets && extent->clocks.chunks.empty()) {
+        auto& clocks = extent->clocks;
+        clocks.rate = frame.sample_rate;
+        clocks.chunks.reserve(logical.channel_sets);
+        unsigned pos = logical.header_bytes;
+        for (unsigned i = 0; i < frame.audio.size(); ++i) {
+            const auto id = frame.audio[i].id;
+            if (id != 0x41 && id != 0x42) continue;
+            clocks.chunks.push_back({pos, pos + lengths[i], id == 0x42 ? 2u : 1u});
+            pos += lengths[i];
+        }
+    }
     if (smoothing || direct) {
         const auto bands = frame.sample_rate <= 96000 ? 1u : frame.sample_rate <= 192000 ? 2u : 4u;
         logical.samples_per_band = frame.samples / bands;
@@ -448,6 +509,9 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::inspect(Bytes bytes, bool at_end, dt
         pbr_.reset();
     }
     if (!waiting_for_xll()) {
+        if (check_sets) {
+            if (auto error = extent->clocks.check({}, audio); !error.empty()) return invalid(error);
+        }
         for (unsigned i = 0; i < frame.audio.size(); ++i) {
             frame.audio[i].bytes = audio.first(lengths[i]);
             audio = audio.subspan(lengths[i]);

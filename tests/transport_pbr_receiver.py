@@ -18,7 +18,7 @@ from transport_uhd_receiver import build_scanner, reads_pd, scanner_records, str
 from verify_dts_transport import burst, packets
 
 
-def pbr_frames(data):
+def pbr_payloads(data):
     """TS 103 491 Tables 6-11, 6-12, 6-20 and 6-26 for the one-presentation XLL fixtures."""
     def read(width):
         nonlocal pos
@@ -71,16 +71,22 @@ def pbr_frames(data):
             raise AssertionError('expected PBR smoothing')
         width = 9 + 3 * read(2)
         physical = 1 + read(width)
-        delay = None
+        delay = offset = None
         if read(1):
             read(2)  # Buffer size
             delay = read(8)
+            offset = 4 * read(width - 2)
         # §6.4.16.7 aligns the start of the transmitted audio to a DWORD.
         end = at + ((header + 3) & ~3) + physical
         if end > len(data):
             raise AssertionError(f'incomplete PBR frame at {at}')
-        yield at, data[at:end], Fraction(ticks, clock), rate, delay
+        yield (at, data[at:end], Fraction(ticks, clock), rate, delay), data[end - physical:end], offset
         at = end
+
+
+def pbr_frames(data):
+    for frame, _, _ in pbr_payloads(data):
+        yield frame
 
 
 def frames(scanner, chunks, lookahead, expected):
@@ -111,15 +117,19 @@ def render(cli, root, units, rate, first, audible, totals):
         raise AssertionError('wrong length for the received timeline')
     # XLL markers and delays from fixtures/dts_uhd_pbr.hpp. Only audio
     # available after cold acquisition is audible, at its original position.
+    peak = 0.
     for i, sample in enumerate(zip(*planes), first * width):
         au = i // width
         expected = [0.] * 6
         if au >= audible:
             left = 4 if au % 2 else 0
             expected[left:left + 2] = source_pair(i)
-        if not all(abs(x - y) <= 1e-6 for x, y in zip(sample, expected)):
+        errors = [abs(x - y) for x, y in zip(sample, expected)]
+        if not all(error <= 1e-6 for error in errors):
             raise AssertionError(f'wrong received 5.1 sample at {i}: {sample} != {expected}')
+        peak = max(peak, *errors)
     totals.update(pcm_frames=len(planes[0]), muted_frames=(audible - first) * width)
+    return peak
 
 
 def check_phases(scanner, wire, lanes, expected, totals):

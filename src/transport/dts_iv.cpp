@@ -234,6 +234,7 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
             declared + remaining * capacity < std::max(extent_.frame_bytes, prefix_required_))
             return {"DTS-UHD fragment lengths disagree with FTOC", true};
         if (const auto error = framer_.check_pbr_header(extent_, au_); !error.empty()) return {error, true};
+        if (const auto error = framer_.check_set_clocks(extent_, au_); !error.empty()) return {error, true};
     }
     if (wire.size() < header.period_bytes) return {};
     if (!pending()) {

@@ -200,7 +200,20 @@ Python 封装器逐 AU 轮换延迟因子。bitstream-decoders 0.2.2 的通用 I
 
 `ooa unpack dts-iv --clock` 按 257 帧分块接收。每轮跳过损坏的 AU 2 和依赖它的预测 AU 3，在 AU 4 和 STOP 后的 AU 6 分别重建段内时钟。共交付 84 个 AU。按段启动 OOA 解码器得到 116,736 帧 5.1 PCM，逐声道对照编码前的斜坡，最大绝对误差约为 1.49 × 10⁻⁸。
 
-[分片测试](../../tests/transport_resync.py)另将常规 XLL 预测帧的同步字与 CRC 分别切在两个突发边界，核对严格接收和重新同步。[封装测试](../../tests/transport_cli.py)覆盖裸流及 MP4 的坏公共头。校验范围见[接收规则](../TRANSPORT_API.md#接收-dts-type-iv)。单独调用目录探测器仍可索引常规流的音频块，声道组码流与残差由解码器处理。
+[分片测试](../../tests/transport_resync.py)另将常规 XLL 预测帧的同步字与 CRC 分别切在两个突发边界，核对严格接收和重新同步。[封装测试](../../tests/transport_cli.py)覆盖裸流及 MP4 的坏公共头和声道组时钟冲突。校验范围见[接收规则](../TRANSPORT_API.md#接收-dts-type-iv)。
+
+## 声道组采样率与预取
+
+段长相同的 XLL 帧可以采用不同采样率。[时钟测试](../../tools/dts_transport/xll_clock.py)将 48 和 192 kHz 两路测试流的 [`sFreqIndex`](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=128) 分别改为 44.1 和 176.4 kHz，并重新计算声道组头 CRC。FTOC、XLL 公共头、声道组边界和音频段均保持原值。每组 14 轮，raw 和 FEFE 各覆盖全部 60 种 MBControl 码值。
+
+| `--fault` | 声道组头到达 / 到期 AU | 接收结果 | 恢复 AU / 物理 AU | 5.1 PCM 帧 | 其中等待静音 |
+| --- | --- | --- | ---: | ---: | ---: |
+| `rate` | 2 / 2 | 跳过 AU 2、3，在 AU 4 和 STOP 后的 AU 6 重新同步 | 84 / 112 | 116,736 | 0 |
+| `prefetch` | 4 / 5 | 交付 AU 4，三帧普通暂停后丢弃到期的 AU 5，从 AU 6 恢复 | 98 / 112 | 136,192 | 58,368 |
+
+预取流的 AU 4 末尾已带有下一帧的前 1,024 字节。按 [TS 103 491 §6.4.16](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=66)还原队列后，接收器在 AU 5 的目录到达时就能确定冲突。暂停和 AU 5 合计 2,051 个实收载波帧计入丢弃字节，采集时钟缺口为零。两组共 704 个突发，由 bitstream-decoders 定位，FFprobe 核对 MP4 包时间和摘要。MBControl 和 XLL 队列由项目测试程序解读。按段重新解码的 252,928 帧 PCM 逐声道对照原始斜坡和等待区间，最大绝对误差约为 1.49 × 10⁻⁸。
+
+[管道测试](../../tests/transport_resync.py)在常规、预取及跨包公共头三种输入中各保留错误周期的前 112 字节。新序列完整到达时，raw 和 FEFE 在搜索与带时钟两种模式下均可在管道关闭前重锁。另测[跨包声道组头](../../tests/dts_uhd_directory_tests.cpp)及 [`0x42` 块第二组的独立采样率](../../tests/dts_uhd_xll_tests.cpp)。
 
 ## 外部时间戳与重同步
 
@@ -256,8 +269,10 @@ python3 -B tools/dts_transport/mbcontrol_clock.py build/ooa_streams build/ooa_dt
 ```sh
 python3 -B tools/dts_transport/loss_clock.py build/ooa_streams build/ooa_dts_host_fixture \
   --iec "$rx/iec.rs" --pdf "$rx/spec.pdf" --ffprobe ffprobe --cli build/ooa
-python3 -B tools/dts_transport/xll_clock.py build/ooa_streams build/ooa_dts_host_fixture \
-  --iec "$rx/iec.rs" --pdf "$rx/spec.pdf" --ffprobe ffprobe --cli build/ooa
+for fault in segment rate prefetch; do
+  python3 -B tools/dts_transport/xll_clock.py build/ooa_streams build/ooa_dts_host_fixture \
+    --iec "$rx/iec.rs" --pdf "$rx/spec.pdf" --ffprobe ffprobe --cli build/ooa --fault "$fault"
+done
 ```
 
 ### 周期切换

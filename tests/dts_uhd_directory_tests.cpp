@@ -496,6 +496,34 @@ void direct_xll_clock() {
     inspect(512, 0x41, "invalid_dts_uhd_xll_header_size");
 }
 
+void prefetched_set_clock() {
+    // A first 48 kHz AU prefetches the next 16-byte common header and
+    // part or all of its 8-byte stereo subheader. Only the next FTOC
+    // can bind that set to its clock and chunk boundary.
+    const auto first = pbr::audio(0);
+    for (unsigned code : {12u, 6u}) {
+        const auto next = pbr::audio(1, {2, 0, code});
+        for (unsigned held : {16u, 17u, 20u, 23u, 24u, 512u}) {
+            ooa::dts::UhdFramer reader;
+            auto lead = first;
+            lead.insert(lead.end(), next.begin(), next.begin() + held);
+            const auto preceding = pbr::packet(0, Pbr{std::move(lead), 0});
+            CHECK(reader.probe(preceding, true).error.empty());
+            const auto rest = pbr::packet(1, Pbr{Bytes(next.begin() + held, next.end())});
+            auto extent = reader.inspect_extent(rest);
+            CHECK(extent.error.empty() && extent.frame_bytes == rest.size());
+            const auto ftoc = 1 + (rest[4] >> 2); // Five-bit length tier in these predictions.
+            const auto boundary = held < 24 ? rest.size() - (next.size() - 24) : ftoc;
+            const auto expected = code == 12 ? "" : "invalid_dts_uhd_xll_set_rate";
+            const auto bytes = std::span(rest);
+            if (held < 24) CHECK(reader.check_set_clocks(extent, bytes.first(boundary - 1)).empty());
+            CHECK(reader.check_pbr_header(extent, bytes.first(boundary)).empty());
+            CHECK(reader.check_set_clocks(extent, bytes.first(boundary)) == expected);
+            CHECK(reader.probe(rest, true).error == expected);
+        }
+    }
+}
+
 void maximum_fields() {
     std::vector<Bytes> metadata(255, {1});
     metadata.back().resize(32765);
@@ -526,6 +554,7 @@ int main() try {
     pbr_bounds();
     pbr_due_time();
     direct_xll_clock();
+    prefetched_set_clock();
     pbr_oldest_header();
     return 0;
 } catch (const std::exception& error) {
