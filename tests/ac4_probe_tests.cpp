@@ -227,15 +227,25 @@ void embedded_and_fragmented() {
     // OAMD extension and 17 fullband upmix signals plus an explicit LFE.
     const std::string prefix = "10 0000000100 0 1 1100 0 1 0 0 1 110 111 0 11 0000000000 0 000 0 0 01 00 "
                                "1 0 1 0 0 1 1 0 0010 0 0 0 0 10 0000 0001 0010 "
-                               "1 0 11001 1 1 0 00000000 ";
+                               "1 0 11001 1 1 0 ";
     const std::string suffix = "0 0 0 1 0 0000001111 0 0 1 01 0 10 00000000010 00000000000";
-    const auto fragment = inspect(packet(prefix + "1111 0010 " + suffix, {1, 2}));
+    const auto build = [&](const std::string& header) {
+        return packet(prefix + header + " 1111 0010 " + suffix, {1, 2});
+    };
+    const auto fragment = inspect(build("00000000"));
     CHECK(fragment.programs.at(0).rate_fraction == 4 && fragment.programs[0].version == 2);
     const auto& a = fragment.groups.at(0).audio.at(0);
     CHECK(a.ajoc && a.lfe && a.ajoc_downmix_count == 4 && a.object_count == 18);
     CHECK(a.ajoc_oamd_extension && a.ajoc_empty_oamd_extension && a.ajoc_distribute_bed);
     CHECK(fragment.substreams.at(1).byte_count == 0 && !fragment.substreams[1].audio_offset);
-    reject_toc(packet(prefix + "0011 " + suffix, {1, 2})); // Five static signals in four tracks.
+    reject_toc(packet(prefix + "00000000 0011 " + suffix, {1, 2})); // Five static signals in four tracks.
+    // A headphone-only table carries no loudspeaker controls. Its
+    // head-tracking flag must fit before the upmix count starts.
+    const auto manual = inspect(build("01001011"));
+    const auto& hp = manual.groups.at(0).audio.at(0);
+    CHECK(hp.object_count == 18 && hp.ajoc_oamd_extension && !hp.ajoc_empty_oamd_extension);
+    CHECK(hp.ajoc_oamd_control == Ac4OamdControl::none);
+    reject_toc(build("01001001"));
 }
 
 void external_groups() {

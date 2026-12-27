@@ -156,11 +156,15 @@ class DryObjects(AjocFile):
         bed = [(0, 2), (1, 1), (2, 3)]
         short = bits(core_element(3, 0, 13) + dry_matrix(6)[:-3])
         no_blocks = [(1, 1), (0, 4)]
-        extension = [(1, 1), (0, 1), (1, 1), (0, 1), (0x20, 8)]  # Headphone metadata.
+
+        def headphone(mode):
+            return frame(3, 0, common=[(1, 1), (0, 1), (1, 1), (0, 1), (0x20 | (mode << 2), 8)])
+
+        self.assertEqual(self.run_file(headphone(3))[1], self.run_file(frame(3, 0))[1])
         for packet in (frame(4, 0), frame(3, 0, adaptive=True),
                        frame(3, 0, objects=18, compat=7), frame(3, 0, assignment=bed),
                        frame(3, 0, audio=short), frame(3, 0, matrix=[(1, 3)]),
-                       frame(3, 0, update_fields=no_blocks), frame(3, 0, common=extension),
+                       frame(3, 0, update_fields=no_blocks), headphone(4),  # Reserved mode.
                        frame(3, 0, update_fields=[(0, 2)]), frame(3, 0) + frame(3, 1, objects=5)):
             self.run_file(packet, reject=True)
 

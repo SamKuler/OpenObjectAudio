@@ -191,7 +191,43 @@ class GroupTiming(AjocFile):
             self.assertEqual((empty.pcm, empty.slots, empty.object_updates),
                              (plain.pcm, plain.slots, plain.object_updates))
             self.assertEqual(empty.distribute_bed_channels, mode == 'adaptive_core')
-            self.reject(mode, parts(None)[0] + parts(0x20)[1], 'unsupported', **options)
+            self.reject(mode, parts(None)[0] + parts(0x30)[1], 'unsupported', **options)  # Reserved headphone mode.
+
+    def test_warp_sources_and_fragment_assembly(self):
+        from fixtures.ac4_hfr import fragment
+
+        # Tables 7 and 113–114. The TOC may send trim without timing,
+        # and the separate OAMD may send timing without trim.
+        off, warp, near = 0x82, 0xa2, 0x26
+
+        def unit(toc, table, *, down_y=12, up_y=9):
+            header = [(0, 1)] if table is None else [(0b11010, 5), (table, 8)]
+            down = DMX_GROUP + [(2, 3)] + point(0, down_y, 0) + point(62, 0, 0)
+            up = UMX_DMX + [(2, 3)] + [field for x in UP for field in point(x, up_y, 0)]
+            return packet(0, up, dmx=down, lfe=True, index=3, oamd=bits(header + CORE), toc_table=toc)
+
+        def split(toc, table):
+            return fragment(unit(toc, table), 11, 4, 0, common_bits=12)
+
+        for mode, y in (('adaptive_core', 12), ('adaptive', 9)):
+            plain, = decode(mode, unit(None, None))
+            expected, = decode(mode, unit(None, None, down_y=24, up_y=18))
+            self.assertEqual(plain.object_updates[1].y, y/62)
+            self.assertEqual(expected.object_updates[1].y, 2*y/62)
+            # The only warp arrives in the second TOC. Neither the next
+            # headphone mode nor the last empty declaration cancels it.
+            parts = [split(t, None)[i] for i, t in enumerate((None, warp, near, None))]
+            for data in ([unit(warp, None)], [unit(near, warp)], [unit(warp, warp)], parts, split(None, warp)):
+                actual, = decode(mode, *data, hfr=True)
+                self.assertEqual(actual.pcm, plain.pcm)
+                self.assertEqual(actual.object_updates, expected.object_updates)
+            self.reject(mode, unit(warp, off), 'unsupported')
+            self.reject(mode, split(warp, None)[0] + split(off, None)[1], 'corrupt', hfr=True)
+        # Full uses the Core signals before rendering. An out-of-room
+        # position in the unrendered portion leaves the matrix intact.
+        outside = unit(warp, None, down_y=32)
+        self.reject('adaptive_core', outside, 'unsupported')
+        self.assertEqual(decode('adaptive', outside)[0].pcm, decode('adaptive', unit(warp, None))[0].pcm)
 
     def test_core_bed_distribution_in_group(self):
         if not library.capabilities().get('ac4_ajoc_slots'):

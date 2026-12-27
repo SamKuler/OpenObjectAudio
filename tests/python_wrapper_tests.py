@@ -215,6 +215,7 @@ class WrapperTests(unittest.TestCase):
         if abi >= (1, 118):
             self.assertIs(report["mpegh_fd_group_spread"], features["mpegh_fd_spread"])
         if abi >= (1, 123):
+            self.assertIs(report["ac4_oamd_warp"], features["ac4_oamd"])
             self.assertIs(report["mpegh_fd_oam_at_end"], features["mpegh_fd_objects"])
             self.assertIs(report["mpegh_fd_hoa_at_end"], features["mpegh_fd_hoa"])
         if abi >= (1, 122):
@@ -242,7 +243,7 @@ class WrapperTests(unittest.TestCase):
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             if abi < (1, 123):
-                for field in ("mpegh_fd_oam_at_end", "mpegh_fd_hoa_at_end"):
+                for field in ("ac4_oamd_warp", "mpegh_fd_oam_at_end", "mpegh_fd_hoa_at_end"):
                     self.assertIs(reported.pop(field, False), False)
                     self.assertIs(report.pop(field, False), False)
             if abi < (1, 122):
@@ -312,7 +313,7 @@ class WrapperTests(unittest.TestCase):
                 if abi >= (1, 122):
                     fields += ("mpegh_fd_fixed_spread_refresh",)
                 if abi >= (1, 123):
-                    fields += ("mpegh_fd_oam_at_end", "mpegh_fd_hoa_at_end")
+                    fields += ("ac4_oamd_warp", "mpegh_fd_oam_at_end", "mpegh_fd_hoa_at_end")
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):

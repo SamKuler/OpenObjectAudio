@@ -2001,7 +2001,12 @@ enum {
        or to AJOC_BIND_SLOTS with a Full mode. At md_compat 7 the selected
        group may then deliver up to 30 full-band signals, including the
        complete SR15.9.5.1 ISF. Existing LFE options and ordering apply. */
-    OOA_AC4_WIDE_OBJECTS = 67108864u
+    OOA_AC4_WIDE_OBJECTS = 67108864u,
+    /* ABI 1.123. Query OOA_CAP_AC4_OAMD with this flag alone for
+       front-to-back scaling of dynamic points with trim disabled. The
+       scaled positions must stay within the room. Query the selected
+       direct or A-JOC decoder separately. Query only. */
+    OOA_AC4_OAMD_WARP = 134217728u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)

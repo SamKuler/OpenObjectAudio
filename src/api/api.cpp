@@ -31,6 +31,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !(q.feature == OOA_CAP_OAR_RENDER && q.required_flags == OOA_OAR_EXTENDED_TARGETS) &&
         !(q.feature == OOA_CAP_ADM_READ &&
           (q.required_flags == OOA_ADM_XML_GZIP || q.required_flags == OOA_ADM_OBJECT_CONTROLS)) &&
+        !(q.feature == OOA_CAP_AC4_OAMD && q.required_flags == OOA_AC4_OAMD_WARP) &&
         !(q.feature == OOA_CAP_AC4_DIRECT_LFE && q.required_flags == OOA_AC4_DIRECT_DUAL_LFE) &&
         !((q.feature == OOA_CAP_AC4_DIRECT_SLOTS || q.feature == OOA_CAP_AC4_AJOC_SLOTS) &&
           q.required_flags == OOA_AC4_WIDE_OBJECTS) &&

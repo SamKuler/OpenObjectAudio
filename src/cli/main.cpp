@@ -1218,6 +1218,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                          supports(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS)},
                      {"mpegh_fd_downmix_eq", api.abi_minor >= 120 &&
                          supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_DOWNMIX_EQ)},
+                     {"ac4_oamd_warp", api.abi_minor >= 123 &&
+                         supports(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_WARP)},
                      {"mpegh_fd_oam_at_end", api.abi_minor >= 123 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_METADATA_AT_END)},
                      {"mpegh_fd_hoa_at_end", api.abi_minor >= 123 &&

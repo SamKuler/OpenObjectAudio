@@ -86,6 +86,10 @@ struct Ac4DirectAssignment {
     bool operator==(const Ac4DirectAssignment&) const = default;
 };
 
+// Part 2 §6.2.8.1. Only explicit trim declarations set a warp mode.
+// Headphone settings alone leave the loudspeaker controls unspecified.
+enum class Ac4OamdControl : std::uint8_t { none, trim_disabled, warp_y, unsupported };
+
 struct Ac4Audio {
     std::optional<unsigned> substream_index{}, hsf_substream{}; // Absent for external groups.
     unsigned sample_rate{}, substream_version{};
@@ -103,6 +107,7 @@ struct Ac4Audio {
     bool ajoc_distribute_bed{}; // Common OAMD, applies to the bed of the selected decode mode.
     bool ajoc_oamd_common_present{}; // Distinguish an explicit zero from group-only signalling.
     bool ajoc_empty_oamd_extension{}; // Present with no active controls or extra data.
+    Ac4OamdControl ajoc_oamd_control{};
     unsigned ajoc_upmix_static_count{}; // Excludes the optional LFE, like the downmix count above.
     Ac4AjocAssignment ajoc_downmix_assignment{}, ajoc_upmix_assignment{};
     Ac4DirectAssignment direct_assignment{};

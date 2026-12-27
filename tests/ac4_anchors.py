@@ -118,6 +118,22 @@ class Anchors(unittest.TestCase):
                     self.render(block, routes(sx, d, sz), screen=screen)
                     self.render(block, routes(sx, d, 0)[:6], layout='5.1', screen=screen)
 
+    def test_warp_precedes_screen_scale(self):
+        from ac4_mp4 import bits
+        from ac4_objects_cli import frame as direct_frame
+
+        # Table 113 changes the depth used by the screen blend. The
+        # off-centre screen also moves the object across the main plane.
+        point_data = zone_point(13, 17, -4, 0, snap=True)[:-1] + anchors((7, 2))
+        fields = [(0b11010, 5), (0xa2, 8)] + timing(0, (0, 0)) + point_data
+        block, = decode(direct_frame(1, 0, oamd=bits(fields)))
+        x, y, z = 13/62, 34/62, -4/15
+        u, = block.object_updates
+        self.assertEqual((u.x, u.y, u.z, u.snap), (x, y, z, True))
+        sx = x + (1-y)*.5*(1-x)
+        sz = z + (1-y)*.625*(1-z)
+        self.render(block, routes(sx, y, sz), screen=Ac4Screen(.75, .625, .5, .375))
+
     def test_distance_and_snap(self):
         # A distance by itself preserves snap even with custom geometry.
         screen = Ac4Screen(.25, -.5, .5, .5)

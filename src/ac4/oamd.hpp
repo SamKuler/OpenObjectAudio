@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <ooa/ac4_probe.hpp>
 #include <ooa/bit_reader.hpp>
 #include <ooa/oamd.hpp>
 #include <array>
@@ -31,11 +32,12 @@ struct OamdSchedule {
     unsigned count{};
 };
 
-// Table 7. Timing and common data may occur independently. In A-JOC,
-// only an explicit distribution bit can conflict with the TOC.
+// Table 7. Timing and common data may occur independently. Only
+// explicit declarations can conflict with a second metadata source.
 struct OamdGroup {
     std::optional<OamdSchedule> timing;
     std::optional<bool> distribute_bed_channels;
+    Ac4OamdControl control{};
 };
 
 [[nodiscard]] OamdGroup read_ajoc_group(std::span<const std::uint8_t> data, unsigned frame_samples,
@@ -61,23 +63,25 @@ public:
                                                    std::span<const OamdSlot> slots = {}, bool bind_bed = false,
                                                    bool* distribute_bed_channels = nullptr);
     // The optional LFE and any bed/ISF inputs precede first_dynamic.
-    // Only the timing of this AU can be shared with the full reconstruction.
+    // A Full decode parses this portion for timing and syntax only.
     [[nodiscard]] std::vector<ObjectUpdate> decode_downmix(BitReader& bits, unsigned objects, bool independent,
                                                           unsigned frame_samples, bool iframe_global,
                                                           unsigned first_dynamic, OamdSchedule& schedule,
-                                                          const std::optional<OamdSchedule>& group = std::nullopt);
+                                                          const std::optional<OamdSchedule>& group = std::nullopt,
+                                                          bool warp_y = false);
     // Start at b_umx_timing in the full decode portion of audio_data_ajoc().
     [[nodiscard]] std::vector<ObjectUpdate> decode_upmix(BitReader& bits, unsigned objects,
                                                         bool independent, unsigned frame_samples,
                                                         bool iframe_global, unsigned first_dynamic,
                                                         const OamdSchedule* downmix = nullptr,
-                                                        const std::optional<OamdSchedule>& group = std::nullopt);
+                                                        const std::optional<OamdSchedule>& group = std::nullopt,
+                                                        bool warp_y = false);
 
 private:
     enum class Source { separate, downmix, upmix };
     std::vector<ObjectUpdate> decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                            const OamdSchedule& schedule, Source source,
-                                           std::optional<unsigned> lfe, unsigned first_dynamic,
+                                           bool warp_y, std::optional<unsigned> lfe, unsigned first_dynamic,
                                            std::span<const OamdSlot> slots = {});
     std::vector<ObjectUpdate> previous_;
     bool bind_zones_{};

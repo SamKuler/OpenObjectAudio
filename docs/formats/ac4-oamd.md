@@ -84,11 +84,34 @@ ABI 1.112 起，C 宿主用零标志查询 `OOA_CAP_AC4_DISTRIBUTED_BEDS`，并�
 
 `block.distribute_bed_channels` 表示当前编码帧所选输出的有效标志。缺少公共数据或输出中没有声床时取 0。连续编码帧间可单独切换该标志，槽位身份和增益历史保持连续。即使本帧没有对象更新，标志也随对应 PCM 块一起交付，包括预读与排空。
 
-### 公共附加表
+## 公共附加表
 
-独立 OAMD 子流和 A-JOC 的 TOC 都可在分布标志之后发送 [`oamd_common_data` 附加表](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=141)。读取器按位消费一个字节的空表。此时 `b_trim_present`、`b_headphone` 和尾部填充均为 0。若 `b_bed_render_info=1`，[床渲染信息](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=145)中的立体声与沉浸式混音存在位也须为 0。两种空表与省略表的输出相同，分布标志仍单独生效。[分片传输](../../tests/ac4_group_timing.py)允许在同一编码帧中交替使用这三种写法。
+独立 OAMD 子流和 A-JOC 的 TOC 都可在分布标志之后发送 [`oamd_common_data` 附加表](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=141)。长度码为 0 时表长一个字节，为 1 时表长为 `2 + variable_bits(2)` 字节。[读取器](../../src/ac4/fields.hpp)从长度码的下一位起读取 trim，剩余位依次用于床渲染信息和耳机设置。若 `b_bed_render_info=1`，[床渲染信息](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=145)中的立体声与沉浸式混音存在位均须为 0。单字节空表 `00` 和带空床渲染头的 `40`（十六进制）与省略表的输出相同。分布标志独立生效。
 
 [自适应 A-JOC 下混后的声床信息](ac4-ajoc.md#下混对象的声床信息)位于音频载荷内，使用独立的长度码和对象计数。
+
+### 前后坐标变换
+
+ABI 1.123 起，C 宿主以 `OOA_AC4_OAMD_WARP` 单独查询 `OOA_CAP_AC4_OAMD`。Python 使用 `library.can_decode_ac4_oamd_warp()`。另查所选直接对象或 A-JOC 解码能力，创建读取器时沿用对应的绑定标志。
+
+按 [Part 2 表 113–114](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=200)，当 `b_trim_present=1`、两位保留位为 0 且 `global_trim_mode=01` 时，所有目标布局关闭 trim 和 balance。读取器按当前帧的 `warp_mode` 向 `object_updates[i].y` 交付下表的值。$y$ 是叠加差分及[扩展精度](#扩展精度位置)后的房间坐标。
+
+| `warp_mode` | 活动动态点输出 | 单字节表（十六进制） |
+| --- | --- | --- |
+| `00` | $y$ | `82` |
+| `01` | $2y$，适用 $0\le y\le 0.5$ | `A2` |
+
+[TS 103 448 表 2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=12)要求进入渲染器的 Y 在 [0, 1] 内。加倍后超过后墙时，读取器在 `OOA_STAGE_OAMD` 返回 `OOA_UNSUPPORTED`。位置复用与差分预测始终使用变换前的值。宿主将交付的坐标直接用于[屏幕映射、分区与吸附](ac4-scene.md#屏幕锚定)。例如，左墙中点 (0, 0.5, 0) 在模式 `01` 下移至左后角，5.1.4 目标只由左环绕接收该点。活动状态、对象增益和对象 PCM 保持原值。
+
+变换作用于本编码帧中所选输出的活动点。直接对象按声明次序区分动态点和静态信号。自适应 Core 使用下混段，Full 使用上混段。声床、ISF 和 LFE 仍按身份路由。空更新帧沿用此前的扬声器目标。下一帧省略 trim 时，该帧的更新直接使用 $y$。
+
+在同一[分片编码帧](../../tests/ac4_group_timing.py)中，显式的 trim 声明合并一次。仅含耳机参数的表沿用该帧其他分片的声明。TOC 各片显式 `warp_mode` 冲突返回 `OOA_CORRUPT`，独立组 OAMD 与 TOC 的显式值冲突返回 `OOA_UNSUPPORTED`。
+
+### 耳机参数
+
+按 [Part 2 §§6.2.8.9a–10](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=147)和[表 120a–121](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=203)，公共表的 `b_headphone=1` 后跟三位操作模式。模式 0–3 依次为立体声、默认近场、默认远场和手动。模式 1、2 另有一位全局头部跟踪开关。例如空床渲染头后接近场模式时，开关位落在第二个字节。逐对象附加表使用独立的 `b_headphone`，置位后跟两位渲染模式（旁通、近场、远场、中距）和一位头部跟踪开关。
+
+这些参数只描述耳机虚拟化。libooa 按表界读取，扬声器路径保留原有位置、增益和声像。耳机参数透传、耳机虚拟化及头部跟踪均在当前支持范围之外。
 
 ## A-JOC 组时序
 
@@ -185,7 +208,7 @@ ABI 1.91 提供 `OOA_CAP_AC4_OAMD_ANCHORS`。在分区、发散和宽度绑定�
 
 ## 支持边界与验证
 
-OOA 在逐对象附加表末尾仅接受 0–7 位零填充。额外保留字节、非零尾位、[逐对象 trim 禁用标志或耳机参数](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=203)（`b_obj_trim_disable=1` 或 `b_headphone=1`）以及带有控制参数、额外字节或非零填充的[公共附加表](#公共附加表)均返回 `OOA_UNSUPPORTED`。表长超过剩余输入或字段越过表界时返回 `OOA_CORRUPT`，包括耳机标志置位后缺少两位渲染模式或一位头部跟踪开关的情况。
+公共和逐对象附加表末尾均仅接受 0–7 位零填充。额外字节、非零尾位、逐对象 `b_obj_trim_disable=1`、显式默认或自定义 trim、保留的 warp 或耳机操作模式、非零 trim 保留位及床混音参数均返回 `OOA_UNSUPPORTED`。表长超过剩余输入或已支持的字段越过表界时返回 `OOA_CORRUPT`，包括近场、远场公共模式或逐对象耳机模式缺失头部跟踪开关的情况。
 
 绑定读取器遇到屏幕或距离字段且未启用 `OOA_AC4_BIND_ANCHORS` 时返回 `OOA_UNSUPPORTED`。属性截断、时刻冲突和缺少预测值由 `OOA_STAGE_OAMD` 报告损坏。独立 OAMD 子流末尾仅允许字节对齐，内嵌 OAMD 之后允许音频元素填充。单独选择 `OOA_AC4_DIRECT_OBJECTS` 只读取动态子流的全频信号。
 

@@ -31,14 +31,17 @@ struct Metadata {
 
     unsigned prefix() { return read() ? 2 + read() : 0; } // 0, 10, 11
 
-    bool common_data(std::string_view distribution_error) {
+    void common_data(OamdGroup& group, std::string_view distribution_error) {
         if (!read()) (void)read(5); // TS 103 448 §5.1.5 ignores master_screen_size_ratio.
         const bool distribute = read();
         // Report the first unsupported tool before reading its successors.
         if (distribute && !distribution_error.empty()) throw distribution_error;
-        if (read() && !read_empty_common_extension(bits))
-            throw "unsupported AC-4 OAMD common extension"sv;
-        return distribute;
+        group.distribute_bed_channels = distribute;
+        if (read()) {
+            group.control = read_common_extension(bits).control;
+            if (group.control == Ac4OamdControl::unsupported)
+                throw "unsupported AC-4 OAMD common extension"sv;
+        }
     }
 
     // §§6.2.3.4, 6.2.3.6. The byte budget includes ajoc_bed_info
@@ -82,7 +85,7 @@ struct Metadata {
 
     OamdGroup group_header(unsigned samples, bool iframe_global, std::string_view distribution_error) {
         OamdGroup group;
-        if (read()) group.distribute_bed_channels = common_data(distribution_error);
+        if (read()) common_data(group, distribution_error);
         if (read()) group.timing = timing(samples, iframe_global);
         return group;
     }
@@ -224,10 +227,10 @@ struct Metadata {
         std::array<int, 3> fifths{};
         for (unsigned axis = 0; axis < 3; ++axis)
             if (mask & (1U << axis)) fifths[axis] = values[field.read(2)];
-        const bool headphone = field.read();
-        if (headphone) (void)field.read(3);
+        // Table 121 defines all four headphone modes. Neither the mode
+        // nor the tracking flag changes the loudspeaker position or gain.
+        if (field.read()) (void)field.read(3);
         if (trim_disabled) throw "unsupported AC-4 OAMD object trim"sv;
-        if (headphone) throw "unsupported AC-4 OAMD object headphone metadata"sv;
         if (mask && !position_updated) throw "unsupported AC-4 OAMD precision on reused position"sv;
         if (table.remaining_bits() >= 8 || field.read(static_cast<unsigned>(table.remaining_bits())))
             throw "unsupported AC-4 OAMD reserved object data"sv;
@@ -297,7 +300,8 @@ std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, 
         bind_bed && !distribute_bed_channels ? "unsupported AC-4 direct bed distribution"sv : ""sv);
     // §§6.2.1.11, 6.2.8.4. Keep coded object order, including a bed's
     // LFE in table order, until gain prediction is complete.
-    auto updates = decode_blocks(bits, objects, independent, require_timing(group.timing), Source::separate, lfe, 0, slots);
+    auto updates = decode_blocks(bits, objects, independent, require_timing(group.timing), Source::separate,
+                                 group.control == Ac4OamdControl::warp_y, lfe, 0, slots);
     if (distribute_bed_channels)
         *distribute_bed_channels = bind_bed && group.distribute_bed_channels.value_or(false);
     return updates;
@@ -306,16 +310,16 @@ std::vector<ObjectUpdate> OamdState::decode(std::span<const std::uint8_t> data, 
 std::vector<ObjectUpdate> OamdState::decode_downmix(BitReader& bits, unsigned objects, bool independent,
                                                     unsigned frame_samples, bool iframe_global, unsigned first_dynamic,
                                                     OamdSchedule& schedule,
-                                                    const std::optional<OamdSchedule>& group) {
+                                                    const std::optional<OamdSchedule>& group, bool warp_y) {
     Metadata md{bits};
     schedule = md.read() ? md.timing(frame_samples, iframe_global) : require_timing(group);
-    return decode_blocks(bits, objects, independent, schedule, Source::downmix, std::nullopt, first_dynamic);
+    return decode_blocks(bits, objects, independent, schedule, Source::downmix, warp_y, std::nullopt, first_dynamic);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned objects, bool independent,
                                                   unsigned frame_samples, bool iframe_global, unsigned first_dynamic,
                                                   const OamdSchedule* downmix,
-                                                  const std::optional<OamdSchedule>& group) {
+                                                  const std::optional<OamdSchedule>& group, bool warp_y) {
     // §6.2.3.4. When b_umx_timing is clear the derive bit is present
     // even for a static downmix, which has no Core object schedule.
     Metadata md{bits};
@@ -325,12 +329,12 @@ std::vector<ObjectUpdate> OamdState::decode_upmix(BitReader& bits, unsigned obje
         if (!downmix) throw "AC-4 OAMD timing references absent downmix"sv;
         schedule = *downmix;
     } else schedule = require_timing(group);
-    return decode_blocks(bits, objects, independent, schedule, Source::upmix, std::nullopt, first_dynamic);
+    return decode_blocks(bits, objects, independent, schedule, Source::upmix, warp_y, std::nullopt, first_dynamic);
 }
 
 std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned objects, bool independent,
                                                    const OamdSchedule& schedule, Source source,
-                                                   std::optional<unsigned> lfe, unsigned first_dynamic,
+                                                   bool warp_y, std::optional<unsigned> lfe, unsigned first_dynamic,
                                                    std::span<const OamdSlot> slots) {
     Metadata md{bits, bind_zones_, bind_divergence_, bind_width_, bind_anchors_};
     const auto& times = schedule.times;
@@ -341,18 +345,25 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
     // §§6.2.8.3–4. For dynamic objects with one data set both syntaxes
     // are object-major. Deliver all signals at each instant together.
     std::vector<ObjectUpdate> result(blocks * objects);
+    // Direct groups can interleave static and dynamic substreams.
+    // A-JOC instead has a single static prefix in each portion.
+    const auto is_dynamic = [&](unsigned i) {
+        return slots.empty() ? i >= first_dynamic && i != lfe
+                             : std::holds_alternative<OamdDynamicSlot>(slots[i]);
+    };
     for (unsigned i = 0; i < objects; ++i) {
         auto state = independent ? ObjectUpdate{} : previous_[i];
         state.signal_index = i;
-        // Direct groups can interleave static and dynamic substreams.
-        // A-JOC instead has a single static prefix in each portion.
-        const bool dynamic = slots.empty() ? i >= first_dynamic && i != lfe
-                                           : std::holds_alternative<OamdDynamicSlot>(slots[i]);
+        const bool dynamic = is_dynamic(i);
         for (unsigned b = 0; b < blocks; ++b) {
             const auto index = b * objects + i;
             // Part 2 §§6.2.8.3–5. A non-dynamic signal can still provide
             // the gain predictor for a following dynamic object.
             md.update(state, independent && !b, i ? &result[index - 1] : nullptr, dynamic);
+            // Part 2 table 113 specifies doubling. TS 103 448 table 2
+            // bounds the renderer input to [0,1] without a clipping rule.
+            if (warp_y && dynamic && state.active && state.y > .5)
+                throw "unsupported AC-4 OAMD warp beyond the rear wall"sv;
             state.sample_offset = times[b].sample;
             state.ramp_samples = times[b].ramp;
             result[index] = state;
@@ -361,6 +372,10 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
     if (source == Source::separate) md.end_substream();
     if (source == Source::downmix && md.read()) md.downmix_extension(objects);
     if (blocks) previous_.assign(result.end() - objects, result.end());
+    // Keep both reuse and delta predictors on the original room grid.
+    if (warp_y)
+        for (auto& u : result)
+            if (u.active && is_dynamic(u.signal_index)) u.y *= 2;
     return result;
 }
 } // namespace ooa::ac4

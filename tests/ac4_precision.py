@@ -229,6 +229,52 @@ class Precision(AjocFile):
             self.assertEqual(block.pcm, reference.pcm)
             self.check_points(block, [(0, 2047, 0, 104, 87, -29)])
 
+    def test_loudspeaker_warp(self):
+        if not library.can_render_adm_allocentric():
+            self.skipTest('Requires the allocentric renderer')
+        from fixtures.ac4_direct import DYNAMIC, assigned
+        from ooa.ac4_scene import render_objects
+        caps = library.capabilities()
+
+        # Trim disabled, optional manual headphone settings. The point
+        # selects MID with tracking disabled. Warp moves it from half
+        # depth to the rear wall. In 5.1.4 it feeds only the left surround.
+        def inputs(warp, headphone):
+            header = [(0b101, 3), (headphone, 1)]
+            table = [(1, 1), (warp, 2), (0, 2), (1, 2), (0, 1)]
+            update = timing(0, (0, 0)) + point(0, 31, 0)
+            if headphone:
+                header += [(0, 3)]
+                table += [(0xb0, 8)]
+                update = update[:-1] + [(1, 1), (0, 4), (0x3c, 8)]
+            common = header + table
+            direct_unit = assigned(0, (1,), (DYNAMIC,), oamd=bits([(1, 1)] + common + update))
+            yield dict(direct_objects=True, bind_oamd=True), direct_unit
+            if caps['ac4_ajoc_objects']:
+                yield dict(ajoc='objects'), frame(3, 0, objects=1, common=common, update_fields=update)
+            if caps['ac4_ajoc_adaptive']:
+                unit = packet(1, False, 0, wet=True, common=common, dmx=update, umx=update + [(2, 2)])
+                for mode in ('adaptive_core', 'adaptive'):
+                    yield dict(ajoc=mode), unit
+
+        def speakers(block):
+            output, = render_objects(library, [block], layout='5.1.4')
+            return output.planes
+
+        for plain, moved, manual in zip(inputs(0, False), inputs(1, False), inputs(1, True)):
+            options = plain[0]
+            with self.subTest(**options):
+                original, warped, headphones = (decode([unit], **options)[0] for _, unit in (plain, moved, manual))
+                self.assertEqual((original.object_updates[0].y, warped.object_updates[0].y), (.5, 1))
+                self.assertEqual(original.pcm, warped.pcm)
+                self.assertEqual(headphones.pcm, warped.pcm)
+                self.assertEqual(warped.object_updates, headphones.object_updates)
+                before, after, manual_out = map(speakers, (original, warped, headphones))
+                self.assertTrue(any(before[0]))
+                self.assertEqual(after, manual_out)
+                self.assertEqual(after[4], original.pcm[::original.channels])
+                self.assertTrue(all(not any(plane) for i, plane in enumerate(after) if i != 4))
+
     def test_render_room_point(self):
         if not library.can_render_adm_allocentric():
             self.skipTest('Requires the allocentric renderer')

@@ -325,7 +325,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
             return {"unsupported AC-4 A-JOC reconstruction profile"};
     }
     const bool binds_ajoc = adaptive || reconstructs(output);
-    if (binds_ajoc && audio.ajoc_oamd_extension && !audio.ajoc_empty_oamd_extension)
+    if (binds_ajoc && audio.ajoc_oamd_control == Ac4OamdControl::unsupported)
         return {.error = "unsupported AC-4 A-JOC common OAMD extension", .oamd_error = true};
     // OAMD signals its own random-access points.
     if (binds_direct(output) && !group.oamd_substream)
@@ -466,9 +466,14 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
             fragments_->group.oamd_substream != group.oamd_substream ||
             fragments_->audio.size() != group.audio.size())
             return {"AC-4 presentation changed during assembly"};
+        auto& merged = fragments_->group.audio.front();
+        if (binds && audio.ajoc_oamd_control != Ac4OamdControl::none) {
+            if (merged.ajoc_oamd_control != Ac4OamdControl::none && merged.ajoc_oamd_control != audio.ajoc_oamd_control)
+                return {.error = "AC-4 A-JOC warp changed during assembly", .oamd_error = true};
+            merged.ajoc_oamd_control = audio.ajoc_oamd_control;
+        }
         if (distribution) {
             // §5.1.3 and Table 7. Absence leaves the prior explicit value intact.
-            auto& merged = fragments_->group.audio.front();
             if (merged.ajoc_oamd_common_present && merged.ajoc_distribute_bed != *distribution)
                 return {.error = "AC-4 A-JOC bed distribution changed during assembly", .oamd_error = true};
             merged.ajoc_oamd_common_present = true;
@@ -577,6 +582,11 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             if (group.oamd_substream)
                 group_oamd = read_ajoc_group(data.oamd, interval.samples, frame.iframe_global,
                                              assignment.is_bed() && !allow_distributed_beds_);
+            if (audio.ajoc_oamd_control != Ac4OamdControl::none) {
+                if (group_oamd.control != Ac4OamdControl::none && group_oamd.control != audio.ajoc_oamd_control)
+                    return {.error = "unsupported conflicting AC-4 A-JOC warp", .oamd_error = true};
+                group_oamd.control = audio.ajoc_oamd_control;
+            }
             if (assignment.is_bed()) {
                 const auto flag = group_oamd.distribute_bed_channels;
                 if (flag && audio.ajoc_oamd_common_present && *flag != audio.ajoc_distribute_bed)
@@ -588,8 +598,9 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             // §§6.2.3.4, 6.3.2.8.1. An explicit LFE and the leading
             // bed/ISF objects carry basic properties only.
             const unsigned first_dynamic = audio.lfe + audio.ajoc_downmix_static_count;
-            auto updates = downmix_oamd_.decode_downmix(tail, count, independent, interval.samples,
-                                                        frame.iframe_global, first_dynamic, downmix, group_oamd.timing);
+            const bool warp = output == Output::ajoc_core && group_oamd.control == Ac4OamdControl::warp_y;
+            auto updates = downmix_oamd_.decode_downmix(tail, count, independent, interval.samples, frame.iframe_global,
+                                                        first_dynamic, downmix, group_oamd.timing, warp);
             if (output == Output::ajoc_core) result.updates = std::move(updates);
         }
     } catch (std::string_view error) {
@@ -657,7 +668,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             const unsigned first_dynamic = audio.lfe + audio.ajoc_upmix_static_count;
             result.updates = oamd_.decode_upmix(tail, audio.object_count, independent, interval.samples,
                                                 frame.iframe_global, first_dynamic, adaptive ? &downmix : nullptr,
-                                                group_oamd.timing);
+                                                group_oamd.timing, group_oamd.control == Ac4OamdControl::warp_y);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }

@@ -118,6 +118,7 @@ ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
 AC4_DIRECT_DUAL_LFE = 33554432
 AC4_WIDE_OBJECTS = 67108864
+AC4_OAMD_WARP = 134217728
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -963,6 +964,11 @@ class Library:
         return self.abi >= (1, 115) and bool(self._capability(
             FEATURES.index("ac4_direct_lfe"), required_flags=AC4_DIRECT_DUAL_LFE).supported)
 
+    def can_decode_ac4_oamd_warp(self) -> bool:
+        """Return support for in-room AC-4 OAMD Y scaling with trim disabled."""
+        return self.abi >= (1, 123) and bool(self._capability(
+            FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_WARP).supported)
+
     def can_decode_ac4_direct_wide_objects(self) -> bool:
         """Whether bound direct AC-4 groups can deliver up to 30 full-band signals."""
         return self.abi >= (1, 119) and bool(self._capability(
@@ -1165,6 +1171,7 @@ class Library:
                 "psr_extent": self.can_render_psr_extent(),
                 "ac4_direct_object_substreams": self.ac4_direct_object_substreams(),
                 "ac4_direct_dual_lfe": self.can_decode_ac4_direct_dual_lfe(),
+                "ac4_oamd_warp": self.can_decode_ac4_oamd_warp(),
                 "ac4_direct_wide_objects": self.can_decode_ac4_direct_wide_objects(),
                 "ac4_ajoc_wide_objects": self.can_decode_ac4_ajoc_wide_objects(),
                 "dts_clone": self.can_clone("dts_decode"),

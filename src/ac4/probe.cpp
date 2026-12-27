@@ -143,6 +143,7 @@ Ac4Audio audio_coding(Ac4Audio a) {
     a.direct_assignment = {};
     a.ajoc_distribute_bed = a.ajoc_oamd_common_present = false;
     a.ajoc_oamd_extension = a.ajoc_empty_oamd_extension = false;
+    a.ajoc_oamd_control = {};
     a.ajoc_upmix_static_count = 0;
     return a;
 }
@@ -326,7 +327,11 @@ class Directory {
                 if (!read()) (void)read(5);
                 a.ajoc_distribute_bed = read();
                 a.ajoc_oamd_extension = read();
-                if (a.ajoc_oamd_extension) a.ajoc_empty_oamd_extension = ac4::read_empty_common_extension(bits);
+                if (a.ajoc_oamd_extension) {
+                    const auto extension = ac4::read_common_extension(bits);
+                    a.ajoc_oamd_control = extension.control;
+                    a.ajoc_empty_oamd_extension = extension.control == Ac4OamdControl::none && !extension.headphone;
+                }
             }
             auto upmix = read(4) + 1;
             if (upmix == 16) upmix = variable(3, 16);

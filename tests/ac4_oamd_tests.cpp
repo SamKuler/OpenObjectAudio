@@ -176,10 +176,10 @@ void precision_boundaries() {
     reject(state, pack(update + "0000 0 1 001 00 1 011"), 1, false); // Headphone bits outside table.
     for (const auto fields : {"0000 0 0 0 00001",                  // Reserved bit without precision.
                               "0001 0 0 0 00000 00000000",         // Reserved byte without precision.
-                              "0000 0 0 1 101 00",                 // Headphone only.
+                              "0000 0 0 1 101 01",                 // Nonzero tail after headphone data.
                               "0000 1 0 0 00000",                  // Trim disable without precision.
                               "0000 1 1 001 00 0",                 // Trim disable.
-                              "0001 0 1 111 00 10 01 1 101 0",    // Headphone metadata.
+                              "0001 0 1 111 00 10 01 1 101 1",    // Nonzero tail after both tools.
                               "0001 0 1 111 00 10 01 0 0001",     // Reserved bit.
                               "0001 0 1 001 00 0 00000000"})      // Reserved byte.
         reject(state, pack(update + fields), 1, false, 2048, true);
@@ -191,6 +191,31 @@ void precision_boundaries() {
                                    1, false, 2048, false);
     CHECK(back.size() == 1);
     CHECK(back[0].x == 61.0 / 62 && back[0].y == 1.0 / 62 && back[0].z == -14.0 / 15);
+}
+
+void warp_history() {
+    // Table 113. Refined Y = (30 + 2/5)/62, then reuse with another
+    // headphone mode. Only the delivered positions are doubled.
+    const std::string warp = "1 1 0 1 0 1 01 00 01 0 ";
+    OamdState state;
+    const auto first = state.decode(pack(warp +
+        "1 0 010 000000 00 000001 01 "
+        "0 1 001011 011110 1 0000 1 1 1 0001 0 1 010 01 1 11 1 00000 "
+        "0 1 1 1 0000 0 0 1 10 1 00"), 1, true, 2048, true);
+    CHECK(first.size() == 2 && first[0].y == 304.0 / 310 && first[1].y == first[0].y);
+    CHECK(first[1].sample_offset == 32 && first[1].ramp_samples == 512);
+
+    // One fifth of a step beyond the supported boundary. Failure must
+    // leave the unadjusted, refined predictor available for the next AU.
+    const std::string delta = "1 0 001 000000 00 0 1 0 1 001 1 000 001 000 ";
+    reject(state, pack(warp + delta + "1 0000 0 1 010 00 0"), 1, false, 2048, true);
+    const auto held = state.decode(pack("0 1 0 001 000000 00 0 1 1 0"), 1, false, 2048, false);
+    CHECK(held[0].y == 152.0 / 310);
+    const auto wall = state.decode(pack(warp + delta + "0"), 1, false, 2048, false);
+    CHECK(wall[0].y == 1);
+    const auto inactive = state.decode(pack(warp + "1 0 001 000000 00 1 1 0000 0 1 000 000"),
+                                       1, false, 2048, false);
+    CHECK(!inactive[0].active && inactive[0].y == .5);
 }
 
 void zone_controls() {
@@ -469,20 +494,27 @@ void boundaries() {
     const auto common = [](const char* table) {
         return pack(std::string("1 1 0 1 ") + table + " 1 0 001 000011 01 0 1 011111 000000 1 0000 1 1 0");
     };
-    for (const auto* table : {"0 00000000", "0 01000000"}) {
+    for (const auto* table : {"0 00000000", "0 01000000", "0 10000010", // Empty or trim disabled.
+                              "0 00100000", "0 00100110", "0 00101000", "0 00101100", // Table 120a.
+                              "0 01001000", "1 000 01001001 10000000",  // With empty bed header.
+                              "1 000 10100010 10101000"}) {             // Warp then FAR with tracking off.
         const auto updates = state.decode(common(table), 1, true, 2048, true);
         CHECK(updates.size() == 1 && updates[0].sample_offset == 96 && updates[0].x == .5);
     }
     for (const auto* table : {"0 00000001",           // Reserved bit.
                               "1 000 00000000 00000000", // Extra byte.
-                              "0 10000000",           // Trim.
+                              "0 10000000",           // Default trim.
+                              "0 10100100",           // Custom trim.
+                              "0 11000010",           // Reserved warp.
+                              "0 10001010",           // Reserved bit inside trim.
                               "0 01100000",           // Stereo mix.
                               "0 01010000",           // Immersive mix.
-                              "0 00100000",           // Headphone.
-                              "0 01001000"})          // Headphone after empty bed info.
+                              "0 00110000",           // Reserved headphone mode.
+                              "0 00100001"})          // Nonzero tail after stereo mode.
         reject(state, common(table), 1, true, 2048, true);
+    reject(state, common("0 01001001"), 1, true); // Missing tracking bit after NEAR.
+    reject(state, common("0 10100011"), 1, true); // Missing bed mix flags.
     for (const auto fields : {"0 0",
-                              "0 1 0 001 000000 00 1 1 0000 0 1 000 000", // Inactive, headphone metadata.
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 100 1 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 001 100 1 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 1 0 0001 0 11111 0"})
@@ -851,6 +883,7 @@ int main() try {
     precision();
     neutral_object_metadata();
     precision_boundaries();
+    warp_history();
     zone_controls();
     width_controls();
     anchor_controls();

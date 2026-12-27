@@ -286,6 +286,7 @@ static void capabilities(const ooa_api_v1* api) {
                                          119, supported[OOA_CAP_OAR_RENDER]);
 #endif
 #if OOA_ABI_MINOR >= 123
+    const char* warp = flag_query(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_WARP, 123, supported[OOA_CAP_AC4_OAMD]);
     const char* oam_end = flag_query(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_METADATA_AT_END,
                                      123, supported[OOA_CAP_MPEGH_FD_OBJECTS]);
     const char* hoa_end = flag_query(api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_METADATA_AT_END,
@@ -342,6 +343,7 @@ static void capabilities(const ooa_api_v1* api) {
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
 #endif
 #if OOA_ABI_MINOR >= 123
+    printf(",\"ac4_oamd_warp\":%s", warp);
     printf(",\"mpegh_fd_oam_at_end\":%s,\"mpegh_fd_hoa_at_end\":%s", oam_end, hoa_end);
 #endif
 #if OOA_ABI_MINOR >= 122
