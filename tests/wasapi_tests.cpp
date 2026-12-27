@@ -787,6 +787,88 @@ void short_prefill_retry() {
     CHECK(session.retry_start(L"played", source.queue).state == State::invalid_source);
 }
 
+void retry_packet_size() {
+    using enum Output::Subformat;
+    using Result = Output::Probe::Result;
+    // The endpoint takes its packet size from Initialize, including the
+    // minimum period. Reopening with the same duration repeats a short prefill.
+    struct Requested : Endpoint {
+        int initialize(std::int64_t period) {
+            const auto hz = ooa::iec::word(descriptor, 4) | (ooa::iec::word(descriptor, 6) << 16);
+            frames = static_cast<unsigned>((period * hz + 5000000) / 10000000);
+            return Endpoint::initialize(period);
+        }
+    };
+    const auto run = [](Source& source, Output::Settings settings, Output::Subformat format,
+                        unsigned prefix, unsigned request, unsigned actual, Output::Settings next = {}) {
+        source.finish();
+        Requested device;
+        Session session(device);
+        Source other;
+        const auto short_state = next.content_rate_hz ? State::discontinuity : State::incomplete_packet;
+        auto status = session.start(L"id", source.queue, settings, format);
+        CHECK(status.state == short_state && status.buffer_frames == settings.requested_frames);
+        CHECK(status.trailing_frames == prefix && !status.submitted_frames && session.can_retry_start());
+        const auto descriptor = device.descriptor;
+        CHECK(session.probe_retry_start(L"id", other.queue).result == Result::invalid_source);
+        CHECK(session.retry_start_with_frames(L"id", other.queue, request).state == State::invalid_source);
+        CHECK(session.probe(L"id", source.queue, settings, format).result == Result::invalid_source);
+        CHECK(device.opens == 1);
+
+        // The queue holds a different programme or is empty. Probe the
+        // retained descriptor without claiming a buffer or losing the prefix.
+        device.open_error = Endpoint::unsupported;
+        CHECK(session.probe_retry_start(L"other", source.queue).result == Result::unsupported);
+        device.open_error = 0;
+        const auto probe = session.probe_retry_start(L"id", source.queue);
+        CHECK(probe.result == Result::supported && probe.minimum_period_100ns == 40000);
+        CHECK(device.opens == 3 && device.descriptor == descriptor && session.can_retry_start());
+        CHECK(device.periods.size() == 1 && device.gets == 1 && !device.starts);
+        CHECK(session.pump(1000).state == short_state);
+
+        // A second oversized attempt must leave the initial request intact.
+        const auto larger = settings.requested_frames + 384;
+        status = session.retry_start_with_frames(L"id", source.queue, larger);
+        CHECK(status.state == short_state && status.buffer_frames == larger && status.trailing_frames == prefix);
+        status = session.retry_start(L"id", source.queue);
+        CHECK(status.state == short_state && status.buffer_frames == settings.requested_frames);
+        CHECK(!device.starts && session.can_retry_start());
+        status = session.retry_start_with_frames(L"id", source.queue, request);
+        CHECK(status.state == State::running && status.buffer_frames == actual && device.descriptor == descriptor);
+        CHECK(session.probe_retry_start(L"id", source.queue).result == Result::busy);
+        CHECK(session.retry_start_with_frames(L"id", source.queue, 0).state == State::busy);
+        while (status.state == State::running) status = session.pump(1000);
+        CHECK(status.state == (next.content_rate_hz ? State::discontinuity : State::drained));
+        CHECK(status.submitted_frames == prefix && !status.trailing_frames && status.clock_position == 3 * prefix);
+        CHECK(session.probe_retry_start(L"id", source.queue).result == Result::invalid_source);
+        CHECK(session.retry_start_with_frames(L"id", source.queue, 0).state == State::invalid_source);
+        Bytes joined = device.received;
+        if (next.content_rate_hz) {
+            status = session.resume_programme(L"id", source.queue, next, format);
+            CHECK(status.state == State::running && ooa::iec::word(device.descriptor, 20) == next.speaker_mask);
+            while (status.state == State::running) status = session.pump(1000);
+            CHECK(status.state == State::drained && status.submitted_frames == next.total_frames);
+            joined.insert(joined.end(), device.received.begin(), device.received.end());
+        }
+        CHECK(joined == source.wire);
+    };
+
+    Source ddp;
+    ddp.push(eac3_fixture::seven_channel_frame(false, true, 1));
+    ddp.push(eac3_fixture::seven_channel_frame(true, true, 2));
+    run(ddp, {48000, 0x637, 0, 12288}, ddplus_atmos, 6144, 1, 768, {48000, 0x5037, 0, 0, 6144});
+
+    Source core(OOA_TRANSPORT_DTS_CORE);
+    core.push(dts_fixture::core());
+    core.push(dts_fixture::core(384, false, 16, 13, false, {32, 0}));
+    core.push(dts_fixture::core(384, true));
+    run(core, {48000, 3, 0, 2048}, standard, 1536, 768, 768, {48000, 0x60f, 0, 0, 512});
+
+    Source mat(OOA_TRANSPORT_TRUEHD_MAT);
+    for (const auto& unit : hdmi_fixture::surround96()) mat.push(unit);
+    run(mat, {96000, 0x63f, 0, 15360}, mat_1_0, 11520, 0, 3840);
+}
+
 void programme_switch() {
     // The first two stereo periods change type (I to II). A 5.1 period
     // starts at frame 1536 on the same two-word 48 kHz carrier.
@@ -1490,6 +1572,7 @@ int main() {
     first_buffer_loss();
     prefill_retry();
     short_prefill_retry();
+    retry_packet_size();
     programme_switch();
     programme_chain();
     programme_length();

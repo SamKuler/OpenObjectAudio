@@ -77,7 +77,7 @@ Windows 的 `ooa hdmi --check room.iec 48000 0x37` 使用同一描述符，逐�
 
 ## MAT 2.0 实时编码
 
-[Dolby 的技术说明](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-sound-bar-applications.pdf#page=11)描述了源设备实时编码对象 PCM 和元数据、接收端解出对象并渲染的流程。OOA 目前封装已有的 TrueHD 访问单元。
+[Dolby 的家庭影院说明](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-home-theater.pdf#page=12)分别介绍了封装可变码率 TrueHD 和实时编码对象 PCM 两种路径。[声条技术说明](https://professional.dolby.com/siteassets/tv/home/dolby-atmos/dolby-atmos-for-sound-bar-applications.pdf#page=11)描述了接收端解出对象与元数据后再渲染的流程。OOA 目前封装已有的 TrueHD 访问单元。选择 MAT 2.0 或 2.1 的驱动描述符、[调整未播放首包的缓冲帧数](wasapi.md#首包重试)均保持这些载荷原样。
 
 [IEC 61937-9:2017](https://webstore.iec.ch/en/publication/31749) [§5.3.1、表 4 和表 5](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)规定每个 MAT 突发携带一个完整 MAT 帧。以 `Pc=0x0016`、48 kHz 节目为例，15,360 个 IEC 60958 帧在 768 kHz 下占 20 ms，共 61,440 字节。TrueHD 封装与下述对象 PCM 记录具有相同的前导类型和周期，区分载荷还需检查帧内结构。[微软 SysVAD 示例](https://github.com/microsoft/Windows-driver-samples/blob/2ee527bfeb0aeb6be11f0a8b6dce4011b358ce89/audio/sysvad/TabletAudioSample/hdmiwavtable.h#L376-L425)分别声明 MAT 2.0 和 2.1 的八路 192 kHz 格式，覆盖驱动端格式协商。
 

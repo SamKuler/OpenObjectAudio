@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -75,6 +76,10 @@ class Session {
         Subformat format{};
         std::unique_ptr<std::uint8_t[]> data;
         std::uint32_t size{}, period_left{}, offset{};
+
+        bool belongs_to(ooa_transport* queue) const noexcept {
+            return data && origin.source == reinterpret_cast<std::uintptr_t>(queue);
+        }
     } prefill_;
 
     Status close(State result, std::int32_t error = 0) noexcept {
@@ -240,8 +245,8 @@ class Session {
             if (stream.format != iec::Format::eac3) return {invalid_request};
             if (head.eac3_channel_map && !matches_eac3_mask(head.eac3_channel_map, settings.speaker_mask))
                 return {invalid_request};
-            // A probe only asks about the driver. Playback checks the
-            // retained unplayed prefix on retry, not the following period.
+            // A fresh probe can ask about either driver format. A retry
+            // (including its probe) always uses the retained declaration.
             if (request != Request::probe && (!head.eac3_channel_map || !matches_declaration(format, head)))
                 return {invalid_request};
             content.eac3_atmos = format == Subformat::ddplus_atmos;
@@ -264,6 +269,17 @@ class Session {
         return {supported, 0, minimum};
     }
 
+    Probe query(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
+                Subformat format, Request request) {
+        if (status_.state == State::running) return {Probe::Result::busy};
+        if (request == Request::retry && !prefill_.belongs_to(queue)) return {Probe::Result::invalid_source};
+        ooa_transport_api_v1 api{};
+        Snapshot head{};
+        const auto result = negotiate(id, queue, settings, format, api, head, request);
+        device_.close(false);
+        return result;
+    }
+
 public:
     explicit Session(Endpoint& device) : device_(device) {}
     ~Session() { stop(); }
@@ -272,12 +288,11 @@ public:
 
     Probe probe(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
                 Subformat format = Subformat::standard) {
-        if (status_.state == State::running) return {Probe::Result::busy};
-        ooa_transport_api_v1 api{};
-        Snapshot head{};
-        const auto result = negotiate(id, queue, settings, format, api, head, Request::probe);
-        device_.close(false);
-        return result;
+        return query(id, queue, settings, format, Request::probe);
+    }
+
+    Probe probe_retry_start(const wchar_t* id, ooa_transport* queue) {
+        return query(id, queue, prefill_.settings, prefill_.format, Request::retry);
     }
 
     Status start(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
@@ -296,13 +311,15 @@ public:
         return begin(id, queue, prefill_.settings, prefill_.format, Request::retry);
     }
 
+    Status retry_start_with_frames(const wchar_t* id, ooa_transport* queue, std::uint32_t requested_frames) {
+        return begin(id, queue, prefill_.settings, prefill_.format, Request::retry, requested_frames);
+    }
+
 private:
     Status begin(const wchar_t* id, ooa_transport* queue, Output::Settings settings,
-                 Subformat format, Request request) {
+                 Subformat format, Request request, std::optional<std::uint32_t> retry_frames = {}) {
         if (status_.state == State::running) return {State::busy};
-        if (request == Request::retry &&
-            (!prefill_.data || prefill_.origin.source != reinterpret_cast<std::uintptr_t>(queue)))
-            return {State::invalid_source};
+        if (request == Request::retry && !prefill_.belongs_to(queue)) return {State::invalid_source};
         status_ = {};
         retry_packet_ = false;
         ooa_transport_api_v1 api{};
@@ -317,7 +334,10 @@ private:
         status_.carrier_rate_hz = first.carrier_rate_hz;
         if (check.hresult) return failed(check.hresult);
         if (check.result != Probe::Result::supported) return close(State::unavailable);
-        const auto frames = settings.requested_frames ? settings.requested_frames : first.carrier_frames;
+        // Packet size is a property of the current endpoint. Keep the
+        // programme settings intact even when a failed retry grew the prefix.
+        const auto requested = retry_frames.value_or(settings.requested_frames);
+        const auto frames = requested ? requested : first.carrier_frames;
         auto hr = device_.initialize(std::max(check.minimum_period_100ns, duration(frames)));
         if (hr == Endpoint::not_aligned) {
             std::uint32_t aligned{};

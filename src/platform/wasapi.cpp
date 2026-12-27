@@ -153,6 +153,15 @@ Output::Status Output::retry_start(const wchar_t* endpoint_id, ooa_transport* qu
     return run_->session.retry_start(endpoint_id, queue);
 }
 
+Output::Probe Output::probe_retry_start(const wchar_t* endpoint_id, ooa_transport* queue) {
+    return run_->session.probe_retry_start(endpoint_id, queue);
+}
+
+Output::Status Output::retry_start_with_frames(const wchar_t* endpoint_id, ooa_transport* queue,
+                                               std::uint32_t requested_frames) {
+    return run_->session.retry_start_with_frames(endpoint_id, queue, requested_frames);
+}
+
 Output::Status Output::pump(std::uint32_t timeout_ms) noexcept { return run_->session.pump(timeout_ms); }
 Output::Status Output::stop() noexcept { return run_->session.stop(); }
 

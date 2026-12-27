@@ -139,16 +139,26 @@ const auto status = output.start_with_subformat(
 
 [IAudioClient::Start](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-start) 启动端点的数据传输和时钟。首次 `ReleaseBuffer` 或 `Start` 失败时，队列读指针已前进，适配器保留已取出的载波。若预装时遇到队尾、暂时缺数据或下一节目，适配器保留本节目已读出的部分，`trailing_frames` 给出帧数。
 
-启动或续播失败后，用同一个 `Output` 查询 `can_retry_start()`。返回真时，宿主可选择兼容端点或等待生产端补齐数据，再显式重试。
+启动或续播失败后，用同一个 `Output` 查询 `can_retry_start()`。返回真时，宿主可选择兼容端点、调整缓冲时长或等待生产端补齐数据，再显式重试。
+
+`probe_retry_start(endpoint_id, queue)` 使用保留首包的节目参数、子类型和声明向候选端点查询格式与最短周期。即使队首已经进入下一节目、暂时缺数据或已排空，查询的都是原节目。该调用沿用 [`Probe` 的返回值](#按队首周期查询端点)，保留首包、上次启动状态及队列位置。常规 `probe` 仍只接受新队列或已排空的节目边界。
+
+以下示例在首包跨越节目边界或文件尾部时，按保留的帧数再请求一次。实际缓冲以 [`GetBufferSize`](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getbuffersize) 为准。宿主也可按设备最短周期和缓冲对齐要求，选择能整除节目总帧数的较短候选值。
 
 ```cpp
+using ooa::wasapi::Output;
 auto status = output.start(endpoint_id, queue, settings);
-if (output.can_retry_start()) {
-    status = output.retry_start(replacement_endpoint_id, queue);
+if (output.can_retry_start() && (status.state == Output::State::discontinuity ||
+                                 status.state == Output::State::incomplete_packet)) {
+    const auto candidate = output.probe_retry_start(endpoint_id, queue);
+    if (candidate.result == Output::Probe::Result::supported && !candidate.hresult)
+        status = output.retry_start_with_frames(endpoint_id, queue, status.trailing_frames);
 }
 ```
 
-`retry_start` 复用原首包的声明、全部 `Settings` 和子类型，重新协商端点、设备缓冲和时钟。缓冲较小时按顺序拆分保留的载波，较大时从当前队首补齐。每次重试单独计数。首次释放缓冲成功后若 `Start` 失败，原状态的 `submitted_frames` 含这个整包，重试仍从首帧开始。再次失败可重新查询 `can_retry_start()`。
+`retry_start(endpoint_id, queue)` 复用原首包的声明、全部 `Settings` 和子类型。`retry_start_with_frames(endpoint_id, queue, requested_frames)` 仅替换本次请求的载波帧数。传零时请求原节目首个 IEC 周期的帧数。若这次重试也失败，普通 `retry_start` 仍使用最初的请求。两种重试均保持原节目长度 `total_frames`，重新协商端点、设备缓冲和时钟。
+
+缓冲较小时按顺序拆分保留的载波，较大时从当前队首补齐。每次重试单独计数。首次释放缓冲成功后若 `Start` 失败，原状态的 `submitted_frames` 含这个整包，重试仍从首帧开始。再次失败可重新查询 `can_retry_start()`。若同一端点按原请求反复返回过大的缓冲，可缩短请求或选择其他端点。
 
 重试期间须维持同一队列的独占读取权。传入其他队列或缺少保留数据时返回 `invalid_source`，活动流返回 `busy`。放弃重试时调用 `stop()` 释放保留数据，再停止生产、重置或销毁队列。进入 `running` 后的中断按播放时钟恢复。
 
@@ -209,4 +219,12 @@ MAT 1.0 使用五个 2,304 帧的设备缓冲交付三个周期。首次唤醒�
 
 首包重试用例在两段单声道 E-AC-3 之间插入两个立体声周期。模拟 4,096 帧首包释放失败、1,536 或 12,288 帧缓冲启动失败及再次取缓冲失败，最终以 3,072 帧缓冲恢复。三段节目拼接的 98,304 字节与原载波一致。TrueHD 模拟 2,304 帧首包释放失败后，替换端点请求的缓冲超过已发布总量。分别在等待生产和队列已结束两种状态下改用 3,840 帧缓冲，验证 MAT 2.1 描述符保留与 184,320 字节载波完整交付。
 
-原有入口使用 [LLVM-MinGW 20260826](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260826)（Clang 23.1.0）交叉构建了 Windows x64 适配器、示例、HDMI 工具和测试程序。`transport` 与 `wasapi` 组件分别采用同一前缀和独立前缀安装。两种配置均用 `find_package(OOAWASAPI CONFIG REQUIRED)` 链接三类宿主，覆盖旧头文件的三参数调用、`auto fn = &Output::start` 成员函数指针，以及 `start_with_subformat` 和随包示例。`resume_programme`、`resume_programme_with_subformat`、显式 DD+ 播放、`can_retry_start` 和 `retry_start` 的交付逻辑已通过内存端点验证，Windows 构建、实际驱动协商、设备时钟、硬件切换与接收端解码待验证。
+另一组内存端点按 `Initialize` 的时长分配缓冲，最短周期为 4 ms。以下三例在首包过大时先查询原节目的候选端点，再尝试更大的缓冲和原始请求。两次均保留完整首包，最后缩短请求。三例恢复后的载波均与各自的原始字节流相同，模拟时钟均到达原节目的末帧。
+
+| 首包终点 | 原请求帧数 | 保留帧数 | 最后请求帧数 | 实际缓冲帧数 |
+| --- | ---: | ---: | ---: | ---: |
+| DD+ Atmos 7.0 切换到 5.0.2 | 12,288 | 6,144 | 1 | 768 |
+| DTS Core 立体声切换到 5.1 | 2,048 | 1,536 | 768 | 768 |
+| TrueHD MAT 1.0 文件尾 | 15,360 | 11,520 | 0 | 3,840 |
+
+原有入口使用 [LLVM-MinGW 20260826](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260826)（Clang 23.1.0）交叉构建了 Windows x64 适配器、示例、HDMI 工具和测试程序。`transport` 与 `wasapi` 组件分别采用同一前缀和独立前缀安装。两种配置均用 `find_package(OOAWASAPI CONFIG REQUIRED)` 链接三类宿主，覆盖旧头文件的三参数调用、`auto fn = &Output::start` 成员函数指针，以及 `start_with_subformat` 和随包示例。`resume_programme`、`resume_programme_with_subformat`、显式 DD+ 播放、`can_retry_start`、`probe_retry_start`、`retry_start` 和 `retry_start_with_frames` 的交付逻辑已通过内存端点验证，Windows 构建、实际驱动协商、设备时钟、硬件切换与接收端解码待验证。

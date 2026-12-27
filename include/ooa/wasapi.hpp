@@ -88,6 +88,16 @@ public:
     [[nodiscard]] bool can_retry_start() const noexcept;
     [[nodiscard]] Status retry_start(const wchar_t* endpoint_id, ooa_transport* queue);
 
+    // Query the descriptor of the unplayed packet, even if the queue
+    // now starts another programme or has ended. Preserve the packet.
+    [[nodiscard]] Probe probe_retry_start(const wchar_t* endpoint_id, ooa_transport* queue);
+
+    // Override only the requested carrier frames for this attempt. Zero
+    // requests the retained programme's first IEC period. The original
+    // settings still apply to retry_start() if this attempt also fails.
+    [[nodiscard]] Status retry_start_with_frames(const wchar_t* endpoint_id, ooa_transport* queue,
+                                                std::uint32_t requested_frames);
+
     // Service one event, or drain the last packet. A temporary GetBuffer
     // failure can defer submission to the next event. Supply a positive,
     // finite timeout shared by event wait and drain. Reopen from a fresh
