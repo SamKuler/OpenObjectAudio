@@ -49,7 +49,8 @@ class FileTests(unittest.TestCase):
         cls.binaural = caps["oamd_binaural"]
         rows = subprocess.check_output([cli, "inspect", ROOM]).splitlines()
         frame, = (r for r in map(json.loads, rows) if r["type"] == "frame")
-        sequence = frame["inspect_joc_source"]["source_bit_offset"] + 20
+        cls.joc_bit = frame["inspect_joc_source"]["source_bit_offset"]
+        sequence = cls.joc_bit + 20
         cls.oamd_bit = frame["inspect_oamd_source"]["source_bit_offset"]
         cls.bed_mask = cls.oamd_bit + 16
         trim, = (item for item in frame["controls"] if item["trim_present"])
@@ -594,6 +595,54 @@ class FileTests(unittest.TestCase):
             self.drain(audio, expected)
             self.assertEqual(audio.seek(sample=767), 767)
             self.drain(audio, expected, 767)
+
+    def test_matroska_preserves_short_blocks_after_joc_splices(self):
+        # Two phase changes and a sequence restart. Each new Block ends
+        # inside the previous configuration's filter response.
+        shifted = [patch_frame(unit, (self.joc_bit, 3, 3)) for unit in self.units[:2]]
+        units = [self.units[0], shifted[1], shifted[0], self.units[1]]
+        self.raw.write_bytes(b"".join(units))
+        path = self.work / "splices.mka"
+        path.write_bytes(matroska([(32 * i, unit, trim * 1_000_000)
+                                  for i, (unit, trim) in enumerate(zip(units, (0, 24, 10, 28)))]))
+        layouts = ["5.1", "binaural"] if self.binaural else ["5.1"]
+        for layout in layouts:
+            _, raw = self.reference(layout)
+            # Raw segments include preroll and tail. Matroska keeps the
+            # first 32, 8, 22 and 4 ms of the corresponding source AUs.
+            expected = [array("f") for _ in raw]
+            offset = 0
+            for delay, tail, count in ((577, 1152, AU), (1217, 2432, 384),
+                                       (1217, 2432, 1056), (577, 1152, 192)):
+                start = offset + delay
+                for dst, src in zip(expected, raw):
+                    dst.extend(src[start:start + count])
+                offset += AU + tail
+            with self.subTest(layout=layout), lib.open(path, layout=layout) as audio:
+                self.drain(audio, expected)
+                for pos in (1920, 1921, 2976, 1535):
+                    self.assertEqual(audio.seek(sample=pos), pos)
+                    self.read_block(audio, expected, pos, 101)
+
+    def test_movie_edit_ends_inside_previous_joc_tail(self):
+        units = [self.units[0]] * 2
+        self.raw.write_bytes(b"".join(units))
+        _, raw = self.reference("5.1")
+        # 2850 ticks at 90 kHz leaves 16 frames before the sequence restart.
+        first = LEAD + AU - 16
+        second = LEAD + AU + TAIL + LEAD
+        expected = [p[first:first + 16] + p[second:second + 192] for p in raw]
+        for origin in (None, (1 << 33) + 73):
+            data, _ = movie(units, [2880, 2880], b"ec-3", ec3_specific_box(units),
+                            scale=90000, channels=5, movie_scale=48000, start=origin,
+                            edits=[(208, (origin or 0) + 2850)], edit_version=1)
+            src = self.work / f"splice-{origin}.mp4"
+            src.write_bytes(data)
+            with self.subTest(origin=origin), lib.open(src, layout="5.1") as audio:
+                self.assertEqual(audio.frame_count, 208)
+                self.drain(audio, expected)
+                audio.seek(sample=16)
+                self.drain(audio, expected, 16)
 
     def test_failed_render_stays_failed_through_the_filter_tail(self):
         # The default 5.1.4 renderer rejects warp for beds. Neither its tail

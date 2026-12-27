@@ -105,7 +105,7 @@ public:
     // One complete parameter frame and one decoded base bed, identified by
     // speaker roles and signal IDs. Drain the previous block before submitting.
     // Configs 0/1/2 use unshifted QMF. Configs 3/4 use the OOA phase
-    // model at 32, 44.1 or 48 kHz. Gain fields x, y and
+    // model at 16, 22.05, 24, 32, 44.1 or 48 kHz. Gain fields x, y and
     // the printed scalar must agree as supplied by JocDecoder. Object inputs,
     // including LFE, use the selected scale. A continuous change ramps from the
     // previous scale at input sample 0 to the new scale at sample 256.

@@ -152,8 +152,13 @@ class Playback {
         check(api_.frame_info(raw, &source), "frame_info");
         auto result = pcm_.render(api_, renderer_.get(), raw, info_.channels, source.sample_count,
                                   [&](ooa_status s, const char* op) { check(s, op, true); });
-        selected_.select(cuts_, input_.raw(), result.start_sample, result.output_frames, result.codec_valid);
-        cuts_.discard_before(result.start_sample + result.output_frames);
+        const auto valid = result.codec_valid;
+        selected_.select(cuts_, input_.raw(), result.start_sample, result.output_frames, valid);
+        // A JOC tail can overlap the next segment's buffered cuts. Only
+        // nonempty codec intervals advance the source clock at a splice.
+        const auto end = valid.end_known ? valid.end : result.output_frames;
+        if (end > (valid.begin_known ? valid.begin : 0))
+            cuts_.discard_before(result.start_sample + end);
         collect(result);
     }
 
