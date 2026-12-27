@@ -292,6 +292,7 @@ def play_segments(library, init, segments, write_pcm):
 | `trim_layout="5.1.4"` 等具名布局 | 1.125 | `ac4_oamd_layout_trim` | 用 `library.can_decode_ac4_oamd_layout_trim()` 查询。直接对象绑定及 A-JOC 对象的增益含[所选布局的默认或自定义 trim](formats/ac4-oamd.md#按扬声器布局选择-trim) |
 | `trim_layout="5.1.4", bind_anchors=True, trim_screen=screen` | 1.129 | `ac4_oamd_screen_trim` | `screen` 为 `ooa.ac4_scene.Ac4Screen`。[按播放屏幕计算衰减](formats/ac4-oamd.md#按播放屏幕计算-trim)。渲染默认沿用该屏幕，显式传入时两者须一致 |
 | `trim_layout="5.1.4", bind_zones=True` | 1.127 | `ac4_oamd_snap_trim` | 用 `library.can_decode_ac4_oamd_snap_trim()` 查询。在所选布局中，吸附点使用[目标扬声器位置计算 trim](formats/ac4-oamd.md#按吸附目标计算-trim) |
+| `library.can_decode_ac4_oamd_balance()` | 1.130 | `ac4_oamd_balance` | 绑定动态点时按 [OOA room v1](formats/ac4-oamd.md#分层前后平衡) 处理分层前后平衡 |
 | `library.can_decode_ac4_oamd_trim()` | 1.124 | `ac4_oamd_trim` | 绑定时对动态对象应用[九个配置共用的环绕与高度衰减](formats/ac4-oamd.md#布局无关的自定义-trim) |
 | `library.can_decode_ac4_oamd_warp()` | 1.123 | `ac4_oamd_warp` | 关闭 trim 的动态对象[前后坐标变换](formats/ac4-oamd.md#前后坐标变换)。绑定选项保持不变 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
@@ -533,6 +534,7 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `bed=True, separate_beds=True` | `can_decode_mpegh_bed_groups()`，ABI 1.129 | [按组保留声道](formats/mpegh-main.md#保留各声床的分组边界)，适用于多组共用 L/R 等位置的节目，与 `downmix_layout` 互斥 |
 | `objects=True, separate_beds=True` | `can_decode_mpegh_object_bed_groups()`，ABI 1.129 | 先交付各声床，再按对象组顺序交付干声和更新 |
 | `bed=True, downmix_layout=2` | `mpegh_fd_bed_downmix`，ABI 1.108 | 按码流中的[被动下混矩阵](formats/mpegh-main.md#声床下混矩阵)输出目标声床，例中为立体声 |
+| `bed=True, mae=True, downmix_layout=2` | `can_decode_mpegh_mae_downmix_matrix()`，ABI 1.130 | [先控制源组再执行矩阵](formats/mpegh-main.md#场景交互与编码矩阵)，`interaction().downmix_id` 给出实际矩阵编号 |
 | `bed=True, downmix_layout=2`，多个声道组 | `can_decode_mpegh_group_downmix()`，ABI 1.127 | [每个组按各自布局解析编码矩阵](formats/mpegh-main.md#多个声道组的下混)，显式选择共同目标 |
 | `bed=True, downmix_layout=2, active_downmix=True` | `can_decode_mpegh_active_downmix()`，ABI 1.124 | 允许所选矩阵执行[主动下混](formats/mpegh-main.md#主动下混) |
 | `bed=True, downmix_layout=2, downmix_eq=True` | `can_decode_mpegh_downmix_eq()`，ABI 1.120 | 为所选矩阵启用[逐输入声道的频变均衡](formats/mpegh-main.md#输入均衡器) |
@@ -586,7 +588,7 @@ with library.mpegh_reader(bed=True) as reader:
                 print(label, "peak", max(map(abs, block.pcm[i::block.channels]), default=0.0))
 ```
 
-`downmix_layout` 在两种输入模式下都可用，要求 `bed=True, mae=False`。单组输入省略目标布局时保留原声床。多组输入须显式指定共同目标，使用 `library.can_decode_mpegh_group_downmix()` 查询，能力键为 `mpegh_fd_group_downmix`。传入 1–63 的整数时，读取器按目标 CICP 布局选择矩阵。当前支持 CICP 1–7、9–12、14 和 16–19，目标声道数须少于源声道数，均计入 LFE。输出 PCM 和扬声器顺序对应目标布局，采样时钟沿用源声床。
+`downmix_layout` 在两种输入模式下都要求 `bed=True`。与 `mae=True` 合用需要 ABI 1.130。单组输入省略目标布局时保留原声床。多组输入须显式指定共同目标，使用 `library.can_decode_mpegh_group_downmix()` 查询，能力键为 `mpegh_fd_group_downmix`。传入 1–63 的整数时，读取器按目标 CICP 布局选择矩阵。当前支持 CICP 1–7、9–12、14 和 16–19，目标声道数须少于源声道数，均计入 LFE。输出 PCM 和扬声器顺序对应目标布局，采样时钟沿用源声床。
 
 `downmix_eq=True` 需要显式指定 `downmix_layout`。用 `library.can_decode_mpegh_downmix_eq()` 或 `library.capability_report()["mpegh_fd_downmix_eq"]` 查询支持情况。默认的 `downmix_eq=False` 接收平坦响应，所选矩阵需要频变均衡时返回 `unsupported`。
 
@@ -594,7 +596,7 @@ with library.mpegh_reader(bed=True) as reader:
 
 实际启用主动下混或频变均衡时，读取器预读一个 AU。手动输入第一个完整 AU 后，`push()` 返回已消费的字节数和 `None`。此后每收到一个完整 AU 就交付上一块，`finish()` 交付最后一块，再次调用返回 `ooa.END`。`decode()` 自动排空。每块的 AU 编号、字节范围与裁剪信息属于该块对应的输入，`start_sample` 按裁剪后的样本数累加。`reset()` 丢弃待交付块和滤波历史。平坦被动矩阵沿用逐 AU 交付。
 
-目标超出支持范围、矩阵缺失或匹配到多个矩阵时，读取器在处理配置时抛出 `ooa.Error`（`unsupported`）。[MAE 的 `downmix_id`](#mpeg-h-场景交互) 只选择预设条件。
+目标超出支持范围、矩阵缺失或匹配到多个矩阵时，读取器在处理配置时抛出 `ooa.Error`（`unsupported`）。在 MAE 模式中，`downmix_layout` 选中的矩阵 ID 也用于选择预设条件。可传 `downmix_id` 区分目标布局相同的矩阵。省略布局时该 ID 只选择预设条件。
 
 `mha1` 采用 `input_mode="access_unit"`。将 `mhaC` 记录内的 MPEG-H 配置载荷传给 `raw_config`，去掉盒头及配置记录的版本、级别、布局和长度字段。每次输入一个完整裸帧。读取器在创建时复制配置。
 
@@ -709,7 +711,7 @@ with library.mpegh_reader(mae=True, objects=True, positions=True) as reader:
         print(block.start_sample, block.object_updates)
 ```
 
-用户元组替换预设偏移。改变后的目标与上一帧实际位置衔接。半径保留在 `object_updates` 中，`scene()` 继续采用单位距离投影。任一 MAE 模式都可传 `downmix_id`，命中时替换整套条件，未命中时使用基础条件。该 ID 可从 `reader.interaction().downmix_id` 读取。信号数量与顺序保持不变。详见[位置、时序与下混条件](formats/mpegh-main.md#对象位置和下混条件)。
+用户元组替换预设偏移。改变后的目标与上一帧实际位置衔接。半径保留在 `object_updates` 中，`scene()` 继续采用单位距离投影。任一 MAE 模式都可传 `downmix_id`，命中时替换整套条件，未命中时使用基础条件。该 ID 可从 `reader.interaction().downmix_id` 读取。组掩码始终对应源信号。启用矩阵后，输出信号按目标布局排列。详见[位置、时序与下混条件](formats/mpegh-main.md#对象位置和下混条件)。
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 
@@ -1761,10 +1763,12 @@ with library.adm_serial_reader(sample_rate=48000, channels=channels, matrix_fir=
 
 ## IAMF 与 OAR
 
-`library.iamf_reader(presentation=None, epoch=0, start_sample=0)` 创建 `ooa.iamf.IamfReader`（ABI 1.3，需要 `iamf_decode` 能力）。`presentation` 为 `mix_presentation_id`，缺省选码流中的第一个；`start_sample` 是首个推入时间单元的媒体样本，含预滚动。`push(data)` 返回接受的字节数，少于输入长度表示已有一帧待取：先 `receive()`，再推入其余字节；`receive()` 返回 `IamfFrame`、需要更多输入时返回 `None`、`finish()` 之后取尽时返回 `ooa.END`；`decode(chunks)` 按这一规则推入全部分块并逐帧产出。`reset(presentation=…, epoch=…, start_sample=…)` 开始新一代描述符，缺省 epoch 为当前加一，之后须重新推入描述符 OBU。失败抛出 `ooa.Error`，`diagnostic` 给出阶段（`iamf_obu` 等）、字节偏移、元素与消息。
+`target` 与 `OarRenderer` 共用目标名称。扬声器目标按 IAMF sound_system 选层（ABI 1.5）。使用 `target="binaural"` 前，调用 `library.can_decode_iamf_headphone_layers()`（ABI 1.130）确认支持。耳机模式 0 优先选择立体声层，模式 1 和 2 选择最高层。`reset()` 开始新一代读取时需重新传入目标，省略时选择最高层。
+
+`library.iamf_reader(presentation=None, epoch=0, start_sample=0, target=None)` 创建 `ooa.iamf.IamfReader`（ABI 1.3，需要 `iamf_decode` 能力）。`presentation` 为 `mix_presentation_id`，缺省选码流中的第一个；`start_sample` 是首个推入时间单元的媒体样本，含预滚动。`push(data)` 返回接受的字节数，少于输入长度表示已有一帧待取：先 `receive()`，再推入其余字节；`receive()` 返回 `IamfFrame`、需要更多输入时返回 `None`、`finish()` 之后取尽时返回 `ooa.END`；`decode(chunks)` 按这一规则推入全部分块并逐帧产出。`reset(presentation=…, epoch=…, start_sample=…)` 开始新一代描述符，缺省 epoch 为当前加一，之后须重新推入描述符 OBU。失败抛出 `ooa.Error`，`diagnostic` 给出阶段（`iamf_obu` 等）、字节偏移、元素与消息。
 
 ```python
-with library.iamf_reader(presentation=43) as reader:
+with library.iamf_reader(presentation=43, target="5.1") as reader:
     frames = list(reader.decode(ooa.read_chunks("input.iamf")))
 with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:
     for frame in frames:

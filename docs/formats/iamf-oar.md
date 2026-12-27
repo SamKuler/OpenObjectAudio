@@ -116,7 +116,7 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 - presentation 的输出 mix gain；
 - 场景帧绑定，或说明不能绑定的原因。
 
-目录解析和增量读取共用一张序列内的参数表。[IAMF §3.8](https://aomediacodec.github.io/iamf/v2.0.0.html#parameter_id) 的同一编号对应一条参数子流。读取器核对去混、重建增益、混音增益、位置和瞬时响度的参数类型、速率与计时模式。冲突时在后一个定义所在的 OBU 报告 jinvalid_dataj。新序列重新建立参数表。[分块接入与重置测试](../../tests/iamf_reader_tests.cpp)覆盖跨呈现冲突、零号参数和出错后的正常读取。
+目录解析和增量读取共用一张序列内的参数表。[IAMF §3.8](https://aomediacodec.github.io/iamf/v2.0.0.html#parameter_id) 的同一编号对应一条参数子流。读取器核对去混、重建增益、混音增益、位置和瞬时响度的参数类型、速率与计时模式。冲突时在后一个定义所在的 OBU 报告 `invalid_data`。新序列重新建立参数表。[分块接入与重置测试](../../tests/iamf_reader_tests.cpp)覆盖跨呈现冲突、零号参数和出错后的正常读取。
 
 **共享参数时钟**　[IAMF §3.8](https://aomediacodec.github.io/iamf/v2.0.0.html#parameter-definition) 用 `parameter_id` 标识一条参数子流。多个元素或 sub-mix 使用相同定义引用同一 ID 时，读取器每个时间单元只记录一次新参数块。各引用取得与当前帧重叠的子块，跨帧动画保留原始起点和终点。前一块结束后省略下一块时，按 [§5.1.2](https://aomediacodec.github.io/iamf/v2.0.0.html#standalone-iadata-obus) 恢复默认值。
 
@@ -158,7 +158,7 @@ Ambisonics 描述符的诊断同时用于目录查询和解码。声道映射引
 | 1 | 最高层 | 声像固定在场景中 |
 | 2 | 最高层 | 声像跟随头部转动 |
 
-多种模式可以出现在同一呈现中。模式 0 和模式 1 或 2 各自用于不同可伸缩声床时，libiamf 的耳机布局分别选择各声床的层。此时 libiamf 内部也会创建双耳渲染器，读取器在配置前检查 48 kHz、每块 32 至 16384 样本的限制。交付给调用方的仍是渲染前的元素 PCM。通用 C 读取器保留统一的扬声器布局选项，逐元素耳机选层由实验性 C++ 接口和 CLI 提供。
+多种模式可以出现在同一呈现中。模式 0 和模式 1 或 2 各自用于不同可伸缩声床时，libiamf 的耳机布局分别选择各声床的层。此时 libiamf 内部也会创建双耳渲染器，读取器在配置前检查 48 kHz、每块 32 至 16384 样本的限制。交付给调用方的仍是渲染前的元素 PCM。ABI 1.130 起，C 读取器可在创建和重置时设置 `OOA_IAMF_HEADPHONE_LAYERS`，与 `playback_sound_system_known=1` 互斥。Python 传 `target="binaural"`。CLI 导出双耳时自动按元素选层。
 
 [管线测试](../../tests/iamf_oar_pipeline_tests.cpp)让两组立体声和 5.1 分层信号组成四个呈现，以 337 字节分块重读。立体声输出按编码样本及 −6 dB 增益核对，5.1 的环绕声道按输出增益和去混公式核对。混合呈现另以独立播放的头锁声床加上立体声样本为参考，比较两耳输出和 Direct 的 255 个尾部样本。该对照中的头锁声床由同一 OAR 实现渲染。
 
