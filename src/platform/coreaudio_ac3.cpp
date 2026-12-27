@@ -266,6 +266,21 @@ struct CoreAudioAc3::Run {
     std::optional<ProgrammeBoundary> boundary;
 };
 
+CoreAudioOutput::Probe CoreAudioOutput::probe(std::uint32_t device_id, std::uint32_t stream_id,
+                                             ooa_transport* queue, std::uint32_t format_id,
+                                             std::optional<Eac3Programme> programme) const {
+    using enum Probe::Result;
+    const auto* run = output_.run_.get();
+    if (run && run->route) return {busy};
+    const auto* boundary = programme && run && run->boundary && run->boundary->belongs_to(queue)
+        ? &*run->boundary : nullptr;
+    CoreAudioAc3::Route route(device_id, stream_id, std::make_shared<CoreAudioAc3::Route::Delivery>());
+    if (!route.output->inspect(queue, format_id, programme ? &*programme : nullptr, boundary, true))
+        return {invalid_source};
+    if (!route.matches()) return {unavailable, route.error};
+    return {route.output->queue_origin_ ? match_resume : match_start};
+}
+
 CoreAudioAc3::CoreAudioAc3() = default;
 CoreAudioAc3::~CoreAudioAc3() { (void)stop(); }
 

@@ -21,6 +21,10 @@ namespace ooa::hdmi {
 struct ProgrammeBoundary {
     std::uintptr_t source;
     std::uint64_t frame;
+
+    bool belongs_to(const ooa_transport* queue) const noexcept {
+        return source == reinterpret_cast<std::uintptr_t>(queue);
+    }
 };
 
 // One run, one consumer. The queue supplies complete carrier frames. The
@@ -240,15 +244,16 @@ protected:
         if (result != State::running) interrupt(result);
     }
 
-public:
+private:
+    friend class CoreAudioOutput;
+
     // Check the requested packet against the same descriptor table as the
     // offline probe. The IOProc is the first caller to consume any bytes.
-    bool prime(ooa_transport* queue, std::uint32_t format_id = fourcc("cac3"),
-               const Eac3Programme* programme = nullptr, const ProgrammeBoundary* resume = nullptr) {
+    bool inspect(ooa_transport* queue, std::uint32_t format_id, const Eac3Programme* programme,
+                 const ProgrammeBoundary* boundary, bool allow_start) {
         ooa_transport_api_v1 api{};
         ooa_transport_period_info head{};
         auto& first = head.period;
-        if (resume && resume->source != reinterpret_cast<std::uintptr_t>(queue)) return false;
         if (ooa_transport_get_api(1, programme ? 9 : 5, sizeof(api), &api) != OOA_TRANSPORT_OK) return false;
         if (programme) {
             if (!programme->channel_map || api.peek_output_info(queue, &head) != OOA_TRANSPORT_OK ||
@@ -256,7 +261,9 @@ public:
             programme_ = *programme;
             peek_info_ = static_cast<PeekInfo>(api.peek_output_info);
         } else if (api.peek_output(queue, &first) != OOA_TRANSPORT_OK) return false;
-        if (first.first_carrier_frame != (resume ? resume->frame : 0)) return false;
+        if (first.first_carrier_frame) {
+            if (!boundary || first.first_carrier_frame != boundary->frame) return false;
+        } else if (!allow_start) return false;
         queue_origin_ = first.first_carrier_frame;
         const auto stream = iec::identify(first);
         const auto packet = packet_view(stream);
@@ -267,14 +274,22 @@ public:
         const auto evidence = match(stream, requested);
         if (evidence != Evidence::documented && evidence != Evidence::experimental) return false;
         packet_ = *packet;
-        // Keep a full IEC period before the latest phase change and
-        // the same number of timestamps for writes ending periods.
-        history_.resize(packet_.frames + 1);
         format_id_ = format_id;
         hal_frames_per_queue_frame_ = first.carrier_channels / 2;
         queue_ = queue;
         read_ = static_cast<Read>(api.read_output);
         peek_ = static_cast<Peek>(api.peek_output);
+        return true;
+    }
+
+public:
+    bool prime(ooa_transport* queue, std::uint32_t format_id = fourcc("cac3"),
+               const Eac3Programme* programme = nullptr, const ProgrammeBoundary* resume = nullptr) {
+        if (resume && !resume->belongs_to(queue)) return false;
+        if (!inspect(queue, format_id, programme, resume, !resume)) return false;
+        // Keep a full IEC period before the latest phase change and
+        // the same number of timestamps for writes ending periods.
+        history_.resize(packet_.frames + 1);
         return true;
     }
 

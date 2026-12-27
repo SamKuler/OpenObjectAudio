@@ -27,6 +27,7 @@ namespace {
 using ooa::hdmi::CoreAudioAc3;
 using ooa::hdmi::CoreAudioOutput;
 using State = CoreAudioAc3::State;
+using Match = CoreAudioOutput::Probe::Result;
 using Bytes = std::vector<std::uint8_t>;
 
 void check(bool ok, const char* expr, int line) {
@@ -57,9 +58,9 @@ struct {
     Float64 nominal{48000.0};
     AudioStreamBasicDescription physical{48000.0, kAudioFormat60958AC3, 0x4c, 6144, 1536, 4, 2, 16, 0};
     AudioStreamBasicDescription io{physical};
-    unsigned stops{}, starts{}, destroys{}, fail_listener{}, stale_removals{};
+    unsigned stops{}, starts{}, destroys{}, registrations{}, fail_listener{}, stale_removals{};
     UInt32 running{}, running_reads{};
-    OSStatus running_error{};
+    OSStatus running_error{}, format_error{};
     AudioTimeStamp current{};
     unsigned clock_reads{};
     OSStatus clock_error{};
@@ -161,7 +162,9 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyA
         return put(hal.running);
     case kAudioDevicePropertyDeviceIsAlive:
     case kAudioStreamPropertyIsActive: return put(UInt32{1});
-    case kAudioStreamPropertyPhysicalFormat: return put(hal.physical);
+    case kAudioStreamPropertyPhysicalFormat:
+        if (hal.format_error) return hal.format_error;
+        return put(hal.physical);
     case kAudioStreamPropertyVirtualFormat:
         if (hal.change_during_read) hal.changed(1, p);
         return put(hal.io);
@@ -171,6 +174,7 @@ OSStatus AudioObjectGetPropertyData(AudioObjectID id, const AudioObjectPropertyA
 
 OSStatus AudioObjectAddPropertyListenerBlock(AudioObjectID id, const AudioObjectPropertyAddress* p,
                                              dispatch_queue_t, AudioObjectPropertyListenerBlock listener) {
+    ++hal.registrations;
     if (hal.listeners.size() + 1 == hal.fail_listener) return -99;
     if (p->mSelector == hal.restart_during_add) reset_service(true);
     hal.listeners.push_back({id, *p, Block_copy(listener)});
@@ -393,10 +397,22 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
     CoreAudioOutput sink;
     const auto starts = hal.starts;
     const auto start = [&] { return sink.start(device, stream, handle, id); };
+    const auto probe = [&] { return sink.probe(device, stream, handle, id); };
+    const auto registrations = hal.registrations;
+    hal.format_error = -71;
+    const auto failed = probe();
+    CHECK(failed.result == Match::unavailable && failed.os_status == -71);
+    hal.format_error = noErr;
+    hal.owner = -1;
+    CHECK(probe().result == Match::unavailable);
+    hal.owner = getpid();
+    CHECK(probe().result == Match::match_start);
+    CHECK(hal.registrations == registrations && sink.status().state == State::stopped);
     if (id != kAudioFormat60958AC3) {
         CHECK(CoreAudioAc3{}.start(device, stream, handle).state == State::invalid_source);
         CHECK(sink.start(device, stream, handle, alternate).state == State::unavailable);
         hal.io.mFormatID = alternate;
+        CHECK(probe().result == Match::unavailable);
         CHECK(start().state == State::unavailable);
         hal.physical.mFormatID = alternate;
         CHECK(start().state == State::unavailable); // Both sides agree, host selected another ID.
@@ -413,6 +429,7 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
     hal.physical = format;
     CHECK(hal.starts == starts && !hal.cycle && hal.listeners.empty());
     CHECK(start().state == State::running && hal.starts == starts + 1 && hal.cycle);
+    CHECK(probe().result == Match::busy);
     ooa_transport_period head{};
     CHECK(api.peek_output(handle, &head) == OOA_TRANSPORT_OK && !head.first_carrier_frame);
     CHECK(head.carrier_rate_hz * (head.carrier_channels / 2u) == format.mSampleRate);
@@ -619,16 +636,28 @@ void eac3_programmes(const ooa_transport_api_v1& api) {
         CHECK(bool(next.flags & OOA_TRANSPORT_EAC3_JOC_AUX) == request.joc_aux);
         if (!i) CHECK(next.flags == OOA_TRANSPORT_EAC3_TYPE_A);
         const auto starts = hal.starts;
+        const auto probe = [&](Eac3Programme programme) { return sink.probe(device, stream, queue, id, programme); };
+        const auto old_state = sink.status().state;
+        const auto registrations = hal.registrations;
+        CHECK(probe(i ? programmes[i - 1].request : paired).result == Match::invalid_source);
+        CHECK(probe(request).result == (i ? Match::match_resume : Match::match_start));
+        CHECK(hal.registrations == registrations && sink.status().state == old_state);
         CHECK(open(i ? programmes[i - 1].request : paired).status.state == State::invalid_source);
         if (i) {
+            CHECK(sink.probe(device, stream, queue, id).result == Match::invalid_source);
             CHECK(sink.start_programme(device, stream, queue, id, request).status.state == State::invalid_source);
             hal.io.mFormatID = id == cec3 ? cd : cec3;
+            CHECK(probe(request).result == Match::unavailable);
             CHECK(open(request).status.state == State::unavailable);
             select(id);
         }
         CHECK(hal.starts == starts && !hal.cycle && hal.listeners.empty());
-        const auto started = open(request);
-        CHECK(started.status.state == State::running && !started.status.submitted_frames && !started.clock);
+        // The candidate with the wrong negotiated ID must never register.
+        const NegotiatedRoute routes[]{{device, stream, id == cec3 ? cd : cec3}, {device, stream, id}};
+        const auto before = hal.registrations;
+        const auto started = try_eac3_programme(sink, queue, request, routes);
+        CHECK(started && started->status.state == State::running && !started->status.submitted_frames && !started->clock);
+        CHECK(hal.registrations == before + hal.listeners.size());
         CHECK(open(request).status.state == State::busy);
         head(previous);
         const auto total = count * period;
@@ -649,6 +678,7 @@ void eac3_programmes(const ooa_transport_api_v1& api) {
         CHECK(stopped.status.state == State::drained && stopped.clock && stopped.clock->elapsed_frames == total);
         if (!i) {
             CHECK(stopped.status.cleanup_pending && stopped.status.os_status == -21);
+            CHECK(sink.probe(device, stream, queue, cc, paired).result == Match::busy);
             CHECK(sink.resume_programme(device, stream, queue, cc, paired).status.state == State::busy);
             hal.destroy_error = noErr;
             stopped = sink.stop_with_clock();
@@ -697,6 +727,8 @@ void eac3_programmes(const ooa_transport_api_v1& api) {
         CHECK(clock && clock->wakeup_sample == wake && clock->elapsed_frames == (rollback ? period - 128 : period));
         CHECK(received.size() == 4 * period && std::equal(received.begin(), received.end(), wire.begin()));
         select(cc);
+        CHECK(sink.probe(device, stream, queue, cc, paired).result ==
+              (rollback ? Match::invalid_source : Match::match_resume));
         const auto resume = sink.resume_programme(device, stream, queue, cc, paired);
         head(period);
         if (rollback) {
@@ -768,6 +800,7 @@ void eac3_programmes(const ooa_transport_api_v1& api) {
             Bytes skip(period * 4);
             ooa_transport_delivery d{};
             CHECK(api.read_output(other, skip.data(), 4 * period, &d) == OOA_TRANSPORT_OK && d.carrier_frames == period);
+            CHECK(sink.probe(device, stream, other, cc, paired).result == Match::invalid_source);
             CHECK(sink.resume_programme(device, stream, other, cc, paired).status.state == State::invalid_source);
             api.destroy(other);
         }

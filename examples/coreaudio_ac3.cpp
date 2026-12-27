@@ -7,12 +7,33 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <optional>
 #include <span>
 #include <thread>
 
 using ooa::hdmi::CoreAudioAc3;
 using ooa::hdmi::CoreAudioOutput;
 using Units = std::span<const std::span<const std::uint8_t>>;
+
+struct NegotiatedRoute {
+    std::uint32_t device, stream, format_id;
+};
+
+// The host supplies routes approved for this programme, in preference
+// order. An empty result means no start was attempted. Once a start is
+// attempted, handle its clock and cleanup before trying another route.
+std::optional<CoreAudioOutput::Result> try_eac3_programme(CoreAudioOutput& output, ooa_transport* queue,
+                                                         ooa::hdmi::Eac3Programme programme,
+                                                         std::span<const NegotiatedRoute> routes) {
+    using enum CoreAudioOutput::Probe::Result;
+    for (const auto& [device, stream, id] : routes) {
+        const auto check = output.probe(device, stream, queue, id, programme);
+        if (check.result == busy) break;
+        if (check.result == match_start) return output.start_programme(device, stream, queue, id, programme);
+        if (check.result == match_resume) return output.resume_programme(device, stream, queue, id, programme);
+    }
+    return std::nullopt;
+}
 
 // Worker policy, in milliseconds. Allow extra time for the first callback
 // and for the last scheduled frames to leave the device buffer.

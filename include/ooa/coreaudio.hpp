@@ -3,6 +3,8 @@
 
 #include <ooa/coreaudio_ac3.hpp>
 
+#include <optional>
+
 namespace ooa::hdmi {
 
 // Evidence from transport ABI 1.9. The format ID is negotiated separately.
@@ -19,6 +21,20 @@ public:
     using Status = CoreAudioAc3::Status;
     using Clock = CoreAudioAc3::Clock;
     using Result = CoreAudioAc3::Result;
+
+    struct Probe {
+        enum class Result { unavailable, busy, invalid_source, match_start, match_resume };
+        Result result{};
+        std::int32_t os_status{}; // First HAL property error, if any.
+    };
+
+    // Check the queue head and the current exclusive route without
+    // registering listeners or starting I/O. Supply a programme to check
+    // E-AC-3 metadata and allow a verified resume boundary on this output.
+    // The selected start/resume call checks the route again.
+    [[nodiscard]] Probe probe(std::uint32_t device_id, std::uint32_t stream_id,
+                              ooa_transport* queue, std::uint32_t format_id,
+                              std::optional<Eac3Programme> programme = std::nullopt) const;
 
     // Pass the exact negotiated AudioFormatID. AC-3 (cac3) is documented.
     // E-AC-3 (cec3, cc+3, cd+3) and TrueHD MAT 1.0 (mtct, mtc+) are
