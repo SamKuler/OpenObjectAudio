@@ -158,19 +158,22 @@ class MatInspection {
     }
 };
 
-// Validate one complete burst against the canonical elementary stream.
-// Its length and data type have already fixed the carrier period.
-inline Iec61937Result unpack_frame(Bytes wire, bool dts, std::vector<std::uint8_t>& au) {
-    const auto pd = word(wire, 6);
-    const bool bits = (word(wire, 4) & 31) != 21;
-    if (!pd || (bits && pd % 8)) return {"invalid IEC length"};
-    const auto payload = bits ? pd / 8 : pd;
-    if (payload > wire.size() - detail::iec61937_overhead) return {"invalid IEC length"};
+// The length code must fit before requesting the rest of the period.
+// E-AC-3 and MAT count bytes. AC-3 and DTS I/II/III count bits.
+inline unsigned frame_bytes(unsigned pc, unsigned pd, unsigned period) noexcept {
+    const auto type = pc & 31u;
+    const bool bits = type != 21 && type != 22;
+    if (bits && pd % 8) return 0;
+    const auto bytes = bits ? pd / 8 : pd;
+    return bytes <= period - detail::iec61937_overhead ? bytes : 0;
+}
+
+inline Iec61937Result unpack_frame(Bytes wire, unsigned payload, bool dts, std::vector<std::uint8_t>& au) {
     au.resize(payload);
     for (unsigned i = 0; i < payload; ++i) au[i] = wire[8 + (i ^ 1u)];
     auto packed = dts ? pack_iec61937_dts_core(au) : pack_iec61937_ac3(au);
     if (packed.error.empty()) {
-        if (packed.burst.pc != word(wire, 4) || packed.burst.pd != pd)
+        if (packed.burst.pc != word(wire, 4) || packed.burst.pd != word(wire, 6))
             return {"IEC preamble disagrees with payload"};
         if (!std::ranges::equal(wire, packed.burst.bytes)) return {"IEC payload or padding mismatch"};
     }
@@ -250,8 +253,10 @@ inline Iec61937Result unpack_frame(Bytes wire, bool dts, std::vector<std::uint8_
             continue;
         }
 
+        const auto payload = frame_bytes(pc, pd, period);
+        if (!payload) return fail("invalid IEC length");
         if (!read_to(period)) return fail("truncated IEC period");
-        const auto packed = unpack_frame(wire, format == Format::dts_core, au);
+        const auto packed = unpack_frame(wire, payload, format == Format::dts_core, au);
         if (!packed.error.empty()) return fail(packed.error);
         const auto& burst = packed.burst;
         if (!out.periods) {

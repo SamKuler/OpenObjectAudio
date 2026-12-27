@@ -172,7 +172,7 @@ struct ooa_transport_receiver {
             blocks = 0;
         }
 
-        std::string_view decode(ooa::iec::Bytes period, bool search) {
+        std::string_view decode(ooa::iec::Bytes period, unsigned payload, bool search) {
             using namespace ooa::iec;
             const auto previous = info.period.carrier_rate_hz;
             auto& desc = info.period;
@@ -189,7 +189,7 @@ struct ooa_transport_receiver {
                 units = static_cast<unsigned>(current.access_units);
                 pending = mat->pending_bytes();
             } else {
-                const auto packed = unpack_frame(period, false, audio);
+                const auto packed = unpack_frame(period, payload, false, audio);
                 if (!packed.error.empty()) return packed.error;
                 if (blocks && blocks != packed.blocks_per_syncframe) return "E-AC-3 block count changed";
                 blocks = packed.blocks_per_syncframe;
@@ -442,11 +442,13 @@ ooa_transport_status ooa_transport_receiver::read_period(ooa::iec::Bytes& input,
             } else if (stream.type == OOA_TRANSPORT_IEC_TRUEHD &&
                        (pc != 22 || pd != ooa::detail::mat::period - ooa::detail::iec61937_overhead)) {
                 failure = "invalid MAT preamble";
+            } else if (const auto payload = ooa::iec::frame_bytes(pc, pd, stream.period_bytes()); !payload) {
+                failure = "invalid IEC length";
             } else if (!fill(input, stream.period_bytes())) {
                 if (!ending) return OOA_TRANSPORT_NEED_INPUT;
                 failure = "truncated IEC period";
             } else {
-                failure = stream.decode(candidate().first(stream.period_bytes()), sync != nullptr);
+                failure = stream.decode(candidate().first(stream.period_bytes()), payload, sync != nullptr);
             }
         }
 

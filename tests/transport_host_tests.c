@@ -165,6 +165,13 @@ static void received_ac3(const ooa_transport_burst* b, const uint8_t* au, uint32
     ooa_transport_receiver* input = NULL;
     ooa_transport_received_period period;
     CHECK(api.create_period_receiver(b->pc & 31, &input) == OOA_TRANSPORT_OK);
+    uint8_t header[8];
+    memcpy(header, b->bytes, sizeof(header));
+    header[6] = 0xf8;
+    header[7] = 0xff;
+    CHECK(api.receive_period(input, header, sizeof(header), &period) == OOA_TRANSPORT_REJECTED);
+    CHECK(period.consumed_bytes == sizeof(header) && !period.byte_offset);
+    CHECK(api.reset_receiver(input) == OOA_TRANSPORT_OK);
     CHECK(api.receive_period(input, b->bytes, 3, &period) == OOA_TRANSPORT_NEED_INPUT);
     CHECK(period.consumed_bytes == 3 && period.bytes == NULL);
     CHECK(api.receive_period_sync(input, b->bytes, 5, &period) == OOA_TRANSPORT_INVALID_STATE);
