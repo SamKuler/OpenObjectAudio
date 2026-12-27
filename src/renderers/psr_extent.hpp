@@ -236,8 +236,8 @@ struct CapGrid {
 #endif
         // Align the closure for arm64's paired load of the captured x and y.
         // A load straddling a page repeats in the scalar bearing loop.
-        alignas(16) const auto grid = [=, this](Ray<T> u, Ray<T> v, T fraction, RayHint* cursor,
-                                               [[maybe_unused]] bool restart) {
+        alignas(16) const auto grid = [=, this, weight = weight, p = p](
+            Ray<T> u, Ray<T> v, T fraction, RayHint* cursor, [[maybe_unused]] bool restart) {
             if constexpr (std::is_same_v<T, double>) {
                 if (fraction == 0) return cursor;
             }
@@ -251,6 +251,11 @@ struct CapGrid {
             struct alignas(alignment) Slot { Ray<T> ray; };
             alignas(16) std::array<Slot, n * rows> rays;
 #endif
+            constexpr bool local_weight = requires { visit.local(); };
+            decltype(auto) emit = [&]() -> decltype(auto) {
+                if constexpr (local_weight) return visit.local();
+                else return (visit);
+            }();
             for (unsigned i = 0; i < count; ++i) {
                 const auto& ring = rings[i];
                 const T share = weight * fraction * ring.share / bearings.size();
@@ -283,12 +288,19 @@ struct CapGrid {
                     if (restart)
                         std::transform(rays.begin(), rays.end(), cursor,
                                        [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
-                    for (const auto& slot : rays) OOA_PSR_INLINE_CALL visit(slot.ray, share, cursor++);
+                    // Keep the running weight in a register for this ring
+                    // only, freeing it during the next candidate search.
+                    if constexpr (local_weight) emit.sum.total = visit.sum.total;
+                    for (const auto& slot : rays) OOA_PSR_INLINE_CALL emit(slot.ray, share, cursor++);
+                    if constexpr (local_weight) visit.sum.total = emit.sum.total;
                     continue;
                 }
 #endif
                 for (const auto offset : ring.offsets)
-                    OOA_PSR_INLINE_CALL visit(make_ray(offset), share, cursor ? cursor++ : nullptr);
+                    OOA_PSR_INLINE_CALL emit(make_ray(offset), share, cursor ? cursor++ : nullptr);
+            }
+            if constexpr (local_weight) {
+                if (!restart) visit.sum.total = emit.sum.total;
             }
 #ifdef OOA_PSR_PAIRED
             if constexpr (adjacent) {
@@ -627,17 +639,31 @@ struct PowerSum {
 using Accumulator = PowerSum<double>;
 
 #ifdef OOA_PSR_QUAD
+// Share the speaker planes and carry only the running weight through
+// the column. Both traversal orders start from the preceding total.
+using ColumnPower = PowerSum<double, std::array<double, 12>&>;
+
+template<class Layout, class Sum = Accumulator&>
+struct SingleRays {
+    Sum sum;
+    Layout layout;
+
+    auto local() const noexcept {
+        return SingleRays<Layout, ColumnPower>{{sum.power, sum.total}, layout};
+    }
+
+    OOA_PSR_INLINE void operator()(Vector p, double w, RayHint* cursor) noexcept {
+        sum.add(layout, p, w, cursor);
+    }
+};
+
 template<PsrLayout Layout, class Sum = Accumulator>
 struct AdjacentRays {
     Sum& sum;
 
-    // Indexed plane writes can force a load and store of the running
-    // weight on every ray. Only the weights need a column-local sum.
-    // Start from the preceding column to keep each addition in order.
     OOA_PSR_INLINE void column(auto consume) const noexcept {
-        using Column = PowerSum<double, std::array<double, 12>&>;
-        Column local{sum.power, sum.total};
-        OOA_PSR_INLINE_CALL consume(AdjacentRays<Layout, Column>{local});
+        ColumnPower local{sum.power, sum.total};
+        OOA_PSR_INLINE_CALL consume(AdjacentRays<Layout, ColumnPower>{local});
         sum.total = local.total;
     }
 
@@ -1127,15 +1153,17 @@ inline auto angular_power(std::optional<PsrLayout> layout, double az, double el,
         // Keep dense dispatch on targets where contraction changes rounding.
         const auto sweep = [&](auto target) {
             sweep_grid(target, az, el, spread, aperture, full, hint, saved != nullptr, sum, half,
-                       [target](auto& dest) {
+                       [=](auto& dest) {
 #ifdef OOA_PSR_QUAD
                            using Tag = decltype(target);
                            if constexpr (std::is_same_v<Tag, std::integral_constant<PsrLayout, PsrLayout::surround_7_1_4>> ||
                                          std::is_same_v<Tag, std::integral_constant<PsrLayout, PsrLayout::surround_7_1>>)
                                return AdjacentRays<Tag::value>{dest};
                            else
-#endif
+                               return SingleRays<Tag>{dest, target};
+#else
                            return [&dest, target](Vector p, double w, RayHint* cursor) { dest.add(target, p, w, cursor); };
+#endif
                        });
         };
         using enum PsrLayout;

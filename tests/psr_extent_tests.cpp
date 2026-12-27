@@ -468,8 +468,8 @@ void cap_candidate_boundaries() {
     }
 }
 
-template<PsrLayout layout>
-void cap_column_weights() {
+template<class Tag>
+void cap_column_weights(Tag layout) {
     using namespace ooa::detail::psr;
     // A partial outer ring has a different per-ray weight. Both grids
     // must extend the incoming total in bearing order, including on reuse.
@@ -478,9 +478,16 @@ void cap_column_weights() {
     Accumulator actual;
     actual.add(layout, direction(-65., 40.), .375);
     auto reference = actual;
+    const auto visit = [&] {
+        if constexpr (std::is_same_v<Tag, std::nullopt_t> ||
+                      std::is_same_v<Tag, std::integral_constant<PsrLayout, PsrLayout::surround_5_1_4>>)
+            return SingleRays<Tag>{actual, layout};
+        else
+            return AdjacentRays<Tag::value>{actual};
+    }();
     for (double az : {17., 17.5}) {
         const bool restart = az == 17.;
-        grid.samples(az, .125, {hints.data(), restart, restart}, AdjacentRays<layout>{actual}, layout);
+        grid.samples(az, .125, {hints.data(), restart, restart}, visit, layout);
         grid.samples(az, .125, {}, [&](Vector p, double w, RayHint*) { reference.add(layout, p, w); }, layout);
         if (actual.total != reference.total || actual.power != reference.power)
             throw std::runtime_error("cap column changed the ordered weight or channel power");
@@ -806,8 +813,10 @@ int main() {
 #ifdef OOA_PSR_QUAD
         cap_candidate_interiors();
         cap_candidate_boundaries();
-        cap_column_weights<PsrLayout::surround_7_1>();
-        cap_column_weights<PsrLayout::surround_7_1_4>();
+        cap_column_weights(std::nullopt);
+        cap_column_weights(std::integral_constant<PsrLayout, PsrLayout::surround_5_1_4>{});
+        cap_column_weights(std::integral_constant<PsrLayout, PsrLayout::surround_7_1>{});
+        cap_column_weights(std::integral_constant<PsrLayout, PsrLayout::surround_7_1_4>{});
         adjacent_faces<PsrLayout::surround_7_1>();
         adjacent_faces<PsrLayout::surround_7_1_4>();
 #endif
