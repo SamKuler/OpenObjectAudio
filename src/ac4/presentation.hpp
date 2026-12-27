@@ -33,6 +33,35 @@ constexpr std::optional<unsigned> presentation_channel_mode(const Ac4Audio& a, c
     return {};
 }
 
+// Part 2 Table 55 and pseudocode 26. Count input tracks separately
+// from the A-JOC rows. A direct or adaptive element removes the virtual
+// 5.X core of a static A-JOC group from the presentation.
+struct ObjectPresentation {
+    unsigned downmix{}, direct{}, lfe{};
+    std::uint64_t rows{};
+    bool fixed{true}, channel_group{};
+
+    void add(const Ac4Audio& a) noexcept {
+        if (a.channel_mode) {
+            channel_group = true;
+            return;
+        }
+        lfe += a.lfe;
+        fixed &= a.ajoc_static_downmix;
+        if (a.ajoc) {
+            downmix += a.ajoc_downmix_count - a.lfe;
+            rows += a.object_count - a.lfe;
+        } else {
+            direct += a.object_count - a.lfe;
+        }
+    }
+
+    std::optional<unsigned> core_mode() const noexcept {
+        if (!fixed) return {};
+        return lfe ? 4u : 3u;
+    }
+};
+
 struct PresentationSelection {
     unsigned index{}; // Zero-based index in this frame's TOC.
     std::string_view error{};

@@ -3203,7 +3203,23 @@ int main(int argc, char** argv) {
     multichannel(config);
     seven_channels(config);
     direct_objects(config);
-    config.required_flags = OOA_AC4_ASF_MULTICHANNEL | 1u;
+#if OOA_ABI_MINOR >= 132
+    if (api.abi_minor >= 132) {
+        ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_MAIN};
+        CHECK(api.query_capability(&query, &info) == OOA_OK);
+        const int main_supported = info.supported;
+        query.feature = OOA_CAP_AC4_AJOC_WET;
+        CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == main_supported);
+        config.required_flags = OOA_AC4_AJOC_MAIN;
+        create(config, OOA_INVALID_ARGUMENT);
+        config.required_flags |= OOA_AC4_AJOC_BIND_SLOTS;
+        ooa_ac4_reader* main_reader = create(config, main_supported ? OOA_OK : OOA_UNSUPPORTED);
+        if (main_reader) api.ac4_destroy(main_reader);
+        config.required_flags |= OOA_AC4_AJOC_WET;
+        create(config, OOA_INVALID_ARGUMENT);
+    }
+#endif
+    config.required_flags = OOA_AC4_ASF_MULTICHANNEL | UINT32_C(0x80000000);
     create(config, OOA_UNSUPPORTED);
     config.required_flags = 0;
     config.input_mode = 2;

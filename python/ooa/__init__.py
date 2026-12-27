@@ -57,7 +57,7 @@ FEATURES = ["decode", "joc", "scene_render", "oamd_render", "isf", "realtime", "
             "ac4_oamd_width", "mpegh_fd_hoa_codebook", "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction",
             "dts_uhd_sync", "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments",
             "mpegh_fd_fdp", "mpegh_fd_bed_downmix", "ac4_ajoc_slots", "ac4_direct_slots",
-            "ac4_distributed_beds", "ac4_ajoc_substreams"]
+            "ac4_distributed_beds", "ac4_ajoc_substreams", "ac4_ajoc_main"]
 FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaural": 5,
                  "oamd_binaural": 6, "oamd_prepare": 6,
                  "truehd_decode": 7, "truehd_render": 7, "truehd_isf": 7, "truehd_binaural": 7,
@@ -80,7 +80,7 @@ FEATURE_MINOR = {"iamf_decode": 3, "oar_render": 3, "adm_read": 4, "scene_binaur
                  "ac4_oamd_anchors": 91, "mpegh_fd_hoa_spatial_prediction": 91, "dts_uhd_sync": 99,
                  "ac4_direct_lfe": 102, "ac4_direct_substreams": 103, "truehd_segments": 104,
                  "mpegh_fd_fdp": 105, "mpegh_fd_bed_downmix": 108, "ac4_ajoc_slots": 109, "ac4_direct_slots": 109,
-                 "ac4_distributed_beds": 112, "ac4_ajoc_substreams": 131}
+                 "ac4_distributed_beds": 112, "ac4_ajoc_substreams": 131, "ac4_ajoc_main": 132}
 OAMD_RENDER = FEATURES.index("oamd_render")
 TRUEHD_RENDER = FEATURES.index("truehd_render")
 # Selectable native OAMD rendering algorithms (ID 0 is historical and never supported).

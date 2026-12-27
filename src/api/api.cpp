@@ -160,6 +160,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_DIRECT_QMF:
     case OOA_CAP_AC4_AJOC_GROUP_TIMING:
     case OOA_CAP_AC4_AJOC_SUBSTREAMS:
+    case OOA_CAP_AC4_AJOC_MAIN:
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     case OOA_CAP_MPEGH_FD:
@@ -267,7 +268,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_AJOC_SUBSTREAMS)
+        if (q.feature > OOA_CAP_AC4_AJOC_MAIN)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

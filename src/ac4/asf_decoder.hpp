@@ -12,6 +12,7 @@
 #include <ooa/ac4_probe.hpp>
 #include <ooa/oamd.hpp>
 
+#include <deque>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -55,7 +56,12 @@ public:
     // With bind_slots, preserve the distribution flag for hosts using
     // one speaker per logical role (TS 103 448 §5.2.5, Table 6).
     void set_allow_distributed_beds(bool enabled) noexcept { allow_distributed_beds_ = enabled; }
-    [[nodiscard]] bool assembling() const noexcept { return fragments_.has_value(); }
+    [[nodiscard]] bool assembling() const noexcept {
+#ifdef OOA_HAVE_AC4_AJOC
+        if (!main_groups_.empty()) return main_groups_.front().fragments_.has_value();
+#endif
+        return fragments_.has_value();
+    }
     [[nodiscard]] unsigned rate_fraction() const noexcept { return fraction_; }
     [[nodiscard]] unsigned transmission_index() const noexcept { return transmission_index_; }
     void set_bind_zones(bool enabled) noexcept {
@@ -112,6 +118,9 @@ public:
     static constexpr unsigned object_lfe_first = UINT32_MAX - 1;
     static constexpr unsigned object_dual_lfe_first = UINT32_MAX - 2;
 #ifdef OOA_HAVE_AC4_AJOC
+    // Part 2 Tables 53–55. Main programme in presentation order, with
+    // group gains applied to the aligned signals before OAMD rendering.
+    [[nodiscard]] Result decode_ajoc_main(const Input& input);
     // Core binds the first OAMD portion. More than three full-band
     // signals require the caller to select the matrix input order (Qin).
     // bind_slots adds the static prefix and identifies all signals, LFE first.
@@ -202,6 +211,13 @@ private:
     OamdState oamd_;
     std::optional<Resampler> resampler_;
 #ifdef OOA_HAVE_AC4_AJOC
+    // In a main programme, each group owns its assemblers and predictors.
+    // Only the first group reads the presentation and its gain list.
+    enum class Coding { direct, adaptive, fixed };
+    std::vector<AsfDecoder> main_groups_;
+    std::vector<Coding> main_coding_;
+    std::deque<std::vector<double>> main_gains_;
+    std::vector<float> join_main(std::span<const std::vector<float>> groups);
     OamdState downmix_oamd_;
     struct AjocLane {
         OamdState downmix, upmix;

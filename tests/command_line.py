@@ -117,6 +117,9 @@ class CommandLine(unittest.TestCase):
         self.assertIs(caps["features"]["ac4_ajoc_substreams"],
                       caps["abi_minor"] >= 131 and caps["features"]["ac4_ajoc_group_timing"])
         self.assertEqual("ac4_ajoc_substreams" in caps["unrecognized_features"], caps["abi_minor"] < 131)
+        self.assertIs(caps["features"]["ac4_ajoc_main"],
+                      caps["abi_minor"] >= 132 and caps["features"]["ac4_ajoc_substreams"])
+        self.assertEqual("ac4_ajoc_main" in caps["unrecognized_features"], caps["abi_minor"] < 132)
         for feature in ("ac4_ajoc_slots", "ac4_direct_slots"):
             self.assertEqual(feature in caps["unrecognized_features"], caps["abi_minor"] < 109)
         self.assertEqual(caps["ac4_direct_object_substreams"],

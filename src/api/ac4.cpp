@@ -119,7 +119,7 @@ constexpr uint32_t spatial_options = OOA_AC4_ALLOW_DISTRIBUTED_BEDS | OOA_AC4_WI
                                      OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS | OOA_AC4_OAMD_LAYOUT_TRIM |
                                      OOA_AC4_OAMD_SCREEN_TRIM;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
-constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE;
+constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE | OOA_AC4_AJOC_MAIN;
 constexpr uint32_t ajoc_options = OOA_AC4_AJOC_RATES | OOA_AC4_AJOC_QIN_ORDER | OOA_AC4_AJOC_BIND_SLOTS;
 constexpr uint32_t ajoc_flags = OOA_AC4_AJOC_CORE | ajoc_objects;
 
@@ -256,6 +256,7 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const ac4::AsfDecoder::Inpu
     const auto flags = r.config.required_flags;
     if (flags & OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(input);
 #ifdef OOA_HAVE_AC4_AJOC
+    if (flags & OOA_AC4_AJOC_MAIN) return r.decoder.decode_ajoc_main(input);
     if (flags & OOA_AC4_AJOC_ADAPTIVE_CORE)
         return r.decoder.decode_ajoc_adaptive_core(input, (flags & OOA_AC4_AJOC_QIN_ORDER) != 0,
                                                    (flags & OOA_AC4_AJOC_BIND_SLOTS) != 0);
@@ -553,6 +554,7 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_RATES) && !(flags & ajoc_full)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_QIN_ORDER) && !(flags & OOA_AC4_AJOC_ADAPTIVE_CORE)) return OOA_INVALID_ARGUMENT;
+    if ((flags & OOA_AC4_AJOC_MAIN) && !(flags & OOA_AC4_AJOC_BIND_SLOTS)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_AJOC_BIND_SLOTS) && !(flags & ajoc_objects)) return OOA_INVALID_ARGUMENT;
     if ((flags & (OOA_AC4_ALLOW_DISTRIBUTED_BEDS | OOA_AC4_WIDE_OBJECTS)) && !(flags & slot_options))
         return OOA_INVALID_ARGUMENT;

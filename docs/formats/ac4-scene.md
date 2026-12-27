@@ -15,6 +15,9 @@
 | A-JOC 干湿声重构、内嵌 OAMD 和可选 LFE | 1.66 | `ac4_ajoc_wet` | `library.ac4_reader(ajoc="wet")` |
 | [自适应 A-JOC](ac4-ajoc.md#自适应下混) 重构对象 | 1.72 | `ac4_ajoc_adaptive` | `library.ac4_reader(ajoc="adaptive")` |
 | [自适应 Core](ac4-ajoc.md#自适应-core) 下混对象 | 1.73 | `ac4_ajoc_adaptive_core` | `library.ac4_reader(ajoc="adaptive_core", qin_order=True)` |
+| [多组主节目](ac4-ajoc.md#多组主节目) | 1.132 | `ac4_ajoc_main` | `library.ac4_reader(ajoc="main", bind_slots=True)` |
+
+多组主节目的 PCM 已含各组 `sg_gain`。渲染器逐信号应用活动状态、对象增益与空间属性，再按目标扬声器相加。
 
 ABI 1.131 的 `ac4_ajoc_substreams` 支持[同组多条 A-JOC 子流](ac4-ajoc.md#多条-a-joc-子流)的对象输出。各条子流可沿用组时序或分别给出更新时间。渲染器按输出信号编号延续各自的增益和位置过渡，独立 LFE 固定在第 0 路。
 

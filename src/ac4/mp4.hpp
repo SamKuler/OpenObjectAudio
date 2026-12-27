@@ -30,9 +30,9 @@ struct Mp4Config {
     struct Presentation {
         unsigned index{}, version{}, config{}, md_compat{};
         std::vector<Group> groups; // In presentation order (E.10.1).
-        std::optional<unsigned> id, channel_mode;
+        std::optional<unsigned> id, channel_mode, core_mode;
         unsigned factor{}, fraction{1}, channel_groups{};
-        bool enabled{true}, valid_id{true};
+        bool enabled{true}, valid_id{true}, core_differs{}, multi_pid{};
     };
     unsigned dsi_version{}, bitstream_version{}, sample_rate{}, frame_rate_index{}, presentations{};
     // Known DSI v1 records sorted by effective ID. index retains the

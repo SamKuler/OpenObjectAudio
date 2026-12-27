@@ -38,6 +38,8 @@ ooa streams decode ac4-objects movie.mp4 signals.f32le --coded-stream 1 --assign
 
 [解码路径](../../src/ac4/mp4.cpp)依据 [Part 2 附录 E.6.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=226) 先在 DSI v1 中选择，再按有效 ID 逐帧匹配 TOC。9 位扩展 ID 覆盖 5 位短 ID。匿名项要求两边都只有一个匿名呈现。省略选择参数时仍检查非空的 DSI v1，空 DSI 目录沿用单呈现 TOC。单组解码检查兼容级别、时钟、音频子流数、声道或对象编码，以及 A-JOC 模式与全频上下混数量。位置重排不影响按 ID 跟踪。
 
+[`ac4-ajoc-main`](ac4-ajoc.md#多组主节目) 按呈现引用顺序逐组核对编码和信号类别。配置 5 同时匹配每组的内容分类。[附录 E.10.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=233)要求 `b_multi_pid` 与 TOC 一致。含 A-JOC 的对象呈现须置 `b_presentation_core_differs`。全部为静态下混时，核心布局按表 E.14 取 5.0 或 5.1。含直接对象或自适应下混时，核心仍按对象编码声明。单组和多组共用上述校验。
+
 [`ac4-mix`](ac4.md#主节目与解说混合) 按[附录 E.10–11](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=230) 将 DSI v1 两组描述与 TOC 中呈现引用的组逐项匹配。校验呈现时钟、组数、每组的子流数、编码类型、采样率倍数、声道掩码及呈现总布局。`presentation_config=5` 另核对决定主辅角色的 `content_classifier`。立体声主节目与单声道解说的呈现模式为立体声。5.1 主节目与带后环绕的 7.0 解说合为 7.1，要求 `dsi_presentation_ch_mode=6`。全频组掩码 `0x0f` 同时适用于该 7.0 和 7.1，读取器用呈现模式区分 LFE。
 
 高帧率主辅混音中，一个 MP4 样本对应一个传输 AU。两组共用一个分片数，按每 2 或 4 个样本组装一个编码帧。切换按传输 AU 定位，电影编辑从混音后的 PCM 取样。[混音回归](../../tests/ac4_associated_mix.py)在普通 MP4 和非零 `tfdt` 的分片 MP4 上核对四片输入的末帧剪辑，取出切换点前后各 10 个采样点，并检查 DSI 与 TOC 的分片数冲突。
@@ -46,7 +48,7 @@ ooa streams decode ac4-objects movie.mp4 signals.f32le --coded-stream 1 --assign
 
 ### 直接对象的子流声明
 
-直接对象绑定范围为单个本地组，组内可有多条音频子流。DSI v1 的[表 E.15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=238)按组内声明次序描述各条子流。直接编码要求 `b_ajoc=0`，动态标志与 TOC 的 `b_dynamic_objects` 相符。动态子流的床和 ISF 标志都须为 0。启用 [`--assignment declared`](ac4.md#直接编码的床与-isf) 或 [`--assignment distributed`](ac4-oamd.md#分布床) 时，解码器还逐项核对静态子流的类别，续接子流与起始子流使用相同的类别标志。
+直接对象按本地组绑定，组内可有多条音频子流。DSI v1 的[表 E.15](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=238)按组内声明次序描述各条子流。直接编码要求 `b_ajoc=0`，动态标志与 TOC 的 `b_dynamic_objects` 相符。动态子流的床和 ISF 标志都须为 0。启用 [`--assignment declared`](ac4.md#直接编码的床与-isf) 或 [`--assignment distributed`](ac4-oamd.md#分布床) 时，解码器还逐项核对静态子流的类别，续接子流与起始子流使用相同的类别标志。
 
 | TOC 中的子流 | `b_substream_contains_bed_objects` | `b_substream_contains_dynamic_objects` | `b_substream_contains_ISF_objects` |
 | --- | ---: | ---: | ---: |

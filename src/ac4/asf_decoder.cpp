@@ -3,15 +3,18 @@
 #include "asf.hpp"
 #include "direct_slots.hpp"
 #include "pcm.hpp"
+#include "presentation.hpp"
 #include "../oamd_slots.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <tuple>
 #include <utility>
 
 namespace ooa::ac4 {
 namespace {
 using namespace std::string_view_literals;
+constexpr unsigned object_tracks[]{0, 6, 8, 10}; // Part 2 Table 55.
 
 // In Part 2 a channel bed, direct objects and A-JOC use the same
 // presentation directory, fragmentation and pair of independence flags.
@@ -136,14 +139,19 @@ AsfDecoder::Result check_independence(const AsfDecoder::Input& input) {
         // A decoder may handle just one of the presentation's groups.
         // The global flag covers the presentation and every local group.
         if (program.version && !program.independent) return {};
-        std::size_t accounted = program.presentation_substream.has_value();
+        // Several groups may reference the same OAMD substream (§6.3.3.2.1).
+        std::vector<bool> accounted(input.info.substreams.size());
+        if (program.presentation_substream) accounted[*program.presentation_substream] = true;
         for (const auto index : program.groups) {
             const auto& g = input.info.groups[index];
             if (g.oamd_substream && !g.oamd_independent) return {};
-            if (std::ranges::any_of(g.audio, [](const auto& a) { return !a.independent_mask; })) return {};
-            accounted += g.audio.size() + g.oamd_substream.has_value();
+            if (g.oamd_substream) accounted[*g.oamd_substream] = true;
+            for (const auto& a : g.audio) {
+                if (!a.independent_mask) return {};
+                if (a.substream_index) accounted[*a.substream_index] = true;
+            }
         }
-        if (!program.version || input.info.substreams.size() == accounted)
+        if (!program.version || std::ranges::find(accounted, false) == accounted.end())
             return {"conflicting AC-4 I-frame flags"};
     }
     return {};
@@ -283,6 +291,165 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_core(const Input& input) {
 }
 
 #ifdef OOA_HAVE_AC4_AJOC
+// Part 2 §§6.3.2.2.2–3. The order of the presentation's references
+// determines both sg_gain and output order, independently of group IDs.
+AsfDecoder::Result AsfDecoder::decode_ajoc_main(const Input& input) {
+    const auto& p = input.program();
+    if (p.version != 1 || (p.config != 0 && p.config != 5) || p.multi_pid)
+        return {"unsupported AC-4 main object presentation configuration"};
+    const auto limit = allow_wide_objects_ && p.md_compat == 7 ? max_wide_fullband_objects : max_fullband_objects;
+    // Every supported group delivers at least one full-band signal.
+    if (p.groups.size() > limit) return {"unsupported AC-4 main object group count"};
+    std::vector<Coding> coding;
+    std::vector<bool> seen(input.info.substreams.size());
+    bool main = p.config == 0;
+    ObjectPresentation signals;
+    for (const auto index : p.groups) {
+        const auto& group = input.info.groups[index];
+        if (p.config == 5) {
+            const auto role = group.content_classifier;
+            if (!role || role == 2 || role == 3 || role == 5)
+                return {"unsupported AC-4 main object group role"};
+            if (role != 4) main = true;
+        }
+        const auto& first = group.audio.front();
+        coding.push_back(!first.ajoc ? Coding::direct : first.ajoc_static_downmix ? Coding::fixed : Coding::adaptive);
+        for (const auto& a : group.audio) {
+            if (a.channel_mode || !a.substream_index || a.hsf_substream)
+                return {"unsupported AC-4 main group (requires local object substreams)"};
+            if (seen[*a.substream_index]) return {"unsupported repeated AC-4 main audio substream"};
+            seen[*a.substream_index] = true;
+            signals.add(a);
+        }
+    }
+    if (!main || !signals.rows) return {"unsupported AC-4 main presentation without main content or A-JOC"};
+    if (signals.lfe > 1) return {"unsupported AC-4 main presentation with several LFE signals"};
+    // Table 55 counts direct signals against tracks, not reconstructed
+    // A-JOC rows. Bound both the analysis work and the final host stride.
+    const auto level = *p.md_compat;
+    if (level < std::size(object_tracks) &&
+        (signals.downmix + signals.direct > object_tracks[level] || signals.rows > (level == 3 ? 17u : 15u)))
+        return {"AC-4 main object presentation exceeds md_compat level"};
+    if (signals.downmix > 16 || signals.rows + signals.direct > limit)
+        return {"unsupported AC-4 main object presentation width"};
+
+    if (main_groups_.empty()) {
+        main_coding_ = std::move(coding);
+        main_groups_ = std::vector<AsfDecoder>(p.groups.size());
+        // Pseudocodes 25–26. Any direct or adaptive group suppresses
+        // pres_ch_mode_core, including for a static 5.1 first group.
+        for (unsigned i = 0; i < main_groups_.size(); ++i) {
+            auto& decoder = main_groups_[i];
+            decoder.group_ = i;
+            decoder.shape_ = Ac4Audio{.lfe = signals.lfe != 0, .ajoc_static_downmix = signals.fixed};
+            decoder.allow_hfr_ = allow_hfr_;
+            decoder.allow_direct_lfe_ = true;
+            decoder.allow_wide_objects_ = allow_wide_objects_;
+            decoder.allow_distributed_beds_ = allow_distributed_beds_;
+            decoder.oamd_ = oamd_;
+            decoder.downmix_oamd_ = downmix_oamd_;
+        }
+    } else if (main_coding_ != coding) {
+        return {"unsupported AC-4 main object group coding change"};
+    }
+
+    Result result;
+    std::vector<std::vector<float>> pcm;
+    unsigned bed{}, dynamic{};
+    std::optional<unsigned> lfe;
+    std::optional<bool> distribution;
+    for (unsigned i = 0; i < main_groups_.size(); ++i) {
+        auto& decoder = main_groups_[i];
+        auto group = main_coding_[i] == Coding::direct
+            ? decoder.decode_objects(input, true, true, true)
+            : decoder.decode_ajoc_objects(input, true, main_coding_[i] == Coding::adaptive, true);
+        if (!group.error.empty()) return group;
+        if (decoder.assembling()) continue;
+        if (!i) {
+            if (group.input.associated) return {"unsupported AC-4 associated audio in main object presentation"};
+            result.input = std::move(group.input);
+        } else {
+            result.input.dialogue |= group.input.dialogue;
+            result.input.emdf_payloads += group.input.emdf_payloads;
+        }
+        result.decorrelators = std::max(result.decorrelators, group.decorrelators);
+        pcm.push_back(std::move(group.pcm));
+        const auto base = static_cast<unsigned>(result.slots.size());
+        if (decoder.channel_mode() == object_lfe_first) lfe = base;
+        for (auto& update : group.updates) {
+            update.signal_index += base;
+            result.updates.push_back(update);
+        }
+        // A named direct bed LFE keeps its bed instance. Dedicated LFE
+        // signals have no bed declaration and consume no instance number.
+        const auto& audio = input.info.groups[p.groups[i]].audio;
+        const bool bed_lfe = std::ranges::any_of(audio, [](const auto& a) {
+            return a.lfe && a.direct_assignment.is_bed();
+        });
+        unsigned next = bed;
+        for (auto& slot : group.slots) {
+            if (auto* point = std::get_if<OamdDynamicSlot>(&slot)) point->ordinal = dynamic++;
+            if (auto* speaker = std::get_if<OamdBedSlot>(&slot); speaker &&
+                (speaker->speaker != OamdSpeaker::lfe || bed_lfe)) {
+                speaker->instance += bed;
+                next = std::max(next, speaker->instance + 1);
+            }
+            result.slots.push_back(slot);
+        }
+        // The current host block has one distribution flag.
+        if (next != bed) {
+            if (distribution && *distribution != group.distribute_bed_channels)
+                return {.error = "unsupported differing AC-4 bed distribution across groups", .oamd_error = true};
+            distribution = group.distribute_bed_channels;
+            bed = next;
+        }
+    }
+    if (assembling()) return {};
+    const auto& first = main_groups_.front();
+    rate_ = first.rate_;
+    index_ = first.index_;
+    transmission_index_ = first.transmission_index_;
+    fraction_ = first.fraction_;
+    lookahead_ = first.lookahead_;
+    objects_ = channels_ = static_cast<unsigned>(result.slots.size());
+    mode_ = lfe ? object_lfe_first : UINT32_MAX;
+    lfe_ = lfe;
+    if (lfe) {
+        std::rotate(result.slots.begin(), result.slots.begin() + *lfe, result.slots.begin() + *lfe + 1);
+        for (auto& u : result.updates) u.signal_index = lfe_first(u.signal_index, lfe, {});
+    }
+    std::sort(result.updates.begin(), result.updates.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.sample_offset, a.signal_index) < std::tie(b.sample_offset, b.signal_index);
+    });
+    result.distribute_bed_channels = distribution.value_or(false);
+    main_gains_.push_back(result.input.group_gains_db);
+    result.pcm = join_main(pcm);
+    return result;
+}
+
+// §4.8.4. A group gain scales its whole output interval. Each group
+// uses the same QMF lookahead, splice boundaries and output clock.
+std::vector<float> AsfDecoder::join_main(std::span<const std::vector<float>> groups) {
+    if (groups.front().empty()) return {};
+    const auto samples = groups.front().size() / main_groups_.front().channels();
+    std::vector<float> output(samples * channels_);
+    unsigned base{};
+    for (unsigned i = 0; i < groups.size(); ++i) {
+        const auto width = main_groups_[i].channels();
+        const auto gain = std::pow(10., main_gains_.front()[i] / 20.);
+        if (gain) {
+            for (unsigned ch = 0; ch < width; ++ch) {
+                const auto target = lfe_first(base + ch, lfe_, {});
+                for (std::size_t n = 0; n < samples; ++n)
+                    output[n * channels_ + target] = static_cast<float>(groups[i][n * width + ch] * gain);
+            }
+        }
+        base += width;
+    }
+    main_gains_.pop_front();
+    return output;
+}
+
 AsfDecoder::Result AsfDecoder::decode_ajoc_adaptive_core(const Input& input, bool qin_order, bool bind_slots) {
     return decode_part2(input, Output::ajoc_core, true, qin_order, bind_slots);
 }
@@ -298,14 +465,13 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     const auto& info = input.info;
     const auto& program = input.program();
     const bool direct = output == Output::signals || output == Output::signals_qmf || binds_direct(output);
-    if (group_) return {"unsupported AC-4 object output for a selected substream group"};
     const bool full = reconstructs(output);
     const bool binds_ajoc = adaptive || full;
-    if (auto result = check_grouped(input, allow_hfr_, direct || binds_ajoc); !result.error.empty()) return result;
-    const auto& group = info.groups[program.groups.front()];
+    if (auto result = check_grouped(input, allow_hfr_, direct || binds_ajoc, group_); !result.error.empty()) return result;
+    const auto& group = info.groups[program.groups[group_.value_or(0)]];
     if (auto result = check_lanes(input, group, bind_slots, allow_direct_dual_lfe_, !direct); !result.error.empty())
         return result;
-    substream_groups_ = 1;
+    substream_groups_ = substream_groups(program);
     const auto& audio = group.audio.front();
     if (direct && group.audio.size() == 1 && (audio.ajoc || audio.channel_mode || (!audio.dynamic_objects && !bind_slots)))
         return {"unsupported AC-4 object coding (requires direct dynamic objects)"};
@@ -315,12 +481,11 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     // Part 2 table 55 excludes the separately coded LFE from both limits.
     if (program.md_compat == 0 || (program.md_compat >= 4 && program.md_compat < 7))
         return {"invalid AC-4 object presentation compatibility level"};
-    constexpr unsigned tracks[]{0, 6, 8, 10};
     const auto limit = allow_wide_objects_ && bind_slots ? max_wide_fullband_objects : max_fullband_objects;
     if (direct) {
         const auto fullband = total_objects(group) - lfe.metadata.has_value() - lfe.second.has_value();
         if (!fullband) return {"unsupported AC-4 direct object group without full-band objects"};
-        if (program.md_compat != 7 && fullband > tracks[*program.md_compat])
+        if (program.md_compat != 7 && fullband > object_tracks[*program.md_compat])
             return {"AC-4 object substreams exceed md_compat level"};
         // Level 7 has no syntax limit. Bound the output profile before
         // retaining fragments or allocating per-signal transform banks.
@@ -328,9 +493,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     } else {
         // Table 55 applies to the entire presentation, not each element.
         // Upmix counts are extensible even when Core skips the matrix.
-        std::uint64_t objects{};
-        unsigned inputs{};
-        bool has_lfe{};
+        ObjectPresentation signals;
         for (const auto& a : group.audio) {
             if (adaptive) {
                 if (!a.ajoc || a.ajoc_static_downmix)
@@ -347,19 +510,16 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
             if (full && ((!adaptive && a.lfe && output != Output::ajoc_wet) ||
                          (!a.ajoc_dynamic_only && !bind_slots)))
                 return {"unsupported AC-4 A-JOC reconstruction profile"};
-            objects += a.object_count;
-            has_lfe |= a.lfe;
-            inputs += a.ajoc_downmix_count - a.lfe;
+            signals.add(a);
         }
-        const auto rows = objects - has_lfe;
         if (program.md_compat != 7) {
-            if (inputs > tracks[*program.md_compat]) return {"AC-4 A-JOC downmix exceeds md_compat level"};
-            if (rows > (program.md_compat == 3 ? 17u : 15u))
+            if (signals.downmix > object_tracks[*program.md_compat]) return {"AC-4 A-JOC downmix exceeds md_compat level"};
+            if (signals.rows > (program.md_compat == 3 ? 17u : 15u))
                 return {"AC-4 A-JOC reconstructed objects exceed md_compat level"};
         }
         // Keep the adaptive Core profile's 16-track bound on total
         // analysis work, including for unrestricted level 7 Full.
-        if ((full && rows > limit) || inputs > 16 || objects > UINT32_MAX)
+        if ((full && signals.rows > limit) || signals.downmix > 16 || signals.rows + signals.lfe > UINT32_MAX)
             return {"unsupported AC-4 A-JOC reconstruction profile"};
     }
     // OAMD signals its own random-access points.
@@ -397,7 +557,10 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
 AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group, Output output,
                                       const std::vector<OamdSlot>& slots) {
     const auto& info = input.info;
-    if (auto result = check_independence(input); !result.error.empty()) return result;
+    const bool secondary = output != Output::channels && group_.value_or(0) != 0;
+    if (!secondary) {
+        if (auto result = check_independence(input); !result.error.empty()) return result;
+    }
     const auto bytes = input.bytes;
     const auto& program = input.program();
     const auto& audio = group.audio.front();
@@ -476,7 +639,7 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
         const auto& entry = info.substreams[*index];
         return bytes.subspan(entry.byte_offset, entry.byte_count);
     };
-    const auto presentation = data(program.presentation_substream);
+    const auto presentation = secondary ? std::span<const std::uint8_t>{} : data(program.presentation_substream);
     const auto oamd = data(group.oamd_substream);
     if ((rate_ || fragments_) && (fraction_ != program.rate_fraction ||
                                   transmission_index_ != info.frame.frame_rate_index))
@@ -571,7 +734,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
         if (a.ajoc && a.lfe) {
             ajoc_lfe = reconstructs(output) ? objects : count;
             // Part 2 pseudocode 26: a static 5.1 core subsumes 5.0.
-            presentation = &a;
+            if (!shape_) presentation = &a;
         }
         widths.push_back(a.ajoc ? a.ajoc_downmix_count : a.channel_mode ? a.channel_count : a.object_count);
         count += widths.back();
@@ -693,9 +856,14 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             result.input = read_metadata(metadata, audio, group.content_classifier, static_cast<unsigned>(n),
                                          data.size_present, config_);
         } else {
-            result.input = read_grouped_metadata(data.presentation, metadata, program.independent, audio,
-                                                 group.content_classifier, static_cast<unsigned>(n), config_,
-                                                 presentation, substream_groups_);
+            if (output != Output::channels && group_.value_or(0)) {
+                result.input = read_audio_metadata(metadata, audio, group.content_classifier, static_cast<unsigned>(n),
+                                                   config_);
+            } else {
+                result.input = read_grouped_metadata(data.presentation, metadata, program.independent, audio,
+                                                     group.content_classifier, static_cast<unsigned>(n), config_,
+                                                     presentation, substream_groups_);
+            }
             // Every audio substream carries its own dialogue and EMDF
             // tools, clocked by its own b_audio_ndot (Part 2 §6.2.2.3).
             if (lane_configs_.size() + 1 != widths.size()) lane_configs_.assign(widths.size() - 1, {});
@@ -870,6 +1038,11 @@ std::vector<float> AsfDecoder::take_closing() {
 
 std::vector<float> AsfDecoder::finish() {
 #ifdef OOA_HAVE_AC4_AJOC
+    if (!main_groups_.empty()) {
+        std::vector<std::vector<float>> pcm;
+        for (auto& group : main_groups_) pcm.push_back(group.finish());
+        return join_main(pcm);
+    }
     if (!qmf_.empty()) close_segment();
     if (!closing_.empty()) return take_closing();
 #endif

@@ -221,6 +221,7 @@ class WrapperTests(unittest.TestCase):
             self.assertIs(report["mpegh_fd_oam_preroll"], features["mpegh_fd_objects"])
         if abi >= (1, 132):
             self.assertIs(report["mpegh_fd_object_hoa"], features["mpegh_fd_hoa"])
+            self.assertIs(features["ac4_ajoc_main"], features["ac4_ajoc_substreams"])
         if abi >= (1, 131):
             self.assertIs(report["oar_external_filters"], features["oar_render"])
             self.assertIs(report["mpegh_fd_bed_hoa"], features["mpegh_fd_hoa"])

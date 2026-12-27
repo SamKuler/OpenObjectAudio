@@ -1711,7 +1711,8 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     const bool core = format == "ac4-ajoc-core", adaptive = format == "ac4-ajoc-adaptive";
     const bool qin = format == "ac4-ajoc-adaptive-core-qin";
     const bool adaptive_core = qin || format == "ac4-ajoc-adaptive-core";
-    const bool wet = adaptive || format == "ac4-ajoc-wet";
+    const bool main = format == "ac4-ajoc-main";
+    const bool wet = main || adaptive || format == "ac4-ajoc-wet";
     const bool reconstruct = wet || format == "ac4-ajoc-objects";
     const bool direct_qmf = format == "ac4-objects-qmf";
     const bool direct = direct_qmf || format == "ac4-objects";
@@ -1721,7 +1722,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     decoder.set_allow_direct_dual_lfe(direct && bind_slots);
     decoder.set_allow_wide_objects(bind_slots && (direct || reconstruct));
     decoder.set_allow_distributed_beds(distributed);
-    unsigned downmix_count{}, max_decorrelators{};
+    unsigned downmix_count{}, max_decorrelators{}, main_groups{}, direct_count{};
     unsigned min_downmix = std::numeric_limits<unsigned>::max(), max_downmix{};
     PcmExport sink{output, preroll};
     std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
@@ -1759,6 +1760,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         try {
             if (core) result = decoder.decode_ajoc_core(input);
 #ifdef OOA_HAVE_AC4_AJOC
+            else if (main) result = decoder.decode_ajoc_main(input);
             else if (adaptive_core) result = decoder.decode_ajoc_adaptive_core(input, qin, bind_slots);
             else if (reconstruct) result = decoder.decode_ajoc_objects(input, wet, adaptive, bind_slots);
 #endif
@@ -1771,8 +1773,13 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         if (decoder.assembling()) return;
         if (core || adaptive_core || reconstruct) {
             downmix_count = 0;
-            for (const auto& audio : info.groups[input.program().groups.front()].audio)
-                downmix_count += audio.ajoc_downmix_count;
+            main_groups = static_cast<unsigned>(input.program().groups.size());
+            direct_count = 0;
+            for (const auto group : input.program().groups)
+                for (const auto& audio : info.groups[group].audio) {
+                    if (audio.ajoc) downmix_count += audio.ajoc_downmix_count;
+                    else direct_count += audio.object_count;
+                }
             min_downmix = std::min(min_downmix, downmix_count);
             max_downmix = std::max(max_downmix, downmix_count);
         }
@@ -1818,6 +1825,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     if (direct || adaptive_core || reconstruct) {
         const auto profile = direct_qmf ? "ac4_direct_objects_qmf"
                             : direct ? "ac4_direct_objects_asf"
+                            : main ? "ac4_ajoc_main_objects"
                             : adaptive_core ? "ac4_ajoc_adaptive_core"
                             : adaptive ? "ac4_ajoc_adaptive_objects"
                             : wet ? "ac4_ajoc_wet_objects" : "ac4_ajoc_dry_objects";
@@ -1841,6 +1849,9 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     }
     if (core || adaptive_core || reconstruct)
         summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
+    if (main)
+        summary << R"(,"main_groups":)" << main_groups << R"(,"direct_object_count":)" << direct_count
+                << R"(,"group_gains_applied":true)";
     if (min_downmix < max_downmix)
         summary << R"(,"min_ajoc_downmix_count":)" << min_downmix << R"(,"max_ajoc_downmix_count":)" << max_downmix;
     if (bind_slots) assignments.report(summary, distributed);
@@ -1851,7 +1862,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     if (decoder.channels() > ac4::max_fullband_objects + lows) summary << R"(,"wide_objects":true)";
     if (lows) summary << R"(,"lfe_signal_index":0)";
     if (dual_lfe) summary << R"(,"lfe2_signal_index":1)";
-    const auto stage = direct_qmf ? "direct_qmf" : adaptive_core ? "ajoc_core_qmf"
+    const auto stage = main ? "ajoc_main_qmf" : direct_qmf ? "direct_qmf" : adaptive_core ? "ajoc_core_qmf"
                      : wet ? "ajoc_wet_qmf" : reconstruct ? "ajoc_dry_qmf" : "imdct";
     if (requested)
         summary << R"(,"presentation_index":)" << first_index
@@ -2804,12 +2815,13 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_AC4_ASF
     "ooa streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
 #ifdef OOA_HAVE_AC4_AJOC
-    "|ac4-objects-qmf|ac4-ajoc-objects|ac4-ajoc-wet|ac4-ajoc-adaptive|ac4-ajoc-adaptive-core|ac4-ajoc-adaptive-core-qin"
+    "|ac4-objects-qmf|ac4-ajoc-objects|ac4-ajoc-wet|ac4-ajoc-adaptive|ac4-ajoc-adaptive-core|ac4-ajoc-adaptive-core-qin|ac4-ajoc-main"
 #endif
     " INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    [--presentation INDEX | --presentation-id ID] selects one AC-4 presentation (MP4 DSI v1 or TOC).\n"
-    "    Pre-gain PCM. ac4-ajoc-core exports the static 5.0/5.1 downmix.\n"
+    "    PCM before object gain. ac4-ajoc-core exports the static 5.0/5.1 downmix.\n"
 #ifdef OOA_HAVE_AC4_AJOC
+    "    ac4-ajoc-main aligns object groups with group gains applied. Assignment defaults to declared.\n"
     "    ac4-ajoc-adaptive-core exports downmix objects. Select -qin for four or more full-band tracks.\n"
 #endif
     "    [--assignment dynamic|declared|distributed] Use declared for signal ranges in AC-4 object modes.\n"
@@ -3028,7 +3040,7 @@ int ooa_streams_main(int argc, char** argv) {
         || format == "ac4-mix"
 #ifdef OOA_HAVE_AC4_AJOC
         || format == "ac4-objects-qmf" || format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive"
-        || format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin"
+        || format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" || format == "ac4-ajoc-main"
 #endif
     );
 #else
@@ -3342,11 +3354,15 @@ int ooa_streams_main(int argc, char** argv) {
             std::cerr << "expected --mix-switch AU:MODE[,AU:MODE...] in increasing AU order\n";
             return 2;
         }
-        if (asf && (format == "ac4-objects" || format == "ac4-objects-qmf" ||
+        if (asf && (format == "ac4-objects" || format == "ac4-objects-qmf" || format == "ac4-ajoc-main" ||
                     format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" ||
                     format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive") &&
             !assignment && std::string_view(argv[i]) == "--assignment") {
             const std::string_view mode(argv[i + 1]);
+            if (mode == "dynamic" && format == "ac4-ajoc-main") {
+                std::cerr << "ac4-ajoc-main requires declared or distributed assignments\n";
+                return 2;
+            }
             if (mode == "dynamic") assignment = Ac4Assignment::dynamic;
             else if (mode == "declared") assignment = Ac4Assignment::declared;
             else if (mode == "distributed") assignment = Ac4Assignment::distributed;
@@ -3490,7 +3506,8 @@ int ooa_streams_main(int argc, char** argv) {
             decode_ac4_mix(argv[3], output, preroll.value_or(0), mix_options, summary);
         } else if (asf) {
             decode_asf(argv[3], stream, output, format, preroll.value_or(0), movie_time.value_or(false),
-                       presentation, ac4_id, assignment.value_or(Ac4Assignment::dynamic), summary);
+                       presentation, ac4_id, assignment.value_or(format == "ac4-ajoc-main" ?
+                           Ac4Assignment::declared : Ac4Assignment::dynamic), summary);
 #endif
         } else if (inspecting) {
             Input input(argv[3], format, stream);

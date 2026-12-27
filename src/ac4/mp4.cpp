@@ -134,7 +134,8 @@ class Dsi {
                 skip(6);
                 p.channel_groups = get(18);
             }
-            if (get(1) && get(1)) skip(2); // different channel-coded core
+            p.core_differs = get(1);
+            if (p.core_differs && get(1)) p.core_mode = get(2) + 3; // Table E.14
             if (get(1)) {
                 p.enabled = get(1);
                 skip(8 * get(8)); // presentation filter
@@ -142,7 +143,7 @@ class Dsi {
             if (config == 31) {
                 p.groups.push_back(group());
             } else {
-                skip(1); // b_multi_pid
+                p.multi_pid = get(1);
                 if (config > 5) {
                     skip(8 * get(7));
                 } else {
@@ -314,7 +315,7 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
     const auto& p = info.programs[toc.index];
     if (!id && p.id) return {.error = "unsupported AC-4 DSI presentation without matching TOC ID"};
     if (selected.version != p.version || selected.config != p.config.value_or(31) ||
-        selected.md_compat != p.md_compat ||
+        selected.md_compat != p.md_compat || selected.multi_pid != p.multi_pid ||
         (p.version == 0 && selected.factor != p.rate_factor))
         return {.error = "AC-4 presentation disagrees with dac4"};
     if (selected.version == 1 && selected.groups.size() != p.groups.size())
@@ -328,6 +329,7 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
                 return {.error = "AC-4 presentation channels disagree with dac4"};
         }
     }
+    ObjectPresentation signals;
     for (std::size_t i = 0; i < selected.groups.size(); ++i) {
         // Annex E, Table E.15. Group order follows this presentation's
         // references, independently of TOC group numbers and physical slots.
@@ -340,7 +342,7 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
         // channel mode, regardless of its width. A single bed sets it exactly.
         const auto first_mode = group.audio.front().channel_mode;
         const bool single = selected.groups.size() == 1;
-        if (single && (!first_mode || g.count == 1) && selected.channel_mode != first_mode)
+        if ((!first_mode || (single && g.count == 1)) && selected.channel_mode != first_mode)
             return {.error = "AC-4 presentation channel mode disagrees with dac4"};
         if (g.count == 1 && first_mode && *first_mode <= 10) {
             const auto& s = g.substreams.front();
@@ -353,6 +355,7 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
         for (std::size_t k = 0; k < g.count; ++k) {
             const auto& audio = group.audio[k];
             const auto& s = g.substreams[k];
+            signals.add(audio);
             if ((config.sample_rate << s.rate_shift) != audio.sample_rate)
                 return {.error = "AC-4 substream sampling rate disagrees with dac4"};
             // Table E.15 describes the A-JOC upmix, independently of
@@ -381,6 +384,11 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
             }
         }
     }
+    // E.10.2 Tables E.11 and E.14. A-JOC always signals a distinct core.
+    // Only an entirely static A-JOC presentation has a 5.X core mode.
+    if (signals.rows && !signals.channel_group &&
+        (!selected.core_differs || selected.core_mode != signals.core_mode()))
+        return {.error = "AC-4 A-JOC presentation core disagrees with dac4"};
     return toc;
 }
 

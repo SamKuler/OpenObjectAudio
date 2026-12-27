@@ -55,6 +55,71 @@ def reference(m, lfe, index, wet):
 class AdaptiveCli(AjocFile):
     kind = 'ac4-ajoc-adaptive'
 
+    def test_main_group_signals(self):
+        from ac4_adaptive_core import check_pcm, plane
+        from ac4_direct_qmf import direct
+        from fixtures.ac4_main import elements, unit
+        # Independent IMDCT, QMF, wet convolution and SRC sums. The LFE
+        # belongs to the second group, and shares its gain even under mute.
+        for index in (11, 13):
+            raw = b''.join(unit(i, [elements(packet(2, True, i, wet=True, index=index), index=index),
+                                    elements(direct(2, i, index), index=index)],
+                                index=index, compat=1, refs=(1, 0), gains=gains)
+                           for i, gains in enumerate(((12, 24), 'keep', (0, 63))))
+            report, pcm = self.run_file(raw, kind='ac4-ajoc-main')
+            self.assertEqual((report['main_groups'], report['ajoc_downmix_count'], report['direct_object_count'],
+                              report['channels'], report['lfe_signal_index'], report['max_decorrelators']),
+                             (2, 3, 2, 6, 0, 1))
+            self.assertTrue(report['group_gains_applied'])
+            cut = 4096 if index == 13 else 2*TICKS[index]//5
+            low, *objects = reference(2, True, index, True)
+            planes = [low, plane(1, index, (0, 1, 2)), plane(2, index, (0, 1, 2)), *objects]
+            expected = []
+            for ch, row in enumerate(planes):
+                gain = 10**((-3 if ch in (1, 2) else -6)/20)
+                tail = 1 if ch in (1, 2) else 0
+                expected.append([x * (gain if n < cut else tail) for n, x in enumerate(row)])
+            check_pcm(self, struct.unpack(f'<{6*report["frames"]}f', pcm), expected)
+
+    def test_main_movie_fragments(self):
+        from ac4_direct_substreams_mp4 import fragmented
+        from ac4_hfr_movie import track
+        from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC, bed_mask
+        from fixtures.ac4_main import direct, dsi, elements, fragments
+        # Two independently cut A-JOC elements and a split direct bed,
+        # with both the group and physical orders permuted.
+        groups = [(direct(i, (3, 2, 1), (bed_mask(11), BED_CONTINUE, DYNAMIC), index=3),
+                   elements(packet(2, True, i, wet=True, index=3), packet(1, False, i, index=3), index=3))
+                  for i in (0, 1, 0)]
+        args = dict(refs=(1, 0), config=5, classifiers=(4, 1), reverse=True)
+        entries = (((2, 3, 4), (1, 2, 4)), ((0, 0, 8), (0, 0, 8), (0, 0, 4)))
+        kind = 'ac4-ajoc-main'
+        for index, fraction in ((3, 1), (8, 2), (11, 4)):
+            frames = [u for i, pair in enumerate(groups)
+                      for u in fragments(i, pair, index=index, fraction=fraction, **args)]
+            report, pcm = self.run_file(b''.join(frames), kind=kind)
+            if fraction == 1:
+                expected = pcm
+            self.assertEqual(pcm, expected)
+            self.assertEqual((report['channels'], report['frames']), (12, 4804))
+            record = dsi(index, fraction, entries, classifiers=(1, 4))
+            cut = [(150, 1590*5), (80, 3196*5)]
+            regular = track(frames, index, fraction, dsi=record, movie_scale=240000, edits=cut)
+            split = fragmented(frames, index, fraction, dsi=record, edits=cut, splits=(2*fraction,))
+            for movie in (regular, split):
+                options = ('--coded-stream', '1', '--presentation-id', '7')
+                self.assertEqual(self.run_file(movie, *options, kind=kind)[1], expected)
+                summary, excerpt = self.run_file(movie, *options, '--timeline', 'movie', kind=kind)
+                self.assertEqual(excerpt, pcm[1590*48:1620*48] + pcm[3196*48:3212*48])
+                self.assertEqual(summary['slot_ranges'][0]['frames'], 46)
+        for wrong in (dsi(11, 4, entries, classifiers=(4, 1)),
+                      dsi(11, 4, entries, classifiers=(1, 4), stereo=True),
+                      dsi(11, 4, entries, classifiers=(1, 4), core=4),
+                      dsi(11, 4, entries, classifiers=(1, 4), multi_pid=True),
+                      dsi(11, 4, entries, classifiers=(1, 4), differs=False),
+                      dsi(11, 4, (entries[0], entries[1][::-1]), classifiers=(1, 4))):
+            self.run_file(track(frames, 11, 4, dsi=wrong), '--coded-stream', '1', kind=kind, reject=True)
+
     def test_ajoc_group_reconstruction_and_core(self):
         from ac4_adaptive_core import check_pcm, order, plane
 
@@ -96,7 +161,7 @@ class AdaptiveCli(AjocFile):
         self.assertEqual((report['ajoc_downmix_count'], report['channels']), (7, 10))
 
         def container(entries):
-            body = [(31, 5), (1, 3), (0, 23), (4, 3), (3, 8)]
+            body = [(31, 5), (1, 3), (0, 21), (2, 2), (0, 1), (4, 3), (3, 8)]
             for n in entries:
                 body += [(0, 3), (2, 2), (n-1, 4), (n, 6), (4, 4)]
             record = bits(body + [(0, 5)])
@@ -379,6 +444,187 @@ class AdaptiveCli(AjocFile):
 
 
 class AdaptiveHost(unittest.TestCase):
+    def test_main_direct_bed_and_ajoc_timing(self):
+        from dataclasses import replace
+        from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC, assigned, bed_mask
+        from fixtures.ac4_main import direct, elements, fragments
+        from fixtures.ac4_adaptive import assigned_full
+
+        self.assertTrue(library.feature_support('ac4_ajoc_main'))
+        with self.assertRaises(ValueError):
+            library.ac4_reader(ajoc='main')
+
+        counts = (3, 2, 1)
+        roles = (bed_mask(15), BED_CONTINUE, DYNAMIC)
+        # LFE belongs to the second bed. The first group has two A-JOC
+        # matrices with a shared schedule and an individual schedule.
+        from fixtures.ac4_group_timing import group, packet as shared
+        from ac4_group_timing import CORE, DOWN, UP, properties
+        ajoc, bed, mixed = [], [], []
+        for i in range(3):
+            a = shared(i, [(0, 2)] + (properties(UP) if not i else [(6, 4)]*3),
+                       dmx=[(0, 1)] + (properties(DOWN) if not i else [(6, 4)]*2),
+                       oamd=group(CORE), index=3)
+            b = assigned_full(3, False, i, bed_code(0), 2, index=3, wet=True)
+            ajoc.append(combine(i, [a, b], index=3, assignments=((1, 1), (1, 6))))
+            bed.append(assigned(i, counts, roles, index=3, bed_lfe_lane=0))
+            first = elements(a, index=3)
+            first.lanes.extend(elements(b, index=3, umx_assignment_bits=6).lanes)
+            second = direct(i, counts, roles, index=3, bed_lfe_lane=0)
+            mixed.append(fragments(i, [second, first], refs=(1, 0), reverse=True, index=11, fraction=4))
+        with library.ac4_reader(ajoc='adaptive', bind_slots=True) as r:
+            left = list(r.decode(ajoc))
+        with library.ac4_reader(direct_objects=True, direct_qmf=True, direct_lfe=True,
+                                bind_oamd=True, bind_slots=True) as r:
+            right = list(r.decode(bed))
+        with library.ac4_reader(ajoc='main', hfr=True, presentation_id=7, bind_slots=True) as r:
+            raw = b''.join(part for group in mixed for part in group)
+            blocks = list(r.decode(raw[i:i+5] for i in range(0, len(raw), 5)))
+            r.reset()
+            with self.assertRaises(ooa.Error) as error:
+                list(r.decode(mixed[0] + mixed[1][:-1]))
+            diag = error.exception.diagnostic
+            self.assertEqual((error.exception.status_name, diag['access_unit'], diag['byte']),
+                             ('truncated', 4, sum(map(len, mixed[0]))))
+        self.assertEqual(len(blocks), 3)
+        for i, (block, a, b) in enumerate(zip(blocks, left, right)):
+            self.assertEqual((block.access_unit, block.source_bytes, block.presentation_id,
+                              block.start_sample, block.frames, block.lookahead_access_units),
+                             (4*i, sum(map(len, mixed[i])), 7, a.start_sample, a.frames, 4*a.lookahead_access_units+3))
+            self.assertEqual(block.channels, 13)
+            self.assertEqual(block.slots[0].bed_instance, 1)
+            self.assertEqual([s.bed_role for s in block.slots if s.kind == 2], [3, 0, 1, 0, 1, 2, 4, 5])
+            self.assertEqual([s.dynamic_ordinal for s in block.slots if s.kind == 4], list(range(5)))
+            # Compare every plane and every property, including a direct
+            # -4 dB LFE in table position 3 and its inherited gain.
+            self.assertEqual([block.pcm[j::13] for j in range(13)],
+                             [b.pcm[::7]] + [a.pcm[j::6] for j in range(6)] + [b.pcm[j::7] for j in range(1, 7)])
+            expected = [replace(u, signal_index=u.signal_index+1) for u in a.object_updates]
+            expected += [replace(u, signal_index=u.signal_index+6 if u.signal_index else 0) for u in b.object_updates]
+            self.assertEqual(list(block.object_updates), sorted(expected, key=lambda u: (u.sample_offset, u.signal_index)))
+        if library.can_render_adm_allocentric() and library.capabilities()['oamd_render']:
+            from ooa.ac4_scene import render_objects
+            def speakers(source):
+                return list(render_objects(library, source, layout='5.1.4'))
+            for block, a, b in zip(speakers(blocks), speakers(left), speakers(right)):
+                for actual, x, y in zip(block.planes, a.planes, b.planes):
+                    self.assertLess(max(abs(z-u-v) for z, u, v in zip(actual, x, y)), 2e-8)
+
+    def test_main_shared_oamd_and_role_order(self):
+        from ac4_group_timing import CORE, DOWN, UP, properties
+        from fixtures.ac4_group_timing import group, packet as shared
+        from fixtures.ac4_main import elements, unit, presentation
+
+        shared_md = group(CORE)
+        a = shared(0, [(0, 2)] + properties(UP), oamd=shared_md)
+        b = shared(0, [(0, 2)] + properties(DOWN + (14,), True), lfe=True, oamd=shared_md)
+        pair = [elements(a), elements(b)]
+        # Both static: the presentation carries 5.1 Core corrections.
+        raw = unit(0, pair, shared_oamd=True, pres=presentation(static_core=True, corrections=True))
+        with library.ac4_reader(ajoc='main', bind_slots=True) as r:
+            block, = r.decode([raw])
+        self.assertEqual([(u.signal_index, u.sample_offset, round(u.x*62)) for u in block.object_updates[1:]],
+                         [(k+1, 49, x) for k, x in enumerate((*UP, *DOWN, 14))])
+        # Every physical source is independent. Clearing the global bit
+        # conflicts even though two groups reference the same OAMD index.
+        changed = raw[:6] + bytes([raw[6] & ~0x20]) + raw[7:]
+        with library.ac4_reader(ajoc='main', bind_slots=True, presentation_id=7) as r:
+            with self.assertRaises(ooa.Error) as error:
+                r.push(changed)
+            self.assertEqual(error.exception.status_name, 'corrupt')
+        # Adaptive Full disables the virtual static core of the presentation.
+        # A static 5.1 group comes first. Group 2 is the main programme.
+        triple = [*pair, elements(packet(1, False, 0))]
+        stream = unit(0, triple, refs=(1, 2, 0), config=5, classifiers=(4, 4, 1),
+                      pres=presentation((63, 0, 0), corrections=True), reverse=True)
+        with library.ac4_reader(ajoc='main', bind_slots=True) as r:
+            joined, = r.decode([stream])
+        self.assertEqual((joined.channels, joined.lfe_first), (9, True))
+        self.assertEqual([any(joined.pcm[ch::9]) for ch in range(9)], [False]*4 + [True]*5)
+        self.assertEqual([joined.pcm[ch::9] for ch in range(6, 9)], [block.pcm[ch::7] for ch in range(1, 4)])
+
+    def test_main_controls_and_delayed_splice(self):
+        from fixtures.ac4_adaptive import assigned_full, common_trim
+        from fixtures.ac4_direct import DYNAMIC, bed_code as direct_bed
+        from fixtures.ac4_main import direct, elements, unit
+
+        # Three blocks of lookahead. A fresh splice keeps the timebase
+        # but resets both OAMD and the presentation's b_keep memory.
+        common = common_trim(height=8)
+        a = elements(packet(1, False, 0, index=12, common=common), index=12,
+                     common_bits=sum(n for _, n in common))
+        b = direct(0, (1,), (DYNAMIC,), index=12)
+        with library.ac4_reader(ajoc='main', bind_slots=True) as r:
+            muted, resumed = r.decode([unit(0, (a, b), index=12, gains=(0, 63)),
+                                       unit(0, (a, b), index=12, gains='keep')])
+        self.assertEqual((muted.start_sample, resumed.start_sample), (0, 400))
+        self.assertEqual(muted.object_updates, resumed.object_updates)
+        self.assertFalse(any(muted.pcm[2::3]))
+        self.assertTrue(any(resumed.pcm[2::3]))
+        for ch in range(2):
+            self.assertEqual(muted.pcm[ch::3], resumed.pcm[ch::3])
+        for u in muted.object_updates:
+            self.assertAlmostEqual(u.gain, 10**(-1.2/20) if u.signal_index < 2 else 1.)
+
+        direct_group = direct(0, (2,), (direct_bed(0),), distribute=True)
+        with library.ac4_reader(ajoc='main', bind_slots=True, allow_distributed_beds=True) as r:
+            for flag in (False, True):
+                first = assigned_full(3, False, 0, bed_code(0), 2, common=[(1, 1), (flag, 1), (0, 1)])
+                data = unit(0, [elements(first, umx_assignment_bits=6), direct_group])
+                if flag:
+                    block, = r.decode([data])
+                    self.assertTrue(block.distribute_bed_channels)
+                else:
+                    with self.assertRaises(ooa.Error) as error:
+                        r.push(data)
+                    self.assertEqual((error.exception.status_name, error.exception.diagnostic['stage']),
+                                     ('unsupported', 'oamd'))
+                    r.reset()
+
+    def test_main_limits_and_reset(self):
+        from fixtures.ac4_main import direct, elements, presentation, unit
+        from fixtures.ac4_direct import DYNAMIC, DYNAMIC_LFE
+        a = elements(packet(2, True, 0))
+        b = direct(0, (5,), (DYNAMIC,))
+        pair = (a, b)
+        valid = unit(0, pair, compat=2)
+        with library.ac4_reader(ajoc='main', bind_slots=True) as r:
+            for data, status in (
+                (unit(0, pair, compat=1), 'corrupt'),
+                (unit(0, (elements(routed_packet(2, False, 0, (1,)*13)), a), compat=1), 'corrupt'),
+                (unit(0, (a, direct(0, (1,), (DYNAMIC_LFE,)))), 'unsupported'),
+                (unit(0, (b, b)), 'unsupported'),
+                (unit(0, pair, config=2), 'unsupported'),
+                (unit(0, pair, pres=presentation(associated=True)), 'unsupported'),
+                (unit(0, pair, config=5), 'unsupported'),
+                (unit(0, pair, config=5, classifiers=(1, 5)), 'unsupported'),
+                (unit(0, pair, config=5, classifiers=(4, 4)), 'unsupported'),
+                (unit(0, (elements(routed_packet(2, False, 0, (0,)*15)), a)), 'unsupported'),
+                (valid + unit(1, [elements(packet(2, True, 1)), direct(1, (5,), (DYNAMIC,))],
+                              reverse=True), 'unsupported')):
+                r.reset()
+                with self.assertRaises(ooa.Error) as error:
+                    list(r.decode([data]))
+                self.assertEqual(error.exception.status_name, status)
+            r.reset()
+            out, = r.decode([valid])
+            self.assertEqual((out.channels, out.frames), (9, 2048))
+
+        def wide(rows):
+            return unit(0, [elements(routed_packet(2, False, 0, (0,)*rows)), b])
+        with library.ac4_reader(ajoc='main', bind_slots=True, wide_objects=True) as r:
+            block, = r.decode([wide(25)])
+            self.assertEqual(block.channels, 30)
+            self.assertTrue(all(any(block.pcm[i::30]) for i in range(30)))
+            r.reset()
+            with self.assertRaises(ooa.Error) as error:
+                r.push(wide(26))
+            self.assertEqual(error.exception.status_name, 'unsupported')
+        with library.ac4_reader(ajoc='adaptive', bind_slots=True) as r:
+            with self.assertRaises(ooa.Error) as error:
+                r.push(valid)
+            self.assertEqual(error.exception.status_name, 'unsupported')
+
     def test_independent_matrix_updates_and_lfe(self):
         # First lane has a dry object at top front left, -6 dB over
         # 512 samples. Second lane has a wet-only object at rear right

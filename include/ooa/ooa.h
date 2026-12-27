@@ -306,7 +306,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_AC4_DISTRIBUTED_BEDS,
        /* ABI 1.131. Query with zero flags for multiple A-JOC substreams
           within one group. Query adaptive Core or the selected Full mode separately. */
-       OOA_CAP_AC4_AJOC_SUBSTREAMS };
+       OOA_CAP_AC4_AJOC_SUBSTREAMS,
+       /* ABI 1.132. Query with zero flags for OOA_AC4_AJOC_MAIN. */
+       OOA_CAP_AC4_AJOC_MAIN };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1899,6 +1901,11 @@ typedef struct ooa_ac4_reader ooa_ac4_reader;
 /* Set ooa_ac4_config.required_flags after querying with zero flags.
    Zero accepts only mono and stereo. Reset preserves the choice. */
 enum {
+    /* ABI 1.132. Select the main presentation's object groups, including
+       at least one A-JOC Full group. Also set OOA_AC4_AJOC_BIND_SLOTS.
+       Returns time-aligned Full and direct signals with sg_gain applied.
+       Object gains remain in the updates. Rate indices 0..13, optional HFR. */
+    OOA_AC4_AJOC_MAIN = 1u,
     /* ABI 1.62. Query OOA_CAP_AC4_ASF_MULTICHANNEL for 5.0 and 5.1. */
     OOA_AC4_ASF_MULTICHANNEL = 2u,
     /* ABI 1.63. Query OOA_CAP_AC4_ASF_SEVEN_CHANNELS for modes 5-10.

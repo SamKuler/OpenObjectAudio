@@ -34,7 +34,7 @@ _AC4_ALLOW_DISTRIBUTED_BEDS = 16777216
 _AC4_AJOC_RATES = 256
 _AC4_AJOC_QIN_ORDER = 2048
 _AC4_AJOC_BIND_SLOTS = 4194304
-_AJOC_MODES = {"core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
+_AJOC_MODES = {"main": (1, "ac4_ajoc_main"), "core": (32, "ac4_ajoc_core"), "objects": (64, "ac4_ajoc_objects"),
                "wet": (128, "ac4_ajoc_wet"), "adaptive": (512, "ac4_ajoc_adaptive"),
                "adaptive_core": (1024, "ac4_ajoc_adaptive_core")}
 _OBJECT_LFE_COUNT = {0xffffffff: 0, 0xfffffffe: 1, 0xfffffffd: 2}
@@ -313,12 +313,15 @@ class Config(C.Structure):
                 raise ValueError(f"ajoc must be one of {', '.join(_AJOC_MODES)}")
             if multichannel or seven_channels or direct_objects or bind_oamd:
                 raise ValueError("ajoc is mutually exclusive with channel, direct_objects and bind_oamd options")
+            if ajoc == "main" and not bind_slots:
+                raise ValueError("ajoc='main' requires bind_slots=True")
             config.required_flags, feature = _AJOC_MODES[ajoc]
             if qin_order:
                 config.required_flags |= _AC4_AJOC_QIN_ORDER
             if bind_slots:
                 config.required_flags |= _AC4_AJOC_BIND_SLOTS
-                feature = "ac4_ajoc_slots"
+                if ajoc != "main":
+                    feature = "ac4_ajoc_slots"
             if ajoc in ("objects", "wet", "adaptive") and library._capability(FEATURES.index("ac4_ajoc_rates")).supported:
                 config.required_flags |= _AC4_AJOC_RATES
         elif bind_oamd and not direct_objects:
@@ -428,6 +431,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     reconstruction (ABI 1.72).
     Object reconstruction modes automatically enable frame
     rate indices 0–12 when the library reports "ac4_ajoc_rates" (ABI 1.68).
+    'main' (ABI 1.132) requires bind_slots=True. This joins A-JOC Full
+    and direct groups of a main programme on the QMF clock. Group gains
+    are applied to PCM. Object activity and gains remain in the updates.
     'adaptive_core' delivers the downmix with its own OAMD on the same
     clock at all rates. Only this mode accepts qin_order=True, required for
     four or more full-band signals in matrix input order (ABI 1.73).

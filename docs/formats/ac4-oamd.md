@@ -1,6 +1,6 @@
 # AC-4 动态点对象与采样时序
 
-[C 宿主](../HOST_API.md#ac-4-的-c-接口)根据编码方式选择读取器。绑定入口的输出块至少须覆盖 `object_updates`，请求信号身份时须覆盖 `slots`，允许[分布床](#分布床)时须覆盖 `distribute_bed_channels`。每个块同时交付增益处理前的对象 PCM 和本块发生的属性更新。宿主负责应用增益、平滑和空间渲染。
+[C 宿主](../HOST_API.md#ac-4-的-c-接口)根据编码方式选择读取器。绑定入口的输出块至少须覆盖 `object_updates`，请求信号身份时须覆盖 `slots`，允许[分布床](#分布床)时须覆盖 `distribute_bed_channels`。每个块同时交付对象增益处理前的 PCM 和本块发生的属性更新。宿主负责应用增益、平滑和空间渲染。
 
 | 输入 | 最低 ABI | 能力查询 | 创建读取器时的 `required_flags` |
 | --- | --- | --- | --- |
@@ -12,6 +12,7 @@
 | [静态 5.0 或 5.1 的 A-JOC 干湿声重构](ac4-ajoc.md) | 1.66 | `OOA_CAP_AC4_AJOC_WET` | `OOA_AC4_AJOC_WET` |
 | [自适应下混重构](ac4-ajoc.md#自适应下混) | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` |
 | [自适应 Core](ac4-ajoc.md#自适应-core) | 1.73 | `OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` | `OOA_AC4_AJOC_ADAPTIVE_CORE`，任一子流含四路及以上全频输入时另加 `OOA_AC4_AJOC_QIN_ORDER` |
+| [多组主节目](ac4-ajoc.md#多组主节目) | 1.132 | `OOA_CAP_AC4_AJOC_MAIN` | `OOA_AC4_AJOC_MAIN \| OOA_AC4_AJOC_BIND_SLOTS`，PCM 已含组增益 |
 
 ## 信号与时刻
 
