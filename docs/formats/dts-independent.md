@@ -231,7 +231,57 @@ python3 -B tests/dts_hra_reference.py "$OOA_BUILD/ooa_streams" "$OOA_BUILD/ooa_d
 - **跨帧预测**。用 libdcaenc v3 将相同的两路码字分别标为直达和和差立体声，交替接入 FFmpeg 编码的预测帧。每条序列在第 4、8 个 AU 切回直达，保留原始 AU。首 480 帧包含不同的合成滤波历史，之后两种输出须与直达对照相同。另从切点冷启动解码，确认第二个窗口仍依赖切点前的预测值。18 条序列覆盖 36 个切点。
 - **双单声道**。AMODE 1 各用 14 位、16 位的大端与小端封装，共 72 条。每条编码 10 个窗口后调用结束接口。分别选择 A、B，整段和预卷 10 个 AU 后的末段均与显式送入零窗口的定点参考一致，共核对 811,008 个整段样值，其中尾音占 73,728 个。
 
-FFmpeg 9.1 的裸流解复用将上述最后两个 AU 合成一包，直接解码只交付前 10 个窗口。按原始包界逐 AU 送入 libavcodec 63.24.100 可得到全部 11 个窗口，输出与显式零窗口参考逐值相同。对照程序用后者复验，并检查真实尾帧为 `FTYPE=0, SHORT=31`，对照帧为 `FTYPE=1, SHORT=31`。
+FFmpeg 9.1 的裸流解复用将上述最后两个 AU 合成一包，直接解码只交付前 10 个窗口。按原始包界逐 AU 送入 libavcodec 63.24.100 可得到全部 11 个窗口，输出与显式零窗口参考逐值相同。对照程序将原始 AU 分别放入 Matroska 块，用 FFmpeg 的 `-fflags +noparse+nofillin` 保持包界，再与零窗口参考比较。另检查真实尾帧为 `FTYPE=0, SHORT=31`，对照帧为 `FTYPE=1, SHORT=31`。
+
+### 十种 AMODE、独立低频与物理帧长
+
+[声道与时间验证](../../tests/dts_core_layouts.py)使用 [libdcaenc v3](https://gitlab.com/patrakov/dcaenc/-/tree/v3) 的原始输出。九种 Core 时钟各取 [表 5-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的 AMODE 0 至 9，均带独立 LFE。每条流输入八个 512 帧窗口，结束调用再输出一个完整窗口。各全频通道使用独立双音，LFE 用跨窗口变幅的低频正弦。AMODE 1 分别选择 A 与 B 并保留公共 LFE。AMODE 4 交付 Lt/Rt 两路。AMODE 5、6、7 分别含前中置、后中置或两者。
+
+| 封装 | FILTS | 48 kHz 请求码率（bit/s） | 逻辑字节 / AU | 实际字节 / AU |
+| --- | ---: | ---: | ---: | ---: |
+| BE16 | 0 | 1,509,000 | 2,012 | 2,012 |
+| LE14 | 0 | 1,056,000 | 1,232 | 1,408 |
+| BE14 | 1 | 1,440,000 | 1,680 | 1,920 |
+| LE16 | 1 | 754,500 | 1,008 | 1,008 |
+
+其他时钟按采样率同比调节请求码率。另有 99 条序列逐 AU 从上述原件中选取相同位置的完整编码包，81 条切换封装、码率和滤波器，18 条在固定 FILTS 下切换 AMODE 2 与 3。全部原件和拼接序列的 SUMF、SUMS 均为 0。
+
+| 输入 | 序列 | 呈现 | 全频逐位相同 | LFE 逐位相同 |
+| --- | ---: | ---: | ---: | ---: |
+| 连续原件 | 360 | 396 | 4,644,864 | 1,824,768 |
+| 完整 AU 拼接 | 99 | 108 | 1,244,160 | 497,664 |
+
+样值按各次呈现累计，含 912,384 个终止窗口样值。C 读取器经 Python 绑定按字节流接收原件，逐 AU 对照编码器返回的实际字节数、源偏移、样本时钟与扬声器身份。拼接组再从 AU 8、4、2、1 起读，各预卷前一个 AU。分别送入目标 AU 的前 9、5、3、2 个字节，复制状态并销毁原读取器。432 次后缀读取的 4,064,256 个声道值全部一致。该组编码关闭 ADPCM，单 AU 预卷覆盖 QMF 与 LFE 的滤波历史。
+
+**全频参考。** 直接编码的声道用 FFmpeg 9.1 逐包定点输出。和差组另外运行[离线程序](../../tests/fixtures/dts_core_pairs.c)，在 [dcadec 0.2.0](https://github.com/foo86/dcadec/blob/v0.2.0/libdcadec/core_decoder.c#L1135-L1150) 的解析与合成之间按 C.3.5 还原 $L=M+S$、$R=M-S$。另一解码上下文保留原版合成后和差处理，其两路输出与 FFmpeg 定点结果逐位相同。下表记录两种顺序的差异。OOA 的两路全频样值均与合成前变换参考一致。
+
+| 输入 | 比较声道值 | 两种次序有差异 | 最大绝对差（Q23） |
+| --- | ---: | ---: | ---: |
+| 36 条原始 AMODE 3 | 331,776 | 280,162 | 81 |
+| 18 条 AMODE 3、2 切换序列 | 165,888 | 113,212 | 4,333,489 |
+
+共 414 个 AMODE 3 窗口，每个窗口均有 M、S 同时非零的子带样点。切回直接编码的 36 处边界上，前一帧滤波尾音仍在延续。前 480 帧的 34,560 个声道值有 34,335 个随处理次序变化，最后 32 帧相同。组内对照使用 dcadec 的定点合成器，与 OOA 的[响应测量](../../third_party/etsi/README.md#dts-core-响应测量)有共同来源。
+
+**低频参考。** 从[编码器写入的子帧](https://gitlab.com/patrakov/dcaenc/-/blob/v3/dcaenc.c#L861-905)读取八个有符号码值和尺度索引，按 [§5.6](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=39) 用 D.1.2 尺度和 0.035 量化步长恢复幅度。沿用 OOA 的 Q25 步长与 Q4 增益约定。每隔 64 个样本放置一个值，再用 D.8 的 512 个系数对整段信号直接卷积。所得结果与 FFmpeg 的标量浮点输出最大相差 1.0625 Q23，与另一组定点低频系数的输出最大相差 161,305 Q23。
+
+复验需要 FFmpeg 9.1、NumPy、Poppler 的 `pdftotext`、启用原生 Core 的共享库和[固定版本的标准 PDF 与 dcadec 源码](../../third_party/etsi/dts-pinned.json)。下例在独立工作目录使用 [libdcaenc 源码包](https://gitlab.com/patrakov/dcaenc/-/archive/v3/dcaenc-v3.tar.gz) 和 dcadec 静态库。两者只用于离线对照。
+
+```sh
+work=$(mktemp -d)
+tar -xzf "$DCAENC_ARCHIVE" -C "$work"
+tar -xzf "$DCADEC_ARCHIVE" -C "$work"
+(
+  cd "$work/dcaenc-v3"
+  touch config.h
+  cc -O2 gentables.c -lm -o gentables
+  ./gentables > math_tables.c
+  cc -O2 -fPIC -shared dcaenc.c math_tables.c -lm -o "$work/libdcaenc.so"
+)
+decoder="$work/dcadec-0.2.0"
+make -C "$decoder" lib -j1
+cc -std=c11 -O2 -I"$decoder" tests/fixtures/dts_core_pairs.c "$decoder/libdcadec/libdcadec.a" -lm -o "$work/pairs"
+python3 -B tests/dts_core_layouts.py "$OOA_LIBRARY" "$work/libdcaenc.so" "$DTS_PDF" "$work/pairs"
+```
 
 ### 原生和差 Core 与自写 XBR
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from cli_tests import get_bits
+from cli_tests import get_bits, matroska_tracks, mkv_audio
 from streams_oracle import compare_core_pcm, encode, worker
 from fixtures.dts_embedded import embedded, split_core
 
@@ -222,8 +222,21 @@ def stereo_noise(frames, seed):
     return [(a + 2*b + c) * 1024 for a, b, c in zip(noise, noise[2:], noise[4:])]
 
 
-def compare_dcaenc(tool, library, ffmpeg, predictive):
-    """libdcaenc v3 accepts precomputed M/S in mode 3 and can emit a full flush AU."""
+def packet_reference(ff, packets, rate, channels, *, fixed=True):
+    # The raw DTS parser combines a normal AU with libdcaenc's FTYPE=0
+    # flush. Preserve the encoder boundaries in one Matroska block per AU.
+    track = mkv_audio(b'A_DTS', channels=channels, rate=rate)
+    blocks = [(1, round(i * 512000 / rate), packet, 0) for i, packet in enumerate(packets)]
+    options = ['-flags', '+bitexact'] if fixed else ['-cpuflags', '0']
+    pcm = subprocess.check_output([*ff, *options, '-fflags', '+noparse+nofillin',
+                                   '-f', 'matroska', '-i', 'pipe:0', '-f', 'f32le', 'pipe:1'],
+                                  input=matroska_tracks([track], blocks))
+    if len(pcm) != len(packets) * 512 * channels * 4:
+        raise AssertionError(f'{rate} Hz: incomplete packetized Core reference')
+    return pcm
+
+
+def load_dcaenc(library):
     lib = ct.CDLL(str(library.resolve()))
     ctx, octets = ct.c_void_p, ct.POINTER(ct.c_uint8)
     lib.dcaenc_create.argtypes = [ct.c_int] * 4
@@ -231,37 +244,49 @@ def compare_dcaenc(tool, library, ffmpeg, predictive):
     lib.dcaenc_input_size.argtypes = lib.dcaenc_output_size.argtypes = [ctx]
     lib.dcaenc_convert_s32.argtypes = [ctx, ct.POINTER(ct.c_int32), octets]
     lib.dcaenc_destroy.argtypes = [ctx, octets]
+    lib.dcaenc_channel_config_to_count.argtypes = [ct.c_int]
+    return lib
 
+
+def encode_dcaenc(lib, rate, flags, mode, bitrate, signal, *, flush=True):
+    handle = lib.dcaenc_create(rate, mode, bitrate, flags)
+    if not handle:
+        raise ValueError(f'libdcaenc rejected rate={rate}, mode={mode}, flags={flags}')
+    packets = []
+    try:
+        channels = lib.dcaenc_channel_config_to_count(mode) + bool(flags & 4)
+        size = 512 * channels
+        if lib.dcaenc_input_size(handle) != 512 or len(signal) % size:
+            raise ValueError('expected complete 512-frame encoder input blocks')
+        output = (ct.c_uint8 * lib.dcaenc_output_size(handle))()
+        block = ct.c_int32 * size
+        samples = signal if flush else signal + [0] * size
+        for pos in range(0, len(samples), size):
+            written = lib.dcaenc_convert_s32(handle, block(*samples[pos:pos+size]), output)
+            if written != len(output):
+                raise ValueError('libdcaenc returned a short frame')
+            packets.append(bytes(output))
+    finally:
+        written = lib.dcaenc_destroy(handle, output if flush and packets else None)
+    if flush:
+        if written != len(output):
+            raise ValueError('missing libdcaenc flush frame')
+        packets.append(bytes(output))
+    if (flags & 3) == 2 and any((p[7] & 15) * 4 + (p[8] >> 6) != mode or p[12] & 0x30 for p in packets):
+        raise AssertionError('expected the selected AMODE and clear SUMF/SUMS')
+    return packets
+
+
+def compare_dcaenc(tool, library, ffmpeg, predictive):
+    """libdcaenc v3 accepts precomputed M/S in mode 3 and can emit a full flush AU."""
+    lib = load_dcaenc(library)
     # Independent, band-limited stereo with nonzero samples in the final
     # window. Both transformations are exact on these signed integers.
     lr = stereo_noise(8 * 512, 2026)
     ms = [v for left, right in zip(lr[::2], lr[1::2]) for v in ((left + right) // 2, (left - right) // 2)]
 
     def encode_pair(rate, flags, mode, flush, *, bitrate=1411200, signal=ms):
-        handle = lib.dcaenc_create(rate, mode, bitrate, flags)
-        if not handle:
-            raise ValueError(f'libdcaenc rejected rate={rate}, mode={mode}, flags={flags}')
-        packets = []
-        try:
-            if lib.dcaenc_input_size(handle) != 512:
-                raise ValueError('expected a 512-frame encoder')
-            output = (ct.c_uint8 * lib.dcaenc_output_size(handle))()
-            block = ct.c_int32 * 1024
-            samples = signal if flush else signal + [0] * 1024
-            for pos in range(0, len(samples), 1024):
-                written = lib.dcaenc_convert_s32(handle, block(*samples[pos:pos+1024]), output)
-                if written != len(output):
-                    raise ValueError('libdcaenc returned a short frame')
-                packets.append(bytes(output))
-        finally:
-            written = lib.dcaenc_destroy(handle, output if flush and packets else None)
-        if flush:
-            if written != len(output):
-                raise ValueError('missing libdcaenc flush frame')
-            packets.append(bytes(output))
-        if (flags & 3) == 2 and any((p[7] & 15) * 4 + (p[8] >> 6) != mode or p[12] & 0x30 for p in packets):
-            raise AssertionError('expected the selected AMODE and clear SUMF/SUMS')
-        return packets
+        return encode_dcaenc(lib, rate, flags, mode, bitrate, signal, flush=flush)
 
     def read(packets, rate, mode='dts-core'):
         raw, info = worker(tool, mode, b''.join(packets), 'decode')
@@ -325,9 +350,9 @@ def compare_dcaenc(tool, library, ffmpeg, predictive):
                 types = [(int.from_bytes(seq[-1][4:6], order) >> shift) & 63 for seq in (raw, zero)]
                 if types != [31, 63]:
                     raise AssertionError(f'{rate} Hz, flags={flags}: expected a terminal and a regular AU')
-                fixed = decode_pair(ff, b''.join(zero))
-                if len(fixed) != len(raw) * 512 * 2 * 4:
-                    raise AssertionError(f'{rate} Hz, flags={flags}: incomplete dual-mono reference')
+                fixed = packet_reference(ff, raw, rate, 2)
+                if fixed != decode_pair(ff, b''.join(zero)):
+                    raise AssertionError(f'{rate} Hz, flags={flags}: terminal and zero-input references differ')
                 values += check_dual(tool, rate, b''.join(raw), fixed, tail=True)
 
             # Same encoded subbands, distinct speaker-domain histories.
