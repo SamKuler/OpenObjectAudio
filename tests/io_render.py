@@ -18,8 +18,9 @@ from dts_hd_markers import branch_points
 from dts_hd_mp4_cli import hd
 from dts_mix_host_cli import mp4 as mix_movie
 from fixtures.ac4_associated import frame, mix_dsi
-from fixtures.dts_embedded import split
-from fixtures.dts_mix import Direct, mix_au, stereo_mix
+from fixtures.dts_embedded import alignment_parts, split
+from fixtures.dts_hd_file import aupr, programmes
+from fixtures.dts_mix import Direct, mix_au, stereo_mix, with_timecode
 from python_wrapper_tests import preload_sanitizer
 
 
@@ -212,6 +213,54 @@ class FileRender(unittest.TestCase):
         with self.assertRaises(ooa.Error) as caught:
             render(branches=(("start", 1), (1, 2)), on_block=blocks.append)
         self.assertEqual((caught.exception.status, blocks), (-2, []))
+
+    def test_dts_branch_core_return(self):
+        if not (args.cli and args.fixture):
+            self.skipTest("needs DTS branch rendering")
+        # ID 0 is a continuous, split Core. Play its return twice, with
+        # the earlier portion in between. Each visit starts on the same
+        # sample of the original coded timeline, including the QMF tail.
+        cores = hd(self.root / "core-varying.dts", repeat=2).samples
+        other = cores[1:] + cores[:1]
+        parts = alignment_parts(cores, 2, kind=19, mix=True)
+        masks = (5, 5, 6, 6, 5, 5)
+        source = self.root / "return.dtshd"
+        delay = 17
+        n = len(cores) * 512 - 39
+
+        def write(parts, *, last_stamp=5 * 512):
+            units = [mix_au((stem, b, b), (None, None, Direct(0, secondary=False)),
+                            masks=(mask,)) for stem, b, mask in zip(parts, other, masks)]
+            units[4] = with_timecode(units[4], 4 * 512)
+            units[5] = with_timecode(units[5], last_stamp)
+            header = aupr(0, len(cores), 48000, 512, delay, n)
+            data, start = programmes(b"".join(units), [header], metadata=branch_points([4]))
+            source.write_bytes(data)
+            return start + sum(map(len, units[:4]))
+
+        def reference(name, units):
+            path = self.root / name
+            path.write_bytes(b"".join(units))
+            return self.decode("dts-core", path)[1]
+
+        write(parts)
+        render = partial(lib.dts_branch, source, layout="2.0", profile="native_exss_mix_v1")
+        a, b = reference("first.dts", cores), reference("second.dts", other)
+        cut = 2 * 512 * 8
+        full = a[:cut] + b[cut:2 * cut] + a[2 * cut:(delay + n) * 8]
+        expected = full[2 * cut:] + full[delay * 8:]
+        result = render(branches=((0, "end"), ("start", 0), (0, "end")))
+        self.assertEqual((result.sample_rate, result.frames, result.roles), (48000, len(expected) // 8, (0, 1)))
+        self.assertTrue(result.pcm.tobytes() == expected)
+
+        # Lose the inactive frame's continuation, or skip one interval
+        # during the resumed frame. Neither path can publish a prefix.
+        for stems, last in (((*parts[:3], parts[2], *parts[4:]), 5 * 512), (parts, 6 * 512)):
+            reentry = write(stems, last_stamp=last)
+            blocks = []
+            with self.assertRaises(ooa.Error) as caught:
+                render(branches=(("start", 0), (0, "end")), on_block=blocks.append)
+            self.assertEqual((caught.exception.status, caught.exception.diagnostic["byte"], blocks), (-4, reentry, []))
 
 
 if __name__ == "__main__":

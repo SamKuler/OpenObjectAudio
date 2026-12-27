@@ -113,6 +113,18 @@ def mix_au(cores, controls, *, channels=None, order=None, masks=(3, 1, 2), layou
     return header + pack('>H', crc_hqx(header[5:], 0xffff)) + payload
 
 
+def with_timecode(layer, timestamp, gap=0):
+    """Insert the Table 7-2 decoder timecode in a short ExSS header with static fields."""
+    length = ((int.from_bytes(layer[5:7], 'big') >> 5) & 255) + 1
+    payload = layer[length:]
+    original = bits((8 * (length - 2), int.from_bytes(layer[:length - 2], 'big')))
+    length += 8 - gap
+    body = original[:43] + bits((8, length - 1), (16, length + len(payload) - 1))
+    body += original[67:73] + '1' + bits((36, timestamp)) + original[74:]
+    header = int(body.ljust(8 * (length - 2), '0'), 2).to_bytes(length - 2, 'big')
+    return header + pack('>H', crc_hqx(header[5:], 0xffff)) + payload
+
+
 def stereo_pairs(cores):
     if isinstance(cores, bytes):
         cores = tuple(cores[i:i + 192] for i in range(0, len(cores), 192))

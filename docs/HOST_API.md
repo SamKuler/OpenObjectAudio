@@ -446,14 +446,16 @@ ooa_dts_config cfg = {
 
 ABI 1.48 起，原生读取器可在[多个 ExSS 子流](formats/dts.md#跨子流节目)中按最高层目录选择节目。`exss_presentation` 仍取 0 至 7。一个物理 AU 包含所有子流，整包模式每次提交整个 AU。跨子流时，逻辑资产 ID 为 `8 * 子流编号 + 子流内资产编号`。例如掩码 `0x101` 选择 ExSS 0 和 1 各自的资产 0。`exss_asset_mask`、`exss_drc` 和 `exss_xll` 使用同一编号。单独读取一个活动资产时，按其编码选择对应的原生读取器。
 
-ABI 1.123 起，混音节目可在各层完整声明目录的共同边界[切换主床和补充资产](formats/dts.md#分段切换混音资产)。输出时钟和扬声器顺序保持一致。连续资产按逻辑 ID 延续解码历史，主副角色互换时须显式指定新的缩放或混音矩阵。独立 XLL 需要自足起点，首次出现的内嵌 Core 需要独立预测和完整帧。`exss.asset`、`exss_asset_mask`、`exss_drc` 与 `exss_xll` 跟随实际交付组。
+ABI 1.123 起，混音节目可在各层完整声明目录的共同边界[切换主床和补充资产](formats/dts.md#分段切换混音资产)。输出时钟和扬声器顺序保持一致。连续资产按逻辑 ID 延续解码历史，主副角色互换时须显式指定新的缩放或混音矩阵。独立 XLL 需要自足起点，中途首次出现并直接加入的内嵌 Core 需要独立预测和完整帧。`exss.asset`、`exss_asset_mask`、`exss_drc` 与 `exss_xll` 跟随实际交付组。
+
+当前混音读取器支持持续传输的纯 Core 在[停用期间预卷](formats/dts.md#停用期间的-core-预卷)。切回时沿用该 ID 自身的解码历史，复用原有的呈现选项与帧信息。
 
 ABI 1.49 起，核对 `api.abi_minor >= 49` 和 `OOA_DTS_NATIVE_CORE` 后，可在节目选择标志上追加 `OOA_DTS_EXSS_MIX_RESAMPLE`，也可同时启用下文的压缩比例。省略转换标志时仍要求各资产采样率相同。CLI 能力名为 `dts_exss_mix_resample`，`--dts-native-mix --presentation N` 在支持时自动启用。
 
 - [异频节目](formats/dts.md#异频资产)按首个物理 AU 中最低活动资产 ID 的采样率输出。ABI 1.124 支持在启用 `OOA_DTS_EXSS_MIX_RESAMPLE` 时切换到异频主轨。预卷可确定初始时钟，重置后由新序列首个 AU 重新确定。检查 ABI 次版本及 `written_size` 后读取 `exss_mix_lookahead_samples`。该字段占用部分平台旧结构的尾部填充，仅按结构大小判断会误读旧库。ABI 1.49 支持 48/96 kHz，1.50 追加 44.1/88.2 kHz。`api.abi_minor >= 94` 时，同一开关接受 32、44.1、48 kHz 三个时钟族内的[多路组合](formats/dts.md#异频资产)，需要各路对应的解码器。外置 Core 可提供 11.025 kHz 主时钟。
 - `exss_mix_lookahead_samples` 是所有转换器换算成输出样本后的最大前瞻，同频为 0。例如 192 kHz 主资产与 12、96 kHz 两路混音，分别需要 640、80 个输出样本，报告 640。PCM 时间轴已补偿，宿主按实际交付样本数推进。
 - 异频时 `dts_push` 收齐首组返回 `OOA_NEED_INPUT`，收齐后续组后交付前一组。无分片时每组一个 AU。分片时沿用下文的共同边界，组长可以变化。帧的源位置、字节数、采样范围和 DRC/XLL 掩码均对应实际交付的组，排除预卷。
-- `dts_clone` 保留滤波历史、待交付组和部分输入。`dts_finish` 排出末组，继续调用至 `OOA_END`。缺少 Core 分片时报告 `OOA_TRUNCATED`。持续同频的节目在本组收齐时交付。首次异频转换后保留一组输入直至排空。恢复同频时，本组 FIR 前瞻 `exss_mix_lookahead_samples` 归零。
+- `dts_clone` 保留滤波历史、待交付组和部分输入。`dts_finish` 排出末组，继续调用至 `OOA_END`。活动资产缺少 Core 分片时报告 `OOA_TRUNCATED`。持续同频的节目在本组收齐时交付。首次异频转换后保留一组输入直至排空。恢复同频时，本组 FIR 前瞻 `exss_mix_lookahead_samples` 归零。
 
 ABI 1.44 起，可在 `required_flags` 中同时设置 `OOA_DTS_SELECT_EXSS_PRESENTATION | OOA_DTS_EXSS_MIX_DRC_PERCENT`，并将 `exss_mix_drc_percent` 设为 0 至 100 的整数。此设置只适用于 `OOA_DTS_NATIVE_EXSS_MIX_V1`。省略比例标志时，库按 100% 请求[混音前压缩](formats/dts.md#混音前动态范围压缩)。显式设置 0 时保留混音矩阵、声道缩放和后级增益。能力查询使用 `api.abi_minor >= 44` 和 `OOA_DTS_NATIVE_CORE`。比例标志仅供读取器配置使用。
 

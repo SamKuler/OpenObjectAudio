@@ -14,8 +14,8 @@ from dts_express_container import mkv_entry, movie
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track
-from fixtures.dts_embedded import alignment_parts, asset, bits, multiplex, omit_static, split
-from fixtures.dts_mix import Direct, Matrix, mix_au
+from fixtures.dts_embedded import alignment_parts, asset, bits, core_parts, low_rate_core, multiplex, omit_static, split
+from fixtures.dts_mix import Direct, Matrix, mix_au, with_timecode
 
 
 def substream(parts, controls, *programmes, **kwargs):
@@ -368,33 +368,68 @@ class Substreams(unittest.TestCase):
         self.decode([lower + middle + upper], reject=True)
 
     def test_alignment_and_timecode(self):
-        def timed(layer, timestamp, gap=0):
-            length = ((int.from_bytes(layer[5:7], 'big') >> 5) & 255) + 1
-            payload = layer[length:]
-            original = bits((8 * (length - 2), int.from_bytes(layer[:length - 2], 'big')))
-            length += 8 - gap
-            body = original[:43] + bits((8, length - 1), (16, length + len(payload) - 1))
-            body += original[67:73] + '1' + bits((36, timestamp)) + original[74:]
-            header = int(body.ljust(8 * (length - 2), '0'), 2).to_bytes(length - 2, 'big')
-            return header + pack('>H', crc_hqx(header[5:], 0xffff)) + payload
-
         a, b = self.cores[:2]
         lower = mix_au((a,), (None,), masks=(1,))
         upper = substream((b,), (Direct(49),), (1, 1))
         _, expected = self.decode([mix_au((a, b), (None, Direct(49)))])
         stamp = 123456789
         for gap in (1, 2, 3):
-            layer = timed(lower, stamp, gap) + bytes(gap)
-            packet = layer + timed(upper, stamp)
+            layer = with_timecode(lower, stamp, gap) + bytes(gap)
+            packet = layer + with_timecode(upper, stamp)
             self.assertEqual(self.decode([packet])[1], expected)
-            self.decode([layer + timed(upper, stamp + 512)], reject=True)
-            self.decode([layer[:-1] + b'\x01' + timed(upper, stamp)], reject=True)
+            self.decode([layer + with_timecode(upper, stamp + 512)], reject=True)
+            self.decode([layer[:-1] + b'\x01' + with_timecode(upper, stamp)], reject=True)
             if args.library:
                 lib = ooa.Library(args.library)
                 with lib.dts_reader(presentation='native_exss_mix_v1', exss_presentation=0) as reader:
                     frame, = reader.decode([bytes([v]) for v in packet])
                     with frame:
                         self.assertEqual(frame.dts_info().access_unit_bytes, len(packet))
+
+        # Upper-layer ID 0 leaves and returns over midnight. One omitted
+        # timestamp still advances the decoder clock by 512 ticks.
+        lower = mix_au((a, b), (None, Direct(61, secondary=False)), masks=(3,))
+        on = lower + substream((b,), (Direct(61),), (3, 1))
+        off = lower + substream((b,), (None,), (3, 0))
+        start = 86400 * 48000 - 1024
+        plain = [on, off, off, on]
+        stamped = [with_timecode(lower, t) + u[len(lower):] if t is not None else u
+                   for u, t in zip(plain, (start, None, 0, 512))]
+        self.assertEqual(self.decode(stamped)[1], self.decode(plain)[1])
+        for i in (1, 2, 3):
+            jumped = list(stamped)
+            jumped[i] = with_timecode(lower, 1024) + plain[i][len(lower):]
+            self.decode(jumped[:3])
+            self.decode(jumped, reject=True)
+
+    def test_split_core_return_clock(self):
+        # ID 8 returns on AU 8 with just its sync word. Its first Core
+        # closes on AU 9, while the primary holds the group through AU 11.
+        cores = (self.cores * 2)[:12]
+        primary = alignment_parts(cores, 4, kind=19, mix=True)
+        returning = alignment_parts(cores[::-1], 2, kind=19, mix=True)
+
+        def programme(jump=12, change=12):
+            packets = []
+            for i, (a, b, c) in enumerate(zip(primary, cores, returning)):
+                lower = mix_au((a, b), (None, Direct(61, secondary=False)), masks=(3,))
+                upper = substream((c,), (Direct(61),), (3, int(i < 4 or i >= 8)),
+                                  pcm_bits=(16 if i >= change else 24,))
+                # The sync fragment omits its timecode. The continuation
+                # crosses midnight and must still match the AU clock.
+                stamp = ((i - 9 + int(i >= jump)) * 512) % (86400 * 48000)
+                packets.append((lower if i == 8 else with_timecode(lower, stamp)) + upper)
+            return packets
+
+        _, reference = self.decode(programme())
+        for skip in (0, 8, 9):
+            with self.subTest(preroll=skip):
+                self.decode(programme(jump=9), skip=skip, reject=True)
+                self.decode(programme(change=9), skip=skip, reject=True)
+                # The following Core is already continuously active. Its
+                # header can change even within this same delivery group.
+                _, pcm = self.decode(programme(jump=10, change=10), skip=skip)
+                self.assertEqual(pcm, reference[skip * 512 * 8:])
 
     def split_mix(self):
         main = alignment_parts(self.cores, 4, kind=19, mix=True)
@@ -436,6 +471,44 @@ class Substreams(unittest.TestCase):
                 ('partial asset', extra[:-1])):
             with self.subTest(name=name):
                 self.decode([base + suffix], reject=True)
+
+    def test_inactive_core_checkpoint(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        # Asset 8 leaves the mix after AU 1. Its next frame starts with
+        # four bytes in AU 2. That split must not group the active pair.
+        parts = [part for core in self.cores[:4]
+                 for part in core_parts(low_rate_core(core, 24000, subframes=2), 2, cuts=(4,), mix=True)]
+        units = []
+        for i, (a, b, part) in enumerate(zip(self.cores, reversed(self.cores), parts)):
+            lower = mix_au((a, b), (None, Direct(61, secondary=False)), masks=(3,))
+            upper = substream((part,), (Direct(61),), (3, int(i < 2 or i >= 6)), rates=(24000,))
+            units.append(lower + upper)
+        _, expected = self.decode(units)
+        library = ooa.Library(args.library)
+        with library.dts_reader(presentation='native_exss_mix_v1', exss_presentation=0,
+                                exss_mix_resample=True, input_mode='access_unit') as reader:
+            for packet in units[:2]:
+                self.assertEqual(reader.push(packet), (len(packet), None))
+            prefix = bytearray(units[2])
+            _, first = reader.push(prefix)
+            with first:
+                self.assertEqual(first.info().sample_count, 1024)
+            prefix[:] = bytes(len(prefix))
+            clone = reader.clone(47)
+        pcm = bytearray()
+        with clone:
+            for i, frame in enumerate(clone.decode(units[3:]), start=2):
+                with frame:
+                    info, meta = frame.info(), frame.dts_info()
+                    count = 2 if i == 6 else 1
+                    self.assertEqual((info.epoch, info.start_sample, info.sample_count), (47, i * 512, count * 512))
+                    self.assertEqual((info.source_byte_offset, meta.access_unit_bytes),
+                                     (sum(map(len, units[:i])), sum(map(len, units[i:i + count]))))
+                    self.assertEqual((meta.exss_asset_mask, meta.exss_mix_lookahead_samples),
+                                     (0x103, 80) if i == 6 else (3, 0))
+                    pcm.extend(b''.join(pack('<ff', *pair) for pair in zip(*frame.copy().planes)))
+        self.assertTrue(pcm == expected[1024 * 8:])
 
     def test_host_mix_segment_boundaries(self):
         if not args.library:

@@ -1397,6 +1397,58 @@ class MixedAudio(unittest.TestCase):
         self.check_drc(report, 4, rev2=4, percent=50)
         self.compare(units, expected[1024:], preroll=2, mask=5, percent=50, relative=1e-6)
 
+    def test_returning_core(self):
+        # ID 2 starts inactive and later returns with a new matrix. It
+        # receives only a sync word in the first AU of every coded frame.
+        # The other two tracks must still play one AU at a time in the gap.
+        bed = (self.cores * 5)[:14]
+        extra = (self.alt * 5)[:14]
+        voice = tuple(reversed(extra))
+        parts = (alignment_parts(voice[:4], 2, kind=19, mix=True) +
+                 alignment_parts(voice[4:12], 8, kind=19, mix=True) +
+                 alignment_parts(voice[12:], 2, kind=19, mix=True))
+        masks = (3, 3, 7, 7) + (3,) * 8 + (7, 7)
+        expected = []
+        for i, (a, b, c) in enumerate(zip(self.source(bed), self.source(extra), self.source(voice))):
+            if masks[i // 512] == 3:
+                c = (0., 0.)
+            elif i < 4 * 512:
+                c = c[::-1]
+            expected.append(tuple(x + y + z for x, y, z in zip(a, b, c)))
+        for unmapped in ((), (2,)):
+            units = []
+            for i, values in enumerate(zip(bed, extra, parts)):
+                route = Matrix(61, IDENTITY[::-1] if i == 2 else IDENTITY) if i in (2, 12) else None
+                units.append(mix_au(values, (None, Direct(61), route), masks=(masks[i],),
+                                    unmapped=unmapped, order=(2, 0, 1) if i % 2 else (1, 2, 0)))
+            with self.subTest(unmapped=unmapped):
+                self.compare(units, expected, mask=7, relative=0)
+                self.compare(units, expected[12 * 512:], mask=7, preroll=12, relative=0)
+
+    def test_core_discontinuity(self):
+        a, b, c = self.cores
+        controls = (None, Direct(61), Matrix(61, IDENTITY))
+
+        def packet(stem, mask=3, **opts):
+            return mix_au((a, b, stem), controls, masks=(mask,), **opts)
+
+        active = packet(c, 7)
+        bad = bytearray(c)
+        bad[9] |= 16  # An invalid fixed bit inside the inactive Core.
+        split = core_parts(joined_core((a, b)), 2, cuts=(4,), mix=True)
+        for gap in (packet(bad), packet(c, order=(0, 1)), packet(c, unmapped=(2,)),
+                    packet(split[0]), packet(split[1]), packet(c, pcm_bits=(24, 24, 16))):
+            # A later complete frame cannot repair missing predictor or
+            # QMF history. It remains safe to finish the other programme.
+            prefix = [active, gap, packet(c)]
+            self.decode(prefix, '--presentation', '0')
+            self.decode([*prefix, active], '--presentation', '0', reject=True)
+        # Re-entry cannot abandon the second half of a split window or
+        # inherit a supplementary control from a previous active run.
+        self.decode([active, packet(split[0]), active], '--presentation', '0', reject=True)
+        no_send = mix_au((a, b, c), (*controls[:2], None), masks=(7,))
+        self.decode([active, packet(c), no_send], '--presentation', '0', reject=True)
+
     def test_segment_xll_matrix_and_prefetch(self):
         # ID 2 has already received the start of its next XLL frame when
         # the directory inserts a new matrix input ahead of it.
@@ -1494,6 +1546,23 @@ class MixedAudio(unittest.TestCase):
                 rejoin = mix_au((c, lossless, lossless), controls, masks=(5, 6))
                 self.decode([other], '--presentation', '0')
                 self.decode([other, rejoin], '--presentation', '0', reject=True)
+
+    def test_preceding_core_return(self):
+        # An explicit reference and an omitted descriptor can name the
+        # same leading Core. Its history stays separate from the second
+        # primary, whose own embedded Core remains present throughout.
+        descriptor = (bits((4, 0), (12, 1)), bytes(4))
+        masks = (5, 6, 6, 5, 6, 5)
+        a, b = self.cores * 2, self.alt * 2
+        wanted = [x if masks[i // 512] & 1 else y
+                  for i, (x, y) in enumerate(zip(self.source(a), self.source(b)))]
+        for explicit in (False, True):
+            units = []
+            for i, (main, alt, mask) in enumerate(zip(a, b, masks)):
+                order = (1, 2, 0) if bool(i % 2) == explicit else (2, 1)
+                units.append(main + mix_au((descriptor, alt, main), (None, None, Direct(0, secondary=False)),
+                                           order=order, masks=(mask,)))
+            self.compare(units, wanted, mask=7, relative=0)
 
     def test_primary_clock_and_speaker_continuity(self):
         # The two possible beds are valid individually but the output
@@ -1617,8 +1686,8 @@ class MixedAudio(unittest.TestCase):
         pred[10] |= 1  # HFLAG allows the previous Core's ADPCM state.
         high = xll(split(self.high_units()[0])[1])
         residual = xll(split((self.root / 'xll-residual.dts').read_bytes())[1])
-        for case, first, join in (
-                ('previously inactive Core', packet(c, 3), packet(c)),
+        for case, *sequence in (
+                ('new inactive predictor', primary, packet(pred, 3), packet(c)),
                 ('predictor', primary, packet(pred)),
                 ('missing controls', primary, packet(xll(), control=None)),
                 ('incomplete sync', primary, packet(xll(payload[:4]))),
@@ -1627,7 +1696,7 @@ class MixedAudio(unittest.TestCase):
                 ('dormant clock change', packet(xll(), 3), packet(high, rate=96000)),
                 ('stream switch', packet(xll(), 3), packet(xll(stream_id=4)))):
             with self.subTest(case=case):
-                self.decode((first, join), '--presentation', '0', reject=True)
+                self.decode(sequence, '--presentation', '0', reject=True)
         # Changing the set before all Core fragments arrive would leave
         # some members with a partial prediction window.
         split_main = core_parts(joined_core((a, b)), 2, mix=True)

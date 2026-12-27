@@ -242,12 +242,67 @@ void combine(DtsPcmResult& main, const DtsPcmResult& extra, const Gains& previou
     }
 }
 
+// Keep a continuously transmitted Core's synthesis and prediction state.
+// A split frame needs only its own unfinished bytes during preroll.
+struct CoreTrack {
+    HdLayout layout;
+    CoreSpan fragments;
+    bool priming{}, needs_start{};
+    unsigned reentry_aus{};
+
+    static HdLayout identity(const DtsHdFrame& hd, const DtsHdAsset& asset) {
+        // Separate Core has an optional descriptor. Its own header binds
+        // the clock and channel arrangement in CoreDecoder. An embedded
+        // Core always has an ExSS channel count, distinguishing the two.
+        if (asset.component_mask != static_cast<unsigned>(DtsHdComponentKind::core))
+            return {hd.reference_clock, hd.duration_samples};
+        return {hd.reference_clock, hd.duration_samples, asset.channels, asset.channel_mask,
+                asset.sample_rate, asset.pcm_bits};
+    }
+
+    bool prime(CoreDecoder& decoder, DtsAccessUnitResult& part, Bytes bytes) {
+        const auto count = fragments.count() + 1;
+        if (!fragments.push(part, bytes).empty()) return false;
+        priming = true;
+        if (fragments.pending()) return true;
+        // A new track introduced after the stream origin must start with
+        // HFLAG clear. The first fragment may contain only the sync word.
+        if (needs_start && (part.core.bytes[10] & 1)) return false;
+        needs_start = false;
+        // This interval covers the whole reconstructed coding window.
+        // No mixing or rate conversion is scheduled for these samples.
+        part.hd.duration_samples *= count;
+        const auto pcm = decoder.decode_asset(part, bytes, true);
+        if (count > 1) fragments.reset(); // Snapshots need only unfinished bytes.
+        return static_cast<bool>(pcm);
+    }
+
+    bool activate(const DtsHdFrame& hd, const DtsHdAsset& asset, bool continuous) {
+        const auto current = identity(hd, asset);
+        const bool returning = std::exchange(priming, false);
+        if (returning) {
+            if (fragments.pending() || layout != current) throw "unsupported_dts_mix_asset_history"sv;
+            // CoreSpan checked the layout of every fragment. Follow the
+            // clock through this asset's first coding window, which can
+            // close before the group's other assets. Separate Core is one AU.
+            reentry_aus = std::max(1u, asset.components[0].sync_distance);
+        }
+        if (reentry_aus) {
+            if (!continuous) throw "unsupported_dts_mix_asset_history"sv;
+            --reentry_aus;
+        }
+        layout = current;
+        return returning;
+    }
+};
+
 struct Voice {
     Source kind;
     Decoder decoder;
     Gains gains;
     unsigned rate{}, channels{};
     bool primary{};
+    std::optional<CoreTrack> core;
     // A switch can change the number of matrix inputs while earlier
     // intervals still await delivery. Drain each width in decode order.
     std::queue<MixResampler> resamplers;
@@ -261,8 +316,7 @@ struct Voice {
     }
 };
 
-// Only directory fields are available for inactive assets. A complete,
-// independent XLL frame can start a new mix interval unless a stream-ID
+// A complete, independent XLL frame can start a new mix interval unless a stream-ID
 // transition in the gap leaves the mute/fade state unresolved (§7.5.3.4).
 struct AssetHistory {
     struct XllIdentity {
@@ -340,6 +394,41 @@ struct ExssMixDecoder::State {
     std::uint64_t preroll_frames{};
     unsigned delivered{}, fallbacks{};
     CoreGroup group;
+    std::optional<std::uint64_t> next_time;
+
+    // §7.5.2. An optional decoder timestamp counts reference ticks
+    // since midnight. Carry the expectation across omitted timestamps.
+    bool advance_time(const DtsHdFrame& hd) {
+        const bool continuous = !hd.timecode || !next_time || hd.timecode == next_time;
+        if (hd.timecode) next_time = hd.timecode;
+        if (next_time)
+            *next_time = (*next_time + hd.duration_samples) % (86400ULL * hd.reference_clock);
+        return continuous;
+    }
+
+    // Invalid or missing inactive data disqualifies just this ID. Only a
+    // later attempt to select it can fail the requested presentation.
+    bool prime_core(const DtsAccessUnitResult& au, Bytes bytes, const DtsHdAsset* asset, bool first) {
+        if (asset && asset->component_mask != static_cast<unsigned>(DtsHdComponentKind::core) &&
+            asset->component_mask != 1) return false;
+        const auto id = asset ? asset->index : 0u;
+        auto entry = voices.find(id);
+        if (entry == voices.end() && history[id].declared) return false;
+        auto part = au;
+        if (!ExssSelection::select_asset(part, bytes, id).empty() ||
+            part.core.termination || part.core.extension_present) return false;
+        const bool matrix = asset && !asset->one_to_one;
+        if (matrix && (asset->representation_type || asset->component_mask == 1)) return false;
+        const auto kind = matrix ? Source::matrix_input : Source::core;
+        const auto layout = CoreTrack::identity(au.hd, part.asset());
+        if (entry == voices.end()) {
+            entry = voices.try_emplace(id, kind).first;
+            entry->second.core = CoreTrack{.layout = layout, .needs_start = !first};
+        }
+        auto& voice = entry->second;
+        if (!voice.core || voice.kind != kind || voice.core->layout != layout) return false;
+        return voice.core->prime(std::get<CoreDecoder>(voice.decoder), part, bytes);
+    }
 
     void select(const DtsHdFrame& hd, unsigned selected) {
         if (selected >= hd.presentation_count) throw "unsupported_dts_exss_presentation"sv;
@@ -396,6 +485,7 @@ struct ExssMixDecoder::State {
         const auto& hd = au.hd;
         const auto active = mask;
         const bool first = !outputs;
+        const bool continuous = advance_time(hd);
         auto& result = batch.intervals.emplace_back();
         auto& output = result.output;
         auto& xll = result.xll;
@@ -420,12 +510,17 @@ struct ExssMixDecoder::State {
                 throw "unsupported_dts_mix_asset_history"sv;
             auto& voice = entry->second;
             if (voice.kind != kind) throw "unsupported_dts_mix_codec_change"sv;
+            bool returning{};
+            if (kind == Source::core || kind == Source::matrix_input) {
+                if (!voice.core) voice.core.emplace();
+                returning = voice.core->activate(hd, asset, continuous);
+            }
             // A retained voice keeps its synthesis history when the lowest
             // active ID changes. A send matrix and a bed scale have different
             // domains, so crossing between them needs fresh controls.
-            const bool new_role = inserted || voice.primary != primary;
+            const bool new_role = inserted || returning || voice.primary != primary;
             if (!inserted && new_role) {
-                if (!mix.direct && !mix.matrix) throw "unsupported_dts_mix_missing_controls"sv;
+                if (!returning && !mix.direct && !mix.matrix) throw "unsupported_dts_mix_missing_controls"sv;
                 voice.gains = {};
             }
             voice.primary = primary;
@@ -531,11 +626,21 @@ struct ExssMixDecoder::State {
         // The preceding Core can be an implicit ID 0 in another programme.
         // Absence of its descriptor does not make a later ID 0 a new voice.
         bool implicit_core = au.has_core() && au.exss_offset;
+        unsigned retained = active;
         for (const auto& asset : std::span(hd.assets).first(hd.asset_count)) {
             if (!asset.index) implicit_core = false;
-            history[asset.index].observe(asset, active & (1u << asset.index));
+            const auto bit = 1u << asset.index;
+            if (!(active & bit) && continuous && prime_core(au, bytes, &asset, first)) retained |= bit;
+            history[asset.index].observe(asset, active & bit);
         }
-        if (implicit_core) history[0].observe_core();
+        if (implicit_core) {
+            if (!(active & 1) && continuous && prime_core(au, bytes, nullptr, first)) retained |= 1;
+            history[0].observe_core();
+        }
+        // The prior group's FIR may still need to drain this voice. Drop
+        // continuity now, and erase the voice only after delivery.
+        for (auto& [id, voice] : voices)
+            if (!(retained & (1u << id))) voice.core.reset();
         output.profile = DtsPcmProfile::exss_mix;
         output.xll_muted = output.xll_fade_in = false; // Report whole-mix flags at delivery.
         output.compatibility_fallback = xll.core_mask != 0;
@@ -678,7 +783,9 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
         // returning to native rate. Each push delivers at most one group.
         if (next.lookahead || holding()) std::swap(next, state.held);
         result = deliver(next);
-        std::erase_if(state.voices, [&](const auto& entry) { return !(state.mask & (1u << entry.first)); });
+        std::erase_if(state.voices, [&](const auto& entry) {
+            return !(state.mask & (1u << entry.first)) && !entry.second.core;
+        });
     }
     state.failed = false;
     return result;
