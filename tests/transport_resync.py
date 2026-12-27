@@ -187,13 +187,25 @@ class Resync(unittest.TestCase):
     def test_capture_starts_in_associated_service(self):
         # An associated payload is opaque even when it contains all
         # the bytes of a shorter stream-zero sequence.
-        foreign = bytearray(self.hd_carrier(wrap(tonal(2), groups=2, component_bytes=12000)))
+        payload = wrap(tonal(2), groups=2, component_bytes=12000)
+        foreign = bytearray(self.hd_carrier(payload))
         foreign[5] |= 0xe0
-        nested = self.hd_carrier(standalone(self.root / 'xll-stereo.dts', 2).samples[0])
+        au = standalone(self.root / 'xll-stereo.dts', 2).samples[0]
+        nested = self.hd_carrier(au)
         foreign[128:128 + len(nested)] = nested
         sync = pair()[0]
         self.receive(foreign, reject=True)
         self.check(foreign + uneven(sync, False), unit(sync, 'raw', skipped=len(foreign)))
+        # A plausible Pd alone cannot hide the inner Pa when the HD
+        # marker, AU size or alignment padding contradicts the envelope.
+        for at in (9, 12, 16, 18, 20 + len(payload)):
+            with self.subTest(at=at):
+                bad = bytearray(foreign)
+                bad[at] ^= 0x40
+                self.check(bad, unit(au, 'hd', skipped=128, frames=2048),
+                           tail=dict(type='trailing_discard', discarded_bytes=len(bad) - 128 - len(nested)))
+                bad[4] |= 0x80
+                self.receive(bad, reject=True)
 
     def pipe_relock(self, sync, initial, lost, *, initial_au=None, follow=None):
         if initial_au is None:
@@ -235,6 +247,15 @@ class Resync(unittest.TestCase):
                     self.assertEqual(proc.communicate(timeout=5)[0], b'')
                     self.assertEqual(proc.returncode, 0)
                 dst.unlink()
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_associated_hd_wrapper(self):
+        sync, predicted = pair()
+        # Pd is aligned and within the 65536-byte period. A zero marker
+        # or a length of four bytes rules out the entire claimed payload.
+        header = pack('<4H', 0xf872, 0x4e1f, 0x2511, 65512)
+        for body in (bytes(12), pack('<6H', 0x100, 0, 0, 0, 0xfefe, 4)):
+            self.pipe_relock(sync, uneven(sync, False), header + body, follow=predicted)
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_before_eof(self):

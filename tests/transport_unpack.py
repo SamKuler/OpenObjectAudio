@@ -11,6 +11,7 @@ import tempfile
 import unittest
 
 from dts_ace_mp4 import pair
+from dts_express import tonal, wrap
 from dts_express_container import express
 from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import track
@@ -158,6 +159,35 @@ class TypeIV(unittest.TestCase):
             damaged = bytearray(main)
             damaged[128:128 + len(unknown)] = unknown
             self.receive(damaged, reject=True)
+
+    def test_associated_hd_wrapper(self):
+        sync = pair()[0]
+        main = reference([sync], 16384, 1, 2, False)[0]
+        au = wrap(tonal(2), groups=2, component_bytes=255)
+        other = self.carrier([au], 'dts-hd-2ch')
+        wire = interleave(main, (3, 128, 65536, other))
+        self.check(wire, [sync], 'raw', 48000, 2, [(1024, 1, 2)])
+        # The next Pa may follow the end of Pd plus eight zero bytes.
+        # Zeros inside the 320-byte aligned packet cannot pay that gap.
+        follow = interleave(wire, (4, 128 + 320 + 8, 16384, main))
+        self.check(follow, [sync], 'raw', 48000, 2, [(1024, 1, 2)])
+        self.receive(interleave(wire, (4, 128 + 320, 16384, main)), reject=True)
+        # The AU ends in the high byte of the final carrier word. Check
+        # both its unused low byte and the extra 16-byte alignment fill.
+        for field in (9, 10, 16, 18, 20 + len(au) - 1, 20 + len(au) + 1):
+            bad = bytearray(wire)
+            bad[128 + field] ^= 0x40
+            self.receive(bad, reject=True)
+            bad[128 + 4] |= 0x80
+            self.check(bad, [sync], 'raw', 48000, 2, [(1024, 1, 2)])
+        for pd in (1, 8, 12, 23, 24, 25):
+            bad = bytearray(main)
+            bad[128:136] = pack('<4H', 0xf872, 0x4e1f, 0x2511, pd)
+            self.receive(bad, reject=True)
+        # Pd = 24 is reachable, but the AU still needs space for a sync word.
+        bad = bytearray(main)
+        bad[128:148] = pack('<10H', 0xf872, 0x4e1f, 0x2511, 24, 0x100, 0, 0, 0, 0xfefe, 2)
+        self.receive(bad, reject=True)
 
     def test_associated_alignment_before_ftoc(self):
         # Only the first fragment has an associated Pa off the eight-lane

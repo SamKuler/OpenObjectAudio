@@ -16,19 +16,24 @@ inline unsigned word(Bytes data, std::size_t pos) {
 }
 
 struct DtsIvHeader {
-    unsigned period_bytes{}, pd{}, payload_pos{};
+    unsigned period_bytes{}, pd{}, payload_pos{}, hd_size{};
     bool uhd{}, pause{}, stop{}, flagged{}, associated{};
     bool stereo_only{}; // An associated Pa lies between eight-lane frame boundaries.
 
     // A complete eight-byte IEC preamble, before reserving payload space.
     std::string_view parse(Bytes preamble, unsigned pause_channels = 0, bool resync = false) noexcept;
+    // hd_size remains zero until all twelve profile-0 wrapper bytes arrive.
+    std::string_view read_hd_wrapper(Bytes wire) noexcept;
     // One pause interval in bytes. The lookahead may include further
     // preambles. Nullopt requests more input, zero indicates bad framing.
     std::optional<std::size_t> pause_length(Bytes wire, bool aligned, bool at_end) const noexcept;
-    bool invalid_spacing(Bytes wire, unsigned used, bool allow_associated);
+    bool invalid_spacing(Bytes wire, bool allow_associated);
 
 private:
-    std::size_t checked_{}, payload_end_{};
+    // Pd includes alignment bytes after an HD AU. Check these as
+    // padding, but start the inter-burst gap after the entire Pd.
+    unsigned used_bytes() const noexcept { return hd_size ? 12 + hd_size : pd; }
+    std::size_t checked_{}, payload_end_{}, next_pa_{};
 };
 
 // The file inspector also verifies the splitting policy of a single OOA

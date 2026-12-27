@@ -47,6 +47,20 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels, boo
     if (associated && !resync) return "expected primary DTS type IV burst";
     if (flagged && !resync) return "DTS type IV payload marked invalid";
     if (uhd && !flagged && pd < 2) return "empty DTS-UHD fragment";
+    if (!uhd && !flagged) {
+        if (pd < 12) return "short DTS-HD wrapper";
+        if (detail::dts_hd_pd(pd) != pd) return "invalid DTS-HD wrapper length";
+    }
+    return {};
+}
+
+std::string_view DtsIvHeader::read_hd_wrapper(Bytes wire) noexcept {
+    if (hd_size || wire.size() < 20) return {};
+    if (word(wire, 8) != 0x0100 || !chunk_marker(wire)) return "invalid DTS-HD wrapper";
+    const auto size = word(wire, 18);
+    if (!size || detail::dts_hd_pd(12 + size) != pd) return "invalid DTS-HD wrapper length";
+    if (size < 4) return "truncated_dts_sync";
+    hd_size = size;
     return {};
 }
 
@@ -66,10 +80,13 @@ std::optional<std::size_t> DtsIvHeader::pause_length(Bytes wire, bool aligned, b
     return n < 2 * pause_bytes ? n : 0;
 }
 
-bool DtsIvHeader::invalid_spacing(Bytes wire, unsigned used, bool allow_associated) {
+bool DtsIvHeader::invalid_spacing(Bytes wire, bool allow_associated) {
     // IEC 61937-1 §§6.1.6, 6.3. The period ends at the next Pa of
     // the same stream. Other services can occupy its unused space.
-    if (!checked_) checked_ = payload_end_ = 8 + used;
+    if (!checked_) {
+        checked_ = payload_end_ = 8 + used_bytes();
+        next_pa_ = detail::iec61937_overhead + pd;
+    }
     while (checked_ < wire.size()) {
         // The low byte of an odd final word precedes its last payload byte.
         if (checked_ == payload_end_ && (checked_ & 1)) {
@@ -81,8 +98,7 @@ bool DtsIvHeader::invalid_spacing(Bytes wire, unsigned used, bool allow_associat
         if (checked_ == wire.size()) break;
         // Pd includes the HD wrapper's own alignment. Preserve four
         // zero subframes between bursts and before the next primary Pa.
-        const auto start = std::max<std::size_t>(8 + pd, payload_end_) + 8;
-        if (!allow_associated || checked_ % pair_bytes || checked_ < start ||
+        if (!allow_associated || checked_ % pair_bytes || checked_ < next_pa_ ||
             checked_ + detail::iec61937_overhead >= period_bytes) return true;
         const auto preamble = wire.subspan(checked_);
         if (preamble.size() < 8) {
@@ -94,9 +110,15 @@ bool DtsIvHeader::invalid_spacing(Bytes wire, unsigned used, bool allow_associat
         }
         DtsIvHeader other;
         if (!other.parse(preamble, 0, true).empty() || !other.associated) return true;
+        const auto next = checked_ + detail::iec61937_overhead + other.pd;
+        if (next > period_bytes) return true;
+        if (!other.uhd && !other.flagged) {
+            if (!other.read_hd_wrapper(preamble).empty()) return true;
+            if (!other.hd_size) break;
+        }
         stereo_only |= (checked_ % 16) != 0;
-        payload_end_ = checked_ + 8 + other.pd;
-        if (payload_end_ + 8 > period_bytes) return true;
+        next_pa_ = next;
+        payload_end_ = checked_ + 8 + other.used_bytes();
         checked_ = payload_end_;
     }
     return false;
@@ -199,13 +221,10 @@ std::string_view DtsIvReader::check_hd_interval(const DtsHdFrame& hd, Bytes exss
 }
 
 DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool resync) {
-    if (header.pd < 12) return {"short DTS-HD wrapper"};
-    if (wire.size() < 20) return {};
-    if (word(wire, 8) != 0x0100 || !chunk_marker(wire)) return {"invalid DTS-HD wrapper"};
-    const auto size = word(wire, 18);
-    if (!size || detail::dts_hd_pd(12 + size) != header.pd) return {"invalid DTS-HD wrapper length"};
-    if (size < 4) return {"truncated_dts_sync"};
-    if (header.invalid_spacing(wire, 12 + size, mode_ == Mode::receive)) return {"nonzero DTS-HD padding"};
+    if (const auto error = header.read_hd_wrapper(wire); !error.empty()) return {error};
+    const auto size = header.hd_size;
+    if (!size) return {};
+    if (header.invalid_spacing(wire, mode_ == Mode::receive)) return {"nonzero DTS-HD padding"};
     unpack(header, wire, 12, 12 + size);
     if (wire.size() < header.period_bytes) {
         if (prefix_required_ && au_.size() >= prefix_required_) {
@@ -298,7 +317,7 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
         if (wire.size() < 20) return {};
         if (!chunk_marker(wire) || word(wire, 18) != pd - 12) return {"invalid DTS-UHD FEFE chunk"};
     }
-    if (header.invalid_spacing(wire, pd, mode_ == Mode::receive)) return {"nonzero DTS-UHD padding"};
+    if (header.invalid_spacing(wire, mode_ == Mode::receive)) return {"nonzero DTS-UHD padding"};
     unpack(header, wire, chunked ? 12 : 1, pd);
     // Pc and MaxBursts fix the bytes per AU. A complete FTOC fixes
     // its duration, even if most of the audio has yet to arrive.

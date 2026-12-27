@@ -334,7 +334,19 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             // A flagged payload or another service cannot start stream 0,
             // even at an embedded Pa. A capture gap ends its span.
             const auto end = 8 + header.pd + (header.pd & 1);
-            if (!fill(input, end) && !draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
+            const bool complete = fill(input, end);
+            if (!header.flagged && !header.uhd) {
+                // A false associated Pa must not conceal a complete main
+                // service. Check the wrapper before trusting its exclusion.
+                const auto available = candidate().subspan(checked);
+                const auto burst = complete ? available.first(end) : available;
+                if (!header.read_hd_wrapper(burst).empty() ||
+                    (header.hd_size && header.invalid_spacing(burst, false))) {
+                    restart();
+                    continue;
+                }
+            }
+            if (!complete && !draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
             advance(std::min(aligned_end(end), candidate().size()));
             clear_history();
             continue;

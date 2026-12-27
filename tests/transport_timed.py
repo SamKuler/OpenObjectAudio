@@ -134,6 +134,26 @@ class TimedCapture(unittest.TestCase):
                    stamped(SYNC, 4 * N + 3, 1, missing=1, skipped=len(a + b) - 4),
                    stamped(PRED, 5 * N + 3, 1))
 
+    def test_false_associated_hd_before_primary(self):
+        # The Pa of a complete primary sequence immediately follows a
+        # false HD preamble. Even an aligned Pd needs a matching wrapper.
+        for pd in (1, 8, 12, 23, 24, 25, 16385, 32776):
+            with self.subTest(pd=pd):
+                false = struct.pack('<4H', 0xf872, 0x4e1f, 0x2511, pd)
+                self.check([(0, false), (2, A + B)],
+                           stamped(SYNC, 2, skipped=8), stamped(PRED, 2 + N))
+
+    def test_split_associated_hd_wrapper(self):
+        # Stop once before the FEFE marker, then again after the length.
+        # The same envelope is valid both at acquisition and inside a burst.
+        au = dts_express.wrap(dts_express.tonal(2), groups=2, component_bytes=255)
+        aux = self.hd_carrier([au], 2)
+        a = interleave(A, (3, 128, len(aux), aux))
+        self.check([(0, a[:144]), (36, a[144:148]), (37, a[148:] + B)],
+                   stamped(SYNC, 0), stamped(PRED, N))
+        self.check([(0, a[128:144]), (4, a[144:148]), (5, a[148:] + A + B)],
+                   stamped(SYNC, N - 32, skipped=len(a) - 128), stamped(PRED, 2 * N - 32))
+
     def test_startup_and_stop_clock(self):
         # A timed receiver knows the pause width before it sees an audio
         # header. STOP begins on the last stereo pair of the first frame.
