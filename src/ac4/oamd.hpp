@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../oamd_trim.hpp"
+#include "snap.hpp"
 #include <ooa/ac4_probe.hpp>
 #include <ooa/bit_reader.hpp>
 #include <ooa/oamd.hpp>
@@ -56,7 +57,10 @@ public:
     void set_bind_divergence(bool enabled) noexcept { bind_divergence_ = enabled; }
     void set_bind_width(bool enabled) noexcept { bind_width_ = enabled; }
     void set_bind_anchors(bool enabled) noexcept { bind_anchors_ = enabled; }
-    void set_trim_layout(detail::TrimLayout layout) noexcept { trim_layout_ = layout; }
+    void set_trim_layout(detail::TrimLayout layout, std::span<const SnapSpeaker> grid) noexcept {
+        trim_layout_ = layout;
+        snap_grid_ = grid;
+    }
     // lfe and slots follow the group's OAMD order. The bed declaration
     // distinguishes a static LFE from a dynamic group's dedicated LFE.
     // Distributed beds require a consumer for the signalled flag.
@@ -88,6 +92,7 @@ private:
                                            std::span<const OamdSlot> slots = {});
     std::vector<ObjectUpdate> previous_;
     std::optional<detail::TrimLayout> trim_layout_;
+    std::span<const SnapSpeaker> snap_grid_; // Owned by the reader.
     bool bind_zones_{};
     bool bind_divergence_{};
     bool bind_width_{};

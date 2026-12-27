@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
+#include "../ac4/snap.hpp"
 #include "../oamd_trim.hpp"
 
 #include <bit>
 #include <cmath>
 #include <deque>
+#include <utility>
+#include <vector>
 
 #ifdef OOA_HAVE_AC4_ASF
 #include "../ac4/asf_decoder.hpp"
@@ -14,12 +17,15 @@
 #include "../renderers/speaker_label.hpp"
 #include <algorithm>
 #include <array>
-#include <utility>
 #endif
 
 struct ooa_ac4_reader {
     ooa_ac4_config config{};
-    std::optional<ooa::detail::TrimLayout> trim_layout;
+    struct Layout {
+        ooa::detail::TrimLayout counts;
+        std::vector<ooa::ac4::SnapSpeaker> grid;
+    };
+    std::optional<Layout> trim_layout;
     ooa_diagnostic diagnostic{};
 #ifdef OOA_HAVE_AC4_ASF
     ooa::ac4::AsfDecoder decoder;
@@ -54,7 +60,9 @@ struct ooa_ac4_reader {
         decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
         decoder.set_bind_width((c.required_flags & OOA_AC4_BIND_WIDTH) != 0);
         decoder.set_bind_anchors((c.required_flags & OOA_AC4_BIND_ANCHORS) != 0);
-        if (trim_layout) decoder.set_trim_layout(*trim_layout, (c.required_flags & OOA_AC4_AJOC_ADAPTIVE_CORE) != 0);
+        if (trim_layout)
+            decoder.set_trim_layout(trim_layout->counts, trim_layout->grid,
+                                    (c.required_flags & OOA_AC4_AJOC_ADAPTIVE_CORE) != 0);
         decoder.set_allow_distributed_beds((c.required_flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS) != 0);
         decoder.set_allow_direct_lfe((c.required_flags & OOA_AC4_DIRECT_LFE) != 0);
         decoder.set_allow_direct_dual_lfe((c.required_flags & OOA_AC4_DIRECT_DUAL_LFE) != 0);
@@ -136,6 +144,22 @@ bool eligible(uint32_t layout, SpeakerRole role, const ooa_ac4_zone& zone) {
         return screen || role == wide_left || role == wide_right ||
                (front_top && system_j_heights(layout));
     default: return true;
+    }
+}
+
+// Trim and panning resolve snap in the same allocentric grid. The
+// reader prepares it once, before the first audio frame arrives.
+void snap_grid(uint32_t layout, const SpeakerLayout& speakers, std::span<ac4::SnapSpeaker> grid) {
+    detail::AllocentricPanner panner;
+    const auto system_j = system_j_heights(layout);
+    for (std::size_t i = 0; i < speakers.size(); ++i) {
+        const auto role = speakers[i].role;
+        if (role == SpeakerRole::lfe) continue;
+        const auto p = panner.add(i, detail::speaker_label(role, system_j));
+        unsigned zones = 0;
+        for (unsigned mask = 0; mask <= OOA_AC4_ZONE_PROSCENIUM_ONLY; ++mask)
+            if (eligible(layout, role, {mask, 1, 1})) zones |= 1u << mask;
+        grid[i] = {p.x, p.y, p.z, zones};
     }
 }
 
@@ -416,9 +440,6 @@ ooa_status OOA_CALL ac4_anchor_gains(uint32_t layout, const ooa_ac4_object_updat
         SpeakerLayout target;
         if (const auto s = render_target(config, target); s != OOA_OK) return s;
         if (target.size() != channels) return OOA_INVALID_ARGUMENT;
-        // Build the interpolation grid from eligible speakers. Masking
-        // after panning would lose a source sitting on a disabled speaker.
-        detail::AllocentricPanner panner;
         // TS 103 448 §5.1.2 scales room coordinates before zone filtering.
         // The playback screen is independent of the mastering screen.
         double x = p->x, z = p->z;
@@ -438,32 +459,24 @@ ooa_status OOA_CALL ac4_anchor_gains(uint32_t layout, const ooa_ac4_object_updat
         const bool snap = zone->snap && !anchored;
         // AC-4 transmits X, Y, Z. ADM names the axes width, depth, height.
         AdmCartesianState point{2 * x - 1, 1 - 2 * p->y, z, 1, {width->x, width->z, width->y}};
-        const bool system_j = system_j_heights(layout);
-        double nearest = std::numeric_limits<double>::infinity();
-        std::size_t selected = 0;
-        for (std::size_t i = 0; i < target.size(); ++i) {
-            const auto role = target[i].role;
-            if (!eligible(layout, role, *zone)) continue;
-            const auto position = panner.add(i, detail::speaker_label(role, system_j));
-            if (snap) {
-                // OOA snap uses the closest actual output in the same
-                // Cartesian grid. Equal distances follow bus order.
-                const double dx = position.x - point.x, dy = position.y - point.y, dz = position.z - point.z;
-                const double d = dx * dx + dy * dy + dz * dz;
-                // Each axis spans at most two units. Allow for rounding
-                // the grid coordinates and summing three squared distances.
-                constexpr double tie = 32 * std::numeric_limits<double>::epsilon();
-                if (d + tie < nearest) {
-                    nearest = d;
-                    selected = i;
-                }
-            }
-        }
         const auto output = std::span(gains, channels);
         if (!p->active || snap) {
             std::ranges::fill(output, 0.0);
-            if (p->active) output[selected] = p->gain;
+            if (p->active) {
+                std::array<ac4::SnapSpeaker, 16> grid{}; // Up to 9.1.6.
+                auto bus = std::span(grid).first(channels);
+                snap_grid(layout, target, bus);
+                output[ac4::snap_channel(bus, zone->zone_mask, zone->elevation, point.x, point.y, point.z)] = p->gain;
+            }
             return OOA_OK;
+        }
+        // Build the interpolation grid from eligible speakers. Masking
+        // after panning would lose a source sitting on a disabled speaker.
+        detail::AllocentricPanner panner;
+        const bool system_j = system_j_heights(layout);
+        for (std::size_t i = 0; i < target.size(); ++i) {
+            const auto role = target[i].role;
+            if (eligible(layout, role, *zone)) panner.add(i, detail::speaker_label(role, system_j));
         }
         // TS 103 448 §5.2.4, pseudocode 15. In the [-1,1] cube the
         // half-separation equals the signalled divergence, capped by
@@ -563,7 +576,12 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
             target.layout = c.trim_layout;
             SpeakerLayout speakers;
             if (const auto s = render_target(target, speakers); s != OOA_OK) return s;
-            reader->trim_layout = detail::named_trim_layout(speakers);
+            auto& layout = reader->trim_layout.emplace();
+            layout.counts = detail::named_trim_layout(speakers);
+            if (flags & OOA_AC4_BIND_ZONES) {
+                layout.grid.resize(speakers.size());
+                snap_grid(c.trim_layout, speakers, layout.grid);
+            }
         }
         reader->configure(c);
         *out = reader.release();
@@ -592,9 +610,9 @@ ooa_status OOA_CALL ac4_finish(ooa_ac4_reader* reader, ooa_ac4_block* out) noexc
 ooa_status OOA_CALL ac4_reset(ooa_ac4_reader* reader, uint64_t epoch) noexcept {
     if (!reader) return OOA_INVALID_ARGUMENT;
     const auto config = reader->config;
-    const auto layout = reader->trim_layout;
+    auto layout = std::move(reader->trim_layout);
     *reader = {};
-    reader->trim_layout = layout;
+    reader->trim_layout = std::move(layout);
     reader->configure(config);
     reader->config.epoch = epoch;
     return OOA_OK;

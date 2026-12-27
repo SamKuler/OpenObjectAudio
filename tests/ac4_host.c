@@ -1036,6 +1036,19 @@ static void zone_modes(ooa_ac4_config config, unsigned asf, unsigned objects) {
     z.snap = 1;
     CHECK(api.ac4_point_gains(OOA_5_1, &u, &z, gains, 6) == OOA_OK);
     CHECK(gains[4] == .25 && gains[5] == 0);
+    /* Encoded Z is in 1/75 steps. Exercise the exact L/Tfl tie
+       through the floating-point host entry as well. */
+    double bus[10];
+    ooa_ac4_zone all = {.snap = 1, .elevation = 1};
+    ooa_ac4_object_update point = {.active = 1, .gain = .25, .z = .5};
+    CHECK(api.ac4_point_gains(OOA_5_1_4, &point, &all, bus, 10) == OOA_OK);
+    CHECK(bus[0] == .25 && bus[6] == 0);
+    point.z += 1e-12;
+    CHECK(api.ac4_point_gains(OOA_5_1_4, &point, &all, bus, 10) == OOA_OK);
+    CHECK(bus[0] == 0 && bus[6] == .25);
+    all.elevation = 0;
+    CHECK(api.ac4_point_gains(OOA_5_1_4, &point, &all, bus, 10) == OOA_OK);
+    CHECK(bus[0] == .25 && bus[6] == 0);
     u.active = 0;
     CHECK(api.ac4_point_gains(OOA_5_1, &u, &z, gains, 6) == OOA_OK);
     for (unsigned i = 0; i < 6; ++i) CHECK(gains[i] == 0);

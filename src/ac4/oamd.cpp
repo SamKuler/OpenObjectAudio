@@ -289,18 +289,26 @@ struct Trim {
     // Y. Its X/Z values depend on the host's playback screen. Limiting
     // the default trim at Y >= .6 removes the Z dependency.
     bool needs_geometry(const ObjectUpdate& u, double y, bool layout_known) const {
-        if (u.snap && !u.screen_factor) return true;
+        if (u.snap && !u.screen_factor) return !layout_known;
         if (!layout_known && height && !u.elevation && u.z != 0) return true;
         if (!u.screen_factor || y >= 1) return false;
         if (centre && y < .15 && std::abs(u.z) < .15) return true;
         return (!layout_known || has_top) && u.elevation && (height || (limit && y < .6));
     }
 
-    double db(const ObjectUpdate& u) const {
+    double db(const ObjectUpdate& u, std::span<const SnapSpeaker> grid) const {
         // Table 5 resets Z only for layouts with upper speakers.
-        const double z = has_top && !u.elevation ? 0. : u.z;
-        if (limit) return detail::default_trim_db(limit, u.y, z);
-        const auto weights = detail::custom_trim_weights(u.x, u.y, z);
+        double x = u.x, y = u.y, z = has_top && !u.elevation ? 0. : u.z;
+        if (u.snap && !u.screen_factor) {
+            // TS 103 448 §§5.1.4, 5.3. Apply trim at the target of
+            // OOA's actual-speaker snap, preserving the coded position.
+            const auto& p = grid[snap_channel(grid, u.zone_mask, u.elevation, 2 * x - 1, 1 - 2 * y, z)];
+            x = (p.x + 1) / 2;
+            y = (1 - p.y) / 2;
+            z = p.z;
+        }
+        if (limit) return detail::default_trim_db(limit, y, z);
+        const auto weights = detail::custom_trim_weights(x, y, z);
         return surround * weights.surround + height * weights.height + centre * weights.centre;
     }
 };
@@ -430,7 +438,7 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
         for (auto& u : result) {
             if (!u.active || !is_dynamic(u.signal_index)) continue;
             if (warp_y) u.y *= 2;
-            if (trim.active() && !u.trim_disabled) u.gain *= std::pow(10., trim.db(u) / 20.);
+            if (trim.active() && u.gain && !u.trim_disabled) u.gain *= std::pow(10., trim.db(u, snap_grid_) / 20.);
         }
     }
     return result;

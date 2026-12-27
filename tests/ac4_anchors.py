@@ -207,16 +207,66 @@ class Anchors(unittest.TestCase):
         for invalid in ('binaural', 'unknown'):
             with self.assertRaises(ValueError):
                 library.ac4_reader(trim_layout=invalid, **DIRECT)
-        # Centre trim needs the actual playback screen. A snapped
-        # position likewise needs the renderer's target coordinates.
-        for data in (point(anchors((7, 2))), zone_point(0, 0, 0, 0, snap=True)):
-            table = layout_trim([(0, None, None)] + ['off']*8)
-            signal = direct_frame(1, 0, oamd=bits([(1, 1)] + table + timing(0, (0, 0)) + data))
-            with self.assertRaises(ooa.Error) as failure:
-                decode(signal, trim_layout='2.0')
-            self.assertEqual(failure.exception.status_name, 'unsupported')
-            block, = decode(signal, trim_layout='5.1')
-            self.assertEqual(block.object_updates[0].gain, 1)
+        # Screen anchoring cancels snap. Stereo centre trim still needs
+        # the host's screen, while the 5.1 configuration disables trim.
+        table = layout_trim([(0, None, None)] + ['off']*8)
+        data = point(anchors((7, 2)), mask=0, snap=True)
+        signal = direct_frame(1, 0, oamd=bits([(1, 1)] + table + timing(0, (0, 0)) + data))
+        with self.assertRaises(ooa.Error) as failure:
+            decode(signal, trim_layout='2.0')
+        self.assertEqual(failure.exception.status_name, 'unsupported')
+        block, = decode(signal, trim_layout='5.1')
+        self.assertEqual(block.object_updates[0].gain, 1)
+
+    def test_trim_uses_the_snapped_speaker(self):
+        # Centre +6, surround -6, height -15 dB. The first tie is
+        # between stereo speakers and the next between L and Ls.
+        for layout, channels, x, y, z, mask, elevation, warp, dest, db in (
+                ('2.0', 2, 31, 0, 0, 5, True, False, 0, 0),
+                ('5.1.4', 10, 0, 31, 7, 0, True, False, 0, 0),
+                ('5.1.4', 10, 0, 31, 8, 0, True, False, 6, -15),
+                ('5.1.4', 10, 0, 21, 8, 0, True, True, 8, -21),
+                ('5.1.4', 10, 0, 21, 8, 0, False, True, 4, -6),
+                ('5.1.4', 10, 0, 21, 8, 4, True, True, 0, 0),
+                ('7.1', 8, 35, 27, 0, 0, True, False, 2, 0),
+                ('7.1', 8, 35, 28, 0, 0, True, False, 5, -6),
+                ('9.1.6', 16, 0, 35, 0, 6, True, False, 8, -6*(1-.414214))):
+            with self.subTest(layout=layout, destination=dest):
+                table = layout_trim([(0, 8, 14)]*9, warp=warp)
+                fields = timing(0, (0, 0)) + zone_point(x, y, z, mask, elevation, snap=True)
+                unit = direct_frame(1, 0, oamd=bits([(1, 1)] + table + fields))
+                with library.ac4_reader(**DIRECT, bind_zones=True, trim_layout=layout) as reader:
+                    block, = reader.decode([unit])
+                u, = block.object_updates
+                # The host panner receives position after warp, before snap.
+                self.assertEqual((u.x, u.y, u.z, u.snap), (x/62, (1+warp)*y/62, z/15, True))
+                gain = 10**(db/20)
+                self.assertAlmostEqual(u.gain, gain, delta=1e-15)
+                self.render(block, tuple(gain if i == dest else 0 for i in range(channels)), layout=layout)
+
+    def test_snap_trim_prediction_and_reset(self):
+        # A one-step Y delta crosses the boundary from L to Ls.
+        # Applying the delta to snapped coordinates would keep L active.
+        data = (zone_point(0, 31, 0, 0, snap=True), move(0, 1, 0),
+                [(3, 3), (1, 1), (0, 4), (0x80, 8)], [(6, 4)])
+        units = [direct(1, i, INDEX, properties=timing(0, (0, 0)) + fields)
+                 for i, fields in enumerate(data)]
+        for qmf in ((False, True) if args.objects else (False,)):
+            with library.ac4_reader(**DIRECT, bind_zones=True, direct_qmf=qmf, trim_layout='5.1.4') as reader:
+                blocks = list(reader.decode(units))
+                reader.reset(epoch=0)
+                self.assertEqual(list(reader.decode(units)), blocks)
+            self.assertEqual(len(blocks), 4)
+            rear = 10**(-1.5/20)
+            for i, (block, gain) in enumerate(zip(blocks, (1, rear, 1, rear))):
+                u, = block.object_updates
+                self.assertEqual(u.y, (31 if i == 0 else 32)/62)
+                self.assertAlmostEqual(u.gain, gain, delta=1e-15)
+            if library.can_render_adm_allocentric():
+                outputs = list(render_objects(library, blocks, layout='5.1.4'))
+                self.assertEqual(len(outputs), 4)
+                for i, (block, out, gain) in enumerate(zip(blocks, outputs, (1, rear, 1, rear))):
+                    self.check_mix(block, out, tuple(gain if ch == (4 if i else 0) else 0 for ch in range(10)))
 
     def test_trim_needs_playback_coordinates(self):
         def signal(data, **controls):
@@ -235,6 +285,10 @@ class Anchors(unittest.TestCase):
             exempt = data + [(1, 1), (0, 4), (0x80, 8)]
             block, = decode(signal(exempt, height=8))
             self.assertEqual(block.object_updates[0].gain, 1)
+        # A muted point needs no target to compute its zero amplitude.
+        muted = [(0b00010, 5)] + snapped[1:] + [(0, 1)]
+        block, = decode(signal(muted, height=8))
+        self.assertEqual((block.object_updates[0].gain, block.object_updates[0].snap), (0, True))
         # Screen anchoring cancels snap and preserves Y. With a surround
         # coefficient alone, no speaker geometry enters the gain.
         block, = decode(signal(anchored + [(0, 1)], surround=8))
@@ -243,21 +297,52 @@ class Anchors(unittest.TestCase):
     def test_default_trim_uses_selected_objects(self):
         if not args.objects:
             self.skipTest('requires A-JOC tables')
-        # Core needs snap coordinates. Full uses its own two points.
+        # Core snaps to Ls. Full uses its own two points.
         # The first reaches the limit before its screen can affect Z.
         # The second adds a partial height term to the Y contribution.
-        down = timing(0, (0, 0)) + zone_point(0, 31, 0, 0, snap=True)
+        down = timing(0, (0, 0)) + zone_point(0, 32, 0, 0, snap=True)
         up = [(1, 2)] + point(anchors((7, 2)), x=62, y=42) + zone_point(0, 10, -6, 0)
         unit = packet(1, False, 0, wet=True, dmx=down, umx=up)
-        with self.assertRaises(ooa.Error) as failure:
-            decode(unit, ajoc='adaptive_core', trim_layout='5.1.4')
-        self.assertEqual(failure.exception.status_name, 'unsupported')
+        core, = decode(unit, ajoc='adaptive_core', trim_layout='5.1.4')
+        self.assertAlmostEqual(core.object_updates[0].gain, 10**(-1.5/20), delta=1e-15)
+        self.render(core, (0, 0, 0, 0, 10**(-1.5/20), 0, 0, 0, 0, 0))
         block, = decode(unit, ajoc='adaptive', trim_layout='5.1.4')
         expected = (10**(-1.5/20), 10**(-1.5*(10/62/.6 + .25)/20))
         for update, gain in zip(block.object_updates, expected):
             self.assertAlmostEqual(update.gain, gain, delta=1e-15)
         self.render(block, *(tuple(gain*v for v in row) for gain, row in
                              zip(expected, (routes(1, 42/62, 0), routes(0, 10/62, 0)))))
+
+    def test_fragmented_snap_trim_on_the_selected_ajoc_stage(self):
+        if not args.objects:
+            self.skipTest('requires A-JOC tables')
+        from fixtures.ac4_hfr import fragment
+
+        low = [(2, 3)]  # LFE basic properties only.
+        down = timing(0, (0, 0)) + low + zone_point(0, 20, 0, 0, snap=True)
+        up = [(1, 2)] + low + zone_point(0, 8, 11, 0, snap=True) + zone_point(62, 21, 13, 0, snap=True)
+
+        def encode(common):
+            unit = packet(1, True, 0, index=3, wet=True, common=common, dmx=down, umx=up)
+            return fragment(unit, INDEX, 4, 0, common_bits=sum(width for _, width in common))
+
+        # The third fragment supplies the warp and the trim. Downmix
+        # snaps to Ls. Full snaps to Tfl and Trr with LFE bypassed.
+        plain = encode([(4, 3)])
+        parts = list(plain)
+        parts[2] = encode(common_trim(surround=8, height=14, warp=True))[2]
+        for mode, sends in (('adaptive_core', ((3, 0), (4, -6))), ('adaptive', ((3, 0), (6, -15), (9, -21)))):
+            with self.subTest(mode=mode):
+                original, = decode(*plain, ajoc=mode, hfr=True)
+                block, = decode(*parts, ajoc=mode, hfr=True, trim_layout='5.1.4')
+                self.assertEqual((block.frames, block.pcm), (1601, original.pcm))
+                self.assertEqual(len(block.object_updates), len(sends))
+                vectors = []
+                for u, (channel, db) in zip(block.object_updates, sends):
+                    gain = 10**(db/20)
+                    self.assertAlmostEqual(u.gain, gain, delta=1e-15)
+                    vectors.append(tuple(gain if ch == channel else 0 for ch in range(10)))
+                self.render(block, *vectors)
 
     def test_distance_and_snap(self):
         # A distance by itself preserves snap even with custom geometry.
