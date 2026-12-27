@@ -457,6 +457,29 @@ python3 -B tests/dts_subwoofa.py "$OOA_BUILD/ooa_streams" \
     "$work/build/release/examples/dts_subwoofa" "$work/pairs" --cli "$work/build/release/subwoofa"
 ```
 
+### 7.1 逆下混与两对和差
+
+[矩阵对照](../../tests/dts_xxch_mix.py)用上节的命令行编码器生成 147 份 HRA 原件。两种布局均以 Lsr、Rsr 为扩展，兼容环绕分别映射到 Ls、Rs 或 Lss、Rss。每个原始 AU 的 AMODE 为 9，SUMF 和 SUMS 均为零。3,293 个 AU 的 17,027,072 个声道样值按扬声器重排后与 FFmpeg 9.1 定点结果逐位一致。
+
+- **六路下混目标**。51 份 48 kHz、3,840 kb/s 原件用 31 Hz、73 Hz 激励两个后环绕，同时折入主声道和 LFE1。遍历 0 至 40 dB 的 51 档主衰减，两行矩阵共使用 0 至 60 dB 的全部 61 档正增益。按[表 6-23](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=83)的位序，LFE1 在 Ls、Rs 后面，在 Lss、Rss 前面。逐 AU 核对 dcadec 读出的 Q16 逆缩放、每个 Q15 系数与 dB 输入，包含 D.11 的等功率行。两种布局共 3,133,440 个样值与 dcadec 定点输出逐位一致。
+- **五路下混目标**。另 96 份原件将后环绕分别折入 L、R、C 和两路环绕。主衰减取 0、4.5、12、40 dB。48 kHz 分别用 1,920 kb/s 的 XXCH 和 3,840 kb/s 的 XXCH 加 XBR。96 kHz 用 4,224 kb/s 的 XXCH 加 X96，每个全频声道另含 27–32.25 kHz 的探针。对每条流的前置和环绕四路分别核对 XBR 造成的子带变化及 X96 高 32 带的非零样点。
+
+**可逆的和差输入。** 设物理声道对为 $X$，主增益为 $p$，两路后环绕按对应系数折入的信号为 $E$，$A(L,R)=(L+R,L-R)$。[外部编码器](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/dca/native_xxch.rs#L316-L352)对输入 $U$ 编码 $pU+E$。要编码折入后的和差，传入
+
+$$
+U=\frac{A(pX+E)/2-E}{p}.
+$$
+
+24 份直达对照使用 $U=X$。其余 72 份分别对前置、环绕或两对同时预处理。在这些原件的副本上仅设置相应 SUMF、SUMS 位。[合成前参考](../../tests/fixtures/dts_core_pairs.c)在 dcadec 解出扩展子带后按 [C.3.5](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208)还原声道对，再由原版定点合成器和逆下混输出。对照的 3,473,408 个直达样值、10,420,224 个受控样值均逐位一致。
+
+按 AUPR-HDR 延迟对齐母带，取 250 ms 信号的中间 125 ms。七路全频信噪比在前三级衰减下最低 65.55 dB，在 40 dB 下最低 49.68 dB。反例对已经逆下混的直达解码结果再做和差，目标声道仅为 −11.09 至 12.63 dB。另有六条序列逐 AU 切换缩放、矩阵与和差标志，共 868,352 个样值与连续参考逐位一致。预卷七个 AU 后又核对 638,976 个后缀样值。切换序列验证逐帧应用 XXCH 逆矩阵的行为。独立编码器自主启用 SUMF、SUMS 的案例仍待核对。
+
+使用上节编译的工具复验。
+
+```sh
+python3 -B tests/dts_xxch_mix.py "$OOA_BUILD/ooa_streams" "$work/build/release/subwoofa" "$work/pairs"
+```
+
 ### XLL 存储位宽和跨包对照
 
 [独立测试](../../tests/dts_xll_subwoofa.py)通过同一 Rust 驱动调用 `XllEncoder`。每条输入包含 14 帧互不相同的声道斜坡和错位脉冲，分别按 DTS 掩码顺序编码、按扬声器顺序核对。ExSS 采用一帧一包、提前 4 字节传输同步字、跨帧预取三种打包方式。每组从头解码，再分别预卷 1、4、7、12 个 AU 重读后缀。

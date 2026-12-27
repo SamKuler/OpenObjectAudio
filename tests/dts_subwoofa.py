@@ -192,6 +192,27 @@ EXTRA = {
 }
 
 
+def encode_file(cli, profile, layout, rate, bitrate, inputs, source, options=()):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        output = path / ('hra.dtshd' if profile == 'dtshd-hra' else 'input.dts')
+        command = [cli.resolve(), 'encode', '--engine', 'native', '--threads', '1',
+                   '--dest', 'bluray-primary', '--stream', profile, '--layout', layout,
+                   '--sample-rate', str(rate), '--bitrate', str(bitrate), '-o', output, *options]
+        for ch, pcm in zip(inputs, source.T, strict=True):
+            name = path / (ch + '.wav')
+            with wave.open(str(name), 'wb') as wav:
+                wav.setparams((1, 3, rate, 0, 'NONE', ''))
+                wav.writeframes(pcm.astype('<i4').view('u1').reshape(-1, 4)[:, :3].tobytes())
+            command.extend(('--input', f'{ch}={name}'))
+        # Run the native CLI with no helper binaries on its search path.
+        run = subprocess.run(command, env=dict(os.environ, PATH=''), capture_output=True)
+        if run.returncode:
+            raise RuntimeError((profile, layout, rate, bitrate, run.stderr.decode()))
+        data = output.read_bytes()
+        return data, unpack(output) if profile == 'dtshd-hra' else None
+
+
 def multichannel(args, profile, layout, rate, bitrate, alternate=False):
     sides = layout == '7.1-side-rear'
     surround = ['Lss', 'Rss'] if sides else ['Ls', 'Rs']
@@ -208,34 +229,17 @@ def multichannel(args, profile, layout, rate, bitrate, alternate=False):
         upper = 27000 + 750*np.arange(count)
     primary[3] = 53
     t = np.arange(rate//2)/rate
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp)
-        output = path / ('hra.dtshd' if profile == 'dtshd-hra' else 'input.dts')
-        command = [args.cli.resolve(), 'encode', '--engine', 'native', '--threads', '1',
-                   '--dest', 'bluray-primary', '--stream', profile, '--layout', layout,
-                   '--sample-rate', str(rate), '--bitrate', str(bitrate), '-o', output]
-        for i, ch in enumerate(inputs):
-            pcm = np.sin(2*np.pi*t*primary[i])*570000
-            if ch != 'LFE' and rate == 96000:
-                pcm += np.sin(2*np.pi*t*upper[i])*177000
-            name = path / (ch + '.wav')
-            with wave.open(str(name), 'wb') as wav:
-                wav.setparams((1, 3, rate, 0, 'NONE', ''))
-                wav.writeframes(pcm.astype('<i4').view('u1').reshape(-1, 4)[:, :3].tobytes())
-            command.extend(('--input', f'{ch}={name}'))
-        # Run the native CLI with no helper binaries on its search path.
-        run = subprocess.run(command, env=dict(os.environ, PATH=''), capture_output=True)
-        if run.returncode:
-            raise RuntimeError((profile, layout, rate, bitrate, run.stderr.decode()))
-        data = output.read_bytes()
-        mode = profile.replace('dtshd', 'dts')
-        actual = decode(args.tool, data, mode, rate, roles)
-        if profile == 'dtshd-hra':
-            title = unpack(output)
-            assert title.rate == rate and title.units * title.block == len(actual)
-            assert title.length == len(t) and title.delay + title.length <= len(actual)
-            data = title.stream
-            np.testing.assert_array_equal(actual, decode(args.tool, data, mode, rate, roles))
+    source = np.sin(2*np.pi*t[:, None]*primary)*570000
+    if rate == 96000:
+        source += np.sin(2*np.pi*t[:, None]*upper)*177000*(np.arange(count) != 3)
+    data, title = encode_file(args.cli, profile, layout, rate, bitrate, inputs, source)
+    mode = profile.replace('dtshd', 'dts')
+    actual = decode(args.tool, data, mode, rate, roles)
+    if title:
+        assert title.rate == rate and title.units * title.block == len(actual)
+        assert title.length == len(t) and title.delay + title.length <= len(actual)
+        data = title.stream
+        np.testing.assert_array_equal(actual, decode(args.tool, data, mode, rate, roles))
     # FFmpeg's coded order follows ascending DTS speaker bits, including
     # LFE1 before Lss/Rss but after Ls/Rs.
     order = [1, 2, 0, 3, 6, 7, 4, 5] if sides else [1, 2, 0, 5, 3, 4, *range(6, count)]
