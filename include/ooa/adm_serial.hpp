@@ -239,6 +239,13 @@ struct AdmSerialClockReading {
     std::int64_t pcm_sample{};
 };
 
+// A counter sampled against a common monotonic clock, independently of
+// fragment arrival. The media and PCM counters may be sampled at different times.
+struct AdmSerialClockObservation {
+    std::int64_t capture_time{}; // Same origin and units in both traces.
+    std::int64_t position{};     // Unwrapped media ticks or recording samples.
+};
+
 enum class AdmSerialDeliveryKind {
     document,  // Push to AdmSerialReader, then read pcm_count samples from pcm_start.
     lost,      // Sequence numbers given up.
@@ -321,6 +328,13 @@ public:
     // receiver copies the calibration. Wraps and ties follow create_with_clock_span.
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock_points(
         AdmSerialReceiverOptions options, std::span<const AdmSerialClockPoint> points);
+    // Interpolate each clock on its own observation intervals. Both fields
+    // must increase strictly within each trace (at least two points each).
+    // Extend each outer interval and round only the final counter. The first
+    // media reading anchors the default timestamp cycle. Both traces are copied.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock_traces(
+        AdmSerialReceiverOptions options, std::span<const AdmSerialClockObservation> media,
+        std::span<const AdmSerialClockObservation> pcm);
     // Supply the unwrapped first point and one or more subsequent wire
     // readings. Predict each interval from the nominal ticks_per_second,
     // rounding half ticks later. The measured interval must be within

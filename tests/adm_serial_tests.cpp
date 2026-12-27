@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -2256,6 +2257,51 @@ void receiver_clock_points() {
     CHECK(docs[3].pcm_start == 2883 && docs[3].pcm_skip == 0 && !docs[3].realigned);
 }
 
+void receiver_clock_traces() {
+    // Capture time in ms. The media counter changes from 90 to 91 ticks/ms
+    // at 45 ms. The recorder changes from 48 to 49 samples/ms at 57 ms.
+    // The first document is at 1/3 ms, 16 samples after the clock origin.
+    constexpr auto start = INT64_MAX - 200;
+    constexpr auto base = static_cast<std::int64_t>(media_origin);
+    AdmSerialClockObservation media[]{{start, 65'000}, {start + 45, 69'050}, {start + 105, 74'510}};
+    AdmSerialClockObservation samples[]{{start - 7, base - 352}, {start + 57, base + 2720},
+                                        {start + 117, base + 5660}};
+    constexpr std::uint64_t ticks[]{65'030, 66'830, 68'630, 70'445, 72'228, 74'010};
+    const auto position = [](unsigned k) { return k * frame_samples + (k >= 3 ? 3 : 0); };
+    Host host({}, position);
+    host.receiver = AdmSerialReceiver::create_with_clock_traces(
+        {.sample_rate = rate, .sequence_bits = 8, .timestamp_bits = 16}, media, samples);
+    std::ranges::fill(media, AdmSerialClockObservation{});
+    std::ranges::fill(samples, AdmSerialClockObservation{});
+    host.receiver->set_frame_clock_tolerance(6); // The three-sample gap advances the wire clock by six ticks.
+    std::vector<std::pair<std::string, unsigned>> straight;
+    std::uint64_t sequence = 254;
+    for (unsigned k = 0; k < frames; ++k) {
+        if (k == 1) {
+            ++sequence;
+            continue;
+        }
+        const auto docs = k == 2 ? divided(full(k), {1}, 2) : std::vector{frame(full(k))};
+        for (const auto& doc : docs) {
+            host.send({sequence++, ticks[k], true, true, doc}, host.now + 1);
+            straight.emplace_back(doc, k);
+        }
+    }
+    host.finish();
+    const auto delivered = host.of(AdmSerialDeliveryKind::document);
+    CHECK(delivered.size() == straight.size() && host.of(AdmSerialDeliveryKind::lost).size() == 1);
+    for (std::size_t i = 0; i < delivered.size(); ++i) {
+        const auto k = straight[i].second;
+        const auto& d = *delivered[i];
+        CHECK(d.timestamp == static_cast<std::int64_t>(ticks[k]) && d.pcm_start == base + position(k));
+        CHECK(d.realigned == (k == 3));
+        if (k && d.pcm_count) CHECK(d.pcm_skip == (k == 2 ? frame_samples : k == 3 ? 3 : 0));
+    }
+    CHECK(host.headers[2].status == AdmSerialStatus::resynchronised && host.headers[2].epoch == 8);
+    CHECK(host.scenes == direct(straight));
+    same(reference(2 * frame_samples), host.render.out, 2 * frame_samples);
+}
+
 void receiver_frame_clock_tolerance() {
     const auto opening = frame(full(0));
     const auto resumed = edit(full(2), time(10, 2), "10:00:01.00000");
@@ -2642,6 +2688,14 @@ void receiver_clock_readings() {
 
 void receiver_media_boundaries() {
     AdmSerialReceiverOptions options{.sample_rate = rate, .timestamp_bits = 64};
+    const AdmSerialClockObservation valid[]{{0, 1}, {2, 4}};
+    for (const auto& invalid : std::vector<std::vector<AdmSerialClockObservation>>{
+             {{1, 2}}, {{0, 0}, {1, 2}, {1, 3}}, {{0, 0}, {1, 2}, {2, 1}}}) {
+        REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
+                [&] { (void)AdmSerialReceiver::create_with_clock_traces(options, invalid, valid); });
+        REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
+                [&] { (void)AdmSerialReceiver::create_with_clock_traces(options, valid, invalid); });
+    }
     REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
             [&] { (void)AdmSerialReceiver::create_with_clock(options, {}); });
     for (const AdmSerialClockPoint end : {AdmSerialClockPoint{0, 1}, {1, 0}, {-1, 1}, {1, -1}})
@@ -2682,9 +2736,13 @@ void receiver_media_boundaries() {
     // a half-sample boundary. Their rounded starts are exactly 960 apart.
     constexpr auto high = std::numeric_limits<std::int64_t>::max();
     const AdmSerialClockReading end[]{{high, high - 3}};
-    for (const bool wire : {false, true}) {
-        auto wide = wire ? AdmSerialReceiver::create_with_clock_readings(options, {rate, low, low}, end, 3)
-                         : AdmSerialReceiver::create_with_clock_span(options, {low, low}, {high, high - 3});
+    const AdmSerialClockObservation media[]{{low, low}, {high, high}};
+    const AdmSerialClockObservation samples[]{{low, low}, {high, high - 3}};
+    auto receivers = std::array{
+        AdmSerialReceiver::create_with_clock_readings(options, {rate, low, low}, end, 3),
+        AdmSerialReceiver::create_with_clock_span(options, {low, low}, {high, high - 3}),
+        AdmSerialReceiver::create_with_clock_traces(options, media, samples)};
+    for (const auto& wide : receivers) {
         CHECK(wide->receive({1, UINT64_MAX, 0, true, true, first}).empty());
         CHECK(wide->receive({2, 960, 0, true, true, second}).empty());
         const auto rounded = wide->finish();
@@ -3076,6 +3134,7 @@ int main() {
         receiver_coarse_media_clock();
         receiver_clock_span();
         receiver_clock_points();
+        receiver_clock_traces();
         receiver_clock_readings();
         receiver_frame_clock_tolerance();
         receiver_frame_clock_anchor();

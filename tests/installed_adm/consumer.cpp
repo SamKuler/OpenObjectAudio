@@ -291,6 +291,15 @@ void check_serial() {
     check(entry.size() == 1 && entry[0].document == minute && entry[0].timestamp == recovered[2].timestamp &&
           entry[0].pcm_start == recovered[2].pcm_start && entry[0].pcm_count == 2 && !entry[0].pcm_skip,
           "incorrect initial S-ADM cycle");
+    // Independent clock logs around the same cue. The frame starts 1/3 ms
+    // into the media log, between PCM observations at -1 and 50 ms.
+    const ooa::AdmSerialClockObservation media[]{{0, 90'000}, {100, 99'000}};
+    const ooa::AdmSerialClockObservation samples[]{{-1, 2'879'943}, {50, 2'882'391}};
+    auto logged = ooa::AdmSerialReceiver::create_with_clock_traces(receive_options, media, samples);
+    check(logged->receive({3, 90'030, 0, true, true, minute}).empty(), "premature S-ADM delivery");
+    const auto cue = logged->finish();
+    check(cue.size() == 1 && cue[0].document == minute && cue[0].timestamp == 90'030 &&
+          cue[0].pcm_start == entry[0].pcm_start && cue[0].pcm_count == 2, "incorrect asynchronous cue");
     const auto part = serial->push(parts[0].document);
     check(part.status == ooa::AdmSerialStatus::partial && serial->remaining() == 0 && part.header.chunk == 1u,
           "incorrect divided S-ADM chunk");
@@ -303,12 +312,12 @@ void check_serial() {
           "incorrect divided S-ADM PCM");
 
     serial->reset();
-    const auto restart = serial->push(entry[0].document);
+    const auto restart = serial->push(cue[0].document);
     check(restart.status == ooa::AdmSerialStatus::resynchronised && restart.epoch == 5 &&
           restart.header.start_sample == 2'880'000, "incorrect programme time after rejoining");
     // A window of the recording from sample 2,880,006. Track 2 has an impulse at the cue.
     const float window[]{0.0f, 0.0f, 0.25f, -1.0f, 0.5f, 0.0f};
-    const auto resumed = serial->read(window + 2 * (entry[0].pcm_start - 2'880'006), entry[0].pcm_count);
+    const auto resumed = serial->read(window + 2 * (cue[0].pcm_start - 2'880'006), cue[0].pcm_count);
     const auto* pulse = resumed ? resumed->plane(serial->metadata()->elements.at(0).signal) : nullptr;
     check(pulse && pulse->samples == std::vector<float>{-1.0f, 0.0f}, "incorrect PCM after clock calibration");
 

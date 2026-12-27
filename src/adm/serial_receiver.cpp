@@ -13,8 +13,8 @@ namespace ooa {
 namespace {
 
 using namespace adm_detail;
-// Deltas of signed clock readings need 65 bits before multiplication
-// by a measured span. A predicted PCM offset can be wider still.
+// A predicted PCM position can span 65 bits. Conversion between two
+// traces multiplies its delta by two further 64-bit counter intervals.
 using Wide = boost::multiprecision::int256_t;
 
 [[noreturn]] void misuse(const char* message) {
@@ -61,17 +61,51 @@ Wide rescale_delta(const Wide& delta, const Wide& from, const Wide& to) {
 }
 
 struct ClockSpan {
-    AdmSerialClockPoint origin;
-    std::uint64_t ticks, samples;
+    AdmSerialClockObservation origin;
+    std::uint64_t elapsed, steps;
 };
+using ClockTrace = std::vector<ClockSpan>;
 
-ClockSpan measured_span(AdmSerialClockPoint first, AdmSerialClockPoint last) {
+ClockSpan observed_span(AdmSerialClockObservation first, AdmSerialClockObservation last) {
     const auto delta = [](std::int64_t a, std::int64_t b) {
-        if (a >= b) misuse("S-ADM media and PCM clocks must both advance between readings");
+        if (a >= b) misuse("S-ADM observation time and counter must both advance between readings");
         // A positive difference of two int64_t readings can span all 64 bits.
         return static_cast<std::uint64_t>(b) - static_cast<std::uint64_t>(a);
     };
-    return {first, delta(first.timestamp, last.timestamp), delta(first.pcm_sample, last.pcm_sample)};
+    return {first, delta(first.capture_time, last.capture_time), delta(first.position, last.position)};
+}
+
+// For simultaneous pairs the PCM clock itself is the observation clock.
+ClockSpan measured_span(AdmSerialClockPoint first, AdmSerialClockPoint last) {
+    return observed_span({first.pcm_sample, first.timestamp}, {last.pcm_sample, last.timestamp});
+}
+
+ClockTrace clock_trace(std::span<const AdmSerialClockObservation> points) {
+    if (points.size() < 2) misuse("each S-ADM clock trace needs at least two observations");
+    ClockTrace spans;
+    spans.reserve(points.size() - 1);
+    for (std::size_t i = 1; i < points.size(); ++i)
+        spans.push_back(observed_span(points[i - 1], points[i]));
+    return spans;
+}
+
+// Each trace maps its own counter to the shared capture clock. An empty
+// trace is that clock itself. Extend the outer slopes beyond the readings.
+Wide convert_clock(const Wide& position, const ClockTrace& from, const ClockTrace& to) {
+    constexpr ClockSpan identity{{0, 0}, 1, 1};
+    const auto& source = from.empty() ? identity : *std::prev(std::upper_bound(
+        from.begin() + 1, from.end(), position,
+        [](const Wide& value, const ClockSpan& span) { return value < span.origin.position; }));
+    // Keep capture time over source.steps, even for the interval search.
+    const Wide time = Wide{source.origin.capture_time} * source.steps +
+                      (position - source.origin.position) * source.elapsed;
+    const auto& target = to.empty() ? identity : *std::prev(std::upper_bound(
+        to.begin() + 1, to.end(), time,
+        [&](const Wide& value, const ClockSpan& span) {
+            return value < Wide{span.origin.capture_time} * source.steps;
+        }));
+    return target.origin.position + rescale_delta(time - Wide{target.origin.capture_time} * source.steps,
+                                                  Wide{source.steps} * target.elapsed, target.steps);
 }
 
 // Whole samples at rate, if the time is on the sample grid and in range.
@@ -101,7 +135,7 @@ struct Assembly {
 
 struct AdmSerialReceiver::Impl {
     AdmSerialReceiverOptions options;
-    std::vector<ClockSpan> calibration;
+    ClockTrace media_clock, pcm_clock;
     std::optional<std::uint64_t> frame_clock_tolerance;
     std::optional<Wide> next_frame_offset;
     XmlLimits xml_limits;
@@ -170,19 +204,8 @@ struct AdmSerialReceiver::Impl {
         while (recent.size() > history) recent.pop_front();
     }
 
-    // The two axes have the same ordering, but a frame can start in
-    // one interval and end in another. Search on the known axis. The
-    // outer intervals extend beyond the first and last observations.
-    const ClockSpan& interval(const Wide& reading, std::int64_t AdmSerialClockPoint::*axis) const {
-        const auto after = std::upper_bound(calibration.begin() + 1, calibration.end(), reading,
-            [axis](const Wide& value, const ClockSpan& span) { return value < span.origin.*axis; });
-        return *std::prev(after);
-    }
-
     Wide media_ticks(const Wide& pcm) const {
-        if (calibration.empty()) return pcm;
-        const auto& clock = interval(pcm, &AdmSerialClockPoint::pcm_sample);
-        return clock.origin.timestamp + rescale_delta(pcm - clock.origin.pcm_sample, clock.samples, clock.ticks);
+        return convert_clock(pcm, pcm_clock, media_clock);
     }
 
     std::optional<Wide> unwrap_time(std::uint64_t raw, std::optional<Wide> reference = {}) const {
@@ -190,7 +213,7 @@ struct AdmSerialReceiver::Impl {
             // A frame can last more than half a cycle. Predict from its end.
             if (reference_clock == ClockReference::pcm_end) reference = media_ticks(*pcm_end);
             else if (reference_clock == ClockReference::static_chunk) reference = last->timestamp;
-            else if (!calibration.empty()) reference = calibration.front().origin.timestamp;
+            else if (!media_clock.empty()) reference = media_clock.front().origin.position;
             else return static_cast<std::int64_t>(raw);
         }
         return nearest_tick(raw, *reference, options.timestamp_bits);
@@ -285,9 +308,8 @@ struct AdmSerialReceiver::Impl {
                 "media timestamp differs from predicted " + prediction->str() + " by more than " +
                 std::to_string(*frame_clock_tolerance) + " ticks");
         Wide pcm = d.timestamp;
-        if (!calibration.empty()) {
-            const auto& clock = interval(pcm, &AdmSerialClockPoint::timestamp);
-            pcm = clock.origin.pcm_sample + rescale_delta(pcm - clock.origin.timestamp, clock.ticks, clock.samples);
+        if (!media_clock.empty()) {
+            pcm = convert_clock(pcm, media_clock, pcm_clock);
             // Only an inferred offset may yield to another sample on the
             // same tick to avoid overlap. Preserve a measured position for
             // the interval check below, even across a change of rate.
@@ -455,8 +477,8 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock(
     AdmSerialReceiverOptions options, AdmSerialMediaClock clock) {
     if (!clock.ticks_per_second) misuse("S-ADM media clock requires a positive tick rate");
     auto receiver = create(std::move(options));
-    receiver->impl_->calibration.push_back({{clock.timestamp, clock.pcm_sample},
-                                            clock.ticks_per_second, receiver->impl_->options.sample_rate});
+    receiver->impl_->media_clock.push_back({{clock.pcm_sample, clock.timestamp},
+                                             receiver->impl_->options.sample_rate, clock.ticks_per_second});
     return receiver;
 }
 
@@ -470,10 +492,19 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_points(
     AdmSerialReceiverOptions options, std::span<const AdmSerialClockPoint> points) {
     if (points.size() < 2) misuse("S-ADM media clock needs at least two readings");
     auto receiver = create(std::move(options));
-    auto& spans = receiver->impl_->calibration;
+    auto& spans = receiver->impl_->media_clock;
     spans.reserve(points.size() - 1);
     for (std::size_t i = 1; i < points.size(); ++i)
         spans.push_back(measured_span(points[i - 1], points[i]));
+    return receiver;
+}
+
+std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_traces(
+    AdmSerialReceiverOptions options, std::span<const AdmSerialClockObservation> media,
+    std::span<const AdmSerialClockObservation> pcm) {
+    auto receiver = create(std::move(options));
+    receiver->impl_->media_clock = clock_trace(media);
+    receiver->impl_->pcm_clock = clock_trace(pcm);
     return receiver;
 }
 
@@ -485,7 +516,7 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_readings
     auto receiver = create(std::move(options));
     auto& s = *receiver->impl_;
     check_tolerance(max_tick_error, s.options.timestamp_bits);
-    s.calibration.reserve(readings.size());
+    s.media_clock.reserve(readings.size());
     AdmSerialClockPoint previous{first.timestamp, first.pcm_sample};
     for (const auto& reading : readings) {
         // Use the nominal rate only to select a cycle. Start each prediction
@@ -497,7 +528,7 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_readings
             misuse("S-ADM wire reading has no timestamp within the calibration tolerance");
         if (!tick_in_range(*tick)) misuse("unwrapped S-ADM clock reading exceeds the media timeline");
         const AdmSerialClockPoint current{tick->convert_to<std::int64_t>(), reading.pcm_sample};
-        s.calibration.push_back(measured_span(previous, current));
+        s.media_clock.push_back(measured_span(previous, current));
         previous = current;
     }
     return receiver;
