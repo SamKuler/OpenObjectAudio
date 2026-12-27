@@ -208,7 +208,7 @@ struct AdmSerialReceiver::Impl {
         d.chunk = h.chunk;
         d.chunk_count = h.chunk_count;
         d.type = h.type;
-        const bool same_flow = last && last->flow == h.flow_id;
+        const bool same_flow = last && same_serial_flow(last->flow, h.flow_id);
         const bool new_frame = !same_flow || h.counter > last->counter;
         const bool divided = h.type == AdmSerialFrameType::divided;
         const bool next_chunk = same_flow && h.counter == last->counter && divided && last->pending_chunk;
@@ -281,7 +281,7 @@ struct AdmSerialReceiver::Impl {
             // damaged frame stays damaged even when its timestamp changes.
             const bool missing_prefix = *h.chunk > 1 && (a.follows_gap || damaged_time == a.timestamp);
             if (missing_prefix ||
-                (damaged_frame && damaged_frame->flow == h.flow_id && damaged_frame->counter == h.counter))
+                (damaged_frame && damaged_frame->counter == h.counter && same_serial_flow(damaged_frame->flow, h.flow_id)))
                 return drop(AdmSerialDropReason::damaged_frame);
         }
         if (pcm_end && d.pcm_start < *pcm_end) return drop(AdmSerialDropReason::overlap);

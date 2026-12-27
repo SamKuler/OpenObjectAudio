@@ -8,6 +8,10 @@
 
 namespace ooa::adm_detail {
 
+// BS.2125-1 Table 9 uses RFC 4122 UUID values. Preserve the supplied
+// spelling in frame headers and compare non-UUID labels literally.
+bool same_serial_flow(const std::optional<std::string>& a, const std::optional<std::string>& b) noexcept;
+
 struct SerialFrameIdentity {
     AdmSerialFrameHeader header; // Without the programme clock or transport.
     ExactSeconds start, duration;

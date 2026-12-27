@@ -347,6 +347,8 @@ Objects 块的 `diffuse`（0…1，polar 与 Cartesian）进入两端的场景�
 | 节目末尾 | 超出 programme `end` 的 PCM 仍须读完，得到不含元素的场景帧 |
 | 局部时间 | `frameFormat` 的 `timeReference` 缺省为 `total`，块使用 `rtime` 与 `duration`。为 `local` 时块改用 `lstart` 与 `lduration`，从帧 `start` 起计（BS.2125-1 表 9、A1.4.9），五种类型的帧均可使用。`timeReference` 在一个 flow 内固定，新 flow 或 `reset()` 之后可以改变 |
 
+[BS.2125-1 表 9](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2125-1-202205-I%21%21PDF-E.pdf#page=18) 用 UUID 标识一条 flow。SXML 文件、逐帧读取器和离线接收器按 [RFC 4122 第 3 节](https://www.rfc-editor.org/rfc/rfc4122.html#section-3) 比较 UUID 的值。标准连字符格式中的十六进制字母可用大写、小写或混合写法。同一 UUID 改变大小写时，接收器沿用帧时钟偏移、重发判定和受损帧记录，读取器保留分段状态与节目时间线。两帧均省略 `flowID` 时视为同一 flow。其他格式的标签按去除首尾空白后的原文比较。
+
 帧头字段按原样交付：ID、计数、类型、flowID、countToFull、`timeReference`、时间字符串、changedIDs、该帧是否携带所选 transport，以及分段帧的段号、`numMetadataChunks`、`countToSameChunk` 与 `chunkAdmElement`。每帧的元数据（`metadata()`）是累积状态写回的 AXML 与 CHNA 行，经与文件读取相同的解析、绑定和时间线编译；元数据随帧更新，宿主以当前帧的 `metadata()` 对照场景元素的来源。
 
 ### 直播矩阵相移
@@ -501,7 +503,7 @@ auto capture = ooa::AdmSerialReceiver::create_with_clock(
 capture->set_frame_clock_tolerance(2);  // 允许相差两个媒体刻度
 ```
 
-- 同一 flow 的帧计数前进时，取新帧的 `frame_start` 加上上一份已交付文档的 `pcm_start − frame_start`，按对应区间的校准比率换算成预测媒体刻度。接收器在预测值两侧的容差范围内寻找与分片时间戳同余的刻度。容差单位为媒体刻度，包含端点，0 要求精确相等。首帧和切换 flow 后的第一帧沿用默认基准，或使用[录制时的同步标记](#从录制中途接入)。两帧均省略 flowID 时视为同一 flow。
+- 同一 flow 的帧计数前进时，取新帧的 `frame_start` 加上上一份已交付文档的 `pcm_start − frame_start`，按对应区间的校准比率换算成预测媒体刻度。接收器在预测值两侧的容差范围内寻找与分片时间戳同余的刻度。容差单位为媒体刻度，包含端点，0 要求精确相等。首帧和切换 flow 后的第一帧沿用默认基准，或使用[录制时的同步标记](#从录制中途接入)。
 - 容差须严格小于半个时间戳周期，使范围内至多存在一个解。非法配置抛出带 `invalid_argument` 诊断的 `AdmReaderError`，保留原设置。范围内无解时报告 `dropped` 和 `timestamp`，保留原对齐点。相差整周期的时间戳共享同一传输值。宿主应确认真实误差受此容差约束，或在恢复处提供新的同步标记。分片序号的半周期限制仍然适用。
 - 定位后按实际展开的时间戳取样，沿用粗刻度下的连续样本规则。`set_frame_clock_tolerance(std::nullopt)` 恢复默认选择。配置在文档组装完成时生效，保留已交付文档的对齐点。分段帧的首个已交付段确定该帧的周期，后续各段须保持相同时间戳。
 
@@ -566,7 +568,9 @@ receiver->set_frame_clock_anchor(10 * hour, 8, 0);
 
 分段校准测试在模拟录制的第 0、6、12、18 小时设置观测点，三段频差依次为 −50、+50、−50 ppm。用覆盖 24 小时的 6 个帧头核对 16 位时间戳的多次回绕、分段边界和末段外推。实际 PCM 读取采用 24000/1001 帧率、48、96 和 192 kHz 的短序列，核对丢片后完整分段帧的恢复、双轨逐样本值和对象方位。
 
-[长间隔恢复测试](../../tests/adm_serial_tests.cpp)用两份稀疏合成录音保留起始 20 ms 和第九小时起的三帧。16 位与 32 位媒体时间戳分别使用两组观测点，第六小时两路频差反向变化，第二路在恢复前多出 40 ms。44.1 和 192 kHz 下以倒序分片恢复局部时间的分段快照，按 137 点和整帧交付，核对重置前后的节目样本、epoch、接口、UID 和两路 PCM。另覆盖半周期歧义、超出容差后重试、切换 flow 及分段期间更改配置。
+[长间隔恢复测试](../../tests/adm_serial_tests.cpp)用两份稀疏合成录音保留起始 20 ms 和第九小时起的三帧。16 位与 32 位媒体时间戳分别使用两组观测点，第六小时两路频差反向变化，第二路在恢复前多出 40 ms。恢复帧的首段换用同一 UUID 的混合大小写写法。在 44.1 和 192 kHz 下以倒序分片恢复局部时间的分段快照，按 137 点和整帧交付，核对重置前后的节目样本、epoch、接口、UID 和两路 PCM。另覆盖半周期歧义、超出容差后重试、切换 flow 及分段期间更改配置。
+
+[SXML 文件测试](../../tests/adm_sxml_file.py)分别更改首个完整帧或静态段的 UUID 大小写，核对后续场景与 PCM，再改动 UUID 的一个十六进制数位，核对换流诊断。
 
 中途接入测试从第九小时开始，在 192 kHz 下以首样本脉冲和逐样本递增的双轨 PCM 核对粗刻度定位、倒序分片、缺帧后的重同步和轨道绑定。另测分段帧末段到达前设置下一 flow 的对应点、撤销待用对应点和有符号样本下界。[安装消费测试](../../tests/installed_adm/consumer.cpp)比较从首帧和从一分钟处接入时，同一帧在 16 位媒体时钟上的展开结果和录音位置。
 

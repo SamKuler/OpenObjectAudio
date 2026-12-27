@@ -102,6 +102,16 @@ class AdmFileTests(unittest.TestCase):
         self.check_programme(wave(divided=True), 24, "APR_1001", documents=4)
         self.check_programme(wave(chna=False, alignment=False), 24, "APR_1002", chna=False)
 
+    def test_flow_uuid_spelling(self):
+        # Change just the opening document, across a frame or a chunk boundary.
+        flow = b"6dc88b02-299d-4970-a6d6-320846c735d2"
+        for divided in (False, True):
+            with self.subTest(divided=divided):
+                data = wave(divided=divided)
+                self.check_programme(data.replace(flow, flow.upper(), 1), 24, "APR_1001",
+                                     documents=4 if divided else 3)
+                self.rejected(data.replace(flow, b"7" + flow[1:], 1), stage="timeline")
+
     def test_missing_scheduled_static_chunk(self):
         from fixtures.adm_sxml import _document
 

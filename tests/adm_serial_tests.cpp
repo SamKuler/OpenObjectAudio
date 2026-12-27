@@ -2432,6 +2432,10 @@ void receiver_long_gap() {
             docs.push_back(std::move(doc));
         }
     }
+    // A relay spells the UUID in mixed case on the first resumed chunk.
+    // Its flow clock and the pending static snapshot both span this change.
+    constexpr auto spelling = "0F3C2A7E-6F8B-4C1D-9a51-2c7d3e4b5a60"sv;
+    docs[1].replace(docs[1].find("0f3c2a7e"), spelling.size(), spelling);
     for (const auto hz : {44'100u, 192'000u}) {
         const auto count = hz / 50;
         const std::int64_t gap = std::int64_t{gap_seconds} * hz;
@@ -2485,6 +2489,7 @@ void receiver_long_gap() {
                 const auto header = serial->push(a[i].document);
                 if (i == 1) {
                     CHECK(header.status == AdmSerialStatus::partial && !serial->remaining());
+                    CHECK(a[i].flow_id == spelling && header.header.flow_id == spelling);
                     continue;
                 }
                 CHECK(header.status == (i == 2 || i == 4 ? AdmSerialStatus::resynchronised : AdmSerialStatus::presented));
@@ -2731,7 +2736,8 @@ void receiver_retransmitted_chunks() {
     send(frame(full(2)), 2);
 
     // A stale copy must leave the newer frame's damage in place.
-    const auto bad = divided(full(3), {1}, 2);
+    auto bad = divided(full(3), {1}, 2);
+    bad[0].replace(bad[0].find("0f3c2a7e"), 8, "0F3C2A7E");
     send(bad[0], 3, true);
     send(good[0], 1, true);
     send(bad[1], 3);

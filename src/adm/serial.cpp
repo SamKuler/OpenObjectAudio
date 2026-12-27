@@ -9,6 +9,7 @@
 #include "xml_tree.hpp"
 
 #include <algorithm>
+#include <boost/uuid/uuid_io.hpp>
 #include <cctype>
 #include <charconv>
 #include <iterator>
@@ -1068,6 +1069,14 @@ std::uint32_t frame_capacity(std::uint32_t channels, const AdmReaderLimits& limi
 
 } // namespace
 
+bool adm_detail::same_serial_flow(const std::optional<std::string>& a, const std::optional<std::string>& b) noexcept {
+    if (a == b) return true;
+    if (!a || !b || a->size() != 36 || b->size() != 36) return false;
+    boost::uuids::uuid left, right;
+    return boost::uuids::from_chars(a->data(), a->data() + a->size(), left) &&
+           boost::uuids::from_chars(b->data(), b->data() + b->size(), right) && left == right;
+}
+
 SerialFrameIdentity adm_detail::read_serial_header(std::string_view text, const XmlLimits& limits) {
     auto root = read_xml_tree(text, limits);
     auto frame = read_frame(root, limits);
@@ -1370,8 +1379,8 @@ struct AdmSerialReader::Impl {
         // declarations on the chunk that actually carried them.
         frame.header.transport_tracks = !frame.declarations.empty();
         const auto& header = frame.header;
-        const bool same_flow = counter && flow == header.flow_id;
-        const bool pending_flow = pending && pending->flow == header.flow_id;
+        const bool same_flow = counter && same_serial_flow(flow, header.flow_id);
+        const bool pending_flow = pending && same_serial_flow(pending->flow, header.flow_id);
         if ((same_flow && reference != header.time_reference) ||
             (pending_flow && pending->reference != header.time_reference))
             invalid(root, "timeReference changes within a flow");
@@ -1572,7 +1581,7 @@ struct AdmSerialReader::Impl {
 
     AdmSerialFrame present(const XmlTreeNode& root, Frame& frame, bool complete, AdmCatalogue* catalogue) {
         const auto& header = frame.header;
-        const bool same_flow = counter && flow == header.flow_id;
+        const bool same_flow = counter && same_serial_flow(flow, header.flow_id);
         const bool continuous = state && frame.contiguous;
         if (!options.transports.empty() && complete && !frame.transport)
             fail(AdmErrorKind::missing_transport, AdmStage::binding,
