@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """First-order soundfield with independent PCM, CHNA, pack and TrackUID order."""
+from copy import deepcopy
 import struct
 from xml.etree import ElementTree as ET
 
@@ -21,7 +22,7 @@ COMMON = ("00040001", "00040002", "00040003", "00040004")
 AUTHORED = ("00041007", "00041004", "0004100B", "00041006")
 
 
-def document(*, common=False, nested=False, shared=False, timed=False):
+def document(*, common=False, nested=False, shared=False, timed=False, rate=48000):
     """One pack per object. In shared mode both objects use the same four tracks."""
     root = ET.Element("audioFormatExtended", version="ITU-R_BS.2076-3")
     programme = ET.SubElement(root, "audioProgramme", audioProgrammeID="APR_1001", audioProgrammeName="Impulse")
@@ -57,7 +58,7 @@ def document(*, common=False, nested=False, shared=False, timed=False):
             ET.SubElement(block, "order").text = str(order)
             ET.SubElement(block, "degree").text = str(degree)
     for k in (1, 0, 3, 2):
-        uid = ET.SubElement(root, "audioTrackUID", UID=UIDS[k], sampleRate="48000")
+        uid = ET.SubElement(root, "audioTrackUID", UID=UIDS[k], sampleRate=str(rate))
         if common:
             ET.SubElement(uid, "audioTrackFormatIDRef").text = f"AT_{COMMON[k]}_01"
         else:
@@ -104,9 +105,32 @@ def timed_frame(index, clock, *, extend=False, offset=0):
     return root
 
 
-def wave(root, *, following=()):
+def gain_blocks(rate):
+    """Two instances of the same components. Endpoints are in half samples."""
+    root = document(shared=True, rate=rate)
+    clock = 2 * rate
+
+    def time(n):
+        return f"00:00:00.{n:0{len(str(clock))}}S{clock}"
+
+    for k, channel in enumerate(root.findall("audioChannelFormat")):
+        base = channel.find("audioBlockFormat")
+        channel.remove(base)
+        for i, (begin, end, levels) in enumerate((
+                (0, 9, (1, 2, .25, .5)),
+                (9, 17, (.5, .25, 0, 1)),
+                (19, 26, (.25, 1, 2, 0))), 1):
+            block = deepcopy(base)
+            block.attrib.update(audioBlockFormatID=f"AB_{AUTHORED[k]}_{i:08X}",
+                                rtime=time(begin), duration=time(end - begin))
+            ET.SubElement(block, "gain").text = str(levels[k])
+            channel.append(block)
+    return root
+
+
+def wave(root, *, following=(), rate=48000):
     """BW64 PCM16 at quarter scale. None selects common definitions via CHNA alone."""
-    chunks = _chunk(b"fmt ", struct.pack("<HHIIHH", 1, 4, 48000, 48000 * 8, 8, 16))
+    chunks = _chunk(b"fmt ", struct.pack("<HHIIHH", 1, 4, rate, rate * 8, 8, 16))
     common = root is None or root.find(".//audioPackFormat") is None
     chna = bytearray(struct.pack("<HH", 4, 4))
     for k in ROWS:

@@ -15,7 +15,7 @@
 | 点对象 | polar 或 Cartesian 位置、[对象初始偏移](#对象初始位置偏移)与 width/height/depth 尺寸，距离可大于 1。polar 块支持 channelLock、objectDivergence、zoneExclusion、screenRef 与 screenEdgeLock。两种坐标均支持 diffuse（渲染器去相关）、对象/块增益、静音、分数时间、普通运动及 jump 插值 |
 | [Direct Matrix](#direct-matrix) | DirectSpeakers 输入和输出，逐输入延迟、定时增益或预混 PCM |
 | [编码与解码矩阵链](#编码与解码矩阵链) | 编码和解码可各自分段，按轨道引用选择执行级数 |
-| [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D 和 FuMa，可从多份同步 PCM 组合声场 |
+| [HOA](#静态-hoa-声场) | 按 pack 实例绑定静态分量，支持 SN3D、N3D、FuMa 与[分段增益](#hoa-分段增益)，可从多份同步 PCM 组合声场 |
 | DirectSpeakers | polar 或 [Cartesian 位置](#cartesian-坐标)，支持各轴范围与 screenEdgeLock；原序标签、最近 common pack、LFE 频率信息；块内固定路由，增益块内固定或按 BS.2076-3 的 jumpPosition 渐变 |
 
 AXML 按声明的 BS.2076 版本解释已实现字段，省略版本按第 0 版读取。第 0、1 版支持经典 PCM 轨道关联及 Objects 块的线性增益。第 2 版增加对象 gain、mute、positionOffset、AVS、headLocked、块级 headphoneVirtualise、DirectSpeakers 块的 gain 与 importance，以及增益单位和长格式分数时间。直接 UID → AC 关联从第 2 版开始。第 3 版支持分数形式的短 interpolationLength，以及 DirectSpeakers 的显式 cartesian 标志和 jumpPosition。Objects 与 DirectSpeakers 的位置可用 X/Y/Z 描述，坐标本身决定坐标系，显式 cartesian 标志须与之一致。[BS.2076 各版本](https://www.itu.int/rec/R-REC-BS.2076/en)
@@ -161,9 +161,8 @@ ABI 1.57 将分段编码作为 OOA 扩展。输入选择沿用 [BS.2127-1 §5.2.
 按 [ITU-R BS.2127-1 §5.2.7.3](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-1-202311-I%21%21PDF-E.pdf#page=21)，一次根 pack 分配产生一个 HOA 元素。每个分量保留自己的信号、物理轨和 pack 路径。元数据按绑定槽计数，场景按元素计数。多个对象复用同一批信号时，各自保留场景元素与归一化。
 
 - 支持 common definitions 与自定义 pack。分量由 `order` 和 `degree` 定位，ACN 为 `n(n+1)+m`。物理轨号、CHNA 行序与分量顺序相互独立。
-- 每个有效快照中，每个 HOA 声道提供一个静态块。组内各分量的精确时间区间和归一化须一致，同一组内的阶与度组合唯一。按实际 pack 路径读取继承参数，显式声明须相容。SN3D 为默认值，SN3D 与 N3D 最高 31 阶，FuMa 最高 3 阶。
-- `screenRef` 须为 0。`nfcRefDist` 可在 pack 或块上声明，沿路径与组内须一致。非零值要求渲染时提供[播放半径](../rendering.md#hoa-近场补偿)。方程、频率处理和同一快照内的多块变化返回 `unsupported`。相邻 S-ADM 完整快照可以各自声明新的块。`intermediate` 通过 `extended` 追加分量块时，只有先前的块对所有使用者都已结束，且两块互不重叠，才会移除旧块。
-- 分量增益等于[对象路径](#对象交互)上的有效增益乘以块增益。静音将分量输入置零。共享轨道的场景实例可分别调节，原始 PCM 和 AllRAD 归一化保持不变。增益在近场补偿之前应用，快照只改变增益时延续滤波器历史。
+- 每个有效快照中，每个 HOA 声道的阶与度保持固定，组内各分量的阶与度组合唯一。组内和各时间块使用相同的归一化与参考半径。按实际 pack 路径读取继承参数，显式声明须相容。SN3D 为默认值，SN3D 与 N3D 最高 31 阶，FuMa 最高 3 阶。
+- `screenRef` 须为 0。`nfcRefDist` 可在 pack 或块上声明。非零值要求渲染时提供[播放半径](../rendering.md#hoa-近场补偿)。方程、频率处理和同一快照内的基函数变化返回 `unsupported`。
 - `OOA_HOA` 元素沿用通用场景 API。`max_frame_metadata_bytes` 计入每帧展开的 HOA 分量。`inspect` 输出 `hoa_normalization` 和 `hoa_components`。任一分量增益偏离 1 时，该元素的每个分量均附带 `gain`。具有 `OOA_CAP_SCENE_RENDER` 的构建可按[场景渲染合同](../rendering.md)生成扬声器 PCM。
 
 `ooa inspect` 报告 `nfc_ref_dist`。渲染时用 `--hoa-playback-distance` 指定实际或虚拟扬声器的半径，单位为米。`ooa capabilities` 中的 `adm_matrix`、`adm_matrix_timing`、`hoa_nfc`、`hoa_nfc_binaural` 分别对应矩阵读取、矩阵时序、扬声器及双耳近场转换。
@@ -172,6 +171,14 @@ ABI 1.57 将分段编码作为 OOA 扩展。输入选择沿用 [BS.2127-1 §5.2.
 ooa inspect field.wav
 ooa render field.wav --target 5.1.4 --hoa-playback-distance 2 -o stage.wav
 ```
+
+### HOA 分段增益
+
+同步的分量增益块是 OOA 对静态声场的扩展。每个分量可给出一个省略起点和时长的块，或按顺序给出带起点和时长的块。组内各分量的块数及各块精确起止时间须相同。按[节目时间](#时间与增益)在块首切换增益，间隙内该元素退出场景。`jumpPosition` 和分量各自独立的切换时间返回 `unsupported`。
+
+分量增益等于[对象路径](#对象交互)上的有效增益乘以当前块增益。静音将分量输入置零。共享轨道的各个对象按自己的起点和增益取值，原始 PCM 和 AllRAD 归一化保持不变。连续块只改变增益时，先调节输入，再用延续的滤波器状态做近场补偿。时间线共享通道块，每个绑定槽从第二块起逐块计入 `max_endpoint_checks`。
+
+S-ADM 的 `intermediate` 可用 `extended` 在当前块结束前追加后续块。全部使用者读完旧块后，读取器可移除该块。重叠块返回 `corrupt`。[逐样本测试](../../tests/adm_hoa.py)在样本 13 处接收下一帧并改变对象增益。分量增益的分界点为 17.5 个样本，样本 18 首次使用新块。同步读取与缓冲读取的 5.1.4 输出均用四个脉冲的近场响应核对。文件测试另在 44.1、48、96、192 kHz 下核对间隙、跳转和共享轨道的扬声器输出。
 
 ## 源身份与呈现选择
 

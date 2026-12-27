@@ -14,7 +14,7 @@ struct LiveHoaIds {
 };
 
 // Total shared block records, bound slots before grouping, and block visits
-// validating the absolute ramp endpoints for each distinct (channel, origin).
+// validating absolute ramps or additional synchronised HOA intervals.
 struct TimelineLimits {
     std::size_t max_blocks, max_items, max_endpoint_checks;
     // Per plan: nonempty label vectors (container, string records and terminated

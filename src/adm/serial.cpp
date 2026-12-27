@@ -960,8 +960,8 @@ bool prune(State& state, const Clocks& clocks, const ExactSeconds& position, con
         if (usage != clocks.end())
             threshold -= *usage->second.rbegin();
         if (id.starts_with("AC_0004")) {
-            // Static HOA has no ramp. An extension may replace an expired
-            // basis once all users have passed it. Keep overlaps for validation.
+            // HOA gains switch at block boundaries. Drop a finished interval
+            // once all users have passed it. Keep overlaps for validation.
             auto first = blocks.begin();
             while (std::next(first) != blocks.end()) {
                 const auto duration = node_time(first->node, "duration", state.version(), limits);

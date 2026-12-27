@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <span>
 
 namespace ooa::adm_detail {
 namespace {
@@ -473,17 +474,8 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
             Context{scope.path, p->where}.fail(Kind::unsupported, p->path + "/" + p->local_name,
                                                "unsupported selected ADM property");
     }
-    if constexpr (std::is_same_v<B, adm::AudioBlockFormatHoa>) {
-        if (typed.size() != 1)
-            ctx.fail(Kind::unsupported, "audioBlockFormat", "HOA requires one static block per channel");
-        // libadm constructs a zero-valued order and degree even for absent fields.
-        if (source) {
-            for (const auto* field : {"order", "degree"})
-                if (std::none_of(properties.begin(), properties.end(),
-                                 [&](const SourceProperty* p) { return p->local_name == field; }))
-                    block_context(ctx, source, 0).fail(Kind::invalid, field, "missing HOA harmonic index");
-        }
-    }
+    // The source projection appends each channel's properties in block order.
+    std::span<const SourceProperty* const> hoa_properties(properties);
     Channel result;
     result.blocks.reserve(typed.size());
     const Samples rate(bound.source.sample_rate);
@@ -498,14 +490,28 @@ Channel read_channel(const BoundPresentation& bound, const BoundChannel& channel
         block.target = read_target(value, *channel.definition, raw, block_ctx,
                                    bound.document->explicit_version.value_or(0));
         if constexpr (std::is_same_v<B, adm::AudioBlockFormatHoa>) {
-            // Compare the authored decimal with pack declarations before
-            // libadm's float conversion can round distinct radii together.
-            for (const auto* p : properties) {
-                if (p->local_name != "nfcRefDist") continue;
-                const auto radius = xml_number(p->value);
-                if (!radius || *radius < 0)
-                    block_ctx.fail(Kind::invalid, "nfcRefDist", "invalid HOA reference distance");
-                std::get<HoaTarget>(block.target).nfc_ref_dist = radius;
+            auto& part = std::get<HoaTarget>(block.target);
+            // libadm supplies zero for missing indices and rounds radii to float.
+            // Read the original fields once per authored block.
+            bool order{}, degree{};
+            while (!hoa_properties.empty() && hoa_properties.front()->block_index == index) {
+                const auto& p = *hoa_properties.front();
+                hoa_properties = hoa_properties.subspan(1);
+                if (p.local_name == "order") order = true;
+                if (p.local_name == "degree") degree = true;
+                if (p.local_name == "nfcRefDist") {
+                    const auto radius = xml_number(p.value);
+                    if (!radius || *radius < 0)
+                        block_ctx.fail(Kind::invalid, "nfcRefDist", "invalid HOA reference distance");
+                    part.nfc_ref_dist = radius;
+                }
+            }
+            if (raw && (!order || !degree))
+                block_ctx.fail(Kind::invalid, order ? "degree" : "order", "missing HOA harmonic index");
+            if (index) {
+                const auto& first = std::get<HoaTarget>(result.blocks.front().target);
+                if (part.order != first.order || part.degree != first.degree)
+                    block_ctx.fail(Kind::unsupported, "order/degree", "changing HOA harmonic within a channel");
             }
         }
         result.all_polar &= std::holds_alternative<AdmPolarState>(block.target);
@@ -624,45 +630,53 @@ HoaNormalization hoa_normalization(const HoaPackParameters& pack, const HoaTarge
 // BS.2127-1 section 5.2.7.3 groups all channels of an allocated HOA pack.
 // Binding emits its slots consecutively with a common object origin and duration.
 HoaScene read_hoa_scene(const BoundPresentation& bound, const std::vector<Channel>& channels,
-                        std::size_t first) {
+                        std::size_t first, std::size_t& checks) {
     const auto& root = bound.items[first];
-    const auto& interval = channels[root.channel_index].blocks.front();
+    const auto& intervals = channels[root.channel_index].blocks;
     HoaScene scene;
     std::bitset<32 * 32> harmonics;
     for (auto i = first; i < bound.items.size() && bound.items[i].element == root.element; ++i) {
         const auto& item = bound.items[i];
         const auto* source = authored(*bound.document, bound.channels[item.channel_index].id);
-        const auto ctx = block_context({item_path(bound, item), {}}, source, 0);
-        const auto& block = channels[item.channel_index].blocks.front();
-        if (block.begin != interval.begin || block.end != interval.end)
-            ctx.fail(Kind::unsupported, "rtime/duration", "HOA components have different block intervals");
-        const auto& target = std::get<HoaTarget>(block.target);
-        // BS.2076-3 section 12. A shared PCM track may have distinct
-        // object gains in different instances of the same HOA pack.
-        const double gain = target.gain * item.gain;
-        if (!std::isfinite(gain))
-            ctx.fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
-        const auto normalization = hoa_normalization(*item.hoa, target, ctx);
-        const auto& pack_radius = item.hoa->nfc_ref_dist;
-        if (pack_radius && target.nfc_ref_dist && pack_radius != target.nfc_ref_dist)
-            ctx.fail(Kind::unsupported, "nfcRefDist", "conflicting HOA pack and block radii");
-        const auto radius = target.nfc_ref_dist.value_or(pack_radius.value_or(0));
-        if (i == first)
-            scene.nfc_ref_dist = radius;
-        else if (scene.nfc_ref_dist != radius)
-            ctx.fail(Kind::unsupported, "nfcRefDist", "HOA components have different reference radii");
-        if (i == first)
-            scene.normalization = normalization;
-        else if (scene.normalization != normalization)
-            ctx.fail(Kind::unsupported, "normalization", "HOA components have different normalizations");
-        if (normalization == HoaNormalization::fuma && target.order > 3)
+        const Context channel{item_path(bound, item), source ? source->where : XmlLocation{}};
+        const auto& blocks = channels[item.channel_index].blocks;
+        if (blocks.size() != intervals.size())
+            channel.fail(Kind::unsupported, "audioBlockFormat", "HOA components have different block counts");
+        // Shared channels may occur on many paths. Bound the additional
+        // interval comparisons without expanding a scene per path and block.
+        if (!charge(checks, blocks.size() - 1))
+            channel.fail(Kind::resource_limit, {}, "HOA interval check limit");
+        const auto& target = std::get<HoaTarget>(blocks.front().target);
+        for (std::size_t j = 0; j < blocks.size(); ++j) {
+            const auto ctx = block_context(channel, source, j);
+            const auto& block = blocks[j];
+            if (i != first && (block.begin != intervals[j].begin || block.end != intervals[j].end))
+                ctx.fail(Kind::unsupported, "rtime/duration", "HOA components have different block intervals");
+            const auto& part = std::get<HoaTarget>(block.target);
+            if (!std::isfinite(part.gain * item.gain))
+                ctx.fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
+            const auto normalization = hoa_normalization(*item.hoa, part, ctx);
+            const auto& pack_radius = item.hoa->nfc_ref_dist;
+            if (pack_radius && part.nfc_ref_dist && pack_radius != part.nfc_ref_dist)
+                ctx.fail(Kind::unsupported, "nfcRefDist", "conflicting HOA pack and block radii");
+            const auto radius = part.nfc_ref_dist.value_or(pack_radius.value_or(0));
+            if (i == first && j == 0) {
+                scene.nfc_ref_dist = radius;
+                scene.normalization = normalization;
+            } else if (scene.nfc_ref_dist != radius)
+                ctx.fail(Kind::unsupported, "nfcRefDist", "HOA blocks have different reference radii");
+            else if (scene.normalization != normalization)
+                ctx.fail(Kind::unsupported, "normalization", "HOA blocks have different normalizations");
+        }
+        const auto ctx = block_context(channel, source, 0);
+        if (scene.normalization == HoaNormalization::fuma && target.order > 3)
             ctx.fail(Kind::unsupported, "order", "FuMa order exceeds 3");
         const auto n = static_cast<int>(target.order);
         const auto acn = n * (n + 1) + target.degree;
         if (harmonics.test(acn))
             ctx.fail(Kind::invalid, "order/degree", "duplicate harmonic in one HOA pack instance");
         harmonics.set(acn);
-        scene.components.push_back({item.signal, target.order, target.degree, gain});
+        scene.components.push_back({item.signal, target.order, target.degree, target.gain * item.gain});
     }
     return scene;
 }
@@ -859,7 +873,7 @@ CompiledTimeline compile_timeline(BoundPresentation&& presentation, const Timeli
                       "jump length exceeds the untimed block's object duration");
         std::optional<HoaScene> hoa;
         if (item.hoa)
-            hoa = read_hoa_scene(bound, data->channels, i);
+            hoa = read_hoa_scene(bound, data->channels, i, checks);
         else if (!std::isfinite(block_gain(blocks[channel.loudest].target) * item.gain))
             block_context(ctx, source, channel.loudest)
                 .fail(Kind::unsupported, "gain", "effective amplitude exceeds double");
@@ -1012,7 +1026,18 @@ PlannedFrame CompiledTimeline::plan_frame(std::int64_t start, std::uint32_t max_
         const auto& time = *slot;
         const auto& item = bound.items[time.item];
         if (time.hoa) {
-            plan.elements.push_back({item.element, *time.hoa});
+            // Matching intervals let one lookup select all the components.
+            // Keep gains local to the object path, including shared PCM.
+            auto scene = *time.hoa;
+            const auto index = current - data_->channels[item.channel_index].blocks.data();
+            if (index) {
+                for (std::size_t j = 0; j < scene.components.size(); ++j) {
+                    const auto& part = bound.items[time.item + j];
+                    const auto& block = data_->channels[part.channel_index].blocks[index];
+                    scene.components[j].gain = std::get<HoaTarget>(block.target).gain * part.gain;
+                }
+            }
+            plan.elements.push_back({item.element, std::move(scene)});
         } else if (!std::holds_alternative<AdmDirectSpeaker>(current->target)) {
             const auto begin = endpoint(time.origin + current->begin, {});
             const auto finish = endpoint(time.origin + current->ramp_end, {});

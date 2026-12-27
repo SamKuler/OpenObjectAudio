@@ -915,14 +915,17 @@ void frame_label_budget() {
 }
 void shared_hoa_channel() {
     const std::string ch = "AC_00041001", first = "AP_00041001", second = "AP_00041002";
-    const auto definitions =
-        defs(ch, first, "<audioBlockFormat><order>2</order><degree>-2</degree></audioBlockFormat>") +
-        "<audioPackFormat audioPackFormatID='" + second + "' audioPackFormatName='N3D'>" +
-        ref("audioChannelFormatIDRef", ch) + ref("normalization", "N3D") + "</audioPackFormat>";
-    auto bound = bind_source(
-        definitions + object("AO_1001", track_refs(first, uid)) +
-            object("AO_1002", track_refs(second, "ATU_00000002"), attr("start", timecode(1, 48000))),
-        {{1, uid, ch + "_00", first, 0}, {2, "ATU_00000002", ch + "_00", second, 1}});
+    const auto bind = [&](const std::string& blocks) {
+        return bind_source(
+            defs(ch, first, blocks) +
+                "<audioPackFormat audioPackFormatID='" + second + "' audioPackFormatName='N3D'>" +
+                ref("audioChannelFormatIDRef", ch) + ref("normalization", "N3D") + "</audioPackFormat>" +
+                object("AO_1001", track_refs(first, uid)) +
+                object("AO_1002", track_refs(second, "ATU_00000002"), attr("start", timecode(1, 48000))),
+            {{1, uid, ch + "_00", first, 0}, {2, "ATU_00000002", ch + "_00", second, 1}});
+    };
+    const std::string harmonic = "<order>2</order><degree>-2</degree>";
+    auto bound = bind("<audioBlockFormat>" + harmonic + "</audioBlockFormat>");
     constexpr auto one = sizeof(std::vector<HoaComponent>) + sizeof(HoaComponent);
     TimelineLimits budget{1, 2, 0, 2 * one};
     auto copy = bound;
@@ -937,6 +940,19 @@ void shared_hoa_channel() {
     const auto limited = compile_timeline(std::move(bound), budget);
     check(limited.plan_frame(0, 8).sample_count == 1, "only active HOA components consume frame metadata");
     rejects(Kind::resource_limit, [&] { limited.plan_frame(1, 1); });
+
+    // The second instance starts one sample later, so its first gain
+    // still applies when the first instance has switched to the next block.
+    auto timed = bind("<audioBlockFormat" + times(0, 4) + ">" + harmonic + gain(1) + "</audioBlockFormat>" +
+                      "<audioBlockFormat" + times(4, 4) + ">" + harmonic + gain(2) + "</audioBlockFormat>");
+    budget = {2, 2, 2, 2 * one};
+    const auto split = compile_timeline(BoundPresentation(timed), budget).plan_frame(4, 4);
+    check(split.sample_count == 1 &&
+              std::get<HoaScene>(split.elements.at(0).content).components.at(0).gain == 2 &&
+              std::get<HoaScene>(split.elements.at(1).content).components.at(0).gain == 1,
+          "shared HOA gains follow individual object clocks");
+    --budget.max_endpoint_checks;
+    rejects(Kind::resource_limit, [&] { compile_timeline(std::move(timed), budget); });
 }
 void gain_domain() {
     for (const auto* value : {"<gain>-1</gain>", "<gain gainUnit='dB'>6200</gain>"}) {
