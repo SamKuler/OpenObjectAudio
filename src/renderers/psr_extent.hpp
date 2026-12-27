@@ -228,7 +228,7 @@ struct CapGrid {
     template<class Layout = std::nullopt_t>
     RayHint* samples(T az, double weight, GridStart initial, auto visit,
                      [[maybe_unused]] Layout layout = std::nullopt) const noexcept {
-        const auto [p, east, north, rotated, tangent] = basis(az);
+        const auto [axis, east, north, rotated, tangent] = basis(az);
 #ifdef OOA_PSR_QUAD
         // The folded panner consumes each rotated ray directly, avoiding
         // a second pass over the ring when its face hints are warm.
@@ -236,7 +236,7 @@ struct CapGrid {
 #endif
         // Align the closure for arm64's paired load of the captured x and y.
         // A load straddling a page repeats in the scalar bearing loop.
-        alignas(16) const auto grid = [=, this, weight = weight, p = p](
+        alignas(16) const auto grid = [=, this, weight = weight, p = axis](
             Ray<T> u, Ray<T> v, T fraction, RayHint* cursor, [[maybe_unused]] bool restart) {
             if constexpr (std::is_same_v<T, double>) {
                 if (fraction == 0) return cursor;
@@ -355,7 +355,7 @@ struct CapGrid {
         if constexpr (std::is_same_v<T, double>) {
             if (pole) return grid(rotated, tangent, 1., initial.hints, initial.seed_polar);
         }
-        const T polar = p.z * p.z;
+        const T polar = axis.z * axis.z;
         auto* hint = grid(east, north, 1 - polar, initial.hints, initial.seed_base);
 #ifdef OOA_PSR_PAIRED
         // At the equator the polar orientation carries zero weight.
@@ -571,14 +571,14 @@ struct PowerSum {
                                                  std::array{gains[0], gains[1], gains[2], gains[3]}, weight);
                         } else {
                             const auto start = face.start;
-                            constexpr auto rear = table.rear;
+                            constexpr auto rear_index = table.rear;
                             // Preserve the dense solver's ascending summation order.
                             const auto squared = gains * gains;
                             const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);
                             power[start] += scale * squared[0];
                             power[start + 1] += scale * squared[1];
-                            power[rear] += scale * squared[2];
-                            power[rear + 1] += scale * squared[3];
+                            power[rear_index] += scale * squared[2];
+                            power[rear_index + 1] += scale * squared[3];
                             total += weight;
                         }
                         return true;
@@ -959,12 +959,12 @@ struct ExtentScratch {
     std::uint64_t clock{};
 
     GridStart resume(double az, double el) noexcept {
-        const auto centre = direction(az, el);
+        const auto current = direction(az, el);
 
         // After a seek two tracks can be nearer to one another than to
         // any previous centre. Outside one cell reuse the oldest grid,
         // keeping all of the new tracks live as they restart.
-        const auto score = [&](const History& h) { return dot(centre, h.centre); };
+        const auto score = [&](const History& h) { return dot(current, h.centre); };
         auto best = std::ranges::max_element(histories, {}, score);
         const double nearest = score(*best);
         if (nearest < std::cos(cell_degrees * std::numbers::pi / 180))
@@ -972,10 +972,10 @@ struct ExtentScratch {
         // A quarter-cell turn can move many cap rays across face edges.
         // Refresh the candidates while retaining the track's history slot.
         const bool refresh = nearest < std::cos((cell_degrees / 4.) * std::numbers::pi / 180);
-        const bool crossed = (best->centre.z < 0) != (centre.z < 0);
+        const bool crossed = (best->centre.z < 0) != (current.z < 0);
         const double previous_polar = best->centre.z * best->centre.z;
         best->used = ++clock;
-        best->centre = centre;
+        best->centre = current;
         return {best->hints.data(), refresh, refresh || crossed, previous_polar == 1., previous_polar == 0.};
     }
 };

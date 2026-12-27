@@ -345,9 +345,9 @@ auto virtual_folds(const std::array<Vector, N>& equator, const VirtualHull<N>& h
     constexpr double side_power = 0.5011872336272722;
     std::array<std::array<double, N>, N> folds{};
     for (unsigned i = 0; i < N; ++i) {
-        const auto [left, right] = hull.outer(equator[i]);
-        const auto a = hull.pan(left, {});
-        const auto b = hull.pan(right, {});
+        const auto [left_ray, right_ray] = hull.outer(equator[i]);
+        const auto a = hull.pan(left_ray, {});
+        const auto b = hull.pan(right_ray, {});
         for (unsigned j = 0; j < N; ++j)
             folds[i][j] = std::sqrt((i == j) + side_power * (a[j] * a[j] + b[j] * b[j]));
     }
