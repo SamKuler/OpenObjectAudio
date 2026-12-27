@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace ooa::hdmi {
 
@@ -27,6 +28,17 @@ public:
         bool cleanup_pending{};           // Call stop again to finish unregistering.
     };
 
+    // Snapshot of the last valid callback, in two-word HAL frames.
+    struct Clock {
+        double wakeup_sample{};         // Absolute inNow.mSampleTime.
+        std::uint64_t elapsed_frames{}; // Conservative prefix elapsed on the HAL clock.
+    };
+
+    struct Result {
+        Status status;
+        std::optional<Clock> clock; // Present when the stopped run submitted audio.
+    };
+
     CoreAudioAc3();
     ~CoreAudioAc3();
     CoreAudioAc3(const CoreAudioAc3&) = delete;
@@ -37,6 +49,9 @@ public:
     // queue is borrowed until stop. See <ooa/coreaudio.hpp> for other formats.
     [[nodiscard]] Status start(std::uint32_t device_id, std::uint32_t stream_id,
                                ooa_transport* queue);
+    // Also capture the clock if callbacks finish the run during start.
+    [[nodiscard]] Result start_with_clock(std::uint32_t device_id, std::uint32_t stream_id,
+                                          ooa_transport* queue);
     // Poll on the control thread. A running-state notification triggers a HAL query.
     [[nodiscard]] Status status() const noexcept;
 
@@ -44,11 +59,16 @@ public:
     // cleanup_pending is true, retain the adapter and its code and retry
     // stop. After an interruption, reselect the route and resume at an AU.
     [[nodiscard]] Status stop() noexcept;
+    // Use instead of stop() to resume after a device or clock change.
+    // A stop after successful cleanup returns the last status without a clock.
+    [[nodiscard]] Result stop_with_clock() noexcept;
 
 private:
     friend class CoreAudioOutput;
     [[nodiscard]] Status start_route(std::uint32_t device_id, std::uint32_t stream_id,
                                      ooa_transport* queue, std::uint32_t format_id);
+    [[nodiscard]] Result begin(std::uint32_t device_id, std::uint32_t stream_id,
+                               ooa_transport* queue, std::uint32_t format_id);
     struct Run;
     std::unique_ptr<Run> run_;
     Status last_{};

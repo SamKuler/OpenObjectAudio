@@ -41,7 +41,7 @@ struct {
     AudioDeviceIOBlock cycle{};
     std::vector<Registration> listeners;
     AudioObjectPropertyListenerBlock changed{}, restart{}, deferred{};
-    bool restart_during_create{}, delay_notification{};
+    bool restart_during_create{}, delay_notification{}, halt_during_start{};
     bool change_during_add{}, change_during_read{};
     bool device_gone{}, stream_gone{};
     AudioObjectPropertySelector restart_during_add{}, fail_remove{};
@@ -212,6 +212,18 @@ OSStatus AudioDeviceStart(AudioObjectID id, AudioDeviceIOProcID proc) {
     CHECK(id == device && proc);
     ++hal.starts;
     if (!hal.start_error) running_changed(1);
+    if (hal.halt_during_start) {
+        for (double t : {100., 612.}) {
+            Bytes bytes(512 * 4);
+            AudioBufferList input{}, buffers{1, {{2, 512 * 4, bytes.data()}}};
+            AudioTimeStamp wake{}, output{};
+            output.mFlags = wake.mFlags = kAudioTimeStampSampleTimeValid;
+            wake.mSampleTime = t - 128;
+            output.mSampleTime = t;
+            hal.cycle(&wake, &input, &wake, &buffers, &output);
+        }
+        running_changed(0);
+    }
     return hal.start_error;
 }
 
@@ -257,6 +269,7 @@ void worker_timeouts(unsigned type, const std::vector<Bytes>& units, AudioFormat
         std::atomic_bool& cancel;
         steady_clock::time_point time{};
         UInt32 scheduled{}, submitted{};
+        double last_wake{};
 
         auto now() const { return time; }
         void wait() {
@@ -270,7 +283,7 @@ void worker_timeouts(unsigned type, const std::vector<Bytes>& units, AudioFormat
             AudioTimeStamp wake{}, out{};
             wake.mFlags = out.mFlags = kAudioTimeStampSampleTimeValid;
             out.mSampleTime = origin + scheduled;
-            wake.mSampleTime = out.mSampleTime - 256;
+            last_wake = wake.mSampleTime = out.mSampleTime - 256;
             Bytes bytes(4 * step.frames, 0xa5);
             AudioBufferList input{}, output{1, {{2, 4 * step.frames, bytes.data()}}};
             hal.cycle(&wake, &input, &wake, &output, &out);
@@ -286,18 +299,36 @@ void worker_timeouts(unsigned type, const std::vector<Bytes>& units, AudioFormat
     const auto run = [&](std::initializer_list<Step> script, State state) {
         std::atomic_bool cancel{};
         Script clock{script, expected, cancel};
-        const auto status = send_units(sink, type, views, cancel, {200, 40, 100},
-            [&](ooa_transport* handle) { return sink.start(device, stream, handle, id); }, clock);
+        const auto [status, position] = send_units(sink, type, views, cancel, {200, 40, 100},
+            [&](ooa_transport* handle) { return sink.start_with_clock(device, stream, handle, id); }, clock);
+        CHECK(position.has_value() == (clock.submitted != 0));
+        if (position) {
+            CHECK(position->wakeup_sample == clock.last_wake);
+            const auto elapsed = clock.last_wake > origin ? static_cast<UInt32>(clock.last_wake - origin) : 0u;
+            CHECK(position->elapsed_frames == std::min(elapsed, clock.submitted));
+        }
         CHECK(clock.steps.empty() && status.state == state);
         CHECK(status.submitted_frames == clock.submitted && status.carrier_rate_hz == hal.nominal);
         CHECK(status.first_output_sample == (clock.submitted ? origin : 0.));
         CHECK(status.os_status == hal.destroy_error && status.cleanup_pending == bool(hal.destroy_error));
         if (status.cleanup_pending) {
             hal.destroy_error = noErr;
-            CHECK(!sink.stop().cleanup_pending);
+            const auto retry = sink.stop_with_clock();
+            CHECK(!retry.status.cleanup_pending && retry.clock && position);
+            CHECK(retry.clock->wakeup_sample == position->wakeup_sample);
+            CHECK(retry.clock->elapsed_frames == position->elapsed_frames);
         }
         CHECK(!hal.cycle && hal.listeners.empty());
     };
+    // A stopped endpoint can notify after prefill but before AudioDeviceStart
+    // returns. In this case start itself cleans up the run.
+    hal.halt_during_start = true;
+    const auto initial = send_iec_with_clock(sink, device, stream, type, id, views, std::atomic_bool{});
+    hal.halt_during_start = false;
+    CHECK(initial.status.state == State::interrupted && initial.status.submitted_frames == 1024);
+    CHECK(initial.clock && initial.clock->elapsed_frames == 384 && initial.clock->wakeup_sample == 484);
+    CHECK(hal.listeners.empty() && !hal.cycle);
+
     run({{199}, {1}}, State::interrupted);
     hal.destroy_error = -21;
     run({{199, 257}, {39}, {1}}, State::interrupted);
@@ -427,6 +458,26 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
     CHECK(sent == wire.size() && sink.stop().state == State::drained);
     CHECK(hal.listeners.empty() && !hal.cycle);
 
+    // Resume only past complete periods. The last 257 frames in the
+    // first period can be scheduled a quarter frame early or late.
+    for (const double shift : {-0.25, 0.25}) {
+        CHECK(api.reset(handle) == OOA_TRANSPORT_OK);
+        preload();
+        CHECK(start().state == State::running);
+        sent = 0;
+        const auto period = format.mFramesPerPacket;
+        const double nominal = origin + period;
+        CHECK(transfer(period - 257, origin - 128, origin) == State::running);
+        CHECK(transfer(257, nominal - 385, nominal - 257 + shift) == State::running);
+        const auto wake = std::min(nominal, nominal + shift);
+        const auto terminal = transfer(64, wake, nominal + 0.25);
+        const auto [stopped, clock] = sink.stop_with_clock();
+        CHECK(stopped.state == (terminal == State::running ? State::stopped : State::drained));
+        CHECK(clock && clock->wakeup_sample == wake);
+        CHECK(clock->elapsed_frames == period - (shift > 0 ? 1 : 0));
+        CHECK(stopped.submitted_frames >= period);
+    }
+
     // An accepted sub-frame offset on the final buffer shifts the drain
     // boundary. Test an exact fill (EOF on the next call) and a short fill.
     for (const double shift : {-0.25, 0.25}) {
@@ -507,19 +558,18 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         const double current = now.mSampleTime;
         remove_output(true);
         CHECK(sink.status().state == State::interrupted);
-        const auto stopped = sink.stop();
+        const auto [stopped, clock] = sink.stop_with_clock();
         CHECK(stopped.state == State::interrupted && !stopped.cleanup_pending);
+        CHECK(clock && clock->wakeup_sample == current);
+        CHECK(!sink.stop_with_clock().clock);
         CHECK(stopped.submitted_frames == before * block_frames && received.size() == 4 * stopped.submitted_frames);
         CHECK(!std::memcmp(received.data(), full.data(), received.size()));
         CHECK(!hal.cycle && hal.listeners.empty() && !hal.restart);
 
-        const auto origin = stopped.first_output_sample;
-        CHECK(origin == start + latency);
-        const auto played = current > origin
-            ? std::min<std::uint64_t>(stopped.submitted_frames, static_cast<std::uint64_t>(current - origin)) : 0;
-        const auto resume = static_cast<unsigned>(played / period);
+        CHECK(stopped.first_output_sample == start + latency);
+        const auto resume = static_cast<unsigned>(clock->elapsed_frames / period);
         const auto confirmed = before > 1 ? (before - 1) * block_frames - latency : 0;
-        CHECK(resume == confirmed / period);
+        CHECK(clock->elapsed_frames == confirmed);
         received.resize(4 * resume * period);
         refill(resume, nullptr);
         hal.device_gone = hal.stream_gone = false; // Reconnected, reusing both IDs.
@@ -527,8 +577,9 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         Bytes resumed;
         for (unsigned n = 0; sink.status().state == State::running; ++n)
             cycle(sink, n, 0, (units - resume) * period, resumed);
-        const auto drained = sink.stop();
+        const auto [drained, end] = sink.stop_with_clock();
         CHECK(drained.state == State::drained && drained.submitted_frames == (units - resume) * period);
+        CHECK(end && end->elapsed_frames == drained.submitted_frames && end->wakeup_sample == now.mSampleTime);
         CHECK(drained.first_output_sample == latency && !drained.cleanup_pending && hal.listeners.empty());
         received.insert(received.end(), resumed.begin(), resumed.end());
         CHECK(received == full);

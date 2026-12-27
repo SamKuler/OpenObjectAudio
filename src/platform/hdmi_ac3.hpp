@@ -8,8 +8,10 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 namespace ooa::hdmi {
 
@@ -31,10 +33,31 @@ class CoreAudioDelivery {
     PacketView packet_{};
     std::uint32_t format_id_{}, hal_frames_per_queue_frame_{}, cursor_{}, filled_{};
     bool at_end_{};
-    double first_sample_{}, next_sample_{}, previous_wakeup_{}, submitted_end_{};
+    double first_sample_{}, next_sample_{};
+    using Origin = std::pair<double, double>;
+    Origin latest_origin_{}, last_origin_{};
+    std::uint64_t last_start_{};
+    CoreAudioAc3::Clock clock_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
     std::atomic_flag active_{};
+
+    static Origin origin(double time, std::uint64_t frame) noexcept {
+        // FastTwoSum keeps the low part of time - frame. A clock starting
+        // before zero can otherwise lose a tiny delay just after crossing it.
+        double offset = -static_cast<double>(frame);
+        if (std::abs(time) < std::abs(offset)) std::swap(time, offset);
+        const double value = time + offset;
+        return {value, offset - (value - time)};
+    }
+
+    static std::uint64_t elapsed(Origin start, double now) noexcept {
+        if (now <= start.first) return 0;
+        const auto n = static_cast<std::uint64_t>(now - start.first);
+        // Compare on the absolute clock when subtraction rounds to a boundary.
+        if (origin(now, n) < start) return n - 1;
+        return n + (origin(now, n + 1) >= start);
+    }
 
     void transfer(std::uint8_t* dst, unsigned bytes, double now, double output) noexcept {
         if (!dst || !bytes || bytes % stride) return interrupt();
@@ -42,10 +65,19 @@ class CoreAudioDelivery {
         // inNow includes wakeup jitter. Require forward progress even during
         // drain, but apply the frame cadence only to inOutputTime.
         if (!std::isfinite(now) || !std::isfinite(output) || now > output ||
-            (start && (now <= previous_wakeup_ || std::abs(output - next_sample_) >= 0.5)))
+            (start && (now <= clock_.wakeup_sample || std::abs(output - next_sample_) >= 0.5)))
             return interrupt(State::discontinuity);
-        previous_wakeup_ = now;
-        if (!start) first_sample_ = next_sample_ = output;
+        clock_.wakeup_sample = now;
+        if (!start) {
+            first_sample_ = next_sample_ = output;
+        } else {
+            // Inside the last write the preceding write is over once one
+            // whole frame has elapsed (each shift is below half a frame).
+            // Further back, bound the elapsed prefix by the latest origin.
+            const auto n = elapsed(last_origin_, now);
+            clock_.elapsed_frames = n > last_start_ ? std::min(n, start)
+                : std::max(clock_.elapsed_frames, elapsed(latest_origin_, now));
+        }
         next_sample_ += bytes / stride;
 
         unsigned copied = 0;
@@ -82,10 +114,12 @@ class CoreAudioDelivery {
         // A sub-frame deviation passes the cadence check above, and EOF
         // may arrive in a later callback containing only HAL silence.
         if (copied) {
-            submitted_end_ = output + copied / stride;
+            last_origin_ = origin(output, start);
+            latest_origin_ = start ? std::max(latest_origin_, last_origin_) : last_origin_;
+            last_start_ = start;
             submitted_.store(start + copied / stride);
         }
-        if (at_end_ && now >= submitted_end_) result = State::drained;
+        if (at_end_ && !copied && clock_.elapsed_frames == start) result = State::drained;
         if (result != State::running) interrupt(result);
     }
 
@@ -138,11 +172,13 @@ public:
         active_.clear();
     }
 
-    void stop() noexcept {
+    std::optional<CoreAudioAc3::Clock> stop() noexcept {
         interrupt(State::stopped);
         // After cancellation no new callback may read the borrowed queue.
         // Wait on the control thread for a callback already inside transfer.
         while (active_.test()) std::this_thread::yield();
+        if (!submitted_.load()) return std::nullopt;
+        return clock_;
     }
 };
 

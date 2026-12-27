@@ -249,6 +249,59 @@ void wakeup_clock() {
         // Freeze during drain, before inNow reaches the final queued sample.
         out.render(block.data(), 2048, 2496, 3072);
         CHECK(out.status().state == State::discontinuity && out.status().submitted_frames == 1536);
+        const auto clock = out.stop();
+        CHECK(clock && clock->wakeup_sample == 2496 && clock->elapsed_frames == 1472);
+    }
+}
+
+void period_clock() {
+    // Measuring back from the end of the write would round the instant
+    // just before the second AU up to its boundary.
+    {
+        Source source;
+        for (const auto& frame : eac3_fixture::numbered_ac3_mono(4)) source.push(frame);
+        source.finish();
+        CoreAudioDelivery out;
+        CHECK(out.prime(source.queue));
+        Bytes block(4096 * 4);
+        out.render(block.data(), 4096 * 4, -256, 0);
+        out.render(block.data(), 128 * 4, std::nextafter(1536., 0.), 4096);
+        const auto clock = out.stop();
+        CHECK(clock && clock->elapsed_frames == 1535);
+    }
+    // Crossing time zero with a sub-ULP phase change at AU 2 can
+    // lose that delay when the output origin is stored as one double.
+    for (const double delay : {0., 0x1p-43}) {
+        Source source;
+        for (const auto& frame : eac3_fixture::numbered_ac3_mono(4)) source.push(frame);
+        source.finish();
+        CoreAudioDelivery out;
+        CHECK(out.prime(source.queue));
+        Bytes block(3000 * 4);
+        out.render(block.data(), 3000 * 4, -4000, -3000);
+        out.render(block.data(), 512 * 4, -2000, delay);
+        out.render(block.data(), 512 * 4, -500, 512);
+        out.render(block.data(), 512 * 4, 72, 1024);
+        const auto clock = out.stop();
+        CHECK(clock && clock->elapsed_frames == (delay > 0 ? 3071u : 3072u));
+    }
+    // A late second write and an early third one. The third straddles
+    // the AC-3 boundary at 1536. A nominal time would replay a whole AU.
+    for (const auto wake : {1800.0, 2559.5, 2559.75}) {
+        Source source;
+        for (const auto& frame : eac3_fixture::numbered_ac3_mono(2)) source.push(frame);
+        source.finish();
+        CoreAudioDelivery out;
+        CHECK(out.prime(source.queue));
+        Bytes block(1024 * 4);
+        out.render(block.data(), 512 * 4, 800, 1024);
+        out.render(block.data(), 512 * 4, 1100, 1536.25);
+        out.render(block.data(), 1024 * 4, 1799, 2047.75);
+        out.render(block.data(), 256 * 4, wake, 3072);
+        CHECK(out.status().state == State::running);
+        const auto clock = out.stop();
+        const auto expected = wake == 1800.0 ? 775u : wake < 2559.75 ? 1535u : 1536u;
+        CHECK(clock && clock->wakeup_sample == wake && clock->elapsed_frames == expected);
     }
 }
 
@@ -304,7 +357,8 @@ void dropout_recovery() {
                 CHECK(out.status().state == (fault == route_lost ? State::interrupted : State::discontinuity));
                 CHECK(out.status().submitted_frames == submitted && received.size() == 4 * submitted);
                 CHECK(std::equal(received.begin(), received.end(), full.begin()));
-                out.stop();
+                const auto clock = out.stop();
+                CHECK(clock.has_value() == bool(before));
                 // The callback can prefetch past what reached the HAL.
                 ooa_transport_period head{};
                 const auto peeked = source.api.peek_output(source.queue, &head);
@@ -314,11 +368,10 @@ void dropout_recovery() {
 
                 const auto origin = out.status().first_output_sample;
                 if (submitted) CHECK(origin == start);
-                const auto played = submitted && last_now > origin
-                    ? std::min<std::uint64_t>(submitted, static_cast<std::uint64_t>(last_now - origin)) : 0;
+                const auto played = clock ? clock->elapsed_frames : 0;
                 const auto resume = static_cast<unsigned>(played / period);
                 const auto confirmed = before > 1 ? (before - 1) * size - latency : 0;
-                CHECK(resume == confirmed / period);
+                CHECK(played == confirmed && (!clock || clock->wakeup_sample == last_now));
                 received.resize(4 * resume * period);
                 CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
                 for (unsigned i = resume; i < units; ++i) source.push(frames[i]);
@@ -352,6 +405,7 @@ int main() try {
     ac3_callbacks({4103, 2088});
     enhanced_callbacks();
     interruptions();
+    period_clock();
     starvation();
     wakeup_clock();
     dropout_recovery();

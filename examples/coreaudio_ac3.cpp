@@ -25,17 +25,17 @@ struct PollClock {
     static void wait() { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
 };
 
-static CoreAudioOutput::Status send_units(auto& output, std::uint32_t transport, Units units,
-                                         const std::atomic_bool& cancel, SendTimeouts limits,
-                                         auto start, auto&& clock) {
+static CoreAudioOutput::Result send_units(auto& output, std::uint32_t transport, Units units,
+                                             const std::atomic_bool& cancel, SendTimeouts limits,
+                                             auto start, auto&& clock) {
     using State = CoreAudioOutput::State;
     ooa_transport_api_v1 api{};
     ooa_transport* handle{};
     if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
         api.create(transport, &handle) != OOA_TRANSPORT_OK)
-        return {State::invalid_source};
+        return {{State::invalid_source}, std::nullopt};
     const std::unique_ptr<ooa_transport, decltype(api.destroy)> queue(handle, api.destroy);
-    if (api.prepare_output(handle, 8) != OOA_TRANSPORT_OK) return {State::invalid_source};
+    if (api.prepare_output(handle, 8) != OOA_TRANSPORT_OK) return {{State::invalid_source}, std::nullopt};
 
     bool finished = false;
     std::uint64_t published{};
@@ -61,16 +61,17 @@ static CoreAudioOutput::Status send_units(auto& output, std::uint32_t transport,
         return true;
     };
 
-    if (!fill()) return {State::invalid_source};
+    if (!fill()) return {{State::invalid_source}, std::nullopt};
     if (cancel.load()) return {};
-    auto status = start(handle);
-    if (status.state == State::busy || status.cleanup_pending) return status;
+    const auto initial = start(handle);
+    auto status = initial.status;
+    if (status.state != State::running) return initial;
     auto last_progress = clock.now();
     while (status.state == State::running && !cancel.load()) {
         if (!fill()) {
-            status = output.stop();
-            status.state = State::invalid_source;
-            return status;
+            auto stopped = output.stop_with_clock();
+            stopped.status.state = State::invalid_source;
+            return stopped;
         }
         const auto submitted = status.submitted_frames;
         clock.wait();
@@ -87,22 +88,29 @@ static CoreAudioOutput::Status send_units(auto& output, std::uint32_t transport,
         if (now - last_progress >= std::chrono::milliseconds(limit)) {
             // Stop quiesces the callback. Keep its final count and any
             // terminal state published between the last poll and stop.
-            status = output.stop();
-            if (status.state == State::stopped) status.state = State::interrupted;
-            return status;
+            auto stopped = output.stop_with_clock();
+            if (stopped.status.state == State::stopped) stopped.status.state = State::interrupted;
+            return stopped;
         }
     }
-    return output.stop();
+    return output.stop_with_clock();
 }
 
 // Choose OOA_TRANSPORT_AC3 for AC-3 and E-AC-3, OOA_TRANSPORT_TRUEHD_MAT
 // for TrueHD. Pass the negotiated stream's exact mFormatID.
+CoreAudioOutput::Result send_iec_with_clock(CoreAudioOutput& output, std::uint32_t device,
+                                               std::uint32_t stream, std::uint32_t transport,
+                                               std::uint32_t format_id, Units units,
+                                               const std::atomic_bool& cancel, SendTimeouts limits = {}) {
+    return send_units(output, transport, units, cancel, limits, [&](ooa_transport* handle) {
+        return output.start_with_clock(device, stream, handle, format_id);
+    }, PollClock{});
+}
+
 CoreAudioOutput::Status send_iec(CoreAudioOutput& output, std::uint32_t device, std::uint32_t stream,
                                  std::uint32_t transport, std::uint32_t format_id, Units units,
                                  const std::atomic_bool& cancel, SendTimeouts limits) {
-    return send_units(output, transport, units, cancel, limits, [&](ooa_transport* handle) {
-        return output.start(device, stream, handle, format_id);
-    }, PollClock{});
+    return send_iec_with_clock(output, device, stream, transport, format_id, units, cancel, limits).status;
 }
 
 CoreAudioOutput::Status send_iec(CoreAudioOutput& output, std::uint32_t device, std::uint32_t stream,
@@ -114,8 +122,8 @@ CoreAudioOutput::Status send_iec(CoreAudioOutput& output, std::uint32_t device, 
 CoreAudioAc3::Status send_ac3(CoreAudioAc3& output, std::uint32_t device, std::uint32_t stream,
                              Units units, const std::atomic_bool& cancel, SendTimeouts limits) {
     return send_units(output, OOA_TRANSPORT_AC3, units, cancel, limits, [&](ooa_transport* handle) {
-        return output.start(device, stream, handle);
-    }, PollClock{});
+        return output.start_with_clock(device, stream, handle);
+    }, PollClock{}).status;
 }
 
 CoreAudioAc3::Status send_ac3(CoreAudioAc3& output, std::uint32_t device, std::uint32_t stream,

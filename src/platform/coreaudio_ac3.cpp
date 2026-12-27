@@ -165,8 +165,8 @@ struct CoreAudioAc3::Run {
         return started;
     }
 
-    Status close() noexcept {
-        output->stop();
+    Result close() noexcept {
+        const auto clock = output->stop();
         // A restart notice may arrive after registrations on the new service.
         // Attempt each removal even when a reset has been reported.
         std::optional<bool> device_gone, stream_gone;
@@ -214,7 +214,7 @@ struct CoreAudioAc3::Run {
         result.os_status = error;
         result.cleanup_pending = proc || registered || watching_service;
         error = noErr;
-        return result;
+        return {result, clock};
     }
 };
 
@@ -228,22 +228,32 @@ CoreAudioAc3::Status CoreAudioAc3::start(std::uint32_t device_id, std::uint32_t 
 
 CoreAudioAc3::Status CoreAudioAc3::start_route(std::uint32_t device_id, std::uint32_t stream_id,
                                               ooa_transport* queue, std::uint32_t format_id) {
+    return begin(device_id, stream_id, queue, format_id).status;
+}
+
+CoreAudioAc3::Result CoreAudioAc3::start_with_clock(std::uint32_t device_id, std::uint32_t stream_id,
+                                                    ooa_transport* queue) {
+    return begin(device_id, stream_id, queue, kAudioFormat60958AC3);
+}
+
+CoreAudioAc3::Result CoreAudioAc3::begin(std::uint32_t device_id, std::uint32_t stream_id,
+                                        ooa_transport* queue, std::uint32_t format_id) {
     if (run_) {
         auto result = status();
         result.state = State::busy;
-        return result;
+        return {result, std::nullopt};
     }
     run_ = std::make_unique<Run>(device_id, stream_id);
     if (!run_->output->prime(queue, format_id)) {
         run_->output->interrupt(State::invalid_source);
     } else if (run_->begin()) {
         const auto initial = run_->poll();
-        return initial.state == State::running ? initial : stop();
+        if (initial.state == State::running) return {initial, std::nullopt};
     } else {
         // The service callback sets its flag before publishing the terminal state.
         run_->output->interrupt(run_->output->service_restarted.test() ? State::interrupted : State::unavailable);
     }
-    return stop();
+    return stop_with_clock();
 }
 
 CoreAudioAc3::Status CoreAudioAc3::status() const noexcept {
@@ -251,11 +261,15 @@ CoreAudioAc3::Status CoreAudioAc3::status() const noexcept {
 }
 
 CoreAudioAc3::Status CoreAudioAc3::stop() noexcept {
-    if (run_) {
-        last_ = run_->close();
-        if (!last_.cleanup_pending) run_.reset();
-    }
-    return last_;
+    return stop_with_clock().status;
+}
+
+CoreAudioAc3::Result CoreAudioAc3::stop_with_clock() noexcept {
+    if (!run_) return {last_, std::nullopt};
+    const auto result = run_->close();
+    last_ = result.status;
+    if (!last_.cleanup_pending) run_.reset();
+    return result;
 }
 
 } // namespace ooa::hdmi
