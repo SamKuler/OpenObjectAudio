@@ -1476,8 +1476,8 @@ void stopped_clock() {
 }
 
 void stopped_clock_failures() {
-    enum Fault { stop_failed, read_failed, backwards, qpc_backwards };
-    for (const auto fault : {stop_failed, read_failed, backwards, qpc_backwards}) {
+    enum Fault { stop_failed, read_failed, retry_failed, backwards, qpc_backwards };
+    for (const auto fault : {stop_failed, read_failed, retry_failed, backwards, qpc_backwards}) {
         Source source;
         source.push(eac3_fixture::ac3_mono());
         source.finish();
@@ -1488,17 +1488,18 @@ void stopped_clock_failures() {
         const auto before = session.pump(1000);
         CHECK(before.state == State::running && before.clock_position == 1536);
         if (fault == stop_failed) device.stop_error = Endpoint::disconnected;
-        if (fault == read_failed) {
-            device.imprecise = 1;
+        if (fault == read_failed || fault == retry_failed) {
+            device.imprecise = fault == retry_failed ? 1 : 0;
             device.position_error = Endpoint::disconnected;
         }
         device.ticks = fault == backwards ? 1535 : 3072;
         if (fault == qpc_backwards) device.qpc = 0;
         const auto stopped = session.stop();
-        const bool lost = fault == stop_failed || fault == read_failed;
+        const bool lost = fault == stop_failed || fault == read_failed || fault == retry_failed;
         CHECK(stopped.state == (lost ? State::interrupted : State::discontinuity));
         CHECK(stopped.hresult == (lost ? Endpoint::disconnected : 0));
-        CHECK(stopped.clock_position == before.clock_position && stopped.qpc_100ns == before.qpc_100ns);
+        CHECK(stopped.clock_position == (fault == retry_failed ? 3072 : before.clock_position));
+        CHECK(stopped.qpc_100ns == before.qpc_100ns + (fault == retry_failed));
         CHECK(stopped.submitted_frames == before.submitted_frames && !device.active);
         if (fault == stop_failed) CHECK(device.reads == 2);
     }
@@ -1521,21 +1522,88 @@ void imprecise_clock() {
     CHECK(status.submitted_frames == 11520 && status.clock_position == 3 * status.submitted_frames);
     CHECK(status.qpc_100ns == device.reads && device.stops == 1);
 
-    Source next;
-    next.push(eac3_fixture::ac3_mono());
-    next.finish();
-    Endpoint lost;
-    Session interrupted(lost);
-    CHECK(interrupted.start(L"id", next.queue, mono).state == State::running);
-    CHECK(interrupted.pump(1000).state == State::running);
-    const auto previous = interrupted.pump(1000);
-    CHECK(previous.state == State::running && previous.clock_position > 0);
-    lost.imprecise = 1;
-    lost.position_error = Endpoint::disconnected;
-    const auto failure = interrupted.pump(1000);
-    CHECK(failure.state == State::interrupted && failure.hresult == Endpoint::disconnected);
-    CHECK(failure.clock_position == previous.clock_position && failure.qpc_100ns == previous.qpc_100ns);
-    CHECK(lost.reads == 4 && lost.releases == 3 && lost.stops == 1);
+    // The retry looks monotonic relative to the previous event, but
+    // regresses from the successful S_FALSE reading at the AU boundary.
+    struct Regression : Endpoint {
+        bool counter{};
+        int position(std::uint64_t& value, std::uint64_t& stamp) {
+            const auto hr = Endpoint::position(value, stamp);
+            if (hr == 1) {
+                if (counter) qpc -= 2;
+                else --ticks;
+            }
+            return hr;
+        }
+    };
+    for (bool stopping : {false, true}) {
+        for (bool counter : {false, true}) {
+            Source ac3;
+            for (const auto& au : eac3_fixture::numbered_ac3_mono(3)) ac3.push(au);
+            ac3.finish();
+            Regression endpoint;
+            endpoint.frames = 1536;
+            endpoint.counter = counter;
+            Session output(endpoint);
+            CHECK(output.start(L"id", ac3.queue, mono).state == State::running);
+            const auto before = output.pump(1000);
+            CHECK(before.state == State::running && before.clock_position == 0);
+            endpoint.ticks = 4608;
+            endpoint.imprecise = 1;
+            const auto result = stopping ? output.stop() : output.pump(1000);
+            CHECK(result.state == State::discontinuity && !result.hresult);
+            CHECK(result.clock_position == 4608 && result.qpc_100ns == before.qpc_100ns + 1);
+            CHECK(result.submitted_frames == 3072 && endpoint.received.size() == 12288);
+            ooa_transport_period next{};
+            CHECK(ac3.api.peek_output(ac3.queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 3072);
+        }
+    }
+}
+
+void clock_retry_deadline() {
+    using namespace std::chrono_literals;
+    struct Delayed : Endpoint {
+        bool advances{};
+        std::chrono::milliseconds retry_delay{};
+        int wait(unsigned timeout) {
+            if (!waits) ManualClock::time += 75ms;
+            if (waits == 1) {
+                ManualClock::time += 4ms;
+                imprecise = 1;
+            }
+            return Endpoint::wait(timeout);
+        }
+        int position(std::uint64_t& value, std::uint64_t& stamp) {
+            const auto hr = Endpoint::position(value, stamp);
+            if (hr == 1 && !advances) value = 0;
+            if (reads == 3) ManualClock::time += retry_delay;
+            return hr;
+        }
+    };
+    // S_FALSE arrives at 79 ms. It can renew the 80 ms stall limit
+    // but the second pump itself still expires at 155 ms.
+    for (const auto delay : {2ms, 76ms}) {
+        for (bool advances : {false, true}) {
+            Source mat(OOA_TRANSPORT_TRUEHD_MAT);
+            for (const auto& au : hdmi_fixture::surround96()) mat.push(au);
+            mat.finish();
+            Delayed device;
+            device.frames = 2304;
+            device.advances = advances;
+            device.retry_delay = delay;
+            Session<Delayed, ManualClock> output(device);
+            auto result = output.start(L"mat", mat.queue, {96000, 0x63f}, Output::Subformat::mat_2_1);
+            while (result.state == State::running) result = output.pump(80);
+            if (advances && delay == 2ms) {
+                CHECK(result.state == State::drained && device.received == mat.wire);
+                CHECK(result.submitted_frames == 11520 && result.clock_position == 34560);
+            } else {
+                CHECK(result.state == State::timeout && result.submitted_frames == 4608);
+                CHECK(result.clock_position == 6912 && device.received.size() == 73728);
+                ooa_transport_period next{};
+                CHECK(mat.api.peek_output(mat.queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 4608);
+            }
+        }
+    }
 }
 
 void failures() {
@@ -1593,10 +1661,10 @@ void dropout_recovery() {
     whole.finish();
     const auto& full = whole.wire;
     CHECK(full.size() == 4u * units * period);
-    enum Fault { lost_wait, lost_clock, lost_buffer, lost_release, events_stop };
+    enum Fault { lost_wait, lost_clock, lost_retry, lost_buffer, lost_release, events_stop };
     for (const unsigned buffer : {512u, 1152u}) {
         const unsigned packets = units * period / buffer;
-        for (const auto fault : {lost_wait, lost_clock, lost_buffer, lost_release, events_stop}) {
+        for (const auto fault : {lost_wait, lost_clock, lost_retry, lost_buffer, lost_release, events_stop}) {
             for (const unsigned pumps : {0u, 1u, packets / 2, packets - 2, packets - 1}) {
                 // The last pump only drains, so no packet is left to fail.
                 // Losing the endpoint there still interrupts the wait or clock.
@@ -1620,18 +1688,20 @@ void dropout_recovery() {
                 switch (fault) {
                 case lost_wait: device.wait_error = Endpoint::disconnected; break;
                 case lost_clock: device.position_error = Endpoint::disconnected; break;
+                case lost_retry: device.imprecise = 1; device.position_error = Endpoint::disconnected; break;
                 case lost_buffer: device.get_error = Endpoint::disconnected; break;
                 case lost_release: device.release_error = Endpoint::disconnected; break;
                 case events_stop: device.wait_error = Endpoint::timed_out; break;
                 }
                 status = session.pump(1000);
                 CHECK(status.state == (fault == events_stop ? State::timeout : State::interrupted));
+                CHECK(status.hresult == (fault == events_stop ? Endpoint::timed_out : Endpoint::disconnected));
                 CHECK(!device.active && device.stops == 1 && !device.acquired);
                 CHECK(status.submitted_frames == before.submitted_frames);
                 // This endpoint reports the start of the last packet in
-                // three ticks per frame. On event timeout the frozen clock
-                // is still readable, unlike a lost device during wait or read.
-                const auto confirmed = packet_fault || fault == events_stop ? pumps : (pumps ? pumps - 1 : 0);
+                // three ticks per frame. A failed retry retains S_FALSE,
+                // and a wait timeout can still read the frozen clock.
+                const auto confirmed = fault == lost_wait || fault == lost_clock ? (pumps ? pumps - 1 : 0) : pumps;
                 CHECK(status.clock_frequency == 3 * mono.content_rate_hz);
                 CHECK(status.clock_position == 3 * confirmed * buffer);
                 const auto played = status.clock_position * status.carrier_rate_hz / status.clock_frequency;
@@ -1714,6 +1784,7 @@ int main() {
     stopped_clock();
     stopped_clock_failures();
     imprecise_clock();
+    clock_retry_deadline();
     failures();
     dropout_recovery();
     return 0;

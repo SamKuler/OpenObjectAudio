@@ -82,22 +82,32 @@ class Session {
         }
     } prefill_;
 
-    struct Reading {
-        std::uint64_t position{}, qpc{};
-    };
-
-    std::int32_t read_clock(Reading& sample) noexcept {
-        auto hr = device_.position(sample.position, sample.qpc);
-        // S_FALSE still supplies both values. Retry once for better precision.
-        if (hr == 1) hr = device_.position(sample.position, sample.qpc);
-        return hr < 0 ? hr : 0;
-    }
-
-    bool record_clock(Reading sample) noexcept {
-        if (sample.position < status_.clock_position || sample.qpc < status_.qpc_100ns) return false;
-        status_.clock_position = sample.position;
-        status_.qpc_100ns = sample.qpc;
-        return true;
+    // S_FALSE supplies a valid position and QPC pair. Keep it before the
+    // optional precision retry, including when Stop has frozen the clock.
+    std::pair<State, std::int32_t> read_clock(typename Clock::time_point pump_start = {},
+                                             std::chrono::milliseconds timeout = {}) noexcept {
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            std::uint64_t position{}, qpc{};
+            const auto hr = device_.position(position, qpc);
+            if (hr < 0) return {Endpoint::failure(hr), hr};
+            const auto previous = status_.clock_position;
+            const bool monotonic = position >= previous && qpc >= status_.qpc_100ns;
+            if (monotonic) {
+                status_.clock_position = position;
+                status_.qpc_100ns = qpc;
+            }
+            if (timeout.count()) {
+                // Each observation can renew the stall limit, never the
+                // pump deadline. A late sample is still useful for recovery.
+                const auto now = Clock::now();
+                if (now - pump_start >= timeout || now - last_progress_ >= timeout)
+                    return {State::timeout, 0};
+                if (monotonic && position > previous) last_progress_ = now;
+            }
+            if (!monotonic) return {State::discontinuity, 0};
+            if (hr != 1) break;
+        }
+        return {State::running, 0};
     }
 
     Status close(State result, std::int32_t error = 0) noexcept {
@@ -107,13 +117,11 @@ class Session {
             // An event or producer stall can leave a whole AU playing
             // after the last sample. Stop freezes the clock for recovery.
             if (!cleanup && (result == State::stopped || result == State::timeout || result == State::underrun)) {
-                Reading frozen;
-                cleanup = read_clock(frozen);
-                if (!cleanup) {
-                    const bool monotonic = record_clock(frozen);
-                    if (result == State::stopped && (!monotonic || played_seconds() > submitted_seconds()))
-                        result = State::discontinuity;
-                }
+                const auto [state, hr] = read_clock();
+                cleanup = hr;
+                if (!cleanup && result == State::stopped &&
+                    (state == State::discontinuity || played_seconds() > submitted_seconds()))
+                    result = State::discontinuity;
             }
             if (cleanup && !error) {
                 error = cleanup;
@@ -210,26 +218,10 @@ class Session {
     }
 
     bool sample_clock(typename Clock::time_point pump_start, std::chrono::milliseconds timeout) noexcept {
-        Reading sample;
-        if (const auto hr = read_clock(sample)) {
-            failed(hr);
-            return false;
-        }
-        const auto now = Clock::now();
-        // A late reading still gives a recovery point if the frozen clock
-        // becomes unavailable. It cannot renew either deadline.
-        const auto previous = status_.clock_position;
-        const bool monotonic = record_clock(sample);
-        if (now - pump_start >= timeout || now - last_progress_ >= timeout) {
-            close(State::timeout);
-            return false;
-        }
-        if (!monotonic) {
-            close(State::discontinuity);
-            return false;
-        }
-        if (sample.position > previous) last_progress_ = now;
-        return true;
+        const auto [state, hr] = read_clock(pump_start, timeout);
+        if (state == State::running) return true;
+        close(state, hr);
+        return false;
     }
 
     double played_seconds() const noexcept {
