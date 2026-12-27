@@ -36,7 +36,8 @@ struct IamfPlaybackResult {
 // Serial worker for one seekable IA sequence. read_at fills the requested
 // range of the same immutable sequence on every call, or returns false.
 // The cursor owns the callable. Its referenced storage must outlive it.
-// Changes can replay from byte zero and allocate another decoder and renderer.
+// Changes can replay from byte zero. Up to two decoder/renderer pairs can
+// be resident. Only the selected pair advances during read().
 class IamfPlaybackCursor final {
 public:
     using ReadAt = std::function<bool(std::uint64_t, std::span<std::uint8_t>)>;
