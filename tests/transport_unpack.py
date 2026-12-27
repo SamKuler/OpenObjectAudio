@@ -18,16 +18,16 @@ from dts_standalone_xll_cli import standalone
 from transport_uhd_receiver import reference
 
 
-def uneven(au, fefe, cuts=(1, 11, 13)):
-    # Four 4096-byte periods for a 1024-tick full mix on two lanes.
-    # Split the sync word itself and put most of the data in the last burst.
+def uneven(au, fefe, cuts=(1, 11, 13), *, period=4096):
+    # Four periods on two lanes. Allow a split inside a protected header.
+    pc = 0x811 + 256 * (2048, 4096).index(period)
     wire = bytearray()
     for i, (first, end) in enumerate(zip((0, *cuts), (*cuts, len(au)))):
         data = au[first:end]
         header = pack('>B6xHH', 1, 0xfefe, len(data)) if fefe else b''
         payload = bytes([0x42 + 4 * i]) + header + data  # DelayFactor = 2
-        wire.extend(pack('>4H', 0xf872, 0x4e1f, 0x911, len(payload)))
-        wire.extend(payload.ljust(4096 - 8, b'\0'))
+        wire.extend(pack('>4H', 0xf872, 0x4e1f, pc, len(payload)))
+        wire.extend(payload.ljust(period - 8, b'\0'))
     words = array('H', wire)
     words.byteswap()
     return words.tobytes()

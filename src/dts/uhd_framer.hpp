@@ -19,7 +19,7 @@ struct UhdUnit {
 // The FTOC describes one XLL frame due now. The physical payload may
 // also contain earlier or later audio with different boundaries.
 struct UhdPbrDue {
-    unsigned bytes{}, header_bytes{}, channel_sets{}, samples_per_band{};
+    unsigned bytes{}, header_bytes{}, channel_sets{}, samples_per_band{}, max_segment_samples{};
 };
 
 struct UhdExtent {
@@ -30,18 +30,14 @@ struct UhdExtent {
     // Use AU offsets so checks survive fragment boundaries and buffer growth.
     struct MetadataCrc { std::size_t offset, size; };
     std::vector<MetadataCrc> metadata{};
-    std::size_t checked{};
+    std::size_t checked{}, verified_prefix{};
     // Physical PBR bytes can complete a previous XLL header before the
     // first new SYNCXLL signalled by this directory.
     std::size_t pbr_start{}, pbr_sync{}, xll_required{};
-    UhdPbrDue pbr_due{};
+    std::size_t direct_xll{}; // Without smoothing, the common header follows the metadata.
+    UhdPbrDue xll_due{};
     unsigned pbr_capacity{}, pbr_delay{};
-    bool valid_metadata(std::span<const std::uint8_t> bytes) noexcept;
-    std::size_t verified_prefix() const noexcept {
-        if (!checked) return 0;
-        const auto [offset, size] = metadata[checked - 1];
-        return offset + size;
-    }
+    std::string_view check_headers(std::span<const std::uint8_t> bytes) noexcept;
 };
 
 class UhdFramer {
@@ -69,7 +65,8 @@ public:
             const auto& f = r.frame;
             return {r.error, r.consumed_bytes, f.sample_rate, f.samples, f.sample_rate, f.sync_frame, true};
         }
-        const auto r = general_.inspect(bytes, end, nullptr, prefix ? prefix->verified_prefix() : 0);
+        UhdExtent transport;
+        const auto r = general_.inspect(bytes, end, &transport, prefix ? prefix->verified_prefix : 0);
         const auto& f = r.frame;
         return {r.error, r.consumed_bytes, f.clock_rate, f.frame_duration, f.sample_rate, f.sync_frame, false};
     }

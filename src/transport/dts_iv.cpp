@@ -224,7 +224,7 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
                 if (const auto error = check_duration(extent_.ticks * 4); !error.empty()) return {error, true};
             }
         }
-        if (!extent_.valid_metadata(au_)) return {"dts_uhd_metadata_crc", true};
+        if (const auto error = extent_.check_headers(au_); !error.empty()) return {error, true};
         // Pd fixes this fragment's end before its last byte arrives.
         // Each remaining burst carries at least one compressed byte.
         const auto declared = au_.size() + (pd - header.payload_pos);

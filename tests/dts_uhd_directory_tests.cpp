@@ -469,6 +469,33 @@ void pbr_oldest_header() {
     examine({}, packet({current}, size), {}); // Waiting for the first marker.
 }
 
+void direct_xll_clock() {
+    auto [header, set] = dts_uhd_fixture::xll(512);
+    const auto inspect = [&](unsigned ticks, unsigned type, std::string_view error) {
+        const auto au = frame(true, {{1, 2}}, {{2, 0x40, header}, {9, 0, {}}, {3, type, set}}, true, ticks);
+        // A directory probe can still index ordinary opaque audio. The
+        // Type IV transport promises a clock matching the XLL header.
+        const auto probe = DtsUhdDirectoryProbe{}.probe_frame(au, true);
+        CHECK(probe.status == Status::frame_ready && probe.frame.audio[1].bytes.empty());
+        ooa::dts::UhdFramer transport;
+        const auto boundary = au.size() - set.size();
+        auto extent = transport.inspect_extent(std::span(au).first(probe.frame.ftoc_bytes));
+        CHECK(extent.error.empty());
+        CHECK(extent.check_headers(std::span(au).first(boundary - 1)).empty());
+        CHECK(extent.check_headers(std::span(au).first(boundary)) == error);
+        CHECK(transport.probe(au, true).error == error);
+    };
+    inspect(512, 0x41, {});
+    inspect(1024, 0x41, "invalid_dts_uhd_xll_duration");
+    inspect(512, 0x42, "invalid_dts_uhd_xll_extent");
+    set.push_back(0);
+    inspect(512, 0x41, "invalid_dts_uhd_xll_extent");
+    set.pop_back();
+    header.push_back(set.front());
+    set.erase(set.begin());
+    inspect(512, 0x41, "invalid_dts_uhd_xll_header_size");
+}
+
 void maximum_fields() {
     std::vector<Bytes> metadata(255, {1});
     metadata.back().resize(32765);
@@ -498,6 +525,7 @@ int main() try {
     buffered_payloads();
     pbr_bounds();
     pbr_due_time();
+    direct_xll_clock();
     pbr_oldest_header();
     return 0;
 } catch (const std::exception& error) {

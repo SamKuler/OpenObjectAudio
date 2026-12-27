@@ -409,6 +409,21 @@ class Delivery(unittest.TestCase):
         movie, _ = mp4(ace_track((general,), 6))
         self.reject_pack('dts-uhd', movie, *opts)
 
+    def test_multi_xll_header_crc(self):
+        opts = ('--delay-factor', '2')
+        # The prediction inherits valid XLL chunk IDs but has a corrupt
+        # common header CRC. Neither raw nor MP4 packing can publish it.
+        plain = track(self.root / 'objects-pbr-reference.dtsuhd')
+        sync, prediction = plain.samples[:2]
+        movie, offsets = mp4(plain)
+        self.carrier('dts-uhd', movie, *opts, '--coded-stream', '0')
+        crc = prediction.index(bytes.fromhex('41a29547')) + 15
+        bad = bytearray(prediction)
+        bad[crc] ^= 1
+        movie[offsets[0][1] + crc] ^= 1
+        self.reject_pack('dts-uhd', sync + bad, *opts)
+        self.reject_pack('dts-uhd', movie, *opts, '--coded-stream', '0')
+
     def test_multi_reject(self):
         opts = ('--delay-factor', '2')
         data = b''.join(pair())

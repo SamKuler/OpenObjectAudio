@@ -31,11 +31,11 @@ def pause(hint, lanes=2, *, stop=False):
     return pack('<5H', 0xf872, 0x4e1f, 0x103 if stop else 3, 32, hint).ljust(6 * lanes, b'\0')
 
 
-def change_xll_duration(lead, tail, start):
-    # The 16-byte XLL header is split evenly. Change the segment count
-    # exponent at bit 72 and recompute the CRC without changing any size.
+def change_xll_segments(lead, tail, start, *, same_duration=False):
+    # The 16-byte XLL header is split evenly. At 48 kHz, changing both
+    # exponents switches 2 × 256 to 1 × 512 with the same total duration.
     changed = bytearray(tail)
-    changed[start + 1] ^= 0x80
+    changed[start + 1] ^= 0x88 if same_duration else 0x80
     crc = crc_hqx(lead[-4:] + changed[start:start + 6], 0xffff)
     changed[start + 6:start + 8] = pack('>H', crc)
     return bytes(changed)
@@ -237,15 +237,37 @@ class Resync(unittest.TestCase):
         self.check_protected_prefix([large], [43])
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
-    def test_pipe_relock_on_pbr_common_header(self):
+    def test_pipe_relock_on_xll_common_header(self):
         # FTOC and metadata CRCs remain intact. Damage the XLL sync
         # or header CRC, including one split across two physical AUs.
+        direct, = track(self.root / 'objects-192000-long.dtsuhd').samples
         whole, = track(self.root / 'objects-192000-long-pbr.dtsuhd').samples
         lead, rest = track(self.root / 'objects-192000-long-lead.dtsuhd').samples
+        self.assertEqual(direct[44:60], whole[52:68])
         self.assertEqual(whole[52:68], lead[-8:] + rest[20:28])
         self.assertEqual(crc_hqx(whole[56:68], 0xffff), 0)
+        self.check_protected_prefix([direct], [44, 59])
         self.check_protected_prefix([whole], [52, 67])
         self.check_protected_prefix([lead, rest], [27])
+
+    def test_direct_xll_split_header(self):
+        # The second AU inherits both chunk IDs. Split the sync word and
+        # the protected header CRC across three IEC periods of that AU.
+        sync, prediction = track(self.root / 'objects-pbr-reference.dtsuhd').samples[:2]
+        start = prediction.index(bytes.fromhex('41a29547'))
+        cuts = (start + 3, start + 15, 1024)
+        corrupted = bytearray(prediction)
+        corrupted[start + 15] ^= 1
+        for mapping in ('raw', 'fefe'):
+            with self.subTest(mapping=mapping):
+                good, update, broken = (uneven(au, mapping == 'fefe', cuts, period=2048)
+                                        for au in (sync, prediction, corrupted))
+                self.assertEqual(self.receive(good + update, strict=True)[0], sync + prediction)
+                self.receive(good + broken, strict=True, reject=True)
+                # Discard the entire bad sequence and its orphaned prediction.
+                self.check(good + broken + update + good + update, unit(sync, mapping, frames=2048),
+                           unit(sync, mapping, 1, len(broken + update), frames=2048),
+                           unit(prediction, mapping, 1, frames=2048))
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_on_missing_prefetch(self):
@@ -276,7 +298,7 @@ class Resync(unittest.TestCase):
         lead, tail = track(self.root / 'objects-192000-long-lead.dtsuhd').samples
         # Eight bytes of the XLL header precede the pause. Change the
         # segment count from 16 to 32 while preserving all byte lengths.
-        bad = change_xll_duration(lead, tail, 20)
+        bad = change_xll_segments(lead, tail, 20)
         gap = pause(73) + pause(0)
         for fefe in (False, True):
             with self.subTest(fefe=fefe):

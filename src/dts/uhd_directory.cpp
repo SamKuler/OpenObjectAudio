@@ -114,20 +114,33 @@ void check_due(const dts::UhdPbrDue& due, const DtsXllFrame& header, std::size_t
     if (header.byte_count != due.bytes || header.channel_sets != due.channel_sets)
         throw std::string_view("invalid_dts_uhd_xll_extent");
     if (header_bytes != due.header_bytes) throw std::string_view("invalid_dts_uhd_xll_header_size");
-    if (header.segments * header.samples_per_segment != due.samples_per_band)
+    if (header.samples_per_segment > due.max_segment_samples ||
+        header.segments * header.samples_per_segment != due.samples_per_band)
         throw std::string_view("invalid_dts_uhd_xll_duration");
 }
 
 } // namespace
 
-bool dts::UhdExtent::valid_metadata(Bytes bytes) noexcept {
+std::string_view dts::UhdExtent::check_headers(Bytes bytes) noexcept try {
     while (checked < metadata.size()) {
         const auto [offset, size] = metadata[checked];
         if (bytes.size() < offset + size) break;
-        if (!valid_crc(bytes.subspan(offset, size))) return false;
+        if (!valid_crc(bytes.subspan(offset, size))) return "dts_uhd_metadata_crc";
+        verified_prefix = offset + size;
         ++checked;
     }
-    return true;
+    if (direct_xll && bytes.size() >= direct_xll + xll_due.header_bytes) {
+        const auto chunk = bytes.subspan(direct_xll, xll_due.header_bytes);
+        std::size_t size{};
+        const auto header = xll::read_uhd_header(chunk, false, &size);
+        if (!header) return "invalid_dts_uhd_xll_header_size";
+        check_due(xll_due, *header, size);
+        verified_prefix = direct_xll + size;
+        direct_xll = 0;
+    }
+    return {};
+} catch (std::string_view error) {
+    return error;
 }
 
 dts::UhdExtent dts::UhdFramer::inspect_extent(Bytes bytes) const {
@@ -153,12 +166,12 @@ dts::UhdExtent dts::UhdFramer::inspect_extent(Bytes bytes) const {
     if (extent.error.empty() && extent.pbr_start) {
         if (const auto& held = general_.pbr_; held && held->capacity) {
             const auto available = held->bytes.size() + extent.frame_bytes - extent.pbr_start;
-            extent.error = pbr_size(available, held->capacity, held->delay, extent.pbr_due.bytes);
-            if (held->delay) extent.pbr_due = {};
+            extent.error = pbr_size(available, held->capacity, held->delay, extent.xll_due.bytes);
+            if (held->delay) extent.xll_due = {};
         } else if (extent.pbr_sync) {
             extent.error = pbr_size(extent.frame_bytes - extent.pbr_sync, extent.pbr_capacity,
-                                    extent.pbr_delay, extent.pbr_due.bytes);
-            if (extent.pbr_delay) extent.pbr_due = {};
+                                    extent.pbr_delay, extent.xll_due.bytes);
+            if (extent.pbr_delay) extent.xll_due = {};
         }
     }
     return extent;
@@ -173,15 +186,15 @@ std::string_view dts::UhdFramer::check_pbr_header(UhdExtent& extent, Bytes bytes
     std::size_t need{};
     const auto read = [&](Bytes data) {
         const auto header = xll::read_uhd_header(data, false, &need);
-        if (header && extent.pbr_due.bytes) {
-            check_due(extent.pbr_due, *header, need);
-            extent.pbr_due = {};
+        if (header && extent.xll_due.bytes) {
+            check_due(extent.xll_due, *header, need);
+            extent.xll_due = {};
         }
         return header;
     };
     if (extent.pbr_start && general_.pbr_ && general_.pbr_->capacity) {
         const auto& pbr = *general_.pbr_;
-        if (pbr.partial && extent.pbr_due.bytes) read(pbr.bytes);
+        if (pbr.partial && extent.xll_due.bytes) read(pbr.bytes);
         const auto tail = Bytes(pbr.bytes).subspan(pbr.partial);
         std::uint64_t next = extent.pbr_start;
         if (!tail.empty()) {
@@ -340,12 +353,15 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::inspect(Bytes bytes, bool at_end, dt
         if (!size || !bits.read(1, crc)) return invalid(short_ftoc);
         const unsigned trailer = crc ? 2 : 0;
         if (*size <= trailer || *size > 32767) return invalid("invalid_dts_uhd_metadata_size");
-        if (extent && crc) extent->metadata.push_back({frame.frame_bytes, *size});
+        const auto offset = frame.frame_bytes;
         const auto data = payload(*size);
-        if (data.empty()) continue;
+        if (data.empty()) {
+            if (extent && crc) extent->metadata.push_back({offset, *size});
+            continue;
+        }
         if (crc && frame.frame_bytes > verified_prefix && !dts::valid_crc(data))
             return invalid("dts_uhd_metadata_crc");
-        frame.metadata.push_back({data.first(*size - trailer), crc != 0});
+        if (!extent) frame.metadata.push_back({data.first(*size - trailer), crc != 0});
     }
 
     const auto ac_count = variable(bits, {2, 4, 6, 8});
@@ -354,6 +370,7 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::inspect(Bytes bytes, bool at_end, dt
     frame.audio.reserve(*ac_count);
     std::array<std::uint16_t, 255> lengths;
     dts::UhdPbrDue logical;
+    bool only_xll = true;
     decltype(audio_ids_) current{};
     for (unsigned n = 0; n < *ac_count; ++n) {
         const auto index = variable(bits, {2, 4, 6, 8});
@@ -382,29 +399,42 @@ DtsUhdDirectoryResult DtsUhdDirectoryProbe::inspect(Bytes bytes, bool at_end, dt
         // Only a 0x40 at logical byte zero can bound the common header.
         // NULL slots have zero length and carry no channel sets.
         if (id == 0x40) logical.header_bytes = logical.bytes ? 0 : size;
-        if (id == 0x41) ++logical.channel_sets;
-        if (id == 0x42) logical.channel_sets += 2;
+        else if (id == 0x41) ++logical.channel_sets;
+        else if (id == 0x42) logical.channel_sets += 2;
+        else if (id) only_xll = false;
         logical.bytes += size;
         frame.audio.push_back({*index, id, {}});
     }
     std::uint64_t smoothing = pbr_.has_value();
     if (ftoc.sync && !bits.read(1, smoothing)) return invalid(short_ftoc);
-    if (smoothing) {
-        if (auto error = read_pbr(bits, frame.pbr.emplace()); !error.empty()) return invalid(error);
+    // Type IV also carries a complete, unsmoothed XLL frame. The
+    // directory-only API leaves ordinary payloads to the chunk decoder.
+    const bool direct = extent && !smoothing && only_xll && logical.header_bytes && logical.channel_sets;
+    if (smoothing || direct) {
         const auto bands = frame.sample_rate <= 96000 ? 1u : frame.sample_rate <= 192000 ? 2u : 4u;
         logical.samples_per_band = frame.samples / bands;
+        logical.max_segment_samples = frame.sample_rate <= 48000 ? 256 : 512;
+    }
+    if (smoothing) {
+        if (auto error = read_pbr(bits, frame.pbr.emplace()); !error.empty()) return invalid(error);
         // §6.4.16.7: DWORD offsets originate at the first aligned byte
         // after metadata, not necessarily at the metadata end.
         frame.frame_bytes = (frame.frame_bytes + 3) & ~std::size_t{3};
         if (extent) {
             extent->xll_required = ftoc.size;
             extent->pbr_start = frame.frame_bytes;
-            extent->pbr_due = logical;
+            extent->xll_due = logical;
             extent->pbr_capacity = frame.pbr->buffer_bytes;
             extent->pbr_delay = frame.pbr->initial_delay_frames;
             if (frame.pbr->sync_present)
                 extent->pbr_sync = frame.frame_bytes + frame.pbr->sync_offset_bytes;
         }
+    } else if (direct && frame.frame_bytes + logical.header_bytes > verified_prefix) {
+        if (logical.header_bytes > dts::xll::max_uhd_header)
+            return invalid("invalid_dts_uhd_xll_header_size");
+        extent->direct_xll = frame.frame_bytes;
+        extent->xll_due = logical;
+        if (const auto error = extent->check_headers(bytes); !error.empty()) return invalid(error);
     }
     auto audio = payload(smoothing ? frame.pbr->payload_bytes : logical.bytes);
     if (bytes.size() < frame.frame_bytes) return incomplete(frame.frame_bytes);

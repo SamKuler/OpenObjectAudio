@@ -15,7 +15,7 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import track
 from dts_standalone_xll_cli import standalone
 from transport_receiver import xll_master
-from transport_resync import LARGE_AU, change_xll_duration, pause, unit
+from transport_resync import LARGE_AU, change_xll_segments, pause, unit
 from transport_uhd_receiver import reference
 from transport_unpack import uneven
 
@@ -225,10 +225,15 @@ class TimedCapture(unittest.TestCase):
 
     def test_pbr_clock_after_pause(self):
         # The header spanning AUs 1 and 2 describes the audio due at AU 3.
-        # Change only its segment count and CRC. Acquisition still lasts
-        # two AUs, and the following pause consumes no XLL data.
+        # At 48 kHz both the total and the per-segment limit matter.
+        for same_duration in (False, True):
+            with self.subTest(same_duration=same_duration):
+                self.check_pbr_clock_after_pause(same_duration)
+
+    def check_pbr_clock_after_pause(self, same_duration):
         samples = list(track(self.root / 'objects-pbr.dtsuhd').samples)
-        samples[2] = change_xll_duration(samples[1], samples[2], len(samples[2]) - (512 - 8))
+        samples[2] = change_xll_segments(samples[1], samples[2], len(samples[2]) - (512 - 8),
+                                         same_duration=same_duration)
         counts = (8, 1, 4, 2, 8, 2, 1, 4)
         wire = [reference([au], 32768 // n, n, 2, True)[0] for au, n in zip(samples, counts)]
         gap = pause(73) + pause(0) * 3

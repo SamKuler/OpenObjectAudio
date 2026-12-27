@@ -185,7 +185,22 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 
 **字节数相同的时钟冲突。** 两个 192 kHz 物理 AU 各带半个 XLL 公共头，中间插入 6 帧实收暂停。第二个 AU 改用一个 65,536 字节周期。测试将 XLL 段数由 16 改为 32 并重算 CRC，音频总长保持原值。严格接收在该 AU 的首个 Pa 报告 `invalid_dts_uhd_xll_duration`。只送入此周期的 96 字节前缀，随后发送完整的八突发同步帧和双突发预测帧。两种接收模式均跳过 120 字节（含暂停），在字节 65,656 恢复。带时钟模式的采集帧号为 16,485，段内起点为零。
 
-另一个[带时钟测试](../../tests/transport_timed.py)在 AU 1 和 2 预取完整公共头，AU 3 才到期。四条紧排的暂停跨越三个八通道载波帧。接收器交付前三个物理 AU，在 AU 3 检出时长冲突，跳过 32,816 字节，从同步 AU 4 重建预取队列。[目录测试](../../tests/dts_uhd_directory_tests.cpp)还覆盖了公共头边界和声道组数冲突，以及提前传送的下一帧使用不同长度与时长的情况。
+另一个[带时钟测试](../../tests/transport_timed.py)在 AU 1 和 2 预取完整公共头，AU 3 才到期。四条紧排的暂停跨越三个八通道载波帧。接收器交付前三个物理 AU，在 AU 3 检出总时长冲突或单段样本数超限，跳过 32,816 字节，从同步 AU 4 重建预取队列。[目录测试](../../tests/dts_uhd_directory_tests.cpp)还覆盖了公共头边界和声道组数冲突，以及提前传送的下一帧使用不同长度与时长的情况。
+
+## 常规 XLL 时钟与恢复
+
+[逐帧对照](../../tools/dts_transport/xll_clock.py)使用[自写波形](../../tests/fixtures/dts_uhd_pbr.hpp)的无预取版本，每条 8 个 AU。同步帧将两路斜坡放在前方，预测帧将它们移至环绕。测试只修改 AU 2 的段参数并重算公共头 CRC，在 AU 6 前插入 3 帧载波的 STOP。按 [TS 102 114 表 8-1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=122)读取各段样本数，与 FFprobe 9.1 从分片 MP4 读取的包时长对照。
+
+| 节目与载波通道数 | 正常每带样本数 | AU 2 每带样本数 | 拒绝原因 | raw 与 FEFE 合计 |
+| --- | ---: | ---: | --- | ---: |
+| 48 kHz，双通道 | 2 × 256 | 1 × 512 | 总时长吻合，单段超过 256 个样本 | 6 轮 |
+| 192 kHz，八通道 | 2 × 512 | 1 × 512 | 两带合计时长减半 | 8 轮 |
+
+Python 封装器逐 AU 轮换延迟因子。bitstream-decoders 0.2.2 的通用 IEC 扫描器给出 352 个突发的位置、载荷和停送时长。项目程序根据表 6 和表 7 重组全部 112 个物理 AU，逐包校对 SHA-256、起止时间和逐突发名义输出时刻。两种映射各覆盖全部 60 个有效控制码。这里的 MBControl 解释来自项目程序。
+
+`ooa unpack dts-iv --clock` 按 257 帧分块接收。每轮跳过损坏的 AU 2 和依赖它的预测 AU 3，在 AU 4 和 STOP 后的 AU 6 分别重建段内时钟。共交付 84 个 AU。按段启动 OOA 解码器得到 116,736 帧 5.1 PCM，逐声道对照编码前的斜坡，最大绝对误差约为 1.49 × 10⁻⁸。
+
+[分片测试](../../tests/transport_resync.py)另将常规 XLL 预测帧的同步字与 CRC 分别切在两个突发边界，核对严格接收和重新同步。[封装测试](../../tests/transport_cli.py)覆盖裸流及 MP4 的坏公共头。校验范围见[接收规则](../TRANSPORT_API.md#接收-dts-type-iv)。单独调用目录探测器仍可索引常规流的音频块，声道组码流与残差由解码器处理。
 
 ## 外部时间戳与重同步
 
@@ -240,6 +255,8 @@ python3 -B tools/dts_transport/mbcontrol_clock.py build/ooa_streams build/ooa_dt
 
 ```sh
 python3 -B tools/dts_transport/loss_clock.py build/ooa_streams build/ooa_dts_host_fixture \
+  --iec "$rx/iec.rs" --pdf "$rx/spec.pdf" --ffprobe ffprobe --cli build/ooa
+python3 -B tools/dts_transport/xll_clock.py build/ooa_streams build/ooa_dts_host_fixture \
   --iec "$rx/iec.rs" --pdf "$rx/spec.pdf" --ffprobe ffprobe --cli build/ooa
 ```
 
