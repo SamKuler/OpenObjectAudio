@@ -63,7 +63,7 @@ ooa streams decode mpegh-fd movie.mp4 movie.f32le --coded-stream 1 --timeline mo
 ooa streams decode mpegh-mae INPUT.mhas scene.f32le --earcon-mix ooa-v1
 ```
 
-`ooa-v1` 为 OOA 的离线混音策略，适用于[主节目解码器](mpegh-main.md)输出的 48 kHz 声床。输入为裸 MHAS 或 `mhm1`，提示音组与主帧的关系沿用[节目时间线](#节目时间线)。`mpegh-fd` 和 `mpegh-mae` 均可指定 `--downmix-layout`，后者还可用 `--downmix-id` [同时选择矩阵和预设条件](mpegh-main.md#场景交互与编码矩阵)。原始对象、HOA 和 `mha1` 位于该策略的范围之外。
+`ooa-v1` 为 OOA 的离线混音策略，适用于[主节目解码器](mpegh-main.md)输出的 48 kHz 声床。输入为裸 MHAS 或 `mhm1`，提示音组与主帧的关系沿用[节目时间线](#节目时间线)。`mpegh-fd` 和 `mpegh-mae` 均可指定 `--downmix-layout`，启用 [MAE 选择](mpegh-main.md#文件工具按-au-选择)时还可用 `--downmix-id` [同时选择矩阵和预设条件](mpegh-main.md#场景交互与编码矩阵)。原始对象、HOA 和 `mha1` 位于该策略的范围之外。
 
 [混音器](../../src/mpegh/earcon_mix.hpp)在主节目完成所选的 MAE、下混和帧内裁剪后加入提示音。提示音按有符号 16 位样本除以 $2^{15}$ 换算，保留原始幅度。以**输出**声床的 CICP 扬声器编号确定位置，因此显式排列或 22.2 布局中的前方左右声道可在交错帧的任意位置。不同序列可切换单声道和立体声。
 

@@ -31,7 +31,7 @@ ooa streams inspect mpegh movie.mp4 --coded-stream 1
 
 ## 主节目电影时间轴
 
-[`ooa streams decode mpegh-fd`](mpegh-main.md#原生读取器)、[`mpegh-oam`](mpegh-main.md#低延迟对象元数据)、[`mpegh-oam-spread`](mpegh-main.md#对象扩散)、[`mpegh-hoa`](mpegh-main.md#固定环境声场)（含可选的[方向型重构](mpegh-main.md#方向与环境混合声场)）、[`mpegh-bed-hoa`](mpegh-main.md#声床与-hoa-联合输出)、[`mpegh-oam-hoa`](mpegh-main.md#对象与-hoa-联合输出)和[初始场景选择](mpegh-main.md#场景交互)支持上述两种轨道。选择 `--timeline movie` 后，要求解码时间连续且每个 AU 的 `clock_delta_ticks` 为零。相邻 AU 的整数时长可以不同。例如 1 kHz 媒体时钟下，三个 48 kHz 帧中第一帧左裁 96 点，累计终点为 19、41、62 刻度，各帧时长依次为 19、22、21 刻度。
+[`ooa streams decode mpegh-fd`](mpegh-main.md#原生读取器)、[`mpegh-oam`](mpegh-main.md#低延迟对象元数据)、[`mpegh-oam-spread`](mpegh-main.md#对象扩散)、[`mpegh-hoa`](mpegh-main.md#固定环境声场)（含可选的[方向型重构](mpegh-main.md#方向与环境混合声场)）、[`mpegh-bed-hoa`](mpegh-main.md#声床与-hoa-联合输出)、[`mpegh-oam-hoa`](mpegh-main.md#对象与-hoa-联合输出)和[按 AU 选择场景](mpegh-main.md#文件工具按-au-选择)支持上述两种轨道。选择 `--timeline movie` 后，要求解码时间连续且每个 AU 的 `clock_delta_ticks` 为零。相邻 AU 的整数时长可以不同。例如 1 kHz 媒体时钟下，三个 48 kHz 帧中第一帧左裁 96 点，累计终点为 19、41、62 刻度，各帧时长依次为 19、22、21 刻度。
 
 重复和乱序编辑需要先确定可用的 PCM 总长度。`mha1` 每个样本对应 1,024 点。`mhm1` 的媒体时钟达到 48 kHz 时，按累计时长换算点数。低于 48 kHz 时先读帧头和裁剪信息，再执行一次解码。
 

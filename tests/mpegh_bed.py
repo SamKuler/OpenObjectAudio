@@ -141,8 +141,8 @@ class ChannelBeds(unittest.TestCase):
         self.decode(config_packet + mono + audio, *MIX, reject=True)
 
     def test_earcon_mix_after_mae_and_passive_downmix(self):
-        # The unattenuated cue bypasses both a +6 dB scene preset and
-        # a 5.1 to stereo matrix which entirely drops its centre input.
+        # The cue enters after MAE and downmix. A muted programme and
+        # a matrix that drops the centre input both retain the cue.
         cue = mono_cue((12000, -6000))
         matrix = dmx.matrix(tuple(range(6)), {(0, 0): 0, (1, 1): 0})
         downmix = dmx.downmix_config([(4, 1, 2, [([0], matrix)])])
@@ -150,6 +150,7 @@ class ChannelBeds(unittest.TestCase):
         combined = dmx.extensions((1, downmix), (3, bits(mpegh_mae.SURROUND)))
         for mode, options, cfg, audio, bed, gain in (
                 ('mpegh-mae', (), mpegh_mae.embedded(), frames(2, sequence='P')[0], 2, 10**0.3),
+                ('mpegh-fd', ('--mae', '9'), mpegh_mae.embedded(), frames(2, sequence='P')[0], 2, 0),
                 ('mpegh-mae', ('--downmix-layout', '2'), config(6, extensions=combined), frames(6)[0], 6, 10**0.3),
                 ('mpegh-fd', ('--downmix-layout', '2'), config(6, extensions=ext), frames(6)[0], 6, 1)):
             data = packet(1, cfg) + cue + packet(2, audio)

@@ -35,6 +35,19 @@ def interactive_matrix(*, duplicate=False, embedded=True):
     return bed.config(6, extensions=dmx.extensions(*ext, (1, dmx.downmix_config(targets))))
 
 
+def filtered_matrix():
+    # The outer stereo groups stay muted. The 5.1 group primes the
+    # filter at -6 dB, then changes to +4 dB for AU 1 and its tail.
+    cfg, frames = dmx.grouped_eq(preroll=True)
+    scene = mae.scene([mae.group(77, range(2, 8)), mae.group(48, (0, 1, 8, 9), on=False)],
+                      [mae.preset(7, 77, gain=179)], maximum=9)
+    source = bed.synthesize(6, (0, 0, 1, None))[:3*N + 256]
+    gained = scaled(source[:2*N], *[-6]*6) + scaled(source[2*N:], *[4]*6)
+    filtered = [dmx.filter_input(x, bands) for x, bands in zip(zip(*gained), dmx.frequency_bands())]
+    expected = mix(zip(*filtered), dmx.frequency_matrix())
+    return cfg, frames, scene, expected[N:2*N], expected[2*N+96:]
+
+
 class MaeHost(unittest.TestCase):
     def check_pcm(self, block, expected):
         channels = len(expected[0])
@@ -286,12 +299,8 @@ class MaeHost(unittest.TestCase):
 
     def test_matrix_eq_and_final_overlap(self):
         self.require_matrix()
-        # A stereo group on either side of a filtered 5.1 bed stays muted.
-        # The hidden AU primes EQ at -6 dB. The final selection is made
-        # after AU 1 was accepted, so the last hop still uses +4 dB.
-        cfg, frames = dmx.grouped_eq(preroll=True)
-        scene = mae.scene([mae.group(77, range(2, 8)), mae.group(48, (0, 1, 8, 9), on=False)],
-                          [mae.preset(7, 77, gain=179)], maximum=9)
+        # The final selection follows AU 1, so its tail still uses +4 dB.
+        cfg, frames, scene, first, second = filtered_matrix()
         with library.mpegh_reader(mae=True, bed=True, downmix_layout=2, downmix_eq=True) as reader:
             reader.push(packet(1, cfg))
             reader.push(packet(3, scene))
@@ -303,12 +312,8 @@ class MaeHost(unittest.TestCase):
             b = reader.finish()
             self.assertIs(reader.finish(), ooa.END)
         self.assertEqual((a.access_unit, a.preroll_count, b.access_unit, b.trim_start), (0, 1, 1, 96))
-        source = bed.synthesize(6, (0, 0, 1, None))[:3*N + 256]
-        gained = scaled(source[:2*N], *[-6]*6) + scaled(source[2*N:], *[4]*6)
-        filtered = [dmx.filter_input(x, bands) for x, bands in zip(zip(*gained), dmx.frequency_bands())]
-        expected = mix(zip(*filtered), dmx.frequency_matrix())
-        self.check_pcm(a, expected[N:2*N])
-        self.check_pcm(b, expected[2*N+96:])
+        self.check_pcm(a, first)
+        self.check_pcm(b, second)
 
     def test_switch_after_multiple_channel_groups(self):
         if library.abi < (1, 129):
@@ -491,6 +496,133 @@ class MaeHost(unittest.TestCase):
 
 
 class MaeCli(ObjectFile):
+    def test_spread_group_gains(self):
+        cfg, first, second = spread.pair()
+        scene = mae.scene([mae.BED, mae.OBJECTS], maximum=3)
+        info, pcm = self.decode(mhas(cfg, scene, first, second), '--mae', 'default',
+                                '--mae-group', '48,gain=-10', '--mae-group', '77,gain=+8',
+                                profile='mpegh-oam-spread')
+        self.assertEqual((info['uniform_spread'], info['object_count']), (False, 2))
+        bed.compare('OAM', pcm, scaled(oam.reference(True), -10, -10, 8, 8), speakers=['L', 'R', 'X', 'Y'])
+
+    def test_field_initial_and_directory_defaults(self):
+        scene = mae.scene([mae.group(12, (0,), on=False)], [mae.preset(2, 12, gain=179)], maximum=0)
+        data = mhas(hoa.config(), scene, *hoa.frames())
+        field = hoa.reference()
+        profile = 'mpegh-hoa'
+        self.decode(data, profile=profile, reject=True)
+        # The first explicit selection is at AU 1. The initial preset
+        # remains active at AU 0 even though the group's default is off.
+        info, pcm = self.decode(data, '--mae', '1:default', profile=profile)
+        self.assertEqual([(s['access_unit'], s['preset_id']) for s in info['mae_selections']], [(0, 2), (1, None)])
+        self.assertEqual(pcm[N*16:], bytes(N*16))
+        bed.compare('HOA', pcm[:N*16], scaled(field[:N], *[-6]*4), speakers=range(4))
+        info, pcm = self.decode(data, '--mae', 'default', '--mae-group', '12,on,gain=-2.5',
+                                '--mae', '1:initial', profile=profile)
+        self.assertEqual(info['mae_preset_id'], 2)
+        expected = scaled(field[:N], *[-2.5]*4) + scaled(field[N:], *[-6]*4)
+        bed.compare('HOA', pcm, expected, speakers=range(4))
+
+    def test_bed_field_downmix_conditions(self):
+        from mpegh_hoa import mixed_fixed
+        cfg, units, speakers, field = mixed_fixed(5, 1, preroll=True, early=True)
+        # ID 5 is the complete sound field. It shares a group with the
+        # centre and surround pair. Downmix 9 changes only that group.
+        data = mhas(cfg, mae.SURROUND, *units)
+        for identifier, gains in ((9, [0, 0]+[-3.5]*7), (4, [6, 6]+[0]*7)):
+            info, pcm = self.decode(data, '--downmix-id', str(identifier), '--mae', 'initial',
+                                    profile='mpegh-bed-hoa')
+            self.assertEqual((info['mae_downmix_id'], info['mae_preset_id'], info['bed_group_starts']),
+                             (identifier, 7, [0]))
+            rows = scaled((a+b for a, b in zip(speakers, field)), *gains)
+            bed.compare('bed+HOA', pcm, rows, speakers=range(9))
+
+    def test_m1_switch_across_edits(self):
+        groups = [mae.group(77, (8,)), mae.group(25, range(6), contiguous=True), mae.group(48, (6, 7))]
+        scene = mae.scene(groups, switches=[mae.SWITCH], maximum=8)
+        profile = 'mpegh-oam-hoa'
+        args = ('--mae', 'default', '--mae-group', '25,gain=-4.5', '--mae-switch', '7,gain=4',
+                '--mae', '1:default', '--mae-switch', '7,member=77,gain=-3')
+        raw = mixed.m1_reference(preroll=True)
+        # The second selection restores the bed and switches to the
+        # field, including its overlap from the preceding muted AU.
+        first = scaled(raw[:N], *([-4.5]*6+[4]*2+[None]*9))
+        second = scaled(raw[N:], *([0]*6+[None]*2+[-3]*9))
+        for bare in (False, True):
+            cfg, units = mixed.m1(scene=scene if bare else None, lengths=True, preroll=True,
+                                  inherit=True, position=0)
+            if bare:
+                boxes = box(b'mhaC', bytes([1, cfg[0], 6, 0, len(cfg)]) + cfg)
+                prefix = first
+            else:
+                boxes = b''
+                units = [mhas(cfg, scene) + TRIM + packet(2, units[0]), packet(2, units[1])]
+                prefix = first[96:]
+                info, pcm = self.decode(b''.join(units), *args, '--preroll', '1', profile=profile)
+                self.assertEqual((info['access_units'], info['embedded_preroll_units']), (1, 1))
+                bed.compare('M1', pcm, second, speakers=range(17))
+            for start in (None, 2**35):
+                cut = (103, (start or 0) + len(prefix) - 41)
+                movie, _ = wrap(*units, codec=b'mha1' if bare else b'mhm1', boxes=boxes, start=start,
+                                ticks=[len(prefix), N], sync=[True, False], edit_version=1,
+                                edits=[cut, (17, -1), cut])
+                excerpt = prefix[-41:] + second[:62]
+                edited = excerpt + [(0.,)*17]*17 + excerpt
+                for clock, expected in ((TRACK, prefix+second), (MOVIE, edited)):
+                    info, pcm = self.decode(movie, *args, *clock, profile=profile)
+                    self.assertEqual((info['hoa_order'], info['channels'], info['object_count'],
+                                      info['embedded_preroll_units'], info['frames']), (2, 17, 2, 1, len(expected)))
+                    self.assertEqual([[g['id'] for g in s['groups'] if g['on']] for s in info['mae_selections']],
+                                     [[25, 48], [77, 25]])
+                    bed.compare('M1', pcm, expected, speakers=range(17))
+
+    def test_switch_on_fully_trimmed_completion(self):
+        cfg, units = mixed.segmented()
+        scene = mae.scene([mae.group(48, (2, 3)), mae.group(77, (5,)), mae.group(10, (0, 1, 4))],
+                          switches=[mae.SWITCH], maximum=5)
+        # AU 2 completes the HOA update and enables the field. AU 3
+        # completes the OAM update after a repeated scene announcement.
+        data = (mhas(cfg, scene, *units[:2]) + packet(17, b'\xa4\0') + packet(2, units[2])
+                + packet(1, cfg) + packet(3, scene) + packet(2, units[3]))
+        info, pcm = self.decode(data, '--metadata-timing', 'ooa-end', '--mae', 'default',
+                                '--mae-switch', '7,off,member=77', '--mae', '2:default',
+                                '--mae-switch', '7,member=77,gain=-3', profile='mpegh-oam-hoa')
+        self.assertEqual((info['bed_group_starts'], info['frames']), ([0, 1], 3*N))
+        muted = info['mae_selections'][0]['groups'][1]
+        self.assertEqual((muted['switch_id'], muted['selected'], muted['on']), (7, True, False))
+        raw = mixed.segmented_reference()
+        prefix = [0, 0, None, None, 0]
+        expected = scaled(raw[:2*N], *prefix, *[None]*4) + scaled(raw[3*N:], *prefix, *[-3]*4)
+        bed.compare('OAM+HOA', pcm, expected, speakers=range(9))
+        # The fully discarded AU still occupies index 2. Enabling the
+        # field at index 3 restores exactly the same last block.
+        _, late = self.decode(data, '--metadata-timing', 'ooa-end', '--mae', '3:default',
+                              '--mae-switch', '7,member=77,gain=-3', profile='mpegh-oam-hoa')
+        self.assertEqual(late[-N*9*4:], pcm[-N*9*4:])
+
+    def test_mae_invalid_selection_cleanup(self):
+        data = mhas(oam.config(True), mae.MIXED, *oam.frames(True))
+        for value, args in (('1:9', ('--mae-switch', '7,member=48')), ('2:default', ()), ('4', ()),
+                            ('1:7', ('--mae-switch', '7,gain=8.1')), ('7', ('--mae-group', '48,on')),
+                            ('7', ('--mae-switch', '7,member=77', '--mae-switch', '7,gain=1'))):
+            with self.subTest(value=value, args=args):
+                self.decode(data, '--mae', value, *args, profile='mpegh-oam-mae', reject=True)
+        for args in (('--mae', '1:7', '--mae', '1:9'), ('--mae', '32'), ('--mae-switch', '7,on'),
+                     ('--mae', '7', '--mae-group', '48,member=77'), ('--mae', '7', '--mae-switch', '7,on,off'),
+                     ('--mae', '7', '--mae-switch', '7,gain=3dB'), ('--mae', '7', '--mae-group', '77,')):
+            with self.subTest(args=args):
+                self.decode(data, *args, profile='mpegh-oam-mae', reject=2)
+
+    def test_delayed_matrix_switch(self):
+        # The new choice applies to the second input AU while the
+        # decoder emits the first one.
+        cfg, units, scene, first, second = filtered_matrix()
+        data = mhas(cfg, scene, units[0]) + TRIM + packet(2, units[1])
+        info, pcm = self.decode(data, '--downmix-layout', '2', '--downmix-eq', '--mae', '7',
+                                '--mae', '1:default', '--mae-group', '77,gain=4', profile='mpegh-fd')
+        self.assertEqual((info['mae_preset_id'], info['frames']), (None, 2*N-96))
+        bed.compare(2, pcm, first + second)
+
     def test_matrix_direct_and_selected_id(self):
         dry = bed.reference(6)
         first, second = bed.frames(6)

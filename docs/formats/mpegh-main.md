@@ -101,7 +101,7 @@ ABI 1.128 起，以 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 和单个标志 `OOA_MPEGH_F
 
 ## 场景交互
 
-`mpegh-mae` 读取一个或多个声道组，`mpegh-oam-mae` 读取一组或[多组点对象](#多对象组)及可选的前置声床。两者默认保留所有原始 PCM 槽，`mpegh-mae` 还可将选中的信号送入[声床下混矩阵](#场景交互与编码矩阵)。初始预设取最小 ID，文件摘要中的 `mae_preset_id` 给出该值。没有预设时采用组默认值并报告 `null`。C 和 Python 读取器还能在帧间切换选择，支持带扩散的对象。
+文件工具的 MPEG-H FD 各输出模式均可用 `--mae` 启用场景交互，包括带扩散的对象以及纯声场、声床加声场、对象加声场。原有 `mpegh-mae` 和 `mpegh-oam-mae` 分别按声床和点对象模式自动启用初始选择。交互保留各路 PCM 槽位，纯声床另可送入[编码下混矩阵](#场景交互与编码矩阵)。
 
 - **场景来源**。在第一个 AU 前，从 MHAS 类型 3 包或配置扩展 3 取得[场景目录](mpegh.md#场景与帧)。裸 AU 必须带内嵌场景配置。重复相同的无场景配置后，独立场景须重新出现。等待期间暂停交互，收到同一场景后沿用原选择。切换到不同场景需重置读取器。
 - **信号与组**。当前单流子集要求组覆盖全部元数据元素。ID 从 0 开始，依次列出声道、对象和可选的[声场](#声场交互)。移位声道对先恢复顺序，组内成员的列举顺序不改变 PCM。每个切换组接管成员的开关。开启时只播放当前成员，关闭时保留所选 ID。成员须覆盖完整信号组，且只属于一个切换组。参见 [ISO/IEC 23008-9 §5.31](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=44) 和 [ATSC A/342-3 §4.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=9)。
@@ -109,6 +109,32 @@ ABI 1.128 起，以 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 和单个标志 `OOA_MPEGH_F
 - **增益**。[初值原码](https://github.com/Fraunhofer-IIS/mmtmhasparserlib/blob/66fbb4019ceadf02ceaaf19ae18c135184ca8a21/include/mmtmhasparserlib/mhasasipacket.h#L117-L140) q 对应 (q−191)/2 dB。原码 0 对应 −95.5 dB。用户增益在组允许的范围内替换初值。开组按 10^(dB/20) 乘以各槽的合成值，关组交付静音。只对下一完整 AU 及后续 AU 生效。组增益保持到下一次选择。频谱重叠和对象更新持续推进，渲染时再施加 OAM 的独立增益。
 
 上述时序为 [OOA 逐帧控制](../../src/mpegh/interaction.cpp)。范围限单一 LC 或 Baseline 主流，场景数据集接受类型 0、1、2、5、8。带位置初值或下混替代条件的预设需要对应选项。直接关闭单个切换成员、响度补偿、多流联动、切换淡变和厂商输出对照仍待验证。
+
+### 文件工具按 AU 选择
+
+用 `ooa streams inspect mpegh` 查看场景中的预设、组和切换组 ID。以下示例依次采用初始预设、调整声场组增益、在第二个 AU 从对象组切换到声场组。
+
+```sh
+ooa streams decode mpegh-hoa field.mhas acn.f32le --mae initial
+ooa streams decode mpegh-bed-hoa concert.mhas stems.f32le --mae default --mae-group 12,on,gain=-2.5
+ooa streams decode mpegh-oam-hoa scene.mp4 selected.f32le --coded-stream 1 --timeline movie \
+  --mae default --mae-switch 7,member=48,gain=4 \
+  --mae 1:default --mae-switch 7,member=77,gain=-3
+```
+
+| 选项 | 含义 |
+| --- | --- |
+| `--mae [AU:]PRESET` | `initial` 使用 ID 最小的预设，缺省时采用组默认值。`default` 直接采用组默认值。数字 0–31 指定预设 ID |
+| `--mae-group ID,字段` | 独立组 ID 为 0–127。字段可用 `on`、`off` 或 `gain=DB`。开关和增益可组合 |
+| `--mae-switch ID,字段` | 切换组 ID 为 0–31。除开关和增益外，`member=N` 可选择成员组 ID 为 N 的信号 |
+
+同一目标的多个字段用逗号分隔。每个目标在一次 `--mae` 后至多出现一次。下一次选择用新的预设与覆盖项替换原选择。读取器加载场景时先解析初始预设，其下混条件需要[目标 ID](#对象位置和下混条件)或相应的编码矩阵。
+
+**时钟。** AU 从 0 开始，省略时取 0。多次选择按编码 AU 严格递增。首次选择之前沿用初始预设。手动预卷和完全裁掉的主帧照常计数，内嵌 AudioPreRoll、配置包、场景包和提示音共用所属主帧的编号。[电影编辑](mpegh-mp4.md#主节目电影时间轴)在解码后取样，重复片段复用源 AU 的选择。超出最后一个 AU、组权限或增益范围的选择会使导出失败并清理本次新建的文件。
+
+**摘要。** 显式传入 `--mae` 时，`mae_selections` 记录第一个 AU 和后续每次选择的 `access_unit`、`preset_id` 及各组的 `id`、`selected`、`on`、`gain_db`，切换成员另列 `switch_id`。关闭切换组时仍可从 `selected` 读出选中的成员。`mae_preset_id` 给出最后一个输入 AU 的有效预设，组默认值对应 `null`。位置偏移和逐帧对象轨迹由 C 与 Python 接口交付。
+
+[文件测试](../../tests/mpegh_mae.py)覆盖纯声场、声床与声场共享增益、对象与声场切换、跨 AU 元数据更新和下混预读。macOS arm64 上另对 24 份自写的双对象和二阶、三阶声场节目分别采用两组选择，组合裸 MHAS、手动预卷及普通与分片 MP4 剪辑。240 次导出的 4,147,000 个样本值与读取器按对应区间取样的结果逐位相同，与直接余弦合成、球谐投影及逐组增益的最大绝对差小于 5.90×10⁻⁹。
 
 ### 声场交互
 
@@ -128,7 +154,7 @@ ABI 1.133 起，C 宿主以单个标志 `OOA_MPEGH_FD_MAE` 查询 `OOA_CAP_MPEGH
 - 在原始 OAM 目标上加角度偏移。超过极点时将仰角折回，方位再加 180°，最后归入 [−180°,180°]。位置变化沿用[增益插值时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1665)。起播以首个调整后的目标为起点，随后从上一次实际解码的目标过渡。预卷与完全裁掉的 AU 也会更新该起点。改选和失败重试均保留上一个目标。原始差分预测与组偏移分开保存。
 - 例如第一帧的目标为 (15°, 0°, 1)，预设原码 (138, 30, 13) 使目标变为 (30°, −6°, 2)。切到 (−15°, +18°, 0.5) 后，下一目标 (7.5°, 9°, 1) 调整为 (−7.5°, 27°, 0.5)。上一端点保持 (30°, −6°, 2)。
 
-**下混条件。** `ooa streams decode mpegh-oam-mae scene.mhas selected.f32le --downmix-id 2` 选择目标 ID 2 对应的条件。选项也适用于 `mpegh-mae`。单独指定 ID 时范围为 0–127，输出槽位和数量保持原样。命中时整套替换基础条件，未命中沿用基础条件。相同 ID 有多套条件时返回不支持。摘要中的 `mae_downmix_id` 给出所选 ID。
+**下混条件。** `ooa streams decode mpegh-oam-mae scene.mhas selected.f32le --downmix-id 2` 选择目标 ID 2 对应的条件。所有启用 MAE 的输出模式均可选择下混条件。单独指定 ID 时范围为 0–127，输出槽位和数量保持原样。命中时整套替换基础条件，未命中沿用基础条件。相同 ID 有多套条件时返回不支持。摘要中的 `mae_downmix_id` 给出所选 ID。
 
 ### 场景交互与编码矩阵
 
@@ -166,7 +192,7 @@ ooa streams decode mpegh-bed-hoa segmented.mhas field.f32le --metadata-timing oo
 
 文件工具的 `mpegh-bed-hoa` 在每个采样点先按组写入扬声器信号，再写入声场分量。JSON 摘要以 `profile=mpegh_bed_hoa_fd` 标识该文件布局。`channels` 是完整步长，`bed_channels` 是声床宽度，`speakers` 和 `cicp_speakers` 给出前缀顺序。`bed_group_starts` 保留各组从零计的起点，跨组的同名扬声器分别占用一个通道。末尾分量按 `hoa_channel_order=acn` 排列，阶次和归一化见 `hoa_order` 和 `hoa_normalization`。例如两个单声道中置组之间夹着立体声组，再接一阶声场，组起点为 `[0,1,3]`，每个采样点共八路，顺序为 `C,L,R,C,W,Y,Z,X`。
 
-**帧布局。** [ISO/IEC 23008-9 表 16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=58)给出了混合节目的信号组和核心元素次序，其中含对象组的 [M1 采用对象与 HOA 联合模式](#对象与-hoa-联合输出)。按配置顺序读取唯一的 HOA 扩展，它须先于首个 HOA 传输元素，也可像 [libmpeghe 的写入顺序](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_enc_main.c#L2493-L2564)一样位于声床之前。各声道对的两路须在同一组内。C 与 Python 读取器支持[声场交互](#声场交互)。22.2 扩展和编码下混另行验收。
+**帧布局。** [ISO/IEC 23008-9 表 16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=58)给出了混合节目的信号组和核心元素次序，其中含对象组的 [M1 采用对象与 HOA 联合模式](#对象与-hoa-联合输出)。按配置顺序读取唯一的 HOA 扩展，它须先于首个 HOA 传输元素，也可像 [libmpeghe 的写入顺序](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_enc_main.c#L2493-L2564)一样位于声床之前。各声道对的两路须在同一组内。C 与 Python 读取器以及[文件工具](#文件工具按-au-选择)支持[声场交互](#声场交互)。22.2 扩展和编码下混另行验收。
 
 **接收端时钟。** ABI 1.133 起，声床加声场的读取器接收 `receiverDelayCompensation` 的两种取值。[ISO/IEC 23008-9:2023 §5.2.1](https://cdn.standards.iteh.ai/samples/86274/55f423c78385443d90a8dc301a3b86c7/ISO-IEC-23008-9-2023.pdf#page=15)允许该字段取 0 或 1。[Fraunhofer](https://github.com/Fraunhofer-IIS/mmtaudioparser/blob/1529f8c50e79b2249c0fb70018ff1a96b2a86c16/include/mmtaudioparser/mpeghparser.h#L184-L185)将 1 定义为要求解码器保持恒定延迟。[Ittiam](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_init_config.c#L1486-L1493)要求异类信号组使用 1。OOA 交付接收端格式转换前的声道和 ACN 分量，均随当前核心 AU 输出。最终的接收端延迟由宿主播放链决定。
 
@@ -197,7 +223,7 @@ ooa streams decode mpegh-oam-hoa movie.mp4 stems.f32le --coded-stream 1 --timeli
 | B 至 B+O−1 | 对象干声。更新的 `signal_index` 为全局槽号。扩散掩码从第一个对象开始计位 |
 | B+O 至 channels−1 | ACN 编号从 0 开始的 N3D 分量。第 k 个分量位于 `pcm[i * channels + B + O + k]` |
 
-**时钟和边界。** [ISO/IEC 23008-9 表 3、4](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=18)分别给出扩展配置和帧语法的限制。此读取器要求每个对象组的 OAM 位于该组首个核心元素处。唯一的 HOA 扩展可以位于声床前、对象之间或 HOA 传输组开头。[解码器](../../src/mpegh/cpe.cpp)按配置顺序读取各自的载荷，在同一 1,024 点 AU 上先完成合成与空间重构，再执行裁剪。`receiverDelayCompensation` 两种取值均交付核心时钟上的干声和分量。C 与 Python 读取器支持[声场交互](#声场交互)。22.2、编码下混、SAOC 和多个 HOA 组另行验收。
+**时钟和边界。** [ISO/IEC 23008-9 表 3、4](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=18)分别给出扩展配置和帧语法的限制。此读取器要求每个对象组的 OAM 位于该组首个核心元素处。唯一的 HOA 扩展可以位于声床前、对象之间或 HOA 传输组开头。[解码器](../../src/mpegh/cpe.cpp)按配置顺序读取各自的载荷，在同一 1,024 点 AU 上先完成合成与空间重构，再执行裁剪。`receiverDelayCompensation` 两种取值均交付核心时钟上的干声和分量。C 与 Python 读取器以及[文件工具](#文件工具按-au-选择)支持[声场交互](#声场交互)。22.2、编码下混、SAOC 和多个 HOA 组另行验收。
 
 采用[末片时钟](#跨-au-元数据时钟)时，各扩展可在不同 AU 收齐。只有 OAM 支持[省略载荷后复用](#相依帧复用)。HOA 等待续片时沿用上一帧的终态。每组的差分历史在全部载荷通过校验后更新。[多组测试](../../tests/mpegh_hoa.py)中，两组中置声床占用槽 0、1，两个对象组占用槽 2–3 和 4，四个声场分量从槽 5 开始。HOA 和双对象组分别在 AU 2、3 收齐更新。完整裁去 AU 2 后，下一帧仍按新声场增益交付。普通与分片 MP4 的 `mha1` 和 `mhm1` 均覆盖跨帧重播和空编辑。
 
