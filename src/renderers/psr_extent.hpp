@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -167,7 +168,7 @@ struct GridStart {
 
 // Each longitude and both polar orientations share the same local
 // cap coordinates. Rotate these offsets into each tangent frame.
-template<class T>
+template<class T, bool Columns = true>
 struct CapGrid {
     // Elevation stays fixed while the grid sweeps all longitudes.
     Trig<T> latitude;
@@ -175,7 +176,16 @@ struct CapGrid {
     bool pole{};
     struct Ring {
         double z, share;
-        std::array<std::array<double, 2>, bearings.size()> offsets;
+        // Both orientations and all longitudes share these offsets. Keep each
+        // coordinate contiguous for the two-bearing transform.
+        struct Planar { std::array<double, bearings.size()> x, y; };
+        using Interleaved = std::array<std::array<double, 2>, bearings.size()>;
+        std::conditional_t<Columns, Planar, Interleaved> offsets;
+
+        std::array<double, 2> offset(unsigned i) const noexcept {
+            if constexpr (Columns) return {offsets.x[i], offsets.y[i]};
+            else return offsets[i];
+        }
     };
     std::array<Ring, 360 / ring_degrees> rings;
     unsigned count{};
@@ -194,8 +204,14 @@ struct CapGrid {
             ring.z = 1 - drop;
             // Preserve the transverse radius even when z rounds to unity.
             const double radius = std::sqrt(drop * (2 - drop));
-            for (unsigned i = 0; i < bearings.size(); ++i)
-                ring.offsets[i] = {radius * bearings[i][0], radius * bearings[i][1]};
+            for (unsigned i = 0; i < bearings.size(); ++i) {
+                if constexpr (Columns) {
+                    ring.offsets.x[i] = radius * bearings[i][0];
+                    ring.offsets.y[i] = radius * bearings[i][1];
+                } else {
+                    ring.offsets[i] = {radius * bearings[i][0], radius * bearings[i][1]};
+                }
+            }
         }
     }
 
@@ -216,7 +232,7 @@ struct CapGrid {
         return {p, east, north, rotated, cross(p, rotated)};
     }
 
-    static T coordinate(double x, double y, double z, T axis, T tangent, T normal) noexcept {
+    static T coordinate(auto x, auto y, double z, T axis, T tangent, T normal) noexcept {
 #ifdef FP_FAST_FMA
         if constexpr (std::is_same_v<T, double>)
             return std::fma(y, normal, std::fma(z, axis, x * tangent));
@@ -270,7 +286,7 @@ struct CapGrid {
 #ifdef OOA_PSR_QUAD
                     if constexpr (pair_xy) {
                         // One centre leaves both lanes free for the horizontal coordinates.
-                        const auto xy = CapGrid<Pair>::coordinate(x, y, z, {p.x, p.y}, {u.x, u.y}, {v.x, v.y});
+                        const auto xy = CapGrid<Pair>::coordinate(x, y, z, Pair{p.x, p.y}, Pair{u.x, u.y}, Pair{v.x, v.y});
                         return Vector{xy[0], xy[1], coordinate(x, y, z, p.z, u.z, v.z)};
                     }
 #endif
@@ -281,13 +297,32 @@ struct CapGrid {
 #ifdef OOA_PSR_PAIRED
                 if constexpr (adjacent) {
                     if (cursor) {
-                        std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin() + i * n,
-                                       [&](auto offset) { return Slot{make_ray(offset)}; });
+#ifdef OOA_PSR_QUAD
+                        // Two adjacent rays fill three vectors in XYZ order.
+                        // The middle vector spans the bearing boundary.
+                        static_assert(n % 2 == 0 && sizeof(Slot) * 2 == sizeof(Pair) * 3);
+                        for (unsigned j = 0; j < n; j += 2) {
+                            Pair x, y;
+                            std::memcpy(&x, ring.offsets.x.data() + j, sizeof(x));
+                            std::memcpy(&y, ring.offsets.y.data() + j, sizeof(y));
+                            const auto xy = CapGrid<Pair>::coordinate(x[0], y[0], z, Pair{p.x, p.y}, Pair{u.x, u.y}, Pair{v.x, v.y});
+                            const auto zx = CapGrid<Pair>::coordinate(x, y, z, Pair{p.z, p.x}, Pair{u.z, u.x}, Pair{v.z, v.x});
+                            const auto yz = CapGrid<Pair>::coordinate(x[1], y[1], z, Pair{p.y, p.z}, Pair{u.y, u.z}, Pair{v.y, v.z});
+                            const std::array packed{xy, zx, yz};
+                            std::memcpy(rays.data() + i * n + j, packed.data(), sizeof(packed));
+                        }
+#else
+                        for (unsigned j = 0; j < n; ++j) rays[i * n + j] = Slot{make_ray(ring.offset(j))};
+#endif
                         continue;
                     }
                 } else if (!std::is_same_v<T, double> || restart) {
-                    std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(),
-                                   [&](auto offset) { return Slot{make_ray(offset)}; });
+                    if constexpr (Columns) {
+                        for (unsigned j = 0; j < n; ++j) rays[j] = Slot{make_ray(ring.offset(j))};
+                    } else {
+                        std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(),
+                                       [&](auto offset) { return Slot{make_ray(offset)}; });
+                    }
                     // Seed a whole ring after a jump, then validate in bearing order.
                     if (restart)
                         std::transform(rays.begin(), rays.end(), cursor,
@@ -300,8 +335,13 @@ struct CapGrid {
                     continue;
                 }
 #endif
-                for (const auto offset : ring.offsets)
-                    OOA_PSR_INLINE_CALL emit(make_ray(offset), share, cursor ? cursor++ : nullptr);
+                if constexpr (Columns) {
+                    for (unsigned j = 0; j < bearings.size(); ++j)
+                        OOA_PSR_INLINE_CALL emit(make_ray(ring.offset(j)), share, cursor ? cursor++ : nullptr);
+                } else {
+                    for (const auto offset : ring.offsets)
+                        OOA_PSR_INLINE_CALL emit(make_ray(offset), share, cursor ? cursor++ : nullptr);
+                }
             }
             if constexpr (local_weight) {
                 if (!restart) visit.sum.total = emit.sum.total;
@@ -1056,10 +1096,12 @@ inline const auto& fixed_meridians() {
 template<class T, class Sum>
 inline void sweep_grid(auto layout, T az, T el, PointSpread spread, double aperture, double full,
                        GridStart start, bool reuse, Sum& sum, Sum& half, auto accumulate) noexcept {
+    constexpr bool columns = requires { accumulate(sum).column([](auto) {}); };
+    using Cap = CapGrid<T, columns>;
     const auto sweep = [&]<class Grid>(const Grid& grid) {
         // A zero-weight orientation had no candidates on the previous sweep.
         [[maybe_unused]] unsigned skipped = 0;
-        if constexpr (std::is_same_v<Grid, CapGrid<T>>) {
+        if constexpr (std::is_same_v<Grid, Cap>) {
             start.seed_base = start.seed_base || start.missing_base;
             start.seed_polar = start.seed_polar || start.missing_polar;
             if constexpr (std::is_same_v<T, double>)
@@ -1069,7 +1111,7 @@ inline void sweep_grid(auto layout, T az, T el, PointSpread spread, double apert
         spread_axis(az, spread.first, true, [&](T longitude, double weight, bool reflect) {
             if (reflect && reuse) return;
             const auto visit = accumulate(reflect ? half : sum);
-            if constexpr (std::is_same_v<Grid, CapGrid<T>>) {
+            if constexpr (std::is_same_v<Grid, Cap>) {
                 // Reserve both orientations per longitude. samples() consumes
                 // only active rays, beginning at the first active orientation.
                 auto origin = start;
@@ -1094,7 +1136,7 @@ inline void sweep_grid(auto layout, T az, T el, PointSpread spread, double apert
             }
         });
     };
-    if (aperture > 0) sweep(CapGrid(el, aperture));
+    if (aperture > 0) sweep(Cap(el, aperture));
     else sweep(MeridianGrid(el, spread.second));
 }
 
