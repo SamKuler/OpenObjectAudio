@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <ooa/truehd_renderer.hpp>
 #include "truehd_file.hpp"
+#ifdef OOA_CLI_MYSOFA
+#include "../src/cli/truehd_sofa.hpp"
+#endif
 #ifdef OOA_HAVE_LAYOUT_FILE
 #include "../src/cli/polar_layout.hpp"
 #endif
@@ -35,7 +38,7 @@ constexpr std::pair<std::string_view, OamdLayout> layouts[]{
 
 void usage(std::ostream& out) {
     out << "ooa truehd render --target LAYOUT [--profile NAME] [--start-sample N] [--frames N] input output.f32le\n"
-           "Render aligned fourth-presentation FBA to interleaved float32 (48/96 kHz speakers, 48 kHz binaural).\n"
+           "Render aligned fourth-presentation FBA to interleaved float32 (48/96 kHz speakers).\n"
            "At 96 kHz use --evolution-clock pcm|metadata-48k for a known outer offset and duration clock.\n"
            "Use --assume-au-offset only for encoders omitting a zero outer offset.\n"
            "MKV/MP4: --stream N selects a zero-based stream. MKV: --segment N selects a clock segment.\n"
@@ -47,8 +50,12 @@ void usage(std::ostream& out) {
     out << "\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
            "Headphones: --target binaural [--binaural-96k] [--filters oar-ambient|oar-direct|oar-reverberant] via 7.1.4.\n"
-           "--binaural-96k accepts 48 or 96 kHz FBA. Headphone ranges count 48 kHz output frames.\n"
-           "--head-poses FILE: lines of 'frame w x y z', 48 kHz frames before container edits.\n"
+           "--binaural-96k accepts 48 or 96 kHz FBA and delivers 48 kHz headphone output.\n"
+#ifdef OOA_CLI_MYSOFA
+           "Use --binaural-sofa FILE in place of --filters for 48 or 96 kHz SOFA responses.\n"
+           "96 kHz responses require 96 kHz FBA and exclude --binaural-96k.\n"
+#endif
+           "--head-poses FILE: lines of 'frame w x y z', output frames before container edits.\n"
 #endif
            "Profiles: native-room-s420-s448-v2 (default), ooa-room-v1, ooa-isf-reference-v1, ooa-isf-916-approx-v1, ooa-isf-overlap-v1, ooa-polar-v1.\n"
            "Ranges count from frame zero. The full stream is decoded and checked. Output must be a new file.\n";
@@ -70,12 +77,16 @@ struct Options {
     OamdRenderConfig config;
 #ifdef OOA_HAVE_SCENE_BINAURAL
     std::optional<std::string_view> filters;
+    std::shared_ptr<const ExternalBinauralFilters> sofa;
     const char* poses{};
 #endif
 };
 
 bool parse(int argc, char** argv, Options& options) {
     if (argc < 5) return false;
+#ifdef OOA_CLI_MYSOFA
+    const char* sofa_path = nullptr;
+#endif
 #ifdef OOA_HAVE_LAYOUT_FILE
     const char* layout_file = nullptr;
 #endif
@@ -106,6 +117,9 @@ bool parse(int argc, char** argv, Options& options) {
 #endif
 #ifdef OOA_HAVE_SCENE_BINAURAL
         else if (key == "--filters") options.filters = value;
+#ifdef OOA_CLI_MYSOFA
+        else if (key == "--binaural-sofa" && !sofa_path) sofa_path = argv[i];
+#endif
         else if (key == "--head-poses" && !options.poses) options.poses = argv[i];
 #endif
         else if (!options.range.parse(key, value)) return false;
@@ -128,8 +142,18 @@ bool parse(int argc, char** argv, Options& options) {
     for (auto [name, id] : layouts)
         if (name == options.target) options.config.target = make_oamd_layout(id);
 #ifdef OOA_HAVE_SCENE_BINAURAL
+#ifdef OOA_CLI_MYSOFA
+    if (sofa_path) {
+        if (options.target != "binaural" || options.filters) return false;
+        options.sofa = cli::load_truehd_sofa(sofa_path);
+        options.filters = options.sofa->set().name;
+    }
+#endif
     if (options.target == "binaural") {
-        if (!options.range.binaural_96k && options.clock != TruehdEvolutionClock::unambiguous) return false;
+        const bool native96 = options.sofa && options.sofa->set().sample_rate == 96000;
+        if (native96 && options.range.binaural_96k) return false;
+        if (!native96 && !options.range.binaural_96k && options.clock != TruehdEvolutionClock::unambiguous)
+            return false;
         options.config.target = make_oamd_layout(OamdLayout::surround_7_1_4);
         if (!options.filters) options.filters = default_binaural_filter_set;
     } else if (options.filters || options.range.binaural_96k || options.poses) return false;
@@ -147,7 +171,7 @@ bool parse(int argc, char** argv, Options& options) {
     return false;
 }
 
-enum class Output { speakers, binaural, binaural_96k };
+enum class Output { speakers, binaural, binaural_native };
 
 // The renderer and its headphone filters, copied together for MP4 edits
 // that replay earlier media.
@@ -206,6 +230,10 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
         SceneBinauralConfig config;
         config.rendered_bed = true;
         config.filters = *options.filters;
+        if (options.sofa) {
+            config.sample_rate = options.sofa->set().sample_rate;
+            config.external_filters.push_back(options.sofa);
+        }
         // Replayed edits restore saved filter states.
         config.retain_bed_history = input.replays();
         config.retain_head_poses = input.replays() && options.poses;
@@ -261,11 +289,17 @@ bool render(TruehdInput& input, std::FILE* output, std::unique_ptr<TruehdRendere
     const auto consume = [&](const auto& block) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
         if constexpr (mode != Output::speakers) {
+            if constexpr (mode == Output::binaural_native) {
+                if (!options.range.binaural_96k && block.sample_rate != worker->ears->filters().sample_rate)
+                    throw std::runtime_error("binaural_sample_rate_mismatch");
+            }
             // The C reader and seek index express poses on the restart
             // clock. The last keyframe must fit that clock too.
             if (!sample_rate && options.poses) {
                 auto origin = static_cast<std::int64_t>(worker->source_origin);
-                if constexpr (mode == Output::binaural_96k) origin /= block.sample_rate / 48000;
+                if constexpr (mode == Output::binaural_native) {
+                    if (options.range.binaural_96k && block.sample_rate == 96000) origin /= 2;
+                }
                 if (last_pose > INT64_MAX - origin) throw std::out_of_range("TrueHD head pose beyond the sample clock");
             }
             const auto result = worker->bed.process(*worker->ears, block, options.config.target);
@@ -335,8 +369,8 @@ int ooa_truehd_render_main(int argc, char** argv) try {
     }
     return truehd_file(argv[argc - 2], argv[argc - 1], options.range, [&](TruehdInput& input, std::FILE* output) {
 #ifdef OOA_HAVE_SCENE_BINAURAL
-        if (options.range.binaural_96k)
-            return render<Output::binaural_96k>(input, output, std::move(setup.renderer), options);
+        if (options.range.binaural_96k || options.sofa)
+            return render<Output::binaural_native>(input, output, std::move(setup.renderer), options);
         if (options.filters) return render<Output::binaural>(input, output, std::move(setup.renderer), options);
 #endif
         return render<Output::speakers>(input, output, std::move(setup.renderer), options);

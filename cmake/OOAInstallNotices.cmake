@@ -139,4 +139,10 @@ endif()
 install(CODE "file(WRITE \"\$ENV{DESTDIR}${ooa_notice_dir}/manifest.json\" \"\${manifest}\\n\")")
 if(TARGET ooa_cli)
     install(FILES "${OOA_CLI_BOOST_PREFIX}/LICENSE_1_0.txt" DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/cli-licenses/boost")
+    if(TARGET ooa_mysofa)
+        install(FILES "${OOA_MYSOFA_PREFIX}/share/licenses/libmysofa/LICENSE" "${ooa_mysofa_receipt}"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/cli-licenses/libmysofa")
+        install(FILES "${OOA_ZLIB_PREFIX}/share/licenses/zlib/LICENSE" "${ooa_zlib_receipt}"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/cli-licenses/zlib")
+    endif()
 endif()

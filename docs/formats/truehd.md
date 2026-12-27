@@ -276,7 +276,7 @@ cmake --build build --target ooa_cli --config Release
 build/ooa truehd render --target binaural --filters oar-direct objects.thd headphones.f32le
 ```
 
-主命令按音轨采样率选择处理路径。独立工具使用 `--binaural-96k` 接收 96 kHz 输入，支持裸流、Matroska、普通及分片 MP4。以下示例的区间长度为 10 毫秒。
+使用内置滤波器时，主命令按音轨采样率选择处理路径。独立工具使用 `--binaural-96k` 接收 96 kHz 输入，支持裸流、Matroska、普通及分片 MP4。以下示例的区间长度为 10 毫秒。
 
 ```sh
 ooa render objects96.thd --target binaural -o headphones.wav
@@ -305,6 +305,19 @@ ooa truehd seek --target binaural --binaural-96k --ranges ranges.tsv objects96.t
 
 原速输出完整保留首个重启时钟、每个 AU 的有效帧数和最后的奇数样本。首个重启值为 65521 时，96 kHz 原速输出从 65521 开始，转 48 kHz 时从 32760 开始。`truehd_add_head_pose` 使用对应的输出时钟，姿态按可听位置给出。索引中的姿态和跳转位置从输出帧 0 起算。快照需 `OOA_TRUEHD_CLONEABLE`，有头姿时用 `OOA_TRUEHD_CLONE_HEAD_POSES`。两种接受 96 kHz 输入的配置都可选择一种 [Evolution 时基](#事件与状态)，仅接受 48 kHz 的配置保留缺省时基。采样率与配置冲突的 AU 返回 `OOA_UNSUPPORTED`。
 
+#### 从 SOFA 文件渲染
+
+[启用 libmysofa 的构建](../../third_party/mysofa/README.md)可从 `SimpleFreeFieldHRIR` 文件[拟合三阶响应](../rendering.md#外部-hrtf)。`ooa capabilities` 的 `cli_truehd_sofa` 报告当前命令行和已加载库能否一起处理该输入。`truehd_external_filters` 单独表示宿主可以传入已拟合的系数。
+
+```sh
+ooa render objects96.thd --target binaural --binaural-sofa ears96.sofa -o headphones96.wav
+ooa truehd render --target binaural --binaural-sofa ears96.sofa objects96.thd ears96.f32le
+printf '0 960\n' > ranges.tsv
+ooa truehd seek --target binaural --binaural-sofa ears96.sofa --ranges ranges.tsv objects96.thd slices96.f32le
+```
+
+96 kHz 的响应只接受 96 kHz 输入。48 kHz 响应接受同速输入，主命令还会自动把 96 kHz 声床降到 48 kHz。两条 `ooa truehd` 命令使用 48 kHz 响应并接收 96 kHz 输入时须加 `--binaural-96k`。外部文件与具名响应互斥。WAVE 的 JSONL 和 `seek` 摘要标记 `binaural_filters=sofa`，并记录文件 SHA-256、滤波器采样率及每条响应的长度。处理延迟按输出帧补偿，实测的声学传播时间保留在响应内。
+
 #### 预排头部轨迹
 
 `ooa render`、`ooa truehd render` 和 `ooa truehd seek` 渲染 TrueHD 双耳时均接受 `--head-poses FILE`。省略时头朝正前方。例如让听者用一秒向左转 60°，虚拟扬声器保持在场景中的原位。
@@ -315,9 +328,9 @@ ooa render objects96.thd --target binaural --head-poses poses.tsv -o turning.wav
 ooa truehd render --target binaural --binaural-96k --head-poses poses.tsv objects96.thd turning.f32le
 ```
 
-轨迹每行以空白分隔 `frame w x y z`，空行跳过。两条渲染命令要求至少一个关键帧。`frame` 是有符号整数，按时间递增，同一帧号以最后一行为准。单位四元数的坐标、插值和 256 帧处理块的更新规则见[头部姿态](../rendering.md#头部姿态)。
+轨迹每行以空白分隔 `frame w x y z`，空行跳过。显式指定轨迹文件时至少提供一个关键帧。`frame` 是有符号整数，按时间递增，同一帧号以最后一行为准。单位四元数的坐标、插值和 256 帧处理块的更新规则见[头部姿态](../rendering.md#头部姿态)。
 
-第 0 帧对应所选音轨或分段的首个 AU 起点。上述内置滤波器的轨迹按 48 kHz 计，先作用于完整媒体，再做容器编辑和用户截取。被裁掉的音频仍参与滤波，重复片段恢复同一段转动，电影空编辑只交付静音。主命令将帧号加上[首个重启时钟](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=32)的 48 kHz 起点，交给 [C 读取器](../HOST_API.md#truehd-预排头部运动)。例如 96 kHz 输入的首个重启值为 65521 时，轨迹第 0 帧对应 32760。WAVE 配套 JSONL 的 `input` 行记录该起点 `head_pose_origin`、时钟 `head_pose_rate` 及非空行数 `head_pose_rows`。
+第 0 帧对应所选音轨或分段的首个 AU 起点。轨迹按双耳输出采样率计，先作用于完整媒体，再做容器编辑和用户截取。被裁掉的音频仍参与滤波，重复片段恢复同一段转动，电影空编辑只交付静音。主命令将帧号加上[首个重启时钟](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=32)在输出时钟上的起点，交给 [C 读取器](../HOST_API.md#truehd-预排头部运动)。例如 96 kHz 输入的首个重启值为 65521 时，轨迹第 0 帧在同速模式对应 65521，降至 48 kHz 时对应 32760。WAVE 配套 JSONL 的 `input` 行记录该起点 `head_pose_origin`、时钟 `head_pose_rate` 及非空行数 `head_pose_rows`。
 
 ### 事件与状态
 

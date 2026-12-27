@@ -4,6 +4,9 @@
 #include "../src/cli/truehd_raw.hpp"
 #include "../src/cli/truehd_container.hpp"
 #include "../src/cli/truehd_poses.hpp"
+#ifdef OOA_CLI_MYSOFA
+#include "../src/cli/truehd_sofa.hpp"
+#endif
 #include "../src/cli/packet_seek_source.hpp"
 #include "../src/io/truehd_map.hpp"
 #ifdef OOA_HAVE_LAYOUT_FILE
@@ -42,8 +45,12 @@ constexpr auto usage =
     "  [--profile NAME] [--assume-au-offset]\n"
 #ifdef OOA_HAVE_SCENE_BINAURAL
     "  --target binaural [--binaural-96k] [--filters oar-ambient|oar-direct|oar-reverberant]\n"
-    "  --binaural-96k accepts 48 or 96 kHz FBA. Headphone output is always 48 kHz.\n"
-    "  --head-poses FILE: lines of 'frame w x y z', 48 kHz frames before container edits\n"
+    "  --binaural-96k accepts 48 or 96 kHz FBA and delivers 48 kHz headphone output.\n"
+#ifdef OOA_CLI_MYSOFA
+    "  Use --binaural-sofa FILE in place of --filters for 48 or 96 kHz SOFA responses.\n"
+    "  96 kHz responses require 96 kHz FBA and exclude --binaural-96k.\n"
+#endif
+    "  --head-poses FILE: lines of 'frame w x y z', output frames before container edits\n"
 #endif
 #endif
     "  [--interval FRAMES] [--max-checkpoints N]\n"
@@ -71,6 +78,10 @@ struct Options {
     bool binaural_96k{}, all_segments{};
     const char* ranges{};
     std::vector<ooa_head_pose> poses;
+#ifdef OOA_CLI_MYSOFA
+    // A new seek index borrows the banks on every programme switch.
+    std::shared_ptr<const ooa::ExternalBinauralFilters> sofa;
+#endif
 #ifdef OOA_HAVE_LAYOUT_FILE
     const char* layout_file{};
 #endif
@@ -79,6 +90,9 @@ struct Options {
 Options parse(int argc, char** argv) {
     Options opt;
     const char* poses = nullptr;
+#ifdef OOA_CLI_MYSOFA
+    const char* sofa_path = nullptr;
+#endif
     auto& config = opt.config;
     config.struct_size = sizeof(config);
     bool selected = false;
@@ -118,6 +132,10 @@ Options parse(int argc, char** argv) {
             else throw std::invalid_argument("--evolution-clock expects pcm or metadata-48k");
         } else if (key == "--filters" && !config.binaural_filters) {
             config.binaural_filters = argv[i];
+#ifdef OOA_CLI_MYSOFA
+        } else if (key == "--binaural-sofa" && !sofa_path && !value.empty()) {
+            sofa_path = argv[i];
+#endif
         } else if (key == "--profile" && !config.native_profile_known) {
             const auto it = cli::native_profiles.find(value == "native-room-s420-s448-v2" ? "s420-s448-v2" : argv[i]);
             if (it == cli::native_profiles.end()) throw std::invalid_argument("unknown render profile");
@@ -140,11 +158,24 @@ Options parse(int argc, char** argv) {
     if (!selected || !opt.ranges) throw std::invalid_argument(usage);
     if (opt.binaural_96k && config.layout != OOA_BINAURAL)
         throw std::invalid_argument("--binaural-96k requires --target binaural");
-    if (opt.evolution_clock &&
-        (config.layout == OOA_TRUEHD_SIGNALS || (config.layout == OOA_BINAURAL && !opt.binaural_96k)))
-        throw std::invalid_argument("--evolution-clock requires a speaker target or --binaural-96k");
-    if (poses && config.layout != OOA_BINAURAL) throw std::invalid_argument("--head-poses requires --target binaural");
-    if (poses) cli::read_truehd_poses(poses, [&](const auto& pose) { opt.poses.push_back(pose); });
+#ifdef OOA_CLI_MYSOFA
+    if (sofa_path) {
+        if (config.layout != OOA_BINAURAL || config.binaural_filters)
+            throw std::invalid_argument("--binaural-sofa requires --target binaural and excludes --filters");
+        opt.sofa = cli::load_truehd_sofa(sofa_path);
+        cli::use_truehd_sofa(config, *opt.sofa);
+        if (opt.binaural_96k && config.binaural_sample_rate == 96000)
+            throw std::invalid_argument("--binaural-96k requires 48 kHz headphone filters");
+    }
+#endif
+    if (opt.evolution_clock && (config.layout == OOA_TRUEHD_SIGNALS ||
+        (config.layout == OOA_BINAURAL && !opt.binaural_96k && config.binaural_sample_rate != 96000)))
+        throw std::invalid_argument("--evolution-clock requires a render mode that accepts 96 kHz input");
+    if (poses) {
+        if (config.layout != OOA_BINAURAL) throw std::invalid_argument("--head-poses requires --target binaural");
+        cli::read_truehd_poses(poses, [&](const auto& pose) { opt.poses.push_back(pose); });
+        if (opt.poses.empty()) throw std::invalid_argument("empty head pose file");
+    }
     if (config.binaural_filters && config.layout != OOA_BINAURAL)
         throw std::invalid_argument("--filters requires --target binaural");
 #ifdef OOA_HAVE_LAYOUT_FILE
@@ -158,29 +189,30 @@ Options parse(int argc, char** argv) {
     return opt;
 }
 
-ooa_api_v1 linked_api() {
+ooa_api_v1 linked_api(std::uint32_t minimum_minor = 7) {
     ooa_api_v1 api{};
-    if (const auto status = ooa_get_api(1, 7, sizeof(api), &api); status != OOA_OK)
+    if (const auto status = ooa_get_api(1, minimum_minor, sizeof(api), &api); status != OOA_OK)
         throw Index::Error(status);
     return api;
 }
 
 Index open_index(const Options& options) {
-    const auto api = linked_api();
     auto config = options.config;
-    if (config.layout != OOA_BINAURAL || options.binaural_96k) {
-        // Each output mode negotiates its own rates. A worker without
-        // the requested extension can still process a 48 kHz input.
+    const bool external = config.required_flags & OOA_TRUEHD_EXTERNAL_FILTERS;
+    const auto api = linked_api(external ? 134 : 7);
+    if (config.layout != OOA_BINAURAL || options.binaural_96k || external) {
+        // Only the implicit rate choices permit a 48 kHz fallback.
+        // Explicit filters and clocks must be honored at every restart.
         ooa_capability_query query{};
         query.struct_size = sizeof(query);
         if (config.layout == OOA_TRUEHD_SIGNALS) {
             query.feature = OOA_CAP_TRUEHD_DECODE;
             query.required_flags = config.presentation == OOA_TRUEHD_FOURTH ? OOA_TRUEHD_FOURTH_96K
                                                                              : OOA_TRUEHD_NATIVE_RATES;
-        } else if (options.binaural_96k) {
+        } else if (config.layout == OOA_BINAURAL) {
             query.feature = OOA_CAP_TRUEHD_BINAURAL;
-            query.required_flags = OOA_TRUEHD_BINAURAL_96K | OOA_TRUEHD_CLONEABLE |
-                                   config.required_flags | options.evolution_clock;
+            query.required_flags = OOA_TRUEHD_CLONEABLE | config.required_flags | options.evolution_clock;
+            if (options.binaural_96k) query.required_flags |= OOA_TRUEHD_BINAURAL_96K;
         } else {
             query.feature = OOA_CAP_TRUEHD_RENDER;
             query.required_flags = OOA_TRUEHD_RENDER_96K | options.evolution_clock;
@@ -192,6 +224,7 @@ Index open_index(const Options& options) {
         const auto status = api.query_capability(&query, &info);
         if (status != OOA_OK && status != OOA_UNSUPPORTED) throw Index::Error(status);
         if (status == OOA_OK && info.supported) config.required_flags = query.required_flags;
+        else if (external) throw std::runtime_error("loaded libooa cannot apply --binaural-sofa");
         else if (options.binaural_96k) throw std::runtime_error("loaded libooa cannot apply --binaural-96k");
         else if (options.evolution_clock) throw std::runtime_error("loaded libooa cannot apply --evolution-clock");
     }
@@ -241,11 +274,12 @@ class Track {
         const auto api = linked_api();
         TruehdContainer demux(path, options_.stream, 0);
         time_base_ = demux.time_base();
-        const bool native = options_.config.layout != OOA_BINAURAL || options_.binaural_96k;
+        const bool both_rates = options_.config.layout != OOA_BINAURAL || options_.binaural_96k;
         do {
             bool has_oamd = false;
-            auto map = ooa::io::truehd_map::scan(input_, &demux, api, native, options_.config.presentation,
-                options_.config.layout == OOA_TRUEHD_SIGNALS ? nullptr : &has_oamd);
+            auto map = ooa::io::truehd_map::scan(input_, &demux, api, both_rates, options_.config.presentation,
+                options_.config.layout == OOA_TRUEHD_SIGNALS ? nullptr : &has_oamd,
+                options_.config.binaural_sample_rate);
             source_frames_ += map.coded_frames;
             source_rate_ = map.rate;
             if (options_.binaural_96k && map.rate == 96000) map.to_headphone_clock({});
@@ -546,7 +580,15 @@ int ooa_truehd_seek_main(int argc, char** argv) {
                   << ",\"sample_rate\":" << track.index().sample_rate();
         if (options.segment) track.report_segment(*options.segment);
         if (options.all_segments) track.report_programmes();
-        if (options.binaural_96k) track.report_source();
+        if (options.binaural_96k || options.config.binaural_sample_rate) track.report_source();
+#ifdef OOA_CLI_MYSOFA
+        if (options.sofa) {
+            const auto& bank = options.sofa->set();
+            std::cout << R"(,"binaural_filters":"sofa","binaural_sofa_sha256":")" << bank.sha256
+                      << R"(","binaural_filter_rate":)" << bank.sample_rate
+                      << R"(,"binaural_filter_length":)" << bank.length;
+        }
+#endif
 #ifdef OOA_HAVE_LAYOUT_FILE
         if (options.layout_file) {
             boost::json::array order;

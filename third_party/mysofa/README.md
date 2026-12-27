@@ -13,6 +13,8 @@ cmake --build build/mysofa --config Release
 cmake --install build/mysofa --config Release
 ```
 
-在启用 liboar/libiamf 与 libear 的构建中加入 `-DOOA_MYSOFA_PREFIX=/path/to/mysofa-prefix -DOOA_ZLIB_PREFIX=/path/to/zlib-prefix`。配置时核对 `ooa-mysofa.json` 的来源记录以及静态库、两个头文件和 `share/licenses/libmysofa/LICENSE` 的摘要。读取器只链接进 `ooa_sofa_hrtf` 静态库与其测试，不进入 `libooa` 和 SDK，`tools/build_sdk.py` 的配置暂不包含它。
+在启用 liboar/libiamf 与 libear 的构建中加入 `-DOOA_MYSOFA_PREFIX=/path/to/mysofa-prefix -DOOA_ZLIB_PREFIX=/path/to/zlib-prefix`。配置时核对 `ooa-mysofa.json` 的来源记录以及静态库、两个头文件和 `share/licenses/libmysofa/LICENSE` 的摘要。读取器供 `ooa_sofa_hrtf`、[TrueHD 文件命令](../../docs/formats/truehd.md#从-sofa-文件渲染)与测试使用。核心库和文件库接受宿主提供的系数，独立于 SOFA 读取器。启用此选项的 CLI 在 `share/OpenObjectAudio/cli-licenses` 安装 libmysofa 和 zlib 的许可及构建记录。
+
+[SDK 构建](../../docs/SDK_BUILD.md)在 full 配置下可选 `--with-mysofa`。使用 `ooa capabilities` 检查 `cli_truehd_sofa`。为测试用的 Python 解释器安装 netCDF4 与 NumPy 后，`ooa.truehd_sofa` 可用程序生成的左右耳脉冲验证采样率、姿态、电影编辑及区间读取。
 
 不可信输入由 OOA 先限制大小（256 MiB），载入后再逐项检查维度、元素数、采样率、朝向、接收点和数值是否有限。[外部 HRTF 测试](../../tests/external_hrtf_tests.cpp)核对多种截断长度的拒绝结果、D2 文件元数据、耳间方向与滤波器切换。

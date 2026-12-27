@@ -2,6 +2,9 @@
 #include "truehd.hpp"
 #include "truehd_input.hpp"
 #include "truehd_poses.hpp"
+#ifdef OOA_CLI_MYSOFA
+#include "truehd_sofa.hpp"
+#endif
 
 #include <boost/program_options/errors.hpp>
 #include <fstream>
@@ -78,7 +81,20 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     std::ifstream file(request.input, std::ios::binary);
     TruehdRange range;
     range.segment = request.segment;
-    range.binaural_96k = request.config.layout == OOA_BINAURAL;
+    auto config = request.config;
+    const auto clock = config.required_flags;
+#ifdef OOA_CLI_MYSOFA
+    std::shared_ptr<const ooa::ExternalBinauralFilters> sofa;
+    if (!request.binaural_sofa.empty()) {
+        if (api.abi_minor < 134 || !supports(api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_EXTERNAL_FILTERS))
+            throw std::runtime_error("TrueHD SOFA rendering requires libooa ABI 1.134 with headphone support");
+        sofa = load_truehd_sofa(request.binaural_sofa);
+        use_truehd_sofa(config, *sofa);
+    }
+#endif
+    // The container must map edits on the selected output clock.
+    const bool full_rate = config.binaural_sample_rate == 96000;
+    range.binaural_96k = config.layout == OOA_BINAURAL && !full_rate;
     if (request.command == "inspect") range.frames = 0;
     if (source == TruehdSource::container) range.stream = request.stream;
     else if (request.stream.value_or(0)) throw std::runtime_error("raw TrueHD has only stream 0");
@@ -92,7 +108,6 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     Reader reader(nullptr, api.truehd_destroy);
     std::vector<Reader> saved;
     std::optional<unsigned> first_checkpoint;
-    ooa_truehd_config config{};
     const auto save = [&](unsigned id) {
         if (!reader) {
             first_checkpoint = id;
@@ -129,12 +144,12 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
         return;
     }
     const bool inspect = request.command == "inspect";
-    config = request.config;
     if (inspect) config.presentation = map.masks[3] ? OOA_TRUEHD_FOURTH : OOA_TRUEHD_EIGHT;
-    const auto clock = config.required_flags;
-    const bool downsample = config.layout == OOA_BINAURAL && map.sample_rate == 96000;
+    const bool downsample = range.binaural_96k && map.sample_rate == 96000;
     if (config.layout == OOA_BINAURAL) {
-        if (clock && !downsample)
+        if (full_rate && map.sample_rate != 96000)
+            throw boost::program_options::error("96 kHz SOFA responses require 96 kHz TrueHD input");
+        if (clock && map.sample_rate != 96000)
             throw boost::program_options::error("--evolution-clock requires 96 kHz input for TrueHD binaural rendering");
         // An edit replay restores both the rate converter and the headphone filters.
         if (input.replays())
@@ -148,7 +163,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
             config.required_flags |= OOA_TRUEHD_BINAURAL_96K;
             if (!supports(api, OOA_CAP_TRUEHD_BINAURAL, config.required_flags))
                 throw std::runtime_error("96 kHz TrueHD binaural rendering requires libooa ABI 1.114 with headphone support");
-        } else if (map.sample_rate != 48000) {
+        } else if (!full_rate && map.sample_rate != 48000) {
             throw std::runtime_error("TrueHD binaural rendering requires 48 or 96 kHz input");
         }
     } else if (config.layout != OOA_TRUEHD_SIGNALS && (map.sample_rate != 48000 || clock)) {
@@ -188,6 +203,7 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     std::ostream* report = &std::cout;
     const auto stage = [&](const fs::path& path) {
         if (fs::exists(path) && (fs::equivalent(path, request.input) ||
+                               (!request.binaural_sofa.empty() && fs::equivalent(path, request.binaural_sofa)) ||
                                (!request.head_poses.empty() && fs::equivalent(path, request.head_poses)) ||
                                (!request.layout_file.empty() && fs::equivalent(path, request.layout_file))))
             throw std::runtime_error("output aliases input");
@@ -224,11 +240,19 @@ void truehd_consume(const ooa_api_v1& api, const TruehdRequest& request, TruehdS
     }
     if (config.layout == OOA_BINAURAL) {
         origin["virtual_layout"] = "7.1.4";
-        origin["binaural_filters"] = config.binaural_filters ? config.binaural_filters : "oar-ambient";
+#ifdef OOA_CLI_MYSOFA
+        if (sofa) {
+            origin["binaural_filters"] = "sofa";
+            origin["binaural_sofa_sha256"] = sofa->provenance().sha256;
+            origin["binaural_filter_rate"] = sofa->set().sample_rate;
+            origin["binaural_filter_length"] = sofa->set().length;
+        } else
+#endif
+            origin["binaural_filters"] = config.binaural_filters ? config.binaural_filters : "oar-ambient";
         if (pose_rows) {
             origin["head_pose_rows"] = pose_rows;
             origin["head_pose_origin"] = pose_origin;
-            origin["head_pose_rate"] = 48000;
+            origin["head_pose_rate"] = full_rate ? 96000 : 48000;
         }
     }
     emit(*report, std::move(origin));
