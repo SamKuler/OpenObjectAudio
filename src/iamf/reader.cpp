@@ -73,10 +73,9 @@ struct IamfReader::State {
     std::map<std::uint32_t, Timeline> timelines;
     std::vector<float> scratch;
     IamfDescriptors descriptors; // Recorded before libiamf sees them.
-    bool header_seen{}, descriptors_done{}, selected{};
+    bool header_seen{}, descriptors_done{};
     std::uint32_t selected_id{}, rate{}; // The selected presentation and its sample rate.
     std::uint32_t output_channels{2};    // Of libiamf's own output, which the reader discards.
-    std::uint64_t recorded_until{}; // Stream offset after the last recorded OBU.
     std::map<std::uint64_t, std::vector<std::uint64_t>> substreams; // Audio element -> substream IDs.
     // Data OBUs libiamf took since it last completed a temporal unit.
     std::set<std::uint64_t> unit_substreams;
@@ -456,19 +455,6 @@ struct IamfReader::State {
         frame.scene = std::move(scene.frame);
     }
 
-    // Records the descriptor OBUs before libiamf sees them, as describe_iamf()
-    // reads them. What this library decodes is decided once they are complete,
-    // for the selected presentation only (select()).
-    IamfStatus check_descriptor(const Obu& obu, std::span<const std::uint8_t> payload, std::uint64_t offset) {
-        if (descriptors_done) return IamfStatus::ok;
-        const auto step = record_descriptor(descriptors, header_seen, obu, payload);
-        if (step.error)
-            return fail(obu.type == obu_codec_config ? IamfStage::codec : IamfStage::obu, IamfStatus::invalid_data, offset,
-                        *step.error, 0, step.element);
-        descriptors_done = step.ends;
-        return IamfStatus::ok;
-    }
-
     // libiamf does not configure the selected presentation although the
     // descriptors carry it: it configures another one, fails, or never
     // completes. Its checks of the IA profile (IAMF section 6.2) or of the
@@ -548,23 +534,24 @@ struct IamfReader::State {
         return IamfStatus::invalid_data;
     }
 
-    // libiamf recognizes the end of the descriptors by looking ahead to a data OBU.
-    IamfStatus configuration_prefix(std::size_t& length) {
+    // Keep the complete descriptors until the same boundary as describe_iamf().
+    IamfStatus configuration_prefix() {
+        auto& length = descriptors.descriptor_bytes;
         while (length < buffer.size()) {
             Obu obu;
             const auto span = std::span(buffer).subspan(length);
-            const auto framing = read_header(span, consumed + length, obu);
+            const auto framing = read_header(span, length, obu);
             if (framing == IamfStatus::need_input) break;
             if (framing != IamfStatus::ok) return framing;
-            // Each OBU is recorded once, also when it waits in the buffer for the next call.
-            if (consumed + length >= recorded_until) {
-                const auto status =
-                    check_descriptor(obu, span.subspan(obu.body, obu.size() - obu.body), consumed + length);
-                if (status != IamfStatus::ok) return status;
-                recorded_until = consumed + length + obu.size();
+            const auto step = record_descriptor(descriptors, header_seen, obu, span.subspan(obu.body, obu.size() - obu.body));
+            if (step.error)
+                return fail(obu.type == obu_codec_config ? IamfStage::codec : IamfStage::obu, IamfStatus::invalid_data,
+                            length, *step.error, 0, step.element);
+            if (step.ends) {
+                descriptors_done = true;
+                break;
             }
             length += obu.size();
-            if (audio_frame(obu.type)) break;
         }
         return IamfStatus::ok;
     }
@@ -589,7 +576,8 @@ struct IamfReader::State {
     IamfStatus check_data_obu(const Obu& obu, std::span<const std::uint8_t> bytes) {
         // Reserved OBUs can trail the preceding TU. Only a delimiter or
         // recognized IA data establishes the beginning of the next one.
-        const bool data = obu.type == obu_parameter_block || obu.type == obu_metadata || audio_frame(obu.type);
+        const bool metadata = obu.type == obu_metadata && descriptors.additional_profile >= profile_base_advanced;
+        const bool data = obu.type == obu_parameter_block || metadata || audio_frame(obu.type);
         if (obu.type == obu_temporal_delimiter || (!remaining_streams && !(obu.flags & 4) && data)) {
             if (unit_trim) return missing_substreams(false);
             unit_offset = consumed;
@@ -657,37 +645,32 @@ struct IamfReader::State {
     }
 
     IamfStatus run(bool at_end, bool stop_at_frame = false) {
-        std::size_t length = 0;
         if (!configured) {
-            if (const auto status = configuration_prefix(length); status != IamfStatus::ok) return status;
+            if (const auto status = configuration_prefix(); status != IamfStatus::ok) return status;
         }
         std::size_t used = 0;
-        // libiamf configures once every descriptor is known and the selected presentation is decodable.
-        if (!selected && (descriptors_done || at_end)) {
+        if (!configured && (descriptors_done || at_end)) {
             if (const auto status = select(); status != IamfStatus::ok) return status;
-            selected = true;
-        }
-        if (selected && !configured && length) {
-            std::uint32_t taken = 0;
-            const int result = IAMF_decoder_configure(decoder, buffer.data(), static_cast<std::uint32_t>(length), &taken);
-            // The descriptors carry the selected presentation (select()): libiamf refusing to configure drops it.
-            if (result < 0 && result != IAMF_ERR_BUFFER_TOO_SMALL && !observer_failure) return dropped(result);
+            const auto length = descriptors.descriptor_bytes;
+            if (!descriptors_done) return fail(IamfStage::obu, IamfStatus::invalid_data, length, "descriptors incomplete");
+            if (length > UINT32_MAX)
+                return fail(IamfStage::obu, IamfStatus::resource_limit, length, "descriptor set exceeds libiamf's byte limit");
+            // Null rsize tells libiamf this is the complete descriptor set.
+            // Its streaming mode also consumes metadata from the first unit.
+            const int result = IAMF_decoder_configure(decoder, buffer.data(), static_cast<std::uint32_t>(length), nullptr);
+            if (result != IAMF_OK && !observer_failure) return dropped(result);
             if (const auto status = after_call(result, consumed); status != IamfStatus::ok) return status;
-            // libiamf keeps the descriptors it consumed, also when it needs more input.
-            used = taken;
-            consumed += taken;
-            if (result == IAMF_OK) {
-                if (!presentation) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no mix presentation");
-                // The stream carries the selected presentation (select()); libiamf
-                // configures another one when its IA profile checks drop it.
-                if (*presentation != selected_id) return dropped(0);
-                configured = true;
-                unit_offset = consumed;
-                IAMF_StreamInfo* stream = IAMF_decoder_get_stream_info(decoder);
-                const std::size_t samples = stream ? std::max<std::uint32_t>(stream->max_frame_size, 1) : 48000;
-                if (stream) IAMF_decoder_free_stream_info(stream);
-                scratch.assign(samples * output_channels * 2, 0.0f);
-            }
+            used = static_cast<std::size_t>(length);
+            consumed = length;
+            if (!presentation) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no mix presentation");
+            // libiamf can configure another presentation when its profile checks drop the selection.
+            if (*presentation != selected_id) return dropped(0);
+            configured = true;
+            unit_offset = consumed;
+            IAMF_StreamInfo* stream = IAMF_decoder_get_stream_info(decoder);
+            const std::size_t samples = stream ? std::max<std::uint32_t>(stream->max_frame_size, 1) : 48000;
+            if (stream) IAMF_decoder_free_stream_info(stream);
+            scratch.assign(samples * output_channels * 2, 0.0f);
         }
         while (configured && used < buffer.size()) {
             // Give the backend exactly one validated OBU. This also prevents
@@ -723,10 +706,6 @@ struct IamfReader::State {
         if ((!stop_at_frame || !used) && buffer.size() > config.max_buffered_bytes)
             return fail(IamfStage::obu, IamfStatus::resource_limit, consumed, "incomplete OBU beyond the buffer limit");
         if (at_end) {
-            // Complete descriptors that libiamf still does not configure: its IA
-            // profile checks dropped the selected presentation.
-            if (!configured && selected && descriptors_done) return dropped(0);
-            if (!configured) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "descriptors incomplete");
             if (!buffer.empty())
                 return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "truncated OBU at end of stream");
             for (;;) {

@@ -761,16 +761,28 @@ void test_trim_order() {
     }
 }
 
-void test_offsets_without_delimiters() {
-    Bytes bytes = ia_sequence_header();
+void test_offsets_without_delimiters(unsigned profile) {
+    Bytes bytes = ia_sequence_header(profile, profile);
     append(bytes, lpcm_codec_config(1, frame));
     append(bytes, channel_element(10, 1, {0}, 0, 0));
     append(bytes, channel_element(20, 1, {1}, 0, 0));
+    // A Metadata OBU before the first presentation is a descriptor.
+    const auto metadata = obu(iamf_detail::obu_metadata, {1, 0xb5, 0, 0});
+    append(bytes, metadata);
     append(bytes, mix_presentation_obu(100, 48000, {{10, 30, 0, {}, {}}}, 40));
     append(bytes, mix_presentation_obu(200, 48000, {{20, 31, 0, {}, {}}}, 41));
+    const auto descriptor_bytes = bytes.size();
+    // Reserved OBUs can lead the first unit. They are outside the
+    // descriptors but precede the first recognized temporal data.
+    append(bytes, obu(25, {0x35}));
     std::vector<std::size_t> offsets;
     for (unsigned u = 0; u < frames; ++u) {
         offsets.push_back(bytes.size());
+        // In v2 the metadata starts the unit. Type 24 is reserved in v1.1.
+        if (u == 0 || u == 3) {
+            append(bytes, metadata);
+            if (profile == 2) offsets.back() = bytes.size();
+        }
         if (u % 2) append(bytes, gain_block(30, {{frame, 0, 0, 0}}));
         // Both substreams occur once. Each selection finishes first in
         // some units and has another presentation's audio trailing it.
@@ -781,12 +793,19 @@ void test_offsets_without_delimiters() {
             append(bytes, lpcm_frame(stream, pcm));
         }
     }
+    IamfDescriptors descriptors;
+    IamfDiagnostic d;
+    CHECK(describe_iamf(bytes, false, descriptors, d) == IamfStatus::ok);
+    CHECK(descriptors.descriptor_bytes == descriptor_bytes && descriptors.presentations.size() == 2);
     for (unsigned id : {100u, 200u})
         for (std::size_t chunk : {std::size_t{7}, bytes.size()}) {
             const auto decoded = decode(bytes, chunk, {.mix_presentation_id = id});
             CHECK(decoded.size() == offsets.size());
-            for (std::size_t u = 0; u < decoded.size(); ++u)
+            for (std::size_t u = 0; u < decoded.size(); ++u) {
                 CHECK(decoded[u].source_byte_offset == offsets[u]);
+                const auto value = tone(id == 100 ? 0 : 1, std::int64_t(u * frame + 3));
+                CHECK(decoded[u].elements.at(0).planes.at(0).samples[3] == value / 32768.f);
+            }
         }
 }
 
@@ -1439,7 +1458,7 @@ int main() {
         test_chunking_reset_and_replay();
         test_negative_media_origin();
         test_sample_clock_failure_offset();
-        test_offsets_without_delimiters();
+        for (const unsigned profile : {2u, 4u}) test_offsets_without_delimiters(profile);
         test_obu_extension_headers();
         test_sequence_start();
         test_presentations_are_judged_alone();

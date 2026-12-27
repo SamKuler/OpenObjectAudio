@@ -29,6 +29,7 @@ constexpr unsigned obu_metadata = 24;
 constexpr unsigned obu_sequence_header = 31;
 constexpr std::size_t obu_max_size = 2u << 20; // IAMF section 3.2: an OBU is at most 2 MB.
 constexpr unsigned binaural_layout = 9; // IAMF §3.6.1, already rendered left/right ears.
+constexpr std::uint32_t profile_base_advanced = 3;
 constexpr std::uint32_t profile_advanced_2 = 5; // IAMF section 4: Simple 0 ... Advanced-2 5.
 
 inline bool audio_frame(unsigned type) { return type >= obu_audio_frame && type <= obu_audio_frame_id17; }
@@ -131,7 +132,7 @@ SequenceStart sequence_start(std::span<const std::uint8_t> bytes);
 // and IamfReader: the IA sequence header first, then codec configs, audio
 // elements and mix presentations, each recorded once by ID (a redundant copy
 // of a known ID is skipped, a repeat without obu_redundant_copy is invalid).
-// A data OBU (types 3 to 23) ends the section; reserved types are skipped.
+// The last mix presentation closes the section, even before a reserved OBU.
 // Nothing here decides what this library decodes: presentation_precheck()
 // and libiamf do, for the presentation that is selected.
 struct DescriptorStep {

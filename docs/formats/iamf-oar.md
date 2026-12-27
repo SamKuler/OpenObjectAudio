@@ -124,6 +124,10 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 
 OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。可伸缩声道元素交付 libiamf 重建的那一层，见[可伸缩声道元素](#可伸缩声道元素)。
 
+**首个时间单元的定位**　[IAMF v1.1 §4](https://aomediacodec.github.io/iamf/v1.1.0.html#profiles) 和 [v2 §4](https://aomediacodec.github.io/iamf/v2.0.0.html#profiles) 都规定最后一个 mix presentation 结束描述符。目录的 `descriptor_bytes` 到此为止。读取器将这段完整前缀单独交给 libiamf。在省略时间分隔符的序列中，`source_byte_offset` 指向单元首个已识别的数据 OBU，跳过前导保留 OBU。
+
+[IAMF v2 §5.1.1–2](https://aomediacodec.github.io/iamf/v2.0.0.html#standalone-descriptor-obus) 按位置区分两类 Metadata OBU。首个 mix presentation 之前的元数据计入描述符。在 Base-Advanced 及更高 profile 中，最后一个 mix presentation 后紧随的 Metadata OBU 可以开启首个时间单元。此时 `descriptor_bytes` 和首帧的 `source_byte_offset` 都指向该 OBU。IAMF v1.1 将类型 24 列为保留值。
+
 每个交付帧的所有平面共用一个 `codec_valid` 区间。读取器在解码前逐个检查所选 presentation 的音频子流：起止裁剪之和至多为一帧，省略裁剪等同于两端为零，同一时间单元内各子流的起止值须分别一致。冲突时返回 `invalid_data`，定位到冲突 OBU 的字节偏移、元素及子流。已完成的帧仍可取出。其他 presentation 独占的子流不参与比较。
 
 [IAMF 第 3.2 节](https://aomediacodec.github.io/iamf/v2.0.0.html)限定同一编码配置内的裁剪顺序。首裁可以跨越多帧，每个带首裁的帧之前都须整帧首裁。末裁只能出现在最后一帧。首尾裁剪可同时作用在一个帧上，裁剪之和等于帧长时交付空的有效区间。读取器按 IA 序列记录这一状态，`reset()` 或新建读取器时重新开始。
@@ -160,7 +164,7 @@ Ambisonics 描述符的诊断同时用于目录查询和解码。声道映射引
 | 保留扩展码（20–255） | 所选 presentation 用到时 `element`／`unsupported`（libiamf 会静默丢弃该 presentation）；目录照常列出 |
 | 多层元素含代码 15 | `element`／`unsupported`；目录照常列出层数与 `layer_layouts`，扩展码只在第一层为 15 时给出 |
 
-[OAR v1.0.0](https://aomedia.org/specifications/oar/1.0.0/) 第 3.1.1.2 节规定各输入布局的声道顺序。下表列出 17 个辅助布局按 libiamf 交付的源平面及其在对应完整布局中的位置，索引从 0 起。10.2.9.3 和 7.1.5.4 仅供输入。输出仍限于[六种扬声器目标和双耳](#oar-渲染器)。
+[OAR v1.0.0](https://aomedia.org/specifications/oar/1.0.0/) 第 3.1.1.2 节规定各输入布局的声道顺序。下表列出 17 个辅助布局按 libiamf 交付的源平面及其在对应完整布局中的位置，索引从 0 起。10.2.9.3 和 7.1.5.4 同时可作[扬声器输出目标](#oar-渲染器)。
 
 | 扩展码 | 布局 | 源平面 | 完整布局 | 完整布局内索引 |
 | --- | --- | --- | --- | --- |

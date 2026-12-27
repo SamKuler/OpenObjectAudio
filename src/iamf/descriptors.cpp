@@ -360,7 +360,9 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
             out.presentations.push_back(std::move(*presentation));
         else if (!redundant)
             return invalid("mix presentation ID " + std::to_string(presentation->id) + " repeated");
-    } else if (obu.type < 24) {
+    } else if (obu.type < obu_metadata || !out.presentations.empty()) {
+        // IAMF §4 and §5.1: only before the first mix presentation can
+        // metadata or reserved OBUs be part of the descriptors.
         return {true, std::nullopt, std::nullopt};
     }
     return {};
@@ -414,8 +416,7 @@ namespace {
 // additional profile, capped at Advanced-2, IAMF section 6.2) and drops what
 // breaks them.
 bool profile_rules(const IamfDescriptors& descriptors) {
-    constexpr std::uint32_t base_advanced = 3;
-    return std::min(descriptors.additional_profile, profile_advanced_2) >= base_advanced;
+    return descriptors.additional_profile >= profile_base_advanced;
 }
 
 // The codec configs libiamf keeps: in stream order, at most two, the second
