@@ -2259,6 +2259,18 @@ void receiver_clock_points() {
 void receiver_frame_clock_tolerance() {
     const auto opening = frame(full(0));
     const auto resumed = edit(full(2), time(10, 2), "10:00:01.00000");
+    // Exactly half a cycle from the calibration point, samples on
+    // opposite sides of it are equally plausible. Retry with a cue.
+    auto joining = AdmSerialReceiver::create_with_clock(
+        {.sample_rate = rate, .timestamp_bits = 16}, {rate, 0, 0});
+    const std::string_view bytes_of_first(opening);
+    CHECK(joining->receive({0, 32768, 0, false, true, bytes_of_first.substr(80)}).empty());
+    CHECK(joining->receive({65535, 32768, 1, true, false, bytes_of_first.substr(0, 80)}).empty());
+    const auto ambiguous = joining->finish();
+    CHECK(ambiguous.size() == 1 && ambiguous[0].drop == AdmSerialDropReason::timestamp);
+    joining->set_frame_clock_anchor(36'000LL * rate, 32768, 0);
+    const auto retry = joining->receive({1, 32768, 2, true, true, opening}).at(0);
+    CHECK(retry.document == opening && retry.pcm_start == 32768 && !retry.pcm_skip);
     const auto start = [&] {
         auto r = AdmSerialReceiver::create_with_clock({.sample_rate = rate, .timestamp_bits = 16}, {90'000, 0, 0});
         CHECK(r->receive({1, 0, 0, true, true, opening}).empty());

@@ -34,6 +34,20 @@ std::int64_t distance(std::uint64_t value, std::uint64_t base, std::uint32_t bit
     return d >= half ? static_cast<std::int64_t>(d) - static_cast<std::int64_t>(m) - 1 : static_cast<std::int64_t>(d);
 }
 
+// A wire timestamp half a cycle away identifies two equally close times.
+std::optional<Wide> nearest_tick(std::uint64_t raw, const Wide& reference, std::uint32_t bits) {
+    const Wide cycle = Wide{1} << bits;
+    Wide wire = reference % cycle;
+    if (wire < 0) wire += cycle;
+    const auto delta = distance(raw, wire.convert_to<std::uint64_t>(), bits);
+    if (delta == -(cycle / 2)) return std::nullopt;
+    return reference + delta;
+}
+
+bool tick_in_range(const Wide& tick) {
+    return tick >= std::numeric_limits<std::int64_t>::min() && tick <= std::numeric_limits<std::int64_t>::max();
+}
+
 // Round to nearest, with ties going later on either side of the anchor.
 // Integer division truncates toward zero, so implement floor for negatives.
 Wide rescale_delta(const Wide& delta, const Wide& from, const Wide& to) {
@@ -153,20 +167,14 @@ struct AdmSerialReceiver::Impl {
         return clock.origin.timestamp + rescale_delta(pcm - clock.origin.pcm_sample, clock.samples, clock.ticks);
     }
 
-    std::optional<std::int64_t> unwrap_time(std::uint64_t raw, std::optional<Wide> reference = {}) const {
+    std::optional<Wide> unwrap_time(std::uint64_t raw, std::optional<Wide> reference = {}) const {
         if (!reference) {
             if (!last && calibration.empty()) return static_cast<std::int64_t>(raw);
             // A frame can last more than half a cycle. Predict from its end.
             if (pcm_end) reference = media_ticks(*pcm_end);
             else reference = last ? last->timestamp : calibration.front().origin.timestamp;
         }
-        const Wide cycle = Wide{1} << options.timestamp_bits;
-        Wide wire_time = *reference % cycle;
-        if (wire_time < 0) wire_time += cycle;
-        const Wide time = *reference + distance(raw, wire_time.convert_to<std::uint64_t>(), options.timestamp_bits);
-        if (time < std::numeric_limits<std::int64_t>::min() || time > std::numeric_limits<std::int64_t>::max())
-            return std::nullopt;
-        return static_cast<std::int64_t>(time);
+        return nearest_tick(raw, *reference, options.timestamp_bits);
     }
 
     void complete(Assembly a, std::vector<AdmSerialDelivery>& out) {
@@ -185,7 +193,8 @@ struct AdmSerialReceiver::Impl {
             } else if (!d.counter) {
                 if (a.mixed) gap_marks_next = true;
                 else {
-                    d.timestamp = unwrap_time(a.timestamp).value_or(0);
+                    if (const auto tick = unwrap_time(a.timestamp); tick && tick_in_range(*tick))
+                        d.timestamp = tick->convert_to<std::int64_t>();
                     damaged_time = a.timestamp;
                 }
             }
@@ -237,8 +246,10 @@ struct AdmSerialReceiver::Impl {
         if (frame_clock_tolerance && new_frame && aligned) prediction = media_ticks(*aligned);
         const auto timestamp = unwrap_time(a.timestamp, next_chunk ? std::optional<Wide>{last->timestamp} : prediction);
         if (!timestamp)
+            return clock_error(AdmSerialDropReason::timestamp, "media timestamp is half a cycle from the reference");
+        if (!tick_in_range(*timestamp))
             return clock_error(AdmSerialDropReason::invalid, "unwrapped media timestamp exceeds the media timeline");
-        d.timestamp = *timestamp;
+        d.timestamp = timestamp->convert_to<std::int64_t>();
         if (!start || !duration || *duration > std::numeric_limits<std::uint32_t>::max())
             return clock_error(AdmSerialDropReason::invalid, "frame start or duration is not on the sample clock");
         d.frame_start = *start;

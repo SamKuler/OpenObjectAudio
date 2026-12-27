@@ -296,6 +296,8 @@ class AdmSerialReceiver final {
 public:
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create(AdmSerialReceiverOptions options);
     // Round from the fixed anchor to the nearest sample (ties go later).
+    // A tick half a timestamp cycle from the wrap reference is ambiguous
+    // and drops the document with AdmSerialDropReason::timestamp.
     // If several samples share a tick, prefer the same flow's previous
     // PCM-to-frame offset when it matches the tick without overlap.
     // No drift estimation or PCM resampling.
