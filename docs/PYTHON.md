@@ -548,6 +548,8 @@ ABI 1.113 起可分别查询两种输入。`library.can_decode_mpegh_bed_22_2_in
 
 `library.can_decode_mpegh_fd_with_earcons()` 对应 `mpegh_fd_earcon`。裸 MHAS 中的[提示音](formats/mpegh-earcon.md)独立于主节目。读取器检查提示音的包序列，`pcm`、`start_sample` 和 `trim_end` 均按主节目计算，`source_byte_offset` 仍计入完整输入的字节。
 
+ABI 1.125 起，`library.can_reuse_mpegh_oam_preroll()` 与 `library.capability_report()["mpegh_fd_oam_preroll"]` 报告独立帧能否从同配置的[预卷中恢复对象轨迹](formats/mpegh-main.md#预卷中的对象轨迹)。启用 `objects=True` 后按帧自动选择。顺序播放时，复用的各组须与已有轨迹一致。
+
 ABI 1.112 起，`library.can_reuse_mpegh_oam()` 和 `library.capability_report()["mpegh_fd_oam_reuse"]` 报告对象模式能否在相依帧中[复用前一帧轨迹](formats/mpegh-main.md#相依帧复用)。沿用 `objects=True` 即可。
 
 ABI 1.111 起，`library.can_decode_mpegh_bed_22_2()` 和 `library.capability_report()["mpegh_fd_bed_22_2"]` 单独报告 LC Level 4 的 CICP 13（22.2）直出能力。支持时，`library.mpegh_reader(bed=True)` 自动接收该预设的全部 24 路。此扩展仅用于原始声床。MAE、对象、HOA 和指定目标的被动下混分别沿用各自的选项。以 CICP 13 作为被动矩阵的输入也要求 ABI 1.111，输出仍按目标布局排列。

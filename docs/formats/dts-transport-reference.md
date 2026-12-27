@@ -202,6 +202,14 @@ Python 封装器逐 AU 轮换延迟因子。bitstream-decoders 0.2.2 的通用 I
 
 [分片测试](../../tests/transport_resync.py)另将常规 XLL 预测帧的同步字与 CRC 分别切在两个突发边界，核对严格接收和重新同步。[封装测试](../../tests/transport_cli.py)覆盖裸流及 MP4 的坏公共头和声道组时钟冲突。校验范围见[接收规则](../TRANSPORT_API.md#接收-dts-type-iv)。
 
+## 混合资产中的 LBR 时钟
+
+[传输测试](../../tests/transport_cli.py)用同一份 48 kHz Core 构造两种模式 0 目录。按 [TS 102 114 表 7-15 和 `7.5.3.4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=113)，`0x101` 的 Core 在 ExSS 之前，`0x110` 的 Core 在资产内部。LBR 组件位置由目录给出。两种情况下，4,096 个 Core 样本都对应双通道 192 kHz 载波的 16,384 帧。
+
+初始化帧保留逻辑资产 ID 的时长。只带同步字的续帧和直接从音频块开始的续帧均继承该值。重置后需要新的初始化头。将 48 kHz LBR 单独改为 6,144 个样本时，封装器报告实际 LBR 组件的字节位置。接收器也拒绝包含该冲突的载波。若目录声明没有同步字，组件却以 LBR 同步字开头，解析器在读出时长之前就报告目录冲突。
+
+这些组合用于核对 Type IV 包装、组件导航与周期，并未确定一个资产内多种有损分量的播放绑定。
+
 ## 声道组采样率与预取
 
 段长相同的 XLL 帧可以采用不同采样率。[时钟测试](../../tools/dts_transport/xll_clock.py)将 48 和 192 kHz 两路测试流的 [`sFreqIndex`](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=128) 分别改为 44.1 和 176.4 kHz，并重新计算声道组头 CRC。FTOC、XLL 公共头、声道组边界和音频段均保持原值。每组 14 轮，raw 和 FEFE 各覆盖全部 60 种 MBControl 码值。
