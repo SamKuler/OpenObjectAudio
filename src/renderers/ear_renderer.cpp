@@ -140,18 +140,22 @@ std::optional<PannerLayout> panner_layout(const SpeakerLayout& target) {
     return std::nullopt;
 }
 
+struct ObjectGains {
+    double lambda{};
+    std::span<double> previous;
+};
+
 struct ObjectBuffer {
     explicit ObjectBuffer(std::size_t channels, std::size_t samples)
         : planes(channels, std::vector<float>(samples)), pointers(channels) {}
     Planes planes;
     std::vector<float*> pointers;
-    double lambda{};
-    std::vector<double> previous;
 
     // Smooth the gain on each feed, even while its input waveform is silent.
     // A step holds the target throughout the interval, not the filter output.
-    void physical(const float* input, std::size_t offset, std::size_t count, const Gains& target) {
-        if (lambda == 0.0) {
+    void physical(const float* input, std::size_t offset, std::size_t count, const Gains& target,
+                  ObjectGains gains) {
+        if (gains.lambda == 0.0) {
             if (count == 1) {
                 for (std::size_t c = 0; c < target.size(); ++c)
                     planes[c][offset] = input[offset] * target[c];
@@ -160,13 +164,15 @@ struct ObjectBuffer {
             }
             return;
         }
-        filter(input, offset, count, target);
+        filter(input, offset, count, target, gains);
     }
 
     // A physical target and a signed matrix row share the same per-feed
     // state, including either side of a transition within a single frame.
     template<class T>
-    void filter(const float* input, std::size_t offset, std::size_t count, const std::vector<T>& target) {
+    void filter(const float* input, std::size_t offset, std::size_t count, const std::vector<T>& target,
+                ObjectGains gains) {
+        const auto [lambda, previous] = gains;
         for (std::size_t c = 0; c < target.size(); ++c) {
             const double step = (1.0 - lambda) * target[c];
             double g = previous[c];
@@ -283,6 +289,20 @@ namespace {
 
 struct ObjectCalculator {
     using History = std::map<ElementId, std::vector<double>>;
+
+    // Each physical object owns one row for the duration of this frame.
+    // Reuse storage in any order. The committed map alone supplies past gains.
+    struct PendingGains {
+        History rows, spare;
+
+        std::vector<double>& add(ElementId id) {
+            if (spare.empty()) return rows[id];
+            auto node = spare.extract(spare.begin());
+            node.key() = id;
+            return rows.insert(std::move(node)).position->second;
+        }
+    };
+
     // A directional loudspeaker of the panner layout, by index into its gains.
     struct Loudspeaker {
         std::size_t channel;
@@ -784,7 +804,7 @@ struct ObjectCalculator {
 
     void render(const PhysicalRamp& ramp, const float* input, ObjectBuffer& out,
                 std::int64_t origin, std::int64_t sample, std::int64_t stop, const PointPanning& controls,
-                PhysicalSpan span) {
+                PhysicalSpan span, ObjectGains smoothing) {
         physical_values.resize(targets.size());
         auto& values = physical_values;
         // A gain-only fade reuses the same directional powers for this
@@ -800,15 +820,15 @@ struct ObjectCalculator {
             } else {
                 gains(state, values, controls, ramp, span, sample);
             }
-            out.physical(input, sample - origin, 1, values);
+            out.physical(input, sample - origin, 1, values, smoothing);
         }
         if (sample < stop) {
             gains(ramp.last, values, controls, ramp, span, sample);
-            out.physical(input, sample - origin, stop - sample, values);
+            out.physical(input, sample - origin, stop - sample, values, smoothing);
         }
         // A subsequent frame may enable smoothing after an instantaneous step.
-        if (out.lambda == 0.0 && part == Part::direct)
-            out.previous.assign(values.begin(), values.end());
+        if (smoothing.lambda == 0.0 && !smoothing.previous.empty())
+            std::ranges::copy(values, smoothing.previous.begin());
     }
 
     // IAMF positions take the panning of their polar or Cartesian position at
@@ -871,6 +891,7 @@ struct ObjectCalculator {
         std::span<const PointRadius> radii;
         const ObjectMotion* active{};
         std::span<const ObjectMotion> updates;
+        ObjectGains smoothing{};
     };
 
     std::optional<detail::AdmScreenEdges> point_reference(const PointGeometry& geometry) const {
@@ -884,17 +905,20 @@ struct ObjectCalculator {
     }
 
     void prepare(Cursor& cursor, const SceneElement& element, const MonoObject& object,
-                 const SceneFrame& frame, ObjectBuffer& buffer, const RenderedAudio& out, const History& prior) {
-        const auto id = element.id;
-        buffer.lambda = frame.gain_smoothing(id);
-        if (buffer.lambda != 0.0) {
-            const auto it = prior.find(id);
+                 const SceneFrame& frame, const RenderedAudio& out, const History& prior, PendingGains& next) {
+        auto& [panning, spreads, radii, active, updates, smoothing] = cursor;
+        const auto& last = object.updates.empty() ? object.initial : object.updates.back();
+        if (std::holds_alternative<PhysicalRamp>(last)) {
+            const auto id = element.id;
+            auto& row = next.add(id);
+            const auto lambda = frame.gain_smoothing(id);
+            const auto it = lambda != 0.0 ? prior.find(id) : prior.end();
             if (it != prior.end() && !frame.gain_history_resets().contains(id))
-                buffer.previous = it->second;
+                row = it->second;
             else
-                buffer.previous.assign(targets.size(), 0.0);
+                row.assign(targets.size(), 0.0);
+            smoothing = {lambda, row};
         }
-        auto& [panning, spreads, radii, active, updates] = cursor;
         active = &object.initial;
         updates = object.updates;
         const auto& controls = element.point_controls;
@@ -916,21 +940,19 @@ struct ObjectCalculator {
                 const auto feed = static_cast<std::size_t>(std::ranges::find(targets, channel) - targets.begin());
                 if (panning.excluded.empty()) panning.excluded.resize(targets.size());
                 panning.excluded[feed] = true;
-                if (buffer.lambda) buffer.previous[feed] = 0;
+                if (smoothing.lambda) smoothing.previous[feed] = 0;
             }
         }
     }
 
     void render(const SceneElement& element, const MonoObject& object, const SceneFrame& frame, ObjectBuffer& buffer,
-                RenderedAudio& out, Planes* diffuse_bus, const History& prior, History& next) {
+                RenderedAudio& out, Planes* diffuse_bus, const History& prior, PendingGains& next) {
         part = Part::direct;
         const auto* input = input_of(object, frame, out.info);
         Cursor cursor;
-        prepare(cursor, element, object, frame, buffer, out, prior);
+        prepare(cursor, element, object, frame, out, prior, next);
         render_part(cursor, object, input, buffer, out, 0, out.info.sample_count,
                     detail::select_mixes(element, out.layout));
-        if (std::holds_alternative<PhysicalRamp>(object.updates.empty() ? object.initial : object.updates.back()))
-            next.emplace(element.id, std::move(buffer.previous));
         for (std::size_t c = 0; c < targets.size(); ++c) mix(buffer.planes[c], out.planes[targets[c]]);
         if (!diffuse_motion(object.initial) &&
             std::none_of(object.updates.begin(), object.updates.end(), diffuse_motion))
@@ -946,7 +968,7 @@ struct ObjectCalculator {
     void render_part(Cursor& cursor, const MonoObject& object, const float* input, ObjectBuffer& buffer,
                      const RenderedAudio& out, unsigned first, unsigned limit,
                      std::span<const LayoutMix* const> mixes = {}) {
-        auto& [panning, spreads, radii, active, updates] = cursor;
+        auto& [panning, spreads, radii, active, updates, smoothing] = cursor;
         const auto origin = out.info.start_sample;
         auto begin = origin + first;
         const auto render_until = [&](std::int64_t stop) {
@@ -987,7 +1009,7 @@ struct ObjectCalculator {
                 end = std::min(end, motion_end);
                 std::visit([&](const auto& ramp) {
                     if constexpr (std::is_same_v<std::decay_t<decltype(ramp)>, PhysicalRamp>)
-                        render(ramp, input, buffer, origin, begin, end, panning, span);
+                        render(ramp, input, buffer, origin, begin, end, panning, span, smoothing);
                     else
                         render(ramp, input, buffer, origin, begin, end);
                 }, *active);
@@ -1008,8 +1030,7 @@ struct ObjectCalculator {
                 value += term.gain;
                 if (!std::isfinite(value)) throw RenderError::numeric_overflow;
             }
-            if (!buffer.lambda) buffer.previous.resize(row.size());
-            buffer.filter(input, mix->begin, mix->end - mix->begin, row);
+            buffer.filter(input, mix->begin, mix->end - mix->begin, row, smoothing);
             begin = origin + mix->end;
         }
         render_until(origin + limit);
@@ -1123,14 +1144,12 @@ struct ObjectCalculator {
     // can share the direction ring, while input, exclusions, gain smoothing
     // and the order of floating-point additions stay local to each object.
     RenderResult render_tracks(const MotionTracks& group, const SceneFrame& frame, ObjectBuffer& buffer,
-                               RenderedAudio& out, const History& prior, History& next) {
+                               RenderedAudio& out, const History& prior, PendingGains& next) {
         auto elements = group.elements;
         part = Part::direct;
         struct Track {
             Cursor cursor;
             const float* input{};
-            double lambda{};
-            std::vector<double> previous;
         };
         std::array<Track, tracks> batch;
         for (unsigned i = 0; i < elements.size(); ++i) {
@@ -1139,9 +1158,7 @@ struct ObjectCalculator {
             auto& track = batch[i];
             // Point controls require physical ramps without IAMF gain tracks.
             track.input = frame.plane(object.signal)->samples.data();
-            prepare(track.cursor, element, object, frame, buffer, out, prior);
-            track.lambda = buffer.lambda;
-            track.previous = std::move(buffer.previous);
+            prepare(track.cursor, element, object, frame, out, prior, next);
         }
         RenderResult failure{};
         for (unsigned offset = 0; offset < out.info.sample_count && !elements.empty();) {
@@ -1161,8 +1178,6 @@ struct ObjectCalculator {
 #endif
             for (unsigned i = 0; i < elements.size(); ++i) {
                 auto& track = batch[i];
-                buffer.lambda = track.lambda;
-                buffer.previous = std::move(track.previous);
                 try {
                     render_part(track.cursor, std::get<MonoObject>(elements[i].content), track.input, buffer,
                                 out, offset, end);
@@ -1172,16 +1187,12 @@ struct ObjectCalculator {
                     elements = elements.first(i);
                     break;
                 }
-                track.previous = std::move(buffer.previous);
                 for (std::size_t c = 0; c < targets.size(); ++c)
                     for (unsigned j = offset; j < end; ++j)
                         out.planes[targets[c]][j] += buffer.planes[c][j];
             }
             offset = end;
         }
-        if (failure.error == RenderError::none)
-            for (unsigned i = 0; i < elements.size(); ++i)
-                next.emplace(elements[i].id, std::move(batch[i].previous));
         return failure;
     }
 };
@@ -1605,7 +1616,7 @@ struct Panner {
 struct EarRenderer::ObjectPanner : Panner<ObjectCalculator> {
     using Panner::Panner;
     ObjectPanner(const ObjectPanner& source) : Panner(source), history(source.history) {}
-    ObjectCalculator::History history;
+    ObjectCalculator::History history, spare;
 
     // Keep only the current block size. Clones carry the committed gains.
     struct Buffers {
@@ -1751,7 +1762,8 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
     if (decorrelator_) diffuse.emplace(target_.size(), std::vector<float>(info.sample_count));
     // Commit only after all elements and the decorrelator have succeeded.
     // Objects absent from this frame release their history at the same point.
-    ObjectCalculator::History next_gains;
+    ObjectCalculator::PendingGains next_gains;
+    if (objects_) next_gains.spare.swap(objects_->spare);
     HoaCalculator::History next_filters;
     auto pending = std::span(data.elements);
     while (!pending.empty()) {
@@ -1762,7 +1774,6 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
                 auto& calculator = objects_->get();
                 auto& buffer = objects_->buffers.object;
                 if (!buffer) buffer.emplace(target_.size(), info.sample_count);
-                buffer->previous.clear();
                 if (const auto group = calculator.motion_tracks(pending, info); !group.elements.empty()) {
                     auto result = calculator.render_tracks(group, frame, *buffer, out,
                                                            previous.objects_->history, next_gains);
@@ -1806,7 +1817,13 @@ RenderResult EarRenderer::process_continuing(const SceneFrame& frame, const EarR
         if (!history) return {RenderError::numeric_overflow, {}};
         decorrelator_->history = std::move(*history);
     }
-    if (objects_) objects_->history.swap(next_gains);
+    if (objects_) {
+        objects_->spare.swap(objects_->history);
+        objects_->history.swap(next_gains.rows);
+        // Retain at most one spare row per currently active physical object.
+        while (objects_->spare.size() > objects_->history.size())
+            objects_->spare.erase(objects_->spare.begin());
+    }
     if (hoa_) hoa_->history.swap(next_filters);
     next_sample_ = info.start_sample + info.sample_count;
     return {RenderError::none, std::move(out)};
@@ -1846,6 +1863,7 @@ void EarRenderer::reset(std::uint64_t epoch) noexcept {
     mix_history_.reset();
     if (objects_) {
         objects_->history.clear();
+        objects_->spare.clear();
         objects_->buffers = {};
     }
     if (hoa_) hoa_->history.clear();

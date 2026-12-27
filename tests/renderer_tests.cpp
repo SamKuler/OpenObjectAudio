@@ -1692,6 +1692,38 @@ void smoothing_lifecycle() {
     }
 }
 
+void shared_gain_history() {
+    auto live = EarRenderer::create(seven_one_four_target(), 48000, 7, {.psr_auto = true}).renderer;
+    check(bool(live), "shared PSR renderer");
+    // Two objects follow the same moving path along the centre axis.
+    // Distinct input levels make a swap of their gain histories audible.
+    const auto path = [](double gain) {
+        return PhysicalRamp{0, 8, {{0, 1, 0}, gain}, {{0, 2, 0}, gain}};
+    };
+    auto data = point(0, 1, path(1));
+    data.planes.push_back({drum, {.5f}});
+    data.elements.push_back({kit, MonoObject{drum, path(.25), {}}});
+    for (auto& element : data.elements)
+        element.point_controls = PointControls{0, true, {}, {{0, 1, 0, 0}}};
+    const auto step = [&](ObjectSmoothing smoothing, double centre) {
+        const auto input = SceneFrame::create(data, std::move(smoothing));
+        check(bool(input), "shared PSR frame");
+        const auto result = live->process(*input.frame);
+        check(bool(result.audio), "shared PSR output");
+        close(result.audio->planes[2][0], centre, 1e-6, "shared motion preserves gains by element ID");
+        ++data.info.start_sample;
+    };
+    step({}, 1.125);
+    for (auto& element : data.elements) std::get<MonoObject>(element.content).initial = path(0);
+    step({{singer, .5}, {kit, .5}}, .5625);
+    std::swap(data.elements[0], data.elements[1]);
+    step({{singer, .5}, {kit, .5}}, .28125);
+    data.elements[0].id = ElementId{91};
+    step({{singer, .5}, {ElementId{91}, .5}}, .125);
+    data.elements[0].id = kit;
+    step({{singer, .5}, {kit, .5}}, .0625);
+}
+
 void output_gain_history() {
     const auto layout = make_layout(LayoutPreset::surround_5_1);
     auto actual = decorrelating(layout), control = decorrelating(layout);
@@ -2988,6 +3020,7 @@ int main() {
         python_ear_reference();
         motion_and_updates();
         smoothing_lifecycle();
+        shared_gain_history();
         output_gain_history();
         clone_lifecycle();
         split_equivalence();
