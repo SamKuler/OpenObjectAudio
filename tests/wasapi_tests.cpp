@@ -70,7 +70,7 @@ struct Source {
 
 struct Endpoint {
     static constexpr int not_aligned = -1, unsupported = -2, disconnected = -3, timed_out = -4,
-                         buffer_error = -6;
+                         wait_failed = -5, buffer_error = -6;
     static State failure(int hr) {
         if (hr == disconnected) return State::interrupted;
         if (hr == timed_out) return State::timeout;
@@ -1383,6 +1383,135 @@ struct ManualClock {
     static time_point now() { return time; }
 };
 
+// A missing event and a timeout while draining can both leave a whole
+// programme confirmed by Stop. At 176.4 kHz the first DD+ period ends
+// between 10 MHz ticks 348299 and 348300.
+void frozen_programme_boundary() {
+    using namespace std::chrono_literals;
+    using enum Output::Subformat;
+    using Result = Output::Probe::Result;
+    enum Exit { lost_event, wait_failure, drain_timeout, late_producer };
+    struct Freezing : Endpoint {
+        Source* producer{};
+        std::uint64_t frozen{};
+        bool regress{};
+        int connect(std::uint64_t& frequency) {
+            const auto hr = Endpoint::connect(frequency);
+            if (!starts) frequency = 10'000'000;
+            return hr;
+        }
+        int stop() {
+            const auto hr = Endpoint::stop();
+            if (stops == 1) {
+                ticks = frozen;
+                imprecise = regress;
+                if (producer) {
+                    producer->push(eac3_fixture::five_channel_frame(false, false, 2, 1));
+                    producer->finish();
+                }
+            }
+            return hr;
+        }
+        int position(std::uint64_t& value, std::uint64_t& stamp) {
+            const auto hr = Endpoint::position(value, stamp);
+            if (hr == 1) --ticks;
+            return hr;
+        }
+        void wait_for_clock() {
+            if (stops) return Endpoint::wait_for_clock();
+            ++polls;
+            ManualClock::time += 80ms;
+            ticks = 348299;
+        }
+    };
+    constexpr Output::Settings settings{44100, 0x37, 0, 0, 6144};
+    // A precision retry from 348301 to 348300 regresses even though
+    // both positions cover the full programme.
+    struct Reading { unsigned tick; bool regress; };
+    for (auto reason : {lost_event, wait_failure, drain_timeout, late_producer}) {
+        for (auto [frozen, regress] : {Reading{348299, false}, Reading{348300, false}, Reading{348301, true}}) {
+            Source source;
+            source.push(eac3_fixture::five_channel_frame(true, true, 1, 1));
+            Freezing device;
+            device.frames = 6144;
+            device.frozen = frozen;
+            device.regress = regress;
+            if (reason == late_producer) device.producer = &source;
+            else {
+                source.push(eac3_fixture::five_channel_frame(false, false, 2, 1));
+                source.finish();
+            }
+            if (reason == lost_event) device.wait_error = Endpoint::timed_out;
+            if (reason == wait_failure) device.wait_error = Endpoint::wait_failed;
+            Session<Freezing, ManualClock> session(device);
+            CHECK(session.start(L"id", source.queue, settings, ddplus_atmos).state == State::running);
+            const auto old = session.pump(80);
+            const auto expected = reason == late_producer ? State::underrun : State::timeout;
+            CHECK(old.state == (reason == wait_failure ? State::unavailable : expected));
+            CHECK(old.hresult == device.wait_error && old.clock_position == frozen);
+            CHECK(old.submitted_frames == 6144 && !old.trailing_frames && device.stops == 1);
+            Bytes joined = device.received;
+            const auto probe = session.probe(L"id", source.queue, settings, ddplus);
+            ooa_transport_period next{};
+            CHECK(source.api.peek_output(source.queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 6144);
+            if (frozen < 348300 || regress) {
+                CHECK(probe.result == Result::invalid_source);
+                CHECK(session.resume_programme(L"id", source.queue, settings, ddplus).state == State::invalid_source);
+                continue;
+            }
+            CHECK(probe.result == Result::supported);
+            CHECK(session.pump(80).state == old.state);
+            device.wait_error = 0;
+            device.frames = 2048;
+            auto resumed = session.resume_programme(L"id", source.queue, settings, ddplus);
+            CHECK(resumed.state == State::running && resumed.clock_frequency == 3 * 176400);
+            CHECK(!resumed.clock_position && !resumed.qpc_100ns && ooa::iec::word(device.descriptor, 24) == 0x0a);
+            while (resumed.state == State::running) resumed = session.pump(80);
+            CHECK(resumed.state == State::drained && resumed.submitted_frames == 6144);
+            joined.insert(joined.end(), device.received.begin(), device.received.end());
+            CHECK(joined == source.wire);
+        }
+    }
+
+    // The clock covers the submitted packet in every case. A deferred
+    // GetBuffer or a split prefill can leave the next programme visible
+    // while an entire old period still awaits submission.
+    enum Pending { same_programme, wrong_length, deferred, split_prefill };
+    for (auto pending : {same_programme, wrong_length, deferred, split_prefill}) {
+        Source source;
+        source.push(eac3_fixture::five_channel_frame(true, true, 1, 1));
+        if (pending != wrong_length) source.push(eac3_fixture::five_channel_frame(true, true, 2, 1));
+        source.push(eac3_fixture::five_channel_frame(false, false, 3, 1));
+        source.finish();
+        Freezing device;
+        device.frames = pending == split_prefill ? 12288 : 6144;
+        device.frozen = 348300;
+        Session<Freezing, ManualClock> session(device);
+        auto content = settings;
+        content.total_frames = pending == wrong_length ? 12288 : 0;
+        if (pending == split_prefill) device.release_error = Endpoint::disconnected;
+        auto status = session.start(L"id", source.queue, content, ddplus_atmos);
+        if (pending == split_prefill) {
+            CHECK(status.state == State::interrupted && session.can_retry_start());
+            device.release_error = 0;
+            device.frames = 6144;
+            status = session.retry_start(L"smaller", source.queue);
+        }
+        CHECK(status.state == State::running);
+        if (pending == deferred) {
+            device.get_error = Endpoint::buffer_error;
+            CHECK(session.pump(80).state == State::running);
+        }
+        device.wait_error = Endpoint::timed_out;
+        status = session.pump(80);
+        CHECK(status.state == State::timeout && status.clock_position == 348300 && status.submitted_frames == 6144);
+        ooa_transport_period head{};
+        CHECK(source.api.peek_output(source.queue, &head) == OOA_TRANSPORT_OK);
+        CHECK(head.first_carrier_frame == (pending == deferred || pending == split_prefill ? 12288u : 6144u));
+        CHECK(session.probe(L"id", source.queue, settings, ddplus).result == Result::invalid_source);
+    }
+}
+
 void drain_deadline() {
     using namespace std::chrono_literals;
     struct Delayed : Endpoint {
@@ -1970,6 +2099,7 @@ int main() {
     buffer_retry();
     clock_overrun();
     clock_tick_boundary();
+    frozen_programme_boundary();
     drain_deadline();
     stalled_drain();
     stalled_event_wait();

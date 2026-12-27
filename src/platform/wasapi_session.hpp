@@ -135,6 +135,21 @@ class Session {
         return {State::running, 0};
     }
 
+    bool programme_changed(const Snapshot& head) const noexcept {
+        const auto& period = head.period;
+        return !matches_declaration(format_, head) ||
+               (eac3_map_ && head.eac3_channel_map != eac3_map_) ||
+               (period.source_rate_hz && period.source_rate_hz != content_rate_) ||
+               (period.source_channels && period.source_channels != content_channels_);
+    }
+
+    // A pending packet, partial tail or unplayed prefill advances the queue
+    // beyond the submitted frames. None can establish a playback boundary.
+    Boundary next_programme(const Snapshot& head) const noexcept {
+        if (head.period.first_carrier_frame != origin_ + status_.submitted_frames) return {};
+        return {reinterpret_cast<std::uintptr_t>(queue_), head};
+    }
+
     Status close(State result, std::int32_t error = 0, FinalClock clock = FinalClock::sample) noexcept {
         if (status_.state == State::running) {
             prefill_ = {};
@@ -144,9 +159,18 @@ class Session {
             if (!cleanup && result != State::interrupted && clock == FinalClock::sample) {
                 const auto frozen = read_clock();
                 cleanup = frozen.error;
-                if (!cleanup && result == State::stopped &&
-                    (frozen.state == State::discontinuity || clock_order(status_) > 0))
-                    result = State::discontinuity;
+                if (result == State::stopped) {
+                    // Explicit stop releases the queue even at a programme boundary.
+                    if (!cleanup && (frozen.state == State::discontinuity || clock_order(status_) > 0))
+                        result = State::discontinuity;
+                } else if (frozen.state == State::running && clock_order(status_) >= 0 &&
+                           (!total_ || status_.submitted_frames == total_)) {
+                    // The event may never arrive, or the producer may publish
+                    // the next programme during Stop. Keep the original error.
+                    Snapshot head{};
+                    if (peek(api_, queue_, head) == OOA_TRANSPORT_OK && programme_changed(head))
+                        boundary_ = next_programme(head);
+                }
             }
             if (cleanup && !error) {
                 error = cleanup;
@@ -190,18 +214,14 @@ class Session {
                 if (rc != OOA_TRANSPORT_OK && rc != OOA_TRANSPORT_END) return State::invalid_source;
                 // The declared length belongs to this programme, including
                 // any prefix read into a packet that cannot be submitted.
-                if (rc == OOA_TRANSPORT_END || !matches_declaration(format_, head) ||
-                    (eac3_map_ && head.eac3_channel_map != eac3_map_) ||
-                    (period.source_rate_hz && period.source_rate_hz != content_rate_) ||
-                    (period.source_channels && period.source_channels != content_channels_)) {
+                if (rc == OOA_TRANSPORT_END || programme_changed(head)) {
                     status_.trailing_frames = filled / stride_;
                     if (total_ && sent + status_.trailing_frames != total_) return State::invalid_source;
                     if (rc == OOA_TRANSPORT_END) return filled ? State::incomplete_packet : State::drained;
                     // Once all frames of this programme have been submitted,
                     // a late event can confirm drain just like a later poll.
                     // The next programme starts on a newly negotiated clock.
-                    if (change && !filled && period.first_carrier_frame == origin_ + sent)
-                        *change = {reinterpret_cast<std::uintptr_t>(queue_), head};
+                    if (change) *change = next_programme(head);
                     return State::discontinuity;
                 }
                 period_bytes_left_ = stride_ * period.carrier_frames;
