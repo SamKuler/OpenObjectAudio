@@ -2064,7 +2064,7 @@ void receiver_coarse_media_clock() {
         constexpr std::int64_t anchor = (std::int64_t{1} << 33) - 5000;
         // Measurements at frame boundaries 1, 2, 4 and 6. Frame 3 begins
         // half a tick before its wire timestamp, even after the missed frame.
-        constexpr std::int64_t observed[]{0, 3754, 7508, 11264, 15019, 18771, 22523};
+        static constexpr std::int64_t observed[]{0, 3754, 7508, 11264, 15019, 18771, 22523};
         const auto tick = [&](unsigned k) { return anchor + (changing ? observed[k] : (k * 15015 + 2) / 4); };
         const AdmSerialClockPoint points[]{{tick(1), count}, {tick(2), 2 * count},
                                            {tick(4), 4 * count}, {tick(6), 6 * count}};
