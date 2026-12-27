@@ -95,7 +95,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.109 | `OOA_CAP_AC4_DIRECT_SLOTS` | `OOA_AC4_DIRECT_BIND_SLOTS` | 配合 `OOA_AC4_DIRECT_OBJECTS` 和 `OOA_AC4_BIND_OAMD` 读取信号身份，含 LFE 时追加 `OOA_AC4_DIRECT_LFE` |
 | 1.112 | `OOA_CAP_AC4_DISTRIBUTED_BEDS` | 在直接对象或 A-JOC 槽位选项上追加 `OOA_AC4_ALLOW_DISTRIBUTED_BEDS` | [分布床](formats/ac4-oamd.md#分布床)的生效标志与具名布局路由 |
 | 1.131 | `OOA_CAP_AC4_AJOC_SUBSTREAMS` | 零标志查询。另查所选的 Full 或自适应 Core 模式 | [同组多条 A-JOC 子流](formats/ac4-ajoc.md#多条-a-joc-子流)共享时钟。全组最多 16 路全频下混和一个 LFE。静态 Core 限单条 |
-| 1.132 | `OOA_CAP_AC4_AJOC_MAIN` | `OOA_AC4_AJOC_MAIN` 加 `OOA_AC4_AJOC_BIND_SLOTS` | [主节目对象组](formats/ac4-ajoc.md#多组主节目)按呈现引用顺序输出，至少一组 A-JOC Full。对齐直接对象与重构信号，组增益已应用于 PCM，对象增益在更新中交付 |
+| 1.132 | `OOA_CAP_AC4_AJOC_MAIN` | `OOA_AC4_AJOC_MAIN` 加 `OOA_AC4_AJOC_BIND_SLOTS` | [主节目对象组](formats/ac4-ajoc.md#多组主节目)按呈现引用顺序输出，至少一条 A-JOC Full 子流，[同组可含直接编码子流](formats/ac4-ajoc.md#同组直接编码与-a-joc)。对齐直接对象与重构信号，组增益已应用于 PCM，对象增益在更新中交付 |
 | 1.133 | `OOA_CAP_AC4_MAIN_GROUPS` | `OOA_AC4_AJOC_MAIN` 加 `OOA_AC4_AJOC_BIND_SLOTS` 和 `OOA_AC4_GROUPED_CHANNELS` | [直接对象与混合主节目](formats/ac4-ajoc.md#声道组与信号来源)可带 SIMPLE/ASF 声道组。读 `channel_signal_mask` 区分编码来源 |
 | 1.115 | `OOA_CAP_AC4_DIRECT_LFE` 加 `OOA_AC4_DIRECT_DUAL_LFE` | 在已启用直接声床与 LFE 的选项上追加 `OOA_AC4_DIRECT_DUAL_LFE` | [同一床的 LFE 与 LFE2](formats/ac4.md#直接声床中的双低频)，前两路独立交付 |
 
