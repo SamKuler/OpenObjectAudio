@@ -75,6 +75,7 @@ struct Assembly {
 struct AdmSerialReceiver::Impl {
     AdmSerialReceiverOptions options;
     std::vector<ClockSpan> calibration;
+    std::optional<std::uint64_t> frame_clock_tolerance;
     XmlLimits xml_limits;
     std::uint64_t timeout;
     std::size_t max_bytes;
@@ -145,16 +146,17 @@ struct AdmSerialReceiver::Impl {
         return clock.origin.timestamp + rescale_delta(pcm - clock.origin.pcm_sample, clock.samples, clock.ticks);
     }
 
-    std::optional<std::int64_t> unwrap_time(std::uint64_t raw) const {
+    std::optional<std::int64_t> unwrap_time(std::uint64_t raw, std::optional<Wide> reference = {}) const {
         if (!last && calibration.empty()) return static_cast<std::int64_t>(raw);
-        // A frame can last more than half a counter cycle. Unwrap the
-        // gap from the known PCM end projected into transport ticks.
-        Wide expected = last ? last->timestamp : calibration.front().origin.timestamp;
-        if (pcm_end) expected = media_ticks(*pcm_end);
+        if (!reference) {
+            // A frame can last more than half a cycle. Predict from its end.
+            if (pcm_end) reference = media_ticks(*pcm_end);
+            else reference = last ? last->timestamp : calibration.front().origin.timestamp;
+        }
         const Wide cycle = Wide{1} << options.timestamp_bits;
-        Wide wire_time = expected % cycle;
+        Wide wire_time = *reference % cycle;
         if (wire_time < 0) wire_time += cycle;
-        const Wide time = expected + distance(raw, wire_time.convert_to<std::uint64_t>(), options.timestamp_bits);
+        const Wide time = *reference + distance(raw, wire_time.convert_to<std::uint64_t>(), options.timestamp_bits);
         if (time < std::numeric_limits<std::int64_t>::min() || time > std::numeric_limits<std::int64_t>::max())
             return std::nullopt;
         return static_cast<std::int64_t>(time);
@@ -164,8 +166,6 @@ struct AdmSerialReceiver::Impl {
         AdmSerialDelivery d;
         d.sequence = a.sequence;
         d.count = a.count;
-        const auto timestamp = unwrap_time(a.timestamp);
-        if (!a.mixed && timestamp) d.timestamp = *timestamp;
         // A bad timestamp cannot identify the remaining chunks. Prefer
         // the flow and counter whenever the header is still readable.
         const auto drop = [&](AdmSerialDropReason reason) {
@@ -174,7 +174,10 @@ struct AdmSerialReceiver::Impl {
                     damaged_frame = FrameId{d.flow_id, d.counter};
                 else if (!d.counter) {
                     if (a.mixed) gap_marks_next = true;
-                    else damaged_time = a.timestamp;
+                    else {
+                        d.timestamp = unwrap_time(a.timestamp).value_or(0);
+                        damaged_time = a.timestamp;
+                    }
                 }
             }
             d.kind = AdmSerialDeliveryKind::dropped;
@@ -199,9 +202,31 @@ struct AdmSerialReceiver::Impl {
         if (a.mixed) return drop(AdmSerialDropReason::timestamp);
         const auto start = samples(frame.start, options.sample_rate);
         const auto duration = samples(frame.duration, options.sample_rate);
+        const bool same_flow = last && last->flow == h.flow_id;
+        const bool divided = h.type == AdmSerialFrameType::divided;
+        const bool next_chunk = same_flow && h.counter == last->counter && divided && !last->final;
+        // The frame clock advances through missing documents, even across
+        // several wire wraps and changes of measured rate. All chunks of
+        // one frame keep the wrap chosen for its first accepted chunk.
+        std::optional<Wide> prediction;
+        if (frame_clock_tolerance && same_flow && h.counter > last->counter && start)
+            prediction = media_ticks(last->offset + *start);
+        const auto timestamp = unwrap_time(a.timestamp, next_chunk ? std::optional<Wide>{last->timestamp} : prediction);
+        if (!timestamp) {
+            d.message = "unwrapped media timestamp exceeds the media timeline";
+            return drop(AdmSerialDropReason::invalid);
+        }
+        d.timestamp = *timestamp;
         if (!start || !duration || *duration > std::numeric_limits<std::uint32_t>::max()) {
             d.message = "frame start or duration is not on the sample clock";
             return drop(AdmSerialDropReason::invalid);
+        }
+        d.frame_start = *start;
+        d.frame_samples = static_cast<std::uint32_t>(*duration);
+        if (prediction && abs(*prediction - d.timestamp) > *frame_clock_tolerance) {
+            d.message = "media timestamp differs from predicted " + prediction->str() + " by more than " +
+                        std::to_string(*frame_clock_tolerance) + " ticks";
+            return drop(AdmSerialDropReason::timestamp);
         }
         Wide pcm = d.timestamp;
         if (!calibration.empty()) {
@@ -209,26 +234,24 @@ struct AdmSerialReceiver::Impl {
             pcm = clock.origin.pcm_sample + rescale_delta(pcm - clock.origin.timestamp, clock.ticks, clock.samples);
             // Several samples can share a tick, even across a change
             // of rate. Check the continuous candidate on its own interval.
-            if (last && last->flow == h.flow_id) {
+            if (same_flow) {
                 const Wide aligned = last->offset + *start;
-                if (aligned != pcm && (!pcm_end || aligned >= *pcm_end) && media_ticks(aligned) == d.timestamp)
+                if (aligned != pcm && (!pcm_end || aligned >= *pcm_end) &&
+                    (prediction ? *prediction : media_ticks(aligned)) == d.timestamp)
                     pcm = aligned;
             }
         }
         constexpr auto high = std::numeric_limits<std::int64_t>::max();
-        if (!timestamp || pcm < std::numeric_limits<std::int64_t>::min() || pcm + *duration > high ||
+        if (pcm < std::numeric_limits<std::int64_t>::min() || pcm + *duration > high ||
             (pcm_end && pcm - *pcm_end > high)) {
             d.message = "frame PCM interval exceeds the media timeline";
             return drop(AdmSerialDropReason::invalid);
         }
-        d.frame_start = *start;
-        d.frame_samples = static_cast<std::uint32_t>(*duration);
         d.pcm_start = pcm.convert_to<std::int64_t>();
-        const bool divided = h.type == AdmSerialFrameType::divided;
         const bool final = !divided || *h.chunk == h.chunk_count;
 
-        if (last && last->flow == h.flow_id) {
-            if (h.counter == last->counter && divided && !last->final) {
+        if (same_flow) {
+            if (next_chunk) {
                 if (*h.chunk <= *last->chunk) return drop(AdmSerialDropReason::repeated);
                 if (last->timestamp != d.timestamp) return drop(AdmSerialDropReason::timestamp);
             } else if (h.counter <= last->counter) {
@@ -402,6 +425,12 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_points(
         spans.push_back({a, delta(a.timestamp, b.timestamp), delta(a.pcm_sample, b.pcm_sample)});
     }
     return receiver;
+}
+
+void AdmSerialReceiver::set_frame_clock_tolerance(std::optional<std::uint64_t> max_tick_error) {
+    if (max_tick_error && *max_tick_error > mask(impl_->options.timestamp_bits) / 2)
+        misuse("S-ADM frame clock tolerance must be under half a timestamp cycle");
+    impl_->frame_clock_tolerance = max_tick_error;
 }
 
 std::vector<AdmSerialDelivery> AdmSerialReceiver::receive(const AdmSerialFragment& fragment) {

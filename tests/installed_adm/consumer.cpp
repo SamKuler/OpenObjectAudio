@@ -265,6 +265,18 @@ void check_serial() {
     const auto middle = varying->finish();
     check(middle.size() == 1 && middle[0].pcm_start == 4'320'007 && middle[0].document == xml,
           "incorrect time at 90 seconds of varying media clock");
+    // A 16-bit media timestamp wraps 82 times in the first minute.
+    receive_options.timestamp_bits = 16;
+    auto sparse = ooa::AdmSerialReceiver::create_with_clock_points(receive_options, observations);
+    sparse->set_frame_clock_tolerance(0);
+    const auto minute = serial_frame(4, "00:01:01.00000", "full", afe.c_str());
+    check(sparse->receive({1, 90'000, 0, true, true, xml}).empty() &&
+          sparse->receive({3, 5'489'730, 1, true, true, minute}).empty(), "premature S-ADM recovery");
+    const auto recovered = sparse->finish();
+    check(recovered.size() == 3 && recovered[1].kind == ooa::AdmSerialDeliveryKind::lost &&
+          recovered[2].document == minute && recovered[2].timestamp == 5'489'730 &&
+          recovered[2].pcm_start == 2'880'007 && recovered[2].pcm_skip == 2'879'998,
+          "incorrect S-ADM recovery across media timestamp wraps");
     const auto part = serial->push(parts[0].document);
     check(part.status == ooa::AdmSerialStatus::partial && serial->remaining() == 0 && part.header.chunk == 1u,
           "incorrect divided S-ADM chunk");

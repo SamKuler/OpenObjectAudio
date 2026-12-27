@@ -194,7 +194,7 @@ private:
 // all chunks of a divided frame, carries the media timestamp of the frame's
 // first PCM sample.
 struct AdmSerialFragment {
-    std::uint64_t sequence{};  // Modulo 2^sequence_bits.
+    std::uint64_t sequence{};  // Modulo 2^sequence_bits. Gaps must be under half a cycle.
     std::uint64_t timestamp{}; // Media ticks (PCM samples by default), modulo 2^timestamp_bits.
     std::int64_t arrival{};    // Receive time in samples at sample_rate, non-decreasing.
     bool first{}, last{};
@@ -243,7 +243,7 @@ enum class AdmSerialDeliveryKind {
 enum class AdmSerialLossReason { timeout, reorder_limit, byte_limit, finish };
 enum class AdmSerialDropReason {
     incomplete,      // Lost fragments may belong to it, or it lacks a first or last fragment.
-    timestamp,       // Fragments, or chunks of one frame, disagree on the timestamp.
+    timestamp,       // Fragments or chunks disagree, or a frame exceeds the configured clock tolerance.
     oversized,       // Larger than max_axml_bytes.
     invalid,         // Invalid frame header or unrepresentable time (see message).
     repeated,        // Its frame or chunk was already delivered, or comes before one.
@@ -265,7 +265,7 @@ struct AdmSerialDelivery {
     // Unwrapped media ticks. Without a clock anchor the initial timestamp
     // uses the wire value (signed for 64 bits).
     // Later timestamps use the nearest wrap relative to the previous PCM
-    // end. Sequence and time differences must be under half a cycle.
+    // end by default. See set_frame_clock_tolerance for long gaps.
     std::int64_t timestamp{};
     std::optional<std::string> flow_id;
     std::uint64_t counter{};
@@ -316,6 +316,13 @@ public:
     OOA_CPP_PUBLIC ~AdmSerialReceiver() noexcept;
     AdmSerialReceiver(const AdmSerialReceiver&) = delete;
     AdmSerialReceiver& operator=(const AdmSerialReceiver&) = delete;
+
+    // For recordings whose frame clock continues across gaps, predict the
+    // next timestamp from the frame start and the same flow's last PCM
+    // offset. Accept a wire timestamp within max_tick_error of that prediction
+    // (strictly under half a cycle). nullopt restores the previous-PCM-end
+    // rule. Changes apply at document completion and retain the last anchor.
+    OOA_CPP_PUBLIC void set_frame_clock_tolerance(std::optional<std::uint64_t> max_tick_error);
 
     // Deliveries in transport order, including gaps the arrival time expires.
     [[nodiscard]] OOA_CPP_PUBLIC std::vector<AdmSerialDelivery> receive(const AdmSerialFragment& fragment);
