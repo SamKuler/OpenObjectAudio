@@ -730,6 +730,71 @@ def check_partition(tool):
             raise AssertionError('unexpected ACE partition selection')
 
 
+def check_partition_width(tool):
+    # Table 10-5 gives 16 bins for bands 6..10 at 44.1 kHz, with
+    # log_band_size values 3,4,4,5,5. At 48 kHz all three 16-bin
+    # bands use 4. Model 5 isolates VQ from masking and prediction.
+    offsets = (7.423828125, 7.396484375, 7.880859375, 7.7509765625, 7.640625)
+
+    def encode(band, stereo, log_size):
+        channels = 2 if stereo else 1
+        primary = '10001' + '001' * channels + '01' * channels + '1' * (15 * channels)
+        # All but the last coded band have zero quota. Direct model 5,
+        # shift 0, k=0 in an alphabet of 137 (mono) or 289 (stereo).
+        quota = 12 if stereo else 47
+        fields = '000' + f'{16 - band:04b}' + ('000011' if stereo else '')
+        fields += '11101' + '0' * (8 if stereo else 7) + '1' * band + '0' * quota + '1'
+        # Choose the final uncoded residual to make the exact budget
+        # fit a byte boundary, with no balance reaching earlier bands.
+        pad = (-len(primary + fields) - quota) % 8
+        header = primary[:-1] + '0' * pad + '1' + fields
+        if stereo:
+            # Table 9-95 gives Q=2,4,6. Codes 0,01,011 leave 11,10,9
+            # bits for side only. The 136 shapes at K=2 need up to
+            # 10 bits including signs. Nine bits reduce K to one.
+            return pack(header + '011111100101')
+        # Two coarse bits, then 45 VQ bits. Q=12,16,22. Midpoint
+        # indices 6,8,11 leave 41,41,40 bits. The first rank is zero
+        # (15,15,14 bits), sign negative. Two bits transfer to the
+        # second half, which spends 17 bits on rank zero and sign.
+        midpoint = {3: '1001', 4: '1000', 5: '10100'}[log_size]
+        return pack(header + '10' + midpoint.ljust(19, '0') + '1' + '0' * 25)
+
+    for rate, start, base, logs in ((44100, 6, 48, (3, 4, 4, 5, 5)), (48000, 8, 64, (4, 4, 4))):
+        for stereo in (False, True):
+            units, first, second, widths = [], [], [], []
+            for i, log_size in enumerate(logs):
+                band, line = start + i, base + i * 16
+                units.append(frame(encode(band, stereo, log_size), stereo, rate=rate))
+                level = offsets[band - 6]
+                if stereo:
+                    # Rank 132 selects (13,15), 129 selects (12,15).
+                    # One pulse selects 15. All three have opposite L/R.
+                    a, sign, bits = {3: (13, -1, 11), 4: (12, 1, 12), 5: (0, 0, 8)}[log_size]
+                    gain = 2**level / math.sqrt(2) if sign else 2**level
+                    first.append((line + a, sign * gain))
+                    second.append((line + 15, -gain if sign > 0 else gain))
+                    widths.append(bits)
+                else:
+                    # Index 2/4 raises the level by 1/8. Eight late
+                    # zeros subtract 1/16 from bands below eight.
+                    gain = 2**(level + (1/16 if band < 8 else 1/8)) / math.sqrt(2)
+                    first.append((line, -gain))
+                    second.append((line + 8, gain))
+                    widths.append(37)
+            with tempfile.TemporaryDirectory() as tmp:
+                trace = Path(tmp) / 'width.jsonl'
+                _, pcm = decode(tool, b''.join(units), trace=trace)
+                rows = list(map(json.loads, trace.read_bytes().splitlines()))
+            used = [r['marks'][3] - r['marks'][2] for r in rows]
+            if used != widths or any(r['unallocated'] for r in rows):
+                raise AssertionError((rate, stereo, used, widths))
+            left = list(map(sum, zip(reference(first), reference(second))))
+            compare(pcm[::2] if stereo else pcm, left, 0)
+            if stereo:
+                compare(pcm[1::2], [-v for v in left], 1)
+
+
 def check_empty_partition(tool):
     # Model 5, short windows, no hole filling. The 48-bin band at
     # offset 240 has ten equal positive pulses at local bins 14..23.
@@ -1784,6 +1849,7 @@ if __name__ == '__main__':
     check_refinement(args.tool)
     check_single_side_refinement(args.tool)
     check_partition(args.tool)
+    check_partition_width(args.tool)
     check_empty_partition(args.tool)
     check_masking(args.tool)
     check_envelope(args.tool)
