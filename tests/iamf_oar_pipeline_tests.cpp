@@ -3,7 +3,9 @@
 // rendered by OAR and, when built, by the library's libear renderer. Also
 // element and parameter ID 0, a position step on a 32 kHz parameter clock,
 // and Bezier gains and Cartesian paths across units.
+#include "fixtures/iamf_scalable.hpp"
 #include "fixtures/iamf_stream.hpp"
+#include "ooa/iamf_playback.hpp"
 #include "ooa/oar_renderer.hpp"
 #ifdef OOA_TEST_EAR_RENDERER
 #include "ooa/renderer.hpp"
@@ -514,7 +516,7 @@ void test_rates_render() {
 
 // Two stereo/5.1 elements. A presentation can carry one or both, with
 // different headphone policies even for the same element ID.
-Bytes headphone_layers(unsigned block = frame) {
+Bytes headphone_layers(unsigned block = frame, bool trimmed = false) {
     auto bytes = ia_sequence_header();
     append(bytes, lpcm_codec_config(1, block));
     for (unsigned i : {0u, 1u}) {
@@ -530,7 +532,10 @@ Bytes headphone_layers(unsigned block = frame) {
     append(bytes, mix_presentation_obu(200, 48000, {locked, direct}, 41, {}, {0, 1}));
     append(bytes, mix_presentation_obu(300, 48000, {locked}, 42, {}, {0, 1}));
     append(bytes, mix_presentation_obu(400, 48000, {world}, 43, {}, {0, 1}));
-    for (unsigned u = 0; u < 3; ++u) {
+    const unsigned units = trimmed ? 5 : 3;
+    for (unsigned u = 0; u < units; ++u) {
+        const auto start = trimmed && u == 0 ? block : trimmed && u == 1 ? 17u : 0u;
+        const auto end = trimmed && u + 1 == units ? 23u : 0u;
         append(bytes, obu(temporal_delimiter, {}));
         for (unsigned i : {0u, 1u}) append(bytes, demixing_block(50 + i, 0));
         for (unsigned i : {0u, 1u}) {
@@ -541,13 +546,195 @@ Bytes headphone_layers(unsigned block = frame) {
                     stereo[2 * n + c] = tone(4 * i + c, t) / 4;
                     fronts[2 * n + c] = tone(4 * i + c + 2, t) / 4;
                 }
-            append(bytes, lpcm_frame(4 * i, stereo));
-            append(bytes, lpcm_frame(4 * i + 1, fronts));
-            append(bytes, lpcm_frame(4 * i + 2, zero));
-            append(bytes, lpcm_frame(4 * i + 3, zero));
+            append(bytes, lpcm_frame(4 * i, stereo, end, start));
+            append(bytes, lpcm_frame(4 * i + 1, fronts, end, start));
+            append(bytes, lpcm_frame(4 * i + 2, zero, end, start));
+            append(bytes, lpcm_frame(4 * i + 3, zero, end, start));
         }
     }
     return bytes;
+}
+
+// Decode the complete stream with the destination selected from the start.
+// The reference bypasses the playback cursor, including its seek and trim code.
+using PlaybackPlanes = std::vector<std::vector<float>>;
+PlaybackPlanes continuous(const Bytes& bytes, OarTarget target, unsigned system, unsigned id = 100) {
+    IamfReader reader({.mix_presentation_id = id, .playback_sound_system = system},
+                      target == OarTarget::binaural ? IamfPlayback::headphones : IamfPlayback::speakers);
+    CHECK(reader.push(bytes) == IamfStatus::ok && reader.finish() == IamfStatus::ok);
+    OarDiagnostic d;
+    auto renderer = OarRenderer::create({target, 48000, frame}, reader.elements(), d);
+    CHECK(renderer && !renderer->delay_samples());
+    std::vector<IamfFrame> frames;
+    while (auto f = reader.pop()) frames.push_back(std::move(*f));
+    auto result = render_all(*renderer, frames);
+    PlaybackPlanes tail;
+    CHECK(renderer->drain(tail) == OarStatus::ok);
+    for (std::size_t c = 0; c < result.size(); ++c)
+        result[c].insert(result[c].end(), tail[c].begin(), tail[c].end());
+    return result;
+}
+
+void read_matching(IamfPlaybackCursor& cursor, const PlaybackPlanes& expected, unsigned count, unsigned skip = 0) {
+    CHECK(cursor.info().sample_rate == 48000 && !cursor.info().delay_samples);
+    CHECK(cursor.info().channels.size() == expected.size());
+    while (count) {
+        PlaybackPlanes actual;
+        const auto at = cursor.position();
+        CHECK(cursor.read(count, actual).status == IamfPlaybackStatus::ok);
+        CHECK(actual.size() == expected.size() && !actual.front().empty());
+        const auto size = actual.front().size();
+        CHECK(size <= count && cursor.position() == at + size);
+        for (std::size_t c = 0; c < expected.size(); ++c) {
+            CHECK(actual[c].size() == size && at + skip + size <= expected[c].size());
+            CHECK(std::equal(actual[c].begin(), actual[c].end(), expected[c].begin() + skip + at));
+        }
+        count -= static_cast<unsigned>(size);
+    }
+}
+
+std::unique_ptr<IamfPlaybackCursor> playback(const Bytes& bytes, IamfPlaybackSelection selection) {
+    auto read = [&](std::uint64_t offset, std::span<std::uint8_t> out) {
+        CHECK(offset + out.size() <= bytes.size());
+        std::copy_n(bytes.begin() + offset, out.size(), out.begin());
+        return true;
+    };
+    IamfPlaybackResult result;
+    return IamfPlaybackCursor::open(bytes.size(), read, selection, result);
+}
+
+void test_playback_layer_changes() {
+    using enum OarTarget;
+    using Status = IamfPlaybackStatus;
+    const auto source = iamf_scalable::chain({.stereo_gain_q78 = 3 * 256, .top_gain_q78 = 2 * 256,
+        .recon_gains = {{255, 255, 255, 255}, {128, 200, 64, 255}, {0, 255, 128, 30},
+                        {255, 100, 200, 90}, {60, 60, 60, 60}, {255, 255, 255, 255}}});
+    const auto& bytes = source.bytes;
+    const auto base = continuous(bytes, stereo, 0);
+    const auto second = continuous(bytes, surround_3_1_2, 11);
+    const auto third = continuous(bytes, surround_5_1_2, 2);
+    const auto highest = continuous(bytes, surround_7_1_4, 9);
+    const auto seven = continuous(bytes, surround_7_1, 8);
+    for (std::size_t u = 0; u < source.units.size(); ++u)
+        for (unsigned n = 0; n < frame; ++n) {
+            CHECK(base[0][u * frame + n] == source.units[u].l2[n]);
+            CHECK(base[1][u * frame + n] == source.units[u].r2[n]);
+        }
+
+    bool refuse_late_reads = false;
+    auto read = [&](std::uint64_t offset, std::span<std::uint8_t> out) {
+        if (refuse_late_reads && offset) return false;
+        CHECK(offset + out.size() <= bytes.size());
+        std::copy_n(bytes.begin() + offset, out.size(), out.begin());
+        return true;
+    };
+    IamfPlaybackResult result;
+    auto player = IamfPlaybackCursor::open(bytes.size(), read, {stereo}, result);
+    CHECK(player && result.status == Status::ok);
+    CHECK(player->info().mix_presentation_id == 100 && player->info().elements.at(0).loudspeaker_layout == 1);
+    read_matching(*player, base, 113);
+    CHECK(player->select({surround_3_1_2}).status == Status::ok);
+    CHECK(player->position() == 113 && player->info().elements.at(0).loudspeaker_layout == 8);
+    read_matching(*player, second, frame - 113);
+    CHECK(player->select({surround_5_1_2}).status == Status::ok);
+    CHECK(player->position() == frame && player->info().elements.at(0).loudspeaker_layout == 3);
+    read_matching(*player, third, frame);
+    CHECK(player->select({surround_7_1_4}).status == Status::ok);
+    CHECK(player->position() == 2 * frame && player->info().elements.at(0).loudspeaker_layout == 7);
+    read_matching(*player, highest, 2 * frame + 9);
+
+    // The active decoder has reached a later input page. The 7.1 target
+    // keeps its 7.1.4 layer. A stereo switch must replay the missing page.
+    refuse_late_reads = true;
+    CHECK(player->select({surround_7_1}).status == Status::ok);
+    CHECK(player->info().elements.at(0).loudspeaker_layout == 7 && player->info().channels.size() == 8);
+    read_matching(*player, seven, 15);
+    CHECK(player->select({stereo}).status == Status::read_error);
+    CHECK(player->position() == 4 * frame + 24 && player->info().target == surround_7_1);
+    read_matching(*player, seven, frame);
+    refuse_late_reads = false;
+    CHECK(player->select({stereo}).status == Status::ok);
+    read_matching(*player, base, frame - 24);
+
+    PlaybackPlanes out;
+    CHECK(player->read(1, out).status == Status::end_of_stream && out.empty());
+    CHECK(player->drain(out).status == Status::end_of_stream && out.empty());
+    CHECK(player->seek(2 * frame + 4, IamfPlaybackSelection{surround_7_1_4}).status == Status::ok);
+    read_matching(*player, highest, 21);
+    CHECK(player->seek(2 * frame + 3).status == Status::ok);
+    read_matching(*player, highest, 2 * frame);
+}
+
+// Mixed headphone modes, presentation-specific substreams and a whole
+// pre-skip frame. A padded last frame already contains part of the tail.
+void test_playback_presentations() {
+    using enum OarTarget;
+    using Status = IamfPlaybackStatus;
+    const auto bytes = headphone_layers(frame, true);
+    constexpr auto skip = frame + 17, valid = 5 * frame - skip - 23;
+    const auto direct = continuous(bytes, binaural, 0, 100), mixed = continuous(bytes, binaural, 0, 200);
+    const auto world = continuous(bytes, binaural, 0, 400), speakers = continuous(bytes, surround_5_1, 1, 300);
+    auto player = playback(bytes, {binaural});
+    CHECK(player && player->info().elements[0].channels == 2 && !player->info().tail_samples);
+    read_matching(*player, direct, 500, skip);
+    CHECK(player->select({binaural, 200}).status == Status::ok);
+    CHECK(player->position() == 500 && player->info().mix_presentation_id == 200);
+    CHECK(player->info().elements.size() == 2 && player->info().elements[0].channels == 2 &&
+          player->info().elements[1].channels == 6);
+    read_matching(*player, mixed, 143, skip);
+    CHECK(player->select({surround_5_1, 300}).status == Status::ok);
+    CHECK(player->position() == 643 && player->info().elements[0].id == 11);
+    read_matching(*player, speakers, 301, skip);
+    CHECK(player->seek(123, IamfPlaybackSelection{binaural, 400}).status == Status::ok);
+    CHECK(player->position() == 123 && player->info().elements[0].channels == 6);
+    read_matching(*player, world, 1011, skip);
+    CHECK(player->select({binaural, 200}).status == Status::ok);
+    CHECK(player->seek(valid + 1).status == Status::not_found);
+    CHECK(player->select({stereo, 999}).status == Status::not_found);
+    CHECK(player->position() == 1134 && player->info().mix_presentation_id == 200);
+    PlaybackPlanes tail;
+    CHECK(player->drain(tail).status == Status::invalid_state);
+    read_matching(*player, mixed, valid - 1134, skip);
+    CHECK(player->read(1, tail).status == Status::end_of_stream);
+    CHECK(player->drain(tail).status == Status::ok && player->position() == valid);
+    CHECK(player->info().tail_samples == 8191 && tail.size() == 2);
+    for (unsigned c : {0u, 1u}) {
+        CHECK(tail[c].size() == 8191 && std::any_of(tail[c].begin(), tail[c].end(), [](float x) { return x != 0; }));
+        CHECK(std::equal(tail[c].begin(), tail[c].end(), mixed[c].begin() + skip + valid));
+    }
+    CHECK(player->drain(tail).status == Status::end_of_stream && tail.empty());
+    CHECK(player->seek(0).status == Status::ok);
+    read_matching(*player, mixed, valid, skip);
+}
+
+// Position interpolation at an intra-frame switch needs the panning gains
+// at the end of the preceding block, including on the very first sample.
+void test_playback_speaker_history() {
+    using enum OarTarget;
+    using Status = IamfPlaybackStatus;
+    const auto bytes = stream({110, -30, -110, 30});
+    const auto reference = continuous(bytes, surround_5_1, 1);
+    auto player = playback(bytes, {stereo});
+    CHECK(player && player->seek(2 * frame + 37).status == Status::ok);
+    CHECK(player->select({surround_5_1}).status == Status::ok);
+    CHECK(player->seek(2 * frame).status == Status::ok);
+    read_matching(*player, reference, 2 * frame);
+}
+
+// The last unit still has presentation 100's audio. Presentation 300 needs
+// another substream. A switch on that exact boundary must fail before commit.
+void test_playback_incomplete_destination() {
+    using enum OarTarget;
+    using Status = IamfPlaybackStatus;
+    auto bytes = headphone_layers();
+    bytes.resize(bytes.size() - lpcm_frame(7, std::vector<std::int16_t>(frame)).size());
+    const auto reference = continuous(bytes, stereo, 0);
+    auto player = playback(bytes, {stereo});
+    CHECK(player);
+    read_matching(*player, reference, 2 * frame);
+    CHECK(player->select({surround_5_1, 300}).status == Status::decode_error);
+    CHECK(player->info().mix_presentation_id == 100 && player->position() == 2 * frame);
+    read_matching(*player, reference, frame);
 }
 
 void test_headphone_layer_selection() {
@@ -1317,6 +1504,10 @@ void test_named_beds_route_with_gains() {
 
 int main() {
     try {
+        test_playback_layer_changes();
+        test_playback_presentations();
+        test_playback_speaker_history();
+        test_playback_incomplete_destination();
         test_headphone_layer_selection();
         test_binaural_passthrough();
         test_stream_to_loudspeakers_and_ears();

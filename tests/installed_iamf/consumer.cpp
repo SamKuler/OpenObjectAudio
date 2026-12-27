@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Installed-SDK consumer: an authored IAMF stream decoded by the installed
 // IamfReader and rendered by the installed OarRenderer to 5.1 and to two ears.
+#include "fixtures/iamf_scalable.hpp"
 #include "fixtures/iamf_stream.hpp"
 
+#include <ooa/iamf_playback.hpp>
 #include <ooa/oar_renderer.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <utility>
 #include <iostream>
 #include <stdexcept>
 
@@ -34,10 +38,48 @@ Bytes stream() {
     return out;
 }
 
+// The lower layers cancel opposite side and rear signals. Only decoding
+// the enhancement layer recovers them on the 7.1.4 output.
+void scalable_playback() {
+    namespace sc = iamf_scalable;
+    using enum ooa::OarTarget;
+    using Status = ooa::IamfPlaybackStatus;
+    auto input = sc::selection_stream(sc::SelectionSignal::side_rear);
+    const auto bytes = input.bytes.size();
+    ooa::IamfPlaybackResult result;
+    auto player = ooa::IamfPlaybackCursor::open(bytes, [source = std::move(input.bytes)](
+        std::uint64_t offset, std::span<std::uint8_t> data) {
+        if (offset > source.size() || data.size() > source.size() - offset) return false;
+        std::copy_n(source.begin() + offset, data.size(), data.begin());
+        return true;
+    }, {stereo}, result);
+    check(player && result.status == Status::ok, "open scalable playback");
+    std::vector<std::vector<float>> out;
+    check(player->read(173, out).status == Status::ok && out.size() == 2, "read stereo layer");
+    for (const auto& plane : out)
+        check(plane.size() == 173 && std::all_of(plane.begin(), plane.end(), [](float v) { return v == 0; }),
+              "stereo cancellation");
+    check(player->select({surround_7_1_4}).status == Status::ok && player->position() == 173, "select 7.1.4");
+    check(player->info().elements.at(0).channels == 12 && !player->info().delay_samples, "enhancement layer");
+    check(player->read(frame, out).status == Status::ok && out.size() == 12, "read 7.1.4");
+    for (unsigned c = 0; c < 12; ++c) {
+        check(out[c].size() == frame - 173, "partial frame");
+        for (unsigned n = 173; n < frame; ++n)
+            check(std::abs(out[c][n - 173] - input.source[0][c][n]) < 1e-6, "recovered channel");
+    }
+    check(player->seek(frame + 7, ooa::IamfPlaybackSelection{binaural}).status == Status::ok, "seek to headphones");
+    check(player->info().elements.at(0).channels == 2 && !player->info().tail_samples, "headphone stereo layer");
+    check(player->read(frame, out).status == Status::ok && player->position() == 2 * frame, "read headphones");
+    check(player->read(frame, out).status == Status::ok && player->read(1, out).status == Status::end_of_stream,
+          "read to end");
+    check(player->drain(out).status == Status::end_of_stream && out.empty(), "direct signal has no tail");
+}
+
 } // namespace
 
 int main() {
     try {
+        scalable_playback();
         ooa::IamfReader reader;
         const auto bytes = stream();
         check(reader.push(bytes) == ooa::IamfStatus::ok, "push");

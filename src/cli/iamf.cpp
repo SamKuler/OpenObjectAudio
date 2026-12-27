@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "iamf.hpp"
 #include "../iamf/obu.hpp"
+#include "../iamf/playback_target.hpp"
 #include "../container/pcm_edits.hpp"
 #include "../container/sample_time.hpp"
 #include <ooa/iamf_mp4.hpp>
@@ -21,21 +22,15 @@ using json::value;
 using namespace ooa;
 
 namespace {
-// IAMF section 3.7.6. Select the scalable input layer for the actual
-// playback system. Headphones use each element's rendering mode.
-struct Target {
-    OarTarget output;
-    std::optional<std::uint32_t> sound_system;
-};
-const std::map<std::string, Target> targets{
-    {"1.0", {OarTarget::mono, 12}}, {"2.0", {OarTarget::stereo, 0}},
-    {"3.1.2", {OarTarget::surround_3_1_2, 11}}, {"5.1", {OarTarget::surround_5_1, 1}},
-    {"5.1.2", {OarTarget::surround_5_1_2, 2}}, {"5.1.4", {OarTarget::surround_5_1_4, 3}},
-    {"7.1", {OarTarget::surround_7_1, 8}}, {"7.1.2", {OarTarget::surround_7_1_2, 10}},
-    {"7.1.4", {OarTarget::surround_7_1_4, 9}}, {"7.1.5.4", {OarTarget::surround_7_1_5_4, 14}},
-    {"9.1.6", {OarTarget::surround_9_1_6, 13}}, {"10.2.9.3", {OarTarget::surround_10_2_9_3, 7}},
-    {"system-e", {OarTarget::system_e, 4}}, {"system-f", {OarTarget::system_f, 5}},
-    {"system-g", {OarTarget::system_g, 6}}, {"binaural", {OarTarget::binaural, std::nullopt}}};
+const std::map<std::string, OarTarget> targets{
+    {"1.0", OarTarget::mono},             {"2.0", OarTarget::stereo},
+    {"3.1.2", OarTarget::surround_3_1_2}, {"5.1", OarTarget::surround_5_1},
+    {"5.1.2", OarTarget::surround_5_1_2}, {"5.1.4", OarTarget::surround_5_1_4},
+    {"7.1", OarTarget::surround_7_1},     {"7.1.2", OarTarget::surround_7_1_2},
+    {"7.1.4", OarTarget::surround_7_1_4}, {"7.1.5.4", OarTarget::surround_7_1_5_4},
+    {"9.1.6", OarTarget::surround_9_1_6}, {"10.2.9.3", OarTarget::surround_10_2_9_3},
+    {"system-e", OarTarget::system_e},    {"system-f", OarTarget::system_f},
+    {"system-g", OarTarget::system_g},    {"binaural", OarTarget::binaural}};
 constexpr std::size_t chunk_bytes = 1 << 20;
 
 const char *name(IamfElementType type) {
@@ -625,7 +620,7 @@ class Render {
   private:
     void create(const IamfFrame &f, const std::vector<IamfElementInfo> &elements) {
         OarDiagnostic d;
-        renderer_ = OarRenderer::create({targets.at(request_.target).output, f.info.sample_rate, f.info.sample_count, 0},
+        renderer_ = OarRenderer::create({targets.at(request_.target), f.info.sample_rate, f.info.sample_count, 0},
                                         elements, d, request_.binaural_filters);
         if (!renderer_) {
             emit(std::cerr, {{"type", "diagnostic"}, {"operation", "renderer_create"}, {"format", "iamf"},
@@ -1053,9 +1048,10 @@ void iamf_consume(const IamfRequest &request) {
             emit_catalogue(*report, next);
         }
         const auto *target = inspect ? nullptr : &targets.at(request.target);
+        const auto system = target ? iamf_detail::sound_system(*target) : std::nullopt;
         reader.emplace(IamfReaderConfig{.mix_presentation_id = id, .epoch = 1, .start_sample = next_sample,
-                                        .playback_sound_system = target ? target->sound_system : std::nullopt},
-                       target && target->output == OarTarget::binaural ? IamfPlayback::headphones : IamfPlayback::speakers);
+                                        .playback_sound_system = system},
+                       target && *target == OarTarget::binaural ? IamfPlayback::headphones : IamfPlayback::speakers);
         configured = false;
         for (;;) {
             const auto chunk = source.read();

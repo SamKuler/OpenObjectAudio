@@ -264,7 +264,7 @@ if(TARGET ooa_renderer)
 endif()
 
 if(BUILD_TESTING)
-    add_executable(ooa_iamf_oar_pipeline_tests tests/iamf_oar_pipeline_tests.cpp)
+    add_executable(ooa_iamf_oar_pipeline_tests tests/iamf_oar_pipeline_tests.cpp src/iamf/playback.cpp)
     target_link_libraries(ooa_iamf_oar_pipeline_tests PRIVATE ooa_iamf_adapter ooa_oar_renderer)
     if(TARGET ooa_renderer)
         # The same scenes through the library's libear renderer, for comparison.
