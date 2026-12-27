@@ -214,29 +214,38 @@ struct Hull {
         double fx, fy, rx, ry;
         double front_slope, side_slope, back_slope, rim_slope, diagonal_slope;
 
-        OOA_PSR_INLINE constexpr unsigned key(Vector p) const noexcept {
+        // These four boundary bits also select the equatorial arc at z=0.
+        static constexpr int side_bit = 0, front_bit = 3, back_bit = 4, left_bit = 6;
+
+        template<class T = double>
+        OOA_PSR_INLINE constexpr auto key(Ray<T> p) const noexcept {
             const auto [x, y, z] = p;
-            const double side = y < 0 ? -y : y;
-            const double span = side - fy * z;
-            const double aft = rx * z - x;
-            const double back = back_slope * aft;
+            const T side = y < 0 ? -y : y;
+            const T span = side - T(fy) * z;
+            const T aft = T(rx) * z - x;
+            const T back = T(back_slope) * aft;
             // Fold left/right to identify the supporting face. Use
             // signed y for both diagonals of the rear or polar quad.
-            const double split = aft > 0 ? back - ry * z : diagonal_slope * (x - fx * z) + fy * z;
+            const T split = aft > 0 ? back - T(ry) * z : T(diagonal_slope) * (x - T(fx) * z) + T(fy) * z;
             // A height speaker on the same azimuth as its base speaker
             // gives a radial edge. The front projection can differ by one
             // rounding step. The selected face still needs an interior hit.
             const double offset = fx - front_slope * fy;
             // Include the radial line so its intersection with the rear
             // boundary at the pole retains the overhead face.
-            const bool past_front = -epsilon < offset && offset < epsilon
-                                      ? x <= front_slope * side : x < fx * z + front_slope * span;
-            const double rear_edge = ry == -back_slope * rx ? -back_slope * x : ry * z + back;
-            const double side_edge = side_slope == 0. ? fx * z : fx * z + side_slope * std::max(span, 0.);
-            return (x > side_edge) | ((aft > 0) << 1) |
-                   ((span > 0) << 2) | (past_front << 3) |
-                   ((side > rear_edge) << 4) | ((span > rim_slope * (x - fx * z)) << 5) |
-                   ((y > 0) << 6) | ((y > -split) << 7) | ((y < split) << 8);
+            const auto past_front = -epsilon < offset && offset < epsilon
+                                      ? x <= T(front_slope) * side : x < T(fx) * z + T(front_slope) * span;
+            const T rear_edge = ry == -back_slope * rx ? -T(back_slope) * x : T(ry) * z + back;
+            const T side_edge = side_slope == 0. ? T(fx) * z : T(fx) * z + T(side_slope) * (span < 0 ? T{} : span);
+            // Each true vector comparison sets every bit in its lane.
+            const auto bit = [](auto test, int shift) {
+                if constexpr (std::is_same_v<T, double>) return static_cast<unsigned>(test) << shift;
+                else return test & (1 << shift);
+            };
+            return bit(x > side_edge, side_bit) | bit(aft > 0, 1) | bit(span > 0, 2) |
+                   bit(past_front, front_bit) | bit(side > rear_edge, back_bit) |
+                   bit(span > T(rim_slope) * (x - T(fx) * z), 5) | bit(y > 0, left_bit) |
+                   bit(y > -split, 7) | bit(y < split, 8);
         }
     } regions{};
     std::array<RayHint, 1 << 9> seeds{};

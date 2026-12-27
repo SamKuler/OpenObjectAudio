@@ -102,6 +102,42 @@ inline RayHint seed_ray(std::optional<PsrLayout> layout, Ray<T> p) noexcept {
 }
 #endif
 
+#ifdef OOA_PSR_QUAD
+// Clamping negative elevations to the equator lets all four rays use the
+// same projections. On the lower hemisphere count the crossed spokes at
+// 30, 90 and 135 degrees, then reflect the right-hand arcs.
+inline constexpr auto cap_hints74 = [] {
+    std::array<RayHint, 2 * upper74.seeds.size()> hints{};
+    std::ranges::copy(upper74.seeds, hints.begin());
+    for (unsigned i = 0; i < upper74.seeds.size(); ++i) {
+        const auto test = [i](int bit) { return (i & (1u << bit)) != 0; };
+        constexpr auto& g = upper74.regions;
+        unsigned arc = 3 + test(g.front_bit) + !test(g.side_bit) + !test(g.back_bit);
+        if (!test(g.left_bit) && arc != 6) arc = 5 - arc;
+        hints[upper74.seeds.size() + i] = {static_cast<std::uint8_t>(arc), 0};
+    }
+    return hints;
+}();
+
+// Only the initial guesses use single precision. The strict face and arc
+// tests, ordered fallback and integration consume the original double rays.
+[[gnu::noinline]] inline void seed_column74(const auto* slots, unsigned count, RayHint* hints) noexcept {
+    using Batch = float __attribute__((ext_vector_type(4)));
+    constexpr int lower = upper74.seeds.size();
+    for (unsigned i = 0; i < count; i += 4) {
+        Ray<Batch> p;
+        for (unsigned j = 0; j < 4; ++j) {
+            const auto& ray = slots[i + j].ray;
+            p.x[j] = static_cast<float>(ray.x);
+            p.y[j] = static_cast<float>(ray.y);
+            p.z[j] = static_cast<float>(ray.z);
+        }
+        const auto key = upper74.regions.key(Ray<Batch>{p.x, p.y, positive(p.z)}) | ((p.z <= 0) & lower);
+        for (unsigned j = 0; j < 4; ++j) hints[i + j] = cap_hints74[key[j]];
+    }
+}
+#endif
+
 // Crossing the equator only reverses the polar orientation.
 struct GridStart {
     RayHint* hints{};
@@ -240,9 +276,16 @@ struct CapGrid {
 #ifdef OOA_PSR_PAIRED
             if constexpr (adjacent) {
                 if (cursor) {
-                    if (restart)
-                        std::transform(rays.begin(), rays.begin() + count * n, cursor,
-                                       [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
+                    if (restart) {
+#ifdef OOA_PSR_QUAD
+                        if (layout == PsrLayout::surround_7_1_4) {
+                            static_assert(n % 4 == 0);
+                            seed_column74(rays.data(), count * n, cursor);
+                        } else
+#endif
+                            std::transform(rays.begin(), rays.begin() + count * n, cursor,
+                                           [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
+                    }
                     // Only the final ring can be partial. Compare the rounded
                     // per-ray weights to retain pairing across equal seams.
                     const Pair shares = broadcast<Pair>(weight * fraction) *

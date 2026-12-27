@@ -420,6 +420,31 @@ void paired_folds(const auto& equator, const auto& hull, const auto& folds) {
 }
 
 #ifdef OOA_PSR_QUAD
+void cap_candidate_boundaries() {
+    using namespace ooa::detail::psr;
+    constexpr auto layout = PsrLayout::surround_7_1_4;
+    // Each pair rounds to one float direction but straddles the 30-degree
+    // radial boundary in double precision, above and below the equator.
+    constexpr double d = 1e-8;
+    struct Slot { Vector ray; };
+    const std::array slots{Slot{{left.x, left.y - d, .2}}, Slot{{left.x, left.y + d, .2}},
+                           Slot{{left.x, left.y - d, -.2}}, Slot{{left.x, left.y + d, -.2}}};
+    std::array<RayHint, 4> hints;
+    seed_column74(slots.data(), slots.size(), hints.data());
+    Accumulator actual, ordered;
+    AdjacentRays<layout> visit{actual};
+    if (visit.try_pair(slots[2].ray, slots[3].ray, .25, hints.data() + 2))
+        throw std::runtime_error("paired rays across a virtual arc boundary");
+    for (unsigned i = 0; i < slots.size(); ++i) {
+        RayHint reference{UINT8_MAX, UINT8_MAX};
+        ordered.add(layout, slots[i].ray, .25, &reference);
+        visit(slots[i].ray, .25, &hints[i]);
+        if (actual.power != ordered.power || actual.total != ordered.total ||
+            hints[i].first != reference.first || hints[i].second != reference.second)
+            throw std::runtime_error("cap candidate changed the face or power at a radial edge");
+    }
+}
+
 template<PsrLayout layout>
 void adjacent_faces() {
     using namespace ooa::detail::psr;
@@ -711,6 +736,7 @@ int main() {
         paired_folds<PsrLayout::surround_7_1>(equator7, virtual7, folds7);
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
 #ifdef OOA_PSR_QUAD
+        cap_candidate_boundaries();
         adjacent_faces<PsrLayout::surround_7_1>();
         adjacent_faces<PsrLayout::surround_7_1_4>();
 #endif
