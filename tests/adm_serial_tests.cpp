@@ -2309,6 +2309,114 @@ void receiver_frame_clock_tolerance() {
     CHECK(final.document == parts[1] && final.pcm_start == 143'999 && final.pcm_skip == 143'039);
 }
 
+void receiver_frame_clock_anchor() {
+    // A slate at S-ADM 10:00:00 marks recording sample 8. The 90 kHz
+    // clock was measured one sample earlier and changes from -50 ppm
+    // to +50 ppm at hour six. The first metadata arrives at hour nine.
+    constexpr unsigned hz = 192'000, count = hz / 50;
+    constexpr auto hour = 3600LL * hz;
+    constexpr auto begin = 9 * hour + 8;
+    const AdmSerialClockPoint points[]{{0, 7}, {1'943'902'800, 6 * hour + 7}, {3'888'000'000, 12 * hour + 7}};
+    // 2,915,951,400 + 0.469 ticks for the first frame, then 1,800.09
+    // per 20 ms. Converting the first rounded tick back loses one sample.
+    constexpr std::uint64_t first = 2'915'951'400;
+    const auto doc = [](unsigned k) { return edit(local(full(k)), time(10, k), time(19, k)); };
+    auto r = AdmSerialReceiver::create_with_clock_points({.sample_rate = hz, .timestamp_bits = 16}, points);
+    r->set_frame_clock_anchor(10 * hour, 8, 0);
+    REJECTS(AdmErrorKind::invalid_argument, AdmStage::reader,
+            [&] { r->set_frame_clock_anchor(0, 0, 32'768); });
+    CHECK(r->receive({65534, first + 1, 0, true, true, doc(0)}).empty());
+    const auto opening = doc(0);
+    const std::string_view bytes(opening);
+    CHECK(r->receive({0, first, 1, false, true, bytes.substr(80)}).empty());
+    CHECK(r->receive({65535, first, 1, true, false, bytes.substr(0, 80)}).empty());
+    CHECK(r->receive({1, first + 1801, 2, true, true, doc(1)}).empty());
+    CHECK(r->receive({3, first + 5401, 3, true, true, doc(3)}).empty());
+    const auto events = r->finish();
+    CHECK(events.size() == 5 && events[0].drop == AdmSerialDropReason::timestamp);
+    CHECK(events[1].sequence == 65535 && events[1].count == 2 && events[1].timestamp == first);
+    CHECK(events[3].kind == AdmSerialDeliveryKind::lost && events[3].sequence == 2 && events[3].count == 1);
+
+    // A pulse at the start of every frame distinguishes the adjacent
+    // samples sharing a tick. The two objects use opposite physical tracks.
+    std::vector<float> audio(2 * 4 * count);
+    for (unsigned i = 0; i < 4 * count; ++i) {
+        audio[2 * i] = static_cast<float>(i + 1) / 16384;
+        audio[2 * i + 1] = i % count ? 0.f : -1.f;
+    }
+    auto serial = AdmSerialReader::create({.sample_rate = hz, .channels = 2});
+    for (const unsigned k : {0, 1, 3}) {
+        const auto& d = events[k + 1];
+        CHECK(d.document == doc(k) && d.pcm_start == begin + k * count && d.pcm_count == count && !d.realigned);
+        CHECK(!k ? !d.pcm_skip : d.pcm_skip == (k == 3 ? count : 0));
+        const auto h = serial->push(d.document);
+        CHECK(h.status == (k == 3 ? AdmSerialStatus::resynchronised : AdmSerialStatus::presented));
+        const auto scene = serial->read(audio.data() + 2 * (d.pcm_start - begin), d.pcm_count);
+        CHECK(scene && scene->data().info.start_sample == 9 * hour + k * count &&
+              scene->data().info.sample_count == count);
+        const auto* pulse = scene->plane(serial->metadata()->elements.at(0).signal);
+        const auto* ramp = scene->plane(serial->metadata()->elements.at(1).signal);
+        CHECK(pulse && ramp);
+        for (unsigned i = 0; i < count; ++i) {
+            CHECK(pulse->samples[i] == (i ? 0.f : -1.f));
+            CHECK(ramp->samples[i] == audio[2 * (k * count + i)]);
+        }
+    }
+}
+
+void receiver_anchor_overlap() {
+    // A new flow starts one sample before the previous interval ends.
+    // Samples 3839, 3840 and 3841 all map to the tick at wire wrap.
+    constexpr auto origin = 36'000LL * 192'000;
+    const auto other = [](unsigned k) { return edit(full(k), "0f3c2a7e", "1f3c2a7e"); };
+    for (const auto tolerance : {0u, 1u}) {
+        auto r = AdmSerialReceiver::create_with_clock(
+            {.sample_rate = 192'000, .timestamp_bits = 16}, {90'000, 65'536 - 1800, 0});
+        CHECK(r->receive({0, 65'536 - 1800, 0, true, true, frame(full(0))}).empty());
+        CHECK(r->finish().at(0).pcm_count == 3840);
+        r->set_frame_clock_anchor(origin, 3839, tolerance);
+        const auto rejected = r->receive({1, 0, 1, true, true, other(0)}).at(0);
+        CHECK(rejected.drop == AdmSerialDropReason::overlap && rejected.pcm_start == 3839);
+        // The rejected document advances neither the recorded end nor
+        // the pending offset. Tick 1800 alone would yield sample 7680.
+        const auto next = r->receive({2, 1800, 2, true, true, other(1)}).at(0);
+        CHECK(next.document == other(1) && next.pcm_start == 7679 && next.pcm_skip == 3839);
+    }
+}
+
+void receiver_reanchor_divided() {
+    // The recording changes programme during a gap. The new cue is
+    // available before the final chunk of the old programme is released.
+    auto r = AdmSerialReceiver::create({.sample_rate = rate, .timestamp_bits = 16});
+    const auto parts = divided(full(0), {1}, 2);
+    constexpr auto origin = 36'000LL * rate;
+    constexpr auto first = 5 * 65536 + 22;
+    r->set_frame_clock_anchor(origin, first - 1, 1);
+    CHECK(r->receive({0, 22, 0, true, true, parts[0]}).empty());
+    CHECK(r->finish().at(0).pcm_start == first);
+    constexpr auto second = 14 * 65536 + 11;
+    r->set_frame_clock_anchor(origin, second, 0);
+    const auto tail = r->receive({1, 22, 1, true, true, parts[1]}).at(0);
+    CHECK(tail.pcm_start == first && tail.pcm_count == frame_samples && !tail.realigned);
+    const auto other = edit(full(0), "0f3c2a7e", "1f3c2a7e");
+    const auto next = r->receive({2, 11, 2, true, true, other}).at(0);
+    CHECK(next.document == other && next.timestamp == second && next.realigned);
+    CHECK(next.pcm_skip == second - first - frame_samples);
+    // A fresh cue moves this flow forward by one wrap. Successive
+    // one-sample shifts follow the actual delivery, not the old cue.
+    r->set_frame_clock_anchor(origin, second + 65536, 1);
+    for (unsigned k : {1, 2}) {
+        const auto text = edit(full(k), "0f3c2a7e", "1f3c2a7e");
+        const auto moved = r->receive({2 + k, 11 + k * (frame_samples + 1), 2 + k, true, true, text}).at(0);
+        CHECK(moved.document == text && moved.pcm_skip == (k == 1 ? 65537 : 1) && moved.realigned);
+    }
+    r->set_frame_clock_anchor(origin, 0, 0);
+    r->set_frame_clock_tolerance(std::nullopt);
+    r->set_frame_clock_tolerance(0);
+    const auto plain = r->receive({5, 13 + 3 * frame_samples, 5, true, true, frame(full(3))}).at(0);
+    CHECK(plain.pcm_start == second + 65536 + 3 * frame_samples + 2 && plain.pcm_skip == 0);
+}
+
 void receiver_long_gap() {
     // Keep just the first 20 ms and three frames nine hours later. Resume
     // with both chunks of a local snapshot on the same programme clock.
@@ -2440,9 +2548,15 @@ void receiver_media_boundaries() {
     CHECK(continuous.size() == 2 && continuous[0].timestamp == -1 && continuous[0].pcm_start == 0);
     CHECK(continuous[1].pcm_start == frame_samples && continuous[1].pcm_skip == 0 && !continuous[1].realigned);
 
+    // The difference of two valid host readings can extend below INT64_MIN.
+    constexpr auto low = std::numeric_limits<std::int64_t>::min();
+    auto anchored = AdmSerialReceiver::create({.sample_rate = rate, .timestamp_bits = 16});
+    anchored->set_frame_clock_anchor(36'000LL * rate, low, 0);
+    CHECK(anchored->receive({1, 0, 0, true, true, first}).empty());
+    CHECK(anchored->finish().at(0).pcm_start == low);
+
     // A slower media clock permits a gap larger than int64_t even when
     // both PCM endpoints fit. Keep the last valid anchor for a retry.
-    constexpr auto low = std::numeric_limits<std::int64_t>::min();
     auto gap = AdmSerialReceiver::create_with_clock(options, {24'000, 0, low});
     CHECK(gap->receive({1, 0, 0, true, true, first}).empty());
     CHECK(gap->receive({2, (std::uint64_t{1} << 62) + 480, 0, true, true, second}).empty());
@@ -2682,6 +2796,9 @@ int main() {
         receiver_clock_span();
         receiver_clock_points();
         receiver_frame_clock_tolerance();
+        receiver_frame_clock_anchor();
+        receiver_anchor_overlap();
+        receiver_reanchor_divided();
         receiver_long_gap();
         receiver_media_boundaries();
         receiver_alignment();

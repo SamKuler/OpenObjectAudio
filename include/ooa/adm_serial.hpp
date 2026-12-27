@@ -218,8 +218,8 @@ struct AdmSerialReceiverOptions {
 };
 
 // One simultaneous reading of the transport timestamp and the PCM clock.
-// The timestamp is unwrapped. The first document must start within half
-// a timestamp cycle of this anchor. Arrival and timeout stay in PCM samples.
+// The timestamp is unwrapped. By default the first document starts within
+// half a cycle of this reading. Arrival and timeout stay in PCM samples.
 struct AdmSerialMediaClock {
     std::uint32_t ticks_per_second{};
     std::int64_t timestamp{};
@@ -303,8 +303,8 @@ public:
         AdmSerialReceiverOptions options, AdmSerialMediaClock clock);
     // Use (last.pcm_sample - first.pcm_sample) / (last.timestamp - first.timestamp)
     // as the samples-per-tick ratio, including outside the measured span.
-    // Both clocks must advance. Anchor the first document within half a
-    // timestamp cycle of first. Rounding and coarse ticks follow create_with_clock.
+    // Both clocks must advance. The default first timestamp is within half
+    // a cycle of first. Rounding and coarse ticks follow create_with_clock.
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock_span(
         AdmSerialReceiverOptions options, AdmSerialClockPoint first, AdmSerialClockPoint last);
     // Interpolate between consecutive observations of the two clocks. Supply
@@ -321,8 +321,19 @@ public:
     // next timestamp from the frame start and the same flow's last PCM
     // offset. Accept a wire timestamp within max_tick_error of that prediction
     // (strictly under half a cycle). nullopt restores the previous-PCM-end
-    // rule. Changes apply at document completion and retain the last anchor.
+    // rule and clears a pending anchor. Changes apply at document completion
+    // and retain the last delivered frame.
     OOA_CPP_PUBLIC void set_frame_clock_tolerance(std::optional<std::uint64_t> max_tick_error);
+
+    // Simultaneous S-ADM and recording positions in samples at sample_rate.
+    // frame_sample uses the absolute frameFormat start clock. Predict the
+    // next new frame from this pair, including on first entry or a flow change.
+    // A matching tick selects the measured sample even if that causes an
+    // overlap drop. A different tick within tolerance selects its nearest sample.
+    // A drop or a continuation chunk leaves the pair pending. The accepted
+    // frame sets the new offset and subsequent frames keep max_tick_error.
+    OOA_CPP_PUBLIC void set_frame_clock_anchor(std::int64_t frame_sample, std::int64_t pcm_sample,
+                                               std::uint64_t max_tick_error);
 
     // Deliveries in transport order, including gaps the arrival time expires.
     [[nodiscard]] OOA_CPP_PUBLIC std::vector<AdmSerialDelivery> receive(const AdmSerialFragment& fragment);

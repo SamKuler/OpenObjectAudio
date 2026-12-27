@@ -277,6 +277,13 @@ void check_serial() {
           recovered[2].document == minute && recovered[2].timestamp == 5'489'730 &&
           recovered[2].pcm_start == 2'880'007 && recovered[2].pcm_skip == 2'879'998,
           "incorrect S-ADM recovery across media timestamp wraps");
+    // Starting from the minute marker must pick the same cycle without the opening document.
+    auto joined = ooa::AdmSerialReceiver::create_with_clock_points(receive_options, observations);
+    joined->set_frame_clock_anchor(48'000, 7, 0);
+    check(joined->receive({3, 5'489'730, 0, true, true, minute}).empty(), "premature S-ADM entry");
+    const auto entry = joined->finish();
+    check(entry.size() == 1 && entry[0].document == minute && entry[0].timestamp == recovered[2].timestamp &&
+          entry[0].pcm_start == recovered[2].pcm_start && !entry[0].pcm_skip, "incorrect initial S-ADM cycle");
     const auto part = serial->push(parts[0].document);
     check(part.status == ooa::AdmSerialStatus::partial && serial->remaining() == 0 && part.header.chunk == 1u,
           "incorrect divided S-ADM chunk");

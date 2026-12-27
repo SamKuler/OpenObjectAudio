@@ -76,6 +76,7 @@ struct AdmSerialReceiver::Impl {
     AdmSerialReceiverOptions options;
     std::vector<ClockSpan> calibration;
     std::optional<std::uint64_t> frame_clock_tolerance;
+    std::optional<Wide> next_frame_offset;
     XmlLimits xml_limits;
     std::uint64_t timeout;
     std::size_t max_bytes;
@@ -147,8 +148,8 @@ struct AdmSerialReceiver::Impl {
     }
 
     std::optional<std::int64_t> unwrap_time(std::uint64_t raw, std::optional<Wide> reference = {}) const {
-        if (!last && calibration.empty()) return static_cast<std::int64_t>(raw);
         if (!reference) {
+            if (!last && calibration.empty()) return static_cast<std::int64_t>(raw);
             // A frame can last more than half a cycle. Predict from its end.
             if (pcm_end) reference = media_ticks(*pcm_end);
             else reference = last ? last->timestamp : calibration.front().origin.timestamp;
@@ -203,14 +204,20 @@ struct AdmSerialReceiver::Impl {
         const auto start = samples(frame.start, options.sample_rate);
         const auto duration = samples(frame.duration, options.sample_rate);
         const bool same_flow = last && last->flow == h.flow_id;
+        const bool new_frame = !same_flow || h.counter > last->counter;
         const bool divided = h.type == AdmSerialFrameType::divided;
         const bool next_chunk = same_flow && h.counter == last->counter && divided && !last->final;
         // The frame clock advances through missing documents, even across
         // several wire wraps and changes of measured rate. All chunks of
         // one frame keep the wrap chosen for its first accepted chunk.
+        const bool anchored = new_frame && next_frame_offset;
+        std::optional<Wide> aligned;
+        if (start) {
+            if (anchored) aligned = *next_frame_offset + *start;
+            else if (same_flow) aligned = last->offset + *start;
+        }
         std::optional<Wide> prediction;
-        if (frame_clock_tolerance && same_flow && h.counter > last->counter && start)
-            prediction = media_ticks(last->offset + *start);
+        if (frame_clock_tolerance && new_frame && aligned) prediction = media_ticks(*aligned);
         const auto timestamp = unwrap_time(a.timestamp, next_chunk ? std::optional<Wide>{last->timestamp} : prediction);
         if (!timestamp) {
             d.message = "unwrapped media timestamp exceeds the media timeline";
@@ -232,14 +239,12 @@ struct AdmSerialReceiver::Impl {
         if (!calibration.empty()) {
             const auto& clock = interval(pcm, &AdmSerialClockPoint::timestamp);
             pcm = clock.origin.pcm_sample + rescale_delta(pcm - clock.origin.timestamp, clock.ticks, clock.samples);
-            // Several samples can share a tick, even across a change
-            // of rate. Check the continuous candidate on its own interval.
-            if (same_flow) {
-                const Wide aligned = last->offset + *start;
-                if (aligned != pcm && (!pcm_end || aligned >= *pcm_end) &&
-                    (prediction ? *prediction : media_ticks(aligned)) == d.timestamp)
-                    pcm = aligned;
-            }
+            // Only an inferred offset may yield to another sample on the
+            // same tick to avoid overlap. Preserve a measured position for
+            // the interval check below, even across a change of rate.
+            if (aligned && *aligned != pcm && (anchored || !pcm_end || *aligned >= *pcm_end) &&
+                (prediction ? *prediction : media_ticks(*aligned)) == d.timestamp)
+                pcm = *aligned;
         }
         constexpr auto high = std::numeric_limits<std::int64_t>::max();
         if (pcm < std::numeric_limits<std::int64_t>::min() || pcm + *duration > high ||
@@ -280,6 +285,7 @@ struct AdmSerialReceiver::Impl {
         }
         const Wide shift = Wide{d.pcm_start} - d.frame_start;
         d.realigned = last && last->offset != shift;
+        if (new_frame) next_frame_offset.reset();
         last = Last{std::move(h.flow_id), h.counter, h.chunk, final, d.timestamp, shift};
         out.push_back(std::move(d));
     }
@@ -431,6 +437,13 @@ void AdmSerialReceiver::set_frame_clock_tolerance(std::optional<std::uint64_t> m
     if (max_tick_error && *max_tick_error > mask(impl_->options.timestamp_bits) / 2)
         misuse("S-ADM frame clock tolerance must be under half a timestamp cycle");
     impl_->frame_clock_tolerance = max_tick_error;
+    if (!max_tick_error) impl_->next_frame_offset.reset();
+}
+
+void AdmSerialReceiver::set_frame_clock_anchor(std::int64_t frame_sample, std::int64_t pcm_sample,
+                                               std::uint64_t max_tick_error) {
+    set_frame_clock_tolerance(max_tick_error);
+    impl_->next_frame_offset = Wide{pcm_sample} - frame_sample;
 }
 
 std::vector<AdmSerialDelivery> AdmSerialReceiver::receive(const AdmSerialFragment& fragment) {
