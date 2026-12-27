@@ -67,7 +67,7 @@ struct Held {
 struct Assembly {
     std::uint64_t sequence, count{}, timestamp;
     std::string bytes;
-    bool incomplete{}, mixed{}, oversized{};
+    bool incomplete{}, mixed{}, oversized{}, follows_gap{};
 };
 
 } // namespace
@@ -94,7 +94,7 @@ struct AdmSerialReceiver::Impl {
 
     // Documents.
     std::optional<Assembly> assembly;
-    bool gap_marks_next{}; // The next fragment's frame may have lost chunks.
+    bool gap_marks_next{}; // The next original document may follow a missing chunk.
     std::optional<std::uint64_t> damaged_time; // Fallback when the header is missing.
     struct FrameId {
         std::optional<std::string> flow;
@@ -176,15 +176,17 @@ struct AdmSerialReceiver::Impl {
         // A bad timestamp cannot identify the remaining chunks. Prefer
         // the flow and counter whenever the header is still readable.
         const auto drop = [&](AdmSerialDropReason reason) {
-            if (reason != AdmSerialDropReason::repeated) {
-                if (d.type == AdmSerialFrameType::divided)
-                    damaged_frame = FrameId{d.flow_id, d.counter};
-                else if (!d.counter) {
-                    if (a.mixed) gap_marks_next = true;
-                    else {
-                        d.timestamp = unwrap_time(a.timestamp).value_or(0);
-                        damaged_time = a.timestamp;
-                    }
+            if (reason == AdmSerialDropReason::repeated) {
+                // A replay's timestamp says nothing about the missing data
+                // before it. Carry the gap to the next original document.
+                if (a.follows_gap) gap_marks_next = true;
+            } else if (d.type == AdmSerialFrameType::divided) {
+                damaged_frame = FrameId{d.flow_id, d.counter};
+            } else if (!d.counter) {
+                if (a.mixed) gap_marks_next = true;
+                else {
+                    d.timestamp = unwrap_time(a.timestamp).value_or(0);
+                    damaged_time = a.timestamp;
                 }
             }
             d.kind = AdmSerialDeliveryKind::dropped;
@@ -277,7 +279,7 @@ struct AdmSerialReceiver::Impl {
             // Chunks arrive in increasing order. A complete chunk 1 puts a
             // preceding sequence gap outside this frame. An identified
             // damaged frame stays damaged even when its timestamp changes.
-            const bool missing_prefix = *h.chunk > 1 && damaged_time == a.timestamp;
+            const bool missing_prefix = *h.chunk > 1 && (a.follows_gap || damaged_time == a.timestamp);
             if (missing_prefix ||
                 (damaged_frame && damaged_frame->flow == h.flow_id && damaged_frame->counter == h.counter))
                 return drop(AdmSerialDropReason::damaged_frame);
@@ -322,7 +324,7 @@ struct AdmSerialReceiver::Impl {
             }
         }
         if (gap_marks_next) {
-            damaged_time = f.timestamp;
+            a.follows_gap = true;
             gap_marks_next = false;
         }
         if (f.last) {

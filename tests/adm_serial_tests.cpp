@@ -2755,6 +2755,49 @@ void receiver_retransmitted_chunks() {
     same(reference(4 * frame_samples), host.render.out, 4 * frame_samples);
 }
 
+void receiver_replay_after_gap() {
+    // The recorder swaps the two physical inputs at frame 2. Only its
+    // static chunk carries the new track assignments. Old chunks arrive
+    // on fresh sequence numbers between the handoff and the dynamic chunk.
+    const auto first = divided(full(0), {1}, 2);
+    const auto expected = reference();
+    for (bool lost : {false, true}) {
+        Host host({.sequence_bits = 8, .timestamp_bits = 16, .timeout = 4},
+                  [](unsigned k) { return k * frame_samples; }, AdmSerialMediaClock{90'000, 65'535, media_origin});
+        host.receiver->set_frame_clock_tolerance(0);
+        std::uint64_t sequence = 253;
+        for (unsigned k = 0; k < frames; ++k) {
+            auto docs = divided(full(k), {1}, 2);
+            if (k) {
+                auto& mapping = docs.front();
+                std::swap(mapping.at(mapping.find("trackID=\"1\"") + 9), mapping.at(mapping.find("trackID=\"2\"") + 9));
+                for (auto i = k * frame_samples * 2; i < (k + 1) * frame_samples * 2; i += 2)
+                    std::swap(host.media[i], host.media[i + 1]);
+            }
+            const auto stamp = 65'535ull + k * 1800;
+            if (k == 1 && lost) ++sequence;
+            else host.send({sequence++, stamp, true, true, docs.front()}, host.now + 10);
+            if (k == 1) {
+                host.send({sequence++, 65'535, true, true, first.back()}, host.now + 10);
+                host.send({sequence++, 65'535, true, false, first.front().substr(0, 128)}, host.now + 10);
+                host.send({sequence++, 0, false, true, first.front().substr(128)}, host.now + 10);
+            }
+            host.send({sequence++, stamp, true, true, docs.back()}, host.now + 10);
+        }
+        host.finish();
+        const auto drops = host.of(AdmSerialDeliveryKind::dropped);
+        CHECK(drops.size() == (lost ? 3 : 2));
+        CHECK(drops[0]->drop == AdmSerialDropReason::repeated && drops[1]->drop == AdmSerialDropReason::repeated);
+        if (lost) CHECK(drops[2]->drop == AdmSerialDropReason::damaged_frame && drops[2]->counter == 2);
+        const auto resume = std::ranges::find_if(host.events, [](const auto& d) { return d.counter == 3 && d.pcm_count; });
+        CHECK(resume != host.events.end() && resume->pcm_skip == (lost ? frame_samples : 0));
+        CHECK(host.headers.back().epoch == (lost ? 8 : 7));
+        CHECK(host.serial->metadata()->elements.at(0).physical_track == 1);
+        for (unsigned i = frame_samples; i < 2 * frame_samples; ++i) CHECK(host.render.out.written[i] == !lost);
+        same(expected, host.render.out, lost ? 2 * frame_samples : 0);
+    }
+}
+
 void receiver_divided() {
     // A2.3's chunks over the wire. Losing frame 3's static chunk 3 whole
     // marks the frame: its last chunk would otherwise combine with the copy
@@ -2900,6 +2943,7 @@ int main() {
         receiver_resume_divided_clock();
         receiver_divided_header_conflict();
         receiver_retransmitted_chunks();
+        receiver_replay_after_gap();
         receiver_divided();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
