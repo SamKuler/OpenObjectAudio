@@ -64,6 +64,8 @@ ooa streams decode dts-express input.dtshd output.f32le --lbr-lfe-bits 16
 
 Subwoofa f87f512 按[扣除 ExSS 头的载荷码率](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/native.rs#L139-L150)选择[低频编码精度](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/encoder.rs#L71-L72)，[初始化头](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/encoder.rs#L479-L490)始终标记 24 位。7 条使用 16 位低频的 5.1 原始流在显式选择后，共 1,032,192 个输出值与仅修正初始化位的对照逐位一致。低频相对 FFmpeg 9.1 的信噪比为 58.70 dB。其余 6 条宽编码沿用默认设置。13 条流另验证了 Matroska、MP4、分片 MP4 的编码顺序导出和三个 AU 的预卷。
 
+同一组 13 条原始流经 Python 调用 C 读取器，分别按整 AU 与 173 字节分块输入。78 个 AU 的 1,916,928 个浮点输出值与 CLI 一致。另对原始流和只翻转初始化位的副本分别在部分输入和待交付输出处复制读取器，52 次续读均与连续解码逐位一致。
+
 [外部编码回归](../../tests/dts_express_subwoofa.py)在上表之外用 256 kb/s 验证显式选择，最低输入相关系数为 0.935。另测的 192 kb/s 文件首帧触发编码端[静音残差和音调舍弃](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/encoder.rs#L413-L432)。OOA 与 FFmpeg 在该文件上的最低逐路信噪比为 43.43 dB，两者与母带的最低相关系数均为 0.738。
 
 ## 复跑

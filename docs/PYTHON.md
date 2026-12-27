@@ -476,6 +476,8 @@ with library.ac4_playback(configs) as playback:
 
 全部登记节目都绑定 OAMD 时，可用 `ooa.ac4_scene.render_playback` 将每个节目分别渲染到同一扬声器布局。它逐帧推进各自的对象增益和位置历史，按所选节目的编码帧边界输出 `RenderedBlock`。每次切换以公共区间为界，淡入淡出由宿主处理。跳转或重置后重新创建渲染迭代器。`render_objects` 适用于单一呈现，在序号 0 的拼接点清空历史并重新识别 ID，同一连续片段中混入不同 ID 的块会抛出 `ValueError`。
 
+`render_playback` 的 `oamd_advance_samples` 可传所有节目共用的采样数，也可按呈现 ID 分别设置。任一路为正时，渲染器会[预读一个公共区间](formats/ac4-scene.md#多节目的提前量与切换)。`select()` 从下一个尚未读取的区间起生效。读取器到达 `END` 后，继续迭代渲染输出可取完已选节目的尾段。
+
 ```python
 from ooa.ac4_scene import render_playback
 
@@ -542,7 +544,7 @@ ABI 1.121 的 `library.can_decode_mpegh_spread_priority()` 对应 `capability_re
 
 ABI 1.122 的 `library.can_decode_mpegh_fixed_spread_refresh()` 对应 `mpegh_fd_fixed_spread_refresh`。开启 `objects=True, spread=True` 后，[固定扩散的绝对更新](formats/mpegh-main.md#固定扩散的绝对更新)仅归零选中对象的宽度。
 
-ABI 1.123 起，`library.can_decode_mpegh_oam_at_end()` 与 `library.can_decode_mpegh_hoa_at_end()` 分别报告[末片时钟](formats/mpegh-main.md#跨-au-元数据时钟)支持。对使用该时序的来源，可在 `library.mpegh_reader(objects=True, metadata_at_end=True)` 或 `library.mpegh_reader(hoa=True, metadata_at_end=True)` 中启用。未收齐分段时 `finish()` 报 `OOA_TRUNCATED`。HOA 仅限固定环境信号。
+ABI 1.123 起，`library.can_decode_mpegh_oam_at_end()` 与 `library.can_decode_mpegh_hoa_at_end()` 分别报告[末片时钟](formats/mpegh-main.md#跨-au-元数据时钟)支持。对使用该时序的来源，可在 `library.mpegh_reader(objects=True, metadata_at_end=True)` 或 `library.mpegh_reader(hoa=True, metadata_at_end=True)` 中启用。未收齐分段时 `finish()` 报 `OOA_TRUNCATED`。固定环境 HOA 使用上述查询。分配可变传输槽的声场需另查 `library.can_decode_mpegh_variable_hoa_at_end()`（ABI 1.128，对应 `mpegh_fd_hoa_variable_at_end`）。[分段期间](formats/mpegh-main.md#可变声场的末片时钟)，每帧照常输出新的 ACN/N3D 音频。
 
 ABI 1.118 的 `library.can_decode_mpegh_group_spread()` 对应 `library.capability_report()["mpegh_fd_group_spread"]`。具备这项能力时，`objects=True, spread=True` 自动接收同一场景内采用不同扩散模式的对象组。较早的扩散读取器要求各组使用同一模式。
 
