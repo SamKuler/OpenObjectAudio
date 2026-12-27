@@ -257,8 +257,9 @@ bool direct_mask(std::uint64_t mask, unsigned channels, unsigned occupied) {
 
 // §8.3.2 counts the channels of the physical target sets. Accept that
 // width only when no shorter matrix, down to the selected count, can
-// lead to a one-to-one map. A polar layout remains ambiguous. Neither
-// the reserved tail nor the amount of header padding decides the width.
+// lead to a one-to-one map. A polar interpretation needs 25 bits per
+// channel before the subheader CRC (Table 8-4). Do not infer a width
+// from the contents of any reserved tail or alignment bits.
 bool read_matrix(BitReader& bits, const MatrixColumns& columns, unsigned channels,
                  unsigned outputs, unsigned mask_bits, unsigned occupied) {
     const auto stride = outputs ? outputs : channels + 1;
@@ -267,20 +268,18 @@ bool read_matrix(BitReader& bits, const MatrixColumns& columns, unsigned channel
         if (i >= selected * stride && i % stride == 0) {
             auto shorter = bits;
             std::uint64_t enabled, mask;
-            if (!shorter.read(1, enabled) || !enabled || !shorter.read(mask_bits, mask) ||
-                direct_mask(mask, channels, occupied)) return false;
+            if (!shorter.read(1, enabled)) return false;
+            if (enabled) {
+                if (!shorter.read(mask_bits, mask) || direct_mask(mask, channels, occupied)) return false;
+            } else if (shorter.remaining_bits() >= 25 * channels) return false;
         }
-        // Primary coefficients run across inputs per output. A
-        // supplementary column starts with its own scale (C.9).
-        const auto column = outputs ? i % columns.count : i / stride;
+        // C.9 applies to every transmitted field, including gains for
+        // unselected versions. Only supplementary columns have scales.
         const bool scale = !outputs && i % stride == 0;
         std::uint64_t code;
         if (!bits.read(9, code)) return false;
         const auto level = code & 255;
         if (level > 241 || (scale && level < 41)) return false;
-        // The inactive version must have no effect: +unity scale
-        // and zero source contributions, including both signs of zero.
-        if (columns.inactive[column] && (scale ? code != 497 : level != 0)) return false;
     }
     return true;
 }

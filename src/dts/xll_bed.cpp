@@ -56,13 +56,9 @@ struct Downmix {
             const auto& map = set.map;
             std::fill_n(precision.begin() + map.first, set.channels, set.bits);
             if (map.primary || !map.embedded || (upper && !set.upper_downmix)) continue;
-            auto [fields, columns] = *map.matrix;
+            auto matrix = *map.matrix;
             auto targets = map.target_mask;
-            for (unsigned column = 0; column < columns.count; ++column) {
-                if (columns.inactive[column]) {
-                    if (!fields.bits.skip(9 * (set.channels + 1))) throw std::string_view("truncated_dts_xll_data");
-                    continue;
-                }
+            matrix.read_selected(set.channels + 1, [&](xll::Fields& fields) {
                 const auto dest = std::countr_zero(targets);
                 targets &= targets - 1;
                 const auto code = fields.read(9);
@@ -80,7 +76,7 @@ struct Downmix {
                 }
                 inverse[dest] = rounded(inverse[dest] * sign * inv, 16);
                 forward[dest] = rounded(forward[dest] * sign * std::lround(32768 * gain), 15);
-            }
+            });
         }
     }
 
@@ -119,12 +115,11 @@ void reduce_loro(DtsPcmResult& result, xll::Matrix matrix, unsigned precision) {
     auto inputs = std::span(gains).first(result.channels);
     for (unsigned side = 0; side < 2; ++side) {
         unsigned input{};
-        for (unsigned column = 0; column < matrix.columns.count; ++column) {
-            const auto code = matrix.fields.read(9);
-            if (matrix.columns.inactive[column]) continue;
+        matrix.read_selected(1, [&](xll::Fields& fields) {
+            const auto code = fields.read(9);
             const auto weight = std::lround(32768 * magnitude(code));
             inputs[input++][side] = code & 256 ? weight : -weight;
-        }
+        });
     }
 
     // Normalized PCM up to 24 bits is exact in float. Align every

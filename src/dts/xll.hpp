@@ -47,6 +47,17 @@ struct MatrixColumns {
 struct Matrix {
     Fields fields;
     MatrixColumns columns;
+
+    // Table 8-4, §8.6.2.1. An unselected version has coefficients
+    // on the wire but no signal plane. A primary row has one code per
+    // input. A supplementary target has a scale and one code per source.
+    void read_selected(unsigned codes_per_column, auto consume) {
+        for (unsigned i = 0; i < columns.count; ++i) {
+            // read_matrix has already checked every code in this row.
+            if (columns.inactive[i]) (void)fields.bits.skip(9 * codes_per_column);
+            else consume(fields);
+        }
+    }
 };
 
 // The direct mapping is inspected before ExSS inheritance is available.

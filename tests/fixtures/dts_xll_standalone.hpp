@@ -200,8 +200,8 @@ inline Bytes hierarchy(unsigned au) {
 }
 
 // §8.3.2. The compact forms mark only the selected C as primary.
-// The physical forms carry both versions in wire order. Inactive C
-// has zero weight in both stereo rows or a neutral surround column.
+// The physical forms carry both versions in wire order. Alternate
+// between a matrix for the active version and one for both versions.
 enum class MatrixCase {
     parallel, loro, physical_parallel, physical_loro, physical_hierarchy, selected_loro, occupied_mask
 };
@@ -214,19 +214,22 @@ inline Bytes primary(unsigned au, MatrixCase mode) {
     const bool hierarchy = mode == MatrixCase::physical_hierarchy || occupied;
     const unsigned mask_bits = occupied ? 6 : 11;
     const bool second = au == 1 || au == 2;
+    const bool a = !second || au % 2, b = second || au % 2;
     constexpr unsigned stereo[]{497, 0, 473, 217, 0, 449, 0, 497, 217, 0, 473, 241};
     // Version B reverses the centre polarity when it carries the matrix.
     const unsigned left_b = selected ? 217 : 473, right_b = selected ? 473 : 217;
-    const unsigned stereo_ab[]{497, 0, second ? 0u : 473u, second ? left_b : 0, 217, 0, 449,
-                               0, 497, second ? 0u : 217u, second ? right_b : 0, 0, 473, 241};
+    const unsigned stereo_ab[]{497, 0, a ? 473u : 0, b ? left_b : 0, 217, 0, 449,
+                               0, 497, a ? 217u : 0, b ? right_b : 0, 0, 473, 241};
     constexpr unsigned parallel[]{497, 497, 0, 0, 497, 0, 241, 0, 497, 0, 0, 473};
     // With B selected, code 465 starts like an enabled six-bit
     // mask 0x34. It has three positions but R is already in L/R.
     const unsigned scale = occupied ? 465 : 497;
     const unsigned weight = occupied ? 465 : 473;
+    // B uses the negative of its scale as the LFE coefficient in
+    // the shared matrix. D.11 gives a net gain of -32768 in Q15.
     const unsigned fold_ab[]{497, 497, 0, 0, 497, 0, 241, 0,
-                             second ? 497 : scale, 0, 0, second ? 0 : weight,
-                             second ? scale : 497, 0, 0, second ? weight : 0};
+                             a ? scale : 497, 0, 0, a ? weight : 0,
+                             b ? 465u : 497, 0, 0, b ? 209u : 0};
     const auto version = [=](unsigned ch, bool active) {
         return Set{.channels = 1, .first_channel = ch, .mask = 1, .precision = 20,
                    .primary = !hierarchy && (active || physical), .parallel = !hierarchy,
@@ -252,7 +255,9 @@ inline Bytes primary(unsigned au, MatrixCase mode) {
             if (ch < 2) return direct + (ch ? -256 : 256) * sample(ch + 3, t);
             // D.11 index 208 for both scale and coefficient gives
             // (103868 * 20675 + 32768) >> 16 = 32768 in Q15.
-            if (ch == (second ? 6u : 2u)) return direct + fold(occupied ? 32768 : 23170, sample(5, t), 11);
+            if (!physical && ch == (second ? 6u : 2u)) return direct + fold(23170, sample(5, t), 11);
+            if (physical && ch == 2 && a) return direct + fold(occupied ? 32768 : 23170, sample(5, t), 11);
+            if (physical && ch == 6 && b) return direct - sample(5, t) * 16;
         }
         return direct;
     }, 12, 256, mask_bits);
@@ -287,8 +292,8 @@ inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear
         {.channels = 1, .first_channel = 6, .mask = 1, .replacement = 1, .active = version},
         {.channels = 3, .first_channel = 3, .mask = 0x38, .matrix = surround, .storage = 16, .parallel = true}
     }};
-    const unsigned physical_rows[]{473, 497, 0, 0, 473, 0, 241, 0,
-                                   497, 0, 0, version ? 0u : 473u, 497, 0, 0, version ? 473u : 0u};
+    constexpr unsigned physical_rows[]{473, 497, 0, 0, 473, 0, 241, 0,
+                                       497, 0, 0, 473, 465, 0, 0, 209};
     const bool physical = mode == Fold::physical_hierarchy || mode == Fold::physical_parallel;
     if (physical) {
         sets[1].primary = sets[2].primary = sets[3].parallel = mode == Fold::physical_parallel;
@@ -342,7 +347,10 @@ inline Bytes dual(unsigned rate, unsigned au, bool version, Fold mode, bool rear
             for (unsigned i = 0; i < dest.history.size(); ++i)
                 dest.history[i] += fold(gain, static_cast<int>(src.history[i]), shift);
     };
-    if (physical) mix(channels[version ? 3 : 2], channels[6], 23170, 7);
+    if (physical) {
+        mix(channels[2], channels[6], 23170, 7);
+        mix(channels[3], channels[6], -32768, 7);
+    }
     for (unsigned side = 0; side < 2; ++side) {
         if (mode == Fold::version_rows)
             mix(channels[side], channels[version ? 3 : 2], side ? gains.centre_right : gains.centre_left, 15);

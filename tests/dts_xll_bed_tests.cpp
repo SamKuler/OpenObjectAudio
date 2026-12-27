@@ -646,16 +646,22 @@ void replacement_matrices() {
     const auto with_slots = [&] {
         return custom({front, version({}, 2, false, false), version({}, 6, true, false), physical});
     };
-    CHECK(dts::XllBedDecoder{}.decode(with_slots()));
+    const auto neutral = reader.decode(with_slots());
+    CHECK(neutral);
     slots[12] = 297; // +41 and zero prefix: three set bits in the alternate mask.
     rejected(with_slots());
     slots[12] = 241; // A polar interpretation also remains possible.
     rejected(with_slots());
     slots[12] = 497;
-    slots[8] = 241; // Inactive target with a negative scale.
+    // Inactive versions have no output plane. Their codes still
+    // have to be in range, including the lower limit for scales.
+    slots[8] = 241;
+    slots[11] = 473;
+    CHECK(reader.decode(with_slots()).pcm == neutral.pcm);
+    slots[8] = 296; // Magnitude code 40.
     rejected(with_slots());
     slots[8] = 497;
-    slots[11] = 473; // Nonzero contribution to the inactive target.
+    slots[11] = 242;
     rejected(with_slots());
     // A participating active C and an inactive version outside the
     // hierarchy give three targets by either physical or active count.
@@ -714,18 +720,23 @@ void replacement_matrices() {
     chosen.embedded = false;
     skipped.primary = true;
     rejected(custom({front, skipped, chosen}, 3, 3));
-    // Lo/Ro stores all inputs of each output consecutively. A nonzero
-    // coefficient for the inactive C is unsafe on either output.
+    // Lo/Ro stores all inputs of each output consecutively. Skipping
+    // the last C must leave the cursor at the start of the next row.
     unsigned stereo_ab[]{497, 0, 473, 0, 0, 497, 473, 256};
     auto fixed = reduced;
     fixed.matrix = stereo_ab;
     chosen.matrix = {};
     const auto with_stereo = [&] { return custom({fixed, chosen, skipped}, 3, 3); };
-    CHECK(dts::XllBedDecoder{}.decode(with_stereo()));
+    dts::XllBedDecoder stereo_reader({}, dts::XllBedDecoder::Output::loro);
+    const auto reference = stereo_reader.decode(with_stereo());
+    CHECK(reference && reference.channels == 2);
     stereo_ab[3] = 473;
+    stereo_ab[7] = 217;
+    CHECK(stereo_reader.decode(with_stereo()).pcm == reference.pcm);
+    stereo_ab[3] = 498;
     rejected(with_stereo());
     stereo_ab[3] = 0;
-    stereo_ab[7] = 217;
+    stereo_ab[7] = 242;
     rejected(with_stereo());
     stereo_ab[7] = 0;
     stereo_ab[6] = 259; // Two set bits at the shorter mask boundary.
@@ -754,6 +765,22 @@ void replacement_matrices() {
     // Without the matrix, the same primary versions remain direct.
     const Set plain{.channels = 1, .first_channel = 2, .mask = 1};
     CHECK(dts::XllBedDecoder{}.decode(custom({pair(0, true), pair(7, false), plain}, 3, 3)));
+
+    // A six-input reading sees a polar flag at code 217, with only
+    // 95 bits left for five 25-bit positions before the subheader CRC.
+    constexpr unsigned wide[]{497, 0, 0, 0, 0, 473, 217, 0, 497, 0, 0, 0, 217, 473};
+    const Set five{.channels = 5, .first_channel = 0, .mask = 0x3e, .matrix = wide, .embedded = false};
+    for (bool second : {false, true}) {
+        auto a = version({}, 5, !second), b = version({}, 6, second);
+        a.primary = b.primary = true;
+        const auto reduced = stereo_reader.decode(custom({five, a, b}));
+        CHECK(reduced && reduced.frames == 512 && reduced.channels == 2);
+        for (unsigned i = 0; i < reduced.frames; ++i) {
+            const auto c = second ? -sample(6, i) : sample(5, i);
+            CHECK(reduced.pcm[2 * i] * 0x1p23 == sample(0, i) + alt::fold(23170, c, 15));
+            CHECK(reduced.pcm[2 * i + 1] * 0x1p23 == sample(1, i) + alt::fold(-23170, c, 15));
+        }
+    }
 }
 
 void replacement_bands() {

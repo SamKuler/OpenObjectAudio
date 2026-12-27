@@ -4,6 +4,7 @@
 #include "fixtures/dts_xll_ma.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 
@@ -287,6 +288,47 @@ void history() {
     CHECK(bed.decode(residual).pcm == warm.pcm);
 }
 
+// A fixed surround set feeds C with opposite polarity in versions A
+// and B. Only B uses a scaled Core residual. AU 3 carries A alone.
+void replacement_history() {
+    constexpr unsigned matrix[]{497, 0, 0, 0, 497, 0, 0, 0, 497, 0, 0, 497, 465, 0, 0, 209};
+    std::array<Bytes, 5> units;
+    for (unsigned au = 0; au < units.size(); ++au) {
+        const bool single = au == 3, second = au % 2 == 0;
+        const Set a{.channels = 1, .first_channel = 2, .mask = 1, .primary = true,
+                    .replacement = single ? 0u : 1u, .active = !second};
+        const Set b{.channels = 1, .first_channel = 6, .mask = 1, .residual = true, .primary = true,
+                    .replacement = 1, .active = second};
+        const Set rear{.channels = 3, .first_channel = 3, .mask = 0x38,
+                       .matrix = std::span(matrix).first(single ? 12 : 16), .parallel = true};
+        Bytes body;
+        if (single) append_sets(body, {{2, 0, 6}, a, rear}, 24);
+        else append_sets(body, {{2, 0, 6}, a, b, rear}, 24);
+        while ((14 + body.size()) % 4) body.push_back(0);
+        units[au] = pbr::packet(core(192, true, 2 + au), xll_frame(body, single ? 3 : 4), {.channels = 6});
+    }
+
+    // Each four-column matrix crosses the split in its last code.
+    // The Core reference belongs to the AU completing that matrix.
+    const auto split = pbr::split(units, 6, 72);
+    CoreDecoder base{CoreDecoder::Output::core}, reader{CoreDecoder::Output::xll};
+    for (unsigned au = 0; au < units.size(); ++au) {
+        const auto reference = base.decode(pbr::carrier(units[au]));
+        const auto bed = reader.decode(split[au]);
+        CHECK(reference && bed && bed.frames == 512 && bed.channels == 6 && bed.speakers == reference.speakers);
+        CHECK(bed.compatibility_fallback == (au == 0));
+        if (au == 0) continue;
+        for (unsigned i = 0; i < 512; ++i) {
+            const auto core_c = static_cast<std::int64_t>(reference.pcm[6 * i + 2] * 0x1p23);
+            // D.11 index 208. Inverse Q16 103868 and negative
+            // coefficient Q15 -20675 yield a net contribution of -1.
+            const auto a = sample(2, i) - sample(5, i);
+            const auto b = sample(6, i) + sample(5, i) + ((103868 * core_c + 32768) >> 16);
+            CHECK(bed.pcm[6 * i + 2] * 0x1p23 == (au % 2 ? a : b));
+        }
+    }
+}
+
 void wide_residual(bool overflow) {
     auto prefix = core(192, false, 9);
     const auto base = CoreDecoder{CoreDecoder::Output::core}.decode(prefix);
@@ -335,6 +377,7 @@ int main() {
     double_rate_bed();
     channel_sets();
     history();
+    replacement_history();
     wide_residual(false);
     wide_residual(true);
 }
