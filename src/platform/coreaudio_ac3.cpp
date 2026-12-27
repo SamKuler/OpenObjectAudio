@@ -13,6 +13,7 @@ namespace ooa::hdmi {
 namespace {
 
 static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
+              std::atomic<double>::is_always_lock_free &&
               std::atomic<std::uint64_t>::is_always_lock_free &&
               std::atomic<CoreAudioAc3::State>::is_always_lock_free);
 static_assert(kAudioFormat60958AC3 == fourcc("cac3"));
@@ -135,10 +136,14 @@ struct CoreAudioAc3::Route {
         // during the query can invalidate the clock before it is accepted.
         AudioTimeStamp time{};
         time.mFlags = kAudioTimeStampSampleTimeValid;
+        // A callback during the query may have a later wakeup than the
+        // sampled instant. Only prior wakeups constrain this reading.
+        const auto wakeup = output->wakeup_sample();
         if (!ok(AudioDeviceGetCurrentTime(device, &time))) return output->interrupt();
         check_running();
         if (!output->can_sample_clock() || !(time.mFlags & kAudioTimeStampSampleTimeValid)) return;
-        if (!std::isfinite(time.mSampleTime) || (device_sample && time.mSampleTime < *device_sample))
+        if (!std::isfinite(time.mSampleTime) || time.mSampleTime < wakeup ||
+            (device_sample && time.mSampleTime < *device_sample))
             return output->interrupt(State::discontinuity);
         device_sample = time.mSampleTime;
         output->confirm_drain(*device_sample);

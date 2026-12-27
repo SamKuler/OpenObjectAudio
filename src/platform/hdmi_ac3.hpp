@@ -58,7 +58,8 @@ class CoreAudioDelivery {
     struct Times { double change, boundary; };
     std::vector<Times> history_;
     std::uint64_t runs_{}, boundary_writes_{};
-    CoreAudioAc3::Clock clock_{};
+    std::uint64_t elapsed_frames_{};
+    std::atomic<double> wakeup_sample_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
     std::atomic<unsigned> active_{};
@@ -137,7 +138,7 @@ class CoreAudioDelivery {
     void advance_clock(double now, std::uint64_t count) noexcept {
         // All phases lie strictly within half a frame of the first.
         // Only the next frame after this lower bound can also have ended.
-        auto& done = clock_.elapsed_frames;
+        auto& done = elapsed_frames_;
         done = std::max(done, std::min(count, elapsed(latest_origin_, now)));
         if (done == count || runs_ == 1) return;
 
@@ -172,12 +173,12 @@ protected:
         if (!start) {
             first_sample_ = output;
         } else {
-            if (now <= clock_.wakeup_sample || output_origin <= exact_sum(first_sample_, -0.5) ||
+            if (now <= wakeup_sample() || output_origin <= exact_sum(first_sample_, -0.5) ||
                 output_origin >= exact_sum(first_sample_, 0.5))
                 return interrupt(State::discontinuity);
             advance_clock(now, start);
         }
-        clock_.wakeup_sample = now;
+        wakeup_sample_.store(now);
         scheduled_ += bytes / stride;
         // HAL can keep cycling after an underrun. Track the scheduled
         // prefix, but leave any newly published periods in the queue.
@@ -234,7 +235,7 @@ protected:
         if (at_end) {
             // No more writes to last_origin_ or submitted_ after publication.
             at_end_.store(true, std::memory_order_release);
-            if (!copied && clock_.elapsed_frames == start) result = State::drained;
+            if (!copied && elapsed_frames_ == start) result = State::drained;
         }
         if (result != State::running) interrupt(result);
     }
@@ -320,6 +321,8 @@ public:
 
     bool waiting_for_drain() const noexcept { return at_end_.load(std::memory_order_acquire); }
 
+    double wakeup_sample() const noexcept { return wakeup_sample_.load(); }
+
     void confirm_drain(double now) noexcept {
         if (waiting_for_drain() && origin(now, submitted_.load()) >= last_origin_) interrupt(State::drained);
     }
@@ -330,21 +333,22 @@ public:
         const bool cancelled = state_.compare_exchange_strong(expected, State::stopped);
         const auto count = submitted_.load();
         if (!count) return std::nullopt;
-        if (device_sample && *device_sample > clock_.wakeup_sample) {
-            if (origin(*device_sample, count) >= last_origin_) clock_.elapsed_frames = count;
+        const auto wakeup = wakeup_sample();
+        if (device_sample && *device_sample > wakeup) {
+            if (origin(*device_sample, count) >= last_origin_) elapsed_frames_ = count;
             else advance_clock(*device_sample, count);
         }
         // The producer can finish after an exact fill. This first stop now
         // owns the consumer. Cleanup retries may outlive the borrowed queue.
-        if (cancelled && clock_.elapsed_frames == count && programme_ended()) state_.store(State::drained);
-        return clock_;
+        if (cancelled && elapsed_frames_ == count && programme_ended()) state_.store(State::drained);
+        return CoreAudioAc3::Clock{wakeup, elapsed_frames_};
     }
 
     // Only after the consumer is quiescent. A prefetched or scheduled
     // suffix cannot authorize skipping forward to the current queue head.
     std::optional<ProgrammeBoundary> boundary() const noexcept {
         const auto count = submitted_.load();
-        if (!peek_info_ || clock_lost_.test() || clock_.elapsed_frames != count || count % packet_.frames)
+        if (!peek_info_ || clock_lost_.test() || elapsed_frames_ != count || count % packet_.frames)
             return {};
         return ProgrammeBoundary{reinterpret_cast<std::uintptr_t>(queue_), queue_origin_ + count};
     }

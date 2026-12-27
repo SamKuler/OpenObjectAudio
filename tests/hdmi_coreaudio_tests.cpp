@@ -662,6 +662,51 @@ void eac3_programmes(const ooa_transport_api_v1& api) {
     ooa_transport_period_info eof{};
     CHECK(api.peek_output_info(queue, &eof) == OOA_TRANSPORT_END);
 
+    const auto finish_pair = [&] {
+        cycle(512, period, period);
+        cycle(512 + period + 0.25, 256, 0);
+        cycle(512 + period + 256, 256, 0);
+        CHECK(sink.stop().state == State::drained && received == wire);
+    };
+
+    // A device reading can predate a callback that overlaps the query.
+    // The next query must cover that callback, even if its reading is
+    // newer than the previous device reading.
+    for (const bool rollback : {true, false}) {
+        CHECK(api.reset(queue) == OOA_TRANSPORT_OK);
+        wire.clear();
+        received.clear();
+        push(five_channel_frame(true, false));
+        push(five_channel_frame(true, true, 7));
+        CHECK(api.finish(queue, &result) == OOA_TRANSPORT_OK);
+        select(cec3);
+        CHECK(sink.start_programme(device, stream, queue, cec3, plain).status.state == State::running);
+        constexpr double origin = 1024.25, end = origin + period, wake = end - 128;
+        cycle(origin, period, period);
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = origin - 128;
+        hal.on_clock = [&] { cycle(end, 256, 0); };
+        CHECK(sink.status().state == State::running);
+        hal.on_clock = {};
+        hal.current.mSampleTime = rollback ? std::nextafter(wake, 0.) : wake;
+        CHECK(sink.status().state == (rollback ? State::discontinuity : State::running));
+        hal.current.mSampleTime = end;
+        const auto [stopped, clock] = sink.stop_with_clock();
+        hal.current = {};
+        CHECK(stopped.state == (rollback ? State::discontinuity : State::drained));
+        CHECK(clock && clock->wakeup_sample == wake && clock->elapsed_frames == (rollback ? period - 128 : period));
+        CHECK(received.size() == 4 * period && std::equal(received.begin(), received.end(), wire.begin()));
+        select(cc);
+        const auto resume = sink.resume_programme(device, stream, queue, cc, paired);
+        head(period);
+        if (rollback) {
+            CHECK(resume.status.state == State::invalid_source);
+            continue;
+        }
+        CHECK(resume.status.state == State::running);
+        finish_pair();
+    }
+
     // Dual mono has a channel count but no unambiguous programme map.
     CHECK(api.reset(queue) == OOA_TRANSPORT_OK);
     const std::array<std::optional<std::uint8_t>, 5> blocks{};
@@ -733,10 +778,7 @@ void eac3_programmes(const ooa_transport_api_v1& api) {
             continue;
         }
         CHECK(resumed.status.state == State::running);
-        cycle(512, period, period);
-        cycle(512 + period + 0.25, 256, 0);
-        cycle(512 + period + 256, 256, 0);
-        CHECK(sink.stop().state == State::drained && received == wire);
+        finish_pair();
     }
     api.destroy(queue);
 }
@@ -939,18 +981,19 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         verify_resume(sink, received, *clock);
     }
 
-    enum Fault { halted, during_query, failed, invalid, unavailable };
-    for (const auto fault : {halted, during_query, failed, invalid, unavailable}) {
+    enum Fault { halted, during_query, failed, invalid, rollback, unavailable };
+    for (const auto fault : {halted, during_query, failed, invalid, rollback, unavailable}) {
         CoreAudioAc3 sink;
         submit(sink);
         hal.current.mFlags = fault == unavailable ? 0 : kAudioTimeStampSampleTimeValid;
         hal.current.mSampleTime = fault == invalid ? std::numeric_limits<double>::quiet_NaN() : origin + 2048;
+        if (fault == rollback) hal.current.mSampleTime = now.mSampleTime - 1;
         hal.clock_error = fault == failed ? OSStatus{kAudioHardwareNotRunningError} : noErr;
         if (fault == during_query) hal.on_clock = [] { running_changed(0); };
         if (fault == halted) running_changed(0);
         const auto reads = hal.clock_reads;
         const auto [stopped, clock] = sink.stop_with_clock();
-        CHECK(stopped.state == (fault == invalid ? State::discontinuity :
+        CHECK(stopped.state == (fault == invalid || fault == rollback ? State::discontinuity :
                                 fault == unavailable ? State::stopped : State::interrupted));
         CHECK(stopped.os_status == hal.clock_error && !stopped.cleanup_pending);
         CHECK(hal.clock_reads == reads + (fault == halted ? 0 : 1));
