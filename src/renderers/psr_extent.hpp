@@ -129,13 +129,17 @@ inline constexpr auto cap_hints74 = [] {
     using Batch = float __attribute__((ext_vector_type(4)));
     constexpr int lower = upper74.seeds.size();
     for (unsigned i = 0; i < count; i += 4) {
+        // Narrow adjacent x/y pairs together before separating their axes.
+        const auto horizontal = [&](unsigned j) {
+            const auto& a = slots[i + j].ray;
+            const auto& b = slots[i + j + 1].ray;
+            return __builtin_convertvector(Quad{a.x, a.y, b.x, b.y}, Batch);
+        };
+        const auto first = horizontal(0), last = horizontal(2);
         Ray<Batch> p;
-        for (unsigned j = 0; j < 4; ++j) {
-            const auto& ray = slots[i + j].ray;
-            p.x[j] = static_cast<float>(ray.x);
-            p.y[j] = static_cast<float>(ray.y);
-            p.z[j] = static_cast<float>(ray.z);
-        }
+        p.x = __builtin_shufflevector(first, last, 0, 2, 4, 6);
+        p.y = __builtin_shufflevector(first, last, 1, 3, 5, 7);
+        for (unsigned j = 0; j < 4; ++j) p.z[j] = static_cast<float>(slots[i + j].ray.z);
         const Ray<Batch> projected{p.x, p.y, positive(p.z)};
 #ifdef __ARM_NEON
         // Each comparison fills one lane. SLI keeps the low bits of the
