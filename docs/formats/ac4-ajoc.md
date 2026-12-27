@@ -32,7 +32,7 @@ ooa streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timel
 
 ## 码流选择与身份
 
-[目录](ac4.md#声道与对象声明)支持码流版本 2 和版本 1 的[内嵌呈现](ac4.md#内嵌呈现)。[所选呈现](ac4.md#选择呈现)为已启用的版本 1，含一个本地组和一个[整帧或分片传输](ac4.md#分片对象解码)的音频子流，`b_alternative=0`、`b_ajoc=1`。静态下混的 `b_static_dmx=1`，自适应下混取 0。根据 [Part 2 §6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)，静态下混使用 `audio_data_chan`。自适应下混使用 `var_channel_element`，即使同样包含 5 路全频信号也属于另一种编码。§5.7.2.1 的输入轮换适用于后者。
+[目录](ac4.md#声道与对象声明)支持码流版本 2 和版本 1 的[内嵌呈现](ac4.md#内嵌呈现)。[所选呈现](ac4.md#选择呈现)为已启用的版本 1，含一个本地组，组内[一条或多条音频子流](#多条-a-joc-子流)采用[整帧或分片传输](ac4.md#分片对象解码)，`b_alternative=0`、`b_ajoc=1`。静态下混的 `b_static_dmx=1`，自适应下混取 0。根据 [Part 2 §6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)，静态下混使用 `audio_data_chan`。自适应下混使用 `var_channel_element`，即使同样包含 5 路全频信号也属于另一种编码。§5.7.2.1 的输入轮换适用于后者。
 
 文件摘要中的 `ajoc_downmix_count` 和 `object_count` 分别是末段的核心下混数和全流固定的完整对象数，都计入显式 LFE。若[各段下混数不同](#自适应下混路数变化)，另报 `min_ajoc_downmix_count` 和 `max_ajoc_downmix_count`。统计范围覆盖所有解码完成的编码帧，含预卷和电影时间轴裁去的帧。实际导出的信号数以 `channels` 为准。只有对象导出提供 `objects`。例如 5.1 下混重构出 3 路动态对象和 1 路 LFE，核心和对象命令均报告 `ajoc_downmix_count=6`、`object_count=4`，分别导出 6 路和 4 路。宿主端静态核心下混的 `channel_mode` 为 3 或 4，对象数为零。
 
@@ -40,7 +40,28 @@ ooa streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timel
 
 [Part 2 表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157) 的兼容级别 1、2 允许最多 15 个全频重构对象，级别 3 允许 17 个，级别 7 解除级别限制。Full 默认接收 1–17 个全频对象。级别 7 绑定身份时可[显式选择 30 路上限](ac4-oamd.md#全频信号上限)，干湿声入口可另带 1 路 LFE。一条流的采样率、帧率、分片数、输出路数、独立 LFE 和完整对象数固定。第一帧和序号为 0 的拼接帧默认要求全局独立。显式选择呈现时只要求本路径读取的音频、呈现及对象元数据可独立解码。
 
-[§6.2.1.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=119) 的上混全频数量字段取四位值加一，结果为 16 时继续加上 `variable_bits(3)`。例如 SR15.9.5.1 使用 16 + 14，扩展部分占两个 4 位组。直接编码和 Full 共用 30 路全频上限，Full 使用单条音频子流，矩阵行按上混声明次序交付。
+[§6.2.1.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=119) 的上混全频数量字段取四位值加一，结果为 16 时继续加上 `variable_bits(3)`。例如 SR15.9.5.1 使用 16 + 14，扩展部分占两个 4 位组。直接编码和 Full 共用 30 路全频上限，Full 各子流的矩阵行按上混声明次序交付。
+
+## 多条 A-JOC 子流
+
+[Part 2 §6.2.1.6](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=117) 逐条发送 `b_ajoc` 与对应的上下混声明。ABI 1.131 的 `OOA_CAP_AC4_AJOC_SUBSTREAMS` 接受零标志查询。Python 通过 `library.feature_support('ac4_ajoc_substreams')` 查询。该能力随 A-JOC 重构表提供。选择相应的对象输出模式后，读取器自动按目录组合音频。
+
+| 模式 | 组内输入 | 每个采样点的交付顺序 |
+| --- | --- | --- |
+| 自适应 Core | 全部为自适应下混，每条分别判断是否需要显式 Qin 顺序 | 独立 LFE 在前，各子流按自身的 Qin 顺序排列全频对象 |
+| 自适应 Full | 全部为自适应下混 | 独立 LFE 在前，依次交付各子流的重构行 |
+| 静态干湿声 Full | 各条为 5.0 或 5.1 下混 | 独立 LFE 在前，依次交付各子流的重构行 |
+| 静态干声 Full | 全部为 5.0 下混且每条都只含干声矩阵 | 依次交付各子流的重构行 |
+
+子流次序取组内声明顺序。物理载荷索引可在独立音频帧重排。静态 Core 仍只输出一条子流的 5.0 或 5.1。混合直接编码与 A-JOC、混合两种下混方式，以及多路独立 LFE 返回 `unsupported`。[§6.3.2.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=161) 和[§6.3.2.10.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=163) 要求忽略 A-JOC 声床声明中的 LFE 与 LFE2。`b_lfe` 只标识一路独立低频。[直接编码的同床双低频](ac4.md#直接声床中的双低频)另有明确定义的续接语法。
+
+表 55 的轨道和重构对象限制按组内全频合计计算。OOA 将每组下混分析范围限定为 16 路全频信号，即使兼容级别为 7 也沿用该上限。Full 的 17 路默认或 30 路显式上限同样按组内合计计算。文件摘要的 `ajoc_downmix_count` 和 `object_count` 分别合计下混和重构路数，两者都计入独立 LFE。`max_decorrelators` 取所有帧、所有子流中单个矩阵的最大声明数。
+
+[表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44) 的独立 OAMD 子流可提供全组时序。各条音频子流也可使用自己的时序和渐变。每条子流独立保存 OAMD 预测、对白配置、干湿声矩阵、去相关器、QMF 和重采样历史。更新按采样偏移、输出信号编号排序。同一时刻只有部分信号更新时，其余信号继续原有过渡。槽位中的声床实例和动态对象序号各自从零开始，跨子流连续编号。一个交付块只有一个分布许可，所选声床的有效许可须相同。
+
+序号 0 拼接时，解码器先排空各子流的滤波器，再按新组的声明分配输入和重构行。保持相同的总输出宽度、LFE 模式及 Full 总路数时，可在拼接处更换子流数量和各自的宽度。连续段内每条子流的下混宽度与 Full 输出矩阵行数固定。
+
+[自写向量](../../tests/ac4_adaptive.py)将两路下混和带 LFE 的五路下混放入同组，并交换物理载荷顺序。索引 11 和 13 的 Core、Full 共 132,210 个样值与独立余弦和、QMF、湿声卷积和重采样参考的最大绝对差小于 3.69×10⁻⁹。另以 5.1.4 核对两个时刻分别启动的干声、纯湿声和独立低频，覆盖 −6 dB 跨帧过渡与 −3 dB 低频。静态 Full 与分开解码的 PCM 逐值相同。三条自适应子流的 MP4 向量核对各自的 DSI 配置和跨帧裁剪。商业编码器对照待补。
 
 ## 核心下混
 
@@ -80,14 +101,14 @@ ABI 1.125 支持[按播放布局选择 trim](ac4-oamd.md#按扬声器布局选�
 
 ## 自适应 Core
 
-ABI 1.73 从第一段 OAMD 取得下混时间表和属性，交付 1–16 路全频动态对象与可选 LFE。参见 [Part 2 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44) 和 [§6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)。Core 校验上混控制头后按音频载荷边界跳过上混数据。上混的矩阵、去相关器和第二段属性由 Full 验证。默认接收动态全频对象与可选 LFE。含床或 ISF 的下混需显式请求[信号身份](#信号身份)。旧入口 `ac4-ajoc-core` 继续接收静态 5.0 和 5.1。
+自适应 Core 从 ABI 1.73 起读取第一段 OAMD 的下混时间表和属性，交付 1–16 路全频动态对象与可选 LFE。参见 [Part 2 表 7](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=44) 和 [§6.2.3.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=127)。Core 校验上混控制头后按音频载荷边界跳过上混数据。上混的矩阵、去相关器和第二段属性由 Full 验证。默认接收动态全频对象与可选 LFE。含床或 ISF 的下混需显式请求[信号身份](#信号身份)。旧入口 `ac4-ajoc-core` 继续接收静态 5.0 和 5.1。
 
-| 全频下混 | 文件工具 | C 创建标志 | Python |
+| 每条子流的全频下混 | 文件工具 | C 创建标志 | Python |
 | --- | --- | --- | --- |
 | 1–3 路 | `ac4-ajoc-adaptive-core` | `OOA_AC4_AJOC_ADAPTIVE_CORE` | `ajoc="adaptive_core"` |
 | 1–16 路，显式选 Qin | `ac4-ajoc-adaptive-core-qin` | 上述标志按位或 `OOA_AC4_AJOC_QIN_ORDER` | `ajoc="adaptive_core", qin_order=True` |
 
-四路起，两种轨序出现差别。OOA 的 Qin 约定采用 [§5.8.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=96) 中 Core 对白处理的输入索引，按轮换后的顺序配对第一段 OAMD。LFE 单列在前。四路及以上全频输入须显式选择此约定。[独立解码器对照](../../tools/ac4_interop/README.md)覆盖两种奇数编组和十六路下混。厂商编码的独立定位参考仍待核对。
+在单条子流内部，四路起两种轨序出现差别。OOA 的 Qin 约定采用 [§5.8.2.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=96) 中 Core 对白处理的输入索引，按轮换后的顺序配对第一段 OAMD。LFE 单列在前。任一条子流有四路及以上全频输入时须显式选择此约定。[独立解码器对照](../../tools/ac4_interop/README.md)覆盖两种奇数编组和十六路下混。厂商编码的独立定位参考仍待核对。
 
 Core 和 Full 从同一帧时刻开始，按 [§4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 与 [§§4.8.7–8](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=53) 经过 QMF 分析、合成及采样率转换。Core 将全频轨直接送到合成滤波器，旁通混合矩阵与去相关器。帧率索引 0–13 直接可用，和 Full 一样预读 1–3 个 AU，段尾反复排空至 `OOA_END`。文件摘要的 `profile` 为 `ac4_ajoc_adaptive_core`，`stage` 为 `ajoc_core_qmf` 或 `resampled_ajoc_core_qmf`，`downmix_order` 为 `qin`。`objects` 和 `channels` 是实际交付数，`object_count` 仍指目录声明的 Full 信号数。
 
@@ -100,7 +121,7 @@ ABI 1.109 可按每个输出块的 `slots` 区分声床、ISF、动态对象和�
 | 自适应 Core | 下混分配、第一段 OAMD | 下混轨序，四路起显式选 Qin |
 | 干声、干湿声或自适应 Full | 上混分配、第二段 OAMD | 重构矩阵的行顺序 |
 
-每段可声明一组声床或 ISF，后接零个或多个动态对象。两段的分配相互独立。读取器按所选输出的声明判断是否含[分布床](ac4-oamd.md#分布床)。例如下混是立体声床，上混重构三个动态点，公共分布标志为 1 时只有自适应 Core 需要显式允许分布床。`b_lfe` 单独声明的 LFE 不计作声床。[表 66](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=166) 的逐路分配在绑定时要求角色序号严格递增。
+每条子流可在下混和上混段分别声明一组声床或 ISF，后接零个或多个动态对象。两段的分配相互独立。读取器按所选输出的声明判断是否含[分布床](ac4-oamd.md#分布床)。例如下混是立体声床，上混重构三个动态点，公共分布标志为 1 时只有自适应 Core 需要显式允许分布床。`b_lfe` 单独声明的 LFE 不计作声床。[表 66](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=166) 的逐路分配在绑定时要求角色序号严格递增。
 
 ```sh
 ooa streams decode ac4-ajoc-adaptive-core-qin input.ac4 downmix.f32le --assignment distributed

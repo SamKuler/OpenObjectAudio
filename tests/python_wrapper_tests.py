@@ -222,6 +222,7 @@ class WrapperTests(unittest.TestCase):
         if abi >= (1, 131):
             self.assertIs(report["oar_external_filters"], features["oar_render"])
             self.assertIs(report["mpegh_fd_bed_hoa"], features["mpegh_fd_hoa"])
+            self.assertIs(features["ac4_ajoc_substreams"], features["ac4_ajoc_group_timing"])
         if abi >= (1, 130):
             self.assertIs(report["iamf_headphone_layers"], features["iamf_decode"])
             self.assertIs(report["ac4_oamd_balance"], features["ac4_oamd"])

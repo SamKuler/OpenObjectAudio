@@ -163,7 +163,7 @@ private:
         std::vector<Ac4Assembler> audio;
     };
     Result submit(const Input& input, const Ac4Group& group, Output output,
-                  const std::vector<OamdSlot>& slots = {}, std::optional<bool> distribution = {});
+                  const std::vector<OamdSlot>& slots = {});
     Result decode_audio(const Ac4Frame& transport, const Ac4Presentation& program,
                         const Ac4Group& group, Output output, Payload data, std::span<const OamdSlot> direct_slots);
     std::optional<Fragments> fragments_;
@@ -195,15 +195,23 @@ private:
     // DRC and the first substream stay in config_.
     std::vector<ToolConfig> lane_configs_;
     std::vector<unsigned> widths_; // Coded signals per substream in the current segment.
-    std::optional<unsigned> lfe_;  // Direct LFE transform plane before reordering.
+    std::optional<unsigned> lfe_; // Direct transform plane or A-JOC output before reordering.
     std::vector<OamdSlot> bound_slots_; // Coded identities for one continuous segment.
     OamdState oamd_;
     std::optional<Resampler> resampler_;
 #ifdef OOA_HAVE_AC4_AJOC
     OamdState downmix_oamd_;
-    AjocState matrix_;
-    std::optional<AjocQmf> qmf_;
-    unsigned dialogue_objects_{};
+    struct AjocLane {
+        OamdState downmix, upmix;
+        AjocState matrix;
+        unsigned dialogue_objects{};
+    };
+    std::vector<AjocLane> ajoc_;
+    // Direct objects share one bypass bank. A-JOC needs one matrix,
+    // set of decorrelators and pair of OAMD histories per substream.
+    std::vector<AjocQmf> qmf_;
+    std::vector<float> filter(std::span<const float> input, std::span<AjocFrame> controls = {},
+                              const FrameClock::Interval* interval = nullptr);
     // A splice can complete up to three old intervals at once. Feed
     // these out while the fresh analysis bank is being primed.
     std::vector<std::vector<float>> closing_;

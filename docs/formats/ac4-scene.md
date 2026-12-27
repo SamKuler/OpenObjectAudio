@@ -16,6 +16,8 @@
 | [自适应 A-JOC](ac4-ajoc.md#自适应下混) 重构对象 | 1.72 | `ac4_ajoc_adaptive` | `library.ac4_reader(ajoc="adaptive")` |
 | [自适应 Core](ac4-ajoc.md#自适应-core) 下混对象 | 1.73 | `ac4_ajoc_adaptive_core` | `library.ac4_reader(ajoc="adaptive_core", qin_order=True)` |
 
+ABI 1.131 的 `ac4_ajoc_substreams` 支持[同组多条 A-JOC 子流](ac4-ajoc.md#多条-a-joc-子流)的对象输出。各条子流可沿用组时序或分别给出更新时间。渲染器按输出信号编号延续各自的增益和位置过渡，独立 LFE 固定在第 0 路。
+
 ABI 1.109 起，以下读取器可交付[信号槽位](../PYTHON.md#ac-4-信号槽位)。默认 `bind_slots=False` 沿用动态点对象和可选独立 LFE 的输出范围。
 
 | 来源 | 附加能力 | 读取器 |

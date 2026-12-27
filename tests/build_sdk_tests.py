@@ -597,7 +597,8 @@ with zipfile.ZipFile(inputs.part1) as a, zipfile.ZipFile(inputs.part2) as b:
             core = self.report("core")
             self.assertEqual(core["build_tree"], "reused")
             ajoc = ["ac4_ajoc_objects", "ac4_ajoc_wet", "ac4_ajoc_rates", "ac4_ajoc_adaptive",
-                    "ac4_ajoc_adaptive_core", "ac4_direct_qmf", "ac4_ajoc_group_timing", "ac4_ajoc_slots"]
+                    "ac4_ajoc_adaptive_core", "ac4_direct_qmf", "ac4_ajoc_group_timing", "ac4_ajoc_slots",
+                    "ac4_ajoc_substreams"]
             self.assertEqual(report["features"], [*core["features"], *ajoc])
             self.assertIn("-DOOA_AC4_AJOC_TABLES_DIR=", core["cmake_configure"])
             self.assertIn("-DOOA_ETSI_ISF_ARCHIVE=", core["cmake_configure"])
@@ -2191,7 +2192,8 @@ class PackageTests(unittest.TestCase):
             return self.package("slots")
 
         for minor, additions in ((109, ["ac4_direct_slots", "ac4_ajoc_slots"]),
-                                 (112, ["ac4_distributed_beds"])):
+                                 (112, ["ac4_distributed_beds"]),
+                                 (131, ["ac4_ajoc_substreams"])):
             with self.subTest(minor=minor):
                 package(minor - 1, previous)
                 with self.assertRaisesRegex(build_sdk.BuildError, additions[-1]):

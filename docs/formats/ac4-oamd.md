@@ -11,7 +11,7 @@
 | [静态 5.0 下混的 A-JOC 干声重构](ac4-ajoc.md) | 1.65 | `OOA_CAP_AC4_AJOC_OBJECTS` | `OOA_AC4_AJOC_OBJECTS` |
 | [静态 5.0 或 5.1 的 A-JOC 干湿声重构](ac4-ajoc.md) | 1.66 | `OOA_CAP_AC4_AJOC_WET` | `OOA_AC4_AJOC_WET` |
 | [自适应下混重构](ac4-ajoc.md#自适应下混) | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` |
-| [自适应 Core](ac4-ajoc.md#自适应-core) | 1.73 | `OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` | `OOA_AC4_AJOC_ADAPTIVE_CORE`，四路及以上全频输入另加 `OOA_AC4_AJOC_QIN_ORDER` |
+| [自适应 Core](ac4-ajoc.md#自适应-core) | 1.73 | `OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` | `OOA_AC4_AJOC_ADAPTIVE_CORE`，任一子流含四路及以上全频输入时另加 `OOA_AC4_AJOC_QIN_ORDER` |
 
 ## 信号与时刻
 
@@ -22,7 +22,7 @@
 
 按 [§§6.3.9.4–5](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=188)，属性按码流的对象顺序传输。直接编码的全频信号采用[立体声与多声道处理后的输出次序](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=173)，A-JOC Full 全频对象采用重构矩阵行序。输出含 LFE 时，`channel_mode=OOA_AC4_OBJECT_SIGNALS_LFE_FIRST`，第 0 路为 LFE，全频对象从第 1 路开始。LFE 参与活动状态、增益、优先级和时序更新，位置仅适用于动态点对象。`signal_index` 从 0 开始，指向 `pcm[t * channels + signal_index]`，其中 `t` 是块内采样点序号。对象编号只在当前流中标识信号，扬声器布局由渲染端选择。
 
-码流依次存储每个对象的全部更新。[解析器](../../src/ac4/oamd.cpp)按更新时刻排序，同一时刻按 `signal_index` 递增。若本帧有 `n` 个更新时刻，`object_update_count = n × channels`，每个对象每次都给出完整的属性值。
+码流依次存储每个对象的全部更新。[解析器](../../src/ac4/oamd.cpp)按更新时刻排序，同一时刻按 `signal_index` 递增。直接编码使用统一时序。若本帧有 `n` 个更新时刻，`object_update_count = n × channels`。对于[同组多条 A-JOC 子流](ac4-ajoc.md#多条-a-joc-子流)，每条子流按自己的时序给出全部局部信号的属性。总更新数为各子流更新次数与各自输出路数的乘积之和。宿主按 `signal_index` 逐条应用更新，继续沿用其他信号的状态。
 
 按 [§5.9 图 10](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=98) 和 [§6.3.9.3 表 92–95](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=185) 换算时序。
 

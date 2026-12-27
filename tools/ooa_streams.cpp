@@ -1762,7 +1762,9 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         if (!result.error.empty()) fail(group_offset, result.error);
         if (decoder.assembling()) return;
         if (core || adaptive_core || reconstruct) {
-            downmix_count = info.groups[input.program().groups.front()].audio.front().ajoc_downmix_count;
+            downmix_count = 0;
+            for (const auto& audio : info.groups[input.program().groups.front()].audio)
+                downmix_count += audio.ajoc_downmix_count;
             min_downmix = std::min(min_downmix, downmix_count);
             max_downmix = std::max(max_downmix, downmix_count);
         }

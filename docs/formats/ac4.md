@@ -81,7 +81,7 @@ ooa streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 `--presentation-id` 按显式 ID 逐帧查找同一呈现，允许目录换序。Part 1 的归属 ID 可能重复，按 ID 查询要求唯一匹配。`--presentation` 从 0 开始，裸流取 TOC 位置，[MP4](ac4-mp4.md#从容器选择呈现) 有 DSI v1 时取容器位置。单呈现输入可省略选择参数。解码摘要中的 `presentation_index`、`presentation_count` 和 `presentation_id` 描述首个编码帧的 TOC，预卷保留该起点。缺少标识时 ID 为 `null`。
 
-[Part 2 §4.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=40)允许目录顺序和数量变化。libooa 只解码选中的已启用呈现，所需音频范围和模式由相应的解码命令决定。声道及 A-JOC 解码默认使用一个本地组内的一个音频子流，[直接对象](#多子流直接对象)可由同组多条子流组成。`ac4-mix` 读取两个声道组，支持[主节目与解说混合](#主节目与解说混合)。替代呈现仍待实现。[跨 PID 组装](#跨-pid-组装)只交付子流，尚未接入解码。
+[Part 2 §4.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=40)允许目录顺序和数量变化。libooa 只解码选中的已启用呈现，所需音频范围和模式由相应的解码命令决定。单组声道解码和静态 A-JOC Core 使用一个本地音频子流。[直接对象](#多子流直接对象)和 [A-JOC 对象输出](ac4-ajoc.md#多条-a-joc-子流)可由同组多条子流组成。`ac4-mix` 读取两个声道组，支持[主节目与解说混合](#主节目与解说混合)。替代呈现仍待实现。[跨 PID 组装](#跨-pid-组装)只交付子流，尚未接入解码。
 
 - 显式选择时，其他呈现可以处于相依帧或分片中段。所选音频、呈现元数据和解码所需的 OAMD 必须能独立起播。输出块的 `independent` 保留全局标志。
 - 显式选择时锁定所选 ID。按位置选择后 ID 改变、匹配项缺失或禁用时停止解码。省略选择器时，唯一呈现可在独立帧建立新身份。两种入口都按音频、呈现和 OAMD 的实际来源管理历史。相依载荷更换来源返回 `OOA_UNSUPPORTED`。独立帧允许重排物理槽位。序号 0 开始新的拼接段，清空旧对象位置。
@@ -159,7 +159,7 @@ EMDF 子流按 [Part 1 表 18](https://www.etsi.org/deliver/etsi_ts/103100_10319
 
 ### 分片对象解码
 
-版本 2 码流和[内嵌呈现](#内嵌呈现)可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现、单个本地组、一个 SIMPLE/ASF 音频子流，或同组的多条[直接对象子流](#多子流直接对象)，可带[独立 LFE](#直接对象的独立-lfe) 或[同床两路低频](#直接声床中的双低频)。`rate_factor` 固定为 1。支持[声道组](#part-2-声道组)、[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
+版本 2 码流和[内嵌呈现](#内嵌呈现)可将一个编码帧拆成 2 或 4 个传输帧。解码范围为单个已启用的版本 1 呈现和一个本地组。组内各音频子流采用 SIMPLE/ASF。多子流组可选[直接对象](#多子流直接对象)或 [A-JOC](ac4-ajoc.md#多条-a-joc-子流)。直接编码可带[独立 LFE](#直接对象的独立-lfe) 或[同床两路低频](#直接声床中的双低频)。`rate_factor` 固定为 1。支持[声道组](#part-2-声道组)、[直接对象](#直接编码的动态对象)、[静态与自适应 A-JOC](ac4-ajoc.md) 及各自的对象更新。多 PID、独立 EMDF 子流和高频扩展仍待支持。
 
 | 每个编码帧的传输帧数 | 传输索引 `frame_rate_index` | 对应的编码索引 `audio_frame_rate_index` |
 | ---: | --- | --- |
@@ -186,7 +186,7 @@ EMDF 子流按 [Part 1 表 18](https://www.etsi.org/deliver/etsi_ts/103100_10319
 
 ## A-JOC 下混与对象重构
 
-同一个静态 A-JOC 音频子流可分别导出下混声道或重构对象。自适应下混可交付[下混对象](ac4-ajoc.md#自适应-core)或[重构对象](ac4-ajoc.md#自适应下混)。各入口均要求一个已启用的版本 1 呈现、一个本地音频子流和 SIMPLE/ASF 编码，可选[分片传输](#分片对象解码)。
+同一个静态 A-JOC 音频子流可分别导出下混声道或重构对象。自适应下混可交付[下混对象](ac4-ajoc.md#自适应-core)或[重构对象](ac4-ajoc.md#自适应下混)。各入口均要求一个已启用的版本 1 呈现、一个本地组和 SIMPLE/ASF 编码，可选[分片传输](#分片对象解码)。静态 Core 使用一条音频子流，三种 Full 及自适应 Core 支持[同组多条 A-JOC 子流](ac4-ajoc.md#多条-a-joc-子流)。
 
 | 命令 | 交付内容 |
 | --- | --- |
@@ -195,7 +195,7 @@ EMDF 子流按 [Part 1 表 18](https://www.etsi.org/deliver/etsi_ts/103100_10319
 | `ooa streams decode ac4-ajoc-wet input.ac4 signals.f32le` | 同一帧率和时序，支持静态 5.0 或 5.1、0–7 个去相关器。带 LFE 时先交付该路，再交付全频对象，默认上限为 17 路 |
 | `ooa streams decode ac4-ajoc-adaptive input.ac4 signals.f32le` | 以 1–16 路自适应下混和可选 LFE 重构动态对象。两段均可使用组时序，上混还可继承本帧的下混时序 |
 
-兼容级别 7 的 Full 可用 `--assignment declared` 或 `--assignment distributed` 选择[最多 30 路全频信号](ac4-oamd.md#全频信号上限)。自适应 Core 和 Full 的[信号身份](ac4-ajoc.md#信号身份)可包含声床、ISF 和动态点。自适应 Core 使用 `ooa streams decode ac4-ajoc-adaptive-core`，四路及以上全频下混选用 `ac4-ajoc-adaptive-core-qin`。两个 Core 模式均按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。Full 在索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
+兼容级别 7 的 Full 可用 `--assignment declared` 或 `--assignment distributed` 选择[最多 30 路全频信号](ac4-oamd.md#全频信号上限)。自适应 Core 和 Full 的[信号身份](ac4-ajoc.md#信号身份)可包含声床、ISF 和动态点。自适应 Core 使用 `ooa streams decode ac4-ajoc-adaptive-core`，单条子流含四路及以上全频下混时选用 `ac4-ajoc-adaptive-core-qin`。两个 Core 模式均按 `audio_size` 跳过上混载荷。对象解码逐行读取矩阵，按时隙和子带重构，再合成为 PCM。宿主使用 `OOA_AC4_AJOC_OBJECTS`、`OOA_AC4_AJOC_WET` 或 `OOA_AC4_AJOC_ADAPTIVE` 时随每块 PCM 获取对象更新。Full 在索引 0–12 还须启用 `OOA_AC4_AJOC_RATES`，逐块排空至 `OOA_END`。详见 [A-JOC 适用范围、QMF 时钟和验证向量](ac4-ajoc.md)。
 
 ## 直接编码的动态对象
 
@@ -264,7 +264,7 @@ ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 
 - 起始帧要求所有子流独立。所有子流和呈现、OAMD 都独立时须设置全局 I 帧标志。
 - 每个连续段固定子流数和每条子流的对象数，可在[独立拼接](#对象信号的独立拼接)时重新编组。按[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)，兼容级别 1、2、3 分别允许 6、8、10 路全频对象。级别 7 在表中不限轨数，libooa 默认接收 1–17 路全频对象，绑定身份时可[显式扩展至 30 路](ac4-oamd.md#全频信号上限)，可另带 1 路 LFE 或同床的 LFE 与 LFE2。
 - 分片传输时每条子流按自己的物理位置单独重组，各子流的片边界可以不同，允许空片。同组子流共享呈现的分片数，同一传输帧内收齐后一次解码。单元内子流换槽、漏片或错位返回错误，诊断位置为该编码帧首片的起点。
-- 动态对象、床和 ISF 共用全频路数上限，`rate_fraction` 为 1、2、4。单路低频可由[动态子流](#直接对象的独立-lfe)或[声床](#直接声床中的单个-lfe)声明，双路低频须由[同一声床](#直接声床中的双低频)声明。A-JOC 与声道组的多子流组合返回 `unsupported`。
+- 动态对象、床和 ISF 共用全频路数上限，`rate_fraction` 为 1、2、4。单路低频可由[动态子流](#直接对象的独立-lfe)或[声床](#直接声床中的单个-lfe)声明，双路低频须由[同一声床](#直接声床中的双低频)声明。直接编码与 A-JOC 混在同一组时返回 `unsupported`。[全组 A-JOC](ac4-ajoc.md#多条-a-joc-子流)使用独立的对象输出模式。
 - ABI 1.103 起，宿主查询 `OOA_CAP_AC4_DIRECT_SUBSTREAMS`（Python 为 `ac4_direct_substreams`），按[三档能力](../HOST_API.md#ac-4-的-c-接口)区分未构建、单子流和同组多子流的库。该能力不增加创建标志，也不放开 LFE。同为 ABI 1.100，`b60ecd5` 之前构建的库拒绝多子流组，之后构建的库能解码，因此支持直接对象的旧库按单子流对待。
 
 [30 路向量](../../tests/ac4_objects_host.py)将六个独立的 5.0 元素接成 SR15.9.5.1。在独立帧交换物理槽位，逐信号核对余弦合成结果。另以同床双低频和五条动态子流组成 32 路，核对分布标志、低频信号和四片传输下的重采样、预卷及排空。[容器测试](../../tests/ac4_direct_substreams_mp4.py)将六条 ISF 子流的同一段编码音频分别放入普通和分片 MP4，逐字节与整帧 QMF 输出比较。

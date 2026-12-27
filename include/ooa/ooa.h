@@ -303,7 +303,10 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        /* ABI 1.109. Signal identities in direct AC-4 object groups. */
        OOA_CAP_AC4_DIRECT_SLOTS,
        /* ABI 1.112. Zero flags. Also query the selected slot mode. */
-       OOA_CAP_AC4_DISTRIBUTED_BEDS };
+       OOA_CAP_AC4_DISTRIBUTED_BEDS,
+       /* ABI 1.131. Query with zero flags for multiple A-JOC substreams
+          within one group. Query adaptive Core or the selected Full mode separately. */
+       OOA_CAP_AC4_AJOC_SUBSTREAMS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */

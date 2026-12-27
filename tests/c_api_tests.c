@@ -288,7 +288,12 @@ static void test_prefix(void) {
     info.struct_size = offsetof(ooa_capability_info, supported) + sizeof(info.supported);
 #if OOA_ABI_MINOR >= 109
 #if OOA_ABI_MINOR >= 112
+#if OOA_ABI_MINOR >= 131
+    const uint32_t last_feature = OOA_CAP_AC4_AJOC_SUBSTREAMS;
+    CHECK(supports(OOA_CAP_AC4_AJOC_SUBSTREAMS) == supports(OOA_CAP_AC4_AJOC_GROUP_TIMING));
+#else
     const uint32_t last_feature = OOA_CAP_AC4_DISTRIBUTED_BEDS;
+#endif
     CHECK(supports(OOA_CAP_AC4_DISTRIBUTED_BEDS) == supports(OOA_CAP_AC4_DIRECT_SLOTS));
 #else
     const uint32_t last_feature = OOA_CAP_AC4_DIRECT_SLOTS;

@@ -20,6 +20,7 @@ public:
                      unsigned index = 13, unsigned inputs = 5);
 
     [[nodiscard]] unsigned lookahead() const noexcept { return lookahead_; }
+    [[nodiscard]] unsigned outputs() const noexcept { return static_cast<unsigned>(synthesis_.size()); }
     [[nodiscard]] unsigned pending_count() const noexcept { return static_cast<unsigned>(pending_.size()); }
     [[nodiscard]] std::vector<float> push(std::span<const float> interleaved, AjocFrame frame,
                                           FrameClock::Interval interval = {});
