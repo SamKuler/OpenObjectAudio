@@ -441,11 +441,11 @@ struct PowerSum {
 
     template<const auto& hull, bool Fold51 = false, bool Retry = true>
     OOA_PSR_INLINE bool add_face(Ray<T> p, T weight, RayHint* hint) noexcept {
-        if (!hint || hint->first >= hull.triangles.size()) return false;
+        if (!hint || hint->first >= hull.triangles.size()) [[unlikely]] return false;
         const auto& a = hull.triangles[hint->first];
         if ((single_face_mask<hull> >> hint->first) & 1u) {
             const auto g = a.solve(p);
-            if (inside(g)) {
+            if (inside(g)) [[likely]] {
                 integrate_face<Fold51>(hull, hint->first, std::array{g[2], g[1], g[0]}, weight);
                 return true;
             }
@@ -457,7 +457,7 @@ struct PowerSum {
                 if (other < table.faces.size()) {
                     const auto& face = table.faces[hint->first - table.begin][other];
                     Quad gains;
-                    if (face.solve(p, gains)) {
+                    if (face.solve(p, gains)) [[likely]] {
                         const auto start = face.start;
                         constexpr auto rear = table.rear;
                         // Preserve the dense solver's ascending summation order.
@@ -488,9 +488,10 @@ struct PowerSum {
             }
         }
 #ifdef OOA_PSR_PAIRED
-        if constexpr (Retry && !std::is_same_v<T, double>) {
-            // A seek can cross several faces. Test the first ray's bin
-            // against all lanes before falling back to scalar searches.
+        if constexpr (Retry && (!Fold51 || !std::is_same_v<T, double>)) {
+            // Crossing the equator can leave a virtual arc in an upper
+            // ray's hint. Recheck the current direction's bin against
+            // every lane. Scalar 5.1 uses one hull on both sides.
             auto next = hull.seed(p);
             if (add_face<hull, Fold51, false>(p, weight, &next)) {
                 *hint = next;

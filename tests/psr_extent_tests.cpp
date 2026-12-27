@@ -611,6 +611,31 @@ void virtual_sides(PsrLayout layout, const auto& equator, const auto& hull, cons
     }
 }
 
+#ifdef OOA_PSR_PAIRED
+// The last virtual arc can have the same numeric index as an unrelated
+// upper triangle. Only a strict hit may replace the ordered search.
+template<const auto& upper>
+void enter_upper(PsrLayout layout, const auto& ring, const auto& equator) {
+    using namespace ooa::detail::psr;
+    for (const auto& arc : ring.arcs) {
+        const auto a = equator[arc.i], b = equator[arc.j];
+        const Vector p{.625 * a.x + .375 * b.x, .625 * a.y + .375 * b.y, .01};
+        RayHint hint;
+        Accumulator moving;
+        moving.add(layout, {p.x, p.y, -p.z}, .4, &hint);
+        auto expected = moving;
+        auto edge = hint;
+        if (moving.add_face<upper>({p.x, p.y, epsilon}, .6, &edge))
+            throw std::runtime_error("accepted an upper face at the equator tolerance");
+        RayHint canonical{UINT8_MAX, UINT8_MAX};
+        expected.add(layout, p, .6, &canonical);
+        if (!moving.add_face<upper>(p, .6, &hint) || hint.first != canonical.first || hint.second != canonical.second ||
+            moving.power != expected.power || moving.total != expected.total)
+            throw std::runtime_error("virtual arc to upper face transition");
+    }
+}
+#endif
+
 // Enter each upper face, move within it and leave across each edge.
 // On quadrilaterals this also crosses each interior diagonal while
 // the other split can still cover the ray.
@@ -678,6 +703,8 @@ int main() {
         restarted_grids();
 #ifdef OOA_PSR_PAIRED
         inactive_cap_grids();
+        enter_upper<upper54>(PsrLayout::surround_5_1_4, virtual5, equator5);
+        enter_upper<upper74>(PsrLayout::surround_7_1_4, virtual7, equator7);
         polar_sectors(virtual5);
         polar_sectors(virtual7);
         paired_folds<PsrLayout::surround_5_1_4>(equator5, virtual5, folds5);
