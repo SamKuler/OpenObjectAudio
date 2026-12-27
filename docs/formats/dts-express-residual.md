@@ -13,7 +13,7 @@
 
 [离线脚本](../../tests/dts_express_subwoofa.py)使用独立进程运行上述版本的 Subwoofa 和 FFmpeg 9.1。每种布局写入 48 kHz、24 位的独立单声道 WAV。全频声道各有一个主测量频率及两个较弱的高频分量，LFE 用 61 Hz。每条流有六个 4,096 样本的 AU。
 
-11 条流共 884,736 个声道样值。OOA 每路的主频都与输入落在同一个 FFT 频点。预卷三个 AU 后的 PCM 与连续解码对应区间逐位相同。下表的相关系数是各全频声道输出与原始输入的零时移归一化内积。LFE 有独立的插值滤波器，两组 LFE 相对 FFmpeg 的信噪比均为 58.67 dB。
+默认位宽下的 11 条流共 884,736 个声道样值。OOA 每路的主频都与输入落在同一个 FFT 频点。预卷三个 AU 后的 PCM 与连续解码对应区间逐位相同。下表的相关系数是各全频声道输出与原始输入的零时移归一化内积。LFE 有独立的插值滤波器，两组 LFE 相对 FFmpeg 的信噪比均为 58.67 dB。
 
 | 布局 | 码率（kb/s） | 最低输入相关系数 | 相对 FFmpeg 的最低逐路信噪比（dB） |
 | --- | ---: | ---: | ---: |
@@ -28,8 +28,6 @@
 | 5.0 | 512 | 0.980 | 7.41 |
 | 5.1 | 384 | 0.915 | 15.55 |
 | 5.1 | 768 | 0.995 | −6.33 |
-
-另测的 5.1、192 kb/s 流在初始化头中标记了 24 位，LFE 块只有 35 字节。按[表 9-36 和 9-37](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=186)的 24 位预测值、8 位步长索引和 64 个 6 位码，需要 52 字节。该输入返回 `invalid_dts_lbr_lfe_size`，单列在成功对照之外。
 
 ### 高码率下的跨帧音调
 
@@ -50,6 +48,23 @@ FFmpeg 9.1 先将整帧音调写入 [512 项环形缓冲](https://github.com/FFm
 ### 中置声道的缺失样本
 
 [§9.6.3.6](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=184)以伪随机值填充缺失的残差样本。5.1、384 kb/s 首帧的中置第 11 带缺少样本。移动 TS2 的三字节零尾后，两套解码器的输出各自保持不变。仅补入该带时，解码器间的中置信噪比从 15.55 提升到 37.77 dB，改补第 12 带则为 15.57 dB。补带会改变信号，只用于定位差异。商业编码流互通仍待独立验证。
+
+### 指定 LFE 预测位宽
+
+默认使用[表 9-6 的节目位宽](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=158)。在 48 kHz 的 4,096 样本帧中，[表 9-36 和 9-37](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=186)的 16 位预测值、8 位步长索引和 64 个 4 位差值占 35 字节。24 位预测值与 6 位差值占 52 字节。完整的窄编码也可能是截短的宽编码前缀，默认遇到声明与块长冲突时返回 `invalid_dts_lbr_lfe_size`。
+
+已从编码端确认低频精度时，离线导出可用 `--lbr-lfe-bits 16` 或 `--lbr-lfe-bits 24` 指定整段的低频预测位宽。
+
+```sh
+ooa streams inspect dts input.dtshd
+ooa streams decode dts-express input.dtshd output.f32le --lbr-lfe-bits 16
+```
+
+检查结果的 `assets[].lbr.declared_bits` 来自初始化头，`lfe_bytes` 是通过块解析的低频载荷长度。导出摘要用 `lbr_lfe_bits_override` 标明显式选择。该选项适用于输出低频的 `dts-express`、`dts-express-coded` 和 `dts-express-ecs-v1`。位宽受 ExSS 精度上限约束，块长、校验和、步长索引及插值倍率仍按所选格式检查。自动解码、C 接口和 Python 读取器沿用节目声明。
+
+Subwoofa f87f512 按[扣除 ExSS 头的载荷码率](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/native.rs#L139-L150)选择[低频编码精度](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/encoder.rs#L71-L72)，[初始化头](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/encoder.rs#L479-L490)始终标记 24 位。7 条使用 16 位低频的 5.1 原始流在显式选择后，共 1,032,192 个输出值与仅修正初始化位的对照逐位一致。低频相对 FFmpeg 9.1 的信噪比为 58.70 dB。其余 6 条宽编码沿用默认设置。13 条流另验证了 Matroska、MP4、分片 MP4 的编码顺序导出和三个 AU 的预卷。
+
+[外部编码回归](../../tests/dts_express_subwoofa.py)在上表之外用 256 kb/s 验证显式选择，最低输入相关系数为 0.935。另测的 192 kb/s 文件首帧触发编码端[静音残差和音调舍弃](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/encoder.rs#L413-L432)。OOA 与 FFmpeg 在该文件上的最低逐路信噪比为 43.43 dB，两者与母带的最低相关系数均为 0.738。
 
 ## 复跑
 

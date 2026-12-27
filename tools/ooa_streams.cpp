@@ -294,6 +294,7 @@ void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd, dts::lbr::I
         constexpr const char* ratios[]{"reserved", "2/3", "1/2", "1/3", "1/4", "1", "1/8", "reserved"};
         std::cout << R"(,"major":)" << (init.version >> 8) << R"(,"minor":)" << (init.version & 255)
                   << R"(,"speaker_mask":)" << init.groups
+                  << R"(,"declared_bits":)" << (init.flags & 1 ? 24 : 16)
                   << R"(,"original_bitrate":)" << init.original_bitrate
                   << R"(,"scaled_bitrate":)" << init.scaled_bitrate
                   << R"(,"stereo_downmix":)" << bool(init.flags & 0x20)
@@ -316,6 +317,7 @@ void print_lbr(Bytes data, std::size_t header, const DtsHdFrame& hd, dts::lbr::I
     try {
         const auto chunks = dts::lbr::frame_chunks(data.subspan(header));
         std::cout << R"(,"ecs_bytes":)" << chunks[11].size();
+        if (!chunks[10].empty()) std::cout << R"(,"lfe_bytes":)" << chunks[10].size();
         // The replacement branch belongs to the stereo flag alone. With
         // both flags Table 9-38 does not say which branch is coded.
         if ((last.flags & 0x60) == 0x40 && !chunks[11].empty()) print_lbr_downmix(chunks[11], last);
@@ -2628,6 +2630,8 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
     };
     if constexpr (requires { decoder.lbr_order(); }) {
         const auto& order = decoder.lbr_order();
+        if (const auto bits = decoder.lfe_bits_override())
+            summary << R"(,"lbr_lfe_bits_override":)" << *bits;
         if (!order.source.empty()) {
             summary << R"(,"lbr_source_order":)";
             roles(order.source);
@@ -2795,6 +2799,7 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_DTS_LBR
     "dts-express-stereo requires an embedded stereo mix in the selected LBR asset.\n"
     "dts-express-coded exports full-band slots in coding order, then LFE if present.\n"
+    "For Express with LFE output, --lbr-lfe-bits 16|24 specifies the ADPCM predictor width.\n"
     "dts-express --lbr-source-order NAME,... binds full-band slots. For a multichannel ECS,\n"
     "    mark the slots outside the embedded 5.1 mix with _.\n"
     "dts-express-ecs-v1 requires --lbr-source-order NAME,... and --lbr-contributors NAME,...\n"
@@ -2879,6 +2884,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool express = lbr != std::end(express_modes);
     const bool express_ecs = express && lbr->mode == LbrMix::ecs_v1;
     std::optional<std::string_view> lbr_source, lbr_contributors;
+    std::optional<unsigned> lbr_lfe_bits;
 #else
     constexpr bool express = false;
 #endif
@@ -2946,7 +2952,7 @@ int ooa_streams_main(int argc, char** argv) {
                arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
                arg == "--external" || arg == "--external-presentation" ||
-               arg == "--lbr-source-order" || arg == "--lbr-contributors" ||
+               arg == "--lbr-source-order" || arg == "--lbr-contributors" || arg == "--lbr-lfe-bits" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
                arg == "--ace-lts-flag" || arg == "--ace-masking" || arg == "--ace-source-order" ||
                arg == "--ace-trace" || arg == "--ace-calibration" || arg == "--chunk-frames" ||
@@ -3105,6 +3111,12 @@ int ooa_streams_main(int argc, char** argv) {
             return 2;
         }
 #ifdef OOA_HAVE_DTS_LBR
+        if (decoding && express && lbr->mode != LbrMix::embedded_stereo && !lbr_lfe_bits &&
+            std::string_view(argv[i]) == "--lbr-lfe-bits") {
+            if (parse_count(argv[i + 1], lbr_lfe_bits) && (*lbr_lfe_bits == 16 || *lbr_lfe_bits == 24)) continue;
+            std::cerr << "expected 16 or 24 for --lbr-lfe-bits\n";
+            return 2;
+        }
         if (decoding && (format == "dts-express" || express_ecs) && !lbr_source &&
             std::string_view(argv[i]) == "--lbr-source-order") {
             lbr_source = argv[i + 1];
@@ -3405,7 +3417,8 @@ int ooa_streams_main(int argc, char** argv) {
                 if (lbr_source) order.source = cli::source_order(*lbr_source, 10);
                 if (lbr_contributors) order.contributors = cli::source_order(*lbr_contributors, 8);
                 const auto name = lbr_source && !express_ecs ? "native_express_ordered" : lbr->profile;
-                decode(input, output, dts::LbrDecoder{presentation, lbr->mode, std::move(order)}, preroll, summary, name);
+                decode(input, output, dts::LbrDecoder{presentation, lbr->mode, std::move(order), lbr_lfe_bits},
+                       preroll, summary, name);
             }
 #endif
             else {

@@ -13,12 +13,13 @@ import numpy as np
 RATE = 48000
 FRAMES = 4096
 UNITS = 6
+FIVE_ONE = ('L', 'R', 'Ls', 'Rs', 'C', 'LFE')
 CASES = (
     ('1.0', ('C',), (96, 192)),
     ('2.0', ('L', 'R'), (96, 192, 384)),
     ('3.0', ('L', 'R', 'C'), (192, 256)),
     ('5.0', ('L', 'R', 'Ls', 'Rs', 'C'), (256, 512)),
-    ('5.1', ('L', 'R', 'Ls', 'Rs', 'C', 'LFE'), (384, 768)),
+    ('5.1', FIVE_ONE, (384, 768)),
 )
 PLAYBACK = {'L': 'FL', 'R': 'FR', 'C': 'FC', 'LFE': 'LFE', 'Ls': 'Ls', 'Rs': 'Rs'}
 
@@ -42,7 +43,7 @@ def peak_bins(pcm):
     return np.argmax(np.abs(np.fft.rfft(pcm * np.hanning(len(pcm))[:, None], axis=0)), axis=0)
 
 
-def compare(args, work, layout, roles, rate):
+def compare(args, work, layout, roles, rate, *, lfe_bits=None):
     path = work / 'source.dtshd'
     command = [args.encoder, 'encode', '--engine', 'native', '--threads', '1', '--dest', 'digital-delivery',
                '--stream', 'dts-express', '--sample-rate', str(RATE), '--bitrate', str(rate),
@@ -56,8 +57,10 @@ def compare(args, work, layout, roles, rate):
     order = [key for key in PLAYBACK if key in roles]
     original = np.column_stack([inputs[key] for key in order])
     decoded = work / 'decoded.f32'
-    cmd = [args.streams, 'decode', 'dts-express', path, decoded]
-    info = json.loads(subprocess.check_output(cmd))
+    cmd = [args.streams, 'decode', 'dts-express', path]
+    options = [] if lfe_bits is None else ['--lbr-lfe-bits', str(lfe_bits)]
+    info = json.loads(subprocess.check_output([*cmd, decoded, *options]))
+    assert info.get('lbr_lfe_bits_override') == lfe_bits
     assert info['speakers'] == [PLAYBACK[key] for key in order]
     assert (info['sample_rate'], info['access_units'], info['frames']) == (RATE, UNITS, len(original))
     native = np.fromfile(decoded, '<f4').reshape(original.shape).astype(float)
@@ -69,7 +72,7 @@ def compare(args, work, layout, roles, rate):
     correlation = (a * b).sum(0) / np.sqrt((a * a).sum(0) * (b * b).sum(0))
     assert np.all(correlation > 0.90), (layout, rate, correlation)
     skipped = work / 'skip.f32'
-    subprocess.run([*cmd[:-1], skipped, '--preroll', '3'], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([*cmd, skipped, *options, '--preroll', '3'], check=True, stdout=subprocess.DEVNULL)
     assert skipped.read_bytes() == decoded.read_bytes()[3 * FRAMES * len(roles) * 4:]
     pcm = subprocess.check_output([args.ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-threads', '1',
                                    '-i', path, '-f', 'f32le', '-'])
@@ -78,6 +81,7 @@ def compare(args, work, layout, roles, rate):
     if 'LFE' in order:
         assert snr[order.index('LFE')] > 50, snr
     return dict(layout=layout, kbps=rate, channels=info['speakers'], samples=native.size,
+                lfe_bits_override=lfe_bits,
                 main_correlation=correlation.tolist(), ffmpeg_snr_db=snr.tolist(),
                 source_peak_bins=peak_bins(original).tolist(), ffmpeg_peak_bins=peak_bins(independent).tolist())
 
@@ -92,3 +96,9 @@ if __name__ == '__main__':
         for kbps in rates:
             with tempfile.TemporaryDirectory() as root:
                 print(json.dumps(compare(options, Path(root), name, channels, kbps)), flush=True)
+    # At 256 kb/s the ExSS header leaves the LBR payload below f87f512's
+    # 256 kb/s transition. It writes narrow ADPCM with a 24-bit flag.
+    with tempfile.TemporaryDirectory() as root:
+        result = compare(options, Path(root), '5.1', FIVE_ONE, 256, lfe_bits=16)
+        assert min(result['ffmpeg_snr_db']) > 40, result
+        print(json.dumps(result))

@@ -169,6 +169,7 @@ def check(tool, native):
     if native:
         continuation(tool, raw)
         dense_tonal_tail(tool)
+        lfe_precision(tool)
         residual(tool)
         clocks(tool)
         embedded(tool)
@@ -232,6 +233,40 @@ def dense_tonal_tail(tool):
     left_tail, right_tail = last(left, right)
     assert left_tail == last(left, empty)[0] and right_tail == last(empty, right)[1]
     assert any(left_tail) and any(right_tail)
+
+
+def lfe_precision(tool):
+    # The two step indices (52 and 95) are both valid. The first 35
+    # bytes alone cannot distinguish a narrow LFE from a truncated wide one.
+    prefix = bytes((0, 0, 52, 95))
+    narrow, wide = prefix.ljust(35, b'\0'), prefix.ljust(52, b'\0')
+
+    def frame(data, bits=24):
+        payload = bytes((10, len(data))) + data + tonal(5)
+        return wrap(payload, depth=bits)
+
+    override = ('--lbr-lfe-bits', '16')
+    raw = frame(narrow)
+    run(tool, raw, reject=True)
+    expected = run(tool, frame(narrow, 16) * 3)[1]
+    info, decoded = run(tool, raw * 3, options=override)
+    assert decoded == expected and info['lbr_lfe_bits_override'] == 16
+    assert any(lfe for _, _, _, lfe, _, _ in struct.iter_unpack('<6f', decoded))
+    assert run(tool, raw * 3, options=override, preroll=2)[1] == expected[2 * 4096 * 6 * 4:]
+    # Reverse the mismatch without reducing the 24-bit ExSS ceiling.
+    wide16 = bytearray(frame(wide))
+    wide16[36 + 10] &= ~1
+    run(tool, wide16, reject=True)
+    assert run(tool, wide16, options=('--lbr-lfe-bits', '24'))[1] == run(tool, frame(wide))[1]
+
+    bad_sum = bytearray(raw)
+    bad_sum[60] ^= 1
+    for wrong in (frame(narrow[:-1]), frame(narrow[:2] + b'\xff' + narrow[3:]), bad_sum,
+                  raw + frame(wide), wrap(tonal(2), groups=2)):
+        run(tool, wrong, options=override, reject=True)
+    run(tool, frame(wide, 16), options=('--lbr-lfe-bits', '24'), reject=True)
+    run(tool, raw, options=('--lbr-lfe-bits', '20'), reject=2)
+    run(tool, embedded_unit(), 'dts-express-stereo', options=override, reject=2)
 
 
 def residual(tool):

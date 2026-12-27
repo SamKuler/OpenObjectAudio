@@ -632,13 +632,15 @@ class StreamFiles(unittest.TestCase):
         self.assertEqual((first['original_bitrate'], first['scaled_bitrate']), (384000, 0x23412))
         self.assertEqual((first['major'], first['minor'], first['speaker_mask']), (8, 1, 15))
         self.assertEqual((first['sample_rate'], first['bandwidth'], first['samples']), (48000, '1/3', 6144))
-        self.assertEqual(sync, {'header': 'sync', 'ecs_bytes': 0})
-        self.assertEqual(inherited, {'header': 'continuation', 'ecs_bytes': 0})
+        self.assertEqual((first['declared_bits'], first['lfe_bytes']), (24, 76))
+        self.assertEqual(sync, {'header': 'sync', 'ecs_bytes': 0, 'lfe_bytes': 52})
+        self.assertEqual(inherited, {'header': 'continuation', 'ecs_bytes': 0, 'lfe_bytes': 52})
         self.assertEqual((mixing['stereo_downmix'], mixing['multichannel_downmix'], mixing['ecs_bytes']),
                          (False, True, 5))
         self.assertTrue(stereo['stereo_downmix'] and stereo['multichannel_downmix'])
         self.assertEqual(bad['chunk_error'], 'invalid_dts_lbr_checksum')
         self.assertNotIn('ecs_bytes', bad)
+        self.assertNotIn('lfe_bytes', bad)
         # Table 9-38 coefficient branch: 5.1 leaves one scale, which the
         # printed syntax takes as the LFE scale. Values are only reported.
         self.assertEqual(mixing['ecs_downmix'], {

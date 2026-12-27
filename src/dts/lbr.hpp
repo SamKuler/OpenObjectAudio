@@ -20,7 +20,7 @@ struct LbrOrder {
 class LbrDecoder {
 public:
     explicit LbrDecoder(std::optional<unsigned> presentation = {}, lbr::Mix mix = lbr::Mix::original,
-                        LbrOrder order = {});
+                        LbrOrder order = {}, std::optional<unsigned> lfe_bits = {});
     LbrDecoder(const LbrDecoder&);
     ~LbrDecoder();
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit);
@@ -28,6 +28,7 @@ public:
     void reset() noexcept;
     const ExssSelection& selection() const noexcept { return selection_; }
     const LbrOrder& lbr_order() const noexcept { return order_; }
+    std::optional<unsigned> lfe_bits_override() const noexcept { return lfe_bits_; }
     bool embedded_six() const noexcept;
 
 private:
@@ -35,6 +36,7 @@ private:
     ExssSelection selection_;
     lbr::Mix mix_;
     LbrOrder order_;
+    std::optional<unsigned> lfe_bits_;
     std::unique_ptr<State> state_;
     bool failed_{};
 };

@@ -345,7 +345,7 @@ ooa streams decode dts-mix main.dts mix.f32le --presentation 0 --external second
 
 ## 原生 DTS Express
 
-[残差层边界](dts-express-residual.md)说明 Grid1 和 TS2 的三字节零前瞻、重排编号与独立编码器的逐路对照。
+[残差层边界](dts-express-residual.md)说明 Grid1 和 TS2 的三字节零前瞻、重排编号与独立编码器的逐路对照。已知 LFE 编码精度与节目声明不同时，文件导出可用 `--lbr-lfe-bits 16|24` [指定预测位宽](dts-express-residual.md#指定-lfe-预测位宽)。
 
 `ooa streams decode dts-express` 解码独立 ExSS 0 中的一个 LBR v8 资产，交付 `backend_profile=native_express` 的交织 float32 PCM。使用[标准表生成器](../../third_party/etsi/README.md#dts-express-解码表)或 SDK 的 `--with-dts-core` 选项。构建和解码均可省略 FFmpeg 与 Core VQ 测量文件。[C 接口](../HOST_API.md#原生-dts-express)选择 `OOA_DTS_NATIVE_EXPRESS_V1`，Python 选择 `native_express_v1`。
 

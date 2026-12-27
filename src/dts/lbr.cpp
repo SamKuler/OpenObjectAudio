@@ -48,7 +48,7 @@ struct LbrDecoder::State {
     std::vector<lbr::Synthesis> filters;
 
     DtsPcmResult render(const DtsAccessUnitResult& unit, Bytes data, std::size_t header, lbr::Mix mix,
-                        const LbrOrder& order) {
+                        const LbrOrder& order, std::optional<unsigned> lfe_bits) {
         if (header == 16) {
             const auto init = lbr::read_initialization(data.first<16>());
             const auto next = initialization(init);
@@ -69,6 +69,10 @@ struct LbrDecoder::State {
         if (!layout.matches(unit, frames, rate) || layout.rate != rate || bits > layout.bits ||
             layout.channels != channels || (layout.groups && groups != layout.groups))
             throw "invalid_dts_lbr_layout"sv;
+        // A known LFE predictor width only affects this substream's ADPCM.
+        // The ExSS precision ceiling and the declared programme stay intact.
+        if (lfe_bits && (!have_lfe || *lfe_bits > layout.bits))
+            throw "unsupported_dts_lbr_lfe_precision"sv;
 
         // TS 102 114 §9.6.6.2. The first pair is also an independent
         // stereo presentation. Keep the coded width for the shared syntax.
@@ -103,7 +107,7 @@ struct LbrDecoder::State {
                                std::span(bands).subspan(offset, coded_frames),
                                std::span(pcm).subspan(i * frames, frames));
         }
-        if (!stereo && have_lfe) subwoofer.decode(chunks[10], bits, std::span(pcm).last(frames));
+        if (!stereo && have_lfe) subwoofer.decode(chunks[10], lfe_bits.value_or(bits), std::span(pcm).last(frames));
         if (mix == lbr::Mix::ecs_v1) order.undo_ecs(pcm, frames, ecs);
 
         using enum SpeakerRole;
@@ -154,11 +158,12 @@ struct LbrDecoder::State {
     }
 };
 
-LbrDecoder::LbrDecoder(std::optional<unsigned> presentation, lbr::Mix mix, LbrOrder order)
-    : selection_{presentation}, mix_(mix), order_(std::move(order)) {}
+LbrDecoder::LbrDecoder(std::optional<unsigned> presentation, lbr::Mix mix, LbrOrder order,
+                       std::optional<unsigned> lfe_bits)
+    : selection_{presentation}, mix_(mix), order_(std::move(order)), lfe_bits_(lfe_bits) {}
 LbrDecoder::~LbrDecoder() = default;
 LbrDecoder::LbrDecoder(const LbrDecoder& other)
-    : selection_(other.selection_), mix_(other.mix_), order_(other.order_),
+    : selection_(other.selection_), mix_(other.mix_), order_(other.order_), lfe_bits_(other.lfe_bits_),
       state_(other.state_ ? std::make_unique<State>(*other.state_) : nullptr),
       failed_(other.failed_) {}
 
@@ -196,7 +201,7 @@ DtsPcmResult LbrDecoder::decode_asset(const DtsAccessUnitResult& unit, Bytes byt
     const auto& component = selected.components[0];
     try {
         auto result = state_->render(unit, bytes.subspan(unit.exss_offset + component.byte_offset, component.byte_count),
-                                     component.header_bytes, mix_, order_);
+                                     component.header_bytes, mix_, order_, lfe_bits_);
         failed_ = false;
         return result;
     } catch (std::string_view error) {
