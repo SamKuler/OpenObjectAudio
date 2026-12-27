@@ -572,7 +572,7 @@ class Substreams(unittest.TestCase):
                             pcm.extend(b''.join(pack('<ff', *v) for v in zip(*scene.planes)))
                 self.assertEqual(pcm, expected[512 * skip * 8:])
 
-    def check_ma_error(self, units, first, status='unsupported'):
+    def check_mix_error(self, units, first, status='unsupported'):
         # A failure discovered when a group closes belongs to its
         # first active interval, including its physical byte offset.
         if not args.library:
@@ -640,7 +640,7 @@ class Substreams(unittest.TestCase):
         # Selecting that same incomplete asset before the cut must
         # still close its initial delay before retiring it.
         first = asset(self.cores[0], kind=21, static=False, extra=xll[2][:4], delay=2)
-        self.check_ma_error([mix_au((other, first), (None, Direct(0)), masks=(3,)), units[1]], 1, 'truncated')
+        self.check_mix_error([mix_au((other, first), (None, Direct(0)), masks=(3,)), units[1]], 1, 'truncated')
         self.assertEqual(self.decode(programme(switch=True))[1], expected)
         for skip in (0, 2, 6):
             report, pcm = self.decode(units, skip=skip)
@@ -651,7 +651,7 @@ class Substreams(unittest.TestCase):
             with self.subTest(fault=fault):
                 invalid = programme(fault)
                 self.assertEqual(self.decode(invalid[:6])[1], expected[:6*4096])
-                self.check_ma_error(invalid, 6)
+                self.check_mix_error(invalid, 6)
 
         if args.library:
             lib = ooa.Library(args.library)
@@ -733,7 +733,71 @@ class Substreams(unittest.TestCase):
                 for i, bad in ((2, packet(1, (header, predicted))), (5, start)):
                     broken = units[:i] + [bad] + units[i+1:]
                     self.assertEqual(self.decode(broken[:9])[1], bed * 9)
-                    self.check_ma_error(broken, 9)
+                    self.check_mix_error(broken, 9)
+
+    def test_standalone_mix_prefetch(self):
+        # ID 1 sends the start of frame A while still selected. While
+        # inactive it completes A, receives all of B, and starts C.
+        # The returning primary needs C, then returns as a swapped send.
+        a, b, _, c = (split(u)[1] for u in self.ma[:4])
+        other = asset(b'', kind=17, static=False, extra=a)
+        masks = (3, 5, 5, 6, 5, 3)
+        routes = (Direct(0), None, None, None, None, Matrix(0, ((0, 61), (61, 0))))
+        high = split(hd(self.root / 'ma-96000.dts').samples[0])[1]
+        payloads = ((b + a[:4], 0, 0), (a[4:] + b + c[:4], len(a) - 4, 1),
+                    (c[4:12], None, 0), (c[12:] + b[:4], len(c) - 12, 1),
+                    (b[4:] + a[:4], len(b) - 4, 1), (a[4:], None, 0))
+
+        def programme(fault=None):
+            units = []
+            for i, (data, offset, delay) in enumerate(payloads):
+                if i == 1 and fault == 'rate':
+                    data = a[4:] + high + c[:4]  # Due on the next inactive AU.
+                if i == 1 and fault == 'header':
+                    data = data[:6] + bytes([data[6] ^ 1]) + data[7:]
+                part = asset(b'', kind=17, static=False, extra=data, offset=offset, delay=delay,
+                             stream_id=int(i == 2 and fault == 'stream'))
+                unit = mix_au((other, part, other), (None, routes[i], Direct(0, secondary=False)),
+                              masks=(masks[i],), order=(i % 3, (i + 2) % 3, (i + 1) % 3))
+                # Omit the stamp on the AU before midnight.
+                stamp = ((i - 3) * 512 + int(fault == i)) % (86400 * 48000)
+                units.append(unit if i == 2 else with_timecode(unit, stamp))
+            return units
+
+        def sample(au, ch, t):
+            return (-1 if t % 2 else 1) * (1301 * ch + au * 10000 + t) / (1 << 23)
+
+        expected = b''.join(pack('<f', sample(au, 3 - ch if i == 5 else ch, t))
+                            for i, au in enumerate((1, 0, 0, 3, 0, 0))
+                            for t in range(512) for ch in (1, 2))
+        units = programme()
+        for skip in (0, 2, 3, 5):
+            report, actual = self.decode(units, skip=skip)
+            self.assertEqual((report['xll_muted_units'], report['xll_fade_in_units']), (0, 0))
+            self.assertEqual(actual, expected[skip * 4096:])
+
+        for fault in ('header', 'rate', 'stream', 1, 3):
+            with self.subTest(fault=fault):
+                broken = programme(fault)
+                self.assertEqual(self.decode(broken[:3])[1], expected[:3 * 4096])
+                self.check_mix_error(broken, 3)
+
+        if args.library:
+            lib = ooa.Library(args.library)
+            with lib.dts_reader(input_mode='access_unit', presentation='native_exss_mix_v1',
+                                exss_presentation=0) as reader:
+                for unit in units[:2]:
+                    reader.preroll(unit)
+                clone = reader.clone(8)
+            with clone:
+                result = bytearray()
+                for i, frame in enumerate(clone.decode(units[2:]), 2):
+                    with frame:
+                        meta = frame.dts_info()
+                        self.assertEqual((meta.exss_asset_mask, meta.exss_xll.asset_mask), (masks[i], masks[i]))
+                        self.assertEqual((meta.exss_xll.muted_mask, meta.exss_xll.fade_in_mask), (0, 0))
+                        result.extend(b''.join(pack('<ff', *row) for row in zip(*frame.copy().planes)))
+                self.assertEqual(result, expected[2 * 4096:])
 
     def test_mix_primary_replacement(self):
         # Replace a complete bed at a declared segment boundary. The

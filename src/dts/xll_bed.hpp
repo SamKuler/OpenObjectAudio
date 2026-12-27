@@ -48,6 +48,10 @@ public:
     [[nodiscard]] DtsPcmResult decode_selected(const DtsAccessUnitResult& unit,
         std::span<const std::uint8_t> exss, std::span<const CorePlane> core,
         std::optional<DtsPresentation> presentation = {});
+    // Standalone prediction restarts in each frame. While the asset is
+    // inactive only advance its peak-rate buffer and any pending fade.
+    bool prefetch(DtsAccessUnitResult& unit, std::span<const std::uint8_t> exss);
+    bool prefetched() const noexcept { return buffer_.prefetched(); }
     const HdLayout& layout() const noexcept { return layout_; }
     bool waiting() const noexcept { return interval_ != Interval::due; }
     bool switched() const noexcept { return interval_ == Interval::transition; }

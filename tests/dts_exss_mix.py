@@ -1702,6 +1702,66 @@ class MixedAudio(unittest.TestCase):
             expected.append((x + b + c + u, y + a + v))
         self.check_xll(self.compare(units, expected, mask=7, relative=1e-6), 6, muted=4)
 
+    def test_segment_preloaded_xll_matrix(self):
+        # The first two AUs prime ID 0 and the still inactive matrix
+        # input. Four selected sets contribute five rows in original order.
+        stereo = split((self.root / 'xll-stereo.dts').read_bytes())[1]
+
+        def stem(payload, delay=0, offset=0):
+            return asset(b'', kind=17, static=False, extra=payload, delay=delay, offset=offset)
+
+        ready = stem(stereo)
+        main = [stem(stereo[:4], 2), stem(stereo[4:12], offset=None), stem(stereo[12:], offset=None)] + [ready] * 4
+        sends = IDENTITY + ((61, 61), (61, 0), (0, 61))
+        masks = (3, 3, 5, 5, 3, 5, 5)
+        for rate in (48000, 192000):
+            with self.subTest(rate=rate):
+                a, b, c, d = [(self.root / f'matrix-{rate}-{v}.xll').read_bytes() for v in (0, 3, 5, 6)]
+                matrix = (stem(a[:4], 2), stem(a[4:], offset=None), stem(b, 1),
+                          stem(c[:4], 1), stem(c[4:] + d[:4], 1, len(c) - 4), stem(d[4:], offset=None), stem(a))
+                units = []
+                for i, payload in enumerate(matrix):
+                    route = Matrix(0, sends if i == 2 else sends[::-1]) if i in (2, 5) else None
+                    units.append(mix_au((main[i], ready, payload), (None, Direct(0, secondary=False), route),
+                                        masks=(masks[i],), channels=(2, 2, 5), unmapped=(2,), rates=(48000, 48000, rate),
+                                        order=(i % 3, (i + 1) % 3, (i + 2) % 3)))
+
+                # FIR endpoints and matrix rows restart at reentry. The
+                # inactive version C supplies its successor's prefix only.
+                def run(groups, reverse=False):
+                    samples = 512 * rate // 48000
+                    rows = [row for group in groups for row in self.matrix_samples(samples, channels=group)]
+                    if rate != 48000:
+                        rows = resample(rows, rate, 48000)
+                    if reverse:
+                        rows = (row[::-1] for row in rows)
+                    return [(x + both + l, y + both + r) for x, y, both, l, r in rows]
+
+                first = (0, 1, 8, 4, 6)
+                active = run((first, (2, 3, 8, 5, 6))) + self.matrix_samples(512, channels=(0, 1))
+                active += run(((0, 1, 8, 5, 7), first), reverse=True)
+                expected = [(0., 0.)] * 1024 + active
+                report = self.compare(units, expected, mask=7, lookahead=0 if rate == 48000 else 40,
+                                      relative=0 if rate == 48000 else 1e-6)
+                self.check_xll(report, 7, muted=1)
+                if rate == 48000:
+                    # Change the actual row count or clock during the
+                    # inactive interval, leaving the ExSS layout intact.
+                    for name in ('matrix-48000.xll', 'matrix-192000-5.xll'):
+                        wrong = (self.root / name).read_bytes()
+                        gap = stem(wrong[4:] + d[:4], 1, len(wrong) - 4)
+                        bad = mix_au((ready, ready, gap), (None, Direct(0, secondary=False), None),
+                                     masks=(3,), channels=(2, 2, 5), unmapped=(2,))
+                        prefix = units[:4] + [bad]
+                        self.compare(prefix, expected[:5 * 512], mask=7, relative=0)
+                        self.decode(prefix + units[5:], '--presentation', '0', reject=True)
+                if args.cli:
+                    source = self.root / 'standalone.dts'
+                    source.write_bytes(b''.join(units))
+                    _, decoded = self.decode(units, '--presentation', '0', '--preroll', '2')
+                    opts = ('--dts-native-mix', '--presentation', '0', '--dts-start-at-xll')
+                    self.check_xll_ranges(source, opts, decoded, 3 * 512)
+
     def test_segment_resampled_xll(self):
         # The same XLL returns with a different matrix. Each active run
         # has its own FIR endpoints and initial gain. The two Core assets
@@ -1752,6 +1812,24 @@ class MixedAudio(unittest.TestCase):
             self.compare(start + [unit(2, first)], routed + middle + routed, mask=7, relative=0)
             for skip in (0, 2):
                 self.decode(start + [unit(2, other)], '--presentation', '0', '--preroll', str(skip), reject=True)
+
+            def partial(data, offset=None, delay=0):
+                return asset(b'', kind=17, static=False, extra=data, offset=offset, delay=delay)
+
+            # Without an ExSS speaker mask, a prefetched bed still has
+            # to keep the declared roles of every due XLL frame.
+            signal = first[1]
+            for gap in (signal, other[1]):
+                prefix = [unit(0, partial(signal + gap[:4], 0)),
+                          unit(1, partial(gap[4:] + signal[:4], len(gap) - 4, 1))]
+                resumed = prefix + [unit(2, partial(signal[4:]))]
+                if gap == signal:
+                    self.compare(resumed, routed + middle + routed, mask=7, relative=0)
+                else:
+                    self.decode(resumed, '--presentation', '0', reject=True)
+                # An explicit complete local frame is independent of
+                # any previous prefix, even after the gap changed roles.
+                self.compare(prefix + [unit(2, first)], routed + middle + routed, mask=7, relative=0)
 
     def test_implicit_primary_history(self):
         # A front Core owns ID 0 even when the ExSS omits its descriptor.
@@ -1926,6 +2004,9 @@ class MixedAudio(unittest.TestCase):
                 ('missing controls', primary, packet(xll(), control=None)),
                 ('incomplete sync', primary, packet(xll(payload[:4]))),
                 ('acquisition delay', primary, packet(xll(delay=1))),
+                ('empty queue', packet(xll(), 3), packet(xll(delay=1))),
+                ('not due', packet(xll(payload[:4], delay=2), 3), packet(xll(payload[4:], offset=None)),
+                 packet(xll())),
                 ('Core residual', primary, packet(residual)),
                 ('dormant clock change', packet(xll(), 3), packet(high, rate=96000)),
                 ('stream switch', packet(xll(), 3), packet(xll(stream_id=4)))):

@@ -259,10 +259,20 @@ struct MixTrack {
                 asset.sample_rate, asset.pcm_bits};
     }
 
-    bool activate(const DtsHdFrame& hd, const DtsHdAsset& asset, bool continuous, const Decoder& decoder) {
+    bool activate(const DtsHdFrame& hd, const DtsHdAsset& asset, bool continuous, Decoder& decoder) {
         const auto current = identity(hd, asset);
         const bool returning = std::exchange(priming, false);
         if (returning) {
+            if (auto* bed = std::get_if<XllBedDecoder>(&decoder)) {
+                // A complete local frame starts a new interval, even if the
+                // previous segment sent a different prefix for this AU.
+                if (independent_xll_start(asset)) {
+                    bed->reset();
+                    layout = current;
+                    return true;
+                }
+                if (!bed->prefetched()) throw "unsupported_dts_mix_asset_history"sv;
+            }
             const auto* core = std::get_if<CoreDecoder>(&decoder);
             if ((core && core->pending_core_aus()) || layout != current)
                 throw "unsupported_dts_mix_asset_history"sv;
@@ -317,9 +327,13 @@ struct AssetHistory {
     // descriptor. Their decoded order survives retirement of the voice.
     std::vector<SpeakerRole> roles;
 
+    bool same_xll(const DtsHdAsset& asset) const {
+        return !declared || xll == XllIdentity(asset);
+    }
+
     void observe(const DtsHdAsset& asset, bool active) {
         if (asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::xll) &&
-            (active || !declared || xll == XllIdentity(asset)))
+            (active || same_xll(asset)))
             xll.emplace(asset);
         else xll.reset();
         declared = true;
@@ -332,7 +346,7 @@ struct AssetHistory {
 
     bool can_start(const DtsAccessUnitResult& part, const CoreGroup& group) const {
         const auto& asset = part.asset();
-        if (independent_xll_start(asset)) return !declared || xll == XllIdentity(asset);
+        if (independent_xll_start(asset)) return same_xll(asset);
         // The first LBR frame must initialize its decoder. An init on a
         // previously interrupted ID cannot restore the lost filter state.
         if (asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::lbr)) return !declared;
@@ -400,8 +414,6 @@ struct ExssMixDecoder::State {
         auto part = au;
         if (!ExssSelection::select_asset(part, bytes, id).empty() || part.core.termination) return false;
         const auto kind = source(part);
-        // Independent XLL has its own sync and stream-ID restart contract.
-        if (kind == Source::xll || kind == Source::matrix_xll) return false;
         const auto layout = MixTrack::identity(au.hd, part.asset());
         if (entry == voices.end()) {
             entry = voices.try_emplace(id, kind).first;
@@ -411,6 +423,10 @@ struct ExssMixDecoder::State {
         if (!voice.track || voice.kind != kind || voice.track->layout != layout) return false;
         auto& track = *voice.track;
         track.priming = true;
+        if (auto* bed = std::get_if<XllBedDecoder>(&voice.decoder)) {
+            if (!history[id].same_xll(part.asset())) return false;
+            return bed->prefetch(part, bytes.subspan(part.exss_offset));
+        }
 #ifdef OOA_HAVE_DTS_LBR
         if (kind == Source::express)
             return static_cast<bool>(std::get<LbrDecoder>(voice.decoder).decode_asset(part, bytes, true));
@@ -505,11 +521,12 @@ struct ExssMixDecoder::State {
                 throw "unsupported_dts_mix_asset_history"sv;
             auto& voice = entry->second;
             if (voice.kind != kind) throw "unsupported_dts_mix_codec_change"sv;
-            bool returning{};
-            if (kind != Source::xll && kind != Source::matrix_xll) {
-                if (!voice.track) voice.track.emplace();
-                returning = voice.track->activate(hd, asset, continuous, voice.decoder);
-            }
+            if (!voice.track) voice.track.emplace();
+            const auto* bed = std::get_if<XllBedDecoder>(&voice.decoder);
+            if (bed && voice.track->priming && !history[id].same_xll(asset))
+                throw "unsupported_dts_mix_asset_history"sv;
+            const bool returning = voice.track->activate(hd, asset, continuous, voice.decoder);
+            const auto prior_groups = bed && returning ? bed->layout().groups : 0;
             // A retained voice keeps its synthesis history when the lowest
             // active ID changes. A send matrix and a bed scale have different
             // domains, so crossing between them needs fresh controls.
@@ -530,8 +547,8 @@ struct ExssMixDecoder::State {
             if (kind == Source::ma || kind == Source::xll || kind == Source::matrix_xll) xll.asset_mask |= bit;
             const auto* core = std::get_if<CoreDecoder>(&voice.decoder);
             const HdLayout* waiting_layout{};
-            const auto* bed = std::get_if<XllBedDecoder>(&voice.decoder);
             if (bed) {
+                if (prior_groups && prior_groups != bed->layout().groups) throw "unsupported_dts_mix_layout_change"sv;
                 if (bed->muted()) {
                     xll.muted_mask |= bit;
                     if (preroll && pcm.error.empty()) waiting_layout = &bed->layout();

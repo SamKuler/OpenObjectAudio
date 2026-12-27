@@ -436,7 +436,7 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
     struct Timing {
         ooa::dts::XllBuffer buffer;
         ooa::dts::HdLayout layout;
-        bool acquired{};
+        bool acquired{}, inactive{};
     };
     std::array<Timing, 32> timings; // Four ExSS layers, eight logical asset IDs each.
     ooa::dts::ExssSelection selection{presentation};
@@ -455,7 +455,10 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
             std::optional<unsigned> frames;
             const auto acquire = [&](ooa::DtsAccessUnitResult &part) {
                 auto &asset = part.asset();
-                auto &[buffer, layout, acquired] = timings[asset.index];
+                auto &timing = timings[asset.index];
+                if (timing.inactive && ooa::dts::independent_xll_start(asset)) timing = {};
+                auto &[buffer, layout, acquired, inactive] = timing;
+                inactive = false;
                 if (const auto error = layout.configure(part.hd, asset, kind == DtsHdKind::mix); !error.empty())
                     throw std::runtime_error(std::string(error));
                 const auto due = buffer.select(asset, bytes.subspan(part.exss_offset));
@@ -480,20 +483,21 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
                     throw ooa::dts::FileError({}, "DTS-HD mixing requires a multi-asset programme",
                                               ooa::dts::FileError::Kind::unsupported);
                 if (!mix_rate) mix_rate = probe ? probe->sample_rate() : dts_hd_unit(bytes, presentation).rate;
-                // MA prefetch follows its Core across inactive intervals.
+                // Keep the XLL queue on its physical clock even when a
+                // standalone or Core-backed track leaves the programme.
                 // Only selected assets participate in the readiness test.
                 auto buffered = mask;
                 for (const auto &asset : std::span(unit.hd.assets).first(unit.hd.asset_count)) {
                     const auto bit = 1u << asset.index;
                     using enum ooa::DtsHdComponentKind;
-                    if ((mask & bit) || !(asset.component_mask & static_cast<unsigned>(xll)) ||
-                        !(asset.component_mask & (1u | static_cast<unsigned>(core)))) continue;
+                    if ((mask & bit) || !(asset.component_mask & static_cast<unsigned>(xll))) continue;
                     auto part = unit;
                     if (!ooa::dts::ExssSelection::select_asset(part, bytes, asset.index).empty()) continue;
                     auto &timing = timings[asset.index];
                     try {
                         timing.buffer.select(part.asset(), bytes.subspan(part.exss_offset));
                         timing.acquired = false;
+                        timing.inactive = true;
                         buffered |= bit;
                     } catch (std::string_view) {
                         // The reader diagnoses interrupted history on re-entry.

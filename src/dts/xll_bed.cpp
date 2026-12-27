@@ -209,7 +209,8 @@ DtsPcmResult xll_interval(const HdLayout& layout, bool matrix) {
 namespace {
 // TS 102 114 Tables 8-3 and 8-4. With no internal speaker coefficients,
 // the ExSS matrix receives the original channels in channel-set order.
-DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, const HdLayout& layout) {
+DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, const HdLayout& layout,
+                                 bool headers_only) {
     const auto active_sets = frame.channel_sets - std::popcount(frame.inactive_sets);
     if (!frame.navi_bytes || !frame.bands || frame.bands > 2 || active_sets > xll::max_primary)
         throw std::string_view("unsupported_dts_xll_matrix_sets");
@@ -220,13 +221,9 @@ DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, cons
         throw std::string_view("invalid_dts_xll_matrix_duration");
     std::array<xll::ChannelSet, xll::max_primary> sets;
     auto used = std::span(sets).first(active_sets);
-    std::vector<std::int32_t> signals(result.frames * result.channels);
-    const auto plane_size = result.channels * samples;
-    auto planes = std::span(signals).first(plane_size);
-    auto upper = std::span(signals).subspan(plane_size);
     // Table 8-4 selects versions within this XLL frame. OOA assigns ExSS
     // rows in active wire order, advancing by each selected set's width.
-    unsigned groups{}, selected{};
+    unsigned groups{}, selected{}, channels{};
     for (unsigned wire = 0, index = 0; wire < frame.channel_sets; ++wire) {
         auto set = xll::read_set(data, frame, layout.rate, xll::Carrier::matrix);
         if (set.bits > layout.bits) throw std::string_view("invalid_dts_xll_matrix_layout");
@@ -236,12 +233,16 @@ DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, cons
         // Header inspection excludes duplicate selections. Fixed sets
         // (bit zero) are always active and contribute to both masks.
         selected |= group;
-        if (set.channels * samples > planes.size())
-            throw std::string_view("invalid_dts_xll_matrix_layout");
-        set.bind_planes(planes, upper, samples);
+        channels += set.channels;
         used[index++] = std::move(set);
     }
-    if (groups != selected || !planes.empty()) throw std::string_view("invalid_dts_xll_matrix_layout");
+    if (groups != selected || channels != layout.channels) throw std::string_view("invalid_dts_xll_matrix_layout");
+    if (headers_only) return result;
+    std::vector<std::int32_t> signals(result.frames * result.channels);
+    const auto plane_size = result.channels * samples;
+    auto planes = std::span(signals).first(plane_size);
+    auto upper = std::span(signals).subspan(plane_size);
+    for (auto& set : used) set.bind_planes(planes, upper, samples);
     xll::decode_segments(data, frame, used, xll::Carrier::matrix);
     std::vector<std::int32_t> joined(frame.bands == 2 ? result.frames : 0);
     result.pcm.resize(signals.size());
@@ -253,12 +254,12 @@ DtsPcmResult decode_matrix_input(xll::Bytes data, const DtsXllFrame& frame, cons
 }
 
 DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const HdLayout& layout,
-                        std::span<const CorePlane> core, XllBedDecoder::Output output) try {
+                        std::span<const CorePlane> core, XllBedDecoder::Output output, bool headers_only = false) try {
     const auto& asset = unit.asset();
     const auto& component = asset.components[asset.first_extension_index()];
     const auto& frame = asset.xll;
     auto data = exss.subspan(component.byte_offset, component.byte_count).subspan(component.header_bytes);
-    if (output == XllBedDecoder::Output::matrix) return decode_matrix_input(data, frame, layout);
+    if (output == XllBedDecoder::Output::matrix) return decode_matrix_input(data, frame, layout, headers_only);
     const auto active_sets = frame.channel_sets - std::popcount(frame.inactive_sets);
     if (!frame.navi_bytes ||
         active_sets > xll::max_sets || !frame.direct_speaker_mask || !frame.bands || frame.bands > 2)
@@ -283,10 +284,6 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
 
     std::array<xll::ChannelSet, xll::max_sets> sets;
     auto used = std::span(sets).first(active_sets);
-    std::vector<std::int32_t> pcm(layout.channels * frames);
-    const auto plane_size = layout.channels * samples;
-    auto planes = std::span(pcm).first(plane_size);
-    auto upper = std::span(pcm).subspan(plane_size);
     xll::MappingPrefix previous;
     for (unsigned wire = 0, index = 0; wire < frame.channel_sets; ++wire) {
         auto set = xll::read_set(data, frame, layout.rate, xll::Carrier::bed, previous);
@@ -299,12 +296,17 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
         const bool active = !(frame.inactive_sets & (1u << wire));
         previous.add(set.map, set.channels, active);
         if (!active) continue;
-        set.bind_planes(planes, upper, samples);
         used[index++] = std::move(set);
     }
     if (previous.primary_sets > xll::max_primary || used.size() - previous.primary_sets > xll::max_supplementary)
         throw std::string_view("unsupported_dts_xll_groups");
 
+    if (headers_only) return xll_interval(layout, false);
+    std::vector<std::int32_t> pcm(layout.channels * frames);
+    const auto plane_size = layout.channels * samples;
+    auto planes = std::span(pcm).first(plane_size);
+    auto upper = std::span(pcm).subspan(plane_size);
+    for (auto& set : used) set.bind_planes(planes, upper, samples);
     std::optional<xll::Matrix> loro;
     if (output == XllBedDecoder::Output::loro) {
         // Only a complete primary group can be reduced directly.
@@ -392,6 +394,20 @@ DtsPcmResult XllBedDecoder::consume(xll::Bytes bytes, bool preroll, bool standal
     if (standalone_only && unit.has_core())
         return {.error = "standalone XLL expects ExSS without Core", .failure = Failure::unsupported};
     return decode_asset(unit, bytes, preroll);
+}
+
+bool XllBedDecoder::prefetch(DtsAccessUnitResult& unit, xll::Bytes exss) {
+    const auto previous = layout_.groups;
+    if (!select(unit, exss).empty()) return false;
+    if (waiting()) {
+        if (!layout_.groups) layout_.groups = previous;
+        return true;
+    }
+    fade_pending_ = false;
+    // The local sync may describe a future bed. Validate the due
+    // frame's clock, selected sets and mapping without decoding samples.
+    if (previous && previous != layout_.groups) return false;
+    return static_cast<bool>(decode_bed(unit, exss, layout_, {}, output_, true));
 }
 
 DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes bytes, bool preroll,
