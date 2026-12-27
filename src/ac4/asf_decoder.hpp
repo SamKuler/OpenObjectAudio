@@ -12,6 +12,7 @@
 #include <ooa/ac4_probe.hpp>
 #include <ooa/oamd.hpp>
 
+#include <cstdint>
 #include <deque>
 #include <optional>
 #include <string_view>
@@ -119,8 +120,10 @@ public:
     static constexpr unsigned object_dual_lfe_first = UINT32_MAX - 2;
 #ifdef OOA_HAVE_AC4_AJOC
     // Part 2 Tables 53–55. Main programme in presentation order, with
-    // group gains applied to the aligned signals before OAMD rendering.
-    [[nodiscard]] Result decode_ajoc_main(const Input& input);
+    // group gains applied to the aligned signals before rendering.
+    // The grouped profile also binds channels as fixed speaker slots
+    // and accepts programmes with direct objects and no A-JOC.
+    [[nodiscard]] Result decode_main(const Input& input, bool grouped_channels);
     // Core binds the first OAMD portion. More than three full-band
     // signals require the caller to select the matrix input order (Qin).
     // bind_slots adds the static prefix and identifies all signals, LFE first.
@@ -140,9 +143,12 @@ public:
     [[nodiscard]] unsigned object_count() const noexcept { return objects_; }
     [[nodiscard]] unsigned lookahead() const noexcept { return lookahead_; }
     [[nodiscard]] unsigned channel_mode() const noexcept { return mode_; }
+    [[nodiscard]] std::uint64_t channel_signal_mask() const noexcept;
 
 private:
-    enum class Output { channels, signals, bound, signals_qmf, bound_qmf, ajoc_core, ajoc_objects, ajoc_wet };
+    enum class Output { channels, channels_qmf, signals, bound, signals_qmf, bound_qmf,
+                        ajoc_core, ajoc_objects, ajoc_wet };
+    Result decode_channels(const Input& input, Output output, bool multichannel, bool seven_channel);
     static bool binds_direct(Output output) {
         return output == Output::bound || output == Output::bound_qmf;
     }
@@ -213,7 +219,7 @@ private:
 #ifdef OOA_HAVE_AC4_AJOC
     // In a main programme, each group owns its assemblers and predictors.
     // Only the first group reads the presentation and its gain list.
-    enum class Coding { direct, adaptive, fixed };
+    enum class Coding { channels, direct, adaptive, fixed };
     std::vector<AsfDecoder> main_groups_;
     std::vector<Coding> main_coding_;
     std::deque<std::vector<double>> main_gains_;

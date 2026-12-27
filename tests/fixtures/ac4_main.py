@@ -8,6 +8,7 @@ from ac4_direct_substreams_mp4 import METADATA, default_cuts
 from ac4_mp4 import bits, dsi_v1
 from fixtures.ac4_associated import _program
 from fixtures.ac4_direct import DYNAMIC_LFE, audio, updates
+from fixtures.ac4_grouped_channels import audio_metadata, channel_descriptor
 from fixtures.ac4_hfr import _source
 
 
@@ -16,6 +17,7 @@ class Group:
     lanes: list
     oamd: bytes | None = None
     independent: bool = False
+    channels: bool = False
 
 
 def elements(*units, index=13, **options):
@@ -24,6 +26,16 @@ def elements(*units, index=13, **options):
     first = sources[0]
     return Group([([s[4]], s[5], s[-1][-1]) for s in sources],
                  first[-1][1] if len(first[-1]) == 3 else None, first[3])
+
+
+def channels(seq, mode, *, index=13, config=0, metadata=None):
+    """A single SIMPLE speaker element and its own substream metadata."""
+    from ac4_direct_qmf import audio as mono_or_pair
+    from ac4_surround_cli import coded_audio
+    data = mono_or_pair(mode+1, seq, index) if mode < 2 else coded_audio(mode, config, index)
+    tail = audio_metadata(mode) if metadata is None else metadata
+    lane = (channel_descriptor(mode, 48000, False), not seq, pack('>H', 2 * len(data)) + data + tail)
+    return Group([lane], channels=True)
 
 
 def direct(seq, counts, roles, *, index=13, bed_lfe_lane=None, offset=7, distribute=False, oamd=None):
@@ -64,7 +76,7 @@ def presentation(gains=None, *, static_core=False, associated=False, corrections
 
 
 def fragments(seq, groups, *, config=0, compat=7, refs=None, index=13, fraction=1,
-              classifiers=None, gains=None, pres=None, reverse=False, shared_oamd=False):
+              classifiers=None, gains=None, pres=None, reverse=False, shared_oamd=False, other_refs=None):
     """One coded frame. Each group has independently cut OAMD and audio payloads."""
     refs = tuple(range(len(groups))) if refs is None else refs
     if classifiers is None:
@@ -96,14 +108,19 @@ def fragments(seq, groups, *, config=0, compat=7, refs=None, index=13, fraction=
     for phase in range(fraction):
         first = not phase
         sync = first and independent
-        toc = [(2, 2), (seq*fraction+phase, 10), (0, 1), (1, 1), (index, 4), (sync, 1), (1, 1), (0, 2)]
-        toc += _program(compat, refs, config=config, index=index, identifier=7,
-                        independent=sync, slot=0, fraction=fraction)
+        toc = [(2, 2), (seq*fraction+phase, 10), (0, 1), (1, 1), (index, 4), (sync, 1)]
+        programs = [(7, refs)]
+        if other_refs is not None:
+            programs.append((8, other_refs))
+        toc += [(1, 1), (0, 2)] if len(programs) == 1 else [(1, 2), (0, 5)]
+        for identifier, selected in programs:
+            toc += _program(compat, selected, config=config, index=index, identifier=identifier,
+                            independent=sync, slot=0, fraction=fraction)
         for g, (md, start), classifier in zip(groups, slots, classifiers):
             toc += [(2, 2), (len(g.lanes) == 1, 1)]
             if len(g.lanes) != 1:
                 toc += index_bits(len(g.lanes)-2)
-            toc += [(0, 1), (md is not None, 1)]
+            toc += [(1, 1)] if g.channels else [(0, 1), (md is not None, 1)]
             if md is not None:
                 toc += [(first and g.independent, 1)] + index_bits(order.index(md))
             for i, (descriptor, independent, _) in enumerate(g.lanes):
@@ -119,7 +136,7 @@ def unit(seq, groups, **options):
 
 def dsi(index, fraction, groups, *, classifiers=None, compat=7, stereo=False, core=None,
         multi_pid=False, differs=True):
-    """E.10–11. Per group, list (adaptive inputs, A-JOC rows, composition) tuples."""
+    """E.10–11. Each group is a channel mask or (adaptive inputs, A-JOC rows, composition) tuples."""
     config = 5 if classifiers else 0
     fields = [(config, 5), (compat, 3), (1, 1), (7, 5), (0, 2), (fraction // 2, 2), (0, 15), (stereo, 1)]
     if stereo:
@@ -131,7 +148,11 @@ def dsi(index, fraction, groups, *, classifiers=None, compat=7, stereo=False, co
     if classifiers:
         fields += [(len(groups)-2, 3)]
     for i, entries in enumerate(groups):
-        fields += [(4, 3), (len(entries), 8)]
+        if isinstance(entries, int):
+            fields += [(5, 3), (1, 8), (0, 3), (entries, 24)]
+            entries = ()
+        else:
+            fields += [(4, 3), (len(entries), 8)]
         for inputs, rows, flags in entries:
             fields += [(0, 3), (bool(rows), 1)]
             if rows:

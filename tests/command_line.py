@@ -117,6 +117,10 @@ class CommandLine(unittest.TestCase):
         self.assertIs(caps["features"]["ac4_ajoc_substreams"],
                       caps["abi_minor"] >= 131 and caps["features"]["ac4_ajoc_group_timing"])
         self.assertEqual("ac4_ajoc_substreams" in caps["unrecognized_features"], caps["abi_minor"] < 131)
+        self.assertIs(caps["features"]["ac4_main_groups"],
+                      caps["abi_minor"] >= 133 and caps["features"]["ac4_ajoc_main"])
+        self.assertEqual("ac4_main_groups" in caps["unrecognized_features"], caps["abi_minor"] < 133)
+        self.assertIs(caps["mpegh_fd_mae_hoa"], caps["abi_minor"] >= 133 and caps["features"]["mpegh_fd_hoa"])
         self.assertIs(caps["features"]["ac4_ajoc_main"],
                       caps["abi_minor"] >= 132 and caps["features"]["ac4_ajoc_substreams"])
         self.assertEqual("ac4_ajoc_main" in caps["unrecognized_features"], caps["abi_minor"] < 132)

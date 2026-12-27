@@ -40,9 +40,12 @@ def tables(header):
 
 
 def analyze(n, bins, amplitudes):
+    return analyze_blocks(n, [(n, [(k, a) for k in bins]) for a in amplitudes])
+
+
+def analyze_blocks(n, blocks):
     # Part 1 Pseudocode 65. Place all frames, including the final right
     # half-window, on one time axis. Index each tap from the newest sample.
-    blocks = [(n, [(k, a) for k in bins]) for a in amplitudes]
     pcm = array('f', reference(blocks + [(n, [])], full=n))
     start, trim = alignment(n)
     modulation = [[exp(1j*pi/128 * (sb+.5) * (2*j-1)) for j in range(128)] for sb in range(64)]

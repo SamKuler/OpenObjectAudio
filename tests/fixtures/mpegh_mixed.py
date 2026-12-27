@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """MPEG-H LC speaker feeds, low-delay objects and a single terminal HOA field."""
 from . import mpegh_bed as bed, mpegh_hoa as hoa, mpegh_oam as oam
-from .mpegh_downmix import escaped
+from .mpegh_downmix import escaped, extensions
 from .mpegh_fd import N, align, bits, reference
 from .mpegh_history import BOUNDARIES, HISTORY
 from .mpegh_hoa_vectors import REUSE, SCALAR, VectorField
 
 
-def programme(groups, elements, *, reference=6, level=13, delay=True, lengths=False, preroll=False, inherit=False):
+def programme(groups, elements, *, reference=6, level=13, delay=True, lengths=False, preroll=False, inherit=False,
+              scene=None):
     """Elements carry a configuration or core kind and one bit string per AU."""
     config = f'{level:08b}000110010{int(delay)}00{reference:06b}{len(groups)-1:05b}'
     for kind, count in groups:
@@ -29,7 +30,8 @@ def programme(groups, elements, *, reference=6, level=13, delay=True, lengths=Fa
     prefix = oam.roll(align('10' + body(0))) if preroll else ''
     units = [align('1' + prefix + body(0, inherit))]
     units.extend(align(('00' if preroll else '0') + body(i)) for i in range(1, len(elements[0][1])))
-    return align(config + '0'), units
+    suffix = '0' if scene is None else '1' + extensions((3, bits(scene)))
+    return align(config + suffix), units
 
 
 def extension(kind, descriptor, payloads, *, fragmented=False):

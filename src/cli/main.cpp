@@ -1166,8 +1166,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                                   "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction", "dts_uhd_sync",
                                   "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments",
                                   "mpegh_fd_fdp", "mpegh_fd_bed_downmix", "ac4_ajoc_slots", "ac4_direct_slots",
-                                  "ac4_distributed_beds", "ac4_ajoc_substreams", "ac4_ajoc_main"};
-    static_assert(std::size(names) == OOA_CAP_AC4_AJOC_MAIN + 1);
+                                  "ac4_distributed_beds", "ac4_ajoc_substreams", "ac4_ajoc_main", "ac4_main_groups"};
+    static_assert(std::size(names) == OOA_CAP_AC4_MAIN_GROUPS + 1);
     object features;
     json::array unrecognized;
     value native_profile, truehd_profile;
@@ -1236,6 +1236,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                          supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_DOWNMIX_EQ)},
                      {"mpegh_fd_active_downmix", api.abi_minor >= 124 &&
                          supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_ACTIVE_DOWNMIX)},
+                     {"mpegh_fd_mae_hoa", api.abi_minor >= 133 &&
+                         supports(api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_MAE)},
                      {"mpegh_fd_object_hoa", api.abi_minor >= 132 &&
                          supports(api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_OBJECTS)},
                      {"mpegh_fd_bed_hoa", api.abi_minor >= 131 &&

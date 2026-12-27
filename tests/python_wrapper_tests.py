@@ -219,6 +219,9 @@ class WrapperTests(unittest.TestCase):
         if abi >= (1, 125):
             self.assertIs(report["ac4_oamd_layout_trim"], features["ac4_oamd"])
             self.assertIs(report["mpegh_fd_oam_preroll"], features["mpegh_fd_objects"])
+        if abi >= (1, 133):
+            self.assertIs(report["mpegh_fd_mae_hoa"], features["mpegh_fd_hoa"])
+            self.assertIs(features["ac4_main_groups"], features["ac4_ajoc_main"])
         if abi >= (1, 132):
             self.assertIs(report["mpegh_fd_object_hoa"], features["mpegh_fd_hoa"])
             self.assertIs(features["ac4_ajoc_main"], features["ac4_ajoc_substreams"])
@@ -272,6 +275,9 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 133):
+                self.assertIs(reported.pop("mpegh_fd_mae_hoa", False), False)
+                self.assertIs(report.pop("mpegh_fd_mae_hoa", False), False)
             if abi < (1, 132):
                 self.assertIs(reported.pop("mpegh_fd_object_hoa", False), False)
                 self.assertIs(report.pop("mpegh_fd_object_hoa", False), False)
@@ -396,6 +402,8 @@ class WrapperTests(unittest.TestCase):
                     fields += ("mpegh_fd_bed_hoa", "oar_external_filters")
                 if abi >= (1, 132):
                     fields += ("mpegh_fd_object_hoa",)
+                if abi >= (1, 133):
+                    fields += ("mpegh_fd_mae_hoa",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):

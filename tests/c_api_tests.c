@@ -290,7 +290,12 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 112
 #if OOA_ABI_MINOR >= 131
 #if OOA_ABI_MINOR >= 132
+#if OOA_ABI_MINOR >= 133
+    const uint32_t last_feature = OOA_CAP_AC4_MAIN_GROUPS;
+    CHECK(supports(OOA_CAP_AC4_MAIN_GROUPS) == supports(OOA_CAP_AC4_AJOC_MAIN));
+#else
     const uint32_t last_feature = OOA_CAP_AC4_AJOC_MAIN;
+#endif
     CHECK(supports(OOA_CAP_AC4_AJOC_MAIN) == supports(OOA_CAP_AC4_AJOC_SUBSTREAMS));
 #else
     const uint32_t last_feature = OOA_CAP_AC4_AJOC_SUBSTREAMS;

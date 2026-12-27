@@ -247,6 +247,11 @@ unsigned dialogue_data(BitReader& bits, bool independent, unsigned objects, unsi
 } // namespace
 
 AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, bool seven_channel) {
+    return decode_channels(input, Output::channels, multichannel, seven_channel);
+}
+
+AsfDecoder::Result AsfDecoder::decode_channels(const Input& input, Output output,
+                                               bool multichannel, bool seven_channel) {
     const auto& info = input.info;
     const auto& program = input.program();
     // Table 5 also allows a v1 presentation embedded in a version-1 TOC.
@@ -265,7 +270,12 @@ AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, boo
     if (!audio.channel_mode) return {"unsupported AC-4 object substream for channel output"};
     if (*audio.channel_mode > 10) return {"unsupported AC-4 immersive channel element"};
     const unsigned count = audio.channel_count;
-    if (*audio.channel_mode == 2) return {"unsupported standalone AC-4 3.0 presentation"};
+    if (*audio.channel_mode == 2) {
+        // Part 1 §4.3.3.7.1 allows a 3.0 dialogue element alongside M&E.
+        if (output == Output::channels) return {"unsupported standalone AC-4 3.0 presentation"};
+        const bool dialogue = program.config == 0 ? group_ == 1 : group.content_classifier == 4;
+        if (!dialogue) return {"unsupported AC-4 3.0 outside a dialogue group"};
+    }
     if (count > 2 && program.md_compat == 0) return {"AC-4 channel count exceeds md_compat level 0"};
     // Part 1 Table 86 limits a single main substream to 5.1 at levels
     // 2 and 3. Part 2 Table 55 allows 9 and 11 tracks without objects.
@@ -273,7 +283,20 @@ AsfDecoder::Result AsfDecoder::decode(const Input& input, bool multichannel, boo
         return {"AC-4 main configuration exceeds md_compat level"};
     if (count > 2 && !multichannel) return {"unsupported AC-4 multichannel output without opt-in"};
     if (count > 6 && !seven_channel) return {"unsupported AC-4 7.X output without opt-in"};
-    return submit(input, group, Output::channels);
+    auto result = submit(input, group, output);
+    if (output == Output::channels_qmf && result.error.empty() && !assembling()) {
+        // ChannelLabel order. These are fixed speaker routes, so each
+        // block starts at unity. Only the presentation applies sg_gain.
+        using enum OamdSpeaker;
+        constexpr OamdSpeaker roles[]{left, right, centre, left_surround, right_surround, lfe,
+                                      left_back, right_back, left_wide, right_wide, top_front_left, top_front_right};
+        for (auto label : channel_labels(mode_)) {
+            const auto index = static_cast<unsigned>(result.slots.size());
+            result.slots.emplace_back(OamdBedSlot{0, roles[static_cast<unsigned>(label)]});
+            result.updates.push_back({.signal_index = index, .active = true, .gain = 1, .priority = 1});
+        }
+    }
+    return result;
 }
 
 AsfDecoder::Result AsfDecoder::decode_objects(const Input& input, bool bind_oamd, bool direct_qmf, bool bind_slots) {
@@ -293,7 +316,7 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_core(const Input& input) {
 #ifdef OOA_HAVE_AC4_AJOC
 // Part 2 §§6.3.2.2.2–3. The order of the presentation's references
 // determines both sg_gain and output order, independently of group IDs.
-AsfDecoder::Result AsfDecoder::decode_ajoc_main(const Input& input) {
+AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_channels) {
     const auto& p = input.program();
     if (p.version != 1 || (p.config != 0 && p.config != 5) || p.multi_pid)
         return {"unsupported AC-4 main object presentation configuration"};
@@ -313,24 +336,31 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_main(const Input& input) {
             if (role != 4) main = true;
         }
         const auto& first = group.audio.front();
-        coding.push_back(!first.ajoc ? Coding::direct : first.ajoc_static_downmix ? Coding::fixed : Coding::adaptive);
+        if (first.channel_mode && !grouped_channels)
+            return {"unsupported AC-4 channel group without grouped main output"};
+        coding.push_back(first.channel_mode ? Coding::channels : !first.ajoc ? Coding::direct :
+                         first.ajoc_static_downmix ? Coding::fixed : Coding::adaptive);
         for (const auto& a : group.audio) {
-            if (a.channel_mode || !a.substream_index || a.hsf_substream)
-                return {"unsupported AC-4 main group (requires local object substreams)"};
+            if (!a.substream_index || a.hsf_substream)
+                return {"unsupported AC-4 main group (requires local audio substreams)"};
             if (seen[*a.substream_index]) return {"unsupported repeated AC-4 main audio substream"};
             seen[*a.substream_index] = true;
             signals.add(a);
         }
     }
-    if (!main || !signals.rows) return {"unsupported AC-4 main presentation without main content or A-JOC"};
-    if (signals.lfe > 1) return {"unsupported AC-4 main presentation with several LFE signals"};
-    // Table 55 counts direct signals against tracks, not reconstructed
-    // A-JOC rows. Bound both the analysis work and the final host stride.
+    if (!main || (!signals.rows && !signals.direct))
+        return {"unsupported AC-4 main presentation without required object content"};
+    if (!grouped_channels && !signals.rows) return {"unsupported AC-4 main presentation without A-JOC"};
+    if (signals.lfe + signals.channel_lfe > 1)
+        return {"unsupported AC-4 main presentation with several LFE signals"};
+    // Table 55 counts channels and direct signals against tracks,
+    // separately from the A-JOC rows. Bound the final host stride too.
     const auto level = *p.md_compat;
+    const auto pass_through = signals.direct + signals.channels;
     if (level < std::size(object_tracks) &&
-        (signals.downmix + signals.direct > object_tracks[level] || signals.rows > (level == 3 ? 17u : 15u)))
+        (signals.downmix + pass_through > object_tracks[level] || signals.rows > (level == 3 ? 17u : 15u)))
         return {"AC-4 main object presentation exceeds md_compat level"};
-    if (signals.downmix > 16 || signals.rows + signals.direct > limit)
+    if (signals.downmix > 16 || signals.rows + pass_through > limit)
         return {"unsupported AC-4 main object presentation width"};
 
     if (main_groups_.empty()) {
@@ -360,9 +390,10 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_main(const Input& input) {
     std::optional<bool> distribution;
     for (unsigned i = 0; i < main_groups_.size(); ++i) {
         auto& decoder = main_groups_[i];
-        auto group = main_coding_[i] == Coding::direct
-            ? decoder.decode_objects(input, true, true, true)
-            : decoder.decode_ajoc_objects(input, true, main_coding_[i] == Coding::adaptive, true);
+        const auto kind = main_coding_[i];
+        auto group = kind == Coding::channels ? decoder.decode_channels(input, Output::channels_qmf, true, true)
+                   : kind == Coding::direct   ? decoder.decode_objects(input, true, true, true)
+                                              : decoder.decode_ajoc_objects(input, true, kind == Coding::adaptive, true);
         if (!group.error.empty()) return group;
         if (decoder.assembling()) continue;
         if (!i) {
@@ -375,24 +406,27 @@ AsfDecoder::Result AsfDecoder::decode_ajoc_main(const Input& input) {
         result.decorrelators = std::max(result.decorrelators, group.decorrelators);
         pcm.push_back(std::move(group.pcm));
         const auto base = static_cast<unsigned>(result.slots.size());
-        if (decoder.channel_mode() == object_lfe_first) lfe = base;
         for (auto& update : group.updates) {
             update.signal_index += base;
             result.updates.push_back(update);
         }
-        // A named direct bed LFE keeps its bed instance. Dedicated LFE
-        // signals have no bed declaration and consume no instance number.
+        // A channel or named direct bed LFE keeps its bed instance.
+        // A dedicated object LFE consumes no instance number.
         const auto& audio = input.info.groups[p.groups[i]].audio;
-        const bool bed_lfe = std::ranges::any_of(audio, [](const auto& a) {
+        const bool bed_lfe = kind == Coding::channels || std::ranges::any_of(audio, [](const auto& a) {
             return a.lfe && a.direct_assignment.is_bed();
         });
         unsigned next = bed;
         for (auto& slot : group.slots) {
             if (auto* point = std::get_if<OamdDynamicSlot>(&slot)) point->ordinal = dynamic++;
-            if (auto* speaker = std::get_if<OamdBedSlot>(&slot); speaker &&
-                (speaker->speaker != OamdSpeaker::lfe || bed_lfe)) {
-                speaker->instance += bed;
-                next = std::max(next, speaker->instance + 1);
+            if (auto* speaker = std::get_if<OamdBedSlot>(&slot)) {
+                // ASF channels put LFE last. Object groups put it first.
+                const bool low = speaker->speaker == OamdSpeaker::lfe;
+                if (low) lfe = static_cast<unsigned>(result.slots.size());
+                if (!low || bed_lfe) {
+                    speaker->instance += bed;
+                    next = std::max(next, speaker->instance + 1);
+                }
             }
             result.slots.push_back(slot);
         }
@@ -742,7 +776,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     }
     const bool adaptive = audio.ajoc && !audio.ajoc_static_downmix;
     const bool qmf_output = adaptive || reconstructs(output) ||
-                            output == Output::signals_qmf || output == Output::bound_qmf;
+                            output == Output::channels_qmf || output == Output::signals_qmf || output == Output::bound_qmf;
     const bool direct = output == Output::signals || output == Output::signals_qmf || binds_direct(output);
     const auto lfe = direct ? direct_lfe(group) : DirectLfe{};
     const auto low = direct ? lfe.spectrum : ajoc_lfe;
@@ -901,7 +935,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
 #ifdef OOA_HAVE_AC4_AJOC
     if (qmf_output && start) {
         if (!qmf_.empty()) close_segment();
-        if (direct) {
+        if (direct || output == Output::channels_qmf) {
             qmf_.emplace_back(std::nullopt, false, frame.frame_rate_index, count);
         } else {
             for (const auto& a : group.audio) {
@@ -1035,6 +1069,23 @@ std::vector<float> AsfDecoder::take_closing() {
     return pcm;
 }
 #endif
+
+// Codec and width are fixed per main group. Apply the same permutation
+// as join_main so a bed in OAMD never counts as a channel-coded signal.
+std::uint64_t AsfDecoder::channel_signal_mask() const noexcept {
+    std::uint64_t mask{};
+#ifdef OOA_HAVE_AC4_AJOC
+    unsigned base{};
+    for (unsigned i = 0; i < main_groups_.size(); ++i) {
+        const auto width = main_groups_[i].channels();
+        if (main_coding_[i] == Coding::channels)
+            for (unsigned ch = 0; ch < width; ++ch)
+                mask |= std::uint64_t{1} << lfe_first(base + ch, lfe_, {});
+        base += width;
+    }
+#endif
+    return mask;
+}
 
 std::vector<float> AsfDecoder::finish() {
 #ifdef OOA_HAVE_AC4_AJOC

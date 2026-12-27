@@ -12,7 +12,7 @@ ooa streams decode ac4-ajoc-adaptive-core-qin wide.ac4 core-qin.f32le
 ooa streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timeline movie
 ```
 
-[多组主节目](#多组主节目)同时交付 A-JOC Full 与直接编码对象。以下三种单组入口接收静态下混。[自适应下混](#自适应下混)通过独立选项启用。
+[多组主节目](#多组主节目)按同一时钟交付 A-JOC Full、直接对象和声道信号。以下三种单组入口接收静态下混。[自适应下混](#自适应下混)通过独立选项启用。
 
 | 项目 | 核心下混 | 纯干声重构 | 干湿声重构 |
 | --- | --- | --- | --- |
@@ -65,16 +65,31 @@ ooa streams decode ac4-ajoc-wet input.mp4 objects.f32le --coded-stream 1 --timel
 
 ## 多组主节目
 
-`ac4-ajoc-main` 在同一个呈现内同步多个对象组。每个组可以使用直接编码、静态下混 A-JOC 或自适应下混 A-JOC。呈现中至少有一个 A-JOC 组，所有 A-JOC 组均交付 Full 重构结果。直接组按 [QMF 时钟](ac4.md#直接对象的-qmf-时钟)交付原始对象信号，包含直接声明的声床、ISF 和动态点。接口返回所有信号和逐信号更新，宿主可据此[渲染到扬声器](ac4-scene.md)。
+同一呈现可以同时包含声道音频子流（CAS）和对象音频子流（OAS）。主节目读取器把各组放在共同的 [QMF 时钟](#qmf-时钟与边界)上。每个对象组可以使用直接编码、静态下混 A-JOC 或自适应下混 A-JOC，所有 A-JOC 组都交付 Full 重构结果。
+
+| 输入范围 | 文件工具 | 最低 ABI 与能力查询 | Python 读取器 |
+| --- | --- | --- | --- |
+| 全部为对象组，至少一个 A-JOC 组 | `ac4-ajoc-main` | 1.132 · `OOA_CAP_AC4_AJOC_MAIN` | `library.ac4_reader(ajoc="main", bind_slots=True)` |
+| 至少一个对象组，允许全部直接编码，也可搭配声道组 | `ac4-main` | 1.133 · `OOA_CAP_AC4_MAIN_GROUPS` | `library.ac4_reader(ajoc="main", bind_slots=True, grouped_channels=True)` |
 
 ```sh
-ooa streams decode ac4-ajoc-main programme.ac4 objects.f32le
-ooa streams decode ac4-ajoc-main programme.mp4 objects.f32le --coded-stream 1 --presentation-id 7 --timeline movie
+ooa streams decode ac4-main programme.ac4 signals.f32le
+ooa streams decode ac4-main programme.mp4 signals.f32le --coded-stream 1 --presentation-id 7 --timeline movie
 ```
 
-- ABI 1.132 以零标志查询 `OOA_CAP_AC4_AJOC_MAIN`，创建时设置 `OOA_AC4_AJOC_MAIN | OOA_AC4_AJOC_BIND_SLOTS`。块至少覆盖 `slots`。帧率索引 0–13 直接可用。分片输入再加 `OOA_AC4_HFR`，结束时排空至 `OOA_END`。
-- Python 通过 `library.feature_support("ac4_ajoc_main")` 查询，使用 `library.ac4_reader(ajoc="main", bind_slots=True, hfr=True)`。其他单组模式保留各自的编码约束。
-- 文件工具默认 `--assignment declared`，可选 `distributed`。摘要中 `profile=ac4_ajoc_main_objects`，`stage=ajoc_main_qmf` 或 `resampled_ajoc_main_qmf`。`main_groups` 为组数，`ajoc_downmix_count` 只统计 A-JOC 下混，`direct_object_count` 统计直接编码信号，`object_count` 和 `channels` 为最终合计。低频计入所属组。
+C 以零标志查询相应能力，创建时设置 `OOA_AC4_AJOC_MAIN | OOA_AC4_AJOC_BIND_SLOTS`。第一种入口需要输出块至少覆盖 `slots`。第二种追加 `OOA_AC4_GROUPED_CHANNELS`，输出块须覆盖 `channel_signal_mask`。Python 用 `library.feature_support("ac4_ajoc_main")` 或 `library.feature_support("ac4_main_groups")` 查询。两种入口都接受帧率索引 0–13。分片输入再加 `OOA_AC4_HFR` 或 `hfr=True`，结束时排空至 `OOA_END`。
+
+### 声道组与信号来源
+
+声道组含一个本地 SIMPLE/ASF 子流。声道身份按 [Part 2 表 56](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=160) 和[解码平面顺序](ac4.md#part-2-声道组)绑定。模式 0、1、3–10 分别覆盖单声道、立体声、5.X 及三种 7.X。按 [Part 1 §4.3.3.7.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf#page=77)，模式 2 的 3.0 在这里限于对白组。各组从原始频谱恢复声道，按 [Part 2 §4.8.3.9](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=45) 经过 QMF 分析与合成，再按所属编码帧重采样，保留最后一帧的右半窗。
+
+每个 CAS 组占一个独立的固定声床实例。每个声道在每块偏移 0 收到一条路由状态，`active=1`、`gain=1`、`ramp_samples=0`。这些值由 libooa 提供，组增益已计入 PCM。对象组仍按码流中的 OAMD 时序、活动状态和增益交付。[OOA 扬声器渲染](ac4-scene.md)将 CAS 声道按固定声床路由。完整的 [Part 2 §5.10.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=101) 声道渲染、码流下混系数和相位处理、响度及对白增强留给后续处理。
+
+`channel_signal_mask` 的第 i 位对应交错 PCM 的第 i 路和 `slots[i]`。置位表示来源是声道子流，其余信号来自对象子流，包括 OAMD 声床、ISF、动态点和对象组低频。若一个 5.1 声道组接在三路 A-JOC 信号之后，最后还有一个直接对象，则输出顺序为 LFE、三路重构信号、L、R、C、Ls、Rs、直接对象，掩码为 `0x1f1`。独立对象 LFE 保持对象来源。
+
+- 文件工具默认 `--assignment declared`，可选 `distributed`。`ac4-main` 报告 `profile=ac4_main_groups`、`stage=main_qmf`。`ac4-ajoc-main` 报告 `profile=ac4_ajoc_main_objects`、`stage=ajoc_main_qmf`。重采样时为 `stage` 添加 `resampled_` 前缀。
+- `channels`、`objects` 和 `object_count` 表示交付的总信号数，含 LFE。`ac4-main` 的 `channel_signal_count` 和 `object_signal_count` 分别为 CAS 和 OAS 输出路数，二者之和等于 `channels`。Python 块提供同名来源掩码、两类计数和总数 `object_count`。
+- `main_groups` 为组数，`ajoc_downmix_count` 为 A-JOC 下混输入数，`direct_object_count` 为直接编码信号数。LFE 计入所属来源。
 
 ### 角色与时钟
 
@@ -85,19 +100,19 @@ ooa streams decode ac4-ajoc-main programme.mp4 objects.f32le --coded-stream 1 --
 | 0 | 第一组为音乐和音效，第二组为对白 |
 | 5 | 逐组按 `content_classifier` 确认角色。0、1、6、7 表示主节目或音乐和音效，4 表示对白。至少一组为主节目或音乐和音效 |
 
-各组内部使用同一种编码和下混方式，允许多条音频子流及各自的分片边界。组数、各位置的编码方式、输出宽度和低频模式保持固定。物理子流位置可在独立帧重排。每条音频只计入一次。附属音频、独立对白增强组、声道编码组、跨 PID 组合及多路低频超出该模式范围。[主节目与解说的声道混音](ac4.md#主节目与解说混合)另有入口。
+各对象组内部使用同一种编码和下混方式，允许多条音频子流及各自的分片边界。组数、各位置的编码方式、输出宽度和低频模式保持固定。物理子流位置可在独立帧重排。每条音频只计入一次。附属音频、独立对白增强组、纯声道节目、跨 PID 组合及多路低频超出主节目模式范围。[主节目与解说的声道混音](ac4.md#主节目与解说混合)另有入口。
 
-[伪代码 25–26](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=171)给出呈现布局。对象呈现的 `pres_ch_mode=-1`。各组全部为静态 A-JOC 时，核心布局由全部下混决定，任一路含 LFE 即为 5.1，否则为 5.0。含直接编码或自适应下混时，`pres_ch_mode_core=-1`。呈现级响度、DRC 和组增益只解析一次。各音频子流独立处理对白与 EMDF。
+[伪代码 25–26](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=171)给出呈现布局。对象呈现的 `pres_ch_mode=-1`。对象组全部为静态 A-JOC 时，核心布局由 A-JOC 下混决定，任一下混含 LFE 即为 5.1，否则为 5.0。模式 0–10 的声道组按表 71 保留该核心布局，包括声道组带有 LFE 的情况。含直接编码或自适应下混时，`pres_ch_mode_core=-1`。呈现级响度、DRC 和组增益只解析一次。各音频子流独立处理对白与 EMDF。
 
-[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)的轨道上限按全呈现的 A-JOC 下混和直接编码全频信号合计，重构上限按 A-JOC 全频矩阵行合计。libooa 限定 A-JOC 全频输入共 16 路，最终全频输出共 17 路，级别 7 可用 [`OOA_AC4_WIDE_OBJECTS`](ac4-oamd.md#全频信号上限) 扩展到 30 路。可另带一路低频。
+[表 55](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=157)的轨道上限按全呈现的声道、A-JOC 下混和直接编码全频信号合计，重构上限按 A-JOC 全频矩阵行合计。libooa 限定 A-JOC 全频输入共 16 路，最终全频输出共 17 路，级别 7 可用 [`OOA_AC4_WIDE_OBJECTS`](ac4-oamd.md#全频信号上限) 扩展到 30 路。可另带一路低频。
 
 ### 信号顺序和增益
 
-输出按呈现引用顺序、组内声明顺序排列。各组沿用自身的绑定规则，动态序号和声床实例跨组连续编号。LFE 在第 0 路。直接编码声床中的 LFE 保留所属实例。各组分别解析 OAMD，可使用独立时序和公共控制，也可按 [§6.3.3.2.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=173) 引用同一条语法相容的 OAMD 子流。更新按块内时刻、输出编号排序。当前块只有一个分布标志，多个含床的组须采用相同分布许可。
+输出按呈现引用顺序、组内声明顺序排列。各组沿用自身的绑定规则，动态序号和声床实例跨组连续编号。LFE 在第 0 路。声道组和直接编码声床中的 LFE 保留所属实例。各对象组分别解析 OAMD，可使用独立时序和公共控制，也可按 [§6.3.3.2.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=173) 引用同一条语法相容的 OAMD 子流。更新按块内时刻、输出编号排序。当前块只有一个分布标志，多个含床的组须采用相同分布许可。声道组采用固定路由，与启用分布的对象声床组合时返回 `unsupported`。
 
 [§4.8.4](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=51)在各组渲染后应用组增益并合成。对 libooa 的线性扬声器渲染，组内各信号乘相同标量后再渲染与上述顺序等价。主节目模式在 QMF 和重采样输出端按所属编码帧的 [`sg_gain`](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=170) 缩放 PCM，报告 `group_gains_applied=true`。码值 0–62 对应 −0.25 dB 步进，63 静音。缺省为 0 dB，`b_keep` 沿用同一呈现的上帧值，拼接后从 0 dB 开始。对白用户增益取默认 0 dB。OAMD 活动状态和对象增益由宿主按属性时序应用一次。
 
-[自写测试](../../tests/ac4_adaptive.py)以独立 IMDCT、QMF、湿声卷积和重采样公式核对 44,070 个样值，最大绝对差小于 3.60×10⁻⁹。另用四分片输入检查跨子流 5.1 床、独立时序、共享 OAMD、分布许可和 5.1.4 渲染。普通与分片 MP4 覆盖组序和物理位置重排、跨编码帧剪辑及 DSI 冲突。商业编码器和解码器对照待补。
+[自写测试](../../tests/ac4_adaptive.py)以独立 IMDCT、QMF、湿声卷积和重采样公式核对 44,070 个样值，最大绝对差小于 3.60×10⁻⁹。另用四分片输入检查跨子流 5.1 床、独立时序、共享 OAMD、分布许可和 5.1.4 渲染。普通与分片 MP4 覆盖组序和物理位置重排、跨编码帧剪辑及 DSI 冲突。另用模式 0–10 的声道组与直接对象核对 QMF、LFE 和组增益，用两个呈现中的同名声床和不同组序核对来源掩码。商业编码器和解码器对照待补。
 
 ## 核心下混
 

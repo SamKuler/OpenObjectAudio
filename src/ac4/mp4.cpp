@@ -384,11 +384,11 @@ PresentationSelection select_presentation(const Mp4Config& config, const Ac4Insp
             }
         }
     }
-    // E.10.2 Tables E.11 and E.14. A-JOC always signals a distinct core.
-    // Only an entirely static A-JOC presentation has a 5.X core mode.
-    if (signals.rows && !signals.channel_group &&
+    // E.10.2 Tables E.11 and E.14. Direct objects suppress a channel
+    // core. A SIMPLE channel group leaves the static A-JOC core intact.
+    if ((signals.rows || (signals.direct && selected.groups.size() > 1)) &&
         (!selected.core_differs || selected.core_mode != signals.core_mode()))
-        return {.error = "AC-4 A-JOC presentation core disagrees with dac4"};
+        return {.error = "AC-4 object presentation core disagrees with dac4"};
     return toc;
 }
 

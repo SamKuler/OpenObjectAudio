@@ -9,7 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping
 
 from . import (AC4_BIND_ZONES, AC4_DIRECT_DUAL_LFE, AC4_OAMD_LAYOUT_TRIM, AC4_OAMD_SCREEN_TRIM, AC4_WIDE_OBJECTS,
-               Array, CapabilityError, F64, FEATURES, I64, OK, OUT_HEADER, P, U32, unsigned)
+               Array, CapabilityError, F64, FEATURES, I64, OK, OUT_HEADER, P, U32, U64, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 from .scene import SignalSlot, SlotStruct, copy_slots
 
@@ -79,7 +79,7 @@ class Block(C.Structure):
         ("presentation_index", U32), ("presentation_count", U32), ("presentation_id", U32),
         ("presentation_id_present", U32), ("object_widths", C.POINTER(Width)),
         ("object_anchors", C.POINTER(Anchor)), ("slots", C.POINTER(SlotStruct)),
-        ("distribute_bed_channels", U32)]
+        ("distribute_bed_channels", U32), ("channel_signal_mask", U64)]
 
 
 class Interval(C.Structure):
@@ -125,6 +125,9 @@ class Ac4Block:
     to the first AU's TOC. presentation_id is None for an anonymous entry
     or a library older than ABI 1.85. With bind_slots=True, slots[i]
     identifies PCM channel i, including any leading LFE and LFE2 signals.
+    In grouped main mode (ABI 1.133), bit i of channel_signal_mask marks
+    a channel-coded source for slots[i], including its LFE. Other modes
+    return zero. A bed declared by object metadata remains object-coded.
     distribute_bed_channels is the distribution flag of the selected
     bed, False for other signals and for libraries before ABI 1.112.
     trim_layout selects the loudspeaker configuration for dynamic
@@ -162,6 +165,7 @@ class Ac4Block:
     distribute_bed_channels: bool = False
     trim_layout: str | None = None
     trim_screen: Ac4Screen | None = None
+    channel_signal_mask: int = 0
 
     def __post_init__(self):
         # Blocks constructed with the original positional arguments use one clock.
@@ -175,17 +179,27 @@ class Ac4Block:
 
     @property
     def object_count(self) -> int:
-        """Number of object signals, including any leading LFE. Zero for speaker channels."""
+        """Bound signal count including leading LFEs and fixed channels in grouped main output."""
         return self.channels if self.channel_mode in _OBJECT_LFE_COUNT else 0
 
     @property
+    def channel_signal_count(self) -> int:
+        """Channel-coded signals within grouped main output, including their LFE."""
+        return self.channel_signal_mask.bit_count()
+
+    @property
+    def object_signal_count(self) -> int:
+        """Object-coded signals, including declared beds, ISF and their LFE."""
+        return self.object_count - self.channel_signal_count
+
+    @property
     def lfe_count(self) -> int:
-        """Leading low-frequency object signals (0, 1 or 2). Zero for speaker channels."""
+        """Leading low-frequency signals (0, 1 or 2). Zero for channel output."""
         return _OBJECT_LFE_COUNT.get(self.channel_mode, 0)
 
     @property
     def lfe_first(self) -> bool:
-        """True for an object block whose signal 0 carries a dedicated LFE."""
+        """True when the first signal carries LFE, including a channel group LFE."""
         return self.lfe_count > 0
 
 
@@ -241,6 +255,7 @@ def _copy(block: Block, *, oamd_bound: bool, trim_layout: str | None, trim_scree
     has_clocks = block.written_size >= Block.audio_frame_rate_index.offset + Block.audio_frame_rate_index.size
     has_presentation = block.written_size >= Block.presentation_id_present.offset + Block.presentation_id_present.size
     distribution = Block.distribute_bed_channels
+    mask = Block.channel_signal_mask
     return Ac4Block(block.epoch, block.access_unit, block.source_byte_offset, block.start_sample,
                     block.sample_rate, block.frames, block.channels, copy_pcm(block), block.source_bytes,
                     block.frame_rate_index, block.sequence_counter, bool(block.independent),
@@ -252,7 +267,8 @@ def _copy(block: Block, *, oamd_bound: bool, trim_layout: str | None, trim_scree
                     block.presentation_id if has_presentation and block.presentation_id_present else None,
                     copy_slots(block) if block.written_size >= Block.slots.offset + Block.slots.size else (),
                     block.written_size >= distribution.offset + distribution.size and bool(block.distribute_bed_channels),
-                    trim_layout, trim_screen)
+                    trim_layout, trim_screen,
+                    block.channel_signal_mask if block.written_size >= mask.offset + mask.size else 0)
 
 
 def _copy_interval(interval: Interval, *, copies: Mapping[int, Callable[[Block], Ac4Block]]) -> Ac4Interval:
@@ -360,9 +376,12 @@ class Config(C.Structure):
             library.require("ac4_direct_slots")
             config.required_flags |= _AC4_DIRECT_BIND_SLOTS
         if grouped_channels:
-            if direct_objects or ajoc is not None:
-                raise ValueError("grouped_channels requires channel output")
-            library.require("ac4_grouped_channels")
+            if direct_objects or ajoc not in (None, "main"):
+                raise ValueError("grouped_channels requires channel output or ajoc='main'")
+            if ajoc == "main":
+                feature = "ac4_main_groups"
+            else:
+                library.require("ac4_grouped_channels")
             config.required_flags |= _AC4_GROUPED_CHANNELS
         if presentation_index is not None and presentation_id is not None:
             raise ValueError("presentation_index and presentation_id are mutually exclusive")
@@ -434,6 +453,10 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     'main' (ABI 1.132) requires bind_slots=True. This joins A-JOC Full
     and direct groups of a main programme on the QMF clock. Group gains
     are applied to PCM. Object activity and gains remain in the updates.
+    With grouped_channels=True (ABI 1.133), the main programme can also
+    contain direct objects alone or mix channel groups and object groups.
+    Each channel group is a separate fixed bed with unit routing gains.
+    The leading LFE can belong to a channel group or an object group.
     'adaptive_core' delivers the downmix with its own OAMD on the same
     clock at all rates. Only this mode accepts qin_order=True, required for
     four or more full-band signals in matrix input order (ABI 1.73).

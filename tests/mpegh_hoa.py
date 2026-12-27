@@ -166,8 +166,8 @@ class HoaHost(unittest.TestCase):
         self.assertTrue(library.capabilities()['mpegh_fd_hoa'])
         with self.assertRaises(TypeError):
             library.mpegh_reader(hoa=1)
-        for options in (dict(bed=True, mae=True), dict(bed=True, downmix_layout=2),
-                        dict(objects=True, bed=True), dict(spread=True), dict(objects=True, mae=True)):
+        for options in (dict(bed=True, downmix_layout=2), dict(objects=True, bed=True),
+                        dict(spread=True), dict(mae=True, positions=True)):
             with self.assertRaises(ValueError):
                 library.mpegh_reader(hoa=True, **options)
         for options in ({}, dict(bed=True), dict(objects=True), dict(objects=True, spread=True)):

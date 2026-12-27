@@ -54,7 +54,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !((q.feature == OOA_CAP_MPEGH_FD_BED || q.feature == OOA_CAP_MPEGH_FD_OBJECTS) &&
           q.required_flags == OOA_MPEGH_FD_BED_GROUPS) &&
         !(q.feature == OOA_CAP_MPEGH_FD_HOA &&
-          (q.required_flags == OOA_MPEGH_FD_BED || q.required_flags == OOA_MPEGH_FD_OBJECTS)) &&
+          (q.required_flags == OOA_MPEGH_FD_BED || q.required_flags == OOA_MPEGH_FD_OBJECTS ||
+           q.required_flags == OOA_MPEGH_FD_MAE)) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED_DOWNMIX &&
           (q.required_flags == OOA_MPEGH_FD_DOWNMIX_EQ || q.required_flags == OOA_MPEGH_FD_ACTIVE_DOWNMIX ||
            q.required_flags == OOA_MPEGH_FD_GROUP_DOWNMIX || q.required_flags == OOA_MPEGH_FD_MAE)) &&
@@ -161,6 +162,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     case OOA_CAP_AC4_AJOC_GROUP_TIMING:
     case OOA_CAP_AC4_AJOC_SUBSTREAMS:
     case OOA_CAP_AC4_AJOC_MAIN:
+    case OOA_CAP_AC4_MAIN_GROUPS:
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
     case OOA_CAP_MPEGH_FD:
@@ -268,7 +270,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
 #endif
         break;
     default:
-        if (q.feature > OOA_CAP_AC4_AJOC_MAIN)
+        if (q.feature > OOA_CAP_AC4_MAIN_GROUPS)
             return OOA_UNSUPPORTED;
     }
     return output(out, result);

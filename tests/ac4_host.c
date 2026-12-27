@@ -37,6 +37,9 @@ enum { first = 31, second = sizeof(stereo) - first, raw_first = first - 4, raw_s
 enum { through_pcm = END_FIELD(ooa_ac4_block, pcm) };
 
 static size_t block_minimum(void) {
+#if OOA_ABI_MINOR >= 133
+    if (api.abi_minor >= 133) return END_FIELD(ooa_ac4_block, channel_signal_mask);
+#endif
 #if OOA_ABI_MINOR >= 112
     if (api.abi_minor >= 112) return END_FIELD(ooa_ac4_block, distribute_bed_channels);
 #endif
@@ -90,6 +93,9 @@ static void guard(const ooa_ac4_block* b, size_t capacity) {
 static void check_stereo(const ooa_ac4_block* b, unsigned au, int raw, float* samples) {
     CHECK(b->struct_size == sizeof(*b) && b->written_size >= END_FIELD(ooa_ac4_block, emdf_payloads));
     CHECK(b->required_size >= block_minimum() && b->epoch == (raw ? 0 : epoch));
+#if OOA_ABI_MINOR >= 133
+    if (api.abi_minor >= 133) CHECK(!b->channel_signal_mask);
+#endif
     CHECK(b->access_unit == au && b->start_sample == (au ? 1602 : 0));
     CHECK(b->source_byte_offset == (au ? (raw ? raw_first : first) : 0));
     CHECK(b->source_bytes == (raw ? (au ? raw_second : raw_first) : (au ? second : first)));
@@ -3127,6 +3133,49 @@ static void screen_trim(ooa_ac4_config config, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 133
+static void main_groups(ooa_ac4_config config) {
+    if (api.abi_minor < 133) return;
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_MAIN_GROUPS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    CHECK(api.query_capability(&query, &info) == OOA_OK);
+    config.required_flags = OOA_AC4_AJOC_MAIN | OOA_AC4_GROUPED_CHANNELS;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.required_flags |= OOA_AC4_AJOC_BIND_SLOTS;
+    ooa_ac4_reader* r = create(config, info.supported ? OOA_OK : OOA_UNSUPPORTED);
+    if (!r) return;
+
+    /* fixtures.ac4_main.unit, index 12. Mono C at -6 dB, two direct
+       objects at 0 dB. The first two signals share spectral bin 1. */
+    static const uint8_t frame[] = {
+        0xac, 0x40, 0x00, 0x34, 0x80, 0x07, 0x30, 0x23, 0x38, 0x00, 0x00, 0x89,
+        0x62, 0xab, 0x8a, 0x38, 0x00, 0x02, 0x00, 0x80, 0x12, 0x03, 0x00, 0x60,
+        0x04, 0x98, 0x00, 0x00, 0x08, 0x20, 0x84, 0xba, 0xe0, 0x00, 0x20, 0xce,
+        0x72, 0x02, 0x84, 0x64, 0xf2, 0x19, 0x93, 0xc0, 0x00, 0x10, 0x30, 0x40,
+        0x97, 0x5c, 0x02, 0x55, 0x6c, 0x00, 0x00, 0x20
+    };
+    ooa_ac4_block b = {.struct_size = END_FIELD(ooa_ac4_block, channel_signal_mask)};
+    push(r, frame, sizeof(frame), &b, OOA_NEED_INPUT, sizeof(frame));
+    --b.struct_size;
+    CHECK(api.ac4_finish(r, &b) == OOA_ABI_MISMATCH);
+    ++b.struct_size;
+    CHECK(api.ac4_finish(r, &b) == OOA_OK);
+    CHECK(b.frames == 400 && b.lookahead_access_units == 3 && b.channels == 3 && b.pcm);
+    CHECK(b.channel_signal_mask == 1);
+    CHECK(b.slots && b.slots[0].kind == OOA_OAMD_BED && b.slots[0].bed_role == OOA_BED_CENTRE);
+    CHECK(b.slots[2].kind == OOA_OAMD_DYNAMIC && b.slots[2].dynamic_ordinal == 1);
+    CHECK(b.object_update_count == 3 && b.object_updates);
+    CHECK(!b.object_updates[0].sample_offset && b.object_updates[0].gain == 1);
+    CHECK(b.object_updates[1].sample_offset == 7 && b.object_updates[1].ramp_samples == 512);
+    /* Direct sums from ac4_adaptive_core.plane(track, 12, (0,)). */
+    CHECK(fabs(b.pcm[3*187] - .00838507105032) < 4e-9);
+    CHECK(fabs(b.pcm[3*187+1] - .01673041627505) < 4e-9);
+    CHECK(fabs(b.pcm[3*187+2] + .00535887447428) < 4e-9);
+    CHECK(api.ac4_finish(r, &b) == OOA_END);
+    api.ac4_destroy(r);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -3199,6 +3248,9 @@ int main(int argc, char** argv) {
     screen_trim(config, enabled);
 #endif
     ajoc_modes(config, enabled);
+#if OOA_ABI_MINOR >= 133
+    main_groups(config);
+#endif
     if (!enabled) return 0;
     multichannel(config);
     seven_channels(config);
@@ -3207,7 +3259,7 @@ int main(int argc, char** argv) {
     if (api.abi_minor >= 132) {
         ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_AC4_AJOC_MAIN};
         CHECK(api.query_capability(&query, &info) == OOA_OK);
-        const int main_supported = info.supported;
+        const uint32_t main_supported = info.supported;
         query.feature = OOA_CAP_AC4_AJOC_WET;
         CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == main_supported);
         config.required_flags = OOA_AC4_AJOC_MAIN;

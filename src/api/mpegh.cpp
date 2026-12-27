@@ -226,12 +226,11 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE_POSITION | OOA_MPEGH_FD_BED_DOWNMIX |
                                                     OOA_MPEGH_FD_BED_22_2 | matrix_options | hoa_options |
                                                     OOA_MPEGH_FD_METADATA_AT_END | OOA_MPEGH_FD_BED_GROUPS};
-    if ((mae || separate_beds || flags) && flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS &&
+    const auto field = c.required_flags & hoa_options;
+    if (((mae && !field) || separate_beds || flags) && flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS &&
         flags != spread_flags && flags != group_spread_flags)
         return OOA_UNSUPPORTED;
-    const auto field = c.required_flags & hoa_options;
     if (field) {
-        if (mae) return OOA_UNSUPPORTED;
         if (field != OOA_MPEGH_FD_HOA && (field & hoa_flags) != hoa_flags) return OOA_INVALID_ARGUMENT;
 #ifndef OOA_HAVE_MPEGH_HOA_DIRECTIONS
         if (field & OOA_MPEGH_FD_HOA_DIRECTIONS) return OOA_UNSUPPORTED;

@@ -38,8 +38,8 @@ struct InteractionState {
 // select replaces all overrides. A missing preset restores directory defaults.
 class Interaction {
 public:
-    [[nodiscard]] std::string_view configure(unsigned level, unsigned signals, unsigned bed_channels,
-                                              const MpeghScene&, InteractionOptions);
+    [[nodiscard]] std::string_view configure(unsigned level, unsigned bed_channels, unsigned objects,
+                                              unsigned hoa_channels, const MpeghScene&, InteractionOptions);
     [[nodiscard]] std::string_view select(std::optional<unsigned> preset_id,
                                           std::span<const InteractionControl> overrides);
     [[nodiscard]] const MpeghScene& scene() const noexcept { return scene_; }
@@ -51,6 +51,7 @@ public:
 private:
     MpeghScene scene_;
     std::optional<unsigned> downmix_id_;
+    unsigned first_hoa_{}; // End of the bed and object prefix, also the optional field's MAE ID.
     std::vector<PositionOffset> offsets_; // Full-band objects, excluding the preceding bed.
     std::optional<unsigned> preset_id_;
     std::vector<InteractionState> states_; // Directory group order.

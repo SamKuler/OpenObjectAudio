@@ -15,7 +15,7 @@ bool contains(const MpeghSwitchGroup& sw, unsigned id) {
     return std::ranges::find(sw.members, id) != sw.members.end();
 }
 
-Error check_scene(unsigned level, unsigned signals, const MpeghScene& scene) {
+Error check_scene(unsigned level, unsigned elements, const MpeghScene& scene) {
     // ISO/IEC 23008-9:2023 Tables 12-15. The FD decoder checks the active signal limit.
     constexpr unsigned group_limits[]{5, 9, 16, 28};
     constexpr unsigned switch_limits[]{2, 4, 8, 14};
@@ -34,16 +34,16 @@ Error check_scene(unsigned level, unsigned signals, const MpeghScene& scene) {
     for (const auto type : scene.data_types)
         if (type > 2 && type != 5 && type != 8) return "unsupported MPEG-H interaction data set";
 
-    if (scene.element_offset || scene.max_element_id + 1 != signals)
+    if (scene.element_offset || scene.max_element_id + 1 != elements)
         return "unsupported MPEG-H metadata element range";
     // The parser has checked global uniqueness of metadata element IDs.
     std::size_t assigned{};
     for (const auto& group : scene.groups) {
         assigned += group.members.size();
         for (const auto id : group.members)
-            if (id >= signals) return "unsupported MPEG-H interaction signal ID";
+            if (id >= elements) return "unsupported MPEG-H interaction signal ID";
     }
-    if (assigned != signals) return "unsupported MPEG-H incomplete interaction signal coverage";
+    if (assigned != elements) return "unsupported MPEG-H incomplete interaction signal coverage";
 
     std::bitset<128> switched;
     for (const auto& sw : scene.switch_groups) {
@@ -69,7 +69,7 @@ PositionOffset preset_offset(unsigned code) {
 
 Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
               std::span<const MpeghCondition> conditions, std::span<const InteractionControl> controls,
-              unsigned first_object, std::size_t& matched, InteractionState& state) {
+              bool movable, std::size_t& matched, InteractionState& state) {
     unsigned selected = sw ? sw->default_group : group.id;
     bool enabled = sw ? sw->default_on : group.default_on;
     state.allow_on_off = sw ? sw->allow_on_off : group.allow_on_off;
@@ -82,8 +82,6 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
         state.max_gain_db = static_cast<float>(group.gain_limits & 31u);
     }
 
-    const bool movable = group.allow_position &&
-        std::ranges::all_of(group.members, [=](unsigned id) { return id >= first_object; });
     if (movable) {
         const unsigned q = group.position_limits;
         state.allow_position = true;
@@ -141,7 +139,7 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
         }
     }
     // Resolve the member first. An offset targets the selected member,
-    // never a speaker bed sharing the same switch.
+    // which can be an object group sharing a switch with a bed or field.
     state.selected = selected == group.id;
     if (state.selected && authored) {
         if (!movable) return "unsupported MPEG-H preset position";
@@ -163,14 +161,16 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
 }
 } // namespace
 
-std::string_view Interaction::configure(unsigned level, unsigned signals, unsigned bed_channels,
-                                        const MpeghScene& scene, InteractionOptions options) {
-    if (auto error = check_scene(level, signals, scene); !error.empty()) return error;
+std::string_view Interaction::configure(unsigned level, unsigned bed_channels, unsigned objects,
+                                        unsigned hoa_channels, const MpeghScene& scene, InteractionOptions options) {
+    const unsigned prefix = bed_channels + objects;
+    if (auto error = check_scene(level, prefix + (hoa_channels != 0), scene); !error.empty()) return error;
     Interaction next;
     next.scene_ = scene;
-    next.gains_.resize(signals);
+    next.first_hoa_ = prefix;
+    next.gains_.resize(prefix + hoa_channels);
     next.downmix_id_ = options.downmix_id;
-    if (options.positions) next.offsets_.resize(signals - bed_channels);
+    if (options.positions) next.offsets_.resize(objects);
     std::optional<unsigned> initial;
     if (!scene.presets.empty()) initial = std::ranges::min_element(scene.presets, {}, &MpeghPreset::id)->id;
     if (auto error = next.select(initial, {}); !error.empty()) return error;
@@ -198,23 +198,26 @@ std::string_view Interaction::select(std::optional<unsigned> preset_id,
     }
     std::vector<InteractionState> states;
     states.reserve(scene_.groups.size());
-    const auto first_object = static_cast<unsigned>(gains_.size() - offsets_.size());
+    const auto first_object = first_hoa_ - offsets_.size();
+    const auto object = [&](unsigned id) { return id >= first_object && id < first_hoa_; };
     std::size_t matched{};
     for (const auto& group : scene_.groups) {
         const auto sw = std::ranges::find_if(scene_.switch_groups, [&](const auto& s) { return contains(s, group.id); });
         const auto* owner = sw == scene_.switch_groups.end() ? nullptr : &*sw;
-        auto error = resolve(group, owner, conditions, overrides, first_object, matched, states.emplace_back());
+        const bool movable = group.allow_position && std::ranges::all_of(group.members, object);
+        auto error = resolve(group, owner, conditions, overrides, movable, matched, states.emplace_back());
         if (!error.empty()) return error;
     }
     if (matched != overrides.size()) return "unknown or repeated MPEG-H interaction target";
 
-    // All controls have succeeded. The MAE IDs now index the restored
-    // channel order, including shifted pairs and the optional object group.
+    // Each bed or object ID selects one restored slot. The terminal
+    // sound field has a single ID covering all reconstructed components.
     for (std::size_t i = 0; i < states.size(); ++i) {
         const float gain = states[i].on ? std::pow(10.f, states[i].gain_db / 20.f) : 0.f;
         for (const auto id : scene_.groups[i].members) {
-            gains_[id] = gain;
-            if (id >= first_object) offsets_[id - first_object] = states[i].position;
+            if (id == first_hoa_) std::fill(gains_.begin() + id, gains_.end(), gain);
+            else gains_[id] = gain;
+            if (object(id)) offsets_[id - first_object] = states[i].position;
         }
     }
     states_ = std::move(states);

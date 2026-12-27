@@ -16,24 +16,6 @@ AssociatedMix::AssociatedMix() {
     associated_.set_allow_hfr(true);
 }
 
-std::vector<AssociatedMix::Label> AssociatedMix::labels(unsigned mode) {
-    using enum Label;
-    switch (mode) {
-    case 0: return {C};
-    case 1: return {L, R};
-    case 2: return {L, R, C};
-    case 3: return {L, R, C, Ls, Rs};
-    case 4: return {L, R, C, Ls, Rs, LFE};
-    case 5: return {L, R, C, Ls, Rs, Lb, Rb};
-    case 6: return {L, R, C, Ls, Rs, Lb, Rb, LFE};
-    case 7: return {L, R, C, Ls, Rs, Lw, Rw};
-    case 8: return {L, R, C, Ls, Rs, Lw, Rw, LFE};
-    case 9: return {L, R, C, Ls, Rs, Tfl, Tfr};
-    case 10: return {L, R, C, Ls, Rs, Tfl, Tfr, LFE};
-    default: return {};
-    }
-}
-
 namespace {
 double linear(double db) { return std::pow(10.0, db / 20.0); }
 
@@ -67,7 +49,7 @@ std::vector<AssociatedMix::Speaker> AssociatedMix::horizontal(unsigned channel_m
     // with L and R at 330° and 30° as in the stereo mapping of §5.10.2.3.
     // The other angles follow the informative table A.30: side surrounds
     // at 90° beside a back pair, otherwise 110°.
-    const auto order = labels(channel_mode);
+    const auto order = channel_labels(channel_mode);
     const bool back = std::find(order.begin(), order.end(), Label::Lb) != order.end();
     std::vector<Speaker> out;
     for (unsigned ch = 0; ch < order.size(); ++ch) {
@@ -92,7 +74,7 @@ std::vector<AssociatedMix::Speaker> AssociatedMix::horizontal(unsigned channel_m
 }
 
 std::vector<double> AssociatedMix::pan(unsigned channel_mode, double degrees) {
-    std::vector<double> gains(labels(channel_mode).size());
+    std::vector<double> gains(channel_labels(channel_mode).size());
     if (channel_mode == 0) { // A mono output ignores the pan value.
         gains[0] = 1;
         return gains;
@@ -150,7 +132,7 @@ AssociatedMix::Result AssociatedMix::decode(const AsfDecoder::Input& input, bool
         const auto mode = presentation_channel_mode(m, a);
         if (!mode) return {"unsupported AC-4 presentation channel layout"};
         presentation_mode_ = *mode;
-        layout_ = labels(*mode);
+        layout_ = channel_labels(*mode);
         // Table 55 counts every contributing track except mono_data(1) LFE.
         constexpr unsigned track_limits[]{2, 6, 9, 11};
         const auto fullband = [](const Ac4Audio& audio) {
@@ -217,7 +199,7 @@ void AssociatedMix::apply_metadata(Gains& g, const InputMetadata& input) const {
     if (g.mode != Mode::associated) {
         const auto scaling = g.mode == Mode::combined ? input.associated : std::nullopt;
         // §4.8.3.17 scales the source channels before §5.10.2.1 embedding.
-        const auto source = labels(main_.channel_mode());
+        const auto source = channel_labels(main_.channel_mode());
         for (unsigned ch = 0; ch < source.size(); ++ch) {
             double db = 0;
             if (scaling) {
@@ -242,7 +224,7 @@ void AssociatedMix::apply_metadata(Gains& g, const InputMetadata& input) const {
             const auto panning = pan(presentation_mode_, degrees);
             for (unsigned ch = 0; ch < channels(); ++ch) g.speakers[ch].associated = {0, panning[ch] * factor};
         } else {
-            const auto source = labels(associated_.channel_mode());
+            const auto source = channel_labels(associated_.channel_mode());
             for (unsigned ch = 0; ch < source.size(); ++ch)
                 g.speakers[output(source[ch])].associated = {ch, factor};
         }

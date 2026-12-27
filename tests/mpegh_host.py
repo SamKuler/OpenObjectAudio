@@ -38,6 +38,14 @@ class Availability(unittest.TestCase):
     def test_feature(self):
         capabilities = library.capabilities()
         report = library.capability_report()
+        if hasattr(library, 'can_decode_mpegh_mae_hoa'):
+            enabled = not args.disabled and library.abi >= (1, 133)
+            self.assertEqual(library.can_decode_mpegh_mae_hoa(), enabled)
+            self.assertEqual(report['mpegh_fd_mae_hoa'], enabled)
+            if not enabled:
+                with self.assertRaises(ooa.CapabilityError) as missing:
+                    library.mpegh_reader(hoa=True, mae=True)
+                self.assertEqual(missing.exception.feature, 'mpegh_fd_mae_hoa')
         if hasattr(library, 'can_decode_mpegh_object_hoa'):
             enabled = not args.disabled and library.abi >= (1, 132)
             self.assertEqual(library.can_decode_mpegh_object_hoa(), enabled)

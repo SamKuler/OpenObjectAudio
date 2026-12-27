@@ -1361,6 +1361,36 @@ static void bed_hoa(unsigned enabled) {
     CHECK(fabs(b.pcm[5 * 1023 + 4] + 0.081637261195) < 5e-8);
     CHECK(api.mpegh_finish(reader, &b) == OOA_END);
     api.mpegh_destroy(reader);
+
+#if OOA_ABI_MINOR >= 77
+    /* Same input with embedded MAE. Group 48 owns the centre and
+       group 77 owns all four ACNs through metadata element 1. */
+    static const uint8_t interactive[] = {
+        0x0b, 0x19, 0x00, 0x42, 0x00, 0x63, 0x40, 0x1b, 0xa8, 0x45, 0x66, 0x11, 0x30, 0x00, 0x80, 0x00,
+        0x04, 0x3e, 0xc3, 0x41, 0x30, 0xdd, 0x50, 0x00, 0x02, 0x6e, 0xea, 0x80, 0x00, 0x20, 0x00, 0x01
+    };
+    c.required_flags |= OOA_MPEGH_FD_MAE;
+    c.raw_config = interactive;
+    c.raw_config_bytes = sizeof(interactive);
+    if (api.abi_minor < 133) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    reader = create(c, OOA_OK);
+    ooa_mpegh_interaction view = {.struct_size = sizeof(view)};
+    CHECK(api.mpegh_interaction(reader, &view) == OOA_OK && view.group_count == 2);
+    CHECK(view.groups[0].signal_mask == 1 && view.groups[1].signal_mask == 2);
+    ooa_mpegh_control mute = {.id = 77, .fields = OOA_MPEGH_SET_ON, .on = 0};
+    ooa_mpegh_selection selection = {.struct_size = sizeof(selection), .preset_id = OOA_MPEGH_NONE,
+                                     .control_count = 1, .controls = &mute};
+    CHECK(api.mpegh_select(reader, &selection) == OOA_OK);
+    push(reader, first, sizeof(first), &b, OOA_OK, sizeof(first));
+    CHECK(b.channels == 5 && b.frames == 1024 && b.hoa_order == 1);
+    cosine_signal(&b, 0, 12);
+    for (unsigned n = 0; n < b.frames; ++n)
+        for (unsigned acn = 0; acn < 4; ++acn) CHECK(b.pcm[n * 5 + 1 + acn] == 0);
+    api.mpegh_destroy(reader);
+#endif
 }
 
 static void object_hoa(unsigned enabled) {
@@ -1551,7 +1581,7 @@ static void higher_hoa(unsigned enabled) {
                               OOA_MPEGH_FD_MAE};
     for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
         c.required_flags = flags | modes[i];
-        create(c, OOA_UNSUPPORTED);
+        api.mpegh_destroy(create(c, enabled && api.abi_minor >= 133 ? OOA_OK : OOA_UNSUPPORTED));
     }
     if (!enabled) return;
     higher_frame(2, config2, sizeof(config2), au2, sizeof(au2), acn2);
@@ -1664,12 +1694,13 @@ static void hoa_directions(unsigned enabled) {
         c.required_flags = partial[i] | OOA_MPEGH_FD_HOA_DIRECTIONS;
         create(c, OOA_INVALID_ARGUMENT);
     }
-    const uint32_t extra[] = {OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_MAE,
-                              OOA_MPEGH_FD_MAE, 1u << 31};
+    const uint32_t extra[] = {OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS, 1u << 31};
     for (unsigned i = 0; i < sizeof(extra) / sizeof(*extra); ++i) {
         c.required_flags = flags | extra[i];
         create(c, OOA_UNSUPPORTED);
     }
+    c.required_flags = flags | OOA_MPEGH_FD_MAE;
+    api.mpegh_destroy(create(c, directions && api.abi_minor >= 133 ? OOA_OK : OOA_UNSUPPORTED));
     if (!enabled) return;
 
     /* fixtures/mpegh_directions.py Field(2, 0, 2), level 11. Slot 0
@@ -1805,12 +1836,15 @@ static void mae(unsigned enabled) {
     CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
     q.required_flags = OOA_MPEGH_FD_MAE;
     CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    q.feature = OOA_CAP_MPEGH_FD_HOA;
+    CHECK(api.query_capability(&q, &info) == (api.abi_minor >= 133 ? OOA_OK : OOA_UNSUPPORTED));
+    if (api.abi_minor >= 133) CHECK(info.supported == enabled);
     if (!enabled) {
         create(c, OOA_UNSUPPORTED);
         return;
     }
     ooa_mpegh_config other = c;
-    const uint32_t invalid[] = {0, OOA_MPEGH_FD_HOA, OOA_MPEGH_FD_BED | OOA_MPEGH_FD_SPREAD,
+    const uint32_t invalid[] = {0, OOA_MPEGH_FD_BED | OOA_MPEGH_FD_SPREAD,
                                 OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS};
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         other.required_flags = invalid[i] | OOA_MPEGH_FD_MAE;

@@ -4,7 +4,7 @@ import sys
 import unittest
 
 from fixtures import mpegh_bed as bed, mpegh_mae as mae, mpegh_oam as oam, mpegh_spread as spread
-from fixtures import mpegh_downmix as dmx
+from fixtures import mpegh_downmix as dmx, mpegh_hoa as hoa, mpegh_mixed as mixed
 from fixtures.mpegh_fd import N, align, bits
 from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, mix
 from mpegh_fd_cli import MOVIE, TRACK
@@ -49,9 +49,8 @@ class MaeHost(unittest.TestCase):
         self.assertTrue(library.capabilities()['mpegh_fd_mae'])
         with self.assertRaises(TypeError):
             library.mpegh_reader(mae=1, bed=True)
-        for options in ({}, dict(hoa=True)):
-            with self.assertRaises(ValueError):
-                library.mpegh_reader(mae=True, **options)
+        with self.assertRaises(ValueError):
+            library.mpegh_reader(mae=True)
         with library.mpegh_reader(mae=True, bed=True) as reader:
             self.assertIsNone(reader.interaction())
             with self.assertRaises(ooa.Error):
@@ -353,6 +352,89 @@ class MaeHost(unittest.TestCase):
                 peak = max(map(abs, block.pcm))
                 target = max(abs(x) for row in dry[block.start_sample:block.start_sample+N] for x in row)
                 self.assertAlmostEqual(peak / target, 10 ** (level / 20), delta=1e-10)
+
+    def require_interactive_hoa(self):
+        if library.abi < (1, 133) or not hasattr(library, 'can_decode_mpegh_mae_hoa'):
+            self.skipTest('interactive HOA requires ABI 1.133')
+
+    def test_whole_field_gain(self):
+        self.require_interactive_hoa()
+        # One metadata element, four transports. The first muted AU
+        # still supplies the overlap and exponents for the next AU.
+        scene = mae.scene([mae.group(77, (0,), on=False)], [mae.preset(2, 77, gain=179)], maximum=0)
+        config, frames, field = hoa.config(), hoa.frames(), hoa.reference()
+        data = mhas(config, scene, *frames)
+        with library.mpegh_reader(mae=True, hoa=True) as reader:
+            blocks = reader.decode(data[i:i+3] for i in range(0, len(data), 3))
+            first = next(blocks)
+            self.check_pcm(first, scaled(field[:N], *[-6]*4))
+            reader.select()
+            self.assertFalse(any(next(blocks).pcm))
+            reader.reset()
+            reader.push(packet(1, config))
+            reader.push(packet(3, scene))
+            reader.select()
+            self.assertFalse(any(reader.push(packet(2, frames[0]))[1].pcm))
+            reader.select(preset_id=2)
+            self.check_pcm(reader.push(packet(2, frames[1]))[1], scaled(field[N:], *[-6]*4))
+
+    def test_m1_object_field_switch(self):
+        self.require_interactive_hoa()
+        # Switch 7 defaults to objects 6,7. Its other member is the
+        # complete eight-transport field, exposed under one metadata ID.
+        groups = [mae.group(77, (8,), position=True), mae.group(25, range(6), contiguous=True),
+                  mae.group(48, (6, 7), position=True)]
+        scene = mae.scene(groups, switches=[mae.SWITCH], maximum=8)
+        cfg, units = mixed.m1(scene=scene, lengths=True, preroll=True, position=0, inherit=True)
+        ref = mixed.m1_reference(preroll=True)
+        with library.mpegh_reader(objects=True, hoa=True, mae=True, positions=True,
+                                  input_mode='access_unit', raw_config=cfg) as reader:
+            reader.select(controls=[Control(7, switch_group=True, gain_db=-3, position=(15, 0, 1))])
+            current = reader.interaction()
+            self.assertEqual([(g.signal_indices, g.on, g.allow_position) for g in current.groups],
+                             [((8,), False, False), (tuple(range(6)), True, False), ((6, 7), True, True)])
+            with self.assertRaises(ooa.Error):
+                reader.select(controls=[Control(7, switch_group=True, member=77, position=(15, 0, 1))])
+            self.assertEqual(reader.interaction(), current)
+            first = reader.push(units[0])[1]
+            self.check_pcm(first, scaled(ref[:N], *([0]*6 + [-3]*2 + [None]*9)))
+            reader.select(controls=[Control(7, switch_group=True, member=77, gain_db=4), Control(25, on=False)])
+            second = reader.push(units[1])[1]
+            selected = scaled(ref[N:], *([None]*8 + [4]*9))
+            self.check_pcm(second, selected)
+            self.assertEqual([(u.signal_index, u.first.azimuth, u.last.azimuth) for u in second.object_updates],
+                             [(6, 45, -30), (7, -15, 30)])
+            reader.reset()
+            self.check_pcm(reader.push(units[0])[1], scaled(ref[:N], *([None]*8 + [4]*9)))
+        if library.capabilities()['scene_render']:
+            from mpegh_hoa import ear_projection
+            matrix = ear_projection('five_one', 2)
+            with library.renderer('5.1', sample_rate=48000) as renderer:
+                renderer.process(first.scene())
+                out = renderer.process(second.scene())
+                self.assertEqual((out.start_sample, out.sample_count, out.delay_samples), (N, N, 0))
+                for row, plane in zip(matrix, out.planes):
+                    for pcm, value in zip(selected, plane):
+                        self.assertAlmostEqual(value, sum(g*x for g, x in zip(row, pcm[8:])), delta=1e-6)
+
+    def test_hoa_metadata_ids(self):
+        self.require_interactive_hoa()
+        # The last MAE ID can expand past bit 31 in interleaved PCM.
+        cfg, units, expected = mixed.full_width()
+        scene = mae.scene([mae.group(12, range(27), contiguous=True), mae.group(95, (27,))],
+                          [mae.preset(2, 95, gain=179)], maximum=27)
+        with library.mpegh_reader(objects=True, mae=True, hoa=True) as reader:
+            block, = reader.decode([mhas(cfg, scene, *units)])
+            self.assertEqual(reader.interaction().groups[1].signal_indices, (27,))
+            self.check_pcm(block, scaled(expected, *([0]*27 + [-6]*16)))
+        # M1 has nine MAE elements, sixteen transport signals and seventeen
+        # output slots. A scene counting either of the latter two is ambiguous.
+        for count in (8, 16, 17):
+            bad = mae.scene([mae.group(12, range(count), contiguous=True)], maximum=count-1)
+            with self.subTest(count=count), self.assertRaises(ooa.Error) as error:
+                library.mpegh_reader(objects=True, mae=True, hoa=True, input_mode='access_unit',
+                                     raw_config=mixed.m1(scene=bad)[0])
+            self.assertEqual(error.exception.status_name, 'unsupported')
 
     def test_group_gain_and_object_ramp(self):
         if not library.capabilities()['scene_render']:

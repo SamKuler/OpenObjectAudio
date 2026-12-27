@@ -81,7 +81,7 @@ ooa streams decode ac4-objects objects.ac4 pair.f32le --presentation 0
 
 `--presentation-id` 按显式 ID 逐帧查找同一呈现，允许目录换序。Part 1 的归属 ID 可能重复，按 ID 查询要求唯一匹配。`--presentation` 从 0 开始，裸流取 TOC 位置，[MP4](ac4-mp4.md#从容器选择呈现) 有 DSI v1 时取容器位置。单呈现输入可省略选择参数。解码摘要中的 `presentation_index`、`presentation_count` 和 `presentation_id` 描述首个编码帧的 TOC，预卷保留该起点。缺少标识时 ID 为 `null`。
 
-[Part 2 §4.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=40)允许目录顺序和数量变化。libooa 只解码选中的已启用呈现，所需音频范围和模式由相应的解码命令决定。单组声道解码和静态 A-JOC Core 使用一个本地音频子流。[直接对象](#多子流直接对象)和 [A-JOC 对象输出](ac4-ajoc.md#多条-a-joc-子流)可由同组多条子流组成。[`ac4-ajoc-main`](ac4-ajoc.md#多组主节目) 同步主节目多个对象组。`ac4-mix` 读取两个声道组，支持[主节目与解说混合](#主节目与解说混合)。替代呈现仍待实现。[跨 PID 组装](#跨-pid-组装)只交付子流，尚未接入解码。
+[Part 2 §4.8.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=40)允许目录顺序和数量变化。libooa 只解码选中的已启用呈现，所需音频范围和模式由相应的解码命令决定。单组声道解码和静态 A-JOC Core 使用一个本地音频子流。[直接对象](#多子流直接对象)和 [A-JOC 对象输出](ac4-ajoc.md#多条-a-joc-子流)可由同组多条子流组成。[`ac4-main`](ac4-ajoc.md#多组主节目) 同步主节目的对象组与可选声道组。`ac4-mix` 读取两个声道组，支持[主节目与解说混合](#主节目与解说混合)。替代呈现仍待实现。[跨 PID 组装](#跨-pid-组装)只交付子流，尚未接入解码。
 
 - 显式选择时，其他呈现可以处于相依帧或分片中段。所选音频、呈现元数据和解码所需的 OAMD 必须能独立起播。输出块的 `independent` 保留全局标志。
 - 显式选择时锁定所选 ID。按位置选择后 ID 改变、匹配项缺失或禁用时停止解码。省略选择器时，唯一呈现可在独立帧建立新身份。两种入口都按音频、呈现和 OAMD 的实际来源管理历史。相依载荷更换来源返回 `OOA_UNSUPPORTED`。独立帧允许重排物理槽位。序号 0 开始新的拼接段，清空旧对象位置。
@@ -190,6 +190,7 @@ EMDF 子流按 [Part 1 表 18](https://www.etsi.org/deliver/etsi_ts/103100_10319
 
 | 命令 | 交付内容 |
 | --- | --- |
+| `ooa streams decode ac4-main input.ac4 signals.f32le` | [多组主节目](ac4-ajoc.md#多组主节目)的直接对象、A-JOC Full 及可选声道组，按槽位报告编码来源 |
 | `ooa streams decode ac4-ajoc-main input.ac4 signals.f32le` | [多组主节目](ac4-ajoc.md#多组主节目)的 A-JOC Full 和直接对象，按共同的 QMF 时钟同步，含组增益与信号身份 |
 | `ooa streams decode ac4-ajoc-core input.ac4 bed.f32le` | 静态 5.0 或 5.1 下混，顺序为 L、R、C、Ls、Rs 和可选 LFE，采用下文的 IMDCT 输出时钟 |
 | `ooa streams decode ac4-ajoc-objects input.ac4 signals.f32le` | 由静态 5.0 默认重构 1–17 路动态对象，使用干声矩阵和段内或[组时序](ac4-oamd.md#a-joc-组时序)。支持帧率索引 0–13 |
@@ -504,6 +505,6 @@ ooa streams decode ac4-mix input.ac4 mix.f32le --mix main --mix-switch 120:combi
 
 - 支持 AC40、带 CRC 的 AC41 同步帧及[普通和分片 MP4](ac4-mp4.md)。容器模式要求所选片段解码时间连续。默认导出全部编码样本，`--timeline movie` 应用编辑列表。单个输出文件保持采样率、帧率索引和声道布局固定。
 - 工具数据用于检查结构和统计输入。输出保持 IMDCT 级的数值尺度，播放前应核对电平。响度增益、动态范围处理、对白增强、控制延迟补偿及 EMDF 载荷语义另行验收。
-- SSF、A-SPX、A-CPL 和高采样率扩展另行处理。双组混音见[主节目与解说混合](#主节目与解说混合)，其他多组混音另行处理。QMF 与对象矩阵由 [A-JOC 对象入口](ac4-ajoc.md)处理，扬声器输出见[点对象渲染](ac4-scene.md)。
+- SSF、A-SPX、A-CPL 和高采样率扩展另行处理。双组混音见[主节目与解说混合](#主节目与解说混合)，对象组与声道组同步交付见[多组主节目](ac4-ajoc.md#多组主节目)。QMF 与对象矩阵由 [A-JOC 对象入口](ac4-ajoc.md)处理，扬声器输出见[点对象渲染](ac4-scene.md)。
 
 [单声道](../../tests/ac4_mono_cli.py)和[立体声](../../tests/ac4_stereo_cli.py)以自写正负谱线和独立余弦和逐点核对合成结果。[时钟测试](../../tests/ac4_rate_cli.py)另用全流直接卷积在各区间边界和内部取样，覆盖普通和分片 MP4、回绕、拼接和预卷。[滤波器测试](../../tests/ac4_resampler_tests.cpp)核对通带、混叠、冲激位置与声道隔离。商业节目和独立成品解码器对照待补。

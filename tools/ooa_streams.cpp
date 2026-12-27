@@ -1640,6 +1640,10 @@ struct PcmExport {
 #ifdef OOA_HAVE_AC4_ASF
 enum class Ac4Assignment { dynamic, declared, distributed };
 
+bool ac4_main_format(std::string_view format) {
+    return format == "ac4-ajoc-main" || format == "ac4-main";
+}
+
 // Edits can repeat or reorder the same source. Keep a range only where
 // the assignment changes or where the movie leaves a gap between writes.
 struct Ac4Assignments {
@@ -1712,7 +1716,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     const bool core = format == "ac4-ajoc-core", adaptive = format == "ac4-ajoc-adaptive";
     const bool qin = format == "ac4-ajoc-adaptive-core-qin";
     const bool adaptive_core = qin || format == "ac4-ajoc-adaptive-core";
-    const bool main = format == "ac4-ajoc-main";
+    const bool main = ac4_main_format(format), grouped = format == "ac4-main";
     const bool wet = main || adaptive || format == "ac4-ajoc-wet";
     const bool reconstruct = wet || format == "ac4-ajoc-objects";
     const bool direct_qmf = format == "ac4-objects-qmf";
@@ -1761,7 +1765,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         try {
             if (core) result = decoder.decode_ajoc_core(input);
 #ifdef OOA_HAVE_AC4_AJOC
-            else if (main) result = decoder.decode_ajoc_main(input);
+            else if (main) result = decoder.decode_main(input, grouped);
             else if (adaptive_core) result = decoder.decode_ajoc_adaptive_core(input, qin, bind_slots);
             else if (reconstruct) result = decoder.decode_ajoc_objects(input, wet, adaptive, bind_slots);
 #endif
@@ -1826,6 +1830,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     if (direct || adaptive_core || reconstruct) {
         const auto profile = direct_qmf ? "ac4_direct_objects_qmf"
                             : direct ? "ac4_direct_objects_asf"
+                            : grouped ? "ac4_main_groups"
                             : main ? "ac4_ajoc_main_objects"
                             : adaptive_core ? "ac4_ajoc_adaptive_core"
                             : adaptive ? "ac4_ajoc_adaptive_objects"
@@ -1850,6 +1855,12 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     }
     if (core || adaptive_core || reconstruct)
         summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
+    if (grouped) {
+        const auto mask = decoder.channel_signal_mask();
+        const auto count = std::popcount(mask);
+        summary << R"(,"channel_signal_mask":)" << mask << R"(,"channel_signal_count":)" << count
+                << R"(,"object_signal_count":)" << decoder.channels() - count;
+    }
     if (main)
         summary << R"(,"main_groups":)" << main_groups << R"(,"direct_object_count":)" << direct_count
                 << R"(,"group_gains_applied":true)";
@@ -1863,7 +1874,8 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     if (decoder.channels() > ac4::max_fullband_objects + lows) summary << R"(,"wide_objects":true)";
     if (lows) summary << R"(,"lfe_signal_index":0)";
     if (dual_lfe) summary << R"(,"lfe2_signal_index":1)";
-    const auto stage = main ? "ajoc_main_qmf" : direct_qmf ? "direct_qmf" : adaptive_core ? "ajoc_core_qmf"
+    const auto stage = grouped ? "main_qmf" : main ? "ajoc_main_qmf" : direct_qmf ? "direct_qmf"
+                     : adaptive_core ? "ajoc_core_qmf"
                      : wet ? "ajoc_wet_qmf" : reconstruct ? "ajoc_dry_qmf" : "imdct";
     if (requested)
         summary << R"(,"presentation_index":)" << first_index
@@ -2861,13 +2873,14 @@ constexpr const char* usage =
 #ifdef OOA_HAVE_AC4_ASF
     "ooa streams decode ac4-asf|ac4-objects|ac4-ajoc-core"
 #ifdef OOA_HAVE_AC4_AJOC
-    "|ac4-objects-qmf|ac4-ajoc-objects|ac4-ajoc-wet|ac4-ajoc-adaptive|ac4-ajoc-adaptive-core|ac4-ajoc-adaptive-core-qin|ac4-ajoc-main"
+    "|ac4-objects-qmf|ac4-ajoc-objects|ac4-ajoc-wet|ac4-ajoc-adaptive|ac4-ajoc-adaptive-core|ac4-ajoc-adaptive-core-qin|ac4-ajoc-main|ac4-main"
 #endif
     " INPUT NEW.f32le [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    [--presentation INDEX | --presentation-id ID] selects one AC-4 presentation (MP4 DSI v1 or TOC).\n"
     "    PCM before object gain. ac4-ajoc-core exports the static 5.0/5.1 downmix.\n"
 #ifdef OOA_HAVE_AC4_AJOC
-    "    ac4-ajoc-main aligns object groups with group gains applied. Assignment defaults to declared.\n"
+    "    ac4-main aligns object and optional channel groups with group gains applied. Assignment defaults to declared.\n"
+    "    ac4-ajoc-main accepts only object groups, including at least one A-JOC Full group.\n"
     "    ac4-ajoc-adaptive-core exports downmix objects. Select -qin for four or more full-band tracks.\n"
 #endif
     "    [--assignment dynamic|declared|distributed] Use declared for signal ranges in AC-4 object modes.\n"
@@ -3087,7 +3100,7 @@ int ooa_streams_main(int argc, char** argv) {
         || format == "ac4-mix"
 #ifdef OOA_HAVE_AC4_AJOC
         || format == "ac4-objects-qmf" || format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive"
-        || format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" || format == "ac4-ajoc-main"
+        || format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" || ac4_main_format(format)
 #endif
     );
 #else
@@ -3401,13 +3414,13 @@ int ooa_streams_main(int argc, char** argv) {
             std::cerr << "expected --mix-switch AU:MODE[,AU:MODE...] in increasing AU order\n";
             return 2;
         }
-        if (asf && (format == "ac4-objects" || format == "ac4-objects-qmf" || format == "ac4-ajoc-main" ||
+        if (asf && (format == "ac4-objects" || format == "ac4-objects-qmf" || ac4_main_format(format) ||
                     format == "ac4-ajoc-adaptive-core" || format == "ac4-ajoc-adaptive-core-qin" ||
                     format == "ac4-ajoc-objects" || format == "ac4-ajoc-wet" || format == "ac4-ajoc-adaptive") &&
             !assignment && std::string_view(argv[i]) == "--assignment") {
             const std::string_view mode(argv[i + 1]);
-            if (mode == "dynamic" && format == "ac4-ajoc-main") {
-                std::cerr << "ac4-ajoc-main requires declared or distributed assignments\n";
+            if (mode == "dynamic" && ac4_main_format(format)) {
+                std::cerr << format << " requires declared or distributed assignments\n";
                 return 2;
             }
             if (mode == "dynamic") assignment = Ac4Assignment::dynamic;
@@ -3553,7 +3566,7 @@ int ooa_streams_main(int argc, char** argv) {
             decode_ac4_mix(argv[3], output, preroll.value_or(0), mix_options, summary);
         } else if (asf) {
             decode_asf(argv[3], stream, output, format, preroll.value_or(0), movie_time.value_or(false),
-                       presentation, ac4_id, assignment.value_or(format == "ac4-ajoc-main" ?
+                       presentation, ac4_id, assignment.value_or(ac4_main_format(format) ?
                            Ac4Assignment::declared : Ac4Assignment::dynamic), summary);
 #endif
         } else if (inspecting) {

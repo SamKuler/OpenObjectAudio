@@ -100,9 +100,9 @@ def _program(index, fraction, compat, identifier, group, slot, independent, alte
     return fields + [(0, 11), (group, 3), (0, 2), (alternative, 1), (independent, 1), (slot, 2)]
 
 
-def _group(mode, independent, rate, multiplier, slot=1):
+def channel_descriptor(mode, rate, multiplier):
     # Tables 55–56. In bitstream version 2, sus_ver is implicitly 1.
-    fields = [(0b1011, 4)]
+    fields = []
     if mode < 2:
         fields += [(0, 1) if mode == 0 else (2, 2)]
     elif mode < 5:
@@ -114,7 +114,11 @@ def _group(mode, independent, rate, multiplier, slot=1):
     fields += [(0, 1)]  # b_bitrate_info
     if mode >= 7:
         fields += [(0, 1)]  # add_ch_base
-    return fields + [(independent, 1), (slot, 2), (0, 1)]
+    return fields
+
+
+def _group(mode, independent, rate, multiplier, slot=1):
+    return [(0b1011, 4)] + channel_descriptor(mode, rate, multiplier) + [(independent, 1), (slot, 2), (0, 1)]
 
 
 def frame(mode, seq=0, *, index=13, rate=48000, independent=True, pres_independent=None, dialnorm=96,

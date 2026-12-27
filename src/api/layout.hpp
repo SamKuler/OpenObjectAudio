@@ -387,7 +387,8 @@ OOA_LAYOUT(ooa_ac4_block,
     OOA_FIELD_END(object_zones), OOA_FIELD_END(object_divergence), OOA_FIELD_END(rate_fraction),
     OOA_FIELD_END(audio_frame_rate_index), OOA_FIELD_END(presentation_index), OOA_FIELD_END(presentation_count),
     OOA_FIELD_END(presentation_id), OOA_FIELD_END(presentation_id_present), OOA_FIELD_END(object_widths),
-    OOA_FIELD_END(object_anchors), OOA_FIELD_END(slots), OOA_FIELD_END(distribute_bed_channels))
+    OOA_FIELD_END(object_anchors), OOA_FIELD_END(slots), OOA_FIELD_END(distribute_bed_channels),
+    OOA_FIELD_END(channel_signal_mask))
 OOA_LAYOUT(ooa_dts_uhd_adjustment,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(object_id), OOA_FIELD_END(gain_db),
     OOA_FIELD_END(azimuth_delta), OOA_FIELD_END(elevation_delta))

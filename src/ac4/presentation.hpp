@@ -5,8 +5,29 @@
 
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace ooa::ac4 {
+
+// Part 2 table 56, in the channel order shared by mixing and export.
+enum class ChannelLabel : unsigned char { L, R, C, Ls, Rs, LFE, Lb, Rb, Lw, Rw, Tfl, Tfr };
+inline std::vector<ChannelLabel> channel_labels(unsigned mode) {
+    using enum ChannelLabel;
+    switch (mode) {
+    case 0: return {C};
+    case 1: return {L, R};
+    case 2: return {L, R, C};
+    case 3: return {L, R, C, Ls, Rs};
+    case 4: return {L, R, C, Ls, Rs, LFE};
+    case 5: return {L, R, C, Ls, Rs, Lb, Rb};
+    case 6: return {L, R, C, Ls, Rs, Lb, Rb, LFE};
+    case 7: return {L, R, C, Ls, Rs, Lw, Rw};
+    case 8: return {L, R, C, Ls, Rs, Lw, Rw, LFE};
+    case 9: return {L, R, C, Ls, Rs, Tfl, Tfr};
+    case 10: return {L, R, C, Ls, Rs, Tfl, Tfr, LFE};
+    default: return {};
+    }
+}
 
 // Part 2 Table A.27. Modes 0–10 have a fixed set of speaker groups.
 // Keep LFE in the set even when E.10.3 omits it in the DSI mask.
@@ -37,13 +58,17 @@ constexpr std::optional<unsigned> presentation_channel_mode(const Ac4Audio& a, c
 // from the A-JOC rows. A direct or adaptive element removes the virtual
 // 5.X core of a static A-JOC group from the presentation.
 struct ObjectPresentation {
-    unsigned downmix{}, direct{}, lfe{};
+    unsigned downmix{}, direct{}, lfe{}, channels{}, channel_lfe{};
     std::uint64_t rows{};
-    bool fixed{true}, channel_group{};
+    bool fixed{true};
 
     void add(const Ac4Audio& a) noexcept {
         if (a.channel_mode) {
-            channel_group = true;
+            // Modes 0–10 contribute tracks and output signals, but
+            // have no channel core of their own (Part 2 Table 71).
+            const bool low = *a.channel_mode <= 10 && (channel_mask(*a.channel_mode) & lfe_bit);
+            channels += a.channel_count - low;
+            channel_lfe += low;
             return;
         }
         lfe += a.lfe;

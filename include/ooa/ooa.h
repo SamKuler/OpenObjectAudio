@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 132u
+#define OOA_ABI_MINOR 133u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -308,7 +308,9 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
           within one group. Query adaptive Core or the selected Full mode separately. */
        OOA_CAP_AC4_AJOC_SUBSTREAMS,
        /* ABI 1.132. Query with zero flags for OOA_AC4_AJOC_MAIN. */
-       OOA_CAP_AC4_AJOC_MAIN };
+       OOA_CAP_AC4_AJOC_MAIN,
+       /* ABI 1.133. Query with zero flags for the grouped main programme. */
+       OOA_CAP_AC4_MAIN_GROUPS };
 /* ABI 1.6. OAMD_BINAURAL uses a native 7.1.4 render as headphone feeds.
    OAMD_PREPARE covers only the split loudspeaker path below. The general
    OOA_CAP_REALTIME remains false. Query OOA_CAP_OAMD_RENDER for algorithms. */
@@ -1904,7 +1906,11 @@ enum {
     /* ABI 1.132. Select the main presentation's object groups, including
        at least one A-JOC Full group. Also set OOA_AC4_AJOC_BIND_SLOTS.
        Returns time-aligned Full and direct signals with sg_gain applied.
-       Object gains remain in the updates. Rate indices 0..13, optional HFR. */
+       Object gains remain in the updates. Rate indices 0..13, optional HFR.
+       ABI 1.133. After querying OOA_CAP_AC4_MAIN_GROUPS, add
+       OOA_AC4_GROUPED_CHANNELS to MAIN and BIND_SLOTS to accept direct
+       object groups without A-JOC and SIMPLE/ASF channels alongside
+       objects. Each channel has a fixed speaker slot with unit gain. */
     OOA_AC4_AJOC_MAIN = 1u,
     /* ABI 1.62. Query OOA_CAP_AC4_ASF_MULTICHANNEL for 5.0 and 5.1. */
     OOA_AC4_ASF_MULTICHANNEL = 2u,
@@ -2180,6 +2186,11 @@ typedef struct {
     /* ABI 1.112. Effective distribution flag of the selected bed in this
        audio block. Zero for presentations without a selected bed. */
     uint32_t distribute_bed_channels;
+    /* ABI 1.133. With AJOC_MAIN and GROUPED_CHANNELS, supply through
+       this field. Bit i identifies a channel-coded signal at slots[i],
+       including its LFE after reordering. The other slots carry object
+       audio, including beds declared in OAMD. Zero in all other modes. */
+    uint64_t channel_signal_mask;
 } ooa_ac4_block;
 
 /* ABI 1.86. A group of independently decoded presentations on a common
@@ -2245,6 +2256,9 @@ typedef struct {
 /* ABI 1.132. Query OOA_CAP_MPEGH_FD_HOA with OOA_MPEGH_FD_OBJECTS
    alone. Create with OBJECTS | HOA for an optional speaker prefix,
    dry object signals, then one HOA group. */
+/* ABI 1.133. Query OOA_CAP_MPEGH_FD_HOA with OOA_MPEGH_FD_MAE
+   alone. Add MAE to HOA, BED | HOA or OBJECTS | HOA. Use group
+   selection and gain to control the entire sound field. */
 enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8u,
        OOA_MPEGH_FD_MAE = 16u, OOA_MPEGH_FD_HOA = 32u,
        /* ABI 1.78. Both options require MAE. Query the corresponding
@@ -2437,7 +2451,8 @@ typedef struct {
 } ooa_mpegh_block;
 
 /* ABI 1.77. Opt in with OOA_MPEGH_FD_MAE plus BED or OBJECTS
-   (with optional SPREAD). Query OOA_CAP_MPEGH_FD_MAE with zero flags.
+   (with optional SPREAD). ABI 1.133 also allows HOA with or without
+   preceding speakers and objects. Query OOA_CAP_MPEGH_FD_MAE with zero flags.
    A complete scene must precede the first AU. The initial selection is
    the lowest preset ID if present, otherwise the signalled defaults.
    PCM includes the selected group gains. Apply the independent OAM
@@ -2467,7 +2482,9 @@ typedef struct {
        per control. Only entries with the flag are read. */
     const ooa_mpegh_offset* positions;
 } ooa_mpegh_selection;
-/* signal_mask bit i selects source slot i before any coded downmix.
+/* signal_mask bit i selects metadata element i before any coded downmix.
+   Speakers and objects each occupy one bit. A terminal HOA group uses
+   one more bit for all of its ACN channels (ABI 1.133).
    switch_id is OOA_MPEGH_NONE for independent groups.
    selected retains the member even when muted.
    min_gain_db can be negative infinity. The gain limits apply to user

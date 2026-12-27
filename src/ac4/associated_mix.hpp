@@ -3,6 +3,7 @@
 
 #include "asf_decoder.hpp"
 #include "frame_clock.hpp"
+#include "presentation.hpp"
 
 #include <deque>
 #include <optional>
@@ -24,9 +25,7 @@ public:
     AssociatedMix();
     enum class Mode : unsigned char { main, associated, combined };
 
-    // Part 2 table 56, in the channel order shared by mixing and export.
-    enum class Label : unsigned char { L, R, C, Ls, Rs, LFE, Lb, Rb, Lw, Rw, Tfl, Tfr };
-    [[nodiscard]] static std::vector<Label> labels(unsigned channel_mode);
+    using Label = ChannelLabel;
 
     struct Result {
         std::string_view error{};

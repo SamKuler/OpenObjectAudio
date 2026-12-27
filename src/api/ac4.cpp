@@ -256,7 +256,7 @@ ac4::AsfDecoder::Result decode_au(ooa_ac4_reader& r, const ac4::AsfDecoder::Inpu
     const auto flags = r.config.required_flags;
     if (flags & OOA_AC4_AJOC_CORE) return r.decoder.decode_ajoc_core(input);
 #ifdef OOA_HAVE_AC4_AJOC
-    if (flags & OOA_AC4_AJOC_MAIN) return r.decoder.decode_ajoc_main(input);
+    if (flags & OOA_AC4_AJOC_MAIN) return r.decoder.decode_main(input, (flags & OOA_AC4_GROUPED_CHANNELS) != 0);
     if (flags & OOA_AC4_AJOC_ADAPTIVE_CORE)
         return r.decoder.decode_ajoc_adaptive_core(input, (flags & OOA_AC4_AJOC_QIN_ORDER) != 0,
                                                    (flags & OOA_AC4_AJOC_BIND_SLOTS) != 0);
@@ -345,6 +345,7 @@ ooa_status decode_frame(ooa_ac4_reader& r, const Ac4Inspection& info, std::span<
     block.channels = r.decoder.channels();
     block.channel_mode = r.decoder.channel_mode();
     block.distribute_bed_channels = result.distribute_bed_channels;
+    block.channel_signal_mask = r.decoder.channel_signal_mask();
     block.lookahead_access_units = (1 + r.decoder.lookahead()) * block.rate_fraction - 1;
     block.input_dialnorm_dbfs = result.input.dialnorm_dbfs;
     block.drc_present = result.input.drc;
@@ -369,7 +370,10 @@ ooa_status advance(ooa_ac4_reader* reader, std::span<const uint8_t> bytes,
     if (!reader || !out) return OOA_INVALID_ARGUMENT;
     const auto flags = reader->config.required_flags;
     auto minimum = OOA_END_FIELD(ooa_ac4_block, pcm);
-    if (flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS)
+    constexpr uint32_t grouped_main = OOA_AC4_AJOC_MAIN | OOA_AC4_GROUPED_CHANNELS;
+    if ((flags & grouped_main) == grouped_main)
+        minimum = OOA_END_FIELD(ooa_ac4_block, channel_signal_mask);
+    else if (flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS)
         minimum = OOA_END_FIELD(ooa_ac4_block, distribute_bed_channels);
     else if (flags & slot_options)
         minimum = OOA_END_FIELD(ooa_ac4_block, slots);
@@ -564,7 +568,9 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;
     if ((flags & (OOA_AC4_BIND_ZONES | OOA_AC4_OAMD_LAYOUT_TRIM)) && !(flags & (OOA_AC4_BIND_OAMD | ajoc_objects)))
         return OOA_INVALID_ARGUMENT;
-    if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~(ajoc_options | spatial_options | OOA_AC4_HFR)))
+    const auto main_options = (flags & OOA_AC4_AJOC_MAIN) ? flags & OOA_AC4_GROUPED_CHANNELS : 0u;
+    if ((flags & ajoc_flags) &&
+        !std::has_single_bit(flags & ~(ajoc_options | spatial_options | OOA_AC4_HFR | main_options)))
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags))
         return OOA_INVALID_ARGUMENT;

@@ -133,6 +133,7 @@ class MpeghGroup:
     """State and permissions for a group of zero-based source signals.
 
     With downmix_layout, signal_indices address the inputs to the matrix.
+    With HOA, the index after the beds and objects covers the entire field.
     A switch keeps its selected member while muted. Gain limits apply to user
     controls when allow_gain is true. The lower limit may be negative infinity.
     With positions enabled, position and its limits use the same units as
@@ -457,8 +458,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     and decode flagged dependent long windows in every mode. For
     feature_support("mpegh_fd_fdp"), False means this AU is unsupported.
     None means the loaded library predates the query and may carry the tables.
-    With mae=True, the bed or objects stream must carry
-    a complete scene before the first AU.
+    With mae=True, a complete scene must precede the first AU.
+    With hoa=True (ABI 1.133), MAE controls all ACN components together.
     The initial selection uses the lowest preset ID, or the group defaults
     if the scene has no presets. Reset keeps the selection in raw access unit
     mode and clears the scene in MHAS mode. Add positions=True for MAE offsets
@@ -499,16 +500,16 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             _boolean(name, value)
         if objects and bed:
             raise ValueError("objects requires bed=False")
-        if hoa and (mae or downmix_layout is not None):
-            raise ValueError("hoa requires mae=False and no downmix_layout")
+        if hoa and downmix_layout is not None:
+            raise ValueError("hoa requires downmix_layout=None")
         if separate_beds and (not (bed or objects) or downmix_layout is not None):
             raise ValueError("separate_beds requires bed=True or objects=True without downmix_layout")
         if metadata_at_end and not (objects or hoa):
             raise ValueError("metadata_at_end requires objects=True or hoa=True")
         if spread and not objects:
             raise ValueError("spread requires objects=True")
-        if mae and not (bed or objects):
-            raise ValueError("mae requires bed=True or objects=True")
+        if mae and not (bed or objects or hoa):
+            raise ValueError("mae requires bed=True, objects=True or hoa=True")
         if positions and not (mae and objects):
             raise ValueError("positions requires mae=True and objects=True")
         if downmix_id is not None:
@@ -540,6 +541,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 config.required_flags |= MPEGH_FD_ACTIVE_DOWNMIX
         elif hoa:
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
+            if mae and not library.can_decode_mpegh_mae_hoa():
+                raise CapabilityError("mpegh_fd_mae_hoa", recognized=library.abi >= (1, 133))
             if bed:
                 if not library.can_decode_mpegh_bed_hoa():
                     raise CapabilityError("mpegh_fd_bed_hoa", recognized=library.abi >= (1, 131))

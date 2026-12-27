@@ -13,6 +13,7 @@
 | [自适应下混重构](ac4-ajoc.md#自适应下混) | 1.72 | `OOA_CAP_AC4_AJOC_ADAPTIVE` | `OOA_AC4_AJOC_ADAPTIVE` |
 | [自适应 Core](ac4-ajoc.md#自适应-core) | 1.73 | `OOA_CAP_AC4_AJOC_ADAPTIVE_CORE` | `OOA_AC4_AJOC_ADAPTIVE_CORE`，任一子流含四路及以上全频输入时另加 `OOA_AC4_AJOC_QIN_ORDER` |
 | [多组主节目](ac4-ajoc.md#多组主节目) | 1.132 | `OOA_CAP_AC4_AJOC_MAIN` | `OOA_AC4_AJOC_MAIN \| OOA_AC4_AJOC_BIND_SLOTS`，PCM 已含组增益 |
+| [含直接对象或声道组的主节目](ac4-ajoc.md#声道组与信号来源) | 1.133 | `OOA_CAP_AC4_MAIN_GROUPS` | 在多组主节目标志上追加 `OOA_AC4_GROUPED_CHANNELS`，块须覆盖 `channel_signal_mask` |
 
 ## 信号与时刻
 

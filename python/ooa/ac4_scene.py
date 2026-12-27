@@ -264,6 +264,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
     object mode with ajoc="objects", "wet", "adaptive", "adaptive_core"
     or "main". With "main", group gains are already in the PCM.
+    With grouped_channels=True in "main", channel groups follow the
+    fixed speaker bed routes of the selected OOA layout.
     Set the reader's trim_layout to this layout to apply default and
     layout-specific object trim during binding. Each gain is used once.
     In either case, bind_slots=True selects native bed and ISF routing

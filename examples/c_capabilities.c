@@ -31,7 +31,7 @@ static const char* const feature_names[] = {
     "ac4_oamd_anchors", "mpegh_fd_hoa_spatial_prediction", "dts_uhd_sync",
     "ac4_direct_lfe", "ac4_direct_substreams", "truehd_segments", "mpegh_fd_fdp", "mpegh_fd_bed_downmix",
     "ac4_ajoc_slots", "ac4_direct_slots",
-    "ac4_distributed_beds", "ac4_ajoc_substreams", "ac4_ajoc_main"};
+    "ac4_distributed_beds", "ac4_ajoc_substreams", "ac4_ajoc_main", "ac4_main_groups"};
 enum { FEATURE_COUNT = sizeof(feature_names) / sizeof(feature_names[0]) };
 
 static void print_string(const char* text) {
@@ -150,6 +150,8 @@ int main(void) {
         supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_ACTIVE_DOWNMIX) ? "true" : "false");
     printf(",\"dts_express_lfe_bits\":%s", api.abi_minor >= 128 &&
         supports(&api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_EXPRESS) ? "true" : "false");
+    printf(",\"mpegh_fd_mae_hoa\":%s", api.abi_minor >= 133 &&
+        supports(&api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_MAE) ? "true" : "false");
     printf(",\"mpegh_fd_object_hoa\":%s", api.abi_minor >= 132 &&
         supports(&api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_OBJECTS) ? "true" : "false");
     printf(",\"mpegh_fd_bed_hoa\":%s", api.abi_minor >= 131 &&

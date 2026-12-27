@@ -16,8 +16,9 @@
 | [自适应 A-JOC](ac4-ajoc.md#自适应下混) 重构对象 | 1.72 | `ac4_ajoc_adaptive` | `library.ac4_reader(ajoc="adaptive")` |
 | [自适应 Core](ac4-ajoc.md#自适应-core) 下混对象 | 1.73 | `ac4_ajoc_adaptive_core` | `library.ac4_reader(ajoc="adaptive_core", qin_order=True)` |
 | [多组主节目](ac4-ajoc.md#多组主节目) | 1.132 | `ac4_ajoc_main` | `library.ac4_reader(ajoc="main", bind_slots=True)` |
+| [含直接对象或声道组的主节目](ac4-ajoc.md#声道组与信号来源) | 1.133 | `ac4_main_groups` | `library.ac4_reader(ajoc="main", bind_slots=True, grouped_channels=True)` |
 
-多组主节目的 PCM 已含各组 `sg_gain`。渲染器逐信号应用活动状态、对象增益与空间属性，再按目标扬声器相加。
+多组主节目的 PCM 已含各组 `sg_gain`。渲染器逐信号应用活动状态、对象增益与空间属性，再按目标扬声器相加。`channel_signal_mask` 标明的声道始终使用固定声床路由。每个声道组有自己的床实例，单声道绑定中置，目标为立体声时等幅送往左右扬声器。
 
 ABI 1.131 的 `ac4_ajoc_substreams` 支持[同组多条 A-JOC 子流](ac4-ajoc.md#多条-a-joc-子流)的对象输出。各条子流可沿用组时序或分别给出更新时间。渲染器按输出信号编号延续各自的增益和位置过渡，独立 LFE 固定在第 0 路。
 

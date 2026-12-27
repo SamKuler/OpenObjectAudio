@@ -201,7 +201,7 @@ Ac4MixReport decode_ac4_mix_file(const std::filesystem::path& path, const Ac4Mix
             report.associated_group = result.associated_group;
             report.associated_channels = mixer.associated_channels();
             report.classifier = mixer.associated_classifier();
-            report.speakers = Mix::labels(mixer.channel_mode());
+            report.speakers = ac4::channel_labels(mixer.channel_mode());
             report.frame_rate_index = mixer.transmission_index();
             report.sample_rate = mixer.sample_rate();
             report.min_level = report.max_level = result.input.dialnorm_dbfs;

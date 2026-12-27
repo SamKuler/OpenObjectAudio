@@ -330,7 +330,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 std::string_view FdDecoder::set_scene(const MpeghScene& scene) {
     // MAE IDs address restored input slots even when the target bed is smaller.
     const auto bed = static_cast<unsigned>(downmix_id_ ? sources_.size() : speakers_.size());
-    return interaction_.emplace().configure(level_, bed + object_count(), bed, scene, *interaction_options());
+    const auto components = hoa_ ? hoa_->channels() : 0;
+    return interaction_.emplace().configure(level_, bed, object_count(), components, scene, *interaction_options());
 }
 
 std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::vector<BedSpeaker>& bed) {

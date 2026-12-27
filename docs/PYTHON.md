@@ -297,6 +297,7 @@ def play_segments(library, init, segments, write_pcm):
 | `library.can_decode_ac4_oamd_balance()` | 1.130 | `ac4_oamd_balance` | 绑定动态点时按 [OOA room v1](formats/ac4-oamd.md#分层前后平衡) 处理分层前后平衡 |
 | `library.feature_support("ac4_ajoc_substreams")` | 1.131 | `ac4_ajoc_substreams` | [同组多条 A-JOC 子流](formats/ac4-ajoc.md#多条-a-joc-子流)，另查所用 Full 或自适应 Core 模式 |
 | `library.feature_support("ac4_ajoc_main")` | 1.132 | `ac4_ajoc_main` | `library.ac4_reader(ajoc="main", bind_slots=True)` 同步[主节目中的多组对象](formats/ac4-ajoc.md#多组主节目)。`hfr=True` 启用分片重组 |
+| `ajoc="main", bind_slots=True, grouped_channels=True` | 1.133 | `ac4_main_groups` | [声道组与对象组](formats/ac4-ajoc.md#声道组与信号来源)按同一时钟输出。支持纯直接对象组 |
 | `library.can_decode_ac4_oamd_trim()` | 1.124 | `ac4_oamd_trim` | 绑定时对动态对象应用[九个配置共用的环绕与高度衰减](formats/ac4-oamd.md#布局无关的自定义-trim) |
 | `library.can_decode_ac4_oamd_warp()` | 1.123 | `ac4_oamd_warp` | 关闭 trim 的动态对象[前后坐标变换](formats/ac4-oamd.md#前后坐标变换)。绑定选项保持不变 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
@@ -314,7 +315,9 @@ def play_segments(library, init, segments, write_pcm):
 
 `library.ac4_direct_object_substreams()` 按 `ac4_direct_objects` 与 `ac4_direct_substreams` 返回 `"unavailable"`、`"single"` 或 `"multiple"`，同值见 `capability_report()["ac4_direct_object_substreams"]` 与 `ooa capabilities`。ABI 低于 1.64 或关闭 ASF 时返回 `"unavailable"`。支持直接对象的旧库（ABI 1.64–1.102）返回 `"single"`。其中部分版本可解码多子流组，宿主只能依赖单子流。LFE 需另查 `ac4_direct_lfe` 并启用 `direct_lfe=True`。ABI 1.102 只保证首条子流的 LFE。1.103 起，返回 `"multiple"` 且 `ac4_direct_lfe` 为真时，任一条动态子流可承载组内唯一的 LFE。声床内的 LFE 还需 [ABI 1.109 的槽位绑定](#ac-4-信号槽位)。
 
-单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与 `multichannel=True`、`seven_channels=True`、`grouped_channels=True` 互斥，`bind_oamd=True`、`direct_qmf=True` 和 `direct_lfe=True` 都要求同时启用 `direct_objects=True`。选择任一 A-JOC 模式时，声道和直接对象选项均须为 `False`。`qin_order=True` 只适用于自适应 Core。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
+在混合主节目中，`block.object_count` 等于绑定信号总宽度。`block.channel_signal_count` 和 `block.object_signal_count` 分别统计声道组和对象组，低频计入各自来源。`block.channel_signal_mask & (1 << i)` 非零表示槽 i 来自声道组。两类来源都能产生固定声床，按 `block.slots` 路由。
+
+单独指定 `seven_channels=True` 已包含 `multichannel=True` 的布局。`direct_objects=True` 与 `multichannel=True`、`seven_channels=True`、`grouped_channels=True` 互斥，`bind_oamd=True`、`direct_qmf=True` 和 `direct_lfe=True` 都要求同时启用 `direct_objects=True`。`ajoc="main"` 和 `bind_slots=True` 可叠加 `grouped_channels=True`。其余 A-JOC 组合要求声道和直接对象选项均为 `False`。`qin_order=True` 只适用于自适应 Core。选项冲突或 `ajoc` 字符串取值无效会抛出 `ValueError`，类型错误会抛出 `TypeError`。库缺少所选能力时，创建读取器会抛出 `ooa.CapabilityError`。输入信号超出所选范围时，解码抛出 `ooa.Error`（`unsupported`）。
 
 ```python
 with library.ac4_reader(multichannel=True) as reader:
@@ -548,6 +551,7 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽。`mpegh_fd_hoa_vectors` 允许[直传标量向量](formats/mpegh-main.md#标量量化向量)及无固定槽输入。`mpegh_fd_hoa_huffman` 另允许 [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，`mpegh_fd_hoa_codebook` 支持[码本量化向量](formats/mpegh-main.md#码本量化向量)。两项均需本地码表 |
 | `bed=True, hoa=True` | `can_decode_mpegh_bed_hoa()`，ABI 1.131 | [声床与 HOA 联合输出](formats/mpegh-main.md#声床与-hoa-联合输出)。声床在前，重构的 ACN/N3D 分量在后 |
 | `objects=True, hoa=True` | `can_decode_mpegh_object_hoa()`，ABI 1.132 | [对象与 HOA 联合输出](formats/mpegh-main.md#对象与-hoa-联合输出)。可选声床、对象干声、ACN/N3D 按序交付 |
+| `hoa=True, mae=True` | `can_decode_mpegh_mae_hoa()`，ABI 1.133 | [声场交互](formats/mpegh-main.md#声场交互)覆盖纯 HOA，以及带声床或对象的 HOA 输出。开关与增益作用于整个声场 |
 
 两种输入模式都可选择 `bed=True`、`objects=True`、`hoa=True`、`bed=True, hoa=True` 或 `objects=True, hoa=True`。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
@@ -681,6 +685,8 @@ with library.mpegh_reader(objects=True, spread=True) as reader, library.renderer
 ### MPEG-H 场景交互
 
 `reader.interaction()` 返回独立快照。外置场景尚未到达时为 `None`。可从快照读取 `scene_id`、`preset_id`、`preset_ids` 和 `groups`。每个组列出组 ID、零起点的 `signal_indices`、当前开关与增益、所属切换组和可用操作。
+
+`signal_indices` 使用场景元数据编号。下混前每个扬声器和对象各占一个编号，末尾的 HOA 声场只占一个编号。选择声场组会同时控制其全部 ACN 分量。
 
 下面的示例先以默认选择解码一帧，再把一个允许调节增益的独立组衰减 3 dB。若输入中还需保留其他自定义项，将它们放在同一次 `select` 中。
 
