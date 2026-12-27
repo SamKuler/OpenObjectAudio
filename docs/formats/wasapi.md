@@ -166,7 +166,7 @@ if (output.can_retry_start() && (status.state == Output::State::discontinuity ||
 
 独占事件模式每次必须释放整包。文件输入可将当前节目的精确载波帧数填入 `total_frames`。若除以 `buffer_frames` 有余数，启动前返回 `incomplete_packet` 和 `trailing_frames`，提交数为零。
 
-队列结束或检测到节目切换时，适配器用 `submitted_frames + trailing_frames` 核对非零的 `total_frames`。实际长度与声明不符时返回 `invalid_source`，设备时钟保留最后一次读数。若下一节目已入队，其首周期仍在队首。此时 `probe` 和 `resume_programme` 均拒绝该非零起点，宿主需停止生产、重置队列并重新预装。
+队列结束或检测到节目切换时，适配器用 `submitted_frames + trailing_frames` 核对非零的 `total_frames`。实际长度与声明不符时返回 `invalid_source`。若旧流已启动，按[停机时钟](#设备位置与低精度读数)保留已播放的位置。若下一节目已入队，其首周期仍在队首。此时 `probe` 和 `resume_programme` 均拒绝该非零起点，宿主需停止生产、重置队列并重新预装。
 
 流式输入把 `total_frames` 留为零。收到 `END` 后，不足一包的余帧跳过提交，等待已提交数据排空后返回 `incomplete_packet`，`trailing_frames` 给出未提交帧数。此时最后一个 IEC 周期可能只交付了前缀。宿主可按可整除的设备缓冲长度重开，或选择另一条交付路径。队列尚未结束却无法供齐整包时立即报告 `underrun`。
 
@@ -190,7 +190,9 @@ if (output.can_retry_start() && (status.state == Output::State::discontinuity ||
 
 `pump(timeout_ms)` 接受 1 至 4,294,967,294 毫秒，默认 2,000 毫秒。一次调用的事件等待与末包排空共用同一截止时间。设备时钟的停滞时间从启动或上次观测到位置前进时算起，包含两次调用之间的间隔。适配器按本次 `timeout_ms` 扣除已停滞时间，余量用尽时停止交付，返回 `timeout`。[WaitForSingleObject](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) 接收向上取整的剩余毫秒数。事件唤醒和排空轮询均在取得位置后按原始精度核对两个期限。两者到期前观测到位置前进时，按本次观测时间重新计算停滞期限。`S_FALSE` 读数和随后的重读分别计时。若仅性能计数器时间前进，停滞期限保持原值。单次 `pump` 的截止时间始终由调用起点决定。线程调度和驱动调用可能延迟实际返回。
 
-运行中的 `pump()` 因超时或队列欠载停止交付时，也会在 [`Stop` 冻结设备位置](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-stop)后读取[播放时钟](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)。终态保留 `timeout` 或 `underrun`，`hresult` 记录首个系统错误。停机失败、读取失败或读数回退时，保留上次有效的位置与性能计数器时间。截止时刻才取得的有效读数可用于续播定位，超时仍按原期限生效。宿主按[已提交帧数](#主动切换端点)限制续播位置。
+运行中的 `pump()` 提前结束时，已提交的数据可能仍在播放。若原端点和时钟仍有效，适配器在 [`Stop` 冻结设备位置](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-stop)后读取[播放时钟](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)。这适用于超时、队列欠载、节目长度错误和设备缓冲交付失败。例如 [`GetBuffer` 连续返回 `AUDCLNT_E_BUFFER_ERROR`](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-getbuffer#remarks)时，保留 `unavailable` 和原错误码，更新前面各包的播放位置。待重试的包仍在已提交区间之外。宿主按[已提交帧数](#主动切换端点)限制续播位置。
+
+设备失效、时钟读取失败、位置或性能计数器倒退时，适配器保留最后一对有效读数，跳过后续取时。截止时刻遇到读数回退，终态仍为 `timeout`。截止时刻取得的连续读数可用于续播定位。已确认排空时沿用确认末帧的读数。停机或取时失败时，`hresult` 保留首个系统错误。
 
 主线程可通过工作线程的取消标志在两次调用之间停止交付。系统错误保留在 `hresult`。设备或资源失效、音频服务停止返回 `interrupted`，事件停止到达可能先触发 `timeout`。按[微软指定端点的恢复流程](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)，宿主停下生产线程，重置队列，从可独立起播的 AU 重新预装，再用相同或新选定的端点调用 `start` 或 `start_with_subformat`。恢复时重新协商格式和设备时钟。已开始播放的节目跨设备续播时，宿主需重新定位。
 
@@ -231,7 +233,9 @@ AC-3 用例在首个 AU 结束时读到 `S_FALSE`，随后位置或性能计数�
 
 掉线恢复用例把六个可区分的 AC-3 帧交给 512 和 1,152 帧的设备缓冲，在启动后第 0 次、第 1 次、中途和倒数第二次 `pump` 让等待、取时钟、`GetBuffer` 或 `ReleaseBuffer` 报告设备失效，或让事件停止到达。最后一次 `pump` 只等待排空，另测其中的等待失效、取时钟失效和事件停止。设备失效返回 `interrupted`，事件停止返回 `timeout`。首次取时钟前失效时，状态保留上一事件的读数。重读时设备失效则保留本次事件的 `S_FALSE` 读数。单独丢失事件时，停机位置仍可推进。`submitted_frames` 不计未释放的包。宿主停止后重置队列，按最后确认的播放位置取所在 AU 重新预装，在替换端点上启动。失败前收到的、该 AU 之前的载波，加上重开后收到的全部载波，与不中断的交付逐字节相同。从 AU 边界续播会改变流末尾相对设备缓冲的位置：1,152 帧缓冲能整除完整的六帧，从第三或第五帧续播时却余 384 或 768 帧，按[末包规则](#末包时钟和恢复)返回 `incomplete_packet`。用例随后以 512 帧缓冲重开，得到完整结果。
 
-AC-3 端点切换测试分别模拟主动停止、事件超时和队列欠载，每种情况都在首个 AU 结束前一个设备刻度、恰好结束及结束后一个刻度读取停机位置。旧端点已提交 2,304 帧，欠载时另有 768 帧待提交。宿主按停机时钟选择续播 AU，从 1,152 帧缓冲换到 512 帧缓冲后，九组拼接的载波均与连续交付的 24,576 字节吻合。另测停止失败、末次读时钟失败、位置回退及性能计数器回退。
+AC-3 端点切换测试分别模拟主动停止、事件超时、队列欠载、连续两次取缓冲失败和声明长度过短，每种情况都在首个 AU 结束前一个设备刻度、恰好结束及结束后一个刻度读取停机位置。旧端点已提交 2,304 帧，欠载时另有 768 帧待提交。连续取缓冲失败时队列读指针位于第 3,456 帧，声明长度过短时停在第 2,304 帧。宿主按停机时钟选择续播 AU，从 1,152 帧缓冲换到 512 帧缓冲后，15 组拼接的载波均与连续交付的 24,576 字节吻合。
+
+另在末包排空和低精度重读时模拟 80 毫秒截止点的位置或性能计数器回退。首个 AU 的终点为第 4,608 个设备刻度，最后可信位置为 4,607。四组均返回 `timeout` 并保留 4,607。低精度重读的两组还有待交付的下一 AU，均留在队首。
 
 96 kHz 7.1 TrueHD 使用 MAT 2.1 驱动描述符和 192 kHz 载波。模拟端点每包 2,304 帧，第三包暂时无法提交。末次事件测得 12 ms，此时队列读指针已到 36 ms，已提交 24 ms。主动停止时分别读取 20 ms、24 ms 和 24 ms 后一个设备刻度。前两次返回 `stopped`，最后一次返回 `discontinuity`。在相同的三个位置模拟等待超时，均返回 `timeout` 和相应的设备读数。六次均只提交前 73,728 字节。
 

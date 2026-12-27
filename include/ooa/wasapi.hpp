@@ -29,8 +29,8 @@ public:
         std::int32_t hresult{}; // First failed system operation, including Stop.
         std::uint32_t carrier_rate_hz{}, buffer_frames{}, trailing_frames{};
         std::uint64_t submitted_frames{}; // Successful full releases, including prefill.
-        // Last valid device reading, including after Stop on cancellation,
-        // timeout or underrun. Cap position / frequency at the submitted duration.
+        // An early stop samples the frozen device clock if still valid.
+        // Cap position / frequency at the submitted duration.
         std::uint64_t clock_frequency{}, clock_position{}, qpc_100ns{};
     };
 

@@ -82,10 +82,18 @@ class Session {
         }
     } prefill_;
 
+    enum class FinalClock { sample, retain };
+
+    struct ClockResult {
+        State state;
+        std::int32_t error{};
+        FinalClock at_stop{FinalClock::retain};
+    };
+
     // S_FALSE supplies a valid position and QPC pair. Keep it before the
     // optional precision retry, including when Stop has frozen the clock.
-    std::pair<State, std::int32_t> read_clock(typename Clock::time_point pump_start = {},
-                                             std::chrono::milliseconds timeout = {}) noexcept {
+    ClockResult read_clock(typename Clock::time_point pump_start = {},
+                           std::chrono::milliseconds timeout = {}) noexcept {
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
             std::uint64_t position{}, qpc{};
             const auto hr = device_.position(position, qpc);
@@ -100,8 +108,9 @@ class Session {
                 // Each observation can renew the stall limit, never the
                 // pump deadline. A late sample is still useful for recovery.
                 const auto now = Clock::now();
+                // A regression at the deadline still retires the clock.
                 if (now - pump_start >= timeout || now - last_progress_ >= timeout)
-                    return {State::timeout, 0};
+                    return {State::timeout, 0, monotonic ? FinalClock::sample : FinalClock::retain};
                 if (monotonic && position > previous) last_progress_ = now;
             }
             if (!monotonic) return {State::discontinuity, 0};
@@ -110,17 +119,17 @@ class Session {
         return {State::running, 0};
     }
 
-    Status close(State result, std::int32_t error = 0) noexcept {
+    Status close(State result, std::int32_t error = 0, FinalClock clock = FinalClock::sample) noexcept {
         if (status_.state == State::running) {
             prefill_ = {};
             auto cleanup = device_.stop();
-            // An event or producer stall can leave a whole AU playing
-            // after the last sample. Stop freezes the clock for recovery.
-            if (!cleanup && (result == State::stopped || result == State::timeout || result == State::underrun)) {
-                const auto [state, hr] = read_clock();
-                cleanup = hr;
+            // A failed packet can leave previously released frames playing.
+            // Stop freezes their position while the original clock is valid.
+            if (!cleanup && result != State::interrupted && clock == FinalClock::sample) {
+                const auto frozen = read_clock();
+                cleanup = frozen.error;
                 if (!cleanup && result == State::stopped &&
-                    (state == State::discontinuity || played_seconds() > submitted_seconds()))
+                    (frozen.state == State::discontinuity || played_seconds() > submitted_seconds()))
                     result = State::discontinuity;
             }
             if (cleanup && !error) {
@@ -218,9 +227,9 @@ class Session {
     }
 
     bool sample_clock(typename Clock::time_point pump_start, std::chrono::milliseconds timeout) noexcept {
-        const auto [state, hr] = read_clock(pump_start, timeout);
-        if (state == State::running) return true;
-        close(state, hr);
+        const auto reading = read_clock(pump_start, timeout);
+        if (reading.state == State::running) return true;
+        close(reading.state, reading.error, reading.at_stop);
         return false;
     }
 
@@ -455,7 +464,8 @@ public:
                 device_.wait_for_clock();
                 if (!sample_clock(pump_start, timeout)) return status_;
             }
-            auto result = close(state);
+            // The measured position already covers all submitted frames.
+            auto result = close(state, 0, FinalClock::retain);
             if (!result.hresult) boundary_ = change;
             return result;
         }

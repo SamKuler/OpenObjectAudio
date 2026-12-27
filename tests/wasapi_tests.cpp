@@ -1415,16 +1415,31 @@ void stopped_clock() {
         Freezing device;
         device.frames = 1152;
         Session session(device);
-        CHECK(session.start(L"old", source.queue, mono).state == State::running);
-        const auto before = session.pump(1000);
+        auto settings = mono;
+        if (reason == State::invalid_source) settings.total_frames = 2304; // The second AU continues.
+        CHECK(session.start(L"old", source.queue, settings).state == State::running);
+        auto before = session.pump(1000);
         CHECK(before.state == State::running && !before.clock_position && before.submitted_frames == 2304);
+        if (reason == State::unavailable) {
+            // Two events without a writable buffer. Packet 3 has left the
+            // queue, but only packets 1 and 2 can play through Stop.
+            device.get_error = Endpoint::buffer_error;
+            before = session.pump(1000);
+            CHECK(before.state == State::running && before.submitted_frames == 2304);
+        }
         device.stop_at = tick;
         device.imprecise = 2;
         if (reason == State::timeout) device.wait_error = Endpoint::timed_out;
         const auto stopped = reason == State::stopped ? session.stop() : session.pump(1000);
-        CHECK(stopped.state == reason && stopped.hresult == (reason == State::timeout ? Endpoint::timed_out : 0));
+        CHECK(stopped.state == reason && stopped.hresult == (device.wait_error ? device.wait_error : device.get_error));
         CHECK(stopped.clock_position == tick && stopped.trailing_frames == (short_read ? 768u : 0u));
-        CHECK(stopped.qpc_100ns == before.qpc_100ns + (short_read ? 3 : 2) && stopped.clock_frequency == 144000);
+        const bool event = reason != State::stopped && !device.wait_error;
+        CHECK(stopped.qpc_100ns == before.qpc_100ns + (event ? 3 : 2) && stopped.clock_frequency == 144000);
+        if (reason == State::unavailable || reason == State::invalid_source) {
+            ooa_transport_period head{};
+            CHECK(source.api.peek_output(source.queue, &head) == OOA_TRANSPORT_OK);
+            CHECK(head.first_carrier_frame == (reason == State::unavailable ? 3456u : 2304u));
+        }
         CHECK(stopped.submitted_frames == 2304 && device.received.size() == 2304 * 4);
         CHECK(session.stop().qpc_100ns == stopped.qpc_100ns && device.stops == 1);
         const auto elapsed = stopped.clock_position * stopped.carrier_rate_hz / stopped.clock_frequency;
@@ -1434,7 +1449,7 @@ void stopped_clock() {
         CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
         for (auto i = resume; i < units.size(); ++i) source.push(units[i]);
         source.finish();
-        device.wait_error = 0;
+        device.wait_error = device.get_error = 0;
         device.frames = 512;
         auto status = session.start(L"new", source.queue, mono);
         while (status.state == State::running) status = session.pump(1000);
@@ -1442,7 +1457,7 @@ void stopped_clock() {
         played.insert(played.end(), device.received.begin(), device.received.end());
         CHECK(played == whole.wire);
     };
-    for (const auto reason : {State::stopped, State::timeout, State::underrun})
+    for (const auto reason : {State::stopped, State::timeout, State::underrun, State::unavailable, State::invalid_source})
         for (unsigned tick : {4607u, 4608u, 4609u}) switch_endpoint(tick, reason);
 
     // A temporary GetBuffer failure leaves the third 12 ms packet in the
@@ -1601,6 +1616,56 @@ void clock_retry_deadline() {
                 CHECK(result.clock_position == 6912 && device.received.size() == 73728);
                 ooa_transport_period next{};
                 CHECK(mat.api.peek_output(mat.queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 4608);
+            }
+        }
+    }
+}
+
+// A regressing position or QPC at the deadline retires the clock. A
+// later value at the AU boundary must not replace the last valid pair.
+void clock_regression_at_deadline() {
+    using namespace std::chrono_literals;
+    struct Regressing : Endpoint {
+        bool retry{}, counter{};
+        int position(std::uint64_t& value, std::uint64_t& stamp) {
+            ++reads;
+            if (reads == 1) {
+                value = 4607;
+                stamp = 300;
+                return retry ? 1 : 0;
+            }
+            if (active) {
+                ManualClock::time += 80ms;
+                value = counter ? 4608 : 4606;
+                stamp = counter ? 299 : 301;
+            } else {
+                value = 4608;
+                stamp = 302;
+            }
+            return 0;
+        }
+    };
+    for (bool retry : {false, true}) {
+        for (bool counter : {false, true}) {
+            Source source;
+            source.push(eac3_fixture::ac3_mono());
+            if (retry) source.push(eac3_fixture::ac3_mono());
+            source.finish();
+            Regressing device;
+            device.frames = 1536;
+            device.retry = retry;
+            device.counter = counter;
+            Session<Regressing, ManualClock> session(device);
+            CHECK(session.start(L"old", source.queue, mono).state == State::running);
+            const auto stopped = session.pump(80);
+            CHECK(stopped.state == State::timeout && !stopped.hresult);
+            CHECK(stopped.clock_position == 4607 && stopped.qpc_100ns == 300);
+            CHECK(device.reads == 2 && device.stops == 1 && device.polls == (retry ? 0u : 1u));
+            CHECK(stopped.submitted_frames == 1536 && device.received.size() == 6144);
+            if (retry) {
+                ooa_transport_period head{};
+                CHECK(source.api.peek_output(source.queue, &head) == OOA_TRANSPORT_OK);
+                CHECK(head.first_carrier_frame == 1536);
             }
         }
     }
@@ -1785,6 +1850,7 @@ int main() {
     stopped_clock_failures();
     imprecise_clock();
     clock_retry_deadline();
+    clock_regression_at_deadline();
     failures();
     dropout_recovery();
     return 0;
