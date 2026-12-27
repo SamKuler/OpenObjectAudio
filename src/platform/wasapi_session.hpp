@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <compare>
 #include <cstring>
 #include <new>
 #include <optional>
@@ -16,6 +17,21 @@
 #include <utility>
 
 namespace ooa::wasapi {
+
+// Compare device ticks and submitted carrier frames without rounding either
+// clock to seconds. Only fractional seconds need rescaling. Splitting the
+// frequency at the 32-bit carrier rate keeps both products within 64 bits.
+inline std::strong_ordering clock_order(const Output::Status& s) noexcept {
+    const auto rate = s.carrier_rate_hz;
+    const auto frequency = s.clock_frequency;
+    if (auto seconds = s.clock_position / frequency <=> s.submitted_frames / rate; seconds != 0)
+        return seconds;
+    const auto frames = s.submitted_frames % rate;
+    const auto fraction = frames * (frequency % rate);
+    const auto ticks = frames * (frequency / rate) + fraction / rate;
+    if (auto order = s.clock_position % frequency <=> ticks; order != 0) return order;
+    return fraction % rate ? std::strong_ordering::less : std::strong_ordering::equal;
+}
 
 // The same negotiation and packet lifecycle runs against the Windows
 // client and the in-memory endpoint used by the platform-neutral tests.
@@ -129,7 +145,7 @@ class Session {
                 const auto frozen = read_clock();
                 cleanup = frozen.error;
                 if (!cleanup && result == State::stopped &&
-                    (frozen.state == State::discontinuity || played_seconds() > submitted_seconds()))
+                    (frozen.state == State::discontinuity || clock_order(status_) > 0))
                     result = State::discontinuity;
             }
             if (cleanup && !error) {
@@ -231,14 +247,6 @@ class Session {
         if (reading.state == State::running) return true;
         close(reading.state, reading.error, reading.at_stop);
         return false;
-    }
-
-    double played_seconds() const noexcept {
-        return static_cast<double>(status_.clock_position) / static_cast<double>(status_.clock_frequency);
-    }
-
-    double submitted_seconds() const noexcept {
-        return static_cast<double>(status_.submitted_frames) / status_.carrier_rate_hz;
     }
 
     enum class Request { probe, start, resume, retry };
@@ -454,13 +462,12 @@ public:
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(timeout - stalled);
         if (auto hr = device_.wait(static_cast<std::uint32_t>(remaining.count()))) return failed(hr);
         if (!sample_clock(pump_start, timeout)) return status_;
-        const auto end = submitted_seconds();
         Boundary change;
-        const auto state = prepare(played_seconds() > end, &change);
+        const auto state = prepare(clock_order(status_) > 0, &change);
         if (state == State::drained || state == State::incomplete_packet || state == State::discontinuity) {
             // The wakeup means a packet is writable, not that the previous
             // one has played. Stop only once the device clock catches up.
-            while (played_seconds() < end) {
+            while (clock_order(status_) < 0) {
                 device_.wait_for_clock();
                 if (!sample_clock(pump_start, timeout)) return status_;
             }

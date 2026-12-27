@@ -1197,6 +1197,53 @@ void buffer_retry() {
     }
 }
 
+void clock_tick_boundary() {
+    // The last frame ends strictly between adjacent ticks after 2,822,804
+    // 512-frame periods at 44.1 kHz. Its fractional tick is 1/441.
+    Output::Status long_run{};
+    long_run.carrier_rate_hz = 44100;
+    long_run.clock_frequency = 1'000'000'000;
+    long_run.submitted_frames = 2'822'804ULL * 512;
+    long_run.clock_position = 32'772'690'430'839;
+    CHECK(clock_order(long_run) < 0);
+    ++long_run.clock_position;
+    CHECK(clock_order(long_run) > 0);
+
+    // Give a single packet enough ticks to exercise the rounding boundary
+    // that a nanosecond clock reaches only after hours of playback.
+    constexpr auto ticks_per_frame = std::uint64_t{1} << 48;
+    constexpr auto end = 1536 * ticks_per_frame;
+    struct TickEndpoint : Endpoint {
+        int drift{};
+        int connect(std::uint64_t& frequency) {
+            const auto hr = Endpoint::connect(frequency);
+            frequency = ticks_per_frame * 48000;
+            return hr;
+        }
+        int wait(unsigned timeout) {
+            const auto hr = Endpoint::wait(timeout);
+            ticks = drift < 0 ? end - 1 : end + drift;
+            return hr;
+        }
+        void wait_for_clock() { ++polls; ++ticks; }
+    };
+    for (int drift : {-1, 0, 1}) {
+        Source source;
+        source.push(eac3_fixture::ac3_mono());
+        if (drift > 0) source.push(eac3_fixture::ac3_mono());
+        source.finish();
+        TickEndpoint device;
+        device.frames = 1536;
+        device.drift = drift;
+        Session session(device);
+        CHECK(session.start(L"id", source.queue, mono).state == State::running);
+        const auto s = session.pump(1000);
+        CHECK(s.state == (drift > 0 ? State::discontinuity : State::drained));
+        CHECK(device.polls == (drift < 0) && s.clock_position == end + (drift > 0));
+        CHECK(s.submitted_frames == 1536);
+    }
+}
+
 void clock_overrun() {
     struct AtEnd : Endpoint {
         bool late{};
@@ -1843,6 +1890,7 @@ int main() {
     short_packet();
     buffer_retry();
     clock_overrun();
+    clock_tick_boundary();
     drain_deadline();
     stalled_drain();
     stalled_event_wait();

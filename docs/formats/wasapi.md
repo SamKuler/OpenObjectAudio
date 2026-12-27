@@ -182,6 +182,8 @@ if (output.can_retry_start() && (status.state == Output::State::discontinuity ||
 
 `submitted_frames` 仅计成功释放的完整缓冲，包含启动前预装，可能领先于硬件进度。`clock_position / (double)clock_frequency` 是 [IAudioClock 报告的流内秒数](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition)，`qpc_100ns` 是该次测量对应的性能计数器时间。设备位置可暂时保持不变。
 
+适配器按设备刻度与已提交载波帧数比较两个有理时间。整秒相同时，余下的载波帧换算为整刻度和余数。若末帧结束于两个刻度之间，前一刻度仍有音频待播，后一刻度已经越过边界。预取、排空和停机共用这一判断。
+
 [`GetPosition` 返回 `S_FALSE`](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclock-getposition#remarks) 表示测量耗时较长，读数仍有效。适配器先核对并保存这次的位置与计数器时间，再尝试重读一次以提高精度。重读失败时保留第一组读数并报告失败码。每次成功读数都与紧邻的上一次比较，包括同一事件内的两次测量和停机读数。正常交付或主动停止时，任一值倒退均返回 `discontinuity`，保留回退前的读数。
 
 队列首帧跳变时也会返回 `discontinuity`。整包交付至 `END` 后，最后一次 `pump` 等待设备时钟追上已提交时长才返回 `drained`。该时刻只描述 Windows 端点，接收端缓存、解码延迟和扬声器实际发声时刻仍需独立测量。
