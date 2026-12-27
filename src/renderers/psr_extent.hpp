@@ -451,23 +451,30 @@ struct PowerSum {
             }
         } else {
 #ifdef OOA_PSR_QUAD
-            if constexpr (std::is_same_v<T, double> && !Fold51) {
+            if constexpr (std::is_same_v<T, double>) {
                 constexpr auto& table = projections<hull>;
                 const auto other = hint->second - table.begin;
                 if (other < table.faces.size()) {
                     const auto& face = table.faces[hint->first - table.begin][other];
                     Quad gains;
                     if (face.solve(p, gains)) [[likely]] {
-                        const auto start = face.start;
-                        constexpr auto rear = table.rear;
-                        // Preserve the dense solver's ascending summation order.
-                        const auto squared = gains * gains;
-                        const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);
-                        power[start] += scale * squared[0];
-                        power[start + 1] += scale * squared[1];
-                        power[rear] += scale * squared[2];
-                        power[rear + 1] += scale * squared[3];
-                        total += weight;
+                        if constexpr (Fold51) {
+                            // Rear and polar faces share the same two rear
+                            // heights. Fold their amplitudes before squaring.
+                            integrate_face<true>(hull, hint->first,
+                                                 std::array{gains[0], gains[1], gains[2], gains[3]}, weight);
+                        } else {
+                            const auto start = face.start;
+                            constexpr auto rear = table.rear;
+                            // Preserve the dense solver's ascending summation order.
+                            const auto squared = gains * gains;
+                            const double scale = weight / (squared[0] + squared[1] + squared[2] + squared[3]);
+                            power[start] += scale * squared[0];
+                            power[start + 1] += scale * squared[1];
+                            power[rear] += scale * squared[2];
+                            power[rear + 1] += scale * squared[3];
+                            total += weight;
+                        }
                         return true;
                     }
                 }
