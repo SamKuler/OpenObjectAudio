@@ -237,8 +237,9 @@ struct ooa_transport_receiver {
     // At most eight periods of 65536 bytes are needed from a candidate.
     std::vector<std::uint8_t> wire;
     std::size_t head{}, checked{};
-    std::uint64_t offset{}, last_end{}, origin{}, segment{}, pause_frames{};
-    unsigned gap_hint{}, stopped_channels{};
+    std::uint64_t offset{}, last_end{}, origin{}, segment{}, pause_frames{}, pause_start{};
+    unsigned gap_hint{};
+    bool dts_stopped{};
     std::string_view last_au_error{};
 
     ooa::iec::Bytes candidate() const noexcept { return ooa::iec::Bytes(wire).subspan(head); }
@@ -299,15 +300,25 @@ struct ooa_transport_receiver {
         return available + extra.size() == length;
     }
 
+    void reset_dts_candidate() {
+        reader = ooa::iec::DtsIvReader(ooa::iec::DtsIvReader::Mode::receive);
+        checked = 0;
+        header = {};
+    }
+
     void restart(bool sequence_error = false) {
         if (capture.rate && reader.pending() && !sequence_error) {
             // A later interruption leaves the earlier, validated periods
             // intact. Resume at the first unverified Pa.
             advance(checked);
         } else if (!reader.carrier_rate) {
-            // A locked receiver retries the same Pa without history for a
-            // clean format change. A failed cold candidate must advance.
+            // A failed cold candidate must advance.
             advance(capture.stride);
+        } else if (!checked || reader.pending()) {
+            // Retry the very same audio Pa without the old codec history.
+            // Its preceding pause remains valid until the search moves on.
+            reset_dts_candidate();
+            return;
         }
         clear_history();
     }
@@ -320,12 +331,10 @@ struct ooa_transport_receiver {
             checked = 0;
             return;
         }
-        reader = ooa::iec::DtsIvReader(ooa::iec::DtsIvReader::Mode::receive);
-        checked = 0;
+        reset_dts_candidate();
         pause_frames = 0;
         gap_hint = 0;
-        stopped_channels = 0;
-        header = {};
+        dts_stopped = false;
     }
 
     void deliver(ooa_transport_access_unit& out, ooa_transport_sync_unit* sync) {
@@ -334,11 +343,9 @@ struct ooa_transport_receiver {
             // the completion condition of the last delivered physical AU.
             last_au_error = reader.finish();
             sync->segment_index = segment;
-            // A STOP train belongs to the old carrier, which can have a
-            // different lane count from the newly acquired sequence.
-            const auto lanes = stopped_channels ? stopped_channels : reader.channels;
-            sync->discarded_bytes = offset - last_end - pause_frames * 2 * lanes;
-            stopped_channels = 0;
+            // The new carrier can have a different number of lanes.
+            sync->discarded_bytes = (pause_frames ? pause_start : offset) - last_end;
+            dts_stopped = false;
         }
         out.bytes = reader.payload().data();
         out.byte_count = static_cast<std::uint32_t>(reader.payload().size());
@@ -526,7 +533,7 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
                 restart();
                 continue;
             }
-            if (!header.pause && stopped_channels && reader.carrier_rate) {
+            if (!header.pause && dts_stopped && reader.carrier_rate) {
                 // Keep the old reader through trailing pauses for finish().
                 // The strict API cannot signal a new decoder segment.
                 if (!sync) return reject("DTS audio after STOP", offset);
@@ -590,8 +597,11 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
                 restart();
                 continue;
             }
-            if (!pause_frames && !checked) gap_hint = ooa::iec::word(period, 8);
-            if (header.stop) stopped_channels = lanes;
+            if (!pause_frames && !checked) {
+                pause_start = offset;
+                gap_hint = ooa::iec::word(period, 8);
+            }
+            if (header.stop) dts_stopped = true;
             // Keep the origin aligned for resynchronisation. While no AU
             // is pending, checked is the pause prefix in this carrier frame.
             const auto stride = 2u * lanes;

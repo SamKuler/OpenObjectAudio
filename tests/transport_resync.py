@@ -91,13 +91,15 @@ class Resync(unittest.TestCase):
         self.assertEqual(len(records), len(units))
         # Pa offsets are absolute. Only the frame clock restarts after loss.
         offset = frame = 0
-        segment = 0
+        segment = stride = 0
         for i, ((_, expected), row) in enumerate(zip(units, records)):
+            # A pause belongs to the previous carrier. A newly acquired
+            # segment starts at its own first audio Pa.
+            frame += expected['pause_carrier_frames']
+            offset += expected['discarded_bytes'] + stride * expected['pause_carrier_frames']
             if expected['segment_index'] != segment:
                 segment, frame = expected['segment_index'], 0
             stride = 2 * expected['carrier_channels']
-            frame += expected['pause_carrier_frames']
-            offset += expected['discarded_bytes'] + stride * expected['pause_carrier_frames']
             expected.update(au=i, byte_offset=offset, first_carrier_frame=frame)
             self.assertEqual({k: row[k] for k in expected}, expected)
             frame += expected['carrier_frames']
@@ -539,11 +541,15 @@ class Resync(unittest.TestCase):
         sync, predicted = pair()
         other = pair(rate=44100)[0]
         gap = pause(117) + pause(0)
-        wire = (uneven(sync, False) + gap + uneven(predicted, False) + uneven(sync, True) +
-                uneven(other, True) + reference([other], 16384, 4, 2, True)[0] + pause(11, 8))
+        wide = reference([other], 16384, 4, 2, True)[0]
+        packed = pause(75) + bytes(8) + pause(0)
+        wire = (uneven(sync, False) + gap + uneven(predicted, False) + pause(89) + uneven(sync, True) +
+                pause(90) + uneven(other, True) + gap + wide + packed + uneven(other, True) + pause(11))
         self.check(wire, unit(sync, 'raw'), unit(predicted, 'raw', pauses=6, hint=117),
-                   unit(sync, 'fefe', 1), unit(other, 'fefe', 2, clock=44100),
-                   unit(other, 'fefe', 3, clock=44100, lanes=8),
+                   unit(sync, 'fefe', 1, pauses=3, hint=89),
+                   unit(other, 'fefe', 2, clock=44100, pauses=3, hint=90),
+                   unit(other, 'fefe', 3, clock=44100, lanes=8, pauses=6, hint=117),
+                   unit(other, 'fefe', 4, clock=44100, pauses=2, hint=75),
                    tail=dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=11))
 
     def test_pause_followed_by_loss(self):
@@ -573,13 +579,9 @@ class Resync(unittest.TestCase):
         # Count both pauses on the old stereo clock. The eight-lane
         # clock starts at the next audio Pa.
         wide = reference([sync, prediction], 8192, 8, 4, True)[0]
-        data, (_, first, following) = self.receive(a + gap + wide)
-        self.assertEqual(data, sync + sync + prediction)
-        self.assertEqual((first['byte_offset'], first['discarded_bytes'], first['segment_index']),
-                         (len(a + gap), 0, 1))
-        self.assertEqual((first['first_carrier_frame'], first['pause_carrier_frames'], first['first_gap_samples']),
-                         (0, 6, 81))
-        self.assertEqual((following['segment_index'], following['first_carrier_frame']), (1, 4096))
+        self.check(a + gap + wide, unit(sync, 'raw'),
+                   unit(sync, 'fefe', 1, lanes=8, bursts=8, factor=4, pauses=6, hint=81),
+                   unit(prediction, 'fefe', 1, lanes=8, bursts=8, factor=4))
 
     def hd_carrier(self, *samples, lanes=2):
         src, dst = self.root / 'input.dts', self.root / 'source.iec'

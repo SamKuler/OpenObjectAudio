@@ -261,7 +261,7 @@ DTS-UHD 可在重组期间核对跨片 FTOC 的同步字、前驱要求及适用
 
 - DTS-HD 起点须带 ExSS 静态目录。LBR 需要初始化头，XLL 需要声明同步位置。DTS-UHD 从突发序号零开始重组，首个物理 AU 必须具备同步帧目录。残片和缺少历史的预测帧会被跳过。预取流从同步帧开始仍可能需要等待音频。
 - `segment_index` 从 0 开始。失去同步或收到 [STOP](#载波与暂停时钟) 后，下一段须独立初始化。锁定时编号加一，`first_carrier_frame` 从零计时。映射、通道数或载波频率切换时，如果当前 Pa 本身就是新的同步起点，可以从该位置直接恢复。
-- `unit.byte_offset` 始终相对输入起点。`discarded_bytes` 记录本次恢复前跳过的字节，包括首段之前的残片。连续有效的暂停计入载波时钟。暂停后发生失锁时，尚未交付的暂停与坏数据一起计入丢弃长度。
+- `unit.byte_offset` 始终相对输入起点。`discarded_bytes` 记录本次恢复前跳过的字节，包括首段之前的残片。若接收器在暂停后的第一个音频 Pa 重新锁定，[暂停按原载波计量](formats/dts-transport-reference.md#普通暂停后的格式切换)。若还要跳过坏数据或遇到采集缺口，尚未交付的暂停字节也计入丢弃长度。
 - 命令行将各段的压缩 AU 依次写入同一文件。宿主按逐条 `byte_count` 划分输出，在段号变化时重置解码器。原始文件偏移、分段时钟与压缩文件偏移各自独立。若一个完整序列消失且剩余结构仍然连续，判断缺失时长需要外部时间戳。
 
 **独立 LBR 的节目切换。** [TS 102 114 §9.3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=157)要求采样率变化时重新初始化 LBR 解码器。即使载波时钟保持固定，`receive_dts_sync` 和 `receive_dts_timed` 也会在[可独立起播的节目切换点](formats/dts-transport-reference.md#独立-lbr-的节目切换)增加段号。该 AU 的 `first_carrier_frame` 归零，前置暂停、实收字节位置和绝对采集时刻照常报告。严格接口 `receive_dts` 按载波连续交付，由宿主处理节目切换。
@@ -297,7 +297,7 @@ build/ooa unpack dts-iv capture.iec recovered.dts --clock capture.txt > segments
 
 [IEC 61937-1 §7.2 表 9](https://standards.iteh.ai/catalog/standards/iec/ce10509c-b263-4899-8e4c-7d4af2ad9033/iec-61937-1-2021)定义两种暂停。两者的 Pd 都为 32，载荷包含一个 16 位样本数提示和一个全零保留字。暂停按实收的交错载波帧计时，只能出现在完整 AU 之间或流的首尾。
 
-- **普通暂停**（`Pc = 0x0003`）保留预测与预取历史。段内的暂停时长计入下一 AU 的 `first_carrier_frame`。
+- **普通暂停**（`Pc = 0x0003`）在同一段内保留预测与预取历史，暂停时长计入下一 AU 的 `first_carrier_frame`。若此处切换格式并从紧邻的同步 AU 开启新段，接收器保留 `pause_carrier_frames` 和 `first_gap_samples`，新段的 `first_carrier_frame` 从零开始。
 - **STOP**（`Pc = 0x0103`）结束当前帧序列。严格模式允许尾部 STOP，之后再遇到音频会返回 `REJECTED`。接收多段时使用搜索或采集时钟模式。连续暂停中只要出现一次 STOP，下一 AU 就须从同步帧开始，宿主按段号重建解码器。此时暂停按前一段的通道数和频率计量，新段的首个音频 Pa 为零时刻。若 STOP 后只有暂停，首次 `END` 仍报告这些暂停。流末尾 XLL 初始预取尚未完成时返回 `REJECTED`。
 - **起播前的暂停**可用于辅助同步。`receive_dts_timed` 从采集块得知载波格式，可将紧接首个同步 AU 之前的暂停计入 `pause_carrier_frames`。首个音频 Pa 的段内时刻仍为零，绝对帧号包含这段暂停。缺少采集时钟时，严格模式要求首个前导属于音频，搜索模式将起播前的字节计入 `discarded_bytes`。
 

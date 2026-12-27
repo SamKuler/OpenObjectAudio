@@ -212,6 +212,37 @@ class TimedCapture(unittest.TestCase):
                 for cut in (before, before + after[:2 * 32768]):
                     self.receive(cut, f'0 192000 8 {len(cut) // 16}\n', status=1)
 
+    def test_pause_before_pbr_switch(self):
+        # AU 3 has prefetched part of AU 4's XLL header. A clean change
+        # restarts from the new FTOC, split across four uneven bursts.
+        first = track(self.root / 'objects-pbr.dtsuhd').samples
+        other = track(self.root / 'objects-192000-pbr.dtsuhd').samples
+        prefix = reference(first[:4], 4096, 8, 8, False)[0]
+        lead = [stamped(au, i * 2048, lanes=8, frames=2048, bursts=8, factor=8)
+                for i, au in enumerate(first[:4])]
+        gap = pause(73) + pause(0) * 3
+        stride = 8 * 2
+        start = (len(prefix) + len(gap)) // stride
+        period = 2048 * stride // 4
+        cut = 3 * period + stride  # First carrier frame of the final burst.
+        for mapping, samples in (('raw', other), ('fefe', first)):
+            with self.subTest(mapping=mapping):
+                fefe = mapping == 'fefe'
+                sync = uneven(samples[4], fefe, (1, 3, 7), period=period)
+                suffix = reference(samples[5:], 16384, 2, 4, fefe)[0]
+                chunks = [(0, prefix + gap[:stride]), (start - 2, gap[stride:] + sync[:cut]),
+                          (start + cut // stride, sync[cut:] + suffix)]
+                self.check(chunks, *lead,
+                           stamped(samples[4], start, 1, lanes=8, frames=2048, pauses=3, hint=73, mapping=mapping),
+                           *(stamped(au, start + i * 2048, 1, lanes=8, frames=2048, bursts=2, factor=4, mapping=mapping)
+                             for i, au in enumerate(samples[5:], 1)))
+                # A prediction in place of the sync AU forces a search
+                # past real bytes. Its preceding pause is part of the loss.
+                self.check([(0, prefix + gap + suffix)], *lead,
+                           *(stamped(au, start + i * 2048, 1, lanes=8, frames=2048, bursts=2, factor=4,
+                                     mapping=mapping, skipped=len(gap) + 2048 * stride if i == 1 else 0)
+                             for i, au in enumerate(samples[6:], 1)))
+
     def test_eight_lane_pause_train(self):
         # Two of the four 12-byte pauses cross capture boundaries.
         # Both compressed AUs occupy 4096 carrier frames.
