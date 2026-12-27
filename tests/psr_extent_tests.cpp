@@ -637,6 +637,30 @@ void virtual_sides(PsrLayout layout, const auto& equator, const auto& hull, cons
 }
 
 #ifdef OOA_PSR_PAIRED
+// A 1:2:3 combination of a supporting triangle's vertices has squared
+// gains in the ratio 1:4:9. Weight 7/8 makes all three powers dyadic.
+template<const auto& hull>
+void triangle_powers(const auto& speakers) {
+    using namespace ooa::detail::psr;
+    for (std::uint8_t i = 0; i < hull.triangles.size(); ++i) {
+        const auto& face = hull.triangles[i];
+        if (!face.sole_triangle) continue;
+        const auto [a, b, c] = face.vertices;
+        const auto x = speakers[a], y = speakers[b], z = speakers[c];
+        const Vector p{x.x + 2 * y.x + 3 * z.x, x.y + 2 * y.y + 3 * z.y, x.z + 2 * y.z + 3 * z.z};
+        const auto norm = std::sqrt(dot(p, p));
+        RayHint hint{i, i};
+        Accumulator sum;
+        if (!sum.add_face<hull>({p.x / norm, p.y / norm, p.z / norm}, .875, &hint))
+            throw std::runtime_error("missed a strict triangle interior");
+        Power expected{};
+        expected[pcm_plane(a)] = 1. / 16;
+        expected[pcm_plane(b)] = 4. / 16;
+        expected[pcm_plane(c)] = 9. / 16;
+        check("triangle gain order", sum.power, expected);
+    }
+}
+
 // The last virtual arc can have the same numeric index as an unrelated
 // upper triangle. Only a strict hit may replace the ordered search.
 template<const auto& upper>
@@ -728,6 +752,8 @@ int main() {
         restarted_grids();
 #ifdef OOA_PSR_PAIRED
         inactive_cap_grids();
+        triangle_powers<upper54>(hemisphere(equator5, heights));
+        triangle_powers<upper74>(hemisphere(equator7, heights));
         enter_upper<upper54>(PsrLayout::surround_5_1_4, virtual5, equator5);
         enter_upper<upper74>(PsrLayout::surround_7_1_4, virtual7, equator7);
         polar_sectors(virtual5);

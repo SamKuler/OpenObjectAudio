@@ -482,15 +482,49 @@ struct PowerSum {
         }
     }
 
+#ifdef OOA_PSR_QUAD
+    // Two rows fit a native vector when a single ray hits a triangle.
+    // Store them in output order, reversing the descending inverse rows.
+    template<const auto& hull>
+    static constexpr auto triangle_projections = [] {
+        struct alignas(128) Projection {
+            Ray<std::array<double, 2>> low;
+            Vector high;
+            std::array<std::uint8_t, 3> planes;
+        };
+        std::array<Projection, hull.triangles.size()> table{};
+        for (unsigned i = 0; i < table.size(); ++i) {
+            const auto& face = hull.triangles[i];
+            if (!face.sole_triangle) continue;
+            const auto [c, b, a] = face.inverse;
+            table[i] = {{{a.x, b.x}, {a.y, b.y}, {a.z, b.z}}, c, face.pcm_planes};
+        }
+        return table;
+    }();
+#endif
+
     template<const auto& hull, bool Fold51 = false, bool Retry = true>
     OOA_PSR_INLINE bool add_face(Ray<T> p, T weight, RayHint* hint) noexcept {
         if (!hint || hint->first >= hull.triangles.size()) [[unlikely]] return false;
         const auto& a = hull.triangles[hint->first];
         if ((single_face_mask<hull> >> hint->first) & 1u) {
-            const auto g = a.solve(p);
-            if (inside(g)) [[likely]] {
-                integrate_face<Fold51>(hull, hint->first, std::array{g[2], g[1], g[0]}, weight);
-                return true;
+#ifdef OOA_PSR_QUAD
+            if constexpr (std::is_same_v<T, double> && !Fold51) {
+                const auto& face = triangle_projections<hull>[hint->first];
+                const auto low = dot(p, std::bit_cast<Ray<Pair>>(face.low));
+                const double high = dot(face.high, p);
+                if (least(low) > interior && high > interior) [[likely]] {
+                    integrate(std::array{low[0], low[1], high}, weight, [&](unsigned i) { return face.planes[i]; });
+                    return true;
+                }
+            } else
+#endif
+            {
+                const auto g = a.solve(p);
+                if (inside(g)) [[likely]] {
+                    integrate_face<Fold51>(hull, hint->first, std::array{g[2], g[1], g[0]}, weight);
+                    return true;
+                }
             }
         } else {
 #ifdef OOA_PSR_QUAD
