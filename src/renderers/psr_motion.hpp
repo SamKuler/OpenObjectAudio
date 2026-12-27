@@ -174,16 +174,19 @@ private:
         unsigned next{};
         static constexpr std::size_t single_path_workers = 6;
 #if defined(__APPLE__) && defined(OOA_PSR_QUAD) && !defined(OOA_PSR_MOTION_GRID)
-        // Two equal slices per path for a full group of four short tracks.
-        std::array<Cache, 8> workers;
+        static constexpr std::size_t multi_path_workers = 8;
+        // Allow three slices per track when most centres need separate solves.
+        static constexpr std::size_t max_workers = 12;
 #else
-        std::array<Cache, single_path_workers> workers;
+        static constexpr std::size_t multi_path_workers = single_path_workers;
+        static constexpr std::size_t max_workers = multi_path_workers;
 #endif
+        std::array<Cache, max_workers> workers;
 #ifndef __APPLE__
         // At most one helper per remaining cache, and none beyond the
         // reported hardware threads. Each sample's power depends only on
         // its key, so the number of slices does not change the output.
-        Workers pool{std::min(unsigned(std::tuple_size_v<decltype(workers)>) - 1,
+        Workers pool{std::min(unsigned(max_workers) - 1,
                               std::max(1u, std::thread::hardware_concurrency()) - 1)};
 #endif
 
@@ -247,7 +250,7 @@ private:
             // Short stepped paths can revisit the same direction on several
             // tracks. Resolve hits while all caches are idle. Limit the scan
             // to one slice per worker and skip it for continuous motion.
-            constexpr auto scan_limit = std::tuple_size_v<decltype(workers)> * slice_size;
+            constexpr auto scan_limit = multi_path_workers * slice_size;
             struct Copy { Entry* to; const Entry* from; };
             std::array<Copy, scan_limit> copies;
             unsigned repeated = 0, pending = active;
@@ -279,12 +282,26 @@ private:
                 auto track = std::span(order).subspan(first, end - first);
                 for (; track.size() >= 8; track = track.subspan(8)) regroup(track.first<8>());
 #endif
-                for (auto j = first; j < end; j += group_size) cuts[groups++] = j;
+                for (auto j = first; j < end;) {
+                    cuts[groups++] = j;
+                    // compute() can pair a centre only with one of the next
+                    // two. Release isolated work for another slice to claim.
+                    if constexpr (max_workers > multi_path_workers) {
+                        const auto& key = order[j]->key;
+                        if (tracks > 1 && j + 2 < end && !key.nearby(order[j + 1]->key) &&
+                            !key.nearby(order[j + 2]->key)) {
+                            ++j;
+                            continue;
+                        }
+                    }
+                    j += group_size;
+                }
                 first = end;
             }
             cuts[groups] = pending;
-            // Keep the original parallelism up to one worker per remaining group.
-            const auto limit = tracks > 1 ? workers.size() : single_path_workers;
+            // Grow only when the average group is shorter than one pair.
+            const auto limit = tracks == 1 ? single_path_workers :
+                               groups * 2 > pending ? max_workers : multi_path_workers;
             const auto work = std::min(groups, active / slice_size);
             const auto slices = std::min({limit, lanes(), std::size_t(std::max(1u, work))});
             const auto boundary = [&](std::size_t i) { return groups * i / slices; };
@@ -298,7 +315,7 @@ private:
                     });
                 }
             };
-            std::array<std::atomic<unsigned>, std::tuple_size_v<decltype(workers)>> cursors{};
+            std::array<std::atomic<unsigned>, max_workers> cursors{};
             auto run = [&](std::size_t worker) noexcept {
                 auto& cache = workers[worker];
 
