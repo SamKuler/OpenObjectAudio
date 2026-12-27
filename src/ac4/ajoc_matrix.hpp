@@ -49,7 +49,7 @@ struct AjocFrame {
 // how far interpolation towards that target has progressed.
 struct AjocState {
     struct Predictor {
-        unsigned bands{}; // Inactive rows have no predictor.
+        unsigned bands{}; // Valid prefix per column at the last point. Zero for inactive rows.
         bool coarse{};
         // The largest grid has 101 levels. DT adds at most ±100 before range validation.
         std::array<std::array<std::int16_t, 23>, max_ajoc_inputs + max_ajoc_decorr> values{};

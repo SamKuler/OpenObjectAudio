@@ -188,3 +188,40 @@ def switching_wet_program(index, adaptive, *, explicit=False):
         else:
             units.append(frame(4, seq, index=index, objects=2, independent=seq % 2 == 0, matrix=fields + words))
     return units
+
+
+def quantizer_program(index, adaptive, *, absolute=False):
+    # One mixed row and one strictly wet row. On both matrices add
+    # +1, -1, hold, +1 to the previous *indices*. The alternative stream
+    # sends each resulting vector directly via F0 and DF.
+    inputs = 1 if adaptive else 5
+    units = []
+    for seq, (start, length) in enumerate(((0, 1), (1, 64), (2, 1), (0, 0), (0, 12))):
+        fine = seq in (1, 4)
+        bands = 3 if seq < 2 else 1
+        # One enabled decorrelator, both object rows present.
+        fields = [(1, 3), (1, 1), (3, 2), (int(length != 0), 2)]
+        direct = not seq or absolute
+        words = [(int(direct), 1)]
+        if length:
+            fields += [(start, 5), (length-1, 6)]
+            for mixed in (True, False):
+                fields += [(6 if bands == 3 else 7, 3), (int(not fine), 1), (1, 1),
+                           (int(mixed) << (inputs-1), inputs), (1, 1)]
+                if direct:
+                    # Part 2 tables A.1–4, A.7–10. Coarse starts at dry
+                    # 30 and wet 14, fine at 31 and 15. DF steps by one.
+                    if mixed:
+                        words += [(0b1000101000111, 13) if fine else (15, 4)]
+                        words += [(4, 3) if fine else (3, 2)] * (bands-1)
+                    words += [(0b1000001, 7) if fine else (0xd4, 8)]
+                    words += [(8, 4) if fine else (5, 3)] * (bands-1)
+                else:
+                    if mixed:
+                        words += [(1, 1)] + [(4, 3)] * bands
+                    words += [(1, 1)] + [(5 if fine else 4, 3)] * bands
+        if adaptive:
+            units.append(packet(1, True, seq, index=index, control=fields + words))
+        else:
+            units.append(frame(4, seq, index=index, objects=2, independent=not seq, matrix=fields + words))
+    return units

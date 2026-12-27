@@ -12,7 +12,7 @@ import unittest
 from ac4_ajoc_cli import AjocFile, frame, mp4, program, transform_length
 import ac4_rate_cli as rates
 from ac4_switch_cli import reference
-from fixtures.ac4_adaptive import switching_wet_program
+from fixtures.ac4_adaptive import quantizer_program, switching_wet_program
 from fixtures.ac4_wet import lines, matrix, prediction_packet, wet_program
 
 
@@ -186,6 +186,37 @@ def switching_pcm(index, adaptive):
         yield resample(array('f', synthesize(row, n, 5)), index, range(5))
 
 
+def quantizer_pcm(index, adaptive):
+    # Tables 29–32 give A, W. The decorrelator input |W|A has a
+    # separate linear ramp between its own two endpoint products.
+    n = transform_length(index)
+    slots = n//64
+    levels = [8/2**i if adaptive else 8 for i in range(5)]
+    source = list(analyze(n, (1,), levels))
+    feed, coefficients = [], []
+    for t, row in enumerate(source):
+        # The third frame interrupts the 64-slot ramp at slot 2.
+        # It contracts the grid to one band. The last ramp continues
+        # into the filter overlap for a 400-sample frame.
+        early = t < 2*slots + 2
+        phase = max(0, min(1, (t-slots)/64 if early else (t-4*slots+1)/12))
+        targets, excitation = [], []
+        for sb, x in enumerate(row):
+            band = (int(sb >= 3) + int(sb >= 14)) if early else 0
+            a, w = (5+band)*205/1024, (4+band)*205/1024
+            b, v = (band-19)*205/2048, (band-5)*205/2048
+            targets.append((a + (b-a)*phase, w + (v-w)*phase))
+            excitation.append(x * ((1-phase)*abs(w)*a + phase*abs(v)*b))
+        feed.append(excitation)
+        coefficients.append(targets)
+    mixed, wet = [], []
+    for row, filtered, gains in zip(source, decorrelate(feed, 0), coefficients):
+        wet.append([w*y for (_, w), y in zip(gains, filtered)])
+        mixed.append([a*x+y for (a, _), x, y in zip(gains, row, wet[-1])])
+    for row in (analyze(n, (0,), [4*v for v in levels]), mixed, wet):
+        yield resample(array('f', synthesize(row, n, 5)), index, range(5))
+
+
 def expected_pcm(index, phases, wide=False):
     planes = (resample(row, index, phases) for row in synthesized_pcm(index, len(phases), wide))
     for _ in range(4):
@@ -233,6 +264,17 @@ class WetObjects(AjocFile):
             # float32. Keep the 4e-9 floor for low-level signals.
             tolerance = max(4e-9, max(map(abs, expected)) * 2**-23)
             self.assertLess(error, tolerance, f'signal {ch}, sample {i}')
+
+    def test_time_deltas_across_quantizers(self):
+        for index in (13, 12):
+            for adaptive in (False, True):
+                with self.subTest(index=index, adaptive=adaptive):
+                    kind = 'ac4-ajoc-adaptive' if adaptive else self.kind
+                    units = quantizer_program(index, adaptive)
+                    explicit = quantizer_program(index, adaptive, absolute=True)
+                    mixed = self.run_file(b''.join(units), kind=kind)
+                    self.assertEqual(mixed, self.run_file(b''.join(explicit), kind=kind))
+                    self.check_planes(mixed[1], list(quantizer_pcm(index, adaptive)))
 
     def test_decorrelator_switches(self):
         for index in (13, 11, 8, 3):

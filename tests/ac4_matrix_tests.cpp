@@ -87,7 +87,28 @@ void matrices() {
     reject(header + "0" "1" "11", 1, fresh); // No predictor.
     (void)parse(header + "1" "1010110110110011", 1, fresh);
     reject(header + "0" "1" "11", 1, fresh); // q = 50 + 1.
-    reject("000" "1" "01" "00000" "000000" "111" "0" "1" "10000" "0" "1" "0", 1, fresh);
+    // The coarse maximum (50) predicts the fine zero, then fine
+    // index 51 returns to coarse index 50 via a signed -1 delta.
+    const std::string fine = "000" "1" "01" "00000" "000000" "111" "0" "1" "10000";
+    const auto muted = parse(fine + "0" "1" "0", 1, fresh);
+    CHECK(zero_row(muted.points.front().matrix.dry[0]));
+    const auto up = parse(fine + "0" "1" "100", 1, fresh);
+    CHECK(up.points.front().matrix.dry[0][0][0] == step);
+    reject(header + "0" "1" "0", 1, fresh); // 51 exceeds the coarse maximum.
+    const auto down = parse(header + "0" "1" "100", 1, fresh);
+    CHECK(down.points.front().matrix.dry[0][0][0] == 50 * step);
+
+    // Contract [30,31,32] to the single predictor at band index 0.
+    // Older entries for bands 1 and 2 cannot be reused after contraction.
+    const std::string three = "000" "1" "01" "00000" "000000" "110" "1" "1" "10000";
+    const auto seed = three + "1" "1111" "11" "11";
+    (void)parse(seed, 1, fresh);
+    const auto one = parse(header + "0" "1" "0", 1, fresh);
+    CHECK(std::ranges::all_of(one.points.front().matrix.dry[0][0], [](double x) { return x == 1025./1024; }));
+    reject(three + "0" "1" "000", 1, fresh);
+    (void)parse(seed, 1, fresh); // An absolute update restores all three bands.
+    const auto held = parse(three + "0" "1" "000", 1, fresh);
+    CHECK(held.points.front().matrix.dry[0][0][63] == 14 * step);
 }
 
 void wet_matrices() {

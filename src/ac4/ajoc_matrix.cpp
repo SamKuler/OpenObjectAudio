@@ -46,7 +46,9 @@ void check_disabled(const AjocState::Predictor& row, unsigned inputs, std::span<
 }
 
 // Part 2 §§5.7.3.2–3, Tables A.1–12. DF wraps within the quantizer.
-// DT uses a signed difference from the previous target on the same grid.
+// Pseudocode 16 predicts a quantized index at the same parameter-band
+// ordinal. The current codebook supplies the signed delta and the current
+// quantizer maps the result to a gain, even across a coarse/fine change.
 void decode_row(BitReader& bits, std::span<const bool> enabled, const Control& control,
                 bool frequency_only, AjocState::Predictor& previous, AjocMatrix& matrix, unsigned o) {
     const auto inputs = matrix.dry.columns;
@@ -62,11 +64,13 @@ void decode_row(BitReader& bits, std::span<const bool> enabled, const Control& c
             continue;
         }
         if (!frequency_only && field(bits)) {
-            if (previous.bands != control.bands || previous.coarse != control.coarse)
+            auto history = std::span(q).first(previous.bands);
+            if (control.bands > history.size())
                 throw "unsupported AC-4 A-JOC time delta without matching predictor"sv;
-            for (unsigned b = 0; b < control.bands; ++b) {
-                q[b] += static_cast<std::int16_t>(symbol(bits, 4 + book) - (levels - 1));
-                if (q[b] < 0 || q[b] >= levels) throw "invalid AC-4 A-JOC time delta"sv;
+            for (auto& index : history.first(control.bands)) {
+                const auto next = index + symbol(bits, 4 + book) - (levels - 1);
+                if (next < 0 || next >= levels) throw "invalid AC-4 A-JOC time delta"sv;
+                index = static_cast<std::int16_t>(next);
             }
         } else {
             q[0] = static_cast<std::int16_t>(symbol(bits, book));
