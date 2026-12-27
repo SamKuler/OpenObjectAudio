@@ -168,6 +168,7 @@ def check(tool, native):
     check_planes(samples[-4096:], (32, 64, 160, 4, 96, 128))
     if native:
         continuation(tool, raw)
+        dense_tonal_tail(tool)
         residual(tool)
         clocks(tool)
         embedded(tool)
@@ -210,6 +211,27 @@ def continuation(tool, raw):
     for invalid in (bad_sum, wrap(data, flags=8), wrap(data + chunk(14, le(1, 6) * 6)),
                     wrap(data[54:]), wrap(bytes.fromhex('950fff')), wrap(data, sample_code=13)):
         run(tool, first + invalid, reject=True)
+
+
+def dense_tonal_tail(tool):
+    # A long left tone reaches into AU 2. In the meantime the right
+    # channel adds 16 tones per slot, 16 slots per AU, for two AUs.
+    left = wrap(tonal(2, leaders=(0,)), groups=2)
+    # Table 9-17. Frequency step 11, FR, level 2 + scale, phase 0, no FL.
+    event = '01111100' '1' '000' '000' '0'
+    short = chunk(17, (event * 16 + '1') * 16)
+    right = wrap(chunk(14, le(20, 6) * 6) + short, groups=2)
+    empty = wrap(b'', groups=2)
+
+    def last(first, rest):
+        info, pcm = run(tool, first + rest * 2, preroll=2)
+        assert info['speakers'] == ['FL', 'FR'] and info['frames'] == 4096
+        return tuple(zip(*struct.iter_unpack('<ff', pcm)))
+
+    # The 513th event must leave the still audible first event intact.
+    left_tail, right_tail = last(left, right)
+    assert left_tail == last(left, empty)[0] and right_tail == last(empty, right)[1]
+    assert any(left_tail) and any(right_tail)
 
 
 def residual(tool):
