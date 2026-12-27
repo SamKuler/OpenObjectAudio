@@ -23,6 +23,11 @@ void padding(BitReader& bits) {
 // Radius and spread have unsigned absolute values. All changes are signed.
 enum Field : unsigned { azimuth, elevation, radius, gain, spread, height, depth };
 constexpr unsigned widths[]{8, 6, 4, 7, 7, 5, 4};
+constexpr unsigned priority_bits = 3;
+
+void skip_priority(BitReader& bits, unsigned width) {
+    if (!bits.skip(width)) throw "truncated MPEG-H object priority"sv;
+}
 
 int signed_code(BitReader& bits, unsigned n) {
     const int raw = static_cast<int>(read(bits, n));
@@ -120,18 +125,15 @@ void ObjectMetadata::decode_group(BitReader bits, bool independent, const Group&
             // Only the fixed flag affects later payload boundaries.
             if (group.priority) {
                 const auto priorities = shared(flags.priority_fixed) ? 1u : group.count;
-                if (!bits.skip(3 * priorities)) throw "truncated MPEG-H object priority"sv;
+                skip_priority(bits, priority_bits * priorities);
             }
             return;
         }
         if (independent || (!begin && !history_.initialized)) throw "invalid differential MPEG-H object entry"sv;
         const bool absolute = read(bits, 1);
+        const bool variable_priority = group.priority && !flags.priority_fixed;
         for (unsigned i = 0; i < group.count; ++i) {
             if (!read(bits, 1)) continue;
-            // Fraunhofer and the Ittiam writer disagree on the order
-            // and widths of absolute nonuniform spread with priority.
-            if (absolute && group.priority && !group.uniform && !flags.fixed[spread])
-                throw "unsupported MPEG-H absolute nonuniform spread with priority"sv;
             auto& q = values[i];
             const auto width = absolute ? 0 : read(bits, 3) + 2;
             for (unsigned f = 0; f < fields; ++f) {
@@ -148,10 +150,10 @@ void ObjectMetadata::decode_group(BitReader bits, bool independent, const Group&
                     q[f] += signed_code(bits, std::min(width, widths[f] + 1));
                 }
             }
-            if (group.priority && !flags.priority_fixed) {
-                if (absolute) (void)read(bits, 3);
-                else if (read(bits, 1)) (void)read(bits, std::min(width, 4u));
-            }
+            // single_dynamic_object_metadata: finish W (7) or W/H/D (7/5/4)
+            // before this object's priority and the next object's presence bit.
+            if (variable_priority && (absolute || read(bits, 1)))
+                skip_priority(bits, absolute ? priority_bits : std::min(width, priority_bits + 1));
         }
     };
 

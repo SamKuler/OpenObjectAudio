@@ -52,6 +52,10 @@ class Availability(unittest.TestCase):
             enabled = not args.disabled and library.abi >= (1, 115)
             self.assertEqual(library.can_decode_mpegh_oam_priority(), enabled)
             self.assertEqual(report['mpegh_fd_oam_priority'], enabled)
+        if hasattr(library, 'can_decode_mpegh_spread_priority'):
+            enabled = not args.disabled and library.abi >= (1, 121)
+            self.assertEqual(library.can_decode_mpegh_spread_priority(), enabled)
+            self.assertEqual(report['mpegh_fd_spread_priority'], enabled)
         if hasattr(ooa, 'MPEGH_FD_BED_22_2'):
             enabled = not args.disabled and library.abi >= (1, 111)
             self.assertEqual(library.can_decode_mpegh_bed_22_2(), enabled)
@@ -1091,10 +1095,12 @@ class MpeghHost(unittest.TestCase):
             w, h, d = second.object_updates[0].last.spread
             self.assertEqual((w, h), (178.5, 87))
             self.assertAlmostEqual(d, (2**(14/3)-1)/2)
-            ambiguous = oam.au(1, align('01' '1' + spread.POSITION + spread.ZERO + '011'), sequence='S')
-            with self.assertRaises(ooa.Error) as failed:
-                reader.push(ambiguous)
-            self.assertEqual(failed.exception.status_name, 'unsupported')
+            if library.abi >= (1, 121):
+                absolute = oam.au(1, align('01' '1' + spread.POSITION + spread.ZERO + '011'), sequence='S')
+                _, updated = reader.push(absolute)
+                target, = updated.object_updates
+                self.assertEqual(target.first, second.object_updates[0].last)
+                self.assertEqual(target.last.spread, (0, 0, 0))
         cfg = oam.config(step=N, oam=align('11011'))
         payload = align(oam.intra(oam.START) + '00000111')
         with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg) as reader:

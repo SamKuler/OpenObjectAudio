@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 120u
+#define OOA_ABI_MINOR 121u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2232,7 +2232,9 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        OOA_MPEGH_FD_EARCON = 32768u,
        /* ABI 1.115. Query OOA_CAP_MPEGH_FD_OBJECTS with this flag alone
           for OAM carrying dynamic object priorities. The decoder keeps all
-          objects and applies their signalled gains. Query only. */
+          objects and applies their signalled gains. Since ABI 1.121, query
+          OOA_CAP_MPEGH_FD_SPREAD with this flag alone for absolute
+          three-axis updates with dynamic priorities. Query only. */
        OOA_MPEGH_FD_OAM_PRIORITY = 65536u,
        /* ABI 1.117. Query OOA_CAP_MPEGH_FD_OBJECTS with this flag alone
           for consecutive object groups with independent update clocks.

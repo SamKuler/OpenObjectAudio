@@ -125,6 +125,8 @@ ooa streams inspect mpegh movie.mp4 --coded-stream 1 --metadata hex
 
 **时序。** [ISO/IEC 23003-3:2020 §6.2.4](https://www.iso.org/standard/76385.html) 要求独立帧中的扩展可独立解码。检查器保留 `independent` 和容器的 `mp4_sync`，即使续片位于下一个 `moof` 的同步样本，也按输入顺序提取。收齐字节仅表示片段边界可追踪。载荷语法、随机接入能力和[对象或声场作用的 PCM 区间](mpegh-main.md#原生读取器)须另行验证。
 
+**跨 AU 的渲染边界。** 原生解码器在[首个非完整片段](../../src/mpegh/cpe.cpp)返回 `unsupported`。30 组自写码流将一个[带优先级的三轴绝对更新](mpegh-main.md#带优先级的三轴绝对更新)分到相邻两个相依 AU。检查器重组的 543 字节与原始载荷逐字节相同。[Fraunhofer 解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L2465-L2526)在全部 30 组的两个 AU 都标记错误掩盖。将完整更新提前或推迟一个 AU，7.1.4 输出的最大绝对差介于 0.00631 和 0.01486 之间。两种时刻可区分，拆分输出仍缺少可信的生效样本。另在五个 AU 的三段拆分试验中，[Ittiam 解码器](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_process.c#L308-L344)对 OAM 和 HOA 均报字节不足。
+
 ## 分块与证据范围
 
 库内的 [`probe_mhas_packet`](../../include/ooa/mhas_probe.hpp) 复用 OOA 的 `BitReader`，借用调用方字节。每次 `packet_ready` 交付一个包，按 `consumed_bytes` 前移。其余状态消费零字节。遇到 `need_input` 时保留当前包的全部前缀，追加数据后重新提交。最终调用设置 `at_end=true`，空输入返回 `end`，残缺包返回 `error`。错误停在当前包起点。
@@ -139,4 +141,4 @@ ooa streams inspect mpegh movie.mp4 --coded-stream 1 --metadata hex
 build/ooa streams inspect mpegh build/mpegh-windows/windows.mhas
 ```
 
-[独立的 Python 验证器](mpegh-main.md#独立验证器)在本地读取频带与算术表，限独立频域长窗的单个声道对。原生声道组、[低延迟点对象](mpegh-main.md#低延迟对象元数据)及[扩散端点](mpegh-main.md#对象扩散)可经 Python 交付通用场景渲染器。`mpegh-hoa` 可还原一至三阶固定环境声场。另可选用[本地节点构建](mpegh-main.md#方向与环境混合声场)处理方向信号。各输出模式可按码流解码[预测立体声](mpegh-main.md#预测立体声)。[场景交互](mpegh-main.md#场景交互)可执行基础预设和组控制。[位置和下混条件](mpegh-main.md#对象位置和下混条件)由宿主显式启用。高阶和可变分配仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。
+[独立的 Python 验证器](mpegh-main.md#独立验证器)在本地读取频带与算术表，限独立频域长窗的单个声道对。原生声道组、[低延迟点对象](mpegh-main.md#低延迟对象元数据)及[扩散端点](mpegh-main.md#对象扩散)可经 Python 交付通用场景渲染器。`mpegh-hoa` 可还原一至三阶固定环境声场。另可选用[本地节点构建](mpegh-main.md#方向与环境混合声场)处理方向信号。各输出模式可按码流解码[预测立体声](mpegh-main.md#预测立体声)。[场景交互](mpegh-main.md#场景交互)可执行基础预设和组控制。[位置和下混条件](mpegh-main.md#对象位置和下混条件)由宿主显式启用。[可变环境分配](mpegh-main.md#可变环境分配)支持额外环境分量和空槽，四阶及以上仍待实现。可供评估的后端包括 [Fraunhofer mpeghdec](https://github.com/Fraunhofer-IIS/mpeghdec) 与 [Ittiam libmpegh](https://github.com/ittiam-systems/libmpegh)。[Fraunhofer 许可第 2、3 节](https://github.com/Fraunhofer-IIS/mpeghdec/blob/main/LICENSE.txt)和 Ittiam 的 [LICENSE](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE)、[LICENSE2](https://github.com/ittiam-systems/libmpegh/blob/main/LICENSE2) 分别列明分发与专利条件。接入前需核对实际用途对应的专利许可。

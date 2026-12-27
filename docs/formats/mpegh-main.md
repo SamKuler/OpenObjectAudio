@@ -418,7 +418,7 @@ ABI 1.71 提供 `OOA_CAP_MPEGH_FD_OBJECTS`。C 宿主单独选用 `OOA_MPEGH_FD_
 
 冷启动时第一个目标从起点保持到所在子帧末。预卷和连续解码沿用前一个目标。相邻有效目标之间的空位跨段插值，末尾空位保持最后的目标。此处采用 [Fraunhofer 的时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1671)，[Ittiam 的缺帧保持](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_decode_main.c#L1389-L1410)在内部空位可能产生不同轨迹。每段在最后一个采样点到达目标。整帧裁剪仍推进位置和合成历史。对象干声路径对 `receiverDelayCompensation` 两个取值使用同一时钟，混合组送往 [Ittiam 接收端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_init_config.c#L1486-L1493)时需设为 1。
 
-带动态优先级的低延迟 OAM 支持固定、共享和逐对象三种编码。[字段定义](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=30)与[解码次序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L184-L386)中，帧内和绝对值使用 3 位，差分最多 4 位。读取器保留固定标志用于后续帧，完整交付对象与原始增益。优先级数值不单独导出。启用优先级时，传输可变非均匀扩散的绝对更新仍返回 `unsupported`。见[宿主测试](../../tests/mpegh_host.py)。
+带动态优先级的低延迟 OAM 支持固定、共享和逐对象三种编码。[字段定义](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=30)与[解码次序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L184-L386)中，帧内和绝对值使用 3 位，差分最多 4 位。读取器保留固定标志用于后续帧，完整交付对象与原始增益。优先级数值不单独导出。携带优先级的[三轴绝对更新](#带优先级的三轴绝对更新)可单独查询。
 
 [自写码流](../../tests/fixtures/mpegh_oam.py)覆盖纯对象和混合组。[导出测试](../../tests/mpegh_oam.py)核对干声，[渲染测试](../../tests/mpegh_oam_render.py)按扬声器端点单独计算增益，核对 2、6、8、10、12 路 PCM。第三方编码器互通及商业渲染器输出仍待对照。
 
@@ -460,7 +460,23 @@ ABI 1.74 以 `OOA_CAP_MPEGH_FD_SPREAD` 单独报告扩散。C 创建标志为 `O
 
 均匀扩散只发送 W，端点中 H 和 D 为零。非均匀扩散逐对象发送 W、H、D。帧内编码中三项共享固定或公共属性标志。差分编码中三项分别选择是否改变，按有符号码更新。参考 [ISO/IEC 23008-9 §5.14](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=29)、[帧内字段](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L185-L289)与[反量化](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L685-L703)。重建码超出表内范围时返回 `unsupported`。
 
-非均匀扩散的动态绝对刷新采用 [Fraunhofer 的 7、5、4 位顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L328-L345)。所查 [Ittiam 解码端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L435-L455)读取 7、5、5 位，[编码端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_oam_enc_ld.c#L490-L516)写出 7、7、7 位。末尾零填充可能掩盖宽度差异，读取器按单一语法解码。固定非零属性涉及绝对刷新时，沿用基本模式的限制。
+### 带优先级的三轴绝对更新
+
+ABI 1.121 起，C 宿主向 `OOA_CAP_MPEGH_FD_SPREAD` 单独查询 `OOA_MPEGH_FD_OAM_PRIORITY`。Python 使用 `library.can_decode_mpegh_spread_priority()`，CLI 对应 `mpegh_fd_spread_priority`。创建读取器仍用对象和扩散两个标志。优先级字段只用于定位后续数据，读取器交付全部对象。
+
+[低延迟动态元数据](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=30)逐对象更新。绝对刷新时，先读每个对象的可变位置和增益，再按下表读取扩散和优先级，随后进入下一对象的存在位。扩散的固定标志同时控制三轴。优先级在帧内设为共享时，后续仍可逐对象更新。
+
+| 条件 | 字段顺序与位宽 |
+| --- | --- |
+| 可变非均匀扩散 | 宽 7、高 5、深 4 |
+| 可变均匀扩散 | 宽 7 |
+| 已启用且可变的动态优先级 | 优先级 3，紧随该对象的最后一个空间字段 |
+
+位宽与顺序采用 [Fraunhofer 的定义](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/include/vbap_core.h#L113-L133)和[绝对更新读取顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L320-L345)。[Ittiam 读端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L435-L455)的三轴位宽为 7、5、5，[写端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_oam_enc_ld.c#L490-L516)以 7、7、7 位发送三轴，可变优先级位于宽度之后。末尾零填充可能掩盖位宽差异。OOA 始终按表中顺序解析。绝对刷新涉及非零的固定扩散时仍返回 `unsupported`。
+
+[双对象向量](../../tests/fixtures/mpegh_spread.py)每 512 点更新一次，末次仅更新首个对象。[宿主测试](../../tests/mpegh_spread.py)分别检查固定和共享优先级，逐对象对照同目标的帧内编码。[截断测试](../../tests/mpegh_cpe_tests.cpp)在最后一个优先级少两位时拒绝整帧，重试后核对起始目标、末目标和干声重叠。
+
+另用 30 组自写 MHAS 覆盖单、双对象，三种步长及不同更新对象。原版 mpeghdec `4448b69` 分别输出立体声与 7.1.4。各组的绝对更新与逐目标帧内重发、去掉优先级、反转优先级三种对照逐样本相同，均无错误掩盖。参考实现的普通 VBAP 下，单独清零深度对输出无影响。OOA 的极坐标投影使用深度。2.0、5.1.4、7.1.4 共 4,423,680 个样值与同轨迹、无优先级的对照码流逐点相同。这些比较均在同一种渲染模型内进行。
 
 ### 按组扩散
 

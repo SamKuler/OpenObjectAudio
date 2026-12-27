@@ -25,15 +25,17 @@ EDGES = (0, 256, 768, N)
 class SpreadCli(ObjectFile):
     def test_dry_signals(self):
         cases = ((spread.single(120), True, [(x,) for x, _ in oam.reference()[:N]], ['X']),
+                 (spread.priority_pair(), False, oam.reference(), ['X', 'Y']),
                  (spread.pair(), False, oam.reference(True), ['L', 'R', 'X', 'Y']))
         for vector, uniform, expected, signals in cases:
-            with self.subTest(uniform=uniform):
+            with self.subTest(uniform=uniform, signals=signals):
                 data = mhas(*vector)
                 report, pcm = self.decode(data, profile=PROFILE)
                 self.assertIs(report['uniform_spread'], uniform)
                 self.assertEqual(report['profile'], 'mpegh_oam_fd')
                 self.assertEqual((report['channels'], report['frames']), (len(signals), len(expected)))
-                self.assertEqual((report['bed_channels'], report['object_count']), (0, 1) if uniform else (2, 2))
+                bed = signals.index('X')
+                self.assertEqual((report['bed_channels'], report['object_count']), (bed, len(signals)-bed))
                 compare('spread', pcm, expected, speakers=signals)
                 self.decode(data, reject=True)
 
@@ -156,6 +158,27 @@ class SpreadHost(unittest.TestCase):
         self.assertAlmostEqual(x.last.gain, 10**(-2/20))
         self.assertEqual((x.last.spread, y.last.spread), (PARTIAL, PARTIAL))
         self.assertEqual((z.first.spread, z.last.spread), ((0., 60., 1.5),) * 2)
+
+    def test_absolute_spread_with_priority(self):
+        if not hasattr(library, 'can_decode_mpegh_spread_priority') or not library.can_decode_mpegh_spread_priority():
+            self.skipTest('absolute three-axis spread with priority requires ABI 1.121')
+        # Encode the same positions and extents entirely as intra targets,
+        # without priority. The last update on Y is implicit in both priority streams.
+        partial = '0010001' '00011' '0001'
+        medium = '0101000' '10100' '0110'
+        header = '1' + spread.PAIR + '00'
+        expected = decode(oam.config(oam=align('10' '000111' '000')),
+                          oam.au(0, align('1' + spread.FIRST + '1' + spread.SWAP)),
+                          oam.au(1, align(header + partial + medium + header + spread.ZERO + medium)))
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                cfg, first, second = spread.priority_pair(fixed=fixed)
+                actual = decode(cfg, first, second)
+                self.assertEqual([b.pcm for b in actual], [b.pcm for b in expected])
+                self.assertEqual([b.object_updates for b in actual], [b.object_updates for b in expected])
+                updates = actual[1].object_updates
+                self.assertEqual([u.end_sample for u in updates], [512, 512, N, N])
+                self.assertEqual([u.last.spread for u in updates], [PARTIAL, MEDIUM, ZERO, MEDIUM])
 
     def test_mixed_modes_follow_dry_signals(self):
         # A 1.5-degree width code can be wider than the nonuniform height

@@ -389,6 +389,40 @@ void repeated_object_targets() {
     CHECK(!decoder.decode(payload(absent), pcm, false, &objects).empty());
 }
 
+void priority_spread_retry() {
+    // fixtures/mpegh_spread.py priority_pair(). The damaged AU repeats
+    // its first 93-bit slot twice but carries only 184 bits, cutting
+    // through the last priority. Both audio elements are intact.
+    constexpr std::uint8_t config[]{0x87, 0x40};
+    constexpr std::uint8_t first[]{
+        0xc2, 0x7a, 0x28, 0x80, 0xb2, 0x80, 0x00, 0x00, 0xf1, 0xef, 0x0e, 0xd1, 0x44, 0x05,
+        0x94, 0x07, 0x8f, 0x78, 0x00, 0x03, 0x45, 0xa0, 0x10, 0x0e, 0xb8, 0xb4, 0x02, 0x01,
+        0xb7, 0xf8};
+    constexpr std::uint8_t short_oam[]{
+        0x42, 0xf6, 0x28, 0x03, 0x20, 0x22, 0x31, 0x51, 0x40, 0x19, 0x02, 0x8a, 0x37, 0xb1,
+        0x40, 0x19, 0x01, 0x11, 0x8a, 0x8a, 0x00, 0xc8, 0x14, 0x51, 0xa5, 0xc0, 0x10, 0x05,
+        0xe1, 0x70, 0x04, 0x01, 0xb6};
+    constexpr std::uint8_t second[]{
+        0x42, 0x56, 0x28, 0x03, 0x20, 0x22, 0x31, 0x51, 0x40, 0x19, 0x02, 0x8a, 0x37, 0xb1,
+        0x40, 0x19, 0x00, 0x00, 0x01, 0x05, 0xc0, 0x10, 0x05, 0xe1, 0x70, 0x04, 0x01, 0xb6};
+    ooa::mpegh::ObjectMetadata objects(0, true);
+    CHECK(objects.add_group(config, {0, 2}, 2).empty());
+    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, false}});
+    Pcm pcm;
+    CHECK(decoder.decode(payload(first), pcm, true, &objects).empty());
+    const auto saved = pcm;
+    CHECK(decoder.decode(payload(short_oam), pcm, false, &objects) == "truncated MPEG-H object priority");
+    CHECK(pcm == saved);
+    CHECK(decoder.decode(payload(second), pcm, false, &objects).empty());
+    const auto ramps = objects.ramps();
+    CHECK(ramps.size() == 4 && ramps[0].end == 512 && ramps[2].begin == 512);
+    CHECK(ramps[0].first.spread.depth == 15.5 && ramps[1].first.spread.depth == 0);
+    CHECK(ramps[0].last.spread.width == 25.5 && ramps[1].last.spread.height == 60);
+    CHECK(ramps[2].last.spread.width == 0 && ramps[3].last.spread.depth == 1.5);
+    compare(pcm, 0, wave({{7, -1, 184}}), wave({{6, 1, 180}}));
+    compare(pcm, 1, wave({{6, 1, 184}}), wave({{7, -2, 180}}));
+}
+
 void object_group_retry() {
     // Two one-signal groups with their own 1024-sample OAM. A +1
     // azimuth delta on signal 0 precedes a truncated signal-1 payload.
@@ -565,6 +599,7 @@ int main() {
     separate_history();
     late_element_failure();
     repeated_object_targets();
+    priority_spread_retry();
     object_group_retry();
     metadata_prefix_retry();
     arithmetic_bounds();

@@ -1778,6 +1778,9 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 117
     query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_GROUPS, 117);
 #endif
+#if OOA_ABI_MINOR >= 121
+    query_only(enabled, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_OAM_PRIORITY, 121);
+#endif
 #if OOA_ABI_MINOR >= 120
     bed_equalizer(enabled);
 #endif

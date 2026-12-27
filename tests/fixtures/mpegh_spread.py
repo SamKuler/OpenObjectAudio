@@ -39,3 +39,17 @@ def pair():
     first = oam.au(0, align('1' + FIRST + '01' + SWAP + '0'), True)
     second = oam.au(1, align('1' + DELTA + '01' + ABSOLUTE + '0'), True)
     return config, first, second
+
+
+def priority_pair(*, fixed=False):
+    """Two SCEs, 512-sample OAM, variable W/H/D and optional priority changes."""
+    config = oam.config(oam=align('10' '000111' '010'))
+    # The last intra target fixes or shares priority before the two absolute updates.
+    mode = '1' if fixed else '01'
+    first = align('1' + FIRST + '00' '001' '110' + '1' + SWAP + mode + '101')
+    # Each W/H/D tuple precedes that object's priority. Y skips the second update.
+    x = POSITION + '0010001' '00011' '0001' + ('' if fixed else '010')
+    y = POSITION + '0101000' '10100' '0110' + ('' if fixed else '111')
+    z = POSITION + ZERO + ('' if fixed else '001')
+    second = align('1011' + x + '1' + y + '1011' + z + '0')
+    return config, oam.au(0, first), oam.au(1, second)

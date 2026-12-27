@@ -662,6 +662,11 @@ class Library:
         return self.abi >= (1, 117) and bool(self._capability(
             FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_GROUPS).supported)
 
+    def can_decode_mpegh_spread_priority(self) -> bool:
+        """Whether three-axis absolute OAM updates can carry dynamic priorities."""
+        return self.abi >= (1, 121) and bool(self._capability(
+            FEATURES.index("mpegh_fd_spread"), required_flags=MPEGH_FD_OAM_PRIORITY).supported)
+
     def can_decode_mpegh_group_spread(self) -> bool:
         """Whether OAM groups can mix uniform and three-axis spread in one scene."""
         return self.abi >= (1, 118) and bool(self._capability(
@@ -1204,6 +1209,7 @@ class Library:
                 "mpegh_fd_oam_priority": self.can_decode_mpegh_oam_priority(),
                 "mpegh_fd_oam_groups": self.can_decode_mpegh_oam_groups(),
                 "mpegh_fd_group_spread": self.can_decode_mpegh_group_spread(),
+                "mpegh_fd_spread_priority": self.can_decode_mpegh_spread_priority(),
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
