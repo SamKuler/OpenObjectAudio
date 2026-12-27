@@ -36,7 +36,8 @@ class CoreAudioDelivery {
     PacketView packet_{};
     std::uint32_t format_id_{}, hal_frames_per_queue_frame_{}, cursor_{}, filled_{};
     std::atomic<bool> at_end_{};
-    double first_sample_{}, next_sample_{};
+    double first_sample_{};
+    std::uint64_t scheduled_{}; // All HAL frames, including any silent tail.
     using Origin = std::pair<double, double>;
     Origin latest_origin_{}, last_origin_{};
     std::uint64_t last_start_{};
@@ -46,13 +47,16 @@ class CoreAudioDelivery {
     std::atomic<unsigned> active_{};
     std::atomic_flag closing_{}, clock_lost_{};
 
-    static Origin origin(double time, std::uint64_t frame) noexcept {
-        // FastTwoSum keeps the low part of time - frame. A clock starting
-        // before zero can otherwise lose a tiny delay just after crossing it.
-        double offset = -static_cast<double>(frame);
+    // FastTwoSum keeps the low part when the clock crosses zero or
+    // a sample time rounds onto a half-frame boundary.
+    static Origin exact_sum(double time, double offset) noexcept {
         if (std::abs(time) < std::abs(offset)) std::swap(time, offset);
         const double value = time + offset;
         return {value, offset - (value - time)};
+    }
+
+    static Origin origin(double time, std::uint64_t frame) noexcept {
+        return exact_sum(time, -static_cast<double>(frame));
     }
 
     static std::uint64_t elapsed(Origin start, double now) noexcept {
@@ -95,16 +99,19 @@ protected:
         const auto start = submitted_.load();
         // inNow includes wakeup jitter. Require forward progress even during
         // drain, but apply the frame cadence only to inOutputTime.
-        if (!std::isfinite(now) || !std::isfinite(output) || now > output ||
-            (start && (now <= clock_.wakeup_sample || std::abs(output - next_sample_) >= 0.5)))
+        if (!std::isfinite(now) || !std::isfinite(output) || now > output)
             return interrupt(State::discontinuity);
-        clock_.wakeup_sample = now;
+        const auto output_origin = origin(output, scheduled_);
         if (!start) {
-            first_sample_ = next_sample_ = output;
+            first_sample_ = output;
         } else {
+            if (now <= clock_.wakeup_sample || output_origin <= exact_sum(first_sample_, -0.5) ||
+                output_origin >= exact_sum(first_sample_, 0.5))
+                return interrupt(State::discontinuity);
             advance_clock(now, start);
         }
-        next_sample_ += bytes / stride;
+        clock_.wakeup_sample = now;
+        scheduled_ += bytes / stride;
         // HAL can keep cycling after an underrun. Track the scheduled
         // prefix, but leave any newly published periods in the queue.
         if (state_.load() != State::running) return;
@@ -144,7 +151,7 @@ protected:
         // A sub-frame deviation passes the cadence check above, and EOF
         // may arrive in a later callback containing only HAL silence.
         if (copied) {
-            last_origin_ = origin(output, start);
+            last_origin_ = output_origin;
             latest_origin_ = start ? std::max(latest_origin_, last_origin_) : last_origin_;
             last_start_ = start;
             submitted_.store(start + copied / stride);

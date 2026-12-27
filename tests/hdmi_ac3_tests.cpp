@@ -261,6 +261,33 @@ void wakeup_clock() {
     }
 }
 
+void mat_half_frame() {
+    // Schedule the last two-word frame separately. Adding 15,359 to
+    // any of these three initial sample times rounds to 16,383.5.
+    for (const int edge : {-1, 1}) {
+        for (const int side : {-1, 0, 1}) {
+            Source mat(OOA_TRANSPORT_TRUEHD_MAT);
+            mat.push(hdmi_fixture::major_sync());
+            mat.finish();
+            CoreAudioDelivery out;
+            CHECK(out.prime(mat.queue, fourcc("mtct")));
+            const double first = 1024.5 + side * 0x1p-42;
+            const double last = 16383.5 + edge * 0.5;
+            Bytes bytes(15360 * 4, 0xaa);
+            out.render(bytes.data(), 15359 * 4, 900, first);
+            out.render(bytes.data() + 15359 * 4, 4, 16382, last);
+            if (side == edge) { // Just inside the half-frame limit.
+                CHECK(out.status().submitted_frames == 15360 && bytes == mat.wire);
+                const auto clock = out.stop(last + 1);
+                CHECK(out.status().state == State::drained && clock && clock->elapsed_frames == 15360);
+            } else {
+                CHECK(out.status().state == State::discontinuity && out.status().submitted_frames == 15359);
+                CHECK(std::all_of(bytes.end() - 4, bytes.end(), [](auto b) { return b == 0xaa; }));
+            }
+        }
+    }
+}
+
 void period_clock() {
     // Measuring back from the end of the write would round the instant
     // just before the second AU up to its boundary.
@@ -412,6 +439,7 @@ int main() try {
     ac3_callbacks({4103, 2088});
     enhanced_callbacks();
     interruptions();
+    mat_half_frame();
     period_clock();
     starvation();
     wakeup_clock();

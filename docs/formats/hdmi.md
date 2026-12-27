@@ -85,6 +85,8 @@ Windows 宿主可通过 [Microsoft Spatial Sound](https://learn.microsoft.com/en
 
 用户选择空间音频格式，系统负责编码和输出。对象流的 [`GetService`](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudioclient/nf-spatialaudioclient-ispatialaudioobjectrenderstreambase-getservice) 提供时钟与音量接口，读取原始 MAT 载荷和确认实际版本仍需独立途径。经电视回传到音响时，[Dolby 的端点测试指南](https://professionalsupport.dolby.com/s/article/Endpoint-Device-Testing-for-Streaming-Services)要求电视支持转码或经 eARC 直通 MAT。
 
+[Android 的 `ENCODING_DOLBY_MAT`](https://developer.android.com/reference/android/media/AudioFormat#ENCODING_DOLBY_MAT) 将 TrueHD、声道 PCM 和带元数据的对象 PCM 归入同一传输类型。[Apple TV 4K 的连续音频连接](https://support.apple.com/zh-cn/guide/tv/atvba773c3c9/tvos)可在立体声、多声道和全景声节目之间保持 MAT 连接，部分旧接收器在播放立体声时也会显示全景声。验收时应分别记录传输类型、节目内容和接收端解码结果。
+
 [Dolby 的许可流程](https://professional.dolby.com/licensing)将技术资料、实现和测试工具列为签约后的交付项。上述公开资料覆盖信号流程、传输和端点接口。OOA 仍缺少可核对的 MAT 2.0 对象载荷规范，也尚未找到有明确再分发许可的对象编码器。
 
 ### MAT 2.1 的独立观测
@@ -189,7 +191,9 @@ target_link_libraries(player PRIVATE OOA::coreaudio_ac3)
 
 `submitted_frames` 从零开始，排除预取余量。首帧交付后，`first_output_sample` 记录首个 `inOutputTime.mSampleTime`。载波时长为 `submitted_frames / carrier_rate_hz` 秒。排空时刻取最后一次写入载波的回调所报 `inOutputTime.mSampleTime` 加上该次写入的有效帧数。末块的静音余区和后续空回调都保留这个时刻。当最后一批数据恰好填满回调缓冲且预取余量耗尽时，回调用 `peek_output` 检查队尾。确认队尾后，回调的 `inNow.mSampleTime` 或控制线程取得的设备样本时间到达末帧终点即可报告 `drained`。此时钟描述 HAL 调度，外部功放的解码及可听延迟另测。
 
-Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotypes/audiotimestamp/msampletime) 定义为绝对样本帧时间。[回调的 `inNow`](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 包含唤醒调度延迟，`inOutputTime` 给出本缓冲首帧交给硬件的时刻。适配器要求两个样本时间均有效，`inNow` 逐次前进且不晚于 `inOutputTime`，相邻唤醒间隔允许抖动。输出时刻按累计设备帧数核对。小于半帧的偏差可通过连续性检查，排空仍按末块的实际时刻判断。等待排空期间同样检查两个时钟。
+Apple 将 [`mSampleTime`](https://developer.apple.com/documentation/coreaudiotypes/audiotimestamp/msampletime) 定义为绝对样本帧时间。[回调的 `inNow`](https://developer.apple.com/documentation/coreaudio/audiodeviceioblock) 包含唤醒调度延迟，`inOutputTime` 给出本缓冲首帧交给硬件的时刻。适配器要求两个样本时间均有效，`inNow` 逐次前进且不晚于 `inOutputTime`，相邻唤醒间隔允许抖动。等待排空期间同样检查两个时钟。
+
+设首个输出时刻为 $t_0$，当前输出时刻为 $t$，此前各次回调的缓冲区共调度了 $N$ 个 HAL 帧，含末块的静音余区。连续性要求 $t_0-0.5 < t-N < t_0+0.5$。适配器以整数累计 $N$，比较时保留浮点加减的舍入余量。排空仍按最后一次有效写入的实际时刻判断。
 
 等待已提交的末帧排空时，`status()` 通过 [`AudioDeviceGetCurrentTime`](https://developer.apple.com/documentation/coreaudio/audiodevicegetcurrenttime%28_%3A_%3A%29) 查询当前设备样本时间。主动停止时，适配器先停止接纳新回调。控制线程等待已接纳的回调完成缓冲格式、时间戳有效性和调度时刻检查，以及交付或中断处理。关闭入口后到达的回调直接退出。随后在原设备仍运行时查询一次，再调用 `AudioDeviceStop`。若生产端在最后一次回调之后才发布队尾，首次停机在独占消费端后复核 `END` 和预取余量。仅队列暂时为空时仍按主动停止处理。
 
@@ -237,6 +241,8 @@ HAL 回调和通知同时停顿时，[工作线程示例](../../examples/coreaud
 ### 离线验证
 
 [回调测试](../../tests/hdmi_ac3_tests.cpp)使用实际传输队列，逐字节核对四个 AC-3、两个 E-AC-3 和三个 MAT 1.0 周期，验证首帧、余量、排空、欠载、时钟跳变和中断。MAT 向量含跨分隔标记与周期边界的 AU，变长请求可停在一个八通道帧内部。另在 512 帧和 257 帧回调中模拟路由丢失与输出时刻跳过一帧，宿主按最后一次正常回调的当前样本时间续播。回调会预取超过 `submitted_frames` 的队列数据，恢复位置不依据队列读指针。续播结果与不中断交付的拼接逐字节相同。
+
+单周期 MAT 测试先交付 15,359 帧，再单独请求最后一帧。首时刻为 $1024.5$ 或两侧相邻的浮点数，末帧时刻取 16,383 或 16,384。提前或延后 $0.5-2^{-42}$ 帧时，全部 61,440 字节与载波一致，末帧结束时可排空。偏差达到或超过半帧时，提交量保持在 15,359 帧。
 
 [macOS 生命周期测试](../../tests/hdmi_coreaudio_tests.cpp)提供模拟 HAL，按表中六个 ID 逐一核对回调输出和排空时刻，覆盖末块恰好填满和仅写入有效前缀、末块时刻提前或延后四分之一帧，并验证格式错配、注册失败后的回收、拔线、输出流替换、ID 复用、旧回调失效与重新启动。服务重置覆盖注册期间、运行期间与清理重试期间，含延迟通知后仍需注销的 I/O 回调、设备、流和系统监听。注册期间收到路由变化后，适配器停止添加后续监听。格式复核期间收到变化时，适配器在创建 I/O 回调前退出。两种情况下均核对已注册资源的回收和重启后的首块字节。该测试只链接传输库和系统运行库。掉线恢复用例在第 1、6、11 个 512 帧回调后拔出设备，`stop_with_clock()` 完成清理，宿主按拔线前 HAL 已确认的完整帧数取所在 AU 重新预装，在重新接入、沿用原 ID 的设备上启动。拔线前收到的、该 AU 之前的字节，加上新一轮的全部字节，与不中断的交付逐字节相同。续播索引来自停止时的快照。另在六种格式的首个 IEC 周期结束前后偏移四分之一帧，核对已过帧数和清理重试。
 
