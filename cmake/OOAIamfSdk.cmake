@@ -28,10 +28,6 @@ set_target_properties(ooa_iamf_shared PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
-if(OOA_ENABLE_SANITIZERS)
-    target_compile_options(ooa_iamf_shared PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(ooa_iamf_shared PRIVATE -fsanitize=address,undefined)
-endif()
 # Only the ooa namespace leaves the library; static backends stay local.
 if(APPLE)
     set(ooa_iamf_exports "${CMAKE_CURRENT_LIST_DIR}/ooa-iamf.exports")

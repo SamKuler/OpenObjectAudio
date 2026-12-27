@@ -52,11 +52,6 @@ set_target_properties(ooa_bw64_source PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON
 )
 
-if(OOA_ENABLE_SANITIZERS)
-    target_compile_options(ooa_bw64_source PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(ooa_bw64_source PUBLIC -fsanitize=address,undefined)
-endif()
-
 if(BUILD_TESTING)
     add_executable(ooa_bw64_source_tests "${ooa_bw64_root}/tests/bw64_source_tests.cpp")
     target_link_libraries(ooa_bw64_source_tests PRIVATE ooa_bw64_source)

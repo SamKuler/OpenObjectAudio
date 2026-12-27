@@ -49,6 +49,16 @@ if(APPLE)
     add_link_options("$<$<CONFIG:Release>:LINKER:-S>")
 endif()
 
+if(OOA_ENABLE_SANITIZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
+        message(FATAL_ERROR "OOA_ENABLE_SANITIZERS requires Clang or GCC")
+    endif()
+    # Standalone tools and callers of the shared ABI do not inherit the
+    # private core's usage requirements. Instrument the whole build directory.
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 add_library(ooa STATIC
     src/bit_reader.cpp
     src/mix_resampler.cpp
@@ -78,15 +88,6 @@ target_include_directories(ooa PUBLIC
 if(OOA_EXPERIMENTAL_TRUEHD_FIR_STATE)
     target_compile_definitions(ooa PRIVATE OOA_EXPERIMENTAL_TRUEHD_FIR_STATE)
 endif()
-
-if(OOA_ENABLE_SANITIZERS)
-    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
-        message(FATAL_ERROR "OOA_ENABLE_SANITIZERS requires Clang or GCC")
-    endif()
-    target_compile_options(ooa PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(ooa PUBLIC -fsanitize=address,undefined)
-endif()
-
 
 # Build-tree tools, independent of the optional file playback backends.
 # Compile each command once. Build-tree drivers keep existing tools and

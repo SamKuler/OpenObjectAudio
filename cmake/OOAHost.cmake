@@ -960,26 +960,6 @@ if(BUILD_TESTING AND TARGET ooa_streams AND TARGET ooa_dts_host_fixture)
         "${PROJECT_SOURCE_DIR}/tests/dts_exss_inheritance.py" ${ooa_inheritance_args})
 endif()
 
-if(OOA_ENABLE_SANITIZERS)
-    foreach(ooa_consumer IN ITEMS
-            ooa_ac4_host ooa_mpegh_host ooa_truehd_seek ooa_truehd_seek_host ooa_truehd_feed_host ooa_truehd_c_api_tests ooa_c_api_tests ooa_c_api_abi_1_1_tests ooa_c_api_abi_1_2_tests ooa_c_api_abi_1_3_tests
-            ooa_c_api_abi_1_4_tests ooa_c_api_abi_1_5_tests ooa_c_api_abi_1_6_tests ooa_c_api_abi_1_7_tests ooa_c_api_abi_1_8_tests ooa_abi_1_5_stream_tests
-            ooa_dts_abi_compat ooa_dts_host_tests ooa_dts_native_host_tests ooa_dts_ace_host_tests ooa_dts_express_host_tests
-            ooa_dts_uhd_host_tests ooa_dts_uhd_seek_host
-            ooa_dts_hra_seek_tests ooa_dts_xll_buffer_host_tests ooa_dts_standalone_xll_host_tests ooa_dts_native_auto_tests
-            ooa_frame_threads_tests ooa_oamd_plan_c_api_tests
-            ooa_adm_serial_host_tests ooa_adm_transports_host ooa_adm_multi_host
-            ooa_adm_c_api_tests ooa_adm_c_api_allocation_tests ooa_c_adm_player ooa_scene_c_api_tests
-            ooa_c_api_allocation_tests ooa_c_api_metadata_tests ooa_iamf_c_api_tests
-            ooa_iamf_host_c_api_tests ooa_iamf_native_aac
-            ooa_stream_lifetime_tests ooa_joc_soak_tests ooa_adm_lifetime_tests ooa_iamf_lifetime_tests ooa_io_host_tests ooa_io_render_host ooa_cli ooa_cli_fixture)
-        if(TARGET ${ooa_consumer})
-            target_compile_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-            target_link_options(${ooa_consumer} PRIVATE -fsanitize=address,undefined)
-        endif()
-    endforeach()
-endif()
-
 install(FILES include/ooa/ooa.h include/ooa/truehd_seek.hpp include/ooa/dts_seek.hpp
     include/ooa/dts_uhd_seek.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/ooa")
 install(DIRECTORY python/ooa DESTINATION "${CMAKE_INSTALL_DATADIR}/OpenObjectAudio/python"

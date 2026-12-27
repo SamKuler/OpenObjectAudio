@@ -25,12 +25,6 @@ else()
     set(ooa_opus_reference_lib_suffix .a)
 endif()
 add_library(ooa_opus_reference INTERFACE)
-if(OOA_ENABLE_SANITIZERS)
-    # The standalone reference tests link instrumented codec archives
-    # directly, outside the core's transitive sanitizer options.
-    target_compile_options(ooa_opus_reference INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(ooa_opus_reference INTERFACE -fsanitize=address,undefined)
-endif()
 target_include_directories(ooa_opus_reference INTERFACE "${OOA_OPUS_REFERENCE_PREFIX}/include")
 foreach(ooa_unit IN ITEMS avcodec swresample avutil)
     target_link_libraries(ooa_opus_reference INTERFACE

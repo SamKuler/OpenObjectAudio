@@ -34,10 +34,6 @@ target_link_libraries(ooa_adm_document PRIVATE
     "${OOA_ADM_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}expat${CMAKE_STATIC_LIBRARY_SUFFIX}"
     ${CMAKE_DL_LIBS})
 target_compile_definitions(ooa_adm_document PRIVATE XML_STATIC)
-if(OOA_ENABLE_SANITIZERS)
-    target_compile_options(ooa_adm_document PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(ooa_adm_document PUBLIC -fsanitize=address,undefined)
-endif()
 if(BUILD_TESTING)
     add_executable(ooa_adm_xml_tests tests/adm_xml_tests.cpp)
     target_link_libraries(ooa_adm_xml_tests PRIVATE ooa_adm_document Threads::Threads)
