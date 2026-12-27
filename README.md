@@ -4,7 +4,7 @@ Open-source object audio decoding, scene representation and spatial rendering.
 
 OpenObjectAudio（`libooa`）把音频码流解码为带时间戳的场景帧。应用可以读取每路 PCM、声道或对象身份、位置和增益，也可以把场景渲染到扬声器或耳机。
 
-**0.3.0 开发预览 · C++20 · 核心 C ABI 1.119 · 文件 C ABI 1.5 · 传输 C ABI 1.9**
+**0.3.0 开发预览 · C++20 · 核心 C ABI 1.120 · 文件 C ABI 1.5 · 传输 C ABI 1.9**
 
 [支持矩阵](docs/SUPPORT.md) · [SDK 构建](docs/SDK_BUILD.md) · [C 接口](docs/HOST_API.md) · [Python](docs/PYTHON.md) · [示例](examples/README.md)
 
@@ -99,7 +99,7 @@ ooa truehd render --layout-file examples/layouts/22.2.json movie.mkv room-222.f3
 | [DTS-UHD XLL](docs/formats/dts-uhd-objects.md) | 声道床、点对象、Ambisonics、交互控制及随机访问。[PSR](docs/formats/dts-uhd-objects.md#近场与扩散) 支持 5.1、7.1、5.1.4 和 7.1.4 |
 | [DTS-UHD ACE](docs/formats/dts-uhd.md) | `--with-dts-ace` 启用实验性声道混合解码，支持独立 LFE 流。多对立体声可用[同步参考片段校准声道顺序](docs/formats/dts-uhd.md#用参考波形校准声道顺序) |
 | [AC-4](docs/formats/ac4.md) | `--with-ac4-asf` 支持声道、[多子流的声床、ISF 与动态对象](docs/formats/ac4.md#多子流直接对象)、[单路 LFE](docs/formats/ac4.md#直接对象的独立-lfe) 和[同床双低频](docs/formats/ac4.md#直接声床中的双低频)。CLI 支持[混合主节目与解说](docs/formats/ac4.md#主节目与解说混合)，C 和 Python 通过 `libooa_io`（文件 ABI 1.2 起）调用。`--with-ac4-ajoc` 增加 [A-JOC 重构](docs/formats/ac4-ajoc.md)，可分别绑定下混与上混的[声床、ISF 和动态对象](docs/formats/ac4-ajoc.md#信号身份)。直接对象与 Full A-JOC 可读取[分布床](docs/formats/ac4-oamd.md#分布床)，按需启用[最多 30 路全频信号](docs/formats/ac4-oamd.md#全频信号上限) |
-| [MPEG-H](docs/formats/mpegh-main.md) | 48 kHz LC 频域解码、[灵活声床](docs/formats/mpegh-main.md#灵活声床)、[22.2 预设与显式声道顺序](docs/formats/mpegh-main.md#声道组和扬声器顺序)、[被动下混](docs/formats/mpegh-main.md#声床下混矩阵)及[恒定频响输入均衡](docs/formats/mpegh-main.md#输入均衡器)、[多组动态对象](docs/formats/mpegh-main.md#多对象组)和 HOA。[提示音](docs/formats/mpegh-earcon.md)可单独导出、按节目和电影时间轴对齐或混入声床。检查器可跨帧提取 [OAM 和 HOA 原始载荷](docs/formats/mpegh.md#oam-与-hoa-原始载荷)。相依长窗的[频域预测](docs/formats/mpegh-main.md#频域预测)需本地系数表，[空间预测](docs/formats/mpegh-main.md#全带空间预测)需方向表 |
+| [MPEG-H](docs/formats/mpegh-main.md) | 48 kHz LC 频域解码、[灵活声床](docs/formats/mpegh-main.md#灵活声床)、[22.2 预设与显式声道顺序](docs/formats/mpegh-main.md#声道组和扬声器顺序)、[被动下混](docs/formats/mpegh-main.md#声床下混矩阵)及[58 带输入均衡](docs/formats/mpegh-main.md#输入均衡器)、[多组动态对象](docs/formats/mpegh-main.md#多对象组)和 HOA。[提示音](docs/formats/mpegh-earcon.md)可单独导出、按节目和电影时间轴对齐或混入声床。检查器可跨帧提取 [OAM 和 HOA 原始载荷](docs/formats/mpegh.md#oam-与-hoa-原始载荷)。相依长窗的[频域预测](docs/formats/mpegh-main.md#频域预测)需本地系数表，[空间预测](docs/formats/mpegh-main.md#全带空间预测)需方向表 |
 | [ADM / BW64 / S-ADM](docs/formats/adm-bw64.md) | 节目选择、对象与扬声器绑定、[增益、静音和位置交互](docs/formats/adm-bw64.md#对象交互)、矩阵、HOA 分量增益、分段和逐帧更新。C++ SDK 支持 [S-ADM 分片重排与多点时钟校准](docs/formats/adm-bw64.md#离线接收) |
 | [IAMF / OAR](docs/formats/iamf-oar.md) | 从原始流或 MP4 选择混音呈现，输出元素 PCM、[15 种扬声器布局](docs/formats/iamf-oar.md#oar-渲染器)或双耳 PCM。支持[帧间切换扬声器布局](docs/formats/iamf-oar.md#扬声器目标切换)。文件渲染可[跨样本项切换输入布局和帧长](docs/formats/iamf-oar.md#样本项切换)。支持[单层扩展码 0–19](docs/formats/iamf-oar.md#扩展扬声器布局) |
 

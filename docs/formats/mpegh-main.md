@@ -306,20 +306,36 @@ ABI 1.113 起，`OOA_CAP_MPEGH_FD_BED` 的 `OOA_MPEGH_FD_BED_22_2_INDEXED` 子�
 配置扩展 1（`downmixConfig()`）按 CICP 目标布局携带矩阵。`mpegh-fd --downmix-layout` 选择码流中对应的 `downmixId`，输出按目标扬声器顺序交错的 PCM。省略选项时，读取器检查扩展结构，保留源声床。以下命令分别选择立体声和 5.1，输入须带对应目标。
 
 ```sh
-ooa streams decode mpegh-fd bed.mhas stereo.f32le --downmix-layout 2
+ooa streams decode mpegh-fd bed.mhas stereo.f32le --downmix-layout 2 --downmix-eq
 ooa streams decode mpegh-fd bed.mp4 surround.f32le --coded-stream 1 --downmix-layout 6 --timeline movie
 ```
 
 - 输入为[单个声道组](#声道组和扬声器顺序)，可用预设、显式列表或灵活布局。LC Level 4 的 CICP 13（22.2）及其完整显式索引排列可用作矩阵输入。紧凑模板要求声道组声明对应的 CICP 预设。目标支持 CICP 1–7、9–12、14、16–19，目标声道数须少于源声道数，均计入 LFE。输入与输出分别按各自的扬声器表展开。例如 CICP 19 到 12 的输入 Lb、Rb 在第 5、6 路，输出 Lb、Rb 在第 7、8 路。
-- 执行被动矩阵，要求 `downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`。可选的[输入均衡器](#输入均衡器)须具有平坦响应。类型 1 缺少被动标志，Fraunhofer 解码器会启用主动下混，OOA 返回不支持。
-- 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{(d_{ij}+s_i)/20}$。$d_{ij}$ 为矩阵增益，$s_i$ 为输入均衡器的整体增益，两者均以 dB 为单位。未分配均衡器时 $s_i=0$。矩阵本身增加 0 点延迟。
+- 执行被动矩阵，要求 `downmixConfigType=2`、`passiveDownmixFlag=1`、`immersiveDownmixFlag=0`。默认处理[输入均衡器](#输入均衡器)的平坦响应。指定 `--downmix-eq` 时也可处理频率相关的峰段。类型 1 缺少被动标志，Fraunhofer 解码器会启用主动下混，OOA 返回不支持。
+- 矩阵每行对应一路源 PCM，每列对应一路目标 PCM。以均衡后的输入为 $x_i$，输出为 $y_j[n]=\sum_i x_i[n] g_{ij}$，静音项的 $g_{ij}=0$，其余取 $10^{(d_{ij}+s_i)/20}$。$d_{ij}$ 为矩阵增益，$s_i$ 为输入均衡器的整体增益，两者均以 dB 为单位。未分配均衡器时 $s_i=0$。整体增益仅在矩阵中计入。
 - [紧凑矩阵](../../src/mpegh/downmix.cpp)先把同一仰角、方位互为镜像的左右扬声器组成一项，正中和未配对的扬声器各占一项。镜像对以左侧为首，增益展开后恢复 PCM 槽序。`mixLFEOnlyToLFE=1` 时省略 LFE 与全频之间的路径，LFE 到 LFE 的存在位单独读取。
 
 ### 输入均衡器
 
 `equalizerPresent=1` 时，读取 [EqualizerConfig()](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=43) 中的峰值滤波器、整体增益和逐输入槽的选择。左右声道即使共用紧凑矩阵的一项，也能分别指定均衡器。多个输入可复用同一定义。按[编码端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_dmx_matrix_enc.c#L521-L559)和[解码端](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L198-L285)的字段顺序，整体增益只施加一次。峰段精度级 $p=0,1,2,3$ 分别对应 1、0.5、0.25、0.1 dB。整体增益取 $p'=\min(p+1,3)$，码宽为 $b=4+\mathrm{eqExtendedRange}+p'$，码值 $k$ 表示 $(k-2^{b-1})$ 个步长。
 
-按照 [libmpegh 的峰值响应](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L454-L480)，在中心频率和 Q 相同的条件下，两个等幅反号的分贝增益在每个频率上的幅度响应互为倒数。OOA 对每个选中的定义跳过 0 dB 峰段，并按频率、Q 原码和有符号增益步数精确配对。全部抵消后仅保留整体增益。仍有未配对的峰段时返回 `unsupported`。频变均衡需要单独的[分带下混处理](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_formatConverter.cpp#L561-L616)。本路径的增益固定在所选矩阵上，逐带均衡和动态范围控制仍待实现。
+按照 [libmpegh 的峰值响应](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L454-L480)，在中心频率和 Q 相同的条件下，两个等幅反号的分贝增益在每个频率上的幅度响应互为倒数。OOA 对每个选中的定义跳过 0 dB 峰段，并按频率、Q 原码和有符号增益步数精确配对。全部抵消后仅保留整体增益。其余峰段由 `--downmix-eq` 启用[分带下混](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_formatConverter.cpp#L561-L616)。主动下混与动态范围控制另行处理。
+
+给定频率 $f$、峰段中心 $f_c$、品质因数 $Q$ 和增益 $g$ dB，令 $A=(f^2-f_c^2)^2$，$B=f^2f_c^2/Q^2$。单段幅度为
+
+$$
+H(f)=\left(\frac{A+10^{|g|/10}B}{A+B}\right)^{\operatorname{sgn}(g)/2}.
+$$
+
+每路依次乘上选中各段的幅度。48 kHz 下将 257 个非负频率点分成 58 带。前 33 个点各占一带，末带包含奈奎斯特频点。区间 $[a,b)$ 的代表频率为 $24000(a+b-1)/(2\times257)$ Hz。带界由参考实现的窄峰脉冲响应独立测得。实际需要滤波时，CLI 另报告 `downmix_eq_bands`，每行对应一路源信号的 58 个线性幅度，平坦行均为 1。`downmix_matrix` 保留原来的输入行、输出列与整体增益。
+
+**窗口与时钟**
+
+- 每次前进 256 点，取相邻两段 PCM 作 512 点实数变换。分析和合成都乘 $w[n]=\sin(\pi(n+1/2)/512)$，逆变换缩放 $1/512$，重叠相加后再按矩阵混合。平坦行只延迟相同的步长。整张矩阵均为平坦响应时保留直接混合和即时交付。
+- 每个 AU 含 1,024 点。最后 256 点需要下一帧的首个窗口。读取器先预读一帧，再按原始 AU 交付，结束时用最后一帧的 IMDCT 重叠尾部补全末窗。冷入口的内嵌预卷也经过均衡器。连续播放遇到相同配置保留历史。跳转若要逐样本复现原输出，需从更早的入口恢复完整的前一窗口。
+- 首尾裁剪在滤波之后执行。整帧裁掉仍推进历史。提示音跟随对应的主帧，电影剪辑和重复区间只引用已交付的有效样本。C 宿主在结束时[取出最后一帧](../HOST_API.md#mpeg-h-被动下混均衡)。
+
+[端到端测试](../../tests/mpegh_downmix.py)用独立时域卷积核对长短窗、预卷、重复配置、末帧、MHAS 与普通和分片 MP4 的剪辑。将两条流的前两个 AU 固定、只修改第三个 AU，首次变化落在样本 1,792。常量响应的四种精度保持原来输出。
 
 [回归](../../tests/mpegh_downmix.py)从六路不同的余弦中恢复各路有效增益。另以 libmpeghe `603275b` 的均衡配置写入函数生成四种精度的配置，给 5.1 到立体声的被动矩阵配置三个均衡器。每种精度分别测试六路同时输入和逐路激励，共 28 例，每例 6,144 帧。相对直接余弦合成与增益公式，OOA 的最大绝对差小于 2.74×10⁻⁸，mpeghdec `4448b69` 小于 6.51×10⁻⁵。该组整体增益为 −10.2 至 +2.2 dB。
 
