@@ -97,20 +97,21 @@ def matrix(i, track):
 def mixed(beds, masks, begin):
     # Evaluate C.7 at each sample. Each stage writes a float32 result.
     # The first AU in a new role starts with its own gains.
-    t = np.arange(SAMPLES)[:, None]
+    ticks = beds.shape[2]
+    t = np.arange(ticks)[:, None]
     result = []
     previous = []
-    for i in range(begin, AUS):
+    for i in range(begin, len(masks)):
         active = [j for j in range(3) if masks[i] & (1 << j)]
         main = active[0]
         gain = LEVELS[(i+main) % 4]
         old = LEVELS[(i-1+main) % 4] if previous[:1] == active[:1] else gain
-        ramp = ((SAMPLES-t)*old + t*gain + SAMPLES//2)//SAMPLES
+        ramp = ((ticks-t)*old + t*gain + ticks//2)//ticks
         pcm = (beds[main, i]*ramp/32768).astype(np.float32)
         for track in active[1:]:
             current = matrix(i, track)
             prior = matrix(i-1, track) if track in previous[1:] else current
-            coeff = ((SAMPLES-t[:, :, None])*prior + t[:, :, None]*current + SAMPLES//2)//SAMPLES
+            coeff = ((ticks-t[:, :, None])*prior + t[:, :, None]*current + ticks//2)//ticks
             send = (beds[track, i, :, None, :] @ coeff)[:, 0, :]
             pcm = (pcm.astype(float) + send/32768).astype(np.float32)
         result.append(pcm)

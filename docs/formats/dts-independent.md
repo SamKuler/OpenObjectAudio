@@ -127,6 +127,33 @@ python3 -B tests/dts_ma_switch.py "$OOA_BUILD/ooa_streams" "$work/ma_switch" \
     --library "$OOA_BUILD/libooa.dylib" --cli "$OOA_BUILD/ooa" --ffmpeg ffmpeg
 ```
 
+### 变更主轨时的三档采样率
+
+[逐样本对照](../../tests/dts_ma_clock_switch.py)用两套外部编码器验证[异频混音](dts.md#异频资产)。每条输入有 24 个 AU。Subwoofa 的输入为各路频率和初相位不同的正弦与错位脉冲。LFE 使用单独的低频信号，88.2 和 96 kHz 的全频声道另有 25.12–30.38 kHz 的探针。
+
+**单资产原件。** [离线驱动](../../tests/fixtures/dts_subwoofa.rs)调用 [Subwoofa f87f512 的 MaCoreEncoder](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/lossless/ma_core/mod.rs)。5.1 与侧后环绕 7.1 分别用 16、20、24 位母带，在 44.1、48、88.2、96 kHz 下各自开关内嵌立体声。96 kHz 另开关 Core 中的 X96 扩展。验证程序逐 AU 从码流读取扩展标志、XLL 分组与残差掩码。普通组的六路都使用 Core 残差。加入立体声组后，头两路独立编码，第二组四路使用残差。7.1 的后环绕两路独立编码。60 条原件共 1,440 个 AU，8,257,536 个声道值与编码前整数母带逐值相等。
+
+**三资产节目。** 三路均按 7.1 播放，输出时钟取首个输入 AU 的最低活动逻辑 ID。24 kHz 为 Subwoofa 的独立 XLL，精度 20 位。48 kHz 为上文 harlettizer 11 Mb/s 限峰的固定 7.1.4，参考取折叠床。96 kHz 用同一份 24 位信号分别编码为独立 XLL、两组 MA、含立体声的三组 MA，以及带 X96 的三组 MA。前三种各测六种逻辑排列。含 X96 的 Core 按[构造 16](dts.md#带-core-的无损声道床与固定高度)置于 ExSS 前，绑定 ID 0，另两路互换。共 20 条节目。
+
+节目目录、逐 AU 物理顺序、矩阵与活动掩码由测试指定。24 和 96 kHz 的 XLL 交替提前传输下一帧的 4 或 13 字节。48 kHz 保留编码器的分包与预取，按上文 FFmpeg 定点参考校正冷启动的 Core 历史。其余两轨中途起读时至少预卷一个 AU。每路的连续活动区间单独做 [Kaiser 窗 FIR 卷积](../../tests/fixtures/mix_resample.py)，主副互换时保留历史，退出后再加入时重新起算。增益和矩阵按输出时钟插值，按扬声器身份核对 PCM。
+
+| 对照 | 范围 | 逐值相等的声道样值 |
+| --- | --- | ---: |
+| 从头解码 | 20 条节目，142 次主轨切换 | 2,457,600 |
+| 独立中途起读 | 440 个起点，预卷 1–3 个 AU | 24,002,560 |
+| 宿主重置与快照 | 460 次在重采样器等待前瞻时克隆，交付至排空 | 26,460,160 |
+| 文件定位 | 460 个起点各读末尾、中间、开头，再重复中间，共 1,840 次 | 956,800 |
+
+有 136 个中途起点的首个交付 AU 与首个输入 AU 分属不同主轨，输出仍沿用首个输入 AU 的时钟。每个 AU 核对源字节位置、样本时钟、活动掩码和滤波前瞻。文件定位按一个 AU 的间隔建检查点，最后两个 AU 共用末个检查点。另有 20 个只剩末包续段的起点，均在写出文件前报告失败。各操作按实际读取量分别计数。此项验证覆盖所列编码器的 MA 重构及 OOA 的节目拼接与混音规则。厂商制作的多资产原件和独立混音器输出待核对。
+
+复验时沿用上文 harlettizer 的 `$work/clock` 和下文 [Subwoofa 的构建步骤](#subwoofa-原生和差与有损扩展)。两套外部编码器均只用于离线制样。
+
+```sh
+RAYON_NUM_THREADS=1 python3 -B tests/dts_ma_clock_switch.py "$OOA_BUILD/ooa_streams" \
+    "$work/clock" "$work/build/release/examples/dts_subwoofa" \
+    --ffmpeg ffmpeg --library "$OOA_BUILD/libooa.dylib" --cli "$OOA_BUILD/ooa"
+```
+
 ## 固定 7.1.4 的冷启动
 
 [制样程序](../../tests/fixtures/dts_reference.rs)为无预取的 `x_714_24.dts` 另存 `x_714_24_delta.q23le`。该流每 AU 有 512 个采样帧。[编码器](https://github.com/harletty/harlettizer/blob/831515549097b155e852a07a6b0d5645781f0484/crates/hz-dca/src/master.rs#L10-L21)先用第一个输入块建立分析历史，AU $n$ 的 Core 来自输入块 $n+1$，最后用静音排空。Core 合成延迟已由此抵消，按相同的 AU 编号对齐 XLL 和母带。

@@ -28,7 +28,7 @@ def bits(*fields):
 def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
           delay=0, offset=0, sync=True, declared=None, stream_id=0, distance=1, speaker_mask=True):
     """Return one descriptor (without ID) and the matching payload."""
-    body = b'' if kind in (5, 14, 17) else core
+    body = b'' if kind in (5, 14, 16, 17) else core
     if body and sync:
         body = bytes.fromhex('02b09261') + core[4:]
     descriptor = ''
@@ -39,8 +39,8 @@ def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
         descriptor += '0' * ((channels > 2) + (channels > 6))
         descriptor += '1' + bits((2, 2), (12, groups)) if speaker_mask else '0'
         descriptor += '000'  # No speaker remapping.
-    if kind in (5, 14):
-        descriptor += bits((4, 0), (12, 0x041 if kind == 5 else 0x201))  # Core precedes ExSS.
+    if kind in (5, 14, 16):
+        descriptor += bits((4, 0), (12, {5: 0x041, 14: 0x201, 16: 0x205}[kind]))  # Core precedes ExSS.
     elif kind == 17:
         descriptor += bits((2, 0), (2, 1))  # XLL without a Core component.
     else:
@@ -50,7 +50,7 @@ def asset(core, *, kind=19, channels=2, rate=48000, extra=b'', static=True,
             descriptor += bits((2, (1, 2, 4, 8).index(distance)))
     if kind in (5, 20):
         descriptor += bits((14, len(extra) - 1))
-    elif kind in (14, 17, 21):
+    elif kind in (14, 16, 17, 21):
         descriptor += bits((16, len(extra) - 1), (1, offset is not None))
         if offset is not None:
             width = max(1, delay.bit_length())

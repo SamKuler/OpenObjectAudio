@@ -32,18 +32,28 @@ def encode(encoder, rate, precision, mask, order):
     words = np.where((ch + block) % 2, -level, level)
     if precision > 16:
         words = words * (137 if precision == 24 else 13) + 7 * ch + 3 * block
+    return encode_words(encoder, rate, precision, mask, order, words)
+
+
+def encode_words(encoder, rate, precision, mask, order, words):
+    size = words.shape[1]
     assert np.max(abs(words)) < 1 << (precision - 1)
     command = [encoder, 'xll', str(rate), str(precision), str(size), str(mask)]
     encoded = subprocess.check_output(command, input=words[:, :, order].astype('<i4').tobytes())
+    frames = unpack_frames(encoded, len(words), bytes.fromhex('41a29547'))
+    return frames, (words * (2.0 ** (1 - precision))).astype('<f4')
+
+
+def unpack_frames(encoded, count, sync):
     src = io.BytesIO(encoded)
     frames = []
-    for _ in words:
+    for _ in range(count):
         length = int.from_bytes(src.read(4), 'little')
         packet = src.read(length)
-        assert packet.startswith(bytes.fromhex('41a29547')) and len(packet) == length
+        assert packet.startswith(sync) and len(packet) == length
         frames.append(packet)
     assert not src.read(1)
-    return frames, (words * (2.0 ** (1 - precision))).astype('<f4')
+    return frames
 
 
 def packetize(frames, rate, channels, style):

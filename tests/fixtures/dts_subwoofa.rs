@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Test driver for the standalone Subwoofa sw-codec-dts Rust API.
 // Input uses signed little-endian i32 slots (Q23 for lossy streams).
-// XLL writes one length before each frame so the host can vary ExSS packing.
+// XLL and MA prefix each packet with its length for independent ExSS packing.
 use std::io::{self, Read, Write};
 use sw_codec_dts::container::exss::{exss_frame_xbr_xxch, exss_frame_xxch, ExssParams};
 use sw_codec_dts::dca::dts96::{Dts96Config, Dts96Encoder};
@@ -48,8 +48,46 @@ fn lossless(sample_rate: u32, bit_res: u32, frame_samples: usize, mask: u32) {
     }
 }
 
+fn master(layout: &str, sample_rate: u32, bit_res: u32, x96: bool, embed_stereo: bool) {
+    use sw_codec_dts::lossless::ma::map_layout_with;
+    use sw_codec_dts::lossless::ma_core::{MaCoreConfig, MaCoreEncoder};
+    use sw_core::{ChannelLayout, Downmix};
+
+    let layout = ChannelLayout::find(layout).unwrap();
+    let downmix = Downmix { embed_stereo, ..Default::default() };
+    let map = map_layout_with(layout, &downmix);
+    let mut encoder = MaCoreEncoder::new(MaCoreConfig {
+        layout,
+        sample_rate,
+        bit_res,
+        core_bitrate: 1_509_000,
+        dialnorm: 0,
+        x96,
+        wide_remap: false,
+        downmix,
+        effort: Default::default(),
+    })
+    .unwrap();
+    let planes = read_planes::<i32>(map.order.len(), encoder.frame_samples());
+    let ordered: Vec<_> = map.order.iter().map(|&i| planes[i].clone()).collect();
+    let mut output = io::stdout().lock();
+    for packet in encoder.push(&ordered).into_iter().chain(encoder.finish()) {
+        output.write_all(&(packet.len() as u32).to_le_bytes()).unwrap();
+        output.write_all(&packet).unwrap();
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
+    if args[1] == "ma" {
+        return master(
+            &args[2],
+            args[3].parse().unwrap(),
+            args[4].parse().unwrap(),
+            args[5] == "x96",
+            args[6] == "stereo",
+        );
+    }
     if args[1] == "xll" {
         return lossless(
             args[2].parse().unwrap(),
