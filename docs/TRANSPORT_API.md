@@ -354,6 +354,8 @@ done:
 build/ooa pack eac3 tests/c_api_room.ec3 room.iec --chunk-frames 257
 build/ooa hdmi --inspect room.iec
 build/ooa pack truehd movie.thd movie.iec
+build/ooa pack truehd feature.thd+ac3 feature.iec --chunk-frames 257
+build/ooa hdmi --inspect feature.iec
 build/ooa pack dts-hd album.dtshd album.iec
 build/ooa pack dts-hd-2ch express.mp4 express.iec --coded-stream 1
 ```
@@ -362,7 +364,8 @@ build/ooa pack dts-hd-2ch express.mp4 express.iec --coded-stream 1
 
 - AC-3 和 DTS Core 的 Pd 为有效位数，奇数长度末字节放在最后一个载波字的高位。E-AC-3 以字节计，保留主子流 bsmod 和原有 JOC 数据。短帧从 convsync 或 blkid 边界开始。非零 bsmod 与奇数 DTS 长度可能和 FFmpeg 9.1 的 spdif 封装不同。
 - DTS Core 需要留出前导与四个零子帧。512 样本对应 2048 字节载波周期，已占满周期的原始 DTS 帧无法再放入前导。DTS-HD 的容量取决于[载波通道数和帧长](#dts-hd-type-iv)。[IEC 61937-5 修订说明](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=5)
-- `pack truehd` 读取裸文件时先分离可选的 [16 字节 SMPTE 时间戳](formats/truehd.md#文件工具与容器)。裸文件错误偏移从文件起点计数，容器音轨和传输 API 从首个 AU 计数。TrueHD 使用 [FBA 的 input_timing](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=20)，按 16 位模时钟定位 AU，允许跨过中间标记和周期边界。时间重叠或空周期返回错误。`finish` 排出最后一个周期。[IEC 61937-9](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)
+- `pack truehd` 按内容识别纯 FBA、带 [16 字节 SMPTE 时间戳](formats/truehd.md#文件工具与容器)的 FBA 和[交织 AC-3 伴随帧](formats/truehd.md#交织的-ac-3-伴随帧)的文件。第三种输入逐帧校验交织位置、AC-3 帧头和两段 CRC，另报 `companion_frames` 与 `companion_bytes`。MAT 1.0 载荷只包含原始 FBA 音频和封装标记、填充。`access_units` 仅统计 FBA AU。裸文件错误偏移从文件起点计数，容器音轨和传输 API 从首个 AU 计数。
+- TrueHD 使用 [FBA 的 input_timing](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=20)，按 16 位模时钟定位 AU，允许跨过中间标记和周期边界。时间重叠或空周期返回错误。`finish` 排出最后一个周期。[IEC 61937-9](https://preview.sist.si/sist-preview/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)
 
 [`ooa hdmi`](formats/hdmi.md) 提供跨平台的载波校验与 Windows 描述符生成。显式运行 `--check` 时，macOS 比对 Core Audio 的物理和虚拟格式，Windows 查询 WASAPI 独占格式支持。报告的 `passthrough` 始终为 `untested`。时钟和接收端解码由宿主在已确认的压缩路径上另行验收。
 
@@ -381,6 +384,7 @@ python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_hos
 | AC-3、E-AC-3、DTS Core I 至 III | 覆盖 32、44.1、48 kHz，E-AC-3 短帧与 JOC。OOA 接收 DTS 的 14/16 位大小端变体及跨子流、分片输入。FFmpeg 封装预先选定的原始 Core 帧，并独立解包 OOA 输出。 | 26 组共 2,136,064 个载波字节逐字节相同。解包得到的 647,340 个压缩字节与原帧相同。 |
 | 带独立 Core 的 DTS-HD Type IV | 同一条流内切换周期。八通道覆盖 512、1,024 刻度，双通道另覆盖 2,048、4,096 刻度。 | 两条流共 786,432 个载波字节相同。 |
 | TrueHD MAT 1.0 | 六种源采样率及一条含 OAMD 的四子流输入，均跨越 16 位时钟回绕。末周期分别覆盖 1、12、13、23、24 个 AU。 | 分别对裸 AU 和带 SMPTE 头的文件运行。每组 7 条流共 464 个周期、28,508,160 个载波字节均与 FFmpeg 一致。 |
+| TrueHD MAT 1.0，交织 AC-3 | 48、96、192 kHz 三条输入及一条含 OAMD 的四子流输入，各覆盖五种起始相位。FFmpeg 封装对应的纯 FBA。 | 20 组共 1,685 个周期、103,526,400 个载波字节与 FFmpeg 一致。 |
 
 TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期，脚本仅在参考输入末尾追加下一周期的首个 AU，保留它在合成流中的原始 `input_timing`。比较范围止于该 AU 所属周期之前，包含 OOA 末周期的全部标记和填充。
 

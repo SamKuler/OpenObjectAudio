@@ -21,6 +21,7 @@ from dts_mp4_fixture import Track, mp4, pcm_track, track
 from fixtures.dts_embedded import (asset, bits, core_parts, embedded, joined_core, multiplex, omit_static,
                                    packet, split, split_core)
 from fixtures.dts_mix import Direct, Matrix, mix_au
+from truehd_containers import access_units, interleave_ac3, matroska as truehd_mkv
 from truehd_eight import surround
 from truehd_probe import SMPTE_TIMESTAMP, stereo
 from truehd_render_clock import stream
@@ -204,6 +205,56 @@ class Delivery(unittest.TestCase):
             self.assertEqual(a['source_rate_hz'], rate)
             self.descriptor(path, '0000000c-0cea', 176400 if code >= 8 else 192000, 8, rate, 3, 2)
             self.run_tool(hdmi, '--wasapi-format', path, str(rate + 1), '3', reject=True)
+
+    def test_mat_interleaved_ac3(self):
+        # One complete 5-frame cadence plus the first AU of the next group.
+        # This crosses the FIFO clock wrap and includes sparse OAMD updates.
+        raw = stream(193 * 40)
+        path, expected = self.carrier('truehd', raw)
+        reference = path.read_bytes()
+        for phase in range(0, 40, 8):
+            paired = interleave_ac3(raw, phase)
+            source, target = self.root / 'input.bin', self.root / f'paired-{phase}.iec'
+            source.write_bytes(paired)
+            summary = self.run_tool(streams, 'pack', 'truehd', source, target, '--chunk-frames', '257')
+            self.assertEqual((summary['companion_frames'], summary['companion_bytes']), (6, len(paired) - len(raw)))
+            self.assertEqual((summary['access_units'], summary['carrier_frames']), (193, 9 * 3840))
+            self.assertEqual(target.read_bytes(), reference)
+            self.assertEqual(self.run_tool(hdmi, '--inspect', target)['input'], expected)
+
+        # Demuxed packets carry only FBA, even when a length word spans two packets.
+        def movie(data):
+            return truehd_mkv((0, data[:1], 0), (1, data[1:], 0))
+
+        path, report = self.carrier('truehd', movie(raw), '--coded-stream', '0')
+        self.assertEqual((path.read_bytes(), report), (reference, expected))
+        self.reject_pack('truehd', movie(interleave_ac3(raw)), '--coded-stream', '0')
+
+    def test_mat_file_offsets(self):
+        companion = (HERE / 'c_api_mono.ac3').read_bytes()
+        units = access_units(stream(63 * 40))
+        first = companion + b''.join(units[:39])
+        second = first + companion
+        damaged = bytearray(companion)
+        damaged[-3] ^= 1
+        major = bytearray(units[-1])
+        major[12] ^= 1
+        before_major = second + b''.join(units[39:-1])
+        source, target = self.root / 'broken.bin', self.root / 'partial.iec'
+        for data, error in (
+                (first + damaged + units[39], f'AC-3 companion CRC error at byte {len(first)}'),
+                (first + units[39], f'expected AC-3 companion at byte {len(first)}'),
+                (second + companion + units[39], f'unexpected AC-3 companion at byte {len(second)}'),
+                (second, f'missing TrueHD AU at byte {len(second)}'),
+                (second + units[38], f'byte {len(second)}: mat_timing_overlap'),
+                (before_major + major, f'byte {len(before_major)}: major_crc')):
+            with self.subTest(error=error):
+                source.write_bytes(data)
+                process = subprocess.run([streams, 'pack', 'truehd', source, target], capture_output=True, text=True)
+                self.assertEqual(process.returncode, 1)
+                self.assertEqual(process.stderr.strip(), error)
+                self.assertFalse(process.stdout)
+                self.assertFalse(target.exists())
 
     def test_type_iv_clocks(self):
         for rate in (32000, 44100, 48000):

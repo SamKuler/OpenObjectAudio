@@ -309,7 +309,7 @@ install(EXPORT OOATransportTargets NAMESPACE OOA:: FILE OOATransportConfig.cmake
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/OOATransport" COMPONENT transport EXCLUDE_FROM_ALL)
 install(FILES LICENSE docs/TRANSPORT_API.md DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport"
     COMPONENT transport EXCLUDE_FROM_ALL)
-install(FILES docs/formats/hdmi.md docs/formats/wasapi.md docs/formats/dts.md
+install(FILES docs/formats/hdmi.md docs/formats/wasapi.md docs/formats/dts.md docs/formats/truehd.md
     DESTINATION "${CMAKE_INSTALL_DATADIR}/OOATransport/formats" COMPONENT transport EXCLUDE_FROM_ALL)
 
 # Optional local tools carry the transport runtime. Installing the C SDK
@@ -322,7 +322,7 @@ install(FILES docs/formats/dts.md docs/formats/dts-uhd.md docs/formats/dts-uhd-o
     docs/formats/ac4.md docs/formats/ac4-mp4.md docs/formats/mpegh.md docs/formats/mpegh-mp4.md
     docs/formats/ac4-oamd.md docs/formats/ac4-scene.md docs/formats/ac4-ajoc.md
     docs/formats/mpegh-earcon.md docs/formats/mpegh-reference.md docs/formats/mpegh-main.md
-    docs/formats/dts-independent.md docs/formats/hdmi.md docs/formats/wasapi.md
+    docs/formats/dts-independent.md docs/formats/hdmi.md docs/formats/wasapi.md docs/formats/truehd.md
     DESTINATION "${ooa_stream_docs}/formats" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 
 if(BUILD_TESTING)

@@ -29,11 +29,11 @@ def access_units(data):
     return units
 
 
-def interleave_ac3(data):
-    """AC-3 first, five 32 ms intervals per 192 FBA AUs."""
+def interleave_ac3(data, phase=0):
+    """AC-3 first. At 48 kHz the first AU trails its companion by phase ticks."""
     companion = Path(__file__).with_name('c_api_mono.ac3').read_bytes()
-    return b''.join((companion if i % 192 in (0, 39, 77, 116, 154) else b'') + au
-                    for i, au in enumerate(access_units(data)))
+    return b''.join((companion if (i * 40 + phase) % 1536 < 40 else b'') + au
+                    for i, au in enumerate(access_units(memoryview(data))))
 
 
 def edit_list(*edits, version=0):

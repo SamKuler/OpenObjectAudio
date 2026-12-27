@@ -18,7 +18,7 @@ from fixtures.dts_embedded import split_core
 from streams_cli import HERE as TESTS, swap
 from streams_oracle import encode, exact, worker
 from transport_cli import chain
-from truehd_containers import access_units
+from truehd_containers import access_units, interleave_ac3
 from truehd_pcm import AU_FRAMES
 from truehd_probe import SMPTE_TIMESTAMP
 from truehd_render_clock import stream
@@ -451,7 +451,8 @@ def dtshd_corpus(args, ff, root):
 
 
 def mat_tails(tool, ff):
-    def check(label, encoded, periods, ticks, tail):
+    def check(label, encoded, periods, rate, tail):
+        ticks = AU_FRAMES[rate]
         units = access_units(encoded)
         times = [int.from_bytes(unit[2:4], 'big') for unit in units]
         if len(units) != 24 * periods + 1 or any((b - a) % 65536 != ticks for a, b in zip(times, times[1:])):
@@ -465,6 +466,10 @@ def mat_tails(tool, ff):
         exact(f'{label} tail {tail}/24', wire, reference, periods * 61440)
         stamped = worker(tool, 'truehd', SMPTE_TIMESTAMP + source)
         exact(f'{label} SMPTE', stamped, reference, periods * 61440)
+        if rate % 48000 == 0:
+            for phase in range(0, 40, 8):
+                paired = worker(tool, 'truehd', interleave_ac3(source, phase), options=('--chunk-frames', '257'))
+                exact(f'{label} AC-3 phase {phase}', paired, reference, periods * 61440)
 
     # Cross a full 16-bit clock cycle before the final period. An odd period
     # count places the extra AU between FFmpeg's 16-AU major syncs.
@@ -473,8 +478,8 @@ def mat_tails(tool, ff):
         ticks = AU_FRAMES[rate]
         periods = (65536 // (ticks * 24) + 2) | 1
         audio = encode(ff, 'truehd', rate, channels, (24 * periods + 1) * ticks)
-        check(f'TrueHD {rate} Hz {channels} ch', audio, periods, ticks, tail)
-    check('TrueHD 4 substreams with OAMD', stream((24 * 210 + 1) * 40), 210, 40, 13)
+        check(f'TrueHD {rate} Hz {channels} ch', audio, periods, rate, tail)
+    check('TrueHD 4 substreams with OAMD', stream((24 * 210 + 1) * 40), 210, 48000, 13)
 
 
 if __name__ == '__main__':

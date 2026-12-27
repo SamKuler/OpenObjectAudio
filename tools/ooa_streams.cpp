@@ -126,6 +126,8 @@ class Input : public dts::CodedInput {
     }
 
 public:
+    cli::TruehdFraming truehd;
+
     Input(const char* path, [[maybe_unused]] std::string_view format,
           [[maybe_unused]] std::optional<unsigned> stream) {
         if (stream && format == "dts-uhd") {
@@ -140,8 +142,7 @@ public:
         }
         open_raw(path, dts_input(format));
         if (format == "truehd") {
-            read();
-            const auto prefix = cli::TruehdRawInput::prefix_size(view());
+            const auto prefix = truehd.start([&](std::size_t n) { return peek(n); });
             if (prefix > view().size()) fail(0, "short_timestamp");
             advance(prefix);
         }
@@ -1249,7 +1250,8 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
             status = submit();
             if (status == OOA_TRANSPORT_OUTPUT_FULL) drain();
         } while (status == OOA_TRANSPORT_OUTPUT_FULL);
-        if (status == OOA_TRANSPORT_REJECTED) fail(source_start + result.error_offset, result.error);
+        if (status == OOA_TRANSPORT_REJECTED)
+            fail(source_start + input.truehd.companion_bytes() + result.error_offset, result.error);
         if (status != OOA_TRANSPORT_OK) fail(input.offset, "transport worker failed");
         for (unsigned i = 0; i < result.burst_count; ++i) {
             const auto& burst = result.bursts[i];
@@ -1267,10 +1269,9 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
     while (input.next()) {
         std::uint32_t size{};
         if (type == OOA_TRANSPORT_TRUEHD_MAT) {
-            const auto header = input.peek(2);
-            if (header.size() < 2) fail(input.offset, "truncated TrueHD length");
-            size = 2u * ((header[0] & 15u) * 256u + header[1]);
-            if (size < 8 || input.peek(size).size() < size) fail(input.offset, "invalid TrueHD length");
+            const auto unit = input.truehd.unit(input.offset, [&](std::size_t n) { return input.peek(n); });
+            if (unit.companion_bytes) input.advance(unit.companion_bytes);
+            size = static_cast<std::uint32_t>(unit.audio.size());
         } else if (type == OOA_TRANSPORT_AC3) {
             size = ac3_unit(input, format == "eac3");
         } else if (uhd) {
@@ -1297,6 +1298,9 @@ void pack(Input& input, std::FILE* output, std::string_view format, std::ostream
               << R"(","access_units":)" << units << R"(,"bursts":)" << bursts
               << R"(,"carrier_rate_hz":)" << rate << R"(,"carrier_channels":)" << channels
               << R"(,"bytes":)" << total;
+    if (input.truehd.interleaved())
+        summary << R"(,"companion_frames":)" << input.truehd.companion_frames()
+                << R"(,"companion_bytes":)" << input.truehd.companion_bytes();
     if (presentation) summary << R"(,"core_presentation":)" << *presentation;
     if (uhd) {
         summary << R"(,"bursts_per_au":)" << uhd->count << R"(,"delay_factor":)" << uhd->delay_factor;
@@ -2776,6 +2780,7 @@ constexpr const char* usage =
     "DTS Core, HD and Express accept raw streams or .dtshd files in coded order, including priming.\n"
     "For DTS Core, XLL and Express, --presentation 0..7 selects an independent programme\n"
     "from the highest-numbered ExSS directory.\n"
+    "pack truehd accepts FBA, SMPTE-prefixed FBA or interleaved .thd+ac3 files and carries only FBA.\n"
     "IEC bursts contain compressed data, never play them as PCM.\n";
 } // namespace
 

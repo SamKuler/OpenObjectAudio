@@ -110,7 +110,7 @@ MKV 默认要求全轨时间连续。遇到独立编码节目拼接，可显式�
 
 ### 交织的 AC-3 伴随帧
 
-[文件读取器](../../src/cli/truehd_raw.hpp)接受以 48 kHz 大端 AC-3 同步帧开头、紧跟 FBA major sync 的 `.thd+ac3` 文件。按内容识别，流 0 交付 TrueHD。`decode --base` 仍选择 TrueHD 兼容呈现，源列、对象控制和渲染时钟均来自 FBA。`ooa probe`、`ooa truehd decode|render|seek`、`ooa inspect|decode|render` 和 `libooa_io` 共用此规则。MAT 封装与核心 `truehd_push` 仍接收连续的 FBA 字节。
+[文件读取器](../../src/cli/truehd_raw.hpp)接受以 48 kHz 大端 AC-3 同步帧开头、紧跟 FBA major sync 的 `.thd+ac3` 文件。按内容识别，流 0 交付 TrueHD。`decode --base` 仍选择 TrueHD 兼容呈现，源列、对象控制和渲染时钟均来自 FBA。`ooa probe`、`ooa truehd decode|render|seek`、`ooa inspect|decode|render`、`ooa pack truehd` 和 `libooa_io` 共用此规则。核心 `truehd_push` 接收连续的 FBA 字节，传输 API 每次接收一个完整 FBA AU。
 
 交织位置按 [Interleave-AC3-TrueHD-Streams 1f29cf9](https://github.com/digitalaudionerd/Interleave-AC3-TrueHD-Streams/blob/1f29cf9b4174e4d8bf26fc6f9da43aa9a1954dbc/interleaveDolbyStreams.py#L92-L148) 的文件排列验证。以 48 kHz 为时基，每个 AC-3 帧占 1536 个刻度，48、96、192 kHz TrueHD 的每个 AU 均占 40 个刻度。完整文件中，第 $j$ 个伴随帧放在第 $\lceil 1536j/40 \rceil$ 个 AU 前，编号从零起算，前六处为 0、39、77、116、154、192。最后一组至少含一个 AU。
 
@@ -118,10 +118,11 @@ MKV 默认要求全轨时间连续。遇到独立编码节目拼接，可显式�
 
 交织边界可能同时允许下一帧是 AC-3 或 FBA。此时读取器依据[子流目录与同步字](https://developer.dolby.com/globalassets/technology/dolby-truehd/dolbytruehdhighlevelbitstreamdescription.pdf#page=15)区分。以帧首为字节 0，FBA 的字节 4 在 major sync 为 `0xf8`，在 minor sync 的次高位为 `restart_nonexistent[0]=1`。48 kHz AC-3 对应的 `fscod=00`。因此即使 FBA 长度字恰为 `0x0b77`，两种帧仍可区分。后续各帧继续按原格式校验。
 
-伴随帧使用相同的比特流 ID、声道模式与 LFE 标志。读取器逐帧检查 AC-3 帧头、长度及 [ETSI TS 102 366 §6.10.1](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=87) 的两段 CRC。伴随帧缺失、尾部孤帧、校验错误或配置变化会中止导出。该范围限于已解复用的本地文件，光盘、M2TS 输入及其他交织规则待验证。
+伴随帧使用相同的比特流 ID、声道模式与 LFE 标志。读取器逐帧检查 AC-3 帧头、长度及 [ETSI TS 102 366 §6.10.1](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=87) 的两段 CRC。伴随帧缺失、重复、尾部孤帧、校验错误或配置变化会中止导出。该范围限于已解复用的本地文件，光盘、M2TS 输入及其他交织规则待验证。
 
 - `ooa probe --units` 的 `offset` 和汇总 `bytes` 使用文件坐标，`elementary_bytes` 为 FBA 总长，`companion_frames` 为 AC-3 帧数。
 - `ooa inspect` 的 `interleaved_ac3=true` 标记交织输入。逐 AU 的 `file_position` 使用文件坐标，`source_byte_offset` 使用连续 FBA 坐标。`end` 行给出 `companion_frames` 和 `companion_bytes`。交织层错误指向文件字节，FBA 解码与对象渲染错误指向 FBA 字节。
+- [`ooa pack truehd`](../TRANSPORT_API.md#文件工具与物理格式) 检查伴随帧后只将 FBA 送入 MAT 1.0 封装器。`access_units` 统计 FBA AU，`companion_frames` 和 `companion_bytes` 分别统计分离出的 AC-3 帧数与字节数。伴随帧、FBA 和 MAT 时钟错误均定位到原文件中的帧首，尾部缺少 AU 时指向文件末尾。
 - [区间读取](../../tools/truehd_seek.cpp)与[文件游标](../../src/io/truehd_map.hpp)在每处伴随帧之后登记新的文件区间。跳转时恢复同一 FBA 预测器、待激活的对象事件和滤波历史。
 
 [回归测试](../../tests/truehd_containers.py)覆盖两段 CRC、96 kHz 外偏和时长、末 AU 裁剪以及物理字节定位。独立交织工具使用 FFmpeg 9.1 编码的自写脉冲，48、96、192 kHz 三组共 1,155 个 AU，215,046 个声道样本与编码前整数一致。另用两组自写 96 kHz 第四呈现，每组 391 个 AU、31,217 个有效源样本。分别按 `pcm` 和 `metadata-48k` 约定提前一个 AU 写入十次换位，跨过伴随帧与重启点后生效。5.1 输出与 129 步渐变公式的最大绝对误差低于 $2.1 \times 10^{-8}$，双耳输出与同一 FBA 裸流的连续渲染逐字节一致。
