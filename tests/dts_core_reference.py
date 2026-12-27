@@ -55,13 +55,25 @@ def dual_mono(tool, ff, data, rate):
             raise AssertionError("expected independent L/R Core coding")
         dual[offset + 8] = (h[8] & 63) | 0x40
         offset += 1 + (int.from_bytes(h[5:8], 'big') >> 4 & 0x3fff)
-    fixed = subprocess.check_output([*ff, '-flags', '+bitexact', '-f', 'dts', '-i', 'pipe:0',
-                                     '-f', 'f32le', 'pipe:1'], input=dual)
+    return check_dual(tool, rate, dual, decode_pair(ff, dual))
+
+
+def decode_pair(ff, data):
+    return subprocess.check_output([*ff, '-flags', '+bitexact', '-f', 'dts', '-i', 'pipe:0',
+                                    '-f', 'f32le', 'pipe:1'], input=data)
+
+
+def check_dual(tool, rate, dual, fixed, *, tail=False):
     for ch, mode in enumerate(('dts-mono-a', 'dts-mono-b')):
         raw, info = worker(tool, mode, dual, 'decode')
         expected = b''.join(fixed[i:i + 4] for i in range(ch * 4, len(fixed), 8))
         if raw != expected or info['sample_rate'] != rate or info['speakers'] != ['FC']:
             raise AssertionError(f'{mode}, {rate} Hz: selected signal differs from reference')
+        if tail:
+            count = len(expected) // (512 * 4) - 1
+            last, _ = worker(tool, mode, dual, 'decode', options=('--preroll', str(count)))
+            if last != expected[-512*4:] or not any(last):
+                raise AssertionError(f'{mode}, {rate} Hz: missing or incorrect terminal window')
     return len(fixed) // 4
 
 
@@ -164,6 +176,7 @@ def compare_clocks(tool, ffmpeg):
     frames = 10 * 512
     main = sub = active = uses = peak = 0
     indices = set()
+    predictive = {}
     for rate in (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000):
         for layout, roles in LAYOUTS.items():
             # Channel-specific tones and sparse impulses. Keep the 51 Hz probe continuous.
@@ -180,7 +193,10 @@ def compare_clocks(tool, ffmpeg):
                 data = subprocess.check_output([*ff, '-f', 's32le', '-ar', str(rate), '-ch_layout', layout,
                                                 '-i', 'pipe:0', '-c:a', 'dca', '-strict', '-2', '-dca_adpcm',
                                                 str(enabled), '-b:a', str(24*rate), '-f', 'dts', 'pipe:1'], input=signal)
-                words = [predictors(unit) for unit in core_frames(data)]
+                units = core_frames(data)
+                if enabled and layout == 'stereo':
+                    predictive[rate] = units
+                words = [predictors(unit) for unit in units]
                 if len(words) != 10 or any(words) != bool(enabled):
                     raise AssertionError(f'{label}: missing expected predictor coverage')
                 for row in words:
@@ -196,6 +212,7 @@ def compare_clocks(tool, ffmpeg):
                 peak = max(peak, err)
     print(f'Core clocks: {active} predictive AUs, {uses} predictor uses, {len(indices)} distinct indices, '
           f'{main} primary samples exact, {sub} LFE samples with peak difference {peak:g} Q23 units')
+    return predictive
 
 
 def stereo_noise(frames, seed):
@@ -205,7 +222,7 @@ def stereo_noise(frames, seed):
     return [(a + 2*b + c) * 1024 for a, b, c in zip(noise, noise[2:], noise[4:])]
 
 
-def compare_dcaenc(tool, library):
+def compare_dcaenc(tool, library, ffmpeg, predictive):
     """libdcaenc v3 accepts precomputed M/S in mode 3 and can emit a full flush AU."""
     lib = ct.CDLL(str(library.resolve()))
     ctx, octets = ct.c_void_p, ct.POINTER(ct.c_uint8)
@@ -220,8 +237,8 @@ def compare_dcaenc(tool, library):
     lr = stereo_noise(8 * 512, 2026)
     ms = [v for left, right in zip(lr[::2], lr[1::2]) for v in ((left + right) // 2, (left - right) // 2)]
 
-    def encode_pair(rate, flags, mode, flush):
-        handle = lib.dcaenc_create(rate, mode, 1411200, flags)
+    def encode_pair(rate, flags, mode, flush, *, bitrate=1411200, signal=ms):
+        handle = lib.dcaenc_create(rate, mode, bitrate, flags)
         if not handle:
             raise ValueError(f'libdcaenc rejected rate={rate}, mode={mode}, flags={flags}')
         packets = []
@@ -230,7 +247,7 @@ def compare_dcaenc(tool, library):
                 raise ValueError('expected a 512-frame encoder')
             output = (ct.c_uint8 * lib.dcaenc_output_size(handle))()
             block = ct.c_int32 * 1024
-            samples = ms if flush else ms + [0] * 1024
+            samples = signal if flush else signal + [0] * 1024
             for pos in range(0, len(samples), 1024):
                 written = lib.dcaenc_convert_s32(handle, block(*samples[pos:pos+1024]), output)
                 if written != len(output):
@@ -242,7 +259,7 @@ def compare_dcaenc(tool, library):
             if written != len(output):
                 raise ValueError('missing libdcaenc flush frame')
             packets.append(bytes(output))
-        if any((p[7] & 15) * 4 + (p[8] >> 6) != mode or p[12] & 0x30 for p in packets):
+        if (flags & 3) == 2 and any((p[7] & 15) * 4 + (p[8] >> 6) != mode or p[12] & 0x30 for p in packets):
             raise AssertionError('expected the selected AMODE and clear SUMF/SUMS')
         return packets
 
@@ -289,6 +306,58 @@ def compare_dcaenc(tool, library):
             print(f'libdcaenc: {rate} Hz, FILTS={flags >> 3}, minimum SNR {min(snr):.2f} dB, '
                   f'{len(splice)} AUs, flush and stereo switching exact')
 
+    if not predictive:
+        return
+    ff = [ffmpeg, '-nostdin', '-v', 'error', '-xerror']
+    dual = stereo_noise(10 * 512, 202610)
+    values = switches = 0
+    for rate, adpcm in predictive.items():
+        for filt in (0, 8):
+            # A normal zero-input AU emits the same delayed PCM as the
+            # terminal AU, without relying on the raw demuxer's end framing.
+            for packing in range(4):  # 16/14 bits, little/big endian
+                flags = filt | packing
+                bitrate = rate * (32 if packing & 1 else 28)
+                raw = encode_pair(rate, flags, 1, True, bitrate=bitrate, signal=dual)
+                zero = encode_pair(rate, flags, 1, False, bitrate=bitrate, signal=dual)
+                order = 'big' if packing & 2 else 'little'
+                shift = 4 if packing & 1 else 10  # FTYPE and SHORT in the third packed word.
+                types = [(int.from_bytes(seq[-1][4:6], order) >> shift) & 63 for seq in (raw, zero)]
+                if types != [31, 63]:
+                    raise AssertionError(f'{rate} Hz, flags={flags}: expected a terminal and a regular AU')
+                fixed = decode_pair(ff, b''.join(zero))
+                if len(fixed) != len(raw) * 512 * 2 * 4:
+                    raise AssertionError(f'{rate} Hz, flags={flags}: incomplete dual-mono reference')
+                values += check_dual(tool, rate, b''.join(raw), fixed, tail=True)
+
+            # Same encoded subbands, distinct speaker-domain histories.
+            # Keep both encoders' original AUs, including the filter choice.
+            sequences = []
+            for mode in (2, 3):
+                prefix = encode_pair(rate, filt | 2, mode, True, bitrate=24 * rate)
+                sequences.append(prefix[:3] + adpcm[4:6] + prefix[5:7] + adpcm[7:])
+            control, matrix = sequences
+            reference = decode_pair(ff, b''.join(control))
+            if read(control, rate) != reference:
+                raise AssertionError(f'{rate} Hz: direct-channel synthesis differs at encoder boundary')
+            decoded = read(matrix, rate)
+            frame_bytes = 2 * 4
+            window = 512 * frame_bytes
+            for i in (3, 7):
+                if not (matrix[i][10] & 1 and predictors(matrix[i])):
+                    raise AssertionError(f'{rate} Hz: expected a history-dependent ADPCM frame')
+                a, b, c = i * window, (i + 1) * window, (i + 2) * window
+                cold = decode_pair(ff, b''.join(matrix[i:i+2]))
+                if len(cold) != 2 * window or cold[window:] == reference[b:c]:
+                    raise AssertionError(f'{rate} Hz: ADPCM control does not depend on its previous AU')
+                # The 512-tap filter advances 32 frames per synthesis step.
+                # Only the first 480 frames still include old speaker history.
+                settled = b - 32 * frame_bytes
+                if decoded[a:settled] == reference[a:settled] or decoded[settled:c] != reference[settled:c]:
+                    raise AssertionError(f'{rate} Hz, filter={filt}: wrong M/S history at AU {i}')
+                switches += 1
+    print(f'libdcaenc: {values} native dual-mono samples exact, {switches} predictive M/S boundaries')
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
@@ -296,12 +365,12 @@ if __name__ == '__main__':
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--fixture', type=Path, help='ooa_dts_host_fixture for split Core checks')
     parser.add_argument('--libdcaenc', type=Path, help='optional libdcaenc v3 shared library')
-    parser.add_argument('--all-clocks', action='store_true', help='also compare all Core rates with ADPCM off and on')
+    parser.add_argument('--all-clocks', action='store_true',
+                        help='compare all Core rates and ADPCM, plus native packing and switches with --libdcaenc')
     args = parser.parse_args()
     compare(args.tool, args.ffmpeg)
-    if args.all_clocks:
-        compare_clocks(args.tool, args.ffmpeg)
+    predictive = compare_clocks(args.tool, args.ffmpeg) if args.all_clocks else {}
     if args.fixture:
         compare_spans(args.tool, args.ffmpeg, args.fixture)
     if args.libdcaenc:
-        compare_dcaenc(args.tool, args.libdcaenc)
+        compare_dcaenc(args.tool, args.libdcaenc, args.ffmpeg, predictive)

@@ -530,7 +530,7 @@ ooa streams decode dts-mono-b dialogue.dts second.f32le
 
 [第 5.5、5.6 节](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=38)的最后一个子组按八块读取编码数据，PSC 标明其中的有效块数。OOA 要求 PSC 与窗口余数一致，核对 DSYNC，只让有效块推进预测和滤波历史。连续两个终止帧分别对齐。当前覆盖独立 Core 和内嵌 XCh、X96、XXCH。带 ExSS 的终止帧及 IEC 61937 定周期封装另行验证。
 
-[对照程序](../../tests/dts_core_reference.py)将六条独立左右声道的编码流改标为 A+B，分别解出两个节目，98,304 个样本与独立运行的 FFmpeg 9.1 定点输出一致。[终止帧测试](../../tests/dts_core_tests.cpp)将 246 组自写立体声和 5.1 窗口与长帧前缀逐样本比较。实际发行流的末组编码与连续帧边界仍待核对。
+[对照程序](../../tests/dts_core_reference.py)将六条独立左右声道的编码流改标为 A+B，分别解出两个节目，98,304 个样本与独立运行的 FFmpeg 9.1 定点输出一致。[原生双单声道对照](dts-independent.md#跨编码器预测与双单声道尾帧)另以 72 条 libdcaenc 码流核对实际终止窗口。[终止帧测试](../../tests/dts_core_tests.cpp)将 246 组自写立体声和 5.1 窗口与长帧前缀逐样本比较。实际发行流的末组编码与连续帧边界仍待核对。
 
 ### ExSS 内嵌 Core
 
@@ -1092,7 +1092,7 @@ python3 -B tests/dts_ma_reference.py build-core/ooa_streams build-core/ooa_dts_h
 python3 -B tests/dts_core_filter_reference.py build-core/ooa_streams
 python3 -B tests/dts_core_reference.py build-core/ooa_streams --fixture build-core/ooa_dts_host_fixture
 # 可选，用本地 libdcaenc v3 动态库编码合成输入
-python3 -B tests/dts_core_reference.py build-core/ooa_streams --libdcaenc /path/to/libdcaenc.so
+python3 -B tests/dts_core_reference.py build-core/ooa_streams --libdcaenc /path/to/libdcaenc.so --all-clocks
 # 启用测量表后的逐地址验证
 python3 -B tests/dts_core_vq_reference.py build-core/ooa_streams
 python3 -B tests/dts_core_96_filter_reference.py build-core/ooa_streams
