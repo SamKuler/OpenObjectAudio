@@ -19,6 +19,35 @@ void write(const std::filesystem::path& path, const Bytes& bytes) {
     file.exceptions(std::ios::failbit | std::ios::badbit);
     file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
 }
+
+// Three presentations share a stereo/5.1 bed. The front pair has
+// different impulses from the encoded stereo pair.
+Bytes headphone_layers() {
+    using namespace iamf_fixture;
+    constexpr unsigned frame = 480;
+    auto out = ia_sequence_header();
+    append(out, lpcm_codec_config(1, frame));
+    append(out, layered_channel_element(10, 1, {0, 1, 2, 3}, {{1, 1, 1}, {2, 3, 1}},
+                                        ScalableParameters{50, 48000, frame, 0, 0, 51}));
+    for (unsigned mode : {0u, 1u, 2u}) {
+        MixElement bed{10, 30};
+        bed.headphones_rendering_mode = mode;
+        bed.binaural_filter_profile = 1;
+        append(out, mix_presentation_obu(100 + mode, 48000, {bed}, 31, {}, {0, 1}));
+    }
+    append(out, obu(temporal_delimiter, {}));
+    append(out, demixing_block(50, 0));
+    std::vector<std::int16_t> stereo(2 * frame), fronts(2 * frame), blank(frame);
+    stereo[2 * 17] = 8192;
+    stereo[2 * 29 + 1] = -4096;
+    fronts[2 * 460] = 4096;
+    fronts[2 * 473 + 1] = -8192;
+    append(out, lpcm_frame(0, stereo));
+    append(out, lpcm_frame(1, fronts));
+    append(out, lpcm_frame(2, blank));
+    append(out, lpcm_frame(3, blank));
+    return out;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -64,6 +93,7 @@ int main(int argc, char** argv) {
         write(dir / "entries.mp4", mp4::write(sequence, {.then = {mp4::presentations(-6 * 256)}, .roll = -2}));
         // Stereo, 3.1.2, 5.1.2 and 7.1.4 layers of one element.
         write(dir / "scalable.iamf", iamf_scalable::chain({}).bytes);
+        write(dir / "headphone-layers.iamf", headphone_layers());
         write(dir / "expanded-top-front.iamf", iamf_fixture::expanded_layout_stream(4, 1, 1));
         write(dir / "expanded-top4.iamf", iamf_fixture::expanded_layout_stream(6, 2, 2));
         write(dir / "expanded10293.iamf", iamf_fixture::expanded_layout_stream(13, 16, 8));

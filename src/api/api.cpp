@@ -29,12 +29,14 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
     if (q.required_flags &&
         !(q.feature == OOA_CAP_JOC &&
           (q.required_flags == OOA_JOC_PHASE_RATES || q.required_flags == OOA_JOC_PHASE_HALF_RATES)) &&
+        !(q.feature == OOA_CAP_IAMF_DECODE && q.required_flags == OOA_IAMF_HEADPHONE_LAYERS) &&
         !(q.feature == OOA_CAP_OAR_RENDER && q.required_flags == OOA_OAR_EXTENDED_TARGETS) &&
         !(q.feature == OOA_CAP_ADM_READ &&
           (q.required_flags == OOA_ADM_XML_GZIP || q.required_flags == OOA_ADM_OBJECT_CONTROLS)) &&
         !(q.feature == OOA_CAP_AC4_OAMD &&
           (q.required_flags == OOA_AC4_OAMD_WARP || q.required_flags == OOA_AC4_OAMD_TRIM ||
            q.required_flags == OOA_AC4_OAMD_LAYOUT_TRIM || q.required_flags == OOA_AC4_OAMD_SCREEN_TRIM ||
+           q.required_flags == OOA_AC4_OAMD_BALANCE ||
            q.required_flags == (OOA_AC4_OAMD_LAYOUT_TRIM | OOA_AC4_BIND_ZONES))) &&
         !(q.feature == OOA_CAP_AC4_DIRECT_LFE && q.required_flags == OOA_AC4_DIRECT_DUAL_LFE) &&
         !((q.feature == OOA_CAP_AC4_DIRECT_SLOTS || q.feature == OOA_CAP_AC4_AJOC_SLOTS) &&
@@ -52,7 +54,7 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
           q.required_flags == OOA_MPEGH_FD_BED_GROUPS) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED_DOWNMIX &&
           (q.required_flags == OOA_MPEGH_FD_DOWNMIX_EQ || q.required_flags == OOA_MPEGH_FD_ACTIVE_DOWNMIX ||
-           q.required_flags == OOA_MPEGH_FD_GROUP_DOWNMIX)) &&
+           q.required_flags == OOA_MPEGH_FD_GROUP_DOWNMIX || q.required_flags == OOA_MPEGH_FD_MAE)) &&
         !(q.feature == OOA_CAP_MPEGH_FD &&
           (q.required_flags == OOA_MPEGH_FD_EARCON || q.required_flags == OOA_MPEGH_FD_BASELINE)) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED && (q.required_flags == OOA_MPEGH_FD_BED_22_2 ||

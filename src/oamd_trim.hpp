@@ -7,6 +7,16 @@
 
 namespace ooa::detail {
 
+// OOA room v1. Each format supplies an already warped depth. Positive
+// balance moves the source towards the rear wall, negative to the front.
+inline double balanced_y(double y, double balance) noexcept {
+    return (1 - std::abs(balance)) * y + std::max(balance, 0.);
+}
+
+inline double balanced_y(double y, double z, double listener, double top_bottom) noexcept {
+    return balanced_y(y, std::lerp(listener, top_bottom, std::abs(z)));
+}
+
 // ETSI TS 103 448 tables A.1 and 7. Count middle-layer surrounds
 // (including wides) and upper speakers in the playback layout.
 struct TrimLayout {

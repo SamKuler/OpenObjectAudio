@@ -38,7 +38,11 @@ public:
         : mode_(mode), mae_(mae), downmix_layout_(downmix_layout),
           allow_22_2_(allow_22_2), allow_eq_(downmix_eq), metadata_at_end_(metadata_at_end),
           allow_active_(active_downmix), separate_beds_(separate_beds) {}
-    [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
+    [[nodiscard]] auto interaction_options() const noexcept {
+        auto options = mae_;
+        if (options && downmix_id_) options->downmix_id = downmix_id_;
+        return options;
+    }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
     [[nodiscard]] bool accepts_hoa() const noexcept {
@@ -80,6 +84,7 @@ public:
 
 private:
     std::string_view set_config(Bytes bytes, const MpeghEvent&);
+    std::string_view set_scene(const MpeghScene&);
     std::string_view set_downmix(Bytes bytes, const MpeghConfig&, std::vector<BedSpeaker>& bed);
     FdResult frame(Bytes bytes, const MpeghEvent&);
     FdResult filter_hops(std::span<float> input);
@@ -92,7 +97,7 @@ private:
     std::vector<float> gains_, mixed_;
     DownmixResponses responses_;
     std::optional<DownmixStft> stft_;
-    std::vector<float> partial_mix_;
+    std::vector<float> partial_mix_, pending_mae_gains_;
     FdResult pending_;
     bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, separate_beds_, active_{}, awaiting_scene_{};
     unsigned level_{}; // Effective resource level for the current scene.

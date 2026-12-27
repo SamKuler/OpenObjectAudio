@@ -227,10 +227,10 @@ void embedded_and_fragmented() {
     // OAMD extension and 17 fullband upmix signals plus an explicit LFE.
     const std::string prefix = "10 0000000100 0 1 1100 0 1 0 0 1 110 111 0 11 0000000000 0 000 0 0 01 00 "
                                "1 0 1 0 0 1 1 0 0010 0 0 0 0 10 0000 0001 0010 "
-                               "1 0 11001 1 1 0 ";
+                               "1 0 11001 1 1 ";
     const std::string suffix = "0 0 0 1 0 0000001111 0 0 1 01 0 10 00000000010 00000000000";
     const auto build = [&](const std::string& header) {
-        return packet(prefix + header + " 1111 0010 " + suffix, {1, 2});
+        return packet(prefix + "0 " + header + " 1111 0010 " + suffix, {1, 2});
     };
     const auto fragment = inspect(build("00000000"));
     CHECK(fragment.programs.at(0).rate_fraction == 4 && fragment.programs[0].version == 2);
@@ -238,7 +238,7 @@ void embedded_and_fragmented() {
     CHECK(a.ajoc && a.lfe && a.ajoc_downmix_count == 4 && a.object_count == 18);
     CHECK(a.ajoc_oamd_extension && a.ajoc_empty_oamd_extension && a.ajoc_distribute_bed);
     CHECK(fragment.substreams.at(1).byte_count == 0 && !fragment.substreams[1].audio_offset);
-    reject_toc(packet(prefix + "00000000 0011 " + suffix, {1, 2})); // Five static signals in four tracks.
+    reject_toc(packet(prefix + "0 00000000 0011 " + suffix, {1, 2})); // Five static signals in four tracks.
     // A headphone-only table carries no loudspeaker controls. Its
     // head-tracking flag must fit before the upmix count starts.
     const auto manual = inspect(build("01001011"));
@@ -246,6 +246,17 @@ void embedded_and_fragmented() {
     CHECK(hp.object_count == 18 && hp.ajoc_oamd_extension && !hp.ajoc_empty_oamd_extension);
     CHECK(hp.ajoc_oamd_control.mode == Ac4OamdControl::none);
     reject_toc(build("01001001"));
+
+    // Four-byte table. Config 0 sends top/bottom -1 and listener
+    // +1/16. The remaining eight defaults end exactly at the byte limit.
+    const auto balanced = inspect(packet(prefix + "1 100 1 00 00 10 00 11000 0 1111 1 0000 11111111 1111 0010 "
+                                         + suffix, {1, 2}));
+    const auto& controls = balanced.groups[0].audio[0].ajoc_oamd_control;
+    CHECK(controls.mode == Ac4OamdControl::unwarped && controls.configs[8].use_default);
+    CHECK(controls.configs[0].balance_top_bottom == -16 && controls.configs[0].balance_listener == 1);
+    // The sign and one of the four amount bits fit in this two-byte
+    // table. The remaining bits belong to the following upmix count.
+    reject_toc(packet(prefix + "1 000 1 00 00 10 00 10000 1 0 1111 0010 " + suffix, {1, 2}));
 }
 
 void external_groups() {

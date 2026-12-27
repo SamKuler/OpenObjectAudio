@@ -355,6 +355,14 @@ static void capabilities(const ooa_api_v1* api) {
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
 #endif
+#if OOA_ABI_MINOR >= 130
+    const char* iamf_layers = flag_query(api, OOA_CAP_IAMF_DECODE, OOA_IAMF_HEADPHONE_LAYERS,
+                                          130, supported[OOA_CAP_IAMF_DECODE]);
+    const char* mae_matrix = flag_query(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_MAE,
+                                        130, supported[OOA_CAP_MPEGH_FD_BED_DOWNMIX]);
+    const char* balance = flag_query(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_BALANCE,
+                                     130, supported[OOA_CAP_AC4_OAMD]);
+#endif
 #if OOA_ABI_MINOR >= 129
     const char* mpegh_fd_bed_groups = flag_query(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_GROUPS,
         129, supported[OOA_CAP_MPEGH_FD_BED]);
@@ -450,6 +458,11 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 130
+    printf(",\"iamf_headphone_layers\":%s", iamf_layers);
+    printf(",\"mpegh_fd_mae_downmix_matrix\":%s", mae_matrix);
+    printf(",\"ac4_oamd_balance\":%s", balance);
 #endif
 #if OOA_ABI_MINOR >= 129
     printf(",\"mpegh_fd_bed_groups\":%s", mpegh_fd_bed_groups);

@@ -131,9 +131,13 @@ class IamfTests(unittest.TestCase):
                 self.assertAlmostEqual(stereo.planes[c][n], bed.planes[c][n] * 10 ** (-12 * n / block / 20), delta=1e-6)
 
     def test_rendering_matches_the_c_consumer(self):
-        for presentation, target in ((0, "5.1"), (0, "binaural"), (200, "5.1")):
+        cases = [(full, p, t, 4 * block - 17 - 23) for p, t in ((0, "5.1"), (0, "binaural"), (200, "5.1"))]
+        if args.host_fixtures:
+            source = Path(args.host_fixtures) / "headphone-layers.iamf"
+            cases.extend((source, p, "binaural", 480) for p in (100, 101, 102))
+        for source, presentation, target, expected in cases:
             with self.subTest(presentation=presentation, target=target):
-                frames = self.decode(full.read_bytes(), presentation=presentation)
+                frames = self.decode(source.read_bytes(), presentation=presentation, target=target)
                 pcm = array.array("f")
                 raw = valid = drained = 0
                 with ooa.iamf.OarRenderer(self.library, frames[0], target) as renderer:
@@ -151,16 +155,42 @@ class IamfTests(unittest.TestCase):
                     channels = len(renderer.channels)
                     delay = renderer.delay_samples
                 out = self.work / f"c-{presentation}-{target}.f32"
-                call = subprocess.run([c_player, full, target, str(presentation), out], capture_output=True, text=True,
+                call = subprocess.run([c_player, source, target, str(presentation), out], capture_output=True, text=True,
                                       check=True)
                 summary = dict(item.split("=") for item in call.stdout.splitlines()[-1].split())
                 self.assertEqual((int(summary["raw_frames"]), int(summary["valid_frames"]),
                                   int(summary["drained_frames"]), int(summary["delay"])), (raw, valid, drained, delay))
-                self.assertEqual(valid, 4 * block - 17 - 23)
+                self.assertEqual(valid, expected)
                 self.assertEqual(len(pcm), (raw + drained) * channels)
                 self.assertEqual(pcm.tobytes(), out.read_bytes())
-                if target == "binaural":
+                if presentation == 100:
+                    # The authored stereo layer passes through directly in mode 0.
+                    self.assertEqual((delay, drained), (0, 0))
+                    self.assertEqual([(i, x) for i, x in enumerate(pcm) if x], [(34, 0.25), (59, -0.125)])
+                elif target == "binaural":
                     self.assertGreater(drained, 0)
+
+    def test_scalable_layer_selection_on_creation_and_reset(self):
+        if not args.host_fixtures:
+            self.skipTest("needs the scalable IAMF fixtures")
+        folder = Path(args.host_fixtures)
+        data = (folder / "headphone-layers.iamf").read_bytes()
+        with self.library.iamf_reader(presentation=100, target="binaural") as reader:
+            for index, (mode, target, channels) in enumerate((
+                (0, "binaural", 2), (1, "binaural", 6), (2, "binaural", 6),
+                (2, "2.0", 2), (0, None, 6), (0, "5.1", 6),
+            )):
+                if index:
+                    reader.reset(presentation=100 + mode, target=target)
+                frame, = reader.decode([data[:5], data[5:]])
+                self.assertEqual(frame.native().elements[0].signal_count, channels)
+                pcm = frame.scene().planes
+                self.assertEqual((pcm[0][17], pcm[1][29]), (0.25, -0.125) if channels == 2 else (0, 0))
+                frame.release()
+        with patch.object(self.library, "abi", (1, 129)):
+            with self.assertRaises(ooa.CapabilityError) as refused:
+                self.library.iamf_reader(target="binaural")
+            self.assertFalse(refused.exception.recognized)
 
     def test_oar_targets_require_the_negotiated_extension(self):
         frame = self.decode(full.read_bytes())[0]
@@ -355,6 +385,7 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--python-dir", type=Path, required=True)
     parser.add_argument("--c-player", type=Path, required=True)
+    parser.add_argument("--host-fixtures")
     parser.add_argument("--full", type=Path, required=True)
     parser.add_argument("--seek", type=Path, required=True)
     args, rest = parser.parse_known_args()

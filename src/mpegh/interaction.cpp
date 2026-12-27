@@ -222,13 +222,4 @@ std::string_view Interaction::select(std::optional<unsigned> preset_id,
     return {};
 }
 
-void Interaction::apply(std::span<float> pcm) const noexcept {
-    for (std::size_t channel = 0; channel < gains_.size(); ++channel) {
-        const auto gain = gains_[channel];
-        if (gain == 1.f) continue;
-        for (auto i = channel; i < pcm.size(); i += gains_.size())
-            pcm[i] = gain == 0.f ? 0.f : pcm[i] * gain;
-    }
-}
-
 } // namespace ooa::mpegh

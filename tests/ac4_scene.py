@@ -394,6 +394,34 @@ class Ac4Scene(unittest.TestCase):
                     phase = min(1, max(0, (b.start_sample+t-8)/513))
                     self.assertAlmostEqual(plane[t], level*x*phase, delta=2e-8)
 
+    def test_balance_keeps_bed_isf_and_lfe_stationary(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_direct_slots') and caps['oamd_render'] and caps['isf']):
+            self.skipTest('requires assigned direct objects and ISF')
+        from ac4_precision import point
+        from fixtures.ac4_adaptive import layout_trim, timing
+        from fixtures.ac4_direct import DYNAMIC, DYNAMIC_LFE, ISF_CONTINUE, assigned, bed_code, isf_config
+
+        # The two points bracket L/R and a split SR3100. The first
+        # substream also carries a dedicated low-frequency signal.
+        roles = (DYNAMIC_LFE, bed_code(0), isf_config(0), ISF_CONTINUE, DYNAMIC)
+        fields = timing(0, (0, 0)) + [(2, 3)] + point(0, 0, 0) + [(2, 3)]*6 + point(62, 62, 15)
+        controls = [(1, 1)] + layout_trim([(None, 8, 14, -16, 16)]*9)
+        outputs = []
+        for header in ([(0, 1)], controls):
+            unit = assigned(0, (1, 2, 2, 2, 1), roles, oamd=bits(header + fields))
+            with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True) as reader:
+                block, = reader.decode([unit])
+            audio, = render_objects(library, [block], layout='5.1.4')
+            outputs.append((block, audio))
+        (plain, before), (moved, after) = outputs
+        self.assertEqual((moved.pcm, moved.slots), (plain.pcm, plain.slots))
+        self.assertTrue(all(any(plain.pcm[i::9]) for i in range(9)))
+        for t, (left, right) in enumerate(zip(plain.pcm[1::9], plain.pcm[8::9])):
+            delta = {0: -left, 4: left*10**(-6/20), 7: right*10**(-15/20), 9: -right}
+            for ch in range(10):
+                self.assertAlmostEqual(after.planes[ch][t] - before.planes[ch][t], delta.get(ch, 0), delta=2e-8)
+
     def test_distributed_bed_presets(self):
         caps = library.capabilities()
         if not (caps.get('ac4_distributed_beds') and caps['oamd_render']):

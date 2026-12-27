@@ -4,8 +4,10 @@ import sys
 import unittest
 
 from fixtures import mpegh_bed as bed, mpegh_mae as mae, mpegh_oam as oam, mpegh_spread as spread
-from fixtures.mpegh_fd import N, align
-from mpegh_fd_cli import TRACK
+from fixtures import mpegh_downmix as dmx
+from fixtures.mpegh_fd import N, align, bits
+from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, mix
+from mpegh_fd_cli import MOVIE, TRACK
 from mpegh_mp4 import SYNC, TRIM, box, packet, wrap
 from mpegh_oam import ObjectFile
 
@@ -21,6 +23,16 @@ def scaled(reference, *decibels):
 
 def raw(config):
     return library.mpegh_reader(mae=True, bed=True, input_mode='access_unit', raw_config=config)
+
+
+def interactive_matrix(*, duplicate=False, embedded=True):
+    direct = dmx.matrix(FIVE_ONE, ASYMMETRIC, **ASYMMETRIC_CODING)
+    targets = [(9, 1, 2, [([0], direct)])]
+    if duplicate:
+        front = dmx.matrix(FIVE_ONE, {(0, 0): 0, (1, 1): 0})
+        targets.append((4, 1, 2, [([0], front)]))
+    ext = [(3, bits(mae.SURROUND))] if embedded else []
+    return bed.config(6, extensions=dmx.extensions(*ext, (1, dmx.downmix_config(targets))))
 
 
 class MaeHost(unittest.TestCase):
@@ -127,7 +139,6 @@ class MaeHost(unittest.TestCase):
 
     def test_baseline_switch_lengths(self):
         from fixtures.mpegh_downmix import extensions
-        from fixtures.mpegh_fd import bits
         from mpegh_lengths import element, lengths
         # Two complete signal groups switch on AU 1. The object's coded
         # history remains live while the default selection mutes its PCM.
@@ -219,6 +230,86 @@ class MaeHost(unittest.TestCase):
             self.assertEqual(reader.interaction().preset_id, 0)
             reader.select(controls=(Control(77, on=True),))
             self.check_pcm(next(output), dry[N:])
+
+    def require_matrix(self):
+        if library.abi < (1, 130) or not hasattr(library, 'can_decode_mpegh_mae_downmix_matrix'):
+            self.skipTest('interactive bed matrices require ABI 1.130')
+
+    def test_matrix_selects_source_conditions(self):
+        self.require_matrix()
+        options = dict(mae=True, bed=True, downmix_layout=2, input_mode='access_unit')
+        dry = bed.reference(6)
+        first, second = bed.frames(6)
+        path = dmx.linear(ASYMMETRIC, FIVE_ONE)
+        with library.mpegh_reader(raw_config=interactive_matrix(), **options) as reader:
+            state = reader.interaction()
+            self.assertEqual((state.preset_id, state.downmix_id), (7, 9))
+            self.assertEqual([(g.signal_indices, g.gain_db) for g in state.groups],
+                             [((2, 3, 4, 5), -3.5), ((0, 1), 0)])
+            a = reader.push(first)[1]
+            self.assertEqual((a.cicp_layout, a.cicp_speakers), (2, (0, 1)))
+            self.check_pcm(a, mix(scaled(dry[:N], 0, 0, -3.5, -3.5, -3.5, -3.5), path))
+            reader.select(controls=[Control(48, on=False), Control(77, gain_db=4)])
+            b = reader.push(second)[1]
+            self.check_pcm(b, mix(scaled(dry[N:], None, None, 4, 4, 4, 4), path))
+            reader.reset()
+            self.check_pcm(reader.push(first)[1], mix(scaled(dry[:N], None, None, 4, 4, 4, 4), path))
+
+        # Two matrices share CICP 2. Only ID 9 has a preset extension.
+        cfg = interactive_matrix(duplicate=True)
+        for identifier in (None, 5):
+            with self.assertRaises(ooa.Error) as err:
+                library.mpegh_reader(downmix_id=identifier, raw_config=cfg, **options)
+            self.assertEqual(err.exception.status_name, 'unsupported')
+        with library.mpegh_reader(downmix_id=4, raw_config=cfg, **options) as reader:
+            self.assertEqual(reader.interaction().downmix_id, 4)
+            self.check_pcm(reader.push(first)[1], scaled(dry[:N], 6, 6))
+
+    def test_matrix_switch_before_shared_routes(self):
+        self.require_matrix()
+        # Both pairs feed the same L/R outputs. The second pair uses
+        # different frequencies and retains its overlap while muted.
+        _, frames, dry = bed.separate_groups(103)
+        matrix = dmx.matrix(dmx.STEREO, {(0, 0): -3, (1, 1): -3})
+        cfg = dmx.grouped_config((2, 2), [([1, 0], matrix)])
+        with library.mpegh_reader(mae=True, bed=True, downmix_layout=2) as reader:
+            data = mhas(cfg, mae.MIXED, *frames)
+            output = reader.decode(data[i:i+3] for i in range(0, len(data), 3))
+            self.check_pcm(next(output), scaled(dry[:N], -6, -6))
+            reader.select(controls=[Control(7, switch_group=True, member=77, gain_db=3)])
+            b, = output
+            self.check_pcm(b, [row[2:] for row in dry[N:]])
+            reader.reset()
+            # A scene sized to the two target channels misses two source slots.
+            with self.assertRaises(ooa.Error) as err:
+                list(reader.decode([mhas(cfg, mae.STEREO, *frames)]))
+            self.assertEqual(err.exception.status_name, 'unsupported')
+
+    def test_matrix_eq_and_final_overlap(self):
+        self.require_matrix()
+        # A stereo group on either side of a filtered 5.1 bed stays muted.
+        # The hidden AU primes EQ at -6 dB. The final selection is made
+        # after AU 1 was accepted, so the last hop still uses +4 dB.
+        cfg, frames = dmx.grouped_eq(preroll=True)
+        scene = mae.scene([mae.group(77, range(2, 8)), mae.group(48, (0, 1, 8, 9), on=False)],
+                          [mae.preset(7, 77, gain=179)], maximum=9)
+        with library.mpegh_reader(mae=True, bed=True, downmix_layout=2, downmix_eq=True) as reader:
+            reader.push(packet(1, cfg))
+            reader.push(packet(3, scene))
+            self.assertIsNone(reader.push(packet(2, frames[0]))[1])
+            reader.select(controls=[Control(77, gain_db=4)])
+            reader.push(TRIM)
+            a = reader.push(packet(2, frames[1]))[1]
+            reader.select(controls=[Control(77, on=False)])
+            b = reader.finish()
+            self.assertIs(reader.finish(), ooa.END)
+        self.assertEqual((a.access_unit, a.preroll_count, b.access_unit, b.trim_start), (0, 1, 1, 96))
+        source = bed.synthesize(6, (0, 0, 1, None))[:3*N + 256]
+        gained = scaled(source[:2*N], *[-6]*6) + scaled(source[2*N:], *[4]*6)
+        filtered = [dmx.filter_input(x, bands) for x, bands in zip(zip(*gained), dmx.frequency_bands())]
+        expected = mix(zip(*filtered), dmx.frequency_matrix())
+        self.check_pcm(a, expected[N:2*N])
+        self.check_pcm(b, expected[2*N+96:])
 
     def test_switch_after_multiple_channel_groups(self):
         if library.abi < (1, 129):
@@ -318,6 +409,50 @@ class MaeHost(unittest.TestCase):
 
 
 class MaeCli(ObjectFile):
+    def test_matrix_direct_and_selected_id(self):
+        dry = bed.reference(6)
+        first, second = bed.frames(6)
+        options = ('--downmix-layout', '2')
+        stream = mhas(interactive_matrix(embedded=False), mae.SURROUND, first, second)
+        info, pcm = self.decode(stream, *options, profile='mpegh-mae')
+        self.assertEqual((info['mae_downmix_id'], info['downmix_id'], info['mae_preset_id']), (9, 9, 7))
+        source = scaled(dry, 0, 0, -3.5, -3.5, -3.5, -3.5)
+        bed.compare(2, pcm, mix(source, dmx.linear(ASYMMETRIC, FIVE_ONE)))
+        self.decode(stream, *options, '--downmix-id', '4', profile='mpegh-mae', reject=True)
+        alternate = mhas(interactive_matrix(embedded=False, duplicate=True), mae.SURROUND, first, second)
+        info, pcm = self.decode(alternate, *options, '--downmix-id', '4', profile='mpegh-mae')
+        self.assertEqual((info['mae_downmix_id'], info['downmix_id']), (4, 4))
+        bed.compare(2, pcm, scaled(dry, 6, 6))
+
+    def test_active_matrix_and_movie(self):
+        # Two identical tones have the same EQ. After MAE and the matrix
+        # the paths are 0 and +2 dB, so each band has constant power ratio.
+        filters = [(0, [(200, 1, 6)])]
+        matrix = dmx.matrix(dmx.STEREO, {(0, 0): 0, (1, 0): -4}, outputs=(2,), symmetric=[False],
+                            equalizer=dmx.equalizers(filters, [0, 0]))
+        target = dmx.downmix_config([(9, 1, 1, [([0], matrix)])], passive=False)
+        scene = mae.scene([mae.group(48, (0,)), mae.group(77, (1,))], [mae.preset(7, 77, gain=203)])
+        tones = [bed.audio_bits(2, i, sequence='S', frequencies=(4,)) * 2 for i in (0, 1)]
+        first = align('1' + oam.roll(align('10' + tones[0])) + tones[0])
+        second = align('00' + tones[1])
+        dry = [x for x, _ in bed.synthesize(2, (0, 0, 1, None))[:3*N+256]]
+        filtered = dmx.filter_input(dry, dmx.frequency_bands(filters, [0])[0])
+        expected = [(x * (1 + 10**.2)**.5,) for x in filtered[N:]]
+        for raw in (True, False):
+            items = [(1, target), (3, bits(scene))] if raw else [(1, target)]
+            cfg = bed.config(2, preroll=True, extensions=dmx.extensions(*items))
+            units = [first, second] if raw else [mhas(cfg, scene, first), packet(2, second)]
+            boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg) if raw else b''
+            for start in (None, 2**35):
+                base = (start or 0) + N-35
+                movie, _ = wrap(*units, codec=b'mha1' if raw else b'mhm1', boxes=boxes, start=start,
+                                sync=[True, False], edits=[(201, base)], edit_version=1)
+                for clock, rows in ((TRACK, expected), (MOVIE, expected[N-35:N+166])):
+                    info, pcm = self.decode(movie, *clock, '--downmix-layout', '1', '--active-downmix',
+                                            '--downmix-eq', profile='mpegh-mae')
+                    self.assertEqual((info['downmix_id'], info['mae_preset_id'], info['frames']), (9, 7, len(rows)))
+                    bed.compare(1, pcm, rows)
+
     def test_mhas_and_mhm1(self):
         cfg = oam.config(True)
         first, second = oam.frames(True)

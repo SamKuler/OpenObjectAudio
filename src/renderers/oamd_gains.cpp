@@ -248,16 +248,14 @@ double trim_db(const OamdTrimConfig& trim, const Target& target, const XYZ& posi
 
 static double warped_y(double y, bool warp) { return warp ? std::min(1., 2 * y) : y; }
 
-// Listener and top/bottom balance converge on the front or rear wall after warp.
 double controlled_y(double y, bool warp, double balance) {
-    return (1 - std::abs(balance)) * warped_y(y, warp) + std::max(balance, 0.);
+    return detail::balanced_y(warped_y(y, warp), balance);
 }
 
 namespace {
 double room_y(const XYZ& position, bool warp, const OamdTrimConfig& trim) {
-    const double balance = std::lerp(trim.balance_listener.value_or(0.), trim.balance_top_bottom.value_or(0.),
-                                     std::abs(position[2]));
-    return controlled_y(position[1], warp, balance);
+    return detail::balanced_y(warped_y(position[1], warp), position[2],
+                              trim.balance_listener.value_or(0.), trim.balance_top_bottom.value_or(0.));
 }
 
 // S420 Table B.10, transformed from ADM into native room coordinates.

@@ -145,9 +145,12 @@ class ChannelBeds(unittest.TestCase):
         # a 5.1 to stereo matrix which entirely drops its centre input.
         cue = mono_cue((12000, -6000))
         matrix = dmx.matrix(tuple(range(6)), {(0, 0): 0, (1, 1): 0})
-        ext = dmx.extensions((1, dmx.downmix_config([(9, 1, 2, [([0], matrix)])])))
+        downmix = dmx.downmix_config([(4, 1, 2, [([0], matrix)])])
+        ext = dmx.extensions((1, downmix))
+        combined = dmx.extensions((1, downmix), (3, bits(mpegh_mae.SURROUND)))
         for mode, options, cfg, audio, bed, gain in (
                 ('mpegh-mae', (), mpegh_mae.embedded(), frames(2, sequence='P')[0], 2, 10**0.3),
+                ('mpegh-mae', ('--downmix-layout', '2'), config(6, extensions=combined), frames(6)[0], 6, 10**0.3),
                 ('mpegh-fd', ('--downmix-layout', '2'), config(6, extensions=ext), frames(6)[0], 6, 1)):
             data = packet(1, cfg) + cue + packet(2, audio)
             _, mixed = self.decode(data, *options, *MIX, mode=mode)

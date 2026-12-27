@@ -2067,7 +2067,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     if (mae) {
         if (!decoder.interaction()) throw std::runtime_error("missing MPEG-H interaction scene");
         const auto preset = decoder.interaction()->preset_id();
-        if (mae->downmix_id) summary << R"(,"mae_downmix_id":)" << *mae->downmix_id;
+        if (const auto id = decoder.interaction_options()->downmix_id) summary << R"(,"mae_downmix_id":)" << *id;
         summary << R"(,"mae_preset_id":)" << (preset ? std::to_string(*preset) : "null");
     }
     if (const auto id = decoder.downmix_id()) {
@@ -2725,10 +2725,10 @@ constexpr const char* usage =
     "    HOA supports ambient and scalar vector signals.\n"
 #endif
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
-    "    --downmix-id 0..127 selects MAE preset conditions only, preserving all signal slots.\n"
+    "    --downmix-id 0..127 selects MAE preset conditions. With a matrix, its ID must match.\n"
     "    mpegh-fd exports 22.2 in CICP 13 table order or the declared order of its 24 indices.\n"
     "    LFE2 (26) and LFE3 (36) keep their identities in either order.\n"
-    "    mpegh-fd --downmix-layout CICP applies a coded bed matrix to a smaller speaker layout.\n"
+    "    mpegh-fd and mpegh-mae accept --downmix-layout CICP to apply a coded bed matrix.\n"
     "    --metadata-timing ooa-end applies dependent OAM or fixed ambient HOA updates on their last fragment.\n"
     "    --downmix-eq enables frequency-selective input EQ and compensates the filter delay.\n"
     "    --active-downmix allows authored active matrices with a one-AU lookahead.\n"
@@ -2920,6 +2920,7 @@ int ooa_streams_main(int argc, char** argv) {
 #else
     constexpr bool fd = false;
 #endif
+    const bool fd_bed = fd && (format == "mpegh-fd" || format == "mpegh-mae");
     const bool loro = format == "dts-xll-loro";
     const bool xll = format == "dts-xll" || loro;
     const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || xll));
@@ -2986,11 +2987,11 @@ int ooa_streams_main(int argc, char** argv) {
             continue;
         }
 #endif
-        if (fd && format == "mpegh-fd" && !downmix_eq && std::string_view(argv[i]) == "--downmix-eq") {
+        if (fd_bed && !downmix_eq && std::string_view(argv[i]) == "--downmix-eq") {
             downmix_eq = true;
             continue;
         }
-        if (fd && format == "mpegh-fd" && !active_downmix && std::string_view(argv[i]) == "--active-downmix") {
+        if (fd_bed && !active_downmix && std::string_view(argv[i]) == "--active-downmix") {
             active_downmix = true;
             continue;
         }
@@ -3000,7 +3001,7 @@ int ooa_streams_main(int argc, char** argv) {
         }
         ++next;
         if (fd && !metadata_at_end && std::string_view(argv[i]) == "--metadata-timing") {
-            if (std::string_view(argv[i + 1]) != "ooa-end" || format == "mpegh-fd" || format == "mpegh-mae") {
+            if (std::string_view(argv[i + 1]) != "ooa-end" || fd_bed) {
                 std::cerr << "expected --metadata-timing ooa-end with MPEG-H objects or HOA\n";
                 return 2;
             }
@@ -3264,8 +3265,7 @@ int ooa_streams_main(int argc, char** argv) {
             return 2;
         }
 #ifdef OOA_HAVE_MPEGH_FD
-        if (fd && (format == "mpegh-fd" || format == "mpegh-mae") && !mix_earcons &&
-            std::string_view(argv[i]) == "--earcon-mix") {
+        if (fd_bed && !mix_earcons && std::string_view(argv[i]) == "--earcon-mix") {
             if (std::string_view(argv[i + 1]) != "ooa-v1") {
                 std::cerr << "expected --earcon-mix ooa-v1\n";
                 return 2;
@@ -3274,7 +3274,7 @@ int ooa_streams_main(int argc, char** argv) {
             continue;
         }
 #endif
-        if (fd && format == "mpegh-fd" && !downmix_layout && std::string_view(argv[i]) == "--downmix-layout") {
+        if (fd_bed && !downmix_layout && std::string_view(argv[i]) == "--downmix-layout") {
             if (parse_count(argv[i + 1], downmix_layout) && *downmix_layout > 0 && *downmix_layout < 64) continue;
             std::cerr << "expected an MPEG-H downmix target layout in 1..63\n";
             return 2;

@@ -63,9 +63,8 @@ inline CommonExtension read_common_extension(BitReader& bits) {
             for (auto& cfg : extension.control.configs) {
                 cfg.use_default = read();
                 if (cfg.use_default || read()) continue; // b_disable_trim
-                // §3.4: [0] arrives first. [4] is centre, [3] surround, [2] height.
+                // §3.4: [0] arrives first. §6.2.8.9 sends values in reverse index order.
                 const auto flags = read(5);
-                if (flags & 0b11000) return unsupported; // Balance.
                 if (flags & 1) cfg.centre = static_cast<std::uint8_t>(read(4));
                 if (flags & 2) {
                     cfg.surround = static_cast<std::uint8_t>(read(4));
@@ -75,6 +74,12 @@ inline CommonExtension read_common_extension(BitReader& bits) {
                     cfg.height = static_cast<std::uint8_t>(read(4));
                     if (cfg.height < 4) return unsupported;
                 }
+                const auto balance = [&]() {
+                    const int sign = read() ? 1 : -1;
+                    return static_cast<std::int8_t>(sign * (static_cast<int>(read(4)) + 1));
+                };
+                if (flags & 8) cfg.balance_top_bottom = balance();
+                if (flags & 16) cfg.balance_listener = balance();
             }
         }
     }

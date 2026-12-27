@@ -127,10 +127,10 @@ class Ac4Block:
     identifies PCM channel i, including any leading LFE and LFE2 signals.
     distribute_bed_channels is the distribution flag of the selected
     bed, False for other signals and for libraries before ABI 1.112.
-    trim_layout identifies the loudspeaker layout used for dynamic
-    update gains, or None for layout-independent binding.
+    trim_layout selects the loudspeaker configuration for dynamic
+    point trim and balance, or None for layout-independent binding.
     trim_screen holds the optional playback screen used for those gains.
-    Positions retain the room coordinates after warp, before screen scaling.
+    Positions include warp and balance, before screen scaling.
     """
 
     epoch: int

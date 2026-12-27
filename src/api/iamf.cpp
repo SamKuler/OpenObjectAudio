@@ -3,8 +3,8 @@
 
 #ifdef OOA_HAVE_IAMF
 struct ooa_iamf_reader {
-    explicit ooa_iamf_reader(ooa::IamfReaderConfig config)
-        : reader(std::make_unique<ooa::IamfReader>(config)), epoch(config.epoch) {}
+    ooa_iamf_reader(ooa::IamfReaderConfig config, ooa::IamfPlayback playback)
+        : reader(std::make_unique<ooa::IamfReader>(config, playback)), epoch(config.epoch) {}
     std::unique_ptr<ooa::IamfReader> reader;
     uint64_t epoch;
     std::shared_ptr<const std::vector<ooa::IamfElementInfo>> elements;
@@ -43,13 +43,14 @@ ooa_status new_reader(const ooa_iamf_config* config, std::unique_ptr<ooa_iamf_re
     auto s = input(config, in, sizeof(uint32_t));
     if (s != OOA_OK)
         return s;
-    if (in.required_flags)
+    if (in.required_flags & ~OOA_IAMF_HEADPHONE_LAYERS)
         return OOA_UNSUPPORTED;
+    const bool headphones = in.required_flags & OOA_IAMF_HEADPHONE_LAYERS;
     if (in.presentation_id_known > 1)
         return OOA_INVALID_ARGUMENT;
     if (in.presentation_id_known && in.struct_size < OOA_END_FIELD(ooa_iamf_config, presentation_id))
         return OOA_ABI_MISMATCH;
-    if (in.playback_sound_system_known > 1)
+    if (in.playback_sound_system_known > 1 || (headphones && in.playback_sound_system_known))
         return OOA_INVALID_ARGUMENT;
     if (in.playback_sound_system_known && in.struct_size < OOA_END_FIELD(ooa_iamf_config, playback_sound_system))
         return OOA_ABI_MISMATCH;
@@ -60,7 +61,8 @@ ooa_status new_reader(const ooa_iamf_config* config, std::unique_ptr<ooa_iamf_re
         native.playback_sound_system = in.playback_sound_system;
     native.epoch = in.epoch;
     native.start_sample = in.start_sample;
-    out = std::make_unique<ooa_iamf_reader>(native);
+    const auto playback = headphones ? ooa::IamfPlayback::headphones : ooa::IamfPlayback::speakers;
+    out = std::make_unique<ooa_iamf_reader>(native, playback);
     return OOA_OK;
 }
 template <class F> ooa_status advance(ooa_iamf_reader* r, F op) {

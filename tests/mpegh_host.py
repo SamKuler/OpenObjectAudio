@@ -107,7 +107,7 @@ class Availability(unittest.TestCase):
         feature = 'mpegh_fd_bed_downmix'
         if feature not in ooa.FEATURES:
             self.skipTest('older installed Python package')
-        for mode in ({}, dict(objects=True), dict(hoa=True), dict(bed=True, mae=True)):
+        for mode in ({}, dict(objects=True), dict(hoa=True)):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 library.mpegh_reader(downmix_layout=2, **mode)
         for target, error in ((False, TypeError), (0, ValueError), (64, ValueError)):
@@ -118,6 +118,19 @@ class Availability(unittest.TestCase):
                 library.mpegh_reader(bed=True, downmix_layout=2)
             self.assertEqual((missing.exception.feature, missing.exception.recognized),
                              (feature, library.abi >= (1, 108)))
+
+    def test_interactive_matrix_options(self):
+        if not hasattr(library, 'can_decode_mpegh_mae_downmix_matrix'):
+            self.skipTest('older installed Python package')
+        enabled = not args.disabled and library.abi >= (1, 130)
+        self.assertIs(library.can_decode_mpegh_mae_downmix_matrix(), enabled)
+        with self.assertRaises(ValueError):
+            library.mpegh_reader(bed=True, mae=True, downmix_layout=2, separate_beds=True)
+        if not enabled:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                library.mpegh_reader(bed=True, mae=True, downmix_layout=2)
+            self.assertEqual((missing.exception.feature, missing.exception.recognized),
+                             ('mpegh_fd_mae_downmix_matrix', library.abi >= (1, 130)))
 
     def test_downmix_eq_options(self):
         if not hasattr(library, 'can_decode_mpegh_downmix_eq'):
@@ -623,6 +636,17 @@ class MpeghHost(unittest.TestCase):
         for i, block in enumerate(blocks):
             self.assertEqual((block.cicp_layout, block.cicp_speakers, block.bed_channels), (6, FIVE_ONE, 6))
             self.check_reference(block, rows[i*N:(i+1)*N], mpegh_bed.LAYOUTS[6])
+
+        if library.abi >= (1, 130) and hasattr(ooa, 'MPEGH_FD_MAE'):
+            from fixtures import mpegh_mae as mae
+            # Muting Bfr (source 23) leaves its co-located LFE3 active.
+            scene = mae.scene([mae.group(1, range(23), contiguous=True), mae.group(2, (23,), on=False)],
+                              maximum=23)
+            data = packet(1, config) + packet(3, scene) + packet(2, mpegh_explicit.au(src, 0))
+            with library.mpegh_reader(bed=True, mae=True, downmix_layout=6) as reader:
+                muted, = reader.decode([data])
+                self.assertEqual(reader.interaction().groups[1].signal_indices, (23,))
+            self.check_reference(muted, [(row[0], 0., *row[2:]) for row in rows[:N]], mpegh_bed.LAYOUTS[6])
 
         # Moving the second dedicated LFE to the lower left full-band
         # slot is an invalid assignment even though both share an angle.

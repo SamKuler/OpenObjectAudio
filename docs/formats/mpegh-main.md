@@ -99,7 +99,7 @@ ABI 1.128 起，以 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 和单个标志 `OOA_MPEGH_F
 
 ## 场景交互
 
-`mpegh-mae` 读取一个或多个声道组，`mpegh-oam-mae` 读取一组或[多组点对象](#多对象组)及可选的前置声床。两者导出应用初始选择后的信号，保留所有原始 PCM 槽。初始预设取最小 ID，文件摘要中的 `mae_preset_id` 给出该值。没有预设时采用组默认值并报告 `null`。C 和 Python 读取器还能在帧间切换选择，支持带扩散的对象。
+`mpegh-mae` 读取一个或多个声道组，`mpegh-oam-mae` 读取一组或[多组点对象](#多对象组)及可选的前置声床。两者默认保留所有原始 PCM 槽，`mpegh-mae` 还可将选中的信号送入[声床下混矩阵](#场景交互与编码矩阵)。初始预设取最小 ID，文件摘要中的 `mae_preset_id` 给出该值。没有预设时采用组默认值并报告 `null`。C 和 Python 读取器还能在帧间切换选择，支持带扩散的对象。
 
 - **场景来源**。在第一个 AU 前，从 MHAS 类型 3 包或配置扩展 3 取得[场景目录](mpegh.md#场景与帧)。裸 AU 必须带内嵌场景配置。重复相同的无场景配置后，独立场景须重新出现。等待期间暂停交互，收到同一场景后沿用原选择。切换到不同场景需重置读取器。
 - **信号与组**。当前单流子集要求组覆盖所有逻辑信号。元数据元素 ID 从 0 开始，先列声床，再列对象。移位声道对先恢复顺序，组内成员的列举顺序不改变 PCM。每个切换组接管成员的开关。开启时只播放当前成员，关闭时保留所选 ID。成员须覆盖完整信号组，且只属于一个切换组。参见 [ISO/IEC 23008-9 §5.31](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=44) 和 [ATSC A/342-3 §4.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=9)。
@@ -116,7 +116,26 @@ ABI 1.128 起，以 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 和单个标志 `OOA_MPEGH_F
 - 在原始 OAM 目标上加角度偏移。超过极点时将仰角折回，方位再加 180°，最后归入 [−180°,180°]。位置变化沿用[增益插值时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1665)。起播以首个调整后的目标为起点，随后从上一次实际解码的目标过渡。预卷与完全裁掉的 AU 也会更新该起点。改选和失败重试均保留上一个目标。原始差分预测与组偏移分开保存。
 - 例如第一帧的目标为 (15°, 0°, 1)，预设原码 (138, 30, 13) 使目标变为 (30°, −6°, 2)。切到 (−15°, +18°, 0.5) 后，下一目标 (7.5°, 9°, 1) 调整为 (−7.5°, 27°, 0.5)。上一端点保持 (30°, −6°, 2)。
 
-**下混条件。** `ooa streams decode mpegh-oam-mae scene.mhas selected.f32le --downmix-id 2` 选择目标 ID 2 对应的条件。选项也适用于 `mpegh-mae`。ID 范围 0–127。命中时整套替换基础条件，未命中沿用基础条件。相同 ID 有多套条件时返回不支持。显式指定时摘要中给出 `mae_downmix_id`。这些条件只控制原有信号的选择与属性，输出槽位和数量保持原样。码流自带的声床矩阵见[声床下混矩阵](#声床下混矩阵)，目前不与场景交互同时使用。
+**下混条件。** `ooa streams decode mpegh-oam-mae scene.mhas selected.f32le --downmix-id 2` 选择目标 ID 2 对应的条件。选项也适用于 `mpegh-mae`。单独指定 ID 时范围为 0–127，输出槽位和数量保持原样。命中时整套替换基础条件，未命中沿用基础条件。相同 ID 有多套条件时返回不支持。摘要中的 `mae_downmix_id` 给出所选 ID。
+
+### 场景交互与编码矩阵
+
+纯声床节目可在 MAE 选择后应用[编码矩阵](#声床下混矩阵)。按目标 CICP 布局选择矩阵，矩阵的 `downmixId` 同时选择预设条件。一个布局有多个 ID 时，用 `--downmix-id` 指定其中一个。布局与 ID 必须同时匹配。以下两条命令分别选择立体声和编号 9 的 5.1 下混。
+
+```sh
+ooa streams decode mpegh-mae bed.mhas stereo.f32le --downmix-layout 2
+ooa streams decode mpegh-mae bed.mp4 surround.f32le --coded-stream 1 --downmix-layout 6 --downmix-id 9 --downmix-eq --active-downmix
+```
+
+ABI 1.130 起，使用 `OOA_CAP_MPEGH_FD_BED_DOWNMIX` 和单个查询标志 `OOA_MPEGH_FD_MAE` 检查能力。创建时组合 `OOA_MPEGH_FD_BED | OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_BED_DOWNMIX`，设置 `downmix_layout`。指定 ID 时追加 `OOA_MPEGH_FD_MAE_DOWNMIX` 和 `downmix_id`。交互视图至少覆盖 `downmix_id`，返回实际选定的矩阵 ID。Python 使用 `library.mpegh_reader(bed=True, mae=True, downmix_layout=2)`。文件摘要中 `mae_downmix_id` 与 `downmix_id` 相同。
+
+- **源信号。** C 的 `signal_mask` 和 Python 的 `signal_indices` 指向下混前的逻辑槽，包含所有声道组。按[预处理与格式转换的顺序](https://www.iis.fraunhofer.de/content/dam/iis/en/doc/ame/Conference-Paper/BleidtR-IEEE-2017-Development-of-MPEG-H-TV-Audio-System-for-ATSC-3-0.pdf#page=12)，每个源信号先应用组开关和增益，再做输入均衡与下混。文件摘要的 `downmix_matrix` 仅含编码增益和均衡器整体增益。输出 PCM、扬声器顺序与场景均描述目标声床。
+- **交互时刻。** 选择在下一个完整输入 AU 生效。启用[主动下混](#主动下混)或频率相关均衡时，首个 AU 的选择也用于冷启动预卷。跨界分析窗分别使用相邻 AU 的输入增益，因此前一个输出 AU 的末段也可能受到下一段输入的影响。结束时用最后一个已接收 AU 的增益处理合成尾部。最后一次推送后再改选，已接收的信号保持原来的选择。
+- **位置。** 声床采用矩阵的固定扬声器几何。[Fraunhofer](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L1350-L1386)和 [Ittiam](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_metadata_preprocessor.c#L1213-L1220)均将角度偏移施加到对象元数据。声床位置交互仍缺少可核验的转换规则。
+
+[自写向量](../../tests/mpegh_mae.py)覆盖同布局按 ID 选矩阵、共享矩阵的两组立体声切换、三组声床的预卷与流尾增益、普通及分片 MP4 中的 `mha1` 和 `mhm1` 跨帧剪辑。主动模式下，两路同相信号使用相同的 200 Hz 均衡器，经过组增益及编码矩阵后分别为 0 dB 和 +2 dB。单声道输出逐样本对照直接余弦合成、时域卷积及功率增益 $\sqrt{1+10^{0.2}}$。
+
+另对[三个声道组](../../tests/fixtures/mpegh_downmix.py)连续解码 6 个 AU。两组立体声共用一份矩阵，中间的 5.1 声床使用带均衡器的独立矩阵。逐 AU 改变三组增益与静音，组合 6 种控制起点、LC 与 Baseline、预卷开关及主动与被动下混，共 48 例。589,824 个输出值相对独立余弦合成与 FFT 计算的最大绝对差小于 5.62×10⁻⁸，重置后重播逐位相同。
 
 ## 声道元素位数
 
@@ -428,7 +447,7 @@ ABI 1.127 起，使用 `OOA_CAP_MPEGH_FD_BED_DOWNMIX` 和单个查询标志 `OOA
 | 被动 | 35 | 872,448 | < 2.99×10⁻⁸ | < 6.88×10⁻⁵ |
 | 主动 | 35 | 872,448 | < 1.84×10⁻⁸ | < 1.016×10⁻⁴ |
 
-[文件测试](../../tests/mpegh_downmix.py)还核对 `mha1` 与 `mhm1` 的普通、分片 MP4 跨帧剪辑。[宿主测试](../../tests/mpegh_host.py)核对重置、裁剪、预卷和延迟交付。多组模式限完整编码矩阵，MAE 选择、对象混合节目和规则下混另行验收。
+[文件测试](../../tests/mpegh_downmix.py)还核对 `mha1` 与 `mhm1` 的普通、分片 MP4 跨帧剪辑。[宿主测试](../../tests/mpegh_host.py)核对重置、裁剪、预卷和延迟交付。多组模式限完整编码矩阵，可叠加[MAE 选择](#场景交互与编码矩阵)。对象混合节目和规则下混另行验收。
 
 ### 输入均衡器
 
@@ -513,13 +532,15 @@ CICP 13 的 [24 路输入顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob
 - 稀疏矩阵的零游程码中，Fraunhofer 以 0 计头部、以 1 结束（[DecodeFlatCompactMatrix](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L351-L376)），与两者的增益码一致。libmpegh 在[此处](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L292-L323)以 1 计头部。OOA 采用 Fraunhofer 的读法。
 - 直接增益取 `maxGain − index / 2^precisionLevel` dB，低于最小值时静音。OOA 与 [libmpegh](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L113-L147) 使用相同的计算方式。Fraunhofer 4448b69 的[直接码分支](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L378-L404)把整数 dB 写入带 23 位小数的字段，[线性换算](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L734-L754)时衰减和显式静音都可能变成接近 0 dB 的增益。
 
-执行矩阵时，按 [ISO/IEC 23008-9 §5.29.2](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=41) 检查集合内所有 `downmixId`，取值为 1–126 且互异。目标布局须匹配唯一的 `downmixId`。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、任一声道组缺少矩阵或被分配到多份矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
+执行矩阵时，按 [ISO/IEC 23008-9 §5.29.2](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=41) 检查集合内所有 `downmixId`，取值为 1–126 且互异。目标布局和[可选的 MAE 下混 ID](#场景交互与编码矩阵)须匹配唯一条目。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、任一声道组缺少矩阵或被分配到多份矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。矩阵适用于纯声床节目。
 
 文件工具的输出摘要中，`downmix_id` 标识所选目标，`downmix_source_speakers` 列出矩阵行对应的源扬声器索引。源角度没有对应索引时，该项为 `null`，摘要同时给出等长的 `downmix_source_positions`。其中角度项含 `azimuth`、`elevation`（度）和 `lfe`（布尔值），已有索引的项为 `null`。`cicp_speakers` 列出各列对应的目标扬声器索引，`downmix_matrix` 给出含输入均衡器整体增益的固定线性系数。`profile` 保持 `mpegh_bed_fd`，`channels`、`cicp_layout`、`speakers` 描述输出。
 
 宿主可通过 [C ABI 1.108](../HOST_API.md) 的 `OOA_MPEGH_FD_BED_DOWNMIX` 或 Python 的 `library.mpegh_reader(bed=True, downmix_layout=2)` 选择目标。矩阵明细由文件工具报告。Python 的 `block.scene()` 将目标方向绑定为 `DirectSpeakers`。同名输出按角色直送，例如 CICP 19 的后方对在侧方对之前，7.1.4 渲染器按侧方、后方顺序交付。
 
 ### 矩阵与 PCM 对照
+
+**直接码与交互增益。** 将 5.1 的 6 路信号送到立体声，每条路径依次使用 +2 至 −16 dB 的全部直接码及静音码，步长 1、0.5 和 0.25 dB。共 132 份矩阵。[libmpegh f7ff0ac](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L583-L1038) 逐份消费准确位数，1,584 个线性增益相对指定值最大绝对差小于 4.71×10⁻⁸。第一帧由[预设 7](../../tests/fixtures/mpegh_mae.py)对中置、低频和环绕施加 −3.5 dB，第二帧由宿主静音前置对并将其余四路改为 +4 dB。以直接余弦合成和上述组增益乘以 libmpegh 解析的矩阵，540,672 个输出值与 libooa 的最大绝对差小于 4.58×10⁻⁸。相同增益改用 Rice 码后，libooa 的 PCM 逐位相同。此处外部解码器仅用于矩阵解析。
 
 [单组回归](../../tests/mpegh_downmix.py)将 CICP 3 的中置送往立体声，左路固定 0 dB，右路独立编码。在 −6 至 0 dB、步长 1 dB 的配置中，右路直接码从 `110` 改为 `111`，增益从 0.501187 降到精确零。两种状态下 OOA 的直接码与 Rice 码输出各自逐样本相同。Fraunhofer 4448b69 对两种直接码均输出与左路相同的 PCM，Rice 码则分别得到 0.501177 和零。差异发生在已连接单元内的显式增益，未连接的单元仍保持静音。
 

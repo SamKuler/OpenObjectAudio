@@ -152,6 +152,98 @@ class Anchors(unittest.TestCase):
         self.render(block, tuple(gain*s for s in routes(0, 14/62, 6/15)))
         self.render(block, (gain, 0), layout='2.0')
 
+    def test_balance_layers(self):
+        # From half depth, equal but opposite full-scale controls move
+        # the listener to the rear wall and both outer layers to the front.
+        heights = (0, 15, -15, 5, -5)
+        fields = timing(0, (0, 0))
+        for z in heights:
+            fields += zone_point(0, 31, z, 0)
+        plain, = decode(direct_frame(5, 0, oamd=bits([(0, 1)] + fields)))
+        check_pcm(self, 5, 13, plain.pcm)
+        for outer, listener, depths in (
+                (-16, 16, (1, 0, 0, 2/3, 2/3)),
+                (1, None, (.5, 17/32, 17/32, 49/96, 49/96)),
+                (None, -1, (15/32, .5, .5, 23/48, 23/48))):
+            table = layout_trim([(None, None, None, outer, listener)]*9)
+            block, = decode(direct_frame(5, 0, oamd=bits([(1, 1)] + table + fields)))
+            self.assertEqual(block.pcm, plain.pcm)
+            self.assertEqual(len(block.object_updates), len(depths))
+            for u, y in zip(block.object_updates, depths):
+                self.assertAlmostEqual(u.y, y, delta=1e-15)
+            self.render(block, *(routes(0, y, z/15) for y, z in zip(depths, heights)))
+
+        # A pull to the front cannot repair a warp outside the room.
+        table = layout_trim([(None, None, None, None, -16)]*9, warp=True)
+        moved = timing(0, (0, 0)) + zone_point(0, 32, 0, 0)
+        with self.assertRaises(ooa.Error) as outside:
+            decode(direct_frame(1, 0, oamd=bits([(1, 1)] + table + moved)))
+        self.assertEqual(outside.exception.status_name, 'unsupported')
+
+    def test_balance_before_screen_and_trim(self):
+        # The source is at listener height. Its screen projection changes
+        # height, but the opposite top-plane balance has no influence.
+        screen = Ac4Screen(.6, .625, .5, .375)
+        update = timing(0, (0, 0)) + point(anchors((7, 2)), mask=0, snap=True)
+
+        def signal(listener):
+            table = layout_trim([(0, 8, 14, -16, listener)]*9)
+            return direct_frame(1, 0, oamd=bits([(1, 1)] + table + update))
+
+        y = 1/16
+        x, z = .5 + .1*(1-y), .625*(1-y)
+        stereo_gain = 10**((6*.5625 - 6/8)/20)
+        upper_gain = 10**((-15*z - 6/8)/20)
+        for layout, gain, vector in (('2.0', stereo_gain, pair(x)), ('5.1.4', upper_gain, routes(x, y, z))):
+            with self.assertRaises(ooa.Error) as missing:
+                decode(signal(1), trim_layout=layout)
+            self.assertEqual(missing.exception.status_name, 'unsupported')
+            block, = decode(signal(1), trim_layout=layout, trim_screen=screen)
+            self.assertEqual(block.object_updates[0].y, y)
+            self.assertAlmostEqual(block.object_updates[0].gain, gain, delta=1e-15)
+            self.render(block, tuple(gain*v for v in vector), layout=layout, screen=screen)
+            # At the rear wall the blend is zero for any playback screen.
+            rear, = decode(signal(16), trim_layout=layout)
+            self.assertEqual(rear.object_updates[0].y, 1)
+            self.assertAlmostEqual(rear.object_updates[0].gain, 10**(-6/20), delta=1e-15)
+
+    def test_balance_history_and_ramp(self):
+        table = layout_trim([(None, 8, None, None, 4)]*9, warp=True)
+        start = point([(2, 2)], x=0, y=7, gain=20)
+        exempt = [(3, 3), (1, 1), (0, 4), (0x80, 8)]
+        reuse = [(6, 4)]
+        changes = (start, None, move(0, 1, 0, (None, 1, None)), exempt, reuse, reuse)
+        units = []
+        for i, data in enumerate(changes):
+            header = [(1, 1)] + table if i < 5 else [(0, 1)]
+            updates = timing(0) if data is None else timing(0, (0, int(i == 0))) + data
+            units.append(direct_frame(1, i, index=INDEX, independent=i == 0, oamd=bits(header + updates)))
+
+        # First target reaches full gain in the second AU. The delta
+        # refines Y to (8+2/5)/62. One exemption leaves only global warp.
+        y0, y2 = 26/62, 281/620
+        depths = (y0, y0, y2, 84/310, y2, 42/310)
+        levels = [10**((-6 - (12*y if i in (0, 1, 2, 4) else 0))/20) for i, y in enumerate(depths)]
+        for qmf in ((False, True) if args.objects else (False,)):
+            blocks = decode(*units, direct_qmf=qmf)
+            self.assertEqual(len(blocks), 6)
+            self.assertFalse(blocks[1].object_updates)
+            for i, block in enumerate(blocks):
+                if i == 1:
+                    continue
+                u, = block.object_updates
+                self.assertAlmostEqual(u.y, depths[i], delta=1e-15)
+                self.assertAlmostEqual(u.gain, levels[i], delta=1e-15)
+            if library.can_render_adm_allocentric():
+                mixes = list(render_objects(library, blocks, layout='5.1'))
+                self.assertEqual(len(mixes), len(blocks))
+                for block, mix, y, level in zip(blocks, mixes, depths, levels):
+                    self.assertEqual((len(mix.planes), mix.sample_count), (6, block.frames))
+                    for ch, (plane, weight) in enumerate(zip(mix.planes, routes(0, y, 0))):
+                        for n, (sample, raw) in enumerate(zip(plane, block.pcm)):
+                            ramp = min(1, (block.start_sample+n+1)/513)
+                            self.assertAlmostEqual(sample, raw*level*weight*ramp, delta=2e-8, msg=ch)
+
     def test_trim_for_named_layouts(self):
         # Each surround code is unique. Y=1, Z=0 reaches both the
         # default ceiling and the entire custom surround attenuation.
@@ -436,6 +528,46 @@ class Anchors(unittest.TestCase):
                     self.assertAlmostEqual(u.gain, gain, delta=1e-15)
                     vectors.append(tuple(gain if ch == channel else 0 for ch in range(10)))
                 self.render(block, *vectors)
+
+    def test_fragmented_balance_on_the_selected_ajoc_stage(self):
+        if not args.objects:
+            self.skipTest('requires A-JOC tables')
+        from fixtures.ac4_hfr import fragment
+
+        low = [(2, 3)]
+        down = timing(0, (0, 0)) + low + zone_point(0, 0, 0, 0, snap=True)
+        up = [(1, 2)] + low + zone_point(0, 62, 15, 0, snap=True)
+        up += zone_point(62, 62, 15, 0, height=False, snap=True)
+
+        def encode(common):
+            unit = packet(1, True, 0, index=3, wet=True, common=common, dmx=down, umx=up)
+            return fragment(unit, INDEX, 4, 0, common_bits=sum(width for _, width in common))
+
+        # Only row 7 is active. The downmix point moves to Ls. Both
+        # upper points move forward before the second forbids elevation.
+        rows = ['off']*7 + [(None, 8, 14, -16, 16), 'off']
+        plain = encode([(4, 3)])
+        parts = list(plain)
+        parts[2] = encode(layout_trim(rows))[2]
+        for mode, sends in (('adaptive_core', ((3, 0), (4, -6))), ('adaptive', ((3, 0), (6, -15), (1, 0)))):
+            original, = decode(*plain, ajoc=mode, hfr=True)
+            block, = decode(*parts, ajoc=mode, hfr=True, trim_layout='5.1.4')
+            self.assertEqual((block.frames, block.pcm), (1601, original.pcm))
+            self.assertEqual(block.object_updates[0], original.object_updates[0])
+            self.assertEqual([u.y for u in block.object_updates[1:]], [1] if mode == 'adaptive_core' else [0, 0])
+            self.render(block, *(tuple(10**(db/20) if ch == dest else 0 for ch in range(10))
+                                 for dest, db in sends))
+
+        with self.assertRaises(ooa.Error) as unbound:
+            decode(*parts, ajoc='adaptive', hfr=True)
+        self.assertEqual(unbound.exception.status_name, 'unsupported')
+        # A difference in listener direction matters even if the output
+        # row has no adjustment for the currently selected layout.
+        rows[7] = (None, 8, 14, -16, -16)
+        parts[3] = encode(layout_trim(rows))[3]
+        with self.assertRaises(ooa.Error) as conflict:
+            decode(*parts, ajoc='adaptive', hfr=True, trim_layout='5.1')
+        self.assertEqual(conflict.exception.status_name, 'corrupt')
 
     def test_fragmented_screen_trim_and_height_ban(self):
         if not args.objects:

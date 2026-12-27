@@ -27,8 +27,8 @@ typedef struct {
     uint64_t presentation, raw_frames, valid_frames, drained_frames;
 } player;
 
-static int supports(uint32_t feature) {
-    const ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature};
+static int supports(uint32_t feature, uint32_t flags) {
+    const ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature, .required_flags = flags};
     ooa_capability_info capability = INIT(ooa_capability_info);
     return api.query_capability(&query, &capability) == OOA_OK && capability.supported;
 }
@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "IAMF playback needs OpenObjectAudio ABI 1.3 (OOA status %d).\n", (int)negotiation);
         return 1;
     }
-    if (!supports(OOA_CAP_IAMF_DECODE) || !supports(OOA_CAP_OAR_RENDER)) {
+    if (!supports(OOA_CAP_IAMF_DECODE, 0) || !supports(OOA_CAP_OAR_RENDER, 0)) {
         fprintf(stderr, "IAMF/OAR is unavailable in this SDK (OOA status %d).\n", (int)OOA_UNSUPPORTED);
         return 1;
     }
@@ -165,6 +165,14 @@ int main(int argc, char** argv) {
 
     player p = {.target = strcmp(argv[2], "5.1") == 0 ? OOA_5_1 : OOA_BINAURAL,
                 .oar = INIT(ooa_oar_info)};
+    // Let older libraries retain their original highest-layer behaviour.
+    if (p.target == OOA_BINAURAL) {
+        if (supports(OOA_CAP_IAMF_DECODE, OOA_IAMF_HEADPHONE_LAYERS))
+            config.required_flags = OOA_IAMF_HEADPHONE_LAYERS;
+    } else if (api.abi_minor >= 5) {
+        config.playback_sound_system_known = 1;
+        config.playback_sound_system = 1;  // IAMF system B, 5.1.
+    }
     if (argc == 5 && !(p.pcm = fopen(argv[4], "wb"))) {
         perror(argv[4]);
         fclose(input);

@@ -449,6 +449,13 @@ static void bed_matrix(unsigned enabled, const uint8_t* au, uint32_t size) {
         return;
     }
     CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+#if OOA_ABI_MINOR >= 130
+    q.required_flags = OOA_MPEGH_FD_MAE;
+    if (api.abi_minor >= 130)
+        CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    else
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+#endif
     if (!enabled) {
         create(c, OOA_UNSUPPORTED);
         return;
@@ -457,6 +464,8 @@ static void bed_matrix(unsigned enabled, const uint8_t* au, uint32_t size) {
     create(c, OOA_ABI_MISMATCH);
     c.struct_size = sizeof(c);
     c.required_flags |= OOA_MPEGH_FD_MAE;
+    create(c, OOA_UNSUPPORTED); /* Raw configuration lacks a scene. */
+    c.required_flags = flags | OOA_MPEGH_FD_MAE_DOWNMIX;
     create(c, OOA_UNSUPPORTED);
     c.required_flags = OOA_MPEGH_FD_BED_DOWNMIX;
     create(c, OOA_UNSUPPORTED);
@@ -482,6 +491,38 @@ static void bed_matrix(unsigned enabled, const uint8_t* au, uint32_t size) {
         CHECK(api.mpegh_finish(reader, &block) == OOA_END);
     }
     api.mpegh_destroy(reader);
+#if OOA_ABI_MINOR >= 130
+    /* Same Ls/Rs matrix, MAE preset 7 mutes source slots 4 and 5. */
+    static const uint8_t interactive[] = {
+        0x0c, 0x19, 0x01, 0x80, 0x0a, 0x32, 0x00, 0x04, 0x80, 0x51, 0x9a, 0x08,
+        0x94, 0x20, 0x03, 0x60, 0x3f, 0x08, 0x18, 0x03, 0xf0, 0x3c, 0x34, 0x13,
+        0x0d, 0xd5, 0x00, 0xe0, 0x26, 0xee, 0xa8, 0x02, 0x08, 0x14, 0x01, 0x38,
+        0x02, 0x68, 0x02, 0x80
+    };
+    c.required_flags |= OOA_MPEGH_FD_MAE;
+    c.raw_config = interactive;
+    c.raw_config_bytes = sizeof(interactive);
+    if (api.abi_minor < 130) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    reader = create(c, OOA_OK);
+    ooa_mpegh_interaction view = {.struct_size = END_FIELD(ooa_mpegh_interaction, downmix_id) - 1};
+    CHECK(api.mpegh_interaction(reader, &view) == OOA_ABI_MISMATCH);
+    view.struct_size++;
+    CHECK(api.mpegh_interaction(reader, &view) == OOA_OK && view.downmix_id == 9 && view.group_count == 2);
+    CHECK(view.groups[1].signal_mask == 0x30 && !view.groups[1].on);
+    push(reader, au, size, &block, OOA_OK, size);
+    CHECK(block.channels == 2 && block.frames == 1024);
+    for (unsigned i = 0; i < block.frames * block.channels; ++i) CHECK(block.pcm[i] == 0);
+    CHECK(api.mpegh_reset(reader, 2) == OOA_OK);
+    ooa_mpegh_selection defaults = {.struct_size = sizeof(defaults), .preset_id = OOA_MPEGH_NONE};
+    CHECK(api.mpegh_select(reader, &defaults) == OOA_OK);
+    push(reader, au, size, &block, OOA_OK, size);
+    cosine_signal(&block, 0, 8);
+    cosine_signal(&block, 1, 9);
+    api.mpegh_destroy(reader);
+#endif
 }
 #endif
 

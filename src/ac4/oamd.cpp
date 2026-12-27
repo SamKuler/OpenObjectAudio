@@ -281,9 +281,17 @@ OamdSchedule require_timing(const std::optional<OamdSchedule>& group) {
 
 struct Trim {
     double centre{}, surround{}, height{}, limit{};
+    double listener{}, top_bottom{};
     bool has_top{};
 
-    bool active() const { return centre || surround || height || limit; }
+    bool adjusts_gain() const { return centre || surround || height || limit; }
+
+    // Part 2 §§6.3.9.10–11. Warp is global. The per-update exemption
+    // disables both custom balance and trim. Use OOA room v1 at coded Z.
+    double depth(const ObjectUpdate& u, bool warp) const {
+        const double y = warp ? 2 * u.y : u.y;
+        return u.trim_disabled ? y : detail::balanced_y(y, u.z, listener, top_bottom);
+    }
 
     // TS 103 448 §§5.1–5.3. Screen mapping cancels snap and preserves
     // Y. Its X/Z values depend on the host's playback screen. Limiting
@@ -320,8 +328,8 @@ struct Trim {
 
 Trim select_trim(const Ac4OamdControl& control, const std::optional<TrimTarget>& target) {
     if (!target) {
-        // The original binding only accepts a single, layout-independent
-        // pair. It preserves neutral gain when metadata is absent.
+        // Without a playback layout all configurations must agree and
+        // the stereo-only centre gain must be absent.
         const auto& first = control.configs.front();
         if (first.use_default || first.centre != Ac4Trim::absent ||
             !std::ranges::all_of(control.configs, [&](const Ac4Trim& cfg) { return cfg == first; }))
@@ -336,7 +344,8 @@ Trim select_trim(const Ac4OamdControl& control, const std::optional<TrimTarget>&
     // Part 2 tables 116–118. Code 14 is -15 dB. Last entry is omission.
     constexpr double db[]{6, 3, 1.5, .75, -.75, -1.5, -3, -4.5, -6, -7.5, -9, -10.5, -12, -13.5, -15, -36, 0};
     return {.centre = target && !target->layout.mid ? db[cfg.centre] : 0,
-            .surround = db[cfg.surround], .height = db[cfg.height], .has_top = top};
+            .surround = db[cfg.surround], .height = db[cfg.height],
+            .listener = cfg.balance_listener / 16., .top_bottom = cfg.balance_top_bottom / 16., .has_top = top};
 }
 } // namespace
 
@@ -426,8 +435,8 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
             // bounds the renderer input to [0,1] without a clipping rule.
             if (warp_y && dynamic && state.active && state.y > .5)
                 throw "unsupported AC-4 OAMD warp beyond the rear wall"sv;
-            if (trim.active() && dynamic && state.active && state.gain && !state.trim_disabled &&
-                trim.needs_geometry(state, warp_y ? 2 * state.y : state.y, trim_target_))
+            if (trim.adjusts_gain() && dynamic && state.active && state.gain && !state.trim_disabled &&
+                trim.needs_geometry(state, trim.depth(state, warp_y), trim_target_))
                 throw "unsupported AC-4 OAMD trim requires playback coordinates"sv;
             state.sample_offset = times[b].sample;
             state.ramp_samples = times[b].ramp;
@@ -439,11 +448,12 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
     if (blocks) previous_.assign(result.end() - objects, result.end());
     // Save raw predictors before adjusting any position or gain. Gain
     // inheritance from a neighbouring signal also uses its coded level.
-    if (warp_y || trim.active()) {
+    if (warp_y || trim.listener || trim.top_bottom || trim.adjusts_gain()) {
         for (auto& u : result) {
             if (!u.active || !is_dynamic(u.signal_index)) continue;
-            if (warp_y) u.y *= 2;
-            if (trim.active() && u.gain && !u.trim_disabled) u.gain *= std::pow(10., trim.db(u, trim_target_) / 20.);
+            u.y = trim.depth(u, warp_y);
+            if (trim.adjusts_gain() && u.gain && !u.trim_disabled)
+                u.gain *= std::pow(10., trim.db(u, trim_target_) / 20.);
         }
     }
     return result;

@@ -144,6 +144,15 @@ std::vector<BedSpeaker> resolve_bed(const MpeghLayout& layout, bool allow_22_2) 
     }
     return bed;
 }
+
+void apply_mae(std::span<float> pcm, std::span<const float> gains) noexcept {
+    for (std::size_t channel = 0; channel < gains.size(); ++channel) {
+        const auto gain = gains[channel];
+        if (gain == 1.f) continue;
+        for (auto i = channel; i < pcm.size(); i += gains.size())
+            pcm[i] = gain == 0.f ? 0.f : pcm[i] * gain;
+    }
+}
 } // namespace
 
 std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
@@ -302,24 +311,28 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     bed_group_start_mask_ = group_starts;
     level_ = limits.level;
     if (mae_ && event.scene) {
-        if (auto error = interaction_.emplace().configure(level_, channels(),
-                static_cast<unsigned>(speakers_.size()), *event.scene, *mae_); !error.empty())
-            return error;
+        if (auto error = set_scene(*event.scene); !error.empty()) return error;
     }
     samples_.resize(1024 * (hoa ? channels() : signal_count));
     mixed_.resize(downmix_layout_ ? 1024 * channels() : 0);
     if (active_ || !responses_.empty()) {
         stft_.emplace(sources_.size(), active_ ? channels() : 0, responses_);
         partial_mix_.resize(mixed_.size());
+        if (mae_) pending_mae_gains_.resize(signal_count);
     }
     config_.assign(bytes.begin(), bytes.end());
     return {};
 }
 
+std::string_view FdDecoder::set_scene(const MpeghScene& scene) {
+    // MAE IDs address restored input slots even when the target bed is smaller.
+    const auto bed = static_cast<unsigned>(downmix_id_ ? sources_.size() : speakers_.size());
+    return interaction_.emplace().configure(level_, bed + object_count(), bed, scene, *interaction_options());
+}
+
 std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::vector<BedSpeaker>& bed) {
     if (mode_ != Mode::bed)
         return "unsupported MPEG-H downmix for this programme";
-    if (mae_) return "unsupported MPEG-H downmix with interaction";
     auto output = resolve_bed(cicp_indices(*downmix_layout_));
     if (output.empty() || output.size() >= bed.size())
         return "unsupported MPEG-H downmix layout pair";
@@ -336,7 +349,7 @@ std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::
     for (const auto& t : config.targets) {
         if (!t.id || t.id == 127 || ids.test(t.id)) return "invalid MPEG-H downmix ID";
         ids.set(t.id);
-        if (t.cicp != *downmix_layout_) continue;
+        if (t.cicp != *downmix_layout_ || (mae_ && mae_->downmix_id && t.id != *mae_->downmix_id)) continue;
         if (target) return "unsupported ambiguous MPEG-H downmix target layout";
         target = &t;
     }
@@ -419,8 +432,7 @@ FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
             if (!std::ranges::equal(packet.payload, scene_bytes_))
                 return {"unsupported MPEG-H interaction scene change"};
         } else {
-            if (const auto error = interaction_.emplace().configure(level_, channels(),
-                    static_cast<unsigned>(speakers_.size()), *event.scene, *mae_); !error.empty()) return {error};
+            if (const auto error = set_scene(*event.scene); !error.empty()) return {error};
             scene_bytes_.assign(packet.payload.begin(), packet.payload.end());
         }
         awaiting_scene_ = false;
@@ -451,14 +463,17 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     };
     if (prior && prior->cold) {
         if (auto err = decode_au(prior->audio, true, nullptr); !err.empty()) return {err};
-        if (stft_) filter_hops(samples_); // Prime the overlap and energy histories.
+        if (stft_) {
+            if (interaction_) apply_mae(samples_, interaction_->gains());
+            filter_hops(samples_); // Prime the overlap and energy histories.
+        }
     }
     BitReader current(bytes);
     (void)current.skip(event.audio_bit_offset);
     if (auto err = decode_au(current, event.independent, prior ? &*prior : nullptr); !err.empty()) return {err};
     // User gains affect the next complete outer AU, never the spectral
     // overlap or object history carried into subsequent selections.
-    if (interaction_) interaction_->apply(samples_);
+    if (interaction_) apply_mae(samples_, interaction_->gains());
     started_ = true;
     const auto& t = *event.timing;
     FdResult result{.ready = true,
@@ -467,6 +482,8 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
                     .trim_start = t.first_sample,
                     .trim_end = t.frame_samples - t.first_sample - t.samples};
     if (stft_) {
+        // A later selection without another AU must not alter the final overlap.
+        if (interaction_) pending_mae_gains_ = interaction_->gains();
         auto previous = filter_hops(samples_);
         pending_ = result;
         result = previous;
@@ -506,6 +523,7 @@ FdResult FdDecoder::drain() {
     // It contributes to the final AU without extending the source clock.
     auto tail = std::span(samples_).first(DownmixStft::hop * sources_.size());
     core_->copy_overlap(tail);
+    apply_mae(tail, pending_mae_gains_);
     return filter_hops(tail);
 }
 
@@ -519,6 +537,7 @@ void FdDecoder::reset() noexcept {
     stream_ = {};
     earcons_ = {};
     pending_ = {};
+    pending_mae_gains_.clear();
     if (raw_) {
         if (stft_) stft_->reset();
         core_->reset();

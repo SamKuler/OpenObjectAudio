@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 129u
+#define OOA_ABI_MINOR 130u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1179,7 +1179,7 @@ typedef struct {
    A scalable channel element uses the matching layer or the first layer
    covering the playback layout's horizontal, LFE and height channels
    (IAMF 7.2), plus bottom channel coverage in OOA. It uses the highest layer
-   when no layer covers the layout or when playback_sound_system_known is 0. */
+   when no layer covers the layout or when no playback mode is supplied. */
 typedef struct ooa_iamf_reader ooa_iamf_reader;
 typedef struct {
     uint32_t struct_size, required_flags, presentation_id_known, presentation_id;
@@ -1187,6 +1187,12 @@ typedef struct {
     int64_t start_sample;
     uint32_t playback_sound_system_known, playback_sound_system;
 } ooa_iamf_config;
+/* ABI 1.130. Query OOA_CAP_IAMF_DECODE with this flag alone. Set it on
+   reader creation or reset with playback_sound_system_known = 0.
+   Scalable elements in headphone mode 0 prefer the stereo layer. Modes
+   1 and 2 use the highest layer. This selects source signals. Render
+   the delivered elements separately with the binaural OAR target. */
+enum { OOA_IAMF_HEADPHONE_LAYERS = 1u };
 enum { OOA_IAMF_CHANNEL, OOA_IAMF_SCENE, OOA_IAMF_OBJECT };
 enum { OOA_IAMF_ELEMENT_GAIN, OOA_IAMF_POSITION, OOA_IAMF_OUTPUT_GAIN };
 enum { OOA_IAMF_MIX_GAIN, OOA_IAMF_POLAR, OOA_IAMF_CARTESIAN };
@@ -2027,6 +2033,10 @@ enum {
        to compute layout trim at screen-anchored positions. */
     OOA_AC4_OAMD_SCREEN_TRIM = 1073741824u
 };
+/* ABI 1.130. Query OOA_CAP_AC4_OAMD with this flag alone. Binding
+   applies OOA room-v1 front/back balance to supported dynamic points
+   before screen mapping, snapping and gain trim. Query only. */
+#define OOA_AC4_OAMD_BALANCE UINT32_C(0x80000000)
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
 #define OOA_AC4_OBJECT_SIGNALS_DUAL_LFE_FIRST (UINT32_MAX - 2u)
@@ -2213,7 +2223,8 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        OOA_MPEGH_FD_MAE = 16u, OOA_MPEGH_FD_HOA = 32u,
        /* ABI 1.78. Both options require MAE. Query the corresponding
           OOA_CAP_MPEGH_FD_MAE_* feature with zero flags. POSITION
-          also requires OBJECTS. DOWNMIX selects preset conditions only. */
+          also requires OBJECTS. MAE_DOWNMIX selects preset conditions.
+          With BED_DOWNMIX (ABI 1.130) it also selects a matrix ID. */
        OOA_MPEGH_FD_MAE_POSITION = 64u, OOA_MPEGH_FD_MAE_DOWNMIX = 128u,
        /* ABI 1.82. Query OOA_CAP_MPEGH_FD_HOA_HIGHER with zero flags.
           Combine with HOA to allow fixed ambient orders 1, 2 and 3.
@@ -2236,7 +2247,10 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           be smaller than the number of reconstructed ACN components. */
        OOA_MPEGH_FD_HOA_VECTORS = 1024u,
        /* ABI 1.108. Combine with BED to apply one coded matrix.
-          Output PCM, layout, speaker indices and roles describe the target. */
+          Output PCM, layout, speaker indices and roles describe the target.
+          ABI 1.130: query OOA_CAP_MPEGH_FD_BED_DOWNMIX with OOA_MPEGH_FD_MAE
+          alone for interactive source groups. On creation combine BED,
+          BED_DOWNMIX and MAE. The matrix ID selects preset conditions. */
        OOA_MPEGH_FD_BED_DOWNMIX = 2048u,
        /* ABI 1.111. Query OOA_CAP_MPEGH_FD_BED with this flag alone.
           Combine only with OOA_MPEGH_FD_BED on creation to accept CICP 13
@@ -2326,7 +2340,8 @@ typedef struct {
     /* ABI 1.78. Supply downmix_id (0..127) with MAE_DOWNMIX. */
     uint32_t reserved_after_config, downmix_id;
     /* ABI 1.108. With BED_DOWNMIX supply the target CICP layout (1..63).
-       The decoder requires an unambiguous matrix for this layout. */
+       The matrix must be unique for this layout and, when supplied,
+       the MAE_DOWNMIX ID (ABI 1.130). */
     uint32_t reserved_after_downmix_id, downmix_layout;
 } ooa_mpegh_config;
 /* ABI 1.71. Angles in degrees, positive left/up. Radius and gain are
@@ -2425,8 +2440,9 @@ typedef struct {
        per control. Only entries with the flag are read. */
     const ooa_mpegh_offset* positions;
 } ooa_mpegh_selection;
-/* signal_mask bit i selects PCM slot i. switch_id is OOA_MPEGH_NONE
-   for independent groups. selected retains the member even when muted.
+/* signal_mask bit i selects source slot i before any coded downmix.
+   switch_id is OOA_MPEGH_NONE for independent groups.
+   selected retains the member even when muted.
    min_gain_db can be negative infinity. The gain limits apply to user
    controls only. Check allow_gain before using them. */
 typedef struct {
@@ -2439,9 +2455,11 @@ typedef struct {
     uint32_t scene_id, preset_id, group_count, preset_count;
     const ooa_mpegh_group* groups;
     const uint32_t* preset_ids;
-    /* ABI 1.78. Provide capacity through downmix_id with MAE_DOWNMIX,
-       through positions with MAE_POSITION. Otherwise OOA_MPEGH_NONE
-       and NULL respectively. positions[i] describes groups[i]. */
+    /* ABI 1.78. MAE_POSITION requires capacity through positions.
+       positions[i] describes groups[i]. Otherwise positions is NULL.
+       MAE_DOWNMIX and BED_DOWNMIX (ABI 1.130) each require capacity
+       through downmix_id. It reports the selected ID, including an
+       automatically chosen matrix, or OOA_MPEGH_NONE without either. */
     uint32_t downmix_id;
     const ooa_mpegh_position_info* positions;
 } ooa_mpegh_interaction;

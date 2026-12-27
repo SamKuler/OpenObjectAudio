@@ -39,7 +39,8 @@ if(Python3_FOUND)
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/../python_iamf_tests.py"
             --library "$<TARGET_FILE:OOA::ooa>" --python-dir "${OpenObjectAudio_PYTHON_DIR}"
             --c-player "$<TARGET_FILE:ooa_installed_c_iamf_player>"
-            --full "${OOA_IAMF_FIXTURE}" --seek "${OOA_IAMF_SEEK_FIXTURE}")
+            --full "${OOA_IAMF_FIXTURE}" --seek "${OOA_IAMF_SEEK_FIXTURE}"
+            --host-fixtures "${OOA_IAMF_HOST_FIXTURE_DIR}")
     list(APPEND ooa_iamf_c_tests ooa.installed_iamf_python)
 endif()
 # The descriptor catalogue and the IAMF tracks of MP4 files (ABI 1.5).

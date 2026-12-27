@@ -48,6 +48,11 @@ SWITCH = '00111' '11' '00001' '0110000' '1001101' '0110000'
 MIXED = scene([BED, OBJECTS], [preset(9, 77, gain=203, locked=True), preset(7, 7, gain=185)],
               maximum=3, switches=[SWITCH], extension='00' '110')
 
+# Base condition raises the front pair by 6 dB. Matrix 9 replaces
+# that condition with a 3.5 dB cut on the four remaining signals.
+SURROUND = scene([group(77, (5, 3, 2, 4)), BED], [preset(7, 48, gain=203)], maximum=5,
+                 extension='01' '00001' '0001001' '0000' '0' '1001101' '1' '01' '10111000' '10')
+
 
 def embedded(payload=STEREO, *, preroll=False):
     # A stereo CPE config uses 55 bits before the extension flag.

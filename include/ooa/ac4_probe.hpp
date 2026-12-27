@@ -87,12 +87,14 @@ struct Ac4DirectAssignment {
     bool operator==(const Ac4DirectAssignment&) const = default;
 };
 
-// Part 2 tables 114–118. Code zero is +6 dB for centre. Omitted
+// Part 2 tables 114–120. Code zero is +6 dB for centre. Omitted
 // coefficients have no effect and are outside the four-bit code range.
 struct Ac4Trim {
     static constexpr std::uint8_t absent = 16;
     std::uint8_t centre{absent}, surround{absent}, height{absent};
     bool use_default{};
+    // Signed units of 1/16, positive towards the rear. Zero denotes omission.
+    std::int8_t balance_top_bottom{}, balance_listener{};
     bool operator==(const Ac4Trim&) const = default;
 };
 

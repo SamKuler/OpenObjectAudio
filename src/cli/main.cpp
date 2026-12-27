@@ -1226,6 +1226,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"truehd_binaural_input_rates", std::move(binaural_input_rates)},
                      {"mpegh_fd_oam_reuse", api.abi_minor >= 112 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE)},
+                     {"iamf_headphone_layers", api.abi_minor >= 130 &&
+                         supports(api, OOA_CAP_IAMF_DECODE, OOA_IAMF_HEADPHONE_LAYERS)},
                      {"oar_extended_targets", api.abi_minor >= 119 &&
                          supports(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS)},
                      {"mpegh_fd_downmix_eq", api.abi_minor >= 120 &&
@@ -1236,12 +1238,16 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                          supports(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_GROUPS)},
                      {"mpegh_fd_object_bed_groups", api.abi_minor >= 129 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_BED_GROUPS)},
+                     {"mpegh_fd_mae_downmix_matrix", api.abi_minor >= 130 &&
+                         supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_MAE)},
                      {"mpegh_fd_group_downmix", api.abi_minor >= 127 &&
                          supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX)},
                      {"mpegh_fd_oam_preroll", api.abi_minor >= 125 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PREROLL)},
                      {"ac4_oamd_layout_trim", api.abi_minor >= 125 &&
                          supports(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_LAYOUT_TRIM)},
+                     {"ac4_oamd_balance", api.abi_minor >= 130 &&
+                         supports(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_BALANCE)},
                      {"ac4_oamd_screen_trim", api.abi_minor >= 129 &&
                          supports(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_SCREEN_TRIM)},
                      {"ac4_oamd_snap_trim", api.abi_minor >= 127 &&

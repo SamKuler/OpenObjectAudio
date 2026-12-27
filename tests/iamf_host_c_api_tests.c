@@ -420,6 +420,107 @@ static void test_scalable_layers(void) {
     free(source.data);
 }
 
+#if OOA_ABI_MINOR >= 130
+/* The stereo layer and the 5.1 front channels carry different impulses.
+   Recover the surrounds from the two pairs with dmixp_mode 0 (IAMF §7.2.2). */
+static float layer_sample(uint32_t channel, uint32_t n, int stereo) {
+    const int right = channel & 1;
+    const float base = right ? (n == 29 ? -0.125f : 0) : (n == 17 ? 0.25f : 0);
+    const float front = right ? (n == 473 ? -0.25f : 0) : (n == 460 ? 0.125f : 0);
+    if (stereo) return base;
+    if (channel < 2) return front;
+    return channel < 4 ? 0 : (base - front) / 0.707f;
+}
+
+static void check_headphone_output(const ooa_frame* f, int stereo) {
+    const ooa_oar_config output = {.struct_size = sizeof(output), .target = OOA_BINAURAL};
+    ooa_renderer* renderer = NULL;
+    CHECK(api.oar_create(&output, f, &renderer, NULL) == OOA_OK);
+    float pcm[2][frame], *planes[2] = {pcm[0], pcm[1]};
+    const ooa_audio_buffer buffer = {sizeof(buffer), 2, frame, planes, NULL};
+    ooa_render_result result = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, f, &buffer, &result) == OOA_OK);
+    CHECK(result.output_frames == frame && result.delay_samples == 0);
+    if (stereo) {
+        for (uint32_t c = 0; c < 2; ++c)
+            for (uint32_t n = 0; n < frame; ++n) CHECK(pcm[c][n] == layer_sample(c, n, 1));
+    } else {
+        /* The late front impulses excite the Direct filter past EOF. */
+        CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_OK && result.output_frames == 255);
+        for (uint32_t c = 0; c < 2; ++c) {
+            double energy = 0;
+            for (uint32_t n = 0; n < result.output_frames; ++n) energy += pcm[c][n] * pcm[c][n];
+            CHECK(energy > 1e-8);
+        }
+    }
+    CHECK(api.renderer_drain_audio(renderer, &buffer, &result) == OOA_END);
+    api.renderer_destroy(renderer);
+}
+
+static void test_headphone_layers(void) {
+    const uint32_t headphones = OOA_IAMF_HEADPHONE_LAYERS;
+    ooa_capability_query query = {sizeof(query), OOA_CAP_IAMF_DECODE, headphones};
+    ooa_capability_info capability = INIT(ooa_capability_info);
+    const ooa_status status = api.query_capability(&query, &capability);
+    ooa_iamf_reader* reader = NULL;
+    ooa_iamf_config config = {.struct_size = sizeof(config), .required_flags = headphones, .presentation_id_known = 1};
+    if (api.abi_minor < 130) {
+        CHECK(status == OOA_UNSUPPORTED);
+        CHECK(api.iamf_reader_create(&config, &reader) == OOA_UNSUPPORTED && !reader);
+        return;
+    }
+    CHECK(status == OOA_OK && capability.supported);
+    query.required_flags |= UINT32_C(0x80000000);
+    CHECK(api.query_capability(&query, &capability) == OOA_UNSUPPORTED);
+    ooa_iamf_config bad = config;
+    bad.required_flags = query.required_flags;
+    CHECK(api.iamf_reader_create(&bad, &reader) == OOA_UNSUPPORTED && !reader);
+    bad = config;
+    bad.playback_sound_system_known = 1;
+    CHECK(api.iamf_reader_create(&bad, &reader) == OOA_INVALID_ARGUMENT && !reader);
+
+    bytes source = load("headphone-layers.iamf");
+    const struct {
+        uint32_t flags, mode, explicit_stereo, channels;
+    } cases[] = {{headphones, 0, 0, 2}, {headphones, 1, 0, 6}, {0, 0, 0, 6},
+                 {0, 2, 1, 2}, {headphones, 2, 0, 6}, {headphones, 0, 0, 2}};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        config.epoch = 10 + i;
+        config.required_flags = cases[i].flags;
+        config.playback_sound_system_known = cases[i].explicit_stereo;
+        config.presentation_id = 100 + cases[i].mode;
+        if (i == 0) CHECK(api.iamf_reader_create(&config, &reader) == OOA_OK);
+        else CHECK(api.iamf_reader_reset(reader, &config) == OOA_OK);
+        uint32_t consumed = 0;
+        CHECK(api.iamf_reader_push(reader, source.data, (uint32_t)source.size, &consumed) == OOA_OK);
+        CHECK(consumed == source.size);
+        /* An invalid reconfiguration preserves the pending frame. */
+        if (i == 0) CHECK(api.iamf_reader_reset(reader, &bad) == OOA_INVALID_ARGUMENT);
+        ooa_frame* f = NULL;
+        CHECK(api.iamf_reader_receive(reader, &f) == OOA_OK);
+        ooa_frame_info info = INIT(ooa_frame_info);
+        CHECK(api.frame_info(f, &info) == OOA_OK && info.epoch == config.epoch);
+        CHECK(info.presentation_id == config.presentation_id && info.signal_count == cases[i].channels);
+        ooa_iamf_element_view element = INIT(ooa_iamf_element_view);
+        CHECK(api.iamf_element(f, 0, &element) == OOA_OK && element.headphones_rendering_mode == cases[i].mode);
+        const int stereo = info.signal_count == 2;
+        CHECK(element.loudspeaker_layout_known && element.loudspeaker_layout == (stereo ? 1u : 2u));
+        for (uint32_t c = 0; c < info.signal_count; ++c) {
+            ooa_signal_view signal = INIT(ooa_signal_view);
+            CHECK(api.frame_signal(f, c, &signal) == OOA_OK && signal.sample_count == frame);
+            for (uint32_t n = 0; n < frame; ++n) {
+                const float error = signal.samples[n * signal.sample_stride] - layer_sample(c, n, stereo);
+                CHECK(error > -1e-6f && error < 1e-6f);
+            }
+        }
+        if (config.required_flags == headphones) check_headphone_output(f, stereo);
+        api.frame_release(f);
+    }
+    api.iamf_reader_destroy(reader);
+    free(source.data);
+}
+#endif
+
 static void test_plain_tracks(void) {
     bytes source = load("plain.mp4");
     ooa_iamf_mp4* file = open_mp4(&source);
@@ -762,6 +863,9 @@ int main(int argc, char** argv) {
     test_fragment_times(&whole);
     test_sample_entries(&whole);
     test_scalable_layers();
+#if OOA_ABI_MINOR >= 130
+    test_headphone_layers();
+#endif
     test_expanded_layouts();
     test_plain_tracks();
     test_corrupt_mp4();

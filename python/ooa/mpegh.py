@@ -10,7 +10,7 @@ from numbers import Real
 from typing import Iterable, Iterator
 
 from . import (F64, FEATURES, MPEGH_FD_ACTIVE_DOWNMIX, MPEGH_FD_BED_22_2, MPEGH_FD_BED_GROUPS, MPEGH_FD_DOWNMIX_EQ,
-               MPEGH_FD_GROUP_SPREAD, MPEGH_FD_METADATA_AT_END, NEED_INPUT, OK, OUT_HEADER,
+               MPEGH_FD_GROUP_SPREAD, MPEGH_FD_MAE, MPEGH_FD_METADATA_AT_END, NEED_INPUT, OK, OUT_HEADER,
                ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update, _has_field
@@ -18,7 +18,6 @@ from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaCompo
 _MPEGH_FD_BED = 2
 _MPEGH_FD_OBJECTS = 4
 _MPEGH_FD_SPREAD = 8
-_MPEGH_FD_MAE = 16
 _MPEGH_FD_HOA = 32
 _MPEGH_FD_MAE_POSITION = 64
 _MPEGH_FD_MAE_DOWNMIX = 128
@@ -133,8 +132,9 @@ class MpeghControl:
 
 @dataclass(frozen=True)
 class MpeghGroup:
-    """State and permissions for a group of zero-based interleaved PCM slots.
+    """State and permissions for a group of zero-based source signals.
 
+    With downmix_layout, signal_indices address the inputs to the matrix.
     A switch keeps its selected member while muted. Gain limits apply to user
     controls when allow_gain is true. The lower limit may be negative infinity.
     With positions enabled, position and its limits use the same units as
@@ -457,14 +457,17 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     if the scene has no presets. Reset keeps the selection in raw access unit
     mode and clears the scene in MHAS mode. Add positions=True for MAE offsets
     on objects. A downmix_id selects matching preset conditions or falls back
-    to the base conditions. The decoded signals keep their original layout.
+    to the base conditions. Without downmix_layout the source slots stay intact.
     With bed=True alone, the 22.2 extension (ABI 1.111) delivers all 24
     channels of a CICP 13 bed. With can_decode_mpegh_bed_22_2_indexed()
     (ABI 1.113), an explicit list of those indices keeps its declared order,
     including mirrored pairs. Its cicp_layout is zero.
-    With bed=True and mae=False, downmix_layout selects a coded
+    With bed=True, downmix_layout selects a coded
     matrix by target CICP layout (1..63, ABI 1.108). The target must have
     fewer channels than the source. Reset retains the target.
+    With mae=True (ABI 1.130), group gains are applied before the matrix.
+    The selected matrix ID determines the preset conditions. An explicit
+    downmix_id must match a matrix for the requested layout.
     Frequency-dependent input EQ (downmix_eq=True, ABI 1.120) and
     active processing (active_downmix=True, ABI 1.124) each require
     explicit selection when signalled. They share one AU of lookahead.
@@ -510,13 +513,15 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             raise ValueError("active_downmix requires downmix_layout")
         feature = "mpegh_fd"
         if downmix_layout is not None:
-            if not bed or mae:
-                raise ValueError("downmix_layout requires bed=True and mae=False")
+            if not bed:
+                raise ValueError("downmix_layout requires bed=True")
             config.downmix_layout = unsigned("downmix_layout", downmix_layout, 6)
             if not config.downmix_layout:
                 raise ValueError("downmix_layout must be positive")
             config.required_flags = _MPEGH_FD_BED | _MPEGH_FD_BED_DOWNMIX
             feature = "mpegh_fd_bed_downmix"
+            if mae and not library.can_decode_mpegh_mae_downmix_matrix():
+                raise CapabilityError("mpegh_fd_mae_downmix_matrix", recognized=library.abi >= (1, 130))
             if downmix_eq:
                 if not library.can_decode_mpegh_downmix_eq():
                     raise CapabilityError("mpegh_fd_downmix_eq", recognized=library.abi >= (1, 120))
@@ -556,7 +561,7 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 raise CapabilityError("mpegh_fd_oam_at_end", recognized=library.abi >= (1, 123))
             config.required_flags |= MPEGH_FD_METADATA_AT_END
         if mae:
-            config.required_flags |= _MPEGH_FD_MAE
+            config.required_flags |= MPEGH_FD_MAE
             feature = "mpegh_fd_mae"
         if positions:
             library.require("mpegh_fd_mae_position")

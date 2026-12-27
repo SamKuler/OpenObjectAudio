@@ -101,6 +101,7 @@ TRUEHD_CLONEABLE = 2
 TRUEHD_CLONE_HEAD_POSES = 4
 TRUEHD_FOURTH_96K = 8
 TRUEHD_RENDER_96K = 16
+MPEGH_FD_MAE = 16
 MPEGH_FD_BED_22_2 = 4096
 MPEGH_FD_OAM_REUSE = 8192
 MPEGH_FD_BED_22_2_INDEXED = 16384
@@ -120,6 +121,7 @@ TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
 JOC_PHASE_HALF_RATES = 2
+IAMF_HEADPHONE_LAYERS = 1
 OAR_EXTENDED_TARGETS = 1  # OOA_CAP_OAR_RENDER query only.
 ADM_OBJECT_CONTROLS = 512
 TRUEHD_BINAURAL_96K = 128
@@ -130,6 +132,7 @@ AC4_OAMD_WARP = 134217728
 AC4_OAMD_TRIM = 268435456
 AC4_OAMD_LAYOUT_TRIM = 536870912
 AC4_OAMD_SCREEN_TRIM = 1073741824
+AC4_OAMD_BALANCE = 0x80000000
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -663,6 +666,11 @@ class Library:
         """Modules compiled into this binary, one entry per feature of its query."""
         return {name: bool(self._capability(index).supported) for index, name in enumerate(FEATURES)}
 
+    def can_decode_iamf_headphone_layers(self) -> bool:
+        """Select scalable layers per element for headphone playback (ABI 1.130)."""
+        return self.abi >= (1, 130) and bool(self._capability(
+            FEATURES.index("iamf_decode"), required_flags=IAMF_HEADPHONE_LAYERS).supported)
+
     def can_render_oar_extended_targets(self) -> bool:
         """Whether OarRenderer accepts the additional IAMF loudspeaker targets of ABI 1.119."""
         return self.abi >= (1, 119) and bool(self._capability(
@@ -732,6 +740,11 @@ class Library:
         """Decode multiple channel groups before object signals (ABI 1.129)."""
         return self.abi >= (1, 129) and bool(self._capability(
             FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_BED_GROUPS).supported)
+
+    def can_decode_mpegh_mae_downmix_matrix(self) -> bool:
+        """Apply MAE source controls before a coded bed downmix (ABI 1.130)."""
+        return self.abi >= (1, 130) and bool(self._capability(
+            FEATURES.index("mpegh_fd_bed_downmix"), required_flags=MPEGH_FD_MAE).supported)
 
     def can_decode_mpegh_group_downmix(self) -> bool:
         """Decode an authored downmix from multiple channel groups (ABI 1.127)."""
@@ -1031,6 +1044,11 @@ class Library:
         return self.abi >= (1, 125) and bool(self._capability(
             FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_LAYOUT_TRIM).supported)
 
+    def can_decode_ac4_oamd_balance(self) -> bool:
+        """Bind front/back balance using the OOA room-v1 rule (ABI 1.130)."""
+        return self.abi >= (1, 130) and bool(self._capability(
+            FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_BALANCE).supported)
+
     def can_decode_ac4_oamd_screen_trim(self) -> bool:
         """Evaluate layout trim using the playback screen (ABI 1.129)."""
         return self.abi >= (1, 129) and bool(self._capability(
@@ -1219,6 +1237,7 @@ class Library:
         return {"abi_major": self.abi[0], "abi_minor": self.abi[1], "library_version": self.version,
                 "unrecognized_features": unrecognized,
                 "joc_phase_rates": joc_rates,
+                "iamf_headphone_layers": self.can_decode_iamf_headphone_layers(),
                 "oar_extended_targets": self.can_render_oar_extended_targets(),
                 "adm_serial_read": self.can_read_adm_serial(),
                 "adm_sxml": self.can_read_adm_sxml(),
@@ -1249,6 +1268,7 @@ class Library:
                 "ac4_oamd_warp": self.can_decode_ac4_oamd_warp(),
                 "ac4_oamd_trim": self.can_decode_ac4_oamd_trim(),
                 "ac4_oamd_layout_trim": self.can_decode_ac4_oamd_layout_trim(),
+                "ac4_oamd_balance": self.can_decode_ac4_oamd_balance(),
                 "ac4_oamd_screen_trim": self.can_decode_ac4_oamd_screen_trim(),
                 "ac4_oamd_snap_trim": self.can_decode_ac4_oamd_snap_trim(),
                 "ac4_direct_wide_objects": self.can_decode_ac4_direct_wide_objects(),
@@ -1323,6 +1343,7 @@ class Library:
                 "mpegh_fd_active_downmix": self.can_decode_mpegh_active_downmix(),
                 "mpegh_fd_bed_groups": self.can_decode_mpegh_bed_groups(),
                 "mpegh_fd_object_bed_groups": self.can_decode_mpegh_object_bed_groups(),
+                "mpegh_fd_mae_downmix_matrix": self.can_decode_mpegh_mae_downmix_matrix(),
                 "mpegh_fd_group_downmix": self.can_decode_mpegh_group_downmix(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_baseline": self.can_decode_mpegh_fd_baseline(),
@@ -1400,6 +1421,8 @@ class Library:
         then selects default attenuation. Render to the same layout.
         For screen-anchored trim, set trim_screen to an Ac4Screen with
         bind_anchors=True and trim_layout (ABI 1.129).
+        ABI 1.130 applies front/back balance to bound dynamic objects using
+        the OOA room-v1 rule before screen mapping, snapping and gain trim.
         With ac4_ajoc_group_timing (ABI 1.83), object updates follow the group OAMD
         schedule when selected by the stream. Set hfr=True (ABI 1.84) to accept
         fragmented direct object or A-JOC frames. grouped_channels=True (ABI 1.88)
@@ -1460,9 +1483,11 @@ class Library:
         Add mae=True to bed or objects mode for interactive groups, switches
         and presets (ABI 1.77). With MAE,
         positions=True enables object offsets and downmix_id selects the preset
-        conditions for an ID in 0..127 (ABI 1.78). MAE retains the signal order.
-        With bed=True and mae=False, downmix_layout selects a coded
-        matrix by target CICP layout, e.g. 2 for stereo (ABI 1.108). Add
+        conditions for an ID in 0..127 (ABI 1.78).
+        With bed=True, downmix_layout selects a coded matrix by target CICP
+        layout, e.g. 2 for stereo (ABI 1.108). With mae=True (ABI 1.130),
+        group masks address the original signals. The matrix ID selects
+        preset conditions and downmix_id can select among matrices. Add
         downmix_eq=True for frequency-dependent input EQ (ABI 1.120).
         active_downmix=True allows active processing when signalled (ABI 1.124).
         Active processing and frequency-dependent EQ share one AU of lookahead."""
@@ -1497,10 +1522,11 @@ class Library:
         from .render import binaural_filters
         return binaural_filters(self)
 
-    def iamf_reader(self, *, presentation: int | None = None, epoch: int = 0, start_sample: int = 0):
-        """A reader of raw IAMF bytes (ABI 1.3). See ooa.iamf.IamfReader."""
+    def iamf_reader(self, *, presentation: int | None = None, epoch: int = 0, start_sample: int = 0,
+                    target: str | None = None):
+        """Read raw IAMF bytes. Pass the playback target to select scalable layers."""
         from .iamf import IamfReader
-        return IamfReader(self, presentation=presentation, epoch=epoch, start_sample=start_sample)
+        return IamfReader(self, presentation=presentation, epoch=epoch, start_sample=start_sample, target=target)
 
     def dts_uhd_find_sync(self, data: bytes | bytearray | memoryview, *, at_end: bool = False,
                           expected_offset: int = 0) -> DtsUhdSync:

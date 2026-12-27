@@ -138,6 +138,8 @@ int main(void) {
     printf(",\"mpegh_fd_oam_reuse\":%s", reuse_oam ? "true" : "false");
     printf(",\"adm_object_controls\":%s", api.abi_minor >= 117 &&
         supports(&api, OOA_CAP_ADM_READ, OOA_ADM_OBJECT_CONTROLS) ? "true" : "false");
+    printf(",\"iamf_headphone_layers\":%s", api.abi_minor >= 130 &&
+        supports(&api, OOA_CAP_IAMF_DECODE, OOA_IAMF_HEADPHONE_LAYERS) ? "true" : "false");
     printf(",\"oar_extended_targets\":%s", api.abi_minor >= 119 &&
         supports(&api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS) ? "true" : "false");
     printf(",\"mpegh_fd_downmix_eq\":%s", api.abi_minor >= 120 &&
@@ -150,6 +152,8 @@ int main(void) {
         supports(&api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_GROUPS) ? "true" : "false");
     printf(",\"mpegh_fd_object_bed_groups\":%s", api.abi_minor >= 129 &&
         supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_BED_GROUPS) ? "true" : "false");
+    printf(",\"mpegh_fd_mae_downmix_matrix\":%s", api.abi_minor >= 130 &&
+        supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_MAE) ? "true" : "false");
     printf(",\"mpegh_fd_group_downmix\":%s", api.abi_minor >= 127 &&
         supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX) ? "true" : "false");
     printf(",\"mpegh_fd_baseline\":%s", api.abi_minor >= 126 &&
@@ -158,6 +162,8 @@ int main(void) {
         supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PREROLL) ? "true" : "false");
     printf(",\"ac4_oamd_layout_trim\":%s", api.abi_minor >= 125 &&
         supports(&api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_LAYOUT_TRIM) ? "true" : "false");
+    printf(",\"ac4_oamd_balance\":%s", api.abi_minor >= 130 &&
+        supports(&api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_BALANCE) ? "true" : "false");
     printf(",\"ac4_oamd_screen_trim\":%s", api.abi_minor >= 129 &&
         supports(&api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_SCREEN_TRIM) ? "true" : "false");
     printf(",\"ac4_oamd_snap_trim\":%s", api.abi_minor >= 127 &&

@@ -67,9 +67,14 @@ def layout_trim(entries, *, warp=False):
         elif entry == 'off':
             table.append((1, 2))
         else:
-            centre, surround, height = entry
-            table += [(0, 4), (height is not None, 1), (surround is not None, 1), (centre is not None, 1)]
-            table += [(code, 4) for code in entry if code is not None]
+            # Values follow the reverse order. The last two, when
+            # supplied, are signed sixteenths (top/bottom, listener).
+            values = (*entry, None, None) if len(entry) == 3 else entry
+            table += [(0, 2)] + [(v is not None, 1) for v in reversed(values)]
+            table += [(code, 4) for code in values[:3] if code is not None]
+            for v in values[3:]:
+                if v is not None:
+                    table += [(v > 0, 1), (abs(v) - 1, 4)]
     data = bits(table + [(0, 2)])  # No bed mix or headphone settings.
     return [(0b1011, 4)] + variable_bits(len(data)-2) + [(v, 8) for v in data]
 

@@ -46,7 +46,7 @@ public:
     [[nodiscard]] std::optional<unsigned> preset_id() const noexcept { return preset_id_; }
     [[nodiscard]] std::span<const InteractionState> states() const noexcept { return states_; }
     [[nodiscard]] std::span<const PositionOffset> offsets() const noexcept { return offsets_; }
-    void apply(std::span<float> interleaved) const noexcept;
+    [[nodiscard]] const auto& gains() const noexcept { return gains_; }
 
 private:
     MpeghScene scene_;

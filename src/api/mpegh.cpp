@@ -207,10 +207,12 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     const bool matrix = c.required_flags & OOA_MPEGH_FD_BED_DOWNMIX;
     const bool downmix_eq = c.required_flags & OOA_MPEGH_FD_DOWNMIX_EQ;
     const bool active_downmix = c.required_flags & OOA_MPEGH_FD_ACTIVE_DOWNMIX;
-    constexpr uint32_t matrix_options = OOA_MPEGH_FD_DOWNMIX_EQ | OOA_MPEGH_FD_ACTIVE_DOWNMIX;
+    constexpr uint32_t matrix_options = OOA_MPEGH_FD_DOWNMIX_EQ | OOA_MPEGH_FD_ACTIVE_DOWNMIX |
+                                        OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_DOWNMIX;
     const bool allow_22_2 = c.required_flags & OOA_MPEGH_FD_BED_22_2;
     const bool separate_beds = c.required_flags & OOA_MPEGH_FD_BED_GROUPS;
     const bool metadata_at_end = c.required_flags & OOA_MPEGH_FD_METADATA_AT_END;
+    if ((positions || downmix) && !mae) return OOA_UNSUPPORTED;
     if (metadata_at_end && !(c.required_flags & (OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_HOA)))
         return OOA_UNSUPPORTED;
     if (allow_22_2 && (c.required_flags & ~uint32_t{OOA_MPEGH_FD_BED_GROUPS}) !=
@@ -221,8 +223,7 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
         if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, downmix_layout)) return OOA_ABI_MISMATCH;
         if (!c.downmix_layout || c.downmix_layout > 63) return OOA_INVALID_ARGUMENT;
     }
-    const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_POSITION |
-                                                    OOA_MPEGH_FD_MAE_DOWNMIX | OOA_MPEGH_FD_BED_DOWNMIX |
+    const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE_POSITION | OOA_MPEGH_FD_BED_DOWNMIX |
                                                     OOA_MPEGH_FD_BED_22_2 | matrix_options |
                                                     OOA_MPEGH_FD_METADATA_AT_END | OOA_MPEGH_FD_BED_GROUPS};
     const bool directions = flags & OOA_MPEGH_FD_HOA_DIRECTIONS;
@@ -235,7 +236,6 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     } else if ((mae || separate_beds || flags) && flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS &&
                flags != spread_flags && flags != group_spread_flags)
         return OOA_UNSUPPORTED;
-    if ((positions || downmix) && !mae) return OOA_UNSUPPORTED;
     if (positions && !(flags & OOA_MPEGH_FD_OBJECTS)) return OOA_UNSUPPORTED;
     if (downmix) {
         if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, downmix_id)) return OOA_ABI_MISMATCH;

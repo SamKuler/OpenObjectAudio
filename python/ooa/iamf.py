@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Iterable, Iterator, Optional, Tuple
 
 from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, STAGES, STATUS_NAMES, U32, U64,
-               CapabilityError, ClosedError, DiagnosticStruct, Error, SpeakerStruct, Speaker,
+               IAMF_HEADPHONE_LAYERS, CapabilityError, ClosedError, DiagnosticStruct, Error, SpeakerStruct, Speaker,
                signed, sized, speaker, unsigned)
 from .render import RenderedBlock, add_head_pose, render_call
 from .scene import NativeFrame, SceneFrame
@@ -30,9 +30,16 @@ TARGETS = {"2.0": 1, "5.1": 2, "7.1": 6, "5.1.4": 7, "7.1.4": 8, "9.1.6": 9, "bi
            **EXTENDED_TARGETS}
 
 
+# IAMF sound_system codes, in order. These are independent of the
+# OAR output identifiers above, e.g. stereo is sound_system 0.
+SOUND_SYSTEMS = ("2.0", "5.1", "5.1.2", "5.1.4", "system-e", "system-f", "system-g", "10.2.9.3",
+                 "7.1", "7.1.4", "7.1.2", "3.1.2", "1.0", "9.1.6", "7.1.5.4")
+
+
 class Config(C.Structure):
     _fields_ = [("struct_size", U32), ("required_flags", U32), ("presentation_id_known", U32),
-                ("presentation_id", U32), ("epoch", U64), ("start_sample", I64)]
+                ("presentation_id", U32), ("epoch", U64), ("start_sample", I64),
+                ("playback_sound_system_known", U32), ("playback_sound_system", U32)]
 
 
 class FrameView(C.Structure):
@@ -268,22 +275,36 @@ class IamfReader:
 
     presentation selects a mix_presentation_id (default: the first in the
     stream); start_sample is the media sample of the first pushed temporal
-    unit, pre-roll included; epoch marks the timeline.
+    unit, pre-roll included. epoch marks the timeline. The default selects
+    the highest channel layer. Supply a speaker target (ABI 1.5) or
+    "binaural" for the per-element headphone policy (ABI 1.130).
+    Layer selection precedes rendering. Use the same target for OarRenderer.
     """
 
-    def __init__(self, library, *, presentation: Optional[int] = None, epoch: int = 0, start_sample: int = 0):
+    def __init__(self, library, *, presentation: Optional[int] = None, epoch: int = 0, start_sample: int = 0,
+                 target: Optional[str] = None):
         library.require("iamf_decode")
         self.library = library
         self._handle = P()
-        config = self._config(presentation, epoch, start_sample)
+        config = self._config(presentation, epoch, start_sample, target)
         status = _call(library, "iamf_reader_create", C.addressof(config), C.byref(self._handle))
         if status != OK:
             raise Error("iamf_reader_create", status)
         self.epoch = config.epoch
 
-    @staticmethod
-    def _config(presentation, epoch, start_sample) -> Config:
+    def _config(self, presentation, epoch, start_sample, target) -> Config:
         config = sized(Config)
+        if target == "binaural":
+            if not self.library.can_decode_iamf_headphone_layers():
+                raise CapabilityError("iamf_headphone_layers", recognized=self.library.abi >= (1, 130))
+            config.required_flags = IAMF_HEADPHONE_LAYERS
+        elif target is not None:
+            if target not in SOUND_SYSTEMS:
+                raise ValueError(f"target must be one of {', '.join(TARGETS)}")
+            if self.library.abi < (1, 5):
+                raise CapabilityError("iamf_playback_sound_system", recognized=False)
+            config.playback_sound_system_known = 1
+            config.playback_sound_system = SOUND_SYSTEMS.index(target)
         if presentation is not None:
             config.presentation_id_known = 1
             config.presentation_id = unsigned("presentation", presentation, 32)
@@ -363,11 +384,12 @@ class IamfReader:
         if status not in (OK, END):
             self._fail("iamf_reader_finish", status)
 
-    def reset(self, *, presentation: Optional[int] = None, epoch: Optional[int] = None, start_sample: int = 0) -> None:
-        """Starts a new descriptor generation: push the descriptor OBUs again.
-        The epoch defaults to the next one."""
+    def reset(self, *, presentation: Optional[int] = None, epoch: Optional[int] = None, start_sample: int = 0,
+              target: Optional[str] = None) -> None:
+        """Start a new generation and push its descriptors again.
+        The epoch advances by default. Omitting target selects the highest layer."""
         epoch = (self.epoch + 1) % (1 << 64) if epoch is None else epoch
-        config = self._config(presentation, epoch, start_sample)
+        config = self._config(presentation, epoch, start_sample, target)
         status = _call(self.library, "iamf_reader_reset", self._live(), C.addressof(config))
         if status != OK:
             raise Error("iamf_reader_reset", status)

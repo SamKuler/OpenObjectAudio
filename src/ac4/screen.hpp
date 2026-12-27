@@ -6,7 +6,7 @@
 namespace ooa::ac4 {
 
 // TS 103 448 §5.1.2. The playback screen fits entirely in the front
-// wall. Both trim and panning start with the room position after warp.
+// wall. Trim and panning use the position after warp and balance.
 struct PlaybackScreen {
     double origin_x, origin_z, width_ratio, height_ratio;
 
