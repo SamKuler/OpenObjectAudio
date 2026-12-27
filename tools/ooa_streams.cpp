@@ -31,6 +31,7 @@
 #endif
 #include "../src/dts/uhd_mp4.hpp"
 #include "../src/transport/dts_uhd_burst.hpp"
+#include "../src/transport/inspect_bursts.hpp"
 #include "../src/dts/pcm_stream.hpp"
 #ifdef OOA_HAVE_DTS_CORE
 #include "../src/dts/external_mix.hpp"
@@ -1364,11 +1365,54 @@ bool next_capture_block(std::istream& input, std::uint64_t offset, ooa_transport
     return false;
 }
 
-void unpack_dts_iv(const char* path, std::FILE* output, bool resync, const char* clock_path) {
-#ifdef SIGPIPE
-    // A closed report pipe must unwind through the output-file cleanup.
-    std::signal(SIGPIPE, SIG_IGN);
+void unpack_periods(const char* path, std::FILE* output, std::string_view format) {
+    const auto requested = format == "ac3" ? iec::Format::ac3 :
+                           format == "eac3" ? iec::Format::eac3 : iec::Format::truehd_mat;
+    std::ifstream file;
+    if (std::string_view(path) != "-") {
+        file.open(path, std::ios::binary);
+        if (!file) throw std::runtime_error("cannot open input");
+    }
+#ifdef _WIN32
+    else if (_setmode(_fileno(stdin), _O_BINARY) == -1) throw std::runtime_error("cannot set stdin to binary mode");
 #endif
+    std::uint64_t units{}, segment{}, origin{};
+    const auto receive = [&](const iec::Inspection& stream, const iec::Pause& pause, std::optional<Bytes> data) {
+        const auto stride = 2u * stream.channels;
+        if (data) {
+            // A TrueHD AU belongs to the period that completes it. One
+            // period can carry just a prefix of the next access unit.
+            const auto offset = stream.bytes - stride * stream.min_frames;
+            if (stream.periods == 1 || pause.stop) {
+                origin = offset;
+                if (stream.periods > 1) ++segment;
+            }
+            if (!data->empty()) write_bytes(output, data->data(), data->size());
+            if (std::fflush(output)) fail(offset, "cannot flush compressed output");
+            std::cout << R"({"type":"period","period":)" << stream.periods - 1
+                      << R"(,"segment_index":)" << segment
+                      << R"(,"byte_offset":)" << offset << R"(,"byte_count":)" << data->size()
+                      << R"(,"first_au":)" << units << R"(,"access_units":)" << stream.access_units - units
+                      << R"(,"first_carrier_frame":)" << (offset - origin) / stride
+                      << R"(,"capture_first_carrier_frame":)" << offset / stride
+                      << R"(,"carrier_rate_hz":)" << stream.rate_hz
+                      << R"(,"carrier_channels":)" << stream.channels
+                      << R"(,"carrier_frames":)" << stream.min_frames
+                      << R"(,"source_rate_hz":)" << stream.source_rate_hz;
+            units = stream.access_units;
+        } else {
+            std::cout << R"({"type":"trailing_pause")";
+        }
+        std::cout << R"(,"pause_carrier_frames":)" << pause.bytes / stride
+                  << R"(,"first_gap_length":)" << pause.first_gap_length
+                  << R"(,"stop":)" << (pause.stop ? "true" : "false") << '}' << std::endl;
+        if (!std::cout) throw std::runtime_error("cannot write IEC period report");
+    };
+    const auto result = iec::read_bursts(file.is_open() ? file : std::cin, requested, receive);
+    if (!result.error.empty()) fail(result.bytes, result.error);
+}
+
+void unpack_dts_iv(const char* path, std::FILE* output, bool resync, const char* clock_path) {
     ooa_transport_api_v1 api{};
     const auto minor = clock_path ? 8u : resync ? 7u : 6u;
     if (ooa_transport_get_api(1, minor, sizeof(api), &api) != OOA_TRANSPORT_OK)
@@ -2756,6 +2800,8 @@ constexpr const char* usage =
     "ooa pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
     "    [--carrier-channels 2|8] [--uhd-payload raw|fefe] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
     "Experimental DTS-UHD mappings. Defaults to raw, 4 bursts and 8 carrier channels.\n"
+    "ooa unpack ac3|eac3|truehd INPUT.iec NEW.raw\n"
+    "    Use - for binary stdin. Reports JSON per period. TrueHD emits whole FBA units as they finish.\n"
     "ooa unpack dts-iv INPUT.iec NEW.dts [--resync | --clock FILE]\n"
     "    Use - for binary stdin. Reports JSON per AU and any trailing three-frame pause train.\n"
     "    --resync searches for valid sequences after gaps and reports segment indices and discarded bytes.\n"
@@ -2846,7 +2892,9 @@ int ooa_streams_main(int argc, char** argv) {
     const bool extracting = action == "extract" && earcon;
     std::string_view earcon_time;
     const bool packing = action == "pack";
-    const bool unpacking = action == "unpack" && format == "dts-iv";
+    const bool unpack_dts = action == "unpack" && format == "dts-iv";
+    const bool unpacking = unpack_dts || (action == "unpack" &&
+                            (format == "ac3" || format == "eac3" || format == "truehd"));
 #ifdef OOA_HAVE_DTS_CORE
     using Output = dts::CoreDecoder::Output;
     struct NativeMode { std::string_view name; Output mode; const char* profile; };
@@ -2951,7 +2999,7 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<DtsUhdNewPoints> new_points;
     std::optional<DtsUhdBedOrder> bed_order;
     const int first_option = inspecting ? 4 : 5;
-    const bool resync = unpacking && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
+    const bool resync = unpack_dts && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
     if (resync) --argc;
     const auto is_option = [](std::string_view arg) {
         return arg == "--metadata" || arg == "--metadata-timing" || arg == "--assignment" ||
@@ -2970,7 +3018,7 @@ int ooa_streams_main(int argc, char** argv) {
                arg == "--mix" || arg == "--associated-gain" || arg == "--mix-switch";
     };
     const char* clock_path = nullptr;
-    if (unpacking && argc == first_option + 2 && std::string_view(argv[first_option]) == "--clock" &&
+    if (unpack_dts && argc == first_option + 2 && std::string_view(argv[first_option]) == "--clock" &&
         !is_option(argv[first_option + 1])) {
         clock_path = argv[first_option + 1];
         argc -= 2;
@@ -3339,7 +3387,12 @@ int ooa_streams_main(int argc, char** argv) {
             if (!output) throw std::runtime_error("expected a new writable output file");
         }
         if (unpacking) {
-            unpack_dts_iv(argv[3], output, resync, clock_path);
+#ifdef SIGPIPE
+            // A closed report pipe must unwind through output-file cleanup.
+            std::signal(SIGPIPE, SIG_IGN);
+#endif
+            if (unpack_dts) unpack_dts_iv(argv[3], output, resync, clock_path);
+            else unpack_periods(argv[3], output, format);
         } else if (extracting || (inspecting && earcon)) {
             earcons(argv[3], stream, output, summary, earcon_time);
         } else if (ac4_movie && stream) {

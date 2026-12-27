@@ -2,7 +2,7 @@
 
 `ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.9 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
 
-发送时，宿主从媒体容器提取完整 AU 并选择输出路径。接收时，[DTS Type IV 接口](#接收-dts-type-iv)从载波中还原完整 AU。两端的压缩数据处理都在工作线程上运行，允许分配内存。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
+发送时，宿主从媒体容器提取完整 AU 并选择输出路径。接收时，命令行可[还原 AC-3、E-AC-3 与 TrueHD](#接收-ac-3e-ac-3-与-truehd)。[DTS Type IV](#接收-dts-type-iv) 同时提供命令行和传输 C 接口。两端的压缩数据处理都在工作线程上运行，允许分配内存。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
 
 ## 安装与链接
 
@@ -155,6 +155,33 @@ build/ooa pack dts-uhd input.dtsuhd output.iec --delay-factor 2 --bursts-per-au 
 build/ooa pack dts-uhd movie.mp4 track.iec --coded-stream 1 --delay-factor 2 --uhd-payload fefe --chunk-frames 257
 build/ooa hdmi --inspect track.iec
 ```
+
+## 接收 AC-3、E-AC-3 与 TrueHD
+
+`ooa unpack` 从文件或标准输入（`-`）按周期读取小端 16 位交织载波，输出新建的压缩裸流文件。以下三个命令从完整的 Pa 前导开始，限定为单一格式、编号 0 的主服务。传输 C ABI 1.9 的接收函数仍专用于 DTS Type IV。
+
+```sh
+build/ooa unpack ac3 movie.iec movie.ac3
+build/ooa unpack eac3 - room.ec3 < room.iec
+build/ooa unpack truehd feature.iec feature.thd > periods.jsonl
+```
+
+- AC-3 每周期交付一个同步帧。E-AC-3 交付各子流都满六块的整个 AU，保留依赖子流和 JOC 数据。前导、字序、载荷及填充须满足[发送格式](#输入和载波)。校验范围限于封装所需的帧结构。
+- TrueHD 读取固定 61,440 字节的 MAT 1.0 周期。每段从带 major sync 的 FBA 开始，按 `input_timing` 检查 AU 位置，越过中间标记和周期边界拼接。交织 AC-3 伴随帧和 SMPTE 文件头在发送端已分离，输出只包含 FBA。MAT 2.0/2.1 的 PCM 载荷另需对应的解析器。
+- 每收到一个完整音频周期，先将本周期完成的 AU 写入文件，再向标准输出发一条 `type=period` 的 JSON 记录。跨周期 AU 计在收齐它的周期。只有 AU 前段的周期可报告零个 AU。输入截断、时钟冲突或封装错误会终止读取并移除本次输出文件。
+
+| 字段 | 含义 |
+| --- | --- |
+| `period`、`byte_offset` | 从零计的音频周期编号，及其 Pa 相对于输入起点的字节位置。 |
+| `first_au`、`access_units`、`byte_count` | 本次写入起始 AU 序号、完整 AU 数及压缩字节数。序号跨段累计。 |
+| `carrier_rate_hz`、`carrier_channels`、`carrier_frames`、`source_rate_hz` | 当前载波率、交织通道数、本音频周期的载波帧数与源采样率。 |
+| `segment_index`、`first_carrier_frame` | 从零计的段号及段内帧号。每段首个音频 Pa 对应第零帧。 |
+| `capture_first_carrier_frame` | 从输入起点累计的实收帧号，包含起播前和各段间的暂停。采样率变化时按段换算时间。 |
+| `pause_carrier_frames`、`first_gap_length`、`stop` | 本周期前实收的暂停帧数、首条暂停记录的原始 16 位长度提示、该组是否包含 STOP。流末暂停单列一条 `type=trailing_pause` 记录。 |
+
+[IEC 61937-3 表 2](https://cdn.standards.iteh.ai/sist-preview/22796/288d720389c94a57b648d29b2e6965a7/IEC-61937-3-2017-ED3.pdf#page=12)与 [IEC 61937-9 表 3](https://cdn.standards.iteh.ai/samples/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)建议 AC-3、E-AC-3 和 MAT 分别每 3、4、4 个 IEC 60958 帧发送一条暂停记录。这里一个 IEC 60958 帧占 4 字节，MAT 的八通道载波帧占 16 字节。OOA 接收 AC-3 每条 3 至 5 个 IEC 帧、其余两种每条 3 至 7 个 IEC 帧，12 字节记录后的扩展部分须为零，整组须占整数个载波帧。接收时按实收长度计时，`first_gap_length` 原样保留。
+
+[普通暂停与 STOP](#载波与暂停时钟)均可位于音频周期之间或输入首尾。普通暂停保留 MAT 跨周期片段及 FIFO 时钟。STOP 要求此前的 AU 完整结束，下一音频周期开启新段，允许重新选择采样率和 E-AC-3 分组。宿主应按段初始化解码器。裸流只写压缩数据，播放时的暂停与重启位置取自 JSON 记录。
 
 ## 接收 DTS Type IV
 
@@ -431,7 +458,9 @@ python3 -B tools/verify_transport_interop.py build/ooa_streams build/ooa_dts_hos
 
 TrueHD 的 `finish` 排出最后一个周期。为使 FFmpeg 也交付该周期，脚本仅在参考输入末尾追加下一周期的首个 AU，保留它在合成流中的原始 `input_timing`。比较范围止于该 AU 所属周期之前，包含 OOA 末周期的全部标记和填充。
 
-本次 FFmpeg 9.1 的 `spdif` 解复用器仅用于表中第一行。表中 Type IV 和 MAT 的结果限于封装对照。
+FFmpeg 9.1 的 `spdif` 解复用器用于表中第一行。反向接收测试使用 FFmpeg 生成音频周期，测试程序在首个周期后插入普通暂停，在全部周期后插入 STOP 并重发一遍。18 组输入覆盖 AC-3、E-AC-3 短帧和 JOC、六种 TrueHD 采样率及两条含 OAMD 的四子流输入。共核对 1,126 个音频周期、22,446 个 AU，恢复的 12,487,944 个压缩字节均与原流一致。暂停和 STOP 由[测试程序](../tools/verify_transport_interop.py)生成。
+
+其中一条四子流输入的 AU 11 跨越 MAT 中间标记，AU 23 跨越周期尾和普通暂停。包含交织 AC-3 的文件经 OOA 封装后，三个周期共 184,320 字节与 FFmpeg 封装纯 FBA 的结果一致。接收端依次交付 23、25、24 个完整 AU。[管道测试](../tests/transport_unpack.py)另核对文件可读时刻、只有 AU 前段的周期、跨段变频和未完成 AU 遇到 STOP 的错误处理。
 
 ### dtshd 文件载波对照
 

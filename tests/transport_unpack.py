@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline IEC 61937 DTS Type IV reception, physical AU boundaries and clocks."""
+"""Offline IEC 61937 reception, physical AU boundaries and clocks."""
 import argparse
 from array import array
 import json
 import os
+import select
 from pathlib import Path
 from struct import pack
 import subprocess
@@ -17,6 +18,11 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import track
 from dts_standalone_xll_cli import standalone
 from transport_uhd_receiver import reference
+from cli_tests import ROOM_44100
+from streams_cli import swap
+from truehd_containers import access_units, interleave_ac3
+from truehd_probe import SMPTE_TIMESTAMP
+from truehd_render_clock import stream
 
 
 def uneven(au, fefe, cuts=(1, 11, 13), *, period=4096):
@@ -46,6 +52,174 @@ def interleave(primary, *services):
             wire[start:end] = data[at:at + end - start]
             wire[start + 5] |= number << 5
     return bytes(wire)
+
+
+def delay_input(data, delta):
+    old = int.from_bytes(data[2:4], 'big')
+    timing = (old + delta) % 65536
+    change = old ^ timing
+    parity = (change ^ (change >> 4) ^ (change >> 8) ^ (change >> 12)) & 15
+    return bytes([data[0] ^ (parity << 4), data[1]]) + pack('>H', timing) + data[4:]
+
+
+def mat_crossings():
+    """Move two FBA units within the FIFO window without changing their audio."""
+    units = access_units(stream(73 * 40))
+    # AU 11 starts 116 bytes before the divider, AU 23 starts 32 bytes
+    # before the trailer. Leave enough room for each displaced successor.
+    for index, delta in ((11, 38), (12, 18), (23, 39), (24, 18)):
+        units[index] = delay_input(units[index], delta)
+    return units
+
+
+class FixedPeriods(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dest = self.root / 'compressed.bin'
+
+    def capture(self, fmt, source):
+        src, wire = self.root / 'source', self.root / 'wire'
+        src.write_bytes(source)
+        subprocess.run([args.streams, 'pack', fmt, src, wire, '--chunk-frames', '257'], check=True,
+                       stdout=subprocess.DEVNULL)
+        data = wire.read_bytes()
+        wire.unlink()
+        return data
+
+    def receive(self, fmt, wire, expected=None, *, stdin=False):
+        src = self.root / 'capture'
+        if not stdin:
+            src.write_bytes(wire)
+        proc = subprocess.run([args.streams, 'unpack', fmt, '-' if stdin else src, self.dest],
+                              input=wire if stdin else None, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, int(expected is None), proc.stderr)
+        if expected is None:
+            self.assertFalse(self.dest.exists())
+        else:
+            self.assertTrue(self.dest.read_bytes() == expected, 'recovered compressed stream differs')
+            self.dest.unlink()
+        return list(map(json.loads, proc.stdout.splitlines()))
+
+    @staticmethod
+    def pulse(pairs, hint=0, stop=False):
+        return pack('<6H', 0xf872, 0x4e1f, 0x103 if stop else 3, 32, hint, 0).ljust(4 * pairs, b'\0')
+
+    def test_syncframes(self):
+        for fmt, filename, frames, rate, pairs in (
+                ('ac3', 'c_api_mono.ac3', 1536, 48000, 3), ('eac3', 'c_api_room.ec3', 6144, 192000, 4)):
+            with self.subTest(fmt=fmt):
+                raw = Path(__file__).with_name(filename).read_bytes()
+                pc, pd = (1 | (raw[5] & 7) << 8, 8 * len(raw)) if fmt == 'ac3' else (21, len(raw))
+                wire = (pack('<4H', 0xf872, 0x4e1f, pc, pd) + swap(raw)).ljust(4 * frames, b'\0')
+                self.assertEqual(self.capture(fmt, raw + swap(raw)), wire * 2)
+                lead = self.pulse(pairs, 301)
+                gap = self.pulse(pairs, 12) + self.pulse(pairs + 1)
+                stop = self.pulse(pairs, 21, True)
+                a, b, c, tail = self.receive(fmt, lead + wire + gap + wire + stop + wire + stop, raw * 3)
+                for i, (row, start, paused, hint) in enumerate((
+                        (a, pairs, pairs, 301), (b, 3*pairs + 1 + frames, 2*pairs + 1, 12),
+                        (c, 4*pairs + 1 + 2*frames, pairs, 21))):
+                    self.assertEqual(row, dict(type='period', period=i, byte_offset=4*start, first_au=i,
+                        byte_count=len(raw), access_units=1, capture_first_carrier_frame=start, carrier_rate_hz=rate,
+                        first_carrier_frame=frames + 2*pairs + 1 if i == 1 else 0,
+                        carrier_channels=2, carrier_frames=frames, source_rate_hz=48000,
+                        pause_carrier_frames=paused, first_gap_length=hint, segment_index=int(i == 2), stop=i == 2))
+                self.assertEqual(tail, dict(type='trailing_pause', pause_carrier_frames=pairs,
+                                            first_gap_length=21, stop=True))
+                for offset in (4, 6, 8, len(wire)-1):
+                    bad = bytearray(wire)
+                    bad[offset] ^= 1
+                    self.receive(fmt, wire + bad)
+                for offset in (6, 10):
+                    bad = bytearray(lead)
+                    bad[offset] ^= 1
+                    self.receive(fmt, wire + bad + wire)
+                self.receive(fmt, lead)
+                self.receive(fmt, wire + lead + bytes(len(lead)) + wire)
+                self.receive(fmt, wire + lead[:-1])
+                self.receive(fmt, wire + wire[:-1])
+                self.receive('ac3' if fmt == 'eac3' else 'eac3', wire)
+
+    def test_stop_starts_new_clock(self):
+        high = Path(__file__).with_name('c_api_room.ec3').read_bytes()
+        low = ROOM_44100.read_bytes()
+        first, second = self.capture('eac3', high), self.capture('eac3', low)
+        self.receive('eac3', first + self.pulse(4) + second)
+        _, row = self.receive('eac3', first + self.pulse(4, stop=True) * 2 + second, high + low, stdin=True)
+        self.assertEqual((row['segment_index'], row['source_rate_hz'], row['carrier_rate_hz']), (1, 44100, 176400))
+
+    def test_mat_crossings(self):
+        units = mat_crossings()[:72]
+        raw = b''.join(units)
+        wire = self.capture('truehd', interleave_ac3(raw, 24))
+        self.assertEqual(wire, self.capture('truehd', SMPTE_TIMESTAMP + raw))
+        self.assertEqual(wire[30600:30716] + wire[30728:30728+len(units[11])-116], swap(units[11]))
+        self.assertEqual(wire[61384:61416] + wire[61468:61468+len(units[23])-32], swap(units[23]))
+        a, b = wire[:61440], wire[61440:]
+        pause = self.pulse(4, 17)
+        stop = self.pulse(4, 0, True)
+        rows = self.receive('truehd', a + pause + b + stop + wire, raw * 2, stdin=True)
+        self.assertEqual(len(rows), 6)
+        for i, row in enumerate(rows):
+            begin, end = (0, 23, 48)[i % 3], (23, 48, 72)[i % 3]
+            start = i * 3840 + int(i > 0) + int(i >= 3)
+            self.assertEqual(row, dict(type='period', period=i, segment_index=i // 3, byte_offset=start * 16,
+                byte_count=sum(map(len, units[begin:end])), first_au=72 * (i // 3) + begin, access_units=end-begin,
+                capture_first_carrier_frame=start, first_carrier_frame=start if i < 3 else (i - 3) * 3840,
+                carrier_rate_hz=192000, carrier_channels=8, carrier_frames=3840,
+                source_rate_hz=48000, pause_carrier_frames=int(i in (1, 3)), first_gap_length=17 if i == 1 else 0,
+                stop=i == 3))
+        for bad in (a, a + stop + b, a + self.pulse(3) + b, wire + pause + wire, wire + stop + b,
+                    wire + pause[:-1], wire[:-1]):
+            self.receive('truehd', bad)
+        for offset in (5, 6, 8, 30716, 61416, 61439):
+            bad = bytearray(wire)
+            bad[offset] ^= 1
+            self.receive('truehd', bad)
+        # Move a fully protected major unit to another legal grid point,
+        # preserving all marker bytes and the contents of the FBA payload.
+        shifted = bytearray(wire)
+        shifted[28:28 + len(units[0]) + 64] = bytes(64) + swap(units[0])
+        self.receive('truehd', shifted)
+
+    def test_mat_partial_only_period(self):
+        # An AU starting 32 bytes before the second trailer is delivered
+        # in the third period, even if it is the only data in the second.
+        major, minor = access_units(stream(80))
+        late = delay_input(minor, 1879)
+        wire = self.capture('truehd', major + late)
+        train = self.pulse(3, 37) + self.pulse(5)
+        rows = self.receive('truehd', wire[:122880] + train + wire[122880:], major + late)
+        self.assertEqual([(r['first_au'], r['access_units'], r['byte_count']) for r in rows],
+                         [(0, 1, len(major)), (1, 0, 0), (1, 1, len(late))])
+        self.assertEqual(rows[2]['first_carrier_frame'], 2 * 3840 + 2)
+        # A wholly empty second period cannot convey that prefix.
+        empty = bytearray(wire)
+        empty[122824:122856] = bytes(32)
+        self.receive('truehd', empty)
+
+    @unittest.skipIf(os.name == 'nt', 'select on anonymous pipes requires POSIX')
+    def test_live_period_delivery(self):
+        raw = stream(48 * 40)
+        wire = self.capture('truehd', raw)
+        with subprocess.Popen([args.streams, 'unpack', 'truehd', '-', self.dest],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                for i in range(2):
+                    for part in (wire[i*61440:i*61440+3], wire[i*61440+3:(i+1)*61440]):
+                        proc.stdin.write(part)
+                        proc.stdin.flush()
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'waiting for a later MAT period')
+                    row = json.loads(proc.stdout.readline())
+                    self.assertEqual((row['period'], row['access_units']), (i, 24))
+                    self.assertEqual(self.dest.read_bytes(), b''.join(access_units(raw)[:24*(i+1)]))
+                proc.stdin.close()
+                self.assertEqual(proc.wait(5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
 
 class TypeIV(unittest.TestCase):

@@ -21,7 +21,7 @@ ooa_stream_module(transport src/transport/iec61937.cpp src/transport/truehd_mat.
 target_link_libraries(ooa_transport PRIVATE ooa_dts)
 
 ooa_command(ooa_streams tools/ooa_streams.cpp)
-target_link_libraries(ooa_streams_command PRIVATE ooa_transport_host ooa_dts_uhd_scene)
+target_link_libraries(ooa_streams_command PRIVATE ooa_transport_host ooa_transport ooa_dts_uhd_scene)
 target_link_libraries(ooa_streams_command PRIVATE ooa_native_container)
 
 if(OOA_AC4_ASF_TABLES_DIR)

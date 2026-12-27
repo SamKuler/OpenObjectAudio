@@ -7,9 +7,6 @@
 namespace ooa {
 namespace {
 using namespace detail::mat;
-constexpr int au_bytes = period / 24;
-constexpr auto carrier_channels = 8;
-constexpr auto carrier_frames = period / (2 * carrier_channels);
 } // namespace
 
 void TruehdMatPacker::emit(TruehdMatResult& result) {
@@ -17,7 +14,7 @@ void TruehdMatPacker::emit(TruehdMatResult& result) {
     std::ranges::copy(divider, payload_.begin() + first_end);
     std::ranges::copy(suffix, payload_.begin() + second_end);
     const auto& map = probe_.presentations();
-    const auto rate = map.sample_rate * (carrier_frames / 24) / map.samples_per_unit;
+    const auto rate = carrier_rate(map.sample_rate, map.samples_per_unit);
     result.bursts.push_back(detail::pack_iec61937_be(
         payload_, rate, carrier_channels, carrier_frames, 0x16, static_cast<std::uint16_t>(payload_.size())));
     payload_.fill(0);
@@ -41,10 +38,8 @@ TruehdMatResult TruehdMatPacker::push(std::span<const std::uint8_t> au) {
     // One nominal AU spans 2560 bytes. Use the modulo-65536 FIFO clock:
     // variable-rate AUs may start much closer together or farther apart.
     const auto timing = parsed.unit.input_timing;
-    if (parsed.byte_offset) {
-        const auto ticks = static_cast<std::uint16_t>(timing - last_timing_);
-        clock_ += ticks * (au_bytes / static_cast<int>(probe_.presentations().samples_per_unit));
-    }
+    if (parsed.byte_offset)
+        clock_ += elapsed_bytes(timing, last_timing_, probe_.presentations().samples_per_unit);
     last_timing_ = timing;
     TruehdMatResult result;
     // An AU can have finished exactly at the preceding period's trailer.

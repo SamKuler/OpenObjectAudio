@@ -50,6 +50,20 @@ inline constexpr int period = 15360 * 4;
 inline constexpr int middle = period / 2;
 inline constexpr int first_end = middle - sizeof(divider);
 inline constexpr int second_end = period - iec61937_overhead - sizeof(suffix);
+
+// One nominal FBA access unit occupies 1/24 of a MAT period. Each tick
+// of the modulo-65536 input clock advances by 16, 32 or 64 carrier bytes.
+inline constexpr unsigned carrier_channels = 8;
+inline constexpr unsigned carrier_frames = period / (2 * carrier_channels);
+
+inline unsigned carrier_rate(unsigned sample_rate, unsigned samples_per_unit) {
+    return sample_rate * (carrier_frames / 24) / samples_per_unit;
+}
+
+inline int elapsed_bytes(std::uint16_t now, std::uint16_t previous, unsigned samples_per_unit) {
+    const auto ticks = static_cast<std::uint16_t>(now - previous);
+    return ticks * (period / 24 / static_cast<int>(samples_per_unit));
+}
 } // namespace mat
 
 // Callers bound the payload to the repetition period less iec61937_overhead.

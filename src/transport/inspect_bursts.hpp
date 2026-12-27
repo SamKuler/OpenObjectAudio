@@ -7,7 +7,6 @@
 #include <ooa/truehd_mat.hpp>
 
 #include <algorithm>
-#include <deque>
 #include <istream>
 #include <optional>
 
@@ -39,12 +38,9 @@ struct Inspection {
     }
 
     void accept(std::uint32_t rate, std::uint16_t lanes, std::uint16_t frames, unsigned count = 1) {
-        if (!periods) {
-            rate_hz = rate;
-            channels = lanes;
-            min_frames = frames;
-        }
-        min_frames = std::min(min_frames, frames);
+        rate_hz = rate;
+        channels = lanes;
+        min_frames = periods ? std::min(min_frames, frames) : frames;
         max_frames = std::max(max_frames, frames);
         periods += count;
         bytes += count * frames * lanes * 2u;
@@ -55,67 +51,89 @@ struct Inspection {
     }
 };
 
-// MAT places variable-length FBA units across two data regions per period.
-// Recover whole units, then let the existing packer verify the FIFO clock,
-// markers, gaps, and the final, potentially only partly occupied period.
+// Check each MAT period as it arrives, without waiting for another AU to
+// make a transmitter flush. Only an unfinished FBA unit crosses a boundary.
 class MatInspection {
-    TruehdMatPacker packer;
-    std::deque<std::vector<std::uint8_t>> pending;
+    TruehdProbe probe;
     std::vector<std::uint8_t> unit;
     unsigned unit_bytes{};
+    std::uint16_t last_timing{};
+    std::uint64_t clock{}, period_base{}, unit_start{};
 
-    std::string_view check(const TruehdMatResult& packed, Inspection& out) {
-        if (!packed.error.empty()) return packed.error;
-        for (const auto& burst : packed.bursts) {
-            if (pending.empty() || pending.front() != burst.bytes) return "MAT period mismatch";
-            pending.pop_front();
-            out.accept(burst);
-        }
-        return {};
-    }
-
-    std::string_view consume(Bytes region, Inspection& out) {
-        for (std::size_t i = 0; i < region.size(); i += 2) {
+    std::string_view consume(Bytes payload, unsigned first, unsigned end, std::vector<std::uint8_t>& audio,
+                             Inspection& out) {
+        using namespace detail::mat;
+        for (auto i = first; i < end; i += 2) {
             if (unit.empty()) {
-                const unsigned header = word(region, i);
+                const unsigned header = word(payload, i);
                 if (!header) continue; // Stuffing between AUs.
                 unit_bytes = (header & 0xfff) * 2;
                 if (!unit_bytes) return "invalid FBA length";
+                unit_start = period_base + i;
             }
-            unit.push_back(region[i + 1]);
-            unit.push_back(region[i]);
-            if (unit.size() == unit_bytes) {
-                const auto error = check(packer.push(unit), out);
-                if (!error.empty()) return error;
-                out.source_rate_hz = packer.source_rate();
-                ++out.access_units;
-                unit.clear();
-            }
+            unit.push_back(payload[i + 1]);
+            unit.push_back(payload[i]);
+            if (unit.size() != unit_bytes) continue;
+
+            const auto parsed = probe.push(unit);
+            if (parsed.status == TruehdStatus::error) return parsed.error;
+            const auto& map = probe.presentations();
+            if (parsed.byte_offset)
+                clock += elapsed_bytes(parsed.unit.input_timing, last_timing, map.samples_per_unit);
+            last_timing = parsed.unit.input_timing;
+            // The FIFO clock skips neither the markers nor the IEC gap.
+            // A start inside a trailer or prefix moves to the next free
+            // byte. No tick lies inside the 12-byte middle delimiter.
+            const auto phase = clock % period;
+            const auto expected = phase >= second_end ? clock - phase + period + sizeof(prefix)
+                                : phase < sizeof(prefix) ? clock - phase + sizeof(prefix) : clock;
+            if (unit_start != expected) return "MAT input timing mismatch";
+            audio.insert(audio.end(), unit.begin(), unit.end());
+            unit.clear();
+            ++out.access_units;
         }
         return {};
     }
 
   public:
-    std::string_view push(Bytes period, Inspection& out) {
+    std::string_view push(Bytes wire, std::vector<std::uint8_t>& audio, Inspection& out) {
         using namespace detail::mat;
-        pending.emplace_back(period.begin(), period.end());
-        const auto payload = period.subspan(8);
-        auto error = consume(payload.subspan(sizeof(prefix), first_end - sizeof(prefix)), out);
-        if (error.empty()) error = consume(payload.subspan(middle, second_end - middle), out);
-        // A late AU may close two periods when its tail arrives in the next.
-        if (error.empty() && pending.size() > 2) return "missing MAT access units";
-        return error;
+        const auto payload = wire.subspan(8);
+        const auto matches = [&](unsigned pos, Bytes marker) {
+            for (unsigned i = 0; i < marker.size(); ++i)
+                if (payload[pos + (i ^ 1u)] != marker[i]) return false;
+            return true;
+        };
+        if (!matches(0, prefix) || !matches(first_end, divider) || !matches(second_end, suffix) ||
+            std::ranges::any_of(payload.subspan(second_end + sizeof(suffix)), [](auto b) { return b != 0; }))
+            return "invalid MAT markers or padding";
+        audio.clear();
+        if (const auto error = consume(payload, sizeof(prefix), first_end, audio, out); !error.empty()) return error;
+        if (const auto error = consume(payload, middle, second_end, audio, out); !error.empty()) return error;
+        const auto& map = probe.presentations();
+        if (!map.sample_rate || (audio.empty() && unit.empty())) return "missing MAT access units";
+        out.source_rate_hz = map.sample_rate;
+        out.accept(carrier_rate(map.sample_rate, map.samples_per_unit), carrier_channels, carrier_frames);
+        period_base += period;
+        return {};
     }
 
-    std::string_view finish(Inspection& out) {
-        if (!unit.empty()) return "truncated FBA access unit";
-        const auto error = check(packer.finish(), out);
-        if (!error.empty()) return error;
-        return pending.empty() ? std::string_view{} : "unmatched MAT period";
+    std::string_view finish() const {
+        return unit.empty() ? std::string_view{} : "truncated FBA access unit";
     }
 };
 
-[[nodiscard]] inline Inspection inspect_bursts(std::istream& input) {
+struct Pause {
+    std::uint64_t bytes{};
+    unsigned first_gap_length{};
+    bool stop{};
+};
+
+// With a requested format, pass each complete audio period to the file
+// receiver. The sender inspector accepts one uninterrupted stream only.
+[[nodiscard]] inline Inspection read_bursts(std::istream& input, std::optional<Format> requested,
+                                             const auto& receive) {
+    Pause pause;
     Inspection out;
     const auto fail = [&](std::string_view error) {
         out.error = error;
@@ -131,6 +149,11 @@ class MatInspection {
         return bool(input.read(reinterpret_cast<char*>(wire.data() + start),
                                static_cast<std::streamsize>(end - start)));
     };
+    const auto deliver = [&] {
+        if (requested) receive(out, pause, Bytes(au));
+        pause = {};
+    };
+    const unsigned stride = requested == Format::truehd_mat ? 16 : 4;
     for (;;) {
         wire.clear();
         if (!read_to(8)) {
@@ -140,6 +163,27 @@ class MatInspection {
         }
         if (word(wire, 0) != 0xf872 || word(wire, 2) != 0x4e1f) return fail("invalid IEC sync");
         const auto pc = word(wire, 4), pd = word(wire, 6);
+        if (requested && (pc == 3 || pc == 0x103)) {
+            if (pd != 32 || !read_to(12) || word(wire, 10)) return fail("invalid IEC pause");
+            // IEC 61937-3 Table 2 and -9 Table 3 recommend intervals of
+            // three or four stereo pairs. Allow a shorter final remainder.
+            const unsigned interval = *requested == Format::ac3 ? 12 : 16;
+            while (input.peek() == 0) {
+                if (wire.size() + 4 >= 2 * interval || !read_to(wire.size() + 4) ||
+                    word(wire, wire.size() - 4) || word(wire, wire.size() - 2))
+                    return fail("invalid IEC pause spacing");
+            }
+            if (pc == 0x103 && mat) {
+                if (const auto error = mat->finish(); !error.empty()) return fail(error);
+                mat.reset();
+            }
+            if (!pause.bytes) pause.first_gap_length = word(wire, 8);
+            pause.stop |= pc == 0x103;
+            pause.bytes += wire.size();
+            out.bytes += wire.size();
+            continue;
+        }
+        if (pause.bytes % stride) return fail("misaligned IEC pause");
         Format format;
         unsigned period;
         DtsIvHeader header;
@@ -158,15 +202,17 @@ class MatInspection {
         case 22: format = Format::truehd_mat; period = detail::mat::period; break;
         default: return fail("unsupported IEC data type");
         }
-        if ((out.periods || mat || dts) && out.format != format) return fail("IEC format changed");
+        if (requested && format != *requested) return fail("unexpected IEC data type");
+        if ((out.periods || dts) && out.format != format) return fail("IEC format changed");
         out.format = format;
         if (format == Format::truehd_mat) {
             if (pc != 22 || pd != detail::mat::period - detail::iec61937_overhead)
                 return fail("invalid MAT preamble");
             if (!read_to(detail::mat::period)) return fail("truncated MAT period");
             if (!mat) mat.emplace();
-            const auto error = mat->push(wire, out);
+            const auto error = mat->push(wire, au, out);
             if (!error.empty()) return fail(error);
+            deliver();
             continue;
         }
 
@@ -202,28 +248,36 @@ class MatInspection {
         const auto& burst = packed.burst;
         if (pc != burst.pc || pd != burst.pd) return fail("IEC preamble disagrees with payload");
         if (wire != burst.bytes) return fail("IEC payload or padding mismatch");
-        if (out.periods && out.rate_hz != burst.carrier_rate_hz) return fail("carrier rate changed");
-        if (blocks && blocks != packed.blocks_per_syncframe) return fail("E-AC-3 block count changed");
-        blocks = packed.blocks_per_syncframe;
-        if (!out.periods) {
+        if (!out.periods || pause.stop) {
             out.source_rate_hz = packed.source_rate_hz;
             out.source_channels = packed.source_channels;
         } else {
+            if (out.rate_hz != burst.carrier_rate_hz) return fail("carrier rate changed");
+            if (blocks && blocks != packed.blocks_per_syncframe) return fail("E-AC-3 block count changed");
             if (packed.source_rate_hz != out.source_rate_hz) out.source_rate_hz = 0;
             if (packed.source_channels != out.source_channels) out.source_channels = 0;
         }
+        blocks = packed.blocks_per_syncframe;
         out.accept(burst);
         ++out.access_units;
+        deliver();
     }
+    if (pause.bytes % stride) return fail("misaligned IEC pause");
     if (dts) {
         const auto error = dts->finish();
         if (!error.empty()) return fail(error);
     }
     if (mat) {
-        const auto error = mat->finish(out);
+        const auto error = mat->finish();
         if (!error.empty()) return fail(error);
     }
-    return out.periods ? out : fail("empty IEC input");
+    if (!out.periods) return fail("empty IEC input");
+    if (pause.bytes) receive(out, pause, std::nullopt);
+    return out;
+}
+
+[[nodiscard]] inline Inspection inspect_bursts(std::istream& input) {
+    return read_bursts(input, std::nullopt, [](const Inspection&, const Pause&, std::optional<Bytes>) {});
 }
 
 } // namespace ooa::iec

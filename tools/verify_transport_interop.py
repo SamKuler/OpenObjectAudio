@@ -8,6 +8,7 @@ from hashlib import sha256
 from itertools import product
 import json
 from pathlib import Path
+from struct import pack
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from fixtures.dts_embedded import split_core
 from streams_cli import HERE as TESTS, swap
 from streams_oracle import encode, exact, worker
 from transport_cli import chain
+from transport_unpack import mat_crossings
 from truehd_containers import access_units, interleave_ac3
 from truehd_pcm import AU_FRAMES
 from truehd_probe import SMPTE_TIMESTAMP
@@ -36,21 +38,69 @@ def pack14(frame):
                     for i in range(0, len(bits), 14))
 
 
+def receive_periods(tool, codec, reference, original, rate, counts=None):
+    """Receive FFmpeg periods with an authored pause, STOP and clean restart."""
+    frames, lanes, hz, spacing = {
+        'ac3': (1536, 2, rate, 12),
+        'eac3': (6144, 2, rate * 4, 16),
+        'truehd': (3840, 8, 192000 if rate % 48000 == 0 else 176400, 16),
+    }[codec]
+    stride = 2 * lanes
+    period = frames * stride
+    n = len(reference) // period
+    if counts is None:
+        counts = [1] * n
+        sizes = [int.from_bytes(reference[i+6:i+8], 'little') // (8 if codec == 'ac3' else 1)
+                 for i in range(0, len(reference), period)]
+    else:
+        units = iter(access_units(original))
+        sizes = [sum(len(next(units)) for _ in range(count)) for count in counts]
+    if len(counts) != n or sum(sizes) != len(original):
+        raise AssertionError(f'{codec} reference boundaries do not cover the source')
+    pause = pack('<6H', 0xf872, 0x4e1f, 3, 32, 127, 0).ljust(spacing, b'\0')
+    stop = pack('<6H', 0xf872, 0x4e1f, 0x103, 32, 0, 0).ljust(spacing, b'\0')
+    capture = reference[:period] + pause + reference[period:] + stop + reference
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / 'received.bin'
+        report = subprocess.check_output([tool, 'unpack', codec, '-', dest], input=capture)
+        exact(f'{codec} {rate} Hz restored', dest.read_bytes(), original * 2, 2 * len(original))
+    rows = list(map(json.loads, report.splitlines()))
+    offset = first = 0
+    if len(rows) != 2 * n:
+        raise AssertionError(f'{codec} wrong number of periods')
+    for index, row in enumerate(rows):
+        paused = spacing if index in (1, n) else 0
+        offset += paused
+        expected = dict(period=index, segment_index=index // n, first_au=first, access_units=counts[index % n],
+                        byte_offset=offset, byte_count=sizes[index % n], capture_first_carrier_frame=offset // stride,
+                        first_carrier_frame=offset // stride if index < n else (index - n) * frames,
+                        carrier_rate_hz=hz, carrier_channels=lanes, carrier_frames=frames, source_rate_hz=rate,
+                        pause_carrier_frames=paused // stride, first_gap_length=127 if index == 1 else 0,
+                        stop=index == n)
+        if any(row[k] != v for k, v in expected.items()):
+            raise AssertionError(f'{codec} period {index}: {row} differs from {expected}')
+        offset += period
+        first += counts[index % n]
+
+
 def round_trips(tool, ff, root):
-    def check(label, codec, source, original, size, presentation=None):
+    def check(label, codec, source, original, size, presentation=None, *, rate=48000):
         fmt = codec if presentation is None else 'dts-compatible'
         options = ['--chunk-frames', '257']
         if presentation is not None:
             options += ['--presentation', str(presentation)]
         wire = worker(tool, fmt, source, options=options)
-        exact(label + ' carrier', wire, remux(ff, original, codec, 'spdif'), size)
+        reference = remux(ff, original, codec, 'spdif')
+        exact(label + ' carrier', wire, reference, size)
+        if codec in ('ac3', 'eac3'):
+            receive_periods(tool, codec, reference, original, rate)
         exact(label + ' payload', original, remux(ff, wire, 'spdif', codec), len(original))
 
     for rate in (32000, 44100, 48000):
         # AC-3 and E-AC-3 include 256 samples of encoder delay.
         for codec, kbps, period in (('ac3', 448, 6144), ('eac3', 640, 24576)):
             audio = encode(ff, codec, rate, 6, 13 * 1536 - 256, kbps)
-            check(f'{codec} {rate} LE', codec, swap(audio), audio, 13 * period)
+            check(f'{codec} {rate} LE', codec, swap(audio), audio, 13 * period, rate=rate)
 
         audio = encode(ff, 'dts', rate, 2, 16 * 512, 768)
         packed = b''.join(map(pack14, core_frames(audio)))
@@ -464,6 +514,7 @@ def mat_tails(tool, ff):
         # from this extra AU belongs to the periods compared here.
         reference = remux(ff, source + units[-1], 'truehd', 'spdif')
         exact(f'{label} tail {tail}/24', wire, reference, periods * 61440)
+        receive_periods(tool, 'truehd', reference, source, rate, [24] * (periods - 1) + [tail])
         stamped = worker(tool, 'truehd', SMPTE_TIMESTAMP + source)
         exact(f'{label} SMPTE', stamped, reference, periods * 61440)
         if rate % 48000 == 0:
@@ -480,6 +531,13 @@ def mat_tails(tool, ff):
         audio = encode(ff, 'truehd', rate, channels, (24 * periods + 1) * ticks)
         check(f'TrueHD {rate} Hz {channels} ch', audio, periods, rate, tail)
     check('TrueHD 4 substreams with OAMD', stream((24 * 210 + 1) * 40), 210, 48000, 13)
+    # Place the pause between the two halves of one FBA unit.
+    units = mat_crossings()
+    raw = b''.join(units[:-1])
+    wire = worker(tool, 'truehd', interleave_ac3(raw, 24), options=('--chunk-frames', '257'))
+    reference = remux(ff, b''.join(units), 'truehd', 'spdif')
+    exact('TrueHD divider and period crossings', wire, reference, 3 * 61440)
+    receive_periods(tool, 'truehd', reference, raw, 48000, (23, 25, 24))
 
 
 if __name__ == '__main__':
