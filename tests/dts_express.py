@@ -254,15 +254,13 @@ def clocks(tool):
              (11, 24000), (2, 32000), (6, 44100), (12, 48000)]
     for code, rate in rates:
         size = 1024 if rate < 16000 else 2048 if rate < 32000 else 4096
-        modes = [(0x14, size)]
+        modes = [(0x14, size), (0x08, size)]
         if rate >= 16000:
-            modes.append((0x08, size))
+            modes.append((0x10, size))
         if rate >= 32000:
-            modes.extend([(0x10, size), (0x18, size)])
+            modes.append((0x18, size))
         if rate in (12000, 24000, 48000):
-            modes.append((0x04, size * 3 // 2))
-        if rate in (24000, 48000):
-            modes.append((0x0c, size * 3 // 2))
+            modes.extend([(0x04, size * 3 // 2), (0x0c, size * 3 // 2)])
         for flags, count in modes:
             first = wrap(tonal(1), groups=1, sample_code=code, depth=16, flags=flags)
             stream = first + wrap(tonal(1), groups=1, static=False, init=0) * 3
@@ -281,10 +279,13 @@ def clocks(tool):
         unit = wrap(scales + bytes.fromhex(last), groups=1, flags=flags)
         assert any(run(tool, unit * 2)[1])
         run(tool, wrap(scales + bytes.fromhex(outside), groups=1, flags=flags), reject=True)
-    for code, flags in [(12, 0), (12, 0x1c), (10, 0x0c), (0, 8), (1, 16), (11, 24), (6, 4)]:
+    # Reserved flags, fewer than four coded bands, or a duration that
+    # cannot fit the ExSS reference clock.
+    for code, flags in [(12, 0), (12, 0x1c), (0, 16), (10, 16), (1, 24), (11, 24), (6, 4), (5, 12)]:
         run(tool, wrap(tonal(1), groups=1, sample_code=code, flags=flags), reject=True)
-    longer = wrap(tonal(1), groups=1, flags=4)
-    run(tool, extension_header(groups=1) + longer[36:], reject=True)
+    for code, flags in ((12, 4), (10, 12)):
+        longer = wrap(tonal(1), groups=1, sample_code=code, flags=flags)
+        run(tool, extension_header(groups=1, sample_code=code) + longer[36:], reject=True)
 
 
 def embedded(tool):

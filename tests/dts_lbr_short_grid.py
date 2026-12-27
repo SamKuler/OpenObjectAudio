@@ -21,8 +21,8 @@ def envelope(scale):
     return '0011111011' + le(5, 3) + le(scale, 6) + '0001' * 7
 
 
-def pulse(channel, band):
-    pos, sign, _ = channel[band - 2]
+def pulse(sample):
+    pos, sign, _ = sample
     return '1' + '0' * pos + ('11' if sign > 0 else '10') + '0' * (127 - pos)
 
 
@@ -40,9 +40,9 @@ def layers(rate, channels, bands, avg='11', *, shared=False, ms=0, left=PULSES[0
     high += (mask + SILENCE * channels) * 2 + envelope(46) * (2 * channels) + '0' * 16
     first = le(8, 4) * (8 * channels)
     for b in (2, 3):
-        first += (le(ms, 8) if channels == 2 else '') + pulse(left, b)
+        first += (le(ms, 8) if channels == 2 else '') + pulse(left[b - 2])
         if b < split:
-            first += pulse(PULSES[1], b)
+            first += pulse(PULSES[1][b - 2])
     first += GRID2
     second = ''
     if bands == 8:
@@ -55,7 +55,7 @@ def layers(rate, channels, bands, avg='11', *, shared=False, ms=0, left=PULSES[0
     if channels == 2 and split < bands and not shared:
         second += ''.join(envelope(scale) for _, _, scale in PULSES[1][split - 2:]) + upper + GRID2
         for b in range(split, bands):
-            second += mask + pulse(PULSES[1], b) if b < 4 else '1' * 8 + mask + SILENCE
+            second += mask + pulse(PULSES[1][b - 2]) if b < 4 else '1' * 8 + mask + SILENCE
         second += '0' * 24  # SecChPres lookahead
     return grid, high, first, second
 
@@ -126,6 +126,40 @@ def projections(tool, ffmpeg):
                 for avg in averages:
                     data = stream(rate, channels, bands, layers(rate, channels, bands, avg))
                     evaluate(tool, ffmpeg, rate, bands, data, planes[:channels])
+
+
+def reduced_clocks(tool):
+    # Two independent pulses in each of the four bands. The left band 0
+    # pulse reaches the following AU, including the final drain frame.
+    marks = (((127, 1, 46), (19, -1, 46), *PULSES[0]),
+             ((84, -1, 46), (0, 1, 46), *PULSES[1]))
+    high = le(0x90, 8) + le(8, 4) * 64
+    for band in range(2):
+        high += '0' * 8 + ''.join(pulse(channel[band]) for channel in marks)
+    high += envelope(46) * 4 + '0' * 16
+
+    # Keep the 1/8 test payload at the same subband spacing. Its output
+    # clock changes independently of the four-band residual grid.
+    for rate, code, flags, grid_rate, lines in (
+            (8000, 0, 8, 32000, 32), (12000, 10, 8, 48000, 32),
+            (16000, 1, 16, 32000, 64), (22050, 5, 16, 44100, 64),
+            (24000, 11, 16, 48000, 64), (12000, 10, 12, 32000, 48)):
+        grid, _, first, second = layers(grid_rate, 2, 4)
+        payload = pair_chunks((grid, high, first, second))
+        data = b''.join(wrap(payload if i < 3 else b'', groups=2, flags=flags, sample_code=code,
+                             init=init, static=i == 0, bitrate=64000)
+                        for i, init in enumerate((2, 1, 0, 0)))
+        size = 32 * lines
+        expected = [[0.] * (4 * size) for _ in marks]
+        for plane, channel in zip(expected, marks):
+            for band, (pos, sign, scale) in enumerate(channel):
+                for au in range(3):
+                    add_impulse(plane, band, au * 128 + pos, sign * 0.645 * 2 ** (scale / 2 - 1.75), 4, lines)
+        info, raw = run(tool, data)
+        assert info['sample_rate'] == rate and info['frames'] == 4 * size and info['speakers'] == ['FL', 'FR']
+        assert info['access_units'] == 4 and not info['fallback_units']
+        compare(raw, expected, 130)
+        assert run(tool, data, preroll=2)[1] == raw[2 * size * 8:]
 
 
 def surround_images(tool, rate, frames, stereo):
@@ -296,6 +330,7 @@ if __name__ == '__main__':
     parser.add_argument('--ffmpeg')
     args = parser.parse_args()
     projections(args.ooa_streams, args.ffmpeg)
+    reduced_clocks(args.ooa_streams)
     spatial(args.ooa_streams, args.ffmpeg)
     balance_range(args.ooa_streams, args.ffmpeg)
     boundaries(args.ooa_streams)

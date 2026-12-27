@@ -148,7 +148,7 @@ def extended_tones(tool, tables):
 
     # E.2.2.3.2. A 128 ms AU contains 32 output blocks, irrespective of
     # the coded bandwidth. Compute every sample on the output clock.
-    for rate, bandwidth in ((12000, 4), (24000, 4), (24000, 12), (48000, 4), (48000, 12)):
+    for rate, bandwidth in ((12000, 4), (12000, 12), (24000, 4), (24000, 12), (48000, 4), (48000, 12)):
         size = rate * 128 // 1000
         n = size // 32
         data = tonal_stream(rate, True, split=True, bandwidth=bandwidth, continuation=True)

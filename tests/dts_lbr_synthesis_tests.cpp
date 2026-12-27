@@ -90,5 +90,5 @@ int main() {
         }
     }
     check_filterbank(128, 32);
-    check_filterbank(128, 16);
+    for (unsigned output : {32u, 48u, 64u, 128u}) check_filterbank(output, 16);
 }
