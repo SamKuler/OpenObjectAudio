@@ -2096,28 +2096,32 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
                              /* separate_beds */ mixed, hoa);
     // The selection clock counts outer input AUs. Both fully trimmed AUs
     // and delayed downmixes can advance that clock without emitting PCM.
-    std::uint64_t input_au{};
-    std::optional<unsigned> initial_preset;
+    std::uint64_t input_au{}, user_packets{};
+    std::optional<unsigned> last_preset;
     std::ostringstream changes;
     changes << std::boolalpha << std::setprecision(std::numeric_limits<float>::max_digits10);
     const auto begin_frame = [&](std::uint64_t offset) {
-        if (selections.empty()) return;
         auto* interaction = decoder.interaction();
         if (!interaction) return; // The decoder rejects audio before a scene.
-        const auto au = input_au++;
-        if (!au) initial_preset = interaction->preset_id();
-        const auto& choice = selections.front();
-        if (choice.access_unit == au) {
-            const auto preset = choice.use_initial ? initial_preset : choice.preset_id;
-            if (auto error = interaction->select(preset, choice.controls); !error.empty()) fail(offset, error);
-            selections = selections.subspan(1);
-        } else if (au) {
-            return;
+        // A command for this AU follows any in-band user packets. Keep
+        // the report bounded by the number of requested CLI selections.
+        if (!selections.empty()) {
+            const auto au = input_au++;
+            const auto& choice = selections.front();
+            if (choice.access_unit == au) {
+                const auto preset = choice.use_initial ? interaction->initial_preset_id() : choice.preset_id;
+                if (auto error = interaction->select(preset, choice.controls); !error.empty()) fail(offset, error);
+                selections = selections.subspan(1);
+                report_mpegh_selection(changes, au, *interaction);
+            } else if (!au) {
+                report_mpegh_selection(changes, au, *interaction);
+            }
         }
-        report_mpegh_selection(changes, au, *interaction);
+        last_preset = interaction->preset_id();
     };
     const auto accept = [&](const MhasPacket& packet, std::uint64_t offset, const MpeghEvent* event = nullptr) {
         if (packet.type == 2) begin_frame(offset);
+        if (packet.type == 12) ++user_packets;
         return event ? decoder.accept(packet, *event) : decoder.push(packet, offset);
     };
     PcmExport sink{output, preroll};
@@ -2246,9 +2250,9 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     }
     if (mae) {
         if (!decoder.interaction()) throw std::runtime_error("missing MPEG-H interaction scene");
-        const auto preset = decoder.interaction()->preset_id();
         if (const auto id = decoder.interaction_options()->downmix_id) summary << R"(,"mae_downmix_id":)" << *id;
-        summary << R"(,"mae_preset_id":)" << (preset ? std::to_string(*preset) : "null");
+        summary << R"(,"mae_preset_id":)" << (last_preset ? std::to_string(*last_preset) : "null");
+        if (user_packets) summary << R"(,"mae_user_packets":)" << user_packets;
         if (input_au) summary << R"(,"mae_selections":[)" << changes.str() << ']';
     }
     if (const auto id = decoder.downmix_id()) {
@@ -3028,8 +3032,9 @@ constexpr const char* usage =
     "    HOA supports ambient and scalar vector signals.\n"
 #endif
     "    mpegh-mae and mpegh-oam-mae apply the initial MAE selection to beds and object programmes.\n"
+    "    --mae stream follows the initial preset and MHAS user interaction packets in any MPEG-H FD mode.\n"
     "    --mae [AU:]PRESET enables MAE in any MPEG-H FD mode. Use initial (lowest ID), default (group defaults) or ID 0..31.\n"
-    "    Repeat in increasing coded AU order from zero, before trimming and edits. Each selection replaces all overrides.\n"
+    "    Repeat in increasing coded AU order from zero, before trimming and edits. Commands follow packets for that AU.\n"
     "    Follow a selection with --mae-group ID,FIELD or --mae-switch ID,FIELD. Combine on or off, gain=DB and\n"
     "    switch member=N with commas, e.g. --mae default --mae-switch 7,member=77,gain=-3\n"
     "    --downmix-id 0..127 selects MAE preset conditions. With a matrix, its ID must match.\n"
@@ -3227,7 +3232,7 @@ int ooa_streams_main(int argc, char** argv) {
     constexpr bool asf = false;
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    bool mix_earcons = false;
+    bool mix_earcons = false, mae_stream = false;
     std::vector<MpeghSelection> mae_selections;
     std::optional<unsigned> downmix_id;
     const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam" ||
@@ -3586,9 +3591,13 @@ int ooa_streams_main(int argc, char** argv) {
             return 2;
         }
 #ifdef OOA_HAVE_MPEGH_FD
-        if (fd && std::string_view(argv[i]) == "--mae") {
+        if (fd && !mae_stream && std::string_view(argv[i]) == "--mae") {
+            if (mae_selections.empty() && std::string_view(argv[i + 1]) == "stream") {
+                mae_stream = true;
+                continue;
+            }
             if (parse_mae_selection(argv[i + 1], mae_selections)) continue;
-            std::cerr << "expected --mae [AU:]initial|default|0..31 in increasing AU order\n";
+            std::cerr << "expected --mae stream or --mae [AU:]initial|default|0..31 in increasing AU order\n";
             return 2;
         }
         if (fd && (std::string_view(argv[i]) == "--mae-group" || std::string_view(argv[i]) == "--mae-switch")) {
@@ -3626,7 +3635,7 @@ int ooa_streams_main(int argc, char** argv) {
     }
 #ifdef OOA_HAVE_MPEGH_FD
     std::optional<mpegh::InteractionOptions> mae;
-    if (!mae_selections.empty() || format == "mpegh-mae" || format == "mpegh-oam-mae") {
+    if (mae_stream || !mae_selections.empty() || format == "mpegh-mae" || format == "mpegh-oam-mae") {
         mae.emplace().downmix_id = downmix_id;
     } else if (downmix_id) {
         std::cerr << "--downmix-id requires MPEG-H MAE selection\n";

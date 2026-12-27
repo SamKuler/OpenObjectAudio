@@ -442,6 +442,11 @@ FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
         }
         awaiting_scene_ = false;
         return {};
+    case 12: case 13:
+        if (!mae_) return {"unsupported MPEG-H user interaction without MAE"};
+        if (packet.label != label_) return {"invalid MPEG-H user interaction label"};
+        if (!interaction()) return {"MPEG-H user interaction before scene"};
+        return {interaction_->receive(packet)};
     case 2:
         return frame(packet.payload, event);
     default:

@@ -227,15 +227,24 @@ class PositionHost(unittest.TestCase):
         for layout, channels, height, pair in (('2.0', 2, 0, 0), ('5.1', 6, 0, 0), ('5.1.4', 10, 10, 6)):
             cfg, first, second = vectors.motion(height)
             for trims in ((96, -73), (N, 121)):
-                data = mhas(cfg, vectors.SCENE)
+                head = mhas(cfg, vectors.SCENE)
+                frames = []
                 for trim, frame in zip(trims, (first, second)):
                     value = (0xa000 if trim > 0 else 0x8000) + abs(trim)
-                    data += packet(17, value.to_bytes(2, 'big')) + packet(2, frame)
+                    frames.append(packet(17, value.to_bytes(2, 'big')) + packet(2, frame))
                 with position_reader() as reader:
-                    output = reader.decode([data])
+                    output = reader.decode([head, *frames])
                     a = next(output)
                     reader.select(preset_id=4, controls=[Control(77, position=USER)])
                     b, = output
+                # The in-band request arrives before the second trim.
+                # Azimuth and distance saturate at the group minimum.
+                status = mae.interaction(mae.status(77, position=(90, 34, 9)), mae.status(48), preset=4)
+                with position_reader() as reader:
+                    via_packet = list(reader.decode([head, frames[0], packet(12, status), frames[1]]))
+                    self.assertEqual(reader.interaction().groups[1].position, USER)
+                    self.assertEqual([(u.pcm, u.object_updates) for u in via_packet],
+                                     [(u.pcm, u.object_updates) for u in (a, b)])
                 self.assertEqual((a.preroll_count, b.preroll_count), (1, 0))
                 self.assertEqual(coords(a.object_updates[0].first), (-30, 3*height, 2))
                 self.assertEqual(coords(a.object_updates[-2].last), (-30, 3*height, 4))

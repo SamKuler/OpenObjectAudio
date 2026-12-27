@@ -33,6 +33,8 @@ struct InteractionState {
     PositionOffset position{}, minimum{}, maximum{};
 };
 
+struct UserInteraction;
+
 // Worker-thread selection on the logical signals restored by FdChannels.
 // configure consumes a parsed scene and starts with the lowest preset ID.
 // select replaces all overrides. A missing preset restores directory defaults.
@@ -42,6 +44,8 @@ public:
                                               unsigned hoa_channels, const MpeghScene&, InteractionOptions);
     [[nodiscard]] std::string_view select(std::optional<unsigned> preset_id,
                                           std::span<const InteractionControl> overrides);
+    [[nodiscard]] std::string_view receive(const MhasPacket&);
+    [[nodiscard]] std::optional<unsigned> initial_preset_id() const noexcept;
     [[nodiscard]] const MpeghScene& scene() const noexcept { return scene_; }
     [[nodiscard]] std::optional<unsigned> preset_id() const noexcept { return preset_id_; }
     [[nodiscard]] std::span<const InteractionState> states() const noexcept { return states_; }
@@ -49,6 +53,8 @@ public:
     [[nodiscard]] const auto& gains() const noexcept { return gains_; }
 
 private:
+    std::string_view apply(std::optional<unsigned> preset_id, std::span<const InteractionControl> overrides,
+                           const UserInteraction* packet);
     MpeghScene scene_;
     std::optional<unsigned> downmix_id_;
     unsigned first_hoa_{}; // End of the bed and object prefix, also the optional field's MAE ID.

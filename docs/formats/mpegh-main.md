@@ -101,14 +101,41 @@ ABI 1.128 起，以 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 和单个标志 `OOA_MPEGH_F
 
 ## 场景交互
 
-文件工具的 MPEG-H FD 各输出模式均可用 `--mae` 启用场景交互，包括带扩散的对象以及纯声场、声床加声场、对象加声场。原有 `mpegh-mae` 和 `mpegh-oam-mae` 分别按声床和点对象模式自动启用初始选择。交互保留各路 PCM 槽位，纯声床另可送入[编码下混矩阵](#场景交互与编码矩阵)。
+文件工具的 MPEG-H FD 各输出模式均可用 `--mae` 启用场景交互，包括带扩散的对象以及纯声场、声床加声场、对象加声场。`mpegh-mae` 和 `mpegh-oam-mae` 分别按声床和点对象模式自动跟随码流选择。交互保留各路 PCM 槽位，纯声床另可送入[编码下混矩阵](#场景交互与编码矩阵)。
 
 - **场景来源**。在第一个 AU 前，从 MHAS 类型 3 包或配置扩展 3 取得[场景目录](mpegh.md#场景与帧)。裸 AU 必须带内嵌场景配置。重复相同的无场景配置后，独立场景须重新出现。等待期间暂停交互，收到同一场景后沿用原选择。切换到不同场景需重置读取器。
 - **信号与组**。当前单流子集要求组覆盖全部元数据元素。ID 从 0 开始，依次列出声道、对象和可选的[声场](#声场交互)。移位声道对先恢复顺序，组内成员的列举顺序不改变 PCM。每个切换组接管成员的开关。开启时只播放当前成员，关闭时保留所选 ID。成员须覆盖完整信号组，且只属于一个切换组。参见 [ISO/IEC 23008-9 §5.31](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=44) 和 [ATSC A/342-3 §4.2](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=9)。
 - **预设与覆盖**。预设条件仅指定所引用的目标，并固定其开关。直接开启某个成员时还会锁定该选择。用户只能修改仍开放的属性。每次选择都从所给预设或目录默认值出发，整组验证通过才生效。未通过的请求保留上次选择。
 - **增益**。[初值原码](https://github.com/Fraunhofer-IIS/mmtmhasparserlib/blob/66fbb4019ceadf02ceaaf19ae18c135184ca8a21/include/mmtmhasparserlib/mhasasipacket.h#L117-L140) q 对应 (q−191)/2 dB。原码 0 对应 −95.5 dB。用户增益在组允许的范围内替换初值。开组按 10^(dB/20) 乘以各槽的合成值，关组交付静音。只对下一完整 AU 及后续 AU 生效。组增益保持到下一次选择。频谱重叠和对象更新持续推进，渲染时再施加 OAM 的独立增益。
 
-上述时序为 [OOA 逐帧控制](../../src/mpegh/interaction.cpp)。范围限单一 LC 或 Baseline 主流，场景数据集接受类型 0、1、2、5、8。带位置初值或下混替代条件的预设需要对应选项。直接关闭单个切换成员、响度补偿、多流联动、切换淡变和厂商输出对照仍待验证。
+上述时序为 [OOA 逐帧控制](../../src/mpegh/interaction.cpp)。范围限单一 LC 或 Baseline 主流，场景数据集接受类型 0、1、2、5、8。带位置初值或下混替代条件的预设需要对应选项。预设直接关闭单个切换成员、响度补偿、多流联动和切换淡变仍待验证。
+
+### 带内用户交互
+
+[ATSC A/342-3 附录 A.4.3](https://www.atsc.org/wp-content/uploads/2025/08/A342-3-2025-07-MPEG-System.pdf#page=19)允许系统将用户选择写入 MHAS 类型 12 包。裸 MHAS 和 [`mhm1`](mpegh-mp4.md#mhm1-支持范围) 通过同一读取器接收。C 宿主启用 `OOA_MPEGH_FD_MAE`，Python 使用 `mae=True`。文件工具可直接跟随码流。
+
+```sh
+ooa streams decode mpegh-fd programme.mhas feeds.f32le --mae stream
+ooa streams decode mpegh-oam-hoa scene.mp4 selected.f32le --mae stream --coded-stream 1 --timeline movie
+```
+
+**目录与时钟。** 交互包标签须与当前主配置一致，场景须已就绪。按 [ISO/IEC 23008-9 §6.3](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=55)，有预设时指定一个有效预设 ID。每组按 ID 传输一次完整状态，顺序可变。开启的组须填写目录允许的增益和位置字段。每个切换组至多开启一个成员。预设锁定的选择和属性优先。签名按长度跳过，WIRE 路由和局部缩放超出范围。
+
+读取器在完整包通过校验后更新交互视图，下一主 AU 采用新值。选择持续到下一份状态或宿主调用 `mpegh_select`。同一 AU 前最后提交的选择生效。文件工具在接收包后应用该 AU 的显式命令。带内包本身占零个采样点，`mae_user_packets` 统计收到的类型 12 包。
+
+**增益与位置。** [带内增益](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L233-L251)为 7 位绝对值，按 q−64 dB 替换预设增益并限于组范围。下限码和用户增益码均为 0 时，该组[静音](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L1322-L1335)，有效开关为关。位置采用[对象偏移](#对象位置和下混条件)的角度和距离换算并限于组范围。处理非中性对象偏移需要 C 的 `OOA_MPEGH_FD_MAE_POSITION` 或 Python 的 `positions=True`。文件工具交付干声，位置交互由宿主渲染。
+
+**随附控制。** [Fraunhofer 的写入器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghUIMan/src/mpeghUIManager.cpp#L580-L645)会在配置处同时插入类型 13。当前 FD 配置限无编码 DRC 集的节目，允许保留默认行为或显式关闭处理。[空效果列表](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L530-L559)沿用解码器默认值。指定系统布局、开启响度归一化、请求具体 DRC 效果、调节处理参数或携带扩展时返回不支持。
+
+**逐样本对照。** 用原版 Fraunhofer MPEG-H UI Manager `4448b69` 为 62 份自写双 AU 节目写入 86 个交互包和 62 个默认 DRC 包。[自写编码器](../../tests/fixtures/mpegh_mae.py)逐字段生成的交互载荷与其逐字节相同。macOS arm64 上 108 次文件导出的 1,832,248 个值与按 7 字节分块的读取器按对应区间取样的结果逐位一致。下表给出与直接余弦合成、组增益和球谐投影对照的最大绝对差上界。
+
+| 输出 | 样本值数 | libooa | Fraunhofer 解码器 |
+| --- | ---: | ---: | ---: |
+| 36 份 2、6、8、10、12 路声床的增益与静音 | 565,248 | 2.14×10⁻⁸ | 7.34×10⁻⁵ |
+| 两个对象经 ±15° 调整后分别到达前左、前右，渲染至五种布局 | 155,648 | 5.67×10⁻⁹ | 3.63×10⁻⁶ |
+| 24 份声场切回双对象的混合节目，含可选声床和预卷 | 976,000 | 6.35×10⁻⁹ | — |
+
+混合节目核对[逐 AU 选择](../../tests/mpegh_mae.py)后的声床、对象干声和全部 ACN 分量。另以相同 2、6、8、10、12 路声床分别传送 0° 和 15° 方位偏移。交互包变化后，Fraunhofer 解码器的 77,824 个声床样本值逐位相同。libooa 保留固定声床几何。目录开放位置交互的声床收到非中性偏移时，读取器返回不支持。
 
 ### 文件工具按 AU 选择
 
@@ -124,15 +151,16 @@ ooa streams decode mpegh-oam-hoa scene.mp4 selected.f32le --coded-stream 1 --tim
 
 | 选项 | 含义 |
 | --- | --- |
+| `--mae stream` | 采用初始选择，随后跟随[带内用户交互](#带内用户交互)。与手动选择分开使用 |
 | `--mae [AU:]PRESET` | `initial` 使用 ID 最小的预设，缺省时采用组默认值。`default` 直接采用组默认值。数字 0–31 指定预设 ID |
 | `--mae-group ID,字段` | 独立组 ID 为 0–127。字段可用 `on`、`off` 或 `gain=DB`。开关和增益可组合 |
 | `--mae-switch ID,字段` | 切换组 ID 为 0–31。除开关和增益外，`member=N` 可选择成员组 ID 为 N 的信号 |
 
 同一目标的多个字段用逗号分隔。每个目标在一次 `--mae` 后至多出现一次。下一次选择用新的预设与覆盖项替换原选择。读取器加载场景时先解析初始预设，其下混条件需要[目标 ID](#对象位置和下混条件)或相应的编码矩阵。
 
-**时钟。** AU 从 0 开始，省略时取 0。多次选择按编码 AU 严格递增。首次选择之前沿用初始预设。手动预卷和完全裁掉的主帧照常计数，内嵌 AudioPreRoll、配置包、场景包和提示音共用所属主帧的编号。[电影编辑](mpegh-mp4.md#主节目电影时间轴)在解码后取样，重复片段复用源 AU 的选择。超出最后一个 AU、组权限或增益范围的选择会使导出失败并清理本次新建的文件。
+**时钟。** AU 从 0 开始，省略时取 0。多次手动选择按编码 AU 严格递增。首次手动选择之前沿用码流的有效状态。手动预卷和完全裁掉的主帧照常计数，内嵌 AudioPreRoll、配置包、场景包和提示音共用所属主帧的编号。[电影编辑](mpegh-mp4.md#主节目电影时间轴)在解码后取样，重复片段复用源 AU 的选择。超出最后一个 AU、组权限或增益范围的手动选择会使导出失败并清理本次新建的文件。
 
-**摘要。** 显式传入 `--mae` 时，`mae_selections` 记录第一个 AU 和后续每次选择的 `access_unit`、`preset_id` 及各组的 `id`、`selected`、`on`、`gain_db`，切换成员另列 `switch_id`。关闭切换组时仍可从 `selected` 读出选中的成员。`mae_preset_id` 给出最后一个输入 AU 的有效预设，组默认值对应 `null`。位置偏移和逐帧对象轨迹由 C 与 Python 接口交付。
+**摘要。** 使用手动选择时，`mae_selections` 记录第一个 AU 和后续每次手动选择的 `access_unit`、`preset_id` 及各组的 `id`、`selected`、`on`、`gain_db`，切换成员另列 `switch_id`。关闭切换组时仍可从 `selected` 读出选中的成员。`mae_preset_id` 给出最后一个输入 AU 的有效预设，组默认值对应 `null`。位置偏移和逐帧对象轨迹由 C 与 Python 接口交付。
 
 [文件测试](../../tests/mpegh_mae.py)覆盖纯声场、声床与声场共享增益、对象与声场切换、跨 AU 元数据更新和下混预读。macOS arm64 上另对 24 份自写的双对象和二阶、三阶声场节目分别采用两组选择，组合裸 MHAS、手动预卷及普通与分片 MP4 剪辑。240 次导出的 4,147,000 个样本值与读取器按对应区间取样的结果逐位相同，与直接余弦合成、球谐投影及逐组增益的最大绝对差小于 5.90×10⁻⁹。
 

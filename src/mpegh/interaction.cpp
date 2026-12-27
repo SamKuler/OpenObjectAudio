@@ -2,12 +2,25 @@
 #include "interaction.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cmath>
 #include <limits>
 #include <utility>
 
 namespace ooa::mpegh {
+
+// ISO/IEC 23008-9 §6.3. A packet describes every group by ID, including
+// inactive switch members. Host controls instead address the switch itself.
+struct UserInteraction {
+    struct Group {
+        bool on{};
+        std::optional<unsigned> position{}, gain{};
+    };
+    std::array<Group, 128> groups{};
+    std::array<std::optional<unsigned>, 32> members{};
+};
+
 namespace {
 using Error = std::string_view;
 
@@ -69,7 +82,7 @@ PositionOffset preset_offset(unsigned code) {
 
 Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
               std::span<const MpeghCondition> conditions, std::span<const InteractionControl> controls,
-              bool movable, std::size_t& matched, InteractionState& state) {
+              const UserInteraction* packet, bool movable, std::size_t& matched, InteractionState& state) {
     unsigned selected = sw ? sw->default_group : group.id;
     bool enabled = sw ? sw->default_on : group.default_on;
     state.allow_on_off = sw ? sw->allow_on_off : group.allow_on_off;
@@ -84,7 +97,6 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
 
     if (movable) {
         const unsigned q = group.position_limits;
-        state.allow_position = true;
         state.minimum = {std::max(-180.f, -1.5f * (q >> 25)), std::max(-90.f, -3.f * ((q >> 13) & 31)),
                          distance_factor((q >> 4) & 15)};
         state.maximum = {std::min(180.f, 1.5f * ((q >> 18) & 127)), std::min(90.f, 3.f * ((q >> 8) & 31)),
@@ -93,6 +105,7 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
             return "invalid MPEG-H interaction distance limits";
     }
     std::optional<unsigned> authored;
+    bool position_enabled = group.allow_position;
     // A switch condition leaves the choice of member open. A condition
     // naming a member selects that member exclusively and fixes the choice.
     for (const auto& c : conditions) {
@@ -107,13 +120,14 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
             continue;
         }
         authored = c.position;
-        state.allow_position = c.on && !c.disable_position && movable;
+        position_enabled = c.on && !c.disable_position && group.allow_position;
         enabled = c.on;
         state.allow_on_off = false;
         state.allow_gain = c.on && !c.disable_gain && group.allow_gain;
         if (c.gain) state.gain_db = (static_cast<float>(*c.gain) - 191.f) * 0.5f;
         break; // The parser permits one condition per logical target.
     }
+    state.allow_position = position_enabled && movable;
 
     const auto control = std::ranges::find_if(controls, [&](const auto& input) {
         return input.switch_group == (sw != nullptr) && input.id == (sw ? sw->id : group.id);
@@ -138,6 +152,23 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
             state.gain_db = gain;
         }
     }
+    if (packet) {
+        if (sw) {
+            const auto active = packet->members[sw->id];
+            if (state.allow_member && active) selected = *active;
+            if (state.allow_on_off) enabled = active.has_value();
+        } else if (state.allow_on_off) {
+            enabled = packet->groups[group.id].on;
+        }
+        // A complete status can carry fields even for locked attributes.
+        // Preset locks take precedence. The wire gain has a dedicated
+        // mute code when the group permits an unbounded cut.
+        const auto gain = packet->groups[selected].gain;
+        if (state.allow_gain && gain) {
+            if (!*gain && std::isinf(state.min_gain_db)) enabled = false;
+            else state.gain_db = std::clamp(static_cast<float>(*gain) - 64.f, state.min_gain_db, state.max_gain_db);
+        }
+    }
     // Resolve the member first. An offset targets the selected member,
     // which can be an object group sharing a switch with a bed or field.
     state.selected = selected == group.id;
@@ -156,6 +187,16 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
             return "MPEG-H position outside interaction range";
         state.position = p;
     }
+    if (packet && state.selected && position_enabled && packet->groups[selected].position) {
+        const auto p = preset_offset(*packet->groups[selected].position);
+        if (state.allow_position) {
+            state.position = {std::clamp(p.azimuth, state.minimum.azimuth, state.maximum.azimuth),
+                              std::clamp(p.elevation, state.minimum.elevation, state.maximum.elevation),
+                              std::clamp(p.distance_factor, state.minimum.distance_factor, state.maximum.distance_factor)};
+        } else if (p.azimuth || p.elevation || p.distance_factor != 1.f) {
+            return "unsupported MPEG-H user position";
+        }
+    }
     state.on = enabled && state.selected;
     return {};
 }
@@ -171,15 +212,108 @@ std::string_view Interaction::configure(unsigned level, unsigned bed_channels, u
     next.gains_.resize(prefix + hoa_channels);
     next.downmix_id_ = options.downmix_id;
     if (options.positions) next.offsets_.resize(objects);
-    std::optional<unsigned> initial;
-    if (!scene.presets.empty()) initial = std::ranges::min_element(scene.presets, {}, &MpeghPreset::id)->id;
-    if (auto error = next.select(initial, {}); !error.empty()) return error;
+    if (auto error = next.select(next.initial_preset_id(), {}); !error.empty()) return error;
     *this = std::move(next);
     return {};
 }
 
+std::optional<unsigned> Interaction::initial_preset_id() const noexcept {
+    if (scene_.presets.empty()) return {};
+    return std::ranges::min_element(scene_.presets, {}, &MpeghPreset::id)->id;
+}
+
+std::string_view Interaction::receive(const MhasPacket& source) try {
+    BitReader bits(source.payload);
+    constexpr Error truncated = "truncated MPEG-H user interaction";
+    const auto read = [&](unsigned width) {
+        std::uint64_t value;
+        if (!bits.read(width, value)) throw truncated;
+        return static_cast<unsigned>(value);
+    };
+    const auto padding = [&]() -> Error {
+        if (bits.remaining_bits() >= 8 || read(static_cast<unsigned>(bits.remaining_bits())))
+            return "invalid MPEG-H user interaction padding";
+        return {};
+    };
+    if (source.type == 13) {
+        // The UI manager can accompany a group update with uniDrcInterface.
+        // Only disabled processing or empty effect lists retain the decoder
+        // defaults. This profile has no encoded DRC sets.
+        constexpr Error unsupported = "unsupported MPEG-H loudness or DRC request";
+        if (read(1)) {
+            read(8); // Signature type.
+            if (!bits.skip(8 * read(8))) return truncated;
+        }
+        if (read(1)) return unsupported; // System layout request.
+        if (read(1) && read(1)) return unsupported; // Loudness normalization on.
+        if (read(1)) return unsupported; // Loudness parameters.
+        if (read(1) && read(1)) {
+            const auto requests = read(3);
+            for (unsigned i = 0; i < requests; ++i) {
+                if (read(2) != 0 || read(4) != 0) return unsupported;
+                read(4); // Desired count has no effect on an empty list.
+            }
+        }
+        if (read(1) || read(1)) return unsupported; // DRC parameters or extensions.
+        return padding();
+    }
+    const auto signature_bytes = read(8);
+    if (signature_bytes && !bits.skip(8 + 8 * signature_bytes)) return truncated;
+    const bool uses_preset = read(1);
+    const bool has_presets = !scene_.presets.empty();
+    const auto count = read(7);
+    if (uses_preset != has_presets || count != scene_.groups.size())
+        return "invalid MPEG-H user interaction directory";
+    std::optional<unsigned> preset;
+    if (uses_preset) preset = read(5);
+    UserInteraction packet;
+    std::bitset<128> seen;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto id = read(7);
+        if (seen[id]) return "duplicate MPEG-H user group";
+        seen.set(id);
+        auto& group = packet.groups[id];
+        group.on = read(1);
+        if (read(1)) {
+            if (!bits.skip(16)) return truncated;
+            return "unsupported MPEG-H user WIRE routing";
+        }
+        if (group.on) {
+            if (read(1)) group.position = read(18);
+            if (read(1)) group.gain = read(7);
+        }
+    }
+    if (read(1)) {
+        if (!bits.skip(39)) return truncated;
+        return "unsupported MPEG-H local zoom area";
+    }
+    if (const auto error = padding(); !error.empty()) return error;
+    for (const auto& group : scene_.groups) {
+        if (!seen[group.id]) return "missing MPEG-H user group";
+        const auto& value = packet.groups[group.id];
+        if (value.on && ((group.allow_position && !value.position) || (group.allow_gain && !value.gain)))
+            return "incomplete MPEG-H user group";
+    }
+    for (const auto& sw : scene_.switch_groups) {
+        auto& selected = packet.members[sw.id];
+        for (const auto id : sw.members) {
+            if (!packet.groups[id].on) continue;
+            if (selected) return "multiple active MPEG-H switch members";
+            selected = id;
+        }
+    }
+    return apply(preset, {}, &packet);
+} catch (Error error) {
+    return error;
+}
+
 std::string_view Interaction::select(std::optional<unsigned> preset_id,
                                      std::span<const InteractionControl> overrides) {
+    return apply(preset_id, overrides, nullptr);
+}
+
+std::string_view Interaction::apply(std::optional<unsigned> preset_id,
+                                    std::span<const InteractionControl> overrides, const UserInteraction* packet) {
     std::span<const MpeghCondition> conditions;
     if (preset_id) {
         const auto preset = std::ranges::find(scene_.presets, *preset_id, &MpeghPreset::id);
@@ -205,7 +339,7 @@ std::string_view Interaction::select(std::optional<unsigned> preset_id,
         const auto sw = std::ranges::find_if(scene_.switch_groups, [&](const auto& s) { return contains(s, group.id); });
         const auto* owner = sw == scene_.switch_groups.end() ? nullptr : &*sw;
         const bool movable = group.allow_position && std::ranges::all_of(group.members, object);
-        auto error = resolve(group, owner, conditions, overrides, movable, matched, states.emplace_back());
+        auto error = resolve(group, owner, conditions, overrides, packet, movable, matched, states.emplace_back());
         if (!error.empty()) return error;
     }
     if (matched != overrides.size()) return "unknown or repeated MPEG-H interaction target";

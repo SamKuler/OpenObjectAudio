@@ -36,6 +36,21 @@ def scene(groups, presets=(), *, scene_id=13, maximum=1, switches=(), extension=
     return align(data + f'{maximum:07b}')
 
 
+def status(identifier, *, on=True, gain=64, position=None, wire=None):
+    """One ei_GroupInteractivityStatus, with the transmitted integer codes."""
+    data = f'{identifier:07b}{on:01b}' + ('0' if wire is None else f'1{wire:016b}')
+    if on:
+        data += '0' if position is None else '1' + ''.join(f'{x:0{width}b}' for x, width in zip(position, (8, 6, 4)))
+        data += '0' if gain is None else f'1{gain:07b}'
+    return data
+
+
+def interaction(*groups, preset=None, signature=b'', zoom=False):
+    data = f'{len(signature):08b}' + ('00000011' + bits(signature) if signature else '')
+    data += f'{int(preset is not None)}{len(groups):07b}' + ('' if preset is None else f'{preset:05b}')
+    return align(data + ''.join(groups) + ('1' + '0'*39 if zoom else '0'))
+
+
 BED = group(48, (1, 0))
 STEREO = scene([BED], [preset(9, 48, on=False), preset(7, 48, gain=203, locked=True)])
 
