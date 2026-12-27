@@ -430,7 +430,8 @@ void polar_crossings() {
             auto copy = scratch;
             const ExtentScratch::Key key{layout, el, spread.first, spread.second, true};
             const auto start = copy.resume(az, el, &key);
-            if (start.seed_base || *reuse == (start.seed_polar || start.missing_polar))
+            const bool reused = !start.seed_polar && !start.missing_polar;
+            if (start.seed_base || reused != *reuse)
                 throw std::runtime_error("unexpected PSR candidate refresh at a crossing");
         }
         const auto expected = angular_power(layout, az, el, true, spread, nullptr);
@@ -450,6 +451,20 @@ void polar_crossings() {
     for (double centre : centres) {
         visit(centre - .0625, .03125, true);
         visit(std::remainder(centre + 1., 360.), -.03125, false);
+    }
+
+    // Drift along the equator while oscillating within a degree of it.
+    // Odd lengths touch zero, where the polar grid has no weight.
+    for (int length : {31, 32}) {
+        scratch = {};
+        const auto middle = (length - 1) * .5;
+        for (int i = 0; i < 4 * length; ++i) {
+            const auto az = std::remainder(179. + i / 32., 360.);
+            const int j = i % length;
+            const auto el = ((i / length) % 2 ? j - middle : middle - j) / 32.;
+            const bool first_across = j == length / 2 + length % 2;
+            visit(az, el, first_across ? std::optional{true} : std::nullopt);
+        }
     }
 }
 

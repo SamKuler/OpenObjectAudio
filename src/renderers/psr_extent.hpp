@@ -1020,7 +1020,7 @@ struct ExtentScratch {
         static constexpr unsigned size = cap / 2;
         static constexpr unsigned passes = 6;
         std::array<std::array<RayHint, size>, longitudes> hints{};
-        unsigned ready{};
+        unsigned ready{}, limit{};
         double azimuth{}, elevation{}, width{}, aperture{};
         double last_azimuth{}, last_elevation{};
 
@@ -1028,7 +1028,7 @@ struct ExtentScratch {
         // visits. Each visit prepares at most one sixth of the polar rays.
         void advance() noexcept {
             const CapGrid grid(elevation, aperture);
-            const auto end = ready + longitudes / passes;
+            const auto end = std::min(limit, ready + longitudes / passes);
             unsigned column = 0;
             spread_axis(azimuth, width, true, [&](double longitude, double, bool) {
                 if (column++ != ready || ready == end) return;
@@ -1039,9 +1039,14 @@ struct ExtentScratch {
                     grid.stage(grid.rings[row], p, u, v, rays.data() + row * bearings.size());
                 seed_column74(rays.data(), size, hints[ready++].data());
             });
+            if (ready == limit) ready = longitudes;
         }
 
-        [[gnu::noinline]] bool prepare(const Key& key, double az, bool crossed, RayHint* dest) noexcept {
+        static bool nearby(double a, double e, double other_a, double other_e) noexcept {
+            return std::abs(std::remainder(a - other_a, 360.)) + std::abs(e - other_e) < .5;
+        }
+
+        [[gnu::noinline]] bool prepare(const Key& key, double az, bool missing, RayHint* dest) noexcept {
             const auto previous = std::exchange(last_azimuth, az);
             const auto before = std::exchange(last_elevation, key.elevation);
             if (width != key.width || aperture != key.height) {
@@ -1050,11 +1055,10 @@ struct ExtentScratch {
                 ready = 0;
                 return false;
             }
-            if (crossed) {
+            if ((before < 0) != (key.elevation < 0)) {
                 // Keep the departing side for a quick reversal. A partial
                 // or distant prediction costs more retries than reseeding.
-                const bool use = ready == longitudes &&
-                    std::abs(std::remainder(az - azimuth, 360.)) + std::abs(key.elevation - elevation) < .5;
+                const bool use = ready == longitudes && nearby(az, key.elevation, azimuth, elevation);
                 for (unsigned i = 0; i < longitudes; ++i) {
                     auto* original = dest + (2 * i + 1) * size;
                     if (use) {
@@ -1065,19 +1069,28 @@ struct ExtentScratch {
                 }
                 azimuth = previous;
                 elevation = before;
-                ready = before == 0 ? 0 : longitudes;
+                ready = longitudes;
                 return use;
             }
-            if (ready == longitudes || std::abs(key.elevation) >= std::abs(before)) return false;
-            if (!ready) {
-                // Estimate the first centre on the far side, half a step
-                // beyond zero. Allow variable spacing between visits.
+            if (missing) return nearby(az, key.elevation, previous, before);
+            if (std::abs(key.elevation) >= std::abs(before)) return false;
+            if (!ready || ready == longitudes) {
+                // Predict a centre half a step beyond zero. Recheck saved
+                // hints there because longitude can drift between crossings.
                 const double step = before - key.elevation;
+                const auto lead = ready ? passes - 1 : passes / 2;
                 if (std::abs(key.elevation) > 2 * passes * std::abs(step) ||
-                    std::abs(key.elevation) < (passes / 2) * std::abs(step)) return false;
+                    std::abs(key.elevation) < lead * std::abs(step)) return false;
                 const auto ahead = key.elevation / step + .5;
-                azimuth = az + ahead * std::remainder(az - previous, 360.);
-                elevation = -.5 * step;
+                const auto next_az = az + ahead * std::remainder(az - previous, 360.);
+                const auto next_el = -.5 * step;
+                if (ready && nearby(next_az, next_el, azimuth, elevation)) return false;
+                // The last half turn uses fixed longitudes. Only a
+                // change in elevation moves its rays.
+                limit = ready && std::abs(next_el - elevation) < .5 ? 360 / cell_degrees : longitudes;
+                azimuth = next_az;
+                elevation = next_el;
+                ready = 0;
             }
             advance();
             return false;
@@ -1110,7 +1123,9 @@ struct ExtentScratch {
         // Above 300 degrees each column has all six rings.
         if (key && key->arc_cap && key->layout == PsrLayout::surround_7_1_4 &&
             key->width > 330. && key->width < 360. && key->height > 300. && std::abs(el) < 1.) {
-            if (other.prepare(*key, az, crossed, start.hints)) {
+            // The zero-weight grid leaves its slots intact. Keep the last
+            // contributing centre until the polar orientation returns.
+            if (current.z * current.z != 0. && other.prepare(*key, az, start.missing_polar, start.hints)) {
                 start.seed_polar = false;
                 start.missing_polar = false;
             }
