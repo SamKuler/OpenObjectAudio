@@ -190,7 +190,7 @@ def rem_frames(**options):
     return start, following, updated, following, surround(2, False)
 
 
-def split_pair(pairs, predicted, *, metadata=None):
+def split_pair(pairs, predicted, *, metadata=None, set_code='0', sync=None):
     """Two mono streams carry a right and left speaker in that order."""
     # Table 9-17 explicit composition, 17 effective bands per stream.
     # The mono pulses use bins 7 and 1, then 2 and 6 with inverted signs.
@@ -199,7 +199,7 @@ def split_pair(pairs, predicted, *, metadata=None):
     left = pack(head + ('1101' if predicted else '0010'))
     if pairs:
         # LFE, right mono, FC, left mono, then the remaining stereo pairs.
-        counts = '10' + '0' + '1101' + {1: '10', 3: '1101'}[pairs]
+        counts = '10' + '0' + '1101' + {1: '10', 2: '1100', 3: '1101'}[pairs]
         lfe = pack('0' * 9 + '111' + '00000010' * 16)
         streams = [right, spectral(False, predicted), left]
         streams.extend(spectral(True, predicted, i) for i in range(pairs))
@@ -207,11 +207,15 @@ def split_pair(pairs, predicted, *, metadata=None):
         counts = '0' + '1100' + '0'
         lfe = b''
         streams = [right, left]
-    header = '0000' if predicted else '11011000' + '11111110' + counts + '00000'
+    if sync is None:
+        sync = not predicted
+    header = ('1101100' if sync else '000') + set_code
+    if not predicted:
+        header += '11111110' + counts + '00000'
     if lfe:
         header += f'{len(lfe):05b}'
     header += ''.join(payload_size(len(s)) for s in streams)
-    layout = b'' if predicted else metadata or bytes([1, 0, {0: 1, 1: 3, 3: 7}[pairs] << 3])
+    layout = b'' if not sync else metadata or bytes([1, 0, {0: 1, 1: 3, 2: 5, 3: 7}[pairs] << 3])
     return wrap(pack(header) + lfe + b''.join(streams), layout)
 
 
@@ -1285,6 +1289,71 @@ def check_streamset_ids(tool):
         decode(tool, stream, reject=True)
 
 
+def regrouped(pairs, *, sync=False):
+    # One pair becomes two mono streams in ID 1. Reuse ID 0 after
+    # that set for a cold start, keeping the same flattened source order.
+    if pairs == 1:
+        original = (frame(spectral(True, False), True), frame(spectral(True, True), True, sync=False))
+    else:
+        original = (surround(pairs, False), surround(pairs, True))
+    single = (split_pair(pairs - 1, False, set_code='10', sync=sync),
+              split_pair(pairs - 1, True, set_code='10'))
+    return (*original, *single, *original)
+
+
+def check_regrouping(tool):
+    # Each stream set starts with absolute pulses. The following AU uses
+    # the preceding lognorms, then the set ends with its own IMDCT tail.
+    first = 2 ** (8.85546875 + 9)
+    second = 2 ** (8.85546875 + 614 * 9 / 1024)
+    mono = [reference([(7, -first), (2, second)]), *expected(False, 2),
+            reference([(1, first), (6, -second)])]
+    for pairs, source in [(1, 'FL,FR'), (2, 'LFE,FC,Ls,Rs,FL,FR'), (3, 'LFE,FC,Lss,Rss,Lsr,Rsr,FL,FR'),
+                          (4, 'LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR')]:
+        data = b''.join(regrouped(pairs))
+        stereo = [ch for i in range(pairs) for ch in expected(True, 2, i)]
+        if pairs == 1:
+            full, split = stereo, mono[::2]
+        else:
+            full, split = [*expected(False, 2), *stereo], mono + stereo[:-2]
+        info, pcm = decode(tool, data, source_order=source)
+        order = source.split(',')
+        if info['coded_speakers'] != order or info['frames'] != 6 * N:
+            raise AssertionError(info)
+        for i, name in enumerate(order if pairs == 1 else order[1:]):
+            index = info['speakers'].index(name)
+            compare(pcm[index::len(order)], full[i] + split[i] + full[i], name)
+        checked = b''.join(regrouped(pairs, sync=True))
+        if decode(tool, checked, source_order=source)[1] != pcm:
+            raise AssertionError('stream set restart depends on the FTOC sync flag')
+        check_preroll(tool, data, pcm, len(order), (1, 2, 3, 4, 5), source_order=source)
+
+    units = regrouped(2)
+    data = b''.join(units)
+    # Knowing the centre and first surround resolves both groupings.
+    # A single surround hint resolves the first grouping only.
+    hint = '_,FC,Ls,_,_,_'
+    rows = inspect(tool, data, source_order=hint)
+    if [[stream['channels'] for stream in row['streams']] for row in rows] != (
+            [[1, 2, 2]] * 2 + [[1, 1, 1, 2]] * 2 + [[1, 2, 2]] * 2):
+        raise AssertionError(rows)
+    if decode(tool, data, source_order=hint) != decode(tool, data, source_order='LFE,FC,Ls,Rs,FL,FR'):
+        raise AssertionError('partial source hints changed the recovered order')
+    for order in (None, '_,_,Ls,_,_,_'):
+        inspect(tool, data, source_order=order, reject=True)
+        decode(tool, data, source_order=order, reject=True)
+    # The mono slots can be in right-left order in isolation. Combining
+    # them would reverse a stereo pair. ID 0 cannot change groups in place.
+    reversed_pair = split_pair(1, False, set_code='10') + units[4]
+    decode(tool, reversed_pair, source_order='LFE,FC,Rs,Ls,FL,FR', reject=True)
+    decode(tool, reversed_pair, source_order='_,_,Ls,_,_,_', reject=True)
+    decode(tool, units[0] + split_pair(1, False), source_order=hint, reject=True)
+    # The same speaker roles at different elevations still change geometry.
+    raised = bytes([1, 0]) + pack('01111' + f'{0xc000f:032b}' + '00')
+    split = split_pair(3, False, set_code='10', metadata=raised)
+    decode(tool, surround(4, False) + split, source_order='LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR', reject=True)
+
+
 def check_trace(tool):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / 'trace.jsonl'
@@ -1684,6 +1753,7 @@ if __name__ == '__main__':
     check_pair_switches(args.tool)
     check_reference_order(args.tool)
     check_streamset_ids(args.tool)
+    check_regrouping(args.tool)
     check_boundaries(args.tool)
     check_trace(args.tool)
     check_trace_diff(args.tool)

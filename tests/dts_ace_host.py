@@ -17,18 +17,20 @@ ENVELOPE = dict(refinement='per-bin-tail', partition='centered', masking='envelo
 
 
 def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, plain=None, split=False,
-          static_ld=False, gain=False, rem=False, envelope=False, source_roles=None):
+          static_ld=False, gain=False, rem=False, envelope=False, source_roles=None, coded_pcm=None):
     stream = b''.join(units)
-    info, pcm = ace.decode(tool, stream if plain is None else b''.join(plain), prediction=prediction,
-                           **(ENVELOPE if envelope else {}))
-    if (info['channels'] != channels or info['sample_rate'] != rate
-            or len(pcm) != channels * ace.N * len(units)):
-        raise AssertionError(info)
+    if coded_pcm is None:
+        info, coded_pcm = ace.decode(tool, stream if plain is None else b''.join(plain), prediction=prediction,
+                                     **(ENVELOPE if envelope else {}))
+        if info['channels'] != channels or info['sample_rate'] != rate:
+            raise AssertionError(info)
+    if len(coded_pcm) != channels * ace.N * len(units):
+        raise AssertionError('reference PCM length differs from the encoded timeline')
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / 'mix.dtsx'
         reference = Path(tmp) / 'reference.pcm'
         source.write_bytes(stream)
-        reference.write_bytes(pcm.tobytes())  # Native floats, interleaved in coded order.
+        reference.write_bytes(coded_pcm.tobytes())  # Native floats, interleaved in coded order.
         flags = ['--static-ld'] if static_ld else ['--split-pair'] if split else []
         if gain:
             flags.append('--object-gain')
@@ -42,7 +44,22 @@ def check(host, tool, units, channels, rate=48000, prediction='uniform11', *, pl
             flags.extend(['--source-roles', order])
         subprocess.run([host, source, reference, str(channels), str(rate), prediction, *flags,
                         *(str(len(unit)) for unit in units)], check=True)
-    return pcm
+    return coded_pcm
+
+
+def check_regrouping(host, tool, library):
+    # Reference each set in isolation, including its final LFE and overlap.
+    independent = ace.regrouped(2, sync=True)
+    stereo = ace.decode(tool, b''.join(independent[:2]))[1]
+    split = ace.decode(tool, b''.join(independent[2:4]))[1]
+    pcm = stereo + split + stereo
+    # The C host retains the first frame with the new grouping past reset
+    # and checks both the queued output and the byte-stream snapshot.
+    roles = (3, 2, 4, 5, 0, 1)
+    units = ace.regrouped(2)
+    check(host, tool, units, 6, source_roles=roles, coded_pcm=pcm)
+    if library and library.can_decode_dts_native_ace_partial_order():
+        check_source_order(library, units, pcm, (None, 2, 4, None, None, None), roles, (2, 0, 1, 4, 5, 3))
 
 
 def check_envelope(host, tool):
@@ -445,6 +462,7 @@ def main():
                                (3, 5, 2, 4, 0, 1), (2, 0, 1, 4, 5, 3))
     baseline = tuple(ace.surround(2, bool(i % 2)) for i in range(5))
     check(args.host, args.tool, ace.rem_frames(), 6, rem=True, plain=baseline)
+    check_regrouping(args.host, args.tool, library)
     check(args.host, args.tool, tuple(ace.mixed_groups()), 9)
     check(args.host, args.tool, tuple(ace.pair_switches()), 10)
     if args.androidx:

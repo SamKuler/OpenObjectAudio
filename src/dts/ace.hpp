@@ -18,6 +18,7 @@ namespace ooa::dts::ace {
 // channels plus a single LFE. Stream order and speaker order are separate.
 struct Format {
     unsigned rate{}, lfe{}, mono{}, stereo{}, streamset_id{};
+    std::uint32_t activity_mask{}; // Table 7-28. A replacement set can arrive between metadata updates.
     bool deemphasis{}, compact{};
     std::array<unsigned, 9> bands{};
     std::shared_ptr<const DtsUhdStaticMetadata> static_metadata;
@@ -27,9 +28,7 @@ struct Format {
     unsigned streams() const { return mono + stereo; } // Spectral payloads only.
     unsigned full_band_channels() const { return mono + 2 * stereo; }
     unsigned channels() const { return lfe + full_band_channels(); }
-    bool same_composition(const Format& other) const {
-        return lfe == other.lfe && mono == other.mono && stereo == other.stereo;
-    }
+    bool compatible_grouping(const Format& previous, std::span<const SpeakerRole> source) const;
 };
 
 struct Packet {

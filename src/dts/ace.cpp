@@ -80,7 +80,7 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
         composition(bits, fmt);
         if (frame.sync_frame)
             p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt, hint);
-        else if (!fmt.same_composition(previous))
+        if (previous.rate && !fmt.compatible_grouping(previous, hint.source))
             throw "unsupported_ace_format_change"sv;
     }
 
@@ -130,8 +130,7 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync, const Observe
         if (!sync) throw "ace_sync_required"sv;
         output_.resize(fmt.channels());
         layout_ = p.layout;
-    } else if (sync && (fmt.rate != format_.rate || !fmt.same_composition(format_) ||
-                        !make_channel_permutation(layout_, p.layout))) {
+    } else if (sync && (fmt.rate != format_.rate || !make_channel_permutation(layout_, p.layout))) {
         throw "unsupported_ace_format_change"sv;
     }
     // Tables 9-15 and 9-23 link stream history by ID, independently of

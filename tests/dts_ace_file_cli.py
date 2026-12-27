@@ -312,6 +312,29 @@ class AceFileTests(unittest.TestCase):
                 requests = self.check_ranges(self.movie, pcm, cuts, *opts, rate=rate, target=target)
                 self.assertGreater(requests[-1]["checkpoint_frame"], 0)
 
+    def test_regrouped_sets_in_fragments(self):
+        units = ace.regrouped(2)
+        movie, positions = mp4(track(units, 0x3f), fragmented=True, fragment_size=4)
+        self.movie.write_bytes(movie)
+        # A pairing inferred at the first sync ceases to be unique at AU 2.
+        self.reject_render(self.movie, "--dts-ace-order", "_,_,surround_left,_,_,_", target="5.1")
+
+        # Decode both groupings from a sync and include the drained tails.
+        independent = ace.regrouped(2, sync=True)
+        def isolated(start):
+            self.raw.write_bytes(b"".join(independent[start:start + 2]))
+            return self.render(self.raw, *ORDER, target="5.1")[0]
+
+        stereo, split = isolated(0), isolated(2)
+        hint = "--dts-ace-order", "_,centre,surround_left,_,_,_"
+        self.inspect(self.movie, units, positions[0], *hint, binding="external", roles=SURROUND)
+        pcm, _ = self.render(self.movie, *hint, target="5.1")
+        self.assertTrue(pcm == stereo + split + stereo)
+        # Visit both changes in reverse, restore the middle AU, then replay it.
+        cuts = [(4093, 8), (2045, 8), (2048, 1024), (6143, 1), (2045, 8)]
+        requests = self.check_ranges(self.movie, pcm, cuts, *hint, target="5.1")
+        self.check_snapshot_reads(units, requests)
+
     def test_partial_and_external_binding(self):
         units = ace.surround(2, False), ace.surround(2, True)
         self.raw.write_bytes(b"".join(units))

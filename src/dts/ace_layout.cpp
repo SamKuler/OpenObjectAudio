@@ -24,6 +24,7 @@ struct Header {
     SpeakerLayout layout;
     std::shared_ptr<const DtsUhdStaticMetadata> parameters;
     unsigned representation{}, gain{60};
+    std::uint32_t activity_mask{};
     std::shared_ptr<const DtsUhdRem> rem;
     std::optional<unsigned> smoothing_code;
 
@@ -40,6 +41,7 @@ struct Header {
                 if (!validate_layout(matrix.layout, LayoutPurpose::source_description))
                     throw "unsupported_ace_speaker"sv;
         }
+        fmt.activity_mask = activity_mask;
         fmt.object_gain = uhd_gain(gain, "invalid_ace_object_gain"sv);
         fmt.rem = std::move(rem);
         fmt.smoothing_code = smoothing_code;
@@ -58,6 +60,7 @@ Header mask_layout(Bits bits, unsigned index, const Format& fmt) {
     if (!uhd_layout_detail::valid_mask(mask)) throw "invalid_ace_channel_mask"sv;
     const bool rem = index >= 2 && bits.flag();
     Header header;
+    header.activity_mask = mask;
     if (bits.flag() && bits.flag()) header.gain = bits.read(6);
     auto channels = uhd_layout_detail::expand(mask);
     // F.2.2 limits the complete mix to nine full-band channels and one LFE.
@@ -226,6 +229,22 @@ SpeakerLayout read_layout(std::span<const std::uint8_t> metadata, Format& fmt, L
     if (use_short == matches(hint, fmt, extended.layout)) throw "unsupported_ace_metadata_prefix"sv;
     if (use_short) return compact.commit(fmt);
     return extended.commit(fmt);
+}
+
+bool Format::compatible_grouping(const Format& previous, std::span<const SpeakerRole> source) const {
+    if (lfe != previous.lfe || channels() != previous.channels()) return false;
+    if (mono == previous.mono) return true;
+    // §3.1 fixes composition within one streamset. Table 9-15 lets a new
+    // ID signal its own grouping. Resolve both independently: a stereo
+    // pair's implicit order cannot identify two new mono streams.
+    if (streamset_id == previous.streamset_id || activity_mask != previous.activity_mask) return false;
+    const auto layout = uhd_layout_detail::expand(activity_mask).layout;
+    try {
+        const auto before = resolve(previous, layout, source).source_for_output;
+        return !before.empty() && before == resolve(*this, layout, source).source_for_output;
+    } catch (std::string_view) {
+        return false;
+    }
 }
 
 ChannelOrder channel_order(const Packet& sync, std::span<const SpeakerRole> roles) {
