@@ -24,14 +24,14 @@ struct XxchSet {
 };
 
 struct XxchFrame {
-    unsigned mask{}; // All full-band positions. LFE1 has its own synthesis filter.
+    unsigned mask{}; // All QMF positions, including LFE2. LFE1 has its own filter.
     std::array<SpeakerRole, 7> order{};
     std::vector<XxchSet> sets;
 };
 
 XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerRole> core, bool has_lfe);
 
-// Synthesis keeps the primary channels first and LFE last.
+// Synthesis keeps the primary channels first and the Core LFE1 last.
 void restore_xxch(std::span<CorePlane> planes, const XxchMix& mix);
 
 } // namespace ooa::dts

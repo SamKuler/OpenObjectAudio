@@ -103,10 +103,14 @@ def xxch(sets, au):
         header += ''.join(bits((11, 0x400 if ch == 5 else 0x200)) for ch in channels)
         header += ''.join(bits((7, 125 if ch == 5 else 61)) for ch in channels)
         data.append(set_header(header + coding(len(channels))) + byte_pack(low(channels, au)))
-    size = 11 if len(sets) == 1 else 13
-    frame = bits((32, 0x47004a03), (6, size - 1), (1, 1), (5, 10), (2, len(sets) - 1))
+    return xxch_frame(data, 11, 0x627)
+
+
+def xxch_frame(data, width, primary):
+    size = (46 + 14 * len(data) + width + 7) // 8 + 2
+    frame = bits((32, 0x47004a03), (6, size - 1), (1, 1), (5, width - 1), (2, len(data) - 1))
     frame += ''.join(bits((14, len(part) - 1)) for part in data)
-    return protected(frame + bits((11, 0x627)), 4) + b''.join(data)
+    return protected(frame + bits((width, primary)), 4) + b''.join(data)
 
 
 def xbr(sets, au, bands=(1,), active=None):
@@ -410,9 +414,55 @@ def high_joins(tool, ffmpeg):
     print(f'X96 split primary joins: {full} DCA and {local} set-local samples exact')
 
 
+def embed_xxch(primary, layer):
+    core = bytearray(primary)
+    size = len(core) + len(layer) - 1
+    core[5:8] = ((core[5] & 0xfc) << 16 | size << 4 | (core[7] & 15)).to_bytes(3, 'big')
+    core[10] |= 0xd0
+    return bytes(core) + layer
+
+
+def second_lfe(tool, monos, ffmpeg):
+    # Tables 6-22 and 7-10. The additional subband signal is labelled
+    # LFE2 in a 17-bit XXCH mask, and folded into the decimated Core LFE.
+    roles = ('FL', 'FR', 'FC', 'LFE', 'Ls', 'Rs', 'LFE2')
+    inside, outside, bases = [], [], []
+    for i in range(UNITS):
+        primary = unit(i, 5, 'none', 48000, external=True, es=False)
+        head = bits((3, 0), (11, 0x400), (2, 3), (6, 61), (17, 0x20), (7, 125))
+        group = set_header(head + coding(1)) + byte_pack(low((5,), i))
+        layer = xxch_frame([group], 17, 0x3f)
+        layer += bytes(-len(layer) % 4)
+        inside.append(embed_xxch(primary, layer))
+        desc = bits((3, 0), (5, 23), (4, 12), (8, 6), (4, 9), (2, 3),
+                    (16, 0x100f), (7, 0), (12, 0x41), (14, len(layer) - 1))
+        outside.append(primary + multiplex([(desc, layer)], order=[0], masks=[1], links=[0]))
+        bases.append(unit(i, 5, 'xbr', 48000, external=True, es=False))
+
+    frames = 512 * UNITS
+    # XBR changes the primary bands and preserves the same HRA LFE filter.
+    bass = native(tool, 'dts-hra', b''.join(bases), roles[:-1], 48000, frames)['LFE']
+    ref = {role: monos[ch, 'none'] for ch, role in enumerate(LAYOUTS[5])}
+    ref['LFE2'] = monos[5, 'none']
+    ref['LFE'] = tuple(a - b for a, b in zip(bass, ref['LFE2']))
+    for carrier in (inside, outside):
+        stream = b''.join(carrier)
+        decoded = native(tool, 'dts-hra', stream, roles, 48000, frames)
+        check('XXCH LFE2', decoded, ref)
+        if ffmpeg:
+            # Default WAVE mapping merges the two LFE positions. Coded
+            # order preserves both, in ascending Table 6-22 bit order.
+            raw = subprocess.check_output([ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-flags', '+bitexact',
+                                           '-channel_order', 'coded', '-f', 'dts', '-i', '-', '-f', 'f32le', '-'],
+                                          input=stream)
+            check('XXCH LFE2 FFmpeg', decoded, planes(raw, (*LAYOUTS[5], 'LFE', 'LFE2'), frames))
+    print(f'XXCH LFE2 with inverse mix: {2 * frames * len(roles)} samples exact')
+
+
 def verify(tool, ffmpeg):
     # The symbols and the Core filter bank are independent of the clock.
     monos = {(ch, layer): mono(tool, ch, layer) for ch in range(7) for layer in ('none', 'xbr', 'x96')}
+    second_lfe(tool, monos, ffmpeg)
     full, fixed, filtered, peak, split_samples = 0, 0, 0, 0, 0
     for rate in SFREQ:
         for construction, (count, layer, external, mode) in CONSTRUCTIONS.items():

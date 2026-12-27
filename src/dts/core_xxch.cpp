@@ -100,8 +100,9 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerR
         if (bits.read(1)) read_mix(bits, width, preceding, mix);
         result.sets.push_back({mix, bits.bits, set.subspan(bytes)});
     }
-    if ((extra & hd_speaker(SpeakerRole::lfe2).bit) || !xll_speaker_groups(extra))
-        throw "unsupported_dts_xxch_layout"sv;
+    // Tables 6-22 to 6-25. LFE2 is a coded XXCH plane. Only the Core
+    // LFE1 uses the separate decimated samples and interpolation filter.
+    if (!xll_speaker_groups(extra)) throw "unsupported_dts_xxch_layout"sv;
     // The extra planes follow the Core in ascending mask order, so
     // reversing two sets leaves each predictor with its own speaker.
     result.mask = main | extra;

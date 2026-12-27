@@ -768,12 +768,15 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 | `0x047` | `0x180` | FL、FR、FC、BC、Lsr、Rsr |
 | `0x626` | `0x180` | FL、FR、LFE、Lss、Rss、Lsr、Rsr |
 | `0x03f` | `0x040` | FL、FR、FC、LFE、Ls、Rs、BC |
+| `0x03f` | `0x10000` | FL、FR、FC、LFE、Ls、Rs、LFE2 |
 | `0x627` | `0x180` | FL、FR、FC、LFE、Lss、Rss、Lsr、Rsr |
 | `0x03f` | `0xa000` | FL、FR、FC、LFE、Ls、Rs、TFL、TFR |
 | `0x03f` | `0x300000` | FL、FR、FC、LFE、Ls、Rs、TML、TMR |
 | `0x03f` | `0x4040` | FL、FR、FC、LFE、Ls、Rs、BC、TFC |
 
-扩展位置须能组成表 7-10 的完整扬声器组。左右声道可分两组按相反顺序传输。掩码重叠、单边缺失或与 ExSS 声明冲突时停止解码。LFE2 和下层扬声器仍待验证。高度位置随声道床交付，`height_units` 只统计独立四高度扩展。
+扩展位置须能组成表 7-10 的完整扬声器组。左右声道可分两组按相反顺序传输。掩码重叠、单边缺失或与 ExSS 声明冲突时停止解码。下层扬声器仍待验证。高度位置随声道床交付，`height_units` 只统计独立四高度扩展。
+
+[表 6-22](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82) 的 `0x10000` 指定 XXCH 中独立编码的 LFE2，对应 [ExSS 表 7-10](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=108) 的 `0x1000`。LFE2 与同组信号共用子带编码和合成规则。Core 的 `LFF` 单独控制 LFE1 的低速样本和插值。若 LFE2 折入 LFE1，解码器在两路均达到输出采样率后按 XXCH 矩阵还原。声道床保留两条信号及各自的扬声器身份。
 
 渲染目标按扬声器位置匹配。例如 `0x027` 加 `0x180` 的六路包含后环绕 Lsr、Rsr。导出标准 5.1 的 Ls、Rs 时需启用 [`--adapt-bed`](#适配扬声器布局)。`0x626` 加 `0x180` 可直接输出到 7.1，此时中置保持静音。[索引测试](../../tests/dts_hra_seek_tests.cpp)在 48 和 96 kHz 逐帧切换后环绕合组与反序拆组，核对七条信号及八路渲染的区间读取。
 
@@ -1212,6 +1215,8 @@ python3 -B tests/streams_tracks.py build/ooa_streams "$work/vectors" --ffmpeg /p
 | XXCH 后环绕拆组 | 构造 3、5、8、9、12、13 将 Lsr、Rsr 分组并逐 AU 交换传输顺序，671,744 个样本与合组输出逐样本一致。FFmpeg 9.1 对这些拆组输入只交付六路，八路外部对照限合组输入 |
 
 按附录 D.1.1、D.2.1 和 D.2.2，尺度索引 46 对应 144544。量化分配为 2 时，Core 的步长为 1，XBR 为 1/2。在子带 1 上用两倍码值的 XBR 脉冲交替叠加和抵消 Core 脉冲。构造 8 的 XBR 覆盖两路内嵌后环绕，构造 9 的 XBR 只修正 Core 的五路全频声道。X96 在各路子带 32 单独激励。ES 按等功率系数扣除后中置，XXCH 的两个交叉下混系数分别为 +1 和 −1。表中各项覆盖同一批信号，单声道对照与多声道路径共用合成滤波器。
+
+[双低频测试](../../tests/dts_xxch_reference_extensions.py)将独立脉冲作为 LFE2，按单位增益折入 LFE1。内嵌与外置 XXCH 各四个 48 kHz AU。逐点核对 LFE2 的单声道重编码、LFE1 的逆混结果及其余五路信号。FFmpeg 9.1 选 `-flags +bitexact -channel_order coded` 保留两个低频位置，按表 6-22 的位序重排后共 28,672 个声道样本逐位一致。
 
 外置 X96 的主声道拆组另测 5.1、6.1、7.1。将五路主声道拆成两组，由第五路引用子带 32。四个可选拆分位置与有效的 DCA 编号共形成十种组合。三种布局共 30 条流，兼容入口、显式 DCA 模式与 FFmpeg 9.1 定点输出的 860,160 个样本均与直接编码对照一致。其中 18 条也有可用的组内来源，显式 `local` 模式的 516,096 个样本与对应的直接编码对照一致。
 
