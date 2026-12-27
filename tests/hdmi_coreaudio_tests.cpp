@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -655,12 +656,12 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
     // Stop between callbacks after scheduling part of AU 2. The queue has
     // already supplied two AUs. The last callback only confirmed 1408 frames.
     constexpr double origin = 4096.5;
-    const auto submit = [&](CoreAudioAc3& sink) {
+    const auto submit = [&](CoreAudioAc3& sink, std::array<double, 4> shifts = {}) {
         refill(0, nullptr);
         hal.device_gone = hal.stream_gone = false;
         CHECK(sink.start(device, stream, handle).state == State::running);
         Bytes received;
-        for (unsigned n = 0; n < 4; ++n) cycle(sink, n, origin, units * period, received);
+        for (unsigned n = 0; n < shifts.size(); ++n) cycle(sink, n, origin + shifts[n], units * period, received);
         CHECK(received.size() == 2048 * 4);
         CHECK(std::equal(received.begin(), received.end(), full.begin()));
         ooa_transport_period head{};
@@ -703,6 +704,23 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
         hal.current = {};
 
         verify_resume(sink, received, *clock);
+    }
+
+    // Resume at AU 2 as soon as the third write has elapsed, even when
+    // the second write had a larger scheduling delay.
+    for (const double shift : {-0.25, 0., 0.125}) {
+        const auto end = origin + latency + period + shift;
+        for (const double sample : {std::nextafter(end, 0.), end, std::nextafter(end, end + 1)}) {
+            CoreAudioAc3 sink;
+            auto received = submit(sink, {0., 0.25, shift, 0.});
+            hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+            hal.current.mSampleTime = sample;
+            const auto [stopped, clock] = sink.stop_with_clock();
+            CHECK(stopped.state == State::stopped && stopped.submitted_frames == 2048);
+            CHECK(clock && clock->elapsed_frames == (sample < end ? period - 1 : period));
+            hal.current = {};
+            verify_resume(sink, received, *clock);
+        }
     }
 
     enum Fault { halted, during_query, failed, invalid, unavailable };

@@ -305,6 +305,7 @@ void period_clock() {
     }
     // Crossing time zero with a sub-ULP phase change at AU 2 can
     // lose that delay when the output origin is stored as one double.
+    // The next write may have a larger delay of its own.
     for (const double delay : {0., 0x1p-43}) {
         Source source;
         for (const auto& frame : eac3_fixture::numbered_ac3_mono(4)) source.push(frame);
@@ -314,7 +315,7 @@ void period_clock() {
         Bytes block(3000 * 4);
         out.render(block.data(), 3000 * 4, -4000, -3000);
         out.render(block.data(), 512 * 4, -2000, delay);
-        out.render(block.data(), 512 * 4, -500, 512);
+        out.render(block.data(), 512 * 4, -500, 512.25);
         out.render(block.data(), 512 * 4, 72, 1024);
         const auto clock = out.stop();
         CHECK(clock && clock->elapsed_frames == (delay > 0 ? 3071u : 3072u));

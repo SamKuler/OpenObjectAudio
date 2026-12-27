@@ -41,6 +41,9 @@ class CoreAudioDelivery {
     using Origin = std::pair<double, double>;
     Origin latest_origin_{}, last_origin_{};
     std::uint64_t last_start_{};
+    // Last IEC period completed before the most recent write, in HAL frames.
+    std::uint64_t period_end_{};
+    Origin period_origin_{};
     CoreAudioAc3::Clock clock_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
@@ -79,6 +82,10 @@ class CoreAudioDelivery {
         const auto n = elapsed(last_origin_, now);
         clock_.elapsed_frames = n > last_start_ ? std::min(n, count)
             : std::max(clock_.elapsed_frames, elapsed(latest_origin_, now));
+        // The conservative bound can lag by one frame. At a restart
+        // boundary that would repeat a whole period despite its known end.
+        if (clock_.elapsed_frames < period_end_ && origin(now, period_end_) >= period_origin_)
+            clock_.elapsed_frames = period_end_;
     }
 
 protected:
@@ -151,6 +158,13 @@ protected:
         // A sub-frame deviation passes the cadence check above, and EOF
         // may arrive in a later callback containing only HAL silence.
         if (copied) {
+            // The preceding write owns every period end it crossed, even
+            // when the next write starts partway through another period.
+            const auto boundary = start - start % packet_.frames;
+            if (boundary > period_end_) {
+                period_end_ = boundary;
+                period_origin_ = last_origin_;
+            }
             last_origin_ = output_origin;
             latest_origin_ = start ? std::max(latest_origin_, last_origin_) : last_origin_;
             last_start_ = start;
