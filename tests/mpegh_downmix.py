@@ -17,7 +17,7 @@ from fixtures.mpegh_bed import LAYOUTS, audio_bits, compare, config, frames, ref
 from fixtures.mpegh_fd import N, align, reference as cosine
 from mpegh_bed import track
 from mpegh_fd_cli import MIX, MOVIE, TRACK
-from mpegh_mp4 import EARCON_CONFIG, EARCON_INFO, EARCON_LAST, SYNC, TRIM, earcon_pcm, packet, wrap
+from mpegh_mp4 import EARCON_CONFIG, EARCON_INFO, EARCON_LAST, SYNC, TRIM, box, earcon_pcm, packet, wrap
 
 STEREO = ('--downmix-layout', '2')
 EQ = (*STEREO, '--downmix-eq')
@@ -295,6 +295,89 @@ class Downmix(unittest.TestCase):
         self.reject(downmix_stream(matrix, passive=False, phase_align=1), 'phase alignment', *active)
         self.reject(downmix_stream(matrix, passive=False, immersive=True), 'immersive downmix', *active)
         self.reject(bed(dmx.frequency_eq(active=True)), 'downmix equalizer', *active)
+
+    def test_groups_share_output_energy(self):
+        # Three identical L/R waveforms, but two different matrices.
+        # The active correction is the root sum of squared path gains
+        # across all groups, not the sum of three independent corrections.
+        paths = ({(0, 0): 0, (1, 1): -3}, {(0, 0): -6, (1, 1): 0})
+        a, b = [dmx.matrix(dmx.STEREO, gains, symmetric=[False]) for gains in paths]
+        assignments = [([2, 0], a), ([1], b)]
+        matrix = [row for i in (0, 1, 0) for row in dmx.linear(paths[i], dmx.STEREO)]
+        units = []
+        for i in range(2):
+            pair = audio_bits(2, i, sequence='P')
+            units.append(align(str(1-i) + (f'{len(pair):016b}' + pair) * 3))
+        for active in (False, True):
+            flags = (*STEREO, '--active-downmix') if active else STEREO
+            power = 2 if active else 1
+            gains = [sum(g ** power for g in column) ** (1 / power) for column in zip(*matrix)]
+            expected = [(x * gains[0], y * gains[1]) for x, y in reference(2)]
+            for routes in (assignments, assignments[::-1]):
+                cfg = dmx.grouped_config((2, 2, 2), routes, lengths=True, active=active)
+                info, pcm = self.decode(mhas(cfg, units), *flags)
+                self.assertEqual(info['downmix_source_speakers'], [0, 1] * 3)
+                self.check_gains(info['downmix_matrix'], matrix)
+                compare(2, pcm, expected)
+
+    def test_middle_group_equalizer_and_preroll(self):
+        cfg, units = dmx.grouped_eq(preroll=True)
+        info, pcm = self.decode(mhas(cfg, units), *EQ)
+        self.assertEqual(info['downmix_source_speakers'], [0, 1, *FIVE_ONE, 0, 1])
+        unity = [[1.] * 58] * 2
+        self.check_gains(info['downmix_eq_bands'], unity + dmx.frequency_bands() + unity)
+        # The outer pairs use bins 10 through 13, the same four tones
+        # as slots 6 through 9 of the direct CICP 19 reference.
+        dry = reference(19, preroll=True)
+        response = dmx.frequency_output(preroll=True)
+        expected = [(l + (row[6]+row[8]) * 10**(-3/20), r + (row[7]+row[9]) * 10**(-6/20))
+                    for row, (l, r) in zip(dry, response)]
+        compare(2, pcm, expected)
+        self.reject(mhas(cfg, units), 'downmix equalizer', *STEREO)
+        for codec in (b'mhm1', b'mha1'):
+            if codec == b'mha1':
+                samples = units
+                boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg)
+            else:
+                samples = [mhas(cfg, units[:1]), packet(2, units[1])]
+                boxes = b''
+            for start in (None, 2**35):
+                data, _ = wrap(*samples, codec=codec, boxes=boxes, start=start, sync=[True, False],
+                               edits=[(127, (start or 0)+N-37)], edit_version=1)
+                self.assertEqual(self.decode(data, *EQ, *TRACK)[1], pcm)
+                compare(2, self.decode(data, *EQ, *MOVIE)[1], expected[N-37:N+90])
+
+    def test_shared_matrix_uses_each_groups_template(self):
+        # One coded matrix, no deviations from the template. The two
+        # extra pairs feed surrounds for CICP 12 and fronts for CICP 14.
+        common = {(i, i): 0 for i in range(6)}
+        rear = {**common, (6, LS): -3, (7, RS): -3}
+        upper = {**common, (6, L): -3, (7, R): -3}
+        template = {(i, i) for i in range(4)} | {(4, 3)}
+        bits = dmx.matrix(SEVEN_ONE, rear, outputs=FIVE_ONE, template=template)
+        cfg = dmx.grouped_config((12, 14), [([1, 0], bits)], reference=12, target=6, level=0x12)
+        units = [align(str(1-i) + audio_bits(12, i) + audio_bits(14, i)) for i in range(2)]
+        sources = SEVEN_ONE + FIVE_ONE + (17, 18)
+        gains = dmx.linear(rear, SEVEN_ONE, FIVE_ONE) + dmx.linear(upper, FIVE_ONE + (17, 18), FIVE_ONE)
+        rows = [a + b for a, b in zip(reference(12), reference(14))]
+        self.check(mhas(cfg, units), gains, sources, rows, target=6)
+
+    def test_group_matrix_coverage(self):
+        pair = dmx.matrix(dmx.STEREO, {(0, 0): 0, (1, 1): 0})
+        units = [align(str(1-i) + audio_bits(2, i, sequence='P') * 2) for i in range(2)]
+        for routes, message in (
+                ([([1], pair)], 'missing MPEG-H downmix matrix'),
+                ([([0, 1], pair), ([1], pair)], 'ambiguous MPEG-H downmix matrix'),
+                ([([0], pair), ([1], pair[:-1])], 'truncated MPEG-H downmix'),
+                ([([0], pair), ([1], pair + '0')], 'invalid MPEG-H downmix matrix length')):
+            self.reject(mhas(dmx.grouped_config((2, 2), routes), units), message, *STEREO)
+        valid = mhas(dmx.grouped_config((2, 2), [([1, 0], pair)], active=True), units)
+        self.reject(valid, 'signal groups')
+        self.reject(valid, 'active downmix', *STEREO)
+        # The first pair straddles two nominal one-channel groups.
+        mono = dmx.matrix((2,), {(0, 0): -3, (0, 1): -3})
+        cfg = dmx.grouped_config((1, 1, 2), [([0, 1], mono), ([2], pair)], sequence='PP')
+        self.reject(mhas(cfg, units), 'pair across groups', *STEREO)
 
     def test_downmix_matrix_set_ids(self):
         matrices = [([0], dmx.matrix(FIVE_ONE, FOLD))]

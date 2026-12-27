@@ -298,7 +298,7 @@ struct GainCoder {
 };
 } // namespace
 
-Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout output,
+Error append_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout output,
                             std::vector<float>& gains, DownmixResponses* responses) {
     const auto inputs = input.speakers, outputs = output.speakers;
     const auto in = compact(inputs), out = compact(outputs);
@@ -431,12 +431,19 @@ Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout o
         }
     }
     if (bits.remaining_bits()) return "invalid MPEG-H downmix matrix length";
-    gains.resize(db.size());
+    // EQ maps are local to the group. Once any group needs the filter
+    // bank, unfiltered inputs on either side need explicit unity rows.
+    if (responses && (!decoded.empty() || !responses->empty())) {
+        Response unity;
+        unity.fill(1.f);
+        if (responses->empty()) responses->resize(gains.size() / outputs_count, unity);
+        if (decoded.empty()) responses->insert(responses->end(), inputs.size(), unity);
+        else responses->insert(responses->end(), decoded.begin(), decoded.end());
+    }
     for (std::size_t k = 0; k < db.size(); ++k) {
         const double scale = equalizer ? offsets[k / outputs_count] : 0.;
-        gains[k] = db[k] == silent ? 0.f : static_cast<float>(std::pow(10.0, (db[k] + scale) / 20));
+        gains.push_back(db[k] == silent ? 0.f : static_cast<float>(std::pow(10.0, (db[k] + scale) / 20)));
     }
-    if (responses) *responses = std::move(decoded);
     return {};
 }
 

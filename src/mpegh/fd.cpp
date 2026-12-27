@@ -160,32 +160,39 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (!limits.signals || (!objects && c.receiver_delay_compensation))
         return "unsupported MPEG-H frame profile";
     const bool has_bed = c.groups.front().type == 0;
+    const bool matrix = mode_ == Mode::bed && downmix_layout_;
     const auto object_groups = objects ? std::span(c.groups).subspan(has_bed) : std::span<const MpeghSignalGroup>{};
     const bool valid_groups = objects
         ? !object_groups.empty() && std::ranges::all_of(object_groups, [](const auto& g) { return g.type == 1; })
+        : matrix ? std::ranges::all_of(c.groups, [](const auto& g) { return g.type == 0; })
         : c.groups.size() == 1 && c.groups.front().type == (hoa ? 3u : 0u);
     if (c.reference_layout.speaker_count > limits.reference || !valid_groups)
         return "unsupported MPEG-H signal groups";
-    const auto bed_count = has_bed ? c.groups.front().signals : 0u;
     unsigned signal_count{};
     for (const auto& group : c.groups) signal_count += group.signals;
     if (signal_count > limits.signals) return "unsupported MPEG-H signal count";
 
-    const auto& group_layout = c.groups.front().layout;
-    const auto& source = group_layout ? *group_layout : c.reference_layout;
-    const bool allow_22_2 = downmix_layout_ || (allow_22_2_ && mode_ == Mode::bed && !mae_);
-    auto bed = has_bed ? resolve_bed(source, allow_22_2) : std::vector<BedSpeaker>{};
-    if (bed.size() != bed_count ||
-        (!objects && group_layout && resolve_bed(c.reference_layout, allow_22_2) != bed))
-        return "unsupported MPEG-H speaker layout";
-    // A coded matrix addresses source slots by geometry. Only a bed
-    // delivered directly needs a unique named role for every channel.
-    for (auto i = bed.begin(); i != bed.end(); ++i) {
-        if (downmix_layout_) {
-            if (std::find(bed.begin(), i, *i) != i) return "unsupported MPEG-H repeated source speaker";
-        } else if (!i->index || std::ranges::find(bed.begin(), i, i->role, &BedSpeaker::role) != i)
-            return "unsupported MPEG-H loudspeaker assignment";
+    const bool allow_22_2 = matrix || (allow_22_2_ && mode_ == Mode::bed && !mae_);
+    std::vector<BedSpeaker> bed;
+    for (const auto& group : c.groups) {
+        if (group.type != 0) break;
+        const auto& layout = group.layout ? *group.layout : c.reference_layout;
+        auto speakers = resolve_bed(layout, allow_22_2);
+        if (speakers.size() != group.signals ||
+            (c.groups.size() == 1 && group.layout && resolve_bed(c.reference_layout, allow_22_2) != speakers))
+            return "unsupported MPEG-H speaker layout";
+        // Matrices address source slots within one group. Two different
+        // groups can each have their own signal at the same direction.
+        for (auto i = speakers.begin(); i != speakers.end(); ++i) {
+            if (matrix) {
+                if (std::find(speakers.begin(), i, *i) != i) return "unsupported MPEG-H repeated source speaker";
+            } else if (!i->index || std::ranges::find(speakers.begin(), i, i->role, &BedSpeaker::role) != i)
+                return "unsupported MPEG-H loudspeaker assignment";
+        }
+        if (bed.empty()) bed = std::move(speakers);
+        else bed.insert(bed.end(), speakers.begin(), speakers.end());
     }
+    const auto bed_count = static_cast<unsigned>(bed.size());
     // A bed may carry downmix instructions that the decoder only needs
     // when a target layout was requested. Repeats were rejected on parsing.
     const auto known_extension = [&](unsigned id) {
@@ -216,6 +223,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     std::vector<unsigned> free(signal_count);
     std::iota(free.begin(), free.end(), 0u);
     std::vector<FdElement> plan;
+    auto group = c.groups.begin();
+    auto group_end = group->signals;
     for (const auto& e : c.channel_elements) {
         if (!e.plain) return "unsupported MPEG-H core tools";
         FdElement binding{e.type, free.front()};
@@ -224,7 +233,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         if (e.type == Kind::pair) {
             binding.second = free[e.shift];
             free.erase(free.begin() + e.shift);
-            if (in_bed && binding.second >= bed_count) return "unsupported MPEG-H pair across groups";
+            while (binding.first >= group_end) group_end += (++group)->signals;
+            if (binding.second >= group_end) return "unsupported MPEG-H pair across groups";
             if (in_bed && (bed[binding.first].low_frequency() || bed[binding.second].low_frequency()))
                 return "unsupported MPEG-H LFE in channel pair";
         } else if (e.type == Kind::lfe && (!in_bed || !bed[binding.first].low_frequency())) {
@@ -236,8 +246,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         auto& oam = oam_.emplace(bed_count, spread);
         for (std::size_t i = 0; i < object_groups.size(); ++i) {
             const auto& metadata = c.object_metadata[i];
-            // A group's OAM precedes its first audio element. A CPE straddling
-            // two groups would consume the next first slot without such an element.
+            // A group's OAM precedes its first audio element.
             const auto at = metadata.preceding_elements;
             if (at >= plan.size() || plan[at].first != bed_count + oam.count())
                 return "unsupported MPEG-H object metadata position";
@@ -276,7 +285,8 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     std::ranges::transform(bed, indices_.begin(), [](const auto& s) { return *s.index; });
     speakers_.resize(bed.size());
     std::ranges::transform(bed, speakers_.begin(), &BedSpeaker::role);
-    const auto& layout = objects ? source : c.reference_layout;
+    const auto& group_layout = c.groups.front().layout;
+    const auto& layout = objects && group_layout ? *group_layout : c.reference_layout;
     layout_ = downmix_layout_ ? *downmix_layout_ : has_bed ? layout.cicp.value_or(0) : 0;
     level_ = limits.level;
     if (mae_ && event.scene) {
@@ -320,17 +330,31 @@ std::string_view FdDecoder::set_downmix(Bytes bytes, const MpeghConfig& c, std::
     }
     if (!target) return "unsupported MPEG-H downmix target layout";
     if (target->type == 0) return "unsupported MPEG-H rule-based downmix";
-    // Bed mode has a single channel group. The parser has already checked
-    // each matrix's nonempty group list against that group.
-    if (target->matrices.size() != 1) return "unsupported ambiguous MPEG-H downmix matrix";
-    const auto& matrix = target->matrices.front();
-    const auto& group = c.groups.front();
-    const auto& source = group.layout ? *group.layout : c.reference_layout;
-    const auto range = BitReader::from_range({bytes, matrix.bit_offset, matrix.bits});
-    if (!range) return "truncated MPEG-H downmix matrix";
-    if (auto error = decode_downmix_matrix(*range, {source.cicp.value_or(0), bed}, {target->cicp, output},
-                                           gains_, allow_eq_ ? &responses_ : nullptr);
-        !error.empty()) return error;
+    // Signal_groupID indexes Signals3d(), independently of matrix order.
+    // The parser checked every index. Decode a shared payload against
+    // each assigned group's geometry and join the rows in PCM order.
+    std::vector<const MpeghDownmixMatrix*> assigned(c.groups.size());
+    for (const auto& matrix : target->matrices) {
+        for (const auto id : matrix.groups) {
+            if (assigned[id] && assigned[id] != &matrix) return "unsupported ambiguous MPEG-H downmix matrix";
+            assigned[id] = &matrix;
+        }
+    }
+    std::size_t first{};
+    gains_.reserve(bed.size() * output.size());
+    for (std::size_t i = 0; i < c.groups.size(); ++i) {
+        const auto* matrix = assigned[i];
+        if (!matrix) return "unsupported missing MPEG-H downmix matrix for channel group";
+        const auto& group = c.groups[i];
+        const auto& source = group.layout ? *group.layout : c.reference_layout;
+        const DownmixLayout input{source.cicp.value_or(0), std::span(bed).subspan(first, group.signals)};
+        const auto range = BitReader::from_range({bytes, matrix->bit_offset, matrix->bits});
+        if (!range) return "truncated MPEG-H downmix matrix";
+        if (auto error = append_downmix_matrix(*range, input, {target->cicp, output},
+                                               gains_, allow_eq_ ? &responses_ : nullptr);
+            !error.empty()) return error;
+        first += group.signals;
+    }
     downmix_id_ = target->id;
     active_ = !config.passive;
     sources_ = std::move(bed);

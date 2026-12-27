@@ -452,6 +452,36 @@ class MpeghHost(unittest.TestCase):
         self.assertEqual(trimmed.pcm, first.pcm[96*2:])
         self.assertEqual(tail.pcm, second.pcm)
 
+    def test_group_matrix_history(self):
+        if library.abi < (1, 127) or not hasattr(library, 'can_decode_mpegh_active_downmix'):
+            self.skipTest('multiple channel groups require ABI 1.127 and active downmix bindings')
+        # Every group has a front pair. Only the middle group's inputs
+        # carry spectral EQ. One hop on either side of each AU is shared.
+        for active in (False, True):
+            cfg, units = dmx.grouped_eq(active=active, preroll=True)
+            opts = dict(bed=True, downmix_layout=2, active_downmix=active, downmix_eq=True)
+            with library.mpegh_reader(**opts, input_mode='access_unit', raw_config=cfg) as reader:
+                self.assertIsNone(reader.push(units[0])[1])
+                reader.reset()
+                a, b = reader.decode(units)
+                reader.reset()
+                tail, = reader.decode(units, preroll=1)
+            self.assertEqual((a.preroll_count, b.start_sample, b.cicp_speakers), (1, N, (0, 1)))
+            self.assertEqual(tail.pcm, b.pcm)
+            stream, offsets = trimmed_mhas(cfg, units, [(96, 0), (0, 79)])
+            with library.mpegh_reader(**opts) as reader:
+                first, second = reader.decode(stream[i:i+3] for i in range(0, len(stream), 3))
+                self.assertEqual([(x.source_byte_offset, x.source_bytes) for x in (first, second)], offsets)
+                self.assertEqual((first.pcm, second.pcm), (a.pcm[192:], b.pcm[:-158]))
+                reader.reset()
+                # A different programme must discard every group and delayed hop.
+                direct = mpegh_bed.config(6, extensions=dmx.frequency_eq())
+                frames = mpegh_bed.frames(6)
+                fresh = packet(1, direct) + b''.join(packet(2, frame) for frame in frames)
+                first, last = reader.decode([fresh])
+                self.check_reference(first, dmx.frequency_output()[:N], delta=1e-6)
+                self.check_reference(last, dmx.frequency_output()[N:], delta=1e-6)
+
     def test_active_downmix_clocks(self):
         if library.abi < (1, 124) or not hasattr(library, 'can_decode_mpegh_active_downmix'):
             self.skipTest('active downmix requires ABI 1.124 and matching Python bindings')

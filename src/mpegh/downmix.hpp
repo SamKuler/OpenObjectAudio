@@ -37,8 +37,9 @@ struct DownmixLayout {
 // response. An empty result means all input EQ responses are flat.
 using DownmixResponses = std::vector<std::array<float, 58>>;
 
-// The reader spans exactly DownmixMatrixLenBits.
-[[nodiscard]] std::string_view decode_downmix_matrix(BitReader bits, DownmixLayout input,
+// Append one channel group's rows for a common output layout. The reader
+// spans exactly DownmixMatrixLenBits, even when groups share a matrix.
+[[nodiscard]] std::string_view append_downmix_matrix(BitReader bits, DownmixLayout input,
                                                      DownmixLayout output, std::vector<float>& gains,
                                                      DownmixResponses* responses = nullptr);
 

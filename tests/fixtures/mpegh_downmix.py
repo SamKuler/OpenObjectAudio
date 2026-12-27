@@ -9,8 +9,8 @@ from functools import lru_cache
 import math
 from operator import mul
 
-from .mpegh_bed import synthesize
-from .mpegh_fd import N
+from .mpegh_bed import ELEMENTS, LAYOUTS, audio_bits, synthesize
+from .mpegh_fd import N, align
 
 # CICP mirror pairs. Heights with the same azimuth as a ground speaker
 # remain distinct when forming compact configurations.
@@ -66,6 +66,25 @@ def downmix_config(targets, *, kind=2, passive=True, immersive=False, phase_alig
                 out += escaped(len(groups) - 1, (1, 4, 4)) + ''.join(uint(g, 5) for g in groups)
                 out += escaped(len(bits), (8, 8, 12)) + bits
     return out
+
+
+def grouped_config(layouts, matrices, *, active=False, level=0x0c, reference=2, target=2,
+                   preroll=False, lengths=False, sequence=None):
+    """Groups inherit the reference layout or carry their own CICP override."""
+    from .mpegh_oam import ELEMENT
+    header = uint(level, 8) + '00011' '001' '00' '00' + uint(reference, 6)
+    directory = uint(len(layouts) - 1, 5)
+    for layout in layouts:
+        directory += '000' + uint(len(LAYOUTS[layout]) - 1, 5)
+        directory += '0' if layout == reference else '100' + uint(layout, 6)
+    if sequence is None:
+        sequence = ''.join('P' if layout == 2 else ELEMENTS[layout] for layout in layouts)
+    elements = escaped(len(sequence) + preroll - 1, (4, 8, 16)) + str(int(lengths))
+    if preroll:
+        elements += '110011000000'
+    elements += ''.join(ELEMENT[k] for k in sequence)
+    ext = downmix_config([(9, 1, target, matrices)], passive=not active)
+    return align(header + directory + elements + '1' + extensions((1, ext)))
 
 
 def compact(speakers):
@@ -252,12 +271,31 @@ _ROUTES = {(0, 0): 0, (0, 1): -6, (1, 0): -3, (1, 1): -2, (2, 0): -5, (2, 1): -4
            (3, 0): -3, (3, 1): -6, (4, 0): 0, (5, 1): 0}
 
 
+def frequency_bits():
+    eq = equalizers(_FILTERS, _MAPPING)
+    return matrix(range(6), _ROUTES, raw_compact=True,
+                  separable=[False], symmetric=[False], lfe_only=False, equalizer=eq)
+
+
 def frequency_eq(*, active=False):
     """CICP 6 to 2, downmix ID 9, quarter-dB offsets and multiple peak sections."""
-    eq = equalizers(_FILTERS, _MAPPING)
-    bits = matrix(range(6), _ROUTES, raw_compact=True,
-                  separable=[False], symmetric=[False], lfe_only=False, equalizer=eq)
-    return extensions((1, downmix_config([(9, 1, 2, [([0], bits)])], passive=not active)))
+    return extensions((1, downmix_config([(9, 1, 2, [([0], frequency_bits())])], passive=not active)))
+
+
+def grouped_eq(*, active=False, preroll=False):
+    """Two flat stereo groups share one matrix around a 5.1 group with its own EQ."""
+    from .mpegh_oam import roll
+    stereo = matrix(STEREO, {(0, 0): -3, (1, 1): -6}, symmetric=[False])
+    cfg = grouped_config((2, 6, 2), [([1], frequency_bits()), ([2, 0], stereo)],
+                         level=0x12, active=active, preroll=preroll)
+    units = []
+    for i in range(2):
+        front = audio_bits(2, i, sequence='P', frequencies=(10, 11))
+        end = audio_bits(2, i, sequence='P', frequencies=(12, 13))
+        core = front + audio_bits(6, i) + end
+        prefix = ('0' if i else roll(align('10' + core))) if preroll else ''
+        units.append(align(str(1-i) + prefix + core))
+    return cfg, units
 
 
 def frequency_matrix():
