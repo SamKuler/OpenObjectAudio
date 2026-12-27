@@ -249,12 +249,18 @@ bool following_primary(Bytes data, unsigned sets, MatrixColumns& columns) {
     return true;
 }
 
+// Table 8-4. A direct map needs one distinct position per channel.
+// Only earlier active sets have already occupied speaker positions.
+bool direct_mask(std::uint64_t mask, unsigned channels, unsigned occupied) {
+    return !(mask & occupied) && static_cast<unsigned>(std::popcount(mask)) == channels;
+}
+
 // §8.3.2 counts the channels of the physical target sets. Accept that
 // width only when no shorter matrix, down to the selected count, can
 // lead to a one-to-one map. A polar layout remains ambiguous. Neither
 // the reserved tail nor the amount of header padding decides the width.
 bool read_matrix(BitReader& bits, const MatrixColumns& columns, unsigned channels,
-                 unsigned outputs, unsigned mask_bits) {
+                 unsigned outputs, unsigned mask_bits, unsigned occupied) {
     const auto stride = outputs ? outputs : channels + 1;
     const auto selected = columns.count - columns.inactive.count();
     for (unsigned i = 0; i < columns.count * stride; ++i) {
@@ -262,7 +268,7 @@ bool read_matrix(BitReader& bits, const MatrixColumns& columns, unsigned channel
             auto shorter = bits;
             std::uint64_t enabled, mask;
             if (!shorter.read(1, enabled) || !enabled || !shorter.read(mask_bits, mask) ||
-                static_cast<unsigned>(std::popcount(mask)) == channels) return false;
+                direct_mask(mask, channels, occupied)) return false;
         }
         // Primary coefficients run across inputs per output. A
         // supplementary column starts with its own scale (C.9).
@@ -291,22 +297,27 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, const Ma
         (primary && (!bits.read(3, type) || type >= std::size(outputs))))) return {};
     if (!bits.read(1, hierarchy)) return {};
     const bool supplementary = previous.total != previous.primary;
+    const bool active = !(frame.inactive_sets & (1u << previous.wire_sets));
     if (primary) {
         // Even an inactive parallel matrix must already have seen all
         // its targets. An independent inactive set imposes no such bound.
-        if (supplementary || previous.parallel_matrix || (coefficients && previous.primary_matrix)) return {};
+        if (supplementary || previous.parallel_matrix) return {};
+        // §8.3.2 describes a reduction of the whole primary group.
+        // Its sole owner can be a fixed set or the selected version.
+        if (coefficients && (!active || previous.primary_matrix)) return {};
     } else if (!previous.primary || (embedded && previous.embedded_hierarchy &&
                                      *previous.embedded_hierarchy != (hierarchy != 0))) {
         return {};
     }
     Mapping result{.primary = primary != 0, .hierarchical = hierarchy != 0, .embedded = embedded != 0,
                    .loro = type == 1, .first = previous.total, .matrix = {}};
+    const auto occupied = active ? previous.speakers : 0u;
     if (coefficients) {
         auto columns = hierarchy && !primary ? previous.hierarchy_columns : previous.primary_columns;
         if (primary) {
             // §8.3.2, p. 130. N covers the whole primary group regardless
             // of which set carries the reduction matrix.
-            columns.add(channels, !(frame.inactive_sets & (1u << previous.wire_sets)));
+            columns.add(channels, active);
             if (!following_primary(following, frame.channel_sets - previous.wire_sets - 1, columns)) return {};
         } else {
             // §8.6.2.3–4. Parallel rows reach all primaries. A hierarchy
@@ -316,10 +327,10 @@ std::optional<Mapping> read_mapping(BitReader& bits, unsigned channels, const Ma
             if (!(result.target_mask & primaries)) return {};
         }
         result.matrix = Matrix{Fields{bits}, columns};
-        if (!read_matrix(bits, columns, channels, primary ? outputs[type] : 0, frame.mask_bits)) return {};
+        if (!read_matrix(bits, columns, channels, primary ? outputs[type] : 0, frame.mask_bits, occupied)) return {};
     }
     if (!bits.read(1, enabled) || !enabled || !bits.read(frame.mask_bits, mask) ||
-        static_cast<unsigned>(std::popcount(mask)) != channels) return {};
+        !direct_mask(mask, channels, occupied)) return {};
     result.speakers = static_cast<unsigned>(mask);
     return result;
 }

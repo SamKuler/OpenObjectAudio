@@ -440,10 +440,24 @@ int main(int argc, char** argv) {
                                      std::pair{"xll-primary-loro.dts", MatrixCase::loro},
                                      std::pair{"xll-physical-hierarchy.dts", MatrixCase::physical_hierarchy},
                                      std::pair{"xll-physical-parallel.dts", MatrixCase::physical_parallel},
-                                     std::pair{"xll-physical-loro.dts", MatrixCase::physical_loro}}) {
+                                     std::pair{"xll-physical-loro.dts", MatrixCase::physical_loro},
+                                     std::pair{"xll-selected-loro.dts", MatrixCase::selected_loro},
+                                     std::pair{"xll-occupied-mask.dts", MatrixCase::occupied_mask}}) {
         Bytes stream;
-        for (unsigned au = 0; au < 4; ++au) mode1::append(stream, standalone::alternate::primary(au, mode));
+        std::array<Bytes, 5> units;
+        for (unsigned au = 0; au < 4; ++au) {
+            units[au + 1] = standalone::alternate::primary(au, mode);
+            mode1::append(stream, units[au + 1]);
+        }
         write(name, stream, 1);
+        if (mode == MatrixCase::selected_loro) {
+            stream.clear();
+            units[0] = units[1]; // Priming AU uses only the carrier.
+            // The first split lies inside A's reduction matrix. The
+            // following packet also carries the beginning of B.
+            for (const auto& au : pbr::split(units, 6, 48)) mode1::append(stream, au);
+            write("xll-selected-loro-split.dts", stream, 1);
+        }
     }
     Bytes xll_dual;
     for (const auto& au : standalone::alternate::dual_stream()) mode1::append(xll_dual, au);

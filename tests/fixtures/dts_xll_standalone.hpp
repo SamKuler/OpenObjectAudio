@@ -202,19 +202,31 @@ inline Bytes hierarchy(unsigned au) {
 // §8.3.2. The compact forms mark only the selected C as primary.
 // The physical forms carry both versions in wire order. Inactive C
 // has zero weight in both stereo rows or a neutral surround column.
-enum class MatrixCase { parallel, loro, physical_parallel, physical_loro, physical_hierarchy };
+enum class MatrixCase {
+    parallel, loro, physical_parallel, physical_loro, physical_hierarchy, selected_loro, occupied_mask
+};
 
 inline Bytes primary(unsigned au, MatrixCase mode) {
-    const bool loro = mode == MatrixCase::loro || mode == MatrixCase::physical_loro;
+    const bool selected = mode == MatrixCase::selected_loro;
+    const bool loro = selected || mode == MatrixCase::loro || mode == MatrixCase::physical_loro;
     const bool physical = mode != MatrixCase::parallel && mode != MatrixCase::loro;
-    const bool hierarchy = mode == MatrixCase::physical_hierarchy;
+    const bool occupied = mode == MatrixCase::occupied_mask;
+    const bool hierarchy = mode == MatrixCase::physical_hierarchy || occupied;
+    const unsigned mask_bits = occupied ? 6 : 11;
     const bool second = au == 1 || au == 2;
     constexpr unsigned stereo[]{497, 0, 473, 217, 0, 449, 0, 497, 217, 0, 473, 241};
-    const unsigned stereo_ab[]{497, 0, second ? 0u : 473u, second ? 473u : 0u, 217, 0, 449,
-                               0, 497, second ? 0u : 217u, second ? 217u : 0u, 0, 473, 241};
+    // Version B reverses the centre polarity when it carries the matrix.
+    const unsigned left_b = selected ? 217 : 473, right_b = selected ? 473 : 217;
+    const unsigned stereo_ab[]{497, 0, second ? 0u : 473u, second ? left_b : 0, 217, 0, 449,
+                               0, 497, second ? 0u : 217u, second ? right_b : 0, 0, 473, 241};
     constexpr unsigned parallel[]{497, 497, 0, 0, 497, 0, 241, 0, 497, 0, 0, 473};
+    // With B selected, code 465 starts like an enabled six-bit
+    // mask 0x34. It has three positions but R is already in L/R.
+    const unsigned scale = occupied ? 465 : 497;
+    const unsigned weight = occupied ? 465 : 473;
     const unsigned fold_ab[]{497, 497, 0, 0, 497, 0, 241, 0,
-                             497, 0, 0, second ? 0u : 473u, 497, 0, 0, second ? 473u : 0u};
+                             second ? 497 : scale, 0, 0, second ? 0 : weight,
+                             second ? scale : 497, 0, 0, second ? weight : 0};
     const auto version = [=](unsigned ch, bool active) {
         return Set{.channels = 1, .first_channel = ch, .mask = 1, .precision = 20,
                    .primary = !hierarchy && (active || physical), .parallel = !hierarchy,
@@ -223,10 +235,11 @@ inline Bytes primary(unsigned au, MatrixCase mode) {
     Set sets[]{{2, 0, 6}, version(2, !second), version(6, second),
                {.channels = 3, .first_channel = 3, .mask = 0x38, .storage = 16, .primary = loro, .parallel = !hierarchy}};
     if (loro) {
-        // Full matrices alternate between a fixed owner before and
-        // after both C headers, exercising lookahead and accumulated slots.
+        // A full matrix may be on a fixed primary or on the selected
+        // C itself, before or after the other physical C header.
         constexpr unsigned order[]{1, 0, 2, 3};
-        auto& owner = sets[physical ? (au % 2) * 3 : order[au]];
+        const unsigned full_owner = selected ? 1 + second : (au % 2) * 3;
+        auto& owner = sets[physical ? full_owner : order[au]];
         owner.matrix = physical ? std::span<const unsigned>(stereo_ab) : std::span<const unsigned>(stereo);
         owner.embedded = false;
     } else sets[3].matrix = physical ? std::span<const unsigned>(fold_ab) : std::span<const unsigned>(parallel);
@@ -237,12 +250,14 @@ inline Bytes primary(unsigned au, MatrixCase mode) {
         const auto direct = sample(ch, t);
         if (!loro) {
             if (ch < 2) return direct + (ch ? -256 : 256) * sample(ch + 3, t);
-            if (ch == (second ? 6u : 2u)) return direct + fold(23170, sample(5, t), 11);
+            // D.11 index 208 for both scale and coefficient gives
+            // (103868 * 20675 + 32768) >> 16 = 32768 in Q15.
+            if (ch == (second ? 6u : 2u)) return direct + fold(occupied ? 32768 : 23170, sample(5, t), 11);
         }
         return direct;
-    });
+    }, 12, 256, mask_bits);
     while ((14 + body.size()) % 4) body.push_back(0);
-    return wrap_xll(xll_frame(body, 4, true), 6, 24);
+    return wrap_xll(xll_frame(body, 4, true, 8, 0, mask_bits), 6, 24);
 }
 
 // The first frame waits one AU. Then B, B, A, one per AU.

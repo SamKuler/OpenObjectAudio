@@ -597,7 +597,8 @@ void replacement_matrices() {
     for (unsigned au = 0; au < 4; ++au) {
         const bool second = au == 1 || au == 2;
         using enum alt::MatrixCase;
-        for (const auto mode : {parallel, loro, physical_hierarchy, physical_parallel, physical_loro}) {
+        for (const auto mode : {parallel, loro, physical_hierarchy, physical_parallel,
+                                physical_loro, selected_loro, occupied_mask}) {
             const auto data = alt::primary(au, mode);
             const auto unit = inspect_dts_access_unit(data, true);
             CHECK(unit.status == DtsProbeStatus::frame_ready && unit.asset().xll.direct_speaker_mask == 0x3f);
@@ -729,6 +730,27 @@ void replacement_matrices() {
     stereo_ab[7] = 0;
     stereo_ab[6] = 259; // Two set bits at the shorter mask boundary.
     rejected(with_stereo());
+    // The selected C can carry the whole matrix, but neither a
+    // second copy nor a matrix solely on inactive C is authoritative.
+    stereo_ab[6] = 473;
+    chosen.matrix = stereo_ab;
+    CHECK(dts::XllBedDecoder{}.decode(custom({front, chosen, skipped}, 3, 3)));
+    rejected(custom({fixed, chosen, skipped}, 3, 3));
+    chosen.matrix = {};
+    skipped.matrix = stereo_ab;
+    rejected(custom({front, chosen, skipped}, 3, 3));
+    skipped.matrix = {};
+    // A precedes B but is inactive. The shorter interpretation
+    // claims C (mask 1), which A did not occupy. Keep rejecting it.
+    unsigned ambiguous[]{497, 0, 0, 473, 0, 497, 256, 64};
+    chosen.matrix = ambiguous;
+    rejected(custom({front, skipped, chosen}, 3, 3));
+    // Changing that mask to R (4) rules it out against the active
+    // pair. The full-width map still has to be disjoint as well.
+    ambiguous[7] = 256;
+    CHECK(dts::XllBedDecoder{}.decode(custom({front, skipped, chosen}, 3, 3)));
+    chosen.mask = skipped.mask = 4;
+    rejected(custom({front, skipped, chosen}, 3, 3));
     // Without the matrix, the same primary versions remain direct.
     const Set plain{.channels = 1, .first_channel = 2, .mask = 1};
     CHECK(dts::XllBedDecoder{}.decode(custom({pair(0, true), pair(7, false), plain}, 3, 3)));

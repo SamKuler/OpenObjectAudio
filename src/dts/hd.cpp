@@ -73,7 +73,7 @@ void check_channel_sets(Fields& fields, Kind kind, std::size_t data_bytes) {
 // for the decoder, which owns the static ExSS mapping across packets.
 // Other mappings still permit NAVI and payload inspection.
 struct XllSpeakerMap {
-    unsigned mask{}, groups{}, selected{};
+    unsigned groups{}, selected{};
     std::array<unsigned, 4> speakers{};
     dts::xll::MappingPrefix previous{};
     bool complete{true};
@@ -96,17 +96,14 @@ struct XllSpeakerMap {
             return;
         }
         if (group) {
-            // §§8.6.2.3–4. Only a fixed owner may address inactive
-            // targets. Version-owned folds stay parallel and compact.
-            if (mapping->matrix && ((!mapping->primary && mapping->hierarchical) ||
-                                    mapping->matrix->columns.inactive.any())) complete = false;
+            // The fixed-source rule in §§8.6.2.3–4 applies to supplementary
+            // folds. Version-owned compatibility folds stay parallel and
+            // limited to selected targets.
+            if (mapping->matrix && !mapping->primary &&
+                (mapping->hierarchical || mapping->matrix->columns.inactive.any())) complete = false;
             auto& roles = speakers[group];
             if (roles && roles != mapping->speakers) complete = false;
             roles = mapping->speakers;
-        }
-        if (active) {
-            if (mask & mapping->speakers) complete = false;
-            mask |= mapping->speakers;
         }
         previous.add(*mapping, channels, active);
     }
@@ -171,7 +168,7 @@ void read_xll(Fields& header, const DtsHdComponent& component, Bytes data, DtsXl
     }
     // The direct replacement profile has one selected version per group.
     if (mapping.complete && mapping.groups == mapping.selected) {
-        xll.direct_speaker_mask = mapping.mask;
+        xll.direct_speaker_mask = mapping.previous.speakers;
         xll.has_core_residual = selected_residual;
     }
     if (!known) {

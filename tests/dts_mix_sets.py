@@ -85,31 +85,40 @@ class StandaloneMatrices(unittest.TestCase):
             self.assertFalse(dst.exists())
 
     def test_primary_loro(self):
-        # Both the compact matrix and the one with two physical C
-        # inputs must give the same signed sum on the 24-bit grid.
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            subprocess.run([args.fixture, root], check=True)
+        # With two physical C inputs either the fixed set or the
+        # selected C carries the matrix. Rebuild the signed sums.
+        def reference(selected):
             expected = bytearray()
             for au, centre in enumerate((2, 6, 6, 2)):
                 for i in range(512):
                     l, r, c, ls, rs, sub = (ramp(ch, 1000 * au + i) * scale for ch, scale in
                                              zip((0, 1, centre, 3, 4, 5), (1, 1, 16, 256, 256, 256)))
+                    if selected and centre == 6:
+                        c = -c
                     left = l + (23170 * c + 16384) // 32768 + (-23170 * ls + 16384) // 32768
                     left += (16423 * sub + 16384) // 32768
                     right = r + (-23170 * c + 16384) // 32768 + (23170 * rs + 16384) // 32768 - sub
                     expected.extend(pack('<2f', left / (1 << 23), right / (1 << 23)))
-            for path in (root / 'xll-primary-loro.dts', root / 'xll-physical-loro.dts'):
+            return expected
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([args.fixture, root], check=True)
+            fixed, selected = reference(False), reference(True)
+            for name, expected, delay in (('xll-primary-loro.dts', fixed, 0), ('xll-physical-loro.dts', fixed, 0),
+                                          ('xll-selected-loro.dts', selected, 0),
+                                          ('xll-selected-loro-split.dts', selected, 1)):
+                path = root / name
                 with self.subTest(stream=path.name):
                     dst = path.with_suffix('.f32')
                     command = [args.streams, 'decode', 'dts-xll-loro', path, dst]
                     report, = rows(subprocess.check_output(command, text=True))
-                    self.assertEqual((report['backend_profile'], report['frames'], report['fallback_units']),
-                                     ('native_xll_loro', 2048, 0))
-                    self.assertTrue(dst.read_bytes() == expected)
+                    self.assertEqual((report['backend_profile'], report['frames'], report['fallback_units'],
+                                      report['xll_muted_units']), ('native_xll_loro', 2048 + 512 * delay, 0, delay))
+                    self.assertTrue(dst.read_bytes() == bytes(delay * 512 * 8) + expected)
                     dst.unlink()
                     subprocess.run([*command, '--preroll', '1'], check=True, capture_output=True)
-                    self.assertTrue(dst.read_bytes() == expected[512 * 8:])
+                    self.assertTrue(dst.read_bytes() == expected[(1 - delay) * 512 * 8:])
 
     # A codes C as channel 2, B as channel 6. The 48 kHz compatibility
     # stream embeds rows in both versions. In the 192 kHz stream only
@@ -172,11 +181,12 @@ class MixSets(unittest.TestCase):
         self.check_fold_versions('xll-primary-parallel.dts')
 
     def test_physical_columns(self):
-        # C alternates between the third and fourth columns, independently
-        # for each asset. One stream targets primary C, the other supplementary C.
-        for kind in ('parallel', 'hierarchy'):
-            with self.subTest(kind=kind):
-                self.check_fold_versions(f'xll-physical-{kind}.dts')
+        # C alternates between the third and fourth columns independently
+        # for each asset. Optional stereo reductions leave the full bed intact.
+        for name in ('xll-physical-parallel.dts', 'xll-physical-hierarchy.dts', 'xll-occupied-mask.dts',
+                     'xll-selected-loro.dts'):
+            with self.subTest(name=name):
+                self.check_fold_versions(name)
 
     def check_fold_versions(self, name):
         with tempfile.TemporaryDirectory() as temp:

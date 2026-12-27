@@ -62,7 +62,7 @@ struct Mapping {
 // §8.3.2. Only bHierChSet members contribute columns to a hierarchical
 // matrix. Other selected sets still occupy their own decoded planes.
 struct MappingPrefix {
-    unsigned total{}, primary{}, primary_sets{}, wire_sets{};
+    unsigned total{}, primary{}, primary_sets{}, wire_sets{}, speakers{};
     MatrixColumns primary_columns{}, hierarchy_columns{};
     std::uint64_t hierarchy_mask{};
     bool primary_matrix{}, parallel_matrix{};
@@ -82,6 +82,7 @@ struct MappingPrefix {
         }
         if (!active) return;
         // The direct speaker mask permits at most 32 distinct active feeds.
+        speakers |= map.speakers;
         if (map.hierarchical) hierarchy_mask |= ((std::uint64_t{1} << channels) - 1) << total;
         total += channels;
         if (map.primary) {
