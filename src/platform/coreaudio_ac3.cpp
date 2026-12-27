@@ -11,7 +11,7 @@
 namespace ooa::hdmi {
 namespace {
 
-static_assert(std::atomic<bool>::is_always_lock_free &&
+static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<unsigned>::is_always_lock_free &&
               std::atomic<std::uint64_t>::is_always_lock_free &&
               std::atomic<CoreAudioAc3::State>::is_always_lock_free);
 static_assert(kAudioFormat60958AC3 == fourcc("cac3"));
@@ -36,6 +36,17 @@ struct CoreAudioAc3::Run {
     struct Delivery : CoreAudioDelivery {
         std::atomic_flag service_restarted{};
         std::atomic<bool> running_changed{};
+
+        void cycle(const AudioTimeStamp* now, AudioBufferList* buffers, const AudioTimeStamp* time) noexcept {
+            with_callback([&]() noexcept {
+                if (buffers->mNumberBuffers != 1 || buffers->mBuffers[0].mNumberChannels != 2)
+                    return interrupt();
+                if (!(now->mFlags & time->mFlags & kAudioTimeStampSampleTimeValid))
+                    return interrupt(CoreAudioAc3::State::discontinuity);
+                const auto& b = buffers->mBuffers[0];
+                transfer(static_cast<std::uint8_t*>(b.mData), b.mDataByteSize, now->mSampleTime, time->mSampleTime);
+            });
+        }
     };
 
     AudioDeviceID device;
@@ -175,13 +186,7 @@ struct CoreAudioAc3::Run {
                                          [[clang::nonblocking]]
 #endif
         {
-            if (delivery->closing()) return;
-            if (buffers->mNumberBuffers != 1 || buffers->mBuffers[0].mNumberChannels != 2)
-                return delivery->interrupt();
-            if (!(now->mFlags & time->mFlags & kAudioTimeStampSampleTimeValid))
-                return delivery->interrupt(State::discontinuity);
-            const auto& b = buffers->mBuffers[0];
-            delivery->render(b.mData, b.mDataByteSize, now->mSampleTime, time->mSampleTime);
+            delivery->cycle(now, buffers, time);
         };
         if (!ok(AudioDeviceCreateIOProcIDWithBlock(&proc, device, nullptr, io))) return false;
         if (interrupted()) return false;

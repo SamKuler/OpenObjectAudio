@@ -43,7 +43,8 @@ class CoreAudioDelivery {
     CoreAudioAc3::Clock clock_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
-    std::atomic_flag active_{}, closing_{}, clock_lost_{};
+    std::atomic<unsigned> active_{};
+    std::atomic_flag closing_{}, clock_lost_{};
 
     static Origin origin(double time, std::uint64_t frame) noexcept {
         // FastTwoSum keeps the low part of time - frame. A clock starting
@@ -76,7 +77,20 @@ class CoreAudioDelivery {
             : std::max(clock_.elapsed_frames, elapsed(latest_origin_, now));
     }
 
+protected:
+    // Include HAL validation and any failure it publishes in the same
+    // admission as the payload. Only the first callback may touch the queue.
+    void with_callback(auto&& process) noexcept {
+        const auto overlap = active_.fetch_add(1);
+        if (!closing()) {
+            if (overlap) interrupt();
+            else process();
+        }
+        active_.fetch_sub(1);
+    }
+
     void transfer(std::uint8_t* dst, unsigned bytes, double now, double output) noexcept {
+        if (!can_sample_clock()) return;
         if (!dst || !bytes || bytes % stride) return interrupt();
         const auto start = submitted_.load();
         // inNow includes wakeup jitter. Require forward progress even during
@@ -201,16 +215,14 @@ public:
 
     bool close_callbacks() noexcept {
         if (closing_.test_and_set()) return false;
-        // A callback already inside transfer can still confirm the tail
-        // or detect a clock jump. Resolve it before the final device query.
-        while (active_.test()) std::this_thread::yield();
+        // Wait on the control thread for all admitted callbacks, including
+        // an overlapping callback reporting an interruption.
+        while (active_.load()) std::this_thread::yield();
         return true;
     }
 
     void render(void* dst, unsigned bytes, double now, double output) noexcept {
-        if (active_.test_and_set()) return interrupt();
-        if (!closing() && can_sample_clock()) transfer(static_cast<std::uint8_t*>(dst), bytes, now, output);
-        active_.clear();
+        with_callback([&]() noexcept { transfer(static_cast<std::uint8_t*>(dst), bytes, now, output); });
     }
 
     bool waiting_for_drain() const noexcept { return at_end_.load(std::memory_order_acquire); }

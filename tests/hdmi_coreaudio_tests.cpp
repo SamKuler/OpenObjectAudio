@@ -3,6 +3,7 @@
 // come from Apple's SDK, and every HAL entry used by the adapter is defined
 // below. Any new HAL dependency requires a matching test double to link.
 #include <ooa/coreaudio.hpp>
+#include "../src/platform/hdmi_ac3.hpp"
 #include "fixtures/ffmpeg/mono_frame.hpp"
 #include "fixtures/hdmi_mat.hpp"
 #include "../examples/coreaudio_ac3.cpp"
@@ -18,6 +19,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -545,6 +547,51 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
     worker_timeouts(type, units, id, wire);
 }
 
+void stop_during_validation(const ooa_transport_api_v1& api, ooa_transport* queue) {
+    struct Delivery : ooa::hdmi::CoreAudioDelivery {
+        using CoreAudioDelivery::transfer;
+        using CoreAudioDelivery::with_callback;
+    };
+    const auto frames = eac3_fixture::numbered_ac3_mono(2);
+    enum Event { valid, missing_time, overlap };
+    for (auto event : {valid, missing_time, overlap}) {
+        ooa_transport_result r{};
+        CHECK(api.reset(queue) == OOA_TRANSPORT_OK);
+        CHECK(api.push(queue, frames[0].data(), static_cast<UInt32>(frames[0].size()), &r) == OOA_TRANSPORT_OK);
+        Delivery out;
+        CHECK(out.prime(queue));
+        Bytes block(1536 * 4);
+        out.render(block.data(), 1536 * 4, 896, 1024);
+        out.render(block.data(), 128 * 4, 2432, 2560);
+        CHECK(out.status().state == State::underrun);
+        CHECK(api.push(queue, frames[1].data(), static_cast<UInt32>(frames[1].size()), &r) == OOA_TRANSPORT_OK);
+
+        // Pause after admission, before validating the time. An overlapping
+        // callback can retire this clock only while admission is open.
+        std::atomic<bool> entered{};
+        std::thread io([&] {
+            out.with_callback([&] {
+                if (event == overlap) out.render(block.data(), 128 * 4, 2560, 2688);
+                entered = true;
+                while (!out.closing()) std::this_thread::yield();
+                out.render(nullptr, 0, 0, 0);
+                if (event == missing_time) return out.interrupt(State::discontinuity);
+                out.transfer(block.data(), 128 * 4, 2560, 2688);
+            });
+        });
+        while (!entered.load()) std::this_thread::yield();
+        out.close_callbacks();
+        const auto usable = out.can_sample_clock();
+        const auto clock = out.stop();
+        io.join();
+        CHECK(usable == (event == valid) && out.status().state == State::underrun);
+        CHECK(clock && clock->wakeup_sample == (event == valid ? 2560 : 2432));
+        CHECK(clock->elapsed_frames == (event == valid ? 1536 : 1408));
+        ooa_transport_period next{};
+        CHECK(api.peek_output(queue, &next) == OOA_TRANSPORT_OK && next.first_carrier_frame == 1536);
+    }
+}
+
 // Unplug the HDMI device mid-stream, then follow the documented recovery:
 // stop until cleanup completes, reset the queue, refill from the AU holding
 // the last sample time the HAL reported as current and start the
@@ -633,6 +680,11 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
             next.mSampleTime += block_frames;
             Bytes block(4 * block_frames, 0xcc);
             AudioBufferList buffers{1, {{2, 4 * block_frames, block.data()}}};
+            hal.cycle(&wake, &input, &wake, &buffers, &next);
+            // A late callback cannot invalidate the clock being sampled.
+            wake.mFlags = 0;
+            hal.cycle(&wake, &input, &wake, &buffers, &next);
+            buffers.mNumberBuffers = 0;
             hal.cycle(&wake, &input, &wake, &buffers, &next);
             CHECK(std::all_of(block.begin(), block.end(), [](auto b) { return b == 0xcc; }));
         };
@@ -1097,6 +1149,7 @@ int main() {
     CHECK(!std::memcmp(expected.data(), block.data(), block.size()));
     CHECK(!sink.stop().cleanup_pending);
     unplug_recovery(api);
+    stop_during_validation(api, handle);
 
     api.destroy(handle);
     cycle(0, stale_io);
