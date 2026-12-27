@@ -192,6 +192,87 @@ def surround_images(tool, rate, frames, stereo):
         run(tool, unit((grid + '0' * 40, high, first, second)), reject=True)
 
 
+def front_images(tool, ffmpeg, fixed, ramp, probe):
+    # Four coded bands with a 2 kHz split below the last band. Keep each
+    # component at a constant byte count, including the variable sync header.
+    levels = (1., 1., 2**0.25, 2**-0.25, 2**0.75, 2**-0.75, 2**1.25, 2**-1.25)
+    indices = (((2,) * 4, (5,) * 4), ((0, 2, 4, 6), (1, 3, 5, 7)))
+    for rate, code, flags, clock, lines, distance in (
+            (12000, 10, 8, 48000, 32, 2), (22050, 5, 16, 44100, 64, 4),
+            (24000, 11, 16, 48000, 64, 8), (44100, 6, 24, 44100, 128, 1),
+            (48000, 12, 24, 48000, 128, 8)):
+        # Pulse positions 8 and 116 sample the first and last ramps.
+        expected = [[], []]
+        previous = [1., 1.]
+        for i in range(10):
+            for side, codes in enumerate(indices[i % 2]):
+                gains = ((3 * previous[side] + levels[codes[0]]) / 4 * (-1 if side else 1),
+                         (3 * levels[codes[2]] + 5 * levels[codes[3]]) / 8)
+                previous[side] = levels[codes[3]]
+                marks = [(t, sign * g, level) for (t, sign, level), g in zip(probe, gains)]
+                expected[side].extend(reference(marks, 4, repeats=1, lines=lines))
+        expected.append(reference(PULSES[1], 4, repeats=10, lines=lines))
+
+        def encode(bands, suffix):
+            # The optional eight-band projection adds explicit zeros above
+            # band 3 and supplies a sync header in every AU for FFmpeg.
+            projection = bands == 8
+            size = 1024 if projection else 512
+            limit = {32: 0x14, 64: 8, 128: 16}[lines] if projection else flags
+            step = 1 if projection else distance
+            centre = pair_chunks(layers(clock, 1, bands, left=PULSES[1]), 1)
+            data = b''
+            for i in range(10):
+                avg = '' if suffix or i % 2 else '11'
+                grid, high, first, second = layers(clock, 2, bands, avg, shared=True, ms=1, left=probe)
+                grid += (ramp if i % 2 else fixed) + ('01' * 8 if projection else '')
+                if suffix:
+                    grid += '0000' + '01' * bands  # Table 9-23. Neutral centre.
+                payload = pair_chunks((grid, high, first, second)) + centre
+                data += wrap(payload, groups=3, flags=limit, sample_code=code, component_bytes=size,
+                             bitrate=size * 8 * clock // 4096, static=i == 0, sync_distance=step,
+                             init=2 if i == 0 else int(i % step == 0))
+            return data
+
+        data = encode(4, True)
+        info, raw = run(tool, data)
+        assert info['speakers'] == ['FL', 'FR', 'FC'] and info['sample_rate'] == rate
+        assert info['frames'] == 10 * 32 * lines and not info['fallback_units']
+        compare(raw, expected, 130)
+        assert run(tool, encode(4, False))[1] == raw
+        assert run(tool, data, preroll=7)[1] == raw[7 * 32 * lines * 12:]
+        if ffmpeg:
+            other = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin',
+                                             '-f', 'dts', '-i', '-', '-f', 'f32le', '-'], input=encode(8, True))
+            compare(other, [[x / sqrt(2) for x in ch] for ch in expected], 28)
+
+    # A further channel changes which interpretations consume the whole
+    # chunk. Retain both candidates until after parsing the centre.
+    grid, high, first, second = layers(48000, 2, 4, '', shared=True)
+    neutral = '0000' + '01' * 4
+    centre = pair_chunks(layers(48000, 1, 4), 1)
+    for tail in ('11' + fixed + neutral, fixed + le(4, 4) + '01' * 4, fixed + neutral[:-5]):
+        payload = pair_chunks((grid + tail, high, first, second)) + centre
+        run(tool, wrap(payload, groups=3, flags=0x18), reject=True)
+
+    # An independently selected embedded mix ignores gains addressed
+    # to the three original channels. The complete bed needs those gains.
+    mix = pair_chunks((grid + fixed, high, first, second))
+    stereo = run(tool, wrap(mix, groups=2, flags=0x18))[1]
+    pair, mono = layers(48000, 2, 4), layers(48000, 1, 4)
+    original = run(tool, wrap(pair_chunks(pair) + pair_chunks(mono, 1), groups=3, flags=0x18))[1]
+    for minimum in (0, 4):
+        suffix = le(minimum, 4) + '01' * 4 + neutral * 2
+        image = pair_chunks((grid + fixed + suffix, high, first, second))
+        data = chunk(11, '0' * 14) + image + pair_chunks(pair, 1) + pair_chunks(mono, 2)
+        unit = wrap(data, groups=3, flags=0x38, bitrate=96000, component_bytes=1024)
+        assert run(tool, unit, 'dts-express-stereo')[1] == stereo
+        if minimum:
+            run(tool, unit, reject=True)
+        else:
+            assert run(tool, unit)[1] == original
+
+
 def spatial(tool, ffmpeg):
     # Table 9-60. A static 2/5 balance followed by a ramp through
     # L=[0,2,4,6], R=[1,3,5,7]. All AUs have only primary time samples.
@@ -201,6 +282,7 @@ def spatial(tool, ffmpeg):
     # Samples 8 and 116 are 1/4 and 5/8 through their respective ramps.
     # The first starts at the previous AU's last balance. MS bit 0 flips R2.
     probe = ((8, 1, 46), (116, -1, 44))
+    front_images(tool, ffmpeg, fixed, ramp, probe)
     swept = (((3 * a + 1) / 4, (3 * 2 ** 0.75 + 5 * 2 ** 1.25) / 8),
              (-(3 * b + 1) / 4, (3 * b + 5 * 2 ** -1.25) / 8))
     # A VLC of 23 takes the channels to codes 32 (maximum) and 35 (mute).

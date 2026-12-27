@@ -16,7 +16,8 @@ from fixtures.dts_lbr_downmix import coefficients, stereo_pairs
 from fixtures.dts_lbr_residual import chunk, le, residual_chunks
 
 
-def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True, flags=0x14):
+def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True, flags=0x14,
+                     *, component_bytes=4060, sync_distance=1):
     # One ExSS 0 asset, coding mode 2. Duration is in reference clock cycles.
     clock = 0 if sample_code <= 2 else 1 if sample_code <= 6 else 2
     if flags & 0x1c in (4, 12):
@@ -24,10 +25,10 @@ def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True
     # Table 7-10 speaker groups. A mask occupies whole four-bit fields.
     width = 4 * ((groups.bit_length() + 3) // 4)
     channels = sum(2 if 0xae66 & (1 << bit) else 1 for bit in range(width) if groups & (1 << bit))
-    fields = [(32, 0x64582025), (11, 0), (8, 35), (16, 4095), (1, int(static))]
+    fields = [(32, 0x64582025), (11, 0), (8, 35), (16, 36 + component_bytes - 1), (1, int(static))]
     if static:
         fields += [(2, clock), (3, 7), (7, 0), (1, 1), (8, 1), (1, 0)]
-    fields += [(16, 4059), (9, 15), (3, 0)]
+    fields += [(16, component_bytes - 1), (9, 15), (3, 0)]
     if static:
         fields += [(3, 0), (5, depth - 1), (4, sample_code), (8, channels - 1), (1, 1)]
         if channels > 2:
@@ -35,14 +36,16 @@ def extension_header(groups=15, sample_code=12, depth=24, static=True, sync=True
         if channels > 6:
             fields += [(1, int(bool(flags & 0x40)))]
         fields += [(1, 1), (2, width // 4 - 1), (width, groups), (3, 0)]
-    fields += [(2, 0), (2, 2), (14, 4059), (1, int(sync))]
+    fields += [(2, 0), (2, 2), (14, component_bytes - 1), (1, int(sync))]
+    if sync:
+        fields.append((2, (1, 2, 4, 8).index(sync_distance)))
     bits = ''.join(f'{value:0{width}b}' for width, value in fields)
     header = int(bits.ljust(34 * 8, '0'), 2).to_bytes(34, 'big')
     return header + struct.pack('>H', crc_hqx(header[5:], 0xffff))
 
 
 def wrap(payload, *, groups=15, sample_code=12, depth=24, bitrate=384000,
-         init=2, static=True, checksum=True, flags=0x14, scaled=None):
+         init=2, static=True, checksum=True, flags=0x14, scaled=None, component_bytes=4060, sync_distance=1):
     config = struct.pack('>IB', 0x0a801921, init) if init else b''
     if init == 2:
         flags |= int(depth == 24) | (2 if groups & 8 else 0)
@@ -50,13 +53,15 @@ def wrap(payload, *, groups=15, sample_code=12, depth=24, bitrate=384000,
         high = (bitrate >> 16) | ((scaled >> 16) << 4)
         config += struct.pack('<BHHBBHH', sample_code, groups, 0x0801, flags, high,
                               bitrate & 65535, scaled & 65535)
-    size = 4096 - 36 - len(config) - 3
+    size = component_bytes - len(config) - 3
     header = struct.pack('>BH', 0x84 if checksum else 0x86, size)
     fill = size - (2 if checksum else 0) - len(payload) - 3
     data = payload + struct.pack('>BH', 0x80, fill) + bytes(fill)
     if checksum:
         data = struct.pack('>H', (sum(header) + sum(data)) & 0xffff) + data
-    return extension_header(groups, sample_code, depth, static, bool(init), flags) + config + header + data
+    exss = extension_header(groups, sample_code, depth, static, bool(init), flags,
+                            component_bytes=component_bytes, sync_distance=sync_distance)
+    return exss + config + header + data
 
 
 def tonal(channels, *, leaders=None, first_step=None):

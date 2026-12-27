@@ -307,17 +307,26 @@ Balance gains(const BalanceCodes& codes) {
 struct ShortImage {
     std::array<BalanceCodes, 2> balance;
     bool neutral_average;
+    bool neutral_extra{true};
 };
 
 // Table 9-23 counts one Grid 3 average at four bands. §9.6.3.3.6
 // leaves all four bands outside Grid 3. Check both bit positions through
-// the last stereo code and byte alignment before applying either image.
-std::optional<ShortImage> short_image(Bits bits, bool average) {
+// the last channel image and byte alignment before applying either image.
+std::optional<ShortImage> short_image(Bits bits, bool average, unsigned additional_channels) {
     try {
         ShortImage image{};
         image.neutral_average = !average || bits.variable(tables::avgG3) == 16;
         const unsigned minimum[]{bits.read(4), bits.read(4)};
         for (unsigned c = 0; c < 2; ++c) image.balance[c] = read_balance(bits, minimum[c]);
+        // Pair zero can carry one four-knot group per additional channel.
+        // A non-neutral suffix is still a possible alternative parsing.
+        if (bits.remaining() >= 8) {
+            for (unsigned c = 0; c < additional_channels; ++c) {
+                const auto codes = read_balance(bits, bits.read(4));
+                if (codes != BalanceCodes{}) image.neutral_extra = false;
+            }
+        }
         if (bits.remaining() > 7 || !zero_tail(bits)) return {};
         return image;
     } catch (std::string_view) {
@@ -382,10 +391,9 @@ struct Pair {
             // Two four-bit minima and eight variable codes need at least
             // 16 bits. Only pair zero can also carry an image for other pairs.
             std::optional<ShortImage> direct, prefixed;
-            if (bits.remaining() >= 16 && first < p.bands && channels == 2 &&
-                (!additional_channels || mix == Mix::embedded_stereo)) {
-                direct = short_image(bits, false);
-                prefixed = short_image(bits, true);
+            if (bits.remaining() >= 16 && first < p.bands && channels == 2) {
+                direct = short_image(bits, false, additional_channels);
+                prefixed = short_image(bits, true, additional_channels);
             }
             // Long zero fill can also spell eight non-neutral 0000 codes.
             const auto code = bits.remaining() >= 2 ? bits.read(2) : 0u;
@@ -394,6 +402,7 @@ struct Pair {
                 throw "unsupported_dts_lbr_short_grid"sv;
             if (empty) return;
             const auto& image = direct ? *direct : *prefixed;
+            if (!image.neutral_extra && mix != Mix::embedded_stereo) throw "unsupported_dts_lbr_spatial"sv;
             for (unsigned c = 0; c < 2; ++c) data[c].balance[0] = gains(image.balance[c]);
             spatial = true;
             return;
