@@ -168,6 +168,13 @@ struct VirtualHull {
             }
         }
 #ifdef OOA_PSR_QUAD
+        if constexpr (N == equator7.size()) {
+            const auto mirrored = [](Vector a, Vector b) {
+                return a.y == 0. && b.y == 0. && a.x == b.x && a.z == b.z;
+            };
+            if (!mirrored(base[0], base[1]) || !mirrored(base[3], base[4]) || base[2].y != 0.)
+                throw "unexpected PSR polar basis";
+        }
         for (auto& sector : sectors) {
             for (unsigned k = 0; k < sector.normals.size(); ++k) {
                 const auto a = sector.edges[2 * k].normal;
@@ -282,14 +289,22 @@ struct VirtualHull {
         return pole(p, folds, diagonals);
     }
 
+#ifdef OOA_PSR_QUAD
+    OOA_PSR_INLINE Gains single_pole(Vector p, const Folds& folds, const Sector& sector) const noexcept
+        requires (N == equator7.size());
+#endif
+
     template<class T>
     OOA_PSR_INLINE auto pole(Ray<T> p, const Folds& folds, const auto& selection) const noexcept {
+#ifdef OOA_PSR_PAIRED
+        constexpr bool strict = std::is_same_v<std::remove_cvref_t<decltype(selection)>, Sector>;
+#else
+        constexpr bool strict = false;
+#endif
         std::array<T, N> gains{}, cap{};
 #ifdef OOA_PSR_QUAD
-        // The triangles rooted on the rear edge give each front or side
-        // speaker the same base row as its mirror. Pair front with side
-        // so both projections share a vector result. The rear rows differ.
         constexpr bool paired = std::is_same_v<T, double> && N == equator7.size();
+        if constexpr (strict && paired) return single_pole(p, folds, selection);
         if constexpr (paired) {
             const auto left_pair = dot(p, pack(base[0], base[3]));
             const auto right_pair = dot(p, pack(base[1], base[4]));
@@ -303,22 +318,6 @@ struct VirtualHull {
             for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
         };
         const auto apply = [&](const Diagonal& edge) { update(edge, positive(dot(edge.normal, p))); };
-#ifdef OOA_PSR_PAIRED
-        constexpr bool strict = std::is_same_v<std::remove_cvref_t<decltype(selection)>, Sector>;
-#else
-        constexpr bool strict = false;
-#endif
-#ifdef OOA_PSR_QUAD
-        if constexpr (strict && paired) {
-            // Keep the original addition order. An odd sector ends with
-            // a zero-initialized second edge in its last pair.
-            for (unsigned k = 0; k < selection.count; k += 2) {
-                const auto distances = positive(dot(p, selection.normals[k / 2]));
-                update(selection.edges[k], distances[0]);
-                update(selection.edges[k + 1], distances[1]);
-            }
-        } else
-#endif
         if constexpr (strict) {
             for (unsigned k = 0; k < selection.count; ++k) apply(selection.edges[k]);
         } else {
@@ -366,6 +365,80 @@ auto virtual_folds(const std::array<Vector, N>& equator, const VirtualHull<N>& h
 // offset. The two arrays have odd row lengths and are read in the ray loop.
 alignas(std::bit_ceil(sizeof(VirtualHull<5>::Folds))) inline const auto folds5 = virtual_folds(equator5, virtual5);
 alignas(std::bit_ceil(sizeof(VirtualHull<7>::Folds))) inline const auto folds7 = virtual_folds(equator7, virtual7);
+
+#ifdef OOA_PSR_QUAD
+// For one ray, keep the two speakers in each mirrored pair in vector
+// lanes throughout the diagonal updates and the sparse fold. Store each
+// speaker's own coefficients in ascending input order.
+struct PolarProjection7 {
+    std::array<Pair, 4> front_rows, side_rows;
+    std::array<Pair, 3> back_rows;
+    std::array<double, 3> centre_rows;
+    Pair base_x, base_z;
+    Ray<Pair> base_back;
+    double centre_x, centre_z;
+
+    PolarProjection7(const std::array<Vector, 7>& base, const VirtualHull<7>::Folds& f) noexcept
+        : front_rows{Pair{f[0][0], f[0][1]}, Pair{f[1][0], f[1][1]}, Pair{f[2][0], f[2][1]}, Pair{f[3][0], f[4][1]}},
+          side_rows{Pair{f[0][3], f[1][4]}, Pair{f[2][3], f[2][4]}, Pair{f[3][3], f[4][4]}, Pair{f[5][3], f[6][4]}},
+          back_rows{Pair{f[3][5], f[4][6]}, Pair{f[5][5], f[5][6]}, Pair{f[6][5], f[6][6]}},
+          centre_rows{f[0][2], f[1][2], f[2][2]},
+          base_x{base[0].x, base[3].x}, base_z{base[0].z, base[3].z}, base_back(pack(base[5], base[6])),
+          centre_x(base[2].x), centre_z(base[2].z) {}
+
+    OOA_PSR_INLINE VirtualHull<7>::Gains solve(Vector p, const VirtualHull<7>::Sector& sector) const noexcept;
+};
+
+alignas(std::bit_ceil(sizeof(PolarProjection7))) inline const PolarProjection7 polar7{virtual7.base, folds7};
+
+template<std::size_t N>
+OOA_PSR_INLINE auto VirtualHull<N>::single_pole(Vector p, const Folds& folds, const Sector& sector) const noexcept
+    -> Gains requires (N == equator7.size()) {
+    if (this == &virtual7 && &folds == &folds7) return polar7.solve(p, sector);
+    return PolarProjection7{base, folds}.solve(p, sector);
+}
+
+OOA_PSR_INLINE inline VirtualHull<7>::Gains PolarProjection7::solve(
+    Vector p, const VirtualHull<7>::Sector& sector) const noexcept {
+    // In the rear-rooted fan the front and side pairs have identical
+    // rows within each pair. Their rows and the centre row have zero y.
+    // Round x before adding z, just as the three-term dot product does.
+    const Pair x = base_x * p.x;
+    const Pair outer = x + base_z * p.z;
+    Pair front(outer[0]), sides(outer[1]);
+    const double cx = centre_x * p.x;
+    double centre = cx + centre_z * p.z;
+    Pair back = dot(p, base_back);
+    const auto add = [&](const auto& g, double distance) {
+        front += Pair{g[0], g[1]} * distance;
+        centre += g[2] * distance;
+        sides += Pair{g[3], g[4]} * distance;
+        back += Pair{g[5], g[6]} * distance;
+    };
+    // Project two edges together, then add their corrections in order.
+    // The spare edge in an odd sector has zero coefficients.
+    for (unsigned k = 0; k < sector.count; k += 2) {
+        const auto distances = positive(dot(p, sector.normals[k / 2]));
+        add(sector.edges[k].change, distances[0]);
+        add(sector.edges[k + 1].change, distances[1]);
+    }
+    Pair f = front[0] * front_rows[0];
+    f += front[1] * front_rows[1];
+    f += centre * front_rows[2];
+    f += sides * front_rows[3];
+    double c = front[0] * centre_rows[0];
+    c += front[1] * centre_rows[1];
+    c += centre * centre_rows[2];
+    Pair s = front * side_rows[0];
+    s += centre * side_rows[1];
+    s += sides * side_rows[2];
+    s += back * side_rows[3];
+    Pair b = sides * back_rows[0];
+    b += back[0] * back_rows[1];
+    b += back[1] * back_rows[2];
+    return {f[0], f[1], c, s[0], s[1], b[0], b[1]};
+}
+#endif
 
 // Lower-hemisphere virtual speakers fold into the equator only. Let
 // point and extent consumers work on exactly the contributing channels.

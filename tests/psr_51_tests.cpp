@@ -273,6 +273,32 @@ void polar_points(PsrLayout layout, const auto& hull, const auto& ring, const au
     }
 }
 
+#ifdef OOA_PSR_QUAD
+// Distinct weights expose any exchanged rows even when the physical
+// left and right coefficients happen to be equal.
+void polar_fold_order() {
+    using namespace ooa::detail::psr;
+    auto weighted = folds7;
+    for (unsigned i = 0; i < weighted.size(); ++i)
+        for (unsigned k = 0; k < weighted[i].size(); ++k)
+            weighted[i][k] *= 1. + (i * weighted.size() + k) / 64.;
+
+    for (const auto& arc : virtual7.arcs) {
+        const auto a = equator7[arc.i], b = equator7[arc.j];
+        for (double l : {.125, .5, .75}) {
+            const auto r = .875 - l;
+            const Vector p{a.x * l + b.x * r, a.y * l + b.y * r, 1.};
+            const auto compare_fold = [&](const auto& matrix) {
+                if (virtual7.pan<true>(p, matrix) != virtual7.pole(p, matrix, virtual7.diagonals))
+                    throw std::runtime_error("single-ray polar fold changed the ordered amplitudes");
+            };
+            compare_fold(folds7);
+            compare_fold(weighted);
+        }
+    }
+}
+#endif
+
 void cap_edges(PsrLayout layout) {
     // Cross every diagonal and perimeter edge of the virtual cap in both
     // coordinates, including the boundary to the vertical quadrilaterals.
@@ -304,6 +330,9 @@ int main() {
         using namespace ooa::detail::psr;
         polar_points(PsrLayout::surround_5_1_4, virtual5, equator5, folds5);
         polar_points(PsrLayout::surround_7_1_4, virtual7, equator7, folds7);
+#ifdef OOA_PSR_QUAD
+        polar_fold_order();
+#endif
         triangular_faces();
         for (bool rear : {false, true}) {
             quadrilateral(rear, 1, 3);
