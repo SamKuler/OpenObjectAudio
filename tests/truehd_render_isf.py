@@ -142,7 +142,7 @@ class Control(NamedTuple):
     listener: float = 0
     upper: float = 0
 
-    def bits(self, count):
+    def bits(self, count, *, config=None):
         # TS 103 420 §5.5.12: presence bits run from listener to centre,
         # while the values follow in the reverse order. Exempt the last slot.
         levels = {6: 0, -3: 6, -6: 8, -12: 12, -16: 14, -36: 15}
@@ -150,7 +150,8 @@ class Control(NamedTuple):
         entry = '00' + ''.join('1' if v else '0' for v in reversed(fields))
         entry += ''.join(f'{levels[v]:04b}' for v in fields[:3] if v)
         entry += ''.join(f'{int(v > 0)}{int(abs(v)*16)-1:04b}' for v in fields[3:] if v)
-        return f'{int(self.warp):02b}0010' + entry * 9 + '1' + '0' * (count - 1) + '1'
+        entries = entry * 9 if config is None else '1' * config + entry + '1' * (8 - config)
+        return f'{int(self.warp):02b}0010' + entries + '1' + '0' * (count - 1) + '1'
 
 
 ANGULAR = (Control(True, 6, -16, -3, .125, -.375),
@@ -191,7 +192,8 @@ def pan(outputs, role, y):
     return result
 
 
-def angular_rows(code, target, profile, control):
+def angular_rows(code, target, profile, control, *, playback=None):
+    playback = playback or target
     outputs = LAYOUTS[target].split()
     base = (overlap_rows if profile == 5 else isf_rows)(code, target)
     sends = isf_rows(code, '5.1.4')
@@ -209,16 +211,43 @@ def angular_rows(code, target, profile, control):
             if not send:
                 continue
             old = ROOM[role][1]
-            warped = min(1, 2 * old) if control.warp and target.startswith('5.1') else old
+            warped = min(1, 2 * old) if control.warp and playback.startswith('5.1') else old
             y = warped + abs(balance) * ((1 if balance > 0 else 0) - warped)
             db = max(height + applied.surround * min(2*y, 1), min(applied.surround, applied.height))
-            if target == '2.0' and middle and role == 'C':
+            if playback == '2.0' and middle and role == 'C':
                 db += applied.centre * min(1, max(0, (.15 - y) / .1))
             gain = 10**(db / 20)
             for j, (after, before) in enumerate(zip(pan(outputs, role, y), pan(outputs, role, old))):
                 residual[j] += send * (gain * after - alpha * before)
         result.append([alpha * x + correction for x, correction in zip(row, residual)])
     return result
+
+
+def polar_projection(physical):
+    # 704 virtual columns in output order. LFE has no ISF sends.
+    virtual = [(30, 0), (-30, 0), (0, 0), None, (90, 0), (-90, 0), (135, 0), (-135, 0),
+               (30, 30), (-30, 30), (135, 30), (-135, 30)]
+
+    def ray(source):
+        if source is None:
+            return [0] * len(physical)
+        if source in physical:
+            return [float(source == dest) for dest in physical]
+        # The haversine of the angular separation is a quarter of the
+        # squared chord. Its constant factor cancels under normalization.
+        a, e = map(math.radians, source)
+        weights = []
+        for dest in physical:
+            if dest is None:
+                weights.append(0)
+                continue
+            b, f = map(math.radians, dest)
+            h = math.sin((e-f)/2)**2 + math.cos(e) * math.cos(f) * math.sin((a-b)/2)**2
+            weights.append(1 / h)
+        norm = math.hypot(*weights)
+        return [w / norm for w in weights]
+
+    return [ray(source) for source in virtual]
 
 
 def changing_stream(fmt, controls, scale, clock):
@@ -283,6 +312,52 @@ def changing_reference(fmt, stream, controls, scale, clock, target, profile):
 
 
 class TruehdRenderIsfTests(RenderCase):
+    def test_polar_trim_reannounced_across_restart(self):
+        # M1, M4 and U1 stay constant. Only the control transition can
+        # reverse the polarity of R (stereo) or Tfr (top-front pair).
+        values = [64, 0, 0, -96, 0, 0, 0, 64, 0, 0]
+        order = [*range(1, 10), 0]
+        rotated = [values[i] for i in order]
+        front = [(30, 0), (-30, 0)]
+        room = front + [(0, 0), None, (110, 0), (-110, 0), (30, 30), (-30, 30)]
+        for target, config, speakers in (('2.0', 0, front), ('5.1.2-top-front', 4, room)):
+            with self.subTest(target=target):
+                # Only the physical target has custom trim. The virtual
+                # 7.1.4 configuration (index 8) retains the default.
+                first, second = [oamd('0010010', [0] * 10, trim=c.bits(10, config=config))
+                                 for c in ANGULAR[:2]]
+                data = fourth(ISF, 0, values=values, steps=[14] * 10, extra=evolution(first, 0))
+                data += b''.join(minor(i, values) for i in range(1, 6))
+                data += minor(6, values, extra=evolution(second, 80))
+                data += minor(7, values, extra=evolution(second, 40))
+
+                def restart(payload):
+                    return fourth(ISF, 0, time=320, values=rotated, assignment=order,
+                                  steps=[14] * 10, extra=evolution(payload, 0))
+
+                tail = minor(9, rotated, extra=evolution(second, 0)) + minor(10, rotated) + minor(11, rotated)
+                opts = ('--profile', 'ooa-polar-v1')
+                raw = self.render(data + restart(second) + tail, target, *opts)
+                # A different trim at the same anchor conflicts even when
+                # all source gains and slot identities are identical.
+                self.render(data + restart(first) + tail, target, *opts, error='conflicting_oamd_time')
+
+                inputs = [[x / 512 for x in values]]
+                virtual = []
+                for control in ANGULAR[:2]:
+                    matrix = angular_rows('7300', '7.1.4', 3, control, playback=target)
+                    virtual.append(reference(inputs, matrix)[0])
+                endpoints = reference(virtual, polar_projection(speakers))
+                # AUs 6, 7 and 8 all announce sample 336. AU 9 restates
+                # the same target at 376, restarting from 40/65 progress.
+                expected = []
+                for n in range(480):
+                    fade = min(65, max(0, n - 16 + 1)) / 65
+                    change = min(40, max(0, n - 336 + 1)) / 65
+                    change += (1 - 40/65) * min(65, max(0, n - 376 + 1)) / 65
+                    expected.append(tuple((fade - change) * a + change * b for a, b in zip(*endpoints)))
+                self.compare(raw, expected)
+
     def test_angular_updates_across_a_restart(self):
         cases = [('ooa-isf-reference-v1', 3, ('2.0', '5.1.4', '7.1.4')),
                  ('ooa-isf-916-approx-v1', 4, ('9.1.6',)),
