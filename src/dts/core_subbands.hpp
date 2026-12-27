@@ -23,7 +23,7 @@ namespace core {
 enum class JointCoding { automatic, local, dca };
 
 struct JointSource {
-    unsigned channel{}, end{}; // One-based synthesis plane, exclusive coded band limit.
+    unsigned channel{}, end{}; // One-based transmitted channel, exclusive coded band limit.
 };
 
 // TS 102 114 Tables 6-9 and 6-24 index within the set. In the DCA
@@ -60,14 +60,18 @@ struct CoreBands {
     bool perfect{}, sum_front{}, sum_surround{}, es{};
     DtsDrc drc{}; // One code per 256 Core samples, including replicated subframe RANGE.
     std::optional<unsigned> es_downmix_index;
-    std::array<SpeakerRole, 7> order{};
+    std::array<SpeakerRole, 8> order{};
     std::span<const SpeakerRole> roles() const { return std::span(order).first(channels.size()); }
-    // Signed 24-bit values in Core transmission order, then by 32-sample block and band.
+    // Core followed by XXCH in speaker mask order, then by 32-sample block and band.
     std::vector<std::vector<CoreBlock>> channels;
     // Combined Core and X96 samples, before the sum/difference matrix.
     // One 64-band block for each Core block, only on explicit X96 decode.
     std::vector<std::vector<CoreBlock96>> x96;
     std::vector<std::int32_t> lfe; // Dequantized, in decimated sample order.
+
+    // Tables 6-23 and 7-10. Extension coders follow channel-set order,
+    // whereas synthesis and predictor state follow the speaker mask.
+    std::array<unsigned, 8> plane_indices() const noexcept;
 };
 
 class CoreSubbands {

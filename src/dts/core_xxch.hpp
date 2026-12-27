@@ -11,10 +11,13 @@ namespace ooa::dts {
 struct CorePlane;
 
 struct XxchMix {
-    unsigned first{}, count{}; // Source planes in canonical synthesis order.
+    unsigned count{};
+    // Each set uses ascending mask order. The set's positions can be
+    // interleaved with other sets in the combined speaker mask.
+    std::array<unsigned, 8> source{};
     unsigned targets{}; // Core and preceding sets when downmix is embedded.
     std::int32_t inverse{}; // Q16
-    std::int32_t weight[8][2]{}; // Q15 in ascending target bit order, then set-local source.
+    std::int32_t weight[8][8]{}; // Q15 in ascending target bit order, then set-local source.
 };
 
 struct XxchSet {
@@ -25,7 +28,7 @@ struct XxchSet {
 
 struct XxchFrame {
     unsigned mask{}; // All QMF positions, including LFE2. LFE1 has its own filter.
-    std::array<SpeakerRole, 7> order{};
+    std::array<SpeakerRole, 8> order{};
     std::vector<XxchSet> sets;
 };
 

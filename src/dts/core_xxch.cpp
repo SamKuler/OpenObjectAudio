@@ -29,7 +29,7 @@ void read_mix(Fields& bits, unsigned width, unsigned preceding, XxchMix& mix) {
     // The six-bit magnitude selects every fourth row of D.11. Scaling
     // spans -40 to 0 dB and coefficient zero denotes silence.
     mix.inverse = static_cast<std::int32_t>(std::lround(65536 / downmix_magnitude(4 * (scale - 1))));
-    unsigned masks[2]{};
+    unsigned masks[8]{};
     for (unsigned src = 0; src < mix.count; ++src) {
         masks[src] = bits.read(width);
         if (masks[src] & ~preceding) throw "invalid_dts_xxch_destination"sv;
@@ -61,10 +61,10 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerR
     const bool crc = header.read(1);
     const auto width = header.read(5) + 1;
     const auto sets = header.read(2) + 1;
-    if (sets > 2 || width < 7) throw "unsupported_dts_xxch_layout"sv;
+    if (width < 7) throw "unsupported_dts_xxch_layout"sv;
     if (size * 8 < header.bits.position() + 14 * sets + width + 16 || size > data.size() ||
         !valid_crc(data.subspan(4, size - 4))) throw "invalid_dts_xxch_header"sv;
-    unsigned sizes[2]{};
+    unsigned sizes[4]{};
     for (unsigned i = 0; i < sets; ++i) sizes[i] = header.read(14) + 1;
     const auto primary = header.read(width);
     // §6.5.2. The compatible Ls/Rs pair can carry Lss/Rss. All
@@ -78,7 +78,7 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerR
 
     XxchFrame result;
     result.sets.reserve(sets);
-    unsigned extra{}, masks[2]{};
+    unsigned extra{}, masks[4]{};
     for (unsigned i = 0; i < sets; ++i) {
         if (sizes[i] > data.size()) throw "invalid_dts_xxch_set_size"sv;
         const auto set = data.first(sizes[i]);
@@ -95,7 +95,8 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerR
         if ((mask & preceding) || std::popcount(mask) != static_cast<int>(count))
             throw "invalid_dts_xxch_set_layout"sv;
         extra |= mask;
-        if (std::popcount(extra) > 2) throw "unsupported_dts_xxch_layout"sv;
+        if (static_cast<unsigned>(std::popcount(primary | extra)) > result.order.size())
+            throw "unsupported_dts_xxch_layout"sv;
         XxchMix mix{.count = count};
         if (bits.read(1)) read_mix(bits, width, preceding, mix);
         result.sets.push_back({mix, bits.bits, set.subspan(bytes)});
@@ -103,8 +104,7 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerR
     // Tables 6-22 to 6-25. LFE2 is a coded XXCH plane. Only the Core
     // LFE1 uses the separate decimated samples and interpolation filter.
     if (!xll_speaker_groups(extra)) throw "unsupported_dts_xxch_layout"sv;
-    // The extra planes follow the Core in ascending mask order, so
-    // reversing two sets leaves each predictor with its own speaker.
+    // Synthesis and predictor history use stable positions after the Core.
     result.mask = main | extra;
     auto out = result.order.begin();
     for (auto mask : {main, extra}) {
@@ -113,8 +113,11 @@ XxchFrame read_xxch(std::span<const std::uint8_t> data, std::span<const SpeakerR
             *out++ = std::ranges::find(hd_speakers, bit, &HdSpeaker::bit)->role;
         }
     }
-    for (unsigned i = 0; i < sets; ++i)
-        result.sets[i].mix.first = static_cast<unsigned>(core.size()) + first_index(extra, masks[i]);
+    for (unsigned i = 0; i < sets; ++i) {
+        auto source = result.sets[i].mix.source.begin();
+        for (auto mask = masks[i]; mask; mask &= mask - 1)
+            *source++ = static_cast<unsigned>(core.size()) + first_index(extra, mask);
+    }
     return result;
 }
 
@@ -128,7 +131,7 @@ void restore_xxch(std::span<CorePlane> planes, const XxchMix& mix) {
         for (std::size_t i = 0; i < pcm.size(); ++i) {
             auto value = (std::int64_t{pcm[i]} * mix.inverse + 32768) >> 16;
             for (unsigned src = 0; src < mix.count; ++src) {
-                const auto sample = planes[mix.first + src].samples[i];
+                const auto sample = planes[mix.source[src]].samples[i];
                 value -= (std::int64_t{sample} * mix.weight[row][src] + 16384) >> 15;
             }
             pcm[i] = core::clip(value);

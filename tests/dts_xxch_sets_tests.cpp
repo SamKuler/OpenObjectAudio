@@ -336,6 +336,13 @@ void boundaries() {
     const auto valid = extension(a, b);
     const auto missing = decode(extension(a));
     CHECK(!missing && missing.failure == DtsDecodeFailure::unsupported && missing.pcm.empty());
+    // Five primary channels, Cs and Lsr/Rsr already fill all eight
+    // output positions. Include the separately coded LFE1 in the limit.
+    const auto pair = xxch({.embedded = false});
+    const auto header_bytes = (pair[4] >> 2) + 1u;
+    const Bytes rears(pair.begin() + header_bytes, pair.end());
+    const auto oversized = CoreDecoder{CoreDecoder::Output::hra}.decode(xxch_core(extension(group(0x40), rears)));
+    CHECK(!oversized && oversized.failure == DtsDecodeFailure::unsupported && oversized.pcm.empty());
     for (const auto& bad : {extension(a, a), extension(b, b),
                             extension(group(left, {61, right, {125}}), b),
                             extension(a, group(right, {61, right, {125}})),

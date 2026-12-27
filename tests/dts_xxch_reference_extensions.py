@@ -50,8 +50,8 @@ def byte_pack(text, size=None):
 
 
 def pulse(ch, group, band):
-    # The residual can reinforce or cancel a low-band pulse. Each of the
-    # seven speakers has a different arrival time, including the two rears.
+    # The residual can reinforce or cancel a low-band pulse. Each
+    # speaker has a different arrival time, including the two rears.
     position = (ch + 3 * group + (5 if band == 32 else band)) % 8
     sign = 1 if (ch + group + band) % 2 else -1
     return tuple(sign if i == position else 0 for i in range(8))
@@ -69,14 +69,15 @@ def coding(count):
             '101' * count + '110' * count + '1' * (24 * count))
 
 
-def low(channels, au):
+def low(channels, au, *, primary=False, lfe=False, prediction=False):
     out = ''
     n = len(channels)
     for g in (2 * au, 2 * au + 1):
-        if channels == PRIMARY:
+        if primary:
             out += '00000'  # one group, all eight samples valid
-        out += '00' * n + '00010' * (2 * n) + '101110' * (2 * n)
-        if channels == PRIMARY:
+        out += ('10' * n + '0' * (12 * n)) if prediction and not g % 2 else '00' * n
+        out += '00010' * (2 * n) + '101110' * (2 * n)
+        if lfe:
             out += bits((32, 0x002800d8), (8, 90))  # LFF=2
         for ch in channels:
             out += block(pulse(ch, g, 0)) + block(pulse(ch, g, 1))
@@ -169,6 +170,17 @@ def x96(sets, au, embedded, prediction=False):
     return protected(frame, 4) + b''.join(data)
 
 
+def core_frame(au, channels, mode, rate=48000, *, tail=b'', ext_id=0, es=False, sum_front=False,
+               history=False, prediction=False, lfe=True):
+    n = len(channels)
+    main = bits((32, 0x7ffe8001), (7, 126), (7, 15), (14, 191 + len(tail)),
+                (6, mode), (4, SFREQ[rate]), (5, 29), (5, 0),
+                (3, ext_id), (1, bool(tail)), (1, 0), (2, 2 * lfe), (1, history or prediction), (1, 0), (4, 7),
+                (2, 0), (3, 5 if es else 6), (1, sum_front), (5, 0), (4, 1), (3, n - 1))
+    audio = low(channels, au, primary=True, lfe=lfe, prediction=prediction)
+    return byte_pack(main + coding(n) + audio, 192) + tail
+
+
 def unit(au, count, layer, rate, *, external, es, split=False, wide=True,
          high_sets=None, prediction=False, xbr_channels=None):
     # Sections 6.3.1 and 6.3.8. XBR covers the channels in the Core substream.
@@ -186,11 +198,13 @@ def unit(au, count, layer, rate, *, external, es, split=False, wide=True,
         tail, ext_id, mask, rear = rear, 6, 3, b''
     elif count == 5 and not external and high:
         tail, ext_id, mask, high = high, 2, 5, b''
-    main = bits((32, 0x7ffe8001), (7, 126), (7, 15), (14, 191 + len(tail)),
-                (6, 9), (4, SFREQ[rate]), (5, 29), (5, 0),
-                (3, ext_id), (1, bool(tail)), (1, 0), (2, 2), (1, prediction), (1, 0), (4, 7),
-                (2, 0), (3, 5 if count == 6 and es else 6), (6, 0), (4, 1), (3, 4))
-    core = byte_pack(main + coding(5) + low(PRIMARY, au), 192) + tail
+    core = core_frame(au, PRIMARY, 9, rate, tail=tail, ext_id=ext_id, es=count == 6 and es,
+                      history=prediction)
+    groups = {5: 0x0f, 6: 0x1f, 7: 0x84b}[count]
+    return components(core, mask, count + 1, rate, groups, residual, rear, high)
+
+
+def components(core, mask, count, rate, groups, residual, rear, high):
     if not (residual or high or rear):
         return core
 
@@ -201,10 +215,9 @@ def unit(au, count, layer, rate, *, external, es, split=False, wide=True,
             part = component + bytes(-len(component) % 4)
             sizes += bits((12 if flag == 128 else 14, len(part) - 1))
             payload += part
-    code, clock = RATE_FIELDS[rate * (2 if 'x96' in layer else 1)]
-    groups = {5: 0x0f, 6: 0x1f, 7: 0x84b}[count]
-    descriptor = bits((3, 0), (5, 23), (4, code), (8, count), (1, 1), (1, 0))
-    descriptor += '0' * (count > 5) + bits((1, 1), (2, 2), (12, groups), (7, 0), (12, mask)) + sizes
+    code, clock = RATE_FIELDS[rate * (2 if mask & 0x84 else 1)]
+    descriptor = bits((3, 0), (5, 23), (4, code), (8, count - 1), (1, 1), (1, 0))
+    descriptor += '0' * (count > 6) + bits((1, 1), (2, 2), (12, groups), (7, 0), (12, mask)) + sizes
     return core + bytes(-len(core) % 4) + multiplex([(descriptor, payload)], order=[0], masks=[1],
                                                    links=[0], clock=clock, ticks=512 * CLOCKS[clock] // rate)
 
@@ -243,15 +256,18 @@ def external_decode(ffmpeg, stream, roles, rate, frames, floating=False):
     return {role: pcm[ALIASES.get(role, role)] for role in roles}
 
 
-def mono(tool, ch, layer, ffmpeg=None):
+def mono(tool, ch, layer, ffmpeg=None, *, sum_front=False):
     # Encode the final subband values directly, without any XBR, XCh
     # or XXCH. Tables D.1.1, D.2.1 and D.2.2 give 144544 in Q23 for
     # Core +1 and XBR +2 at scale 46. Alternate addition and cancellation.
     stream = bytearray()
     for au in range(UNITS):
-        def sample(t, band, start=au * 2):
+        def sample(t, band, start=au * 2, pair=sum_front and au % 2):
             g = start + t // 8
             value = pulse(ch, g, band)[t % 8]
+            if pair:
+                mid, side = (pulse(channel, g, band)[t % 8] for channel in (1, 2))
+                value = mid + side if ch == 1 else mid - side
             if layer == 'xbr+x96' and band == 63:
                 return -value if g % 2 else value  # XBR alone in the top band.
             if band not in (0, 1, 32):
@@ -261,8 +277,12 @@ def mono(tool, ch, layer, ffmpeg=None):
             return value
 
         stream += mono64([46] * 64, sample) if 'x96' in layer else mono32(0, [46] * 32, sample)
-    mode = 'dts-96-24' if 'x96' in layer else 'dts-core'
-    factor = 2 if 'x96' in layer else 1
+    return decode_mono(tool, stream, 'x96' in layer, ffmpeg)
+
+
+def decode_mono(tool, stream, doubled, ffmpeg):
+    mode = 'dts-96-24' if doubled else 'dts-core'
+    factor = 2 if doubled else 1
     frames = 512 * factor * UNITS
     if ffmpeg:
         raw = subprocess.check_output([ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-flags', '+bitexact',
@@ -422,6 +442,110 @@ def embed_xxch(primary, layer):
     return bytes(core) + layer
 
 
+FRONT = (0, 1, 2)  # C, L, R
+SURROUNDS = (3, 4, 5, 6)  # Lsr, Rsr, Lss, Rss in ascending mask order
+PARTITIONS = ((SURROUNDS,), ((3, 5), (4, 6)), ((6,), (3, 5), (4,)), ((5,), (4,), (6,), (3,)))
+
+
+def surround_unit(i, sets, layer, external):
+    # Every source contributes to L with gain +1 or -1. Each later
+    # set also contributes to the preceding set's last channel.
+    data = []
+    prev = 0
+    for channels in sets:
+        n = len(channels)
+        mask = sum(1 << (ch + 4) for ch in channels)
+        header = bits((3, n - 1), (5, mask >> 6), (2, 3), (6, 61))
+        header += bits((11, 2 | prev)) * n
+        for ch in channels:
+            header += bits((7, 125 if ch % 2 else 61)) + bits((7, 125)) * bool(prev)
+        data.append(set_header(header + coding(n)) + byte_pack(low(channels, i)))
+        prev = 1 << (channels[-1] + 4)
+    rear = xxch_frame(data, 11, 0x27)
+    core = core_frame(i, FRONT, 5, sum_front=i % 2)
+    if not external:
+        core, rear = embed_xxch(core, rear), b''
+    order = FRONT + sum(sets, ())
+    high = x96((order[:4], order[4:]), i, False) if 'x96' in layer else b''
+    corrected = (FRONT,) if external else (order[:5], order[5:])
+    residual = xbr(corrected, i, (1, 32, 63) if high else (1,)) if 'xbr' in layer else b''
+    return components(core, 1 if external else 3, 8, 48000, 0x84b, residual, rear, high)
+
+
+def surround_sets(tool, ffmpeg):
+    # Different XXCH, XBR and X96 partitions. Construct each expected
+    # speaker as a separate mono stream, including the SUMF transitions.
+    roles = ('FL', 'FR', 'FC', 'LFE', 'Lss', 'Rss', 'Lsr', 'Rsr')
+    coded = ('FC', 'FL', 'FR', 'Lsr', 'Rsr', 'Lss', 'Rss')
+    samples = 0
+    for factor in (1, 2):
+        frames = 512 * factor * UNITS
+        rate = 48000 * factor
+        layer = 'x96' if factor == 2 else 'xbr'
+        base = b''.join(unit(i, 5, layer, 48000, external=True, es=False) for i in range(UNITS))
+        bass_roles = (*roles[:4], 'Ls', 'Rs')
+        bass = (external_decode(ffmpeg, base, bass_roles, rate, frames) if ffmpeg else
+                native(tool, 'dts-hra', base, bass_roles, rate, frames))
+        for layer in (('x96', 'xbr+x96') if factor == 2 else ('none', 'xbr')):
+            mono_pcm = [mono(tool, ch, layer, ffmpeg, sum_front=ch in (1, 2)) for ch in range(7)]
+            for external in (False, True):
+                ref = dict(zip(coded, mono_pcm))
+                if external and 'xbr' in layer:
+                    for ch in SURROUNDS:
+                        ref[coded[ch]] = mono(tool, ch, 'x96' if factor == 2 else 'none', ffmpeg)
+                ref['LFE'] = bass['LFE']
+                ref['FL'] = tuple(l - rl + rr - sl + sr for l, rl, rr, sl, sr in
+                                  zip(*(ref[k] for k in ('FL', 'Lsr', 'Rsr', 'Lss', 'Rss'))))
+                ref = {k: list(v) for k, v in ref.items()}
+                width = frames // UNITS
+                for i, groups in enumerate(PARTITIONS):
+                    for earlier, later in zip(groups, groups[1:]):
+                        target = ref[coded[earlier[-1]]]
+                        for j in range(i * width, (i + 1) * width):
+                            target[j] -= sum(ref[coded[ch]][j] for ch in later)
+                ref = {k: tuple(v) for k, v in ref.items()}
+                stream = b''.join(surround_unit(i, groups, layer, external) for i, groups in enumerate(PARTITIONS))
+                check(f'XXCH sets {layer}, external={external}',
+                      native(tool, 'dts-hra', stream, roles, rate, frames), ref)
+                samples += len(roles) * frames
+    print(f'XXCH 1-4 sets with SUMF and inverse mix: {samples} samples exact')
+
+
+def predicted_mono(i, ch, doubled):
+    high = x96(((ch,),), i, True, True) if doubled else b''
+    return core_frame(i, (ch,), 0, tail=high, ext_id=2 if doubled else 0, prediction=True, lfe=False)
+
+
+def predicted_sets(tool, ffmpeg):
+    # One mono Core plus seven XXCH channels fills all eight predictor
+    # slots. Both bands 0 and 32 use a four-tap predictor in subframe 0.
+    coded = ('FC', 'BC', 'Lsr', 'Rsr', 'Lss', 'Rss', 'FLC', 'FRC')
+    roles = ('FC', 'BC', 'Lss', 'Rss', 'Lsr', 'Rsr', 'FLC', 'FRC')
+    partitions = (((1, 2, 3, 4, 5, 6, 7),), ((1, 3, 5, 7), (2, 4, 6)),
+                  ((6, 7), (3, 5), (1, 2, 4)), ((7,), (2, 4, 6), (1, 3), (5,)))
+    samples = 0
+    for doubled in (False, True):
+        rate, frames = (96000, 1024 * UNITS) if doubled else (48000, 512 * UNITS)
+        ref = {}
+        for ch, role in enumerate(coded):
+            control = b''.join(predicted_mono(i, ch, doubled) for i in range(UNITS))
+            ref[role] = decode_mono(tool, control, doubled, ffmpeg)
+        stream = bytearray()
+        for i, groups in enumerate(partitions):
+            data = []
+            for channels in groups:
+                mask = sum(1 << (ch - 1) for ch in channels)
+                head = bits((3, len(channels) - 1), (7, mask), (1, 0))
+                audio = low(channels, i, prediction=True)
+                data.append(set_header(head + coding(len(channels))) + byte_pack(audio))
+            core = embed_xxch(predicted_mono(i, 0, False), xxch_frame(data, 13, 1))
+            high = x96(((0,) + sum(groups, ()),), i, False, True) if doubled else b''
+            stream += components(core, 3, 8, 48000, 0xa51, b'', b'', high)
+        check('XXCH ADPCM', native(tool, 'dts-native-auto', stream, roles, rate, frames), ref)
+        samples += frames * len(roles)
+    print(f'XXCH eight predicted channels: {samples} samples exact')
+
+
 def second_lfe(tool, monos, ffmpeg):
     # Tables 6-22 and 7-10. The additional subband signal is labelled
     # LFE2 in a 17-bit XXCH mask, and folded into the decimated Core LFE.
@@ -517,5 +641,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     verify(args.tool.resolve(), args.ffmpeg)
     combined(args.tool.resolve(), args.ffmpeg)
+    surround_sets(args.tool.resolve(), args.ffmpeg)
+    predicted_sets(args.tool.resolve(), args.ffmpeg)
     high_sets(args.tool.resolve(), args.ffmpeg)
     high_joins(args.tool.resolve(), args.ffmpeg)

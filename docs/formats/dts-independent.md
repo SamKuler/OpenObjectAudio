@@ -453,6 +453,23 @@ python3 -B tests/dts_hra_analysis.py "$OOA_BUILD/ooa_streams" "$OOA_LIBRARY" \
 
 [分组对照](../../tests/dts_xxch_reference_extensions.py)让七路全频信号在六个间隙中取零至三个分界，共 42 种。每条流有四个 AU，后环绕每个 AU 交换传输顺序，子带 32 跨 AU 预测。44.1 和 48 kHz Core 各取内嵌或外置 XXCH，分别启用和省略低带 XBR。336 条流的 11,010,048 个声道样值与 FFmpeg 9.1 解码的等价合组输入逐位一致，包含独立 LFE。FFmpeg 对这批拆组流每条交付 4,096 帧、六路兼容声道。此对照验证 OOA 的顺序约定，厂商拆组码流仍待核对。
 
+### 一至四组 XXCH 与多级逆下混
+
+[§6.5.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=79)允许每帧最多四个 XXCH 组。[表 6-23](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=83)逐组指定路数、扬声器位置与折入前面各组的矩阵。原生 HRA 限于 Core 与 XXCH 合计八路，包含单独插值的 LFE1。组内按掩码从低位到高位编码，组间可以交错。例如第一组 Lsr、Lss，第二组 Rsr、Rss。两组各自的两路在合并掩码中都相隔一位。解码器按传输顺序读取联合源、XBR 与 X96，按扬声器保留预测和滤波历史，合成后依次撤销各组的下混。
+
+[逐路脉冲对照](../../tests/dts_xxch_reference_extensions.py)让四个连续 AU 分别携带一、二、三、四个 XXCH 组。各路脉冲具有不同的到达时间。参考以 FFmpeg 9.1 的 `-flags +bitexact` 分别解码等效单声道信号，LFE1 取带相同低频码字的 5.1 解码结果。采样率为 48 和 96 kHz，每 AU 分别为 512 和 1,024 帧。
+
+| 信号与控制 | 流数 | 与分路参考逐位一致的声道样值 |
+| --- | ---: | ---: |
+| 三路前置与 LFE1，XXCH 扩展四路环绕。内嵌或外置，分别带 XXCH、XXCH 加 XBR、XXCH 加 X96、三者并用 | 8 | 196,608 |
+| 单声道 Core 加七路 XXCH，子带 0 跨 AU 预测，倍频时子带 32 也跨 AU 预测 | 2 | 49,152 |
+
+7.1 信号逐 AU 切换 SUMF。参考在单声道编码前将 $M,S$ 还原为 $M+S,M-S$，XBR 只加到 Core 子流携带的全频声道。合成后左前声道减去 $L_{sr}-R_{sr}+L_{ss}-R_{ss}$，每一组的末路再减去下一组所有输入之和。八路全频信号的首个 AU 将全部七路扩展放在一组，输出按 FC、BC、Lss、Rss、Lsr、Rsr、FLC、FRC 核对。
+
+**连续分组对照。** 按 Lsr、Rsr、Lss、Rss 的顺序为四路分配组号。组数从一递增至四，每个组号至少出现一次，组号元组按字典序排列。以 `surround_unit` 将全部 75 种分组依次写入八条 7.1 流，每种分组持续一个 AU。取尺度索引 46 的脉冲值 144,544 Q23，将残差加入传输声道后，对各带还原和差，用[双精度余弦变换和连续 FIR 卷积](../../tests/dts_xxch_quantized.py)合成并执行逆下混。七路全频共 3,225,600 个样值，逐流逐路最低信噪比 91.46 dB。LFE1 的 460,800 个样值与 FFmpeg 对照逐位一致。宿主按 AU 输入和按 71 字节分块输入的起始样本、采样率、声道身份与 PCM 均相同。第 46 个 AU 结束时克隆解码器，余下 29 个 AU 的 1,425,408 个样值与连续输出逐位一致。
+
+表中两项的复验命令为 `python3 -B tests/dts_xxch_reference_extensions.py "$OOA_BUILD/ooa_streams" --ffmpeg ffmpeg`。分组、矩阵、和差切换和扩展码字由测试指定。FFmpeg 对照解码各路的独立编码，定点滤波与 OOA 的响应测量有共同来源。厂商编码器生成的多组 XXCH 仍待交叉验证。
+
 ### XXCH 联合编码与跨帧预测
 
 [离线制样器](../../tests/fixtures/dts_subband_reference.rs)调用 [OxideAV b37b11b](https://github.com/OxideAV/oxideav-dts/tree/b37b11bde808704684e4740bc9269e772f6e40c2) 将两对自写信号分别编码为立体声 Core。每条 18 个 AU，首个输入窗口为静音。每对信号的两路分别激励低频，高频共用连续与间歇正弦，增益不同。A 对为 384 kb/s，B 对为 128 或 192 kb/s。44.1、48 kHz 各用两种 FILTS，尺度编码分别选线性或允许 Huffman。B 对编码两遍，一遍独立编码，一遍从子带 15 起允许右路联合编码。另按“联合、独立、联合”循环从两遍的对应位置取完整 AU。
@@ -534,7 +551,7 @@ python3 -B tests/dts_joint_pairs.py "$OOA_BUILD/ooa_streams" "$work/dts_subband_
 
 整段比较中，OOA 和原版 `dcadec -b` 各自还原母带的全部 276,480 个值。FFmpeg 9.1 的结果等于 AMODE 2 对照的合成值加上同一残差。若将 HRA 的合成前和差用作预测，另有 143,011 个值偏离母带。跨包测试把每个后续 XLL 帧的前四字节提前一个 AU 传输，原速时首个 AU 对照合成前和差的兼容输出，倍频时先预卷一个 AU。其余窗口直接与母带比较。该组残差按 dcadec 的预测约定制作，商业编码器的选择仍待核实。
 
-在上文[十种 AMODE 的制样环境](#十种-amode独立低频与物理帧长)编译更新后的 `pairs`，并使用同一版本的 dcadec 命令行工具。以下命令分别运行七路全频分组和独立和差对照。
+在上文[十种 AMODE 的制样环境](#十种-amode独立低频与物理帧长)编译更新后的 `pairs`，并使用同一版本的 dcadec 命令行工具。以下命令分别运行 XXCH 分组和独立和差对照。
 
 ```sh
 make -C "$decoder" dcadec -j1

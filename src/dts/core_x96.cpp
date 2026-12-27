@@ -143,12 +143,14 @@ struct Set {
         }
     }
 
-    void reconstruct(std::span<Plane> pcm, std::span<History> history, unsigned start, unsigned count) const {
+    void reconstruct(std::span<Plane> pcm, std::span<History> history, std::span<const unsigned> speakers,
+                     unsigned start, unsigned count) const {
         for (unsigned i = 0; i < channels.size(); ++i) {
             const auto& ch = channels[i];
+            auto& previous = history[speakers[base + i]];
             auto blocks = std::span(pcm[base + i]).subspan(start, count);
             for (unsigned n = first; n < ch.end; ++n)
-                if (ch.prediction[n]) core::predict_band(blocks, history[i], n, ch.prediction[n]);
+                if (ch.prediction[n]) core::predict_band(blocks, previous, n, ch.prediction[n]);
             if (ch.source.channel) {
                 const auto src = ch.source.channel - 1;
                 for (unsigned n = ch.end; n < ch.source.end; ++n)
@@ -158,7 +160,7 @@ struct Set {
                     }
             }
             // The predictor's input is the reconstructed residual only.
-            std::copy_n(pcm[base + i].begin() + start + count - 4, 4, history[i].begin());
+            std::copy_n(pcm[base + i].begin() + start + count - 4, 4, previous.begin());
         }
     }
 };
@@ -197,16 +199,10 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
 
     output.x96.resize(output.channels.size());
     for (auto& plane : output.x96) plane.resize(output.channels.front().size());
-#ifdef OOA_HAVE_DTS_HRA
     // Table 6-3 partitions the transmitted channels independently of
     // XXCH. Decode JOINX96 in wire order, but retain each speaker's own
     // residual history across changes to either partition.
-    const auto reorder = [&](auto& planes) {
-        if (output.xxch.size() == 2 && output.xxch[0].first > output.xxch[1].first)
-            std::swap(planes[output.xxch[0].first], planes[output.xxch[1].first]);
-    };
-    reorder(history96_);
-#endif
+    const auto speakers = output.plane_indices();
     unsigned first_channel{};
     core::JointSource previous{};
     for (unsigned i = 0; i < sets; ++i) {
@@ -229,22 +225,17 @@ void CoreSubbands::decode_extension(CoreBands& output, Bytes data, bool external
             if (crc) bits.read(16);
         }
         auto pcm = std::span(output.x96).subspan(first_channel, counts[i]);
-        auto history = std::span(history96_).subspan(first_channel, counts[i]);
         unsigned start{};
         for (unsigned n : groups) {
             set.side_info(bits);
             if (crc) bits.read(16);
             set.audio(bits, pcm, start, n * 8, sync_each, noise96_);
-            set.reconstruct(output.x96, history, start, std::min(n * 8, blocks - start));
+            set.reconstruct(output.x96, history96_, speakers, start, std::min(n * 8, blocks - start));
             start += n * 8;
         }
         first_channel += counts[i];
         previous = {first_channel, set.channels.back().end};
     }
-#ifdef OOA_HAVE_DTS_HRA
-    reorder(history96_);
-    reorder(output.x96);
-#endif
     // §6.2.3. Retain the carry from adding the two signed Q23 signals.
     // The 64-band bank applies its own scaling to the combined input.
     for (unsigned ch = 0; ch < output.channels.size(); ++ch)
