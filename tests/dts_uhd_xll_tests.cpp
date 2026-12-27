@@ -93,13 +93,26 @@ void split_planes() {
         }
     }
 
+    // ExSS can store a split 18-bit source in a 20-bit word. The UHD
+    // chunk carrying the same residuals still requires 16 or 24 bits.
+    const Split packed{.precision = 18, .storage = 20};
+    const auto packed_bed = dts::XllBedDecoder{}.decode(split_frame(packed, true));
+    CHECK(packed_bed && packed_bed.channels == 2 && packed_bed.frames == 512);
+    for (unsigned i = 0; i < packed_bed.frames; ++i)
+        for (unsigned ch = 0; ch < packed_bed.channels; ++ch)
+            CHECK(packed_bed.pcm[2 * i + ch] * 0x1p17f == dts_uhd_fixture::split_sample(ch, i, 18));
+    const auto uhd = decode_frame(split_frame(packed));
+    CHECK(!uhd && uhd.error == "unsupported_dts_xll_set" && uhd.signals.empty());
+
     const auto reject_split = [](Split cfg) {
         const auto result = decode_frame(split_frame(cfg));
         CHECK(!result && !result.error.empty() && result.signals.empty());
         const auto bed = dts::XllBedDecoder{}.decode(split_frame(cfg, true));
         CHECK(!bed && bed.pcm.empty());
     };
+    reject_split({.precision = 15});
     reject_split({.precision = 18, .storage = 16});
+    reject_split({.storage = 25});
     reject_split({.fixed = true}); // Fixed split disagrees with channel 1.
     // The actual LSB section is 320 bytes per segment. Keep NAVI, total
     // length and checksums valid while moving only the MSB/LSB boundary.

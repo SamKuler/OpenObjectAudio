@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sample-level checks for DTS-HD presentations that combine multiple active assets."""
 import argparse
+from binascii import crc_hqx
 from itertools import permutations, product
 from math import sqrt
 from pathlib import Path
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 
 import dts_xxch_reference_extensions as extensions
-from cli_tests import matroska_tracks, wav_payload
+from cli_tests import get_bits, matroska_tracks, put_bits, wav_payload
 from dts_express import tonal, wrap
 from dts_express_container import mkv_entry, movie
 from dts_exss_chain import substream
@@ -295,6 +296,35 @@ class MixedAudio(unittest.TestCase):
             damaged[-8] ^= 1  # Damage the last upper-band block, retaining the NAVI.
             matrix = Matrix(0, IDENTITY + ((0, 0),) * (channels - 2))
             self.decode([unit(damaged, matrix)], '--presentation', '0', reject=True)
+
+    def test_xll_matrix_word_precision(self):
+        # Both sets use five-bit allocation fields. Keep the two bands,
+        # filter history and linear codes intact. Only the source scales
+        # and storage words in the protected set headers change.
+        data = bytearray((self.root / 'matrix-192000.xll').read_bytes())
+        start = get_bits(data, 36, 8) + 1
+        for precision, storage in ((16, 19), (20, 21)):
+            end = start + get_bits(data, start * 8, 10) + 1
+            channels = get_bits(data, start * 8 + 10, 4) + 1
+            at = start * 8 + 14 + channels
+            put_bits(data, at, 5, precision - 1)
+            put_bits(data, at + 5, 5, storage - 1)
+            data[end - 2:end] = pack('>H', crc_hqx(data[start:end - 2], 0xffff))
+            start = end
+
+        base = split(hd(self.root / 'ma-192000.dts').samples[0])[1]
+        parts = tuple(asset(b'', kind=17, static=False, extra=x) for x in (base, data))
+        route = Matrix(0, ((61, 0), (0, 0), (0, 61)))
+
+        def unit(ceiling):
+            return mix_au(parts, (None, route), channels=(2, 3), unmapped=(1,),
+                          rates=(192000, 192000), pcm_bits=(24, ceiling))
+
+        # The stereo source still uses 16 bits. The mono source moves
+        # from 24 to 20 effective bits, a factor of 16 in amplitude.
+        expected = [(left, mono * 16) for left, _, mono in self.matrix_samples(2048, pair_bits=16)]
+        self.compare([unit(20)], expected, rate=192000, ticks=2048, relative=0)
+        self.decode([unit(19)], '--presentation', '0', reject=True)
 
     def test_xll_matrix_recovery(self):
         ma = hd(self.root / 'ma-stereo.dts').samples

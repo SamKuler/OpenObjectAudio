@@ -97,16 +97,16 @@ void mixed_precision() {
     const auto base = core_reader.decode(prefix);
     // FFmpeg 9.1 +bitexact, Q23 L and C on the second AU.
     CHECK(base && base.pcm.at(0) * 0x1p23 == 281748 && base.pcm.at(2) * 0x1p23 == 140861);
-    struct Format { unsigned front, extra, low; };
-    constexpr Format formats[]{{24, 16, 0}, {24, 20, 4}, {20, 24, 4}, {16, 24, 8}};
-    const auto storage = [](unsigned bits) { return bits == 16 ? 16u : 24u; };
-    for (const auto [front, extra, low] : formats) {
+    struct Format { unsigned front, extra, low, front_storage, extra_storage; };
+    constexpr Format formats[]{{24, 16, 0, 24, 16}, {24, 20, 4, 24, 24}, {20, 24, 4, 24, 24},
+                               {16, 24, 8, 16, 24}, {18, 20, 2, 19, 21}};
+    for (const auto [front, extra, low, front_storage, extra_storage] : formats) {
         const auto signal = [=](unsigned ch, unsigned i) {
             return sample(ch, i) * (ch == 2 && extra > front ? 1 << (extra - front) : 1);
         };
         Bytes body;
-        append_sets(body, {{2, 0, 6, true, front, {}, true, storage(front)},
-                           {4, 2, 0x039, true, extra, fold, true, storage(extra)}},
+        append_sets(body, {{2, 0, 6, true, front, {}, true, front_storage},
+                           {4, 2, 0x039, true, extra, fold, true, extra_storage}},
                     24, low != 0, {24, low}, signal);
         const auto au = pbr::packet(prefix, xll_frame(body, 2, low != 0), {.channels = 6});
         CoreDecoder reader{CoreDecoder::Output::xll};
