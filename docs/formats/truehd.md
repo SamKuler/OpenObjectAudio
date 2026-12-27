@@ -316,7 +316,7 @@ printf '0 960\n' > ranges.tsv
 ooa truehd seek --target binaural --binaural-sofa ears96.sofa --ranges ranges.tsv objects96.thd slices96.f32le
 ```
 
-96 kHz 的响应只接受 96 kHz 输入。48 kHz 响应接受同速输入，主命令还会自动把 96 kHz 声床降到 48 kHz。两条 `ooa truehd` 命令使用 48 kHz 响应并接收 96 kHz 输入时须加 `--binaural-96k`。外部文件与具名响应互斥。WAVE 的 JSONL 和 `seek` 摘要标记 `binaural_filters=sofa`，并记录文件 SHA-256、滤波器采样率及每条响应的长度。处理延迟按输出帧补偿，实测的声学传播时间保留在响应内。
+96 kHz 的响应只接受 96 kHz 输入。48 kHz 响应接受同速输入，主命令还会自动把 96 kHz 声床降到 48 kHz。两条 `ooa truehd` 命令使用 48 kHz 响应并接收 96 kHz 输入时须加 `--binaural-96k`。外部文件与具名响应互斥。主命令按实际输入采样率检查 `--evolution-clock`，仅 96 kHz 输入可以指定。两个子命令在选择 96 kHz 响应或显式启用 `--binaural-96k` 后接受该选项。后者兼容 48 kHz 输入，此时两种时钟的倍率都是 1。WAVE 的 JSONL 和 `seek` 摘要标记 `binaural_filters=sofa`，并记录文件 SHA-256、滤波器采样率及每条响应的长度。处理延迟按输出帧补偿，实测的声学传播时间保留在响应内。
 
 #### 预排头部轨迹
 

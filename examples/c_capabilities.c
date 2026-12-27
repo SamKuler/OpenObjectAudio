@@ -133,8 +133,16 @@ int main(void) {
         if (supports(&api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_BINAURAL_96K)) fputs(",96000", stdout);
     }
     fputc(']', stdout);
-    printf(",\"truehd_external_filters\":%s", api.abi_minor >= 134 &&
-        supports(&api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_EXTERNAL_FILTERS) ? "true" : "false");
+    const _Bool truehd_external = api.abi_minor >= 134 &&
+        supports(&api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_EXTERNAL_FILTERS);
+    printf(",\"truehd_external_filters\":%s", truehd_external ? "true" : "false");
+#ifdef OOA_CLI_CAPABILITIES
+#ifdef OOA_CLI_MYSOFA
+    printf(",\"cli_truehd_sofa\":%s", truehd_external ? "true" : "false");
+#else
+    fputs(",\"cli_truehd_sofa\":false", stdout);
+#endif
+#endif
     const _Bool reuse_oam = api.abi_minor >= 112 &&
         supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_REUSE);
     printf(",\"mpegh_fd_oam_reuse\":%s", reuse_oam ? "true" : "false");

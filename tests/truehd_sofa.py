@@ -89,6 +89,26 @@ class SofaTest(unittest.TestCase):
                              (rate, 2, meta[-1]['exported_samples']))
             return wave.read(wave.frames), meta
 
+    def check_high_band(self, pcm, bed):
+        self.assertEqual(len(pcm), 8 * len(bed))
+        scale = math.sqrt(12 / 13)
+        signal = [0.] * 14 + [row[0] for row in bed[:-14]]
+        for sample, (left, right) in zip(signal, struct.iter_unpack('<2f', pcm)):
+            self.assertAlmostEqual(left, sample * scale * 1.25, delta=1e-6)
+            self.assertAlmostEqual(right, sample * scale * .75, delta=1e-6)
+
+    def test_stream_input(self):
+        # The stream-tools CLI also ships without the file front end.
+        self.assertTrue(json.loads(self.run_cli('capabilities'))['cli_truehd_sofa'])
+        if netCDF4 is None:
+            self.skipTest('requires netCDF4 to write synthetic SOFA files')
+        dipole(self.bank, 96000)
+        data, bed = high_band96()
+        self.source.write_bytes(data)
+        raw = self.root / 'stereo.f32le'
+        self.run_cli('truehd', 'render', '--target', 'binaural', '--binaural-sofa', self.bank, self.source, raw)
+        self.check_high_band(raw.read_bytes(), bed)
+
     def test_invalid_filter_leaves_output_intact(self):
         self.source.write_bytes(high_band96()[0])
         self.bank.write_bytes(b'invalid')
@@ -106,12 +126,7 @@ class SofaTest(unittest.TestCase):
         dipole(self.bank, 96000)
         pcm, meta = self.render(96000)
         self.assertEqual(meta[1]['delay_samples'], 255)
-        self.assertEqual(len(pcm), 8 * len(bed))
-        scale = math.sqrt(12 / 13)
-        signal = [0.] * 14 + [row[0] for row in bed[:-14]]
-        for sample, (left, right) in zip(signal, struct.iter_unpack('<2f', pcm)):
-            self.assertAlmostEqual(left, sample * scale * 1.25, delta=1e-6)
-            self.assertAlmostEqual(right, sample * scale * .75, delta=1e-6)
+        self.check_high_band(pcm, bed)
 
         original = self.bank.read_bytes()
         self.run_cli('render', self.source, '--target', 'binaural', '--binaural-sofa', self.bank,

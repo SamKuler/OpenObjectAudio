@@ -31,6 +31,10 @@ else()
 endif()
 
 target_sources(ooa_cli PRIVATE src/cli/entry.cpp)
+if(TARGET ooa_mysofa)
+    target_link_libraries(ooa_cli PRIVATE ooa_sofa_hrtf)
+    target_compile_definitions(ooa_cli PRIVATE OOA_CLI_MYSOFA)
+endif()
 target_compile_definitions(ooa_cli PRIVATE OOA_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ooa_cli PRIVATE ooa_truehd_probe_command ooa_truehd_decode_command ooa_truehd_seek_command)
 if(TARGET ooa_truehd_render_command)
@@ -56,6 +60,10 @@ if(BUILD_TESTING AND TARGET ooa_streams_command)
         add_test(NAME ooa.dts_auto_cli COMMAND "${Python3_EXECUTABLE}" -B
             "${PROJECT_SOURCE_DIR}/tests/dts_auto_cli.py" $<TARGET_FILE:ooa_cli>
             $<TARGET_FILE:ooa_dts_host_fixture> ${ooa_auto_args})
+    endif()
+    if(TARGET ooa_mysofa AND NOT OOA_CLI_BOOST_PREFIX)
+        add_test(NAME ooa.truehd_sofa COMMAND "${Python3_EXECUTABLE}" -B
+            "${PROJECT_SOURCE_DIR}/tests/truehd_sofa.py" $<TARGET_FILE:ooa_cli> SofaTest.test_stream_input)
     endif()
     add_test(NAME ooa.command_line COMMAND "${Python3_EXECUTABLE}" -B
         "${PROJECT_SOURCE_DIR}/tests/command_line.py" $<TARGET_FILE:ooa_cli>)

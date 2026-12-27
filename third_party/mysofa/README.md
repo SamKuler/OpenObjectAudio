@@ -13,7 +13,7 @@ cmake --build build/mysofa --config Release
 cmake --install build/mysofa --config Release
 ```
 
-在启用 liboar/libiamf 与 libear 的构建中加入 `-DOOA_MYSOFA_PREFIX=/path/to/mysofa-prefix -DOOA_ZLIB_PREFIX=/path/to/zlib-prefix`。配置时核对 `ooa-mysofa.json` 的来源记录以及静态库、两个头文件和 `share/licenses/libmysofa/LICENSE` 的摘要。读取器供 `ooa_sofa_hrtf`、[TrueHD 文件命令](../../docs/formats/truehd.md#从-sofa-文件渲染)与测试使用。核心库和文件库接受宿主提供的系数，独立于 SOFA 读取器。启用此选项的 CLI 在 `share/OpenObjectAudio/cli-licenses` 安装 libmysofa 和 zlib 的许可及构建记录。
+在启用 liboar/libiamf 与 libear 的构建中加入 `-DOOA_MYSOFA_PREFIX=/path/to/mysofa-prefix -DOOA_ZLIB_PREFIX=/path/to/zlib-prefix`。配置时核对 `ooa-mysofa.json` 的来源记录以及静态库、两个头文件和 `share/licenses/libmysofa/LICENSE` 的摘要。读取器供 `ooa_sofa_hrtf`、[TrueHD 文件命令](../../docs/formats/truehd.md#从-sofa-文件渲染)与测试使用。核心库和文件库接受宿主提供的系数，独立于 SOFA 读取器。启用此选项的 CLI 在 `share/OpenObjectAudio/cli-licenses` 安装 libmysofa 和 zlib 的许可及构建记录。单独安装 `stream-tools` 组件时，对应文件放在 `share/OOAStreams`。只构建流工具的前端通过 `ooa truehd render` 和 `ooa truehd seek` 读取 SOFA。
 
 [SDK 构建](../../docs/SDK_BUILD.md)在 full 配置下可选 `--with-mysofa`。使用 `ooa capabilities` 检查 `cli_truehd_sofa`。为测试用的 Python 解释器安装 netCDF4 与 NumPy 后，`ooa.truehd_sofa` 可用程序生成的左右耳脉冲验证采样率、姿态、电影编辑及区间读取。
 

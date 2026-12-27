@@ -280,6 +280,10 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            # The file reader belongs to the CLI. The shared library only
+            # receives the fitted ACN coefficients.
+            if reported.pop("cli_truehd_sofa", False):
+                self.assertIs(report["truehd_external_filters"], True)
             if abi < (1, 134):
                 self.assertIs(reported.pop("truehd_external_filters", False), False)
                 self.assertIs(report.pop("truehd_external_filters", False), False)
