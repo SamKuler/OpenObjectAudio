@@ -9,6 +9,8 @@
 
 namespace ooa::hdmi {
 
+struct Eac3Programme;
+
 // macOS host adapter. All public calls, including destruction, belong to
 // one control thread. The host negotiates the device and guarantees this
 // adapter is the only writer to the stream, including within its process.
@@ -70,6 +72,10 @@ private:
                                      ooa_transport* queue, std::uint32_t format_id);
     [[nodiscard]] Result begin(std::uint32_t device_id, std::uint32_t stream_id,
                                ooa_transport* queue, std::uint32_t format_id);
+    [[nodiscard]] Result open(std::uint32_t device_id, std::uint32_t stream_id,
+                              ooa_transport* queue, std::uint32_t format_id,
+                              const Eac3Programme* programme, bool resume);
+    struct Route;
     struct Run;
     std::unique_ptr<Run> run_;
     Status last_{};

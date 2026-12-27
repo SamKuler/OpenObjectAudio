@@ -4,7 +4,7 @@
 // below. Any new HAL dependency requires a matching test double to link.
 #include <ooa/coreaudio.hpp>
 #include "../src/platform/hdmi_ac3.hpp"
-#include "fixtures/ffmpeg/mono_frame.hpp"
+#include "fixtures/ffmpeg/dependent_frame.hpp"
 #include "fixtures/hdmi_mat.hpp"
 #include "../examples/coreaudio_ac3.cpp"
 
@@ -546,6 +546,199 @@ void negotiated_output(const ooa_transport_api_v1& api, unsigned type, const std
     }
     api.destroy(handle);
     worker_timeouts(type, units, id, wire);
+}
+
+void eac3_programmes(const ooa_transport_api_v1& api) {
+    using eac3_fixture::five_channel_frame;
+    using eac3_fixture::seven_channel_frame;
+    using ooa::hdmi::Eac3Programme;
+    using ooa::hdmi::fourcc;
+    constexpr UInt32 period = 6144;
+    constexpr Eac3Programme plain{0xf800, false}, paired{0xf800, true};
+    constexpr auto cec3 = fourcc("cec3"), cc = fourcc("cc+3"), cd = fourcc("cd+3");
+    ooa_transport* queue{};
+    CHECK(api.create(OOA_TRANSPORT_AC3, &queue) == OOA_TRANSPORT_OK);
+    CHECK(api.prepare_output(queue, 6) == OOA_TRANSPORT_OK);
+    Bytes wire, received;
+    const auto push = [&](const Bytes& unit) {
+        ooa_transport_result result{};
+        CHECK(api.push(queue, unit.data(), static_cast<UInt32>(unit.size()), &result) == OOA_TRANSPORT_OK);
+        CHECK(result.burst_count == 1 && result.bursts[0].byte_count == 4 * period);
+        const auto& b = result.bursts[0];
+        wire.insert(wire.end(), b.bytes, b.bytes + b.byte_count);
+    };
+    const auto head = [&](std::uint64_t frame) {
+        ooa_transport_period_info info{};
+        CHECK(api.peek_output_info(queue, &info) == OOA_TRANSPORT_OK);
+        CHECK(info.period.first_carrier_frame == frame);
+        return info;
+    };
+    const auto select = [&](AudioFormatID id) {
+        hal.nominal = 192000;
+        hal.io = hal.physical = {hal.nominal, id, 0x4c, 4 * period, period, 4, 2, 16, 0};
+    };
+    const auto cycle = [&](double first, UInt32 frames, UInt32 valid) {
+        AudioTimeStamp wake{}, out{};
+        wake.mFlags = out.mFlags = kAudioTimeStampSampleTimeValid;
+        wake.mSampleTime = first - 128;
+        out.mSampleTime = first;
+        Bytes block(4 * frames, 0xa5);
+        AudioBufferList input{}, output{1, {{2, 4 * frames, block.data()}}};
+        hal.cycle(&wake, &input, &wake, &output, &out);
+        CHECK(output.mBuffers[0].mDataByteSize == block.size());
+        CHECK(std::all_of(block.begin() + 4 * valid, block.end(), [](auto b) { return b == 0xa5; }));
+        received.insert(received.end(), block.begin(), block.begin() + 4 * valid);
+    };
+
+    // Changes 1 and 4 keep the speaker map. Change 3 moves a pair from
+    // rear to height with identical Pc, Pd, channel count and evidence.
+    push(five_channel_frame(true, false));
+    push(five_channel_frame(true, true, 1));
+    push(five_channel_frame(true, true, 2));
+    push(seven_channel_frame(false, true, 3));
+    push(seven_channel_frame(true, true, 4));
+    push(seven_channel_frame(true, false, 5));
+    ooa_transport_result result{};
+    CHECK(api.finish(queue, &result) == OOA_TRANSPORT_OK);
+    struct Programme { Eac3Programme request; UInt32 periods; AudioFormatID id; };
+    constexpr Programme programmes[]{
+        {plain, 1, cec3}, {paired, 2, cc}, {{0xfa00, true}, 1, cd},
+        {{0xf810, true}, 1, cd}, {{0xf810, false}, 1, cec3}
+    };
+    CoreAudioOutput sink;
+    for (unsigned i = 0; i < std::size(programmes); ++i) {
+        const auto [request, count, id] = programmes[i];
+        const auto open = [&](Eac3Programme programme) {
+            return i ? sink.resume_programme(device, stream, queue, id, programme)
+                     : sink.start_programme(device, stream, queue, id, programme);
+        };
+        select(id);
+        const auto previous = received.size() / 4;
+        const auto next = head(previous);
+        CHECK(next.eac3_channel_map == request.channel_map);
+        CHECK(bool(next.flags & OOA_TRANSPORT_EAC3_JOC_AUX) == request.joc_aux);
+        if (!i) CHECK(next.flags == OOA_TRANSPORT_EAC3_TYPE_A);
+        const auto starts = hal.starts;
+        CHECK(open(i ? programmes[i - 1].request : paired).status.state == State::invalid_source);
+        if (i) {
+            CHECK(sink.start_programme(device, stream, queue, id, request).status.state == State::invalid_source);
+            hal.io.mFormatID = id == cec3 ? cd : cec3;
+            CHECK(open(request).status.state == State::unavailable);
+            select(id);
+        }
+        CHECK(hal.starts == starts && !hal.cycle && hal.listeners.empty());
+        const auto started = open(request);
+        CHECK(started.status.state == State::running && !started.status.submitted_frames && !started.clock);
+        CHECK(open(request).status.state == State::busy);
+        head(previous);
+        const auto total = count * period;
+        const double origin = 8192.5 - i * 1024.;
+        const double last = origin + 257 + (i % 2 ? 0.25 : -0.25);
+        cycle(origin, 257, 257);
+        cycle(last, total - 257 + (i % 2 ? 0 : 257), total - 257);
+        const auto end = last + total - 257;
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = std::nextafter(end, 0.);
+        const auto pending = sink.status();
+        CHECK(pending.state == State::running && pending.submitted_frames == total);
+        CHECK(pending.first_output_sample == origin && pending.carrier_rate_hz == 192000);
+        hal.current.mSampleTime = end;
+        CHECK(sink.status().state == State::drained);
+        if (!i) hal.destroy_error = -21;
+        auto stopped = sink.stop_with_clock();
+        CHECK(stopped.status.state == State::drained && stopped.clock && stopped.clock->elapsed_frames == total);
+        if (!i) {
+            CHECK(stopped.status.cleanup_pending && stopped.status.os_status == -21);
+            CHECK(sink.resume_programme(device, stream, queue, cc, paired).status.state == State::busy);
+            hal.destroy_error = noErr;
+            stopped = sink.stop_with_clock();
+            CHECK(stopped.clock && stopped.clock->elapsed_frames == total);
+        }
+        CHECK(!stopped.status.cleanup_pending && !hal.cycle && hal.listeners.empty());
+        CHECK(!sink.stop_with_clock().clock);
+        hal.current = {};
+    }
+    CHECK(received == wire);
+    ooa_transport_period_info eof{};
+    CHECK(api.peek_output_info(queue, &eof) == OOA_TRANSPORT_END);
+
+    // Dual mono has a channel count but no unambiguous programme map.
+    CHECK(api.reset(queue) == OOA_TRANSPORT_OK);
+    const std::array<std::optional<std::uint8_t>, 5> blocks{};
+    push(eac3_fixture::channel_frame(0, false, 0, false, {}, {}, {.later_dynrng = blocks, .dither_only = true}));
+    CHECK(!head(0).eac3_channel_map);
+    CHECK(sink.start_programme(device, stream, queue, cec3, {}).status.state == State::invalid_source);
+
+    // A refilled queue can be resumed only when the old clock has covered
+    // the entire period. The producer can publish before or after stop.
+    enum Case { switch_at_stop, refill_during_stop, refill_after_stop, early, prefetched, interrupted, moved };
+    for (auto event : {switch_at_stop, refill_during_stop, refill_after_stop, early, prefetched, interrupted, moved}) {
+        CHECK(api.reset(queue) == OOA_TRANSPORT_OK);
+        received.clear();
+        wire.clear();
+        select(cec3);
+        push(five_channel_frame(true, false));
+        CHECK(sink.start_programme(device, stream, queue, cec3, plain).status.state == State::running);
+        constexpr double origin = 1024.25;
+        const auto submitted = event == prefetched ? period - 257 : period;
+        cycle(origin, submitted, submitted);
+        if (event != prefetched && event != switch_at_stop) {
+            cycle(origin + period, 256, 0);
+            CHECK(sink.status().state == State::underrun);
+        }
+        const auto refill = [&] {
+            push(five_channel_frame(true, true, 7));
+            CHECK(api.finish(queue, &result) == OOA_TRANSPORT_OK);
+        };
+        if (event == refill_during_stop || event == switch_at_stop) hal.on_clock = refill;
+        else if (event != refill_after_stop) refill();
+        if (event == interrupted) {
+            cycle(origin + period + 256, 256, 0);
+            running_changed(0);
+        }
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = event == early ? std::nextafter(origin + period, 0.) : origin + period;
+        const auto [status, clock] = sink.stop_with_clock();
+        hal.on_clock = {};
+        hal.current = {};
+        CHECK(status.state == (event == prefetched ? State::stopped :
+                               event == switch_at_stop ? State::drained : State::underrun));
+        CHECK(clock && clock->elapsed_frames == (event == early ? period - 1 : submitted));
+        if (event == refill_after_stop) refill();
+        head(period);
+        if (event == moved) {
+            std::uint8_t word_pair[4];
+            ooa_transport_delivery d{};
+            CHECK(api.read_output(queue, word_pair, 4, &d) == OOA_TRANSPORT_OK);
+        }
+        select(cc);
+        if (event == refill_after_stop) {
+            // The same absolute head on another queue is insufficient.
+            ooa_transport* other{};
+            CHECK(api.create(OOA_TRANSPORT_AC3, &other) == OOA_TRANSPORT_OK);
+            CHECK(api.prepare_output(other, 2) == OOA_TRANSPORT_OK);
+            const auto unit = five_channel_frame(true, true, 7);
+            for (unsigned i = 0; i < 2; ++i)
+                CHECK(api.push(other, unit.data(), static_cast<UInt32>(unit.size()), &result) == OOA_TRANSPORT_OK);
+            Bytes skip(period * 4);
+            ooa_transport_delivery d{};
+            CHECK(api.read_output(other, skip.data(), 4 * period, &d) == OOA_TRANSPORT_OK && d.carrier_frames == period);
+            CHECK(sink.resume_programme(device, stream, other, cc, paired).status.state == State::invalid_source);
+            api.destroy(other);
+        }
+        const auto resumed = sink.resume_programme(device, stream, queue, cc, paired);
+        if (event != switch_at_stop && event != refill_during_stop && event != refill_after_stop) {
+            CHECK(resumed.status.state == State::invalid_source && !hal.cycle && hal.listeners.empty());
+            head(period + (event == moved));
+            continue;
+        }
+        CHECK(resumed.status.state == State::running);
+        cycle(512, period, period);
+        cycle(512 + period + 0.25, 256, 0);
+        cycle(512 + period + 256, 256, 0);
+        CHECK(sink.stop().state == State::drained && received == wire);
+    }
+    api.destroy(queue);
 }
 
 void stop_during_validation(const ooa_transport_api_v1& api, ooa_transport* queue) {
@@ -1252,4 +1445,5 @@ int main() {
     for (const auto id : {mtct, mtc_plus})
         negotiated_output(api, OOA_TRANSPORT_TRUEHD_MAT, hdmi_fixture::mat_units(),
                           {768000, id, 0x4c, 61440, 15360, 4, 2, 16, 0}, id == mtct ? mtc_plus : mtct);
+    eac3_programmes(api);
 }

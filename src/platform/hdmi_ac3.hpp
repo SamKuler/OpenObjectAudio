@@ -4,7 +4,7 @@
 #include "hdmi_formats.hpp"
 #include "transport_period.hpp"
 
-#include <ooa/coreaudio_ac3.hpp>
+#include <ooa/coreaudio.hpp>
 
 #include <array>
 #include <atomic>
@@ -16,6 +16,12 @@
 #include <vector>
 
 namespace ooa::hdmi {
+
+// A stopped run retains a position, never a queue to read during cleanup.
+struct ProgrammeBoundary {
+    std::uintptr_t source;
+    std::uint64_t frame;
+};
 
 // One run, one consumer. The queue supplies complete carrier frames. The
 // callback can stop after any two-word frame, even inside a MAT carrier frame.
@@ -29,12 +35,17 @@ class CoreAudioDelivery {
 #if __has_cpp_attribute(clang::nonblocking)
     using Read = decltype(ooa_transport_api_v1::read_output) [[clang::nonblocking]];
     using Peek = decltype(ooa_transport_api_v1::peek_output) [[clang::nonblocking]];
+    using PeekInfo = decltype(ooa_transport_api_v1::peek_output_info) [[clang::nonblocking]];
 #else
     using Read = decltype(ooa_transport_api_v1::read_output);
     using Peek = decltype(ooa_transport_api_v1::peek_output);
+    using PeekInfo = decltype(ooa_transport_api_v1::peek_output_info);
 #endif
     Read read_{};
     Peek peek_{};
+    PeekInfo peek_info_{};
+    Eac3Programme programme_{};
+    std::uint64_t queue_origin_{};
     PacketView packet_{};
     std::uint32_t format_id_{}, hal_frames_per_queue_frame_{}, cursor_{}, filled_{};
     std::atomic<bool> at_end_{};
@@ -73,9 +84,34 @@ class CoreAudioDelivery {
         return n + (origin(now, n + 1) >= start);
     }
 
-    bool queue_ended() const noexcept {
+    static bool matches(Eac3Programme programme, const ooa_transport_period_info& head) noexcept {
+        return head.eac3_channel_map == programme.channel_map &&
+               bool(head.flags & OOA_TRANSPORT_EAC3_JOC_AUX) == programme.joc_aux;
+    }
+
+    ooa_transport_status next_period() const noexcept {
+        ooa_transport_period_info head{};
+        const auto status = peek_info_(queue_, &head);
+        if (status != OOA_TRANSPORT_OK) return status;
+        return matches(programme_, head) ? OOA_TRANSPORT_OK : OOA_TRANSPORT_END;
+    }
+
+    bool programme_ended() const noexcept {
+        if (cursor_ != filled_) return false;
+        if (peek_info_) return next_period() == OOA_TRANSPORT_END;
         ooa_transport_period next{};
-        return cursor_ == filled_ && peek_(queue_, &next) == OOA_TRANSPORT_END;
+        return peek_(queue_, &next) == OOA_TRANSPORT_END;
+    }
+
+    ooa_transport_status refill(std::uint64_t frame, ooa_transport_delivery& block) noexcept {
+        // E-AC-3 has four complete prefetches per atomically published
+        // period. Never read on NEED_INPUT: the producer could publish a
+        // different programme between the peek and the read.
+        if (peek_info_ && frame % packet_.frames == 0) {
+            const auto status = next_period();
+            if (status != OOA_TRANSPORT_OK) return status;
+        }
+        return read_(queue_, buffer_.data(), buffer_.size(), &block);
     }
 
     std::optional<Origin> phase_at(double Times::*field, std::uint64_t entries,
@@ -153,7 +189,8 @@ protected:
         while (!at_end && copied < bytes) {
             if (cursor_ == filled_) {
                 ooa_transport_delivery block{};
-                const auto status = read_(queue_, buffer_.data(), buffer_.size(), &block);
+                const auto frame = start + copied / stride;
+                const auto status = refill(frame, block);
                 if (status == OOA_TRANSPORT_END) {
                     at_end = true;
                     break;
@@ -164,7 +201,7 @@ protected:
                 }
                 // Queue and HAL count the same words in groups of 8 and 2
                 // for MAT. The two clocks advance together for AC-3/E-AC-3.
-                if (block.first_carrier_frame * hal_frames_per_queue_frame_ != start + copied / stride) {
+                if (block.first_carrier_frame * hal_frames_per_queue_frame_ != queue_origin_ + frame) {
                     result = State::discontinuity;
                     break;
                 }
@@ -193,7 +230,7 @@ protected:
             submitted_.store(count);
         }
         // An exact fill can finish the last period without another read.
-        if (copied == bytes) at_end = queue_ended();
+        if (copied == bytes) at_end = programme_ended();
         if (at_end) {
             // No more writes to last_origin_ or submitted_ after publication.
             at_end_.store(true, std::memory_order_release);
@@ -205,11 +242,21 @@ protected:
 public:
     // Check the requested packet against the same descriptor table as the
     // offline probe. The IOProc is the first caller to consume any bytes.
-    bool prime(ooa_transport* queue, std::uint32_t format_id = fourcc("cac3")) {
+    bool prime(ooa_transport* queue, std::uint32_t format_id = fourcc("cac3"),
+               const Eac3Programme* programme = nullptr, const ProgrammeBoundary* resume = nullptr) {
         ooa_transport_api_v1 api{};
-        ooa_transport_period first{};
-        if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
-            api.peek_output(queue, &first) != OOA_TRANSPORT_OK || first.first_carrier_frame) return false;
+        ooa_transport_period_info head{};
+        auto& first = head.period;
+        if (resume && resume->source != reinterpret_cast<std::uintptr_t>(queue)) return false;
+        if (ooa_transport_get_api(1, programme ? 9 : 5, sizeof(api), &api) != OOA_TRANSPORT_OK) return false;
+        if (programme) {
+            if (!programme->channel_map || api.peek_output_info(queue, &head) != OOA_TRANSPORT_OK ||
+                !matches(*programme, head)) return false;
+            programme_ = *programme;
+            peek_info_ = static_cast<PeekInfo>(api.peek_output_info);
+        } else if (api.peek_output(queue, &first) != OOA_TRANSPORT_OK) return false;
+        if (first.first_carrier_frame != (resume ? resume->frame : 0)) return false;
+        queue_origin_ = first.first_carrier_frame;
         const auto stream = iec::identify(first);
         const auto packet = packet_view(stream);
         if (!stream.periods || !packet) return false;
@@ -289,8 +336,17 @@ public:
         }
         // The producer can finish after an exact fill. This first stop now
         // owns the consumer. Cleanup retries may outlive the borrowed queue.
-        if (cancelled && clock_.elapsed_frames == count && queue_ended()) state_.store(State::drained);
+        if (cancelled && clock_.elapsed_frames == count && programme_ended()) state_.store(State::drained);
         return clock_;
+    }
+
+    // Only after the consumer is quiescent. A prefetched or scheduled
+    // suffix cannot authorize skipping forward to the current queue head.
+    std::optional<ProgrammeBoundary> boundary() const noexcept {
+        const auto count = submitted_.load();
+        if (!peek_info_ || clock_lost_.test() || clock_.elapsed_frames != count || count % packet_.frames)
+            return {};
+        return ProgrammeBoundary{reinterpret_cast<std::uintptr_t>(queue_), queue_origin_ + count};
     }
 };
 

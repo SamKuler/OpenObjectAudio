@@ -5,6 +5,12 @@
 
 namespace ooa::hdmi {
 
+// Evidence from transport ABI 1.9. The format ID is negotiated separately.
+struct Eac3Programme {
+    std::uint16_t channel_map{}; // Nonzero effective E-AC-3 map, TS 102 366 Table E.1.4.
+    bool joc_aux{};              // Require presence (true) or absence (false) of JOC_AUX.
+};
+
 // macOS HDMI/DisplayPort. The host owns exclusive access and negotiates
 // both sides of the stream. Keep all public calls on one control thread.
 class CoreAudioOutput {
@@ -27,6 +33,21 @@ public:
     [[nodiscard]] Result start_with_clock(std::uint32_t device_id, std::uint32_t stream_id,
                                           ooa_transport* queue, std::uint32_t format_id) {
         return output_.begin(device_id, stream_id, queue, format_id);
+    }
+    // E-AC-3 only. Drain the current programme when either field changes,
+    // leaving the first period of the next programme in the queue.
+    [[nodiscard]] Result start_programme(std::uint32_t device_id, std::uint32_t stream_id,
+                                         ooa_transport* queue, std::uint32_t format_id,
+                                         Eac3Programme programme) {
+        return output_.open(device_id, stream_id, queue, format_id, &programme, false);
+    }
+    // After stop_with_clock confirms all submitted periods, revalidate the
+    // same queue head and the newly negotiated route. Keep the queue alive
+    // and its cursor unchanged between stop and resume.
+    [[nodiscard]] Result resume_programme(std::uint32_t device_id, std::uint32_t stream_id,
+                                          ooa_transport* queue, std::uint32_t format_id,
+                                          Eac3Programme programme) {
+        return output_.open(device_id, stream_id, queue, format_id, &programme, true);
     }
     // Poll on the control thread. A running-state notification triggers a HAL query.
     [[nodiscard]] Status status() const noexcept { return output_.status(); }

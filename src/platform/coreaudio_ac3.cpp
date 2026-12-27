@@ -33,7 +33,7 @@ StreamFormat current(const AudioStreamBasicDescription& f) {
 
 } // namespace
 
-struct CoreAudioAc3::Run {
+struct CoreAudioAc3::Route {
     struct Delivery : CoreAudioDelivery {
         std::atomic_flag service_restarted{};
         std::atomic<bool> running_changed{};
@@ -52,7 +52,7 @@ struct CoreAudioAc3::Run {
 
     AudioDeviceID device;
     AudioStreamID stream;
-    std::shared_ptr<Delivery> output = std::make_shared<Delivery>();
+    std::shared_ptr<Delivery> output;
     AudioDeviceIOProcID proc{};
     AudioObjectPropertyListenerBlock listener{}, restart_listener{}, running_listener{};
     bool watching_service{}, started{};
@@ -72,8 +72,9 @@ struct CoreAudioAc3::Run {
     };
     std::size_t registered{};
 
-    Run(AudioDeviceID device_id, AudioStreamID stream_id) : device(device_id), stream(stream_id) {}
-    ~Run() {
+    Route(AudioDeviceID device_id, AudioStreamID stream_id, std::shared_ptr<Delivery> delivery)
+        : device(device_id), stream(stream_id), output(std::move(delivery)) {}
+    ~Route() {
         if (listener) Block_release(listener);
         if (restart_listener) Block_release(restart_listener);
         if (running_listener) Block_release(running_listener);
@@ -195,11 +196,15 @@ struct CoreAudioAc3::Run {
         return started;
     }
 
-    Result close() noexcept {
+    Result close(std::optional<ProgrammeBoundary>& boundary) noexcept {
         // Suppress new IOProcs while the last clock query is in progress.
         // Keep the listeners live to catch route changes during this call.
-        if (output->close_callbacks() && started) sample_device(true);
+        const bool first_close = output->close_callbacks();
+        if (first_close && started) sample_device(true);
         const auto clock = output->stop(device_sample);
+        // Failed negotiation leaves the previous boundary available to
+        // retry. Once delivery starts, only the new clock can authorize it.
+        if (first_close && clock) boundary = output->boundary();
         // A restart notice may arrive after registrations on the new service.
         // Attempt each removal even when a reset has been reported.
         std::optional<bool> device_gone, stream_gone;
@@ -251,6 +256,11 @@ struct CoreAudioAc3::Run {
     }
 };
 
+struct CoreAudioAc3::Run {
+    std::optional<Route> route;
+    std::optional<ProgrammeBoundary> boundary;
+};
+
 CoreAudioAc3::CoreAudioAc3() = default;
 CoreAudioAc3::~CoreAudioAc3() { (void)stop(); }
 
@@ -271,28 +281,37 @@ CoreAudioAc3::Result CoreAudioAc3::start_with_clock(std::uint32_t device_id, std
 
 CoreAudioAc3::Result CoreAudioAc3::begin(std::uint32_t device_id, std::uint32_t stream_id,
                                         ooa_transport* queue, std::uint32_t format_id) {
-    if (run_) {
+    return open(device_id, stream_id, queue, format_id, nullptr, false);
+}
+
+CoreAudioAc3::Result CoreAudioAc3::open(std::uint32_t device_id, std::uint32_t stream_id,
+                                       ooa_transport* queue, std::uint32_t format_id,
+                                       const Eac3Programme* programme, bool resume) {
+    if (run_ && run_->route) {
         auto result = status();
         result.state = State::busy;
         return {result, std::nullopt};
     }
-    auto prepared = std::make_unique<Run>(device_id, stream_id);
-    const bool primed = prepared->output->prime(queue, format_id);
-    run_ = std::move(prepared);
+    if (!run_) run_ = std::make_unique<Run>();
+    auto prepared = std::make_shared<Route::Delivery>();
+    const bool primed = (!resume || run_->boundary) &&
+        prepared->prime(queue, format_id, programme, resume ? &*run_->boundary : nullptr);
+    if (primed && !resume) run_->boundary.reset();
+    auto& route = run_->route.emplace(device_id, stream_id, std::move(prepared));
     if (!primed) {
-        run_->output->interrupt(State::invalid_source);
-    } else if (run_->begin()) {
-        const auto initial = run_->poll();
+        route.output->interrupt(State::invalid_source);
+    } else if (route.begin()) {
+        const auto initial = route.poll();
         if (initial.state == State::running) return {initial, std::nullopt};
     } else {
         // The service callback sets its flag before publishing the terminal state.
-        run_->output->interrupt(run_->output->service_restarted.test() ? State::interrupted : State::unavailable);
+        route.output->interrupt(route.output->service_restarted.test() ? State::interrupted : State::unavailable);
     }
     return stop_with_clock();
 }
 
 CoreAudioAc3::Status CoreAudioAc3::status() const noexcept {
-    return run_ && !last_.cleanup_pending ? run_->poll() : last_;
+    return run_ && run_->route && !last_.cleanup_pending ? run_->route->poll() : last_;
 }
 
 CoreAudioAc3::Status CoreAudioAc3::stop() noexcept {
@@ -300,10 +319,10 @@ CoreAudioAc3::Status CoreAudioAc3::stop() noexcept {
 }
 
 CoreAudioAc3::Result CoreAudioAc3::stop_with_clock() noexcept {
-    if (!run_) return {last_, std::nullopt};
-    const auto result = run_->close();
+    if (!run_ || !run_->route) return {last_, std::nullopt};
+    const auto result = run_->route->close(run_->boundary);
     last_ = result.status;
-    if (!last_.cleanup_pending) run_.reset();
+    if (!last_.cleanup_pending) run_->route.reset();
     return result;
 }
 
