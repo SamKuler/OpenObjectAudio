@@ -67,6 +67,12 @@ struct VirtualHull {
     struct alignas(std::bit_ceil(sizeof(Diagonals))) Sector {
         Diagonals edges{};
         unsigned count{};
+#ifdef OOA_PSR_QUAD
+        // On the seven-speaker ring a single ray can project onto two
+        // successive diagonals at once. The sector stride has room for
+        // these normals alongside the original, ordered gain changes.
+        std::array<Ray<Pair>, N == equator7.size() ? diagonal_count / 2 : 0> normals{};
+#endif
     };
     std::array<std::array<bool, N>, N> active{};
     std::array<Sector, N> sectors{};
@@ -161,6 +167,15 @@ struct VirtualHull {
                 diagonals[d++] = edge;
             }
         }
+#ifdef OOA_PSR_QUAD
+        for (auto& sector : sectors) {
+            for (unsigned k = 0; k < sector.normals.size(); ++k) {
+                const auto a = sector.edges[2 * k].normal;
+                const auto b = sector.edges[2 * k + 1].normal;
+                sector.normals[k] = {{a.x, b.x}, {a.y, b.y}, {a.z, b.z}};
+            }
+        }
+#endif
 #ifdef OOA_PSR_PAIRED
         // On the horizontal plane each outer ray contributes only to
         // the endpoints of its arc. Keep the actual amplitudes in folds.
@@ -266,7 +281,8 @@ struct VirtualHull {
         // The triangles rooted on the rear edge give each front or side
         // speaker the same base row as its mirror. Pair front with side
         // so both projections share a vector result. The rear rows differ.
-        if constexpr (std::is_same_v<T, double> && N == equator7.size()) {
+        constexpr bool paired = std::is_same_v<T, double> && N == equator7.size();
+        if constexpr (paired) {
             const auto left_pair = dot(p, pack(base[0], base[3]));
             const auto right_pair = dot(p, pack(base[1], base[4]));
             const auto rear_pair = dot(p, pack(base[5], base[6]));
@@ -275,14 +291,25 @@ struct VirtualHull {
         } else
 #endif
             for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
-        const auto apply = [&](const auto& edge) {
-            const T distance = positive(dot(edge.normal, p));
+        const auto update = [&](const Diagonal& edge, T distance) {
             for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
         };
+        const auto apply = [&](const Diagonal& edge) { update(edge, positive(dot(edge.normal, p))); };
 #ifdef OOA_PSR_PAIRED
         constexpr bool strict = std::is_same_v<std::remove_cvref_t<decltype(selection)>, Sector>;
 #else
         constexpr bool strict = false;
+#endif
+#ifdef OOA_PSR_QUAD
+        if constexpr (strict && paired) {
+            // Keep the original addition order. An odd sector ends with
+            // a zero-initialized second edge in its last pair.
+            for (unsigned k = 0; k < selection.count; k += 2) {
+                const auto distances = positive(dot(p, selection.normals[k / 2]));
+                update(selection.edges[k], distances[0]);
+                update(selection.edges[k + 1], distances[1]);
+            }
+        } else
 #endif
         if constexpr (strict) {
             for (unsigned k = 0; k < selection.count; ++k) apply(selection.edges[k]);
