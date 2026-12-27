@@ -20,7 +20,7 @@ from dts_standalone_xll_cli import standalone
 from fixtures.dts_embedded import (RATE_FIELDS, alignment_parts, asset, bits, core_parts, joined_core, low_rate_core,
                                    multiplex, omit_static, split)
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
-                              matrix_programme, mix_au, stereo_mix, xll_parts)
+                              matrix_programme, mix_au, stereo_mix, with_timecode, xll_parts)
 from fixtures.mix_resample import resample
 
 
@@ -49,7 +49,9 @@ def ramp(a, b, i):
 def lbr(unit):
     # Table 7-7 coding mode 2. Each input has a 36-byte outer header.
     payload = unit[36:]
-    return bits((2, 0), (2, 2), (14, len(payload) - 1), (1, 1), (2, 0)), payload
+    sync = payload.startswith(bytes.fromhex('0a801921'))
+    nav = bits((2, 0), (2, 2), (14, len(payload) - 1), (1, int(sync)))
+    return nav + ('00' if sync else ''), payload
 
 
 def direct_mix(cores, external=False, descriptor=False):
@@ -1375,6 +1377,84 @@ class MixedAudio(unittest.TestCase):
                     for i, (u, v) in enumerate(zip(frames(a, 6), frames(b)))]
         self.check_drc(self.compare([long_au] * 3, expected, ticks=4096), 2, rev2=2)
 
+    def test_express_reentry(self):
+        if not (self.root / 'express.dts').exists():
+            self.skipTest('requires native LBR tables')
+        # ID 2 receives its only initialization at AU 0. AU 4 starts
+        # directly with an LBR chunk and needs the pending tonal envelopes.
+        bed = wrap(tonal(2), groups=2)
+        extra = [wrap(tonal(2, leaders=[i % 2]), groups=2, init=2 if i == 0 else i % 2)
+                 for i in range(6)]
+        masks = (7, 7, 3, 3, 7, 7)
+        swap = Matrix(0, IDENTITY[::-1])
+
+        def units(bad=None):
+            result = []
+            for i, (packet, mask) in enumerate(zip(extra, masks)):
+                if bad == 'checksum' and i == 2:
+                    packet = bytearray(packet)
+                    packet[250] ^= 1
+                controls = (None, Direct(0, secondary=False), Direct(0) if i < 2 else swap if i == 4 else None)
+                if bad == 'controls' and i == 4:
+                    controls = (*controls[:2], None)
+                order = (0, 1) if bad == 'missing' and i == 2 else (i % 3, (i + 2) % 3, (i + 1) % 3)
+                unit = mix_au((lbr(bed), lbr(bed), lbr(packet)), controls, order=order, ticks=4096, masks=(mask,))
+                if bad == 'clock':
+                    unit = with_timecode(unit, (i + int(i >= 3)) * 4096)
+                result.append(unit)
+            return result
+
+        bed_pcm = frames(self.decode([bed] * 6, mode='express')[1])
+        signal = frames(self.decode(extra, mode='express')[1])
+        cut = 2 * 4096
+        expected = signal[:cut] + bed_pcm[cut:2 * cut] + tuple(row[::-1] for row in signal[2 * cut:])
+        self.compare(units(), expected, mask=7, ticks=4096, relative=0)
+        self.compare(units(), expected[2 * cut:], mask=7, ticks=4096, relative=0, preroll=4)
+        for bad in ('checksum', 'controls', 'missing', 'clock'):
+            with self.subTest(bad=bad):
+                inputs = units(bad)
+                self.compare(inputs[:4], expected[:2 * cut], mask=7, ticks=4096, relative=0)
+                self.decode(inputs, '--presentation', '0', reject=True)
+
+    def test_express_first_declaration(self):
+        if not (self.root / 'express.dts').exists():
+            self.skipTest('requires native LBR tables')
+        bed = wrap(tonal(2), groups=2)
+        stem = [wrap(tonal(2, leaders=[n % 2]), groups=2, init=init)
+                for n, init in enumerate((2, 0, 1, 0))]
+
+        def packet(extra=None, selected=False):
+            voices = [lbr(bed), lbr(bed)]
+            if extra is not None:
+                voices.append(lbr(extra))
+            return mix_au(voices, (None, Direct(0, secondary=False), Direct(0)),
+                          ticks=4096, masks=(7 if selected else 3,))
+
+        start = [packet()] * 2
+        main = frames(self.decode([bed] * 6, mode='express')[1])
+        other = frames(self.decode(stem, mode='express')[1])
+        # A new ID first appears at AU 2. Its decoder starts there even
+        # when the programme makes its first contribution audible later.
+        for delay in (0, 1):
+            units = start + [packet(u, i >= delay) for i, u in enumerate(stem)]
+            wanted = main[:(2 + delay) * 4096] + other[delay * 4096:]
+            self.compare(units, wanted, mask=7, ticks=4096, relative=0)
+            # The clock jumps as the ID is introduced. The new track
+            # has no earlier samples to lose on either entry path.
+            jumped = [with_timecode(u, 4096 * (i + int(i >= 2))) for i, u in enumerate(units)]
+            self.compare(jumped, other[delay * 4096:], mask=7, ticks=4096, relative=0, preroll=2 + delay)
+
+        # A continuation or sync word alone cannot initialize a new ID.
+        for partial in stem[1:3]:
+            self.decode(start + [packet(partial, True)], '--presentation', '0', reject=True)
+            self.decode(start + [packet(partial), packet(stem[0], True)], '--presentation', '0', reject=True)
+        damaged = bytearray(stem[1])
+        damaged[256] ^= 1
+        for gap in (packet(), packet(damaged)):
+            prefix = start + [packet(stem[0], True), gap]
+            self.decode(prefix, '--presentation', '0')
+            self.decode(prefix + [packet(stem[0], True)], '--presentation', '0', reject=True)
+
     def test_segment_core_join_and_stage_order(self):
         # ID 2 first appears in AU 1. Its predictor, gain and send history
         # must follow it from the second to the first supplementary stage.
@@ -1424,6 +1504,23 @@ class MixedAudio(unittest.TestCase):
             with self.subTest(unmapped=unmapped):
                 self.compare(units, expected, mask=7, relative=0)
                 self.compare(units, expected[12 * 512:], mask=7, preroll=12, relative=0)
+
+    def test_new_core_clock_origin(self):
+        a, b, c = self.cores
+        control = Direct(0, secondary=False)
+        start = with_timecode(mix_au((a, b), (None, control), masks=(3,)), 0)
+
+        def sequence(first):
+            return [start] + [with_timecode(mix_au((a, b, stem), (None, control, Direct(0)),
+                                                   masks=(mask,)), stamp)
+                              for stem, mask, stamp in ((first, 3, 1024), (b, 7, 1536))]
+
+        # The initial jump precedes the new Core. HFLAG still determines
+        # whether it can begin with empty prediction history.
+        self.compare(sequence(c), self.source((c, b))[512:], mask=7, preroll=2, relative=0)
+        pred = bytearray(c)
+        pred[10] |= 1
+        self.decode(sequence(pred), '--presentation', '0', reject=True)
 
     def test_core_discontinuity(self):
         a, b, c = self.cores
