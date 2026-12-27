@@ -167,7 +167,7 @@ struct ooa_transport_receiver {
     std::vector<std::uint8_t> wire;
     std::size_t head{}, checked{};
     std::uint64_t offset{}, last_end{}, origin{}, segment{}, pause_frames{};
-    unsigned gap_hint{};
+    unsigned gap_hint{}, stopped_channels{};
     std::string_view last_au_error{};
 
     ooa::iec::Bytes candidate() const noexcept { return ooa::iec::Bytes(wire).subspan(head); }
@@ -237,6 +237,7 @@ struct ooa_transport_receiver {
         checked = 0;
         pause_frames = 0;
         gap_hint = 0;
+        stopped_channels = 0;
         header = {};
     }
 
@@ -246,7 +247,11 @@ struct ooa_transport_receiver {
             // the completion condition of the last delivered physical AU.
             last_au_error = reader.finish();
             sync->segment_index = segment;
-            sync->discarded_bytes = offset - last_end - pause_frames * 2 * reader.channels;
+            // A STOP train belongs to the old carrier, which can have a
+            // different lane count from the newly acquired sequence.
+            const auto lanes = stopped_channels ? stopped_channels : reader.channels;
+            sync->discarded_bytes = offset - last_end - pause_frames * 2 * lanes;
+            stopped_channels = 0;
         }
         out.bytes = reader.payload().data();
         out.byte_count = static_cast<std::uint32_t>(reader.payload().size());
@@ -284,8 +289,8 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
         return OOA_TRANSPORT_REJECTED;
     };
     for (;;) {
-        const bool acquiring = sync && !reader.carrier_rate;
-        if (acquiring && !checked && !header.period_bytes) seek_pa(input);
+        bool acquiring = sync && !reader.carrier_rate;
+        if (acquiring && !pause_frames && !checked && !header.period_bytes) seek_pa(input);
         if ((draining || boundary) && candidate().empty()) {
             if (boundary) return OOA_TRANSPORT_NEED_INPUT;
             if (sync) sync->segment_index = segment;
@@ -301,15 +306,24 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             state = State::finished;
             return OOA_TRANSPORT_END;
         }
+        // A stamped capture identifies the width even for synchronizing
+        // pauses ahead of the first audio burst (IEC 61937-1 §7.2).
+        const auto lanes = capture.rate ? capture.stride / 2 : reader.channels;
         if (!header.period_bytes && fill(input, 8)) {
-            const auto lanes = reader.pending() ? 0u : reader.channels;
-            auto failure = header.parse(candidate().subspan(checked, 8), lanes);
+            auto failure = header.parse(candidate().subspan(checked, 8), reader.pending() ? 0u : lanes);
             if (failure.empty() && checked && !reader.pending() && !header.pause)
                 failure = "misaligned audio after DTS pause";
             if (!failure.empty()) {
                 if (!sync) return reject(failure, offset + checked);
                 restart();
                 continue;
+            }
+            if (!header.pause && stopped_channels && reader.carrier_rate) {
+                // Keep the old reader through trailing pauses for finish().
+                // The strict API cannot signal a new decoder segment.
+                if (!sync) return reject("DTS audio after STOP", offset);
+                reader = ooa::iec::DtsIvReader(ooa::iec::DtsIvReader::Mode::receive);
+                acquiring = true;
             }
         }
         const bool complete = header.period_bytes && fill(input, header.period_bytes);
@@ -334,9 +348,10 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
                 continue;
             }
             if (!pause_frames && !checked) gap_hint = ooa::iec::word(period, 8);
+            if (header.stop) stopped_channels = lanes;
             // Keep the origin aligned for resynchronisation. While no AU
             // is pending, checked is the pause prefix in this carrier frame.
-            const auto stride = 2u * reader.channels;
+            const auto stride = 2u * lanes;
             checked += *length;
             pause_frames += checked / stride;
             advance(checked - checked % stride);

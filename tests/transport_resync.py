@@ -27,8 +27,8 @@ from transport_unpack import uneven
 LARGE_AU = bytes.fromhex('40411bf2 2e18033f5780 448d 010008') + bytes(65504)
 
 
-def pause(hint, lanes=2):
-    return pack('<5H', 0xf872, 0x4e1f, 3, 32, hint).ljust(6 * lanes, b'\0')
+def pause(hint, lanes=2, *, stop=False):
+    return pack('<5H', 0xf872, 0x4e1f, 0x103 if stop else 3, 32, hint).ljust(6 * lanes, b'\0')
 
 
 def change_xll_duration(lead, tail, start):
@@ -346,6 +346,34 @@ class Resync(unittest.TestCase):
         self.check(a + gap + a + gap, unit(sync, 'raw'), unit(sync, 'raw', 1, len(gap)),
                    tail=dict(type='trailing_discard', discarded_bytes=len(gap)))
 
+    def test_stop_and_restart(self):
+        sync, prediction = pair()
+        a, b = (uneven(au, False) for au in (sync, prediction))
+        stop = pause(0, stop=True)
+        gap = pause(81) + stop
+        # Strict input is one stream. STOP cleanly closes the last AU.
+        data, (_, tail) = self.receive(a + gap, strict=True)
+        self.assertEqual(data, sync)
+        self.assertEqual(tail, dict(type='trailing_pause', pause_carrier_frames=6, first_gap_samples=81))
+        self.receive(a + gap + a, strict=True, reject=True)
+        self.receive(a[:4096] + stop + a[4096:], strict=True, reject=True)
+        self.receive(a + stop[:-1], strict=True, reject=True)
+        self.receive(a + stop[:5] + b'\x02' + stop[6:], strict=True, reject=True)
+        # An orphan after STOP has no prediction history. It and the
+        # undelivered pause train count towards the next discarded prefix.
+        self.check(a + gap + b + a, unit(sync, 'raw'), unit(sync, 'raw', 1, len(gap + b)))
+
+        # Count both pauses on the old stereo clock. The eight-lane
+        # clock starts at the next audio Pa.
+        wide = reference([sync, prediction], 8192, 8, 4, True)[0]
+        data, (_, first, following) = self.receive(a + gap + wide)
+        self.assertEqual(data, sync + sync + prediction)
+        self.assertEqual((first['byte_offset'], first['discarded_bytes'], first['segment_index']),
+                         (len(a + gap), 0, 1))
+        self.assertEqual((first['first_carrier_frame'], first['pause_carrier_frames'], first['first_gap_samples']),
+                         (0, 6, 81))
+        self.assertEqual((following['segment_index'], following['first_carrier_frame']), (1, 4096))
+
     def hd_carrier(self, *samples, lanes=2):
         src, dst = self.root / 'input.dts', self.root / 'source.iec'
         src.write_bytes(b''.join(samples))
@@ -495,13 +523,14 @@ class Resync(unittest.TestCase):
         # the previous LBR initialization, just like the fully inherited AU.
         init, sync, inherited = (wrap(tonal(2), groups=2, init=i, static=i != 0) for i in (2, 1, 0))
         wire = self.hd_carrier(init, sync, inherited)
-        gap = b'x' + wire[65536:]
-        self.receive(gap, reject=True)
         ma = hd(self.root / 'ma-88200.dts').samples[0]
-        capture = wire + gap + wire[:65536] + self.hd_carrier(ma)
-        self.check(capture, unit(init, 'hd', frames=16384), unit(sync, 'hd', frames=16384),
-                   unit(inherited, 'hd', frames=16384), unit(init, 'hd', 1, len(gap), frames=16384),
-                   unit(ma, 'hd', 2, clock=44100, frames=2048))
+        following = wire[:65536] + self.hd_carrier(ma)
+        for interruption in (b'x', pause(0, stop=True)):
+            gap = interruption + wire[65536:]
+            self.receive(gap, reject=True)
+            self.check(wire + gap + following, unit(init, 'hd', frames=16384), unit(sync, 'hd', frames=16384),
+                       unit(inherited, 'hd', frames=16384), unit(init, 'hd', 1, len(gap), frames=16384),
+                       unit(ma, 'hd', 2, clock=44100, frames=2048))
 
 
 if __name__ == '__main__':

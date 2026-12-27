@@ -106,6 +106,50 @@ class TimedCapture(unittest.TestCase):
                    stamped(SYNC, 2 * N + 12, 1, missing=6),
                    tail=dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=17))
 
+    def test_startup_and_stop_clock(self):
+        # A timed receiver knows the pause width before it sees an audio
+        # header. STOP begins on the last stereo pair of the first frame.
+        a, b = (reference([au], 16384, 4, 2, True)[0] for au in (SYNC, PRED))
+        lead = pause(0) * 4
+        end = pause(56) + pause(0, stop=True) * 2 + pause(0)
+        parts = [lead[:16], lead[16:] + a, end[:16], end[16:32], end[32:] + a + b + end]
+        chunks = []
+        at = 0
+        for part in parts:
+            chunks.append((at, part))
+            at += len(part) // 16
+        self.check(chunks, stamped(SYNC, 3, lanes=8, mapping='fefe', pauses=3),
+                   stamped(SYNC, N + 6, 1, lanes=8, mapping='fefe', pauses=3, hint=56),
+                   stamped(PRED, 2 * N + 6, 1, lanes=8, mapping='fefe'),
+                   tail=dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=56))
+        # A capture containing only pauses cannot establish any DTS clock.
+        self.receive(lead, '0 192000 8 3\n', status=1)
+        # An unmarked carrier frame breaks the startup train. Discard
+        # the whole prefix instead of attributing its hint to the new AU.
+        prefix = pause(56, 8) + bytes(16)
+        self.check([(0, prefix + a)], stamped(SYNC, 4, lanes=8, mapping='fefe', skipped=len(prefix)))
+
+    def test_stop_drops_prefetch(self):
+        samples = track(self.root / 'objects-192000-pbr.dtsuhd').samples
+        # AU 1 ends in the middle of the header for AU 3. A new stream
+        # starts at AU 2, whose first playable frame is now AU 4.
+        for mapping in ('raw', 'fefe'):
+            with self.subTest(mapping=mapping):
+                wire = [reference([au], 4096, 8, 2, mapping == 'fefe')[0] for au in samples]
+                gap = pause(0, 8, stop=True)
+                before = b''.join(wire[:2]) + gap
+                after = b''.join(wire[2:])
+
+                def expected(i):
+                    return stamped(samples[i], i * 2048 + (3 if i >= 2 else 0), int(i >= 2),
+                                   mapping=mapping, lanes=8, frames=2048, bursts=8, pauses=3 if i == 2 else 0)
+
+                self.check([(0, before), (4099, after)], *(expected(i) for i in range(8)))
+                # Stopping at AU 3 would be playable with stale history.
+                # Either truncated acquisition must fail on drain.
+                for cut in (before, before + after[:2 * 32768]):
+                    self.receive(cut, f'0 192000 8 {len(cut) // 16}\n', status=1)
+
     def test_eight_lane_pause_train(self):
         # Two of the four 12-byte pauses cross capture boundaries.
         # Both compressed AUs occupy 4096 carrier frames.

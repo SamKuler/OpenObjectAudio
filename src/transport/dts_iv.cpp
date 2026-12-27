@@ -24,7 +24,9 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noe
     if (!has_sync(preamble)) return "invalid IEC sync";
     const auto pc = word(preamble, 4);
     pd = word(preamble, 6);
-    pause = pc == 3;
+    // IEC 61937-1 §7.2, Table 9. Only STOP ends the frame sequence.
+    stop = pc == 0x0103;
+    pause = pc == 3 || stop;
     if (pause) {
         if (!pause_channels || pd != 32) return "unexpected DTS pause burst";
         // A pause can extend by less than one further record. Eight

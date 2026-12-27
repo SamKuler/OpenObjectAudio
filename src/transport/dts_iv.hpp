@@ -17,7 +17,7 @@ inline unsigned word(Bytes data, std::size_t pos) {
 
 struct DtsIvHeader {
     unsigned period_bytes{}, pd{}, payload_pos{};
-    bool uhd{}, pause{};
+    bool uhd{}, pause{}, stop{};
 
     // A complete eight-byte IEC preamble, before reserving payload space.
     std::string_view parse(Bytes preamble, unsigned pause_channels = 0) noexcept;

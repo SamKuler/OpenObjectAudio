@@ -194,7 +194,7 @@ DTS-UHD 可在重组期间核对跨片 FTOC 的同步字、前驱要求及适用
 搜索模式发现矛盾后立即在缓存中查找下一处前导，[管道仍打开时即可恢复](formats/dts-transport-reference.md#管道中的重同步)。候选仍符合传输规则时，载荷中的 Pa、Pb 按压缩数据保留，直至收齐周期、遇到采集时钟缺口或 EOF。整个序列通过校验后，接收器才提交预测与预取状态并交付 AU。
 
 - DTS-HD 起点须带 ExSS 静态目录。LBR 需要初始化头，XLL 需要声明同步位置。DTS-UHD 从突发序号零开始重组，首个物理 AU 必须具备同步帧目录。残片和缺少历史的预测帧会被跳过。预取流从同步帧开始仍可能需要等待音频。
-- `segment_index` 从 0 开始。失去同步后，接收器清除前一段的解析历史。下次锁定时编号加一，`first_carrier_frame` 从零计时。映射、通道数或载波频率切换时，如果当前 Pa 本身就是新的同步起点，可以从该位置直接恢复。
+- `segment_index` 从 0 开始。失去同步或收到 [STOP](#载波与暂停时钟) 后，下一段须独立初始化。锁定时编号加一，`first_carrier_frame` 从零计时。映射、通道数或载波频率切换时，如果当前 Pa 本身就是新的同步起点，可以从该位置直接恢复。
 - `unit.byte_offset` 始终相对输入起点。`discarded_bytes` 记录本次恢复前跳过的字节，包括首段之前的残片。连续有效的暂停计入载波时钟。暂停后发生失锁时，尚未交付的暂停与坏数据一起计入丢弃长度。
 - 命令行将各段的压缩 AU 依次写入同一文件。宿主按逐条 `byte_count` 划分输出，在段号变化时重置解码器。原始文件偏移、分段时钟与压缩文件偏移各自独立。若一个完整序列消失且剩余结构仍然连续，判断缺失时长需要外部时间戳。
 
@@ -216,19 +216,45 @@ build/ooa unpack dts-iv capture.iec recovered.dts --clock capture.txt > segments
 第一块覆盖帧号 90000 至 94095，第二块从 98192 开始。两块之间缺失 4,096 个载波帧。若两块各自包含一个完整同步 AU，第二个 AU 的 `byte_offset` 为 16,384，`capture_first_carrier_frame` 为 98,192，`missing_carrier_frames` 为 4,096，`discarded_bytes` 为 0。段号从 0 变为 1，段内 `first_carrier_frame` 回到 0。
 
 - 采集端应提供跨缺口连续计时的帧号。只按实收字节数累计会抹去整个 AU 的缺口。缺帧数来自块之间的时间差，包含两次 AU 交付之间的全部缺口。首块之前与末块之后的时间未知。
-- 音频突发和一段暂停的首个前导从载波帧的第一通道开始。段内的暂停记录按 IEC 60958 立体声对齐。时钟跳变时，接收器先交付此前已收齐的 AU，再清除解析历史。新段从下一个可独立初始化的 AU 开始。跳过的残片和续帧计入 `discarded_bytes`。收到的有效暂停照常计入段内时钟。
+- 音频突发和一段暂停的首个前导从载波帧的第一通道开始。段内的暂停记录按 IEC 60958 立体声对齐。时钟跳变时，接收器先交付此前已收齐的 AU，再清除解析历史。新段从下一个可独立初始化的 AU 开始。跳过的残片和续帧计入 `discarded_bytes`。
 - 宿主根据 `segment_index` 重置解码器。`capture_first_carrier_frame` 定位该 AU 在录制中的起点，实际声音起点还取决于解码预取。接收器按原样交付压缩 AU，补偿缺失时长由宿主决定。首个 `END` 的剩余缺帧和丢弃字节由 `trailing_discard` 报告。
 
 ### 载波与暂停时钟
 
 `first_carrier_frame / carrier_rate_hz` 为起点秒数，`carrier_frames` 覆盖当前 AU 的全部突发。profile 1 的 `nominal_delay_frames` 为帧时长加上时长除以 `delay_factor` 的结果，单位为载波帧。profile 0 的两个延迟字段置零，表示该计算不适用。设备和扬声器的实际延迟另测。
 
-完整 AU 之间的暂停按实收的交错载波帧计时。每个暂停突发的 Pc 为 3、Pd 为 32，载荷包含一个 16 位样本数提示和一个全零保留字。
+[IEC 61937-1 §7.2 表 9](https://standards.iteh.ai/catalog/standards/iec/ce10509c-b263-4899-8e4c-7d4af2ad9033/iec-61937-1-2021)定义两种暂停。两者的 Pd 都为 32，载荷包含一个 16 位样本数提示和一个全零保留字。暂停按实收的交错载波帧计时，只能出现在完整 AU 之间或流的首尾。
+
+- **普通暂停**（`Pc = 0x0003`）保留预测与预取历史。段内的暂停时长计入下一 AU 的 `first_carrier_frame`。
+- **STOP**（`Pc = 0x0103`）结束当前帧序列。严格模式允许尾部 STOP，之后再遇到音频会返回 `REJECTED`。接收多段时使用搜索或采集时钟模式。连续暂停中只要出现一次 STOP，下一 AU 就须从同步帧开始，宿主按段号重建解码器。此时暂停按前一段的通道数和频率计量，新段的首个音频 Pa 为零时刻。若 STOP 后只有暂停，首次 `END` 仍报告这些暂停。流末尾 XLL 初始预取尚未完成时返回 `REJECTED`。
+- **起播前的暂停**可用于辅助同步。`receive_dts_timed` 从采集块得知载波格式，可将紧接首个同步 AU 之前的暂停计入 `pause_carrier_frames`。首个音频 Pa 的段内时刻仍为零，绝对帧号包含这段暂停。缺少采集时钟时，严格模式要求首个前导属于音频，搜索模式将起播前的字节计入 `discarded_bytes`。
+
+接收器按每条记录的实际间距定位下一处前导。
 
 - [IEC 61937-5 §5.3.4](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=5) 建议暂停前导间隔为三个 IEC 60958 帧，即 12 字节。为精确补足间隔，OOA 接收每条记录占 3、4 或 5 个 IEC 60958 帧的序列。记录的 12 字节之后可跟 0、4 或 8 字节零填充。整段暂停必须占用整数个载波帧。八通道每个载波帧有 16 字节，因此 32 字节空隙允许按 3+5、4+4 或 5+3 个 IEC 帧排列。最后一种排列的第二个前导位于字节 20。
-- 八通道也支持 [Kodi DTS 暂停序列](formats/dts-transport-reference.md#暂停声明与实收间隔)的 48 字节间隔，每组一个暂停突发，其余 36 字节填零。Kodi 记录从载波帧的第一通道开始。接收器保留跨帧的字节位置，在下一前导、采集时钟断点或输入结束时核对末段长度。合法暂停保留预测和预取历史。缺失完整前导、非零保留字或非零填充均按传输错误处理。
+- 八通道也支持 [Kodi DTS 暂停序列](formats/dts-transport-reference.md#暂停声明与实收间隔)的 48 字节间隔，每组一个暂停突发，其余 36 字节填零。Kodi 记录从载波帧的第一通道开始。接收器保留跨帧的字节位置，在下一前导、采集时钟断点或输入结束时核对末段长度。缺失完整前导、非零保留字或非零填充均按传输错误处理。
 
-`pause_carrier_frames` 记录当前 AU 前实收的暂停帧数，已经计入 AU 起点。`first_gap_samples` 是首个暂停负载字的节目样本数提示。以八通道、192 kHz 载波和 48 kHz 节目为例，提示 1,104 个样本对应 23 ms，实际写入 3,840 帧时仅经过 20 ms。结尾的暂停由命令行单列为 `trailing_pause`，压缩文件只写音频 AU。
+`pause_carrier_frames` 记录当前 AU 前实收的暂停帧数。`first_gap_samples` 是首个暂停负载字的节目样本数提示。以八通道、192 kHz 载波和 48 kHz 节目为例，提示 1,104 个样本对应 23 ms，实际写入 3,840 帧时仅经过 20 ms。结尾的暂停由命令行单列为 `trailing_pause`，压缩文件只写音频 AU。
+
+#### STOP 与预取恢复对照
+
+[逐帧测试](../tools/dts_transport/stop_clock.py)使用 48 和 192 kHz 的[自写预取流](../tests/fixtures/dts_uhd_pbr.hpp)。Python 参考封装器生成 raw 和 FEFE 周期，每个 AU 轮换延迟因子。测试在 AU 3 和 4 之间插入 Kodi 21.3 生成的普通暂停。实验组只把第二个暂停的 Pc 位 8 置为 1。两组的首个样本数提示、间隔和音频完全相同。
+
+| 组别 | 配置 | 突发 | 物理 AU | 5.1 PCM 帧 | 其中等待静音帧 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 普通暂停 | 14 | 352 | 112 | 155,648 | 58,368 |
+| STOP | 14 | 352 | 112 | 155,648 | 77,824 |
+
+[bitstream-decoders](formats/dts-transport-reference.md#暂停突发与-mbcontrol-名义延迟)定位 Pa 并测量停送时长，FFprobe 9.1 读取 MP4 包的 PTS、时长和摘要。224 个 AU 的时间和压缩字节全部吻合。测试程序按 IEC 表 6、7 解读每种映射的 60 种 MBControl 码值，逐突发核对名义输出时刻。第三方扫描器将两种 Pc 都识别为暂停，STOP 语义及分段由 OOA 接收器处理。
+
+测试宿主在段内帧号归零时启动新的 OOA 解码器。普通暂停保留了提前送达的 XLL 字节，AU 4 直接输出有效波形。STOP 后从同步 AU 4 冷启动，按[初始预取延迟](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=66)等待一帧，AU 5 恢复。六路样本逐点与预期波形比较，误差均在 `1e-6` 以内。
+
+按[暂停突发与控制字](formats/dts-transport-reference.md#暂停突发与控制字)准备参考文件，再执行以下命令。
+
+```sh
+python3 -B tools/dts_transport/stop_clock.py build/ooa_streams build/ooa_dts_host_fixture \
+  --cli build/ooa --iec "$rx/iec.rs" --kodi "$rx" --pdf "$rx/spec.pdf" --ffprobe ffprobe
+```
 
 ### C11 接收流程
 
