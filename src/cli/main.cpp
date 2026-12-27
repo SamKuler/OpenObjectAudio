@@ -1236,6 +1236,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                          supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_DOWNMIX_EQ)},
                      {"mpegh_fd_active_downmix", api.abi_minor >= 124 &&
                          supports(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_ACTIVE_DOWNMIX)},
+                     {"mpegh_fd_bed_hoa", api.abi_minor >= 131 &&
+                         supports(api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_BED)},
                      {"mpegh_fd_bed_groups", api.abi_minor >= 129 &&
                          supports(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_GROUPS)},
                      {"mpegh_fd_object_bed_groups", api.abi_minor >= 129 &&

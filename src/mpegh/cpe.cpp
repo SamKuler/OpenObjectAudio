@@ -749,7 +749,7 @@ struct FdChannels::State {
         // On entry both slopes use the transmitted window_shape.
         const bool head = s.history.sequence == Sequence::initial ? current.kbd : s.history.kbd;
         filterbank.synthesize(s.spectrum, current.sequence, head, current.kbd,
-                              overlap[ch], pcm.subspan(ch), spectra.signals.size());
+                              overlap[ch], pcm.subspan(ch), pcm.size() / n);
     }
 };
 
@@ -819,7 +819,8 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
                                     ObjectMetadata* oam, HoaAmbience* hoa, const FdPreRoll* entry) try {
     auto& spectra = state_->spectra;
     const auto channels = spectra.signals.size();
-    if (interleaved.size() != n * (hoa ? hoa->channels() : channels)) return "invalid MPEG-H PCM extent";
+    const auto stride = channels + (hoa ? hoa->extra_channels() : 0);
+    if (interleaved.size() != n * stride) return "invalid MPEG-H PCM extent";
     State::Frame frame;
     const auto error = state_->parse(bits, spectra, independent, oam && (!independent || entry), frame);
     if (!error.empty()) return error;

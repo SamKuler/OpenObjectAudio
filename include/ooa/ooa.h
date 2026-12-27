@@ -2228,6 +2228,10 @@ typedef struct {
    Supply a block through hoa_normalization. All FD modes parse channel
    element lengths when signalled in the stream. Query this separately
    with OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS and zero flags. */
+/* ABI 1.131. Query OOA_CAP_MPEGH_FD_HOA with OOA_MPEGH_FD_BED alone.
+   Set BED | HOA to decode speaker groups followed by one HOA group.
+   Each PCM frame starts with the discrete speakers and ends with
+   (hoa_order + 1)^2 ACN/N3D channels. */
 enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8u,
        OOA_MPEGH_FD_MAE = 16u, OOA_MPEGH_FD_HOA = 32u,
        /* ABI 1.78. Both options require MAE. Query the corresponding
@@ -2384,8 +2388,9 @@ typedef struct {
     uint32_t independent, preroll_count, trim_start, trim_end;
     /* ABI 1.70. CICP layout ID, or zero for explicit, flexible, unmerged
        multi-group or object-only input.
-       Outside HOA mode each array has channels - object_count entries in PCM order. The first
-       gives exact CICP indices, the second OOA_FRONT_LEFT etc. */
+       Both arrays describe only the speaker prefix in PCM order.
+       The first gives exact CICP indices, the second OOA_FRONT_LEFT etc.
+       The prefix ends before the first object or HOA component. */
     uint32_t cicp_layout;
     const uint32_t* cicp_speakers;
     const uint32_t* speaker_roles;
@@ -2399,12 +2404,12 @@ typedef struct {
        in the same order and on the same untrimmed clock. Otherwise NULL. */
     uint32_t uniform_spread, reserved_after_spread;
     const ooa_mpegh_object_spread* object_spreads;
-    /* ABI 1.76. Order 1 returns four ACN channels (W,Y,Z,X), OOA_HOA_N3D,
-       no bed, no objects and NULL speaker arrays. With HOA_HIGHER,
-       orders 2 and 3 return 9 and 16 ACN/N3D channels respectively.
-       The PCM stride is always (hoa_order + 1)^2 components, including
-       when HOA_DIRECTIONS reconstructs them from fewer transport slots.
-       Order 0 for other modes. */
+    /* ABI 1.76. Order 1 returns four ACN/N3D components (W,Y,Z,X).
+       HOA_HIGHER allows orders 2 and 3 with 9 and 16 components.
+       For all HOA modes object_count is zero and the final (hoa_order + 1)^2
+       channels are reconstructed components. Any preceding channels are
+       discrete speakers (BED | HOA, ABI 1.131). PCM stride is channels,
+       independent of the encoded transport count. Other modes report order 0. */
     uint32_t hoa_order, hoa_normalization;
     /* ABI 1.118. With GROUP_SPREAD bit i is 1 for width-only coding
        on object i (signal_index - (channels - object_count)), otherwise

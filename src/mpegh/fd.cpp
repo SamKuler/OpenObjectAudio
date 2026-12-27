@@ -169,10 +169,11 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (!limits.signals || (!objects && c.receiver_delay_compensation))
         return "unsupported MPEG-H frame profile";
     const bool matrix = mode_ == Mode::bed && downmix_layout_;
-    // read_groups() enforces nondecreasing types. A programme ending in
-    // type 1 therefore has a channel prefix followed by all object groups.
+    // read_groups() enforces nondecreasing types. The group before a
+    // mixed programme's sole HOA field must end the channel prefix.
     const bool valid_groups = objects ? c.groups.back().type == 1
         : mode_ == Mode::bed ? c.groups.back().type == 0
+        : bed_hoa_ ? c.groups.size() >= 2 && c.groups[c.groups.size() - 2].type == 0 && c.groups.back().type == 3
         : c.groups.size() == 1 && c.groups.front().type == (hoa ? 3u : 0u);
     if (c.reference_layout.speaker_count > limits.reference || !valid_groups)
         return "unsupported MPEG-H signal groups";
@@ -277,7 +278,10 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     }
     if (hoa) {
         const auto& metadata = c.hoa_metadata.front();
-        if (metadata.preceding_elements)
+        // A single HOA extension binds the sole sound field. It may
+        // precede all core elements or follow some or all of the bed.
+        const auto at = metadata.preceding_elements;
+        if (at >= plan.size() || plan[at].first > bed_count)
             return "unsupported MPEG-H HOA extension layout";
         HoaAmbience::Grid grid;
         if (mode_ == Mode::hoa_directions || mode_ == Mode::hoa_directions_vectors) {
@@ -289,7 +293,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         }
         const auto config = *BitReader::from_range({bytes, metadata.bit_offset, metadata.bytes * 8});
         const bool vectors = mode_ == Mode::hoa_vectors || mode_ == Mode::hoa_directions_vectors;
-        if (auto error = hoa_.emplace().configure(config, c.profile_level, signal_count, grid, vectors);
+        if (auto error = hoa_.emplace().configure(config, c.profile_level, c.groups.back().signals, grid, vectors);
             !error.empty())
             return error;
         if (mode_ == Mode::hoa_first_order && hoa_->order() != 1)
@@ -304,7 +308,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     speakers_.resize(bed.size());
     std::ranges::transform(bed, speakers_.begin(), &BedSpeaker::role);
     const auto& group_layout = c.groups.front().layout;
-    const auto& layout = objects && group_layout ? *group_layout : c.reference_layout;
+    const auto& layout = (objects || hoa) && group_layout ? *group_layout : c.reference_layout;
     // A concatenated bed is an explicit list, even if its size matches
     // the reference layout or its first group inherits a CICP preset.
     layout_ = downmix_layout_.value_or(bed_groups == 1 ? layout.cicp.value_or(0) : 0);

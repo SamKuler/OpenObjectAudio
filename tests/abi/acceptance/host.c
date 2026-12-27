@@ -358,6 +358,8 @@ static void capabilities(const ooa_api_v1* api) {
 #if OOA_ABI_MINOR >= 131
     const char* oar_filters = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTERNAL_FILTERS,
                                          131, supported[OOA_CAP_OAR_RENDER]);
+    const char* bed_hoa = flag_query(api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_BED,
+                                     131, supported[OOA_CAP_MPEGH_FD_HOA]);
 #endif
 #if OOA_ABI_MINOR >= 130
     const char* iamf_layers = flag_query(api, OOA_CAP_IAMF_DECODE, OOA_IAMF_HEADPHONE_LAYERS,
@@ -465,6 +467,7 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 131
     printf(",\"oar_external_filters\":%s", oar_filters);
+    printf(",\"mpegh_fd_bed_hoa\":%s", bed_hoa);
 #endif
 #if OOA_ABI_MINOR >= 130
     printf(",\"iamf_headphone_layers\":%s", iamf_layers);

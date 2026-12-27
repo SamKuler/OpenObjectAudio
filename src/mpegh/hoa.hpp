@@ -32,6 +32,7 @@ public:
     using Grid = std::span<const std::array<double, 3>>;
     [[nodiscard]] unsigned order() const noexcept { return order_; }
     [[nodiscard]] unsigned channels() const noexcept { return channels_; }
+    [[nodiscard]] unsigned extra_channels() const noexcept { return channels_ - transports_; }
 
     // Both readers are bounded by the corresponding extension's byte count.
     [[nodiscard]] std::string_view configure(BitReader bits, unsigned profile_level,
@@ -185,10 +186,12 @@ public:
     void synthesize(std::span<float> interleaved) const noexcept {
         constexpr double a = std::numbers::sqrt2;
         constexpr double b = std::numbers::sqrt3;
-        // FD wrote densely packed transport frames. Expand backwards so the
-        // output stride can grow without overwriting any unread transport.
-        for (unsigned i = 1024; i-- > 0;) {
-            const auto* frame = interleaved.data() + transports_ * i;
+        // FD reserves the full ACN width after any speaker channels.
+        // Read all transport slots before replacing them in this sample.
+        const auto stride = interleaved.size() / 1024;
+        const auto prefix = stride - channels_;
+        for (unsigned i = 0; i < 1024; ++i) {
+            auto* frame = interleaved.data() + stride * i + prefix;
             const double window = 0.75 + 0.25 * std::cos(std::numbers::pi * i / 1023.);
             Row input;
             for (unsigned ch = 0; ch < transports_; ++ch) {
@@ -245,8 +248,7 @@ public:
                 }
                 if (had_prediction_ || has_prediction_) add_prediction(mixed, input, fade);
             }
-            auto* out = interleaved.data() + channels_ * i;
-            for (unsigned acn = 0; acn < channels_; ++acn) out[acn] = static_cast<float>(mixed[acn]);
+            for (unsigned acn = 0; acn < channels_; ++acn) frame[acn] = static_cast<float>(mixed[acn]);
         }
     }
 

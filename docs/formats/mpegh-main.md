@@ -1,6 +1,6 @@
 # MPEG-H LC 与 Baseline 主节目
 
-libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧输出交错的浮点 PCM，支持声道床、对象及二者的组合。LC 还可单独解码[一至三阶固定环境声场](#固定环境声场)和[方向与环境混合声场](#方向与环境混合声场)。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
+libooa 的 [C 接口](../HOST_API.md#mpeg-h-的-c-接口)与 [Python 读取器](../PYTHON.md#mpeg-h-lc-主节目)从裸 MHAS 包或外置配置加原始帧输出交错的浮点 PCM，支持声道床、对象及二者的组合。LC 还可解码[一至三阶固定环境声场](#固定环境声场)和[方向与环境混合声场](#方向与环境混合声场)，并支持[声床与 HOA 联合输出](#声床与-hoa-联合输出)。[文件工具](mpegh-mp4.md)另支持普通 MP4、分片 MP4 的单轨解封装与按电影时间轴导出。
 
 ## 原生读取器
 
@@ -142,6 +142,20 @@ ABI 1.130 起，使用 `OOA_CAP_MPEGH_FD_BED_DOWNMIX` 和单个查询标志 `OOA
 当 `elementLengthPresent=1` 时，每个 SCE、CPE 和 LFE 前有 16 位无符号长度，单位为位。长度从该字段之后算起，覆盖整个元素。算术解码器在边界处仅对预读补零，实际消费的位数必须吻合。整帧对齐位另算。AudioPreRoll、对象元数据和 HOA 扩展仍按字节计长。冷启动时内嵌预卷也遵循相同规则。
 
 各 FD 模式自动按配置选择。C 宿主可查询 `OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS`。参见 [ISO/IEC 23008-9 §5.4](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=19)、[公开的帧语法表 7](https://patents.google.com/patent/US20180027278A1/en)及[边界测试](../../tests/mpegh_lengths.py)。
+
+## 声床与 HOA 联合输出
+
+ABI 1.131 起，C 宿主以 `OOA_MPEGH_FD_BED` 单独查询 `OOA_CAP_MPEGH_FD_HOA`，创建时组合 `OOA_MPEGH_FD_BED | OOA_MPEGH_FD_HOA`。Python 使用 `library.can_decode_mpegh_bed_hoa()` 和 `library.mpegh_reader(bed=True, hoa=True)`。该模式要求 LC 节目以一个或多个声道组开始，最后一组是单层 HOA。单独使用 `hoa=True` 或文件工具的 `mpegh-hoa` 仍读取纯声场。
+
+**帧布局。** [ISO/IEC 23008-9 表 16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=58)给出了混合节目的信号组和核心元素次序，其中 M1 还含对象组。当前范围只含声道组和 HOA。按配置顺序读取唯一的 HOA 扩展，它须先于首个 HOA 传输元素，也可像 [libmpeghe 的写入顺序](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_enc_main.c#L2493-L2564)一样位于声床之前。各声道对的两路须在同一组内。接收端延迟补偿、MAE、22.2 扩展和编码下混另行验收。
+
+**通道计数。** 设声床共 B 路、HOA 传输槽 T 路、输出阶次 N。LC 级别限制核心信号数 B+T 和参考布局。每个采样点实际输出 `channels = B + (N+1)²` 路。例如一对立体声加一个三阶向量传输槽只需解码 3 路频谱，PCM 步长为 18。前 B 路与 `cicp_speakers`、`speaker_roles` 一一对应，后续为 ACN/N3D，分量 k 位于 `pcm[i * channels + B + k]`。频域合成、预卷、增益演变和裁剪共用一个 AU 时钟。声床保持原样，空间变换仅作用于 HOA 传输槽。
+
+**宿主选项。** 默认读取一阶固定环境声场。高阶、方向、向量及[末片时钟](#跨-au-元数据时钟)沿用各自的能力查询与创建标志。输出结构至少覆盖 `hoa_normalization`。相同扬声器分属多个声床时，加 `OOA_MPEGH_FD_BED_GROUPS` 并提供至 `bed_group_start_mask` 的结构空间。Python 用 `separate_beds=True` 保留分组，`block.bed_channels` 给出 B。`block.scene()` 按 PCM 次序创建各个声床和一个 HOA 元素。扬声器与各 ACN 分量的信号 ID 互异，场内 ACN 从 0 起算。
+
+**样本对照。** [自写信号](../../tests/mpegh_hoa.py)使用独立的余弦合成与球谐投影。14 个 CICP 声床分别组合一至三阶固定环境声场、有无预卷及一阶的两个扩展位置，共 112 例。另有两例以单个向量槽重构二、三阶声场，跨 AU 接收更新。macOS arm64 上，1,339,392 个声床样本值和 1,969,152 个 ACN 值相对公式的最大绝对差分别小于 3.73×10⁻⁹ 和 7.34×10⁻⁷。按 7 字节分块送入 MHAS，保留的 2,714,328 个值与原始 AU 的对应区间逐位一致。
+
+立体声、5.1、5.1.4 和 7.1.4 以声床扬声器重排结果加上[独立 AllRAD 矩阵](../../tests/fixtures/ear_hoa_reference.hpp)与声场系数的乘积作为参考。413,088 个扬声器样本值的最大绝对差小于 1.30×10⁻⁷。7.1 另用相同渲染器单独解码声场再叠加声床，对照联合渲染的 106,880 个值，最大绝对差小于 4.74×10⁻⁸。完整 M1 节目和第三方混合流互通仍待验证。
 
 ## 固定环境声场
 

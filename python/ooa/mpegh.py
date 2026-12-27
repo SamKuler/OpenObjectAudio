@@ -9,13 +9,12 @@ from functools import partial
 from numbers import Real
 from typing import Iterable, Iterator
 
-from . import (F64, FEATURES, MPEGH_FD_ACTIVE_DOWNMIX, MPEGH_FD_BED_22_2, MPEGH_FD_BED_GROUPS, MPEGH_FD_DOWNMIX_EQ,
-               MPEGH_FD_GROUP_SPREAD, MPEGH_FD_MAE, MPEGH_FD_METADATA_AT_END, NEED_INPUT, OK, OUT_HEADER,
-               ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned)
+from . import (F64, FEATURES, MPEGH_FD_ACTIVE_DOWNMIX, MPEGH_FD_BED, MPEGH_FD_BED_22_2, MPEGH_FD_BED_GROUPS,
+               MPEGH_FD_DOWNMIX_EQ, MPEGH_FD_GROUP_SPREAD, MPEGH_FD_MAE, MPEGH_FD_METADATA_AT_END,
+               NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update, _has_field
 
-_MPEGH_FD_BED = 2
 _MPEGH_FD_OBJECTS = 4
 _MPEGH_FD_SPREAD = 8
 _MPEGH_FD_HOA = 32
@@ -218,8 +217,8 @@ class MpeghBlock:
     includes group gains and mutes. In spread mode, object_uniform_spreads
     holds one flag per object in PCM order, excluding the bed. uniform_spread
     is the common flag or None for mixed or absent spread.
-    HOA mode has no bed or objects.
-    Its (hoa_order + 1)**2 interleaved coefficients follow ACN order, starting with W, Y, Z, X.
+    An HOA field occupies the final (hoa_order + 1)**2 channels in ACN order,
+    starting with W, Y, Z, X. Its optional bed precedes the field.
     """
 
     epoch: int
@@ -260,7 +259,7 @@ class MpeghBlock:
 
     @property
     def bed_channels(self) -> int:
-        return 0 if self.hoa_order else self.channels - self.object_count
+        return self.channels - self.object_count - _hoa_channels(self.hoa_order)
 
     def _bed(self, number: int, start: int, stop: int) -> Element:
         channels = []
@@ -313,22 +312,29 @@ class MpeghBlock:
         if not self.frames:
             return None
         planes = tuple(self.pcm[i::self.channels] for i in range(self.channels))
-        if self.hoa_order:
-            ids = tuple(range(1, self.channels + 1))
-            components = tuple(HoaComponent(n, m) for n in range(self.hoa_order + 1) for m in range(-n, n+1))
-            field = Element(1, "hoa", ids, (), hoa_components=components, hoa_normalization=self.hoa_normalization)
-            return SceneFrame(self.epoch, self.sample_rate, self.start_sample, self.frames,
-                              (0, self.frames), ids, planes, (field,), ())
         elements = []
         if self.bed_channels:
             starts = self.bed_group_starts or (0,)
             stops = (*starts[1:], self.bed_channels)
             elements = [self._bed(i, start, stop) for i, (start, stop) in enumerate(zip(starts, stops))]
-        object_ids = tuple(_OBJECT_ID_BASE + i for i in range(self.object_count))
-        ids = tuple(signal for bed in elements for signal in bed.signal_ids) + object_ids
-        elements.extend(Element(i, "object", (i,), ()) for i in object_ids)
+        if self.hoa_order:
+            # Reserve one signal group after the beds. ACNs stay field-local.
+            base = len(elements) << 16
+            components = tuple(HoaComponent(n, m) for n in range(self.hoa_order + 1) for m in range(-n, n+1))
+            field_ids = tuple(base + c.acn + 1 for c in components)
+            elements.append(Element(len(elements) + 1, "hoa", field_ids, (),
+                                    hoa_components=components, hoa_normalization=self.hoa_normalization))
+        else:
+            for index in range(self.object_count):
+                signal = _OBJECT_ID_BASE + index
+                elements.append(Element(signal, "object", (signal,), ()))
+        ids = tuple(signal for element in elements for signal in element.signal_ids)
         return SceneFrame(self.epoch, self.sample_rate, self.start_sample, self.frames,
                           (0, self.frames), ids, planes, tuple(elements), self._motions(ids))
+
+
+def _hoa_channels(order: int) -> int:
+    return (order + 1)**2 if order else 0
 
 
 def _boolean(name: str, value: bool) -> bool:
@@ -397,9 +403,7 @@ def _copy(block: Block, *, separate_beds: bool = False) -> MpeghBlock:
               block.label, bool(block.independent), block.preroll_count, block.trim_start, block.trim_end)
     if not _has_field(block, "speaker_roles"):
         return MpeghBlock(*fields)  # ABI 1.63–1.69 deliver only CICP 2.
-    if _has_field(block, "hoa_normalization") and block.hoa_order:
-        return MpeghBlock(*fields, 0, (), (), hoa_order=block.hoa_order,
-                          hoa_normalization=HOA_NORMALIZATIONS[block.hoa_normalization])
+    order = block.hoa_order if _has_field(block, "hoa_normalization") else 0
     objects, updates, modes = 0, (), ()
     if _has_field(block, "object_updates") and block.object_count:
         objects = block.object_count
@@ -413,13 +417,14 @@ def _copy(block: Block, *, separate_beds: bool = False) -> MpeghBlock:
                                           _point(u.first, spreads[i].first if spreads else None),
                                           _point(u.last, spreads[i].last if spreads else None))
                         for i, u in enumerate(block.object_updates[:block.object_update_count]))
-    bed = range(block.channels - objects)
+    bed = range(block.channels - objects - _hoa_channels(order))
     indices = tuple(block.cicp_speakers[i] for i in bed)
     roles = (ROLES[block.speaker_roles[i]] for i in bed)
     speakers = tuple(_LABELS[role] if role in _LABELS else _LFE_LABELS[index, role]
                      for index, role in zip(indices, roles))
     starts = tuple(i for i in bed if block.bed_group_start_mask & (1 << i)) if separate_beds else ()
     return MpeghBlock(*fields, block.cicp_layout, indices, speakers, objects, updates,
+                      hoa_order=order, hoa_normalization=HOA_NORMALIZATIONS[block.hoa_normalization] if order else None,
                       object_uniform_spreads=modes, bed_group_starts=starts)
 
 
@@ -436,8 +441,9 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     for a coded speaker bed or objects=True for low-delay point objects with
     an optional preceding speaker bed. Add spread=True to decode OAM spread
     and project it onto the polar extents of the output scene. ABI 1.118
-    can use a different spread mode for each group. Use hoa=True
-    alone for an ACN/N3D sound field. Read hoa_order on each block (1 in
+    can use a different spread mode for each group. Use hoa=True for
+    an ACN/N3D sound field. Combine with bed=True for one or more
+    preceding speaker groups (ABI 1.131). Read hoa_order on each block (1 in
     ABI 1.76, 1 to 3 in ABI 1.82). With mpegh_fd_hoa_directions (ABI 1.83),
     the reader also synthesizes directional signals into the same interleaved
     components. With mpegh_fd_hoa_vectors (ABI 1.87) it accepts NbitsQ=5
@@ -491,8 +497,10 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                             ("mae", mae), ("positions", positions), ("downmix_eq", downmix_eq),
                             ("active_downmix", active_downmix), ("metadata_at_end", metadata_at_end)):
             _boolean(name, value)
-        if bed + objects + hoa > 1:
-            raise ValueError("bed, objects and hoa are mutually exclusive")
+        if objects and (bed or hoa):
+            raise ValueError("objects requires bed=False and hoa=False")
+        if hoa and (mae or downmix_layout is not None):
+            raise ValueError("hoa requires mae=False and no downmix_layout")
         if separate_beds and (not (bed or objects) or downmix_layout is not None):
             raise ValueError("separate_beds requires bed=True or objects=True without downmix_layout")
         if metadata_at_end and not (objects or hoa):
@@ -518,7 +526,7 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             config.downmix_layout = unsigned("downmix_layout", downmix_layout, 6)
             if not config.downmix_layout:
                 raise ValueError("downmix_layout must be positive")
-            config.required_flags = _MPEGH_FD_BED | _MPEGH_FD_BED_DOWNMIX
+            config.required_flags = MPEGH_FD_BED | _MPEGH_FD_BED_DOWNMIX
             feature = "mpegh_fd_bed_downmix"
             if mae and not library.can_decode_mpegh_mae_downmix_matrix():
                 raise CapabilityError("mpegh_fd_mae_downmix_matrix", recognized=library.abi >= (1, 130))
@@ -532,6 +540,10 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 config.required_flags |= MPEGH_FD_ACTIVE_DOWNMIX
         elif hoa:
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
+            if bed:
+                if not library.can_decode_mpegh_bed_hoa():
+                    raise CapabilityError("mpegh_fd_bed_hoa", recognized=library.abi >= (1, 131))
+                config.required_flags |= MPEGH_FD_BED
             if library._capability(FEATURES.index("mpegh_fd_hoa_higher")).supported:
                 config.required_flags |= _MPEGH_FD_HOA_HIGHER
                 if library._capability(FEATURES.index("mpegh_fd_hoa_directions")).supported:
@@ -539,7 +551,7 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 if library._capability(FEATURES.index("mpegh_fd_hoa_vectors")).supported:
                     config.required_flags |= _MPEGH_FD_HOA_VECTORS
         elif bed:
-            config.required_flags, feature = _MPEGH_FD_BED, "mpegh_fd_bed"
+            config.required_flags, feature = MPEGH_FD_BED, "mpegh_fd_bed"
             if not mae and library.can_decode_mpegh_bed_22_2():
                 config.required_flags |= MPEGH_FD_BED_22_2
         elif spread:

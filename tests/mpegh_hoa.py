@@ -29,6 +29,64 @@ def raw(config):
     return library.mpegh_reader(hoa=True, input_mode='access_unit', raw_config=config)
 
 
+def require_mixed():
+    if library.abi < (1, 131) or not hasattr(library, 'can_decode_mpegh_bed_hoa'):
+        raise unittest.SkipTest('mixed sound fields require ABI 1.131')
+
+
+def mixed_fixed(cicp, order, *, preroll=False, early=False):
+    """Independent bed and field spectra sharing the same AU and pre-roll."""
+    def channels(sequence, frequencies, i):
+        source = iter(frequencies)
+        for kind in sequence:
+            bins = tuple(next(source) for _ in range(2 if kind == 'P' else 1))
+            yield element(bed.audio_bits(cicp, i, sequence=kind, frequencies=bins))
+
+    if order == 1:
+        config = hoa.config(beds=(cicp,), level=13, preroll=preroll, early=early, lengths=True)
+
+        def unit(i, prefix):
+            bed_bits = ''.join(channels(oam.bed_elements(cicp), bed.bins(cicp), i))
+            audio = ''.join(channels('PSS', (4, 5, 6, 7), i))
+            metadata = oam.extension((FIRST, DELTA)[i])
+            group = metadata + bed_bits if early else bed_bits + metadata
+            return align(str(1-i) + prefix + group + audio)
+
+        field = hoa.reference(preroll=preroll)
+    else:
+        config = higher.config(order, level=14, beds=(cicp,), preroll=preroll)
+        start, first, second = higher.gains(order)
+        metadata = higher.metadata(order, start, first), higher.metadata(order, None, second)
+
+        def unit(i, prefix):
+            return higher.au(order, i, metadata[i], prefix + bed.audio_bits(cicp, i, sequence=oam.bed_elements(cicp)))
+
+        field = higher.reference(order, preroll=preroll)
+    roll = oam.roll(unit(0, '0')) if preroll else ''
+    frames = unit(0, roll), unit(1, '0' if preroll else '')
+    return config, frames, bed.reference(cicp, preroll=preroll), field
+
+
+def mixed_vectors(order):
+    """Two background CPE signals and a single foreground vector transport."""
+    from fixtures.mpegh_fd import reference
+    from fixtures.mpegh_history import BOUNDARIES, HISTORY
+    from fixtures.mpegh_hoa_vectors import REUSE, SCALAR, VectorField
+    field = VectorField(order, -1, 1, time=7, cosine=True)
+    config = hoa.config(hoa=field.descriptor(), sequence=field.sequence, beds=(2,), reference=2,
+                        level=11 if order == 2 else 12, fragmented=True)
+    words = bytes((41*k+27) % 256 for k in range((order+1)**2))
+    first = field.metadata(True, (SCALAR,), words)
+    change = field.metadata(False, (REUSE,), words[::-1])
+    units = []
+    for i, (payload, segment) in enumerate(((first, '11'), (change[:2], '10'), (change[2:], '01'))):
+        pair = bits(bytes.fromhex(HISTORY[i][0]))[1:BOUNDARIES[i][2]]
+        units.append(field.unit(i == 0, payload, prefix=pair, segment=segment))
+    speakers = reference([spectrum for _, spectrum in HISTORY[:3]])
+    coefficients = field.interpolated([(field.column(v),) for v in (words, words, words[::-1])])
+    return config, units, speakers, coefficients
+
+
 def trimmed(head, tail, config=hoa.config(), frames=hoa.frames()):
     first, second = frames
     return (SYNC + packet(1, config) + packet(17, (0xa000 + head).to_bytes(2, 'big'))
@@ -101,13 +159,114 @@ class HoaHost(unittest.TestCase):
         self.assertTrue(library.capabilities()['mpegh_fd_hoa'])
         with self.assertRaises(TypeError):
             library.mpegh_reader(hoa=1)
-        for options in (dict(bed=True), dict(objects=True), dict(spread=True), dict(objects=True, spread=True)):
+        for options in (dict(bed=True, mae=True), dict(bed=True, downmix_layout=2),
+                        dict(objects=True), dict(spread=True), dict(objects=True, spread=True)):
             with self.assertRaises(ValueError):
                 library.mpegh_reader(hoa=True, **options)
         for options in ({}, dict(bed=True), dict(objects=True), dict(objects=True, spread=True)):
             with self.assertRaises(ooa.Error) as error:
                 library.mpegh_reader(input_mode='access_unit', raw_config=hoa.config(), **options)
             self.assertEqual(error.exception.status_name, 'unsupported')
+
+    def test_bed_hoa_boundaries(self):
+        require_mixed()
+        config = hoa.config(beds=(2,))
+        for options in (dict(bed=True), dict(hoa=True), dict(objects=True)):
+            with self.assertRaises(ooa.Error) as error:
+                library.mpegh_reader(input_mode='access_unit', raw_config=config, **options)
+            self.assertEqual(error.exception.status_name, 'unsupported')
+        # Mixed mode requires a channel prefix and a single, final HOA
+        # group. The full transport count contributes to the LC level.
+        for invalid in (hoa.config(), bed.config(6), oam.config(True), hoa.config(beds=(2,), last=True),
+                        hoa.config(beds=(2,), level=11, reference=2), hoa.config(beds=(2,), level=0x11),
+                        hoa.config(beds=(2,), sequence='SS')):
+            with self.subTest(config=invalid.hex()), self.assertRaises(ooa.Error) as error:
+                library.mpegh_reader(input_mode='access_unit', raw_config=invalid, bed=True, hoa=True)
+            self.assertEqual(error.exception.status_name, 'unsupported')
+
+    def test_bed_hoa_fixed(self):
+        require_mixed()
+        # HOA metadata can precede the bed or sit at its boundary. The
+        # 12+16 case fills all 28 LC4 slots and escapes the element count.
+        for cicp, order, early in ((6, 1, True), (6, 1, False), (16, 2, False), (19, 3, False)):
+            cfg, units, speakers, field = mixed_fixed(cicp, order, preroll=True, early=early)
+            expected = [a+b for a, b in zip(speakers, field)]
+            with self.subTest(cicp=cicp, order=order, early=early), \
+                    library.mpegh_reader(hoa=True, bed=True, input_mode='access_unit', raw_config=cfg) as reader:
+                a, b = reader.decode(units)
+                self.assertEqual((a.preroll_count, b.start_sample, b.bed_channels), (1, N, len(speakers[0])))
+                self.assertEqual((b.cicp_layout, b.speakers, b.hoa_order), (cicp, bed.LAYOUTS[cicp], order))
+                bed.compare('bed+HOA', (a.pcm+b.pcm).tobytes(), expected, speakers=range(b.channels))
+                reader.reset(epoch=0)
+                self.assertEqual(list(reader.decode(units, preroll=1)), [b])
+
+            data = trimmed(219, 37, cfg, units)
+            with library.mpegh_reader(hoa=True, bed=True) as reader:
+                head, tail = reader.decode(data[i:i+1] for i in range(len(data)))
+                self.assertEqual(head.pcm + tail.pcm, (a.pcm+b.pcm)[219*a.channels:-37*a.channels])
+            if not library.capabilities()['scene_render']:
+                continue
+            from mpegh_oam_render import LAYOUTS
+            layout, slots = next((name, slots) for code, name, slots in LAYOUTS if code == cicp)
+            matrix = ear_projection({6: 'five_one', 16: 'five_one_four', 19: 'seven_one_four'}[cicp], order)
+            with library.renderer(layout, sample_rate=48000) as renderer:
+                for block in (head, tail):
+                    out = renderer.process(block.scene())
+                    self.assertEqual((out.start_sample, out.delay_samples), (block.start_sample, 0))
+                    for ch, slot in enumerate(slots):
+                        for i, sample in enumerate(out.planes[ch], start=219 + block.start_sample):
+                            value = speakers[i][slot] + sum(g*x for g, x in zip(matrix[ch], field[i]))
+                            self.assertAlmostEqual(sample, value, delta=1e-6)
+
+    def test_bed_hoa_distinct_groups(self):
+        require_mixed()
+        cfg = hoa.config(beds=(2, 2), reference=2)
+        with self.assertRaises(ooa.Error) as error:
+            library.mpegh_reader(bed=True, hoa=True, input_mode='access_unit', raw_config=cfg)
+        self.assertEqual(error.exception.status_name, 'unsupported')
+        units = [hoa.au(i, md, prefix=bed.audio_bits(2, i, sequence='PP', frequencies=(8, 9, 10, 11)))
+                 for i, md in enumerate((FIRST, DELTA))]
+        with library.mpegh_reader(bed=True, hoa=True, separate_beds=True) as reader:
+            a, b = reader.decode([mhas(cfg, *units)])
+        self.assertEqual((b.cicp_layout, b.bed_group_starts, b.speakers), (0, (0, 2), ('L', 'R')*2))
+        expected = [s[4:]+h for s, h in zip(bed.reference(12), hoa.reference())]
+        bed.compare('two beds+HOA', (a.pcm+b.pcm).tobytes(), expected, speakers=range(8))
+        frame = b.scene()
+        first, second, field = frame.elements
+        self.assertEqual(len(set(frame.signal_ids)), 8)
+        self.assertEqual(first.signal_ids + second.signal_ids + field.signal_ids, frame.signal_ids)
+        self.assertEqual([c.acn for c in field.hoa_components], list(range(4)))
+        if library.capabilities()['scene_render']:
+            matrix = ear_projection('stereo', 1)
+            with library.renderer('2.0', sample_rate=48000) as renderer:
+                for block in (a, b):
+                    for ch, plane in enumerate(renderer.process(block.scene()).planes):
+                        for i, sample in enumerate(plane, start=block.start_sample):
+                            row = expected[i]
+                            value = row[ch] + row[ch+2] + sum(g*x for g, x in zip(matrix[ch], row[4:]))
+                            self.assertAlmostEqual(sample, value, delta=1e-6)
+
+    def test_bed_hoa_transport_expansion(self):
+        require_mixed()
+        for order in (2, 3):
+            config, units, speakers, coefficients = mixed_vectors(order)
+            expected = [s+h for s, h in zip(speakers, coefficients)]
+            with self.subTest(order=order), library.mpegh_reader(
+                    bed=True, hoa=True, input_mode='access_unit', raw_config=config, metadata_at_end=True) as reader:
+                a, b, c = reader.decode(units)
+                self.assertEqual((a.bed_channels, a.channels, a.hoa_order), (2, len(expected[0]), order))
+                bed.compare('bed+vector', (a.pcm+b.pcm+c.pcm).tobytes(), expected, speakers=range(a.channels))
+                reader.reset()
+                with self.assertRaises(ooa.Error) as error:
+                    list(reader.decode(units[:2]))
+                self.assertEqual(error.exception.status_name, 'truncated')
+            # Discarding an entire AU still carries its FD overlap and
+            # metadata fragments into the audible transition.
+            data = mhas(config, units[0]) + packet(17, b'\xa4\0') + packet(2, units[1]) + packet(2, units[2])
+            with library.mpegh_reader(hoa=True, bed=True, metadata_at_end=True) as reader:
+                first, hidden, last = reader.decode([data])
+                self.assertIsNone(hidden.scene())
+                self.assertEqual((first.pcm, last.start_sample, last.pcm), (a.pcm, N, c.pcm))
 
     def test_transport_packing_and_gain_history(self):
         expected = hoa.reference()
@@ -139,9 +298,7 @@ class HoaHost(unittest.TestCase):
     def test_channel_lengths_after_hoa(self):
         # The extension is measured in bytes. The pair and two single
         # elements that follow have individual bit limits.
-        config = bits(hoa.config())
-        flag = 26 + 5 + 8 + 4
-        cfg = align(config[:flag] + '1' + config[flag+1:])
+        cfg = hoa.config(lengths=True)
         frames = []
         for i, md in enumerate((FIRST, DELTA)):
             core = ''.join(element(bed.audio_bits(4, i, sequence=kind, frequencies=f))

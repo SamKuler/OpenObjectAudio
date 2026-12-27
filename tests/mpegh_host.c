@@ -1322,7 +1322,49 @@ static void hoa_first_order(ooa_mpegh_config c) {
     api.mpegh_destroy(reader);
 }
 
+static void bed_hoa(unsigned enabled) {
+    /* fixtures/mpegh_hoa.py config(level=11, beds=(1,), reference=1).
+       A centre cosine at bin 12 precedes the four fixed transports. */
+    static const uint8_t config[] = {
+        0x0b, 0x19, 0x00, 0x42, 0x00, 0x63, 0x40, 0x1b, 0xa8, 0x45, 0x66, 0x11, 0x30, 0x00, 0x80, 0x00, 0x00
+    };
+    static const uint8_t first[] = {
+        0x96, 0x80, 0x40, 0x3d, 0x9a, 0x04, 0xb2, 0x89, 0x58, 0x60, 0x10, 0x24, 0x5a, 0x01, 0xb3,
+        0xad, 0x00, 0xbb, 0x38, 0x2d, 0x00, 0x80, 0x75, 0xc5, 0xa0, 0x10, 0x0d, 0xbf, 0xc0
+    };
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_HOA,
+                              .required_flags = OOA_MPEGH_FD_BED};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT,
+                          .required_flags = OOA_MPEGH_FD_BED | OOA_MPEGH_FD_HOA,
+                          .raw_config = config, .raw_config_bytes = sizeof(config)};
+    if (api.abi_minor < 131) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    const uint32_t minimum = END_FIELD(ooa_mpegh_block, hoa_normalization);
+    ooa_mpegh_block b = {.struct_size = minimum - 1};
+    push(reader, first, sizeof(first), &b, OOA_ABI_MISMATCH, 0);
+    b.struct_size = minimum;
+    push(reader, first, sizeof(first), &b, OOA_OK, sizeof(first));
+    CHECK(b.channels == 5 && b.frames == 1024 && b.cicp_layout == 1 && b.cicp_speakers[0] == 2);
+    CHECK(b.speaker_roles[0] == OOA_CENTRE && b.hoa_order == 1 && b.hoa_normalization == OOA_HOA_N3D);
+    cosine_signal(&b, 0, 12);
+    CHECK(fabs(b.pcm[5 * 321 + 1] + 0.028767864349) < 5e-8);
+    CHECK(fabs(b.pcm[5 * 1023 + 4] + 0.081637261195) < 5e-8);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+
 static void hoa(unsigned enabled) {
+    bed_hoa(enabled);
     static const uint8_t config[] = {
         0x0c, 0x19, 0x01, 0x80, 0xc6, 0x6d, 0xd4, 0x22, 0xb3, 0x08, 0x98, 0x00, 0x40, 0x00, 0x00
     };
@@ -1347,7 +1389,8 @@ static void hoa(unsigned enabled) {
         return;
     }
     ooa_mpegh_config mixed = {.struct_size = sizeof(mixed), .input_mode = OOA_BYTE_STREAM};
-    const uint32_t modes[] = {OOA_MPEGH_FD_BED, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD};
+    const uint32_t modes[] = {OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD,
+                              OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS};
     for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         mixed.required_flags = OOA_MPEGH_FD_HOA | modes[i];
         create(mixed, OOA_UNSUPPORTED);
@@ -1451,7 +1494,7 @@ static void higher_hoa(unsigned enabled) {
     if (!enabled) create(c, OOA_UNSUPPORTED);
     c.required_flags = OOA_MPEGH_FD_HOA_HIGHER;
     create(c, OOA_INVALID_ARGUMENT);
-    const uint32_t modes[] = {OOA_MPEGH_FD_BED, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_MAE};
+    const uint32_t modes[] = {OOA_MPEGH_FD_BED | OOA_MPEGH_FD_MAE, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_MAE};
     for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
         c.required_flags = flags | modes[i];
         create(c, OOA_UNSUPPORTED);
@@ -1567,7 +1610,8 @@ static void hoa_directions(unsigned enabled) {
         c.required_flags = partial[i] | OOA_MPEGH_FD_HOA_DIRECTIONS;
         create(c, OOA_INVALID_ARGUMENT);
     }
-    const uint32_t extra[] = {OOA_MPEGH_FD_BED, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_MAE, 1u << 31};
+    const uint32_t extra[] = {OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS,
+                              OOA_MPEGH_FD_MAE, 1u << 31};
     for (unsigned i = 0; i < sizeof(extra) / sizeof(*extra); ++i) {
         c.required_flags = flags | extra[i];
         create(c, OOA_UNSUPPORTED);

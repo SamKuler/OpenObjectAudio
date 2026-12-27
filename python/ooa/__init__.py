@@ -101,6 +101,7 @@ TRUEHD_CLONEABLE = 2
 TRUEHD_CLONE_HEAD_POSES = 4
 TRUEHD_FOURTH_96K = 8
 TRUEHD_RENDER_96K = 16
+MPEGH_FD_BED = 2
 MPEGH_FD_MAE = 16
 MPEGH_FD_BED_22_2 = 4096
 MPEGH_FD_OAM_REUSE = 8192
@@ -737,6 +738,11 @@ class Library:
         return self.abi >= (1, 124) and bool(self._capability(
             FEATURES.index("mpegh_fd_bed_downmix"), required_flags=MPEGH_FD_ACTIVE_DOWNMIX).supported)
 
+    def can_decode_mpegh_bed_hoa(self) -> bool:
+        """Decode discrete speaker groups followed by one HOA group (ABI 1.131)."""
+        return self.abi >= (1, 131) and bool(self._capability(
+            FEATURES.index("mpegh_fd_hoa"), required_flags=MPEGH_FD_BED).supported)
+
     def can_decode_mpegh_bed_groups(self) -> bool:
         """Decode multiple channel groups with distinct speakers (ABI 1.129)."""
         return self.abi >= (1, 129) and bool(self._capability(
@@ -1348,6 +1354,7 @@ class Library:
                 "mpegh_fd_fixed_spread_refresh": self.can_decode_mpegh_fixed_spread_refresh(),
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_active_downmix": self.can_decode_mpegh_active_downmix(),
+                "mpegh_fd_bed_hoa": self.can_decode_mpegh_bed_hoa(),
                 "mpegh_fd_bed_groups": self.can_decode_mpegh_bed_groups(),
                 "mpegh_fd_object_bed_groups": self.can_decode_mpegh_object_bed_groups(),
                 "mpegh_fd_mae_downmix_matrix": self.can_decode_mpegh_mae_downmix_matrix(),

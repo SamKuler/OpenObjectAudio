@@ -16,7 +16,7 @@ namespace ooa::mpegh {
 struct FdResult {
     std::string_view error{};
     bool ready{}, independent{};
-    std::span<float> pcm{}; // Speaker feeds then dry objects, or ACN/N3D. Valid until the next frame.
+    std::span<float> pcm{}; // Speaker feeds first, then dry objects or ACN/N3D. Valid until the next frame.
     unsigned preroll_count{}, trim_start{}, trim_end{};
     // Input timing belongs to the AU just accepted. STFT processing can
     // deliver the previous AU or accept a fully trimmed AU.
@@ -34,10 +34,10 @@ public:
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
                        std::optional<unsigned> downmix_layout = {}, bool allow_22_2 = false,
                        bool downmix_eq = false, bool metadata_at_end = false, bool active_downmix = false,
-                       bool separate_beds = false)
+                       bool separate_beds = false, bool bed_hoa = false)
         : mode_(mode), mae_(mae), downmix_layout_(downmix_layout),
           allow_22_2_(allow_22_2), allow_eq_(downmix_eq), metadata_at_end_(metadata_at_end),
-          allow_active_(active_downmix), separate_beds_(separate_beds) {}
+          allow_active_(active_downmix), separate_beds_(separate_beds), bed_hoa_(bed_hoa) {}
     [[nodiscard]] auto interaction_options() const noexcept {
         auto options = mae_;
         if (options && downmix_id_) options->downmix_id = downmix_id_;
@@ -70,7 +70,7 @@ public:
     [[nodiscard]] std::span<const std::uint32_t> cicp_speakers() const noexcept { return indices_; }
     [[nodiscard]] std::span<const SpeakerRole> speakers() const noexcept { return speakers_; }
     [[nodiscard]] unsigned channels() const noexcept {
-        return hoa_ ? hoa_->channels() : static_cast<unsigned>(speakers_.size()) + object_count();
+        return static_cast<unsigned>(speakers_.size()) + (hoa_ ? hoa_->channels() : object_count());
     }
     using Bytes = std::span<const std::uint8_t>;
     [[nodiscard]] std::string_view configure(Bytes raw_config);
@@ -99,7 +99,7 @@ private:
     std::optional<DownmixStft> stft_;
     std::vector<float> partial_mix_, pending_mae_gains_;
     FdResult pending_;
-    bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, separate_beds_, active_{}, awaiting_scene_{};
+    bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, separate_beds_, bed_hoa_, active_{}, awaiting_scene_{};
     unsigned level_{}; // Effective resource level for the current scene.
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.

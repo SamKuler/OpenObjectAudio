@@ -504,7 +504,7 @@ void hold_hoa_endpoints() {
     const auto check_hold = [&](std::array<double, 4> endpoint) {
         field.hold();
         std::array<float, 4 * 1024> pcm{};
-        for (unsigned t = 0; t < 1024; ++t) pcm[2*t] = 1.f;
+        for (unsigned t = 0; t < 1024; ++t) pcm[4*t] = 1.f;
         field.synthesize(pcm);
         for (unsigned t = 0; t < 1024; ++t)
             for (unsigned k = 0; k < 4; ++k)

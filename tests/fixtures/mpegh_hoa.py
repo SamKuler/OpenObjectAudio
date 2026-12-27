@@ -2,9 +2,9 @@
 """Single-layer MPEG-H HOA with four fixed ambient transports."""
 from math import cos, ldexp, pi, sin, sqrt
 
-from .mpegh_bed import audio_bits, reference as transports
+from .mpegh_bed import LAYOUTS, audio_bits, reference as transports
 from .mpegh_fd import N, align, bits
-from .mpegh_oam import ELEMENT, roll
+from .mpegh_oam import ELEMENT, bed_elements, roll
 
 # Each transport has its own absolute exponent, change and exception flag.
 START = (0, 1, -1, 3)
@@ -32,24 +32,31 @@ def fill_element(*, default=0, fragmented=False):
 
 
 def config(*, hoa=None, sequence='PSS', preroll=False, default=0, level=12, reference=6,
-           fragmented=False, last=False, fill=None, fill_first=False):
+           fragmented=False, last=False, fill=None, fill_first=False, beds=(), early=False, lengths=False):
     """fill: the bits of fill_element(), appended after the core elements
     (or before them with fill_first)."""
     if hoa is None:
         hoa = descriptor()
     count = len(sequence) + sequence.count('P')
     header = f'{level:08b}' '00011' '001' '00' '00' + f'{reference:06b}'
-    group = '00000' '011' + f'{count-1:05b}'
+    group = f'{len(beds):05b}'
+    channels = ''
+    for layout in beds:
+        group += '000' + f'{len(LAYOUTS[layout])-1:05b}'
+        group += '0' if layout == reference else '100' + f'{layout:06b}'
+        channels += bed_elements(layout)
+    group += '011' + f'{count-1:05b}'
     ext = '11' '0111' + f'{len(hoa):04b}' + default_length(default) + str(int(fragmented)) + bits(hoa)
     elements = '11' '0011' '0000' '00' if preroll else ''
     core = ''.join(ELEMENT[k] for k in sequence)
     if fill is not None:
         core = fill + core if fill_first else core + fill
-    elements += core + ext if last else ext + core
+    bed = ''.join(ELEMENT[k] for k in channels)
+    elements += ext + bed + core if early else bed + (core + ext if last else ext + core)
     # numElements - 1 includes the HOA extension, a fill element and optional AudioPreRoll.
-    extra = len(sequence) + preroll + (fill is not None)
+    extra = len(channels) + len(sequence) + preroll + (fill is not None)
     size = f'{extra:04b}' if extra < 15 else '1111' + f'{extra-15:08b}'
-    return align(header + group + size + '0' + elements + '0')
+    return align(header + group + size + str(int(lengths)) + elements + '0')
 
 
 def metadata(start, changes, exceptions, *, maximum=4):
