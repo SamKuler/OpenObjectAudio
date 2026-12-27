@@ -3,7 +3,7 @@
 // liboar with liboar's own order-3 data (sources, LFE, head turns, filter
 // changes, snapshots), the rotation of the components, the MagLS fit on
 // synthetic fields and its refusals, the SOFA reader's refusals and, given
-// the SADIE II D2 48 kHz file, the acceptance of that set: provenance,
+// a SADIE II D2 file at 48 or 96 kHz, the acceptance of that set: provenance,
 // straight ahead and full side against the measured responses, head turns
 // and snapshot restore.
 #include "../src/renderers/scene_binaural.hpp"
@@ -44,7 +44,8 @@ using namespace ooa;
 constexpr std::uint64_t epoch = 3;
 constexpr std::uint32_t rate = 48000;
 constexpr SignalId voice{5}, second{6};
-constexpr std::string_view sadie_sha256 = "bb4f3d4126e686f438c4dcd8c11541e62393c0d90db1da6f17d1dd13d01c8ef7";
+constexpr std::string_view sadie_48 = "bb4f3d4126e686f438c4dcd8c11541e62393c0d90db1da6f17d1dd13d01c8ef7";
+constexpr std::string_view sadie_96 = "524bb44563c7d4c4ae3b5751c2a02be92aa004fadc8fa71d256bdd5b1d84e268";
 
 using Ears = std::vector<std::vector<float>>;
 using Scene = std::function<SceneFrameData(std::int64_t start, std::uint32_t count)>;
@@ -618,15 +619,17 @@ Spectrum dft(const std::vector<float>& x, std::size_t size) {
 
 // Interaural lag of the parts below 1.5 kHz, in samples (negative when the
 // left ear leads), from the cross-spectrum.
-int itd(const std::vector<float>& left, const std::vector<float>& right) {
-    const std::size_t size = 1024;
+int itd(const std::vector<float>& left, const std::vector<float>& right, std::uint32_t hz) {
+    // Same bin spacing and +/-1.25 ms search window at either rate.
+    const std::size_t size = 1024 * hz / 48000;
+    const int limit = static_cast<int>(hz / 800);
     const auto l = dft(left, size), r = dft(right, size);
     double best = -1e300;
     int lag = 0;
-    for (int d = -60; d <= 60; ++d) {
+    for (int d = -limit; d <= limit; ++d) {
         double sum = 0;
         for (std::size_t k = 1; k < l.size(); ++k) {
-            const double f = double(k) * rate / size;
+            const double f = double(k) * hz / size;
             if (f > 1500) break;
             sum += std::real(std::conj(l[k]) * r[k] * std::polar(1.0, -2 * std::numbers::pi * double(k) * d / double(size)));
         }
@@ -640,13 +643,13 @@ double ild(const std::vector<float>& left, const std::vector<float>& right) {
 }
 
 // Mean absolute magnitude difference in dB, 200 Hz to 16 kHz.
-double spectral_error(const std::vector<float>& a, const std::vector<float>& b) {
-    const std::size_t size = 512;
+double spectral_error(const std::vector<float>& a, const std::vector<float>& b, std::uint32_t hz) {
+    const std::size_t size = 512 * hz / 48000;
     const auto x = dft(a, size), y = dft(b, size);
     double sum = 0;
     int bins = 0;
     for (std::size_t k = 0; k < x.size(); ++k) {
-        const double f = double(k) * rate / size;
+        const double f = double(k) * hz / size;
         if (f < 200 || f > 16000) continue;
         sum += std::abs(20 * std::log10(std::abs(x[k]) / std::abs(y[k])));
         ++bins;
@@ -663,29 +666,80 @@ void sadie(const std::vector<std::byte>& file) {
     CHECK(loaded.error == HrtfError::none && loaded.filters);
     const auto& set = *loaded.filters;
     const auto& p = set.provenance();
-    CHECK(p.sha256 == sadie_sha256);
+    CHECK(p.sha256 == sadie_48 || p.sha256 == sadie_96);
+    const auto hz = p.sha256 == sadie_48 ? 48000u : 96000u;
+    const auto length = hz == 48000 ? 256u : 512u;
     CHECK(p.conventions == "SimpleFreeFieldHRIR 1.0" && p.title == "D2 HRIRs" && p.database == "SADIE II" &&
           p.listener == "D2" && p.references == "https://doi.org/10.3390/app8112029");
     CHECK(p.license.rfind("Copyright 2018, University of York, Licensed under the Apache License, Version 2.0", 0) == 0);
-    CHECK(set.measurements() == 8802 && set.onset() == 52 && set.bank().length == 256);
-    CHECK(set.set().sample_rate == rate && set.set().length == 256 && set.set().ambisonic_order == 3);
-    std::cout << "SADIE II D2: " << set.set().description << "; source " << set.set().source << "; gain "
-              << 20 * std::log10(set.gain()) << " dB\n";
+    CHECK(set.measurements() == 8802 && set.onset() == (hz == 48000 ? 52u : 105u) && set.bank().length == length);
+    CHECK(set.set().sample_rate == hz && set.set().length == length && set.set().ambisonic_order == 3);
+    double diffuse = 0;
+    for (const auto* ear : {&set.bank().left, &set.bank().right})
+        for (unsigned k = 0; k < 16; ++k) {
+            const auto order = static_cast<unsigned>(std::sqrt(k));
+            diffuse += energy(std::span(*ear).subspan(k * length, length)) / (2 * order + 1);
+        }
+    CHECK(std::abs(diffuse / 2 - 1) < 1e-6);
+    std::cout << "SADIE II D2 " << hz << " Hz, " << length << " taps, onset " << set.onset() << ", "
+              << set.set().description << ", source " << set.set().source << ", gain "
+              << 20 * std::log10(set.gain()) << " dB, diffuse energy " << diffuse / 2 << "\n";
     // The fit is reproducible.
     const auto again = load_sofa_hrtf(file, "sadie-ii-d2");
-    CHECK(again.filters->bank().left == set.bank().left && again.filters->bank().right == set.bank().right);
+    CHECK(again.filters && again.filters->bank().left == set.bank().left && again.filters->bank().right == set.bank().right);
 
     const auto data = measured(file);
     const auto shared = loaded.filters;
-    const std::uint32_t total = 2048;
-    // An impulse through the renderer, without its delay.
-    const auto response = [&](double az, const Poses& poses = {}) {
+    using R = SpeakerRole;
+    // Exercise the rendered bed on its native clock. A one-sample impulse
+    // delivers the entire response in drain. A moving bed can resume from
+    // a checkpoint with both a partial block and an FIR history.
+    const auto bed = [&](R role, const std::vector<float>& signal, const Poses& poses, bool resume = false) {
+        constexpr std::int64_t start = 65521;
+        auto r = SceneBinauralRenderer::create({.sample_rate = hz, .epoch = epoch, .filters = "sadie-ii-d2",
+                                               .rendered_bed = true, .retain_head_poses = resume,
+                                               .external_filters = {shared}}).renderer;
+        CHECK(r && r->delay_samples() == 255);
+        for (const auto& [at, pose] : poses) CHECK(r->add_head_pose(start + at, pose) == RenderError::none);
+        Ears ears;
+        const auto send = [&](unsigned first, unsigned count) {
+            const auto out = r->process_bed({{epoch, hz, start + first, count, {}}, {{role, {}, 0}},
+                                             {slice(signal, first, count)}});
+            append(ears, out);
+            CHECK(out.audio->info.sample_rate == hz && out.audio->info.start_sample == start + first);
+        };
+        const auto split = resume ? hz / 2 + 13 : 0;
+        if (resume) {
+            send(0, split);
+            r = r->clone(epoch);
+            CHECK(r);
+        }
+        const auto count = static_cast<unsigned>(signal.size());
+        send(split, count - split);
+        const auto tail = r->flush();
+        append(ears, tail);
+        CHECK(tail.audio->info.sample_rate == hz && tail.audio->info.start_sample == start + count);
+        CHECK(tail.audio->info.sample_count == r->delay_samples() + length - 1);
+        for (auto& ear : ears) ear.erase(ear.begin(), ear.begin() + r->delay_samples());
+        return ears;
+    };
+    struct Direction { R role; double az, el; };
+    constexpr Direction front{R::centre, 0, 0}, left{R::side_left, 90, 0}, right{R::side_right, -90, 0};
+    const auto scene_direction = [&](Direction d) {
+        return hz == rate && (d.role == front.role || d.role == left.role || d.role == right.role);
+    };
+    const auto response = [&](Direction d, const Poses& poses = {}) {
+        auto direct = bed(d.role, {1.0f}, poses);
+        // The scene and direct IAMF/OAR paths are available at 48 kHz.
+        if (!scene_direction(d)) return direct;
+        const std::uint32_t total = 2048;
         auto r = binaural("sadie-ii-d2", 256, {shared});
-        auto ears = render(*r, object(impulse(total, 0), az), total, poses);
+        auto ears = render(*r, object(impulse(total, 0), d.az), total, poses);
         for (auto& ear : ears) {
             ear.erase(ear.begin(), ear.begin() + r->delay_samples());
             ear.resize(set.bank().length);
         }
+        CHECK(max_difference(ears, direct) < 1e-5);
         return ears;
     };
     // The direction's response from the components.
@@ -701,46 +755,55 @@ void sadie(const std::vector<std::byte>& file) {
             }
         return out;
     };
-    struct Case {
-        const char* name;
-        double az;
-        int itd_tolerance;
-        double ild_tolerance, spectral_limit;
-    };
-    for (const Case c : {Case{"straight ahead", 0, 1, 1.0, 2.0}, Case{"left side", 90, 2, 3.0, 4.5},
-                         Case{"right side", -90, 2, 3.0, 4.5}}) {
-        const auto ours = response(c.az);
-        const auto direct = expected(c.az, 0);
-        CHECK(max_difference(ours, direct) < 1e-5);
-        CHECK(max_difference(iamf_response(set.bank(), c.az), direct) < 1e-5);
-        const auto truth = data.at(std::remainder(c.az + 360, 360.0) < 0 ? c.az + 360 : std::fmod(c.az + 360, 360.0), 0);
+    // All 7.1.4 feeds have exact measurements, including the separate LFE.
+    constexpr Direction feeds[]{front, left, right, {R::front_left, 30, 0}, {R::front_right, -30, 0},
+                                {R::rear_left, 135, 0}, {R::rear_right, -135, 0}, {R::lfe, 0, -30},
+                                {R::top_front_left, 45, 45}, {R::top_front_right, -45, 45},
+                                {R::top_rear_left, 135, 45}, {R::top_rear_right, -135, 45}};
+    for (const auto d : feeds) {
+        const auto ours = response(d);
+        const auto direct = expected(d.az, d.el);
+        const auto difference = max_difference(ours, direct);
+        CHECK(difference < 1e-5);
+        if (scene_direction(d)) CHECK(max_difference(iamf_response(set.bank(), d.az), direct) < 1e-5);
+        const auto truth = data.at(d.az, d.el);
         // Gain-matched comparison against the measured responses.
         std::array<std::vector<float>, 2> scaled{ours[0], ours[1]};
         for (auto& ear : scaled)
             for (auto& x : ear) x = static_cast<float>(x / set.gain());
-        const int lag = itd(scaled[0], scaled[1]), measured_lag = itd(truth[0], truth[1]);
+        const int lag = itd(scaled[0], scaled[1], hz), measured_lag = itd(truth[0], truth[1], hz);
         const double level = ild(scaled[0], scaled[1]), measured_level = ild(truth[0], truth[1]);
-        const double spectral = (spectral_error(scaled[0], truth[0]) + spectral_error(scaled[1], truth[1])) / 2;
-        std::cout << c.name << ": ITD " << lag << " samples (measured " << measured_lag << "), ILD " << level
-                  << " dB (measured " << measured_level << "), mean |dB| difference " << spectral
-                  << ", ear energy " << energy(ours[0]) << " / " << energy(ours[1]) << "\n";
-        CHECK(std::abs(lag - measured_lag) <= c.itd_tolerance);
-        CHECK(std::abs(level - measured_level) <= c.ild_tolerance);
-        CHECK(spectral <= c.spectral_limit);
+        const double spectral = (spectral_error(scaled[0], truth[0], hz) + spectral_error(scaled[1], truth[1], hz)) / 2;
+        std::cout << "az " << d.az << " el " << d.el << ", ITD " << lag << " samples (measured " << measured_lag
+                  << "), ILD " << level << " dB (measured " << measured_level << "), mean |dB| difference "
+                  << spectral << ", max |render - SH| " << difference << ", ear energy " << energy(ours[0])
+                  << " / " << energy(ours[1]) << "\n";
+        const bool ahead = d.role == front.role;
+        if (ahead) {
+            const auto peak_sample = [](const auto& ear) {
+                return std::ranges::max_element(ear, {}, [](float x) { return std::abs(x); }) - ear.begin();
+            };
+            std::cout << "frontal peak L/R " << peak_sample(ours[0]) << "/" << peak_sample(ours[1])
+                      << " samples (measured " << peak_sample(truth[0]) << "/" << peak_sample(truth[1]) << ")\n";
+        }
+        // Keep the time tolerance constant as the number of samples doubles.
+        CHECK(std::abs(lag - measured_lag) <= (ahead ? 1 : 2) * static_cast<int>(hz / rate));
+        CHECK(std::abs(level - measured_level) <= (ahead ? 1.0 : 3.0));
+        CHECK(spectral <= (ahead ? 2.0 : 4.5));
     }
     // Straight ahead is louder at neither ear by more than the head's own asymmetry.
     {
-        const auto front = response(0);
-        CHECK(std::abs(ild(front[0], front[1])) < 1.5);
-        const auto left = response(90), right = response(-90);
-        CHECK(ild(left[0], left[1]) > 10 && ild(right[0], right[1]) < -10);
+        const auto ahead = response(front);
+        CHECK(std::abs(ild(ahead[0], ahead[1])) < 1.5);
+        const auto l = response(left), r = response(right);
+        CHECK(ild(l[0], l[1]) > 10 && ild(r[0], r[1]) < -10);
     }
     // Head turns: a source in front heard with the head turned 90 degrees to
     // the left equals a source on the right with the head still, and the
     // other way round.
-    CHECK(max_difference(response(0, {{0, yaw(90)}}), response(-90)) < 1e-5);
-    CHECK(max_difference(response(0, {{0, yaw(-90)}}), response(90)) < 1e-5);
-    CHECK(max_difference(response(90, {{0, yaw(90)}}), response(0)) < 1e-5);
+    CHECK(max_difference(response(front, {{0, yaw(90)}}), response(right)) < 1e-5);
+    CHECK(max_difference(response(front, {{0, yaw(-90)}}), response(left)) < 1e-5);
+    CHECK(max_difference(response(left, {{0, yaw(90)}}), response(front)) < 1e-5);
     {
         // Raising the gaze by 30 degrees lowers a source in front by as much.
         const std::array<std::array<double, 2>, 1> ahead{{{0, 0}}}, below{{{0, -30}}};
@@ -761,24 +824,31 @@ void sadie(const std::vector<std::byte>& file) {
         // A steady turn from 0 to 90 degrees left over one second moves a
         // source in front steadily to the right ear; near the side the level
         // difference levels off at that of a source on the right.
-        const std::uint32_t length = rate;
-        auto r = binaural("sadie-ii-d2", 256, {shared});
         Poses turn;
-        for (std::int64_t t = 0; t <= length; t += 480) turn.push_back({t, yaw(90.0 * double(t) / length)});
-        const auto ears = render(*r, object(noise(length, 31), 0), length, turn);
+        for (std::int64_t t = 0; t <= hz; t += hz / 100) turn.push_back({t, yaw(90.0 * double(t) / hz)});
+        const auto signal = noise(hz, 31);
+        const auto ears = hz == rate ? render(*binaural("sadie-ii-d2", 256, {shared}), object(signal, 0), hz, turn)
+                                     : bed(R::centre, signal, turn);
+        if (hz != rate) {
+            const auto restored = bed(R::centre, signal, turn, true);
+            const auto difference = max_difference(ears, restored);
+            std::cout << "snapshot restore (sadie-ii-d2 bed): max |difference| " << difference << "\n";
+            CHECK(difference < 1e-6 * peak(ears));
+        }
         std::vector<double> levels;
-        for (std::uint32_t at = 2400; at + 4800 <= length; at += 4800) {
-            const auto window = [&](std::size_t e) { return std::span(ears[e]).subspan(at, 4800); };
+        const auto step = hz / 10;
+        for (std::uint32_t at = step / 2; at + step <= hz; at += step) {
+            const auto window = [&](std::size_t e) { return std::span(ears[e]).subspan(at, step); };
             levels.push_back(10 * std::log10(energy(window(0)) / energy(window(1))));
         }
         std::cout << "steady turn, level difference per 100 ms:";
         for (const double level : levels) std::cout << " " << level;
         std::cout << "\n";
         for (std::size_t i = 1; i + 2 < levels.size(); ++i) CHECK(levels[i] < levels[i - 1] - 0.5);
-        const auto side = response(-90);
+        const auto side = response(right);
         CHECK(std::abs(levels.back() - ild(side[0], side[1])) < 1.5);
     }
-    snapshots(shared, "oar-direct");
+    if (hz == rate) snapshots(shared, "oar-direct");
     std::cout << "SADIE II acceptance passed\n";
 #endif
 }
