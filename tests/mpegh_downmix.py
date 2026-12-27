@@ -163,6 +163,26 @@ class Downmix(unittest.TestCase):
                 self.assertEqual((found[LFE][0] < 1e-4, found[R][0] < 1e-4, found[L][1] < 1e-4),
                                  (True, True, True))
 
+    def test_explicit_silence_within_a_connected_pair(self):
+        # C -> L keeps the cell present. At 1 dB precision the last bit
+        # of C -> R distinguishes the minimum gain (110) from mute (111).
+        speakers = (L, R, C)
+        rows = reference(3)
+        for precision, db in ((0, -6), (0, None), (2, -.25), (2, None)):
+            with self.subTest(precision=precision, right_db=db):
+                gains = {(C, L): 0}
+                if db is not None:
+                    gains[C, R] = db
+                expected = dmx.linear(gains, speakers)
+                outputs = []
+                for direct in (False, True):
+                    bits = dmx.matrix(speakers, gains, minimum=-6, precision=precision,
+                                      raw_compact=True, symmetric=[False], raw_gains=direct, param=3)
+                    outputs.append(self.check(preset_stream(3, (2, bits)), expected, speakers, rows))
+                self.assertEqual(outputs[0], outputs[1])
+                if db is None:
+                    self.assertTrue(all(right == 0 for _, right in outputs[0]))
+
     def test_every_cell_coded(self):
         # LFE is a centre-type speaker (0 degrees), so with mixing outside
         # the LFE allowed it shares the asymmetric coding of the centre.

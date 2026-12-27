@@ -467,7 +467,7 @@ CICP 13 的 [24 路输入顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob
 语法字段次序与两份开源解码器一致，参见 [libmpegh 的扩展解析](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_init_config.c#L717-L832)、[矩阵解码](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L583-L1038)，以及 Fraunhofer 的 [downmixConfig()](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asc.cpp#L301-L326)、[DecodeDownmixMatrix()](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L479-L757)。游程码和增益的读法有两处差异。
 
 - 稀疏矩阵的零游程码中，Fraunhofer 以 0 计头部、以 1 结束（[DecodeFlatCompactMatrix](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L351-L376)），与两者的增益码一致。libmpegh 在[此处](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L292-L323)以 1 计头部。OOA 采用 Fraunhofer 的读法。
-- 直接编码的增益中，libmpegh 取 `maxGain − index / 2^precisionLevel` dB（[解码增益](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L113-L147)）。Fraunhofer 的[对应分支](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L378-L404)舍去小数部分，也没有换到其定点 dB 格式。OOA 采用 libmpegh 的值。
+- 直接增益取 `maxGain − index / 2^precisionLevel` dB，低于最小值时静音。OOA 与 [libmpegh](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_dmx_mtx.c#L113-L147) 使用相同的计算方式。Fraunhofer 4448b69 的[直接码分支](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L378-L404)把整数 dB 写入带 23 位小数的字段，[线性换算](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFormatConverter/src/FDK_dmxMatrixParser.cpp#L734-L754)时衰减和显式静音都可能变成接近 0 dB 的增益。
 
 执行矩阵时，按 [ISO/IEC 23008-9 §5.29.2](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=41) 检查集合内所有 `downmixId`，取值为 1–126 且互异。目标布局须匹配唯一的 `downmixId`。缺少扩展、目标缺失或重复、规则下混（`downmixType=0`）、任一声道组缺少矩阵或被分配到多份矩阵时返回不支持。解析配置时检查信号组编号和声明的矩阵位范围。选择目标后再解码对应矩阵，实际用位数与 `DownmixMatrixLenBits` 不符时返回损坏。场景交互（`mpegh-mae`）和对象、声场节目暂不执行矩阵。
 
@@ -476,6 +476,8 @@ CICP 13 的 [24 路输入顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob
 宿主可通过 [C ABI 1.108](../HOST_API.md) 的 `OOA_MPEGH_FD_BED_DOWNMIX` 或 Python 的 `library.mpegh_reader(bed=True, downmix_layout=2)` 选择目标。矩阵明细由文件工具报告。Python 的 `block.scene()` 将目标方向绑定为 `DirectSpeakers`。同名输出按角色直送，例如 CICP 19 的后方对在侧方对之前，7.1.4 渲染器按侧方、后方顺序交付。
 
 ### 矩阵与 PCM 对照
+
+[单组回归](../../tests/mpegh_downmix.py)将 CICP 3 的中置送往立体声，左路固定 0 dB，右路独立编码。在 −6 至 0 dB、步长 1 dB 的配置中，右路直接码从 `110` 改为 `111`，增益从 0.501187 降到精确零。两种状态下 OOA 的直接码与 Rice 码输出各自逐样本相同。Fraunhofer 4448b69 对两种直接码均输出与左路相同的 PCM，Rice 码则分别得到 0.501177 和零。差异发生在已连接单元内的显式增益，未连接的单元仍保持静音。
 
 [自动测试](../../tests/mpegh_downmix.py)使用[自写配置](../../tests/fixtures/mpegh_downmix.py)和余弦声床。5.1 到立体声覆盖 −3 dB 折叠、交叉馈送、+2 dB、四分之一 dB 步长和 LFE 路由。7.1.4 可在同一码流中选单声道或 7.1，后者从 PCM 反求的 12×8 项增益与目标逐项相差小于 10⁻⁴。普通及分片 MP4 的 `mhm1`、`mha1` 另覆盖 5.1 到立体声和 7.1 到 5.1 的逐帧裁剪、AudioPreRoll、跨帧剪辑、空编辑及片段重复。
 
