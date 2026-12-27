@@ -766,6 +766,10 @@ std::size_t uhd_boundary(Input& input, std::size_t payload, std::size_t end) {
     }
 }
 
+void print_uhd_time_code(std::optional<std::uint64_t> code) {
+    if (code) std::cout << R"(,"time_code":)" << *code;
+}
+
 void inspect_uhd_sync(Input& input) {
     std::uint64_t last_end{};
     while (!input.peek(1).empty()) {
@@ -799,11 +803,14 @@ void inspect_uhd_sync(Input& input) {
                         return;
                     }
                 }
-                if (frame.sync_frame)
+                if (frame.sync_frame) {
                     std::cout << R"({"offset":)" << input.offset << R"(,"frame_bytes":)" << frame.frame_bytes
                               << R"(,"ftoc_bytes":)" << frame.ftoc_bytes << R"(,"full_channel":)" << sync.full_channel
                               << R"(,"sample_rate":)" << frame.sample_rate << R"(,"sample_count":)" << frame.samples
-                              << R"(,"skipped_bytes":)" << input.offset - last_end << "}\n";
+                              << R"(,"skipped_bytes":)" << input.offset - last_end;
+                    print_uhd_time_code(frame.time_code);
+                    std::cout << "}\n";
+                }
                 input.advance(end);
                 last_end = input.offset;
                 current = std::move(next);
@@ -829,7 +836,7 @@ void inspect_uhd_objects(Input& input, DtsUhdIndexWidth width, std::optional<uns
         std::cout << R"({"offset":)" << input.offset << R"(,"bytes":)" << frame.frame_bytes
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"start_sample":)" << sample << R"(,"samples":)" << frame.samples;
-        if (frame.time_code) std::cout << R"(,"time_code":)" << *frame.time_code;
+        print_uhd_time_code(frame.time_code);
         if (bed_order == DtsUhdBedOrder::mask) std::cout << R"(,"dts_bed_order":"mask")";
         if (new_points != DtsUhdNewPoints::strict)
             std::cout << R"(,"dts_new_points":")"
@@ -1133,6 +1140,7 @@ void inspect(Input& input, std::string_view format, MetadataInspection& inspecto
                       << R"(,"sample_rate":)" << frame.sample_rate << R"(,"samples":)" << frame.samples
                       << R"(,"ftoc_bytes":)" << frame.ftoc_bytes << R"(,"metadata_bytes":)" << frame.metadata_bytes
                       << R"(,"audio_bytes":)" << frame.audio_bytes;
+            print_uhd_time_code(frame.time_code);
         } else if (format == "ac4" || format == "ac4-toc") {
             Ac4Inspection info;
             if (format == "ac4-toc") info = input.parse(inspect_ac4_frame);
@@ -2290,6 +2298,7 @@ void inspect_ace(Input& input, std::optional<std::string_view> source) try {
         if (frame.sync_frame) order = dts::ace::channel_order(packet, roles);
         std::cout << R"({"offset":)" << input.offset;
         if (const auto* sample = input.uhd_sample()) std::cout << R"(,"source_byte":)" << sample->offset;
+        print_uhd_time_code(frame.time_code);
         std::cout << R"(,"bytes":)" << frame.frame_bytes
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"samples":)" << frame.samples << R"(,"audio_bytes":)" << frame.audio_bytes

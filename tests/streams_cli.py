@@ -397,6 +397,20 @@ class StreamFiles(unittest.TestCase):
             self.invoke(fmt, data[:-1], reject=True)
             self.invoke(fmt, b'', reject=True)
 
+    def test_uhd_explicit_time_codes(self):
+        from dts_ace import wrap
+        first = wrap(b'audio', b'layout', time_code=0)
+        second = wrap(b'predicted')
+        third = wrap(b'next', b'layout', time_code=(1 << 36) - 1)
+        data = first + second + third
+        rows = self.invoke('dts-uhd', data)
+        self.assertEqual([r.get('time_code') for r in rows], [0, None, (1 << 36) - 1])
+        self.assertNotIn('time_code', rows[1])
+        offset = len(first) + len(second)
+        damaged = bytes([first[0] ^ 1]) + data[1:]
+        point, = self.invoke('dts-uhd-sync', damaged)
+        self.assertEqual((point['offset'], point['time_code']), (offset, (1 << 36) - 1))
+
     def test_uhd_sync_recovery(self):
         from dts_ace import wrap as full_mix
         codec = 'dts-uhd-sync'

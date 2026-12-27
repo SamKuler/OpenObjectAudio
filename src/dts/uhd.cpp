@@ -17,9 +17,9 @@ using dts::variable;
 // Tables 6-12 and 6-20. A full channel-based mix has one presentation,
 // no dependencies, one metadata chunk on sync, and one audio chunk per frame.
 std::string_view sync_fields(BitReader& bits, DtsUhdFrame& frame) noexcept {
-    std::uint64_t base, periods, clock, time_code, rate_shift;
+    std::uint64_t base, periods, clock, rate_shift;
     if (!bits.read(2, base) || !bits.read(3, periods) || !bits.read(2, clock) ||
-        !bits.read(1, time_code) || (time_code && !bits.skip(36)) || !bits.read(2, rate_shift))
+        !dts::read_time_code(bits, frame.time_code) || !bits.read(2, rate_shift))
         return "short_dts_uhd_ftoc";
 
     // Type 0x01 carries a single ACE frame (§9.4.1, Annex F.2.2). Only

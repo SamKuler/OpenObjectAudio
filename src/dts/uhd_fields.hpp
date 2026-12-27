@@ -30,6 +30,14 @@ inline std::optional<unsigned> variable(BitReader& bits, std::array<unsigned, 4>
     return static_cast<unsigned>(offset + value);
 }
 
+// TS 103 491 §6.4.6.7. Zero is a transmitted timestamp, distinct from
+// an absent field. Keep the decoder clock separate from PCM frame indices.
+inline bool read_time_code(BitReader& bits, std::optional<std::uint64_t>& code) noexcept {
+    std::uint64_t updated;
+    if (!bits.read(1, updated)) return false;
+    return !updated || bits.read(36, code.emplace());
+}
+
 // §6.3. The presentation index, not chunk position, identifies the
 // prediction history. Leave the cursor on the object count.
 inline std::string_view object_header(BitReader& bits, unsigned& index) noexcept {

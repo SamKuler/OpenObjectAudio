@@ -25,12 +25,11 @@ std::string_view sync_fields(BitReader& bits, DtsUhdDirectory& frame) noexcept {
 
     constexpr unsigned durations[] = {512, 480, 384};
     constexpr unsigned rates[] = {32000, 44100, 48000};
-    std::uint64_t base, periods, clock, timed, code, shift, limits;
+    std::uint64_t base, periods, clock, shift, limits;
     if (!bits.read(2, base) || !bits.read(3, periods) || !bits.read(2, clock) ||
-        !bits.read(1, timed) || (timed && !bits.read(36, code)) ||
+        !dts::read_time_code(bits, frame.time_code) ||
         !bits.read(2, shift) || !bits.skip(1) || !bits.read(1, limits)) return short_ftoc;
     if (base == 3 || clock == 3) return "invalid_dts_uhd_timing";
-    if (timed) frame.time_code = code;
     frame.clock_rate = rates[clock];
     frame.frame_duration = durations[base] * static_cast<unsigned>(periods + 1);
     frame.sample_rate = frame.clock_rate << shift;

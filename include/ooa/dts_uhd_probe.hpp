@@ -3,6 +3,8 @@
 
 #include <ooa/dts_probe.hpp>
 
+#include <optional>
+
 namespace ooa {
 
 // DTS-UHD elementary frames using the full channel-based mix and one ACE chunk.
@@ -11,6 +13,7 @@ struct DtsUhdFrame {
     bool sync_frame{}; // Only sync frames carry and verify an FTOC CRC.
     std::size_t frame_bytes{}, ftoc_bytes{}, metadata_bytes{}, audio_bytes{};
     unsigned sample_rate{}, samples{}, audio_chunk_id{};
+    std::optional<std::uint64_t> time_code{}; // Raw FTOC field, present only on explicit updates.
 };
 
 struct DtsUhdProbeResult {

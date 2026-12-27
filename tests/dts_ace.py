@@ -61,10 +61,12 @@ def spectral(stereo, predicted, pair=0, *, delta='000'):
     return pack(bits)
 
 
-def wrap(audio, layout=b'', rate=48000):
+def wrap(audio, layout=b'', rate=48000, time_code=None):
     # §6.4. The FTOC covers one presentation and a single ACE chunk.
     if layout:
-        fields = '0010101' + '00001' + ('10' if rate == 48000 else '01') + '000'
+        length = 11 if time_code is None else 16
+        stamp = '0' if time_code is None else f'1{time_code:036b}'
+        fields = f'0{length-1:05b}100001' + ('10' if rate == 48000 else '01') + stamp + '00'
         nav = bytes.fromhex('40411bf2') + pack(fields + f'0{len(layout):06b}0010{len(audio):09b}')
         return nav + struct.pack('>H', crc_hqx(nav, 0xffff)) + layout + audio
     return bytes.fromhex('71c442e8') + pack(f'0001010{len(audio):09b}') + audio
@@ -77,7 +79,7 @@ def payload_size(size):
 
 
 def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False, padding=0, mask=None,
-          metadata=None, set_code='0', bandwidth=0):
+          metadata=None, set_code='0', bandwidth=0, time_code=None):
     # Tables 9-7 to 9-21. One stream set, de-emphasis disabled.
     marker = str(int(compact))
     ace = ('1101' + str(int(rate == 48000)) if sync else '0') + marker + str(int(padding > 0))
@@ -97,7 +99,7 @@ def frame(payload, stereo, *, sync=True, rate=48000, size_delta=0, compact=False
         layout = bytes([1, 0]) + pack('01111' + f'{mask:032b}' + '00')
     else:
         layout = bytes([1, 0, 8 if stereo else 0])
-    return wrap(audio, layout if sync else b'', rate)
+    return wrap(audio, layout if sync else b'', rate, time_code)
 
 
 def gain_bits(code):
@@ -360,6 +362,14 @@ def check_tones(tool):
                 for ch, values in enumerate(expected(stereo, count)):
                     compare(pcm[ch::len(speakers)], values, ch)
             check_preroll(tool, data, pcm, len(speakers), [1, 2])
+            # FTOC clock updates are explicit. A different origin must not
+            # change PCM or propagate the sync timestamp to predicted frames.
+            stamped = frame(spectral(stereo, False), stereo, rate=rate, time_code=0x876543210)
+            report = inspect(tool, stamped + more + quiet)
+            if [r.get('time_code') for r in report] != [0x876543210, None, None]:
+                raise AssertionError(report)
+            if decode(tool, stamped + more + quiet)[1] != pcm:
+                raise AssertionError('FTOC timestamp changed ACE synthesis')
 
 
 def check_static_metadata(tool):

@@ -66,8 +66,10 @@ void incremental_frames() {
     }
     CHECK(probe.probe_frame(timed).status == Status::error); // Rate change within one stream.
     CHECK(probe.probe_frame(predictive).status == Status::error);
-    CHECK(probe.probe_frame(timed).frame.sample_rate == 44100);
-    CHECK(probe.probe_frame(predictive).frame.sample_rate == 44100);
+    const auto stamped = probe.probe_frame(timed);
+    CHECK(stamped.frame.sample_rate == 44100 && stamped.frame.time_code == 0x876543210ULL);
+    const auto next = probe.probe_frame(predictive);
+    CHECK(next.frame.sample_rate == 44100 && !next.frame.time_code);
     probe.reset();
     CHECK(probe.probe_frame(predictive).status == Status::error);
     CHECK(probe.probe_frame(first).status == Status::frame_ready);
