@@ -152,11 +152,13 @@ private:
         std::span<const std::uint8_t> presentation, oamd;
         bool size_present;
         unsigned second_sequence, last_sequence;
+        OamdGroup common;
     };
     struct Fragments {
         Ac4Frame frame;
         Ac4Presentation program;
         Ac4Group group;
+        OamdGroup common;
         std::vector<std::uint8_t> presentation, oamd;
         // One assembler per declared audio substream. Each follows its
         // physical slot, so a slot change inside a unit is refused.

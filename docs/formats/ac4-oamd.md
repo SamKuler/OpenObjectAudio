@@ -80,7 +80,7 @@ ABI 1.112 起，C 宿主用零标志查询 `OOA_CAP_AC4_DISTRIBUTED_BEDS`，并�
 - 直接编码从组 `oamd_substream` 读取。床内 LFE 适用该标志，动态子流单独声明的 LFE 不构成声床。
 - A-JOC 从组 `oamd_substream` 或 TOC 的 `ac4_substream_info_ajoc` 读取。自适应 Core 依据下混分配，Full 依据上混分配。
 
-当所选 A-JOC 输出含床时，读取器合并同一[分片编码帧](ac4.md#分片对象解码)各片 TOC 显式声明的分布标志。省略公共数据的分片沿用同帧其他分片的声明。各片显式值不同返回 `OOA_CORRUPT`。组 OAMD 和合并后的 TOC [显式值冲突](../../tests/ac4_group_timing.py)时返回 `OOA_UNSUPPORTED`。两类诊断均位于 `OOA_STAGE_OAMD`。
+[§6.3.9.2.1](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=184) 将公共属性的作用范围定义为整个子流组。所选 A-JOC 输出含床时，读取器合并各条音频描述符及同一[分片编码帧](ac4.md#分片对象解码)各片 TOC 显式声明的分布标志。仅含动态点的子流也可为其他子流的声床提供许可。省略公共数据时沿用同帧其他来源的声明，显式 0 表示关闭分布。各片 TOC 显式值不同返回 `OOA_CORRUPT`。同一 TOC 的不同子流之间、组 OAMD 与合并后的 TOC 之间[显式值冲突](../../tests/ac4_group_timing.py)时返回 `OOA_UNSUPPORTED`。两类诊断均位于 `OOA_STAGE_OAMD`。
 
 `block.distribute_bed_channels` 表示当前编码帧所选输出的有效标志。缺少公共数据或输出中没有声床时取 0。连续编码帧间可单独切换该标志，槽位身份和增益历史保持连续。即使本帧没有对象更新，标志也随对应 PCM 块一起交付，包括预读与排空。
 
@@ -105,7 +105,7 @@ ABI 1.123 起，C 宿主以 `OOA_AC4_OAMD_WARP` 单独查询 `OOA_CAP_AC4_OAMD`�
 
 变换作用于本编码帧中所选输出的活动点。直接对象按声明次序区分动态点和静态信号。自适应 Core 使用下混段，Full 使用上混段。声床、ISF 和 LFE 仍按身份路由。空更新帧沿用此前的扬声器目标。下一帧省略 trim 时，该帧的更新直接使用 $y$。
 
-在同一[分片编码帧](../../tests/ac4_group_timing.py)中，显式的 trim 声明合并一次。仅含耳机参数的表沿用该帧其他分片的声明。读取器先比较 `warp_mode` 与全部九组 trim 和 balance，再选取播放配置。TOC 各片显式声明冲突返回 `OOA_CORRUPT`，独立组 OAMD 与 TOC 的显式值冲突返回 `OOA_UNSUPPORTED`。
+在同一[分片编码帧](../../tests/ac4_group_timing.py)中，各条子流共用一份合并后的 trim 声明。仅含耳机参数的表沿用该帧其他来源的声明。读取器先比较 `warp_mode` 与全部九组 trim 和 balance，再选取播放配置。冲突处理沿用[分布标志](#分布床)的规则。独立 OAMD 子流可提供全组时序，音频载荷中的 `b_dmx_timing` 和 `b_umx_timing` 仍按[各自的时序标志](#a-joc-组时序)解析。
 
 ### 分层前后平衡
 

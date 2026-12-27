@@ -98,7 +98,8 @@ def frame(mode, seq, config=0, *, index=13, rate=48000, independent=True, object
     toc += [(0b101001, 6), (int(lfe), 1), (int(not adaptive), 1)]
     if adaptive:
         toc += [(dmx_count - 1, 4)] + list(dmx_assignment)
-    toc += [(1, 1)] + list(common) + [(min(objects-1, 15), 4)]
+    toc += [(0, 1)] if common is None else [(1, 1)] + list(common)
+    toc += [(min(objects-1, 15), 4)]
     if objects >= 16:
         toc += variable_bits(objects - 16, 3)
     toc += list(assignment) + [(0, fs + 1), sync, (1, 2), (0, 1)]

@@ -149,6 +149,32 @@ AsfDecoder::Result check_independence(const AsfDecoder::Input& input) {
     return {};
 }
 
+bool has_ajoc_bed(const Ac4Group& group, bool full) {
+    return std::ranges::any_of(group.audio, [full](const auto& a) {
+        return (full ? a.ajoc_upmix_assignment : a.ajoc_downmix_assignment).is_bed();
+    });
+}
+
+// Part 2 Table 7 and §6.3.9.2.1. All objects in a group share these
+// properties, even when one audio descriptor is their only source.
+// A missing declaration leaves an explicit value from another source intact.
+std::string_view merge_common(OamdGroup& group, const Ac4OamdControl& control,
+                              std::optional<bool> distribution, bool continuation = false) {
+    if (control.mode != Ac4OamdControl::none) {
+        if (group.control.mode != Ac4OamdControl::none && group.control != control)
+            return continuation ? "AC-4 A-JOC trim control changed during assembly"sv
+                                : "unsupported conflicting AC-4 A-JOC trim control"sv;
+        group.control = control;
+    }
+    if (distribution) {
+        if (group.distribute_bed_channels && group.distribute_bed_channels != distribution)
+            return continuation ? "AC-4 A-JOC bed distribution changed during assembly"sv
+                                : "unsupported conflicting AC-4 A-JOC bed distribution"sv;
+        group.distribute_bed_channels = distribution;
+    }
+    return {};
+}
+
 // A core-only decode skips the upmix using audio_size. Check that the
 // mandatory control header and shortest remaining fields fit before
 // the audio metadata. The Huffman data belongs to full decoding.
@@ -321,11 +347,6 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
             if (full && ((!adaptive && a.lfe && output != Output::ajoc_wet) ||
                          (!a.ajoc_dynamic_only && !bind_slots)))
                 return {"unsupported AC-4 A-JOC reconstruction profile"};
-            const auto& assignment = full ? a.ajoc_upmix_assignment : a.ajoc_downmix_assignment;
-            if (binds_ajoc && assignment.is_bed() && a.ajoc_distribute_bed && !allow_distributed_beds_)
-                return {.error = "unsupported AC-4 A-JOC bed distribution", .oamd_error = true};
-            if (binds_ajoc && a.ajoc_oamd_control.mode == Ac4OamdControl::unsupported)
-                return {.error = "unsupported AC-4 A-JOC common OAMD extension", .oamd_error = true};
             objects += a.object_count;
             has_lfe |= a.lfe;
             inputs += a.ajoc_downmix_count - a.lfe;
@@ -384,6 +405,21 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
     const bool changed_id = source_.id != program.id;
     if (input.selected && (rate_ || fragments_) && changed_id)
         return {"unsupported AC-4 presentation identity change"};
+
+    OamdGroup common;
+    if (binds && audio.ajoc) {
+        const bool bed = has_ajoc_bed(group, reconstructs(output));
+        for (const auto& a : group.audio) {
+            if (!a.ajoc_oamd_common_present) continue;
+            if (bed && a.ajoc_distribute_bed && !allow_distributed_beds_)
+                return {.error = "unsupported AC-4 A-JOC bed distribution", .oamd_error = true};
+            if (a.ajoc_oamd_control.mode == Ac4OamdControl::unsupported)
+                return {.error = "unsupported AC-4 A-JOC common OAMD extension", .oamd_error = true};
+            const auto flag = bed ? std::optional{a.ajoc_distribute_bed} : std::nullopt;
+            if (const auto error = merge_common(common, a.ajoc_oamd_control, flag); !error.empty())
+                return {.error = error, .oamd_error = true};
+        }
+    }
 
     // Compare coded slots before moving the LFE, and only for the same
     // presentation. A TOC index can refer to another ID on the next fragment.
@@ -448,7 +484,7 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
     fraction_ = program.rate_fraction;
     transmission_index_ = info.frame.frame_rate_index;
     if (fraction_ == 1) {
-        Payload payload{{}, presentation, oamd, true, 0, info.frame.sequence_counter};
+        Payload payload{{}, presentation, oamd, true, 0, info.frame.sequence_counter, common};
         for (const auto& a : group.audio) {
             const auto& sub = info.substreams[*a.substream_index];
             const auto end = *sub.audio_offset + *sub.audio_bytes;
@@ -469,6 +505,7 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
         first.frame = info.frame;
         first.program = program;
         first.group = group;
+        first.common = common;
         first.presentation.assign(presentation.begin(), presentation.end());
         first.audio.resize(group.audio.size());
     } else {
@@ -479,24 +516,8 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
             fragments_->group.oamd_substream != group.oamd_substream ||
             fragments_->audio.size() != group.audio.size())
             return {"AC-4 presentation changed during assembly"};
-        for (std::size_t k = 0; binds && audio.ajoc && k < group.audio.size(); ++k) {
-            auto& merged = fragments_->group.audio[k];
-            const auto& a = group.audio[k];
-            if (a.ajoc_oamd_control.mode != Ac4OamdControl::none) {
-                if (merged.ajoc_oamd_control.mode != Ac4OamdControl::none &&
-                    merged.ajoc_oamd_control != a.ajoc_oamd_control)
-                    return {.error = "AC-4 A-JOC trim control changed during assembly", .oamd_error = true};
-                merged.ajoc_oamd_control = a.ajoc_oamd_control;
-            }
-            const auto& assignment = reconstructs(output) ? a.ajoc_upmix_assignment : a.ajoc_downmix_assignment;
-            if (assignment.is_bed() && a.ajoc_oamd_common_present) {
-                // §5.1.3 and Table 7. Absence leaves the prior explicit value intact.
-                if (merged.ajoc_oamd_common_present && merged.ajoc_distribute_bed != a.ajoc_distribute_bed)
-                    return {.error = "AC-4 A-JOC bed distribution changed during assembly", .oamd_error = true};
-                merged.ajoc_oamd_common_present = true;
-                merged.ajoc_distribute_bed = a.ajoc_distribute_bed;
-            }
-        }
+        const auto error = merge_common(fragments_->common, common.control, common.distribute_bed_channels, true);
+        if (!error.empty()) return {.error = error, .oamd_error = true};
     }
     auto& first = *fragments_;
     // All substreams of the group share the presentation's fraction, so
@@ -520,7 +541,7 @@ AsfDecoder::Result AsfDecoder::submit(const Input& input, const Ac4Group& group,
     if (packets.empty()) return {};
 
     Payload payload{{}, first.presentation, first.oamd, true,
-                    packets.front().fragments[1].sequence, info.frame.sequence_counter};
+                    packets.front().fragments[1].sequence, info.frame.sequence_counter, first.common};
     for (const auto& packet : packets) {
         const std::span<const std::uint8_t> body(packet.bytes);
         payload.lanes.push_back({body.subspan(packet.audio_offset, packet.audio_bytes),
@@ -596,19 +617,21 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     if (adaptive || reconstructs(output)) {
         if (start) ajoc_.assign(widths.size(), {downmix_oamd_, oamd_, {}});
         if (reconstructs(output)) controls.resize(widths.size());
-        OamdGroup common;
+        auto& common = data.common;
         if (group.oamd_substream) {
+            const bool bed = has_ajoc_bed(group, reconstructs(output));
             try {
-                const auto bed = std::ranges::any_of(group.audio, [&](const auto& a) {
-                    return (reconstructs(output) ? a.ajoc_upmix_assignment : a.ajoc_downmix_assignment).is_bed();
-                });
-                common = read_ajoc_group(data.oamd, interval.samples, frame.iframe_global,
-                                         bed && !allow_distributed_beds_);
+                const auto external = read_ajoc_group(data.oamd, interval.samples, frame.iframe_global,
+                                                      bed && !allow_distributed_beds_);
+                common.timing = external.timing;
+                const auto flag = bed ? external.distribute_bed_channels : std::nullopt;
+                if (const auto error = merge_common(common, external.control, flag); !error.empty())
+                    return {.error = error, .oamd_error = true};
             } catch (std::string_view error) {
                 return {.error = error, .oamd_error = true};
             }
         }
-        std::optional<bool> distributed;
+        result.distribute_bed_channels = common.distribute_bed_channels.value_or(false);
         unsigned base{};
         for (std::size_t k = 0; k < widths.size(); ++k) {
             const auto& a = group.audio[k];
@@ -616,20 +639,6 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             const auto inputs = widths[k] - a.lfe;
             const auto rows = a.object_count - a.lfe;
             const bool independent = a.independent_mask != 0;
-            const auto& local = a.ajoc_oamd_control;
-            if (local.mode != Ac4OamdControl::none && common.control.mode != Ac4OamdControl::none &&
-                local != common.control)
-                return {.error = "unsupported conflicting AC-4 A-JOC trim control", .oamd_error = true};
-            const auto& control = local.mode == Ac4OamdControl::none ? common.control : local;
-            const auto& assignment = reconstructs(output) ? a.ajoc_upmix_assignment : a.ajoc_downmix_assignment;
-            if (assignment.is_bed()) {
-                const auto flag = common.distribute_bed_channels.value_or(a.ajoc_distribute_bed);
-                // The block carries one distribution permission for all beds.
-                if ((a.ajoc_oamd_common_present && flag != a.ajoc_distribute_bed) ||
-                    (distributed && flag != *distributed))
-                    return {.error = "unsupported conflicting AC-4 A-JOC bed distribution", .oamd_error = true};
-                distributed = flag;
-            }
             BitReader tail(data.lanes[k].audio);
             (void)tail.skip(spectra[k].consumed_bits);
             OamdSchedule downmix;
@@ -637,7 +646,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             bool metadata_error = true;
             try {
                 if (adaptive) {
-                    const auto trim = reconstructs(output) ? Ac4OamdControl{} : control;
+                    const auto trim = reconstructs(output) ? Ac4OamdControl{} : common.control;
                     updates = lane.downmix.decode_downmix(tail, widths[k], independent, interval.samples,
                                                           frame.iframe_global, a.lfe + a.ajoc_downmix_static_count,
                                                           downmix, common.timing, trim);
@@ -654,7 +663,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
                     metadata_error = true;
                     updates = lane.upmix.decode_upmix(tail, a.object_count, independent, interval.samples,
                                                       frame.iframe_global, a.lfe + a.ajoc_upmix_static_count,
-                                                      adaptive ? &downmix : nullptr, common.timing, control);
+                                                      adaptive ? &downmix : nullptr, common.timing, common.control);
                 } else {
                     check_ajoc_header(tail, rows);
                 }
@@ -672,7 +681,6 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             std::sort(result.updates.begin(), result.updates.end(), [](const auto& a, const auto& b) {
                 return std::tie(a.sample_offset, a.signal_index) < std::tie(b.sample_offset, b.signal_index);
             });
-        result.distribute_bed_channels = distributed.value_or(false);
     }
 #endif
     try {

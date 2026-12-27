@@ -390,7 +390,9 @@ class AdaptiveHost(unittest.TestCase):
         second = [right, timing(1, (0, 0)) + [(2, 4), (2, 2), (2, 2), (6, 4)], timing(0)]
         units = [combine(i, [packet(1, False, i, umx=first[i], index=11),
                              packet(2, True, i, umx=second[i], index=11, wet=True)], index=11) for i in range(3)]
-        with library.ac4_reader(ajoc='adaptive', bind_slots=True) as reader:
+        # Dedicated LFE is identified by the block mode. Binding static
+        # slots would additionally require the OAMD renderer at playback.
+        with library.ac4_reader(ajoc='adaptive') as reader:
             raw = b''.join(units)
             blocks = list(reader.decode(raw[i:i+5] for i in range(0, len(raw), 5)))
             reader.reset()

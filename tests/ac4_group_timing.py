@@ -362,6 +362,85 @@ class GroupTiming(AjocFile):
                         self.assertEqual((full.slots, full.object_updates, full.pcm),
                                          (plain.slots, plain.object_updates, plain.pcm))
 
+    def test_group_trim_from_another_ajoc_descriptor(self):
+        from fixtures.ac4_adaptive import common_trim, group_fragments, packet as adaptive
+
+        # §6.3.9.2.1. The last TOC entry can supply the trim for the
+        # first. Each lane retains its own individual timing and ramp.
+        def parts(left, right):
+            units, widths = [], []
+            for height, schedule in zip((left, right), (CORE, FULL)):
+                common = None if height is None else common_trim(height=height, warp=True)
+                widths.append(sum(n for _, n in (common or [])))
+                units.append(adaptive(2, False, 0, index=3, common=common, wet=True,
+                                      dmx=schedule + point(0, 9, 15)*2,
+                                      umx=UMX_DMX + point(62, 9, 15)*3))
+            return group_fragments(0, units, index=11, fraction=4, common_bits=widths)
+
+        absent = parts(None, None)
+        head = parts(8, None)
+        tail = parts(None, 8)
+        for mode, n in (('adaptive_core', 2), ('adaptive', 3)):
+            original, = decode(mode, *absent, hfr=True)
+            repeated, = decode(mode, *parts(8, 8), hfr=True)
+            self.assertEqual(repeated.pcm, original.pcm)
+            self.assertTrue(all(u.gain == 1 for u in original.object_updates))
+            self.assertEqual([(u.sample_offset, u.ramp_samples) for u in repeated.object_updates],
+                             CORE_TIMES*n + FULL_TIMES*n)
+            for u in repeated.object_updates:
+                self.assertEqual(u.y, 18/62)
+                self.assertAlmostEqual(u.gain, 10**(-6/20))
+            for source in (head, tail, (absent[0], tail[1], absent[2], head[3])):
+                actual, = decode(mode, *source, hfr=True)
+                self.assertEqual((actual.object_updates, actual.pcm), (repeated.object_updates, original.pcm))
+            self.reject(mode, b''.join(parts(8, 14)), 'unsupported', hfr=True)
+            self.reject(mode, head[0] + parts(None, 14)[1], 'corrupt', hfr=True)
+
+    def test_group_distribution_from_a_point_substream(self):
+        from fixtures.ac4_adaptive import assigned_full, group_fragments, packet as adaptive
+
+        def parts(left, right, *, both_beds=False):
+            units, assignments = [], []
+            for i, flag in enumerate((left, right)):
+                common = None if flag is None else [(1, 1), (flag, 1), (0, 1)]
+                if i or both_beds:
+                    units.append(assigned_full(4, False, 0, bed_code(0), 2, index=3, common=common))
+                    assignments.append((1, 6))
+                else:
+                    units.append(adaptive(3, False, 0, index=3, common=common))
+                    assignments.append((1, 1))
+            return group_fragments(0, units, index=11, fraction=4, assignments=assignments)
+
+        options = dict(hfr=True, bind_slots=True, allow_distributed_beds=True)
+        empty = parts(None, None)
+        marked = [empty[0], parts(1, None)[1], *empty[2:]]
+        self.reject('adaptive', b''.join(marked), 'unsupported', hfr=True, bind_slots=True)
+        # The second substream alone has a bed, and only in the upmix.
+        core, = decode('adaptive_core', *marked, hfr=True)
+        self.assertFalse(core.distribute_bed_channels)
+        full, = decode('adaptive', *marked, **options)
+        plain, = decode('adaptive', *empty, **options)
+        self.assertTrue(full.distribute_bed_channels)
+        self.assertFalse(plain.distribute_bed_channels)
+        self.assertEqual((full.slots, full.object_updates, full.pcm), (plain.slots, plain.object_updates, plain.pcm))
+        if library.feature_support('oamd_render'):
+            from ooa.ac4_scene import render_objects
+            # The second bed signal is R, at frame offset 53. Its
+            # 1,536-sample ramp feeds a calibrated auxiliary speaker.
+            params = dict(layout='5.1.4', bed_arrays={'front_right': (.6, .8)})
+            enabled, = render_objects(library, [full], **params)
+            disabled, = render_objects(library, [plain], **params)
+            self.assertFalse(any(disabled.planes[-1]))
+            self.assertTrue(any(enabled.planes[-1]))
+            for i, x in enumerate(full.pcm[5::8]):
+                gain = min(1, max(0, (i-52)/1537))
+                self.assertAlmostEqual(enabled.planes[-1][i], x*gain*.8, delta=2e-8)
+        for flags in ((None, 1), (1, None)):
+            bed, = decode('adaptive', *parts(*flags, both_beds=True), **options)
+            self.assertTrue(bed.distribute_bed_channels)
+        self.reject('adaptive', b''.join(parts(1, 0)), 'unsupported', **options)
+        self.reject('adaptive', marked[0] + marked[1] + parts(None, 0)[2], 'corrupt', **options)
+
     def test_fragmented_bed_declarations(self):
         caps = library.capabilities()
         if not (caps.get('ac4_ajoc_slots') and caps.get('ac4_hfr')):

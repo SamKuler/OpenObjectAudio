@@ -305,14 +305,20 @@ def variable_wet_program(index, adaptive, *, absolute=False):
     return units
 
 
-def combine(seq, units, *, index=13, fraction=1, slots=None, compat=7, assignments=None):
+def combine(seq, units, **options):
+    return b''.join(group_fragments(seq, units, **options))
+
+
+def group_fragments(seq, units, *, index=13, fraction=1, slots=None, compat=7, assignments=None, common_bits=None):
     """Place existing self-authored elements in one group (§6.2.1.6), then fragment per lane."""
     from ac4_direct_substreams import index_bits, packet as sync_frame
     from fixtures.ac4_hfr import RATES, _source
 
     codec = index if fraction == 1 else RATES[index, fraction]
     lengths = assignments or [(1, 1)] * len(units)
-    sources = [_source(u, codec, dmx, umx) for u, (dmx, umx) in zip(units, lengths)]
+    sizes = common_bits or [3] * len(units)
+    sources = [_source(u, codec, dmx, umx, common_bits=width)
+               for u, (dmx, umx), width in zip(units, lengths, sizes)]
     sync, _, pres, oamd, _, _, parts = sources[0]
     header = parts[:-1]  # Presentation, optional shared group OAMD.
     if slots is None:
@@ -344,4 +350,4 @@ def combine(seq, units, *, index=13, fraction=1, slots=None, compat=7, assignmen
         slices += [p[phase*len(p)//fraction:(phase+1)*len(p)//fraction] for p in payloads[1:]]
         result.append(sync_frame(toc + [(0, 1)], slices))
         seq = seq % 1020 + 1
-    return b''.join(result)
+    return result
