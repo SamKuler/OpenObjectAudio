@@ -645,6 +645,19 @@ python3 -B tests/dts_uhd_psr.py build/ooa build/ooa_dts_host_fixture --extent --
 
 目录内含自写裸流、独立参考 WAVE、`manifest.json`、实际渲染结果和 `report.json`。取得同一输入的厂商 5.1 混音时，保留工具版本、配置、声道次序、延迟与原始文件摘要。复制水平对照清单，将 `mix` 项的 `reference` 改为 `{"kind":"final_mix","target":"5.1","wav":"vendor.wav"}`，按已知延迟设置 `offset_frames`，用 [verify_audio](../../tools/verify_audio.py) 的 `--case mix` 复核。该比较只衡量指定布局的最终混音。厂商对象波形、发行码流互通与硬件输出仍待独立验证。
 
+#### 四个移动对象的 60 秒码流
+
+`--psr-long` 单独生成[连续 XLL 测试流](../../tests/fixtures/dts_uhd_psr.hpp)。48 kHz 下共 5,625 个 AU，每个 AU 为 512 个采样点。每 15 个 AU（160 ms）发送一次同步帧，共 375 个解码入口。每个 AU 携带当期波形，7.1.4 扬声器输出共 2,880,000 帧，解码和渲染延迟均为零。
+
+```sh
+build/ooa_dts_host_fixture build/psr-input --psr-long
+build/ooa render build/psr-input/psr-long.dtsuhd --target 7.1.4 --dts-panner psr-auto -o build/psr-input/psr-long.wav
+```
+
+对象 7–10 的水平弧和球冠开角均为 354°。每个 AU 起点更新一次方位角和仰角。四条轨迹沿方位角网格的步长依次为 +1、−1、+2、−2 格，仰角分别往返于 ±82.5°、±79.5°、±76.5° 和 ±73.5°。声像计算后，各扬声器的点对象增益按平滑码 22（λ = 0.9978）逐采样更新。连续渲染跨同步帧保留增益历史，冷启动从零增益起步。
+
+五条自写的 16 位测试波形相位连续，XLL 对一阶差分使用 Rice 编码（k = 8）。波形 0–3 分别绑定四个点对象。对象 11 以单声道床将波形 4 直接送入 LFE1，可将输出的第四声道与波形 4 逐样本比较。
+
 ## 验证范围
 
 - [声道床测试](../../tests/dts_uhd_bed_tests.cpp)逐样本核对空音频块换位和重新绑定后的立体声矩阵输出。[对象组测试](../../tests/dts_uhd_groups_tests.cpp)以两条独立波形核对基本版、扩展版与通用记录共存时的 5.1 PCM，覆盖跨块换序、静态继承、依赖掩码和未引用波形的检查。

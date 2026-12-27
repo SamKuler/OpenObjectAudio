@@ -3,6 +3,11 @@
 
 #include "dts_uhd_enhanced.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+
 namespace dts_uhd_fixture {
 
 // Both point sources visit all 240 horizontal directions. Object 7 follows
@@ -100,6 +105,120 @@ inline Bytes psr_extent() {
             md.put(2, 3); md.put(5, waveform ? 0 : 22); md.put(1, 0);
         }
         const auto packet = group_data::access_unit(std::move(md.data), 0);
+        stream.insert(stream.end(), packet.begin(), packet.end());
+    }
+    return stream;
+}
+
+namespace psr_long_data {
+
+// Five independent 24-bit phase accumulators. Shape a triangle with two
+// parabolas using integer arithmetic, including at AU and sync boundaries.
+inline int signal(unsigned channel, unsigned sample) {
+    constexpr std::uint64_t steps[]{85001, 104729, 144611, 179779, 17789};
+    const int phase = static_cast<int>(((sample * steps[channel] >> 11) + 1237 * channel) & 8191);
+    const int x = 2048 - std::abs(phase - 4096);
+    return x * (4096 - std::abs(x)) / 2048;
+}
+
+// TS 102 114 §§8.5.2–3. First differences span two 256-sample segments.
+// Each XLL frame starts from zero, so the first residual is the PCM value.
+inline std::pair<Bytes, Bytes> audio(unsigned au) {
+    Bits navi;
+    Bytes data;
+    std::array<int, 5> previous{};
+    for (unsigned base : {0u, 256u}) {
+        Bits segment;
+        if (!base) {
+            segment.put(2, 3); // Common Rice coding.
+            segment.put(4, 0); segment.put(4, 8); // No adaptive warm-up, k = 8.
+        } else segment.put(1, 1); // Reuse the coding parameters.
+        for (unsigned ch = 0; ch < previous.size(); ++ch) {
+            for (unsigned i = 0; i < 256; ++i) {
+                const int value = signal(ch, au * 512 + base + i);
+                const int delta = value - previous[ch];
+                previous[ch] = value;
+                const auto word = static_cast<unsigned>(delta < 0 ? -2 * delta - 1 : 2 * delta);
+                segment.put((word >> 8) + 1, 1);
+                segment.put(8, word);
+            }
+        }
+        navi.put(12, static_cast<unsigned>(segment.data.size() - 1));
+        data.insert(data.end(), segment.data.begin(), segment.data.end());
+    }
+    navi.crc();
+    data.insert(data.end(), navi.data.begin(), navi.data.end());
+
+    // Five original 16-bit waveforms at 48 kHz. Align the complete 0x41
+    // chunk by padding its header before the CRC, keeping NAVI at the end.
+    Bits set;
+    constexpr unsigned minimum = 11; // 69 header bits plus a 16-bit CRC.
+    const unsigned header = minimum + (4 - (minimum + data.size()) % 4) % 4;
+    set.put(10, header - 1); set.put(4, 4); set.put(5, 31);
+    set.put(5, 15); set.put(5, 15); set.put(4, 12); set.put(6, 0);
+    set.put(20, 0); // No adaptive prediction.
+    for (unsigned ch = 0; ch < 5; ++ch) set.put(2, 1); // First-order fixed predictor.
+    set.data.resize(header - 2);
+    set.crc();
+    set.data.insert(set.data.end(), data.begin(), data.end());
+
+    Bits common;
+    common.put(32, 0x41a29547); common.put(4, 0); common.put(8, 15);
+    common.put(5, 15); common.put(16, 15 + static_cast<unsigned>(set.data.size()));
+    common.put(4, 0); common.put(4, 1); common.put(4, 8);
+    common.put(5, 11); common.put(8, 0);
+    common.data.resize(14);
+    common.crc(4);
+    return {std::move(common.data), std::move(set.data)};
+}
+
+// TS 103 491 Tables 7-27, 7-28 and 7-34. Each 512-tick update moves all
+// four points. Lambda smooths speaker gains after the position step.
+inline Bytes metadata(unsigned au, bool sync) {
+    auto md = sync ? group_data::header(true, {7, 8, 9, 10, 11})
+                   : group_data::header(false, {7, 8, 9, 10});
+    for (unsigned ch = 0; ch < 4; ++ch) {
+        constexpr unsigned strides[]{1, 239, 2, 238}; // ±1, ±2 on the 240-direction ring.
+        const unsigned azimuth = (60 * ch + au * strides[ch]) % 240;
+        const unsigned height = 55 - 2 * ch;
+        const unsigned phase = (au + 53 * ch) % (4 * height);
+        const unsigned elevation = 60 - height + std::min(phase, 4 * height - phase);
+        if (sync) {
+            enhanced_data::object(md, Enhanced::arc, 0, 0, false, ch);
+            md.put(1, 0); // Unit radius.
+        } else md.put(3, 0b111); // Active, update position.
+        md.put(1, 1); md.put(8, azimuth);
+        if (sync) md.put(1, 1); // Elevation present.
+        md.put(1, 1); md.put(7, elevation);
+        if (sync) {
+            md.put(1, 0); // Auxiliary radius follows the source.
+            md.put(2, 3); md.put(6, 62); // 354° horizontal arc.
+            md.put(2, 3); md.put(6, 62); // 354° spherical cap.
+            md.put(2, 3); md.put(5, 22); // Lambda 0.9978.
+        } else md.put(3, 0); // Inherit both spreads and lambda.
+        md.put(1, 0); // No extension.
+    }
+    if (sync) {
+        // Static object 11 supplies LFE1 independently of the point panner.
+        md.put(3, 0b111); md.put(3, 0); md.put(3, 7); md.put(1, 0);
+        uhd_fixture::variable(md, 3, {1, 4, 4, 8});
+        md.put(4, 4); md.put(2, 0); // Waveform 4, no loudness or interaction.
+        md.put(4, 14); md.put(16, 8); // Explicit single-speaker mask.
+        md.put(3, 0); // No matrix, gain or extension.
+    }
+    return md.data;
+}
+
+} // namespace psr_long_data
+
+inline Bytes psr_long() {
+    Bytes stream;
+    for (unsigned au = 0; au < 60 * 48000 / 512; ++au) {
+        const bool sync = au % 15 == 0;
+        auto [common, set] = psr_long_data::audio(au);
+        const auto packet = uhd_fixture::frame(sync, {psr_long_data::metadata(au, sync)},
+            {{2, 0x40, std::move(common), sync}, {3, 0x41, std::move(set), sync}},
+            true, 512, 2, 0, {uhd_fixture::Presentation{}}, true);
         stream.insert(stream.end(), packet.begin(), packet.end());
     }
     return stream;
