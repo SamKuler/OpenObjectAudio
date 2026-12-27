@@ -48,7 +48,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
            q.required_flags == OOA_MPEGH_FD_FIXED_SPREAD_REFRESH)) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED_DOWNMIX &&
           (q.required_flags == OOA_MPEGH_FD_DOWNMIX_EQ || q.required_flags == OOA_MPEGH_FD_ACTIVE_DOWNMIX)) &&
-        !(q.feature == OOA_CAP_MPEGH_FD && q.required_flags == OOA_MPEGH_FD_EARCON) &&
+        !(q.feature == OOA_CAP_MPEGH_FD &&
+          (q.required_flags == OOA_MPEGH_FD_EARCON || q.required_flags == OOA_MPEGH_FD_BASELINE)) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED && (q.required_flags == OOA_MPEGH_FD_BED_22_2 ||
                                                q.required_flags == OOA_MPEGH_FD_BED_22_2_INDEXED)) &&
         !(q.feature == OOA_CAP_SCENE_RENDER && (q.required_flags & ~(render_flags | OOA_SCENE_ADAPT_BED)) == 0) &&

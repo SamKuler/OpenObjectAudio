@@ -1250,6 +1250,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                          supports(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2)},
                      {"mpegh_fd_bed_22_2_indexed", api.abi_minor >= 113 &&
                          supports(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2_INDEXED)},
+                     {"mpegh_fd_baseline", api.abi_minor >= 126 &&
+                         supports(api, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_BASELINE)},
                      {"mpegh_fd_earcon", api.abi_minor >= 113 &&
                          supports(api, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_EARCON)},
                      {"scene_adapt_bed", scene_adapt_bed_supported(api)},

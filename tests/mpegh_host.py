@@ -44,6 +44,10 @@ class Availability(unittest.TestCase):
             self.assertEqual(library.can_decode_mpegh_fd_with_earcons(), enabled)
             self.assertEqual(report['mpegh_fd_bed_22_2_indexed'], enabled)
             self.assertEqual(report['mpegh_fd_earcon'], enabled)
+        if hasattr(library, 'can_decode_mpegh_fd_baseline'):
+            enabled = not args.disabled and library.abi >= (1, 126)
+            self.assertEqual(library.can_decode_mpegh_fd_baseline(), enabled)
+            self.assertEqual(report['mpegh_fd_baseline'], enabled)
         if hasattr(library, 'can_reuse_mpegh_oam'):
             enabled = not args.disabled and library.abi >= (1, 112)
             self.assertEqual(library.can_reuse_mpegh_oam(), enabled)

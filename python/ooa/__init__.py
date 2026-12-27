@@ -112,6 +112,7 @@ MPEGH_FD_ACTIVE_DOWNMIX = 4194304
 MPEGH_FD_FIXED_SPREAD_REFRESH = 1048576
 MPEGH_FD_METADATA_AT_END = 2097152
 MPEGH_FD_OAM_PREROLL = 8388608
+MPEGH_FD_BASELINE = 16777216
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
@@ -725,6 +726,11 @@ class Library:
         return self.abi >= (1, 113) and bool(self._capability(
             FEATURES.index("mpegh_fd_bed"), required_flags=MPEGH_FD_BED_22_2_INDEXED).supported)
 
+    def can_decode_mpegh_fd_baseline(self) -> bool:
+        """Whether the library reads the 48 kHz Baseline Levels 1-4 FD subset."""
+        return self.abi >= (1, 126) and bool(self._capability(
+            FEATURES.index("mpegh_fd"), required_flags=MPEGH_FD_BASELINE).supported)
+
     def can_decode_mpegh_fd_with_earcons(self) -> bool:
         """Whether the FD reader can decode the MHAS main programme alongside label 2049 earcons."""
         return self.abi >= (1, 113) and bool(self._capability(
@@ -1271,6 +1277,7 @@ class Library:
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_active_downmix": self.can_decode_mpegh_active_downmix(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
+                "mpegh_fd_baseline": self.can_decode_mpegh_fd_baseline(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
                 "truehd_speaker_rates": truehd_rates("truehd_render", TRUEHD_RENDER_96K),

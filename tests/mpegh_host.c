@@ -1877,6 +1877,7 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 113
     query_only(enabled, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_22_2_INDEXED, 113);
     query_only(enabled, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_EARCON, 113);
+    query_only(enabled, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_BASELINE, 126);
 #endif
 #if OOA_ABI_MINOR >= 115
     query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PRIORITY, 115);

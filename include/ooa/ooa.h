@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 125u
+#define OOA_ABI_MINOR 126u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2290,7 +2290,11 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           An independent AU with one embedded AudioPreRoll AU can reuse
           an omitted or zero-length OAM group. During playback its authored
           schedule and fixed flags must match the live history. Query only. */
-       OOA_MPEGH_FD_OAM_PREROLL = 8388608u };
+       OOA_MPEGH_FD_OAM_PREROLL = 8388608u,
+       /* ABI 1.126. Query OOA_CAP_MPEGH_FD with this flag alone for the
+          48 kHz Baseline Levels 1-4 FD subset (beds and objects), including
+          compatible LC signalling. The configuration selects the profile. */
+       OOA_MPEGH_FD_BASELINE = 16777216u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
