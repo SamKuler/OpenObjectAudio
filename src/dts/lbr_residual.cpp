@@ -482,6 +482,13 @@ struct Pair {
     // On a four-band grid it maps to no coded samples (§9.6.3.3.5).
     void first_temporal_grid(Bits& bits, unsigned channel) {
         if (p.bands == 4) {
+            // V1.3.1 §9.4.8.3 also carries Grid3 averages in TS2.
+            // The eight zero Grid2 flags start with 0000 (avgG3 = 13),
+            // so neither encoding of mean 16 can consume a bare grid.
+            if (channel == 1) {
+                auto after_average = bits;
+                if (after_average.variable(tables::avgG3) == 16) bits = after_average;
+            }
             if (bits.read(8)) throw "unsupported_dts_lbr_short_grid"sv;
         } else {
             data[channel].grid.grid2(bits, 0, 1);

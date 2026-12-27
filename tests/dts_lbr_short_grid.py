@@ -11,6 +11,11 @@ from fixtures.dts_lbr_residual import chunk, le
 
 
 RATES = {32000: 2, 44100: 6, 48000: 12}
+# Output Hz, sample-rate code, bandwidth, grid clock Hz, transform lines, sync distance.
+SHARED_CLOCKS = (
+    (12000, 10, 8, 48000, 32, 2), (22050, 5, 16, 44100, 64, 4),
+    (24000, 11, 16, 48000, 64, 8), (44100, 6, 24, 44100, 128, 1),
+    (48000, 12, 24, 48000, 128, 8))
 # Position, sign and distinct scale for each channel's bands 2 and 3.
 PULSES = (((40, 1, 46), (81, -1, 44)), ((54, -1, 43), (98, 1, 45)))
 SILENCE = '1' + '0' * 128
@@ -197,10 +202,7 @@ def front_images(tool, ffmpeg, fixed, ramp, probe):
     # component at a constant byte count, including the variable sync header.
     levels = (1., 1., 2**0.25, 2**-0.25, 2**0.75, 2**-0.75, 2**1.25, 2**-1.25)
     indices = (((2,) * 4, (5,) * 4), ((0, 2, 4, 6), (1, 3, 5, 7)))
-    for rate, code, flags, clock, lines, distance in (
-            (12000, 10, 8, 48000, 32, 2), (22050, 5, 16, 44100, 64, 4),
-            (24000, 11, 16, 48000, 64, 8), (44100, 6, 24, 44100, 128, 1),
-            (48000, 12, 24, 48000, 128, 8)):
+    for rate, code, flags, clock, lines, distance in SHARED_CLOCKS:
         # Pulse positions 8 and 116 sample the first and last ramps.
         expected = [[], []]
         previous = [1., 1.]
@@ -273,6 +275,48 @@ def front_images(tool, ffmpeg, fixed, ramp, probe):
             assert run(tool, unit)[1] == original
 
 
+def secondary_images(tool, fixed, probe):
+    # V1.3.1 §9.4.8.3. The secondary envelopes precede the Grid3 means
+    # and Grid2 flags. Test the direct and escaped codes for mean 16.
+    escape = '00100110011' + le(4, 3) + le(16, 5)
+    left, right = 2**0.25, 2**-0.75
+    partial = [(PULSES[1][0], (116, -left, 44)), ((8, -1, 46), (116, -right, 44))]
+    # Band 2 swaps the independent residuals and inverts the first 16
+    # samples on the right. Band 3 alternates shared and independent.
+    both = [(partial[0][0], probe[1]), (partial[1][0], PULSES[1][1])]
+    centre = ((27, -1, 42), (73, 1, 47))
+    rows = (('', True), ('11', False), (escape, True), (escape, False), ('11', True))
+    for rate, code, flags, clock, lines, _ in SHARED_CLOCKS:
+        other = pair_chunks(layers(clock, 2, 4)) + pair_chunks(layers(clock, 1, 4, left=centre), 2)
+        grid, high, first, _ = layers(clock, 2, 4, '', ms=1, left=probe)
+        scales = ''.join(envelope(scale) for _, _, scale in PULSES[1])
+        swapped = le(255, 8) + pulse(PULSES[1][0])
+        last = le(0, 8) + pulse(PULSES[1][1]) + '0' * 24
+        expected = [reference(marks, 4, len(rows), lines) for marks in (*PULSES, centre)]
+        expected += [[], []]
+
+        def encode(plain):
+            data = b''
+            for i, (avg, full) in enumerate(rows):
+                second = scales + ('' if plain else avg) + GRID2 + swapped
+                second += last if full else last[:40]
+                body = other + pair_chunks((grid + fixed, high, first, second), 1)
+                data += wrap(body, groups=7, sample_code=code, flags=flags, component_bytes=1024,
+                             bitrate=2 * clock, static=not i, sync_distance=4, init=2 if not i else int(i % 4 == 0))
+            return data
+
+        for _, full in rows:
+            for side, pulses in enumerate(both if full else partial):
+                expected[3 + side].extend(reference(pulses, 4, 1, lines))
+        data = encode(False)
+        info, raw = run(tool, data)
+        assert info['speakers'] == ['FL', 'FR', 'FC', 'Ls', 'Rs'] and info['sample_rate'] == rate
+        assert info['frames'] == 32 * lines * len(rows) and not info['fallback_units']
+        compare(raw, expected, 130)
+        assert raw == run(tool, encode(True))[1]
+        assert run(tool, data, preroll=2)[1] == raw[2 * 32 * lines * 5 * 4:]
+
+
 def spatial(tool, ffmpeg):
     # Table 9-60. A static 2/5 balance followed by a ramp through
     # L=[0,2,4,6], R=[1,3,5,7]. All AUs have only primary time samples.
@@ -283,6 +327,7 @@ def spatial(tool, ffmpeg):
     # The first starts at the previous AU's last balance. MS bit 0 flips R2.
     probe = ((8, 1, 46), (116, -1, 44))
     front_images(tool, ffmpeg, fixed, ramp, probe)
+    secondary_images(tool, fixed, probe)
     swept = (((3 * a + 1) / 4, (3 * 2 ** 0.75 + 5 * 2 ** 1.25) / 8),
              (-(3 * b + 1) / 4, (3 * b + 5 * 2 ** -1.25) / 8))
     # A VLC of 23 takes the channels to codes 32 (maximum) and 35 (mute).
@@ -406,11 +451,17 @@ def boundaries(tool):
     # a non-neutral left minimum when the average is absent.
     ambiguous = grid + '0' * 8 + '01' * 8
     right_grid = 2 * len(envelope(46))
-    non_neutral = second[:right_grid] + '1' + second[right_grid + 1:]
+    # TS2 needs all eight zero flags after a neutral mean, and the mean
+    # is optional only at the end of a Grid1 envelope, never after TS1 samples.
+    for prefix in ('10', '00100110011' + le(4, 3) + le(17, 5), '11' + '0' * 7 + '1'):
+        bad = second[:right_grid] + prefix + second[right_grid:]
+        run(tool, stream(48000, 2, 4, (grid, high, first, bad)), reject=True)
+    no_flags = second[:right_grid] + '11'
     for bad in ((ambiguous, high, first, ''), (grid[:-2] + '10', high, first, second),
                 (grid[:-16], high, first, second), (grid, high, first[:-24], second),
                 (grid, high, first[:-8], second), (grid, high, first[:-1] + '1', second),
-                (grid, high, first + '1', second), (grid, high, first, non_neutral),
+                (grid, high, first + '1', second), (grid, high, first, no_flags),
+                (grid, high, first[:-8] + '11' + GRID2, second),
                 (grid, high, first, second + '1')):
         run(tool, stream(48000, 2, 4, bad), reject=True)
 
