@@ -67,7 +67,8 @@ CoreExtensions read_extensions(const DtsAccessUnitResult& unit, std::span<const 
         }
         mask |= static_cast<unsigned>(component.kind);
     }
-    if (!mask || !matches_components(unit, mask) ||
+    const bool embedded_xxch = unit.core.extension_present && unit.core.extension_id == 6;
+    if ((!mask && !embedded_xxch) || !matches_components(unit, mask) ||
         (x96_only && mask != static_cast<unsigned>(DtsHdComponentKind::x96)) ||
         (unit.core.extension_present && (!streams.xxch.empty() ||
                                          (unit.core.extension_id == 2 && !streams.x96.empty()) ||

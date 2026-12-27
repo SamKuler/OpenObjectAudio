@@ -1532,6 +1532,20 @@ class MixedAudio(unittest.TestCase):
         self.assertEqual(report['speakers'], ['FL', 'FR', 'FC', 'LFE', 'Lss', 'Rss', 'Lsr', 'Rsr'])
         self.compare(units, expected[16 * 512:], mask=6, preroll=16, relative=0)
 
+        # The same XXCH can travel inside the leading Core. The ExSS
+        # descriptor then names both components without a second payload.
+        def in_core(components):
+            result = []
+            descriptor = (bits((4, 0), (12, components)), bytes(4))
+            for i, ((base, xxch), stem, mask) in enumerate(zip(map(split, first), parts, masks)):
+                layer = mix_au((descriptor, stem, self.cores[i % 3]), (None, None, Direct(0, secondary=False)),
+                               channels=(8, 8, 2), layouts=(0x84b,), masks=(mask,))
+                result.append(extensions.embed_xxch(base, xxch) + layer)
+            return result
+
+        self.compare(in_core(3), expected, mask=7, last_primary=1, relative=0)
+        self.decode(in_core(1), '--presentation', '0', reject=True)
+
     def test_returning_core_extensions(self):
         # The leading Core carries either XCh or X96. The alternate
         # primary has the same roles at 48 kHz, with BC in an XXCH set

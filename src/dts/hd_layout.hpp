@@ -153,11 +153,11 @@ inline bool matches_components(const DtsAccessUnitResult& unit, unsigned compone
         case 0: base |= 0x008; break; // XCh
         case 2: base |= 0x004; break; // X96
         case 6: {
-            // §6.3.8 and Table 7-15. Embedded XXCH allows either or
-            // both of the resolution and frequency corrections in ExSS.
+            // §6.3.8 and Table 7-15. A descriptor can name the Core
+            // and its XXCH alone, or carry additional XBR/X96 data.
             constexpr auto corrections = static_cast<unsigned>(DtsHdComponentKind::xbr) |
                                          static_cast<unsigned>(DtsHdComponentKind::x96);
-            if (!components || (components & ~corrections)) return false;
+            if (components & ~corrections) return false;
             base |= 0x002;
             break;
         }
