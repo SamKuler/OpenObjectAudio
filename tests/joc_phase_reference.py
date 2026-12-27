@@ -114,11 +114,12 @@ def measure(inputs, rows, rate, shifted, probes=FREQUENCIES):
                 max_gain_error=float(np.max(np.abs(np.abs(normalized) - 1))))
 
 
-def spectral_frame(rate, acmod, pilots, channel_map=None):
+def spectral_frame(rate, acmod, pilots, channel_map=None, *, substream=0, terminal=True, lfe=False,
+                   aux=b"", complexity=None):
     """A/52:2018 Tables E1.2–E1.4. Six uncoupled blocks, 73 full-precision bins."""
     dependent = channel_map is not None
     count = len(pilots)
-    frame = bytearray(128 + 6 * count * 73 * 2)
+    frame = bytearray(128 + 6 * (count * 73 + 7 * lfe) * 2 + 2 * ((len(aux) + 1) // 2))
     pos = 0
 
     def put(width, value):
@@ -128,7 +129,7 @@ def spectral_frame(rate, acmod, pilots, channel_map=None):
 
     put(16, 0x0b77)
     put(2, int(dependent))
-    put(3, 0)  # I0 or D0
+    put(3, substream)
     put(11, len(frame) // 2 - 1)
     if rate < 32000:
         put(2, 3)
@@ -137,21 +138,30 @@ def spectral_frame(rate, acmod, pilots, channel_map=None):
         put(2, (48000, 44100, 32000).index(rate))
         put(2, 3)
     put(3, acmod)
-    put(1, 0)  # no LFE
+    put(1, int(lfe))
     put(5, 16)
     put(5, 31)
-    put(1, int(dependent))
+    put(1, int(dependent and terminal))
     if dependent:
-        put(8, 0)  # final dependent, unity compr
+        if terminal:
+            put(8, 0)  # final dependent, unity compr
         put(1, 1)
         put(16, channel_map)
-    put(3, 0)   # no mixing, info or additional BSI
+    put(2, 0)  # no mixing or information metadata
+    put(1, int(complexity is not None))
+    if complexity is not None:
+        put(6, 1)
+        put(8, 1)  # extension type A
+        put(8, complexity)
     put(2, 2)   # per-block exponent strategies, no AHT
     put(10, 0)  # frame SNR, long blocks, no optional tools
-    put(6, 0)   # coupling off, then reuse that setting
+    if acmod > 1:
+        put(6, 0)   # coupling off, then reuse that setting
     for _ in pilots:
         put(2, 3)  # D45
     put(10 * count, 0)  # reuse through block 5
+    if lfe:
+        put(6, 32)  # D15, then reuse
     if not dependent:
         put(5 * count, 0)  # converter exponent strategies
     put(10, 1023)  # maximum SNR with exponent 0 selects 16-bit mantissas
@@ -167,12 +177,23 @@ def spectral_frame(rate, acmod, pilots, channel_map=None):
                 for _ in range(6):
                     put(7, 62)  # three zero exponent deltas
                 put(2, 0)
+            if lfe:
+                put(4, 0)
+                put(7, 62)
+                put(7, 62)
         if not dependent:
             put(1, 0)  # convsnroffste
         for row in pilots:
             for harmonic in row:
                 put_bits(frame, pos + 16 * (2 * harmonic - 1), 16, 3072)
             pos += 73 * 16
+        if lfe:
+            put(16, 1536)
+            put(6 * 16, 0)
+    if aux:
+        assert pos <= (len(frame) - 4 - len(aux)) * 8
+        frame[-4-len(aux):-4] = aux
+        frame[-4:-2] = ((len(aux) << 5) | 2).to_bytes(2, "big")
     frame[-2:] = eac3_crc(frame).to_bytes(2, "big")
     return frame
 

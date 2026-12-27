@@ -16,6 +16,8 @@
 
 `ElementId`、`SignalId`、原生 slot 与实际 PCM 存储顺序各自保留。遍历已确定的节目槽位时，唯一匹配的 LFE 消费对齐后的低频旁路，非 LFE 槽依次消费 JOC 行。bed instance、ISF 分量和 dynamic ordinal 保持各自类型；inactive 槽继续保有身份。源行与旁路均须被准确消费，原生节目次序有歧义时给出对应结果。
 
+[TS 102 366 表 E.1.4](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=128) 的第 14、15 位分别标识依赖子流中的 LFE2 和 LFE。[基础 PCM 测试](../../tests/eac3_dependent_tests.cpp)用 `chanmap=0x0213` 将两路不同的编码信号送到这两个位置。[TS 103 420 表 47](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=57) 的 JOC 输入仅列出一条可选 LFE 旁路，表 12 中的 OAMD 床标签 RC_LFE2 仍缺少对应的 JOC 来源约定。[会话测试](../../tests/c_api_metadata_tests.cpp)分别核对基础布局含 LFE2 时的 `incompatible_base_layout`，以及基础布局合格但 OAMD 声明 LFE2 或重复 LFE 时的 `unsupported_lfe_assignment`。
+
 `samples(SignalId)` 返回绑定后的实际 PCM。原生 object gain、位置、尺寸、zone、screen、snap、divergence、trim 和 priority 保存在 metadata 中，供各自的后续消费者执行。基础声道呈现仍有独立的消费路径。
 
 ## 两类时间记录

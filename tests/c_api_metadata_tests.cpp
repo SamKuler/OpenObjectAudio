@@ -842,6 +842,68 @@ void scene_timing(const ooa_api_v1& a, unsigned code, unsigned rate) {
     }
 }
 
+void continuous_scene_clock(const ooa_api_v1& a) {
+    // Keep the JOC sequence continuous. Only the first AU has a 90 kHz
+    // timestamp. All six PCM clocks and the PTS clock divide 70,560,000 Hz.
+    constexpr int64_t clock = 70560000;
+    constexpr ooa_time anchor{-3023, {1, 90000}, 1, 0};
+    const auto check_time = [](ooa_time time, int64_t ticks) {
+        CHECK(time.valid && time.ticks * time.time_base.num * clock == ticks * time.time_base.den);
+    };
+    struct Segment { unsigned rate, code, downmix; };
+    constexpr Segment segments[]{{48000, 0, 4}, {22050, 1, 4}, {44100, 1, 4},
+                                 {32000, 2, 0}, {16000, 2, 0}, {24000, 0, 4}};
+    ooa_decoder_config cfg{sizeof(cfg)};
+    cfg.intent = OOA_COMPLETE_SCENE;
+    ooa_decoder* decoder{};
+    CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
+    const auto stereo = metadata(2, lr, 19);
+    int64_t start = anchor.ticks * (clock / anchor.time_base.den);
+    unsigned accepted = 0;
+    int64_t delivered = 0;
+    for (unsigned i = 0; i < std::size(segments); ++i) {
+        const auto [rate, code, downmix] = segments[i];
+        const auto bytes = scene_unit(stereo, i + 1, downmix, 2, Lfe::none, code, rate <= 24000);
+        ooa_input input{sizeof(input)};
+        input.epoch = i ? i - 1 : 0;
+        input.bytes = bytes.data();
+        input.byte_count = bytes.size();
+        if (!i) input.pts = anchor;
+        uint64_t used{};
+        CHECK(a.decoder_push(decoder, &input, &used) == OOA_OK && used == bytes.size());
+        const bool last = i + 1 == std::size(segments);
+        if (last) CHECK(a.decoder_finish(decoder) == OOA_OK);
+        for (;;) {
+            ooa_frame* frame{};
+            const auto status = a.decoder_receive(decoder, &frame);
+            if (status == (last ? OOA_END : OOA_NEED_INPUT)) break;
+            if (status == OOA_CONFIG_CHANGED) {
+                if (i) start += 1536 * (clock / segments[i - 1].rate);
+                ooa_stream_config pending{sizeof(pending)};
+                CHECK(a.decoder_pending_config(decoder, &pending) == OOA_OK);
+                CHECK(accepted == i && pending.sample_rate == rate && pending.start_sample == delivered);
+                check_time(pending.pts, start);
+                CHECK(a.decoder_accept_config(decoder, pending.config_id, accepted) == OOA_OK);
+                ++accepted;
+                continue;
+            }
+            CHECK(status == OOA_OK && frame);
+            ooa_frame_info info{sizeof(info)};
+            CHECK(a.frame_info(frame, &info) == OOA_OK && accepted && info.epoch == accepted - 1);
+            const int64_t offset = info.start_sample - 1536 * int64_t(info.epoch);
+            check_time(info.pts, start + offset * (clock / segments[info.epoch].rate));
+            CHECK(info.source_pts.valid == (info.epoch == 0));
+            if (info.codec_valid.begin < info.codec_valid.end) {
+                CHECK(info.start_sample + info.codec_valid.begin == delivered);
+                delivered += info.codec_valid.end - info.codec_valid.begin;
+            }
+            a.frame_release(frame);
+        }
+    }
+    CHECK(accepted == std::size(segments) && delivered == 1536 * int64_t(accepted));
+    a.decoder_destroy(decoder);
+}
+
 } // namespace
 int main() {
     ooa_api_v1 a{};
@@ -866,6 +928,7 @@ int main() {
         programme_diagnostics(a);
         scene_diagnostics(a);
         if (a.abi_minor >= 125) {
+            continuous_scene_clock(a);
             scene_timing(a, 0, 24000);
             scene_timing(a, 1, 22050);
             scene_timing(a, 2, 16000);
