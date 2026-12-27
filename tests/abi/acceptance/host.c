@@ -276,6 +276,30 @@ static void ac4_programs(const ooa_api_v1* api) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 128
+static const char* express_lfe_bits(const ooa_api_v1* api) {
+    if (api->abi_minor < 21) return "null";
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_DTS_DECODE,
+                              .required_flags = OOA_DTS_NATIVE_EXPRESS};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    const ooa_status status = api->query_capability(&q, &info);
+    CHECK("dts.express", status == OOA_OK, "query native Express returned %d", status);
+    const int available = api->abi_minor >= 128 && info.supported;
+    const uint32_t widths[] = {OOA_DTS_EXPRESS_LFE16, OOA_DTS_EXPRESS_LFE24};
+    for (unsigned i = 0; i < 2; ++i) {
+        ooa_dts_config cfg = INIT(ooa_dts_config);
+        cfg.presentation = OOA_DTS_NATIVE_EXPRESS_V1;
+        cfg.required_flags = widths[i];
+        ooa_dts_reader* reader = NULL;
+        const ooa_status result = api->dts_create(&cfg, &reader);
+        CHECK("dts.express_lfe", available ? result == OOA_OK && reader : result == OOA_UNSUPPORTED && !reader,
+              "ABI 1.%u Express LFE flag %u returned %d", api->abi_minor, widths[i], result);
+        if (reader) api->dts_destroy(reader);
+    }
+    return available ? "true" : "false";
+}
+#endif
+
 static void capabilities(const ooa_api_v1* api) {
     int statuses[CAP_PROBES];
     int supported[CAP_PROBES];
@@ -319,6 +343,9 @@ static void capabilities(const ooa_api_v1* api) {
 #if OOA_ABI_MINOR >= 119
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
+#endif
+#if OOA_ABI_MINOR >= 128
+    const char* lfe_bits = express_lfe_bits(api);
 #endif
 #if OOA_ABI_MINOR >= 127
     const char* group_downmix = flag_query(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX,
@@ -402,6 +429,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 128
+    printf(",\"dts_express_lfe_bits\":%s", lfe_bits);
 #endif
 #if OOA_ABI_MINOR >= 127
     printf(",\"mpegh_fd_group_downmix\":%s", group_downmix);

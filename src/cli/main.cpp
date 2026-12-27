@@ -1341,6 +1341,7 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"dts_native_xch", api.abi_minor >= 19 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_XCH)},
                      {"dts_native_hra", api.abi_minor >= 20 && supports(api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_HRA)},
                      {"dts_native_express", dts_hd_supported(api, native_express)},
+                     {"dts_express_lfe_bits", api.abi_minor >= 128 && dts_hd_supported(api, native_express)},
                      {"dts_native_express_stereo", dts_hd_supported(api, express_stereo)},
                      {"dts_express_presentation_selection", express_selection_supported(api)},
                      {"dts_exss_presentation_selection", exss_selection_supported(api)},

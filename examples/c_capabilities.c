@@ -144,6 +144,8 @@ int main(void) {
         supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_DOWNMIX_EQ) ? "true" : "false");
     printf(",\"mpegh_fd_active_downmix\":%s", api.abi_minor >= 124 &&
         supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_ACTIVE_DOWNMIX) ? "true" : "false");
+    printf(",\"dts_express_lfe_bits\":%s", api.abi_minor >= 128 &&
+        supports(&api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_EXPRESS) ? "true" : "false");
     printf(",\"mpegh_fd_group_downmix\":%s", api.abi_minor >= 127 &&
         supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX) ? "true" : "false");
     printf(",\"mpegh_fd_baseline\":%s", api.abi_minor >= 126 &&
