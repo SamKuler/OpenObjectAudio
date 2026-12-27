@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from dts_express import run, wrap
-from dts_lbr_short_grid import SILENCE, add_impulse, envelope, reference
+from dts_lbr_short_grid import SILENCE, add_impulse, balance_cases, balance_image, envelope, reference
 from fixtures.dts_lbr_residual import chunk, le
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -115,6 +115,7 @@ def cross_frame(tool, ffmpeg, pdf):
         from fixtures.dts_lbr_tonal_reference import check_tones, measure_window, read_tables
         tables = read_tables(pdf)
         extended_tones(tool, tables)
+        sustained_balance(tool, ffmpeg, tables)
     for rate in RATES:
         size = frame_size(rate)
         if pdf:
@@ -176,6 +177,87 @@ def extended_tones(tool, tables):
             assert run(tool, data, mode, preroll=8)[1] == raw[8 * size * len(speakers) * 4:]
             print(f'{rate} Hz flags={bandwidth:#04x} {mode}: {len(raw) // 4} extended samples, '
                   f'minimum direct SNR {min(scores):.2f} dB')
+
+
+def sustained_payload(pulses):
+    # 500 Hz bands, profile 0xe0. Pack band 4 with three base-5 digits
+    # per word. The other bands through 27 carry explicit zero samples.
+    five = '0' + le(62, 7) * 43
+    three = '0' + le(121, 8) * 26
+    digits = [2 + 2 * int(x) for x in pulses] + [2]
+    active = '0' + ''.join(le(25 * a + 5 * b + c, 7)
+                           for a, b, c in zip(digits[::3], digits[1::3], digits[2::3]))
+    independent = ('0' * 8 + five * 2) * 2
+    high = le(0xe0, 8) + le(8, 4) * 64 + independent + envelope(12) * 4 + '0' * 24
+    first = le(8, 4) * 16 + independent + '0' * 8
+    first += '1' * 8 + le(0x96, 8) + active + '1' * 8 + '0' * 8 + five
+    second = '0' * 16
+    for b in range(6, 28):  # End at the 14 kHz split, leaving 28..31 unallocated.
+        detail = 8 if b < 12 else 8 * (32 - 12) if b == 12 else 0
+        second += le(b, 5) + '1' * detail + '0' * 8 + (five if b == 6 else three)
+    return chunk(64, high) + chunk(80, first) + chunk(96, second)
+
+
+def sustained_balance(tool, ffmpeg, tables):
+    import numpy as np
+    from fixtures.dts_lbr_tonal_reference import overlap, polynomial_window, synthesis_window
+
+    cases = balance_cases() + [(0, 1.)]
+    grid = envelope(12) * 4 + envelope(24) + envelope(0) * 6 + '11' * 28
+    controls = [chunk(48, grid + balance_image(code, 32)) for code, _ in cases]
+    pulses = np.zeros(128)
+    pulses[[0, 8, 24, 40, 57, 78, 96, 113, 127]] = [1, -1, -1, 1, 1, -1, -1, 1, 1]
+    # The right channel changes sign every time a 16-sample MS bit is set.
+    # The left interpolates from the previous frame's final balance.
+    gains = np.array([1.] + [gain for _, gain in cases])
+    t = np.arange(128)
+    left = gains[:-1, None] + np.diff(gains)[:, None] * np.minimum(t / 32, 1)
+    right = np.broadcast_to(1 - 2 * ((0x96 >> (t // 16)) & 1), left.shape)
+    values = (np.stack((left, right)) * pulses * 0.875 * 2**10.25).reshape(2, -1)
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(values, ((0, 0), (4, 0))), 8, axis=1)
+    w = polynomial_window(4, 0.5)
+    basis = np.cos(np.pi / 4 * np.outer(np.arange(8) + 2.5, np.arange(4) + 0.5))
+    short = (windows[:, ::4] * np.r_[w, w[::-1]]) @ basis
+    for rate, flags, n in ((32000, 0x14, 128), (48000, 4, 192)):
+        native, external = [], []
+        size = 32 * n
+        frames = len(cases) * size
+        for sign in (1, -1, 0):
+            payload = sustained_payload(sign * pulses)
+            data = b''.join(wrap(image + payload, groups=2, flags=flags, sample_code=RATES[rate],
+                                 bitrate=256000, static=i == 0, init=2 if not i else (1 if n == 128 else i % 2))
+                            for i, image in enumerate(controls))
+            if n == 128:
+                _, actual, other = decode(tool, ffmpeg, data, rate, STEREO, frames)
+                external.append(np.asarray(other, dtype=float))
+            else:
+                meta, raw = run(tool, data)
+                assert meta['frames'] == frames and meta['sample_rate'] == rate
+                assert meta['speakers'] == STEREO and not meta['fallback_units']
+                actual = planes(raw, 2)
+                if sign == 1:
+                    assert run(tool, data, preroll=32)[1] == raw[32 * size * 8:]
+            native.append(np.asarray(actual, dtype=float))
+
+        # Project only the four spectral lines of band 4. The half-difference
+        # cancels substitution noise even when it depends on absolute amplitude.
+        phase = np.pi / n * np.outer(np.arange(4) + 16.5, np.arange(2 * n) + 0.5 + n / 2)
+        blocks = (short @ np.cos(phase)) * 2**-24 / np.sqrt(32)
+
+        def scores(outputs, window):
+            expected = overlap(blocks, window)
+            pos, neg, zero = outputs
+            error = np.stack((pos - zero, (pos - neg) / 2)) - expected
+            ratio = (expected**2).sum(axis=1) / (error**2).sum(axis=2)
+            return 10 * np.log10(ratio.min(axis=1))
+
+        direct = scores(native, synthesis_window(tables, n))
+        assert min(direct) > 130, (rate, direct)
+        print(f'{rate} Hz 32 bands: {native[0].size} samples, zero / opposite SNR '
+              f'{direct[0]:.2f} / {direct[1]:.2f} dB')
+        if external:
+            diagnostic = scores(external, polynomial_window(n, n / 1536))
+            print(f'  FFmpeg offset, zero / opposite SNR {diagnostic[0]:.2f} / {diagnostic[1]:.2f} dB')
 
 
 def mono_split(rate):

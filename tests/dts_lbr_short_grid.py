@@ -245,32 +245,41 @@ def spatial(tool, ffmpeg):
         run(tool, stream(48000, 2, 4, (grid + suffix, high, first, '')), reject=True)
 
 
+def balance_image(code, bands):
+    # Table 9-60. The first left group uses a minimum plus a VLC.
+    # The right channel and every later group stay at unity.
+    delta, symbol = ((0, '01'), (16, '0011010011100'), (23, '0011010011110'))[code // 16]
+    return le(code - delta, 4) + le(0, 4) + symbol * 4 + '01' * (2 * bands - 4)
+
+
+def balance_cases():
+    # Signed quarter-octaves from isolated FFmpeg 9.1 impulse ratios.
+    steps = (1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23, 27, 31, 35, 39)
+    gains = [1., 1.] + [2 ** (sign * q / 4) for q in steps for sign in (1, -1)]
+    gains += [gains[30], 2 ** (-43 / 4), 0.]
+    return list(zip([*range(34), 35], gains))
+
+
 def balance_range(tool, ffmpeg):
     # Isolate the transfer function in one shared band group. The right channel
     # stays at unity. Both pulses arrive after the first 32-sample ramp.
     grid, high, first, second = layers(48000, 2, 8, shared=True, left=((40, 1, 20), (79, -1, 20)))
 
     def unit(code, init):
-        # Table 9-60. Encode the sum of a four-bit minimum and a VLC.
-        delta, symbol = ((0, '01'), (16, '0011010011100'), (23, '0011010011110'))[code // 16]
-        image = le(code - delta, 4) + le(0, 4) + symbol * 4 + '01' * 12
+        image = balance_image(code, 8)
         return wrap(pair_chunks((grid + image, high, first, second)), groups=2, flags=0x10,
                     bitrate=64000, init=init, static=init == 2)
 
-    # Signed quarter-octaves from isolated FFmpeg 9.1 impulse ratios.
-    steps = (1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23, 27, 31, 35, 39)
-    gains = [1., 1.] + [2 ** (sign * q / 4) for q in steps for sign in (1, -1)]
-    gains += [gains[30], 2 ** (-43 / 4), 0.]
-    codes = [*range(34), 35]
-    synced = b''.join(unit(code, 1 if i else 2) for i, code in enumerate(codes))
-    alternate = b''.join(unit(code, i % 2 if i else 2) for i, code in enumerate(codes))
+    cases = balance_cases()
+    synced = b''.join(unit(code, 1 if i else 2) for i, (code, _) in enumerate(cases))
+    alternate = b''.join(unit(code, i % 2 if i else 2) for i, (code, _) in enumerate(cases))
 
     def measure(pcm, minimum_db):
         samples = array('f', pcm)
         if sys.byteorder == 'big':
             samples.byteswap()
-        assert len(samples) == 8192 * len(codes)
-        for i, (code, gain) in enumerate(zip(codes, gains)):
+        assert len(samples) == 8192 * len(cases)
+        for i, (code, gain) in enumerate(cases):
             frame = samples[8192 * i:8192 * (i + 1)]
             reference = [v * gain for v in frame[1::2]]
             assert any(frame[1::2])
