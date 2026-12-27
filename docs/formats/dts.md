@@ -190,16 +190,17 @@ ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0
 
 [TS 102 114 §7.5.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=98)把节目活动掩码列为编码流静态字段。OOA 另支持连续节目在分段边界重新声明主轨和补充资产，按新目录中最低的活动逻辑 ID 确定主轨。例如节目从 `0x03` 切到 `0x07` 再切到 `0x05`，资产 0 始终为主轨，资产 2 在第二段加入，在第三段接替资产 1 成为首个混音级。
 
-- 切换发生在各路 Core 的共同分组边界。切入 AU 的各层须显式声明目录，前后均有至少两个活动资产。输出采样率、扬声器顺序、参考时钟和 AU 时长保持一致。
+- 切换发生在各路 Core 的共同分组边界。切入 AU 的各层须显式声明目录，前后均有至少两个活动资产。参考时钟、AU 时长和输出扬声器顺序保持一致。
+- 首个物理 AU 的主轨确定输出采样率，即使该 AU 仅用于预卷。启用[异频转换](#异频资产)后，混音器把后续的异频音轨转到这一采样率。例如 96 kHz 主轨退出、两路 48 kHz 音轨继续播放时，先把两路分别升到 96 kHz，再按新的主副顺序应用增益。关闭转换时，各路均须与输出同频。
 - `0x05 → 0x06` 将主轨从资产 0 换为资产 1，资产 2 继续混入。新主轨用自己的初始缩放，省略缩放时使用单位增益。主轨的每个声道位置都须与原输出相符，即使两个目录的声道数相同。
 - 连续活动的资产按逻辑 ID 保留解码、XLL 预取与采样率转换历史。保持主副角色时沿用已有增益。资产从补充声道改作主床时须显式声明主床缩放。新加入、重新启用或从主床转为补充声道时须给出直接相加或完整矩阵控制。变更角色的第一点使用新系数，DRC 按当期的活动资产和混音顺序计算。
 - 独立 XLL 可以从当期同步位置进入。首帧须完整、零初始延迟、独立于 Core，允许携带后续帧的预取数据。已声明过的 ID 在停用期间和重新启用时须保持独立 XLL 的流 ID、采样率、路数及扬声器映射。ExSS 省略扬声器掩码时，重新启用的声道床须与该 ID 上次实际解码的扬声器顺序一致。持续播放中的 XLL 流 ID 变化仍按[切流规则](#混音中的-xll-延迟)处理。
 - 首次出现在目录中的纯内嵌 Core 可以从完整帧加入，要求 [HFLAG 为 0](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=30)。OOA 将这条新音轨的 QMF、LFE 滤波历史初始化为零。HFLAG 只控制 ADPCM 预测，已在目录中传输的停用 Core 恢复播放还需要旧合成历史，此类切入返回 `unsupported_dts_mix_asset_history`。只有补充资产带描述符时，前置 Core 仍占用逻辑 ID 0，其他节目引用的 Core 同样计入历史。
-- 退出的资产只参与退出前的混音。转换器按该段结尾排完 FIR 窗口，重新加入时从新段起点转换。首次发生异频转换后，读取器继续保留一组，至 `dts_finish` 排空。每组的 `exss_mix_lookahead_samples` 只表示本组 FIR 前瞻，恢复同频时为 0。
+- 退出的资产只参与退出前的混音。转换器按该段结尾排完 FIR 窗口，重新加入时从新段起点转换。首次发生异频转换后，读取器继续保留一组，至 `dts_finish` 排空。每组的 `exss_mix_lookahead_samples` 只表示本组 FIR 前瞻，各路采样率都与输出相同时为 0。
 
 [分段回归](../../tests/dts_exss_chain.py)用不同幅度的波形检查主副互换、快照和排空。`exss.asset` 与 `exss_asset_mask` 描述已交付组。命令行摘要的 `asset_index` 取最后一个交付组的主轨，`asset_mask` 为交付组的并集。
 
-宿主和 `ooa inspect` 按交付组报告活动掩码、DRC 和 XLL 状态。`ooa streams decode dts-mix` 对正式交付区间的资产掩码取并集，对前瞻取最大值。[混音测试](../../tests/dts_exss_mix.py)核对共享音轨的合成、矩阵和分段滤波输出。[跨子流测试](../../tests/dts_exss_chain.py)核对分片组内结束预卷、预取时克隆和各组字节归属。
+宿主和 `ooa inspect` 按交付组报告活动掩码、DRC 和 XLL 状态。`ooa streams decode dts-mix` 对正式交付区间的前瞻取最大值。[混音测试](../../tests/dts_exss_mix.py)核对分片 Core 升为主轨又转回补充轨时的滤波历史、矩阵与增益，以及 XLL 切流后的整段静音和淡入。[宿主测试](../../tests/dts_mix_host_cli.py)覆盖全组资产更替、克隆和重置。[区间测试](../../tests/dts_mix_seek.py)比较首个可听 AU 已更换主轨时的连续输出、分片 MP4 编辑和重复跳读。
 
 ### 由矩阵分配的补充信号
 
@@ -269,7 +270,7 @@ ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 
 ### 异频资产
 
-一个 AU 中的各路资产共用 ExSS 参考时钟，解码后的 PCM 时长须相同。混音器按最低活动逻辑 ID 的采样率输出。ABI 1.49 支持 48 ↔ 96 kHz，1.50 追加 44.1 ↔ 88.2 kHz。1.94 起，同一行内的资产可双向转换，也可同时混合多种采样率。每路在连续读取期间保持采样率固定。
+一个 AU 中的各路资产共用 ExSS 参考时钟，解码后的 PCM 时长须相同。混音器按[首个 AU 中最低活动逻辑 ID](#分段切换混音资产)的采样率输出。ABI 1.49 支持 48 ↔ 96 kHz，1.50 追加 44.1 ↔ 88.2 kHz。1.94 起，同一行内的资产可双向转换，也可同时混合多种采样率。连续活动的同一逻辑资产保持采样率固定。
 
 | 参考时钟 | ExSS 资产采样率（kHz） | 低采样率端前瞻 L | Kaiser β | 通带上限占低采样率的比例 |
 | --- | --- | --- | --- | --- |
@@ -287,7 +288,7 @@ ooa streams decode dts-mix film.mkv mix.f32le --coded-stream 1 --presentation 0 
 - 异频混音保留一组音频，收齐下一组时交付。普通节目每组一个 AU，[分片 Core](#内嵌-core-分片) 在各路共同边界分组。结尾按静音延拓滤波窗口，排出最后一组。
 - 预卷 AU 同样送入转换器以建立滤波历史，初始等待期间的 XLL 预卷按完整 AU 的时长推进滤波器。显式静音的资产在重采样后保持静音，避免下一帧的声音进入静音末尾。
 
-全程同频的节目在本组收齐后立即输出，前瞻为 0。`ooa streams` 仅在发生转换时给出 `"exss_resampled":true` 和前瞻样本数。`ooa tracks` 在节目中、`ooa inspect` 在帧中、`ooa render` 在输入信息中报告前瞻。
+全程同频的节目在本组收齐后立即输出，前瞻为 0。`ooa streams` 仅在发生转换时给出 `"exss_resampled":true` 和前瞻样本数。`ooa tracks` 列出探测到的节目前瞻。`ooa inspect` 和 `ooa render` 在输入信息中报告首个交付组的前瞻，`ooa inspect` 另逐组报告。
 
 [验证记录](../VALIDATION.md#exss-异频混音)列出滤波器频响、逐声道 PCM、预卷、快照和容器回读结果。滤波器参数属于 OOA 的混音规则。
 
@@ -312,7 +313,7 @@ ooa streams decode dts-mix main.dts mix.f32le --presentation 0 --external second
 
 摘要的 `external` 字段按两种采样率计数。
 
-- 第二路的 `sample_rate` 和 `frames` 取自所选节目的主资产。节目内部异频混音时，`exss_mix_lookahead_samples` 按此采样率计数。
+- 第二路的 `sample_rate` 和 `frames` 采用所选节目的输出时钟。节目内部异频混音时，`exss_mix_lookahead_samples` 按此采样率计数。
 - `mixed_frames`、`trailing_frames` 和跨族转换的 `lookahead_samples` 按最终输出采样率计数。前瞻表示滤波器需要的未来样本，输出时间戳保持对齐。
 
 [文件 ABI 1.2](../FILE_IO.md#文件混音与分支播放) 与 [Python](../PYTHON.md#dts-exss-混音) 可直接接收 PCM。命令行使用 `ooa streams decode dts-mix`。[转换器测试](../../tests/dts_clock_resampler_tests.cpp)和[节目测试](../../tests/dts_exss_external_mix.py)的结果见[验证记录](../VALIDATION.md#exss-附加独立节目)。

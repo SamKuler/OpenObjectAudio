@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Seek a mixed-rate ExSS programme on the primary asset's edited PCM clock."""
+"""Seek a mixed-rate ExSS programme on its original output clock."""
 import json
 from pathlib import Path
 import re
@@ -216,6 +216,38 @@ class MixSeek(unittest.TestCase):
                 self.raw.write_bytes(b''.join(self.units(rate, count, preroll=True)))
                 flat, _ = self.render(self.raw, rate, '2.0', options)
                 self.assertTrue(pcm == flat, 'grouping changed the primed mix')
+
+    def test_handoff_during_xll_preroll(self):
+        # The first primary leaves before the first audible AU. The
+        # prefetched replacement, edits and checkpoints all keep its clock.
+        data = (self.root / 'xll-96.dts').read_bytes()
+        size = len(data) // 3
+        high = tuple(data[i:i + size] for i in range(0, len(data), size)) * 4
+        low = ((self.root / 'xll-stereo.dts').read_bytes(),) * len(high)
+        masks = (7, 6, 6, 7, 6, 7, 7, 6, 7, 7, 6, 6)
+        for rate, bed, promoted in ((48000, low, high), (96000, high, low)):
+            with self.subTest(rate=rate):
+                first = xll_parts(bed, kind=17, buffered=False)
+                second = xll_parts(promoted, kind=17)
+                units = tuple(mix_au(parts, (None, Direct(61, secondary=False), Direct(61)), masks=(mask,),
+                                     rates=(rate, 144000 - rate, 48000), order=(2, 0, 1))
+                              for parts, mask in zip(zip(first, second, self.low), masks))
+                self.raw.write_bytes(b''.join(units))
+                full, _ = self.render(self.raw, rate, '2.0', ())
+                ticks = 512 * rate // 48000
+                count = (len(units) - 1) * ticks
+                opts = ('--dts-start-at-xll',)
+                _, last = self.compare(self.raw, rate, count, 2 * ticks, options=opts, expected=full[ticks * 8:])
+                self.assertGreater(last['checkpoint_frame'], 0)
+                # The movie starts inside the second active set and replays
+                # the same cut after a jump forward to the new primary.
+                edits = ((777, 1123), (5160, 700), (777, 1123))
+                track = Track(units, 512, 48000, DDTS, 48000, edits, fourcc=b'dtsh')
+                path = self.root / 'handoff.mp4'
+                path.write_bytes(movie(track, movie_clock=48000, fragmented=True, fragment_size=2)[0])
+                factor = rate // 48000
+                expected = b''.join(clip(full, a * factor, (a + n) * factor, 2) for a, n in edits)
+                self.compare(path, rate, count, edits[0][1] * factor, expected=expected, options=opts)
 
     def test_container_edits(self):
         count = 12

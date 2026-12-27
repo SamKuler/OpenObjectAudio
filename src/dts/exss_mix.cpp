@@ -307,10 +307,10 @@ struct AssetHistory {
 // arithmetic waits for the lookahead of a resampled voice.
 struct Stage {
     unsigned voice{};
-    DtsPcmResult pcm; // Empty when the voice is resampled.
+    DtsPcmResult pcm;
     Gains previous, current;
     StageLevels level;
-    bool last{}, muted{};
+    bool last{};
 };
 
 struct Pending {
@@ -366,20 +366,26 @@ struct ExssMixDecoder::State {
         duration = hd.duration_samples;
     }
 
-    // Every voice covers the same interval. Report the longest FIR support
-    // on the primary clock, independent of descriptor order.
-    unsigned check_clock(Voice& voice, const DtsPcmResult& pcm, const DtsPcmResult& primary, bool convert) {
+    // Every voice, including a replacement primary, spans one interval on
+    // the original output clock. Its filter follows the voice across roles.
+    unsigned align(Voice& voice, DtsPcmResult& pcm, unsigned frames, bool convert, bool waiting) {
         if (voice.rate == rate) {
-            if (pcm.frames != primary.frames) throw "unsupported_dts_mix_clock"sv;
+            if (pcm.frames != frames) throw "unsupported_dts_mix_clock"sv;
             return 0;
         }
-        if (!convert || std::uint64_t{pcm.frames} * rate != std::uint64_t{primary.frames} * voice.rate)
+        if (!convert || std::uint64_t{pcm.frames} * rate != std::uint64_t{frames} * voice.rate)
             throw "unsupported_dts_mix_clock"sv;
         auto& filters = voice.resamplers;
         if (filters.empty() || filters.back().channels() != pcm.channels) {
             if (!filters.empty()) filters.back().end();
             filters.emplace(voice.rate, rate, pcm.channels);
         }
+        // Layout-only XLL preroll advances the input clock in silence.
+        auto input = std::move(pcm.pcm);
+        if (waiting) input.resize(pcm.frames * pcm.channels);
+        filters.back().push(input);
+        pcm.sample_rate = rate;
+        pcm.frames = frames;
         return filters.back().output_lookahead();
     }
 
@@ -461,10 +467,9 @@ struct ExssMixDecoder::State {
             voice.channels = pcm.channels;
             if (!voice.rate) voice.rate = pcm.sample_rate;
             if (voice.rate != pcm.sample_rate) throw "unsupported_dts_mix_clock"sv;
-            if (primary) {
-                if (!rate) rate = pcm.sample_rate;
-                if (pcm.sample_rate != rate) throw "unsupported_dts_mix_clock"sv;
-            } else batch.lookahead = std::max(batch.lookahead, check_clock(voice, pcm, output, convert));
+            if (!rate) rate = pcm.sample_rate; // First primary, including preroll.
+            const auto frames = primary ? exss_samples(duration, clock, rate).value_or(0) : output.frames;
+            batch.lookahead = std::max(batch.lookahead, align(voice, pcm, frames, convert, waiting_layout != nullptr));
             // Asset metadata describes the decoded presentation. Only use
             // Core coefficients when the asset has no DRC of its own.
             auto codes = asset.drc;
@@ -520,13 +525,7 @@ struct ExssMixDecoder::State {
                 if (resize) step.previous.send = current.send;
                 step.current = current;
             }
-            if (!voice.resamplers.empty()) {
-                // A layout-only XLL preroll still spans a full interval on
-                // this voice's input clock. Its FIR history starts silent.
-                if (waiting_layout) pcm.pcm.resize(pcm.frames * pcm.channels);
-                voice.resamplers.back().push(pcm.pcm);
-                step.muted = xll.muted_mask & bit;
-            } else step.pcm = std::move(pcm);
+            step.pcm = std::move(pcm);
             if (update) voice.gains = std::move(next);
         }
         // The preceding Core can be an implicit ID 0 in another programme.
@@ -545,8 +544,19 @@ struct ExssMixDecoder::State {
 
     // Apply the primary scale and add each stage at the output rate. A
     // resampled voice is read even in preroll to keep its position.
-    DtsPcmResult mix(Pending& pending) {
+    DtsPcmResult mix(Pending& pending, unsigned primary) {
+        const auto receive = [&](unsigned id, DtsPcmResult& pcm) {
+            auto& filters = voices.at(id).resamplers;
+            if (filters.empty()) return;
+            auto& filter = filters.front();
+            pcm.pcm = filter.read(pcm.frames);
+            if (filter.ended() && !filter.available()) filters.pop();
+            // FIR support straddles AU boundaries. Preserve an explicit XLL
+            // mute even when the neighbouring intervals are audible.
+            if (pending.xll.muted_mask & (1u << id)) std::ranges::fill(pcm.pcm, 0.0f);
+        };
         auto& output = pending.output;
+        receive(primary, output);
         if (pending.scaled && !pending.preroll) {
             for (unsigned i = 0; i < output.frames; ++i)
                 for (unsigned c = 0; c < output.channels; ++c)
@@ -554,16 +564,7 @@ struct ExssMixDecoder::State {
                         ramp(pending.prior[c], pending.next[c], i, output.frames) * 0x1p-15f;
         }
         for (auto& step : pending.stages) {
-            auto& filters = voices.at(step.voice).resamplers;
-            if (!filters.empty()) {
-                auto& filter = filters.front();
-                step.pcm.channels = filter.channels();
-                step.pcm.pcm = filter.read(output.frames);
-                if (filter.ended() && !filter.available()) filters.pop();
-                // FIR support straddles AU boundaries. Keep an explicit XLL
-                // mute silent while applying the stage's main and post gains.
-                if (step.muted) std::ranges::fill(step.pcm.pcm, 0.0f);
-            }
+            receive(step.voice, step.pcm);
             if (!pending.preroll) combine(output, step.pcm, step.previous, step.current, step.last, step.level);
         }
         return std::move(output);
@@ -611,8 +612,9 @@ bool ExssMixDecoder::missing_xll() const noexcept {
 
 DtsPcmResult ExssMixDecoder::deliver(Group& ready) {
     DtsPcmResult output;
+    const unsigned primary = std::countr_zero(ready.mask);
     for (auto& interval : ready.intervals) {
-        auto pcm = state_->mix(interval);
+        auto pcm = state_->mix(interval, primary);
         if (interval.preroll) continue;
         if (!output) output = std::move(pcm);
         else CoreGroup::append(output, pcm);
@@ -621,7 +623,7 @@ DtsPcmResult ExssMixDecoder::deliver(Group& ready) {
 
     // Publish only the delivered intervals. The incoming group may have
     // a different size, DRC curve or XLL recovery state.
-    selection_.asset_id = std::countr_zero(ready.mask);
+    selection_.asset_id = primary;
     state_->delivered_mask = ready.mask;
     state_->delivered_lookahead = ready.lookahead;
     if (ready.intervals.size() > 1) state_->delivered = ready.aus;

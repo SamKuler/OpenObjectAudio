@@ -100,7 +100,7 @@ class MixedAudio(unittest.TestCase):
         return frames(data, report['channels'])
 
     def compare(self, units, expected, *, index=0, mask=3, ticks=512, rate=48000, percent=None, preroll=0,
-                lookahead=0, relative=None):
+                lookahead=0, relative=None, last_primary=None):
         opts = ('--presentation', str(index))
         if percent is not None:
             opts += ('--mix-drc', str(percent))
@@ -110,8 +110,10 @@ class MixedAudio(unittest.TestCase):
         # Voices on one clock keep the immediate, unconverted mix.
         self.assertEqual(report.get('exss_resampled', False), bool(lookahead))
         self.assertEqual(report.get('exss_mix_lookahead_samples', 0), lookahead)
+        if last_primary is None:
+            last_primary = (mask & -mask).bit_length() - 1
         self.assertEqual((report['presentation'], report['asset_index'], report['asset_mask']),
-                         (index, (mask & -mask).bit_length() - 1, mask))
+                         (index, last_primary, mask))
         self.assertEqual((report['sample_rate'], report['frames'], report['channels']),
                          (rate, ticks * (len(units) - preroll), len(expected[0])))
         self.assertEqual(report['access_units'], len(units) - preroll)
@@ -1511,8 +1513,78 @@ class MixedAudio(unittest.TestCase):
         surround = part('xll-switch.dts', 8)
         height = part('xll-top-front.dts', 8)
         self.decode(join(surround, surround, n=8), '--presentation', '0')
-        for units in (join(surround, height, n=8), join(stereo, part('xll-96.dts', 2, 96000), rate=96000)):
-            self.decode(units, '--presentation', '0', reject=True)
+        self.decode(join(surround, height, n=8), '--presentation', '0', reject=True)
+
+        # Only the second interval needs conversion. Its new primary must
+        # honour the first bed's clock even if all of AU 0 was preroll.
+        units = join(stereo, part('xll-96.dts', 2, 96000), rate=96000)
+        first = frames(self.decode([(self.root / 'xll-stereo.dts').read_bytes()], mode='xll')[1])
+        second = frames(self.decode(self.high_units()[:1], mode='xll')[1])
+        main = list(first) + resample(second, 96000, 48000)
+        expected = [(x + u, y + v) for (x, y), (u, v) in zip(main, self.source(self.cores[:2]))]
+        self.compare(units, expected, mask=7, last_primary=1, lookahead=40, relative=1e-6)
+
+    def test_promoted_split_core(self):
+        # The same Core changes from a swapped send to the primary and
+        # back. Both Core clocks and their FIR histories span both cuts.
+        high = self.high_units() * 2
+        cores = self.cores * 2
+        extra = self.alt * 2
+        split_core = alignment_parts(cores, 2, kind=19, mix=True)
+        units = []
+        for i, (bed, part, aux) in enumerate(zip(high, split_core, extra)):
+            # Prefetch another XLL frame just before the bed leaves. The
+            # returning bed must start at AU 4 with a fresh receive queue.
+            data = split(bed)[1] + (split(high[2])[1] if i == 1 else b'')
+            stem = asset(b'', kind=17, static=False, extra=data)
+            if i < 2:
+                control = Matrix(61, IDENTITY[::-1])
+            elif i < 4:
+                control = Direct((0, 61 if i == 2 else 0), secondary=False)
+            else:
+                control = Direct(61, secondary=False)
+            units.append(mix_au((stem, part, aux), (None, control, Direct(61)),
+                                masks=(6 if i in (2, 3) else 7,), rates=(96000, 48000, 48000),
+                                order=(2, 1, 0) if i % 2 else (0, 1, 2)))
+        expected = []
+        main = frames(self.decode(high, mode='xll')[1])
+        send = resample(self.source(cores), 48000, 96000)
+        retained = resample(self.source(extra), 48000, 96000)
+        for i, ((x, y), (l, r), (u, v)) in enumerate(zip(main, send, retained)):
+            at, sample = divmod(i, 1024)
+            if at < 2:
+                l, r = r, l
+            elif at < 4:
+                x = y = l = 0
+                if at == 3:
+                    r *= 1 - sample / 1024
+            expected.append((x + l + u, y + r + v))
+        for skip in (0, 2):
+            self.compare(units, expected[skip * 1024:], mask=7, preroll=skip, ticks=1024, rate=96000,
+                         lookahead=80, relative=1e-6)
+
+    def test_promoted_xll_mute(self):
+        # At the cut ID 1 becomes the primary and changes XLL stream ID.
+        # Silence covers the entire AU, including both FIR edges. The fade
+        # is applied on the native 96 kHz clock before decimation.
+        high = self.high_units()
+        segments = (xll_parts(high[:1], kind=17, buffered=False) +
+                    xll_parts(high[1:], kind=17, buffered=False, stream_id=1))
+        stereo = (self.root / 'xll-stereo.dts').read_bytes()
+        bed, = xll_parts([stereo], kind=17, buffered=False)
+        units = [mix_au((bed, stem, core), (None, Direct(61, secondary=False), Direct(61)),
+                        masks=(6 if i else 7,), rates=(48000, 96000, 48000))
+                 for i, (stem, core) in enumerate(zip(segments, self.cores))]
+        lossless = frames(self.decode(high, mode='xll')[1])
+        silence = [(0., 0.)] * 512
+        faded = [(l * i / 1023, r * i / 1023) for i, (l, r) in enumerate(lossless[2048:])]
+        main = resample(list(lossless[:1024]) + silence * 2 + faded, 96000, 48000)
+        main[512:1024] = silence
+        bed = list(frames(self.decode([stereo], mode='xll')[1])) + silence * 2
+        expected = [(x + l + u, y + r + v)
+                    for (x, y), (l, r), (u, v) in zip(bed, main, self.source(self.cores))]
+        report = self.compare(units, expected, mask=7, last_primary=1, lookahead=40, relative=1e-6)
+        self.check_xll(report, 3, muted=2, faded=2)
 
     def test_segment_xll_exit_after_preroll(self):
         # ID 2 is still acquiring XLL at the end of the first segment.

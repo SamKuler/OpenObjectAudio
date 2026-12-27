@@ -2,7 +2,7 @@
 """DTS-HD mix delivery on raw, laced and edited timelines."""
 import argparse
 from pathlib import Path
-from struct import pack
+from struct import iter_unpack, pack
 import subprocess
 import sys
 import tempfile
@@ -16,6 +16,7 @@ from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
 from fixtures.dts_embedded import CLOCKS, alignment_parts, low_rate_core, omit_static, reference_clock, split
 from fixtures.dts_mix import Direct, matrix_programme, mix_au, stereo_mix, xll_parts
+from fixtures.mix_resample import resample
 
 
 MIX = ('--dts-native-mix', '--presentation', '0')
@@ -238,6 +239,55 @@ class HostMix(unittest.TestCase):
             self.assertEqual((meta.exss_asset_mask, meta.exss_core_aus, meta.access_unit_bytes,
                               meta.exss_mix_lookahead_samples), (7, 2, sum(map(len, units[i:i + 2])), ahead))
             return b''.join(pack('<ff', *pair) for pair in zip(*frame.copy().planes))
+
+    def test_handoff_without_original_clock(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        # Both 48 kHz voices retire together. The 96 kHz pair has no
+        # shared voice with the old segment to anchor the output clock.
+        low, = xll_parts([(self.root / 'xll-stereo.dts').read_bytes()], kind=17, buffered=False)
+        high = xll_parts(self.high, kind=17, buffered=False)
+        masks = (3, 12, 12, 3, 12)
+        units = [mix_au((low, low, part, part), (None, Direct(61), None, Direct(61)), masks=(mask,),
+                        rates=(48000, 48000, 96000, 96000))
+                 for part, mask in zip((high[0], high[0], high[1], high[2], high[2]), masks)]
+        library = ooa.Library(args.library)
+        options = dict(presentation='native_exss_mix_v1', exss_presentation=0, input_mode='access_unit')
+        with library.dts_reader(**options) as reader:
+            reader.preroll(units[0])
+            with self.assertRaises(ooa.Error) as refused:
+                reader.push(units[1])
+            self.assertEqual(refused.exception.status_name, 'unsupported')
+            reader.reset()
+            with reader.push(units[1])[1] as frame:
+                self.assertEqual((frame.info().sample_rate, frame.info().sample_count), (96000, 1024))
+
+        def converted(run):
+            # The pair contains identical copies. Doubling commutes exactly
+            # with the FIR, independently for each uninterrupted run.
+            return resample(iter_unpack('<ff', self.reference(run)), 96000, 48000)
+
+        middle = list(iter_unpack('<ff', self.reference(units[3:4])))
+        expected = converted(units[1:3]) + middle + converted(units[4:])
+        with library.dts_reader(**options, exss_mix_resample=True) as reader:
+            reader.preroll(units[0])
+            self.assertEqual(reader.push(units[1]), (len(units[1]), None))
+            branch = reader.clone(37)
+        with branch:
+            pcm = []
+            for i, frame in enumerate(branch.decode(units[2:]), 1):
+                with frame:
+                    info, meta = frame.info(), frame.dts_info()
+                    self.assertEqual((info.sample_rate, info.start_sample, info.sample_count),
+                                     (48000, (i - 1) * 512, 512))
+                    self.assertEqual((meta.exss_asset, meta.exss_asset_mask, meta.exss_mix_lookahead_samples),
+                                     (0, 3, 0) if masks[i] == 3 else (2, 12, 40))
+                    pcm.extend(zip(*frame.copy().planes))
+            self.assertEqual(len(pcm), len(expected))
+            tolerance = max(abs(x) for pair in expected for x in pair) * 1e-6
+            for actual, reference in zip(pcm, expected):
+                for x, y in zip(actual, reference):
+                    self.assertAlmostEqual(x, y, delta=tolerance)
 
     def test_matrix_input_snapshot(self):
         if not args.library:

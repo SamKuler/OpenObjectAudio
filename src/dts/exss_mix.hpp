@@ -18,9 +18,9 @@ struct MixXllReport {
 // synthesis and coefficient history, keyed by ID rather than wire order.
 //
 // With resample set, voices can use different PCM rates in the same
-// 32, 44.1 or 48 kHz clock family. A converted mix
-// waits for the next complete Core group
-// (one AU for unsplit audio). finish() drains the last complete group.
+// 32, 44.1 or 48 kHz clock family. The first primary sets the output
+// rate for the session. A converted mix waits for the next complete Core
+// group (one AU for unsplit audio). finish() drains the last group.
 class ExssMixDecoder {
 public:
     explicit ExssMixDecoder(unsigned presentation, unsigned drc_percent = 100, bool resample = false);
@@ -30,16 +30,16 @@ public:
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> au, bool preroll = false);
     [[nodiscard]] DtsPcmResult finish();
     // A held group can consist entirely of preroll. Its counts include
-    // only audible intervals, on the source byte and primary sample clocks.
+    // only audible intervals, on the source byte and output sample clocks.
     bool holding() const noexcept;
     unsigned held_aus() const noexcept;
     unsigned held_bytes() const noexcept;
     unsigned held_samples() const noexcept;
-    // Skipped intervals on the decoded primary clock, including split groups.
+    // Skipped intervals on the output clock, including split groups.
     std::uint64_t preroll_frames() const noexcept;
     // Metadata follows the delivered group, even when the next group
-    // changes the active assets or returns to the primary rate.
-    unsigned lookahead_samples() const noexcept; // FIR support on the primary clock.
+    // changes the active assets or returns to the output rate.
+    unsigned lookahead_samples() const noexcept; // FIR support on the output clock.
     const ExssSelection& selection() const noexcept { return selection_; }
     unsigned asset_mask() const noexcept;
     unsigned pending_core_aus(bool include_preroll = true) const noexcept;
