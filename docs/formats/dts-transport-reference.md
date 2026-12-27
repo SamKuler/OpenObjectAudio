@@ -141,6 +141,20 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 
 本测试验证离线切换与时钟恢复。重建接收区间由测试程序执行，每个区间均有足够的连续突发供接收器学习周期。硬件切换及锁定时间另测。
 
+### 预取组内逐帧切换
+
+[预取时钟测试](../../tools/dts_transport/pbr_clock.py)使用两条[自写 XLL 信号](../../tests/fixtures/dts_uhd_pbr.hpp)，分别为 48 和 192 kHz。每条含 8 个物理 AU，覆盖冷启动、两帧等待、跨包公共头和完整帧预取。发送器独立生成固定配置的 192 kHz 八通道载波。测试在完整 AU 边界取出对应周期，依次使用 8、1、4、2、8、2、1、4 个突发。延迟因子按 2、4、1、8 循环，轮换四种起点。每种信号和映射组合覆盖 [IEC 61937-5 表 7](https://cdn.standards.iteh.ai/samples/100480/6bf3a531abd94bb8bfb2bc3218053c14/IEC-61937-5-2006-AMD1-2019.pdf#page=8) 的 60 个有效 MBControl 值。
+
+| 读取路径 | 输入 | 实测结果 |
+| --- | --- | --- |
+| `extraction`，[bitstream-decoders 0.2.2 通用 IEC 扫描器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L94-L113) | 16 组逐帧切换的 raw 和 FEFE 载波 | 取得 480 个突发的 Pa 位置和完整载荷字 |
+| `extraction`，[Amlogic X88 扫描器](https://github.com/BrianCliton/hardware_amlogic_x88pro/blob/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder/aml_dtsx_dec_api.c#L501-L539) | 其中 8 组 FEFE | 240 个音频分片的位置和压缩字节与上行结果一致 |
+| `ooa_mbcontrol`，[项目重组程序](../../tests/transport_uhd_receiver.py)和 `ooa unpack dts-iv --clock` | 通用扫描器取出的数据及原始载波分别交给两个入口 | 112 个切换点，128 个物理 AU，载波共 4,194,304 字节，保持连续同步 |
+
+以各 AU 首个 Pa 的绝对位置除以载波字节率，逐包比较起点、时长、长度和 SHA-256。参考为 FFprobe 9.1 读取的 96 kHz 时基分片 MP4。采集时钟从第 71 个载波帧开始，每个 AU 占 2,048 帧。以上 128 个 AU 的起止时间及压缩数据全部吻合，`nominal_delay_frames` 等于 2,048 加上 2,048 除以本 AU 延迟因子。MBControl 解释与名义时延计算由项目代码完成。
+
+**专用解包器直接接收。** `direct_fixed` 另取延迟因子 1 的 16 组固定配置。三帧 DTS Core 对照流在两个读取器中均逐包还原。[Rust DTS 解包器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L66-L85)将 profile 位计入周期码，480 个传输 profile 1 突发全部记为 `oversize`。[FFprobe 9.1 的 spdif 解复用器](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifdec.c)在 16 组输入中均未返回包。脚本记录实际交付数及与源 AU 完整匹配的轮次。独立多突发封装、第三方直接解释 MBControl 及硬件接收时序仍待验证。
+
 ## 整周期停送与单个突发丢失
 
 [丢失测试](../../tools/dts_transport/loss_clock.py)使用上文载波时钟的 40 种配置。设每个突发占 `P` 个载波帧。从零计数，在 AU 2 中分别插入 `P − 1`、`P` 和 `P + 1` 帧全零载波，后续突发整体顺延。另两轮保持总时长，将一个突发的整个周期清零，或只将 [IEC 61937-1 表 5](https://cdn.standards.iteh.ai/samples/101993/f9c9621694de4bdcbc934f16d281bf1d/IEC-61937-1-2021.pdf#page=14)规定的 Pc 位 7 置一。后两轮分别测试首段、中段和末段，重合位置只测一次。
@@ -164,6 +178,8 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 [C11 宿主测试](../../tests/transport_host_tests.c)在一个 16,384 字节的完整周期之前插入 20 字节的残片，残片的 Pc 声明 65,536 字节。四组输入分别包含失序的 MBControl、长度冲突的 FEFE 块头、与 Pd 对齐长度冲突的 DTS-HD 包装头，以及在零填充区出现的下一处 Pa。严格模式均在前 21 字节内拒绝残片。按字节搜索时，宿主逐字节提交残片，再把有效周期的最后一字节单独提交。四组均在最后一字节到达时交付原始 AU。带时钟接收时，双通道载波起点为第 71 帧，四组均跳过 20 字节，在第 76 帧恢复。
 
 [POSIX 管道测试](../../tests/transport_resync.py)让 `ooa unpack dts-iv` 连续接收四突发 raw 和八突发 FEFE。中间一个 AU 的第二个突发突然改变周期，随后还有一个依赖旧历史的预测帧。`--resync` 与 `--clock` 都在输入管道保持打开时跳过 20,492 字节，从字节位置 36,876 交付下一同步 AU。段内时钟从零开始，名义延迟为 5,120 帧。`--clock` 的采集帧号为 9,290，缺帧数为零。测试核对了压缩字节与软件时钟，接收机锁定时间另测。
+
+同一测试另取双通道的两个 32,768 字节周期作为首个 AU。后续 AU 缺少应由前一包预取的 8 字节时，只提交 64 字节载波前缀。XLL 公共头声明的帧长比目录多 4 字节、CRC 正确时，只提交 96 字节。两组随后都交付完整的八突发同步帧和双突发预测帧。raw 和 FEFE 在两种接收模式下均在管道关闭前恢复，跳过字节数恰好为 64 或 96。补齐最初的 8 字节预取后，严格模式可以直接交付原始两帧。
 
 ## 外部时间戳与重同步
 
@@ -236,6 +252,19 @@ curl -fsSL "$base/harletty/harletty-bridge/v0.9.0/bridge-family-dts/src/dts_spdi
 curl -fsSL https://static.crates.io/crates/log/log-0.4.34.crate -o "$rx/log.crate"
 python3 -B tools/dts_transport/switch_clock.py build/ooa_streams build/ooa_dts_host_fixture \
   --refs "$rx" --pdf "$rx/spec.pdf" --ffprobe ffprobe
+```
+
+### 预取组内切换测试
+
+沿用 `$rx/iec.rs`，另备 C11 编译器和带有 MOV、SPDIF 解复用器的 FFprobe 9.1。脚本与[软件接收测试](../TRANSPORT_API.md#复现软件接收)共用三个源文件的 SHA-256 校验。Amlogic 扫描器采用 Apache-2.0。
+
+```sh
+base=https://raw.githubusercontent.com/allolive/bitstream-decoders/3c562ba23def223131a43e10cbcb7c4a4f504b22/src
+curl -fsSL "$base/dts/iec61937.rs" -o "$rx/iec61937.rs"
+base=https://raw.githubusercontent.com/BrianCliton/hardware_amlogic_x88pro/b2a2a4860900a6da96ecdbe98ab12ebb48e0d04c/audio/decoder
+curl -fsSL "$base/aml_dtsx_dec_api.c" -o "$rx/aml_dtsx_dec_api.c"
+python3 -B tools/dts_transport/pbr_clock.py --tool build/ooa_streams --fixture build/ooa_dts_host_fixture \
+  --refs "$rx" --ffprobe ffprobe
 ```
 
 ### 预取流同步步骤
