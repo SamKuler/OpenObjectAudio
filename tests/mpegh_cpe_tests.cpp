@@ -16,6 +16,7 @@
 namespace {
 using ooa::BitReader;
 using ooa::mpegh::FdChannels;
+using Extension = ooa::mpegh::FdExtension::Type;
 using Kind = ooa::MpeghChannelElement::Type;
 
 FdChannels stereo() { return FdChannels({{Kind::pair, 0, 1}}); }
@@ -360,7 +361,7 @@ void repeated_object_targets() {
     constexpr std::uint8_t empty[]{0x40, 0x05, 0xa0, 0x10, 0x0f, 0x5c, 0x5a, 0x01, 0x00, 0xed, 0xfe, 0x00};
     ooa::mpegh::ObjectMetadata objects(0, true);
     CHECK(objects.add_group(config, {0, 2}, 2).empty());
-    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, true}});
+    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, Extension::oam, true}});
     Pcm pcm;
     CHECK(decoder.decode(payload(first), pcm, true, &objects).empty());
     const auto initial = pcm;
@@ -408,7 +409,7 @@ void priority_spread_retry() {
         0x40, 0x19, 0x00, 0x00, 0x01, 0x05, 0xc0, 0x10, 0x05, 0xe1, 0x70, 0x04, 0x01, 0xb6};
     ooa::mpegh::ObjectMetadata objects(0, true);
     CHECK(objects.add_group(config, {0, 2}, 2).empty());
-    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, false}});
+    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, Extension::oam, false}});
     Pcm pcm;
     CHECK(decoder.decode(payload(first), pcm, true, &objects).empty());
     const auto saved = pcm;
@@ -438,7 +439,8 @@ void object_group_retry() {
     ooa::mpegh::ObjectMetadata objects(0, false);
     CHECK(objects.add_group(config, {0, 1}, 1).empty());
     CHECK(objects.add_group(config, {0, 1}, 1).empty());
-    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, false}, {1, 0, false, false}});
+    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false,
+                       {{0, 0, Extension::oam, false}, {1, 0, Extension::oam, false}});
     Pcm pcm;
     CHECK(decoder.decode(payload(first), pcm, true, &objects).empty());
     const auto saved = pcm;
@@ -470,7 +472,8 @@ void fragmented_group_retry() {
     ooa::mpegh::ObjectMetadata objects(0, false);
     CHECK(objects.add_group(config, {0, 1}, 1).empty());
     CHECK(objects.add_group(config, {0, 1}, 1).empty());
-    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, true}, {1, 0, false, true}}, true);
+    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false,
+                       {{0, 0, Extension::oam, true}, {1, 0, Extension::oam, true}}, true);
     Pcm pcm;
     CHECK(decoder.decode(payload(seed), pcm, true, &objects).empty());
     CHECK(!decoder.decode(payload(std::span(start).first<13>()), pcm, false, &objects).empty());
@@ -487,6 +490,39 @@ void fragmented_group_retry() {
     CHECK(ramps.size() == 2);
     CHECK(ramps[0].first.azimuth == 30 && ramps[0].last.azimuth == 31.5);
     CHECK(ramps[1].first.azimuth == -30 && ramps[1].last.azimuth == -33);
+}
+
+void mixed_metadata_retry() {
+    // tests/mpegh_host.c object_hoa(). The dependent AU shifts the
+    // object's azimuth by +1 code and changes three transport gains.
+    constexpr std::uint8_t object_config[]{0xc8}, field_config[]{0x22, 0xb3, 0x08, 0x98, 0x00};
+    constexpr std::uint8_t first[]{
+        0xc0, 0xb1, 0x40, 0x0d, 0x00, 0x00, 0x05, 0xa0, 0x10, 0x0f, 0x66, 0x81,
+        0x2c, 0xa2, 0x56, 0x18, 0x04, 0x09, 0x16, 0x80, 0x6c, 0xeb, 0x40, 0x2e,
+        0xce, 0x0b, 0x40, 0x20, 0x1d, 0x71, 0x68, 0x04, 0x03, 0x6f, 0xf0};
+    constexpr std::uint8_t next[]{
+        0x40, 0x44, 0x50, 0x05, 0xc0, 0x10, 0x06, 0x64, 0x04, 0x8d, 0x10, 0x20, 0x48, 0xb8,
+        0x01, 0x59, 0x70, 0x03, 0x48, 0xb8, 0x02, 0x00, 0xbc, 0x2e, 0x00, 0x80, 0x36, 0xc0};
+    ooa::mpegh::ObjectMetadata objects(0, false);
+    CHECK(objects.add_group(object_config, {0, 1}, 1).empty());
+    ooa::mpegh::HoaAmbience field;
+    CHECK(field.configure(BitReader(field_config), 11, 4, {}).empty());
+    FdChannels decoder({{Kind::single, 0}, {Kind::pair, 1, 2}, {Kind::single, 3}, {Kind::single, 4}}, false,
+                       {{0, 0, Extension::oam, false}, {1, 0, Extension::hoa, false}});
+    std::array<float, 5 * 1024> pcm;
+    CHECK(decoder.decode(payload(first), pcm, true, &objects, &field).empty());
+    const auto saved = pcm;
+    // Set one padding bit at the end of each payload in turn. A retry
+    // must use both predictors as of the last fully accepted AU.
+    for (const auto bit : {26, 86}) {
+        auto bad = std::to_array(next);
+        bad[bit / 8] |= 0x80 >> (bit % 8);
+        CHECK(!decoder.decode(payload(bad), pcm, false, &objects, &field).empty());
+        CHECK(pcm == saved);
+    }
+    CHECK(decoder.decode(payload(next), pcm, false, &objects, &field).empty());
+    CHECK(objects.ramps()[0].first.azimuth == 30 && objects.ramps()[0].last.azimuth == 31.5);
+    CHECK(std::abs(pcm[5 * 321 + 1] + .017479522018) < 5e-8);
 }
 
 void hold_hoa_endpoints() {
@@ -672,6 +708,7 @@ int main() {
     priority_spread_retry();
     object_group_retry();
     fragmented_group_retry();
+    mixed_metadata_retry();
     hold_hoa_endpoints();
     metadata_prefix_retry();
     arithmetic_bounds();

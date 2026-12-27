@@ -721,8 +721,10 @@ struct FdChannels::State {
     State(std::vector<FdElement> plan, bool lengths, std::vector<FdExtension> ext, bool metadata_at_end, FdTools tools)
         : spectra(std::move(plan), tools), element_lengths(lengths), extensions(std::move(ext)),
           overlap(spectra.signals.size()) {
-        if (metadata_at_end)
-            segments.resize(std::ranges::count(extensions, false, &FdExtension::fill));
+        if (metadata_at_end) {
+            const auto fills = std::ranges::count(extensions, FdExtension::Type::fill, &FdExtension::type);
+            segments.resize(extensions.size() - fills);
+        }
     }
 
     Spectra spectra;
@@ -733,11 +735,13 @@ struct FdChannels::State {
     ooa::aac::Filterbank filterbank;
 
     struct Frame {
-        // One extension per object group, or one for the entire HOA field.
-        std::array<std::optional<BitReader>, ObjectMetadata::max_objects> metadata;
+        // Each OAM group and the HOA field consume at least one core signal.
+        // Fragments follow declaration order, independently of signal order.
+        std::array<std::optional<BitReader>, ObjectMetadata::max_objects> objects;
+        std::optional<BitReader> hoa;
         std::array<std::size_t, ObjectMetadata::max_objects> pending;
         std::size_t groups{};
-        auto payloads() const noexcept { return std::span(metadata).first(groups); }
+        auto payloads() const noexcept { return std::span(objects).first(groups); }
     };
 
     std::string_view parse(BitReader, Spectra&, bool independent, bool reuse_oam, Frame&);
@@ -781,19 +785,24 @@ void FdChannels::copy_overlap(std::span<float> interleaved) const noexcept {
 std::string_view FdChannels::State::parse(BitReader bits, Spectra& audio, bool independent,
                                           bool reuse_oam, Frame& frame) {
     auto ext = extensions.begin();
+    std::size_t segment{};
     for (std::size_t i = 0;; ++i) {
         while (ext != extensions.end() && ext->preceding_elements == i) {
             const auto& e = *ext++;
             Extension block;
             if (const auto error = read_extension(bits, e.default_bytes, e.segment_flags, block); !error.empty())
                 return error;
-            if (e.fill) continue;
+            if (e.type == FdExtension::Type::fill) continue;
             if ((!block.start || !block.end) && (segments.empty() || independent))
                 return "unsupported MPEG-H metadata spanning access units";
-            const auto group = frame.groups++;
-            if (!segments.empty()) frame.pending[group] = segments[group].append(block);
-            if (block.bytes()) frame.metadata[group] = block.payload;
-            else if (block.end && !reuse_oam)
+            if (!segments.empty()) {
+                frame.pending[segment] = segments[segment].append(block);
+                ++segment;
+            }
+            const bool object = e.type == FdExtension::Type::oam;
+            auto& payload = object ? frame.objects[frame.groups++] : frame.hoa;
+            if (block.bytes()) payload = block.payload;
+            else if (block.end && !(object && reuse_oam))
                 return block.payload ? "invalid MPEG-H metadata length" : "unsupported missing MPEG-H metadata element";
         }
         if (i == audio.elements.size()) break;
@@ -824,10 +833,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     State::Frame frame;
     const auto error = state_->parse(bits, spectra, independent, oam && (!independent || entry), frame);
     if (!error.empty()) return error;
-    if (hoa) {
-        if (frame.metadata.front()) hoa->decode(*frame.metadata.front(), independent);
-        else hoa->hold();
-    } else if (oam) {
+    if (oam) {
         const auto payloads = frame.payloads();
         if (entry && !entry->cold && std::ranges::any_of(payloads, [](const auto& p) { return !p; })) {
             // A seek uses the embedded AU. Check it in isolation only for
@@ -838,8 +844,13 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
             if (!err.empty()) return err;
             oam->check_preroll(prior.payloads(), payloads);
         }
-        oam->decode(payloads, independent);
+        oam->prepare(payloads, independent);
     }
+    if (hoa) {
+        if (frame.hoa) hoa->decode(*frame.hoa, independent);
+        else hoa->hold();
+    }
+    if (oam) oam->commit();
     for (std::size_t i = 0; i < state_->segments.size(); ++i)
         state_->segments[i].committed = frame.pending[i];
     for (std::size_t ch = 0; ch < channels; ++ch)

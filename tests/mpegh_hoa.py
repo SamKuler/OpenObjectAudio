@@ -10,7 +10,7 @@ import unittest
 from adm_hoa import DECODE
 from coded_mp4_fixture import box, movie
 from fixtures import mpegh_bed as bed, mpegh_hoa as hoa, mpegh_oam as oam
-from fixtures import mpegh_hoa_higher as higher
+from fixtures import mpegh_hoa_higher as higher, mpegh_mixed as mixed
 from fixtures.mpegh_fd import N, align, bits
 from fixtures.mpegh_hoa_dynamic import EMPTY, HOLD, RELEASE, VariableField, ambient, direction
 from mpegh_bed import mhas
@@ -22,6 +22,7 @@ from mpegh_oam import ObjectFile
 
 PROFILE = 'mpegh-hoa'
 MIXED = 'mpegh-bed-hoa'
+OBJECTS = 'mpegh-oam-hoa'
 FIRST = hoa.metadata(hoa.START, *hoa.FIRST)
 DELTA = hoa.metadata(None, *hoa.SECOND)
 
@@ -33,6 +34,11 @@ def raw(config):
 def require_mixed():
     if library.abi < (1, 131) or not hasattr(library, 'can_decode_mpegh_bed_hoa'):
         raise unittest.SkipTest('mixed sound fields require ABI 1.131')
+
+
+def require_object_hoa():
+    if library.abi < (1, 132) or not hasattr(library, 'can_decode_mpegh_object_hoa'):
+        raise unittest.SkipTest('objects with a sound field require ABI 1.132')
 
 
 def mixed_fixed(cicp, order, *, preroll=False, early=False):
@@ -161,7 +167,7 @@ class HoaHost(unittest.TestCase):
         with self.assertRaises(TypeError):
             library.mpegh_reader(hoa=1)
         for options in (dict(bed=True, mae=True), dict(bed=True, downmix_layout=2),
-                        dict(objects=True), dict(spread=True), dict(objects=True, spread=True)):
+                        dict(objects=True, bed=True), dict(spread=True), dict(objects=True, mae=True)):
             with self.assertRaises(ValueError):
                 library.mpegh_reader(hoa=True, **options)
         for options in ({}, dict(bed=True), dict(objects=True), dict(objects=True, spread=True)):
@@ -268,6 +274,125 @@ class HoaHost(unittest.TestCase):
                 first, hidden, last = reader.decode([data])
                 self.assertIsNone(hidden.scene())
                 self.assertEqual((first.pcm, last.start_sample, last.pcm), (a.pcm, N, c.pcm))
+
+    def test_m1_speakers_objects_and_field(self):
+        require_object_hoa()
+        from mpegh_oam_render import reference
+        # Table 16 M1 uses sixteen coded channels. Four vector transports
+        # and four virtual speakers expand to nine second-order components.
+        expected = mixed.m1_reference(preroll=True)
+        matrix = ear_projection('five_one', 2)
+        direct = list(reference([s[:8] for s in expected], 2, range(6)))
+        start, end = 219, 37
+        plain = trimmed(start, end, *mixed.m1(order=0, preroll=True))
+        with library.mpegh_reader(objects=True) as reader:
+            dry = list(reader.decode([plain]))
+        for position, lengths in ((0, False), (5, True), (None, False)):
+            data = trimmed(start, end, *mixed.m1(position=position, lengths=lengths, preroll=True))
+            with self.subTest(hoa_position=position), library.mpegh_reader(objects=True, hoa=True) as reader:
+                blocks = list(reader.decode(data[i:i+7] for i in range(0, len(data), 7)))
+                self.assertEqual([(b.channels, b.frames, b.hoa_order) for b in blocks],
+                                 [(17, N-start, 2), (17, N-end, 2)])
+                pcm = b''.join(b.pcm.tobytes() for b in blocks)
+                bed.compare('M1', pcm, expected[start:-end], speakers=range(17))
+                for b, d in zip(blocks, dry):
+                    self.assertEqual((b.speakers, b.object_count, b.object_updates), (bed.LAYOUTS[6], 2, d.object_updates))
+                    self.assertEqual([u.signal_index for u in b.object_updates], [6, 7])
+                    scene, prefix = b.scene(), d.scene()
+                    self.assertEqual((scene.signal_ids[:8], scene.planes[:8], scene.updates),
+                                     (prefix.signal_ids, prefix.planes, prefix.updates))
+                    self.assertEqual(len(set(scene.signal_ids)), 17)
+                    self.assertEqual([c.acn for c in scene.elements[-1].hoa_components], list(range(9)))
+        if library.capabilities()['scene_render']:
+            with library.renderer('5.1', sample_rate=48000) as renderer:
+                for block in blocks:
+                    out = renderer.process(block.scene())
+                    self.assertEqual((out.start_sample, out.delay_samples), (block.start_sample, 0))
+                    for ch, plane in enumerate(out.planes):
+                        for i, x in enumerate(plane, block.start_sample + start):
+                            field = sum(g*y for g, y in zip(matrix[ch], expected[i][8:]))
+                            self.assertAlmostEqual(x, direct[i][ch] + field, delta=1e-6)
+
+    def test_object_hoa_groups_and_completion(self):
+        require_object_hoa()
+        cfg, units = mixed.segmented()
+        options = dict(objects=True, spread=True, separate_beds=True, metadata_at_end=True, input_mode='access_unit')
+        with library.mpegh_reader(hoa=True, raw_config=cfg, **options) as reader:
+            actual = list(reader.decode(units))
+            reader.reset()
+            with self.assertRaises(ooa.Error) as error:
+                list(reader.decode(units[:-1]))  # HOA is complete, XY is still open.
+            self.assertEqual(error.exception.status_name, 'truncated')
+            reader.reset()
+            plain = list(reader.decode(mixed.segmented(split=False)[1]))
+        with library.mpegh_reader(hoa=True, raw_config=cfg, **options) as reader:
+            with self.assertRaises(ooa.Error) as error:
+                list(reader.decode(mixed.segmented(missing=True)[1]))
+            self.assertEqual(error.exception.status_name, 'unsupported')  # Reuse applies only to OAM.
+        cfg_dry, units_dry = mixed.segmented(omit_field=True)
+        with library.mpegh_reader(raw_config=cfg_dry, **options) as reader:
+            dry = list(reader.decode(units_dry))
+        bed.compare('two beds + XY + Z + HOA', b''.join(b.pcm.tobytes() for b in actual),
+                    mixed.segmented_reference(), speakers=range(9))
+        for a, b, d in zip(actual, plain, dry):
+            self.assertEqual((a.pcm, a.object_updates), (b.pcm, b.object_updates))
+            self.assertEqual((a.bed_group_starts, a.object_uniform_spreads), ((0, 1), (True, True, False)))
+            self.assertEqual([(u.signal_index, u.begin_sample) for u in a.object_updates],
+                             [(2, 0), (3, 0), (4, 0), (2, 512), (3, 512)])
+            self.assertEqual((a.object_updates, a.scene().planes[:5]), (d.object_updates, d.scene().planes))
+            self.assertEqual(len(set(a.scene().signal_ids)), 9)
+        self.assertEqual([b.object_updates[-1].last.azimuth for b in actual], [-15, -15, -15, -60])
+        # Discard the entire AU containing the end of the field update.
+        data = mhas(cfg, *units[:2]) + packet(17, b'\xa4\0') + packet(2, units[2]) + packet(2, units[3])
+        with library.mpegh_reader(objects=True, spread=True, hoa=True, separate_beds=True,
+                                   metadata_at_end=True) as reader:
+            _, _, hidden, last = reader.decode([data])
+            self.assertIsNone(hidden.scene())
+            self.assertEqual((last.start_sample, last.pcm, last.object_updates),
+                             (2*N, actual[-1].pcm, actual[-1].object_updates))
+
+    def test_object_hoa_entry(self):
+        require_object_hoa()
+        # HOA precedes the bed. At a live entry only the OAM payload
+        # from the embedded AU must match the preceding trajectory.
+        cfg, (first, next_au) = mixed.m1(position=0, preroll=True, inherit=True)
+        with library.mpegh_reader(objects=True, hoa=True, input_mode='access_unit', raw_config=cfg) as reader:
+            cold, live, moved = reader.decode([first, first, next_au])
+            self.assertEqual((cold.pcm, cold.object_updates), (live.pcm, live.object_updates))
+            self.assertEqual(moved.object_updates[0].last.azimuth, -30.)
+            reader.reset()
+            with self.assertRaises(ooa.Error) as mismatch:
+                list(reader.decode([first, next_au, first]))
+            self.assertEqual(mismatch.exception.status_name, 'unsupported')
+
+    def test_object_hoa_limits(self):
+        require_object_hoa()
+        cfg, units = mixed.m1(bed_layout=0, order=3, delay=False)
+        with library.mpegh_reader(objects=True, hoa=True, input_mode='access_unit', raw_config=cfg) as reader:
+            a, b = reader.decode(units)
+            self.assertEqual((a.bed_channels, a.speakers, a.object_count, a.channels), (0, (), 2, 18))
+            bed.compare('objects+HOA', (a.pcm+b.pcm).tobytes(), mixed.m1_reference(bed_layout=0, order=3),
+                        speakers=range(18))
+        for invalid in (hoa.config(beds=(2,)), oam.config(True), mixed.m1(level=12)[0],
+                        mixed.m1(level=0x12)[0], mixed.m1(position=8)[0]):
+            with self.subTest(config=invalid.hex()), self.assertRaises(ooa.Error) as error:
+                library.mpegh_reader(objects=True, hoa=True, input_mode='access_unit', raw_config=invalid)
+            self.assertEqual(error.exception.status_name, 'unsupported')
+
+    def test_object_hoa_full_width(self):
+        require_object_hoa()
+        # All 28 metadata elements have independent segment state. Only
+        # the final core signal expands into 16 output components.
+        cfg, units, expected = mixed.full_width()
+        with library.mpegh_reader(objects=True, hoa=True, metadata_at_end=True) as reader:
+            block, = reader.decode([mhas(cfg, *units)])
+        self.assertEqual((block.channels, block.object_count, block.hoa_order), (43, 27, 3))
+        self.assertEqual([(u.signal_index, u.last.azimuth) for u in block.object_updates],
+                         [(i, 1.5*(i-13)) for i in range(27)])
+        bed.compare('LC4', block.pcm.tobytes(), expected, speakers=range(43))
+        with self.assertRaises(ooa.Error) as error:
+            library.mpegh_reader(objects=True, hoa=True, input_mode='access_unit', raw_config=mixed.full_width(28)[0])
+        self.assertEqual(error.exception.status_name, 'unsupported')
 
     def test_transport_packing_and_gain_history(self):
         expected = hoa.reference()
@@ -761,6 +886,48 @@ class HoaHost(unittest.TestCase):
 
 
 class HoaCli(ObjectFile):
+    def test_m1_and_segmented_exports(self):
+        cfg, units = mixed.m1(lengths=True)
+        data = mhas(cfg, *units)
+        report, pcm = self.decode(data, profile=OBJECTS)
+        fields = dict(profile='mpegh_oam_hoa_fd', channels=17, frames=2*N, bed_channels=6,
+                      speakers=list(bed.LAYOUTS[6]), object_count=2, hoa_order=2, hoa_channel_order='acn')
+        self.assertEqual({k: report[k] for k in fields}, fields)
+        bed.compare('M1', pcm, mixed.m1_reference(), speakers=range(17))
+        for profile in ('mpegh-oam', MIXED, PROFILE):
+            self.decode(data, profile=profile, reject=True)
+        cfg, units = mixed.segmented()
+        self.decode(mhas(cfg, *units), profile=OBJECTS, reject=True)
+        timing = ('--metadata-timing', 'ooa-end')
+        self.decode(mhas(cfg, *units[:-1]), *timing, profile=OBJECTS, reject=True)
+        report, pcm = self.decode(mhas(cfg, *units), *timing, profile=OBJECTS)
+        self.assertEqual((report['bed_group_starts'], report['object_uniform_spreads'], report['metadata_timing']),
+                         ([0, 1], [True, True, False], 'ooa-end'))
+        bed.compare('segmented', pcm, mixed.segmented_reference(), speakers=range(9))
+
+    def test_object_hoa_movie(self):
+        # Cross the AU where the last XY fragment arrives, then repeat the cut.
+        for codec in (b'mha1', b'mhm1'):
+            bare = codec == b'mha1'
+            cfg, units = mixed.segmented(preroll=bare)
+            expected = mixed.segmented_reference(preroll=bare)
+            if bare:
+                boxes = box(b'mhaC', bytes([1, cfg[0], 1, 0, len(cfg)]) + cfg)
+            else:
+                boxes = b''
+                units = [mhas(cfg, units[0]), *(packet(2, au) for au in units[1:])]
+            cut = expected[3*N-32:3*N+49]
+            for start in (None, 2**37 + 7):
+                with self.subTest(codec=codec, start=start):
+                    read = (81, (start or 0) + 3*1920 - 60)
+                    data, _ = movie(units, [1920]*4, codec, boxes, scale=90000, movie_scale=48000,
+                                    sync=[True, False, False, False], start=start, edit_version=1,
+                                    edits=[read, (9, -1), read])
+                    for mode, rows in ((TRACK, expected), (MOVIE, cut + [(0.,)*9]*9 + cut)):
+                        report, pcm = self.decode(data, *mode, '--metadata-timing', 'ooa-end', profile=OBJECTS)
+                        self.assertEqual((report['frames'], report['embedded_preroll_units']), (len(rows), int(bare)))
+                        bed.compare('mixed movie', pcm, rows, speakers=range(9))
+
     def check(self, data, expected, *options, embedded=0, order=1):
         report, pcm = self.decode(data, *options, profile=PROFILE)
         count = (order+1)**2

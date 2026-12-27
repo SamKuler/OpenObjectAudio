@@ -33,9 +33,11 @@ struct FdElement {
 // Extension payloads stay in declaration order even when several
 // occur between the same two core elements.
 struct FdExtension {
+    enum class Type { fill = 0, oam = 5, hoa = 7 }; // usacExtElementType
     std::size_t preceding_elements;
     unsigned default_bytes;
-    bool fill, segment_flags;
+    Type type;
+    bool segment_flags;
 };
 
 // One 48 kHz FD programme, sharing the FFT plans across all signals.

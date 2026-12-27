@@ -169,13 +169,13 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (!limits.signals || (!objects && c.receiver_delay_compensation))
         return "unsupported MPEG-H frame profile";
     const bool matrix = mode_ == Mode::bed && downmix_layout_;
-    // read_groups() enforces nondecreasing types. The group before a
-    // mixed programme's sole HOA field must end the channel prefix.
-    const bool valid_groups = objects ? c.groups.back().type == 1
-        : mode_ == Mode::bed ? c.groups.back().type == 0
-        : bed_hoa_ ? c.groups.size() >= 2 && c.groups[c.groups.size() - 2].type == 0 && c.groups.back().type == 3
-        : c.groups.size() == 1 && c.groups.front().type == (hoa ? 3u : 0u);
-    if (c.reference_layout.speaker_count > limits.reference || !valid_groups)
+    // read_groups() enforces nondecreasing types. Remove the sole terminal
+    // HOA group before matching channels and objects in their coded order.
+    const auto prefix = std::span(c.groups).first(c.groups.size() - unsigned(hoa));
+    const bool valid_prefix = mode_ == Mode::hoa_only ? prefix.empty()
+        : !prefix.empty() && prefix.back().type == (objects ? 1u : 0u) &&
+          (mode_ != Mode::stereo || prefix.size() == 1);
+    if (c.reference_layout.speaker_count > limits.reference || !valid_prefix || (hoa && c.groups.back().type != 3))
         return "unsupported MPEG-H signal groups";
     unsigned signal_count{};
     for (const auto& group : c.groups) signal_count += group.signals;
@@ -185,7 +185,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     std::vector<BedSpeaker> bed;
     std::size_t bed_groups{};
     std::uint32_t group_starts{};
-    for (const auto& group : c.groups) {
+    for (const auto& group : prefix) {
         if (group.type != 0) break;
         ++bed_groups;
         const auto& layout = group.layout ? *group.layout : c.reference_layout;
@@ -211,11 +211,11 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         }
     }
     const auto bed_count = static_cast<unsigned>(bed.size());
-    const auto object_groups = objects ? std::span(c.groups).subspan(bed_groups) : std::span<const MpeghSignalGroup>{};
+    const auto object_groups = prefix.subspan(bed_groups);
     // A bed may carry downmix instructions that the decoder only needs
     // when a target layout was requested. Repeats were rejected on parsing.
     const auto known_extension = [&](unsigned id) {
-        return id == 7 || (id == 3 && mae_ && event.scene) || (id == 1 && mode_ == Mode::bed);
+        return id == 7 || (id == 3 && mae_ && event.scene) || (id == 1 && mode_ == Mode::bed && !hoa);
     };
     if ((mode_ == Mode::stereo && (c.reference_layout.cicp != 2 || !c.plain_channel_pair)) ||
         !std::ranges::all_of(c.config_extensions, known_extension) ||
@@ -231,7 +231,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
         if (id == 3) continue;
         if (id != 0 && id != 5 && id != 7) return "unsupported MPEG-H elements or coding tools";
         const auto& e = id == 0 ? *fill++ : id == 5 ? *object++ : c.hoa_metadata.front();
-        extensions.push_back({e.preceding_elements, e.default_bytes, id == 0, e.fragmented});
+        extensions.push_back({e.preceding_elements, e.default_bytes, static_cast<FdExtension::Type>(id), e.fragmented});
     }
     const auto pad = bytes.size() * 8 - c.syntax_bits;
     if (bytes.back() & ((1u << pad) - 1)) return "invalid MPEG-H configuration padding";
@@ -279,12 +279,12 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (hoa) {
         const auto& metadata = c.hoa_metadata.front();
         // A single HOA extension binds the sole sound field. It may
-        // precede all core elements or follow some or all of the bed.
+        // appear anywhere up to the first HOA transport element.
         const auto at = metadata.preceding_elements;
-        if (at >= plan.size() || plan[at].first > bed_count)
+        if (at >= plan.size() || plan[at].first > bed_count + object_count())
             return "unsupported MPEG-H HOA extension layout";
         HoaAmbience::Grid grid;
-        if (mode_ == Mode::hoa_directions || mode_ == Mode::hoa_directions_vectors) {
+        if (hoa_options_->directions) {
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
             grid = hoa_nodes;
 #else
@@ -292,11 +292,10 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
 #endif
         }
         const auto config = *BitReader::from_range({bytes, metadata.bit_offset, metadata.bytes * 8});
-        const bool vectors = mode_ == Mode::hoa_vectors || mode_ == Mode::hoa_directions_vectors;
-        if (auto error = hoa_.emplace().configure(config, c.profile_level, c.groups.back().signals, grid, vectors);
-            !error.empty())
-            return error;
-        if (mode_ == Mode::hoa_first_order && hoa_->order() != 1)
+        const auto transports = c.groups.back().signals;
+        if (auto error = hoa_.emplace().configure(config, c.profile_level, transports, grid, hoa_options_->vectors);
+            !error.empty()) return error;
+        if (!hoa_options_->higher && hoa_->order() != 1)
             return "unsupported MPEG-H HOA order for first-order reader";
     }
     if (downmix_layout_) {

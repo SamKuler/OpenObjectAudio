@@ -186,7 +186,7 @@ public:
     void synthesize(std::span<float> interleaved) const noexcept {
         constexpr double a = std::numbers::sqrt2;
         constexpr double b = std::numbers::sqrt3;
-        // FD reserves the full ACN width after any speaker channels.
+        // FD reserves the full ACN width after speaker and dry object signals.
         // Read all transport slots before replacing them in this sample.
         const auto stride = interleaved.size() / 1024;
         const auto prefix = stride - channels_;

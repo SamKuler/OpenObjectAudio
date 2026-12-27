@@ -78,16 +78,14 @@ std::string_view ObjectMetadata::add_group(std::span<const std::uint8_t> bytes,
     return message;
 }
 
-void ObjectMetadata::decode(std::span<const std::optional<BitReader>> payloads, bool independent) {
-    // Commit all groups together. A damaged late group must not advance an
-    // earlier group's differential predictor or replace its reusable trajectory.
-    auto next = history_;
+void ObjectMetadata::prepare(std::span<const std::optional<BitReader>> payloads, bool independent) {
+    pending_ = history_;
     ramps_.clear();
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         const auto& group = groups_[i];
         if (payloads[i])
-            decode_group(*payloads[i], independent, group, next.flags[i],
-                         std::span(next.values).subspan(group.first, group.count));
+            decode_group(*payloads[i], independent, group, pending_.flags[i],
+                         std::span(pending_.values).subspan(group.first, group.count));
         else
             repeat(group);
     }
@@ -96,9 +94,12 @@ void ObjectMetadata::decode(std::span<const std::optional<BitReader>> payloads, 
             return a.begin != b.begin ? a.begin < b.begin : a.signal < b.signal;
         });
     }
+}
+
+void ObjectMetadata::commit() {
     authored_ = ramps_;
-    next.initialized = true;
-    history_ = next;
+    pending_.initialized = true;
+    history_ = pending_;
 }
 
 void ObjectMetadata::decode_group(BitReader bits, bool independent, const Group& group,
@@ -184,7 +185,8 @@ void ObjectMetadata::check_preroll(std::span<const std::optional<BitReader>> pri
                                    std::span<const std::optional<BitReader>> current) const {
     auto embedded = *this;
     embedded.reset();
-    embedded.decode(prior, true);
+    embedded.prepare(prior, true);
+    embedded.commit();
     for (std::size_t i = 0; i < groups_.size(); ++i) {
         if (current[i]) continue;
         const auto& group = groups_[i];

@@ -1363,8 +1363,61 @@ static void bed_hoa(unsigned enabled) {
     api.mpegh_destroy(reader);
 }
 
+static void object_hoa(unsigned enabled) {
+    /* An object at +30 degrees carries MDCT bin 12. The four fixed
+       transports match hoa_first_order() and start at PCM slot 1. */
+    static const uint8_t config[] = {
+        0x0b, 0x19, 0x40, 0x82, 0x40, 0xc6, 0xad, 0x44, 0xc8, 0x03,
+        0x75, 0x08, 0xac, 0xc2, 0x26, 0x00, 0x10, 0x00, 0x00, 0x00
+    };
+    static const uint8_t first[] = {
+        0xc0, 0xb1, 0x40, 0x0d, 0x00, 0x00, 0x05, 0xa0, 0x10, 0x0f, 0x66, 0x81,
+        0x2c, 0xa2, 0x56, 0x18, 0x04, 0x09, 0x16, 0x80, 0x6c, 0xeb, 0x40, 0x2e,
+        0xce, 0x0b, 0x40, 0x20, 0x1d, 0x71, 0x68, 0x04, 0x03, 0x6f, 0xf0
+    };
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_HOA,
+                              .required_flags = OOA_MPEGH_FD_OBJECTS};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT,
+                          .required_flags = OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_HOA,
+                          .raw_config = config, .raw_config_bytes = sizeof(config)};
+    CHECK(api.query_capability(&q, &info) == (api.abi_minor < 132 ? OOA_UNSUPPORTED : OOA_OK));
+    if (api.abi_minor >= 132) CHECK(info.supported == enabled);
+    if (!enabled || api.abi_minor < 132) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    for (unsigned spread = 0; spread < 2; ++spread) {
+        uint32_t minimum = END_FIELD(ooa_mpegh_block, hoa_normalization);
+#if OOA_ABI_MINOR >= 118
+        if (spread) {
+            c.required_flags |= OOA_MPEGH_FD_SPREAD | OOA_MPEGH_FD_GROUP_SPREAD;
+            minimum = END_FIELD(ooa_mpegh_block, uniform_spread_mask);
+        }
+#else
+        if (spread) break;
+#endif
+        ooa_mpegh_reader* reader = create(c, OOA_OK);
+        ooa_mpegh_block b = {.struct_size = minimum - 1};
+        push(reader, first, sizeof(first), &b, OOA_ABI_MISMATCH, 0);
+        b.struct_size = minimum;
+        push(reader, first, sizeof(first), &b, OOA_OK, sizeof(first));
+        CHECK(b.channels == 5 && b.frames == 1024 && !b.speaker_roles && !b.cicp_speakers);
+        CHECK(b.object_count == 1 && b.object_update_count == 1 && b.object_updates[0].signal_index == 0);
+        CHECK(b.object_updates[0].last.azimuth == 30 && b.hoa_order == 1 && b.hoa_normalization == OOA_HOA_N3D);
+#if OOA_ABI_MINOR >= 118
+        if (spread) CHECK(b.object_spreads && b.uniform_spread_mask == 1);
+#endif
+        cosine_signal(&b, 0, 12);
+        CHECK(fabs(b.pcm[5 * 321 + 1] + 0.028767864349) < 5e-8);
+        CHECK(fabs(b.pcm[5 * 1023 + 4] + 0.081637261195) < 5e-8);
+        api.mpegh_destroy(reader);
+    }
+}
+
 static void hoa(unsigned enabled) {
     bed_hoa(enabled);
+    object_hoa(enabled);
     static const uint8_t config[] = {
         0x0c, 0x19, 0x01, 0x80, 0xc6, 0x6d, 0xd4, 0x22, 0xb3, 0x08, 0x98, 0x00, 0x40, 0x00, 0x00
     };
@@ -1389,7 +1442,7 @@ static void hoa(unsigned enabled) {
         return;
     }
     ooa_mpegh_config mixed = {.struct_size = sizeof(mixed), .input_mode = OOA_BYTE_STREAM};
-    const uint32_t modes[] = {OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD,
+    const uint32_t modes[] = {OOA_MPEGH_FD_SPREAD, OOA_MPEGH_FD_BED | OOA_MPEGH_FD_SPREAD,
                               OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS};
     for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
         mixed.required_flags = OOA_MPEGH_FD_HOA | modes[i];
@@ -1494,7 +1547,8 @@ static void higher_hoa(unsigned enabled) {
     if (!enabled) create(c, OOA_UNSUPPORTED);
     c.required_flags = OOA_MPEGH_FD_HOA_HIGHER;
     create(c, OOA_INVALID_ARGUMENT);
-    const uint32_t modes[] = {OOA_MPEGH_FD_BED | OOA_MPEGH_FD_MAE, OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_MAE};
+    const uint32_t modes[] = {OOA_MPEGH_FD_BED | OOA_MPEGH_FD_MAE, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_MAE,
+                              OOA_MPEGH_FD_MAE};
     for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
         c.required_flags = flags | modes[i];
         create(c, OOA_UNSUPPORTED);
@@ -1610,7 +1664,7 @@ static void hoa_directions(unsigned enabled) {
         c.required_flags = partial[i] | OOA_MPEGH_FD_HOA_DIRECTIONS;
         create(c, OOA_INVALID_ARGUMENT);
     }
-    const uint32_t extra[] = {OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS,
+    const uint32_t extra[] = {OOA_MPEGH_FD_BED | OOA_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_MAE,
                               OOA_MPEGH_FD_MAE, 1u << 31};
     for (unsigned i = 0; i < sizeof(extra) / sizeof(*extra); ++i) {
         c.required_flags = flags | extra[i];

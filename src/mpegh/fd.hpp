@@ -16,7 +16,7 @@ namespace ooa::mpegh {
 struct FdResult {
     std::string_view error{};
     bool ready{}, independent{};
-    std::span<float> pcm{}; // Speaker feeds first, then dry objects or ACN/N3D. Valid until the next frame.
+    std::span<float> pcm{}; // Speaker feeds, dry objects, ACN/N3D. Valid until the next frame.
     unsigned preroll_count{}, trim_start{}, trim_end{};
     // Input timing belongs to the AU just accepted. STFT processing can
     // deliver the previous AU or accept a fully trimmed AU.
@@ -28,16 +28,16 @@ struct FdResult {
 // out-of-band configuration. MHAS carries its configuration in packets.
 class FdDecoder {
 public:
-    enum class Mode { stereo, bed, objects, spread, group_spread, hoa, hoa_first_order, hoa_directions,
-                      hoa_vectors, hoa_directions_vectors };
+    enum class Mode { stereo, bed, objects, spread, group_spread, hoa_only };
+    struct HoaOptions { bool higher, directions, vectors; };
     // downmix_layout selects a coded matrix by its CICP target.
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
                        std::optional<unsigned> downmix_layout = {}, bool allow_22_2 = false,
                        bool downmix_eq = false, bool metadata_at_end = false, bool active_downmix = false,
-                       bool separate_beds = false, bool bed_hoa = false)
+                       bool separate_beds = false, std::optional<HoaOptions> hoa = {})
         : mode_(mode), mae_(mae), downmix_layout_(downmix_layout),
           allow_22_2_(allow_22_2), allow_eq_(downmix_eq), metadata_at_end_(metadata_at_end),
-          allow_active_(active_downmix), separate_beds_(separate_beds), bed_hoa_(bed_hoa) {}
+          allow_active_(active_downmix), separate_beds_(separate_beds), hoa_options_(hoa) {}
     [[nodiscard]] auto interaction_options() const noexcept {
         auto options = mae_;
         if (options && downmix_id_) options->downmix_id = downmix_id_;
@@ -45,10 +45,7 @@ public:
     }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
-    [[nodiscard]] bool accepts_hoa() const noexcept {
-        return mode_ == Mode::hoa || mode_ == Mode::hoa_first_order || mode_ == Mode::hoa_directions ||
-               mode_ == Mode::hoa_vectors || mode_ == Mode::hoa_directions_vectors;
-    }
+    [[nodiscard]] bool accepts_hoa() const noexcept { return hoa_options_.has_value(); }
     [[nodiscard]] unsigned hoa_order() const noexcept { return hoa_ ? hoa_->order() : 0; }
     [[nodiscard]] unsigned object_count() const noexcept { return oam_ ? oam_->count() : 0; }
     [[nodiscard]] bool accepts_spread() const noexcept { return mode_ == Mode::spread || mode_ == Mode::group_spread; }
@@ -70,7 +67,7 @@ public:
     [[nodiscard]] std::span<const std::uint32_t> cicp_speakers() const noexcept { return indices_; }
     [[nodiscard]] std::span<const SpeakerRole> speakers() const noexcept { return speakers_; }
     [[nodiscard]] unsigned channels() const noexcept {
-        return static_cast<unsigned>(speakers_.size()) + (hoa_ ? hoa_->channels() : object_count());
+        return static_cast<unsigned>(speakers_.size()) + object_count() + (hoa_ ? hoa_->channels() : 0);
     }
     using Bytes = std::span<const std::uint8_t>;
     [[nodiscard]] std::string_view configure(Bytes raw_config);
@@ -99,7 +96,8 @@ private:
     std::optional<DownmixStft> stft_;
     std::vector<float> partial_mix_, pending_mae_gains_;
     FdResult pending_;
-    bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, separate_beds_, bed_hoa_, active_{}, awaiting_scene_{};
+    bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, separate_beds_, active_{}, awaiting_scene_{};
+    std::optional<HoaOptions> hoa_options_;
     unsigned level_{}; // Effective resource level for the current scene.
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.

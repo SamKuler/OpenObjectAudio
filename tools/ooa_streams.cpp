@@ -2010,20 +2010,24 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
                   std::ostream& summary) {
     using Mode = mpegh::FdDecoder::Mode;
 #ifdef OOA_HAVE_MPEGH_HOA_DIRECTIONS
-    constexpr auto hoa = Mode::hoa_directions_vectors;
+    constexpr bool directions = true;
 #else
-    constexpr auto hoa = Mode::hoa_vectors;
+    constexpr bool directions = false;
 #endif
-    const bool bed_hoa = format == "mpegh-bed-hoa";
-    const auto mode = bed_hoa || format == "mpegh-hoa" ? hoa
-                    : format == "mpegh-oam-spread" ? Mode::group_spread
+    const bool object_hoa = format == "mpegh-oam-hoa";
+    const bool mixed = object_hoa || format == "mpegh-bed-hoa";
+    std::optional<mpegh::FdDecoder::HoaOptions> hoa;
+    if (mixed || format == "mpegh-hoa")
+        hoa = mpegh::FdDecoder::HoaOptions{.higher = true, .directions = directions, .vectors = true};
+    const auto mode = format == "mpegh-hoa" ? Mode::hoa_only
+                    : object_hoa || format == "mpegh-oam-spread" ? Mode::group_spread
                     : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
     std::optional<mpegh::InteractionOptions> mae;
     if (format == "mpegh-mae" || format == "mpegh-oam-mae") mae.emplace().downmix_id = downmix_id;
-    const bool direct_bed = mode == Mode::bed && !mae && !downmix_layout;
+    const bool direct_bed = mode == Mode::bed && !mae && !downmix_layout && !hoa;
     // Mixed exports retain the source groups, including duplicate speakers.
     mpegh::FdDecoder decoder(mode, mae, downmix_layout, direct_bed, downmix_eq, metadata_at_end, active_downmix,
-                             /* separate_beds */ bed_hoa, bed_hoa);
+                             /* separate_beds */ mixed, hoa);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     mpegh::EarconMix mixer;
@@ -2128,7 +2132,8 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     }
     if (const auto last = decoder.drain(); last.ready)
         deliver(last, queued_offset, queued_cue ? &*queued_cue : nullptr);
-    const auto profile = bed_hoa ? "mpegh_bed_hoa_fd"
+    const auto profile = object_hoa ? "mpegh_oam_hoa_fd"
+                       : mixed ? "mpegh_bed_hoa_fd"
                        : decoder.accepts_hoa() ? "mpegh_hoa_fd"
                        : decoder.object_count() ? "mpegh_oam_fd"
                        : decoder.cicp_layout() == 2 && !decoder.downmix_id() ? "mpegh_stereo_fd" : "mpegh_bed_fd";
@@ -2137,9 +2142,9 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
     if (mix_earcons)
         summary << R"(,"earcon_mix":"ooa-v1","earcon_packets":)" << packets
                 << R"(,"earcon_sequences":)" << sequences << R"(,"earcon_source_frames":)" << cue_frames;
-    if (decoder.object_count() || bed_hoa) summary << R"(,"bed_channels":)" << decoder.speakers().size();
+    if (decoder.object_count() || mixed) summary << R"(,"bed_channels":)" << decoder.speakers().size();
     if (decoder.object_count()) summary << R"(,"object_count":)" << decoder.object_count();
-    if (bed_hoa) {
+    if (mixed) {
         summary << R"(,"hoa_channel_order":"acn","bed_group_starts":[)";
         for (unsigned i = 0; i < decoder.speakers().size(); ++i)
             if (decoder.bed_group_start_mask() & (1u << i)) summary << (i ? "," : "") << i;
@@ -2816,10 +2821,11 @@ constexpr const char* usage =
     "    channel groups in the presentation layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-bed-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP [--downmix-eq] [--active-downmix]] [--metadata-timing ooa-end] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-bed-hoa|mpegh-oam-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP [--downmix-eq] [--active-downmix]] [--metadata-timing ooa-end] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H FD. LC and Baseline support beds and dry objects. HOA requires LC.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
     "    mpegh-bed-hoa interleaves bed groups in speaker order followed by one ACN/N3D field per sample.\n"
+    "    mpegh-oam-hoa interleaves optional beds, dry objects, then one ACN/N3D field per sample.\n"
 #ifdef OOA_HAVE_MPEGH_FDP
     "    Frequency-domain prediction enabled (local tables).\n"
 #endif
@@ -3033,7 +3039,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool fd = action == "decode" && (format == "mpegh-fd" || format == "mpegh-oam" ||
                                            format == "mpegh-oam-spread" || format == "mpegh-hoa" ||
                                            format == "mpegh-bed-hoa" || format == "mpegh-mae" ||
-                                           format == "mpegh-oam-mae");
+                                           format == "mpegh-oam-mae" || format == "mpegh-oam-hoa");
 #else
     constexpr bool fd = false;
 #endif

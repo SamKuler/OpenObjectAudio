@@ -41,9 +41,10 @@ public:
     [[nodiscard]] bool uniform_spread() const noexcept { return uniform_mask_ == (1u << count_) - 1; }
     [[nodiscard]] std::span<const ObjectRamp> ramps() const noexcept { return ramps_; }
 
-    // Called within the FD parser's bit-error boundary. Defer history
-    // updates until all audio elements and AU padding have been read.
-    void decode(std::span<const std::optional<BitReader>> payloads, bool independent);
+    // Commit predictors and reusable trajectories only once all OAM
+    // groups and the optional HOA payload have passed validation.
+    void prepare(std::span<const std::optional<BitReader>> payloads, bool independent);
+    void commit();
     void check_preroll(std::span<const std::optional<BitReader>> prior,
                        std::span<const std::optional<BitReader>> current) const;
     // Apply offsets after decoding. Predictors remain in the authored
@@ -74,7 +75,7 @@ private:
     std::uint32_t uniform_mask_{}; // One bit per dry object, excluding bed channels.
     bool allow_spread_{};
     std::vector<Group> groups_;
-    Predictor history_;
+    Predictor history_, pending_;
     std::vector<ObjectRamp> ramps_, authored_;
     std::vector<ObjectPoint> targets_;
 };

@@ -48,14 +48,16 @@ class VariableField(Field):
 
     def unit(self, independent, metadata, *, prefix='', segment=''):
         data = f'{int(independent)}{prefix}10{len(metadata):08b}' + segment + bits(metadata)
+        return align(data + ''.join(self.audio(independent)))
+
+    def audio(self, independent, gain=180):
         # Four long-window scale-factor bands, one nonzero coefficient.
         # Reset only the arithmetic context to repeat the same spectrum.
         for k in range(4, 4 + self.transports):
-            data += '00' + f'{180:08b}' + '000000100' + '000000'
+            data = '00' + f'{gain:08b}' + '000000100' + '000000'
             if not independent:
                 data += '1'
-            data += CODES[k][0] + str(int(k % 2 == 0)) + '0'
-        return align(data)
+            yield data + CODES[k][0] + str(int(k % 2 == 0)) + '0'
 
     def expected(self, routes):
         """Explicit per-AU columns. Integers select ACNs, None denotes an empty slot."""
