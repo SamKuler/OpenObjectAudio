@@ -16,7 +16,7 @@ from ac4_precision import move
 from ac4_rate_cli import LENGTHS, TICKS, filtered_at
 from ac4_surround_cli import SPEAKERS
 from fixtures.ac4_adaptive import (assigned_packet, bed_mask, program as adaptive_program, quantizer_program,
-                                   switching_wet_program, timing)
+                                   switching_wet_program, timing, variable_wet_program)
 from fixtures.ac4_group_timing import group, packet
 from fixtures.ac4_hfr import RATES, fragment
 from fixtures.ac4_wet import matrix, wet_program
@@ -165,7 +165,7 @@ class HighRateAjoc(AjocFile):
             self.skipTest('per-frame decorrelator masks require A-JOC wet in ABI 1.113')
         for fraction in (2, 4):
             for mode in ('wet', 'adaptive'):
-                for generate in (switching_wet_program, quantizer_program):
+                for generate in (switching_wet_program, quantizer_program, variable_wet_program):
                     with self.subTest(fraction=fraction, mode=mode, source=generate.__name__):
                         units = generate(RATES[11, fraction], mode == 'adaptive')
                         self.compare(mode, units, 11, fraction, order=(1, 0))

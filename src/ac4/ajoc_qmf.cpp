@@ -54,14 +54,23 @@ AjocQmf::AjocQmf(std::optional<unsigned> fullband_upmix, bool lfe, unsigned inde
     carry_.resize((preview_ * hop - trim) * synthesis_.size());
 }
 
-void AjocQmf::advance(AjocFrame& frame, unsigned slot) {
-    // Part 2 §6.3.6.4.2 counts start_pos as the first interpolated slot.
-    // Retarget from the last applied value even during an unfinished ramp.
-    for (auto& point : frame.points) {
-        if (point.start != slot) continue;
-        // Each point is consumed at one slot, even across lookahead.
-        target_ = std::move(point.matrix);
-        remaining_ = point.length;
+void AjocQmf::advance(AjocFrame* frame, unsigned slot) {
+    if (frame) {
+        // §5.7.3.6.1 uses this frame's count from its first QMF slot.
+        // Keep the shared indices and their unfinished ramps. New ones
+        // start with zero gains and fresh filters.
+        if (slot == 0 && frame->decorrelators != wet_.size()) {
+            wet_.resize(frame->decorrelators);
+            current_.resize_decorrelators(frame->decorrelators);
+            if (remaining_) target_.resize_decorrelators(frame->decorrelators);
+        }
+        // §6.3.6.4.2 counts start_pos as the first participating slot.
+        // Retarget from the last applied value, even during a ramp.
+        for (auto& point : frame->points) {
+            if (point.start != slot) continue;
+            target_ = std::move(point.matrix);
+            remaining_ = point.length;
+        }
     }
     if (!remaining_) return;
     if (remaining_ == 1) {
@@ -74,7 +83,7 @@ void AjocQmf::advance(AjocFrame& frame, unsigned slot) {
         };
         ramp(current_.dry.gains, target_.dry.gains);
         ramp(current_.pre.gains, target_.pre.gains);
-        ramp(current_.wet, target_.wet);
+        ramp(current_.wet.gains, target_.wet.gains);
     }
     --remaining_;
 }
@@ -92,7 +101,6 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
     if (input.empty()) std::fill(current, input_.end(), 0.f);
     else std::ranges::copy(input, current);
     std::array<double, hop> pcm;
-    AjocFrame hold{};
     for (unsigned i = 0; i < slots; ++i) {
         for (unsigned ch = 0; ch < inputs; ++ch) {
             for (unsigned n = 0; n < hop; ++n) pcm[n] = input_[(i * hop + n) * inputs + ch];
@@ -125,7 +133,7 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
             continue;
         }
         const auto frame = slot / slots - priming_;
-        advance(frame < pending_.size() ? pending_[frame].control : hold, slot % slots);
+        advance(frame < pending_.size() ? &pending_[frame].control : nullptr, slot % slots);
 
         // Part 2 §5.7.3.6, pseudocode 18. Every index keeps filtering
         // across changes of the sparse mask, including zero-input slots.
@@ -137,7 +145,7 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
         for (unsigned o = 0; o < current_.dry.rows; ++o) {
             auto mixed = apply_row(current_.dry[o], downmix_);
             for (unsigned d = 0; d < wet_.size(); ++d) {
-                const auto& gains = current_.wet[o * wet_.size() + d];
+                const auto& gains = current_.wet[d][o];
                 for (unsigned sb = 0; sb < hop; ++sb)
                     mixed[sb] += gains[sb] * wet_[d].bands[sb];
             }
@@ -165,12 +173,6 @@ std::vector<float> AjocQmf::emit(std::span<const float> input) {
 }
 
 std::vector<float> AjocQmf::push(std::span<const float> input, AjocFrame frame, FrameClock::Interval interval) {
-    if (current_.dry.rows && pending_.empty()) {
-        const auto count = frame.decorrelators;
-        current_.wet.resize(current_.dry.rows * count);
-        current_.pre.resize(count, current_.dry.columns);
-        wet_.resize(count);
-    }
     pending_.push_back({std::move(frame), interval});
     return emit(input);
 }

@@ -5,7 +5,6 @@
 
 #include <array>
 #include <cstdint>
-#include <optional>
 #include <span>
 #include <vector>
 
@@ -15,8 +14,7 @@ inline constexpr unsigned max_ajoc_inputs = 16; // Full-band tracks in the adapt
 inline constexpr unsigned max_ajoc_decorr = 7;
 using AjocGains = std::array<double, 64>;
 
-// Dry and decorrelator input rows share the width of the actual downmix.
-// Keep their 64-band gains contiguous, including the zero targets.
+// Keep each row's 64-band gains contiguous, including the zero targets.
 struct AjocRows {
     unsigned rows{}, columns{};
     std::vector<AjocGains> gains;
@@ -32,8 +30,14 @@ struct AjocRows {
 
 struct AjocMatrix {
     AjocRows dry; // One row per object, including inactive slots.
-    std::vector<AjocGains> wet; // Object-major, one entry per decorrelator.
-    AjocRows pre; // One input row per decorrelator.
+    AjocRows wet; // Transposed W, indexed by decorrelator and object.
+    AjocRows pre; // D, indexed by decorrelator and downmix input.
+
+    // Both matrices keep their leading rows as the filter bank changes.
+    void resize_decorrelators(unsigned count) {
+        wet.resize(count, dry.rows);
+        pre.resize(count, dry.columns);
+    }
 };
 
 struct AjocPoint {
@@ -54,10 +58,8 @@ struct AjocState {
         // The largest grid has 101 levels. DT adds at most ±100 before range validation.
         std::array<std::array<std::int16_t, 23>, max_ajoc_inputs + max_ajoc_decorr> values{};
     };
-    std::optional<unsigned> decorrelators; // Fixed until the next splice.
+    unsigned decorrelators{}; // Wet columns with a previous target.
     std::vector<Predictor> previous;
-
-    void reset_prediction() { previous.clear(); }
 };
 
 // Reads exactly ajoc() at the current bit position. Clear prediction

@@ -92,10 +92,12 @@ def wet_program(lfe=False, *, index=13, objects=3, offsets=None, counters=range(
     return packets
 
 
-def prediction_packet(seq, count, wet, delta=False, *, index=13, rate=48000, lfe=False):
-    # Only the last decorrelator is enabled. DT predicts L=30 unchanged
-    # and supplies a time difference for the sole wet column.
-    fields = [(count, 3), (1, count), (1, 1), (1, 2), (0, 11), (31, 5), (16, 5), (1, 1)]
+def prediction_packet(seq, count, wet, delta=False, *, index=13, rate=48000, lfe=False,
+                      column=None, start=0, length=1):
+    # Enable a single column, by default the last. DT predicts L=30
+    # unchanged and supplies a time difference for the wet column.
+    mask = 1 if column is None else 1 << (count-1-column)
+    fields = [(count, 3), (mask, count), (1, 1), (1, 2), (start, 5), (length-1, 6), (31, 5), (16, 5), (1, 1)]
     fields += [(0, 1), (1, 1), (0, 1), (1, 1)] if delta else [(1, 1), (15, 4)]
     return frame(4 if lfe else 3, seq, objects=1, matrix=fields + [wet], independent=seq == 0,
                  index=index, rate=rate)

@@ -225,3 +225,38 @@ def quantizer_program(index, adaptive, *, absolute=False):
         else:
             units.append(frame(4, seq, index=index, objects=2, independent=not seq, matrix=fields + words))
     return units
+
+
+def variable_wet_program(index, adaptive, *, absolute=False):
+    # Two objects, one with direct sound and one with just the wet return.
+    # The second AU adds d2 and starts a 64-slot ramp on d0. The next
+    # two AUs drop first d2, then d0, without sending any new points.
+    inputs = 1 if adaptive else 5
+    units = []
+    controls = (('1', 0, 1), ('101', 1, 64), ('1', 0, 0), ('', 0, 0), ('101', 0, 12))
+    for seq, (mask, start, length) in enumerate(controls):
+        fields = [(len(mask), 3)] + [(int(bit), 1) for bit in mask]
+        fields += [(3, 2), (int(length != 0), 2)]
+        if not length:
+            fields += [(1, 1)]
+        else:
+            delta = seq == 1 and not absolute
+            fields += [(start, 5), (length-1, 6)]
+            words = [(int(not delta), 1)]
+            for mixed in (True, False):
+                fields += [(31, 5), (int(mixed) << (inputs-1), inputs)] + [(1, 1)]*mask.count('1')
+                if mixed:
+                    words += [(2, 2)] if delta else [(15, 4)]  # Dry index 30.
+                if delta:
+                    # Retained d0 uses DT -1. The new d2 starts at F0 14.
+                    words += [(1, 1), (4, 3), (0, 1), (0xd4, 8)]
+                else:
+                    words += [(0x34, 6) if seq == 1 else (0xd4, 8)]
+                    if len(mask) == 3:
+                        words += [(0xd4, 8)]
+            fields += words
+        if adaptive:
+            units.append(packet(1, True, seq, index=index, control=fields))
+        else:
+            units.append(frame(4, seq, index=index, objects=2, independent=not seq, matrix=fields))
+    return units

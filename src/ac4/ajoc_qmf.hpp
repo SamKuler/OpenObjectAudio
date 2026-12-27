@@ -47,7 +47,7 @@ private:
     std::vector<float> input_;
     std::vector<double> carry_;
 
-    void advance(AjocFrame& frame, unsigned slot);
+    void advance(AjocFrame* frame, unsigned slot);
     std::vector<float> emit(std::span<const float> input);
 };
 

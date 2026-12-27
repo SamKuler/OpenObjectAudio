@@ -600,8 +600,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
         if (output == Output::ajoc_core) check_ajoc_header(tail, audio.object_count - audio.lfe);
 #ifdef OOA_HAVE_AC4_AJOC
         if (reconstructs(output)) {
-            if (start) matrix_ = {};
-            else if (independent) matrix_.reset_prediction();
+            if (start || independent) matrix_ = {};
             // Part 2 §6.2.3.4 excludes LFE from both matrices and dialogue
             // flags, then restores it as the first OAMD signal.
             const auto fullband = audio.object_count - audio.lfe;

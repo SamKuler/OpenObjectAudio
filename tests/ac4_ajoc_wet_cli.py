@@ -12,7 +12,7 @@ import unittest
 from ac4_ajoc_cli import AjocFile, frame, mp4, program, transform_length
 import ac4_rate_cli as rates
 from ac4_switch_cli import reference
-from fixtures.ac4_adaptive import quantizer_program, switching_wet_program
+from fixtures.ac4_adaptive import quantizer_program, switching_wet_program, variable_wet_program
 from fixtures.ac4_wet import lines, matrix, prediction_packet, wet_program
 
 
@@ -217,6 +217,32 @@ def quantizer_pcm(index, adaptive):
         yield resample(array('f', synthesize(row, n, 5)), index, range(5))
 
 
+def variable_wet_pcm(index, adaptive):
+    n = transform_length(index)
+    slots = n//64
+    levels = [8/2**i if adaptive else 8 for i in range(5)]
+    dry = [[1025/1024*x for x in row] for row in analyze(n, (1,), levels)]
+    wet = [[0j]*64 for _ in dry]
+
+    # Independent impulse convolutions on the lifetime of each filter.
+    # d0 (D0) survives the first two changes. d2 (D1) exists only
+    # during the second AU. Both are new instances in the final AU.
+    def contribute(filter_id, start, stop, gain):
+        gains = [205/1024*gain(t) for t in range(start, stop)]
+        feed = [[g*x for x in row] for g, row in zip(gains, dry[start:stop])]
+        for out, g, signal in zip(wet[start:stop], gains, decorrelate(feed, filter_id)):
+            for sb, value in enumerate(signal):
+                out[sb] += g*value
+
+    contribute(0, 0, 3*slots, lambda t: 4 - max(0, t-slots)/64)
+    contribute(1, slots, 2*slots, lambda t: 4*(t-slots)/64)
+    for filter_id in (0, 1):
+        contribute(filter_id, 4*slots, len(dry), lambda t: 4*min(1, (t+1-4*slots)/12))
+    mixed = ([x+y for x, y in zip(a, b)] for a, b in zip(dry, wet))
+    for row in (analyze(n, (0,), [4*v for v in levels]), mixed, wet):
+        yield resample(array('f', synthesize(row, n, 5)), index, range(5))
+
+
 def expected_pcm(index, phases, wide=False):
     planes = (resample(row, index, phases) for row in synthesized_pcm(index, len(phases), wide))
     for _ in range(4):
@@ -286,6 +312,18 @@ class WetObjects(AjocFile):
                     self.check_planes(reference[1], list(switching_pcm(index, adaptive)))
                     sparse = switching_wet_program(index, adaptive)
                     self.assertEqual(self.run_file(b''.join(sparse), kind=kind), reference)
+
+    def test_variable_decorrelator_count(self):
+        for index in (13, 11):
+            for adaptive in (False, True):
+                with self.subTest(index=index, adaptive=adaptive):
+                    kind = 'ac4-ajoc-adaptive' if adaptive else self.kind
+                    units = variable_wet_program(index, adaptive)
+                    report, data = self.run_file(b''.join(units), kind=kind)
+                    explicit = variable_wet_program(index, adaptive, absolute=True)
+                    self.assertEqual(self.run_file(b''.join(explicit), kind=kind), (report, data))
+                    self.assertEqual(report['max_decorrelators'], 3)
+                    self.check_planes(data, list(variable_wet_pcm(index, adaptive)))
 
     def decode_wet(self, index, lfe):
         packets = wet_program(lfe=lfe, index=index)
@@ -411,7 +449,19 @@ class WetObjects(AjocFile):
                 self.assertEqual(joined['max_decorrelators'], 7)
                 self.assertEqual(data, pcm * 2)
                 self.assertNotEqual(self.run_file(start + packet(1, 7, (0x34, 6)))[1], pcm)
-                self.run_file(start + packet(1, 1, (0xd4, 8)), reject=True)
+                # Switching from d6 to d0 uses another D0 instance. Only
+                # the uninterrupted d6 sequence can reuse its earlier input.
+                switched = start + packet(1, 1, (0xd4, 8))
+                fixed = start + packet(1, 7, (0xd4, 8), column=0)
+                self.assertEqual(self.run_file(switched), self.run_file(fixed))
+                self.run_file(switched + packet(2, 7, (3, 2), delta=True), reject=True)
+
+                # On growth, d0 keeps ramping for two more slots before
+                # its target changes. d6 starts from rest in both streams.
+                grow = packet(0, 1, (0x34, 6), length=64)
+                fixed = packet(0, 7, (0x34, 6), column=0, length=64)
+                late = packet(1, 7, (0xd4, 8), start=2, length=12)
+                self.assertEqual(self.run_file(grow + late), self.run_file(fixed + late))
 
     def test_dry_and_pre_gain(self):
         dry = b''.join(program(3))

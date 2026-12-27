@@ -131,28 +131,27 @@ void wet_matrices() {
     for (unsigned sb = 0; sb < 64; ++sb) {
         const int sign = sb >= 3 && sb < 14 ? -1 : 1;
         const int band = sb < 3 ? 0 : sb < 14 ? 1 : 2;
-        CHECK(a.wet[0][sb] == sign * 20 * step);
-        CHECK(b.wet[0][sb] == sign * 18 * step);
-        CHECK(a.wet[3][sb] == -sign * 20 * step);
-        CHECK(b.wet[3][sb] == -sign * 19 * step);
-        CHECK(a.wet[5][sb] == -step && b.wet[5][sb] == -band * step);
+        CHECK(a.wet[0][0][sb] == sign * 20 * step);
+        CHECK(b.wet[0][0][sb] == sign * 18 * step);
+        CHECK(a.wet[0][1][sb] == -sign * 20 * step);
+        CHECK(b.wet[0][1][sb] == -sign * 19 * step);
+        CHECK(a.wet[2][1][sb] == -step && b.wet[2][1][sb] == -band * step);
         // Equal dry gains, opposite wet signs. The contributions add in D.
         CHECK(a.pre[0][0][sb] == 400 * step * step);
         CHECK(b.pre[0][0][sb] == 370 * step * step);
         CHECK(b.pre[2][0][sb] == band * 10 * step * step);
     }
     CHECK(zero_row(a.pre[1]) && zero_row(b.pre[1]));
-    CHECK(a.wet[2] == AjocGains{} && b.wet[8] == AjocGains{});
+    CHECK(a.wet[2][0] == AjocGains{} && b.wet[2][2] == AjocGains{});
     (void)parse("011" "101" "110" "00" "0", 3, state, true);
     // Continue d2 from its omitted (zero) target after a zero-point AU.
     constexpr std::string_view dt = "011" "101" "100" "01" "00000" "000000"
                                     "110" "1" "1" "00000" "01" "0" "1" "11" "100" "0";
     const auto next = parse(dt, 3, state, true);
-    const auto& wet = next.points.front().matrix.wet[2];
+    const auto& wet = next.points.front().matrix.wet[2][0];
     CHECK(wet[0] == 2 * step && wet[3] == -2 * step && wet[14] == 0);
-    state.reset_prediction();
+    state = {};
     reject(dt, 3, state, true);
-    reject("000" "000" "01" "00000" "000000" "1", 3, state, true);
     const auto inactive = parse("011" "111" "000" "01" "00000" "000000" "1", 3, state, true);
     CHECK(zero_row(inactive.points.front().matrix.pre[2]));
 
@@ -162,21 +161,32 @@ void wet_matrices() {
     const std::string dense = "010" "01" "1" "01" "00000" "000000" "111" "1" "0" "1" "00000";
     reject(dense + "100" "0", 1, state, true);
     const auto both = parse(dense + "0" "11010101100", 1, state, true);
-    CHECK(both.points.front().matrix.wet[1][0] == 20 * step);
+    CHECK(both.points.front().matrix.wet[1][0][0] == 20 * step);
     const std::string delta = "010" "01" "1" "01" "00000" "000000" "111" "1" "1" "00000" "1" "0" "1";
     reject(delta + "11", 1, state, true);
     const auto lower = parse(delta + "100", 1, state, true);
-    CHECK(lower.points.front().matrix.wet[1][0] == 18 * step);
+    CHECK(lower.points.front().matrix.wet[1][0][0] == 18 * step);
 
     // A zero-point AU cannot turn a nonzero target into a zero one.
     reject("010" "00" "1" "00" "0", 1, state, true);
     const auto fade = parse("010" "00" "1" "01" "00000" "111111" "11111" "00000" "1", 1, state, true);
-    CHECK(fade.points.front().matrix.wet[1] == AjocGains{});
+    CHECK(fade.points.front().matrix.wet[1][0] == AjocGains{});
     (void)parse("010" "01" "1" "00" "0", 1, state, true);
     (void)parse("010" "00" "1" "00" "0", 1, state, true);
     // DT +1 starts from the omitted target, independent of the remaining ramp.
     const auto restarted = parse(delta + "11", 1, state, true);
-    CHECK(restarted.points.front().matrix.wet[1][0] == 2 * step);
+    CHECK(restarted.points.front().matrix.wet[1][0][0] == 2 * step);
+
+    // Removing d1 discards its predictor even on a zero-point frame.
+    // It cannot be restored by a hold or a delta against the old target.
+    (void)parse("001" "0" "1" "00" "0", 1, state, true);
+    reject("010" "01" "1" "00" "0", 1, state, true);
+    reject(delta + "11", 1, state, true);
+    // On expansion point 0 supplies an absolute zero. The new column
+    // can immediately predict +1 at point 1 within the same frame.
+    const auto expanded = parse("010" "01" "1" "10" "00000" "000000" "00001" "000000"
+                                "11111" "00000" "1" "1" "0" "1" "11", 1, state, true);
+    CHECK(expanded.points.back().matrix.wet[1][0][0] == 2 * step);
 }
 
 void wet_signals() {
