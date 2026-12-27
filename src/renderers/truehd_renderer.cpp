@@ -4,6 +4,7 @@
 #include "../truehd_oamd.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
 #include <type_traits>
@@ -45,9 +46,20 @@ struct TruehdRenderer::State {
         unsigned duration;
         oamd_render::Matrix gains;
     };
-    // Both coded offsets are bounded by 2047 samples. Keep only the
-    // endpoints ahead of the playhead, never the originating payloads.
+    // Both coded offsets are bounded by 2047 samples.
     std::deque<Event> pending;
+    // A later AU can announce the same future payload with a shorter
+    // outer offset. Keep only the last declaration and the one attribute
+    // the first block can inherit from an earlier payload.
+    struct Announcement {
+        std::uint64_t anchor, key;
+        std::uint8_t primary_code, secondary_code;
+        EmdfPayloadConfig config;
+        std::vector<std::uint8_t> payload;
+        std::array<OamdValue<double>, TruehdPcmResult::max_channels> divergence{};
+        bool operator==(const Announcement&) const = default;
+    };
+    std::optional<Announcement> announced;
     oamd_render::Ramp ramp;
     // A finite Evolution payload covers [anchor, end) on the unwrapped
     // source clock. Its successor must take over at exactly end.
@@ -70,8 +82,9 @@ struct TruehdRenderer::State {
     std::string_view schedule(const TruehdPcmResult& au) {
         if (au.uninterpreted_extra) return "uninterpreted_extra";
         if (!au.oamd) return {};
-        const auto& frame = au.oamd->frame;
-        const auto& config = au.oamd->config;
+        const auto& metadata = *au.oamd;
+        const auto& frame = metadata.frame;
+        const auto& config = metadata.config;
         const detail::TruehdOamdClock timing{au.sample_rate};
         const auto outer = timing.evolution(config, clock);
         if (!outer) return "unsupported_oamd_clock";
@@ -85,7 +98,19 @@ struct TruehdRenderer::State {
         // Coverage and updates share the resolved anchor, including an
         // omitted zero. The first update may still have an inner delay.
         const auto anchor = au.output_sample + outer->offset;
-        if (coverage && anchor + timing.pcm_samples(objects->updates.front().start_sample) != coverage->end)
+        const auto& first = objects->updates.front();
+        const bool future = anchor >= au.output_sample + au.frames;
+        if (future || announced) {
+            Announcement current{anchor, metadata.key_id, metadata.primary_code, metadata.secondary_code,
+                                 config, frame.payload};
+            current.config.sample_offset.reset(); // Compared on the absolute clock.
+            std::ranges::transform(first.objects, current.divergence.begin(), &OamdObjectState::divergence);
+            const bool repeat = announced == current;
+            if (future) announced = std::move(current);
+            else announced.reset();
+            if (repeat) return {};
+        }
+        if (coverage && anchor + timing.pcm_samples(first.start_sample) != coverage->end)
             return "unsupported_oamd_duration";
 
         // The OAMD decoder resolved block and divergence references in coded
@@ -234,6 +259,7 @@ void TruehdRenderer::reset(std::uint64_t epoch) noexcept {
     st.epoch = epoch;
     st.decoder.reset();
     st.pending.clear();
+    st.announced.reset();
     st.ramp = {};
     st.coverage.reset();
     st.failure = {};

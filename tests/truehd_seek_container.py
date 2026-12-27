@@ -82,7 +82,7 @@ class ContainerSeekTests(SeekCase):
 
     def test_covered_replays_across_nonzero_fragments(self):
         for clock, times in [('pcm', (7, 893, 2249)), ('metadata-48k', (14, 906, 2258))]:
-            raw, movie = covered_movie96(clock)
+            raw, movie = covered_movie96(clock, repeat=True)
             options = ('--evolution-clock', clock)
             linear = self.render(raw, '5.1', *options)
             self.assertEqual(len(linear), 3137 * 24)

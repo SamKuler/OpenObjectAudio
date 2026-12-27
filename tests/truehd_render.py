@@ -307,6 +307,39 @@ class RenderTests(RenderCase):
                 following = minor(1, (1, 2, 3), extra=evolution(points('R'), offset))
                 self.render(data + following, error='conflicting_oamd_time')
 
+    def test_repeated_payload(self):
+        # Both copies announce two updates at samples 88 and 120. The
+        # later AU can also omit its zero offset under the encoder policy.
+        payload = bytes.fromhex(object_payload([(0, '00', [0]), (1, '00', [])], offset='0100'))
+        values = (64, 96, -32)
+        first = fourth(THREE, 0, values=values, steps=(14,)*3, extra=evolution(payload, 80, group=1))
+        first += minor(1, values)
+
+        def stream(offset, group=1):
+            duplicate = evolution(payload, offset, group=group)
+            return first + minor(2, values, extra=duplicate) + minor(3, values)
+
+        expected = [(0,)*6]*88 + [(0, 0, 0, 64/512, 0, 0)]*32 + [(0,)*6]*40
+        self.compare(self.render(stream(0)), expected, delta=0)
+        self.compare(self.render(stream(None), '5.1', '--assume-au-offset'), expected, delta=0)
+        self.render(stream(None), error='missing_oamd_offset')
+        self.render(stream(0, group=2), error='conflicting_oamd_time')
+        self.render(stream(1), error='conflicting_oamd_time')
+
+    def test_repeated_payload_with_different_predecessor(self):
+        # Block one inherits divergence. Turning off the point in block
+        # two sets the predecessor to zero for the next copy.
+        timing = '00' + '001' + '00000000' + '00000100' + '1'
+        point = '0001' + '011111000000100000' + '000100000'
+        payload = objects('0001011', '1010' + point + '10' + '1010', timing=timing, divergence='101')
+        values = (32, 96, -64)
+        data = fourth(THREE, 0, values=values, steps=(14,)*3, extra=evolution(centre('10011'), 0))
+        data += minor(1, values, extra=evolution(payload, 80))
+        last = minor(3, values)
+        self.compare(self.render(data + minor(2, values) + last),
+                     [(96/512/math.sqrt(2),)*2 + (0,)*4]*152 + [(0,)*6]*8)
+        self.render(data + minor(2, values, extra=evolution(payload, 40)) + last, error='conflicting_oamd_time')
+
     def test_restated_point(self):
         # A second update to the same point restarts the ramp from the gain
         # in force, so its own duration alone sets the end. A zero duration

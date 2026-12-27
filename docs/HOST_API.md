@@ -1065,6 +1065,8 @@ ABI 1.7 通过 `required_flags` 协商可选行为，保持原有结构大小和
 
 若编码器[省略零外偏](formats/truehd.md#显式时长与省略的零外偏)，`assume_au_offset=1` 对带显式时长的载荷和接续该时段的载荷均适用。缺省外偏以承载 AU 的首样本为锚点，`frame_aligned=false` 时仍要求显式偏移。96 kHz 下的显式时长仍须选择外层时钟。后继的首个实际更新须与前段截止点对齐，详见[覆盖区间](formats/truehd.md#显式覆盖区间)。
 
+[同一锚点的重复声明](formats/truehd.md#同一锚点的重复声明)在源信号模式下分别保留各 AU 的 `oamd` 和外偏。扬声器和双耳模式只调度一次，流尾覆盖错误指向首次声明的 `source_byte_offset`。
+
 ### TrueHD 双耳时钟
 
 核心 ABI 1.114 在 `ooa_truehd_block` 尾部追加 `source_sample_rate`、`source_frames` 和 `source_sample`，分别给出原始 AU 的采样率、有效帧数和展开后的起点。排空块的这三个字段均为零。读取 `planes` 时始终使用 `frames` 和 `sample_rate`。

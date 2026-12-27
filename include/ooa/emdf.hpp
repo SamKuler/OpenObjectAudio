@@ -36,6 +36,7 @@ struct EmdfPayloadConfig {
     bool remove_duplicate{};
     std::optional<std::uint8_t> priority;
     std::optional<std::uint8_t> proc_allowed;
+    bool operator==(const EmdfPayloadConfig&) const = default;
 };
 
 struct EmdfPayload {

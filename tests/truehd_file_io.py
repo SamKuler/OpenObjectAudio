@@ -314,7 +314,10 @@ class TruehdFileTests(unittest.TestCase):
         self.require_native_rates()
         headphones = lib.io_abi >= (1, 5) and lib.can_render_truehd_binaural_96k()
         for clock in ("pcm", "metadata-48k"):
-            raw, movie = covered_movie96(clock)
+            # The file carries each swap twice. Its continuous reference
+            # schedules each only once at the same absolute sample.
+            raw, _ = covered_movie96(clock)
+            _, movie = covered_movie96(clock, repeat=True)
             path = self.source(f"{clock}.mp4", movie)
             index = self.work / f"{clock}.idx"
             for layout in (["5.1", "binaural"] if headphones else ["5.1"]):
@@ -355,14 +358,15 @@ class TruehdFileTests(unittest.TestCase):
                     self.assertEqual([a + b for a, b in zip(*parts)], expected)
 
             # The movie ends in a replay, well before the coded tail.
-            # A one-tick overrun must still fail at the owning AU.
-            raw, invalid = covered_movie96(clock, tail_delta=1)
+            # A one-tick overrun must still point to the first announcement
+            # in AU 12, even after the repeat in AU 28 and an edit replay.
+            raw, invalid = covered_movie96(clock, tail_delta=1, repeat=True)
             bad = self.source(f"late-{clock}.mp4", invalid)
             dest = self.work / f"late-{clock}.wav"
             with self.assertRaises(ooa.Error) as rejected:
                 lib.render_file(bad, dest, layout="5.1", native_rates=True, evolution_clock=clock)
             self.assertEqual(rejected.exception.status_name, "unsupported")
-            self.assertEqual(rejected.exception.diagnostic["byte"], sum(map(len, access_units(raw)[:28])))
+            self.assertEqual(rejected.exception.diagnostic["byte"], sum(map(len, access_units(raw)[:12])))
             self.assertFalse(dest.exists())
 
     def test_native_rate_missing_offset_and_wrong_duration_clock(self):

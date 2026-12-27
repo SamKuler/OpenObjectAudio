@@ -280,7 +280,7 @@ ooa truehd render --target binaural --binaural-96k --head-poses poses.tsv object
 
 ### 事件与状态
 
-每个载荷使用唯一的默认对象元素和同载荷的控制参数。默认要求显式外层偏移、稳定槽位、严格递增的事件起点。带 `duration` 的载荷按[显式覆盖区间](#显式覆盖区间)校验。对象备选元素、多个候选对象元素和起点冲突会返回错误。扩展区须与 Evolution 声明相符。内层长度之后至奇偶校验字节之前仅接受零填充。
+每个载荷使用唯一的默认对象元素和同载荷的控制参数。默认要求显式外层偏移和稳定槽位。渲染器合并[同一锚点的重复声明](#同一锚点的重复声明)后，事件起点须严格递增。带 `duration` 的载荷按[显式覆盖区间](#显式覆盖区间)校验。对象备选元素、多个候选对象元素和起点冲突会返回错误。扩展区须与 Evolution 声明相符。内层长度之后至奇偶校验字节之前仅接受零填充。
 
 扬声器输出以源 PCM 样本为单位。令 `U = AU.output_sample`，`s = 采样率 / 48000`，`m = Evolution.sample_offset`。外层偏移和覆盖时长共用倍率 `k`。48 kHz 下所有模式均取 `k = s = 1`。96 kHz 下 `s = 2`，外层单位须根据[编码来源](#时基的独立对照)选择。`ooa render`、`ooa truehd render` 和 `ooa truehd seek` 的扬声器目标使用同一选项。
 
@@ -396,11 +396,25 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 
 - 以 major sync 标志 `0x1000` 和已校验的 EXTRA_DATA 为入口。按扩展区内的 12 位字节数限定 Evolution v0，复用 EMDF 载荷语法，读取 ID 11。该标志在 2018 年高层说明中属于保留位，具体用法来自独立实现对照。普通 EMDF 的同步字和保护要求保持不变。Evolution 接受字节对齐的零填充。若声明长度为奇数字节，允许计入奇偶校验前的整字对齐填充，至多 15 个零位。外偏限单组 11 位，续位为 1 时拒绝。
 - 每 AU 接受一个可唯一识别的 OAMD。检查床实例和扬声器、ISF 格式与环内序号、动态对象序号。重复 ID、截断、未知列顺序或槽位不符会失败。选择兼容呈现时对第四呈现的载荷内容保持独立。
-- `embedded_oamd` 记录 AU、样本位置、载荷大小、密钥编号及保护码。保护字段的存在与认证结果分别报告，当前 `protection_verified` 为假。外层载荷配置按原码报告 `duration`、`group_id`、`codec_data`、`discard_unknown`、`frame_aligned`、`create_duplicate`、`remove_duplicate`、`priority` 与 `proc_allowed`，未编码的可选字段为 `null`。仅当 `frame_aligned=true` 时，两个重复标志才有布尔值。外层偏移和时长都显式且时基明确时，`coverage_end_sample` 为声明时段后的第一个样本。按 [ETSI TS 103 190-1 V1.4.1 §4.3.15.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf) 的通用定义，时长是载荷适用的样本数，分组标记相关载荷，两个重复标志只约束转码。TrueHD 高层说明未定义 Evolution，这些字段都不改变更新起点和渐变终点。去重和密钥验证仍待实现。
+- `embedded_oamd` 记录 AU、样本位置、载荷大小、密钥编号及保护码。保护字段的存在与认证结果分别报告，当前 `protection_verified` 为假。外层载荷配置按原码报告 `duration`、`group_id`、`codec_data`、`discard_unknown`、`frame_aligned`、`create_duplicate`、`remove_duplicate`、`priority` 与 `proc_allowed`，未编码的可选字段为 `null`。仅当 `frame_aligned=true` 时，两个重复标志才有布尔值。外层偏移和时长都显式且时基明确时，`coverage_end_sample` 为声明时段后的第一个样本。按 [ETSI TS 103 190-1 V1.4.1 §4.3.15.2](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319001/01.04.01_60/ts_10319001v010401p.pdf) 的通用定义，时长是载荷适用的样本数，分组标记相关载荷，两个重复标志只约束转码。TrueHD 高层说明未定义 Evolution，这些字段都不改变更新起点和渐变终点。[重复声明](#同一锚点的重复声明)由渲染器根据实际时间和内容识别。密钥验证待实现。
 - 96 kHz 下，`sample_offset` 和 `duration` 保留原码。`sample_offset_pcm` 和 `duration_pcm` 按 `--evolution-clock pcm` 或 `--evolution-clock metadata-48k` 换算成源样本。外层单位有歧义时，`evolution_clock` 为 `unresolved`，对应的 PCM 字段为 `null`，汇总字段 `unresolved_evolution_payloads` 计入该载荷。使用外部元数据时，命令行的 `--sample-offset` 已按源 PCM 计数。
 - 有显式外层偏移、时基明确且默认对象元素唯一时输出 `embedded_oamd_update`，起点按本 AU 输出时钟、外层偏移、OAMD 偏移和块因子计算。96 kHz 下，`oamd_ramp_samples` 为原始 OAMD 时长，`begin_sample`、`end_sample` 和 `ramp_samples` 均按源 PCM 计。偏移缺失时报告 `null` 并保留载荷。检查器按标称帧数在 EOF 核对更新范围，消费流式记录时须确认最终 `summary` 和退出状态。完整的渐变历史与实际流尾裁剪需在场景层处理。
 - 渲染器先检查外层时基，缺少可用偏移时返回 `missing_oamd_offset`。分组号单独存在时不影响渲染。同一 AU 出现两个 ID 11 载荷时，无论字节是否相同、分组是否不同，都返回 `ambiguous_oamd`。
 - 目标相同的后续更新仍从当时实际增益开始新渐变。前一渐变未结束时，零时长更新立即到达目标，较长时长可推迟终点。前一渐变已结束时，输出不变。独立实现的重复事件处理见[时基的独立对照](#时基的独立对照)。
+
+### 同一锚点的重复声明
+
+同一组对象更新可以提前出现在多个 AU。OOA 将相邻两份 OAMD 声明与各自的 AU 时钟对齐，期间可经过无 OAMD 的帧和重启点。扬声器和双耳渲染器在以下条件都满足时只调度一次。
+
+- 两份声明的外层锚点 `A` 相同。外偏按各自的 AU 起点换算，省略零外偏时沿用 `assume_au_offset` 策略。
+- 其余载荷配置（含时长和分组号）、密钥编号、两项保护长度码均相同。
+- OAMD 原始字节相同，首块各槽位的发散值和来源也相同。
+
+多次重发沿用首次声明的生效时间、覆盖截止点和诊断字节位置。快照保留尚待生效的声明，`reset` 清空该记录。源列解码和检查器逐 AU 交付每一份声明。
+
+[96 kHz 分片用例](../../tests/truehd_fragmented.py)中，AU 1 和 AU 11（从 0 计）声明了同一次左右换位。以首个源样本为零，`pcm` 下两个锚点分别为 `80 + 813` 和 `880 + 13`，都在样本 893，覆盖时长为 1356 个源样本。换用另一条 `metadata-48k` 码流时，两处为 `80 + 2 × 413` 和 `880 + 2 × 13`，都在样本 906，覆盖时长为 678 个刻度。第二次换位从 AU 12 提前声明，在 AU 28 重发，期间经过两次重启。[随机读取](../../tests/truehd_seek_container.py)按两次换位的渐变公式核对 PCM。[文件游标](../../tests/truehd_file_io.py)将分片 MP4 与每个锚点只声明一次的连续渲染结果逐样本比对。
+
+[多块用例](../../tests/truehd_render.py)另覆盖首块继承发散、末块关闭对象的情况。重发时首块从末块继承到不同的值，相同字节也会产生不同声像。此类声明沿用事件顺序及覆盖检查，起点冲突返回 `conflicting_oamd_time`，显式时段未衔接时返回 `unsupported_oamd_duration`。合并规则限于 OOA 第四呈现的渲染，通用 EMDF 的 [`create_duplicate` 与 `remove_duplicate`](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=208)描述转码行为。
 
 ### 显式覆盖区间
 

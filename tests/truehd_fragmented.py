@@ -110,7 +110,7 @@ COVERED_RUNS = {
 }
 
 
-def covered_movie96(clock, *, tail_delta=0):
+def covered_movie96(clock, *, tail_delta=0, repeat=False):
     """Two object swaps with finite coverage on a 96 kHz source and a 90 kHz track."""
     # The three activations are 7, 893, 2249 or 14, 906, 2258. Each
     # duration reaches the next activation, the last one reaches 3200.
@@ -119,6 +119,11 @@ def covered_movie96(clock, *, tail_delta=0):
     swapped = points('R', 'L', lfe=True, snap=True, timing=ramp(64))
     events = {0: evolution(direct, 7, duration=first), 11: evolution(swapped, 13, duration=second),
               28: evolution(direct, 9, duration=last + tail_delta)}
+    if repeat:
+        # Announce both swaps ahead of time. The second crosses two restarts.
+        ticks = 80 if clock == 'pcm' else 40
+        events[1] = evolution(swapped, 10*ticks + 13, duration=second)
+        events[12] = evolution(direct, 16*ticks + 9, duration=last + tail_delta)
     lower = [plain_block([0] * n, size=80) for n in (2, 6, 8)]
     units = []
     for au in range(40):
