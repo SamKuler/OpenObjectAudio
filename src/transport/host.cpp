@@ -330,9 +330,9 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
                 acquiring = true;
             }
         }
-        if (header.flagged) {
-            // IEC 61937-1 Table 5 invalidates the payload, including
-            // MBControl and any embedded Pa. A capture gap ends its span.
+        if (header.flagged || header.associated) {
+            // A flagged payload or another service cannot start stream 0,
+            // even at an embedded Pa. A capture gap ends its span.
             const auto end = 8 + header.pd + (header.pd & 1);
             if (!fill(input, end) && !draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
             advance(std::min(aligned_end(end), candidate().size()));

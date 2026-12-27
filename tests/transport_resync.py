@@ -184,6 +184,17 @@ class Resync(unittest.TestCase):
         self.check(wire + lost + wire, unit(init, 'hd', frames=16384), unit(tail, 'hd', frames=16384),
                    unit(init, 'hd', 1, len(lost), frames=16384), unit(tail, 'hd', 1, frames=16384))
 
+    def test_capture_starts_in_associated_service(self):
+        # An associated payload is opaque even when it contains all
+        # the bytes of a shorter stream-zero sequence.
+        foreign = bytearray(self.hd_carrier(wrap(tonal(2), groups=2, component_bytes=12000)))
+        foreign[5] |= 0xe0
+        nested = self.hd_carrier(standalone(self.root / 'xll-stereo.dts', 2).samples[0])
+        foreign[128:128 + len(nested)] = nested
+        sync = pair()[0]
+        self.receive(foreign, reject=True)
+        self.check(foreign + uneven(sync, False), unit(sync, 'raw', skipped=len(foreign)))
+
     def pipe_relock(self, sync, initial, lost, *, initial_au=None, follow=None):
         if initial_au is None:
             initial_au = sync

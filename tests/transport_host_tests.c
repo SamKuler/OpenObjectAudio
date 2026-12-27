@@ -413,6 +413,18 @@ static void dts(void) {
        The final length bits arrive in the fifth ExSS word. */
     enum { exss_word = 20 + 1024 + 10 };
     uint8_t aligned[8192];
+    /* A second Type IV service occupies a separate part of each
+       period. Split its preamble and payload at every byte. */
+    memcpy(aligned, wire, sizeof(aligned));
+    memcpy(aligned + 2048, wire, 8 + second.bursts[0].pd);
+    aligned[2048 + 5] |= 0xa0; /* Bitstream 5 */
+    CHECK(api.reset_receiver(receiver) == OOA_TRANSPORT_OK);
+    for (unsigned i = 0; i < sizeof(aligned); ++i) {
+        const int expected = i + 1 == sizeof(aligned) ? OOA_TRANSPORT_OK : OOA_TRANSPORT_NEED_INPUT;
+        CHECK(api.receive_dts(receiver, aligned + i, 1, &out) == expected && out.consumed_bytes == 1);
+    }
+    CHECK(out.byte_count == sizeof(au) && !memcmp(out.bytes, au, sizeof(au)));
+    CHECK(!out.byte_offset && out.carrier_frames == 2048 && out.carrier_channels == 2);
     memcpy(aligned, wire, sizeof(aligned));
     for (unsigned pad = 0; pad <= 3; ++pad) {
         aligned[20 + (7 ^ 1)] = (uint8_t)(au[7] - pad * 16);
@@ -713,10 +725,16 @@ static void live_recovery(const uint8_t* wire, uint32_t period) {
         CHECK(timed.capture_first_carrier_frame == 76 && !timed.missing_carrier_frames);
         CHECK(timed.sync.discarded_bytes == 20 && timed.sync.unit.consumed_bytes == period);
 
-        /* The following Pa/Pb exposes invalid stuffing or a bad sync. */
+        /* A bad compressed sync is conclusive at Pa/Pb. After a short
+           payload and four zero subframes, Pc distinguishes stream 0
+           from a legal associated service at the same location. */
         CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
         ooa_transport_status status = api.receive_dts(h, decoys[i], sizeof(decoys[i]), &out.unit);
         if (status == OOA_TRANSPORT_NEED_INPUT) status = api.receive_dts(h, wire, 4, &out.unit);
+        if (word(decoys[i] + 6) == 3) {
+            CHECK(status == OOA_TRANSPORT_NEED_INPUT);
+            status = api.receive_dts(h, wire + 4, 2, &out.unit);
+        }
         CHECK(status == OOA_TRANSPORT_REJECTED && !out.unit.byte_offset && out.unit.error);
     }
     api.destroy_receiver(h);

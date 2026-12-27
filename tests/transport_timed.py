@@ -17,7 +17,7 @@ from dts_standalone_xll_cli import standalone
 from transport_receiver import xll_master
 from transport_resync import LARGE_AU, change_set_rate, change_xll_segments, pause, unit
 from transport_uhd_receiver import reference
-from transport_unpack import uneven
+from transport_unpack import interleave, uneven
 
 
 START = (1 << 32) + 57
@@ -120,6 +120,19 @@ class TimedCapture(unittest.TestCase):
                    stamped(SYNC, 0), stamped(PRED, N + 6, pauses=6, hint=115),
                    stamped(SYNC, 2 * N + 12, 1, missing=6),
                    tail=dict(type='trailing_pause', pause_carrier_frames=3, first_gap_samples=17))
+
+    def test_interleaved_services_and_gap(self):
+        # Pause, then lose the primary in the middle of an associated
+        # payload. Its remaining bursts cannot initialize a new segment.
+        aux = reference([SYNC], 4096, 4, 8, True)[0]
+        a, b = (interleave(x, (3, 128, 4096, aux)) for x in (A, B))
+        gap = pause(117)
+        split = 128 + 4  # between the associated Pb and Pc
+        self.check([(0, a[:split]), (split // 4, a[split:] + gap + b + a[:148]),
+                    (2 * N + 3 + 38, a[152:] + b + a + b)],
+                   stamped(SYNC, 0), stamped(PRED, N + 3, pauses=3, hint=117),
+                   stamped(SYNC, 4 * N + 3, 1, missing=1, skipped=len(a + b) - 4),
+                   stamped(PRED, 5 * N + 3, 1))
 
     def test_startup_and_stop_clock(self):
         # A timed receiver knows the pause width before it sees an audio

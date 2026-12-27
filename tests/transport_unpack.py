@@ -33,6 +33,20 @@ def uneven(au, fefe, cuts=(1, 11, 13), *, period=4096):
     return words.tobytes()
 
 
+def interleave(primary, *services):
+    """Insert complete auxiliary Type IV bursts on independent Pa grids."""
+    wire = bytearray(primary)
+    for number, offset, period, data in services:
+        for at in range(0, len(data), period):
+            size = int.from_bytes(data[at + 6:at + 8], 'little')
+            start = at + offset
+            end = start + 8 + size + size % 2
+            assert end <= len(wire) and not any(wire[start:end])
+            wire[start:end] = data[at:at + end - start]
+            wire[start + 5] |= number << 5
+    return bytes(wire)
+
+
 class TypeIV(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -102,6 +116,44 @@ class TypeIV(unittest.TestCase):
         samples = [hd(self.root / f'ma-ticks-{n}.dts').samples[0] for n in ticks]
         wire = self.carrier(samples, 'dts-hd-2ch')
         self.check(wire, samples, 'hd', 48000, 2, [(n, 1, 0) for n in ticks], stdin=True)
+
+    def test_interleaved_services(self):
+        # IEC 61937-1 §§6.1.6 and 6.1.8.6. Each service has its own
+        # period, ordinal and delay. Only number zero supplies output.
+        samples = pair()
+        for lanes in (2, 8):
+            period = 2048 * lanes
+            offset = 132 if lanes == 2 else 128
+            for fefe in (False, True):
+                with self.subTest(lanes=lanes, fefe=fefe):
+                    main = reference(samples, period, 4, 2, fefe)[0]
+                    fast = reference([samples[0]] * 2, period // 2, 8, 8, not fefe)[0]
+                    slow = reference(samples, 2 * period, 2, 1, fefe)[0]
+                    wire = interleave(main, (1, offset, period // 2, fast), (7, 512, 2 * period, slow))
+                    self.check(wire, samples, 'fefe' if fefe else 'raw', 48000, lanes, [(1024, 4, 2)] * 2)
+                    # An extra main Pa, another data type, an invalid Pd
+                    # or an unaligned secondary Pa still breaks framing.
+                    for field, mask in ((5, 0x20), (4, 1), (7, 0x80)):
+                        bad = bytearray(wire)
+                        bad[offset + field] ^= mask
+                        self.receive(bad, reject=True)
+                    shifted = offset + (2 if lanes == 2 else 4)
+                    self.receive(interleave(main, (1, shifted, period // 2, fast)), reject=True)
+
+    def test_associated_spacing(self):
+        # FEFE occupies 48 bytes including its odd final word. Raw
+        # occupies 36 bytes. Leave exactly four zero words in each gap.
+        sync = pair()[0]
+        main = reference([sync], 16384, 1, 2, True)[0]
+        other = reference([sync], 16384, 1, 4, False)[0]
+        def mix(first, second, last):
+            return interleave(main, (1, first, 16384, other), (2, second, 16384, other), (3, last, 16384, other))
+        self.check(mix(56, 100, 16340), [sync], 'fefe', 48000, 2, [(1024, 1, 2)])
+        for offsets in ((52, 100, 16340), (56, 96, 16340), (56, 100, 16344)):
+            self.receive(mix(*offsets), reject=True)
+        odd = bytearray(interleave(other, (4, 128, 16384, main)))
+        odd[128 + 46] = 1
+        self.receive(odd, reject=True)
 
     def test_uhd_boundaries(self):
         # Independent Profile 2 full mixes. Exercise all MBControl settings

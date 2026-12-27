@@ -17,17 +17,18 @@ inline unsigned word(Bytes data, std::size_t pos) {
 
 struct DtsIvHeader {
     unsigned period_bytes{}, pd{}, payload_pos{};
-    bool uhd{}, pause{}, stop{}, flagged{};
+    bool uhd{}, pause{}, stop{}, flagged{}, associated{};
+    bool stereo_only{}; // An associated Pa lies between eight-lane frame boundaries.
 
     // A complete eight-byte IEC preamble, before reserving payload space.
     std::string_view parse(Bytes preamble, unsigned pause_channels = 0, bool resync = false) noexcept;
     // One pause interval in bytes. The lookahead may include further
     // preambles. Nullopt requests more input, zero indicates bad framing.
     std::optional<std::size_t> pause_length(Bytes wire, bool aligned, bool at_end) const noexcept;
-    bool nonzero_padding(Bytes wire, unsigned used);
+    bool invalid_spacing(Bytes wire, unsigned used, bool allow_associated);
 
 private:
-    std::size_t checked_{};
+    std::size_t checked_{}, payload_end_{};
 };
 
 // The file inspector also verifies the splitting policy of a single OOA
@@ -63,6 +64,7 @@ private:
     dts::UhdExtent extent_;
     void unpack(DtsIvHeader& header, Bytes wire, unsigned start, unsigned end);
     unsigned next_{}, first_size_{}, previous_size_{}, period_bytes_{};
+    bool stereo_only_{};
     std::string_view check_hd_interval(const DtsHdFrame& hd, Bytes exss, const DtsFrame& core,
                                        unsigned period, bool resync);
     Result read_hd(DtsIvHeader& header, Bytes wire, bool resync);

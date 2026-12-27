@@ -35,14 +35,18 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels, boo
         return {};
     }
     const auto code = (pc >> 8) & 7;
-    const auto type = pc & ~0x780u; // Exclude the error flag and repetition period.
+    // IEC 61937-1 §6.1.8.6. A single-service receiver selects stream 0.
+    associated = (pc >> 13) != 0;
+    const auto type = pc & 0x187fu; // Data type and Type IV profile.
     uhd = type == 0x811;
     if (code > 5 || (!uhd && (type != 0x11 || code < 2)))
         return "unsupported DTS type IV preamble";
     period_bytes = 2048u << code;
     if (!pd || pd > period_bytes - detail::iec61937_overhead) return "invalid IEC length";
     flagged = (pc & 0x80) != 0;
+    if (associated && !resync) return "expected primary DTS type IV burst";
     if (flagged && !resync) return "DTS type IV payload marked invalid";
+    if (uhd && !flagged && pd < 2) return "empty DTS-UHD fragment";
     return {};
 }
 
@@ -62,15 +66,40 @@ std::optional<std::size_t> DtsIvHeader::pause_length(Bytes wire, bool aligned, b
     return n < 2 * pause_bytes ? n : 0;
 }
 
-bool DtsIvHeader::nonzero_padding(Bytes wire, unsigned used) {
-    // The low byte of an odd final word precedes its last payload byte.
-    // Scan each new suffix once, even on byte-at-a-time pipe reads.
-    const std::size_t end = 8 + used + (used & 1);
-    if (wire.size() < end) return false;
-    if (!checked_ && (used & 1) && wire[end - 2]) return true;
-    const auto padding = wire.subspan(checked_ ? checked_ : end);
-    checked_ = wire.size();
-    return std::ranges::any_of(padding, [](auto byte) { return byte != 0; });
+bool DtsIvHeader::invalid_spacing(Bytes wire, unsigned used, bool allow_associated) {
+    // IEC 61937-1 §§6.1.6, 6.3. The period ends at the next Pa of
+    // the same stream. Other services can occupy its unused space.
+    if (!checked_) checked_ = payload_end_ = 8 + used;
+    while (checked_ < wire.size()) {
+        // The low byte of an odd final word precedes its last payload byte.
+        if (checked_ == payload_end_ && (checked_ & 1)) {
+            if (wire[checked_ - 1]) return true;
+            ++checked_;
+        }
+        const auto tail = wire.subspan(checked_);
+        checked_ += std::ranges::find_if(tail, [](auto b) { return b != 0; }) - tail.begin();
+        if (checked_ == wire.size()) break;
+        // Pd includes the HD wrapper's own alignment. Preserve four
+        // zero subframes between bursts and before the next primary Pa.
+        const auto start = std::max<std::size_t>(8 + pd, payload_end_) + 8;
+        if (!allow_associated || checked_ % pair_bytes || checked_ < start ||
+            checked_ + detail::iec61937_overhead >= period_bytes) return true;
+        const auto preamble = wire.subspan(checked_);
+        if (preamble.size() < 8) {
+            // Pa/Pb alone could belong to another service. Pc is
+            // decisive when a second primary Pa arrives too soon.
+            if (preamble[0] != 0x72 || (preamble.size() >= 4 && !has_sync(preamble)) ||
+                (preamble.size() >= 6 && !(word(preamble, 4) >> 13))) return true;
+            break;
+        }
+        DtsIvHeader other;
+        if (!other.parse(preamble, 0, true).empty() || !other.associated) return true;
+        stereo_only |= (checked_ % 16) != 0;
+        payload_end_ = checked_ + 8 + other.pd;
+        if (payload_end_ + 8 > period_bytes) return true;
+        checked_ = payload_end_;
+    }
+    return false;
 }
 
 // Restore only newly arrived LE16 words. The compressed header can
@@ -176,7 +205,7 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
     const auto size = word(wire, 18);
     if (!size || detail::dts_hd_pd(12 + size) != header.pd) return {"invalid DTS-HD wrapper length"};
     if (size < 4) return {"truncated_dts_sync"};
-    if (header.nonzero_padding(wire, 12 + size)) return {"nonzero DTS-HD padding"};
+    if (header.invalid_spacing(wire, 12 + size, mode_ == Mode::receive)) return {"nonzero DTS-HD padding"};
     unpack(header, wire, 12, 12 + size);
     if (wire.size() < header.period_bytes) {
         if (prefix_required_ && au_.size() >= prefix_required_) {
@@ -229,6 +258,7 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
     const auto& burst = packed.burst;
     if (word(wire, 4) != burst.pc) return {"DTS-HD period disagrees with payload"};
     if (carrier_rate && carrier_rate != burst.carrier_rate_hz) return {"carrier rate changed"};
+    if (burst.carrier_channels == 8 && header.stereo_only) return {"misaligned associated DTS burst"};
     if (mode_ == Mode::receive) {
         if (const auto error = check_xll(parsed, resync); !error.empty()) return {error};
     }
@@ -246,7 +276,6 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     // IEC 61937-5 AMD1, Tables 6 and 7. MBControl precedes the
     // compressed bytes in every fragment, including a one-burst AU.
     const auto pd = header.pd;
-    if (pd < 2) return {"empty DTS-UHD fragment"};
     if (wire.size() < 10) return {};
     const unsigned control = wire[9];
     const unsigned count = 1u << ((control >> 5) & 3);
@@ -269,7 +298,7 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
         if (wire.size() < 20) return {};
         if (!chunk_marker(wire) || word(wire, 18) != pd - 12) return {"invalid DTS-UHD FEFE chunk"};
     }
-    if (header.nonzero_padding(wire, pd)) return {"nonzero DTS-UHD padding"};
+    if (header.invalid_spacing(wire, pd, mode_ == Mode::receive)) return {"nonzero DTS-UHD padding"};
     unpack(header, wire, chunked ? 12 : 1, pd);
     // Pc and MaxBursts fix the bytes per AU. A complete FTOC fixes
     // its duration, even if most of the audio has yet to arrive.
@@ -310,7 +339,10 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
         delay_factor = factor;
         period_bytes_ = header.period_bytes;
         first_size_ = pd;
+        stereo_only_ = false;
     }
+    // The FTOC can straddle several bursts before we learn the lane count.
+    stereo_only_ |= header.stereo_only;
     previous_size_ = pd;
     if (++next_ != bursts) return {};
 
@@ -321,6 +353,7 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     if (frame.consumed_bytes != au_.size()) return {"multiple AUs in DTS-UHD sequence", true};
     frames = frame.ticks * 4;
     if (const auto error = check_duration(frames); !error.empty()) return {error, true};
+    if (lanes == 8 && stereo_only_) return {"misaligned associated DTS burst", true};
     if (carrier_rate && carrier_rate != frame.clock * 4) return {"DTS-UHD carrier changed", true};
     source_rate = frame.sample_rate;
     carrier_rate = frame.clock * 4;

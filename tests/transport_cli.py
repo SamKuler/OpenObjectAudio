@@ -22,6 +22,7 @@ from fixtures.dts_embedded import (asset, bits, core_parts, embedded, joined_cor
                                    packet, split, split_core)
 from fixtures.dts_mix import Direct, Matrix, mix_au
 from transport_resync import change_set_rate
+from transport_unpack import interleave, reference
 from truehd_containers import access_units, interleave_ac3, matroska as truehd_mkv
 from truehd_eight import surround
 from truehd_probe import SMPTE_TIMESTAMP, stereo
@@ -914,6 +915,16 @@ class Delivery(unittest.TestCase):
         pair = lower(low[0]) + upper((high[0], low[0]), ((1, 1),), (8,), order=(1, 0))
         moved = lower(low[1]) + omit_static(upper((high[1], low[1]), ((1, 1),), (8,), order=(0, 1)))
         self.assertEqual(self.chain_reject(pair + moved, 0), len(pair) + len(lower(low[1])))
+
+    def test_inspect_single_service(self):
+        # A recording may carry another service. A file produced by
+        # one OOA sender still has to be zero-filled between bursts.
+        wire = reference(pair(), 4096, 4, 2, True)[0]
+        capture = self.root / 'mixed.iec'
+        capture.write_bytes(wire)
+        self.run_tool(hdmi, '--inspect', capture)
+        capture.write_bytes(interleave(wire, (1, 512, 4096, wire)))
+        self.run_tool(hdmi, '--inspect', capture, reject=True)
 
     def test_type_iv_sequence(self):
         # Pc = 0x411 can mean 512 ticks over eight lanes or 2048
