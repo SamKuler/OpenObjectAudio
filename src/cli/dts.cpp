@@ -793,6 +793,8 @@ DtsTrackProbe read_dts_scene(const ooa_api_v1 &api, const fs::path &path, uint64
                 // Stream switches can mute one voice after it has already
                 // delivered its first frame. Track each logical asset.
                 const auto &xll = dts.exss_xll;
+                // Only continuous assets carry readiness across a cut.
+                decoded_xll &= xll.asset_mask;
                 decoded_xll |= xll.asset_mask & ~(xll.core_mask | xll.muted_mask);
                 fallback = decoded_xll != xll.asset_mask;
             }

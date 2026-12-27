@@ -247,6 +247,7 @@ struct Voice {
     Decoder decoder;
     Gains gains;
     unsigned rate{}, channels{};
+    bool primary{};
     // A switch can change the number of matrix inputs while earlier
     // intervals still await delivery. Drain each width in decode order.
     std::queue<MixResampler> resamplers;
@@ -284,6 +285,11 @@ struct AssetHistory {
             xll.emplace(asset);
         else xll.reset();
         declared = true;
+    }
+
+    void observe_core() {
+        declared = true;
+        xll.reset();
     }
 
     bool can_start(const DtsAccessUnitResult& part) const {
@@ -328,6 +334,7 @@ struct ExssMixDecoder::State {
     std::map<unsigned, Voice> voices;
     std::array<AssetHistory, 32> history{}; // Four substreams of eight logical IDs.
     std::optional<Channels> outputs;
+    std::vector<SpeakerRole> output_roles;
     bool failed{};
     Group held;
     std::uint64_t preroll_frames{};
@@ -341,8 +348,7 @@ struct ExssMixDecoder::State {
         // The mask is static within an encoded stream (§7.5.2). OOA
         // joins fully declared segments at a common Core group boundary.
         if (mask && active != mask) {
-            if (group.pending() || hd.inherited_static || std::countr_zero(active) != std::countr_zero(mask))
-                throw "unsupported_dts_mix_asset_change"sv;
+            if (group.pending() || hd.inherited_static) throw "unsupported_dts_mix_asset_change"sv;
             if (clock != hd.reference_clock || duration != hd.duration_samples)
                 throw "unsupported_dts_mix_clock"sv;
             // Preroll precedes all regular input. At this boundary any
@@ -363,8 +369,6 @@ struct ExssMixDecoder::State {
     // Every voice covers the same interval. Report the longest FIR support
     // on the primary clock, independent of descriptor order.
     unsigned check_clock(Voice& voice, const DtsPcmResult& pcm, const DtsPcmResult& primary, bool convert) {
-        if (!voice.rate) voice.rate = pcm.sample_rate;
-        if (pcm.sample_rate != voice.rate) throw "unsupported_dts_mix_clock"sv;
         if (voice.rate == rate) {
             if (pcm.frames != primary.frames) throw "unsupported_dts_mix_clock"sv;
             return 0;
@@ -410,6 +414,15 @@ struct ExssMixDecoder::State {
                 throw "unsupported_dts_mix_asset_history"sv;
             auto& voice = entry->second;
             if (voice.kind != kind) throw "unsupported_dts_mix_codec_change"sv;
+            // A retained voice keeps its synthesis history when the lowest
+            // active ID changes. A send matrix and a bed scale have different
+            // domains, so crossing between them needs fresh controls.
+            const bool new_role = inserted || voice.primary != primary;
+            if (!inserted && new_role) {
+                if (!mix.direct && !mix.matrix) throw "unsupported_dts_mix_missing_controls"sv;
+                voice.gains = {};
+            }
+            voice.primary = primary;
             auto pcm = std::visit([&](auto& decoder) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(decoder)>, CoreDecoder>)
                     return decoder.decode_asset(part, bytes, preroll, &group);
@@ -446,6 +459,8 @@ struct ExssMixDecoder::State {
             if (pcm.speakers != roles || (resize && !new_matrix))
                 throw "unsupported_dts_mix_layout_change"sv;
             voice.channels = pcm.channels;
+            if (!voice.rate) voice.rate = pcm.sample_rate;
+            if (voice.rate != pcm.sample_rate) throw "unsupported_dts_mix_clock"sv;
             if (primary) {
                 if (!rate) rate = pcm.sample_rate;
                 if (pcm.sample_rate != rate) throw "unsupported_dts_mix_clock"sv;
@@ -468,15 +483,20 @@ struct ExssMixDecoder::State {
                 if (mix.secondary || mix.matrix || channel::requires_matrix(kind))
                     throw "unsupported_dts_mix_primary_control"sv;
                 output = std::move(pcm);
-                if (first) outputs.emplace(output);
+                if (first) {
+                    outputs.emplace(output);
+                    output_roles = output.speakers;
+                } else if (new_role && output.speakers != output_roles) {
+                    throw "unsupported_dts_mix_layout_change"sv;
+                }
                 config = configuration(hd, outputs->groups);
                 auto& prev = voice.gains.main;
                 if (mix.direct || !prev.empty()) {
                     // A control arriving after unscaled AUs starts at unity.
-                    if (prev.empty() && !first) prev.assign(output.channels, unity);
+                    if (prev.empty() && !new_role) prev.assign(output.channels, unity);
                     auto update = mix.direct ? scales(mix, header, config, *outputs) : std::vector<int>{};
                     const auto& next = mix.direct ? update : prev;
-                    result.prior = first ? next : prev;
+                    result.prior = new_role ? next : prev;
                     result.next = next;
                     result.scaled = true;
                     if (mix.direct) prev = std::move(update);
@@ -486,7 +506,7 @@ struct ExssMixDecoder::State {
             // The previous matrix follows the logical asset. DRC uses
             // the current descriptor's explicit or default controls.
             const bool update = mix.direct || mix.matrix;
-            auto next = update ? read_gains(mix, header, config, *outputs, output.speakers, pcm) : Gains{};
+            auto next = update ? read_gains(mix, header, config, *outputs, output_roles, pcm) : Gains{};
             const auto& current = update ? next : voice.gains;
             if (current.main.empty()) throw "unsupported_dts_mix_missing_controls"sv;
             auto& step = result.stages.emplace_back();
@@ -509,8 +529,14 @@ struct ExssMixDecoder::State {
             } else step.pcm = std::move(pcm);
             if (update) voice.gains = std::move(next);
         }
-        for (const auto& asset : std::span(hd.assets).first(hd.asset_count))
+        // The preceding Core can be an implicit ID 0 in another programme.
+        // Absence of its descriptor does not make a later ID 0 a new voice.
+        bool implicit_core = au.has_core() && au.exss_offset;
+        for (const auto& asset : std::span(hd.assets).first(hd.asset_count)) {
+            if (!asset.index) implicit_core = false;
             history[asset.index].observe(asset, active & (1u << asset.index));
+        }
+        if (implicit_core) history[0].observe_core();
         output.profile = DtsPcmProfile::exss_mix;
         output.xll_muted = output.xll_fade_in = false; // Report whole-mix flags at delivery.
         output.compatibility_fallback = xll.core_mask != 0;
@@ -595,6 +621,7 @@ DtsPcmResult ExssMixDecoder::deliver(Group& ready) {
 
     // Publish only the delivered intervals. The incoming group may have
     // a different size, DRC curve or XLL recovery state.
+    selection_.asset_id = std::countr_zero(ready.mask);
     state_->delivered_mask = ready.mask;
     state_->delivered_lookahead = ready.lookahead;
     if (ready.intervals.size() > 1) state_->delivered = ready.aus;
@@ -651,7 +678,6 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
         result = deliver(next);
         std::erase_if(state.voices, [&](const auto& entry) { return !(state.mask & (1u << entry.first)); });
     }
-    selection_.asset_id = std::countr_zero(state.mask);
     state.failed = false;
     return result;
 } catch (std::string_view error) {

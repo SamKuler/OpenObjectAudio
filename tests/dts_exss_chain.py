@@ -499,6 +499,109 @@ class Substreams(unittest.TestCase):
                             pcm.extend(b''.join(pack('<ff', *v) for v in zip(*scene.planes)))
                 self.assertEqual(pcm, expected[512 * skip * 8:])
 
+    def test_mix_primary_replacement(self):
+        # Replace a complete bed at a declared segment boundary. The
+        # supplementary XLL at ID 2 retains its send to the opposite side.
+        a, b, _, c = (split(u)[1] for u in self.ma[:4])
+
+        def stem(data):
+            return asset(b'', kind=17, static=False, extra=data)
+
+        swap = Matrix(61, ((0, 61), (61, 0)))
+        left = Direct((61, 0), secondary=False)
+        right = Direct((0, 61), secondary=False)
+        units = [mix_au((stem(a+b), stem(c), stem(b)), (left, None, swap), masks=(5,)),
+                 mix_au((stem(b), stem(c), stem(b)), (None, right, None), masks=(6,), order=(2, 1, 0)),
+                 mix_au((stem(c), stem(b), stem(b)), (None, None, None), masks=(5,)),
+                 mix_au((stem(c), stem(a), stem(b)), (None, left, None), masks=(6,))]
+        # The old bed's prefetched b and previous gain must not reach
+        # the next segment. The samples are signed Q23 test ramps.
+        def value(number, ch, n):
+            return (-1 if n % 2 else 1) * (1301*ch + 10000*number + n)
+
+        expected = b''.join(pack('<f', (value(1, 3-ch, n) + (value(number, ch, n) if ch in keep else 0)) / (1 << 23))
+                            for number, keep in ((0, (1,)), (3, (2,)), (3, (1, 2)), (0, (1,)))
+                            for n in range(512) for ch in (1, 2))
+        for skip in range(4):
+            with self.subTest(skip=skip):
+                meta, pcm = self.decode(units, skip=skip)
+                self.assertEqual((meta['asset_index'], meta['asset_mask']), (1, 7 if skip < 3 else 6))
+                self.assertEqual(pcm, expected[skip*4096:])
+
+    def test_mix_role_change(self):
+        # The continuous stem (ID 1) changes from a swapped send to a
+        # right-only main scale. When it becomes a send again, its matrix
+        # starts from the new mapping rather than the previous bed scale.
+        a, b, _, c = (split(u)[1] for u in self.ma[:4])
+        parts = tuple(asset(b'', kind=17, static=False, extra=signal) for signal in (a, b, c))
+        swap = Matrix(61, ((0, 61), (61, 0)))
+        right = Direct((0, 61), secondary=False)
+        units = [mix_au(parts, (None, swap, None), masks=(3,)),
+                 mix_au(parts, (None, right, Direct(61)), masks=(6,)),
+                 mix_au(parts, (None, Direct(61), None), masks=(3,))]
+
+        def sample(track, ch, n):
+            return (-1 if n % 2 else 1) * (1301*ch + 10000*track + n)
+
+        expected = bytearray()
+        for i in range(3):
+            for n in range(512):
+                for ch in (1, 2):
+                    v = sample(3 if i == 1 else 0, ch, n)
+                    if i != 1 or ch == 2:
+                        v += sample(1, 3-ch if i == 0 else ch, n)
+                    expected.extend(pack('<f', v / (1 << 23)))
+        for skip in range(3):
+            self.assertEqual(self.decode(units, skip=skip)[1], expected[skip*4096:])
+        # Neither direction may implicitly reuse a control of the other kind.
+        for mask, before in ((6, units[:1]), (3, units[:2])):
+            self.decode([*before, mix_au(parts, (None, None, Direct(61)), masks=(mask,))], reject=True)
+
+    def test_mix_primary_lookahead(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        a, b, _, c = (split(u)[1] for u in self.ma[:4])
+        high = (self.root / 'xll-96.dts').read_bytes()
+        width = len(high) // 3
+        units, reference = [], []
+        masks = (5, 6, 5, 6, 6, 5)
+        for i, mask in enumerate(masks):
+            start = i % 3 * width
+            extra = split(high[start:start+width])[1]
+            parts = [asset(b'', kind=17, static=False, extra=signal)
+                     for signal in (a, c if i != 4 else b, extra)]
+            controls = (None, None, Direct(61))
+            units.append(mix_au(parts, controls, masks=(mask,), rates=(48000, 48000, 96000)))
+            main = parts[0 if mask == 5 else 1]
+            reference.append(mix_au((main, parts[2]), (None, controls[2]), masks=(3,), rates=(48000, 96000)))
+        _, want = self.decode(reference)
+        self.assertEqual(self.decode(units)[1], want)
+        if args.cli:
+            src = self.root / 'mix.dts'
+            result = subprocess.run([args.cli, 'inspect', src, '--dts-native-mix', '--presentation', '0'],
+                                    text=True, capture_output=True, check=True)
+            records = [r for r in rows(result.stdout) if r['type'] == 'frame']
+            self.assertEqual([(r['exss_asset'], r['exss_asset_mask']) for r in records],
+                             [(0 if mask == 5 else 1, mask) for mask in masks])
+        library = ooa.Library(args.library)
+        opts = dict(presentation='native_exss_mix_v1', exss_presentation=0, exss_mix_resample=True,
+                    input_mode='access_unit', source_byte_offset=37)
+        with library.dts_reader(**opts) as reader:
+            self.assertEqual(reader.push(units[0]), (len(units[0]), None))
+            clone = reader.clone(9)
+        with clone:
+            pcm = bytearray()
+            delivered = []
+            for i, frame in enumerate(clone.decode(units[1:])):
+                with frame:
+                    info, meta = frame.info(), frame.dts_info()
+                    self.assertEqual((info.start_sample, info.source_byte_offset, meta.access_unit_bytes),
+                                     (i*512, 37 + sum(map(len, units[:i])), len(units[i])))
+                    delivered.append((meta.exss_asset, meta.exss_asset_mask, meta.exss_xll.asset_mask))
+                    pcm.extend(b''.join(pack('<ff', *v) for v in zip(*frame.copy().planes)))
+            self.assertEqual(delivered, [(0 if mask == 5 else 1, mask, mask) for mask in masks])
+            self.assertEqual(pcm, want)
+
     def test_host_mix_primary_switch(self):
         if not args.library:
             self.skipTest('requires Python host')

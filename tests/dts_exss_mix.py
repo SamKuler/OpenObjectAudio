@@ -1465,6 +1465,55 @@ class MixedAudio(unittest.TestCase):
             for skip in (0, 2):
                 self.decode(start + [unit(2, other)], '--presentation', '0', '--preroll', str(skip), reject=True)
 
+    def test_implicit_primary_history(self):
+        # A front Core owns ID 0 even when the ExSS omits its descriptor.
+        # It cannot return as a fresh embedded Core with lost QMF history.
+        a, _, c = self.cores
+        data = split((self.root / 'xll-stereo.dts').read_bytes())[1]
+        lossless = asset(b'', kind=17, static=False, extra=data)
+        controls = (None, None, Direct(61))
+
+        def packet(first, mask, order):
+            return mix_au((first, lossless, lossless), controls, order=order, masks=(mask,))
+
+        middle = packet(a, 6, (1, 2))
+        last = packet(c, 5, (0, 1, 2))
+        self.decode([middle, last], '--presentation', '0')  # Truly new ID.
+        prefix = (bits((2, 0), (2, 0), (12, 1)), bytes(4))
+        for order in ((1, 2), (0, 1, 2)):
+            first = a + packet(prefix, 5, order)
+            with self.subTest(order=order):
+                self.decode([first, middle], '--presentation', '0')
+                self.decode([first, middle, last], '--presentation', '0', reject=True)
+
+                # A second programme references this same preceding Core
+                # while the selected programme leaves ID 0 inactive.
+                other = a + mix_au((prefix, lossless, lossless), controls, order=order, masks=(6, 5))
+                rejoin = mix_au((c, lossless, lossless), controls, masks=(5, 6))
+                self.decode([other], '--presentation', '0')
+                self.decode([other, rejoin], '--presentation', '0', reject=True)
+
+    def test_primary_clock_and_speaker_continuity(self):
+        # The two possible beds are valid individually but the output
+        # cannot change format at a cut. Neither has its own ExSS mask.
+        def part(name, n, rate=48000):
+            track = standalone(self.root / name, n, rate)
+            return xll_parts(track.samples[:1], kind=17, buffered=False)[0]
+
+        stereo = part('xll-stereo.dts', 2)
+
+        def join(a, b, *, n=2, rate=48000):
+            return [mix_au((a, b, self.cores[i]), (None, None, Direct(61)),
+                           channels=(n, n, 2), rates=(48000, rate, 48000),
+                           layouts=(2 if n == 2 else 0x84b,), masks=(mask,), implicit_masks=(0, 1))
+                    for i, mask in enumerate((5, 6))]
+
+        surround = part('xll-switch.dts', 8)
+        height = part('xll-top-front.dts', 8)
+        self.decode(join(surround, surround, n=8), '--presentation', '0')
+        for units in (join(surround, height, n=8), join(stereo, part('xll-96.dts', 2, 96000), rate=96000)):
+            self.decode(units, '--presentation', '0', reject=True)
+
     def test_segment_xll_exit_after_preroll(self):
         # ID 2 is still acquiring XLL at the end of the first segment.
         # At 96 kHz its interval is held by the filter when ID 2 leaves.
@@ -1745,6 +1794,47 @@ class MixedAudio(unittest.TestCase):
         self.assertEqual([r['start_sample'] for r in report if r['type'] == 'frame'], [0, 512, 1024])
         result = subprocess.run([args.cli, 'inspect', src, *opts, '--dts-start-at-xll'], capture_output=True)
         self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_replacement_during_xll_acquisition(self):
+        if not args.cli:
+            self.skipTest('requires file CLI')
+        primary = (self.root / 'xll-stereo.dts').read_bytes()
+        stem, ready = xll_parts((primary, primary), kind=17, buffered=False)
+        waiting, acquired = xll_parts((primary, primary), kind=17)
+        controls = (None, Direct(61, secondary=False), Direct(61))
+
+        def packet(low, middle, mask):
+            return mix_au((low, middle, ready), controls, masks=(mask,))
+
+        # Only ID 1 is waiting. ID 0 exits as it becomes audible. The
+        # catalogue probe must retire its earlier acquisition as well.
+        units = [packet(stem, waiting, 7), packet(stem, acquired, 6)]
+        src = self.root / 'acquisition.mkv'
+        src.write_bytes(matroska_tracks([mkv_entry(2)], [(1, 0, units, 0, 'ebml', 21)]))
+        row, = rows(subprocess.check_output([args.cli, 'tracks', src], text=True))
+        programme, = row['dts_presentations']
+        with self.subTest(case='retired asset'):
+            self.assertTrue(programme['codec_supported'], programme)
+            self.assertEqual(programme['probe'], 'first_lossless_access_unit')
+
+        # A partial prefetch on the outgoing ID 0 must be discarded
+        # when the same ID returns with a complete independent frame.
+        a, b, _, c = (split(unit)[1] for unit in hd(self.root / 'ma-stereo.dts', repeat=2).samples[:4])
+
+        def xll(data, **kw):
+            return asset(b'', kind=17, static=False, extra=data, **kw)
+
+        units = [packet(xll(a + b[:4]), xll(b[:4], delay=2), 7),
+                 packet(stem, xll(b[4:12], offset=None), 6),
+                 packet(xll(c), xll(b[12:], offset=None), 7)]
+        _, expected = self.decode(units, '--presentation', '0', '--preroll', '2')
+        src = self.root / 'reentry.dts'
+        src.write_bytes(b''.join(units))
+        target = self.root / 'reentry.wav'
+        opts = ('--dts-native-mix', '--presentation', '0', '--dts-start-at-xll')
+        subprocess.run([args.cli, 'render', src, *opts, '--target', '2.0', '-o', target],
+                       check=True, stdout=subprocess.DEVNULL)
+        self.assertEqual(wav_payload(target), expected)
 
     def test_mixed_xll_movie_edits(self):
         if not args.cli:
