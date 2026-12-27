@@ -77,10 +77,15 @@ struct VirtualHull {
         Diagonals edges{};
         unsigned count{};
 #ifdef OOA_PSR_QUAD
-        // On the seven-speaker ring a single ray can project onto two
-        // successive diagonals at once. The sector stride has room for
-        // these normals alongside the original, ordered gain changes.
-        std::array<Ray<Pair>, N == equator7.size() ? diagonal_count / 2 : 0> normals{};
+        // A single ray projects onto two consecutive diagonals at a time.
+        // Pack their corrections alongside the normals, in the unused
+        // tail of each sector. Grouped rays still use the ordered edges.
+        struct EdgePair {
+            Ray<Pair> normals;
+            Pair front0, front1, sides0, sides1, back0, back1, centre;
+        };
+        static constexpr auto space = std::bit_ceil(sizeof(Diagonals)) - sizeof(Diagonals) - sizeof(unsigned);
+        std::array<EdgePair, N == equator7.size() ? space / sizeof(EdgePair) : 0> pairs{};
 #endif
     };
     std::array<std::array<bool, N>, N> active{};
@@ -201,12 +206,19 @@ struct VirtualHull {
             };
             if (!mirrored(base[0], base[1]) || !mirrored(base[3], base[4]) || base[2].y != 0.)
                 throw "unexpected PSR polar basis";
-        }
-        for (auto& sector : sectors) {
-            for (unsigned k = 0; k < sector.normals.size(); ++k) {
-                const auto a = sector.edges[2 * k].normal;
-                const auto b = sector.edges[2 * k + 1].normal;
-                sector.normals[k] = {{a.x, b.x}, {a.y, b.y}, {a.z, b.z}};
+            for (auto& sector : sectors) {
+                if (sector.count > 2 * sector.pairs.size()) throw "PSR polar sector exceeds projection storage";
+                for (unsigned k = 0; k < sector.count; k += 2) {
+                    // An odd sector ends with one zero-initialized spare edge.
+                    const auto& a = sector.edges[k];
+                    const auto& b = sector.edges[k + 1];
+                    const auto& x = a.change;
+                    const auto& y = b.change;
+                    sector.pairs[k / 2] = {
+                        {{a.normal.x, b.normal.x}, {a.normal.y, b.normal.y}, {a.normal.z, b.normal.z}},
+                        {x[0], x[1]}, {y[0], y[1]}, {x[3], x[4]}, {y[3], y[4]},
+                        {x[5], x[6]}, {y[5], y[6]}, {x[2], y[2]}};
+                }
             }
         }
 #endif
@@ -503,18 +515,18 @@ OOA_PSR_INLINE inline VirtualHull<7>::Gains PolarProjection7::solve(
     const double cx = centre_x * p.x;
     double centre = cx + centre_z * p.z;
     Pair back = dot(p, base_back);
-    const auto add = [&](const auto& g, double distance) {
-        front += Pair{g[0], g[1]} * distance;
-        centre += g[2] * distance;
-        sides += Pair{g[3], g[4]} * distance;
-        back += Pair{g[5], g[6]} * distance;
-    };
-    // Project two edges together, then add their corrections in order.
-    // The spare edge in an odd sector has zero coefficients.
-    for (unsigned k = 0; k < sector.count; k += 2) {
-        const auto distances = positive(dot(p, sector.normals[k / 2]));
-        add(sector.edges[k].change, distances[0]);
-        add(sector.edges[k + 1].change, distances[1]);
+    // Apply both corrections to each speaker in diagonal order.
+    for (unsigned k = 0; k < (sector.count + 1) / 2; ++k) {
+        const auto& pair = sector.pairs[k];
+        const auto d = positive(dot(p, pair.normals));
+        front += pair.front0 * d[0];
+        front += pair.front1 * d[1];
+        centre += pair.centre[0] * d[0];
+        centre += pair.centre[1] * d[1];
+        sides += pair.sides0 * d[0];
+        sides += pair.sides1 * d[1];
+        back += pair.back0 * d[0];
+        back += pair.back1 * d[1];
     }
     Pair f = front[0] * front_rows[0];
     f += front[1] * front_rows[1];

@@ -307,6 +307,51 @@ struct CapGrid {
             constexpr std::size_t alignment = !adjacent && std::is_same_v<T, double> ? 16 : alignof(Ray<T>);
             struct alignas(alignment) Slot { Ray<T> ray; };
             alignas(16) std::array<Slot, n * rows> rays;
+#ifdef OOA_PSR_QUAD
+            if constexpr (adjacent) {
+                if (cursor) {
+                    // Stage the whole column before entering the ring-at-a-time
+                    // path. Every ring shares this orientation and history.
+                    for (unsigned i = 0; i < count; ++i)
+                        stage(rings[i], p, u, v, rays.data() + i * n);
+                    if (restart) {
+                        if (layout == PsrLayout::surround_7_1_4) {
+                            static_assert(n % 4 == 0);
+                            seed_column74(rays.data(), count * n, cursor);
+                        } else
+                            std::transform(rays.begin(), rays.begin() + count * n, cursor,
+                                           [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
+                    }
+                    // Only the final ring can be partial. Compare the rounded
+                    // per-ray weights to retain pairing across equal seams.
+                    const Pair shares = broadcast<Pair>(weight * fraction) *
+                                        Pair{rings.front().share, rings[count - 1].share} / double(n);
+                    const auto* const last = rays.data() + count * n;
+                    const auto* ring = rays.data();
+                    const auto* end = last - (shares[0] == shares[1] ? 0 : n);
+                    visit.column([&](auto step) {
+                        auto share = shares[0];
+                        for (;;) {
+                            for (; ring != end; ++ring, ++cursor) {
+                                // Upper hull rays go straight to the single-ray solver.
+                                if (layout == PsrLayout::surround_7_1_4 && ring->ray.z > 0.) {
+                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor);
+                                } else if (ring + 1 != end && step.try_pair(ring[0].ray, ring[1].ray, share, cursor)) {
+                                    ++ring;
+                                    ++cursor;
+                                } else {
+                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor);
+                                }
+                            }
+                            if (end == last) break;
+                            end = last;
+                            share = shares[1];
+                        }
+                    });
+                    return cursor;
+                }
+            }
+#endif
 #endif
             constexpr bool local_weight = requires { visit.local(); };
             decltype(auto) emit = [&]() -> decltype(auto) {
@@ -332,16 +377,7 @@ struct CapGrid {
                                   coordinate(x, y, z, p.z, u.z, v.z)};
                 };
 #ifdef OOA_PSR_PAIRED
-                if constexpr (adjacent) {
-                    if (cursor) {
-#ifdef OOA_PSR_QUAD
-                        stage(ring, p, u, v, rays.data() + i * n);
-#else
-                        for (unsigned j = 0; j < n; ++j) rays[i * n + j] = Slot{make_ray(ring.offset(j))};
-#endif
-                        continue;
-                    }
-                } else if (!std::is_same_v<T, double> || restart) {
+                if (!adjacent && (!std::is_same_v<T, double> || restart)) {
                     if constexpr (Columns) {
                         for (unsigned j = 0; j < n; ++j) rays[j] = Slot{make_ray(ring.offset(j))};
                     } else {
@@ -380,48 +416,6 @@ struct CapGrid {
             if constexpr (local_weight) {
                 if (!restart) visit.sum.total = emit.sum.total;
             }
-#ifdef OOA_PSR_PAIRED
-            if constexpr (adjacent) {
-                if (cursor) {
-                    if (restart) {
-#ifdef OOA_PSR_QUAD
-                        if (layout == PsrLayout::surround_7_1_4) {
-                            static_assert(n % 4 == 0);
-                            seed_column74(rays.data(), count * n, cursor);
-                        } else
-#endif
-                            std::transform(rays.begin(), rays.begin() + count * n, cursor,
-                                           [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
-                    }
-                    // Only the final ring can be partial. Compare the rounded
-                    // per-ray weights to retain pairing across equal seams.
-                    const Pair shares = broadcast<Pair>(weight * fraction) *
-                                        Pair{rings.front().share, rings[count - 1].share} / double(n);
-                    const auto* const last = rays.data() + count * n;
-                    const auto* ring = rays.data();
-                    const auto* end = last - (shares[0] == shares[1] ? 0 : n);
-                    visit.column([&](auto step) {
-                        auto share = shares[0];
-                        for (;;) {
-                            for (; ring != end; ++ring, ++cursor) {
-                                // Upper hull rays go straight to the single-ray solver.
-                                if (layout == PsrLayout::surround_7_1_4 && ring->ray.z > 0.) {
-                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor);
-                                } else if (ring + 1 != end && step.try_pair(ring[0].ray, ring[1].ray, share, cursor)) {
-                                    ++ring;
-                                    ++cursor;
-                                } else {
-                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor);
-                                }
-                            }
-                            if (end == last) break;
-                            end = last;
-                            share = shares[1];
-                        }
-                    });
-                }
-            }
-#endif
             return cursor;
         };
         // At the pole only one orientation contributes. This also

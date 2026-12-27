@@ -543,8 +543,9 @@ void polar_lane_gains() {
             const std::array rays{p, q, r, t};
             for (unsigned j = 0; j < rays.size(); ++j) {
                 const auto dense = virtual7.pole(rays[j], folds, virtual7.diagonals);
+                const auto single = virtual7.pole(rays[j], folds, virtual7.sectors[i]);
                 for (unsigned k = 0; k < dense.size(); ++k) {
-                    if ((j < 2 && pair[k][j] != dense[k]) || quad[k][j] != dense[k])
+                    if (single[k] != dense[k] || (j < 2 && pair[k][j] != dense[k]) || quad[k][j] != dense[k])
                         throw std::runtime_error("polar projection changed a speaker amplitude");
                 }
             }
