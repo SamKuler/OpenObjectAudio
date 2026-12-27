@@ -34,7 +34,7 @@ StreamFormat current(const AudioStreamBasicDescription& f) {
 
 struct CoreAudioAc3::Run {
     struct Delivery : CoreAudioDelivery {
-        std::atomic_flag service_restarted{}, closing{};
+        std::atomic_flag service_restarted{};
         std::atomic<bool> running_changed{};
     };
 
@@ -175,7 +175,7 @@ struct CoreAudioAc3::Run {
                                          [[clang::nonblocking]]
 #endif
         {
-            if (delivery->closing.test()) return;
+            if (delivery->closing()) return;
             if (buffers->mNumberBuffers != 1 || buffers->mBuffers[0].mNumberChannels != 2)
                 return delivery->interrupt();
             if (!(now->mFlags & time->mFlags & kAudioTimeStampSampleTimeValid))
@@ -192,7 +192,7 @@ struct CoreAudioAc3::Run {
     Result close() noexcept {
         // Suppress new IOProcs while the last clock query is in progress.
         // Keep the listeners live to catch route changes during this call.
-        if (!output->closing.test_and_set() && started) sample_device(true);
+        if (output->close_callbacks() && started) sample_device(true);
         const auto clock = output->stop(device_sample);
         // A restart notice may arrive after registrations on the new service.
         // Attempt each removal even when a reset has been reported.

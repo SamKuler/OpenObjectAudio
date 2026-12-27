@@ -43,7 +43,7 @@ class CoreAudioDelivery {
     CoreAudioAc3::Clock clock_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
-    std::atomic_flag active_{}, clock_lost_{};
+    std::atomic_flag active_{}, closing_{}, clock_lost_{};
 
     static Origin origin(double time, std::uint64_t frame) noexcept {
         // FastTwoSum keeps the low part of time - frame. A clock starting
@@ -91,6 +91,9 @@ class CoreAudioDelivery {
             advance_clock(now, start);
         }
         next_sample_ += bytes / stride;
+        // HAL can keep cycling after an underrun. Track the scheduled
+        // prefix, but leave any newly published periods in the queue.
+        if (state_.load() != State::running) return;
 
         unsigned copied = 0;
         State result = State::running;
@@ -194,9 +197,19 @@ public:
         return (state == State::running || state == State::underrun) && !clock_lost_.test();
     }
 
+    bool closing() const noexcept { return closing_.test(); }
+
+    bool close_callbacks() noexcept {
+        if (closing_.test_and_set()) return false;
+        // A callback already inside transfer can still confirm the tail
+        // or detect a clock jump. Resolve it before the final device query.
+        while (active_.test()) std::this_thread::yield();
+        return true;
+    }
+
     void render(void* dst, unsigned bytes, double now, double output) noexcept {
         if (active_.test_and_set()) return interrupt();
-        if (state_.load() == State::running) transfer(static_cast<std::uint8_t*>(dst), bytes, now, output);
+        if (!closing() && can_sample_clock()) transfer(static_cast<std::uint8_t*>(dst), bytes, now, output);
         active_.clear();
     }
 
@@ -207,11 +220,9 @@ public:
     }
 
     std::optional<CoreAudioAc3::Clock> stop(std::optional<double> device_sample = {}) noexcept {
+        close_callbacks();
         auto expected = State::running;
         const bool cancelled = state_.compare_exchange_strong(expected, State::stopped);
-        // After cancellation no new callback may read the borrowed queue.
-        // Wait on the control thread for a callback already inside transfer.
-        while (active_.test()) std::this_thread::yield();
         const auto count = submitted_.load();
         if (!count) return std::nullopt;
         if (device_sample && *device_sample > clock_.wakeup_sample) {

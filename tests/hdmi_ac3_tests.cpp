@@ -222,8 +222,15 @@ void starvation() {
     CHECK(std::all_of(b.data() + 6144, b.data() + b.size(), [](auto byte) { return byte == 0xaa; }));
     source.push(eac3_fixture::ac3_mono());
     b.assign(b.size(), 0xcc);
-    out.render(b.data(), 1600 * 4, 1600, 1664);
+    // The entire previous buffer counts toward the output cadence, even
+    // though its last 64 frames carried no data. Stop just before the end.
+    out.render(b.data(), 1600 * 4, 1599.75, 1664);
     CHECK(out.status().submitted_frames == 1536 && b == Bytes(b.size(), 0xcc));
+    const auto clock = out.stop();
+    CHECK(clock && clock->wakeup_sample == 1599.75 && clock->elapsed_frames == 1535);
+    out.render(b.data(), 1600 * 4, 3200, 3264);
+    const auto retry = out.stop();
+    CHECK(retry && retry->wakeup_sample == clock->wakeup_sample && retry->elapsed_frames == clock->elapsed_frames);
 }
 
 void wakeup_clock() {
