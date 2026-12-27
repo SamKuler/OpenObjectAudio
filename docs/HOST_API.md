@@ -455,7 +455,7 @@ ABI 1.48 起，原生读取器可在[多个 ExSS 子流](formats/dts.md#跨子�
 
 ABI 1.123 起，混音节目可在各层完整声明目录的共同边界[切换主床和补充资产](formats/dts.md#分段切换混音资产)。输出时钟和扬声器顺序保持一致。连续资产按逻辑 ID 延续解码历史，主副角色互换时须显式指定新的缩放或混音矩阵。独立 XLL 需要自足起点，中途首次出现并直接加入的内嵌 Core 需要独立预测和完整帧。`exss.asset`、`exss_asset_mask`、`exss_drc` 与 `exss_xll` 跟随实际交付组。
 
-混音读取器支持持续传输的纯 Core 和独立 LBR 资产在[停用期间预卷](formats/dts.md#停用期间的-core-和-express-预卷)。切回时沿用该 ID 自身的解码历史，复用原有的呈现选项与帧信息。
+混音读取器支持持续传输的 Core、ES、96/24、HRA、MA 和独立 LBR 资产在[停用期间预卷](formats/dts.md#混音资产的停用预卷)。切回时沿用该 ID 自身的解码历史，复用原有的呈现选项与帧信息。
 
 ABI 1.49 起，核对 `api.abi_minor >= 49` 和 `OOA_DTS_NATIVE_CORE` 后，可在节目选择标志上追加 `OOA_DTS_EXSS_MIX_RESAMPLE`，也可同时启用下文的压缩比例。省略转换标志时仍要求各资产采样率相同。CLI 能力名为 `dts_exss_mix_resample`，`--dts-native-mix --presentation N` 在支持时自动启用。
 
