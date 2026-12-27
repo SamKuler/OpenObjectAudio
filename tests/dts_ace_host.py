@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check C, C++ and Python hosts against known AU boundaries, coded PCM and binaural ranges."""
 import argparse
+from contextlib import nullcontext
 from itertools import accumulate
 import json
 from pathlib import Path
@@ -126,6 +127,82 @@ def check_replacement_layouts(library, tool):
         signals = [*ace.expected(False, 1), *ace.expected(True, 1), *ace.expected(True, 1, 1)]
         for ch, signal in enumerate(signals, 1):
             ace.compare(scene.planes[ch], signal, ch)
+
+
+def check_streamset_calibration(library, tool):
+    """Keep two same-ID sync AUs together. A returning ID can use a fresh pair order."""
+    from verify_audio_tests import write_wave
+
+    groups = ace.regrouped(4, sync=True)
+    final = tuple(ace.surround(2, predicted, set_code='1' * 32) for predicted in (False, True))
+    sets = [groups[:2] * 2, groups[2:4], groups[4:], final]
+    orders = [(3, 2, 16, 17, 10, 11, 4, 5, 0, 1), (3, 17, 2, 16, 4, 5, 10, 11, 0, 1),
+              (3, 2, 0, 1, 4, 5, 16, 17, 10, 11), (3, 2, 4, 5, 0, 1)]
+    # Coded full-band planes calculated from the pulses in each segment.
+    def paired(count):
+        return [*ace.expected(False, 2, repeat=count),
+                *(ch for p in range(4) for ch in ace.expected(True, 2, p, repeat=count))]
+
+    split = [p[2 * ace.N:4 * ace.N] for p in ace.regrouped_reference(4)]
+    full = paired(1)
+    signals = [paired(2), split, full, full[:5]]
+    beds = [dict(zip(order[1:], planes)) for order, planes in zip(orders, signals)]
+    encoded = [b''.join(units) for units in sets]
+    script = Path(__file__).resolve().parents[1] / 'tools/dts_ace_order.py'
+    output = library.renderer('5.1.4', sample_rate=48000) if library.capabilities()['scene_render'] else nullcontext()
+    with tempfile.TemporaryDirectory() as tmp, output as renderer:
+        source, front, high = (Path(tmp) / name for name in ('mix.dtsx', 'front.wav', 'high.wav'))
+        stream = b''.join(encoded)
+        source.write_bytes(stream)
+        # Front-left spans all three boundaries. The remaining anchors end
+        # exactly where the height speakers disappear.
+        write_wave(front, 48000, [[x for bed in beds for x in bed[0]]], extensible=True, mask=1)
+        write_wave(high, 48000, [[x for bed in beds[:3] for x in bed[r]] for r in (2, 11, 16)])
+        command = [sys.executable, '-B', script, tool, source, front, '--atol', '1e-6', '--per-streamset',
+                   '--reference-window', '0', 'FC,TFR,TBL', high]
+        report = json.loads(subprocess.check_output(command))
+        if report['status'] != 'verified' or report['frames'] != 10 * ace.N or len(report['segments']) != 4:
+            raise AssertionError(report)
+        sample = offset = 0
+        ids = [0, 1, 0, 65576]
+        for i, part in enumerate(report['segments']):
+            if ((part['streamset_id'], part['source_byte_offset'], part['source_bytes'], part['start_sample'],
+                 part['frames'], tuple(part['ace_source_roles'])) !=
+                    (ids[i], offset, len(encoded[i]), sample, len(sets[i]) * ace.N, orders[i])):
+                raise AssertionError(part)
+            # Compare low-pass history and the last lookahead block against
+            # a separate coded-order decode. All other planes use the IMDCT.
+            bass = ace.decode(tool, encoded[i])[1][::len(orders[i])]
+            beds[i][3] = bass
+            begin, size = part['source_byte_offset'], part['source_bytes']
+            data = stream[begin:begin + size]
+            with library.dts_reader(presentation='native_ace_v1', ace_source_order=part['ace_source_roles'],
+                                    start_sample=part['start_sample'], source_byte_offset=begin) as reader:
+                for au, frame in enumerate(reader.decode(data[j:j + 17] for j in range(0, len(data), 17))):
+                    with frame:
+                        info, scene = frame.info(), frame.copy()
+                        if (info.start_sample, info.source_byte_offset, info.sample_count) != (sample, offset, ace.N):
+                            raise AssertionError(info)
+                        roles = [s.role for s in scene.elements[0].speakers]
+                        if set(roles) != set(orders[i]) or len(scene.planes) != len(orders[i]):
+                            raise AssertionError(roles)
+                        for role, plane in zip(roles, scene.planes):
+                            ace.compare(plane, beds[i][role][au * ace.N:(au + 1) * ace.N], role)
+                        if renderer:
+                            block = renderer.process(frame)
+                            if block.start_sample != sample or len(block.planes) != 10:
+                                raise AssertionError('rendered timeline lost a segment boundary')
+                            for speaker, plane in zip(renderer.speakers, block.planes):
+                                role = speaker.role
+                                if role in roles:
+                                    if plane != scene.planes[roles.index(role)]:
+                                        raise AssertionError((i, au, role))
+                                elif any(plane):
+                                    raise AssertionError('previous height samples leaked across the new mask')
+                        sample += ace.N
+                        offset += len(sets[i][au])
+        if sample != report['frames'] or offset != source.stat().st_size:
+            raise AssertionError('segmented playback lost the final AU')
 
 
 def check_envelope(host, tool):
@@ -474,6 +551,7 @@ def main():
         import ooa
         library = ooa.Library(args.library)
         check_replacement_layouts(library, args.tool)
+        check_streamset_calibration(library, args.tool)
         if library.abi >= (1, 100):
             check_lfe_recovery(library, args.tool)
 

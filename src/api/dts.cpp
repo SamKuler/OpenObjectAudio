@@ -628,10 +628,6 @@ ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32
         try {
             const auto packet = ooa::dts::ace::parse_packet(header, chunk.unit, ace.decoder.format(),
                                                              {ace.channel_mask, ace.source()});
-            // The hint disambiguates overlapping prefixes. An unambiguous
-            // header must also agree with the track, before the AU is queued.
-            if (header.sync_frame && ace.channel_mask && ooa::dts::uhd_channel_mask(packet.layout) != ace.channel_mask)
-                return fail(r, OOA_CORRUPT, OOA_STAGE_CARRIER, "invalid_ace_channel_mask_mismatch", offset, ahead);
             // Prime the new set independently. The pending AU still owns
             // the old stream order, inverse transforms and matrix rows.
             if (packet.replaces_layout) {

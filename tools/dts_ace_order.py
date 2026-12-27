@@ -6,10 +6,12 @@ Each WAVE can cover a subset of declared speakers and a known sample range.
 For edited MP4 references, select --coded-stream N --timeline movie. Compare
 all supplied samples. Replay shared slots of all matching orders through the decoder.
 Use --fixed-slots for regrouped stream sets known to keep their flattened order.
+Use --per-streamset for raw streams that change order at synchronous set replacements.
 Use ace_source_roles with the host API, keeping null positions unknown.
 Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input errors.
 """
 import argparse
+from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
@@ -30,12 +32,12 @@ WAVE_NAMES = {
 }
 
 
-def reference_roles(wave, order, info, start):
-    if wave.sample_rate != info['sample_rate']:
-        raise ValueError(f"reference must use {info['sample_rate']} Hz")
-    if start is None and wave.frames != info['frames']:
-        raise ValueError(f"reference must contain {info['frames']} frames at {info['sample_rate']} Hz")
-    if not wave.frames or (start is not None and not 0 <= start <= info['frames'] - wave.frames):
+def reference_roles(wave, order, rate, frames, start):
+    if wave.sample_rate != rate:
+        raise ValueError(f"reference must use {rate} Hz")
+    if start is None and wave.frames != frames:
+        raise ValueError(f"reference must contain {frames} frames at {rate} Hz")
+    if not wave.frames or (start is not None and not 0 <= start <= frames - wave.frames):
         raise ValueError('reference window must be nonempty and fit in the decoded timeline')
     names = [WAVE_NAMES[name] for name in mask_layout(wave)['speakers'] or []]
     if wave.channel_mask and not names:
@@ -47,18 +49,18 @@ def reference_roles(wave, order, info, start):
         names = roles
     if len(names) != wave.channels or len(set(names)) != wave.channels:
         raise ValueError('supply one distinct speaker per reference channel with --reference-order')
-    if not set(names).issubset(info['declared_speakers']):
-        raise ValueError(f"reference roles must be drawn from {info['declared_speakers']}")
     return names
 
 
-def match_planes(raw, wave, roles, known, slots, atol, peaks):
+def match_planes(raw, wave, frames, roles, known, slots, atol, peaks):
     """Intersect compatible coded slots and retain each surviving slot's worst error."""
     for role in roles:
         if role not in peaks:
             peaks[role] = {i: 0.0 for i, name in enumerate(known) if name in (None, role)}
-    while wave.remaining:
-        reference = floats(wave.read(CHUNK_FRAMES))
+    while frames:
+        take = min(frames, CHUNK_FRAMES)
+        reference = floats(wave.read(take))
+        frames -= take
         if not all(map(math.isfinite, reference)):
             raise ValueError('non-finite reference sample')
         count = len(reference) // wave.channels * len(known)
@@ -109,47 +111,63 @@ DECODE_OPTIONS = ('coded-stream', 'timeline', 'preroll', 'ace-prediction', 'ace-
                   'ace-refinement', 'ace-lts-flag')
 
 
-def calibrate(args, folder):
-    command = [args.tool]
-    if Path(args.tool).stem.lower() == 'ooa':
-        command.append('streams')
-    command.extend(['decode', 'dts-ace', args.input])
+def command(args, action, source):
+    streams = ['streams'] if Path(args.tool).stem.lower() == 'ooa' else []
+    return [args.tool, *streams, action, 'dts-ace', source]
+
+
+def source_hints(args):
+    return ['--ace-source-order', args.ace_source_order] if args.ace_source_order is not None else []
+
+
+def calibrate(args, source, folder, references, *, segment=None, total=None):
     extra = [item for key in DECODE_OPTIONS if getattr(args, key) is not None
              for item in ('--' + key, getattr(args, key))]
 
     def decode(destination, *options):
-        result = subprocess.run([*command, destination, *extra, *options], check=True, stdout=subprocess.PIPE)
-        return json.loads(result.stdout)
+        invocation = [*command(args, 'decode', source), destination, *extra, *options]
+        return json.loads(subprocess.check_output(invocation))
 
     coded = folder / 'coded.f32le'
-    hints = ['--ace-source-order', args.ace_source_order] if args.ace_source_order is not None else []
+    hints = source_hints(args)
     calibration = ['--ace-calibration'] if args.fixed_slots else []
     info = decode(coded, *hints, *calibration)
     known = info['coded_speakers']
+    start_sample = segment['start_sample'] if segment else 0
+    if segment and info['frames'] != segment['frames']:
+        raise ValueError('decoded segment length differs from the inspected access units')
     # A supplied order may already resolve the mix. The decoder then writes
     # declared order, while the constraints still refer to coded slots.
     slots = ([info['speakers'].index(name) for name in known] if info['binding'] == 'external'
              else range(len(known)))
     # Even two ambiguous excerpts can identify every pair. Keep their
     # candidate sets until all the constraints have been applied.
-    references = [(args.reference_start, args.reference_order, args.reference)]
-    references.extend((int(start), order, Path(path)) for start, order, path in args.reference_window)
     peaks = {}
     windows = []
     with coded.open('rb') as raw:
-        for start, order, path in references:
-            with FloatWave(path) as wave:
-                roles = reference_roles(wave, order, info, start)
-                offset = start or 0
-                raw.seek(4 * offset * len(known))
-                match_planes(raw, wave, roles, known, slots, args.atol, peaks)
-                windows.append(dict(start_sample=offset, frames=wave.frames, reference_order=roles))
+        for start, order, wave in references:
+            roles = reference_roles(wave, order, info['sample_rate'], total or info['frames'], start)
+            # Each WAVE advances monotonically, even when its window crosses
+            # a set replacement or the windows were supplied out of order.
+            first = max(start_sample, start or 0)
+            end = min(start_sample + info['frames'], (start or 0) + wave.frames)
+            if first >= end:
+                continue
+            if not set(roles).issubset(info['declared_speakers']):
+                raise ValueError(f"reference roles at sample {first} must be drawn from {info['declared_speakers']}")
+            raw.seek(4 * (first - start_sample) * len(known))
+            match_planes(raw, wave, end - first, roles, known, slots, args.atol, peaks)
+            windows.append(dict(start_sample=first, frames=end - first, reference_order=roles))
+    if not windows:
+        raise ValueError(f'stream set at sample {start_sample} requires a reference window')
     report = dict(frames=info['frames'], sample_rate=info['sample_rate'],
                   reference_order=windows[0]['reference_order'], atol=args.atol, decode_options=extra)
     if args.fixed_slots:
         report['stereo_stream_counts'] = info['stereo_stream_counts']
-    if args.reference_start is not None or args.reference_window:
+    if segment or args.reference_start is not None or args.reference_window:
         report['reference_windows'] = windows
+    if segment:
+        report.update(segment, declared_speakers=info['declared_speakers'], declared_positions=info['declared_positions'])
     if hints:
         report['input_source_order'] = args.ace_source_order
     orders = assignments(info, peaks)
@@ -193,6 +211,65 @@ def calibrate(args, folder):
     return dict(report, status='verified', ace_source_order=names, max_abs=errors)
 
 
+def streamsets(args):
+    """Use the native packet parser. Same-ID sync AUs still share overlap history."""
+    segments = []
+    samples = 0
+    invocation = [*command(args, 'inspect', args.input), '--ace-calibration', *source_hints(args)]
+    with subprocess.Popen(invocation, stdout=subprocess.PIPE) as inspector:
+        for line in inspector.stdout:
+            row = json.loads(line)
+            if 'streamset_id' not in row:
+                raise ValueError('ACE inspection requires streamset_id support')
+            if not segments or row['streamset_id'] != segments[-1]['streamset_id']:
+                if not row['sync']:
+                    raise ValueError(f"stream set at byte {row['offset']} needs a sync AU for independent playback")
+                segments.append(dict(streamset_id=row['streamset_id'], source_byte_offset=row['offset'],
+                                     source_bytes=0, start_sample=samples, frames=0))
+            segments[-1]['source_bytes'] += row['bytes']
+            segments[-1]['frames'] += row['samples']
+            samples += row['samples']
+        if inspector.wait():
+            raise subprocess.CalledProcessError(inspector.returncode, invocation)
+    if not segments:
+        raise ValueError('expected a raw ACE stream')
+    return segments, samples
+
+
+def copy_segment(raw, source, remaining):
+    with source.open('wb') as part:
+        while remaining:
+            data = raw.read(min(remaining, 1 << 20))
+            if not data:
+                raise ValueError('raw stream ended inside a stream set')
+            part.write(data)
+            remaining -= len(data)
+
+
+def run(args):
+    with ExitStack() as files:
+        def reference(path):
+            return files.enter_context(FloatWave(path))
+
+        references = [(args.reference_start, args.reference_order, reference(args.reference))]
+        references.extend((int(start), order, reference(Path(path))) for start, order, path in args.reference_window)
+        if not args.per_streamset:
+            with tempfile.TemporaryDirectory() as tmp:
+                return calibrate(args, args.input, Path(tmp), references)
+
+        segments, frames = streamsets(args)
+        results = []
+        with args.input.open('rb') as raw:
+            for segment in segments:
+                with tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp) / 'segment.dtsx'
+                    copy_segment(raw, source, segment['source_bytes'])
+                    results.append(calibrate(args, source, Path(tmp), references, segment=segment, total=frames))
+        states = {result['status'] for result in results}
+        status = 'unmatched' if 'unmatched' in states else 'ambiguous' if 'ambiguous' in states else 'verified'
+        return dict(status=status, frames=frames, sample_rate=results[0]['sample_rate'], segments=results)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool', help='ooa_streams or ooa with DTS-UHD ACE')
@@ -204,17 +281,22 @@ def main():
     parser.add_argument('--reference-window', nargs=3, action='append', default=[], metavar=('SAMPLE', 'ORDER', 'WAVE'),
                         help='additional reference at a decoded sample offset; use mask or a comma-separated order. Repeatable')
     parser.add_argument('--ace-source-order', help='known coded slots from an earlier calibration, _ for unknown')
-    parser.add_argument('--fixed-slots', action='store_true',
-                        help='assume each coded position keeps the same speaker when stream sets regroup')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--fixed-slots', action='store_true',
+                      help='assume each coded position keeps the same speaker when stream sets regroup')
+    mode.add_argument('--per-streamset', action='store_true',
+                      help='calibrate each synchronous set replacement independently on a raw coded timeline')
     parser.add_argument('--atol', type=float, default=0, help='absolute error allowed per sample (default 0)')
     for name in DECODE_OPTIONS:
         parser.add_argument('--' + name, dest=name, metavar='VALUE', help='pass to both ACE decodes')
     args = parser.parse_args()
     if not math.isfinite(args.atol) or args.atol < 0:
         parser.error('--atol must be finite and non-negative')
+    if args.per_streamset and (getattr(args, 'coded-stream') is not None or args.timeline is not None
+                               or args.preroll not in (None, '0')):
+        parser.error('--per-streamset requires a raw coded timeline from the first AU')
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            result = calibrate(args, Path(tmp))
+        result = run(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(json.dumps(result))

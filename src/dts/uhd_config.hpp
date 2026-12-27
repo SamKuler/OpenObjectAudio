@@ -40,10 +40,6 @@ struct UhdConfigResult {
 [[nodiscard]] UhdConfigResult parse_uhd_config(std::string_view fourcc,
                                               std::span<const std::uint8_t> entry) noexcept;
 
-// Compare the declared ACE layout to the selected full-channel sample entry.
-// This checks speaker identities independently of coded stream order.
-[[nodiscard]] bool matches_ace_layout(const UhdConfig& config, std::span<const Speaker> layout) noexcept;
-
 // TS 103 491 Table B-8 describes the default presentation. Type 7 here
 // combines spatial representations, unlike a multipoint object in Table 7-23.
 // A mixed presentation may have only one kind active in a particular AU.

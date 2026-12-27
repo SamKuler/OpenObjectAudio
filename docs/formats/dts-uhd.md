@@ -236,7 +236,59 @@ python3 tools/dts_ace_order.py ooa input.mp4 reference.wav --fixed-slots \
 
 得到唯一解后，工具按该顺序进行常规解码，逐位核对整段 PCM 的重排。多解时返回共同提示供下一轮校准使用，参考互相冲突时返回 `unmatched`。普通解码与宿主仍要求每次换组都能独立确定同一完整排列。
 
-校准结论以固定槽位为前提。立体声流数量与声道掩码只约束分组，参考只验证所覆盖的时间和声道。各段编码顺序有变化时，应从各自的同步帧起分段校准并分别创建读取器。
+校准结论以固定槽位为前提。立体声流数量与声道掩码只约束分组，参考只验证所覆盖的时间和声道。各段顺序变化的裸流可按下节分别求解。
+
+### 按同步流集分段校准
+
+裸流的编码顺序随流集改变时，用 `--per-streamset` 分段校准。下例的 `front.wav` 包含整条流的前左参考。`high.wav` 从第 0 个样本开始，包含前三段的中置、前上右和后上左，结束于高度声道消失的边界。
+
+```sh
+python3 tools/dts_ace_order.py ooa programme.dtsx front.wav --reference-order FL \
+  --per-streamset --reference-window 0 FC,TFR,TBL high.wav --atol 1e-6 > orders.json
+```
+
+工具先用 `ooa streams inspect dts-ace --ace-calibration` 读取每个 AU 的 `streamset_id`。此检查允许不同流集各自声明分组，逐帧检查组成、布局和已知提示的相容性。相邻 ID 不同时新段须从同步 AU 起读。同一 ID 内的同步帧延续窗重叠和低频插值。一个 ID 隔段再现时，按新段独立求解。紧凑头沿用隐含 ID 0。全程使用同一采样率，起点为裸流首个 AU。MP4、预卷和非同步改组仍使用前述固定顺序模式。
+
+每段至少需要一份有重叠的参考。窗口按整条流的采样位置给出，跨段部分分别比较，所列角色须在重叠的各段均有声明。`--ace-source-order` 的提示适用于所有段。各段编码顺序在段内固定，参考只证明覆盖区间的波形。每段求解后用常规解码器复核 PCM 排列。顶层 `status` 仅在各段均有唯一解时为 `verified`。任一段无法匹配时为 `unmatched`，其余有多解的情况为 `ambiguous`。各段的结论和参考覆盖范围保存在 `segments` 中。
+
+下表为[宿主测试](../../tests/dts_ace_host.py)的四段信号。第二段把一个立体声对拆成两条单声道，第三段恢复四对立体声并更换前方对的编码位置。第四段输出六路源信号。
+
+| `streamset_id` | `source_byte_offset` | `source_bytes` | `start_sample` | `frames` | `ace_source_order` |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 0 | 0 | 318 | 0 | 4096 | `LFE,FC,TBL,TBR,TFL,TFR,Ls,Rs,FL,FR` |
+| 1 | 318 | 166 | 4096 | 2048 | `LFE,TBR,FC,TBL,Ls,Rs,TFL,TFR,FL,FR` |
+| 0 | 484 | 159 | 6144 | 2048 | `LFE,FC,FL,FR,Ls,Rs,TBL,TBR,TFL,TFR` |
+| 65576 | 643 | 124 | 8192 | 2048 | `LFE,FC,Ls,Rs,FL,FR` |
+
+宿主按顺序为每段创建读取器，传入该段的 `ace_source_roles`、起始字节与起始采样。下例使用同一份裸流、默认[频谱配置](#宿主频谱配置)和固定 5.1.4 目标。`lib` 为 [Python Library](../PYTHON.md) 实例。每个 `decode` 迭代结束时排空该段最后一个 AU，渲染器在连续采样时钟上处理所有帧。
+
+```python
+import json
+from pathlib import Path
+
+def chunks(raw, remaining):
+    while remaining:
+        data = raw.read(min(65536, remaining))
+        if not data:
+            raise EOFError("truncated ACE segment")
+        remaining -= len(data)
+        yield data
+
+def render_programme(lib):
+    report = json.loads(Path("orders.json").read_text())
+    if report["status"] != "verified":
+        raise ValueError("incomplete ACE binding")
+    with open("programme.dtsx", "rb") as raw, lib.renderer("5.1.4", sample_rate=report["sample_rate"]) as output:
+        for part in report["segments"]:
+            raw.seek(part["source_byte_offset"])
+            with lib.dts_reader(presentation="native_ace_v1", ace_source_order=part["ace_source_roles"],
+                                start_sample=part["start_sample"], source_byte_offset=raw.tell()) as reader:
+                for frame in reader.decode(chunks(raw, part["source_bytes"])):
+                    with frame:
+                        yield output.process(frame)
+```
+
+每段的 `access_unit` 从零开始，`start_sample` 和 `source_byte_offset` 保留全局坐标。样例覆盖直接声道床。例外矩阵的行序与跨读取器平滑历史需由宿主另行管理。
 
 ## 长时预测标志
 
@@ -353,7 +405,7 @@ OOA 在显式 ID 改变时将两组波形独立合成后顺序交付。旧集按
 
 - C 与 Python 读取器按交付的 AU 提供声道数、声明布局、编码角色、PCM 和矩阵。收到新同步帧时先交付旧床的尾窗及旧元数据。下一次输出或末帧排空才交付新床。新床首帧选用非零矩阵平滑码时，`reset_gain_history` 为 1。场景重建时须[保留该字段](../HOST_API.md#按布局替换混音)。
 - 各床分别按同一组来源提示求解。只有完整绑定的帧可以渲染。仍有歧义时，`partial` 只提供该帧的编码平面与已知角色。提示数组的长度须与每一床的信号总数相符。声道数会改变的流使用 `source_count=0`，由每一床自身的声明和流组成确定身份。
-- `ooa render` 保持目标布局固定，区间读取恢复对应的源床。`ooa streams inspect dts-ace` 按同步帧列出源布局。`ooa streams decode dts-ace` 导出固定布局的交织 PCM，遇到布局变化返回 `unsupported_ace_format_change`。同一 ID 的布局变化也超出场景解码范围。需要锁定输入时，设置 `OOA_DTS_ACE_CHANNEL_MASK` 或 Python 的 `ace_channel_mask`。MP4 读取器按 `udts` 锁定每个同步帧的身份与高度。
+- `ooa render` 保持目标布局固定，区间读取恢复对应的源床。`ooa streams inspect dts-ace` 按同步帧列出源布局。`ooa streams decode dts-ace` 导出固定布局的交织 PCM，遇到布局变化返回 `unsupported_ace_format_change`。同一 ID 的布局变化在包检查阶段返回 `unsupported_ace_format_change`，包括角色名称相同、仰角从 45° 变为 60° 的情况。需要锁定输入时，设置 `OOA_DTS_ACE_CHANNEL_MASK` 或 Python 的 `ace_channel_mask`。MP4 读取器按 `udts` 锁定每个同步帧的身份与高度。
 
 例如，三个流集的活动掩码依次为 `0x000f`、`0x002b`、`0x800b`，每组均含 LFE、中置和两对立体声。制作记录确认第一对是前方左右声道后，第二对依次只能是环绕、前上和后上。可将三段渲染到同一组 5.1.4 扬声器。
 

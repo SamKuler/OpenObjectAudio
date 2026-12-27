@@ -72,10 +72,6 @@ std::uint32_t uhd_channel_mask(std::span<const Speaker> layout) noexcept {
     return mask;
 }
 
-bool matches_ace_layout(const UhdConfig& config, std::span<const Speaker> layout) noexcept {
-    return layout.size() == config.waveforms && config.channel_mask && uhd_channel_mask(layout) == config.channel_mask;
-}
-
 UhdConfigResult parse_uhd_config(std::string_view fourcc, Bytes entry) noexcept {
     if (fourcc != "dtsx" && fourcc != "dtsy")
         return fail("unsupported_dts_uhd_sample_entry", 0);

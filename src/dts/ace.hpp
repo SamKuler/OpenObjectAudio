@@ -69,7 +69,7 @@ private:
         Synthesis synthesis;
     };
     Format format_{};
-    SpeakerLayout layout_;
+    bool pending_{};
     LfeState bass_{};
     std::vector<Lane> lanes_;
     std::vector<Plane> output_;

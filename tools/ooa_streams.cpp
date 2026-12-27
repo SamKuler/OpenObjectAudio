@@ -199,8 +199,7 @@ public:
         if (sample) {
             const auto& config = uhd_track_->entries.front();
             if (frame.frame_bytes != sample->size || frame.sync_frame != sample->sync ||
-                frame.sample_rate != config.sample_rate ||
-                (frame.sync_frame && !dts::matches_ace_layout(config, packet.layout)))
+                frame.sample_rate != config.sample_rate)
                 fail(sample->offset, "ACE access unit disagrees with MP4 sample or udts");
         }
         format = packet.format;
@@ -2318,13 +2317,13 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
     }
 }
 
-void inspect_ace(Input& input, std::optional<std::string_view> source) try {
+void inspect_ace(Input& input, std::optional<std::string_view> source, bool calibration) try {
     const auto roles = source ? cli::ace_source_order(*source) : std::vector<SpeakerRole>{};
     DtsUhdProbe probe;
     dts::ace::Format previous;
     std::cout << std::setprecision(17);
     while (input.next()) {
-        const auto [frame, packet] = input.parse_ace(probe, previous, {.source = roles});
+        const auto [frame, packet] = input.parse_ace(probe, previous, {.source = roles, .calibration = calibration});
         dts::ace::ChannelOrder order;
         if (frame.sync_frame) order = dts::ace::channel_order(packet, roles);
         std::cout << R"({"offset":)" << input.offset;
@@ -2334,6 +2333,7 @@ void inspect_ace(Input& input, std::optional<std::string_view> source) try {
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
                   << R"(,"samples":)" << frame.samples << R"(,"audio_bytes":)" << frame.audio_bytes
                   << R"(,"object_gain":)" << packet.format.object_gain
+                  << R"(,"streamset_id":)" << previous.streamset_id
                   << R"(,"ace_header_bytes":)" << packet.header_bytes << R"(,"padding_bytes":)" << packet.padding
                   << R"(,"lfe_bytes":)" << packet.lfe.size() << R"(,"streams":[)";
         for (unsigned i = 0; i < previous.streams(); ++i) {
@@ -2741,7 +2741,7 @@ constexpr const char* usage =
     "ooa streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
     "    [--dts-new-points strict|object-defaults|point-start] [--dts-bed-order strict|mask]\n"
 #ifdef OOA_HAVE_DTS_ACE
-    "ooa streams inspect dts-ace INPUT [--ace-source-order NAME,NAME,...]\n"
+    "ooa streams inspect dts-ace INPUT [--ace-source-order NAME,NAME,...] [--ace-calibration]\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
     "ooa pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
@@ -2981,7 +2981,7 @@ int ooa_streams_main(int argc, char** argv) {
     for (int next = first_option; next < argc;) {
         const int i = next++;
 #ifdef OOA_HAVE_DTS_ACE
-        if (ace && decoding && !ace_calibration && std::string_view(argv[i]) == "--ace-calibration") {
+        if (ace && (decoding || inspecting) && !ace_calibration && std::string_view(argv[i]) == "--ace-calibration") {
             ace_calibration = true;
             continue;
         }
@@ -3374,7 +3374,7 @@ int ooa_streams_main(int argc, char** argv) {
         } else if (inspecting) {
             Input input(argv[3], format, stream);
 #ifdef OOA_HAVE_DTS_ACE
-            if (ace) inspect_ace(input, ace_source);
+            if (ace) inspect_ace(input, ace_source, ace_calibration);
             else
 #endif
             if (format == "dts-uhd-sync") inspect_uhd_sync(input);

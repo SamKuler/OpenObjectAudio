@@ -1205,7 +1205,8 @@ def check_reference_order(tool):
             if result.returncode != int(expected_status != 'verified'):
                 raise AssertionError(result)
             report = json.loads(result.stdout)
-            if report['status'] != expected_status or ('ace_source_order' in report) != (expected_status == 'verified'):
+            whole = expected_status == 'verified' and '--per-streamset' not in options
+            if report['status'] != expected_status or ('ace_source_order' in report) != whole:
                 raise AssertionError(report)
             return report
 
@@ -1257,6 +1258,36 @@ def check_reference_order(tool):
         # The middle segment puts FL in a different pair than both ends.
         write_wave(wave, 48000, [split[0] + pairs[0][0] + split[0]], extensible=True, mask=1)
         run('unmatched', '--fixed-slots')
+
+        # A new set under the same mask puts FL in a different slot.
+        # Its remaining pairs are still interchangeable. Only the first
+        # set receives additional evidence for the height channels.
+        def segment(code):
+            return b''.join(surround(4, pred, set_code=code) for pred in (False, True))
+
+        source.write_bytes(segment('0') + segment('10'))
+        window = pairs[3][0][-211:] + pairs[0][0][:117]
+        write_wave(wave, 48000, [window], extensible=True, mask=1)
+        extra = Path(folder) / 'anchors.wav'
+        write_wave(extra, 48000, [planes[1][:200], planes[2][:200]])
+        options = ('--per-streamset', '--reference-start', str(2 * N - 211),
+                   '--reference-window', '0', 'TFR,TBL', extra)
+        a, b = run('ambiguous', *options)['segments']
+        if (a['ace_source_order'] != order or b['ace_source_hints'] != 'LFE,FC,FL,FR,_,_,_,_,_,_'
+                or [a['reference_windows'][0]['frames'], b['reference_windows'][0]['frames']] != [211, 117]):
+            raise AssertionError((a, b))
+        window[-1] += .01
+        write_wave(wave, 48000, [window], extensible=True, mask=1)
+        a, b = run('unmatched', *options)['segments']
+        if a['status'] != 'verified' or b['status'] != 'unmatched' or 'ace_source_roles' in b:
+            raise AssertionError((a, b))
+        # No reference in the second set. A non-sync switch also cannot
+        # start an independent reader, even with full reference coverage.
+        write_wave(wave, 48000, [pairs[3][0]], extensible=True, mask=1)
+        run('invalid', '--per-streamset', '--reference-start', '0')
+        source.write_bytes(b''.join(regrouped(4)))
+        write_wave(wave, 48000, [fixed[0]], extensible=True, mask=1)
+        run('invalid', '--per-streamset')
 
         # One pair is split into two mono streams in reverse order, with
         # the centre in between. The unreferenced left is fixed by exclusion.
@@ -1367,6 +1398,17 @@ def check_streamset_ids(tool):
         for ch, samples in enumerate(expected(True, 2)):
             compare(pcm[ch::2], samples * 5, ch)
         check_preroll(tool, stream, pcm, 2, [1, 2, 3, 4, 9])
+
+    # These two masks share the speaker role names. Their elevations
+    # differ, so even inspection requires an explicit set replacement.
+    high = frame(first, True, mask=0x20)
+    top = frame(first, True, mask=0x40000)
+    inspect(tool, high + top, reject=True)
+    decode(tool, high + top, reject=True)
+    moved = high + frame(first, True, mask=0x40000, set_code='10')
+    if [row['declared_positions'][0]['elevation'] for row in inspect(tool, moved)] != [45, 60]:
+        raise AssertionError('replacement bed lost its elevation')
+    decode(tool, moved, reject=True)  # Fixed-layout PCM export.
 
     # Two independent monos occupy the same number of planes as a stereo
     # stream but no longer bind its left and right members by position.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ace.hpp"
+#include "uhd_layout.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -78,12 +79,16 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
         throw "unsupported_ace_streamset_change"sv;
     if (frame.sync_frame || replacement) {
         composition(bits, fmt);
-        if (frame.sync_frame)
+        if (frame.sync_frame) {
             p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt, hint);
-        // Tables 7-26 and 9-15. The first packet of a different set can
-        // declare a different bed at a sync point. A fixed-plane consumer
-        // still checks its layout before accepting any of the new audio.
-        p.replaces_layout = replacement && frame.sync_frame && fmt.activity_mask != previous.activity_mask;
+            // A track declaration constrains even unambiguous headers.
+            if (hint.channel_mask && uhd_channel_mask(p.layout) != hint.channel_mask)
+                throw "invalid_ace_channel_mask_mismatch"sv;
+            // Tables 7-26 and 9-15. A new bed requires a new set. Compare
+            // mask bits because 45° and 60° heights share speaker roles.
+            p.replaces_layout = previous.rate && fmt.activity_mask != previous.activity_mask;
+            if (p.replaces_layout && !replacement) throw "unsupported_ace_format_change"sv;
+        }
         if (previous.rate && !p.replaces_layout && !fmt.compatible_grouping(previous, hint))
             throw "unsupported_ace_format_change"sv;
     }
@@ -129,12 +134,14 @@ std::span<const Plane> Decoder::decode(const Packet& p, bool sync, const Observe
     failure_.reset();
     const auto& fmt = p.format;
     // LFE interpolation needs the same one-AU lookahead as spectral lanes.
-    const bool ready = !layout_.empty();
+    const bool ready = pending_;
     if (!ready) {
         if (!sync) throw "ace_sync_required"sv;
         output_.resize(fmt.channels());
-        layout_ = p.layout;
-    } else if (sync && (fmt.rate != format_.rate || !make_channel_permutation(layout_, p.layout))) {
+        pending_ = true;
+    } else if (p.replaces_layout || fmt.rate != format_.rate) {
+        // Fixed-plane exports keep one layout. A host supplies a fresh
+        // decoder for a replacement bed and drains the old one separately.
         throw "unsupported_ace_format_change"sv;
     }
     // Tables 9-15 and 9-23 link stream history by ID, independently of
@@ -207,9 +214,9 @@ void Decoder::finish_set() {
 }
 
 std::span<const Plane> Decoder::finish() {
-    if (layout_.empty()) return {};
+    if (!pending_) return {};
     finish_set();
-    layout_.clear();
+    pending_ = false;
     return pcm();
 }
 
