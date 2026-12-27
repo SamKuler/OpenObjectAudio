@@ -1331,6 +1331,11 @@ void stalled_event_wait() {
     using namespace std::chrono_literals;
     struct DelayedEvent : Endpoint {
         std::chrono::microseconds second_delay{};
+        int stop() {
+            // Lose the clock after a late event or a timed-out wait.
+            if (second_delay >= 500us) position_error = disconnected;
+            return Endpoint::stop();
+        }
         int wait(unsigned timeout) {
             const auto delay = waits == 0 ? 79500us : waits == 1 ? second_delay : 1000us;
             if (delay > std::chrono::milliseconds(timeout)) {
@@ -1369,7 +1374,9 @@ void stalled_event_wait() {
             // WaitForSingleObject can only express the last 500 us as 1 ms.
             CHECK(status.state == State::timeout && status.submitted_frames == 2 * device.frames);
             CHECK(ManualClock::now() - start == (delay == 200ms ? 80500us : 80ms));
-            CHECK(status.hresult == (delay == 200ms ? Endpoint::timed_out : 0));
+            CHECK(status.hresult == (delay == 500us ? Endpoint::disconnected :
+                                     delay == 200ms ? Endpoint::timed_out : 0));
+            CHECK(status.clock_position == (delay == 500us ? 3 * device.frames : 0));
             CHECK(device.waits == (gap == 500us ? 1u : 2u));
             CHECK(device.releases == 2 && device.stops == 1 && !device.active);
             ooa_transport_period next{};
@@ -1394,12 +1401,17 @@ void stopped_clock() {
         }
     };
     const auto units = eac3_fixture::numbered_ac3_mono(4);
+    Source whole;
+    for (const auto& unit : units) whole.push(unit);
+    whole.finish();
     // At three ticks per carrier frame, tick 4608 ends the first AC-3 AU.
-    for (unsigned tick : {4607u, 4608u, 4609u}) {
+    const auto switch_endpoint = [&](unsigned tick, State reason) {
         Source source;
-        for (const auto& unit : units) source.push(unit);
-        source.finish();
-        const auto wire = std::move(source.wire);
+        // Two periods leave 768 frames for the third packet. A stalled
+        // producer leaves the queue open while the endpoint is stopped.
+        const bool short_read = reason == State::underrun;
+        for (unsigned i = 0; i < (short_read ? 2 : units.size()); ++i) source.push(units[i]);
+        if (!short_read) source.finish();
         Freezing device;
         device.frames = 1152;
         Session session(device);
@@ -1408,9 +1420,11 @@ void stopped_clock() {
         CHECK(before.state == State::running && !before.clock_position && before.submitted_frames == 2304);
         device.stop_at = tick;
         device.imprecise = 2;
-        const auto stopped = session.stop();
-        CHECK(stopped.state == State::stopped && !stopped.hresult && stopped.clock_position == tick);
-        CHECK(stopped.qpc_100ns == before.qpc_100ns + 2 && stopped.clock_frequency == 144000);
+        if (reason == State::timeout) device.wait_error = Endpoint::timed_out;
+        const auto stopped = reason == State::stopped ? session.stop() : session.pump(1000);
+        CHECK(stopped.state == reason && stopped.hresult == (reason == State::timeout ? Endpoint::timed_out : 0));
+        CHECK(stopped.clock_position == tick && stopped.trailing_frames == (short_read ? 768u : 0u));
+        CHECK(stopped.qpc_100ns == before.qpc_100ns + (short_read ? 3 : 2) && stopped.clock_frequency == 144000);
         CHECK(stopped.submitted_frames == 2304 && device.received.size() == 2304 * 4);
         CHECK(session.stop().qpc_100ns == stopped.qpc_100ns && device.stops == 1);
         const auto elapsed = stopped.clock_position * stopped.carrier_rate_hz / stopped.clock_frequency;
@@ -1420,17 +1434,20 @@ void stopped_clock() {
         CHECK(source.api.reset(source.queue) == OOA_TRANSPORT_OK);
         for (auto i = resume; i < units.size(); ++i) source.push(units[i]);
         source.finish();
+        device.wait_error = 0;
         device.frames = 512;
         auto status = session.start(L"new", source.queue, mono);
         while (status.state == State::running) status = session.pump(1000);
         CHECK(status.state == State::drained);
         played.insert(played.end(), device.received.begin(), device.received.end());
-        CHECK(played == wire);
-    }
+        CHECK(played == whole.wire);
+    };
+    for (const auto reason : {State::stopped, State::timeout, State::underrun})
+        for (unsigned tick : {4607u, 4608u, 4609u}) switch_endpoint(tick, reason);
 
     // A temporary GetBuffer failure leaves the third 12 ms packet in the
     // adapter. A stopped clock beyond the second packet cannot confirm it.
-    for (unsigned tick : {11520u, 13824u, 13825u}) {
+    const auto pending_mat = [](unsigned tick, bool timeout) {
         Source mat(OOA_TRANSPORT_TRUEHD_MAT);
         for (const auto& unit : hdmi_fixture::surround96()) mat.push(unit);
         mat.finish();
@@ -1443,15 +1460,19 @@ void stopped_clock() {
         const auto before = session.pump(1000);
         CHECK(before.state == State::running && before.clock_position == 6912 && before.submitted_frames == 4608);
         device.stop_at = tick;
-        const auto stopped = session.stop();
-        CHECK(stopped.state == (tick > 13824 ? State::discontinuity : State::stopped));
+        if (timeout) device.wait_error = Endpoint::timed_out;
+        const auto stopped = timeout ? session.pump(1000) : session.stop();
+        CHECK(stopped.state == (timeout ? State::timeout : tick > 13824 ? State::discontinuity : State::stopped));
+        CHECK(stopped.hresult == (timeout ? Endpoint::timed_out : 0));
         CHECK(stopped.clock_position == tick && stopped.clock_frequency == 576000);
         CHECK(stopped.carrier_rate_hz == 192000 && stopped.submitted_frames == 4608);
         CHECK(!session.can_retry_start() && device.received.size() == 4608 * 16);
         CHECK(std::equal(device.received.begin(), device.received.end(), mat.wire.begin()));
         ooa_transport_period head{};
         CHECK(mat.api.peek_output(mat.queue, &head) == OOA_TRANSPORT_OK && head.first_carrier_frame == 6912);
-    }
+    };
+    for (unsigned tick : {11520u, 13824u, 13825u})
+        for (bool timeout : {false, true}) pending_mat(tick, timeout);
 }
 
 void stopped_clock_failures() {
@@ -1608,9 +1629,9 @@ void dropout_recovery() {
                 CHECK(!device.active && device.stops == 1 && !device.acquired);
                 CHECK(status.submitted_frames == before.submitted_frames);
                 // This endpoint reports the start of the last packet in
-                // three ticks per frame. A failed wait or clock read leaves
-                // the previous reading intact. Buffer failures occur later.
-                const auto confirmed = packet_fault ? pumps : (pumps ? pumps - 1 : 0);
+                // three ticks per frame. On event timeout the frozen clock
+                // is still readable, unlike a lost device during wait or read.
+                const auto confirmed = packet_fault || fault == events_stop ? pumps : (pumps ? pumps - 1 : 0);
                 CHECK(status.clock_frequency == 3 * mono.content_rate_hz);
                 CHECK(status.clock_position == 3 * confirmed * buffer);
                 const auto played = status.clock_position * status.carrier_rate_hz / status.clock_frequency;

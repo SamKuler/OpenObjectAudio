@@ -104,13 +104,16 @@ class Session {
         if (status_.state == State::running) {
             prefill_ = {};
             auto cleanup = device_.stop();
-            // Stop freezes the device clock. On a host-initiated switch, take
-            // the final reading before releasing the old endpoint's services.
-            if (!cleanup && result == State::stopped) {
+            // An event or producer stall can leave a whole AU playing
+            // after the last sample. Stop freezes the clock for recovery.
+            if (!cleanup && (result == State::stopped || result == State::timeout || result == State::underrun)) {
                 Reading frozen;
                 cleanup = read_clock(frozen);
-                if (!cleanup && (!record_clock(frozen) || played_seconds() > submitted_seconds()))
-                    result = State::discontinuity;
+                if (!cleanup) {
+                    const bool monotonic = record_clock(frozen);
+                    if (result == State::stopped && (!monotonic || played_seconds() > submitted_seconds()))
+                        result = State::discontinuity;
+                }
             }
             if (cleanup && !error) {
                 error = cleanup;
@@ -213,14 +216,15 @@ class Session {
             return false;
         }
         const auto now = Clock::now();
-        // A position first observed at or after the stall deadline cannot
-        // renew it. A fresh reading only extends the stall limit, not pump().
+        // A late reading still gives a recovery point if the frozen clock
+        // becomes unavailable. It cannot renew either deadline.
+        const auto previous = status_.clock_position;
+        const bool monotonic = record_clock(sample);
         if (now - pump_start >= timeout || now - last_progress_ >= timeout) {
             close(State::timeout);
             return false;
         }
-        const auto previous = status_.clock_position;
-        if (!record_clock(sample)) {
+        if (!monotonic) {
             close(State::discontinuity);
             return false;
         }

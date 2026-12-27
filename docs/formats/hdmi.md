@@ -73,7 +73,7 @@ Windows 的 `ooa hdmi --check room.iec 48000 0x37` 使用同一描述符，逐�
 
 宿主使用[独占事件模式](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)时，给 `Initialize` 的缓冲时长和调度周期须相等且大于零。实际帧数取初始化后的 `GetBufferSize`，乘以描述符中的 `nBlockAlign` 得到每次提交的完整字节数。先在宿主缓冲中备齐数据，再调用 `GetBuffer` 和 [ReleaseBuffer](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiorenderclient-releasebuffer)。文件播放前可用载波总帧数核对末次提交能否填满，余帧需另选缓冲长度或交付方式。
 
-[Windows WASAPI 输出适配器](wasapi.md)提供上述独占事件交付流程。Windows 宿主另装 `transport` 与 `wasapi` 组件，链接 `OOA::wasapi`。适配器通过[传输 ABI 1.9 的 `peek_output_info`](../TRANSPORT_API.md#e-ac-3-队首声明)读取队首周期的快照，ABI 1.5 至 1.8 使用 [`peek_output`](../TRANSPORT_API.md#按帧读取载波)。随后在指定端点协商格式，按整包提交载波。可交付 AC-3、E-AC-3、DTS Core、八通道 DTS-HD 和 TrueHD。对已封装的 TrueHD 载波，`Output::start` 默认申请 MAT 1.0。宿主可用 [`Output::start_with_subformat`](wasapi.md#选择-truehd-播放描述符) 指定 Windows 的 MAT 1.0、2.0 或 2.1 描述符。宿主选路时需排除[接收端 EDID](#接收端-edid) 仅声明 MAT PCM 的情况（`sad_match=mat_pcm_only`）。[主动切换端点](wasapi.md#主动切换端点)时，`Output::stop()` 在旧端点冻结时钟后读取最终位置。设备时钟、切换恢复和接收端解码需在实际链路上验证。
+[Windows WASAPI 输出适配器](wasapi.md)提供上述独占事件交付流程。Windows 宿主另装 `transport` 与 `wasapi` 组件，链接 `OOA::wasapi`。适配器通过[传输 ABI 1.9 的 `peek_output_info`](../TRANSPORT_API.md#e-ac-3-队首声明)读取队首周期的快照，ABI 1.5 至 1.8 使用 [`peek_output`](../TRANSPORT_API.md#按帧读取载波)。随后在指定端点协商格式，按整包提交载波。可交付 AC-3、E-AC-3、DTS Core、八通道 DTS-HD 和 TrueHD。对已封装的 TrueHD 载波，`Output::start` 默认申请 MAT 1.0。宿主可用 [`Output::start_with_subformat`](wasapi.md#选择-truehd-播放描述符) 指定 Windows 的 MAT 1.0、2.0 或 2.1 描述符。宿主选路时需排除[接收端 EDID](#接收端-edid) 仅声明 MAT PCM 的情况（`sad_match=mat_pcm_only`）。[主动切换端点](wasapi.md#主动切换端点)或运行中出现[超时、欠载](wasapi.md#末包时钟和恢复)时，适配器在旧端点冻结时钟后读取最终位置。设备时钟、切换恢复和接收端解码需在实际链路上验证。
 
 ## MAT 2.0 实时编码
 
