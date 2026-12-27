@@ -191,7 +191,11 @@ struct CapGrid {
             constexpr bool adjacent = requires { visit.try_pair(Ray<T>{}, Ray<T>{}, T{}, cursor); };
             constexpr unsigned rows = adjacent ? 360 / ring_degrees : 1;
             constexpr unsigned n = bearings.size();
-            alignas(16) std::array<Ray<T>, n * rows> rays;
+            // A scalar ray occupies 24 bytes. Align each staged ring entry
+            // so the XY load cannot straddle a page on alternate bearings.
+            constexpr std::size_t alignment = !adjacent && std::is_same_v<T, double> ? 16 : alignof(Ray<T>);
+            struct alignas(alignment) Slot { Ray<T> ray; };
+            alignas(16) std::array<Slot, n * rows> rays;
             std::array<T, rows> weights;
 #endif
             for (unsigned i = 0; i < count; ++i) {
@@ -213,26 +217,21 @@ struct CapGrid {
                                   coordinate(x, y, z, p.z, u.z, v.z)};
                 };
 #ifdef OOA_PSR_PAIRED
-#ifdef OOA_PSR_QUAD
-                // With paired coordinates, separate rotation from accumulation
-                // even when reusing the previous centre's face hints.
-                const bool prepare = pair_xy ? cursor != nullptr : restart;
-#else
-                const bool prepare = restart;
-#endif
                 if constexpr (adjacent) {
                     if (cursor) {
                         weights[i] = share;
-                        std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin() + i * n, make_ray);
+                        std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin() + i * n,
+                                       [&](auto offset) { return Slot{make_ray(offset)}; });
                         continue;
                     }
-                } else if (!std::is_same_v<T, double> || prepare) {
-                    std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(), make_ray);
+                } else if (!std::is_same_v<T, double> || restart) {
+                    std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(),
+                                   [&](auto offset) { return Slot{make_ray(offset)}; });
                     // Seed a whole ring after a jump, then validate in bearing order.
                     if (restart)
                         std::transform(rays.begin(), rays.end(), cursor,
-                                       [layout](Ray<T> ray) { return seed_ray(layout, ray); });
-                    for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
+                                       [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
+                    for (const auto& slot : rays) OOA_PSR_INLINE_CALL visit(slot.ray, share, cursor++);
                     continue;
                 }
 #endif
@@ -246,16 +245,16 @@ struct CapGrid {
                     // pair within its ring and preserve bearing order.
                     if (restart)
                         std::transform(rays.begin(), rays.begin() + count * n, cursor,
-                                       [layout](Ray<T> ray) { return seed_ray(layout, ray); });
+                                       [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
                     for (unsigned i = 0; i < count; ++i) {
                         const auto* ring = rays.data() + i * n;
                         const auto share = weights[i];
                         for (unsigned j = 0; j < n;) {
-                            if (j + 1 < n && visit.try_pair(ring[j], ring[j + 1], share, cursor)) {
+                            if (j + 1 < n && visit.try_pair(ring[j].ray, ring[j + 1].ray, share, cursor)) {
                                 j += 2;
                                 cursor += 2;
                             } else {
-                                OOA_PSR_INLINE_CALL visit(ring[j++], share, cursor++);
+                                OOA_PSR_INLINE_CALL visit(ring[j++].ray, share, cursor++);
                             }
                         }
                     }

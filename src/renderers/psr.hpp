@@ -264,7 +264,20 @@ struct VirtualHull {
     template<class T>
     OOA_PSR_INLINE auto pole(Ray<T> p, const Folds& folds, const auto& selection) const noexcept {
         std::array<T, N> gains{}, cap{};
-        for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
+#ifdef OOA_PSR_QUAD
+        // Project adjacent rows together for a scalar seven-channel cap.
+        // This keeps each dot product independent and avoids paired reloads
+        // of misaligned scalar coefficients in the arm64 bearing loop.
+        if constexpr (std::is_same_v<T, double> && N == equator7.size()) {
+            for (unsigned i = 0; i + 1 < N; i += 2) {
+                const auto value = dot(p, pack(base[i], base[i + 1]));
+                cap[i] = value[0];
+                cap[i + 1] = value[1];
+            }
+            cap[N - 1] = dot(base[N - 1], p);
+        } else
+#endif
+            for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);
         const auto apply = [&](const auto& edge) {
             const T distance = positive(dot(edge.normal, p));
             for (unsigned i = 0; i < N; ++i) cap[i] += distance * edge.change[i];
