@@ -275,7 +275,7 @@ def play_segments(library, init, segments, write_pcm):
 
 ## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, grouped_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, bind_slots=False, allow_distributed_beds=False, direct_qmf=False, direct_lfe=False, direct_dual_lfe=False, wide_objects=False, bind_zones=False, bind_divergence=False, bind_width=False, bind_anchors=False, hfr=False, trim_layout=None, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码所选呈现的 [SIMPLE/ASF 声道](formats/ac4.md#simpleasf-解码)、直接编码信号或 A-JOC 信号。所有参数均按关键字传入。用 `library.capabilities()` 查询解码能力，`library.capability_report()` 另含逐项扩展。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, grouped_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, bind_slots=False, allow_distributed_beds=False, direct_qmf=False, direct_lfe=False, direct_dual_lfe=False, wide_objects=False, bind_zones=False, bind_divergence=False, bind_width=False, bind_anchors=False, hfr=False, trim_layout=None, trim_screen=None, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码所选呈现的 [SIMPLE/ASF 声道](formats/ac4.md#simpleasf-解码)、直接编码信号或 A-JOC 信号。所有参数均按关键字传入。用 `library.capabilities()` 查询解码能力，`library.capability_report()` 另含逐项扩展。
 
 | 选项 | 最低 ABI | 能力键 | 接收的信号 |
 | --- | --- | --- | --- |
@@ -290,6 +290,7 @@ def play_segments(library, init, segments, write_pcm):
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
 | `trim_layout="5.1.4"` 等具名布局 | 1.125 | `ac4_oamd_layout_trim` | 用 `library.can_decode_ac4_oamd_layout_trim()` 查询。直接对象绑定及 A-JOC 对象的增益含[所选布局的默认或自定义 trim](formats/ac4-oamd.md#按扬声器布局选择-trim) |
+| `trim_layout="5.1.4", bind_anchors=True, trim_screen=screen` | 1.129 | `ac4_oamd_screen_trim` | `screen` 为 `ooa.ac4_scene.Ac4Screen`。[按播放屏幕计算衰减](formats/ac4-oamd.md#按播放屏幕计算-trim)。渲染默认沿用该屏幕，显式传入时两者须一致 |
 | `trim_layout="5.1.4", bind_zones=True` | 1.127 | `ac4_oamd_snap_trim` | 用 `library.can_decode_ac4_oamd_snap_trim()` 查询。在所选布局中，吸附点使用[目标扬声器位置计算 trim](formats/ac4-oamd.md#按吸附目标计算-trim) |
 | `library.can_decode_ac4_oamd_trim()` | 1.124 | `ac4_oamd_trim` | 绑定时对动态对象应用[九个配置共用的环绕与高度衰减](formats/ac4-oamd.md#布局无关的自定义-trim) |
 | `library.can_decode_ac4_oamd_warp()` | 1.123 | `ac4_oamd_warp` | 关闭 trim 的动态对象[前后坐标变换](formats/ac4-oamd.md#前后坐标变换)。绑定选项保持不变 |
@@ -521,19 +522,21 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 ## MPEG-H LC 与 Baseline 主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None, downmix_layout=None, downmix_eq=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC](formats/mpegh-main.md) 和 [Baseline Level 1–4](formats/mpegh-main.md#baseline-profile) 的部分频域工具，采样率为 48 kHz，裁剪前每帧每路 1,024 点。两种配置均可交付声床和低延迟对象，LC 另支持一至三阶环境声场。提示音混合另行处理。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None, downmix_layout=None, downmix_eq=False, active_downmix=False, metadata_at_end=False, separate_beds=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC](formats/mpegh-main.md) 和 [Baseline Level 1–4](formats/mpegh-main.md#baseline-profile) 的部分频域工具，采样率为 48 kHz，裁剪前每帧每路 1,024 点。两种配置均可交付声床和低延迟对象，LC 另支持一至三阶环境声场。提示音混合另行处理。
 
 用 `library.can_decode_mpegh_fd_baseline()` 或 `library.capability_report()["mpegh_fd_baseline"]` 查询。ABI 1.125 及之前的库返回 `False`。读取器按码流主标记与兼容声明自动选择解码范围。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |
 | `bed=False, objects=False`（默认） | `mpegh_fd`，ABI 1.63 | CICP 2 的单个立体声对（CPE），输出顺序为 `("L", "R")` |
-| `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个 CICP 声道组，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
+| `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个声道组或 ABI 1.129 起的[多组独立位置](formats/mpegh-main.md#多组声道的原样输出)，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
+| `bed=True, separate_beds=True` | `can_decode_mpegh_bed_groups()`，ABI 1.129 | [按组保留声道](formats/mpegh-main.md#保留各声床的分组边界)，适用于多组共用 L/R 等位置的节目，与 `downmix_layout` 互斥 |
+| `objects=True, separate_beds=True` | `can_decode_mpegh_object_bed_groups()`，ABI 1.129 | 先交付各声床，再按对象组顺序交付干声和更新 |
 | `bed=True, downmix_layout=2` | `mpegh_fd_bed_downmix`，ABI 1.108 | 按码流中的[被动下混矩阵](formats/mpegh-main.md#声床下混矩阵)输出目标声床，例中为立体声 |
 | `bed=True, downmix_layout=2`，多个声道组 | `can_decode_mpegh_group_downmix()`，ABI 1.127 | [每个组按各自布局解析编码矩阵](formats/mpegh-main.md#多个声道组的下混)，显式选择共同目标 |
 | `bed=True, downmix_layout=2, active_downmix=True` | `can_decode_mpegh_active_downmix()`，ABI 1.124 | 允许所选矩阵执行[主动下混](formats/mpegh-main.md#主动下混) |
 | `bed=True, downmix_layout=2, downmix_eq=True` | `can_decode_mpegh_downmix_eq()`，ABI 1.120 | 为所选矩阵启用[逐输入声道的频变均衡](formats/mpegh-main.md#输入均衡器) |
-| `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
+| `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，可前置声床，ABI 1.129 起支持角色互异的多组声道 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
 | `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽。`mpegh_fd_hoa_vectors` 允许[直传标量向量](formats/mpegh-main.md#标量量化向量)及无固定槽输入。`mpegh_fd_hoa_huffman` 另允许 [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，`mpegh_fd_hoa_codebook` 支持[码本量化向量](formats/mpegh-main.md#码本量化向量)。两项均需本地码表 |
@@ -543,6 +546,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 ABI 1.121 的 `library.can_decode_mpegh_spread_priority()` 对应 `capability_report()["mpegh_fd_spread_priority"]`。使用 `objects=True, spread=True` 读取带动态优先级的三轴绝对更新。所有对象保留各自的轨迹、扩散与增益。
 
 ABI 1.122 的 `library.can_decode_mpegh_fixed_spread_refresh()` 对应 `mpegh_fd_fixed_spread_refresh`。开启 `objects=True, spread=True` 后，[固定扩散的绝对更新](formats/mpegh-main.md#固定扩散的绝对更新)仅归零选中对象的宽度。
+
+启用 `separate_beds` 后，`block.bed_group_starts` 给出各组在 PCM 中的首路序号。例如 5.1 后接立体声时为 `(0, 6)`。`block.scene()` 为每组建立独立声床，重复位置有各自的信号 ID。渲染时同一端口的直送信号线性相加。7.1 的 ±110° 环绕与后方声道分组时，整套节目只有一对环绕和一对后方声道即可确定侧环绕端口。多套环绕并存时按各组自己的布局处理，目标缺少对应角色时使用 `adapt_bed=True`。主动下混另需码流提供矩阵。
 
 ABI 1.123 起，`library.can_decode_mpegh_oam_at_end()` 与 `library.can_decode_mpegh_hoa_at_end()` 分别报告[末片时钟](formats/mpegh-main.md#跨-au-元数据时钟)支持。对使用该时序的来源，可在 `library.mpegh_reader(objects=True, metadata_at_end=True)` 或 `library.mpegh_reader(hoa=True, metadata_at_end=True)` 中启用。未收齐分段时 `finish()` 报 `OOA_TRUNCATED`。固定环境 HOA 使用上述查询。分配可变传输槽的声场需另查 `library.can_decode_mpegh_variable_hoa_at_end()`（ABI 1.128，对应 `mpegh_fd_hoa_variable_at_end`）。[分段期间](formats/mpegh-main.md#可变声场的末片时钟)，每帧照常输出新的 ACN/N3D 音频。
 
