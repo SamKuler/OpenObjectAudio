@@ -154,6 +154,19 @@ class TimedCapture(unittest.TestCase):
         self.check([(0, a[128:144]), (4, a[144:148]), (5, a[148:] + A + B)],
                    stamped(SYNC, N - 32, skipped=len(a) - 128), stamped(PRED, 2 * N - 32))
 
+    def test_false_associated_mbcontrol_before_xll(self):
+        # The first XLL header is split between two physical AUs. Losing
+        # even the first Pa to a false associated Pd prevents cold start.
+        source = standalone(self.root / 'xll-delay.dts', 6)
+        wire = self.hd_carrier(source.samples, 8)
+        prefix = struct.pack('<5H', 0xf872, 0x4e1f, 0x2d11, 65520, 0x0440) + bytes(6)
+        data, _ = self.check([(0, prefix), (1, wire)],
+                             *(stamped(au, 1 + i * 2048, mapping='hd', frames=2048, lanes=8,
+                                       skipped=0 if i else len(prefix)) for i, au in enumerate(source.samples)))
+        meta, pcm = dts_express.run(args.streams, data, 'dts-xll')
+        self.assertEqual(meta['xll_muted_units'], 1)
+        self.assertTrue(pcm == xll_master('xll-delay', source), 'lost XLL acquisition or ramp samples')
+
     def test_startup_and_stop_clock(self):
         # A timed receiver knows the pause width before it sees an audio
         # header. STOP begins on the last stereo pair of the first frame.

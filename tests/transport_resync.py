@@ -207,6 +207,21 @@ class Resync(unittest.TestCase):
                 bad[4] |= 0x80
                 self.receive(bad, reject=True)
 
+    def test_associated_continuation_word_boundary(self):
+        # Fragment 1 of 2 starts with 01. Without its first fragment
+        # this can be raw data, and even a complete inner Pa stays hidden.
+        sync = pair()[0]
+        audio = uneven(sync, False)
+        prefix = pack('<5H', 0xf872, 0x4e1f, 0x2c11, 9 + len(audio), 0x2601) + bytes(6)
+        self.receive(prefix + audio + b'\0Z', reject=True)
+        # Odd Pd puts the last byte in the high half of the final word.
+        # A nonzero low half invalidates this candidate, unless flagged.
+        self.check(prefix + audio + b'XZ', unit(sync, 'raw', skipped=16),
+                   tail=dict(type='trailing_discard', discarded_bytes=2))
+        bad = bytearray(prefix + audio + b'XZ')
+        bad[4] |= 0x80
+        self.receive(bad, reject=True)
+
     def pipe_relock(self, sync, initial, lost, *, initial_au=None, follow=None):
         if initial_au is None:
             initial_au = sync

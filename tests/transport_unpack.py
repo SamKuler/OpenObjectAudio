@@ -189,6 +189,22 @@ class TypeIV(unittest.TestCase):
         bad[128:148] = pack('<10H', 0xf872, 0x4e1f, 0x2511, 24, 0x100, 0, 0, 0, 0xfefe, 2)
         self.receive(bad, reject=True)
 
+    def test_associated_mbcontrol(self):
+        sync = pair()[0]
+        main = reference([sync], 16384, 1, 2, False)[0]
+        # Raw fragment 2 starts with 01, which only identifies FEFE
+        # when seen at the beginning of the sequence.
+        wire = interleave(main, (1, 128, 4096, uneven(sync, False)),
+                          (2, 256, 16384, reference([sync], 16384, 1, 8, True)[0]))
+        self.check(wire, [sync], 'raw', 48000, 2, [(1024, 1, 2)])
+        # Reserved bit, index past the end, damaged marker and size.
+        for field, mask in ((9, 0x80), (9, 4), (16, 1), (18, 1)):
+            bad = bytearray(wire)
+            bad[256 + field] ^= mask
+            self.receive(bad, reject=True)
+            bad[256 + 4] |= 0x80
+            self.check(bad, [sync], 'raw', 48000, 2, [(1024, 1, 2)])
+
     def test_associated_alignment_before_ftoc(self):
         # Only the first fragment has an associated Pa off the eight-lane
         # grid. At that point only the compressed sync word is available.

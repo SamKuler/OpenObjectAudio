@@ -20,6 +20,41 @@ static bool chunk_marker(Bytes wire) {
     return !word(wire, 10) && !word(wire, 12) && !word(wire, 14) && word(wire, 16) == 0xfefe;
 }
 
+namespace {
+
+// IEC 61937-5 AMD1, Table 7. Every fragment carries its own index bound.
+struct MbControl {
+    unsigned bits;
+    unsigned count() const { return 1u << ((bits >> 5) & 3); }
+    unsigned index() const { return (bits >> 2) & 7; }
+    unsigned factor() const { return 8u >> (bits & 3); }
+    bool valid() const { return !(bits & 0x80) && index() < count(); }
+};
+
+enum class Prefix { incomplete, invalid, ready };
+
+Prefix fefe_header(Bytes wire, unsigned pd) {
+    if (pd <= 12 || wire[8] != 1) return Prefix::invalid;
+    if (wire.size() < 20) return Prefix::incomplete;
+    return chunk_marker(wire) && word(wire, 18) == pd - 12 ? Prefix::ready : Prefix::invalid;
+}
+
+Prefix associated_header(DtsIvHeader& header, Bytes wire) {
+    if (!header.uhd) {
+        if (!header.read_hd_wrapper(wire).empty()) return Prefix::invalid;
+        return header.hd_size ? Prefix::ready : Prefix::incomplete;
+    }
+    if (wire.size() < 10) return Prefix::incomplete;
+    const MbControl control{wire[9]};
+    if (!control.valid()) return Prefix::invalid;
+    // Only index zero identifies the mapping without history. A later
+    // raw fragment can begin with 01, even when acquired mid-sequence.
+    if (!control.index() && wire[8] == 1) return fefe_header(wire, header.pd);
+    return Prefix::ready;
+}
+
+} // namespace
+
 std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels, bool resync) noexcept {
     if (!has_sync(preamble)) return "invalid IEC sync";
     const auto pc = word(preamble, 4);
@@ -80,6 +115,11 @@ std::optional<std::size_t> DtsIvHeader::pause_length(Bytes wire, bool aligned, b
     return n < 2 * pause_bytes ? n : 0;
 }
 
+bool DtsIvHeader::invalid_associated_payload(Bytes wire) {
+    const auto prefix = associated_header(*this, wire);
+    return prefix == Prefix::invalid || (prefix == Prefix::ready && invalid_spacing(wire, false));
+}
+
 bool DtsIvHeader::invalid_spacing(Bytes wire, bool allow_associated) {
     // IEC 61937-1 §§6.1.6, 6.3. The period ends at the next Pa of
     // the same stream. Other services can occupy its unused space.
@@ -112,9 +152,9 @@ bool DtsIvHeader::invalid_spacing(Bytes wire, bool allow_associated) {
         if (!other.parse(preamble, 0, true).empty() || !other.associated) return true;
         const auto next = checked_ + detail::iec61937_overhead + other.pd;
         if (next > period_bytes) return true;
-        if (!other.uhd && !other.flagged) {
-            if (!other.read_hd_wrapper(preamble).empty()) return true;
-            if (!other.hd_size) break;
+        if (!other.flagged) {
+            const auto prefix = associated_header(other, preamble);
+            if (prefix != Prefix::ready) return prefix == Prefix::invalid;
         }
         stereo_only |= (checked_ % 16) != 0;
         next_pa_ = next;
@@ -296,10 +336,10 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
     // compressed bytes in every fragment, including a one-burst AU.
     const auto pd = header.pd;
     if (wire.size() < 10) return {};
-    const unsigned control = wire[9];
-    const unsigned count = 1u << ((control >> 5) & 3);
-    const unsigned factor = 8u >> (control & 3);
-    if ((control & 0x80) || ((control >> 2) & 7) != next_) return {"invalid DTS-UHD burst index"};
+    const MbControl control{wire[9]};
+    const auto count = control.count();
+    const auto factor = control.factor();
+    if (!control.valid() || control.index() != next_) return {"invalid DTS-UHD burst index"};
     // Only the first fragment identifies the mapping. The same 01 byte
     // in a subsequent raw fragment can belong to the compressed audio.
     const bool chunked = pending() ? fefe : wire[8] == 1;
@@ -313,9 +353,9 @@ DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resy
         return {"inconsistent DTS-UHD fragments"};
     }
     if (chunked) {
-        if (pd <= 12 || wire[8] != 1) return {"invalid DTS-UHD FEFE chunk"};
-        if (wire.size() < 20) return {};
-        if (!chunk_marker(wire) || word(wire, 18) != pd - 12) return {"invalid DTS-UHD FEFE chunk"};
+        const auto prefix = fefe_header(wire, pd);
+        if (prefix == Prefix::invalid) return {"invalid DTS-UHD FEFE chunk"};
+        if (prefix == Prefix::incomplete) return {};
     }
     if (header.invalid_spacing(wire, mode_ == Mode::receive)) return {"nonzero DTS-UHD padding"};
     unpack(header, wire, chunked ? 12 : 1, pd);

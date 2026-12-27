@@ -335,13 +335,12 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
             // even at an embedded Pa. A capture gap ends its span.
             const auto end = 8 + header.pd + (header.pd & 1);
             const bool complete = fill(input, end);
-            if (!header.flagged && !header.uhd) {
+            if (!header.flagged) {
                 // A false associated Pa must not conceal a complete main
                 // service. Check the wrapper before trusting its exclusion.
                 const auto available = candidate().subspan(checked);
                 const auto burst = complete ? available.first(end) : available;
-                if (!header.read_hd_wrapper(burst).empty() ||
-                    (header.hd_size && header.invalid_spacing(burst, false))) {
+                if (header.invalid_associated_payload(burst)) {
                     restart();
                     continue;
                 }

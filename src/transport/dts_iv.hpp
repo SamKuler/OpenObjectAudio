@@ -24,6 +24,8 @@ struct DtsIvHeader {
     std::string_view parse(Bytes preamble, unsigned pause_channels = 0, bool resync = false) noexcept;
     // hd_size remains zero until all twelve profile-0 wrapper bytes arrive.
     std::string_view read_hd_wrapper(Bytes wire) noexcept;
+    // Search can begin inside another service. Bytes extend only to its last word.
+    bool invalid_associated_payload(Bytes wire);
     // One pause interval in bytes. The lookahead may include further
     // preambles. Nullopt requests more input, zero indicates bad framing.
     std::optional<std::size_t> pause_length(Bytes wire, bool aligned, bool at_end) const noexcept;
