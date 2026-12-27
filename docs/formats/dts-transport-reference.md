@@ -153,7 +153,9 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 
 以各 AU 首个 Pa 的绝对位置除以载波字节率，逐包比较起点、时长、长度和 SHA-256。参考为 FFprobe 9.1 读取的 96 kHz 时基分片 MP4。采集时钟从第 71 个载波帧开始，每个 AU 占 2,048 帧。以上 128 个 AU 的起止时间及压缩数据全部吻合，`nominal_delay_frames` 等于 2,048 加上 2,048 除以本 AU 延迟因子。MBControl 解释与名义时延计算由项目代码完成。
 
-**专用解包器直接接收。** `direct_fixed` 另取延迟因子 1 的 16 组固定配置。三帧 DTS Core 对照流在两个读取器中均逐包还原。[Rust DTS 解包器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L66-L85)将 profile 位计入周期码，480 个传输 profile 1 突发全部记为 `oversize`。[FFprobe 9.1 的 spdif 解复用器](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifdec.c)在 16 组输入中均未返回包。脚本记录实际交付数及与源 AU 完整匹配的轮次。独立多突发封装、第三方直接解释 MBControl 及硬件接收时序仍待验证。
+**专用解包器直接接收。** `direct_fixed` 另取延迟因子 1 的 16 组固定配置。三帧 DTS Core 对照流在两个读取器中均逐包还原。[Rust DTS 解包器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L66-L85)将 profile 位计入周期码，480 个传输 profile 1 突发全部记为 `oversize`。[FFprobe 9.1 的 spdif 解复用器](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavformat/spdifdec.c)在 16 组输入中均未返回包。脚本记录实际交付数及与源 AU 完整匹配的轮次。
+
+**发送端源码核对。** [Chromium 的 WrapDTSWithIEC61937](https://github.com/chromium/chromium/blob/dc791973685a749e7e03372949dee528d6cc7851/media/formats/dts/dts_util.cc#L199-L246)能封装 DTS Core。该版本的 DTS:X P2 分支直接返回零。独立多突发封装、第三方直接解释 MBControl 及硬件接收时序仍待验证。
 
 ## 整周期停送与单个突发丢失
 
@@ -180,6 +182,10 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 [POSIX 管道测试](../../tests/transport_resync.py)让 `ooa unpack dts-iv` 连续接收四突发 raw 和八突发 FEFE。中间一个 AU 的第二个突发突然改变周期，随后还有一个依赖旧历史的预测帧。`--resync` 与 `--clock` 都在输入管道保持打开时跳过 20,492 字节，从字节位置 36,876 交付下一同步 AU。段内时钟从零开始，名义延迟为 5,120 帧。`--clock` 的采集帧号为 9,290，缺帧数为零。测试核对了压缩字节与软件时钟，接收机锁定时间另测。
 
 同一测试另取双通道的两个 32,768 字节周期作为首个 AU。后续 AU 缺少应由前一包预取的 8 字节时，只提交 64 字节载波前缀。XLL 公共头声明的帧长比目录多 4 字节、CRC 正确时，只提交 96 字节。两组随后都交付完整的八突发同步帧和双突发预测帧。raw 和 FEFE 在两种接收模式下均在管道关闭前恢复，跳过字节数恰好为 64 或 96。补齐最初的 8 字节预取后，严格模式可以直接交付原始两帧。
+
+**字节数相同的时钟冲突。** 两个 192 kHz 物理 AU 各带半个 XLL 公共头，中间插入 6 帧实收暂停。第二个 AU 改用一个 65,536 字节周期。测试将 XLL 段数由 16 改为 32 并重算 CRC，音频总长保持原值。严格接收在该 AU 的首个 Pa 报告 `invalid_dts_uhd_xll_duration`。只送入此周期的 96 字节前缀，随后发送完整的八突发同步帧和双突发预测帧。两种接收模式均跳过 120 字节（含暂停），在字节 65,656 恢复。带时钟模式的采集帧号为 16,485，段内起点为零。
+
+另一个[带时钟测试](../../tests/transport_timed.py)在 AU 1 和 2 预取完整公共头，AU 3 才到期。四条紧排的暂停跨越三个八通道载波帧。接收器交付前三个物理 AU，在 AU 3 检出时长冲突，跳过 32,816 字节，从同步 AU 4 重建预取队列。[目录测试](../../tests/dts_uhd_directory_tests.cpp)还覆盖了公共头边界和声道组数冲突，以及提前传送的下一帧使用不同长度与时长的情况。
 
 ## 外部时间戳与重同步
 

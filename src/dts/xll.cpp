@@ -354,6 +354,7 @@ std::optional<DtsXllFrame> read_uhd_header(Bytes data, bool exact, std::size_t* 
     read_common(header, frame);
     if (frame.version != 1) throw std::string_view("unsupported_dts_uhd_xll_frame");
     if (frame.byte_count <= size) throw std::string_view("invalid_dts_uhd_xll_extent");
+    if (required) *required = size;
     return frame;
 }
 

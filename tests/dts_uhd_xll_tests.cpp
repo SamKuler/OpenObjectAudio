@@ -257,10 +257,20 @@ void multi_set_navigation() {
     const auto one = channel_sets(false);
     auto two = channel_sets(true);
     const auto header = common_header(3, 8, static_cast<unsigned>(one.size() + two.size()));
-    const auto result = decode({{0, 0x40, header}, {90, 0x41, one}, {1, 0, {}}, {7, 0x42, two}});
+    const std::vector<Audio> chunks{{0, 0x40, header}, {90, 0x41, one}, {1, 0, {}}, {7, 0x42, two}};
+    const auto result = decode(chunks);
     CHECK(result && result.frames == 512 && result.signals.size() == 18);
+    // The smoothed directory owes three sets. The NULL entry contributes
+    // no samples or bytes, while the last chunk carries two sets.
+    Bytes payload;
+    for (const auto& chunk : chunks)
+        payload.insert(payload.end(), chunk.bytes.begin(), chunk.bytes.end());
+    const auto smoothed = decode_frame(uhd_fixture::frame(true, {}, chunks, false, 512, 2, 0,
+        {uhd_fixture::Presentation{}}, false, false, uhd_fixture::Pbr{std::move(payload), 0}));
+    CHECK(smoothed && smoothed.signals.size() == result.signals.size());
     for (unsigned index = 0; index < 18; ++index) {
         const auto& signal = result.signals[index];
+        CHECK(signal.pcm == smoothed.signals[index].pcm);
         CHECK(signal.chunk_index == (index == 0 ? 90 : 7));
         CHECK(signal.channel_index == (index == 0 ? 0 : index - 1));
         CHECK(signal.pcm.size() == 512);

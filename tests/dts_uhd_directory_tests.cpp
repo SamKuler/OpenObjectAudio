@@ -410,13 +410,14 @@ void pbr_oldest_header() {
     const auto current = pbr::audio(0);
     auto [future, long_set] = dts_uhd_fixture::xll(4096);
     future.insert(future.end(), long_set.begin(), long_set.end());
-    const auto packet = [&](Pbr data, unsigned size) {
+    const auto packet = [&](Pbr data, unsigned size, unsigned ticks = 512, unsigned header = 16,
+                            unsigned type = 0x41) {
         std::vector<Audio> chunks{{7, 0, {}}};
         if (size) {
-            chunks.push_back({2, 0x40, common});
-            chunks.push_back({3, 0x41, Bytes(size - common.size())});
+            chunks.push_back({2, 0x40, Bytes(header)});
+            chunks.push_back({3, type, Bytes(size - header)});
         }
-        return frame(true, {}, chunks, false, 512, 2, 0, {Presentation{}}, false, false, std::move(data));
+        return frame(true, {}, chunks, false, ticks, 2, 0, {Presentation{}}, false, false, std::move(data));
     };
     const auto examine = [](ooa::dts::UhdFramer reader, const Bytes& data, std::string_view expected) {
         auto extent = reader.inspect_extent(std::span(data).first(64));
@@ -447,10 +448,21 @@ void pbr_oldest_header() {
         examine(reader, packet(payload, size), {});
         examine(reader, packet(payload, size - 4), mismatch);
         examine(reader, packet(payload, size + 4), mismatch);
+        // Preserve the byte totals and the protected XLL data. Only
+        // the current directory's clock or chunk boundaries disagree.
+        examine(reader, packet(payload, size, 1024), "invalid_dts_uhd_xll_duration");
+        examine(reader, packet(payload, size, 512, 17), "invalid_dts_uhd_xll_header_size");
+        examine(reader, packet(payload, size, 512, 16, 0x42), mismatch);
     }
     examine({}, packet({current, 0}, 0), "truncated_dts_uhd_pbr_audio");
     examine({}, packet({current, 0, 1}, 0), {});
     examine({}, packet({current, 0, 1}, size - 4), {});
+    examine({}, packet({current, 0, 1}, size, 1024), {});
+    // A directory listing the same lengths and set count in reverse
+    // would expose residual data as the recovered header.
+    const auto reversed = frame(true, {}, {{3, 0x41, set}, {2, 0x40, common}}, false, 512, 2, 0,
+                                {Presentation{}}, false, false, Pbr{current, 0});
+    examine({}, reversed, "invalid_dts_uhd_xll_header_size");
     ooa::dts::UhdFramer active;
     CHECK(active.probe(packet({current, 0}, size), true).error.empty());
     examine(active, packet({current}, size), "invalid_dts_uhd_pbr_offset");

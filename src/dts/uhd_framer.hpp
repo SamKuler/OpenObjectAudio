@@ -16,6 +16,12 @@ struct UhdUnit {
     bool sync{}, full_channel{};
 };
 
+// The FTOC describes one XLL frame due now. The physical payload may
+// also contain earlier or later audio with different boundaries.
+struct UhdPbrDue {
+    unsigned bytes{}, header_bytes{}, channel_sets{}, samples_per_band{};
+};
+
 struct UhdExtent {
     std::string_view error{};
     std::size_t required{}, frame_bytes{};
@@ -28,7 +34,8 @@ struct UhdExtent {
     // Physical PBR bytes can complete a previous XLL header before the
     // first new SYNCXLL signalled by this directory.
     std::size_t pbr_start{}, pbr_sync{}, xll_required{};
-    unsigned pbr_due{}, pbr_capacity{}, pbr_delay{};
+    UhdPbrDue pbr_due{};
+    unsigned pbr_capacity{}, pbr_delay{};
     bool valid_metadata(std::span<const std::uint8_t> bytes) noexcept;
     std::size_t verified_prefix() const noexcept {
         if (!checked) return 0;

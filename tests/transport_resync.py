@@ -31,6 +31,16 @@ def pause(hint, lanes=2):
     return pack('<5H', 0xf872, 0x4e1f, 3, 32, hint).ljust(6 * lanes, b'\0')
 
 
+def change_xll_duration(lead, tail, start):
+    # The 16-byte XLL header is split evenly. Change the segment count
+    # exponent at bit 72 and recompute the CRC without changing any size.
+    changed = bytearray(tail)
+    changed[start + 1] ^= 0x80
+    crc = crc_hqx(lead[-4:] + changed[start:start + 6], 0xffff)
+    changed[start + 6:start + 8] = pack('>H', crc)
+    return bytes(changed)
+
+
 def unit(payload, mapping, segment=0, skipped=0, *, lanes=2, clock=48000, frames=4096, pauses=0, hint=0,
          bursts=4, factor=2):
     multi = mapping != 'hd'
@@ -259,6 +269,22 @@ class Resync(unittest.TestCase):
                                  initial_au=steady, follow=prediction)
                 bad = reference([longer], 32768, 2, 2, fefe)[0]
                 self.pipe_relock(sync, initial, bad[:96], initial_au=steady, follow=prediction)
+
+    @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
+    def test_pipe_relock_on_pbr_clock(self):
+        sync, prediction = pair()
+        lead, tail = track(self.root / 'objects-192000-long-lead.dtsuhd').samples
+        # Eight bytes of the XLL header precede the pause. Change the
+        # segment count from 16 to 32 while preserving all byte lengths.
+        bad = change_xll_duration(lead, tail, 20)
+        gap = pause(73) + pause(0)
+        for fefe in (False, True):
+            with self.subTest(fefe=fefe):
+                initial = reference([lead], 32768, 2, 2, fefe)[0]
+                good, broken = (reference([au], 65536, 1, 4, fefe)[0] for au in (tail, bad))
+                self.assertEqual(self.receive(initial + gap + good, strict=True)[0], lead + tail)
+                self.receive(initial + gap + broken, strict=True, reject=True)
+                self.pipe_relock(sync, initial, gap + broken[:96], initial_au=lead, follow=prediction)
 
     @unittest.skipUnless(os.name == 'posix', 'pipe polling requires POSIX')
     def test_pipe_relock_on_impossible_extent(self):

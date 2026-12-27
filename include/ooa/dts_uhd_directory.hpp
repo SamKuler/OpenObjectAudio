@@ -10,7 +10,7 @@
 
 namespace ooa {
 
-namespace dts { class UhdFramer; struct UhdExtent; }
+namespace dts { class UhdFramer; struct UhdExtent; struct UhdPbrDue; }
 
 struct DtsUhdMetadataChunk {
     std::span<const std::uint8_t> bytes{}; // Starts at the chunk ID, excludes any verified CRC.
@@ -85,7 +85,8 @@ private:
         std::size_t partial{}; // First incomplete XLL header or frame.
         unsigned capacity{}, delay{};
         bool playing{};
-        std::string_view supply(DtsUhdDirectory&, std::span<const std::uint8_t> payload, unsigned logical);
+        std::string_view supply(DtsUhdDirectory&, std::span<const std::uint8_t> payload,
+                                const dts::UhdPbrDue& logical);
     };
     std::optional<PbrBuffer> pbr_;
     bool interactive_limits_{};

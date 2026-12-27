@@ -15,7 +15,7 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import track
 from dts_standalone_xll_cli import standalone
 from transport_receiver import xll_master
-from transport_resync import LARGE_AU, pause, unit
+from transport_resync import LARGE_AU, change_xll_duration, pause, unit
 from transport_uhd_receiver import reference
 from transport_unpack import uneven
 
@@ -178,6 +178,22 @@ class TimedCapture(unittest.TestCase):
                 self.check([(0, prefix + b''.join(wire[2:]))], *(expected(i) for i in range(8)))
                 self.check([(0, prefix), (3 * 2048 + 6, b''.join(wire[3:]))],
                            expected(0), expected(1), *(expected(i, 1) for i in range(4, 8)))
+
+    def test_pbr_clock_after_pause(self):
+        # The header spanning AUs 1 and 2 describes the audio due at AU 3.
+        # Change only its segment count and CRC. Acquisition still lasts
+        # two AUs, and the following pause consumes no XLL data.
+        samples = list(track(self.root / 'objects-pbr.dtsuhd').samples)
+        samples[2] = change_xll_duration(samples[1], samples[2], len(samples[2]) - (512 - 8))
+        counts = (8, 1, 4, 2, 8, 2, 1, 4)
+        wire = [reference([au], 32768 // n, n, 2, True)[0] for au, n in zip(samples, counts)]
+        gap = pause(73) + pause(0) * 3
+        before = b''.join(wire[:3]) + gap
+        after = b''.join(wire[3:])
+        expected = [stamped(samples[i], i * 2048 + (3 if i >= 4 else 0), int(i >= 4), mapping='fefe',
+                            lanes=8, frames=2048, bursts=counts[i], skipped=len(gap + wire[3]) if i == 4 else 0)
+                    for i in (0, 1, 2, 4, 5, 6, 7)]
+        self.check([(0, before), (len(before) // 16, after)], *expected, pipe=True)
 
     def test_gap_drains_earlier_candidates(self):
         # A false 65536-byte period conceals two valid sequences. Both
