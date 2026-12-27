@@ -178,6 +178,7 @@ struct GridStart {
     bool seed_base{}, seed_polar{}, missing_base{}, missing_polar{};
 #ifdef OOA_PSR_QUAD
     RayHint* south{};
+    unsigned fixed_shift{};
 #endif
 };
 
@@ -402,19 +403,15 @@ struct CapGrid {
                     visit.column([&](auto step) {
                         auto share = shares[0];
                         for (;;) {
-                            while (ring != end) {
+                            for (; ring != end; ++ring, ++cursor) {
                                 // Upper hull rays go straight to the single-ray solver.
                                 if (layout == PsrLayout::surround_7_1_4 && ring->ray.z > 0.) {
-                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor++);
+                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor);
+                                } else if (ring + 1 != end && step.try_pair(ring[0].ray, ring[1].ray, share, cursor)) {
                                     ++ring;
-                                    continue;
-                                }
-                                if (ring + 1 != end && step.try_pair(ring[0].ray, ring[1].ray, share, cursor)) {
-                                    ring += 2;
-                                    cursor += 2;
+                                    ++cursor;
                                 } else {
-                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor++);
-                                    ++ring;
+                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor);
                                 }
                             }
                             if (end == last) break;
@@ -1161,6 +1158,76 @@ struct ExtentScratch {
         }
     };
     std::array<PolarHints, 4> opposite{};
+
+    // A wide arc samples a full moving turn, then the positive half of
+    // a fixed turn. A change of longitude by one cell permutes the moving
+    // columns. Only the two partial end cells depart from that spacing.
+    static constexpr unsigned moving = 360 / cell_degrees;
+    struct LastCap {
+        double azimuth{}, elevation{}, width{}, aperture{};
+        unsigned slot{};
+    } last;
+
+    // Zero means reseed. Return a positive shift even for coincident
+    // centres, so the same index calculation handles either turn direction.
+    static unsigned shift_for(double degrees, double margin) noexcept {
+        const double delta = std::remainder(degrees, 360.);
+        const int shift = static_cast<int>(std::round(delta / cell_degrees));
+        // The polar frame also turns about the local normal.
+        if (2 * std::abs(delta - shift * double(cell_degrees)) + margin > cell_degrees / 4.) return 0;
+        return static_cast<unsigned>(int(moving) + shift);
+    }
+
+    // spread_axis alternates negative and positive longitudes at each
+    // distance from the centre. Rotate in angular order and convert back.
+    static unsigned rotate_column(unsigned column, unsigned shift) noexcept {
+        const unsigned position = column % 2 ? column / 2 : moving - 1 - column / 2;
+        const unsigned index = (position + shift) % moving;
+        return index < moving / 2 ? 2 * index + 1 : 2 * (moving - 1 - index);
+    }
+
+    static void copy_column(GridStart dest, unsigned to, const RayHint* source, const RayHint* south,
+                            unsigned from) noexcept {
+        constexpr auto n = PolarHints::size;
+        if (dest.seed_base) std::copy_n(source + from * cap, n, dest.hints + to * cap);
+        if (dest.seed_polar) {
+            if (south) std::copy_n(south + from * n, n, dest.south + to * n);
+            else std::copy_n(source + from * cap + n, n, dest.hints + to * cap + n);
+        }
+    }
+
+    // The moving turn has just completed in this same history slot.
+    [[gnu::noinline]] static void seed_fixed(GridStart& start) noexcept {
+        const auto* source = start.hints - moving * cap;
+        const auto* south = start.south ? start.south - moving * PolarHints::size : nullptr;
+        for (unsigned i = 0; i < moving / 2; ++i)
+            copy_column(start, i, source, south, rotate_column(2 * i + 1, start.fixed_shift));
+        start.seed_base = start.seed_polar = false;
+        start.fixed_shift = 0;
+    }
+
+    [[gnu::noinline]] void restart(GridStart& start, const Key& key, double az, unsigned slot) const noexcept {
+        start.seed_base |= std::exchange(start.missing_base, false);
+        start.seed_polar |= std::exchange(start.missing_polar, false);
+        if (key.elevation == 0.) start.seed_polar = false;
+        const auto inset = (360. - key.width) / 4.;
+        if (last.slot != slot && last.width == key.width && last.aperture == key.height) {
+            const auto shift = shift_for(az - last.azimuth, std::abs(key.elevation - last.elevation) + 2 * inset);
+            // The base orientation survives latitude zero. The polar one
+            // requires a contributing grid on the same side of the equator.
+            auto dest = start;
+            dest.seed_polar &= last.elevation != 0. && (last.elevation < 0.) == (key.elevation < 0.);
+            if (shift && (dest.seed_base || dest.seed_polar)) {
+                const auto* source = histories[last.slot].hints.data();
+                const auto* south = start.south ? opposite[last.slot].south.data() : nullptr;
+                for (unsigned i = 0; i < longitudes; ++i)
+                    copy_column(dest, i, source, south, i < moving ? rotate_column(i, shift) : i);
+                start.seed_base = false;
+                if (dest.seed_polar) start.seed_polar = false;
+            }
+        }
+        if (start.seed_base || start.seed_polar) start.fixed_shift = shift_for(-az, inset);
+    }
 #endif
 
     GridStart resume(double az, double el, [[maybe_unused]] const Key* key = nullptr) noexcept {
@@ -1195,7 +1262,14 @@ struct ExtentScratch {
                 start.seed_polar = false;
                 start.missing_polar = false;
             }
-        } else other.width = 0.;
+            const auto slot = static_cast<unsigned>(best - histories.begin());
+            if (start.seed_base || start.seed_polar || start.missing_base || start.missing_polar)
+                restart(start, *key, az, slot);
+            last = {az, el, key->width, key->height, slot};
+        } else {
+            other.width = 0.;
+            last.width = 0.;
+        }
 #endif
         best->used = ++clock;
         best->centre = current;
@@ -1293,6 +1367,11 @@ inline void sweep_grid(auto layout, T az, T el, PointSpread spread, double apert
             if constexpr (std::is_same_v<Grid, Cap>) {
                 // Reserve both orientations per longitude. samples() consumes
                 // only active rays, beginning at the first active orientation.
+#ifdef OOA_PSR_QUAD
+                if constexpr (columns) {
+                    if (reflect && start.fixed_shift) ExtentScratch::seed_fixed(start);
+                }
+#endif
                 auto origin = start;
                 if (start.hints) {
                     origin.hints += skipped;

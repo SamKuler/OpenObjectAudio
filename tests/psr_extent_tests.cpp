@@ -468,6 +468,61 @@ void polar_crossings() {
     }
 }
 
+// Compare candidates before the face retry can conceal a reversed turn.
+// A partial outer cell moves less than a quarter cell in these cases.
+void rotated_cap_columns() {
+    using namespace ooa::detail::psr;
+    constexpr auto layout = PsrLayout::surround_7_1_4;
+    constexpr ooa::PointSpread spread{0, 1, 356., 331.};
+    constexpr auto turn = 360 / cell_degrees;
+    constexpr auto n = ExtentScratch::cap / 2;
+    const auto longitudes = [&](double az) {
+        std::array<double, ExtentScratch::longitudes> result{};
+        unsigned i = 0;
+        spread_axis(az, spread.first, true, [&](double x, double, bool) { result[i++] = x; });
+        return result;
+    };
+    const auto same = [](RayHint a, RayHint b) { return a.first == b.first && a.second == b.second; };
+    for (double sign : {-1., 1.}) {
+        ExtentScratch scratch;
+        const auto visit = [&](double az, double el) {
+            const auto ordered = angular_power(layout, az, el, true, spread, nullptr);
+            const auto actual = angular_power(layout, az, el, true, spread, &scratch);
+            if (actual.total != ordered.total || actual.power != ordered.power)
+                throw std::runtime_error("rotated cap changed ordered power");
+        };
+        const auto from = 165. * sign, to = -90.25 * sign;
+        visit(from, sign * .25);
+        const auto source = longitudes(from), dest = longitudes(to);
+        const auto select = [&](double el) {
+            const ExtentScratch::Key key{layout, el, spread.first, spread.second, true};
+            auto copy = scratch;
+            const auto start = copy.resume(to, el, &key);
+            if (start.seed_base || start.seed_polar != (el * sign < 0))
+                throw std::runtime_error("rotated cap selected a different orientation");
+            for (unsigned i = 0; i < dest.size(); ++i) {
+                const auto distance = [&](double x) { return std::abs(std::remainder(x - dest[i], 360.)); };
+                const auto j = i < turn ? std::ranges::min_element(source.begin(), source.begin() + turn, {}, distance)
+                                              - source.begin() : i;
+                const auto* base = scratch.histories.front().hints.data() + 2 * n * j;
+                const auto* moved = start.hints + 2 * n * i;
+                if (!std::equal(base, base + n, moved, same))
+                    throw std::runtime_error("wrong longitude for base candidates");
+                if (start.seed_polar) continue;
+                const auto* polar = sign < 0. ? scratch.opposite.front().south.data() + n * j : base + n;
+                const auto* current = start.south ? start.south + n * i : moved + n;
+                if (!std::equal(polar, polar + n, current, same))
+                    throw std::runtime_error("wrong longitude for polar candidates");
+            }
+        };
+        select(sign * .375);
+        select(-sign * .375);
+        visit(to, sign * .375);
+        visit(0., -sign * .375);
+        visit(from, -sign * .25);
+    }
+}
+
 void polar_lane_gains() {
     using namespace ooa::detail::psr;
     // Check the unnormalized amplitudes before integration can mask
@@ -934,6 +989,7 @@ int main() {
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
 #ifdef OOA_PSR_QUAD
         polar_crossings();
+        rotated_cap_columns();
         polar_lane_gains();
         quadrilateral_history<hull51>(std::nullopt);
         quadrilateral_history<upper54>(PsrLayout::surround_5_1_4);
