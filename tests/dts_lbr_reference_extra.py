@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from dts_express import run, wrap
-from dts_lbr_short_grid import SILENCE, envelope, reference
+from dts_lbr_short_grid import SILENCE, add_impulse, envelope, reference
 from fixtures.dts_lbr_residual import chunk, le
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -81,19 +81,28 @@ def tones(au, embedded, split):
     return chunk(22, scales + ''.join(groups))
 
 
-def tonal_stream(rate, embedded, split=False):
+def tonal_stream(rate, embedded, split=False, *, bandwidth=0x14, continuation=False):
     ecs = chunk(11, '0' * 14) if embedded else b''
     data = b''
     for au in range(11):
         bass = b''
-        if rate == 48000:
+        if rate == 48000 and bandwidth == 0x14:
             # Alternate the 16-bit sign-magnitude predictor at every AU boundary.
             period = (4, 3, 3, 4, 3, 3, 12, 11, 11, 12, 11, 11, 4, 3, 12, 11)
             bass = chunk(10, le(4096 | ((au % 2) << 15), 16) + le(52, 8)
                          + ''.join(le(code, 4) for code in period) * 4)
-        data += wrap(ecs + bass + tones(au, embedded, split), groups=15 if bass else 7,
-                     flags=0x34 if embedded else 0x14, depth=16, bitrate=448000,
-                     sample_code=RATES[rate], init=1 if au % 3 else 2)
+        residual = b''
+        if bandwidth in (4, 12) and au < 8:
+            # Place a positive impulse at the end of FL band 0 and a negative
+            # one at the start of FR band 1. The embedded pair is tonal only.
+            high = le(0x90, 8) + le(8, 4) * 64
+            high += '0' * 8 + '1' + '0' * 127 + '11' + SILENCE
+            high += '0' * 8 + SILENCE + '110' + '0' * 127 + envelope(46) * 4
+            residual = chunk(64 + int(embedded), high)
+        data += wrap(ecs + bass + residual + tones(au, embedded, split), groups=15 if bass else 7,
+                     flags=bandwidth | (0x20 if embedded else 0), depth=16, bitrate=448000,
+                     sample_code=RATES[rate], static=not continuation or au == 0,
+                     init=(2, 1, 0 if continuation else 1)[au % 3])
     return data
 
 
@@ -105,6 +114,7 @@ def cross_frame(tool, ffmpeg, pdf):
     if pdf:
         from fixtures.dts_lbr_tonal_reference import check_tones, measure_window, read_tables
         tables = read_tables(pdf)
+        extended_tones(tool, tables)
     for rate in RATES:
         size = frame_size(rate)
         if pdf:
@@ -131,6 +141,41 @@ def cross_frame(tool, ffmpeg, pdf):
                 mains = [i for i, role in enumerate(speakers) if role != 'LFE']
                 check_tones(tables, measured, size // 32, speakers == STEREO,
                             [actual[i] for i in mains], [other[i] for i in mains])
+
+
+def extended_tones(tool, tables):
+    from fixtures.dts_lbr_tonal_reference import events, inverse, overlap, synthesis_window
+
+    # E.2.2.3.2. A 128 ms AU contains 32 output blocks, irrespective of
+    # the coded bandwidth. Compute every sample on the output clock.
+    for rate, bandwidth in ((12000, 4), (24000, 4), (24000, 12), (48000, 4), (48000, 12)):
+        size = rate * 128 // 1000
+        n = size // 32
+        data = tonal_stream(rate, True, split=True, bandwidth=bandwidth, continuation=True)
+        for mode, speakers in (('dts-express', BED), ('dts-express-stereo', STEREO)):
+            embedded = speakers == STEREO
+            meta, raw = run(tool, data, mode)
+            assert meta['sample_rate'] == rate and meta['frames'] == 11 * size and meta['speakers'] == speakers
+            assert not meta['fallback_units'] and meta['access_units'] == 11
+            blocks = inverse(tables, n, events(embedded), len(speakers), 11, tables[0])
+            expected = overlap(blocks, synthesis_window(tables, n))
+            if not embedded:
+                # Equal output clocks with different coded bandwidths have
+                # different residual normalization, even for the lowest bands.
+                bands = (rate // 1000) * (2 if bandwidth == 4 else 1) // 3
+                amplitude = 0.645 * 2 ** (46 / 2 - 1.75)
+                for au in range(8):
+                    add_impulse(expected[0], 0, au * 128 + 127, amplitude, bands, n)
+                    add_impulse(expected[1], 1, au * 128, -amplitude, bands, n)
+            scores = [snr(x, y) for x, y in zip(planes(raw, len(speakers)), expected)]
+            assert all(s > 130 for s in scores), (rate, bandwidth, mode, scores)
+            # Compare to the same presentation with sync words throughout.
+            synced = tonal_stream(rate, embedded, bandwidth=bandwidth)
+            assert run(tool, synced, mode)[1] == raw
+            # AU 8 has no sync or new tones. Its output contains two tails.
+            assert run(tool, data, mode, preroll=8)[1] == raw[8 * size * len(speakers) * 4:]
+            print(f'{rate} Hz flags={bandwidth:#04x} {mode}: {len(raw) // 4} extended samples, '
+                  f'minimum direct SNR {min(scores):.2f} dB')
 
 
 def mono_split(rate):

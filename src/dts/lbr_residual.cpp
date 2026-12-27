@@ -284,15 +284,23 @@ BalanceCodes read_balance(Bits& bits, unsigned minimum) {
     return codes;
 }
 
+// Convert Table 9-23 codes using measured FFmpeg 9.1 impulse ratios.
+// The base-two exponent advances by 0.5 through rank 10, then by 1.
+// The last boost repeats the previous peak. The last cut mutes.
+float balance_gain(unsigned code) {
+    const bool cut = code & 1;
+    const auto rank = code / 2;
+    if (rank > (cut ? 17u : 16u)) throw "unsupported_dts_lbr_balance"sv;
+    if (rank == 17) return 0;
+    if (!rank) return 1;
+    const auto step = static_cast<float>(std::min(rank, cut ? 16u : 15u));
+    const auto octaves = step <= 10 ? step * 0.5f - 0.25f : step - 5.25f;
+    return std::exp2(cut ? -octaves : octaves);
+}
+
 Balance gains(const BalanceCodes& codes) {
     Balance result{};
-    for (unsigned i = 0; i < codes.size(); ++i) {
-        const auto code = codes[i];
-        if (code > 31) throw "unsupported_dts_lbr_balance"sv;
-        const auto shift = static_cast<int>(code / 2);
-        const auto exponent = shift ? (2 * shift - 1) * (code & 1 ? -1 : 1) : 0;
-        result[i] = std::exp2(static_cast<float>(exponent) * 0.25f);
-    }
+    std::ranges::transform(codes, result.begin(), balance_gain);
     return result;
 }
 

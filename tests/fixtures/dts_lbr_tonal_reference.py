@@ -74,12 +74,14 @@ def overlap(blocks, window):
     return pcm.reshape(len(pcm), -1)
 
 
-def synthesis_window(tables, n):
-    if n == 128:
-        return tables[3]  # Table 9-51
-    # For shorter clocks use the library's declared half-sample convention.
-    u = np.sin(np.pi * (np.arange(n) + 0.5) / (2 * n)) ** 2
+def polynomial_window(n, offset):
+    u = np.sin(np.pi * (np.arange(n) + offset) / (2 * n)) ** 2
     return np.sqrt(10 * u**3 - 15 * u**4 + 6 * u**5)
+
+
+def synthesis_window(tables, n):
+    # Table 9-51 supplies 128 weights. Other lengths use the OOA convention.
+    return tables[3] if n == 128 else polynomial_window(n, 0.5)
 
 
 # Diagnostic model for the levels exercised here (38..41).
@@ -115,12 +117,20 @@ def check_tones(tables, measured, n, embedded, actual, other):
 
     # Normative amplitude table, separate from the FFmpeg diagnostic.
     blocks = inverse(tables, n, events(embedded), count, 11, tables[0])
-    direct = scores(actual, overlap(blocks, synthesis_window(tables, n)))
+    window = synthesis_window(tables, n)
+    direct = scores(actual, overlap(blocks, window))
     assert np.all(direct > 130), (n, embedded, direct)
 
-    # Independent-process diagnosis. A logarithmic amplitude law and the
-    # mono measurement predict the multichannel output without fitting it.
+    # FFmpeg 9.1 samples its 128 coefficients with stride 128/n.
+    # A 1/12 offset on the original grid models that table within 3e-8.
+    # Change window and amplitude independently on the same decoded signals.
+    shifted = polynomial_window(n, n / 1536)
+    window_only = scores(other, overlap(blocks, shifted))
     blocks = inverse(tables, n, events(embedded), count, 11, EXPONENTIAL)
+    level_only = scores(other, overlap(blocks, window))
+    both = scores(other, overlap(blocks, shifted))
     external = scores(other, overlap(blocks, measured))
     print(f'  {count * 11 * 32 * n} tonal samples, minimum direct SNR {direct.min():.2f} dB, '
-          f'FFmpeg diagnostic {external.min():.2f} dB')
+          f'FFmpeg measured window {external.min():.2f} dB, '
+          f'offset only {window_only.min():.2f} dB, level only {level_only.min():.2f} dB, '
+          f'both {both.min():.2f} dB')

@@ -49,7 +49,9 @@ def layers(rate, channels, bands, avg='11', *, shared=False, ms=0, left=PULSES[0
         # Four extra bands carry actual zero symbols and neutral Grid3.
         zero = '1' * 8 + mask + SILENCE
         first += zero * 2
-        second = le(6, 3) + zero + le(7, 3) + zero
+        # Finish shared TS2 with packed zeros, independent of VLC lookahead.
+        last = '0' + le(121, 8) * 26 if shared else SILENCE
+        second = le(6, 3) + zero + le(7, 3) + '1' * 8 + mask + last
     if channels == 2 and split < bands and not shared:
         second += ''.join(envelope(scale) for _, _, scale in PULSES[1][split - 2:]) + upper + GRID2
         for b in range(split, bands):
@@ -72,19 +74,23 @@ def window(t, size):
     return sqrt(u ** 3 * (10 - 15 * u + 6 * u ** 2))
 
 
+def add_impulse(pcm, band, pos, amplitude, bands, lines):
+    # Direct short MDCT and long IMDCT sums, independent of DCT-IV folding.
+    # Each impulse contributes to two windows on the continuous timeline.
+    gain = amplitude * 2 ** -25 * 2 / sqrt(bands)
+    for step in (pos // 4, pos // 4 + 1):
+        t = pos - 4 * step + 4
+        mdct = [cos(pi / 4 * (t + 2.5) * (k + 0.5)) for k in range(4)]
+        for i in range(2 * lines):
+            phase = pi / lines * (i + lines / 2 + 0.5)
+            value = sum(x * cos(phase * (4 * band + k + 0.5)) for k, x in enumerate(mdct))
+            pcm[lines * step + i] += gain * window(t, 8) * window(i, 2 * lines) * value
+
+
 def reference(pulses, bands, repeats=2, lines=128):
-    # Direct short MDCT and long IMDCT sums, independent of the decoder's
-    # DCT-IV folding. Each impulse contributes to two overlapping windows.
     pcm = [0.] * (32 * lines)
     for b, (pos, sign, scale) in enumerate(pulses, 2):
-        gain = 0.645 * 2 ** (scale / 2 - 1.75) * 2 ** -25 * 2 / sqrt(bands)
-        for step in (pos // 4, pos // 4 + 1):
-            t = pos - 4 * step + 4
-            mdct = [cos(pi / 4 * (t + 2.5) * (k + 0.5)) for k in range(4)]
-            for i in range(2 * lines):
-                phase = pi / lines * (i + lines / 2 + 0.5)
-                value = sum(x * cos(phase * (4 * b + k + 0.5)) for k, x in enumerate(mdct))
-                pcm[lines * step + i] += sign * gain * window(t, 8) * window(i, 2 * lines) * value
+        add_impulse(pcm, b, pos, sign * 0.645 * 2 ** (scale / 2 - 1.75), bands, lines)
     return pcm * repeats
 
 
@@ -163,6 +169,10 @@ def spatial(tool, ffmpeg):
     probe = ((8, 1, 46), (116, -1, 44))
     swept = (((3 * a + 1) / 4, (3 * 2 ** 0.75 + 5 * 2 ** 1.25) / 8),
              (-(3 * b + 1) / 4, (3 * b + 5 * 2 ** -1.25) / 8))
+    # A VLC of 23 takes the channels to codes 32 (maximum) and 35 (mute).
+    extreme = le(9, 4) + le(12, 4) + '0011010011110' * 8
+    quiet = ((8, 1, 24), (116, -1, 24))
+    peak = 2 ** 9.75
     for rate in (44100, 48000):
         for bands in (4, 8):
             frames, expected = [], [[], []]
@@ -171,7 +181,9 @@ def spatial(tool, ffmpeg):
                     ('', ramp, probe, swept),
                     ('', fixed, PULSES[0], ((a, a), (b, b))),
                     ('', '0' * 8 + '01' * 8, probe, ((swept[0][0], 1), (swept[1][0], 1))),
-                    ('', '', probe, ((1, 1), (1, 1)))):
+                    ('', '', probe, ((1, 1), (1, 1))),
+                    ('', extreme, quiet, (((3 + peak) / 4, peak), (-0.75, 0))),
+                    ('', fixed, quiet, (((3 * peak + a) / 4, a), (-b / 4, b)))):
                 grid, high, first, second = layers(rate, 2, bands, avg, shared=True, ms=1, left=pulses)
                 if image:
                     grid += image + ('01' * 8 if bands == 8 else '')
@@ -197,6 +209,50 @@ def spatial(tool, ffmpeg):
     two_readings = '0' * 8 + '0001' * 4 + '1' * 4
     for suffix in ('10' + fixed, '11' + fixed[:-8], '11' + fixed + '1', two_readings, '0' * 40):
         run(tool, stream(48000, 2, 4, (grid + suffix, high, first, '')), reject=True)
+
+
+def balance_range(tool, ffmpeg):
+    # Isolate the transfer function in one shared band group. The right channel
+    # stays at unity. Both pulses arrive after the first 32-sample ramp.
+    grid, high, first, second = layers(48000, 2, 8, shared=True, left=((40, 1, 20), (79, -1, 20)))
+
+    def unit(code, init):
+        # Table 9-60. Encode the sum of a four-bit minimum and a VLC.
+        delta, symbol = ((0, '01'), (16, '0011010011100'), (23, '0011010011110'))[code // 16]
+        image = le(code - delta, 4) + le(0, 4) + symbol * 4 + '01' * 12
+        return wrap(pair_chunks((grid + image, high, first, second)), groups=2, flags=0x10,
+                    bitrate=64000, init=init, static=init == 2)
+
+    # Signed quarter-octaves from isolated FFmpeg 9.1 impulse ratios.
+    steps = (1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 23, 27, 31, 35, 39)
+    gains = [1., 1.] + [2 ** (sign * q / 4) for q in steps for sign in (1, -1)]
+    gains += [gains[30], 2 ** (-43 / 4), 0.]
+    codes = [*range(34), 35]
+    synced = b''.join(unit(code, 1 if i else 2) for i, code in enumerate(codes))
+    alternate = b''.join(unit(code, i % 2 if i else 2) for i, code in enumerate(codes))
+
+    def measure(pcm, minimum_db):
+        samples = array('f', pcm)
+        if sys.byteorder == 'big':
+            samples.byteswap()
+        assert len(samples) == 8192 * len(codes)
+        for i, (code, gain) in enumerate(zip(codes, gains)):
+            frame = samples[8192 * i:8192 * (i + 1)]
+            reference = [v * gain for v in frame[1::2]]
+            assert any(frame[1::2])
+            error = sum((x - y) ** 2 for x, y in zip(frame[::2], reference))
+            assert error <= 10 ** (-minimum_db / 10) * sum(y * y for y in reference), (code, gain, error)
+
+    pcm = run(tool, alternate)[1]
+    measure(pcm, 120)
+    assert pcm == run(tool, synced)[1]
+    for invalid in (34, 36, 37):
+        run(tool, unit(0, 2) + unit(invalid, 0), reject=True)
+    if ffmpeg:
+        raw = subprocess.check_output([ffmpeg, '-v', 'error', '-xerror', '-nostdin',
+                                       '-f', 'dts', '-i', '-', '-f', 'f32le', '-'], input=synced)
+        # The smallest nonzero FFmpeg coefficient gives a gain 0.30% above the model.
+        measure(raw, 50)
 
 
 def prediction_limit(tool):
@@ -241,5 +297,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     projections(args.ooa_streams, args.ffmpeg)
     spatial(args.ooa_streams, args.ffmpeg)
+    balance_range(args.ooa_streams, args.ffmpeg)
     boundaries(args.ooa_streams)
     prediction_limit(args.ooa_streams)
