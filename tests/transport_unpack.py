@@ -2,8 +2,10 @@
 """Offline IEC 61937 reception, physical AU boundaries and clocks."""
 import argparse
 from array import array
+from functools import reduce
 import json
 import os
+from operator import xor
 import select
 from pathlib import Path
 from struct import pack
@@ -21,7 +23,7 @@ from transport_uhd_receiver import reference
 from cli_tests import ROOM_44100
 from streams_cli import swap
 from truehd_containers import access_units, interleave_ac3
-from truehd_probe import SMPTE_TIMESTAMP, stereo
+from truehd_probe import SMPTE_TIMESTAMP, checked, major, restart, stereo, unit, word
 from truehd_fourth import THREE, fourth
 from truehd_render_clock import stream
 
@@ -61,6 +63,12 @@ def delay_input(data, delta):
     change = old ^ timing
     parity = (change ^ (change >> 4) ^ (change >> 8) ^ (change >> 12)) & 15
     return bytes([data[0] ^ (parity << 4), data[1]]) + pack('>H', timing) + data[4:]
+
+
+def extra_with_restart(gap, hidden):
+    # Check nibble, word count and XOR parity of FBA EXTRA_DATA.
+    body = bytes(gap - 2) + hidden
+    return checked(word(len(body) // 2)) + bytes([reduce(xor, body, 0xa9)]) + body[1:]
 
 
 def mat_crossings():
@@ -239,6 +247,131 @@ class FixedPeriods(unittest.TestCase):
                          (0, 17, 7 * 2560 - 20))
         self.assertEqual((following['segment_index'], following['first_au'], following['access_units']),
                          (0, 17, 24))
+
+    def test_mat_restart_after_bad_au(self):
+        # The major at AU 12 has just four bytes before the divider. AU 11
+        # claims to cover it. AU 22 claims to extend into the next period.
+        units = [delay_input(stereo(i * 160, 2), i * 160 - (i == 12)) for i in range(24)]
+        clean = self.capture('truehd', b''.join(units))
+        self.assertEqual(clean[30712:30716] + clean[30728:30732], swap(units[12][:8]))
+        for fault, first in (('crc', 1), ('divider', 12), ('tail', 23)):
+            with self.subTest(fault=fault):
+                wire = bytearray(clean)
+                if fault == 'crc':
+                    wire[28 + 30] ^= 1
+                else:
+                    start = 8 + (first - 1) * 2560
+                    if fault == 'tail':
+                        wire[28:30716] = bytes(30716 - 28)
+                        wire[30728:start] = bytes(start - 30728)
+                    wire[start:start + 2] = b'\xff\x0f'
+                self.receive('truehd', wire)
+                row, = self.receive('truehd', wire, b''.join(units[first:]), resync=True)
+                offset = first * 2560 - 16 * (first == 12)
+                self.assertEqual((row['acquisition_skip'], row['access_units'], row['first_au']),
+                                 (offset - 20, 24 - first, 0))
+
+    def test_mat_restart_respects_valid_au_extent(self):
+        # An independently valid FBA at payload byte 128 is actually part
+        # of the first AU's protected EXTRA_DATA. Its clock would match
+        # the second AU exactly if the receiver started inside that field.
+        hidden = delay_input(stereo(), 2)
+        extra = extra_with_restart(96 - len(stereo()), hidden)
+        outer = unit(major('', 0x14, 0, 1), [restart(0, 0, 2)], extra=extra)
+        second = delay_input(stereo(40), 40)
+        wire = bytearray(self.capture('truehd', outer + second))
+        # Move the containing AU to byte 32, off the 48 kHz FIFO grid.
+        wire[28:40 + len(outer)] = bytes(12) + swap(outer)
+        self.receive('truehd', wire)
+        row, = self.receive('truehd', wire, second, resync=True)
+        self.assertEqual(row['acquisition_skip'], 2560 - 20)
+        # Without the enclosing AU, both restarts are available.
+        wire[40:136] = bytes(96)
+        row, = self.receive('truehd', wire, hidden + second, resync=True)
+        self.assertEqual(row['acquisition_skip'], 128 - 20)
+
+    def test_mat_restart_after_minor_clock_conflict(self):
+        # A minor cannot rebase the FIFO clock. Even with a clock error
+        # its complete, checked contents are still part of the same AU.
+        for index, start, gap, delta in ((1, 2560, 64, 1), (24, 20, 108, 2)):
+            with self.subTest(index=index):
+                tick = 40 * index
+                prefix = b''.join(delay_input(stereo(t), t) for t in range(0, tick, 40))
+                hidden = delay_input(stereo(tick), tick + delta)
+                extra = extra_with_restart(gap - len(unit(b'', [bytes(8)])), hidden)
+                timing = int.from_bytes(prefix[2:4], 'big') + tick
+                minor = unit(b'', [bytes(8)], extra, input_timing=timing)
+                next_au = delay_input(stereo(tick + 40), tick + 40)
+                wire = bytearray(self.capture('truehd', prefix + minor + next_au))
+                at = (index // 24) * 61440 + 8 + start
+                wire[at:at + 4] = swap(delay_input(minor, 1)[:4])
+                self.receive('truehd', wire)
+                expected = prefix + next_au if index == 24 else next_au
+                rows = self.receive('truehd', wire, expected, resync=True)
+                self.assertEqual((rows[-1]['access_units'], rows[-1]['acquisition_skip']),
+                                 (1, (1 + index % 24) * 2560 - 20))
+
+    def test_mat_clock_conflict_in_split_major(self):
+        # Clock validation of AU 23 completes in the next period. Its
+        # first 32 bytes arrived before the trailer. The embedded AU at
+        # byte 128 of the new payload would also match AU 24's clock.
+        prefix = b''.join(delay_input(stereo(t), t) for t in range(0, 920, 40))
+        hidden = delay_input(stereo(920), 962)
+        extra = extra_with_restart(32 + 108 - len(stereo()), hidden)
+        timing = int.from_bytes(prefix[2:4], 'big') + 959
+        split = unit(major('', 0x14, 0, 1), [restart(0, 920, 2)], extra=extra, input_timing=timing)
+        last = delay_input(stereo(960), 1000)
+        wire = bytearray(self.capture('truehd', prefix + split + last))
+        self.receive('truehd', wire, prefix + split + last)
+        wire[61384:61388] = swap(delay_input(split, -1)[:4])
+        self.receive('truehd', wire)
+        _, row = self.receive('truehd', wire, prefix + last, resync=True)
+        self.assertEqual((row['acquisition_skip'], row['abandoned_bytes'], row['access_units']),
+                         (2560 - 20, 32, 1))
+
+    def test_mat_rebase_at_clock_change(self):
+        units = [delay_input(stereo(i * 40), i * 40) for i in range(24)]
+        wire = bytearray(self.capture('truehd', b''.join(units)))
+        # Change the FIFO clock from AU 8 onwards, with correct parity and
+        # uninterrupted restart times. AU 8 itself can initialize a new clock.
+        for i in range(8, len(units)):
+            units[i] = delay_input(units[i], 1)
+            start = 8 + 2560 * i
+            wire[start:start + 4] = swap(units[i][:4])
+        self.receive('truehd', wire)
+        row, = self.receive('truehd', wire, b''.join(units[8:]), resync=True)
+        self.assertEqual((row['acquisition_skip'], row['access_units']), (8 * 2560 - 20, 16))
+
+    def test_mat_restart_search_ends_at_trailer(self):
+        # No later major follows the damaged last unit in period 1.
+        # Period 2 must be searched from the start again.
+        units = [delay_input(stereo(t), t) for t in range(0, 72 * 40, 40)]
+        wire = bytearray(self.capture('truehd', b''.join(units)))
+        wire[61440 + 8 + 23 * 2560 + 30] ^= 1
+        _, resumed = self.receive('truehd', wire, b''.join(units[:24] + units[48:]), resync=True)
+        self.assertEqual((resumed['byte_offset'], resumed['discarded_bytes'], resumed['access_units']),
+                         (2 * 61440, 61440, 24))
+        self.assertEqual((resumed['segment_index'], resumed['first_carrier_frame']), (1, 0))
+
+    def test_mat_restart_after_broken_continuation(self):
+        # The previous period contributed 32 bytes of AU 23. A false
+        # restart in its suffix must not mask the real restart at AU 31.
+        units = mat_crossings()[:72]
+        wire = bytearray(self.capture('truehd', b''.join(units)))
+        at = 61440 + 8 + 64
+        wire[at:at + 8] = swap(units[0][:8])
+        pause = self.pulse(4, 37)
+        capture = wire[:61440] + pause + wire[61440:]
+        self.receive('truehd', capture)
+        first, joined, last = self.receive('truehd', capture, b''.join(units[:23] + units[31:]),
+            clock='71 192000 8 3841\n3912 192000 8 7680\n')
+        self.assertEqual((first['access_units'], joined['first_au'], joined['access_units']), (23, 23, 17))
+        self.assertEqual((joined['byte_offset'], joined['acquisition_skip'], joined['abandoned_bytes']),
+                         (61456, 7 * 2560 - 20, 32))
+        self.assertEqual((joined['capture_first_carrier_frame'], joined['pause_carrier_frames'],
+                          joined['first_gap_length'], joined['segment_index'], joined['first_carrier_frame']),
+                         (3912, 1, 37, 1, 0))
+        self.assertEqual((last['first_au'], last['access_units'], last['first_carrier_frame']), (40, 24, 3840))
 
     def test_mat_partial_only_period(self):
         # An AU starting 32 bytes before the second trailer is delivered

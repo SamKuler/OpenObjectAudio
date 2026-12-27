@@ -60,7 +60,7 @@ class MatInspection {
     std::uint16_t last_timing{};
     std::int64_t earliest{}, latest{}, period_base{}, unit_start{};
     bool acquiring{};
-    unsigned skipped{};
+    unsigned skipped{}, retry{};
 
     // Keep the set of possible FIFO ticks while the first major is
     // clamped to the prefix. Every subsequent input_timing delta advances
@@ -93,7 +93,7 @@ class MatInspection {
     }
 
     std::string_view consume(Bytes payload, unsigned first, unsigned end, std::vector<std::uint8_t>& audio,
-                             Inspection& out) {
+                             unsigned& completed) {
         using namespace detail::mat;
         for (auto i = first; i < end; i += 2) {
             if (unit.empty()) {
@@ -106,9 +106,13 @@ class MatInspection {
                 }
                 const unsigned header = word(payload, i);
                 if (!header) continue; // Stuffing between AUs.
+                // A later major may itself start a new clock. On failure
+                // try that AU cold, but always move past a failed first
+                // candidate, whose length cannot be trusted.
+                retry = acquiring && !completed ? i + 2 : i;
+                unit_start = period_base + i;
                 unit_bytes = (header & 0xfff) * 2;
                 if (!unit_bytes) return "invalid FBA length";
-                unit_start = period_base + i;
             }
             unit.push_back(payload[i + 1]);
             unit.push_back(payload[i]);
@@ -117,10 +121,16 @@ class MatInspection {
             const auto parsed = probe.push(unit);
             if (parsed.status == TruehdStatus::error) return parsed.error;
             const auto& map = probe.presentations();
-            if (!matches_clock(parsed, map.samples_per_unit)) return "MAT input timing mismatch";
+            if (!matches_clock(parsed, map.samples_per_unit)) {
+                // Only a complete major can initialize a new clock.
+                // Never search inside a structurally valid AU.
+                if (!parsed.unit.major || unit_start < period_base || (acquiring && !completed))
+                    retry = i + 2;
+                return "MAT input timing mismatch";
+            }
             audio.insert(audio.end(), unit.begin(), unit.end());
             unit.clear();
-            ++out.access_units;
+            ++completed;
         }
         return {};
     }
@@ -128,7 +138,8 @@ class MatInspection {
   public:
     unsigned pending_bytes() const noexcept { return static_cast<unsigned>(unit.size()); }
     unsigned acquisition_skip() const noexcept { return skipped; }
-    explicit MatInspection(bool search = false) : acquiring(search) {}
+    unsigned retry_offset() const noexcept { return retry; }
+    explicit MatInspection(bool search = false, unsigned start = 0) : acquiring(search), retry(start) {}
 
     std::string_view push(Bytes wire, std::vector<std::uint8_t>& audio, Inspection& out) {
         using namespace detail::mat;
@@ -141,12 +152,30 @@ class MatInspection {
         if (!matches(0, prefix) || !matches(first_end, divider) || !matches(second_end, suffix) ||
             std::ranges::any_of(payload.subspan(second_end + sizeof(suffix)), [](auto b) { return b != 0; }))
             return "invalid MAT markers or padding";
-        audio.clear();
         skipped = 0;
-        if (const auto error = consume(payload, sizeof(prefix), first_end, audio, out); !error.empty()) return error;
-        if (const auto error = consume(payload, middle, second_end, audio, out); !error.empty()) return error;
+        unsigned begin = retry ? retry : sizeof(prefix);
+        for (;;) {
+            audio.clear();
+            retry = 0;
+            unsigned completed{};
+            std::string_view error;
+            if (begin < first_end) error = consume(payload, begin, first_end, audio, completed);
+            if (error.empty())
+                error = consume(payload, std::max<unsigned>(begin, middle), second_end, audio, completed);
+            if (error.empty() && probe.presentations().sample_rate && (completed || !unit.empty())) {
+                out.access_units += completed;
+                acquiring = false;
+                retry = 0;
+                break;
+            }
+            if (!acquiring || !retry) return error.empty() ? "missing MAT access units" : error;
+            // Retry only during acquisition. The next major can be inside
+            // a rejected candidate, even on the far side of the divider.
+            begin = retry;
+            unit.clear();
+            probe.reset();
+        }
         const auto& map = probe.presentations();
-        if (!map.sample_rate || (audio.empty() && unit.empty())) return "missing MAT access units";
         out.source_rate_hz = map.sample_rate;
         out.accept(carrier_rate(map.sample_rate, map.samples_per_unit), carrier_channels, carrier_frames);
         period_base += period;

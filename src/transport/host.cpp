@@ -470,7 +470,11 @@ ooa_transport_status ooa_transport_receiver::read_period(ooa::iec::Bytes& input,
             // If the coded clock changed, retry this same period without
             // history. A cold failure must make forward progress.
             if (acquiring) advance(capture.stride);
+            // On the same MAT period, retain the boundary of verified
+            // FBA data across the decoder reset.
+            const auto retry = !acquiring && stream.mat ? stream.mat->retry_offset() : 0;
             clear_history();
+            if (retry) stream.mat.emplace(true, retry);
             continue;
         }
 
