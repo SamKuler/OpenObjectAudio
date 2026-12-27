@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <numbers>
 
 namespace ooa {
@@ -84,7 +85,12 @@ ExternalFiltersResult fit_external_filters(std::string name, std::uint32_t sampl
         points[j] = {std::cos(e) * std::cos(a), std::cos(e) * std::sin(a), std::sin(e)};
         harmonics[j] = detail::sh_sn3d(azimuth, measurements[j].elevation);
     }
-    const double near = std::cos(density_radius_degrees * std::numbers::pi / 180);
+    // Use an open 10-degree cap. Coordinate conversion, trigonometry and the
+    // dot product can round a boundary pair to either side. Count the rounding
+    // band as outside (about 1.2e-12 degrees at this radius), so contraction
+    // cannot give equally spaced measurements different integration weights.
+    constexpr double boundary = 16 * std::numeric_limits<double>::epsilon();
+    const double near = std::cos(density_radius_degrees * std::numbers::pi / 180) + boundary;
     std::vector<double> weights(count);
     double total = 0;
     for (std::size_t j = 0; j < count; ++j) {

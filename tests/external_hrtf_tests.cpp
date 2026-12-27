@@ -386,6 +386,34 @@ void configuration() {
     CHECK(create(config) == RenderError::invalid_sample_rate);
 }
 
+// Uniform equatorial measurements are exactly 10 degrees apart. Their
+// fourth azimuthal harmonic is orthogonal to every term of the order-3 fit.
+// Unequal neighbour counts leak that harmonic into the fitted ear responses.
+void fit_density_boundary() {
+    constexpr auto length = ExternalBinauralFilters::min_length;
+    std::array<float, length> omni{1.f};
+    std::array<std::array<float, length>, 36> ring{};
+    std::vector<HrtfMeasurement> measurements;
+    for (unsigned i = 0; i < ring.size(); ++i) {
+        const double az = i * 10.;
+        ring[i][0] = static_cast<float>(1. + .5 * std::cos(4 * az * std::numbers::pi / 180));
+        measurements.push_back({az, 0, ring[i], omni});
+    }
+    for (double el : {-60., -30., 30., 60.})
+        for (int az = 0; az < 360; az += 30)
+            measurements.push_back({double(az), el, omni, omni});
+    const auto result = fit_external_filters("ring", rate, length, measurements, {});
+    CHECK(result.filters);
+    const auto& bank = result.filters->bank();
+    double error = 0;
+    for (std::size_t i = 0; i < bank.left.size(); ++i) {
+        const auto expected = i == 0 ? 1. : 0.;
+        error = std::max({error, std::abs(bank.left[i] - expected), std::abs(bank.right[i] - expected)});
+    }
+    std::cout << "uniform 10 degree ring, max error: " << error << '\n';
+    CHECK(error < 1e-6);
+}
+
 // Fibonacci directions with given responses.
 struct Field {
     std::vector<std::vector<float>> left, right;
@@ -862,6 +890,7 @@ int main(int argc, char** argv) {
         engine_against_liboar();
         snapshots(copy_of_direct(), "oar-reverberant");
         fit();
+        fit_density_boundary();
         fit_clocks();
         std::vector<std::byte> file;
         if (argc > 1) file = read_file(argv[1]);
