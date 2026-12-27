@@ -194,7 +194,7 @@ private:
     // Audio tools of the second and later substreams. The presentation
     // DRC and the first substream stay in config_.
     std::vector<ToolConfig> lane_configs_;
-    std::vector<unsigned> widths_; // Objects per substream, fixed per stream.
+    std::vector<unsigned> widths_; // Coded signals per substream in the current segment.
     std::optional<unsigned> lfe_;  // Direct LFE transform plane before reordering.
     std::vector<OamdSlot> bound_slots_; // Coded identities for one continuous segment.
     OamdState oamd_;

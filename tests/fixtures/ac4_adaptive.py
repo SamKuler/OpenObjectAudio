@@ -186,6 +186,21 @@ def program(m, lfe, **options):
     return [packet(m, lfe, seq, **options) for seq in range(3)]
 
 
+def routed_packet(inputs, lfe, seq, columns, *, fixed=0, **options):
+    """One coarse dry target per row, held across dependent frames."""
+    rows = len(columns)
+    fields = [(0, 3), ((1 << rows)-1, rows)]
+    if seq:
+        fields += [(0, 2), (1, 1)]
+    else:
+        fields += [(1, 2), (0, 11)]  # Slot zero, one slot long.
+        for column in columns:
+            fields += [(31, 5), (1 << (inputs-1-column), inputs)]
+        fields += [(1, 1)] + [(15, 4)]*rows  # F0 = 30, gain = 1025/1024.
+    return packet(inputs, lfe, seq, upmix=rows, control=fields,
+                  umx=metadata(rows, lfe, seq, False, fixed=fixed), **options)
+
+
 def switching_wet_program(index, adaptive, *, explicit=False):
     # One mixed and one wet-only output share d0 and d2. The dense
     # version keeps all three filters enabled and codes every zero.

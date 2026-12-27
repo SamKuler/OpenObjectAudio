@@ -541,12 +541,15 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
                                                                 : audio.channel_mode.value_or(UINT32_MAX);
     if (rate_ && rate_ != frame.sample_rate)
         return {"unsupported AC-4 sample rate change"};
-    // Equal widths can hide an LFE that moved to another substream.
-    if (rate_ && (mode != mode_ || count != transforms_.size() || objects != objects_ || widths != widths_ ||
-                  lfe.spectrum != lfe_))
-        return {"unsupported AC-4 output layout change"};
     const auto sequence = frame.sequence_counter;
     const bool start = !rate_ || !sequence;
+    // Part 1 §§4.3.3.2.2, 6.2.19. A splice starts a new coding
+    // configuration. The signals delivered to the host keep their
+    // width and LFE convention, including all pending pre-splice PCM.
+    const auto channels = reconstructs(output) ? objects : count;
+    if (rate_ && (mode != mode_ || objects != objects_ || channels != channels_ ||
+                  (!start && (widths != widths_ || lfe.spectrum != lfe_))))
+        return {"unsupported AC-4 output layout change"};
     if (!start && sequence_ && sequence != sequence_ % 1020 + 1) return {"missing AC-4 transmission frame"};
     // Each substream is a separate element with its own transform tracks.
     std::vector<AsfSpectrum> spectra;
@@ -689,16 +692,22 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
         rate_ = frame.sample_rate;
         index_ = frame.frame_rate_index;
         mode_ = mode;
-        lfe_ = lfe.spectrum;
         objects_ = objects;
-        widths_ = widths;
-        channels_ = reconstructs(output) ? objects_ : count;
-        transforms_.reserve(count);
-        for (unsigned ch = 0; ch < count; ++ch) transforms_.emplace_back(n);
+        channels_ = channels;
         if (!qmf_output && index_ != 13) {
             resampler_.emplace(index_, count);
             lookahead_ = 1;
         }
+    }
+    if (start) {
+        // close_segment() needs every old transform to synthesize its
+        // right window. Resize only after the old QMF bank has drained.
+        // Full A-JOC uses one transform per downmix input.
+        if (count < transforms_.size()) transforms_.erase(transforms_.begin() + count, transforms_.end());
+        transforms_.reserve(count);
+        while (transforms_.size() < count) transforms_.emplace_back(n);
+        lfe_ = lfe.spectrum;
+        widths_ = std::move(widths);
     }
 
     // The right half of the previous block belongs to this output.
@@ -707,7 +716,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     // history follows the declared position, not the physical slot.
     std::vector<float> block(n * count), plane(count > 1 ? n : 0);
     for (unsigned ch = 0, lane = 0, local = 0; ch < count; ++ch, ++local) {
-        if (local == widths[lane]) {
+        if (local == widths_[lane]) {
             ++lane;
             local = 0;
         }

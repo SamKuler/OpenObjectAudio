@@ -1662,6 +1662,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     decoder.set_allow_wide_objects(bind_slots && (direct || reconstruct));
     decoder.set_allow_distributed_beds(distributed);
     unsigned downmix_count{}, max_decorrelators{};
+    unsigned min_downmix = std::numeric_limits<unsigned>::max(), max_downmix{};
     PcmExport sink{output, preroll};
     std::uint64_t drc_frames{}, dialogue_frames{}, emdf_payloads{};
     struct Pending {
@@ -1708,8 +1709,11 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
         }
         if (!result.error.empty()) fail(group_offset, result.error);
         if (decoder.assembling()) return;
-        if (core || adaptive_core || reconstruct)
+        if (core || adaptive_core || reconstruct) {
             downmix_count = info.groups[input.program().groups.front()].audio.front().ajoc_downmix_count;
+            min_downmix = std::min(min_downmix, downmix_count);
+            max_downmix = std::max(max_downmix, downmix_count);
+        }
         if (wet) max_decorrelators = std::max(max_decorrelators, result.decorrelators);
         pending.push_back({group_offset, std::move(result.slots), result.distribute_bed_channels});
         min_level = std::min(min_level, result.input.dialnorm_dbfs);
@@ -1775,6 +1779,8 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     }
     if (core || adaptive_core || reconstruct)
         summary << R"(,"ajoc_downmix_count":)" << downmix_count << R"(,"object_count":)" << decoder.object_count();
+    if (min_downmix < max_downmix)
+        summary << R"(,"min_ajoc_downmix_count":)" << min_downmix << R"(,"max_ajoc_downmix_count":)" << max_downmix;
     if (bind_slots) assignments.report(summary, distributed);
     if (wet) summary << R"(,"max_decorrelators":)" << max_decorrelators;
     if (adaptive_core) summary << R"(,"downmix_order":"qin")";

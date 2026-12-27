@@ -10,7 +10,7 @@ from ac4_ajoc_cli import AjocFile, frame, mp4, transform_length
 import ac4_ajoc_wet_cli as qmf
 from ac4_rate_cli import TICKS
 from fixtures.ac4_adaptive import (assigned_packet, bed_code, bed_list, bed_mask, isf_config, matrix,
-                                   packet, position, program, timing)
+                                   packet, position, program, routed_packet, timing)
 from fixtures.ac4_hfr import fragment
 
 
@@ -19,14 +19,14 @@ ISF_4 = isf_config(0)  # M1 M2 M3 U1.
 
 
 @lru_cache(None)
-def source(track, n):
+def source(track, n, count=3):
     # Hand-derived spectra in transmission order, before Part 2 pseudocode 14a.
     level = (32, 8, -4, 16, -2, 1, -.25, .125, 4, -2, 8, -1, .5, -.125, .0625, 2, -1)[track]
     line = 1 + (track-1) % 7 if track else 0
     dry = 1025/1024 if track else 1
-    bands = qmf.analyze(n, (line,), (level, level/2, level/4))
+    bands = qmf.analyze(n, (line,), (level / 2**i for i in range(count)))
     slots = [[dry*x for x in row] for row in bands]
-    return slots, qmf.synthesize(slots, n, 3)
+    return slots, qmf.synthesize(slots, n, count)
 
 
 def reference(m, lfe, index, wet):
@@ -54,6 +54,41 @@ def reference(m, lfe, index, wet):
 
 class AdaptiveCli(AjocFile):
     kind = 'ac4-ajoc-adaptive'
+
+    def test_spliced_input_width_and_qmf_drain(self):
+        # TS 103 190-2 table 47. The first two sources each close after
+        # one frame, before normal QMF delivery. Counter 0 inherits the
+        # phase, while QMF uses a fresh bank and the new Qin order.
+        index = 11
+        packets = []
+        samples = [[] for _ in range(6)]
+        for inputs, phases, tracks in ((4, (0,), (3, 4, 1, 2, 3)),
+                                       (1, (1,), (1, 1, 1, 1, 1)),
+                                       (3, (2, 1, 2), (1, 2, 3, 1, 2))):
+            columns = tuple(i % inputs for i in range(5))
+            packets += [routed_packet(inputs, True, i, columns, index=index) for i in range(len(phases))]
+            for plane, track in zip(samples, (0, *tracks)):
+                _, pcm = source(track, transform_length(index), len(phases))
+                plane.extend(qmf.resample(array('f', pcm), index, phases))
+        report, raw = self.run_file(b''.join(packets))
+        self.assertEqual((report['min_ajoc_downmix_count'], report['max_ajoc_downmix_count'],
+                          report['ajoc_downmix_count'], report['channels'], report['frames']), (2, 5, 4, 6, 2002))
+        for plane in samples:
+            self.assertEqual(len(plane), 2002)
+        actual = struct.unpack('<12012f', raw)
+        for ch, plane in enumerate(samples):
+            self.assertLess(max(abs(x-y) for x, y in zip(plane, actual[ch::6])), 2e-8)
+        trimmed, audio = self.run_file(b''.join(packets), '--preroll', '2')
+        self.assertEqual(audio, raw[800*6*4:])
+        self.assertEqual((trimmed['min_ajoc_downmix_count'], trimmed['max_ajoc_downmix_count']), (2, 5))
+        self.run_file(b''.join(packets), kind='ac4-ajoc-adaptive-core-qin', reject=True)
+        # The same DSI v1 is valid for the first source only.
+        for start in (None, 2**35):
+            def movie(units):
+                return mp4(units, mode=4, objects=5, adaptive_inputs=4, index=index, start=start, edits=[])
+
+            self.assertEqual(self.run_file(movie(packets[:1]), '--coded-stream', '1')[1], raw[:400*6*4])
+            self.run_file(movie(packets), '--coded-stream', '1', reject=True)
 
     def test_bed_distribution_by_output(self):
         from fixtures.ac4_adaptive import assigned_full
@@ -261,6 +296,71 @@ class AdaptiveCli(AjocFile):
 
 
 class AdaptiveHost(unittest.TestCase):
+    def test_spliced_input_width_keeps_the_pending_assignment(self):
+        # Full has five outputs plus LFE for all three downmix widths.
+        # The 2nd segment has an L/R bed, the final one a four-row ISF.
+        segments = []
+        for inputs, assignment, fixed in ((1, [(1, 1)], 0), (4, bed_code(0), 2), (2, ISF_4, 4)):
+            columns = tuple(row % inputs for row in range(5))
+            units = [routed_packet(inputs, True, i, columns, assignment=assignment, fixed=fixed, index=4)
+                     for i in (0, 1)]
+            segments.append([p for i, unit in enumerate(units)
+                             for p in fragment(unit, 12, 4, i*4, umx_assignment_bits=sum(w for _, w in assignment))])
+        with library.ac4_reader(ajoc='adaptive', bind_slots=True, hfr=True) as reader:
+            stream = [p for segment in segments for p in segment]
+            blocks = list(reader.decode(stream))
+            self.assertEqual(len(blocks), 6)
+            offset = 0
+            for i, segment in enumerate(segments):
+                reader.reset()
+                alone = list(reader.decode(segment))
+                for j, reference in enumerate(alone):
+                    block = blocks[2*i+j]
+                    self.assertEqual((block.start_sample, block.access_unit, block.source_byte_offset),
+                                     (1600*(2*i+j), 4*(2*i+j), offset))
+                    self.assertEqual((block.slots, block.object_updates, block.pcm),
+                                     (reference.slots, reference.object_updates, reference.pcm))
+                    self.assertEqual(block.slots[1].kind, (4, 2, 3)[i])
+                    offset += sum(map(len, segment[4*j:4*j+4]))
+
+    def test_input_width_requires_a_splice(self):
+        # Neither an ordinary I-frame nor the 1020 -> 1 wrap resets the
+        # old bank. A dependent zero cannot begin an independent segment.
+        for previous, seq, counter, status in ((0, 0, 1, 'unsupported'), (1020, 0, 1, 'unsupported'),
+                                               (12, 1, 0, 'corrupt')):
+            a = routed_packet(1, False, 0, (0, 0, 0), counter=previous)
+            b = routed_packet(2, False, seq, (0, 1, 0), counter=counter)
+            with self.subTest(previous=previous), library.ac4_reader(ajoc='adaptive') as reader:
+                self.assertEqual(reader.push(a), (len(a), None))
+                with self.assertRaises(ooa.Error) as failure:
+                    reader.push(b)
+                self.assertEqual((failure.exception.status_name, failure.exception.diagnostic['byte']),
+                                 (status, len(a)))
+
+    def test_wrap_keeps_the_qmf_history(self):
+        # Repeated independent spectra at phase 0, then phase 1. The
+        # wrapped pair must retain exactly the normal QMF/IMDCT history.
+        with library.ac4_reader(ajoc='adaptive') as reader:
+            def decode(counters):
+                reader.reset()
+                units = [routed_packet(2, False, 0, (1, 0), counter=c, index=11) for c in counters]
+                return [b.pcm for b in reader.decode(units)]
+
+            wrapped = decode((1020, 1))
+            self.assertEqual(wrapped, decode((5, 6)))
+            self.assertNotEqual(wrapped, decode((5, 0)))
+
+    def test_spliced_input_width_preserves_the_lfe_contract(self):
+        # Both sources have three outputs. One replaces a full-band
+        # output with an LFE, which would change the host channel mode.
+        a = routed_packet(1, False, 0, (0, 0, 0))
+        b = routed_packet(2, True, 0, (0, 1))
+        with library.ac4_reader(ajoc='adaptive') as reader:
+            reader.push(a)
+            with self.assertRaises(ooa.Error) as failure:
+                reader.push(b)
+            self.assertEqual(failure.exception.status_name, 'unsupported')
+
     def test_downmix_bed_info(self):
         # §6.2.3.4. The extension sits between Core OAMD and the matrix.
         # Cover both ajoc_bed_info forms and take a second length digit.

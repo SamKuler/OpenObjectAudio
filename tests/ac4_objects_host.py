@@ -335,6 +335,49 @@ class DirectObjectsHost(unittest.TestCase):
         for a, b in zip(reference, split):
             self.assertEqual((a.slots, a.pcm, a.object_updates), (b.slots, b.pcm, b.object_updates))
 
+    def test_regroup_direct_objects_and_move_the_lfe_at_a_splice(self):
+        from fixtures.ac4_direct import DYNAMIC_LFE, ISF_CONTINUE, assigned, bed_code, isf_config
+        # The same five spectral probes and one LFE use two, one and
+        # three separate elements. LFE moves from the last to the first
+        # element. The middle bed uses table order for its six gains.
+        groups = (((2, 3), (bed_code(0), DYNAMIC_LFE), None),
+                  ((5,), (bed_code(2),), 0),
+                  ((1, 3, 1), (DYNAMIC_LFE, isf_config(0), ISF_CONTINUE), None))
+        for index, fraction in ((11, 1), (11, 4)):
+            def unit(i, counts, roles, low):
+                data = assigned(i, counts, roles, bed_lfe_lane=low, index=index, fraction=fraction)
+                return data if fraction == 1 else b''.join(data)
+
+            units = [unit(i, *group) for group in groups for i in range(2)]
+            reference = [unit(i, (5,), (DYNAMIC_LFE,), None) for i in range(2)]*3
+            for qmf in ((False, True) if library.capabilities()['ac4_direct_qmf'] else (False,)):
+                with self.subTest(fraction=fraction, qmf=qmf), library.ac4_reader(
+                        direct_objects=True, bind_oamd=True, bind_slots=True, direct_lfe=True,
+                        hfr=True, direct_qmf=qmf) as reader:
+                    blocks = list(reader.decode(units))
+                    reader.reset()
+                    stable = list(reader.decode(reference))
+                    self.assertEqual((len(blocks), len(stable)), (6, 6))
+                    for block, plain in zip(blocks, stable):
+                        self.assertEqual((block.pcm, block.start_sample), (plain.pcm, plain.start_sample))
+                        self.assertEqual(block.slots[0].bed_role, 3)
+                        self.assertEqual([u.signal_index for u in block.object_updates], list(range(6)))
+                    self.assertEqual([s.kind for s in blocks[1].slots], [2, 2, 2, 4, 4, 4])
+                    self.assertEqual([s.bed_role for s in blocks[2].slots], [3, 0, 1, 2, 4, 5])
+                    for u, db in zip(blocks[3].object_updates, (-4, -1, -2, -3, -5, -6)):
+                        self.assertAlmostEqual(u.gain, 10**(db/20), delta=1e-15)
+                    self.assertEqual([s.kind for s in blocks[4].slots], [2, 4, 3, 3, 3, 3])
+
+    def test_regroup_requires_the_splice_marker(self):
+        from fixtures.ac4_direct import DYNAMIC, assigned
+        first = assigned(1020, (1, 2), (DYNAMIC, DYNAMIC), independent=True)
+        changed = assigned(1, (3,), (DYNAMIC,), independent=True)
+        with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
+            reader.push(first)
+            with self.assertRaises(ooa.Error) as failure:
+                reader.push(changed)
+            self.assertEqual(failure.exception.status_name, 'unsupported')
+
     def test_exclusive_opt_in(self):
         with self.assertRaises(TypeError):
             library.ac4_reader(direct_objects=1)
