@@ -931,6 +931,10 @@ option(OOA_BUILD_MPEGH_FD "Build MPEG-H FD" OFF)
         (recipe / "CMakeLists.txt").write_text("""
 cmake_minimum_required(VERSION 3.20)
 project(reader NONE)
+# Match the reader recipe so CMake converts native Windows separators
+# before writing paths into cmake_install.cmake.
+set(OOA_MYSOFA_ARCHIVE "" CACHE FILEPATH "Source archive")
+set(OOA_ZLIB_PREFIX "" CACHE PATH "Installed zlib")
 install(FILES "${OOA_MYSOFA_ARCHIVE}" DESTINATION . RENAME reader)
 install(FILES "${OOA_ZLIB_PREFIX}/lib.a" DESTINATION .)
 """)
