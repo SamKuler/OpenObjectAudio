@@ -269,7 +269,8 @@ void check_serial() {
     receive_options.timestamp_bits = 16;
     auto sparse = ooa::AdmSerialReceiver::create_with_clock_points(receive_options, observations);
     sparse->set_frame_clock_tolerance(0);
-    const auto minute = serial_frame(4, "00:01:01.00000", "full", afe.c_str());
+    const auto minute_afe = replaced(afe, "rtime=\"00:00:00.00000S48000\"", "rtime=\"00:01:00.00000S48000\"");
+    const auto minute = serial_frame(4, "00:01:01.00000", "full", minute_afe.c_str());
     check(sparse->receive({1, 90'000, 0, true, true, xml}).empty() &&
           sparse->receive({3, 5'489'730, 1, true, true, minute}).empty(), "premature S-ADM recovery");
     const auto recovered = sparse->finish();
@@ -277,13 +278,16 @@ void check_serial() {
           recovered[2].document == minute && recovered[2].timestamp == 5'489'730 &&
           recovered[2].pcm_start == 2'880'007 && recovered[2].pcm_skip == 2'879'998,
           "incorrect S-ADM recovery across media timestamp wraps");
-    // Starting from the minute marker must pick the same cycle without the opening document.
-    auto joined = ooa::AdmSerialReceiver::create_with_clock_points(receive_options, observations);
+    // Join at the minute marker using only the recorded 16-bit readings.
+    const ooa::AdmSerialClockReading readings[]{{50'242, 2'880'007}, {11'024, 5'760'007}};
+    auto joined = ooa::AdmSerialReceiver::create_with_clock_readings(
+        receive_options, {90'000, 90'000, 7}, readings, 270);
     joined->set_frame_clock_anchor(48'000, 7, 0);
-    check(joined->receive({3, 5'489'730, 0, true, true, minute}).empty(), "premature S-ADM entry");
+    check(joined->receive({3, 50'242, 0, true, true, minute}).empty(), "premature S-ADM entry");
     const auto entry = joined->finish();
     check(entry.size() == 1 && entry[0].document == minute && entry[0].timestamp == recovered[2].timestamp &&
-          entry[0].pcm_start == recovered[2].pcm_start && !entry[0].pcm_skip, "incorrect initial S-ADM cycle");
+          entry[0].pcm_start == recovered[2].pcm_start && entry[0].pcm_count == 2 && !entry[0].pcm_skip,
+          "incorrect initial S-ADM cycle");
     const auto part = serial->push(parts[0].document);
     check(part.status == ooa::AdmSerialStatus::partial && serial->remaining() == 0 && part.header.chunk == 1u,
           "incorrect divided S-ADM chunk");
@@ -294,6 +298,16 @@ void check_serial() {
     check(next && next->data().info.start_sample == 2 && serial->metadata()->elements.size() == 1 &&
           next->plane(serial->metadata()->elements[0].signal)->samples == std::vector<float>{0.25f, -0.25f},
           "incorrect divided S-ADM PCM");
+
+    serial->reset();
+    const auto restart = serial->push(entry[0].document);
+    check(restart.status == ooa::AdmSerialStatus::resynchronised && restart.epoch == 5 &&
+          restart.header.start_sample == 2'880'000, "incorrect programme time after rejoining");
+    // A window of the recording from sample 2,880,006. Track 2 has an impulse at the cue.
+    const float window[]{0.0f, 0.0f, 0.25f, -1.0f, 0.5f, 0.0f};
+    const auto resumed = serial->read(window + 2 * (entry[0].pcm_start - 2'880'006), entry[0].pcm_count);
+    const auto* pulse = resumed ? resumed->plane(serial->metadata()->elements.at(0).signal) : nullptr;
+    check(pulse && pulse->samples == std::vector<float>{-1.0f, 0.0f}, "incorrect PCM after clock calibration");
 
     // Queue both intervals. The divided frame can arrive before the first
     // output, but cannot seal the stream until its last chunk is present.

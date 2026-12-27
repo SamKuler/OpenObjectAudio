@@ -48,6 +48,10 @@ bool tick_in_range(const Wide& tick) {
     return tick >= std::numeric_limits<std::int64_t>::min() && tick <= std::numeric_limits<std::int64_t>::max();
 }
 
+void check_tolerance(std::uint64_t ticks, std::uint32_t bits) {
+    if (ticks > mask(bits) / 2) misuse("S-ADM clock tolerance must be under half a timestamp cycle");
+}
+
 // Round to nearest, with ties going later on either side of the anchor.
 // Integer division truncates toward zero, so implement floor for negatives.
 Wide rescale_delta(const Wide& delta, const Wide& from, const Wide& to) {
@@ -60,6 +64,15 @@ struct ClockSpan {
     AdmSerialClockPoint origin;
     std::uint64_t ticks, samples;
 };
+
+ClockSpan measured_span(AdmSerialClockPoint first, AdmSerialClockPoint last) {
+    const auto delta = [](std::int64_t a, std::int64_t b) {
+        if (a >= b) misuse("S-ADM media and PCM clocks must both advance between readings");
+        // A positive difference of two int64_t readings can span all 64 bits.
+        return static_cast<std::uint64_t>(b) - static_cast<std::uint64_t>(a);
+    };
+    return {first, delta(first.timestamp, last.timestamp), delta(first.pcm_sample, last.pcm_sample)};
+}
 
 // Whole samples at rate, if the time is on the sample grid and in range.
 std::optional<std::int64_t> samples(const ExactSeconds& seconds, std::uint32_t rate) {
@@ -440,25 +453,42 @@ std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_span(
 std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_points(
     AdmSerialReceiverOptions options, std::span<const AdmSerialClockPoint> points) {
     if (points.size() < 2) misuse("S-ADM media clock needs at least two readings");
-    const auto delta = [](std::int64_t first, std::int64_t last) {
-        if (first >= last) misuse("S-ADM media and PCM clocks must both advance between readings");
-        // A positive difference of two int64_t readings can span all 64 bits.
-        return static_cast<std::uint64_t>(last) - static_cast<std::uint64_t>(first);
-    };
     auto receiver = create(std::move(options));
     auto& spans = receiver->impl_->calibration;
     spans.reserve(points.size() - 1);
-    for (std::size_t i = 1; i < points.size(); ++i) {
-        const auto& a = points[i - 1];
-        const auto& b = points[i];
-        spans.push_back({a, delta(a.timestamp, b.timestamp), delta(a.pcm_sample, b.pcm_sample)});
+    for (std::size_t i = 1; i < points.size(); ++i)
+        spans.push_back(measured_span(points[i - 1], points[i]));
+    return receiver;
+}
+
+std::unique_ptr<AdmSerialReceiver> AdmSerialReceiver::create_with_clock_readings(
+    AdmSerialReceiverOptions options, AdmSerialMediaClock first,
+    std::span<const AdmSerialClockReading> readings, std::uint64_t max_tick_error) {
+    if (!first.ticks_per_second) misuse("S-ADM media clock requires a positive tick rate");
+    if (readings.empty()) misuse("S-ADM media clock needs at least two readings");
+    auto receiver = create(std::move(options));
+    auto& s = *receiver->impl_;
+    check_tolerance(max_tick_error, s.options.timestamp_bits);
+    s.calibration.reserve(readings.size());
+    AdmSerialClockPoint previous{first.timestamp, first.pcm_sample};
+    for (const auto& reading : readings) {
+        // Use the nominal rate only to select a cycle. Start each prediction
+        // at the last measurement so drift does not accumulate across spans.
+        const Wide predicted = previous.timestamp + rescale_delta(
+            Wide{reading.pcm_sample} - previous.pcm_sample, s.options.sample_rate, first.ticks_per_second);
+        const auto tick = nearest_tick(reading.timestamp, predicted, s.options.timestamp_bits);
+        if (!tick || abs(*tick - predicted) > max_tick_error)
+            misuse("S-ADM wire reading has no timestamp within the calibration tolerance");
+        if (!tick_in_range(*tick)) misuse("unwrapped S-ADM clock reading exceeds the media timeline");
+        const AdmSerialClockPoint current{tick->convert_to<std::int64_t>(), reading.pcm_sample};
+        s.calibration.push_back(measured_span(previous, current));
+        previous = current;
     }
     return receiver;
 }
 
 void AdmSerialReceiver::set_frame_clock_tolerance(std::optional<std::uint64_t> max_tick_error) {
-    if (max_tick_error && *max_tick_error > mask(impl_->options.timestamp_bits) / 2)
-        misuse("S-ADM frame clock tolerance must be under half a timestamp cycle");
+    if (max_tick_error) check_tolerance(*max_tick_error, impl_->options.timestamp_bits);
     impl_->frame_clock_tolerance = max_tick_error;
     if (!max_tick_error) impl_->next_frame_offset.reset();
 }

@@ -233,6 +233,12 @@ struct AdmSerialClockPoint {
     std::int64_t pcm_sample{};
 };
 
+// A simultaneous wire and PCM reading, independent of fragment arrival.
+struct AdmSerialClockReading {
+    std::uint64_t timestamp{}; // Modulo 2^timestamp_bits, as in AdmSerialFragment.
+    std::int64_t pcm_sample{};
+};
+
 enum class AdmSerialDeliveryKind {
     document,  // Push to AdmSerialReader, then read pcm_count samples from pcm_start.
     lost,      // Sequence numbers given up.
@@ -315,6 +321,15 @@ public:
     // receiver copies the calibration. Wraps and ties follow create_with_clock_span.
     [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock_points(
         AdmSerialReceiverOptions options, std::span<const AdmSerialClockPoint> points);
+    // Supply the unwrapped first point and one or more subsequent wire
+    // readings. Predict each interval from the nominal ticks_per_second,
+    // rounding half ticks later. The measured interval must be within
+    // max_tick_error ticks of that prediction, strictly under half a cycle.
+    // The resulting points follow create_with_clock_points. Split captures
+    // at clock resets; a whole-cycle error is invisible on the wire.
+    [[nodiscard]] static OOA_CPP_PUBLIC std::unique_ptr<AdmSerialReceiver> create_with_clock_readings(
+        AdmSerialReceiverOptions options, AdmSerialMediaClock first,
+        std::span<const AdmSerialClockReading> readings, std::uint64_t max_tick_error);
     OOA_CPP_PUBLIC ~AdmSerialReceiver() noexcept;
     AdmSerialReceiver(const AdmSerialReceiver&) = delete;
     AdmSerialReceiver& operator=(const AdmSerialReceiver&) = delete;
