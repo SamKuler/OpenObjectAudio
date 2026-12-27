@@ -12,7 +12,7 @@ cmake -S examples -B /tmp/ooa-examples \
 cmake --build /tmp/ooa-examples
 ```
 
-SDK 安装时把本目录的工程与源码一并装到 `share/OpenObjectAudio/examples`，可以直接以它为源码目录构建；也可复制本目录，给 `CMAKE_PREFIX_PATH` 指定 SDK 安装前缀即可。Windows 上（CMake 3.21 及以上）构建后把 `ooa.dll` 复制到程序旁。原生 AC-3 和 E-AC-3 解码需要 KISS FFT，完整 JOC 场景还需要 ETSI 表，合成场景渲染需要 libear。MOV、MP4 与 Matroska 的选轨和解封装见[原生文件读取](../docs/SDK_BUILD.md#原生文件读取)。缺失后端时示例报告 `OOA_UNSUPPORTED` 并以非零状态退出。
+SDK 安装时把本目录的工程与源码一并装到 `share/OpenObjectAudio/examples`，可以直接以它为源码目录构建；也可复制本目录和上一级的 `VERSION` 文件并保留相对位置，给 `CMAKE_PREFIX_PATH` 指定 SDK 安装前缀即可。Windows 上（CMake 3.21 及以上）构建后把 `ooa.dll` 复制到程序旁。原生 AC-3 和 E-AC-3 解码需要 KISS FFT，完整 JOC 场景还需要 ETSI 表，合成场景渲染需要 libear。MOV、MP4 与 Matroska 的选轨和解封装见[原生文件读取](../docs/SDK_BUILD.md#原生文件读取)。缺失后端时示例报告 `OOA_UNSUPPORTED` 并以非零状态退出。
 
 ## 能力查询
 
@@ -59,7 +59,7 @@ ABI 1.43 起，`ooa_c_dts input.dts mix 0` 按第一个节目的[多资产混音
 [无声播放示例](dts_playout.cpp)使用 Full SDK 的 C 接口。配置示例工程时加 `-DOOA_BUILD_PLAYOUT_EXAMPLE=ON`，启用 C++20 和线程库。
 
 ```sh
-ooa_dts_psr_playout input.dtsuhd 7.1.4 2880000 64 2 --paced
+/tmp/ooa-examples/ooa_dts_psr_playout input.dtsuhd 7.1.4 2880000 64 2 --paced
 ```
 
 参数依次为 48 kHz DTS-UHD XLL 对象裸流、输出布局、预期总帧数、回调周期帧数与预存周期数。示例中音频长 60 秒。省略 `--paced` 时按最快速度读取。`--compare reference.f32` 可逐位核对交错 float32 参考数据，字节序与宿主一致。

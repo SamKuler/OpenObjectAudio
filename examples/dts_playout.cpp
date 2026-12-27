@@ -171,9 +171,13 @@ void measure(const char* path, Target target, unsigned frames, unsigned period, 
                 if (pcm.size() > samples - written) throw std::runtime_error("Unexpected extra frames");
                 written += pcm.size();
                 queue.publish(pcm, written == samples);
-                while (written != samples && queue.above_limit()) {
-                    if (paced) std::this_thread::sleep_for(std::chrono::microseconds(50));
-                    else std::this_thread::yield();
+                if (written == samples) return;
+                while (const auto wait = queue.periods_until_refill()) {
+                    // The first period can be consumed immediately. Recheck
+                    // halfway through longer waits in case the sink catches up.
+                    if (!paced) std::this_thread::yield();
+                    else if (wait > 1) std::this_thread::sleep_for(offset(wait / 2, period, rate));
+                    else std::this_thread::sleep_for(std::chrono::microseconds(50));
                 }
             });
             if (written != samples) throw std::runtime_error("Stream ended before the expected frame count");

@@ -24,8 +24,9 @@ public:
 
     // Producer only. Wait for room before decoding the next AU, counting
     // any partial period still being assembled against the prefetch limit.
-    bool above_limit() const noexcept {
-        return (written + width - 1) / width - consumed.load(std::memory_order_acquire) > limit;
+    std::size_t periods_until_refill() const noexcept {
+        const auto queued = (written + width - 1) / width - consumed.load(std::memory_order_acquire);
+        return queued > limit ? queued - limit : 0;
     }
 
     void publish(std::span<const float> input, bool final) {

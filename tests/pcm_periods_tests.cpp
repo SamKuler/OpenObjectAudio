@@ -22,14 +22,15 @@ int main() {
     };
 
     queue.publish(source.first(16), false);
-    if (queue.available() != 2 || !read(6) || !queue.above_limit()) return 1;
+    if (queue.available() != 2 || queue.periods_until_refill() != 2) return 1;
+    if (!read(6) || queue.periods_until_refill() != 1) return 1;
     const auto first = time;
-    if (!read(6) || time != first || queue.above_limit()) return 2;
+    if (!read(6) || time != first || queue.periods_until_refill() != 0) return 2;
     // Two frames from the first block must survive a missed callback.
     if (queue.pull(output, time) || output != std::array<float, 6>{}) return 3;
 
     queue.publish(source.subspan(16, 16), false); // Wrap and finish the partial period.
-    if (!read(6) || !read(6) || !read(6) || queue.above_limit()) return 4;
+    if (!read(6) || !read(6) || !read(6) || queue.periods_until_refill() != 0) return 4;
     queue.publish(source.last(2), true);
     if (!read(4) || pos != input.size() || queue.available()) return 5;
 }
