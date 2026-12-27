@@ -87,6 +87,21 @@ class TimedCapture(unittest.TestCase):
                    stamped(SYNC, 4 * N, 1, missing=N, skipped=len(B)), stamped(PRED, 5 * N, 1),
                    stamped(SYNC, 6 * N, 1), stamped(SYNC, 8 * N, 2, missing=N), stamped(PRED, 9 * N, 2))
 
+    def test_gap_terminates_flagged_payload(self):
+        # A flagged eight-lane payload contains a two-lane sync. It cannot
+        # establish a conflicting clock. Capture resumes after a gap in Pd.
+        short = track(self.root / 'objects-192000.dtsuhd').samples[0]
+        first = reference([short], 4096, 8, 2, False)[0]
+        bad = struct.pack('<4H', 0xf872, 0x4e1f, 0x0d91, 49153).ljust(128, b'\0') + A
+        before = [(0, first + bad[:16]), (2049, bad[16:])]
+        after = reference([SYNC, PRED], 8192, 8, 4, True)[0]
+        self.check(before, stamped(short, 0, lanes=8, bursts=8, frames=2048),
+                   tail=dict(type='trailing_discard', discarded_bytes=len(bad), missing_carrier_frames=0))
+        self.check(before + [(6144, after)], stamped(short, 0, lanes=8, bursts=8, frames=2048),
+                   stamped(SYNC, 6144, 1, lanes=8, bursts=8, factor=4, mapping='fefe',
+                           skipped=len(bad), missing=4096 - len(bad) // 16),
+                   stamped(PRED, 6144 + N, 1, lanes=8, bursts=8, factor=4, mapping='fefe'))
+
     def test_two_gaps_in_partial_aus(self):
         # Lose 3 frames of a prediction and 11 of a sync. No usable AU
         # separates those gaps. The next whole prediction also gets dropped.

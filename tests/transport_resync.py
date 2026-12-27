@@ -139,6 +139,51 @@ class Resync(unittest.TestCase):
         self.check(prefix + wire + tail, unit(sync, 'fefe', 0, len(prefix)), unit(predicted, 'fefe'),
                    tail=dict(type='trailing_discard', discarded_bytes=len(tail)))
 
+    def test_error_flag_excludes_the_payload(self):
+        # A complete short sequence fits inside either half of this long
+        # frame. An explicit IEC error flag invalidates all of its Pd bytes.
+        long = track(self.root / 'objects-192000-long.dtsuhd').samples[0]
+        sync, predicted = pair()
+        inner = reference([sync], 2048, 8, 4, True)[0]
+        for fefe in (False, True):
+            outer = reference([long], 32768, 2, 2, fefe)[0]
+            mapping = 'fefe' if fefe else 'raw'
+            orphan, recovered = (reference([au], 4096, 4, 2, fefe)[0] for au in (predicted, sync))
+            for at in (0, 32768):
+                with self.subTest(fefe=fefe, at=at):
+                    damaged = bytearray(outer)
+                    damaged[at + 4] |= 0x80
+                    damaged[at + 128:at + 128 + len(inner)] = inner
+                    self.receive(outer + damaged, strict=True, reject=True)
+                    lost = damaged + orphan
+                    self.check(outer + lost + recovered + orphan, unit(long, mapping, frames=16384, bursts=2),
+                               unit(sync, mapping, 1, len(lost)), unit(predicted, mapping, 1))
+
+    def test_error_flag_word_boundary(self):
+        # At odd Pd the last byte occupies the high byte of the LE word.
+        # Rescan immediately after that word, even before a full period.
+        sync = pair()[0]
+        audio = uneven(sync, False)
+        damaged = pack('<4H', 0xf872, 0x4e1f, 0x0d91, 17) + bytes(17)
+        self.check(damaged + audio + audio, unit(sync, 'raw', skipped=len(damaged + audio)))
+        self.check(damaged + b'x' + audio, unit(sync, 'raw', skipped=len(damaged) + 1))
+        # An out-of-period Pd cannot establish an exclusion range.
+        bad_length = pack('<4H', 0xf872, 0x4e1f, 0x0d91, 65535)
+        self.check(bad_length + audio, unit(sync, 'raw', skipped=len(bad_length)))
+
+    def test_error_flag_drops_lbr_history(self):
+        init = wrap(tonal(2), groups=2, component_bytes=12000)
+        tail = wrap(tonal(2), groups=2, init=1, static=False)
+        wire = self.hd_carrier(init, tail)
+        inner = self.hd_carrier(standalone(self.root / 'xll-stereo.dts', 2).samples[0])
+        lost = bytearray(wire)
+        lost[4] |= 0x80
+        lost[128:128 + len(inner)] = inner
+        # Both the shorter XLL burst in the flagged LBR packet and the
+        # following, unflagged continuation lack a usable start here.
+        self.check(wire + lost + wire, unit(init, 'hd', frames=16384), unit(tail, 'hd', frames=16384),
+                   unit(init, 'hd', 1, len(lost), frames=16384), unit(tail, 'hd', 1, frames=16384))
+
     def pipe_relock(self, sync, initial, lost, *, initial_au=None, follow=None):
         if initial_au is None:
             initial_au = sync

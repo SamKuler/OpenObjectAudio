@@ -17,10 +17,10 @@ inline unsigned word(Bytes data, std::size_t pos) {
 
 struct DtsIvHeader {
     unsigned period_bytes{}, pd{}, payload_pos{};
-    bool uhd{}, pause{}, stop{};
+    bool uhd{}, pause{}, stop{}, flagged{};
 
     // A complete eight-byte IEC preamble, before reserving payload space.
-    std::string_view parse(Bytes preamble, unsigned pause_channels = 0) noexcept;
+    std::string_view parse(Bytes preamble, unsigned pause_channels = 0, bool resync = false) noexcept;
     // One pause interval in bytes. The lookahead may include further
     // preambles. Nullopt requests more input, zero indicates bad framing.
     std::optional<std::size_t> pause_length(Bytes wire, bool aligned, bool at_end) const noexcept;

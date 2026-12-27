@@ -210,11 +210,15 @@ struct ooa_transport_receiver {
         }
     }
 
-    bool fill(ooa::iec::Bytes& input, std::size_t length) {
+    std::size_t aligned_end(std::size_t length) const {
         // A pause preamble can be part way through a carrier frame.
         // Stamped input still has to be consumed in complete frames.
         const auto stride = capture.stride;
-        length = (checked + length + stride - 1) / stride * stride;
+        return (checked + length + stride - 1) / stride * stride;
+    }
+
+    bool fill(ooa::iec::Bytes& input, std::size_t length) {
+        length = aligned_end(length);
         const auto available = candidate().size();
         if (available >= length) return true;
         if (input.empty()) return false;
@@ -310,7 +314,7 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
         // pauses ahead of the first audio burst (IEC 61937-1 §7.2).
         const auto lanes = capture.rate ? capture.stride / 2 : reader.channels;
         if (!header.period_bytes && fill(input, 8)) {
-            auto failure = header.parse(candidate().subspan(checked, 8), reader.pending() ? 0u : lanes);
+            auto failure = header.parse(candidate().subspan(checked, 8), reader.pending() ? 0u : lanes, sync != nullptr);
             if (failure.empty() && checked && !reader.pending() && !header.pause)
                 failure = "misaligned audio after DTS pause";
             if (!failure.empty()) {
@@ -325,6 +329,15 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
                 reader = ooa::iec::DtsIvReader(ooa::iec::DtsIvReader::Mode::receive);
                 acquiring = true;
             }
+        }
+        if (header.flagged) {
+            // IEC 61937-1 Table 5 invalidates the payload, including
+            // MBControl and any embedded Pa. A capture gap ends its span.
+            const auto end = 8 + header.pd + (header.pd & 1);
+            if (!fill(input, end) && !draining && !boundary) return OOA_TRANSPORT_NEED_INPUT;
+            advance(std::min(aligned_end(end), candidate().size()));
+            clear_history();
+            continue;
         }
         const bool complete = header.period_bytes && fill(input, header.period_bytes);
         auto period = candidate().subspan(checked);

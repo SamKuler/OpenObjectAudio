@@ -190,6 +190,16 @@ Kodi 负责暂停突发，第三方接收器负责定位和计时。MBControl �
 
 **预取解码恢复。** 两条预取流在 AU 2 缺失后，各次均跳过预测帧 AU 3，从同步帧 AU 4 重启 [OOA 原生解码](../../tests/transport_pbr_receiver.py)，AU 5 起恢复有效波形。48 和 192 kHz 共 44 次重启，核对 237,568 帧 5.1 PCM，其中 59,392 帧等待静音。六路样本与自写信号在原始时间位置的预期值相差不超过 `1e-6`。丢失判别、整帧取舍和解码器重启均由离线测试程序执行，范围限于每次单处中断。
 
+## 标记无效的突发
+
+[IEC 61937-1 表 5](https://cdn.standards.iteh.ai/samples/101993/f9c9621694de4bdcbc934f16d281bf1d/IEC-61937-1-2021.pdf#page=13)区分前导和载荷。对已识别的 Type IV 突发，Pc 位 7 为 1 时，载荷中即使出现完整的另一组突发也要跳过。按 [§6.1.2](https://cdn.standards.iteh.ai/samples/101993/f9c9621694de4bdcbc934f16d281bf1d/IEC-61937-1-2021.pdf#page=12)计算，从 Pa 起覆盖的字节数为 `8 + Pd + (Pd & 1)`。带采集时钟时对齐到下一个完整载波帧。后续周期独立定位，因为无效的 MBControl 无法给出可信的突发数和序号。
+
+[搜索测试](../../tests/transport_resync.py)把 51,184 字节的通用混合 AU 分两次传输，分别在首个和第二个突发设置错误位，在其载荷内放入完整的八突发同步帧。raw 与 FEFE 均跳过受影响的 AU 和其后的孤立预测帧，从下一同步帧恢复。[采集测试](../../tests/transport_timed.py)另将双通道同步帧放在标错的八通道载荷内，采集缺口始于载荷中途。接收器丢弃 16,512 个实收字节，报告缺失 3,064 个载波帧，从采集起点后的第 6,144 帧恢复。[C 宿主](../../tests/transport_host_tests.c)核对完整前导与跨读取的载荷，并验证缓存中紧随无效载荷的有效突发仍可交付。
+
+**独立软件对照。** 38 组自写载波含 632 个突发，双通道用 1、2、4 个突发，八通道用 4、8 个突发。两种映射下分别在每个位置注入一次错误。bitstream-decoders 0.2.2 的[通用 IEC 扫描器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L227-L297)交付的全部 Pa 和载荷终点与原始边界一致，[错误标记](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/iec.rs#L76-L110)命中 38 处。OOA 搜索和采集模式共 76 轮，恢复后各从双突发同步帧进入四突发预测帧。连同标错前的完整帧，共核对 228 个 AU 的字节、段内起点和名义延迟。各轮从恢复点重新渲染同一对 192 kHz AU，共 311,296 帧 5.1 PCM。与[原始斜坡及前后定位](../../tools/dts_transport/xll_clock.py#L76-L94)逐样本比较，最大绝对误差约为 7.45 × 10⁻⁹。MBControl 由测试程序按 IEC 表 7 编写，第三方原生多突发重组仍待验证。
+
+Type IV profile 0 另用[专用 DTS 解包器](https://github.com/allolive/bitstream-decoders/blob/3c562ba23def223131a43e10cbcb7c4a4f504b22/src/dts/iec61937.rs#L196-L252)接收 13 条独立 LBR 流，每条 4 个 AU。第二个 AU 标为无效，内部放入完整的独立 XLL 周期。两端均还原其余 39 个 AU，字节逐一相同。OOA 从恢复点开始解码得到 80,896 帧双声道 PCM，各组样本数与载波时长相符。
+
 ## 管道中的重同步
 
 [C11 宿主测试](../../tests/transport_host_tests.c)在一个 16,384 字节的完整周期之前插入 20 字节的残片，残片的 Pc 声明 65,536 字节。四组输入分别包含失序的 MBControl、长度冲突的 FEFE 块头、与 Pd 对齐长度冲突的 DTS-HD 包装头，以及在零填充区出现的下一处 Pa。严格模式均在前 21 字节内拒绝残片。按字节搜索时，宿主逐字节提交残片，再把有效周期的最后一字节单独提交。四组均在最后一字节到达时交付原始 AU。带时钟接收时，双通道载波起点为第 71 帧，四组均跳过 20 字节，在第 76 帧恢复。

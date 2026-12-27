@@ -762,7 +762,27 @@ static void sync_replay(void) {
     CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
     CHECK(api.receive_dts_sync(h, capture, sizeof(capture), &out) == OOA_TRANSPORT_OK);
     CHECK(!out.unit.byte_offset && out.unit.byte_count == 65519 && out.unit.carrier_channels == 8);
+    /* The error bit is decisive as soon as Pd arrives. A search skips
+       both inner periods even with a read boundary in the first one. */
+    capture[4] |= 0x80;
+    CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts(h, capture, 7, &out.unit) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.receive_dts(h, capture + 7, 1, &out.unit) == OOA_TRANSPORT_REJECTED);
+    CHECK(out.unit.consumed_bytes == 1 && !out.unit.byte_offset && out.unit.error);
+    CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts_sync(h, capture, period, &out) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.receive_dts_sync(h, capture + period, 3 * period, &out) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(api.receive_dts_sync(h, wire, period, &out) == OOA_TRANSPORT_OK);
+    CHECK(out.unit.byte_offset == sizeof(capture) && out.discarded_bytes == sizeof(capture));
+    capture[4] &= 0x7f;
     capture[sizeof(capture) - 1] = 1;
+    /* Replay after bad stuffing. Only the first inner payload is
+       flagged, so the second needs to survive the buffered skip. */
+    capture[prefix + 4] |= 0x80;
+    CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_dts_sync(h, capture, sizeof(capture), &out) == OOA_TRANSPORT_OK);
+    CHECK(out.unit.byte_offset == prefix + period && out.discarded_bytes == prefix + period);
+    capture[prefix + 4] &= 0x7f;
     for (unsigned eof = 0; eof <= 1; ++eof) {
         const uint32_t length = eof ? end + 3 : 4 * period;
         CHECK(api.reset_receiver(h) == OOA_TRANSPORT_OK);

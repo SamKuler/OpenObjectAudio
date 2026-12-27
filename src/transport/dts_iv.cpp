@@ -20,7 +20,7 @@ static bool chunk_marker(Bytes wire) {
     return !word(wire, 10) && !word(wire, 12) && !word(wire, 14) && word(wire, 16) == 0xfefe;
 }
 
-std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noexcept {
+std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels, bool resync) noexcept {
     if (!has_sync(preamble)) return "invalid IEC sync";
     const auto pc = word(preamble, 4);
     pd = word(preamble, 6);
@@ -35,11 +35,14 @@ std::string_view DtsIvHeader::parse(Bytes preamble, unsigned pause_channels) noe
         return {};
     }
     const auto code = (pc >> 8) & 7;
-    uhd = (pc & ~0x700u) == 0x811;
-    if (code > 5 || (!uhd && ((pc & ~0x700u) != 0x11 || code < 2)))
+    const auto type = pc & ~0x780u; // Exclude the error flag and repetition period.
+    uhd = type == 0x811;
+    if (code > 5 || (!uhd && (type != 0x11 || code < 2)))
         return "unsupported DTS type IV preamble";
     period_bytes = 2048u << code;
     if (!pd || pd > period_bytes - detail::iec61937_overhead) return "invalid IEC length";
+    flagged = (pc & 0x80) != 0;
+    if (flagged && !resync) return "DTS type IV payload marked invalid";
     return {};
 }
 
