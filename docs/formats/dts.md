@@ -770,9 +770,9 @@ ooa inspect concert.dtshd --dts-native-xll-core --dts-start-at-xll
 | 内嵌于 Core | 3 | 8，修正全部全频声道 | 12 |
 | 外置于 ExSS | 5 | 9，只修正 Core 全频声道 | 13 |
 
-- [XXCH](../../src/dts/core_xxch.cpp) 在 [AMODE 0、2 至 9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的一至五路全频声道和可选 LFE 上增加一至两路具名声道。两个声道可以合组或拆分，预测与滤波历史跟随扬声器身份。联合编码的编号约定见[后环绕联合编码](#后环绕联合编码)。
+- [XXCH](../../src/dts/core_xxch.cpp) 在 [AMODE 0、2 至 9](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=26) 的一至五路全频声道和可选 LFE 上增加[一至四组具名声道](dts-independent.md#一至四组-xxch-与多级逆下混)。Core、LFE 和扩展合计至多八路。组间位置可以交错，预测与滤波历史跟随扬声器身份。联合编码的编号约定见[后环绕联合编码](#后环绕联合编码)。
 - [XBR](../../src/dts/core_xbr.cpp) 沿用主层的尺度表和瞬态位置，按 D.2.2 量化步长解出残差。保存预测历史后，按编码顺序叠加修正。内嵌 XCh 的后中置可另带一组修正。
-- [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH。内嵌 X96 使用一组。外置 X96 按[表 6-3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=54)将全频声道分成一至四组，LFE 独立插值。高带按 Core 和 XXCH 的全频声道传输顺序独立分组。即使 XXCH 拆成两个单声道组，同一 X96 组也可覆盖主声道和两路扩展。XXCH 两组换序时，预测历史随扬声器保留。见[拆组对照](dts-independent.md#xxch-拆组与-x96-顺序)。
+- [X96](../../src/dts/core_x96.cpp) 支持 XCh 6.1，以及内嵌或外置 XXCH。内嵌 X96 使用一组。外置 X96 按[表 6-3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=54)将全频声道分成一至四组，LFE 独立插值。高带按 Core 和 XXCH 的全频声道传输顺序独立分组。即使 XXCH 拆成两个单声道组，同一 X96 组也可覆盖主声道和两路扩展。XXCH 各组换序时，预测历史随扬声器保留。见[拆组对照](dts-independent.md#xxch-拆组与-x96-顺序)。
 
 ### XBR 与 X96 组合
 

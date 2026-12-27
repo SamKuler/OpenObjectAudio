@@ -37,7 +37,7 @@ set(OOA_ADM_PREFIX "" CACHE PATH "Private ADM/Expat prefix built by third_party/
 set(OOA_BW64_PREFIX "" CACHE PATH "Private libbw64 prefix built by third_party/bw64")
 set(OOA_ZLIB_PREFIX "" CACHE PATH "Private zlib prefix built by third_party/zlib for compressed BW64 XML and SOFA")
 set(OOA_MYSOFA_PREFIX "" CACHE PATH "Private libmysofa prefix built by third_party/mysofa, for SOFA HRTF files")
-set(OOA_TEST_SOFA "" CACHE FILEPATH "SADIE II D2 48 kHz SOFA file for the external HRTF acceptance tests")
+set(OOA_TEST_SOFA "" CACHE FILEPATH "SADIE II D2 48 or 96 kHz SOFA file for the external HRTF acceptance tests")
 
 include(third_party/OOAReleasePaths.cmake)
 ooa_release_paths(${OOA_EAC3_AHT_TABLES_DIR} ${OOA_KISSFFT_PREFIX} ${OOA_LIBEAR_PREFIX}

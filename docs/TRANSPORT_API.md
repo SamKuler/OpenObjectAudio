@@ -387,7 +387,7 @@ ABI 1.5 提供可选的 `peek_output(handle, &period)`。[Windows WASAPI 适配�
 | `OOA_TRANSPORT_EAC3_TYPE_A`（1） | 一个独立 E-AC-3 节目，单个六块时间组，各同步帧 CRC 有效。仅末帧声明 Type A，`addbsi` 以 `0x01` 和 1 至 16 的复杂度字节开头。有依赖子流时由最后一个依赖子流承载。 |
 | `OOA_TRANSPORT_EAC3_JOC_AUX`（2） | 同时满足上项。末帧 `auxdata` 恰好容纳一个 EMDF v0 容器，各有一份同组的 OAMD（11）与 JOC（14）。JOC 头为配置 0 至 4、扩展值 0，声道位置与下混配置相符。OAMD 解析所得槽数与复杂度一致，也等于 JOC 行数加旁路 LFE 数。LFE 数与声床一致，排除 LFE2。 |
 
-以上是 OOA 交付路径的证据范围。标志为零表示当前周期缺少这组证据。工作线程从已声明的辅助区边界读取，`skipfld`、多个 EMDF 容器及多节目输入沿用普通载波。标志只用于选择[播放描述符](formats/wasapi.md#选择-dd-播放描述符)。JOC 熵码、音频块、EMDF 保护值、对象重构和接收端能力均需另验。
+以上是 OOA 交付路径的证据范围。标志为零表示当前周期缺少这组证据。工作线程从已声明的辅助区边界读取，`skipfld`、多个 EMDF 容器及多节目输入沿用普通载波。WASAPI 据此选择[播放描述符](formats/wasapi.md#选择-dd-播放描述符)，Core Audio 的[逐节目交付](formats/hdmi.md#逐节目交付-e-ac-3)入口同时核对声道位置与 JOC_AUX。JOC 熵码、音频块、EMDF 保护值、对象重构和接收端能力均需另验。
 
 ### 传输状态
 
