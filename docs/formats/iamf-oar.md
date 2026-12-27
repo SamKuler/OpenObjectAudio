@@ -116,6 +116,10 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 - presentation 的输出 mix gain；
 - 场景帧绑定，或说明不能绑定的原因。
 
+**共享参数时钟**　[IAMF §3.8](https://aomediacodec.github.io/iamf/v2.0.0.html#parameter-definition) 用 `parameter_id` 标识一条参数子流。多个元素或 sub-mix 使用相同定义引用同一 ID 时，读取器每个时间单元只记录一次新参数块。各引用取得与当前帧重叠的子块，跨帧动画保留原始起点和终点。前一块结束后省略下一块时，按 [§5.1.2](https://aomediacodec.github.io/iamf/v2.0.0.html#standalone-iadata-obus) 恢复默认值。
+
+共享参数时钟仍保留[各混音阶段](https://aomediacodec.github.io/iamf/v2.0.0.html#processing-mixpresentation)的增益。若元素与其所在组的输出引用同一条 −3 dB 增益，元素经两级后共衰减 6 dB。[管线测试](../../tests/iamf_oar_pipeline_tests.cpp)用两种呈现核对 5.1 声床、两个共享位置的对象，以及 32 kHz 增益在 48 kHz PCM 上的跨帧曲线、下一块与默认值。
+
 绑定规则：对象元素的位置参数每个子块成为 `MonoObject` 的一段 `IamfPositionRamp`，保留子块自身的起止样本（可以在本帧之外，分帧不改变轨迹），在其起始样本生效：极坐标的 STEP 保持，线性子块沿最短大圆弧匀速移动、距离线性（7.5.2 节）；笛卡尔的 x、y、z 各按自己的曲线（STEP、线性或 7.5.3 节的贝塞尔），控制点相对时间为 0 的贝塞尔按 3.9.1 节记为线性。元素 mix gain、element gain offset 与元素所在 sub-mix 的输出 mix gain 各成为对象的一条 `IamfGainTrack`（dB，子块原样保留，同样可为贝塞尔），各应用一次，按 IAMF 7.4 节与 A6.1 节，输出 mix gain 作用于混合后的信号，渲染是线性的，因此等于作用于每个元素；全程 0 dB 的增益省略。参数窗口短于帧时（裁剪的帧），窗口之外保持最近的值。布局代码 0–8 的单层声道元素成为具名 `DirectSpeakers`，增益轨与对象相同；声道按 libiamf 交付的顺序（即 liboar 的输入声道顺序：L、R、C、LFE、环绕，再是顶层）取 IAMF 3.6.1 节扬声器的角色：5.1 的 Ls/Rs 为 `surround_left`／`surround_right`（BS.2051 系统 B 的 ±110°），7.1 的 Lss/Rss 与 Lrs/Rrs 为侧对与后对，Ltf/Rtf 为 `top_front_left`／`top_front_right`，5.1.4 的 Ltr/Rtr 与 7.1.4 的 Ltb/Rtb 为 `top_rear_left`／`top_rear_right`。床按角色路由，同一角色在不同布局中的标称方位（例如 5.1.2 的 U±030 与 7.1.2 的 U±045）不区分，与其他格式的具名床相同。场景模型只表达这些量，摇移由渲染器决定：通用场景渲染器按 BS.2127 摇移每个样本的位置（极坐标距离与 ADM 距离同义，笛卡尔位置经 BS.2127 第 10 节换算，与 OAR 的换算相同），见[渲染](../rendering.md#iamf-位置与增益)。场景元素（Ambisonics，3.6.3 节）成为一个 `HoaScene`：libiamf 按 `channel_mapping`（mono 模式）或 `demixing_matrix`（projection 模式）重建的第 k 路即 ACN k，记下其阶 n 与度 m（k = n² + n + m），归一化为 IAMF 规定的 SN3D，增益轨与对象相同；`channel_mapping` 为 255 的路是静音信号，照样作为该分量保留。[扩展布局](#扩展扬声器布局)（代码 15）的扩展码 0–19 均可绑定为声道床，底层后对使用自定义身份和显式位置。双耳输入（普通代码 9）交付元素 PCM、参数和场景绑定诊断。
 
 OBU 头按 IAMF 3.2 节完整解析：音频帧的裁剪计数与扩展头（`extension_header_size` 及其字节）都在 `obu_size` 之内，描述符检查从其后的载荷开始，交给 libiamf 的 OBU 保持原样；扩展头或裁剪计数越过 `obu_size` 时报告无效数据。可伸缩声道元素交付 libiamf 重建的那一层，见[可伸缩声道元素](#可伸缩声道元素)。

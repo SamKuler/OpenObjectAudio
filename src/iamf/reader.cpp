@@ -66,6 +66,7 @@ struct IamfReader::State {
     // Subblocks of each parameter, keyed by parameter ID, and the sample where
     // the last delivered parameter block ends.
     struct Timeline {
+        std::optional<std::uint64_t> last_block_unit;
         std::int64_t end_sample{std::numeric_limits<std::int64_t>::min()};
         std::vector<IamfSubblock> subblocks;
     };
@@ -238,7 +239,11 @@ struct IamfReader::State {
             return result;
         }
         auto& timeline = timelines[result.id];
-        if (observed.subblock_count) {
+        // libiamf reports the same parameter block for each referencing
+        // element and sub-mix. Advance its timeline once, then give every
+        // consumer its own window onto the shared subblocks.
+        if (observed.subblock_count && timeline.last_block_unit != units) {
+            timeline.last_block_unit = units;
             const auto block = std::max(first, timeline.end_sample);
             std::erase_if(timeline.subblocks, [&](const IamfSubblock& s) { return s.end_sample <= first; });
             std::uint64_t ticks = 0;

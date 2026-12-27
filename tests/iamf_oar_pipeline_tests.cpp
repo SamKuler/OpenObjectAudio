@@ -141,6 +141,67 @@ void test_position_clock_steps_at_the_converted_sample() {
     }
 }
 
+// The full mix shares one gain across its two objects, the bed and the
+// output. Both objects follow one position. The second mix uses only the
+// bed and its gain. Each parameter clock advances once per temporal unit.
+void test_shared_parameter_clocks() {
+    Bytes bytes = ia_sequence_header();
+    append(bytes, lpcm_codec_config(1, frame));
+    append(bytes, channel_element(10, 1, {0, 1, 2, 3}, 2, 2));
+    append(bytes, object_element(20, 1, {4}));
+    append(bytes, object_element(30, 1, {5}));
+    append(bytes, mix_presentation_obu(100, 32000,
+                                     {{10, 40, 0}, {20, 40, 0, 0, {{110, 0, 127}}}, {30, 40, 0, 0, {{110, 0, 127}}}}, 40));
+    append(bytes, mix_presentation_obu(200, 32000, {{10, 40, 0}}, 41));
+    // One two-frame ramp, a new block, then a return to the default.
+    for (unsigned u = 0; u < 4; ++u) {
+        auto delimiter = obu(temporal_delimiter, {});
+        if (u == 1) delimiter[0] |= 2; // is_not_key_frame
+        append(bytes, delimiter);
+        if (u == 0) append(bytes, gain_block(40, {{640, 1, 0, -12 * 256}}));
+        if (u == 2) append(bytes, gain_block(40, {{320, 0, -3 * 256}}));
+        append(bytes, polar_block(0, {{320, 0, {{u % 2 ? -110 : 110, 0, 127}}}}));
+        for (unsigned stream = 0; stream < 6; ++stream) {
+            const unsigned width = stream < 2 ? 2 : 1;
+            std::vector<std::int16_t> pcm(frame * width);
+            for (unsigned n = 0; n < frame; ++n)
+                for (unsigned k = 0; k < width; ++k)
+                    pcm[width * n + k] = tone(stream < 2 ? 2 * stream + k : stream + 2, u * frame + n);
+            append(bytes, lpcm_frame(stream, pcm));
+        }
+    }
+    for (const auto id : {100u, 200u}) {
+        IamfReader reader({.mix_presentation_id = id, .start_sample = -137});
+        CHECK(reader.push(bytes) == IamfStatus::ok && reader.finish() == IamfStatus::ok);
+        OarDiagnostic d;
+        auto r = OarRenderer::create({OarTarget::surround_5_1, 48000, frame}, reader.elements(), d);
+        CHECK(r);
+        for (unsigned u = 0; u < 4; ++u) {
+            const auto f = reader.pop();
+            CHECK(f && f->unit == u && f->info.start_sample == std::int64_t(u * frame) - 137 && f->scene);
+            for (const auto& e : f->elements) {
+                CHECK(e.mix_gain.subblocks.size() == 1 && e.mix_gain.defaulted == (u == 3));
+                CHECK(e.mix_gain.subblocks[0].block_start_sample == (u == 1 ? -137 : f->info.start_sample));
+            }
+            std::vector<std::vector<float>> out;
+            CHECK(r->render(*f, out) == OarStatus::ok && out.size() == 6);
+            constexpr unsigned signal[]{0, 1, 4, 5, 2, 3}; // L, R, C, LFE, Ls, Rs.
+            for (unsigned n = 0; n < frame; ++n) {
+                const auto t = u * frame + n;
+                const double db = u < 2 ? -12.0 * t / (2 * frame) : u == 2 ? -3.0 : 0.0;
+                const double gain = std::pow(10.0, db * (id == 100 ? 2 : 1) / 20);
+                for (unsigned c = 0; c < 6; ++c) {
+                    double sample = tone(signal[c], t);
+                    // The previous position lasts through the first sample of each unit.
+                    if (id == 100 && t && c == 4 + (t - 1) / frame % 2) sample += tone(6, t) + tone(7, t);
+                    CHECK(std::abs(out[c][n] - gain * sample / 32768.0) < 2e-6);
+                }
+            }
+        }
+        CHECK(!reader.pop());
+    }
+}
+
 // IAMF section 7.5.3 evaluated independently of the library: the sample time
 // of the curve is a quadratic Bezier through n0, nc and n2, inverted here by
 // bisection, and the value follows the same parameter.
@@ -1018,6 +1079,7 @@ int main() {
         test_stream_to_loudspeakers_and_ears();
         test_zero_ids_render();
         test_position_clock_steps_at_the_converted_sample();
+        test_shared_parameter_clocks();
         test_bezier_gain_and_cartesian_path();
         test_rates_render();
         test_expanded_916_renders_to_its_loudspeakers();
