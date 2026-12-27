@@ -31,11 +31,13 @@ Split stereo_partition(Bits& bits, const tables::Bands& config, unsigned band,
 void stereo_channels(std::span<float> left, std::span<float> right, const Split& split) {
     // Table 9-90 omits the butterfly. Use the sum and difference convention
     // before restoring the independently signalled left and right norms.
+    // Each float product fits exactly in double. Otherwise a fused operation
+    // can leave a rounding residue that normalization promotes to unit gain.
     for (std::size_t i = 0; i < left.size(); ++i) {
-        const float mid = split.norm1 * left[i];
-        const float side = split.norm2 * right[i];
-        left[i] = mid + side;
-        right[i] = mid - side;
+        const double mid = double(split.norm1) * left[i];
+        const double side = double(split.norm2) * right[i];
+        left[i] = static_cast<float>(mid + side);
+        right[i] = static_cast<float>(mid - side);
     }
     normalize(left, 1);
     normalize(right, 1);

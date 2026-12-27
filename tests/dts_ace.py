@@ -131,9 +131,10 @@ def surround(pairs, predicted, **options):
     return surround_frame(streams, predicted, **options)
 
 
-def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0', sync=None):
-    # Configurations 5.1, 7.1 and 5.1.4. The LFE is a constant 1 at
-    # the native rate (8-bit resolution, 0 dB, Rice parameter 7).
+def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0', sync=None,
+                   stereo_bandwidth=0):
+    # Configurations 5.1, 7.1 and 5.1.4. The LFE sends index +1 at
+    # the decimated rate (8-bit resolution, 0 dB, Rice parameter 7).
     pairs = len(streams) - 1
     lfe = pack('0' * 9 + '111' + '00000010' * 16)
     code, preset = {2: ('1100', 3), 3: ('1101', 5), 4: ('111110', 7)}[pairs]
@@ -142,7 +143,7 @@ def surround_frame(streams, predicted, *, gain=None, metadata=None, set_code='0'
         sync = not predicted
     header = ('1101100' if sync else '000') + set_code
     if not predicted:
-        header += code + '00000'
+        header += code + '000' + f'{stereo_bandwidth:02b}'
     header += f'{len(lfe):05b}' + ''.join(payload_size(len(s)) for s in streams)
     audio = pack(header) + lfe + b''.join(streams)
     if metadata is None:
@@ -793,6 +794,29 @@ def check_partition_width(tool):
             compare(pcm[::2] if stereo else pcm, left, 0)
             if stereo:
                 compare(pcm[1::2], [-v for v in left], 1)
+
+
+def check_mid_side_cancellation(tool):
+    # Four stereo streams, 19 bands. Model 5 puts all 33 bits in band 17.
+    # Two zero refinement indices leave 31 bits for Q=8, midpoint rank 4,
+    # and two 14-bit component budgets. K=2. Rank 1 puts pulses at (0,1),
+    # rank 2 at (0,2). The last two bits refine band zero.
+    primary = '10001' + '001' * 2 + '01' * 2 + '1' * 33 + '00000001'
+    allocation = '000' + '0001' + '0000' + '11' + '11101' + '0' * 10 + '1' * 17 + '0' * 33 + '1'
+    header = primary + allocation + '00' + '100' + f'{1:011b}00'
+    pairs = [pack(header + f'{rank:011b}' + signs + '00') for rank in (1, 2) for signs in ('00', '11')]
+    _, pcm = decode(tool, surround_frame([spectral(False, False), *pairs], False, stereo_bandwidth=1))
+
+    # Equal or opposite M/S vectors cancel one channel exactly. Moving
+    # just the second pulse leaves a nonzero difference between the two.
+    lines = [reference([(336 + i, 2**(7.7236328125 - .25))]) for i in range(3)]
+    same = [(a + b) / math.sqrt(2) for a, b in zip(*lines[:2])]
+    summed = [(2 * a + b + c) / math.sqrt(6) for a, b, c in zip(*lines)]
+    difference = [(b - c) / math.sqrt(2) for b, c in zip(*lines[1:])]
+    silence = [0.] * N
+    planes = (same, silence, silence, same, summed, difference, difference, summed)
+    for channel, plane in enumerate(planes, 2):
+        compare(pcm[channel::10], plane, channel)
 
 
 def check_empty_partition(tool):
@@ -1892,6 +1916,7 @@ if __name__ == '__main__':
     check_single_side_refinement(args.tool)
     check_partition(args.tool)
     check_partition_width(args.tool)
+    check_mid_side_cancellation(args.tool)
     check_empty_partition(args.tool)
     check_masking(args.tool)
     check_envelope(args.tool)
