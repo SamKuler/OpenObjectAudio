@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 128u
+#define OOA_ABI_MINOR 129u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2021,11 +2021,21 @@ enum {
        Use the same layout for speaker gains. PCM stays pre-gain.
        ABI 1.127: combine with OOA_AC4_BIND_ZONES in the capability
        query to check trim evaluated at the snapped speaker position. */
-    OOA_AC4_OAMD_LAYOUT_TRIM = 536870912u
+    OOA_AC4_OAMD_LAYOUT_TRIM = 536870912u,
+    /* ABI 1.129. Query OOA_CAP_AC4_OAMD with this flag alone. Set
+       together with OOA_AC4_OAMD_LAYOUT_TRIM and OOA_AC4_BIND_ANCHORS
+       to compute layout trim at screen-anchored positions. */
+    OOA_AC4_OAMD_SCREEN_TRIM = 1073741824u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
 #define OOA_AC4_OBJECT_SIGNALS_DUAL_LFE_FIRST (UINT32_MAX - 2u)
+/* Playback screen centre and scale in AC-4 room coordinates.
+   X spans [0,1] and Z spans [-1,1]. Each ratio is in (0,1].
+   A full screen has origin (0.5,0) and ratios (1,1). */
+typedef struct {
+    double origin_x, origin_z, width_ratio, height_ratio;
+} ooa_ac4_screen;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
     uint64_t epoch;
@@ -2035,6 +2045,9 @@ typedef struct {
     /* ABI 1.125. Named speaker layout, e.g. OOA_5_1_4. Read only
        with OOA_AC4_OAMD_LAYOUT_TRIM. Reset retains this choice. */
     uint32_t trim_layout;
+    /* ABI 1.129. Read only with OOA_AC4_OAMD_SCREEN_TRIM. Supply the
+       same playback geometry to ac4_anchor_gains when rendering. */
+    ooa_ac4_screen trim_screen;
 } ooa_ac4_config;
 /* ABI 1.64. Each update addresses one zero-based interleaved signal.
    PCM offsets are relative to this block. Positions are room coordinates
@@ -2064,12 +2077,6 @@ typedef struct {
 typedef struct {
     double screen_factor, depth_exponent, distance_factor;
 } ooa_ac4_anchor;
-/* Playback screen centre and scale in AC-4 room coordinates.
-   X spans [0,1] and Z spans [-1,1]. Each ratio is in (0,1].
-   A full screen has origin (0.5,0) and ratios (1,1). */
-typedef struct {
-    double origin_x, origin_z, width_ratio, height_ratio;
-} ooa_ac4_screen;
 /* The reader owns pcm and all object arrays until its next push, finish,
    reset or destroy. frames counts samples per channel. Interleaved channel order:
    1: C. 2: L,R. 5: L,R,C,Ls,Rs. 6: L,R,C,Ls,Rs,LFE.
@@ -2187,8 +2194,8 @@ typedef struct {
    every mode. Without it they fail with OOA_UNSUPPORTED. Query with zero
    flags. Libraries before 1.105 do not report this.
    ABI 1.70. Query OOA_CAP_MPEGH_FD_BED with zero flags. Set
-   OOA_MPEGH_FD_BED on creation for one CICP loudspeaker group with
-   SCE, CPE and LFE elements. The default remains a single stereo pair.
+   OOA_MPEGH_FD_BED on creation for SCE, CPE and LFE elements. A zero
+   flag set selects a single stereo pair. See BED_GROUPS for ABI 1.129.
    Bed mode requires output capacity through speaker_roles.
    ABI 1.71. Query OOA_CAP_MPEGH_FD_OBJECTS with zero flags. Create
    with OOA_MPEGH_FD_OBJECTS alone to receive point object groups
@@ -2302,7 +2309,14 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        /* ABI 1.127. Query OOA_CAP_MPEGH_FD_BED_DOWNMIX with this flag
           alone for authored matrices addressing multiple channel groups.
           Query only. Use the existing bed downmix options for playback. */
-       OOA_MPEGH_FD_GROUP_DOWNMIX = 33554432u };
+       OOA_MPEGH_FD_GROUP_DOWNMIX = 33554432u,
+       /* ABI 1.129. Query OOA_CAP_MPEGH_FD_BED or OOA_CAP_MPEGH_FD_OBJECTS
+          with this flag alone for multiple discrete channel groups with
+          distinct speaker identities. To keep the source groups separate
+          and allow a speaker in multiple groups, also set this flag on
+          creation. Supply a block through bed_group_start_mask.
+          Incompatible with authored bed downmix. */
+       OOA_MPEGH_FD_BED_GROUPS = 67108864u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -2344,7 +2358,8 @@ typedef struct {
     uint32_t source_bytes;
     uint64_t label;
     uint32_t independent, preroll_count, trim_start, trim_end;
-    /* ABI 1.70. CICP layout ID, or zero for explicit, flexible or object-only input.
+    /* ABI 1.70. CICP layout ID, or zero for explicit, flexible, unmerged
+       multi-group or object-only input.
        Outside HOA mode each array has channels - object_count entries in PCM order. The first
        gives exact CICP indices, the second OOA_FRONT_LEFT etc. */
     uint32_t cicp_layout;
@@ -2372,6 +2387,11 @@ typedef struct {
        W, H and D are independent. uniform_spread is 1 iff all objects
        use width-only coding. The mask is zero unless requested. */
     uint32_t uniform_spread_mask;
+    /* ABI 1.129. With OOA_MPEGH_FD_BED_GROUPS, bit i marks the first
+       signal of each channel group in PCM order. The first bed signal
+       starts group zero. Speakers are unique within each group. Zero
+       for no bed or when the grouping flag was omitted. */
+    uint32_t bed_group_start_mask;
 } ooa_mpegh_block;
 
 /* ABI 1.77. Opt in with OOA_MPEGH_FD_MAE plus BED or OBJECTS

@@ -104,16 +104,21 @@ Yₖ = gₖ × B      (k ≥ 1)
 
 ## 屏幕锚定
 
-ABI 1.91 用 `bind_anchors=True` 同时读取[屏幕与距离参数](ac4-oamd.md#屏幕锚定与距离)、宽度、发散和分区。播放屏幕用中心点和相对房间的宽高指定。默认值为 `Ac4Screen(0.5, 0, 1, 1)`。屏幕须完全位于前墙内，宽高均为正。`render_playback` 和 `render_objects` 使用同一组参数。
+ABI 1.91 用 `bind_anchors=True` 同时读取[屏幕与距离参数](ac4-oamd.md#屏幕锚定与距离)、宽度、发散和分区。播放屏幕用中心点和相对房间的宽高指定。屏幕须完全位于前墙内，宽高均为正。只需调整声像时，可直接向 `render_objects` 或 `render_playback` 传入 `screen`，默认值为 `Ac4Screen(0.5, 0, 1, 1)`。
+
+ABI 1.129 起，`library.can_decode_ac4_oamd_screen_trim()` 表示读取器可[按播放屏幕计算 trim](ac4-oamd.md#按播放屏幕计算-trim)。同时指定 `bind_anchors=True`、`trim_layout` 和 `trim_screen`，读取器计算对象增益，渲染器沿用相同的屏幕计算声像。要明确选用整面前墙，传入 `trim_screen=Ac4Screen()`。
 
 ```python
 from ooa.ac4_scene import Ac4Screen, render_objects
 
 screen = Ac4Screen(origin_x=0.5, origin_z=0.25, width_ratio=0.75, height_ratio=0.5)
-with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_anchors=True) as reader:
-    for audio in render_objects(library, reader.decode(chunks), layout="5.1.4", screen=screen):
+with library.ac4_reader(direct_objects=True, bind_oamd=True, bind_anchors=True,
+                        trim_layout="5.1.4", trim_screen=screen) as reader:
+    for audio in render_objects(library, reader.decode(chunks), layout="5.1.4"):
         consume(audio.planes)
 ```
+
+`Ac4Block.trim_screen` 保存该节目的配置。`render_playback` 为各节目沿用各自的屏幕。显式传给渲染器的 `screen` 须与每个已配置的 `trim_screen` 一致。冲突在更新参与混音前抛出 `ValueError`，包括预读区间和未选节目。更换屏幕需新建读取器并预卷。
 
 令屏幕系数为 f、纵深指数为 a。f 为零时直接使用房间坐标和原吸附标志。f 为正时关闭吸附，按 [TS 103 448 §5.1.2](https://www.etsi.org/deliver/etsi_ts/103400_103499/103448/01.01.01_60/ts_103448v010101p.pdf#page=16) 在 AC-4 坐标中计算目标位置。
 

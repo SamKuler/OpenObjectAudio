@@ -146,6 +146,10 @@ int main(void) {
         supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_ACTIVE_DOWNMIX) ? "true" : "false");
     printf(",\"dts_express_lfe_bits\":%s", api.abi_minor >= 128 &&
         supports(&api, OOA_CAP_DTS_DECODE, OOA_DTS_NATIVE_EXPRESS) ? "true" : "false");
+    printf(",\"mpegh_fd_bed_groups\":%s", api.abi_minor >= 129 &&
+        supports(&api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_GROUPS) ? "true" : "false");
+    printf(",\"mpegh_fd_object_bed_groups\":%s", api.abi_minor >= 129 &&
+        supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_BED_GROUPS) ? "true" : "false");
     printf(",\"mpegh_fd_group_downmix\":%s", api.abi_minor >= 127 &&
         supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX) ? "true" : "false");
     printf(",\"mpegh_fd_baseline\":%s", api.abi_minor >= 126 &&
@@ -154,6 +158,8 @@ int main(void) {
         supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PREROLL) ? "true" : "false");
     printf(",\"ac4_oamd_layout_trim\":%s", api.abi_minor >= 125 &&
         supports(&api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_LAYOUT_TRIM) ? "true" : "false");
+    printf(",\"ac4_oamd_screen_trim\":%s", api.abi_minor >= 129 &&
+        supports(&api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_SCREEN_TRIM) ? "true" : "false");
     printf(",\"ac4_oamd_snap_trim\":%s", api.abi_minor >= 127 &&
         supports(&api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_LAYOUT_TRIM | OOA_AC4_BIND_ZONES) ? "true" : "false");
     printf(",\"ac4_oamd_trim\":%s", api.abi_minor >= 124 &&

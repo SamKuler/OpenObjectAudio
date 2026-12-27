@@ -288,20 +288,25 @@ struct Trim {
     // TS 103 448 §§5.1–5.3. Screen mapping cancels snap and preserves
     // Y. Its X/Z values depend on the host's playback screen. Limiting
     // the default trim at Y >= .6 removes the Z dependency.
-    bool needs_geometry(const ObjectUpdate& u, double y, bool layout_known) const {
-        if (u.snap && !u.screen_factor) return !layout_known;
-        if (!layout_known && height && !u.elevation && u.z != 0) return true;
+    bool needs_geometry(const ObjectUpdate& u, double y, const std::optional<TrimTarget>& target) const {
+        if (target && target->screen) return false;
+        if (u.snap && !u.screen_factor) return !target;
+        if (!target && height && !u.elevation && u.z != 0) return true;
         if (!u.screen_factor || y >= 1) return false;
         if (centre && y < .15 && std::abs(u.z) < .15) return true;
-        return (!layout_known || has_top) && u.elevation && (height || (limit && y < .6));
+        return (!target || has_top) && u.elevation && (height || (limit && y < .6));
     }
 
-    double db(const ObjectUpdate& u, std::span<const SnapSpeaker> grid) const {
-        // Table 5 resets Z only for layouts with upper speakers.
-        double x = u.x, y = u.y, z = has_top && !u.elevation ? 0. : u.z;
+    double db(const ObjectUpdate& u, const std::optional<TrimTarget>& target) const {
+        // TS 103 448 §§5.1.1–3. Map the screen before the zone reset.
+        double x = u.x, y = u.y, z = u.z;
+        if (u.screen_factor && target && target->screen)
+            target->screen->scale(x, y, z, u.screen_factor, u.depth_exponent, has_top);
+        if (has_top && !u.elevation) z = 0;
         if (u.snap && !u.screen_factor) {
             // TS 103 448 §§5.1.4, 5.3. Apply trim at the target of
             // OOA's actual-speaker snap, preserving the coded position.
+            const auto grid = target->grid;
             const auto& p = grid[snap_channel(grid, u.zone_mask, u.elevation, 2 * x - 1, 1 - 2 * y, z)];
             x = (p.x + 1) / 2;
             y = (1 - p.y) / 2;
@@ -313,7 +318,7 @@ struct Trim {
     }
 };
 
-Trim select_trim(const Ac4OamdControl& control, const std::optional<detail::TrimLayout>& target) {
+Trim select_trim(const Ac4OamdControl& control, const std::optional<TrimTarget>& target) {
     if (!target) {
         // The original binding only accepts a single, layout-independent
         // pair. It preserves neutral gain when metadata is absent.
@@ -322,15 +327,15 @@ Trim select_trim(const Ac4OamdControl& control, const std::optional<detail::Trim
             !std::ranges::all_of(control.configs, [&](const Ac4Trim& cfg) { return cfg == first; }))
             throw "unsupported AC-4 OAMD trim requires an output layout"sv;
     }
-    const auto& cfg = control.configs[target ? target->config() : 0];
-    const bool top = target && target->top;
+    const auto& cfg = control.configs[target ? target->layout.config() : 0];
+    const bool top = target && target->layout.top;
     // TS 103 448 §5.3.1. Omission selects the default algorithm. An
     // explicit disable or an empty custom entry instead has zero gain in dB.
     if (target && (control.mode == Ac4OamdControl::none || cfg.use_default))
-        return {.limit = target->default_limit_db(), .has_top = top};
+        return {.limit = target->layout.default_limit_db(), .has_top = top};
     // Part 2 tables 116–118. Code 14 is -15 dB. Last entry is omission.
     constexpr double db[]{6, 3, 1.5, .75, -.75, -1.5, -3, -4.5, -6, -7.5, -9, -10.5, -12, -13.5, -15, -36, 0};
-    return {.centre = target && !target->mid ? db[cfg.centre] : 0,
+    return {.centre = target && !target->layout.mid ? db[cfg.centre] : 0,
             .surround = db[cfg.surround], .height = db[cfg.height], .has_top = top};
 }
 } // namespace
@@ -401,7 +406,7 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
     // are object-major. Deliver all signals at each instant together.
     std::vector<ObjectUpdate> result(blocks * objects);
     const bool warp_y = control.mode == Ac4OamdControl::warp_y;
-    const auto trim = select_trim(control, trim_layout_);
+    const auto trim = select_trim(control, trim_target_);
     // Direct groups can interleave static and dynamic substreams.
     // A-JOC instead has a single static prefix in each portion.
     const auto is_dynamic = [&](unsigned i) {
@@ -422,7 +427,7 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
             if (warp_y && dynamic && state.active && state.y > .5)
                 throw "unsupported AC-4 OAMD warp beyond the rear wall"sv;
             if (trim.active() && dynamic && state.active && state.gain && !state.trim_disabled &&
-                trim.needs_geometry(state, warp_y ? 2 * state.y : state.y, trim_layout_.has_value()))
+                trim.needs_geometry(state, warp_y ? 2 * state.y : state.y, trim_target_))
                 throw "unsupported AC-4 OAMD trim requires playback coordinates"sv;
             state.sample_offset = times[b].sample;
             state.ramp_samples = times[b].ramp;
@@ -438,7 +443,7 @@ std::vector<ObjectUpdate> OamdState::decode_blocks(BitReader& bits, unsigned obj
         for (auto& u : result) {
             if (!u.active || !is_dynamic(u.signal_index)) continue;
             if (warp_y) u.y *= 2;
-            if (trim.active() && u.gain && !u.trim_disabled) u.gain *= std::pow(10., trim.db(u, snap_grid_) / 20.);
+            if (trim.active() && u.gain && !u.trim_disabled) u.gain *= std::pow(10., trim.db(u, trim_target_) / 20.);
         }
     }
     return result;

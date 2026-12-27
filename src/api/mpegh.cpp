@@ -10,8 +10,8 @@ struct ooa_mpegh_reader {
 #ifdef OOA_HAVE_MPEGH_FD
     ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode, std::optional<ooa::mpegh::InteractionOptions> mae,
                      std::optional<unsigned> target, bool allow_22_2, bool downmix_eq, bool metadata_at_end,
-                     bool active_downmix)
-        : decoder(mode, mae, target, allow_22_2, downmix_eq, metadata_at_end, active_downmix) {}
+                     bool active_downmix, bool separate_beds)
+        : decoder(mode, mae, target, allow_22_2, downmix_eq, metadata_at_end, active_downmix, separate_beds) {}
     ooa::mpegh::FdDecoder decoder;
     std::vector<uint32_t> roles;
     std::vector<ooa_mpegh_group> groups;
@@ -86,6 +86,7 @@ ooa_status deliver(ooa_mpegh_reader& r, const mpegh::FdResult& result,
     block.sample_rate = 48000;
     block.channels = r.decoder.channels();
     block.cicp_layout = r.decoder.cicp_layout();
+    block.bed_group_start_mask = r.decoder.bed_group_start_mask();
     block.object_count = r.decoder.object_count();
     if (r.decoder.accepts_hoa()) {
         block.hoa_order = r.decoder.hoa_order();
@@ -178,7 +179,8 @@ ooa_status validate(ooa_mpegh_reader* reader, ooa_mpegh_block* out) noexcept {
 #ifdef OOA_HAVE_MPEGH_FD
     using Mode = mpegh::FdDecoder::Mode;
     const auto mode = reader->decoder.mode();
-    if ((mode == Mode::bed && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, speaker_roles)) ||
+    if ((reader->decoder.separate_beds() && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, bed_group_start_mask)) ||
+        (mode == Mode::bed && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, speaker_roles)) ||
         (mode == Mode::objects && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_updates)) ||
         (mode == Mode::spread && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, object_spreads)) ||
         (mode == Mode::group_spread && out->struct_size < OOA_END_FIELD(ooa_mpegh_block, uniform_spread_mask)) ||
@@ -207,10 +209,12 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     const bool active_downmix = c.required_flags & OOA_MPEGH_FD_ACTIVE_DOWNMIX;
     constexpr uint32_t matrix_options = OOA_MPEGH_FD_DOWNMIX_EQ | OOA_MPEGH_FD_ACTIVE_DOWNMIX;
     const bool allow_22_2 = c.required_flags & OOA_MPEGH_FD_BED_22_2;
+    const bool separate_beds = c.required_flags & OOA_MPEGH_FD_BED_GROUPS;
     const bool metadata_at_end = c.required_flags & OOA_MPEGH_FD_METADATA_AT_END;
     if (metadata_at_end && !(c.required_flags & (OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_HOA)))
         return OOA_UNSUPPORTED;
-    if (allow_22_2 && c.required_flags != (OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_22_2)) return OOA_UNSUPPORTED;
+    if (allow_22_2 && (c.required_flags & ~uint32_t{OOA_MPEGH_FD_BED_GROUPS}) !=
+                         (OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_22_2)) return OOA_UNSUPPORTED;
     if (matrix || downmix_eq || active_downmix) {
         if ((c.required_flags & ~matrix_options) !=
             (OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX)) return OOA_UNSUPPORTED;
@@ -220,7 +224,7 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_POSITION |
                                                     OOA_MPEGH_FD_MAE_DOWNMIX | OOA_MPEGH_FD_BED_DOWNMIX |
                                                     OOA_MPEGH_FD_BED_22_2 | matrix_options |
-                                                    OOA_MPEGH_FD_METADATA_AT_END};
+                                                    OOA_MPEGH_FD_METADATA_AT_END | OOA_MPEGH_FD_BED_GROUPS};
     const bool directions = flags & OOA_MPEGH_FD_HOA_DIRECTIONS;
     if (flags & hoa_options) {
         if (c.required_flags & ~(hoa_options | OOA_MPEGH_FD_METADATA_AT_END)) return OOA_UNSUPPORTED;
@@ -228,7 +232,7 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
 #ifndef OOA_HAVE_MPEGH_HOA_DIRECTIONS
         if (directions) return OOA_UNSUPPORTED;
 #endif
-    } else if ((mae || flags) && flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS &&
+    } else if ((mae || separate_beds || flags) && flags != OOA_MPEGH_FD_BED && flags != OOA_MPEGH_FD_OBJECTS &&
                flags != spread_flags && flags != group_spread_flags)
         return OOA_UNSUPPORTED;
     if ((positions || downmix) && !mae) return OOA_UNSUPPORTED;
@@ -264,7 +268,7 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
         }
         const auto target = matrix ? std::optional<unsigned>{c.downmix_layout} : std::nullopt;
         auto reader = std::make_unique<ooa_mpegh_reader>(mode, options, target, allow_22_2, downmix_eq,
-                                                        metadata_at_end, active_downmix);
+                                                        metadata_at_end, active_downmix, separate_beds);
         reader->epoch = c.epoch;
         reader->raw = c.input_mode == OOA_ACCESS_UNIT;
         if (reader->raw) {

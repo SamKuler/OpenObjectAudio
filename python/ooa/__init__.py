@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Sequenc
 
 if TYPE_CHECKING:
     from .ac4 import Ac4Playback, Ac4Reader
+    from .ac4_scene import Ac4Screen
     from .adm import AdmTransport
     from .dts import DtsUhdSync, UhdAdjustment
     from .io import FileInfo, FilePcm, PcmCursor, RenderedFile, _FileIO
@@ -114,6 +115,7 @@ MPEGH_FD_METADATA_AT_END = 2097152
 MPEGH_FD_OAM_PREROLL = 8388608
 MPEGH_FD_BASELINE = 16777216
 MPEGH_FD_GROUP_DOWNMIX = 33554432
+MPEGH_FD_BED_GROUPS = 67108864
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
@@ -127,6 +129,7 @@ AC4_WIDE_OBJECTS = 67108864
 AC4_OAMD_WARP = 134217728
 AC4_OAMD_TRIM = 268435456
 AC4_OAMD_LAYOUT_TRIM = 536870912
+AC4_OAMD_SCREEN_TRIM = 1073741824
 DTS_MODE1_SCENE = 8
 DTS_HD_OBJECT_SCENE = 16
 DTS_HD_EXPANDED_SOURCES = 32
@@ -720,6 +723,16 @@ class Library:
         return self.abi >= (1, 124) and bool(self._capability(
             FEATURES.index("mpegh_fd_bed_downmix"), required_flags=MPEGH_FD_ACTIVE_DOWNMIX).supported)
 
+    def can_decode_mpegh_bed_groups(self) -> bool:
+        """Decode multiple channel groups with distinct speakers (ABI 1.129)."""
+        return self.abi >= (1, 129) and bool(self._capability(
+            FEATURES.index("mpegh_fd_bed"), required_flags=MPEGH_FD_BED_GROUPS).supported)
+
+    def can_decode_mpegh_object_bed_groups(self) -> bool:
+        """Decode multiple channel groups before object signals (ABI 1.129)."""
+        return self.abi >= (1, 129) and bool(self._capability(
+            FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_BED_GROUPS).supported)
+
     def can_decode_mpegh_group_downmix(self) -> bool:
         """Decode an authored downmix from multiple channel groups (ABI 1.127)."""
         return self.abi >= (1, 127) and bool(self._capability(
@@ -1018,6 +1031,11 @@ class Library:
         return self.abi >= (1, 125) and bool(self._capability(
             FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_LAYOUT_TRIM).supported)
 
+    def can_decode_ac4_oamd_screen_trim(self) -> bool:
+        """Evaluate layout trim using the playback screen (ABI 1.129)."""
+        return self.abi >= (1, 129) and bool(self._capability(
+            FEATURES.index("ac4_oamd"), required_flags=AC4_OAMD_SCREEN_TRIM).supported)
+
     def can_decode_ac4_oamd_snap_trim(self) -> bool:
         """Apply AC-4 trim at the snapped speaker position (ABI 1.127)."""
         return self.abi >= (1, 127) and bool(self._capability(
@@ -1231,6 +1249,7 @@ class Library:
                 "ac4_oamd_warp": self.can_decode_ac4_oamd_warp(),
                 "ac4_oamd_trim": self.can_decode_ac4_oamd_trim(),
                 "ac4_oamd_layout_trim": self.can_decode_ac4_oamd_layout_trim(),
+                "ac4_oamd_screen_trim": self.can_decode_ac4_oamd_screen_trim(),
                 "ac4_oamd_snap_trim": self.can_decode_ac4_oamd_snap_trim(),
                 "ac4_direct_wide_objects": self.can_decode_ac4_direct_wide_objects(),
                 "ac4_ajoc_wide_objects": self.can_decode_ac4_ajoc_wide_objects(),
@@ -1302,6 +1321,8 @@ class Library:
                 "mpegh_fd_fixed_spread_refresh": self.can_decode_mpegh_fixed_spread_refresh(),
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_active_downmix": self.can_decode_mpegh_active_downmix(),
+                "mpegh_fd_bed_groups": self.can_decode_mpegh_bed_groups(),
+                "mpegh_fd_object_bed_groups": self.can_decode_mpegh_object_bed_groups(),
                 "mpegh_fd_group_downmix": self.can_decode_mpegh_group_downmix(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_baseline": self.can_decode_mpegh_fd_baseline(),
@@ -1358,7 +1379,7 @@ class Library:
                    direct_dual_lfe: bool = False, wide_objects: bool = False,
                    bind_zones: bool = False, bind_divergence: bool = False,
                    bind_width: bool = False, bind_anchors: bool = False, hfr: bool = False,
-                   trim_layout: str | None = None,
+                   trim_layout: str | None = None, trim_screen: Ac4Screen | None = None,
                    presentation_index: int | None = None, presentation_id: int | None = None) -> Ac4Reader:
         """Read AC-4 channels or objects. A-JOC modes include static or adaptive Core and Full outputs.
         With bind_slots=True (ABI 1.109), ajoc="adaptive_core" identifies downmix
@@ -1377,6 +1398,8 @@ class Library:
         Set trim_layout to the playback layout (ABI 1.125) to include the
         selected trim in each dynamic update's gain. Missing trim metadata
         then selects default attenuation. Render to the same layout.
+        For screen-anchored trim, set trim_screen to an Ac4Screen with
+        bind_anchors=True and trim_layout (ABI 1.129).
         With ac4_ajoc_group_timing (ABI 1.83), object updates follow the group OAMD
         schedule when selected by the stream. Set hfr=True (ABI 1.84) to accept
         fragmented direct object or A-JOC frames. grouped_channels=True (ABI 1.88)
@@ -1396,7 +1419,8 @@ class Library:
                          allow_distributed_beds=allow_distributed_beds, wide_objects=wide_objects,
                          direct_qmf=direct_qmf, direct_lfe=direct_lfe, direct_dual_lfe=direct_dual_lfe,
                          bind_zones=bind_zones, bind_divergence=bind_divergence, bind_width=bind_width,
-                         bind_anchors=bind_anchors, hfr=hfr, trim_layout=trim_layout, presentation_index=presentation_index,
+                         bind_anchors=bind_anchors, hfr=hfr, trim_layout=trim_layout, trim_screen=trim_screen,
+                         presentation_index=presentation_index,
                          presentation_id=presentation_id)
 
     def ac4_playback(self, configs: Mapping[int, Mapping[str, object]], *,
@@ -1412,9 +1436,11 @@ class Library:
                      bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
                      mae: bool = False, positions: bool = False, downmix_id: int | None = None,
                      downmix_layout: int | None = None, downmix_eq: bool = False,
-                     active_downmix: bool = False, metadata_at_end: bool = False) -> MpeghReader:
+                     active_downmix: bool = False, metadata_at_end: bool = False,
+                     separate_beds: bool = False) -> MpeghReader:
         """Read MPEG-H FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
-        with an optional preceding bed (objects=True, ABI 1.71). LC and Baseline
+        with optional preceding beds (objects=True, ABI 1.71). Set separate_beds=True
+        to preserve groups with repeated speakers (ABI 1.129). LC and Baseline
         (ABI 1.126) are selected by the stream configuration. From ABI 1.125
         an access point may reuse matching OAM from its embedded AU. For object spread,
         use objects=True, spread=True (ABI 1.74). This also enables per-group
@@ -1442,7 +1468,7 @@ class Library:
         Active processing and frequency-dependent EQ share one AU of lookahead."""
         from .mpegh import MpeghReader
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config,
-                           bed=bed, objects=objects, spread=spread, hoa=hoa, mae=mae,
+                           bed=bed, objects=objects, spread=spread, hoa=hoa, mae=mae, separate_beds=separate_beds,
                            positions=positions, downmix_id=downmix_id, downmix_layout=downmix_layout,
                            downmix_eq=downmix_eq, active_downmix=active_downmix, metadata_at_end=metadata_at_end)
 

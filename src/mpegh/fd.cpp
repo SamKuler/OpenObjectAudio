@@ -174,6 +174,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     const bool allow_22_2 = matrix || (allow_22_2_ && mode_ == Mode::bed && !mae_);
     std::vector<BedSpeaker> bed;
     std::size_t bed_groups{};
+    std::uint32_t group_starts{};
     for (const auto& group : c.groups) {
         if (group.type != 0) break;
         ++bed_groups;
@@ -183,18 +184,21 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
             (c.groups.size() == 1 && group.layout && resolve_bed(c.reference_layout, allow_22_2) != speakers))
             return "unsupported MPEG-H speaker layout";
         // Matrices address source slots within one group. Direct output
-        // has one set of speaker identities across the entire programme.
+        // needs a group boundary to disambiguate repeated speaker roles.
+        const auto start = bed.size();
+        if (separate_beds_) group_starts |= std::uint32_t{1} << start;
         if (matrix) {
             for (auto i = speakers.begin(); i != speakers.end(); ++i)
                 if (std::find(speakers.begin(), i, *i) != i) return "unsupported MPEG-H repeated source speaker";
         }
         if (bed.empty()) bed = std::move(speakers);
         else bed.insert(bed.end(), speakers.begin(), speakers.end());
-    }
-    if (!matrix) {
-        for (auto i = bed.begin(); i != bed.end(); ++i)
-            if (!i->index || std::ranges::find(bed.begin(), i, i->role, &BedSpeaker::role) != i)
-                return "unsupported MPEG-H loudspeaker assignment";
+        if (!matrix) {
+            const auto first = separate_beds_ ? bed.begin() + start : bed.begin();
+            for (auto i = bed.begin() + start; i != bed.end(); ++i)
+                if (!i->index || std::ranges::find(first, i, i->role, &BedSpeaker::role) != i)
+                    return "unsupported MPEG-H loudspeaker assignment";
+        }
     }
     const auto bed_count = static_cast<unsigned>(bed.size());
     const auto object_groups = objects ? std::span(c.groups).subspan(bed_groups) : std::span<const MpeghSignalGroup>{};
@@ -295,6 +299,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     // A concatenated bed is an explicit list, even if its size matches
     // the reference layout or its first group inherits a CICP preset.
     layout_ = downmix_layout_.value_or(bed_groups == 1 ? layout.cicp.value_or(0) : 0);
+    bed_group_start_mask_ = group_starts;
     level_ = limits.level;
     if (mae_ && event.scene) {
         if (auto error = interaction_.emplace().configure(level_, channels(),
@@ -530,6 +535,7 @@ void FdDecoder::reset() noexcept {
         indices_.clear();
         speakers_.clear();
         layout_ = 0;
+        bed_group_start_mask_ = 0;
         downmix_id_.reset();
         active_ = false;
         sources_.clear();

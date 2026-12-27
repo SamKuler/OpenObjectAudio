@@ -53,6 +53,14 @@ static void push(ooa_mpegh_reader* reader, const uint8_t* data, uint32_t size, o
 /* The host and the loaded library can know different block revisions. */
 static void check_view(const ooa_mpegh_block* b, size_t capacity) {
     size_t full_size = sizeof(*b);
+#if OOA_ABI_MINOR >= 129
+    if (api.abi_minor < 129) {
+        /* The new mask may occupy tail padding in the previous ABI. */
+        const size_t end = END_FIELD(ooa_mpegh_block, uniform_spread_mask);
+        const size_t alignment = _Alignof(ooa_mpegh_block);
+        full_size = (end + alignment - 1) / alignment * alignment;
+    }
+#endif
 #if OOA_ABI_MINOR >= 118
     if (api.abi_minor < 118) full_size = END_FIELD(ooa_mpegh_block, hoa_normalization);
 #endif
@@ -361,6 +369,67 @@ static void cosine_signal(const ooa_mpegh_block* b, unsigned ch, unsigned k) {
         CHECK(fabs(b->pcm[i * b->channels + ch] - value) < 5e-8);
     }
 }
+
+#if OOA_ABI_MINOR >= 129
+static void separate_beds(unsigned enabled) {
+    /* MHAS packets from fixtures/mpegh_bed.py separate_groups(103).
+       Two L/R pairs carry different cosines at the same CICP positions. */
+    static const uint8_t cfg[] = {0x28, 0x0a, 0x0c, 0x19, 0x00, 0x82, 0x02, 0x01, 0x09, 0x00, 0x40, 0x00};
+    static const uint8_t first[] = {
+        0x48, 0x13, 0x88, 0x12, 0x2d, 0x00, 0xd9, 0xd6, 0x80, 0x5d, 0x9c,
+        0x08, 0x12, 0x2d, 0x00, 0xf3, 0xab, 0x40, 0x3c, 0x2c, 0x00
+    };
+    static const uint8_t next[] = {
+        0x48, 0x11, 0x08, 0x12, 0x2e, 0x00, 0x56, 0x5c, 0x00, 0xd2,
+        0x10, 0x24, 0x5c, 0x00, 0xc6, 0x5c, 0x00, 0xdd, 0x00
+    };
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_BYTE_STREAM};
+    c.required_flags = OOA_MPEGH_FD_BED_GROUPS | OOA_MPEGH_FD_HOA;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_BED_GROUPS | OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX;
+    c.downmix_layout = 2;
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags = OOA_MPEGH_FD_BED_GROUPS | OOA_MPEGH_FD_BED;
+    if (!enabled || api.abi_minor < 129) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    const uint32_t minimum = END_FIELD(ooa_mpegh_block, bed_group_start_mask);
+    ooa_mpegh_block b = {.struct_size = minimum - 1};
+    push(reader, cfg, sizeof(cfg), &b, OOA_ABI_MISMATCH, 0);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_ABI_MISMATCH);
+    b.struct_size = minimum;
+    push(reader, cfg, sizeof(cfg), &b, OOA_NEED_INPUT, sizeof(cfg));
+    for (unsigned au = 0; au < 2; ++au) {
+        const uint8_t* data = au ? next : first;
+        const uint32_t size = au ? sizeof(next) : sizeof(first);
+        b.struct_size = END_FIELD(ooa_mpegh_block, uniform_spread_mask);
+        push(reader, data, size, &b, OOA_ABI_MISMATCH, 0);
+        b.struct_size = minimum;
+        push(reader, data, size, &b, OOA_OK, size);
+        CHECK(b.access_unit == au && b.frames == 1024 && b.channels == 4 && !b.cicp_layout);
+        CHECK(b.written_size == minimum && b.bed_group_start_mask == 5);
+        for (unsigned ch = 0; ch < 4; ++ch) {
+            CHECK(b.cicp_speakers[ch] == ch % 2);
+            CHECK(b.speaker_roles[ch] == (ch % 2 ? OOA_FRONT_RIGHT : OOA_FRONT_LEFT));
+            cosine_signal(&b, ch, ch < 2 ? ch + 4 : ch + 8);
+        }
+    }
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    /* A fresh stereo programme retains the option, with one group. */
+    CHECK(api.mpegh_reset(reader, epoch) == OOA_OK);
+    push(reader, stream, offsets[1], &b, OOA_NEED_INPUT, offsets[1]);
+    push(reader, stream + offsets[2], offsets[3] - offsets[2], &b, OOA_OK, offsets[3] - offsets[2]);
+    CHECK(b.epoch == epoch && !b.access_unit && b.cicp_layout == 2 && b.bed_group_start_mask == 1);
+    api.mpegh_destroy(reader);
+
+    c.required_flags = OOA_MPEGH_FD_BED;
+    reader = create(c, OOA_OK);
+    push(reader, cfg, sizeof(cfg), &b, OOA_UNSUPPORTED, 0);
+    api.mpegh_destroy(reader);
+}
+#endif
 
 #if OOA_ABI_MINOR >= 108
 static void bed_matrix(unsigned enabled, const uint8_t* au, uint32_t size) {
@@ -1128,8 +1197,25 @@ static void grouped_spread(unsigned enabled) {
         check_view(&b, capacity);
         CHECK(b.source_byte_offset == (au ? sizeof(first) : 0) && b.source_bytes == bytes);
         grouped_spread_block(&b, au);
+#if OOA_ABI_MINOR >= 129
+        if (api.abi_minor >= 129 && !au) CHECK(!b.bed_group_start_mask);
+#endif
     }
     api.mpegh_destroy(reader);
+
+#if OOA_ABI_MINOR >= 129
+    if (api.abi_minor >= 129) {
+        c.required_flags |= OOA_MPEGH_FD_BED_GROUPS;
+        reader = create(c, OOA_OK);
+        ooa_mpegh_block b = {.struct_size = minimum};
+        push(reader, first, sizeof(first), &b, OOA_ABI_MISMATCH, 0);
+        b.struct_size = sizeof(b);
+        push(reader, first, sizeof(first), &b, OOA_OK, sizeof(first));
+        CHECK(b.bed_group_start_mask == 1);
+        grouped_spread_block(&b, 0);
+        api.mpegh_destroy(reader);
+    }
+#endif
 
     /* Two uniform objects after a stereo bed. Only opted-in readers get a mask. */
     c.raw_config = mixed_config;
@@ -1920,6 +2006,11 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 118
     grouped_spread(enabled);
+#endif
+#if OOA_ABI_MINOR >= 129
+    query_only(enabled, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_GROUPS, 129);
+    query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_BED_GROUPS, 129);
+    separate_beds(enabled);
 #endif
 #if OOA_ABI_MINOR >= 76
     hoa(enabled);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../oamd_trim.hpp"
+#include "screen.hpp"
 #include "snap.hpp"
 #include <ooa/ac4_probe.hpp>
 #include <ooa/bit_reader.hpp>
@@ -14,6 +15,12 @@
 #include <vector>
 
 namespace ooa::ac4 {
+
+struct TrimTarget {
+    detail::TrimLayout layout;
+    std::span<const SnapSpeaker> grid; // Owned by the reader.
+    std::optional<PlaybackScreen> screen;
+};
 
 struct ObjectUpdate {
     unsigned signal_index{}, sample_offset{}, ramp_samples{};
@@ -57,10 +64,7 @@ public:
     void set_bind_divergence(bool enabled) noexcept { bind_divergence_ = enabled; }
     void set_bind_width(bool enabled) noexcept { bind_width_ = enabled; }
     void set_bind_anchors(bool enabled) noexcept { bind_anchors_ = enabled; }
-    void set_trim_layout(detail::TrimLayout layout, std::span<const SnapSpeaker> grid) noexcept {
-        trim_layout_ = layout;
-        snap_grid_ = grid;
-    }
+    void set_trim_target(TrimTarget target) noexcept { trim_target_ = target; }
     // lfe and slots follow the group's OAMD order. The bed declaration
     // distinguishes a static LFE from a dynamic group's dedicated LFE.
     // Distributed beds require a consumer for the signalled flag.
@@ -91,8 +95,7 @@ private:
                                            Ac4OamdControl control, std::optional<unsigned> lfe, unsigned first_dynamic,
                                            std::span<const OamdSlot> slots = {});
     std::vector<ObjectUpdate> previous_;
-    std::optional<detail::TrimLayout> trim_layout_;
-    std::span<const SnapSpeaker> snap_grid_; // Owned by the reader.
+    std::optional<TrimTarget> trim_target_;
     bool bind_zones_{};
     bool bind_divergence_{};
     bool bind_width_{};

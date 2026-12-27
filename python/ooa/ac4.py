@@ -6,12 +6,15 @@ from array import array
 import ctypes as C
 from dataclasses import dataclass
 from functools import partial
-from typing import Callable, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping
 
-from . import (AC4_BIND_ZONES, AC4_DIRECT_DUAL_LFE, AC4_OAMD_LAYOUT_TRIM, AC4_WIDE_OBJECTS, Array, CapabilityError,
-               F64, FEATURES, I64, OK, OUT_HEADER, P, U32, unsigned)
+from . import (AC4_BIND_ZONES, AC4_DIRECT_DUAL_LFE, AC4_OAMD_LAYOUT_TRIM, AC4_OAMD_SCREEN_TRIM, AC4_WIDE_OBJECTS,
+               Array, CapabilityError, F64, FEATURES, I64, OK, OUT_HEADER, P, U32, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 from .scene import SignalSlot, SlotStruct, copy_slots
+
+if TYPE_CHECKING:
+    from .ac4_scene import Ac4Screen
 
 _AC4_ASF_MULTICHANNEL = 2
 _AC4_ASF_SEVEN_CHANNELS = 4
@@ -59,6 +62,10 @@ class Width(C.Structure):
 
 class Anchor(C.Structure):
     _fields_ = [("screen_factor", F64), ("depth_exponent", F64), ("distance_factor", F64)]
+
+
+class Screen(C.Structure):
+    _fields_ = [(name, F64) for name in ("origin_x", "origin_z", "width_ratio", "height_ratio")]
 
 
 class Block(C.Structure):
@@ -122,6 +129,8 @@ class Ac4Block:
     bed, False for other signals and for libraries before ABI 1.112.
     trim_layout identifies the loudspeaker layout used for dynamic
     update gains, or None for layout-independent binding.
+    trim_screen holds the optional playback screen used for those gains.
+    Positions retain the room coordinates after warp, before screen scaling.
     """
 
     epoch: int
@@ -152,6 +161,7 @@ class Ac4Block:
     slots: tuple[SignalSlot, ...] = ()
     distribute_bed_channels: bool = False
     trim_layout: str | None = None
+    trim_screen: Ac4Screen | None = None
 
     def __post_init__(self):
         # Blocks constructed with the original positional arguments use one clock.
@@ -223,7 +233,7 @@ def _updates(block: Block):
                               a.screen_factor, a.depth_exponent, a.distance_factor)
 
 
-def _copy(block: Block, *, oamd_bound: bool, trim_layout: str | None) -> Ac4Block:
+def _copy(block: Block, *, oamd_bound: bool, trim_layout: str | None, trim_screen: Ac4Screen | None) -> Ac4Block:
     # ABI 1.61/1.62 have exactly one layout for each supported output width.
     mode = (block.channel_mode if block.written_size >= Block.channel_mode.offset + Block.channel_mode.size
             else _LEGACY_MODES[block.channels])
@@ -242,7 +252,7 @@ def _copy(block: Block, *, oamd_bound: bool, trim_layout: str | None) -> Ac4Bloc
                     block.presentation_id if has_presentation and block.presentation_id_present else None,
                     copy_slots(block) if block.written_size >= Block.slots.offset + Block.slots.size else (),
                     block.written_size >= distribution.offset + distribution.size and bool(block.distribute_bed_channels),
-                    trim_layout)
+                    trim_layout, trim_screen)
 
 
 def _copy_interval(interval: Interval, *, copies: Mapping[int, Callable[[Block], Ac4Block]]) -> Ac4Interval:
@@ -257,7 +267,7 @@ def _copy_interval(interval: Interval, *, copies: Mapping[int, Callable[[Block],
 
 
 class Config(C.Structure):
-    _fields_ = CONFIG_FIELDS + [("presentation", U32), ("trim_layout", U32)]
+    _fields_ = CONFIG_FIELDS + [("presentation", U32), ("trim_layout", U32), ("trim_screen", Screen)]
 
     @classmethod
     def make(cls, library, *, input_mode: str = "byte_stream", epoch: int = 0,
@@ -267,7 +277,7 @@ class Config(C.Structure):
              direct_qmf: bool = False, direct_lfe: bool = False, direct_dual_lfe: bool = False,
              bind_zones: bool = False, bind_divergence: bool = False, bind_width: bool = False,
              bind_anchors: bool = False, hfr: bool = False, wide_objects: bool = False,
-             trim_layout: str | None = None,
+             trim_layout: str | None = None, trim_screen: Ac4Screen | None = None,
              presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
@@ -376,6 +386,16 @@ class Config(C.Structure):
                 raise CapabilityError("ac4_oamd_layout_trim", recognized=library.abi >= (1, 125))
             config.required_flags |= AC4_OAMD_LAYOUT_TRIM
             config.trim_layout = LAYOUTS[trim_layout][0]
+        if trim_screen is not None:
+            from .ac4_scene import Ac4Screen
+            if not isinstance(trim_screen, Ac4Screen):
+                raise TypeError("trim_screen must be an Ac4Screen")
+            if trim_layout is None or not bind_anchors:
+                raise ValueError("trim_screen requires trim_layout and bind_anchors=True")
+            if not library.can_decode_ac4_oamd_screen_trim():
+                raise CapabilityError("ac4_oamd_screen_trim", recognized=library.abi >= (1, 129))
+            config.required_flags |= AC4_OAMD_SCREEN_TRIM
+            config.trim_screen = trim_screen.native()
         if bind_zones or bind_divergence or bind_width or bind_anchors:
             if not bound:
                 raise ValueError("spatial properties require bound direct or A-JOC objects")
@@ -395,7 +415,7 @@ class Config(C.Structure):
             library.require("ac4_direct_lfe")
             config.required_flags |= _AC4_DIRECT_LFE
         library.require(feature)
-        return config, partial(_copy, oamd_bound=bound, trim_layout=trim_layout)
+        return config, partial(_copy, oamd_bound=bound, trim_layout=trim_layout, trim_screen=trim_screen)
 
 
 class Ac4Reader(_PcmReader[Ac4Block]):
@@ -440,7 +460,9 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     for each update. This also enables bind_zones.
     Set bind_anchors=True (ABI 1.91) for screen_factor, depth_exponent and
     distance_factor. Missing values are zero. Distance may be positive
-    infinity. This includes bind_width.
+    infinity. This includes bind_width. Combine with trim_layout and
+    trim_screen=Ac4Screen(...) (ABI 1.129) to evaluate object trim at
+    the position on the playback screen. Reset keeps this geometry.
     Set bind_width=True (ABI 1.90) to receive normalized X, Y, Z widths
     in update.width. This also enables bind_divergence and bind_zones.
     Set grouped_channels=True (ABI 1.88) to accept a channel-coded group

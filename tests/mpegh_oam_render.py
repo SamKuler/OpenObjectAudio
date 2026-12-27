@@ -260,6 +260,60 @@ class MixedObjects(unittest.TestCase):
                 samples += N * len(slots)
         print(f'Flexible bed with objects: {samples} samples, max absolute error {peak:.9g}')
 
+    def test_separate_beds(self):
+        if library.abi < (1, 129):
+            self.skipTest("multiple independent beds require ABI 1.129")
+        for code, target, count in ((102, '5.1', 6), (103, '2.0', 2)):
+            for preroll in (False, True):
+                cfg, units, dry = bed.separate_groups(code, preroll=preroll)
+                with library.mpegh_reader(input_mode='access_unit', raw_config=cfg, bed=True,
+                                          separate_beds=True) as reader:
+                    frames = list(reader.decode(units))
+                self.assertEqual([b.bed_group_starts for b in frames], [(0, count)] * 2)
+                with library.renderer(target, sample_rate=48000) as renderer:
+                    for block in frames:
+                        scene = block.scene()
+                        left, right = scene.elements
+                        self.assertEqual([len(left.signal_ids), len(right.signal_ids)], [count, 2])
+                        self.assertTrue(set(left.signal_ids).isdisjoint(right.signal_ids))
+                        out = renderer.process(scene)
+                        self.assertEqual(len(out.planes), count)
+                        self.assertEqual(out.sample_count, N)
+                        expected = dry[block.start_sample:block.start_sample + N]
+                        for i, plane in enumerate(out.planes):
+                            # Both source beds feed the same L/R ports at unity.
+                            error = max(abs(v - row[i] - (row[count+i] if i < 2 else 0.))
+                                        for v, row in zip(plane, expected))
+                            self.assertLess(error, 1e-6, (code, preroll, block.start_sample, i))
+
+    def test_separate_beds_before_objects(self):
+        if library.abi < (1, 129):
+            self.skipTest("multiple independent beds require ABI 1.129")
+        groups = (('', (('P', (4, 5)),)), ('', (('P', (10, 11)),)))
+        def render(beds):
+            config, *units = oam.grouped(channel_groups=beds, lengths=True)
+            with library.mpegh_reader(input_mode='access_unit', raw_config=config,
+                                      objects=True, separate_beds=bool(beds)) as reader:
+                blocks = list(reader.decode(units))
+            with library.renderer('2.0', sample_rate=48000) as renderer:
+                return [(b, renderer.process(b.scene())) for b in blocks]
+
+        # Removing the beds leaves both object trajectories and all three
+        # object stems unchanged. Their rendered contribution must survive
+        # the two identical speaker pairs in front of the object slots.
+        objects = render(())
+        mixed = render(groups)
+        self.assertEqual(len(objects), 2)
+        self.assertEqual(len(mixed), 2)
+        for (dry, solo), (block, total) in zip(objects, mixed):
+            self.assertEqual(block.bed_group_starts, (0, 2))
+            self.assertEqual((dry.channels, block.channels), (3, 7))
+            self.assertEqual((total.sample_count, solo.sample_count), (N, N))
+            for side in range(2):
+                error = max(abs(v - w - block.pcm[7*i+side] - block.pcm[7*i+2+side])
+                            for i, (v, w) in enumerate(zip(total.planes[side], solo.planes[side])))
+                self.assertLess(error, 1e-6)
+
     def test_speaker_feeds(self):
         peak = samples = 0
         for cicp, layout, slots in LAYOUTS:

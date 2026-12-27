@@ -33,10 +33,11 @@ public:
     // downmix_layout selects a coded matrix by its CICP target.
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
                        std::optional<unsigned> downmix_layout = {}, bool allow_22_2 = false,
-                       bool downmix_eq = false, bool metadata_at_end = false, bool active_downmix = false)
+                       bool downmix_eq = false, bool metadata_at_end = false, bool active_downmix = false,
+                       bool separate_beds = false)
         : mode_(mode), mae_(mae), downmix_layout_(downmix_layout),
           allow_22_2_(allow_22_2), allow_eq_(downmix_eq), metadata_at_end_(metadata_at_end),
-          allow_active_(active_downmix) {}
+          allow_active_(active_downmix), separate_beds_(separate_beds) {}
     [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
@@ -53,6 +54,8 @@ public:
         return oam_ ? oam_->ramps() : std::span<const ObjectRamp>{};
     }
     [[nodiscard]] unsigned cicp_layout() const noexcept { return layout_; }
+    [[nodiscard]] bool separate_beds() const noexcept { return separate_beds_; }
+    [[nodiscard]] std::uint32_t bed_group_start_mask() const noexcept { return bed_group_start_mask_; }
     // Applied downmix: its ID, the source layout and the input-major gains.
     [[nodiscard]] std::optional<unsigned> downmix_id() const noexcept { return downmix_id_; }
     [[nodiscard]] std::span<const BedSpeaker> downmix_sources() const noexcept { return sources_; }
@@ -91,13 +94,14 @@ private:
     std::optional<DownmixStft> stft_;
     std::vector<float> partial_mix_;
     FdResult pending_;
-    bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, active_{}, awaiting_scene_{};
+    bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, separate_beds_, active_{}, awaiting_scene_{};
     unsigned level_{}; // Effective resource level for the current scene.
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.
     std::optional<ObjectMetadata> oam_;
     std::optional<HoaAmbience> hoa_;
     unsigned layout_{};
+    std::uint32_t bed_group_start_mask_{};
     std::vector<std::uint32_t> indices_;
     std::vector<SpeakerRole> speakers_;
     std::optional<FdChannels> core_;

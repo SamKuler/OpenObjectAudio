@@ -3038,6 +3038,95 @@ static void layout_trim(ooa_ac4_config config, unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 129
+static void screen_trim(ooa_ac4_config config, unsigned enabled) {
+    const uint32_t flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD | OOA_AC4_BIND_ZONES |
+                           OOA_AC4_BIND_DIVERGENCE | OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS |
+                           OOA_AC4_OAMD_LAYOUT_TRIM;
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_OAMD,
+                              .required_flags = OOA_AC4_OAMD_SCREEN_TRIM};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    const ooa_ac4_screen screen = {.75, .625, .5, .375};
+    config.trim_layout = OOA_5_1_4;
+    config.trim_screen = screen;
+    config.required_flags = flags | OOA_AC4_OAMD_SCREEN_TRIM;
+    if (api.abi_minor < 129) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    if (!enabled) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+
+    ooa_ac4_config bad = config;
+    bad.struct_size = END_FIELD(ooa_ac4_config, trim_screen) - 1;
+    create(bad, OOA_ABI_MISMATCH);
+    bad = config;
+    bad.required_flags &= ~OOA_AC4_BIND_ANCHORS;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad = config;
+    bad.required_flags &= ~OOA_AC4_OAMD_LAYOUT_TRIM;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad = config;
+    bad.trim_screen.width_ratio = .501;
+    create(bad, OOA_INVALID_ARGUMENT);
+    bad.trim_screen.width_ratio = NAN;
+    create(bad, OOA_INVALID_ARGUMENT);
+
+    /* ac4_direct_qmf.direct(1, 0, 13) with a full-strength screen
+       anchor and snap at (0, 0, 0). The old layout-only prefix and
+       an unrequested tail both leave the playback screen unknown. */
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x21, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56, 0x8c,
+        0x66, 0x00, 0xc0, 0x40, 0x09, 0x64, 0x04, 0x00, 0xce, 0x02, 0x00, 0x80,
+        0x04, 0x14, 0x0b, 0xc0, 0x00, 0x0a, 0x21, 0x08, 0x5d, 0x70, 0x00, 0x00, 0x20
+    };
+    ooa_ac4_block b = {.struct_size = END_FIELD(ooa_ac4_block, object_anchors)};
+    bad.required_flags = flags;
+    for (unsigned i = 0; i < 2; ++i) {
+        bad.struct_size = i ? sizeof(bad) : END_FIELD(ooa_ac4_config, trim_layout);
+        ooa_ac4_reader* r = create(bad, OOA_OK);
+        push(r, packet, sizeof(packet), &b, OOA_UNSUPPORTED, 0);
+        api.ac4_destroy(r);
+    }
+
+    /* Mixed prefix lengths with a common stride. The second reader
+       alone requests a screen, so its entire record must be present. */
+    ooa_ac4_config records[] = {bad, config};
+    records[0].struct_size = END_FIELD(ooa_ac4_config, trim_layout);
+    records[0].required_flags |= OOA_AC4_PRESENTATION_ID;
+    records[1].required_flags |= OOA_AC4_PRESENTATION_ID;
+    records[1].presentation = 7;
+    ooa_array programs = {records, 2, sizeof(config)};
+    ooa_ac4_playback* p = NULL;
+    records[1].struct_size = records[0].struct_size;
+    CHECK(api.ac4_playback_create(programs, &p) == OOA_ABI_MISMATCH && !p);
+    records[1].struct_size = sizeof(config);
+    CHECK(api.ac4_playback_create(programs, &p) == OOA_OK && p);
+    api.ac4_playback_destroy(p);
+
+    /* Mapped point (.5, 0, .625). Default attenuation and panning
+       each evaluate that position, using the delivered gain once. */
+    ooa_ac4_reader* r = create(config, OOA_OK);
+    CHECK(api.ac4_reset(r, epoch + 1) == OOA_OK);
+    push(r, packet, sizeof(packet), &b, OOA_OK, sizeof(packet));
+    CHECK(b.epoch == epoch + 1 && b.object_update_count == 1 && b.object_anchors);
+    const ooa_ac4_object_update* u = b.object_updates;
+    const double gain = pow(10., -1.5 * (.625 - .2) / .8 / 20), angle = .625 * acos(-1.) / 2;
+    CHECK(u && !u->x && !u->y && !u->z && fabs(u->gain - gain) < 1e-14);
+    double v[10];
+    CHECK(api.ac4_anchor_gains(config.trim_layout, u, b.object_zones, *b.object_divergence, b.object_widths,
+                               b.object_anchors, &screen, v, 10) == OOA_OK);
+    const double upper = gain * sin(angle) / sqrt(2.);
+    const double expected[] = {0, 0, gain * cos(angle), 0, 0, 0, upper, upper, 0, 0};
+    for (unsigned i = 0; i < 10; ++i) CHECK(fabs(v[i] - expected[i]) < 1e-13);
+    api.ac4_destroy(r);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -3105,6 +3194,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 125
     layout_trim(config, enabled);
+#endif
+#if OOA_ABI_MINOR >= 129
+    screen_trim(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;

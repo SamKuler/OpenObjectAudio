@@ -12,16 +12,12 @@ from math import hypot, isclose, isfinite
 from typing import Iterable, Iterator, Mapping, Sequence
 
 from . import CapabilityError, Error, FEATURES, OK, unsigned
-from .ac4 import Ac4Block, Ac4Interval, Anchor, ObjectUpdate, Width, Zone
+from .ac4 import Ac4Block, Ac4Interval, Anchor, ObjectUpdate, Screen, Width, Zone
 from .render import LAYOUTS, RenderedBlock, Renderer
 from .scene import ELEMENT_KINDS, AdmDirectSpeaker, Element, Endpoint, GainRamp, SceneFrame, SlotStruct, Update
 
 _BED = ELEMENT_KINDS.index("oamd_bed")
 _DYNAMIC = ELEMENT_KINDS.index("oamd_dynamic")
-
-
-class _Screen(C.Structure):
-    _fields_ = [(name, C.c_double) for name in ("origin_x", "origin_z", "width_ratio", "height_ratio")]
 
 
 @dataclass(frozen=True)
@@ -38,6 +34,9 @@ class Ac4Screen:
                 self.width_ratio / 2 <= self.origin_x <= 1 - self.width_ratio / 2 and
                 abs(self.origin_z) + self.height_ratio <= 1):
             raise ValueError("AC-4 screen must have positive dimensions and fit in the room")
+
+    def native(self) -> Screen:
+        return Screen(self.origin_x, self.origin_z, self.width_ratio, self.height_ratio)
 
 
 def _static_routes(library, layout: str, block: Ac4Block, speakers) -> dict[int, tuple[float, ...]]:
@@ -57,7 +56,7 @@ def _static_routes(library, layout: str, block: Ac4Block, speakers) -> dict[int,
     return routes
 
 
-def _zone_targets(library, layout: str, updates, screen: _Screen | None):
+def _zone_targets(library, layout: str, updates, screen: Screen | None):
     index, channels = LAYOUTS[layout]
     gains = (C.c_double * channels)()
     for u in updates:
@@ -218,7 +217,7 @@ class _BedArrays:
         return Ac4ArrayBlock(block.start_sample, (0, block.frames), tuple(outputs), members=self.members)
 
 
-def _object_windows(blocks: Iterable[Ac4Block], advance: int, layout: str) -> Iterator[Ac4Block]:
+def _object_windows(blocks: Iterable[Ac4Block], advance: int, layout: str, screen: Ac4Screen | None) -> Iterator[Ac4Block]:
     """Group unshifted events with the PCM window that will render them."""
     previous = None
     for block in blocks:
@@ -226,6 +225,8 @@ def _object_windows(blocks: Iterable[Ac4Block], advance: int, layout: str) -> It
             raise ValueError("AC-4 rendering requires object signals with bound OAMD")
         if block.trim_layout is not None and block.trim_layout != layout:
             raise ValueError("AC-4 rendering layout must match the reader's trim_layout")
+        if block.trim_screen is not None and block.trim_screen != screen:
+            raise ValueError("AC-4 rendering screen must match the reader's trim_screen")
         if advance > block.frames:
             raise ValueError("OAMD advance exceeds one decoded audio frame")
         if previous is not None:
@@ -273,7 +274,9 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     Enable bind_divergence on the reader for horizontal divergence and
     speaker zones, or bind_width for extent as well. With bind_anchors,
     screen placement precedes panning and disables snap for screen-anchored
-    updates. The default screen spans the room. Distance is metadata only.
+    updates. The reader's trim_screen supplies the default screen and must
+    match any explicit screen. Otherwise the default screen spans the room.
+    Distance is metadata only.
     Other objects use snap before divergence and width. A dedicated LFE
     feeds only the LFE speaker and is omitted on stereo.
     Set oamd_advance_samples for a measured delay of metadata relative
@@ -287,18 +290,21 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     if not isinstance(layout, str) or layout == "binaural":
         raise ValueError("AC-4 rendering requires a named loudspeaker layout")
     advance = unsigned("oamd_advance_samples", oamd_advance_samples, 32)
-    stream = _object_windows(blocks, advance, layout)
-    first = next(stream, None)
-    if first is None:
+    source = iter(blocks)
+    head = next(source, None)
+    if head is None:
         return
+    if screen is None:
+        screen = head.trim_screen
+    stream = _object_windows(chain((head,), source), advance, layout, screen)
+    first = next(stream)
     ramps: dict[int, _Ramp] = {}
     origin = 0
     zones = library._capability(FEATURES.index("ac4_oamd_zones")).supported
     divergence = library._capability(FEATURES.index("ac4_oamd_divergence")).supported
     width = library._capability(FEATURES.index("ac4_oamd_width")).supported
     anchors = library._capability(FEATURES.index("ac4_oamd_anchors")).supported
-    playback_screen = (_Screen(screen.origin_x, screen.origin_z, screen.width_ratio, screen.height_ratio)
-                       if screen is not None else None)
+    playback_screen = screen.native() if screen is not None else None
     with ExitStack() as stack:
         panner = None if zones else stack.enter_context(library.renderer(
             layout, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric"))
@@ -386,6 +392,8 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
     keeps its own ramps through switches. Output follows the selected program's
     audio frame boundaries. All programs use the same optional bed_arrays
     and Ac4ArrayBlock.members as render_objects. Start a fresh iterator after reset.
+    Each program uses its own trim_screen by default. An explicit screen
+    must match every program that binds a screen for trim.
 
     Set oamd_advance_samples to a common advance in output samples or a
     mapping from presentation ID to advance. Omitted IDs use zero. Each

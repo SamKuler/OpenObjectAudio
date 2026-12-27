@@ -84,13 +84,13 @@ public:
     }
     // Full parses the downmix for prediction only. Implicit defaults
     // belong to the selected output, just like explicit controls.
-    void set_trim_layout(detail::TrimLayout layout, std::span<const SnapSpeaker> grid, bool adaptive_core) noexcept {
+    void set_trim_target(TrimTarget target, bool adaptive_core) noexcept {
 #ifdef OOA_HAVE_AC4_AJOC
-        if (adaptive_core) return downmix_oamd_.set_trim_layout(layout, grid);
+        if (adaptive_core) return downmix_oamd_.set_trim_target(target);
 #else
         (void)adaptive_core;
 #endif
-        oamd_.set_trim_layout(layout, grid);
+        oamd_.set_trim_target(target);
     }
     [[nodiscard]] Result decode(const Input& input, bool multichannel = true, bool seven_channel = true);
     // Decode one channel group of a version-1 presentation with several

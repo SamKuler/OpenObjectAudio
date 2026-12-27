@@ -5,10 +5,11 @@ from __future__ import annotations
 from array import array
 import ctypes as C
 from dataclasses import dataclass
+from functools import partial
 from numbers import Real
 from typing import Iterable, Iterator
 
-from . import (F64, FEATURES, MPEGH_FD_ACTIVE_DOWNMIX, MPEGH_FD_BED_22_2, MPEGH_FD_DOWNMIX_EQ,
+from . import (F64, FEATURES, MPEGH_FD_ACTIVE_DOWNMIX, MPEGH_FD_BED_22_2, MPEGH_FD_BED_GROUPS, MPEGH_FD_DOWNMIX_EQ,
                MPEGH_FD_GROUP_SPREAD, MPEGH_FD_METADATA_AT_END, NEED_INPUT, OK, OUT_HEADER,
                ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
@@ -28,7 +29,7 @@ _MPEGH_FD_BED_DOWNMIX = 2048
 _NONE = 0xffffffff
 _SET_ON, _SET_MEMBER, _SET_GAIN, _SET_POSITION = 1, 2, 4, 8
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
-_OBJECT_ID_BASE = 0x100  # Bed signal IDs are CICP speaker indices plus one.
+_OBJECT_ID_BASE = 0x100  # Bed group zero uses CICP speaker indices plus one.
 _LABELS = {"front_left": "L", "front_right": "R", "centre": "C",
            "surround_left": "Ls", "surround_right": "Rs", "side_left": "Lss", "side_right": "Rss",
            "rear_left": "Lb", "rear_right": "Rb", "back_centre": "BC", "wide_left": "Lw", "wide_right": "Rw",
@@ -109,7 +110,8 @@ class Block(C.Structure):
         ("cicp_layout", U32), ("cicp_speakers", C.POINTER(U32)), ("speaker_roles", C.POINTER(U32)),
         ("object_count", U32), ("object_update_count", U32), ("object_updates", C.POINTER(ObjectUpdate)),
         ("uniform_spread", U32), ("reserved_after_spread", U32), ("object_spreads", C.POINTER(ObjectSpread)),
-        ("hoa_order", U32), ("hoa_normalization", U32), ("uniform_spread_mask", U32)]
+        ("hoa_order", U32), ("hoa_normalization", U32), ("uniform_spread_mask", U32),
+        ("bed_group_start_mask", U32)]
 
 
 @dataclass(frozen=True)
@@ -209,7 +211,9 @@ class MpeghBlock:
     cicp_speakers and speakers identify the leading bed channels by CICP index and name.
     In 22.2, LFE2 (26) and LFE3 (36) map to the scene roles lfe and lfe2.
     cicp_layout describes the output, including any selected bed downmix.
-    It is zero for an unmixed explicit list, flexible bed or object-only AU. Object
+    It is zero for an explicit list, flexible bed, multiple channel groups or object-only AU.
+    With separate_beds, bed_group_starts gives the first channel offset of each bed
+    in PCM order. It is empty without grouping or when there are no beds. Object
     signals follow the bed in the interleaved PCM. In MAE mode, PCM already
     includes group gains and mutes. In spread mode, object_uniform_spreads
     holds one flag per object in PCM order, excluding the bed. uniform_spread
@@ -241,6 +245,7 @@ class MpeghBlock:
     hoa_order: int = 0
     hoa_normalization: str | None = None
     object_uniform_spreads: tuple[bool, ...] = ()
+    bed_group_starts: tuple[int, ...] = ()
 
     def __post_init__(self):
         modes = self.object_uniform_spreads
@@ -257,17 +262,22 @@ class MpeghBlock:
     def bed_channels(self) -> int:
         return 0 if self.hoa_order else self.channels - self.object_count
 
-    def _bed(self, ids: tuple[int, ...]) -> Element:
+    def _bed(self, number: int, start: int, stop: int) -> Element:
         channels = []
-        for index, label in zip(self.cicp_speakers, self.speakers):
+        speakers = self.speakers[start:stop]
+        indices = self.cicp_speakers[start:stop]
+        # Preserve the original first-bed and object IDs. Later groups use
+        # the high bits to distinguish speakers at matching positions.
+        ids = tuple((number << 16) + index + 1 for index in indices)
+        for index, label in zip(indices, speakers):
             role = _ROLES[label]
             position = None if index == 3 else (*_ANGLES[index], 1.)
             channels.append(Speaker(role, ROLES[role], 0, position))
         # In 7.1 with ±110° and a separate rear pair the surround feeds
         # occupy the side ports. Retain their actual source directions.
-        labels = set(self.speakers)
+        labels = set(speakers)
         sides = {"Ls", "Rs", "Lb", "Rb"} <= labels and labels.isdisjoint(("Lss", "Rss"))
-        return Element(1, "direct_speakers", ids, tuple(channels), surround_side_pair=sides)
+        return Element(number + 1, "direct_speakers", ids, tuple(channels), surround_side_pair=sides)
 
     def _motions(self, ids: tuple[int, ...]) -> tuple[Update, ...]:
         # OAM reaches the target on the final sample of each interval. Anchor
@@ -305,10 +315,13 @@ class MpeghBlock:
             field = Element(1, "hoa", ids, (), hoa_components=components, hoa_normalization=self.hoa_normalization)
             return SceneFrame(self.epoch, self.sample_rate, self.start_sample, self.frames,
                               (0, self.frames), ids, planes, (field,), ())
-        bed_ids = tuple(i + 1 for i in self.cicp_speakers)
+        elements = []
+        if self.bed_channels:
+            starts = self.bed_group_starts or (0,)
+            stops = (*starts[1:], self.bed_channels)
+            elements = [self._bed(i, start, stop) for i, (start, stop) in enumerate(zip(starts, stops))]
         object_ids = tuple(_OBJECT_ID_BASE + i for i in range(self.object_count))
-        ids = bed_ids + object_ids
-        elements = [self._bed(bed_ids)] if bed_ids else []
+        ids = tuple(signal for bed in elements for signal in bed.signal_ids) + object_ids
         elements.extend(Element(i, "object", (i,), ()) for i in object_ids)
         return SceneFrame(self.epoch, self.sample_rate, self.start_sample, self.frames,
                           (0, self.frames), ids, planes, tuple(elements), self._motions(ids))
@@ -374,7 +387,7 @@ def _point(p: ObjectPoint, extent: ExtentStruct | None) -> MpeghObjectPoint:
     return MpeghObjectPoint(p.azimuth, p.elevation, p.radius, p.gain, spread)
 
 
-def _copy(block: Block) -> MpeghBlock:
+def _copy(block: Block, *, separate_beds: bool = False) -> MpeghBlock:
     fields = (block.epoch, block.access_unit, block.source_byte_offset, block.start_sample,
               block.sample_rate, block.frames, block.channels, copy_pcm(block), block.source_bytes,
               block.label, bool(block.independent), block.preroll_count, block.trim_start, block.trim_end)
@@ -401,8 +414,9 @@ def _copy(block: Block) -> MpeghBlock:
     roles = (ROLES[block.speaker_roles[i]] for i in bed)
     speakers = tuple(_LABELS[role] if role in _LABELS else _LFE_LABELS[index, role]
                      for index, role in zip(indices, roles))
+    starts = tuple(i for i in bed if block.bed_group_start_mask & (1 << i)) if separate_beds else ()
     return MpeghBlock(*fields, block.cicp_layout, indices, speakers, objects, updates,
-                      object_uniform_spreads=modes)
+                      object_uniform_spreads=modes, bed_group_starts=starts)
 
 
 class MpeghReader(_PcmReader[MpeghBlock]):
@@ -463,14 +477,17 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                  bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
                  mae: bool = False, positions: bool = False, downmix_id: int | None = None,
                  downmix_layout: int | None = None, downmix_eq: bool = False,
-                 active_downmix: bool = False, metadata_at_end: bool = False):
+                 active_downmix: bool = False, metadata_at_end: bool = False, separate_beds: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa),
+                            ("separate_beds", separate_beds),
                             ("mae", mae), ("positions", positions), ("downmix_eq", downmix_eq),
                             ("active_downmix", active_downmix), ("metadata_at_end", metadata_at_end)):
             _boolean(name, value)
         if bed + objects + hoa > 1:
             raise ValueError("bed, objects and hoa are mutually exclusive")
+        if separate_beds and (not (bed or objects) or downmix_layout is not None):
+            raise ValueError("separate_beds requires bed=True or objects=True without downmix_layout")
         if metadata_at_end and not (objects or hoa):
             raise ValueError("metadata_at_end requires objects=True or hoa=True")
         if spread and not objects:
@@ -522,6 +539,12 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 config.required_flags |= MPEGH_FD_GROUP_SPREAD
         elif objects:
             config.required_flags, feature = _MPEGH_FD_OBJECTS, "mpegh_fd_objects"
+        if separate_beds:
+            supported = library.can_decode_mpegh_bed_groups() if bed else library.can_decode_mpegh_object_bed_groups()
+            if not supported:
+                name = "mpegh_fd_bed_groups" if bed else "mpegh_fd_object_bed_groups"
+                raise CapabilityError(name, recognized=library.abi >= (1, 129))
+            config.required_flags |= MPEGH_FD_BED_GROUPS
         if metadata_at_end:
             if hoa and not library.can_decode_mpegh_hoa_at_end():
                 raise CapabilityError("mpegh_fd_hoa_at_end", recognized=library.abi >= (1, 123))
@@ -541,7 +564,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             data = buffer_for(raw_config)
             config.raw_config, config.raw_config_bytes = data, len(data)
         library.require(feature)
-        super().__init__(library, "mpegh", C.byref(config), config.epoch, Block, _copy)
+        super().__init__(library, "mpegh", C.byref(config), config.epoch, Block,
+                         partial(_copy, separate_beds=separate_beds))
 
     def decode(self, chunks: Iterable[bytes], *, preroll: int = 0) -> Iterator[MpeghBlock]:
         """Decode through EOF. Keep output AU numbers >= preroll on the original sample clock."""

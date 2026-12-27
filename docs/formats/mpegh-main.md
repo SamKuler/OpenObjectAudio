@@ -359,7 +359,7 @@ CICP 13 的两路低频依次标为 LFE2、LFE3。其 CICP 索引 26、36 对应
 
 ABI 1.113 起，`OOA_CAP_MPEGH_FD_BED` 的 `OOA_MPEGH_FD_BED_22_2_INDEXED` 子查询覆盖与 CICP 13 等价的完整索引集合。类型 1 可逐路排列这 24 个索引。类型 2 还可使用索引镜像，例如索引 36 带镜像展开为 36、26，索引 28 带镜像展开为 28、27。镜像保留频段。两类输入均按展开顺序交付，各索引恰好一次。`cicp_layout=0` 表示显式布局。纯角度无法标明这组索引。
 
-布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。其余显式列表支持索引 0–5、8–10、13–25、30、31、41、42，原样输出时要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC 与 Baseline 声床在 Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
+布局顺序和方向依据 [CICP 布局与扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts)。其余显式列表支持索引 0–5、8–10、13–25、30、31、41、42，原样输出默认要求各路的 OOA 角色互异。例如 20 和 30 均表示左后上方，方位角分别为 135° 和 110°。使用 `cicp_speakers` 区分确切位置。LC 与 Baseline 声床在 Level 1–4 的参考布局上限按[表 1](https://www.set.org.br/ijbe/ed7/artigo3.pdf#page=3)分别取 5、9、16、24 路。
 
 [配置解析](../../src/mpegh/stream.cpp)保留每个元素的类型和移位。按编码顺序从未占用位置中分配信号。声道对的第二路可跳过 `shiftChannel1 + 1` 个空位。每路独立维护频谱和重叠历史，全部元素和帧尾对齐位通过检查后一起合成。专用 LFE 仅用长窗，直接从全局增益开始，省略核心类型和 TNS 存在位。低频扬声器还可由 SCE 提供，见 [ISO/IEC 23008-9:2023](https://www.iso.org/standard/86274.html) 表 16、17 的 C6、C100 和[参考语法](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libFDK/src/FDK_tools_rom.cpp#L1118-L1137)。当前要求专用 LFE 落在低频位置、CPE 的两路均为全频。其他编码工具和未列出的配置扩展需关闭。
 
@@ -373,12 +373,29 @@ ABI 1.129 起，用 `OOA_MPEGH_FD_BED_GROUPS` 单独查询 `OOA_CAP_MPEGH_FD_BED
 
 **验证。** 对立体声、5.1、7.1、5.1.4、7.1.4 五种输出分别编排 2–6 个声道组及两组低延迟对象，变换分组次序、预卷及声道元素长度，共 68 例。裸 AU、每 5 字节分块的 MHAS 和文件工具逐字节相同。1,482,752 个干声样本值与独立余弦合成的最大绝对差小于 3.73×10⁻⁹。1,064,960 个扬声器样本值相对[对象插值公式](../../tests/mpegh_oam_render.py)的最大绝对差小于 1.27×10⁻⁸，相对 [Fraunhofer mpeghdec 4448b69](https://github.com/Fraunhofer-IIS/mpeghdec/tree/4448b69738da2fa5f2f2f2b0ce29eea32509e046) 的最大绝对差小于 6.24×10⁻⁵，参考解码器未报告错误掩盖。[文件测试](../../tests/mpegh_oam.py)另核对普通和分片 MP4 两种轨道的跨 AU 剪辑。
 
+### 保留各声床的分组边界
+
+若多个声道组含有相同扬声器，创建读取器时将 `OOA_MPEGH_FD_BED_GROUPS` 加到 `OOA_MPEGH_FD_BED` 或 `OOA_MPEGH_FD_OBJECTS`。Python 对应 `separate_beds=True`。每组内部的扬声器角色须互异。原有 MAE、对象扩散和 22.2 选项按各自的组合规则使用。[编码矩阵](#多个声道组的下混)输出一个目标声床，与保留原始分组选项互斥。
+
+C 宿主需要提供覆盖 `ooa_mpegh_block.bed_group_start_mask` 的输出容量。启用分组时，位 i 为 1 表示声床槽 i 是对应组的首路。首组从槽 0 开始，最后一组在首个对象或 PCM 末尾之前结束。单组掩码为 1，纯对象或省略选项时为 0。旧版结构的尾部填充可能覆盖该字段，调用方须先查询能力并选择该模式。详见 [C 宿主测试](../../tests/mpegh_host.c)。
+
+[ISO/IEC 23008-9:2023 表 16](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=58)中的 C102、C103 分别使用如下[自写频谱](../../tests/fixtures/mpegh_bed.py)。各组独立保留信号、合成尾部及 MAE 增益。
+
+| 配置 | 第一组 | 第二组 | CICP 扬声器索引 | 起点掩码 |
+| --- | --- | --- | --- | --- |
+| C102 | 5.1，六个 SCE | 立体声 CPE | 0、1、2、3、4、5、0、1 | `0x41` |
+| C103 | 立体声 CPE | 立体声 CPE | 0、1、0、1 | `0x05` |
+
+**对照。** C102、C103 与包含多个对象组、分组扩散、场景切换或 28 组单声道的节目共 67 例，计入重置后重播的 1,785,856 个原始信号样本值与余弦合成及组增益公式的最大绝对差小于 5.96×10⁻⁹。参考解码器只交付混合后的扬声器输出。C102、C103 分别组合 LC 或 Baseline 以及预卷开关，按各自参考布局输出 65,536 个值。[Fraunhofer mpeghdec 4448b69](https://github.com/Fraunhofer-IIS/mpeghdec/tree/4448b69738da2fa5f2f2f2b0ce29eea32509e046)与同位置线性叠加的最大绝对差约 0.00861，与[主动功率修正](#主动下混)的独立计算相差小于 6.02×10⁻⁵。
+
+要在 libooa 中执行这组主动下混，音源需另带编码矩阵。第一组用同布局单位矩阵，第二组只向同侧 L/R 各送 0 dB。对相同频谱显式选择目标 CICP 6 或 2，主动模式与独立 STFT 计算的最大绝对差小于 1.47×10⁻⁸，被动模式与直接逐样本相加的最大绝对差小于 1.38×10⁻⁸。
+
 ### 灵活声床
 
 [类型 2 布局](mpegh.md#配置与信号组)可混用 CICP 扬声器索引和角度描述，见 [ISO/IEC 23008-9:2023 §5.2.4–6](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=16)。[FD 解码器](../../src/mpegh/fd.cpp)按下列规则展开声床。
 
 - 索引沿用类型 1 的支持范围。角度按 1° 或 5° 精度解码，方位正值向左，仰角正值向上。镜像标志在当前声道之后添加方位相反、仰角相同、低频属性相同的一路。例如 (−110°, 35°) 加镜像按 31、30 展开。
-- 原样交付要求各路 OOA 角色互异。全频声道的方位与仰角须同时匹配[扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts#loudspeaker-geometry-table)中的标称值。LFE1 使用显式索引 3。角度偏离标称值、以角度描述 LFE 或角色重复时返回 `OOA_UNSUPPORTED`。屏幕专用索引保留在检查器。
+- 原样交付默认要求各路 OOA 角色互异。启用[分组边界](#保留各声床的分组边界)时按组检查。全频声道的方位与仰角须同时匹配[扬声器表](https://github.com/Fraunhofer-IIS/mpeghdec/wiki/MPEG-H-decoder-target-layouts#loudspeaker-geometry-table)中的标称值。LFE1 使用显式索引 3。角度偏离标称值、以角度描述 LFE 或角色冲突时返回 `OOA_UNSUPPORTED`。屏幕专用索引保留在检查器。
 - 选择[编码矩阵](#声床下混矩阵)时，矩阵按展开后的源顺序使用实际角度和低频属性，允许非标角度、以角度描述的 LFE 和同一角色下的不同方向。同一组内每个源扬声器只占一路。例如 20、30 可以各自用不同的增益送往同一目标。此时 `cicp_layout`、`cicp_speakers` 和 `block.scene()` 均描述目标声床。
 - 仅含一个声道组的节目要求参考布局和独立组布局展开后位置及顺序相同。原样交付时按参考布局报告 `cicp_layout`。含对象且只有一个声道组的节目按声床自身布局报告，前 B 路为展开后的声床，对象从槽 B 开始。类型 2 原样交付的布局编号为 0。声床位置在配置时确定，[MAE 位置偏移](#对象位置和下混条件)仍限动态对象。
 

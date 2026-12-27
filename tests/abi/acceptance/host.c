@@ -273,6 +273,17 @@ static void ac4_programs(const ooa_api_v1* api) {
           "ABI 1.%u, layout trim on second presentation returned %d", api->abi_minor, status);
     if (player) api->ac4_playback_destroy(player);
 #endif
+#if OOA_ABI_MINOR >= 129
+    programs[1].required_flags |= OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE | OOA_AC4_BIND_WIDTH |
+                                  OOA_AC4_BIND_ANCHORS | OOA_AC4_OAMD_SCREEN_TRIM;
+    programs[1].trim_screen = (ooa_ac4_screen){0.5, 0.125, 0.75, 0.5};
+    player = NULL;
+    status = api->ac4_playback_create(input, &player);
+    CHECK("ac4.screen_trim", api->abi_minor < 129 ? status == OOA_UNSUPPORTED && !player
+                                                  : status == OOA_OK && player,
+          "ABI 1.%u, screen trim on second presentation returned %d", api->abi_minor, status);
+    if (player) api->ac4_playback_destroy(player);
+#endif
 }
 #endif
 
@@ -343,6 +354,14 @@ static void capabilities(const ooa_api_v1* api) {
 #if OOA_ABI_MINOR >= 119
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
+#endif
+#if OOA_ABI_MINOR >= 129
+    const char* mpegh_fd_bed_groups = flag_query(api, OOA_CAP_MPEGH_FD_BED, OOA_MPEGH_FD_BED_GROUPS,
+        129, supported[OOA_CAP_MPEGH_FD_BED]);
+    const char* mpegh_fd_object_bed_groups = flag_query(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_BED_GROUPS,
+        129, supported[OOA_CAP_MPEGH_FD_OBJECTS]);
+    const char* ac4_oamd_screen_trim = flag_query(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_SCREEN_TRIM,
+        129, supported[OOA_CAP_AC4_OAMD]);
 #endif
 #if OOA_ABI_MINOR >= 128
     const char* lfe_bits = express_lfe_bits(api);
@@ -431,6 +450,11 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 129
+    printf(",\"mpegh_fd_bed_groups\":%s", mpegh_fd_bed_groups);
+    printf(",\"mpegh_fd_object_bed_groups\":%s", mpegh_fd_object_bed_groups);
+    printf(",\"ac4_oamd_screen_trim\":%s", ac4_oamd_screen_trim);
 #endif
 #if OOA_ABI_MINOR >= 128
     printf(",\"dts_express_lfe_bits\":%s", lfe_bits);

@@ -366,10 +366,11 @@ OOA_LAYOUT(ooa_mpegh_block,
     OOA_FIELD_END(cicp_layout), OOA_FIELD_END(cicp_speakers), OOA_FIELD_END(speaker_roles),
     OOA_FIELD_END(object_count), OOA_FIELD_END(object_update_count), OOA_FIELD_END(object_updates),
     OOA_FIELD_END(uniform_spread), OOA_FIELD_END(reserved_after_spread), OOA_FIELD_END(object_spreads),
-    OOA_FIELD_END(hoa_order), OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(uniform_spread_mask))
+    OOA_FIELD_END(hoa_order), OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(uniform_spread_mask),
+    OOA_FIELD_END(bed_group_start_mask))
 OOA_LAYOUT(ooa_ac4_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch),
-    OOA_FIELD_END(presentation), OOA_FIELD_END(trim_layout))
+    OOA_FIELD_END(presentation), OOA_FIELD_END(trim_layout), OOA_FIELD_END(trim_screen))
 OOA_LAYOUT(ooa_ac4_interval,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(selected_id), OOA_FIELD_END(start_sample), OOA_FIELD_END(sample_rate),

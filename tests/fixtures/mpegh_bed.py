@@ -118,6 +118,22 @@ def reference(cicp, *, preroll=False):
     return synthesize(cicp, (0, 0, 1) if preroll else (0, 1))[-2*N:]
 
 
+def separate_groups(code, *, preroll=False):
+    """ISO/IEC 23008-9 Table 16. Two distinct L/R feeds share speaker indices."""
+    from .mpegh_downmix import grouped_config
+    from .mpegh_oam import roll
+    layout, sequence = {102: (6, 'SSSSSS'), 103: (2, 'P')}[code]
+    config = grouped_config((layout, 2), reference=layout, sequence=sequence+'P', preroll=preroll)
+    data = [audio_bits(layout, i, sequence=sequence) + audio_bits(2, i, sequence='P', frequencies=(10, 11))
+            for i in (0, 1)]
+    prefix = roll(align('10' + data[0])) if preroll else ''
+    units = (align('1' + prefix + data[0]), align(('00' if preroll else '0') + data[1]))
+    # The final pair uses the same bins as the last two slots in CICP 12.
+    n = len(LAYOUTS[layout])
+    dry = [row[:n] + row[6:] for row in reference(12, preroll=preroll)]
+    return config, units, dry
+
+
 def compare(cicp, pcm, expected, *, speakers=None):
     speakers = speakers or LAYOUTS[cicp]
     row = struct.Struct(f'<{len(speakers)}f')

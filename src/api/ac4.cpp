@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
+#include "../ac4/screen.hpp"
 #include "../ac4/snap.hpp"
 #include "../oamd_trim.hpp"
 
@@ -18,6 +19,12 @@
 #include <algorithm>
 #include <array>
 #endif
+
+namespace {
+ooa::ac4::PlaybackScreen playback_screen(const ooa_ac4_screen& screen) noexcept {
+    return {screen.origin_x, screen.origin_z, screen.width_ratio, screen.height_ratio};
+}
+} // namespace
 
 struct ooa_ac4_reader {
     ooa_ac4_config config{};
@@ -60,9 +67,11 @@ struct ooa_ac4_reader {
         decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
         decoder.set_bind_width((c.required_flags & OOA_AC4_BIND_WIDTH) != 0);
         decoder.set_bind_anchors((c.required_flags & OOA_AC4_BIND_ANCHORS) != 0);
-        if (trim_layout)
-            decoder.set_trim_layout(trim_layout->counts, trim_layout->grid,
-                                    (c.required_flags & OOA_AC4_AJOC_ADAPTIVE_CORE) != 0);
+        if (trim_layout) {
+            ooa::ac4::TrimTarget target{trim_layout->counts, trim_layout->grid, {}};
+            if (c.required_flags & OOA_AC4_OAMD_SCREEN_TRIM) target.screen = playback_screen(c.trim_screen);
+            decoder.set_trim_target(target, (c.required_flags & OOA_AC4_AJOC_ADAPTIVE_CORE) != 0);
+        }
         decoder.set_allow_distributed_beds((c.required_flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS) != 0);
         decoder.set_allow_direct_lfe((c.required_flags & OOA_AC4_DIRECT_LFE) != 0);
         decoder.set_allow_direct_dual_lfe((c.required_flags & OOA_AC4_DIRECT_DUAL_LFE) != 0);
@@ -107,7 +116,8 @@ constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF |
 constexpr uint32_t slot_options = OOA_AC4_AJOC_BIND_SLOTS | OOA_AC4_DIRECT_BIND_SLOTS;
 constexpr uint32_t spatial_options = OOA_AC4_ALLOW_DISTRIBUTED_BEDS | OOA_AC4_WIDE_OBJECTS |
                                      OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE |
-                                     OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS | OOA_AC4_OAMD_LAYOUT_TRIM;
+                                     OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS | OOA_AC4_OAMD_LAYOUT_TRIM |
+                                     OOA_AC4_OAMD_SCREEN_TRIM;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
 constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE;
 constexpr uint32_t ajoc_options = OOA_AC4_AJOC_RATES | OOA_AC4_AJOC_QIN_ORDER | OOA_AC4_AJOC_BIND_SLOTS;
@@ -422,11 +432,7 @@ ooa_status OOA_CALL ac4_anchor_gains(uint32_t layout, const ooa_ac4_object_updat
                                     : !(anchor->depth_exponent > 0 && anchor->depth_exponent <= 2)) ||
         !(anchor->distance_factor == 0 || anchor->distance_factor > 1))
         return OOA_INVALID_ARGUMENT;
-    if (screen && !(screen->width_ratio > 0 && screen->height_ratio > 0 &&
-                    screen->width_ratio / 2 <= screen->origin_x &&
-                    screen->origin_x <= 1 - screen->width_ratio / 2 &&
-                    std::abs(screen->origin_z) + screen->height_ratio <= 1))
-        return OOA_INVALID_ARGUMENT;
+    if (screen && !playback_screen(*screen).valid()) return OOA_INVALID_ARGUMENT;
     if (!width || !unit(width->x) || !unit(width->y) || !unit(width->z) ||
         !p || !zone || !gains || layout == OOA_LAYOUT_CUSTOM || p->active > 1 ||
         zone->zone_mask > OOA_AC4_ZONE_PROSCENIUM_ONLY || zone->elevation > 1 || zone->snap > 1 ||
@@ -447,13 +453,8 @@ ooa_status OOA_CALL ac4_anchor_gains(uint32_t layout, const ooa_ac4_object_updat
         const bool has_height = std::ranges::any_of(target, [](const Speaker& speaker) {
             return speaker.position && speaker.position->elevation > 0;
         });
-        if (anchored && screen) {
-            const double blend = anchor->screen_factor * (1 - std::pow(p->y, anchor->depth_exponent));
-            const double sx = (x - .5) * screen->width_ratio + screen->origin_x;
-            x = std::lerp(x, sx, blend);
-            if (has_height)
-                z = std::lerp(z, z * screen->height_ratio + screen->origin_z, blend);
-        }
+        if (anchored && screen)
+            playback_screen(*screen).scale(x, p->y, z, anchor->screen_factor, anchor->depth_exponent, has_height);
         // TS 103 448 §5.1.3.2 and table 5. Extent weights still use Z on a reduced grid.
         if (has_height && !zone->elevation) z = 0;
         const bool snap = zone->snap && !anchored;
@@ -539,6 +540,12 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     const auto flags = c.required_flags & ~selector_flags;
     if ((flags & OOA_AC4_OAMD_LAYOUT_TRIM) && c.struct_size < OOA_END_FIELD(ooa_ac4_config, trim_layout))
         return OOA_ABI_MISMATCH;
+    if (flags & OOA_AC4_OAMD_SCREEN_TRIM) {
+        if (c.struct_size < OOA_END_FIELD(ooa_ac4_config, trim_screen)) return OOA_ABI_MISMATCH;
+        constexpr uint32_t required = OOA_AC4_OAMD_LAYOUT_TRIM | OOA_AC4_BIND_ANCHORS;
+        if ((flags & required) != required || !playback_screen(c.trim_screen).valid())
+            return OOA_INVALID_ARGUMENT;
+    }
     if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options |
                   spatial_options | OOA_AC4_HFR))
         return OOA_UNSUPPORTED;
