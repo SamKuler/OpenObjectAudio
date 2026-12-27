@@ -265,16 +265,15 @@ struct VirtualHull {
     OOA_PSR_INLINE auto pole(Ray<T> p, const Folds& folds, const auto& selection) const noexcept {
         std::array<T, N> gains{}, cap{};
 #ifdef OOA_PSR_QUAD
-        // Project adjacent rows together for a scalar seven-channel cap.
-        // This keeps each dot product independent and avoids paired reloads
-        // of misaligned scalar coefficients in the arm64 bearing loop.
+        // The triangles rooted on the rear edge give each front or side
+        // speaker the same base row as its mirror. Pair front with side
+        // so both projections share a vector result. The rear rows differ.
         if constexpr (std::is_same_v<T, double> && N == equator7.size()) {
-            for (unsigned i = 0; i + 1 < N; i += 2) {
-                const auto value = dot(p, pack(base[i], base[i + 1]));
-                cap[i] = value[0];
-                cap[i + 1] = value[1];
-            }
-            cap[N - 1] = dot(base[N - 1], p);
+            const auto left_pair = dot(p, pack(base[0], base[3]));
+            const auto right_pair = dot(p, pack(base[1], base[4]));
+            const auto rear_pair = dot(p, pack(base[5], base[6]));
+            cap = {left_pair[0], right_pair[0], dot(base[2], p), left_pair[1], right_pair[1],
+                   rear_pair[0], rear_pair[1]};
         } else
 #endif
             for (unsigned i = 0; i < N; ++i) cap[i] = dot(base[i], p);

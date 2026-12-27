@@ -385,7 +385,7 @@ void paired_folds(const auto& equator, const auto& hull, const auto& folds) {
 
 #ifdef OOA_PSR_QUAD
 template<PsrLayout layout>
-void adjacent_sides() {
+void adjacent_faces() {
     using namespace ooa::detail::psr;
     Accumulator scalar, grouped;
     AdjacentRays<layout> visit{grouped};
@@ -400,7 +400,7 @@ void adjacent_sides() {
         const auto check = [&](Vector p, Vector q, std::uint8_t index, bool expected) {
             RayHint hints[]{{index, 255}, {index, 255}};
             if (visit.try_pair(p, q, .19, hints) != expected)
-                throw std::runtime_error("unexpected adjacent side selection");
+                throw std::runtime_error("unexpected adjacent face selection");
             if (expected) {
                 scalar.add(layout, p, .19);
                 scalar.add(layout, q, .19);
@@ -420,6 +420,12 @@ void adjacent_sides() {
         check(p, ray(.375, -.0), i, false);
         check(ray(.625, -1. + epsilon), q, i, false);
         check(p, ray(.375, .625), i, layout == PsrLayout::surround_7_1);
+        // In one polar sector, exercise opposite edges and the strict rim.
+        const auto polar = ray(.625, -1. - 2 * interior);
+        check(polar, ray(2 * interior, -4.), i, true);
+        check(polar, ray(.375, -1. - epsilon), i, false);
+        check(polar, q, i, false);
+        check(polar, ray(.375, 1.25), i, layout == PsrLayout::surround_7_1);
     }
 }
 #endif
@@ -641,8 +647,8 @@ int main() {
         paired_folds<PsrLayout::surround_7_1>(equator7, virtual7, folds7);
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
 #ifdef OOA_PSR_QUAD
-        adjacent_sides<PsrLayout::surround_7_1>();
-        adjacent_sides<PsrLayout::surround_7_1_4>();
+        adjacent_faces<PsrLayout::surround_7_1>();
+        adjacent_faces<PsrLayout::surround_7_1_4>();
 #endif
         grouped_motion(std::nullopt);
         grouped_motion(PsrLayout::surround_5_1_4);

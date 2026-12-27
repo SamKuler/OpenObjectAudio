@@ -241,20 +241,26 @@ struct CapGrid {
 #ifdef OOA_PSR_PAIRED
             if constexpr (adjacent) {
                 if (cursor) {
-                    // Seed one column per orientation, then keep every adjacent
-                    // pair within its ring and preserve bearing order.
                     if (restart)
                         std::transform(rays.begin(), rays.begin() + count * n, cursor,
                                        [layout](const Slot& slot) { return seed_ray(layout, slot.ray); });
-                    for (unsigned i = 0; i < count; ++i) {
+                    // Successive complete rings have the same per-ray
+                    // weight. Pair across their seams in the original order.
+                    for (unsigned i = 0; i < count;) {
                         const auto* ring = rays.data() + i * n;
-                        const auto share = weights[i];
-                        for (unsigned j = 0; j < n;) {
-                            if (j + 1 < n && visit.try_pair(ring[j].ray, ring[j + 1].ray, share, cursor)) {
-                                j += 2;
+                        const auto share = weights[i++];
+                        const auto* end = ring + n;
+                        while (i < count && weights[i] == share) {
+                            ++i;
+                            end += n;
+                        }
+                        while (ring != end) {
+                            if (ring + 1 != end && visit.try_pair(ring[0].ray, ring[1].ray, share, cursor)) {
+                                ring += 2;
                                 cursor += 2;
                             } else {
-                                OOA_PSR_INLINE_CALL visit(ring[j++].ray, share, cursor++);
+                                OOA_PSR_INLINE_CALL visit(ring->ray, share, cursor++);
+                                ++ring;
                             }
                         }
                     }
@@ -488,12 +494,14 @@ struct AdjacentRays {
         };
         const auto& arc = virtual7.arcs[index];
         const Pair l = project(arc.left), r = project(arc.right), z = magnitude(p.z);
-        // Both rays must pass the scalar side's four strict interior tests.
-        if (least(minimum(minimum(l, r), minimum(z, l + r - z))) <= interior) return false;
-
+        const auto edge = minimum(l, r);
+        const auto gap = l + r - z;
+        // The two rays must be strictly inside the same side or the
+        // same polar sector. A mixed pair retries in bearing order.
+        const bool side = least(minimum(edge, minimum(z, gap))) > interior;
+        if (!side && least(minimum(edge, -gap)) <= interior) return false;
         hints[0].second = hints[1].second = index;
-        virtual7.visit_arc(index, [&, this](const auto& side_arc) {
-            auto squared = virtual7.side(folds7, side_arc, z, l, r);
+        const auto integrate = [&, this](auto squared, auto active) {
             Pair norm{};
             for (auto& gain : squared) {
                 gain *= gain;
@@ -502,12 +510,21 @@ struct AdjacentRays {
             // Normalize separately and update each speaker in bearing order.
             const Pair scale = Pair(weight) / norm;
             for (unsigned k = 0; k < squared.size(); ++k) {
-                if (!virtual7.contributes(side_arc, k)) continue;
+                if (!active(k)) continue;
                 auto& value = sum.power[pcm_plane(k)];
                 value += scale[0] * squared[k][0];
                 value += scale[1] * squared[k][1];
             }
-        });
+        };
+        if (side) {
+            virtual7.visit_arc(index, [&](const auto& side_arc) {
+                integrate(virtual7.side(folds7, side_arc, z, l, r),
+                          [&](unsigned k) { return virtual7.contributes(side_arc, k); });
+            });
+        } else {
+            integrate(virtual7.pole(Ray<Pair>{p.x, p.y, z}, folds7, virtual7.sectors[index]),
+                      PowerSum<double>::AllSpeakers{});
+        }
         sum.total += weight;
         sum.total += weight;
         return true;
