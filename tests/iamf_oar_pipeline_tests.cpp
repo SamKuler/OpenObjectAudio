@@ -175,7 +175,10 @@ void test_shared_parameter_clocks() {
         CHECK(reader.push(bytes) == IamfStatus::ok && reader.finish() == IamfStatus::ok);
         OarDiagnostic d;
         auto r = OarRenderer::create({OarTarget::surround_5_1, 48000, frame}, reader.elements(), d);
-        CHECK(r);
+        const OarRendererConfig config{OarTarget::binaural, 48000, frame};
+        auto ears = OarRenderer::create(config, reader.elements(), d, "oar-direct");
+        auto neutral = OarRenderer::create(config, reader.elements(), d, "oar-direct");
+        CHECK(r && ears && neutral);
         for (unsigned u = 0; u < 4; ++u) {
             const auto f = reader.pop();
             CHECK(f && f->unit == u && f->info.start_sample == std::int64_t(u * frame) - 137 && f->scene);
@@ -185,11 +188,26 @@ void test_shared_parameter_clocks() {
             }
             std::vector<std::vector<float>> out;
             CHECK(r->render(*f, out) == OarStatus::ok && out.size() == 6);
+            // Compare with the same object movement and bed rendered at
+            // unity. Both stages must scale the sample leaving the filter.
+            auto unity = *f;
+            for (auto& e : unity.elements) e.mix_gain.subblocks[0].values[0][0] = {};
+            unity.output_mix_gains.clear();
+            std::vector<std::vector<float>> actual, reference;
+            if (id == 100 && u == 1) {
+                auto conflict = *f;
+                conflict.elements.back().mix_gain.subblocks[0].values[0][0].end = -9;
+                CHECK(ears->render(conflict, actual) == OarStatus::invalid_argument);
+            }
+            CHECK(ears->render(*f, actual) == OarStatus::ok);
+            CHECK(neutral->render(unity, reference) == OarStatus::ok);
             constexpr unsigned signal[]{0, 1, 4, 5, 2, 3}; // L, R, C, LFE, Ls, Rs.
             for (unsigned n = 0; n < frame; ++n) {
                 const auto t = u * frame + n;
                 const double db = u < 2 ? -12.0 * t / (2 * frame) : u == 2 ? -3.0 : 0.0;
                 const double gain = std::pow(10.0, db * (id == 100 ? 2 : 1) / 20);
+                for (unsigned c = 0; c < 2; ++c)
+                    CHECK(std::abs(actual[c][n] - gain * reference[c][n]) < 2e-6);
                 for (unsigned c = 0; c < 6; ++c) {
                     double sample = tone(signal[c], t);
                     // The previous position lasts through the first sample of each unit.

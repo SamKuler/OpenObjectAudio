@@ -307,6 +307,72 @@ void impulse_responses() {
     }
 }
 
+// Four ACN 0 impulses in two sub-mixes. The first sub-mix uses one
+// linear parameter for both elements and its output. The second has
+// independent constant element levels and a Bezier output gain.
+void filtered_mix_gains() {
+    const auto files = linked_files();
+    constexpr unsigned valid = block - 17;
+    for (const auto& set : binaural_filter_sets()) {
+        std::vector<IamfElementInfo> elements;
+        IamfFrame f;
+        f.info = {0, rate, 0, block, {0, valid}};
+        constexpr unsigned pulse[]{0, valid - 1, 51, valid - 3};
+        constexpr double amplitude[]{.5, .25, -.5, .375};
+        for (unsigned i = 0; i < 4; ++i) {
+            auto& info = elements.emplace_back();
+            info.id = 10 + i;
+            info.type = IamfElementType::scene_based;
+            info.channels = 4;
+            info.sample_rate = rate;
+            info.samples_per_frame = block;
+            info.mix_gain_parameter_id = i < 2 ? 0 : 20 + i;
+            info.sub_mix = i >= 2;
+            info.binaural_filter_profile = set.iamf_profile;
+            if (i == 1) info.gain_offset_db = -6;
+            auto& e = f.elements.emplace_back();
+            e.element_id = info.id;
+            for (unsigned c = 0; c < info.channels; ++c)
+                e.planes.push_back({iamf_signal_id(info.id, c), std::vector<float>(block)});
+            e.planes[0].samples[pulse[i]] = static_cast<float>(amplitude[i]);
+            e.planes[0].samples[valid] = 1; // Codec padding.
+            e.mix_gain = constant(info.mix_gain_parameter_id, IamfParameterType::mix_gain, 0, {});
+            auto& gain = e.mix_gain.subblocks[0];
+            if (i < 2) {
+                gain.animation = IamfAnimation::linear;
+                gain.values[0][0].end = -12;
+            } else if (i == 2) {
+                gain.values[0][0].start = -6;
+            }
+        }
+        f.output_mix_gains.push_back(f.elements[0].mix_gain);
+        auto& group = f.output_mix_gains.emplace_back(constant(41, IamfParameterType::mix_gain, 0, {}));
+        group.subblocks[0].animation = IamfAnimation::bezier;
+        group.subblocks[0].values[0][0] = {-3, -3, -15, .5, block / 2};
+        OarDiagnostic d;
+        auto renderer = OarRenderer::create({OarTarget::binaural, rate, block}, elements, d);
+        CHECK(renderer && !renderer->delay_samples() && renderer->tail_samples() == set.length - 1);
+        std::vector<std::vector<float>> out, tail;
+        CHECK(renderer->render(f, out) == OarStatus::ok);
+        CHECK(renderer->drain(tail) == OarStatus::ok);
+        for (unsigned ear = 0; ear < 2; ++ear) {
+            out[ear].insert(out[ear].end(), tail[ear].begin(), tail[ear].end());
+            CHECK(out[ear].size() == block + set.length - 1);
+            const auto h = read_wave(files[set.iamf_profile][ear]).planes[0];
+            for (unsigned n = 0; n < out[ear].size(); ++n) {
+                const double t = double(std::min(n, valid - 1)) / block;
+                const double a = -24 * t, b = -3 - 24 * t * (1 - t);
+                const double db[]{a, a - 6, b - 6, b};
+                double expected = 0;
+                for (unsigned i = 0; i < 4; ++i)
+                    if (n >= pulse[i] && n - pulse[i] < h.size())
+                        expected += h[n - pulse[i]] * amplitude[i] * std::pow(10., db[i] / 20.);
+                CHECK(std::abs(out[ear][n] - expected) < 1e-6);
+            }
+        }
+    }
+}
+
 // Without a name each element keeps the set its own profile names.
 void selection() {
     IamfElementInfo info;
@@ -338,6 +404,7 @@ int main(int argc, char** argv) {
         CHECK(argc == 2);
         registry(argv[1]);
         impulse_responses();
+        filtered_mix_gains();
         selection();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

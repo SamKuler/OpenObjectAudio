@@ -159,7 +159,14 @@ struct OarRenderer::State {
     std::vector<OarChannel> channels;
     oar_layout_t target{};
     oar_t* oar{};
-    std::map<std::uint32_t, int> groups;               // IAMF sub-mix -> OAR group.
+    struct Group {
+        std::uint32_t id{};
+        bool filtered{};
+        std::optional<std::uint32_t> shared_gain;
+        std::vector<float> output_db;
+        float held_db{};
+    };
+    std::map<std::uint32_t, Group> groups; // IAMF sub-mix -> OAR group.
     std::map<std::uint32_t, std::uint32_t> offset_ids; // Element -> gain ID of its gain offset.
     std::uint32_t tail{}, position_unit{};
     bool drained{}, broken{};
@@ -202,10 +209,15 @@ struct OarRenderer::State {
             if (r != ck_oar_ok) return fail(OarStatus::invalid_argument, "position unit", r);
         }
         for (const auto& e : elements) {
-            if (!groups.contains(e.sub_mix)) {
+            const auto [it, inserted] = groups.try_emplace(e.sub_mix);
+            auto& group = it->second;
+            if (inserted) {
                 const int gid = oar_add_audio_group(oar);
                 if (gid < 0) return fail(OarStatus::unsupported, "OAR accepts at most two sub-mixes", gid, e.id);
-                groups[e.sub_mix] = gid;
+                group.id = static_cast<std::uint32_t>(gid);
+                group.shared_gain = e.mix_gain_parameter_id;
+            } else if (group.shared_gain != e.mix_gain_parameter_id) {
+                group.shared_gain.reset();
             }
             oar_audio_element_config_t ec{};
             bool filtered = true;
@@ -233,14 +245,16 @@ struct OarRenderer::State {
                     filtered = e.headphones_rendering_mode != 0;
                 }
             }
-            if (config.target == OarTarget::binaural && filtered)
+            if (config.target == OarTarget::binaural && filtered) {
+                group.filtered = true;
                 tail = std::max(tail, filter_length(e.binaural_filter_profile) - 1);
+            }
             ec.parameters.flags = def_parameter_set_flag_iamf_element_rendering_config;
             ec.parameters.element_rendering_config.headphones_rendering_mode =
                 static_cast<oar_headphones_rendering_mode_t>(e.headphones_rendering_mode);
             ec.parameters.element_rendering_config.binaural_filter_profile =
                 static_cast<oar_binaural_filter_profile_t>(e.binaural_filter_profile);
-            const int r = oar_add_audio_element(oar, static_cast<std::uint32_t>(groups[e.sub_mix]), e.id, &ec);
+            const int r = oar_add_audio_element(oar, group.id, e.id, &ec);
             if (r != ck_oar_ok) return fail(OarStatus::unsupported, "oar_add_audio_element", r, e.id);
             if (e.type == IamfElementType::channel_based && e.channels != oar_get_number_of_audio_element_channels(oar, e.id))
                 return fail(OarStatus::invalid_argument, "channel count differs from the layout", 0, e.id);
@@ -404,8 +418,42 @@ struct OarRenderer::State {
         return out;
     }
 
-    OarStatus render_block(std::vector<std::vector<float>>& planes) {
+    static std::vector<float> gain_samples(const std::vector<Segment>& parts, std::uint32_t count) {
+        std::vector<float> samples;
+        samples.reserve(count);
+        for (const auto& part : parts) {
+            const auto& v = part.values[0][0];
+            if (!part.gains_db.empty())
+                samples.insert(samples.end(), part.gains_db.begin(), part.gains_db.end());
+            else if (part.animation == IamfAnimation::step)
+                samples.insert(samples.end(), part.samples, static_cast<float>(v.start));
+            else
+                for (std::uint32_t i = 0; i < part.samples; ++i)
+                    samples.push_back(static_cast<float>(v.start + (v.end - v.start) * (double(i) / part.samples)));
+        }
+        return samples;
+    }
+
+    OarStatus render_block(std::vector<std::vector<float>>& planes, std::uint32_t begin = 0,
+                           std::uint32_t end = 0) {
         const auto n = config.block_samples;
+        // Group metadata expires after each block. Hold the last valid level
+        // through codec padding, fully trimmed blocks and the filter tail.
+        for (auto& [sub_mix, group] : groups) {
+            if (!group.filtered) continue;
+            auto& db = group.output_db;
+            db.resize(n);
+            std::fill_n(db.begin(), begin, group.held_db);
+            if (begin < end) group.held_db = db[end - 1];
+            std::fill(db.begin() + end, db.end(), group.held_db);
+            oar_metadata_t m{};
+            m.type = ck_metadata_gain;
+            m.duration = static_cast<int>(n);
+            m.gain.param_type = ck_param_multiple;
+            m.gain.gain_array = db.data();
+            const int r = oar_update_metadata(oar, group.id, &m);
+            if (r != ck_oar_ok) return fail_backend("binaural output mix gain", r);
+        }
         next_sample = detail::sample_after(next_sample, n);
         if (!head.empty()) {
             const auto pose = head.advance(next_sample);
@@ -416,7 +464,7 @@ struct OarRenderer::State {
             m.duration = static_cast<int>(n);
             int r = oar_enable_head_tracking(oar, 1);
             for (const auto& [sub_mix, group] : groups)
-                if (r == ck_oar_ok) r = oar_update_metadata(oar, static_cast<std::uint32_t>(group), &m);
+                if (r == ck_oar_ok) r = oar_update_metadata(oar, group.id, &m);
             if (r != ck_oar_ok) return fail_backend("head rotation", r);
         }
         output.assign(std::size_t(n) * channels.size(), 0.0f);
@@ -529,6 +577,7 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         std::vector<oar_metadata_t> metadata;
     };
     std::vector<Prepared> prepared;
+    for (auto& [sub_mix, group] : s.groups) group.output_db.clear();
     std::deque<std::vector<State::Segment>> parts_in_use; // Per-sample gains stay put until liboar copies them.
     for (const auto& info : s.elements) {
         const auto it = std::ranges::find(frame.elements, info.id, &IamfElementFrame::element_id);
@@ -539,7 +588,18 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         Prepared p{&info, &*it, {}};
         auto gain = State::segments(it->mix_gain, first, n);
         if (!gain) return s.fail(OarStatus::unsupported, "gain parameter outside the rendered subset", 0, info.id);
-        p.metadata = State::gain_metadata(info.mix_gain_parameter_id, parts_in_use.emplace_back(std::move(*gain)));
+        // liboar applies element gains before binaural convolution. A
+        // parameter common to the entire sub-mix can be applied after it,
+        // as specified in OAR §5, without splitting the shared filter.
+        auto& group = s.groups.at(info.sub_mix);
+        if (group.filtered && group.shared_gain) {
+            auto db = State::gain_samples(*gain, n);
+            if (group.output_db.empty()) group.output_db = std::move(db);
+            else if (group.output_db != db)
+                return s.fail(OarStatus::invalid_argument, "conflicting shared element gain", 0, info.id);
+        } else {
+            p.metadata = State::gain_metadata(info.mix_gain_parameter_id, parts_in_use.emplace_back(std::move(*gain)));
+        }
         if (info.gain_offset_db) {
             oar_metadata_t m{};
             m.type = ck_metadata_gain;
@@ -562,7 +622,7 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
         }
         prepared.push_back(std::move(p));
     }
-    std::vector<std::pair<int, std::vector<oar_metadata_t>>> group_gains;
+    std::vector<std::pair<std::uint32_t, std::vector<oar_metadata_t>>> group_gains;
     for (std::uint32_t sub_mix = 0; sub_mix < frame.output_mix_gains.size(); ++sub_mix) {
         const auto& g = frame.output_mix_gains[sub_mix];
         const auto group = s.groups.find(sub_mix);
@@ -570,7 +630,18 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
             return s.fail(OarStatus::invalid_argument, "output mix gain for a sub-mix without elements");
         auto parts = State::segments(g, first, n);
         if (!parts) return s.fail(OarStatus::unsupported, "output mix gain outside the rendered subset");
-        group_gains.emplace_back(group->second, State::gain_metadata(g.id, parts_in_use.emplace_back(std::move(*parts))));
+        if (group->second.filtered) {
+            auto& db = group->second.output_db;
+            auto level = State::gain_samples(*parts, n);
+            if (db.empty()) {
+                db = std::move(level);
+            } else {
+                for (std::uint32_t i = 0; i < n; ++i) db[i] += level[i];
+            }
+        } else {
+            auto& segments = parts_in_use.emplace_back(std::move(*parts));
+            group_gains.emplace_back(group->second.id, State::gain_metadata(g.id, segments));
+        }
     }
 
     for (const auto& p : prepared) {
@@ -592,11 +663,11 @@ OarStatus OarRenderer::render(const IamfFrame& frame, std::vector<std::vector<fl
     }
     for (auto& [group, metadata] : group_gains)
         for (auto m : metadata) {
-            const int r = oar_update_metadata(s.oar, static_cast<std::uint32_t>(group), &m);
+            const int r = oar_update_metadata(s.oar, group, &m);
             if (r != ck_oar_ok) return s.fail_backend("output mix gain", r);
         }
     s.next_sample = first;
-    const auto status = s.render_block(output);
+    const auto status = s.render_block(output, begin, end);
     if (status == OarStatus::ok) s.rendered_epoch = frame.info.epoch;
     return status;
 }
