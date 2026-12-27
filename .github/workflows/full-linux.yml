@@ -24,7 +24,8 @@ jobs:
   full:
     name: ${{ matrix.config == 'read' && 'read-only ' || matrix.config == 'adm-read' && 'ADM read-only ' || matrix.config == 'extended' && 'Extended codecs ' || '' }}${{ matrix.variant }} (${{ matrix.generator }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Instrumented builds run the full test and conformance suites in one job.
+    timeout-minutes: ${{ matrix.variant == 'sanitize' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
