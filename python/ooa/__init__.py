@@ -109,6 +109,7 @@ MPEGH_FD_OAM_GROUPS = 131072
 MPEGH_FD_GROUP_SPREAD = 262144
 MPEGH_FD_DOWNMIX_EQ = 524288
 MPEGH_FD_FIXED_SPREAD_REFRESH = 1048576
+MPEGH_FD_METADATA_AT_END = 2097152
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
@@ -663,6 +664,16 @@ class Library:
         return self.abi >= (1, 117) and bool(self._capability(
             FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_GROUPS).supported)
 
+    def can_decode_mpegh_oam_at_end(self) -> bool:
+        """Whether dependent OAM fragments may update objects on the completion AU."""
+        return self.abi >= (1, 123) and bool(self._capability(
+            FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_METADATA_AT_END).supported)
+
+    def can_decode_mpegh_hoa_at_end(self) -> bool:
+        """Whether fixed ambient HOA fragments may update gains on the completion AU."""
+        return self.abi >= (1, 123) and bool(self._capability(
+            FEATURES.index("mpegh_fd_hoa"), required_flags=MPEGH_FD_METADATA_AT_END).supported)
+
     def can_decode_mpegh_fixed_spread_refresh(self) -> bool:
         """Whether absolute OAM updates can refresh fixed nonzero spread."""
         return self.abi >= (1, 122) and bool(self._capability(
@@ -1216,6 +1227,8 @@ class Library:
                 "mpegh_fd_oam_groups": self.can_decode_mpegh_oam_groups(),
                 "mpegh_fd_group_spread": self.can_decode_mpegh_group_spread(),
                 "mpegh_fd_spread_priority": self.can_decode_mpegh_spread_priority(),
+                "mpegh_fd_oam_at_end": self.can_decode_mpegh_oam_at_end(),
+                "mpegh_fd_hoa_at_end": self.can_decode_mpegh_hoa_at_end(),
                 "mpegh_fd_fixed_spread_refresh": self.can_decode_mpegh_fixed_spread_refresh(),
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
@@ -1321,12 +1334,15 @@ class Library:
                      raw_config: bytes | bytearray | memoryview | None = None,
                      bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
                      mae: bool = False, positions: bool = False, downmix_id: int | None = None,
-                     downmix_layout: int | None = None, downmix_eq: bool = False) -> MpeghReader:
+                     downmix_layout: int | None = None, downmix_eq: bool = False,
+                     metadata_at_end: bool = False) -> MpeghReader:
         """Read MPEG-H LC FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
         with an optional preceding bed (objects=True, ABI 1.71). For object spread,
         use objects=True, spread=True (ABI 1.74). This also enables per-group
         spread modes when available (ABI 1.118). Use hoa=True alone for an ACN/N3D
         sound field (first order in ABI 1.76, up to third order in ABI 1.82).
+        Enable metadata_at_end only for sources that apply fragmented OAM
+        or fixed ambient HOA updates on the completing AU (OOA, ABI 1.123).
         This also enables directional synthesis when mpegh_fd_hoa_directions
         is available (ABI 1.83), and direct scalar vectors and layouts
         without fixed slots with mpegh_fd_hoa_vectors (ABI 1.87).
@@ -1347,7 +1363,7 @@ class Library:
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config,
                            bed=bed, objects=objects, spread=spread, hoa=hoa, mae=mae,
                            positions=positions, downmix_id=downmix_id, downmix_layout=downmix_layout,
-                           downmix_eq=downmix_eq)
+                           downmix_eq=downmix_eq, metadata_at_end=metadata_at_end)
 
     def renderer(self, layout: str | Sequence[Speaker], *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",

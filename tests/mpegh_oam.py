@@ -229,6 +229,46 @@ class ObjectAudio(ObjectFile):
         self.decode(mhas(cfg, oam.au(0, payload[:4], segment='10'),
                          oam.au(1, payload[4:], segment='01')), reject=True)
 
+    def test_fragment_completion_clock(self):
+        from fixtures import mpegh_segments
+
+        option = ('--metadata-timing', 'ooa-end')
+        for profile, fixture in (('mpegh-oam', mpegh_segments.objects), ('mpegh-hoa', mpegh_segments.field)):
+            cfg, split, plain = fixture()
+            with self.subTest(profile=profile, source='mhas'):
+                self.decode(mhas(cfg, *split), profile=profile, reject=True)
+                self.decode(mhas(cfg, *split[:2]), *option, profile=profile, reject=True)
+                info, pcm = self.decode(mhas(cfg, *split), *option, profile=profile)
+                reference, original = self.decode(mhas(cfg, *plain), profile=profile)
+                self.assertEqual(info, dict(reference, metadata_timing='ooa-end'))
+                self.assertEqual(pcm, original)
+
+            for codec in (b'mha1', b'mhm1'):
+                bare = codec == b'mha1'
+                cfg, split, plain = fixture(preroll=bare)
+                boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg) if bare else b''
+                for start in (None, 2**35 + 9):
+                    # Only 19 samples on each side of the completing AU
+                    # remain audible. The hidden fragments still take effect.
+                    def track(units, *, early=False):
+                        frames = units if bare else [packet(2, au) for au in units]
+                        if not bare:
+                            frames[0] = packet(1, cfg) + frames[0]
+                        offset = (start or 0) + (0 if early else (len(units)-2)*N - 19)
+                        return movie(frames, [N]*len(units), codec, boxes, scale=48000,
+                                     sync=[True]+[False]*(len(units)-1), start=start, edit_version=1,
+                                     edits=[(38, offset)])[0]
+
+                    with self.subTest(profile=profile, codec=codec, start=start):
+                        # A cut can end before the missing completion frame.
+                        self.decode(track(split[:-2], early=True), *MOVIE, *option, profile=profile, reject=True)
+                        _, coded = self.decode(track(plain), *TRACK, profile=profile)
+                        info, pcm = self.decode(track(split), *MOVIE, *option, profile=profile)
+                        self.assertEqual(info['frames'], 38)
+                        width = 4 * info['channels']
+                        edge = (len(split)-2)*N
+                        self.assertEqual(pcm, coded[width*(edge-19):width*(edge+19)])
+
     def test_track_and_movie_edits(self):
         for codec, grouped in product((b'mhm1', b'mha1'), (False, True)):
             bare = codec == b'mha1'

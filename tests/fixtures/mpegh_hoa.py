@@ -97,14 +97,17 @@ def frames(*, sequence='PSS', preroll=False, use_default=False, last=False):
 
 def reference(*, preroll=False):
     """Direct IMDCT, invert encoder attenuation, project each virtual direction."""
+    return project(transports(4, preroll=preroll), (FIRST, SECOND))
+
+
+def project(dry, updates):
     axes = [(1., 0., sqrt(3.), 0.)]
     for azimuth in (0., 2*pi/3, -2*pi/3):
         h = sqrt(3.) * sqrt(1. - (1./3.)**2)
         axes.append((1., h*sin(azimuth), -sqrt(3.)/3., h*cos(azimuth)))
     pcm = []
-    dry = transports(4, preroll=preroll)
     start = START
-    for frame, (changes, exceptions) in enumerate((FIRST, SECOND)):
+    for frame, (changes, exceptions) in enumerate(updates):
         for i in range(N):
             window = 1. - .5 * sin(pi * i / (2 * (N - 1)))**2
             encoder = (ldexp((.5 if flag else window) ** delta, exponent)

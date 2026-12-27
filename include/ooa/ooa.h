@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 122u
+#define OOA_ABI_MINOR 123u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2253,7 +2253,13 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
        /* ABI 1.122. Query OOA_CAP_MPEGH_FD_SPREAD with this flag alone.
           Absolute updates of fixed spread reset the width of updated
           objects and retain their height and depth. Query only. */
-       OOA_MPEGH_FD_FIXED_SPREAD_REFRESH = 1048576u };
+       OOA_MPEGH_FD_FIXED_SPREAD_REFRESH = 1048576u,
+       /* ABI 1.123. Query OOA_CAP_MPEGH_FD_OBJECTS or OOA_CAP_MPEGH_FD_HOA
+          with this flag alone. Add to object or HOA reader options to use
+          OOA's completion-AU timing for consecutive dependent fragments.
+          Earlier AUs repeat authored OAM targets or hold the last gain
+          exponents of a fully fixed ambient field. */
+       OOA_MPEGH_FD_METADATA_AT_END = 2097152u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;

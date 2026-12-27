@@ -8,8 +8,9 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Iterable, Iterator
 
-from . import (F64, FEATURES, MPEGH_FD_BED_22_2, MPEGH_FD_DOWNMIX_EQ, MPEGH_FD_GROUP_SPREAD, NEED_INPUT, OK,
-               OUT_HEADER, ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned)
+from . import (F64, FEATURES, MPEGH_FD_BED_22_2, MPEGH_FD_DOWNMIX_EQ, MPEGH_FD_GROUP_SPREAD,
+               MPEGH_FD_METADATA_AT_END, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64, CapabilityError,
+               Speaker, sized, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update, _has_field
 
@@ -449,19 +450,26 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     With downmix_eq=True (ABI 1.120), a frequency-dependent matrix holds
     one AU for lookahead. Call finish() until END to collect the last AU,
     or use decode() for automatic draining. Reset drops the pending AU.
+    For sources authored with completion-AU timing, metadata_at_end=True
+    applies dependent OAM or fixed ambient HOA fragments on their last AU.
+    A partial update at finish is reported as truncated (ABI 1.123).
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  raw_config: bytes | bytearray | memoryview | None = None,
                  bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
                  mae: bool = False, positions: bool = False, downmix_id: int | None = None,
-                 downmix_layout: int | None = None, downmix_eq: bool = False):
+                 downmix_layout: int | None = None, downmix_eq: bool = False,
+                 metadata_at_end: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa),
-                            ("mae", mae), ("positions", positions), ("downmix_eq", downmix_eq)):
+                            ("mae", mae), ("positions", positions), ("downmix_eq", downmix_eq),
+                            ("metadata_at_end", metadata_at_end)):
             _boolean(name, value)
         if bed + objects + hoa > 1:
             raise ValueError("bed, objects and hoa are mutually exclusive")
+        if metadata_at_end and not (objects or hoa):
+            raise ValueError("metadata_at_end requires objects=True or hoa=True")
         if spread and not objects:
             raise ValueError("spread requires objects=True")
         if mae and not (bed or objects):
@@ -505,6 +513,12 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 config.required_flags |= MPEGH_FD_GROUP_SPREAD
         elif objects:
             config.required_flags, feature = _MPEGH_FD_OBJECTS, "mpegh_fd_objects"
+        if metadata_at_end:
+            if hoa and not library.can_decode_mpegh_hoa_at_end():
+                raise CapabilityError("mpegh_fd_hoa_at_end", recognized=library.abi >= (1, 123))
+            if objects and not library.can_decode_mpegh_oam_at_end():
+                raise CapabilityError("mpegh_fd_oam_at_end", recognized=library.abi >= (1, 123))
+            config.required_flags |= MPEGH_FD_METADATA_AT_END
         if mae:
             config.required_flags |= _MPEGH_FD_MAE
             feature = "mpegh_fd_mae"

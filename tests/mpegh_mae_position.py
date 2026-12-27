@@ -312,6 +312,34 @@ class PositionHost(unittest.TestCase):
                         self.assertEqual(coords(update.last), (az, el, radius))
                         self.assertAlmostEqual(update.last.gain, 10**(db/20), delta=1e-12)
 
+    def test_position_changes_during_fragmented_spread(self):
+        if library.abi < (1, 123) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
+            self.skipTest('completion-AU timing requires ABI 1.123')
+        from fixtures.mpegh_segments import unit
+        cfg = oam.config(sequence='P', fragmented=True, default=1, oam=align('10' '000011' '000'))
+        scene = mae.scene([mae.group(77, (0, 1), position=True)])
+        first = align('1' + spread.FIRST + '01' + spread.SWAP + '0')
+        change = align('1' + spread.DELTA + '01' + spread.ABSOLUTE + '0')
+        # Repeat the configuration mid-block. The host changes its offset
+        # at both fragment boundaries. Only the last AU gets the new extent.
+        with position_reader(spread=True, metadata_at_end=True) as reader:
+            reader.push(packet(1, cfg))
+            reader.push(packet(3, scene))
+            seed = reader.push(packet(2, unit(0, first, '11')))[1]
+            reader.select(controls=[Control(77, position=USER)])
+            waiting = reader.push(packet(2, unit(1, change[:1], '10')))[1]
+            reader.push(packet(1, cfg))
+            reader.push(packet(3, scene))
+            reader.select(controls=[Control(77, position=AUTHORED)])
+            stop = reader.push(packet(2, unit(2, change[1:], '01')))[1]
+            self.assertIs(reader.finish(), ooa.END)
+        self.assertEqual(waiting.object_updates[0].first, seed.object_updates[-2].last)
+        self.assertEqual(stop.object_updates[0].first, waiting.object_updates[-2].last)
+        self.assertEqual(coords(waiting.object_updates[0].last), (15, 6, 1))
+        self.assertEqual(coords(stop.object_updates[0].last), (45, -6, 4))
+        self.assertEqual([u.last.spread for u in waiting.object_updates], [u.last.spread for u in seed.object_updates])
+        self.assertEqual(stop.object_updates[-1].last.spread, (60, 60, 1.5))
+
     def test_hidden_repeat_and_subsequent_position_changes(self):
         self.require_oam_reuse()
         cfg = oam.config(step=256, sequence='P')

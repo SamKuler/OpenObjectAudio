@@ -372,6 +372,54 @@ class HoaHost(unittest.TestCase):
                 reader.push(hoa.au(0, b'', prefix='0'))
             self.assertEqual(error.exception.status_name, 'corrupt')
 
+    def test_fixed_ambient_completion_clock(self):
+        if library.abi < (1, 123) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
+            self.skipTest('completion-AU timing requires ABI 1.123')
+        from fixtures.mpegh_fd import reference
+        from fixtures.mpegh_history import HISTORY
+        from fixtures.mpegh_segments import field
+        config, split, plain = field()
+        with raw(config) as reader:
+            explicit = list(reader.decode(plain))
+        # AU 1 must hold all four terminal exponents, including the
+        # previous smooth ramps. AU 2 applies both smooth and immediate changes.
+        dry = reference([pair for _, pair in HISTORY[:4]])
+        hold = ((0,) * 4, (False,) * 4)
+        expected = hoa.project([pair * 2 for pair in dry], (hoa.FIRST, hold, hoa.SECOND, hold))
+        with library.mpegh_reader(hoa=True, metadata_at_end=True) as reader:
+            stream = mhas(config, *split)
+            blocks = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
+            self.assertEqual(len(blocks), 4)
+            for i, block in enumerate(blocks):
+                self.assertEqual(block.pcm, explicit[i].pcm)
+                self.check_block(block, expected[i*N:(i+1)*N])
+            reader.reset()
+            with self.assertRaises(ooa.Error) as error:
+                list(reader.decode([mhas(config, *split[:2])]))
+            self.assertEqual(error.exception.status_name, 'truncated')
+            reader.reset()
+            # Fully trimming the stop still updates the following exponents.
+            cut = mhas(config, *split[:2]) + packet(17, b'\xa4\x00') + packet(2, split[2]) + packet(2, split[3])
+            *_, hidden, next_block = reader.decode([cut])
+            self.assertEqual((hidden.frames, next_block.start_sample), (0, 2*N))
+            self.assertEqual(next_block.pcm, explicit[-1].pcm)
+
+    def test_variable_ambient_fragment(self):
+        if library.abi < (1, 123) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
+            self.skipTest('completion-AU timing requires ABI 1.123')
+        from fixtures.mpegh_directions import Field
+        from fixtures.mpegh_segments import unit
+        config = Field(2, 0, 4).config(diff=1, fragmented=True)
+        field = VariableField(2, 0, 4)
+        change = field.metadata(True, (ambient('01', 0), EMPTY, EMPTY))
+        seed = unit(0, field.metadata(True, (EMPTY,) * 3), '11', pairs=2)
+        with library.mpegh_reader(hoa=True, input_mode='access_unit', raw_config=config,
+                                  metadata_at_end=True) as reader:
+            reader.push(seed)
+            with self.assertRaises(ooa.Error) as error:
+                reader.push(unit(1, change[:2], '10', pairs=2))
+            self.assertEqual(error.exception.status_name, 'unsupported')
+
     def test_invalid_metadata(self):
         first, _ = hoa.frames()
         # Every independent AU needs absolute exponents, even during continuous playback.

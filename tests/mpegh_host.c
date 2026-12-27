@@ -1722,6 +1722,47 @@ static void mae_offsets(unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 123
+static void metadata_at_end(unsigned enabled) {
+    /* One SCE, one 1024-sample target. The +1 azimuth update is split
+       between two successive dependent AUs, one byte in each. */
+    static const uint8_t config[] = {0x0c, 0x19, 0x00, 0x80, 0x40, 0x2d, 0x45, 0xc8, 0x00};
+    static const uint8_t seed[] = {0xc0, 0xbc, 0x50, 0x03, 0x40, 0x00, 0x01, 0x68, 0x04, 0x03, 0xae};
+    static const uint8_t start[] = {0x40, 0x31, 0x11, 0x68, 0x04, 0x03, 0xd7, 0x00};
+    static const uint8_t stop[] = {0x40, 0x2c, 0x01, 0x68, 0x04, 0x03, 0xd7, 0x00};
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .required_flags = OOA_MPEGH_FD_METADATA_AT_END,
+                          .input_mode = OOA_ACCESS_UNIT, .raw_config = config, .raw_config_bytes = sizeof(config)};
+    create(c, OOA_UNSUPPORTED);
+    c.required_flags |= OOA_MPEGH_FD_OBJECTS;
+    if (!enabled || api.abi_minor < 123) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    push(reader, seed, sizeof(seed), &b, OOA_OK, sizeof(seed));
+    push(reader, start, sizeof(start), &b, OOA_OK, sizeof(start));
+    CHECK(api.mpegh_finish(reader, &b) == OOA_TRUNCATED);
+    ooa_diagnostic d = {.struct_size = sizeof(d)};
+    CHECK(api.mpegh_diagnostic(reader, &d) == OOA_OK && d.stage == OOA_STAGE_BASE);
+    CHECK(d.source_byte_offset == sizeof(seed) + sizeof(start) && d.access_unit == 2 && d.sample == 2048);
+    CHECK(api.mpegh_reset(reader, epoch) == OOA_OK);
+    push(reader, seed, sizeof(seed), &b, OOA_OK, sizeof(seed));
+    /* Reuse the same input buffer immediately after push. */
+    uint8_t bytes[sizeof(start)];
+    memcpy(bytes, start, sizeof(start));
+    push(reader, bytes, sizeof(bytes), &b, OOA_OK, sizeof(bytes));
+    CHECK(b.object_update_count == 1 && b.object_updates[0].last.azimuth == 30);
+    memcpy(bytes, stop, sizeof(stop));
+    push(reader, bytes, sizeof(bytes), &b, OOA_OK, sizeof(bytes));
+    CHECK(b.epoch == epoch && b.access_unit == 2 && b.start_sample == 2048 && b.frames == 1024);
+    CHECK(b.object_update_count == 1 && b.object_updates[0].first.azimuth == 30 &&
+          b.object_updates[0].last.azimuth == 31.5);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+#endif
+
 #if OOA_ABI_MINOR >= 113
 static void query_only(unsigned enabled, uint32_t feature, uint32_t flag, unsigned first_minor) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature, .required_flags = flag};
@@ -1792,6 +1833,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 71
     objects(enabled);
+#endif
+#if OOA_ABI_MINOR >= 123
+    metadata_at_end(enabled);
 #endif
 #if OOA_ABI_MINOR >= 74
     spread(enabled);

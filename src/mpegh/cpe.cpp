@@ -667,14 +667,44 @@ std::string_view make_fd_prefix(const MpeghConfig& config, std::size_t preceding
 }
 
 struct FdChannels::State {
-    State(std::vector<FdElement> plan, bool lengths, std::vector<FdExtension> ext)
+    // An LC low-delay OAM update needs at most 3 framing bits per slot
+    // and 64 bits per object (presence, width, eight signed deltas and
+    // their flags). Four slots bound a block. Fixed HOA takes <= 27 bytes.
+    struct Segments {
+        std::array<std::uint8_t, 2 + 32 * ObjectMetadata::max_objects> bytes;
+        std::size_t committed{};
+
+        // Write beyond the accepted prefix. If another group or spectrum
+        // fails, a retry overwrites only this AU's uncommitted suffix.
+        std::size_t append(Extension& part) {
+            if (part.start && committed) throw "interrupted MPEG-H metadata segments"sv;
+            if (!part.start && !committed) throw "MPEG-H metadata continuation without start"sv;
+            if (part.start && part.end) return 0;
+            if (part.bytes() > bytes.size() - committed) throw "unsupported MPEG-H metadata block size"sv;
+            auto size = committed;
+            std::uint64_t byte;
+            while (part.payload->read(8, byte)) bytes[size++] = static_cast<std::uint8_t>(byte);
+            if (part.end) {
+                part.payload.emplace(std::span(bytes).first(size));
+                return 0;
+            }
+            part.payload.reset();
+            return size;
+        }
+    };
+
+    State(std::vector<FdElement> plan, bool lengths, std::vector<FdExtension> ext, bool metadata_at_end)
         : spectra(std::move(plan)), element_lengths(lengths), extensions(std::move(ext)),
-          overlap(spectra.signals.size()) {}
+          overlap(spectra.signals.size()) {
+        if (metadata_at_end)
+            segments.resize(std::ranges::count(extensions, false, &FdExtension::fill));
+    }
 
     Spectra spectra;
     bool element_lengths;
     std::vector<FdExtension> extensions;
     std::vector<Spectrum> overlap;
+    std::vector<Segments> segments;
     ooa::aac::Filterbank filterbank;
 
     void synthesize(std::size_t ch, std::span<float> pcm) noexcept {
@@ -688,8 +718,10 @@ struct FdChannels::State {
     }
 };
 
-FdChannels::FdChannels(std::vector<FdElement> elements, bool element_lengths, std::vector<FdExtension> extensions)
-    : state_(std::make_unique<State>(std::move(elements), element_lengths, std::move(extensions))) {}
+FdChannels::FdChannels(std::vector<FdElement> elements, bool element_lengths,
+                       std::vector<FdExtension> extensions, bool metadata_at_end)
+    : state_(std::make_unique<State>(std::move(elements), element_lengths, std::move(extensions),
+                                     metadata_at_end)) {}
 FdChannels::~FdChannels() = default;
 FdChannels::FdChannels(FdChannels&&) noexcept = default;
 FdChannels& FdChannels::operator=(FdChannels&&) noexcept = default;
@@ -697,6 +729,11 @@ FdChannels& FdChannels::operator=(FdChannels&&) noexcept = default;
 void FdChannels::reset() noexcept {
     state_->spectra.reset();
     for (auto& tail : state_->overlap) tail = {};
+    for (auto& segment : state_->segments) segment.committed = 0;
+}
+
+bool FdChannels::assembling_metadata() const noexcept {
+    return std::ranges::any_of(state_->segments, [](const auto& segment) { return segment.committed; });
 }
 
 void FdChannels::copy_overlap(std::span<float> interleaved) const noexcept {
@@ -713,6 +750,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     if (interleaved.size() != n * (hoa ? hoa->channels() : channels)) return "invalid MPEG-H PCM extent";
     // Each OAM describes at least one signal. HOA uses a single payload.
     std::array<std::optional<BitReader>, ObjectMetadata::max_objects> metadata;
+    std::array<std::size_t, ObjectMetadata::max_objects> pending;
     std::size_t groups{};
     auto ext = state_->extensions.begin();
     for (std::size_t i = 0;; ++i) {
@@ -722,9 +760,11 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
             if (const auto error = read_extension(bits, e.default_bytes, e.segment_flags, block); !error.empty())
                 return error;
             if (e.fill) continue;
-            if (!block.start || !block.end) return "unsupported MPEG-H metadata spanning access units";
+            if ((!block.start || !block.end) && (state_->segments.empty() || independent))
+                return "unsupported MPEG-H metadata spanning access units";
+            if (!state_->segments.empty()) pending[groups] = state_->segments[groups].append(block);
             if (block.bytes()) metadata[groups] = block.payload;
-            else if (!oam || independent)
+            else if (block.end && (!oam || independent))
                 return block.payload ? "invalid MPEG-H metadata length" : "unsupported missing MPEG-H metadata element";
             ++groups;
         }
@@ -744,8 +784,12 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     }
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         return "invalid MPEG-H frame padding";
-    if (hoa) hoa->decode(*metadata.front(), independent);
-    else if (oam) oam->decode(std::span(metadata).first(groups), independent);
+    if (hoa) {
+        if (metadata.front()) hoa->decode(*metadata.front(), independent);
+        else hoa->hold_ambient();
+    } else if (oam) oam->decode(std::span(metadata).first(groups), independent);
+    for (std::size_t i = 0; i < state_->segments.size(); ++i)
+        state_->segments[i].committed = pending[i];
     for (std::size_t ch = 0; ch < channels; ++ch)
         state_->synthesize(ch, interleaved);
     spectra.commit();

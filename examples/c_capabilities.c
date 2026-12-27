@@ -140,6 +140,10 @@ int main(void) {
         supports(&api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS) ? "true" : "false");
     printf(",\"mpegh_fd_downmix_eq\":%s", api.abi_minor >= 120 &&
         supports(&api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_DOWNMIX_EQ) ? "true" : "false");
+    printf(",\"mpegh_fd_oam_at_end\":%s", api.abi_minor >= 123 &&
+        supports(&api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_METADATA_AT_END) ? "true" : "false");
+    printf(",\"mpegh_fd_hoa_at_end\":%s", api.abi_minor >= 123 &&
+        supports(&api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_METADATA_AT_END) ? "true" : "false");
     printf(",\"mpegh_fd_fixed_spread_refresh\":%s", api.abi_minor >= 122 &&
         supports(&api, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_FIXED_SPREAD_REFRESH) ? "true" : "false");
     printf(",\"mpegh_fd_spread_priority\":%s", api.abi_minor >= 121 &&

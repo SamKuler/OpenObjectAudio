@@ -1049,6 +1049,95 @@ class MpeghHost(unittest.TestCase):
                         self.check_object_updates(blocks[4], 0, (last, after), (N,))
                         self.check_object_updates(blocks[5], 0, (after, after), (N,))
 
+    def test_fragmented_object_clock(self):
+        if library.abi < (1, 123) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
+            self.skipTest('completion-AU timing requires ABI 1.123')
+        from fixtures.mpegh_segments import objects
+        config, split, plain = objects(preroll=True)
+        options = dict(input_mode='access_unit', raw_config=config, objects=True)
+        with library.mpegh_reader(**options) as reader:
+            explicit = list(reader.decode(plain))
+        with library.mpegh_reader(**options, metadata_at_end=True) as reader:
+            full = list(reader.decode(split))
+        self.assertEqual(len(full), 5)
+        dry = reference([HISTORY[0][1], *(pair for _, pair in HISTORY[:5])])[N:]
+        for i, block in enumerate(full):
+            self.assertEqual(block.pcm, explicit[i].pcm)
+            self.assertEqual(block.object_updates, explicit[i].object_updates)
+            self.check_reference(block, dry[i*N:(i+1)*N], (), objects=2)
+            if i < 3:
+                self.check_object_updates(block, 0, (oam.MIDDLE, oam.START, oam.MIDDLE))
+            else:
+                self.check_object_updates(block, 0, (oam.MIDDLE if i == 3 else oam.END, oam.MOVED, oam.END))
+
+        # Drop the whole stop AU. The next AU must still replay its new
+        # targets. The clock and byte offsets belong to the individual packets.
+        cuts = ((0, 0), (318, 0), (0, 19), (N, 0), (0, 0))
+        stream, ranges = trimmed_mhas(config, split, cuts)
+        with library.mpegh_reader(objects=True, metadata_at_end=True) as reader:
+            blocks = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
+        self.assertEqual(len(blocks), 5)
+        clock = 0
+        for i, (block, (head, tail)) in enumerate(zip(blocks, cuts)):
+            self.assertEqual((block.source_byte_offset, block.source_bytes), ranges[i])
+            self.assertEqual((block.access_unit, block.start_sample), (i, clock))
+            self.assertEqual(block.pcm, full[i].pcm[2*head:2*(N-tail)])
+            self.assertEqual(block.object_updates, full[i].object_updates)
+            clock += N - head - tail
+
+    def test_fragment_interruptions(self):
+        if library.abi < (1, 123) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
+            self.skipTest('completion-AU timing requires ABI 1.123')
+        from fixtures.mpegh_segments import objects, unit
+        config, split, _ = objects()
+        first, change = oam.metadata()
+        with library.mpegh_reader(objects=True, metadata_at_end=True, input_mode='access_unit',
+                                  raw_config=config) as reader:
+            for prefix, bad, status in (
+                    (0, unit(0, first[:2], '10'), 'unsupported'),
+                    (1, unit(1, change, '01'), 'corrupt'),
+                    (1, unit(1, change, '00'), 'corrupt'),
+                    (2, unit(2, None, ''), 'corrupt'),
+                    (2, unit(2, b'', ''), 'corrupt'),
+                    (2, unit(2, change, '11'), 'corrupt'),
+                    (2, unit(2, change, '10'), 'corrupt'),
+                    (2, unit(0, first, '11'), 'corrupt'),
+                    (2, unit(2, change[1:-1], '01'), 'corrupt')):
+                with self.subTest(prefix=prefix, bad=bad.hex()):
+                    reader.reset()
+                    with self.assertRaises(ooa.Error) as error:
+                        list(reader.decode([*split[:prefix], bad]))
+                    self.assertEqual(error.exception.status_name, status)
+                    self.assertEqual(error.exception.diagnostic['access_unit'], prefix)
+
+    def test_maximum_fragmented_trajectory(self):
+        if library.abi < (1, 123) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
+            self.skipTest('completion-AU timing requires ABI 1.123')
+        from fixtures.mpegh_segments import unit
+        # LC Level 4, 28 signals. Shared, variable initial fields include
+        # three-axis spread and priority. Use every delta in all four slots.
+        config = oam.config(sequence='P' * 14, fragmented=True, oam=align('10' '000011' '010'))
+        fields = ('00000000', '000000', '0011', '0100000', '0' * 16, '101')
+        first = align('11' + ''.join('01' + f for f in fields) + '000')
+        tail = ''.join('1' + '0' * n for n in (7, 5, 8, 8, 6, 5, 4))
+        unchanged = '11111' + oam.word(0, 9) + tail
+        moved = '11111' + oam.word(1, 9) + tail
+        change = align(('100' + unchanged * 28) * 3 + '100' + unchanged * 27 + moved)
+        parts = [unit(0, first, '11', pairs=14)]
+        for i, flags in enumerate(('10', '00', '00', '01')):
+            parts.append(unit(i+1, change[225*i:225*(i+1)], flags, pairs=14))
+        with library.mpegh_reader(objects=True, spread=True, metadata_at_end=True, input_mode='access_unit',
+                                  raw_config=config) as reader:
+            *_, stop = reader.decode(parts)
+            self.assertEqual((stop.channels, len(stop.object_updates)), (28, 112))
+            self.assertEqual([u.last.azimuth for u in stop.object_updates], [0.] * 111 + [1.5])
+            reader.reset()
+            parts[-1] = unit(4, change[675:] + b'\0', '01', pairs=14)
+            with self.assertRaises(ooa.Error) as error:
+                list(reader.decode(parts))
+            self.assertEqual((error.exception.status_name, error.exception.diagnostic['access_unit']),
+                             ('unsupported', 4))
+
     def require_priority(self):
         self.require_objects()
         if library.abi < (1, 115):

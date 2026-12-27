@@ -58,6 +58,32 @@ class MixedObjects(unittest.TestCase):
                 peak = max(peak, error)
         return peak
 
+    def test_completion_au_pan(self):
+        if library.abi < (1, 123) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
+            self.skipTest('completion-AU timing requires ABI 1.123')
+        from fixtures.mpegh_fd import reference as cosine
+        from fixtures.mpegh_history import HISTORY
+        from fixtures.mpegh_segments import unit
+        config = oam.config(sequence='P', step=N, fragmented=True, default=1)
+        left, right = (20, 0, 3, 32), (-20, 0, 3, 32)
+        seed = align(oam.intra((left, right)))
+        swap = align(oam.intra((right, left)))
+        raw = [unit(0, seed, '11'), unit(1, swap[:1], '10'), unit(2, swap[1:], '01'), unit(3, None, '')]
+        dry = cosine([pair for _, pair in HISTORY[:4]])
+        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=config,
+                                  metadata_at_end=True) as reader, \
+                library.renderer('2.0', sample_rate=48000) as renderer:
+            blocks = list(reader.decode(raw))
+            self.assertEqual(len(blocks), 4)
+            # Both objects exchange speakers during AU 2, then stay put.
+            for i, block in enumerate(blocks):
+                planes = renderer.process(block.scene()).planes
+                for n in range(N):
+                    x, y = dry[i*N+n]
+                    t = min(1., max(0., (i*N+n+1-2*N)/N))
+                    self.assertAlmostEqual(planes[0][n], (1-t)*x+t*y, delta=1e-7)
+                    self.assertAlmostEqual(planes[1][n], t*x+(1-t)*y, delta=1e-7)
+
     def test_group_clocks_and_rendered_samples(self):
         # The pair reaches one endpoint at sample 255 and trades sides
         # by 767. Z holds on R, then traverses the full second AU to L.

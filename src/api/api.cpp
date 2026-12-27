@@ -34,6 +34,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
         !(q.feature == OOA_CAP_AC4_DIRECT_LFE && q.required_flags == OOA_AC4_DIRECT_DUAL_LFE) &&
         !((q.feature == OOA_CAP_AC4_DIRECT_SLOTS || q.feature == OOA_CAP_AC4_AJOC_SLOTS) &&
           q.required_flags == OOA_AC4_WIDE_OBJECTS) &&
+        !((q.feature == OOA_CAP_MPEGH_FD_OBJECTS || q.feature == OOA_CAP_MPEGH_FD_HOA) &&
+          q.required_flags == OOA_MPEGH_FD_METADATA_AT_END) &&
         !(q.feature == OOA_CAP_MPEGH_FD_OBJECTS &&
           (q.required_flags == OOA_MPEGH_FD_OAM_REUSE || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY ||
            q.required_flags == OOA_MPEGH_FD_OAM_GROUPS)) &&

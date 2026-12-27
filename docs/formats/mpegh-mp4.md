@@ -7,7 +7,7 @@ ooa streams inspect mpegh movie.mp4 --coded-stream 1
 
 两条命令都按 `moov` 中所有轨道的顺序从 0 编号。示例读取第二轨。单流 `mhm1` 轨按编码顺序为每个 MHAS 包输出一行 JSON。`mhas` 显示包头和容器位置，`mpegh` 另列[配置、场景和裁剪信息](mpegh.md)。在 MP4 输入下两者均先检查整个样本及其帧内配置，样本结构通过后再逐包输出。
 
-`inspect mpegh` 还接受 [`mha1` 裸帧轨](#mha1-独立配置和音频帧)，每个样本输出一行 JSON。两种轨道均可追加 [`--metadata hex`](mpegh.md#oam-与-hoa-原始载荷)，按编码顺序提取 OAM 与 HOA 的原始字节。分片 MP4 可跨 `moof` 追踪片段，单独从续片所在的同步样本开始读取会缺少首片。
+`inspect mpegh` 还接受 [`mha1` 裸帧轨](#mha1-独立配置和音频帧)，每个样本输出一行 JSON。两种轨道均可追加 [`--metadata hex`](mpegh.md#oam-与-hoa-原始载荷)，按编码顺序提取 OAM 与 HOA 的原始字节。分片 MP4 可跨 `moof` 追踪片段，单独从续片所在的同步样本开始读取会缺少首片。解码时可显式选择[末片时钟](mpegh-main.md#跨-au-元数据时钟)。同一块的所有片段须位于连续的相依 AU，因而须在下一同步样本之前收齐。
 
 ## mhm1 样本与时钟
 

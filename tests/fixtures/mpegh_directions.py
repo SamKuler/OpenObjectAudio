@@ -42,7 +42,7 @@ class Field:
         pairs, single = divmod(self.transports - len(prefix), 2)
         return prefix + 'P'*pairs + 'S'*single
 
-    def config(self, *, level=13, diff=0, phase=False, prediction=1, preroll=False):
+    def config(self, *, level=13, diff=0, phase=False, prediction=1, preroll=False, fragmented=False):
         # HOADecoderConfig, ISO/IEC 23008-3:2019/Amd.1 Table 188.
         head = f'{self.order:03b}00{self.minimum+1:03b}1'
         width = (self.order - self.minimum).bit_length()
@@ -52,7 +52,7 @@ class Field:
             vq += str(int(phase))
         descriptor = align(head + spatial + vq + f'{prediction:02b}00110000')
         return hoa.config(hoa=descriptor, sequence=self.sequence, preroll=preroll,
-                          level=level, reference=2)
+                          level=level, reference=2, fragmented=fragmented)
 
     def payload(self, index, ids, *, absolute=None, predict=False):
         # Extra channels carry type, ActiveDirsIds and gain in that order.

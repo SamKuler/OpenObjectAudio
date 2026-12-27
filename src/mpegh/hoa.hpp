@@ -161,6 +161,14 @@ public:
         has_vector_ = has_vector;
     }
 
+    // OOA completion-AU timing: a fixed field between fragments is
+    // equivalent to coding zero gain changes from the previous endpoints.
+    void hold_ambient() {
+        using namespace std::string_view_literals;
+        if (!slots_.empty()) throw "unsupported fragmented MPEG-H HOA with variable transports"sv;
+        for (auto& g : gains_) g.first = g.last;
+    }
+
     // In-place on one complete 1024-sample interleaved AU, before truncation.
     void synthesize(std::span<float> interleaved) const noexcept {
         constexpr double a = std::numbers::sqrt2;

@@ -285,6 +285,12 @@ static void capabilities(const ooa_api_v1* api) {
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
 #endif
+#if OOA_ABI_MINOR >= 123
+    const char* oam_end = flag_query(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_METADATA_AT_END,
+                                     123, supported[OOA_CAP_MPEGH_FD_OBJECTS]);
+    const char* hoa_end = flag_query(api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_METADATA_AT_END,
+                                     123, supported[OOA_CAP_MPEGH_FD_HOA]);
+#endif
 #if OOA_ABI_MINOR >= 122
     const char* refresh = flag_query(api, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_FIXED_SPREAD_REFRESH,
                                      122, supported[OOA_CAP_MPEGH_FD_SPREAD]);
@@ -334,6 +340,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 123
+    printf(",\"mpegh_fd_oam_at_end\":%s,\"mpegh_fd_hoa_at_end\":%s", oam_end, hoa_end);
 #endif
 #if OOA_ABI_MINOR >= 122
     printf(",\"mpegh_fd_fixed_spread_refresh\":%s", refresh);

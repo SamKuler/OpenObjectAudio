@@ -1938,9 +1938,9 @@ const char* mpegh_speaker(SpeakerRole role, std::uint32_t index) {
 void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* output,
                   mpegh::FdDecoder::Mode mode, std::optional<mpegh::InteractionOptions> mae,
                   std::optional<unsigned> downmix_layout, std::uint64_t preroll, bool movie_time,
-                  bool mix_earcons, bool downmix_eq, std::ostream& summary) {
+                  bool mix_earcons, bool downmix_eq, bool metadata_at_end, std::ostream& summary) {
     const bool direct_bed = mode == mpegh::FdDecoder::Mode::bed && !mae && !downmix_layout;
-    mpegh::FdDecoder decoder(mode, mae, downmix_layout, direct_bed, downmix_eq);
+    mpegh::FdDecoder decoder(mode, mae, downmix_layout, direct_bed, downmix_eq, metadata_at_end);
     PcmExport sink{output, preroll};
     std::uint64_t preframes{}, dependent{};
     mpegh::EarconMix mixer;
@@ -2023,18 +2023,24 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
                         fail(sample.offset, "expected independent mha1 sync sample with AudioPreRoll");
                     emit(sample, audio, sample.offset);
                 }
-                return;
+            } else {
+                visit_mhm1_samples(track, read, mix_earcons, [&](const auto& sample, const auto& reader, std::uint64_t offset) {
+                    const auto* cue = mix_earcons ? timed_earcon(reader) : nullptr;
+                    // The sample reader ensures exactly one audio packet.
+                    for (const auto& item : reader.packets) {
+                        const auto pos = sample.offset + (item.offset - offset);
+                        const auto event = decoder.accept(item.packet, item.event);
+                        if (!event.error.empty()) fail(pos, event.error);
+                        if (event.input_frames) emit(sample, event, pos, cue);
+                    }
+                });
             }
-            visit_mhm1_samples(track, read, mix_earcons, [&](const auto& sample, const auto& reader, std::uint64_t offset) {
-                const auto* cue = mix_earcons ? timed_earcon(reader) : nullptr;
-                // The sample reader ensures exactly one audio packet.
-                for (const auto& item : reader.packets) {
-                    const auto pos = sample.offset + (item.offset - offset);
-                    const auto event = decoder.accept(item.packet, item.event);
-                    if (!event.error.empty()) fail(pos, event.error);
-                    if (event.input_frames) emit(sample, event, pos, cue);
-                }
-            });
+            // Raw sample entries and pre-indexed MHAS both need the FD
+            // decoder's end check, even if the timeline trims the last AU.
+            if (const auto error = decoder.finish(); !error.empty()) {
+                const auto& last = track.samples.back();
+                fail(last.offset + last.size, error);
+            }
         });
     }
     if (const auto last = decoder.drain(); last.ready)
@@ -2043,6 +2049,7 @@ void decode_mpegh(const char* path, std::optional<unsigned> stream, std::FILE* o
                        : decoder.object_count() ? "mpegh_oam_fd"
                        : decoder.cicp_layout() == 2 && !decoder.downmix_id() ? "mpegh_stereo_fd" : "mpegh_bed_fd";
     summary << R"({"profile":")" << profile << R"(","sample_rate":48000,"channels":)" << decoder.channels();
+    if (metadata_at_end) summary << R"(,"metadata_timing":"ooa-end")";
     if (mix_earcons)
         summary << R"(,"earcon_mix":"ooa-v1","earcon_packets":)" << packets
                 << R"(,"earcon_sequences":)" << sequences << R"(,"earcon_source_frames":)" << cue_frames;
@@ -2669,7 +2676,7 @@ constexpr const char* usage =
     "    channel groups in the presentation layout. DB is the user gain in [-inf, 0], AU counts transmission frames.\n"
 #endif
 #ifdef OOA_HAVE_MPEGH_FD
-    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP [--downmix-eq]] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
+    "ooa streams decode mpegh-fd|mpegh-oam|mpegh-oam-spread|mpegh-hoa|mpegh-mae|mpegh-oam-mae INPUT NEW.f32le [--downmix-id N] [--downmix-layout CICP [--downmix-eq]] [--metadata-timing ooa-end] [--preroll N] [--coded-stream MP4_TRACK [--timeline coded|movie]]\n"
     "    48 kHz MPEG-H LC FD. Loudspeaker bed or dry objects with an optional bed.\n"
     "    MHAS or single-stream mhm1/mha1. Use mpegh-oam-spread for OAM spread metadata. mpegh-hoa exports ACN/N3D (orders 1-3).\n"
 #ifdef OOA_HAVE_MPEGH_FDP
@@ -2691,6 +2698,7 @@ constexpr const char* usage =
     "    mpegh-fd exports 22.2 in CICP 13 table order or the declared order of its 24 indices.\n"
     "    LFE2 (26) and LFE3 (36) keep their identities in either order.\n"
     "    mpegh-fd --downmix-layout CICP applies a coded passive bed matrix to a smaller speaker layout.\n"
+    "    --metadata-timing ooa-end applies dependent OAM or fixed ambient HOA updates on their last fragment.\n"
     "    --downmix-eq enables frequency-selective input EQ and compensates the filter delay.\n"
     "    mpegh-fd and mpegh-mae accept --earcon-mix ooa-v1 for timed MHAS or mhm1 cues on speaker beds.\n"
 #endif
@@ -2881,7 +2889,7 @@ int ooa_streams_main(int argc, char** argv) {
     const bool decoding = fd || asf || (action == "decode" && (native_core || express || ace || xll));
     std::optional<std::uint64_t> preroll;
     std::optional<unsigned> downmix_id, downmix_layout;
-    bool downmix_eq{};
+    bool downmix_eq{}, metadata_at_end{};
     std::optional<bool> movie_time;
     const bool pack_uhd = packing && format == "dts-uhd";
     const bool pack_core = packing && format == "dts-compatible";
@@ -2902,7 +2910,8 @@ int ooa_streams_main(int argc, char** argv) {
     const bool resync = unpacking && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
     if (resync) --argc;
     const auto is_option = [](std::string_view arg) {
-        return arg == "--metadata" || arg == "--assignment" || arg == "--timeline" || arg == "--downmix-id" ||
+        return arg == "--metadata" || arg == "--metadata-timing" || arg == "--assignment" ||
+               arg == "--timeline" || arg == "--downmix-id" ||
                arg == "--earcon-mix" || arg == "--downmix-layout" || arg == "--downmix-eq" ||
                arg == "--preroll" || arg == "--coded-stream" ||
                arg == "--presentation" || arg == "--presentation-id" || arg == "--mix-drc" || arg == "--joint-coding" ||
@@ -2944,6 +2953,14 @@ int ooa_streams_main(int argc, char** argv) {
             return 2;
         }
         ++next;
+        if (fd && !metadata_at_end && std::string_view(argv[i]) == "--metadata-timing") {
+            if (std::string_view(argv[i + 1]) != "ooa-end" || format == "mpegh-fd" || format == "mpegh-mae") {
+                std::cerr << "expected --metadata-timing ooa-end with MPEG-H objects or HOA\n";
+                return 2;
+            }
+            metadata_at_end = true;
+            continue;
+        }
         if (inspecting && format == "mpegh" && !metadata_hex && std::string_view(argv[i]) == "--metadata") {
             if (std::string_view(argv[i + 1]) != "hex") {
                 std::cerr << "expected --metadata hex\n";
@@ -3289,7 +3306,7 @@ int ooa_streams_main(int argc, char** argv) {
                             : format == "mpegh-oam-spread" ? Mode::group_spread
                             : format == "mpegh-oam" || format == "mpegh-oam-mae" ? Mode::objects : Mode::bed;
             decode_mpegh(argv[3], stream, output, mode, mae, downmix_layout, preroll.value_or(0),
-                         movie_time.value_or(false), mix_earcons, downmix_eq, summary);
+                         movie_time.value_or(false), mix_earcons, downmix_eq, metadata_at_end, summary);
 #endif
 #ifdef OOA_HAVE_AC4_ASF
         } else if (asf && format == "ac4-mix") {

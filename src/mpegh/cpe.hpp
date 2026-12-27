@@ -35,11 +35,12 @@ struct FdExtension {
 class FdChannels {
 public:
     explicit FdChannels(std::vector<FdElement> elements, bool element_lengths = false,
-                        std::vector<FdExtension> extensions = {});
+                        std::vector<FdExtension> extensions = {}, bool metadata_at_end = false);
     ~FdChannels();
     FdChannels(FdChannels&&) noexcept;
     FdChannels& operator=(FdChannels&&) noexcept;
     void reset() noexcept;
+    [[nodiscard]] bool assembling_metadata() const noexcept;
     // Unwindowed future spectrum is zero at EOF. The audible continuation
     // of the final decoded frame is its already-windowed IMDCT overlap.
     void copy_overlap(std::span<float> interleaved) const noexcept;

@@ -452,6 +452,42 @@ void object_group_retry() {
     compare(pcm, 1, wave({{6, 1, 184}}), wave({{7, -2, 180}}));
 }
 
+void fragmented_group_retry() {
+    // Two independent OAM groups begin +1 and -2 azimuth updates in
+    // parallel. A bad stop for the second group adds a whole padding byte.
+    // Each SCE resets arithmetic and sends the same spectrum in every AU.
+    constexpr std::uint8_t config[]{0xc8};
+    constexpr std::uint8_t seed[]{
+        0xc0, 0xbc, 0x50, 0x03, 0x40, 0x00, 0x01, 0x68, 0x04, 0x03, 0xae, 0x81, 0x7f, 0x60,
+        0x06, 0x80, 0x00, 0x02, 0xd0, 0x08, 0x06, 0xdf, 0xe0};
+    constexpr std::uint8_t start[]{
+        0x40, 0x31, 0x11, 0x68, 0x04, 0x03, 0xd7, 0x40, 0x31, 0x19, 0x68, 0x04, 0x03, 0xb7, 0xf8};
+    constexpr std::uint8_t stop[]{
+        0x40, 0x2c, 0x01, 0x68, 0x04, 0x03, 0xd7, 0x40, 0x28, 0x01, 0x68, 0x04, 0x03, 0xb7, 0xf8};
+    constexpr std::uint8_t bad[]{
+        0x40, 0x2c, 0x01, 0x68, 0x04, 0x03, 0xd7, 0x40, 0x48, 0x00, 0x01, 0x68, 0x04, 0x03, 0xb7, 0xf8};
+    ooa::mpegh::ObjectMetadata objects(0, false);
+    CHECK(objects.add_group(config, {0, 1}, 1).empty());
+    CHECK(objects.add_group(config, {0, 1}, 1).empty());
+    FdChannels decoder({{Kind::single, 0}, {Kind::single, 1}}, false, {{0, 0, false, true}, {1, 0, false, true}}, true);
+    Pcm pcm;
+    CHECK(decoder.decode(payload(seed), pcm, true, &objects).empty());
+    CHECK(!decoder.decode(payload(std::span(start).first<13>()), pcm, false, &objects).empty());
+    CHECK(!decoder.assembling_metadata());
+    CHECK(decoder.decode(payload(start), pcm, false, &objects).empty());
+    CHECK(objects.ramps()[0].last.azimuth == 30 && objects.ramps()[1].last.azimuth == -30);
+    const auto steady = pcm;
+    CHECK(!decoder.decode(payload(bad), pcm, false, &objects).empty());
+    CHECK(decoder.assembling_metadata());
+    CHECK(decoder.decode(payload(stop), pcm, false, &objects).empty());
+    CHECK(!decoder.assembling_metadata());
+    CHECK(pcm == steady);
+    const auto ramps = objects.ramps();
+    CHECK(ramps.size() == 2);
+    CHECK(ramps[0].first.azimuth == 30 && ramps[0].last.azimuth == 31.5);
+    CHECK(ramps[1].first.azimuth == -30 && ramps[1].last.azimuth == -33);
+}
+
 void metadata_prefix_retry() {
     // A CPE, one fragmented OAM payload and an SCE. The CPEs use
     // fixtures/mpegh_windows.py UNITS[6,0,1] and mpegh_history.py HISTORY[1].
@@ -601,6 +637,7 @@ int main() {
     repeated_object_targets();
     priority_spread_retry();
     object_group_retry();
+    fragmented_group_retry();
     metadata_prefix_retry();
     arithmetic_bounds();
 }

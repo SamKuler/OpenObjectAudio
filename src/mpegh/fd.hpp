@@ -33,9 +33,9 @@ public:
     // downmix_layout selects a coded passive matrix by its CICP target.
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
                        std::optional<unsigned> downmix_layout = {}, bool allow_22_2 = false,
-                       bool downmix_eq = false)
+                       bool downmix_eq = false, bool metadata_at_end = false)
         : mode_(mode), mae_(mae), downmix_layout_(downmix_layout),
-          allow_22_2_(allow_22_2), allow_eq_(downmix_eq) {}
+          allow_22_2_(allow_22_2), allow_eq_(downmix_eq), metadata_at_end_(metadata_at_end) {}
     [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
@@ -90,7 +90,7 @@ private:
     std::optional<DownmixEqualizer> equalizer_;
     std::vector<float> partial_mix_;
     FdResult pending_;
-    bool allow_22_2_, allow_eq_, awaiting_scene_{};
+    bool allow_22_2_, allow_eq_, metadata_at_end_, awaiting_scene_{};
     unsigned profile_level_{};
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.

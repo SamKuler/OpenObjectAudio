@@ -272,7 +272,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (downmix_layout_) {
         if (auto error = set_downmix(bytes, c, bed); !error.empty()) return error;
     }
-    core_.emplace(std::move(plan), c.element_lengths, std::move(extensions));
+    core_.emplace(std::move(plan), c.element_lengths, std::move(extensions), metadata_at_end_);
     indices_.resize(bed.size());
     std::ranges::transform(bed, indices_.begin(), [](const auto& s) { return *s.index; });
     speakers_.resize(bed.size());
@@ -492,6 +492,7 @@ FdResult FdDecoder::drain() {
 
 std::string_view FdDecoder::finish() const noexcept {
     if (const auto error = stream_.finish(); !error.empty()) return error;
+    if (core_ && core_->assembling_metadata()) return "unfinished MPEG-H metadata segments";
     return earcons_.finish();
 }
 
