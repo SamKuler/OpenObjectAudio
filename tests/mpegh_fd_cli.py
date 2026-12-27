@@ -15,7 +15,8 @@ from fixtures.mpegh_fd import N, SHORT, VARIABLE, compare, reference
 from fixtures.mpegh_history import BOUNDARIES, HISTORY
 from fixtures.mpegh_hoa import fill_element
 from mpegh_mp4 import (BUFFER, CFG, EARCON_CONFIG, EARCON_INFO, EARCON_LAST, ROLL_CONFIG,
-                       ROLL_MHAC, SCENE, STEREO, SYNC, TRIM, append_fragment, earcon_pcm, packet, wrap)
+                       ROLL_MHAC, SCENE, STEREO, SYNC, TRIM, append_fragment, earcon_pcm,
+                       fixed_earcon, packet, wrap)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from verify_mpegh_signal import BINS, align, bits, frame
@@ -292,6 +293,18 @@ class StereoFD(unittest.TestCase):
         expected = [(a*(0.1+0.9*n/N) - (n < 3), b*(0.1+0.9*n/N) + (n < 3)*32767/32768)
                     for n, (a, b) in enumerate(dry[N:])]
         compare(mixed[N*8:], expected)
+
+        # The fixed-length equivalent sends 1021 additional stereo pairs.
+        # They are outside the audible interval despite their nonzero values.
+        fixed = CFG + fixed_earcon(N, 80, '80007fff') + packet(2, frame(GAINS[0]))
+        end = CFG + fixed_earcon(N, 0, '80007fff', keep=3) + packet(2, frame(GAINS[1]))
+        self.check(fixed + end, dry, 2)
+        file, _ = wrap(fixed, start=123, edits=[])
+        track, _ = append_fragment(file, end)
+        summary, output = self.run_file(track, *MIX, *MOVIE)
+        self.assertEqual((summary['earcon_source_frames'], output), (N+3, mixed))
+        wrong = CFG + fixed_earcon(2048, 0, '80007fff', keep=3) + packet(2, frame(GAINS[1]))
+        self.run_file(wrong, *MIX, error=1)
 
     def test_earcon_mix_association_and_options(self):
         audio = packet(2, frame(GAINS[0]))

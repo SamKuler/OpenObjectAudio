@@ -106,6 +106,26 @@ void no_attenuation() {
     CHECK(event.pcm->samples == std::vector<std::int16_t>({-32768, 32767}));
 }
 
+void fixed_tail() {
+    constexpr std::uint8_t cfg[]{0x02, 0x18, 0x49, 0x42, 0xae, 0xc0};
+    constexpr std::uint8_t trim[]{0x83, 0xff}; // Retain the first of 1024 pairs.
+    // Samples start at bit 29, immediately after the per-frame gain.
+    constexpr std::array<std::uint8_t, 4 + 4 * 1024> pcm{
+        0x02, 0x94, 0x2b, 0x04, 0x00, 0x03, 0xff, 0xf8};
+    MpeghEarcons reader;
+    CHECK(reader.push({19, 2049, 8, info}, 0).error.empty());
+    CHECK(reader.push({20, 2049, 8, cfg}, 15).error.empty());
+    CHECK(reader.push({17, 2049, 8, trim}, 29).error.empty());
+    // Even a dry read must account for the whole transmitted tail. Retry
+    // with the complete payload after the short packet has been rejected.
+    CHECK(!reader.validate({21, 2049, 11, Bytes(pcm).first(8)}, 39).empty());
+    const auto event = reader.push({21, 2049, 11, pcm}, 39);
+    CHECK(event.pcm && event.pcm->last && event.pcm->attenuation_code == 96);
+    CHECK(event.pcm->frames == 1 && event.pcm->fixed_frames == 1024);
+    CHECK(event.pcm->samples == std::vector<std::int16_t>({-32768, 32767}));
+    CHECK(reader.finish().empty());
+}
+
 void malformed() {
     MpeghEarcons reader;
     const auto reject = [&](std::uint16_t type, Bytes bytes) {
@@ -146,6 +166,7 @@ int main() try {
     mono();
     stereo();
     no_attenuation();
+    fixed_tail();
     malformed();
     return 0;
 } catch (const std::exception& error) {

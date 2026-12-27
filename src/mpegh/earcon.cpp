@@ -34,14 +34,31 @@ public:
             if (read(7) != ids[i]) throw "unsupported MPEG-H earcon signal order"sv;
     }
 
-    void samples(MpeghEarconPcm& pcm, bool extract) {
-        pcm.frames = read(16); // pcmVarFrameSize, per signal.
-        const auto count = pcm.frames * pcm.channels;
-        // Dropping the partial byte accounts for the trailing alignment bits.
-        if (!count || bits.remaining_bits() / 8 != 2 * count)
+    // ATSC A/342-3 Table A.6.1. The 2025-07 form signals a fixed length
+    // here. In the 2025-10 form it follows the IDs and gain in each PCMDATA.
+    std::uint16_t fixed_frames() {
+        switch (read(3)) {
+        case 2: return 1024;
+        case 3: return 2048;
+        case 5: {
+            const auto n = read(16);
+            if (!n || n == 1024 || n == 2048) throw "invalid MPEG-H explicit earcon length"sv;
+            return static_cast<std::uint16_t>(n);
+        }
+        case 6: return 0;
+        default: throw "unsupported MPEG-H earcon frame size"sv;
+        }
+    }
+
+    void samples(MpeghEarconPcm& pcm, unsigned trim_end, bool extract) {
+        const auto frames = pcm.fixed_frames ? pcm.fixed_frames : read(16);
+        // A fixed packet still carries the discarded tail. Ignore only the
+        // partial byte of alignment when checking its full payload length.
+        if (!frames || bits.remaining_bits() / 8 != 2 * frames * pcm.channels)
             throw "invalid MPEG-H earcon PCM length"sv;
+        pcm.frames = frames - trim_end;
         if (!extract) return;
-        pcm.samples.resize(count);
+        pcm.samples.resize(pcm.frames * pcm.channels);
         for (auto& sample : pcm.samples) sample = static_cast<std::int16_t>(read(16));
     }
 };
@@ -75,7 +92,7 @@ MpeghEarconEvent MpeghEarcons::push(const MhasPacket& packet, std::uint64_t offs
         }
         payload.end();
         if (channels == 2 && ids[0] == ids[1]) return {.error = "duplicate MPEG-H earcon ID"};
-        if (gain_ && (channels != channels_ || ids != ids_))
+        if (config_ && (channels != channels_ || ids != ids_))
             return {.error = "MPEG-H earcon description changed within sequence"};
         channels_ = channels;
         ids_ = ids;
@@ -86,25 +103,32 @@ MpeghEarconEvent MpeghEarcons::push(const MhasPacket& packet, std::uint64_t offs
     case 20: { // PACTYP_PCMCONFIG
         if (stage_ != Stage::config) return {.error = "unexpected MPEG-H earcon configuration"};
         if (payload.read(7) + 1 != channels_ || payload.read(1) || payload.read(5) != 3 ||
-            payload.read(3) != 0 || payload.read(3) != 6)
+            payload.read(3) != 0)
             return {.error = "unsupported MPEG-H earcon PCM format"};
+        const auto fixed = payload.fixed_frames();
         payload.signal_ids(channels_, ids_);
-        Gain gain{payload.read(8), payload.read(2)};
-        if (gain.mode == 3) return {.error = "unsupported MPEG-H earcon attenuation"};
-        if (gain.mode == 1) gain.attenuation = payload.read(8);
+        Config config{payload.read(8), payload.read(2), 0, fixed};
+        if (config.mode == 3) return {.error = "unsupported MPEG-H earcon attenuation"};
+        if (config.mode == 1) config.attenuation = static_cast<std::uint16_t>(payload.read(8));
         payload.end();
-        if (gain_ && *gain_ != gain) return {.error = "MPEG-H earcon configuration changed within sequence"};
-        gain_ = gain;
+        if (config_ && *config_ != config) return {.error = "MPEG-H earcon configuration changed within sequence"};
+        config_ = config;
+        trim_end_ = 0;
         config_offset_ = offset;
         stage_ = Stage::data;
         break;
     }
-    case 17: // A.6 end marker: active, from end, zero truncated samples.
-        if (stage_ != Stage::data || payload.read(16) != 0x8000)
+    case 17: { // Active, reserved zero, from end. Variable packets use a zero marker.
+        if (stage_ != Stage::data || payload.read(3) != 4)
             return {.error = "invalid MPEG-H earcon end marker"};
+        const auto trim = payload.read(13);
+        if (trim && trim >= config_->fixed_frames)
+            return {.error = "invalid MPEG-H earcon tail trim"};
         payload.end();
+        trim_end_ = static_cast<std::uint16_t>(trim);
         stage_ = Stage::last_data;
         break;
+    }
     case 21: { // PACTYP_PCMDATA
         if (stage_ != Stage::data && stage_ != Stage::last_data)
             return {.error = "MPEG-H earcon PCM without configuration"};
@@ -115,15 +139,16 @@ MpeghEarconEvent MpeghEarcons::push(const MhasPacket& packet, std::uint64_t offs
         pcm.channels = channels_;
         pcm.signal_ids = ids_;
         pcm.speakers = speakers(channels_);
-        pcm.loudness_code = gain_->loudness;
-        if (gain_->mode == 1) pcm.attenuation_code = gain_->attenuation;
-        if (gain_->mode == 2) pcm.attenuation_code = payload.read(8);
+        pcm.fixed_frames = config_->fixed_frames;
+        pcm.loudness_code = config_->loudness;
+        if (config_->mode == 1) pcm.attenuation_code = config_->attenuation;
+        if (config_->mode == 2) pcm.attenuation_code = payload.read(8);
         pcm.last = stage_ == Stage::last_data;
         pcm.info_offset = info_offset_;
         pcm.config_offset = config_offset_;
         pcm.data_offset = offset;
-        payload.samples(pcm, extract);
-        if (pcm.last) gain_.reset();
+        payload.samples(pcm, trim_end_, extract);
+        if (pcm.last) config_.reset();
         pcm_since_main_ = true;
         stage_ = Stage::info;
         return event;
@@ -141,7 +166,7 @@ std::string_view MpeghEarcons::finish_frame() const noexcept {
 
 std::string_view MpeghEarcons::finish() const noexcept {
     if (const auto error = finish_frame(); !error.empty()) return error;
-    if (gain_) return "missing MPEG-H earcon end marker";
+    if (config_) return "missing MPEG-H earcon end marker";
     return {};
 }
 } // namespace ooa

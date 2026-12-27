@@ -19,7 +19,8 @@ public:
                                          std::span<const std::uint32_t> speakers,
                                          const MpeghEarconPcm* cue) {
         const auto frames = programme.size() / speakers.size();
-        if (auto error = earcon_length_error(cue, frames); !error.empty()) return error;
+        // The FD bed decoder emits a 1024-sample AU before programme trims.
+        if (auto error = earcon_length_error(cue, frames, 1024); !error.empty()) return error;
         // A fully discarded AU cannot consume a transition. A gap on the
         // retained clock returns to unity over its first nonempty AU.
         if (!frames || (!cue && gain_ == 1)) return {};

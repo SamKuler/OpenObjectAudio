@@ -6,10 +6,14 @@
 
 namespace ooa::mpegh {
 
-// ATSC A/342-3:2026-04 Table A.6.1. Only the last PCM packet
-// in a sequence can be shorter than the retained main frame.
-inline std::string_view earcon_length_error(const MpeghEarconPcm* pcm, std::size_t frames) {
-    if (pcm && (pcm->frames > frames || (!pcm->last && pcm->frames != frames)))
+// A fixed cue names the nominal output frame even when its own tail
+// is short. Both forms must fit the retained programme interval.
+inline std::string_view earcon_length_error(const MpeghEarconPcm* pcm, std::size_t frames,
+                                            unsigned nominal) {
+    if (!pcm) return {};
+    if (pcm->fixed_frames && pcm->fixed_frames != nominal)
+        return "MPEG-H earcon configuration disagrees with main frame size";
+    if (pcm->frames > frames || (!pcm->last && pcm->frames != frames))
         return "MPEG-H earcon length disagrees with main frame";
     return {};
 }
@@ -33,7 +37,7 @@ public:
         if (main.preroll && (!main.independent || main.preroll->apply_crossfade))
             return "unsupported MPEG-H earcon pre-roll";
         const auto& t = *main.timing;
-        if (auto error = earcon_length_error(pcm, t.samples); !error.empty()) return error;
+        if (auto error = earcon_length_error(pcm, t.samples, t.frame_samples); !error.empty()) return error;
         if (t.samples > UINT64_MAX - samples_) return "MPEG-H programme clock overflow";
         interval = {units_++, samples_, offset, sequence_, t.samples, t.first_sample,
                     t.frame_samples - t.first_sample - t.samples,

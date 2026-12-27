@@ -47,6 +47,17 @@ def earcon_pcm(frames, attenuation=96, pair='80007fff'):
     return packet(21, align(header + bits(bytes.fromhex(pair)) * frames), 2049)
 
 
+def fixed_earcon(frames, attenuation, pair, *, keep=None):
+    # A/342-3:2025-07 uses the nominal frame size in PCMCONFIG. The last
+    # packet still transmits all samples, including those trimmed at the end.
+    size = {1024: '010', 2048: '011'}.get(frames, f'101{frames:016b}')
+    config = align(f'{1:07b}0{3:05b}000{size}{37:07b}{5:07b}{93:08b}10')
+    end = b'' if keep is None else packet(17, pack('>H', 0x8000 + frames - keep), 2049)
+    header = f'{1:07b}{37:07b}{5:07b}{attenuation:08b}'
+    pcm = align(header + bits(bytes.fromhex(pair)) * frames)
+    return EARCON_INFO + packet(20, config, 2049) + end + packet(21, pcm, 2049)
+
+
 def wrap(*samples, codec=b'mhm1', boxes=b'', ticks=None, **options):
     return movie(samples, ticks or [1024] * len(samples), codec, boxes, scale=48000, **options)
 
@@ -158,6 +169,49 @@ class MhmMovies(MovieTest):
                               (5, 3921, 1024, 1, 0, 0, 9)])
             self.assertEqual([r['main_offset'] for r in rows],
                              [pos + sum(map(len, units[:i+1])) - len(tones[i%3]) for i in (2, 3, 5)])
+
+    def test_fixed_earcon_clock(self):
+        for index, count in ((3, 1024), (5, 1536), (6, 2048), (8, 3072)):
+            cfg = packet(1, bytes([11, (index << 3) | 1]) + STEREO[2:])
+            first = cfg + fixed_earcon(count, 16, '1234abcd') + IFRAME
+            end = fixed_earcon(count, 32, '0001ffff', keep=11) + NEXT
+            # Switch to a variable-size sequence after the fixed tail.
+            other = EARCON_INFO + EARCON_CONFIG + EARCON_LAST + earcon_pcm(5, 48) + NEXT
+            raw = first + end + other
+            a = bytes.fromhex('3412cdab') * count
+            b = bytes.fromhex('0100ffff') * 11
+            c = bytes.fromhex('0080ff7f') * 5
+            self.assertEqual(self.extract_earcons(raw, stream=None)[1], a+b+c)
+            expected = a + b + bytes((count-11)*4) + c + bytes((count-5)*4)
+            for start in (None, (1 << 35) + 17):
+                cuts = [(23, (start or 0) + count - 5), (7, -1), (23, (start or 0) + count - 5)]
+                data, _ = wrap(first, end, other, ticks=[count]*3, sync=[True, False, False],
+                               start=start, edits=cuts, edit_version=1)
+                info, pcm = self.extract_earcons(data, timeline='programme')
+                self.assertEqual((info['earcon_frames'], info['sequences'], pcm), (count+16, 2, expected))
+                cut = a[-20:] + b + bytes(7*4)
+                self.assertEqual(self.extract_earcons(data, timeline='movie')[1], cut + bytes(7*4) + cut)
+                rows = self.extract_earcons(data, timeline='programme', inspect=True)
+                self.assertEqual([(r['start_sample'], r['frames'], r['attenuation_code']) for r in rows],
+                                 [(0, count, 16), (count, 11, 32), (2*count, 5, 48)])
+
+    def test_fixed_earcon_lengths(self):
+        # The main AU loses 96 samples on the left. The cue loses 96 on
+        # the right. The two surviving intervals have a common origin.
+        unit = CFG + TRIM + fixed_earcon(1024, 1, '0000ffff', keep=928) + IFRAME
+        self.assertEqual(self.extract_earcons(unit, stream=None, timeline='programme')[1],
+                         bytes.fromhex('0000ffff') * 928)
+        too_long = CFG + TRIM + fixed_earcon(1024, 1, '0000ffff', keep=929) + IFRAME
+        self.extract_earcons(too_long, stream=None, timeline='programme', reject=True)
+        first = CFG + fixed_earcon(1024, 1, '0000ffff') + IFRAME
+        wrong = fixed_earcon(2048, 1, '0000ffff', keep=7)
+        # A fitting tail cannot replace a matching nominal frame size.
+        self.extract_earcons(CFG + wrong + IFRAME, stream=None, timeline='programme', reject=True)
+        self.extract_earcons(first + wrong + NEXT, stream=None, reject=True)
+        self.extract_earcons(first + EARCON_INFO + EARCON_CONFIG + EARCON_LAST + earcon_pcm(7),
+                             stream=None, reject=True)
+        for keep in (0, -1):
+            self.extract_earcons(fixed_earcon(1024, 1, '0000ffff', keep=keep), stream=None, reject=True)
 
     def test_earcon_timing_boundaries(self):
         head = EARCON_INFO + EARCON_CONFIG
