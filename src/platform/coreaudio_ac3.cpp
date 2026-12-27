@@ -141,10 +141,13 @@ struct CoreAudioAc3::Route {
         const auto wakeup = output->wakeup_sample();
         if (!ok(AudioDeviceGetCurrentTime(device, &time))) return output->interrupt();
         check_running();
-        if (!output->can_sample_clock() || !(time.mFlags & kAudioTimeStampSampleTimeValid)) return;
+        if (!(time.mFlags & kAudioTimeStampSampleTimeValid)) return;
+        // A simultaneous IOProc may have completed the programme. A
+        // rollback still invalidates its clock as evidence for resuming.
         if (!std::isfinite(time.mSampleTime) || time.mSampleTime < wakeup ||
             (device_sample && time.mSampleTime < *device_sample))
             return output->interrupt(State::discontinuity);
+        if (!output->can_sample_clock()) return;
         device_sample = time.mSampleTime;
         output->confirm_drain(*device_sample);
     }

@@ -702,6 +702,7 @@ void eac3_programmes(const ooa_transport_api_v1& api) {
     // A device reading can predate a callback that overlaps the query.
     // The next query must cover that callback, even if its reading is
     // newer than the previous device reading.
+    for (const bool complete : {false, true})
     for (const bool rollback : {true, false}) {
         CHECK(api.reset(queue) == OOA_TRANSPORT_OK);
         wire.clear();
@@ -717,14 +718,18 @@ void eac3_programmes(const ooa_transport_api_v1& api) {
         hal.current.mSampleTime = origin - 128;
         hal.on_clock = [&] { cycle(end, 256, 0); };
         CHECK(sink.status().state == State::running);
-        hal.on_clock = {};
+        hal.on_clock = [&] { if (complete) cycle(end + 256, 256, 0); };
         hal.current.mSampleTime = rollback ? std::nextafter(wake, 0.) : wake;
-        CHECK(sink.status().state == (rollback ? State::discontinuity : State::running));
+        const auto before_stop = sink.status();
+        hal.on_clock = {};
+        CHECK(before_stop.state == (complete ? State::drained :
+                                    rollback ? State::discontinuity : State::running));
         hal.current.mSampleTime = end;
         const auto [stopped, clock] = sink.stop_with_clock();
         hal.current = {};
-        CHECK(stopped.state == (rollback ? State::discontinuity : State::drained));
-        CHECK(clock && clock->wakeup_sample == wake && clock->elapsed_frames == (rollback ? period - 128 : period));
+        CHECK(stopped.state == (rollback && !complete ? State::discontinuity : State::drained));
+        CHECK(clock && clock->wakeup_sample == (complete ? wake + 256 : wake));
+        CHECK(clock->elapsed_frames == (rollback && !complete ? period - 128 : period));
         CHECK(received.size() == 4 * period && std::equal(received.begin(), received.end(), wire.begin()));
         select(cc);
         CHECK(sink.probe(device, stream, queue, cc, paired).result ==
