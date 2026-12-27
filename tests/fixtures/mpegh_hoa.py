@@ -31,14 +31,14 @@ def fill_element(*, default=0, fragmented=False):
     return '11' '0000' '0000' + default_length(default) + str(int(fragmented))
 
 
-def config(*, hoa=None, sequence='PSS', preroll=False, default=0, level=12, reference=6,
+def config(*, hoa=None, sequence='PSS', preroll=False, default=0, level=12, reference=6, delay=False,
            fragmented=False, last=False, fill=None, fill_first=False, beds=(), early=False, lengths=False):
     """fill: the bits of fill_element(), appended after the core elements
     (or before them with fill_first)."""
     if hoa is None:
         hoa = descriptor()
     count = len(sequence) + sequence.count('P')
-    header = f'{level:08b}' '00011' '001' '00' '00' + f'{reference:06b}'
+    header = f'{level:08b}' '00011' '001' f'0{delay:01b}00{reference:06b}'
     group = f'{len(beds):05b}'
     channels = ''
     for layout in beds:

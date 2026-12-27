@@ -160,13 +160,14 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (!config_.empty())
         return std::ranges::equal(bytes, config_) ? "" : "unsupported MPEG-H configuration change";
 
-    // The object path exposes synchronous dry stems and OAM on the
-    // core clock. It has no STFT format-converter delay to compensate.
     const bool hoa = accepts_hoa();
     const bool spread = accepts_spread();
     const bool objects = mode_ == Mode::objects || spread;
     const auto limits = fd_limits(c);
-    if (!limits.signals || (!objects && c.receiver_delay_compensation))
+    // Object and mixed HOA outputs share the core clock, ahead of
+    // receiver format conversion and its delay compensation.
+    const bool mixed_field = hoa && mode_ == Mode::bed;
+    if (!limits.signals || (c.receiver_delay_compensation && !objects && !mixed_field))
         return "unsupported MPEG-H frame profile";
     const bool matrix = mode_ == Mode::bed && downmix_layout_;
     // read_groups() enforces nondecreasing types. Remove the sole terminal

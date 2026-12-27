@@ -41,6 +41,12 @@ def require_object_hoa():
         raise unittest.SkipTest('objects with a sound field require ABI 1.132')
 
 
+def mixed_config(cicp, order, preroll, early, *, delay=False):
+    if order == 1:
+        return hoa.config(beds=(cicp,), level=13, preroll=preroll, early=early, lengths=True, delay=delay)
+    return higher.config(order, level=14, beds=(cicp,), preroll=preroll, delay=delay)
+
+
 def mixed_fixed(cicp, order, *, preroll=False, early=False):
     """Independent bed and field spectra sharing the same AU and pre-roll."""
     def channels(sequence, frequencies, i):
@@ -49,9 +55,8 @@ def mixed_fixed(cicp, order, *, preroll=False, early=False):
             bins = tuple(next(source) for _ in range(2 if kind == 'P' else 1))
             yield element(bed.audio_bits(cicp, i, sequence=kind, frequencies=bins))
 
+    config = mixed_config(cicp, order, preroll, early)
     if order == 1:
-        config = hoa.config(beds=(cicp,), level=13, preroll=preroll, early=early, lengths=True)
-
         def unit(i, prefix):
             bed_bits = ''.join(channels(oam.bed_elements(cicp), bed.bins(cicp), i))
             audio = ''.join(channels('PSS', (4, 5, 6, 7), i))
@@ -61,7 +66,6 @@ def mixed_fixed(cicp, order, *, preroll=False, early=False):
 
         field = hoa.reference(preroll=preroll)
     else:
-        config = higher.config(order, level=14, beds=(cicp,), preroll=preroll)
         start, first, second = higher.gains(order)
         metadata = higher.metadata(order, start, first), higher.metadata(order, None, second)
 
@@ -178,6 +182,9 @@ class HoaHost(unittest.TestCase):
     def test_bed_hoa_boundaries(self):
         require_mixed()
         config = hoa.config(beds=(2,))
+        with self.assertRaises(ooa.Error) as error:
+            raw(hoa.config(delay=True))
+        self.assertEqual(error.exception.status_name, 'unsupported')
         for options in (dict(bed=True), dict(hoa=True), dict(objects=True)):
             with self.assertRaises(ooa.Error) as error:
                 library.mpegh_reader(input_mode='access_unit', raw_config=config, **options)
@@ -207,6 +214,10 @@ class HoaHost(unittest.TestCase):
                 reader.reset(epoch=0)
                 self.assertEqual(list(reader.decode(units, preroll=1)), [b])
 
+            # The receiver flag applies to format conversion. The mixed
+            # source slots and trim clock match the uncompensated raw input.
+            if library.abi >= (1, 133):
+                cfg = mixed_config(cicp, order, True, early, delay=True)
             data = trimmed(219, 37, cfg, units)
             with library.mpegh_reader(hoa=True, bed=True) as reader:
                 head, tail = reader.decode(data[i:i+1] for i in range(len(data)))

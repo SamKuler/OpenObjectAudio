@@ -16,7 +16,7 @@ GAINS = ((0, -1, 1), (2, 6, -1), (0, 2, 0), (-1, 1, -1), (2, 1, 1), (1, -1, 1),
 
 
 def config(order, *, level=None, maximum=3, minimum=None, sequence=None, preroll=False,
-           prediction=2, pred=0, param=0, length=0, vector=1, beds=()):
+           prediction=2, pred=0, param=0, length=0, vector=1, beds=(), delay=False):
     # ISO/IEC 23008-3:2019/Amd.1 Table 188. VqConfBits grows to three
     # at 16 coefficients. Only MinAmbHoaOrder=1 carries a phase flag.
     minimum = order if minimum is None else minimum
@@ -26,7 +26,7 @@ def config(order, *, level=None, maximum=3, minimum=None, sequence=None, preroll
     spatial = '0110' + f'{vector:02b}{maximum:03b}{length:02b}' + diff + vq + ('0' if minimum == 1 else '')
     descriptor = align(head + spatial + f'{prediction:02b}0011{pred:02b}{param:02b}')
     return hoa.config(hoa=descriptor, sequence=sequence or SEQUENCE[order], preroll=preroll,
-                      level=level or 10 + order, reference=2, beds=beds)
+                      level=level or 10 + order, reference=2, beds=beds, delay=delay)
 
 
 def gains(order):
