@@ -416,6 +416,163 @@ static void bed_matrix(unsigned enabled, const uint8_t* au, uint32_t size) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 120
+static void bed_equalizer(unsigned enabled) {
+    /* fixtures/mpegh_bed.py and mpegh_downmix.py. Route Ls and Rs to stereo.
+       Only Ls has a 200 Hz peak (Q=1, +6 dB). Both configurations signal
+       AudioPreRoll. The first independent AU embeds one hidden input AU. */
+    static const uint8_t flat[] = {
+        0x0c, 0x19, 0x01, 0x80, 0x0a, 0x46, 0x60, 0x20, 0x00, 0x48, 0x04, 0x19,
+        0xa0, 0x89, 0x42, 0x00, 0x36, 0x03, 0xf0, 0x81, 0x80
+    };
+    static const uint8_t config[] = {
+        0x38, 0x10, 0x19, 0x0c, 0x19, 0x01, 0x80, 0x0a, 0x46, 0x60, 0x20, 0x00,
+        0x48, 0x04, 0x1d, 0xa0, 0x89, 0x42, 0x00, 0x83, 0x08, 0x4a, 0x9f, 0x20,
+        0x08, 0x0f, 0xc2, 0x06
+    };
+    static const uint8_t first[] = {
+        0x58, 0x10, 0x3b, 0xc3, 0xc0, 0x20, 0x03, 0x70, 0x81, 0x22, 0xd0, 0x0d,
+        0x9d, 0x68, 0x05, 0xd9, 0xc1, 0x68, 0x04, 0x03, 0xae, 0xb4, 0x00, 0x84,
+        0x60, 0x40, 0x91, 0x68, 0x07, 0x83, 0x5a, 0x01, 0xd8, 0xf6, 0x02, 0x04,
+        0x8b, 0x40, 0x36, 0x75, 0xa0, 0x17, 0x67, 0x05, 0xa0, 0x10, 0x0e, 0xba,
+        0xd0, 0x02, 0x11, 0x81, 0x02, 0x45, 0xa0, 0x1e, 0x0d, 0x68, 0x07, 0x63,
+        0xd8, 0x00
+    };
+    static const uint8_t second[] = {
+        0x58, 0x10, 0x18, 0x04, 0x09, 0x17, 0x00, 0x2b, 0x2e, 0x00, 0x69, 0x17,
+        0x00, 0x40, 0x17, 0x97, 0x00, 0x10, 0xd8, 0x40, 0x91, 0x70, 0x03, 0x11,
+        0x70, 0x03, 0x74
+    };
+    const uint32_t matrix = OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX;
+    const uint32_t flags = matrix | OOA_MPEGH_FD_DOWNMIX_EQ;
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .input_mode = OOA_ACCESS_UNIT, .epoch = epoch,
+                          .raw_config = config + 3, .raw_config_bytes = sizeof(config) - 3,
+                          .required_flags = flags, .downmix_layout = 2};
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_MPEGH_FD_BED_DOWNMIX,
+                              .required_flags = OOA_MPEGH_FD_DOWNMIX_EQ};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    if (api.abi_minor < 120) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    q.feature = OOA_CAP_MPEGH_FD_BED;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    q.feature = OOA_CAP_MPEGH_FD_BED_DOWNMIX;
+    q.required_flags = flags;
+    CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+    if (!enabled) {
+        create(c, OOA_UNSUPPORTED);
+        return;
+    }
+    c.struct_size = END_FIELD(ooa_mpegh_config, downmix_layout) - 1;
+    create(c, OOA_ABI_MISMATCH);
+    c.struct_size = sizeof(c);
+    const uint32_t invalid[] = {matrix, flags ^ OOA_MPEGH_FD_BED, flags ^ OOA_MPEGH_FD_BED_DOWNMIX,
+                                flags | OOA_MPEGH_FD_MAE, flags | OOA_MPEGH_FD_BED_22_2};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        c.required_flags = invalid[i];
+        create(c, OOA_UNSUPPORTED);
+    }
+
+    /* With the same opt-in, a flat matrix must still emit immediately. */
+    c.required_flags = flags;
+    c.raw_config = flat;
+    c.raw_config_bytes = sizeof(flat);
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    float reference[2][2048], filtered[2][2048];
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint8_t* data = i ? second : first;
+        const uint32_t bytes = (i ? sizeof(second) : sizeof(first)) - 3;
+        push(reader, data + 3, bytes, &b, OOA_OK, bytes);
+        CHECK(b.channels == 2 && b.frames == 1024 && b.access_unit == i);
+        memcpy(reference[i], b.pcm, sizeof(reference[i]));
+    }
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+
+    c.raw_config = config + 3;
+    c.raw_config_bytes = sizeof(config) - 3;
+    reader = create(c, OOA_OK);
+    push(reader, first + 3, sizeof(first) - 3, &b, OOA_NEED_INPUT, sizeof(first) - 3);
+    CHECK(api.mpegh_reset(reader, epoch + 1) == OOA_OK);
+    push(reader, first + 3, sizeof(first) - 3, &b, OOA_NEED_INPUT, sizeof(first) - 3);
+    push(reader, second + 3, sizeof(second) - 3, &b, OOA_OK, sizeof(second) - 3);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (i) CHECK(api.mpegh_finish(reader, &b) == OOA_OK);
+        CHECK(b.epoch == epoch + 1 && b.access_unit == i && !b.label && b.start_sample == 1024 * i);
+        CHECK(b.source_byte_offset == (i ? sizeof(first) - 3 : 0));
+        CHECK(b.source_bytes == (i ? sizeof(second) : sizeof(first)) - 3);
+        CHECK(b.independent == !i && b.preroll_count == !i && !b.trim_start && !b.trim_end);
+        CHECK(b.frames == 1024 && b.channels == 2 && b.cicp_layout == 2 && b.pcm);
+        CHECK(b.speaker_roles[0] == OOA_FRONT_LEFT && b.speaker_roles[1] == OOA_FRONT_RIGHT);
+        CHECK(b.cicp_speakers[0] == 0 && b.cicp_speakers[1] == 1);
+        double change = 0;
+        for (unsigned n = 0; n < b.frames; ++n) {
+            CHECK(isfinite(b.pcm[2 * n]));
+            change = fmax(change, fabs(b.pcm[2 * n] - reference[i][2 * n]));
+            CHECK(fabs(b.pcm[2 * n + 1] - reference[i][2 * n + 1]) < 1e-6);
+        }
+        CHECK(change > 0.001);
+        memcpy(filtered[i], b.pcm, sizeof(filtered[i]));
+    }
+    push(reader, first + 3, sizeof(first) - 3, &b, OOA_INVALID_STATE, 0);
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+
+    /* Label 5. Truncation packets and split headers consume bytes, not AUs.
+       A fully discarded first AU still primes the next block and owns an
+       observable zero-length result. Check EOF before releasing any tail. */
+    c.input_mode = OOA_BYTE_STREAM;
+    c.raw_config = NULL;
+    c.raw_config_bytes = 0;
+    reader = create(c, OOA_OK);
+    for (unsigned pass = 0; pass < 4; ++pass) {
+        const unsigned trim = pass == 1 ? 1024 : 96;
+        const unsigned first_offset = sizeof(config) + 6, second_offset = first_offset + sizeof(first) + 6;
+        CHECK(api.mpegh_reset(reader, epoch + pass) == OOA_OK);
+        push(reader, config, sizeof(config), &b, OOA_NEED_INPUT, sizeof(config));
+        push(reader, stream + (trim == 1024 ? 26 : 10), 6, &b, OOA_NEED_INPUT, 6);
+        push(reader, first, 1, &b, OOA_NEED_INPUT, 1);
+        push(reader, first + 1, sizeof(first) - 1, &b, OOA_NEED_INPUT, sizeof(first) - 1);
+        push(reader, stream + 60, 6, &b, OOA_NEED_INPUT, 6);
+        if (pass >= 2) {
+            if (pass == 3) push(reader, second, 2, &b, OOA_NEED_INPUT, 2);
+            CHECK(api.mpegh_finish(reader, &b) == OOA_TRUNCATED);
+            CHECK(api.mpegh_finish(reader, &b) == OOA_TRUNCATED);
+            ooa_diagnostic d = {.struct_size = sizeof(d)};
+            CHECK(api.mpegh_diagnostic(reader, &d) == OOA_OK && d.status == OOA_TRUNCATED);
+            CHECK(d.epoch == epoch + pass && d.stage == (pass == 3 ? OOA_STAGE_FRAMING : OOA_STAGE_BASE));
+            CHECK(d.byte_known && d.source_byte_offset == second_offset && d.au_known && d.access_unit == 1);
+            CHECK(d.sample_known && d.sample == 1024 - trim);
+            continue;
+        }
+        push(reader, second, 2, &b, OOA_NEED_INPUT, 2);
+        b.struct_size = END_FIELD(ooa_mpegh_block, speaker_roles) - 1;
+        push(reader, second + 2, sizeof(second) - 2, &b, OOA_ABI_MISMATCH, 0);
+        ++b.struct_size;
+        push(reader, second + 2, sizeof(second) - 2, &b, OOA_OK, sizeof(second) - 2);
+        CHECK(b.epoch == epoch + pass && !b.access_unit && b.label == 5 && !b.start_sample);
+        CHECK(b.source_byte_offset == first_offset && b.source_bytes == sizeof(first));
+        CHECK(b.independent && b.preroll_count == 1 && b.trim_start == trim && !b.trim_end);
+        CHECK(b.frames == 1024 - trim && (b.pcm != NULL) == (b.frames != 0));
+        if (b.frames) CHECK(!memcmp(b.pcm, filtered[0] + 2 * trim, 2 * b.frames * sizeof(float)));
+        --b.struct_size;
+        CHECK(api.mpegh_finish(reader, &b) == OOA_ABI_MISMATCH);
+        ++b.struct_size;
+        CHECK(api.mpegh_finish(reader, &b) == OOA_OK);
+        CHECK(b.epoch == epoch + pass && b.access_unit == 1 && b.label == 5 && b.start_sample == 1024 - trim);
+        CHECK(b.source_byte_offset == second_offset && b.source_bytes == sizeof(second));
+        CHECK(!b.independent && !b.preroll_count && !b.trim_start && b.trim_end == 304 && b.frames == 720);
+        CHECK(b.pcm && !memcmp(b.pcm, filtered[1], 2 * b.frames * sizeof(float)));
+        CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    }
+    api.mpegh_destroy(reader);
+}
+#endif
+
 #if OOA_ABI_MINOR >= 111
 static void bed_22_2(unsigned enabled) {
     /* fixtures/mpegh_explicit.py: CICP 13 at LC Level 4, au(CICP_13, 0).
@@ -1620,6 +1777,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 117
     query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_GROUPS, 117);
+#endif
+#if OOA_ABI_MINOR >= 120
+    bed_equalizer(enabled);
 #endif
 #if OOA_ABI_MINOR >= 111
     bed_22_2(enabled);

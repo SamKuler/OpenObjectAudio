@@ -40,6 +40,9 @@ public:
     FdChannels(FdChannels&&) noexcept;
     FdChannels& operator=(FdChannels&&) noexcept;
     void reset() noexcept;
+    // Unwindowed future spectrum is zero at EOF. The audible continuation
+    // of the final decoded frame is its already-windowed IMDCT overlap.
+    void copy_overlap(std::span<float> interleaved) const noexcept;
     // From the end of any AudioPreRoll through AU alignment. Parse every
     // spectrum before committing any overlap, arithmetic state or PCM.
     [[nodiscard]] std::string_view decode(BitReader bits, std::span<float> interleaved,

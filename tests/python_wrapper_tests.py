@@ -214,6 +214,8 @@ class WrapperTests(unittest.TestCase):
                 self.assertIs(report[key], features[feature])
         if abi >= (1, 118):
             self.assertIs(report["mpegh_fd_group_spread"], features["mpegh_fd_spread"])
+        if abi >= (1, 120):
+            self.assertIs(report["mpegh_fd_downmix_eq"], features["mpegh_fd_bed_downmix"])
         extensions = ("ac4_direct_dual_lfe", "mpegh_fd_oam_priority")
         if abi >= (1, 115):
             self.assertIs(report["ac4_direct_dual_lfe"], features["ac4_direct_lfe"])
@@ -232,6 +234,9 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 120):
+                self.assertIs(reported.pop("mpegh_fd_downmix_eq", False), False)
+                self.assertIs(report.pop("mpegh_fd_downmix_eq", False), False)
             if abi < (1, 119):
                 for key in ("oar_extended_targets", *wide):
                     self.assertIs(reported.pop(key, False), False)
@@ -283,6 +288,8 @@ class WrapperTests(unittest.TestCase):
                     fields += ("mpegh_fd_group_spread",)
                 if abi >= (1, 119):
                     fields += ("oar_extended_targets", *wide)
+                if abi >= (1, 120):
+                    fields += ("mpegh_fd_downmix_eq",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):

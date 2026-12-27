@@ -511,13 +511,14 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 ## MPEG-H LC 主节目
 
-`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None, downmix_layout=None)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。按模式输出主节目的声床、对象或一至三阶环境声场。提示音混合另行处理。
+`library.mpegh_reader(input_mode="byte_stream", epoch=0, raw_config=None, bed=False, objects=False, spread=False, hoa=False, mae=False, positions=False, downmix_id=None, downmix_layout=None, downmix_eq=False)` 创建 `ooa.mpegh.MpeghReader`。读取器支持 [LC Level 1–4 的部分频域工具](formats/mpegh-main.md)，采样率为 48 kHz，裁剪前每帧每路 1,024 点。按模式输出主节目的声床、对象或一至三阶环境声场。提示音混合另行处理。
 
 | 创建选项 | 所需能力 | 接收范围 |
 | --- | --- | --- |
 | `bed=False, objects=False`（默认） | `mpegh_fd`，ABI 1.63 | CICP 2 的单个立体声对（CPE），输出顺序为 `("L", "R")` |
 | `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个 CICP 声道组，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
 | `bed=True, downmix_layout=2` | `mpegh_fd_bed_downmix`，ABI 1.108 | 按码流中的[被动下混矩阵](formats/mpegh-main.md#声床下混矩阵)输出目标声床，例中为立体声 |
+| `bed=True, downmix_layout=2, downmix_eq=True` | `can_decode_mpegh_downmix_eq()`，ABI 1.120 | 为所选矩阵启用[逐输入声道的频变均衡](formats/mpegh-main.md#输入均衡器) |
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
@@ -559,6 +560,10 @@ with library.mpegh_reader(bed=True) as reader:
 ```
 
 `downmix_layout` 在两种输入模式下都可用，要求 `bed=True, mae=False`。省略时保留原声床。传入 1–63 的整数时，读取器按目标 CICP 布局选择矩阵。当前支持 CICP 1–7、9–12、14 和 16–19，目标声道数须少于源声道数，均计入 LFE。输出 PCM 和扬声器顺序对应目标布局，采样时钟沿用源声床。
+
+`downmix_eq=True` 需要显式指定 `downmix_layout`。用 `library.can_decode_mpegh_downmix_eq()` 或 `library.capability_report()["mpegh_fd_downmix_eq"]` 查询支持情况。默认的 `downmix_eq=False` 接收平坦响应，所选矩阵需要频变均衡时返回 `unsupported`。
+
+实际启用频变均衡时，读取器预读一个 AU。手动输入第一个完整 AU 后，`push()` 返回已消费的字节数和 `None`。此后每收到一个完整 AU 就交付上一块，`finish()` 交付最后一块，再次调用返回 `ooa.END`。`decode()` 自动排空。每块的 AU 编号、字节范围与裁剪信息属于该块对应的输入，`start_sample` 按裁剪后的样本数累加。`reset()` 丢弃待交付块和滤波历史。平坦矩阵沿用逐 AU 交付。
 
 目标超出支持范围、矩阵缺失或匹配到多个矩阵时，读取器在处理配置时抛出 `ooa.Error`（`unsupported`）。[MAE 的 `downmix_id`](#mpeg-h-场景交互) 只选择预设条件。
 
@@ -634,7 +639,7 @@ with library.mpegh_reader(objects=True, spread=True) as reader, library.renderer
 
 手动调用 `push(data)` 返回 `(consumed, block)`。一次最多消费一个 MHAS 包或裸帧。配置包、控制包和未收齐的包会返回 `block=None`，仍需按 `consumed` 前移并重投后缀。从暂停的 `decode()` 切换到手动输入时，读取器会先交付当前分块中的剩余块，此时 `consumed` 为 0。输入结束后调用 `finish()`，取完剩余块，直到返回 `ooa.END`。
 
-遇到码流错误时，异常的 `diagnostic` 属性与 `reader.diagnostic()` 给出阶段、epoch、字节偏移、外层 AU 序号和采样点。出错或跳转后调用 `reset(epoch=…)`，清空缓冲、算术上下文和重叠历史，字节、AU 和采样时钟归零。省略 epoch 时按 uint64 递增。重置保留 `bed` 和 `downmix_layout` 选项。MHAS 需重新输入配置包，裸帧模式沿用创建时的 `raw_config`。
+遇到码流错误时，异常的 `diagnostic` 属性与 `reader.diagnostic()` 给出阶段、epoch、字节偏移、外层 AU 序号和采样点。出错或跳转后调用 `reset(epoch=…)`，清空缓冲、算术上下文和重叠历史，字节、AU 和采样时钟归零。省略 epoch 时按 uint64 递增。重置保留 `bed`、`downmix_layout` 和 `downmix_eq` 选项。MHAS 需重新输入配置包，裸帧模式沿用创建时的 `raw_config`。
 
 ### MPEG-H 场景交互
 

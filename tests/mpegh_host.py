@@ -10,6 +10,7 @@ from fixtures import mpegh_bed, mpegh_downmix as dmx, mpegh_explicit, mpegh_sepa
 from fixtures import mpegh_oam as oam
 from fixtures.mpegh_fd import align, reference
 from fixtures.mpegh_history import HISTORY
+from mpegh_bed import track
 from mpegh_downmix import ASYMMETRIC, ASYMMETRIC_CODING, FIVE_ONE, SEVEN_ONE_FOUR, mix, template_22_2
 from mpegh_fd_cli import history_with_extension, roll_extension
 from mpegh_mp4 import CFG, ROLL_CONFIG, STEREO, SYNC, TRIM, packet
@@ -18,6 +19,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from verify_mpegh_signal import BINS, N, PREROLL, RATE, frame, preroll
 
 GAINS = ((188, 184), (-184, 180), (184, -184), (-176, -180))
+
+
+def trimmed_mhas(cfg, units, trims):
+    stream = SYNC + packet(1, cfg, 5)
+    ranges = []
+    for unit, (left, right) in zip(units, trims):
+        if left or right:
+            trim = 0xa000 + left if left else 0x8000 + right
+            stream += packet(17, trim.to_bytes(2, 'big'), 5)
+        audio = packet(2, unit, 5)
+        ranges.append((len(stream), len(audio)))
+        stream += audio
+    return stream, ranges
 
 
 class Availability(unittest.TestCase):
@@ -89,6 +103,21 @@ class Availability(unittest.TestCase):
             self.assertEqual((missing.exception.feature, missing.exception.recognized),
                              (feature, library.abi >= (1, 108)))
 
+    def test_downmix_eq_options(self):
+        if not hasattr(library, 'can_decode_mpegh_downmix_eq'):
+            self.skipTest('older installed Python package')
+        enabled = not args.disabled and library.abi >= (1, 120)
+        self.assertIs(library.can_decode_mpegh_downmix_eq(), enabled)
+        with self.assertRaises(TypeError):
+            library.mpegh_reader(bed=True, downmix_layout=2, downmix_eq=1)
+        with self.assertRaises(ValueError):
+            library.mpegh_reader(bed=True, downmix_eq=True)
+        if not enabled:
+            with self.assertRaises(ooa.CapabilityError) as missing:
+                library.mpegh_reader(bed=True, downmix_layout=2, downmix_eq=True)
+            self.assertEqual((missing.exception.feature, missing.exception.recognized),
+                             ('mpegh_fd_downmix_eq', library.abi >= (1, 120)))
+
 
 class MpeghHost(unittest.TestCase):
     def check_pcm(self, block, gains, previous=None):
@@ -111,16 +140,8 @@ class MpeghHost(unittest.TestCase):
                 self.assertAlmostEqual(block.pcm[2*i + ch], value, delta=1e-6)
 
     def test_mhas_chunks_and_trim(self):
-        stream = SYNC + packet(1, STEREO, 5)
         trims = ((96, 0), (0, N), (0, 0), (0, 304))
-        ranges = []
-        for gains, (left, right) in zip(GAINS, trims):
-            if left or right:
-                trim = 0xa000 + left if left else 0x8000 + right
-                stream += packet(17, trim.to_bytes(2, 'big'), 5)
-            audio = packet(2, frame(gains), 5)
-            ranges.append((len(stream), len(audio)))
-            stream += audio
+        stream, ranges = trimmed_mhas(STEREO, map(frame, GAINS), trims)
         with library.mpegh_reader(epoch=2**64 - 1) as reader:
             blocks = list(reader.decode([stream]))
             reader.reset(epoch=reader.epoch)
@@ -192,13 +213,14 @@ class MpeghHost(unittest.TestCase):
             reader.reset()
             reject_entry(both_reset)
 
-    def check_reference(self, block, expected, speakers=('L', 'R'), objects=0):
+    def check_reference(self, block, expected, speakers=('L', 'R'), objects=0, *, delta=2e-8):
         channels = len(speakers) + objects
+        frames = N - block.trim_start - block.trim_end
         self.assertEqual((block.sample_rate, block.channels, block.speakers), (RATE, channels, speakers))
-        self.assertEqual((block.frames, len(block.pcm), len(expected)), (N, channels*N, N))
+        self.assertEqual((block.frames, len(block.pcm), len(expected)), (frames, channels*frames, frames))
         for n, sample in enumerate(expected):
             for ch, value in enumerate(sample):
-                self.assertAlmostEqual(block.pcm[channels*n + ch], value, delta=2e-8)
+                self.assertAlmostEqual(block.pcm[channels*n + ch], value, delta=delta)
 
     def check_sequence(self, raw, full, expected, discard):
         self.assertEqual(len(full), len(raw))
@@ -374,6 +396,13 @@ class MpeghHost(unittest.TestCase):
             self.assertEqual((block.access_unit, block.start_sample), (i, i*N))
             self.check_reference(block, expected[i*N:(i+1)*N])
 
+        if hasattr(library, 'can_decode_mpegh_downmix_eq') and library.can_decode_mpegh_downmix_eq():
+            # A flat matrix still returns each AU immediately.
+            with library.mpegh_reader(downmix_layout=2, downmix_eq=True, **options) as reader:
+                self.assertEqual(reader.push(raw[0]), (len(raw[0]), first))
+                self.assertEqual(reader.push(raw[1]), (len(raw[1]), second))
+                self.assertIs(reader.finish(), ooa.END)
+
         with self.assertRaises(ooa.Error) as failed:
             library.mpegh_reader(downmix_layout=63, **options)
         self.assertEqual(failed.exception.status_name, 'unsupported')
@@ -387,6 +416,74 @@ class MpeghHost(unittest.TestCase):
         self.assertEqual((trimmed.epoch, trimmed.trim_start, tail.start_sample), (1, 96, N - 96))
         self.assertEqual(trimmed.pcm, first.pcm[96*2:])
         self.assertEqual(tail.pcm, second.pcm)
+
+    def test_downmix_eq_raw(self):
+        if library.abi < (1, 120) or not hasattr(library, 'can_decode_mpegh_downmix_eq'):
+            self.skipTest('frequency-dependent downmix requires ABI 1.120 and matching Python bindings')
+        extensions = dmx.frequency_eq()
+        config = mpegh_bed.config(6, extensions=extensions)
+        options = dict(bed=True, input_mode='access_unit', downmix_layout=2)
+        with self.assertRaises(ooa.Error) as failed:
+            library.mpegh_reader(raw_config=config, **options)
+        self.assertEqual(failed.exception.status_name, 'unsupported')
+
+        for embedded in (False, True):
+            with self.subTest(embedded=embedded):
+                raw = track(6, True, extensions=extensions)[0] if embedded else mpegh_bed.frames(6)
+                cfg = mpegh_bed.config(6, preroll=embedded, extensions=extensions)
+                with library.mpegh_reader(raw_config=cfg, downmix_eq=True, **options) as reader:
+                    # Reset discards the pending output and both synthesis histories.
+                    self.assertEqual(reader.push(raw[0]), (len(raw[0]), None))
+                    reader.reset(epoch=17)
+                    self.assertEqual(reader.push(raw[0]), (len(raw[0]), None))
+                    used, first = reader.push(raw[1])
+                    self.assertEqual(used, len(raw[1]))
+                    second = reader.finish()
+                    self.assertIs(reader.finish(), ooa.END)
+                    reader.reset(epoch=17)
+                    self.assertEqual(list(reader.decode(raw, preroll=1)), [second])
+                expected = dmx.frequency_output(preroll=embedded)
+                for i, block in enumerate((first, second)):
+                    self.assertEqual((block.epoch, block.access_unit, block.start_sample), (17, i, i*N))
+                    self.assertEqual((block.source_byte_offset, block.source_bytes),
+                                     (sum(map(len, raw[:i])), len(raw[i])))
+                    self.assertEqual((block.independent, block.preroll_count), (i == 0, int(embedded and i == 0)))
+                    self.assertEqual((block.cicp_layout, block.cicp_speakers), (2, (0, 1)))
+                    self.check_reference(block, expected[i*N:(i+1)*N], delta=1e-6)
+
+    def test_downmix_eq_mhas(self):
+        if library.abi < (1, 120) or not hasattr(library, 'can_decode_mpegh_downmix_eq'):
+            self.skipTest('frequency-dependent downmix requires ABI 1.120 and matching Python bindings')
+        cfg = mpegh_bed.config(6, extensions=dmx.frequency_eq())
+        raw = mpegh_bed.frames(6)
+        # The fully trimmed second AU still supplies history for the next one.
+        trims = ((96, 0), (0, N), (0, 0), (0, 79))
+        stream, ranges = trimmed_mhas(cfg, raw*2, trims)
+        with library.mpegh_reader(bed=True, downmix_layout=2, downmix_eq=True) as reader:
+            blocks = list(reader.decode(stream[i:i+1] for i in range(len(stream))))
+            reader.reset(epoch=0)
+            self.assertEqual(list(reader.decode([stream])), blocks)
+            # Truncation describes the unfinished packet, even with pending output.
+            reader.reset()
+            with self.assertRaises(ooa.Error) as failed:
+                list(reader.decode([stream[:-1]]))
+            self.assertEqual(failed.exception.status_name, 'truncated')
+            d = failed.exception.diagnostic
+            self.assertEqual((d['byte'], d['access_unit'], d['sample']), (ranges[3][0], 3, 2*N-96))
+            reader.reset()
+            single, = reader.decode([packet(1, cfg) + packet(2, raw[0])])
+
+        self.assertEqual(len(blocks), len(trims))
+        expected = dmx.frequency_output(units=len(trims))
+        clock = 0
+        for i, block in enumerate(blocks):
+            left, right = trims[i]
+            self.assertEqual((block.access_unit, block.label, block.independent), (i, 5, i % 2 == 0))
+            self.assertEqual((block.source_byte_offset, block.source_bytes), ranges[i])
+            self.assertEqual((block.start_sample, block.trim_start, block.trim_end), (clock, left, right))
+            self.check_reference(block, expected[i*N+left:(i+1)*N-right], delta=1e-6)
+            clock += block.frames
+        self.check_reference(single, dmx.frequency_output(units=1), delta=1e-6)
 
     def test_22_2_matrix_input(self):
         if not library.capabilities().get('mpegh_fd_bed_downmix'):

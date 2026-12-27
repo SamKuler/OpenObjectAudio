@@ -5,7 +5,12 @@ The writer follows the field order that libmpegh f7ff0ac and Fraunhofer
 mpeghdec 4448b69 both read. Where they differ, it uses the readings that
 OOA documents: zero runs closed by a one in the compact matrix
 (Fraunhofer) and fractional raw gains (libmpegh)."""
+from functools import lru_cache
 import math
+from operator import mul
+
+from .mpegh_bed import synthesize
+from .mpegh_fd import N
 
 # CICP mirror pairs. Heights with the same azimuth as a ground speaker
 # remain distinct when forming compact configurations.
@@ -235,3 +240,82 @@ def linear(gains, inputs, outputs=STEREO):
     """Input-major linear matrix from dB gains."""
     return [[0.0 if gains.get((i, o)) is None else 10 ** (gains[(i, o)] / 20)
              for o in range(len(outputs))] for i in range(len(inputs))]
+
+
+# The front pair has different curves. Centre shares R's curve, LFE gets
+# only a constant offset and the left surround bypasses the equalizers.
+_FILTERS = ((-1.25, ((90, 3.2, 6), (18000, 1.1, -4.5))),
+            (2.25, ((180, .65, -7.5), (280, 1.3, 2), (23000, 10.6, 4))),
+            (.75, ((1000, 1, 0),)))
+_MAPPING = (1, 0, 0, 2, None, 1)
+_ROUTES = {(0, 0): 0, (0, 1): -6, (1, 0): -3, (1, 1): -2, (2, 0): -5, (2, 1): -4,
+           (3, 0): -3, (3, 1): -6, (4, 0): 0, (5, 1): 0}
+
+
+def frequency_eq():
+    """CICP 6 to 2, passive downmix ID 9, quarter-dB offsets and multiple peak sections."""
+    eq = equalizers(_FILTERS, _MAPPING)
+    bits = matrix(range(6), _ROUTES, raw_compact=True,
+                  separable=[False], symmetric=[False], lfe_only=False, equalizer=eq)
+    return extensions((1, downmix_config([(9, 1, 2, [([0], bits)])])))
+
+
+def frequency_matrix():
+    return linear({(i, o): g + (_FILTERS[_MAPPING[i]][0] if _MAPPING[i] is not None else 0)
+                   for (i, o), g in _ROUTES.items()}, range(6))
+
+
+# Exclusive ERB endpoints for the 512-point transform, verified by windowed
+# impulse responses from mpeghdec 4448b69. The final band includes Nyquist.
+_EDGES = (*range(34), 36, 39, 43, 47, 51, 55, 60, 65, 70, 77, 84, 91, 98, 106, 115,
+          125, 136, 148, 160, 174, 189, 205, 222, 241, 257)
+
+
+def _response(hz, peaks):
+    """Magnitude of a cascade of analogue peaks, with reciprocal sections for cuts."""
+    if not hz:
+        return 1.
+    result = 1.
+    for centre, q, db in peaks:
+        detuning = q * (hz / centre - centre / hz)
+        boost = abs((detuning + 1j * 10 ** (abs(db) / 20)) / (detuning + 1j))
+        result *= boost if db >= 0 else 1 / boost
+    return result
+
+
+def frequency_bands(filters=_FILTERS, mapping=_MAPPING):
+    centres = [(a + b - 1) * 24000 / 514 for a, b in zip(_EDGES, _EDGES[1:])]
+    return [[_response(hz, filters[j][1]) for hz in centres] if j is not None else [1.] * len(centres)
+            for j in mapping]
+
+
+def filter_input(samples, bands):
+    """Windowed circular convolution in the time domain, with 256 samples of core overlap."""
+    hop = 256
+    size = 2 * hop
+    if all(g == 1 for g in bands):
+        return samples[:-hop]
+    bins = [g for g, a, b in zip(bands, _EDGES, _EDGES[1:]) for _ in range(a, b)]
+    # Even, real kernel. DC and Nyquist occur once, the other bins twice.
+    kernel = [(bins[0] + (-1)**n * bins[-1] +
+               2 * sum(g * math.cos(2*math.pi*k*n/size) for k, g in enumerate(bins[1:-1], 1))) / size
+              for n in range(size)] * 2
+    window = [math.sin(math.pi * (n + .5) / size) for n in range(size)]
+    padded = [0.] * hop + list(samples)
+    result = [0.] * len(padded)
+    for start in range(0, len(padded) - hop, hop):
+        block = [x * w for x, w in zip(padded[start:start+size], window)]
+        for n, w in enumerate(window):
+            result[start+n] += w * sum(map(mul, block, kernel[size-n:2*size-n]))
+    return result[hop:-hop]
+
+
+@lru_cache(maxsize=4)
+def frequency_output(units=2, *, preroll=False):
+    """Complete stereo programme before MHAS trims and movie edits."""
+    sequence = ([0] if preroll else []) + [i % 2 for i in range(units)]
+    source = synthesize(6, sequence + [None])[:len(sequence)*N + 256]
+    filtered = [filter_input(x, bands) for x, bands in zip(zip(*source), frequency_bands())]
+    matrix = frequency_matrix()
+    return [tuple(sum(x * g[o] for x, g in zip(row, matrix)) for o in range(2))
+            for row in zip(*filtered)][-units*N:]

@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 119u
+#define OOA_ABI_MINOR 120u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -292,7 +292,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        OOA_CAP_TRUEHD_SEGMENTS, /* ABI 1.104, zero flags, independent of rendering. */
        /* ABI 1.105. Optional local tables for frequency-domain prediction. */
        OOA_CAP_MPEGH_FD_FDP,
-       /* ABI 1.108. Coded passive speaker-bed downmix. Query with zero flags. */
+       /* ABI 1.108. Coded passive speaker-bed downmix. Query with zero
+          flags for flat responses, or OOA_MPEGH_FD_DOWNMIX_EQ for ABI 1.120. */
        OOA_CAP_MPEGH_FD_BED_DOWNMIX,
        /* ABI 1.109. A-JOC Core and Full signal identities. Query with zero flags. */
        OOA_CAP_AC4_AJOC_SLOTS,
@@ -2204,7 +2205,7 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           need HOA_DIRECTIONS. Transport count may
           be smaller than the number of reconstructed ACN components. */
        OOA_MPEGH_FD_HOA_VECTORS = 1024u,
-       /* ABI 1.108. Combine only with BED to apply one coded passive matrix.
+       /* ABI 1.108. Combine with BED to apply one coded passive matrix.
           Output PCM, layout, speaker indices and roles describe the target. */
        OOA_MPEGH_FD_BED_DOWNMIX = 2048u,
        /* ABI 1.111. Query OOA_CAP_MPEGH_FD_BED with this flag alone.
@@ -2241,7 +2242,12 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           On creation add it to OBJECTS | SPREAD for independent group
           modes. Requires output through uniform_spread_mask. Without it
           all groups must use the same spread encoding. */
-       OOA_MPEGH_FD_GROUP_SPREAD = 262144u };
+       OOA_MPEGH_FD_GROUP_SPREAD = 262144u,
+       /* ABI 1.120. Query OOA_CAP_MPEGH_FD_BED_DOWNMIX with this flag
+          alone. On creation add it to BED | BED_DOWNMIX to allow frequency-
+          dependent input equalizers. Such a matrix delays delivery by one
+          outer AU. Flat matrices still deliver each AU immediately. */
+       OOA_MPEGH_FD_DOWNMIX_EQ = 524288u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;
@@ -3104,9 +3110,12 @@ typedef struct {
     /* ABI 1.63. Worker-serial. Push consumes up to one MHAS packet or
        one bare AU. Advance by *consumed on OOA_OK or OOA_NEED_INPUT.
        Supply an output prefix through pcm. OOA_OK includes fully trimmed
-       AUs (zero frames). Finish checks for incomplete input and returns
-       OOA_END on success. Reset after errors or finish to start a new
-       epoch. Reset retains the input mode and any out-of-band config. */
+       AUs (zero frames). With DOWNMIX_EQ and a frequency-dependent matrix
+       the first AU returns OOA_NEED_INPUT. Each later AU returns its
+       predecessor's PCM, timing and source information. Finish checks for
+       incomplete input, then returns OOA_OK for any pending final AU and
+       OOA_END when empty. Reset discards pending audio and starts a new
+       epoch, retaining the input mode and any out-of-band config. */
     ooa_status(OOA_CALL* mpegh_create)(const ooa_mpegh_config*, ooa_mpegh_reader**);
     void(OOA_CALL* mpegh_destroy)(ooa_mpegh_reader*);
     ooa_status(OOA_CALL* mpegh_push)(ooa_mpegh_reader*, const uint8_t*, uint32_t count,

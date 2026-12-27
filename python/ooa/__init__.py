@@ -107,6 +107,7 @@ MPEGH_FD_EARCON = 32768
 MPEGH_FD_OAM_PRIORITY = 65536
 MPEGH_FD_OAM_GROUPS = 131072
 MPEGH_FD_GROUP_SPREAD = 262144
+MPEGH_FD_DOWNMIX_EQ = 524288
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
@@ -666,6 +667,11 @@ class Library:
         return self.abi >= (1, 118) and bool(self._capability(
             FEATURES.index("mpegh_fd_spread"), required_flags=MPEGH_FD_GROUP_SPREAD).supported)
 
+    def can_decode_mpegh_downmix_eq(self) -> bool:
+        """Whether a coded passive bed matrix can apply frequency-dependent input EQ."""
+        return self.abi >= (1, 120) and bool(self._capability(
+            FEATURES.index("mpegh_fd_bed_downmix"), required_flags=MPEGH_FD_DOWNMIX_EQ).supported)
+
     def can_decode_mpegh_oam_priority(self) -> bool:
         """Whether the MPEG-H FD object reader accepts dynamic priority while retaining all objects."""
         return self.abi >= (1, 115) and bool(self._capability(
@@ -1198,6 +1204,7 @@ class Library:
                 "mpegh_fd_oam_priority": self.can_decode_mpegh_oam_priority(),
                 "mpegh_fd_oam_groups": self.can_decode_mpegh_oam_groups(),
                 "mpegh_fd_group_spread": self.can_decode_mpegh_group_spread(),
+                "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),
                 "truehd_fourth_rates": truehd_rates("truehd_decode", TRUEHD_FOURTH_96K),
@@ -1301,7 +1308,7 @@ class Library:
                      raw_config: bytes | bytearray | memoryview | None = None,
                      bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
                      mae: bool = False, positions: bool = False, downmix_id: int | None = None,
-                     downmix_layout: int | None = None) -> MpeghReader:
+                     downmix_layout: int | None = None, downmix_eq: bool = False) -> MpeghReader:
         """Read MPEG-H LC FD stereo, a speaker bed (bed=True, ABI 1.70), or point objects
         with an optional preceding bed (objects=True, ABI 1.71). For object spread,
         use objects=True, spread=True (ABI 1.74). This also enables per-group
@@ -1320,11 +1327,14 @@ class Library:
         positions=True enables object offsets and downmix_id selects the preset
         conditions for an ID in 0..127 (ABI 1.78). MAE retains the signal order.
         With bed=True and mae=False, downmix_layout selects a coded passive
-        matrix by target CICP layout, e.g. 2 for stereo (ABI 1.108)."""
+        matrix by target CICP layout, e.g. 2 for stereo (ABI 1.108). Add
+        downmix_eq=True for frequency-dependent input EQ (ABI 1.120).
+        A frequency-dependent matrix requires one AU of lookahead."""
         from .mpegh import MpeghReader
         return MpeghReader(self, input_mode=input_mode, epoch=epoch, raw_config=raw_config,
                            bed=bed, objects=objects, spread=spread, hoa=hoa, mae=mae,
-                           positions=positions, downmix_id=downmix_id, downmix_layout=downmix_layout)
+                           positions=positions, downmix_id=downmix_id, downmix_layout=downmix_layout,
+                           downmix_eq=downmix_eq)
 
     def renderer(self, layout: str | Sequence[Speaker], *, sample_rate: int, epoch: int = 0, profile: str = "scene",
                  native_profile: str | None = None, cold_start_first_target: bool = False, screen="default",

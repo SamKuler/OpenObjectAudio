@@ -699,6 +699,13 @@ void FdChannels::reset() noexcept {
     for (auto& tail : state_->overlap) tail = {};
 }
 
+void FdChannels::copy_overlap(std::span<float> interleaved) const noexcept {
+    const auto& overlap = state_->overlap;
+    for (std::size_t ch = 0; ch < overlap.size(); ++ch)
+        for (std::size_t t = 0; t < interleaved.size() / overlap.size(); ++t)
+            interleaved[t * overlap.size() + ch] = static_cast<float>(overlap[ch][t]);
+}
+
 std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved,
                                     bool independent, ObjectMetadata* oam, HoaAmbience* hoa) try {
     auto& spectra = state_->spectra;

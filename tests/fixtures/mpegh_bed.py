@@ -103,15 +103,19 @@ def frames(cicp, **options):
     return align('1' + audio_bits(cicp, 0, **options)), align('0' + audio_bits(cicp, 1, **options))
 
 
-def reference(cicp, *, preroll=False):
-    """Direct cosine synthesis in output order, independent of the element packing."""
+def synthesize(cicp, units):
+    """Synthesize the requested AUs in PCM order. None drains the preceding MDCT overlap."""
     planes = []
     for k in bins(cicp):
         first = ([(k, -2 if k % 2 else 1, 180)],)
         second = ([(k ^ 1, 1 if k % 2 else -1, 184)],)
-        rendered = cosine(([first] if preroll else []) + [first, second])
+        rendered = cosine([([],) if i is None else (first, second)[i] for i in units])
         planes.append([value for value, in rendered])
-    return list(zip(*planes))[-2*N:]
+    return list(zip(*planes))
+
+
+def reference(cicp, *, preroll=False):
+    return synthesize(cicp, (0, 0, 1) if preroll else (0, 1))[-2*N:]
 
 
 def compare(cicp, pcm, expected, *, speakers=None):

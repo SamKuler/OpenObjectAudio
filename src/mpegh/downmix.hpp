@@ -4,6 +4,9 @@
 #include <ooa/bit_reader.hpp>
 #include <ooa/speaker_layout.hpp>
 
+#include <array>
+#include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -29,8 +32,32 @@ struct DownmixLayout {
     std::span<const BedSpeaker> speakers;
 };
 
-// Input-major linear gains. The reader spans exactly DownmixMatrixLenBits.
+// Input-major linear gains include the global scale of each assigned EQ.
+// With responses enabled, each input gets its relative 58-band amplitude
+// response. An empty result means all inputs use the scalar matrix alone.
+using DownmixResponses = std::vector<std::array<float, 58>>;
+
+// The reader spans exactly DownmixMatrixLenBits.
 [[nodiscard]] std::string_view decode_downmix_matrix(BitReader bits, DownmixLayout input,
-                                                     DownmixLayout output, std::vector<float>& gains);
+                                                     DownmixLayout output, std::vector<float>& gains,
+                                                     DownmixResponses* responses = nullptr);
+
+class DownmixEqualizer {
+public:
+    static constexpr std::size_t hop = 256;
+    explicit DownmixEqualizer(const DownmixResponses& responses);
+    DownmixEqualizer(DownmixEqualizer&&) noexcept;
+    DownmixEqualizer& operator=(DownmixEqualizer&&) noexcept;
+    ~DownmixEqualizer();
+
+    // One interleaved source hop in, the previous hop out. Supports
+    // in-place processing. Discard the first output after construction or reset.
+    void process(std::span<const float> in, std::span<float> out) noexcept;
+    void reset() noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 } // namespace ooa::mpegh

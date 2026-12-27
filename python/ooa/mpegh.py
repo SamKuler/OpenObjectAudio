@@ -8,8 +8,8 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Iterable, Iterator
 
-from . import (F64, FEATURES, MPEGH_FD_BED_22_2, MPEGH_FD_GROUP_SPREAD, NEED_INPUT, OK, OUT_HEADER, ROLES, U32, U64,
-               CapabilityError, Speaker, sized, unsigned)
+from . import (F64, FEATURES, MPEGH_FD_BED_22_2, MPEGH_FD_DOWNMIX_EQ, MPEGH_FD_GROUP_SPREAD, NEED_INPUT, OK,
+               OUT_HEADER, ROLES, U32, U64, CapabilityError, Speaker, sized, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, buffer_for, config_for, copy_pcm
 from .scene import Element, Endpoint, ExtentStruct, HOA_NORMALIZATIONS, HoaComponent, SceneFrame, Update, _has_field
 
@@ -446,16 +446,19 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     With bed=True and mae=False, downmix_layout selects a coded passive
     matrix by target CICP layout (1..63, ABI 1.108). The target must have
     fewer channels than the source. Reset retains the target.
+    With downmix_eq=True (ABI 1.120), a frequency-dependent matrix holds
+    one AU for lookahead. Call finish() until END to collect the last AU,
+    or use decode() for automatic draining. Reset drops the pending AU.
     """
 
     def __init__(self, library, *, input_mode: str = "byte_stream", epoch: int = 0,
                  raw_config: bytes | bytearray | memoryview | None = None,
                  bed: bool = False, objects: bool = False, spread: bool = False, hoa: bool = False,
                  mae: bool = False, positions: bool = False, downmix_id: int | None = None,
-                 downmix_layout: int | None = None):
+                 downmix_layout: int | None = None, downmix_eq: bool = False):
         config = config_for(Config, input_mode, epoch)
         for name, value in (("bed", bed), ("objects", objects), ("spread", spread), ("hoa", hoa),
-                            ("mae", mae), ("positions", positions)):
+                            ("mae", mae), ("positions", positions), ("downmix_eq", downmix_eq)):
             _boolean(name, value)
         if bed + objects + hoa > 1:
             raise ValueError("bed, objects and hoa are mutually exclusive")
@@ -469,6 +472,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
             config.downmix_id = unsigned("downmix_id", downmix_id, 7)
             if not mae:
                 raise ValueError("downmix_id requires mae=True")
+        if downmix_eq and downmix_layout is None:
+            raise ValueError("downmix_eq requires downmix_layout")
         feature = "mpegh_fd"
         if downmix_layout is not None:
             if not bed or mae:
@@ -478,6 +483,10 @@ class MpeghReader(_PcmReader[MpeghBlock]):
                 raise ValueError("downmix_layout must be positive")
             config.required_flags = _MPEGH_FD_BED | _MPEGH_FD_BED_DOWNMIX
             feature = "mpegh_fd_bed_downmix"
+            if downmix_eq:
+                if not library.can_decode_mpegh_downmix_eq():
+                    raise CapabilityError("mpegh_fd_downmix_eq", recognized=library.abi >= (1, 120))
+                config.required_flags |= MPEGH_FD_DOWNMIX_EQ
         elif hoa:
             config.required_flags, feature = _MPEGH_FD_HOA, "mpegh_fd_hoa"
             if library._capability(FEATURES.index("mpegh_fd_hoa_higher")).supported:

@@ -9,8 +9,8 @@ struct ooa_mpegh_reader {
     ooa_diagnostic diagnostic{};
 #ifdef OOA_HAVE_MPEGH_FD
     ooa_mpegh_reader(ooa::mpegh::FdDecoder::Mode mode, std::optional<ooa::mpegh::InteractionOptions> mae,
-                     std::optional<unsigned> target, bool allow_22_2)
-        : decoder(mode, mae, target, allow_22_2) {}
+                     std::optional<unsigned> target, bool allow_22_2, bool downmix_eq)
+        : decoder(mode, mae, target, allow_22_2, downmix_eq) {}
     ooa::mpegh::FdDecoder decoder;
     std::vector<uint32_t> roles;
     std::vector<ooa_mpegh_group> groups;
@@ -19,8 +19,15 @@ struct ooa_mpegh_reader {
     std::vector<ooa_mpegh_object_update> updates;
     std::vector<ooa_mpegh_object_spread> spreads;
     std::vector<uint8_t> partial;
-    uint64_t epoch{}, offset{}, units{};
-    int64_t position{};
+    // The next input clock also locates errors while an earlier AU is pending.
+    struct Source {
+        uint64_t offset{}, unit{};
+        int64_t sample{};
+        uint32_t bytes{};
+        uint64_t label{};
+    } input;
+    std::optional<Source> pending;
+    uint64_t epoch{};
     bool raw{}, ended{};
 #endif
 };
@@ -30,16 +37,18 @@ namespace {
 #ifdef OOA_HAVE_MPEGH_FD
 using namespace ooa;
 
-ooa_status fail(ooa_mpegh_reader& r, ooa_status status, uint32_t stage, const char* message) noexcept {
+ooa_status fail(ooa_mpegh_reader& r, ooa_status status, uint32_t stage, const char* message,
+                const ooa_mpegh_reader::Source* source = nullptr) noexcept {
+    const auto& at = source ? *source : r.input;
     auto& d = r.diagnostic;
     d.status = status;
     d.stage = stage;
     d.message = message;
     d.epoch = r.epoch;
     d.byte_known = d.au_known = d.sample_known = 1;
-    d.source_byte_offset = r.offset;
-    d.access_unit = r.units;
-    d.sample = r.position;
+    d.source_byte_offset = at.offset;
+    d.access_unit = at.unit;
+    d.sample = at.sample;
     return status;
 }
 
@@ -66,6 +75,64 @@ MhasResult inspect(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t
     }
 }
 
+ooa_status deliver(ooa_mpegh_reader& r, const mpegh::FdResult& result,
+                   const ooa_mpegh_reader::Source& source, ooa_mpegh_block* out) {
+    ooa_mpegh_block block{};
+    block.epoch = r.epoch;
+    block.access_unit = source.unit;
+    block.source_byte_offset = source.offset;
+    block.start_sample = source.sample;
+    block.sample_rate = 48000;
+    block.channels = r.decoder.channels();
+    block.cicp_layout = r.decoder.cicp_layout();
+    block.object_count = r.decoder.object_count();
+    if (r.decoder.accepts_hoa()) {
+        block.hoa_order = r.decoder.hoa_order();
+        block.hoa_normalization = OOA_HOA_N3D;
+    }
+    r.roles.resize(r.decoder.speakers().size());
+    std::ranges::transform(r.decoder.speakers(), r.roles.begin(),
+                           [](SpeakerRole role) { return static_cast<uint32_t>(role); });
+    if (!r.roles.empty()) {
+        block.cicp_speakers = r.decoder.cicp_speakers().data();
+        block.speaker_roles = r.roles.data();
+    }
+    const auto updates = r.decoder.object_updates();
+    if (!updates.empty()) {
+        const auto point = [](const mpegh::ObjectPoint& p) {
+            return ooa_mpegh_object_point{p.azimuth, p.elevation, p.radius, p.gain};
+        };
+        r.updates.resize(updates.size());
+        std::ranges::transform(updates, r.updates.begin(), [&](const auto& ramp) {
+            return ooa_mpegh_object_update{ramp.signal, ramp.begin, ramp.end, point(ramp.first), point(ramp.last)};
+        });
+        block.object_update_count = static_cast<uint32_t>(r.updates.size());
+        block.object_updates = r.updates.data();
+        if (r.decoder.accepts_spread()) {
+            const auto extent = [](const mpegh::ObjectSpread& s) {
+                return ooa_extent{s.width, s.height, s.depth};
+            };
+            r.spreads.resize(updates.size());
+            std::ranges::transform(updates, r.spreads.begin(), [&](const auto& ramp) {
+                return ooa_mpegh_object_spread{extent(ramp.first.spread), extent(ramp.last.spread)};
+            });
+            block.uniform_spread = r.decoder.uniform_spread();
+            if (r.decoder.mode() == mpegh::FdDecoder::Mode::group_spread)
+                block.uniform_spread_mask = r.decoder.uniform_spread_mask();
+            block.object_spreads = r.spreads.data();
+        }
+    }
+    block.frames = static_cast<uint32_t>(result.pcm.size() / block.channels);
+    block.pcm = result.pcm.empty() ? nullptr : result.pcm.data();
+    block.source_bytes = source.bytes;
+    block.label = source.label;
+    block.independent = result.independent;
+    block.preroll_count = result.preroll_count;
+    block.trim_start = result.trim_start;
+    block.trim_end = result.trim_end;
+    return output(out, block);
+}
+
 ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& used, ooa_mpegh_block* out) {
     MhasResult info{};
     if (r.raw) {
@@ -78,73 +145,27 @@ ooa_status next(ooa_mpegh_reader& r, std::span<const uint8_t> bytes, uint32_t& u
         if (info.status == MhasStatus::error) return fail(r, OOA_CORRUPT, OOA_STAGE_FRAMING, info.error.data());
     }
     const auto length = r.raw ? used : static_cast<uint32_t>(info.consumed_bytes);
-    if (length > UINT64_MAX - r.offset)
+    if (length > UINT64_MAX - r.input.offset)
         return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_INPUT, "MPEG-H byte clock overflow");
-    const auto result = r.raw ? r.decoder.decode(bytes) : r.decoder.push(info.packet, r.offset);
+    const auto result = r.raw ? r.decoder.decode(bytes) : r.decoder.push(info.packet, r.input.offset);
     if (!result.error.empty()) return fail(r, decode_status(result.error), OOA_STAGE_BASE, result.error.data());
 
     ooa_status status = OOA_NEED_INPUT;
-    if (result.ready) {
-        ooa_mpegh_block block{};
-        block.epoch = r.epoch;
-        block.access_unit = r.units;
-        block.source_byte_offset = r.offset;
-        block.start_sample = r.position;
-        block.sample_rate = 48000;
-        block.channels = r.decoder.channels();
-        block.cicp_layout = r.decoder.cicp_layout();
-        block.object_count = r.decoder.object_count();
-        if (r.decoder.accepts_hoa()) {
-            block.hoa_order = r.decoder.hoa_order();
-            block.hoa_normalization = OOA_HOA_N3D;
-        }
-        r.roles.resize(r.decoder.speakers().size());
-        std::ranges::transform(r.decoder.speakers(), r.roles.begin(),
-                               [](SpeakerRole role) { return static_cast<uint32_t>(role); });
-        if (!r.roles.empty()) {
-            block.cicp_speakers = r.decoder.cicp_speakers().data();
-            block.speaker_roles = r.roles.data();
-        }
-        const auto updates = r.decoder.object_updates();
-        if (!updates.empty()) {
-            const auto point = [](const mpegh::ObjectPoint& p) {
-                return ooa_mpegh_object_point{p.azimuth, p.elevation, p.radius, p.gain};
-            };
-            r.updates.resize(updates.size());
-            std::ranges::transform(updates, r.updates.begin(), [&](const auto& ramp) {
-                return ooa_mpegh_object_update{ramp.signal, ramp.begin, ramp.end, point(ramp.first), point(ramp.last)};
-            });
-            block.object_update_count = static_cast<uint32_t>(r.updates.size());
-            block.object_updates = r.updates.data();
-            if (r.decoder.accepts_spread()) {
-                const auto extent = [](const mpegh::ObjectSpread& s) {
-                    return ooa_extent{s.width, s.height, s.depth};
-                };
-                r.spreads.resize(updates.size());
-                std::ranges::transform(updates, r.spreads.begin(), [&](const auto& ramp) {
-                    return ooa_mpegh_object_spread{extent(ramp.first.spread), extent(ramp.last.spread)};
-                });
-                block.uniform_spread = r.decoder.uniform_spread();
-                if (r.decoder.mode() == mpegh::FdDecoder::Mode::group_spread)
-                    block.uniform_spread_mask = r.decoder.uniform_spread_mask();
-                block.object_spreads = r.spreads.data();
-            }
-        }
-        block.frames = static_cast<uint32_t>(result.pcm.size() / block.channels);
-        block.pcm = result.pcm.empty() ? nullptr : result.pcm.data();
-        block.source_bytes = length;
-        block.label = info.packet.label;
-        block.independent = result.independent;
-        block.preroll_count = result.preroll_count;
-        block.trim_start = result.trim_start;
-        block.trim_end = result.trim_end;
-        if (r.position > INT64_MAX - block.frames)
+    if (result.input_frames) {
+        auto& source = r.input;
+        if (source.sample > INT64_MAX - *result.input_frames)
             return fail(r, OOA_LIMIT_EXCEEDED, OOA_STAGE_TIMELINE, "MPEG-H sample clock overflow");
-        r.position += block.frames;
-        ++r.units;
-        status = output(out, block);
+        source.bytes = length;
+        source.label = info.packet.label;
+        if (result.ready)
+            status = deliver(r, result, r.pending ? *r.pending : source, out);
+        // An AU can yield no output yet, or release its predecessor. A fully
+        // trimmed AU still has a source range and advances the AU number.
+        if (!result.ready || r.pending) r.pending = source;
+        source.sample += *result.input_frames;
+        ++source.unit;
     }
-    r.offset += length;
+    r.input.offset += length;
     r.partial.clear();
     return status;
 }
@@ -181,16 +202,18 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
     const bool positions = c.required_flags & OOA_MPEGH_FD_MAE_POSITION;
     const bool downmix = c.required_flags & OOA_MPEGH_FD_MAE_DOWNMIX;
     const bool matrix = c.required_flags & OOA_MPEGH_FD_BED_DOWNMIX;
+    const bool downmix_eq = c.required_flags & OOA_MPEGH_FD_DOWNMIX_EQ;
     const bool allow_22_2 = c.required_flags & OOA_MPEGH_FD_BED_22_2;
     if (allow_22_2 && c.required_flags != (OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_22_2)) return OOA_UNSUPPORTED;
-    if (matrix) {
-        if (c.required_flags != (OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX)) return OOA_UNSUPPORTED;
+    if (matrix || downmix_eq) {
+        if ((c.required_flags & ~uint32_t{OOA_MPEGH_FD_DOWNMIX_EQ}) !=
+            (OOA_MPEGH_FD_BED | OOA_MPEGH_FD_BED_DOWNMIX)) return OOA_UNSUPPORTED;
         if (c.struct_size < OOA_END_FIELD(ooa_mpegh_config, downmix_layout)) return OOA_ABI_MISMATCH;
         if (!c.downmix_layout || c.downmix_layout > 63) return OOA_INVALID_ARGUMENT;
     }
     const auto flags = c.required_flags & ~uint32_t{OOA_MPEGH_FD_MAE | OOA_MPEGH_FD_MAE_POSITION |
                                                     OOA_MPEGH_FD_MAE_DOWNMIX | OOA_MPEGH_FD_BED_DOWNMIX |
-                                                    OOA_MPEGH_FD_BED_22_2};
+                                                    OOA_MPEGH_FD_BED_22_2 | OOA_MPEGH_FD_DOWNMIX_EQ};
     const bool directions = flags & OOA_MPEGH_FD_HOA_DIRECTIONS;
     if (flags & hoa_options) {
         if (c.required_flags & ~hoa_options) return OOA_UNSUPPORTED;
@@ -233,7 +256,7 @@ ooa_status OOA_CALL mpegh_create(const ooa_mpegh_config* config, ooa_mpegh_reade
             if (downmix) options->downmix_id = c.downmix_id;
         }
         const auto target = matrix ? std::optional<unsigned>{c.downmix_layout} : std::nullopt;
-        auto reader = std::make_unique<ooa_mpegh_reader>(mode, options, target, allow_22_2);
+        auto reader = std::make_unique<ooa_mpegh_reader>(mode, options, target, allow_22_2, downmix_eq);
         reader->epoch = c.epoch;
         reader->raw = c.input_mode == OOA_ACCESS_UNIT;
         if (reader->raw) {
@@ -281,7 +304,12 @@ ooa_status OOA_CALL mpegh_finish(ooa_mpegh_reader* reader, ooa_mpegh_block* out)
     if (const auto error = r.decoder.finish(); !error.empty())
         return fail(r, OOA_TRUNCATED, OOA_STAGE_BASE, error.data());
     r.ended = true;
-    return OOA_END;
+    if (!r.pending) return OOA_END;
+    const auto status = guarded([&] { return deliver(r, r.decoder.drain(), *r.pending, out); });
+    if (status < OOA_OK)
+        return fail(r, status, OOA_STAGE_HOST_DELIVERY, "MPEG-H drain failure", &*r.pending);
+    r.pending.reset();
+    return status;
 #else
     return OOA_UNSUPPORTED;
 #endif
@@ -293,8 +321,8 @@ ooa_status OOA_CALL mpegh_reset(ooa_mpegh_reader* reader, uint64_t epoch) noexce
     reader->decoder.reset();
     reader->partial.clear();
     reader->epoch = epoch;
-    reader->offset = reader->units = 0;
-    reader->position = 0;
+    reader->input = {};
+    reader->pending.reset();
     reader->ended = false;
     reader->diagnostic = {};
     return OOA_OK;

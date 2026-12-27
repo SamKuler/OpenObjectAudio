@@ -16,9 +16,12 @@ namespace ooa::mpegh {
 struct FdResult {
     std::string_view error{};
     bool ready{}, independent{};
-    bool has_preroll_extension{}; // AudioPreRoll may carry zero access units.
     std::span<float> pcm{}; // Speaker feeds then dry objects, or ACN/N3D. Valid until the next frame.
     unsigned preroll_count{}, trim_start{}, trim_end{};
+    // Input timing belongs to the AU just accepted. A frequency-selective
+    // matrix can deliver the previous AU or accept a fully trimmed AU.
+    std::optional<unsigned> input_frames{};
+    bool has_preroll_extension{}; // Input AudioPreRoll may carry zero access units.
 };
 
 // A worker handles one main programme at a time. Raw samples use an
@@ -29,8 +32,10 @@ public:
                       hoa_vectors, hoa_directions_vectors };
     // downmix_layout selects a coded passive matrix by its CICP target.
     explicit FdDecoder(Mode mode, std::optional<InteractionOptions> mae = {},
-                       std::optional<unsigned> downmix_layout = {}, bool allow_22_2 = false)
-        : mode_(mode), mae_(mae), downmix_layout_(downmix_layout), allow_22_2_(allow_22_2) {}
+                       std::optional<unsigned> downmix_layout = {}, bool allow_22_2 = false,
+                       bool downmix_eq = false)
+        : mode_(mode), mae_(mae), downmix_layout_(downmix_layout),
+          allow_22_2_(allow_22_2), allow_eq_(downmix_eq) {}
     [[nodiscard]] const auto& interaction_options() const noexcept { return mae_; }
     [[nodiscard]] Interaction* interaction() noexcept { return interaction_ && !awaiting_scene_ ? &*interaction_ : nullptr; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }
@@ -51,6 +56,7 @@ public:
     [[nodiscard]] std::optional<unsigned> downmix_id() const noexcept { return downmix_id_; }
     [[nodiscard]] std::span<const BedSpeaker> downmix_sources() const noexcept { return sources_; }
     [[nodiscard]] std::span<const float> downmix_gains() const noexcept { return gains_; }
+    [[nodiscard]] const DownmixResponses& downmix_responses() const noexcept { return responses_; }
     [[nodiscard]] std::span<const std::uint32_t> cicp_speakers() const noexcept { return indices_; }
     [[nodiscard]] std::span<const SpeakerRole> speakers() const noexcept { return speakers_; }
     [[nodiscard]] unsigned channels() const noexcept {
@@ -63,12 +69,16 @@ public:
     // An indexed mhm1 reader has already inspected the packet in context.
     [[nodiscard]] FdResult accept(const MhasPacket&, const MpeghEvent&);
     [[nodiscard]] std::string_view finish() const noexcept;
+    [[nodiscard]] FdResult drain();
     void reset() noexcept;
 
 private:
     std::string_view set_config(Bytes bytes, const MpeghEvent&);
     std::string_view set_downmix(Bytes bytes, const MpeghConfig&, std::vector<BedSpeaker>& bed);
     FdResult frame(Bytes bytes, const MpeghEvent&);
+    void mix(std::span<const float> source, std::span<float> target) const noexcept;
+    void filter_hops();
+    FdResult complete_downmix();
     MpeghStream stream_;
     MpeghEarcons earcons_;
     Mode mode_;
@@ -76,7 +86,11 @@ private:
     std::optional<unsigned> downmix_layout_, downmix_id_;
     std::vector<BedSpeaker> sources_;
     std::vector<float> gains_, mixed_;
-    bool allow_22_2_, awaiting_scene_{};
+    DownmixResponses responses_;
+    std::optional<DownmixEqualizer> equalizer_;
+    std::vector<float> partial_mix_;
+    FdResult pending_;
+    bool allow_22_2_, allow_eq_, awaiting_scene_{};
     unsigned profile_level_{};
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.

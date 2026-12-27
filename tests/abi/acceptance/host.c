@@ -285,6 +285,10 @@ static void capabilities(const ooa_api_v1* api) {
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
 #endif
+#if OOA_ABI_MINOR >= 120
+    const char* downmix_eq = flag_query(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_DOWNMIX_EQ,
+                                        120, supported[OOA_CAP_MPEGH_FD_BED_DOWNMIX]);
+#endif
 #if OOA_ABI_MINOR >= 118
     const char* group_spread = flag_query(api, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_GROUP_SPREAD,
                                           118, supported[OOA_CAP_MPEGH_FD_SPREAD]);
@@ -322,6 +326,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 120
+    printf(",\"mpegh_fd_downmix_eq\":%s", downmix_eq);
 #endif
 #if OOA_ABI_MINOR >= 118
     printf(",\"mpegh_fd_group_spread\":%s", group_spread);

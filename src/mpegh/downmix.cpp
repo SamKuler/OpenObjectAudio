@@ -3,10 +3,16 @@
 
 #include "fields.hpp"
 
+#include <kiss_fftr.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <new>
+#include <numbers>
+#include <type_traits>
+#include <utility>
 
 namespace ooa::mpegh {
 namespace {
@@ -111,12 +117,53 @@ bool read_range(BitReader& bits, unsigned size, unsigned& value) noexcept {
 // Reciprocal peak sections cancel at every frequency. Compare the coded Q
 // and signed gain steps exactly, including at 0.1 dB precision.
 struct Peak {
-    unsigned frequency, q_code;
+    unsigned frequency, q_twentieths;
     int steps;
     bool operator==(const Peak&) const = default;
 };
 
-Error read_equalizers(BitReader& bits, std::span<double> offsets) {
+using Response = DownmixResponses::value_type;
+
+// 48 kHz passive downmix. Group widths measured from the windowed
+// impulse response of mpeghdec 4448b69. Bins 0..32 stand alone and
+// the last group includes Nyquist.
+constexpr auto edges = [] {
+    constexpr unsigned widths[]{3, 3, 4, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7,
+                                8, 9, 10, 11, 12, 12, 14, 15, 16, 17, 19, 16};
+    std::array<unsigned, Response{}.size() + 1> limits{};
+    for (unsigned i = 0; i < Response{}.size(); ++i)
+        limits[i + 1] = limits[i] + (i < 33 ? 1 : widths[i - 33]);
+    return limits;
+}();
+static_assert(edges.back() == DownmixEqualizer::hop + 1);
+
+// Evaluate the cascade in power, using reciprocal responses for cuts.
+// Each band's centre is its mean bin index times 24 kHz / 257.
+Response peak_response(std::span<const Peak> peaks, double db_step) {
+    std::array<double, Response{}.size()> power;
+    power.fill(1.);
+    for (const auto& peak : peaks) {
+        const double fc = peak.frequency;
+        const double q = peak.q_twentieths / 20.;
+        const double boost = std::pow(10., std::abs(peak.steps) * db_step / 10.);
+        for (std::size_t i = 0; i < power.size(); ++i) {
+            const double f = (edges[i] + edges[i + 1] - 1) * (12000. / edges.back());
+            const double a = f * f - fc * fc;
+            const double b = f * fc / q;
+            const double ratio = (a * a + boost * b * b) / (a * a + b * b);
+            power[i] *= peak.steps > 0 ? ratio : 1. / ratio;
+        }
+    }
+    Response result;
+    for (std::size_t i = 0; i < result.size(); ++i) result[i] = static_cast<float>(std::sqrt(power[i]));
+    return result;
+}
+
+bool flat(const Response& response) {
+    return std::ranges::all_of(response, [](float gain) { return gain == 1.f; });
+}
+
+Error read_equalizers(BitReader& bits, std::span<double> offsets, DownmixResponses* responses) {
     constexpr auto truncated = "truncated MPEG-H downmix equalizer";
     std::uint64_t count;
     unsigned precision, extended;
@@ -134,12 +181,16 @@ Error read_equalizers(BitReader& bits, std::span<double> offsets) {
 
     // Keep each definition until the channel map selects it. Unassigned
     // frequency-dependent filters do not change any input.
-    std::vector<std::optional<double>> scales(count + 1);
-    std::vector<Peak> unmatched;
-    for (auto& scale : scales) {
+    constexpr double db_step[]{1., .5, .25, .1};
+    struct Equalizer {
+        double scale;
+        std::vector<Peak> peaks;
+    };
+    std::vector<Equalizer> filters(count + 1);
+    for (auto& filter : filters) {
         std::uint64_t sections;
         if (!escaped_value(bits, {2, 4, 0}, sections)) return truncated;
-        unmatched.clear();
+        auto& unmatched = filter.peaks;
         unsigned decade = 0, leading = 10;
         for (unsigned i = 0; i <= sections; ++i) {
             unsigned delta, q, extra = 0;
@@ -154,23 +205,32 @@ Error read_equalizers(BitReader& bits, std::span<double> offsets) {
             leading += delta;
             if (!steps) continue;
             constexpr unsigned multipliers[]{1, 10, 100, 1000};
-            Peak peak{leading * multipliers[decade], q * 8 + extra, steps};
-            const auto inverse = std::ranges::find(unmatched, Peak{peak.frequency, peak.q_code, -steps});
+            const auto quality = q < 20 ? q + 1 : 22 + 2 * ((q - 20) * 8 + extra);
+            Peak peak{leading * multipliers[decade], quality, steps};
+            const auto inverse = std::ranges::find(unmatched, Peak{peak.frequency, quality, -steps});
             if (inverse == unmatched.end()) unmatched.push_back(peak);
             else unmatched.erase(inverse);
         }
         int steps;
         if (!gain_steps(scale_precision, steps)) return truncated;
-        constexpr double db_step[]{1., .5, .25, .1};
-        if (unmatched.empty()) scale = steps * db_step[scale_precision];
+        filter.scale = steps * db_step[scale_precision];
     }
-    for (auto& db : offsets) {
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
         unsigned present, index;
         if (!read(bits, 1, present)) return truncated;
         if (!present) continue;
-        if (!read_range(bits, static_cast<unsigned>(scales.size()), index)) return truncated;
-        if (!scales[index]) return "unsupported MPEG-H downmix equalizer frequency response";
-        db = *scales[index];
+        if (!read_range(bits, static_cast<unsigned>(filters.size()), index)) return truncated;
+        const auto& filter = filters[index];
+        offsets[i] = filter.scale;
+        if (filter.peaks.empty()) continue;
+        if (!responses) return "unsupported MPEG-H downmix equalizer frequency response";
+        const auto response = peak_response(filter.peaks, db_step[precision]);
+        if (flat(response)) continue;
+        if (responses->empty()) {
+            responses->resize(offsets.size());
+            for (auto& row : *responses) row.fill(1.f);
+        }
+        (*responses)[i] = response;
     }
     return {};
 }
@@ -239,15 +299,16 @@ struct GainCoder {
 } // namespace
 
 Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout output,
-                            std::vector<float>& gains) {
+                            std::vector<float>& gains, DownmixResponses* responses) {
     const auto inputs = input.speakers, outputs = output.speakers;
     const auto in = compact(inputs), out = compact(outputs);
     unsigned equalizer;
     if (!read(bits, 1, equalizer)) return "truncated MPEG-H downmix matrix";
     std::vector<double> offsets;
+    DownmixResponses decoded;
     if (equalizer) {
         offsets.resize(inputs.size());
-        if (auto error = read_equalizers(bits, offsets); !error.empty()) return error;
+        if (auto error = read_equalizers(bits, offsets, responses ? &decoded : nullptr); !error.empty()) return error;
     }
     GainCoder coder;
     std::uint64_t maximum, minimum;
@@ -375,7 +436,85 @@ Error decode_downmix_matrix(BitReader bits, DownmixLayout input, DownmixLayout o
         const double scale = equalizer ? offsets[k / outputs_count] : 0.;
         gains[k] = db[k] == silent ? 0.f : static_cast<float>(std::pow(10.0, (db[k] + scale) / 20));
     }
+    if (responses) *responses = std::move(decoded);
     return {};
+}
+
+struct DownmixEqualizer::Impl {
+    static_assert(std::is_same_v<kiss_fft_scalar, double>);
+    struct FreePlan {
+        void operator()(kiss_fftr_cfg plan) const noexcept { kiss_fftr_free(plan); }
+    };
+    using Plan = std::unique_ptr<kiss_fftr_state, FreePlan>;
+    Plan forward{kiss_fftr_alloc(2 * hop, 0, nullptr, nullptr)};
+    Plan inverse{kiss_fftr_alloc(2 * hop, 1, nullptr, nullptr)};
+    std::array<double, hop> rise;
+    std::array<double, 2 * hop> windowed;
+    std::array<kiss_fft_cpx, hop + 1> spectrum;
+
+    struct Filter {
+        std::size_t channel;
+        std::array<float, hop + 1> amplitude;
+        std::array<double, hop> tail{};
+    };
+    std::vector<Filter> filters;
+    std::vector<float> previous;
+
+    explicit Impl(const DownmixResponses& responses) : previous(hop * responses.size()) {
+        if (!forward || !inverse) throw std::bad_alloc();
+        for (std::size_t i = 0; i < hop; ++i)
+            rise[i] = std::sin(std::numbers::pi * (i + .5) / (2 * hop));
+        for (std::size_t ch = 0; ch < responses.size(); ++ch) {
+            const auto& row = responses[ch];
+            if (flat(row)) continue;
+            auto& filter = filters.emplace_back();
+            filter.channel = ch;
+            for (std::size_t b = 0; b < row.size(); ++b)
+                std::fill(filter.amplitude.begin() + edges[b], filter.amplitude.begin() + edges[b + 1], row[b]);
+        }
+    }
+
+    void process(std::span<const float> in, std::span<float> out) noexcept {
+        // Keep one interleaved hop. The delayed samples are already
+        // final for flat rows and form the left half of every other window.
+        for (std::size_t i = 0; i < previous.size(); ++i)
+            out[i] = std::exchange(previous[i], in[i]);
+        const auto channels = previous.size() / hop;
+        for (auto& filter : filters) {
+            for (std::size_t i = 0; i < hop; ++i) {
+                const auto index = i * channels + filter.channel;
+                windowed[i] = rise[i] * out[index];
+                windowed[i + hop] = rise[hop - 1 - i] * previous[index];
+            }
+            kiss_fftr(forward.get(), windowed.data(), spectrum.data());
+            for (std::size_t k = 0; k < spectrum.size(); ++k) {
+                spectrum[k].r *= filter.amplitude[k];
+                spectrum[k].i *= filter.amplitude[k];
+            }
+            kiss_fftri(inverse.get(), spectrum.data(), windowed.data());
+            // Both KISS transforms are unscaled. Apply the synthesis
+            // window and overlap the two contributions to this hop.
+            for (std::size_t i = 0; i < hop; ++i) {
+                const double head = rise[i] * windowed[i] / (2 * hop);
+                out[i * channels + filter.channel] = static_cast<float>(filter.tail[i] + head);
+                filter.tail[i] = rise[hop - 1 - i] * windowed[i + hop] / (2 * hop);
+            }
+        }
+    }
+};
+
+DownmixEqualizer::DownmixEqualizer(const DownmixResponses& responses) : impl_(std::make_unique<Impl>(responses)) {}
+DownmixEqualizer::DownmixEqualizer(DownmixEqualizer&&) noexcept = default;
+DownmixEqualizer& DownmixEqualizer::operator=(DownmixEqualizer&&) noexcept = default;
+DownmixEqualizer::~DownmixEqualizer() = default;
+
+void DownmixEqualizer::process(std::span<const float> in, std::span<float> out) noexcept {
+    impl_->process(in, out);
+}
+
+void DownmixEqualizer::reset() noexcept {
+    std::ranges::fill(impl_->previous, 0.f);
+    for (auto& filter : impl_->filters) filter.tail.fill(0.);
 }
 
 } // namespace ooa::mpegh

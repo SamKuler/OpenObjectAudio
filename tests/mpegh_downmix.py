@@ -12,13 +12,15 @@ import tempfile
 import unittest
 
 from fixtures import mpegh_explicit as explicit
-from fixtures import mpegh_downmix as dmx
-from fixtures.mpegh_bed import LAYOUTS, config, frames, reference
-from fixtures.mpegh_fd import reference as cosine
+from fixtures import mpegh_downmix as dmx, mpegh_windows
+from fixtures.mpegh_bed import LAYOUTS, compare, config, frames, reference
+from fixtures.mpegh_fd import N, reference as cosine
 from mpegh_bed import track
-from mpegh_fd_cli import MOVIE, TRACK
-from mpegh_mp4 import SYNC, packet, wrap
+from mpegh_fd_cli import MIX, MOVIE, TRACK
+from mpegh_mp4 import EARCON_CONFIG, EARCON_INFO, EARCON_LAST, SYNC, TRIM, earcon_pcm, packet, wrap
 
+STEREO = ('--downmix-layout', '2')
+EQ = (*STEREO, '--downmix-eq')
 FIVE_ONE = (0, 1, 2, 3, 4, 5)  # L, R, C, LFE, Ls, Rs
 L, R, C, LFE, LS, RS = range(6)
 SEVEN_ONE = FIVE_ONE + (8, 9)
@@ -122,6 +124,12 @@ class Downmix(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout)
         self.assertIn(message, result.stderr.decode())
 
+    def check_gains(self, actual, expected):
+        self.assertEqual([len(row) for row in actual], [len(row) for row in expected])
+        for i, (got, want) in enumerate(zip(actual, expected)):
+            for j, (g, w) in enumerate(zip(got, want)):
+                self.assertAlmostEqual(g, w, delta=2e-7 * max(1, w), msg=(i, j))
+
     def check(self, data, matrix, sources, rows, *options, downmix_id=9, target=2, positions=None):
         info, pcm = self.decode(data, '--downmix-layout', str(target), *options)
         channels = len(OUTPUTS[target])
@@ -132,10 +140,7 @@ class Downmix(unittest.TestCase):
                       frames=len(rows))
         self.assertEqual({k: info[k] for k in fields}, fields)
         self.assertEqual(info.get('downmix_source_positions'), positions)
-        self.assertEqual([len(row) for row in info['downmix_matrix']], [channels] * len(sources))
-        for got, want in zip(info['downmix_matrix'], matrix):
-            for g, w in zip(got, want):
-                self.assertAlmostEqual(g, w, delta=2e-7 * max(1, w))
+        self.check_gains(info['downmix_matrix'], matrix)
         output = list(struct.iter_unpack(f'<{channels}f', pcm))
         self.assertEqual(len(output), len(rows))
         for n, (got, want) in enumerate(zip(output, mix(rows, matrix))):
@@ -198,7 +203,9 @@ class Downmix(unittest.TestCase):
                 gains = {(i, j): db + (0 if mapping[i] is None else scales[mapping[i]])
                          for (i, j), db in ASYMMETRIC.items()}
                 matrix = dmx.linear(gains, FIVE_ONE)
-                out = self.check(downmix_stream(bits), matrix, FIVE_ONE, rows)
+                data = downmix_stream(bits)
+                out = self.check(data, matrix, FIVE_ONE, rows)
+                self.assertEqual(self.decode(data, *EQ), self.decode(data, *STEREO))
                 for actual, expected in zip(solve(rows, out), matrix):
                     for a, b in zip(actual, expected):
                         self.assertAlmostEqual(a, b, delta=1e-4)
@@ -233,12 +240,123 @@ class Downmix(unittest.TestCase):
                           equalizer=dmx.equalizers(definitions, [1] * 6))
         two_targets = preset_stream(6, (2, chosen), (1, mono))
         self.check(two_targets, expected, FIVE_ONE, rows)
+        selected = self.decode(two_targets, *EQ)
+        self.assertNotIn('downmix_eq_bands', selected[0])
+        self.assertEqual(selected, self.decode(two_targets, *STEREO))
         self.reject(two_targets, 'downmix equalizer', '--downmix-layout', '1')
         # Bound each read by the declared matrix length, including the
         # final input's truncated-binary index and a section with extra Q bits.
         payload = dmx.equalizers([(0, [(50, 1.1, 0)]), (0, [(1200, 2, 0)])], [1] * 6)
         for partial in (payload[:23], payload[:-1]):
-            self.reject(downmix_stream('1' + partial), 'truncated MPEG-H downmix equalizer', '--downmix-layout', '2')
+            for flags in (STEREO, EQ):
+                self.reject(downmix_stream('1' + partial), 'truncated MPEG-H downmix equalizer', *flags)
+
+    def check_frequency(self, data, expected, *options, **fields):
+        info, pcm = self.decode(data, *EQ, *options)
+        fields.update(channels=2, cicp_layout=2, downmix_id=9, downmix_source_speakers=list(FIVE_ONE),
+                      frames=len(expected))
+        self.assertEqual({k: info[k] for k in fields}, fields)
+        self.check_gains(info['downmix_matrix'], dmx.frequency_matrix())
+        self.check_gains(info['downmix_eq_bands'], dmx.frequency_bands())
+        compare(2, pcm, expected)
+
+    def test_frequency_eq_startup_and_drain(self):
+        # One AU drains from its own MDCT overlap. With a successor, the
+        # last hop of that same AU also depends on the next spectrum.
+        cfg = config(6, extensions=dmx.frequency_eq())
+        first, second = frames(6)
+        self.check_frequency(mhas(cfg, [first]), dmx.frequency_output(1), access_units=1)
+        data = mhas(cfg, [first, second])
+        self.check_frequency(data, dmx.frequency_output(), access_units=2, dependent_access_units=1)
+        _, kept = self.decode(data, '--downmix-eq', '--preroll', '1', '--downmix-layout', '2')
+        compare(2, kept, dmx.frequency_output()[N:])
+        self.assertEqual(self.decode(data), self.decode(bed()))
+        self.reject(data, 'downmix equalizer', '--downmix-layout', '2')
+        self.reject(data, '--downmix-eq requires --downmix-layout', '--downmix-eq', code=2)
+        self.reject(data, 'no audio after preroll', *EQ, '--preroll', '2')
+        self.reject(data + TRIM, 'missing MPEG-H frame after audio truncation', *EQ)
+        self.reject(data + packet(17, b'\x84\x01') + packet(2, first), 'truncation exceeds frame', *EQ)
+
+    def test_frequency_eq_short_window_drain(self):
+        # The second AU has eight short windows with coefficients up to
+        # bin 127. Only the left input gets the high-frequency boost.
+        filters = [(0, [(180, 3.2, -6), (23000, 5.1, 6)])]
+        mapping = (0, None)
+        eq = dmx.equalizers(filters, mapping)
+        bits = dmx.matrix((0, 1), {(0, 0): -3, (1, 0): -3}, outputs=(2,), equalizer=eq)
+        ext = dmx.extensions((1, dmx.downmix_config([(11, 1, 1, [([0], bits)])])))
+        cfg = config(2, sequence='P', extensions=ext)
+        # Select KBD on the independent long-start and following short AU.
+        aus = [bytes([au[0] | 1]) + au[1:] for au in mpegh_windows.FRAMES[6:8]]
+        blocks = [(shape, True, tuple(map(mpegh_windows.spectrum, terms)))
+                  for _, _, shape, terms in mpegh_windows.UNITS[6:8]]
+        source = mpegh_windows.synthesize(blocks + [('long', True, ([0] * N, [0] * N))])
+        left, right = zip(*source[:2*N+256])
+        bands = dmx.frequency_bands(filters, mapping)
+        filtered = dmx.filter_input(left, bands[0])
+        expected = [((x + y) * 10**(-3/20),) for x, y in zip(filtered, right)]
+        info, pcm = self.decode(mhas(cfg, aus), '--downmix-layout', '1', '--downmix-eq')
+        self.check_gains(info['downmix_eq_bands'], bands)
+        compare(1, pcm, expected)
+
+    def test_frequency_eq_track_and_movie(self):
+        for codec in (b'mhm1', b'mha1'):
+            bare = codec == b'mha1'
+            samples, ticks, boxes, _ = track(6, bare, extensions=dmx.frequency_eq())
+            # The embedded AU in mha1 primes both synthesis and the first
+            # window. mhm1 conceals the leading 96 and trailing 79 samples.
+            expected = dmx.frequency_output(preroll=True) if bare else dmx.frequency_output()[96:-79]
+            middle = ticks[0]
+            origin = 2**40 + 3
+            last = expected[-47:]
+            edited = last + [(0., 0.)] * 7 + expected[middle-23:middle+8] + last
+            edits = [(47, origin + len(expected) - 47), (7, -1), (31, origin + middle - 23),
+                     (47, origin + len(expected) - 47)]
+            with self.subTest(codec=codec):
+                data, _ = wrap(*samples, codec=codec, boxes=boxes, ticks=ticks, sync=[True, False],
+                               start=origin, edits=edits, edit_version=1)
+                self.check_frequency(data, expected, *TRACK, access_units=2, embedded_preroll_units=int(bare))
+                self.check_frequency(data, expected[middle:], *TRACK, '--preroll', '1', access_units=1)
+                self.check_frequency(data, edited, *MOVIE, decoded_access_units=2, empty_edit_frames=7)
+                # A wrong final duration must still fail at EOF.
+                bad, _ = wrap(*samples, codec=codec, boxes=boxes, ticks=[middle, ticks[1] - 1],
+                              sync=[True, False], edits=[])
+                self.reject(bad, 'sample duration disagrees', *EQ, *MOVIE)
+
+    def test_frequency_eq_later_sync_sample(self):
+        # Re-entering at another sync sample keeps the actual predecessor
+        # (second spectrum), even though AudioPreRoll carries the first.
+        samples, _, boxes, _ = track(6, True, extensions=dmx.frequency_eq())
+        stream, _ = wrap(*(samples * 2), codec=b'mha1', boxes=boxes, sync=[True, False] * 2)
+        self.check_frequency(stream, dmx.frequency_output(4, preroll=True), *TRACK, access_units=4)
+        # AU 2 is dependent. The delayed output's sync status belongs to AU 1.
+        bad, _ = wrap(*samples, codec=b'mha1', boxes=boxes, sync=[True, True])
+        self.reject(bad, 'independent mha1 sync sample', *EQ, *TRACK)
+
+    def test_frequency_eq_earcon_timing(self):
+        # A fully trimmed AU feeds the filter but consumes no cue or gain
+        # transition. Two different cues identify the delayed AU and the drain.
+        cfg = packet(1, config(6, extensions=dmx.frequency_eq()))
+        first, second = (packet(2, au) for au in frames(6))
+        cue = EARCON_INFO + EARCON_CONFIG
+        samples = [cfg + TRIM + cue + earcon_pcm(N-96, 24, '1000f800') + first,
+                   packet(17, b'\xa4\0') + second,
+                   cfg + packet(17, b'\x80\x4f') + cue + EARCON_LAST + earcon_pcm(7, 0, 'f0000800') + first]
+        rows = dmx.frequency_output(3)
+        expected = []
+        middle = 10**(-6/20)
+        for block, start, end, count, sign in ((rows[96:N], 1, middle, N-96, 1),
+                                               (rows[2*N:-79], middle, 1, 7, -1)):
+            for n, (left, right) in enumerate(block):
+                gain = start + (end - start) * n / len(block)
+                level = sign / 8 if n < count else 0
+                expected.append((left * gain + level, right * gain - level / 2))
+        raw = b''.join(samples)
+        self.check_frequency(raw, expected, *MIX, access_units=2, earcon_packets=2, earcon_source_frames=N-96+7)
+        data, _ = wrap(*samples, ticks=[N-96, 0, N-79], sync=[True, False, True], edits=[])
+        self.check_frequency(data, expected, *MOVIE, *MIX, access_units=2, decoded_access_units=3)
+        # External pre-roll counts the concealed AU, too.
+        self.check_frequency(raw, expected[N-96:], *MIX, '--preroll', '2', access_units=1)
 
     def test_height_bed_multiple_targets(self):
         # 7.1.4 has rears before sides. 7.1 has surrounds before rears.
