@@ -46,7 +46,7 @@ void verify(const DtsPcmResult& frame, std::initializer_list<Plane> planes, unsi
 }
 
 void single_sets() {
-    for (unsigned bits : {16u, 24u}) {
+    for (unsigned bits = 16; bits <= 24; ++bits) {
         const auto check = [&](std::initializer_list<Plane> planes) {
             const auto au = exss(static_cast<unsigned>(planes.size()), bits);
             const auto decoded = dts::XllBedDecoder{}.decode(au);

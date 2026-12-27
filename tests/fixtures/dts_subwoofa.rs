@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Test driver for the standalone Subwoofa sw-codec-dts Rust API.
-// Input is interleaved signed Q23 in little-endian i32 slots. Emit raw
-// encoder bytes without patching the header or extension components.
+// Input uses signed little-endian i32 slots (Q23 for lossy streams).
+// XLL writes one length before each frame so the host can vary ExSS packing.
 use std::io::{self, Read, Write};
 use sw_codec_dts::container::exss::{exss_frame_xbr_xxch, exss_frame_xxch, ExssParams};
 use sw_codec_dts::dca::dts96::{Dts96Config, Dts96Encoder};
@@ -11,8 +11,53 @@ use sw_codec_dts::hra::stage::HraStage;
 use sw_codec_dts::hra::xbr::XbrEncoder;
 use sw_codec_dts::{Config, Encoder};
 
+fn read_planes<T: From<i32> + Clone>(channels: usize, frame_size: usize) -> Vec<Vec<T>> {
+    let mut input = Vec::new();
+    io::stdin().read_to_end(&mut input).unwrap();
+    assert_eq!(input.len() % (4 * channels * frame_size), 0);
+    let mut planes = vec![Vec::new(); channels];
+    for (i, word) in input.chunks_exact(4).enumerate() {
+        planes[i % channels].push(i32::from_le_bytes(word.try_into().unwrap()).into());
+    }
+    planes
+}
+
+fn lossless(sample_rate: u32, bit_res: u32, frame_samples: usize, mask: u32) {
+    use sw_codec_dts::lossless::xll::{SetCfg, XllConfig, XllEncoder};
+    let channels = mask.count_ones() as usize;
+    let mut encoder = XllEncoder::new(XllConfig {
+        bit_res,
+        sample_rate,
+        frame_samples,
+        sets: vec![SetCfg {
+            channels,
+            ch_mask: mask,
+            matrix: None,
+            residual_of_core: false,
+            dmix: None,
+        }],
+        effort: Default::default(),
+    });
+    let planes = read_planes::<i32>(channels, frame_samples);
+    let mut output = io::stdout().lock();
+    for start in (0..planes[0].len()).step_by(frame_samples) {
+        let frame: Vec<_> = planes.iter().map(|v| v[start..start + frame_samples].to_vec()).collect();
+        let packet = encoder.encode_frame(&frame);
+        output.write_all(&(packet.len() as u32).to_le_bytes()).unwrap();
+        output.write_all(&packet).unwrap();
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
+    if args[1] == "xll" {
+        return lossless(
+            args[2].parse().unwrap(),
+            args[3].parse().unwrap(),
+            args[4].parse().unwrap(),
+            args[5].parse().unwrap(),
+        );
+    }
     let rate: u32 = args[1].parse().unwrap();
     let blocks: usize = args[2].parse().unwrap();
     let amode: u8 = args[3].parse().unwrap();
@@ -22,14 +67,8 @@ fn main() {
     let extra = layers.starts_with("xxch");
     let with_xbr = layers.contains("xbr");
     let n = blocks * if high { 64 } else { 32 };
-    let mut input = Vec::new();
-    io::stdin().read_to_end(&mut input).unwrap();
     let count = if extra { 4 } else { 2 };
-    let mut planes = vec![Vec::new(); count];
-    for (i, word) in input.chunks_exact(4).enumerate() {
-        planes[i % count].push(i32::from_le_bytes(word.try_into().unwrap()) as f64);
-    }
-    assert_eq!(input.len() % (4 * count * n), 0);
+    let planes = read_planes::<f64>(count, n);
     let exss = ExssParams {
         sample_rate: if high { 2 * rate } else { rate },
         channels: count,

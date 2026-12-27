@@ -394,8 +394,11 @@ ChannelSet read_set(Bytes& data, const DtsXllFrame& frame, unsigned sample_rate,
     set.residual_mask = header.residual_mask;
     set.bits = header.bits;
     set.storage_bits = header.storage_bits;
-    // Table 8-5. A set must match the clock directly.
-    if ((set.storage_bits != 16 && set.storage_bits != 24) || set.bits < 16 || set.bits > set.storage_bits ||
+    // Tables 8-4/8-5 distinguish the source precision from the storage
+    // width used for ABIT. ExSS feeds may pack the source word directly.
+    const bool exss = carrier == Carrier::bed || carrier == Carrier::matrix;
+    if (set.bits < 16 || set.bits > set.storage_bits || set.storage_bits > 24 ||
+        (!exss && set.storage_bits != 16 && set.storage_bits != 24) ||
         header.rate != sample_rate || sample_rate > 192000 || fields.read(2))
         throw std::string_view("unsupported_dts_xll_set");
     set.replacement = fields.read(2);

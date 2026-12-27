@@ -457,6 +457,26 @@ python3 -B tests/dts_subwoofa.py "$OOA_BUILD/ooa_streams" \
     "$work/build/release/examples/dts_subwoofa" "$work/pairs" --cli "$work/build/release/subwoofa"
 ```
 
+### XLL 存储位宽和跨包对照
+
+[独立测试](../../tests/dts_xll_subwoofa.py)通过同一 Rust 驱动调用 `XllEncoder`。每条输入包含 14 帧互不相同的声道斜坡和错位脉冲，分别按 DTS 掩码顺序编码、按扬声器顺序核对。ExSS 采用一帧一包、提前 4 字节传输同步字、跨帧预取三种打包方式。每组从头解码，再分别预卷 1、4、7、12 个 AU 重读后缀。
+
+[表 8-4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=126)根据存储位宽选择分配码长度。有效精度决定归一化满幅。20 位源可以直接写入 20 位字，也能写入 24 位字。两种输入使用相同的 5 位分配码。主床和外部矩阵输入的有效精度至少为 16 位，上限为存储位宽和 ExSS 声明精度中的较小值。
+
+| 编码方式 | 采样率 | 输入数 | 打包组合 | 整段逐值相等 |
+| --- | --- | ---: | ---: | ---: |
+| 固定版本原始编码 | 8、12、16、22.05、24、32、44.1、48、64、88.2、96 kHz | 99 | 297 | 11,354,112 |
+| 固定上频带历史位宽 | 128、176.4、192 kHz | 27 | 81 | 12,386,304 |
+
+各档采样率均覆盖 2、6、8 路及 16、20、24 位字。两行分别计数，后缀重读另行核对。三档双频带输入的[原编码器](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/lossless/xll/write.rs#L236-L256)按历史样本峰值压缩位宽。[§8.5.2.4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=143)要求固定 32 位。原始 27 条流均在第一帧报告 `invalid_dts_xll_history_width`。第二行在外部编码器的独立副本里只将 `write_decimator_history` 的 `nbits` 设为 `32u32`，由编码器重新生成各段和目录。
+
+用前节的驱动复测单频带。双频带复测另用同一构建方法编译固定历史位宽的独立副本，以下以 `$wide_driver` 指定其路径。
+
+```sh
+python3 -B tests/dts_xll_subwoofa.py "$OOA_BUILD/ooa_streams" "$work/build/release/examples/dts_subwoofa"
+python3 -B tests/dts_xll_subwoofa.py "$OOA_BUILD/ooa_streams" "$wide_driver" --two-band
+```
+
 ## 复验
 
 按 [DTS 独立制样命令](dts.md#复验)使用指定版本的编码器重新生成 `$work/vectors`。原生对照需要启用 [DTS Core 与 VQ](../../third_party/etsi/README.md#dts-core-响应测量)。文件跳转还需带文件输入和扬声器渲染的 `ooa`。`dts_reference.py` 使用当前构建的通用 DTS 接口，`--library` 指向对应平台的共享库，`--cli` 启用 QuickTime 对照。以下命令从仓库根目录运行，以 macOS 为例。

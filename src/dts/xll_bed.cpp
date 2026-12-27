@@ -288,7 +288,7 @@ DtsPcmResult decode_bed(const DtsAccessUnitResult& unit, xll::Bytes exss, const 
     for (unsigned wire = 0, index = 0; wire < frame.channel_sets; ++wire) {
         auto set = xll::read_set(data, frame, layout.rate, xll::Carrier::bed, previous);
         // ExSS reports the asset ceiling. The set carries its effective
-        // precision independently of its 16- or 24-bit storage width.
+        // precision independently of its storage width.
         if (set.bits > layout.bits)
             return {.error = "XLL precision exceeds ExSS maximum", .failure = Failure::corrupt};
         // Validate every subheader, but only selected versions contribute
