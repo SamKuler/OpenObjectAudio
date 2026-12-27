@@ -840,6 +840,7 @@ Core、`"native_xll_core_v1"` 与 HRA 呈现要求受支持的 Core。常规声�
 | `library.can_decode_dts_native_xch()` | `dts_native_xch` | ABI 1.19。单独查询 `OOA_DTS_NATIVE_XCH`。基础原生 Core 构建即可解码 XCh，流中使用 ADPCM 或高频 VQ 时另需 VQ 表 |
 | `library.can_decode_dts_native_hra()` | `dts_native_hra` | ABI 1.20。单独查询 `OOA_DTS_NATIVE_HRA` |
 | `library.can_decode_dts_native_express()` | `dts_native_express` | ABI 1.21。单独查询 `OOA_DTS_NATIVE_EXPRESS`，对应独立的 LBR 声道解码能力 |
+| `library.can_override_dts_express_lfe_bits()` | `dts_express_lfe_bits` | ABI 1.128。查询 `OOA_DTS_NATIVE_EXPRESS` 并核对库版本 |
 | `library.can_decode_dts_native_express_stereo()` | `dts_native_express_stereo` | ABI 1.40。查询 `OOA_DTS_NATIVE_EXPRESS` 并核对库版本 |
 | `library.can_decode_dts_native_ace()` | `dts_native_ace` | ABI 1.23。`OOA_DTS_NATIVE_ACE`，同时核对 `dts_ace_frame_info` 入口 |
 | `library.can_decode_dts_native_ace_channel_mask()` | `dts_native_ace_channel_mask` | ABI 1.81 和原生 ACE。读取时可传入 MP4 的声道掩码 |
@@ -993,6 +994,12 @@ if library.can_decode_dts_native_xll():
 按每帧的 `scene.sample_count` 推进时间线，包括等待和切换期间的静音。初始延迟结束后，首个完整帧按原增益交付。流 ID 改变时，切换当帧和后续等待帧静音。新流首个到期的可播放帧按 `i / (N - 1)` 淡入，`i` 从 0 到每声道样本数 `N` 减 1。交付的 PCM 已包含这个增益。
 
 `preroll()` 推进缓冲和换流状态。`clone(epoch)` 保留已接收的片段和待执行的淡入。`reset()` 清空历史。若正式交付的帧全部为等待或切换产生的静音，`finish()` 或 `decode()` 排空时会抛出 `ooa.Error`（`truncated`）。预卷期间解出的音频只用于建立历史。
+
+### DTS Express 低频精度
+
+`"native_express_v1"` 默认按 LBR 初始化头解码低频。已从编码端确认 LFE 的 ADPCM 预测位宽时，可用 `express_lfe_bits=16` 或 `express_lfe_bits=24` [指定整段的位宽](formats/dts-express-residual.md#指定-lfe-预测位宽)。例如读取使用 16 位预测值的第二个节目，可调用 `library.dts_reader(presentation="native_express_v1", exss_presentation=1, express_lfe_bits=16)`。`reset()` 和 `clone()` 保留位宽与节目选择。
+
+先用 `library.can_override_dts_express_lfe_bits()` 确认支持。旧库或缺少原生 Express 的构建会在显式选择时抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_express_lfe_bits"`。位宽仍受 ExSS 精度上限约束。选择内嵌立体声混音时省略这个参数。
 
 ### DTS Express 节目选择
 

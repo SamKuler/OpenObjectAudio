@@ -521,6 +521,10 @@ ABI 1.21 增加独立 [LBR 解码](formats/dts.md#原生-dts-express)。设 `ooa
 
 ABI 1.24 支持[按节目选择](formats/dts.md#express-节目选择)。先对 `OOA_CAP_DTS_DECODE` 单独查询 `OOA_DTS_SELECT_EXPRESS_PRESENTATION`。确认支持后，将同一标志写入配置的 `required_flags`，并填写 `express_presentation`（0 至 7）。显式选择首个节目也需设置标志。每个节目须指向一个独立 LBR 资产。选择随读取器保留，重置与克隆均沿用原节目。切换节目时用新配置创建读取器。示例见 [C11 宿主](../examples/c_dts.c) 和 [Python](PYTHON.md#dts-express-节目选择)。
 
+ABI 1.128 起，`OOA_DTS_NATIVE_EXPRESS_V1` 可[指定 LFE 的 ADPCM 预测位宽](formats/dts-express-residual.md#指定-lfe-预测位宽)。默认按 LBR 初始化头解码。已从编码端确认位宽时，先核对 `api.abi_minor >= 128` 并以 `OOA_DTS_NATIVE_EXPRESS` 单独查询 `OOA_CAP_DTS_DECODE`。确认支持后，将 `OOA_DTS_EXPRESS_LFE16` 或 `OOA_DTS_EXPRESS_LFE24` 之一加入 `ooa_dts_config.required_flags`。可同时指定 `OOA_DTS_SELECT_EXPRESS_PRESENTATION` 或 `OOA_DTS_SELECT_EXSS_PRESENTATION` 中的一项。重置与克隆保留所选位宽。
+
+两个位宽标志并用或用于其他呈现时，`dts_create` 返回 `OOA_UNSUPPORTED`。所选节目缺少 LFE 或所选位宽超过 ExSS 精度上限时，读取返回 `OOA_UNSUPPORTED`。LFE 块长与所选位宽、帧长和插值倍率冲突时，读取返回 `OOA_CORRUPT`。详见 [C11 宿主测试](../tests/dts_express_host_tests.c)。
+
 读取[内嵌立体声](formats/dts.md#express-内嵌立体声)时，先确认 `api.abi_minor >= 40` 并查询 `OOA_CAP_DTS_DECODE` 的 `OOA_DTS_NATIVE_EXPRESS` 标志。将 `presentation` 设为 `OOA_DTS_NATIVE_EXPRESS_STEREO_V1`，可沿用上述节目选择。若所选资产缺少内嵌混音，读取返回 `OOA_UNSUPPORTED`。普通双声道资产使用 `OOA_DTS_NATIVE_EXPRESS_V1`。
 
 首个 AU 需带 ExSS 静态字段及 LBR 解码器初始化。随后可沿用上一帧的配置。每个 AU 通常输出 1,024、2,048 或 4,096 个样本。2/3、1/3 带宽的帧长增加 50%，最大为 6,144 个样本。宿主按 `frame_info` 的 `sample_rate` 与 `sample_count` 分配输出，按返回的扬声器身份取样。呈现交付 `OOA_BASE_AUDIO`。两种自动模式均选择原声道床。

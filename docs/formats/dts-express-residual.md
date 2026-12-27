@@ -60,7 +60,7 @@ ooa streams inspect dts input.dtshd
 ooa streams decode dts-express input.dtshd output.f32le --lbr-lfe-bits 16
 ```
 
-检查结果的 `assets[].lbr.declared_bits` 来自初始化头，`lfe_bytes` 是通过块解析的低频载荷长度。导出摘要用 `lbr_lfe_bits_override` 标明显式选择。该选项适用于输出低频的 `dts-express`、`dts-express-coded` 和 `dts-express-ecs-v1`。位宽受 ExSS 精度上限约束，块长、校验和、步长索引及插值倍率仍按所选格式检查。自动解码、C 接口和 Python 读取器沿用节目声明。
+检查结果的 `assets[].lbr.declared_bits` 来自初始化头，`lfe_bytes` 是通过块解析的低频载荷长度。导出摘要用 `lbr_lfe_bits_override` 标明显式选择。该选项适用于输出低频的 `dts-express`、`dts-express-coded` 和 `dts-express-ecs-v1`。位宽受 ExSS 精度上限约束，块长、校验和、步长索引及插值倍率仍按所选格式检查。自动解码沿用节目声明。ABI 1.128 起，独立 Express 声道床可通过 [C 读取器标志](../HOST_API.md#原生-dts-express)或 [Python 的 `express_lfe_bits`](../PYTHON.md#dts-express-低频精度)指定同一位宽。
 
 Subwoofa f87f512 按[扣除 ExSS 头的载荷码率](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/native.rs#L139-L150)选择[低频编码精度](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/encoder.rs#L71-L72)，[初始化头](https://github.com/callumcomplains/subwoofa/blob/f87f512b73fec9cb81198f9ec4ac057280474fd1/crates/sw-codec-dts/src/express/encoder.rs#L479-L490)始终标记 24 位。7 条使用 16 位低频的 5.1 原始流在显式选择后，共 1,032,192 个输出值与仅修正初始化位的对照逐位一致。低频相对 FFmpeg 9.1 的信噪比为 58.70 dB。其余 6 条宽编码沿用默认设置。13 条流另验证了 Matroska、MP4、分片 MP4 的编码顺序导出和三个 AU 的预卷。
 

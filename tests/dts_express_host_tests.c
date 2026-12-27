@@ -86,7 +86,7 @@ static void independent(const char* path, unsigned id) {
 static void verify(ooa_frame* frame, const ooa_dts_config* cfg, unsigned index, unsigned cut) {
     unsigned id = cfg->express_presentation;
 #if OOA_ABI_MINOR >= 42
-    if (cfg->required_flags == OOA_DTS_SELECT_EXSS_PRESENTATION) id = cfg->exss_presentation;
+    if (cfg->required_flags & OOA_DTS_SELECT_EXSS_PRESENTATION) id = cfg->exss_presentation;
     const unsigned programme = id;
 #endif
 #if OOA_ABI_MINOR >= 40
@@ -206,12 +206,64 @@ static void isolation(ooa_dts_config cfg) {
     api.dts_destroy(reader);
 }
 
+#if OOA_ABI_MINOR >= 128
+static void precision_contract(ooa_dts_config cfg, unsigned enabled) {
+    ooa_capability_query query = {.struct_size = sizeof(query), .feature = OOA_CAP_DTS_DECODE,
+                                  .required_flags = OOA_DTS_NATIVE_EXPRESS};
+    ooa_capability_info info = INIT(ooa_capability_info);
+    CHECK(api.query_capability(&query, &info) == OOA_OK && info.supported == enabled);
+    cfg.required_flags = OOA_DTS_EXPRESS_LFE16;
+    if (api.abi_minor < 128 || !info.supported) {
+        reject(&cfg, OOA_UNSUPPORTED);
+        return;
+    }
+    cfg.required_flags |= OOA_DTS_EXPRESS_LFE24;
+    reject(&cfg, OOA_UNSUPPORTED);
+    cfg.required_flags = OOA_DTS_EXPRESS_LFE16 | OOA_DTS_SELECT_EXSS_PRESENTATION | OOA_DTS_SELECT_EXPRESS_PRESENTATION;
+    reject(&cfg, OOA_UNSUPPORTED);
+    cfg.required_flags = OOA_DTS_EXPRESS_LFE16;
+    cfg.presentation = OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
+    reject(&cfg, OOA_UNSUPPORTED);
+    cfg.presentation = OOA_DTS_NATIVE_AUTO_V1;
+    reject(&cfg, OOA_UNSUPPORTED);
+}
+
+static void selected_precision(ooa_dts_config cfg) {
+    // The surround asset occupies slots 0, 1, 0. Change only its LBR
+    // declaration to 16 bits. The ExSS ceiling and LFE data stay 24-bit.
+    const unsigned header = pair_bytes - 2 * asset_bytes;
+    for (unsigned i = 0; i < units; ++i) {
+        const unsigned asset = i * pair_bytes + header + (i == 1 ? asset_bytes : 0);
+        stream[asset + 10] &= 0xfe;
+    }
+    cfg.required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION;
+    cfg.express_presentation = 0;
+    ooa_dts_reader* reader = create(&cfg);
+    ooa_frame* frame = NULL;
+    uint32_t used;
+    CHECK(api.dts_push(reader, stream, pair_bytes, &used, &frame) == OOA_CORRUPT && !frame);
+    api.dts_destroy(reader);
+
+    // Compare all channels with the original 24-bit signal, including
+    // after reset, preroll, and a clone taken in a partial ExSS header.
+    cfg.required_flags |= OOA_DTS_EXPRESS_LFE24;
+    packets(cfg);
+    cfg.required_flags = OOA_DTS_SELECT_EXSS_PRESENTATION | OOA_DTS_EXPRESS_LFE24;
+    cfg.express_presentation = UINT32_MAX;
+    cfg.exss_presentation = 0;
+    split_stream(cfg);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK((argc == 1 || argc == 4) && ooa_get_api(1, 24, sizeof(api), &api) == OOA_OK);
     ooa_dts_config cfg = {.struct_size = sizeof(cfg), .presentation = OOA_DTS_NATIVE_EXPRESS_V1,
                           .required_flags = OOA_DTS_SELECT_EXPRESS_PRESENTATION, .start_sample = -samples,
                           .epoch = UINT64_C(0x100000003), .source_byte_offset = UINT64_C(0x200000017)};
     contract(cfg, argc == 4);
+#if OOA_ABI_MINOR >= 128
+    precision_contract(cfg, argc == 4);
+#endif
 #if OOA_ABI_MINOR >= 40
     ooa_dts_config stereo = cfg;
     stereo.presentation = OOA_DTS_NATIVE_EXPRESS_STEREO_V1;
@@ -248,7 +300,6 @@ int main(int argc, char** argv) {
             api.dts_destroy(r);
         }
 #endif
-        for (unsigned i = 0; i < units; ++i) api.frame_release(reference[id][i]);
     }
     // A legal but absent index and a missing selector must not choose asset zero.
     for (unsigned selected = 0; selected < 2; ++selected) {
@@ -260,5 +311,10 @@ int main(int argc, char** argv) {
         CHECK(api.dts_push(reader, stream, pair_bytes, &used, &frame) == OOA_UNSUPPORTED && !frame);
         api.dts_destroy(reader);
     }
+#if OOA_ABI_MINOR >= 128
+    if (api.abi_minor >= 128) selected_precision(cfg);
+#endif
+    for (unsigned id = 0; id < 2; ++id)
+        for (unsigned i = 0; i < units; ++i) api.frame_release(reference[id][i]);
     return 0;
 }
