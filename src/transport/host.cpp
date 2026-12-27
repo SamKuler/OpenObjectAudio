@@ -3,6 +3,7 @@
 
 #include <ooa/dts_hd_burst.hpp>
 #include <ooa/truehd_mat.hpp>
+#include "inspect_bursts.hpp"
 #include "dts_compatible.hpp"
 #include "dts_iv.hpp"
 #include "dts_uhd_burst.hpp"
@@ -24,6 +25,13 @@
 namespace {
 enum class State { open, finished, failed };
 static_assert(std::atomic<State>::is_always_lock_free && std::atomic<std::uint32_t>::is_always_lock_free);
+
+std::uint32_t evidence(const ooa::Iec61937Result& packed) noexcept {
+    std::uint32_t flags{};
+    if (packed.eac3_type_a) flags |= OOA_TRANSPORT_EAC3_TYPE_A;
+    if (packed.eac3_joc_aux) flags |= OOA_TRANSPORT_EAC3_JOC_AUX;
+    return flags;
+}
 
 struct Programme {
     std::uint32_t rate{}, channels{}, flags{};
@@ -141,14 +149,76 @@ struct ooa_transport {
 
 struct ooa_transport_receiver {
     enum class Mode { unbound, strict, search, timed };
+    struct Periods {
+        unsigned type;
+        unsigned lanes() const noexcept { return type == OOA_TRANSPORT_IEC_TRUEHD ? 8 : 2; }
+        unsigned period_bytes() const noexcept {
+            if (type == OOA_TRANSPORT_IEC_AC3) return 1536 * 4;
+            if (type == OOA_TRANSPORT_IEC_EAC3) return 6144 * 4;
+            return ooa::detail::mat::period;
+        }
+
+        std::vector<std::uint8_t> audio;
+        std::optional<ooa::iec::MatInspection> mat;
+        ooa_transport_period_info info{};
+        unsigned units{}, blocks{};
+        unsigned pending{}, abandoned{};
+        bool stopped{};
+
+        void restart() {
+            if (pending) abandoned = std::exchange(pending, 0);
+            mat.reset();
+            info = {};
+            blocks = 0;
+        }
+
+        std::string_view decode(ooa::iec::Bytes period, bool search) {
+            using namespace ooa::iec;
+            const auto previous = info.period.carrier_rate_hz;
+            auto& desc = info.period;
+            desc.pc = static_cast<std::uint16_t>(word(period, 4));
+            desc.pd = static_cast<std::uint16_t>(word(period, 6));
+            desc.carrier_channels = static_cast<std::uint16_t>(lanes());
+            desc.carrier_frames = static_cast<std::uint16_t>(period.size() / (2 * lanes()));
+            if (type == OOA_TRANSPORT_IEC_TRUEHD) {
+                Inspection current;
+                if (!mat) mat.emplace(search);
+                if (auto reason = mat->push(period, audio, current); !reason.empty()) return reason;
+                desc.carrier_rate_hz = current.rate_hz;
+                desc.source_rate_hz = current.source_rate_hz;
+                units = static_cast<unsigned>(current.access_units);
+                pending = mat->pending_bytes();
+            } else {
+                const auto packed = unpack_frame(period, false, audio);
+                if (!packed.error.empty()) return packed.error;
+                if (blocks && blocks != packed.blocks_per_syncframe) return "E-AC-3 block count changed";
+                blocks = packed.blocks_per_syncframe;
+                desc.carrier_rate_hz = packed.burst.carrier_rate_hz;
+                desc.source_rate_hz = packed.source_rate_hz;
+                desc.source_channels = packed.source_channels;
+                info.eac3_channel_map = packed.eac3_channel_map;
+                info.flags = evidence(packed);
+                units = 1;
+            }
+            if (previous && previous != desc.carrier_rate_hz) return "carrier rate changed";
+            return {};
+        }
+    };
+    std::unique_ptr<Periods> periods;
+
     struct Capture {
         std::uint64_t next{}, missing{};
         unsigned rate{}, stride{1};
 
-        bool accepts(const ooa_transport_delivery& b) const {
+        bool accepts(const ooa_transport_delivery& b, const Periods* periods) const {
             const auto hz = b.carrier_rate_hz;
             const auto lanes = b.carrier_channels;
-            return (hz == 128000 || hz == 176400 || hz == 192000) && (lanes == 2 || lanes == 8) &&
+            if (periods ? lanes != periods->lanes() : (lanes != 2 && lanes != 8)) return false;
+            const bool ac3 = periods && periods->type == OOA_TRANSPORT_IEC_AC3;
+            const bool mat = periods && periods->type == OOA_TRANSPORT_IEC_TRUEHD;
+            const bool valid_rate = ac3 ? hz == 32000 || hz == 44100 || hz == 48000
+                                        : (!mat && hz == 128000) || hz == 176400 || hz == 192000;
+            return valid_rate &&
                    b.carrier_frames && b.byte_count == std::uint64_t{b.carrier_frames} * lanes * 2 &&
                    b.first_carrier_frame <= UINT64_MAX - b.carrier_frames &&
                    (!rate || (hz == rate && lanes * 2 == stride && b.first_carrier_frame >= next));
@@ -237,6 +307,13 @@ struct ooa_transport_receiver {
     }
 
     void clear_history() {
+        // A gap drops codec history. Complete pauses still belong to
+        // the interval since the last delivery, including a confirmed STOP.
+        if (periods) {
+            periods->restart();
+            checked = 0;
+            return;
+        }
         reader = ooa::iec::DtsIvReader(ooa::iec::DtsIvReader::Mode::receive);
         checked = 0;
         pause_frames = 0;
@@ -277,14 +354,133 @@ struct ooa_transport_receiver {
         checked = 0;
     }
 
+    ooa_transport_status read_period(ooa::iec::Bytes& input, ooa_transport_access_unit& out,
+                                     ooa_transport_sync_unit* sync, bool boundary);
     ooa_transport_status read(ooa::iec::Bytes& input, ooa_transport_access_unit& out,
                               ooa_transport_sync_unit* sync, bool boundary = false);
     ooa_transport_status read_timed(ooa::iec::Bytes& input, const ooa_transport_delivery* block,
                                     ooa_transport_timed_unit& out);
 };
 
+// Pause intervals are measured in four-byte IEC 60958 frames. A MAT
+// carrier frame spans four of them. Keep any unaligned prefix in checked.
+ooa_transport_status ooa_transport_receiver::read_period(ooa::iec::Bytes& input, ooa_transport_access_unit& out,
+                                                         ooa_transport_sync_unit* sync, bool boundary) {
+    using ooa::iec::word;
+    auto& stream = *periods;
+    const unsigned stride = 2 * stream.lanes();
+    const bool ending = draining || boundary;
+    const auto reject = [&](std::string_view why) {
+        state = State::failed;
+        error = why;
+        out.error = error.c_str();
+        out.byte_offset = offset + checked;
+        return OOA_TRANSPORT_REJECTED;
+    };
+
+    for (;;) {
+        const bool acquiring = !stream.info.period.carrier_rate_hz;
+        if (sync && acquiring && !checked) seek_pa(input);
+        if (ending && candidate().empty()) {
+            if (boundary) return OOA_TRANSPORT_NEED_INPUT;
+            if (!last_end) return reject("no complete IEC period");
+            if (stream.mat) {
+                if (const auto failure = stream.mat->finish(); !failure.empty()) return reject(failure);
+            }
+            if (sync) sync->discarded_bytes = offset - last_end - pause_frames * stride;
+            out.pause_carrier_frames = pause_frames;
+            out.first_gap_samples = gap_hint;
+            state = State::finished;
+            return OOA_TRANSPORT_END;
+        }
+
+        std::string_view failure;
+        if (!fill(input, 8)) {
+            if (!ending) return OOA_TRANSPORT_NEED_INPUT;
+            failure = "truncated IEC preamble";
+        } else {
+            const auto read_word = [&](unsigned at) { return word(candidate(), checked + at); };
+            const auto pc = read_word(4), pd = read_word(6);
+            if (read_word(0) != 0xf872 || read_word(2) != 0x4e1f) {
+                failure = "invalid IEC sync";
+            } else if (pc == 3 || pc == 0x103) {
+                if (!fill(input, 12) && !ending) return OOA_TRANSPORT_NEED_INPUT;
+                if (pd != 32 || candidate().size() - checked < 12 || read_word(10)) {
+                    failure = "invalid IEC pause";
+                } else {
+                    const auto interval = stream.type == OOA_TRANSPORT_IEC_AC3 ? 12u : 16u;
+                    unsigned n = 12;
+                    while (fill(input, n + 1) && !candidate()[checked + n]) {
+                        if (!fill(input, n + 4) && !ending) return OOA_TRANSPORT_NEED_INPUT;
+                        if (n + 4 >= 2 * interval || candidate().size() - checked < n + 4 ||
+                            read_word(n) || read_word(n + 2)) {
+                            failure = "invalid IEC pause spacing";
+                            break;
+                        }
+                        n += 4;
+                    }
+                    if (failure.empty() && !ending && candidate().size() == checked + n)
+                        return OOA_TRANSPORT_NEED_INPUT;
+                    if (failure.empty() && pc == 0x103 && stream.mat && !sync) failure = stream.mat->finish();
+                    if (failure.empty()) {
+                        if (!pause_frames && !checked) gap_hint = read_word(8);
+                        if (pc == 0x103) {
+                            stream.restart();
+                            stream.stopped = true;
+                        }
+                        checked += n;
+                        pause_frames += checked / stride;
+                        advance(checked - checked % stride);
+                        checked %= stride;
+                        continue;
+                    }
+                }
+            } else if (checked) {
+                failure = "misaligned IEC pause";
+            } else if ((pc & 31u) != stream.type) {
+                failure = "unexpected IEC data type";
+            } else if (stream.type == OOA_TRANSPORT_IEC_TRUEHD &&
+                       (pc != 22 || pd != ooa::detail::mat::period - ooa::detail::iec61937_overhead)) {
+                failure = "invalid MAT preamble";
+            } else if (!fill(input, stream.period_bytes())) {
+                if (!ending) return OOA_TRANSPORT_NEED_INPUT;
+                failure = "truncated IEC period";
+            } else {
+                failure = stream.decode(candidate().first(stream.period_bytes()), sync != nullptr);
+            }
+        }
+
+        if (!failure.empty()) {
+            if (!sync) return reject(failure);
+            // If the coded clock changed, retry this same period without
+            // history. A cold failure must make forward progress.
+            if (acquiring) advance(capture.stride);
+            clear_history();
+            continue;
+        }
+
+        auto& desc = stream.info.period;
+        if (capture.rate && capture.rate != desc.carrier_rate_hz)
+            return reject("IEC data disagrees with capture format");
+        if (acquiring) {
+            origin = offset;
+            if (last_end) ++segment;
+        }
+        if (sync) sync->discarded_bytes = offset - last_end - pause_frames * stride;
+        desc.first_carrier_frame = (offset - origin) / stride;
+        out.byte_offset = offset;
+        out.pause_carrier_frames = std::exchange(pause_frames, 0);
+        out.first_gap_samples = std::exchange(gap_hint, 0);
+        out.carrier_frames = desc.carrier_frames;
+        advance(stream.period_bytes());
+        last_end = offset;
+        return OOA_TRANSPORT_OK;
+    }
+}
+
 ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_transport_access_unit& out,
                                                   ooa_transport_sync_unit* sync, bool boundary) {
+    if (periods) return read_period(input, out, sync, boundary);
     const auto reject = [&](std::string_view message, std::uint64_t at) {
         state = State::failed;
         error = message;
@@ -550,8 +746,7 @@ ooa_transport_status process(ooa_transport& h, std::span<const std::uint8_t> au,
             source.rate = result.source_rate_hz;
             source.channels = result.source_channels;
             source.eac3_channel_map = result.eac3_channel_map;
-            if (result.eac3_type_a) source.flags |= OOA_TRANSPORT_EAC3_TYPE_A;
-            if (result.eac3_joc_aux) source.flags |= OOA_TRANSPORT_EAC3_JOC_AUX;
+            source.flags = evidence(result);
             h.bursts.push_back(std::move(result.burst));
         }
         for (const auto& burst : h.bursts) {
@@ -668,20 +863,28 @@ void OOA_TRANSPORT_CALL destroy_receiver(ooa_transport_receiver* handle) noexcep
 
 ooa_transport_status OOA_TRANSPORT_CALL reset_receiver(ooa_transport_receiver* handle) noexcept {
     if (!handle) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    auto periods = std::move(handle->periods);
     *handle = ooa_transport_receiver{};
+    if (periods) {
+        periods->restart();
+        periods->stopped = false;
+        periods->abandoned = 0;
+        handle->periods = std::move(periods);
+    }
     return OOA_TRANSPORT_OK;
 }
 
 ooa_transport_status receive(ooa_transport_receiver* handle, const std::uint8_t* data, std::uint32_t size,
                              ooa_transport_receiver::Mode mode, ooa_transport_timed_unit& result,
-                             const ooa_transport_delivery* block = nullptr) noexcept {
+                             const ooa_transport_delivery* block = nullptr, bool period = false) noexcept {
     if (!handle || (size && !data)) return OOA_TRANSPORT_INVALID_ARGUMENT;
     auto& h = *handle;
     using Mode = ooa_transport_receiver::Mode;
     auto& out = result.sync.unit;
+    if (bool(h.periods) != period) return OOA_TRANSPORT_INVALID_STATE;
     if (h.mode != Mode::unbound && h.mode != mode) return OOA_TRANSPORT_INVALID_STATE;
-    if (block && !h.capture.accepts(*block)) return OOA_TRANSPORT_INVALID_ARGUMENT;
-    const bool eof = !size && (mode == Mode::strict || !data);
+    if (block && !h.capture.accepts(*block, h.periods.get())) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    const bool eof = !size && ((!period && mode == Mode::strict) || !data);
     if (h.state == State::failed || (h.draining && !eof)) return OOA_TRANSPORT_INVALID_STATE;
     if (h.state == State::finished) return OOA_TRANSPORT_END;
     h.mode = mode;
@@ -726,6 +929,68 @@ ooa_transport_status OOA_TRANSPORT_CALL receive_dts_timed(ooa_transport_receiver
     *out = {};
     return receive(handle, data, block ? block->byte_count : 0, ooa_transport_receiver::Mode::timed, *out, block);
 }
+
+ooa_transport_status OOA_TRANSPORT_CALL create_period_receiver(std::uint32_t type,
+                                                               ooa_transport_receiver** out) noexcept {
+    if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    *out = nullptr;
+    if (type != OOA_TRANSPORT_IEC_AC3 && type != OOA_TRANSPORT_IEC_EAC3 && type != OOA_TRANSPORT_IEC_TRUEHD)
+        return OOA_TRANSPORT_INVALID_ARGUMENT;
+    std::unique_ptr<ooa_transport_receiver> h(new (std::nothrow) ooa_transport_receiver);
+    if (!h) return OOA_TRANSPORT_OUT_OF_MEMORY;
+    h->periods.reset(new (std::nothrow) ooa_transport_receiver::Periods{});
+    if (!h->periods) return OOA_TRANSPORT_OUT_OF_MEMORY;
+    h->periods->type = type;
+    *out = h.release();
+    return OOA_TRANSPORT_OK;
+}
+
+ooa_transport_status period_input(ooa_transport_receiver* h, const std::uint8_t* data, std::uint32_t size,
+                                  ooa_transport_receiver::Mode mode, const ooa_transport_delivery* block,
+                                  ooa_transport_received_period* out) noexcept {
+    if (!out) return OOA_TRANSPORT_INVALID_ARGUMENT;
+    *out = {};
+    ooa_transport_timed_unit result{};
+    const auto status = receive(h, data, size, mode, result, block, true);
+    const auto& unit = result.sync.unit;
+    out->consumed_bytes = unit.consumed_bytes;
+    out->byte_offset = unit.byte_offset;
+    out->error = unit.error;
+    if (status != OOA_TRANSPORT_OK && status != OOA_TRANSPORT_END) return status;
+    auto& periods = *h->periods;
+    out->segment_index = h->segment;
+    out->discarded_bytes = result.sync.discarded_bytes;
+    out->missing_carrier_frames = result.missing_carrier_frames;
+    out->pause_carrier_frames = unit.pause_carrier_frames;
+    out->first_gap_samples = unit.first_gap_samples;
+    out->stop = std::exchange(periods.stopped, false);
+    out->abandoned_bytes = std::exchange(periods.abandoned, 0);
+    if (status == OOA_TRANSPORT_OK) {
+        out->capture_first_carrier_frame = result.capture_first_carrier_frame;
+        out->bytes = periods.audio.data();
+        out->byte_count = static_cast<std::uint32_t>(periods.audio.size());
+        out->access_units = periods.units;
+        out->info = periods.info;
+        if (periods.mat) out->acquisition_skip = periods.mat->acquisition_skip();
+    }
+    return status;
+}
+
+ooa_transport_status OOA_TRANSPORT_CALL receive_period(ooa_transport_receiver* h, const std::uint8_t* data,
+                                                      std::uint32_t size, ooa_transport_received_period* out) noexcept {
+    return period_input(h, data, size, ooa_transport_receiver::Mode::strict, nullptr, out);
+}
+
+ooa_transport_status OOA_TRANSPORT_CALL receive_period_sync(ooa_transport_receiver* h, const std::uint8_t* data,
+                                                           std::uint32_t size, ooa_transport_received_period* out) noexcept {
+    return period_input(h, data, size, ooa_transport_receiver::Mode::search, nullptr, out);
+}
+
+ooa_transport_status OOA_TRANSPORT_CALL receive_period_timed(ooa_transport_receiver* h, const std::uint8_t* data,
+                                                            const ooa_transport_delivery* block,
+                                                            ooa_transport_received_period* out) noexcept {
+    return period_input(h, data, block ? block->byte_count : 0, ooa_transport_receiver::Mode::timed, block, out);
+}
 } // namespace
 
 extern "C" OOA_TRANSPORT_PUBLIC ooa_transport_status OOA_TRANSPORT_CALL
@@ -739,7 +1004,8 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
     constexpr std::uint32_t v1_6 = offsetof(ooa_transport_api_v1, receive_dts_sync);
     constexpr std::uint32_t v1_7 = offsetof(ooa_transport_api_v1, receive_dts_timed);
     constexpr std::uint32_t v1_8 = offsetof(ooa_transport_api_v1, peek_output_info);
-    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, v1_4, v1_5, v1_6, v1_7, v1_8,
+    constexpr std::uint32_t v1_9 = offsetof(ooa_transport_api_v1, create_period_receiver);
+    constexpr std::uint32_t sizes[]{v1_0, v1_2, v1_2, v1_3, v1_4, v1_5, v1_6, v1_7, v1_8, v1_9,
                                     sizeof(ooa_transport_api_v1)};
     static_assert(std::size(sizes) == OOA_TRANSPORT_ABI_MINOR + 1);
     if (major != OOA_TRANSPORT_ABI_MAJOR || minor > OOA_TRANSPORT_ABI_MINOR || size < sizes[minor])
@@ -751,7 +1017,8 @@ ooa_transport_get_api(std::uint32_t major, std::uint32_t minor, std::uint32_t si
                                    prepare_output, read_output, create_dts_uhd<false>, push_sequence,
                                    create_dts_compatible, create_dts_uhd<true>, peek_output,
                                    create_dts_receiver, receive_dts, reset_receiver, destroy_receiver,
-                                   receive_dts_sync, receive_dts_timed, peek_output_info};
+                                   receive_dts_sync, receive_dts_timed, peek_output_info,
+                                   create_period_receiver, receive_period, receive_period_sync, receive_period_timed};
     std::memcpy(out, &api, api.written_size);
     return OOA_TRANSPORT_OK;
 }

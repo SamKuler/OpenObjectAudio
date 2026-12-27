@@ -21,7 +21,8 @@ from transport_uhd_receiver import reference
 from cli_tests import ROOM_44100
 from streams_cli import swap
 from truehd_containers import access_units, interleave_ac3
-from truehd_probe import SMPTE_TIMESTAMP
+from truehd_probe import SMPTE_TIMESTAMP, stereo
+from truehd_fourth import THREE, fourth
 from truehd_render_clock import stream
 
 
@@ -88,11 +89,16 @@ class FixedPeriods(unittest.TestCase):
         wire.unlink()
         return data
 
-    def receive(self, fmt, wire, expected=None, *, stdin=False):
+    def receive(self, fmt, wire, expected=None, *, stdin=False, resync=False, clock=None):
         src = self.root / 'capture'
         if not stdin:
             src.write_bytes(wire)
-        proc = subprocess.run([args.streams, 'unpack', fmt, '-' if stdin else src, self.dest],
+        options = ['--resync'] if resync else []
+        if clock is not None:
+            path = self.root / 'captured.clock'
+            path.write_text(clock)
+            options = ['--clock', path]
+        proc = subprocess.run([args.streams, 'unpack', fmt, '-' if stdin else src, self.dest, *options],
                               input=wire if stdin else None, capture_output=True, timeout=10)
         self.assertEqual(proc.returncode, int(expected is None), proc.stderr)
         if expected is None:
@@ -150,6 +156,16 @@ class FixedPeriods(unittest.TestCase):
         _, row = self.receive('eac3', first + self.pulse(4, stop=True) * 2 + second, high + low, stdin=True)
         self.assertEqual((row['segment_index'], row['source_rate_hz'], row['carrier_rate_hz']), (1, 44100, 176400))
 
+    def test_stop_across_lost_carrier(self):
+        au = Path(__file__).with_name('c_api_mono.ac3').read_bytes()
+        wire = self.capture('ac3', au)
+        pause = self.pulse(3, 33, True)
+        torn = wire[:-1] + b'1'
+        _, resumed = self.receive('ac3', wire + pause + torn + wire, au * 2, resync=True)
+        self.assertEqual((resumed['segment_index'], resumed['first_carrier_frame']), (1, 0))
+        self.assertEqual((resumed['stop'], resumed['first_gap_length'], resumed['pause_carrier_frames'],
+                          resumed['discarded_bytes']), (True, 33, 3, len(torn)))
+
     def test_mat_crossings(self):
         units = mat_crossings()[:72]
         raw = b''.join(units)
@@ -184,6 +200,46 @@ class FixedPeriods(unittest.TestCase):
         shifted[28:28 + len(units[0]) + 64] = bytes(64) + swap(units[0])
         self.receive('truehd', shifted)
 
+    def test_mat_reacquisition(self):
+        # A major can be displaced by integral FIFO ticks. Starts inside
+        # a trailer or prefix all land at byte 20, so only a later AU
+        # disambiguates those phases after a missing period.
+        for rate, delta in ((0, 1), (1, -1), (1, 1), (2, -2), (2, -1), (2, 1), (2, 2)):
+            with self.subTest(rate=rate, delta=delta):
+                if rate == 2:
+                    units = [delay_input(stereo(i * 160, rate), i * 160) for i in range(72)]
+                else:
+                    units = [fourth(THREE, 0, time=i * (40 << rate), rate=rate) for i in range(72)]
+                units[48:] = [delay_input(au, delta) for au in units[48:]]
+                raw = b''.join(units)
+                wire = self.capture('truehd', raw)
+                self.assertEqual(len(wire), 3 * 61440)
+                self.receive('truehd', wire, raw)
+                third = wire[-61440:]
+                expected = b''.join(units[48:])
+                if delta > 0:
+                    self.receive('truehd', third)
+                row, = self.receive('truehd', third, expected, resync=True)
+                self.assertEqual((row['access_units'], row['byte_offset']), (24, 0))
+                self.assertEqual(row.get('acquisition_skip', 0), max(0, delta * (64 >> rate) - 20))
+                first, resumed = self.receive('truehd', wire[:61440] + third, b''.join(units[:24]) + expected,
+                    clock='0 192000 8 3840\n7680 192000 8 3840\n')
+                self.assertEqual((first['segment_index'], resumed['segment_index']), (0, 1))
+                self.assertEqual((resumed['capture_first_carrier_frame'], resumed['first_carrier_frame'],
+                                  resumed['missing_carrier_frames'], resumed['discarded_bytes']), (7680, 0, 3840, 0))
+
+    def test_mat_restart_inside_period(self):
+        # AU 23 straddles the first trailer. AU 31 is the next restart,
+        # seven nominal AU intervals after the second period's origin.
+        units = mat_crossings()[:72]
+        wire = self.capture('truehd', b''.join(units))[61440:]
+        self.receive('truehd', wire)
+        joined, following = self.receive('truehd', wire, b''.join(units[31:]), resync=True, stdin=True)
+        self.assertEqual((joined['byte_offset'], joined['access_units'], joined['acquisition_skip']),
+                         (0, 17, 7 * 2560 - 20))
+        self.assertEqual((following['segment_index'], following['first_au'], following['access_units']),
+                         (0, 17, 24))
+
     def test_mat_partial_only_period(self):
         # An AU starting 32 bytes before the second trailer is delivered
         # in the third period, even if it is the only data in the second.
@@ -199,6 +255,16 @@ class FixedPeriods(unittest.TestCase):
         empty = bytearray(wire)
         empty[122824:122856] = bytes(32)
         self.receive('truehd', empty)
+        stop = self.pulse(4, 12, True)
+        partial = wire[:2 * 61440]
+        self.receive('truehd', partial + stop)
+        _, _, pause, loss = self.receive('truehd', partial + stop, major, resync=True)
+        self.assertTrue(pause['stop'])
+        self.assertEqual(loss, dict(type='trailing_discard', discarded_bytes=0, abandoned_bytes=32))
+        first, _, new, _, _ = self.receive('truehd', partial + wire, major + major + late,
+            clock='0 192000 8 7680\n9000 192000 8 11520\n')
+        self.assertEqual((first['segment_index'], new['segment_index'], new['abandoned_bytes'],
+                          new['missing_carrier_frames']), (0, 1, 32, 1320))
 
     @unittest.skipIf(os.name == 'nt', 'select on anonymous pipes requires POSIX')
     def test_live_period_delivery(self):

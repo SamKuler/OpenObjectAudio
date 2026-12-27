@@ -31,7 +31,6 @@
 #endif
 #include "../src/dts/uhd_mp4.hpp"
 #include "../src/transport/dts_uhd_burst.hpp"
-#include "../src/transport/inspect_bursts.hpp"
 #include "../src/dts/pcm_stream.hpp"
 #ifdef OOA_HAVE_DTS_CORE
 #include "../src/dts/external_mix.hpp"
@@ -1353,9 +1352,8 @@ bool next_capture_block(std::istream& input, std::uint64_t offset, ooa_transport
         field(block.carrier_channels);
         field(block.carrier_frames);
         if (!text.empty()) fail(offset, "extra data in clock row");
-        if ((block.carrier_channels != 2 && block.carrier_channels != 8) ||
-            (block.carrier_rate_hz != 128000 && block.carrier_rate_hz != 176400 && block.carrier_rate_hz != 192000))
-            fail(offset, "unsupported carrier format in clock row");
+        if (block.carrier_channels != 2 && block.carrier_channels != 8)
+            fail(offset, "unsupported carrier channel count in clock row");
         if (!block.carrier_frames || block.carrier_frames > UINT32_MAX / (2 * block.carrier_channels) ||
             block.first_carrier_frame > UINT64_MAX - block.carrier_frames)
             fail(offset, "invalid frame extent in clock row");
@@ -1365,63 +1363,17 @@ bool next_capture_block(std::istream& input, std::uint64_t offset, ooa_transport
     return false;
 }
 
-void unpack_periods(const char* path, std::FILE* output, std::string_view format) {
-    const auto requested = format == "ac3" ? iec::Format::ac3 :
-                           format == "eac3" ? iec::Format::eac3 : iec::Format::truehd_mat;
-    std::ifstream file;
-    if (std::string_view(path) != "-") {
-        file.open(path, std::ios::binary);
-        if (!file) throw std::runtime_error("cannot open input");
-    }
-#ifdef _WIN32
-    else if (_setmode(_fileno(stdin), _O_BINARY) == -1) throw std::runtime_error("cannot set stdin to binary mode");
-#endif
-    std::uint64_t units{}, segment{}, origin{};
-    const auto receive = [&](const iec::Inspection& stream, const iec::Pause& pause, std::optional<Bytes> data) {
-        const auto stride = 2u * stream.channels;
-        if (data) {
-            // A TrueHD AU belongs to the period that completes it. One
-            // period can carry just a prefix of the next access unit.
-            const auto offset = stream.bytes - stride * stream.min_frames;
-            if (stream.periods == 1 || pause.stop) {
-                origin = offset;
-                if (stream.periods > 1) ++segment;
-            }
-            if (!data->empty()) write_bytes(output, data->data(), data->size());
-            if (std::fflush(output)) fail(offset, "cannot flush compressed output");
-            std::cout << R"({"type":"period","period":)" << stream.periods - 1
-                      << R"(,"segment_index":)" << segment
-                      << R"(,"byte_offset":)" << offset << R"(,"byte_count":)" << data->size()
-                      << R"(,"first_au":)" << units << R"(,"access_units":)" << stream.access_units - units
-                      << R"(,"first_carrier_frame":)" << (offset - origin) / stride
-                      << R"(,"capture_first_carrier_frame":)" << offset / stride
-                      << R"(,"carrier_rate_hz":)" << stream.rate_hz
-                      << R"(,"carrier_channels":)" << stream.channels
-                      << R"(,"carrier_frames":)" << stream.min_frames
-                      << R"(,"source_rate_hz":)" << stream.source_rate_hz;
-            units = stream.access_units;
-        } else {
-            std::cout << R"({"type":"trailing_pause")";
-        }
-        std::cout << R"(,"pause_carrier_frames":)" << pause.bytes / stride
-                  << R"(,"first_gap_length":)" << pause.first_gap_length
-                  << R"(,"stop":)" << (pause.stop ? "true" : "false") << '}' << std::endl;
-        if (!std::cout) throw std::runtime_error("cannot write IEC period report");
-    };
-    const auto result = iec::read_bursts(file.is_open() ? file : std::cin, requested, receive);
-    if (!result.error.empty()) fail(result.bytes, result.error);
-}
-
-void unpack_dts_iv(const char* path, std::FILE* output, bool resync, const char* clock_path) {
+void unpack_iec(const char* path, std::FILE* output, std::string_view format, bool resync, const char* clock_path) {
     ooa_transport_api_v1 api{};
-    const auto minor = clock_path ? 8u : resync ? 7u : 6u;
+    const bool dts = format == "dts-iv";
+    const auto minor = !dts ? 10u : clock_path ? 8u : resync ? 7u : 6u;
     if (ooa_transport_get_api(1, minor, sizeof(api), &api) != OOA_TRANSPORT_OK)
-        throw std::runtime_error(clock_path ? "DTS type IV capture clock requires transport ABI 1.8"
-                               : resync ? "DTS type IV resync requires transport ABI 1.7"
-                                        : "DTS type IV input requires transport ABI 1.6");
+        throw std::runtime_error("IEC input requires transport ABI 1." + std::to_string(minor));
     ooa_transport_receiver* handle{};
-    if (api.create_dts_receiver(&handle) != OOA_TRANSPORT_OK)
-        throw std::runtime_error("could not open the DTS receiver");
+    const auto type = format == "ac3" ? OOA_TRANSPORT_IEC_AC3 :
+                      format == "eac3" ? OOA_TRANSPORT_IEC_EAC3 : OOA_TRANSPORT_IEC_TRUEHD;
+    if ((dts ? api.create_dts_receiver(&handle) : api.create_period_receiver(type, &handle)) != OOA_TRANSPORT_OK)
+        throw std::runtime_error("could not open the IEC receiver");
     const std::unique_ptr<ooa_transport_receiver, decltype(api.destroy_receiver)> owner(handle, api.destroy_receiver);
 
     std::ifstream clock;
@@ -1444,7 +1396,7 @@ void unpack_dts_iv(const char* path, std::FILE* output, bool resync, const char*
     const int fd = fileno(file ? file.get() : stdin);
     const auto read_chunk = [&](void* dst, unsigned size) { return ::read(fd, dst, size); };
 #endif
-    std::uint64_t index{}, offset{};
+    std::uint64_t index{}, offset{}, units{};
     const bool search = resync || clock_path;
     ooa_transport_delivery block{};
     unsigned remaining{}, stride = 1;
@@ -1482,26 +1434,42 @@ void unpack_dts_iv(const char* path, std::FILE* output, bool resync, const char*
         const auto size = static_cast<std::uint32_t>(pending.size());
         block.byte_count = size;
         block.carrier_frames = size / stride;
-        const auto status = clock_path ? api.receive_dts_timed(handle, bytes, size ? &block : nullptr, &timed)
-                          : resync ? api.receive_dts_sync(handle, bytes, size, &result)
-                                   : api.receive_dts(handle, bytes, size, &unit);
+        ooa_transport_received_period period{};
+        ooa_transport_status status;
+        if (dts) {
+            status = clock_path ? api.receive_dts_timed(handle, bytes, size ? &block : nullptr, &timed)
+                   : resync ? api.receive_dts_sync(handle, bytes, size, &result)
+                            : api.receive_dts(handle, bytes, size, &unit);
+        } else {
+            status = clock_path ? api.receive_period_timed(handle, bytes, size ? &block : nullptr, &period)
+                   : resync ? api.receive_period_sync(handle, bytes, size, &period)
+                            : api.receive_period(handle, bytes, size, &period);
+        }
         if (status == OOA_TRANSPORT_END) {
-            if (unit.pause_carrier_frames)
+            if (dts && unit.pause_carrier_frames)
                 std::cout << R"({"type":"trailing_pause","pause_carrier_frames":)" << unit.pause_carrier_frames
                           << R"(,"first_gap_samples":)" << unit.first_gap_samples << '}' << std::endl;
-            if (search && (result.discarded_bytes || timed.missing_carrier_frames)) {
-                std::cout << R"({"type":"trailing_discard","discarded_bytes":)" << result.discarded_bytes;
-                if (clock_path) std::cout << R"(,"missing_carrier_frames":)" << timed.missing_carrier_frames;
+            if (!dts && period.pause_carrier_frames)
+                std::cout << R"({"type":"trailing_pause","pause_carrier_frames":)" << period.pause_carrier_frames
+                          << R"(,"first_gap_length":)" << period.first_gap_samples
+                          << R"(,"stop":)" << (period.stop ? "true" : "false") << '}' << std::endl;
+            const auto discarded = dts ? result.discarded_bytes : period.discarded_bytes;
+            const auto missing = dts ? timed.missing_carrier_frames : period.missing_carrier_frames;
+            if (search && (discarded || missing || period.abandoned_bytes)) {
+                std::cout << R"({"type":"trailing_discard","discarded_bytes":)" << discarded;
+                if (period.abandoned_bytes) std::cout << R"(,"abandoned_bytes":)" << period.abandoned_bytes;
+                if (clock_path) std::cout << R"(,"missing_carrier_frames":)" << missing;
                 std::cout << '}' << std::endl;
             }
-            if (!std::cout) throw std::runtime_error("cannot write DTS end report");
+            if (!std::cout) throw std::runtime_error("cannot write IEC end report");
             return;
         }
-        if (status == OOA_TRANSPORT_REJECTED) fail(unit.byte_offset, unit.error);
+        if (status == OOA_TRANSPORT_REJECTED)
+            fail(dts ? unit.byte_offset : period.byte_offset, dts ? unit.error : period.error);
         if (clock_path && status == OOA_TRANSPORT_INVALID_ARGUMENT)
             fail(offset, "overlapping capture blocks or changed carrier format");
-        if (status != OOA_TRANSPORT_OK && status != OOA_TRANSPORT_NEED_INPUT) fail(offset, "DTS receiver failed");
-        const auto consumed = status == OOA_TRANSPORT_NEED_INPUT ? size : unit.consumed_bytes;
+        if (status != OOA_TRANSPORT_OK && status != OOA_TRANSPORT_NEED_INPUT) fail(offset, "IEC receiver failed");
+        const auto consumed = dts ? unit.consumed_bytes : period.consumed_bytes;
         pending = pending.subspan(consumed);
         offset += consumed;
         if (clock_path) {
@@ -1511,9 +1479,36 @@ void unpack_dts_iv(const char* path, std::FILE* output, bool resync, const char*
         poll = search && status == OOA_TRANSPORT_OK && pending.empty() && !eof;
         if (status == OOA_TRANSPORT_NEED_INPUT) continue;
 
-        write_bytes(output, unit.bytes, unit.byte_count);
-        // Readers may consume this AU as soon as the JSON line arrives.
-        if (std::fflush(output)) fail(unit.byte_offset, "cannot flush DTS output");
+        const auto count = dts ? unit.byte_count : period.byte_count;
+        if (count) write_bytes(output, dts ? unit.bytes : period.bytes, count);
+        if (std::fflush(output)) fail(dts ? unit.byte_offset : period.byte_offset, "cannot flush compressed output");
+        if (!dts) {
+            const auto& desc = period.info.period;
+            std::cout << R"({"type":"period","period":)" << index++
+                      << R"(,"segment_index":)" << period.segment_index
+                      << R"(,"byte_offset":)" << period.byte_offset << R"(,"byte_count":)" << count
+                      << R"(,"first_au":)" << units << R"(,"access_units":)" << period.access_units
+                      << R"(,"first_carrier_frame":)" << desc.first_carrier_frame;
+            if (period.abandoned_bytes) std::cout << R"(,"abandoned_bytes":)" << period.abandoned_bytes;
+            if (period.acquisition_skip) std::cout << R"(,"acquisition_skip":)" << period.acquisition_skip;
+            if (!search)
+                std::cout << R"(,"capture_first_carrier_frame":)" << period.byte_offset / (2 * desc.carrier_channels);
+            else
+                std::cout << R"(,"discarded_bytes":)" << period.discarded_bytes;
+            if (clock_path)
+                std::cout << R"(,"capture_first_carrier_frame":)" << period.capture_first_carrier_frame
+                          << R"(,"missing_carrier_frames":)" << period.missing_carrier_frames;
+            std::cout << R"(,"carrier_rate_hz":)" << desc.carrier_rate_hz
+                      << R"(,"carrier_channels":)" << desc.carrier_channels
+                      << R"(,"carrier_frames":)" << desc.carrier_frames
+                      << R"(,"source_rate_hz":)" << desc.source_rate_hz
+                      << R"(,"pause_carrier_frames":)" << period.pause_carrier_frames
+                      << R"(,"first_gap_length":)" << period.first_gap_samples
+                      << R"(,"stop":)" << (period.stop ? "true" : "false") << '}' << std::endl;
+            if (!std::cout) throw std::runtime_error("cannot write IEC period report");
+            units += period.access_units;
+            continue;
+        }
         std::cout << R"({"type":"au","au":)" << index++
                   << R"(,"mapping":")" << dts_iv_mapping(unit.mapping) << '"'
                   << R"(,"byte_offset":)" << unit.byte_offset << R"(,"byte_count":)" << unit.byte_count
@@ -2823,13 +2818,13 @@ constexpr const char* usage =
     "ooa pack dts-uhd INPUT NEW.iec --delay-factor 1|2|4|8 [--bursts-per-au 1|2|4|8]\n"
     "    [--carrier-channels 2|8] [--uhd-payload raw|fefe] [--chunk-frames N] [--coded-stream MP4_TRACK]\n"
     "Experimental DTS-UHD mappings. Defaults to raw, 4 bursts and 8 carrier channels.\n"
-    "ooa unpack ac3|eac3|truehd INPUT.iec NEW.raw\n"
+    "ooa unpack ac3|eac3|truehd INPUT.iec NEW.raw [--resync | --clock FILE]\n"
     "    Use - for binary stdin. Reports JSON per period. TrueHD emits whole FBA units as they finish.\n"
     "ooa unpack dts-iv INPUT.iec NEW.dts [--resync | --clock FILE]\n"
     "    Use - for binary stdin. Reports JSON per AU and any trailing three-frame pause train.\n"
     "    --resync searches for valid sequences after gaps and reports segment indices and discarded bytes.\n"
     "    --clock reads decimal rows of first_carrier_frame carrier_rate_hz carrier_channels carrier_frames.\n"
-    "    Capture blocks use 2 or 8 LE16 channels at 128000, 176400 or 192000 Hz.\n"
+    "    LE16 capture rates: AC-3 32/44.1/48 kHz, E-AC-3 and DTS 128/176.4/192 kHz, MAT 176.4/192 kHz.\n"
     "ooa streams decode "
 #ifdef OOA_HAVE_DTS_ACE
     "dts-ace|"
@@ -3023,7 +3018,7 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<DtsUhdNewPoints> new_points;
     std::optional<DtsUhdBedOrder> bed_order;
     const int first_option = inspecting ? 4 : 5;
-    const bool resync = unpack_dts && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
+    const bool resync = unpacking && argc == first_option + 1 && std::string_view(argv[first_option]) == "--resync";
     if (resync) --argc;
     const auto is_option = [](std::string_view arg) {
         return arg == "--metadata" || arg == "--metadata-timing" || arg == "--assignment" ||
@@ -3042,7 +3037,7 @@ int ooa_streams_main(int argc, char** argv) {
                arg == "--mix" || arg == "--associated-gain" || arg == "--mix-switch";
     };
     const char* clock_path = nullptr;
-    if (unpack_dts && argc == first_option + 2 && std::string_view(argv[first_option]) == "--clock" &&
+    if (unpacking && argc == first_option + 2 && std::string_view(argv[first_option]) == "--clock" &&
         !is_option(argv[first_option + 1])) {
         clock_path = argv[first_option + 1];
         argc -= 2;
@@ -3415,8 +3410,7 @@ int ooa_streams_main(int argc, char** argv) {
             // A closed report pipe must unwind through output-file cleanup.
             std::signal(SIGPIPE, SIG_IGN);
 #endif
-            if (unpack_dts) unpack_dts_iv(argv[3], output, resync, clock_path);
-            else unpack_periods(argv[3], output, format);
+            unpack_iec(argv[3], output, format, resync, clock_path);
         } else if (extracting || (inspecting && earcon)) {
             earcons(argv[3], stream, output, summary, earcon_time);
         } else if (ac4_movie && stream) {

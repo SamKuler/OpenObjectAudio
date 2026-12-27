@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define OOA_TRANSPORT_ABI_MAJOR 1u
-#define OOA_TRANSPORT_ABI_MINOR 9u
+#define OOA_TRANSPORT_ABI_MINOR 10u
 
 typedef int32_t ooa_transport_status;
 enum {
@@ -165,6 +165,37 @@ typedef struct {
     uint64_t capture_first_carrier_frame, missing_carrier_frames;
 } ooa_transport_timed_unit;
 
+/* ABI 1.10. Primary service of a little-endian IEC 61937 carrier.
+   Select the data type to recover, independent of the sender format IDs. */
+enum {
+    OOA_TRANSPORT_IEC_AC3 = 1,
+    OOA_TRANSPORT_IEC_EAC3 = 21,
+    OOA_TRANSPORT_IEC_TRUEHD = 22
+};
+
+/* One validated carrier period. The bytes are elementary compressed audio,
+   borrowed until the next receive, reset or destroy. AC-3 and E-AC-3
+   return one complete AU. MAT returns all FBA units completed in this
+   period, including any continuation from an earlier period. A period
+   containing only the start of a unit has zero bytes and access_units.
+   info.period.first_carrier_frame starts at zero in each segment.
+   byte_offset counts supplied bytes from the beginning of the capture.
+   stop, pause_carrier_frames and first_gap_samples describe the preceding
+   pause train, or the trailing train on the first END. */
+typedef struct {
+    const uint8_t* bytes;
+    const char* error;
+    uint64_t byte_offset, segment_index, discarded_bytes;
+    uint64_t capture_first_carrier_frame, missing_carrier_frames, pause_carrier_frames;
+    uint32_t first_gap_samples, consumed_bytes, byte_count, access_units, stop;
+    /* MAT recovery only. abandoned_bytes counts FBA bytes carried over
+       from a previous validated period but lost at a discontinuity.
+       acquisition_skip is the physical distance from the end of the MAT
+       prefix to the acquired major, including stuffing and any divider. */
+    uint32_t abandoned_bytes, acquisition_skip;
+    ooa_transport_period_info info;
+} ooa_transport_received_period;
+
 /* Serial worker-thread API. Packing can allocate. No devices are opened.
    push borrows exactly one complete AU for this call. OK consumes it even
    when burst_count is zero. finish flushes in one call and is idempotent
@@ -269,6 +300,29 @@ typedef struct {
        Copies the period and its flags together. A partial read updates
        only the cursor within the period. On failure or empty, out is zero. */
     ooa_transport_status(OOA_TRANSPORT_CALL* peek_output_info)(ooa_transport*, ooa_transport_period_info* out);
+
+    /* ABI 1.10. Use OOA_TRANSPORT_IEC_* with create_period_receiver.
+       Reuse reset_receiver and destroy_receiver. Choose one receive mode
+       until reset, which keeps the selected type. These calls run on a
+       serial worker thread. Reoffer the unconsumed suffix after OK.
+       NULL data with zero length (NULL block for timed) signals EOF.
+       Poll with non-NULL data and zero bytes to drain buffered periods.
+       Strict input starts at Pa. STOP starts a new segment. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* create_period_receiver)(uint32_t data_type,
+        ooa_transport_receiver** out);
+    ooa_transport_status(OOA_TRANSPORT_CALL* receive_period)(ooa_transport_receiver*, const uint8_t* data,
+        uint32_t byte_count, ooa_transport_received_period* out);
+    /* Search starting at any byte. A new segment begins after lost sync.
+       For MAT, acquisition requires an independently decodable period.
+       Check discarded_bytes on OK and on the first END. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* receive_period_sync)(ooa_transport_receiver*, const uint8_t* data,
+        uint32_t byte_count, ooa_transport_received_period* out);
+    /* Same clock and suffix rules as receive_dts_timed. AC-3 uses two
+       lanes at 32/44.1/48 kHz, E-AC-3 two at 128/176.4/192 kHz, MAT
+       eight at 176.4/192 kHz. Only this mode reports capture times and
+       missing frames. A capture gap resets the elementary stream history. */
+    ooa_transport_status(OOA_TRANSPORT_CALL* receive_period_timed)(ooa_transport_receiver*, const uint8_t* data,
+        const ooa_transport_delivery* block, ooa_transport_received_period* out);
 } ooa_transport_api_v1;
 
 /* Returns the largest complete table fitting table_size (at least the

@@ -1,8 +1,8 @@
 # IEC 61937 封装与分帧交付
 
-`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.9 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
+`ooa_transport_host` 将完整的压缩音频访问单元（AU）封装为 IEC 61937 数据突发（burst）。C11 宿主使用 `<ooa/transport.h>` 和独立的 ABI 1.10 函数表。宿主可按完整周期接收载波，也可按回调需要的帧数读取。共享库只有一个入口 `ooa_transport_get_api`，可独立于 `libooa` 安装和加载。
 
-发送时，宿主从媒体容器提取完整 AU 并选择输出路径。接收时，命令行可[还原 AC-3、E-AC-3 与 TrueHD](#接收-ac-3e-ac-3-与-truehd)。[DTS Type IV](#接收-dts-type-iv) 同时提供命令行和传输 C 接口。两端的压缩数据处理都在工作线程上运行，允许分配内存。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
+发送时，宿主从媒体容器提取完整 AU 并选择输出路径。接收时，C 宿主和命令行均可[还原 AC-3、E-AC-3 与 TrueHD](#接收-ac-3e-ac-3-与-truehd)。[DTS Type IV](#接收-dts-type-iv) 同时提供命令行和传输 C 接口。两端的压缩数据处理都在工作线程上运行，允许分配内存。HDMI 接收端能力、实际直通和硬件时序需单独验证。接口范围限于已有编码流，不提供 PCM 解码、对象渲染或 PCM 转 MAT 2.0。
 
 ## 安装与链接
 
@@ -158,12 +158,14 @@ build/ooa hdmi --inspect track.iec
 
 ## 接收 AC-3、E-AC-3 与 TrueHD
 
-`ooa unpack` 从文件或标准输入（`-`）按周期读取小端 16 位交织载波，输出新建的压缩裸流文件。以下三个命令从完整的 Pa 前导开始，限定为单一格式、编号 0 的主服务。传输 C ABI 1.9 的接收函数仍专用于 DTS Type IV。
+`ooa unpack` 从文件或标准输入（`-`）按周期读取小端 16 位交织载波，输出新建的压缩裸流文件。以下三个命令从完整的 Pa 前导开始，限定为单一格式、编号 0 的主服务。C 宿主使用传输 ABI 1.10，DTS Type IV 继续使用专用入口。
 
 ```sh
 build/ooa unpack ac3 movie.iec movie.ac3
 build/ooa unpack eac3 - room.ec3 < room.iec
 build/ooa unpack truehd feature.iec feature.thd > periods.jsonl
+build/ooa unpack truehd capture.iec joined.thd --resync
+build/ooa unpack eac3 capture.iec timed.ec3 --clock frames.txt
 ```
 
 - AC-3 每周期交付一个同步帧。E-AC-3 交付各子流都满六块的整个 AU，保留依赖子流和 JOC 数据。前导、字序、载荷及填充须满足[发送格式](#输入和载波)。校验范围限于封装所需的帧结构。
@@ -182,6 +184,26 @@ build/ooa unpack truehd feature.iec feature.thd > periods.jsonl
 [IEC 61937-3 表 2](https://cdn.standards.iteh.ai/sist-preview/22796/288d720389c94a57b648d29b2e6965a7/IEC-61937-3-2017-ED3.pdf#page=12)与 [IEC 61937-9 表 3](https://cdn.standards.iteh.ai/samples/22795/80fd06255a29447e9a2d41989a9cfa47/IEC-61937-9-2017.pdf#page=9)建议 AC-3、E-AC-3 和 MAT 分别每 3、4、4 个 IEC 60958 帧发送一条暂停记录。这里一个 IEC 60958 帧占 4 字节，MAT 的八通道载波帧占 16 字节。OOA 接收 AC-3 每条 3 至 5 个 IEC 帧、其余两种每条 3 至 7 个 IEC 帧，12 字节记录后的扩展部分须为零，整组须占整数个载波帧。接收时按实收长度计时，`first_gap_length` 原样保留。
 
 [普通暂停与 STOP](#载波与暂停时钟)均可位于音频周期之间或输入首尾。普通暂停保留 MAT 跨周期片段及 FIFO 时钟。STOP 要求此前的 AU 完整结束，下一音频周期开启新段，允许重新选择采样率和 E-AC-3 分组。宿主应按段初始化解码器。裸流只写压缩数据，播放时的暂停与重启位置取自 JSON 记录。
+
+### 按周期恢复压缩音频
+
+通过 `ooa_transport_get_api(1, 10, sizeof(api), &api)` 取得函数表，调用 `create_period_receiver(type, &receiver)` 创建接收器。`type` 是接收的数据类型码。所有输入均为小端交织的 16 位字。
+
+| 数据类型 | 载波通道 | 载波采样率（kHz） | 每周期载波帧数 |
+| --- | ---: | --- | ---: |
+| `OOA_TRANSPORT_IEC_AC3` | 2 | 32、44.1、48 | 1536 |
+| `OOA_TRANSPORT_IEC_EAC3` | 2 | 128、176.4、192 | 6144 |
+| `OOA_TRANSPORT_IEC_TRUEHD` | 8 | 176.4、192 | 3840 |
+
+接收器复用 `reset_receiver` 和 `destroy_receiver`。重置保留类型，清空输入和时间线。每次重置后选择一种调用方式。
+
+- `receive_period` 从完整前导开始，允许在任意字节处分块。损坏或截断返回 `OOA_TRANSPORT_REJECTED`，由 `error` 和 `byte_offset` 定位。
+- `receive_period_sync` 对应 `--resync`，从任意字节寻找可用周期。`discarded_bytes` 记录上一次交付后跳过的实收字节，完整暂停单独累计。任意字节切入的流仅报告段内时刻。
+- `receive_period_timed` 对应 `--clock`。每个采集块提供起点、载波率、通道数、帧数和字节数。命令行的时钟文件每行按顺序写前四项十进制整数。起点可以非零，采集块须按顺序提供完整帧，载波格式保持固定。时钟间断后从新段恢复，`missing_carrier_frames` 统计未到达的帧，`capture_first_carrier_frame` 为 Pa 的绝对采集时刻。
+
+每次成功交付一个 `ooa_transport_received_period`。按 `consumed_bytes` 推进实收字节，重送余量时同步调整采集块起点和长度。轮询使用非空数据指针和零长度，定时模式传空块指针。文件结束时将数据指针也置空，重复调用至 `END` 或错误。缓冲中的完整周期可在零消费时交付。`bytes` 指向该周期完成的所有 AU，长度 `byte_count`，有效至下次调用。`info` 给出本周期参数及 E-AC-3 信号证据。`reset_receiver` 后首个段号为 0。
+
+MAT 严格接收从 FIFO 零相位开始。搜索和定时接收可在周期中间从一个完整的 major sync AU 恢复。首个 AU 若紧贴前缀，其起始时钟可能落在上一周期的尾标记或本周期的前缀内。接收器按采样率保留所有合法时钟刻度，结合后续 AU 的物理位置和相邻 `input_timing` 差值逐次缩小范围。`acquisition_skip` 记录从前缀末端跳到该 AU 的物理字节数，可能包含填充和分隔符。停止、失锁或采集缺口前已经确认的暂停仍计入结果。此前跨周期的 FBA 片段若未能接续，`abandoned_bytes` 记录其压缩字节数，与跳过的整段载波分开统计。恢复后按新段创建解码器。
 
 ## 接收 DTS Type IV
 

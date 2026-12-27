@@ -51,8 +51,10 @@ static void negotiate(void) {
     const uint32_t v16 = offsetof(ooa_transport_api_v1, receive_dts_sync);
     const uint32_t v17 = offsetof(ooa_transport_api_v1, receive_dts_timed);
     const uint32_t v18 = offsetof(ooa_transport_api_v1, peek_output_info);
+    const uint32_t v19 = offsetof(ooa_transport_api_v1, create_period_receiver);
     memset(&api, 0xa5, sizeof(api));
-    CHECK(ooa_transport_get_api(1, 9, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 10, sizeof(api) - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
+    CHECK(ooa_transport_get_api(1, 9, v19 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 8, v18 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 7, v17 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 6, v16 - 1, &api) == OOA_TRANSPORT_ABI_MISMATCH);
@@ -93,6 +95,9 @@ static void negotiate(void) {
     CHECK(ooa_transport_get_api(1, 8, v18, &api) == OOA_TRANSPORT_OK);
     CHECK(api.abi_minor == 8 && api.written_size == v18 && api.receive_dts_timed);
     for (size_t i = v18; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
+    CHECK(ooa_transport_get_api(1, 9, sizeof(api) - 1, &api) == OOA_TRANSPORT_OK);
+    CHECK(api.abi_minor == 9 && api.written_size == v19 && api.peek_output_info);
+    for (size_t i = v19; i < sizeof(api); ++i) CHECK(((unsigned char*)&api)[i] == 0xa5);
     CHECK(ooa_transport_get_api(1, 2, v10, &old.table) == OOA_TRANSPORT_ABI_MISMATCH);
     CHECK(ooa_transport_get_api(1, 1, sizeof(api), &api) == OOA_TRANSPORT_OK);
     CHECK(api.written_size == sizeof(api) && api.abi_minor >= 1);
@@ -103,6 +108,7 @@ static void negotiate(void) {
     CHECK(api.written_size == sizeof(api) && api.abi_major == 1 && api.abi_minor == OOA_TRANSPORT_ABI_MINOR);
     CHECK(api.create_dts_receiver && api.receive_dts && api.reset_receiver && api.destroy_receiver);
     CHECK(api.receive_dts_sync && api.receive_dts_timed && api.peek_output_info);
+    CHECK(api.create_period_receiver && api.receive_period && api.receive_period_sync && api.receive_period_timed);
 }
 
 static void no_output(ooa_transport* handle, uint32_t capacity, ooa_transport_status status) {
@@ -154,6 +160,49 @@ static void payload(const ooa_transport_burst* b, unsigned offset, const uint8_t
     for (unsigned i = 0; i < length; ++i) CHECK(b->bytes[offset + (i ^ 1u)] == input[i]);
 }
 
+static void received_ac3(const ooa_transport_burst* b, const uint8_t* au, uint32_t size,
+                         const ooa_transport_period_info* sent) {
+    ooa_transport_receiver* input = NULL;
+    ooa_transport_received_period period;
+    CHECK(api.create_period_receiver(b->pc & 31, &input) == OOA_TRANSPORT_OK);
+    CHECK(api.receive_period(input, b->bytes, 3, &period) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(period.consumed_bytes == 3 && period.bytes == NULL);
+    CHECK(api.receive_period_sync(input, b->bytes, 5, &period) == OOA_TRANSPORT_INVALID_STATE);
+    CHECK(!period.consumed_bytes);
+    ooa_transport_access_unit dts;
+    CHECK(api.receive_dts(input, b->bytes, 5, &dts) == OOA_TRANSPORT_INVALID_STATE);
+    CHECK(api.receive_period(input, b->bytes + 3, b->byte_count - 3, &period) == OOA_TRANSPORT_OK);
+    CHECK(period.consumed_bytes == b->byte_count - 3 && period.access_units == 1);
+    CHECK(period.byte_count == size && memcmp(au, period.bytes, size) == 0);
+    CHECK(period.info.period.pc == b->pc && period.info.period.pd == b->pd);
+    CHECK(period.info.period.source_channels == sent->period.source_channels);
+    CHECK(period.info.period.source_rate_hz == sent->period.source_rate_hz);
+    CHECK(period.info.eac3_channel_map == sent->eac3_channel_map && period.info.flags == sent->flags);
+    CHECK(!period.info.period.first_carrier_frame && period.info.period.carrier_frames == b->carrier_frames);
+
+    CHECK(api.reset_receiver(input) == OOA_TRANSPORT_OK);
+    ooa_transport_delivery block = {9000, b->carrier_rate_hz, 2, b->carrier_frames, b->byte_count};
+    CHECK(api.receive_period_timed(input, b->bytes, &block, &period) == OOA_TRANSPORT_OK);
+    CHECK(period.capture_first_carrier_frame == 9000 && !period.missing_carrier_frames);
+    CHECK(api.receive_period_timed(input, b->bytes, &block, &period) == OOA_TRANSPORT_INVALID_ARGUMENT);
+    CHECK(!period.consumed_bytes);
+    /* A timestamp gap must not erase the preceding complete STOP. */
+    const uint8_t stop[16] = {0x72, 0xf8, 0x1f, 0x4e, 3, 1, 32, 0, 33};
+    const uint32_t pause = b->pc == 21 ? 4 : 3;
+    ooa_transport_delivery s = {9000 + b->carrier_frames, b->carrier_rate_hz, 2, pause, 4 * pause};
+    CHECK(api.receive_period_timed(input, stop, &s, &period) == OOA_TRANSPORT_NEED_INPUT);
+    CHECK(period.consumed_bytes == s.byte_count);
+    block.first_carrier_frame += pause;
+    block.first_carrier_frame += b->carrier_frames + 19;
+    CHECK(api.receive_period_timed(input, b->bytes, &block, &period) == OOA_TRANSPORT_OK);
+    CHECK(period.segment_index == 1 && !period.info.period.first_carrier_frame);
+    CHECK(period.capture_first_carrier_frame == block.first_carrier_frame && period.missing_carrier_frames == 19);
+    CHECK(period.byte_offset == b->byte_count + s.byte_count && !period.discarded_bytes);
+    CHECK(period.pause_carrier_frames == pause && period.stop && period.first_gap_samples == 33);
+    CHECK(api.receive_period_timed(input, NULL, NULL, &period) == OOA_TRANSPORT_END);
+    api.destroy_receiver(input);
+}
+
 static void ac3(const char* path, int enhanced) {
     uint8_t au[4096];
     FILE* file = fopen(path, "rb");
@@ -178,6 +227,7 @@ static void ac3(const char* path, int enhanced) {
     ooa_transport_period_info info;
     CHECK(api.peek_output_info(handle, &info) == OOA_TRANSPORT_OK && !info.flags);
     CHECK(info.eac3_channel_map == (enhanced ? 0xf800 : 0));
+    received_ac3(b, au, size, &info);
     CHECK(info.period.first_carrier_frame == 3 && info.period.carrier_frames == b->carrier_frames);
     CHECK(api.push(handle, au, size - 1, &result) == OOA_TRANSPORT_REJECTED);
     CHECK(!result.burst_count && !result.bursts[0].bytes && result.error && result.error_offset == size);

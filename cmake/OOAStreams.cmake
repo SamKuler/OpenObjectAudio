@@ -262,7 +262,7 @@ target_include_directories(ooa_transport_host PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 set_target_properties(ooa_transport_host PROPERTIES CXX_EXTENSIONS OFF
-    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.9.0)
+    EXPORT_NAME transport_host SOVERSION 1 VERSION 1.10.0)
 
 # Device adapters are separate opt-in packages. The queue stays platform-neutral.
 function(ooa_device_adapter name package component)

@@ -58,13 +58,52 @@ class MatInspection {
     std::vector<std::uint8_t> unit;
     unsigned unit_bytes{};
     std::uint16_t last_timing{};
-    std::uint64_t clock{}, period_base{}, unit_start{};
+    std::int64_t earliest{}, latest{}, period_base{}, unit_start{};
+    bool acquiring{};
+    unsigned skipped{};
+
+    // Keep the set of possible FIFO ticks while the first major is
+    // clamped to the prefix. Every subsequent input_timing delta advances
+    // the same set. An ordinary position makes it a single tick.
+    bool matches_clock(const TruehdResult& parsed, unsigned samples_per_unit) {
+        using namespace detail::mat;
+        const auto step = elapsed_bytes(1, 0, samples_per_unit);
+        std::int64_t first = unit_start, last = unit_start;
+        if (unit_start % period == sizeof(prefix)) {
+            const auto base = unit_start - static_cast<int>(sizeof(prefix));
+            first = base - (period - second_end) / step * step;
+            last = base + static_cast<int>(sizeof(prefix)) / step * step;
+        } else if (unit_start % step != 0) {
+            return false;
+        }
+        if (parsed.byte_offset) {
+            const auto advance = elapsed_bytes(parsed.unit.input_timing, last_timing, samples_per_unit);
+            earliest += advance;
+            latest += advance;
+        } else if (acquiring) {
+            earliest = first;
+            latest = last;
+        }
+        last_timing = parsed.unit.input_timing;
+        if (acquiring && !parsed.byte_offset)
+            skipped = static_cast<unsigned>(unit_start) - sizeof(prefix);
+        earliest = std::max(earliest, first);
+        latest = std::min(latest, last);
+        return earliest <= latest;
+    }
 
     std::string_view consume(Bytes payload, unsigned first, unsigned end, std::vector<std::uint8_t>& audio,
                              Inspection& out) {
         using namespace detail::mat;
         for (auto i = first; i < end; i += 2) {
             if (unit.empty()) {
+                if (acquiring && !probe.presentations().sample_rate) {
+                    // Joining a live carrier may leave a previous unit's
+                    // suffix or dependent units before the next restart.
+                    if (i != sizeof(prefix) && i % 16) continue;
+                    const auto sync = i + 4 == first_end ? middle : i + 4;
+                    if (word(payload, sync) != 0xf872 || word(payload, sync + 2) != 0x6fba) continue;
+                }
                 const unsigned header = word(payload, i);
                 if (!header) continue; // Stuffing between AUs.
                 unit_bytes = (header & 0xfff) * 2;
@@ -78,16 +117,7 @@ class MatInspection {
             const auto parsed = probe.push(unit);
             if (parsed.status == TruehdStatus::error) return parsed.error;
             const auto& map = probe.presentations();
-            if (parsed.byte_offset)
-                clock += elapsed_bytes(parsed.unit.input_timing, last_timing, map.samples_per_unit);
-            last_timing = parsed.unit.input_timing;
-            // The FIFO clock skips neither the markers nor the IEC gap.
-            // A start inside a trailer or prefix moves to the next free
-            // byte. No tick lies inside the 12-byte middle delimiter.
-            const auto phase = clock % period;
-            const auto expected = phase >= second_end ? clock - phase + period + sizeof(prefix)
-                                : phase < sizeof(prefix) ? clock - phase + sizeof(prefix) : clock;
-            if (unit_start != expected) return "MAT input timing mismatch";
+            if (!matches_clock(parsed, map.samples_per_unit)) return "MAT input timing mismatch";
             audio.insert(audio.end(), unit.begin(), unit.end());
             unit.clear();
             ++out.access_units;
@@ -96,6 +126,10 @@ class MatInspection {
     }
 
   public:
+    unsigned pending_bytes() const noexcept { return static_cast<unsigned>(unit.size()); }
+    unsigned acquisition_skip() const noexcept { return skipped; }
+    explicit MatInspection(bool search = false) : acquiring(search) {}
+
     std::string_view push(Bytes wire, std::vector<std::uint8_t>& audio, Inspection& out) {
         using namespace detail::mat;
         const auto payload = wire.subspan(8);
@@ -108,6 +142,7 @@ class MatInspection {
             std::ranges::any_of(payload.subspan(second_end + sizeof(suffix)), [](auto b) { return b != 0; }))
             return "invalid MAT markers or padding";
         audio.clear();
+        skipped = 0;
         if (const auto error = consume(payload, sizeof(prefix), first_end, audio, out); !error.empty()) return error;
         if (const auto error = consume(payload, middle, second_end, audio, out); !error.empty()) return error;
         const auto& map = probe.presentations();
@@ -123,17 +158,26 @@ class MatInspection {
     }
 };
 
-struct Pause {
-    std::uint64_t bytes{};
-    unsigned first_gap_length{};
-    bool stop{};
-};
+// Validate one complete burst against the canonical elementary stream.
+// Its length and data type have already fixed the carrier period.
+inline Iec61937Result unpack_frame(Bytes wire, bool dts, std::vector<std::uint8_t>& au) {
+    const auto pd = word(wire, 6);
+    const bool bits = (word(wire, 4) & 31) != 21;
+    if (!pd || (bits && pd % 8)) return {"invalid IEC length"};
+    const auto payload = bits ? pd / 8 : pd;
+    if (payload > wire.size() - detail::iec61937_overhead) return {"invalid IEC length"};
+    au.resize(payload);
+    for (unsigned i = 0; i < payload; ++i) au[i] = wire[8 + (i ^ 1u)];
+    auto packed = dts ? pack_iec61937_dts_core(au) : pack_iec61937_ac3(au);
+    if (packed.error.empty()) {
+        if (packed.burst.pc != word(wire, 4) || packed.burst.pd != pd)
+            return {"IEC preamble disagrees with payload"};
+        if (!std::ranges::equal(wire, packed.burst.bytes)) return {"IEC payload or padding mismatch"};
+    }
+    return packed;
+}
 
-// With a requested format, pass each complete audio period to the file
-// receiver. The sender inspector accepts one uninterrupted stream only.
-[[nodiscard]] inline Inspection read_bursts(std::istream& input, std::optional<Format> requested,
-                                             const auto& receive) {
-    Pause pause;
+[[nodiscard]] inline Inspection inspect_bursts(std::istream& input) {
     Inspection out;
     const auto fail = [&](std::string_view error) {
         out.error = error;
@@ -149,11 +193,6 @@ struct Pause {
         return bool(input.read(reinterpret_cast<char*>(wire.data() + start),
                                static_cast<std::streamsize>(end - start)));
     };
-    const auto deliver = [&] {
-        if (requested) receive(out, pause, Bytes(au));
-        pause = {};
-    };
-    const unsigned stride = requested == Format::truehd_mat ? 16 : 4;
     for (;;) {
         wire.clear();
         if (!read_to(8)) {
@@ -163,27 +202,6 @@ struct Pause {
         }
         if (word(wire, 0) != 0xf872 || word(wire, 2) != 0x4e1f) return fail("invalid IEC sync");
         const auto pc = word(wire, 4), pd = word(wire, 6);
-        if (requested && (pc == 3 || pc == 0x103)) {
-            if (pd != 32 || !read_to(12) || word(wire, 10)) return fail("invalid IEC pause");
-            // IEC 61937-3 Table 2 and -9 Table 3 recommend intervals of
-            // three or four stereo pairs. Allow a shorter final remainder.
-            const unsigned interval = *requested == Format::ac3 ? 12 : 16;
-            while (input.peek() == 0) {
-                if (wire.size() + 4 >= 2 * interval || !read_to(wire.size() + 4) ||
-                    word(wire, wire.size() - 4) || word(wire, wire.size() - 2))
-                    return fail("invalid IEC pause spacing");
-            }
-            if (pc == 0x103 && mat) {
-                if (const auto error = mat->finish(); !error.empty()) return fail(error);
-                mat.reset();
-            }
-            if (!pause.bytes) pause.first_gap_length = word(wire, 8);
-            pause.stop |= pc == 0x103;
-            pause.bytes += wire.size();
-            out.bytes += wire.size();
-            continue;
-        }
-        if (pause.bytes % stride) return fail("misaligned IEC pause");
         Format format;
         unsigned period;
         DtsIvHeader header;
@@ -202,7 +220,6 @@ struct Pause {
         case 22: format = Format::truehd_mat; period = detail::mat::period; break;
         default: return fail("unsupported IEC data type");
         }
-        if (requested && format != *requested) return fail("unexpected IEC data type");
         if ((out.periods || dts) && out.format != format) return fail("IEC format changed");
         out.format = format;
         if (format == Format::truehd_mat) {
@@ -212,7 +229,6 @@ struct Pause {
             if (!mat) mat.emplace();
             const auto error = mat->push(wire, au, out);
             if (!error.empty()) return fail(error);
-            deliver();
             continue;
         }
 
@@ -234,21 +250,11 @@ struct Pause {
             continue;
         }
 
-        // Pd is a 16-bit count. Only whole-byte payloads are emitted by OOA.
-        const bool bits = format == Format::ac3 || format == Format::dts_core;
-        if (!pd || (bits && pd % 8)) return fail("invalid IEC length");
-        const auto payload = bits ? pd / 8 : pd;
-        // Never let a malformed length consume the following period.
-        if (payload > period - detail::iec61937_overhead) return fail("invalid IEC length");
         if (!read_to(period)) return fail("truncated IEC period");
-        au.resize(payload);
-        for (unsigned i = 0; i < payload; ++i) au[i] = wire[8 + (i ^ 1u)];
-        const auto packed = format == Format::dts_core ? pack_iec61937_dts_core(au) : pack_iec61937_ac3(au);
+        const auto packed = unpack_frame(wire, format == Format::dts_core, au);
         if (!packed.error.empty()) return fail(packed.error);
         const auto& burst = packed.burst;
-        if (pc != burst.pc || pd != burst.pd) return fail("IEC preamble disagrees with payload");
-        if (wire != burst.bytes) return fail("IEC payload or padding mismatch");
-        if (!out.periods || pause.stop) {
+        if (!out.periods) {
             out.source_rate_hz = packed.source_rate_hz;
             out.source_channels = packed.source_channels;
         } else {
@@ -260,9 +266,7 @@ struct Pause {
         blocks = packed.blocks_per_syncframe;
         out.accept(burst);
         ++out.access_units;
-        deliver();
     }
-    if (pause.bytes % stride) return fail("misaligned IEC pause");
     if (dts) {
         const auto error = dts->finish();
         if (!error.empty()) return fail(error);
@@ -272,12 +276,7 @@ struct Pause {
         if (!error.empty()) return fail(error);
     }
     if (!out.periods) return fail("empty IEC input");
-    if (pause.bytes) receive(out, pause, std::nullopt);
     return out;
-}
-
-[[nodiscard]] inline Inspection inspect_bursts(std::istream& input) {
-    return read_bursts(input, std::nullopt, [](const Inspection&, const Pause&, std::optional<Bytes>) {});
 }
 
 } // namespace ooa::iec
