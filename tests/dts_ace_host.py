@@ -2,6 +2,7 @@
 """Check C, C++ and Python hosts against known AU boundaries, coded PCM and binaural ranges."""
 import argparse
 from contextlib import nullcontext
+from dataclasses import replace
 from itertools import accumulate
 import json
 from pathlib import Path
@@ -133,7 +134,7 @@ def check_replacement_layouts(library, tool):
             ace.compare(scene.planes[ch], signal, ch)
 
 
-def check_segment_ranges(library, source, report, rendered, *, last_entry):
+def check_segment_ranges(library, source, report, rendered, *, last_entry, checkpoints=3):
     """Start with the tail, then seek both ways across every cut, including one-AU sets."""
     frames, parts = report['frames'], report['segments']
     cuts = [(frames - 137, 137)] * 2
@@ -178,13 +179,127 @@ def check_segment_ranges(library, source, report, rendered, *, last_entry):
                     continue
                 raise AssertionError((start, count))
 
-    for budget in (0, 3):
-        compare('5.1.4', rendered, budget, parts[last_entry]['source_byte_offset'])
+    def entry_byte(index):
+        part = parts[index]
+        return part['source_ranges'][0][0] if 'source_ranges' in part else part['source_byte_offset']
+
+    for budget in (0, checkpoints):
+        compare('5.1.4', rendered, budget, entry_byte(last_entry))
     if library.can_clone('scene_binaural'):
         with source.open('rb') as raw, library.renderer('binaural', sample_rate=48000) as output:
             ears = list(render_segments(library, output, raw, report))
             ears.append(output.drain())
-        compare('binaural', ears, 4, 0)
+        compare('binaural', ears, 4, entry_byte(0))
+
+
+def check_calibrated_tracks(library, tool, folder, sets, beds, orders, rendered):
+    """Clock, boundaries and physical source locations are independent of track interleaving."""
+    from cli_tests import ebml, matroska_tracks, mkv_audio
+    from dts_ace_mp4 import track
+    from dts_mp4_fixture import mp4, pcm_track
+    from verify_audio_tests import write_wave
+
+    source = folder / 'interleaved.bin'
+    reference = folder / 'reference.wav'
+    units = tuple(unit for group in sets for unit in group)
+    write_wave(reference, 48000, [[v for bed in beds for v in bed[role]] for role in (0, 2, 11, 16)],
+               extensible=True, mask=0xc005)
+    args = [sys.executable, '-B', TOOLS / 'dts_ace_order.py', tool, source, reference, '--atol', '1e-6',
+            '--per-streamset', '--coded-stream', '1', '--timeline', 'coded']
+
+    def validate(data, offsets=None):
+        source.write_bytes(data)
+        report = json.loads(subprocess.check_output(args))
+        if (report['frames'] != len(units) * ace.N or report['coded_stream'] != 1 or report['timeline'] != 'coded'
+                or [tuple(p['ace_source_roles']) for p in report['segments']] != orders):
+            raise AssertionError(report)
+        expected = []
+        for group, part in zip(sets, report['segments']):
+            ranges = part['source_ranges']
+            if b''.join(data[start:start + n] for start, n in ranges) != b''.join(group):
+                raise AssertionError(ranges)
+            expected.extend(start for start, n in ranges)
+        if offsets and expected != offsets:
+            raise AssertionError((expected, offsets))
+        with source.open('rb') as raw, library.renderer('5.1.4', sample_rate=48000) as output:
+            if list(render_segments(library, output, raw, report)) != rendered:
+                raise AssertionError('container playback differs from the calibrated elementary stream')
+        check_segment_ranges(library, source, report, rendered, last_entry=len(sets) - 1, checkpoints=len(units))
+
+    def reject(data, *options):
+        source.write_bytes(data)
+        result = subprocess.run([*args, *options], capture_output=True)
+        if result.returncode != 2 or result.stdout:
+            raise AssertionError(result)
+
+    other = replace(pcm_track(), samples=pcm_track().samples * 4)
+    mix = replace(track(units, 0x0180a03f, clock=96000), edits=((-1, 7), (512, 1013)))
+    for fragmented in (False, True):
+        movie, locations = mp4(other, mix, co64=True, fragmented=fragmented, fragment_size=2)
+        validate(movie, locations[1])
+    struct.pack_into('>Q', movie, movie.rindex(b'tfdt') + 8, 6 * mix.ticks + 1)
+    reject(movie)
+
+    # AU 0, AU 2 and AU 5 cross Blocks. The last Block starts with
+    # the continuation of AU 5. Its timestamp points to AU 6.
+    pcm = mkv_audio(b'A_PCM/INT/LIT', channels=2)
+    dts = mkv_audio(b'A_DTS', codec_delay_ns=125000, channels=10)
+    tail = units[5][3:] + units[6] + units[7]
+    split = len(tail) // 2
+    blocks = [(2, 0, units[0][:7], None),
+              (2, 21, (units[0][7:], units[1], units[2][:13]), 0, 'xiph', 43),
+              (1, 21, b''.join(units[:2]), None),
+              (2, 64, (units[2][13:], units[3], units[4], units[5][:3]), 0, 'ebml', 64),
+              (2, 128, (tail[:split], tail[split:]), 3_000_000, 'fixed', 43)]
+    validate(matroska_tracks([pcm, dts], blocks))
+    # A whole-AU overlap or hole is far outside one timestamp tick.
+    for changed in (107, 149):
+        shifted = [*blocks[:-1], (2, changed, *blocks[-1][2:])]
+        reject(matroska_tracks([pcm, dts], shifted))
+    reject(matroska_tracks([pcm, mkv_audio(b'A_DTS', rate=44100, channels=10)], blocks))
+
+    # A stripped header is physically stored once. Every restored lace
+    # references it, including the first sync after a set replacement.
+    prefix = units[0][:4]
+    compression = ebml('4254', bytes([3])) + ebml('4255', prefix)
+    header = dts + ebml('6d80', ebml('6240', ebml('5034', compression)))
+    stripped = [a[4:] + b for a, b in zip(units[::2], units[1::2])]
+    validate(matroska_tracks([pcm, header], [(2, 0, stripped, 0, 'ebml', 171)]))
+
+    # A raw decoder cannot distinguish this TBL/TBR vs FL/FR prefix.
+    # The selected udts resolves it. Gain code 56 belongs to FL/FR only.
+    unit, planes, _ = list(ace.ambiguous_layouts())[1]
+    source.write_bytes(mp4(other, track((unit,), 6), fragmented=True)[0])
+    write_wave(reference, 48000, [planes[1]], extensible=True, mask=1)
+    report = json.loads(subprocess.check_output(args))
+    part, = report['segments']
+    if part['ace_source_roles'] != [1, 0]:
+        raise AssertionError(part)
+    with source.open('rb') as raw, AceRangeReader(library, '2.0', raw, report) as reader:
+        block, = reader.read(13, ace.N - 13)
+        for role, plane in enumerate(block.planes):
+            ace.compare(plane, [x * 26029 / 32768 for x in planes[1 - role][13:]], role)
+
+    # At 44.1 kHz two AUs span 46.44 ms. Block timestamps follow
+    # absolute sample positions, independent of the intervening cuts.
+    rate = 44100
+    codes = ('0', '10', '0', '10')
+    units = tuple(ace.frame(ace.spectral(True, pred, i), True, rate=rate, sync=not pred, set_code=code)
+                  for i, code in enumerate(codes) for pred in (False, True))
+    planes = [[x for i in range(4) for x in ace.expected(True, 2, i)[c]] for c in range(2)]
+    write_wave(reference, rate, planes[:1], extensible=True, mask=1)
+    blocks = [(2, round(k * ace.N * 1000 / rate), unit, None) for k, unit in enumerate(units)]
+    movie, _ = mp4(other, track(units, 6, clock=2 * rate, profile=3, rate=rate), fragmented=True, fragment_size=2)
+    mkv = matroska_tracks([pcm, mkv_audio(b'A_DTS', rate=rate, channels=2)], blocks)
+    for carrier in (movie, mkv):
+        source.write_bytes(carrier)
+        report = json.loads(subprocess.check_output(args))
+        with source.open('rb') as raw, AceRangeReader(library, '2.0', raw, report) as reader:
+            for start, count in ((6077, 2115), (77, 7097), (0, 1)):
+                audio = list(reader.read(start, count))
+                for c, plane in enumerate(planes):
+                    ace.compare([x for b in audio for x in b.planes[c]], plane[start:start + count], c)
+    reject(matroska_tracks([pcm, mkv_audio(b'A_DTS', rate=rate, channels=6)], blocks), '--ace-channel-mask', '6')
 
 
 def check_streamset_calibration(library, tool):
@@ -226,6 +341,8 @@ def check_streamset_calibration(library, tool):
             if len(rendered) != 10:
                 raise AssertionError('missing rendered ACE blocks')
             check_segment_ranges(library, source, report, rendered, last_entry=3)
+            if library.can_decode_dts_native_ace_channel_mask():
+                check_calibrated_tracks(library, tool, Path(tmp), sets[:3], beds[:3], orders[:3], rendered[:8])
             # The front reference alone leaves several distinct pair orders.
             partial = subprocess.run(command, capture_output=True)
             if partial.returncode != 1:

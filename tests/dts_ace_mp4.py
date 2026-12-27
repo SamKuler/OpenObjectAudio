@@ -260,6 +260,35 @@ class AceMovies(unittest.TestCase):
                 self.check_track(source, 0, positions[0], 1)
                 self.reject(mp4(track((unit,), 6 if stereo else 1))[0])
 
+    def test_explicit_mask_keeps_track_evidence(self):
+        # Both masks are valid readings of the same two-mono AU.
+        unit, _, choices = list(ace.ambiguous_layouts())[1]
+        for mask, names, _, _, _ in choices:
+            other = next(row[0] for row in choices if row[0] != mask)
+            self.movie.write_bytes(mp4(track((unit,), mask), fragmented=True)[0])
+            for action in ('inspect', 'decode'):
+                error = self.invoke(action, 0, '--ace-channel-mask', str(other), reject=True)
+                self.assertIn('invalid_ace_channel_mask_mismatch', error)
+                result, = self.invoke(action, 0, '--ace-channel-mask', str(mask))
+                self.assertEqual(result['declared_speakers'], names)
+            expected = self.audio.read_bytes()
+            self.audio.unlink()
+
+            # A standalone copy can retain the external declaration
+            # without taking a position on the two unknown coded slots.
+            self.movie.write_bytes(unit)
+            options = ['--ace-channel-mask', str(mask)]
+            row = json.loads(subprocess.check_output([tool, 'inspect', 'dts-ace', self.movie, *options]))
+            self.assertEqual((row['binding'], row['declared_speakers']), ('partial', names))
+            command = [tool, 'decode', 'dts-ace', self.movie, self.audio]
+            subprocess.check_output([*command, *options])
+            self.assertEqual(self.audio.read_bytes(), expected)
+            self.audio.unlink()
+            for missing in ([], ['--ace-channel-mask', '0']):
+                result = subprocess.run([*command, *missing], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.audio.exists())
+
     def test_same_size_masks_and_late_switch(self):
         # The two pairs share speaker role names, with 45 vs 60 degrees of elevation.
         first, second = [ace.frame(ace.spectral(True, False), True, mask=m)

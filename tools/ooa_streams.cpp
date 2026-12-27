@@ -192,6 +192,20 @@ public:
         throw dts::FileError(sample ? sample->offset : offset, error, dts::framing_kind(error));
     }
 
+    std::uint32_t ace_mask(std::optional<std::uint32_t> requested) const {
+        if (uhd_track_) {
+            const auto mask = uhd_track_->entries.front().channel_mask;
+            if (requested && *requested != mask)
+                fail(uhd_track_->samples.front().offset, "invalid_ace_channel_mask_mismatch");
+            return mask;
+        }
+        if (!requested) return 0;
+        const auto mkv = matroska_map();
+        if (mkv && mkv->track.channels != static_cast<unsigned>(std::popcount(*requested)))
+            throw std::runtime_error("ACE channel mask disagrees with Matroska track channel count");
+        return *requested;
+    }
+
     auto parse_ace(DtsUhdProbe& probe, dts::ace::Format& format, dts::ace::LayoutHint hint) {
         DtsUhdFrame frame;
         if (const auto* sample = uhd_sample()) {
@@ -204,7 +218,6 @@ public:
             if (frame.frame_bytes != sample->size || frame.sync_frame != sample->sync ||
                 frame.sample_rate != config.sample_rate)
                 fail_ace("ACE access unit disagrees with MP4 sample or udts");
-            hint.channel_mask = config.channel_mask;
         } else {
             frame = parse([&](Bytes b, bool end) { return probe.probe_frame(b, end); }).frame;
         }
@@ -2385,17 +2398,43 @@ void print_ace_layout(std::ostream& summary, const dts::ace::Format& format, con
     }
 }
 
-void inspect_ace(Input& input, std::optional<std::string_view> source, bool calibration) try {
+struct AceInputOptions {
+    std::optional<std::string_view> source;
+    std::optional<std::uint32_t> mask;
+    bool calibration{};
+};
+
+void inspect_ace(Input& input, const AceInputOptions& options) try {
+    const auto& [source, mask, calibration] = options;
+    const auto channel_mask = input.ace_mask(mask);
     const auto roles = source ? cli::ace_source_order(*source) : std::vector<SpeakerRole>{};
+    auto mkv = input.matroska_map();
     DtsUhdProbe probe;
     dts::ace::Format previous;
     std::cout << std::setprecision(17);
     while (input.next()) {
-        const auto [frame, packet] = input.parse_ace(probe, previous, {.source = roles, .calibration = calibration});
+        const auto [frame, packet] = input.parse_ace(probe, previous, {channel_mask, roles, calibration});
         dts::ace::ChannelOrder order;
         if (frame.sync_frame) order = dts::ace::channel_order(packet, roles);
         std::cout << R"({"offset":)" << input.offset;
-        if (const auto* sample = input.uhd_sample()) std::cout << R"(,"source_byte":)" << sample->offset;
+        if (const auto* sample = input.uhd_sample()) {
+            std::cout << R"(,"source_byte":)" << sample->offset;
+            if (frame.sync_frame) std::cout << R"(,"udts_channel_mask":)" << channel_mask;
+        } else if (mkv) {
+            if (!input.offset)
+                std::cout << R"(,"timestamp_scale_ns":)" << mkv->timestamp_scale_ns
+                          << R"(,"track_sample_rate":)" << mkv->track.sample_rate;
+            std::cout << R"(,"source_ranges":[)";
+            bool first = true;
+            mkv->consume(frame.frame_bytes, [&](auto offset, auto size, auto pts) {
+                if (!first) std::cout << ',';
+                first = false;
+                std::cout << R"({"source_byte":)" << offset << R"(,"bytes":)" << size;
+                if (pts) std::cout << R"(,"block_pts_ns":)" << *pts;
+                std::cout << '}';
+            });
+            std::cout << ']';
+        }
         print_uhd_time_code(frame.time_code);
         std::cout << R"(,"bytes":)" << frame.frame_bytes
                   << R"(,"sync":)" << frame.sync_frame << R"(,"sample_rate":)" << frame.sample_rate
@@ -2457,8 +2496,10 @@ void print_ace_allocation(std::ostream& row, const dts::ace::Stream& s, const dt
 }
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll, bool movie_time,
-                dts::ace::DecodeOptions options, std::optional<std::string_view> source,
-                bool calibration, const char* trace_path, std::ostream& summary) try {
+                dts::ace::DecodeOptions options, const AceInputOptions& selection,
+                const char* trace_path, std::ostream& summary) try {
+    const auto& [source, mask, calibration] = selection;
+    const auto channel_mask = input.ace_mask(mask);
     DtsUhdProbe probe;
     dts::ace::Decoder decoder(options);
     PcmExport sink{output, preroll.value_or(0)};
@@ -2504,7 +2545,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
         sink.emit(interleaved, format.channels());
     };
     while (input.next()) {
-        const auto [frame, packet] = input.parse_ace(probe, format, {.source = roles, .calibration = calibration});
+        const auto [frame, packet] = input.parse_ace(probe, format, {channel_mask, roles, calibration});
         if (calibration) pair_counts.set(format.stereo);
         if (layout.empty()) {
             layout = packet.layout;
@@ -2810,7 +2851,8 @@ constexpr const char* usage =
     "ooa streams inspect dts-uhd-objects INPUT [--dts-uhd-presentation N] [--dts-source-index auto|last-index|count]\n"
     "    [--dts-new-points strict|object-defaults|point-start] [--dts-bed-order strict|mask]\n"
 #ifdef OOA_HAVE_DTS_ACE
-    "ooa streams inspect dts-ace INPUT [--ace-source-order NAME,NAME,...] [--ace-calibration]\n"
+    "ooa streams inspect dts-ace INPUT [--coded-stream N] [--ace-channel-mask N]\n"
+    "    [--ace-source-order NAME,NAME,...] [--ace-calibration]\n"
     "DTS ACE is experimental. Multiple pairs keep coded order by default.\n"
 #endif
     "ooa pack ac3|eac3|dts|dts-hd|dts-hd-2ch|truehd INPUT NEW.iec [--chunk-frames N]\n"
@@ -2877,7 +2919,9 @@ constexpr const char* usage =
     "    for the experimental OOA 7.1 inverse matrix. Contributor indices start at zero.\n"
 #endif
 #ifdef OOA_HAVE_DTS_ACE
-    "For dts-ace, --coded-stream N selects MP4 track N. Decode with --timeline coded (default) or movie.\n"
+    "For dts-ace, --coded-stream N selects MP4 or Matroska track N on the coded timeline.\n"
+    "Use --timeline movie for MP4 edits. --ace-channel-mask N supplies a decimal Table B-5 mask\n"
+    "    for inspect or decode. It must match udts when present.\n"
     "decode dts-ace accepts --ace-prediction uniform11 (default) or unary21 (experimental).\n"
     "Use --ace-refinement per-band (default), per-bin or per-bin-tail (experimental) for first refinement.\n"
     "Use --ace-masking peak (default) or envelope (experimental) for allocation models 0, 2 and 3.\n"
@@ -2968,8 +3012,7 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<dts::ace::Masking> masking;
     std::optional<dts::ace::Refinement> refinement;
     std::optional<dts::ace::Partition> partition;
-    std::optional<std::string_view> ace_source;
-    bool ace_calibration{};
+    AceInputOptions ace_input;
     const char* ace_trace = nullptr;
 #else
     constexpr bool ace = false;
@@ -3030,7 +3073,7 @@ int ooa_streams_main(int argc, char** argv) {
                arg == "--lbr-source-order" || arg == "--lbr-contributors" || arg == "--lbr-lfe-bits" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
                arg == "--ace-lts-flag" || arg == "--ace-masking" || arg == "--ace-source-order" ||
-               arg == "--ace-trace" || arg == "--ace-calibration" || arg == "--chunk-frames" ||
+               arg == "--ace-trace" || arg == "--ace-calibration" || arg == "--ace-channel-mask" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels" || arg == "--uhd-payload" || arg == "--resync" || arg == "--clock" ||
@@ -3056,8 +3099,8 @@ int ooa_streams_main(int argc, char** argv) {
     for (int next = first_option; next < argc;) {
         const int i = next++;
 #ifdef OOA_HAVE_DTS_ACE
-        if (ace && (decoding || inspecting) && !ace_calibration && std::string_view(argv[i]) == "--ace-calibration") {
-            ace_calibration = true;
+        if (ace && (decoding || inspecting) && !ace_input.calibration && std::string_view(argv[i]) == "--ace-calibration") {
+            ace_input.calibration = true;
             continue;
         }
 #endif
@@ -3203,8 +3246,13 @@ int ooa_streams_main(int argc, char** argv) {
         }
 #endif
 #ifdef OOA_HAVE_DTS_ACE
-        if ((decoding || inspecting) && ace && !ace_source && std::string_view(argv[i]) == "--ace-source-order") {
-            ace_source = argv[i + 1];
+        if ((decoding || inspecting) && ace && !ace_input.mask && std::string_view(argv[i]) == "--ace-channel-mask") {
+            if (parse_count(argv[i + 1], ace_input.mask) && dts::valid_ace_channel_mask(*ace_input.mask)) continue;
+            std::cerr << "expected a decimal ACE channel mask (Table B-5)\n";
+            return 2;
+        }
+        if ((decoding || inspecting) && ace && !ace_input.source && std::string_view(argv[i]) == "--ace-source-order") {
+            ace_input.source = argv[i + 1];
             continue;
         }
         if (decoding && ace && !ace_trace && std::string_view(argv[i]) == "--ace-trace" && !is_option(argv[i + 1])) {
@@ -3441,7 +3489,7 @@ int ooa_streams_main(int argc, char** argv) {
         } else if (inspecting) {
             Input input(argv[3], format, stream);
 #ifdef OOA_HAVE_DTS_ACE
-            if (ace) inspect_ace(input, ace_source, ace_calibration);
+            if (ace) inspect_ace(input, ace_input);
             else
 #endif
             if (format == "dts-uhd-sync") inspect_uhd_sync(input);
@@ -3460,8 +3508,7 @@ int ooa_streams_main(int argc, char** argv) {
                 if (refinement) options.refinement = *refinement;
                 if (partition) options.partition = *partition;
                 if (masking) options.masking = *masking;
-                decode_ace(input, output, preroll, movie_time.value_or(false), options, ace_source,
-                           ace_calibration, ace_trace, summary);
+                decode_ace(input, output, preroll, movie_time.value_or(false), options, ace_input, ace_trace, summary);
             }
 #endif
 #ifdef OOA_HAVE_DTS_CORE

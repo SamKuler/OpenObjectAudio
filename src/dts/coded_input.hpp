@@ -72,6 +72,37 @@ public:
         if (stream) open_track(path, *stream, container::Codec::dts);
         else open_raw(path, true);
     }
+    // An AU may span packet boundaries or share a packet with its
+    // successor. Track consumed bytes independently of parser read-ahead.
+    struct MatroskaMap {
+        const container::AudioTrack& track;
+        std::uint64_t timestamp_scale_ns;
+        std::size_t index{}, within{};
+
+        void consume(std::size_t bytes, auto emit) {
+            const auto prefix = track.packet_prefix.size();
+            while (bytes) {
+                const auto& packet = track.packets[index];
+                const auto end = prefix + packet.size;
+                const auto count = std::min(bytes, (within < prefix ? prefix : end) - within);
+                const auto pos = within < prefix ? track.packet_prefix_offset + within : packet.offset + (within - prefix);
+                // Only the first byte of the first lace carries a Block PTS.
+                emit(pos, count, within ? std::nullopt : packet.pts);
+                bytes -= count;
+                within += count;
+                if (within == end) {
+                    within = 0;
+                    ++index;
+                }
+            }
+        }
+    };
+
+    std::optional<MatroskaMap> matroska_map() const {
+        if (!track_ || !reader_->file->timestamp_scale_ns) return {};
+        return MatroskaMap{*track_, reader_->file->timestamp_scale_ns};
+    }
+
     bool eof() const { return end_; }
     Bytes view() const { return Bytes(buffer_).subspan(first_); }
     void advance(std::size_t count) {
