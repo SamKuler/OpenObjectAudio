@@ -240,6 +240,12 @@ bool zero_tail(Bits bits) {
     return !bits.read(static_cast<unsigned>(bits.remaining()));
 }
 
+// Some encoders append three zero bytes after byte alignment. Test only
+// at boundaries where a zero prefix cannot describe the next field.
+bool zero_lookahead(Bits bits) {
+    return bits.remaining() / 8 == 3 && zero_tail(bits);
+}
+
 // Complete high-grid and first time-sample layers can carry zero
 // lookahead after the final symbol, in addition to byte alignment.
 void end_of_layer(Bits bits, bool zero_alignment = false) {
@@ -415,7 +421,9 @@ struct Pair {
             for (unsigned c = 0; c < 2; ++c) data[c].balance[i] = gains(read_balance(bits, minimum[c]));
         // Table 9-23. Pair zero may end with a separate image for other
         // channels. A stereo-only output has no use for those gains.
-        if (mix == Mix::embedded_stereo) return;
+        // At eight or more bands an all-zero extra image needs at least
+        // 4 + 8 * 4 bits (Table 9-60, stGrid code 0000).
+        if (mix == Mix::embedded_stereo || zero_lookahead(bits)) return;
         if (bits.remaining() >= 8) {
             for (unsigned c = 0; c < additional_channels; ++c) {
                 if (bits.read(4)) throw "unsupported_dts_lbr_spatial"sv;
@@ -509,7 +517,8 @@ struct Pair {
         data[0].grid.grid2(bits, 1, groups);
         const auto end = channels == 1 ? p.bands : p.max_mono;
         for (unsigned slot = 6; slot < end; ++slot) {
-            if (bits.remaining() < 8) return;
+            // A new explicit band index of zero would repeat band 0.
+            if (bits.remaining() < 8 || zero_lookahead(bits)) return;
             samples(bits, slot);
         }
         if (channels == 2 && p.min_mono < p.bands && bits.remaining() >= 8) {
@@ -518,7 +527,9 @@ struct Pair {
             first_temporal_grid(bits, 1);
             grid.grid2(bits, 1, groups);
             for (unsigned slot = p.min_mono; slot < p.bands; ++slot) {
-                if (bits.remaining() < 20) return;
+                // Shared slots reuse the primary permutation and can
+                // legitimately begin with zero-valued stereo flags.
+                if (bits.remaining() < 20 || (slot >= p.max_mono && zero_lookahead(bits))) return;
                 samples(bits, slot, true);
             }
         }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/dts/lbr_residual.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
@@ -199,6 +200,15 @@ void grids() {
     order.put(7, 5);
     order.repeat("1", 8);
     order.repeat("0", 129);
+    // A complete reordered band can end with three bytes of lookahead.
+    // A nonzero suffix must still reach the duplicate-band check.
+    auto padded = order;
+    padded.put(0, 24);
+    chunks[96] = padded.bytes;
+    Residual{}.decode(chunks, 1, 48000, 384000, out);
+    near(out[7 * 128 + 127], -0.47 * gain);
+    padded.bytes.back() = 1;
+    reject(chunks, "invalid_dts_lbr_band_order");
     order.put(7, 5);
     chunks[96] = order.bytes;
     reject(chunks, "invalid_dts_lbr_band_order");
@@ -299,6 +309,23 @@ void stereo() {
         near(out[base + 4096 + 32], -peak * right);
         near(out[base + 4096 + 48], peak * right);
     }
+    // An aligned stereo image can carry the same lookahead with or
+    // without an additional centre. It contributes no balance codes.
+    auto padded = low.bytes;
+    padded.resize(padded.size() + 3);
+    chunks[48] = padded;
+    for (auto channels : {2u, 3u}) {
+        std::vector<float> check(channels * 4096);
+        Residual{}.decode(chunks, channels, 48000, 384000, check);
+        CHECK(std::equal(out.begin(), out.end(), check.begin()));
+    }
+    padded.back() = 1;
+    reject(chunks, "unsupported_dts_lbr_spatial", 2);
+    padded.back() = 0;
+    padded.push_back(0);
+    chunks[48] = padded;
+    reject(chunks, "unsupported_dts_lbr_spatial", 2);
+    chunks[48] = low.bytes;
     decoder.decode(chunks, 2, 48000, 384000, out);
     near(out[2 * 128], peak * left); // previous frame's final balance
 
@@ -494,6 +521,7 @@ void reduced_grid(unsigned flags, unsigned rate, unsigned bands, unsigned split,
     tail.repeat(flat, coarse - split);
     tail.repeat("11", bands - 4);
     tail.put(0, 8 * groups);
+    Payload partial;
     for (unsigned b = split; b < bands; ++b) {
         if (b >= end) tail.put(b, width);
         detail(tail, b);
@@ -503,6 +531,7 @@ void reduced_grid(unsigned flags, unsigned rate, unsigned bands, unsigned split,
             samples(tail, b, false);
         }
         samples(tail, b, true);
+        if (b == end) partial = tail;
     }
     tail.put(0, 24);
     Chunks chunks{};
@@ -515,6 +544,17 @@ void reduced_grid(unsigned flags, unsigned rate, unsigned bands, unsigned split,
     Residual{}.decode(chunks, 2, 48000, 384000, out, ooa::dts::lbr_clock(48000, flags));
     Residual{}.decode(chunks, 2, rate, 384000, reference);
     CHECK(out == reference);
+    if (end < bands) {
+        // End TS2 just after the first explicit two-channel band.
+        partial.put(0, 24);
+        chunks[96] = partial.bytes;
+        std::vector<float> scaled(2 * frames);
+        Residual{}.decode(chunks, 2, 48000, 384000, scaled, ooa::dts::lbr_clock(48000, flags));
+        for (auto base : {0u, frames}) {
+            const auto start = base + 128 * end;
+            CHECK(std::equal(out.begin() + start, out.begin() + start + 128, scaled.begin() + start));
+        }
+    }
     for (unsigned b = 0; b < bands; ++b) {
         // The last short-grid cells interpolate toward the next empty knot.
         const int scale = bands == 8 && b == 7 ? 10 :
