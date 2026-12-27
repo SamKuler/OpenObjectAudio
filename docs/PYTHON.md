@@ -289,6 +289,7 @@ def play_segments(library, init, segments, write_pcm):
 | `direct_dual_lfe=True` | 1.115 | `ac4_direct_dual_lfe` | 追加到直接对象、`direct_lfe=True`、`bind_oamd=True` 和 `bind_slots=True`。读取同床两路低频 |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
+| `library.can_decode_ac4_oamd_trim()` | 1.124 | `ac4_oamd_trim` | 绑定时对动态对象应用[九个配置共用的环绕与高度衰减](formats/ac4-oamd.md#布局无关的自定义-trim) |
 | `library.can_decode_ac4_oamd_warp()` | 1.123 | `ac4_oamd_warp` | 关闭 trim 的动态对象[前后坐标变换](formats/ac4-oamd.md#前后坐标变换)。绑定选项保持不变 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
 | `allow_distributed_beds=True, bind_slots=True` | 1.112 | `ac4_distributed_beds` | 直接对象或 A-JOC 的[分布床](formats/ac4-oamd.md#分布床) |
@@ -519,6 +520,7 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `bed=False, objects=False`（默认） | `mpegh_fd`，ABI 1.63 | CICP 2 的单个立体声对（CPE），输出顺序为 `("L", "R")` |
 | `bed=True` | `mpegh_fd_bed`，ABI 1.70 | 单个 CICP 声道组，元素可含单声道（SCE）、声道对（CPE）和低频效果声道（LFE）。两个 SCE 编码的立体声也使用此选项 |
 | `bed=True, downmix_layout=2` | `mpegh_fd_bed_downmix`，ABI 1.108 | 按码流中的[被动下混矩阵](formats/mpegh-main.md#声床下混矩阵)输出目标声床，例中为立体声 |
+| `bed=True, downmix_layout=2, active_downmix=True` | `can_decode_mpegh_active_downmix()`，ABI 1.124 | 允许所选矩阵执行[主动下混](formats/mpegh-main.md#主动下混) |
 | `bed=True, downmix_layout=2, downmix_eq=True` | `can_decode_mpegh_downmix_eq()`，ABI 1.120 | 为所选矩阵启用[逐输入声道的频变均衡](formats/mpegh-main.md#输入均衡器) |
 | `objects=True` | `mpegh_fd_objects`，ABI 1.71 | [低延迟点对象](formats/mpegh-main.md#低延迟对象元数据)，允许前置一个声道组 |
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
@@ -570,7 +572,9 @@ with library.mpegh_reader(bed=True) as reader:
 
 `downmix_eq=True` 需要显式指定 `downmix_layout`。用 `library.can_decode_mpegh_downmix_eq()` 或 `library.capability_report()["mpegh_fd_downmix_eq"]` 查询支持情况。默认的 `downmix_eq=False` 接收平坦响应，所选矩阵需要频变均衡时返回 `unsupported`。
 
-实际启用频变均衡时，读取器预读一个 AU。手动输入第一个完整 AU 后，`push()` 返回已消费的字节数和 `None`。此后每收到一个完整 AU 就交付上一块，`finish()` 交付最后一块，再次调用返回 `ooa.END`。`decode()` 自动排空。每块的 AU 编号、字节范围与裁剪信息属于该块对应的输入，`start_sample` 按裁剪后的样本数累加。`reset()` 丢弃待交付块和滤波历史。平坦矩阵沿用逐 AU 交付。
+`active_downmix=True` 允许 `downmix_layout` 指定的矩阵按信令执行主动下混。可用 `library.can_decode_mpegh_active_downmix()` 或 `library.capability_report()["mpegh_fd_active_downmix"]` 查询。需要输入均衡时同时设置 `downmix_eq=True`。
+
+实际启用主动下混或频变均衡时，读取器预读一个 AU。手动输入第一个完整 AU 后，`push()` 返回已消费的字节数和 `None`。此后每收到一个完整 AU 就交付上一块，`finish()` 交付最后一块，再次调用返回 `ooa.END`。`decode()` 自动排空。每块的 AU 编号、字节范围与裁剪信息属于该块对应的输入，`start_sample` 按裁剪后的样本数累加。`reset()` 丢弃待交付块和滤波历史。平坦被动矩阵沿用逐 AU 交付。
 
 目标超出支持范围、矩阵缺失或匹配到多个矩阵时，读取器在处理配置时抛出 `ooa.Error`（`unsupported`）。[MAE 的 `downmix_id`](#mpeg-h-场景交互) 只选择预设条件。
 
@@ -905,7 +909,7 @@ if library.can_decode_dts_native_exss_mix():
 
 #### ExSS 异频混音
 
-ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。ABI 1.50 通过同一开关增加 44.1 与 88.2 kHz 的组合。ABI 1.94 支持同一时钟族内多路同时转换，例如 12、48 和 192 kHz。下例检查支持扩展组合所需的版本与能力。各路 AU 时长须一致，输出采样率取最低活动逻辑 ID 对应资产的采样率。重采样先于动态范围压缩和声道路由。持续同频的节目即时交付。若[分段切换混音资产](formats/dts.md#分段切换混音资产)引入异频转换，读取器会保留一组输入到排空。恢复同频时，本组 FIR 前瞻归零。
+ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。ABI 1.50 通过同一开关增加 44.1 与 88.2 kHz 的组合。ABI 1.94 支持同一时钟族内多路同时转换，例如 12、48 和 192 kHz。下例检查支持扩展组合所需的版本与能力。各路 AU 时长须一致，输出采样率取首个物理 AU 中最低活动 ID 对应资产的采样率。ABI 1.124 开启异频转换后，主轨的采样率可以在分段处改变。预卷也参与确定初始时钟，输出时钟保持到重置。重采样先于动态范围压缩和声道路由。持续同频的节目即时交付。若[分段切换混音资产](formats/dts.md#分段切换混音资产)引入异频转换，读取器会保留一组输入到排空。恢复同频时，本组 FIR 前瞻归零。
 
 ```python
 if library.abi >= (1, 94) and library.can_decode_dts_exss_mix_resample():
