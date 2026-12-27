@@ -84,10 +84,12 @@ def segment(first, residuals, *, steps=(), shifts=(), assignment=(), matrices=()
     return int(bits, 2).to_bytes(len(bits) // 8, 'big')
 
 
-def six_channel(groups, row, mask=3, time=0):
+def six_channel(groups, row, mask=3, time=0, *, copy_groups=None):
     """A six-channel presentation and its copy, sharing both or only the upper substream."""
     base = bytearray(major('', mask << 4 | mask << 2, 0, 2)[:-2])
-    base[5:8] = (groups << 15 | groups).to_bytes(3, 'big')
+    if copy_groups is None:
+        copy_groups = groups
+    base[5:8] = (groups << 15 | copy_groups).to_bytes(3, 'big')
     header = base + word(polynomial_mod(int.from_bytes(base, 'big'), 0x1002d))
     first = 2 if mask == 3 else 0
     low = segment(0, row[:2] if first else (-1, -2), time=time)
@@ -145,6 +147,12 @@ class TruehdMatrixTests(unittest.TestCase):
         row = (1, 2, 3)
         self.reject(six_channel(3, row) + six_channel(5, row, time=40), 'layout_changed')
         self.reject(six_channel(7, row), 'inconsistent_layout')
+        # The back-centre copy needs its own column. An extra top centre
+        # has the same width but lacks the encoder's shared-bed mapping.
+        self.reject(six_channel(3, row, copy_groups=0x83), 'inconsistent_layout')
+        full = (*row, 4)
+        self.reject(six_channel(3, full, copy_groups=0x103), 'inconsistent_layout')
+        self.reject(six_channel(3, full, copy_groups=0x83) + six_channel(7, full, time=40), 'layout_changed')
         self.reject(six_channel(5, (*row, 4)), 'unsupported_restart')
         # An L/R pair is required by this profile. Height pairs count towards the six-channel limit.
         self.reject(six_channel(0x0a, row), 'unsupported_layout')

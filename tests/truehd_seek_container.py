@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Indexed container reads. Add --isf for expanded rooms, --binaural for filters and --ffmpeg for 192 kHz 5.1."""
+"""Indexed container reads. Add --isf for expanded rooms, --binaural for filters and --ffmpeg for 192 kHz compatibility beds."""
 from pathlib import Path
 import struct
 import sys
@@ -400,22 +400,27 @@ class ContainerSeekTests(SeekCase):
 
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg 192 kHz compatibility track')
     def test_192khz_edits(self):
+        for channels, layout in ((4, '4.0'), (5, '4.1'), (6, '5.1(side)')):
+            with self.subTest(layout=layout):
+                self.check_192khz_edits(channels, layout)
+
+    def check_192khz_edits(self, channels, layout):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'surround.thd'
-            raw = encode(source, 6, 'tones', 3513, 8, 192000)
+            raw = encode(source, channels, 'tones', 3513, 8, 192000, layout=layout)
             units = access_units(source.read_bytes())
-        # Six channels at 160 frames per AU, with a jump across a restart.
+        # 160 frames per AU, with a jump across a restart.
         edits = edit_list((11, 617), (1035, 709), (3301, 219))
-        movie = mp4((units, 192000, None, 1545), movie_clock=192000, rate=192000, channels=6, elst=edits)
+        movie = mp4((units, 192000, None, 1545), movie_clock=192000, rate=192000, channels=channels, elst=edits)
         parts = [fragment(i + 1, (1, 160 * a, units[a:b]), durations=[160] * (b - a))
                  for i, (a, b) in enumerate(((0, 6), (6, 16), (16, 22)))]
         pcm = b''.join(struct.pack('<f', int.from_bytes(raw[i:i+3], 'little', signed=True) / 2**23)
                        for i in range(0, len(raw), 3))
-        audible = pcm[11*24:628*24] + pcm[1035*24:1744*24] + pcm[3301*24:]
+        expected = audible(pcm, [(11, 628), (1035, 1744), (3301, 3513)], 4 * channels)
         ranges = [(1537, 1), (605, 221), (0, 1538), (1325, 2), (605, 221)]
         for fragmented, data in ((False, movie), (True, initialization(movie) + b''.join(parts))):
             with self.subTest(fragmented=fragmented):
-                stats = self.check_ranges(data, audible, 6, ranges, '--presentation', '1', '--interval', '320')
+                stats = self.check_ranges(data, expected, channels, ranges, '--presentation', '1', '--interval', '320')
                 self.assertEqual(stats['sample_rate'], 192000)
 
 

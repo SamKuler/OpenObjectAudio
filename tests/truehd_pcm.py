@@ -14,8 +14,8 @@ from itertools import product
 from pathlib import Path
 
 
-LAYOUTS = {1: ('mono',), 2: ('stereo',), 3: ('2.1', '3.0'), 4: ('3.1',),
-           5: ('5.0(side)',), 6: ('5.1(side)',)}
+LAYOUTS = {1: ('mono',), 2: ('stereo',), 3: ('2.1', '3.0'), 4: ('3.1', '4.0'),
+           5: ('5.0(side)', '4.1'), 6: ('5.1(side)',)}
 AU_FRAMES = {44100: 40, 48000: 40, 88200: 80, 96000: 80, 176400: 160, 192000: 160}
 FFMPEG = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror']
 

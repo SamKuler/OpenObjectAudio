@@ -197,6 +197,19 @@ class EightChannelTests(unittest.TestCase):
                 else:
                     self.compare(independent_bed(mask, row, table == 11), expected, order=labels)
 
+    def test_back_centre_requires_stereo_prefix(self):
+        # The declared count and total width agree, but the single FC in
+        # substream 0 cannot establish the shared L/R prefix for 4.0/4.1.
+        for groups, upper in ((3, (2, 3, 4)), (7, (2, 3, 4, 5))):
+            base = bytearray(major('', 0x3c, 0, 2)[:-2])
+            base[5:8] = (3 << 22 | groups << 15 | groups | 0x80).to_bytes(3, 'big')
+            head = base + word(polynomial_mod(int.from_bytes(base, 'big'), 0x1002d))
+            data = unit(head, [segment(0, (11,)), segment(1, upper, sync=0x31eb)])
+            self.compare(data, pcm([(11,)] * 40), 0, order=['FC'])
+            for presentation in (None, 1, 2):
+                with self.subTest(groups=groups, presentation=presentation):
+                    self.compare(data, None, presentation, error='inconsistent_layout')
+
     def test_invalid_compatibility_assignments(self):
         # Flag 11 needs seven or eight speakers and reserves bits 5..12.
         self.compare(independent_bed(0x17, range(6), True), None, error='unsupported_layout')

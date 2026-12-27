@@ -523,14 +523,15 @@ class FragmentedTruehd(unittest.TestCase):
 
     @unittest.skipUnless('--ffmpeg' in sys.argv, 'optional FFmpeg compatibility tracks')
     def test_ffmpeg_track_rates(self):
-        # In the 5.1 encode, presentation 2 copies presentation 1.
+        # For multichannel inputs presentation 2 copies presentation 1.
         # Every input has seven padding frames in its final AU.
         variants = [('mkv', ()), ('plain.mp4', ()),
                     ('fragments.mp4', ('-movflags', 'delay_moov+dash', '-frag_duration', '3000'))]
-        for rate, channels in product(AU_FRAMES, (2, 6)):
-            with self.subTest(rate=rate, channels=channels), tempfile.TemporaryDirectory() as tmp:
+        layouts = ((2, 'stereo'), (4, '4.0'), (5, '4.1'), (6, '5.1(side)'))
+        for rate, (channels, layout) in product(AU_FRAMES, layouts):
+            with self.subTest(rate=rate, layout=layout), tempfile.TemporaryDirectory() as tmp:
                 source = Path(tmp) / 'audio.thd'
-                expected = encode(source, channels, 'tones', 22 * AU_FRAMES[rate] - 7, 8, rate)
+                expected = encode(source, channels, 'tones', 22 * AU_FRAMES[rate] - 7, 8, rate, layout=layout)
                 presentations = (0,) if channels == 2 else (1, 2)
                 units = access_units(source.read_bytes())
                 for scale in (90000, 10000):

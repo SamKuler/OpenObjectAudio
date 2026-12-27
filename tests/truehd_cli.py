@@ -90,15 +90,16 @@ class TruehdCliTests(RenderCase):
 
     def test_six_channel_wave_roles(self):
         names = ('front_left', 'front_right', 'centre', 'lfe', 'surround_left', 'surround_right',
-                 'top_front_left', 'top_front_right')
-        # FL FR FC LFE SL SR TFL TFR use WAVE bits 0, 1, 2, 3, 9, 10, 12 and 14.
+                 'top_front_left', 'top_front_right', 'back_centre')
+        # FL FR FC LFE SL SR TFL TFR BC use WAVE bits 0, 1, 2, 3, 9, 10, 12, 14 and 8.
         for groups, mask, row in [(3, 0x007, (1, 2, 3)), (5, 0x00b, (1, 2, 4)),
                                   (7, 0x00f, (1, 2, 3, 4)), (9, 0x603, (1, 2, 5, 6)),
                                   (11, 0x607, (1, 2, 3, 5, 6)), (13, 0x60b, (1, 2, 4, 5, 6)),
                                   (15, 0x60f, (1, 2, 3, 4, 5, 6)), (23, 0x500f, (1, 2, 3, 4, 7, 8)),
-                                  (25, 0x5603, (1, 2, 5, 6, 7, 8))]:
+                                  (25, 0x5603, (1, 2, 5, 6, 7, 8)),
+                                  (0x83, 0x107, (1, 2, 3, 9)), (0x87, 0x10f, (1, 2, 3, 4, 9))]:
             with self.subTest(groups=groups):
-                src = self.source('bed.thd', six_channel(groups, row))
+                src = self.source('bed.thd', six_channel(groups & 31, row, copy_groups=groups))
                 rows = self.invoke('decode', src, '--base', '--overwrite')
                 pcm = struct.pack(f'<{len(row)}f', *(v / 2**23 for v in row)) * 40
                 self.check_wave(rows, len(row), pcm, expected_mask=mask)

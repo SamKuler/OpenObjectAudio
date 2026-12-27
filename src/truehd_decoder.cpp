@@ -396,9 +396,22 @@ std::span<const SpeakerRole> compatibility_bed(unsigned groups) {
     return std::span(row->roles).first(bed_width(groups));
 }
 
+// FFmpeg 9.1 writes a shared 4.0/4.1 bed into the five- and thirteen-bit
+// assignments. Only the wider field can carry Table 10's back centre.
+// Resolve the physical bed once, including when the copy is selected.
+unsigned six_channel_bed(const TruehdPresentations& map, const TruehdUnit& unit) {
+    const auto six = map.six_channel_assignment;
+    const auto eight = map.eight_channel_assignment;
+    constexpr unsigned fronts = 3, lfe = 4, back_centre = 1u << 7;
+    if (map.substreams == 2 && map.masks[2] == 3 && (six & ~lfe) == fronts &&
+        eight == (six | back_centre) && unit.restart[1].last_channel + 1 == bed_width(eight))
+        return eight;
+    return six;
+}
+
 // The 8-channel presentation can be a copy, an independent substream, or
 // a combination. Select by dependency bits, not by physical substream count.
-Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
+Selection select(const TruehdPresentations& map, TruehdPresentation requested, unsigned six) {
     using enum SpeakerRole;
     static constexpr SpeakerRole mono[]{centre};
     static constexpr SpeakerRole stereo[]{front_left, front_right};
@@ -418,10 +431,10 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
 
     if (!map.standard_layout) throw Failure{"unsupported_layout"};
     // Tables 7, 10 and 11. Copied presentations must describe the same speakers.
-    if (map.masks[1] == 1 && map.six_channel_assignment != (map.mono ? 2U : 1U))
+    if (map.masks[1] == 1 && six != (map.mono ? 2U : 1U))
         throw Failure{"inconsistent_layout"};
     if (map.masks[2] < 4) {
-        const auto source = map.masks[2] == 1 ? (map.mono ? 2U : 1U) : map.six_channel_assignment;
+        const auto source = map.masks[2] == 1 ? (map.mono ? 2U : 1U) : six;
         if (map.top_side_assignment || map.eight_channel_assignment != source)
             throw Failure{"inconsistent_layout"};
     }
@@ -429,7 +442,7 @@ Selection select(const TruehdPresentations& map, TruehdPresentation requested) {
         if (map.mono) return {index, mask, mono};
         return {index, mask, stereo};
     }
-    if (mask < 4) return {index, mask, compatibility_bed<false>(map.six_channel_assignment)};
+    if (mask < 4) return {index, mask, compatibility_bed<false>(six)};
     const auto groups = map.eight_channel_assignment;
     return {index, mask, map.top_side_assignment ? compatibility_bed<true>(groups) : compatibility_bed<false>(groups)};
 }
@@ -448,7 +461,8 @@ struct TruehdDecoder::State {
 
     void initialize(const TruehdUnit& unit, TruehdPresentation requested) {
         const auto& map = probe.presentations();
-        const auto next = select(map, requested);
+        const auto six = six_channel_bed(map, unit);
+        const auto next = select(map, requested, six);
         const auto last = next.last();
         const bool fourth = next.index == 3;
         const auto channels = fourth ? map.fourth.size() : next.speakers.size();
@@ -472,8 +486,11 @@ struct TruehdDecoder::State {
                 throw Failure{"unsupported_restart"};
             if (i == 0 && end != (map.mono ? 1U : 2U)) throw Failure{"inconsistent_layout"};
             if (i == 1 && (next.mask & 3) == map.masks[1]) {
+                // The extended back-centre assignment shares the L/R pair
+                // of substream 0. Reading that substream alone is independent.
+                if (six != map.six_channel_assignment && covered != 2) throw Failure{"inconsistent_layout"};
                 // Table 7 note 2 limits the shared prefix even in a wider presentation.
-                const auto width = bed_width(map.six_channel_assignment);
+                const auto width = bed_width(six);
                 if (width > 6 || end != width) throw Failure{"inconsistent_layout"};
             }
             if (i == 2 && fourth && (next.mask & 7) == map.masks[2]) {

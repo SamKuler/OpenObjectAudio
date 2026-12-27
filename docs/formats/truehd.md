@@ -331,6 +331,8 @@ ooa truehd render --target binaural --binaural-96k --head-poses poses.tsv object
 | 表 10，标称 8 路，标志位 11 为零 | 前五位同表 7，位 5–12 依次为 Lsc/Rsc、Lb/Rb、Cb、Tc、Lsd/Rsd、Lw/Rw、Tfc、LFE2 | 至多 8 路 |
 | 表 11，标称 8 路，标志位 11 为一 | 位 0–3 同表 7，位 4 为 Tsl/Tsr，位 5–12 保留 | 7 或 8 路 |
 
+[FFmpeg 编码器](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/mlpenc.c#L535-L569)的 4.0 和 4.1 使用后中置 Cb。实测 FFmpeg 9.1 在两个物理子流中编码这两种布局，呈现 1 和 2 共用掩码 `0x03`。表 7 的五位字段记录 L/R、C 和可选的 LFE，表 10 的十三位字段还记录位 7 的 Cb。OOA 按完整声明交付这两种共享布局，要求两个字段的低五位一致、前方为 L/R 与 C、可选 LFE，且重启头的列数与包含 Cb 的布局相符。子流 0 提供 L/R 两列，子流 1 从第 2 列（从零起算）接续。若子流 0 为单声道，仍可单独读取呈现 0 的 C，呈现 1 和 2 返回 `inconsistent_layout`。这是针对该编码器输出的兼容规则。探测器仍保留原始声明。
+
 C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在时对应 `side_left/right`，其余布局的 Ls/Rs 对应 `surround_left/right`。Lsc/Rsc 使用 `front_left_of_centre` 和 `front_right_of_centre`，Lw/Rw 使用 `wide_left/right`。以下为常用组合。
 
 | 实际布局 | 声道组 | C++ 和 WAVE 列序 | s24le 文件列序 | `decode --base` 的 `wave_mask` |
@@ -340,6 +342,8 @@ C++、C ABI 和 WAVE 保留按位展开的列序。Ls/Rs 与 Lb/Rb 同时存在�
 | 3.0 | `0x03` | L R C | FL FR FC | `0x007` |
 | 2.1 | `0x05` | L R LFE | FL FR LFE | `0x00b` |
 | 3.1 | `0x07` | L R C LFE | FL FR FC LFE | `0x00f` |
+| 4.0 后中置 | `0x83` | L R C Cb | FL FR FC BC | `0x107` |
+| 4.1 后中置 | `0x87` | L R C LFE Cb | FL FR FC LFE BC | `0x10f` |
 | quad(side) | `0x09` | L R Ls Rs | FL FR SL SR | `0x603` |
 | 5.0(side) | `0x0b` | L R C Ls Rs | FL FR FC SL SR | `0x607` |
 | quad(side) + LFE | `0x0d` | L R LFE Ls Rs | FL FR LFE SL SR | `0x60b` |
@@ -456,7 +460,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 [对象渲染](../../tests/truehd_render.py)逐个激励 14 种布局的扬声器，核对重排、跨载荷 divergence、渐变中断、流尾和截取范围。[时钟测试](../../tests/truehd_render_clock.py)的 5,184 个 AU 跨过四次回绕和 168 处 major sync，按独立公式核对 207,360 帧 5.1 PCM。[工作线程测试](../../tests/truehd_renderer_tests.cpp)从不完整 AU、待激活和渐变中点恢复，并在重置或销毁原实例后核对时间和全部输出样本。
 
-[分片 MP4 测试](../../tests/truehd_fragmented.py)用 90 kHz、44.1 kHz 和 10 kHz 媒体时钟核对同一组 48 kHz 编码列与扬声器输出，并在区间重放时检查[随机读取](../../tests/truehd_seek_container.py)。跨片重组用例包括单字节首包、多轨交错、长度字段拆分和重排编辑。[六档采样率测试](../../tests/truehd_containers.py)把 major sync 的采样率字段放在下一片首字节，逐样本核对 5.1 预测信号和仅保留一帧的末 AU。可选 `--ffmpeg` 覆盖六档采样率、立体声及 5.1 声道。两条由 FFmpeg 9.1 生成的 DASH 文件各含一个初始化段和四个媒体段。带尾部填充的 9,593 帧立体声解码与编码前整数一致。9,600 帧对象输入的 7.1.4 输出与裸流相同。两条流各取六个乱序区间，合计 3,768 帧与对应连续输出逐字节一致。
+[分片 MP4 测试](../../tests/truehd_fragmented.py)用 90 kHz、44.1 kHz 和 10 kHz 媒体时钟核对同一组 48 kHz 编码列与扬声器输出，并在区间重放时检查[随机读取](../../tests/truehd_seek_container.py)。跨片重组用例包括单字节首包、多轨交错、长度字段拆分和重排编辑。[六档采样率测试](../../tests/truehd_containers.py)把 major sync 的采样率字段放在下一片首字节，逐样本核对 5.1 预测信号和仅保留一帧的末 AU。可选 `--ffmpeg` 覆盖六档采样率的立体声、4.0、4.1 和 5.1。192 kHz 三种多声道布局另在普通与分片 MP4 中核对跨重启点的乱序编辑读取。两条由 FFmpeg 9.1 生成的 DASH 文件各含一个初始化段和四个媒体段。带尾部填充的 9,593 帧立体声解码与编码前整数一致。9,600 帧对象输入的 7.1.4 输出与裸流相同。两条流各取六个乱序区间，合计 3,768 帧与对应连续输出逐字节一致。
 
 [ISF 测试](../../tests/truehd_render_isf.py)按独立列序读取固定系数，验证三种环格式与七个标准目标、ID 4 的 9.1.6 投影、ID 5 的三种扩展布局、16 路床、双低频和混合节目。可选 `--ffmpeg` 对照使用 FFmpeg 编码部分信号块，自写第四呈现和 OAMD，按编码前整数与目标角色验证 7.1.4 和 9.1.6 的输出。这些向量检验 OOA 公开的增益与时序规则，商业编码器的活动 ISF 样本与逐扬声器渲染对照仍需配对素材。
 
@@ -480,7 +484,7 @@ python3 -B tests/truehd_dither.py build/ooa_truehd_decode --ffmpeg
 
 ABI 1.54 的离线复测使用 [oadec 9592dc1 测试素材](https://github.com/blast1see/oadec/blob/9592dc198e078647ff8e9ea0c5ed90c45185571d/crates/oadec-cli/tests/fixtures/README.md)中的六份合成码流，以及 [Netflix Open Content](https://opencontent.netflix.com/) 的 *Sol Levante*（2020，Netflix / Production I.G，[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)）。从 48 kHz、24 位 IMF 立体声和 5.1 音轨各取第 119 秒起的 96,017 帧，用 FFmpeg 9.1 编码，按 193 字节分块读入 libooa，覆盖时钟回绕及 17 帧短尾。两个片段共 768,136 个整数样本与源 PCM 逐字节相同。八条流的十二组兼容呈现按角色对齐后与 FFmpeg 逐字节相同。两个第四呈现另与已有独立解码器摘要比较。商用编码器合成向量与本地编码的节目片段分别验证码流语法和无损往返，原生发行版节目仍待核对。
 
-可选[逐样本对照](../../tests/truehd_pcm.py)用 FFmpeg 9.1 编码自写 PCM，再用 FFmpeg 和 OOA 分别解码，与原始信号逐字节比较。六档采样率分别覆盖单声道、立体声、2.1、3.0、3.1、5.0(side)、5.1(side)。每种组合测试静音、满幅脉冲、分声道正弦、相关 16 位信号、末 AU 仅 1 帧有效、长流时钟回绕。另从每条长流的第 61,440 帧重新起读。252 条完整流与 42 条重启片段共 12,713,712 个声道样本（含重复检查的尾段），全部一致。
+可选[逐样本对照](../../tests/truehd_pcm.py)用 FFmpeg 9.1 编码自写 PCM，再用 FFmpeg 和 OOA 分别解码，与原始信号逐字节比较。六档采样率分别覆盖单声道、立体声、2.1、3.0、3.1、4.0、4.1、5.0(side)、5.1(side)。每种组合测试静音、满幅脉冲、分声道正弦、相关 16 位信号、末 AU 仅 1 帧有效、长流时钟回绕。另从每条长流的第 61,440 帧重新起读。324 条完整流与 54 条重启片段共 17,481,354 个声道样本（含重复检查的尾段），全部一致。
 
 [增量测试](../../tests/truehd_stream_tests.cpp)覆盖任意字节拆分、截断、EOF 与重置。[文件测试](../../tests/truehd_probe.py)用整数多项式长除法生成带校验的自写头部，覆盖四种子流组合、纯床、动态对象、混合场景、三种 ISF、槽位冲突、配置切换与时钟回绕。合成向量中的音频块仅用于定界。
 
@@ -494,6 +498,9 @@ python3 -B tests/truehd_pcm.py build/ooa_truehd_decode --channels 1 2 3 4 5 6
 python3 -B tests/truehd_eight.py build/ooa_truehd_decode --ffmpeg --sweep
 python3 -B tests/truehd_fourth.py build/ooa_truehd_decode build/ooa_truehd_probe --ffmpeg --sweep
 python3 -B tests/truehd_render.py build/ooa_truehd_render --ffmpeg
+python3 -B tests/truehd_fragmented.py build/ooa_truehd_render build/ooa_truehd_decode --ffmpeg
+python3 -B tests/truehd_seek_container.py build/ooa_truehd_seek build/ooa_truehd_render --ffmpeg
+python3 -B tests/truehd_segments.py build/ooa_truehd_segments build/ooa_truehd_decode --ffmpeg
 ```
 
 ## 载体和呈现
