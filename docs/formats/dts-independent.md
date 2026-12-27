@@ -337,6 +337,35 @@ python3 -B tests/dts_hra_analysis.py "$OOA_BUILD/ooa_streams" "$OOA_LIBRARY" \
 
 [分组对照](../../tests/dts_xxch_reference_extensions.py)让七路全频信号在六个间隙中取零至三个分界，共 42 种。每条流有四个 AU，后环绕每个 AU 交换传输顺序，子带 32 跨 AU 预测。44.1 和 48 kHz Core 各取内嵌或外置 XXCH，分别启用和省略低带 XBR。336 条流的 11,010,048 个声道样值与 FFmpeg 9.1 解码的等价合组输入逐位一致，包含独立 LFE。FFmpeg 对这批拆组流每条交付 4,096 帧、六路兼容声道。此对照验证 OOA 的顺序约定，厂商拆组码流仍待核对。
 
+### XXCH 联合编码与跨帧预测
+
+[离线制样器](../../tests/fixtures/dts_subband_reference.rs)调用 [OxideAV b37b11b](https://github.com/OxideAV/oxideav-dts/tree/b37b11bde808704684e4740bc9269e772f6e40c2) 将两对自写信号分别编码为立体声 Core。每条 18 个 AU，首个输入窗口为静音。每对信号的两路分别激励低频，高频共用连续与间歇正弦，增益不同。A 对为 384 kb/s，B 对为 128 或 192 kb/s。44.1、48 kHz 各用两种 FILTS，尺度编码分别选线性或允许 Huffman。B 对编码两遍，一遍独立编码，一遍从子带 15 起允许右路联合编码。另按“联合、独立、联合”循环从两遍的对应位置取完整 AU。
+
+**预测历史。** [测试程序](../../tests/dts_xxch_quantized.py)通过 OxideAV 读取反量化值和 D.10 码本，再按 [C.3.3–4](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=207) 实施四阶预测和联合复制。在 16 条交替流中，395 次预测用到上一 AU 联合编码的子带。OOA 和 FFmpeg 9.1 定点输出逐位一致，按复制后更新历史的模型逐路测得 99.18 dB 以上。FFmpeg 与 OOA 的 [D.10 响应测量](../../third_party/etsi/README.md#dts-core-响应测量)同源。[OxideAV](https://github.com/OxideAV/oxideav-dts/blob/b37b11bde808704684e4740bc9269e772f6e40c2/src/audio_array.rs#L812-L818) 在[联合复制前](https://github.com/OxideAV/oxideav-dts/blob/b37b11bde808704684e4740bc9269e772f6e40c2/src/subframe_pcm.rs#L627-L652)更新历史，按该模型测得 112.90 dB 以上。右路互换模型时为 21.88–25.62 dB。交替顺序由测试指定。
+
+**分组与矩阵。** 保留编码器的选择器、预测、量化、联合增益和样本码字，按[表 6-23 至 6-25](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=83)写入内嵌或外置 XXCH。输出顺序为 FL、FR、Lsr、Rsr。B 对合组时选 `local`。跨组时选 `dca`，分别测试 Lsr 引用 Rsr、Rsr 引用 Lsr、Lsr 引用 Core 末路。传输顺序始终把被引用的声道放在前面。独立编码区间还会换序或并组。每三个 AU 的首个直通，后两个应用逆下混。拆组时，第二组同时折入前置与第一组。
+
+X96 按[表 6-4 至 6-10](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=55)写入预测、向量量化和标量脉冲。四路按传输顺序轮换全部八种分组，最高编码子带在 31 至 63 之间变化。定点参考用 FFmpeg 分别解码两对原始声道，倍频时各带对应的双声道 X96，再对四路应用 Q16、Q15 逆下混。双精度参考以 $D_{kn}=\sqrt{2/N}\cos(\pi(k+1/2)(n+1/2)/N)$ 直接变换，再对连续的 16 个块按 D.8 或 D.9 卷积。
+
+| AMODE 2 | 流数 | 与定点参考一致的声道样值 | 对双精度参考的最低信噪比 |
+| --- | ---: | ---: | ---: |
+| 32 带 | 384 | 14,155,776 | 97.55 dB |
+| 64 带 | 384 | 28,311,552 | 95.89 dB |
+
+**受控和差。** 对 16 条交替流，另将 A 左路与 B 左路作为 $M,S$，由测试写入 AMODE 3。两种载体和两种合成带数共 64 条。Lsr 联合引用 $S$ 时，信噪比至少 96.88 dB。假设引用还原后的 $M-S$，信噪比降至 8.82–11.23 dB。带 X96 时，前置两路对 64 带一起还原和差的参考至少 97.96 dB。先还原低带和差，再把高带加入前置，保持后路与逆下混不变，结果为 38.11–45.02 dB。
+
+共 832 条流。内嵌 XXCH 预卷 7 个 AU，外置预卷 13 个 AU，20,447,232 个后缀样值与连续解码逐位一致。以上数据衡量解码器与参考模型的一致性。外部编码器提供 Core 码字，XXCH、X96、矩阵和和差组合由测试生成。独立 HRA 编码器实际采用的跨组编号与原生和差组合仍待核对。
+
+复验使用 Rust 2024、NumPy、FFmpeg 9.1、Poppler 的 `pdftotext` 和上述固定版本的标准 PDF。`oxide` 指向固定提交的本地源码。OxideAV 采用 [MIT 许可](https://github.com/OxideAV/oxideav-dts/blob/b37b11bde808704684e4740bc9269e772f6e40c2/LICENSE)，仅链接离线制样器。
+
+```sh
+rustc --edition=2024 --crate-type=rlib --crate-name oxideav_dts -O \
+    "$oxide/src/lib.rs" -o "$work/liboxideav_dts.rlib"
+rustc --edition=2024 -O tests/fixtures/dts_subband_reference.rs \
+    --extern oxideav_dts="$work/liboxideav_dts.rlib" -o "$work/dts_subband_reference"
+python3 -B tests/dts_xxch_quantized.py "$OOA_BUILD/ooa_streams" "$work/dts_subband_reference" "$DTS_PDF"
+```
+
 ### 原生和差 Core 与 HRA、MA
 
 [独立对照程序](../../tests/dts_pairs_hd.py)使用 libdcaenc v3 编码 `stereo_noise(4096, 1409)` 的和、差，各乘二分之一。AMODE 2 和 3 的输出逐字节核对，两次编码仅模式位有别。另按 `3 2 2 3 3 2 2 3 3` 从两者选取完整 AU。码率为采样率的 24 倍，单位 bit/s。每条流的九个 AU 保留全部 Core 字节，最后一个窗口送入全零以排出滤波尾音。各时钟均验证两种 FILTS。ExSS 目录和扩展信号由测试程序写入。
