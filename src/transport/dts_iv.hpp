@@ -52,6 +52,7 @@ public:
     struct Result {
         std::string_view error{};
         bool sequence_error{}; // Report the first Pa of the AU.
+        bool new_segment{}; // A fresh decoder is needed at this Pa.
     };
     [[nodiscard]] Result push(DtsIvHeader& header, Bytes wire, bool resync = false);
     [[nodiscard]] std::string_view finish() const;
@@ -68,6 +69,16 @@ private:
     std::array<dts::XllBuffer, 8> xll_;
     unsigned xll_active_{}, xll_ready_{};
     std::string_view check_xll(DtsAccessUnitResult& parsed, bool resync);
+    struct LbrStream {
+        struct Asset {
+            unsigned rate{}, speakers{}, flags{};
+            bool operator==(const Asset&) const = default;
+        };
+        std::array<Asset, 8> assets{};
+        std::array<unsigned, 8> presentation_masks{};
+        bool pending_change{};
+    } lbr_;
+    bool update_lbr(const DtsAccessUnitResult& parsed);
     std::vector<std::uint8_t> au_;
     std::size_t prefix_required_{};
     dts::UhdExtent extent_;

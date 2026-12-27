@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "dts_iv.hpp"
 #include "../dts/hd_layout.hpp"
+#include "../dts/lbr_frame.hpp"
 #include "iec61937_internal.hpp"
 
 #include <ooa/dts_access_unit.hpp>
 #include <algorithm>
+#include <bit>
 
 namespace ooa::iec {
 
@@ -222,6 +224,48 @@ std::string_view DtsIvReader::check_xll(DtsAccessUnitResult& parsed, bool resync
     return error;
 }
 
+// TS 102 114 §9.3. A new LBR sample clock can keep the same ExSS
+// interval. Compare the decoder setup by asset ID, independent of wire
+// order. A bitrate update leaves the synthesis history in place.
+bool DtsIvReader::update_lbr(const DtsAccessUnitResult& parsed) {
+    const auto& hd = parsed.hd;
+    const auto assets = std::span(hd.assets).first(hd.asset_count);
+    constexpr auto lbr = static_cast<unsigned>(DtsHdComponentKind::lbr);
+    if (parsed.has_core() || hd.mix_count ||
+        std::ranges::any_of(assets, [](const auto& a) { return a.component_mask != lbr; })) {
+        lbr_ = {};
+        return false;
+    }
+    LbrStream next;
+    bool independent = !hd.inherited_static;
+    for (const auto& asset : assets) {
+        const auto& component = asset.components[0];
+        auto& setup = next.assets[asset.index];
+        if (component.header_bytes == 16) {
+            const auto header = Bytes(au_).subspan(component.byte_offset).first<16>();
+            const auto init = dts::lbr::read_initialization(header);
+            setup = {init.rate, init.groups, init.flags & 0x7f}; // Table 9-5, bit 7 reserved.
+        } else {
+            independent = false;
+            setup = lbr_.assets[asset.index];
+        }
+    }
+    // One segment covers every programme. A partial refresh can still
+    // depend on a previous AU for another asset's initialization.
+    bool changed = lbr_.pending_change;
+    for (unsigned i = 0; i < hd.presentation_count; ++i) {
+        const auto mask = hd.presentations[i].asset_masks[0];
+        next.presentation_masks[i] = mask;
+        const auto previous = lbr_.presentation_masks[i];
+        if (!std::has_single_bit(previous) || !std::has_single_bit(mask)) continue;
+        const auto id = static_cast<unsigned>(std::countr_zero(mask));
+        if (mask != previous || next.assets[id] != lbr_.assets[id]) changed = true;
+    }
+    next.pending_change = changed && !independent;
+    lbr_ = next;
+    return independent && changed;
+}
+
 // Pc counts stereo pairs. A two-lane period lasts four pairs per tick.
 static unsigned initial_hd_channels(unsigned period, unsigned ticks) {
     return period == ticks * 4 ? 2 : 8;
@@ -339,7 +383,7 @@ DtsIvReader::Result DtsIvReader::read_hd(DtsIvHeader& header, Bytes wire, bool r
     channels = burst.carrier_channels;
     frames = burst.carrier_frames;
     source_rate = packed.source_rate_hz;
-    return {};
+    return {.new_segment = resync && update_lbr(parsed)};
 }
 
 DtsIvReader::Result DtsIvReader::push(DtsIvHeader& header, Bytes wire, bool resync) {

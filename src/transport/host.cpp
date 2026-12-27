@@ -580,6 +580,7 @@ ooa_transport_status ooa_transport_receiver::read(ooa::iec::Bytes& input, ooa_tr
                 restart(result.sequence_error);
                 continue;
             }
+            acquiring |= result.new_segment;
         }
         if (header.pause) {
             const auto length = header.pause_length(period, checked == 0, draining || boundary);

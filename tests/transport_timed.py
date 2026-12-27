@@ -11,6 +11,7 @@ import unittest
 
 from dts_ace_mp4 import pair
 import dts_express
+from dts_express_presentations import multiplex as lbr_programmes
 from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import track
 from dts_standalone_xll_cli import standalone
@@ -500,6 +501,46 @@ class TimedCapture(unittest.TestCase):
             self.assertEqual(meta['frames'], len(samples) * 4096)
             last = list(struct.iter_unpack('<6f', pcm[-4096 * 6 * 4:]))
             dts_express.check_planes(last, (32, 64, 160, 4, 96, 128))
+
+    def test_lbr_programme_clocks(self):
+        # Both programmes span 128 ms. The extended one produces 6144
+        # samples, the other 4096. Swap clocks at a new decoder init.
+        def stereo(rate, init, bitrate):
+            return dts_express.wrap(dts_express.tonal(2), groups=2, sample_code=12 if rate == 48000 else 2,
+                                    flags=4 if rate == 48000 else 20, component_bytes=512, init=init,
+                                    sync_distance=2, bitrate=bitrate)
+
+        def sequence(rates):
+            signals = [[stereo(rate, init, bitrate) for init, bitrate in
+                        ((2, 32000), (0, 32000), (2, 48000), (0, 48000))] for rate in rates]
+            units = [lbr_programmes(assets, clock=0, masks=(1, 2), order=(i % 2, 1 - i % 2))
+                     for i, assets in enumerate(zip(*signals))]
+            return units, signals
+
+        clocks = ((32000, 48000), (48000, 32000))
+        groups = [sequence(rates) for rates in clocks]
+        first, second = [self.hd_carrier(units, 2) for units, _ in groups]
+        prefix = first + pause(37)
+        frames = 16384
+        start = len(prefix) // 4
+        # Pause before the clock change, split the wrapper at the Pa and
+        # just after the first component's decoder initialization.
+        chunks = [(0, prefix + second[:4]), (start + 1, second[4:108]), (start + 27, second[108:])]
+        expected = [stamped(au, segment * start + i * frames, segment, mapping='hd', clock=32000,
+                            frames=frames, pauses=3 if segment and not i else 0, hint=37 if segment and not i else 0)
+                    for segment, (units, _) in enumerate(groups) for i, au in enumerate(units)]
+        data, rows = self.check(chunks, *expected)
+        if args.express:
+            at = 0
+            for segment, (_, signals) in enumerate(groups):
+                end = at + sum(r['byte_count'] for r in rows if r['segment_index'] == segment)
+                for programme, original in enumerate(signals):
+                    rate = clocks[segment][programme]
+                    _, master = dts_express.run(args.streams, b''.join(original))
+                    meta, pcm = dts_express.run(args.streams, data[at:end], options=('--presentation', str(programme)))
+                    self.assertEqual((meta['sample_rate'], meta['frames']), (rate, len(original) * rate * 128 // 1000))
+                    self.assertTrue(any(master) and pcm == master, 'wrong programme samples after an LBR clock switch')
+                at = end
 
     def test_invalid_captures(self):
         full = '0 192000 2 4096\n'

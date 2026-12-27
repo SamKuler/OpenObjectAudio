@@ -264,6 +264,8 @@ DTS-UHD 可在重组期间核对跨片 FTOC 的同步字、前驱要求及适用
 - `unit.byte_offset` 始终相对输入起点。`discarded_bytes` 记录本次恢复前跳过的字节，包括首段之前的残片。连续有效的暂停计入载波时钟。暂停后发生失锁时，尚未交付的暂停与坏数据一起计入丢弃长度。
 - 命令行将各段的压缩 AU 依次写入同一文件。宿主按逐条 `byte_count` 划分输出，在段号变化时重置解码器。原始文件偏移、分段时钟与压缩文件偏移各自独立。若一个完整序列消失且剩余结构仍然连续，判断缺失时长需要外部时间戳。
 
+**独立 LBR 的节目切换。** [TS 102 114 §9.3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=157)要求采样率变化时重新初始化 LBR 解码器。即使载波时钟保持固定，`receive_dts_sync` 和 `receive_dts_timed` 也会在[可独立起播的节目切换点](formats/dts-transport-reference.md#独立-lbr-的节目切换)增加段号。该 AU 的 `first_carrier_frame` 归零，前置暂停、实收字节位置和绝对采集时刻照常报告。严格接口 `receive_dts` 按载波连续交付，由宿主处理节目切换。
+
 对于已交付有效 AU 的输入，首个 `END` 在 `discarded_bytes` 报告尾部无法恢复的字节，命令行单列 `trailing_discard`。整个输入缺少同步 AU、独立 XLL 仍在首次预取或 DTS-UHD 仍在等待初始 XLL 数据时返回 `REJECTED`。
 
 ### 用采集时钟检测整帧丢失

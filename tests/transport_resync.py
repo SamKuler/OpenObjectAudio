@@ -739,6 +739,21 @@ class Resync(unittest.TestCase):
                        unit(inherited, 'hd', frames=16384), unit(init, 'hd', 1, len(gap), frames=16384),
                        unit(ma, 'hd', 2, clock=44100, frames=2048))
 
+    def test_lbr_independent_programme_changes(self):
+        mono = wrap(tonal(1), groups=1)
+        stereo = wrap(tonal(2), groups=2)
+        continued = wrap(tonal(2), groups=2, init=1)
+        # Joining programme 1 leaves programme 0 intact. A routing change
+        # only provides a common restart when both assets carry fresh setup.
+        pair = (mono, stereo)
+        units = (mono, lbr_programmes(pair, masks=(1, 2)),
+                 lbr_programmes((mono, continued), masks=(2, 1)),
+                 lbr_programmes(pair, masks=(2, 1)), lbr_programmes(pair, masks=(1, 2)), stereo)
+        wire = self.hd_carrier(*units)
+        self.assertEqual(self.receive(wire, strict=True)[0], b''.join(units))
+        self.check(wire, *(unit(au, 'hd', segment, frames=16384)
+                           for au, segment in zip(units, (0, 0, 0, 1, 2, 3))))
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
