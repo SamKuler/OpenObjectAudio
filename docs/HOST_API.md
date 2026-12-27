@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.3.0，开发函数表 ABI 1.130。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.3.0，开发函数表 ABI 1.131。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 [文件接口](FILE_IO.md)支持 E-AC-3/JOC 与 TrueHD 的裸流、Matroska、普通及分片 MP4。独立组件 `libooa_io` 提供音轨选择、PCM 读取、精确定位、TrueHD 索引复用和 WAV 导出。文件 ABI 1.2 增加 [AC-4、DTS ExSS 混音和 DTS-HD 分支播放](FILE_IO.md#文件混音与分支播放)。
 
@@ -94,6 +94,7 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 | 1.109 | `OOA_CAP_AC4_AJOC_SLOTS` | `OOA_AC4_AJOC_BIND_SLOTS` | 自适应 Core 下混或 Full 上混的[信号身份](formats/ac4-ajoc.md#信号身份) |
 | 1.109 | `OOA_CAP_AC4_DIRECT_SLOTS` | `OOA_AC4_DIRECT_BIND_SLOTS` | 配合 `OOA_AC4_DIRECT_OBJECTS` 和 `OOA_AC4_BIND_OAMD` 读取信号身份，含 LFE 时追加 `OOA_AC4_DIRECT_LFE` |
 | 1.112 | `OOA_CAP_AC4_DISTRIBUTED_BEDS` | 在直接对象或 A-JOC 槽位选项上追加 `OOA_AC4_ALLOW_DISTRIBUTED_BEDS` | [分布床](formats/ac4-oamd.md#分布床)的生效标志与具名布局路由 |
+| 1.131 | `OOA_CAP_AC4_AJOC_SUBSTREAMS` | 零标志查询。另查所选的 Full 或自适应 Core 模式 | [同组多条 A-JOC 子流](formats/ac4-ajoc.md#多条-a-joc-子流)共享时钟。全组最多 16 路全频下混和一个 LFE。静态 Core 限单条 |
 | 1.115 | `OOA_CAP_AC4_DIRECT_LFE` 加 `OOA_AC4_DIRECT_DUAL_LFE` | 在已启用直接声床与 LFE 的选项上追加 `OOA_AC4_DIRECT_DUAL_LFE` | [同一床的 LFE 与 LFE2](formats/ac4.md#直接声床中的双低频)，前两路独立交付 |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD`、`OOA_AC4_DIRECT_QMF` 或 `OOA_AC4_DIRECT_LFE` 返回 `OOA_INVALID_ARGUMENT`。
@@ -309,9 +310,11 @@ ABI 1.123 允许已知生效时间的码流显式选择 [OOA 末片时钟](forma
 
 该模式只允许连续相依片，收到末片后在本 AU 应用完整更新。此前的 AU 复用 OAM 轨迹或保持 HOA 的增益端点。时钟以裁剪前的音频为准。宿主须保证 AU 连续，分段头只给出起止标志。
 
-ABI 1.76 可用零标志查询 `OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS`。各模式按配置自动读取[逐元素位数](formats/mpegh-main.md#声道元素位数)。[一阶环境声场](formats/mpegh-main.md#固定环境声场)另以零标志查询 `OOA_CAP_MPEGH_FD_HOA`。单独用 `required_flags = OOA_MPEGH_FD_HOA` 创建。返回 `hoa_order=1`、`hoa_normalization=OOA_HOA_N3D` 和四路 ACN 顺序的 PCM。声场模式的 `cicp_layout`、对象数和更新数均为零，扬声器和对象数组为空。其他模式的 `hoa_order` 为零。
+ABI 1.76 可用零标志查询 `OOA_CAP_MPEGH_FD_ELEMENT_LENGTHS`。各模式按配置自动读取[逐元素位数](formats/mpegh-main.md#声道元素位数)。[一阶环境声场](formats/mpegh-main.md#固定环境声场)另以零标志查询 `OOA_CAP_MPEGH_FD_HOA`。单独用 `required_flags = OOA_MPEGH_FD_HOA` 创建。返回 `hoa_order=1`、`hoa_normalization=OOA_HOA_N3D` 和四路 ACN 顺序的 PCM。纯声场的 `cicp_layout`、对象数和更新数均为零，扬声器和对象数组为空。没有声场时 `hoa_order` 为零。
 
-ABI 1.82 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HIGHER`。成功后用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 创建，可读一至三阶固定环境声场，分别有 4、9、16 个分量。逐块取 `channels` 作为 PCM 步长，`pcm[i * channels + k]` 是采样点 i 的第 k 个 ACN 分量。两种模式都要求输出覆盖 `hoa_normalization`。单独传入 `OOA_MPEGH_FD_HOA_HIGHER` 返回 `OOA_INVALID_ARGUMENT`。
+ABI 1.82 起，以零标志查询 `OOA_CAP_MPEGH_FD_HOA_HIGHER`。成功后用 `OOA_MPEGH_FD_HOA | OOA_MPEGH_FD_HOA_HIGHER` 创建，可读一至三阶固定环境声场，分别有 4、9、16 个分量。纯声场逐块取 `channels` 作为 PCM 步长，`pcm[i * channels + k]` 是采样点 i 的第 k 个 ACN 分量。两种模式都要求输出覆盖 `hoa_normalization`。单独传入 `OOA_MPEGH_FD_HOA_HIGHER` 返回 `OOA_INVALID_ARGUMENT`。
+
+ABI 1.131 起，用 `OOA_MPEGH_FD_BED` 单独查询 `OOA_CAP_MPEGH_FD_HOA`。使用 `OOA_MPEGH_FD_BED | OOA_MPEGH_FD_HOA` 创建[联合读取器](formats/mpegh-main.md#声床与-hoa-联合输出)。令 `H = (hoa_order + 1)²`，每帧的前 `channels - H` 路为扬声器，最后 `H` 路为 ACN/N3D 分量。扬声器数组仅覆盖前缀。分组掩码和高阶选项各自查询。
 
 ABI 1.83 新增两个零标志查询。支持 `OOA_CAP_MPEGH_FD_PREDICTION` 时，声道对根据码流自动选择[预测立体声](formats/mpegh-main.md#预测立体声)。支持 `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` 时，可在上述两位上追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`，读取[方向与环境混合声场](formats/mpegh-main.md#方向与环境混合声场)。`channels` 始终为输出分量数。例如二阶声场即使只用两个传输槽，也应按九路分配输出。常规 SDK 关闭方向表，原有固定环境模式仍可用。
 
@@ -1361,6 +1364,12 @@ C 视图构造失败时，可用相同或更短的长度重试取帧。实验性
 7. 逐帧调用 `renderer_process`。首帧可从该代的任意已解码帧开始，后续样本须连续。`frame_signal` 保留完整原始块。OAR 在滤波前将 codec 有效区外的输入置零，返回完整输出块与原 `codec_valid`。两个端点均未知时取整块；存在 codec trim 时两个端点均已知。`OOA_BUFFER_TOO_SMALL` 返回所需帧数，可使用同一输入重试。
 8. `renderer_drain_audio` 首次交付完整的待排滤波输出，起点为最后原始块的结束样本；之后返回 `OOA_END`。无尾部或尚未交付输入时直接结束。若末帧从样本 S 开始、有效结束偏移为 E，则相应响应的结束位置为 S + E + tail_samples；其中一部分可能落在最后的 process 块中。宿主按该时间窗截取最后一块和 drain 输出。旧 `renderer_drain` 遇到实际待排尾部时回报 `OOA_NEED_OUTPUT`，此时仍可用 `renderer_drain_audio` 取出全部样本。
 9. `renderer_reset(renderer, epoch)` 以相同 epoch 清空滤波历史，供同一代帧重放。`iamf_reader_reset(reader, &config)` 开始新一代，可换 presentation、epoch 和媒体起点。准确 seek 由宿主选择编解码器预滚动位置，重新输入描述符与该位置起的时间单元，并用新一代的首帧创建 OAR。销毁读取器或 renderer 后，持有的帧与其借用视图继续有效，直至 `frame_release`。
+
+### OAR 外部双耳滤波器
+
+ABI 1.131 起，用 `OOA_OAR_EXTERNAL_FILTERS` 单独查询 `OOA_CAP_OAR_RENDER`。创建时将该位写入 `ooa_oar_config.required_flags`，目标为 `OOA_BINAURAL`，`binaural_filters` 留空。`binaural_left_acn` 与 `binaural_right_acn` 各指向 16 条按 ACN 顺序连续排列的 48 kHz 单精度响应，归一化为 SN3D。每条长度相同，为 16 至 2048 个抽头。`binaural_values_per_ear` 填写单耳总值数，即 16 倍响应长度。
+
+`oar_create` 在创建时复制响应。重置会清空历史并保留该副本。对象与声道床按三阶卷积，一至三阶场景取相应的 ACN 前缀。直达信号沿用自身路由，四阶场景返回 `OOA_UNSUPPORTED`。尾部样本数以 `oar_info` 为准。见[双耳数据](formats/iamf-oar.md#双耳数据)。
 
 ### OAR 扬声器布局扩展（ABI 1.119）
 

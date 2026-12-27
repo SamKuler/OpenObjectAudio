@@ -295,6 +295,7 @@ def play_segments(library, init, segments, write_pcm):
 | `trim_layout="5.1.4", bind_anchors=True, trim_screen=screen` | 1.129 | `ac4_oamd_screen_trim` | `screen` 为 `ooa.ac4_scene.Ac4Screen`。[按播放屏幕计算衰减](formats/ac4-oamd.md#按播放屏幕计算-trim)。渲染默认沿用该屏幕，显式传入时两者须一致 |
 | `trim_layout="5.1.4", bind_zones=True` | 1.127 | `ac4_oamd_snap_trim` | 用 `library.can_decode_ac4_oamd_snap_trim()` 查询。在所选布局中，吸附点使用[目标扬声器位置计算 trim](formats/ac4-oamd.md#按吸附目标计算-trim) |
 | `library.can_decode_ac4_oamd_balance()` | 1.130 | `ac4_oamd_balance` | 绑定动态点时按 [OOA room v1](formats/ac4-oamd.md#分层前后平衡) 处理分层前后平衡 |
+| `library.feature_support("ac4_ajoc_substreams")` | 1.131 | `ac4_ajoc_substreams` | [同组多条 A-JOC 子流](formats/ac4-ajoc.md#多条-a-joc-子流)，另查所用 Full 或自适应 Core 模式 |
 | `library.can_decode_ac4_oamd_trim()` | 1.124 | `ac4_oamd_trim` | 绑定时对动态对象应用[九个配置共用的环绕与高度衰减](formats/ac4-oamd.md#布局无关的自定义-trim) |
 | `library.can_decode_ac4_oamd_warp()` | 1.123 | `ac4_oamd_warp` | 关闭 trim 的动态对象[前后坐标变换](formats/ac4-oamd.md#前后坐标变换)。绑定选项保持不变 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
@@ -544,8 +545,9 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 | `objects=True, spread=True` | `mpegh_fd_spread`，ABI 1.74 | [对象扩散](formats/mpegh-main.md#对象扩散)，包括均匀和三轴端点 |
 | `mae=True` 配合 `bed=True` 或 `objects=True` | `mpegh_fd_mae`，ABI 1.77 | [场景交互](#mpeg-h-场景交互)，支持附带扩散的对象 |
 | `hoa=True` | `mpegh_fd_hoa`，ABI 1.76 | [固定环境声场](formats/mpegh-main.md#固定环境声场)。支持 `mpegh_fd_hoa_higher` 的库自动启用二阶和三阶。提供 `mpegh_fd_hoa_variable` 时支持[额外环境分量重分配](formats/mpegh-main.md#可变环境分配)。提供 `mpegh_fd_hoa_directions` 时还接收方向型传输槽。`mpegh_fd_hoa_vectors` 允许[直传标量向量](formats/mpegh-main.md#标量量化向量)及无固定槽输入。`mpegh_fd_hoa_huffman` 另允许 [Huffman 标量向量](formats/mpegh-main.md#huffman-标量向量)，`mpegh_fd_hoa_codebook` 支持[码本量化向量](formats/mpegh-main.md#码本量化向量)。两项均需本地码表 |
+| `bed=True, hoa=True` | `can_decode_mpegh_bed_hoa()`，ABI 1.131 | [声床与 HOA 联合输出](formats/mpegh-main.md#声床与-hoa-联合输出)。声床在前，重构的 ACN/N3D 分量在后 |
 
-两种输入模式都可选择 `bed=True`、`objects=True` 或 `hoa=True`，三项互斥。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
+两种输入模式都可选择 `bed=True`、`objects=True`、`hoa=True` 或 `bed=True, hoa=True`。支持 `mpegh_fd_element_lengths` 的读取器自动识别[声道元素位数](formats/mpegh-main.md#声道元素位数)。码流可通过布局索引（类型 0）指定 CICP 1–7、9–12、14 或 16–19，也可逐路给出 CICP 扬声器索引（类型 1）或采用[灵活声床](formats/mpegh-main.md#灵活声床)（类型 2）。类型 2 按精确角度展开镜像对，要求匹配具名扬声器。显式列表中每个索引须对应一个受支持且互异的扬声器角色。声道数受 LC 级别限制。创建时若缺少所需能力，读取器抛出 `ooa.CapabilityError`，`feature` 给出缺少的能力名。默认模式遇到超出单个立体声对的配置时抛出 `ooa.Error`（`unsupported`）。
 
 ABI 1.121 的 `library.can_decode_mpegh_spread_priority()` 对应 `capability_report()["mpegh_fd_spread_priority"]`。使用 `objects=True, spread=True` 读取带动态优先级的三轴绝对更新。所有对象保留各自的轨迹、扩散与增益。
 
@@ -1782,7 +1784,9 @@ with ooa.iamf.OarRenderer(library, frames[0], "5.1") as renderer:
 
 **所有权**：`IamfFrame`（`ooa.scene.NativeFrame`）持有一个原生帧引用，直到 `release()`、离开 `with` 或被回收；OAR 渲染器只接受这种原生帧。`copy()`／`scene()` 返回 Python 自有的 `SceneFrame`（渲染前 PCM 与通用场景绑定），`native()` 返回 Python 自有的 `IamfNative`：所选 presentation、通用绑定结果、各元素（IAMF ID、类型、sub-mix、信号范围、扬声器布局、耳机渲染方式、增益偏移）、每个元素的 mix gain 与位置参数、每个 sub-mix 的输出增益，参数含 ID、时钟、类型、是否取默认值及子块（epoch 样本区间、参数时钟刻度、动画类型与各分量的起点、终点、控制点）。这些副本在帧释放、读取器关闭或渲染器销毁后仍然有效；释放后的原生帧再用会抛出 `ClosedError`。读取器关闭后，已交付的帧保有各自的引用。
 
-`OarRenderer(library, frame, target, position_unit_samples=0, binaural_filters=None)` 从首帧取采样率、块长与 presentation，`channels` 给出输出顺序（名称与扬声器身份，双耳为 `left_ear`／`right_ear`，`binaural_filters` 可为双耳目标指定一套滤波器，代替各元素自己的配置；`add_head_pose` 与场景渲染器相同），另有 `delay_samples`、`tail_samples` 与 `position_update_samples`。`process(frame)` 返回 Python 自有的 `RenderedBlock`（起始样本、帧内 `codec_valid` 与每声道一个 `array('f')`），`drain()` 交付一次待排尾部后返回 `None`，`reset(epoch)` 以同一 epoch 清空滤波历史供同一代帧重放。OAR 不接受的块（例如增益子块未覆盖整帧）抛出 `ooa.Error`，渲染器状态不变。
+`OarRenderer(library, frame, target, position_unit_samples=0, binaural_filters=None, external_filters=None)` 从首帧取采样率、块长与 presentation，`channels` 给出输出顺序（名称与扬声器身份，双耳为 `left_ear`／`right_ear`，`binaural_filters` 可为双耳目标指定一套滤波器，代替各元素自己的配置；`add_head_pose` 与场景渲染器相同），另有 `delay_samples`、`tail_samples` 与 `position_update_samples`。`process(frame)` 返回 Python 自有的 `RenderedBlock`（起始样本、帧内 `codec_valid` 与每声道一个 `array('f')`），`drain()` 交付一次待排尾部后返回 `None`，`reset(epoch)` 以同一 epoch 清空滤波历史供同一代帧重放。OAR 不接受的块（例如增益子块未覆盖整帧）抛出 `ooa.Error`，渲染器状态不变。
+
+用 `library.can_render_oar_external_filters()` 检查[外部双耳滤波器](HOST_API.md#oar-外部双耳滤波器)支持。`OarRenderer(library, frame, "binaural", external_filters=(left, right))` 在创建时复制两条等长序列。每耳按 ACN 顺序平铺 16 条 48 kHz、SN3D 响应，每条 16 至 2048 个抽头。外部响应和 `binaural_filters` 命名预设二选一。
 
 `ooa.iamf.catalogue(library, data, at_end=True)`（ABI 1.5）在解码前列出描述符：两个 profile、描述符字节数、编码配置（`codec_id`、本库能否解码、LPCM 采样率与位深）、音频元素与各 mix presentation（标签、sub-mix 的元素与布局，以及该 presentation 的读取器能否配置：`supported` 与不能时的 `support` 诊断）。字节停在描述符内部且 `at_end` 为假时返回 `None`。
 
