@@ -2473,11 +2473,11 @@ void report_external(std::ostream& summary, const ExternalMix& external) {
     const auto& pcm = external.stream();
     const auto& decoder = external.decoder();
     summary << R"(,"external":{"presentation":)" << *decoder.selection().presentation
-            << R"(,"asset_mask":)" << decoder.asset_mask() << R"(,"access_units":)" << pcm.units
+            << R"(,"asset_mask":)" << pcm.mix_assets << R"(,"access_units":)" << pcm.units
             << R"(,"sample_rate":)" << pcm.rate << R"(,"frames":)" << pcm.frames
             << R"(,"converted":)" << (external.lookahead() ? "true" : "false");
-    if (decoder.resampling())
-        summary << R"(,"exss_resampled":true,"exss_mix_lookahead_samples":)" << decoder.lookahead_samples();
+    if (pcm.mix_lookahead)
+        summary << R"(,"exss_resampled":true,"exss_mix_lookahead_samples":)" << pcm.mix_lookahead;
     if (external.lookahead()) summary << R"(,"lookahead_samples":)" << external.lookahead();
     summary << R"(,"mixed_frames":)" << external.mixed_frames()
             << R"(,"trailing_frames":)" << external.trailing_frames()
@@ -2559,15 +2559,15 @@ void decode(Input& input, std::FILE* output, Decoder decoder, std::optional<std:
                     << R"(,"asset_index":)" << *selection.asset_id;
     }
     if constexpr (requires { decoder.drc_report(); }) {
-        summary << R"(,"asset_mask":)" << decoder.asset_mask()
+        summary << R"(,"asset_mask":)" << pcm.mix_assets
                 << R"(,"exss_drc":{"requested_percent":)" << decoder.drc_report().requested_percent
                 << R"(,"asset_mask":)" << drc_assets << R"(,"rev2_mask":)" << drc_rev2
                 << R"(,"custom_mask":)" << drc_custom << '}'
                 << R"(,"exss_xll":{"asset_mask":)" << xll_assets
                 << R"(,"core_mask":)" << core_mask << R"(,"muted_mask":)" << muted_mask
                 << R"(,"fade_in_mask":)" << fade_in_mask << '}';
-        if (decoder.resampling())
-            summary << R"(,"exss_resampled":true,"exss_mix_lookahead_samples":)" << decoder.lookahead_samples();
+        if (pcm.mix_lookahead)
+            summary << R"(,"exss_resampled":true,"exss_mix_lookahead_samples":)" << pcm.mix_lookahead;
     }
 #ifdef OOA_HAVE_DTS_CORE
     if (external) {

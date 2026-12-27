@@ -14,7 +14,7 @@ from dts_express_container import mkv_entry, movie
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track
-from fixtures.dts_embedded import alignment_parts, asset, bits, multiplex, omit_static
+from fixtures.dts_embedded import alignment_parts, asset, bits, multiplex, omit_static, split
 from fixtures.dts_mix import Direct, Matrix, mix_au
 
 
@@ -436,6 +436,91 @@ class Substreams(unittest.TestCase):
                 ('partial asset', extra[:-1])):
             with self.subTest(name=name):
                 self.decode([base + suffix], reject=True)
+
+    def test_host_mix_segment_boundaries(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        library = ooa.Library(args.library)
+        # The lower pair of Core assets stays active. The 96-kHz asset
+        # joins for two independent runs, each one complete Core group.
+        primary = alignment_parts(self.cores, 2, kind=19, mix=True)
+        high = (self.root / 'xll-96.dts').read_bytes()
+        width = len(high) // 3
+        masks = (3, 0x103, 3, 0x103)
+        units = []
+        for i, (a, b) in enumerate(zip(primary, self.cores[1:] + self.cores[:1])):
+            lower = mix_au((a, b), (None, Direct(61)), masks=(3,), order=(i % 2, 1 - i % 2))
+            start = i % 3 * width
+            extra = asset(b'', kind=17, static=False, extra=split(high[start:start + width])[1])
+            matrix = Matrix(61, ((0, 61), (61, 0)), mode=1, limit=7)
+            upper = substream((extra,), (matrix,), (3, masks[i // 2] >> 8), rates=(96000,), rev2=((103, 139),))
+            units.append(lower + upper)
+        report, expected = self.decode(units)
+        self.assertEqual((report['asset_mask'], report['exss_mix_lookahead_samples']), (0x103, 40))
+        opts = dict(presentation='native_exss_mix_v1', exss_presentation=0, exss_mix_resample=True)
+        for skip in (0, 3):
+            with self.subTest(preroll=skip):
+                # Clone with the second group held for lookahead, partway
+                # through the next directory. The original owns no bytes
+                # after close, including the group with one skipped AU.
+                prefix = bytearray(b''.join(units[skip:4]) + units[4][:23])
+                offset = 37 + sum(map(len, units[:skip]))
+                pcm = bytearray()
+                with library.dts_reader(**opts, start_sample=512 * skip, source_byte_offset=offset) as reader:
+                    for packet in units[:skip]:
+                        reader.preroll(packet)
+                    if not skip:
+                        first_bytes = len(units[0]) + len(units[1])
+                        used, frame = reader.push(prefix)
+                        with frame:
+                            self.assertEqual(frame.dts_info().exss_asset_mask, 3)
+                            pcm.extend(b''.join(pack('<ff', *v) for v in zip(*frame.copy().planes)))
+                        self.assertGreaterEqual(used, first_bytes)
+                        prefix = prefix[used:]
+                    self.assertEqual(reader.push(prefix), (len(prefix), None))
+                    prefix[:] = bytes(len(prefix))
+                    clone = reader.clone(71)
+                with clone:
+                    stream = units[4][23:] + b''.join(units[5:])
+                    chunks = (stream[i:i + 71] for i in range(0, len(stream), 71))
+                    for group, frame in enumerate(clone.decode(chunks), 1):
+                        start = max(skip, 2 * group)
+                        end = 2 * (group + 1)
+                        mask = masks[group]
+                        with frame:
+                            info, meta, scene = frame.info(), frame.dts_info(), frame.copy()
+                            self.assertEqual((info.epoch, info.start_sample, info.access_unit,
+                                              info.source_byte_offset, meta.access_unit_bytes, meta.exss_core_aus),
+                                             (71, 512 * start, start - skip, 37 + sum(map(len, units[:start])),
+                                              sum(map(len, units[start:end])), end - start))
+                            self.assertEqual((meta.exss_asset_mask, meta.exss_xll.asset_mask,
+                                              meta.exss_drc.rev2_mask, meta.exss_mix_lookahead_samples),
+                                             (mask, mask & 256, mask & 256, 40 if mask & 256 else 0))
+                            pcm.extend(b''.join(pack('<ff', *v) for v in zip(*scene.planes)))
+                self.assertEqual(pcm, expected[512 * skip * 8:])
+
+    def test_host_mix_primary_switch(self):
+        if not args.library:
+            self.skipTest('requires Python host')
+        library = ooa.Library(args.library)
+        # The primary stream switches while a fresh Core joins. Its
+        # silence and fade belong to ID 0 only. The mixed bed is audible.
+        data = split((self.root / 'xll-stereo.dts').read_bytes())[1]
+        units = []
+        for i, core in enumerate(self.cores[:3]):
+            main = asset(b'', kind=17, static=False, extra=data, stream_id=int(i > 0))
+            parts = (main, core, self.cores[i + 1]) if i else (main, core)
+            units.append(mix_au(parts, (None, Direct(61), Matrix(61, ((61, 0), (0, 61)))),
+                                masks=(7 if i else 3,)))
+        with library.dts_reader(presentation='native_exss_mix_v1', exss_presentation=0) as reader:
+            changes = []
+            for frame in reader.decode(units):
+                with frame:
+                    meta = frame.dts_info()
+                    self.assertFalse(meta.xll_muted or meta.xll_fade_in)
+                    self.assertTrue(all(any(plane) for plane in frame.copy().planes))
+                    changes.append((meta.exss_asset_mask, meta.exss_xll.muted_mask, meta.exss_xll.fade_in_mask))
+            self.assertEqual(changes, [(3, 0, 0), (7, 1, 0), (7, 0, 1)])
 
     def test_host_byte_stream(self):
         if not args.library:

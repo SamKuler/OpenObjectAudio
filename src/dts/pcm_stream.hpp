@@ -39,6 +39,10 @@ class PcmStream {
             throw FileError(input_.offset, "PCM format changed", Kind::unsupported);
         }
         frames += block.frames;
+        if constexpr (requires { decoder_.drc_report(); }) {
+            mix_assets |= decoder_.asset_mask();
+            mix_lookahead = std::max(mix_lookahead, decoder_.lookahead_samples());
+        }
         if constexpr (requires { decoder_.exss_core_aus(); }) units += std::max(1u, decoder_.exss_core_aus());
         else ++units;
     }
@@ -65,7 +69,7 @@ class PcmStream {
 
 public:
     std::uint64_t units{}, frames{};
-    unsigned rate{};
+    unsigned rate{}, mix_assets{}, mix_lookahead{};
     std::vector<SpeakerRole> roles;
 
     PcmStream(CodedInput& input, Decoder& decoder, std::uint64_t preroll = 0)

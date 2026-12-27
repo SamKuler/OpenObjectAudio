@@ -33,14 +33,16 @@ def scales(control, outputs):
     return '1' + ''.join(bits((6, value)) for value in control.scale)
 
 
-def descriptor(index, channels, navigation, control, outputs, mapped, rate, drc, rev2, version, pcm_bits=24):
+def descriptor(index, channels, navigation, control, outputs, mapped, rate, drc, rev2, version, pcm_bits=24,
+               speaker_mask=True):
     # No embedded downmix.
     code, _ = RATE_FIELDS[rate]
     body = bits((3, index), (3, 0), (5, pcm_bits - 1), (4, code), (8, channels - 1), (1, mapped))
     if mapped:
         groups = {1: 1, 2: 2, 6: 15, 8: 0x84b}[channels]
         body += '0' * ((channels > 2) + (channels > 6))
-        body += bits((1, 1), (2, 2), (12, groups), (3, 0))
+        body += bits((1, 1), (2, 2), (12, groups)) if speaker_mask else '0'
+        body += '000'  # No speaker remapping.
     else:
         body += '000'  # Table 7-11, audio asset for mixing/replacement.
     # Table 7-6: optional full-mix DRC code followed by no dialnorm.
@@ -68,7 +70,8 @@ def descriptor(index, channels, navigation, control, outputs, mapped, rate, drc,
 
 
 def mix_au(cores, controls, *, channels=None, order=None, masks=(3, 1, 2), layouts=(2,), unmapped=(),
-           ticks=512, clock=48000, rates=None, links=None, drc=None, rev2=None, versions=None, pcm_bits=None):
+           ticks=512, clock=48000, rates=None, links=None, drc=None, rev2=None, versions=None, pcm_bits=None,
+           implicit_masks=()):
     """Mix assets on one reference clock. IDs follow input order, independently of wire order."""
     if channels is None:
         channels = [2] * len(cores)
@@ -97,7 +100,7 @@ def mix_au(cores, controls, *, channels=None, order=None, masks=(3, 1, 2), layou
     text += ''.join(bits((12, layout)) for layout in layouts)
     text += ''.join(bits((16, len(parts[i][1]) - 1)) for i in order)
     text += ''.join(descriptor(i, channels[i], parts[i][0][2:], controls[i], outputs, i not in unmapped,
-                               rates[i], drc[i], rev2[i], versions[i], pcm_bits[i])
+                               rates[i], drc[i], rev2[i], versions[i], pcm_bits[i], i not in implicit_masks)
                     for i in order)
     if links is None:
         links = (None,) * len(masks)

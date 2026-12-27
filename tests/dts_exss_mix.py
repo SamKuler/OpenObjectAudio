@@ -16,6 +16,7 @@ from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track, pcm_track
+from dts_standalone_xll_cli import standalone
 from fixtures.dts_embedded import (RATE_FIELDS, alignment_parts, asset, bits, core_parts, joined_core, low_rate_core,
                                    multiplex, omit_static, split)
 from fixtures.dts_mix import (Direct, Matrix, core_aux, core_range, delayed_mix, drc_mix,
@@ -1372,6 +1373,147 @@ class MixedAudio(unittest.TestCase):
                     for i, (u, v) in enumerate(zip(frames(a, 6), frames(b)))]
         self.check_drc(self.compare([long_au] * 3, expected, ticks=4096), 2, rev2=2)
 
+    def test_segment_core_join_and_stage_order(self):
+        # ID 2 first appears in AU 1. Its predictor, gain and send history
+        # must follow it from the second to the first supplementary stage.
+        a, b, c = self.cores
+        controls = (None, Direct(61), Matrix(61, IDENTITY[::-1], mode=1, limit=7))
+        units = [mix_au((a, b), controls[:2], masks=(3,)),
+                 mix_au((b, c, a), controls, masks=(7,), order=(2, 0, 1), rev2=(None, None, (103, 139))),
+                 mix_au((c, a, b), (None, None, Matrix(0, IDENTITY, mode=1, limit=7)), masks=(5,),
+                        order=(1, 2, 0), rev2=(None, None, (139, 103)))]
+        main, first, added = self.source(self.cores), self.source((b, c)), self.source((a, b))
+        expected = []
+        for i, stereo in enumerate(main):
+            t = max(0, i - 1024) / 512
+            prior = first[i] if i < 1024 else (0., 0.)
+            new = added[i - 512] if i >= 512 else (0., 0.)
+            level = drc_gain((-6, 3, 3, -6)[(i - 512) // 256], 50) if i >= 512 else 0
+            expected.append(tuple((x + y) * (1 - t) + level * (u * t + v * (1 - t))
+                                  for x, y, u, v in zip(stereo, prior, new, reversed(new))))
+        report = self.compare(units, expected, mask=7, percent=50, relative=1e-6)
+        self.check_drc(report, 4, rev2=4, percent=50)
+        self.compare(units, expected[1024:], preroll=2, mask=5, percent=50, relative=1e-6)
+
+    def test_segment_xll_matrix_and_prefetch(self):
+        # ID 2 has already received the start of its next XLL frame when
+        # the directory inserts a new matrix input ahead of it.
+        stereo = (self.root / 'xll-stereo.dts').read_bytes()
+        delayed = xll_parts((stereo,) * 3, kind=17)
+        extra = asset(b'', kind=17, static=False, extra=(self.root / 'matrix-48000.xll').read_bytes())
+        route = Matrix(61, ((0, 61), (61, 0), (61, 0)))
+        units = [mix_au((core, extra, part), (None, route, Direct(61) if not i else None),
+                        channels=(2, 3, 2), unmapped=(1,), masks=(mask,), order=(2, 1, 0))
+                 for i, (core, part, mask) in enumerate(zip(self.cores, delayed, (5, 7, 5)))]
+        wave = frames(self.decode([stereo], mode='xll')[1])
+        signals = self.matrix_samples(512)
+        expected = []
+        for i, (x, y) in enumerate(self.source(self.cores)):
+            u, v = wave[i % 512] if i >= 512 else (0., 0.)
+            a, b, c = signals[i % 512] if 512 <= i < 1024 else (0., 0., 0.)
+            expected.append((x + b + c + u, y + a + v))
+        self.check_xll(self.compare(units, expected, mask=7, relative=1e-6), 6, muted=4)
+
+    def test_segment_resampled_xll(self):
+        # The same XLL returns with a different matrix. Each active run
+        # has its own FIR endpoints and initial gain. The two Core assets
+        # retain their synthesis history throughout, even across reordering.
+        high = self.high_units() * 2
+        parts = xll_parts(high, kind=17, buffered=False)
+        masks = (5, 7, 7, 5, 7, 5)
+        units = []
+        for i, (a, b, c) in enumerate(zip(self.cores * 2, parts, self.alt * 2)):
+            route = Matrix(61, IDENTITY[::-1] if i == 4 else IDENTITY, mode=1, limit=7)
+            controls = (None, route, Matrix(61, IDENTITY, mode=1))
+            units.append(mix_au((a, b, c), controls, rates=(48000, 96000, 48000), masks=(masks[i],),
+                                order=(2, 0, 1) if i % 2 else (0, 1, 2), rev2=(None, (103, 139), None)))
+        inputs = frames(self.decode(high, mode='xll')[1])
+        send = [(0., 0.)] * 3072
+        send[512:1536] = resample(inputs[1024:3072], 96000, 48000)
+        send[2048:2560] = [(r, l) for l, r in resample(inputs[4096:5120], 96000, 48000)]
+        expected = [tuple(x + y + z * drc_gain(-6 if i % 512 < 256 else 3) for x, y, z in zip(a, b, c))
+                    for i, (a, b, c) in enumerate(zip(self.source(self.cores * 2), self.source(self.alt * 2), send))]
+        report = self.compare(units, expected, mask=7, lookahead=40, relative=1e-6)
+        self.check_xll(report, 2)
+        self.check_drc(report, 2, rev2=2)
+        self.compare(units, expected[2560:], mask=5, preroll=5, relative=1e-6)
+        if args.cli:
+            src = self.root / 'segments.dts'
+            src.write_bytes(b''.join(units))
+            opts = ('--dts-native-mix', '--presentation', '0')
+            _, reference = self.decode(units, '--presentation', '0')
+            self.check_xll_ranges(src, opts, reference, 1536)
+
+    def test_segment_implicit_xll_layout(self):
+        # Both beds have eight inputs and omit their ExSS speaker mask.
+        # The same matrix is valid for each separately. Only the XLL
+        # channel sets distinguish a rear pair from a front height pair.
+        beds = [xll_parts(standalone(self.root / name, 8).samples[:1], kind=17, buffered=False)[0]
+                for name in ('xll-switch.dts', 'xll-top-front.dts')]
+        controls = (None, Direct(61), Matrix(0, IDENTITY * 4))
+
+        def unit(i, bed):
+            return mix_au((self.cores[i], self.alt[i], bed), controls, channels=(2, 2, 8),
+                          implicit_masks=(2,), masks=(3 if i == 1 else 7,))
+
+        routed = [(sum(row[::2]), sum(row[1::2])) for row in self.matrix_samples(512, channels=range(8))]
+        middle = [(x + u, y + v) for (x, y), (u, v)
+                  in zip(self.source(self.cores)[512:1024], self.source(self.alt)[512:1024])]
+        for first, other in permutations(beds):
+            start = [unit(0, first), unit(1, first)]
+            self.compare(start + [unit(2, first)], routed + middle + routed, mask=7, relative=0)
+            for skip in (0, 2):
+                self.decode(start + [unit(2, other)], '--presentation', '0', '--preroll', str(skip), reject=True)
+
+    def test_segment_xll_exit_after_preroll(self):
+        # ID 2 is still acquiring XLL at the end of the first segment.
+        # At 96 kHz its interval is held by the filter when ID 2 leaves.
+        stereo = (self.root / 'xll-stereo.dts').read_bytes()
+        reference = [(x + u, y + v) for (x, y), (u, v) in zip(self.source(self.cores), self.source(self.alt))]
+        for rate, source in ((48000, [stereo] * 3), (96000, self.high_units())):
+            with self.subTest(rate=rate):
+                parts = xll_parts(source, kind=17)
+                units = [mix_au(inputs, (None, Direct(61), Matrix(61, IDENTITY)),
+                                rates=(48000, 48000, rate), masks=(mask,))
+                         for inputs, mask in zip(zip(self.cores, self.alt, parts), (7, 3, 3))]
+                self.decode(units, '--presentation', '0', reject=True)
+                self.check_xll(self.compare(units, reference[512:], preroll=1, relative=0), 0)
+
+    def test_segment_requires_independent_entry(self):
+        a, b, c = self.cores
+        primary = mix_au((a, b), (None, Direct(61)), masks=(3,))
+
+        def packet(part, mask=5, control=Direct(61), rate=48000):
+            return mix_au((a, b, part), (None, Direct(61, secondary=False), control), masks=(mask,),
+                          rates=(48000, 48000, rate))
+
+        payload = split((self.root / 'xll-stereo.dts').read_bytes())[1]
+
+        def xll(data=payload, **opts):
+            return asset(b'', kind=17, static=False, extra=data, **opts)
+
+        pred = bytearray(c)
+        pred[10] |= 1  # HFLAG allows the previous Core's ADPCM state.
+        high = xll(split(self.high_units()[0])[1])
+        residual = xll(split((self.root / 'xll-residual.dts').read_bytes())[1])
+        for case, first, join in (
+                ('previously inactive Core', packet(c, 3), packet(c)),
+                ('predictor', primary, packet(pred)),
+                ('missing controls', primary, packet(xll(), control=None)),
+                ('incomplete sync', primary, packet(xll(payload[:4]))),
+                ('acquisition delay', primary, packet(xll(delay=1))),
+                ('Core residual', primary, packet(residual)),
+                ('dormant clock change', packet(xll(), 3), packet(high, rate=96000)),
+                ('stream switch', packet(xll(), 3), packet(xll(stream_id=4)))):
+            with self.subTest(case=case):
+                self.decode((first, join), '--presentation', '0', reject=True)
+        # Changing the set before all Core fragments arrive would leave
+        # some members with a partial prediction window.
+        split_main = core_parts(joined_core((a, b)), 2, mix=True)
+        broken = [mix_au((part, b, xll()), (None, Direct(61), Matrix(61, IDENTITY)), masks=(mask,))
+                  for part, mask in zip(split_main, (3, 7))]
+        self.decode(broken, '--presentation', '0', reject=True)
+
     def test_selection_and_damage(self):
         a, b, c = self.cores
         bad = bytearray(a)
@@ -1394,7 +1536,7 @@ class MixedAudio(unittest.TestCase):
             self.decode([secondaries], '--presentation', '0', reject=True)
         for bad_case, sample in [
                 ('damaged supplementary', mix_au((a, bad), (None, Direct(61)))),
-                ('changed mask', mix_au((a, b, c), (None, None, Direct(61)), masks=(5,))),
+                ('changed primary', mix_au((a, b, c), (None, None, Direct(61)), masks=(6,))),
                 ('external', mix_au((a, b), (None, Matrix(61, matrix.rows, external=True)))),
                 ('gain', mix_au((a, b), (None, Direct(62)))),
                 ('matrix', mix_au((a, b), (None, Matrix(61, ((61, 0), (0, 63)))))),

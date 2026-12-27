@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -244,13 +245,55 @@ void combine(DtsPcmResult& main, const DtsPcmResult& extra, const Gains& previou
 struct Voice {
     Source kind;
     Decoder decoder;
-    std::vector<SpeakerRole> roles;
     Gains gains;
     unsigned rate{}, channels{};
     // A switch can change the number of matrix inputs while earlier
     // intervals still await delivery. Drain each width in decode order.
     std::queue<MixResampler> resamplers;
     explicit Voice(Source k) : kind(k), decoder(make_decoder(k)) {}
+
+    bool missing_xll() const noexcept {
+        return std::visit([](const auto& input) {
+            if constexpr (requires { input.missing_xll(); }) return input.missing_xll();
+            else return false;
+        }, decoder);
+    }
+};
+
+// Only directory fields are available for inactive assets. A complete,
+// independent XLL frame can start a new mix interval unless a stream-ID
+// transition in the gap leaves the mute/fade state unresolved (§7.5.3.4).
+struct AssetHistory {
+    struct XllIdentity {
+        unsigned stream, rate, channels, groups;
+        bool mapped;
+        explicit XllIdentity(const DtsHdAsset& asset)
+            : stream(asset.xll_stream_id), rate(asset.sample_rate), channels(asset.channels),
+              groups(asset.channel_mask), mapped(asset.one_to_one) {}
+        bool operator==(const XllIdentity&) const = default;
+    };
+    bool declared{};
+    std::optional<XllIdentity> xll;
+    // The XLL sets can supply speaker positions omitted from the ExSS
+    // descriptor. Their decoded order survives retirement of the voice.
+    std::vector<SpeakerRole> roles;
+
+    void observe(const DtsHdAsset& asset, bool active) {
+        if (asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::xll) &&
+            (active || !declared || xll == XllIdentity(asset)))
+            xll.emplace(asset);
+        else xll.reset();
+        declared = true;
+    }
+
+    bool can_start(const DtsAccessUnitResult& part) const {
+        const auto& asset = part.asset();
+        if (independent_xll_start(asset)) return !declared || xll == XllIdentity(asset);
+        // Only a newly introduced, whole embedded Core starts with empty
+        // synthesis history. HFLAG (Table 5-1) must allow fresh prediction.
+        return !declared && asset.component_mask == static_cast<unsigned>(DtsHdComponentKind::core) &&
+               part.core.in_exss && !(part.core.bytes[10] & 1);
+    }
 };
 
 // The sample operations of one supplementary stage. Controls, DRC and
@@ -276,12 +319,14 @@ struct Pending {
 
 struct ExssMixDecoder::Group {
     std::vector<Pending> intervals;
-    unsigned aus{}, bytes{}, samples{};
+    unsigned aus{}, bytes{}, samples{}, mask{}, lookahead{};
 };
 
 struct ExssMixDecoder::State {
-    unsigned mask{}, rate{}, lookahead{};
-    std::vector<Voice> voices;
+    unsigned mask{}, rate{}, clock{}, duration{};
+    unsigned delivered_mask{}, delivered_lookahead{};
+    std::map<unsigned, Voice> voices;
+    std::array<AssetHistory, 32> history{}; // Four substreams of eight logical IDs.
     std::optional<Channels> outputs;
     bool failed{};
     Group held;
@@ -293,38 +338,55 @@ struct ExssMixDecoder::State {
         if (selected >= hd.presentation_count) throw "unsupported_dts_exss_presentation"sv;
         const auto active = hd.presentations[selected].asset_masks[0];
         if (std::popcount(active) < 2 || !hd.mix_count) throw "unsupported_dts_mix_directory"sv;
-        if (mask && active != mask) throw "unsupported_dts_mix_asset_change"sv;
-        if (!mask) {
-            mask = active;
-            voices.reserve(std::popcount(active));
+        // The mask is static within an encoded stream (§7.5.2). OOA
+        // joins fully declared segments at a common Core group boundary.
+        if (mask && active != mask) {
+            if (group.pending() || hd.inherited_static || std::countr_zero(active) != std::countr_zero(mask))
+                throw "unsupported_dts_mix_asset_change"sv;
+            if (clock != hd.reference_clock || duration != hd.duration_samples)
+                throw "unsupported_dts_mix_clock"sv;
+            // Preroll precedes all regular input. At this boundary any
+            // regular intervals have either been delivered or are held.
+            const bool started = delivered_mask || held.aus;
+            for (auto& [id, voice] : voices) {
+                if (active & (1u << id)) continue;
+                if (started && voice.missing_xll()) throw "truncated_dts_xll_initial_delay"sv;
+                // The old mix may still need this voice's last FIR window.
+                if (!voice.resamplers.empty()) voice.resamplers.back().end();
+            }
         }
+        mask = active;
+        clock = hd.reference_clock;
+        duration = hd.duration_samples;
     }
 
     // Every voice covers the same interval. Report the longest FIR support
     // on the primary clock, independent of descriptor order.
-    void check_clock(Voice& voice, const DtsPcmResult& pcm, const DtsPcmResult& primary, bool convert) {
+    unsigned check_clock(Voice& voice, const DtsPcmResult& pcm, const DtsPcmResult& primary, bool convert) {
         if (!voice.rate) voice.rate = pcm.sample_rate;
         if (pcm.sample_rate != voice.rate) throw "unsupported_dts_mix_clock"sv;
         if (voice.rate == rate) {
             if (pcm.frames != primary.frames) throw "unsupported_dts_mix_clock"sv;
-            return;
+            return 0;
         }
         if (!convert || std::uint64_t{pcm.frames} * rate != std::uint64_t{primary.frames} * voice.rate)
             throw "unsupported_dts_mix_clock"sv;
         auto& filters = voice.resamplers;
         if (filters.empty() || filters.back().channels() != pcm.channels) {
             if (!filters.empty()) filters.back().end();
-            const auto& filter = filters.emplace(voice.rate, rate, pcm.channels);
-            lookahead = std::max(lookahead, filter.output_lookahead());
+            filters.emplace(voice.rate, rate, pcm.channels);
         }
+        return filters.back().output_lookahead();
     }
 
     // Decode every active asset of one AU and resolve its controls. The
     // returned PCM is an error when an asset could not be decoded.
     DtsPcmResult prepare(const DtsAccessUnitResult& au, Bytes bytes, bool preroll, bool convert,
-                         unsigned percent, Pending& result) {
+                         unsigned percent, Group& batch) {
         const auto& hd = au.hd;
         const auto active = mask;
+        const bool first = !outputs;
+        auto& result = batch.intervals.emplace_back();
         auto& output = result.output;
         auto& xll = result.xll;
         result.preroll = preroll;
@@ -333,17 +395,20 @@ struct ExssMixDecoder::State {
         MixCompression drc(hd, active, percent);
         double secondary_scale = 1.0;
         const auto header = bytes.subspan(au.exss_offset, hd.header_bytes);
-        unsigned stage{}, config{}, secondary{};
-        for (auto pending = active; pending; pending &= pending - 1, ++stage) {
-            const auto id = std::countr_zero(pending);
+        unsigned config{}, secondary{};
+        for (auto pending = active; pending; pending &= pending - 1) {
+            const bool primary = pending == active;
+            const auto id = static_cast<unsigned>(std::countr_zero(pending));
             auto part = au;
             if (const auto error = ExssSelection::select_asset(part, bytes, id); !error.empty()) throw error;
             const auto& asset = part.asset();
             const auto& mix = asset.mix;
             if (mix.secondary && ++secondary > 1) throw "unsupported_dts_mix_multiple_secondary"sv;
             const auto kind = source(part);
-            if (stage == voices.size()) voices.emplace_back(kind);
-            auto& voice = voices[stage];
+            auto [entry, inserted] = voices.try_emplace(id, kind);
+            if (inserted && !first && !history[id].can_start(part))
+                throw "unsupported_dts_mix_asset_history"sv;
+            auto& voice = entry->second;
             if (voice.kind != kind) throw "unsupported_dts_mix_codec_change"sv;
             auto pcm = std::visit([&](auto& decoder) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(decoder)>, CoreDecoder>)
@@ -372,18 +437,19 @@ struct ExssMixDecoder::State {
             }
             if (waiting_layout) pcm = xll_interval(*waiting_layout, kind == Source::matrix_xll);
             if (!pcm) return pcm;
-            if (!voice.channels) voice.roles = pcm.speakers;
+            auto& roles = history[id].roles;
+            if (roles.empty()) roles = pcm.speakers;
             // §7.5.3.4. A standalone XLL stream is silent on its transition
             // interval. Only an explicit matrix can bind a new row count.
             const bool resize = voice.channels && voice.channels != pcm.channels;
             const bool new_matrix = bed && bed->switched() && kind == Source::matrix_xll && mix.matrix;
-            if (pcm.speakers != voice.roles || (resize && !new_matrix))
+            if (pcm.speakers != roles || (resize && !new_matrix))
                 throw "unsupported_dts_mix_layout_change"sv;
             voice.channels = pcm.channels;
-            if (!stage) {
+            if (primary) {
                 if (!rate) rate = pcm.sample_rate;
                 if (pcm.sample_rate != rate) throw "unsupported_dts_mix_clock"sv;
-            } else check_clock(voice, pcm, output, convert);
+            } else batch.lookahead = std::max(batch.lookahead, check_clock(voice, pcm, output, convert));
             // Asset metadata describes the decoded presentation. Only use
             // Core coefficients when the asset has no DRC of its own.
             auto codes = asset.drc;
@@ -391,18 +457,17 @@ struct ExssMixDecoder::State {
                 if (!codes.revision && !codes.count) codes = core->drc();
                 // The ES downmix scale follows the audible Core, including
                 // recovery AUs of a mixed MA asset. Its XLL bed has its own level.
-                if (!stage && pcm.profile == DtsPcmProfile::core) {
+                if (primary && pcm.profile == DtsPcmProfile::core) {
                     if (const auto index = core->es_downmix_index())
                         secondary_scale = q15(*index) * 0x1p-15;
                 }
             }
             const DrcCurve curve{codes, codes.count ? bit : 0, codes.revision == 1 ? bit : 0};
-            if (!stage) {
+            if (primary) {
                 drc.shared = curve;
                 if (mix.secondary || mix.matrix || channel::requires_matrix(kind))
                     throw "unsupported_dts_mix_primary_control"sv;
                 output = std::move(pcm);
-                const bool first = !outputs;
                 if (first) outputs.emplace(output);
                 config = configuration(hd, outputs->groups);
                 auto& prev = voice.gains.main;
@@ -425,7 +490,7 @@ struct ExssMixDecoder::State {
             const auto& current = update ? next : voice.gains;
             if (current.main.empty()) throw "unsupported_dts_mix_missing_controls"sv;
             auto& step = result.stages.emplace_back();
-            step.voice = stage;
+            step.voice = id;
             step.last = std::has_single_bit(pending);
             if (!preroll) {
                 step.level = drc.levels(mix, curve, bit, secondary_scale, drc_report);
@@ -444,7 +509,10 @@ struct ExssMixDecoder::State {
             } else step.pcm = std::move(pcm);
             if (update) voice.gains = std::move(next);
         }
+        for (const auto& asset : std::span(hd.assets).first(hd.asset_count))
+            history[asset.index].observe(asset, active & (1u << asset.index));
         output.profile = DtsPcmProfile::exss_mix;
+        output.xll_muted = output.xll_fade_in = false; // Report whole-mix flags at delivery.
         output.compatibility_fallback = xll.core_mask != 0;
         return {.profile = DtsPcmProfile::exss_mix};
     }
@@ -460,7 +528,7 @@ struct ExssMixDecoder::State {
                         ramp(pending.prior[c], pending.next[c], i, output.frames) * 0x1p-15f;
         }
         for (auto& step : pending.stages) {
-            auto& filters = voices[step.voice].resamplers;
+            auto& filters = voices.at(step.voice).resamplers;
             if (!filters.empty()) {
                 auto& filter = filters.front();
                 step.pcm.channels = filter.channels();
@@ -497,7 +565,7 @@ void ExssMixDecoder::clear_reports() noexcept {
     if (state_) state_->delivered = state_->fallbacks = 0;
 }
 
-unsigned ExssMixDecoder::asset_mask() const noexcept { return state_ ? state_->mask : 0; }
+unsigned ExssMixDecoder::asset_mask() const noexcept { return state_ ? state_->delivered_mask : 0; }
 
 unsigned ExssMixDecoder::pending_core_aus(bool include_preroll) const noexcept {
     return state_ ? state_->group.pending(include_preroll) : 0;
@@ -510,11 +578,8 @@ unsigned ExssMixDecoder::grouped_fallback_aus() const noexcept {
 
 bool ExssMixDecoder::missing_xll() const noexcept {
     if (!state_) return false;
-    return std::ranges::any_of(state_->voices, [](const Voice& voice) {
-        return std::visit([](const auto& decoder) {
-            if constexpr (requires { decoder.missing_xll(); }) return decoder.missing_xll();
-            else return false;
-        }, voice.decoder);
+    return std::ranges::any_of(state_->voices, [](const auto& entry) {
+        return entry.second.missing_xll();
     });
 }
 
@@ -530,6 +595,8 @@ DtsPcmResult ExssMixDecoder::deliver(Group& ready) {
 
     // Publish only the delivered intervals. The incoming group may have
     // a different size, DRC curve or XLL recovery state.
+    state_->delivered_mask = ready.mask;
+    state_->delivered_lookahead = ready.lookahead;
     if (ready.intervals.size() > 1) state_->delivered = ready.aus;
     all_muted_ = all_faded_ = true;
     for (const auto& interval : ready.intervals) {
@@ -545,8 +612,8 @@ DtsPcmResult ExssMixDecoder::deliver(Group& ready) {
         xll_.fade_in_mask |= xll.fade_in_mask;
         state_->fallbacks += xll.core_mask != 0;
         // Whole-frame mute and fade require every interval of every voice.
-        all_muted_ &= xll.muted_mask == state_->mask;
-        all_faded_ &= xll.fade_in_mask == state_->mask;
+        all_muted_ &= xll.muted_mask == ready.mask;
+        all_faded_ &= xll.fade_in_mask == ready.mask;
     }
     return output;
 }
@@ -562,12 +629,12 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
                 .failure = DtsDecodeFailure::framing, .error_offset = unit.byte_offset};
     state_->select(unit.hd, *selection_.presentation);
     auto& state = *state_;
-    Group next;
+    Group next{.mask = state.mask};
     auto result = state.group.replay(unit, bytes, state.mask, preroll,
         [&](auto& part, Bytes packet, bool prime, DtsPcmResult& status) {
-            auto& interval = next.intervals.emplace_back();
-            status = state.prepare(part, packet, prime, resample_, report_.requested_percent, interval);
+            status = state.prepare(part, packet, prime, resample_, report_.requested_percent, next);
             if (!status) return false;
+            const auto& interval = next.intervals.back();
             if (prime) state.preroll_frames += interval.output.frames;
             else {
                 ++next.aus;
@@ -578,10 +645,11 @@ DtsPcmResult ExssMixDecoder::decode(Bytes bytes, bool preroll) try {
         });
     if (!state.group.pending()) {
         if (!result) return result;
-        // All voices have advanced by a complete group. A resampled
-        // voice now has the future samples needed by the preceding one.
-        if (state.lookahead) std::swap(next, state.held);
+        // Once conversion begins, keep one group in flight even when
+        // returning to native rate. Each push delivers at most one group.
+        if (next.lookahead || holding()) std::swap(next, state.held);
         result = deliver(next);
+        std::erase_if(state.voices, [&](const auto& entry) { return !(state.mask & (1u << entry.first)); });
     }
     selection_.asset_id = std::countr_zero(state.mask);
     state.failed = false;
@@ -600,7 +668,7 @@ DtsPcmResult ExssMixDecoder::finish() try {
     }
     if (!holding()) return {};
     state.failed = true;
-    for (auto& voice : state.voices)
+    for (auto& [id, voice] : state.voices)
         if (!voice.resamplers.empty()) voice.resamplers.back().end();
     auto ready = std::exchange(state.held, {});
     auto pcm = deliver(ready);
@@ -620,10 +688,8 @@ unsigned ExssMixDecoder::held_samples() const noexcept { return state_ ? state_-
 
 std::uint64_t ExssMixDecoder::preroll_frames() const noexcept { return state_ ? state_->preroll_frames : 0; }
 
-bool ExssMixDecoder::resampling() const noexcept { return lookahead_samples() != 0; }
-
 unsigned ExssMixDecoder::lookahead_samples() const noexcept {
-    return state_ ? state_->lookahead : 0;
+    return state_ ? state_->delivered_lookahead : 0;
 }
 
 } // namespace ooa::dts

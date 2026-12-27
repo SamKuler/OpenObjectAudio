@@ -37,7 +37,8 @@ public:
     unsigned held_samples() const noexcept;
     // Skipped intervals on the decoded primary clock, including split groups.
     std::uint64_t preroll_frames() const noexcept;
-    bool resampling() const noexcept;
+    // Metadata follows the delivered group, even when the next group
+    // changes the active assets or returns to the primary rate.
     unsigned lookahead_samples() const noexcept; // FIR support on the primary clock.
     const ExssSelection& selection() const noexcept { return selection_; }
     unsigned asset_mask() const noexcept;
