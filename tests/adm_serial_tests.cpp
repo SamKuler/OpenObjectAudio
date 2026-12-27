@@ -2710,6 +2710,51 @@ void receiver_divided_header_conflict() {
     conflict(2, R"(type="divided")", R"(type="divided" timeReference="local")");
 }
 
+void receiver_retransmitted_chunks() {
+    // Each retransmission has fresh sequence numbers. Its XML still
+    // identifies a known chunk even if its two wire timestamps disagree.
+    std::vector<Piece> wire;
+    const auto send = [&](const std::string& doc, unsigned k, bool mixed = false) {
+        const auto stamp = media_origin + k * frame_samples;
+        wire.push_back({wire.size(), stamp, true, false, doc.substr(0, 40)});
+        wire.push_back({wire.size(), stamp + mixed, false, true, doc.substr(40)});
+    };
+    const auto good = divided(full(1), {1, 2}, 3);
+    send(frame(full(0)), 0);
+    send(good[0], 1);
+    send(good[0], 1, true);
+    send(good[1], 1);
+    send(good[0], 1, true);
+    // Even a consistent timestamp can put the replay's PCM end out of range.
+    wire.push_back({wire.size(), std::numeric_limits<std::int64_t>::max(), true, true, good[0]});
+    send(good[2], 1);
+    send(frame(full(2)), 2);
+
+    // A stale copy must leave the newer frame's damage in place.
+    const auto bad = divided(full(3), {1}, 2);
+    send(bad[0], 3, true);
+    send(good[0], 1, true);
+    send(bad[1], 3);
+    send(frame(full(4)), 4);
+    send(frame(intermediate(5)), 5);
+    Host host({.timestamp_bits = 64});
+    host.play(wire);
+    host.finish();
+
+    const auto drops = host.of(AdmSerialDeliveryKind::dropped);
+    CHECK(drops.size() == 6);
+    for (unsigned i : {0, 1, 2, 4})
+        CHECK(drops[i]->drop == AdmSerialDropReason::repeated && drops[i]->counter == 2 && drops[i]->chunk == 1);
+    CHECK(drops[3]->drop == AdmSerialDropReason::timestamp && drops[3]->counter == 4);
+    CHECK(drops[5]->drop == AdmSerialDropReason::damaged_frame && drops[5]->counter == 4);
+    const auto delivered = host.of(AdmSerialDeliveryKind::document);
+    CHECK(delivered.at(3)->pcm_count == frame_samples && delivered.at(4)->pcm_skip == 0);
+    CHECK(delivered.at(5)->pcm_skip == frame_samples && host.headers.at(5).status == AdmSerialStatus::resynchronised);
+    CHECK(host.scenes == direct({{frame(full(0)), 0}, {frame(full(1)), 1}, {frame(full(2)), 2},
+                                 {frame(full(4)), 4}, {frame(intermediate(5)), 5}}));
+    same(reference(4 * frame_samples), host.render.out, 4 * frame_samples);
+}
+
 void receiver_divided() {
     // A2.3's chunks over the wire. Losing frame 3's static chunk 3 whole
     // marks the frame: its last chunk would otherwise combine with the copy
@@ -2785,6 +2830,7 @@ void receiver_divided() {
     repeated.finish();
     const auto again = repeated.of(AdmSerialDeliveryKind::dropped);
     CHECK(again.size() == 1 && again[0]->drop == AdmSerialDropReason::repeated && again[0]->chunk == 1u);
+    CHECK(again[0]->timestamp == media_origin && again[0]->pcm_start == media_origin);
     for (const auto& h : repeated.headers)
         CHECK(h.status == AdmSerialStatus::partial || h.status == AdmSerialStatus::presented);
 
@@ -2853,6 +2899,7 @@ int main() {
         receiver_alignment();
         receiver_resume_divided_clock();
         receiver_divided_header_conflict();
+        receiver_retransmitted_chunks();
         receiver_divided();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
