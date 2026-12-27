@@ -43,6 +43,65 @@ def reference(dry, count, slots):
 
 
 class MixedObjects(unittest.TestCase):
+    def test_baseline_level_limits(self):
+        from fixtures.mpegh_downmix import extensions
+        from fixtures.mpegh_fd import bits
+        # At each decoder limit, alternate speakers and move only the
+        # first object across the second AU. Check every dry signal as
+        # well as the combined samples, so a dropped pair cannot cancel.
+        for profile, count in ((0x10, 5), (0x11, 9), (0x12, 16), (0x12, 24), (0x13, 28), (0x0e, 17)):
+            ext = extensions((7, bits(b'\x00\x12'))) if profile == 0x0e else ''
+            cfg = oam.config(sequence='S' * count, level=profile, step=N,
+                             reference=13 if count == 24 else 2, extensions=ext)
+            dry = oam.sce_reference(count)
+            with self.subTest(profile=profile, count=count), \
+                    library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg) as reader, \
+                    library.renderer('2.0', sample_rate=48000) as renderer:
+                a, b = reader.decode(oam.sce_objects(count))
+                for i, block in enumerate((a, b)):
+                    self.assertEqual((block.frames, block.object_count, block.start_sample), (N, count, i*N))
+                    self.assertEqual([u.signal_index for u in block.object_updates], list(range(count)))
+                    planes = renderer.process(block.scene()).planes
+                    for n, row in enumerate(dry[i*N:(i+1)*N]):
+                        for ch, value in enumerate(row):
+                            self.assertAlmostEqual(block.pcm[n*count+ch], value, delta=2e-8)
+                        moved = i * (n+1) * row[0] / N
+                        self.assertAlmostEqual(planes[0][n], sum(row[::2]) - moved, delta=5e-8)
+                        self.assertAlmostEqual(planes[1][n], sum(row[1::2]) + moved, delta=5e-8)
+
+    def test_baseline_restrictions(self):
+        from fixtures import mpegh_hoa
+        from fixtures.mpegh_downmix import extensions
+        from fixtures.mpegh_fd import bits
+        # Either more than 16 signals or more than 16 reference speakers
+        # triggers the object-only SCE restriction for Baseline Level 3.
+        invalid = [oam.config(level=p, sequence='S' * n)
+                   for p, n in ((0x10, 6), (0x11, 10), (0x12, 25), (0x13, 29), (0x0d, 17))]
+        invalid += [oam.config(level=0x10, reference=6), oam.config(level=0x11, reference=16),
+                    oam.config(level=0x12, sequence='P' + 'S' * 15),
+                    oam.config(level=0x12, reference=13, sequence='P'),
+                    oam.config(level=0x12, bed=True, sequence='S' * 15)]
+        # LC Level 4 can signal compatibility with Level 3 Baseline.
+        # A lower listed level wins in either order. A higher level
+        # cannot extend the primary LC Level 3 limit.
+        for primary, count, levels in ((0x0e, 25, b'\x12'), (0x0e, 6, b'\x10\x12'),
+                                       (0x0e, 6, b'\x12\x10'), (0x0d, 17, b'\x12')):
+            ext = extensions((7, f'{len(levels)-1:04b}0000' + bits(levels)))
+            invalid.append(oam.config(level=primary, sequence='S' * count, extensions=ext))
+        for cfg in invalid:
+            with self.subTest(cfg=cfg), self.assertRaises(ooa.Error) as error:
+                library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg)
+            self.assertEqual(error.exception.status_name, 'unsupported')
+        with self.assertRaises(ooa.Error):
+            library.mpegh_reader(hoa=True, input_mode='access_unit', raw_config=mpegh_hoa.config(level=0x11))
+        cfg = oam.config(level=0x12, sequence='S' * 17, step=N)
+        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=cfg) as reader:
+            first, second = oam.sce_objects(17, fdp=True)
+            self.assertEqual(reader.push(first)[1].object_count, 17)
+            with self.assertRaises(ooa.Error) as error:
+                reader.push(second)
+            self.assertEqual(error.exception.status_name, 'corrupt')
+
     def check_output(self, out, block, slots, expected):
         self.assertEqual((out.start_sample, out.sample_count, out.delay_samples, len(out.planes)),
                          (block.start_sample, N, 0, len(slots)))

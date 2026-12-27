@@ -125,6 +125,39 @@ class MaeHost(unittest.TestCase):
             self.assertEqual(a.pcm, first.pcm)
             self.check_pcm(b, scaled(dry[N:], -3, -3, None, None))
 
+    def test_baseline_switch_lengths(self):
+        from fixtures.mpegh_downmix import extensions
+        from fixtures.mpegh_fd import bits
+        from mpegh_lengths import element, lengths
+        # Two complete signal groups switch on AU 1. The object's coded
+        # history remains live while the default selection mutes its PCM.
+        frames = []
+        for i, md in enumerate(oam.metadata()):
+            front = bed.audio_bits(2, i, sequence='P')
+            pair = bed.audio_bits(2, i, sequence='P', frequencies=(6, 7))
+            frames.append(packet(2, align(str(1-i) + element(front) + oam.extension(md) + element(pair))))
+        dry = oam.reference(True)
+        for profile, embedded in ((0x10, False), (0x10, True), (0x0b, False), (0x0b, True)):
+            entries = [(3, bits(mae.MIXED))] if embedded else []
+            if profile == 0x0b:
+                entries.append((7, bits(b'\x00\x10')))
+            ext = extensions(*entries) if entries else ''
+            cfg = oam.config(True, level=profile, sequence='P', extensions=ext)
+            scene = b'' if embedded else packet(3, mae.MIXED)
+            with library.mpegh_reader(mae=True, objects=True) as reader:
+                with self.assertRaises(ooa.Error) as error:
+                    reader.push(packet(1, cfg))
+                    if scene:
+                        reader.push(scene)
+                self.assertEqual(error.exception.status_name, 'corrupt')
+                reader.reset()
+                header = packet(1, lengths(cfg, objects=True)) + scene
+                output = reader.decode([header, *frames])
+                self.check_pcm(next(output), scaled(dry[:N], -3, -3, None, None))
+                reader.select(controls=(Control(7, switch_group=True, member=77),))
+                second, = output
+                self.check_pcm(second, scaled(dry[N:], None, None, 0, 0))
+
     def test_switch_permissions_and_atomicity(self):
         first, second = oam.frames(True)
         with library.mpegh_reader(mae=True, objects=True) as reader:

@@ -507,8 +507,7 @@ Error read_downmix(BitReader bits, MpeghDownmixConfig& config) {
 }
 
 bool low_complexity(const MpeghConfig& config) noexcept {
-    // Baseline is a subset of LC.
-    return config.profile_level >= 11 && config.profile_level <= 20;
+    return mpegh::complexity_level(config.profile_level) != 0;
 }
 
 bool has_preroll(const MpeghConfig& config) noexcept {
@@ -570,6 +569,21 @@ Error read_config(BitReader bits, bool main_stream, MpeghEvent& event, std::vect
                     for (const auto& matrix : target.matrices)
                         for (const auto group : matrix.groups)
                             if (group >= config.groups.size()) return "invalid MPEG-H downmix signal group";
+            } else if (id == 7) {
+                // CompatibleProfileLevelSet (ISO/IEC 23008-3:2019/Amd.2 Table AMD2.3).
+                // Only the lowest advertised level per profile is needed.
+                (void)payload.limit(length);
+                unsigned count_minus_one, padding;
+                if (!read(payload, 4, count_minus_one) || !read(payload, 4, padding) ||
+                    padding || bytes != count_minus_one + 2)
+                    return "invalid MPEG-H compatible profile set";
+                unsigned profile;
+                while (read(payload, 8, profile)) {
+                    if (!mpegh::baseline_profile(profile)) continue;
+                    const auto level = mpegh::complexity_level(profile);
+                    auto& lowest = config.compatible_baseline_level;
+                    if (!lowest || level < *lowest) lowest = level;
+                }
             }
             config.config_extensions.push_back(static_cast<unsigned>(id));
         }
@@ -636,13 +650,13 @@ Error read_preroll(BitReader bits, bool main_stream, bool lc, MpeghEvent& event)
     return {};
 }
 
-// ISO/IEC 23008-3:2015/Amd.3 Table P6. Restrict timing to LC with
+// ISO/IEC 23008-3:2015/Amd.3 Table P6. Restrict timing to LC and Baseline with
 // 1024-sample core frames. Level 5 permits two output rates at some
 // frequencies, so neither the core nor the MP4 clock identifies one.
 std::optional<MpeghFrameTiming> frame_timing(const MpeghConfig& config) {
-    if (config.frame_length_index != 1 || config.profile_level < 11 || config.profile_level > 15)
-        return {};
-    const bool high = config.profile_level == 15;
+    const auto level = mpegh::complexity_level(config.profile_level);
+    if (config.frame_length_index != 1 || !level) return {};
+    const bool high = level == 5;
     const unsigned hz = config.sample_rate;
     unsigned count;
     switch (hz) {
@@ -708,6 +722,8 @@ MpeghEvent MpeghStream::push(const MhasPacket& packet, std::uint64_t offset) {
             if (!error.empty()) return {.error = error};
             next.preroll = has_preroll(*event.config);
             next.low_complexity = low_complexity(*event.config);
+            next.unsized_baseline = next.low_complexity && mpegh::uses_baseline(*event.config) &&
+                                    !event.config->element_lengths;
             next.timing = frame_timing(*event.config);
             event.config_offset = offset;
             if (event.scene) next.scene_offset = offset;
@@ -725,6 +741,8 @@ MpeghEvent MpeghStream::push(const MhasPacket& packet, std::uint64_t offset) {
             if (packet.type == 3) {
                 const auto error = read_scene(bits, packet.label <= 16, event.scene.emplace(), track->group_sizes);
                 if (!error.empty()) return {.error = error};
+                if (track->unsized_baseline && !event.scene->switch_groups.empty())
+                    return {.error = "MPEG-H Baseline switch groups require element lengths"};
                 track->scene_offset = offset;
             } else if (packet.type == 17) {
                 if (track->truncation) return {.error = "duplicate MPEG-H truncation before frame"};

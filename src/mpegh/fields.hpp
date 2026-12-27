@@ -10,6 +10,19 @@
 
 namespace ooa::mpegh {
 
+// ISO/IEC 23008-9:2023 §7.3.1.10. Baseline inherits the LC clock and
+// scene limits at the same level. Retain the original ID for tool checks.
+constexpr bool baseline_profile(unsigned id) noexcept { return id >= 0x10 && id <= 0x14; }
+
+constexpr unsigned complexity_level(unsigned id) noexcept {
+    if (baseline_profile(id)) return id - 0x0f;
+    return id >= 0x0b && id <= 0x0f ? id - 0x0a : 0;
+}
+
+inline bool uses_baseline(const MpeghConfig& c) noexcept {
+    return baseline_profile(c.profile_level) || c.compatible_baseline_level.has_value();
+}
+
 // ISO/IEC 23008-3 Table 226. Application payloads are skipped by type,
 // regardless of their label. escapedValue(3, 8, 8) ends at 517.
 constexpr bool application_packet(std::uint16_t type) noexcept {

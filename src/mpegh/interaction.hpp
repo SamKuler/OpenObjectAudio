@@ -38,7 +38,7 @@ struct InteractionState {
 // select replaces all overrides. A missing preset restores directory defaults.
 class Interaction {
 public:
-    [[nodiscard]] std::string_view configure(unsigned profile_level, unsigned signals, unsigned bed_channels,
+    [[nodiscard]] std::string_view configure(unsigned level, unsigned signals, unsigned bed_channels,
                                               const MpeghScene&, InteractionOptions);
     [[nodiscard]] std::string_view select(std::optional<unsigned> preset_id,
                                           std::span<const InteractionControl> overrides);

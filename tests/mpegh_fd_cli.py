@@ -9,7 +9,8 @@ import tempfile
 import unittest
 
 from coded_mp4_fixture import movie
-from fixtures.mpegh_downmix import escaped
+from fixtures import mpegh_bed, mpegh_tns
+from fixtures.mpegh_downmix import downmix_config, escaped, extensions
 from fixtures.mpegh_fd import N, SHORT, VARIABLE, compare, reference
 from fixtures.mpegh_history import BOUNDARIES, HISTORY
 from fixtures.mpegh_hoa import fill_element
@@ -160,6 +161,35 @@ class StereoFD(unittest.TestCase):
         for name, data in unsupported.items():
             with self.subTest(name=name):
                 self.run_file(packet(1, align(data)) + audio, error=1)
+
+    def test_baseline_stereo_tools(self):
+        # Common TNS on L/R, separate TNS and a switch to short windows.
+        # AU 3 instead filters the side channel before stereo processing.
+        payloads = [packet(2, au) for au in mpegh_tns.FRAMES[:4]]
+        valid = b''.join(payloads[:3])
+        expected = mpegh_tns.reference(range(3))
+        baseline = packet(1, bytes([0x10]) + STEREO[1:])
+        self.check(baseline + valid, expected, 3)
+        self.run_file(baseline + valid + payloads[3], error=1)
+        self.run_file(baseline + packet(2, bytes.fromhex(VARIABLE[0][0])), error=1)  # separate max_sfb
+        # LC declaring Baseline compatibility uses the intersection of both profiles.
+        def config(data, primary=0x0b):
+            cfg = mpegh_bed.config(2, sequence='P', extensions=extensions((7, bits(data))))
+            return packet(1, bytes([primary]) + cfg[1:])
+        self.check(config(b'\x00\x10') + valid, expected, 3)
+        self.check(config(b'\x10\x0b\x10', 0x10) + valid, expected, 3)
+        unequal = packet(2, bytes.fromhex(VARIABLE[0][0]))
+        self.check(config(b'\x00\x0c') + unequal, reference([VARIABLE[0][1]]), 1)
+        self.run_file(config(b'\x10\x0c\x10') + unequal, error=1)
+        self.run_file(config(b'\x00\x10') + valid + payloads[3], error=1)
+        for invalid in (b'', b'\x01\x10', b'\x10\x10', b'\x00\x10\x11'):
+            with self.subTest(invalid=invalid):
+                self.run_file(config(invalid) + valid, error=1)
+        self.run_file(config(b'\x00\x10', 0x14) + valid, error=1)
+        # Nonzero phaseAlignStrength is excluded even for direct bed output.
+        phase = downmix_config([], kind=0, passive=False, phase_align=1)
+        bed = mpegh_bed.config(2, sequence='P', extensions=extensions((1, phase)))
+        self.run_file(packet(1, bytes([0x10]) + bed[1:]) + valid, error=1)
 
     def test_private_packets_preserve_timing(self):
         trim = packet(17, bytes.fromhex('a020'))

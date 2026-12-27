@@ -15,16 +15,19 @@ bool contains(const MpeghSwitchGroup& sw, unsigned id) {
     return std::ranges::find(sw.members, id) != sw.members.end();
 }
 
-Error check_scene(unsigned profile_level, unsigned signals, const MpeghScene& scene) {
+Error check_scene(unsigned level, unsigned signals, const MpeghScene& scene) {
     // ISO/IEC 23008-9:2023 Tables 12-15. The FD decoder checks the active signal limit.
+    constexpr unsigned group_limits[]{5, 9, 16, 28};
     constexpr unsigned switch_limits[]{2, 4, 8, 14};
     constexpr unsigned preset_limits[]{4, 4, 8, 16};
     constexpr unsigned condition_limits[]{5, 9, 16, 16};
-    const auto level = profile_level - 11;
-    if (scene.switch_groups.size() > switch_limits[level] || scene.presets.size() > preset_limits[level])
+    const auto index = level - 1;
+    if (scene.groups.size() > group_limits[index] || scene.switch_groups.size() > switch_limits[index] ||
+        scene.presets.size() > preset_limits[index])
         return "unsupported MPEG-H interaction directory size";
     for (const auto& preset : scene.presets)
-        if (preset.conditions.size() > condition_limits[level]) return "unsupported MPEG-H preset size";
+        if (preset.conditions.size() > condition_limits[index] || preset.downmixes.size() > preset_limits[index])
+            return "unsupported MPEG-H preset size";
 
     // Descriptions, content labels and the parsed preset extension do not
     // require an additional gain, position or loudness processing stage.
@@ -160,9 +163,9 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
 }
 } // namespace
 
-std::string_view Interaction::configure(unsigned profile_level, unsigned signals, unsigned bed_channels,
+std::string_view Interaction::configure(unsigned level, unsigned signals, unsigned bed_channels,
                                         const MpeghScene& scene, InteractionOptions options) {
-    if (auto error = check_scene(profile_level, signals, scene); !error.empty()) return error;
+    if (auto error = check_scene(level, signals, scene); !error.empty()) return error;
     Interaction next;
     next.scene_ = scene;
     next.gains_.resize(signals);

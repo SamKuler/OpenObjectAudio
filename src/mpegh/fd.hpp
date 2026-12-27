@@ -92,7 +92,7 @@ private:
     std::vector<float> partial_mix_;
     FdResult pending_;
     bool allow_22_2_, allow_eq_, metadata_at_end_, allow_active_, active_{}, awaiting_scene_{};
-    unsigned profile_level_{};
+    unsigned level_{}; // Effective resource level for the current scene.
     std::optional<Interaction> interaction_;
     std::vector<std::uint8_t> scene_bytes_; // Repeated standalone ASI retains host choices.
     std::optional<ObjectMetadata> oam_;

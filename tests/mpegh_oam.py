@@ -313,11 +313,16 @@ class ObjectAudio(ObjectFile):
                         self.assertEqual(pcm, coded[width*(edge-19):width*(edge+19)])
 
     def test_track_and_movie_edits(self):
-        for codec, grouped in product((b'mhm1', b'mha1'), (False, True)):
+        # Baseline Level 1 exactly fits the stereo bed and three objects.
+        # The random access point restores one group's timeline from AudioPreRoll.
+        for codec, grouped in product((b'mhm1', b'mha1'), (None, 0x0c, 0x10)):
             bare = codec == b'mha1'
+            preroll = bare or grouped == 0x10
             if grouped:
-                cfg, first, second = oam.grouped(bed=True, preroll=bare, lengths=True)
-                expected = oam.grouped_reference(True, bare)
+                cfg, first, second = oam.grouped(bed=True, preroll=preroll, lengths=True,
+                                                 reuse_preroll_pair=grouped == 0x10)
+                cfg = bytes([grouped]) + cfg[1:]
+                expected = oam.grouped_reference(True, preroll)
             else:
                 cfg = oam.config(True, preroll=bare)
                 first, second = oam.frames(True, preroll=bare)
@@ -341,8 +346,8 @@ class ObjectAudio(ObjectFile):
                     cuts = [(100, t + 10), (7, -1), (65, t - 32), (100, t + 10)]
                     data, _ = wrap(first, second, codec=codec, boxes=boxes, ticks=ticks,
                                    sync=[True, False], start=start, edits=cuts, edit_version=int(start is not None))
-                    self.check(data, expected, *TRACK, bed=True, embedded=int(bare))
-                    info = self.check(data, edited, *MOVIE, bed=True, embedded=int(bare))
+                    self.check(data, expected, *TRACK, bed=True, embedded=int(preroll))
+                    info = self.check(data, edited, *MOVIE, bed=True, embedded=int(preroll))
                     self.assertEqual((info['decoded_access_units'], info['empty_edit_frames']), (2, 7))
 
     def test_independent_metadata(self):

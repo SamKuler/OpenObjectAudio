@@ -15,8 +15,14 @@ class ObjectMetadata;
 class HoaAmbience;
 struct FdPreRoll;
 
-// Maximum active core signals, or zero for an unsupported FD clock/profile.
-[[nodiscard]] unsigned fd_signal_limit(const MpeghConfig&) noexcept;
+enum class FdTools { lc, baseline, baseline_sce };
+
+// Unsupported programme profiles have a zero signal limit.
+struct FdLimits {
+    unsigned signals{}, reference{}, level{};
+    FdTools tools{};
+};
+[[nodiscard]] FdLimits fd_limits(const MpeghConfig&) noexcept;
 
 // Only a CPE has a second slot and an associated stereo predictor.
 struct FdElement {
@@ -36,7 +42,8 @@ struct FdExtension {
 class FdChannels {
 public:
     explicit FdChannels(std::vector<FdElement> elements, bool element_lengths = false,
-                        std::vector<FdExtension> extensions = {}, bool metadata_at_end = false);
+                        std::vector<FdExtension> extensions = {}, bool metadata_at_end = false,
+                        FdTools tools = FdTools::lc);
     ~FdChannels();
     FdChannels(FdChannels&&) noexcept;
     FdChannels& operator=(FdChannels&&) noexcept;

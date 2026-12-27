@@ -355,8 +355,9 @@ class MhmMovies(MovieTest):
         self.assertEqual(row['timing']['samples'], 1024)
 
     def test_rate_conversion_and_fractional_media_clock(self):
-        for index, count in [(3, 1024), (5, 1536), (6, 2048), (8, 3072)]:
-            config = packet(1, bytes([11, (index << 3) | 1]) + STEREO[2:])
+        for profile, index, count in [(11, 3, 1024), (11, 5, 1536), (11, 6, 2048), (11, 8, 3072),
+                                      (0x10, 3, 1024), (0x13, 5, 1536)]:
+            config = packet(1, bytes([profile, (index << 3) | 1]) + STEREO[2:])
             row = self.inspect(wrap(config + IFRAME, ticks=[count])[0])[-1]
             self.assertEqual(row['timing'], dict(sample_rate=48000, frame_samples=count, first_sample=0, samples=count))
             self.assertEqual(row['clock_delta_ticks'], 0)
@@ -575,12 +576,13 @@ class MetadataPayloads(MovieTest):
     def test_unsized_bed_and_hoa_fragments(self):
         # Include the independence bit and the 12-bit extension header.
         # AU 1 uses the previous arithmetic context in every audio channel.
-        for kind, codec, opts, whole, offsets in (
-                (5, oam, dict(bed=True), oam.metadata()[0], (85, 76)),
-                (5, oam, dict(bed_cicp=6), oam.metadata()[0], (227, 202)),
-                (7, hoa, dict(last=True), hoa.metadata(hoa.START, *hoa.FIRST), (161, 145))):
-            with self.subTest(kind=kind, options=opts):
-                cfg = codec.config(fragmented=True, **opts)
+        for kind, codec, opts, level, whole, offsets in (
+                (5, oam, dict(bed=True), 0x0c, oam.metadata()[0], (85, 76)),
+                (5, oam, dict(bed_cicp=6), 0x0c, oam.metadata()[0], (227, 202)),
+                (5, oam, dict(bed_cicp=6), 0x11, oam.metadata()[0], (227, 202)),
+                (7, hoa, dict(last=True), 0x0c, hoa.metadata(hoa.START, *hoa.FIRST), (161, 145))):
+            with self.subTest(kind=kind, options=opts, level=level):
+                cfg = codec.config(fragmented=True, level=level, **opts)
                 cut = len(whole)//2
                 parts = whole[:cut], whole[cut:]
                 first = codec.au(0, parts[0], segment='10', **opts)

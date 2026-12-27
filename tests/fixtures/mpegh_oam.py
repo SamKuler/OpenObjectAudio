@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MPEG-H LC point objects with an optional channel bed."""
+"""MPEG-H LC and Baseline point objects with an optional channel bed."""
 from .mpegh_bed import ELEMENTS, LAYOUTS, audio_bits, reference as bed_reference
+from .mpegh_downmix import escaped
 from .mpegh_fd import N, align, bits, reference as cosine
 
 
@@ -64,14 +65,15 @@ def bed_elements(cicp):
 
 def config(bed=False, *, preroll=False, step=512, last=False, oam=None, sequence='SS',
            default=0, reference=None, delay=False, bed_cicp=0, bed_layout=None,
-           fill_before='', fill_after='', fragmented=False):
+           fill_before='', fill_after='', fragmented=False, level=None, extensions=''):
     # LC Level 2–4, 48 kHz, 1024 samples. A bed may have its own
     # CICP layout independently of the programme reference layout.
     cicp = bed_cicp or (2 if bed else 0)
     reference = reference or cicp or 2
     channels = len(LAYOUTS[cicp]) if cicp else 0
     count = len(sequence) + sequence.count('P')
-    level = 12 if channels + count <= 9 else 13 if channels + count <= 16 else 14
+    if level is None:
+        level = 12 if channels + count <= 9 else 13 if channels + count <= 16 else 14
     header = word(level, 8) + '00011' '001' '0' + str(int(delay)) + '00' + word(reference, 6)
     groups = '00000'
     bed_ids = ''
@@ -94,7 +96,34 @@ def config(bed=False, *, preroll=False, step=512, last=False, oam=None, sequence
     ext = fill_before + ext + fill_after
     elements += objects + ext if last else ext + objects
     extra = preroll + bool(fill_before) + bool(fill_after)
-    return align(header + groups + word(len(sequence) + len(bed_ids) + extra, 4) + '0' + elements + '0')
+    element_count = escaped(len(sequence) + len(bed_ids) + extra, (4, 8, 16))
+    return align(header + groups + element_count + '0' + elements + ('1' + extensions if extensions else '0'))
+
+
+def sce_objects(count, *, fdp=False):
+    """One SCE per object, descending gains and independent arithmetic histories."""
+    left, right = (20, 0, 3, 32), (-20, 0, 3, 32)
+    start = (left, right) * (count // 2) + (left,) * (count % 2)
+    # One absolute update moves object 0 to R. Spread stays fixed.
+    move = '01' '1' + ''.join(word(v, w) for v, w in zip(right, WIDTHS)) + '0' * (count - 1)
+    out = []
+    for i, payload in enumerate((intra(start), move)):
+        audio = audio_bits(2, i, sequence='S', frequencies=(6,))
+        data = str(1 - i) + extension(align(payload))
+        for slot in range(count):
+            single = audio[:2] + word(176 + 4*i - slot, 8) + audio[10:]
+            if fdp and i and not slot:
+                # Dependency, long window. FDP follows the LTPF flag.
+                single = single[:20] + '1' + word(200, 8) + single[21:]
+            data += single
+        out.append(align(data))
+    return tuple(out)
+
+
+def sce_reference(count):
+    first, second = ([(6, 1, 176)],), ([(7, -1, 180)],)
+    levels = [2 ** (-slot / 4) for slot in range(count)]
+    return [tuple(x * gain for gain in levels) for x, in cosine([first, second])]
 
 
 def extension(payload, *, segment='', use_default=False):

@@ -78,6 +78,7 @@ struct MpeghConfig {
     std::vector<MpeghMetadataElement> object_metadata{}, hoa_metadata{};
     std::vector<MpeghMetadataElement> fill_elements{}; // ID_EXT_ELE_FILL, payload ignored.
     std::optional<MpeghDownmixConfig> downmix{};
+    std::optional<unsigned> compatible_baseline_level{}; // Lowest Level 1–5 in CompatibleProfileLevelSet.
 };
 
 struct MpeghGroup {
@@ -177,7 +178,7 @@ private:
         std::optional<MpeghTruncation> truncation{};
         std::vector<unsigned> group_sizes{}; // Metadata element counts for local switch members.
         std::optional<MpeghFrameTiming> timing{};
-        bool preroll{}, low_complexity{};
+        bool preroll{}, low_complexity{}, unsized_baseline{};
     };
     std::vector<Track> tracks_{};
     std::optional<std::uint64_t> crc_label_{};

@@ -41,7 +41,8 @@
 
 `inspect mpegh` 在配置包的 `config` 字段中给出以下信息。
 
-- `profile_level` 保留 8 位原值。例如 11–13 对应 LC Level 1–3，16–18 对应 Baseline Level 1–3。配置符合特定 profile 的全部工具和资源约束仍需解码器验证。[ATSC A/342-3 §5.2.2.1](https://www.atsc.org/wp-content/uploads/2026/04/A342-3-2026-04-MPEG-H-System.pdf#page=13)
+- `profile_level` 保留主配置的 8 位原值。11–15 对应 LC 第 1–5 级，16–20 对应 [Baseline 第 1–5 级](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=68)。[原生解码器](mpegh-main.md#baseline-profile)按第 1–4 级的资源和工具限制处理声床与对象。
+- `config_extensions` 中的 [类型 7](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libSYS/include/FDK_audio.h#L443)表示 [`CompatibleProfileLevelSet()`](https://cdn.standards.iteh.ai/samples/79147/1d6f42f4b1e445aca4417969eb5fa0dd/ISO-IEC-23008-3-2019-Amd-2-2020.pdf#page=11)。首字节的高四位为项目数减一，低四位[保留为零](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=50)。随后每项占一个字节，共 1–16 项。解析器核对总长度并为频域解码保留最低的 Baseline 兼容级别。主配置字段和 MP4 的 `mhaC` 仍按原值核对。
 - `sample_rate` 为 USAC 配置采样率，单位 Hz。支持表索引和索引 31 后的 24 位显式值。`frame_length_index` 是 `coreSbrFrameLengthIndex`，`receiver_delay_compensation` 是接收端延迟补偿标志。解码输出还受重采样、预卷和裁剪影响。
 - `reference_layout` 为参考扬声器布局。`groups` 按码流顺序排列，数组下标为信号组 ID。组内的 `signals` 对类型 0、1、2、3 分别表示声道数、对象信号数、SAOC 传输声道数、HOA 传输声道数。声道组省略 `layout` 时沿用参考布局，SAOC 组的 `layout` 表示显式下混布局。[ISO/IEC 23008-3:2019/Amd.1 表 14](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=5)
 - `elements` 包含单声道元素、声道对、LFE 与扩展元素。检查器按 1、2、1、0 累加编码信号数，与各组信号数之和核对。`element_extensions` 和 `config_extensions` 按出现顺序列出扩展类型，载荷以各自字节长度为界。检查器列出对象元数据和 HOA 的声明。解码时分别读取[低延迟对象](mpegh-main.md#低延迟对象元数据)与[固定环境声场](mpegh-main.md#固定环境声场)。非零 `qceIndex` 的四声道元素超出当前范围。[扩展语法与类型表 23、75](https://cdn.standards.iteh.ai/samples/77254/6677dcacbdc04875bd016c01a1bb42cf/ISO-IEC-23008-3-2019-Amd-1-2019.pdf#page=6)
@@ -77,11 +78,11 @@
 
 ## 帧内采样区间
 
-当帧长索引为 1 且 LC 级别与采样率能唯一确定输出时，帧事件的 `timing` 报告重采样后的 `sample_rate`、完整帧长 `frame_samples` 和裁剪后保留的区间 `[first_sample, first_sample + samples)`。该区间来自码流声明，独立于解码器延迟和容器编辑。预卷访问单元用于恢复历史，帧时长只计算当前帧。
+当帧长索引为 1 且 LC 或 Baseline 级别与采样率能唯一确定输出时，帧事件的 `timing` 报告重采样后的 `sample_rate`、完整帧长 `frame_samples` 和裁剪后保留的区间 `[first_sample, first_sample + samples)`。该区间来自码流声明，独立于解码器延迟和容器编辑。预卷访问单元用于恢复历史，帧时长只计算当前帧。
 
-[ISO/IEC 23008-3:2015/Amd.3 表 P6](https://cdn.standards.iteh.ai/samples/69561/9e4bc9ef062c4c428c390fac68e2fcc2/ISO-IEC-23008-3-2015-Amd-3-2017.pdf#page=15)规定了各级别的采样率与重采样比。LC 1–4 级在 48、32、24、16 kHz 下，每帧分别对应 48 kHz 输出的 1,024、1,536、2,048、3,072 点。LC 5 级的部分频率有两种合法输出率，此时省略 `timing`。可推导帧长时，生效的裁剪量超出完整帧长会报错。
+[ISO/IEC 23008-3:2015/Amd.3 表 P6](https://cdn.standards.iteh.ai/samples/69561/9e4bc9ef062c4c428c390fac68e2fcc2/ISO-IEC-23008-3-2015-Amd-3-2017.pdf#page=15)规定了各级别的采样率与重采样比。LC 和 Baseline 第 1–4 级在 48、32、24、16 kHz 下，每帧分别对应 48 kHz 输出的 1,024、1,536、2,048、3,072 点。第 5 级的部分频率有两种合法输出率，此时省略 `timing`。可推导帧长时，生效的裁剪量超出完整帧长会报错。
 
-在 48 kHz LC 主节目中，[长窗、过渡窗和八短窗](mpegh-main.md#长短窗切换)的 `frame_samples` 均为 1,024。检查器从配置和裁剪包计算区间。解码器在合成时核对窗序列，再取出区间内的 PCM。整帧裁剪后 `samples` 为零，解码器仍保留末窗算术上下文和重叠样本。
+在 48 kHz LC 或 Baseline 主节目中，[长窗、过渡窗和八短窗](mpegh-main.md#长短窗切换)的 `frame_samples` 均为 1,024。检查器从配置和裁剪包计算区间。解码器在合成时核对窗序列，再取出区间内的 PCM。整帧裁剪后 `samples` 为零，解码器仍保留末窗算术上下文和重叠样本。
 
 ## 预卷索引
 
@@ -118,7 +119,7 @@ ooa streams inspect mpegh movie.mp4 --coded-stream 1 --metadata hex
 
 **前置声道。** [提取器](../../src/mpegh/stream.cpp)按配置顺序读至最后一个 OAM 或 HOA，按字节数跳过 FILL。声道元素带 16 位长度时，按声明的位数跳过。省略长度时，只有目标扩展之前的声道需要[频域解码模块](../SDK_BUILD.md#mpeg-h-fd)。
 
-- [频谱解析器](../../src/mpegh/cpe.cpp)按传输顺序读取 SCE、CPE 和 LFE，保留算术编码、窗序列与预测历史。范围为 LC Level 1–4、48 kHz、每帧 1,024 点，各级前置核心信号上限依次为 5、9、16、28。实际工具须在[频域读取器](mpegh-main.md#原生读取器)的支持范围内。这里的频谱只用于定位扩展。
+- [频谱解析器](../../src/mpegh/cpe.cpp)按传输顺序读取 SCE、CPE 和 LFE，保留算术编码、窗序列与预测历史。范围为 LC 与 [Baseline](mpegh-main.md#baseline-profile) 第 1–4 级、48 kHz、每帧 1,024 点。各级前置核心信号上限依次为 5、9、16、28。Baseline 第 3 级另有 24 路的纯 SCE 对象模式。实际工具须在[频域读取器](mpegh-main.md#原生读取器)的支持范围内。这里的频谱只用于定位扩展。
 - 解析无长度的前置声道时，每路从独立帧开始。更换标签或配置后重新建立历史，同标签且配置字节相同的重发沿用已有历史。AudioPreRoll 内嵌配置须与外层相同。冷启动时如有前置帧，先读取其中的前置声道。连续读取时沿用实际前驱。内嵌帧的载荷独立于外层拼接。
 
 **失败处理。** 当前构建无法解析前置声道、遇到未知前置扩展、数据截断或分段顺序错误时，命令退出码为 1。未完成的块遇到标签或配置切换、输入结束仍缺末片时也返回 1。保留此前输出的行，省略出错帧的整行。只有收齐的数据块才输出 `hex`。各路的配置、定位记录、前置声道状态与待交付载荷合计上限为 64 MiB。
@@ -135,7 +136,7 @@ ooa streams inspect mpegh movie.mp4 --coded-stream 1 --metadata hex
 
 [离线测试](../../tests/mhas_probe_tests.cpp)使用自写字节序列，覆盖分块截断、布局与信号数量、嵌套扩展边界、配置切换、交错子流和预卷访问单元的逐位读取。[命令行测试](../../tests/streams_cli.py)覆盖外置场景、预设与单帧裁剪。将自写配置封装为 `mhm1` 样本，用 MediaInfoLib 24.12 独立核对了立体声、混合声道与对象、SAOC 与 HOA 传输组的目录信息。[非零频谱与 USAC 对照](mpegh-reference.md)另核对三种载体的样本时间与范围。PCM 对照使用投影后的 USAC 音频帧，完整 MPEG-H 解码仍需独立验证。
 
-[库内读取器](mpegh-main.md#原生读取器)解码 48 kHz LC [单个声道组](mpegh-main.md#声道组和扬声器顺序)，支持单路、低频及成对元素。声道对支持共用和[左右独立选窗](mpegh-main.md#左右声道独立选窗)、KBD、TNS、共窗时逐组逐带 M/S、[相依帧、随机进入与预卷](mpegh-main.md#相依帧与随机进入)。ABI 1.65 的 `OOA_CAP_MPEGH_FD_SHORT` 标识长短窗切换能力。按[原生解码复现](mpegh-main.md#原生解码复现)生成测试流后，可用以下命令核对 13 个音频帧包的时钟。偏移 49 和 97 的两个包各自包含八个短窗，均报告 `frame_samples=1024`。窗序列和频谱由解码器读取，检查结果只给出帧级时序。
+[库内读取器](mpegh-main.md#原生读取器)解码 48 kHz LC 或 Baseline 的[单个声道组](mpegh-main.md#声道组和扬声器顺序)，支持单路、低频及成对元素。声道对支持共用和[左右独立选窗](mpegh-main.md#左右声道独立选窗)、KBD、TNS、共窗时逐组逐带 M/S、[相依帧、随机进入与预卷](mpegh-main.md#相依帧与随机进入)。ABI 1.65 的 `OOA_CAP_MPEGH_FD_SHORT` 标识长短窗切换能力。按[原生解码复现](mpegh-main.md#原生解码复现)生成测试流后，可用以下命令核对 13 个音频帧包的时钟。偏移 49 和 97 的两个包各自包含八个短窗，均报告 `frame_samples=1024`。窗序列和频谱由解码器读取，检查结果只给出帧级时序。
 
 ```sh
 build/ooa streams inspect mpegh build/mpegh-windows/windows.mhas

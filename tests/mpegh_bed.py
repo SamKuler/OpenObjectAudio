@@ -147,6 +147,11 @@ class ChannelBeds(unittest.TestCase):
         first, second = (explicit.au(source, i) for i in (0, 1))
         data = mhas(cfg, first, second)
         self.check(13, data, explicit.reference(source))
+        # Both Level 4 profiles cover a 24-channel bed. The Baseline
+        # Level 3 exception at this size is restricted to object SCEs.
+        self.check(13, mhas(explicit.config(source, preset=13, level=0x13), first, second),
+                   explicit.reference(source))
+        self.decode(mhas(explicit.config(source, preset=13, level=0x12), first), reject=True)
         # MAE has a complete signal group. Neither ignoring the scene
         # nor opting into an interactive 24-channel bed is supported.
         scene = mpegh_mae.scene([mpegh_mae.group(1, range(24), contiguous=True)], maximum=23)

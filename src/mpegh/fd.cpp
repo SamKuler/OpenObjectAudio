@@ -156,22 +156,20 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     const bool hoa = accepts_hoa();
     const bool spread = accepts_spread();
     const bool objects = mode_ == Mode::objects || spread;
-    const auto signal_limit = fd_signal_limit(c);
-    if (!signal_limit || (!objects && c.receiver_delay_compensation))
+    const auto limits = fd_limits(c);
+    if (!limits.signals || (!objects && c.receiver_delay_compensation))
         return "unsupported MPEG-H frame profile";
-    const auto level = c.profile_level - 11;
-    constexpr unsigned reference_limit[]{5, 9, 16, 24};
     const bool has_bed = c.groups.front().type == 0;
     const auto object_groups = objects ? std::span(c.groups).subspan(has_bed) : std::span<const MpeghSignalGroup>{};
     const bool valid_groups = objects
         ? !object_groups.empty() && std::ranges::all_of(object_groups, [](const auto& g) { return g.type == 1; })
         : c.groups.size() == 1 && c.groups.front().type == (hoa ? 3u : 0u);
-    if (c.reference_layout.speaker_count > reference_limit[level] || !valid_groups)
+    if (c.reference_layout.speaker_count > limits.reference || !valid_groups)
         return "unsupported MPEG-H signal groups";
     const auto bed_count = has_bed ? c.groups.front().signals : 0u;
     unsigned signal_count{};
     for (const auto& group : c.groups) signal_count += group.signals;
-    if (signal_count > signal_limit) return "unsupported MPEG-H signal count";
+    if (signal_count > limits.signals) return "unsupported MPEG-H signal count";
 
     const auto& group_layout = c.groups.front().layout;
     const auto& source = group_layout ? *group_layout : c.reference_layout;
@@ -191,7 +189,7 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     // A bed may carry downmix instructions that the decoder only needs
     // when a target layout was requested. Repeats were rejected on parsing.
     const auto known_extension = [&](unsigned id) {
-        return (id == 3 && mae_ && event.scene) || (id == 1 && mode_ == Mode::bed);
+        return id == 7 || (id == 3 && mae_ && event.scene) || (id == 1 && mode_ == Mode::bed);
     };
     if ((mode_ == Mode::stereo && (c.reference_layout.cicp != 2 || !c.plain_channel_pair)) ||
         !std::ranges::all_of(c.config_extensions, known_extension) ||
@@ -273,16 +271,16 @@ std::string_view FdDecoder::set_config(Bytes bytes, const MpeghEvent& event) {
     if (downmix_layout_) {
         if (auto error = set_downmix(bytes, c, bed); !error.empty()) return error;
     }
-    core_.emplace(std::move(plan), c.element_lengths, std::move(extensions), metadata_at_end_);
+    core_.emplace(std::move(plan), c.element_lengths, std::move(extensions), metadata_at_end_, limits.tools);
     indices_.resize(bed.size());
     std::ranges::transform(bed, indices_.begin(), [](const auto& s) { return *s.index; });
     speakers_.resize(bed.size());
     std::ranges::transform(bed, speakers_.begin(), &BedSpeaker::role);
     const auto& layout = objects ? source : c.reference_layout;
     layout_ = downmix_layout_ ? *downmix_layout_ : has_bed ? layout.cicp.value_or(0) : 0;
-    profile_level_ = c.profile_level;
+    level_ = limits.level;
     if (mae_ && event.scene) {
-        if (auto error = interaction_.emplace().configure(profile_level_, channels(),
+        if (auto error = interaction_.emplace().configure(level_, channels(),
                 static_cast<unsigned>(speakers_.size()), *event.scene, *mae_); !error.empty())
             return error;
     }
@@ -385,7 +383,7 @@ FdResult FdDecoder::accept(const MhasPacket& packet, const MpeghEvent& event) {
             if (!std::ranges::equal(packet.payload, scene_bytes_))
                 return {"unsupported MPEG-H interaction scene change"};
         } else {
-            if (const auto error = interaction_.emplace().configure(profile_level_, channels(),
+            if (const auto error = interaction_.emplace().configure(level_, channels(),
                     static_cast<unsigned>(speakers_.size()), *event.scene, *mae_); !error.empty()) return {error};
             scene_bytes_.assign(packet.payload.begin(), packet.payload.end());
         }

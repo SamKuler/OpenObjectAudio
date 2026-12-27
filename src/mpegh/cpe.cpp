@@ -256,7 +256,7 @@ void predict(const Windows& windows, std::span<const int> scales, std::span<cons
 #endif
 
 void channel(BitReader& bits, const Windows& windows, int scale, bool independent, Tns* tns,
-             Signal& signal, bool lfe) {
+             Signal& signal, bool lfe, FdTools tools) {
     const auto bands = windows.bands;
     if (read(bits, 1)) throw "unsupported MPEG-H LTPF"sv;
 #ifdef OOA_HAVE_MPEGH_FDP
@@ -266,6 +266,7 @@ void channel(BitReader& bits, const Windows& windows, int scale, bool independen
 #endif
     if (!independent && windows.length == n && read(bits, 1)) {
         if (lfe) throw "invalid MPEG-H LFE FDP"sv;
+        if (tools == FdTools::baseline_sce) throw "invalid MPEG-H Baseline Level 3 object FDP"sv;
 #ifdef OOA_HAVE_MPEGH_FDP
         spacing = static_cast<int>(read(bits, 8));
 #else
@@ -358,23 +359,23 @@ Sequence transition(Sequence previous, Sequence code) {
 }
 
 void read_signal(BitReader& bits, bool independent, Signal& s, Tns* tns, Windows& w,
-                 bool common, bool lfe = false) {
+                 FdTools tools, bool common, bool lfe = false) {
     const auto gain = static_cast<int>(read(bits, 8));
     if (!common) w = read_windows(bits);
     if (lfe && w.code != Sequence::only_long) throw "invalid MPEG-H LFE window"sv;
     s.pending.sequence = transition(s.history.sequence, w.code);
     s.pending.kbd = w.kbd;
-    channel(bits, w, gain, independent, tns, s, lfe);
+    channel(bits, w, gain, independent, tns, s, lfe, tools);
 }
 
 // An LFE element has neither core_mode nor tns_data_present. A normal
 // single-channel element can also carry the signal for an LFE speaker.
-void single(BitReader& bits, bool independent, Signal& s, bool lfe) {
+void single(BitReader& bits, bool independent, Signal& s, bool lfe, FdTools tools) {
     if (!lfe && read(bits, 1)) throw "unsupported MPEG-H time-domain core"sv;
     const bool filter = !lfe && read(bits, 1);
     Tns tns;
     Windows w{};
-    read_signal(bits, independent, s, filter ? &tns : nullptr, w, false, lfe);
+    read_signal(bits, independent, s, filter ? &tns : nullptr, w, tools, false, lfe);
     if (filter) apply_tns(w, tns, s.spectrum);
 }
 
@@ -533,7 +534,7 @@ struct Stereo {
     }
 };
 
-void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory& history) {
+void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory& history, FdTools tools) {
     if (read(bits, 2)) throw "unsupported MPEG-H time-domain core"sv;
     const bool tns_active = read(bits, 1);
     const bool common_window = read(bits, 1);
@@ -543,7 +544,10 @@ void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory
     if (common_window) {
         windows[0] = read_windows(bits);
         windows[1] = windows[0];
-        if (!read(bits, 1)) windows[1].bands = read_bands(bits, windows[0].length == short_n);
+        if (!read(bits, 1)) {
+            if (tools != FdTools::lc) throw "invalid MPEG-H Baseline common_max_sfb"sv;
+            windows[1].bands = read_bands(bits, windows[0].length == short_n);
+        }
         stereo.parse(bits, independent, windows[0], windows[1].bands, a, b, history);
     }
     if (read(bits, 1)) throw "unsupported MPEG-H common LTPF"sv;
@@ -553,6 +557,7 @@ void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory
     if (tns_active) {
         const bool common_tns = common_window && read(bits, 1);
         tns_on_lr = read(bits, 1);
+        if (!tns_on_lr && tools != FdTools::lc) throw "invalid MPEG-H Baseline tns_on_lr"sv;
         if (common_tns) {
             parse_tns(bits, windows[0], tns[0]);
             tns[1] = tns[0];
@@ -562,8 +567,8 @@ void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory
             separate[read(bits, 1)] = true;
         }
     }
-    read_signal(bits, independent, a, separate[0] ? &tns[0] : nullptr, windows[0], common_window);
-    read_signal(bits, independent, b, separate[1] ? &tns[1] : nullptr, windows[1], common_window);
+    read_signal(bits, independent, a, separate[0] ? &tns[0] : nullptr, windows[0], tools, common_window);
+    read_signal(bits, independent, b, separate[1] ? &tns[1] : nullptr, windows[1], tools, common_window);
     auto& left = a.spectrum;
     auto& right = b.spectrum;
     const auto filter = [&] {
@@ -592,7 +597,7 @@ void pair(BitReader& bits, bool independent, Signal& a, Signal& b, StereoHistory
 // The inspector stops after a coded prefix. It needs the same arithmetic,
 // window and prediction histories as playback, without a synthesis bank.
 struct Spectra final : Prefix {
-    explicit Spectra(std::vector<FdElement> plan) : elements(std::move(plan)) {
+    Spectra(std::vector<FdElement> plan, FdTools profile) : elements(std::move(plan)), tools(profile) {
         unsigned stereo{};
         for (auto& e : elements)
             if (e.type == MpeghChannelElement::Type::pair) e.stereo = stereo++;
@@ -601,15 +606,16 @@ struct Spectra final : Prefix {
     }
 
     std::vector<FdElement> elements;
+    FdTools tools;
     std::vector<Signal> signals;
     std::vector<StereoHistory> pairs;
 
     std::string_view read(BitReader& bits, std::size_t ordinal, bool independent) override try {
         const auto& e = elements[ordinal];
         if (e.type == MpeghChannelElement::Type::pair)
-            pair(bits, independent, signals[e.first], signals[e.second], pairs[e.stereo]);
+            pair(bits, independent, signals[e.first], signals[e.second], pairs[e.stereo], tools);
         else
-            single(bits, independent, signals[e.first], e.type == MpeghChannelElement::Type::lfe);
+            single(bits, independent, signals[e.first], e.type == MpeghChannelElement::Type::lfe, tools);
         return {};
     } catch (std::string_view error) {
         return error;
@@ -638,18 +644,37 @@ struct Spectra final : Prefix {
 };
 } // namespace
 
-unsigned fd_signal_limit(const MpeghConfig& c) noexcept {
-    if (c.profile_level < 11 || c.profile_level > 14 || c.sample_rate != 48000 || c.frame_length_index != 1)
-        return 0;
-    constexpr unsigned limits[]{5, 9, 16, ObjectMetadata::max_objects};
-    return limits[c.profile_level - 11];
+FdLimits fd_limits(const MpeghConfig& c) noexcept {
+    const auto primary = complexity_level(c.profile_level);
+    if (!primary || primary > 4 || c.sample_rate != 48000 || c.frame_length_index != 1) return {};
+    const auto level = std::min(primary, c.compatible_baseline_level.value_or(primary));
+    constexpr FdLimits limits[]{{5, 5}, {9, 9}, {16, 16}, {ObjectMetadata::max_objects, 24}};
+    auto result = limits[level - 1];
+    result.level = level;
+    if (!uses_baseline(c)) return result;
+
+    // ISO/IEC 23008-3:2019/Amd.2 §4.8.2.5–6. All coded signals are decoded
+    // before MAE selection. Either Level 3 limit can require the SCE-only mode.
+    if ((c.downmix && c.downmix->phase_align) ||
+        std::ranges::any_of(c.groups, [](const auto& g) { return g.type > 1; })) return {};
+    result.tools = FdTools::baseline;
+    // A compatibility indication cannot raise the primary LC limit.
+    if (level != 3 || c.profile_level == 0x0d) return result;
+    unsigned signals{};
+    for (const auto& group : c.groups) signals += group.signals;
+    if (signals <= result.signals && c.reference_layout.speaker_count <= result.reference) return result;
+    if (std::ranges::any_of(c.groups, [](const auto& g) { return g.type != 1; }) ||
+        std::ranges::any_of(c.channel_elements, [](const auto& e) {
+            return e.type != MpeghChannelElement::Type::single || !e.plain;
+        })) return {};
+    return {24, 24, level, FdTools::baseline_sce};
 }
 
 std::string_view make_fd_prefix(const MpeghConfig& config, std::size_t preceding, std::unique_ptr<Prefix>& out) {
-    const auto limit = fd_signal_limit(config);
-    if (!limit) return "unsupported MPEG-H frame profile";
+    const auto limits = fd_limits(config);
+    if (!limits.signals) return "unsupported MPEG-H frame profile";
     if (preceding > config.channel_elements.size()) return "inconsistent MPEG-H extension layout";
-    if (preceding > limit) return "unsupported MPEG-H signal count";
+    if (preceding > limits.signals) return "unsupported MPEG-H signal count";
     // A shifted CPE only reorders output speakers. Its two spectral
     // histories stay together in transmission order across all AUs.
     std::vector<FdElement> plan;
@@ -659,10 +684,10 @@ std::string_view make_fd_prefix(const MpeghConfig& config, std::size_t preceding
         if (!e.plain) return "unsupported MPEG-H core tools";
         FdElement binding{e.type, signals++};
         if (e.type == MpeghChannelElement::Type::pair) binding.second = signals++;
-        if (signals > limit) return "unsupported MPEG-H signal count";
+        if (signals > limits.signals) return "unsupported MPEG-H signal count";
         plan.push_back(binding);
     }
-    out = std::make_unique<Spectra>(std::move(plan));
+    out = std::make_unique<Spectra>(std::move(plan), limits.tools);
     return {};
 }
 
@@ -693,8 +718,8 @@ struct FdChannels::State {
         }
     };
 
-    State(std::vector<FdElement> plan, bool lengths, std::vector<FdExtension> ext, bool metadata_at_end)
-        : spectra(std::move(plan)), element_lengths(lengths), extensions(std::move(ext)),
+    State(std::vector<FdElement> plan, bool lengths, std::vector<FdExtension> ext, bool metadata_at_end, FdTools tools)
+        : spectra(std::move(plan), tools), element_lengths(lengths), extensions(std::move(ext)),
           overlap(spectra.signals.size()) {
         if (metadata_at_end)
             segments.resize(std::ranges::count(extensions, false, &FdExtension::fill));
@@ -729,9 +754,9 @@ struct FdChannels::State {
 };
 
 FdChannels::FdChannels(std::vector<FdElement> elements, bool element_lengths,
-                       std::vector<FdExtension> extensions, bool metadata_at_end)
+                       std::vector<FdExtension> extensions, bool metadata_at_end, FdTools tools)
     : state_(std::make_unique<State>(std::move(elements), element_lengths, std::move(extensions),
-                                     metadata_at_end)) {}
+                                     metadata_at_end, tools)) {}
 FdChannels::~FdChannels() = default;
 FdChannels::FdChannels(FdChannels&&) noexcept = default;
 FdChannels& FdChannels::operator=(FdChannels&&) noexcept = default;
@@ -806,7 +831,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
         if (entry && !entry->cold && std::ranges::any_of(payloads, [](const auto& p) { return !p; })) {
             // A seek uses the embedded AU. Check it in isolation only for
             // a live access point that relies on the preceding trajectory.
-            Spectra hidden(spectra.elements);
+            Spectra hidden(spectra.elements, spectra.tools);
             State::Frame prior;
             const auto err = state_->parse(entry->audio, hidden, true, false, prior);
             if (!err.empty()) return err;
