@@ -225,7 +225,7 @@ struct CapGrid {
                 if (fraction == 0) return cursor;
             }
 #ifdef OOA_PSR_PAIRED
-            constexpr bool adjacent = requires { visit.try_pair(Ray<T>{}, Ray<T>{}, T{}, cursor); };
+            constexpr bool adjacent = requires { visit.column([](auto) {}); };
             constexpr unsigned rows = adjacent ? 360 / ring_degrees : 1;
             constexpr unsigned n = bearings.size();
             // A scalar ray occupies 24 bytes. Align each staged ring entry
@@ -293,27 +293,29 @@ struct CapGrid {
                     const auto* const last = rays.data() + count * n;
                     const auto* ring = rays.data();
                     const auto* end = last - (shares[0] == shares[1] ? 0 : n);
-                    auto share = shares[0];
-                    for (;;) {
-                        while (ring != end) {
-                            // Upper hull rays go straight to the single-ray solver.
-                            if (layout == PsrLayout::surround_7_1_4 && ring->ray.z > 0.) {
-                                OOA_PSR_INLINE_CALL visit(ring->ray, share, cursor++);
-                                ++ring;
-                                continue;
+                    visit.column([&](auto step) {
+                        auto share = shares[0];
+                        for (;;) {
+                            while (ring != end) {
+                                // Upper hull rays go straight to the single-ray solver.
+                                if (layout == PsrLayout::surround_7_1_4 && ring->ray.z > 0.) {
+                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor++);
+                                    ++ring;
+                                    continue;
+                                }
+                                if (ring + 1 != end && step.try_pair(ring[0].ray, ring[1].ray, share, cursor)) {
+                                    ring += 2;
+                                    cursor += 2;
+                                } else {
+                                    OOA_PSR_INLINE_CALL step(ring->ray, share, cursor++);
+                                    ++ring;
+                                }
                             }
-                            if (ring + 1 != end && visit.try_pair(ring[0].ray, ring[1].ray, share, cursor)) {
-                                ring += 2;
-                                cursor += 2;
-                            } else {
-                                OOA_PSR_INLINE_CALL visit(ring->ray, share, cursor++);
-                                ++ring;
-                            }
+                            if (end == last) break;
+                            end = last;
+                            share = shares[1];
                         }
-                        if (end == last) break;
-                        end = last;
-                        share = shares[1];
-                    }
+                    });
                 }
             }
 #endif
@@ -410,6 +412,25 @@ inline constexpr auto projections = [] {
     }
     return out;
 }();
+
+// Two rows fit a native vector when a single ray hits a triangle.
+// Store them in output order, reversing the descending inverse rows.
+template<const auto& hull>
+inline constexpr auto triangle_projections = [] {
+    struct alignas(128) Projection {
+        Ray<std::array<double, 2>> low;
+        Vector high;
+        std::array<std::uint8_t, 3> planes;
+    };
+    std::array<Projection, hull.triangles.size()> table{};
+    for (unsigned i = 0; i < table.size(); ++i) {
+        const auto& face = hull.triangles[i];
+        if (!face.sole_triangle) continue;
+        const auto [c, b, a] = face.inverse;
+        table[i] = {{{a.x, b.x}, {a.y, b.y}, {a.z, b.z}}, c, face.pcm_planes};
+    }
+    return table;
+}();
 #endif
 
 // Select the projection directly from the hint before loading any rows.
@@ -422,9 +443,9 @@ inline constexpr unsigned single_face_mask = [] {
     return mask;
 }();
 
-template<class T>
+template<class T, class Planes = std::array<T, 12>>
 struct PowerSum {
-    std::array<T, 12> power{};
+    Planes power{};
     T total{};
 
     struct AllSpeakers {
@@ -481,27 +502,6 @@ struct PowerSum {
             integrate(values, weight, [&](unsigned i) { return pcm_plane(hull.triangles[index].speakers[i]); });
         }
     }
-
-#ifdef OOA_PSR_QUAD
-    // Two rows fit a native vector when a single ray hits a triangle.
-    // Store them in output order, reversing the descending inverse rows.
-    template<const auto& hull>
-    static constexpr auto triangle_projections = [] {
-        struct alignas(128) Projection {
-            Ray<std::array<double, 2>> low;
-            Vector high;
-            std::array<std::uint8_t, 3> planes;
-        };
-        std::array<Projection, hull.triangles.size()> table{};
-        for (unsigned i = 0; i < table.size(); ++i) {
-            const auto& face = hull.triangles[i];
-            if (!face.sole_triangle) continue;
-            const auto [c, b, a] = face.inverse;
-            table[i] = {{{a.x, b.x}, {a.y, b.y}, {a.z, b.z}}, c, face.pcm_planes};
-        }
-        return table;
-    }();
-#endif
 
     template<const auto& hull, bool Fold51 = false, bool Retry = true>
     OOA_PSR_INLINE bool add_face(Ray<T> p, T weight, RayHint* hint) noexcept {
@@ -589,10 +589,9 @@ struct PowerSum {
             hint->first = static_cast<std::uint8_t>(hull.triangles.size());
         return false;
     }
-};
 
-struct Accumulator : PowerSum<double> {
-    OOA_PSR_INLINE void add(std::optional<PsrLayout> layout, Vector p, double weight, RayHint* hint = nullptr) noexcept {
+    OOA_PSR_INLINE void add(std::optional<PsrLayout> layout, Vector p, double weight,
+                            RayHint* hint = nullptr) noexcept requires std::is_same_v<T, double> {
         const auto accumulate = [&](auto gains) { integrate(gains, weight, pcm_plane); };
         if (sparse_triangles && layout && p.z > 0) {
             if (*layout == PsrLayout::surround_7_1_4 && add_face<upper74>(p, weight, hint)) return;
@@ -608,10 +607,22 @@ struct Accumulator : PowerSum<double> {
     }
 };
 
+using Accumulator = PowerSum<double>;
+
 #ifdef OOA_PSR_QUAD
-template<PsrLayout Layout>
+template<PsrLayout Layout, class Sum = Accumulator>
 struct AdjacentRays {
-    Accumulator& sum;
+    Sum& sum;
+
+    // Indexed plane writes can force a load and store of the running
+    // weight on every ray. Only the weights need a column-local sum.
+    // Start from the preceding column to keep each addition in order.
+    OOA_PSR_INLINE void column(auto consume) const noexcept {
+        using Column = PowerSum<double, std::array<double, 12>&>;
+        Column local{sum.power, sum.total};
+        OOA_PSR_INLINE_CALL consume(AdjacentRays<Layout, Column>{local});
+        sum.total = local.total;
+    }
 
     OOA_PSR_INLINE void operator()(Vector p, double w, RayHint* cursor) const noexcept {
         sum.add(Layout, p, w, cursor);

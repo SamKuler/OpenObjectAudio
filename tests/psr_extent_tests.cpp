@@ -446,6 +446,25 @@ void cap_candidate_boundaries() {
 }
 
 template<PsrLayout layout>
+void cap_column_weights() {
+    using namespace ooa::detail::psr;
+    // A partial outer ring has a different per-ray weight. Both grids
+    // must extend the incoming total in bearing order, including on reuse.
+    const CapGrid grid(31., 354.);
+    std::array<RayHint, ExtentScratch::cap> hints{};
+    Accumulator actual;
+    actual.add(layout, direction(-65., 40.), .375);
+    auto reference = actual;
+    for (double az : {17., 17.5}) {
+        const bool restart = az == 17.;
+        grid.samples(az, .125, {hints.data(), restart, restart}, AdjacentRays<layout>{actual}, layout);
+        grid.samples(az, .125, {}, [&](Vector p, double w, RayHint*) { reference.add(layout, p, w); }, layout);
+        if (actual.total != reference.total || actual.power != reference.power)
+            throw std::runtime_error("cap column changed the ordered weight or channel power");
+    }
+}
+
+template<PsrLayout layout>
 void adjacent_faces() {
     using namespace ooa::detail::psr;
     Accumulator scalar, grouped;
@@ -763,6 +782,8 @@ int main() {
         paired_folds<PsrLayout::surround_7_1_4>(equator7, virtual7, folds7);
 #ifdef OOA_PSR_QUAD
         cap_candidate_boundaries();
+        cap_column_weights<PsrLayout::surround_7_1>();
+        cap_column_weights<PsrLayout::surround_7_1_4>();
         adjacent_faces<PsrLayout::surround_7_1>();
         adjacent_faces<PsrLayout::surround_7_1_4>();
 #endif
