@@ -480,6 +480,8 @@ ABI 1.121 起，C 宿主向 `OOA_CAP_MPEGH_FD_SPREAD` 单独查询 `OOA_MPEGH_FD
 
 ### 固定扩散的绝对更新
 
+ABI 1.122 起，C 宿主用 `OOA_CAP_MPEGH_FD_SPREAD` 和 `OOA_MPEGH_FD_FIXED_SPREAD_REFRESH` 查询此组合。Python 对应 `library.can_decode_mpegh_fixed_spread_refresh()`，CLI 对应 `mpegh_fd_fixed_spread_refresh`。
+
 ABI 1.122 起，C 宿主向 `OOA_CAP_MPEGH_FD_SPREAD` 单独查询 `OOA_MPEGH_FD_FIXED_SPREAD_REFRESH`，Python 调用 `library.can_decode_mpegh_fixed_spread_refresh()`，CLI 报告 `mpegh_fd_fixed_spread_refresh`。该标志只用于查询。C 读取器仍使用 `OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD`，混合扩散模式另加 [`OOA_MPEGH_FD_GROUP_SPREAD`](#按组扩散)。
 
 同组有多个对象时，帧内更新可把扩散设为固定。后续动态更新对该组所有对象省略扩散码和扩散差分标志。启用可变优先级时，读完该对象的位置和增益字段后即进入优先级字段。OOA 采用 [Fraunhofer 的字段分类](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/include/vbap_core.h#L113-L133)与[更新顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L320-L391)。

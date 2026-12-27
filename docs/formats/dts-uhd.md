@@ -316,7 +316,9 @@ OOA 在显式 ID 改变时将两组波形独立合成后顺序交付。旧集按
 
 ## 帧边界与时间
 
-`ooa streams inspect dts-uhd`、`dts-ace` 与 `dts-uhd-sync` 在 FTOC 明确传送时间码时输出 `time_code`，保留 36 位整数值，包括零。预测帧沿用音频时钟，省略此字段。[ETSI TS 103 491 `6.4.6.7](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=55) 将时间码关联到编码帧首比特送入解码器的时刻。应用可按来源的时基和回绕规则核对同步点。PCM 的 `start_sample` 仍按已解码的帧推进。
+`ooa streams inspect dts-uhd`、`dts-ace` 与 `dts-uhd-sync` 在 FTOC 明确传送时间码时输出 `time_code`，保留 36 位整数值，包括零。预测帧沿用音频时钟，省略此字段。[ETSI TS 103 491 §6.4.6.7](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf#page=55) 将时间码关联到编码帧首比特送入解码器的时刻。应用可按来源的时基和回绕规则核对同步点。PCM 的 `start_sample` 仍按已解码的帧推进。
+
+[宿主帧时钟](../HOST_API.md#dts-uhd-帧时钟)同时提供定位点和解码后 AU 的时序。ACE 预读和 XLL 峰值缓冲期间，时间码随物理 AU 交付。
 
 [TS 103 491 `3.4、`4.3.3.2、`6.3.7](https://www.etsi.org/deliver/etsi_ts/103400_103499/103491/01.02.01_60/ts_103491v010201p.pdf)允许按块边界跳过字节对齐和元数据保留位。OOA 跳过 ACE 长度字段与第一个按字节提取的载荷之间的对齐位。各流长度、显式填充长度与块大小仍须一致。元数据在声明完整后按 FTOC 进入下一块，保留位可为非零值。
 

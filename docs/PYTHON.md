@@ -528,6 +528,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True, hfr=True) as reader
 
 ABI 1.121 的 `library.can_decode_mpegh_spread_priority()` 对应 `capability_report()["mpegh_fd_spread_priority"]`。使用 `objects=True, spread=True` 读取带动态优先级的三轴绝对更新。所有对象保留各自的轨迹、扩散与增益。
 
+ABI 1.122 的 `library.can_decode_mpegh_fixed_spread_refresh()` 对应 `mpegh_fd_fixed_spread_refresh`。开启 `objects=True, spread=True` 后，[固定扩散的绝对更新](formats/mpegh-main.md#固定扩散的绝对更新)仅归零选中对象的宽度。
+
 ABI 1.118 的 `library.can_decode_mpegh_group_spread()` 对应 `library.capability_report()["mpegh_fd_group_spread"]`。具备这项能力时，`objects=True, spread=True` 自动接收同一场景内采用不同扩散模式的对象组。较早的扩散读取器要求各组使用同一模式。
 
 ABI 1.117 的 `library.can_decode_mpegh_oam_groups()` 对应 `capability_report()["mpegh_fd_oam_groups"]`。`objects=True` 可接收[多组 OAM](formats/mpegh-main.md#多对象组)。各组按自己的周期更新，`signal_index` 与整帧 PCM 槽号一致。
@@ -865,6 +867,8 @@ if library.can_select_dts_exss_presentation() and library.can_decode_dts_native_
 
 原生 Core、ES、96/24、HRA、带 Core 的 XLL、固定高度、HD 对象、独立 XLL 和 Express 呈现要求选定节目只启用一个独立资产。多份资产共同构成一个节目时，使用[多资产混音](#exss-0-多资产混音)。解码器按逻辑 ID 跟踪资产，允许它在相邻 AU 中改变存放顺序。预卷时提交整个复用 AU。`clone()` 和 `reset()` 保留节目索引，切换节目时另建读取器。DTS-UHD 使用[独立的节目选择参数](#dts-uhd-音频呈现选择)。
 
+独立 XLL 单资产节目支持在[完整目录的独立起点换号](formats/dts.md#独立-xll-跨段换号)。同一段只有等待或切换静音时，在段末报告截断。纯预卷段可直接换出。
+
 同时传入 `exss_presentation` 和 `express_presentation`、索引越界或呈现不匹配会抛出 `ValueError`。布尔值和非整数会触发 `TypeError`。解码器可用但库缺少通用选择能力时，显式选择会抛出 `ooa.CapabilityError`，其 `feature` 为 `"dts_exss_presentation_selection"`。Express 也可沿用 [ABI 1.24 的入口](#dts-express-节目选择)，在 ABI 1.42 起同样返回节目和资产编号。
 
 ### ExSS 内嵌 Core 的跨包读取
@@ -898,7 +902,7 @@ if library.can_decode_dts_native_exss_mix():
 
 #### ExSS 异频混音
 
-ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。ABI 1.50 通过同一开关增加 44.1 与 88.2 kHz 的组合。ABI 1.94 支持同一时钟族内多路同时转换，例如 12、48 和 192 kHz。下例检查支持扩展组合所需的版本与能力。各路 AU 时长须一致，输出采样率取最低活动逻辑 ID 对应资产的采样率。重采样先于动态范围压缩和声道路由。同频节目保持即时交付。
+ABI 1.49 起，`exss_mix_resample=True` 允许 48 和 96 kHz 的资产按[OOA 的重采样规则](formats/dts.md#异频资产)混音。ABI 1.50 通过同一开关增加 44.1 与 88.2 kHz 的组合。ABI 1.94 支持同一时钟族内多路同时转换，例如 12、48 和 192 kHz。下例检查支持扩展组合所需的版本与能力。各路 AU 时长须一致，输出采样率取最低活动逻辑 ID 对应资产的采样率。重采样先于动态范围压缩和声道路由。持续同频的节目即时交付。若[分段切换补充资产](formats/dts.md#分段切换补充资产)引入异频转换，读取器会保留一组输入到排空。恢复同频时，本组 FIR 前瞻归零。
 
 ```python
 if library.abi >= (1, 94) and library.can_decode_dts_exss_mix_resample():
@@ -1013,6 +1017,8 @@ with library.dts_reader(presentation="hd_objects_v1") as reader:
 ### DTS-UHD 裸流同步定位
 
 `library.dts_uhd_find_sync(data, *, at_end=False, expected_offset=0)` 接受 `bytes`、`bytearray` 或连续的 `memoryview`。返回的 `DtsUhdSync` 沿用 [C 接口](HOST_API.md#dts-uhd-裸流同步定位)的字段及状态。偏移和长度均按字节计。一次调用直接借用 `bytes`，对其他输入制作一份快照。
+
+ABI 1.122 起，`DtsUhdSync.uhd_clock` 和 `frame.dts_info().uhd_clock` 返回 [`DtsUhdClock`](HOST_API.md#dts-uhd-帧时钟)。时长为 `duration_ticks / rate_hz` 秒。`sync_frame` 标明同步帧，`time_code` 只在本帧显式更新时有值，判断用 `is not None` 以保留零。旧库、其他格式和未找到同步点时，`uhd_clock` 为 `None`。
 
 从裸流中途接入时默认查找第一个完整同步 AU。失步后，窗口可以从上一包开始。把预计的后继帧起点相对窗口首字节的偏移传给 `expected_offset`，取值范围为 0 到窗口字节数，含两端。封装依次选择正好从预计位置开始的同步帧、跨过该位置的同步帧、后续同步帧。非零偏移优先调用 ABI 1.100 的 `dts_uhd_recover_sync`。加载 1.99 库或较短函数表时，封装通过 `dts_uhd_find_sync` 执行同一选择规则。完全位于预计位置之前的帧会跳过。
 
