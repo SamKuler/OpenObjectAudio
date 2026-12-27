@@ -237,7 +237,7 @@ bool Format::compatible_grouping(const Format& previous, LayoutHint hint) const 
     // §3.1 fixes composition within one streamset. Table 9-15 lets a new
     // ID signal its own grouping. Resolve both independently: a stereo
     // pair's implicit order cannot identify two new mono streams.
-    if (streamset_id == previous.streamset_id || activity_mask != previous.activity_mask) return false;
+    if (streamset_id == previous.streamset_id) return false;
     const auto layout = uhd_layout_detail::expand(activity_mask).layout;
     try {
         const auto before = resolve(previous, layout, hint.source).source_for_output;

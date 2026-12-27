@@ -624,6 +624,7 @@ ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32
         }
         auto stage = OOA_STAGE_CARRIER;
         std::span<const ooa::dts::ace::Plane> block;
+        std::optional<AceStream> replacement;
         try {
             const auto packet = ooa::dts::ace::parse_packet(header, chunk.unit, ace.decoder.format(),
                                                              {ace.channel_mask, ace.source()});
@@ -631,24 +632,34 @@ ooa_status process_ace(ooa_dts_reader& r, std::span<const uint8_t> input, uint32
             // header must also agree with the track, before the AU is queued.
             if (header.sync_frame && ace.channel_mask && ooa::dts::uhd_channel_mask(packet.layout) != ace.channel_mask)
                 return fail(r, OOA_CORRUPT, OOA_STAGE_CARRIER, "invalid_ace_channel_mask_mismatch", offset, ahead);
-            if (!ace.info.channel_count) {
-                stage = OOA_STAGE_BINDING;
-                ace.bind(packet);
+            // Prime the new set independently. The pending AU still owns
+            // the old stream order, inverse transforms and matrix rows.
+            if (packet.replaces_layout) {
+                replacement.emplace(ace.options, ace.flags, ace.channel_mask);
+                replacement->probe = ace.probe;
             }
-            if (header.sync_frame && !ace.bind_rem(packet))
+            auto& incoming = replacement ? *replacement : ace;
+            if (!incoming.info.channel_count) {
+                stage = OOA_STAGE_BINDING;
+                incoming.bind(packet);
+            }
+            if (header.sync_frame && !incoming.bind_rem(packet))
                 return fail(r, OOA_UNSUPPORTED, OOA_STAGE_BINDING, "unsupported_ace_rem_row_order", offset, ahead);
             stage = OOA_STAGE_BASE;
-            block = ace.decoder.decode(packet, header.sync_frame);
+            block = incoming.decoder.decode(packet, header.sync_frame);
+            if (replacement) block = ace.decoder.finish();
         } catch (std::string_view error) {
             const auto status = stage == OOA_STAGE_BINDING ? OOA_BINDING_UNRESOLVED
                               : error.starts_with("unsupported_") ? OOA_UNSUPPORTED : OOA_CORRUPT;
             return fail(r, status, stage, error.data(), offset, ahead);
         }
-        if (preroll) return OOA_OK;
         // The first regular AU after preroll finishes the last warm-up
         // block. Only audio queued by regular input has a timeline.
         const auto status = ace.pending_bytes ? emit_ace(r, block, out) : OOA_NEED_INPUT;
-        ace.remember(header);
+        const bool layout_change = replacement.has_value();
+        if (layout_change) ace = std::move(*replacement);
+        if (preroll) return OOA_OK;
+        ace.remember(header, layout_change);
         if (status != OOA_NEED_INPUT || chunk.consumed_bytes == input.size()) return status;
         input = input.subspan(chunk.consumed_bytes);
     }

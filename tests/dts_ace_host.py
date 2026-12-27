@@ -62,6 +62,72 @@ def check_regrouping(host, tool, library):
         check_source_order(library, units, pcm, (None, 2, 4, None, None, None), roles, (2, 0, 1, 4, 5, 3))
 
 
+def check_replacement_layouts(library, tool):
+    # Four complete sets in ID order 1,0,1,0. A single LFE and a single
+    # centre have equal channel counts but incompatible synthesis states.
+    stereo = tuple(ace.frame(ace.spectral(True, pred), True, sync=not pred, set_code='10')
+                   for pred in (False, True))
+    low = ace.lfe_only()[:2]
+    units = stereo + low + (ace.frame(ace.spectral(False, False), False, set_code='10'),
+                            ace.frame(ace.spectral(True, False), True))
+    offsets = list(accumulate(map(len, units), initial=0))
+    # A flat PCM file cannot describe a change in channel count.
+    ace.decode(tool, b''.join(units), reject=True)
+    bass = ace.decode(tool, b''.join(low))[1]
+    pair = ace.expected(True, 2)
+    expected = [((0, 1), [p[:ace.N] for p in pair]), ((0, 1), [p[ace.N:] for p in pair]),
+                ((3,), [bass[:ace.N]]), ((3,), [bass[ace.N:]]),
+                ((2,), ace.expected(False, 1)), ((0, 1), ace.expected(True, 1))]
+
+    def verify(reader, start, chunks):
+        index = start
+        for frame in reader.decode(chunks):
+            with frame:
+                info, meta, scene = frame.info(), frame.ace_info(), frame.copy()
+                roles, planes = expected[index]
+                if ((info.start_sample, info.source_byte_offset) != (index * ace.N, offsets[index])
+                        or meta.binding != 'unique' or meta.coded_roles != roles
+                        or tuple(s.role for s in scene.elements[0].speakers) != roles
+                        or len(scene.planes) != len(planes)):
+                    raise AssertionError((index, info, meta))
+                for ch, reference in enumerate(planes):
+                    ace.compare(scene.planes[ch], reference, ch)
+                index += 1
+        if index != len(units):
+            raise AssertionError(f'last delivered frame {index - 1}')
+
+    with library.dts_reader(presentation='native_ace_v1') as reader:
+        verify(reader, 0, units)
+        for start in (1, 2, 3, 4):
+            reader.reset(start_sample=start * ace.N, source_byte_offset=offsets[start])
+            for unit in units[:start]:
+                reader.preroll(unit)
+            # Clone with one AU waiting for output and five bytes of its
+            # successor in the framer. Resume with different chunk sizes.
+            prefix = units[start] + units[start + 1][:5]
+            if reader.push(prefix) != (len(prefix), None):
+                raise AssertionError('incomplete successor completed the pending ACE frame')
+            rest = units[start + 1][5:] + b''.join(units[start + 2:])
+            with reader.clone(reader.epoch + 1) as copy:
+                verify(copy, start, [rest])
+            verify(reader, start, (rest[i:i + 7] for i in range(0, len(rest), 7)))
+
+    # Neither the old stereo assignment nor the following centre can
+    # label the two pairs in the intervening full mix. Inspect the frames
+    # after drain to catch stale channel bindings on either side.
+    with library.dts_reader(presentation='native_ace_v1', input_mode='access_unit') as reader:
+        old, mixed, last = reader.decode([stereo[0], ace.surround(2, False), units[4]])
+    with old, mixed, last:
+        scene = mixed.copy()
+        if (old.ace_info().coded_roles != (0, 1) or last.ace_info().coded_roles != (2,)
+                or mixed.ace_info().coded_roles != (3, 2, None, None, None, None)
+                or mixed.info().scene_bound or scene.elements):
+            raise AssertionError('ACE role binding crossed a layout change')
+        signals = [*ace.expected(False, 1), *ace.expected(True, 1), *ace.expected(True, 1, 1)]
+        for ch, signal in enumerate(signals, 1):
+            ace.compare(scene.planes[ch], signal, ch)
+
+
 def check_envelope(host, tool):
     # End the prediction chain with coding off, preserving the analytic
     # reference for the first three AUs through the lookahead.
@@ -407,6 +473,7 @@ def main():
             sys.path.insert(0, str(args.python_dir))
         import ooa
         library = ooa.Library(args.library)
+        check_replacement_layouts(library, args.tool)
         if library.abi >= (1, 100):
             check_lfe_recovery(library, args.tool)
 

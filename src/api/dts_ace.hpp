@@ -31,11 +31,12 @@ struct AceStream {
     double pending_gain{1.0};
     std::shared_ptr<const ooa::DtsUhdRem> pending_rem;
     unsigned pending_smoothing{};
+    bool pending_layout_change{};
     std::shared_ptr<const ooa::DtsUhdStaticMetadata> pending_static;
 
     void bind(const ooa::dts::ace::Packet& packet);
     bool bind_rem(const ooa::dts::ace::Packet& sync);
-    void remember(const ooa::DtsUhdFrame& header);
+    void remember(const ooa::DtsUhdFrame& header, bool layout_change);
     ooa::SceneFrameResult scene(std::span<const ooa::dts::ace::Plane> pcm,
                                 uint64_t epoch, int64_t sample) const;
 };

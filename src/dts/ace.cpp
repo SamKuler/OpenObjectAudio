@@ -80,7 +80,11 @@ Packet parse_packet(const DtsUhdFrame& frame, Bytes unit, const Format& previous
         composition(bits, fmt);
         if (frame.sync_frame)
             p.layout = read_layout(unit.subspan(frame.ftoc_bytes, frame.metadata_bytes), fmt, hint);
-        if (previous.rate && !fmt.compatible_grouping(previous, hint))
+        // Tables 7-26 and 9-15. The first packet of a different set can
+        // declare a different bed at a sync point. A fixed-plane consumer
+        // still checks its layout before accepting any of the new audio.
+        p.replaces_layout = replacement && frame.sync_frame && fmt.activity_mask != previous.activity_mask;
+        if (previous.rate && !p.replaces_layout && !fmt.compatible_grouping(previous, hint))
             throw "unsupported_ace_format_change"sv;
     }
 

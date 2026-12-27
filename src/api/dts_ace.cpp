@@ -92,12 +92,13 @@ bool AceStream::bind_rem(const dts::ace::Packet& sync) {
     return true;
 }
 
-void AceStream::remember(const DtsUhdFrame& header) {
+void AceStream::remember(const DtsUhdFrame& header, bool layout_change) {
     pending_bytes = static_cast<uint32_t>(header.frame_bytes);
     pending_time_code = header.time_code;
     pending_gain = decoder.format().object_gain;
     pending_rem = decoder.format().rem;
     pending_smoothing = decoder.format().smoothing_code.value_or(0);
+    pending_layout_change = layout_change;
     pending_static = decoder.format().static_metadata;
     info.sync_frame = header.sync_frame;
     const auto& stats = decoder.allocation_stats();
@@ -123,18 +124,23 @@ SceneFrameResult AceStream::scene(std::span<const dts::ace::Plane> pcm, uint64_t
         if (!bed.layout.empty()) bed.signals.push_back(id);
     }
     ObjectSmoothing smoothing;
+    GainHistoryResets resets;
     if (!bed.layout.empty()) {
         auto& element = data.elements.emplace_back(SceneElement{ElementId{1}, std::move(bed)});
         if (pending_rem) {
             // §7.8.11.22.2: object 256 has one target for the entire AU.
             dts::append_rem(element, *pending_rem, rem_inputs, 0, data.info.sample_count, 1.0);
-            if (pending_smoothing) smoothing.emplace(element.id, dts::smoothing_factor(pending_smoothing));
+            if (pending_smoothing) {
+                smoothing.emplace(element.id, dts::smoothing_factor(pending_smoothing));
+                // A new bed can reuse the same roles at different elevations.
+                if (pending_layout_change) resets.insert(element.id);
+            }
         }
     }
     // Smooth the matrix coefficients, then apply the complete mix's
     // playback gain once to the entire bus, including its separate LFE.
     std::vector<OutputGain> levels;
     if (pending_gain != 1.0) levels.push_back({UINT32_MAX, pending_gain});
-    return SceneFrame::create(data, std::move(smoothing), std::move(levels));
+    return SceneFrame::create(data, std::move(smoothing), std::move(levels), std::move(resets));
 }
 } // namespace host

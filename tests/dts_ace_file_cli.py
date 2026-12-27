@@ -335,6 +335,86 @@ class AceFileTests(unittest.TestCase):
         requests = self.check_ranges(self.movie, pcm, cuts, *hint, target="5.1")
         self.check_snapshot_reads(units, requests)
 
+    def test_replacement_bed_roles(self):
+        # A production hint fixes the first pair to FL/FR in all three
+        # sets. The other pair moves from surrounds to front then rear
+        # heights. The LFE changes position in the declaration too.
+        units = []
+        for mask, code, gain in ((0x0f, "0", None), (0x2b, "10", 54), (0x800b, "0", None)):
+            metadata = b"\x01" + ace.pack("000001110" + f"{mask:016b}" + "0" + ace.gain_bits(gain))
+            units.extend((ace.surround(2, False, metadata=metadata, set_code=code),
+                          ace.surround(2, True, set_code=code)))
+        self.raw.write_bytes(b"".join(units))
+        hint = "--dts-ace-order", "_,_,front_left,_,_,_"
+        # A fixed track mask and a fixed surround hint each conflict
+        # with the second segment. Without hints the pairs are ambiguous.
+        offsets = [sum(map(len, units[:i])) for i in range(len(units))]
+        movie, positions = mp4(track(units, 0x3f))
+        self.movie.write_bytes(movie)
+        fixed = "--dts-ace-order", "_,_,front_left,_,surround_left,_"
+        for source, options, status, byte in ((self.movie, hint, -6, positions[0][2]),
+                                               (self.raw, fixed, -5, offsets[2])):
+            error = self.invoke("inspect", source, *options, reject=True)
+            diag = json.loads(error.splitlines()[0])
+            self.assertEqual((diag["status"], diag["au"], diag["sample"], diag["byte"]), (status, 2, 2048, byte))
+        self.inspect(self.raw, units, offsets, binding="partial", roles=["lfe", "centre"] + [None] * 4)
+        self.reject_render(self.raw, target="5.1.4")
+
+        pcm, report = self.render(self.raw, *hint, target="5.1.4")
+        rows = [r for r in report if r["type"] == "frame"]
+        planes = wave_planes(self.wav)
+        stationary = [*ace.expected(True, 2), *ace.expected(False, 2)]
+        moving = ace.expected(True, 2, 1)
+        for i, pair in enumerate(("surround", "top_front", "top_rear")):
+            gain = 23170 / 32768 if i == 1 else 1
+            roles = ["lfe", "centre", *STEREO, pair + "_left", pair + "_right"]
+            for j in (2 * i, 2 * i + 1):
+                self.assertEqual((rows[j]["ace_coded_roles"], rows[j]["ace_object_gain"]), (roles, gain))
+                self.assertEqual(rows[j]["elements"][0]["speakers"], rows[j]["ace_declared_speakers"])
+            interval = slice(i * 2048, (i + 1) * 2048)
+            for channel, signal in enumerate(stationary):
+                ace.compare(planes[channel][interval], [gain * x for x in signal], channel)
+            for channel in range(4, 10):
+                predicted = moving[channel % 2] if channel // 2 == i + 2 else [0.] * 2048
+                ace.compare(planes[channel][interval], [gain * x for x in predicted], channel)
+            self.assertAlmostEqual(sum(planes[3][interval][:1024]) / 1024, gain * .035, delta=1e-7)
+        cuts = [(4093, 8), (2045, 8), (2048, 1024), (6143, 1), (2045, 8)]
+        requests = self.check_ranges(self.raw, pcm, cuts, *hint, target="5.1.4")
+        self.check_snapshot_reads(units, requests)
+
+    def test_replacement_matrix_history(self):
+        from fixtures import dts_ace_rem as rem
+        # FL/FR retain their role IDs, but a new bed starts a new matrix.
+        # The rightmost row and its signal ID change with the speaker mask.
+        first = rem.metadata("0011", rem.FIRST)
+        second = rem.metadata("1110" + f"{0x2b:016b}", rem.SECOND, smoothing=31)
+        units = (ace.surround(2, False, metadata=first), ace.surround(2, True),
+                 ace.surround(2, False, metadata=second, set_code="10"), ace.surround(2, True, set_code="10"))
+        options = "--dts-ace-order", "_,_,front_left,_,_,_", "--dts-bed-order", "mask"
+        # The sync point alone cannot move the live set's speakers.
+        self.raw.write_bytes(b"".join(units[:2]) + ace.surround(2, False, metadata=second))
+        error = self.invoke("inspect", self.raw, *options, reject=True)
+        diag = json.loads(error.splitlines()[0])
+        self.assertEqual((diag["status"], diag["au"], diag["sample"]), (-4, 2, 2048))
+
+        self.raw.write_bytes(b"".join(units))
+        pcm, _ = self.render(self.raw, *options)
+        front_l, front_r = ace.expected(True, 2)
+        centre, = ace.expected(False, 2)
+        side_l, side_r = ace.expected(True, 2, 1)
+        q = 23170 / 32768
+        head, tail = ([], []), ([], [])
+        for n, (c, l, r, sl, sr) in enumerate(zip(centre, front_l, front_r, side_l, side_r)):
+            weight = 1 - .9999 ** (n + 1)
+            head[0].append(l + q * (c - sl))
+            head[1].append(r + q * (c + sr))
+            tail[0].append(weight * (r - q * c - sr))
+            tail[1].append(weight * (q * c - l))
+        for ch, actual in enumerate(wave_planes(self.wav)):
+            ace.compare(actual[:2048], head[ch], ch)
+            ace.compare(actual[2048:], tail[ch], ch)
+        self.check_ranges(self.raw, pcm, [(2047, 3), (4095, 1), (0, 1)], *options)
+
     def test_partial_and_external_binding(self):
         units = ace.surround(2, False), ace.surround(2, True)
         self.raw.write_bytes(b"".join(units))

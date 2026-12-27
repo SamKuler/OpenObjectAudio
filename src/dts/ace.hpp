@@ -34,6 +34,8 @@ struct Format {
 struct Packet {
     Format format;
     SpeakerLayout layout;
+    // A different stream set starts with its own complete speaker declaration.
+    bool replaces_layout{};
     unsigned header_bytes{}, padding{};
     Bytes lfe;
     std::array<Bytes, 9> payloads{};
