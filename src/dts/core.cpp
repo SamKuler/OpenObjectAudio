@@ -140,6 +140,43 @@ DtsPcmResult CoreDecoder::decode_selected(DtsAccessUnitResult& unit, std::span<c
     return packet_failure(error);
 }
 
+bool CoreDecoder::prime_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> bytes, bool fresh) {
+    if (output_ == Output::hra || uses_xll()) {
+        if (!unit.has_core()) {
+            // Only inactive split tracks need their own packet storage.
+            // Keep the selected payload and its extension offsets together.
+            auto& asset = unit.asset();
+            const auto base = asset.byte_offset;
+            bytes = bytes.subspan(unit.exss_offset + base, asset.byte_count);
+            unit.exss_offset = 0;
+            asset.byte_offset = 0;
+            for (auto& component : std::span(asset.components).first(asset.component_count))
+                component.byte_offset -= base;
+            auto& xll = asset.xll;
+            for (auto* pos : {&xll.navi_offset, &xll.tail_offset, &xll.aligned_tail_offset})
+                if (*pos) *pos -= base;
+        }
+        // A single Core can predict several different extension intervals.
+        // This group advances independently of the active mix.
+        auto result = group_.replay(unit, bytes, 0, true, [&](auto& part, auto packet, bool, auto& pcm) {
+            if (fresh && !group_.independent_start(part)) return false;
+            fresh = false;
+            pcm = decode_asset(part, packet, true, &group_);
+            return static_cast<bool>(pcm);
+        });
+        return group_.pending() || result;
+    }
+    // For an unextended Core the entire window can be synthesized once.
+    const auto count = span_.count() + 1;
+    if (!span_.push(unit, bytes).empty()) return false;
+    if (span_.pending()) return true;
+    if (fresh && (unit.core.bytes[10] & 1)) return false;
+    unit.hd.duration_samples *= count;
+    const auto pcm = decode_asset(unit, bytes, true);
+    if (count > 1) span_.reset();
+    return static_cast<bool>(pcm);
+}
+
 DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> bytes,
                                        bool preroll, CoreGroup* group) try {
     const bool split = group && !unit.has_core() && unit.asset().components[0].kind == DtsHdComponentKind::core;

@@ -55,6 +55,14 @@ bool CoreGroup::collect(const DtsAccessUnitResult& unit, Bytes bytes, unsigned m
     return !waiting;
 }
 
+bool CoreGroup::independent_start(const DtsAccessUnitResult& unit) const noexcept {
+    // Table 5-1. HFLAG may be in a later packet of a split Core.
+    if (unit.has_core()) return !(unit.core.bytes[10] & 1);
+    return std::ranges::any_of(windows_, [&](const Window& w) {
+        return w.id == unit.asset().index && w.first == index_ && !(w.data[10] & 1);
+    });
+}
+
 CoreBands CoreGroup::slice(DtsAccessUnitResult& unit, CoreSubbands& decoder) {
     const auto id = unit.asset().index;
     auto& window = *std::ranges::find_if(windows_, [&](const Window& w) {

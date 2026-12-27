@@ -440,7 +440,7 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
     };
     std::array<Timing, 32> timings; // Four ExSS layers, eight logical asset IDs each.
     ooa::dts::ExssSelection selection{presentation};
-    unsigned mix_rate{}, active_assets{};
+    unsigned mix_rate{}, buffered_assets{};
     try {
         for (;;) {
             const auto bytes = probe ? probe->next() : raw.next().unit;
@@ -480,11 +480,29 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
                     throw ooa::dts::FileError({}, "DTS-HD mixing requires a multi-asset programme",
                                               ooa::dts::FileError::Kind::unsupported);
                 if (!mix_rate) mix_rate = probe ? probe->sample_rate() : dts_hd_unit(bytes, presentation).rate;
-                // A re-entering voice starts with a new XLL queue. Bytes
-                // prefetched in a retired interval belong to that interval.
-                for (auto left = active_assets & ~mask; left; left &= left - 1)
+                // MA prefetch follows its Core across inactive intervals.
+                // Only selected assets participate in the readiness test.
+                auto buffered = mask;
+                for (const auto &asset : std::span(unit.hd.assets).first(unit.hd.asset_count)) {
+                    const auto bit = 1u << asset.index;
+                    using enum ooa::DtsHdComponentKind;
+                    if ((mask & bit) || !(asset.component_mask & static_cast<unsigned>(xll)) ||
+                        !(asset.component_mask & (1u | static_cast<unsigned>(core)))) continue;
+                    auto part = unit;
+                    if (!ooa::dts::ExssSelection::select_asset(part, bytes, asset.index).empty()) continue;
+                    auto &timing = timings[asset.index];
+                    try {
+                        timing.buffer.select(part.asset(), bytes.subspan(part.exss_offset));
+                        timing.acquired = false;
+                        buffered |= bit;
+                    } catch (std::string_view) {
+                        // The reader diagnoses interrupted history on re-entry.
+                        timing = {};
+                    }
+                }
+                for (auto left = buffered_assets & ~buffered; left; left &= left - 1)
                     timings[std::countr_zero(left)] = {};
-                active_assets = mask;
+                buffered_assets = buffered;
                 mixed_xll(unit, bytes, mask, acquire);
                 if (!frames) throw ooa::dts::FileError({}, "XLL start requires an active XLL asset",
                                                        ooa::dts::FileError::Kind::unsupported);

@@ -7,6 +7,9 @@ from typing import Union
 
 from .dts_embedded import CLOCKS, RATE_FIELDS, asset, bits, layers, reference_clock, split
 
+GROUPS = {1: 1, 2: 2, 6: 15, 7: 0x1f, 8: 0x84b}
+COUNTS = {mask: n for n, mask in GROUPS.items()}
+
 
 @dataclass(frozen=True)
 class Direct:
@@ -39,7 +42,7 @@ def descriptor(index, channels, navigation, control, outputs, mapped, rate, drc,
     code, _ = RATE_FIELDS[rate]
     body = bits((3, index), (3, 0), (5, pcm_bits - 1), (4, code), (8, channels - 1), (1, mapped))
     if mapped:
-        groups = {1: 1, 2: 2, 6: 15, 8: 0x84b}[channels]
+        groups = GROUPS[channels]
         body += '0' * ((channels > 2) + (channels > 6))
         body += bits((1, 1), (2, 2), (12, groups)) if speaker_mask else '0'
         body += '000'  # No speaker remapping.
@@ -87,7 +90,7 @@ def mix_au(cores, controls, *, channels=None, order=None, masks=(3, 1, 2), layou
         versions = [1] * len(cores)
     if order is None:
         order = range(len(cores))
-    outputs = [{1: 1, 2: 2, 15: 6, 0x84b: 8}[layout] for layout in layouts]
+    outputs = [COUNTS[layout] for layout in layouts]
     # A prebuilt asset may provide other extensions via asset(..., static=False).
     # Its first two bits are the DRC and dialnorm flags replaced by descriptor().
     parts = [item if isinstance(item, tuple) else asset(item, static=False) for item in cores]

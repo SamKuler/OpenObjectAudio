@@ -3,7 +3,7 @@
 import argparse
 from binascii import crc_hqx
 from pathlib import Path
-from struct import pack
+from struct import iter_unpack, pack
 import subprocess
 import sys
 import tempfile
@@ -15,7 +15,7 @@ from dts_hd_mp4_cli import hd
 from dts_mp4_cli import clip, rows
 from dts_mp4_fixture import Track
 from fixtures.dts_embedded import alignment_parts, asset, bits, core_parts, low_rate_core, multiplex, omit_static, split
-from fixtures.dts_mix import Direct, Matrix, mix_au, with_timecode
+from fixtures.dts_mix import Direct, Matrix, mix_au, with_timecode, xll_parts
 
 
 def substream(parts, controls, *programmes, **kwargs):
@@ -48,14 +48,14 @@ class Substreams(unittest.TestCase):
         cls.cores = hd(cls.root / 'core-varying.dts', repeat=3).samples[:8]
         cls.ma = hd(cls.root / 'ma-stereo.dts', repeat=2).samples
 
-    def decode(self, units, programme=0, *, skip=0, reject=False):
+    def decode(self, units, programme=0, *, skip=0, reject=False, mode='dts-mix'):
         src, dest = self.root / 'mix.dts', self.root / 'out.f32'
         src.write_bytes(b''.join(units))
         dest.unlink(missing_ok=True)
-        opts = ['--presentation', str(programme)]
+        opts = ['--presentation', str(programme)] if mode == 'dts-mix' else []
         if skip:
             opts += ['--preroll', str(skip)]
-        result = subprocess.run([args.streams, 'decode', 'dts-mix', src, dest, *opts],
+        result = subprocess.run([args.streams, 'decode', mode, src, dest, *opts],
                                 text=True, capture_output=True)
         if reject:
             self.assertEqual(result.returncode, 1, result.stderr)
@@ -571,6 +571,169 @@ class Substreams(unittest.TestCase):
                                              (mask, mask & 256, mask & 256, 40 if mask & 256 else 0))
                             pcm.extend(b''.join(pack('<ff', *v) for v in zip(*scene.planes)))
                 self.assertEqual(pcm, expected[512 * skip * 8:])
+
+    def check_ma_error(self, units, first, status='unsupported'):
+        # A failure discovered when a group closes belongs to its
+        # first active interval, including its physical byte offset.
+        if not args.library:
+            self.decode(units, reject=True)
+            return
+        lib = ooa.Library(args.library)
+        with lib.dts_reader(input_mode='access_unit', presentation='native_exss_mix_v1',
+                            exss_presentation=0) as reader:
+            with self.assertRaises(ooa.Error) as failure:
+                for frame in reader.decode(units):
+                    frame.release()
+            error = failure.exception
+            self.assertEqual(error.status_name, status)
+            where = error.diagnostic
+            self.assertEqual((where['access_unit'], where['sample'], where['byte']),
+                             (first, first * 512, sum(map(len, units[:first]))))
+
+    def test_ma_reentry_without_local_sync(self):
+        # The two residuals are due on AUs 2 and 6. Their first bytes
+        # arrive in inactive intervals. Change the Core amplitude so
+        # dropping or repeating a synthesis window changes the result.
+        ma = tuple(core + unit[len(core):] for core, unit in zip(self.cores, self.ma))
+        xll = [split(unit)[1] for unit in ma]
+        contributions = ((xll[2][:4], 0, 2), (xll[2][4:12], None, 0), (xll[2][12:], None, 0),
+                         (xll[3] + xll[4][:4], 0, 0), (xll[4][4:] + xll[5][:4], len(xll[4])-4, 1),
+                         (xll[5][4:] + xll[6][:4], len(xll[5])-4, 1), (xll[6][4:], None, 0), (xll[7], 0, 0))
+        masks = (5, 9, 6, 6, 5, 5, 3, 3)
+        other = asset(b'', kind=17, static=False, extra=xll[0])
+        swap = Matrix(0, ((0, 61), (61, 0)))
+
+        def programme(fault=None, switch=False):
+            packets = []
+            for i, (payload, offset, delay) in enumerate(contributions):
+                # A stream change drops the old prefix. The next sync
+                # is due on AU 5 and the Core history stays continuous.
+                if switch and i == 4:
+                    payload, offset = xll[5][:4], 0
+                if fault == 'buffer' and i == 4:
+                    # Corrupt the header after its earlier sync prefix.
+                    # The next local sync remains valid.
+                    payload = payload[:6] + bytes([payload[6] ^ 1]) + payload[7:]
+                part = asset(self.cores[i], kind=21, static=False, extra=payload, offset=offset,
+                             delay=delay, stream_id=3 if switch and i >= 4 else 0)
+                control = swap if i == 6 and fault != 'controls' else None
+                mute = Direct(0, secondary=False)
+                order = tuple((i+j) % 4 for j in range(4))
+                layer = mix_au((other, part, other, other), (None, control, mute, mute),
+                               masks=(masks[i],), order=order)
+                # One absent stamp across midnight. Check both the gap
+                # and the first returning interval against elapsed ticks.
+                stamp = ((i-5) * 512 + int(i == fault)) % (86400 * 48000)
+                packets.append(layer if i == 5 else with_timecode(layer, stamp))
+            return packets
+
+        units = programme()
+        _, full = self.decode(ma, mode='dts-xll-core')
+        bed = full[:4096] * 2
+        switched = b''.join(pack('<ff', right, left) for left, right in iter_unpack('<ff', full[6*4096:]))
+        expected = bed + full[2*4096:4*4096] + bed + switched
+        # The waiting MA has never been selected. It owns neither the
+        # compatible fallback count nor an unfinished delivery at EOF.
+        meta, prefix = self.decode(units[:2])
+        self.assertEqual((meta['exss_xll']['asset_mask'], meta['fallback_units']), (13, 0))
+        self.assertEqual(prefix, bed)
+        # Selecting that same incomplete asset before the cut must
+        # still close its initial delay before retiring it.
+        first = asset(self.cores[0], kind=21, static=False, extra=xll[2][:4], delay=2)
+        self.check_ma_error([mix_au((other, first), (None, Direct(0)), masks=(3,)), units[1]], 1, 'truncated')
+        self.assertEqual(self.decode(programme(switch=True))[1], expected)
+        for skip in (0, 2, 6):
+            report, pcm = self.decode(units, skip=skip)
+            self.assertEqual(report['fallback_units'], 0)
+            self.assertEqual(pcm, expected[skip*4096:])
+
+        for fault in ('buffer', 'controls', 4, 6):
+            with self.subTest(fault=fault):
+                invalid = programme(fault)
+                self.assertEqual(self.decode(invalid[:6])[1], expected[:6*4096])
+                self.check_ma_error(invalid, 6)
+
+        if args.library:
+            lib = ooa.Library(args.library)
+            with lib.dts_reader(input_mode='access_unit', presentation='native_exss_mix_v1',
+                                exss_presentation=0, start_sample=-19, source_byte_offset=37) as reader:
+                for unit in units[:6]:
+                    reader.preroll(unit)
+                clone = reader.clone(7)
+            with clone:
+                pcm = bytearray()
+                for i, frame in enumerate(clone.decode(units[6:])):
+                    with frame:
+                        info, meta = frame.info(), frame.dts_info()
+                        self.assertEqual((info.epoch, info.start_sample, info.source_byte_offset),
+                                         (7, i*512-19, 37 + sum(map(len, units[6:6+i]))))
+                        self.assertEqual((meta.exss_asset, meta.exss_asset_mask, meta.exss_xll.core_mask),
+                                         (0, 3, 0))
+                        pcm.extend(b''.join(pack('<ff', *row) for row in zip(*frame.copy().planes)))
+                self.assertEqual(pcm, switched)
+
+    def test_ma_common_xll_start(self):
+        if not args.cli:
+            self.skipTest('requires file CLI')
+        # The programme selects ID 0 and ID 2 during prefetch. At AU 1
+        # IDs 0 and 1 both have a complete frame without a local sync.
+        lead = xll_parts(self.ma[:2], kind=17) + xll_parts(self.ma[3:4], kind=17, buffered=False)
+        ma = xll_parts(self.ma[1:3]) + xll_parts(self.ma[3:4], buffered=False)
+        extra = asset(b'', kind=17, static=False, extra=split(self.ma[0])[1])
+        source, target = self.root / 'common.dts', self.root / 'mix.wav'
+        for damaged in (False, True):
+            units = []
+            for i, (a, b) in enumerate(zip(lead, ma)):
+                if damaged and not i:
+                    b = b[0], b'\x00' + b[1][1:]  # Broken inactive Core sync.
+                active = 5 if damaged or not i else 3
+                units.append(mix_au((a, b, extra), (None, Direct(0), Direct(0, secondary=False)),
+                                    masks=(active,)))
+            _, expected = self.decode(units, skip=1)
+            for n in (2, 3):
+                with self.subTest(damaged=damaged, length=n):
+                    source.write_bytes(b''.join(units[:n]))
+                    proc = subprocess.run([args.cli, 'render', source, '--dts-native-mix', '--presentation', '0',
+                                           '--dts-start-at-xll', '--target', '2.0', '--overwrite', '-o', target],
+                                          capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(wav_payload(target), expected[:(n-1)*4096])
+
+    def test_ma_reentry_after_split_core(self):
+        # Reassemble eight inactive intervals before the next FL residual.
+        # The other programme still delivers one AU at a time in the gap.
+        shifted = self.ma[2:] + self.ma[:2]
+        ma = tuple(core + unit[len(core):] for core, unit in zip(self.cores * 2, shifted * 2))
+        _, full = self.decode(ma, mode='dts-xll-core')
+        other = asset(b'', kind=17, static=False, extra=split(self.ma[0])[1])
+        mute = Direct(0, secondary=False)
+        start = mix_au((other, other), (None, mute), masks=(3,))
+        bed = full[2*4096:3*4096]
+        expected = bed * 9 + full[8*4096:]
+        for distance in (2, 4, 8):
+            with self.subTest(distance=distance):
+                parts = alignment_parts(ma, distance, buffered=True, mix=True)
+
+                def packet(i, part):
+                    return mix_au((other, other, part), (None, mute, Direct(0)),
+                                  masks=(3 if i < 8 else 5,), order=(i % 3, (i+2) % 3, (i+1) % 3))
+
+                units = [start] + [packet(i, part) for i, part in enumerate(parts)]
+                self.assertEqual(self.decode(units[:8])[1], bed * 8)
+                for skip in (8, 9, 10):
+                    report, pcm = self.decode(units, skip=skip)
+                    self.assertEqual(report['fallback_units'], 0)
+                    self.assertEqual(pcm, expected[skip*4096:])
+
+                # This late arrival's first fragment has only the sync
+                # word. HFLAG in the second fragment requires prior state.
+                header, payload = parts[1]
+                predicted = bytearray(payload)
+                predicted[10-4] |= 1
+                for i, bad in ((2, packet(1, (header, predicted))), (5, start)):
+                    broken = units[:i] + [bad] + units[i+1:]
+                    self.assertEqual(self.decode(broken[:9])[1], bed * 9)
+                    self.check_ma_error(broken, 9)
 
     def test_mix_primary_replacement(self):
         # Replace a complete bed at a declared segment boundary. The

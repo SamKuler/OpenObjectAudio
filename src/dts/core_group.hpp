@@ -92,6 +92,8 @@ public:
         return output;
     }
 
+    bool independent_start(const DtsAccessUnitResult& unit) const noexcept;
+
     // Bind the interval before checking extension clocks or selecting a
     // residual reference. Decode the entire predictor window exactly once.
     CoreBands slice(DtsAccessUnitResult& unit, CoreSubbands& decoder);

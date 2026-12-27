@@ -12,6 +12,7 @@ import tempfile
 import unittest
 
 from cli_tests import wav_payload
+from dts_hd_mp4_cli import hd
 from dts_mp4_cli import rows
 from dts_standalone_xll_cli import standalone
 from fixtures.dts_mix import Direct, mix_au, xll_parts
@@ -170,6 +171,52 @@ class MixSets(unittest.TestCase):
             root = Path(temp)
             subprocess.run([args.fixture, root], check=True, stdout=subprocess.DEVNULL)
             check_loro(self, root / 'ma-loro.dts', 24, residual=True)
+
+    def test_ma_core_location_change(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run([args.fixture, root], check=True)
+
+            def decode(mode, units, *options):
+                src, dst = root / f'{mode}.dts', root / f'{mode}.f32'
+                src.write_bytes(b''.join(units))
+                command = [args.streams, 'decode', f'dts-{mode}', src, dst, *options]
+                report, = rows(subprocess.check_output(command, text=True))
+                data = dst.read_bytes()
+                dst.unlink()
+                return data, report
+
+            # The leading AU primes XLL. The residual at AU 3 needs the
+            # variable Core history and the sync sent while ID 0 was off.
+            ma = hd(root / 'ma-stereo.dts').samples
+            cores = hd(root / 'core-varying.dts', repeat=2).samples
+            track = tuple(c + au[len(c):] for c, au in zip(cores, ma[:1] + ma))
+            # Both tracks share the first compatible Core. Subsequent
+            # amplitudes differ, so ID 1 cannot supply ID 0's history.
+            other = cores[:1] + cores[2:]
+            lossless, _ = decode('xll-core', track)
+            alternate, _ = decode('core', other)
+            parts = {kind: xll_parts(track, kind=kind) for kind in (14, 21)}
+            masks = (5, 5, 6, 5, 5)
+            # Construction 14 references the preceding Core (0x201).
+            # Construction 21 carries it in the same asset as XLL (0x210).
+            for start, end in ((14, 21), (21, 14)):
+                for switch in (2, 3):
+                    with self.subTest(start=start, switch=switch):
+                        units = []
+                        for i, mask in enumerate(masks):
+                            kind = start if i < switch else end
+                            prefix = cores[i] if kind == 14 else b''
+                            packet = mix_au((parts[kind][i], other[i], cores[0]),
+                                            (None, None, Direct(0, secondary=False)),
+                                            order=(1, 2, 0) if i % 2 else (0, 2, 1), masks=(mask,))
+                            units.append(prefix + packet)
+                        pcm, report = decode('mix', units, '--presentation', '0')
+                        self.assertEqual((report['frames'], report['fallback_units']), (512 * len(masks), 1))
+                        for i, mask in enumerate(masks):
+                            span = slice(i * 512 * 8, (i + 1) * 512 * 8)
+                            reference = alternate if i == 0 or mask == 6 else lossless
+                            self.assertTrue(pcm[span] == reference[span], f'PCM mismatch at AU {i}')
 
     def test_hierarchy_versions(self):
         # The selected C moves from outside the primary group to between

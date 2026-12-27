@@ -32,6 +32,9 @@ public:
     [[nodiscard]] DtsPcmResult decode(std::span<const std::uint8_t> access_unit, bool preroll = false);
     [[nodiscard]] DtsPcmResult decode_selected(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au,
                                                bool preroll);
+    // Advance a continuously transmitted, inactive mix asset without
+    // contributing to the current presentation's delivery window.
+    bool prime_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool fresh);
     [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll,
                                             CoreGroup* group = nullptr);
     bool fixed_heights() const noexcept {

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 
+import dts_xxch_reference_extensions as extensions
 from cli_tests import matroska_tracks, wav_payload
 from dts_express import tonal, wrap
 from dts_express_container import mkv_entry, movie
@@ -1504,6 +1505,128 @@ class MixedAudio(unittest.TestCase):
             with self.subTest(unmapped=unmapped):
                 self.compare(units, expected, mask=7, relative=0)
                 self.compare(units, expected[12 * 512:], mask=7, preroll=12, relative=0)
+
+    def test_returning_hra_beds(self):
+        # ID 0 has a preceding Core and two XXCH sets in alternating
+        # order. ID 1 carries one XXCH per AU of each split Core.
+        groups = ((2, 6), (8, 5), (4, 6), (2, 5), (2, 6))
+        masks = [mask for width, mask in groups for _ in range(width)]
+        first = [extensions.unit(i, 7, 'none', 48000, external=True, es=False, split=True)
+                 for i in range(len(masks))]
+        second = hd(self.root / 'xxch-5.dts').samples * 6
+        parts = []
+        for width, _ in groups:
+            start = len(parts)
+            parts.extend(alignment_parts(second[start:start + width], width, kind=20, channels=8, mix=True))
+        a, b = [frames(self.decode(source, mode='hra')[1], 8) for source in (first, second)]
+        self.assertTrue(all(any(x) and any(y) and x != y for x, y in zip(zip(*a), zip(*b))))
+        expected = [x if masks[i // 512] & 1 else y for i, (x, y) in enumerate(zip(a, b))]
+        units = []
+        for i, ((base, xxch), stem, mask) in enumerate(zip(map(split, first), parts, masks)):
+            main = asset(base, kind=5, static=False, extra=xxch)
+            layer = mix_au((main, stem, self.cores[i % 3]), (None, None, Direct(0, secondary=False)),
+                           channels=(8, 8, 2), layouts=(0x84b,), order=(2, 0, 1) if i % 2 else (1, 2, 0),
+                           masks=(mask,))
+            units.append(base + layer)
+        report = self.compare(units, expected, mask=7, last_primary=1, relative=0)
+        self.assertEqual(report['speakers'], ['FL', 'FR', 'FC', 'LFE', 'Lss', 'Rss', 'Lsr', 'Rsr'])
+        self.compare(units, expected[16 * 512:], mask=6, preroll=16, relative=0)
+
+    def test_returning_core_extensions(self):
+        # The leading Core carries either XCh or X96. The alternate
+        # primary has the same roles at 48 kHz, with BC in an XXCH set
+        # for the 6.1 programme. Only its audible run enters the FIR.
+        masks = (5, 6, 6, 5, 5)
+        bases = [extensions.unit(i + 1, 5, 'none', 48000, external=True, es=False) for i in range(len(masks))]
+        for count, layer, mode, components, layout in ((6, 'none', 'es', 9, 0x1f), (5, 'x96', '96-24', 5, 15)):
+            main = [extensions.unit(i, count, layer, 48000, external=False, es=True) for i in range(len(masks))]
+            if mode == 'es':
+                stems, reference = [], []
+                head = bits((3, 0), (1, 1), (1, 0)) + extensions.coding(1)
+                for i, core in enumerate(bases):
+                    group = extensions.set_header(head) + extensions.byte_pack(extensions.low((5,), i + 1))
+                    rear = extensions.xxch_frame([group], 7, 0x3f)
+                    rear += bytes(-len(rear) % 4)
+                    stems.append(asset(core, kind=20, static=False, extra=rear))
+                    reference.append(extensions.embed_xxch(core, rear))
+                alt = frames(self.decode(reference, mode='hra')[1], 7)[512:1536]
+                rate, ticks, lookahead = 48000, 512, 0
+            else:
+                stems = bases
+                alt = resample(self.source(bases)[512:1536], 48000, 96000)
+                rate, ticks, lookahead = 96000, 1024, 80
+            info, data = self.decode(main, mode=mode)
+            expected = list(frames(data, count + 1))
+            expected[ticks:3 * ticks] = alt
+            descriptor = (bits((4, 0), (12, components)), bytes(4))
+            for order in ((2, 1), (1, 0, 2)):
+                with self.subTest(mode=mode, order=order):
+                    units = [a + mix_au((descriptor, b, c), (None, None, Direct(0, secondary=False)),
+                                        channels=(count + 1, count + 1, 2), rates=(rate, 48000, 48000),
+                                        layouts=(layout,), masks=(mask,), order=order)
+                             for a, b, c, mask in zip(main, stems, self.cores * 2, masks)]
+                    report = self.compare(units, expected, mask=7, ticks=ticks, rate=rate,
+                                          lookahead=lookahead, relative=1e-6 if lookahead else 0)
+                    self.assertEqual(report['speakers'], info['speakers'])
+                    self.compare(units, expected[3 * ticks:], mask=5, preroll=3, ticks=ticks,
+                                 rate=rate, lookahead=lookahead, relative=0)
+
+    def test_returning_hra_control_and_history(self):
+        source = hd(self.root / 'xxch-5.dts').samples * 2
+        parts = alignment_parts(source, 2, kind=20, channels=8, mix=True)
+        # Table 7-10 orders the rear pair before the side pair.
+        silent = ((0, 0),) * 2
+        rear = Matrix(0, silent * 2 + IDENTITY + silent)
+        side = Matrix(0, silent * 3 + IDENTITY[::-1])
+
+        def programme(*, damage=False, omit=False, changed=False, jump=6, send=side):
+            result = []
+            for i, (core, aux, part) in enumerate(zip(self.cores * 2, self.alt * 2, parts)):
+                if i == 2 and damage:
+                    # The four-byte Core sync precedes the XXCH header.
+                    nav, body = part
+                    part = nav, body[:12] + bytes([body[12] ^ 1]) + body[13:]
+                control = rear if i == 0 else send if i == 4 else None
+                layer = mix_au((core, aux, part), (None, Direct(0, secondary=False), control),
+                               channels=(2, 2, 8), order=(0, 1) if omit and i == 3 else (2, 0, 1),
+                               masks=(3 if i in (2, 3) else 7,), pcm_bits=(24, 24, 16 if changed and i == 3 else 24))
+                result.append(with_timecode(layer, (i + (i >= jump)) * 512))
+            return result
+
+        hra = frames(self.decode(source, mode='hra')[1], 8)
+        bed = self.source(self.cores * 2)
+        expected = [x[6:] for x in hra[:1024]] + list(bed[1024:2048]) + [(x[5], x[4]) for x in hra[2048:]]
+        self.compare(programme(), expected, mask=7, relative=0)
+        self.compare(programme(), expected[2048:], mask=7, preroll=4, relative=0)
+        for issue in (dict(damage=True), dict(omit=True), dict(changed=True), dict(send=None),
+                      dict(jump=3), dict(jump=5)):
+            with self.subTest(issue=issue):
+                units = programme(**issue)
+                self.compare(units[:4], expected[:2048], mask=7, relative=0)
+                for skip in (0, 4):
+                    self.decode(units, '--presentation', '0', '--preroll', str(skip), reject=True)
+
+    def test_late_split_hra(self):
+        # ID 2 starts just after a clock discontinuity. Its first AU
+        # contains only a Core sync and XXCH. HFLAG arrives one AU later.
+        source = (hd(self.root / 'xxch-5.dts').samples * 2)[:4]
+        parts = alignment_parts(source, 2, kind=20, channels=8, mix=True)
+        expected = [x[6:] for x in frames(self.decode(source, mode='hra')[1], 8)]
+        a, b, _ = self.cores
+        rear = Matrix(0, ((0, 0),) * 4 + IDENTITY + ((0, 0),) * 2)
+        controls = (None, Direct(0, secondary=False), rear)
+        start = with_timecode(mix_au((a, b), controls[:2], masks=(3,)), 0)
+        for inactive in (0, 2):
+            units = [start]
+            for i, part in enumerate(parts):
+                layer = mix_au((a, b, part), controls, channels=(2, 2, 8), masks=(3 if i < inactive else 7,))
+                units.append(with_timecode(layer, (i + 2) * 512))
+            self.compare(units, expected[512 * inactive:], mask=7, preroll=1 + inactive, relative=0)
+            nav, body = parts[1]
+            pred = nav, body[:6] + bytes([body[6] | 1]) + body[7:]
+            layer = mix_au((a, b, pred), controls, channels=(2, 2, 8), masks=(3 if inactive else 7,))
+            units[2] = with_timecode(layer, 1536)
+            self.decode(units, '--presentation', '0', '--preroll', str(1 + inactive), reject=True)
 
     def test_new_core_clock_origin(self):
         a, b, c = self.cores
