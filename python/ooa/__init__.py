@@ -690,6 +690,11 @@ class Library:
         return self.abi >= (1, 123) and bool(self._capability(
             FEATURES.index("mpegh_fd_hoa"), required_flags=MPEGH_FD_METADATA_AT_END).supported)
 
+    def can_decode_mpegh_variable_hoa_at_end(self) -> bool:
+        """Whether dependent HOA fragments can hold variable slot endpoints until completion."""
+        return self.abi >= (1, 128) and bool(self._capability(
+            FEATURES.index("mpegh_fd_hoa_variable"), required_flags=MPEGH_FD_METADATA_AT_END).supported)
+
     def can_decode_mpegh_fixed_spread_refresh(self) -> bool:
         """Whether absolute OAM updates can refresh fixed nonzero spread."""
         return self.abi >= (1, 122) and bool(self._capability(
@@ -1293,6 +1298,7 @@ class Library:
                 "mpegh_fd_spread_priority": self.can_decode_mpegh_spread_priority(),
                 "mpegh_fd_oam_at_end": self.can_decode_mpegh_oam_at_end(),
                 "mpegh_fd_hoa_at_end": self.can_decode_mpegh_hoa_at_end(),
+                "mpegh_fd_hoa_variable_at_end": self.can_decode_mpegh_variable_hoa_at_end(),
                 "mpegh_fd_fixed_spread_refresh": self.can_decode_mpegh_fixed_spread_refresh(),
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_active_downmix": self.can_decode_mpegh_active_downmix(),
@@ -1415,7 +1421,8 @@ class Library:
         spread modes when available (ABI 1.118). Use hoa=True alone for an LC ACN/N3D
         sound field (first order in ABI 1.76, up to third order in ABI 1.82).
         Enable metadata_at_end only for sources that apply fragmented OAM
-        or fixed ambient HOA updates on the completing AU (OOA, ABI 1.123).
+        or HOA updates on the completing AU (OOA, ABI 1.123). For variable
+        HOA slots, first check can_decode_mpegh_variable_hoa_at_end() (ABI 1.128).
         This also enables directional synthesis when mpegh_fd_hoa_directions
         is available (ABI 1.83), and direct scalar vectors and layouts
         without fixed slots with mpegh_fd_hoa_vectors (ABI 1.87).

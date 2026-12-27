@@ -156,17 +156,29 @@ public:
         has_prediction_ = prediction;
         // An absolute header refreshes the gain, not the interpolation history.
         for (std::size_t ch = 0; ch < slots_.size(); ++ch)
-            update(slots_[ch], assignments[ch], columns[ch]);
+            update(slots_[ch], assignments[ch], &columns[ch]);
         ambient_state_ = assigned;
         has_vector_ = has_vector;
     }
 
-    // OOA completion-AU timing: a fixed field between fragments is
-    // equivalent to coding zero gain changes from the previous endpoints.
-    void hold_ambient() {
-        using namespace std::string_view_literals;
-        if (!slots_.empty()) throw "unsupported fragmented MPEG-H HOA with variable transports"sv;
+    // OOA completion-AU timing. Finish the preceding transitions once,
+    // then keep the resulting bindings and gains until a block completes.
+    void hold() noexcept {
         for (auto& g : gains_) g.first = g.last;
+        had_prediction_ = has_prediction_;
+        AmbientState held{};
+        for (auto& slot : slots_) {
+            auto next = slot.current;
+            if (next.kind == Kind::ambient) {
+                if (next.transition == Transition::leaving) next = {};
+                else held[next.index] = next.transition = Transition::continuing;
+            } else if (next.kind == Kind::vector) {
+                next.transition = Transition::continuing;
+            }
+            update(slot, next, nullptr);
+        }
+        // update() still needs the old ambient mask for the vector endpoints.
+        ambient_state_ = held;
     }
 
     // In-place on one complete 1024-sample interleaved AU, before truncation.
@@ -563,7 +575,9 @@ private:
         return {Kind::ambient, fixed_ + index, transition};
     }
 
-    void update(Slot& slot, Assignment next, const Row& weights) const noexcept {
+    // Without a completed payload, prediction stays on its current column
+    // and a vector starts and ends at its previous effective endpoint.
+    void update(Slot& slot, Assignment next, const Row* weights) const noexcept {
         const auto prior = slot.current;
         slot.current = next;
         if (had_prediction_ || has_prediction_) {
@@ -571,7 +585,8 @@ private:
             // transport. Reassignment to an ambient or empty slot ends it.
             slot.previous_prediction = next.kind == Kind::direction || next.kind == Kind::vector
                 ? slot.prediction : Row{};
-            slot.prediction = next.kind == Kind::direction ? weights : Row{};
+            if (next.kind != Kind::direction) slot.prediction = {};
+            else if (weights) slot.prediction = *weights;
         }
         slot.switched = (prior.kind == Kind::direction && next.kind == Kind::vector) ||
                         (prior.kind == Kind::vector && next.kind == Kind::direction);
@@ -583,7 +598,7 @@ private:
                 if (ambient_state_[k] == Transition::entering) slot.from[k] = 0.;
         }
         if (next.kind == Kind::vector) {
-            slot.to = weights;
+            slot.to = weights ? *weights : slot.from;
             if (prior.kind == Kind::direction && !prior.index) slot.from = {};
             if (!slot.switched && prior.kind != Kind::vector) slot.from = slot.to;
             return;

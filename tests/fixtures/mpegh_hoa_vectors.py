@@ -208,16 +208,24 @@ def alternating(field, nodes, targets, *, preroll=False):
     return frames[int(preroll):], expected[N if preroll else 0:]
 
 
-def handoff(full=bytes((255, 91, 0, 127, 128, 13, 246, 202))):
+HANDOFF_WEIGHTS = bytes((255, 91, 0, 127, 128, 13, 246, 202))
+
+
+def handoff_metadata(full=HANDOFF_WEIGHTS):
     # A vector already active at the start of AU 1 continues to carry
     # ACN 3 for that AU. Only AU 2 omits that byte from the payload.
     field = VectorField(2, 0, 3, length=1, diff=1)
     brief = full[:2] + full[3:]
-    frames = [field.frame(True, (NEW, EMPTY), vectors=full),
-              field.frame(False, (CONTINUE, ambient('10', 1)), refresh=True, vectors=full),
-              field.frame(False, (REUSE, HOLD), vectors=brief),
-              field.frame(False, (REUSE, RELEASE), vectors=full),
-              field.frame(False, (REUSE, EMPTY), vectors=full)]
+    return field, [field.metadata(True, (NEW, EMPTY), full),
+                   field.metadata(True, (CONTINUE, ambient('10', 1)), full),
+                   field.metadata(False, (REUSE, HOLD), brief),
+                   field.metadata(False, (REUSE, RELEASE), full),
+                   field.metadata(False, (REUSE, EMPTY), full)]
+
+
+def handoff(full=HANDOFF_WEIGHTS):
+    field, metadata = handoff_metadata(full)
+    frames = [field.unit(i == 0, payload) for i, payload in enumerate(metadata)]
     column = field.column(full)
     muted = (*column[:3], 0., *column[4:])
     expected = field.expected([(column, None), (muted, 3), (muted, 3), (muted, 3), (column, None)])

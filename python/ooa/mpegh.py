@@ -453,7 +453,8 @@ class MpeghReader(_PcmReader[MpeghBlock]):
     Call finish() until END to collect the last AU,
     or use decode() for automatic draining. Reset drops the pending AU.
     For sources authored with completion-AU timing, metadata_at_end=True
-    applies dependent OAM or fixed ambient HOA fragments on their last AU.
+    applies dependent OAM or HOA fragments on their last AU. Variable HOA
+    slots require can_decode_mpegh_variable_hoa_at_end() (ABI 1.128).
     A partial update at finish is reported as truncated (ABI 1.123).
     """
 

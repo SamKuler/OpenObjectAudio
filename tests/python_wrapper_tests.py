@@ -219,6 +219,8 @@ class WrapperTests(unittest.TestCase):
         if abi >= (1, 125):
             self.assertIs(report["ac4_oamd_layout_trim"], features["ac4_oamd"])
             self.assertIs(report["mpegh_fd_oam_preroll"], features["mpegh_fd_objects"])
+        if abi >= (1, 128):
+            self.assertIs(report["mpegh_fd_hoa_variable_at_end"], features["mpegh_fd_hoa_variable"])
         if abi >= (1, 127):
             self.assertIs(report["ac4_oamd_snap_trim"], features["ac4_oamd"])
             self.assertIs(report["mpegh_fd_group_downmix"], features["mpegh_fd_bed_downmix"])
@@ -256,8 +258,9 @@ class WrapperTests(unittest.TestCase):
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
             if abi < (1, 128):
-                self.assertIs(reported.pop("dts_express_lfe_bits", False), False)
-                self.assertIs(report.pop("dts_express_lfe_bits", False), False)
+                for field in ("dts_express_lfe_bits", "mpegh_fd_hoa_variable_at_end"):
+                    self.assertIs(reported.pop(field, False), False)
+                    self.assertIs(report.pop(field, False), False)
             if abi < (1, 127):
                 for field in ("mpegh_fd_group_downmix", "ac4_oamd_snap_trim"):
                     self.assertIs(reported.pop(field, False), False)
@@ -354,7 +357,7 @@ class WrapperTests(unittest.TestCase):
                 if abi >= (1, 127):
                     fields += ("ac4_oamd_snap_trim", "mpegh_fd_group_downmix")
                 if abi >= (1, 128):
-                    fields += ("dts_express_lfe_bits",)
+                    fields += ("dts_express_lfe_bits", "mpegh_fd_hoa_variable_at_end")
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):

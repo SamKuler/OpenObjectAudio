@@ -2281,7 +2281,9 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           with this flag alone. Add to object or HOA reader options to use
           OOA's completion-AU timing for consecutive dependent fragments.
           Earlier AUs repeat authored OAM targets or hold the last gain
-          exponents of a fully fixed ambient field. */
+          exponents of a fully fixed ambient field. With ABI 1.128,
+          query OOA_CAP_MPEGH_FD_HOA_VARIABLE with this same flag to
+          hold variable HOA slot endpoints between fragments. */
        OOA_MPEGH_FD_METADATA_AT_END = 2097152u,
        /* ABI 1.124. Query OOA_CAP_MPEGH_FD_BED_DOWNMIX with this flag
           alone. Add to BED | BED_DOWNMIX to allow authored active matrices

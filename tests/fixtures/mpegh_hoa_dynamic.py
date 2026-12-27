@@ -44,7 +44,10 @@ class VariableField(Field):
 
     def frame(self, independent, slots, *, prefix='', refresh=False, suffix=b'', vectors=b'', prediction='0'):
         metadata = self.metadata(independent or refresh, slots, vectors, prediction) + suffix
-        data = f'{int(independent)}{prefix}10{len(metadata):08b}' + bits(metadata)
+        return self.unit(independent, metadata, prefix=prefix)
+
+    def unit(self, independent, metadata, *, prefix='', segment=''):
+        data = f'{int(independent)}{prefix}10{len(metadata):08b}' + segment + bits(metadata)
         # Four long-window scale-factor bands, one nonzero coefficient.
         # Reset only the arithmetic context to repeat the same spectrum.
         for k in range(4, 4 + self.transports):

@@ -346,6 +346,8 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 128
     const char* lfe_bits = express_lfe_bits(api);
+    const char* variable_end = flag_query(api, OOA_CAP_MPEGH_FD_HOA_VARIABLE, OOA_MPEGH_FD_METADATA_AT_END,
+                                          128, supported[OOA_CAP_MPEGH_FD_HOA_VARIABLE]);
 #endif
 #if OOA_ABI_MINOR >= 127
     const char* group_downmix = flag_query(api, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX,
@@ -432,6 +434,7 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 128
     printf(",\"dts_express_lfe_bits\":%s", lfe_bits);
+    printf(",\"mpegh_fd_hoa_variable_at_end\":%s", variable_end);
 #endif
 #if OOA_ABI_MINOR >= 127
     printf(",\"mpegh_fd_group_downmix\":%s", group_downmix);

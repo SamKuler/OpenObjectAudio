@@ -276,11 +276,12 @@ class ObjectAudio(ObjectFile):
         from fixtures import mpegh_segments
 
         option = ('--metadata-timing', 'ooa-end')
-        for profile, fixture in (('mpegh-oam', mpegh_segments.objects), ('mpegh-hoa', mpegh_segments.field)):
+        for profile, fixture in (('mpegh-oam', mpegh_segments.objects), ('mpegh-hoa', mpegh_segments.field),
+                                 ('mpegh-hoa', mpegh_segments.variable_field)):
             cfg, split, plain = fixture()
-            with self.subTest(profile=profile, source='mhas'):
+            with self.subTest(fixture=fixture.__name__, source='mhas'):
                 self.decode(mhas(cfg, *split), profile=profile, reject=True)
-                self.decode(mhas(cfg, *split[:2]), *option, profile=profile, reject=True)
+                self.decode(mhas(cfg, *split[:-2]), *option, profile=profile, reject=True)
                 info, pcm = self.decode(mhas(cfg, *split), *option, profile=profile)
                 reference, original = self.decode(mhas(cfg, *plain), profile=profile)
                 self.assertEqual(info, dict(reference, metadata_timing='ooa-end'))
@@ -302,7 +303,7 @@ class ObjectAudio(ObjectFile):
                                      sync=[True]+[False]*(len(units)-1), start=start, edit_version=1,
                                      edits=[(38, offset)])[0]
 
-                    with self.subTest(profile=profile, codec=codec, start=start):
+                    with self.subTest(fixture=fixture.__name__, codec=codec, start=start):
                         # A cut can end before the missing completion frame.
                         self.decode(track(split[:-2], early=True), *MOVIE, *option, profile=profile, reject=True)
                         _, coded = self.decode(track(plain), *TRACK, profile=profile)

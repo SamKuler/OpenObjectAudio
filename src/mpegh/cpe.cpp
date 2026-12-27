@@ -694,7 +694,7 @@ std::string_view make_fd_prefix(const MpeghConfig& config, std::size_t preceding
 struct FdChannels::State {
     // An LC low-delay OAM update needs at most 3 framing bits per slot
     // and 64 bits per object (presence, width, eight signed deltas and
-    // their flags). Four slots bound a block. Fixed HOA takes <= 27 bytes.
+    // their flags). Four slots bound a block. HOA uses the same byte budget.
     struct Segments {
         std::array<std::uint8_t, 2 + 32 * ObjectMetadata::max_objects> bytes;
         std::size_t committed{};
@@ -825,7 +825,7 @@ std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved
     if (!error.empty()) return error;
     if (hoa) {
         if (frame.metadata.front()) hoa->decode(*frame.metadata.front(), independent);
-        else hoa->hold_ambient();
+        else hoa->hold();
     } else if (oam) {
         const auto payloads = frame.payloads();
         if (entry && !entry->cold && std::ranges::any_of(payloads, [](const auto& p) { return !p; })) {

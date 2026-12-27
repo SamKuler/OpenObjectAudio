@@ -1238,6 +1238,8 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                          supports(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_WARP)},
                      {"mpegh_fd_oam_at_end", api.abi_minor >= 123 &&
                          supports(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_METADATA_AT_END)},
+                     {"mpegh_fd_hoa_variable_at_end", api.abi_minor >= 128 &&
+                         supports(api, OOA_CAP_MPEGH_FD_HOA_VARIABLE, OOA_MPEGH_FD_METADATA_AT_END)},
                      {"mpegh_fd_hoa_at_end", api.abi_minor >= 123 &&
                          supports(api, OOA_CAP_MPEGH_FD_HOA, OOA_MPEGH_FD_METADATA_AT_END)},
                      {"mpegh_fd_fixed_spread_refresh", api.abi_minor >= 122 &&

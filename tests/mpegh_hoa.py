@@ -55,6 +55,11 @@ def require_higher():
         raise unittest.SkipTest('requires higher-order MPEG-H FD')
 
 
+def require_variable_completion():
+    if library.abi < (1, 128) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
+        raise unittest.SkipTest('variable HOA completion timing requires ABI 1.128')
+
+
 def variable_ambience(order):
     if not library.capabilities().get('mpegh_fd_hoa_variable'):
         raise unittest.SkipTest('requires variable ambient transports')
@@ -405,20 +410,68 @@ class HoaHost(unittest.TestCase):
             self.assertEqual(next_block.pcm, explicit[-1].pcm)
 
     def test_variable_ambient_fragment(self):
-        if library.abi < (1, 123) or not hasattr(ooa, 'MPEGH_FD_METADATA_AT_END'):
-            self.skipTest('completion-AU timing requires ABI 1.123')
-        from fixtures.mpegh_directions import Field
-        from fixtures.mpegh_segments import unit
-        config = Field(2, 0, 4).config(diff=1, fragmented=True)
-        field = VariableField(2, 0, 4)
-        change = field.metadata(True, (ambient('01', 0), EMPTY, EMPTY))
-        seed = unit(0, field.metadata(True, (EMPTY,) * 3), '11', pairs=2)
-        with library.mpegh_reader(hoa=True, input_mode='access_unit', raw_config=config,
-                                  metadata_at_end=True) as reader:
-            reader.push(seed)
+        require_variable_completion()
+        from fixtures.mpegh_hoa_vectors import handoff
+        from fixtures.mpegh_segments import variable_field
+        config, split, plain = variable_field()
+        _, _, expected = handoff()
+        with raw(config) as reader:
+            explicit = list(reader.decode(plain))
+            reader.reset()
             with self.assertRaises(ooa.Error) as error:
-                reader.push(unit(1, change[:2], '10', pairs=2))
+                list(reader.decode(split))
             self.assertEqual(error.exception.status_name, 'unsupported')
+        with library.mpegh_reader(hoa=True, metadata_at_end=True) as reader:
+            stream = mhas(config, *split)
+            blocks = list(reader.decode(stream[i:i+3] for i in range(0, len(stream), 3)))
+            self.assertEqual(len(blocks), len(explicit))
+            for i, block in enumerate(blocks):
+                self.assertEqual(block.pcm, explicit[i].pcm)
+                self.check_block(block, expected[i*N:(i+1)*N], order=2)
+            reader.reset()
+            # An entirely trimmed completion AU still releases the ambient slot.
+            cut = mhas(config, *split[:3]) + packet(17, b'\xa4\0') + packet(2, split[3]) + packet(2, split[4])
+            *_, hidden, last = reader.decode([cut])
+            self.assertEqual((hidden.frames, last.start_sample, last.pcm), (0, 3*N, explicit[-1].pcm))
+
+    def test_variable_ambient_hold_and_reentry(self):
+        require_variable_completion()
+        field = VariableField(3, 0, 3)
+        cfg = field.config(diff=2, fragmented=True)
+        seed = field.metadata(True, (ambient('111', 0), ambient('010', 0)))
+        release = field.metadata(False, (RELEASE, HOLD), gains={1: 1})
+        change = field.metadata(True, (ambient('000', 1), ambient('110', 0)))
+        after = field.metadata(False, (HOLD, RELEASE))
+        chunks = [(seed, '11'), (release, '11'), (change[:1], '10'),
+                  (change[1:2], '00'), (change[2:], '01'), (after, '11')]
+        units = [field.unit(i == 0, payload, segment=flags) for i, (payload, flags) in enumerate(chunks)]
+        # The departing ACN 8 falls silent after AU 1. ACN 3 reaches
+        # double gain at that boundary and stays there through both holds.
+        expected = field.expected([(8, 3), (8, 3), (None, 3), (None, 3), (1, 7), (1, 7)])
+        for n in range(N, 4*N):
+            row = list(expected[n])
+            row[3] /= .75 + .25 * math.cos(math.pi * min(n-N, N-1)/(N-1))
+            expected[n] = tuple(row)
+        with library.mpegh_reader(hoa=True, input_mode='access_unit', raw_config=cfg,
+                                  metadata_at_end=True) as reader:
+            blocks = list(reader.decode(units))
+            self.assertEqual(len(blocks), len(units))
+            for i, block in enumerate(blocks):
+                self.check_block(block, expected[i*N:(i+1)*N], order=3)
+            reader.reset()
+            with self.assertRaises(ooa.Error) as error:
+                list(reader.decode(units[:4]))
+            self.assertEqual(error.exception.status_name, 'truncated')
+            reader.reset()
+            # A dependent HOLD cannot resurrect the first slot once
+            # its release has completed on the intervening AU.
+            invalid = field.metadata(False, (HOLD, HOLD))
+            with self.assertRaises(ooa.Error) as error:
+                list(reader.decode([*units[:2], field.unit(False, invalid[:1], segment='10'),
+                                    field.unit(False, invalid[1:], segment='01')]))
+            self.assertEqual((error.exception.status_name, error.exception.diagnostic['sample']), ('corrupt', 3*N))
+            reader.reset()
+            self.assertEqual([b.pcm for b in reader.decode(units, preroll=4)], [b.pcm for b in blocks[4:]])
 
     def test_invalid_metadata(self):
         first, _ = hoa.frames()

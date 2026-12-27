@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../src/mpegh/cpe.hpp"
+#include "../src/mpegh/hoa.hpp"
 #include "../src/mpegh/oam.hpp"
 #include "../src/mpegh/prefix.hpp"
 
@@ -488,6 +489,39 @@ void fragmented_group_retry() {
     CHECK(ramps[1].first.azimuth == -30 && ramps[1].last.azimuth == -33);
 }
 
+void hold_hoa_endpoints() {
+    // First order, one foreground slot and a fixed W. Use two synthetic
+    // grid nodes (front and left) to isolate the remapping and prediction.
+    constexpr std::array<std::array<double, 3>, 2> grid{{{1., 0., 0.}, {0., 1., 0.}}};
+    constexpr std::uint8_t cfg[]{0x21, 0xf9, 0x04, 0x00, 0x00};
+    constexpr std::uint8_t front[]{0x80, 0x0a, 0x6d, 0xe4}; // +1/2 prediction at zenith.
+    constexpr std::uint8_t left[]{0x00, 0x15, 0x66};        // -1/2 on the same node.
+    constexpr std::uint8_t vector[]{0x2b, 0x50, 0x18, 0x10, 0x10, 0x00}; // Unit Y.
+    constexpr std::uint8_t direct[]{0x00, 0x0d, 0x00};
+    constexpr std::uint8_t inactive[]{0x00, 0x05, 0x00};
+    ooa::mpegh::HoaAmbience field;
+    CHECK(field.configure(BitReader(cfg), 13, 2, grid, true).empty());
+    const auto check_hold = [&](std::array<double, 4> endpoint) {
+        field.hold();
+        std::array<float, 4 * 1024> pcm{};
+        for (unsigned t = 0; t < 1024; ++t) pcm[2*t] = 1.f;
+        field.synthesize(pcm);
+        for (unsigned t = 0; t < 1024; ++t)
+            for (unsigned k = 0; k < 4; ++k)
+                CHECK(std::abs(pcm[4*t+k] - endpoint[k]) < 1e-6);
+    };
+    field.decode(BitReader(front), true);
+    field.decode(BitReader(left), false);
+    constexpr double a = std::numbers::sqrt3;
+    check_hold({1. - .5, a, -.5 * a, 0.}); // Direct and predicted columns both feed W.
+    field.decode(BitReader(vector), false);
+    check_hold({0., 1., 0., 0.}); // Both the direction and its prediction have faded out.
+    field.decode(BitReader(direct), false);
+    check_hold({1., 0., 0., a});
+    field.decode(BitReader(inactive), false);
+    check_hold({}); // Direction zero extends the last column for just one AU.
+}
+
 void metadata_prefix_retry() {
     // A CPE, one fragmented OAM payload and an SCE. The CPEs use
     // fixtures/mpegh_windows.py UNITS[6,0,1] and mpegh_history.py HISTORY[1].
@@ -638,6 +672,7 @@ int main() {
     priority_spread_retry();
     object_group_retry();
     fragmented_group_retry();
+    hold_hoa_endpoints();
     metadata_prefix_retry();
     arithmetic_bounds();
 }

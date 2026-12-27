@@ -126,7 +126,9 @@ ooa streams inspect mpegh movie.mp4 --coded-stream 1 --metadata hex
 
 **时序。** [ISO/IEC 23003-3:2020 §6.2.4](https://www.iso.org/standard/76385.html) 要求独立帧中的扩展可独立解码。检查器保留 `independent` 和容器的 `mp4_sync`，即使续片位于下一个 `moof` 的同步样本，也按输入顺序提取。收齐字节仅表示片段边界可追踪。载荷语法、随机接入能力和[对象或声场作用的 PCM 区间](mpegh-main.md#原生读取器)须另行验证。
 
-**跨 AU 的渲染边界。** 原生解码器默认在[首个非完整片段](../../src/mpegh/cpe.cpp)返回 `unsupported`。按末片时刻编排的音源可显式选择 [OOA 末片时钟](mpegh-main.md#跨-au-元数据时钟)，要求相邻的相依 AU 连续给出非空片段。30 组自写码流将一个[带优先级的三轴绝对更新](mpegh-main.md#带优先级的三轴绝对更新)分到相邻两个相依 AU。检查器重组的 543 字节与原始载荷逐字节相同。[Fraunhofer 解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L2465-L2526)在全部 30 组的两个 AU 都标记错误掩盖。将完整更新提前或推迟一个 AU，7.1.4 输出的最大绝对差介于 0.00631 和 0.01486 之间。两种时刻可区分，拆分输出仍缺少可信的生效样本。另在五个 AU 的三段拆分试验中，[Ittiam 解码器](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_process.c#L308-L344)对 OAM 和 HOA 均报字节不足。
+**跨 AU 的渲染边界。** 原生解码器默认在[首个非完整片段](../../src/mpegh/cpe.cpp)返回 `unsupported`。按末片时刻编排的音源可显式选择 [OOA 末片时钟](mpegh-main.md#跨-au-元数据时钟)，要求相邻的相依 AU 连续给出非空片段。[可变声场](mpegh-main.md#可变声场的末片时钟)在拼接期间保持上次更新的空间参数终态，末片所在 AU 使用新参数。
+
+30 组自写码流将一个[带优先级的三轴绝对更新](mpegh-main.md#带优先级的三轴绝对更新)分到相邻两个相依 AU。检查器重组的 543 字节与原始载荷逐字节相同。[Fraunhofer 解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/aacdecoder.cpp#L2465-L2526)在全部 30 组的两个 AU 都标记错误掩盖。将完整更新提前或推迟一个 AU，7.1.4 输出的最大绝对差介于 0.00631 和 0.01486 之间。两种时刻可区分，拆分输出仍缺少可信的生效样本。另在五个 AU 的三段拆分试验中，[Ittiam 解码器](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/ia_core_coder_process.c#L308-L344)对 OAM 和 HOA 均报字节不足。
 
 ## 分块与证据范围
 

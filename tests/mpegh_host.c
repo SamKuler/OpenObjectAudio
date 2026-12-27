@@ -1881,6 +1881,9 @@ int main(int argc, char** argv) {
 #if OOA_ABI_MINOR >= 126
     query_only(enabled, OOA_CAP_MPEGH_FD, OOA_MPEGH_FD_BASELINE, 126);
 #endif
+#if OOA_ABI_MINOR >= 128
+    query_only(enabled, OOA_CAP_MPEGH_FD_HOA_VARIABLE, OOA_MPEGH_FD_METADATA_AT_END, 128);
+#endif
 #if OOA_ABI_MINOR >= 127
     query_only(enabled, OOA_CAP_MPEGH_FD_BED_DOWNMIX, OOA_MPEGH_FD_GROUP_DOWNMIX, 127);
 #endif

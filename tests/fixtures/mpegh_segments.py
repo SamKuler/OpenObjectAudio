@@ -44,3 +44,22 @@ def field(*, preroll=False):
     split = [au(0, first), au(1, change[:1], '10'), au(2, change[1:], '01'), au(3, hold)]
     plain = [split[0], au(1, hold), au(2, change), split[3]]
     return config, split, plain
+
+
+def variable_field(*, preroll=False):
+    """A vector hands ACN 3 to an ambient slot and takes it back on completion."""
+    from .mpegh_hoa_vectors import handoff_metadata
+    field, metadata = handoff_metadata()
+    config = hoa.config(hoa=field.descriptor(), sequence=field.sequence, level=13,
+                        reference=2, preroll=preroll, fragmented=True)
+
+    def au(payload, flags='11', independent=False):
+        prefix = '0' if preroll else ''
+        if preroll and independent:
+            prefix = oam.roll(field.unit(True, metadata[0], prefix='0', segment='11'))
+        return field.unit(independent, payload, prefix=prefix, segment=flags)
+
+    plain = [au(data, independent=i == 0) for i, data in enumerate(metadata)]
+    leave = metadata[3]
+    split = [*plain[:2], au(leave[:1], '10'), au(leave[1:], '01'), plain[4]]
+    return config, split, plain
