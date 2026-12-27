@@ -6,6 +6,7 @@
 #include <Block.h>
 #include <CoreAudio/CoreAudio.h>
 #include <optional>
+#include <utility>
 #include <unistd.h>
 
 namespace ooa::hdmi {
@@ -275,8 +276,10 @@ CoreAudioAc3::Result CoreAudioAc3::begin(std::uint32_t device_id, std::uint32_t 
         result.state = State::busy;
         return {result, std::nullopt};
     }
-    run_ = std::make_unique<Run>(device_id, stream_id);
-    if (!run_->output->prime(queue, format_id)) {
+    auto prepared = std::make_unique<Run>(device_id, stream_id);
+    const bool primed = prepared->output->prime(queue, format_id);
+    run_ = std::move(prepared);
+    if (!primed) {
         run_->output->interrupt(State::invalid_source);
     } else if (run_->begin()) {
         const auto initial = run_->poll();

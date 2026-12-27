@@ -622,11 +622,12 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
     now.mFlags = out.mFlags = kAudioTimeStampSampleTimeValid;
     AudioBufferList input{};
     const auto cycle = [&](CoreAudioAc3& sink, unsigned n, double start, unsigned total, Bytes& received,
-                           State expected = State::running) {
+                           State expected = State::running, unsigned extra_lead = 0) {
         Bytes block(4 * block_frames, 0xcc);
         AudioBufferList output{1, {{2, static_cast<UInt32>(block.size()), block.data()}}};
         now.mSampleTime = start + n * block_frames;
         out.mSampleTime = now.mSampleTime + latency;
+        now.mSampleTime -= extra_lead;
         hal.cycle(&now, &input, &now, &output, &out);
         const auto copied = std::min(block.size(), 4 * total - received.size());
         received.insert(received.end(), block.begin(), block.begin() + copied);
@@ -721,6 +722,27 @@ void unplug_recovery(const ooa_transport_api_v1& api) {
             hal.current = {};
             verify_resume(sink, received, *clock);
         }
+    }
+
+    // Two whole periods queued to HAL. The first period uses its own
+    // phase, including when the next AU has a later output phase.
+    const auto first_end = origin + latency + period - 0.25;
+    for (double sample : {std::nextafter(first_end, 0.), first_end, first_end + 0.25}) {
+        CoreAudioAc3 sink;
+        refill(0, nullptr);
+        CHECK(sink.start(device, stream, handle).state == State::running);
+        Bytes received;
+        for (unsigned n = 0; n < 7; ++n) {
+            const auto shift = n == 2 ? -0.25 : n == 5 ? 0.25 : 0.;
+            cycle(sink, n, origin + shift, units * period, received, State::running, 2 * period);
+        }
+        hal.current.mFlags = kAudioTimeStampSampleTimeValid;
+        hal.current.mSampleTime = sample;
+        const auto [stopped, clock] = sink.stop_with_clock();
+        CHECK(stopped.state == State::stopped && stopped.submitted_frames == 7 * block_frames);
+        CHECK(clock && clock->elapsed_frames == (sample < first_end ? period - 1 : period));
+        hal.current = {};
+        verify_resume(sink, received, *clock);
     }
 
     enum Fault { halted, during_query, failed, invalid, unavailable };

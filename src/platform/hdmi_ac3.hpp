@@ -12,6 +12,7 @@
 #include <cstring>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace ooa::hdmi {
 
@@ -40,10 +41,10 @@ class CoreAudioDelivery {
     std::uint64_t scheduled_{}; // All HAL frames, including any silent tail.
     using Origin = std::pair<double, double>;
     Origin latest_origin_{}, last_origin_{};
-    std::uint64_t last_start_{};
-    // Last IEC period completed before the most recent write, in HAL frames.
-    std::uint64_t period_end_{};
-    Origin period_origin_{};
+    // Each entry starts a run of writes with the same output phase.
+    struct Write { std::uint64_t start; double output; };
+    std::vector<Write> history_;
+    std::uint64_t runs_{};
     CoreAudioAc3::Clock clock_{};
     std::atomic<std::uint64_t> submitted_{};
     std::atomic<State> state_{State::running};
@@ -76,16 +77,25 @@ class CoreAudioDelivery {
     }
 
     void advance_clock(double now, std::uint64_t count) noexcept {
-        // Inside the last write the preceding write is over once one
-        // whole frame has elapsed (each shift is below half a frame).
-        // Further back, bound the elapsed prefix by the latest origin.
-        const auto n = elapsed(last_origin_, now);
-        clock_.elapsed_frames = n > last_start_ ? std::min(n, count)
-            : std::max(clock_.elapsed_frames, elapsed(latest_origin_, now));
-        // The conservative bound can lag by one frame. At a restart
-        // boundary that would repeat a whole period despite its known end.
-        if (clock_.elapsed_frames < period_end_ && origin(now, period_end_) >= period_origin_)
-            clock_.elapsed_frames = period_end_;
+        // All phases lie strictly within half a frame of the first.
+        // Only the next frame after this lower bound can also have ended.
+        auto& done = clock_.elapsed_frames;
+        done = std::max(done, std::min(count, elapsed(latest_origin_, now)));
+        if (done == count || runs_ == 1) return;
+
+        // Locate the write that scheduled frame 'done' (zero based).
+        // If it has aged out, keep the conservative progress estimate.
+        const auto capacity = history_.size();
+        const auto oldest = runs_ > capacity ? runs_ - capacity : 0;
+        auto first = oldest, end = runs_;
+        while (first < end) {
+            const auto mid = first + (end - first) / 2;
+            if (history_[mid % capacity].start <= done) first = mid + 1;
+            else end = mid;
+        }
+        if (first == oldest) return;
+        const auto write = history_[(first - 1) % capacity];
+        if (origin(now, done + 1) >= origin(write.output, write.start)) ++done;
     }
 
 protected:
@@ -158,16 +168,10 @@ protected:
         // A sub-frame deviation passes the cadence check above, and EOF
         // may arrive in a later callback containing only HAL silence.
         if (copied) {
-            // The preceding write owns every period end it crossed, even
-            // when the next write starts partway through another period.
-            const auto boundary = start - start % packet_.frames;
-            if (boundary > period_end_) {
-                period_end_ = boundary;
-                period_origin_ = last_origin_;
-            }
+            if (!start || output_origin != last_origin_)
+                history_[runs_++ % history_.size()] = {start, output};
             last_origin_ = output_origin;
             latest_origin_ = start ? std::max(latest_origin_, last_origin_) : last_origin_;
-            last_start_ = start;
             submitted_.store(start + copied / stride);
         }
         // An exact fill can finish the last period without another read.
@@ -183,7 +187,7 @@ protected:
 public:
     // Check the requested packet against the same descriptor table as the
     // offline probe. The IOProc is the first caller to consume any bytes.
-    bool prime(ooa_transport* queue, std::uint32_t format_id = fourcc("cac3")) noexcept {
+    bool prime(ooa_transport* queue, std::uint32_t format_id = fourcc("cac3")) {
         ooa_transport_api_v1 api{};
         ooa_transport_period first{};
         if (ooa_transport_get_api(1, 5, sizeof(api), &api) != OOA_TRANSPORT_OK ||
@@ -197,6 +201,9 @@ public:
         const auto evidence = match(stream, requested);
         if (evidence != Evidence::documented && evidence != Evidence::experimental) return false;
         packet_ = *packet;
+        // Retain a whole IEC period before the latest write, even with
+        // one HAL frame per callback and a new phase on every callback.
+        history_.resize(packet_.frames + 1);
         format_id_ = format_id;
         hal_frames_per_queue_frame_ = first.carrier_channels / 2;
         queue_ = queue;

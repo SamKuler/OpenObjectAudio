@@ -289,6 +289,40 @@ void mat_half_frame() {
 }
 
 void period_clock() {
+    // A single write ends two periods, then another write is scheduled.
+    // Stop at an earlier point inside a write or at the first period end.
+    for (const unsigned frame : {29u, 1536u}) {
+        Source source;
+        for (const auto& unit : eac3_fixture::numbered_ac3_mono(3)) source.push(unit);
+        source.finish();
+        CoreAudioDelivery out;
+        CHECK(out.prime(source.queue));
+        Bytes block(3072 * 4);
+        out.render(block.data(), 16 * 4, -128, 0);
+        out.render(block.data(), 16 * 4, -96, 16.25);
+        out.render(block.data(), 3040 * 4, -64, 31.75);
+        out.render(block.data(), 32 * 4, -32, 3072.375);
+        const auto clock = out.stop(frame + (frame < 32 ? 0.25 : -0.25));
+        CHECK(clock && clock->elapsed_frames == frame);
+    }
+    // One frame per callback, a distinct phase on every write. After
+    // wrapping twice, the oldest retained write ends the second AU.
+    constexpr unsigned period = 1536;
+    for (const unsigned extra : {0u, 1u}) {
+        Source source;
+        for (const auto& unit : eac3_fixture::numbered_ac3_mono(4)) source.push(unit);
+        source.finish();
+        CoreAudioDelivery out;
+        CHECK(out.prime(source.queue));
+        Bytes wire(4 * (3 * period + extra));
+        for (unsigned i = 0; i < wire.size() / 4; ++i) {
+            const double shift = i == 0 ? 0. : (i % 2 ? -0.25 : 0.25);
+            out.render(wire.data() + i * 4, 4, i - 4. * period, i + shift);
+        }
+        CHECK(std::equal(wire.begin(), wire.end(), source.wire.begin()));
+        const auto clock = out.stop(2 * period - 0.25);
+        CHECK(clock && clock->elapsed_frames <= 2 * period && clock->elapsed_frames >= 2 * period - extra);
+    }
     // Measuring back from the end of the write would round the instant
     // just before the second AU up to its boundary.
     {
