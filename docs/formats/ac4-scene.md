@@ -190,7 +190,7 @@ A-JOC Full 解码器已按[矩阵插值规则](ac4-ajoc.md#干声矩阵和内嵌
 
 ### 对象更新对齐
 
-`render_objects` 的 `oamd_advance_samples` 以 PCM 输出采样点为单位，默认值 0 沿用上式。若已测得位置更新比目标时钟晚 A 点，设置该参数后按 B − A 激活每条更新，保留过渡长度。输入的 `Ac4Block`、PCM 样本及时间戳均保持原值。
+`render_objects` 和 `render_playback` 的 `oamd_advance_samples` 以 PCM 输出采样点为单位，默认值 0 沿用上式。[Part 2 的更新时刻](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=98)由 `sample_offset` 与 `32 × block_offset_factor` 相加得到。读取器将总偏移计入每条更新的 `sample_offset`。若测得更新相对 PCM 晚 A 点，渲染器按 B − A 激活目标，保留过渡长度。输入的 `Ac4Block`、PCM 样本及时间戳均保持原值。
 
 ```python
 with library.ac4_reader(ajoc="adaptive") as reader:
@@ -201,7 +201,29 @@ with library.ac4_reader(ajoc="adaptive") as reader:
 
 [独立对照](../../tools/ac4_interop/README.md#固定参考版本的结果)中，帧率索引 13 的参考解码器音频延后 2,337 点，对象更新延后 1,313 点。将两侧音频对齐后，提前 1,024 点可以复现该参考的相对时序。这个实测值只适用于该组配置，其他时钟需分别测量。
 
-提前量须为非负整数，至多等于最短音频块的长度。正值会额外读取一个音频块。下一块偏移小于 A 的更新在本块末尾生效，恰好等于 A 的更新在下一块首点生效。流首和序号 0 的拼接边界保留已开始的过渡进度，更新只作用于本段。最后一块照常交付。实时节目选择入口 `render_playback` 沿用原时序与逐区间读取方式。
+提前量须为非负整数，至多等于对应节目的最短音频块长度。`render_objects` 遇到正值时额外读取一个音频块。下一块偏移小于 A 的更新在本块末尾生效，恰好等于 A 的更新在下一块首点生效。流首和序号 0 的拼接边界保留已开始的过渡进度，更新只作用于本段。最后一块照常交付。
+
+### 多节目的提前量与切换
+
+`render_playback` 可为全部节目设置同一个整数，也可传入按呈现 ID 索引的映射。省略的 ID 取 0。键须为已登记的呈现 ID，目录中的位置可以逐帧变化。每路单独推进声像和增益，未选中的节目也保留过渡进度。下例的 `measured_samples` 来自宿主对两个节目的独立测量。
+
+```python
+from ooa.ac4_scene import render_playback
+
+modes = {33: dict(ajoc="adaptive", hfr=True),
+         1: dict(direct_objects=True, bind_oamd=True, hfr=True)}
+with library.ac4_playback(modes) as playback:
+    audio = render_playback(library, playback.decode(chunks), layout="5.1.4",
+                            oamd_advance_samples={33: measured_samples[33], 1: measured_samples[1]})
+    for block in audio:
+        consume(block.start_sample, block.planes)
+```
+
+[多节目读取器](../HOST_API.md#ac-4-多节目切换)按公共区间交付完整编码帧。若各节目提前量都为零，渲染器逐区间读取。任一路取正值时，渲染器额外预读一个公共区间。该区间已包含每个节目的下一音频块。举例来说，在 [120000/1001 fps 连续传输](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.03.01_60/ts_10319002v010301p.pdf#page=110)下，四片 A-JOC 一个编码帧占 1,601 或 1,602 点，同一时段内直接对象有四个各占 400 或 401 点的整帧。各自的提前量上限分别为 1,601 与 400 点。渲染预读独立于解码器的 `lookahead_access_units`。
+
+`playback.select(id)` 作用于读取器下一次交付的区间。已预读区间保留原 `selected_id`。例如开启预读时，收到第一个区间的首块后再调用 `select`，最早从第三个区间输出新节目的 PCM。需要在指定区间切换时，宿主可在读取该区间前调用 `select`。输出沿用所选节目的音频块边界。双低频的两条增益更新随所属节目一起提前，[分布床阵列](#分布床阵列)的启用标志仍随原 PCM 块切换。
+
+[逐样本测试](../../tests/ac4_scene.py)以两个独立的增益序列复算四片 A-JOC 和直接对象的输出。自写向量分别提前 1,024 与 97 点，覆盖公共区间前后各一采样点的边界、过渡打断、序号 0 拼接和节目切回。另以 5.1 声床核对两路低频各自的有效增益和分布许可切换时的阵列输出。
 
 ### 跳转与连续性
 

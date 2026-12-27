@@ -640,6 +640,173 @@ class Ac4Scene(unittest.TestCase):
             wanted = [decoded[program][i] for i, program in enumerate(selections)]
             self.assertEqual(list(render_playback(library, intervals, layout=layout)), wanted)
 
+    def test_advance_on_mixed_program_clocks(self):
+        caps = library.capabilities()
+        if not (caps.get('ac4_playback') and caps.get('ac4_ajoc_adaptive') and caps.get('ac4_hfr')):
+            self.skipTest('requires fragmented adaptive A-JOC playback')
+        from fixtures.ac4_adaptive import timing
+        from fixtures.ac4_group_timing import group, packet
+        from fixtures.ac4_presentation_hfr import IDS, INDEX, packets
+        from ooa.ac4_scene import render_playback
+
+        # ID 33 reconstructs one active row from a four-part A-JOC
+        # frame. ID 1 carries four separate direct frames per interval.
+        # Each entry is (offset, duration, side). Test each side of the
+        # cut and restart both programs at a fractional-clock splice.
+        segments = (((0, 1536, 0), (1023, 0, 1), (1024, 512, 0)),
+                    ((0, 1536, 1), (1600, 0, 0)))
+        advances = {33: 1024, 1: 97}
+        units = []
+        gains = {33: [], 1: []}
+        phase = 0
+        for section in segments:
+            full, direct = [], []
+            edges = [0]
+            for seq in range(4 * len(section)):
+                if seq:
+                    phase = seq % 5
+                edges.append(edges[-1] + (phase+1)*2002//5 - phase*2002//5)
+                phase = (phase+1) % 5
+            for seq, (offset, duration, side) in enumerate(section):
+                schedule = timing(offset % 32, (offset // 32, (0, 512, 1536).index(duration)))
+                basic = [(0, 2), (1, 1), (0, 3)] if seq else [(1, 2)]
+                row = basic + [(side*62, 6), (0, 6), (0, 5), (6, 3)]
+                full.append(packet(seq, [(1, 2)] + row + [(2, 2)]*2, dmx=[(0, 1)] + [(2, 2)]*2,
+                                   index=3, oamd=group(schedule)))
+            short = [(0, 1536, 1), (97, 512, 0), (399, 512, 1), (96, 0, 0)] * len(section)
+            for seq, (offset, duration, side) in enumerate(short):
+                md = metadata((offset, duration, [REAR_RIGHT if side else LEFT]), independent=not seq)
+                direct.append(frame(1, seq, index=INDEX, independent=not seq, oamd=md))
+            units += packets((full, direct), (4, 1))
+
+            # Independently step the authored gains on the output
+            # clock. Read the gain A samples ahead, keeping PCM at t.
+            for identifier, stride, events in ((33, 4, section), (1, 1, short)):
+                schedule = {edges[i*stride]+t: (d, s) for i, (t, d, s) in enumerate(events)}
+                level = [0., 0.]
+                remaining = 0
+                for t in range(edges[-1] + advances[identifier]):
+                    if t in schedule:
+                        duration, target = schedule[t]
+                        remaining = duration + 1
+                    if remaining:
+                        for i in range(2):
+                            level[i] += ((target == i) - level[i]) / remaining
+                        remaining -= 1
+                    if t >= advances[identifier]:
+                        gains[identifier].append(tuple(level))
+
+        modes = {IDS[0]: dict(ajoc='adaptive', hfr=True), IDS[1]: dict(direct_objects=True, bind_oamd=True, hfr=True)}
+        raw = b''.join(units)
+        for choices in ((33, 1, 33, 33, 1), (1, 33, 1, 1, 33)):
+            with library.ac4_playback(modes) as playback:
+                decoded = playback.decode(raw[i:i+7] for i in range(0, len(raw), 7))
+                intervals = []
+                for wanted in choices:
+                    playback.select(wanted)
+                    intervals.append(next(decoded))
+                self.assertIsNone(next(decoded, None))
+            rendered = list(render_playback(library, intervals, layout='2.0', oamd_advance_samples=advances))
+            selected = [b for interval in intervals for b in interval.selected]
+            self.assertEqual(len(rendered), len(selected))
+            self.assertEqual(sum(out.sample_count for out in rendered), len(gains[33]))
+            for block, out in zip(selected, rendered):
+                self.assertEqual((out.start_sample, out.sample_count), (block.start_sample, block.frames))
+                values = block.pcm[::block.channels]
+                self.assertTrue(any(values))
+                for i, x in enumerate(values):
+                    for ch, g in enumerate(gains[block.presentation_id][block.start_sample+i]):
+                        self.assertAlmostEqual(out.planes[ch][i], x*g, delta=2e-8)
+
+    def test_advance_and_live_selection(self):
+        if not library.capabilities().get('ac4_playback'):
+            self.skipTest('requires playback')
+        from fixtures.ac4_presentation_hfr import IDS, INDEX, packets
+        from ooa.ac4_scene import render_playback
+
+        # Opposite hard pans change 80 samples into each 400/401-sample
+        # frame. An 80-sample advance puts each change on the first sample.
+        def units(right):
+            for i in range(5):
+                point = REAR_RIGHT if (i+right) % 2 else LEFT
+                yield frame(1, i, index=INDEX, independent=i == 0,
+                            oamd=metadata((80, 0, [point]), independent=i == 0))
+
+        raw = b''.join(packets((units(0), units(1)), (1, 1)))
+        modes = {key: dict(direct_objects=True, bind_oamd=True) for key in IDS}
+        for setting, ahead in ((0, 0), ({1: 0}, 0), (80, 1), ({1: 80}, 1)):
+            with self.subTest(advance=setting), library.ac4_playback(modes) as playback:
+                seen = []
+
+                def stream():
+                    for interval in playback.decode([raw]):
+                        seen.append(interval)
+                        yield interval
+
+                rendered = render_playback(library, stream(), layout='2.0', oamd_advance_samples=setting)
+                for i in range(5):
+                    out = next(rendered)
+                    if i == 0:
+                        playback.select(1)
+                    self.assertEqual(len(seen), min(5, i+1+ahead))
+                    program = 33 if i <= ahead else 1
+                    self.assertEqual(seen[i].selected_id, program)
+                    source, = seen[i].selected
+                    advance = setting.get(program, 0) if isinstance(setting, dict) else setting
+                    for j, x in enumerate(source.pcm):
+                        k = i - (j < 80-advance)
+                        right = (k + (program == 1)) % 2
+                        for ch, plane in enumerate(out.planes):
+                            self.assertEqual(plane[j], x if k >= 0 and ch == right else 0)
+                self.assertIsNone(next(rendered, None))
+
+        # End of input must release an isolated interval. Validate the
+        # unselected program's bound against its own audio frames too.
+        only, = render_playback(library, seen[:1], layout='2.0', oamd_advance_samples=400)
+        self.assertEqual(only.planes[0], seen[0].selected[0].pcm)
+        for bad, error in (({1: 401}, ValueError), ({33: -1}, ValueError), ({34: 10}, ValueError),
+                           ({True: 0}, TypeError), ({1: 0.5}, TypeError), (True, TypeError)):
+            with self.subTest(advance=bad), self.assertRaises(error):
+                next(render_playback(library, seen, layout='2.0', oamd_advance_samples=bad))
+
+    def test_advance_keeps_bed_distribution_on_the_pcm_clock(self):
+        if not (library.capabilities().get('ac4_distributed_beds') and library.feature_support('oamd_render')
+                and library.can_decode_ac4_direct_dual_lfe()):
+            self.skipTest('requires distributed beds and dual LFE')
+        from ac4_direct_substreams import group_and_pair
+        from fixtures import ac4_direct as d
+        from fixtures.ac4_adaptive import timing
+        from ooa.ac4_scene import render_playback
+
+        # Every bed member changes gain 16 samples into each AU.
+        # Advancing by 48 moves the gain into the previous AU's last
+        # 32 samples. The array enable flag stays on the PCM boundary.
+        lanes = [(d.audio(1, 3, 13, True), 3, True), (d.audio(4, 2, 13, True, lfe2=True), 2, True)]
+        roles = (d.bed_mask(0x20f), d.BED_CONTINUE)
+        direct = dict(direct_objects=True, bind_oamd=True)
+        bed = dict(direct, bind_slots=True, direct_lfe=True, direct_dual_lfe=True, allow_distributed_beds=True)
+        intervals = []
+        with library.ac4_playback({1: bed, 2: direct}) as playback:
+            for i, selected in enumerate((1, 2, 1, 1)):
+                playback.select(selected)
+                fields = [(3, 2), (i % 2 == 0, 1), (0, 1)] + timing(16, (0, 0))
+                for role in range(7):
+                    fields += [(0, 4), (15+role+i, 6), (0, 1)]
+                _, interval = playback.push(group_and_pair(i, True, (1, 2), lanes, bits(fields), roles))
+                intervals.append(interval)
+        output = list(render_playback(library, intervals, layout='5.1', bed_arrays={'front_left': (.8, .6)},
+                                      oamd_advance_samples={1: 48}))
+        self.assertEqual(len(output), 4)
+        for i in (0, 2, 3):
+            block, = intervals[i].selected
+            main, extra = (.8, .6) if i % 2 == 0 else (1, 0)
+            for t, (a, b, left) in enumerate(zip(block.pcm[::7], block.pcm[1::7], block.pcm[2::7])):
+                level = 10**(-(1+min(i+(t >= 2016), 3))/20)
+                self.assertAlmostEqual(output[i].planes[0][t], main * level * left, delta=2e-8)
+                self.assertAlmostEqual(output[i].planes[6][t], extra * level * left, delta=2e-8)
+                low = level * (a * 10**(-3/20) + b * 10**(-6/20))
+                self.assertAlmostEqual(output[i].planes[3][t], low, delta=2e-8)
+
     def test_bed_arrays_across_fragmented_program_switches(self):
         caps = library.capabilities()
         if not (caps.get('ac4_distributed_beds') and caps['oamd_render'] and caps.get('ac4_playback')

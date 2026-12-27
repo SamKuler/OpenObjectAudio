@@ -378,6 +378,7 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
 
 def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
                     screen: Ac4Screen | None = None,
+                    oamd_advance_samples: int | Mapping[int, int] = 0,
                     bed_arrays: Mapping[str, Sequence[float]] | None = None) -> Iterator[RenderedBlock]:
     """Render every bound object program and yield the selected loudspeaker blocks.
 
@@ -385,11 +386,27 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
     keeps its own ramps through switches. Output follows the selected program's
     audio frame boundaries. All programs use the same optional bed_arrays
     and Ac4ArrayBlock.members as render_objects. Start a fresh iterator after reset.
+
+    Set oamd_advance_samples to a common advance in output samples or a
+    mapping from presentation ID to advance. Omitted IDs use zero. Each
+    advance must fit in every audio frame of its program. Any positive
+    advance reads one common interval ahead. Its selection is already
+    fixed when the preceding interval starts rendering.
     """
+    if isinstance(oamd_advance_samples, Mapping):
+        advances = {unsigned("presentation_id", key, 32): unsigned("oamd_advance_samples", value, 32)
+                    for key, value in oamd_advance_samples.items()}
+        common_advance = 0
+    else:
+        advances = {}
+        common_advance = unsigned("oamd_advance_samples", oamd_advance_samples, 32)
     stream = iter(intervals)
     first = next(stream, None)
     if first is None:
         return
+    if advances.keys() - first.programs.keys():
+        raise ValueError("OAMD advance requires a registered AC-4 presentation ID")
+    lookahead = common_advance > 0 or any(advances.values())
     if bed_arrays:
         bed_arrays = {name: tuple(gains) for name, gains in bed_arrays.items()}
     with ExitStack() as stack:
@@ -397,24 +414,35 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
         for identifier in first.programs:
             queue = deque()
             renderer = render_objects(library, iter(queue.popleft, None), layout=layout, screen=screen,
+                                      oamd_advance_samples=advances.get(identifier, common_advance),
                                       bed_arrays=bed_arrays)
             buses[identifier] = queue, stack.enter_context(closing(renderer))
 
-        for interval in chain((first,), stream):
-            if interval.programs.keys() != buses.keys():
-                raise ValueError("expected the same registered AC-4 presentations throughout playback")
-            # render_objects yields exactly one block per audio frame. Advance
-            # every bus over this interval before requesting more input.
-            for identifier, (queue, renderer) in buses.items():
-                blocks = interval.programs[identifier]
-                queue.extend(blocks)
+        def render_interval(interval: Ac4Interval) -> Iterator[RenderedBlock]:
+            for identifier, (_, renderer) in buses.items():
                 if identifier != interval.selected_id:
-                    for _ in blocks:
+                    for _ in interval.programs[identifier]:
                         next(renderer)
             selected = buses[interval.selected_id][1]
             for _ in interval.selected:
                 yield next(selected)
 
-        for queue, renderer in buses.values():
+        pending = None
+        for interval in chain((first,), stream):
+            if interval.programs.keys() != buses.keys():
+                raise ValueError("expected the same registered AC-4 presentations throughout playback")
+            for identifier, (queue, _) in buses.items():
+                queue.extend(interval.programs[identifier])
+            # Each interval contains at least one complete block per
+            # program, even when their frame-rate fractions differ.
+            if lookahead:
+                interval, pending = pending, interval
+            if interval is not None:
+                yield from render_interval(interval)
+
+        for queue, _ in buses.values():
             queue.append(None)
+        if pending is not None:
+            yield from render_interval(pending)
+        for _, renderer in buses.values():
             next(renderer, None)
