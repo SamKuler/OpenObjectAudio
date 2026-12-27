@@ -57,6 +57,9 @@ def preload_sanitizer(library):
             return
         resource = subprocess.check_output(["clang", "-print-resource-dir"], text=True).strip()
         env = dict(os.environ, OOA_PY_ASAN_LOADED="1")
+        # Route Python buffers through the allocator ASan intercepts.
+        # Honour an explicit allocator when testing a specific runtime.
+        env.setdefault("PYTHONMALLOC", "malloc")
         env["DYLD_INSERT_LIBRARIES"] = str(Path(resource, "lib", "darwin", names[0]))
         # The example and the second-library test spawn Python processes
         # that also load the instrumented library through ctypes.
