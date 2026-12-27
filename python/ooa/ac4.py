@@ -6,9 +6,9 @@ from array import array
 import ctypes as C
 from dataclasses import dataclass
 from functools import partial
-from typing import Iterable, Iterator, Mapping
+from typing import Callable, Iterable, Iterator, Mapping
 
-from . import (AC4_DIRECT_DUAL_LFE, AC4_WIDE_OBJECTS, Array, CapabilityError, F64, FEATURES,
+from . import (AC4_DIRECT_DUAL_LFE, AC4_OAMD_LAYOUT_TRIM, AC4_WIDE_OBJECTS, Array, CapabilityError, F64, FEATURES,
                I64, OK, OUT_HEADER, P, U32, unsigned)
 from ._pcm import BLOCK_FIELDS, CONFIG_FIELDS, _PcmReader, config_for, copy_pcm
 from .scene import SignalSlot, SlotStruct, copy_slots
@@ -121,6 +121,8 @@ class Ac4Block:
     identifies PCM channel i, including any leading LFE and LFE2 signals.
     distribute_bed_channels is the distribution flag of the selected
     bed, False for other signals and for libraries before ABI 1.112.
+    trim_layout identifies the loudspeaker layout used for dynamic
+    update gains, or None for layout-independent binding.
     """
 
     epoch: int
@@ -150,6 +152,7 @@ class Ac4Block:
     presentation_id: int | None = None
     slots: tuple[SignalSlot, ...] = ()
     distribute_bed_channels: bool = False
+    trim_layout: str | None = None
 
     def __post_init__(self):
         # Blocks constructed with the original positional arguments use one clock.
@@ -221,7 +224,7 @@ def _updates(block: Block):
                               a.screen_factor, a.depth_exponent, a.distance_factor)
 
 
-def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
+def _copy(block: Block, *, oamd_bound: bool, trim_layout: str | None) -> Ac4Block:
     # ABI 1.61/1.62 have exactly one layout for each supported output width.
     mode = (block.channel_mode if block.written_size >= Block.channel_mode.offset + Block.channel_mode.size
             else _LEGACY_MODES[block.channels])
@@ -239,22 +242,23 @@ def _copy(block: Block, *, oamd_bound: bool) -> Ac4Block:
                     block.presentation_count if has_presentation else 1,
                     block.presentation_id if has_presentation and block.presentation_id_present else None,
                     copy_slots(block) if block.written_size >= Block.slots.offset + Block.slots.size else (),
-                    block.written_size >= distribution.offset + distribution.size and bool(block.distribute_bed_channels))
+                    block.written_size >= distribution.offset + distribution.size and bool(block.distribute_bed_channels),
+                    trim_layout)
 
 
-def _copy_interval(interval: Interval, *, bound: Mapping[int, bool]) -> Ac4Interval:
-    programs = {identifier: [] for identifier in bound}
+def _copy_interval(interval: Interval, *, copies: Mapping[int, Callable[[Block], Ac4Block]]) -> Ac4Interval:
+    programs = {identifier: [] for identifier in copies}
     blocks = interval.blocks
     for index in range(blocks.count):
         block = Block.from_address(blocks.data + index * blocks.stride)
         identifier = block.presentation_id
-        programs[identifier].append(_copy(block, oamd_bound=bound[identifier]))
+        programs[identifier].append(copies[identifier](block))
     return Ac4Interval(interval.selected_id, interval.start_sample, interval.sample_rate, interval.frames,
                        {identifier: tuple(frames) for identifier, frames in programs.items()})
 
 
 class Config(C.Structure):
-    _fields_ = CONFIG_FIELDS + [("presentation", U32)]
+    _fields_ = CONFIG_FIELDS + [("presentation", U32), ("trim_layout", U32)]
 
     @classmethod
     def make(cls, library, *, input_mode: str = "byte_stream", epoch: int = 0,
@@ -264,6 +268,7 @@ class Config(C.Structure):
              direct_qmf: bool = False, direct_lfe: bool = False, direct_dual_lfe: bool = False,
              bind_zones: bool = False, bind_divergence: bool = False, bind_width: bool = False,
              bind_anchors: bool = False, hfr: bool = False, wide_objects: bool = False,
+             trim_layout: str | None = None,
              presentation_index: int | None = None, presentation_id: int | None = None):
         config = config_for(cls, input_mode, epoch)
         for name, value in (("multichannel", multichannel), ("seven_channels", seven_channels),
@@ -362,6 +367,16 @@ class Config(C.Structure):
                 raise ValueError("hfr requires grouped_channels, direct_objects or ajoc")
             library.require("ac4_hfr")
             config.required_flags |= _AC4_HFR
+        if trim_layout is not None:
+            from .render import LAYOUTS
+            if not bound:
+                raise ValueError("trim_layout requires bound direct or A-JOC objects")
+            if not isinstance(trim_layout, str) or trim_layout == "binaural" or trim_layout not in LAYOUTS:
+                raise ValueError("trim_layout requires a named loudspeaker layout")
+            if not library.can_decode_ac4_oamd_layout_trim():
+                raise CapabilityError("ac4_oamd_layout_trim", recognized=library.abi >= (1, 125))
+            config.required_flags |= AC4_OAMD_LAYOUT_TRIM
+            config.trim_layout = LAYOUTS[trim_layout][0]
         if bind_zones or bind_divergence or bind_width or bind_anchors:
             if not bound:
                 raise ValueError("spatial properties require bound direct or A-JOC objects")
@@ -381,7 +396,7 @@ class Config(C.Structure):
             library.require("ac4_direct_lfe")
             config.required_flags |= _AC4_DIRECT_LFE
         library.require(feature)
-        return config, bound
+        return config, partial(_copy, oamd_bound=bound, trim_layout=trim_layout)
 
 
 class Ac4Reader(_PcmReader[Ac4Block]):
@@ -444,8 +459,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     """
 
     def __init__(self, library, **options):
-        config, bound = Config.make(library, **options)
-        super().__init__(library, "ac4", C.byref(config), config.epoch, Block, partial(_copy, oamd_bound=bound))
+        config, copy = Config.make(library, **options)
+        super().__init__(library, "ac4", C.byref(config), config.epoch, Block, copy)
 
     def decode(self, chunks: Iterable[bytes], *, preroll: int = 0) -> Iterator[Ac4Block]:
         """Skip the first preroll audio frames since create/reset, preserving all clocks."""
@@ -472,7 +487,7 @@ class Ac4Playback(_PcmReader[Ac4Interval]):
         if not configs:
             raise ValueError("at least one presentation ID is required")
         entries = []
-        bound = {}
+        copies = {}
         for identifier, options in configs.items():
             if identifier is None:
                 raise TypeError("presentation_id must be an integer")
@@ -480,13 +495,13 @@ class Ac4Playback(_PcmReader[Ac4Interval]):
                 raise TypeError("each presentation requires a mapping of AC-4 reader options")
             if options.keys() & {"presentation_id", "presentation_index", "input_mode", "epoch"}:
                 raise ValueError("set presentation IDs as keys and input_mode and epoch on the playback session")
-            config, bound[identifier] = Config.make(library, input_mode=input_mode, epoch=epoch,
-                                                    presentation_id=identifier, **options)
+            config, copies[identifier] = Config.make(library, input_mode=input_mode, epoch=epoch,
+                                                     presentation_id=identifier, **options)
             entries.append(config)
-        self._ids = tuple(bound)
+        self._ids = tuple(copies)
         native = (Config * len(entries))(*entries)
         array_view = Array(C.cast(native, P), len(native), C.sizeof(Config))
-        super().__init__(library, "ac4_playback", array_view, epoch, Interval, partial(_copy_interval, bound=bound))
+        super().__init__(library, "ac4_playback", array_view, epoch, Interval, partial(_copy_interval, copies=copies))
 
     def select(self, presentation_id: int) -> None:
         """Choose a registered ID for the next interval. Earlier intervals retain their selection."""

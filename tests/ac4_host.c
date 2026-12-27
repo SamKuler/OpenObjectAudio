@@ -2962,6 +2962,60 @@ static void wide_objects(ooa_ac4_config config) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 125
+static void layout_trim(ooa_ac4_config config, unsigned enabled) {
+    const uint32_t direct = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+    ooa_capability_query q = {.struct_size = sizeof(q), .feature = OOA_CAP_AC4_OAMD,
+                              .required_flags = OOA_AC4_OAMD_LAYOUT_TRIM};
+    ooa_capability_info info = {.struct_size = sizeof(info)};
+    config.required_flags = direct | OOA_AC4_OAMD_LAYOUT_TRIM;
+    config.trim_layout = OOA_STEREO;
+    if (api.abi_minor < 125) {
+        CHECK(api.query_capability(&q, &info) == OOA_UNSUPPORTED);
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    CHECK(api.query_capability(&q, &info) == OOA_OK && info.supported == enabled);
+    if (!enabled) {
+        create(config, OOA_UNSUPPORTED);
+        return;
+    }
+    config.struct_size = END_FIELD(ooa_ac4_config, trim_layout) - 1;
+    create(config, OOA_ABI_MISMATCH);
+    config.struct_size = sizeof(config);
+    config.trim_layout = OOA_BINAURAL;
+    create(config, OOA_UNSUPPORTED);
+    config.trim_layout = OOA_LAYOUT_CUSTOM;
+    create(config, OOA_INVALID_ARGUMENT);
+    config.trim_layout = OOA_STEREO;
+    config.required_flags = OOA_AC4_DIRECT_OBJECTS | OOA_AC4_OAMD_LAYOUT_TRIM;
+    create(config, OOA_INVALID_ARGUMENT);
+
+    /* ac4_objects_cli.frame(1, 0), Y=0.5, Z=0, no trim declaration.
+       The old prefix and full-size input with nonzero former padding
+       retain unity. Explicit stereo trim gives -4.5 * 5/6 dB. */
+    static const uint8_t packet[] = {
+        0xac, 0x40, 0x00, 0x1d, 0x80, 0x07, 0x73, 0x10, 0x00, 0x02, 0x56,
+        0x8c, 0x66, 0x00, 0xc0, 0x28, 0x08, 0x60, 0x04, 0x00, 0xc8, 0x80,
+        0x20, 0x3e, 0x0c, 0x00, 0x08, 0x20, 0x88, 0x1c, 0xe0, 0x00, 0x20
+    };
+    float raw[2048];
+    for (unsigned i = 0; i < 3; ++i) {
+        config.struct_size = i ? sizeof(config) : END_FIELD(ooa_ac4_config, presentation);
+        config.required_flags = direct | (i == 2 ? OOA_AC4_OAMD_LAYOUT_TRIM : 0);
+        ooa_ac4_reader* r = create(config, OOA_OK);
+        CHECK(api.ac4_reset(r, epoch + 1) == OOA_OK);
+        ooa_ac4_block b = {.struct_size = END_FIELD(ooa_ac4_block, object_updates)};
+        push(r, packet, sizeof(packet), &b, OOA_OK, sizeof(packet));
+        CHECK(b.frames == 2048 && b.channels == 1 && b.object_update_count == 1);
+        CHECK(fabs(b.object_updates[0].gain - (i == 2 ? pow(10., -3.75 / 20) : 1)) < 1e-14);
+        if (!i) memcpy(raw, b.pcm, sizeof(raw));
+        else CHECK(!memcmp(raw, b.pcm, sizeof(raw)));
+        api.ac4_destroy(r);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2 && (!strcmp(argv[1], "0") || !strcmp(argv[1], "1")));
     const unsigned enabled = argv[1][0] == '1';
@@ -3026,6 +3080,9 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 119
     wide_objects(config);
+#endif
+#if OOA_ABI_MINOR >= 125
+    layout_trim(config, enabled);
 #endif
     ajoc_modes(config, enabled);
     if (!enabled) return 0;

@@ -2013,7 +2013,13 @@ enum {
     /* ABI 1.124. Query OOA_CAP_AC4_OAMD with this flag alone for
        layout-independent surround and height trim on dynamic points.
        Query only. The OAMD binding applies supported trim automatically. */
-    OOA_AC4_OAMD_TRIM = 268435456u
+    OOA_AC4_OAMD_TRIM = 268435456u,
+    /* ABI 1.125. Query OOA_CAP_AC4_OAMD with this flag alone. For
+       bound direct or A-JOC objects, set this flag and trim_layout
+       to include the selected layout's trim in object_updates[].gain.
+       Without an explicit trim declaration this applies default trim.
+       Use the same layout for speaker gains. PCM stays pre-gain. */
+    OOA_AC4_OAMD_LAYOUT_TRIM = 536870912u
 };
 #define OOA_AC4_OBJECT_SIGNALS UINT32_MAX
 #define OOA_AC4_OBJECT_SIGNALS_LFE_FIRST (UINT32_MAX - 1u)
@@ -2024,6 +2030,9 @@ typedef struct {
     /* ABI 1.85. Zero-based index in the full TOC or unique signalled
        presentation ID, according to required_flags. Zero is valid for both. */
     uint32_t presentation;
+    /* ABI 1.125. Named speaker layout, e.g. OOA_5_1_4. Read only
+       with OOA_AC4_OAMD_LAYOUT_TRIM. Reset retains this choice. */
+    uint32_t trim_layout;
 } ooa_ac4_config;
 /* ABI 1.64. Each update addresses one zero-based interleaved signal.
    PCM offsets are relative to this block. Positions are room coordinates
@@ -2276,7 +2285,12 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           alone. Add to BED | BED_DOWNMIX to allow authored active matrices
           with one AU of lookahead. Passive input keeps its original timing.
           Frequency-selective input EQ still requires DOWNMIX_EQ. */
-       OOA_MPEGH_FD_ACTIVE_DOWNMIX = 4194304u };
+       OOA_MPEGH_FD_ACTIVE_DOWNMIX = 4194304u,
+       /* ABI 1.125. Query OOA_CAP_MPEGH_FD_OBJECTS with this flag alone.
+          An independent AU with one embedded AudioPreRoll AU can reuse
+          an omitted or zero-length OAM group. During playback its authored
+          schedule and fixed flags must match the live history. Query only. */
+       OOA_MPEGH_FD_OAM_PREROLL = 8388608u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;

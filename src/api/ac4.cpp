@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.hpp"
+#include "../oamd_trim.hpp"
 
 #include <bit>
 #include <cmath>
@@ -18,6 +19,7 @@
 
 struct ooa_ac4_reader {
     ooa_ac4_config config{};
+    std::optional<ooa::detail::TrimLayout> trim_layout;
     ooa_diagnostic diagnostic{};
 #ifdef OOA_HAVE_AC4_ASF
     ooa::ac4::AsfDecoder decoder;
@@ -52,6 +54,7 @@ struct ooa_ac4_reader {
         decoder.set_bind_divergence((c.required_flags & OOA_AC4_BIND_DIVERGENCE) != 0);
         decoder.set_bind_width((c.required_flags & OOA_AC4_BIND_WIDTH) != 0);
         decoder.set_bind_anchors((c.required_flags & OOA_AC4_BIND_ANCHORS) != 0);
+        if (trim_layout) decoder.set_trim_layout(*trim_layout, (c.required_flags & OOA_AC4_AJOC_ADAPTIVE_CORE) != 0);
         decoder.set_allow_distributed_beds((c.required_flags & OOA_AC4_ALLOW_DISTRIBUTED_BEDS) != 0);
         decoder.set_allow_direct_lfe((c.required_flags & OOA_AC4_DIRECT_LFE) != 0);
         decoder.set_allow_direct_dual_lfe((c.required_flags & OOA_AC4_DIRECT_DUAL_LFE) != 0);
@@ -96,7 +99,7 @@ constexpr uint32_t direct_options = OOA_AC4_BIND_OAMD | OOA_AC4_DIRECT_QMF |
 constexpr uint32_t slot_options = OOA_AC4_AJOC_BIND_SLOTS | OOA_AC4_DIRECT_BIND_SLOTS;
 constexpr uint32_t spatial_options = OOA_AC4_ALLOW_DISTRIBUTED_BEDS | OOA_AC4_WIDE_OBJECTS |
                                      OOA_AC4_BIND_ZONES | OOA_AC4_BIND_DIVERGENCE |
-                                     OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS;
+                                     OOA_AC4_BIND_WIDTH | OOA_AC4_BIND_ANCHORS | OOA_AC4_OAMD_LAYOUT_TRIM;
 constexpr uint32_t ajoc_full = OOA_AC4_AJOC_OBJECTS | OOA_AC4_AJOC_WET | OOA_AC4_AJOC_ADAPTIVE;
 constexpr uint32_t ajoc_objects = ajoc_full | OOA_AC4_AJOC_ADAPTIVE_CORE;
 constexpr uint32_t ajoc_options = OOA_AC4_AJOC_RATES | OOA_AC4_AJOC_QIN_ORDER | OOA_AC4_AJOC_BIND_SLOTS;
@@ -521,6 +524,8 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     if (selection == selector_flags) return OOA_INVALID_ARGUMENT;
     if (selection && c.struct_size < OOA_END_FIELD(ooa_ac4_config, presentation)) return OOA_ABI_MISMATCH;
     const auto flags = c.required_flags & ~selector_flags;
+    if ((flags & OOA_AC4_OAMD_LAYOUT_TRIM) && c.struct_size < OOA_END_FIELD(ooa_ac4_config, trim_layout))
+        return OOA_ABI_MISMATCH;
     if (flags & ~(channel_flags | OOA_AC4_DIRECT_OBJECTS | direct_options | ajoc_flags | ajoc_options |
                   spatial_options | OOA_AC4_HFR))
         return OOA_UNSUPPORTED;
@@ -535,7 +540,7 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     if ((flags & OOA_AC4_BIND_ANCHORS) && !(flags & OOA_AC4_BIND_WIDTH)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_WIDTH) && !(flags & OOA_AC4_BIND_DIVERGENCE)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;
-    if ((flags & OOA_AC4_BIND_ZONES) && !(flags & (OOA_AC4_BIND_OAMD | ajoc_objects)))
+    if ((flags & (OOA_AC4_BIND_ZONES | OOA_AC4_OAMD_LAYOUT_TRIM)) && !(flags & (OOA_AC4_BIND_OAMD | ajoc_objects)))
         return OOA_INVALID_ARGUMENT;
     if ((flags & ajoc_flags) && !std::has_single_bit(flags & ~(ajoc_options | spatial_options | OOA_AC4_HFR)))
         return OOA_INVALID_ARGUMENT;
@@ -552,6 +557,14 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
 #endif
     return guarded([&]() -> ooa_status {
         auto reader = std::make_unique<ooa_ac4_reader>();
+        if (flags & OOA_AC4_OAMD_LAYOUT_TRIM) {
+            if (c.trim_layout == OOA_LAYOUT_CUSTOM) return OOA_INVALID_ARGUMENT;
+            ooa_render_config target{};
+            target.layout = c.trim_layout;
+            SpeakerLayout speakers;
+            if (const auto s = render_target(target, speakers); s != OOA_OK) return s;
+            reader->trim_layout = detail::named_trim_layout(speakers);
+        }
         reader->configure(c);
         *out = reader.release();
         return OOA_OK;
@@ -579,7 +592,9 @@ ooa_status OOA_CALL ac4_finish(ooa_ac4_reader* reader, ooa_ac4_block* out) noexc
 ooa_status OOA_CALL ac4_reset(ooa_ac4_reader* reader, uint64_t epoch) noexcept {
     if (!reader) return OOA_INVALID_ARGUMENT;
     const auto config = reader->config;
+    const auto layout = reader->trim_layout;
     *reader = {};
+    reader->trim_layout = layout;
     reader->configure(config);
     reader->config.epoch = epoch;
     return OOA_OK;

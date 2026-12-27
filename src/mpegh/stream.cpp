@@ -787,7 +787,7 @@ Error mpegh::read_extension(BitReader& bits, unsigned default_bytes, bool fragme
 }
 
 Error mpegh::fd_entry(std::span<const std::uint8_t> payload, const MpeghEvent& event,
-                      std::span<const std::uint8_t> config, bool started, std::optional<BitReader>& prior) {
+                      std::span<const std::uint8_t> config, bool started, std::optional<FdPreRoll>& prior) {
     if (!event.independent && (!started || event.preroll)) return "unsupported dependent MPEG-H entry point";
     if (!event.preroll) return {};
     const auto& pre = *event.preroll;
@@ -801,11 +801,12 @@ Error mpegh::fd_entry(std::span<const std::uint8_t> payload, const MpeghEvent& e
                 return "unsupported MPEG-H preroll configuration change";
         }
     }
-    if (!started && !pre.frames.empty()) {
+    if (!pre.frames.empty()) {
         const auto& au = pre.frames.front();
-        prior = BitReader::from_range({payload, au.bit_offset, au.bytes * 8});
+        auto audio = BitReader::from_range({payload, au.bit_offset, au.bytes * 8});
         // read_preroll verified independence and no nested AudioPreRoll.
-        if (!prior || !prior->skip(2)) return "truncated MPEG-H pre-roll frame";
+        if (!audio || !audio->skip(2)) return "truncated MPEG-H pre-roll frame";
+        prior = FdPreRoll{*audio, !started};
     }
     return {};
 }
@@ -933,14 +934,14 @@ MpeghMetadataResult MpeghMetadataAssembler::frame(
         return {};
     };
     if (track->prefix) {
-        std::optional<BitReader> prior;
+        std::optional<mpegh::FdPreRoll> prior;
         const auto error = mpegh::fd_entry(payload, event, track->config, track->started, prior);
         if (!error.empty()) return {error};
         // A failed cold attempt may have primed the hidden AU. Retrying
         // must start cold even when the replacement has no pre-roll.
         if (!track->started) track->prefix->reset();
-        if (prior) {
-            if (const auto e = scan(*prior, true); !e.empty()) return {e};
+        if (prior && prior->cold) {
+            if (const auto e = scan(prior->audio, true); !e.empty()) return {e};
             track->prefix->commit();
         }
     }

@@ -51,32 +51,30 @@ inline CommonExtension read_common_extension(BitReader& bits) {
     constexpr CommonExtension unsupported{{Control::unsupported}};
     CommonExtension extension;
     if (read()) {
-        // Tables 113–115. The object reader has no output layout.
-        // Only one common surround/height pair can be folded into gain.
+        // Tables 113–115. Keep every configuration until all TOC
+        // fragments and any separate group OAMD have been reconciled.
         const auto warp = read(2);
         const auto reserved = read(2);
         const auto trim = read(2);
-        if (warp > 1 || reserved || (trim != 1 && trim != 2)) return unsupported;
+        if (warp > 1 || reserved || trim == 3) return unsupported;
         extension.control.mode = warp ? Control::warp_y : Control::unwarped;
+        if (trim == 0) extension.control.configs.fill(Ac4Trim{.use_default = true});
         if (trim == 2) {
-            for (unsigned i = 0; i < 9; ++i) {
-                if (read()) return unsupported; // Default trim depends on the loudspeaker count.
-                Ac4OamdControl current{extension.control.mode};
-                if (!read()) {
-                    // §3.4: [0] arrives first. [3] is surround, [2] height.
-                    const auto flags = read(5);
-                    if (flags & 0b11001) return unsupported; // Balance or centre.
-                    if (flags & 2) {
-                        current.surround = static_cast<std::uint8_t>(read(4));
-                        if (current.surround < 4) return unsupported;
-                    }
-                    if (flags & 4) {
-                        current.height = static_cast<std::uint8_t>(read(4));
-                        if (current.height < 4) return unsupported;
-                    }
+            for (auto& cfg : extension.control.configs) {
+                cfg.use_default = read();
+                if (cfg.use_default || read()) continue; // b_disable_trim
+                // §3.4: [0] arrives first. [4] is centre, [3] surround, [2] height.
+                const auto flags = read(5);
+                if (flags & 0b11000) return unsupported; // Balance.
+                if (flags & 1) cfg.centre = static_cast<std::uint8_t>(read(4));
+                if (flags & 2) {
+                    cfg.surround = static_cast<std::uint8_t>(read(4));
+                    if (cfg.surround < 4) return unsupported;
                 }
-                if (i && current != extension.control) return unsupported;
-                extension.control = current;
+                if (flags & 4) {
+                    cfg.height = static_cast<std::uint8_t>(read(4));
+                    if (cfg.height < 4) return unsupported;
+                }
             }
         }
     }

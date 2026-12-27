@@ -707,6 +707,16 @@ struct FdChannels::State {
     std::vector<Segments> segments;
     ooa::aac::Filterbank filterbank;
 
+    struct Frame {
+        // One extension per object group, or one for the entire HOA field.
+        std::array<std::optional<BitReader>, ObjectMetadata::max_objects> metadata;
+        std::array<std::size_t, ObjectMetadata::max_objects> pending;
+        std::size_t groups{};
+        auto payloads() const noexcept { return std::span(metadata).first(groups); }
+    };
+
+    std::string_view parse(BitReader, Spectra&, bool independent, bool reuse_oam, Frame&);
+
     void synthesize(std::size_t ch, std::span<float> pcm) noexcept {
         const auto& s = spectra.signals[ch];
         const auto& current = s.pending;
@@ -743,53 +753,69 @@ void FdChannels::copy_overlap(std::span<float> interleaved) const noexcept {
             interleaved[t * overlap.size() + ch] = static_cast<float>(overlap[ch][t]);
 }
 
-std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved,
-                                    bool independent, ObjectMetadata* oam, HoaAmbience* hoa) try {
-    auto& spectra = state_->spectra;
-    const auto channels = spectra.signals.size();
-    if (interleaved.size() != n * (hoa ? hoa->channels() : channels)) return "invalid MPEG-H PCM extent";
-    // Each OAM describes at least one signal. HOA uses a single payload.
-    std::array<std::optional<BitReader>, ObjectMetadata::max_objects> metadata;
-    std::array<std::size_t, ObjectMetadata::max_objects> pending;
-    std::size_t groups{};
-    auto ext = state_->extensions.begin();
+std::string_view FdChannels::State::parse(BitReader bits, Spectra& audio, bool independent,
+                                          bool reuse_oam, Frame& frame) {
+    auto ext = extensions.begin();
     for (std::size_t i = 0;; ++i) {
-        while (ext != state_->extensions.end() && ext->preceding_elements == i) {
+        while (ext != extensions.end() && ext->preceding_elements == i) {
             const auto& e = *ext++;
             Extension block;
             if (const auto error = read_extension(bits, e.default_bytes, e.segment_flags, block); !error.empty())
                 return error;
             if (e.fill) continue;
-            if ((!block.start || !block.end) && (state_->segments.empty() || independent))
+            if ((!block.start || !block.end) && (segments.empty() || independent))
                 return "unsupported MPEG-H metadata spanning access units";
-            if (!state_->segments.empty()) pending[groups] = state_->segments[groups].append(block);
-            if (block.bytes()) metadata[groups] = block.payload;
-            else if (block.end && (!oam || independent))
+            const auto group = frame.groups++;
+            if (!segments.empty()) frame.pending[group] = segments[group].append(block);
+            if (block.bytes()) frame.metadata[group] = block.payload;
+            else if (block.end && !reuse_oam)
                 return block.payload ? "invalid MPEG-H metadata length" : "unsupported missing MPEG-H metadata element";
-            ++groups;
         }
-        if (i == spectra.elements.size()) break;
+        if (i == audio.elements.size()) break;
         // mpegh3daFrame: only SCE, CPE and LFE carry a 16-bit bit count.
         // Limit the arithmetic preview as well as the consumed payload.
         std::optional<BitReader> bounded;
-        if (state_->element_lengths) {
+        if (element_lengths) {
             const auto length = read(bits, 16);
             bounded = bits;
             if (!bits.skip(length)) return "truncated MPEG-H channel element";
             (void)bounded->limit(length);
         }
         auto& payload = bounded ? *bounded : bits;
-        if (const auto error = spectra.read(payload, i, independent); !error.empty()) return error;
+        if (const auto error = audio.read(payload, i, independent); !error.empty()) return error;
         if (bounded && bounded->remaining_bits()) return "invalid MPEG-H channel element length";
     }
     if (bits.remaining_bits() >= 8 || read(bits, static_cast<unsigned>(bits.remaining_bits())))
         return "invalid MPEG-H frame padding";
+    return {};
+}
+
+std::string_view FdChannels::decode(BitReader bits, std::span<float> interleaved, bool independent,
+                                    ObjectMetadata* oam, HoaAmbience* hoa, const FdPreRoll* entry) try {
+    auto& spectra = state_->spectra;
+    const auto channels = spectra.signals.size();
+    if (interleaved.size() != n * (hoa ? hoa->channels() : channels)) return "invalid MPEG-H PCM extent";
+    State::Frame frame;
+    const auto error = state_->parse(bits, spectra, independent, oam && (!independent || entry), frame);
+    if (!error.empty()) return error;
     if (hoa) {
-        if (metadata.front()) hoa->decode(*metadata.front(), independent);
+        if (frame.metadata.front()) hoa->decode(*frame.metadata.front(), independent);
         else hoa->hold_ambient();
-    } else if (oam) oam->decode(std::span(metadata).first(groups), independent);
+    } else if (oam) {
+        const auto payloads = frame.payloads();
+        if (entry && !entry->cold && std::ranges::any_of(payloads, [](const auto& p) { return !p; })) {
+            // A seek uses the embedded AU. Check it in isolation only for
+            // a live access point that relies on the preceding trajectory.
+            Spectra hidden(spectra.elements);
+            State::Frame prior;
+            const auto err = state_->parse(entry->audio, hidden, true, false, prior);
+            if (!err.empty()) return err;
+            oam->check_preroll(prior.payloads(), payloads);
+        }
+        oam->decode(payloads, independent);
+    }
     for (std::size_t i = 0; i < state_->segments.size(); ++i)
-        state_->segments[i].committed = pending[i];
+        state_->segments[i].committed = frame.pending[i];
     for (std::size_t ch = 0; ch < channels; ++ch)
         state_->synthesize(ch, interleaved);
     spectra.commit();

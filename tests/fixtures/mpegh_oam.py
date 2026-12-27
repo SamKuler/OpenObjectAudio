@@ -156,7 +156,7 @@ def reference(bed=False, *, preroll=False, bed_cicp=0):
 
 
 def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat_pair=True,
-            z_elevation_code=0, z_nonuniform=None, uniform_width=0, pair_update=DELTA):
+            z_elevation_code=0, z_nonuniform=None, uniform_width=0, pair_update=DELTA, reuse_preroll_pair=False):
     """A 256-sample X/Y group and a 1024-sample Z group with priority."""
     # X and Y trade sides between samples 255 and 767. Only the second
     # group's first header uses the default length. Each group has its own
@@ -191,7 +191,7 @@ def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat
                      extension(s, use_default=not i) + audio('S', (8,)))
 
     hidden = unit(0, xy, z, '0') if preroll else None
-    a = unit(0, xy, z, roll(hidden) if hidden else '')
+    a = unit(0, None if reuse_preroll_pair else xy, z, roll(hidden) if hidden else '')
     b = unit(1, None if repeat_pair else align('0001' + pair_update), align(delta) if repeat_pair else b'',
              '0' if preroll else '')
     return config, a, b

@@ -405,23 +405,23 @@ FdResult FdDecoder::frame(Bytes bytes, const MpeghEvent& event) {
     // configuration alone neither primes the decoder nor clears its overlap.
     if (event.independent && event.preroll && event.preroll->apply_crossfade)
         return {"unsupported MPEG-H AudioPreRoll crossfade"};
-    std::optional<BitReader> prior;
+    std::optional<FdPreRoll> prior;
     if (const auto error = fd_entry(bytes, event, config_, started_, prior); !error.empty()) return {error};
     auto* metadata = oam_ ? &*oam_ : nullptr;
     auto* hoa = hoa_ ? &*hoa_ : nullptr;
-    const auto decode_au = [&](BitReader bits, bool independent) {
-        const auto error = core_->decode(bits, samples_, independent, metadata, hoa);
+    const auto decode_au = [&](BitReader bits, bool independent, const FdPreRoll* entry) {
+        const auto error = core_->decode(bits, samples_, independent, metadata, hoa, entry);
         if (error.empty() && interaction_ && !interaction_->offsets().empty())
             metadata->position(interaction_->offsets());
         return error;
     };
-    if (prior) {
-        if (auto err = decode_au(*prior, true); !err.empty()) return {err};
+    if (prior && prior->cold) {
+        if (auto err = decode_au(prior->audio, true, nullptr); !err.empty()) return {err};
         if (stft_) filter_hops(samples_); // Prime the overlap and energy histories.
     }
     BitReader current(bytes);
     (void)current.skip(event.audio_bit_offset);
-    if (auto err = decode_au(current, event.independent); !err.empty()) return {err};
+    if (auto err = decode_au(current, event.independent, prior ? &*prior : nullptr); !err.empty()) return {err};
     // User gains affect the next complete outer AU, never the spectral
     // overlap or object history carried into subsequent selections.
     if (interaction_) interaction_->apply(samples_);

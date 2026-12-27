@@ -275,7 +275,7 @@ def play_segments(library, init, segments, write_pcm):
 
 ## AC-4 ASF 解码
 
-`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, grouped_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, bind_slots=False, direct_qmf=False, direct_lfe=False, bind_zones=False, bind_divergence=False, bind_width=False, bind_anchors=False, hfr=False, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码所选呈现的 [SIMPLE/ASF 声道](formats/ac4.md#simpleasf-解码)、直接编码信号或 A-JOC 信号。所有参数均按关键字传入。用 `library.capabilities()` 查询所需的能力键。
+`library.ac4_reader(input_mode="byte_stream", epoch=0, multichannel=False, seven_channels=False, grouped_channels=False, direct_objects=False, bind_oamd=False, ajoc=None, qin_order=False, bind_slots=False, allow_distributed_beds=False, direct_qmf=False, direct_lfe=False, direct_dual_lfe=False, wide_objects=False, bind_zones=False, bind_divergence=False, bind_width=False, bind_anchors=False, hfr=False, trim_layout=None, presentation_index=None, presentation_id=None)` 创建 `ooa.ac4.Ac4Reader`，在宿主工作线程上解码所选呈现的 [SIMPLE/ASF 声道](formats/ac4.md#simpleasf-解码)、直接编码信号或 A-JOC 信号。所有参数均按关键字传入。用 `library.capabilities()` 查询解码能力，`library.capability_report()` 另含逐项扩展。
 
 | 选项 | 最低 ABI | 能力键 | 接收的信号 |
 | --- | --- | --- | --- |
@@ -289,6 +289,7 @@ def play_segments(library, init, segments, write_pcm):
 | `direct_dual_lfe=True` | 1.115 | `ac4_direct_dual_lfe` | 追加到直接对象、`direct_lfe=True`、`bind_oamd=True` 和 `bind_slots=True`。读取同床两路低频 |
 | `direct_objects=True, direct_qmf=True` | 1.75 | `ac4_direct_qmf` | [QMF 输出](formats/ac4.md#直接对象的-qmf-时钟)，可叠加 `bind_oamd=True` |
 | `direct_objects=True, bind_oamd=True` | 1.64 | `ac4_oamd` | 上述对象信号及独立 OAMD 子流的更新 |
+| `trim_layout="5.1.4"` 等具名布局 | 1.125 | `ac4_oamd_layout_trim` | 用 `library.can_decode_ac4_oamd_layout_trim()` 查询。直接对象绑定及 A-JOC 对象的增益含[所选布局的默认或自定义 trim](formats/ac4-oamd.md#按扬声器布局选择-trim) |
 | `library.can_decode_ac4_oamd_trim()` | 1.124 | `ac4_oamd_trim` | 绑定时对动态对象应用[九个配置共用的环绕与高度衰减](formats/ac4-oamd.md#布局无关的自定义-trim) |
 | `library.can_decode_ac4_oamd_warp()` | 1.123 | `ac4_oamd_warp` | 关闭 trim 的动态对象[前后坐标变换](formats/ac4-oamd.md#前后坐标变换)。绑定选项保持不变 |
 | `direct_objects=True, bind_oamd=True, bind_slots=True` | 1.109 | `ac4_direct_slots` | 直接编码的声床、ISF 和动态点，按子流声明绑定 |
@@ -301,6 +302,8 @@ def play_segments(library, init, segments, write_pcm):
 | `ajoc="adaptive"` | 1.72 | `ac4_ajoc_adaptive` | 1–16 路全频自适应下混、可选独立 LFE、干湿声重构与内嵌 OAMD |
 | `ajoc="adaptive_core"` | 1.73 | `ac4_ajoc_adaptive_core` | 下混对象与第一段 OAMD。全频输入超过三路时需设 `qin_order=True` |
 | `bind_slots=True` 配合自适应 Core 或 Full | 1.109 | `ac4_ajoc_slots` | 所选下混或重构信号的[槽位](#ac-4-信号槽位)，含声床、ISF、动态点及可选独立 LFE |
+
+`Ac4Block.trim_layout` 记录读取器绑定的布局。传入 `trim_layout` 时，[扬声器渲染](formats/ac4-scene.md#坐标与增益)使用相同的布局名，码流省略 trim 声明时按布局应用默认衰减。默认的 `None` 保留布局无关绑定。两种方式均交付增益前的 PCM。
 
 `library.ac4_direct_object_substreams()` 按 `ac4_direct_objects` 与 `ac4_direct_substreams` 返回 `"unavailable"`、`"single"` 或 `"multiple"`，同值见 `capability_report()["ac4_direct_object_substreams"]` 与 `ooa capabilities`。ABI 低于 1.64 或关闭 ASF 时返回 `"unavailable"`。支持直接对象的旧库（ABI 1.64–1.102）返回 `"single"`。其中部分版本可解码多子流组，宿主只能依赖单子流。LFE 需另查 `ac4_direct_lfe` 并启用 `direct_lfe=True`。ABI 1.102 只保证首条子流的 LFE。1.103 起，返回 `"multiple"` 且 `ac4_direct_lfe` 为真时，任一条动态子流可承载组内唯一的 LFE。声床内的 LFE 还需 [ABI 1.109 的槽位绑定](#ac-4-信号槽位)。
 

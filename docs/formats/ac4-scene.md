@@ -26,7 +26,7 @@ ABI 1.109 起，以下读取器可交付[信号槽位](../PYTHON.md#ac-4-信号�
 
 ABI 1.112 起，读取[分布床](ac4-oamd.md#分布床)还需 `ac4_distributed_beds` 能力。在上表的读取器或 `ac4_playback` 对应节目的配置中追加 `allow_distributed_beds=True`。
 
-下例计算一段 A-JOC 同步帧文件在 5.1.4 布局上各路的峰值。
+ABI 1.125 起，`library.can_decode_ac4_oamd_layout_trim()` 表示读取器支持[按扬声器布局选择 trim](ac4-oamd.md#按扬声器布局选择-trim)。下例按 5.1.4 的增益计算 A-JOC 同步帧文件中各路的峰值。
 
 ```python
 import ooa
@@ -35,7 +35,7 @@ from ooa.ac4_scene import render_objects
 
 def peaks(library, path):
     result = [0.0] * 10
-    with library.ac4_reader(ajoc="objects", bind_slots=True) as reader:
+    with library.ac4_reader(ajoc="objects", bind_slots=True, trim_layout="5.1.4") as reader:
         blocks = reader.decode(ooa.read_chunks(path))
         for audio in render_objects(library, blocks, layout="5.1.4"):
             for i, plane in enumerate(audio.planes):
@@ -96,7 +96,9 @@ Yₖ = gₖ × B      (k ≥ 1)
 | 前墙 0，后墙 1 | `Y = 1 − 2y` |
 | 地面 −1，主平面 0，天花板 1 | `Z = z` |
 
-启用[前后坐标变换](ac4-oamd.md#前后坐标变换)时，读取器已将活动点的 Y 加倍。屏幕位置计算和扬声器声像直接使用 `object_updates[i].y`。[布局无关的自定义 trim](ac4-oamd.md#布局无关的自定义-trim) 已计入每次更新的 `gain`，随目标向量一起做[逐样本过渡](#样本时钟与打断)。公共或逐对象[耳机设置](ac4-oamd.md#耳机参数)只影响位流解析。
+启用[前后坐标变换](ac4-oamd.md#前后坐标变换)时，读取器已将活动点的 Y 加倍。屏幕位置计算和扬声器声像直接使用 `object_updates[i].y`。公共或逐对象[耳机设置](ac4-oamd.md#耳机参数)只影响位流解析。
+
+读取器将 trim 计入每次更新的 `gain`，随目标向量一起做[逐样本过渡](#样本时钟与打断)。指定 `trim_layout` 后，码流省略 trim 声明时使用该布局的默认衰减。省略选项时沿用[布局无关的自定义 trim](ac4-oamd.md#布局无关的自定义-trim)。`render_objects` 和 `render_playback` 要求每个指定了 `trim_layout` 的块与渲染布局一致。布局冲突会在该块的更新参与混音前抛出 `ValueError`，包括提前生效和未选节目的更新。
 
 目标向量为 `T = gain × P(X,Y,Z)`，其中 `gain` 是读取器给出的线性幅度，停用对象的目标向量为零。`P` 由 [libooa 的 allocentric 点声像算法](../rendering.md#adm-cartesian-坐标)计算，依据 [ITU-R BS.2127-1 §7.3.10、§11.2](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I)。现有布局的最低层为主平面，负高度落到该层。多个对象对同一扬声器的贡献按幅度相加，输出可超过满刻度。
 

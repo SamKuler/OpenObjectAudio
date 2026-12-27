@@ -369,7 +369,7 @@ OOA_LAYOUT(ooa_mpegh_block,
     OOA_FIELD_END(hoa_order), OOA_FIELD_END(hoa_normalization), OOA_FIELD_END(uniform_spread_mask))
 OOA_LAYOUT(ooa_ac4_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(required_flags), OOA_FIELD_END(input_mode), OOA_FIELD_END(epoch),
-    OOA_FIELD_END(presentation))
+    OOA_FIELD_END(presentation), OOA_FIELD_END(trim_layout))
 OOA_LAYOUT(ooa_ac4_interval,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(selected_id), OOA_FIELD_END(start_sample), OOA_FIELD_END(sample_rate),

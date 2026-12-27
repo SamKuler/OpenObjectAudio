@@ -13,10 +13,12 @@ namespace ooa::mpegh {
 
 struct ObjectSpread {
     double width, height, depth; // Degrees, degrees, linear. Uniform spread carries width alone.
+    bool operator==(const ObjectSpread&) const = default;
 };
 struct ObjectPoint {
     double azimuth, elevation, radius, gain;
     ObjectSpread spread{};
+    bool operator==(const ObjectPoint&) const = default;
 };
 struct PositionOffset {
     float azimuth{}, elevation{}, distance_factor{1};
@@ -42,6 +44,8 @@ public:
     // Called within the FD parser's bit-error boundary. Defer history
     // updates until all audio elements and AU padding have been read.
     void decode(std::span<const std::optional<BitReader>> payloads, bool independent);
+    void check_preroll(std::span<const std::optional<BitReader>> prior,
+                       std::span<const std::optional<BitReader>> current) const;
     // Apply offsets after decoding. Predictors remain in the authored
     // coordinate system and interpolation begins at the last adjusted target.
     void position(std::span<const PositionOffset> offsets);
@@ -56,6 +60,7 @@ private:
     struct Flags {
         std::array<bool, 5> fixed{};
         bool priority_fixed{};
+        bool operator==(const Flags&) const = default;
     };
     struct Predictor {
         std::array<Codes, max_objects> values{};
@@ -63,6 +68,7 @@ private:
         bool initialized{};
     };
     void decode_group(BitReader, bool independent, const Group&, Flags&, std::span<Codes>);
+    auto schedule(const Group&) const;
     void repeat(const Group&);
     unsigned first_signal_{}, count_{}, max_updates_{};
     std::uint32_t uniform_mask_{}; // One bit per dry object, excluding bed channels.

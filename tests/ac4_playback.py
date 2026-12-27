@@ -147,6 +147,20 @@ class Playback(unittest.TestCase):
                 self.compare([prior], [0], modes, units[:1], epoch=11)
                 self.compare(out, wanted, modes, units, epoch=12)
 
+    def test_shared_audio_with_separate_trim_layouts(self):
+        # Both IDs point to the same audio and OAMD, Y=.5, Z=0.
+        # A directory reorder must preserve each decoder's layout.
+        modes = {0: dict(**DIRECT, trim_layout='5.1'), 7: dict(**DIRECT, trim_layout='2.0')}
+        units = [objects(i, independent=i == 0, order=(i, 1-i), shared=True) for i in range(2)]
+        with library.ac4_playback(modes) as playback:
+            intervals = switched(playback, units, (0, 7))
+        for interval, layout, db in zip(intervals, ('5.1', '2.0'), (-2.5, -3.75)):
+            self.assertEqual(interval.programs[0][0].pcm, interval.programs[7][0].pcm)
+            block, = interval.selected
+            self.assertEqual(block.trim_layout, layout)
+            for update in block.object_updates:
+                self.assertAlmostEqual(update.gain, 10**(db/20), delta=1e-15)
+
     def test_switch_during_fragments_and_drain(self):
         for fraction in (2, 4):
             modes, units = direct_pair(fraction)

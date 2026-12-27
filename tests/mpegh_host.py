@@ -48,6 +48,10 @@ class Availability(unittest.TestCase):
             enabled = not args.disabled and library.abi >= (1, 112)
             self.assertEqual(library.can_reuse_mpegh_oam(), enabled)
             self.assertEqual(report['mpegh_fd_oam_reuse'], enabled)
+        if hasattr(library, 'can_reuse_mpegh_oam_preroll'):
+            enabled = not args.disabled and library.abi >= (1, 125)
+            self.assertEqual(library.can_reuse_mpegh_oam_preroll(), enabled)
+            self.assertEqual(report['mpegh_fd_oam_preroll'], enabled)
         if hasattr(library, 'can_decode_mpegh_oam_priority'):
             enabled = not args.disabled and library.abi >= (1, 115)
             self.assertEqual(library.can_decode_mpegh_oam_priority(), enabled)
@@ -889,6 +893,39 @@ class MpeghHost(unittest.TestCase):
                 self.check_object_updates(a, 2, (oam.START, oam.START, oam.MIDDLE))
                 self.check_object_updates(b, 2, (oam.MIDDLE, oam.START, oam.MIDDLE))
                 self.check_object_updates(c, 2, (oam.MIDDLE, oam.MOVED, oam.END))
+
+    def test_preroll_can_restate_differential_motion(self):
+        self.require_objects()
+        if library.abi < (1, 125):
+            self.skipTest('preroll OAM reuse requires ABI 1.125')
+        config = oam.config(preroll=True, step=256)
+        seed, change = oam.metadata(256)
+        live = [oam.au(0, seed, roll='0'), oam.au(1, change, roll='0')]
+        # The live AU uses delta and absolute updates. The hidden AU
+        # sends the same two targets as intra, over different spectra.
+        a, b = oam.intra(oam.MOVED), oam.intra(oam.END)
+        restated = align('1' + a + '001' + b)
+        shifted = align('01' + a + '01' + b)
+
+        def entry(embedded, main=None):
+            return oam.au(0, main, roll=oam.roll(oam.au(0, embedded, roll='0')))
+
+        with library.mpegh_reader(objects=True, input_mode='access_unit', raw_config=config) as reader:
+            _, prior, actual = reader.decode([*live, entry(restated)])
+            self.assertEqual(actual.object_updates[0].first, prior.object_updates[-2].last)
+            self.check_object_updates(actual, 0, (oam.END, oam.MOVED, oam.END), (256, N))
+            reader.reset()
+            _, _, explicit = reader.decode([*live, entry(restated, restated)])
+            self.assertEqual(actual.pcm, explicit.pcm)
+            reader.reset()
+            cold, = reader.decode([entry(restated)])
+            self.assertEqual(actual.object_updates, cold.object_updates)
+            self.assertNotEqual(actual.pcm, cold.pcm)
+            reader.reset()
+            with self.assertRaises(ooa.Error) as failed:
+                list(reader.decode([*live, entry(shifted)]))
+            self.assertEqual(failed.exception.status_name, 'unsupported')
+            self.assertEqual(failed.exception.diagnostic['access_unit'], 2)
 
     def check_object_mix(self, out, dry, au, bed, head, tail, pair):
         for n in range(head, N-tail):

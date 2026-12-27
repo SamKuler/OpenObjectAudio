@@ -54,11 +54,22 @@ def position(x, y=34):
 
 
 def common_trim(*, surround=None, height=None, warp=False):
+    return layout_trim([(None, surround, height)]*9, warp=warp)
+
+
+def layout_trim(entries, *, warp=False):
     # Part 2 §§3.4, 6.2.8.9. Configurations send presence in array
     # index order (listener, top/bottom, height, surround, centre).
-    flags = [(0, 2), (height is not None, 1), (surround is not None, 1), (0, 1)]
-    values = [(code, 4) for code in (surround, height) if code is not None]
-    table = [(1, 1), (warp, 2), (0, 2), (2, 2)] + ([(0, 2)] + flags + values)*9
+    table = [(1, 1), (warp, 2), (0, 2), (2, 2)]
+    for entry in entries:
+        if entry == 'default':
+            table.append((1, 1))
+        elif entry == 'off':
+            table.append((1, 2))
+        else:
+            centre, surround, height = entry
+            table += [(0, 4), (height is not None, 1), (surround is not None, 1), (centre is not None, 1)]
+            table += [(code, 4) for code in entry if code is not None]
     data = bits(table + [(0, 2)])  # No bed mix or headphone settings.
     return [(0b1011, 4)] + variable_bits(len(data)-2) + [(v, 8) for v in data]
 

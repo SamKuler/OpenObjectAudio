@@ -8,10 +8,11 @@ import unittest
 from ac4_ajoc_cli import frame
 from ac4_direct_qmf import direct
 from ac4_divergence import point
-from ac4_objects_cli import check_pcm
+from ac4_mp4 import bits
+from ac4_objects_cli import check_pcm, frame as direct_frame
 from ac4_precision import move
 from ac4_zones import point as zone_point
-from fixtures.ac4_adaptive import common_trim, packet, timing
+from fixtures.ac4_adaptive import common_trim, layout_trim, packet, timing
 from fixtures.ac4_anchors import anchor_frame, anchors
 from fixtures.ac4_hfr import RATES
 from fixtures.ac4_presentation_hfr import IDS, INDEX, packets
@@ -119,9 +120,6 @@ class Anchors(unittest.TestCase):
                     self.render(block, routes(sx, d, 0)[:6], layout='5.1', screen=screen)
 
     def test_warp_precedes_screen_scale(self):
-        from ac4_mp4 import bits
-        from ac4_objects_cli import frame as direct_frame
-
         # Table 113 changes the depth used by the screen blend. The
         # off-centre screen also moves the object across the main plane.
         point_data = zone_point(13, 17, -4, 0, snap=True)[:-1] + anchors((7, 2))
@@ -135,9 +133,6 @@ class Anchors(unittest.TestCase):
         self.render(block, routes(sx, y, sz), screen=Ac4Screen(.75, .625, .5, .375))
 
     def test_custom_trim_before_speaker_mix(self):
-        from ac4_mp4 import bits
-        from ac4_objects_cli import frame as direct_frame
-
         # Gain -6 dB. Warp doubles Y before the -6 dB surround and
         # -15 dB height terms of TS 103 448 pseudocode 17.
         update = timing(0, (0, 0)) + point([(2, 2)], x=0, y=7, z=6, gain=20)
@@ -151,10 +146,79 @@ class Anchors(unittest.TestCase):
         self.render(block, tuple(gain*s for s in routes(0, 14/62, 6/15)))
         self.render(block, (gain, 0), layout='2.0')
 
-    def test_trim_needs_playback_coordinates(self):
-        from ac4_mp4 import bits
-        from ac4_objects_cli import frame as direct_frame
+    def test_trim_for_named_layouts(self):
+        # Each surround code is unique. Y=1, Z=0 reaches both the
+        # default ceiling and the entire custom surround attenuation.
+        fields = timing(0, (0, 0)) + zone_point(0, 62, 0, 0)
+        plain = direct_frame(1, 0, oamd=bits([(0, 1)] + fields))
+        table = layout_trim([(None, code, None) for code in range(4, 13)])
+        custom = direct_frame(1, 0, oamd=bits([(1, 1)] + table + fields))
+        reference, = decode(plain)
+        check_pcm(self, 1, 13, reference.pcm)
+        with self.assertRaises(ooa.Error) as failure:
+            decode(custom)
+        self.assertEqual((failure.exception.status_name, failure.exception.diagnostic['stage']),
+                         ('unsupported', 'oamd'))
+        for layout, width, left, default_db, custom_db in (
+                ('2.0', 2, 0, -4.5, -.75), ('5.1', 6, 4, -3, -1.5),
+                ('7.1', 8, 6, -1.5, -3), ('9.1', 10, 6, -1.5, -3),
+                ('5.1.2', 8, 4, -2.25, -6), ('5.1.2-top-front', 8, 4, -2.25, -6),
+                ('7.1.2', 10, 6, -.75, -7.5), ('9.1.2', 12, 6, -.75, -7.5),
+                ('5.1.4', 10, 4, -1.5, -10.5), ('5.1.6', 12, 4, -1.5, -10.5),
+                ('7.1.4', 12, 6, 0, -12), ('7.1.6', 14, 6, 0, -12),
+                ('9.1.4', 14, 6, 0, -12), ('9.1.6', 16, 6, 0, -12)):
+            for signal, db in ((plain, default_db), (custom, custom_db)):
+                with self.subTest(layout=layout, db=db):
+                    block, = decode(signal, trim_layout=layout)
+                    self.assertEqual((block.trim_layout, block.pcm), (layout, reference.pcm))
+                    self.assertAlmostEqual(block.object_updates[0].gain, 10**(db/20), delta=1e-15)
+                    self.render(block, tuple(10**(db/20) if ch == left else 0 for ch in range(width)), layout=layout)
 
+    def test_stereo_centre_trim(self):
+        # The second point is in the transition region, with Z=1/15
+        # dominating Y. Only stereo gets the +6 dB centre term.
+        common = layout_trim([(0, 8, 14)]*9)
+        fields = timing(0, (0, 0)) + point([(2, 2)], gain=20)
+        fields += point([(2, 2)], y=3, z=1) + point([(2, 2)], y=31)
+        unit = direct_frame(3, 0, oamd=bits([(1, 1)] + common + fields))
+        for layout, boost in (('2.0', 6), ('5.1.4', 0)):
+            block, = decode(unit, trim_layout=layout)
+            dbs = (-6 + boost, boost*5/6 - 6*6/62 - 1, -6)
+            sends = []
+            for u, db in zip(block.object_updates, dbs):
+                self.assertAlmostEqual(u.gain, 10**(db/20), delta=1e-15)
+                weights = pair(.5) if boost else routes(.5, u.y, u.z)
+                sends.append(tuple(w*10**(db/20) for w in weights))
+            self.render(block, *sends, layout=layout)
+
+    def test_layout_trim_geometry_and_target(self):
+        # On a layout with upper speakers an elevation ban resets Z
+        # before trim. Horizontal layouts retain the coded height.
+        fields = timing(0, (0, 0)) + zone_point(0, 0, -9, 0, height=False)
+        unit = direct_frame(1, 0, oamd=bits([(0b11010, 5), (0x80, 8)] + fields))
+        for layout, db in (('5.1.4', 0), ('5.1', -1.5)):
+            block, = decode(unit, trim_layout=layout)
+            self.assertAlmostEqual(block.object_updates[0].gain, 10**(db/20), delta=1e-15)
+            with self.assertRaises(ValueError):
+                next(render_objects(library, [block], layout='2.0'))
+        for options in ({}, dict(direct_objects=True), dict(ajoc='core')):
+            with self.assertRaises(ValueError):
+                library.ac4_reader(trim_layout='5.1', **options)
+        for invalid in ('binaural', 'unknown'):
+            with self.assertRaises(ValueError):
+                library.ac4_reader(trim_layout=invalid, **DIRECT)
+        # Centre trim needs the actual playback screen. A snapped
+        # position likewise needs the renderer's target coordinates.
+        for data in (point(anchors((7, 2))), zone_point(0, 0, 0, 0, snap=True)):
+            table = layout_trim([(0, None, None)] + ['off']*8)
+            signal = direct_frame(1, 0, oamd=bits([(1, 1)] + table + timing(0, (0, 0)) + data))
+            with self.assertRaises(ooa.Error) as failure:
+                decode(signal, trim_layout='2.0')
+            self.assertEqual(failure.exception.status_name, 'unsupported')
+            block, = decode(signal, trim_layout='5.1')
+            self.assertEqual(block.object_updates[0].gain, 1)
+
+    def test_trim_needs_playback_coordinates(self):
         def signal(data, **controls):
             header = [(1, 1)] + common_trim(**controls)
             return direct_frame(1, 0, oamd=bits(header + timing(0, (0, 0)) + data))
@@ -175,6 +239,25 @@ class Anchors(unittest.TestCase):
         # coefficient alone, no speaker geometry enters the gain.
         block, = decode(signal(anchored + [(0, 1)], surround=8))
         self.assertAlmostEqual(block.object_updates[0].gain, 10**(-6*34/62/20), delta=1e-15)
+
+    def test_default_trim_uses_selected_objects(self):
+        if not args.objects:
+            self.skipTest('requires A-JOC tables')
+        # Core needs snap coordinates. Full uses its own two points.
+        # The first reaches the limit before its screen can affect Z.
+        # The second adds a partial height term to the Y contribution.
+        down = timing(0, (0, 0)) + zone_point(0, 31, 0, 0, snap=True)
+        up = [(1, 2)] + point(anchors((7, 2)), x=62, y=42) + zone_point(0, 10, -6, 0)
+        unit = packet(1, False, 0, wet=True, dmx=down, umx=up)
+        with self.assertRaises(ooa.Error) as failure:
+            decode(unit, ajoc='adaptive_core', trim_layout='5.1.4')
+        self.assertEqual(failure.exception.status_name, 'unsupported')
+        block, = decode(unit, ajoc='adaptive', trim_layout='5.1.4')
+        expected = (10**(-1.5/20), 10**(-1.5*(10/62/.6 + .25)/20))
+        for update, gain in zip(block.object_updates, expected):
+            self.assertAlmostEqual(update.gain, gain, delta=1e-15)
+        self.render(block, *(tuple(gain*v for v in row) for gain, row in
+                             zip(expected, (routes(1, 42/62, 0), routes(0, 10/62, 0)))))
 
     def test_distance_and_snap(self):
         # A distance by itself preserves snap even with custom geometry.

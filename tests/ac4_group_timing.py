@@ -261,6 +261,39 @@ class GroupTiming(AjocFile):
         self.assertAlmostEqual(full.object_updates[0].gain, 10**(-21/20), delta=1e-15)
         self.reject('objects', packet(0, fields, oamd=data, toc_table=0xa2), 'unsupported')
 
+    def test_layout_trim_on_fragmented_core_and_full(self):
+        from fixtures.ac4_adaptive import layout_trim, packet as adaptive
+        from fixtures.ac4_hfr import fragment
+
+        d = timing(0, (0, 0)) + [(2, 3)] + point(0, 31, 0)
+        u = UMX_DMX + [(2, 3)] + point(0, 0, 15) + point(62, 31, 0)[:-1] + [(1, 1), (0, 4), (0x80, 8)]
+        # The separate LFE and the second Full point are exempt. Only
+        # the third transmission carries a table, shared by both modes.
+        def parts(common):
+            coded = adaptive(1, True, 0, index=3, wet=True, common=common, dmx=d, umx=u)
+            return fragment(coded, 11, 4, 0, common_bits=sum(w for _, w in common))
+
+        rows = ['default', 'off'] + [(None, 8, 14)]*7
+        controls = layout_trim(rows, warp=True)
+        packets = list(parts([(4, 3)]))
+        packets[2] = parts(controls)[2]
+        for layout, core_db, full_db in (('2.0', -4.5, -4.5), ('5.1', 0, 0), ('5.1.4', -6, -15)):
+            for mode, db in (('adaptive_core', core_db), ('adaptive', full_db)):
+                with self.subTest(layout=layout, mode=mode):
+                    block, = decode(mode, *packets, hfr=True, trim_layout=layout)
+                    self.assertEqual((block.frames, block.rate_fraction, block.object_updates[0].gain), (1601, 4, 1))
+                    self.assertAlmostEqual(block.object_updates[1].gain, 10**(db/20), delta=1e-15)
+                    if mode == 'adaptive':
+                        self.assertEqual((block.object_updates[2].gain, block.object_updates[2].y), (1, 1))
+
+        # An explicit disagreement in row 8 is still ambiguous for
+        # stereo, even when the selected row is identical.
+        packets[3] = parts(layout_trim(rows[:-1] + ['default'], warp=True))[3]
+        self.reject('adaptive', b''.join(packets), 'corrupt', hfr=True, trim_layout='2.0')
+        nonuniform = layout_trim(['off']*8 + ['default'])
+        other = packet(0, UMX_GROUP + properties(UP), oamd=bits([(1, 1)] + nonuniform + CORE), toc_table=0x82)
+        self.reject('objects', other, 'unsupported', trim_layout='2.0')
+
     def test_core_bed_distribution_in_group(self):
         if not library.capabilities().get('ac4_ajoc_slots'):
             self.skipTest('requires adaptive Core assignments')

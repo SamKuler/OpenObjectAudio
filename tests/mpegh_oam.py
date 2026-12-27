@@ -215,6 +215,49 @@ class ObjectAudio(ObjectFile):
                 self.check(mhas(cfg, first, second), oam.reference(True), bed=True)
                 self.decode(mhas(cfg, first, oam.au(0, payload, True)), reject=True)
 
+    def test_preroll_object_reuse_on_sync_sample(self):
+        cfg = oam.config(True, preroll=True, fragmented=True)
+        seed, change = oam.metadata()
+        hidden = oam.au(0, seed, True, roll='0', segment='11')
+        after = oam.au(1, change, True, roll='0', segment='11')
+        dry = oam.reference(True, preroll=True)
+        for codec, start, missing in product((b'mha1', b'mhm1'), (None, 2**35), (None, b'')):
+            bare = codec == b'mha1'
+            roll = roll_extension(cfg if bare else b'', prior=hidden)
+            entry = oam.au(0, missing, True, roll=roll)
+            if bare:
+                head, tail = entry, after
+                boxes = box(b'mhaC', bytes([1, cfg[0], 2, 0, len(cfg)]) + cfg)
+            else:
+                head, tail = mhas(cfg, entry), packet(2, after)
+                boxes = b''
+            with self.subTest(codec=codec, start=start, missing=missing):
+                data, _ = wrap(head, tail, codec=codec, boxes=boxes, sync=[True, False], start=start,
+                               edits=[(78, (start or 0) + N - 31)], edit_version=1)
+                self.check(data, dry[N-31:N+47], *MOVIE, bed=True, embedded=1)
+
+    def test_preroll_reuse_needs_unambiguous_history(self):
+        cfg = oam.config(preroll=True)
+        seed, change = oam.metadata()
+        prior = oam.au(0, seed, roll='0')
+        # Each alternative ends at MIDDLE. One changes the earlier
+        # target, the other changes the bit layout of the next delta.
+        for first, fixed in ((oam.END, False), (oam.START, True)):
+            different = align('1' + oam.intra(first) + '1' + oam.intra(oam.MIDDLE, fixed_radius=fixed))
+            live = oam.au(0, different, roll='0')
+            omitted = oam.au(0, None, roll=oam.roll(prior))
+            self.decode(mhas(cfg, live, omitted), reject=True)
+            # Explicit intra data establishes the new schedule itself.
+            self.decode(mhas(cfg, live, oam.au(0, seed, roll=oam.roll(prior))))
+        # An embedded predecessor never authorizes a dynamic update
+        # inside the independent outer frame.
+        self.decode(mhas(cfg, oam.au(0, change, roll=oam.roll(prior))), reject=True)
+        for missing in (None, b''):
+            for roll in (roll_extension(prior=None), oam.roll(oam.au(0, missing, roll='0'))):
+                self.decode(mhas(cfg, prior, oam.au(0, missing, roll=roll)), reject=True)
+            self.decode(mhas(cfg, oam.au(0, missing, roll=oam.roll(oam.au(0, change, roll='0')))),
+                        reject=True)
+
     def test_metadata_segments(self):
         cfg = oam.config(fragmented=True)
         payload, update = oam.metadata()

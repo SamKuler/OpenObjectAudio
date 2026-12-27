@@ -13,6 +13,7 @@ namespace ooa::mpegh {
 
 class ObjectMetadata;
 class HoaAmbience;
+struct FdPreRoll;
 
 // Maximum active core signals, or zero for an unsupported FD clock/profile.
 [[nodiscard]] unsigned fd_signal_limit(const MpeghConfig&) noexcept;
@@ -48,7 +49,7 @@ public:
     // spectrum before committing any overlap, arithmetic state or PCM.
     [[nodiscard]] std::string_view decode(BitReader bits, std::span<float> interleaved,
                                           bool independent = true, ObjectMetadata* oam = nullptr,
-                                          HoaAmbience* hoa = nullptr);
+                                          HoaAmbience* hoa = nullptr, const FdPreRoll* entry = nullptr);
 private:
     struct State;
     std::unique_ptr<State> state_;

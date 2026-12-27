@@ -241,6 +241,41 @@ static const char* flag_query(const ooa_api_v1* api, uint32_t feature, uint32_t 
 }
 #endif
 
+#if OOA_ABI_MINOR >= 86
+// Earlier hosts may pass any value in the tail padding after presentation.
+// Check both array traversal and opt-in negotiation across a library swap.
+static void ac4_programs(const ooa_api_v1* api) {
+    ooa_ac4_config programs[2];
+    memset(programs, 0xa5, sizeof(programs));
+    for (unsigned i = 0; i < 2; ++i) {
+        programs[i].struct_size = sizeof(programs[i]);
+        programs[i].required_flags = OOA_AC4_PRESENTATION_ID | OOA_AC4_DIRECT_OBJECTS | OOA_AC4_BIND_OAMD;
+        programs[i].input_mode = OOA_ACCESS_UNIT;
+        programs[i].epoch = 1;
+        programs[i].presentation = 3 + i;
+    }
+    const ooa_array input = {programs, 2, sizeof(programs[0])};
+    ooa_ac4_playback* player = NULL;
+    ooa_status status = api->ac4_playback_create(input, &player);
+    CHECK("ac4.legacy_config", status == OOA_OK && player, "legacy array returned %d", status);
+    if (player) {
+        status = api->ac4_playback_select(player, programs[1].presentation);
+        CHECK("ac4.legacy_select", status == OOA_OK, "select second presentation returned %d", status);
+        api->ac4_playback_destroy(player);
+    }
+#if OOA_ABI_MINOR >= 125
+    programs[1].required_flags |= OOA_AC4_OAMD_LAYOUT_TRIM;
+    programs[1].trim_layout = OOA_7_1_4;
+    player = NULL;
+    status = api->ac4_playback_create(input, &player);
+    CHECK("ac4.layout_trim", api->abi_minor < 125 ? status == OOA_UNSUPPORTED && !player
+                                                  : status == OOA_OK && player,
+          "ABI 1.%u, layout trim on second presentation returned %d", api->abi_minor, status);
+    if (player) api->ac4_playback_destroy(player);
+#endif
+}
+#endif
+
 static void capabilities(const ooa_api_v1* api) {
     int statuses[CAP_PROBES];
     int supported[CAP_PROBES];
@@ -284,6 +319,12 @@ static void capabilities(const ooa_api_v1* api) {
 #if OOA_ABI_MINOR >= 119
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
+#endif
+#if OOA_ABI_MINOR >= 125
+    const char* oam_preroll = flag_query(api, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PREROLL,
+                                         125, supported[OOA_CAP_MPEGH_FD_OBJECTS]);
+    const char* layout_trim = flag_query(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_LAYOUT_TRIM,
+                                         125, supported[OOA_CAP_AC4_OAMD]);
 #endif
 #if OOA_ABI_MINOR >= 124
     const char* trim = flag_query(api, OOA_CAP_AC4_OAMD, OOA_AC4_OAMD_TRIM, 124, supported[OOA_CAP_AC4_OAMD]);
@@ -353,6 +394,10 @@ static void capabilities(const ooa_api_v1* api) {
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
 #endif
+#if OOA_ABI_MINOR >= 125
+    printf(",\"mpegh_fd_oam_preroll\":%s", oam_preroll);
+    printf(",\"ac4_oamd_layout_trim\":%s", layout_trim);
+#endif
 #if OOA_ABI_MINOR >= 124
     printf(",\"ac4_oamd_trim\":%s,\"mpegh_fd_active_downmix\":%s", trim, active_downmix);
 #endif
@@ -382,6 +427,9 @@ static void capabilities(const ooa_api_v1* api) {
     printf("],\"supported\":[");
     for (uint32_t id = 0; id < CAP_PROBES; ++id) printf("%s%d", id ? "," : "", supported[id]);
     puts("]}");
+#if OOA_ABI_MINOR >= 86
+    if (api->abi_minor >= 86 && supported[OOA_CAP_AC4_PLAYBACK] == 1) ac4_programs(api);
+#endif
     CHECK("capability.status_domain", !outside, "%u zero-flag queries returned neither OOA_OK nor OOA_UNSUPPORTED",
           outside);
     CHECK("capability.output", !bad_output, "%u recognised features wrote an inconsistent ooa_capability_info",

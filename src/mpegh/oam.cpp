@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ranges>
 
 namespace ooa::mpegh {
 namespace {
@@ -172,14 +173,40 @@ void ObjectMetadata::decode_group(BitReader bits, bool independent, const Group&
     padding(bits);
 }
 
-// An absent or empty OAM on a dependent AU repeats the decoded target
+auto ObjectMetadata::schedule(const Group& group) const {
+    const auto first = first_signal_ + group.first;
+    return authored_ | std::views::filter([first, end = first + group.count](const ObjectRamp& r) {
+        return r.signal >= first && r.signal < end;
+    });
+}
+
+void ObjectMetadata::check_preroll(std::span<const std::optional<BitReader>> prior,
+                                   std::span<const std::optional<BitReader>> current) const {
+    auto embedded = *this;
+    embedded.reset();
+    embedded.decode(prior, true);
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+        if (current[i]) continue;
+        const auto& group = groups_[i];
+        // Each ramp starts at the preceding target. The entry value of
+        // the first one is replaced on replay. Compare authored endpoints
+        // before MAE, including the fixed flags needed for future deltas.
+        const auto same = [](const ObjectRamp& a, const ObjectRamp& b) {
+            return a.signal == b.signal && a.end == b.end && a.last == b.last;
+        };
+        if (history_.flags[i] != embedded.history_.flags[i] ||
+            !std::ranges::equal(schedule(group), embedded.schedule(group), same))
+            throw "unsupported MPEG-H OAM preroll history mismatch"sv;
+    }
+}
+
+// An absent or empty OAM with a verified predecessor repeats the decoded target
 // schedule, including skipped slots. Only its entry point changes. Keep
 // the unadjusted targets so the current MAE offsets apply exactly once.
 void ObjectMetadata::repeat(const Group& group) {
     if (!history_.initialized) throw "unsupported missing MPEG-H metadata element"sv;
-    for (const auto& saved : authored_) {
+    for (const auto& saved : schedule(group)) {
         const auto index = saved.signal - first_signal_;
-        if (index < group.first || index >= group.first + group.count) continue;
         auto& ramp = ramps_.emplace_back(saved);
         if (ramp.begin == 0) ramp.first = point(history_.values[index], allow_spread_);
     }

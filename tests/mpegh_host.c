@@ -1800,6 +1800,34 @@ static void metadata_at_end(unsigned enabled) {
 }
 #endif
 
+#if OOA_ABI_MINOR >= 125
+static void object_preroll(void) {
+    /* fixtures/mpegh_oam.py: one SCE, one prior AU with targets at
+       +30 and -30 degrees, and an independent outer AU omitting OAM. */
+    static const uint8_t config[] = {
+        0x0c, 0x19, 0x00, 0x80, 0x40, 0x4c, 0xc0, 0xd4, 0x88, 0x72, 0x00, 0x00
+    };
+    static const uint8_t entry[] = {
+        0xc2, 0x40, 0x20, 0x01, 0xf4, 0x13, 0x8a, 0x00, 0x68, 0x00, 0x7d, 0x80,
+        0x1a, 0x00, 0x00, 0x5a, 0x01, 0x00, 0xeb, 0x82, 0xd0, 0x08, 0x07, 0x5c
+    };
+    ooa_mpegh_config c = {.struct_size = sizeof(c), .required_flags = OOA_MPEGH_FD_OBJECTS,
+                          .input_mode = OOA_ACCESS_UNIT, .raw_config = config, .raw_config_bytes = sizeof(config)};
+    ooa_mpegh_reader* reader = create(c, OOA_OK);
+    ooa_mpegh_block b = {.struct_size = sizeof(b)};
+    for (unsigned i = 0; i < 2; ++i) {
+        push(reader, entry, sizeof(entry), &b, OOA_OK, sizeof(entry));
+        CHECK(b.independent && b.preroll_count == 1 && b.access_unit == i && b.start_sample == 1024 * i);
+        CHECK(b.frames == 1024 && b.channels == 1 && fabs(b.pcm[321] - 0.01275138009) < 1e-7);
+        CHECK(b.object_update_count == 2 && b.object_updates[0].end_sample == 512);
+        CHECK(b.object_updates[0].first.azimuth == -30 && b.object_updates[0].last.azimuth == 30);
+        CHECK(b.object_updates[1].first.azimuth == 30 && b.object_updates[1].last.azimuth == -30);
+    }
+    CHECK(api.mpegh_finish(reader, &b) == OOA_END);
+    api.mpegh_destroy(reader);
+}
+#endif
+
 #if OOA_ABI_MINOR >= 113
 static void query_only(unsigned enabled, uint32_t feature, uint32_t flag, unsigned first_minor) {
     ooa_capability_query query = {.struct_size = sizeof(query), .feature = feature, .required_flags = flag};
@@ -1855,6 +1883,10 @@ int main(int argc, char** argv) {
 #endif
 #if OOA_ABI_MINOR >= 117
     query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_GROUPS, 117);
+#endif
+#if OOA_ABI_MINOR >= 125
+    query_only(enabled, OOA_CAP_MPEGH_FD_OBJECTS, OOA_MPEGH_FD_OAM_PREROLL, 125);
+    if (enabled && api.abi_minor >= 125) object_preroll();
 #endif
 #if OOA_ABI_MINOR >= 121
     query_only(enabled, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_OAM_PRIORITY, 121);

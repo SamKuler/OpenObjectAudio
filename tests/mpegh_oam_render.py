@@ -84,6 +84,38 @@ class MixedObjects(unittest.TestCase):
                     self.assertAlmostEqual(planes[0][n], (1-t)*x+t*y, delta=1e-7)
                     self.assertAlmostEqual(planes[1][n], t*x+(1-t)*y, delta=1e-7)
 
+    def test_preroll_replays_the_sparse_trajectory(self):
+        if library.abi < (1, 125):
+            self.skipTest('preroll OAM reuse requires ABI 1.125')
+        cfg = oam.config(step=256, preroll=True)
+        left, right = (20, 0, 3, 32), (-20, 0, 3, 32)
+        sweep = align('1' + oam.intra((left, right)) + '01' + oam.intra((right, left)) + '0')
+        prior = oam.au(0, sweep, roll='0')
+        dry = oam.reference(preroll=True)
+        for warm in (False, True):
+            for missing in (None, b''):
+                entry = oam.au(0, missing, roll=oam.roll(prior))
+                follow = oam.au(1, None, roll='0')
+                stream = SYNC + packet(1, cfg) + (packet(2, prior) if warm else b'')
+                stream += packet(17, b'\xa0\x73') + packet(2, entry) + packet(2, follow)
+                with self.subTest(warm=warm, missing=missing), library.mpegh_reader(objects=True) as reader, \
+                        library.renderer('2.0', sample_rate=48000) as renderer:
+                    blocks = list(reader.decode(stream[i:i+3] for i in range(0, len(stream), 3)))
+                    if warm:
+                        renderer.process(blocks.pop(0).scene())
+                    self.assertEqual([b.frames for b in blocks], [N-115, N])
+                    for i, block in enumerate(blocks):
+                        out = renderer.process(block.scene())
+                        self.assertEqual((out.start_sample, out.sample_count), ((i + warm)*N - i*115, block.frames))
+                        for j, (l, r) in enumerate(zip(*out.planes)):
+                            n = block.trim_start + j
+                            x, y = dry[i*N + n]
+                            # Start with X on R. Reach L at 255 and R at
+                            # 767, then hold through the trailing empty slot.
+                            t = (n+1)/256 if n < 256 else max(0., (767-n)/512)
+                            self.assertAlmostEqual(l, t*x+(1-t)*y, delta=1e-7)
+                            self.assertAlmostEqual(r, (1-t)*x+t*y, delta=1e-7)
+
     def test_group_clocks_and_rendered_samples(self):
         # The pair reaches one endpoint at sample 255 and trades sides
         # by 767. Z holds on R, then traverses the full second AU to L.

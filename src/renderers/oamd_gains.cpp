@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "oamd_gains.hpp"
+#include "../oamd_trim.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,28 +20,18 @@ using Label = OamdSpeaker;
 
 std::optional<Target> qualify(SpeakerLayout layout) {
     using Layout = OamdLayout;
-    constexpr struct {
-        Layout preset;
-        unsigned mid, top;
-    } presets[]{
-        {Layout::stereo, 0, 0},
-        {Layout::surround_5_1, 2, 0},
-        {Layout::surround_7_1, 4, 0},
-        {Layout::surround_5_1_2_top_side, 2, 2},
-        {Layout::surround_5_1_4, 2, 4},
-        {Layout::surround_7_1_2_top_side, 4, 2},
-        {Layout::surround_7_1_4, 4, 4},
-        // Room subsets of the 22.2 speakers with optional wides and top sides.
-        {Layout::surround_7_1_6, 4, 6},
-        {Layout::surround_9_1_4, 6, 4},
-        {Layout::surround_9_1_6, 6, 6},
-        {Layout::surround_9_1, 6, 0},
-        {Layout::surround_9_1_2_top_side, 6, 2},
-        {Layout::surround_5_1_6, 2, 6},
-        {Layout::surround_5_1_2_top_front, 2, 2},
+    constexpr Layout presets[]{
+        Layout::stereo, Layout::surround_5_1, Layout::surround_7_1,
+        Layout::surround_5_1_2_top_side, Layout::surround_5_1_4,
+        Layout::surround_7_1_2_top_side, Layout::surround_7_1_4,
+        Layout::surround_7_1_6, Layout::surround_9_1_4, Layout::surround_9_1_6,
+        Layout::surround_9_1, Layout::surround_9_1_2_top_side,
+        Layout::surround_5_1_6, Layout::surround_5_1_2_top_front,
     };
-    for (auto [preset, mid, top] : presets) {
-        if (!make_channel_permutation(make_oamd_layout(preset), layout)) continue;
+    for (auto preset : presets) {
+        const auto named = make_oamd_layout(preset);
+        if (!make_channel_permutation(named, layout)) continue;
+        const auto [mid, top] = detail::named_trim_layout(named);
         return Target{std::move(layout), {}, mid, top, OamdRenderer::profile, {}};
     }
     return {};
@@ -244,19 +235,15 @@ double trim_db(const OamdTrimConfig& trim, const Target& target, const XYZ& posi
     const auto [x, y, z] = position;
     if (trim.mode == OamdTrimMode::disabled) return 0;
     if (trim.mode == OamdTrimMode::custom) {
-        const double centre = 1 - clamp01((std::max({std::abs(x - .5), y, std::abs(z)}) - .05) / .1);
+        const auto [centre, surround_weight, height_weight] = detail::custom_trim_weights(x, y, z);
         const double surround = trim.surround_db.value_or(0), height = trim.height_db.value_or(0);
-        const double surround_weight = std::min(2 * y, 1.), height_weight = std::abs(z);
         const double centre_db = target.mid == 0 ? centre * trim.centre_db.value_or(0) : 0;
         if (uses_ooa_room_controls(target))
             return centre_db + std::max(surround * surround_weight + height * height_weight,
                                         std::min(surround, height));
         return centre_db + surround * surround_weight + height * height_weight;
     }
-    // S448 Pseudocode 16.
-    const double limit =
-        std::min(0., -4.5 + 3 * std::min(1., target.mid / 4.) + 1.5 * std::min(1., target.top / 4.));
-    return limit * clamp01(clamp01(y / .6) + clamp01((std::abs(z) - .2) / .8));
+    return detail::default_trim_db(detail::TrimLayout{target.mid, target.top}.default_limit_db(), y, z);
 }
 
 static double warped_y(double y, bool warp) { return warp ? std::min(1., 2 * y) : y; }
@@ -492,10 +479,7 @@ OamdTrimConfig select_trim(const OamdTrim* trim, const Target& target, std::size
         if (!trim->disable_for_object.empty() && trim->disable_for_object[slot]) {
             result.mode = OamdTrimMode::disabled;
         } else if (trim->mode == OamdTrimMode::custom) {
-            // S448 Table 7: rows num_mid 0, 2 or 3, at least 4; columns num_top 0, 2, more than 2.
-            const unsigned row = target.mid == 0 ? 0 : target.mid < 4 ? 1 : 2;
-            const unsigned column = target.top == 0 ? 0 : target.top <= 2 ? 1 : 2;
-            result = trim->configs[row + 3 * column];
+            result = trim->configs[detail::TrimLayout{target.mid, target.top}.config()];
         } else
             result.mode = trim->mode;
     }

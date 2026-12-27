@@ -160,6 +160,28 @@ class SpreadHost(unittest.TestCase):
         self.assertEqual((x.last.spread, y.last.spread), (PARTIAL, PARTIAL))
         self.assertEqual((z.first.spread, z.last.spread), ((0., 60., 1.5),) * 2)
 
+    def test_access_point_checks_only_reused_groups(self):
+        if library.abi < (1, 125):
+            self.skipTest('preroll OAM reuse requires ABI 1.125')
+        # The prior and live singleton Z differ in elevation. Its new
+        # intra update is explicit. Only XY uses the embedded schedule.
+        opts = dict(bed=True, preroll=True, lengths=True, z_nonuniform=True)
+        cfg, live, _ = oam.grouped(**opts, uniform_width=18, z_elevation_code=10)
+        _, entry, after = oam.grouped(**opts, uniform_width=18, reuse_preroll_pair=True)
+        _, complete, _ = oam.grouped(**opts, uniform_width=18)
+        _, a, b = decode(cfg, live, entry, after)
+        _, explicit, next_explicit = decode(cfg, live, complete, after)
+        self.assertEqual((a.pcm, b.pcm), (explicit.pcm, next_explicit.pcm))
+        self.assertEqual((a.object_updates, b.object_updates),
+                         (explicit.object_updates, next_explicit.object_updates))
+        z = a.object_updates[2]
+        self.assertEqual((z.signal_index, z.first.elevation, z.last.elevation), (4, 30, 0))
+        # A width change on the reused pair would alter a seek's gains.
+        _, changed, _ = oam.grouped(**opts, uniform_width=19)
+        with self.assertRaises(ooa.Error) as failed:
+            decode(cfg, changed, entry)
+        self.assertEqual(failed.exception.status_name, 'unsupported')
+
     def test_absolute_spread_with_priority(self):
         if not hasattr(library, 'can_decode_mpegh_spread_priority') or not library.can_decode_mpegh_spread_priority():
             self.skipTest('absolute three-axis spread with priority requires ABI 1.121')

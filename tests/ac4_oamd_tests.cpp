@@ -538,7 +538,7 @@ void boundaries() {
     for (const auto* table : {"0 00000001",           // Reserved bit.
                               "1 000 00000000 00000000", // Extra byte.
                               "0 10000000",           // Default trim.
-                              "0 10100101",           // Layout-dependent default trim in configuration 0.
+                              "1 000 10000101 11111111", // Explicit per-layout defaults.
                               "0 11000010",           // Reserved warp.
                               "0 10001010",           // Reserved bit inside trim.
                               "0 01100000",           // Stereo mix.
@@ -549,6 +549,7 @@ void boundaries() {
     reject(state, common("0 01001001"), 1, true); // Missing tracking bit after NEAR.
     reject(state, common("0 10100011"), 1, true); // Missing bed mix flags.
     reject(state, common("0 10100100"), 1, true); // Missing first custom trim entry.
+    reject(state, common("0 10100101"), 1, true); // Only the first of nine default entries fits.
     for (const auto fields : {"0 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 100 1 0",
                               "0 1 0 001 000000 00 0 1 000000 000000 0 0000 0 001 100 1 0",

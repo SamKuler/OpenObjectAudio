@@ -82,6 +82,16 @@ public:
         downmix_oamd_.set_bind_anchors(enabled);
 #endif
     }
+    // Full parses the downmix for prediction only. Implicit defaults
+    // belong to the selected output, just like explicit controls.
+    void set_trim_layout(detail::TrimLayout layout, bool adaptive_core) noexcept {
+#ifdef OOA_HAVE_AC4_AJOC
+        if (adaptive_core) return downmix_oamd_.set_trim_layout(layout);
+#else
+        (void)adaptive_core;
+#endif
+        oamd_.set_trim_layout(layout);
+    }
     [[nodiscard]] Result decode(const Input& input, bool multichannel = true, bool seven_channel = true);
     // Decode one channel group of a version-1 presentation with several
     // substream groups (Part 2 table 53). position indexes the presentation's

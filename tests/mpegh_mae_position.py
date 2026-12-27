@@ -375,24 +375,39 @@ class PositionHost(unittest.TestCase):
         self.assertEqual(coords(same.object_updates[0].last), (15, 36, .5))
         self.assertEqual(coords(restored.object_updates[0].last), (30, 30, 1))
 
-    def test_missing_motion_requires_dependent_au_and_history(self):
+    def test_motion_reused_from_embedded_preroll(self):
+        if library.abi < (1, 125):
+            self.skipTest('preroll OAM reuse requires ABI 1.125')
         cfg = oam.config(True, preroll=True)
         previous = oam.au(0, oam.metadata()[0], True, roll='0')
-        for payload, status in ((None, 'unsupported'), (b'', 'corrupt')):
-            # Even a valid embedded predecessor cannot supply a missing
-            # independent outer frame. Reset also removes all real history.
-            with self.subTest(payload=payload), position_reader() as reader:
-                independent = oam.au(0, payload, True, roll=oam.roll(previous))
-                with self.assertRaises(ooa.Error) as error:
-                    list(reader.decode([mhas(cfg, vectors.SCENE, independent)]))
-                self.assertEqual(error.exception.status_name, status)
-                reader.reset()
-                list(reader.decode([mhas(cfg, vectors.SCENE, previous)]))
-                reader.reset()
-                dependent = oam.au(1, payload, True, roll='0')
-                with self.assertRaises(ooa.Error) as error:
-                    list(reader.decode([mhas(cfg, vectors.SCENE, dependent)]))
-                self.assertEqual(error.exception.status_name, 'unsupported')
+        for payload in (None, b''):
+            for warm in (False, True):
+                with self.subTest(payload=payload, warm=warm), position_reader() as reader:
+                    reader.push(packet(1, cfg))
+                    reader.push(packet(3, vectors.SCENE))
+                    if warm:
+                        reader.push(packet(2, previous))
+                    reader.select(controls=[Control(77, position=USER)])
+                    entry = oam.au(0, payload, True, roll=oam.roll(previous))
+                    reader.push(packet(17, (0xa000 + N).to_bytes(2, 'big')))
+                    hidden = reader.push(packet(2, entry))[1]
+                    self.assertEqual((hidden.independent, hidden.preroll_count, hidden.frames), (True, 1, 0))
+                    x, _, later, _ = hidden.object_updates
+                    # The current offset applies once to each unadjusted
+                    # endpoint. A live entry retains the prior MAE position.
+                    self.assertEqual(coords(x.first), (30, -6, 2) if warm else (0, 6, .5))
+                    self.assertEqual(coords(x.last), (15, 36, .5))
+                    self.assertEqual(coords(later.last), (0, 6, .5))
+                    reader.select()
+                    next_au = oam.au(1, oam.metadata()[1], True, roll='0')
+                    next_block = reader.push(packet(2, next_au))[1]
+                    self.assertEqual(next_block.start_sample, N if warm else 0)
+                    self.assertEqual(next_block.object_updates[0].first, later.last)
+                    self.assertEqual(coords(next_block.object_updates[0].last), (7.5, 9, 1))
+                    reader.reset()
+                    with self.assertRaises(ooa.Error) as error:
+                        list(reader.decode([mhas(cfg, vectors.SCENE, oam.au(1, payload, True, roll='0'))]))
+                    self.assertEqual(error.exception.status_name, 'unsupported')
 
 
 class DownmixCli(ObjectFile):

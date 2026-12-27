@@ -218,12 +218,14 @@ class _BedArrays:
         return Ac4ArrayBlock(block.start_sample, (0, block.frames), tuple(outputs), members=self.members)
 
 
-def _object_windows(blocks: Iterable[Ac4Block], advance: int) -> Iterator[Ac4Block]:
+def _object_windows(blocks: Iterable[Ac4Block], advance: int, layout: str) -> Iterator[Ac4Block]:
     """Group unshifted events with the PCM window that will render them."""
     previous = None
     for block in blocks:
         if not block.oamd_bound or not block.object_count:
             raise ValueError("AC-4 rendering requires object signals with bound OAMD")
+        if block.trim_layout is not None and block.trim_layout != layout:
+            raise ValueError("AC-4 rendering layout must match the reader's trim_layout")
         if advance > block.frames:
             raise ValueError("OAMD advance exceeds one decoded audio frame")
         if previous is not None:
@@ -260,6 +262,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
     object mode with ajoc="objects", "wet", "adaptive" or "adaptive_core".
+    Set the reader's trim_layout to this layout to apply default and
+    layout-specific object trim during binding. Each gain is used once.
     In either case, bind_slots=True selects native bed and ISF routing
     for the chosen output signals. ISF requires the corresponding matrix.
     With allow_distributed_beds=True, use bed_arrays to assign nonnegative
@@ -283,7 +287,7 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     if not isinstance(layout, str) or layout == "binaural":
         raise ValueError("AC-4 rendering requires a named loudspeaker layout")
     advance = unsigned("oamd_advance_samples", oamd_advance_samples, 32)
-    stream = _object_windows(blocks, advance)
+    stream = _object_windows(blocks, advance, layout)
     first = next(stream, None)
     if first is None:
         return
