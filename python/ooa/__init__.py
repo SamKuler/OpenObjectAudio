@@ -108,6 +108,7 @@ MPEGH_FD_OAM_PRIORITY = 65536
 MPEGH_FD_OAM_GROUPS = 131072
 MPEGH_FD_GROUP_SPREAD = 262144
 MPEGH_FD_DOWNMIX_EQ = 524288
+MPEGH_FD_FIXED_SPREAD_REFRESH = 1048576
 TRUEHD_EVOLUTION_PCM = 32
 TRUEHD_EVOLUTION_48K = 64
 JOC_PHASE_RATES = 1
@@ -662,6 +663,11 @@ class Library:
         return self.abi >= (1, 117) and bool(self._capability(
             FEATURES.index("mpegh_fd_objects"), required_flags=MPEGH_FD_OAM_GROUPS).supported)
 
+    def can_decode_mpegh_fixed_spread_refresh(self) -> bool:
+        """Whether absolute OAM updates can refresh fixed nonzero spread."""
+        return self.abi >= (1, 122) and bool(self._capability(
+            FEATURES.index("mpegh_fd_spread"), required_flags=MPEGH_FD_FIXED_SPREAD_REFRESH).supported)
+
     def can_decode_mpegh_spread_priority(self) -> bool:
         """Whether three-axis absolute OAM updates can carry dynamic priorities."""
         return self.abi >= (1, 121) and bool(self._capability(
@@ -1210,6 +1216,7 @@ class Library:
                 "mpegh_fd_oam_groups": self.can_decode_mpegh_oam_groups(),
                 "mpegh_fd_group_spread": self.can_decode_mpegh_group_spread(),
                 "mpegh_fd_spread_priority": self.can_decode_mpegh_spread_priority(),
+                "mpegh_fd_fixed_spread_refresh": self.can_decode_mpegh_fixed_spread_refresh(),
                 "mpegh_fd_downmix_eq": self.can_decode_mpegh_downmix_eq(),
                 "mpegh_fd_bed_22_2_indexed": self.can_decode_mpegh_bed_22_2_indexed(),
                 "mpegh_fd_earcon": self.can_decode_mpegh_fd_with_earcons(),

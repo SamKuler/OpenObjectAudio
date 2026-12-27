@@ -214,6 +214,8 @@ class WrapperTests(unittest.TestCase):
                 self.assertIs(report[key], features[feature])
         if abi >= (1, 118):
             self.assertIs(report["mpegh_fd_group_spread"], features["mpegh_fd_spread"])
+        if abi >= (1, 122):
+            self.assertIs(report["mpegh_fd_fixed_spread_refresh"], features["mpegh_fd_spread"])
         if abi >= (1, 121):
             self.assertIs(report["mpegh_fd_spread_priority"], features["mpegh_fd_spread"])
         if abi >= (1, 120):
@@ -236,6 +238,9 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
             reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            if abi < (1, 122):
+                self.assertIs(reported.pop("mpegh_fd_fixed_spread_refresh", False), False)
+                self.assertIs(report.pop("mpegh_fd_fixed_spread_refresh", False), False)
             if abi < (1, 121):
                 self.assertIs(reported.pop("mpegh_fd_spread_priority", False), False)
                 self.assertIs(report.pop("mpegh_fd_spread_priority", False), False)
@@ -297,6 +302,8 @@ class WrapperTests(unittest.TestCase):
                     fields += ("mpegh_fd_downmix_eq",)
                 if abi >= (1, 121):
                     fields += ("mpegh_fd_spread_priority",)
+                if abi >= (1, 122):
+                    fields += ("mpegh_fd_fixed_spread_refresh",)
                 self.assertEqual(reported, {"type": "capabilities", **{key: report[key] for key in fields}})
             else:
                 if abi < (1, 114):

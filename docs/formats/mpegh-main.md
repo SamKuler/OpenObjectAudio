@@ -405,7 +405,7 @@ ABI 1.71 提供 `OOA_CAP_MPEGH_FD_OBJECTS`。C 宿主单独选用 `OOA_MPEGH_FD_
 
 [低延迟 OAM 解析器](../../src/mpegh/oam.cpp)按 256、512 或 1,024 点读入子帧。每个非空 OAM 载荷至少传一个目标。独立 AU 需携带完整 OAM，每个已传子帧均使用帧内编码，见 [ISO/IEC 23008-9 §5.14.7](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=29) 和 [§5.34.2.13](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=52)。后续可逐对象绝对更新或带符号差分更新。固定标志保留到下一次帧内编码。
 
-**固定字段的绝对更新**按对象生效。对显式更新的对象，固定方位、仰角、半径和增益的码值归零，分别对应 0°、0°、0.5 和 −16 dB。差分更新沿用固定值，未更新的对象保持原值。该规则取自 [Fraunhofer](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L320-L387) 与 [Ittiam](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L302-L455) 共用的解码行为。[对象回归](../../tests/mpegh_host.py)逐一核对两个对象的刷新、复用和后续差分。两套实现对固定扩散的历史处理有分歧，绝对更新遇到非零的固定宽度、高度或深度时返回 `unsupported`。
+**固定字段的绝对更新**按对象生效。对显式更新的对象，固定方位、仰角、半径和增益的码值归零，分别对应 0°、0°、0.5 和 −16 dB。差分更新沿用固定值，未更新的对象保持原值。该规则取自 [Fraunhofer](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L320-L387) 与 [Ittiam](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L302-L455) 共用的解码行为。[对象回归](../../tests/mpegh_host.py)逐一核对两个对象的刷新、复用和后续差分。[固定扩散的绝对更新](#固定扩散的绝对更新)按 Fraunhofer 的规则分轴处理。
 
 | 字段 | 码值 q | 输出 |
 | --- | --- | --- |
@@ -472,11 +472,23 @@ ABI 1.121 起，C 宿主向 `OOA_CAP_MPEGH_FD_SPREAD` 单独查询 `OOA_MPEGH_FD
 | 可变均匀扩散 | 宽 7 |
 | 已启用且可变的动态优先级 | 优先级 3，紧随该对象的最后一个空间字段 |
 
-位宽与顺序采用 [Fraunhofer 的定义](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/include/vbap_core.h#L113-L133)和[绝对更新读取顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L320-L345)。[Ittiam 读端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L435-L455)的三轴位宽为 7、5、5，[写端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_oam_enc_ld.c#L490-L516)以 7、7、7 位发送三轴，可变优先级位于宽度之后。末尾零填充可能掩盖位宽差异。OOA 始终按表中顺序解析。绝对刷新涉及非零的固定扩散时仍返回 `unsupported`。
+位宽与顺序采用 [Fraunhofer 的定义](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/include/vbap_core.h#L113-L133)和[绝对更新读取顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L320-L345)。[Ittiam 读端](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L435-L455)的三轴位宽为 7、5、5，[写端](https://github.com/ittiam-systems/libmpeghe/blob/603275bb7647cdf8db86dbdf2291495d8fdcfa7f/encoder/impeghe_oam_enc_ld.c#L490-L516)以 7、7、7 位发送三轴，可变优先级位于宽度之后。末尾零填充可能掩盖位宽差异。OOA 始终按表中顺序解析。
 
 [双对象向量](../../tests/fixtures/mpegh_spread.py)每 512 点更新一次，末次仅更新首个对象。[宿主测试](../../tests/mpegh_spread.py)分别检查固定和共享优先级，逐对象对照同目标的帧内编码。[截断测试](../../tests/mpegh_cpe_tests.cpp)在最后一个优先级少两位时拒绝整帧，重试后核对起始目标、末目标和干声重叠。
 
 另用 30 组自写 MHAS 覆盖单、双对象，三种步长及不同更新对象。原版 mpeghdec `4448b69` 分别输出立体声与 7.1.4。各组的绝对更新与逐目标帧内重发、去掉优先级、反转优先级三种对照逐样本相同，均无错误掩盖。参考实现的普通 VBAP 下，单独清零深度对输出无影响。OOA 的极坐标投影使用深度。2.0、5.1.4、7.1.4 共 4,423,680 个样值与同轨迹、无优先级的对照码流逐点相同。这些比较均在同一种渲染模型内进行。
+
+### 固定扩散的绝对更新
+
+ABI 1.122 起，C 宿主向 `OOA_CAP_MPEGH_FD_SPREAD` 单独查询 `OOA_MPEGH_FD_FIXED_SPREAD_REFRESH`，Python 调用 `library.can_decode_mpegh_fixed_spread_refresh()`，CLI 报告 `mpegh_fd_fixed_spread_refresh`。该标志只用于查询。C 读取器仍使用 `OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_SPREAD`，混合扩散模式另加 [`OOA_MPEGH_FD_GROUP_SPREAD`](#按组扩散)。
+
+同组有多个对象时，帧内更新可把扩散设为固定。后续动态更新对该组所有对象省略扩散码和扩散差分标志。启用可变优先级时，读完该对象的位置和增益字段后即进入优先级字段。OOA 采用 [Fraunhofer 的字段分类](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/include/vbap_core.h#L113-L133)与[更新顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L320-L391)。
+
+- 绝对刷新只将选中对象的固定宽度 W 归零。均匀扩散收为点源，非均匀扩散保留高度 H、深度 D。
+- 差分更新和缺席对象保持各自的扩散值。下一次帧内编码重新指定固定标志和尺寸。共享初值的可变扩散仍按对象传送。
+- 例如两对象共用固定码 (40, 20, 6)，初始尺寸均为 (60°, 60°, 1.5)。只刷新第一个对象后，其尺寸变为 (0°, 60°, 1.5)，第二个保持原值。[Ittiam 的固定扩散分支](https://github.com/ittiam-systems/libmpegh/blob/f7ff0ac78d4d83f0b853bf2dff2ef075c92724f8/decoder/impeghd_oam_dec_ld.c#L382-L440)在绝对和差分更新中都将选中对象的三轴清零。
+
+[回归测试](../../tests/mpegh_spread.py)覆盖跨帧复用、独立组时钟和立体声逐点增益。另用 88 组自写 MHAS 对照原版 mpeghdec `4448b69`，在立体声和 7.1.4 上，绝对刷新与逐目标帧内重发的输出逐点相同。参考实现的普通 VBAP 对单独清零深度无响应，深度由解析后的整数码核对。OOA 的 7.1.4 投影在全部 48 组非零深度输入上均可区分保留与清零。含 16 组附加裁剪时，5.1.4 共 8,173,760 个样值与直接余弦合成、独立调用 libear 求端点增益再插值的最大绝对差小于 1.57×10⁻⁸。
 
 ### 按组扩散
 

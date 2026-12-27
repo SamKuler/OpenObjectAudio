@@ -9,6 +9,7 @@ from fixtures.mpegh_bed import compare
 from fixtures.mpegh_fd import N, align
 from mpegh_oam import ObjectFile
 from mpegh_bed import mhas
+from mpegh_fd_cli import history_with_extension
 from mpegh_mp4 import SYNC, packet
 
 
@@ -230,9 +231,69 @@ class SpreadHost(unittest.TestCase):
         _, block = decode(cfg, fixed, turn)
         self.assertEqual([u.last.azimuth for u in block.object_updates], [31.5, 30.])
         self.assertEqual([u.last.spread for u in block.object_updates], [(0., 0., 1.5)] * 2)
-        with self.assertRaises(ooa.Error) as failed:
-            decode(cfg, fixed, oam.au(1, align('01' '0' '1' + spread.POSITION)))
-        self.assertEqual(failed.exception.status_name, 'unsupported')
+
+    def require_fixed_refresh(self):
+        if (not hasattr(library, 'can_decode_mpegh_fixed_spread_refresh')
+                or not library.can_decode_mpegh_fixed_spread_refresh()):
+            self.skipTest('fixed spread refresh requires ABI 1.122')
+
+    def test_fixed_spread_refresh(self):
+        self.require_fixed_refresh()
+        # The common priority can change. It follows gain immediately in
+        # both update modes because the fixed W/H/D tuple occupies no bits.
+        cfg = oam.config(sequence='P', oam=align('11' '010'))
+        first = align(spread.PAIR + '1' '0101000' '10100' '0110' '01' '101')
+        x = align('01' '1' + spread.POSITION + '010' '0')
+        # Gain and priority each change by +1 on X and -1 on Y.
+        delta = align('00' '1' '000' '000' '101' '101' '1' '000' '000' '111' '111')
+        y = align('01' '0' '1' + spread.POSITION + '110')
+        payloads = (first, x, None, b'', delta, y, first)
+        units = [history_with_extension(i, oam.extension(md))
+                 for i, md in zip((0, 1, 9, 9, 9, 9, 0), payloads)]
+        # The refreshed width stays at zero through missing and empty OAM,
+        # differential changes and the other object's absolute update.
+        narrow = (0., 60., 1.5)
+        wide, split = (MEDIUM, MEDIUM), (narrow, MEDIUM)
+        targets = (wide, split, split, split, split, (narrow, narrow), wide)
+        blocks = decode(cfg, *units)
+        self.assertEqual(len(blocks), len(targets))
+        for i, block in enumerate(blocks):
+            self.assertEqual(tuple(u.first.spread for u in block.object_updates), targets[max(0, i-1)])
+            self.assertEqual(tuple(u.last.spread for u in block.object_updates), targets[i])
+        for update, change in zip(blocks[4].object_updates, (1, -1)):
+            self.assertAlmostEqual(update.last.gain, 10**(change/40))
+
+    def test_fixed_refresh_group_binding(self):
+        self.require_fixed_refresh()
+        # Refresh only Y after a stereo bed. Z repeats its uniform width.
+        _, block = decode(*oam.grouped(bed=True, nonuniform=True, z_nonuniform=False, uniform_width=81,
+                                       repeat_pair=False, pair_update=oam.ABSOLUTE))
+        x, y, z = block.object_updates
+        self.assertEqual((x.signal_index, y.signal_index, z.signal_index), (2, 3, 4))
+        self.assertEqual((x.last.spread, y.first.spread), (PARTIAL, PARTIAL))
+        self.assertEqual(y.last.spread, (0., *PARTIAL[1:]))
+        self.assertEqual(y.last.azimuth, -60.)
+        self.assertEqual(z.last.spread, (121.5, 0., 0.))
+
+    def test_fixed_width_pcm(self):
+        self.require_fixed_refresh()
+        if not library.capabilities()['scene_render']:
+            self.skipTest('requires the scene renderer')
+        first = oam.au(0, align(spread.PAIR + '1' '1111000'))
+        second = oam.au(1, align('01' '1' + spread.POSITION + '0'))
+        blocks = decode(oam.config(step=N), first, second)
+        # X fades from full uniform spread to the left speaker at +30°.
+        # Y keeps equal-power stereo. The two dry spectra are distinct.
+        dry = oam.reference()
+        with library.renderer('2.0', sample_rate=48000) as renderer:
+            for i, block in enumerate(blocks):
+                left, right = renderer.process(block.scene()).planes
+                for n in range(N):
+                    x, y = dry[i*N+n]
+                    t = (n+1)/N if i else 0.
+                    common = ((1-t)*x + y) / math.sqrt(2)
+                    self.assertAlmostEqual(left[n], common + t*x, delta=1e-7)
+                    self.assertAlmostEqual(right[n], common, delta=1e-7)
 
     def test_bad_values_and_payloads(self):
         for fields in ((121,), (0, 31, 0)):

@@ -285,6 +285,10 @@ static void capabilities(const ooa_api_v1* api) {
     const char* oar_targets = flag_query(api, OOA_CAP_OAR_RENDER, OOA_OAR_EXTENDED_TARGETS,
                                          119, supported[OOA_CAP_OAR_RENDER]);
 #endif
+#if OOA_ABI_MINOR >= 122
+    const char* refresh = flag_query(api, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_FIXED_SPREAD_REFRESH,
+                                     122, supported[OOA_CAP_MPEGH_FD_SPREAD]);
+#endif
 #if OOA_ABI_MINOR >= 121
     const char* spread_priority = flag_query(api, OOA_CAP_MPEGH_FD_SPREAD, OOA_MPEGH_FD_OAM_PRIORITY,
                                              121, supported[OOA_CAP_MPEGH_FD_SPREAD]);
@@ -330,6 +334,9 @@ static void capabilities(const ooa_api_v1* api) {
 #endif
 #if OOA_ABI_MINOR >= 117
     printf(",\"adm_object_controls\":%s,\"mpegh_fd_oam_groups\":%s", adm_controls, groups);
+#endif
+#if OOA_ABI_MINOR >= 122
+    printf(",\"mpegh_fd_fixed_spread_refresh\":%s", refresh);
 #endif
 #if OOA_ABI_MINOR >= 121
     printf(",\"mpegh_fd_spread_priority\":%s", spread_priority);

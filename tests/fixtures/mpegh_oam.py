@@ -27,7 +27,7 @@ def word(value, width):
 
 def intra(objects, *, fixed_radius=False, spread=0):
     # ISO/IEC 23008-9:2023 §5.14.7–8. Intra fields are grouped by
-    # property. Common values (01) can diverge later, fixed ones (1) cannot.
+    # property. Dynamic updates transmit common fields (01) but omit fixed fields (1).
     if len(objects) == 1:
         return '1' + ''.join(word(v, w) for v, w in zip(objects[0], WIDTHS)) + word(spread, 7)
     data = '1'
@@ -156,7 +156,7 @@ def reference(bed=False, *, preroll=False, bed_cicp=0):
 
 
 def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat_pair=True,
-            z_elevation_code=0, z_nonuniform=None, uniform_width=0):
+            z_elevation_code=0, z_nonuniform=None, uniform_width=0, pair_update=DELTA):
     """A 256-sample X/Y group and a 1024-sample Z group with priority."""
     # X and Y trade sides between samples 255 and 767. Only the second
     # group's first header uses the default length. Each group has its own
@@ -171,7 +171,7 @@ def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat
     z = align(intra(((-20, z_elevation_code, 3, 32),), spread=0 if z_nonuniform else uniform_width)
               + ('10100' '0110' if z_nonuniform else '') + '101')
     # Z moves +40 azimuth codes, priority changes by -2. The pair
-    # omits its second OAM, or moves X by -5, +3, 0, -4 in its last slot.
+    # omits its second OAM or sends its update in the last slot.
     delta = '00' '1' '101' '1' + word(40, 7) + '0000' + ('00' if z_nonuniform else '') + '11110'
     pair = align('10' '000011' '00' + str(int(not nonuniform)))
     single = align('1101' + str(int(not z_nonuniform)))
@@ -192,7 +192,7 @@ def grouped(*, bed=False, preroll=False, lengths=False, nonuniform=False, repeat
 
     hidden = unit(0, xy, z, '0') if preroll else None
     a = unit(0, xy, z, roll(hidden) if hidden else '')
-    b = unit(1, None if repeat_pair else align('0001' + DELTA), align(delta) if repeat_pair else b'',
+    b = unit(1, None if repeat_pair else align('0001' + pair_update), align(delta) if repeat_pair else b'',
              '0' if preroll else '')
     return config, a, b
 

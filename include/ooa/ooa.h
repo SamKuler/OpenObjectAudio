@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 121u
+#define OOA_ABI_MINOR 122u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -2249,7 +2249,11 @@ enum { OOA_MPEGH_FD_BED = 2u, OOA_MPEGH_FD_OBJECTS = 4u, OOA_MPEGH_FD_SPREAD = 8
           alone. On creation add it to BED | BED_DOWNMIX to allow frequency-
           dependent input equalizers. Such a matrix delays delivery by one
           outer AU. Flat matrices still deliver each AU immediately. */
-       OOA_MPEGH_FD_DOWNMIX_EQ = 524288u };
+       OOA_MPEGH_FD_DOWNMIX_EQ = 524288u,
+       /* ABI 1.122. Query OOA_CAP_MPEGH_FD_SPREAD with this flag alone.
+          Absolute updates of fixed spread reset the width of updated
+          objects and retain their height and depth. Query only. */
+       OOA_MPEGH_FD_FIXED_SPREAD_REFRESH = 1048576u };
 typedef struct ooa_mpegh_reader ooa_mpegh_reader;
 typedef struct {
     uint32_t struct_size, required_flags, input_mode;

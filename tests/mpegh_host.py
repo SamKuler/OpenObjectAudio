@@ -56,6 +56,10 @@ class Availability(unittest.TestCase):
             enabled = not args.disabled and library.abi >= (1, 121)
             self.assertEqual(library.can_decode_mpegh_spread_priority(), enabled)
             self.assertEqual(report['mpegh_fd_spread_priority'], enabled)
+        if hasattr(library, 'can_decode_mpegh_fixed_spread_refresh'):
+            enabled = not args.disabled and library.abi >= (1, 122)
+            self.assertEqual(library.can_decode_mpegh_fixed_spread_refresh(), enabled)
+            self.assertEqual(report['mpegh_fd_fixed_spread_refresh'], enabled)
         if hasattr(ooa, 'MPEGH_FD_BED_22_2'):
             enabled = not args.disabled and library.abi >= (1, 111)
             self.assertEqual(library.can_decode_mpegh_bed_22_2(), enabled)

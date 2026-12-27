@@ -38,7 +38,8 @@ ooa_status OOA_CALL query_capability(const ooa_capability_query* query, ooa_capa
           (q.required_flags == OOA_MPEGH_FD_OAM_REUSE || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY ||
            q.required_flags == OOA_MPEGH_FD_OAM_GROUPS)) &&
         !(q.feature == OOA_CAP_MPEGH_FD_SPREAD &&
-          (q.required_flags == OOA_MPEGH_FD_GROUP_SPREAD || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY)) &&
+          (q.required_flags == OOA_MPEGH_FD_GROUP_SPREAD || q.required_flags == OOA_MPEGH_FD_OAM_PRIORITY ||
+           q.required_flags == OOA_MPEGH_FD_FIXED_SPREAD_REFRESH)) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED_DOWNMIX && q.required_flags == OOA_MPEGH_FD_DOWNMIX_EQ) &&
         !(q.feature == OOA_CAP_MPEGH_FD && q.required_flags == OOA_MPEGH_FD_EARCON) &&
         !(q.feature == OOA_CAP_MPEGH_FD_BED && (q.required_flags == OOA_MPEGH_FD_BED_22_2 ||
