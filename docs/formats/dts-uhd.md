@@ -275,6 +275,29 @@ def render_programme(lib):
 
 每段单独排空最后一个 AU。`access_unit` 从零开始，`start_sample` 和 `source_byte_offset` 保留全局坐标。渲染器在连续采样时钟上处理所有帧。各段的首个交付帧按掩码顺序提供实际角色和坐标。角色或坐标变化且该帧带有[例外矩阵](#渲染例外矩阵)平滑时，函数为该帧的声道床设置 `reset_gain_history`，后续帧从新系数继续。仅编码槽位或流集 ID 改变时，保留原有平滑历史。已确认矩阵行序与活动掩码一致时，可传入 `uhd_bed_order="mask"`。
 
+### 从校准结果读取区间
+
+同一工具中的 `AceRangeReader` 按需读取已校准的裸流。宿主保管校准报告及其对应的原始文件，读取期间保持两者内容固定。报告和各段都须为 `verified`，每个槽位都有具名角色。下例先读节目的最后 137 个采样，再读跨越首个切点的 200 个采样，最后返回开头。
+
+```python
+import json
+from pathlib import Path
+from dts_ace_order import AceRangeReader
+
+def extract(lib):
+    report = json.loads(Path("orders.json").read_text())
+    with open("programme.dtsx", "rb") as raw, AceRangeReader(lib, "5.1.4", raw, report) as audio:
+        cut = report["segments"][1]["start_sample"]
+        for start, count in ((audio.frames - 137, 137), (cut - 73, 200), (0, 512)):
+            yield from audio.read(start, count)
+```
+
+`read(start, count)` 使用从零起算的编码采样时钟，区间为 `[start, start + count)`，须非空且落在节目内。每次读完或关闭迭代器后再提交下一个区间。返回的 `RenderedBlock` 已裁到所需长度，`start_sample` 保留节目坐标，`planes` 按 `audio.speakers` 排列。扬声器目标可传 `adapt_bed=True`，已确认的矩阵行序可用 `uhd_bed_order="mask"`。48 kHz 的 `"binaural"` 目标按左耳、右耳交付，已补偿滤波延迟，末段从排空输出中取足请求的样本。
+
+扬声器渲染可从目标段的同步 AU 直接进入。若上段末帧含候选矩阵、本段首帧启用矩阵平滑且声道声明相同，校准工具记录 `rem_continuation=true`。读取器沿这些相邻段回溯到可独立进入的位置，再逐 AU 解码并渲染预卷。具体矩阵由目标布局决定。同一 ID 内的同步帧保留合成历史。双耳滤波可跨越换床，因此双耳目标及缺少该字段的旧报告从节目起点建立历史。
+
+读取器沿实际访问路径等距保存解码器和渲染器的快照，默认最多 32 份，`max_checkpoints=0` 时每次从上述起点重新预卷。快照保留待交付 AU、未消费的字节、矩阵系数和滤波历史。再次读取时可从区间起点之前或恰好位于起点的最近快照继续。首个请求落在长段尾部时，预卷可覆盖整个段。输入以至多 64 KiB 分块读取，每块限于所在段。索引和快照的生命周期由 `with` 管理。此接口适用于宿主工作线程，固定顺序的 C++ 宿主见[按区间读取](#按区间读取)。
+
 ## 长时预测标志
 
 `ooa streams decode dts-ace` 的 `--ace-lts-flag` 单独选择长时预测系数的标志读法。它作用于当前帧和前一帧均启用了长时预测的预测流。绝对延迟、差分延迟、位分配参数和解码器的预卷行为均沿用原有规则。

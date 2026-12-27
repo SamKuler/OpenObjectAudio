@@ -11,8 +11,9 @@ Use ace_source_roles with the host API, keeping null positions unknown.
 Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input errors.
 """
 import argparse
-from contextlib import ExitStack
-from dataclasses import replace
+from bisect import bisect_right
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -216,6 +217,8 @@ def streamsets(args):
     """Use the native packet parser. Same-ID sync AUs still share overlap history."""
     segments = []
     samples = 0
+    previous_rem = False
+    declaration = None
     invocation = [*command(args, 'inspect', args.input), '--ace-calibration', *source_hints(args)]
     with subprocess.Popen(invocation, stdout=subprocess.PIPE) as inspector:
         for line in inspector.stdout:
@@ -225,8 +228,14 @@ def streamsets(args):
             if not segments or row['streamset_id'] != segments[-1]['streamset_id']:
                 if not row['sync']:
                     raise ValueError(f"stream set at byte {row['offset']} needs a sync AU for independent playback")
+                # Only a selected matrix can leave gains for the following AU.
+                # Selection depends on the target layout, so retain all candidates.
+                current = row['declared_speakers'], row['declared_positions']
+                carry = previous_rem and bool(row.get('smoothing_code')) and current == declaration
                 segments.append(dict(streamset_id=row['streamset_id'], source_byte_offset=row['offset'],
-                                     source_bytes=0, start_sample=samples, frames=0))
+                                     source_bytes=0, start_sample=samples, frames=0, rem_continuation=carry))
+                declaration = current
+            previous_rem = bool(row.get('rem_matrix_count'))
             segments[-1]['source_bytes'] += row['bytes']
             segments[-1]['frames'] += row['samples']
             samples += row['samples']
@@ -258,17 +267,49 @@ def host_decoder_options(options):
     return dict(ace_prediction=args.get('--ace-prediction'), ace_spectral_profile=profiles[spectral])
 
 
-def render_segments(library, output, raw, report, *, uhd_bed_order='strict'):
-    """Yield rendered blocks from a verified raw-stream calibration on one output clock."""
-    if report['status'] != 'verified':
-        raise ValueError('incomplete ACE binding')
-    previous = None
+def _verified_segments(report):
+    if report['status'] != 'verified' or not report.get('segments'):
+        raise ValueError('expected verified per-streamset ACE bindings')
+    sample = offset = 0
     for part in report['segments']:
-        raw.seek(part['source_byte_offset'])
-        with library.dts_reader(presentation='native_ace_v1', ace_source_order=part['ace_source_roles'],
-                                start_sample=part['start_sample'], source_byte_offset=part['source_byte_offset'],
-                                uhd_bed_order=uhd_bed_order, **host_decoder_options(part['decode_options'])) as reader:
-            chunks = segment_chunks(raw, part['source_bytes'])
+        roles = part.get('ace_source_roles')
+        if part['status'] != 'verified' or not roles or None in roles:
+            raise ValueError(f'incomplete ACE binding at sample {sample}')
+        if (part['start_sample'] != sample or part['source_byte_offset'] != offset
+                or part['frames'] <= 0 or part['source_bytes'] <= 0 or part['sample_rate'] != report['sample_rate']):
+            raise ValueError(f'inconsistent ACE segment at sample {sample}')
+        sample += part['frames']
+        offset += part['source_bytes']
+    if sample != report['frames']:
+        raise ValueError('inconsistent ACE programme length')
+    return report['segments']
+
+
+@dataclass
+class _Checkpoint:
+    reader: object
+    output: object
+    offset: int
+    declared: tuple
+
+
+def _play(library, output, raw, parts, first, bed_order, point=None, save=None):
+    previous = point.declared if point else None
+    for i in range(first, len(parts)):
+        part = parts[i]
+        offset = part['source_byte_offset']
+        end = part['start_sample'] + part['frames']
+        if point and point.reader:
+            decoder = point.reader.clone(0)
+            offset = point.offset
+        else:
+            decoder = library.dts_reader(presentation='native_ace_v1', ace_source_order=part['ace_source_roles'],
+                                         start_sample=part['start_sample'], source_byte_offset=offset,
+                                         uhd_bed_order=bed_order, **host_decoder_options(part['decode_options']))
+        with decoder as reader:
+            raw.seek(offset)
+            chunks = segment_chunks(raw, part['source_byte_offset'] + part['source_bytes'] - offset)
+            sample = part['start_sample']
             for index, frame in enumerate(reader.decode(chunks)):
                 with frame:
                     source = frame
@@ -283,7 +324,108 @@ def render_segments(library, output, raw, report, *, uhd_bed_order='strict'):
                                 source = replace(scene, elements=(replace(bed, reset_gain_history=True),))
                         previous = current
                     block = output.process(source)
+                sample = block.start_sample + block.sample_count
+                if save:
+                    save(sample, reader if sample < end else None, output, previous)
                 yield block
+            if sample != end:
+                raise ValueError(f'ACE segment ended at sample {sample}, expected {end}')
+        point = None
+
+
+def render_segments(library, output, raw, report, *, uhd_bed_order='strict'):
+    """Yield rendered blocks from a verified raw-stream calibration on one output clock."""
+    yield from _play(library, output, raw, _verified_segments(report), 0, uhd_bed_order)
+
+
+class AceRangeReader:
+    """Read calibrated raw ACE on a fixed scene layout. Borrow the source and report.
+
+    Use as a context manager. Consume each read before starting another.
+    Snapshots are made on demand, at evenly spaced AU boundaries.
+    """
+
+    def __init__(self, library, layout, raw, report, *, uhd_bed_order='strict', adapt_bed=False,
+                 max_checkpoints=32):
+        if not isinstance(max_checkpoints, int) or max_checkpoints < 0:
+            raise ValueError('expected a non-negative checkpoint budget')
+        self._parts = _verified_segments(report)
+        self._library, self._raw, self._bed_order = library, raw, uhd_bed_order
+        self.frames, self.sample_rate = report['frames'], report['sample_rate']
+        self._starts = [part['start_sample'] for part in self._parts]
+        self._entries = []
+        entry = 0
+        for part in self._parts:
+            # Filters can cross any bed replacement. Older reports without
+            # transition metadata also replay from the programme origin.
+            if layout != 'binaural' and not part.get('rem_continuation', True):
+                entry = part['start_sample']
+            self._entries.append(entry)
+        # ACE always delivers 1024 samples per AU. Exclude the end point.
+        self._stride = ((self.frames - 1) // (max_checkpoints + 1) // 1024 + 1) * 1024
+        self._points = {}
+        self._resources = ExitStack()
+        self._base = self._resources.enter_context(
+            library.renderer(layout, sample_rate=self.sample_rate, adapt_bed=adapt_bed, cloneable=True))
+        self.speakers = self._base.speakers
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self._resources is not None:
+            self._resources.close()
+            self._resources = None
+            self._points.clear()
+
+    def _entry(self, sample):
+        return self._entries[bisect_right(self._starts, sample) - 1]
+
+    def _save(self, sample, reader, output, declared):
+        if sample >= self.frames or sample % self._stride or sample in self._points or self._entry(sample) == sample:
+            return
+        # The reader owns the pending lookahead AU and any unconsumed
+        # chunk suffix. Resume the file after that chunk, even at EOF.
+        offset = self._raw.tell()
+        with ExitStack() as snapshot:
+            saved = snapshot.enter_context(reader.clone(0)) if reader else None
+            mix = snapshot.enter_context(output.clone(0))
+            self._points[sample] = _Checkpoint(saved, mix, offset, declared)
+            self._resources.enter_context(snapshot.pop_all())
+
+    def _blocks(self, output, first, point):
+        yield from _play(self._library, output, self._raw, self._parts, first, self._bed_order, point, self._save)
+        if output.tail_samples:
+            yield output.drain()
+
+    def read(self, start, count):
+        """Yield clipped RenderedBlocks on the coded clock, with filter delay compensated."""
+        if self._resources is None:
+            raise ValueError('ACE range reader is closed')
+        if not (isinstance(start, int) and isinstance(count, int) and 0 <= start and 0 < count <= self.frames - start):
+            raise ValueError('range outside ACE programme')
+        entry = self._entry(start)
+        at = max((sample for sample in self._points if entry < sample <= start), default=entry)
+        point = self._points.get(at)
+        first = bisect_right(self._starts, at) - 1
+        renderer = point.output if point else self._base
+        stop = start + count
+        with renderer.clone(0) as output, closing(self._blocks(output, first, point)) as blocks:
+            for block in blocks:
+                origin = block.start_sample - output.delay_samples
+                lo, hi = max(0, start - origin), min(block.sample_count, stop - origin)
+                if lo >= hi:
+                    continue
+                if lo or hi < block.sample_count or output.delay_samples:
+                    block = replace(block, start_sample=origin + lo, delay_samples=0, codec_valid=(None, None),
+                                    planes=tuple(p[lo:hi] for p in block.planes))
+                yield block
+                if origin + hi == stop:
+                    return
+        raise ValueError('short ACE replay')
 
 
 def run(args):

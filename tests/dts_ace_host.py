@@ -15,7 +15,7 @@ import dts_ace as ace
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
-from dts_ace_order import render_segments  # noqa: E402
+from dts_ace_order import AceRangeReader, render_segments  # noqa: E402
 
 
 ENVELOPE = dict(refinement='per-bin-tail', partition='centered', masking='envelope')
@@ -133,6 +133,60 @@ def check_replacement_layouts(library, tool):
             ace.compare(scene.planes[ch], signal, ch)
 
 
+def check_segment_ranges(library, source, report, rendered, *, last_entry):
+    """Start with the tail, then seek both ways across every cut, including one-AU sets."""
+    frames, parts = report['frames'], report['segments']
+    cuts = [(frames - 137, 137)] * 2
+    cuts += [(parts[1]['start_sample'] - 13, frames - parts[1]['start_sample'] + 13),
+             (0, 17), (ace.N - 79, ace.N + 90)]
+    cuts += [(part['start_sample'] - 1, 2) for part in reversed(parts[1:])]
+    cuts += [(3 * ace.N + 17, 99), (frames - 1, 1), cuts[2]]
+
+    def compare(layout, blocks, budget, first_byte):
+        delay = blocks[0].delay_samples
+        reference = [b''.join(p.tobytes() for p in planes) for planes in zip(*(b.planes for b in blocks))]
+        with source.open('rb') as raw, AceRangeReader(library, layout, raw, report, max_checkpoints=budget) as access:
+            read = raw.read
+            offsets, costs = [], []
+
+            def short_read(count):
+                offsets.append(raw.tell())
+                return read(min(37, count))
+
+            with patch.object(raw, 'read', short_read):
+                for start, count in cuts:
+                    before = len(offsets)
+                    cursor = start
+                    for block in access.read(start, count):
+                        if (block.start_sample != cursor or block.delay_samples or len(block.planes) != len(reference)
+                                or block.valid() != block.planes):
+                            raise AssertionError((layout, cursor, block.start_sample))
+                        for c, plane in enumerate(block.planes):
+                            a = 4 * (cursor + delay)
+                            if plane.tobytes() != reference[c][a:a + 4 * block.sample_count]:
+                                raise AssertionError((layout, start, count, cursor, c))
+                        cursor += block.sample_count
+                    if cursor != start + count:
+                        raise AssertionError((start, count, cursor))
+                    costs.append(len(offsets) - before)
+                if offsets[0] != first_byte or (budget and costs[1] >= costs[0]):
+                    raise AssertionError((layout, budget, first_byte, offsets[0], costs))
+            for start, count in ((-1, 1), (0, 0), (frames - 1, 2)):
+                try:
+                    list(access.read(start, count))
+                except ValueError:
+                    continue
+                raise AssertionError((start, count))
+
+    for budget in (0, 3):
+        compare('5.1.4', rendered, budget, parts[last_entry]['source_byte_offset'])
+    if library.can_clone('scene_binaural'):
+        with source.open('rb') as raw, library.renderer('binaural', sample_rate=48000) as output:
+            ears = list(render_segments(library, output, raw, report))
+            ears.append(output.drain())
+        compare('binaural', ears, 4, 0)
+
+
 def check_streamset_calibration(library, tool):
     """Keep two same-ID sync AUs together. A returning ID can use a fresh pair order."""
     from verify_audio_tests import write_wave
@@ -162,9 +216,8 @@ def check_streamset_calibration(library, tool):
         # exactly where the height speakers disappear.
         write_wave(front, 48000, [[x for bed in beds for x in bed[0]]], extensible=True, mask=1)
         write_wave(high, 48000, [[x for bed in beds[:3] for x in bed[r]] for r in (2, 11, 16)])
-        command = [sys.executable, '-B', script, tool, source, front, '--atol', '1e-6', '--per-streamset',
-                   '--reference-window', '0', 'FC,TFR,TBL', high]
-        report = json.loads(subprocess.check_output(command))
+        command = [sys.executable, '-B', script, tool, source, front, '--atol', '1e-6', '--per-streamset']
+        report = json.loads(subprocess.check_output([*command, '--reference-window', '0', 'FC,TFR,TBL', high]))
         if report['status'] != 'verified' or report['frames'] != 10 * ace.N or len(report['segments']) != 4:
             raise AssertionError(report)
         if renderer:
@@ -172,6 +225,21 @@ def check_streamset_calibration(library, tool):
                 rendered = list(render_segments(library, renderer, raw, report))
             if len(rendered) != 10:
                 raise AssertionError('missing rendered ACE blocks')
+            check_segment_ranges(library, source, report, rendered, last_entry=3)
+            # The front reference alone leaves several distinct pair orders.
+            partial = subprocess.run(command, capture_output=True)
+            if partial.returncode != 1:
+                raise AssertionError(partial)
+            unresolved = json.loads(partial.stdout)
+            if unresolved['status'] != 'ambiguous':
+                raise AssertionError(unresolved)
+            with source.open('rb') as raw:
+                try:
+                    AceRangeReader(library, '5.1.4', raw, unresolved)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('anonymous ACE pairs accepted for range rendering')
         sample = offset = 0
         ids = [0, 1, 0, 65576]
         for i, part in enumerate(report['segments']):
@@ -239,6 +307,7 @@ def check_calibrated_matrices(library, tool):
         report = json.loads(subprocess.check_output(command))
         with source.open('rb') as raw, library.renderer('5.1.4', sample_rate=48000) as output:
             rendered = list(render_segments(library, output, raw, report))
+        check_segment_ranges(library, source, report, rendered, last_entry=2)
 
     if len(rendered) != len(units):
         raise AssertionError('missing matrix output at drain')
