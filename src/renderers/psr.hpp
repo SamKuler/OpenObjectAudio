@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <utility>
 
 namespace ooa::detail {
 
@@ -89,6 +90,15 @@ struct VirtualHull {
     constexpr bool contributes(const Arc& arc, unsigned k) const noexcept {
         return active[arc.i][k] || active[arc.j][k];
     }
+
+    // A fixed arc exposes both direct slots and the active fold rows
+    // to the inlined solver for adjacent bearings and moving centres.
+    OOA_PSR_INLINE void visit_arc(unsigned index, auto visit) const noexcept {
+        const auto dispatch = [&]<std::size_t... I>(std::index_sequence<I...>) {
+            OOA_PSR_INLINE_CALL ((index == I ? visit(arcs[I]) : void()), ...);
+        };
+        OOA_PSR_INLINE_CALL dispatch(std::make_index_sequence<N>{});
+    }
 #endif
 
     consteval VirtualHull(std::array<Vector, N> equator, std::array<unsigned, N> order) {
@@ -170,21 +180,16 @@ struct VirtualHull {
 #endif
     }
 
-    template<class T>
-    static auto side_split(T z, T l, T r) noexcept {
+    template<bool Strict = false, class T>
+    OOA_PSR_INLINE auto side(const Folds& folds, const Arc& arc, T z, T l, T r) const noexcept {
+        std::array<T, N> gains{};
+        const auto i = arc.i, j = arc.j;
         // The horizontal contributions from both virtual speakers
         // total z at 45°. The two diagonal splits give the smallest
         // and largest possible left contribution. Average them before
         // adding folded and direct amplitudes.
         const T u = .5 * (positive(z - r) + minimum(l, z));
-        return std::array<T, 2>{u, z - u};
-    }
-
-    template<bool Strict = false, class T>
-    OOA_PSR_INLINE auto side(const Folds& folds, const Arc& arc, T z, T l, T r) const noexcept {
-        std::array<T, N> gains{};
-        const auto i = arc.i, j = arc.j;
-        const auto [u, v] = side_split(z, l, r);
+        const T v = z - u;
         // The vector caller and strict scalar path check all four margins.
         // The ordered search still clips each contribution at the boundary.
         const auto clip = [](T value, double cutoff) {
@@ -196,8 +201,7 @@ struct VirtualHull {
         const T first = clip(u, h * epsilon) / h;
         const T second = clip(v, h * epsilon) / h;
 #ifdef OOA_PSR_PAIRED
-        // With the lanes occupied by different samples, address
-        // the two direct speakers by index.
+        // Each lane carries a ray on the same arc.
         if constexpr (!std::is_same_v<T, double>) {
             for (unsigned k = 0; k < N; ++k) {
                 if (active[i][k] && active[j][k]) gains[k] = first * folds[i][k] + second * folds[j][k];

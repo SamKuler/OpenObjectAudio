@@ -413,6 +413,9 @@ void adjacent_sides() {
         };
         const auto p = ray(.625, -.25), q = ray(.375, -.625);
         check(p, q, i, true);
+        // Opposite ends of the same arc, with a small direct contribution
+        // near the rim and a small folded contribution near the equator.
+        check(ray(2 * interior, -1. + 2 * interior), ray(1. - 2 * interior, -2 * interior), i, true);
         check(q, p, (i + 1) % virtual7.arcs.size(), false);
         check(p, ray(.375, -.0), i, false);
         check(ray(.625, -1. + epsilon), q, i, false);

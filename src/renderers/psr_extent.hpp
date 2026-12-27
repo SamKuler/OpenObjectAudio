@@ -187,6 +187,13 @@ struct CapGrid {
             if constexpr (std::is_same_v<T, double>) {
                 if (fraction == 0) return cursor;
             }
+#ifdef OOA_PSR_PAIRED
+            constexpr bool adjacent = requires { visit.try_pair(Ray<T>{}, Ray<T>{}, T{}, cursor); };
+            constexpr unsigned rows = adjacent ? 360 / ring_degrees : 1;
+            constexpr unsigned n = bearings.size();
+            alignas(16) std::array<Ray<T>, n * rows> rays;
+            std::array<T, rows> weights;
+#endif
             for (unsigned i = 0; i < count; ++i) {
                 const auto& ring = rings[i];
                 const T share = weight * fraction * ring.share / bearings.size();
@@ -213,32 +220,48 @@ struct CapGrid {
 #else
                 const bool prepare = restart;
 #endif
-                if (!std::is_same_v<T, double> || prepare) {
-                    alignas(16) std::array<Ray<T>, bearings.size()> rays;
+                if constexpr (adjacent) {
+                    if (cursor) {
+                        weights[i] = share;
+                        std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin() + i * n, make_ray);
+                        continue;
+                    }
+                } else if (!std::is_same_v<T, double> || prepare) {
                     std::transform(ring.offsets.begin(), ring.offsets.end(), rays.begin(), make_ray);
                     // Seed a whole ring after a jump, then validate in bearing order.
                     if (restart)
                         std::transform(rays.begin(), rays.end(), cursor,
                                        [layout](Ray<T> ray) { return seed_ray(layout, ray); });
-                    if constexpr (requires { visit.try_pair(rays[0], rays[1], share, cursor); }) {
-                        // After a miss, the next bearing may still pair with its successor.
-                        for (unsigned j = 0; j < rays.size();) {
-                            if (j + 1 < rays.size() && visit.try_pair(rays[j], rays[j + 1], share, cursor)) {
-                                j += 2;
-                                cursor += 2;
-                            } else {
-                                OOA_PSR_INLINE_CALL visit(rays[j++], share, cursor++);
-                            }
-                        }
-                    } else {
-                        for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
-                    }
+                    for (const auto ray : rays) OOA_PSR_INLINE_CALL visit(ray, share, cursor++);
                     continue;
                 }
 #endif
                 for (const auto offset : ring.offsets)
                     OOA_PSR_INLINE_CALL visit(make_ray(offset), share, cursor ? cursor++ : nullptr);
             }
+#ifdef OOA_PSR_PAIRED
+            if constexpr (adjacent) {
+                if (cursor) {
+                    // Seed one column per orientation, then keep every adjacent
+                    // pair within its ring and preserve bearing order.
+                    if (restart)
+                        std::transform(rays.begin(), rays.begin() + count * n, cursor,
+                                       [layout](Ray<T> ray) { return seed_ray(layout, ray); });
+                    for (unsigned i = 0; i < count; ++i) {
+                        const auto* ring = rays.data() + i * n;
+                        const auto share = weights[i];
+                        for (unsigned j = 0; j < n;) {
+                            if (j + 1 < n && visit.try_pair(ring[j], ring[j + 1], share, cursor)) {
+                                j += 2;
+                                cursor += 2;
+                            } else {
+                                OOA_PSR_INLINE_CALL visit(ring[j++], share, cursor++);
+                            }
+                        }
+                    }
+                }
+            }
+#endif
             return cursor;
         };
         // At the pole only one orientation contributes. This also
@@ -446,39 +469,6 @@ struct Accumulator : PowerSum<double> {
 };
 
 #ifdef OOA_PSR_QUAD
-// Each virtual side feeds four or five of the seven equatorial speakers.
-// Keep them in normalization order. Unused trailing slots contribute zero.
-struct SideMix {
-    static constexpr unsigned width = [] {
-        unsigned result = 0;
-        for (const auto& arc : virtual7.arcs) {
-            unsigned count = 0;
-            for (unsigned i = 0; i < equator7.size(); ++i) count += virtual7.contributes(arc, i);
-            result = std::max(result, count);
-        }
-        return result;
-    }();
-    struct Channel { double left, right, fold_left, fold_right; };
-    std::array<Channel, width> channels{};
-    std::array<unsigned, width> planes{};
-};
-
-using SideTable = std::array<SideMix, equator7.size()>;
-alignas(std::bit_ceil(sizeof(SideTable))) inline const auto side_table = [] {
-    SideTable table{};
-    for (unsigned i = 0; i < table.size(); ++i) {
-        const auto& arc = virtual7.arcs[i];
-        unsigned slot = 0;
-        for (unsigned k = 0; k < equator7.size(); ++k) {
-            if (!virtual7.contributes(arc, k)) continue;
-            table[i].planes[slot] = pcm_plane(k);
-            table[i].channels[slot++] = {virtual7.direct[arc.i][k], virtual7.direct[arc.j][k],
-                                         folds7[arc.i][k], folds7[arc.j][k]};
-        }
-    }
-    return table;
-}();
-
 template<PsrLayout Layout>
 struct AdjacentRays {
     Accumulator& sum;
@@ -503,25 +493,22 @@ struct AdjacentRays {
         if (least(minimum(minimum(l, r), minimum(z, l + r - z))) <= interior) return false;
 
         hints[0].second = hints[1].second = index;
-        const auto [u, v] = virtual7.side_split(z, l, r);
-        const auto left = l - u, right = r - v, first = u / h, second = v / h;
-        const auto& row = side_table[index];
-        std::array<Pair, SideMix::width> squared;
-        Pair norm{};
-        for (unsigned k = 0; k < squared.size(); ++k) {
-            const auto& c = row.channels[k];
-            const auto direct = left * c.left + right * c.right;
-            const auto amplitude = direct + (first * c.fold_left + second * c.fold_right);
-            squared[k] = amplitude * amplitude;
-            norm += squared[k];
-        }
-        // Normalize independently and preserve both additions in bearing order.
-        const Pair scale = Pair(weight) / norm;
-        for (unsigned k = 0; k < squared.size(); ++k) {
-            auto& value = sum.power[row.planes[k]];
-            value += scale[0] * squared[k][0];
-            value += scale[1] * squared[k][1];
-        }
+        virtual7.visit_arc(index, [&, this](const auto& side_arc) {
+            auto squared = virtual7.side(folds7, side_arc, z, l, r);
+            Pair norm{};
+            for (auto& gain : squared) {
+                gain *= gain;
+                norm += gain;
+            }
+            // Normalize separately and update each speaker in bearing order.
+            const Pair scale = Pair(weight) / norm;
+            for (unsigned k = 0; k < squared.size(); ++k) {
+                if (!virtual7.contributes(side_arc, k)) continue;
+                auto& value = sum.power[pcm_plane(k)];
+                value += scale[0] * squared[k][0];
+                value += scale[1] * squared[k][1];
+            }
+        });
         sum.total += weight;
         sum.total += weight;
         return true;
@@ -623,15 +610,10 @@ struct LaneSum : LaneAccumulator<T> {
         // Only the side fold has arc-specific speaker slots. All polar
         // sectors use the same loop over their ordered coefficients.
         if (side) {
-            const auto add = [&, this](const auto& side_arc) {
+            hull.visit_arc(hint->first, [&, this](const auto& side_arc) {
                 this->integrate(hull.side(folds, side_arc, p.z, l, r), weight, pcm_plane,
                                 [&](unsigned k) { return hull.contributes(side_arc, k); });
-            };
-            const auto per_arc = [&]<std::size_t... I>(std::index_sequence<I...>) {
-                const auto index = hint->first;
-                OOA_PSR_INLINE_CALL ((index == I ? add(hull.arcs[I]) : void()), ...);
-            };
-            OOA_PSR_INLINE_CALL per_arc(std::make_index_sequence<N>{});
+            });
         } else {
             this->integrate(hull.pole(p, folds, hull.sectors[hint->first]), weight, pcm_plane);
         }
