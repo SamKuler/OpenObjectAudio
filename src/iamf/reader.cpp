@@ -76,7 +76,8 @@ struct IamfReader::State {
     std::map<std::uint32_t, Timeline> timelines;
     std::vector<float> scratch;
     IamfDescriptors descriptors; // Recorded before libiamf sees them.
-    bool header_seen{}, descriptors_done{};
+    iamf_detail::DescriptorContext descriptor_context;
+    bool descriptors_done{};
     std::uint32_t selected_id{}, rate{}; // The selected presentation and its sample rate.
     std::uint32_t output_channels{2};    // Of libiamf's own output, which the reader discards.
     std::map<std::uint64_t, std::vector<std::uint64_t>> substreams; // Audio element -> substream IDs.
@@ -478,7 +479,7 @@ struct IamfReader::State {
     // libiamf is given the ID either way: by itself it would prefer a stereo
     // presentation to the first one.
     IamfStatus select() {
-        if (!header_seen) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no IA sequence header");
+        if (!descriptor_context.header_seen) return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no IA sequence header");
         if (descriptors.presentations.empty())
             return fail(IamfStage::obu, IamfStatus::invalid_data, consumed, "no mix presentation");
         const auto id = config.mix_presentation_id.value_or(descriptors.presentations.front().id);
@@ -575,12 +576,14 @@ struct IamfReader::State {
             const auto framing = read_header(span, length, obu);
             if (framing == IamfStatus::need_input) break;
             if (framing != IamfStatus::ok) return framing;
-            const auto step = record_descriptor(descriptors, header_seen, obu, span.subspan(obu.body, obu.size() - obu.body));
+            const auto step = record_descriptor(descriptors, descriptor_context, obu,
+                                                span.subspan(obu.body, obu.size() - obu.body));
             if (step.error)
                 return fail(obu.type == obu_codec_config ? IamfStage::codec : IamfStage::obu, IamfStatus::invalid_data,
                             length, *step.error, 0, step.element);
             if (step.ends) {
                 descriptors_done = true;
+                descriptor_context.parameters.clear();
                 break;
             }
             length += obu.size();

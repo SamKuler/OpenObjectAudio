@@ -67,10 +67,19 @@ private:
     std::size_t at_{};
 };
 
-// ParamDefinition() (IAMF section 3.6.1); reports the parameter ID.
-bool param_definition(Cursor& c, std::uint32_t* id = nullptr) {
+// A parameter block identifies its syntax by ID alone. Shared references
+// can supply their own defaults, but must agree on how to read the block.
+bool param_definition(Cursor& c, DescriptorContext* context, std::uint32_t type, std::uint32_t* id = nullptr) {
     std::uint32_t parameter_id{}, rate{}, mode{};
     if (!c.leb32(parameter_id) || !c.leb32(rate) || !c.u8(mode)) return false;
+    if (context) {
+        const DescriptorContext::Parameter definition{type, rate, (mode & 0x80) != 0};
+        const auto [it, inserted] = context->parameters.emplace(parameter_id, definition);
+        if (!inserted && it->second != definition) {
+            context->conflict = parameter_id;
+            return false;
+        }
+    }
     if (id) *id = parameter_id;
     if (mode & 0x80) return true;
     std::uint64_t duration{}, constant{}, count{}, ignored{};
@@ -82,10 +91,30 @@ bool param_definition(Cursor& c, std::uint32_t* id = nullptr) {
     return true;
 }
 
+// RenderingConfig (§3.7.1). Each position has three bytes except the
+// six-byte Cartesian16 representation. Dual positions carry two defaults.
+bool rendering_parameters(Cursor ext, DescriptorContext* context) {
+    std::uint32_t count{};
+    if (!ext.leb32(count)) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::uint32_t type{};
+        if (!ext.leb32(type)) return false;
+        if (type >= 3 && type <= 8) {
+            const unsigned bytes = (type == 5 || type == 8) ? 6 : 3;
+            if (!param_definition(ext, context, type) || !ext.skip(type >= 6 ? 2 * bytes : bytes))
+                return false;
+        } else {
+            std::uint64_t size{};
+            if (!ext.leb(size) || !ext.skip(size)) return false;
+        }
+    }
+    return true;
+}
+
 // A mix gain definition: ParamDefinition() and default_mix_gain in Q7.8 dB.
-bool mix_gain_definition(Cursor& c, std::uint32_t& id, double& default_db) {
+bool mix_gain_definition(Cursor& c, DescriptorContext* context, std::uint32_t& id, double& default_db) {
     std::int16_t q78{};
-    if (!param_definition(c, &id) || !c.s16(q78)) return false;
+    if (!param_definition(c, context, 0, &id) || !c.s16(q78)) return false;
     default_db = q78 / 256.0;
     return true;
 }
@@ -174,7 +203,8 @@ std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8
     return codec;
 }
 
-std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload, DescriptorStep* detail) {
+std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload, DescriptorStep* detail,
+                                                         DescriptorContext* context) {
     Cursor c(payload);
     IamfElementDescriptor e;
     std::uint32_t type{}, count{};
@@ -201,9 +231,9 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
         std::uint64_t kind{};
         if (!c.leb(kind)) return std::nullopt;
         if (kind == 1) { // DEMIXING: definition, then dmixp_mode and default_w bytes.
-            if (!param_definition(c) || !c.skip(2)) return std::nullopt;
+            if (!param_definition(c, context, static_cast<std::uint32_t>(kind)) || !c.skip(2)) return std::nullopt;
         } else if (kind == 2) { // RECON_GAIN
-            if (!param_definition(c)) return std::nullopt;
+            if (!param_definition(c, context, static_cast<std::uint32_t>(kind))) return std::nullopt;
         } else {
             std::uint64_t size{};
             if (!c.leb(size) || !c.skip(size)) return std::nullopt;
@@ -272,7 +302,8 @@ std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::ui
     return e;
 }
 
-std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const std::uint8_t> payload) {
+std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const std::uint8_t> payload,
+                                                                 DescriptorContext* context) {
     Cursor c(payload);
     IamfPresentationDescriptor p;
     std::uint32_t labels{}, sub_mixes{};
@@ -295,13 +326,16 @@ std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const
             e.annotations.resize(labels);
             for (auto& text : e.annotations)
                 if (!c.string(text)) return std::nullopt;
-            if (!c.u8(rendering) || !c.leb(extension) || !c.skip(extension)) return std::nullopt;
+            if (!c.u8(rendering) || !c.leb(extension)) return std::nullopt;
+            const auto bytes = c.rest();
+            if (!c.skip(extension)) return std::nullopt;
+            if (extension && !rendering_parameters(Cursor(bytes.first(extension)), context)) return std::nullopt;
             e.headphones_rendering_mode = rendering >> 6 & 3;
             e.binaural_filter_profile = rendering >> 3 & 3;
-            if (!mix_gain_definition(c, e.mix_gain_parameter_id, e.default_mix_gain_db)) return std::nullopt;
+            if (!mix_gain_definition(c, context, e.mix_gain_parameter_id, e.default_mix_gain_db)) return std::nullopt;
             sub.elements.push_back(std::move(e));
         }
-        if (!mix_gain_definition(c, sub.output_mix_gain_parameter_id, sub.default_output_mix_gain_db) ||
+        if (!mix_gain_definition(c, context, sub.output_mix_gain_parameter_id, sub.default_output_mix_gain_db) ||
             !c.leb32(layouts) || layouts > payload.size())
             return std::nullopt;
         for (std::uint32_t k = 0; k < layouts; ++k) {
@@ -318,7 +352,13 @@ std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const
             }
             if (info & 0xfc) {
                 std::uint64_t size{};
-                if (!c.leb(size) || !c.skip(size)) return std::nullopt;
+                if (!c.leb(size)) return std::nullopt;
+                const auto bytes = c.rest();
+                if (!c.skip(size)) return std::nullopt;
+                if (info & 8) { // Momentary loudness (§3.7.6).
+                    Cursor ext(bytes.first(size));
+                    if (!param_definition(ext, context, 9)) return std::nullopt;
+                }
             }
             sub.layouts.push_back(layout);
         }
@@ -327,11 +367,15 @@ std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const
     return p;
 }
 
-DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& obu,
+DescriptorStep record_descriptor(IamfDescriptors& out, DescriptorContext& context, const Obu& obu,
                                  std::span<const std::uint8_t> payload) {
+    auto& header = context.header_seen;
     const bool redundant = obu.flags & 0x04;
     auto invalid = [](std::string message, std::optional<std::uint32_t> element = {}) {
         return DescriptorStep{false, std::move(message), element};
+    };
+    const auto parameter_error = [&] {
+        return invalid("incompatible definitions of IAMF parameter ID " + std::to_string(*context.conflict));
     };
     if (!header && obu.type != obu_sequence_header) return invalid("stream does not start with an IA sequence header");
     if (obu.type == obu_sequence_header) {
@@ -347,14 +391,16 @@ DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& 
             return invalid("codec config ID " + std::to_string(codec->id) + " repeated");
     } else if (obu.type == obu_audio_element) {
         DescriptorStep detail;
-        auto element = parse_audio_element(payload, &detail);
+        auto element = parse_audio_element(payload, &detail, &context);
+        if (context.conflict) return parameter_error();
         if (!element) return detail.error ? detail : invalid("truncated audio element", detail.element);
         if (std::ranges::none_of(out.elements, [&](const auto& e) { return e.id == element->id; }))
             out.elements.push_back(std::move(*element));
         else if (!redundant)
             return invalid("audio element ID repeated", element->id);
     } else if (obu.type == obu_mix_presentation) {
-        auto presentation = parse_mix_presentation(payload);
+        auto presentation = parse_mix_presentation(payload, &context);
+        if (context.conflict) return parameter_error();
         if (!presentation) return invalid("truncated mix presentation");
         if (std::ranges::none_of(out.presentations, [&](const auto& p) { return p.id == presentation->id; }))
             out.presentations.push_back(std::move(*presentation));
@@ -380,7 +426,7 @@ IamfStatus describe_iamf(std::span<const std::uint8_t> bytes, bool at_end, IamfD
         return status;
     };
     std::size_t at = 0;
-    bool header = false;
+    DescriptorContext context;
     while (true) {
         Obu obu;
         const auto rest = bytes.subspan(at);
@@ -388,7 +434,7 @@ IamfStatus describe_iamf(std::span<const std::uint8_t> bytes, bool at_end, IamfD
         case Framing::need_more:
             if (!at_end) return IamfStatus::need_input;
             if (!rest.empty()) return fail(IamfStatus::invalid_data, at, "truncated OBU in the descriptors");
-            if (!header) return fail(IamfStatus::invalid_data, at, "no IA sequence header");
+            if (!context.header_seen) return fail(IamfStatus::invalid_data, at, "no IA sequence header");
             out.descriptor_bytes = at;
             return IamfStatus::ok;
         case Framing::invalid_size:
@@ -400,7 +446,7 @@ IamfStatus describe_iamf(std::span<const std::uint8_t> bytes, bool at_end, IamfD
         case Framing::complete:
             break;
         }
-        const auto step = record_descriptor(out, header, obu, rest.subspan(obu.body, obu.size() - obu.body));
+        const auto step = record_descriptor(out, context, obu, rest.subspan(obu.body, obu.size() - obu.body));
         if (step.error) return fail(IamfStatus::invalid_data, at, *step.error, step.element);
         if (step.ends) {
             out.descriptor_bytes = at;

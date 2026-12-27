@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -140,7 +141,19 @@ struct DescriptorStep {
     std::optional<std::string> error; // Invalid data, described.
     std::optional<std::uint32_t> element;
 };
-DescriptorStep record_descriptor(IamfDescriptors& out, bool& header, const Obu& obu,
+// The catalogue and streaming reader see the same parameter namespace
+// until the end of an IA sequence's descriptor section (IAMF §§3.8–3.9).
+struct DescriptorContext {
+    struct Parameter {
+        std::uint32_t type, rate;
+        bool timing_in_block;
+        bool operator==(const Parameter&) const = default;
+    };
+    bool header_seen{};
+    std::map<std::uint32_t, Parameter> parameters;
+    std::optional<std::uint32_t> conflict;
+};
+DescriptorStep record_descriptor(IamfDescriptors& out, DescriptorContext& context, const Obu& obu,
                                  std::span<const std::uint8_t> payload);
 
 // What the descriptors alone show about decoding a mix presentation: why this
@@ -156,7 +169,9 @@ std::optional<std::string> oar_channel_refusal(const IamfElementDescriptor& elem
 
 std::optional<IamfCodecDescriptor> parse_codec_config(std::span<const std::uint8_t> payload);
 std::optional<IamfElementDescriptor> parse_audio_element(std::span<const std::uint8_t> payload,
-                                                        DescriptorStep* detail = nullptr);
-std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const std::uint8_t> payload);
+                                                        DescriptorStep* detail = nullptr,
+                                                        DescriptorContext* context = nullptr);
+std::optional<IamfPresentationDescriptor> parse_mix_presentation(std::span<const std::uint8_t> payload,
+                                                                 DescriptorContext* context = nullptr);
 
 } // namespace ooa::iamf_detail

@@ -181,6 +181,36 @@ void test_element_pcm_and_identity() {
     CHECK(objects[0].samples[1] == tone(1, 1) / 32768.0f && objects[1].samples[1] == tone(0, 1) / 32768.0f);
 }
 
+// A parameter block carries an ID, so every use must agree on its syntax
+// and clock, including references in a different mix presentation.
+void test_parameter_identity() {
+    const auto check = [](Bytes prefix, const Bytes& definition) {
+        const auto at = prefix.size();
+        append(prefix, definition);
+        IamfDiagnostic d;
+        IamfDescriptors catalogue;
+        CHECK(describe_iamf(prefix, true, catalogue, d) == IamfStatus::invalid_data);
+        CHECK(d.byte_offset == at && d.stage == IamfStage::obu);
+        IamfReader reader;
+        const auto bytes = std::span(prefix);
+        CHECK(reader.push(bytes.first(at + 1)) == IamfStatus::need_input);
+        CHECK(reader.push(bytes.subspan(at + 1)) == IamfStatus::invalid_data);
+        CHECK(reader.diagnostic().byte_offset == at && !reader.pop());
+        reader.reset();
+        CHECK(decode(reader, stream()).size() == frames);
+    };
+    Bytes sequence = ia_sequence_header();
+    append(sequence, lpcm_codec_config(1, frame));
+    append(sequence, layered_channel_element(10, 1, {0, 1, 2, 3}, {{1, 1, 1}, {2, 3, 1}},
+                                             ScalableParameters{0, 48000, frame, 0, 0, 51}));
+    append(sequence, object_element(20, 1, {4}));
+    check(sequence, mix_presentation_obu(100, 48000, {{10, 0}}, 30));
+    check(sequence, mix_presentation_obu(100, 48000, {{10, 30}}, 51));
+    append(sequence, mix_presentation_obu(100, 48000, {{10, 30}}, 31));
+    check(sequence, mix_presentation_obu(101, 24000, {{10, 30}}, 32));
+    check(sequence, mix_presentation_obu(102, 48000, {{20, 32, 0, 31, {{0, 0, 127}}}}, 33));
+}
+
 // Element ID 0 and position parameter ID 0 are valid IAMF IDs.
 void test_zero_element_and_parameter_ids() {
     IamfReader reader;
@@ -1470,6 +1500,7 @@ void test_sequence_start() {
 int main() {
     try {
         test_element_pcm_and_identity();
+        test_parameter_identity();
         test_zero_element_and_parameter_ids();
         test_parameter_times_and_scene_binding();
         test_parameter_clock_conversion();

@@ -116,6 +116,8 @@ libiamf 处理 LPCM、Opus、FLAC 和 AAC-LC。AAC-LC 使用[原生多流适配�
 - presentation 的输出 mix gain；
 - 场景帧绑定，或说明不能绑定的原因。
 
+目录解析和增量读取共用一张序列内的参数表。[IAMF §3.8](https://aomediacodec.github.io/iamf/v2.0.0.html#parameter_id) 的同一编号对应一条参数子流。读取器核对去混、重建增益、混音增益、位置和瞬时响度的参数类型、速率与计时模式。冲突时在后一个定义所在的 OBU 报告 jinvalid_dataj。新序列重新建立参数表。[分块接入与重置测试](../../tests/iamf_reader_tests.cpp)覆盖跨呈现冲突、零号参数和出错后的正常读取。
+
 **共享参数时钟**　[IAMF §3.8](https://aomediacodec.github.io/iamf/v2.0.0.html#parameter-definition) 用 `parameter_id` 标识一条参数子流。多个元素或 sub-mix 使用相同定义引用同一 ID 时，读取器每个时间单元只记录一次新参数块。各引用取得与当前帧重叠的子块，跨帧动画保留原始起点和终点。前一块结束后省略下一块时，按 [§5.1.2](https://aomediacodec.github.io/iamf/v2.0.0.html#standalone-iadata-obus) 恢复默认值。
 
 共享参数时钟仍保留[各混音阶段](https://aomediacodec.github.io/iamf/v2.0.0.html#processing-mixpresentation)的增益。若元素与其所在组的输出引用同一条 −3 dB 增益，元素经两级后共衰减 6 dB。[管线测试](../../tests/iamf_oar_pipeline_tests.cpp)用两种呈现核对 5.1 声床、两个共享位置的对象，以及 32 kHz 增益在 48 kHz PCM 上的跨帧曲线、下一块与默认值。
