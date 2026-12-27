@@ -248,7 +248,7 @@ def load_dcaenc(library):
     return lib
 
 
-def encode_dcaenc(lib, rate, flags, mode, bitrate, signal, *, flush=True):
+def encode_dcaenc(lib, rate, flags, mode, bitrate, signal, *, flush=True, observe=None):
     handle = lib.dcaenc_create(rate, mode, bitrate, flags)
     if not handle:
         raise ValueError(f'libdcaenc rejected rate={rate}, mode={mode}, flags={flags}')
@@ -265,6 +265,8 @@ def encode_dcaenc(lib, rate, flags, mode, bitrate, signal, *, flush=True):
             written = lib.dcaenc_convert_s32(handle, block(*samples[pos:pos+size]), output)
             if written != len(output):
                 raise ValueError('libdcaenc returned a short frame')
+            if observe is not None:
+                observe(handle)
             packets.append(bytes(output))
     finally:
         written = lib.dcaenc_destroy(handle, output if flush and packets else None)

@@ -36,7 +36,7 @@ ALIASES = {'FL': 'L', 'FR': 'R', 'FC': 'C', 'BC': 'Cs'}
 SPEAKERS = {
     'FL': 'front_left', 'FR': 'front_right', 'FC': 'centre', 'LFE': 'lfe', 'BC': 'back_centre',
     'Ls': 'surround_left', 'Rs': 'surround_right', 'Lss': 'side_left', 'Rss': 'side_right',
-    'Lsr': 'rear_left', 'Rsr': 'rear_right',
+    'Lsr': 'rear_left', 'Rsr': 'rear_right', 'LFE2': 'lfe2',
 }
 
 

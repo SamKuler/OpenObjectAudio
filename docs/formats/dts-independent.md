@@ -300,6 +300,37 @@ AMODE 3 加 XBR 的 16 条流中，$A(B)+(T-B)$ 产生 154,536 个不同值。FF
 
 另取[各时钟的 FFmpeg 5.1 Core](../../tests/dts_core_reference.py)，启用 ADPCM，在八种可用的 ExSS 资产时钟下给五路全频声道附加同一规则的 XBR。比较 dcadec 的连续子带与单 AU 冷启动子带，72 个跨帧边界共 1,338 个预测子带受历史影响。每条流分别预卷 1 至 9 个 AU，所有后缀共 1,105,920 个声道值与 FFmpeg 连续定点解码的对应区间逐位相同。
 
+### 量化残差、和差顺序与双低频
+
+[分析对照程序](../../tests/dts_hra_analysis.py)保留 libdcaenc v3 写出的每个 Core 字节。前置输入为 `stereo_noise(6144, 225)`，分别直接编码 L、R（AMODE 2），或编码 $M=(L+R)/2$、$S=(L-R)/2$（AMODE 3）。两者的 SUMF 和 SUMS 均为零。Core LFE1 使用 43 Hz 正弦。独立的 89 Hz 变幅正弦用同版本编码器编码为单声道，保留声道编码字段与子带数据，按[表 6-22](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)放入外置 XXCH 的 LFE2。每条流含 12 个输入窗口和一个用于排空的零输入窗口。
+
+[制样辅助程序](../../tests/fixtures/dts_core_analysis.c)从[编码器](https://gitlab.com/patrakov/dcaenc/-/blob/v3/dcaenc.c#L626-691)读取量化前的分析子带及实际的分配、尺度和量化码。分析值除以 128 得到 Q23 单位的 $U$。码值按 D.1.2 和 D.2.1 反量化得到 $B$。测试程序按 [§6.3.2](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=65) 取 $U-B$，每路每带选能容纳 16 个残差的最小尺度，用分配 13 写入十位有符号数，再按[表 6-16](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=70)及 D.2.2 还原为 $E$。XBR、XXCH 及 ExSS 的封装由测试程序生成。独立编码器同时生成原生和差与活动扩展的原件仍待验证。
+
+设 $A(M,S)=(M+S,M-S)$，直达声道取恒等变换。按 [C.3.5–6](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=208)，参考合成 $F$ 用双精度矩阵 $D_{kn}=\frac14\cos(\pi(k+\frac12)(n+\frac12)/32)$ 直接变换，再用 D.8 的 512 个系数在连续信号上卷积。Core 和 HRA 分别与 $F(A(B))$、$F(A(B+E))$ 对照。比较原始母带时扣除 512 帧编解码延迟。单独比较量化误差时使用 $F(A(U))$，以保留相同的分析和合成滤波响应。
+
+八档 ExSS 资产时钟各验两种 FILTS 和三种 Core 码率（采样率的 8、14、24 倍，单位 bit/s）。共 96 条流、1,248 个 AU，两路前置在每个 AU 均有非零修正。下表按每条流、每个声道分别计算信噪比。
+
+| 对照 | 结果 |
+| --- | --- |
+| 前置与输入母带，每种解码各 1,179,648 个样值 | Core 15.37–68.95 dB，HRA 69.09–80.71 dB。同一输入逐路提高 3.55–58.87 dB |
+| 前置与双精度合成，每种解码各 1,277,952 个样值 | 最低 98.98 dB，最大绝对差 49.08 Q23 以内 |
+| 以无量化滤波输出为参考 | HRA 相对 Core 提高 28.97–60.13 dB。48 条 AMODE 3 的逆序对照 $F(A(B)+E)$ 比正确顺序低 26.14–64.08 dB |
+| 两路低频与 dcadec 0.2.0 `-b -m` | 全部 1,277,952 个样值逐位相同。LFE2 另与独立单声道解码逐位相同，与 89 Hz 原始信号的信噪比为 66.83–101.08 dB |
+| C 读取器的预卷与复制 | 每条从 AU 7 起读，预卷前一 AU，送入八字节后复制并销毁原实例。四路共 1,179,648 个样值和完整解码对应区间逐位相同 |
+
+AMODE 2 的前置与 dcadec 定点结果逐位相同。[dcadec 0.2.0 的和差分支](https://github.com/foo86/dcadec/blob/v0.2.0/libdcadec/core_decoder.c#L1135-L1150)在 XXCH 存在时跳过矩阵。AMODE 3 的前置有 619,753 / 638,976 个样值与 OOA 不同，dcadec 相对 $F(B+E)$ 的信噪比为 95.96–97.14 dB。此处左右声道的参考采用原始母带和独立合成。低频对照中，OOA 的 LFE1 定点响应测量也源自 dcadec。
+
+在上文[十种 AMODE 的制样环境](#十种-amode独立低频与物理帧长)中复验。辅助程序仅链接离线编码器。解码工具和共享库需启用原生 HRA。
+
+```sh
+encoder="$work/dcaenc-v3"
+cc -O2 -fPIC -shared -I"$encoder" "$encoder/dcaenc.c" "$encoder/math_tables.c" \
+    tests/fixtures/dts_core_analysis.c -lm -o "$work/libanalysis.so"
+make -C "$decoder" dcadec -j1
+python3 -B tests/dts_hra_analysis.py "$OOA_BUILD/ooa_streams" "$OOA_LIBRARY" \
+    "$work/libanalysis.so" "$decoder/dcadec" "$DTS_PDF"
+```
+
 ### XXCH 拆组与 X96 顺序
 
 [表 6-3](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=54)逐组给出 X96 的字节数与声道数。[XXCH 组头](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=83)另有扬声器位置掩码。OOA 沿用[解码声道重映射的顺序](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=108)，先按组号、再按组内声道顺序排列全频输入，按 X96 各组路数依次分配。X96 和 XXCH 的组边界可以不同。例如 5.1 Core 后依次传 Rsr、Lsr 两组，X96 采用 3+4 分组时，第二组依次为 Lss、Rss、Rsr、Lsr。联合编码按传输顺序找源，跨 AU 预测历史跟随扬声器。
