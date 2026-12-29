@@ -19,6 +19,12 @@ def package_errors(build, package_report, verify_report):
     if (verified["status"] != "ok" or verified["archive"] != archive["name"]
             or verified["sha256"] != archive["sha256"]):
         sys.exit(f"Expected a successful verify-package report for {archive['name']} ({archive['sha256']})")
+    if (("features" in build and package["features"] != build["features"])
+            or bool(package.get("io_abi")) != build.get("io_enabled", False)
+            or package["materials"] != sdk_package.package_materials(build)):
+        sys.exit(f"{archive['name']} does not match the SDK build features or materials")
+    if verified.get("release_record_sha256") != sdk_package.release_record_sha256(build["installed"], package):
+        sys.exit(f"{archive['name']} was verified with a different SDK tree or package report")
     print(archive["name"], archive["size"], "bytes,", len(package["licenses"]), "license files")
     errors = []
     for stage, report in (("package", package), ("verify-package", verified)):

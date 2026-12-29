@@ -48,6 +48,8 @@ python3 -B tools/build_sdk.py build --config full --with-mysofa \
 
 `prepare --with-mysofa` 和 `build --with-mysofa` 都使用 [reader-only-v1 配方](../third_party/mysofa/README.md)。`mysofa` 组件与 BW64 读取器共用同一变体的 `OOA_ZLIB_PREFIX`。构建脚本通过 `OOA_MYSOFA_PREFIX` 将读取器传给顶层 CMake。安装后，`share/OpenObjectAudio/cli-licenses/` 下的 `libmysofa/` 和 `zlib/` 各自保存许可及构建记录。省略选项后重新配置时，构建脚本会清除先前的读取器前缀和本地测试文件路径。
 
+打包和验包时，工具按材料清单核对两个组件的归档摘要及随包许可文本的 SHA-256，并确认 CLI 与 ADM 读取器使用同一份 zlib。验包还会运行包内的 `ooa capabilities`，核对 `cli_truehd_sofa` 与 libmysofa 材料记录。该项表示命令行可直接读取 SOFA 文件。核心支持接收外部滤波器的能力由 `truehd_external_filters` 单独报告。
+
 ### 原生 DTS Core
 
 `--with-dts-core` 可用于四种配置。准备 [ETSI TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 的本地 PDF 并将 Poppler 的 `pdftotext` 加入 `PATH`。下例构建仅使用原生编解码器的 SDK，并额外安装码流工具。
@@ -492,7 +494,9 @@ Release 构建在编译阶段映射源码、构建目录和依赖前缀，诊断
 
 ### 验包
 
-CI 通过 [sdk_release_paths.py](../tests/sdk_release_paths.py) 核对三份报告。构建与打包报告须具有相同的源码版本、配置和平台。验包报告须成功，并且归档名、SHA-256 均与打包报告一致。同名归档重新构建后须对实际交付的文件验包。
+CI 通过 [sdk_release_paths.py](../tests/sdk_release_paths.py) 核对三份报告。构建与打包报告须具有相同的源码版本、配置、平台、能力和交付材料。验包报告须成功，归档名和 SHA-256 须与打包报告一致。
+
+同一提交的不同构建选项可以得到同名归档。验包从解包目录重新计算安装文件的摘要、符号链接目标和执行位，排除打包时新增的三个文件。工具再用包内 `package.json` 与实际归档名、大小、SHA-256 重建打包报告。两份记录合并为 `{"installed": …, "package": …}`，按键排序并用紧凑 JSON 编码，摘要写入验包报告的 `release_record_sha256`。CI 用构建报告的 `installed` 和归档旁的打包报告独立复算，核对消费过的文件和随包说明。构建目录或解包位置改变时，摘要只取决于这些记录的内容。
 
 验包分为三步。
 

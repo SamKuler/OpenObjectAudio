@@ -75,6 +75,38 @@ def check_native_tables(metadata: dict) -> None:
             raise BuildError(f"{name} table receipt differs from the SDK materials")
 
 
+def check_reader_notices(root: Path, metadata: dict, files: dict[str, str]) -> bool:
+    """Validate the ADM and optional CLI SOFA reader receipts. Only the CLI opens SOFA files."""
+    materials = metadata["materials"]
+
+    def check_license(component: str, receipt: dict, directory: str) -> None:
+        if receipt["archive_sha256"] != materials.get(component):
+            raise BuildError(f"{component} receipt differs from the SDK materials")
+        license_sha = receipt["sha256"][f"share/licenses/{component}/LICENSE"]
+        if files.get(f"{directory}/{component}/LICENSE") != license_sha:
+            raise BuildError(f"{component} license in {directory} differs from its receipt")
+
+    zlib = metadata["dependencies"].get("zlib")
+    if zlib:
+        check_license("zlib", zlib, "share/OpenObjectAudio/licenses")
+    cli = "share/OpenObjectAudio/cli-licenses"
+    if "libmysofa" not in materials:
+        if any(path.startswith(f"{cli}/libmysofa/") for path in files):
+            raise BuildError("libmysofa notices without the SOFA build material")
+        return False
+    if "truehd_binaural" not in metadata["features"] or not ("bin/ooa" in files or "bin/ooa.exe" in files):
+        raise BuildError("libmysofa requires the CLI and TrueHD binaural rendering")
+    for component, name in (("libmysofa", "mysofa"), ("zlib", "zlib")):
+        path = f"{cli}/{component}/ooa-{name}.json"
+        if path not in files:
+            raise BuildError(f"missing {component} receipt for the SOFA reader")
+        receipt = json.loads((root / path).read_bytes())
+        if component == "zlib" and receipt != zlib:
+            raise BuildError("the SOFA and ADM readers use different zlib builds")
+        check_license(component, receipt, cli)
+    return True
+
+
 def check_io(root: Path, metadata: dict, files: dict[str, str]) -> dict | None:
     """The optional file library has its own ABI and backend receipt."""
     header = "include/ooa/io.h"
@@ -300,6 +332,8 @@ def readme(metadata: dict, archive: str) -> str:
     features = ", ".join(f"`{name}`" for name in metadata["features"]) or "无（不含可选模块）"
     if ace_enabled(metadata):
         features += ", `dts_native_ace`（通过 `OOA_DTS_NATIVE_ACE` 查询）"
+    if "libmysofa" in metadata["materials"]:
+        features += "。命令行支持 `cli_truehd_sofa`"
     source = metadata["source"]
     commit = source["commit"] or "未知"
     io = metadata.get("io_abi")
@@ -414,6 +448,19 @@ def write_zip(target: Path, rows, mtime: int) -> None:
                 archive.writestr(info, file_bytes(payload))
 
 
+def package_materials(report: dict) -> dict:
+    return {name: entry["sha256"] for name, entry in report.get("materials", {}).items() if not entry.get("test_only")}
+
+
+def package_record(metadata: dict, archive: Path, sha256: str) -> dict:
+    return {**metadata, "archive": {"name": archive.name, "sha256": sha256, "size": archive.stat().st_size}}
+
+
+def release_record_sha256(installed: dict, record: dict) -> str:
+    """Bind the tested tree and the external package report to what was unpacked."""
+    return hashlib.sha256(build_sdk.canonical({"installed": installed, "package": record})).hexdigest()
+
+
 def package(args) -> int:
     report, sdk = read_report(args)
     output = args.output.resolve()
@@ -475,8 +522,7 @@ def package(args) -> int:
         "platform": report["platform"],
         "dependencies": manifest,
         "licenses": sorted(path for path in listing["files"] if path.startswith(LICENSE_DIRS)),
-        "materials": {name: entry["sha256"] for name, entry in sorted(report.get("materials", {}).items())
-                      if not entry.get("test_only")},
+        "materials": package_materials(report),
         "examples": EXAMPLES if any(path.startswith(EXAMPLES + "/") for path in listing["files"]) else None,
         "symlinks": listing["symlinks"],
         "executables": listing["executables"],
@@ -497,6 +543,7 @@ def package(args) -> int:
     check_native_tables(metadata)
     check_mpegh_fd(sdk, metadata)
     check_ac4_asf(metadata, listing["files"])
+    check_reader_notices(sdk, metadata, listing["files"])
     extras = {METADATA: (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()}
     archive_name = stem + FORMATS[args.format]
     extras[README] = readme(metadata, archive_name).encode()
@@ -518,7 +565,7 @@ def package(args) -> int:
         partial.unlink(missing_ok=True)
     sha = digest_file(target)
     (output / f"{archive_name}.sha256").write_text(f"{sha}  {archive_name}\n")
-    record = {**metadata, "archive": {"name": archive_name, "sha256": sha, "size": target.stat().st_size}}
+    record = package_record(metadata, target, sha)
     (output / f"{stem}.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
     print(json.dumps({"archive": str(target), "sha256": sha, "size": target.stat().st_size,
                       "files": len(digests) + 1, "symlinks": len(listing["symlinks"]),
@@ -732,11 +779,16 @@ def verify(args) -> int:
     check_native_tables(metadata)
     check_mpegh_fd(root, metadata)
     check_ac4_asf(metadata, present["files"])
+    sofa = check_reader_notices(root, metadata, present["files"])
     ace = ace_enabled(metadata)
     library_sha = manifest["OpenObjectAudio"]["sha256"]
     if header_abi(root / "include/ooa/ooa.h") != metadata["abi"]:
         raise BuildError(f"include/ooa/ooa.h does not declare ABI {metadata['abi']}")
     result["files"] = len(present["files"])
+    # Only these three regular files were added after the installation tests.
+    sdk_files = {name: sha for name, sha in present["files"].items() if name not in (METADATA, README, CHECKSUMS)}
+    result["release_record_sha256"] = release_record_sha256(
+        {**present, "files": sdk_files}, package_record(metadata, archive, actual))
 
     forbidden = [Path(path).resolve() for path in args.forbid]
     text_leaks, binary_leaks = scan({path: root / path for path in present["files"]},
@@ -808,11 +860,16 @@ def verify(args) -> int:
         check_library(cli_report, "ooa capabilities", root, present["files"], library_sha)
         if ace is not None and cli_report.get("dts_native_ace") != ace:
             problems.append(f"ooa capabilities reports dts_native_ace={cli_report.get('dts_native_ace')}, package {ace}")
+        if cli_report.get("cli_truehd_sofa", False) != sofa:
+            problems.append(f"ooa capabilities reports cli_truehd_sofa={cli_report.get('cli_truehd_sofa')}, "
+                            f"package {sofa}")
         if cli_report["features"] != c_report["features"] or [cli_report["abi_major"], cli_report["abi_minor"]] != abi \
                 or cli_report["library_version"] != metadata["version"]:
             problems.append(f"ooa capabilities reports {cli_report['features']}")
         result["cli"] = {key: cli_report[key] for key in ("abi_major", "abi_minor", "library_version",
                                                           "library_path", "features")}
+        if "cli_truehd_sofa" in cli_report:
+            result["cli"]["cli_truehd_sofa"] = cli_report["cli_truehd_sofa"]
     if problems:
         raise BuildError("; ".join(problems))
     result["status"] = "ok"

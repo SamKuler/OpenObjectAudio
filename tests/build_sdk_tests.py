@@ -1564,19 +1564,21 @@ class PackageTests(unittest.TestCase):
         self.write_report()
 
     def write_report(self, **changes):
-        report = {"tool": "build_sdk", "schema": build_sdk.SCHEMA, "config": "core", "variant": "release",
+        report = {"tool": "build_sdk", "schema": build_sdk.SCHEMA,
+                  "config": self.sdk.name.removesuffix("-release"), "variant": "release",
                   "source": str(self.source), "revision": self.revision, "status": "ok", "tests": "passed",
-                  "paths": {"cache": str(self.cache), "build": str(self.build_dir / "core-release"),
+                  "paths": {"cache": str(self.cache), "build": str(self.build_dir / self.sdk.name),
                             "install": str(self.sdk), "materials": []},
                   "platform": {"system": "Linux", "machine": "x86_64", "generator": "Ninja",
                                "compilers": {"C": "GNU 13", "CXX": "GNU 13"}},
                   "components": [], "materials": {}, "install": str(self.sdk.resolve()), "installed": build_sdk.tree_listing(self.sdk)}
         report.update(changes)
-        (self.build_dir / "core-release").mkdir(parents=True, exist_ok=True)
-        (self.build_dir / "core-release" / "ooa-sdk-build.json").write_text(json.dumps(report))
+        (self.build_dir / self.sdk.name).mkdir(parents=True, exist_ok=True)
+        (self.build_dir / self.sdk.name / "ooa-sdk-build.json").write_text(json.dumps(report))
 
     def package(self, output: str, allow_dirty=False, form="tar.gz") -> Path:
-        args = argparse.Namespace(command="package", config="core", build=self.build_dir, install=self.install,
+        args = argparse.Namespace(command="package", config=self.sdk.name.removesuffix("-release"),
+                                  build=self.build_dir, install=self.install,
                                   output=self.base / output, format=form, allow_dirty=allow_dirty)
         with mock.patch("sys.stdout", new_callable=io.StringIO):
             self.assertEqual(sdk_package.package(args), 0)
@@ -1594,13 +1596,23 @@ class PackageTests(unittest.TestCase):
         first = self.package("first")
         package = next(first.parent.glob("*.json"))
         verified = self.base / "verified.json"
+        installed = json.loads(build.read_text())["installed"]
+        record = json.loads(package.read_text())
         verified.write_text(json.dumps({"archive": first.name, "sha256": build_sdk.digest_file(first),
+                                        "release_record_sha256": sdk_package.release_record_sha256(installed, record),
                                         "status": "ok", "build_paths_in_binaries": []}))
         with mock.patch("sys.stdout", new_callable=io.StringIO):
             sdk_release_paths.main(build, package, verified)
-        # Same source and archive name, different installed bytes.
+        # A stale external package description can still name the right archive and digest.
+        package.write_text(json.dumps({**record, "licenses": []}))
+        with self.assertRaises(SystemExit):
+            sdk_release_paths.main(build, package, verified)
+        package.write_text(json.dumps(record))
+        # A complete package and verification pair for another build of the same commit.
         (self.sdk / "share/OpenObjectAudio/examples/CMakeLists.txt").write_text("project(second C)\n")
         self.write_report()
+        with self.assertRaises(SystemExit):
+            sdk_release_paths.main(build, package, verified)
         second = self.package("second")
         with self.assertRaises(SystemExit):
             sdk_release_paths.main(build, next(second.parent.glob("*.json")), verified)
@@ -1669,6 +1681,53 @@ class PackageTests(unittest.TestCase):
         self.write_report(io_enabled=True)
         with self.assertRaisesRegex(build_sdk.BuildError, "backend receipt"):
             self.package("unknown")
+
+    def test_sofa_cli_uses_the_shared_zlib_and_the_recorded_licenses(self):
+        self.sdk = self.sdk.rename(self.install / "full-release")
+        share = self.sdk / "share/OpenObjectAudio"
+        cli = share / "cli-licenses"
+        manifest = share / "licenses/manifest.json"
+        dependencies = json.loads(manifest.read_text())
+        materials = {}
+        for component, name in (("zlib", "zlib"), ("libmysofa", "mysofa")):
+            directory = cli / component
+            directory.mkdir(parents=True)
+            license_text = f"{component} license".encode()
+            (directory / "LICENSE").write_bytes(license_text)
+            archive = hashlib.sha256(component.encode()).hexdigest()
+            materials[component] = {"sha256": archive}
+            receipt = {"archive_sha256": archive, "sha256": {
+                f"share/licenses/{component}/LICENSE": hashlib.sha256(license_text).hexdigest(),
+                f"lib/lib{name}.a": "1" * 64}}
+            (directory / f"ooa-{name}.json").write_text(json.dumps(receipt))
+            if component == "zlib":
+                dependencies["zlib"] = receipt
+                (share / "licenses/zlib").mkdir()
+                (share / "licenses/zlib/LICENSE").write_bytes(license_text)
+        manifest.write_text(json.dumps(dependencies))
+        (self.sdk / "include/ooa/ooa.h").write_text("#define OOA_ABI_MAJOR 1u\n#define OOA_ABI_MINOR 134u\n")
+        (self.sdk / "bin").mkdir()
+        (self.sdk / "bin" / ("ooa.exe" if os.name == "nt" else "ooa")).write_bytes(b"cli")
+
+        def bundle(inputs=materials):
+            self.write_report(features=["truehd_binaural"], materials=inputs)
+            return self.package("sofa")
+
+        bundle()
+        with self.assertRaisesRegex(build_sdk.BuildError, "libmysofa"):
+            bundle({**materials, "libmysofa": {"sha256": "b" * 64}})
+        with self.assertRaisesRegex(build_sdk.BuildError, "libmysofa"):
+            bundle({"zlib": materials["zlib"]})
+        for license_path in (cli / "libmysofa/LICENSE", cli / "zlib/LICENSE", share / "licenses/zlib/LICENSE"):
+            original = license_path.read_bytes()
+            license_path.write_bytes(b"license from a different release")
+            with self.subTest(license=license_path), self.assertRaisesRegex(build_sdk.BuildError, "license"):
+                bundle()
+            license_path.write_bytes(original)
+        dependencies["zlib"]["sha256"]["lib/libzlib.a"] = "2" * 64
+        manifest.write_text(json.dumps(dependencies))
+        with self.assertRaisesRegex(build_sdk.BuildError, "zlib"):
+            bundle()
 
     def test_package_checks_file_library_separately_from_core_capabilities(self):
         (self.sdk / "include/ooa/io.h").write_text("#define OOA_IO_ABI_MAJOR 1u\n#define OOA_IO_ABI_MINOR 0u\n")
