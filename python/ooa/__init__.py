@@ -1062,6 +1062,11 @@ class Library:
             return "unavailable"
         return "multiple" if self.feature_support("ac4_direct_substreams") else "single"
 
+    def can_decode_ac4_main_dual_lfe(self) -> bool:
+        """Whether an AC-4 main programme can carry a dual-LFE direct bed."""
+        return self.abi >= (1, 135) and bool(self._capability(
+            FEATURES.index("ac4_ajoc_main"), required_flags=AC4_DIRECT_DUAL_LFE).supported)
+
     def can_decode_ac4_direct_dual_lfe(self) -> bool:
         """Whether direct AC-4 beds can deliver LFE and LFE2 with separate signal identities."""
         return self.abi >= (1, 115) and bool(self._capability(
@@ -1308,6 +1313,9 @@ class Library:
                 "psr_auto": self.can_render_psr_auto(),
                 "psr_extent": self.can_render_psr_extent(),
                 "ac4_direct_object_substreams": self.ac4_direct_object_substreams(),
+                "frame_render_query": "query_frame_render" in self._calls,
+                "scene_custom_array": self.abi >= (1, 135) and self.can_adapt_scene_bed(),
+                "ac4_main_dual_lfe": self.can_decode_ac4_main_dual_lfe(),
                 "ac4_direct_dual_lfe": self.can_decode_ac4_direct_dual_lfe(),
                 "ac4_oamd_warp": self.can_decode_ac4_oamd_warp(),
                 "ac4_oamd_trim": self.can_decode_ac4_oamd_trim(),

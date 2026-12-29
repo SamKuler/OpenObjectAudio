@@ -106,6 +106,9 @@ class CommandLine(unittest.TestCase):
         direct = caps["features"]["ac4_direct_objects"]
         self.assertIs(caps["features"]["ac4_direct_substreams"], caps["abi_minor"] >= 103 and direct)
         self.assertIs(caps["features"]["ac4_direct_slots"], caps["abi_minor"] >= 109 and direct)
+        self.assertIs(caps["frame_render_query"], caps["abi_minor"] >= 135)
+        self.assertIs(caps["scene_custom_array"], caps["abi_minor"] >= 135 and caps["features"]["scene_render"])
+        self.assertIs(caps["ac4_main_dual_lfe"], caps["abi_minor"] >= 135 and caps["features"]["ac4_ajoc_main"])
         self.assertIs(caps["ac4_direct_dual_lfe"], caps["abi_minor"] >= 115 and direct)
         self.assertIs(caps["features"]["ac4_ajoc_slots"],
                       caps["abi_minor"] >= 109 and caps["features"]["ac4_ajoc_objects"])

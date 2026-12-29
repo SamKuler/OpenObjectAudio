@@ -220,6 +220,13 @@ int main(void) {
         api.written_size >= offsetof(ooa_api_v1, truehd_add_head_pose) + sizeof(api.truehd_add_head_pose) &&
         api.truehd_add_head_pose && supports(&api, OOA_CAP_TRUEHD_BINAURAL, OOA_TRUEHD_CLONE_HEAD_POSES);
     printf(",\"truehd_binaural_head_poses\":%s", motion ? "true" : "false");
+    printf(",\"frame_render_query\":%s", api.abi_minor >= 135 &&
+        api.written_size >= offsetof(ooa_api_v1, query_frame_render) + sizeof(api.query_frame_render) &&
+        api.query_frame_render ? "true" : "false");
+    printf(",\"scene_custom_array\":%s", api.abi_minor >= 135 &&
+        supports(&api, OOA_CAP_SCENE_RENDER, OOA_SCENE_ADAPT_BED) ? "true" : "false");
+    printf(",\"ac4_main_dual_lfe\":%s", api.abi_minor >= 135 &&
+        supports(&api, OOA_CAP_AC4_AJOC_MAIN, OOA_AC4_DIRECT_DUAL_LFE) ? "true" : "false");
     const _Bool dual_lfe = api.abi_minor >= 115 &&
         supports(&api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE);
     printf(",\"ac4_direct_dual_lfe\":%s", dual_lfe ? "true" : "false");

@@ -367,9 +367,8 @@ class Config(C.Structure):
             config.required_flags |= AC4_WIDE_OBJECTS
         if direct_dual_lfe:
             if ajoc == "main":
-                info = library._probe(FEATURES.index("ac4_ajoc_main"), required_flags=AC4_DIRECT_DUAL_LFE)
-                if info is None or not info.supported:
-                    raise CapabilityError("ac4_main_dual_lfe", recognized=info is not None)
+                if not library.can_decode_ac4_main_dual_lfe():
+                    raise CapabilityError("ac4_main_dual_lfe", recognized=library.abi >= (1, 135))
             elif not library.can_decode_ac4_direct_dual_lfe():
                 raise CapabilityError("ac4_direct_dual_lfe", recognized=library.abi >= (1, 115))
             config.required_flags |= AC4_DIRECT_DUAL_LFE

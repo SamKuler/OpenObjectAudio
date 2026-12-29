@@ -1309,6 +1309,10 @@ void capabilities(const ooa_api_v1 &api, bool library_path) {
                      {"psr_5_1", api.abi_minor >= psr_5_1.abi_minor && scene},
                      {"psr_auto", api.abi_minor >= psr_auto.abi_minor && scene},
                      {"psr_extent", api.abi_minor >= 56 && scene},
+                     {"frame_render_query", api.abi_minor >= 135 && api.query_frame_render != nullptr},
+                     {"scene_custom_array", api.abi_minor >= 135 && scene_adapt_bed_supported(api)},
+                     {"ac4_main_dual_lfe", api.abi_minor >= 135 &&
+                         supports(api, OOA_CAP_AC4_AJOC_MAIN, OOA_AC4_DIRECT_DUAL_LFE)},
                      {"ac4_direct_dual_lfe", api.abi_minor >= 115 &&
                          supports(api, OOA_CAP_AC4_DIRECT_LFE, OOA_AC4_DIRECT_DUAL_LFE)},
                      {"ac4_direct_wide_objects", api.abi_minor >= 119 &&
