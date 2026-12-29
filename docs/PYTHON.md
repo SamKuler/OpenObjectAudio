@@ -253,6 +253,21 @@ def play_segments(library, init, segments, write_pcm):
 
 `library.can_clone(feature)` 查询快照能力，参数可取 `"dts_decode"`、`"dts_uhd_objects"`、`"scene_render"` 或 `"scene_binaural"`。封装核对 ABI 1.10 引入的克隆入口和 `OOA_SCENE_CLONEABLE` 能力标志。缺少入口或能力时返回 `False`。直接请求克隆时，缺少入口会抛出 `ooa.Error`（`abi_mismatch`），读取器缺少快照能力时为 `unsupported`。
 
+### 渲染预检
+
+ABI 1.135 起，`library.capability_report()["frame_render_query"]` 报告帧级查询入口。对[保留的帧](#数据与所有权)调用 `query_frame_render` 可以在创建播放实例前比较目标布局。
+
+```python
+for layout in ("5.1", "7.1.4", "9.1.6"):
+    result = library.query_frame_render(frame, layout, profile="oamd",
+                                        native_profile="ooa-isf-overlap-v1")
+    print(layout, result.support, result.status_name, result.channel_count)
+```
+
+`profile="scene"` 和 `"oamd"` 的选项与 `library.renderer` 一致，采样率和 epoch 默认取自帧。`profile="oar"` 接受 IAMF 原生帧及 `OarRenderer` 的目标选项。`mode="process"` 执行一帧并丢弃输出，`mode="prepare"` 只准备原生 OAMD 扬声器计划。
+
+结果为 `yes`、`no` 或 `unknown`。成功时读取 `channel_count`、`delay_samples` 和可用的 `native_profile`，拒绝时查看 `stage`、`detail`、`element_index` 和 `slot_index`。查询用独立渲染器，适合在工作线程运行。见[单帧渲染能力](HOST_API.md#单帧渲染能力)。
+
 ## 会话与状态
 
 `library.decoder(programme=0, input_mode="byte_stream", epoch=1)` 以基础音频意图创建会话，`programme` 为原生独立节目 ID `0…7`；`8…2³²−1` 由库在创建时返回 `unsupported`。传给 C 接口的整数先按其 C 类型检查：`programme` 为 `uint32`，`epoch` 与 `source_byte_offset` 为 `uint64`；非整数（包括 `bool`）抛出 `TypeError`，超出范围抛出 `ValueError`，不会被截断。
@@ -434,6 +449,8 @@ with library.ac4_reader(direct_objects=True, bind_oamd=True) as reader:
 宿主从每路信号的首个更新时刻开始应用对象状态，保留到下一次更新，包括更新元组为空的区间。`preroll=N` 会跳过前 N 块及其更新。若要精确复现连续渲染，从节目起点或最近的序号 0 拼接点开始，以 `preroll=0` 处理更新，再按目标时刻裁切。中途的独立 AU 可以恢复信号解码，连续打断的增益过渡仍可能依赖更早的历史。
 
 当 `library.can_render_adm_allocentric()` 为 `True` 时，启用 OAMD 绑定的读取器可将输出交给[扬声器渲染器](formats/ac4-scene.md)，逐 AU 返回 `RenderedBlock`。渲染静态槽位还需 `oamd_render`，ISF 另需 `isf` 和[匹配布局的带符号矩阵](formats/ac4-scene.md#声床与-isf-路由)。LFE 沿用相同的活动状态和增益过渡时钟，仅送至目标布局的 LFE 扬声器。立体声输出省略该信号。
+
+48 kHz 且具有 `scene_binaural` 能力时，`render_objects` 和 `render_playback` 可选 [`layout="binaural"`](formats/ac4-scene.md#双耳输出)。这条监听路径将 7.1.4 虚拟扬声器送入固定头位滤波器。主节目双低频通过 `library.can_decode_ac4_main_dual_lfe()` 查询。启用 `ajoc="main", bind_slots=True, direct_dual_lfe=True`，声道组另加 `grouped_channels=True`。
 
 ```python
 from ooa.ac4_scene import render_objects
@@ -726,7 +743,7 @@ with library.mpegh_reader(mae=True, objects=True, positions=True) as reader:
         print(block.start_sample, block.object_updates)
 ```
 
-用户元组替换预设偏移。改变后的目标与上一帧实际位置衔接。半径保留在 `object_updates` 中，`scene()` 继续采用单位距离投影。任一 MAE 模式都可传 `downmix_id`，命中时替换整套条件，未命中时使用基础条件。该 ID 可从 `reader.interaction().downmix_id` 读取。组掩码始终对应源信号。启用矩阵后，输出信号按目标布局排列。详见[位置、时序与下混条件](formats/mpegh-main.md#对象位置和下混条件)。
+[混合组与交互响度补偿](formats/mpegh-main.md#交互响度补偿)沿用各组的增益和开关，位置偏移只作用于对象。组增益字段保留原值，公共补偿应用于交付的 PCM。用户元组替换预设偏移。改变后的目标与上一帧实际位置衔接。半径保留在 `object_updates` 中，`scene()` 继续采用单位距离投影。任一 MAE 模式都可传 `downmix_id`，命中时替换整套条件，未命中时使用基础条件。该 ID 可从 `reader.interaction().downmix_id` 读取。组掩码始终对应源信号。启用矩阵后，输出信号按目标布局排列。详见[位置、时序与下混条件](formats/mpegh-main.md#对象位置和下混条件)。
 
 ## DTS 声道、DTS-HD 场景与 DTS-UHD
 
@@ -771,7 +788,7 @@ with library.dts_reader(
 | `"native_hd_objects_v1"` | `library.can_decode_dts_native_core()` | ABI 1.17。在原生 Core 和 XLL 床上分离 DTS-HD 对象，覆盖 `"hd_objects_v1"` 的对象类型，含 D0 三分量和 D4 混合折叠 |
 | `"uhd_objects"` | `dts_uhd_objects` | [DTS-UHD](formats/dts-uhd-objects.md) 单频带和双频带 XLL，最高 192 kHz。以同步帧开始，类型 6 和 7 的活动点源需显式给出平滑系数。支持[类型 4 Ambisonics 声场](#dts-uhd-类型-4-ambisonics-声场)（ABI 1.30）、[类型 0 声道床](#dts-uhd-类型-0-声道床)（1.31）、[参考屏幕和径向范围](#参考屏幕和径向范围)（1.35）、[对象调节](#dts-uhd-对象属性与交互范围)（1.36）及[呈现响度与动态范围参数](#dts-uhd-呈现响度与动态范围参数)（1.37）。该路径独立于 FFmpeg |
 
-两种自动模式都在验证带 Core 的 XLL 固定高度扩展后交付 7.1.4。对同一固定高度流，`"auto"` 和 `"compatibility_bed"` 均报告 `profile="hd_ma_x"`，只有前者展开高度。`"native_auto_v1"` 的完整 XLL 帧报告 `profile="hd_ma"`。实际高度输出见 `standard_heights`。HD 点对象需显式选择对象呈现。
+两种自动模式都在验证带 Core 的 XLL 或[独立 XLL](formats/dts.md#独立-xll-空间呈现) 固定高度扩展后交付 7.1.4。对同一固定高度流，`"auto"` 和 `"compatibility_bed"` 均报告 `profile="hd_ma_x"`，只有前者展开高度。`"native_auto_v1"` 的完整 XLL 帧报告 `profile="hd_ma"`。实际高度输出见 `standard_heights`。HD 点对象需显式选择对象呈现。
 
 以下示例将 48 kHz 的连续码流渲染为 7.1.4。通用渲染需要 `scene_render`。声道床的输入扬声器顺序见 `frame.copy().elements[0].speakers`。
 
@@ -1997,6 +2014,8 @@ if library.can_clone_head_poses():
 `next_frame` 从上一帧末尾继续，epoch 为 2。原实例仍保持原来的轨迹。仅设置 `cloneable=True` 时，双耳渲染器保留固定头位的滤波历史。调用 `add_head_pose()` 后，克隆会返回 `unsupported`，直到 `reset(epoch)` 清空姿态与历史。
 
 ### 声道床适配
+
+`library.capability_report()["scene_custom_array"]` 为真时，`library.renderer(outputs, sample_rate=48000, adapt_bed=True)` 可以使用[自定义阵列](rendering.md#通用场景自定义阵列)。`outputs` 按实际 PCM 顺序排列 1–64 个 `Speaker`，至少一个为有显式位置和唯一正整数 ID 的自定义全频角色。
 
 通用场景的扬声器输出默认要求声道床的每个角色都能匹配目标。ABI 1.22 起可用 `adapt_bed=True` 把 7.1.4 声道床和点对象一起渲染到 5.1 或立体声。匹配的声道直通，其余全频声道按显式位置或角色的标称方向分配给目标扬声器。LFE 只送至专用低频输出，立体声中省略。点对象继续按自身轨迹渲染。
 
