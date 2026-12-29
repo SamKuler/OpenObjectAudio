@@ -224,8 +224,41 @@ void fixed_heights() {
     damaged.back() ^= 1;
     packet(create(config()), damaged, OOA_CORRUPT);
     CHECK(compare(packet(create(config(OOA_DTS_NATIVE_XLL_CORE_V1)), damaged), bed, 1, 0, origin, start));
-    const auto standalone = pbr::packet({}, pbr::payload(fixed));
-    packet(create(config()), standalone, OOA_UNSUPPORTED);
+    // One primary set puts the rear speakers before the side speakers,
+    // while the reference above encodes the side pair in its first set.
+    Bytes body;
+    append_sets(body, {{8, 0, 0x7a7}}, 24, true, {}, [](unsigned ch, unsigned i) {
+        constexpr unsigned source[]{0, 1, 2, 3, 6, 7, 4, 5};
+        return dts_fixture::sample(source[ch], i);
+    });
+    append_heights(body, 24, {20, 4});
+    const auto standalone = pbr::packet({}, xll_frame(body, 1, true));
+    CHECK(compare(packet(create(config()), standalone), full, 1, 0, origin, start, standalone.size()));
+    const auto parts = pbr::split(std::array{standalone, standalone}, 8, 4);
+    auto automatic = create(config());
+    const auto mute = packet(automatic, parts.front());
+    CHECK(!view<ooa_frame_info>(mute, api.frame_info).base_decoded);
+    CHECK(view<ooa_dts_info>(mute, api.dts_frame_info).hd_au_flags & OOA_DTS_HD_XLL_MUTED);
+    CHECK(compare(packet(automatic, parts.back()), full, 1, 1, origin + parts.front().size(), start + 512,
+                  parts.back().size()));
+    packet(automatic, pbr::packet({}, pbr::payload(standalone), {.id=1}), OOA_UNSUPPORTED);
+    auto strict = create(config(OOA_DTS_NATIVE_FIXED_HEIGHTS_V1));
+    packet(clone(strict), parts.front(), OOA_UNSUPPORTED);
+    CHECK(api.dts_preroll(strict.get(), parts.front().data(), static_cast<uint32_t>(parts.front().size())) == OOA_OK);
+    auto saved = clone(strict);
+    auto broken = parts.back();
+    broken.back() ^= 1;
+    packet(strict, broken, OOA_CORRUPT);
+    CHECK(api.dts_diagnostic(strict.get(), &diagnostic) == OOA_OK);
+    CHECK(diagnostic.stage == OOA_STAGE_RECONSTRUCTION && diagnostic.source_byte_offset == origin);
+    CHECK(compare(packet(saved, parts.back()), full, 2, 0, origin, start, parts.back().size()));
+    packet(saved, fixed, OOA_UNSUPPORTED);
+    // A physically adjacent Core belongs to a different programme.
+    // It cannot restore a residual missing from this independent asset.
+    auto unrelated = base;
+    const auto residual = pbr::packet({}, xll(8, 24, Heights::residual_bed));
+    unrelated.insert(unrelated.end(), residual.begin(), residual.end());
+    packet(create(config()), unrelated, OOA_UNSUPPORTED);
     CHECK(compare(packet(create(config(OOA_DTS_NATIVE_XLL_V1)), standalone), bed, 1, 0, origin, start,
                   standalone.size()));
 

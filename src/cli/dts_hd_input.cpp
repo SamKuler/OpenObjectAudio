@@ -22,10 +22,12 @@
 namespace cli {
 namespace {
 #ifdef OOA_CLI_DTS
-DtsHdKind xll_kind(const ooa::DtsXllFrame &frame) {
+DtsHdKind xll_kind(const ooa::DtsHdAsset &asset) {
+    const auto &frame = asset.xll;
     if (ooa::dts::hd_object_prefix(frame)) return DtsHdKind::objects;
     if (ooa::dts::height_prefix(frame)) return DtsHdKind::fixed_heights;
-    return DtsHdKind::ma;
+    return asset.component_mask == static_cast<unsigned>(ooa::DtsHdComponentKind::xll)
+               ? DtsHdKind::xll : DtsHdKind::ma;
 }
 
 unsigned construction_for(const ooa::DtsHdAsset &asset);
@@ -44,8 +46,11 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
             : ooa::dts::xll_speaker_groups(ooa::dts::immediate_xll_mask(asset));
     };
     if (!unit.has_core() && asset.component_mask == static_cast<unsigned>(xll)) {
+        const bool pending = asset.xll_delay_frames || !asset.xll.navi_bytes;
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
-                .channels = asset.channels, .kind = DtsHdKind::xll, .channel_mask = dts_groups()};
+                .channels = asset.channels, .kind = pending ? DtsHdKind::pending_xll : xll_kind(asset),
+                .buffered_xll = pending || asset.xll_buffer_bytes != 0, .channel_mask = dts_groups(),
+                .construction = 17};
     }
     if (!unit.has_core() && asset.component_mask == static_cast<unsigned>(lbr))
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
@@ -58,7 +63,7 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
         const bool pending = has(xll) && (asset.xll_delay_frames || !asset.xll.navi_bytes);
         const auto kind = construction == 20 ? DtsHdKind::hra :
                           construction != 21 ? DtsHdKind::pending_core :
-                          pending ? DtsHdKind::pending_xll : xll_kind(asset.xll);
+                          pending ? DtsHdKind::pending_xll : xll_kind(asset);
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
                 .channels = asset.channels, .kind = kind,
                 .buffered_xll = pending || asset.xll_buffer_bytes != 0,
@@ -95,7 +100,7 @@ DtsHdUnit classify(const ooa::DtsAccessUnitResult &unit) {
                                   base.extension_id == 0 ? 15u : 16u;
         const bool pending = asset.xll_delay_frames || !asset.xll.navi_bytes;
         return {.bytes = unit.consumed_bytes, .rate = asset.sample_rate, .frames = frames(asset.sample_rate),
-                .channels = asset.channels, .kind = pending ? DtsHdKind::pending_xll : xll_kind(asset.xll),
+                .channels = asset.channels, .kind = pending ? DtsHdKind::pending_xll : xll_kind(asset),
                 .buffered_xll = pending || asset.xll_buffer_bytes != 0, .channel_mask = dts_groups(),
                 .core_rate = base.sample_rate, .core_frames = base.samples, .construction = construction,
                 .incompatible_core = pending && ooa::dts::xll_requires_preroll(unit)};
@@ -262,7 +267,6 @@ void check_iso_description(const ooa::container::AudioTrack &track, const DtsHdU
     if (unit.directory_entry) entry = *unit.directory_entry;
     else if (unit.core_clock && unit.kind != DtsHdKind::hra)
         entry.construction = unit.kind == DtsHdKind::x96 ? 4u : unit.kind == DtsHdKind::es ? 2u : 1u;
-    else if (unit.kind == DtsHdKind::xll) entry.construction = 17;
     else if (unit.kind == DtsHdKind::express) entry.construction = 18;
 
     const auto [rate, construction, groups, multiple] = entry;
@@ -413,6 +417,11 @@ void DtsHdUnit::resolve_core(const std::filesystem::path &path, std::optional<un
 bool DtsHdUnit::needs_xll_preroll(DtsHdKind selected, const DtsXllStart *start) const {
     if (selected == DtsHdKind::mix) return mix_preroll;
     if (kind != DtsHdKind::pending_xll) return false;
+    // An independent asset can deliver muted speaker intervals, but
+    // only a complete reference can establish its spatial output.
+    if (construction == 17)
+        return selected == DtsHdKind::objects || selected == DtsHdKind::fixed_heights ||
+               (selected == DtsHdKind::native_auto && (!start || start->kind == DtsHdKind::fixed_heights));
     // A change of element set or layout must occur at a delivery boundary.
     const bool grouped = start ? start->inside_core : construction == 21;
     if (selected == DtsHdKind::objects) return grouped;
@@ -515,13 +524,12 @@ DtsXllStart first_xll_presentation(const std::filesystem::path &path, std::optio
                 if (const auto error = selection.apply(unit, bytes); !error.empty())
                     throw ooa::dts::FileError({}, error, ooa::dts::framing_kind(error));
                 const auto &component = unit.asset().components[0];
-                if (!(unit.asset().component_mask & static_cast<unsigned>(ooa::DtsHdComponentKind::xll)) ||
-                    (!unit.has_core() && component.kind != ooa::DtsHdComponentKind::core))
-                    throw ooa::dts::FileError({}, "expected a Core-backed XLL presentation",
+                if (!(unit.asset().component_mask & static_cast<unsigned>(ooa::DtsHdComponentKind::xll)))
+                    throw ooa::dts::FileError({}, "expected an XLL presentation",
                                               ooa::dts::FileError::Kind::unsupported);
                 acquire(unit);
                 if (!waiting) {
-                    start.kind = xll_kind(unit.asset().xll);
+                    start.kind = xll_kind(unit.asset());
                     start.inside_core = component.kind == ooa::DtsHdComponentKind::core && !component.sync_present;
                 }
             }

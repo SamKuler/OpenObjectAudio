@@ -26,6 +26,7 @@ public:
     };
     Selection select(DtsHdAsset& asset, std::span<const std::uint8_t> exss);
     bool synced() const noexcept { return synced_; }
+    bool reassembled() const noexcept { return consumed_ != 0; }
     // Bytes from the last delivered frame can still occupy the front.
     bool prefetched() const noexcept { return !delay_ && queue_.size() > consumed_; }
     bool changes_asset(unsigned id) const noexcept { return stream_ && asset_id_ != id; }

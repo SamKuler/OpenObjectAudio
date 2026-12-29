@@ -27,8 +27,9 @@ public:
 
 private:
     using PositionGains = std::array<std::optional<std::array<double, 8>>, HdObjects::max_points>;
-    bool separate_channel(DtsPcmResult&, unsigned dest, std::optional<unsigned> top, const HdExtension&) const;
-    unsigned reference_channels{}, stream_id{};
+    bool separate_channel(DtsPcmResult&, unsigned dest, unsigned column, std::optional<unsigned> top,
+                          const HdExtension&) const;
+    unsigned reference_channels{}, stream_id{}, asset_id{};
     bool started{}, independent_modes{};
     PositionGains previous_position{};
 };

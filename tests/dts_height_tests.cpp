@@ -35,6 +35,7 @@ Data extension() {
 DtsHdAsset asset() {
     DtsHdAsset a;
     a.xll.channel_sets = 2;
+    a.xll.direct_speaker_mask = 0x7a7;
     a.xll.segments = 2;
     a.xll.samples_per_segment = 256;
     a.xll.segment_size_bits = 9;

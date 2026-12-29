@@ -241,6 +241,20 @@ inline Bytes xll_frame(const Bytes& body, unsigned set_count, bool scalable = fa
     return common.data;
 }
 
+inline void append_heights(Bytes& body, unsigned bits, HeightCoding coding) {
+    while ((14 + body.size()) % 4) body.push_back(0);
+    // Fixed DTS:X standard binding. The 19-byte envelope has its own CRC.
+    Bits envelope;
+    envelope.data = {0x02, 0x00, 0x08, 0x50, 0x28, 0x4b, 0xfa, 0x71, 0x0d, 0x62,
+                     0x02, 0xfa, 0x02, 0xdc, 0x13, 0x71, 0x0d, 0xc8, 0x37};
+    envelope.crc();
+    body.insert(body.end(), envelope.data.begin(), envelope.data.end());
+    body.push_back(2);
+    append_sets(body, {{4, 8, 0}}, bits, coding.low_bits != 0, coding);
+    body.insert(body.end(), {0, 0});
+    while ((14 + body.size()) % 4) body.push_back(0);
+}
+
 inline Bytes xll(unsigned channels, unsigned bits, Heights heights, HeightCoding coding = {}) {
     Bytes body;
     const bool scalable = heights != Heights::none && coding.low_bits != 0;
@@ -250,17 +264,7 @@ inline Bytes xll(unsigned channels, unsigned bits, Heights heights, HeightCoding
         // Two bed sets: C L R LFE Lss Rss, then Lsr Rsr.
         append_sets(body, {{6, 0, 0x627, heights == Heights::residual_bed}, {2, 6, 0x180}},
                     bits, scalable);
-        while ((14 + body.size()) % 4) body.push_back(0);
-        // Fixed DTS:X standard binding. The 19-byte envelope has its own CRC.
-        Bits envelope;
-        envelope.data = {0x02, 0x00, 0x08, 0x50, 0x28, 0x4b, 0xfa, 0x71, 0x0d, 0x62,
-                         0x02, 0xfa, 0x02, 0xdc, 0x13, 0x71, 0x0d, 0xc8, 0x37};
-        envelope.crc();
-        body.insert(body.end(), envelope.data.begin(), envelope.data.end());
-        body.push_back(2);
-        append_sets(body, {{4, 8, 0}}, bits, scalable, coding);
-        body.insert(body.end(), {0, 0});
-        while ((14 + body.size()) % 4) body.push_back(0);
+        append_heights(body, bits, coding);
     }
     return xll_frame(body, heights == Heights::none ? 1 : 2, scalable);
 }

@@ -208,8 +208,10 @@ HdObjects decode_hd_objects(const DtsXllFrame& frame, xll::Bytes exss) noexcept 
     HdObjects result;
     auto data = metadata(exss.subspan(frame.aligned_tail_offset, frame.aligned_tail_bytes), result);
     try {
-        if (frame.channel_sets != (result.has_heights() ? 2u : 1u))
-            throw "unsupported_dts_hd_reference_sets"sv;
+        // Table 8-7 replacement sets and arbitrary set boundaries can
+        // carry the same reference. Only active speaker bits name columns.
+        if (frame.direct_speaker_mask != (result.has_heights() ? 0x7a7u : 0x03fu))
+            throw "unsupported_dts_hd_reference_speakers"sv;
         data = layer(data, result.has_heights() ? 3 : 1, result.count, result.objects);
         if (result.has_heights()) data = layer(data, 2, 4, result.heights);
         padding(data);

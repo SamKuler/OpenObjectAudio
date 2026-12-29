@@ -5,7 +5,6 @@
 #include "core_group.hpp"
 #include "core_synthesis.hpp"
 #include "xll_bed.hpp"
-#include "hd_unfold.hpp"
 
 namespace ooa::dts {
 
@@ -18,7 +17,7 @@ public:
     explicit CoreDecoder(Output output = Output::core, core::JointCoding coding = core::JointCoding::automatic,
                          std::optional<unsigned> programme = {}, std::optional<DtsPresentation> presentation = {})
         : output_(output), presentation_(presentation), selection_{programme}, subbands_(coding),
-          bed_({}, output == Output::xll_loro ? XllBedDecoder::Output::loro : XllBedDecoder::Output::bed) {}
+          bed_({}, xll_output(output)) {}
     const ExssSelection& selection() const noexcept { return selection_; }
     unsigned pending_core_aus(bool include_preroll = true) const noexcept {
         return span_.count() + group_.pending(include_preroll);
@@ -38,7 +37,7 @@ public:
     [[nodiscard]] DtsPcmResult decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> au, bool preroll,
                                             CoreGroup* group = nullptr);
     bool fixed_heights() const noexcept {
-        return (output_ == Output::auto_heights || output_ == Output::fixed_heights) && unfold_.has_reference();
+        return (output_ == Output::auto_heights || output_ == Output::fixed_heights) && bed_.has_reference();
     }
     bool waiting_for_xll() const noexcept { return bed_.waiting(); }
     const HdLayout& xll_layout() const noexcept { return bed_.layout(); }
@@ -46,6 +45,16 @@ public:
     void reset() noexcept;
 
 private:
+    static constexpr XllBedDecoder::Output xll_output(Output output) noexcept {
+        using Bed = XllBedDecoder::Output;
+        switch (output) {
+        case Output::xll_loro: return Bed::loro;
+        case Output::objects: return Bed::objects;
+        case Output::fixed_heights: return Bed::fixed_heights;
+        case Output::auto_heights: return Bed::auto_heights;
+        default: return Bed::bed;
+        }
+    }
     bool xll_channels() const noexcept { return output_ == Output::xll || output_ == Output::xll_loro; }
     bool uses_xll() const noexcept {
         return xll_channels() || output_ == Output::objects ||
@@ -69,7 +78,6 @@ private:
     CoreLfe lfe_;
     HdLayout extension_layout_;
     XllBedDecoder bed_;
-    HdUnfold unfold_;
     unsigned rate_{}, arrangement_{}, lff_{};
     unsigned hra_components_{}, hra_blocks_{};
     CoreExtension extension_{};

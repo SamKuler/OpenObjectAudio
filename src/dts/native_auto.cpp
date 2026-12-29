@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "native_auto.hpp"
-#include "height.hpp"
 
 namespace ooa::dts {
 using namespace std::string_view_literals;
@@ -81,9 +80,13 @@ DtsPcmResult NativeAutoDecoder::decode(std::span<const std::uint8_t> packet, boo
             const auto output = objects ? Output::objects : mode == automatic ? Output::auto_heights : Output::xll;
             decoder_.emplace(std::in_place_type<CoreDecoder>, output, core::JointCoding::automatic,
                              std::nullopt, presentation_);
+        } else if (kind == channel::Source::xll) {
+            using Output = XllBedDecoder::Output;
+            const auto output = objects ? Output::objects : mode == automatic ? Output::auto_heights : Output::bed;
+            decoder_.emplace(std::in_place_type<XllBedDecoder>, std::nullopt, output);
         } else {
             if (objects)
-                return {.error = "DTS-HD objects require an XLL bed with Core",
+                return {.error = "DTS-HD objects require an XLL bed",
                         .failure = DtsDecodeFailure::unsupported_heights};
             // Compatibility readers use the preceding full-band channel
             // for XXCH source 1. Native auto keeps ambiguous joins explicit.
@@ -96,15 +99,9 @@ DtsPcmResult NativeAutoDecoder::decode(std::span<const std::uint8_t> packet, boo
         using T = std::decay_t<decltype(decoder)>;
         if constexpr (std::is_same_v<T, CoreDecoder>)
             return decoder.decode_selected(unit, packet, preroll);
-        else if constexpr (std::is_same_v<T, XllBedDecoder>) {
-            auto pcm = decoder.decode_asset(unit, packet, preroll, presentation_);
-            // Only the frame due after buffering can identify the extension.
-            if (pcm && !decoder.waiting() && presentation_ != DtsPresentation::compatibility_bed &&
-                height_prefix(unit.asset().xll))
-                return DtsPcmResult{.error = "DTS:X fixed heights require a Core reference",
-                                    .failure = DtsDecodeFailure::unsupported_heights};
-            return pcm;
-        } else return decoder.decode_asset(unit, packet, preroll);
+        else if constexpr (std::is_same_v<T, XllBedDecoder>)
+            return decoder.decode_asset(unit, packet, preroll, presentation_);
+        else return decoder.decode_asset(unit, packet, preroll);
     }, *decoder_);
     if (result && presentation_) {
         // Embedded XXCH without ExSS is an ES carrier in the legacy API.
@@ -126,7 +123,7 @@ const char* NativeAutoDecoder::backend_profile() const noexcept {
     case x96: return "native_96_24";
     case hra: return "native_hra";
     case ma: return this->core()->fixed_heights() ? "native_fixed_heights" : "native_xll_core";
-    case xll: return "native_xll_bed";
+    case xll: return standalone()->has_reference() ? "native_fixed_heights" : "native_xll_bed";
     case express: return "native_express";
     default: return nullptr;
     }

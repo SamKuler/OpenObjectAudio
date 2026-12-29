@@ -2,7 +2,7 @@
 //! Compile this offline generator against harlettizer's hz-dca at
 //! 831515549097b155e852a07a6b0d5645781f0484. See tests/dts_reference.py.
 use hz_dca::core_decode::CoreDecoder;
-use hz_dca::exss::ExssHeader;
+use hz_dca::exss::{Coding, ExssHeader, Presentation};
 use hz_dca::lossless::{self, Layout};
 use hz_dca::master::{Config, Encoder};
 use hz_dca::{encoder, split, xll};
@@ -68,7 +68,7 @@ fn save(path: PathBuf, pcm: &[i32]) {
     fs::write(path, bytes).unwrap();
 }
 
-fn encode(dir: &Path, name: &str, config: Config, pcm: &[i32]) {
+fn encode(dir: &Path, name: &str, config: Config, pcm: &[i32]) -> Vec<u8> {
     let count = 512 * config.lossless.layout.channels();
     let mut encoder = Encoder::new(config).unwrap();
     let mut stream = Vec::new();
@@ -76,7 +76,45 @@ fn encode(dir: &Path, name: &str, config: Config, pcm: &[i32]) {
         encoder.encode(au, &mut stream).unwrap();
     }
     encoder.finish(&mut stream).unwrap();
-    fs::write(dir.join(format!("{name}.dts")), stream).unwrap();
+    fs::write(dir.join(format!("{name}.dts")), &stream).unwrap();
+    stream
+}
+
+// Two independent XLLs, each with its own Type 2 height extension.
+// Programme order is reversed. Alternate wire order on every AU.
+fn spatial_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
+    for (i, (a, b)) in split::frames(first).zip(split::frames(second)).enumerate() {
+        let inputs = [a.unwrap().exss.unwrap(), b.unwrap().exss.unwrap()];
+        let mut header = ExssHeader::read(inputs[0]).unwrap();
+        let fields = header.statics.as_mut().unwrap();
+        fields.asset_count = 2;
+        fields.presentations = [2, 1]
+            .map(|mask| Presentation {
+                active_substreams: 1,
+                active_assets: vec![mask],
+            })
+            .to_vec();
+        header.backward_core = vec![None; 2];
+        header.assets.clear();
+        header.asset_sizes.clear();
+        let mut data = Vec::new();
+        for id in [i % 2, 1 - i % 2] {
+            let input = inputs[id];
+            let src = ExssHeader::read(input).unwrap();
+            let mut desc = src.assets[0].clone();
+            desc.index = id as u8;
+            desc.coding = Coding::Lossless(desc.coding.xll().unwrap().clone());
+            header.assets.push(desc);
+            header.asset_sizes.push(src.asset_sizes[0]);
+            data.extend_from_slice(&input[src.header_size as usize..]);
+        }
+        header.fit().unwrap();
+        header.size = header.header_size + data.len() as u32;
+        result.extend(header.write().unwrap());
+        result.extend(data);
+    }
+    result
 }
 
 // For each possible cut of the unbuffered 7.1.4 stream, measure what
@@ -183,11 +221,22 @@ fn main() {
 
     let pcm = master(8, 12, 24, heights);
     save(dir.join("x_heights.s32le"), &pcm);
+    let full = master(8, 12, 24, |au, i, ch| signal(12 + au, i, ch));
+    save(dir.join("x_full.s32le"), &full);
+    let mut independent = Config::reference(Layout::SevenPointOneFour, 24);
+    independent.lossless.residual = false;
+    let direct = encode(&dir, "x_full", independent, &full);
     for exponent in 1..=8 {
         let mut config = Config::reference(Layout::SevenPointOneFour, 24);
         config.lossless.segments_log2 = exponent;
         config.lossless.scalable_lsbs = exponent % 2 == 1;
         config.lossless.residual = false;
-        encode(&dir, &format!("x_segments_{}", 1 << exponent), config, &pcm);
+        let segments = 1 << exponent;
+        let source = encode(&dir, &format!("x_segments_{segments}"), config, &pcm);
+        fs::write(
+            dir.join(format!("x_pair_{segments}.dts")),
+            spatial_pair(&direct, &source),
+        )
+        .unwrap();
     }
 }

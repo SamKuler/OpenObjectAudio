@@ -416,6 +416,13 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
     if (const auto error = select(unit, exss); !error.empty())
         return {.error = error, .failure = Failure::unsupported};
     if (waiting()) {
+        // There is no Core fallback for a spatial XLL-only programme.
+        // Never manufacture object identities or fade a new reference
+        // into an existing position history.
+        if (has_reference() || ((output_ == Output::objects || output_ == Output::fixed_heights) &&
+                                (!preroll || switched())))
+            return {.error = "DTS:X requires its matching XLL stream or preroll",
+                    .failure = Failure::unsupported_heights};
         if (preroll) return {};
         if (!unit.has_core()) {
             auto interval = xll_interval(layout_, output_ == Output::matrix);
@@ -451,6 +458,8 @@ DtsPcmResult XllBedDecoder::decode_asset(DtsAccessUnitResult& unit, xll::Bytes b
 std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& exss) {
     if (!unit.has_hd()) return "expected an XLL extension substream";
     auto& asset = unit.asset();
+    if (layout_.clock && with_core_ != unit.has_core()) return "unsupported_dts_channel_codec_change";
+    with_core_ = unit.has_core();
     if (buffer_.changes_asset(asset.index)) {
         // Close each audible segment as at EOF. Preroll alone has no
         // delivered interval to account for.
@@ -481,7 +490,21 @@ std::string_view XllBedDecoder::select(DtsAccessUnitResult& unit, xll::Bytes& ex
 DtsPcmResult XllBedDecoder::decode_selected(const DtsAccessUnitResult& unit, xll::Bytes exss,
                                             std::span<const CorePlane> core,
                                             std::optional<DtsPresentation> presentation) {
-    auto result = decode_bed(unit, exss, layout_, core, output_);
+    DtsPcmResult result;
+    if (output_ == Output::objects || output_ == Output::auto_heights || output_ == Output::fixed_heights) {
+        HdExtension extension;
+        const auto mode = output_ == Output::objects ? presentation.value_or(DtsPresentation::hd_expanded_sources)
+                                                     : DtsPresentation::automatic;
+        if (auto error = unfold_.prepare(unit, exss, layout_, mode, extension)) {
+            // A reassembled frame has no byte offset in the delivery packet.
+            if (buffer_.reassembled()) error->error_offset = 0;
+            return *error;
+        }
+        if (output_ == Output::fixed_heights && !extension.fixed.present)
+            return {.error = "expected a fixed four-channel DTS height extension",
+                    .failure = Failure::unsupported_heights, .error_offset = unit.exss_offset};
+        result = unfold_.apply(decode_bed(unit, exss, layout_, core, output_), unit, extension);
+    } else result = decode_bed(unit, exss, layout_, core, output_);
     // The original host profiles describe the carrier signature, including
     // when callers request only the encoded bed. A decoded extension is
     // reported separately via standard_heights and the bound object planes.

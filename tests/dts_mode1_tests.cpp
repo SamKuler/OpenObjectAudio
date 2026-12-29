@@ -198,6 +198,7 @@ void boundaries() {
 // known 7.1 master. Work in coded order, independently of the decoder's map.
 void recover_master(unsigned count) {
     DtsDecoder reader(DtsPresentation::hd_mode1_v1);
+    DtsDecoder independent(DtsPresentation::hd_mode1_v1);
     for (unsigned frame : {0, 1}) {
         const auto signal = [&](unsigned c, unsigned t) {
             return mode1::sample(c, t, frame) * (count == 2 ? 16 : 1);
@@ -229,6 +230,32 @@ void recover_master(unsigned count) {
         const auto packet = mode1::packet(layer, false, mix);
         const auto out = reader.decode(packet);
         CHECK(out && out.channels == 12 && out.objects.size() == count);
+
+        // Construction 17, no Core or ExSS speaker mask. LR precede
+        // two interchangeable centre signals. The unused version would
+        // need a Core reference and has an unrelated waveform. Reorder
+        // the two surround sets relative to the ordinary MA packet.
+        Bytes body;
+        append_sets(body, {{.channels=2, .first_channel=1, .mask=6, .primary=true},
+                           {.channels=1, .first_channel=0, .mask=1, .residual=frame!=0,
+                            .replacement=1, .active=frame==0},
+                           {.channels=1, .first_channel=8, .mask=1, .residual=frame==0,
+                            .primary=true, .replacement=1, .active=frame!=0},
+                           {.channels=1, .first_channel=3, .mask=0x20, .primary=true},
+                           {2, 6, 0x180}, {2, 4, 0x600}},
+                    24, false, {}, [&](unsigned ch, unsigned i) {
+                        return ch == 8 * frame ? mix(0, i) : ch == 0 || ch == 8 ? -sample(0, i) : mix(ch, i);
+                    });
+        while ((14 + body.size()) % 4) body.push_back(0);
+        mode1::append(body, layer);
+        const auto data = wrap_xll(xll_frame(body, 6), 8, 24, false, true, 512, true, std::nullopt);
+        const auto repacked = independent.decode(data);
+        CHECK(repacked && !repacked.hd_core_residual && !repacked.compatibility_fallback);
+        CHECK(repacked.pcm == out.pcm && repacked.speakers == out.speakers && repacked.objects.size() == count);
+        for (unsigned j = 0; j < count; ++j)
+            CHECK(repacked.objects[j].index == j && repacked.objects[j].pcm == out.objects[j].pcm &&
+                  repacked.objects[j].azimuth_degrees == out.objects[j].azimuth_degrees &&
+                  repacked.objects[j].elevation_degrees == out.objects[j].elevation_degrees);
         constexpr unsigned coded[]{1, 2, 0, 3, 4, 5, 6, 7};
         for (unsigned i = 0; i < 512; ++i) {
             for (unsigned c = 0; c < 8; ++c)
@@ -256,6 +283,13 @@ void small_bed() {
     for (unsigned t = 0; t < 512; ++t)
         for (unsigned ch = 0; ch < 6; ++ch)
             CHECK(out.pcm[t * 6 + ch] * 0x1p23 == sample(order[ch], t));
+    Bytes split;
+    append_sets(split, {{3, 0, 7}, {1, 5, 0x20}, {2, 3, 0x18}}, 24, false, {}, mix);
+    while ((14 + split.size()) % 4) split.push_back(0);
+    mode1::append(split, mode1::tail(1, 0, 58, mode1::Mapping::five_one));
+    const auto repacked = DtsDecoder{DtsPresentation::hd_objects_v1}.decode(wrap_xll(xll_frame(split, 3), 6, 24));
+    CHECK(repacked && repacked.speakers == out.speakers && repacked.pcm == out.pcm);
+    CHECK(repacked.objects.size() == 1 && repacked.objects[0].pcm == out.objects[0].pcm);
     CHECK(!reader.decode(mode1::packet(mode1::tail(1, 0))));
     reader.reset();
     CHECK(reader.decode(mode1::packet(mode1::tail(1, 0))));

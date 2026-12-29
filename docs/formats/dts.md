@@ -39,7 +39,7 @@ build/ooa pack dts-hd input.dts output.iec
 
 读取器按首个完整 AU（包括预卷）选择 Core、ES、96/24、HRA、带兼容 Core 的 XLL、独立 XLL 或 Express。选择依据是扩展组件和节目的资产绑定。独立 XLL 在等待有效数据时保持自身的静音与淡入规则。只有目录声明的兼容 Core 才能参与残差重建。后续 AU 改变编码类型时需重置读取器。文件 CLI 通过 `dts_profile` 报告当前帧的编码类型。
 
-两种自动模式逐帧检查带 Core 的 XLL。满足[固定绑定](#固定-714-的数值规则)时，读取器从兼容床扣除折叠分量并交付四路高度。独立 XLL 带同一高度标记时缺少 Core 参考，自动模式报告不支持，读取主床可选 `dts-xll`。HD 点对象扩展在自动模式下只交付兼容床。分离点对象、解码矩阵输入或混合多个资产时需显式选择对应呈现。缺少所需的表或采样率超出范围时报告不支持。对照见[宿主测试](../../tests/dts_native_auto_tests.cpp)和[文件与流测试](../../tests/dts_auto_cli.py)。
+两种自动模式逐帧检查带 Core 的 XLL 和[独立 XLL](#独立-xll-空间呈现)。满足[固定绑定](#固定-714-的数值规则)时，读取器从兼容床扣除折叠分量并交付四路高度。HD 点对象扩展在自动模式下只交付兼容床。分离点对象、解码矩阵输入或混合多个资产时需显式选择对应呈现。缺少所需的表或采样率超出范围时报告不支持。对照见[宿主测试](../../tests/dts_native_auto_tests.cpp)和[文件与流测试](../../tests/dts_auto_cli.py)。
 
 ## dtshd 文件
 
@@ -864,10 +864,26 @@ ooa tracks music.mkv
 ooa render music.mkv --stream 1 --dts-native-xll --target 7.1 --output bed.wav
 ```
 
-- **载体**支持 ExSS 0 的一个呈现、一个资产，按 AU 时钟从[跨包缓冲](#xll-跨包缓冲)取出完整 XLL v1 帧。码流工具 `ooa streams decode dts-xll` 也可从随附 Core 的访问单元中提取独立编码的主声道。支持单频带与双频带。遇到依赖 Core 的残差或四频带时返回错误，清理本次输出。带 Core 残差时选用 `dts-xll-core` 或 `dts-bed`。
+- **载体**按节目选择一个独立 XLL 资产，按 AU 时钟从[跨包缓冲](#xll-跨包缓冲)取出完整 XLL v1 帧。码流工具 `ooa streams decode dts-xll` 也可从随附 Core 的访问单元中提取独立编码的主声道。支持单频带与双频带。遇到依赖 Core 的残差或四频带时返回错误，清理本次输出。带 Core 残差时选用 `dts-xll-core` 或 `dts-bed`。
 - **声道**一至四个主集合排在前面，随后可有一至两个补充集合，合计至多八路。各集合使用一对一显式掩码、相同的采样率和频带数。[逐声道掩码](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=82)按各组独立解释，再与 [ExSS 成组映射](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=108)核对。单组 7.1 的 `0x7a7` 先编码后环绕再编码侧环绕。双组 `0x627` 和 `0x180` 先编码侧环绕再编码后环绕。两者导出的后四路都按 Lss、Rss、Lsr、Rsr 排列。
 - **精度**存储位宽为 16 至 24 位，包括[20 位直接存储](dts-independent.md#xll-存储位宽和跨包对照)。按各组有效位数归一化。[拆分码流](#xll-采样精度)覆盖 16、18、20、24 位有效精度、预测、声道重排及可变低位宽度。
 - **范围**[主床测试](../../tests/dts_xll_bed_tests.cpp)核对 48 kHz 的单声道、双声道、5.1 和两种 7.1 编码。双组还覆盖前六路 20 位、后两路 16 位的混合精度，各组按独立信号公式校验。使用 D4 载荷时只交付主床，额外的高度和对象由对象呈现接口处理。[独立 XLL 宿主](../../tests/dts_standalone_xll_host_tests.c)与[容器测试](../../tests/dts_standalone_xll_cli.py)核对初始静音、换流及恢复、帧时钟、错误归属和随机读取。
+
+### 独立 XLL 空间呈现
+
+[构造 17](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=282)的 XLL 可独立提供空间扩展的参考床。固定高度选择 `--dts-native-fixed-heights`，点对象选择 `--dts-native-objects`。使用与带 Core 输入相同的 C、Python 呈现和[逆折叠规则](#参考床与波形)。`--dts-native-xll` 保留折叠后的主床。多节目输入按逻辑资产 ID 选择其中一个资产，混音接口仍使用各资产的兼容床。
+
+```sh
+ooa tracks scene.mkv
+ooa render scene.mkv --presentation 0 --dts-native-objects --target 7.1.4 -o scene.wav
+ooa render delayed.mp4 --dts-native-fixed-heights --dts-start-at-xll --target 7.1.4 -o heights.wav
+```
+
+- **参考床。** 48 kHz、24 位 ExSS 声明、每 AU 512 个样本。按[表 8-4 与表 8-7](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=124)选出活动版本，合并直连扬声器掩码。ExSS 声道组可省略，声明时须与 XLL 一致。独立资产的所有活动声道都要独立编码。相邻节目的 Core 仅供其所属节目使用。带 Core 与独立 XLL 之间切换时需重置读取器。
+- **起始等待。** 显式空间呈现从首个完整、到期的 XLL 帧开始。等待期间调用 `dts_preroll`，文件工具按 `tracks` 提示使用 `--dts-start-at-xll`。自动呈现在等待期按 ExSS 声道组输出带静音标志的主床，首个完整帧可展开为 7.1.4。已建立空间绑定后更换 XLL 流 ID 需重置。相同流 ID 内[换号](#独立-xll-跨段换号)时，位置增益从新资产的目标开始。只改变资产存放顺序时原有位置历史延续。
+- **损坏的扩展。** `tracks` 将空间解码错误保存在 `dts_spatial_diagnostic`，另行试解同一资产的兼容床。试解成功时推荐 `--dts-native-xll`。显式空间呈现保留错误，应用可自行决定是否播放主床。
+
+[外部编码对照](dts-independent.md#独立-xll-的双节目高度)覆盖固定高度双节目。[自写向量](../../tests/dts_mode1_tests.cpp)用六组编码 7.1 床，轮换两版中置并交换侧、后环绕顺序，以折叠前母带核对 D0、D1、D3 的显式行。[文件对照](../../tests/dts_auto_cli.py)覆盖分片 MP4 的跨包固定高度、5.1 单点及 D4 五点、Matroska 中未选资产的扩展损坏和 D1 位置历史。私有扩展的这些组合属于 OOA 兼容约定，发行流及厂商解码器输出待核对。
 
 ### XLL 主声道 Lo/Ro 下混
 
@@ -1016,7 +1032,7 @@ build/ooa pack dts-hd movie.mkv track.iec --coded-stream 1
 
 [ETSI TS 102 114 V1.6.1](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf) 第 5、7、8 节分别描述 Core、扩展子流及 XLL。标准的声道组语法和预测公式用于还原整数采样。额外包头和四路绑定依据编码前后信号对照，范围限定到已验证的组合。
 
-1. 单个 48 kHz Core 与 ExSS 0，每 AU 512 样本，按交付时钟对应一个完整 XLL v1 帧，两个声道集，兼容床掩码 `0x084b`。时钟、延迟、流 ID 和后端返回的 7.1 扬声器身份必须匹配。
+1. 48 kHz、每 AU 512 样本，按交付时钟对应一个完整 XLL v1 帧。活动声道集联合掩码为 `0x7a7`，对应 ExSS 兼容床 `0x084b`。可使用 48 kHz Core 参考或[独立 XLL](#独立-xll-空间呈现)。时钟、延迟、流 ID 和 7.1 扬声器身份必须匹配。
 2. 通过主 XLL 的分段导航定位对齐后的扩展。只接受已验证的 22 字节包头及绑定，检查 CRC、四路独立声道组、独立 NAVI 和分段边界。支持 2–256 个等长分段，每段 2–256 个样本，分段数为 2 的幂。支持单频带的[高低位拆分与校验](#xll-采样精度)。额外频带待验证。
 3. [原生高度解码器](../../src/dts/height.cpp)还原定长或 Rice 残差，应用固定预测或自适应线性预测、成对去相关和声道重排。四路签名由逐声道激励验证。
 4. 高度信号采用 24 位存储，先按有效位数左对齐到 24 位，再依次将 TFL、TFR、TBL、TBR 的折叠分量从 FL、FR、Lsr、Rsr 减去。高度采样为 `h` 时，分量是 `(23170 × h + 16384) >> 15`，采用算术右移。最后除以 8388608 得到浮点 PCM。[分包的 XLL](#xll-跨包缓冲)按到期的完整帧执行同一校验。越界或未验证的绑定返回错误。
@@ -1106,8 +1122,8 @@ ABI 1.15 的 [扩展对象源](../HOST_API.md#dts-hd-扩展对象源)沿用 `OOA
 
 主 XLL 使用 24 位 ExSS 声明。按照 [TS 102 114 表 8-4 与表 8-8](https://www.etsi.org/deliver/etsi_ts/102100_102199/102114/01.06.01_60/ts_102114v010601p.pdf#page=124) 读取直连声道集，按层级和降混类型跨过系数表，合并各组显式扬声器掩码。解码器核对 ExSS 声道组、XLL 位置和基础 PCM 输出身份。相同的后端侧环绕标签可能来自 Ls/Rs 或 Lss/Rss。缺少可核对的显式位置或身份冲突时，读取器停止交付扩展场景。
 
-- [单层 D0](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#the-object-only-variant-on-a-51-bed) 的参考掩码为 `0x00f`，主 XLL 单组掩码为 `0x03f`。六列按 C、L、R、Ls、Rs、LFE 排列。组标志 1 后只有一条独立对象波形。按下述 Q15 规则扣除对象，保留六路声道，`standard_heights` 为零。
-- 双层扩展的参考掩码为 `0x84b`，主 XLL 两组联合掩码为 `0x7a7`。八列按 C、L、R、LFE、Lsr、Rsr、Lss、Rss 排列。类型 3 映射和四路高度恢复沿用 Mode 1 的规则。
+- [单层 D0](https://github.com/harletty/harletty-bridge/blob/649fde121078ac78c054ff304a318c6b16e40bc9/docs/private-metadata-probe.md#the-object-only-variant-on-a-51-bed) 的参考掩码为 `0x00f`，主 XLL 活动声道集联合掩码为 `0x03f`。六列按 C、L、R、Ls、Rs、LFE 排列。组标志 1 后只有一条独立对象波形。按下述 Q15 规则扣除对象，保留六路声道，`standard_heights` 为零。
+- 双层扩展的参考掩码为 `0x84b`，主 XLL 活动声道集联合掩码为 `0x7a7`。八列按 C、L、R、LFE、Lsr、Rsr、Lss、Rss 排列。类型 3 映射和四路高度恢复沿用 Mode 1 的规则。
 - `ooa streams inspect dts` 可单独检查扩展波形与保护字段。单层和位置模式输出 `hd_objects_v1`，已支持的双层 Mode 1 保留 `hd_mode1_v1`。前者按模式提供显式的 `fold_codes` 或推算的 `target_gains`。扩展校验失败时仅给出错误，能确认的载体类别以已通过 CRC 的元数据为准。兼容床输出和完整场景由宿主读取器另行验证。
 
 ### 位置折叠模型
@@ -1138,7 +1154,7 @@ ooa render input.dts --dts-hd-mode1 --target binaural --binaural-filters oar-dir
 
 ### 帧结构和信号
 
-- 主 XLL 和兼容床沿用[固定高度路径](#固定-714-的数值规则)的 48 kHz、512 样本、24 位、双声道集和时钟约束。原生解码器组合 Core 与 XLL 得到兼容床，再独立解码附加波形。`hd_ma` 和 `hd_ma_x_imax` 标签均可能出现。判定依据是 XLL 尾部的实际字段、校验和信号布局。
+- 主 XLL 和兼容床沿用[固定高度路径](#固定-714-的数值规则)的 48 kHz、512 样本、24 位和扬声器身份约束。原生解码器从带 Core 的 XLL 或独立 XLL 得到兼容床，再独立解码附加波形。`hd_ma` 和 `hd_ma_x_imax` 标签均可能出现。判定依据是 XLL 尾部的实际字段、校验和信号布局。
 - [扩展读取器](../../src/dts/hd_objects.cpp)按声明顺序解析类型 241 的 D0、D1、D3 单点记录及类型 3 的四路高度映射，验证元数据 CRC。每个对象为单位半径、单位增益。附加记录仅保留存在标志。角度按半度定点数表示，水平向右为正，位置在 AU 起点更新，帧内保持。
 - 两组附加波形的掩码依次为 3、2，私有同步字为 `0x34388c4f`。各组分别读取公共头、组头、NAVI 及分段，依照声明的帧长定位下一组。首组按点索引排列，第二组为 TFL、TFR、TBL、TBR。每组独立校验三个头部的 CRC、分段样本总数和零填充。单频带组使用 24 位存储、16 至 24 个有效位。各层独立声明[低位拆分与校验](#xll-采样精度)，在逆折叠前左对齐到有符号 24 位。
 - `ooa streams inspect dts` 遇到匹配前缀时在资产中输出 `hd_mode1_v1`，包含每组位深与段数、角度码、折叠码及附加记录标志。扩展校验失败时只给出 `error`。此工具可单独检查两组波形。兼容床身份、时钟、联合重构与渲染需用上述读取器验证。

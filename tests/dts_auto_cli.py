@@ -14,7 +14,7 @@ from dts_hd_file import wrap
 from dts_hd_mp4_cli import hd
 from dts_mp4_fixture import pcm_track
 from dts_standalone_xll_cli import standalone
-from fixtures.dts_embedded import aligned_units, split_core
+from fixtures.dts_embedded import aligned_units, asset, layers, multiplex, packet, split, split_core
 
 
 class NativeAuto(unittest.TestCase):
@@ -106,6 +106,106 @@ class NativeAuto(unittest.TestCase):
             _, *frames, _ = self.inspect(split, '--dts-start-at-xll')
             self.assertEqual([(f['au'], f['standard_heights'], len(f['signal_ids'])) for f in frames],
                              [(1, True, 12), (2, True, 12)])
+
+    def render(self, path, option, *extra, target='7.1.4'):
+        dst = self.root / 'spatial.wav'
+        self.invoke('render', path, option, '--target', target, '-o', dst, '--overwrite', *extra)
+        pcm = wav_payload(dst)
+        dst.unlink()
+        return pcm
+
+    def test_independent_spatial_assets(self):
+        if not args.file:
+            self.skipTest('requires file CLI')
+        schedule = self.root / 'cuts.tsv'
+        schedule.write_text('505 23\n23 61\n', encoding='ascii')
+        # Strip only the Core. Keep all XLL samples and spatial payloads.
+        # Deliver each reference across two packets, with a one-AU lead.
+        for name, channels, points in [('fixed', 8, 0), ('d0-51', 6, 1), ('d4-mixed', 8, 5)]:
+            with self.subTest(name=name):
+                reference = self.root / (name + '.dts')
+                frames = hd(reference).samples
+                independent = self.root / 'independent.dts'
+                independent.write_bytes(b''.join(
+                    packet([b''], kind=17, channels=channels, extra=part, delay=1, offset=offset,
+                           links=(None,), static=not i)
+                    for i, (_, part, offset) in enumerate(layers((frames[0], *frames), True))))
+                path = self.root / 'independent.mp4'
+                contents, offsets = movie(standalone(independent, channels), fragmented=True, fragment_size=1)
+                path.write_bytes(contents)
+                option = '--dts-native-objects' if points else '--dts-native-fixed-heights'
+                entry, = self.invoke('tracks', path)
+                self.assertEqual((entry['dts_profile_option'], entry['xll_preroll_aus'], entry['channels']),
+                                 (option, 1, channels if points else 12))
+                start = '--dts-start-at-xll'
+                _, *output, _ = self.invoke('inspect', path, option, start)
+                self.assertEqual([f['source_byte'] for f in output], offsets[0][1:])
+                for f in output:
+                    self.assertFalse(f['compatibility_fallback'])
+                    self.assertEqual(f['dts_active_ids'], list(range(points)))
+                    self.assertEqual(f['standard_heights'], channels == 8)
+                if not points:
+                    auto = self.decode(independent, '--preroll', '1')
+                    self.assertEqual(auto[0]['backend_profile'], 'native_fixed_heights')
+                    self.assertTrue(auto[1] == self.decode(reference, mode='dts-fixed-heights')[1])
+                else:
+                    self.assertTrue(self.decode(independent, '--preroll', '1')[1] ==
+                                    self.decode(reference, mode='dts-xll-core')[1])
+                if self.caps['features']['scene_render']:
+                    target = '5.1' if channels == 6 else '7.1.4'
+                    expected = self.render(reference, option, target=target)
+                    self.assertTrue(self.render(path, option, start, target=target) == expected)
+                    stride = 4 * (6 if channels == 6 else 12)
+                    self.assertEqual(len(expected), stride * 512 * len(frames))
+                    sliced = self.render(path, option, start, '--ranges', schedule, '--interval', '512',
+                                         target=target)
+                    self.assertTrue(sliced == expected[505*stride:528*stride] + expected[23*stride:84*stride])
+
+    def test_independent_object_history(self):
+        if not args.file or not self.caps['features']['scene_render']:
+            self.skipTest('requires file rendering')
+        option = '--dts-native-objects'
+        reference = self.root / 'd1-position.dts'
+        first, second = [split(au)[1] for au in hd(reference).samples]
+        source = self.root / 'object-programme.dts'
+        select = ('--presentation', '0')
+        expected = self.render(reference, option)
+        # Alternating wire order leaves logical ID 0 and both position
+        # ramps intact. A damaged sibling cannot affect playback.
+        damaged = second[:-1] + bytes([second[-1] ^ 1])
+
+        def encode(data):
+            return asset(b'', kind=17, channels=8, extra=data)
+
+        def unit(data, index):
+            return multiplex((encode(data), encode(damaged)), order=(index, 1 - index),
+                             masks=(1, 2), links=(None, None))
+
+        units = unit(first, 0), unit(second, 1)
+        mkv = self.root / 'independent.mkv'
+        mkv.write_bytes(matroska_tracks([mkv_entry(8, 48000)], [(1, 0, units, 0, 'ebml', 32)]))
+        entry, = self.invoke('tracks', mkv)
+        primary, alternate = entry['dts_presentations']
+        self.assertEqual(primary['dts_profile_option'], option)
+        self.assertEqual(alternate['dts_profile_option'], '--dts-native-xll')
+        self.assertTrue(alternate['dts_spatial_diagnostic'])
+        self.assertTrue(self.render(mkv, option, *select) == expected)
+        self.invoke('inspect', mkv, option, '--presentation', '1', status=1)
+        self.assertTrue(self.render(mkv, '--dts-native-xll', '--presentation', '1', target='7.1') ==
+                        self.render(reference, '--dts-native-xll-core', target='7.1'))
+
+        # Now change the selected logical asset with the same stream ID.
+        # Its first position must start from its own target, as on a cold read.
+        assets = encode(first), encode(second)
+
+        def select_id(i):
+            return multiplex(assets, order=(i, 1 - i), masks=(1 << i, 2 >> i), links=(None, None))
+
+        source.write_bytes(select_id(1))
+        fresh = self.render(source, option, *select)
+        self.assertTrue(fresh != expected[len(fresh):])
+        source.write_bytes(select_id(0) + select_id(1))
+        self.assertTrue(self.render(source, option, *select) == expected[:len(fresh)] + fresh)
 
     def test_grouped_heights(self):
         # AU 0 primes both a four-interval Core and the XLL sync of AU 1.

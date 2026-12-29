@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "hd_unfold.hpp"
 #include "spatial_codes.hpp"
+#include "speaker_masks.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace ooa::dts {
@@ -33,33 +35,32 @@ std::optional<DtsPcmResult> HdUnfold::prepare(const DtsAccessUnitResult& unit,
                             .failure = Failure::unsupported_heights, .error_offset = offset};
     started = true;
     if (!channels) return {};
-    // The component now describes the complete XLL frame due on this AU.
-    if (unit.core.sample_rate != 48000 || asset.component_mask != (unit.core.in_exss ? 0x210u : 0x201u) ||
+    // XLL-only assets already have a complete independent reference.
+    // A Core predictor must use the supported clock and construction.
+    if ((unit.has_core() && (unit.core.sample_rate != 48000 ||
+                            asset.component_mask != (unit.core.in_exss ? 0x210u : 0x201u))) ||
         asset.components[asset.first_extension_index()].byte_count != asset.xll.byte_count || asset.xll_delay_frames ||
         hd.rate != 48000 || hd.bits != 24 || hd.channels != channels ||
-        hd.groups != (channels == 6 ? 0x00fu : 0x84bu) || hd.clock != 48000 || hd.duration != 512)
+        hd.clock != 48000 || hd.duration != 512)
         return DtsPcmResult{.error = "unsupported DTS:X bed or timing, select compatibility_bed",
                             .failure = Failure::unsupported_heights, .error_offset = offset};
-    // The inverse fold distinguishes Ls/Rs from Lss/Rss. Check the coded
-    // speaker identities before subtracting any waveform.
-    if (asset.xll.direct_speaker_mask != (channels == 6 ? 0x03fu : 0x7a7u))
-        return DtsPcmResult{.error = "DTS:X reference bed disagrees with XLL speaker assignments",
-                            .failure = Failure::unsupported_heights, .error_offset = offset};
+    // Logical asset IDs own the point indices, even when the stream
+    // ID and all speaker positions stay the same across a splice.
+    if (asset_id != asset.index) previous_position = {};
     reference_channels = channels;
     stream_id = asset.xll_stream_id;
+    asset_id = asset.index;
     return {};
 }
 
 // Decode the fold in reference order. Mode 0 points interpolate their
 // preceding target gains. Coded rows and heights use per-waveform Q15 rounding.
-bool HdUnfold::separate_channel(DtsPcmResult& output, unsigned dest, std::optional<unsigned> top, const HdExtension& extension) const {
+bool HdUnfold::separate_channel(DtsPcmResult& output, unsigned dest, unsigned column,
+                                std::optional<unsigned> top, const HdExtension& extension) const {
     const auto& fixed = extension.fixed;
     const auto* mode = extension.points ? &*extension.points : nullptr;
     const auto& overhead = mode ? mode->heights.pcm : fixed.pcm;
     const auto height_gain = !top ? 0 : mode ? dts::gain_q15(mode->height_codes[*top] - 1) : 23170;
-    constexpr unsigned five_one[]{1, 2, 0, 5, 3, 4};
-    constexpr unsigned seven_one[]{1, 2, 0, 3, 6, 7, 4, 5};
-    const auto column = output.standard_heights ? seven_one[dest] : five_one[dest];
     std::array<double, dts::HdObjects::max_points> begin{}, step{};
     if (mode) {
         for (unsigned j = 0; j < mode->count; ++j) {
@@ -109,11 +110,15 @@ DtsPcmResult HdUnfold::apply(DtsPcmResult output, const DtsAccessUnitResult& uni
                                output.pcm.data() + (i + 1) * reference_channels,
                                output.pcm.data() + i * output.channels + reference_channels);
     }
-    // The reference order after interleaving is FL FR C LFE sides rears.
-    constexpr std::optional<unsigned> overhead[]{0, 1, {}, {}, {}, {}, 2, 3};
+    // Fold columns follow ascending reference bits. The four heights
+    // share their horizontal feeds with L, R, Lsr and Rsr respectively.
+    constexpr std::optional<unsigned> overhead[]{ {}, 0, 1, {}, 2, 3, {}, {} };
+    const auto mask = unit.asset().xll.direct_speaker_mask;
     for (unsigned dest = 0; dest < reference_channels; ++dest) {
-        const auto top = output.standard_heights ? overhead[dest] : std::nullopt;
-        if ((mode || top) && !separate_channel(output, dest, top, extension))
+        const auto bit = hd_speaker(output.speakers[dest]).bit;
+        const auto column = std::popcount(mask & (bit - 1));
+        const auto top = output.standard_heights ? overhead[column] : std::nullopt;
+        if ((mode || top) && !separate_channel(output, dest, column, top, extension))
             return {.error = "DTS:X unfolded bed exceeds signed 24-bit PCM", .failure = Failure::heights};
     }
     if (mode) {

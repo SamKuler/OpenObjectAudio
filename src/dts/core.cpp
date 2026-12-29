@@ -180,6 +180,14 @@ bool CoreDecoder::prime_asset(DtsAccessUnitResult& unit, std::span<const std::ui
 
 DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<const std::uint8_t> bytes,
                                        bool preroll, CoreGroup* group) try {
+    // Explicit spatial selectors also accept construction 17. ExSS
+    // selection already detached any Core belonging to another asset.
+    if ((output_ == Output::objects || output_ == Output::fixed_heights) &&
+        unit.asset().component_mask == static_cast<unsigned>(DtsHdComponentKind::xll)) {
+        auto result = bed_.decode_asset(unit, bytes, preroll, presentation_);
+        if (result && !preroll) delivered_xll_ = true;
+        return result;
+    }
     const bool split = group && !unit.has_core() && unit.asset().components[0].kind == DtsHdComponentKind::core;
     CoreBands bands;
     if (split) bands = group->slice(unit, subbands_);
@@ -216,16 +224,16 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
             throw std::string_view("unsupported_dts_xll_loro_requires_preroll");
         // On a stream switch the XLL buffer schedules a Core interval.
         // Once bound, spatial presentations require their original reference.
-        const bool lost_heights = output_ == Output::auto_heights && unfold_.has_reference();
+        const bool lost_heights = output_ == Output::auto_heights && bed_.has_reference();
         const bool needs_objects = output_ == Output::objects && presentation_ &&
-                                   (unfold_.has_reference() || !preroll);
+                                   (bed_.has_reference() || !preroll);
         if (lost_heights || needs_objects)
             return {.error = "DTS:X requires its matching XLL stream or preroll",
                     .failure = Failure::unsupported_heights};
         const bool channels = xll_channels() || output_ == Output::auto_heights;
         if (xll_rate != frame.sample_rate && !(preroll && channels && doubled_low_band))
             throw std::string_view("unsupported_dts_xll_delay_rate_change");
-        unfold_ = {};
+        bed_.clear_reference();
     }
     const bool hra = output_ == Output::hra;
 #ifndef OOA_HAVE_DTS_HRA
@@ -418,25 +426,7 @@ DtsPcmResult CoreDecoder::decode_asset(DtsAccessUnitResult& unit, std::span<cons
     }
     // Every Core frame advances the filter bank, including AUs whose
     // XLL channels are all independent. A later residual uses that history.
-    DtsPcmResult result;
-    if (xll_channels()) {
-        result = bed_.decode_selected(unit, exss, planes, presentation_);
-    } else {
-        HdExtension hd;
-        const auto presentation = output_ == Output::objects
-            ? presentation_.value_or(DtsPresentation::hd_expanded_sources)
-            : DtsPresentation::automatic;
-        if (auto error = unfold_.prepare(unit, exss, bed_.layout(), presentation, hd)) {
-            // A buffered tail need not lie in this packet. Attribute it
-            // to the delivery AU without inventing a physical tail offset.
-            if (exss.data() != bytes.data() + unit.exss_offset) error->error_offset = 0;
-            return *error;
-        }
-        if (output_ == Output::fixed_heights && !hd.fixed.present)
-            return {.error = "expected a fixed four-channel DTS height extension",
-                    .failure = Failure::unsupported_heights, .error_offset = unit.exss_offset};
-        result = unfold_.apply(bed_.decode_selected(unit, exss, planes, presentation_), unit, hd);
-    }
+    auto result = bed_.decode_selected(unit, exss, planes, presentation_);
     failed_ = !result;
     if (result && !preroll) delivered_xll_ = true;
     return result;

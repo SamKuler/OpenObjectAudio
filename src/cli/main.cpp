@@ -893,7 +893,9 @@ const DtsHdProfile *probe_dts_programme(const fs::path &path, const ooa_api_v1 &
 const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v1 &api, unsigned stream,
                                            DtsHdInput &hd, DtsHdUnit unit, std::optional<unsigned> id, object &row) {
     DtsXllStart start;
+    const auto spatial = [&] { return unit.kind == DtsHdKind::objects || unit.kind == DtsHdKind::fixed_heights; };
     const auto can_retry = [&] {
+        if (unit.construction == 17) return spatial();
         return unit.split_core && unit.kind != DtsHdKind::mix && unit.kind != DtsHdKind::pending_core;
     };
     // Each trial can consume several physical packets. Reopen the same
@@ -914,11 +916,12 @@ const DtsHdProfile *describe_dts_programme(const fs::path &path, const ooa_api_v
         if (profile || !can_retry()) return profile;
     } catch (const std::runtime_error &error) {
         if (!can_retry()) throw;
-        if (unit.kind == DtsHdKind::objects || unit.kind == DtsHdKind::fixed_heights)
+        if (spatial())
             row["dts_spatial_diagnostic"] = error.what();
         else row["dts_extension_diagnostic"] = error.what();
     }
-    if (unit.kind == DtsHdKind::objects || unit.kind == DtsHdKind::fixed_heights) {
+    if (spatial()) {
+        if (unit.construction == 17) return retry(DtsHdKind::xll);
         try {
             if (auto *profile = retry(DtsHdKind::ma)) return profile;
         } catch (const std::runtime_error &error) {

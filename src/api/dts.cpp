@@ -496,12 +496,13 @@ ooa_status decode_unit(ooa_dts_reader& r, std::span<const uint8_t> packet,
 }
 
 ooa_status emit_channels(ooa_dts_reader& r, ooa::DtsPcmResult& pcm, ooa_dts_info metadata, ooa_frame** out) {
-    // A scheduled Core-only interval can precede a wider XLL bed. Its
-    // speakers describe only the current frame, never the lossless layout.
+    // A Core fallback or an initial independent XLL mute can precede
+    // the first complete height extension. Only the due reference
+    // establishes the automatic reader's lossless speaker layout.
     bool waiting = false;
 #ifdef OOA_HAVE_DTS_CORE
     const auto* core = r.core();
-    waiting = core && core->waiting_for_xll();
+    waiting = (core && core->waiting_for_xll()) || (r.automatic && pcm.xll_muted && r.automatic->missing_xll());
 #endif
     if (r.au && (r.rate != pcm.sample_rate || (!waiting && !r.roles.empty() && r.roles != pcm.speakers)))
         return fail(r, OOA_UNSUPPORTED, OOA_STAGE_TIMELINE, "DTS format changed within epoch", r.bytes);
@@ -860,7 +861,10 @@ ooa_status OOA_CALL dts_preroll(ooa_dts_reader* reader, const uint8_t* bytes, ui
 #endif
         const auto pcm = reader->decode({bytes, count}, true);
 #ifdef OOA_HAVE_DTS_CORE
-        if (pcm.error.empty() && (reader->pending_core_aus() || reader->mix))
+        // The explicit spatial readers can also be priming an
+        // independent XLL asset with no compatible Core to deliver.
+        if (pcm.error.empty() && (reader->pending_core_aus() || reader->mix ||
+                                  (reader->core() && reader->core()->waiting_for_xll())))
             return OOA_OK;
 #endif
         // A scheduled standalone mute advances preroll without producing PCM.

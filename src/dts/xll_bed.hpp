@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "hd_layout.hpp"
+#include "hd_unfold.hpp"
 #include "xll_buffer.hpp"
 #include <ooa/dts_decoder.hpp>
 
@@ -34,7 +34,7 @@ inline DtsPcmResult packet_failure(std::string_view error) {
 // the reference filter bank or decoding any height or object extension.
 class XllBedDecoder {
 public:
-    enum class Output { bed, loro, matrix };
+    enum class Output { bed, loro, matrix, auto_heights, fixed_heights, objects };
     XllBedDecoder() = default;
     explicit XllBedDecoder(std::optional<unsigned> presentation, Output output = Output::bed)
         : selection_{presentation}, output_(output) {}
@@ -48,6 +48,8 @@ public:
     [[nodiscard]] DtsPcmResult decode_selected(const DtsAccessUnitResult& unit,
         std::span<const std::uint8_t> exss, std::span<const CorePlane> core,
         std::optional<DtsPresentation> presentation = {});
+    bool has_reference() const noexcept { return unfold_.has_reference(); }
+    void clear_reference() noexcept { unfold_ = {}; }
     // Standalone prediction restarts in each frame. While the asset is
     // inactive only advance its peak-rate buffer and any pending fade.
     bool prefetch(DtsAccessUnitResult& unit, std::span<const std::uint8_t> exss);
@@ -71,6 +73,8 @@ private:
     Delivery delivery_{};
     bool fade_pending_{}, fade_in_{};
     XllBuffer buffer_;
+    HdUnfold unfold_;
+    bool with_core_{};
 };
 
 } // namespace ooa::dts

@@ -12,6 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from cli_tests import wav_payload
 from streams_oracle import worker
 
 
@@ -22,13 +23,17 @@ WAV_714 = WAV_71 + ('TFL', 'TFR', 'TBL', 'TBR')
 PLAYBACK_ORDER = (0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11)
 
 
-def compare(tool, directory, name, source_roles, *, reference=None, units=24, bed=False, preroll=0):
+def compare(tool, directory, name, source_roles, *, reference=None, units=24, bed=False, preroll=0,
+            programme=None):
     mode = 'dts-bed' if bed else 'dts'
     reference = reference or name
     profile = 'hd_ma_x' if name.startswith('x_') else 'hd_ma'
     with tempfile.TemporaryDirectory() as work:
         output = Path(work) / 'decoded.f32le'
         options = ['--preroll', str(preroll)] if preroll else []
+        if programme is not None:
+            mode, profile = 'dts-fixed-heights', 'native_fixed_heights'
+            options += ['--presentation', str(programme)]
         info = json.loads(subprocess.check_output(
             [tool, 'decode', mode, directory / f'{name}.dts', output, *options]))
         actual = output.read_bytes()
@@ -40,6 +45,10 @@ def compare(tool, directory, name, source_roles, *, reference=None, units=24, be
                   height_units=units if source_roles == WAV_714 else 0)
     if preroll:
         fields['preroll_units'] = preroll
+    if programme is not None:
+        fields.update(presentation=programme, asset_index=1 - programme,
+                      speakers=[source_roles[c] for c in PLAYBACK_ORDER])
+        name += f' programme {programme}'
     roles = info['speakers']
     if sorted(roles) != sorted(source_roles) or any(info.get(k) != v for k, v in fields.items()):
         raise AssertionError(f'{name} unexpected presentation {info}')
@@ -58,6 +67,28 @@ def compare(tool, directory, name, source_roles, *, reference=None, units=24, be
             first = next(i for i, pair in enumerate(zip(decoded, expected)) if pair[0] != pair[1])
             raise AssertionError(f'{name} PCM mismatch at frame {frame}, speaker {roles[first // 4]}')
     print(f'{name} {channels} channels, preroll {preroll} AUs, {size} bytes exact')
+    return actual
+
+
+def spatial_pair(tool, cli, directory, segments):
+    name = f'x_pair_{segments}'
+    # The same two masters are used at every partition count. Verify
+    # the actual order and geometry before comparing the selected PCM.
+    directory_rows = subprocess.check_output([tool, 'inspect', 'dts', directory / f'{name}.dts']).splitlines()
+    observed = [[(a['index'], a['component_mask'], a['xll_segments']) for a in json.loads(row)['assets']]
+                for row in directory_rows]
+    assets = [(0, 0x200, 2), (1, 0x200, segments)]
+    if observed != [assets, assets[::-1]] * 4:
+        raise AssertionError(f'{name} unexpected XLL assignment: {observed}')
+    for programme, reference in enumerate(('x_heights', 'x_full')):
+        expected = compare(tool, directory, name, WAV_714, reference=reference, units=8, programme=programme)
+        if cli:
+            with tempfile.TemporaryDirectory() as work:
+                out = Path(work) / 'master.wav'
+                subprocess.run([cli, 'render', directory / f'{name}.dts', '--dts-native-fixed-heights',
+                                '--presentation', str(programme), '--target', '7.1.4', '-o', out], check=True)
+                if wav_payload(out) != expected:
+                    raise AssertionError(f'{name} programme {programme}: 7.1.4 render differs from master')
 
 
 def indexed_units(tool, path):
@@ -188,6 +219,7 @@ if __name__ == '__main__':
     for exponent in range(1, 9):
         compare(tool, args.directory, f'x_segments_{1 << exponent}', WAV_714,
                 reference='x_heights', units=8)
+        spatial_pair(tool, args.cli, args.directory, 1 << exponent)
 
     x, _ = indexed_units(tool, args.directory / 'x_714_24.dts')
     ma, _ = indexed_units(tool, args.directory / 'ma_71_24.dts')
