@@ -483,6 +483,49 @@ static ooa_status create(const scene* s, ooa_frame** out) {
     return api.frame_create(&s->frame, out);
 }
 
+/* The two ADM feeds and moving point share a custom array. Reverse left
+   and right, with 62 other full-band speakers above the horizontal plane. */
+static void test_custom_array(const ooa_frame* frame) {
+    enum { channels = 64 };
+    ooa_speaker speakers[channels];
+    float data[channels * samples];
+    float* planes[channels];
+    uint32_t strides[channels];
+    for (unsigned i = 0; i < channels; ++i) {
+        speakers[i] = (ooa_speaker){sizeof(ooa_speaker), OOA_CUSTOM, 99 - i, 1, i * 5. - 180., 35, 1};
+        planes[i] = data + i;
+        strides[i] = channels;
+    }
+    speakers[0].azimuth = -30;
+    speakers[channels - 1].azimuth = 30;
+    speakers[0].elevation = speakers[channels - 1].elevation = 0;
+    ooa_render_config config = INIT(ooa_render_config);
+    config.profile = OOA_SCENE_PROFILE;
+    config.layout = OOA_LAYOUT_CUSTOM;
+    config.speakers = (ooa_array)ARRAY(speakers);
+    config.required_flags = OOA_SCENE_ADAPT_BED;
+    config.epoch = 3;
+    config.sample_rate = 48000;
+    ooa_renderer* renderer = NULL;
+    CHECK(api.renderer_create(&config, &renderer) == OOA_OK);
+    memset(speakers, 0, sizeof(speakers));
+    ooa_speaker_view last = INIT(ooa_speaker_view);
+    CHECK(api.renderer_speaker(renderer, channels - 1, &last) == OOA_OK &&
+          last.speaker.custom_id == 36 && last.speaker.azimuth == 30);
+    const ooa_audio_buffer buffer = {sizeof(buffer), channels, samples, planes, strides};
+    ooa_render_result result = INIT(ooa_render_result);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK &&
+          result.output_frames == samples && !result.delay_samples && !result.native_profile_known);
+    const double phase[samples] = {.3, .7, 1, 1};
+    for (int i = 0; i < samples; ++i) {
+        const float* row = data + i * channels;
+        CHECK(fabs(row[0] - (pcm[1][i] + phase[i] * pcm[2][i])) < 1e-6);
+        CHECK(fabs(row[channels - 1] - (.5 * pcm[0][i] + (1 - phase[i]) * pcm[2][i])) < 1e-6);
+        for (int c = 1; c < channels - 1; ++c) CHECK(row[c] == 0);
+    }
+    api.renderer_destroy(renderer);
+}
+
 static void test_create_and_query(void) {
     char first[] = "private:unmapped", second[] = "M+030";
     const char* labels[2] = {first, second};
@@ -522,6 +565,7 @@ static void test_create_and_query(void) {
     CHECK(update.end_fraction.numerator == 1 && update.end_fraction.denominator == 4);
 
     if (supported(OOA_CAP_SCENE_RENDER)) {
+        if (api.abi_minor >= 135) test_custom_array(frame);
         /* The loudspeakers route by their positions: +30 to the left channel at half
            amplitude, -30 to the right. */
         ooa_render_config config = INIT(ooa_render_config);

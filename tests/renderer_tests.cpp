@@ -2090,6 +2090,129 @@ SceneFrameData hoa_scene(const std::vector<std::vector<float>>& signals,
     return data;
 }
 
+void custom_scene_geometry() {
+    using enum SpeakerRole;
+    const EarRendererOptions adapt{.adapt_bed = true};
+    const ObjectState front{{0, 1, 0}, .75};
+    const auto source = frame(point(0, 1, PhysicalRamp{0, 0, front, front}));
+    // For a source facing forward, the squared chord to each speaker is
+    // 2(1 - cos(azimuth) cos(elevation)). Speaker radii are calibration data.
+    SpeakerLayout target;
+    std::vector<double> weights;
+    double power = 0;
+    for (unsigned size = 1; size <= 64; ++size) {
+        const double az = 173.0 - 5.5 * size, el = size % 2 ? 21 : -35;
+        target.push_back({custom, PolarPosition{az, el, .25 * size}, 100 - size});
+        constexpr double rad = std::numbers::pi / 180;
+        const auto w = 1 / (1 - std::cos(az * rad) * std::cos(el * rad));
+        weights.push_back(w);
+        power += w * w;
+        auto renderer = EarRenderer::create(target, 48000, 7, adapt).renderer;
+        check(renderer && renderer->supports_objects(), "custom array setup");
+        const auto out = renderer->process(*source);
+        check(out.audio && out.audio->planes.size() == size, "custom array plane count");
+        for (unsigned i = 0; i < size; ++i) {
+            check(out.audio->layout[i].custom_id == target[i].custom_id, "custom array plane identity");
+            close(out.audio->planes[i][0], .75 * weights[i] / std::sqrt(power), 1e-7, "custom array point gain");
+        }
+    }
+    target.push_back({custom, PolarPosition{0, 0, 1}, 1});
+    check(EarRenderer::create(target, 48000, 7, adapt).error == RenderError::unsupported_object_layout,
+          "custom array upper limit");
+
+    // Co-located endpoints divide point power, but keep distinct identities
+    // when a source names one of them. Never include either sub in a pan.
+    target = {{custom, PolarPosition{90, 0, 1}, 21}, {lfe2, PolarPosition{0, 0, 1}},
+              {custom, PolarPosition{90, 0, 3}, 17}, {lfe}, {front_right, PolarPosition{-90, 0, 2}}};
+    check(EarRenderer::create(target, 48000, 7, {.decorrelate = true, .adapt_bed = true}).error ==
+              RenderError::unsupported_object_layout, "custom geometry has no named decorrelators");
+    auto live = EarRenderer::create(target, 48000, 7, adapt).renderer;
+    check(live && live->supports_adm_direct_speakers(), "custom array bed setup");
+    const auto facing_left = point(0, 1, AdmPolarRamp{0, 0, {}, {90, 0, 1}});
+    const auto split = render(*live, facing_left);
+    check(split.planes[0] == split.planes[2] && split.planes[1][0] == 0 &&
+          split.planes[3][0] == 0 && split.planes[4][0] == 0, "coincident endpoints share sound");
+    close(split.planes[0][0], std::sqrt(.5), 1e-7, "coincident endpoint power");
+    SceneFrameData bed{{7, 48000, 1, 2, {}}, {{voice, {1, -1}}, {drum, {.125f, .25f}}},
+        {{kit, DirectSpeakers{{{custom, PolarPosition{-90, 0, 1}, 17}, {lfe2}, {surround_right}},
+                             {voice, drum, drum}, SurroundReference::side_pair}}}};
+    const auto out = render(*live, bed);
+    check(out.planes == std::vector<std::vector<float>>{{0, 0}, {.125f, .25f}, {1, -1}, {0, 0}, {.125f, .25f}},
+          "identity overrides direction and a missing side pans by playback role");
+
+    // A missing custom ID falls back to its declared position. The ADM
+    // cube front centre must produce the same directional gain vector.
+    bed.info.start_sample = 3;
+    bed.elements = {{kit, DirectSpeakers{{{custom, PolarPosition{0, 0, 4}, 70}}, {voice}}}};
+    const auto missing = render(*live, bed);
+    const auto cube = render(*live, point(5, 1, AdmCartesianRamp{5, 5, {}, {0, 1, 0}}));
+    for (unsigned c : {0, 2, 4}) {
+        close(missing.planes[c][0], std::sqrt(1. / 3), 1e-7, "missing ID directional fallback");
+        check(missing.planes[c][0] == cube.planes[c][0], "ADM cube point on custom array");
+    }
+
+    // Midpoints of a 20 degree arc about the left axis are both five
+    // degrees from each of the left endpoints and 175 from the right.
+    auto arc = point(6, 1, PhysicalRamp{6, 6, {}, {{-1, 0, 0}, 1}});
+    arc.elements[0].point_controls = PointControls{0, true, {}, {{0, 1, 20, 0}}};
+    const auto spread = render(*live, arc);
+    const double cosine = std::cos(5 * std::numbers::pi / 180);
+    const double ratio = (1 - cosine) / (1 + cosine);
+    close(spread.planes[4][0], ratio / std::sqrt(2 + ratio * ratio), 1e-8, "custom horizontal arc");
+
+    AdmDirectSpeaker direct;
+    direct.position = {90, 0, 1};
+    direct.speaker_labels = {"urn:itu:bs:2051:0:speaker:M-030"};
+    check_direct_pcm(*live, direct, {0, 0, 0, 0, 1}, "ADM label overrides position");
+    direct.speaker_labels = {"LFER"};
+    check_direct_pcm(*live, direct, {0, 1, 0, 0, 0}, "ADM second sub label");
+    direct.speaker_labels.clear();
+    direct.position = {0, 0, 1};
+    direct.azimuth_min = -120;
+    check_direct_pcm(*live, direct, {0, 0, 0, 0, 1}, "unique ADM candidate within the authored bounds");
+    direct.low_pass = 100;
+    check_direct_pcm(*live, direct, {0, 0, 0, 1, 0}, "low-frequency channel cannot reach a main");
+}
+
+void custom_scene_motion() {
+    using enum SpeakerRole;
+    const SpeakerLayout vertical{{custom, PolarPosition{0, -90, 1}, 99}, {lfe}, {custom, PolarPosition{0, 90, 2}, 2}};
+    auto live = EarRenderer::create(vertical, 48000, 7, {.adapt_bed = true}).renderer;
+    check(live && live->supports_hoa(), "custom array HOA setup");
+    auto dipole = hoa_scene({{1.f}}, HoaNormalization::n3d);
+    auto& component = std::get<HoaScene>(dipole.elements[0].content).components[0];
+    component = hoa_acn_component(component.signal, 2);
+    const auto decoded = render(*live, dipole);
+    close(decoded.planes[0][0], -std::sqrt(.5), 1e-7, "negative vertical dipole");
+    close(decoded.planes[2][0], std::sqrt(.5), 1e-7, "positive vertical dipole");
+    check(decoded.planes[1][0] == 0, "custom HOA excludes LFE");
+    live->reset(7);
+
+    const PhysicalRamp path{0, 8, {{0, 1, 1}, 1}, {{0, 1, -1}, 1}};
+    const auto run = [&](EarRenderer& r, unsigned start, unsigned count) {
+        auto data = point(start, count, path);
+        auto input = SceneFrame::create(data, {{singer, .5}});
+        check(bool(input), "smoothed path");
+        auto result = r.process(*input.frame);
+        check(bool(result.audio), "custom motion");
+        return std::move(result.audio->planes);
+    };
+    const auto complete = run(*live, 0, 9);
+    check(complete[2].front() > complete[0].front() && complete[0].back() > complete[2].back(),
+          "physical motion crosses the horizontal plane");
+    live->reset(7);
+    run(*live, 0, 3);
+    auto resumed = live->clone(7);
+    check(bool(resumed), "custom motion snapshot");
+    live.reset();
+    rejects(*resumed, point(3, 6, AdmPolarRamp{3, 3, {}, {0, 0, 1, 1, {12, 0, 0}}}),
+            RenderError::unsupported_object_layout);
+    const auto rest = run(*resumed, 3, 6);
+    for (auto c : {0, 1, 2})
+        check(std::equal(rest[c].begin(), rest[c].end(), complete[c].begin() + 3),
+              "custom geometry and smoothing survive clone and failed input");
+}
+
 void layout_mixes() {
     using enum SpeakerRole;
     const auto stereo = make_layout(LayoutPreset::stereo);
@@ -2967,7 +3090,7 @@ void hoa_directions_and_polarity() {
             close(reordered.planes[c][0], reference.planes[c][0], 1e-6, "component order");
         }
     }
-    // A custom target has no object panner, so no HOA decoder either.
+    // Without adaptation a custom target retains identity-only bed routing.
     auto custom = renderer({{SpeakerRole::custom, PolarPosition{45, 0, 1}, 7}});
     check(!custom->supports_objects() && !custom->supports_hoa(), "no HOA without object panning");
     rejects(*custom, hoa_scene({std::vector<float>(2, 1.0f)}), RenderError::unsupported_hoa);
@@ -2975,6 +3098,8 @@ void hoa_directions_and_polarity() {
 
 int main() {
     try {
+        custom_scene_geometry();
+        custom_scene_motion();
         layout_mixes();
         smoothed_layout_mixes();
         layout_mix_history();

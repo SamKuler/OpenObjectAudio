@@ -3,7 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include "shepard.hpp"
 #include "../nominal_speaker.hpp"
 
 namespace ooa::oamd_render {
@@ -42,37 +42,10 @@ bool eligible(const PolarGeometry::Feed& feed, OamdZones zones) {
     return false;
 }
 
-void normalize(Gains& gains) {
-    double energy{};
-    for (double v : gains) energy += v * v;
-    const double factor = 1 / std::sqrt(energy);
-    for (auto& v : gains) v *= factor;
-}
-
-// Shepard weights on a unit sphere. Use squared chord distances rather
-// than 2 - 2 dot(x,y), which loses precision near a speaker direction.
 Gains distribute(const Target& target, XYZ source, OamdZones zones, double blur, bool snap) {
-    const double radius = std::hypot(source[0], source[1], source[2]);
-    if (radius > 1 || (snap && radius > 0))
-        for (auto& component : source) component /= radius;
-    constexpr double infinity = std::numeric_limits<double>::infinity();
-    double nearest = infinity;
-    Gains weights(target.layout.size(), infinity);
-    for (const auto& feed : target.polar->feeds) {
-        if (!eligible(feed, zones)) continue;
-        double d = 0;
-        for (unsigned i = 0; i < 3; ++i) {
-            const double delta = feed.direction[i] - source[i];
-            d += delta * delta;
-        }
-        weights[feed.channel] = d;
-        nearest = std::min(nearest, d);
-    }
-    if (nearest == infinity) return {};
-    const bool direct = snap || nearest + blur <= 1e-24;
-    for (double& d : weights)
-        d = direct ? double(d <= nearest + 1e-14) : (nearest + blur) / (d + blur);
-    normalize(weights);
+    Gains weights(target.layout.size());
+    const auto include = [zones](const auto& feed) { return eligible(feed, zones); };
+    if (!detail::shepard_gains(target.polar->feeds, include, source, blur, snap, weights)) return {};
     return weights;
 }
 constexpr OamdZones all{OamdHorizontalZone::all, true};
@@ -125,7 +98,7 @@ Gains polar_gains(const Target& target, XYZ position, OamdZones zones,
         if (gains.empty()) return {};
         const auto other = pan(position[0] + dx, 0);
         for (std::size_t i = 0; i < gains.size(); ++i) gains[i] += other[i];
-        normalize(gains);
+        detail::normalize_power(gains);
         return gains;
     }
     return pan(position[0], size[0]*size[0] + size[1]*size[1] + size[2]*size[2]);

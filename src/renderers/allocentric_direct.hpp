@@ -2,6 +2,7 @@
 #pragma once
 
 #include "allocentric.hpp"
+#include "speaker_label.hpp"
 #include "../adm_screen.hpp"
 #include "ooa/renderer.hpp"
 
@@ -32,19 +33,6 @@ class AllocentricDirectPanner {
     std::vector<Channel> channels_;
     std::optional<std::size_t> lfe_;
     std::optional<AdmScreenEdges> screen_;
-
-    static Name normalise(Name label) noexcept {
-        constexpr Name prefix = "urn:itu:bs:2051:", separator = ":speaker:";
-        if (label.starts_with(prefix)) {
-            const auto rest = label.substr(prefix.size());
-            const auto end = rest.find_first_not_of("0123456789");
-            if (end != Name::npos && end > 0 && rest.substr(end).starts_with(separator))
-                label = rest.substr(end + separator.size());
-        }
-        if (label == "LFE" || label == "LFEL") return "LFE1";
-        if (label == "LFER") return "LFE2";
-        return label;
-    }
 
     std::optional<std::size_t> index(Name name) const noexcept {
         for (const auto& channel : channels_)
@@ -192,20 +180,16 @@ public:
         const auto& labels = speaker.speaker_labels;
         if (speaker.common_pack_id) {
             if (labels.empty()) throw RenderError::unsupported_adm_direct_speaker;
-            if (common_route(*speaker.common_pack_id, normalise(labels.front()), out)) return;
+            if (common_route(*speaker.common_pack_id, normalise_speaker_label(labels.front()), out)) return;
         }
         // §§6.3, 8.2. On these layouts every LFE match or fallback
         // resolves to the single LFE1 output, or silence on stereo.
-        const bool low = speaker.low_pass && *speaker.low_pass <= 120 && !speaker.high_pass;
-        if (low || std::ranges::any_of(labels, [](Name name) {
-                const auto label = normalise(name);
-                return label == "LFE1" || label == "LFE2";
-            })) {
+        if (adm_lfe_role(speaker)) {
             if (lfe_) out[*lfe_] = 1;
             return;
         }
         for (const auto& label : labels) {
-            if (const auto c = index(normalise(label))) {
+            if (const auto c = index(normalise_speaker_label(label))) {
                 out[*c] = 1;
                 return;
             }

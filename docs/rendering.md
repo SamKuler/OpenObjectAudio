@@ -2,7 +2,7 @@
 
 ## 当前能力
 
-`speaker_layout.hpp` 提供扬声器身份、物理坐标、布局验证与声道重排。`scene_frame.hpp` 提供拥有型 PCM、元素/信号身份及原始 ramp。`renderer.hpp` 的可选 `EarRenderer` 在工作线程将已绑定场景渲染为目标布局的真实 PCM。接口属于内部 C++20 原型。
+`speaker_layout.hpp` 提供扬声器身份、物理坐标、布局验证与声道重排。`scene_frame.hpp` 提供拥有型 PCM、元素/信号身份及原始 ramp。`renderer.hpp` 的可选 `EarRenderer` 在工作线程将已绑定场景渲染为目标布局的真实 PCM。[ADM C++ 套件](../tests/installed_adm/README.md)提供这些接口，宿主随套件重新编译。
 
 直接声路径支持物理点对象、ADM polar 与 Cartesian 对象（含 width/height/depth 尺寸）的扬声器增益 ramp，以及 DirectSpeakers 的身份路由。输出拥有独立存储，保留目标顺序、媒体区间和 codec-valid 信息。算法延迟与尾部为零；开启去相关以渲染 ADM diffuse 时，延迟为 255、尾部为 511 个样本，见[下文](#adm-diffuse)。场景帧中的 HOA 元素（`HoaScene`）按 BS.2127 的 AllRAD 设计解码到扬声器，见[下文](#hoa)。同时构建 libear 与 liboar 时，同样的场景帧可渲染为双耳输出，见[下文](#双耳输出)。OAMD 的原生位置、size、zone、snap 等工具由[原生房间 renderer](rendering-oamd.md)执行。
 
@@ -156,7 +156,7 @@ ADM 对象的增益按 diffuse 拆成直达部分 √(1 − d) 与扩散部分 �
 
 `validate_layout` 检查身份唯一、坐标有限、角度范围和位置完整性。其职责是验证几何描述；具体 renderer 的三角剖分、层数、共面位置及标准安装范围由 renderer 准入规则检查。
 
-`EarRenderer` 在工作线程构造实际 panner，并检查方向性扬声器所在位置的单位点源响应。后端缺少方向覆盖或端点响应不符时，安装仍可用于已声明的声道床身份路由；对象处理返回对应能力错误。通过端点验证的安装在运行时继续检查实际请求方向的后端结果。连续空间的数值资格独立于端点检查。
+具名布局的 `EarRenderer` 在工作线程构造实际 panner，并检查方向性扬声器所在位置的单位点源响应。后端缺少方向覆盖或端点响应不符时，安装仍可用于已声明的声道床身份路由；对象处理返回对应能力错误。通过端点验证的安装在运行时继续检查实际请求方向的后端结果。连续空间的数值资格独立于端点检查。
 
 ### IAMF 位置与增益
 
@@ -164,7 +164,7 @@ IAMF 对象的位置（`IamfPositionRamp`）与增益（`IamfGainTrack`）保留
 
 ### HOA
 
-HOA 元素按 BS.2127（Python EAR 的 HOA 解码器设计）解码：球面上一组求积点 p 处的点源增益 G(p)（与对象使用同一点源摇移器，取 libear 对 p 处点对象给出的增益）乘以各分量 N3D 实球谐函数 Y(p)（BS.2076-2 第 9.1 节，不含 Condon–Shortley 相位）并按求积权重求和，得到解码矩阵 D = Σ w_p G(p) Y(p)ᵀ（F. Zotter 与 M. Frank 的 AllRAD）；再整体缩放，使球面上的平均输出功率 Σ w_p |D Y(p)|² 为 1；最后每列从 N3D 换算到元素的归一化（SN3D 乘 √(2n+1)，FuMa 按 BS.2076-2 第 9.2 节，只到 3 阶）。各分量信号先乘以元素的 IAMF 增益轨（与对象相同），再按矩阵混入扬声器，LFE 不接收 HOA。按阶与度缓存各 N3D 列，利用正交性按当前分量集合的列平方和归一化。平面布局上的纯垂直偶极等零投影保持静音，点源增益在首次遇到 HOA 元素时计算一次。只有能摇移对象的目标（`supports_objects()`）解码 HOA，其余返回 `unsupported_hoa`；`nfcRefDist` 与 screenRef 不在 HoaScene 中，不影响解码。
+HOA 元素按 BS.2127（Python EAR 的 HOA 解码器设计）解码：球面上一组求积点 p 处的点源增益 G(p)（具名布局使用 libear，[自定义阵列](#通用场景自定义阵列)使用 Shepard 权重）乘以各分量 N3D 实球谐函数 Y(p)（BS.2076-2 第 9.1 节，不含 Condon–Shortley 相位）并按求积权重求和，得到解码矩阵 D = Σ w_p G(p) Y(p)ᵀ（F. Zotter 与 M. Frank 的 AllRAD）；再整体缩放，使球面上的平均输出功率 Σ w_p |D Y(p)|² 为 1；最后每列从 N3D 换算到元素的归一化（SN3D 乘 √(2n+1)，FuMa 按 BS.2076-2 第 9.2 节，只到 3 阶）。各分量信号先乘以元素的 IAMF 增益轨（与对象相同），再按矩阵混入扬声器，LFE 不接收 HOA。按阶与度缓存各 N3D 列，利用正交性按当前分量集合的列平方和归一化。平面布局上的纯垂直偶极等零投影保持静音，点源增益在首次遇到 HOA 元素时计算一次。只有能摇移对象的目标（`supports_objects()`）解码 HOA，其余返回 `unsupported_hoa`。[近场补偿](#hoa-近场补偿)先于矩阵解码。
 
 求积点与 EAR 不同。EAR 用 Gräf 与 Potts 计算的 5200 点近似球面 100-设计（libear 与 Python EAR 都附带该数据文件，只注明取自作者主页，原页面没有写明使用条款，本库的 libear 构建因此不含它与 libear 的 HOA 组件）。这里的求积点由代码算出：sin(仰角) 上 51 个 Gauss–Legendre 节点乘以 102 个等间隔方位，共 5202 点、各带权重，对 101 次以内的球谐函数精确，与 100-设计的精度相当；不引入数据文件。对照参考为 Python EAR 5bb17b4：用 EAR 自己的点源摇移器、球谐函数与 AllRAD 公式在同一组求积点上计算 2.0、5.1、5.1.4、7.1.4、9.1.6 的三阶 SN3D 解码矩阵，渲染器与之相差不超过 2.5×10⁻⁸；与 EAR 用 5200 点设计得到的矩阵相差不超过 3.5×10⁻⁴（2.0 为 1.2×10⁻⁴，5.1 为 3.5×10⁻⁴，其余约 2.5×10⁻⁴–2.9×10⁻⁴），即两种求积点之差。
 
@@ -319,7 +319,7 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 
 ### 声道床适配
 
-在具备 libear DirectSpeakers 计算器的扬声器布局上，可通过 [C 接口](HOST_API.md#声道床适配)或 C++ 的 `EarRendererOptions::adapt_bed` 显式开启。渲染器先解析播放参考，按目标的实际 PCM 顺序混音。
+通过 [C 接口](HOST_API.md#声道床适配)或 C++ 的 `EarRendererOptions::adapt_bed` 显式开启。渲染器先解析播放参考，按目标的实际 PCM 顺序混音。下列规则适用于具名布局，[自定义阵列](#通用场景自定义阵列)使用相同的身份匹配和单独的方向分配公式。
 
 - 同角色、同自定义 ID 的信号以单位增益送到目标。对象的增益、定位与平滑处理独立执行。
 - 缺失的方向声道先取来源提供的方位与仰角，再查[预设方向](../src/nominal_speaker.hpp)。以单位距离传给 libear 的 DirectSpeakers 计算器，按 [ITU-R BS.2127-0 第 8 节](https://www.itu.int/dms_pubrec/itu-r/rec/bs/R-REC-BS.2127-0-201906-S%21%21PDF-E.pdf#page=65) 的位置规则分配。具名床只提供声道身份和几何，计算时留空 ADM pack 与标签。缺少方向的源返回 `missing_speaker`。
@@ -327,6 +327,20 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 - IAMF 的逐样本增益在分配之前应用一次。多路相加的峰值可能超过 1，宿主按需要预留余量。适配本身的算法延迟和尾长均为零。
 
 [渲染测试](../tests/renderer_tests.cpp)用 9.1.6 的独立声道脉冲核对反向排列的 7.1.4 和 5.1.4 目标，参考增益来自 Python EAR。另测带显式位置的自定义源、侧方参考、第二路 LFE 和增益自动化。
+
+## 通用场景自定义阵列
+
+在 `OOA_SCENE_PROFILE` 下选择 `OOA_LAYOUT_CUSTOM` 和 `OOA_SCENE_ADAPT_BED`，按 PCM 平面顺序提供 1–64 个扬声器，含低频输出。至少一个扬声器须使用 `OOA_CUSTOM` 角色和唯一正整数 ID。C++ 入口为 `EarRenderer::create`，设置 `EarRendererOptions::adapt_bed`。关闭适配时，这类阵列只按身份直通声道床。全具名布局仍按原有规则选择 libear。
+
+阵列使用 OOA 的等功率分配，与[原生极坐标输出](rendering-oamd.md#极坐标输出)共用 Shepard 权重。场景渲染器的 `native_profile_known` 保持为零。
+
+- 设全频扬声器的单位方向为 `uᵢ`，声源方向向量为 `p`。计算 `dᵢ² = ‖uᵢ − p‖²`，取 `wᵢ = 1 / dᵢ²`，再用 `gᵢ = wᵢ / √Σwⱼ²` 得到各路增益。最小平方距离至多为 10⁻²⁴ 时，只有与最小值之差在 10⁻¹⁴ 内的端点均分功率。安装距离保留给宿主校准。
+- 物理点逐样本定位。ADM 点按原始时间线插值端点增益，Cartesian 点先转换到极坐标。点源半径取 1 与声明距离中的较小值，零半径时所有全频端点均分功率。物理点另按[径向区间](#物理点几何)处理外侧距离衰减。HOA 的 AllRAD 求积沿用此阵列的单位点源增益。
+- 声道床优先按角色及 ID 直通，缺失的方向声道采用显式或标称方向。ADM DirectSpeakers 按标签匹配具名端点，顶前与顶后角色分别采用 U±030、U±135。未匹配时在极坐标边界内选取唯一最近的全频扬声器，距离按单位球计算。并列或没有候选时按声道方向分配。自定义阵列使用上述规则处理 common pack。
+- LFE 和 LFE2 优先各走独立端点。缺少第二路时归入第一路，缺少对应低频输出时省略。点源和 HOA 只使用全频扬声器。
+- 该阵列支持直接声点源和零球冠孔径的水平弧。非零声源宽、高、深度、ADM diffuse、原生 Cartesian 声像、PSR 与去相关返回 `OOA_UNSUPPORTED`。双耳输出继续使用固定虚拟布局。
+
+[渲染测试](../tests/renderer_tests.cpp)用余弦公式核对 1–64 路阵列的逐路 PCM，并验证重合端点、垂直偶极、快照和失败后的重试。[C 宿主](../tests/scene_c_api_tests.c)在 64 路交错缓冲区混合两个 ADM 声道与一个分数时刻移动的点源。[独立 C++ 消费者](../tests/installed_adm/consumer.cpp)将 BW64 的左右声道映射到逆序、含高度端点的三路阵列。[双耳测试](../tests/scene_binaural_tests.cpp)将自定义阵列输出按原方向作为新声道床送入耳机渲染，并在卷积块内恢复快照。
 
 ## 成熟 renderer 选择
 
@@ -352,7 +366,7 @@ E-AC-3 的 Ls/Rs 统一存为 `surround_left/right`，后环绕及 surround-dire
 | objectDivergence | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的发散，对照见[上文](#adm-objectdivergence) |
 | channelLock | 官方支持表与实现标明未实现 | 渲染器按 BS.2127 自行实现 polar 块的锁定，对照见[上文](#adm-channellock) |
 | HOA | `GainCalculatorHOA` 用 5200 点球面设计；本库的 libear 构建不含该组件与数据 | 渲染器自行实现同一 AllRAD 设计，点源增益取自对象增益器，求积点由代码计算，对照见[上文](#hoa) |
-| 标准扬声器与 custom geometry | 支持 BS.2051 及受限的相似分层布局 | 记录 nominal 与 actual position；OOA top-side 组合与任意 custom 布局需要独立资格测试 |
+| 标准扬声器与 custom geometry | 支持 BS.2051 及受限的相似分层布局 | 记录 nominal 与 actual position；OOA top-side 组合与[自定义阵列](#通用场景自定义阵列)各有独立的增益规则与测试 |
 | PCM 时序 | 提供 GainInterpolator、DelayBuffer、BlockConvolver 等组件 | 宿主组装完整 DSP 路径，明确延迟、尾部、分段与 reset |
 
 实现证据：[对象增益源码](https://github.com/ebu/libear/blob/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15/src/object_based/gain_calculator_objects.cpp)、[支持表](https://github.com/ebu/libear/blob/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15/docs/index.rst)、[DSP 组成](https://github.com/ebu/libear/blob/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15/docs/dsp.rst)、[布局要求](https://github.com/ebu/libear/blob/2db69f8fcea0bc5db8a78e14a9c2ae6ed4283c15/docs/loudspeaker_layouts.rst)。

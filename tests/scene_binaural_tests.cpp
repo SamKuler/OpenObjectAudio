@@ -343,6 +343,47 @@ void bed_channels_without_loudspeakers() {
     CHECK(render(*r, object(signal, 10), 1920) == render(*binaural(), object(signal, 10), 1920));
 }
 
+// Monitor a rendered custom bus as a positioned bed. At the sides each
+// sample reaches exactly one feed, at the front both receive equal power.
+void custom_bus_monitor() {
+    const SpeakerLayout target{{SpeakerRole::custom, PolarPosition{-90, 0, 2}, 7},
+                               {SpeakerRole::custom, PolarPosition{90, 0, 3}, 13}};
+    auto speakers = EarRenderer::create(target, rate, epoch, {.adapt_bed = true}).renderer;
+    auto monitor = SceneBinauralRenderer::create({.epoch = epoch, .retain_bed_history = true}).renderer;
+    CHECK(speakers && monitor);
+    auto reference = binaural();
+    const auto signal = noise(1027, 19);
+    const SignalId right{12}, left{14};
+    Ears actual, expected;
+    std::uint32_t start = 0;
+    struct Step { std::uint32_t end; double azimuth; float right, left; };
+    const auto half = std::sqrt(.5f);
+    for (const auto& step : {Step{517, 90, 0, 1}, Step{731, 0, half, half}, Step{1027, -90, 1, 0}}) {
+        const auto source = object(signal, step.azimuth)(start, step.end - start);
+        auto result = speakers->process(*frame(source));
+        CHECK(result.audio);
+        const auto& bus = *result.audio;
+        auto input = SceneFrameData{bus.info, {{right, bus.planes[0]}, {left, bus.planes[1]}},
+                                    {{singer, DirectSpeakers{bus.layout, {right, left}}}}};
+        append(actual, monitor->process(*frame(input)));
+        if (!start) {
+            monitor = monitor->clone(epoch);
+            CHECK(monitor);
+        }
+        input.elements[0].content = DirectSpeakers{{{SpeakerRole::side_right}, {SpeakerRole::side_left}}, {right, left}};
+        for (auto& plane : input.planes) {
+            plane.samples = source.planes[0].samples;
+            for (auto& v : plane.samples) v *= plane.id == left ? step.left : step.right;
+        }
+        append(expected, reference->process(*frame(input)));
+        start = step.end;
+    }
+    append(actual, monitor->flush());
+    append(expected, reference->flush());
+    for (unsigned ear = 0; ear < 2; ++ear)
+        CHECK(peak(expected[ear]) > 0 && largest_difference(actual[ear], expected[ear]) <= 1e-5 * peak(expected[ear]));
+}
+
 // Interaural level and low-frequency time differences of noise.
 void directions() {
     const auto signal = noise(9600, 11);
@@ -1400,6 +1441,7 @@ int main() {
         setup();
         virtual_loudspeakers();
         bed_channels_without_loudspeakers();
+        custom_bus_monitor();
         directions();
         delay_and_tail();
         output_gain_history();

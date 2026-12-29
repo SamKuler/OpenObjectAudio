@@ -5,6 +5,7 @@
 #include "mix_levels.hpp"
 #include "allocentric.hpp"
 #include "speaker_label.hpp"
+#include "shepard.hpp"
 #include "allocentric_direct.hpp"
 #include "psr_motion.hpp"
 #include "../adm_screen.hpp"
@@ -27,10 +28,12 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <numeric>
 #include <span>
 #include <tuple>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 namespace ooa {
 namespace {
@@ -43,10 +46,44 @@ using SampleIndex = ear::dsp::SampleIndex;
 // float interpolator, and its signed long subtraction fits even on LLP64.
 constexpr std::uint32_t window_size = 1u << 24;
 
+// Unit vector in the BS.2127 convention: azimuth left, elevation up, y front.
+static std::array<double, 3> unit_vector(double azimuth, double elevation, double distance = 1.0) {
+    const double a = azimuth * std::numbers::pi / 180.0, e = elevation * std::numbers::pi / 180.0;
+    return {-std::sin(a) * std::cos(e) * distance, std::cos(a) * std::cos(e) * distance,
+            std::sin(e) * distance};
+}
+
+// A custom scene has no nominal BS.2051 facets. Its measured directions
+// serve as both the reference and the playback positions.
+struct PolarScene {
+    struct Feed {
+        std::array<double, 3> direction;
+        std::size_t channel;
+    };
+    SpeakerLayout speakers;
+    std::vector<Feed> feeds;
+
+    explicit PolarScene(const SpeakerLayout& target) : speakers(target) {
+        for (std::size_t i = 0; i < speakers.size(); ++i) {
+            if (detail::subwoofer(speakers[i])) continue;
+            const auto& p = *speakers[i].position;
+            feeds.push_back({unit_vector(p.azimuth, p.elevation), i});
+        }
+    }
+
+    void pan(double azimuth, double elevation, double distance, std::span<double> out) const {
+        const auto position = unit_vector(azimuth, elevation, std::min(distance, 1.0));
+        detail::shepard_gains(feeds, [](const Feed&) { return true; }, position, 0, false, out);
+    }
+
+    void direct(const AdmDirectSpeaker& source, const ear::PolarSpeakerPosition& position,
+                std::span<double> out) const;
+};
+
 // Keep libear's channel order: its BS.2051 triangulations use canonical
 // indices. Map to the host order only when accumulating the output.
 struct PannerLayout {
-    ear::Layout layout;
+    std::variant<ear::Layout, PolarScene> layout;
     std::vector<std::size_t> target_indices;
     std::optional<detail::AdmScreenEdges> screen{};
     bool adm_allocentric{};
@@ -91,7 +128,14 @@ struct PannerProfile {
     bool system_j_tops;
 };
 
-std::optional<PannerLayout> panner_layout(const SpeakerLayout& target) {
+std::optional<PannerLayout> panner_layout(const SpeakerLayout& target, const EarRendererOptions& options) {
+    if (std::ranges::find(target, SpeakerRole::custom, &Speaker::role) != target.end()) {
+        if (!options.adapt_bed || target.size() > 64 || options.decorrelate ||
+            options.adm_allocentric || options.adm_allocentric_direct) return {};
+        std::vector<std::size_t> indices(target.size());
+        std::iota(indices.begin(), indices.end(), std::size_t{0});
+        return PannerLayout{PolarScene(target), std::move(indices)};
+    }
     static const PannerProfile profiles[] = {
         {"0+2+0", "0+2+0", {}, false},
         {"0+5+0", "0+5+0", {}, false},
@@ -274,18 +318,40 @@ static bool inside_angle_range(double x, double start, double end, double tol) {
     return (offset < -tol ? offset + 360.0 : offset) <= width + tol;
 }
 
-// Unit vector in the BS.2127 convention: azimuth left, elevation up, y front.
-static std::array<double, 3> unit_vector(double azimuth, double elevation, double distance = 1.0) {
-    const double a = azimuth * std::numbers::pi / 180.0, e = elevation * std::numbers::pi / 180.0;
-    return {-std::sin(a) * std::cos(e) * distance, std::cos(a) * std::cos(e) * distance,
-            std::sin(e) * distance};
-}
-
 static double separation(const std::array<double, 3>& a, const std::array<double, 3>& b) {
     return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 }
 
 namespace {
+
+// Physical objects, ADM endpoints and the HOA quadrature all use the
+// same point-source gains. The Panner owns the immutable geometry.
+struct PointCalculator {
+    const PolarScene* polar;
+    std::optional<ear::GainCalculatorObjects> ear_points;
+
+    explicit PointCalculator(const PannerLayout& profile)
+        : polar(std::get_if<PolarScene>(&profile.layout)) {
+        if (!polar) ear_points.emplace(std::get<ear::Layout>(profile.layout));
+    }
+
+    void calculate(double azimuth, double elevation, double gain, const AdmExtent& extent,
+                   double distance, std::vector<double>& direct, std::vector<double>& diffuse) {
+        if (polar) {
+            if (extent.width || extent.height || extent.depth) throw RenderError::unsupported_object_layout;
+            polar->pan(azimuth, elevation, distance, direct);
+            for (auto& g : direct) g *= gain;
+            return;
+        }
+        ear::ObjectsTypeMetadata metadata;
+        metadata.position = ear::PolarPosition{azimuth, elevation, distance};
+        metadata.gain = gain;
+        metadata.width = extent.width;
+        metadata.height = extent.height;
+        metadata.depth = extent.depth;
+        ear_points->calculate(metadata, direct, diffuse);
+    }
+};
 
 struct ObjectCalculator {
     using History = std::map<ElementId, std::vector<double>>;
@@ -311,19 +377,27 @@ struct ObjectCalculator {
     };
 
     explicit ObjectCalculator(const PannerLayout& profile)
-        : calculator(profile.layout), targets(profile.target_indices),
+        : calculator(profile), targets(profile.target_indices),
           direct(targets.size()), diffuse(targets.size()), screen(profile.screen) {
-        const auto& layout = profile.layout;
-        if (profile.adm_allocentric) allocentric.emplace();
-        if (profile.psr_5_1 || profile.psr_auto) psr_motion = std::make_unique<detail::psr::Motion>(profile.psr_auto);
-        for (std::size_t c = 0; c < layout.channels().size(); ++c) {
-            const auto& channel = layout.channels()[c];
-            if (channel.isLfe()) continue;
-            if (allocentric) allocentric->add(c, channel.name());
-            const auto p = channel.polarPosition();
-            loudspeakers.push_back({c, p.azimuth, p.elevation, unit_vector(p.azimuth, p.elevation)});
-            const auto n = channel.polarPositionNominal();
-            nominal.push_back({c, n.azimuth, n.elevation, unit_vector(n.azimuth, n.elevation)});
+        if (calculator.polar) {
+            for (const auto& feed : calculator.polar->feeds) {
+                const auto& p = *calculator.polar->speakers[feed.channel].position;
+                loudspeakers.push_back({feed.channel, p.azimuth, p.elevation, feed.direction});
+                nominal.push_back({feed.channel, p.azimuth, p.elevation, feed.direction});
+            }
+        } else {
+            const auto& layout = std::get<ear::Layout>(profile.layout);
+            if (profile.adm_allocentric) allocentric.emplace();
+            if (profile.psr_5_1 || profile.psr_auto) psr_motion = std::make_unique<detail::psr::Motion>(profile.psr_auto);
+            for (std::size_t c = 0; c < layout.channels().size(); ++c) {
+                const auto& channel = layout.channels()[c];
+                if (channel.isLfe()) continue;
+                if (allocentric) allocentric->add(c, channel.name());
+                const auto p = channel.polarPosition();
+                loudspeakers.push_back({c, p.azimuth, p.elevation, unit_vector(p.azimuth, p.elevation)});
+                const auto n = channel.polarPositionNominal();
+                nominal.push_back({c, n.azimuth, n.elevation, unit_vector(n.azimuth, n.elevation)});
+            }
         }
         groups = exclusion_groups(nominal);
         // Equally near loudspeakers resolve to the lowest absolute elevation,
@@ -336,7 +410,7 @@ struct ObjectCalculator {
         });
     }
 
-    ear::GainCalculatorObjects calculator;
+    PointCalculator calculator;
     std::optional<detail::AllocentricPanner> allocentric;
     std::vector<std::size_t> targets;
     std::vector<double> direct, diffuse;
@@ -442,13 +516,7 @@ struct ObjectCalculator {
     // nearer point source spreads and a source at the origin fills every direction.
     void calculate(double azimuth, double elevation, double gain, const AdmExtent& extent = {},
                    double distance = 1.0) {
-        ear::ObjectsTypeMetadata metadata;
-        metadata.position = ear::PolarPosition{azimuth, elevation, distance};
-        metadata.gain = gain;
-        metadata.width = extent.width;
-        metadata.height = extent.height;
-        metadata.depth = extent.depth;
-        calculator.calculate(metadata, direct, diffuse);
+        calculator.calculate(azimuth, elevation, gain, extent, distance, direct, diffuse);
     }
 
     bool reproduces_speaker_directions(const ear::Layout& layout) {
@@ -1208,8 +1276,8 @@ struct ObjectCalculator {
 // D = sum_p w_p G(p) Y(p)^T for the N3D real spherical harmonics Y of the
 // element's components (BS.2076-2 section 9.1), scaled so that the mean output
 // power sum_p w_p |D Y(p)|^2 is one, then each column converted from N3D to
-// the element's normalisation. The point source gains are libear's object
-// gains of a point at p, which BS.2127 defines by the same panner. EAR's
+// the element's normalisation. Each node uses the target's point panner
+// (libear on the named layouts, Shepard on custom arrays). EAR's
 // quadrature is a 5200-point spherical 100-design whose source does not state
 // terms of use; this one is computed: 51 Gauss-Legendre nodes in
 // sin(elevation) by 102 equally spaced azimuths, exact for spherical
@@ -1220,7 +1288,7 @@ struct HoaCalculator {
     };
 
     explicit HoaCalculator(const PannerLayout& profile)
-        : calculator(profile.layout), targets(profile.target_indices), channels(targets.size()) {
+        : calculator(profile), targets(profile.target_indices), channels(targets.size()) {
         constexpr int nodes = 51, azimuths = 2 * nodes;
         for (int i = 1; i <= nodes; ++i) {
             // Newton's method on the Legendre polynomial P_51 from the usual estimate.
@@ -1244,7 +1312,7 @@ struct HoaCalculator {
         }
     }
 
-    ear::GainCalculatorObjects calculator;
+    PointCalculator calculator;
     std::vector<std::size_t> targets; // Target index of each panner channel.
     std::size_t channels;
     std::vector<Node> quadrature;
@@ -1284,10 +1352,8 @@ struct HoaCalculator {
             gains.reserve(quadrature.size() * channels);
             std::vector<double> direct(channels), diffuse(channels);
             for (const auto& node : quadrature) {
-                ear::ObjectsTypeMetadata metadata;
-                metadata.position = ear::PolarPosition{node.azimuth, node.elevation, 1};
                 try {
-                    calculator.calculate(metadata, direct, diffuse);
+                    calculator.calculate(node.azimuth, node.elevation, 1, {}, 1, direct, diffuse);
                 } catch (const ear::invalid_argument&) {
                     throw RenderError::unsupported_hoa;
                 }
@@ -1454,13 +1520,73 @@ struct EarRenderer::Decorrelator {
 
 namespace {
 
+// A custom target has no common-pack downmix matrix. Keep exact labels,
+// then prefer a unique full-band speaker within the authored polar bounds.
+void PolarScene::direct(const AdmDirectSpeaker& source, const ear::PolarSpeakerPosition& p,
+                        std::span<double> out) const {
+    std::ranges::fill(out, 0.);
+    const auto& labels = source.speaker_labels;
+    if (source.common_pack_id && labels.empty()) throw RenderError::unsupported_adm_direct_speaker;
+    if (const auto low = detail::adm_lfe_role(source)) {
+        auto it = std::ranges::find(speakers, *low, &Speaker::role);
+        if (it == speakers.end() && *low == SpeakerRole::lfe2)
+            it = std::ranges::find(speakers, SpeakerRole::lfe, &Speaker::role);
+        if (it != speakers.end()) out[it - speakers.begin()] = 1;
+        return;
+    }
+    for (const auto& raw : labels) {
+        const auto label = detail::normalise_speaker_label(raw);
+        if (label.empty()) continue;
+        for (const auto& feed : feeds) {
+            const auto role = speakers[feed.channel].role;
+            // OOA nominal top pairs are U±030 in front and U±135 behind.
+            const bool rear = role == SpeakerRole::top_rear_left || role == SpeakerRole::top_rear_right;
+            if (detail::speaker_label(role, rear) == label) {
+                out[feed.channel] = 1;
+                return;
+            }
+        }
+    }
+    if (p.distance == 0) throw RenderError::undefined_physical_direction;
+    constexpr double tol = 1e-5;
+    const auto direction = unit_vector(p.azimuth, p.elevation);
+    if (source.distance_min.value_or(p.distance) <= 1 + tol && source.distance_max.value_or(p.distance) >= 1 - tol) {
+        double best = std::numeric_limits<double>::infinity(), next = best;
+        std::size_t channel{};
+        for (const auto& feed : feeds) {
+            const auto& q = *speakers[feed.channel].position;
+            if (q.elevation < source.elevation_min.value_or(p.elevation) - tol ||
+                q.elevation > source.elevation_max.value_or(p.elevation) + tol ||
+                (std::abs(q.elevation) < 90 - tol &&
+                 !inside_angle_range(q.azimuth, source.azimuth_min.value_or(p.azimuth),
+                                     source.azimuth_max.value_or(p.azimuth), tol))) continue;
+            const auto d = separation(feed.direction, direction);
+            if (d < best) {
+                next = best;
+                best = d;
+                channel = feed.channel;
+            } else next = std::min(next, d);
+        }
+        if (best + tol < next) {
+            out[channel] = 1;
+            return;
+        }
+    }
+    pan(p.azimuth, p.elevation, 1, out);
+}
+
 struct AdmDirectCalculator {
     explicit AdmDirectCalculator(const PannerLayout& profile)
-        : calculator(profile.layout), targets(profile.target_indices), gains(targets.size()), screen(profile.screen) {
-        if (profile.adm_allocentric_direct) allocentric.emplace(profile.layout, screen);
+        : polar(std::get_if<PolarScene>(&profile.layout)), targets(profile.target_indices),
+          gains(targets.size()), screen(profile.screen) {
+        if (const auto* layout = std::get_if<ear::Layout>(&profile.layout)) {
+            calculator.emplace(*layout);
+            if (profile.adm_allocentric_direct) allocentric.emplace(*layout, screen);
+        }
     }
 
-    ear::GainCalculatorDirectSpeakers calculator;
+    const PolarScene* polar;
+    std::optional<ear::GainCalculatorDirectSpeakers> calculator;
     std::optional<detail::AllocentricDirectPanner> allocentric;
     std::vector<std::size_t> targets;
     std::vector<double> gains;
@@ -1487,6 +1613,7 @@ struct AdmDirectCalculator {
             if (lock.vertical == top) position.elevation = screen->top_elevation;
             if (lock.vertical == bottom) position.elevation = screen->bottom_elevation;
         }
+        if (polar) return polar->direct(speaker, position, gains);
         if (speaker.azimuth_min) position.azimuthMin = *speaker.azimuth_min;
         if (speaker.azimuth_max) position.azimuthMax = *speaker.azimuth_max;
         if (speaker.elevation_min) position.elevationMin = *speaker.elevation_min;
@@ -1501,7 +1628,7 @@ struct AdmDirectCalculator {
         if (speaker.low_pass) metadata.channelFrequency.lowPass = *speaker.low_pass;
         if (speaker.high_pass) metadata.channelFrequency.highPass = *speaker.high_pass;
         try {
-            calculator.calculate(metadata, gains, [](const ear::Warning&) {});
+            calculator->calculate(metadata, gains, [](const ear::Warning&) {});
         } catch (const ear::adm_error&) {
             // The pinned calculator rejects an absent common-pack label before
             // resolving routes, and reports an origin only if fallback is needed.
@@ -1585,9 +1712,13 @@ void render_bed(const DirectSpeakers& bed, const SceneFrame& frame, RenderedAudi
         }
         const auto direction = detail::bed_direction(source, role);
         if (!direction) throw RenderError::missing_speaker;
-        ear::DirectSpeakersTypeMetadata metadata;
-        metadata.position = ear::PolarSpeakerPosition{direction->azimuth, direction->elevation, 1.};
-        fallback->calculator.calculate(metadata, fallback->gains, [](const ear::Warning&) {});
+        if (fallback->polar) {
+            fallback->polar->pan(direction->azimuth, direction->elevation, 1, fallback->gains);
+        } else {
+            ear::DirectSpeakersTypeMetadata metadata;
+            metadata.position = ear::PolarSpeakerPosition{direction->azimuth, direction->elevation, 1.};
+            fallback->calculator->calculate(metadata, fallback->gains, [](const ear::Warning&) {});
+        }
         for (std::size_t c = 0; c < fallback->targets.size(); ++c)
             if (fallback->gains[c] != 0.0)
                 add(fallback->targets[c], static_cast<float>(fallback->gains[c]));
@@ -1638,7 +1769,7 @@ struct EarRenderer::HoaDecoder : Panner<HoaCalculator> {
 EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::uint64_t epoch,
                          const EarRendererOptions& options)
     : target_(std::move(target)), sample_rate_(sample_rate), epoch_(epoch), adapt_bed_(options.adapt_bed) {
-    if (auto layout = panner_layout(target_)) {
+    if (auto layout = panner_layout(target_, options)) {
         layout->adm_allocentric = options.adm_allocentric;
         layout->adm_allocentric_direct = options.adm_allocentric_direct;
         layout->psr_5_1 = options.psr_5_1;
@@ -1648,9 +1779,10 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
         }
         if (options.screen) layout->screen = detail::adm_screen_edges(*options.screen);
         auto profile = std::make_shared<const PannerLayout>(std::move(*layout));
+        const auto* named = std::get_if<ear::Layout>(&profile->layout);
         try {
             auto panner = std::make_unique<ObjectPanner>(profile);
-            if (panner->get().reproduces_speaker_directions(profile->layout)) {
+            if (!named || panner->get().reproduces_speaker_directions(*named)) {
                 objects_ = std::move(panner);
                 hoa_ = std::make_unique<HoaDecoder>(profile, options.hoa_playback_distance_m);
             }
@@ -1659,7 +1791,7 @@ EarRenderer::EarRenderer(SpeakerLayout target, std::uint32_t sample_rate, std::u
             // bed routing remains available on this validated target.
         }
         if (options.decorrelate)
-            decorrelator_ = std::make_unique<Decorrelator>(profile->layout, profile->target_indices, target_.size());
+            decorrelator_ = std::make_unique<Decorrelator>(*named, profile->target_indices, target_.size());
         adm_direct_ = std::make_unique<AdmDirectPanner>(std::move(profile));
     }
 }

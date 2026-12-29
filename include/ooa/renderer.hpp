@@ -39,6 +39,8 @@ struct EarRendererOptions {
     bool decorrelate = false;
     // Preserve identity matches and route missing bed channels by direction
     // on qualified loudspeaker layouts. LFE needs a dedicated output.
+    // With at least one custom ID, enable the OOA equal-power panner on
+    // 1..64 feeds. This supports point sources, direct beds and HOA.
     bool adapt_bed = false;
     // Common physical or virtual loudspeaker radius in metres, 0.1 to 100.
     // Zero leaves it unspecified. HOA with nonzero nfc_ref_dist then
@@ -74,10 +76,11 @@ public:
     // after drain or a successful flush, until reset.
     [[nodiscard]] OOA_CPP_PUBLIC std::unique_ptr<EarRenderer> clone(std::uint64_t new_epoch) const;
 
-    // Any valid target admits identity-matched DirectSpeakers. Polar point
-    // objects require a qualified role set and measured unit response at each
-    // installed speaker direction. An uncovered source direction can still
-    // return unsupported_object_layout for that frame.
+    // Any valid target admits identity-matched DirectSpeakers. Named
+    // layouts qualify by measured unit response at each speaker direction.
+    // Custom arrays require adapt_bed and share power at coincident feeds.
+    // An uncovered direction or unsupported extent can still return
+    // unsupported_object_layout for that frame.
     [[nodiscard]] OOA_CPP_PUBLIC bool supports_objects() const noexcept;
     // Higher-order Ambisonics elements decode on the targets that admit
     // objects (BS.2127 AllRAD design over the same point source panner);

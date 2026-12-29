@@ -93,6 +93,16 @@ void check_reader(const std::filesystem::path& path) {
     check_render(*renderer.renderer, *first, 0.25f, -0.5f);
     renderer.renderer->reset(9);
     check_render(*renderer.renderer, *later, -0.25f, 0.5f);
+
+    // Reuse the retained BW64 channels on a non-standard installation.
+    const ooa::SpeakerLayout target{{ooa::SpeakerRole::custom, ooa::PolarPosition{-30, 0, 2}, 9},
+                                    {ooa::SpeakerRole::custom, ooa::PolarPosition{0, 45, 1}, 4},
+                                    {ooa::SpeakerRole::custom, ooa::PolarPosition{30, 0, 3}, 2}};
+    auto array = ooa::EarRenderer::create(target, metadata->sample_rate, 9, {.adapt_bed = true});
+    check(array.renderer && array.renderer->supports_adm_direct_speakers(), "custom speaker setup failed");
+    const auto output = array.renderer->process(*later);
+    check(output.audio && output.audio->planes == std::vector<std::vector<float>>{{.5f}, {0}, {-.25f}},
+          "incorrect ADM channel directions on a custom installation");
 }
 
 void check_xml_error(const std::filesystem::path& path) {
