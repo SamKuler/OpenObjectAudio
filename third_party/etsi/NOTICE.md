@@ -1,9 +1,10 @@
 # ETSI table inputs
 
-The SDK records the components used in this build in
-`share/OpenObjectAudio/licenses/manifest.json`. The standalone stream tools
-store individual receipts in `share/OOAStreams/<component>/`. Each receipt
-identifies the specification, source, input digest and generated table digests.
+The SDK lists its table inputs in `share/OpenObjectAudio/licenses/manifest.json`.
+For the standalone stream tools, see `share/OOAStreams/dependencies.json`.
+Both records identify the specification, source, input digest and generated
+table digests. The tools also retain individual DTS and AC-4 receipts in
+`share/OOAStreams/<component>/` for the enabled decoders.
 
 - `etsi` — ETSI TS 103 420 V1.2.1 (2018-10), Annex A.1 and clause 7.4.
   The JOC Huffman tables and QWIN prototype coefficients are derived from
