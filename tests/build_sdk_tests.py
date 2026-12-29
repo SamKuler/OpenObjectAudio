@@ -1682,6 +1682,12 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(build_sdk.BuildError, "backend receipt"):
             self.package("unknown")
 
+    def test_adm_zlib_material_requires_its_receipt_without_sofa(self):
+        self.sdk = self.sdk.rename(self.install / "full-release")
+        self.write_report(features=["adm_read"], materials={"zlib": {"sha256": "a" * 64}})
+        with self.assertRaisesRegex(build_sdk.BuildError, "zlib"):
+            self.package("missing-receipt")
+
     def test_sofa_cli_uses_the_shared_zlib_and_the_recorded_licenses(self):
         self.sdk = self.sdk.rename(self.install / "full-release")
         share = self.sdk / "share/OpenObjectAudio"

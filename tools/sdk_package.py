@@ -87,6 +87,8 @@ def check_reader_notices(root: Path, metadata: dict, files: dict[str, str]) -> b
             raise BuildError(f"{component} license in {directory} differs from its receipt")
 
     zlib = metadata["dependencies"].get("zlib")
+    if "zlib" in materials and not zlib:
+        raise BuildError("missing zlib receipt for the ADM reader")
     if zlib:
         check_license("zlib", zlib, "share/OpenObjectAudio/licenses")
     cli = "share/OpenObjectAudio/cli-licenses"
