@@ -69,8 +69,68 @@ def mixed_downmix(seq, index):
             packet(2, True, seq, index=index, wet=True))
 
 
+def dual_group(seq, index, *, mixed, standard=True):
+    from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC, ISF_CONTINUE, bed_mask, isf_config
+    from fixtures.ac4_main import direct, elements
+
+    # Four ISF signals, optional wet matrix, a split L/R/C/LFE | Ls/Rs/LFE2 bed and a point.
+    mask = bed_mask(0x20f if standard else 0x1003f, standard=standard)
+    roles = (isf_config(0), ISF_CONTINUE, mask, BED_CONTINUE, DYNAMIC)
+    group = direct(seq, (2, 2, 3, 2, 1), roles, index=index, bed_lfe_lane=(2, 3), offset=7+seq)
+    if mixed:
+        group.lanes.insert(2, elements(packet(2, False, seq, index=index, wet=True), index=index).lanes[0])
+    return group
+
+
 class AdaptiveCli(AjocFile):
     kind = 'ac4-ajoc-adaptive'
+
+    def test_main_dual_lfe_qmf(self):
+        from ac4_adaptive_core import check_pcm, plane
+        from fixtures.ac4_main import channels, unit
+
+        # Direct spectra are constant across the three AUs. The two
+        # independent LFE bins have different frequencies and polarities.
+        for index in (11, 13):
+            raw = b''.join(unit(i, (dual_group(i, index, mixed=True), channels(i, 1, index=index)),
+                                refs=(1, 0), index=index, reverse=True, gains=gains)
+                           for i, gains in enumerate(((24, 12), 'keep', (0, 63))))
+            report, pcm = self.run_file(raw, kind='ac4-main')
+            self.assertEqual((report['lfe_signal_index'], report['lfe2_signal_index'], report['channels'],
+                              report['channel_signal_mask'], report['direct_object_count'],
+                              report['ajoc_downmix_count']), (0, 1, 17, 12, 12, 2))
+            lows = [channel_plane(index, coeffs) for coeffs in ((32,), (0, 0, -16))]
+            stereo = [plane(k, index, (0, 1, 2)) for k in (1, 2)]
+            levels = (8, -4, 16, -2, 1, -.25, .125, 4, -2, 8)
+            direct = [channel_plane(index, (0,)*(k % 7 + 1) + (level,)) for k, level in enumerate(levels)]
+            rows = [*lows, *stereo, *direct[:4], *reference(2, False, index, True), *direct[4:]]
+            cut = 4096 if index == 13 else 2*TICKS[index]//5
+            expected = []
+            for ch, row in enumerate(rows):
+                cas = ch in (2, 3)
+                gain = 10**((-6 if cas else -3)/20)
+                expected.append([x * (gain if n < cut else int(cas)) for n, x in enumerate(row)])
+            check_pcm(self, struct.unpack(f'<{len(pcm)//4}f', pcm), expected)
+
+    def test_main_dual_lfe_movie(self):
+        from ac4_direct_substreams_mp4 import fragmented
+        from ac4_hfr_movie import track
+        from fixtures.ac4_main import dsi, elements, fragments
+
+        frames = [p for i in (0, 1, 0) for p in fragments(
+            i, (elements(packet(2, False, i, index=3), index=3), dual_group(i, 3, mixed=False)),
+            index=11, fraction=4, reverse=True)]
+        kind = 'ac4-ajoc-main'
+        report, pcm = self.run_file(b''.join(frames), kind=kind)
+        self.assertEqual((report['channels'], report['lfe_signal_index'], report['lfe2_signal_index']), (15, 0, 1))
+        # DSI E.15 retains each continuation's type. An edit crosses
+        # the splice into the second movie fragment.
+        record = dsi(11, 4, (((2, 3, 4),), tuple((0, 0, flag) for flag in (2, 2, 8, 8, 4))))
+        edits = [(155, 3190*5)]
+        for movie in (track(frames, 11, 4, dsi=record, movie_scale=240000, edits=edits),
+                      fragmented(frames, 11, 4, dsi=record, splits=(8,), edits=edits)):
+            _, cut = self.run_file(movie, '--coded-stream', '1', '--timeline', 'movie', kind=kind)
+            self.assertEqual(cut, pcm[3190*60:3221*60])
 
     def test_main_mixed_downmix_signals(self):
         from ac4_adaptive_core import check_pcm, plane
@@ -747,6 +807,111 @@ class AdaptiveCli(AjocFile):
 
 
 class AdaptiveHost(unittest.TestCase):
+    def test_main_dual_lfe_fragmented_updates(self):
+        from fixtures.ac4_main import channels, fragments
+
+        # A stereo channel group precedes the direct bed in presentation
+        # order. The wet matrix has a different update clock from the bed.
+        frames = [p for i in range(3) for p in fragments(
+            i, (dual_group(i, 3, mixed=True, standard=False), channels(i, 1, index=3)),
+            index=11, fraction=4, refs=(1, 0), reverse=True)]
+        options = dict(ajoc='main', grouped_channels=True, bind_slots=True, hfr=True)
+        with library.ac4_reader(**options) as old:
+            with self.assertRaises(ooa.Error) as error:
+                list(old.decode(frames))
+            self.assertEqual(error.exception.status_name, 'unsupported')
+        with library.ac4_reader(**options, direct_dual_lfe=True) as r:
+            raw = b''.join(frames)
+            blocks = list(r.decode(raw[i:i+3] for i in range(0, len(raw), 3)))
+            r.reset(epoch=0)
+            self.assertEqual(list(r.decode(frames, preroll=1)), blocks[1:])
+        self.assertEqual([b.frames for b in blocks], [1601, 1602, 1601])
+        for i, b in enumerate(blocks):
+            self.assertEqual((b.access_unit, b.lookahead_access_units, b.channels, b.lfe_count,
+                              b.channel_signal_mask), (4*i, 7, 17, 2, 12))
+            self.assertEqual([(s.bed_instance, s.bed_role) for s in b.slots if s.kind == 2],
+                             [(1, 3), (1, 16), (0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 4), (1, 5)])
+            self.assertEqual([(s.isf_ring, s.isf_number) for s in b.slots[4:8]],
+                             [(0, 1), (0, 2), (0, 3), (1, 1)])
+            self.assertEqual([s.dynamic_ordinal for s in b.slots if s.kind == 4], list(range(4)))
+            when, ramp = ((53, 1536), (39, 512), (117, 1536))[i]
+            self.assertEqual([(u.signal_index, u.sample_offset, u.ramp_samples) for u in b.object_updates],
+                             [(2, 0, 0), (3, 0, 0)] +
+                             [(ch, 7+i, 512) for ch in (0, 1, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16)] +
+                             [(ch, when, ramp) for ch in (8, 9, 10)])
+            for u, db in zip(b.object_updates[2:14], (8, 11, 1, 2, 3, 4, 5, 6, 7, 9, 10, 0), strict=True):
+                self.assertAlmostEqual(u.gain, 10**(-db/20), delta=1e-14)
+        caps = library.capabilities()
+        if caps['isf'] and caps['oamd_render'] and library.can_render_adm_allocentric():
+            from ooa.ac4_scene import render_objects
+            for b, rendered in zip(blocks, render_objects(library, blocks, layout='5.1'), strict=True):
+                left, right = b.pcm[::17], b.pcm[1::17]
+                for n, value in enumerate(rendered.planes[3]):
+                    phase = min(1, max(0, (b.start_sample+n-6)/513))
+                    target = left[n] * 10**(-8/20) + right[n] * 10**(-11/20)
+                    self.assertAlmostEqual(value, phase*target, delta=2e-8)
+
+    def test_main_dual_lfe_group_splice(self):
+        from fixtures.ac4_main import channels, elements, unit
+
+        # Both short segments are still in QMF lookahead at the splice.
+        # Move the bed from a mixed group into a separate direct group,
+        # changing its gain, instance and position relative to the CAS.
+        mixed, separate = [], []
+        for i in (0, 1):
+            pair = channels(i, 1, index=12)
+            matrix = elements(packet(2, False, i, index=12, wet=True), index=12)
+            mixed.append(unit(i, (pair, dual_group(i, 12, mixed=True)), index=12, gains=(0, 24)))
+            separate.append(unit(i, (dual_group(i, 12, mixed=False), matrix, pair), index=12, reverse=True,
+                                 config=5, classifiers=(1, 1, 4), gains=(12, 24, 0)))
+        with library.ac4_reader(ajoc='main', grouped_channels=True, bind_slots=True, direct_dual_lfe=True) as r:
+            blocks = list(r.decode(mixed+separate))
+            self.assertEqual([b.start_sample for b in blocks], [0, 400, 800, 1200])
+            for k, segment in enumerate((mixed, separate)):
+                r.reset()
+                for b, fresh in zip(blocks[2*k:2*k+2], r.decode(segment), strict=True):
+                    self.assertEqual((b.pcm, b.slots, b.object_updates), (fresh.pcm, fresh.slots, fresh.object_updates))
+                    self.assertEqual(b.channel_signal_mask, (12, 3 << 15)[k])
+                    self.assertEqual([s.bed_instance for s in b.slots[:2]], [1-k]*2)
+        for a, b in zip(blocks[:2], blocks[2:], strict=True):
+            for ch in (0, 1):
+                self.assertTrue(any(a.pcm[ch::17]))
+                self.assertLess(max(abs(x * 10**(3/20) - y) for x, y in zip(a.pcm[ch::17], b.pcm[ch::17])), 2e-8)
+
+    def test_main_dual_lfe_sources(self):
+        from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC_LFE, bed_mask
+        from fixtures.ac4_main import channels, direct, elements, unit
+
+        bed = direct(0, (3, 2), (bed_mask(0x20f), BED_CONTINUE), bed_lfe_lane=(0, 1))
+        ajoc = elements(packet(2, False, 0))
+        with library.ac4_reader(ajoc='main', bind_slots=True, direct_dual_lfe=True) as r:
+            b, = r.decode([unit(0, (ajoc, bed), compat=2)])
+            self.assertEqual((b.lfe_count, b.channels, b.channel_signal_mask), (2, 10, 0))
+            self.assertEqual([s.bed_role for s in b.slots[:2]], [3, 16])
+        with library.ac4_reader(ajoc='main', bind_slots=True, direct_dual_lfe=True, wide_objects=True) as r:
+            rows = elements(routed_packet(2, False, 0, (0, 1)*12 + (0,)))
+            wide, = r.decode([unit(0, (rows, bed))])
+            self.assertEqual((wide.channels, wide.lfe_count, len(wide.object_updates)), (32, 2, 32))
+            for i in range(2):
+                self.assertEqual(wide.pcm[i::32], b.pcm[i::10])
+            self.assertEqual(wide.pcm[31::32], b.pcm[9::10])
+        low = direct(0, (1,), (DYNAMIC_LFE,))
+        displaced = direct(0, (2, 3), (bed_mask(0x20f), BED_CONTINUE), bed_lfe_lane=(0, 1))
+        with library.ac4_reader(ajoc='main', grouped_channels=True, bind_slots=True, direct_dual_lfe=True) as r:
+            for groups in ((low, low), (low, channels(0, 4)), (low, elements(packet(2, True, 0))),
+                           (bed, low), (bed, bed), (displaced, ajoc)):
+                with self.assertRaises(ooa.Error) as error:
+                    list(r.decode([unit(0, groups)]))
+                self.assertEqual(error.exception.status_name, 'unsupported')
+                r.reset()
+            # Same bed next to channel-coded stereo. Its second lane
+            # carries only LFE2; the first now contains both surrounds.
+            compact = direct(0, (5, 0), (bed_mask(0x20f), BED_CONTINUE), bed_lfe_lane=(0, 1))
+            cas, = r.decode([unit(0, (channels(0, 1), compact))])
+            self.assertEqual((cas.lfe_count, cas.channels, cas.channel_signal_mask), (2, 9, 12))
+            for src, dest in zip((0, 1, 5, 6, 7, 8, 9), (0, 1, 4, 5, 6, 7, 8), strict=True):
+                self.assertEqual(b.pcm[src::10], cas.pcm[dest::9])
+
     def test_main_direct_bed_with_interleaved_matrices(self):
         from dataclasses import replace
         from ac4_group_timing import UMX_GROUP, UP, properties

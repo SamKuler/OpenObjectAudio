@@ -7,7 +7,7 @@ from ac4_direct_substreams import CODES, index_bits, packet
 from ac4_direct_substreams_mp4 import METADATA, default_cuts
 from ac4_mp4 import bits, dsi_v1
 from fixtures.ac4_associated import _program
-from fixtures.ac4_direct import DYNAMIC_LFE, audio, updates
+from fixtures.ac4_direct import BED_CONTINUE, DYNAMIC_LFE, audio, updates
 from fixtures.ac4_grouped_channels import audio_metadata, channel_descriptor
 from fixtures.ac4_hfr import _source
 
@@ -41,10 +41,11 @@ def channels(seq, mode, *, index=13, config=0, metadata=None):
 def direct(seq, counts, roles, *, index=13, bed_lfe_lane=None, offset=7, distribute=False, oamd=None):
     if oamd is None:
         oamd = updates(counts, roles, not seq, offset=offset, distribute=distribute, bed_lfe_lane=bed_lfe_lane)
+    low = bed_lfe_lane if isinstance(bed_lfe_lane, tuple) else (bed_lfe_lane,)
     lanes = []
     first = 1
     for i, (count, role) in enumerate(zip(counts, roles)):
-        data = audio(first, count, index, i == bed_lfe_lane or role == DYNAMIC_LFE)
+        data = audio(first, count, index, i in low or role == DYNAMIC_LFE, lfe2=role == BED_CONTINUE)
         descriptor = [(0, 1), (CODES[count], 3)] + role + [(0, 2)]
         lanes.append((descriptor, not seq, pack('>H', 2 * len(data)) + data + METADATA))
         first += count

@@ -310,8 +310,8 @@ class Config(C.Structure):
             raise ValueError("direct_qmf requires direct_objects")
         if direct_lfe and not direct_objects:
             raise ValueError("direct_lfe requires direct_objects")
-        if direct_dual_lfe and not (direct_lfe and bind_slots):
-            raise ValueError("direct_dual_lfe requires direct_lfe=True and bind_slots=True")
+        if direct_dual_lfe and not (bind_slots and (direct_lfe or ajoc == "main")):
+            raise ValueError("direct_dual_lfe requires bind_slots=True and either direct_lfe=True or ajoc='main'")
         if qin_order and ajoc != "adaptive_core":
             raise ValueError("qin_order requires ajoc='adaptive_core'")
         bound = bind_oamd or ajoc not in (None, "core")
@@ -366,7 +366,11 @@ class Config(C.Structure):
                 raise CapabilityError("ac4_ajoc_wide_objects", recognized=library.abi >= (1, 119))
             config.required_flags |= AC4_WIDE_OBJECTS
         if direct_dual_lfe:
-            if not library.can_decode_ac4_direct_dual_lfe():
+            if ajoc == "main":
+                info = library._probe(FEATURES.index("ac4_ajoc_main"), required_flags=AC4_DIRECT_DUAL_LFE)
+                if info is None or not info.supported:
+                    raise CapabilityError("ac4_main_dual_lfe", recognized=info is not None)
+            elif not library.can_decode_ac4_direct_dual_lfe():
                 raise CapabilityError("ac4_direct_dual_lfe", recognized=library.abi >= (1, 115))
             config.required_flags |= AC4_DIRECT_DUAL_LFE
         if allow_distributed_beds:
@@ -457,6 +461,8 @@ class Ac4Reader(_PcmReader[Ac4Block]):
     contain direct objects alone or mix channel groups and object groups.
     Each channel group is a separate fixed bed with unit routing gains.
     The leading LFE can belong to a channel group or an object group.
+    In 'main', set direct_dual_lfe=True to accept the two low-frequency
+    channels of one direct bed. The pair occupies signals 0 and 1.
     'adaptive_core' delivers the downmix with its own OAMD on the same
     clock at all rates. Only this mode accepts qin_order=True, required for
     four or more full-band signals in matrix input order (ABI 1.73).

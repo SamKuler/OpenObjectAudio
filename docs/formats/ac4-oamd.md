@@ -51,7 +51,7 @@ with library.ac4_reader(ajoc="wet", bind_slots=True, wide_objects=True) as reade
         consume(block.start_sample, block.frames, block.channels, block.slots, block.pcm)
 ```
 
-上表的创建选项均带 `OOA_AC4_` 前缀。直接编码沿用 `DIRECT_LFE` 与 `DIRECT_DUAL_LFE` 的要求，最多交付 32 路。A-JOC Full 含独立 LFE 时最多交付 31 路。自适应 Core 仍受 4 位下混数量字段限制，最多 16 路全频信号。按实际 `channels` 读取每个采样点，按 `object_update_count` 读取更新。最多 7 个更新时刻的 32 路编码帧可交付 224 条更新。超过 30 路全频的级别 7 输入返回 `unsupported`，超出较低兼容级别声明的码流返回 `corrupt`。
+上表的创建选项均带 `OOA_AC4_` 前缀。直接编码沿用 `DIRECT_LFE` 与 `DIRECT_DUAL_LFE` 的要求，最多交付 32 路。纯 A-JOC Full 含独立 LFE 时最多交付 31 路。[主节目](ac4-ajoc.md#主节目的双低频)启用直接声床双低频后最多交付 32 路。自适应 Core 仍受 4 位下混数量字段限制，最多 16 路全频信号。按实际 `channels` 读取每个采样点，按 `object_update_count` 读取更新。最多 7 个更新时刻的 32 路编码帧可交付 224 条更新。超过 30 路全频的级别 7 输入返回 `unsupported`，超出较低兼容级别声明的码流返回 `corrupt`。
 
 文件工具用 `--assignment declared` 或 `--assignment distributed` 选择该范围。实际交付超过 17 路全频信号时，摘要附加 `wide_objects=true`。SR15.9.5.1 的 30 个槽位按 M1–M15、U1–U9、L1–L5、Z1 排列，若有独立低频，则从低频之后开始编号。扬声器混音另需[对应的 ISF 矩阵](ac4-scene.md#声床与-isf-路由)。
 

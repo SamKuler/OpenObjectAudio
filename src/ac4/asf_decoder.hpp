@@ -20,6 +20,16 @@
 
 namespace ooa::ac4 {
 
+// Source positions of the low-frequency signals before moving them
+// ahead of the full-band signals in their original relative order.
+struct LfeOrder {
+    std::optional<unsigned> first, second;
+    bool operator==(const LfeOrder&) const = default;
+    unsigned count() const noexcept { return first.has_value() + second.has_value(); }
+    unsigned output(unsigned source) const noexcept;
+    void reorder(std::vector<OamdSlot>& slots) const;
+};
+
 // SIMPLE/ASF. A worker supplies the validated directory and its complete
 // sync frame or MP4 sample. Conversion needs the following frame's leading samples.
 class AsfDecoder {
@@ -214,7 +224,7 @@ private:
     // DRC and the first substream stay in config_.
     std::vector<ToolConfig> lane_configs_;
     std::vector<unsigned> widths_; // Coded signals per substream in the current segment.
-    std::optional<unsigned> lfe_; // Direct transform plane or A-JOC output before reordering.
+    LfeOrder lfe_; // Direct transform, substream QMF or programme order before reordering.
     std::vector<OamdSlot> bound_slots_; // Coded identities for one continuous segment.
     OamdState oamd_;
     std::optional<Resampler> resampler_;

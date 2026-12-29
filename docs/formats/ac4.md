@@ -255,7 +255,7 @@ ooa streams decode ac4-objects-qmf movie.mp4 signals-qmf.f32le --coded-stream 1 
 
 例如 `0x20f` 声床的声明顺序为 `L R C LFE` 和 `Ls Rs LFE2`。读取器按各子流的首个低频元素分别解码，按声明次序绑定 OAMD，最后将 PCM、槽位和更新一起重排成 `LFE LFE2 L R C Ls Rs`。物理载荷顺序由 `substream_index` 决定。见[分路参考](../../tests/ac4_objects_host.py)和[节目切换](../../tests/ac4_direct_substreams.py)。
 
-`ooa streams decode ac4-objects` 和 `ac4-objects-qmf` 在 `--assignment declared` 或 `--assignment distributed` 下识别双低频，摘要给出 `lfe_signal_index=0` 和 `lfe2_signal_index=1`。C 和 Python 另需显式启用[双低频绑定](../HOST_API.md#ac-4-的-c-接口)。单独声明 LFE2、两个独立床各带 LFE、多条动态子流各带 `b_lfe` 和仅含低频的组返回 `unsupported`。
+`ooa streams decode ac4-objects` 和 `ac4-objects-qmf` 在 `--assignment declared` 或 `--assignment distributed` 下识别双低频，摘要给出 `lfe_signal_index=0` 和 `lfe2_signal_index=1`。C 和 Python 另需显式启用[双低频绑定](../HOST_API.md#ac-4-的-c-接口)。搭配 A-JOC 或声道组时，使用[主节目的双低频入口](ac4-ajoc.md#主节目的双低频)。单独声明 LFE2、两个独立床各带 LFE、多条动态子流各带 `b_lfe` 和仅含低频的组返回 `unsupported`。
 
 ### 多子流直接对象
 

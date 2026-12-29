@@ -568,15 +568,19 @@ ooa_status OOA_CALL ac4_create(const ooa_ac4_config* config, ooa_ac4_reader** ou
     if ((flags & OOA_AC4_BIND_DIVERGENCE) && !(flags & OOA_AC4_BIND_ZONES)) return OOA_INVALID_ARGUMENT;
     if ((flags & (OOA_AC4_BIND_ZONES | OOA_AC4_OAMD_LAYOUT_TRIM)) && !(flags & (OOA_AC4_BIND_OAMD | ajoc_objects)))
         return OOA_INVALID_ARGUMENT;
-    const auto main_options = (flags & OOA_AC4_AJOC_MAIN) ? flags & OOA_AC4_GROUPED_CHANNELS : 0u;
+    // Main already binds slots and accepts one LFE. The dual flag opts
+    // into a second low-frequency signal from the same direct bed.
+    const auto main_options = (flags & OOA_AC4_AJOC_MAIN) ?
+        flags & (OOA_AC4_GROUPED_CHANNELS | OOA_AC4_DIRECT_DUAL_LFE) : 0u;
     if ((flags & ajoc_flags) &&
         !std::has_single_bit(flags & ~(ajoc_options | spatial_options | OOA_AC4_HFR | main_options)))
         return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_OBJECTS) && (flags & channel_flags))
         return OOA_INVALID_ARGUMENT;
-    if ((flags & direct_options) && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;
+    const auto direct = flags & direct_options & ~main_options;
+    if (direct && !(flags & OOA_AC4_DIRECT_OBJECTS)) return OOA_INVALID_ARGUMENT;
     if ((flags & OOA_AC4_DIRECT_BIND_SLOTS) && !(flags & OOA_AC4_BIND_OAMD)) return OOA_INVALID_ARGUMENT;
-    if ((flags & OOA_AC4_DIRECT_DUAL_LFE) && (!(flags & OOA_AC4_DIRECT_LFE) || !(flags & OOA_AC4_DIRECT_BIND_SLOTS)))
+    if ((direct & OOA_AC4_DIRECT_DUAL_LFE) && (!(flags & OOA_AC4_DIRECT_LFE) || !(flags & OOA_AC4_DIRECT_BIND_SLOTS)))
         return OOA_INVALID_ARGUMENT;
     if (c.input_mode > OOA_BYTE_STREAM) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF

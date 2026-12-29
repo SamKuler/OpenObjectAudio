@@ -12,6 +12,18 @@
 #include <utility>
 
 namespace ooa::ac4 {
+
+unsigned LfeOrder::output(unsigned source) const noexcept {
+    if (source == first) return 0;
+    if (source == second) return 1;
+    return source + (source < first) + (source < second);
+}
+
+void LfeOrder::reorder(std::vector<OamdSlot>& slots) const {
+    if (first) std::rotate(slots.begin(), slots.begin() + *first, slots.begin() + *first + 1);
+    if (second) std::rotate(slots.begin() + 1, slots.begin() + *second, slots.begin() + *second + 1);
+}
+
 namespace {
 using namespace std::string_view_literals;
 constexpr unsigned object_tracks[]{0, 6, 8, 10}; // Part 2 Table 55.
@@ -52,9 +64,9 @@ AsfDecoder::Result check_lanes(const AsfDecoder::Input& input, const Ac4Group& g
         // Only a continuation inherits a named LFE2. Independent b_lfe
         // flags do not identify a pair (§6.3.2.10.4–6).
         if (a.lfe) {
-            if (low && ajoc) return {"unsupported AC-4 A-JOC group with several LFE signals"};
             if (low && !(dual_lfe && a.direct_assignment.kind == Ac4DirectAssignment::Kind::bed_continuation))
-                return {"unsupported AC-4 direct object group with several LFE signals"};
+                return {ajoc ? "unsupported AC-4 A-JOC group with several LFE signals"sv
+                             : "unsupported AC-4 direct object group with several LFE signals"sv};
             low = true;
         }
         const auto slot = *a.substream_index;
@@ -91,10 +103,7 @@ unsigned total_objects(const Ac4Group& group) {
 // In a group with A-JOC each lane has its own QMF bank. Its LFE
 // comes out first, even for a direct bed with an LFE later in table order.
 struct ObjectLfe {
-    std::optional<unsigned> spectrum; // Direct-only groups reorder before QMF.
-    std::optional<unsigned> bank;
-    std::optional<unsigned> metadata;
-    std::optional<unsigned> second; // Last in both ASF and table order of its lane.
+    LfeOrder spectrum, bank, metadata;
 };
 
 ObjectLfe object_lfe(const Ac4Group& group, bool core) {
@@ -103,23 +112,20 @@ ObjectLfe object_lfe(const Ac4Group& group, bool core) {
     for (const auto& a : group.audio) {
         const auto width = core && a.ajoc ? a.ajoc_downmix_count : a.object_count;
         if (a.lfe) {
-            if (lfe.bank) lfe.second = base + width - 1;
-            else {
-                if (!a.ajoc) lfe.spectrum = base + width - 1;
-                lfe.bank = base;
-                lfe.metadata = base + a.direct_assignment.lfe_index().value_or(0);
+            if (lfe.bank.first) {
+                // Table 64/65 puts LFE2 last in the continuation.
+                // Its separate QMF bank puts it ahead of that lane's rows.
+                lfe.spectrum.second = lfe.metadata.second = base + width - 1;
+                lfe.bank.second = base;
+            } else {
+                if (!a.ajoc) lfe.spectrum.first = base + width - 1;
+                lfe.bank.first = base;
+                lfe.metadata.first = base + a.direct_assignment.lfe_index().value_or(0);
             }
         }
         base += width;
     }
     return lfe;
-}
-
-unsigned lfe_first(unsigned i, std::optional<unsigned> first, std::optional<unsigned> second) {
-    if (!first) return i;
-    if (i == *first) return 0;
-    if (i == second) return 1;
-    return i + (i < *first) + (second && i < *second);
 }
 
 // An embedded and a legacy presentation can share the same TOC.
@@ -331,6 +337,7 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
     std::vector<Coding> coding;
     std::vector<bool> seen(input.info.substreams.size());
     bool main = !p.config || p.config == 0;
+    bool has_lfe2{};
     ObjectPresentation signals;
     for (const auto index : p.groups) {
         const auto& group = input.info.groups[index];
@@ -351,12 +358,17 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
             if (seen[*a.substream_index]) return {"unsupported repeated AC-4 main audio substream"};
             seen[*a.substream_index] = true;
             signals.add(a);
+            // The TOC infers this mono element only from the preceding
+            // direct bed mask. Each lane's table coverage is checked at binding.
+            if (a.lfe && a.direct_assignment.kind == Ac4DirectAssignment::Kind::bed_continuation)
+                has_lfe2 = true;
         }
     }
     if (!main || (!signals.rows && !signals.direct))
         return {"unsupported AC-4 main presentation without required object content"};
     if (!grouped_channels && !signals.rows) return {"unsupported AC-4 main presentation without A-JOC"};
-    if (signals.lfe + signals.channel_lfe > 1)
+    const auto lows = signals.lfe + signals.channel_lfe;
+    if (lows > (allow_direct_dual_lfe_ && has_lfe2 ? 2u : 1u))
         return {"unsupported AC-4 main presentation with several LFE signals"};
     // Table 55 counts channels and direct signals against tracks,
     // separately from the A-JOC rows. Bound the final host stride too.
@@ -381,8 +393,7 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
             if (rate_ != frame.sample_rate || transmission_index_ != frame.frame_rate_index ||
                 fraction_ != p.rate_fraction)
                 return {"unsupported AC-4 main programme clock change"};
-            if (signals.rows + pass_through != channels_ - lfe_.has_value() ||
-                signals.lfe + signals.channel_lfe != lfe_.has_value())
+            if (signals.rows + pass_through != channels_ - lfe_.count() || lows != lfe_.count())
                 return {"unsupported AC-4 output layout change"};
             phase = previous.clock_;
             close_main_segment();
@@ -398,6 +409,7 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
             decoder.shape_ = Ac4Audio{.lfe = signals.lfe != 0, .ajoc_static_downmix = signals.fixed};
             decoder.allow_hfr_ = allow_hfr_;
             decoder.allow_direct_lfe_ = true;
+            decoder.allow_direct_dual_lfe_ = allow_direct_dual_lfe_;
             decoder.allow_wide_objects_ = allow_wide_objects_;
             decoder.allow_distributed_beds_ = allow_distributed_beds_;
             decoder.oamd_ = oamd_;
@@ -410,7 +422,7 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
     Result result;
     std::vector<std::vector<float>> pcm;
     unsigned bed{}, dynamic{};
-    std::optional<unsigned> lfe;
+    LfeOrder lfe;
     std::optional<bool> distribution;
     for (unsigned i = 0; i < main_groups_.size(); ++i) {
         auto& decoder = main_groups_[i];
@@ -445,9 +457,10 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
             if (auto* point = std::get_if<OamdDynamicSlot>(&slot)) point->ordinal = dynamic++;
             if (auto* speaker = std::get_if<OamdBedSlot>(&slot)) {
                 // ASF channels put LFE last. Object groups put it first.
-                const bool low = speaker->speaker == OamdSpeaker::lfe;
-                if (low) lfe = static_cast<unsigned>(result.slots.size());
-                if (!low || bed_lfe) {
+                const auto position = static_cast<unsigned>(result.slots.size());
+                if (speaker->speaker == OamdSpeaker::lfe) lfe.first = position;
+                if (speaker->speaker == OamdSpeaker::lfe2) lfe.second = position;
+                if (speaker->speaker != OamdSpeaker::lfe || bed_lfe) {
                     speaker->instance += bed;
                     next = std::max(next, speaker->instance + 1);
                 }
@@ -470,12 +483,10 @@ AsfDecoder::Result AsfDecoder::decode_main(const Input& input, bool grouped_chan
     fraction_ = first.fraction_;
     lookahead_ = first.lookahead_;
     objects_ = channels_ = static_cast<unsigned>(result.slots.size());
-    mode_ = lfe ? object_lfe_first : UINT32_MAX;
+    mode_ = lfe.second ? object_dual_lfe_first : lfe.first ? object_lfe_first : UINT32_MAX;
     lfe_ = lfe;
-    if (lfe) {
-        std::rotate(result.slots.begin(), result.slots.begin() + *lfe, result.slots.begin() + *lfe + 1);
-        for (auto& u : result.updates) u.signal_index = lfe_first(u.signal_index, lfe, {});
-    }
+    lfe.reorder(result.slots);
+    for (auto& u : result.updates) u.signal_index = lfe.output(u.signal_index);
     std::sort(result.updates.begin(), result.updates.end(), [](const auto& a, const auto& b) {
         return std::tie(a.sample_offset, a.signal_index) < std::tie(b.sample_offset, b.signal_index);
     });
@@ -517,7 +528,7 @@ std::vector<float> AsfDecoder::join_main(std::span<std::vector<float>> groups) {
         const auto gain = std::pow(10., main_gains_.front()[i] / 20.);
         if (gain) {
             for (unsigned ch = 0; ch < width; ++ch) {
-                const auto target = lfe_first(base + ch, lfe_, {});
+                const auto target = lfe_.output(base + ch);
                 for (std::size_t n = 0; n < samples; ++n)
                     output[n * channels_ + target] = static_cast<float>(groups[i][n * width + ch] * gain);
             }
@@ -555,14 +566,14 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     if (direct && group.audio.size() == 1 && (audio.ajoc || audio.channel_mode || (!audio.dynamic_objects && !bind_slots)))
         return {"unsupported AC-4 object coding (requires direct dynamic objects)"};
     const auto lfe = object_lfe(group, output == Output::ajoc_core);
-    if (direct && lfe.metadata && !allow_direct_lfe_)
+    if (direct && lfe.metadata.first && !allow_direct_lfe_)
         return {"unsupported AC-4 direct object LFE without opt-in"};
     // Part 2 table 55 excludes the separately coded LFE from both limits.
     if (program.md_compat == 0 || (program.md_compat >= 4 && program.md_compat < 7))
         return {"invalid AC-4 object presentation compatibility level"};
     const auto limit = allow_wide_objects_ && bind_slots ? max_wide_fullband_objects : max_fullband_objects;
     if (direct) {
-        const auto fullband = total_objects(group) - lfe.metadata.has_value() - lfe.second.has_value();
+        const auto fullband = total_objects(group) - lfe.metadata.count();
         if (!fullband) return {"unsupported AC-4 direct object group without full-band objects"};
         if (program.md_compat != 7 && fullband > object_tracks[*program.md_compat])
             return {"AC-4 object substreams exceed md_compat level"};
@@ -641,9 +652,7 @@ AsfDecoder::Result AsfDecoder::decode_part2(const Input& input, Output output, b
     }
     auto result = submit(input, group, output, slots);
     if (result.error.empty() && !fragments_) {
-        if (lfe.metadata)
-            std::rotate(slots.begin(), slots.begin() + *lfe.metadata, slots.begin() + *lfe.metadata + 1);
-        if (lfe.second) std::rotate(slots.begin() + 1, slots.begin() + *lfe.second, slots.begin() + *lfe.second + 1);
+        lfe.metadata.reorder(slots);
         result.slots = std::move(slots);
     }
     return result;
@@ -842,8 +851,8 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
     const auto lfe = object_lfe(group, output == Output::ajoc_core);
     const auto low = direct ? lfe.spectrum : lfe.bank;
     const auto mode = output == Output::ajoc_core && !adaptive_core ? (audio.lfe ? 4u : 3u) :
-                      lfe.second ? object_dual_lfe_first :
-                      low ? object_lfe_first : audio.channel_mode.value_or(UINT32_MAX);
+                      low.second ? object_dual_lfe_first :
+                      low.first ? object_lfe_first : audio.channel_mode.value_or(UINT32_MAX);
     if (rate_ && rate_ != frame.sample_rate)
         return {"unsupported AC-4 sample rate change"};
     const auto sequence = frame.sequence_counter;
@@ -944,8 +953,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             base += reconstructs(output) ? a.object_count : widths[k];
         }
         if (widths.size() > 1) {
-            if (lfe.metadata)
-                for (auto& u : result.updates) u.signal_index = lfe_first(u.signal_index, lfe.metadata, {});
+            for (auto& u : result.updates) u.signal_index = lfe.metadata.output(u.signal_index);
             std::sort(result.updates.begin(), result.updates.end(), [](const auto& a, const auto& b) {
                 return std::tie(a.sample_offset, a.signal_index) < std::tie(b.sample_offset, b.signal_index);
             });
@@ -992,13 +1000,13 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
                 return lane.direct_assignment.is_bed();
             });
             result.updates = oamd_.decode(data.oamd, count, group.oamd_independent,
-                                          interval.samples, frame.iframe_global, lfe.metadata, slots, bed,
+                                          interval.samples, frame.iframe_global, lfe.metadata.first, slots, bed,
                                           allow_distributed_beds_ ? &result.distribute_bed_channels : nullptr);
         } catch (std::string_view error) {
             return {.error = error, .oamd_error = true};
         }
-        if (lfe.metadata && (*lfe.metadata || lfe.second)) {
-            for (auto& u : result.updates) u.signal_index = lfe_first(u.signal_index, lfe.metadata, lfe.second);
+        if (lfe.metadata.first && (*lfe.metadata.first || lfe.metadata.second)) {
+            for (auto& u : result.updates) u.signal_index = lfe.metadata.output(u.signal_index);
             for (auto it = result.updates.begin(); it != result.updates.end(); it += count)
                 std::sort(it, it + count,
                           [](const auto& a, const auto& b) { return a.signal_index < b.signal_index; });
@@ -1052,7 +1060,7 @@ AsfDecoder::Result AsfDecoder::decode_audio(const Ac4Frame& transport, const Ac4
             local = 0;
         }
         const auto& coded = spectra[lane];
-        const auto out = direct ? lfe_first(ch, lfe.spectrum, lfe.second) : ch;
+        const auto out = direct ? lfe.spectrum.output(ch) : ch;
         auto& transform = transforms_[out];
         if (!sequence) transform.reset();
         auto lines = std::span(coded.lines[local]);
@@ -1101,7 +1109,7 @@ std::vector<float> AsfDecoder::filter(std::span<const float> input, std::span<Aj
         const auto signals = qmf_[k].outputs();
         if (!k) output.resize(pcm.size() / signals * channels_);
         for (unsigned ch = 0; ch < signals; ++ch) {
-            const auto dest = lfe_first(first_out + ch, lfe_, {});
+            const auto dest = lfe_.output(first_out + ch);
             for (std::size_t i = 0; i < pcm.size() / signals; ++i)
                 output[i * channels_ + dest] = pcm[i * signals + ch];
         }
@@ -1153,7 +1161,7 @@ std::uint64_t AsfDecoder::channel_signal_mask() const noexcept {
         const auto width = main_groups_[i].channels();
         if (main_coding_[i] == Coding::channels)
             for (unsigned ch = 0; ch < width; ++ch)
-                mask |= std::uint64_t{1} << lfe_first(base + ch, lfe_, {});
+                mask |= std::uint64_t{1} << lfe_.output(base + ch);
         base += width;
     }
 #endif

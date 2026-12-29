@@ -1748,7 +1748,7 @@ void decode_asf(const char* path, std::optional<unsigned> stream, std::FILE* out
     ac4::AsfDecoder decoder;
     decoder.set_allow_hfr(true);
     decoder.set_allow_direct_lfe(true);
-    decoder.set_allow_direct_dual_lfe(direct && bind_slots);
+    decoder.set_allow_direct_dual_lfe((direct || main) && bind_slots);
     decoder.set_allow_wide_objects(bind_slots && (direct || reconstruct));
     decoder.set_allow_distributed_beds(distributed);
     unsigned downmix_count{}, max_decorrelators{};
