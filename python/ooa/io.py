@@ -16,7 +16,7 @@ from typing import Callable, Sequence
 from . import (END, F64, I32, OK, OUT_HEADER, P, STATUS_NAMES, TRUEHD_BINAURAL_96K, U32, U64, Array,
                ClosedError, Error, Speaker, SpeakerStruct, sized, speaker, unsigned)
 from ._pcm import copy_pcm
-from .render import AudioBuffer, LAYOUT_CUSTOM, LAYOUTS, _set_custom_layout, _set_external_filters
+from .render import AudioBuffer, LAYOUT_CUSTOM, LAYOUTS, NATIVE_PROFILES, _set_custom_layout, _set_external_filters
 from .truehd import _render_flags
 
 
@@ -124,7 +124,8 @@ class _Config(C.Structure):
                 ("truehd_render_flags", U32), ("truehd_assume_au_offset", U32),
                 ("truehd_segment_mode", U32), ("truehd_segment", U32),
                 ("binaural_left_acn", C.POINTER(C.c_float)), ("binaural_right_acn", C.POINTER(C.c_float)),
-                ("binaural_values_per_ear", U32), ("binaural_sample_rate", U32)]
+                ("binaural_values_per_ear", U32), ("binaural_sample_rate", U32),
+                ("native_profile_known", U32), ("native_profile", U32)]
 
 
 class _Info(C.Structure):
@@ -302,8 +303,15 @@ class _FileIO:
                                        "message": f"{feature} requires libooa ABI 1.{core_minor}"})
 
     def _config(self, layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset, segment,
-                external_filters=None, binaural_sample_rate=None):
+                external_filters=None, binaural_sample_rate=None, native_profile=None):
         config = sized(_Config)
+        if native_profile is not None:
+            if native_profile not in NATIVE_PROFILES:
+                raise ValueError(f"unknown native profile {native_profile!r}")
+            self._require_minor("native_profile", 8)
+            config.native_profile_known, config.native_profile = 1, NATIVE_PROFILES[native_profile]
+        elif self.abi < (1, 8):
+            config.struct_size = _Config.native_profile_known.offset
         if self.abi < (1, 7):
             config.struct_size = _Config.binaural_left_acn.offset
         if segment is not None:
@@ -336,7 +344,7 @@ class _FileIO:
                 config.struct_size = _Config.speakers.offset
         else:
             self._require_minor("custom_layout", 3)
-            _set_custom_layout(config, layout)
+            _set_custom_layout(config, layout, native_profile)
             config.layout = LAYOUT_CUSTOM
         config.stream = _optional("stream", stream, 32)
         if programme is not None:
@@ -382,9 +390,9 @@ class _FileIO:
 
     def render_file(self, src, dst, layout, stream, programme, start_sample, frame_count, index_path,
                     native_rates, evolution_clock, assume_au_offset, segment=None,
-                    external_filters=None, binaural_sample_rate=None) -> RenderedFile:
+                    external_filters=None, binaural_sample_rate=None, native_profile=None) -> RenderedFile:
         config = self._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset,
-                              segment, external_filters, binaural_sample_rate)
+                              segment, external_filters, binaural_sample_rate, native_profile)
         info, error = sized(_Info), sized(_Error)
         output = _path(dst)
         first = unsigned("start_sample", start_sample, 64)
@@ -507,10 +515,10 @@ class PcmCursor:
                  evolution_clock: str | None = None, assume_au_offset: bool = False,
                  segment: int | str | None = None,
                  external_filters: tuple[Sequence[float], Sequence[float]] | None = None,
-                 binaural_sample_rate: int | None = None):
+                 binaural_sample_rate: int | None = None, native_profile: str | None = None):
         self._io, self._handle, self._lock = io, P(), Lock()
         config = io._config(layout, stream, programme, index_path, native_rates, evolution_clock, assume_au_offset,
-                            segment, external_filters, binaural_sample_rate)
+                            segment, external_filters, binaural_sample_rate, native_profile)
         info, error = sized(_Info), sized(_Error)
         status = io.api.open(io.core.ooa_get_api, _path(path), C.byref(config), C.byref(self._handle),
                              C.byref(info), C.byref(error))

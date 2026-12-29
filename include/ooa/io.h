@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define OOA_IO_ABI_MAJOR 1u
-#define OOA_IO_ABI_MINOR 7u
+#define OOA_IO_ABI_MINOR 8u
 #define OOA_IO_AUTO_STREAM UINT32_MAX
 #define OOA_IO_ALL_FRAMES UINT64_MAX
 #define OOA_IO_CANCELLED (-1000)
@@ -105,6 +105,12 @@ typedef struct {
        sources. Leave all four fields zero for other modes. */
     const float *binaural_left_acn, *binaural_right_acn;
     uint32_t binaural_values_per_ear, binaural_sample_rate;
+    /* Request file ABI 1.8 before selecting an OOA_NATIVE_RENDER_* algorithm.
+       JOC and TrueHD use this choice for the full file, including binaural
+       rendering, seeks and range exports. Set native_profile_known to 1 to
+       select native_profile. Zero keeps the core default on named layouts
+       and ears. Custom layouts always use OOA_NATIVE_RENDER_OOA_POLAR_V1. */
+    uint32_t native_profile_known, native_profile;
 } ooa_io_config;
 
 typedef struct {

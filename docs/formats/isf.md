@@ -68,6 +68,8 @@ PYTHONPATH=python:. python3 -B tests/joc_isf_reference.py \
   build/libooa.dylib joc-tables/tables.json isf-tables/ooa_etsi_isf_tables.hpp
 ```
 
+从[文件 ABI 1.8](../FILE_IO.md#选择原生渲染算法) 起，可加 `--file-io` 复算文件读取路径。每段单独写入裸流，文件游标选择节目 1 和相同的算法、目标，每次请求 509 帧。macOS arm64 Release 的 2,250 次文件读取均通过采样率、总帧数核对，148,646,400 个 float32 样值与直接渲染逐字节一致。两条路径共用核心，独立误差由上面的公式对照给出。
+
 ### TrueHD 角向控制与时序
 
 [第四呈现测试](../../tests/truehd_render_isf.py)在自写 FBA 码流中编码三次 OAMD 更新。第二次打断第一次增益渐变，第三次在重启前发送、在编码列重排后生效。每个访问单元的源列有独立电平和符号，渐变结束后逐列单独激励。控制位按 [TS 103 420 §5.5.12、§5.6.5](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=33) 写入。
@@ -81,6 +83,8 @@ PYTHONPATH=python:. python3 -B tests/joc_isf_reference.py \
 参考计算从矩阵十进制系数、ROOM 坐标和编码前整数出发，分别计算各端点的输出，再按有效渐变进度叠加。ID 3、4、5 覆盖分层 balance、warp、非恒定 surround/height trim、立体声 centre trim、槽位豁免及活动状态变化。每组逐样本比较完整 PCM，并从第一次渐变中途截取跨重启区间，与连续输出逐字节核对。另以随时间改变的整环 height trim 验证 ID 1 保留中性行，ID 2 与 ID 3 在该范围内输出相同。
 
 SR7.3.0.0 和 SR9.5.0.0 的测试流分别包含 12 和 16 个源列，其中前两列为 TrueHD 明示的 LFE 和 LFE2，分别乘各自的源增益后送入单个物理 LFE。立体声舍弃两列。该证据只覆盖 [TrueHD 第四呈现](truehd.md)。[JOC 绑定](joc-scene-binding.md)仍要求唯一的低频旁路。角向控制的数值对照验证 OOA 的工程公式，商业渲染器兼容性仍需同源配对参考。
+
+[文件读取测试](../../tests/truehd_file_io.py)把两组 SR9.5.0.0 各 2,080 帧的信号写入同一条 96 kHz Matroska 音轨。第二个节目的三次角向控制顺序反转，源时钟从零重启。ID 4 和 ID 5 各输出 4,160 帧 9.1.6，前宽和顶侧两对通道可区分两种算法。ID 3 经虚拟 7.1.4 和双耳滤波交付 2,080 帧 48 kHz PCM。三次读取共用磁盘索引，连续交付、回跳及跨节目导出的波形均与逐节目调用核心的结果比较。
 
 ### 共享子流的列重排与控制
 

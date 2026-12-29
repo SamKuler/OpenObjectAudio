@@ -563,8 +563,10 @@ class Library:
              native_rates: bool = False, evolution_clock: str | None = None,
              assume_au_offset: bool = False, segment: int | str | None = None,
              external_filters: tuple[Sequence[float], Sequence[float]] | None = None,
-             binaural_sample_rate: int | None = None) -> PcmCursor:
+             binaural_sample_rate: int | None = None, native_profile: str | None = None) -> PcmCursor:
         """Open a worker-serial PCM cursor for one programme and output layout.
+        native_profile selects the OAMD algorithm for JOC or TrueHD, including
+        the virtual speakers used for binaural playback (file ABI 1.8).
         An ordered speaker sequence selects polar rendering (libooa_io ABI 1.3).
         For TrueHD, the default and programme=3 select the fourth presentation.
         Pass index_path to persist a TrueHD seek index (libooa_io ABI 1.1).
@@ -579,7 +581,7 @@ class Library:
         from .io import PcmCursor
         return PcmCursor(self._file_io, path, layout, stream, programme, index_path,
                          native_rates, evolution_clock, assume_au_offset, segment, external_filters,
-                         binaural_sample_rate)
+                         binaural_sample_rate, native_profile)
 
     def render_file(self, src: str | os.PathLike, dst: str | os.PathLike, *, layout: str | Sequence[Speaker],
                     stream: int | None = None, programme: int | None = None, start_sample: int = 0,
@@ -587,13 +589,13 @@ class Library:
                     native_rates: bool = False, evolution_clock: str | None = None,
                     assume_au_offset: bool = False, segment: int | str | None = None,
                     external_filters: tuple[Sequence[float], Sequence[float]] | None = None,
-                    binaural_sample_rate: int | None = None) -> RenderedFile:
+                    binaural_sample_rate: int | None = None, native_profile: str | None = None) -> RenderedFile:
         """Export a range of the output timeline to a new float32 WAVE file.
-        Programme selection, timing, filter settings, segment and index_path follow open().
+        Programme selection, native_profile, timing, filters, segment and index_path follow open().
         start_sample and frame_count use the output sample rate."""
         return self._file_io.render_file(src, dst, layout, stream, programme, start_sample, frame_count, index_path,
                                          native_rates, evolution_clock, assume_au_offset, segment, external_filters,
-                                         binaural_sample_rate)
+                                         binaural_sample_rate, native_profile)
 
     def ac4_mix(self, path: str | os.PathLike, *, stream: int | None = None,
                 presentation_index: int | None = None, presentation_id: int | None = None,

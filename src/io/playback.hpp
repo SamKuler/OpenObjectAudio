@@ -11,6 +11,7 @@
 #include <exception>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace ooa::io {
@@ -33,6 +34,7 @@ class Playback {
     const ooa_api_v1& api_;
     cli::InputFile input_;
     ooa_array speakers_; // Backed by the cursor across rewinds and configuration changes.
+    std::optional<uint32_t> native_profile_;
     cli::Packet packet_;
     cli::Eac3Packet data_;
     cli::ContainerCuts cuts_;
@@ -94,10 +96,10 @@ class Playback {
         rc.profile = format.profile;
         rc.layout = info_.layout;
         rc.sample_rate = format.sample_rate;
-        if (rc.layout == OOA_LAYOUT_CUSTOM) {
-            rc.speakers = speakers_;
+        rc.speakers = speakers_;
+        if (native_profile_) {
             rc.native_profile_known = 1;
-            rc.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+            rc.native_profile = *native_profile_;
         }
         ooa_renderer* renderer{};
         check(api_.renderer_create(&rc, &renderer), "renderer_create", true);
@@ -169,6 +171,7 @@ public:
           decoder_(nullptr, api.decoder_destroy), renderer_(nullptr, api.renderer_destroy) {
         info_.stream = input_.stream().index;
         info_.programme = config.programme;
+        if (config.native_profile_known) native_profile_ = config.native_profile;
         if (input_.mov()) {
             info_.frame_count_known = 1;
             info_.frame_count = input_.movie_frames();

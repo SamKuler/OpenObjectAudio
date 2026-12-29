@@ -141,6 +141,18 @@ ooa_io_config validate(const ooa_io_config* config, ooa_io_info* info) {
     const auto count = options.speakers.count;
     if ((options.layout == OOA_LAYOUT_CUSTOM) != (count != 0) || count > std::size(ooa_io_info{}.speakers))
         fail(OOA_INVALID_ARGUMENT, "layout", "custom layouts require 1..64 speakers, named layouts take none");
+    if (config->struct_size >= OOA_END_FIELD(ooa_io_config, native_profile_known) && config->native_profile_known) {
+        if (const auto status = host::validate_native_selection(*config, true); status != OOA_OK)
+            fail(status, "configure", "invalid or incomplete native profile selection");
+        options.native_profile_known = 1;
+        options.native_profile = config->native_profile;
+    }
+    if (count) {
+        if (options.native_profile_known && options.native_profile != OOA_NATIVE_RENDER_OOA_POLAR_V1)
+            fail(OOA_INVALID_ARGUMENT, "layout", "custom speakers require the polar profile");
+        options.native_profile_known = 1;
+        options.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+    }
     if (info->struct_size < offsetof(ooa_io_info, speakers) + std::max<uint32_t>(16, count) * sizeof(ooa_speaker))
         fail(OOA_BUFFER_TOO_SMALL, "configure", "short file info");
     return options;
@@ -176,14 +188,14 @@ std::vector<ooa_speaker> copy_speakers(ooa_array source) {
     return speakers;
 }
 
-void require_feature(const ooa_api_v1& api, uint32_t feature, const char* name, bool polar = false,
+void require_feature(const ooa_api_v1& api, uint32_t feature, const char* name, const ooa_io_config* native = nullptr,
                      uint32_t flags = 0) {
     auto query = sized<ooa_capability_query>();
     query.feature = feature;
     query.required_flags = flags;
-    if (polar) {
-        query.native_profile_known = 1;
-        query.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
+    if (native) {
+        query.native_profile_known = native->native_profile_known;
+        query.native_profile = native->native_profile;
     }
     auto info = sized<ooa_capability_info>();
     const auto status = api.query_capability(&query, &info);
@@ -224,18 +236,23 @@ struct ooa_pcm_cursor {
                 fail(OOA_INVALID_ARGUMENT, "select_segment", "TrueHD segments require Matroska");
             if (!speakers.empty() && api.abi_minor < 107)
                 fail(OOA_ABI_MISMATCH, "layout", "custom TrueHD rendering requires core ABI 1.107");
-            if (config.truehd_render_flags && config.layout == OOA_BINAURAL) {
+            const bool binaural = config.layout == OOA_BINAURAL;
+            if (config.truehd_render_flags && binaural) {
                 if ((config.truehd_render_flags & OOA_TRUEHD_EXTERNAL_FILTERS) && api.abi_minor < 134)
                     fail(OOA_ABI_MISMATCH, "configure", "external TrueHD filters require core ABI 1.134");
                 if (api.abi_minor < 114)
                     fail(OOA_ABI_MISMATCH, "configure", "96 kHz TrueHD binaural input requires core ABI 1.114");
-                require_feature(api, OOA_CAP_TRUEHD_BINAURAL, "TrueHD binaural mode unavailable", false,
+                require_feature(api, OOA_CAP_TRUEHD_BINAURAL, "TrueHD binaural mode unavailable", nullptr,
                                 config.truehd_render_flags | OOA_TRUEHD_CLONEABLE);
-            } else if (config.truehd_render_flags) {
-                if (api.abi_minor < 111)
+            }
+            // Binaural flags describe the filter stage. Profile selection
+            // applies to the virtual speakers that feed it.
+            const auto speaker_flags = binaural ? 0u : config.truehd_render_flags;
+            if (speaker_flags || config.native_profile_known) {
+                if (speaker_flags && api.abi_minor < 111)
                     fail(OOA_ABI_MISMATCH, "configure", "96 kHz TrueHD rendering requires core ABI 1.111");
                 require_feature(api, OOA_CAP_TRUEHD_RENDER, "TrueHD speaker render mode unavailable",
-                                !speakers.empty(), config.truehd_render_flags);
+                                &config, speaker_flags);
             }
             std::optional<uint32_t> movie;
             std::vector<TruehdMap::Gap> gaps;
@@ -266,8 +283,8 @@ struct ooa_pcm_cursor {
         require_feature(api, OOA_CAP_JOC, "JOC decoder unavailable");
         if (config.layout == OOA_BINAURAL)
             require_feature(api, OOA_CAP_OAMD_BINAURAL, "OAMD headphone renderer unavailable");
-        else
-            require_feature(api, OOA_CAP_OAMD_RENDER, "OAMD renderer unavailable", !speakers.empty());
+        if (config.layout != OOA_BINAURAL || config.native_profile_known)
+            require_feature(api, OOA_CAP_OAMD_RENDER, "OAMD renderer unavailable", &config);
         joc_config = config;
         playback = std::make_unique<Playback>(api, eac3_audio(std::move(input), config.stream), config);
         source_id.verify(path);
@@ -495,7 +512,7 @@ extern "C" OOA_IO_PUBLIC ooa_status OOA_CALL ooa_io_get_api(uint32_t major, uint
     if (major != OOA_IO_ABI_MAJOR || minor > OOA_IO_ABI_MINOR) return OOA_ABI_MISMATCH;
     // An older caller can request its own minor with a larger buffer.
     // Write only complete ABI revisions, even for intermediate capacities.
-    // ABI 1.2 through 1.7 share one function table.
+    // ABI 1.2 through 1.8 share one function table.
     constexpr uint32_t sizes[]{offsetof(ooa_io_api_v1, stats), offsetof(ooa_io_api_v1, ac4_mix), sizeof(ooa_io_api_v1)};
     if (capacity < sizes[std::min<size_t>(minor, std::size(sizes) - 1)]) return OOA_BUFFER_TOO_SMALL;
     const auto size = *std::prev(std::ranges::upper_bound(sizes, capacity));

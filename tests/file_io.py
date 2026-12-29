@@ -12,6 +12,7 @@ import sys
 import tempfile
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from coded_mp4_fixture import movie
 from cli_tests import (ROOM_44100, eac3_crc, ec3_specific_box, ebml, matroska, matroska_tracks, mkv_audio, mkv_block,
@@ -65,9 +66,10 @@ class FileTests(unittest.TestCase):
         self.raw = self.work / "continuous.ec3"
         self.raw.write_bytes(b"".join(self.units))
 
-    def reference(self, layout, programme=0):
+    def reference(self, layout, programme=0, *, native_profile=None):
         path = self.work / f"reference-{layout}.wav"
-        subprocess.run([cli, "render", self.raw, "--target", layout, "--programme", str(programme), "-o", path],
+        profile = ["--native-profile", native_profile] if native_profile else []
+        subprocess.run([cli, "render", self.raw, "--target", layout, "--programme", str(programme), *profile, "-o", path],
                        check=True, stdout=subprocess.DEVNULL)
         rows = map(json.loads, path.with_suffix(".wav.jsonl").read_text().splitlines())
         segments = [r for r in rows if r["type"] == "segment"]
@@ -123,6 +125,62 @@ class FileTests(unittest.TestCase):
                 audio.close()
                 with self.assertRaises(ooa.ClosedError):
                     audio.read(1)
+
+    def test_selected_profile_after_joc_splice_and_seek(self):
+        if lib.io_abi < (1, 8):
+            self.skipTest("requires file profile selection")
+        # Warp moves each top side's two equal-power sends to the top rear.
+        # Sequence 0 after 1 creates a new renderer and drains the old tail.
+        pair = b"".join(patch_frame(u, (self.bed_mask, 10, 1 << 6), (self.warp_bit, 2, 1))
+                        for u in self.units[:2])
+        self.raw.write_bytes(pair * 2)
+        options = dict(layout="5.1.4", native_profile="ooa-room-v1")
+        _, expected = self.reference(**options)
+        split = LEAD + 2 * AU + TAIL
+        self.assertEqual(len(expected[0]), 2 * split)
+        for begin in (0, split):
+            self.assertEqual([i for i, p in enumerate(expected) if any(p[begin:begin+split])], [8, 9])
+        with lib.open(self.raw, **options) as audio:
+            self.drain(audio, expected)
+            audio.seek(sample=split - 33)
+            self.drain(audio, expected, split - 33)
+        out = self.work / "warp.wav"
+        lib.render_file(self.raw, out, start_sample=split - 512, frame_count=2048, **options)
+        self.assertEqual(wav_planes(out), interval(expected, split - 512, split + 1536))
+
+    def test_file_profile_negotiation(self):
+        if lib.io_abi < (1, 8):
+            self.skipTest("requires file profile selection")
+        out = self.work / "export.wav"
+        with self.assertRaises(ValueError):
+            lib.open(self.raw, layout="2.0", native_profile="unknown")
+        with self.assertRaises(ValueError):
+            lib.render_file(self.raw, out, layout=polar_outputs(ooa.Speaker), native_profile="ooa-room-v1")
+        # A 1.7 file library could silently use the default for a valid stream.
+        with patch.object(lib._file_io, "abi", (1, 7)):
+            with lib.open(self.raw, layout="5.1") as audio:
+                self.assertEqual(audio.read(1).sample_count, 1)
+            with self.assertRaises(ooa.Error) as opening:
+                lib.open(self.raw, layout="5.1", native_profile="ooa-room-v1")
+            with self.assertRaises(ooa.Error) as exporting:
+                lib.render_file(self.raw, out, layout="5.1", native_profile="ooa-room-v1")
+            self.assertEqual((opening.exception.status, exporting.exception.status), (-10, -10))
+        self.assertFalse(out.exists())
+
+    def test_binaural_profile_uses_the_virtual_layout(self):
+        if not self.binaural or lib.io_abi < (1, 8):
+            self.skipTest("requires native binaural file profile selection")
+        # A 7.1.4 virtual room has no top-side speakers. The polar profile
+        # spreads the unmatched pair by direction before binaural filtering.
+        self.raw.write_bytes(b"".join(patch_frame(u, (self.bed_mask, 10, 1 << 6)) for u in self.units))
+        options = dict(layout="binaural", native_profile="ooa-polar-v1")
+        _, expected = self.reference(**options)
+        with lib.open(self.raw, layout="binaural") as default:
+            self.assertNotEqual(concatenate(iter(lambda: default.read(511), None)), expected)
+        with lib.open(self.raw, **options) as audio:
+            self.drain(audio, expected)
+            audio.seek(sample=AU + 31)
+            self.drain(audio, expected, AU + 31)
 
     def test_custom_speaker_seek_and_export(self):
         from ooa import render

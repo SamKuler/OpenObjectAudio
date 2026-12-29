@@ -1,6 +1,6 @@
 # 本地文件读取与导出
 
-`libooa_io` 提供文件接口 ABI 1.7。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
+`libooa_io` 提供文件接口 ABI 1.8。目录可列出容器里的其他音轨。裸 E-AC-3 从文件起点的同步字识别，支持逐帧 16 位字交换。目录的采样率与声道数来自首个同步帧，选中节目的实际布局以解码结果为准。PCM 读取和导出使用 [Full SDK](SDK_BUILD.md)。
 
 | 输入 | 文件 | 渲染选择 |
 | --- | --- | --- |
@@ -36,8 +36,24 @@ print(result.path, result.frame_count)
 
 - `stream` 与 CLI 的 `--stream` 相同，视频也占编号。只有一条可用的未加密音轨时可省略。多条候选时，错误中列出可选流号。TrueHD 省略 `programme`，读取器报告 `audio.programme == 3`。
 - `probe(path)` 读取目录，未知值为 `None`。E-AC-3 指定 `stream` 或 `programme` 才探测首个完整访问单元。TrueHD 指定 `stream` 时 `programmes` 为空。目录采样率是容器声明值，输出以 `audio.sample_rate` 为准。后续帧仍需逐帧验证。
-- `layout` 使用[原生 JOC 布局](SUPPORT.md#扬声器布局)或 `binaural`。双耳输出需要对应的 `oamd_binaural` 或 `truehd_binaural` 能力。文件接口采用核心默认渲染规则，遇到缺失的对象绑定或无法处理的控制会报告错误。
+- `layout` 使用[原生 JOC 布局](SUPPORT.md#扬声器布局)或 `binaural`。双耳输出需要对应的 `oamd_binaural` 或 `truehd_binaural` 能力。
 - `read(n)` 返回 1 到 n 帧，允许短读。每个声道是一份 Python 持有的 `array('f')`，关闭后仍可使用。正常排空时返回 `None`，此时 `audio.frame_count` 为最终长度。此前长度可为 `None`。
+
+## 选择原生渲染算法
+
+文件 ABI 1.8 的 `open` 与 `render_file` 接受 `native_profile`。JOC 和 TrueHD 第四呈现均支持此参数。具名布局默认使用核心的 S420/S448 v2，双耳在虚拟 7.1.4 上应用所选算法，再送入滤波器。自定义扬声器使用 ID 6。可用名称见 `lib.capability_report()` 中的 `native_render_profiles` 与 `truehd_render_profiles`。各算法的布局、矩阵和控制范围见[支持矩阵](SUPPORT.md#原生渲染算法)。
+
+```python
+options = dict(layout="9.1.6", native_profile="ooa-isf-overlap-v1")
+with lib.open("scene.ec3", **options) as audio:
+    audio.seek(sample=48000)
+    block = audio.read(512)
+lib.render_file("scene.ec3", "range.wav", start_sample=48000, frame_count=512, **options)
+```
+
+C 宿主先协商文件 ABI 1.8，再设 `ooa_io_config.native_profile_known = 1` 和 `native_profile = OOA_NATIVE_RENDER_OOA_ISF_OVERLAP_V1`。该例用 ID 5 的[有符号重叠近似](rendering-isf-reference.md#有符号重叠算法-id-5)处理 9.1.6 的 ISF。旧前缀及 `native_profile_known = 0` 保留原有选择。Python 向旧文件库显式指定算法时抛出 ABI 错误，当前文件库遇到核心未提供的算法时返回 `OOA_UNSUPPORTED`。缺少矩阵或对象绑定的诊断由解码与渲染阶段给出。
+
+游标在拼接、重放、跨节目切换和跳转时沿用同一算法。TrueHD 磁盘索引只保存源时间与字节位置，可以跨算法复用。解码检查点、渲染增益和双耳滤波历史由各游标分别持有。
 
 ## 自定义输出
 
@@ -45,7 +61,7 @@ print(result.path, result.frame_count)
 
 `open` 在返回前复制布局，重放、跨编辑跳转及解码器重建沿用该副本。TrueHD 文件索引记录码流位置，同一文件可在不同输出布局间复用。文件导出的浮点 WAV 按数组顺序交织，通道详情由 `ooa_io_info.speakers` 给出。
 
-`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2 至 1.7 的函数表大小相同，按库报告的次版本区分。
+`ooa_io_info` 保留原有字段偏移，尾部由 16 路扩至 64 路。调用方填写 `struct_size`，至少容纳 16 路或实际通道数中的较大值。容量不足时返回 `OOA_BUFFER_TOO_SMALL`。成功时 `written_size` 止于最后一个可写的完整字段，`required_size` 为当前结构的完整大小。1.2 至 1.8 的函数表大小相同，按库报告的次版本区分。
 
 ## JOC 电影时间线
 
@@ -148,7 +164,7 @@ find_package(OpenObjectAudio CONFIG REQUIRED COMPONENTS io)
 target_link_libraries(player PRIVATE OOA::ooa OOA::ooa_io)
 ```
 
-包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 7, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 基础读取需要核心 ABI 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。
+包含 [ooa/io.h](../include/ooa/io.h)。以 `ooa_io_get_api(1, 8, sizeof(io), &io)` 获取 `ooa_io_api_v1`。向 `probe`、`open` 和 `render_file` 传入已加载核心的 `ooa_get_api`，JOC 需要核心 ABI 1.6，TrueHD 基础读取需要核心 ABI 1.7 及相应渲染能力。文件 ABI 1.0 客户端仍可传入原函数表和配置大小。ABI 1.1 在 `ooa_io_config` 末尾增加 `index_path`，在函数表末尾增加 `stats`，后者仅适用于 TrueHD。
 
 文件 ABI 1.4 在 `ooa_io_config` 末尾增加 `truehd_render_flags` 和 `truehd_assume_au_offset`。后者取 0 或 1，沿用核心的缺省外偏策略。其他编码保留两个零值。文件 ABI 1.5 复用这两个字段，保持结构大小和偏移。
 

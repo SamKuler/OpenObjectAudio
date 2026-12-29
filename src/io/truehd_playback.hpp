@@ -173,11 +173,11 @@ class TruehdPlayback {
         config.binaural_values_per_ear = options.binaural_values_per_ear;
         config.binaural_sample_rate = options.binaural_sample_rate;
         config.layout = options.layout;
+        config.native_profile_known = options.native_profile_known;
+        config.native_profile = options.native_profile;
         if (options.layout == OOA_LAYOUT_CUSTOM) {
             config.layout = OOA_TRUEHD_CUSTOM;
             config.speakers = options.speakers;
-            config.native_profile_known = 1;
-            config.native_profile = OOA_NATIVE_RENDER_OOA_POLAR_V1;
         }
         config.epoch = 1;
         return config;

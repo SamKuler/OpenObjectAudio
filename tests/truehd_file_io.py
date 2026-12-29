@@ -119,6 +119,52 @@ class TruehdFileTests(unittest.TestCase):
         self.assertTrue(all(any(p) for p in linear))
         return linear
 
+    def test_angular_isf_profiles_share_only_the_source_index(self):
+        self.require_native_rates()
+        if lib.io_abi < (1, 8) or not lib.capabilities()["truehd_isf"]:
+            self.skipTest("requires file profile selection and ISF matrices")
+        from truehd_render_isf import ANGULAR, changing_stream
+        # SR9.5.0.0 and two explicit LFE columns. The last control starts
+        # after the major sync that rotates the source columns.
+        timing = "metadata-48k"
+        programmes = [changing_stream(3, controls, 2, timing) for controls in (ANGULAR, ANGULAR[::-1])]
+        track = mkv_audio(b"A_TRUEHD", channels=8, rate=96000)
+        # Each programme lasts 21 2/3 ms. A timestamp gap accompanies
+        # the independent restart and is omitted from the joined PCM.
+        source = self.source("rings.mka", matroska_tracks([track], [
+            (1, 64 * i, data, 0) for i, (data, _, _) in enumerate(programmes)]))
+        profiles = [("9.1.6", "ooa-isf-916-approx-v1"), ("9.1.6", "ooa-isf-overlap-v1")]
+        if lib.can_render_truehd_binaural_96k():
+            profiles.append(("binaural", "ooa-isf-reference-v1"))
+        responses = []
+        for index, (layout, profile) in enumerate(profiles):
+            options = dict(layout=layout, native_profile=profile, native_rates=True, evolution_clock=timing)
+            parts = []
+            for raw, signals, _ in programmes:
+                if layout == "binaural":
+                    parts.append(self.headphone_reference(raw, 80 * len(signals), native_profile=profile,
+                                                          evolution_clock=timing))
+                else:
+                    with lib.truehd_reader(**options) as reader:
+                        parts.append(concatenate(reader.decode([raw])))
+            split = len(parts[0][0])
+            expected = [a + b for a, b in zip(*parts)]
+            if layout != "binaural":
+                responses.append(expected)
+            options.update(index_path=self.index, segment="all")
+            with self.subTest(profile=profile), lib.open(source, **options) as audio:
+                self.assertEqual(audio.stats.index_reused, index != 0)
+                self.consume(audio, expected)
+                audio.seek(sample=109)
+                self.consume(audio, expected, 109, 853)
+            dst = self.work / f"{profile}.wav"
+            lib.render_file(source, dst, start_sample=split - 32, frame_count=789, **options)
+            self.assertEqual(wav_planes(dst), interval(expected, split - 32, split + 757))
+        # Both profiles accept the same target and controls. Wides and top
+        # sides distinguish signed redistribution from the 704 projection.
+        for channel in (8, 9, 12, 13):
+            self.assertNotEqual(responses[0][channel], responses[1][channel])
+
     def test_binaural_native_input_and_shared_index(self):
         extra = evolution(points("L", "R", lfe=True, snap=True), 0)
         cases = list(fourth_96k_cases(extra=extra))

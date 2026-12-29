@@ -33,7 +33,7 @@ static void negotiate(void) {
     CHECK(io.written_size == prefix && io.render_file);
     for (size_t i = prefix; i < sizeof(io); ++i) CHECK(((unsigned char*)&io)[i] == 0xa5);
     const uint32_t v11 = offsetof(ooa_io_api_v1, ac4_mix);
-    // ABIs 1.2 through 1.7 share a table size. Older hosts negotiate
+    // ABIs 1.2 through 1.8 share a table size. Older hosts negotiate
     // their own minimum even when newer render flags are available.
     for (uint32_t minor = 2; minor <= OOA_IO_ABI_MINOR; ++minor) {
         CHECK(ooa_io_get_api(1, minor, sizeof(io) - 1, &io) == OOA_BUFFER_TOO_SMALL);
@@ -327,6 +327,21 @@ static void legacy_info(const char* path) {
     cfg.truehd_render_flags = OOA_TRUEHD_EXTERNAL_FILTERS;
     CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_ABI_MISMATCH && !cursor);
 #endif
+#if OOA_IO_ABI_MINOR >= 8
+    // An unavailable profile beyond the 1.7 prefix must leave the original
+    // samples intact. A known selection needs its complete identifier.
+    cfg = (ooa_io_config){.struct_size = offsetof(ooa_io_config, native_profile_known), .layout = OOA_5_1,
+                          .native_profile_known = 1, .native_profile = UINT32_MAX};
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_OK);
+    read_range(cursor, 0, frames, 1);
+    io.close(cursor);
+    cfg.struct_size = offsetof(ooa_io_config, native_profile);
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_ABI_MISMATCH && !cursor);
+    cfg.struct_size = sizeof(cfg);
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_UNSUPPORTED && !cursor);
+    cfg.native_profile_known = 2;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+#endif
 }
 
 static void invalid_target(const char* path) {
@@ -344,6 +359,12 @@ static void invalid_target(const char* path) {
     cfg.speakers.count = 1;
     cfg.speakers.stride = sizeof(speaker) - 1;
     CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+#if OOA_IO_ABI_MINOR >= 8
+    cfg.speakers.stride = sizeof(speaker);
+    cfg.native_profile_known = 1;
+    cfg.native_profile = OOA_NATIVE_RENDER_OOA_ROOM_V1;
+    CHECK(io.open(ooa_get_api, path, &cfg, &cursor, &info, NULL) == OOA_INVALID_ARGUMENT && !cursor);
+#endif
 }
 
 static void custom_target(const char* path, unsigned count) {

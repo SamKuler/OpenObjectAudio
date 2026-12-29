@@ -18,6 +18,8 @@
 
 [TS 102 366 表 E.1.4](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf#page=128) 的第 14、15 位分别标识依赖子流中的 LFE2 和 LFE。[基础 PCM 测试](../../tests/eac3_dependent_tests.cpp)用 `chanmap=0x0213` 将两路不同的编码信号送到这两个位置。[TS 103 420 表 47](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=57) 的 JOC 输入仅列出一条可选 LFE 旁路，表 12 中的 OAMD 床标签 RC_LFE2 仍缺少对应的 JOC 来源约定。[会话测试](../../tests/c_api_metadata_tests.cpp)分别核对基础布局含 LFE2 时的 `incompatible_base_layout`，以及基础布局合格但 OAMD 声明 LFE2 或重复 LFE 时的 `unsupported_lfe_assignment`。
 
+在 [Core CMAF 对象音频 profile](https://www.etsi.org/deliver/etsi_ts/103400_103499/103420/01.02.01_60/ts_103420v010201p.pdf#page=82) 中，§E.3 还要求 `acmod` 和可选 `chanmap` 合成的下混符合表 47。[AC-4 同床双低频](https://www.etsi.org/deliver/etsi_ts/103100_103199/10319002/01.02.01_60/ts_10319002v010201p.pdf#page=156) 由另一套子流规则指定两路的顺序，[TrueHD 第四呈现](isf.md#truehd-角向控制与时序)则有明确的源列。这两种绑定各自限于其载体。
+
 `samples(SignalId)` 返回绑定后的实际 PCM。原生 object gain、位置、尺寸、zone、screen、snap、divergence、trim 和 priority 保存在 metadata 中，供各自的后续消费者执行。基础声道呈现仍有独立的消费路径。
 
 ## 两类时间记录

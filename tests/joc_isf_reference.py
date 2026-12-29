@@ -7,6 +7,7 @@ import argparse
 import json
 from itertools import product
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import ooa
@@ -221,6 +222,8 @@ def main():
     parser.add_argument("library", type=Path)
     parser.add_argument("tables", type=Path)
     parser.add_argument("isf", type=Path)
+    parser.add_argument("--file-io", action="store_true",
+                        help="also compare each raw programme via a libooa_io 1.8 cursor")
     args = parser.parse_args()
     library = ooa.Library(args.library)
     window = np.array(json.loads(args.tables.read_text())["prot64"])
@@ -233,9 +236,12 @@ def main():
     data = b"".join(group for _, _, _, groups, _, _ in cases for group in groups)
     results = []
     offset = 0
-    with library.decoder(intent="scene", programme=1, native=True) as chain:
+    with TemporaryDirectory() as directory, library.decoder(intent="scene", programme=1, native=True) as chain:
+        path = Path(directory) / "programmes.ec3"
         events = chain.decode(data[i:i+173] for i in range(0, len(data), 173))
         for index, (fmt, config, rate, groups, main_offset, owner) in enumerate(cases):
+            if args.file_io:
+                path.write_bytes(b"".join(groups))
             pcm = source(config)
             with library.decoder(intent="base", programme=1, input_mode="access_unit") as base:
                 header, *blocks = base.decode(groups)
@@ -270,6 +276,11 @@ def main():
                     actual = np.concatenate([np.array(block.planes).T for block in blocks])
                 expected = render(reference, active.delay_samples, matrix)
                 highest = max(highest, compare(actual, expected, (fmt, config, rate, layout, profile)))
+                if args.file_io:
+                    with library.open(path, programme=1, layout=layout, native_profile=PROFILES[profile]) as audio:
+                        chunks = [np.array(block.planes).T for block in iter(lambda: audio.read(509), None)]
+                        assert audio.frame_count == len(actual) and audio.sample_rate == rate
+                        assert np.concatenate(chunks).tobytes() == actual.tobytes(), (fmt, config, rate, layout, profile)
                 # The exempt U1 is the only upper input for SR3.1.0.0.
                 # With ID 4 both top sides therefore have no sends.
                 routed = np.any(matrix, axis=(0, 1))
@@ -286,7 +297,9 @@ def main():
             for frame in isolated + frames:
                 frame.release()
         assert next(events, None) is None
-    print(json.dumps(dict(inputs=len(cases), renders=len(cases) * len(matrices[0]), cases=results), indent=2))
+    renders = len(cases) * len(matrices[0])
+    print(json.dumps(dict(inputs=len(cases), renders=renders, cursors=renders if args.file_io else 0,
+                          cases=results), indent=2))
 
 
 if __name__ == "__main__":
