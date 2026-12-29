@@ -157,4 +157,6 @@ sudo apt-get install ooa libooa-dev
 /usr/bin/python3 -B packaging/test_install.py /usr
 ```
 
+部分最小容器镜像通过 dpkg 的 `path-exclude=/usr/share/doc/*` 省略随包文档。做完整安装验收时，在安装命令中加 `-o 'Dpkg::Options::=--path-include=/usr/share/doc/libooa0/*'`，让依赖许可、来源与摘要一同落盘。已安装的容器需以相同选项重新安装 `libooa0`。
+
 信任范围由 [APT 的 Signed-By](https://manpages.debian.org/trixie/apt/apt-secure.8.en.html) 限定。进入 Debian 官方归档另走[新包提交流程](https://www.debian.org/doc/manuals/developers-reference/pkgs.en.html)。
