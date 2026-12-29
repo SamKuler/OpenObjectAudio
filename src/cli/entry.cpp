@@ -45,6 +45,7 @@ void usage(std::ostream& out) {
 #endif
            "  transports         List ADM transports\n"
            "  inspect, decode    Read metadata or decode audio files\n"
+           "  check              Try a render target on each E-AC-3/JOC frame\n"
            "  render             Render a scene to WAVE\n"
 #elif defined(OOA_EAC3_STREAM_COMMAND)
            "  decode             Decode AC-3 / E-AC-3 files to float PCM\n"

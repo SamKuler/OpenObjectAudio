@@ -655,6 +655,98 @@ class FileConsumerTests(unittest.TestCase):
                     outputs.append(pcm)
                 self.assertEqual(outputs[0], outputs[1])
 
+    def test_check_selected_programme_and_strict_decode_failure(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        room = Path(__file__).with_name("c_api_room.ec3")
+        if caps["abi_minor"] < 135:
+            result = self.run_cli("check", room, "--target", "2.0", ok=False)
+            self.assertEqual((result.returncode, result.stdout), (1, b""))
+            return
+        if not (caps["features"]["joc"] and caps["features"]["oamd_render"]):
+            self.skipTest("native JOC rendering unavailable")
+        selected = self.work / "room-id1.ec3"
+        subprocess.run([fixture, "programme-scene", selected, room], check=True)
+        subprocess.run([fixture, "donor", self.raw], check=True)
+        base = programme_groups(self.raw.read_bytes())[0][0]
+        group = base + selected.read_bytes()
+        movie = self.work / "selections.mka"
+        movie.write_bytes(matroska_tracks([mkv_audio(), mkv_audio()],
+                                          [(1, 0, base, 0), (2, 0, group, 0), (2, 32, group, 0)]))
+        args = ("check", movie, "--stream", 1, "--target", "7.1.4", "--native-profile", "ooa-room-v1")
+        files = set(self.work.iterdir())
+        rows = list(map(json.loads, self.run_cli(*args, "--programme", 1, "--prepare").stdout.splitlines()))
+        self.assertEqual((rows[0]["stream"], rows[0]["programme"], rows[0]["render_mode"]), (1, 1, "prepare"))
+        checks = [r for r in rows if r["type"] == "check"]
+        self.assertEqual([(r["channels"], r["native_profile"], r["filter_tail"]) for r in checks],
+                         [(12, 2, False), (12, 2, True)] * 2)
+        self.assertEqual(len({r["config"] for r in checks}), 2)
+        self.assertEqual(rows[-1]["yes"], 4)
+        # Programme zero is decodable as a bed but carries no JOC scene.
+        failed = self.run_cli(*args, ok=False)
+        self.assertEqual(failed.returncode, 1)
+        self.assertFalse(any(r["type"] in ("check", "end") for r in map(json.loads, failed.stdout.splitlines())))
+        diagnostic, = (json.loads(line) for line in failed.stderr.splitlines() if line.startswith(b"{"))
+        self.assertEqual((diagnostic["status"], diagnostic["stage"]), (-5, 3))  # missing JOC carrier
+        # The next AU can lose the programme even after one successful check.
+        self.raw.write_bytes(group + base)
+        failed = self.run_cli("check", self.raw, "--programme", 1, "--target", "5.1", ok=False)
+        self.assertEqual(failed.returncode, 1)
+        self.assert_missing_programme(failed, au=1, sample=1536)
+        rows = list(map(json.loads, failed.stdout.splitlines()))
+        self.assertEqual((rows[-1]["type"], rows[-1]["support"]), ("check", "yes"))
+        self.assertEqual(set(self.work.iterdir()), files)
+
+    def test_check_routes_only_joc_and_never_writes_pcm(self):
+        iamf = self.work / "other.iamf"
+        subprocess.run([fixture, "iamf-presentations", iamf], check=True)
+        output = self.work / "unused.wav"
+        files = set(self.work.iterdir())
+        rejected = self.run_cli("check", iamf, "--target", "5.1", ok=False)
+        self.assertEqual((rejected.returncode, rejected.stdout), (1, b""))
+        for options in ((), ("--target", "1.0"), ("--target", "2.0", "-o", output),
+                        ("--target", "2.0", "--base")):
+            self.assertEqual(self.run_cli("check", self.raw, *options, ok=False).returncode, 2)
+        self.assertEqual(set(self.work.iterdir()), files)
+
+    def test_check_binaural_process_and_speaker_plan(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if caps["abi_minor"] < 135 or not (caps["features"]["joc"] and caps["features"]["oamd_binaural"]):
+            self.skipTest("native JOC binaural checks unavailable")
+        args = ("check", Path(__file__).with_name("c_api_room.ec3"), "--target", "binaural")
+        rows = list(map(json.loads, self.run_cli(*args).stdout.splitlines()))
+        self.assertEqual([(r["channels"], r["delay_samples"]) for r in rows if r["type"] == "check"],
+                         [(2, 255), (2, 255)])
+        # Plan preparation accepts speaker output only, even when processing succeeds.
+        refused = self.run_cli(*args, "--prepare", ok=False)
+        self.assertEqual(refused.returncode, 3)
+        rows = list(map(json.loads, refused.stdout.splitlines()))
+        self.assertEqual([(r["status"], r["stage"]) for r in rows if r["type"] == "check"],
+                         [(-4, 10), (-4, 10)])  # OOA_UNSUPPORTED at OOA_STAGE_OAMD_RENDER
+        self.assertEqual(rows[-1]["no"], 2)
+
+    def test_check_preserves_frame_specific_render_diagnostics(self):
+        caps = json.loads(self.run_cli("capabilities").stdout)
+        if caps["abi_minor"] < 135 or not all(caps["features"][f] for f in ("oamd_render", "joc", "isf")):
+            self.skipTest("native ISF checks unavailable")
+        room = Path(__file__).with_name("c_api_room.ec3")
+        subprocess.run([fixture, "isf-scene", self.raw, room, "16"], check=True)
+        self.raw.write_bytes(room.read_bytes() + self.raw.read_bytes())
+        args = (self.raw, "--target", "5.1.4")
+        refused = self.run_cli("check", *args, ok=False)
+        self.assertEqual(refused.returncode, 3)
+        rows = list(map(json.loads, refused.stdout.splitlines()))
+        checks = [r for r in rows if r["type"] == "check"]
+        self.assertEqual([r["support"] for r in checks], ["yes", "yes", "no", "no"])
+        self.assertEqual((rows[-1]["yes"], rows[-1]["no"], rows[-1]["unknown"]), (2, 2, 0))
+        actual = self.run_cli("render", *args, "-o", self.work / "refused.wav", ok=False)
+        diagnostic, = (json.loads(line) for line in actual.stderr.splitlines() if line.startswith(b"{"))
+        for key in ("status", "stage", "detail", "element", "slot", "native_issue"):
+            self.assertEqual(checks[2][key], diagnostic[key], key)
+        self.assertIsNone(checks[2]["channels"])
+        accepted = self.run_cli("check", *args, "--native-profile", "ooa-isf-reference-v1")
+        self.assertEqual([(r["native_profile"], r["channels"]) for r in map(json.loads, accepted.stdout.splitlines())
+                          if r["type"] == "check"], [(3, 10)] * 4)
+
     def test_missing_programme_rolls_back_after_a_valid_access_unit(self):
         path, groups = self.programmes()
         wav = self.work / "selected.wav"

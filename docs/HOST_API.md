@@ -1552,7 +1552,7 @@ ooa render input.ec3 --target binaural --native-profile ooa-room-v1 --binaural-f
 
 CLI 的原生扬声器预设为 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`5.1.6`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1`、`9.1.2`、`9.1.4` 和 `9.1.6`。双顶布局默认采用顶侧对，`5.1.2-top-front` 采用顶前对。`7.1.4` 输出 12 路，顺序为 L、R、C、LFE、侧环绕对、后环绕对、顶前对、顶后对，侧对排在后对之前。`9.1.6` 输出 16 路，顺序同 `OOA_9_1_6`。以上 12、14 和 16 路布局的 `wave_mask` 为 0。查看 JSONL 的 `segment` 记录确认顺序。JOC、ADM 和 DTS 使用 `speakers`，TrueHD 使用 `channel_order`。自定义布局见[极坐标输出](rendering-oamd.md#极坐标输出)。`render --base` 显式请求基础声道呈现。完整 CLI 原生读取 AC-3/E-AC-3 裸流、MOV/MP4、Matroska 和 WAVE。各格式的输入范围见[支持矩阵](SUPPORT.md#载体与节目)。
 
-`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）、`ooa-isf-916-approx-v1`（ID 4）和 `ooa-isf-overlap-v1`（ID 5）。`capabilities` 的 `native_render_profiles` 逐个查询这些 ID，只列出 C 接口报告支持的项。
+`--native-profile` 接受 `s420-s448-v2`（ID 1，默认）、`ooa-room-v1`（ID 2）、`ooa-isf-reference-v1`（ID 3）、`ooa-isf-916-approx-v1`（ID 4）、`ooa-isf-overlap-v1`（ID 5）和 `ooa-polar-v1`（ID 6）。`capabilities` 的 `native_render_profiles` 逐个查询这些 ID，只列出 C 接口报告支持的项。
 
 `ooa capabilities` 输出一行 JSON。所加载库的版本由 `abi_major`、`abi_minor` 与 `library_version` 给出。`features` 按[公开头文件](../include/ooa/ooa.h)的能力枚举顺序报告各模块是否可用。ABI 1.99 新增的 `dts_uhd_sync` 与 ACE 解码能力可分别查询。CLI 请求的最低 ABI 为 1.5，旧库对未知特性返回 `OOA_UNSUPPORTED` 时该项记为 `false`。`native_render_profile` 为缺省原生算法，`iamf` 说明 CLI 读取 IAMF 文件的编码、采样率与目标（CLI 未编入 IAMF 时为 `null`），`binaural_filters` 列出各套命名双耳滤波器的来源、摘要、采样率、长度与阶（库中没有 liboar 时为 `null`）。
 
@@ -1592,7 +1592,7 @@ AC-3 / E-AC-3 的[包时间报告](../src/cli/matroska_timing.hpp)沿用 Segment
 
 ### E-AC-3 节目和访问单元
 
-`inspect`、`decode`、`render` 使用 `--programme N` 选择音轨内的 E-AC-3 独立节目，范围为 `0…7`，默认 `0`。`--stream` 选择容器音轨，两项可同时指定；例如 `--stream 2 --programme 1` 表示第三条容器流中的独立节目 ID 1。`tracks` 目录列出容器流，`programmes` 列出一条音轨首个完整 AU 中的节目，解码时由每个完整 AU 确认所选节目的存在性。
+`inspect`、`decode`、`check`、`render` 使用 `--programme N` 选择音轨内的 E-AC-3 独立节目，范围为 `0…7`，默认 `0`。`--stream` 选择容器音轨。两项可同时指定，例如 `--stream 2 --programme 1` 表示第三条容器流中的独立节目 ID 1。`tracks` 目录列出容器流，`programmes` 列出一条音轨首个完整 AU 中的节目，解码时由每个完整 AU 确认所选节目的存在性。
 
 `ooa programmes INPUT [--stream N]` 读取所选音轨的首个完整 AU，每个观察到的独立节目输出一行 JSONL：`stream` 为容器流索引；`programme` 为原生独立节目 ID，可直接传给 `--programme`；`stream_type` 为 `independent`、`ac3_core` 或 `converted_from_ac3`；`dependents` 为该节目在此 AU 中的 dependent 子流数；`sample_rate` 为同步帧声明的采样率；`observation` 固定为 `first_access_unit`；`time_groups` 与 `syncframes` 给出该 AU 的主时间组数与同步帧数。流选择、容器范围和错误语义与 `inspect` 相同。裸流、Matroska 与 WAVE 按解码会话的字节流规则组装首个 AU，MOV/MP4 以首个 sample 为 AU；随后按载体解析检查子流顺序、各时间组的配置一致性与六块时长。
 
@@ -1605,6 +1605,23 @@ AC-3 / E-AC-3 的[包时间报告](../src/cli/matroska_timing.hpp)沿用 Segment
 MOV/MP4 以完整六块 AU 交付。Matroska、WAVE 适配器复用核心同步帧读取器，把主同步字所在的包映射到源样本区间，再通过 C 接口的字节流模式组装和解码。一个包可覆盖多个 AU，也可只包含一个短时间组或同步帧的续片。包记录保留 ES 起点、样本范围和文件位置；WAVE 的文件位置指向负载首字节，Matroska 的文件位置指向所在 Block 的轨道号首字节。包的时间戳用于包内首个主时间组，独立标时的短组保留原时标和跳变。
 
 裸流导出保留实际解码范围及滤波前后缀，作者内容终点标为未知。容器导出按可见的包时间、skip/discard 与有效范围求交，报告实际写出的源样本区间。输出先暂存，成功排空并完成文件后再写入最终路径；已有目标需显式 `--overwrite`。
+
+### E-AC-3/JOC 逐帧渲染预检
+
+完整文件 CLI 的 `check` 使用 ABI 1.135 的 [`query_frame_render`](#单帧渲染能力)。选择 `--target` 或 `--layout-file`，算法与双耳滤波器沿用 `render` 的选项和默认值。命令仅向标准输出写入 JSONL 报告。
+
+```sh
+ooa check input.mkv --stream 2 --programme 1 --target 5.1.4 --native-profile ooa-isf-reference-v1
+ooa check input.ec3 --target 7.1.4 --prepare
+ooa check input.ec3 --layout-file speakers.json
+ooa check input.ec3 --target binaural --binaural-filters oar-direct
+```
+
+解码器以 `OOA_COMPLETE_SCENE` 连续处理所选节目，保留重构与绑定历史。每个解码帧（含解码器滤波尾部）都用新建的渲染器独立试算。`input.scope` 为 `cold_per_frame`。默认 `render_mode=process` 执行单帧渲染，`--prepare` 只准备扬声器计划，双耳目标在此模式下得到 `no`。预检可能与渲染同样耗时。连续渲染的跨帧状态、渲染器排空和容器裁剪后的输出需用 `render` 验证。实时播放还需宿主测量。
+
+每条 `check` 记录以 `config`、`au` 和 `start_sample` 定位帧。`support=yes` 给出实际 `native_profile`、输出路数 `channels` 和渲染延迟 `delay_samples`。解码延迟另见 `configuration`。`no` 表示该帧与目标组合被拒绝，`unknown` 表示缺少判定所需的信息。检查 `status`、`stage`、`detail`、`element`、`slot` 与 `native_issue` 定位原因。例如 OAMD 渲染阶段的 [`detail`](../include/ooa/oamd_renderer.hpp) 为 15 表示缺少 ISF 矩阵，16 表示算法无法应用 balance。可对照[原生渲染算法](SUPPORT.md#原生渲染算法)另选目标或算法重试。
+
+完整扫描后，`end` 汇总 `frames` 及 `yes`、`no`、`unknown` 三项计数。全部为 `yes` 时退出码为 0，其余完整扫描为 3。参数错误返回 2。输入、严格解码或查询调用失败时返回 1，诊断写入标准错误，已输出的帧仅覆盖中断前的范围。
 
 ### IAMF 原始文件
 

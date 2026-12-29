@@ -94,7 +94,7 @@ struct Options {
     // markers: half-open range of presentation samples.
     int64_t from_sample{std::numeric_limits<int64_t>::min()}, to_sample{std::numeric_limits<int64_t>::max()};
     std::optional<uint32_t> native_profile;
-    bool scene{}, base{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
+    bool scene{}, base{}, prepare{}, overwrite{}, library_path{}, assume_au_offset{}, dts_scene{};
     uint32_t evolution_clock{};
     std::string truehd_head_poses, truehd_sofa;
     ooa::dts::UhdTrackType uhd_type{ooa::dts::UhdTrackType::automatic};
@@ -107,6 +107,18 @@ struct Options {
     double hoa_playback_distance_m{};
     std::string binaural_filters;           // A named filter set; empty for the default.
 };
+void check_usage() {
+    std::cout << "ooa check INPUT [--stream N] [--programme N] (--target LAYOUT | --layout-file FILE.json)\n"
+                 "          [--native-profile NAME] [--binaural-filters NAME] [--prepare]\n\n"
+                 "Decode the selected E-AC-3/JOC programme (0-7, default 0) and try each frame on a fresh renderer.\n"
+                 "--prepare tests speaker plan preparation only. JSONL results cover independent cold starts.\n"
+                 "Use render to verify continuous output.\n\n"
+                 "Layouts";
+    for (const auto &[name, target] : targets) std::cout << ' ' << name;
+    std::cout << "\nProfiles";
+    for (const auto &[name, id] : native_profiles) std::cout << ' ' << name;
+    std::cout << "\n\nExit 0 for all yes, 3 for any no or unknown, 1 for a failed scan, 2 for invalid arguments.\n";
+}
 void usage() {
     std::cout << "ooa capabilities [--library-path]\n"
                  "ooa render TrueHD.thd|INPUT.mkv|INPUT.mp4 [--stream N] (--target LAYOUT | --layout-file FILE.json) "
@@ -369,7 +381,8 @@ Options parse(int argc, char **argv) {
     Options o;
     o.command = argv[1];
     const auto inspect = o.command == "inspect", decode = o.command == "decode", render = o.command == "render";
-    const bool consume = inspect || decode || render;
+    const bool check = o.command == "check";
+    const bool consume = check || inspect || decode || render;
     const bool catalogue = o.command == "programmes";
     const bool transports = o.command == "transports";
     const bool markers = o.command == "markers";
@@ -385,7 +398,7 @@ Options parse(int argc, char **argv) {
             "presentation-name", po::value<std::string>(), "DTS-HD presentation by its AUPRINFO text")(
             "from-sample", po::value<int64_t>(&o.from_sample), "first presentation sample, inclusive")(
             "to-sample", po::value<int64_t>(&o.to_sample), "last presentation sample, exclusive");
-    if (has_input && !decode && !transports && !markers)
+    if (has_input && !check && !decode && !transports && !markers)
         flags.add_options()("adm-xml", po::value<std::string>(), "select ADM XML carrier")(
             "adm-transport", po::value<std::string>(), "select an SXML transportID")(
             "adm-input", po::value<std::vector<std::string>>()->composing(), "additional SXML transportID=file")(
@@ -413,13 +426,15 @@ Options parse(int argc, char **argv) {
             "dts-adjust", po::value<std::vector<std::string>>()->composing(), "adjust a DTS-UHD interactive object");
         for (const auto &profile : dts_hd_profiles) flags.add_options()(profile.option, profile.name);
     }
-    if (consume) {
-        flags.add_options()("segment", po::value<int>(), "zero-based TrueHD clock segment in MKV");
+    if (consume)
         flags.add_options()("programme", po::value<std::string>(),
-                            "independent E-AC-3 programme ID (0-7, default 0) or ADM audioProgrammeID")(
+                            "independent E-AC-3 programme ID (0-7, default 0) or ADM audioProgrammeID");
+    if (check)
+        flags.add_options()("prepare", po::bool_switch(&o.prepare), "try speaker plan preparation");
+    if (consume && !check)
+        flags.add_options()("segment", po::value<int>(), "zero-based TrueHD clock segment in MKV")(
             "output,o", po::value(&o.output), "output path")(
             "overwrite", po::bool_switch(&o.overwrite), "replace existing output");
-    }
     if (inspect || render)
         flags.add_options()("complementary", po::value(&o.complementary)->composing(),
                             "ADM audioObjectID to present instead of its complementary group's default")(
@@ -431,11 +446,12 @@ Options parse(int argc, char **argv) {
                             "allow omitted zero outer offset in TrueHD")(
             "evolution-clock", po::value<std::string>(), "TrueHD outer timing for known encoders")(
             "head-poses", po::value(&o.truehd_head_poses), "TrueHD headphone trajectory before edits")(
-            "target", po::value(&o.target), "target layout")(
+            "adm-cartesian", po::value<std::string>(), "routing for ADM Cartesian Objects and DirectSpeakers")(
+            "hoa-playback-distance", po::value<double>(), "ADM HOA playback radius in metres");
+    if (check || render)
+        flags.add_options()("target", po::value(&o.target), "target layout")(
             "layout-file", po::value(&o.layout_file), "custom JOC or TrueHD speaker layout in JSON")(
             "native-profile", po::value<std::string>(), "native OAMD rendering algorithm")(
-            "adm-cartesian", po::value<std::string>(), "routing for ADM Cartesian Objects and DirectSpeakers")(
-            "hoa-playback-distance", po::value<double>(), "ADM HOA playback radius in metres")(
             "binaural-filters", po::value(&o.binaural_filters), "named filter set of a binaural render");
 #ifdef OOA_CLI_MYSOFA
     if (render)
@@ -711,11 +727,11 @@ Options parse(int argc, char **argv) {
     }
     if (decode && o.base == o.scene) throw po::error("decode requires exactly one of --base and --scene");
     if ((decode || render) && o.output.empty()) throw po::error("--output is required");
-    if (render && vars.count("target") == vars.count("layout-file"))
-        throw po::error("render requires exactly one of --target or --layout-file");
+    if ((check || render) && vars.count("target") == vars.count("layout-file"))
+        throw po::error(o.command + " requires exactly one of --target or --layout-file");
     if (vars.count("target") && !targets.contains(o.target)) {
 #ifdef OOA_CLI_IAMF
-        if (!iamf_target(o.target))
+        if (check || !iamf_target(o.target))
 #endif
             throw po::error("unknown target layout");
     }
@@ -1477,6 +1493,7 @@ class Consumer {
           decoder_(nullptr, api.decoder_destroy) {
         inspect_ = options.command == "inspect";
         render_ = options.command == "render";
+        check_ = options.command == "check";
         if (!options.output.empty()) {
             outputs_ = std::make_unique<Outputs>(options.output, options.overwrite);
             const auto path = inspect_ ? options.output : options.output + ".jsonl";
@@ -1525,7 +1542,7 @@ class Consumer {
         finish();
     }
 
-    void run(InputFile &input) {
+    int run(InputFile &input) {
         const auto intent = inspect_ ? OOA_INSPECT : (options_.base ? OOA_BASE_AUDIO : OOA_COMPLETE_SCENE);
         const auto cfg = eac3_decoder_config(input, epoch_, options_.programme.value_or(0), intent);
         ooa_decoder *decoder = nullptr;
@@ -1537,24 +1554,33 @@ class Consumer {
             if (const auto *plan = input.placements()) movie_.emplace(*plan);
         }
         const auto clock = input.time_base();
-        emit(*report_,
-             {{"type", "input"},
-              {"format", input.format()},
-              {"stream", s.index},
-              {"programme", options_.programme.value_or(0)},
-              {"intent", cfg.intent},
-              {"mode", cfg.input_mode},
-              {"byte_coordinates",
-               input.raw() || input.mov() ? "file_or_elementary_if_unavailable" : "elementary"},
-              {"time_base", json::array{clock.num, clock.den}},
-              {"frame_origin_ticks", input.frame_origin_ticks()},
-              {"start", input.raw() ? value(nullptr) : timestamp(input.start())},
-              {"duration", input.raw() ? value(nullptr) : timestamp(input.duration())},
-              {"initial_padding", input.initial_padding()},
-              {"trailing_padding", 0},
-              {"author_content_extent", "unknown"},
-              {"export_extent",
-               input.raw() ? "decoded_including_filter_preroll_and_tail" : "container_packet_intersections"}});
+        object header{
+            {"type", "input"},
+            {"format", input.format()},
+            {"stream", s.index},
+            {"programme", cfg.presentation_source_id},
+            {"intent", cfg.intent},
+            {"mode", cfg.input_mode},
+            {"byte_coordinates",
+             input.raw() || input.mov() ? "file_or_elementary_if_unavailable" : "elementary"},
+            {"time_base", json::array{clock.num, clock.den}},
+            {"frame_origin_ticks", input.frame_origin_ticks()},
+            {"start", input.raw() ? value(nullptr) : timestamp(input.start())},
+            {"duration", input.raw() ? value(nullptr) : timestamp(input.duration())},
+            {"initial_padding", input.initial_padding()},
+            {"trailing_padding", 0},
+            {"author_content_extent", "unknown"}};
+        if (check_) {
+            header["scope"] = "cold_per_frame";
+            header["render_mode"] = options_.prepare ? "prepare" : "process";
+            header["target"] = options_.target;
+            header["requested_profile"] = options_.native_profile ? value(*options_.native_profile) : value(nullptr);
+            if (!options_.binaural_filters.empty()) header["binaural_filters"] = options_.binaural_filters;
+        } else {
+            header["export_extent"] = input.raw() ? "decoded_including_filter_preroll_and_tail"
+                                                   : "container_packet_intersections";
+        }
+        emit(*report_, std::move(header));
 
         Packet packet;
         PacketSamples samples;
@@ -1563,12 +1589,18 @@ class Consumer {
         fail(api_.decoder_finish(decoder_.get()), false, "decoder_finish");
         if (receive(input.raw()) != OOA_END) throw std::runtime_error("decoder requested input after finish");
         finish();
+        return rejected_ || unknown_ ? 3 : 0;
     }
 
   private:
     void finish() {
         finish_segment();
         if (frames_ == 0) throw std::runtime_error("input produced no frames");
+        if (check_) {
+            emit(*report_, {{"type", "end"}, {"frames", frames_}, {"yes", frames_ - rejected_ - unknown_},
+                            {"no", rejected_}, {"unknown", unknown_}});
+            return;
+        }
         emit(*report_, {{"type", "end"},
                         {"frames", frames_},
                         {"packets", options_.dts_scene && !packets_ ? value(nullptr) : value(packets_)},
@@ -1596,7 +1628,8 @@ class Consumer {
     int64_t edit_silence_{};
     uint64_t epoch_{1}, config_{}, packets_{}, frames_{}, segments_{}, exported_{}, elementary_{};
     fs::path segment_;
-    bool inspect_{}, render_{};
+    bool inspect_{}, render_{}, check_{};
+    uint64_t rejected_{}, unknown_{};
     json::array speakers_;
     std::vector<uint32_t> roles_;
     RenderBuffer pcm_;
@@ -1700,7 +1733,7 @@ class Consumer {
         fail(api_.decoder_accept_config(decoder_.get(), config_, epoch_), false, "decoder_accept_config");
         emit(*report_, std::move(accepted));
     }
-    void configure_renderer(uint32_t profile, uint32_t sample_rate) {
+    std::pair<ooa_render_config, uint32_t> render_config(uint32_t profile, uint32_t sample_rate) const {
         auto rc = sized<ooa_render_config>();
         options_.dts.configure_renderer(rc);
         rc.epoch = epoch_;
@@ -1716,12 +1749,14 @@ class Consumer {
             rc.speakers = polar_speakers(options_.custom_speakers);
             channels = rc.speakers.count;
         }
-        if (rc.layout == OOA_BINAURAL) {
-            if (sample_rate != 48000)
-                throw std::runtime_error("binaural rendering takes 48 kHz; this stream has " +
-                                         std::to_string(sample_rate) + " Hz");
-            rc.binaural_filters = options_.binaural_filters.c_str();
-        }
+        if (rc.layout == OOA_BINAURAL) rc.binaural_filters = options_.binaural_filters.c_str();
+        return {rc, channels};
+    }
+    void configure_renderer(uint32_t profile, uint32_t sample_rate) {
+        const auto [rc, channels] = render_config(profile, sample_rate);
+        if (rc.layout == OOA_BINAURAL && sample_rate != 48000)
+            throw std::runtime_error("binaural rendering takes 48 kHz; this stream has " +
+                                     std::to_string(sample_rate) + " Hz");
         ooa_renderer *r = nullptr;
         require(api_.renderer_create(&rc, &r), "renderer_create");
         renderer_.reset(r);
@@ -1737,6 +1772,40 @@ class Consumer {
             roles_.push_back(v.speaker.role);
         }
     }
+    void check_frame(const ooa_frame *frame, const ooa_frame_info &info) {
+        const auto rc = render_config(info.profile, info.sample_rate).first;
+        auto query = sized<ooa_frame_render_query>();
+        query.mode = options_.prepare ? OOA_TRY_PREPARE : OOA_TRY_PROCESS;
+        query.render = &rc;
+        auto result = sized<ooa_frame_render_info>();
+        const auto status = api_.query_frame_render(frame, &query, &result);
+        if (status != OOA_OK) {
+            emit(std::cerr, {{"type", "diagnostic"}, {"operation", "query_frame_render"}, {"status", status},
+                             {"config", info.config_id}, {"start_sample", info.start_sample}});
+            require(status, "query_frame_render");
+        }
+        ++frames_;
+        const bool yes = result.support == OOA_SUPPORT_YES;
+        const bool no = result.support == OOA_SUPPORT_NO;
+        if (no) ++rejected_;
+        else if (!yes) ++unknown_;
+        emit(*report_, {{"type", "check"},
+                        {"config", info.config_id},
+                        {"au", info.source_known ? value(info.access_unit) : value(nullptr)},
+                        {"start_sample", info.start_sample},
+                        {"sample_count", info.sample_count},
+                        {"filter_tail", bool(info.filter_tail)},
+                        {"support", yes ? "yes" : no ? "no" : "unknown"},
+                        {"status", result.status},
+                        {"stage", result.stage},
+                        {"detail", result.detail},
+                        {"element", result.element_known ? value(result.element_index) : value(nullptr)},
+                        {"slot", result.slot_known ? value(result.slot_index) : value(nullptr)},
+                        {"native_issue", result.issue_known ? value(result.native_issue) : value(nullptr)},
+                        {"native_profile", result.native_profile_known ? value(result.native_profile) : value(nullptr)},
+                        {"channels", yes ? value(result.channel_count) : value(nullptr)},
+                        {"delay_samples", yes ? value(result.delay_samples) : value(nullptr)}});
+    }
     ooa_status receive(bool raw_input) {
         for (;;) {
             ooa_frame *raw = nullptr;
@@ -1750,6 +1819,10 @@ class Consumer {
             std::unique_ptr<ooa_frame, decltype(api_.frame_release)> frame(raw, api_.frame_release);
             auto info = sized<ooa_frame_info>();
             require(api_.frame_info(frame.get(), &info), "frame_info");
+            if (check_) {
+                check_frame(frame.get(), info);
+                continue;
+            }
             std::vector<Plane> planes;
             auto row = frame_metadata(api_, frame.get(), info, planes);
             output(frame.get(), info, std::move(row), planes, raw_input);
@@ -1758,21 +1831,22 @@ class Consumer {
     void push(const InputFile &input, const Packet &p, const PacketSamples &samples) {
         Eac3Packet packet;
         packet.prepare(input, p, samples, cuts_, elementary_);
-        emit(*report_, {{"type", "packet"},
-                        {"index", packets_++},
-                        {"bytes", p.bytes.size()},
-                        {"file_position", input.matroska() ? p.info.block_offset : p.info.offset},
-                        {"elementary_offset", elementary_},
-                        {"source_offset_is_file", packet.file_offset},
-                        {"file_position_is_payload", !input.matroska()},
-                        {"start_sample", packet.sample_begin ? value(*packet.sample_begin) : value(nullptr)},
-                        {"sample_count", input.raw() ? value(nullptr) : value(samples.count)},
-                        {"pts", timestamp(packet.pts)},
-                        {"dts", timestamp(packet.dts)},
-                        {"duration_ticks", p.info.duration ? value(p.info.duration) : value(nullptr)},
-                        {"discard", packet.discard},
-                        {"skip_samples", packet.leading},
-                        {"discard_padding", packet.trailing}});
+        if (!check_)
+            emit(*report_, {{"type", "packet"},
+                            {"index", packets_++},
+                            {"bytes", p.bytes.size()},
+                            {"file_position", input.matroska() ? p.info.block_offset : p.info.offset},
+                            {"elementary_offset", elementary_},
+                            {"source_offset_is_file", packet.file_offset},
+                            {"file_position_is_payload", !input.matroska()},
+                            {"start_sample", packet.sample_begin ? value(*packet.sample_begin) : value(nullptr)},
+                            {"sample_count", input.raw() ? value(nullptr) : value(samples.count)},
+                            {"pts", timestamp(packet.pts)},
+                            {"dts", timestamp(packet.dts)},
+                            {"duration_ticks", p.info.duration ? value(p.info.duration) : value(nullptr)},
+                            {"discard", packet.discard},
+                            {"skip_samples", packet.leading},
+                            {"discard_padding", packet.trailing}});
         while (!packet.done()) {
             const auto in = packet.chunk(epoch_, input.frame_origin_ticks());
             uint64_t consumed = 0;
@@ -1852,6 +1926,28 @@ class Consumer {
         emit(*report_, std::move(row));
     }
 };
+int run_eac3(const ooa_api_v1 &api, Options &options) try {
+    eac3_programme(options);
+    const bool check = options.command == "check";
+    if (check && (api.abi_minor < 135 ||
+                  api.written_size < offsetof(ooa_api_v1, query_frame_render) + sizeof(api.query_frame_render) ||
+                  !api.query_frame_render))
+        throw std::runtime_error("check requires libooa ABI 1.135 with query_frame_render");
+    if (options.target == "binaural") {
+        if (options.base) throw po::error("E-AC-3 binaural rendering requires a JOC scene; omit --base");
+        if (!check && (!supports(api, OOA_CAP_OAMD_BINAURAL) || !supports(api, OOA_CAP_JOC)))
+            throw std::runtime_error("this libooa lacks JOC decoding or OAMD binaural rendering");
+        require_binaural_filters(api, options.binaural_filters);
+        if (options.binaural_filters.empty()) options.binaural_filters = "oar-ambient";
+    }
+    InputFile input(options.input, options.stream);
+    return Consumer(api, options).run(input);
+} catch (const InputError &e) {
+    if (options.command != "check") throw;
+    emit(std::cerr, {{"type", "diagnostic"}, {"operation", "check"}, {"stage", e.stage}, {"status", e.status},
+                     {"offset", e.offset ? value(*e.offset) : value(nullptr)}, {"message", e.what()}});
+    return 1;
+}
 bool is_iamf_mp4(const fs::path &path) {
 #ifdef OOA_CLI_IAMF
     return iamf_mp4(path);
@@ -2346,7 +2442,8 @@ int ooa_files_main(int argc, char **argv) {
     using namespace cli;
     if (argc < 2 || std::string_view(argv[1]) == "--help" ||
         (argc == 3 && std::string_view(argv[2]) == "--help")) {
-        usage();
+        if (argc == 3 && std::string_view(argv[1]) == "check") check_usage();
+        else usage();
         return argc < 2 ? 2 : 0;
     }
     try {
@@ -2359,6 +2456,8 @@ int ooa_files_main(int argc, char **argv) {
 #endif
         }
         const auto api = load_api();
+        // Check only AC-3/E-AC-3 carriers. Use InputFile's track selection even in mixed-codec containers.
+        if (options.command == "check") return run_eac3(api, options);
         if (api.abi_minor < 92 && (options.target == "7.1.6" || options.target == "9.1.4"))
             throw std::runtime_error("--target " + options.target + " requires libooa ABI 1.92");
         if (options.command == "transports") return run_adm(api, options);
@@ -2404,10 +2503,7 @@ int ooa_files_main(int argc, char **argv) {
         }
         if (adm_requested || (!options.input.empty() && adm_wave(options.input))) return run_adm(api, options);
         if (!options.complementary.empty()) throw po::error("--complementary applies to ADM input");
-        eac3_programme(options);
         if (options.presentation) throw po::error("--presentation selects a mix presentation of an IAMF file");
-        if (options.target == "binaural" && options.base)
-            throw po::error("E-AC-3 binaural rendering requires a JOC scene; omit --base");
         if (options.command == "tracks") {
             for (auto &row : tracks(options.input, api)) emit(std::cout, std::move(row));
             return 0;
@@ -2416,18 +2512,8 @@ int ooa_files_main(int argc, char **argv) {
             programmes(options);
             return 0;
         }
-        if (options.target == "binaural") {
-            if (!supports(api, OOA_CAP_OAMD_BINAURAL) || !supports(api, OOA_CAP_JOC))
-                throw std::runtime_error("this libooa lacks JOC decoding or OAMD binaural rendering");
-            require_binaural_filters(api, options.binaural_filters);
-            if (options.binaural_filters.empty()) options.binaural_filters = "oar-ambient";
-        }
-        if (options.command == "capabilities")
-            capabilities(api, options.library_path);
-        else {
-            InputFile input(options.input, options.stream);
-            Consumer(api, options).run(input);
-        }
+        if (options.command != "capabilities") return run_eac3(api, options);
+        capabilities(api, options.library_path);
         return 0;
     } catch (const boost::program_options::error &e) {
         std::cerr << e.what() << '\n';
