@@ -438,12 +438,13 @@ ooa_status OOA_CALL oar_set_speaker_target(ooa_renderer* r, uint32_t target, con
     if (!r || !previous) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_IAMF
     if (!r->oar) return OOA_UNSUPPORTED;
-    if (r->failed || r->drained) return OOA_INVALID_STATE;
+    if (r->failed) return OOA_INVALID_STATE;
     r->diagnostic = {};
     auto& d = r->diagnostic;
     d.stage = OOA_STAGE_OAR_RENDER;
     d.epoch = r->epoch;
     const auto result = guarded([&]() -> ooa_status {
+        if (r->drained) return OOA_INVALID_STATE;
         if (!previous->iamf || previous->iamf_elements != r->iamf_elements) return OOA_INVALID_ARGUMENT;
         const auto output_target = oar_target(target);
         if (!output_target) return OOA_UNSUPPORTED;
@@ -1131,10 +1132,11 @@ ooa_status OOA_CALL renderer_add_head_pose(ooa_renderer* r, const ooa_head_pose*
 #endif
 #ifdef OOA_HAVE_IAMF
     if (r->oar) {
-        if (r->failed || r->drained) return OOA_INVALID_STATE;
+        if (r->failed) return OOA_INVALID_STATE;
         // add_head_pose may replace the string backing the previous diagnostic.
         r->diagnostic = {};
         const auto status = guarded([&]() -> ooa_status {
+            if (r->drained) return OOA_INVALID_STATE;
             const auto result = r->oar->add_head_pose(p.sample, {p.w, p.x, p.y, p.z});
             if (result != OarStatus::ok) {
                 const auto& d = r->oar->diagnostic();
