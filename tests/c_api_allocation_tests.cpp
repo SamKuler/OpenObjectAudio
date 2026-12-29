@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Statically link the C boundary to exercise a real throwing allocation without
 // changing the installed library or adding allocator hooks to its interface.
+#include "fixtures/allocation_overloads.hpp"
 #include "fixtures/iamf_stream.hpp"
 #include <ooa/ooa.h>
 #include <cstdio>
@@ -29,8 +30,6 @@ void* operator new(std::size_t size) {
         return ptr;
     throw std::bad_alloc();
 }
-void operator delete(void* ptr) noexcept { std::free(ptr); }
-void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 void test_oar_failure(const ooa_api_v1& api) {
     const auto stream = iamf_fixture::rate_stream(48000, 1);

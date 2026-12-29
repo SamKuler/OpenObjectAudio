@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "fixtures/allocation_overloads.hpp"
 #include <ooa/ooa.h>
 #include "fixtures/adm_serial.h"
 
@@ -31,21 +32,6 @@ void* operator new(std::size_t size) {
     if (auto* allocation = std::malloc(size ? size : 1)) return allocation;
     throw std::bad_alloc();
 }
-void* operator new[](std::size_t size) { return ::operator new(size); }
-void operator delete(void* ptr) noexcept { std::free(ptr); }
-void operator delete[](void* ptr) noexcept { ::operator delete(ptr); }
-void operator delete(void* ptr, std::size_t) noexcept { ::operator delete(ptr); }
-void operator delete[](void* ptr, std::size_t) noexcept { ::operator delete(ptr); }
-void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
-    try {
-        return ::operator new(size);
-    } catch (const std::bad_alloc&) {
-        return nullptr;
-    }
-}
-void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept { return ::operator new(size, tag); }
-void operator delete(void* ptr, const std::nothrow_t&) noexcept { ::operator delete(ptr); }
-void operator delete[](void* ptr, const std::nothrow_t&) noexcept { ::operator delete(ptr); }
 
 namespace {
 using Bytes = std::vector<uint8_t>;
