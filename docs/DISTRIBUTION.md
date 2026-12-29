@@ -8,7 +8,15 @@ Homebrew 和 APT 默认使用 [Full 配置](SDK_BUILD.md)，提供解码、空�
 
 ## 0.3.0 开发预览与源码归档
 
-[VERSION](../VERSION) 给出 SDK 三段版本号。CMake 工程、动态库文件、安装摘要和 `ooa --version` 均使用该版本。预览序号来自 [Debian changelog](../packaging/debian/changelog) 首条记录。当前源码包使用 `0.3.0-preview1`，Homebrew 使用 `0.3.0-pre1`，Debian 使用 `0.3.0~preview1-1`。两种包管理器均将预览版本排在对应正式版本之前。
+[VERSION](../VERSION) 给出 SDK 三段版本号。CMake 工程、动态库文件、安装摘要和 `ooa --version` 均使用该版本。预览序号来自 [Debian changelog](../packaging/debian/changelog) 首条记录。两种包管理器均将预览版本排在对应正式版本之前。
+
+| 阶段 | 源码包版本 | Homebrew 安装版本 | Debian 版本 |
+| --- | --- | --- | --- |
+| 当前预览 | `0.3.0-preview2` | `0.3.0-pre2` | `0.3.0~preview2-1` |
+| 同预览的打包修订示例 | `0.3.0-preview2-r2` | `0.3.0-pre2_1` | `0.3.0~preview2-2` |
+| 正式版示例 | `0.3.0` | `0.3.0` | `0.3.0-1` |
+
+预览功能变更递增 `preview` 序号。只调整打包时递增 Debian 末尾的修订号，Homebrew 的 `revision` 从 0 开始，取该修订号减一。换预览或 SDK 版本时，Debian 修订号重新从 1 开始。已有版本的归档和二进制包保留原始字节。
 
 `libooa` 和 `libooa_io` 的 SONAME 主版本保持 0，`libooa_transport_host` 保持 1。旧 C 宿主通过各自的版本化函数表协商功能。重新配置构建时，使用 `find_package(OpenObjectAudio 0.3.0 EXACT CONFIG REQUIRED)`。实验性 ADM 和 IAMF C++ SDK 的库名包含完整版本号，升级时以匹配的头文件与共享库重新编译。
 
@@ -20,7 +28,26 @@ ARCHIVE="$(python3 -B packaging/source_archive.py --output "$OUT")"
 (cd "$OUT" && shasum -a 256 -c *.sha256)
 ```
 
-[归档工具](../packaging/source_archive.py) 导出 HEAD 跟踪的文件，保留 Git 提交 ID、时间戳和可执行位，固定文件权限掩码与 gzip 头。同一提交在相同 Git、Python 与压缩库环境下可以逐字节复现。用 `tools/build_sdk.py materials --config full` 列出另外需要的依赖材料。Linux 可用 `sha256sum -c` 校验。更新版本时同步修改 `VERSION` 和 changelog，预览序号单独递增。
+[归档工具](../packaging/source_archive.py) 导出 HEAD 跟踪的文件，保留 Git 提交 ID、时间戳和可执行位，固定文件权限掩码与 gzip 头。同一提交在相同 Git、Python 与压缩库环境下可以逐字节复现。用 `tools/build_sdk.py materials --config full` 列出另外需要的依赖材料。Linux 可用 `sha256sum -c` 校验。更新 SDK 三段版本时同步修改 `VERSION` 和 changelog。
+
+## C11 消费
+
+两个包管理器都安装 CMake 配置和 `pkg-config` 元数据。CMake 宿主可依次使用 `find_package(OpenObjectAudio CONFIG REQUIRED COMPONENTS io)`、`find_package(OOATransport CONFIG REQUIRED)`。
+
+| 用途 | CMake 目标 | pkg-config 模块 |
+| --- | --- | --- |
+| 解码与渲染 | `OOA::ooa` | `libooa` |
+| 文件读取和解码 | `OOA::ooa_io`、`OOA::ooa` | `libooa-io`，同时链接同版 `libooa` |
+| 独立传输 | `OOA::transport_host` | `libooa-transport`，版本随传输库 |
+
+下例从安装目录编译并运行 C11 渲染示例。Homebrew 设置 `prefix="$(brew --prefix libooa)"`，Debian 安装 `libooa-dev` 后设置 `prefix=/usr`。Debian 的 `pkg-config` 默认包含系统多架构库目录。
+
+```sh
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cc -std=c11 "$prefix/share/OpenObjectAudio/examples/c_render.c" \
+  $(pkg-config --cflags --libs libooa) -Wl,-rpath,"$(pkg-config --variable=libdir libooa)" -o render
+./render
+```
 
 ## 命令行
 
@@ -49,21 +76,25 @@ python3 -B packaging/homebrew/formula.py "$ARCHIVE" > "$TAP/Formula/libooa.rb"
 [生成器](../packaging/homebrew/formula.py)校验归档与检出目录的版本、changelog、材料脚本和依赖锁定信息，使用归档原始字节计算 SHA-256。上面的命令生成本机测试用的 `file://` 地址。外部分发时增加 `--url "$SOURCE_URL"` 指向同一文件的 HTTPS 地址。资源列表来自同一版本的 `tools/build_sdk.py materials`。默认配方将固定版本的 dcadec 源码包列为资源，安装时用它生成 DTS 测量表。本地测试可省略 `--url`，传入 `--materials DIR` 使用含测量表的完整材料目录，省去 dcadec 的下载与编译。每次更新归档都应重新生成并验证配方。
 
 ```sh
-brew install --build-from-source "$TAP_NAME/libooa"
+# 核对本地配方及资源来源后，按 Homebrew 版本信任这一份配方。
+if brew command trust >/dev/null 2>&1; then
+  brew trust --formula "$TAP_NAME/libooa"
+fi
+brew install --build-from-source --include-test "$TAP_NAME/libooa"
 brew test "$TAP_NAME/libooa"
 brew linkage --test "$TAP_NAME/libooa"
 prefix="$(brew --prefix "$TAP_NAME/libooa")"
 python3 -B packaging/test_install.py "$prefix"
 ```
 
-`TAP_NAME` 采用 `owner/tap` 形式。发布后用户可用 `brew install owner/tap/libooa` 安装。Python 模块位于 `$prefix/share/OpenObjectAudio/python`，传给 `ooa.Library.from_prefix` 的是 `prefix`。详见 [Homebrew tap 维护指南](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap)。申请 [homebrew/core](https://docs.brew.sh/Acceptable-Formulae) 需另行核对稳定版与依赖要求。
+`TAP_NAME` 采用 `owner/tap` 形式。发布后用户可用 `brew install owner/tap/libooa` 安装，更新 tap 后用 `brew upgrade owner/tap/libooa` 升级。安装验证另需 `pkg-config`（Homebrew 的 `pkgconf`）。Python 模块位于 `$prefix/share/OpenObjectAudio/python`，传给 `ooa.Library.from_prefix` 的是 `prefix`。详见 [Homebrew tap 维护指南](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap)。申请 [homebrew/core](https://docs.brew.sh/Acceptable-Formulae) 需另行核对稳定版与依赖要求。
 
 ## Debian 和 Ubuntu
 
 构建机需要 CMake 3.28+ 和 Python 3.12+。在对应发行版和架构的干净源码目录中构建。打包前检查 [changelog](../packaging/debian/changelog) 的版本、维护者和目标发行版。
 
 ```sh
-sudo apt-get install build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv curl git patch poppler-utils
+sudo apt-get install build-essential cmake pkg-config debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv curl git patch poppler-utils
 tar -xf "$ARCHIVE" -C "$OUT"
 export OOA_MATERIALS="$OUT/ooa-materials"
 export OOA_CACHE="$OUT/ooa-cache"
@@ -80,7 +111,7 @@ export OOA_CACHE="$OUT/ooa-cache"
 | `libooa0` | Full 解码与渲染共享库 |
 | `libooa-io0` | 文件探测、分块读取、定位与 WAVE 导出 |
 | `libooa-transport1` | 独立传输库 |
-| `libooa-dev` | 头文件、链接名、OpenObjectAudio（含 io 组件）与 OOATransport 的 CMake 配置、示例、许可与安装摘要 |
+| `libooa-dev` | 头文件、链接名、CMake 配置、pkg-config 元数据、示例、许可与安装摘要 |
 | `ooa` | 命令行程序 |
 | `python3-ooa` | 系统 Python 模块，支持 `ooa.Library.from_prefix("/usr")` |
 
@@ -96,7 +127,18 @@ Debian 包提供 Full 的 C 接口。实验性 OpenObjectAudioAdm 和 OpenObject
 python3 tools/apt_repo.py --suite "$SUITE" --key "$FPR" --output "$OUT/ooa-apt" "$OUT"/*.deb
 ```
 
-[仓库生成器](../tools/apt_repo.py)使用 `dpkg-parsechangelog` 与 `dh_listpackages` 核对发行版本和包名，逐架构检查包含 `Architecture: all` 在内的完整安装包集合，然后生成独立目录，含 `pool`、按架构区分的 Packages 索引、Release、InRelease、Release.gpg 和归档公钥。它会校验两种签名。每次构建选用新的输出目录，发布时保留旧客户端仍在引用的包文件。
+[仓库生成器](../tools/apt_repo.py)使用 `dpkg-parsechangelog` 与 `dh_listpackages` 核对发行版本和包名，逐架构检查包含 `Architecture: all` 在内的完整安装包集合，然后生成独立目录，含 `pool`、按架构区分的 Packages 索引、Release、InRelease、Release.gpg 和归档公钥。它会校验两种签名。先运行 `python3 -B packaging/debian/test_repository.py "$OUT"` 可在签名前验证包集合、索引复现和旧地址下载。
+
+更新时将 `PREVIOUS` 指向同一套件上一轮生成的完整仓库，选取新的输出目录。
+
+```sh
+python3 tools/apt_repo.py --suite "$SUITE" --key "$FPR" --previous "$PREVIOUS" \
+  --output "$OUT/ooa-apt-next" "$OUT"/*.deb
+```
+
+仓库按 SHA-256 和 SHA-512 提供 `by-hash` 索引。新目录保留旧的按哈希寻址的索引和 `pool` 包文件，当前 Packages 只列出本轮版本。原包名下字节发生变化或漏传既有架构时生成中止。先在暂存目录完成校验，再整体切换同一套件的服务目录。每轮继承上轮保留的下载文件，目录占用随版本累积。
+
+同一工具环境、同一批二进制包下，构建前设置 `SOURCE_DATE_EPOCH` 为计划发布的 Unix 秒数，可复现 Packages、Packages.gz 和 Release。默认使用生成时的日期。签名时间由签名环境管理。
 
 客户端从可信渠道核对公钥指纹后，将公钥安装为 `/etc/apt/keyrings/ooa-archive-keyring.gpg`，权限 0644。将以下示例的主机和套件换成实际发布值，写入 `/etc/apt/sources.list.d/openobjectaudio.sources`。
 

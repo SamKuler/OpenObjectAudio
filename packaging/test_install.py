@@ -3,7 +3,9 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import shlex
 import struct
 import subprocess
 import sys
@@ -106,6 +108,26 @@ def check_native_dts(library, tool, work):
         raise SystemExit("Default CLI and native Python DTS decoders disagree on the authored vectors")
 
 
+def check_pkg_config(prefix, libdir, work, version):
+    env = dict(os.environ, PKG_CONFIG_LIBDIR=str(libdir / "pkgconfig"), PKG_CONFIG_PATH="")
+
+    def query(*args):
+        return subprocess.check_output(["pkg-config", *args], env=env, text=True).strip()
+
+    room = TESTS / "c_api_room.ec3"
+    for module, source, args in (("libooa-io", "io_host.c", (room, "1")),
+                                 ("libooa-transport", "transport_host_tests.c", (TESTS / "c_api_mono.ac3", room))):
+        location, = shlex.split(query("--variable=prefix", module))
+        if not Path(location).samefile(prefix):
+            raise SystemExit(f"{module} points outside the installed SDK")
+        flags = shlex.split(query("--cflags", "--libs", module))
+        exe = work / module
+        subprocess.run(["cc", "-std=c11", TESTS / source, *flags, f"-Wl,-rpath,{libdir}", "-o", exe], check=True)
+        subprocess.run([exe, *args], check=True)
+    if query("--modversion", "libooa") != version:
+        raise SystemExit("pkg-config selects a different SDK version")
+
+
 def check_install(prefix, work):
     sys.path.insert(0, str(HERE.parent / "tools"))
     from build_sdk import CONFIG_FEATURES
@@ -159,6 +181,7 @@ def check_install(prefix, work):
             raise SystemExit(f"Missing native DTS capability: {key}")
     if not (caps["dts_native_auto"] and caps["dts_native_auto_clone"]):
         raise SystemExit("C host could not query native automatic DTS decoding and cloning")
+    check_pkg_config(prefix, loaded.parent, work, version)
     check_native_dts(library, tool, work)
     source = TESTS / "c_api_room.ec3"
     subprocess.run([work / "file_io", source, "1"], check=True)

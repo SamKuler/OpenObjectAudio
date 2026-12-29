@@ -49,8 +49,8 @@ Depends: libooa0 (= ${binary:Version}),
          python3-ooa (= ${source:Version}),
          ${misc:Depends}
 Description: OpenObjectAudio C development files
- Public headers, linker symlinks, CMake package configurations and
- consumer examples for the core, file I/O and transport libraries.
+ Public headers, linker symlinks, pkg-config metadata, CMake configurations
+ and consumer examples for the core, file I/O and transport libraries.
 
 Package: python3-ooa
 Section: python

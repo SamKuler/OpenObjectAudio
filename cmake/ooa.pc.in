@@ -1,0 +1,10 @@
+prefix=${pcfiledir}/@to_prefix@
+libdir=${prefix}/@to_lib@
+includedir=${prefix}/@to_include@
+
+Name: @module@
+Description: @description@
+Version: @version@
+Requires: @requires@
+Libs: -L${libdir} -l@library@
+Cflags: -I${includedir}

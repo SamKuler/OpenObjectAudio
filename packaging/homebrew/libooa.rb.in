@@ -6,8 +6,9 @@ class Libooa < Formula
   sha256 "$sha256"
   # Apache-2.0 covers OOA. The Full build also uses third-party code and ETSI tables.
   license :cannot_represent
-
+$revision
   depends_on "cmake" => [:build, :test]
+  depends_on "pkgconf" => :test
   depends_on "poppler" => :build
   depends_on "python" => [:build, :test]
   depends_on :macos
@@ -66,7 +67,10 @@ $resources
   test do
     data = share/"OpenObjectAudio"
     system "cmake", "-S", data/"examples", "-B", ".", "-DCMAKE_PREFIX_PATH=#{prefix}"
-    system "cmake", "--build", ".", "--target", "ooa_c_capabilities", "ooa_c_render", "ooa_c_decode"
+    system "cmake", "--build", ".", "--target", "ooa_c_capabilities", "ooa_c_decode"
+    ENV["PKG_CONFIG_PATH"] = (lib/"pkgconfig").to_s
+    flags = shell_output("pkg-config --cflags --libs libooa").shellsplit
+    system ENV.cc, "-std=c11", data/"examples/c_render.c", *flags, "-Wl,-rpath,#{lib}", "-o", "ooa_c_render"
     caps = JSON.parse(shell_output("./ooa_c_capabilities"))
     assert_equal (data/"VERSION").read.strip, caps.fetch("library_version")
     assert_equal "OpenObjectAudio #{caps.fetch("library_version")}", shell_output("#{bin}/ooa --version").strip

@@ -2,7 +2,7 @@ name: Distribution smoke tests
 
 'on':
   pull_request:
-    paths: ['packaging/**', 'tools/apt_repo.py', '.github/workflows/distribution.yml', 'cmake/**',
+    paths: ['packaging/**', 'tools/apt_repo.py', 'tools/check_distribution.py', '.github/workflows/distribution.yml', 'cmake/**',
             'CMakeLists.txt', 'VERSION', 'include/ooa/**', 'examples/**', 'python/ooa/**', 'tools/build_*.py', 'tools/extract_*.py',
             'tools/measure_dts_vq.py', 'third_party/**']
   push:
@@ -24,7 +24,7 @@ jobs:
       - name: Prepare the Full build and create binary packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv git patch curl poppler-utils
+          sudo apt-get install -y build-essential cmake pkg-config debhelper dh-python python3-all dpkg-dev apt-utils gnupg gpgv git patch curl poppler-utils
           source_dir="$RUNNER_TEMP/source"
           archive="$(python3 -B packaging/source_archive.py --output "$source_dir")"
           (cd "$source_dir" && sha256sum -c *.sha256)
@@ -35,23 +35,8 @@ jobs:
           bash packaging/fetch_materials.sh "$OOA_MATERIALS"
           cp -R packaging/debian debian
           dpkg-buildpackage -b -us -uc -j2
-      - name: Verify that an incomplete package set is rejected before signing
-        run: |
-          python3 -B - "$RUNNER_TEMP/source" <<'PYTHON'
-          from pathlib import Path
-          import sys
-          import tempfile
-          from tools.apt_repo import index_packages
-
-          packages = [p for p in Path(sys.argv[1]).glob("*.deb") if not p.name.startswith("python3-ooa_")]
-          with tempfile.TemporaryDirectory() as tmp:
-              try:
-                  index_packages(Path(tmp), "noble", packages)
-              except ValueError:
-                  pass
-              else:
-                  raise SystemExit("Indexed libooa-dev without its Python dependency")
-          PYTHON
+      - name: Verify repeatable APT indexes, package completeness and retained downloads
+        run: python3 -B packaging/debian/test_repository.py "$RUNNER_TEMP/source"
       - name: Sign a local APT suite with an ephemeral test key
         run: |
           export GNUPGHOME="$(mktemp -d)"
@@ -61,7 +46,7 @@ jobs:
           python3 -B tools/apt_repo.py --suite noble --key "$key" --output /tmp/ooa-apt "$RUNNER_TEMP"/source/*.deb
       - name: Install through APT and run the C and Python consumers
         run: |
-          echo 'deb [signed-by=/tmp/ooa-apt/ooa-archive-keyring.gpg] file:/tmp/ooa-apt noble main' >/tmp/ooa.list
+          echo 'deb [by-hash=force signed-by=/tmp/ooa-apt/ooa-archive-keyring.gpg] file:/tmp/ooa-apt noble main' >/tmp/ooa.list
           opts=(-o Dir::Etc::sourcelist=/tmp/ooa.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0)
           sudo apt-get "${opts[@]}" update
           sudo apt-get "${opts[@]}" install --no-install-recommends -y python3-ooa
@@ -80,6 +65,7 @@ jobs:
           PY
           sudo apt-get "${opts[@]}" install --no-install-recommends -y ooa libooa-dev
           /usr/bin/python3 -B packaging/debian/test_install.py /usr
+          /usr/bin/python3 -B tools/check_distribution.py /usr --materials "$RUNNER_TEMP/materials" --c-only
           /usr/bin/python3 -B packaging/test_install.py /usr
           sudo dpkg --audit
 
@@ -104,7 +90,7 @@ jobs:
           if brew command trust >/dev/null 2>&1; then
             brew trust --formula ooa/local/libooa
           fi
-          brew install --build-from-source ooa/local/libooa
+          brew install --build-from-source --include-test ooa/local/libooa
           brew test ooa/local/libooa
           brew linkage --test ooa/local/libooa
           python3 -B packaging/test_install.py "$(brew --prefix ooa/local/libooa)"

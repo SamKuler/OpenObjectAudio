@@ -14,18 +14,20 @@ ROOT = Path(__file__).resolve().parents[1]
 def release():
     version = (ROOT / "VERSION").read_text().strip()
     first = (ROOT / "packaging/debian/changelog").read_text().splitlines()[0]
-    match = re.match(r"openobjectaudio \(([0-9]+\.[0-9]+\.[0-9]+)(?:~preview([1-9][0-9]*))?-[0-9]+\) ", first)
+    match = re.match(r"openobjectaudio \(([0-9]+\.[0-9]+\.[0-9]+)(?:~preview([1-9][0-9]*))?-([1-9][0-9]*)\) ", first)
     if not match or match[1] != version:
         raise SystemExit(f"VERSION ({version}) and Debian changelog must describe one release: {first}")
-    return version, match[2]
+    return version, match[2], int(match[3])
 
 
 def export(directory):
     commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, text=True).strip()
     if subprocess.run(["git", "diff", "--quiet", commit, "--"], cwd=ROOT).returncode:
         raise SystemExit("Commit tracked changes before exporting the release")
-    version, preview = release()
+    version, preview, revision = release()
     stem = f"openobjectaudio-{version}" + (f"-preview{preview}" if preview else "")
+    if revision > 1:
+        stem += f"-r{revision}"
     # Git records modes, commit time and the commit ID, independently of checkout mtimes.
     tar = subprocess.check_output(["git", "-c", "tar.umask=0022", "-c", "core.autocrlf=false",
                                    "archive", "--format=tar", f"--prefix={stem}/", commit], cwd=ROOT)

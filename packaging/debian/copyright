@@ -19,7 +19,10 @@ Eigen, xsimd, Boost, KISS FFT, libiamf, liboar, Abseil, PFFFT, libopus
 and libFLAC. See the libiamf and liboar LICENSE and PATENTS files for
 the respective AOMedia terms.
 
-The corresponding Eigen 3.4.0 source archive is available from
+The corresponding Eigen 3.4.0 headers and licences are included in
+/usr/share/doc/libooa0/licenses/eigen/sources.tar.gz and
+/usr/share/OOAStreams/eigen/sources.tar.gz. See the accompanying SOURCE.md.
+Upstream archive:
 https://gitlab.com/libeigen/eigen/-/archive/3147391d946bb4b6c68edd901f2add6ac1f31f8c/eigen-3147391d946bb4b6c68edd901f2add6ac1f31f8c.tar.gz
 SHA-256: 0c8c490764f9c2a793133491adca0cd073b73e0bde965c68cbe58d91b5ed4261
 

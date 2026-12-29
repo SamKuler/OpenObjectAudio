@@ -79,7 +79,7 @@ def main():
         if args.materials:
             parser.error("--materials is for local formulae only, omit --url")
     url = args.url or args.archive.resolve().as_uri()
-    version, preview = release()
+    version, preview, revision = release()
     check_archive(args.archive)
     pins = full_materials(args.materials)
     # A verified local response replaces its build-time measurement source.
@@ -87,6 +87,7 @@ def main():
                  for pin in pins]
     template = Template(Path(__file__).with_name("libooa.rb.in").read_text())
     print(template.substitute(url=ruby_string(url), version=version + (f"-pre{preview}" if preview else ""),
+                              revision=f"  revision {revision - 1}\n" if revision > 1 else "",
                               sha256=hashlib.sha256(args.archive.read_bytes()).hexdigest(),
                               resources="\n\n".join(map(resource, downloads))), end="")
 

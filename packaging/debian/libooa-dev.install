@@ -2,6 +2,7 @@ usr/include/ooa
 usr/lib/*/libooa.so
 usr/lib/*/libooa_io.so
 usr/lib/*/libooa_transport_host.so
+usr/lib/*/pkgconfig/*.pc
 usr/lib/*/cmake/OpenObjectAudio
 usr/lib/*/cmake/OOATransport
 usr/share/OpenObjectAudio/VERSION

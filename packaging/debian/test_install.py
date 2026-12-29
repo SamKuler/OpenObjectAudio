@@ -16,10 +16,8 @@ def payload(package):
         path = Path(line)
         if not path.is_file() or path.is_symlink():
             continue
-        # Compare notices before and after dh_compress.
-        compressed = path.suffix == ".gz"
-        with (gzip.open(path) if compressed else path.open("rb")) as stream:
-            hashes[path.with_suffix("") if compressed else path] = hashlib.file_digest(stream, "sha256").hexdigest()
+        with path.open("rb") as stream:
+            hashes[path] = hashlib.file_digest(stream, "sha256").hexdigest()
     return hashes
 
 
@@ -46,10 +44,20 @@ def check_install(prefix):
     if io.get("backend") != "native" or "FFmpeg" in io:
         raise SystemExit("Expected the native file I/O runtime")
     docs = share / "doc/libooa0/licenses"
-    runtime = {path.relative_to(docs): digest for path, digest in packages["libooa0"].items()
-               if path.is_relative_to(docs)}
     notices = {path.relative_to(licenses): digest for path, digest in packages["libooa-dev"].items()
                if path.is_relative_to(licenses) and path.suffix not in (".json", ".patch")}
+    runtime = {}
+    for path, digest in packages["libooa0"].items():
+        if not path.is_relative_to(docs):
+            continue
+        name = path.relative_to(docs)
+        # Undo dh_compress only for notices distributed uncompressed in the SDK.
+        # Compare source archives byte-for-byte, including their compression.
+        if name.suffix == ".gz" and name not in notices:
+            name = name.with_suffix("")
+            with gzip.open(path) as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        runtime[name] = digest
     if runtime != notices:
         raise SystemExit(f"Runtime and SDK notices differ: {runtime.items() ^ notices.items()}")
     if packages["ooa"][sdk / "cli-licenses/boost/LICENSE_1_0.txt"] != runtime[Path("adm/boost/LICENSE_1_0.txt")]:
