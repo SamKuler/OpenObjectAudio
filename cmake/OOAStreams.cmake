@@ -132,16 +132,8 @@ endif()
 if(TARGET ooa_iamf_adapter)
     ooa_install_iamf_notices("${CMAKE_INSTALL_DATADIR}/OOAStreams" stream-tools EXCLUDE_FROM_ALL)
 endif()
-if(TARGET ooa_mpegh_fd OR TARGET ooa_aac_lc)
-    install(FILES ${ooa_aac_notices} DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/mpegh-aac"
-        COMPONENT stream-tools EXCLUDE_FROM_ALL)
-endif()
 if(NOT TARGET ooa_mpegh_fd)
     target_link_libraries(ooa_streams_command PRIVATE ooa_mhas)
-endif()
-if(TARGET ooa_dts_ace OR TARGET ooa_ac4_asf OR TARGET ooa_mpegh_fd OR TARGET ooa_aac_lc)
-    install(DIRECTORY "${OOA_KISSFFT_PREFIX}/share/licenses/kissfft/"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/OOAStreams/kissfft" COMPONENT stream-tools EXCLUDE_FROM_ALL)
 endif()
 
 # Local ETSI TS 102 114 V1.6.1 data for native decoding.

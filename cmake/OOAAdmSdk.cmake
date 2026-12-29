@@ -82,10 +82,7 @@ if(TARGET ooa_zlib)
 endif()
 install(DIRECTORY "${OOA_LIBEAR_PREFIX}/share/licenses/"
     DESTINATION "${ooa_adm_notice_dir}/libear" COMPONENT OpenObjectAudioAdm)
-set(ooa_adm_ear_root "${PROJECT_SOURCE_DIR}/third_party/libear")
-install(FILES "${ooa_libear_pin_file}"
-    "${ooa_adm_ear_root}/omit-hoa.patch" "${ooa_adm_ear_root}/polar-extent-coverage.patch"
-    "${ooa_adm_ear_root}/adm-direct-speakers.patch"
+install(FILES "${ooa_libear_pin_file}" ${ooa_libear_patches}
     DESTINATION "${ooa_adm_notice_dir}/libear" COMPONENT OpenObjectAudioAdm)
 string(JSON ooa_adm_ear_sha GET "${ooa_libear_build}" sha256 "${ooa_libear_archive}")
 string(JSON ooa_adm_ear_receipt SET "${ooa_libear_pin}" linked_archive_sha256 "\"${ooa_adm_ear_sha}\"")

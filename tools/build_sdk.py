@@ -930,6 +930,7 @@ def dependency_options(args, cache_root, report, log, machine, *, require_reuse=
                f"-DOOA_BUILD_JOC_SIGNAL={'ON' if joc_signal else 'OFF'}",
                f"-DOOA_ENABLE_SANITIZERS={'ON' if args.variant == 'sanitize' else 'OFF'}"]
     options += [f"-D{variable}={prefixes.get(variable, '')}" for variable in PREFIX_VARIABLES]
+    options.append(f"-DOOA_EIGEN_SOURCE_ARCHIVE={archives.get('eigen', '')}")
     options.append(f"-DOOA_ETSI_ISF_ARCHIVE={archives.get('etsi-isf', '')}")
     options.append(f"-DOOA_AC4_ASF_ARCHIVE={archives.get('etsi-ac4-asf', '')}")
     options.append(f"-DOOA_AC4_AJOC_PDF={archives.get('etsi-ac4-ajoc-pdf', '')}")

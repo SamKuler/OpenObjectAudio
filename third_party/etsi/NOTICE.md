@@ -22,7 +22,13 @@ identifies the specification, source, input digest and generated table digests.
   (2002-12), tables D.65 (p. 76) and D.129 (p. 97).
   © European Telecommunications Standards Institute 2002 and
   © European Broadcasting Union 2002.
-  The optional `vq` entry records separately measured data.
+  The optional `vq` entry records separately measured ADPCM, high-frequency
+  VQ and 64× LFE responses to synthetic inputs. The reference measurement
+  recipe uses [dcadec 0.2.0](https://github.com/foo86/dcadec/tree/v0.2.0)
+  ([LGPL-2.1-or-later](https://github.com/foo86/dcadec/blob/v0.2.0/COPYING.LGPLv2.1)).
+  `dts-core/vq-measurement-source.json` identifies that reference decoder.
+  The SDK consumes the response data. The reference decoder runs separately
+  when regenerating them. The rights to the measured data require separate review.
 - `dts-ace` — ETSI TS 103 491 V1.2.1 (2019-05), chapter 10.
   © ETSI 2019 and © European Broadcasting Union 2019.
 - `ac4-asf` and `ac4-ajoc` — ETSI TS 103 190-1 V1.4.1 (2025-07),

@@ -1,0 +1,13 @@
+# Eigen @eigen_version@
+
+Eigen is a header-only library. OpenObjectAudio uses its unmodified headers
+with `EIGEN_MPL2_ONLY`. The source is available under the
+[Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/), with
+additional notices in individual files. See `COPYING.MPL2` and
+`COPYING.README` in the source tree.
+
+@eigen_delivery@
+
+- [Upstream source archive](@eigen_archive_url@)
+- Commit `@eigen_commit@`
+- Upstream SHA-256 `@eigen_archive_sha256@`
