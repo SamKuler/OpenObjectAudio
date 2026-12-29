@@ -113,6 +113,17 @@ struct MpeghPreset {
     std::vector<MpeghDownmix> downmixes{}; // Alternative condition sets, in coded order.
 };
 
+// MAE dataset 9. Both arrays use directory order, independent of IDs.
+struct MpeghLoudnessCompensation {
+    struct Parameters {
+        std::vector<bool> included{}; // Empty includes all groups.
+        unsigned min_gain{15}, max_gain{7}; // 3 dB steps, lower code 15 means unbounded.
+    };
+    std::vector<unsigned> group_loudness{}; // Optional 8-bit codes.
+    Parameters defaults{};
+    std::vector<Parameters> presets{};
+};
+
 struct MpeghScene {
     bool main_stream{};
     std::optional<unsigned> id{};
@@ -121,6 +132,7 @@ struct MpeghScene {
     std::vector<MpeghSwitchGroup> switch_groups{};
     std::vector<MpeghPreset> presets{};
     std::vector<unsigned> data_types{}; // IDs of length-delimited MAE data sets.
+    std::optional<MpeghLoudnessCompensation> compensation{};
 };
 
 struct MpeghTruncation {

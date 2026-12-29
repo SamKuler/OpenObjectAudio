@@ -14,25 +14,38 @@ def group(identifier, signals, *, contiguous=False, on=True, minimum=53, positio
     return data + ''.join(f'{i:07b}' for i in (signals[:1] if contiguous else signals))
 
 
-def preset(identifier, target, *, on=True, gain=None, locked=False, position=False):
+def preset(identifier, target, *, on=True, gain=None, locked=False, position=False, lock_position=True):
     # One base condition. Author gain is an unsigned 8-bit code, including zero.
     data = f'{identifier:05b}00000' '0000' + f'{target:07b}{on:01b}'
     if on:
         data += str(int(locked)) + ('0' if gain is None else f'1{gain:08b}')
-        data += '11' '10001010' '011110' '1101' if position else '10'
+        data += str(int(lock_position)) + ('1' '10001010' '011110' '1101' if position else '0')
     return data
 
 
-def scene(groups, presets=(), *, scene_id=13, maximum=1, switches=(), extension=''):
+def compensation(levels=(), default=None, *presets):
+    """MAE dataset 9, in group and preset directory order."""
+    data = '1' + ''.join(f'{q:08b}' for q in levels) if levels else '0'
+    for params in (default, *presets):
+        if params is None:
+            data += '0'
+        else:
+            mask, limits = params
+            data += '1' + mask + ('0' if limits is None else f'1{limits[0]:04b}{limits[1]:04b}')
+    return align(data)
+
+
+def scene(groups, presets=(), *, scene_id=13, maximum=1, switches=(), extension='', loudness=None):
     data = '1' + ('0' if scene_id is None else f'1{scene_id:08b}')
     data += f'{len(groups):07b}' + ''.join(groups)
     data += f'{len(switches):05b}' + ''.join(switches)
     data += f'{len(presets):05b}' + ''.join(presets)
-    if extension:
-        payload = align(extension)
-        data += '0001' '1000' + f'{len(payload):016b}' + bits(payload)
-    else:
-        data += '0000'
+    datasets = [(8, align(extension))] if extension else []
+    if loudness is not None:
+        datasets.append((9, loudness))
+    data += f'{len(datasets):04b}'
+    for kind, payload in datasets:
+        data += f'{kind:04b}{len(payload):016b}' + bits(payload)
     return align(data + f'{maximum:07b}')
 
 
@@ -65,8 +78,12 @@ MIXED = scene([BED, OBJECTS], [preset(9, 77, gain=203, locked=True), preset(7, 7
 
 # Base condition raises the front pair by 6 dB. Matrix 9 replaces
 # that condition with a 3.5 dB cut on the four remaining signals.
-SURROUND = scene([group(77, (5, 3, 2, 4)), BED], [preset(7, 48, gain=203)], maximum=5,
+def surround(loudness=None):
+    return scene([group(77, (5, 3, 2, 4)), BED], [preset(7, 48, gain=203)], maximum=5, loudness=loudness,
                  extension='01' '00001' '0001001' '0000' '0' '1001101' '1' '01' '10111000' '10')
+
+
+SURROUND = surround()
 
 
 def embedded(payload=STEREO, *, preroll=False):

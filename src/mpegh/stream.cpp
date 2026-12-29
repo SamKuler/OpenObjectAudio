@@ -397,6 +397,36 @@ Error preset_extension(BitReader bits, const SceneIndex& directory, MpeghScene& 
     return {};
 }
 
+Error loudness_compensation(BitReader bits, MpeghScene& scene) {
+    constexpr Error truncated = "truncated MPEG-H loudness compensation";
+    auto& data = scene.compensation.emplace();
+    bool present;
+    if (!flag(bits, present)) return truncated;
+    if (present) {
+        data.group_loudness.resize(scene.groups.size());
+        for (auto& level : data.group_loudness)
+            if (!read(bits, 8, level)) return truncated;
+    }
+    const auto parameters = [&](MpeghLoudnessCompensation::Parameters& params) -> bool {
+        bool mask, limits;
+        if (!flag(bits, mask)) return false;
+        if (!mask) return true;
+        params.included.reserve(scene.groups.size());
+        for (std::size_t i = 0; i < scene.groups.size(); ++i) {
+            bool included;
+            if (!flag(bits, included)) return false;
+            params.included.push_back(included);
+        }
+        return flag(bits, limits) && (!limits || (read(bits, 4, params.min_gain) && read(bits, 4, params.max_gain)));
+    };
+    if (!parameters(data.defaults)) return truncated;
+    data.presets.resize(scene.presets.size());
+    for (auto& preset : data.presets)
+        if (!parameters(preset)) return truncated;
+    if (bits.remaining_bits() >= 8) return "trailing MPEG-H loudness compensation data";
+    return {};
+}
+
 Error scene_directory(BitReader& bits, MpeghScene& scene, std::span<const unsigned> sizes) {
     bool has_id;
     if (!flag(bits, has_id) || (has_id && !read(bits, 8, scene.id.emplace())))
@@ -436,9 +466,11 @@ Error scene_directory(BitReader& bits, MpeghScene& scene, std::span<const unsign
         types.set(type);
         auto payload = bits;
         if (!bits.skip(bytes * 8)) return "truncated MPEG-H scene data set";
-        if (type == 8) {
+        if (type == 8 || type == 9) {
             (void)payload.limit(bytes * 8);
-            if (auto error = preset_extension(payload, directory, scene); !error.empty()) return error;
+            const auto error = type == 8 ? preset_extension(payload, directory, scene)
+                                         : loudness_compensation(payload, scene);
+            if (!error.empty()) return error;
         }
         scene.data_types.push_back(type);
     }

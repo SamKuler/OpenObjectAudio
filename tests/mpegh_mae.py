@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """MPEG-H MAE group, switch and preset controls over authored FD signals."""
+from math import log10
 import sys
 import unittest
 
@@ -153,6 +154,103 @@ class MaeHost(unittest.TestCase):
             with self.assertRaises(ooa.Error) as error:
                 next(output)
             self.assertEqual(error.exception.status_name, 'unsupported')
+
+    def test_mixed_group_offsets_and_compensation(self):
+        if not library.capabilities()['scene_render']:
+            self.skipTest('requires the scene renderer')
+        # L shares its gain with object X. All other speakers and object
+        # Y form a second group with a 1 dB lower signalled loudness.
+        groups = [mae.group(48, (6, 0), position=True), mae.group(77, (1, 2, 3, 4, 5, 7), position=True)]
+        scene = mae.scene(groups, maximum=7, loudness=mae.compensation((100, 96)))
+        md = align(oam.intra(((10, 0, 3, 32), (-10, 0, 3, 32))))
+        data = mhas(oam.config(bed_cicp=6, step=N), scene)
+        data += packet(12, interaction(status(77, gain=58, position=(118, 32, 12)),
+                                       status(48, gain=70, position=(138, 32, 12))))
+        data += b''.join(packet(2, oam.au(i, md, bed_cicp=6)) for i in (0, 1))
+        with library.mpegh_reader(mae=True, objects=True, positions=True) as reader:
+            blocks = reader.decode([data])
+            first = next(blocks)
+            self.assertEqual([g.gain_db for g in reader.interaction().groups], [6, -6])
+            reader.select(controls=[Control(48, position=(-15, 0, 1)), Control(77, position=(15, 0, 1))])
+            second, = blocks
+
+        dry = oam.reference(bed_cicp=6)
+        correction = 10*log10((1 + 10**-.1) / (10**.6 + 10**-.7))
+        gained = scaled(dry[:N], *(g + correction for g in (6, -6, -6, -6, -6, -6, 6, -6)))
+        self.check_pcm(first, gained)
+        self.check_pcm(second, dry[N:])
+        # Only X and Y move from L and R to C over the second AU.
+        with library.renderer('5.1', sample_rate=48000) as renderer:
+            for i, block in enumerate((first, second)):
+                out = renderer.process(block.scene())
+                for n, row in enumerate(gained if not i else dry[N:]):
+                    t = i*(n+1)/N
+                    left, right, centre, *others, x, y = row
+                    expected = (left+(1-t)*x, right+(1-t)*y, centre+t*(x+y), *others)
+                    for ch, sample in enumerate(expected):
+                        self.assertAlmostEqual(out.planes[ch][n], sample, delta=1e-7)
+
+    def test_preset_loudness_parameters(self):
+        # The second preset meters L only. Its 6 dB boost cap also
+        # affects R. Preset 9 omits parameters and uses equal weights.
+        levels = mae.compensation((), ('11', (0, 0)), None, ('01', (1, 2)))
+        scene = mae.scene([mae.group(77, (1,)), mae.group(48, (0,))],
+                          [mae.preset(9, 77, gain=184), mae.preset(7, 48, gain=203)], loudness=levels)
+        a, b = bed.frames(2, sequence='P')
+        dry = bed.reference(2)
+        with raw(mae.embedded(scene)) as reader:
+            reader.select(preset_id=7, controls=[Control(48, gain_db=-10)])
+            self.check_pcm(reader.push(a)[1], scaled(dry[:N], -4, 6))
+            reader.select(preset_id=9, controls=[Control(77, gain_db=3.5)])
+            # 1 + 10^(-3.5/10) divided by 1 + 10^(3.5/10).
+            self.check_pcm(reader.push(b)[1], scaled(dry[N:], -3.5, 0))
+            reader.reset()
+            reader.select(controls=[Control(77, gain_db=3.5)])
+            self.check_pcm(reader.push(a)[1], scaled(dry[:N], 0, 3.5))
+
+    def test_compensation_limits_and_mute(self):
+        levels = mae.compensation((), ('10', (1, 2)))
+        scene = mae.scene([mae.group(48, (0,), minimum=0), mae.group(77, (1,))], loudness=levels)
+        a, b = bed.frames(2)
+        data = mhas(bed.config(2), scene)
+        # A 7 dB boost hits the cut limit. The next packet mutes the
+        # sole metered group, leaving the excluded group uncompensated.
+        for frame, code in ((a, 71), (b, 0)):
+            data += packet(12, interaction(status(48, gain=code), status(77))) + packet(2, frame)
+        with library.mpegh_reader(mae=True, bed=True) as reader:
+            first, second = reader.decode([data])
+            # A finite cut is distinct from the packet mute, even when
+            # its linear amplitude is too small for a float sample.
+            reader.reset()
+            reader.push(packet(1, bed.config(2)))
+            reader.push(packet(3, scene))
+            reader.select(controls=[Control(48, gain_db=-4096)])
+            quiet = reader.push(packet(2, a))[1]
+        dry = bed.reference(2)
+        self.check_pcm(first, scaled(dry[:N], 4, -3))
+        self.check_pcm(second, scaled(dry[N:], None, 0))
+        self.check_pcm(quiet, scaled(dry[:N], None, 6))
+
+    def test_locked_preset_keeps_half_db(self):
+        presets = [mae.preset(7, 48, gain=184, locked=True), mae.preset(9, 48, gain=198, locked=True)]
+        scene = mae.scene([mae.BED], presets, loudness=mae.compensation((), None, None, None))
+        dry = bed.reference(2)
+        with raw(mae.embedded(scene)) as reader:
+            a, b = bed.frames(2, sequence='P')
+            self.check_pcm(reader.push(a)[1], scaled(dry[:N], -3.5, -3.5))
+            reader.select(preset_id=9)
+            self.check_pcm(reader.push(b)[1], scaled(dry[N:], 3.5, 3.5))
+
+    def test_compensation_payload_bounds(self):
+        levels = mae.compensation((96,), None, ('1', (1, 2)))
+        # The following metadata ID and scene padding cannot complete
+        # a short dataset, even when the outer packet has enough bits.
+        for payload in (b'', levels[:1], levels[:-1], levels + b'\0'):
+            scene = mae.scene([mae.BED], [mae.preset(7, 48)], loudness=payload)
+            with self.subTest(payload=payload), library.mpegh_reader(mae=True, bed=True) as reader:
+                with self.assertRaises(ooa.Error) as error:
+                    list(reader.decode([mhas(bed.config(2), scene, bed.frames(2)[0])]))
+                self.assertEqual(error.exception.status_name, 'corrupt')
 
     def check_pcm(self, block, expected):
         channels = len(expected[0])
@@ -488,6 +586,25 @@ class MaeHost(unittest.TestCase):
             reader.select(preset_id=2)
             self.check_pcm(reader.push(packet(2, frames[1]))[1], scaled(field[N:], *[-6]*4))
 
+    def test_compensated_switch_to_objects_and_field(self):
+        self.require_interactive_hoa()
+        # The default bed is 6 dB quieter than the object + HOA group.
+        # Preset 7 starts the switch at -3 dB and leaves position open.
+        groups = [mae.group(77, (6, 7, 8), position=True), mae.group(48, range(6), position=True)]
+        preset = mae.preset(7, 7, gain=185, lock_position=False)
+        scene = mae.scene(groups, [preset], switches=[mae.SWITCH], maximum=8, extension='110',
+                          loudness=mae.compensation((132, 108), None, None))
+        cfg, units = mixed.m1(scene=scene, lengths=True)
+        ref = mixed.m1_reference()
+        with library.mpegh_reader(objects=True, hoa=True, mae=True, positions=True,
+                                  input_mode='access_unit', raw_config=cfg) as reader:
+            self.check_pcm(reader.push(units[0])[1], scaled(ref[:N], *([-3]*6 + [None]*11)))
+            reader.select(preset_id=7, controls=[Control(7, switch_group=True, member=77,
+                                                        gain_db=3, position=(15, 0, 1))])
+            second = reader.push(units[1])[1]
+            self.assertEqual([u.last.azimuth for u in second.object_updates], [-15, 45])
+            self.check_pcm(second, scaled(ref[N:], *([None]*6 + [-9]*11)))
+
     def test_m1_object_field_switch(self):
         self.require_interactive_hoa()
         # Switch 7 defaults to objects 6,7. Its other member is the
@@ -784,6 +901,21 @@ class MaeCli(ObjectFile):
         info, pcm = self.decode(alternate, *options, '--downmix-id', '4', profile='mpegh-mae')
         self.assertEqual((info['mae_downmix_id'], info['downmix_id']), (4, 4))
         bed.compare(2, pcm, scaled(dry, 6, 6))
+
+    def test_compensation_follows_downmix_preset(self):
+        # Only group 77 is metered, including when matrix 4 uses just
+        # group 48. Matrix 9 replaces the base condition.
+        scene = mae.surround(mae.compensation((), None, ('10', None)))
+        data = mhas(interactive_matrix(embedded=False, duplicate=True), scene, *bed.frames(6))
+        channels = bed.reference(6)
+        for identifier in (4, 9):
+            _, pcm = self.decode(data, '--downmix-layout', '2', '--downmix-id', str(identifier),
+                                 '--mae', '7', '--mae-group', '77,gain=2.5', profile='mpegh-mae')
+            if identifier == 4:
+                bed.compare(2, pcm, scaled(channels, 3.5, 3.5))
+            else:
+                source = scaled(channels, -6, -6, -3.5, -3.5, -3.5, -3.5)
+                bed.compare(2, pcm, mix(source, dmx.linear(ASYMMETRIC, FIVE_ONE)))
 
     def test_active_matrix_and_movie(self):
         # Two identical tones have the same EQ. After MAE and the matrix

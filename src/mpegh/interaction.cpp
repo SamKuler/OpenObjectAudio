@@ -42,10 +42,9 @@ Error check_scene(unsigned level, unsigned elements, const MpeghScene& scene) {
         if (preset.conditions.size() > condition_limits[index] || preset.downmixes.size() > preset_limits[index])
             return "unsupported MPEG-H preset size";
 
-    // Descriptions, content labels and the parsed preset extension do not
-    // require an additional gain, position or loudness processing stage.
+    // Descriptions, content labels, preset extensions and loudness compensation.
     for (const auto type : scene.data_types)
-        if (type > 2 && type != 5 && type != 8) return "unsupported MPEG-H interaction data set";
+        if (type > 2 && type != 5 && type != 8 && type != 9) return "unsupported MPEG-H interaction data set";
 
     if (scene.element_offset || scene.max_element_id + 1 != elements)
         return "unsupported MPEG-H metadata element range";
@@ -82,7 +81,8 @@ PositionOffset preset_offset(unsigned code) {
 
 Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
               std::span<const MpeghCondition> conditions, std::span<const InteractionControl> controls,
-              const UserInteraction* packet, bool movable, std::size_t& matched, InteractionState& state) {
+              const UserInteraction* packet, bool movable, std::size_t& matched, InteractionState& state,
+              std::optional<float>& reference_db) {
     unsigned selected = sw ? sw->default_group : group.id;
     bool enabled = sw ? sw->default_on : group.default_on;
     state.allow_on_off = sw ? sw->allow_on_off : group.allow_on_off;
@@ -128,6 +128,9 @@ Error resolve(const MpeghGroup& group, const MpeghSwitchGroup* sw,
         break; // The parser permits one condition per logical target.
     }
     state.allow_position = position_enabled && movable;
+    // The reference mix uses the selected preset before any host or packet
+    // overrides, including the preset's choice of active switch member.
+    if (enabled && selected == group.id) reference_db = state.gain_db;
 
     const auto control = std::ranges::find_if(controls, [&](const auto& input) {
         return input.switch_group == (sw != nullptr) && input.id == (sw ? sw->id : group.id);
@@ -315,9 +318,12 @@ std::string_view Interaction::select(std::optional<unsigned> preset_id,
 std::string_view Interaction::apply(std::optional<unsigned> preset_id,
                                     std::span<const InteractionControl> overrides, const UserInteraction* packet) {
     std::span<const MpeghCondition> conditions;
+    const auto& compensation = scene_.compensation;
+    const auto* params = compensation ? &compensation->defaults : nullptr;
     if (preset_id) {
         const auto preset = std::ranges::find(scene_.presets, *preset_id, &MpeghPreset::id);
         if (preset == scene_.presets.end()) return "unknown MPEG-H preset ID";
+        if (compensation) params = &compensation->presets[preset - scene_.presets.begin()];
         conditions = preset->conditions;
         if (!preset->downmixes.empty()) {
             if (!downmix_id_) return "unsupported MPEG-H downmix-specific preset";
@@ -335,22 +341,48 @@ std::string_view Interaction::apply(std::optional<unsigned> preset_id,
     const auto first_object = first_hoa_ - offsets_.size();
     const auto object = [&](unsigned id) { return id >= first_object && id < first_hoa_; };
     std::size_t matched{};
+    double reference_power{}, selected_power{};
     for (const auto& group : scene_.groups) {
         const auto sw = std::ranges::find_if(scene_.switch_groups, [&](const auto& s) { return contains(s, group.id); });
         const auto* owner = sw == scene_.switch_groups.end() ? nullptr : &*sw;
-        const bool movable = group.allow_position && std::ranges::all_of(group.members, object);
-        auto error = resolve(group, owner, conditions, overrides, packet, movable, matched, states.emplace_back());
+        const bool movable = group.allow_position && std::ranges::any_of(group.members, object);
+        const auto index = states.size();
+        auto& state = states.emplace_back();
+        std::optional<float> reference_db;
+        auto error = resolve(group, owner, conditions, overrides, packet, movable, matched, state, reference_db);
         if (!error.empty()) return error;
+        // Dataset 9 measures each included group once, regardless of how
+        // many speaker feeds, objects or HOA coefficients share its gain.
+        if (params && (params->included.empty() || params->included[index])) {
+            const auto& levels = compensation->group_loudness;
+            const double level = levels.empty() ? 0.0 : 0.25 * levels[index] - 57.75;
+            if (reference_db) reference_power += std::pow(10.0, (level + *reference_db) / 10.0);
+            if (state.on) {
+                // A finite host cut may underflow. Keep an active mix
+                // distinct from mute so the boost limit still applies.
+                const double power = std::pow(10.0, (level + state.gain_db) / 10.0);
+                selected_power += std::max(power, std::numeric_limits<double>::min());
+            }
+        }
     }
     if (matched != overrides.size()) return "unknown or repeated MPEG-H interaction target";
+
+    float compensation_db{};
+    if (params && reference_power > 0 && selected_power > 0) {
+        const double lower = params->min_gain == 15 ? -std::numeric_limits<double>::infinity()
+                                                    : -3.0 * params->min_gain;
+        const double db = 10.0 * (std::log10(reference_power) - std::log10(selected_power));
+        compensation_db = static_cast<float>(std::clamp(db, lower, 3.0 * params->max_gain));
+    }
 
     // Each bed or object ID selects one restored slot. The terminal
     // sound field has a single ID covering all reconstructed components.
     for (std::size_t i = 0; i < states.size(); ++i) {
-        const float gain = states[i].on ? std::pow(10.f, states[i].gain_db / 20.f) : 0.f;
+        const float gain = states[i].on ? std::pow(10.f, (states[i].gain_db + compensation_db) / 20.f) : 0.f;
         for (const auto id : scene_.groups[i].members) {
             if (id == first_hoa_) std::fill(gains_.begin() + id, gains_.end(), gain);
             else gains_[id] = gain;
+            // Mixed groups move only their OAM-bound members.
             if (object(id)) offsets_[id - first_object] = states[i].position;
         }
     }

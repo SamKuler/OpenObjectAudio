@@ -108,7 +108,27 @@ ABI 1.128 起，以 `OOA_CAP_MPEGH_FD_HOA_VARIABLE` 和单个标志 `OOA_MPEGH_F
 - **预设与覆盖**。预设条件仅指定所引用的目标，并固定其开关。直接开启某个成员时还会锁定该选择。用户只能修改仍开放的属性。每次选择都从所给预设或目录默认值出发，整组验证通过才生效。未通过的请求保留上次选择。
 - **增益**。[初值原码](https://github.com/Fraunhofer-IIS/mmtmhasparserlib/blob/66fbb4019ceadf02ceaaf19ae18c135184ca8a21/include/mmtmhasparserlib/mhasasipacket.h#L117-L140) q 对应 (q−191)/2 dB。原码 0 对应 −95.5 dB。用户增益在组允许的范围内替换初值。开组按 10^(dB/20) 乘以各槽的合成值，关组交付静音。只对下一完整 AU 及后续 AU 生效。组增益保持到下一次选择。频谱重叠和对象更新持续推进，渲染时再施加 OAM 的独立增益。
 
-上述时序为 [OOA 逐帧控制](../../src/mpegh/interaction.cpp)。范围限单一 LC 或 Baseline 主流，场景数据集接受类型 0、1、2、5、8。带位置初值或下混替代条件的预设需要对应选项。预设直接关闭单个切换成员、响度补偿、多流联动和切换淡变仍待验证。
+上述时序为 [OOA 逐帧控制](../../src/mpegh/interaction.cpp)。范围限单一 LC 或 Baseline 主流，场景数据集接受类型 0、1、2、5、8、9。带位置初值或下混替代条件的预设需要对应选项。预设直接关闭单个切换成员、多流联动和切换淡变仍待验证。
+
+### 交互响度补偿
+
+启用 MAE 后，场景中的[数据集 9](https://previewnorm.com/iso/ISO%20IEC%2023008-9-2023%20PDF.pdf#page=47)为组开关、增益和成员切换提供公共增益补偿。交互视图和文件摘要中的 `gain_db` 保留各组的设定值。输出 PCM 已包含公共补偿，宿主直接使用。该处理独立于类型 13 包的节目响度归一化和动态范围控制。
+
+1. 以当前预设为参照，先应用匹配的下混条件。省略预设时使用目录默认值。再应用宿主或带内选择，得到当前混音。两次计算都按[目录顺序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpegTPDec/src/tpdec_asi.cpp#L908-L965)取对应的组响度及参与掩码。各预设和目录默认值分别拥有一套补偿参数，缺省时计入所有组。
+2. 对两次混音分别求 $P=\sum_i 10^{(L_i+G_i)/10}$。仅对掩码中开启的组求和，每组计一次。组响度 $L_i=0.25q_i-57.75$ dB，缺少组响度时各组等权。$G_i$ 为该次混音的组增益。OOA 保留预设的半分贝和宿主的浮点精度。
+3. [补偿量](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L754-L821)为 $10\log_{10}(P_{\mathrm{ref}}/P_{\mathrm{current}})$ dB。任一功率为零时取 0 dB。下限码、上限码每步分别为 −3、+3 dB，下限码 15 表示衰减不限。缺省范围为负无穷至 +21 dB。限幅后的补偿量叠加到全部开启组，包括未参与求和的组，随后进行输入均衡与下混。
+
+**逐样本对照。** macOS arm64 上用 Fraunhofer UI Manager `4448b69` 为 115 份[自写双 AU 节目](../../tests/fixtures/mpegh_mae.py)写入控制包。每份节目采用固定选择及整数 dB 增益。下表列出立体声、5.1、7.1、5.1.4、7.1.4 上每套解码器的输出值数量，以及相对直接余弦合成、组功率比和扬声器叠加的最大绝对差上界。
+
+| 交互方式 | 扬声器样本值 | libooa | Fraunhofer 解码器 |
+| --- | ---: | ---: | ---: |
+| 55 份声床，含掩码、限幅、静音和预设 | 856,064 | 2.44×10⁻⁸ | 7.05×10⁻⁵ |
+| 40 份声床与对象同组，两个对象分别偏移 ±15° 到前左、前右 | 622,592 | 4.66×10⁻⁸ | 7.05×10⁻⁵ |
+| 20 份从响度相差 6 dB 的声床和双对象中选择一组 | 311,296 | 6.34×10⁻⁹ | 6.92×10⁻⁵ |
+
+[跨帧测试](../../tests/mpegh_mae.py)另按 OOA 的逐帧时序核对移动、静音、对象和声场组合及下混条件。
+
+**半分贝预设。** [Fraunhofer 解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L982-L997)计算当前功率时将未覆盖的预设增益换算为整数 dB。单组立体声锁定在 −3.5、+3.5 dB 时，按输入输出波形拟合得到约 −3.0002、+3.9998 dB。OOA 以相同精度计算参照和当前功率，沿用预设时补偿为 0 dB，实测保留 −3.5、+3.5 dB。
 
 ### 带内用户交互
 
@@ -135,7 +155,7 @@ ooa streams decode mpegh-oam-hoa scene.mp4 selected.f32le --mae stream --coded-s
 | 两个对象经 ±15° 调整后分别到达前左、前右，渲染至五种布局 | 155,648 | 5.67×10⁻⁹ | 3.63×10⁻⁶ |
 | 24 份声场切回双对象的混合节目，含可选声床和预卷 | 976,000 | 6.35×10⁻⁹ | — |
 
-混合节目核对[逐 AU 选择](../../tests/mpegh_mae.py)后的声床、对象干声和全部 ACN 分量。另以相同 2、6、8、10、12 路声床分别传送 0° 和 15° 方位偏移。交互包变化后，Fraunhofer 解码器的 77,824 个声床样本值逐位相同。libooa 保留固定声床几何。目录开放位置交互的声床收到非中性偏移时，读取器返回不支持。
+混合节目核对[逐 AU 选择](../../tests/mpegh_mae.py)后的声床、对象干声和全部 ACN 分量。另以相同 2、6、8、10、12 路声床分别传送 0° 和 15° 方位偏移。交互包变化后，Fraunhofer 解码器的 77,824 个声床样本值逐位相同。libooa 保留固定声床几何。目录开放位置交互的纯声床组收到非中性偏移时，读取器返回不支持。
 
 ### 文件工具按 AU 选择
 
@@ -170,13 +190,13 @@ ABI 1.133 起，C 宿主以单个标志 `OOA_MPEGH_FD_MAE` 查询 `OOA_CAP_MPEGH
 
 **成员编号。** [Fraunhofer 配置解析器](https://github.com/Fraunhofer-IIS/mmtaudioparser/blob/1529f8c50e79b2249c0fb70018ff1a96b2a86c16/src/mpeghparserpimpl.cpp#L246-L295)为每路声道、每个对象和每组 HOA 各分配一个元数据元素 ID。当前支持末尾单个 HOA 组。设声床共 B 路、对象共 O 个，C 的 `signal_mask` 第 B+O 位与 Python 的 `signal_indices` 中的 B+O 都代表整个声场。纯声场的 ID 为 0。M1 中 ID 8 控制全部 8 路传输重建的声场，二阶时包含 PCM 槽 8–16，三阶时包含槽 8–23。
 
-**生效范围。** [切换组](../../src/mpegh/interaction.cpp)的成员须包含一个或多个完整信号组。组增益在声场重构后、裁剪前统一作用于全部 ACN/N3D 分量。静音期间继续更新频谱重叠、声场参数和对象轨迹。位置偏移仅适用于全部成员均为对象的组。例如[交互测试](../../tests/mpegh_mae.py)的切换组 7 可从双对象切到声场，同时调整声场增益。为声场指定位置会使整次选择失败，并保留先前的选择。
+**生效范围。** [切换组](../../src/mpegh/interaction.cpp)的成员须包含一个或多个完整信号组。组增益在声场重构后、裁剪前统一作用于全部 ACN/N3D 分量。静音期间继续更新频谱重叠、声场参数和对象轨迹。对象和声场同属一个 MAE 组时，位置偏移只作用于对象，声场方向保持原样。[交互测试](../../tests/mpegh_mae.py)还覆盖双对象与纯声场之间的切换。为纯声场组指定位置会使整次选择失败，并保留先前的选择。
 
 **离线对照。** macOS arm64 上，Fraunhofer 解析器独立读取 131 种配置，404 个信号组的 1,096 个 ID 均与预期相同。133 份[自写节目](../../tests/fixtures/mpegh_mixed.py)包含 8 份 M1。按直接余弦合成、球谐投影和逐组增益核对 4,605,239 个样本值，最大绝对差小于 4.64×10⁻⁷。立体声、5.1、5.1.4、7.1.4 的 32 组输出按声床重排、移动对象和 AllRAD 矩阵复算，430,080 个值最大绝对差小于 3.11×10⁻⁸。这些 PCM 对照采用 OOA 的逐帧控制时序。
 
 ### 对象位置和下混条件
 
-**位置。** [C](../HOST_API.md#mpeg-h-场景交互) 与 [Python](../PYTHON.md#mpeg-h-场景交互) 可在对象模式下选择位置交互。组内信号须全部绑定到动态对象。切换组按最终选中的成员判断权限。用户三元组替换预设偏移，接收组范围内的浮点角度及距离倍率。方位向左为正，仰角向上为正。组范围原码见[场景目录](mpegh.md#场景与帧)。
+**位置。** [C](../HOST_API.md#mpeg-h-场景交互) 与 [Python](../PYTHON.md#mpeg-h-场景交互) 可在对象模式下选择位置交互。组内须含至少一个动态对象。按[元数据元素绑定](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L1350-L1386)，同组成员共用增益，只有对象更新位置。切换组按最终选中的成员判断权限。用户三元组替换预设偏移，接收组范围内的浮点角度及距离倍率。方位向左为正，仰角向上为正。组范围原码见[场景目录](mpegh.md#场景与帧)。
 
 - 用户交互码的零点见 [ISO/IEC 23008-3 §17.7.5](https://www.normsplash.com/Samples/CSA/195772218/CSA-ISO-IEC-23008-3-20-en-3.pdf#page=6)。对作者预设，OOA 沿用 [Fraunhofer 播放解码器](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libMpeghDec/src/ui.cpp#L1288-L1386)的零点 128、32。方位为 1.5° × (A−128)，仰角为 3° × (E−32)，偏移分别限制在 ±180° 和 ±90°。[另一解析库](https://github.com/Fraunhofer-IIS/mmtmhasparserlib/blob/66fbb4019ceadf02ceaaf19ae18c135184ca8a21/src/mhasasipacket.cpp#L227-L243)采用 127、31，检查工具保留原码便于对照。距离倍率为 2^(D−12)，OOA 将预设和用户范围的下限统一为 0.00025。距离改变交付的半径，扬声器仍按单位距离投影。
 - 在原始 OAM 目标上加角度偏移。超过极点时将仰角折回，方位再加 180°，最后归入 [−180°,180°]。位置变化沿用[增益插值时序](https://github.com/Fraunhofer-IIS/mpeghdec/blob/4448b69738da2fa5f2f2f2b0ce29eea32509e046/src/libgVBAPRenderer/src/gVBAPRenderer.cpp#L1596-L1665)。起播以首个调整后的目标为起点，随后从上一次实际解码的目标过渡。预卷与完全裁掉的 AU 也会更新该起点。改选和失败重试均保留上一个目标。原始差分预测与组偏移分开保存。
