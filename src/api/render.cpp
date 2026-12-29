@@ -186,12 +186,19 @@ void frame_interval(ooa_render_result& result, const ooa_frame_info& info) {
     result.codec_valid = info.codec_valid;
     result.filter_tail = info.filter_tail;
 }
+void audio_source(ooa_diagnostic& d, const ooa_frame_info& info) {
+    // A native control may later identify a different source than the audio.
+    d.au_known = d.byte_known = info.source_known;
+    d.access_unit = info.access_unit;
+    d.source_byte_offset = info.source_byte_offset;
+}
 ooa_diagnostic render_diagnostic(const ooa_renderer& r, const ooa_frame_info& info) {
     ooa_diagnostic d{};
     d.stage = r.profile == OOA_SCENE_PROFILE ? OOA_STAGE_SCENE_RENDER : OOA_STAGE_OAMD_RENDER;
     d.epoch = r.epoch;
     d.sample_known = 1;
     d.sample = info.start_sample;
+    audio_source(d, info);
     return d;
 }
 ooa_status audio_destination(const ooa_audio_buffer* buffer, size_t channels, uint32_t frames, ooa_audio_buffer& b) {
@@ -358,6 +365,7 @@ ooa_status oar_audio(ooa_renderer& r, const ooa_frame* frame, const ooa_audio_bu
     r.diagnostic.status = s;
     r.diagnostic.sample_known = 1;
     r.diagnostic.sample = result.start_sample;
+    if (frame) audio_source(r.diagnostic, frame->info);
     update_failure(r, s);
     if (s != OOA_OK) return s;
     if (frame)
@@ -430,12 +438,12 @@ ooa_status OOA_CALL oar_set_speaker_target(ooa_renderer* r, uint32_t target, con
     if (!r || !previous) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_IAMF
     if (!r->oar) return OOA_UNSUPPORTED;
+    if (r->failed || r->drained) return OOA_INVALID_STATE;
     r->diagnostic = {};
     auto& d = r->diagnostic;
     d.stage = OOA_STAGE_OAR_RENDER;
     d.epoch = r->epoch;
     const auto result = guarded([&]() -> ooa_status {
-        if (r->failed || r->drained) return OOA_INVALID_STATE;
         if (!previous->iamf || previous->iamf_elements != r->iamf_elements) return OOA_INVALID_ARGUMENT;
         const auto output_target = oar_target(target);
         if (!output_target) return OOA_UNSUPPORTED;
@@ -768,9 +776,6 @@ static ooa_status process_frame(ooa_renderer* r, const ooa_frame* f, const ooa_a
     if (f->ace && !f->info.scene_bound) {
         auto diagnostic = render_diagnostic(*r, f->info);
         diagnostic.stage = OOA_STAGE_BINDING;
-        diagnostic.au_known = diagnostic.byte_known = 1;
-        diagnostic.access_unit = f->info.access_unit;
-        diagnostic.source_byte_offset = f->info.source_byte_offset;
         return record_render(*r, diagnostic, OOA_BINDING_UNRESOLVED);
     }
 #ifdef OOA_HAVE_IAMF
@@ -1115,10 +1120,14 @@ ooa_status OOA_CALL renderer_add_head_pose(ooa_renderer* r, const ooa_head_pose*
     if (s != OOA_OK) return s;
     if (!r || p.reserved) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_SCENE_BINAURAL
-    if (r->binaural) return guarded([&]() { return map(r->binaural->add_head_pose(p.sample, {p.w, p.x, p.y, p.z})); });
+    if (r->binaural) {
+        if (r->failed || r->drained) return OOA_INVALID_STATE;
+        return guarded([&]() { return map(r->binaural->add_head_pose(p.sample, {p.w, p.x, p.y, p.z})); });
+    }
 #endif
 #ifdef OOA_HAVE_IAMF
     if (r->oar) {
+        if (r->failed || r->drained) return OOA_INVALID_STATE;
         // add_head_pose may replace the string backing the previous diagnostic.
         r->diagnostic = {};
         const auto status = guarded([&]() -> ooa_status {

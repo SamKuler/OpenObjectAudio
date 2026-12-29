@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Statically link the C boundary to exercise a real throwing allocation without
 // changing the installed library or adding allocator hooks to its interface.
+#include "fixtures/iamf_stream.hpp"
 #include <ooa/ooa.h>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
 #include <utility>
+#include <vector>
 
 namespace {
 thread_local bool fail_next{};
@@ -29,6 +31,48 @@ void* operator new(std::size_t size) {
 }
 void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+
+void test_oar_failure(const ooa_api_v1& api) {
+    const auto stream = iamf_fixture::rate_stream(48000, 1);
+    ooa_iamf_config config{sizeof(config)};
+    config.epoch = 91;
+    ooa_iamf_reader* reader{};
+    CHECK(api.iamf_reader_create(&config, &reader) == OOA_OK);
+    uint32_t used{};
+    const auto pushed = api.iamf_reader_push(reader, stream.bytes.data(), uint32_t(stream.bytes.size()), &used);
+    CHECK((pushed == OOA_NEED_INPUT || pushed == OOA_OK) && used == stream.bytes.size());
+    CHECK(api.iamf_reader_finish(reader) == OOA_OK);
+    ooa_frame* frame{};
+    CHECK(api.iamf_reader_receive(reader, &frame) == OOA_OK && frame);
+    api.iamf_reader_destroy(reader);
+    ooa_frame_info info{sizeof(info)};
+    CHECK(api.frame_info(frame, &info) == OOA_OK && info.source_known);
+
+    ooa_oar_config target{sizeof(target)};
+    target.target = OOA_BINAURAL;
+    ooa_renderer* renderer{};
+    CHECK(api.oar_create(&target, frame, &renderer, nullptr) == OOA_OK);
+    std::vector<float> pcm(2 * stream.frame);
+    float* planes[]{pcm.data(), pcm.data() + stream.frame};
+    ooa_audio_buffer buffer{sizeof(buffer), 2, stream.frame, planes};
+    ooa_render_result result{sizeof(result)};
+    fail_next = true;
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OUT_OF_MEMORY && !fail_next);
+    CHECK(!result.committed_frames && !result.output_frames);
+    ooa_head_pose pose{sizeof(pose), 0, 0, 1};
+    CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_INVALID_STATE);
+    CHECK(api.oar_set_speaker_target(renderer, OOA_STEREO, frame) == OOA_INVALID_STATE);
+    ooa_diagnostic diag{sizeof(diag)};
+    CHECK(api.renderer_diagnostic(renderer, &diag) == OOA_OK && diag.status == OOA_OUT_OF_MEMORY &&
+          diag.stage == OOA_STAGE_OAR_RENDER && diag.epoch == config.epoch &&
+          diag.sample_known && diag.sample == info.start_sample && diag.au_known && diag.access_unit == info.access_unit &&
+          diag.byte_known && diag.source_byte_offset == info.source_byte_offset);
+    CHECK(api.renderer_reset(renderer, config.epoch) == OOA_OK);
+    CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_OK);
+    CHECK(api.renderer_process(renderer, frame, &buffer, &result) == OOA_OK && result.output_frames == stream.frame);
+    api.renderer_destroy(renderer);
+    api.frame_release(frame);
+}
 
 // An empty decoder queue allocates on some standard libraries. Exercise
 // each allocation, including a failure after the first programme reset.
@@ -224,6 +268,9 @@ int main(int argc, char** argv) {
         CHECK(api.renderer_process(renderer, frame, &out, &result) == OOA_OK && left == sample && right == 0);
         api.renderer_destroy(renderer);
     }
+    query.feature = OOA_CAP_OAR_RENDER;
+    CHECK(api.query_capability(&query, &cap) == OOA_OK);
+    if (cap.supported) test_oar_failure(api);
     query.feature = OOA_CAP_AC4_PLAYBACK;
     CHECK(api.query_capability(&query, &cap) == OOA_OK);
     if (cap.supported) test_ac4_reset(api);

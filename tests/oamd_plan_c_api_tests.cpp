@@ -226,7 +226,8 @@ void invalidation(ooa_renderer* renderer, ooa_render_plan* plan, const Frames& f
     auto diag = view<ooa_diagnostic>();
     CHECK(api.renderer_diagnostic(wide, &diag) == OOA_OK && diag.status == OOA_OUT_OF_MEMORY &&
           diag.stage == OOA_STAGE_OAMD_RENDER && diag.sample_known && diag.sample == first_sample &&
-          diag.epoch == epoch);
+          diag.epoch == epoch && diag.au_known && diag.access_unit == 0 &&
+          diag.byte_known && diag.source_byte_offset == source_offset && !diag.bit_known);
     empty();
     CHECK(api.renderer_prepare(wide, frames[0], plan, &result) == OOA_INVALID_STATE);
     CHECK(api.renderer_reset(wide, epoch) == OOA_OK);
@@ -258,6 +259,17 @@ void binaural(ooa_render_config config, ooa_render_plan* plan, const Frames& fra
     std::vector<float> pcm(2 * tail);
     float* planes[]{pcm.data(), pcm.data() + tail};
     ooa_audio_buffer buffer{sizeof(buffer), 2, tail, planes, nullptr};
+    const ooa_head_pose pose{sizeof(pose), 0, first_sample, 1};
+    fail_next = true;
+    CHECK(api.renderer_process(renderer, frames[0], &buffer, &result) == OOA_OUT_OF_MEMORY && !fail_next);
+    CHECK(!result.committed_frames && !result.output_frames);
+    CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_INVALID_STATE);
+    auto diag = view<ooa_diagnostic>();
+    CHECK(api.renderer_diagnostic(renderer, &diag) == OOA_OK && diag.status == OOA_OUT_OF_MEMORY &&
+          diag.stage == OOA_STAGE_OAMD_RENDER && diag.sample_known && diag.sample == first_sample &&
+          diag.byte_known && diag.source_byte_offset == source_offset);
+    CHECK(api.renderer_reset(renderer, epoch) == OOA_OK);
+    CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_OK);
     for (auto* frame : frames) {
         auto info = view<ooa_frame_info>();
         CHECK(api.frame_info(frame, &info) == OOA_OK);
@@ -283,6 +295,7 @@ void binaural(ooa_render_config config, ooa_render_plan* plan, const Frames& fra
     CHECK(std::ranges::all_of(pcm, [](float x) { return std::isfinite(x) && x != untouched; }));
     CHECK(std::ranges::any_of(pcm, [](float x) { return std::abs(x) > 1e-6f; }));
     CHECK(api.renderer_drain(renderer, &result) == OOA_END);
+    CHECK(api.renderer_add_head_pose(renderer, &pose) == OOA_INVALID_STATE);
     api.renderer_destroy(renderer);
 }
 } // namespace
