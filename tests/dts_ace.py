@@ -637,29 +637,35 @@ def check_lts_sync_history(tool):
 def refinement_header():
     # Equal primary residuals (+3,+3) and a 14-bit first band. The per-bin
     # estimate (-4 + 12) / 16 rounds to one bit per side. Unequal indices
-    # in both passes give corrections of -3/8 and +3/8. The shape encodes
-    # a positive collision at left bin zero and a negative right bin 7.
+    # in both passes give corrections of -3/8 and +3/8.
     start = '10001' + 2 * '0101' + 2 * '01' + '1' * 30 + '000' + '11110' + '0000' + '101'
     start += '01' + '000001' + '0000'  # Basic model, slope 5.
     return start
 
 
-def refinement_units(rate=48000, mode='per-bin-tail'):
+def refinement_payloads(pair, mode='per-bin-tail'):
     start = refinement_header()
     follow = spectral_prefix(True, True) + '01' + '1' + '0000'  # unary21, zero slope change.
     held = spectral_prefix(True, True) + '110' + '01' + '01'  # Model 4, k=1, zero delta.
     suffix = '01' * 16 if mode == 'per-bin-tail' else ''
-    bits = '01' + suffix + '000000' + '1111' + '01'
-    return tuple(frame(pack(header + bits), True, rate=rate, sync=i == 0)
-                 for i, header in enumerate((start, follow, held)))
+    # Two positive pulses coincide at left bin p, one negative pulse at right bin 7-p.
+    rank = math.comb(9, 2) - math.comb(9 - pair, 2)
+    bits = '01' + suffix + f'{rank:05b}0{7 - pair:03b}1' + '01'
+    return tuple(pack(header + bits) for header in (start, follow, held))
 
 
-def refinement_reference(ch):
+def refinement_units(rate=48000, mode='per-bin-tail'):
+    return tuple(frame(payload, True, rate=rate, sync=i == 0)
+                 for i, payload in enumerate(refinement_payloads(0, mode)))
+
+
+def refinement_reference(ch, pair=0, *, tail=False):
     delta = (-.375, .375)[ch]
     levels = [3 + delta]
     for _ in range(2):
         levels.append(math.floor(614 * levels[-1]) / 1024 - 1 + delta)
-    return reference([(7 * ch, (-1)**ch * 2**(8.85546875 + v)) for v in levels])
+    tones = [((7 - pair) if ch else pair, (-1)**ch * 2**(8.85546875 + v)) for v in levels]
+    return reference(tones + ([(0, 0)] if tail else []))
 
 
 def check_refinement(tool):
@@ -738,7 +744,7 @@ def check_single_side_refinement(tool):
         check_preroll(tool, data, pcm, 2, [1, 2, 3])
 
 
-def check_partition(tool):
+def partition_payload(centre, *, tail=False):
     # One 8-bin mono band. A 64-bit budget saturates its basic curve at
     # 63. Seven refinement bits leave 57 including the running balance.
     prefix = spectral_prefix(False, False) + '01' + '00001' + '0000'
@@ -747,13 +753,22 @@ def check_partition(tool):
     # Leaf quotas 9,8,8,8 give 127,63,63,63 pulses. Each rank is zero.
     # Initial refinement 64 of 128, late refinement 1 of 2. The rest
     # refines inactive bands. The four leaves each have gain 1/2.
-    def encoded(centre, rate):
-        shape = centre + centre + '00000000' + '0000001' + centre + '0000001' + '0000000'
-        return frame(pack(prefix + '1000000' + shape + '1000'), False, rate=rate)
+    shape = centre + centre + '00000000' + '0000001' + centre + '0000001' + '0000000'
+    return pack(prefix + '1000000' + ('0' * 16 if tail else '') + shape + '1000')
 
+
+def partition_reference(lead=0):
     amplitude = 2**(8.85546875 + 9 + 3/512) / 2
-    lines = [reference([(index, sign * amplitude)]) for index, sign in ((0, 1), (2, -1), (4, -1), (6, 1))]
-    expected = [sum(samples) for samples in zip(*lines)]
+    lines = [reference([(0, 0)] * lead + [(index, sign * amplitude)])
+             for index, sign in ((0, 1), (2, -1), (4, -1), (6, 1))]
+    return list(map(sum, zip(*lines)))
+
+
+def check_partition(tool):
+    def encoded(centre, rate):
+        return frame(partition_payload(centre), False, rate=rate)
+
+    expected = partition_reference()
     for rate in (44100, 48000):
         data = encoded('10000000', rate)
         info, pcm = decode(tool, data, partition='component')
@@ -900,14 +915,36 @@ def check_masking(tool):
     compare(pcm, list(map(sum, zip(*parts))), '44.1 kHz model 3')
 
 
-def envelope_payload(rate=48000):
+def envelope_payload(rate=48000, *, tail=False):
     # Model 0. Primary residuals 0,+2,+2 followed by zeros. The rising
-    # bands both receive extra bits. Thirty-nine bits remain for three
-    # bands, including two first refinements and one sign per rank-zero
-    # shape. The last spectral pulse is negative.
+    # bands both receive extra bits. The last spectral pulse is negative.
     prefix = '10001' + '001' + '101' + '0001' + '1' * 14 + '000' + '11100' + '0011'
+    if tail:
+        # 48 kHz model 0. The 18-bit cap scales boosts (9,13,3,1)
+        # to (6,9,2,0). Quotas 9,15,17 leave 8,13,15 shape bits.
+        # First refinement uses 1+2+2+14 bits. Rank zero takes 7,10,12.
+        return pack(prefix + '0' * 47 + '1' + '0' * 7)
+    # Without tail refinement 39 bits remain for three bands.
     sign_bit = 31 if rate == 48000 else 32
     return pack(prefix + '0' * sign_bit + '1' + '0' * (38 - sign_bit))
+
+
+def profile_mix(order=range(4), set_code='0'):
+    """5.1.4 with a rising centre, four unary prediction chains and a centred split."""
+    centre = envelope_payload(tail=True), b'\x40', b'\x40'
+    pairs = [refinement_payloads(pair) for pair in order]
+    units = [surround_frame(streams, i != 0, set_code=set_code) for i, streams in enumerate(zip(centre, *pairs))]
+    final = [partition_payload('00000000', tail=True)] + [b'\x40'] * 4
+    return (*units, surround_frame(final, False, set_code=set_code))
+
+
+def profile_reference():
+    # One late refinement per coded band follows the first-pass indices.
+    levels = (8.85546875 - .375, 10.7666015625 - .4375, 12.298828125 - .4375)
+    lines = [reference([(i, sign * 2**level), (0, 0), (0, 0), (0, 0)])
+             for i, sign, level in zip((0, 8, 16), (1, 1, -1), levels)]
+    lines.append(partition_reference(lead=3))
+    return [list(map(sum, zip(*lines))), *(refinement_reference(ch, p, tail=True) for p in range(4) for ch in (0, 1))]
 
 
 def check_envelope(tool):
@@ -1267,7 +1304,8 @@ def check_reference_order(tool):
                 if result.returncode != 2 or result.stdout:
                     raise AssertionError(result)
                 return
-            if result.returncode != int(expected_status != 'verified'):
+            code = {'verified': 0, 'ambiguous': 1, 'unmatched': 1, 'decode_failed': 2}[expected_status]
+            if result.returncode != code:
                 raise AssertionError(result)
             report = json.loads(result.stdout)
             whole = expected_status == 'verified' and '--per-streamset' not in options
@@ -1288,12 +1326,47 @@ def check_reference_order(tool):
             raise AssertionError(report)
         run('invalid', '--reference-order', 'FL,TBL,TFR')
 
+        # The sync AU alone has no predicted parameter. Its speaker
+        # identities can be unique while the decoder syntax is ambiguous.
+        sync = surround(4, False)
+        source.write_bytes(sync)
+        write_wave(wave, 48000, [expected(True, 1, p)[c] for p, c in ((3, 0), (1, 1), (0, 0))],
+                   extensible=True, mask=0xc001)
+        tied = run('ambiguous', '--select-profile')
+        if 'file_options' in tied or 'ace_prediction' in tied:
+            raise AssertionError(tied)
+        pinned = run('verified', '--select-profile', '--ace-prediction', 'uniform11')
+        if (pinned['ace_source_order'] != order or pinned['ace_spectral_profile'] != 'default'
+                or not any(t.get('failed_bit') == 48 for t in pinned['profile_trials'])):
+            raise AssertionError(pinned)
+        run('invalid', '--select-profile', '--ace-partition', 'slot')
+        source.write_bytes(sync[:-1])
+        run('invalid', '--select-profile')
+        source.write_bytes(surround_frame([b'\x01'] * 5, False))
+        rejected = run('decode_failed', '--select-profile')
+        if any(t['failed_stream'] != 0 or t['failed_bit'] != 8 for t in rejected['profile_trials']):
+            raise AssertionError(rejected)
+        source.write_bytes(sync + surround(4, True))
+
         # With only two anchors two pairs can still swap. Matches
         # also fail if the reference assigns FL and FR to different streams.
         write_wave(wave, 48000, planes[:2])
         run('ambiguous', '--reference-order', 'FL,TFR')
         run('unmatched', '--reference-order', 'FL,FR')
+        partial = run('ambiguous', '--select-profile', '--reference-order', 'FL,TFR')
+        if partial.get('ace_source_hints') != 'LFE,FC,_,_,TFL,TFR,_,_,FL,FR' or 'file_options' in partial:
+            raise AssertionError(partial)
+        run('unmatched', '--select-profile', '--reference-order', 'FL,FR')
         run('invalid')
+
+        # A track keeps one spectral profile across order changes.
+        # Each section separately matches a different profile.
+        plain = source.read_bytes()
+        source.write_bytes(plain + b''.join(profile_mix(set_code='10')))
+        trial = profile_reference()
+        write_wave(wave, 48000, [a + trial[i] for a, i in zip(planes, (7, 4, 1))], extensible=True, mask=0xc001)
+        run('unmatched', '--select-profile', '--per-streamset')
+        source.write_bytes(plain)
         write_wave(wave, 48000, [p[N:] for p in planes])
         run('invalid', '--reference-order', 'FL,TFR,TBL')
         tail = run('verified', '--reference-order', 'FL,TFR,TBL', '--preroll', '1')
@@ -1626,6 +1699,19 @@ def check_trace(tool):
                 or failure != dict(au=2, offset=len(start), sync=False, failed_stream=2,
                                    failed_bit=8, error='short_ace_payload')):
             raise AssertionError((decoded, failure))
+
+        # The compact diagnostic must distinguish a spectral rejection
+        # after valid AUs from an outer framing error or success.
+        for case, data, status in (('payload', start + bad, 1), ('frame', start[:-1], 1), ('ok', start, 0)):
+            source.write_bytes(data)
+            path = Path(folder) / f'{case}.jsonl'
+            result = subprocess.run([tool, 'decode', 'dts-ace', source, target, '--ace-trace-failure', path],
+                                    capture_output=True)
+            if result.returncode != status or target.exists() != (status == 0):
+                raise AssertionError(result)
+            rows = list(map(json.loads, path.read_bytes().splitlines()))
+            if rows != ([failure] if case == 'payload' else []):
+                raise AssertionError((case, rows))
 
 
 

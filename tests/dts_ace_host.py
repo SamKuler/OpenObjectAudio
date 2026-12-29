@@ -520,6 +520,48 @@ def check_streamset_calibration(library, tool):
             raise AssertionError('segmented playback lost the final AU')
 
 
+def check_calibrated_profiles(library, tool):
+    """A second stream set distinguishes predictions while changing all four pair positions."""
+    from cli_tests import matroska_tracks, mkv_audio
+    from verify_audio_tests import write_wave
+
+    units = ace.profile_mix() + ace.profile_mix((3, 2, 0, 1), set_code='10')
+    roles = (2, 16, 17, 10, 11, 4, 5, 0, 1)
+    expected = dict(zip(roles, ace.profile_reference()))
+    cut = 4 * ace.N
+    # The first excerpt stops before the first prediction contributes
+    # to overlap. The second includes all four output AUs.
+    anchors = [expected[i] for i in (0, 2, 11, 16)]
+    with tempfile.TemporaryDirectory() as tmp:
+        source, first, second = (Path(tmp) / name for name in ('sets.dtsx', 'a.wav', 'b.wav'))
+        source.write_bytes(b''.join(units))
+        write_wave(first, 48000, [p[:ace.N // 2] for p in anchors], extensible=True, mask=0xc005)
+        write_wave(second, 48000, anchors, extensible=True, mask=0xc005)
+        command = [sys.executable, '-B', TOOLS / 'dts_ace_order.py', tool, source, first, '--atol', '1e-6',
+                   '--per-streamset', '--select-profile', '--reference-start', '0',
+                   '--reference-window', str(cut), 'mask', second]
+        report = json.loads(subprocess.check_output(command))
+        if 'file_options' in report or report['ace_prediction'] != 'unary21':
+            raise AssertionError(report)
+        with source.open('rb') as raw, AceRangeReader(library, '5.1.4', raw, report) as reader:
+            for start, count in ((cut - 731, 1297), (0, 2 * cut), (2 * cut - 121, 121)):
+                blocks = list(reader.read(start, count))
+                for i, speaker in enumerate(reader.speakers):
+                    if speaker.role != 3:  # LFE has a separate interpolation path.
+                        ace.compare([v for b in blocks for v in b.planes[i]],
+                                    (2 * expected[speaker.role])[start:start + count], speaker.role)
+
+        # Matroska slots still resolve, but the file CLI only has a
+        # direct ACE reader for raw streams and udts tracks.
+        track = mkv_audio(b'A_DTS', rate=48000, channels=10)
+        source.write_bytes(matroska_tracks([track], [(1, 0, b''.join(units[:4]), None)]))
+        result = subprocess.check_output([sys.executable, '-B', TOOLS / 'dts_ace_order.py', tool, source, second,
+                                          '--atol', '1e-6', '--select-profile', '--coded-stream', '0'])
+        mkv = json.loads(result)
+        if 'file_options' in mkv or tuple(mkv['ace_source_roles']) != (3, *roles):
+            raise AssertionError(mkv)
+
+
 def check_calibrated_matrices(library, tool):
     """A new set preserves matrix history until the bed changes, including height."""
     from fixtures import dts_ace_rem as rem
@@ -918,6 +960,8 @@ def main():
         library = ooa.Library(args.library)
         check_replacement_layouts(library, args.tool)
         check_streamset_calibration(library, args.tool)
+        if library.capabilities()['scene_render'] and library.can_decode_dts_native_ace_envelope_v1():
+            check_calibrated_profiles(library, args.tool)
         if library.can_render_layout_mix_smoothing('scene_render'):
             check_calibrated_matrices(library, args.tool)
         if library.abi >= (1, 100):

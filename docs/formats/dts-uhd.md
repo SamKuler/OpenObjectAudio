@@ -20,7 +20,9 @@ ooa streams inspect dts-ace input.mkv --coded-stream 1 --timeline movie
 
 `inspect dts-ace` 在 FTOC 之后继续核对元数据、流组成、带宽、各段长度和填充。同步帧列出布局。非同步帧沿用最近的布局，[流集切换](#流集切换)时读取新组成和带宽。频谱、低频和时域信号由 `decode` 检查和恢复。输入须从同步帧开始。解码错误会报告当前 AU 的字节偏移，撤销本次创建的 PCM 文件，保留已写入的[逐流诊断](#向量分区与顶端频带)。
 
-普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对样本条目、`udts`、本地媒体范围与连续解码时间。接受单呈现主流、表示类型 0、一个类型 1 的 ACE 音频块和每样本 1,024 个采样点。Profile 2 的 `dtsx` 限 48 kHz，Profile 3 的 `dtsy` 支持 44.1 和 48 kHz。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点，`udts_channel_mask` 为同步帧对应的轨道掩码。MP4 的帧目录、掩码和音频载荷错误按发生错误的样本在文件内的起点报告。输出保留全部编码样本，含编辑列表以外的预卷。
+`decode dts-ace --ace-trace-failure FILE` 只记录全频流内的读码错误，适用于[配置校准](#联合校准解码配置与声道顺序)。它和 `--ace-trace FILE` 二选一，均要求新文件。全频流解码失败时写一行 JSON，包含 AU 序号、裸流字节偏移、同步标志、流序号、流内位位置和错误码。解码成功时文件为空。容器、分帧、低频及文件读写错误沿用命令退出码与标准错误输出。
+
+普通 MP4 和分片 MP4 用 `--coded-stream N` 选择从零开始的文件轨道序号，计入视频及其他音轨。[原生索引](../../src/dts/uhd_mp4.cpp)核对样本条目、`udts`、本地媒体范围与连续解码时间。接受单呈现主流、表示类型 0、一个类型 1 的 ACE 音频块和每样本 1,024 个采样点。Profile 2 的 `dtsx` 限 48 kHz，Profile 3 的 `dtsy` 支持 44.1 和 48 kHz。呈现数按附录 B 的编码值加一解释。每个 MP4 样本应恰好包含一个 AU，样本表或分片标志应与同步字一致。每个同步帧的声道掩码按角色和仰角核对。检查结果中 `offset` 按选定轨道的裸流字节计，`source_byte` 为文件内的样本起点。同步帧与解码摘要均用 `udts_channel_mask` 记录轨道掩码。MP4 的帧目录、掩码和音频载荷错误按发生错误的样本在文件内的起点报告。输出保留全部编码样本，含编辑列表以外的预卷。
 
 Matroska 的 `A_DTS` 轨也用 `--coded-stream N` 选择。码流命令按编码顺序读取全部 AU，包含 `CodecDelay` 和 `DiscardPadding` 隐藏的样本。`inspect` 首行给出 `track_sample_rate` 和 `timestamp_scale_ns`。每个 AU 的 `source_ranges` 依次列出文件内的 `source_byte` 和 `bytes`，覆盖跨包的 AU、一个包内的多个 AU 以及头压缩引用的共享前缀。每个 Block 的首个音频区间还给出扣除 `CodecDelay` 的 `block_pts_ns`。时间戳连续性由[分段校准](#按同步流集分段校准)检查。
 
@@ -228,6 +230,43 @@ python3 tools/dts_ace_order.py ooa input.dtsx first.wav --reference-start 0 \
 参考取自剪辑后的 MP4 时，给校准工具和 `ooa streams decode dts-ace` 传入 `--timeline movie`。两者按影片时间轴处理重排、重复和空编辑。默认的 `coded` 按码流顺序读取。非零 `--preroll` 只用于编码时间轴。文件命令的 `--dts-ace-order` 和码流命令的 `--ace-source-order` 都接受长名与短名。
 
 工具读取 RIFF/RF64 的浮点 32 位或整数 16/24/32 位 PCM。WAVE 的侧、后声道分别对应 Lss/Rss、Lsr/Rsr。含 ±110° Ls/Rs 的参考可使用无掩码 WAVE 并显式指定顺序。固定顺序校准的两次解码使用相同的编码参数、`--coded-stream` 与 `--preroll` 设置。
+
+### 联合校准解码配置与声道顺序
+
+当频谱读法和多对扬声器的编码顺序都待确认时，可让[校准工具](../../tools/dts_ace_order.py)用同一份具名参考比较[宿主频谱配置](#宿主频谱配置)。下例选择 MP4 的第二轨。参考 WAVE 包含 FL、FC、TFR、TBL，带有相应的声道掩码。
+
+```sh
+python3 tools/dts_ace_order.py ooa programme.mp4 anchors.wav \
+  --coded-stream 1 --select-profile --atol 1e-6 > profile.json
+```
+
+`--select-profile` 将 `default`、`envelope_v1` 分别与 `uniform11`、`unary21` 组合。已知预测规则时可用 `--ace-prediction` 固定，候选减为两组。各组合的掩蔽、精化、向量分区及长时预测标志由宿主配置确定。逐项指定实验规则时使用普通校准模式。
+
+每个候选从头独立解码，执行相同的声道分组检查和参考片段比对。报告中的 `profile_trials` 列出各组合的结果。频谱载荷解码失败记为 `decode_failed`，附上失败位置和错误码。分段时 `start_sample` 是该段的编码起点，AU 和字节偏移从段首算起。容器或输入错误会终止校准。
+
+| 比对结果 | 顶层 `status` | 退出码 |
+|---|---|---|
+| 唯一组合满足所有参考，各段声道排列也唯一 | `verified` | 0 |
+| 多个组合可行，或某段有多种声道排列 | `ambiguous` | 1 |
+| 至少一组解码完成，各组合均无法满足全部约束 | `unmatched` | 1 |
+| 每组都在频谱载荷内失败 | `decode_failed` | 2 |
+
+若只有同步 AU，预测规则可能产生相同的波形。两组都符合容差时保留歧义。加一段能区分候选的参考，或依据制作记录指定预测规则。分段校准时，整轨共享预测与频谱配置，各段的源顺序分别求解。
+
+裸流和 MP4 的固定顺序校准得到唯一解时，`file_options` 可直接传给 `ooa inspect` 或 `ooa render`，包含所选轨道、预测、频谱配置与完整源顺序。文件命令按自身的剪辑时间轴渲染。Matroska、依赖外部掩码的裸流及分段校准使用宿主读取器。下文的 `AceRangeReader` 接收 `--per-streamset` 报告。
+
+```python
+import json
+import subprocess
+from pathlib import Path
+
+profile = json.loads(Path("profile.json").read_text())
+if "file_options" in profile:
+    subprocess.run(["ooa", "render", "programme.mp4", *profile["file_options"],
+                    "--target", "5.1.4", "--output", "programme.wav"], check=True)
+```
+
+[自写 5.1.4 测试流](../../tests/dts_ace.py)的四个 AU 分别覆盖模型 0 的上升包络、分配曲线预测、模型 4 的配额保持和长窗中心分区。首帧中置的三带配额为 9、15、17 位，末帧的三个中心分区恢复四条等幅谱线。四种配置均能解码，只有 `envelope_v1` 和 `unary21` 的组合符合按加窗余弦和独立计算的参考。[文件测试](../../tests/dts_ace_file_cli.py)用四路参考确定全部四对扬声器，再对照九路全频输出与区间回读。[宿主测试](../../tests/dts_ace_host.py)在第二段更换四对槽位，核对跨段读取。校准结论限于给定候选、参考覆盖及误差限。多对编码顺序仍需外部依据，厂商掩蔽函数与分区规则待独立测量。
 
 ### 跨流集校准
 

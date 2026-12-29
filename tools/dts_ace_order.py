@@ -8,8 +8,9 @@ all supplied samples. Replay shared slots of all matching orders through the dec
 Use --fixed-slots for regrouped stream sets known to keep their flattened order.
 Use --per-streamset for synchronous set replacements in raw, MP4 or Matroska inputs.
 Select a Matroska or MP4 track with --coded-stream N.
+Use --select-profile to test the host spectral profiles and prediction syntax together.
 Use ace_source_roles with the host API, keeping null positions unknown.
-Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input errors.
+Exit 0 for a verified order, 1 for ambiguous or unmatched PCM, 2 for input or decode errors.
 """
 import argparse
 from array import array
@@ -112,7 +113,10 @@ def assignments(info, peaks):
     return visit(())
 
 
-ACE_OPTIONS = ('ace-prediction', 'ace-masking', 'ace-partition', 'ace-refinement', 'ace-lts-flag', 'ace-channel-mask')
+SPECTRAL_KEYS = ('ace-masking', 'ace-partition', 'ace-refinement', 'ace-lts-flag')
+HOST_PROFILES = {'default': ('peak', 'joint', 'per-band', 'reuse'),
+                 'envelope_v1': ('envelope', 'centered', 'per-bin-tail', 'reuse')}
+ACE_OPTIONS = ('ace-prediction', *SPECTRAL_KEYS, 'ace-channel-mask')
 DECODE_OPTIONS = ('coded-stream', 'timeline', 'preroll', *ACE_OPTIONS)
 
 
@@ -204,6 +208,10 @@ def segment_windows(segments, references, timeline, rate):
     return groups, gap_peak
 
 
+class _PayloadFailure(Exception):
+    """A spectral stream failed, independently of transport or file errors."""
+
+
 def calibrate(args, source, folder, references, *, segment=None):
     # Segments are already demultiplexed. Preserve the track declaration
     # through both isolated decodes, even when a raw prefix is ambiguous.
@@ -212,14 +220,25 @@ def calibrate(args, source, folder, references, *, segment=None):
     if segment and 'udts_channel_mask' in segment and getattr(args, 'ace-channel-mask') is None:
         extra.extend(('--ace-channel-mask', str(segment['udts_channel_mask'])))
 
-    def decode(destination, *options):
+    def decode(destination, *options, trial=False):
         invocation = [*command(args.tool, 'decode', source), destination, *extra, *options]
-        return json.loads(subprocess.check_output(invocation))
+        if not trial:
+            return json.loads(subprocess.check_output(invocation))
+        # Only a failure located inside a spectral payload can eliminate
+        # a profile. File I/O, framing and option errors abort selection.
+        failure = folder / 'failure.jsonl'
+        result = subprocess.run([*invocation, '--ace-trace-failure', failure], capture_output=True)
+        if result.returncode == 1 and failure.exists() and failure.stat().st_size:
+            raise _PayloadFailure(dict(json.loads(failure.read_bytes()),
+                                       start_sample=segment['start_sample'] if segment else 0))
+        if result.returncode:
+            raise ValueError(result.stderr.decode(errors='replace').strip() or 'ACE decode failed')
+        return json.loads(result.stdout)
 
     coded = folder / 'coded.f32le'
     hints = source_hints(args.ace_source_order)
     calibration = ['--ace-calibration'] if args.fixed_slots else []
-    info = decode(coded, *hints, *calibration)
+    info = decode(coded, *hints, *calibration, trial=args.select_profile)
     known = info['coded_speakers']
     start_sample = segment['start_sample'] if segment else 0
     if segment and (info['frames'] != segment['frames'] or info['sample_rate'] != segment['sample_rate']):
@@ -247,6 +266,8 @@ def calibrate(args, source, folder, references, *, segment=None):
                 windows[-1]['movie_start'] = ref.movie_start
     report = dict(frames=info['frames'], sample_rate=info['sample_rate'],
                   reference_order=windows[0]['reference_order'], atol=args.atol, decode_options=extra)
+    if 'udts_channel_mask' in info:
+        report['udts_channel_mask'] = info['udts_channel_mask']
     if args.fixed_slots:
         report['stereo_stream_counts'] = info['stereo_stream_counts']
     if segment or args.reference_start is not None or args.reference_window:
@@ -436,16 +457,14 @@ class _CodedSource:
 
 
 def host_decoder_options(options):
-    # Stream experiments can combine settings outside the two host profiles.
+    # Stream experiments can combine settings outside the host profiles.
     args = dict(zip(options[::2], options[1::2]))
-    spectral = (args.get('--ace-masking', 'peak'), args.get('--ace-refinement', 'per-band'),
-                args.get('--ace-partition', 'joint'), args.get('--ace-lts-flag', 'reuse'))
-    profiles = {('peak', 'per-band', 'joint', 'reuse'): 'default',
-                ('envelope', 'per-bin-tail', 'centered', 'reuse'): 'envelope_v1'}
-    if spectral not in profiles:
+    spectral = tuple(args.get('--' + key, base) for key, base in zip(SPECTRAL_KEYS, HOST_PROFILES['default']))
+    profile = next((name for name, settings in HOST_PROFILES.items() if settings == spectral), None)
+    if profile is None:
         raise ValueError('ACE spectral settings unavailable in the host API')
     mask = args.get('--ace-channel-mask')
-    return dict(ace_prediction=args.get('--ace-prediction'), ace_spectral_profile=profiles[spectral],
+    return dict(ace_prediction=args.get('--ace-prediction'), ace_spectral_profile=profile,
                 ace_channel_mask=int(mask) if mask is not None else None)
 
 
@@ -691,6 +710,43 @@ def run(args):
         return report
 
 
+def select_profile(args):
+    """A single host configuration must satisfy all windows of every stream set."""
+    prediction = getattr(args, 'ace-prediction')
+    trials = []
+    matches = []
+    for name, settings in HOST_PROFILES.items():
+        for mode in ([prediction] if prediction else ('uniform11', 'unary21')):
+            options = vars(args) | dict(zip(SPECTRAL_KEYS, settings)) | {'ace-prediction': mode}
+            trial = dict(ace_spectral_profile=name, ace_prediction=mode)
+            trials.append(trial)
+            try:
+                report = run(argparse.Namespace(**options))
+            except _PayloadFailure as error:
+                trial.update(status='decode_failed', **error.args[0])
+                continue
+            trial.update(status=report['status'])
+            # A profile with multiple orders is still a viable alternative.
+            if report['status'] != 'unmatched':
+                matches.append((trial, report))
+    if all(trial['status'] == 'decode_failed' for trial in trials):
+        return dict(status='decode_failed', profile_trials=trials)
+    if len(matches) != 1:
+        return dict(status='ambiguous' if matches else 'unmatched', profile_trials=trials)
+    trial, report = matches[0]
+    report.update(trial, profile_trials=trials)
+    # The file CLI reads raw ACE and MP4 with its own udts. Other
+    # carriers and externally supplied masks need the host reader.
+    track = getattr(args, 'coded-stream')
+    raw = track is None and getattr(args, 'ace-channel-mask') is None
+    if report['status'] == 'verified' and not args.per_streamset and (raw or 'udts_channel_mask' in report):
+        report['file_options'] = [*(['--stream', track] if track is not None else []),
+                                  '--dts-ace-spectral-profile', trial['ace_spectral_profile'],
+                                  '--dts-ace-prediction', trial['ace_prediction'],
+                                  '--dts-ace-order', report['ace_source_order']]
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tool', help='ooa_streams or ooa with DTS-UHD ACE')
@@ -704,6 +760,8 @@ def main():
     parser.add_argument('--coded-reference-window', nargs=3, action='append', default=[], metavar=('SAMPLE', 'ORDER', 'WAVE'),
                         help='supplement movie calibration with a coded reference, e.g. for a hidden set. Repeatable')
     parser.add_argument('--ace-source-order', help='known coded slots from an earlier calibration, _ for unknown')
+    parser.add_argument('--select-profile', action='store_true',
+                        help='match host profiles and both predictions, or pin one with --ace-prediction')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--fixed-slots', action='store_true',
                       help='assume each coded position keeps the same speaker when stream sets regroup')
@@ -723,11 +781,15 @@ def main():
         parser.error('--per-streamset requires coded or movie time without manual preroll')
     if args.coded_reference_window and not (args.per_streamset and args.timeline == 'movie'):
         parser.error('--coded-reference-window requires --per-streamset --timeline movie')
+    if args.select_profile and any(getattr(args, key) is not None for key in SPECTRAL_KEYS):
+        parser.error('--select-profile uses complete host profiles, omit individual spectral settings')
     try:
-        result = run(args)
+        result = select_profile(args) if args.select_profile else run(args)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(json.dumps(result))
+    if result['status'] == 'decode_failed':
+        return 2
     return 0 if result['status'] == 'verified' else 1
 
 

@@ -2508,6 +2508,11 @@ struct AceInputOptions {
     bool calibration{};
 };
 
+struct AceTrace {
+    const char* path{};
+    bool failure_only{};
+};
+
 // Account for an entire Matroska Block at its next boundary. Each AU
 // belongs to the Block containing its first byte, including split AUs.
 struct AceBlockEdits {
@@ -2646,7 +2651,7 @@ void print_ace_allocation(std::ostream& row, const dts::ace::Stream& s, const dt
 
 void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> preroll, bool movie_time,
                 dts::ace::DecodeOptions options, const AceInputOptions& selection,
-                const char* trace_path, std::ostream& summary) try {
+                AceTrace diagnostics, std::ostream& summary) try {
     const auto& [source, mask, calibration] = selection;
     const auto channel_mask = input.ace_mask(mask);
     DtsUhdProbe probe;
@@ -2667,9 +2672,11 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
         const auto line = std::move(row).str();
         write_bytes(trace.get(), line.data(), line.size());
     };
-    if (trace_path) {
-        trace.reset(std::fopen(trace_path, "wbx"));
+    if (diagnostics.path) {
+        trace.reset(std::fopen(diagnostics.path, "wbx"));
         if (!trace) throw std::runtime_error("expected a new writable ACE trace file");
+    }
+    if (trace && !diagnostics.failure_only) {
         observe = [&](unsigned stream, const dts::ace::Stream& s, const dts::ace::StreamTrace& details) {
             write_trace([&](std::ostream& row) {
                 row << R"(,"stream":)" << stream;
@@ -2732,6 +2739,7 @@ void decode_ace(Input& input, std::FILE* output, std::optional<std::uint64_t> pr
     if (!sink.media_units) fail(input.offset, "preroll leaves no audio to decode");
 
     summary << R"({"format":"f32le","backend_profile":"native_ace_experimental")";
+    if (input.uhd_sample()) summary << R"(,"udts_channel_mask":)" << channel_mask;
     if (movie_time) sink.finish_movie(format.channels(), summary);
     summary << R"(,"access_units":)" << sink.media_units
             << R"(,"lookahead_samples":1024,"sample_rate":)" << format.rate
@@ -3134,6 +3142,7 @@ constexpr const char* usage =
     "Complete bindings export in declared order. Partial bindings keep coded order.\n"
     "Use --ace-calibration to export unbound coded slots across stream-set regrouping for PCM matching.\n"
     "Use --ace-trace FILE to write per-stream allocation diagnostics to a new JSON Lines file.\n"
+    "Use --ace-trace-failure FILE instead to record only a spectral payload error. Success leaves it empty.\n"
 #endif
     "Append --coded-stream N for the original DTS, AC-3, E-AC-3 or TrueHD bytes of MKV/MP4/MOV track N.\n"
     "Uses coded order, including samples outside presentation edits.\n"
@@ -3216,7 +3225,7 @@ int ooa_streams_main(int argc, char** argv) {
     std::optional<dts::ace::Refinement> refinement;
     std::optional<dts::ace::Partition> partition;
     AceInputOptions ace_input;
-    const char* ace_trace = nullptr;
+    AceTrace ace_trace;
 #else
     constexpr bool ace = false;
 #endif
@@ -3279,7 +3288,8 @@ int ooa_streams_main(int argc, char** argv) {
                arg == "--lbr-source-order" || arg == "--lbr-contributors" || arg == "--lbr-lfe-bits" ||
                arg == "--ace-prediction" || arg == "--ace-refinement" || arg == "--ace-partition" ||
                arg == "--ace-lts-flag" || arg == "--ace-masking" || arg == "--ace-source-order" ||
-               arg == "--ace-trace" || arg == "--ace-calibration" || arg == "--ace-channel-mask" || arg == "--chunk-frames" ||
+               arg == "--ace-trace" || arg == "--ace-trace-failure" || arg == "--ace-calibration" ||
+               arg == "--ace-channel-mask" || arg == "--chunk-frames" ||
                arg == "--dts-source-index" || arg == "--dts-uhd-presentation" || arg == "--dts-new-points" ||
                arg == "--dts-bed-order" || arg == "--delay-factor" || arg == "--bursts-per-au" ||
                arg == "--carrier-channels" || arg == "--uhd-payload" || arg == "--resync" || arg == "--clock" ||
@@ -3461,8 +3471,10 @@ int ooa_streams_main(int argc, char** argv) {
             ace_input.source = argv[i + 1];
             continue;
         }
-        if (decoding && ace && !ace_trace && std::string_view(argv[i]) == "--ace-trace" && !is_option(argv[i + 1])) {
-            ace_trace = argv[i + 1];
+        if (decoding && ace && !ace_trace.path &&
+            (std::string_view(argv[i]) == "--ace-trace" || std::string_view(argv[i]) == "--ace-trace-failure") &&
+            !is_option(argv[i + 1])) {
+            ace_trace = {argv[i + 1], std::string_view(argv[i]) == "--ace-trace-failure"};
             continue;
         }
         if (decoding && ace && !prediction && std::string_view(argv[i]) == "--ace-prediction") {

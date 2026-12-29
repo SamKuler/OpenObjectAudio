@@ -486,6 +486,33 @@ class AceFileTests(unittest.TestCase):
         self.assertEqual(order[1], "LFE,FC,Ls,Rs,FL,FR")
         self.calibrate([left[-ace.N:]], 0x1, "--coded-stream", "0", "--timeline", "movie", ambiguous=True)
 
+    def test_reference_selects_decoder_and_four_pairs(self):
+        if not self.caps.get("dts_native_ace_envelope_v1"):
+            self.skipTest("requires both ACE host profiles")
+        from verify_audio_tests import write_wave
+        units = ace.profile_mix()
+        entry = track(units, 0x0180a03f)
+        movie, positions = mp4(pcm_track(), entry, fragmented=True, fragment_size=3)
+        self.movie.write_bytes(movie)
+        channels = ace.profile_reference()
+        reference = self.raw.with_suffix(".wav")
+        write_wave(reference, 48000, [channels[i] for i in (7, 0, 4, 1)], extensible=True, mask=0xc005)
+        script = Path(__file__).resolve().parents[1] / "tools" / "dts_ace_order.py"
+        data = subprocess.check_output([sys.executable, "-B", script, cli, self.movie, reference,
+                                        "--select-profile", "--atol", "1e-6", "--coded-stream", "1"])
+        calibration = json.loads(data)
+        # All four candidates can decode. Only one explains the reference.
+        self.assertCountEqual([r["status"] for r in calibration["profile_trials"]], ["verified"] + ["unmatched"] * 3)
+        options = calibration["file_options"]
+        self.inspect(self.movie, units, positions[1], *options, binding="external", roles=TEST_ORDER_514)
+        pcm, rows = self.render(self.movie, *options, target="5.1.4")
+        speakers = next(row["speakers"] for row in rows if row["type"] == "segment")
+        planes = {s["name"]: p for s, p in zip(speakers, wave_planes(self.wav))}
+        for role, expected in zip(TEST_ORDER_514[1:], channels):
+            ace.compare(planes[role], expected, role)
+        cuts = [(4 * ace.N - 1, 1), (ace.N - 31, 126), (0, 4 * ace.N)]
+        self.check_ranges(self.movie, pcm, cuts, *options, target="5.1.4")
+
     def test_calibration_across_regrouping(self):
         units = ace.regrouped(4)
         # Include both sides of each regrouping in a different movie order.

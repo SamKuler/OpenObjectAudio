@@ -76,6 +76,7 @@ class AceMovies(unittest.TestCase):
         for start in (0, cut):
             options = ['--preroll', str(start)] if start else []
             summary, = self.invoke('decode', stream, *options)
+            self.assertEqual(summary['udts_channel_mask'], int.from_bytes(source.udts[2:6], 'big'))
             for key in ('channels', 'sample_rate', 'speakers', 'declared_positions'):
                 self.assertEqual(summary[key], info[key])
             self.assertEqual(summary.get('stream_order'), info.get('stream_order'))
