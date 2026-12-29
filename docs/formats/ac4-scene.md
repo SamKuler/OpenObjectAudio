@@ -1,6 +1,6 @@
-# AC-4 声床、ISF 与动态对象的扬声器渲染
+# AC-4 声床、ISF 与动态对象的扬声器和双耳渲染
 
-[`ooa.ac4_scene.render_objects`](../../python/ooa/ac4_scene.py) 将绑定了 OAMD 的直接编码信号或 A-JOC 信号混合到扬声器布局。声床按角色路由，ISF 使用带符号的矩阵系数，动态点对象按房间坐标定位。Python 负责划分时间区间和衔接对象状态，C++ 负责声像计算、扬声器增益插值与 PCM 混合。此路径在宿主工作线程上分配内存，适用于离线处理和预渲染。
+[`ooa.ac4_scene.render_objects`](../../python/ooa/ac4_scene.py) 将绑定了 OAMD 的直接编码信号或 A-JOC 信号混合到扬声器布局，也可显式选择[双耳输出](#双耳输出)。声床按角色路由，ISF 使用带符号的矩阵系数，动态点对象按房间坐标定位。Python 负责划分时间区间和衔接对象状态，C++ 负责声像计算、扬声器增益插值、PCM 混合与双耳卷积。此路径在宿主工作线程上分配内存，适用于离线处理和预渲染。
 
 ## 使用
 
@@ -49,11 +49,37 @@ def peaks(library, path):
     return result
 ```
 
-每个输入编码帧对应一个 `RenderedBlock`，保留每路起点和样本数。输出为自有的 float32 平面，渲染延迟和尾长均为零。解码器本身的预读由[直接对象的重采样](ac4.md#输出时钟)或[共用的 QMF 处理](ac4-ajoc.md#qmf-时钟与边界)决定。提前停止迭代时，可调用生成器的 `close()` 释放渲染器。
+每个输入编码帧对应一个 `RenderedBlock`，保留每路起点和样本数。输出为自有的 float32 平面。扬声器渲染延迟和尾长均为零。解码器本身的预读由[直接对象的重采样](ac4.md#输出时钟)或[共用的 QMF 处理](ac4-ajoc.md#qmf-时钟与边界)决定。提前停止迭代时，可调用生成器的 `close()` 释放渲染器。
 
 动态点对象和声床可选 `2.0`、`5.1`、`5.1.2`、`5.1.2-top-front`、`5.1.4`、`5.1.6`、`7.1`、`7.1.2`、`7.1.4`、`7.1.6`、`9.1`、`9.1.2`、`9.1.4` 和 `9.1.6`。输出顺序沿用对应的[场景渲染器](../PYTHON.md)。例如 5.1.4 依次为左、右、中、LFE、左环绕、右环绕、左前上、右前上、左后上、右后上。动态点对象只送到全频扬声器。`block.lfe_first` 为真时，第 0 路随增益和活动状态更新，只送到 LFE 平面。立体声布局舍弃这一路。A-JOC 与[直接对象的独立 LFE](ac4.md#直接对象的独立-lfe)走同一条路径。
 
 [直接对象测试](../../tests/ac4_direct_lfe.py)在 2.0、5.1 与 7.1.4 上逐样本核对一路 −6 dB 的 LFE 和分处前墙左右两角的两个对象。LFE 平面为第 0 路乘其增益，左右平面随对象互换，其余扬声器静音。全频平面与省去 LFE 的对照流逐值相同。5.1 的节目切换测试在播放另一节目期间将原节目 LFE 增益从 −6 dB 渐变到 0 dB。切回时已过 512 个采样点，`render_playback` 继续余下的渐变，输出与单独渲染该节目逐值相同。
+
+## 双耳输出
+
+Python SDK 的 `render_objects` 和 `render_playback` 接受 `layout="binaural"`。此选项使用 OOA 的 7.1.4 虚拟扬声器监听规则，要求 48 kHz 解码输出和 `scene_binaural` 能力。滤波器名称及长度可由 `library.binaural_filters()` 查询。
+
+```python
+from ooa.ac4_scene import render_objects
+
+with library.ac4_reader(ajoc="adaptive", bind_slots=True, trim_layout="7.1.4") as reader:
+    for block in render_objects(library, reader.decode(chunks), layout="binaural",
+                                binaural_filters="oar-direct", binaural_block_samples=128):
+        left, right = block.planes
+        consume(block.start_sample, left, right)
+```
+
+对象更新在 7.1.4 上计算逐样本增益，声床与 ISF 沿用[该布局的静态路由](#声床与-isf-路由)。需要按布局应用 trim 和 balance 时，读取器选择 `trim_layout="7.1.4"`。每个角色对应一个虚拟扬声器，物理阵列参数 `bed_arrays` 仅用于扬声器输出。
+
+各路按标签直接送入[场景双耳渲染器](../rendering.md#双耳输出)对应的虚拟方向，LFE 位于正前方、仰角 −30°。liboar 使用三阶 Ambisonics 和双耳响应卷积。默认滤波器为 `oar-ambient`，另有 `oar-direct` 和 `oar-reverberant`。听者面向正前方。[码流耳机参数](ac4-oamd.md#耳机参数)仅作语法解析，近场、远场、逐对象旁通和跟踪开关等指令的执行仍待实现。
+
+### 双耳时钟与节目切换
+
+设 `binaural_block_samples` 为 B（默认 256），收集卷积块产生 D = B − 1 个采样点的延迟。B 遵循场景渲染器的 32–16384 限制，D 还须小于或等于每个解码块的长度。120 fps 的 48 kHz 节目每帧 400 点，最大可选 B = 401。
+
+对长度 N 的编码帧，取当前双耳输出的区间 `[D, N)`，再接上下一块的 `[0, D)`。段末和流尾从渲染器排空结果中补齐这 D 点，按节目时长截去其余响应。序号 0 的拼接清空上一段滤波历史，1020 回绕到 1 时保留历史。每块的 `delay_samples=0` 表示收集延迟已经补偿，`filter_tail=False`，滤波器响应自身的到达时间差保留在波形中。
+
+双耳输出额外预读一个编码帧，多节目时额外预读一个公共区间。若还开启[对象更新提前](#对象更新对齐)，两项预读相加。每个节目独立保留滤波历史，选回时输出与连续渲染该节目的对应区间一致。
 
 ## 声床与 ISF 路由
 
@@ -104,7 +130,7 @@ Yₖ = gₖ × B      (k ≥ 1)
 
 活动点的纵深由读取器依次处理 [warp](ac4-oamd.md#前后坐标变换) 和[分层前后平衡](ac4-oamd.md#分层前后平衡)。屏幕映射、吸附与扬声器声像直接使用 `object_updates[i].y`。公共或逐对象[耳机设置](ac4-oamd.md#耳机参数)只影响位流解析。
 
-读取器将 trim 计入每次更新的 `gain`，随目标向量一起做[逐样本过渡](#样本时钟与打断)。指定 `trim_layout` 后，码流省略 trim 声明时使用该布局的默认衰减。省略选项时沿用[布局无关的自定义 trim](ac4-oamd.md#布局无关的自定义-trim)。`render_objects` 和 `render_playback` 要求每个指定了 `trim_layout` 的块与渲染布局一致。布局冲突会在该块的更新参与混音前抛出 `ValueError`，包括提前生效和未选节目的更新。
+读取器将 trim 计入每次更新的 `gain`，随目标向量一起做[逐样本过渡](#样本时钟与打断)。指定 `trim_layout` 后，码流省略 trim 声明时使用该布局的默认衰减。省略选项时沿用[布局无关的自定义 trim](ac4-oamd.md#布局无关的自定义-trim)。`render_objects` 和 `render_playback` 要求每个指定了 `trim_layout` 的块与扬声器布局一致，双耳使用 7.1.4。布局冲突会在该块的更新参与混音前抛出 `ValueError`，包括提前生效和未选节目的更新。
 
 目标向量为 `T = gain × P(X,Y,Z)`，其中 `gain` 是读取器给出的线性幅度，停用对象的目标向量为零。`P` 由 [libooa 的 allocentric 点声像算法](../rendering.md#adm-cartesian-坐标)计算，依据 [ITU-R BS.2127-1 §7.3.10、§11.2](https://www.itu.int/rec/R-REC-BS.2127-1-202311-I)。现有布局的最低层为主平面，负高度落到该层。多个对象对同一扬声器的贡献按幅度相加，输出可超过满刻度。
 
@@ -216,7 +242,7 @@ with library.ac4_reader(ajoc="adaptive") as reader:
 
 ### 多节目的提前量与切换
 
-`render_playback` 可为全部节目设置同一个整数，也可传入按呈现 ID 索引的映射。省略的 ID 取 0。键须为已登记的呈现 ID，目录中的位置可以逐帧变化。每路单独推进声像和增益，未选中的节目也保留过渡进度。下例的 `measured_samples` 来自宿主对两个节目的独立测量。
+`render_playback` 可为全部节目设置同一个整数，也可传入按呈现 ID 索引的映射。省略的 ID 取 0。键须为已登记的呈现 ID，目录中的位置可以逐帧变化。每路单独推进声像和增益，未选中的节目也保留过渡进度。以下预读示例使用扬声器输出，[双耳输出](#双耳时钟与节目切换)另加一个公共区间。下例的 `measured_samples` 来自宿主对两个节目的独立测量。
 
 ```python
 from ooa.ac4_scene import render_playback
@@ -264,4 +290,6 @@ with library.ac4_playback(modes) as playback:
 
 ISF 的逐样本对照还使用 SR3100 到立体声，覆盖跨子流直接编码和 A-JOC 的 `adaptive_core`、`wet`、`adaptive`。测试在自写码流的解码块中插入单位脉冲，核对左声道 M2 系数大于 1、M3 系数为负、`−2M1 + M2 + M3` 相消和 512 点过渡，绝对误差限为 `2e-7`。[C 宿主测试](../../tests/ac4_host.c)另查 SR3100 到 5.1 的指定矩阵系数和 LFE 零列。
 
-`ajoc="core"` 返回静态下混声道 PCM。对象优先级仅供宿主读取。双耳输出、对白增强、响度归一化和 DRC 在此路径范围之外。房间映射与过渡曲线是 OOA 自有约定，商业渲染器等价性仍待独立参考验证。
+[双耳测试](../../tests/ac4_scene.py)将自写点对象的跨帧移动按独立增益公式展开为声道床，按角色一次送入同一双耳后端，核对三套滤波器的左右耳 PCM。另以脉冲核对回绕和拼接，用 A-JOC 核对 ISF、低频和不同分片率的节目切换。此对照检验 OOA 路由和时钟，外部耳机渲染器与听感仍需独立验证。
+
+`ajoc="core"` 返回静态下混声道 PCM。对象优先级仅供宿主读取。对白增强、响度归一化和 DRC 在此路径范围之外。房间映射与过渡曲线是 OOA 自有约定，商业渲染器等价性仍待独立参考验证。

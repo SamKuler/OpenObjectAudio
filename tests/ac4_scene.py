@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Self-authored AC-4 sync frames to loudspeaker PCM via the installed Python API."""
+"""Self-authored AC-4 sync frames to loudspeaker and headphone PCM via the installed Python API."""
+from array import array
 import math
 import sys
 import unittest
@@ -957,8 +958,133 @@ class Ac4Scene(unittest.TestCase):
         blocks = decode(frame(1, 0), frame(1, 1), frame(1, 2))
         with self.assertRaises(ValueError):
             list(render_objects(library, blocks[::2], layout="2.0"))
-        with self.assertRaises(ValueError):
-            list(render_objects(library, blocks, layout="binaural"))
+        if not library.feature_support("scene_binaural"):
+            with self.assertRaises(ooa.CapabilityError):
+                next(render_objects(library, blocks, layout="binaural"))
+
+
+class Ac4Headphones(unittest.TestCase):
+    def setUp(self):
+        if not library.capabilities()['scene_binaural']:
+            self.skipTest("requires scene binaural rendering")
+
+    def check_ears(self, blocks, feeds, *, filters="oar-direct", **options):
+        # A single uninterrupted bed, routed by role instead of ADM
+        # labels. Use a different partition from the AC-4 renderer.
+        from ooa.scene import Element, SceneFrame
+        with library.renderer("7.1.4", sample_rate=48000) as room:
+            speakers = tuple(room.speakers[i] for i in feeds)
+        ids = tuple(range(1, len(feeds) + 1))
+        length = sum(b.frames for b in blocks)
+        bed = Element(1, "direct_speakers", ids, speakers)
+        scene = SceneFrame(0, 48000, 0, length, (0, length), ids, tuple(feeds.values()), (bed,))
+        with library.renderer("binaural", sample_rate=48000, binaural_filters=filters,
+                              binaural_block_samples=128) as reference:
+            result, tail = reference.process(scene), reference.drain()
+            expected = [(a+b)[127:127+length] for a, b in zip(result.planes, tail.planes)]
+        output = list(render_objects(library, blocks, layout="binaural", binaural_filters=filters, **options))
+        self.assertEqual([(b.start_sample, b.sample_count, b.codec_valid, b.delay_samples, b.filter_tail,
+                           len(b.planes)) for b in output],
+                         [(b.start_sample, b.frames, (0, b.frames), 0, False, 2) for b in blocks])
+        for ch, target in enumerate(expected):
+            actual = [s for b in output for s in b.planes[ch]]
+            peak = max(map(abs, target))
+            self.assertGreater(peak, 0)
+            self.assertEqual(len(actual), len(target))
+            self.assertLess(max(abs(a-b) for a, b in zip(actual, target)), 1e-5 * peak)
+
+    def test_point_motion_and_delay(self):
+        # Advance the second AU's move into the first. The ramp crosses
+        # two boundaries on the non-integer 120000/1001 Hz clock.
+        blocks = decode(frame(1, 0, index=11, oamd=metadata((0, 0, [LEFT]))),
+                        frame(1, 1, index=11, oamd=metadata((23, 512, [UP_REAR_RIGHT]))),
+                        frame(1, 2, index=11, independent=False, oamd=metadata()))
+        self.assertEqual([b.frames for b in blocks], [400, 400, 401])
+        left, top = array('f'), array('f')
+        for b in blocks:
+            for i, sample in enumerate(b.pcm):
+                phase = min(1, max(0, (b.start_sample + i - (400+23-97) + 1) / 513))
+                left.append((1-phase)*sample)
+                top.append(phase*sample)
+        for filters, size in (("oar-direct", 64), ("oar-ambient", 256), ("oar-reverberant", 401)):
+            with self.subTest(filters=filters):
+                self.check_ears(blocks, {0: left, 11: top}, filters=filters, binaural_block_samples=size,
+                                oamd_advance_samples=97)
+
+    def test_wrap_and_splice(self):
+        blocks = decode(*(frame(1, i, oamd=metadata((0, 0, [LEFT]))) for i in (1020, 1, 0)))
+        for b in blocks:
+            b.pcm[:] = array('f', [0]) * b.frames
+        # Only the wrap preserves the preceding pulse. At +30 degrees
+        # the two oar-direct responses peak at taps 104 and 103. The
+        # impulse lies one sample before the start of the next AU.
+        blocks[0].pcm[-1] = blocks[1].pcm[-1] = 1
+        _, wrapped, spliced = render_objects(library, blocks, layout="binaural", binaural_filters="oar-direct")
+        left, right = (list(map(abs, p)) for p in wrapped.planes)
+        self.assertGreater(max(right), 0)
+        self.assertGreater(max(left), max(right))
+        self.assertEqual((left.index(max(left)), right.index(max(right))), (103, 102))
+        self.assertTrue(all(not any(p) for p in spliced.planes))
+
+    def test_isf_and_low_frequency(self):
+        if not (library.capability_report().get("ac4_ajoc_wide_objects") and library.capabilities()['isf']):
+            self.skipTest("requires wide A-JOC and ISF matrices")
+        from fixtures.ac4_wide import full
+        units = [full(i, mode="wet", index=12, zenith_only=True) for i in range(3)]
+        with library.ac4_reader(ajoc="wet", bind_slots=True, wide_objects=True, trim_layout="7.1.4") as reader:
+            blocks = list(reader.decode(units))
+        # The Z1 row in SR15951 to 7.0.4 has four equal coefficients.
+        low, top = array('f'), array('f')
+        for b in blocks:
+            for t, (lfe, zenith) in enumerate(zip(b.pcm[::31], b.pcm[30::31])):
+                phase = min(1, max(0, (b.start_sample+t-6)/513))
+                low.append(phase*lfe)
+                top.append(phase*.375159*zenith)
+        self.assertTrue(any(low) and any(top))
+        self.check_ears(blocks, {3: low, 8: top, 9: top, 10: top, 11: top})
+
+    def test_independent_playback_histories(self):
+        caps = library.capabilities()
+        if not (caps.get("ac4_playback") and caps.get("ac4_ajoc_adaptive") and caps.get("ac4_hfr")):
+            self.skipTest("requires fragmented adaptive A-JOC playback")
+        from fixtures.ac4_presentation_hfr import packets, programs
+        from ooa.ac4_scene import render_playback
+        units = packets(programs((4, 1)), (4, 1))
+        modes = {33: dict(ajoc="adaptive", hfr=True), 1: dict(direct_objects=True, bind_oamd=True, hfr=True)}
+
+        def stream(playback, seen):
+            for i, unit in enumerate(playback.decode(units)):
+                seen.append(unit.selected_id)
+                playback.select(1 if i % 2 == 0 else 33)
+                yield unit
+
+        for advances, filters in (({33: 0, 1: 0}, None), ({33: 1024, 1: 97}, "oar-reverberant")):
+            options = dict(layout="binaural", binaural_filters=filters, binaural_block_samples=173)
+            buses = {}
+            for program, mode in modes.items():
+                with library.ac4_reader(presentation_id=program, **mode) as reader:
+                    buses[program] = list(render_objects(library, reader.decode(units), **options,
+                                                         oamd_advance_samples=advances[program]))
+            with library.ac4_playback(modes) as playback:
+                seen = []
+                output = render_playback(library, stream(playback, seen), **options,
+                                         oamd_advance_samples=advances)
+                first = next(output)
+                self.assertEqual(seen, [33, 1, 33] if advances[33] else [33, 1])
+                self.assertEqual([first, *output], [buses[33][0], *buses[1][4:8], buses[33][2], *buses[1][12:16]])
+
+    def test_layout_and_clock_limits(self):
+        blocks = decode(frame(1, 0, index=12))
+        for opts in (dict(binaural_block_samples=402), dict(bed_arrays={"front_left": (.6, .8)})):
+            with self.assertRaises(ValueError):
+                next(render_objects(library, blocks, layout="binaural", **opts))
+        with library.ac4_reader(direct_objects=True, bind_oamd=True, trim_layout="2.0") as reader:
+            with self.assertRaises(ValueError):
+                next(render_objects(library, reader.decode([frame(1, 0)]), layout="binaural"))
+        with self.assertRaises(ooa.Error) as caught:
+            next(render_objects(library, decode(frame(1, 0, rate=44100)), layout="binaural"))
+        self.assertEqual((caught.exception.operation, caught.exception.status_name),
+                         ("renderer_create", "unsupported"))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""OOA loudspeaker rendering of AC-4 beds, ISF and room points on a serial worker."""
+"""OOA loudspeaker and headphone rendering of AC-4 beds, ISF and room points on a serial worker."""
 from __future__ import annotations
 
 from array import array
@@ -256,9 +256,18 @@ def _object_windows(blocks: Iterable[Ac4Block], advance: int, layout: str, scree
         yield previous
 
 
+def _aligned_ears(pending: RenderedBlock, following: tuple[array, ...]) -> RenderedBlock:
+    """Finish the preceding AU from the next convolution output or the drain."""
+    delay = pending.delay_samples
+    planes = tuple(p[delay:] + q[:delay] for p, q in zip(pending.planes, following))
+    return RenderedBlock(pending.start_sample, pending.codec_valid, planes)
+
+
 def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
                    screen: Ac4Screen | None = None, oamd_advance_samples: int = 0,
-                   bed_arrays: Mapping[str, Sequence[float]] | None = None) -> Iterator[RenderedBlock]:
+                   bed_arrays: Mapping[str, Sequence[float]] | None = None,
+                   binaural_filters: str | None = None,
+                   binaural_block_samples: int | None = None) -> Iterator[RenderedBlock]:
     """Render consecutive AC-4 AUs with bound OAMD.
 
     Use ac4_reader(direct_objects=True, bind_oamd=True) or select an A-JOC
@@ -266,8 +275,8 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     or "main". With "main", group gains are already in the PCM.
     With grouped_channels=True in "main", channel groups follow the
     fixed speaker bed routes of the selected OOA layout.
-    Set the reader's trim_layout to this layout to apply default and
-    layout-specific object trim during binding. Each gain is used once.
+    Set the reader's trim_layout to the target speaker layout to apply
+    default and layout-specific object trim during binding. Each gain is used once.
     In either case, bind_slots=True selects native bed and ISF routing
     for the chosen output signals. ISF requires the corresponding matrix.
     With allow_distributed_beds=True, use bed_arrays to assign nonnegative
@@ -289,9 +298,21 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     Start a new iterator after a seek. To retain history, pass preroll AUs through
     this iterator and discard their rendered output. Each yielded block owns its
     planes in the selected loudspeaker layout's order.
+
+    With layout="binaural", monitor the 7.1.4 mix at 48 kHz through the
+    scene renderer's named filters (default "oar-ambient"). Use 7.1.4 for
+    layout-dependent trim. The listener faces forward. AC-4 headphone
+    metadata does not control this mix. The convolution delay (block size
+    minus one, default 255) must fit in one AU. One additional AU of
+    read-ahead compensates that delay. Left/right ear output follows the
+    original sample clock and ends at each splice or end of input.
     """
-    if not isinstance(layout, str) or layout == "binaural":
-        raise ValueError("AC-4 rendering requires a named loudspeaker layout")
+    if not isinstance(layout, str):
+        raise ValueError("AC-4 rendering requires a named layout")
+    binaural = layout == "binaural"
+    if binaural and bed_arrays:
+        raise ValueError("AC-4 bed arrays require a loudspeaker layout")
+    bus = "7.1.4" if binaural else layout
     advance = unsigned("oamd_advance_samples", oamd_advance_samples, 32)
     source = iter(blocks)
     head = next(source, None)
@@ -299,7 +320,7 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
         return
     if screen is None:
         screen = head.trim_screen
-    stream = _object_windows(chain((head,), source), advance, layout, screen)
+    stream = _object_windows(chain((head,), source), advance, bus, screen)
     first = next(stream)
     ramps: dict[int, _Ramp] = {}
     origin = 0
@@ -310,13 +331,24 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
     playback_screen = screen.native() if screen is not None else None
     with ExitStack() as stack:
         panner = None if zones else stack.enter_context(library.renderer(
-            layout, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric"))
-        renderer = stack.enter_context(library.renderer(layout, sample_rate=first.sample_rate, epoch=first.epoch))
-        speakers = tuple(enumerate(renderer.speakers))
+            bus, sample_rate=first.sample_rate, epoch=first.epoch, adm_cartesian="allocentric"))
+        renderer = stack.enter_context(library.renderer(
+            layout, sample_rate=first.sample_rate, epoch=first.epoch,
+            binaural_filters=binaural_filters, binaural_block_samples=binaural_block_samples))
+        roles = renderer.speakers
+        if binaural:
+            # Route directly by the 7.1.4 labels into liboar's virtual
+            # speakers. The binaural renderer itself exposes only ears.
+            with library.renderer(bus, sample_rate=first.sample_rate) as room:
+                roles = room.speakers
+        speakers = tuple(enumerate(roles))
         standard = (speakers,) * first.channels
         arrays = _BedArrays(speakers, bed_arrays) if bed_arrays else None
-        auxiliary = None
+        auxiliary = auxiliary_end = None
+        pending = None
         for block in chain((first,), stream):
+            if renderer.delay_samples > block.frames:
+                raise ValueError("binaural convolution delay exceeds one decoded audio frame")
             if not anchors and any(u.screen_factor for u in block.object_updates):
                 raise CapabilityError("ac4_oamd_anchors")
             if not width and any(any(u.width) for u in block.object_updates):
@@ -324,8 +356,12 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
             if not divergence and any(u.divergence for u in block.object_updates):
                 raise CapabilityError("ac4_oamd_divergence")
             if block is first or block.sequence_counter == 0:
+                if pending is not None:
+                    yield _aligned_ears(pending, renderer.drain().planes)
+                    pending = None
+                    renderer.reset(block.epoch)
                 ramps.clear()
-                routes = _static_routes(library, layout, block, renderer.speakers)
+                routes = _static_routes(library, bus, block, roles)
             sends = standard
             beds = None
             if arrays and block.distribute_bed_channels:
@@ -339,10 +375,10 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
                 auxiliary_end = block.start_sample + block.frames
                 sends, distributed = arrays.sends(block.slots, speakers)
                 beds = {ch: array("f") for ch in arrays.gains}
-            planes = tuple(array("f") for _ in renderer.speakers)
+            planes = tuple(array("f") for _ in range(2 if binaural else len(roles)))
             dynamic = (u for u in block.object_updates if u.signal_index not in routes)
             if panner is None:
-                points = _zone_targets(library, layout, dynamic, playback_screen)
+                points = _zone_targets(library, bus, dynamic, playback_screen)
             else:
                 targets = _point_targets(panner, block, origin, dynamic)
                 origin += len(targets)
@@ -378,9 +414,16 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
             append(begin, block.frames)
             if arrays:
                 yield arrays.output(block, planes, beds)
+            elif binaural:
+                if pending is not None:
+                    yield _aligned_ears(pending, planes)
+                pending = RenderedBlock(block.start_sample, (0, block.frames), planes,
+                                        delay_samples=renderer.delay_samples)
             else:
                 yield RenderedBlock(block.start_sample, (0, block.frames), planes)
-        renderer.drain()
+        tail = renderer.drain()
+        if pending is not None:
+            yield _aligned_ears(pending, tail.planes)
         if auxiliary is not None:
             auxiliary.drain()
 
@@ -388,8 +431,10 @@ def render_objects(library, blocks: Iterable[Ac4Block], *, layout: str,
 def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
                     screen: Ac4Screen | None = None,
                     oamd_advance_samples: int | Mapping[int, int] = 0,
-                    bed_arrays: Mapping[str, Sequence[float]] | None = None) -> Iterator[RenderedBlock]:
-    """Render every bound object program and yield the selected loudspeaker blocks.
+                    bed_arrays: Mapping[str, Sequence[float]] | None = None,
+                    binaural_filters: str | None = None,
+                    binaural_block_samples: int | None = None) -> Iterator[RenderedBlock]:
+    """Render every bound object program and yield the selected output blocks.
 
     Pass consecutive intervals from one Ac4Playback epoch. Each presentation
     keeps its own ramps through switches. Output follows the selected program's
@@ -401,11 +446,13 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
     Set oamd_advance_samples to a common advance in output samples or a
     mapping from presentation ID to advance. Omitted IDs use zero. Each
     advance must fit in every audio frame of its program. Any positive
-    advance reads one common interval ahead. Its selection is already
-    fixed when the preceding interval starts rendering.
+    advance reads one common interval ahead. With layout="binaural", each
+    program keeps its own filter history as in render_objects. This reads
+    one additional common interval ahead for delay compensation. Every
+    interval's selection is fixed as soon as it is read.
 
-    With read-ahead, playback.decode() reaches END before the first
-    output block of the final interval. Calling playback.select() then
+    With read-ahead, playback.decode() reaches END before rendering
+    the last one or two buffered intervals. Calling playback.select() then
     raises ooa.Error with status_name "invalid_state". After catching
     it, keep iterating to receive the remaining blocks of that interval
     with their original selection.
@@ -423,7 +470,7 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
         return
     if advances.keys() - first.programs.keys():
         raise ValueError("OAMD advance requires a registered AC-4 presentation ID")
-    lookahead = common_advance > 0 or any(advances.values())
+    lookahead = int(common_advance > 0 or any(advances.values())) + int(layout == "binaural")
     if bed_arrays:
         bed_arrays = {name: tuple(gains) for name, gains in bed_arrays.items()}
     with ExitStack() as stack:
@@ -432,7 +479,8 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
             queue = deque()
             renderer = render_objects(library, iter(queue.popleft, None), layout=layout, screen=screen,
                                       oamd_advance_samples=advances.get(identifier, common_advance),
-                                      bed_arrays=bed_arrays)
+                                      bed_arrays=bed_arrays, binaural_filters=binaural_filters,
+                                      binaural_block_samples=binaural_block_samples)
             buses[identifier] = queue, stack.enter_context(closing(renderer))
 
         def render_interval(interval: Ac4Interval) -> Iterator[RenderedBlock]:
@@ -444,7 +492,7 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
             for _ in interval.selected:
                 yield next(selected)
 
-        pending = None
+        pending = deque()
         for interval in chain((first,), stream):
             if interval.programs.keys() != buses.keys():
                 raise ValueError("expected the same registered AC-4 presentations throughout playback")
@@ -452,14 +500,13 @@ def render_playback(library, intervals: Iterable[Ac4Interval], *, layout: str,
                 queue.extend(interval.programs[identifier])
             # Each interval contains at least one complete block per
             # program, even when their frame-rate fractions differ.
-            if lookahead:
-                interval, pending = pending, interval
-            if interval is not None:
-                yield from render_interval(interval)
+            pending.append(interval)
+            if len(pending) > lookahead:
+                yield from render_interval(pending.popleft())
 
         for queue, _ in buses.values():
             queue.append(None)
-        if pending is not None:
-            yield from render_interval(pending)
+        for interval in pending:
+            yield from render_interval(interval)
         for _, renderer in buses.values():
             next(renderer, None)
