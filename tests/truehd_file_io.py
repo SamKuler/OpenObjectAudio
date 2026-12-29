@@ -13,7 +13,7 @@ import zlib
 
 from cli_tests import box, ebml, full, matroska_tracks, mkv_audio, mkv_block, words
 from file_io import interval
-from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, wav_planes
+from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, run_native, wav_planes
 from truehd_c_api import history96
 from truehd_containers import (access_units, audible, clock, cut, edit_list, fourth_96k_cases,
                                interleave_ac3, matroska, mp4, segmented_track)
@@ -56,7 +56,7 @@ class TruehdFileTests(unittest.TestCase):
 
     def reference(self, layout="5.1"):
         out = self.work / f"{layout}.wav"
-        subprocess.run([cli, "render", self.raw, "--target", layout, "-o", out],
+        run_native([cli, "render", self.raw, "--target", layout, "-o", out],
                        check=True, stdout=subprocess.DEVNULL)
         rows = map(json.loads, out.with_suffix(".wav.jsonl").read_text(encoding="utf-8").splitlines())
         segment, = (r for r in rows if r["type"] == "segment")
@@ -711,7 +711,7 @@ class TruehdFileTests(unittest.TestCase):
                     # Concatenating adjacent file exports across the first
                     # backwards edit must reproduce a single uninterrupted WAVE.
                     output = self.work / f"{clock}-{layout}.wav"
-                    subprocess.run([cli, "render", path, "--target", layout, "--evolution-clock", clock,
+                    run_native([cli, "render", path, "--target", layout, "--evolution-clock", clock,
                                     "-o", output], check=True, capture_output=True)
                     self.assertEqual(wav_planes(output), expected)
                     parts = []
@@ -906,7 +906,7 @@ class TruehdFileTests(unittest.TestCase):
                     self.consume(audio, expected, 119 - first, size=11)
                 if not reused:
                     out = self.work / f"selected-{stream}.wav"
-                    subprocess.run([cli, "render", path, "--stream", str(stream), "--target", "5.1", "-o", out],
+                    run_native([cli, "render", path, "--stream", str(stream), "--target", "5.1", "-o", out],
                                    check=True, stdout=subprocess.DEVNULL)
                     self.assertEqual(wav_planes(out), expected)
 
@@ -930,7 +930,7 @@ class TruehdFileTests(unittest.TestCase):
                 path = self.source(f"{name}.mp4", data)
                 if name in ("prefixed", "split"):
                     linear = self.work / f"{name}-cli.wav"
-                    subprocess.run([cli, "render", path, "--target", "7.1.4", "-o", linear],
+                    run_native([cli, "render", path, "--target", "7.1.4", "-o", linear],
                                    check=True, stdout=subprocess.DEVNULL)
                     self.assertEqual(wav_planes(linear), expected)
                 dst = self.work / f"{name}.wav"

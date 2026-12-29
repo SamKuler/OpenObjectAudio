@@ -82,6 +82,13 @@ def preload_sanitizer(library):
     os.execve(sys.executable, [sys.executable, *sys.argv], env)
 
 
+def run_native(command, **kwargs):
+    # On macOS, let CPython use posix_spawn instead of forking an ASan-loaded
+    # interpreter. Python-created files are already non-inheritable.
+    spawn = sys.platform == "darwin" and "OOA_PY_ASAN_LOADED" in os.environ
+    return subprocess.run(command, close_fds=not spawn, **kwargs)
+
+
 def require_uhd_boundary(library):
     # The first Python wrapper for ABI 1.99 exposed only the raw search.
     if (not library.capabilities().get("dts_uhd_sync") or
@@ -143,7 +150,7 @@ class WrapperTests(unittest.TestCase):
         if cli is None:
             self.skipTest("the SDK has no ooa CLI")
         out = self.work / f"cli-{len(list(self.work.iterdir()))}.wav"
-        subprocess.run([cli, "decode", path, *map(str, args), "--base", "-o", out], check=True, capture_output=True)
+        run_native([cli, "decode", path, *map(str, args), "--base", "-o", out], check=True, capture_output=True)
         if stream_cli:
             return [wav_planes(out)], []
         rows = [json.loads(line) for line in Path(str(out) + ".jsonl").read_text().splitlines()]
@@ -154,7 +161,7 @@ class WrapperTests(unittest.TestCase):
         if fixture is None:
             self.skipTest("generated inputs need --fixture")
         path = self.work / f"{mode}.ec3"
-        subprocess.run([fixture, mode, path], check=True)
+        run_native([fixture, mode, path], check=True)
         return path
 
     def assert_matches_cli(self, path, *, programme=0):
@@ -279,7 +286,7 @@ class WrapperTests(unittest.TestCase):
                 expected["ooa-polar-v1"] = 6
             self.assertEqual(report[f"{prefix}_render_profiles"], expected)
         if cli is not None:
-            reported = json.loads(subprocess.check_output([cli, "capabilities"]).splitlines()[0])
+            reported = json.loads(run_native([cli, "capabilities"], check=True, stdout=subprocess.PIPE).stdout.splitlines()[0])
             # The file reader belongs to the CLI. The shared library only
             # receives the fitted ACN coefficients.
             if reported.pop("cli_truehd_sofa", False):
@@ -2984,7 +2991,7 @@ class DtsReaderTests(unittest.TestCase):
         cls.native_express = cls.library.can_decode_dts_native_express()
         cls.native_xll = cls.library.abi >= (1, 25) and cls.library.can_decode_dts_native_xll()
         with tempfile.TemporaryDirectory() as directory:
-            subprocess.run([dts_fixture, directory], check=True)
+            run_native([dts_fixture, directory], check=True)
             if cls.native_vq:
                 cls.adpcm = (Path(directory) / "adpcm.dts").read_bytes()
             if cls.library.can_decode_dts_native_x96():
@@ -8012,7 +8019,7 @@ class SceneTests(unittest.TestCase):
             self.skipTest("requires the file CLI inspect command")
         with self.library.decoder(intent="inspect") as decoder:
             frames = [e for e in decoder.decode(ooa.read_chunks(self.room)) if isinstance(e, ooa.scene.SceneFrame)]
-        rows = [json.loads(line) for line in subprocess.check_output([cli, "inspect", self.room]).splitlines()]
+        rows = [json.loads(line) for line in run_native([cli, "inspect", self.room], check=True, stdout=subprocess.PIPE).stdout.splitlines()]
         rows = [r for r in rows if r["type"] == "frame"]
         self.assertEqual(len(frames), len(rows))
         for frame, row in zip(frames, rows):
@@ -8088,7 +8095,7 @@ class SceneTests(unittest.TestCase):
                 renderer.close()
                 out = self.work / f"room-{layout}-{native_profile}.wav"
                 args = ["--native-profile", native_profile] if native_profile else []
-                subprocess.run([cli, "render", self.room, "--target", layout, *args, "-o", out], check=True,
+                run_native([cli, "render", self.room, "--target", layout, *args, "-o", out], check=True,
                                capture_output=True)
                 if not stream_cli:
                     rows = [json.loads(line) for line in Path(str(out) + ".jsonl").read_text().splitlines()]
@@ -8110,7 +8117,7 @@ class SceneTests(unittest.TestCase):
         for downmix, fscod, rate in ((3, 1, 44100), (4, 2, 32000)):
             with self.subTest(downmix=downmix, rate=rate):
                 source = self.work / f"phase-{rate}.ec3"
-                subprocess.run([fixture, "phase-scene", source, self.room, str(downmix), str(fscod)], check=True)
+                run_native([fixture, "phase-scene", source, self.room, str(downmix), str(fscod)], check=True)
                 with self.library.decoder(intent="scene", native=True) as decoder:
                     events = decoder.decode(ooa.read_chunks(source, 179))
                     config = next(events)

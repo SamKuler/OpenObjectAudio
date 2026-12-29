@@ -3,12 +3,12 @@
 import argparse
 from pathlib import Path
 from struct import iter_unpack, pack
-import subprocess
 import sys
 import tempfile
 import unittest
 
 from cli_tests import matroska_tracks, wav_payload
+from python_wrapper_tests import preload_sanitizer, run_native
 from dts_express_container import mkv_entry, movie
 from dts_exss_chain import substream
 from dts_hd_mp4_cli import hd
@@ -76,14 +76,14 @@ class HostMix(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.root = Path(tmp.name)
-        subprocess.run([args.fixture, cls.root], check=True)
+        run_native([args.fixture, cls.root], check=True)
         cls.low = hd(cls.root / 'core-varying.dts').samples
         data = (cls.root / 'xll-96.dts').read_bytes()
         n = len(data) // 3
         cls.high = tuple(data[i:i + n] for i in range(0, len(data), n))
 
     def invoke(self, *options, reject=False):
-        result = subprocess.run([args.cli, *options], text=True, capture_output=True)
+        result = run_native([args.cli, *options], text=True, capture_output=True)
         self.assertEqual(result.returncode, int(reject), (options, result.stderr))
         return result.stderr if reject else rows(result.stdout)
 
@@ -96,7 +96,7 @@ class HostMix(unittest.TestCase):
             command += ['--preroll', str(skip)]
         if drc is not None:
             command += ['--mix-drc', str(drc)]
-        result = subprocess.run(command, text=True, capture_output=True)
+        result = run_native(command, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         data = pcm.read_bytes()
         self.assertTrue(any(data))
@@ -479,7 +479,6 @@ if __name__ == '__main__':
     parser.add_argument('--python-dir', type=Path)
     args, tests = parser.parse_known_args()
     if args.library:
-        from python_wrapper_tests import preload_sanitizer
         preload_sanitizer(str(args.library))
         sys.path.insert(0, str(args.python_dir))
         import ooa

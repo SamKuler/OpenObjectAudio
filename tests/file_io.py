@@ -17,7 +17,7 @@ from unittest.mock import patch
 from coded_mp4_fixture import movie
 from cli_tests import (ROOM_44100, eac3_crc, ec3_specific_box, ebml, matroska, matroska_tracks, mkv_audio, mkv_block,
                        mkv_headers, mp4_tracks, put_bits)
-from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, wav_planes
+from python_wrapper_tests import concatenate, polar_outputs, preload_sanitizer, run_native, wav_planes
 from truehd_containers import access_units
 from truehd_render import timeline
 from truehd_render_clock import stream as truehd_stream
@@ -48,7 +48,7 @@ class FileTests(unittest.TestCase):
         if not (caps["joc"] and caps["oamd_render"]):
             raise unittest.SkipTest("requires native JOC rendering")
         cls.binaural = caps["oamd_binaural"]
-        rows = subprocess.check_output([cli, "inspect", ROOM]).splitlines()
+        rows = run_native([cli, "inspect", ROOM], check=True, stdout=subprocess.PIPE).stdout.splitlines()
         frame, = (r for r in map(json.loads, rows) if r["type"] == "frame")
         cls.joc_bit = frame["inspect_joc_source"]["source_bit_offset"]
         sequence = cls.joc_bit + 20
@@ -69,7 +69,7 @@ class FileTests(unittest.TestCase):
     def reference(self, layout, programme=0, *, native_profile=None):
         path = self.work / f"reference-{layout}.wav"
         profile = ["--native-profile", native_profile] if native_profile else []
-        subprocess.run([cli, "render", self.raw, "--target", layout, "--programme", str(programme), *profile, "-o", path],
+        run_native([cli, "render", self.raw, "--target", layout, "--programme", str(programme), *profile, "-o", path],
                        check=True, stdout=subprocess.DEVNULL)
         rows = map(json.loads, path.with_suffix(".wav.jsonl").read_text().splitlines())
         segments = [r for r in rows if r["type"] == "segment"]
@@ -286,14 +286,14 @@ class FileTests(unittest.TestCase):
         path.write_bytes(mp4_tracks([(self.units, 192, 2880, 90000)]))
         track, = lib.probe(path).streams
         self.assertEqual((track.codec, track.channels, track.sample_rate), ("eac3", 5, 48000))
-        row = json.loads(subprocess.check_output([cli, "tracks", path]))
+        row = json.loads(run_native([cli, "tracks", path], check=True, stdout=subprocess.PIPE).stdout)
         self.assertEqual((row["codec"], row["channels"], row["sample_rate"]), ("eac3", 5, 48000))
         self.assertEqual([p.programme for p in lib.probe(path, stream=0).programmes], [0])
         # The edit ends at AU 2. Flushing the JOC filters there would change
         # the final 512 samples compared with rendering the complete stream.
         _, ref = self.reference("5.1")
         out = self.work / "edit.wav"
-        subprocess.run([cli, "render", path, "--target", "5.1", "-o", out], check=True, stdout=subprocess.DEVNULL)
+        run_native([cli, "render", path, "--target", "5.1", "-o", out], check=True, stdout=subprocess.DEVNULL)
         self.assertEqual(wav_planes(out), interval(ref, LEAD + 192, LEAD + 3072))
 
         for stream in (None, 0):
@@ -345,7 +345,7 @@ class FileTests(unittest.TestCase):
         src = self.work / "late.mp4"
         src.write_bytes(data)
         out = self.work / "late.wav"
-        subprocess.run([cli, "render", src, "--target", "5.1", "-o", out], check=True, stdout=subprocess.DEVNULL)
+        run_native([cli, "render", src, "--target", "5.1", "-o", out], check=True, stdout=subprocess.DEVNULL)
         _, ref = self.reference("5.1")
         self.assertEqual(wav_planes(out), interval(ref, LEAD, -TAIL))
         rows = [json.loads(r) for r in (self.work / "late.wav.jsonl").read_text().splitlines()]
@@ -452,7 +452,7 @@ class FileTests(unittest.TestCase):
         streams = lib.probe(path).streams
         self.assertEqual([(s.index, s.codec, s.channels, s.language, s.title, s.is_default) for s in streams],
                          expected)
-        rows = map(json.loads, subprocess.check_output([cli, "tracks", path]).splitlines())
+        rows = map(json.loads, run_native([cli, "tracks", path], check=True, stdout=subprocess.PIPE).stdout.splitlines())
         self.assertEqual([(r["stream"], r["codec"], r["channels"], r["language"], r["title"], r["default"])
                           for r in rows if r["media_type"] == "audio"], expected)
         for stream, status in ((None, "invalid_argument"), (0, "invalid_argument"),
@@ -466,7 +466,7 @@ class FileTests(unittest.TestCase):
         # The first TrueHD Block loses 96 of 240 samples. The JOC Block loses
         # 96 at the head where CodecDelay overlaps its 48-sample trim.
         wave = raw.with_suffix(".wav")
-        subprocess.run([cli, "render", raw, "--target", "5.1", "-o", wave], check=True, stdout=subprocess.DEVNULL)
+        run_native([cli, "render", raw, "--target", "5.1", "-o", wave], check=True, stdout=subprocess.DEVNULL)
         thd = [p[:144] + p[240:] for p in wav_planes(wave)]
         _, ref = self.reference("5.1")
         joc = interval(ref, LEAD + 96, -TAIL)
@@ -504,7 +504,7 @@ class FileTests(unittest.TestCase):
         layouts = ["5.1", "binaural"] if caps["truehd_binaural"] else ["5.1"]
         for layout in layouts:
             wave = self.work / f"clock-{layout}.wav"
-            subprocess.run([cli, "render", raw, "--target", layout, "-o", wave], check=True, stdout=subprocess.DEVNULL)
+            run_native([cli, "render", raw, "--target", layout, "-o", wave], check=True, stdout=subprocess.DEVNULL)
             # CodecDelay and the first Block's tail each remove 48 frames.
             # The second Block loses one whole 680-frame lace plus 40 frames.
             expected = [p[48:boundary - 48] + p[boundary + 720:] for p in wav_planes(wave)]
