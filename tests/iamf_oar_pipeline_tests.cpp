@@ -523,7 +523,7 @@ void test_rates_render() {
 
 // Two stereo/5.1 elements. A presentation can carry one or both, with
 // different headphone policies even for the same element ID.
-Bytes headphone_layers(unsigned block = frame, unsigned units = 3, bool trimmed = false) {
+Bytes headphone_layers(unsigned block = frame, unsigned units = 3, bool trimmed = false, unsigned padding = 23) {
     auto bytes = ia_sequence_header();
     append(bytes, lpcm_codec_config(1, block));
     for (unsigned i : {0u, 1u}) {
@@ -535,13 +535,14 @@ Bytes headphone_layers(unsigned block = frame, unsigned units = 3, bool trimmed 
     MixElement direct{10, 30, -6 * 256}, locked{11, 31}, world{10, 32};
     locked.headphones_rendering_mode = 2;
     world.headphones_rendering_mode = 1;
+    world.binaural_filter_profile = 1; // Direct, with a shorter tail than the locked bed.
     append(bytes, mix_presentation_obu(100, 48000, {direct}, 40, {}, {0, 1}));
     append(bytes, mix_presentation_obu(200, 48000, {locked, direct}, 41, {}, {0, 1}));
     append(bytes, mix_presentation_obu(300, 48000, {locked}, 42, {}, {0, 1}));
     append(bytes, mix_presentation_obu(400, 48000, {world}, 43, {}, {0, 1}));
     for (unsigned u = 0; u < units; ++u) {
         const auto start = trimmed && u == 0 ? block : trimmed && u == 1 ? 17u : 0u;
-        const auto end = trimmed && u + 1 == units ? 23u : 0u;
+        const auto end = trimmed && u + 1 == units ? padding : 0u;
         append(bytes, obu(temporal_delimiter, {}));
         for (unsigned i : {0u, 1u}) append(bytes, demixing_block(50 + i, 0));
         for (unsigned i : {0u, 1u}) {
@@ -756,6 +757,72 @@ auto sequential(const Bytes& bytes) {
     };
 }
 
+// Every output must be the same length and start at the same valid sample,
+// regardless of which substreams completed first or which output is selected.
+void test_stream_outputs() {
+    using enum OarTarget;
+    using Status = IamfPlaybackStatus;
+    // The shorter filter response fits entirely inside the last padded block.
+    constexpr unsigned units = 14, skip = frame + 17, padding = 301, valid = units * frame - skip - padding;
+    const auto bytes = headphone_layers(frame, units, true, padding);
+    const std::array<IamfPlaybackSelection, 5> choices{{
+        {binaural}, {surround_5_1, 300}, {binaural, 400}, {binaural, 200}, {surround_5_1}}};
+    const std::array expected{
+        continuous(bytes, binaural, 0, 100), continuous(bytes, surround_5_1, 1, 300), continuous(bytes, binaural, 0, 400),
+        continuous(bytes, binaural, 0, 200), continuous(bytes, surround_5_1, 1, 100)};
+    constexpr std::array tails{0u, 0u, 255u, 8191u, 0u};
+    std::size_t at = 0, calls = 0;
+    auto next = [&](std::span<std::uint8_t> chunk) {
+        constexpr std::array<std::size_t, 4> sizes{1, 89, 2, 4051};
+        const auto count = std::min({chunk.size(), bytes.size() - at, sizes[calls++ % sizes.size()]});
+        std::copy_n(bytes.begin() + at, count, chunk.begin());
+        at += count;
+        return count;
+    };
+    IamfPlaybackResult result;
+    auto player = IamfPlaybackCursor::open_stream(next, choices, result);
+    CHECK(player && player->outputs().size() == choices.size() && at < bytes.size());
+    const auto info = player->outputs();
+    for (std::size_t i = 0; i < info.size(); ++i) {
+        CHECK(info[i].target == choices[i].target);
+        CHECK(info[i].mix_presentation_id == choices[i].mix_presentation_id.value_or(100));
+        CHECK(info[i].channels.size() == expected[i].size() && info[i].tail_samples == tails[i]);
+    }
+    std::vector<PlaybackPlanes> out;
+    CHECK(player->drain_all(out).status == Status::invalid_state);
+    CHECK(player->read_all(0, out).status == Status::invalid_argument && player->position() == 0);
+    for (unsigned n = 0, block = 0; n < valid; ++block) {
+        const auto selection = block % choices.size();
+        const auto before = calls;
+        CHECK(player->select({info[selection].target, info[selection].mix_presentation_id}).status == Status::ok);
+        CHECK(calls == before && player->position() == n);
+        constexpr unsigned limit = 137;
+        const auto length = std::min({limit, frame - (skip + n) % frame, valid - n});
+        CHECK(player->read_all(limit, out).status == Status::ok && out.size() == expected.size());
+        CHECK(player->info().target == info[selection].target &&
+              player->info().mix_presentation_id == info[selection].mix_presentation_id);
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            CHECK(out[i].size() == expected[i].size());
+            for (std::size_t c = 0; c < out[i].size(); ++c) {
+                CHECK(out[i][c].size() == length);
+                CHECK(std::equal(out[i][c].begin(), out[i][c].end(), expected[i][c].begin() + skip + n));
+            }
+        }
+        n += length;
+        CHECK(player->position() == n);
+    }
+    CHECK(player->read_all(1, out).status == Status::end_of_stream && out.empty() && at == bytes.size());
+    CHECK(player->drain_all(out).status == Status::ok && out.size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        CHECK(out[i].size() == (tails[i] ? 2 : 0));
+        for (std::size_t c = 0; c < out[i].size(); ++c) {
+            CHECK(out[i][c].size() == tails[i]);
+            CHECK(std::equal(out[i][c].begin(), out[i][c].end(), expected[i][c].begin() + skip + valid));
+        }
+    }
+    CHECK(player->drain_all(out).status == Status::end_of_stream && out.empty() && player->position() == valid);
+}
+
 // The bed is ready before the two objects. Both presentations render to
 // headphones, with different gain stages on a shared 32 kHz parameter clock.
 void test_stream_mix_clocks() {
@@ -764,13 +831,24 @@ void test_stream_mix_clocks() {
     const auto bytes = shared_parameter_stream(1);
     const auto full = continuous(bytes, binaural, 0, 100);
     const auto bed = continuous(bytes, binaural, 0, 200);
+    const auto speakers = continuous(bytes, surround_5_1, 1, 200);
     CHECK(full != bed && bed.at(0).size() == 4 * frame + 8191);
     IamfPlaybackResult result;
-    auto player = IamfPlaybackCursor::open_stream(sequential(bytes), {binaural}, {binaural, 200}, result);
+    const std::array<IamfPlaybackSelection, 3> choices{{{binaural}, {binaural, 200}, {surround_5_1, 200}}};
+    auto player = IamfPlaybackCursor::open_stream(sequential(bytes), choices, result);
     CHECK(player && player->info().mix_presentation_id == 100);
     read_matching(*player, full, 113);
     CHECK(player->select({binaural, 200}).status == Status::ok && player->info().elements.size() == 1);
-    read_matching(*player, bed, frame);
+    read_matching(*player, bed, 73);
+    CHECK(player->select({surround_5_1}).status == Status::ok);
+    read_matching(*player, speakers, frame - 73 - 13);
+    std::vector<PlaybackPlanes> outputs;
+    CHECK(player->read_all(13, outputs).status == Status::ok && outputs.size() == 3 && player->position() == frame + 113);
+    const std::array references{&full, &bed, &speakers};
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const auto& channel = outputs[i].at(0);
+        CHECK(channel.size() == 13 && std::equal(channel.begin(), channel.end(), (*references[i])[0].begin() + frame + 100));
+    }
     CHECK(player->select({binaural}).status == Status::ok && player->info().mix_presentation_id == 200);
     CHECK(player->select({binaural, 100}).status == Status::ok && player->info().elements.size() == 3);
     read_matching(*player, full, 2 * frame - 113);
@@ -782,6 +860,7 @@ void test_stream_mix_clocks() {
         CHECK(tail.at(c).size() == 8191);
         CHECK(std::equal(tail[c].begin(), tail[c].end(), bed[c].begin() + 4 * frame));
     }
+    CHECK(player->drain_all(outputs).status == Status::end_of_stream && outputs.empty());
 }
 
 void test_stream_mix_errors() {
@@ -808,17 +887,31 @@ void test_stream_mix_errors() {
     const auto last = bytes.size();
     append(bytes, lpcm_frame(0, pcm, 13));
     append(bytes, lpcm_frame(1, pcm, 15));
+    // Reject an empty list or a known duplicate before taking any bytes
+    // from the one-pass input. The third entry inherits mix 100.
+    const std::array<IamfPlaybackSelection, 3> repeated{{{stereo, 100}, {stereo, 200}, {stereo}}};
+    auto unavailable = [](std::span<std::uint8_t>) { return std::nullopt; };
+    CHECK(!IamfPlaybackCursor::open_stream(unavailable, {}, result) && result.status == Status::invalid_argument);
+    CHECK(!IamfPlaybackCursor::open_stream(unavailable, repeated, result) && result.status == Status::invalid_argument);
     CHECK(!IamfPlaybackCursor::open_stream(sequential(bytes), {stereo}, {stereo, 100}, result));
     CHECK(result.status == Status::invalid_argument);
     CHECK(!IamfPlaybackCursor::open_stream(sequential(bytes), {stereo}, {stereo, 999}, result));
     CHECK(result.status == Status::not_found);
-    // Both mixes decode independently. The last unit has incompatible end
-    // trims, so neither selection may deliver samples from it.
-    auto player = IamfPlaybackCursor::open_stream(sequential(bytes), {stereo}, {stereo, 200}, result);
+    const std::array<IamfPlaybackSelection, 3> duplicates{{{stereo}, {surround_5_1}, {surround_5_1, 100}}};
+    CHECK(!IamfPlaybackCursor::open_stream(sequential(bytes), duplicates, result));
+    CHECK(result.status == Status::invalid_argument);
+    // The conflicting end trim is irrelevant when only the first mix runs.
+    const std::array<IamfPlaybackSelection, 3> choices{{{stereo}, {surround_5_1}, {stereo, 200}}};
+    auto single = IamfPlaybackCursor::open_stream(sequential(bytes), std::span(choices).first(1), result);
+    std::vector<PlaybackPlanes> out;
+    CHECK(single && single->read_all(frame, out).status == Status::ok && out.size() == 1);
+    CHECK(single->read_all(frame, out).status == Status::ok && out[0].at(0).size() == frame - 13);
+    CHECK(single->read_all(1, out).status == Status::end_of_stream);
+    // With both mixes selected, none may deliver samples from the last unit.
+    auto player = IamfPlaybackCursor::open_stream(sequential(bytes), choices, result);
     CHECK(player && player->select({stereo, 200}).status == Status::ok);
-    PlaybackPlanes out;
-    CHECK(player->read(frame, out).status == Status::ok && out.at(0).size() == frame - 7);
-    const auto error = player->read(frame, out);
+    CHECK(player->read_all(frame, out).status == Status::ok && out.at(0).at(0).size() == frame - 7);
+    const auto error = player->read_all(frame, out);
     CHECK(error.status == Status::unsupported && error.byte_offset == last && out.empty());
     CHECK(player->position() == frame - 7 && player->select({stereo, 100}).status == Status::invalid_state);
     bytes.resize(first);
@@ -1805,6 +1898,7 @@ int main() {
         test_playback_layer_changes();
         test_stream_headphone_switch(200);
         test_stream_headphone_switch(100);
+        test_stream_outputs();
         test_stream_mix_clocks();
         test_stream_mix_errors();
         test_stream_input_errors();

@@ -346,9 +346,12 @@ $$
 | --- | --- |
 | `info()` | 返回呈现 ID、目标、各元素实际解码层、输出声道顺序、采样率、延迟及尾长。切换或跳转成功后重新获取。 |
 | `read(limit, output)` | 按声道输出平面 PCM，每次交付一个时间单元中的有效片段，每声道最多 `limit` 个样本。整帧裁剪仍参与解码和渲染。`position()` 从首个有效样本的 0 开始，指向下一待交付样本。 |
-| `select({target, id})` | 在当前位置切换呈现、目标及各元素的解码层。单向流限于打开时预选的两组配置。省略 ID 时沿用当前呈现，首次打开时选首个呈现。耳机按元素执行[耳机模式](#可伸缩声道元素)，使用各自的滤波配置和默认头姿。 |
+| `select({target, id})` | 在当前位置切换呈现、目标及各元素的解码层。单向流限于打开时预选的配置。省略 ID 时沿用当前呈现，首次打开时选首个呈现。耳机按元素执行[耳机模式](#可伸缩声道元素)，使用各自的滤波配置和默认头姿。 |
 | `seek(sample, selection)` | 可回读输入按目标呈现去除首尾裁剪后的样本序号定位。可省略选择参数以保持现有呈现和目标。恰好位于相邻两帧的边界时，目标样本属于后一帧。允许定位到有效区间的末端，超过末端返回 `not_found`。 |
-| `drain(output)` | `read` 返回 `end_of_stream` 后，一次交付从末个有效样本之后开始的完整余响，包括末帧裁剪区内的响应。余响单独计量，整段全裁、零尾长或已排空时返回 `end_of_stream`。 |
+| `drain(output)` | 读取返回 `end_of_stream` 后，一次交付从末个有效样本之后开始的完整余响，包括末帧裁剪区内的响应。余响单独计量，整段全裁、零尾长或已排空时返回 `end_of_stream`。 |
+| `outputs()` | 依照打开时的顺序列出每组输出的 `IamfPlaybackInfo`。可回读输入只列出当前配置。 |
+| `read_all(limit, outputs)` | 交付所有配置在同一有效区间的 PCM，按 `[配置][声道][样本]` 排列。与 `read` 共用读头，每次只推进一次。 |
+| `drain_all(outputs)` | 到达末端后，按原顺序交付各组余响。各组按自己的尾长输出，零尾长组保留空项。所有组均无余响时返回 `end_of_stream`。 |
 
 新旧呈现须保持采样率一致。切换后交付从序列头一直按新配置播放至此的结果，旧目标的余响和淡化由宿主另行安排。MP4 的 `roll_distance` 只覆盖编解码器预卷。游标还要保留去混权重、重建增益、参数时钟及双耳卷积历史。
 
@@ -369,28 +372,32 @@ $$
 
 #### 单向字节流换层
 
-`open_stream(read_next, selection, alternate, result)` 预选两个 `(目标, 呈现 ID)` 组合，初始输出由 `selection` 指定。`alternate` 省略 ID 或只传 `OarTarget` 时沿用初始呈现。两组可以共用目标或呈现，组合完全相同时返回 `invalid_argument`。以下示例在两个立体声呈现间切换。
+`open_stream(read_next, selections, result)` 接受一组或多组互异的 `(目标, 呈现 ID)`。首项决定初始选择，省略 ID 时取码流首个呈现。后续项省略 ID 时沿用初始呈现。空列表和重复组合返回 `invalid_argument`。原有的双组重载 `open_stream(read_next, selection, alternate, result)` 也可使用，`alternate` 可只传目标。
+
+以下示例同时读取呈现 42 的立体声与双耳输出，以及呈现 43 的立体声输出。随后将单路读取切至呈现 43。
 
 ```cpp
 using ooa::OarTarget;
+using Cursor = ooa::IamfPlaybackCursor;
+const std::array<ooa::IamfPlaybackSelection, 3> choices{{
+    {OarTarget::stereo, 42}, {OarTarget::binaural}, {OarTarget::stereo, 43}}};
 ooa::IamfPlaybackResult result;
-auto cursor = ooa::IamfPlaybackCursor::open_stream(
-    read_next, {OarTarget::stereo, 42}, {OarTarget::stereo, 43}, result);
+auto cursor = Cursor::open_stream(read_next, choices, result);
 if (cursor) {
-    std::vector<std::vector<float>> pcm;
-    result = cursor->read(128, pcm);
+    std::vector<Cursor::Planes> outputs;
+    result = cursor->read_all(128, outputs);
     if (result.status == ooa::IamfPlaybackStatus::ok)
-        result = cursor->select({OarTarget::stereo, 43});
+        result = cursor->select(choices[2]);
 }
 ```
 
-`read_next(buffer)` 在工作线程顺序填入字节，返回实际写入的长度，允许短读和跨 OBU 分块。返回 0 表示序列结束，返回 `std::nullopt` 或超过缓冲区的长度会得到 `read_error`。只有 `open_stream` 和 `read` 调用读取函数。
+`read_next(buffer)` 在工作线程顺序填入字节，返回实际写入的长度，允许短读和跨 OBU 分块。返回 0 表示序列结束，返回 `std::nullopt` 或超过缓冲区的长度会得到 `read_error`。只有 `open_stream`、`read` 和 `read_all` 调用读取函数。
 
-两路读取器共用一个 64 KiB 输入缓冲区。不同呈现可以选中不同的子流，游标等两路都收齐当前[时间单元](https://aomediacodec.github.io/iamf/v2.0.0.html#profiles)的所需音频后才交付 PCM。两路须有相同的采样率、帧长和逐单元首尾裁剪区间。遇到时钟或裁剪冲突时，游标在该单元返回 `unsupported`。任一路读取、解码或渲染失败都会终止这对配置的播放。
+各组共用一个 64 KiB 输入缓冲区。游标等所有组收齐当前[时间单元](https://aomediacodec.github.io/iamf/v2.0.0.html#profiles)所需的子流再交付 PCM。各组须有相同的采样率、帧长和逐单元首尾裁剪区间。发生冲突时，该单元返回 `unsupported`，读头停在上一单元的末端。任一路读取、解码或渲染失败都会终止整个游标的播放。
 
-两路从首帧持续解码和渲染，包括全裁的预跳帧。各自保留参数时钟、滤波历史、当前解码帧及输出 PCM。即使部分子流重叠，也要为两套解码器和渲染器预留计算量和内存。`select` 在同一有效样本位置切到已准备的输出。帧边界切换由下一次 `read` 读取新帧。第三组配置及 `seek` 返回 `unsupported`，保留原选择。确认到达序列末端后，`select` 返回 `invalid_state`，`drain` 只交付最终所选配置的余响。
+每组从首帧开始持续解码和渲染，包括全裁的预跳帧。即使多个配置共享子流，宿主也要为每组预留独立的解码器、渲染器、参数时钟、滤波历史和帧缓冲。`select` 只改变 `read` 与 `drain` 的输出选择，保留当前样本位置和 `outputs()` 顺序。选择列表外的组合或调用 `seek` 返回 `unsupported`，保留原选择。确认到达序列末端后，`select` 返回 `invalid_state`。此时可通过 `drain` 取最终所选组的余响，或通过 `drain_all` 取全部余响。两者共用一次成功排空的机会。
 
-[管线测试](../../tests/iamf_oar_pipeline_tests.cpp)以每组配置从头连续解码和渲染的结果逐样本对照，覆盖四层声床、混合耳机模式、跨呈现的 32 kHz 增益时钟、整帧和部分预跳、末裁及 8191 个双耳余响样本。另验证两路采样率、帧长或裁剪冲突、缺少备用子流、输入中断与截断。[安装消费](../../tests/installed_iamf/consumer.cpp)在独立立体声与 5.1 声床的立体声层之间切换呈现，逐样本核对写入的两对信号。另一份 24 位 LPCM 码流只在增强层携带四路高度信号，从 7.1 切到 7.1.4 后按原始信号核对十二路 PCM。
+[管线测试](../../tests/iamf_oar_pipeline_tests.cpp)将四个呈现的五组输出与各自从头连续解码和渲染的结果逐样本对照。覆盖短读、帧内切换、混合耳机模式、整帧和部分预跳，以及末裁 301 个样本时的 0、255 和 8191 样本余响。另用 32 kHz 增益时钟核对交替单路和多路读取，检查采样率、帧长或裁剪冲突、缺少子流、输入中断与截断。该对照共用解码和渲染后端。[安装消费](../../tests/installed_iamf/consumer.cpp)每个时间单元改变三个独立立体声子流的到达顺序，按原始信号核对三组呈现的六路 PCM。另以 24 位 LPCM 码流核对从 7.1 切到 7.1.4 后的十二路输出。
 
 ### 双耳直达信号
 

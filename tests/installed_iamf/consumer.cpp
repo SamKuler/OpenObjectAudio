@@ -8,6 +8,7 @@
 #include <ooa/oar_renderer.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <utility>
 #include <iostream>
@@ -150,6 +151,60 @@ void stream_presentations() {
     check(player->read(1, out).status == Status::end_of_stream && at == input.bytes.size(), "mix stream end");
 }
 
+// Three independent stereo pairs. Their order on the wire changes every
+// unit. The output order must follow the request, including after a switch.
+void simultaneous_presentations() {
+    using Cursor = ooa::IamfPlaybackCursor;
+    using Status = ooa::IamfPlaybackStatus;
+    using ooa::OarTarget::stereo;
+    auto bytes = ia_sequence_header();
+    append(bytes, lpcm_codec_config(1, frame));
+    for (unsigned i = 0; i < 3; ++i) append(bytes, channel_element(10 + i, 1, {i}, 1, 1));
+    for (unsigned i = 0; i < 3; ++i)
+        append(bytes, mix_presentation_obu(100 + i, 48000, {{10 + i, 20 + i}}, 30 + i));
+    for (unsigned u = 0; u < 3; ++u) {
+        append(bytes, obu(temporal_delimiter, {}));
+        for (unsigned k = 0; k < 3; ++k) {
+            const auto i = (u + k) % 3;
+            std::vector<std::int16_t> pcm(2 * frame);
+            for (unsigned n = 0; n < frame; ++n)
+                for (unsigned c : {0u, 1u}) pcm[2 * n + c] = tone(2 * i + c, u * frame + n);
+            append(bytes, lpcm_frame(i, pcm, u == 2 ? 23 : 0, u == 0 ? 17 : 0));
+        }
+    }
+    std::size_t at = 0;
+    auto next = [&](std::span<std::uint8_t> chunk) {
+        const auto count = std::min<std::size_t>({59, chunk.size(), bytes.size() - at});
+        std::copy_n(bytes.begin() + at, count, chunk.begin());
+        at += count;
+        return count;
+    };
+    const std::array<ooa::IamfPlaybackSelection, 3> choices{{{stereo, 102}, {stereo, 100}, {stereo, 101}}};
+    ooa::IamfPlaybackResult result;
+    auto player = Cursor::open_stream(next, choices, result);
+    check(player && player->outputs().size() == choices.size(), "open three presentations");
+    constexpr unsigned valid = 3 * frame - 17 - 23;
+    std::vector<Cursor::Planes> out;
+    for (unsigned sample = 0; sample < valid;) {
+        const auto count = std::min({127u, valid - sample, frame - (sample + 17) % frame});
+        if (sample == 127) check(player->select(choices[2]).status == Status::ok, "select third output");
+        check(player->read_all(127, out).status == Status::ok && out.size() == choices.size(), "read three outputs");
+        for (std::size_t i = 0; i < choices.size(); ++i) {
+            const auto id = *choices[i].mix_presentation_id;
+            check(player->outputs()[i].mix_presentation_id == id && out[i].size() == 2, "output presentation");
+            for (unsigned c : {0u, 1u}) {
+                check(out[i][c].size() == count, "presentation slice");
+                for (unsigned n = 0; n < count; ++n)
+                    check(out[i][c][n] == tone(2 * (id - 100) + c, 17 + sample + n) / 32768.0f, "source PCM");
+            }
+        }
+        sample += count;
+        check(player->position() == sample, "shared sample position");
+    }
+    check(player->read_all(1, out).status == Status::end_of_stream && at == bytes.size(), "stream end");
+    check(player->drain_all(out).status == Status::end_of_stream && out.empty(), "no speaker tails");
+}
+
 } // namespace
 
 int main() {
@@ -157,6 +212,7 @@ int main() {
         scalable_playback();
         stream_playback();
         stream_presentations();
+        simultaneous_presentations();
         ooa::IamfReader reader;
         const auto bytes = stream();
         check(reader.push(bytes) == ooa::IamfStatus::ok, "push");
