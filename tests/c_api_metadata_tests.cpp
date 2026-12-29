@@ -510,6 +510,42 @@ void render_diagnostics(const ooa_api_v1& a, const ooa_decoder_config& cfg) {
     if (!cap.supported) return;
 
     screen_recovery(a, cfg);
+
+    // Dynamic object: the last bits select explicit divergence or reuse with
+    // no predecessor. Strict decoding rejects the unresolved update before a frame can be probed.
+    for (bool reuse : {false, true}) {
+        const Bytes native{0x01, 0x08, 0x54, 0x00, 0x04, 0x5b, 0x16, 0x01, 0x00, 0xa0,
+                           static_cast<uint8_t>(reuse ? 0x68 : 0x66)};
+        ooa_decoder* decoder{};
+        CHECK(a.decoder_create(&cfg, &decoder) == OOA_OK);
+        ooa_stream_config config{sizeof(config)};
+        const auto au = scene_unit(native, 1, 0, 1);
+        if (reuse) {
+            push_scene(a, decoder, au);
+            ooa_frame* frame{};
+            CHECK(a.decoder_receive(decoder, &frame) == OOA_CONFIG_CHANGED && !frame);
+            CHECK(a.decoder_pending_config(decoder, &config) == OOA_OK);
+            CHECK(a.decoder_accept_config(decoder, config.config_id, 0) == OOA_OK);
+            CHECK(a.decoder_receive(decoder, &frame) == OOA_BINDING_UNRESOLVED && !frame);
+            ooa_diagnostic d{sizeof(d)};
+            CHECK(a.decoder_diagnostic(decoder, &d) == OOA_OK && d.stage == OOA_STAGE_BINDING);
+            a.decoder_destroy(decoder);
+            continue;
+        }
+        auto* frame = first_scene(a, decoder, au, config);
+        a.decoder_destroy(decoder);
+        ooa_render_config target{sizeof(target)};
+        target.profile = OOA_OAMD_PROFILE;
+        target.layout = OOA_5_1;
+        target.sample_rate = config.sample_rate;
+        for (auto mode : {OOA_TRY_PROCESS, OOA_TRY_PREPARE}) {
+            ooa_frame_render_query q{sizeof(q), static_cast<uint32_t>(mode), &target, nullptr};
+            ooa_frame_render_info report{sizeof(report)};
+            CHECK(a.query_frame_render(frame, &q, &report) == OOA_OK);
+            CHECK(report.support == OOA_SUPPORT_YES && report.channel_count == 6);
+        }
+        a.frame_release(frame);
+    }
     render_coupled_bed(a, cfg);
 
     // Stereo in R/L order qualifies. Change geometry and identity separately.

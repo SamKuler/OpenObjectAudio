@@ -288,7 +288,7 @@ static ooa_renderer* create_renderer(uint32_t target, const ooa_frame* first, oo
               a.channel_count == info->channel_count && a.delay_samples == info->delay_samples);
         q.mode = OOA_TRY_PREPARE;
         CHECK(api.query_frame_render(first, &q, &a) == OOA_OK && a.support == OOA_SUPPORT_NO &&
-              a.status == OOA_UNSUPPORTED);
+              a.status == OOA_UNSUPPORTED && a.stage == OOA_STAGE_OAR_RENDER);
     }
 #endif
     return renderer;

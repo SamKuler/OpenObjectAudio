@@ -22,6 +22,10 @@
 
 `query_frame_render` 追加在 `oar_set_speaker_target` 后。[原生渲染](../tests/c_api_tests.c)对同一 ISF 帧试算五种 9.1.6 算法，核对实际输出与拒绝槽位。[场景测试](../tests/scene_c_api_tests.c)覆盖关闭后端、epoch、计划模式和短结构；[IAMF](../tests/iamf_c_api_tests.c)核对输出声道与滤波延迟；[ACE](../tests/dts_ace_host_tests.c)验证未绑定输入返回信息不足。
 
+[分配失败测试](../tests/c_api_allocation_tests.cpp)覆盖 AC-4 重置和 JOC 预读、帧交付及排空，核对失败所在的输入区间。头姿更新在双耳排空或失败后返回 `OOA_INVALID_STATE`；重置后进入新时段。
+
+文件 ABI 1.8 在 `ooa_io_config` 末尾追加[原生算法选择器](FILE_IO.md#选择原生渲染算法)。[文件宿主](../tests/io_host.c)覆盖旧前缀、显式选择和不完整的选择器。文件函数表和传输 ABI 1.10 保持原布局。
+
 ## 核心 ABI 1.134 与文件 ABI 1.7
 
 `ooa_truehd_config` 和 `ooa_io_config` 在末尾追加每耳 ACN 响应、值数和采样率。两张函数表与传输 ABI 1.10 保持原有布局。使用 `OOA_TRUEHD_EXTERNAL_FILTERS` 需要完整的新配置。旧前缀继续使用内置响应。

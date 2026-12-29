@@ -917,14 +917,18 @@ ooa_status OOA_CALL query_frame_render(const ooa_frame* frame, const ooa_frame_r
     case OOA_BINDING_UNRESOLVED:
     case OOA_INVALID_STATE: info.support = OOA_SUPPORT_UNKNOWN; break;
     case OOA_UNSUPPORTED:
-    case OOA_INVALID_ARGUMENT:
-        info.support = d.issue_known && d.native_issue == OOA_ISSUE_MISSING_PREDECESSOR
-                           ? OOA_SUPPORT_UNKNOWN : OOA_SUPPORT_NO;
-        break;
+    case OOA_INVALID_ARGUMENT: info.support = OOA_SUPPORT_NO; break;
     default: return s;
     }
     info.status = s;
+    // Configuration and profile checks may return before recording a diagnostic.
     info.stage = d.stage;
+    if (info.stage == OOA_STAGE_INPUT) {
+        // A shorter render configuration already returned OOA_ABI_MISMATCH.
+        if (q.oar) info.stage = OOA_STAGE_OAR_RENDER;
+        else if (q.render->profile == OOA_OAMD_PROFILE) info.stage = OOA_STAGE_OAMD_RENDER;
+        else if (q.render->profile == OOA_SCENE_PROFILE) info.stage = OOA_STAGE_SCENE_RENDER;
+    }
     info.detail = d.detail;
     info.element_known = d.element_known;
     info.element_index = d.element_index;

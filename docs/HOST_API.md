@@ -61,7 +61,9 @@ ooa_status status = api.query_frame_render(frame, &q, &info);
 | --- | --- |
 | `OOA_SUPPORT_YES` | 读取输出路数、延迟和有效的原生算法 ID |
 | `OOA_SUPPORT_NO` | 根据 `info.status`、`stage`、`detail` 和有效的元素、槽位、问题编号定位拒绝原因 |
-| `OOA_SUPPORT_UNKNOWN` | 处理未绑定声源、缺少前驱属性或状态不足，恢复后用新帧重新判断 |
+| `OOA_SUPPORT_UNKNOWN` | 未绑定声源或状态不足，恢复后用新帧重新判断 |
+
+严格解码在交付前检查必要属性。例如首个动态对象沿用缺失的前驱发散度时，`decoder_receive` 返回 `OOA_BINDING_UNRESOLVED`，宿主先恢复解码上下文。
 
 函数直接返回的错误包括查询参数、结构前缀、分配和后端故障。短输出先按 `written_size` 核对字段。查询可能与实际渲染同样耗时，适合打开文件或改变布局时执行。结论只覆盖给定帧的冷启动条件。连续播放还要处理跨帧历史、配置变化和排空；启动或切换时需要预滚动的算法见[播放约束](PROFILE.md#宿主操作与实际消费者)。
 
@@ -117,6 +119,7 @@ ooa_status status = api.query_frame_render(frame, &q, &info);
 | 1.131 | `OOA_CAP_AC4_AJOC_SUBSTREAMS` | 零标志查询。另查所选的 Full 或自适应 Core 模式 | [同组多条 A-JOC 子流](formats/ac4-ajoc.md#多条-a-joc-子流)共享时钟。全组最多 16 路全频下混和一个 LFE。静态 Core 限单条 |
 | 1.132 | `OOA_CAP_AC4_AJOC_MAIN` | `OOA_AC4_AJOC_MAIN` 加 `OOA_AC4_AJOC_BIND_SLOTS` | [主节目对象组](formats/ac4-ajoc.md#多组主节目)按呈现引用顺序输出，至少一条 A-JOC Full 子流，[同组可含直接编码子流](formats/ac4-ajoc.md#同组直接编码与-a-joc)。对齐直接对象与重构信号，组增益已应用于 PCM，对象增益在更新中交付 |
 | 1.133 | `OOA_CAP_AC4_MAIN_GROUPS` | `OOA_AC4_AJOC_MAIN` 加 `OOA_AC4_AJOC_BIND_SLOTS` 和 `OOA_AC4_GROUPED_CHANNELS` | [直接对象与混合主节目](formats/ac4-ajoc.md#声道组与信号来源)可带 SIMPLE/ASF 声道组。读 `channel_signal_mask` 区分编码来源 |
+| 1.135 | `OOA_CAP_AC4_AJOC_MAIN` 加 `OOA_AC4_DIRECT_DUAL_LFE` | 在 1.132 或 1.133 的创建组合上仅增加 `OOA_AC4_DIRECT_DUAL_LFE` | [主节目中同一直接声床的双低频](formats/ac4-ajoc.md#主节目的双低频)。`DIRECT_LFE` 和 `DIRECT_BIND_SLOTS` 仅用于直接入口 |
 | 1.115 | `OOA_CAP_AC4_DIRECT_LFE` 加 `OOA_AC4_DIRECT_DUAL_LFE` | 在已启用直接声床与 LFE 的选项上追加 `OOA_AC4_DIRECT_DUAL_LFE` | [同一床的 LFE 与 LFE2](formats/ac4.md#直接声床中的双低频)，前两路独立交付 |
 
 关闭 ASF 的构建报告 `supported=0`。旧库遇到新增的能力查询或创建标志时返回 `OOA_UNSUPPORTED`。读取器遇到选项范围外的有效布局时，`ac4_push` 也返回 `OOA_UNSUPPORTED`。`OOA_AC4_ASF_SEVEN_CHANNELS` 包含 `OOA_AC4_ASF_MULTICHANNEL` 的全部布局。同一 epoch 内布局固定，`ac4_reset` 保留输入模式和创建选项。直接对象与声道布局标志互斥。单独设置 `OOA_AC4_BIND_OAMD`、`OOA_AC4_DIRECT_QMF` 或 `OOA_AC4_DIRECT_LFE` 返回 `OOA_INVALID_ARGUMENT`。
@@ -342,7 +345,7 @@ ABI 1.131 起，用 `OOA_MPEGH_FD_BED` 单独查询 `OOA_CAP_MPEGH_FD_HOA`。使
 
 ABI 1.132 起，用 `OOA_MPEGH_FD_OBJECTS` 单独查询 `OOA_CAP_MPEGH_FD_HOA`。以 `OOA_MPEGH_FD_OBJECTS | OOA_MPEGH_FD_HOA` 创建[对象与声场联合读取器](formats/mpegh-main.md#对象与-hoa-联合输出)。可选声床占前 `channels - object_count - H` 路，其后依次为对象干声和 H 路 ACN。对象更新的 `signal_index` 是交织 PCM 帧中的通道序号，`uniform_spread_mask` 的第 0 位始终对应第一个对象。
 
-ABI 1.133 起，以 `OOA_MPEGH_FD_MAE` 单独查询 `OOA_CAP_MPEGH_FD_HOA`。支持时可在纯 HOA、声床加 HOA、对象加 HOA 选项上叠加 `OOA_MPEGH_FD_MAE`。[场景交互](formats/mpegh-main.md#声场交互)以整个声场为单位执行开关、增益和切换组选择。位置调整只适用于纯对象组。
+ABI 1.133 起，以 `OOA_MPEGH_FD_MAE` 单独查询 `OOA_CAP_MPEGH_FD_HOA`。支持时可在纯 HOA、声床加 HOA、对象加 HOA 选项上叠加 `OOA_MPEGH_FD_MAE`。[场景交互](formats/mpegh-main.md#声场交互)以整个声场为单位执行开关、增益和切换组选择。混合组的位置调整只作用于其中的对象。类型 9 的[交互响度补偿](formats/mpegh-main.md#交互响度补偿)作用于交付 PCM，组增益字段保留各组原值。
 
 ABI 1.83 新增两个零标志查询。支持 `OOA_CAP_MPEGH_FD_PREDICTION` 时，声道对根据码流自动选择[预测立体声](formats/mpegh-main.md#预测立体声)。支持 `OOA_CAP_MPEGH_FD_HOA_DIRECTIONS` 时，可在上述两位上追加 `OOA_MPEGH_FD_HOA_DIRECTIONS`，读取[方向与环境混合声场](formats/mpegh-main.md#方向与环境混合声场)。`channels` 始终为输出分量数。例如二阶声场即使只用两个传输槽，也应按九路分配输出。常规 SDK 关闭方向表，原有固定环境模式仍可用。
 
@@ -535,6 +538,8 @@ ABI 1.45 起，混音节目按逻辑资产 ID 独立维护 [XLL 缓冲和切流�
 终止帧通过 `dts_frame_info` 报告 `core_padding_samples`，单位为每声道的输出样本。读取前核对 `written_size` 已覆盖该字段。片尾对齐属于时间轴的一部分，按完整的 `frame_info.sample_count` 推进。末尾可能有连续两个终止帧，继续读取直至 `OOA_END`。例见 [C11 宿主](../examples/c_dts.c)。
 
 ### 声道床适配
+
+ABI 1.135 起，通用场景可以同时使用 `OOA_SCENE_ADAPT_BED` 和 `OOA_LAYOUT_CUSTOM`。按输出顺序提交 1–64 路，至少一只全频扬声器使用 `OOA_CUSTOM` 和唯一正整数 ID。床、零尺寸点源和 HOA 的分配规则见[通用场景自定义阵列](rendering.md#通用场景自定义阵列)。使用 `query_frame_render` 可以提前检查具体帧和目标。
 
 ABI 1.22 支持在 `OOA_SCENE_PROFILE` 扬声器渲染器上选择[跨布局路由](rendering.md#声道床适配)。读取器仍交付原始声道床和独立对象。例如将 7.1.4 床和五个点对象输出到 5.1 时，宿主为渲染器准备六路 PCM，源帧保留十七条信号。
 

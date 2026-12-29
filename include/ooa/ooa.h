@@ -307,7 +307,8 @@ enum { OOA_CAP_DECODE, OOA_CAP_JOC, OOA_CAP_SCENE_RENDER, OOA_CAP_OAMD_RENDER, O
        /* ABI 1.131. Query with zero flags for multiple A-JOC substreams
           within one group. Query adaptive Core or the selected Full mode separately. */
        OOA_CAP_AC4_AJOC_SUBSTREAMS,
-       /* ABI 1.132. Query with zero flags for OOA_AC4_AJOC_MAIN. */
+       /* ABI 1.132. Query with zero flags for OOA_AC4_AJOC_MAIN.
+          ABI 1.135 accepts OOA_AC4_DIRECT_DUAL_LFE as a separate subquery. */
        OOA_CAP_AC4_AJOC_MAIN,
        /* ABI 1.133. Query with zero flags for the grouped main programme. */
        OOA_CAP_AC4_MAIN_GROUPS };
@@ -925,7 +926,9 @@ enum {
        ooa_render_config.required_flags for OOA_SCENE_PROFILE speakers.
        Preserve matching bed roles. Pan missing directional channels
        from explicit or nominal positions. Route LFE to LFE1 if present,
-       omit it otherwise. May be combined with OOA_SCENE_CLONEABLE. */
+       omit it otherwise. May be combined with OOA_SCENE_CLONEABLE.
+       ABI 1.135 adds custom geometry with 1..64 outputs including a
+       directional OOA_CUSTOM speaker, for beds, points and HOA. */
     OOA_SCENE_ADAPT_BED = 4096u,
     /* ABI 1.23. Query OOA_CAP_DTS_DECODE for the experimental Profile 2
        full mix. May be combined with OOA_SCENE_CLONEABLE. */
@@ -2066,7 +2069,9 @@ enum {
        For ac4_create, add it to DIRECT_LFE and DIRECT_BIND_SLOTS.
        Accept a single bed declaring LFE and LFE2 in its first and
        second direct substreams (TS 103 190-2 clause 6.3.2.10.6).
-       Ordinary single-LFE and full-band groups keep their layouts. */
+       Ordinary single-LFE and full-band groups keep their layouts.
+       ABI 1.135 main programme: add this bit to OOA_AC4_AJOC_MAIN and
+       OOA_AC4_AJOC_BIND_SLOTS. Omit DIRECT_LFE and DIRECT_BIND_SLOTS. */
     OOA_AC4_DIRECT_DUAL_LFE = 33554432u,
     /* ABI 1.119. Query OOA_CAP_AC4_DIRECT_SLOTS or OOA_CAP_AC4_AJOC_SLOTS
        with this flag alone. For ac4_create, add it to DIRECT_BIND_SLOTS
@@ -3133,7 +3138,8 @@ typedef struct {
        poses; without any the head looks along y. A quaternion whose length is
        not 1 (within 0.001), a sample before the last one's or a nonzero
        reserved field returns OOA_INVALID_ARGUMENT, and a renderer for
-       loudspeakers OOA_UNSUPPORTED. */
+       loudspeakers OOA_UNSUPPORTED. A failed or drained binaural renderer
+       returns OOA_INVALID_STATE until reset. */
     ooa_status(OOA_CALL* renderer_add_head_pose)(ooa_renderer*, const ooa_head_pose*);
     /* ABI 1.6. A worker owns each plan. Create, prepare, replace and destroy
        on the worker. Serialize all uses of a given plan. Separate plans may
@@ -3457,7 +3463,7 @@ typedef struct {
        A fresh renderer tries one immutable frame without advancing any live
        instance. Read info on OOA_OK. YES covers this frame from cold start,
        not future input or real-time safety. NO includes invalid combinations.
-       Missing binding or history yields UNKNOWN. Allocation, backend and ABI
+       Unresolved binding or state yields UNKNOWN. Allocation, backend and ABI
        failures are returned directly. Output counts are valid on YES. */
     ooa_status(OOA_CALL* query_frame_render)(const ooa_frame*, const ooa_frame_render_query*, ooa_frame_render_info*);
 } ooa_api_v1;
