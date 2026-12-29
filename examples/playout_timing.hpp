@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -22,7 +24,7 @@ unsigned number(std::string_view s, unsigned limit) {
     return n;
 }
 
-Clock::duration offset(std::size_t tick, unsigned period, unsigned rate) {
+Clock::duration offset(std::uint64_t tick, unsigned period, unsigned rate) {
     // Derive each boundary from the sample clock to avoid cumulative rounding.
     return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(double(tick) * period / rate));
 }
@@ -34,12 +36,36 @@ double percentile(std::vector<double>& values, double p) {
     return values[index];
 }
 
-std::string summary(std::vector<double> values) {
+std::string summary(std::vector<double> values, double peak = 0) {
     char text[160];
-    const double max = values.empty() ? 0 : *std::ranges::max_element(values);
+    if (!values.empty()) peak = std::max(peak, *std::ranges::max_element(values));
     std::snprintf(text, sizeof text, "{\"p50\":%.2f,\"p90\":%.2f,\"p99\":%.2f,\"p999\":%.2f,\"max\":%.2f}",
                   percentile(values, .5), percentile(values, .9), percentile(values, .99),
-                  percentile(values, .999), max);
+                  percentile(values, .999), peak);
     return text;
 }
+
+// Streaming percentiles describe the most recent window. Preserve the true
+// maximum and observation count even when a long stream wraps the window.
+class Timings {
+public:
+    static constexpr std::size_t capacity = 65536;
+
+    void add(double us) noexcept {
+        samples[count++ % capacity] = us;
+        peak = std::max(peak, us);
+    }
+
+    std::uint64_t size() const noexcept { return count; }
+
+    std::string report() && {
+        if (count < capacity) samples.resize(static_cast<std::size_t>(count));
+        return summary(std::move(samples), peak);
+    }
+
+private:
+    std::vector<double> samples = std::vector<double>(capacity);
+    std::uint64_t count{};
+    double peak{};
+};
 } // namespace

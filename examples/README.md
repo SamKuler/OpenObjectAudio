@@ -60,11 +60,15 @@ ABI 1.43 起，`ooa_c_dts input.dts mix 0` 按第一个节目的[多资产混音
 
 ```sh
 /tmp/ooa-examples/ooa_dts_psr_playout input.dtsuhd 7.1.4 2880000 64 2 --paced
+cat input.dtsuhd | /tmp/ooa-examples/ooa_dts_psr_playout - 7.1.4 auto 64 2 --paced
+/tmp/ooa-examples/ooa_dts_psr_playout input.dtsuhd 5.1 auto 127 3 --compare reference.f32
 ```
 
-参数依次为 48 kHz DTS-UHD XLL 对象裸流、输出布局、预期总帧数、回调周期帧数与预存周期数。示例中音频长 60 秒。省略 `--paced` 时按最快速度读取。`--compare reference.f32` 可逐位核对交错 float32 参考数据，字节序与宿主一致。
+参数依次为 48 kHz DTS-UHD XLL 对象裸流、布局、总帧数、回调周期帧数与预存周期数。输入路径可用 `-` 读取标准输入。总帧数用 `auto` 表示读到流结束，填正整数时额外核对总长度。第一例核对 60 秒音频。省略 `--paced` 时按最快速度消费。此时可加 `--compare` 在每次回调后逐位核对交错 float32 数据，字节序与宿主一致。
 
-工作线程读取、解码和渲染。[播放队列](pcm_periods.hpp)一次发布当前访问单元内所有完整周期，回调每次取一个周期。读空时输出静音并保留原进度。`primed` 是启动门槛，`ready_at_start` 是开钟时观察到的可用周期数。`underruns` 计读空，`missed_periods` 计回调跨期。独立构建未装载测试分配探针，`allocations_in_callback` 为 `null`。
+工作线程分块读取、解码和渲染。[播放队列](pcm_periods.hpp)一次发布当前访问单元内所有完整周期。回调每次取一个周期，`Delivery.samples` 计有效的交错浮点值，结尾余位填静音。读空后保留进度，重新预存到门槛再继续。收到流结束信号后直接交付剩余音频。输入或比较失败时程序停止并回收工作线程。
+
+`primed` 为启动门槛，`ready_at_start` 为开钟时已就绪的周期数。`underruns` 计读空，`buffering_periods` 计读空后已有完整周期、仍在预存时的静音，`missed_periods` 计回调跨期。分位数取最近 65,536 次观测，最大值和计数覆盖全程。独立构建的 `allocations_in_callback` 为 `null`。详见[计时与测试口径](../docs/formats/dts-uhd-objects.md#按输出周期交付-pcm)。
 
 ## TrueHD 兼容呈现与第四呈现
 

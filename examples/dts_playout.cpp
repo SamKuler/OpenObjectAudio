@@ -19,8 +19,19 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string_view>
 #include <thread>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <cerrno>
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 namespace {
 constexpr unsigned rate = 48000;
@@ -42,18 +53,59 @@ void check(ooa_status status, const char* op) {
 double thread_us() {
 #ifdef CLOCK_THREAD_CPUTIME_ID
     timespec ts{};
-    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) return ts.tv_sec * 1e6 + ts.tv_nsec * .001;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return static_cast<double>(ts.tv_sec) * 1e6 + static_cast<double>(ts.tv_nsec) * .001;
 #endif
     return -1;
 }
 
+// Read whatever a pipe has supplied. A buffered 4 KiB read could block on
+// the next packet even when the current packet already completes an AU.
+// The host must also be able to cancel while the writer is idle.
+std::uint32_t read_stdin(std::span<std::uint8_t> bytes, std::stop_token stop) {
+#ifdef _WIN32
+    const auto handle = GetStdHandle(STD_INPUT_HANDLE);
+    const auto type = GetFileType(handle);
+    while (!stop.stop_requested()) {
+        if (type == FILE_TYPE_PIPE) {
+            DWORD available{};
+            if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr)) {
+                if (GetLastError() == ERROR_BROKEN_PIPE) return 0;
+                throw std::runtime_error("Cannot inspect input pipe");
+            }
+            if (!available) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+        } else if (type != FILE_TYPE_DISK) {
+            throw std::runtime_error("Expected a pipe or redirected file");
+        }
+        DWORD n{};
+        if (ReadFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &n, nullptr)) return n;
+        if (GetLastError() == ERROR_BROKEN_PIPE) return 0;
+        throw std::runtime_error("Stream read failed");
+    }
+#else
+    pollfd source{STDIN_FILENO, POLLIN, 0};
+    while (!stop.stop_requested()) {
+        const auto ready = poll(&source, 1, 20);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) throw std::runtime_error("Cannot poll input");
+        const auto n = read(STDIN_FILENO, bytes.data(), bytes.size());
+        if (n >= 0) return static_cast<std::uint32_t>(n);
+        if (errno != EINTR && errno != EAGAIN) throw std::runtime_error("Stream read failed");
+    }
+#endif
+    return 0;
+}
+
 struct Worker {
     Target target;
-    std::vector<double> decode_us, render_us, work_us, cpu_us;
-    std::size_t slow{};
+    Timings decode_us{}, render_us{}, work_us{}, cpu_us{};
+    std::uint64_t slow{};
     double longest{}, longest_cpu{-1};
 
-    void run(const char* path, auto emit) {
+    void run(const char* path, std::stop_token stop, auto emit) {
         ooa_api_v1 api{};
         check(ooa_get_api(1, 55, sizeof(api), &api), "ABI");
         ooa_dts_config config{};
@@ -74,8 +126,11 @@ struct Worker {
         check(api.renderer_create(&render, &instance), "PSR renderer");
         std::unique_ptr<ooa_renderer, decltype(api.renderer_destroy)> renderer(instance, api.renderer_destroy);
 
-        std::ifstream input(path, std::ios::binary);
-        if (!input) throw std::runtime_error("Cannot open stream");
+        std::ifstream input;
+        if (std::string_view(path) != "-") {
+            input.open(path, std::ios::binary);
+            if (!input) throw std::runtime_error("Cannot open stream");
+        }
         std::array<std::uint8_t, 4096> bytes;
         std::uint32_t pos{}, size{};
         std::int64_t next{};
@@ -86,10 +141,16 @@ struct Worker {
         auto cpu = thread_us();
         auto begin = Clock::now();
         for (;;) {
+            if (stop.stop_requested()) return;
             if (pos == size) {
-                input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-                if (input.bad()) throw std::runtime_error("Stream read failed");
-                size = static_cast<std::uint32_t>(input.gcount());
+                if (input.is_open()) {
+                    input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
+                    if (input.bad()) throw std::runtime_error("Stream read failed");
+                    size = static_cast<std::uint32_t>(input.gcount());
+                } else {
+                    size = read_stdin(bytes, stop);
+                    if (stop.stop_requested()) return;
+                }
                 pos = 0;
             }
             ooa_frame* frame{};
@@ -117,62 +178,58 @@ struct Worker {
             const auto end_cpu = thread_us();
             const auto work = Micros(rendered - begin).count();
             const auto used_cpu = cpu >= 0 && end_cpu >= cpu ? end_cpu - cpu : -1.;
-            if (used_cpu >= 0) cpu_us.push_back(used_cpu);
+            if (used_cpu >= 0) cpu_us.add(used_cpu);
             if (work > 1e6 * f.sample_count / rate) ++slow;
             if (work > longest) {
                 longest = work;
                 longest_cpu = used_cpu;
             }
-            work_us.push_back(work);
+            work_us.add(work);
             if (out.output_frames != f.sample_count || out.committed_frames != f.sample_count ||
                 out.start_sample != next || out.delay_samples || out.filter_tail)
                 throw std::runtime_error("Unexpected PSR output clock");
             next += f.sample_count;
-            decode_us.push_back(Micros(decoded - begin).count());
-            render_us.push_back(Micros(rendered - decoded).count());
+            decode_us.add(Micros(decoded - begin).count());
+            render_us.add(Micros(rendered - decoded).count());
             owned.reset();
             emit(std::span<const float>(pcm));
             cpu = thread_us();
             begin = Clock::now();
         }
+        if (!next) throw std::runtime_error("Empty DTS-UHD stream");
         ooa_render_result tail{};
         tail.struct_size = sizeof(tail);
         if (api.renderer_drain(instance, &tail) != OOA_END) throw std::runtime_error("Unexpected PSR tail");
     }
 };
 
-void measure(const char* path, Target target, unsigned frames, unsigned period, unsigned depth,
+void measure(const char* path, Target target, unsigned expected_frames, unsigned period, unsigned depth,
              bool paced, const char* reference) {
-    const std::size_t periods = (frames - 1) / period + 1;
     const std::size_t width = period * target.channels;
-    const std::size_t samples = static_cast<std::size_t>(frames) * target.channels;
     // At 48 kHz one DTS-UHD AU spans at most eight 512-sample intervals.
     playout::PcmPeriods queue(width, depth, 8 * 512 * target.channels);
-    std::vector<float> buffer(width);
-    std::vector<double> copy_us(periods), wake_us(periods);
+    std::vector<float> buffer(width), expected(reference ? width : 0);
+    Timings copy_us, wake_us;
     double worst_wake{};
-    std::vector<float> expected;
+    std::ifstream file;
     if (reference) {
-        std::ifstream file(reference, std::ios::binary);
-        expected.resize(samples);
-        if (!file.read(reinterpret_cast<char*>(expected.data()), samples * sizeof(float)) ||
-            file.peek() != std::ifstream::traits_type::eof())
-            throw std::runtime_error("Expected interleaved native float32 PCM for the entire clip");
+        file.open(reference, std::ios::binary);
+        if (!file) throw std::runtime_error("Cannot open reference PCM");
     }
-    bool mismatch{};
+
     std::exception_ptr error;
-    std::atomic<bool> failed{};
-    Worker worker{target, {}, {}, {}, {}};
+    Worker worker{target};
     const auto start = Clock::now();
-    std::thread producer([&] {
+    std::jthread producer([&](std::stop_token stop) {
         try {
-            std::size_t written{};
-            worker.run(path, [&](std::span<const float> pcm) {
-                if (pcm.size() > samples - written) throw std::runtime_error("Unexpected extra frames");
-                written += pcm.size();
-                queue.publish(pcm, written == samples);
-                if (written == samples) return;
+            std::uint64_t written{};
+            worker.run(path, stop, [&](std::span<const float> pcm) {
+                written += pcm.size() / target.channels;
+                if (expected_frames && written > expected_frames) throw std::runtime_error("Unexpected extra frames");
+                queue.publish(pcm);
+                if (written == expected_frames) return;
                 while (const auto wait = queue.periods_until_refill()) {
+                    if (stop.stop_requested()) return;
                     // The first period can be consumed immediately. Recheck
                     // halfway through longer waits in case the sink catches up.
                     if (!paced) std::this_thread::yield();
@@ -180,60 +237,66 @@ void measure(const char* path, Target target, unsigned frames, unsigned period, 
                     else std::this_thread::sleep_for(std::chrono::microseconds(50));
                 }
             });
-            if (written != samples) throw std::runtime_error("Stream ended before the expected frame count");
+            if (stop.stop_requested()) return;
+            if (expected_frames && written != expected_frames)
+                throw std::runtime_error("Stream ended before the expected frame count");
+            queue.publish({}, true);
         } catch (...) {
             error = std::current_exception();
-            failed.store(true);
+            queue.abort();
         }
     });
 
-    const auto primed = std::min<std::size_t>(periods, depth);
-    while (queue.available() < primed && !failed.load()) std::this_thread::yield();
-    const auto ready_at_start = queue.available();
+    const auto ready_at_start = queue.wait_for(depth);
+    const auto primed = std::min<std::size_t>(ready_at_start, depth);
     const auto origin = Clock::now();
-    const auto due = [&](std::size_t tick) { return origin + offset(tick, period, rate); };
-    std::size_t delivered{}, underruns{}, late_supply{}, missed{};
+    const auto due = [&](std::uint64_t tick) { return origin + offset(tick, period, rate); };
+    std::uint64_t delivered{}, frames{}, underruns{}, buffering{}, late_supply{}, missed{};
 #ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
     std::size_t callback_allocations{};
 #else
     constexpr auto callback_allocations = "null";
 #endif
     double energy{};
-    while (delivered < periods && !failed.load()) {
-        const auto tick = delivered + underruns;
+    for (std::uint64_t tick = 0;; ++tick) {
         if (paced) std::this_thread::sleep_until(due(tick));
-        else if (!queue.available()) {
-            std::this_thread::yield();
-            continue;
-        }
-        const auto n = std::min(width, samples - delivered * width);
+        else if (!queue.wait_for(1)) break;
         const auto woke = Clock::now();
 #ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
         counting = true;
 #endif
         Clock::time_point supplied;
-        const bool audio = queue.pull(std::span(buffer).first(n), supplied);
+        const auto audio = queue.pull(buffer, supplied);
         const auto end = Clock::now();
 #ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
         counting = false;
         callback_allocations += allocations;
         allocations = 0;
 #endif
+        if (!audio && audio.last) break;
         if (paced) {
-            wake_us[delivered] = Micros(woke - due(tick)).count();
-            worst_wake = std::max(worst_wake, wake_us[delivered]);
+            const auto late = Micros(woke - due(tick)).count();
+            if (audio) wake_us.add(late);
+            worst_wake = std::max(worst_wake, late);
             if (end > due(tick + 1)) ++missed;
         }
         if (!audio) {
-            ++underruns;
+            if (audio.buffering) ++buffering;
+            else ++underruns;
             continue;
         }
         if (paced && supplied > due(tick)) ++late_supply;
-        copy_us[delivered] = Micros(end - woke).count();
-        if (reference && std::memcmp(buffer.data(), expected.data() + delivered * width, n * sizeof(float)))
-            mismatch = true;
-        for (std::size_t i = 0; i < n; ++i) energy += double(buffer[i]) * buffer[i];
+        copy_us.add(Micros(end - woke).count());
+        if (reference) {
+            const auto bytes = audio.samples * sizeof(float);
+            if (!file.read(reinterpret_cast<char*>(expected.data()), static_cast<std::streamsize>(bytes)) ||
+                std::memcmp(buffer.data(), expected.data(), bytes))
+                throw std::runtime_error("Queued PCM differs from reference");
+        }
+        for (std::size_t i = 0; i < audio.samples; ++i) energy += double(buffer[i]) * buffer[i];
         ++delivered;
+        frames += audio.samples / target.channels;
+        if (audio.last) break;
     }
     producer.join();
     const auto elapsed = Clock::now() - start;
@@ -241,7 +304,8 @@ void measure(const char* path, Target target, unsigned frames, unsigned period, 
 #ifdef OOA_PLAYOUT_CHECK_ALLOCATIONS
     if (callback_allocations) throw std::runtime_error("Allocation in callback");
 #endif
-    if (mismatch) throw std::runtime_error("Queued PCM differs from reference");
+    if (reference && (file.peek() != std::ifstream::traits_type::eof() || file.bad()))
+        throw std::runtime_error("Expected exactly one stream of interleaved native float32 PCM");
     std::cout.precision(17);
     std::cout << "{\"layout\":\"" << target.name << "\",\"frames\":" << frames
               << ",\"access_units\":" << worker.decode_us.size() << ",\"period_frames\":" << period
@@ -250,29 +314,32 @@ void measure(const char* path, Target target, unsigned frames, unsigned period, 
               << ",\"paced\":" << std::boolalpha << paced << ",\"energy\":" << energy
               << ",\"startup_us\":" << Micros(origin - start).count()
               << ",\"elapsed_us\":" << Micros(elapsed).count()
+              << ",\"percentile_window\":" << Timings::capacity
               << ",\"over_au_duration\":" << worker.slow
-              << ",\"work_us\":" << summary(std::move(worker.work_us))
+              << ",\"work_us\":" << std::move(worker.work_us).report()
               << ",\"thread_cpu_us\":" << (worker.cpu_us.size() == worker.decode_us.size()
-                                                ? summary(std::move(worker.cpu_us)) : "null")
+                                                ? std::move(worker.cpu_us).report() : "null")
               << ",\"slowest_au_cpu_us\":" << (worker.longest_cpu >= 0 ? std::to_string(worker.longest_cpu) : "null")
-              << ",\"decode_us\":" << summary(std::move(worker.decode_us))
-              << ",\"render_us\":" << summary(std::move(worker.render_us))
-              << ",\"copy_us\":" << summary(std::move(copy_us))
-              << ",\"delivered_wake_us\":" << (paced ? summary(std::move(wake_us)) : "null")
+              << ",\"decode_us\":" << std::move(worker.decode_us).report()
+              << ",\"render_us\":" << std::move(worker.render_us).report()
+              << ",\"copy_us\":" << std::move(copy_us).report()
+              << ",\"delivered_wake_us\":" << (paced ? std::move(wake_us).report() : "null")
               << ",\"max_wake_us\":" << worst_wake
               << ",\"after_tick\":" << late_supply << ",\"underruns\":" << underruns
+              << ",\"buffering_periods\":" << buffering
               << ",\"missed_periods\":" << missed << ",\"allocations_in_callback\":" << callback_allocations << "}\n";
 }
 } // namespace
 
 int main(int argc, char** argv) try {
     if (argc != 6 && argc != 7 && (argc != 8 || std::string_view(argv[6]) != "--compare"))
-        throw std::runtime_error("usage: ooa_dts_psr_playout INPUT LAYOUT FRAMES PERIOD DEPTH [--paced | --compare FILE]");
+        throw std::runtime_error("usage: ooa_dts_psr_playout INPUT LAYOUT FRAMES|auto PERIOD DEPTH [--paced | --compare FILE]");
     const bool paced = argc == 7;
     if (paced && std::string_view(argv[6]) != "--paced") throw std::runtime_error("Expected --paced");
     const auto it = std::ranges::find(targets, argv[2], &Target::name);
     if (it == std::end(targets)) throw std::runtime_error("Expected 5.1, 7.1, 5.1.4 or 7.1.4");
-    measure(argv[1], *it, number(argv[3], rate * 600), number(argv[4], 8192), number(argv[5], 128),
+    const auto frames = std::string_view(argv[3]) == "auto" ? 0u : number(argv[3], UINT32_MAX);
+    measure(argv[1], *it, frames, number(argv[4], 8192), number(argv[5], 128),
             paced, argc == 8 ? argv[7] : nullptr);
     return 0;
 } catch (const std::exception& e) {

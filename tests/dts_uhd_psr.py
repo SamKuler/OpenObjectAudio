@@ -127,22 +127,63 @@ def references(args):
 def check_playout(host, root):
     # The CLI rendered the entire mix above. Verify every queued sample,
     # including periods spanning two AUs and a final partial period.
+    stream = root / "psr-extent.dtsuhd"
+    data = stream.read_bytes()
     for target, layout in LAYOUTS.items():
         pcm = wav_payload(root / "actual" / f"{target}-mix" / "output.wav")
         frames = len(pcm) // (4 * len(layout))
         reference = root / f"{target}.f32"
         reference.write_bytes(pcm)
         for period, depth in ((64, 1), (127, 3), (961, 16)):
-            cmd = [host, root / "psr-extent.dtsuhd", target, str(frames), str(period), str(depth)]
-            stats = json.loads(subprocess.check_output([*cmd, "--compare", reference], timeout=30))
             count = math.ceil(frames / period)
-            # Each 512-frame AU is published in full. Even with depth=1
-            # the consumer can use every complete period in that first AU.
+            # Even with depth=1 all the complete periods in the first
+            # 512-frame AU must be ready. EOF can precede the threshold.
             primed = min(depth, count)
-            if (stats["periods"] != count or stats["primed"] != primed
-                    or not max(primed, 512 // period) <= stats["ready_at_start"] <= min(count, depth + math.ceil(512 / period))
-                    or stats["underruns"] or stats["allocations_in_callback"] != 0):
-                raise SystemExit(f"PSR queue mismatch: {stats}")
+            low, high = max(primed, 512 // period), min(count, depth + math.ceil(512 / period))
+            for source, length, stdin in ((stream, str(frames), None), ("-", "auto", data)):
+                cmd = [host, source, target, length, str(period), str(depth), "--compare", reference]
+                stats = json.loads(subprocess.check_output(cmd, input=stdin, timeout=30))
+                if (stats["frames"] != frames or stats["access_units"] != frames // 512
+                        or stats["periods"] != count or stats["primed"] != primed
+                        or not low <= stats["ready_at_start"] <= high
+                        or stats["underruns"] or stats["buffering_periods"] or stats["allocations_in_callback"] != 0):
+                    raise SystemExit(f"PSR queue mismatch: {stats}")
+
+        if target == "7.1.4":
+            check_playout_errors(host, root, data, target, frames, pcm)
+
+
+def check_playout_errors(host, root, data, target, frames, pcm):
+    # A worker error has to release both a host waiting for the first AU
+    # and a host that has already started consuming.
+    for content, length in ((b"", "auto"), (data[:-1], "auto"), (data, str(frames + 1)), (data, str(frames - 1))):
+        result = subprocess.run([host, "-", target, length, "127", "1"], input=content, capture_output=True, timeout=30)
+        if result.returncode != 1 or result.stdout:
+            raise SystemExit(f"PSR failed stream accepted or crashed: {result}")
+
+    # Corrupt the first reference sample. With no EOF and less than a 4 KiB
+    # input read available, the first AU must still reach the sink. Its
+    # comparison failure must cancel the worker waiting for more bytes.
+    reference = root / "mismatch.f32"
+    reference.write_bytes(bytes([pcm[0] ^ 1]) + pcm[1:])
+    cmd = [host, "-", target, "auto", "512", "1", "--compare", reference]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            proc.stdin.write(data[:3072])
+            proc.stdin.flush()
+            if proc.wait(timeout=30) != 1 or proc.stdout.read():
+                raise SystemExit("PSR worker failed to cancel at the first mismatch")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    # The final partial period must consume the exact remaining byte count.
+    for invalid in (pcm[:-1], pcm + bytes(1)):
+        reference.write_bytes(invalid)
+        result = subprocess.run([host, "-", target, "auto", "127", "1", "--compare", reference],
+                                input=data, capture_output=True, timeout=30)
+        if result.returncode != 1 or result.stdout:
+            raise SystemExit("PSR reference length mismatch accepted or crashed")
 
 
 def check(args, root):
