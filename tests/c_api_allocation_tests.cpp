@@ -97,10 +97,11 @@ void test_delivery(const ooa_api_v1& api, const uint8_t (&bytes)[128], bool pend
         CHECK(status == OOA_OUT_OF_MEMORY && !f);
         ooa_diagnostic diag{sizeof(diag)};
         CHECK(api.decoder_diagnostic(d, &diag) == OOA_OK && diag.status == status);
+        CHECK(diag.epoch == 79 && diag.byte_known && diag.source_byte_offset == 900 && diag.au_known &&
+              diag.access_unit == 0 && diag.sample_known && diag.sample == 0);
         bool delivered = diag.stage == OOA_STAGE_HOST_DELIVERY;
         if (delivered) {
-            CHECK(diag.epoch == 79 && diag.byte_known && diag.source_byte_offset == 900 && diag.au_known &&
-                  diag.access_unit == 0 && diag.sample_known && diag.sample == 0 && !diag.backend_known);
+            CHECK(!diag.backend_known);
             CHECK(api.decoder_receive(d, &f) == OOA_INVALID_STATE && !f);
             CHECK(api.decoder_reset(d, 80) == OOA_OK && api.decoder_receive(d, &f) == OOA_NEED_INPUT);
         }
@@ -110,7 +111,7 @@ void test_delivery(const ooa_api_v1& api, const uint8_t (&bytes)[128], bool pend
     }
 }
 
-void test_stream_assembly(const ooa_api_v1& api, const uint8_t (&bytes)[128], bool timed) {
+void test_stream_assembly(const ooa_api_v1& api, const uint8_t (&bytes)[128], bool timed, bool lookahead = false) {
     ooa_decoder_config cfg{sizeof(cfg)};
     cfg.input_mode = OOA_BYTE_STREAM;
     cfg.intent = OOA_BASE_AUDIO;
@@ -122,21 +123,26 @@ void test_stream_assembly(const ooa_api_v1& api, const uint8_t (&bytes)[128], bo
     input.epoch = cfg.epoch;
     input.offset_known = 1;
     uint64_t consumed{};
-    auto push_first_byte = [&](int64_t pts) {
+    auto push_first_byte = [&](int64_t pts, uint64_t offset) {
         input.bytes = bytes;
         input.byte_count = 1;
-        input.source_byte_offset = 900;
+        input.source_byte_offset = offset;
         input.pts = {pts, {1, 48000}, uint32_t(timed), 0};
         input.dts = {pts - 5, {1, 48000}, uint32_t(timed), 0};
         CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == 1);
         input.bytes = bytes + 1;
         input.byte_count = sizeof(bytes) - 1;
-        input.source_byte_offset = 901;
+        input.source_byte_offset = offset + 1;
         input.pts = {};
         input.dts = {};
     };
 
-    push_first_byte(50);
+    if (lookahead) {
+        push_first_byte(50, 900);
+        CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == sizeof(bytes) - 1);
+    }
+    const auto failing_offset = 900 + (lookahead ? sizeof(bytes) : 0);
+    push_first_byte(60, failing_offset);
     // The fixed framer completes the syncframe before allocating for its
     // timestamp (timed) or its owning byte buffer (untimed).
     fail_next = true;
@@ -149,13 +155,13 @@ void test_stream_assembly(const ooa_api_v1& api, const uint8_t (&bytes)[128], bo
     ooa_diagnostic diag{sizeof(diag)};
     CHECK(api.decoder_diagnostic(decoder, &diag) == OOA_OK && diag.status == OOA_OUT_OF_MEMORY);
     CHECK(diag.stage == OOA_STAGE_FRAMING && diag.epoch == cfg.epoch && diag.byte_known &&
-          diag.source_byte_offset == 900 && diag.au_known && diag.access_unit == 0);
+          diag.source_byte_offset == failing_offset && diag.au_known && diag.access_unit == lookahead);
 
     input.epoch = 80;
     CHECK(api.decoder_reset(decoder, input.epoch) == OOA_OK);
     CHECK(api.decoder_diagnostic(decoder, &diag) == OOA_OK && diag.status == OOA_OK);
     CHECK(api.decoder_receive(decoder, &frame) == OOA_NEED_INPUT && !frame);
-    push_first_byte(75);
+    push_first_byte(75, 900);
     CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == sizeof(bytes) - 1);
     CHECK(api.decoder_finish(decoder) == OOA_OK);
     CHECK(api.decoder_receive(decoder, &frame) == OOA_CONFIG_CHANGED && !frame);
@@ -233,6 +239,7 @@ int main(int argc, char** argv) {
         test_delivery(api, fixture, true);
         test_stream_assembly(api, fixture, false);
         test_stream_assembly(api, fixture, true);
+        test_stream_assembly(api, fixture, true, true);
         ooa_decoder_config cfg{sizeof(cfg)};
         ooa_decoder* decoder = reinterpret_cast<ooa_decoder*>(1);
         fail_next = true;

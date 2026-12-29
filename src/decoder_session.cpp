@@ -90,6 +90,18 @@ struct Prepared {
     bool boundary{};
 };
 
+// The byte cursor can be a full AU ahead, and a configuration change can
+// start draining the preceding AU. Track the operation that can fail.
+struct ReceiveLocation {
+    Stage stage{};
+    std::uint64_t offset{}, au{};
+    std::int64_t sample{};
+
+    void select(const DecodedBaseFrame& b, Stage at = Stage::base) noexcept {
+        *this = {at, b.source_byte_offset, b.access_unit, b.scene->data().info.start_sample};
+    }
+};
+
 JocBindingOrigin oamd_origin(const DecodedBaseFrame& b, const JocCarrierPayload& source) {
     const auto& blob = source.blob();
     return {b.scene->data().info, b.access_unit, blob.source_byte_offset,
@@ -147,9 +159,10 @@ struct DecoderSession::State {
         const auto& b = *next->source.base;
         return fail(status, stage, detail, b.source_byte_offset, b.access_unit, b.scene->data().info.start_sample);
     }
-    Status parse_au() {
+    Status parse_au(ReceiveLocation& at) {
         auto packet = std::move(*input);
         input.reset();
+        at = {Stage::base, packet.offset, next_au, next_sample};
         auto decoded = backend.decode(packet.bytes, next_au, packet.offset);
         const bool changed = decoded.diagnostic.status == Eac3DecodeStatus::configuration_changed;
         if (changed) {
@@ -168,6 +181,7 @@ struct DecoderSession::State {
         std::optional<DecoderTime> source_pts, source_dts;
         bool first = true;
         for (auto& b : decoded.frames) {
+            at.select(b);
             const auto& info = b.scene->data().info;
             const bool timed = time != packet.times.end() && time->offset == b.time_group_byte_offset;
             if (timed) {
@@ -201,11 +215,13 @@ struct DecoderSession::State {
         return Status::ok;
     }
 
-    Status parse_scene(Prepared& p) {
+    Status parse_scene(Prepared& p, ReceiveLocation& at) {
         auto& pair = *p.carrier.pair;
         const auto& blob = pair.scene->data().blobs[pair.region_index];
         const auto& b = *p.source.base;
         const auto& info = b.scene->data().info;
+        at.stage = Stage::joc;
+        at.offset = blob.source_byte_offset;
         auto j = parameters->decode(pair.joc().data);
         if (j.error != JocDecodeError::none)
             return fail(j.error == JocDecodeError::unsupported_extension || j.error == JocDecodeError::reserved_downmix
@@ -214,6 +230,7 @@ struct DecoderSession::State {
                         blob.source_bit_offset + j.error_bit);
         p.boundary |= j.frame.reset_history;
         if (p.boundary) metadata.reset();
+        at.stage = Stage::oamd;
         auto m = metadata.decode(pair.oamd().data);
         if (m.error != OamdError::none)
             return fail(m.error == OamdError::unsupported_version ? Status::unsupported : Status::corrupt,
@@ -269,7 +286,8 @@ struct DecoderSession::State {
         p.native = std::move(m.frame);
         return Status::ok;
     }
-    Status prepare() {
+    Status prepare(ReceiveLocation& at) {
+        at.select(*groups.front().base);
         next.emplace();
         auto& p = *next;
         p.source = std::move(groups.front());
@@ -291,13 +309,14 @@ struct DecoderSession::State {
         f.element_count = static_cast<std::uint32_t>(data.elements.size());
         p.boundary = !active || p.source.format_change;
         if (options.intent == DecoderIntent::complete_scene) {
+            at.stage = Stage::carrier;
             p.carrier = select_joc_payloads(b);
             if (!p.carrier.pair)
                 return fail_group(Status::binding_unresolved, Stage::carrier, static_cast<int>(p.carrier.status));
             const auto timing = p.carrier.pair->signal_timing();
             if (timing != JocCarrierTiming::frame)
                 return fail_group(Status::unsupported, Stage::carrier, static_cast<int>(timing));
-            if (auto status = parse_scene(p); status != Status::ok) return status;
+            if (auto status = parse_scene(p, at); status != Status::ok) return status;
         }
         if (p.boundary && last_signal) begin_drain();
         return Status::ok;
@@ -314,8 +333,10 @@ struct DecoderSession::State {
         g.base->scene = SceneFrame::create(data).frame;
     }
 
-    DecoderReceiveResult bind_output(std::shared_ptr<DecoderSessionFrame> out,
+    DecoderReceiveResult bind_output(ReceiveLocation& at, std::shared_ptr<DecoderSessionFrame> out,
                                      const JocSignalBlock& block, std::optional<DecoderTime> source_time) {
+        at.stage = Stage::binding;
+        at.sample = block.info().start_sample;
         const auto result = binding.bind(block);
         const auto& b = *out->base;
         const auto& owner = b.scene->data().info;
@@ -354,7 +375,9 @@ struct DecoderSession::State {
     }
 
     std::optional<DecoderTime> last_source_time;
-    DecoderReceiveResult drain() {
+    DecoderReceiveResult drain(ReceiveLocation& at) {
+        at.select(*last_signal->base, Stage::reconstruction);
+        at.sample = last_signal->info.start_sample + last_signal->info.sample_count;
         auto r = signal->receive(JocSignalDecoder::frame_samples);
         if (r.status == JocSignalStatus::end_of_stream) {
             draining = false;
@@ -369,14 +392,19 @@ struct DecoderSession::State {
             return {fail(Status::dependency_error, Stage::reconstruction, static_cast<int>(r.status),
                          b.source_byte_offset, b.access_unit, b.scene->data().info.start_sample), {}};
         }
-        return bind_output(std::make_shared<DecoderSessionFrame>(*last_signal), r.block, last_source_time);
+        at.sample = r.block.info().start_sample;
+        return bind_output(at, std::make_shared<DecoderSessionFrame>(*last_signal), r.block, last_source_time);
     }
-    DecoderReceiveResult emit() {
+    DecoderReceiveResult emit(ReceiveLocation& at) {
         auto& p = *next;
         auto& b = *p.source.base;
+        at.select(b);
         relabel(p.source);
-        if (options.intent != DecoderIntent::complete_scene)
+        if (options.intent != DecoderIntent::complete_scene) {
+            at.stage = Stage::carrier;
             p.carrier = select_joc_payloads(b);
+        }
+        at.stage = Stage::base;
         auto out = std::make_shared<DecoderSessionFrame>();
         out->base = p.source.base;
         out->base_options = base_options;
@@ -402,6 +430,8 @@ struct DecoderSession::State {
             out->inspect_joc_source = p.carrier.joc;
             if (parameters && p.carrier.joc) {
                 const auto& source = *p.carrier.joc;
+                at.stage = Stage::joc;
+                at.offset = source.blob().source_byte_offset;
                 auto parsed = parameters->decode(source.payload.data);
                 if (parsed.error == JocDecodeError::none) {
                     // A standalone JOC counter cannot establish continuity
@@ -423,6 +453,8 @@ struct DecoderSession::State {
             inspected_pair = p.carrier.pair.has_value();
             if (p.carrier.oamd) {
                 const auto& source = *p.carrier.oamd;
+                at.stage = Stage::oamd;
+                at.offset = source.blob().source_byte_offset;
                 out->inspect_origin = oamd_origin(b, source);
                 auto parsed = metadata.decode(source.payload.data);
                 if (parsed.error == OamdError::none)
@@ -443,9 +475,11 @@ struct DecoderSession::State {
         }
 
         const auto& j = *p.parameters;
+        at.stage = Stage::binding;
         const auto bs = binding.submit(oamd_origin(b, *p.carrier.oamd), *p.native);
         if (bs != JocBindingStatus::ok)
             return {fail_group(Status::binding_unresolved, Stage::binding, static_cast<int>(bs)), {}};
+        at.stage = Stage::reconstruction;
         const auto ss = signal->submit(j, *b.scene);
         if (ss != JocSignalStatus::ok)
             return {fail_group(ss == JocSignalStatus::numerical_failure ? Status::dependency_error : Status::unsupported,
@@ -456,19 +490,19 @@ struct DecoderSession::State {
         auto r = signal->receive(JocSignalDecoder::frame_samples);
         if (r.status != JocSignalStatus::ok)
             return {fail_group(Status::dependency_error, Stage::reconstruction, static_cast<int>(r.status)), {}};
-        auto result = bind_output(std::move(out), r.block, p.source.media_time);
+        auto result = bind_output(at, std::move(out), r.block, p.source.media_time);
         last_source_time = p.source.media_time;
         last_signal = result.frame;
         next.reset();
         return result;
     }
 
-    DecoderReceiveResult receive() {
+    DecoderReceiveResult receive(ReceiveLocation& at) {
         if (failed) return {Status::invalid_state, {}};
         if (pending) return {Status::config_changed, {}};
         for (;;) {
             if (draining) {
-                auto r = drain();
+                auto r = drain(at);
                 if (r.status != Status::end) return r;
             }
             if (next) {
@@ -477,14 +511,14 @@ struct DecoderSession::State {
                     pending->config_id = ++last_config;
                     return {Status::config_changed, {}};
                 }
-                return emit();
+                return emit(at);
             }
             if (!groups.empty()) {
-                if (auto s = prepare(); s != Status::ok) return {s, {}};
+                if (auto s = prepare(at); s != Status::ok) return {s, {}};
                 continue;
             }
             if (input) {
-                if (auto s = parse_au(); s != Status::ok) return {s, {}};
+                if (auto s = parse_au(at); s != Status::ok) return {s, {}};
                 continue;
             }
             if (!closed) return {Status::need_input, {}};
@@ -564,7 +598,8 @@ DecoderPushResult DecoderSession::push(DecoderInput input) {
             if (r.status != Status::ok) {
                 s.failed = true;
                 s.diag.epoch = s.epoch;
-                s.diag.access_unit = s.next_au;
+                // Completing the previous AU can consume the first frame of the next.
+                s.diag.access_unit = s.next_au + s.input.has_value();
             }
         }
         s.next_offset = origin + r.consumed_bytes;
@@ -576,9 +611,10 @@ DecoderPushResult DecoderSession::push(DecoderInput input) {
 }
 DecoderReceiveResult DecoderSession::receive() {
     auto& s = *state_;
-    try { return s.receive(); }
+    ReceiveLocation at;
+    try { return s.receive(at); }
     catch (const std::bad_alloc&) {
-        return {s.fail(Status::out_of_memory, Stage::input, 0, s.next_offset, s.next_au, s.next_sample), {}};
+        return {s.fail(Status::out_of_memory, at.stage, 0, at.offset, at.au, at.sample), {}};
     }
 }
 DecoderStatus DecoderSession::finish() noexcept {

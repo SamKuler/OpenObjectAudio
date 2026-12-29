@@ -47,6 +47,7 @@ namespace {
 using lifetime::view;
 ooa_api_v1 api{};
 constexpr uint64_t epoch = (uint64_t{1} << 32) + 7;
+constexpr uint64_t source_offset = (uint64_t{1} << 33) + 91;
 constexpr uint32_t au_samples = 1536, decoder_tail = 1152;
 constexpr int64_t first_sample = -577;
 constexpr float untouched = 43.f;
@@ -68,25 +69,49 @@ Frames decode(const char* path) {
     CHECK(!bytes.empty());
     auto config = view<ooa_decoder_config>();
     config.intent = OOA_COMPLETE_SCENE;
-    config.epoch = epoch;
+    config.epoch = epoch - 1;
     ooa_decoder* decoder{};
     CHECK(api.decoder_create(&config, &decoder) == OOA_OK);
     auto input = view<ooa_input>();
-    input.epoch = epoch;
+    input.epoch = config.epoch;
+    input.offset_known = 1;
+    input.source_byte_offset = source_offset;
     input.bytes = bytes.data();
     input.byte_count = bytes.size();
     uint64_t consumed{};
-    CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == bytes.size());
-    CHECK(api.decoder_finish(decoder) == OOA_OK);
     ooa_frame* empty{};
-    CHECK(api.decoder_receive(decoder, &empty) == OOA_CONFIG_CHANGED && !empty);
-    auto pending = view<ooa_stream_config>();
-    CHECK(api.decoder_pending_config(decoder, &pending) == OOA_OK);
-    CHECK(api.decoder_accept_config(decoder, pending.config_id, epoch) == OOA_OK);
+    const auto submit = [&] {
+        CHECK(api.decoder_push(decoder, &input, &consumed) == OOA_OK && consumed == bytes.size());
+        CHECK(api.decoder_finish(decoder) == OOA_OK);
+        CHECK(api.decoder_receive(decoder, &empty) == OOA_CONFIG_CHANGED && !empty);
+        auto pending = view<ooa_stream_config>();
+        CHECK(api.decoder_pending_config(decoder, &pending) == OOA_OK);
+        CHECK(api.decoder_accept_config(decoder, pending.config_id, input.epoch) == OOA_OK);
+    };
+    submit();
+    ooa_frame* held{};
+    CHECK(api.decoder_receive(decoder, &held) == OOA_OK && held);
+    // The signal tail belongs to the last AU, even after the input cursor has reached EOF.
+    fail_next = true;
+    CHECK(api.decoder_receive(decoder, &empty) == OOA_OUT_OF_MEMORY && !empty && !fail_next);
+    auto diag = view<ooa_diagnostic>();
+    CHECK(api.decoder_diagnostic(decoder, &diag) == OOA_OK && diag.status == OOA_OUT_OF_MEMORY &&
+          diag.stage == OOA_STAGE_RECONSTRUCTION && diag.epoch == input.epoch &&
+          diag.byte_known && diag.source_byte_offset == source_offset && diag.au_known && diag.access_unit == 0 &&
+          diag.sample_known && diag.sample == first_sample + au_samples);
+    CHECK(api.decoder_receive(decoder, &empty) == OOA_INVALID_STATE && !empty);
+    input.epoch = epoch;
+    CHECK(api.decoder_reset(decoder, epoch) == OOA_OK);
+    submit();
     Frames frames{};
     for (auto& frame : frames) CHECK(api.decoder_receive(decoder, &frame) == OOA_OK && frame);
     CHECK(api.decoder_receive(decoder, &empty) == OOA_END && !empty);
     api.decoder_destroy(decoder);
+    auto before = view<ooa_signal_view>(), after = view<ooa_signal_view>();
+    CHECK(api.frame_signal(held, 0, &before) == OOA_OK && api.frame_signal(frames.front(), 0, &after) == OOA_OK);
+    CHECK(before.sample_count == au_samples && after.sample_count == au_samples &&
+          std::equal(before.samples, before.samples + au_samples, after.samples));
+    api.frame_release(held);
     return frames;
 }
 
