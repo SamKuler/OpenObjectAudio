@@ -30,6 +30,43 @@ void* operator new(std::size_t size) {
 void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
+// An empty decoder queue allocates on some standard libraries. Exercise
+// each allocation, including a failure after the first programme reset.
+void test_ac4_reset(const ooa_api_v1& api) {
+    ooa_ac4_config configs[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        configs[i].struct_size = sizeof(ooa_ac4_config);
+        configs[i].input_mode = OOA_BYTE_STREAM;
+        configs[i].required_flags = OOA_AC4_PRESENTATION_ID;
+        configs[i].presentation = i;
+        configs[i].epoch = 79;
+    }
+    ooa_ac4_playback* p{};
+    CHECK(api.ac4_playback_create({configs, 2, sizeof(ooa_ac4_config)}, &p) == OOA_OK);
+    constexpr uint8_t sync[]{0xac, 0x40};
+    ooa_ac4_interval interval{sizeof(interval)};
+    uint32_t used{};
+    CHECK(api.ac4_playback_push(p, sync, sizeof(sync), &used, &interval) == OOA_NEED_INPUT && used == sizeof(sync));
+    ooa_diagnostic diag{sizeof(diag)};
+    for (int allocation = 0;; ++allocation) {
+        allocations_before_failure = allocation;
+        const auto status = api.ac4_playback_reset(p, 80);
+        if (std::exchange(allocations_before_failure, -1) >= 0) {
+            CHECK(status == OOA_OK);
+            break;
+        }
+        CHECK(status == OOA_OUT_OF_MEMORY);
+        CHECK(api.ac4_playback_diagnostic(p, &diag) == OOA_OK && diag.status == status &&
+              diag.stage == OOA_STAGE_INPUT && diag.element_known && diag.element_index < 2 &&
+              !diag.byte_known && !diag.au_known);
+        CHECK(api.ac4_playback_push(p, sync, sizeof(sync), &used, &interval) == status && used == 0);
+        CHECK(api.ac4_playback_finish(p, &interval) == status);
+    }
+    CHECK(api.ac4_playback_diagnostic(p, &diag) == OOA_OK && diag.status == OOA_OK);
+    CHECK(api.ac4_playback_finish(p, &interval) == OOA_END);
+    api.ac4_playback_destroy(p);
+}
+
 // Sweep the allocations in one receive until the C delivery step fails.
 // Earlier failures belong to the decoder itself and retain its stage.
 void test_delivery(const ooa_api_v1& api, const uint8_t (&bytes)[128], bool pending) {
@@ -181,6 +218,9 @@ int main(int argc, char** argv) {
         CHECK(api.renderer_process(renderer, frame, &out, &result) == OOA_OK && left == sample && right == 0);
         api.renderer_destroy(renderer);
     }
+    query.feature = OOA_CAP_AC4_PLAYBACK;
+    CHECK(api.query_capability(&query, &cap) == OOA_OK);
+    if (cap.supported) test_ac4_reset(api);
     query.feature = OOA_CAP_DECODE;
     CHECK(api.query_capability(&query, &cap) == OOA_OK);
     if (cap.supported) {

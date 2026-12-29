@@ -628,13 +628,25 @@ ooa_status OOA_CALL ac4_finish(ooa_ac4_reader* reader, ooa_ac4_block* out) noexc
 
 ooa_status OOA_CALL ac4_reset(ooa_ac4_reader* reader, uint64_t epoch) noexcept {
     if (!reader) return OOA_INVALID_ARGUMENT;
-    const auto config = reader->config;
-    auto layout = std::move(reader->trim_layout);
-    *reader = {};
-    reader->trim_layout = std::move(layout);
-    reader->configure(config);
-    reader->config.epoch = epoch;
-    return OOA_OK;
+    const auto status = guarded([&] {
+        // An empty decoder queue can allocate. Keep the old grid until construction succeeds.
+        ooa_ac4_reader fresh{};
+        const auto config = reader->config;
+        fresh.trim_layout = std::move(reader->trim_layout);
+        *reader = std::move(fresh);
+        reader->configure(config);
+        reader->config.epoch = epoch;
+        return OOA_OK;
+    });
+    if (status != OOA_OK) {
+        auto& d = reader->diagnostic;
+        d = {};
+        d.status = status;
+        d.stage = OOA_STAGE_INPUT;
+        d.epoch = reader->config.epoch;
+        d.message = "AC-4 reset failed";
+    }
+    return status;
 }
 
 ooa_status OOA_CALL ac4_diagnostic(const ooa_ac4_reader* reader, ooa_diagnostic* out) noexcept {
@@ -820,7 +832,7 @@ ooa_status OOA_CALL ac4_playback_reset(ooa_ac4_playback* p, uint64_t epoch) noex
     if (!p) return OOA_INVALID_ARGUMENT;
 #ifdef OOA_HAVE_AC4_ASF
     for (auto& program : p->programs) {
-        ac4_reset(program.reader.get(), epoch);
+        if (ac4_reset(program.reader.get(), epoch) != OOA_OK) return program_error(*p, program);
         program.ready.clear();
         program.borrowed = 0;
     }
