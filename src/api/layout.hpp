@@ -225,6 +225,14 @@ OOA_LAYOUT(ooa_render_config,
 OOA_LAYOUT(ooa_audio_buffer,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(channel_count), OOA_FIELD_END(frame_capacity), OOA_FIELD_END(planes),
     OOA_FIELD_END(sample_strides))
+OOA_LAYOUT(ooa_frame_render_query,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(mode), OOA_FIELD_END(render), OOA_FIELD_END(oar))
+OOA_LAYOUT(ooa_frame_render_info,
+    OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
+    OOA_FIELD_END(support), OOA_FIELD_END(status), OOA_FIELD_END(stage), OOA_FIELD_END(detail),
+    OOA_FIELD_END(channel_count), OOA_FIELD_END(delay_samples), OOA_FIELD_END(native_profile_known),
+    OOA_FIELD_END(native_profile), OOA_FIELD_END(element_known), OOA_FIELD_END(slot_known),
+    OOA_FIELD_END(issue_known), OOA_FIELD_END(native_issue), OOA_FIELD_END(element_index), OOA_FIELD_END(slot_index))
 OOA_LAYOUT(ooa_render_result,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(written_size), OOA_FIELD_END(required_size),
     OOA_FIELD_END(required_frames), OOA_FIELD_END(committed_frames), OOA_FIELD_END(output_frames),
@@ -324,7 +332,8 @@ OOA_LAYOUT(ooa_api_v1,
     OOA_FIELD_END(truehd_feed_deliver), OOA_FIELD_END(truehd_feed_fail), OOA_FIELD_END(truehd_feed_cancel),
     OOA_FIELD_END(truehd_feed_drop_from), OOA_FIELD_END(truehd_feed_next_unit), OOA_FIELD_END(truehd_feed_info),
     OOA_FIELD_END(truehd_add_head_pose), OOA_FIELD_END(ac4_slot_gains),
-    OOA_FIELD_END(adm_serial_set_object_controls), OOA_FIELD_END(oar_set_speaker_target))
+    OOA_FIELD_END(adm_serial_set_object_controls), OOA_FIELD_END(oar_set_speaker_target),
+    OOA_FIELD_END(query_frame_render))
 OOA_LAYOUT(ooa_truehd_feed_config,
     OOA_FIELD_END(struct_size), OOA_FIELD_END(window), OOA_FIELD_END(max_attempts),
     OOA_FIELD_END(max_segment_bytes))

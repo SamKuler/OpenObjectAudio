@@ -1,6 +1,6 @@
 # 宿主接口与文件工具
 
-库版本 0.3.0，开发函数表 ABI 1.134。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
+库版本 0.3.0，开发函数表 ABI 1.135。接口处于预发布验证阶段，稳定兼容承诺按[路线图](ROADMAP.md)的发布门槛冻结。
 
 [文件接口](FILE_IO.md)支持 E-AC-3/JOC 与 TrueHD 的裸流、Matroska、普通及分片 MP4。独立组件 `libooa_io` 提供音轨选择、PCM 读取、精确定位、TrueHD 索引复用和 WAV 导出。文件 ABI 1.2 增加 [AC-4、DTS ExSS 混音和 DTS-HD 分支播放](FILE_IO.md#文件混音与分支播放)。
 
@@ -44,6 +44,26 @@ cmake --install /tmp/ooa-build --prefix /tmp/ooa-install
 该表针对无标志、未指定算法的构建查询。加入 `required_flags` 后，`OOA_UNSUPPORTED` 也可表示标志组合超出范围。结构容量、版本和参数错误按原状态处理。具体码流、对象属性和目标布局由解码与渲染入口按实际输入判断。
 
 `ooa capabilities` 和 Python 的 `capability_report()` 保留 `features` 布尔表，另以 `unrecognized_features` 按编号顺序列出运行库无法识别的查询。这些项在布尔表中仍为 `false`。例如旧库尚未定义某项编码工具时，宿主可提示升级库。已识别但关闭的工具可提示检查构建选项。
+
+## 单帧渲染能力
+
+ABI 1.135 在函数表末尾追加 `query_frame_render`。选择节目后，从解码器取得待播放的帧。将它和实际输出配置交给工作线程，比较不同目标的准入结果。调用方持有帧引用直至返回，各线程独立提供配置和结果缓冲。
+
+```c
+ooa_frame_render_query q = {sizeof(q), OOA_TRY_PROCESS, &config, NULL};
+ooa_frame_render_info info = {.struct_size = sizeof(info)};
+ooa_status status = api.query_frame_render(frame, &q, &info);
+```
+
+场景和原生 OAMD 使用与 `renderer_create` 相同的 `ooa_render_config`，包括帧的采样率、epoch、布局和算法。IAMF 使用 `q.oar` 传入 `ooa_oar_config`，`q.render` 留空。`OOA_TRY_PROCESS` 新建独立渲染器，运行一帧并丢弃 PCM。`OOA_TRY_PREPARE` 仅检查原生 OAMD 扬声器的计划准备，保留执行阶段的独立错误处理。
+
+| `status == OOA_OK` 时的 `info.support` | 宿主使用方式 |
+| --- | --- |
+| `OOA_SUPPORT_YES` | 读取输出路数、延迟和有效的原生算法 ID |
+| `OOA_SUPPORT_NO` | 根据 `info.status`、`stage`、`detail` 和有效的元素、槽位、问题编号定位拒绝原因 |
+| `OOA_SUPPORT_UNKNOWN` | 处理未绑定声源、缺少前驱属性或状态不足，恢复后用新帧重新判断 |
+
+函数直接返回的错误包括查询参数、结构前缀、分配和后端故障。短输出先按 `written_size` 核对字段。查询可能与实际渲染同样耗时，适合打开文件或改变布局时执行。结论只覆盖给定帧的冷启动条件。连续播放还要处理跨帧历史、配置变化和排空；启动或切换时需要预滚动的算法见[播放约束](PROFILE.md#宿主操作与实际消费者)。
 
 ## JOC 环绕相位
 

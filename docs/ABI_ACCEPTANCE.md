@@ -1,6 +1,6 @@
 # libooa C ABI 验收
 
-0.3.0 的 ABI 1.134 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
+0.3.0 的 ABI 1.135 处于开发预览。下表按 [API 设计第 10 节](API_DESIGN.md#10-abi-冻结前的验收)核对可执行测试，范围以[公开头文件](../include/ooa/ooa.h)和[宿主契约](HOST_API.md)为准。表中“已覆盖”指所列实现有对应行为测试。正式冻结还需要在[支持平台](PROFILE.md#支持平台)上以同一候选版本验收，并由两个实际消费者验证待冻结的接口与行为。
 
 ## 逐项核对
 
@@ -13,10 +13,14 @@
 | 时间 | [旧表流测试](../tests/abi/1.5/stream.cpp)从 90 kHz 时钟的 `2^53 + 1` tick 起步，以 720 kHz 整数时钟核对 48 kHz 帧时间。[原生时序](../tests/c_api_metadata_tests.cpp)核对 JOC 配置 0…4 的负起点、尾长与有效区间。[渲染测试](../tests/oamd_renderer_tests.cpp)覆盖跨帧斜坡，[场景 C 测试](../tests/scene_c_api_tests.c)覆盖时钟极值附近的单样本变化。[CLI](../tests/cli_tests.py)将同一 3072 样本输入的两种 MP4 编辑分别与原始 PCM 切片比较，并测 Matroska 整块裁剪和 raw 内容长度未知。 | 已覆盖所列时基和裁剪场景。容器裁剪归宿主，解码器交付 codec 有效区间。 |
 | 增益 | [旧表流测试](../tests/abi/1.5/stream.cpp)为同一 JOC 数据设置 `x=5, y=0`。两种策略分别给出 2 和 1，核对 `frame_gain`、reset 后的记录、两路 PCM 的 2 倍幅度关系及各自折叠到立体声的 0.5 系数。尾帧只带后端记录。[重构向量](../tests/joc_signal_decoder_tests.cpp)另测增益变化与 LFE。 | 已覆盖该组合。后端 DRC、target level 和 heavy compression 的公开记录对应关闭状态。可变增益斜坡与 LFE 的独立数值对照位于重构组件层。 |
 | 布局 | [C11 宿主](../tests/c_api_tests.c)核对 2、6、8、10 等实际缓冲、短容量零提交和原帧重试。[扬声器几何](../tests/renderer_tests.cpp)和 [CLI](../tests/cli_tests.py)区分侧、后、顶前、顶侧方向。[计划执行](../tests/oamd_plan_c_api_tests.cpp)对照 14 种具名布局与 64 路自定义阵列的平面及交错输出。 | 已覆盖离线 PCM。物理设备与接线由宿主验收。 |
-| 语义 | [元数据与诊断](../tests/c_api_metadata_tests.cpp)分别触发未知 OAMD 元素、未支持版本、损坏 AU、截断输入和绑定缺口。检查模式保留可解析的独立载荷及原始位位置，严格模式拒绝缺少必要语义的场景。[解码会话](../tests/decoder_session_tests.cpp)核对部分可解析的输入。 | 部分覆盖。未知元素以 `OOA_UNSUPPORTED` 和 `OOA_ISSUE_UNKNOWN_ELEMENT` 表示。[构建能力查询](HOST_API.md#构建能力查询)按返回状态和 `supported` 区分可用、关闭和运行库无法识别。具体流和渲染组合的三态准入仍待定型。表列[排除项](PROFILE.md#排除项与诊断)已用合成输入经 C 接口验证，其他编码链的组合输入与诊断优先级仍需外部语料。 |
+| 语义 | [元数据与诊断](../tests/c_api_metadata_tests.cpp)分别触发未知 OAMD 元素、未支持版本、损坏 AU、截断输入和绑定缺口。检查模式保留可解析的独立载荷及原始位位置，严格模式拒绝缺少必要语义的场景。[解码会话](../tests/decoder_session_tests.cpp)核对部分可解析的输入。 | 部分覆盖。未知元素以 `OOA_UNSUPPORTED` 和 `OOA_ISSUE_UNKNOWN_ELEMENT` 表示。[构建能力查询](HOST_API.md#构建能力查询)按返回状态和 `supported` 区分可用、关闭和运行库无法识别。[单帧试算](HOST_API.md#单帧渲染能力)按实际目标和帧报告三态，跨帧行为由会话测试覆盖。表列[排除项](PROFILE.md#排除项与诊断)已用合成输入经 C 接口验证，其他编码链的组合输入与诊断优先级仍需外部语料。 |
 | 生命周期 | [解码会话](../tests/decoder_session_tests.cpp)、[C11 宿主](../tests/c_api_tests.c)、[播放宿主](../tests/player_host.c)和 [Python](../tests/python_wrapper_tests.py)覆盖首次配置、错误 ID、重复 finish、EOF 与待确认配置并存、连续两次配置变化、过期 epoch、seek 和重置。取消及故障恢复见[持续流测试](../tests/STREAM_LIFETIME.md)。 | 已覆盖这些状态序列。新计划的失效、生产端销毁后重放和容量重试见[计划测试](../tests/oamd_plan_c_api_tests.cpp)。 |
 | 节目与空间上下文 | [C11 宿主](../tests/c_api_tests.c)选择两个可辨识节目，[Python](../tests/python_wrapper_tests.py)对照 PCM 并请求缺席节目。[场景 C 测试](../tests/scene_c_api_tests.c)区分参考屏幕和重放屏幕，[几何测试](../tests/renderer_tests.cpp)对照名义与实装方向，[OAMD 坐标测试](../tests/oamd_coordinates_tests.cpp)覆盖缺失必要屏幕。 | [C 表回放](../tests/c_api_metadata_tests.cpp)验证 OAMD 缺少屏幕时零提交、保留缓冲、重置诊断，拒绝实装方位偏差。补齐屏幕后以反序 5.1.2 重放原帧，逐样本核对八路增益与首段斜坡。覆盖所列离线上下文。 |
 | 故障注入 | [旧表流测试](../tests/abi/1.5/stream.cpp)在交付首帧后，分别注入超长 AU、CRC 错误与 OAMD 保留字段。核对输入、基础解码与绑定阶段的消费计数、诊断位置、错误后拒绝、reset 后完整重放及销毁后首帧的借用 PCM。[分配失败](../tests/c_api_allocation_tests.cpp)核对消费和提交计数。[场景 C 测试](../tests/scene_c_api_tests.c)注入处理和尾部数值溢出，检查整块弃用与重置。 | 已覆盖这些故障及恢复路径。 |
+
+## 核心 ABI 1.135
+
+`query_frame_render` 追加在 `oar_set_speaker_target` 后。[原生渲染](../tests/c_api_tests.c)对同一 ISF 帧试算五种 9.1.6 算法，核对实际输出与拒绝槽位。[场景测试](../tests/scene_c_api_tests.c)覆盖关闭后端、epoch、计划模式和短结构；[IAMF](../tests/iamf_c_api_tests.c)核对输出声道与滤波延迟；[ACE](../tests/dts_ace_host_tests.c)验证未绑定输入返回信息不足。
 
 ## 核心 ABI 1.134 与文件 ABI 1.7
 

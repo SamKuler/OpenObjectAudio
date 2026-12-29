@@ -151,7 +151,7 @@ create/receive 的输出 handle 指针必须有效，调用一开始将 `*out` �
 2. **流能力**：已识别 codec/version/profile、采样率、presentation、工具集、实际要求、每阶段状态与缺口。
 3. **渲染组合能力**：输入元素/属性集合、输出实际布局、增益策略和执行模式共同准入。
 
-`query_capability` 接受带 domain 和可选流/渲染描述的查询，返回有类型结果。初始 domain 为 build、decode、render；每项可报告 supported、unsupported、unknown 和约束。能力发现只查询内建适配器，保持在普通函数调用范围。
+`query_capability` 查询构建。节目和流参数由解码器报告，工作线程可借用已解码的不可变帧，调用 [`query_frame_render`](HOST_API.md#单帧渲染能力) 试算目标布局和算法。查询区分支持、拒绝、信息不足，并保留实际失败阶段及元素或槽位。
 
 静态查询的 supported 表示该配置受实现接受；该文件的完整处理结果还需运行时阶段报告。每帧携带实际发生的 loss/concealment、未解释关键属性和绑定状态，宿主可据此维持严格要求。
 

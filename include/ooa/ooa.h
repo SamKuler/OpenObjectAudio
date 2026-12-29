@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 #define OOA_ABI_MAJOR 1u
-#define OOA_ABI_MINOR 134u
+#define OOA_ABI_MINOR 135u
 typedef int32_t ooa_status;
 enum {
     OOA_OK = 0,
@@ -1277,6 +1277,27 @@ typedef struct {
     OOA_OUT_HEADER;
     uint32_t channel_count, delay_samples, tail_samples, position_update_samples;
 } ooa_oar_info;
+
+/* ABI 1.135. Pass exactly one configuration. mode selects a fresh worker
+   renderer or the OAMD loudspeaker plan path. Both use the frame's actual
+   elements and controls. All pointers are borrowed for this call only. */
+enum { OOA_TRY_PROCESS, OOA_TRY_PREPARE };
+typedef struct {
+    uint32_t struct_size, mode;
+    const ooa_render_config* render;
+    const ooa_oar_config* oar;
+} ooa_frame_render_query;
+enum { OOA_SUPPORT_UNKNOWN, OOA_SUPPORT_YES, OOA_SUPPORT_NO };
+typedef struct {
+    OOA_OUT_HEADER;
+    uint32_t support;
+    ooa_status status; /* renderer status; UNKNOWN includes unresolved binding */
+    uint32_t stage;
+    int32_t detail;
+    uint32_t channel_count, delay_samples, native_profile_known, native_profile;
+    uint32_t element_known, slot_known, issue_known, native_issue;
+    uint64_t element_index, slot_index;
+} ooa_frame_render_info;
 typedef struct {
     OOA_OUT_HEADER;
     const char* name;
@@ -3432,6 +3453,13 @@ typedef struct {
        and oar_channel (old channel names expire) before the next block.
        The frame clock is unchanged. Failure keeps the old target. */
     ooa_status(OOA_CALL* oar_set_speaker_target)(ooa_renderer*, uint32_t target, const ooa_frame* previous);
+    /* ABI 1.135. Worker only, potentially as expensive as one render.
+       A fresh renderer tries one immutable frame without advancing any live
+       instance. Read info on OOA_OK. YES covers this frame from cold start,
+       not future input or real-time safety. NO includes invalid combinations.
+       Missing binding or history yields UNKNOWN. Allocation, backend and ABI
+       failures are returned directly. Output counts are valid on YES. */
+    ooa_status(OOA_CALL* query_frame_render)(const ooa_frame*, const ooa_frame_render_query*, ooa_frame_render_info*);
 } ooa_api_v1;
 OOA_PUBLIC ooa_status OOA_CALL ooa_get_api(uint32_t required_major, uint32_t minimum_minor, uint32_t table_size,
                                            void* out_table);

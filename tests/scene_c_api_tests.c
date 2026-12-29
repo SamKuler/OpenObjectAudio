@@ -283,6 +283,34 @@ static void test_gain_smoothing(void) {
     old.struct_size = coefficient_end - 1;
     CHECK(api.frame_element(second, 0, &old) == OOA_ABI_MISMATCH && old.gain_smoothing == -1);
 
+#if OOA_ABI_MINOR >= 135
+    if (api.abi_minor >= 135) {
+        ooa_render_config target = INIT(ooa_render_config);
+        target.sample_rate = desc.sample_rate;
+        target.layout = OOA_STEREO;
+        ooa_frame_render_query q = {sizeof(q), OOA_TRY_PROCESS, &target, NULL};
+        ooa_frame_render_info a = INIT(ooa_frame_render_info);
+        CHECK(api.query_frame_render(first, &q, &a) == OOA_OK);
+        if (supported(OOA_CAP_SCENE_RENDER)) {
+            CHECK(a.support == OOA_SUPPORT_YES && a.status == OOA_OK && a.channel_count == 2);
+            target.epoch = 1;
+            CHECK(api.query_frame_render(first, &q, &a) == OOA_OK && a.support == OOA_SUPPORT_NO &&
+                  a.status == OOA_INVALID_ARGUMENT && !a.channel_count);
+            target.epoch = 0;
+        } else {
+            CHECK(a.support == OOA_SUPPORT_NO && a.status == OOA_UNSUPPORTED);
+        }
+        q.mode = OOA_TRY_PREPARE;
+        a.struct_size = offsetof(ooa_frame_render_info, detail) - 1;
+        a.stage = UINT32_MAX;
+        CHECK(api.query_frame_render(first, &q, &a) == OOA_OK && a.support == OOA_SUPPORT_NO &&
+              a.status == OOA_UNSUPPORTED && a.stage == UINT32_MAX &&
+              a.written_size == offsetof(ooa_frame_render_info, stage));
+        q.struct_size = offsetof(ooa_frame_render_query, render) + sizeof(q.render) - 1;
+        CHECK(api.query_frame_render(first, &q, &a) == OOA_ABI_MISMATCH);
+    }
+#endif
+
     if (supported(OOA_CAP_SCENE_RENDER)) {
         ooa_render_config config = INIT(ooa_render_config);
         config.profile = OOA_SCENE_PROFILE;

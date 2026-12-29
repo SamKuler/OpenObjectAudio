@@ -303,6 +303,14 @@ static void render_surround(const ooa_frame* frame, const ooa_dts_config* source
     const ooa_status status = api.renderer_process(renderer, frame, &buffer, &result);
     if (expected_mask(source) != (1u << channels) - 1) {
         CHECK(status == OOA_BINDING_UNRESOLVED && !result.output_frames);
+#if OOA_ABI_MINOR >= 135
+        if (api.abi_minor >= 135) {
+            const ooa_frame_render_query q = {sizeof(q), OOA_TRY_PROCESS, &cfg, NULL};
+            ooa_frame_render_info a = INIT(ooa_frame_render_info);
+            CHECK(api.query_frame_render(frame, &q, &a) == OOA_OK && a.support == OOA_SUPPORT_UNKNOWN &&
+                  a.status == OOA_BINDING_UNRESOLVED && a.stage == OOA_STAGE_BINDING);
+        }
+#endif
         ooa_diagnostic diag = INIT(ooa_diagnostic);
         CHECK(api.renderer_diagnostic(renderer, &diag) == OOA_OK && diag.status == OOA_BINDING_UNRESOLVED);
         CHECK(diag.stage == OOA_STAGE_BINDING && diag.epoch == source->epoch);

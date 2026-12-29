@@ -280,6 +280,17 @@ static ooa_renderer* create_renderer(uint32_t target, const ooa_frame* first, oo
     ooa_renderer* renderer = NULL;
     CHECK(api.oar_create(&config, first, &renderer, NULL) == OOA_OK && renderer);
     CHECK(api.oar_info(renderer, info) == OOA_OK);
+#if OOA_ABI_MINOR >= 135
+    if (api.abi_minor >= 135) {
+        ooa_frame_render_query q = {sizeof(q), OOA_TRY_PROCESS, NULL, &config};
+        ooa_frame_render_info a = INIT(ooa_frame_render_info);
+        CHECK(api.query_frame_render(first, &q, &a) == OOA_OK && a.support == OOA_SUPPORT_YES &&
+              a.channel_count == info->channel_count && a.delay_samples == info->delay_samples);
+        q.mode = OOA_TRY_PREPARE;
+        CHECK(api.query_frame_render(first, &q, &a) == OOA_OK && a.support == OOA_SUPPORT_NO &&
+              a.status == OOA_UNSUPPORTED);
+    }
+#endif
     return renderer;
 }
 

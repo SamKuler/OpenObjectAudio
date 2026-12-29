@@ -176,6 +176,9 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 119
                            offsetof(ooa_api_v1, oar_set_speaker_target) + sizeof(api.oar_set_speaker_target),
 #endif
+#if OOA_ABI_MINOR >= 135
+                           offsetof(ooa_api_v1, query_frame_render) + sizeof(api.query_frame_render),
+#endif
     };
     for (size_t i = 0; i + 1 < sizeof(ends) / sizeof(ends[0]); ++i) {
         for (size_t cap = ends[i]; cap < ends[i + 1]; ++cap) {
@@ -245,6 +248,10 @@ static void test_prefix(void) {
 #if OOA_ABI_MINOR >= 119
             if (ends[i] >= offsetof(ooa_api_v1, oar_set_speaker_target))
                 CHECK(copied.adm_serial_set_object_controls == api.adm_serial_set_object_controls);
+#endif
+#if OOA_ABI_MINOR >= 135
+            if (ends[i] >= offsetof(ooa_api_v1, query_frame_render))
+                CHECK(copied.oar_set_speaker_target == api.oar_set_speaker_target);
 #endif
             for (size_t j = ends[i]; j < sizeof(storage); ++j) CHECK(storage[j] == 0xcc);
         }
@@ -585,6 +592,15 @@ static void test_native_9_1_6_pcm(const ooa_frame* frame, const ooa_frame_info* 
                                 OOA_NATIVE_RENDER_OOA_ISF_REFERENCE_V1};
     for (size_t p = 0; p < sizeof(refused) / sizeof(refused[0]); ++p) {
         config.native_profile = refused[p];
+#if OOA_ABI_MINOR >= 135
+        for (uint32_t mode = OOA_TRY_PROCESS; mode <= OOA_TRY_PREPARE; ++mode) {
+            ooa_frame_render_query q = {sizeof(q), mode, &config, NULL};
+            ooa_frame_render_info a = INIT(ooa_frame_render_info);
+            CHECK(api.query_frame_render(frame, &q, &a) == OOA_OK && a.support == OOA_SUPPORT_NO &&
+                  a.status == OOA_UNSUPPORTED && a.stage == OOA_STAGE_OAMD_RENDER && a.slot_known &&
+                  a.slot_index == 1 && !a.channel_count);
+        }
+#endif
         ooa_renderer* renderer = NULL;
         CHECK(api.renderer_create(&config, &renderer) == OOA_OK && renderer);
         ooa_render_result result = INIT(ooa_render_result);
@@ -598,6 +614,15 @@ static void test_native_9_1_6_pcm(const ooa_frame* frame, const ooa_frame_info* 
         if (cases[p].profile == ISF_OVERLAP && api.abi_minor < 93) continue;
         config.native_profile = cases[p].profile;
         const double* gains = cases[p].gains;
+#if OOA_ABI_MINOR >= 135
+        for (uint32_t mode = OOA_TRY_PROCESS; mode <= OOA_TRY_PREPARE; ++mode) {
+            ooa_frame_render_query q = {sizeof(q), mode, &config, NULL};
+            ooa_frame_render_info a = INIT(ooa_frame_render_info);
+            CHECK(api.query_frame_render(frame, &q, &a) == OOA_OK && a.support == OOA_SUPPORT_YES &&
+                  a.status == OOA_OK && a.channel_count == channels && a.native_profile_known &&
+                  a.native_profile == config.native_profile);
+        }
+#endif
         ooa_renderer* renderer = NULL;
         CHECK(api.renderer_create(&config, &renderer) == OOA_OK && renderer);
         ooa_render_result result = INIT(ooa_render_result);

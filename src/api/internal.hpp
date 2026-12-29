@@ -159,6 +159,7 @@ ooa_status OOA_CALL renderer_create(const ooa_render_config*, ooa_renderer**) no
 void OOA_CALL renderer_destroy(ooa_renderer*) noexcept;
 ooa_status OOA_CALL render_plan_create(ooa_render_plan**) noexcept;
 void OOA_CALL render_plan_destroy(ooa_render_plan*) noexcept;
+ooa_status OOA_CALL query_frame_render(const ooa_frame*, const ooa_frame_render_query*, ooa_frame_render_info*) noexcept;
 ooa_status OOA_CALL renderer_prepare(ooa_renderer*, const ooa_frame*, ooa_render_plan*, ooa_render_result*) noexcept;
 ooa_status OOA_CALL render_plan_execute(const ooa_render_plan*, const ooa_audio_buffer*, ooa_render_result*) noexcept;
 ooa_status OOA_CALL renderer_process(ooa_renderer*, const ooa_frame*, const ooa_audio_buffer*,
