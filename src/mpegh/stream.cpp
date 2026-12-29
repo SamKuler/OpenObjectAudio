@@ -175,6 +175,7 @@ Error channel_config(BitReader& bits, bool sbr, unsigned signals, unsigned free_
         return "truncated MPEG-H core config";
     if (sbr && !skip_sbr(bits)) return "truncated MPEG-H SBR config";
     element.plain = !tools && !enhanced && !sbr;
+    element.full_band_lpd_only = tools == 2 && !enhanced && !sbr;
     if (!pair) return {};
     if (sbr) {
         unsigned stereo;
@@ -198,6 +199,7 @@ Error channel_config(BitReader& bits, bool sbr, unsigned signals, unsigned free_
     bool lpd{};
     if (!sbr && !flag(bits, lpd)) return "truncated MPEG-H LPD stereo flag";
     element.plain &= !lpd;
+    element.full_band_lpd_only &= !lpd;
     return {};
 }
 

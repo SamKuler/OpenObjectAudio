@@ -35,6 +35,7 @@ struct MpeghChannelElement {
     Type type{};
     unsigned shift{}; // Free slots skipped when assigning the second signal of a pair.
     bool plain{}; // No extra core, SBR or LPD tools.
+    bool full_band_lpd_only{}; // Only fullBandLpd is enabled.
 };
 
 // Location of the extension configuration within the configuration payload.
