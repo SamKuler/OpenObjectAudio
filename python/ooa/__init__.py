@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from .dts import DtsUhdSync, UhdAdjustment
     from .io import FileInfo, FilePcm, PcmCursor, RenderedFile, _FileIO
     from .mpegh import MpeghReader
+    from .render import FrameRenderInfo
+    from .scene import NativeFrame, SceneFrame
     from .truehd import SegmentFeed, TruehdReader
 
 __all__ = ["Library", "Decoder", "StreamConfig", "Frame", "Speaker", "Error", "CapabilityError",
@@ -368,7 +370,7 @@ TABLE = [
     ("truehd_add_head_pose", (I32, P, P), 106),
     ("ac4_slot_gains", (I32, U32, P, U32, U32, P, U32), 109),
     ("adm_serial_set_object_controls", (I32, P, P, U32, P), 117),
-    ("oar_set_speaker_target", None, 119)]
+    ("oar_set_speaker_target", None, 119), ("query_frame_render", (I32, P, P, P), 135)]
 
 
 class Table(C.Structure):
@@ -1565,7 +1567,7 @@ class Library:
                  dts_target_loudness: float | None = None, dts_drc: str | None = None,
                  hoa_playback_distance_m: float = 0.0, point_panner: str = "ear",
                  adm_cartesian: str = "polar"):
-        """A renderer for a named layout or an ordered sequence of OAMD speakers. See ooa.render.Renderer."""
+        """Create a renderer for a preset or ordered speaker array. See ooa.render.Renderer."""
         from .render import Renderer
         return Renderer(self, layout, sample_rate=sample_rate, epoch=epoch, profile=profile,
                         native_profile=native_profile, cold_start_first_target=cold_start_first_target,
@@ -1575,6 +1577,18 @@ class Library:
                         dts_target_loudness=dts_target_loudness, dts_drc=dts_drc,
                         hoa_playback_distance_m=hoa_playback_distance_m, point_panner=point_panner,
                         adm_cartesian=adm_cartesian)
+
+    def query_frame_render(self, frame: NativeFrame | SceneFrame, layout: str | Sequence[Speaker], *,
+                           mode: str = "process", profile: str = "scene", **options) -> FrameRenderInfo:
+        """Try one immutable frame on a fresh worker renderer (ABI 1.135).
+
+        For scene and oamd, options match renderer() and default to the frame's
+        sample rate and epoch. For oar, use an original IAMF frame and
+        ooa.iamf.OarRenderer options. mode="prepare" tries a native OAMD
+        speaker plan. A successful query covers this cold start only.
+        """
+        from .render import _query_frame_render
+        return _query_frame_render(self, frame, layout, mode, profile, options)
 
     def binaural_filters(self):
         """The named sets of binaural filters in the library (feature oar_render), as

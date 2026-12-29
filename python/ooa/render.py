@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import array
 import ctypes as C
+from contextlib import nullcontext
 from dataclasses import dataclass
 import sys
-from typing import Optional, Sequence, Tuple, Union
+from typing import Literal, Optional, Sequence, Tuple, Union
 
 from . import (END, F64, FRAME_LAYOUT_MIXES, FRAME_OUTPUT_GAINS, I32, I64, OK, OUT_HEADER, P,
                NATIVE_RENDER_PROFILES as NATIVE_PROFILES, OAMD_RENDER,
@@ -84,6 +85,17 @@ class RenderConfig(C.Structure):
                 ("adm_screen", C.POINTER(ScreenStruct)), ("decorrelation", U32), ("decorrelation_reserved", U32),
                 ("binaural_block_samples", U32), ("binaural_reserved", U32), ("binaural_filters", C.c_char_p),
                 ("dts_playback", DtsPlaybackConfig), ("hoa_playback_distance_m", F64)]
+
+
+class FrameRenderQuery(C.Structure):
+    _fields_ = [("struct_size", U32), ("mode", U32), ("render", P), ("oar", P)]
+
+
+class FrameRenderView(C.Structure):
+    _fields_ = OUT_HEADER + [("support", U32), ("status", I32), ("stage", U32), ("detail", I32),
+                             ("channel_count", U32), ("delay_samples", U32), ("native_profile_known", U32),
+                             ("native_profile", U32), ("element_known", U32), ("slot_known", U32),
+                             ("issue_known", U32), ("native_issue", U32), ("element_index", U64), ("slot_index", U64)]
 
 
 class BinauralFiltersView(C.Structure):
@@ -159,6 +171,58 @@ def _diagnostic(d: DiagnosticStruct) -> dict:
             "byte": known(d.byte_known, d.source_byte_offset), "sample": known(d.sample_known, d.sample),
             "element": known(d.element_known, d.element_index),
             "message": d.message.decode(errors="replace") if d.message else None}
+
+
+@dataclass(frozen=True)
+class FrameRenderInfo:
+    """One cold-start attempt. Unresolved binding or renderer state yields
+    unknown. Only a successful attempt reports output channels and delay."""
+    support: Literal["unknown", "yes", "no"]
+    status: int
+    stage: str
+    detail: int
+    channel_count: Optional[int]
+    delay_samples: Optional[int]
+    native_profile: Optional[int]
+    element_index: Optional[int]
+    slot_index: Optional[int]
+    native_issue: Optional[int]
+
+    @property
+    def status_name(self) -> str:
+        return STATUS_NAMES.get(self.status, str(self.status))
+
+
+def _query_frame_render(library, frame, layout, mode, profile, options) -> FrameRenderInfo:
+    call = library._entry("query_frame_render")
+    if not isinstance(frame, (NativeFrame, SceneFrame)):
+        raise TypeError("query_frame_render requires a NativeFrame or SceneFrame")
+    if mode not in ("process", "prepare"):
+        raise ValueError("mode must be process or prepare")
+    request, view = sized(FrameRenderQuery), sized(FrameRenderView)
+    request.mode = int(mode == "prepare")
+    if profile == "oar":
+        from .iamf import OarRenderer
+        config = OarRenderer._config(library, layout, check_capabilities=False, **options)
+        request.oar = C.addressof(config)
+    else:
+        info = frame if isinstance(frame, SceneFrame) else frame.info()
+        options.setdefault("sample_rate", info.sample_rate)
+        options.setdefault("epoch", info.epoch)
+        config, _, _, _ = Renderer._config(library, layout, check_capabilities=False, profile=profile, **options)
+        request.render = C.addressof(config)
+    with (create_native(library, frame) if isinstance(frame, SceneFrame) else nullcontext(frame)) as native:
+        status = call(native.handle(library), C.byref(request), C.byref(view))
+    if status != OK:
+        raise Error("query_frame_render", status)
+    support = ("unknown", "yes", "no")[view.support]
+    return FrameRenderInfo(support, view.status, STAGES[view.stage] if view.stage < len(STAGES) else str(view.stage),
+                           view.detail, view.channel_count if support == "yes" else None,
+                           view.delay_samples if support == "yes" else None,
+                           view.native_profile if view.native_profile_known else None,
+                           view.element_index if view.element_known else None,
+                           view.slot_index if view.slot_known else None,
+                           view.native_issue if view.issue_known else None)
 
 
 @dataclass(frozen=True)
@@ -617,6 +681,22 @@ def filter_set(sets, name: str) -> BinauralFilterSet:
     raise ValueError(f"binaural filters must be one of {', '.join(s.name for s in sets)}")
 
 
+def _set_named_filters(library, config, name: Optional[str], check_capabilities: bool) -> Optional[BinauralFilterSet]:
+    try:
+        sets = library.binaural_filters()
+    except CapabilityError:
+        if check_capabilities:
+            raise
+        # A query can still report the unavailable backend for this configuration.
+        config.binaural_filters = name.encode() if name is not None else None
+        return None
+    if not sets and name is None:
+        return None
+    selected = filter_set(sets, "oar-ambient" if name is None else name)
+    config.binaural_filters = selected.name.encode()
+    return selected
+
+
 def _set_external_filters(config, filters: tuple[Sequence[float], Sequence[float]]) -> None:
     """Keep both ACN/SN3D arrays on the ctypes config until the native call copies them."""
     left, right = filters
@@ -660,7 +740,9 @@ class Renderer:
 
     For scene loudspeakers, adapt_bed=True (ABI 1.22) routes unmatched bed
     channels by direction and omits LFE when the target has no LFE. By
-    default all bed speakers must match the output by identity.
+    default all bed speakers must match the output by identity. ABI 1.135
+    also accepts an ordered scene array with adapt_bed=True and at least
+    one positioned custom speaker with a positive ID.
 
     adm_cartesian="polar" converts Cartesian positions to polar by default.
     Select "allocentric" for Cartesian Objects (ABI 1.56), "direct" for
@@ -694,16 +776,18 @@ class Renderer:
     scheduled poses. This option includes filter history on its own.
     """
 
-    def __init__(self, library, layout: Union[str, Sequence[Speaker]], *, sample_rate: int, epoch: int = 0,
-                 profile: str = "scene", native_profile: Optional[str] = None, cold_start_first_target: bool = False,
-                 screen: Union[str, PolarScreen, CartesianScreen, None] = "default", decorrelate: bool = False,
-                 binaural_block_samples: Optional[int] = None, binaural_filters: Optional[str] = None,
-                 cloneable: bool = False, clone_head_poses: bool = False, adapt_bed: bool = False,
-                 dts_target_loudness: Optional[float] = None, dts_drc: Optional[str] = None,
-                 hoa_playback_distance_m: float = 0.0, point_panner: str = "ear",
-                 adm_cartesian: str = "polar"):
+    @staticmethod
+    def _config(library, layout: Union[str, Sequence[Speaker]], *, check_capabilities: bool,
+                sample_rate: int, epoch: int = 0, profile: str = "scene", native_profile: Optional[str] = None,
+                cold_start_first_target: bool = False, screen: Union[str, PolarScreen, CartesianScreen, None] = "default",
+                decorrelate: bool = False, binaural_block_samples: Optional[int] = None,
+                binaural_filters: Optional[str] = None, cloneable: bool = False, clone_head_poses: bool = False,
+                adapt_bed: bool = False, dts_target_loudness: Optional[float] = None, dts_drc: Optional[str] = None,
+                hoa_playback_distance_m: float = 0.0, point_panner: str = "ear", adm_cartesian: str = "polar"):
         if profile not in PROFILES:
             raise ValueError("profile must be scene or oamd")
+        if native_profile is not None and (profile != "oamd" or native_profile not in NATIVE_PROFILES):
+            raise ValueError(f"native_profile needs profile oamd and one of {', '.join(NATIVE_PROFILES)}")
         config = sized(RenderConfig)
         if isinstance(layout, str):
             if layout not in LAYOUTS:
@@ -712,13 +796,17 @@ class Renderer:
                 raise CapabilityError("layout_" + layout.replace(".", "_"))
             layout_id, channels = LAYOUTS[layout]
         else:
-            if profile != "oamd":
-                raise ValueError("custom speakers require profile oamd")
+            if profile == "scene":
+                if not adapt_bed:
+                    raise ValueError("custom scene speakers require adapt_bed=True")
+                if library.abi < (1, 135):
+                    raise CapabilityError("scene_custom_array", recognized=False)
             layout = _set_custom_layout(config, layout, native_profile)
             layout_id, channels = LAYOUT_CUSTOM, len(layout)
-            native_profile = POLAR_PROFILE
-        if native_profile is not None and (profile != "oamd" or native_profile not in NATIVE_PROFILES):
-            raise ValueError(f"native_profile needs profile oamd and one of {', '.join(NATIVE_PROFILES)}")
+            if profile == "oamd":
+                native_profile = POLAR_PROFILE
+            elif not any(output.name == "custom" for output in layout):
+                raise ValueError("a scene array requires at least one custom speaker")
         if not (screen == "default" or screen is None or isinstance(screen, (PolarScreen, CartesianScreen))):
             raise ValueError('screen must be "default", None, a PolarScreen or a CartesianScreen')
         if (screen != "default" or decorrelate) and profile != "scene":
@@ -751,8 +839,6 @@ class Renderer:
                 if dts_drc not in DTS_DRC_MODES[1:]:
                     raise ValueError("dts_drc must be low, medium or high")
                 config.dts_playback.drc = DTS_DRC_MODES.index(dts_drc)
-            if not library.can_render_dts_uhd_playback(scene_feature):
-                raise CapabilityError("dts_uhd_playback_binaural" if binaural else "dts_uhd_playback")
             config.required_flags = RENDER_DTS_UHD_V1
         config.hoa_playback_distance_m = _hoa_nonnegative("hoa_playback_distance_m", hoa_playback_distance_m)
         if config.hoa_playback_distance_m:
@@ -760,20 +846,14 @@ class Renderer:
                 raise ValueError("hoa_playback_distance_m requires profile scene")
             if not 0.1 <= config.hoa_playback_distance_m <= 100:
                 raise ValueError("hoa_playback_distance_m must be zero or in 0.1..100")
-            if not library.can_render_hoa_nfc(scene_feature):
-                raise CapabilityError("hoa_nfc_binaural" if binaural else "hoa_nfc")
             config.required_flags |= RENDER_HOA_NFC
         if point_panner == "psr-5.1":
             if profile != "scene" or layout != "5.1":
                 raise ValueError("point_panner psr-5.1 requires profile scene and layout 5.1")
-            if not library.can_render_psr_5_1():
-                raise CapabilityError("psr_5_1")
             config.required_flags |= RENDER_PSR_5_1
         elif point_panner == "psr-auto":
             if profile != "scene" or layout not in ("7.1", "5.1.4", "7.1.4"):
                 raise ValueError("point_panner psr-auto requires profile scene and layout 7.1, 5.1.4 or 7.1.4")
-            if not library.can_render_psr_auto():
-                raise CapabilityError("psr_auto")
             config.required_flags |= RENDER_PSR_AUTO
         elif point_panner != "ear":
             raise ValueError("point_panner must be ear, psr-5.1 or psr-auto")
@@ -782,27 +862,12 @@ class Renderer:
         if adm_cartesian != "polar" and profile != "scene":
             raise ValueError(f"adm_cartesian {adm_cartesian} requires profile scene")
         if adm_cartesian in ("allocentric", "all"):
-            if not library.can_render_adm_allocentric(scene_feature):
-                raise CapabilityError("adm_allocentric_binaural" if binaural else "adm_allocentric")
             config.required_flags |= RENDER_ADM_ALLOCENTRIC
         if adm_cartesian in ("direct", "all"):
-            if not library.can_render_adm_allocentric_direct(scene_feature):
-                raise CapabilityError("adm_allocentric_direct_binaural" if binaural else "adm_allocentric_direct")
             config.required_flags |= RENDER_ADM_ALLOCENTRIC_DIRECT
         if clone_head_poses:
-            if not library.can_clone_head_poses():
-                raise CapabilityError("scene_binaural_pose_clone")
             config.required_flags |= RENDER_CLONE_HEAD_POSES
-        if adapt_bed:
-            if not library.can_adapt_scene_bed():
-                raise CapabilityError("scene_adapt_bed")
-        elif not config.required_flags:
-            library.require(f"{profile}_binaural" if binaural else f"{profile}_render")
-        self.library = library
-        self.layout = layout
-        self._handle = P()
         if cloneable:
-            library._entry("renderer_clone")
             config.required_flags |= SCENE_CLONEABLE
         if adapt_bed:
             config.required_flags |= SCENE_ADAPT_BED
@@ -813,27 +878,55 @@ class Renderer:
         config.cold_start_first_target = int(bool(cold_start_first_target))
         if native_profile is not None:
             config.native_profile_known, config.native_profile = 1, NATIVE_PROFILES[native_profile]
-            if not library._query(OAMD_RENDER, config.native_profile).supported:
-                raise CapabilityError(native_profile)
         if screen is None:
             config.adm_screen_mode = 2
         elif screen != "default":
             reproduction = screen_struct(screen)
             config.adm_screen_mode, config.adm_screen = 1, C.pointer(reproduction)
         config.decorrelation = int(bool(decorrelate))
+        # The cold-start query lets libooa report unavailable render paths.
+        if check_capabilities:
+            if playback and not library.can_render_dts_uhd_playback(scene_feature):
+                raise CapabilityError("dts_uhd_playback_binaural" if binaural else "dts_uhd_playback")
+            if config.hoa_playback_distance_m and not library.can_render_hoa_nfc(scene_feature):
+                raise CapabilityError("hoa_nfc_binaural" if binaural else "hoa_nfc")
+            if point_panner == "psr-5.1" and not library.can_render_psr_5_1():
+                raise CapabilityError("psr_5_1")
+            if point_panner == "psr-auto" and not library.can_render_psr_auto():
+                raise CapabilityError("psr_auto")
+            if adm_cartesian in ("allocentric", "all") and not library.can_render_adm_allocentric(scene_feature):
+                raise CapabilityError("adm_allocentric_binaural" if binaural else "adm_allocentric")
+            if adm_cartesian in ("direct", "all") and not library.can_render_adm_allocentric_direct(scene_feature):
+                raise CapabilityError("adm_allocentric_direct_binaural" if binaural else "adm_allocentric_direct")
+            if clone_head_poses and not library.can_clone_head_poses():
+                raise CapabilityError("scene_binaural_pose_clone")
+            if adapt_bed and not library.can_adapt_scene_bed():
+                raise CapabilityError("scene_adapt_bed")
+            if config.required_flags in (0, SCENE_CLONEABLE):
+                library.require(f"{profile}_binaural" if binaural else f"{profile}_render")
+            if cloneable:
+                library._entry("renderer_clone")
+            if native_profile is not None and not library._query(OAMD_RENDER, config.native_profile).supported:
+                raise CapabilityError(native_profile)
+        filters = None
+        if binaural:
+            config.binaural_block_samples = block
+            filters = _set_named_filters(library, config, binaural_filters, check_capabilities)
+        return config, layout, channels, filters
+
+    def __init__(self, library, layout: Union[str, Sequence[Speaker]], *, sample_rate: int, **options):
+        config, self.layout, channels, self.filters = self._config(
+            library, layout, check_capabilities=True, sample_rate=sample_rate, **options)
+        self.library = library
+        self._handle = P()
         # The BS.2127 decorrelators: 512-tap filters, the rest delayed by half their length.
-        self.delay_samples, self.tail_samples = (255, 511) if decorrelate else (0, 0)
-        self.filters: Optional[BinauralFilterSet] = None
+        self.delay_samples, self.tail_samples = (255, 511) if config.decorrelation else (0, 0)
+        binaural = self.layout == "binaural"
         if binaural:
             # The filters follow the collection of whole blocks.
-            config.binaural_block_samples = block
-            sets = library.binaural_filters()
-            if sets or binaural_filters is not None:
-                name = "oar-ambient" if binaural_filters is None else binaural_filters
-                self.filters = filter_set(sets, name)
-                config.binaural_filters = self.filters.name.encode()
-            self.delay_samples += block - 1
-            self.tail_samples += (self.filters.length if self.filters else 8192) - 1 + block - 1
+            latency = config.binaural_block_samples - 1
+            self.delay_samples += latency
+            self.tail_samples += (self.filters.length if self.filters else 8192) - 1 + latency
         status = _call(library, "renderer_create", C.addressof(config), C.byref(self._handle))
         if status != OK:
             raise Error("renderer_create", status)

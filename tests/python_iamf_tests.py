@@ -372,6 +372,21 @@ class IamfTests(unittest.TestCase):
             renderer.reset(frame.info().epoch)
             self.assertEqual(renderer.process(frame).planes, (l, r))
 
+    def test_query_oar_uses_selected_native_presentation(self):
+        if self.library.abi < (1, 135):
+            self.skipTest("requires frame render queries")
+        frame = self.decode(full.read_bytes(), presentation=200, epoch=14)[0]
+        with frame, ooa.iamf.OarRenderer(self.library, frame, "7.1", position_unit_samples=37) as renderer:
+            scene = frame.scene()
+            options = dict(profile="oar", position_unit_samples=37)
+            report = self.library.query_frame_render(frame, "7.1", **options)
+            self.assertEqual(self.library.query_frame_render(scene, "7.1", **options).support, "no")
+            output = renderer.process(frame)
+            self.assertEqual((report.support, report.channel_count, report.delay_samples, report.native_profile),
+                             ("yes", len(output.planes), output.delay_samples, None))
+            self.assertEqual(frame.info().presentation_id, 200)
+            self.assertEqual(output.valid()[:2], tuple(p[slice(*scene.codec_valid)] for p in scene.planes))
+
     def test_refused_block_and_renderer_recovery(self):
         frames = self.decode(seek.read_bytes(), start_sample=-block - 12, epoch=4)
         self.assertEqual([f.info().start_sample for f in frames], [-block - 12, -12])
@@ -384,6 +399,10 @@ class IamfTests(unittest.TestCase):
                 renderer.process(frames[0])
             self.assertEqual((raised.exception.status_name, raised.exception.diagnostic["stage"]),
                              ("unsupported", "oar_render"))
+            if self.library.abi >= (1, 135):
+                refused = self.library.query_frame_render(frames[0], "5.1", profile="oar")
+                self.assertEqual((refused.support, refused.status, refused.stage, refused.element_index),
+                                 ("no", raised.exception.status, "oar_render", 0))
             first = renderer.process(frames[1])
             renderer.reset(4)
             self.assertEqual(renderer.process(frames[1]).planes, first.planes)

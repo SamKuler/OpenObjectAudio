@@ -17,7 +17,7 @@ from . import (END, F64, I32, I64, NEED_INPUT, NEED_OUTPUT, OK, OUT_HEADER, P, S
                IAMF_HEADPHONE_LAYERS, OAR_EXTERNAL_FILTERS, CapabilityError, ClosedError, DiagnosticStruct,
                Error, SpeakerStruct, Speaker,
                signed, sized, speaker, unsigned)
-from .render import RenderedBlock, _set_external_filters, add_head_pose, render_call
+from .render import RenderedBlock, _set_external_filters, _set_named_filters, add_head_pose, render_call
 from .scene import NativeFrame, SceneFrame
 
 ELEMENT_TYPES = ["channel", "scene", "object"]
@@ -423,10 +423,10 @@ class OarChannel:
     speaker: Optional[Speaker]
 
 
-def _target_id(library, target: str) -> int:
-    if target not in TARGETS:
+def _target_id(library, target: str, check_capabilities: bool = True) -> int:
+    if not isinstance(target, str) or target not in TARGETS:
         raise ValueError(f"target must be one of {', '.join(TARGETS)}")
-    if target in EXTENDED_TARGETS and not library.can_render_oar_extended_targets():
+    if check_capabilities and target in EXTENDED_TARGETS and not library.can_render_oar_extended_targets():
         raise CapabilityError("oar_extended_targets", recognized=library.abi >= (1, 119))
     return TARGETS[target]
 
@@ -446,27 +446,35 @@ class OarRenderer:
     a copy across reset. Direct headphone feeds bypass these responses.
     """
 
-    def __init__(self, library, frame: IamfFrame, target: str, *, position_unit_samples: int = 0,
-                 binaural_filters: Optional[str] = None,
-                 external_filters: Optional[Tuple[Sequence[float], Sequence[float]]] = None):
-        library.require("oar_render")
-        self.library = library
-        self._handle = P()
+    @staticmethod
+    def _config(library, target: str, *, check_capabilities: bool, position_unit_samples: int = 0,
+                binaural_filters: Optional[str] = None,
+                external_filters: Optional[Tuple[Sequence[float], Sequence[float]]] = None) -> OarConfig:
+        if check_capabilities:
+            library.require("oar_render")
         config = sized(OarConfig)
-        config.target = _target_id(library, target)
+        config.target = _target_id(library, target, check_capabilities)
         config.position_unit_samples = unsigned("position_unit_samples", position_unit_samples, 32)
         if external_filters is not None:
             if target != "binaural" or binaural_filters is not None:
                 raise ValueError("external_filters requires binaural output without a named filter set")
-            if not library.can_render_oar_external_filters():
+            if check_capabilities and not library.can_render_oar_external_filters():
                 raise CapabilityError("oar_external_filters", recognized=library.abi >= (1, 131))
             config.required_flags = OAR_EXTERNAL_FILTERS
             _set_external_filters(config, external_filters)
         elif binaural_filters is not None:
-            from .render import filter_set
             if target != "binaural":
                 raise ValueError("binaural_filters needs target binaural")
-            config.binaural_filters = filter_set(library.binaural_filters(), binaural_filters).name.encode()
+            _set_named_filters(library, config, binaural_filters, check_capabilities)
+        return config
+
+    def __init__(self, library, frame: IamfFrame, target: str, *, position_unit_samples: int = 0,
+                 binaural_filters: Optional[str] = None,
+                 external_filters: Optional[Tuple[Sequence[float], Sequence[float]]] = None):
+        self.library = library
+        self._handle = P()
+        config = self._config(library, target, check_capabilities=True, position_unit_samples=position_unit_samples,
+                              binaural_filters=binaural_filters, external_filters=external_filters)
         d = sized(DiagnosticStruct)
         status = _call(library, "oar_create", C.addressof(config), frame.handle(library), C.byref(self._handle),
                        C.addressof(d))

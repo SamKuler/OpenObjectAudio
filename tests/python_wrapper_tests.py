@@ -2383,6 +2383,10 @@ class DtsAceTests(unittest.TestCase):
                         with self.assertRaises(ooa.Error) as unbound:
                             renderer.process(frame)
                         self.assertEqual(unbound.exception.status_name, "binding_unresolved")
+                        if self.library.abi >= (1, 135):
+                            report = self.library.query_frame_render(frame, "2.0")
+                            self.assertEqual((report.support, report.status, report.stage, report.channel_count),
+                                             ("unknown", unbound.exception.status, "binding", None))
 
     def test_ace_rem_prediction_and_reordered_signals(self):
         from fixtures import dts_ace_rem as rem
@@ -6941,6 +6945,73 @@ class SceneTests(unittest.TestCase):
                 self.library.renderer("2.0", sample_rate=48000, adapt_bed=True)
             self.assertEqual(missing.exception.feature, "scene_adapt_bed")
 
+    def test_query_frame_render_scene(self):
+        if not hasattr(self.library, "query_frame_render"):
+            self.skipTest("requires Python frame queries")
+        centre = ooa.Speaker(2, "centre", 0, None)
+        bed = ooa.scene.Element(2**34 + 7, "direct_speakers", (11,), (centre,))
+        plane = array.array("f", [1, -.25])
+        frame = ooa.scene.SceneFrame(2**40 + 9, 48000, -2, 2, (0, 2), (11,), (plane,), (bed,))
+        query = self.library.query_frame_render
+        if self.library.abi < (1, 135):
+            with self.assertRaises(ooa.Error) as missing:
+                query(frame, "2.0")
+            self.assertEqual(missing.exception.status_name, "abi_mismatch")
+            return
+        strict = query(frame, "2.0")
+        self.assertEqual((strict.support, strict.status_name, strict.channel_count, strict.delay_samples),
+                         ("no", "unsupported", None, None))
+        if not self.library.feature_support("scene_render"):
+            ears = query(frame, "binaural", binaural_filters="oar-direct")
+            self.assertEqual((ears.support, ears.status_name), ("no", "unsupported"))
+            return
+        with self.library.renderer("2.0", sample_rate=frame.sample_rate, epoch=frame.epoch) as renderer:
+            with self.assertRaises(ooa.Error) as failure:
+                renderer.process(frame)
+            self.assertEqual((strict.status, strict.stage, strict.element_index),
+                             (failure.exception.status, "scene_render", bed.id))
+        with ooa.render.create_native(self.library, frame) as native:
+            self.assertEqual(query(native, "2.0"), strict)
+            self.assertEqual(query(native, "5.1", epoch=0).status_name, "invalid_argument")
+            self.assertEqual(query(native, "5.1", mode="prepare").support, "no")
+            adapted = query(native, "2.0", adapt_bed=True)
+            self.assertEqual(adapted, query(frame, "2.0", adapt_bed=True))
+            with self.library.renderer("2.0", sample_rate=frame.sample_rate, epoch=frame.epoch,
+                                       adapt_bed=True) as renderer:
+                block = renderer.process(native)
+            self.assertEqual((adapted.support, adapted.channel_count, adapted.delay_samples, adapted.native_profile),
+                             ("yes", len(block.planes), block.delay_samples, None))
+            self.assertAlmostEqual(block.planes[0][0], math.sqrt(.5), places=6)
+        with self.assertRaises(ooa.ClosedError):
+            query(native, "2.0")
+
+    def test_custom_scene_array(self):
+        self.require("scene_render")
+        if self.library.abi < (1, 135):
+            self.skipTest("requires custom scene geometry")
+        # Send the two front impulses by direction and the subwoofers by identity.
+        roles = ("front_left", "front_right", "lfe", "lfe2")
+        speakers = tuple(ooa.Speaker(ooa.ROLES.index(name), name, 0, None) for name in roles)
+        bed = ooa.scene.Element(1, "direct_speakers", (1, 2, 3, 4), speakers)
+        planes = tuple(array.array("f", [float(i == j) for i in range(4)]) for j in range(4))
+        frame = ooa.scene.SceneFrame(7, 48000, 0, 4, (0, 4), bed.signal_ids, planes, (bed,))
+        layout = list(polar_outputs(ooa.Speaker))
+        layout[-2] = replace(layout[-2], position=(-30, 0, 1))
+        layout[-1] = replace(layout[-1], position=(30, 0, 1))
+        with self.assertRaises(ValueError):
+            self.library.query_frame_render(frame, speakers[2:], adapt_bed=True)
+        invalid = self.library.query_frame_render(frame, [replace(layout[-1], custom_id=0)], adapt_bed=True)
+        self.assertEqual((invalid.support, invalid.status_name), ("no", "invalid_argument"))
+        report = self.library.query_frame_render(frame, layout, adapt_bed=True)
+        with self.library.renderer(layout, sample_rate=48000, epoch=7, adapt_bed=True) as renderer:
+            expected = tuple(layout)
+            layout.clear()
+            self.assertEqual(renderer.speakers, expected)
+            block = renderer.process(frame)
+        self.assertEqual((report.support, report.channel_count, report.native_profile), ("yes", 64, None))
+        self.assertEqual((block.planes[-1], block.planes[-2], block.planes[-3], block.planes[0]), planes)
+        self.assertFalse(any(any(p) for p in block.planes[1:-3]))
+
     def test_scene_bed_adaptation_and_clone(self):
         if not self.library.can_adapt_scene_bed():
             self.skipTest("requires ABI 1.22 scene bed adaptation")
@@ -7958,6 +8029,29 @@ class SceneTests(unittest.TestCase):
         self.assertTrue(all((u.ramp_samples is not None) == (u.kind == "oamd_native")
                             for f in frames for u in f.updates))
 
+    def test_query_native_frame_render_and_prepare(self):
+        self.require("decode", "joc", "oamd_render", "oamd_prepare")
+        if self.library.abi < (1, 135):
+            self.skipTest("requires frame render queries")
+        with self.library.decoder(intent="scene", native=True, epoch=42) as decoder:
+            config, first, tail = decoder.decode(ooa.read_chunks(self.room, 7))
+        options = dict(profile="oamd", native_profile="ooa-room-v1")
+        with first, tail, self.library.renderer("7.1.4", sample_rate=config.sample_rate, epoch=config.epoch,
+                                                **options) as renderer:
+            original = first.copy()
+            process = self.library.query_frame_render(first, "7.1.4", **options)
+            plan = self.library.query_frame_render(first, "7.1.4", mode="prepare", **options)
+            self.assertEqual(first.copy(), original)
+            block = renderer.process(first)
+            self.assertEqual((process.support, process.channel_count, process.native_profile, process.delay_samples),
+                             ("yes", len(block.planes), block.native_profile, block.delay_samples))
+            self.assertEqual(plan, process)
+            expected = renderer.process(tail)
+            renderer.reset(config.epoch)
+            self.assertEqual(renderer.process(first), block)
+            self.library.query_frame_render(tail, "7.1.4", mode="prepare", **options)
+            self.assertEqual(renderer.process(tail), expected)
+
     def test_native_rendering_matches_the_cli(self):
         self.require("decode", "joc", "oamd_render")
         if cli is None:
@@ -8065,6 +8159,12 @@ class SceneTests(unittest.TestCase):
         with self.library.renderer("binaural", **native, **ears) as renderer:
             self.assertEqual(renderer.speakers, ())
             self.assertEqual((renderer.delay_samples, renderer.tail_samples), (1023, 1023 + 255))
+            if self.library.abi >= (1, 135):
+                report = self.library.query_frame_render(frames[0], "binaural", **native, **ears)
+                self.assertEqual((report.support, report.channel_count, report.delay_samples, report.native_profile),
+                                 ("yes", 2, renderer.delay_samples, 2))
+                plan = self.library.query_frame_render(frames[0], "binaural", mode="prepare", **native, **ears)
+                self.assertEqual((plan.support, plan.status_name), ("no", "unsupported"))
             # The decoder's partial first frame and filter tail both feed the
             # renderer. Its own response extends past the final decoder frame.
             blocks = [renderer.process(frame) for frame in frames]
